@@ -109,6 +109,7 @@ pub(crate) struct GatedHook {
     pub(crate) handler: extern "sysv64" fn(*const u64, u32),
     pub(crate) arg: u32,
     pub(crate) gate: Option<(u64, u32)>,
+    pub(crate) timing: Option<(u64, u64)>,
 }
 
 impl<'a> Patcher<'a> {
@@ -292,7 +293,7 @@ impl<'a> Patcher<'a> {
     fn hook_inner(&mut self, rel: u64, ranges: &[(u64, u64)], handler: u64, arg: u32, gate: Option<HookGate>, observe: bool) -> Result<u64, String> {
         let len = self.displaced_len(rel, ranges)?;
         let tramp_at = self.tramp_base + self.tramp_used as u64;
-        let code = self.hook_code(rel, len, tramp_at, handler, arg, gate, observe)?;
+        let code = self.hook_code(rel, len, tramp_at, handler, arg, gate, observe, None)?;
         self.divert(rel, len, &code, tramp_at)
     }
 
@@ -313,7 +314,7 @@ impl<'a> Patcher<'a> {
                 return Err(fault("trampoline out of rel32 range".into()));
             }
             let gate = site.gate.map(|(address, mask)| HookGate::Word { address, mask });
-            let code = self.hook_code(site.rva, site.len, tramp_at, site.handler as usize as u64, site.arg, gate, true)
+            let code = self.hook_code(site.rva, site.len, tramp_at, site.handler as usize as u64, site.arg, gate, true, site.timing)
                 .map_err(fault)?;
             let end = used.checked_add(code.len()).ok_or_else(|| fault("trampoline extent overflow".into()))?;
             if end > self.tramp.len() {
@@ -328,7 +329,7 @@ impl<'a> Patcher<'a> {
         Ok(())
     }
 
-    fn hook_code(&self, rel: u64, len: usize, tramp_at: u64, handler: u64, arg: u32, gate: Option<HookGate>, observe: bool) -> Result<Vec<u8>, String> {
+    fn hook_code(&self, rel: u64, len: usize, tramp_at: u64, handler: u64, arg: u32, gate: Option<HookGate>, observe: bool, timing: Option<(u64, u64)>) -> Result<Vec<u8>, String> {
         use iced_x86::code_asm::*;
         let at = self.base + rel;
         let back = at + len as u64;
@@ -371,12 +372,55 @@ impl<'a> Patcher<'a> {
             a.pushfq()?;
             a.mov(rbx, rsp)?;
             let state = if observe { crate::cullread::vector_state() } else { None };
+            if let Some((epoch, _)) = timing {
+                // Guest GPRs and flags are already saved. The handler
+                // preserves r13 and r14 under the System V ABI.
+                let mut inactive = a.create_label();
+                a.mov(rax, epoch)?;
+                a.mov(r13, qword_ptr(rax))?;
+                a.test(r13, r13)?;
+                a.jz(inactive)?;
+                a.lfence()?;
+                a.rdtsc()?;
+                a.lfence()?;
+                a.shl(rdx, 32)?;
+                a.or(rax, rdx)?;
+                a.mov(r14, rax)?;
+                a.set_label(&mut inactive)?;
+            }
             crate::cullread::save_vector(&mut a, state)?;
             a.lea(rdi, ptr(rbx + 8))?;
             a.mov(esi, arg)?;
             a.mov(rax, handler)?;
             a.call(rax)?;
             crate::cullread::restore_vector(&mut a, state)?;
+            if let Some((epoch, totals)) = timing {
+                let mut inactive = a.create_label();
+                let mut maximum = a.create_label();
+                a.test(r13, r13)?;
+                a.jz(inactive)?;
+                a.lfence()?;
+                a.rdtsc()?;
+                a.lfence()?;
+                a.shl(rdx, 32)?;
+                a.or(rax, rdx)?;
+                a.sub(rax, r14)?;
+                a.jb(inactive)?;
+                a.mov(r10, epoch)?;
+                a.cmp(r13, qword_ptr(r10))?;
+                a.jne(inactive)?;
+                a.mov(r11, totals)?;
+                a.lock().inc(qword_ptr(r11))?;
+                a.lock().add(qword_ptr(r11 + 8), rax)?;
+                a.mov(rdx, rax)?;
+                a.mov(rax, qword_ptr(r11 + 16))?;
+                a.set_label(&mut maximum)?;
+                a.cmp(rdx, rax)?;
+                a.jbe(inactive)?;
+                a.lock().cmpxchg(qword_ptr(r11 + 16), rdx)?;
+                a.jne(maximum)?;
+                a.set_label(&mut inactive)?;
+            }
             a.mov(rsp, rbx)?;
             a.popfq()?;
             for r in [rax, rcx, rdx, rbx] {

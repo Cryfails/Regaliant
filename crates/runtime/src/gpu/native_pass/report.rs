@@ -143,6 +143,7 @@ static CONTROL: Mutex<Control> = Mutex::new(Control {
 pub(crate) fn reset() -> Result<(), &'static str> {
     require_measurement()?;
     let mut control = CONTROL.lock();
+    cost::score_diversions(0);
     EPOCH.store(0, Ordering::Release);
     WALK_ORDER.store(0, Ordering::Relaxed);
     WALK_BALANCE.store(0, Ordering::Relaxed);
@@ -319,6 +320,9 @@ pub(in crate::gpu) fn capture_cut(sequence: u64) {
         return;
     }
     let _cost = TickPair::start(Group::FlipCut);
+    if sequence == last {
+        cost::score_diversions(0);
+    }
     let cuts = CUTS.get().unwrap();
     let legacy = [
         cp::DRAWS.load(Ordering::Relaxed),
@@ -340,6 +344,9 @@ pub(in crate::gpu) fn capture_cut(sequence: u64) {
     fields[FIXED_CUT..COST_CUT].copy_from_slice(&upper);
     fields[COST_CUT..].copy_from_slice(&cost::capture());
     cuts[sequence as usize % CUT_SLOTS].write(sequence, fields);
+    if last != 0 && sequence == FIRST.load(Ordering::Relaxed) && legacy[4] != 0 {
+        cost::score_diversions(EPOCH.load(Ordering::Relaxed));
+    }
 }
 
 fn cut(sequence: u64) -> Option<[u64; CUT_FIELDS]> {
@@ -350,7 +357,8 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
     require_measurement()?;
     let mut control = CONTROL.lock();
     if let Some(window) = control.active.take() {
-        EPOCH.store(0, Ordering::Release);
+        cost::score_diversions(0);
+    EPOCH.store(0, Ordering::Release);
         let eligible = WALK_ORDER.swap(0, Ordering::Relaxed) & ORDINAL_MASK;
         let tally = WALK_BALANCE.swap(0, Ordering::Relaxed);
         let entered = tally & WALK_COUNT_MASK;

@@ -1004,7 +1004,10 @@ fn install_native_pass(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
     let address = np::gate_address();
     let hooks: [GatedHook; 2] = std::array::from_fn(|i| {
         let (rva, len, _) = NATIVE_PASS_SITES[i];
-        GatedHook { rva, len, handler: handlers[i], arg: 0, gate: Some((address, masks[i])) }
+        GatedHook {
+            rva, len, handler: handlers[i], arg: 0, gate: Some((address, masks[i])),
+            timing: Some(np::cost::diversion_addresses(i)),
+        }
     });
     match p.hook_group(ranges, &hooks) {
         Ok(()) => np::install_ready(p.base.checked_add(0xad8f16)),

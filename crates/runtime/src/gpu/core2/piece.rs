@@ -207,6 +207,13 @@ pub struct Piece {
     /// It holds a packet that orders the GPU's work or state the planner does not track: only
     /// the committer records it, and pieces after it wait for it to be committed.
     pub barrier: bool,
+    /// Lane PASS: `tune core2_pass` as the planner read it for the submission (0: as before). Recorder and
+    /// committer obey this, not the tune.
+    pub pass: u8,
+    /// Lane PASS: committer-packet runs in it, and each run's packet addresses [at, next) and kind (0 wait,
+    /// 1 memory write, 2 other). Empty at pass 0.
+    pub cpk: u16,
+    pub runs: Vec<(u64, u64, u8)>,
     /// It holds a packet that stops the claim scan until the committer passes it (draft 1i): a
     /// wait that is neither W2 nor W1 by value, FLIP, WAIT_SAFE_FOR_RENDERING, LOD_STATS, another
     /// port private op. Every other barrier piece is passed over (the committer records it).

@@ -454,7 +454,7 @@ pub fn enabled() -> bool {
 fn rerecord_report(flips: f64) -> String {
     let per = |n: u64| n as f64 / flips;
     // (Lane fclr: `ClearChanged` shows only when it happened, so the line at `tune core2_aclr` 0 is as before.)
-    let rr: Vec<String> = sets::Rerecord::ALL.iter().filter(|r| **r != sets::Rerecord::ClearChanged || RERECORDS[**r as usize].load(Ordering::Relaxed) != 0).map(|r| format!("{} {:.2}", r.name(), per(RERECORDS[*r as usize].load(Ordering::Relaxed)))).collect();
+    let rr: Vec<String> = sets::Rerecord::ALL.iter().filter(|r| !matches!(**r, sets::Rerecord::ClearChanged | sets::Rerecord::SegCardData | sets::Rerecord::SegEffect | sets::Rerecord::SegVersion) || RERECORDS[**r as usize].load(Ordering::Relaxed) != 0).map(|r| format!("{} {:.2}", r.name(), per(RERECORDS[*r as usize].load(Ordering::Relaxed)))).collect();
     const WHO: [&str; 5] = ["recorded piece", "committer", "other queue", "CP effect", "CPU write"];
     let hits: Vec<String> = (0..5)
         .map(|k| {

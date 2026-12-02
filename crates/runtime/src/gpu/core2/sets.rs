@@ -61,12 +61,20 @@ pub enum Rerecord {
     /// A fast clear the piece adopted from the shared image cache (`tune core2_aclr` 1) is not as it was
     /// adopted (taken, changed, or an overwrite pending), or the clear words it used differ now.
     ClearChanged,
+    /// Lane PASS (`tune core2_pass` 1): a write of the committer's own, made by a committer-packet run of the
+    /// piece after it was checked, overlaps a CPU read of a later segment (check 4g from the piece's
+    /// check on, over what that segment read).
+    SegCardData,
+    /// Lane PASS: a CP effect or a CPU write after the piece's check, over a range a later segment placed.
+    SegEffect,
+    /// Lane PASS: a later segment was served a version (check 4f) that a write after the piece's check ended.
+    SegVersion,
 }
 
-pub const RERECORDS: usize = 11;
+pub const RERECORDS: usize = 14;
 
 impl Rerecord {
-    pub const ALL: [Rerecord; RERECORDS] = [Rerecord::TuneChanged, Rerecord::MapChanged, Rerecord::ImageMap, Rerecord::ImagePending, Rerecord::VersionRefused, Rerecord::VersionEnded, Rerecord::CardData, Rerecord::EffectOverlap, Rerecord::UploadHeld, Rerecord::UploadOtherQueue, Rerecord::ClearChanged];
+    pub const ALL: [Rerecord; RERECORDS] = [Rerecord::TuneChanged, Rerecord::MapChanged, Rerecord::ImageMap, Rerecord::ImagePending, Rerecord::VersionRefused, Rerecord::VersionEnded, Rerecord::CardData, Rerecord::EffectOverlap, Rerecord::UploadHeld, Rerecord::UploadOtherQueue, Rerecord::ClearChanged, Rerecord::SegCardData, Rerecord::SegEffect, Rerecord::SegVersion];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -81,6 +89,9 @@ impl Rerecord {
             Rerecord::UploadHeld => "UploadHeld",
             Rerecord::UploadOtherQueue => "UploadOtherQueue",
             Rerecord::ClearChanged => "ClearChanged",
+            Rerecord::SegCardData => "SegCardData",
+            Rerecord::SegEffect => "SegEffect",
+            Rerecord::SegVersion => "SegVersion",
         }
     }
 }

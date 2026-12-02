@@ -1010,7 +1010,25 @@ fn install_native_pass(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
         }
     });
     match p.hook_group(ranges, &hooks) {
-        Ok(()) => np::install_ready(p.base.checked_add(0xad8f16)),
+        Ok(()) => {
+            // A reader-specific mismatch leaves the existing walk hooks usable.
+            if [
+                (0xa84de0, 79, 0xc0ba30eccd8c0ff6),
+                (0x914200, 72, 0x9188b5248397f560),
+                (0x1d10b70, 43, 0x533e5cf584083f6e),
+                (0x1d0f040, 10, 0x89d79db05199e749),
+                (0x1d0ed70, 45, 0x3381c810cbe28555),
+                (0x1d0cbf0, 46, 0xbbb175b0e32d4c34),
+            ].into_iter().all(|(rva, len, expected)| {
+                p.image.get(rva..rva + len).map(fnv1a) == Some(expected)
+            }) {
+                let _ = p.hook_group(ranges, &[GatedHook {
+                    rva: 0xa84e1f, len: 5, handler: np::instance_bind_hook, arg: 0,
+                    gate: Some((address, np::ACTIVE_WALKS)),
+                }]);
+            }
+            np::install_ready(p.base.checked_add(0xad8f16));
+        }
         Err((rva, reason)) => np::reject_site(rva, &reason),
     }
 }

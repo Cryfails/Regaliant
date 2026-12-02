@@ -1,5 +1,6 @@
 //! Capture the title's section argument array at publication.
 
+use std::cell::Cell;
 use std::fmt::Write;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use crate::gpu::flightrec;
@@ -18,6 +19,7 @@ const PUBLICATION_RVA: u64 = 0xa237ee;
 const RANGE_RVA: u64 = 0xad8c77;
 const RETIRE_RVA: u64 = 0xade6cf;
 const CULL_RVA: u64 = 0xa0d6e7;
+const ALLOC_SIZE_RVA: u64 = 0xa23ece;
 const ALLOC_RVA: u64 = 0xa23ed9;
 const RETURN_RVA: u64 = 0xadbefa;
 const RECORD_BYTES: usize = INDEXED_INDIRECT_BYTES as usize;
@@ -48,7 +50,8 @@ const fn site(
     ReaderSite { code: Fingerprint { rva, len, hash }, abi, handler }
 }
 
-pub(super) static SITES: LazyLock<[ReaderSite<State>; 6]> = LazyLock::new(|| [
+pub(super) static SITES: LazyLock<[ReaderSite<State>; 7]> = LazyLock::new(|| [
+    site(ALLOC_SIZE_RVA, 6, 0x5d699357d2d00279, SCALAR_ABI, capture_allocation_size),
     site(ALLOC_RVA, 8, 0xf1181f72802e1c01, SCALAR_ABI, capture_allocation),
     // +adb2f5 completes the writer before +adbef8 calls the publisher.
     // Both section stores (+a237e4 and +a237e9) precede this hook.
@@ -288,6 +291,7 @@ struct Allocation {
     epoch: u64,
     mapping: u64,
     generation: u64,
+    count: u16,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -505,15 +509,42 @@ fn checked_address(base: u64, offset: u64) -> Option<u64> {
     base.checked_add(offset).filter(|_| base != 0)
 }
 
+#[derive(Clone, Copy)]
+struct AllocationSize {
+    epoch: u64,
+    mapping: u64,
+    scratch: u64,
+    count: u16,
+}
+
+thread_local! {
+    static ALLOCATION_SIZE: Cell<Option<AllocationSize>> = const { Cell::new(None) };
+}
+
+fn capture_allocation_size(args: &HookArgs<'_>, reader: &Capture<State>) -> Result<(), CaptureFailure> {
+    // RAX is the count after (end - begin) >> 3 and before the
+    // displaced shl/lea compute the allocation's 20 * count bytes.
+    ALLOCATION_SIZE.set(u16::try_from(args.gpr(0)).ok().map(|count| AllocationSize {
+        epoch: args.epoch, mapping: reader.mapping(), scratch: args.gpr(15), count,
+    }));
+    Ok(())
+}
+
 fn capture_allocation(args: &HookArgs<'_>, reader: &Capture<State>) -> Result<(), CaptureFailure> {
     let Some(book) = PUBLICATIONS.get() else { return Ok(()); };
     let scratch = args.gpr(15);
     let base = args.gpr(0) & ADDRESS_MASK;
     let epoch = args.epoch;
-    let allocation = Allocation { scratch, base, epoch, mapping: reader.mapping(), generation: book.generation() };
+    let size = ALLOCATION_SIZE.take().filter(|size| {
+        size.scratch == scratch && size.epoch == epoch && size.mapping == reader.mapping()
+    });
+    // An unmatched return invalidates the older stamp for this scratch.
+    let allocation = size.map(|size| Allocation {
+        scratch, base, epoch, mapping: size.mapping, generation: book.generation(), count: size.count,
+    });
     if book.allocation(scratch).try_update(|slot| {
         if slot.is_none_or(|previous| previous.epoch <= epoch) {
-            *slot = Some(allocation);
+            *slot = allocation;
         }
     }).is_none() {
         book.lost_epoch.fetch_max(epoch, Ordering::Release);
@@ -527,6 +558,7 @@ fn capture_publication(args: &HookArgs<'_>, reader: &Capture<State>) -> Result<(
     let caller = args.entry_rsp().and_then(|at| reader.read(at)).map(u64::from_le_bytes);
     let image = crate::jobidle::image_base();
     if caller.is_none() {
+        book.lost_epoch.fetch_max(epoch, Ordering::Release);
         failed(&PUBLICATION_FAILURES, epoch, Failure::Read);
         return Ok(());
     }
@@ -553,9 +585,8 @@ fn capture_publication(args: &HookArgs<'_>, reader: &Capture<State>) -> Result<(
             Some(allocation)
         }).ok_or(Failure::Busy)?.ok_or(Failure::NoAllocation)?;
         let count_now = count(args.gpr(14), 0x50)?;
-        let allocated = count(read(builder, 0)?, 0x80)?;
         let size = usize::from(count_now) * RECORD_BYTES;
-        if count_now > allocated || Range::new(base, size as u64).is_none() {
+        if count_now > allocation.count || Range::new(base, size as u64).is_none() {
             return Err(Failure::Bounds);
         }
         let target = target.get_mut(..size).ok_or(Failure::Capacity)?;
@@ -781,7 +812,7 @@ mod tests {
     #[test]
     fn copy_freezes_sparse_records_and_refuses_retirement_or_reuse() {
         let book = Publications::new();
-        let allocation = Allocation { scratch: 2, base: 0x4000, epoch: 1, mapping: 7, generation: 1 };
+        let allocation = Allocation { scratch: 2, base: 0x4000, epoch: 1, mapping: 7, generation: 1, count: 71 };
         let publication = Publication { section: 0x1000, allocation, generation: 2, count: 71 };
         book.store(publication.section, 1, |bytes| {
             for (word, output) in [37u32, 1, 10, (-8i32) as u32, 55].into_iter()

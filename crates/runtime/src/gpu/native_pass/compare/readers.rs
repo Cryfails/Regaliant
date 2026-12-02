@@ -145,7 +145,7 @@ impl Rows {
     pub(super) fn unresolved(&self) -> bool {
         self.rows.iter().any(|row| row.members.required() == 0
             || row.members.not_readable != 0 || row.members.unknown_since_enable != 0
-            || row.members.different != 0)
+            || row.members.different != 0 || row.members.coverage_gap != 0)
     }
 
     pub(super) fn render(self, label: &str, epoch: u64, flips: usize, complete: bool, out: &mut String) {
@@ -163,7 +163,11 @@ impl Rows {
                 1 => *row.reasons.first_key_value().unwrap().0,
                 _ => ("multiple", next_rva),
             };
-            let annotation = if matches!(source, Source::HeaderPair) { " witness=same_origin" } else { "" };
+            let annotation = match (source, row.field.lower) {
+                (Source::HeaderPair, _) => " witness=same_origin",
+                (_, LowerLeaf::RawArgument(_)) => " source=copy",
+                _ => "",
+            };
             for (unit, value) in [("member", row.members), ("walk", row.walks)] {
                 let _ = writeln!(out,
                     "NPASS FIELD unit={unit} field={name} class={} reason={reason} next_rva={next:#x} required={} equal={} different={} not_readable={} coverage_gap={} absent=0 inapplicable=0 unknown_since_enable={} slot={slot:?} face={face:?}{annotation}",

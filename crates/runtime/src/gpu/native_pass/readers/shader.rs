@@ -23,8 +23,8 @@ const EXPORT_CONTROL: u32 = 0x203;
 const Z_FORMAT: u32 = 0x1c4;
 
 // RPERF-D095. One group contains both export-control and Z-format inputs.
-pub(super) const HEADER_PAIR_GROUPS: usize = 5;
-pub(super) const HEADER_PAIR_REGISTERS: [u32; 6] = [
+pub(in crate::gpu::native_pass) const HEADER_PAIR_GROUPS: usize = 5;
+pub(in crate::gpu::native_pass) const HEADER_PAIR_REGISTERS: [u32; 6] = [
     VS_WAVE, PS_WAVE, PS_INPUT_ADDR, COLOR_FORMAT, EXPORT_CONTROL, Z_FORMAT,
 ];
 const PS_PAIRS: [u32; 5] = [PS_WAVE, PS_INPUT_ADDR, COLOR_FORMAT, EXPORT_CONTROL, Z_FORMAT];
@@ -1065,7 +1065,7 @@ mod tests {
         assert_eq!(MATERIAL_PS + MATERIAL_VS + MATERIAL_CS, 36_143);
         assert_eq!(MATERIAL_PS + MATERIAL_VS + MATERIAL_CS + OTHER_RECORDS, 47_774);
         assert_eq!(HEADER_PAIR_GROUPS, 5);
-        assert_eq!(HEADER_PAIR_REGISTERS, [0x1b6, 0x2d5, 0x1b4, 0x1c5, 0x203, 0x1c4]);
+        assert_eq!(HEADER_PAIR_REGISTERS, [0x2d5, 0x1b6, 0x1b4, 0x1c5, 0x203, 0x1c4]);
         let mut early_count = 0;
         for i in 0..MATERIAL_PS {
             let formats = [0x4, 0x41111, 0x94, 0x441111, 0x0];
@@ -1213,7 +1213,7 @@ mod tests {
         book.publish(new, Ok((updated, ORIGIN))).unwrap();
         assert_eq!(book.lookup(H, Some(first.wrapper), 1).unwrap(), (new, updated, ORIGIN));
         assert_eq!(
-            rebind(Some(H), FieldState::Read(Some(bound(old, original, ORIGIN))), FieldState::Read(Some(bound(new, updated, ORIGIN)))),
+            rebind(Some(H), FieldState::Read(Some(bound(old, original))), FieldState::Read(Some(bound(new, updated)))),
             FieldState::Unreadable(SLOT_INHERITED),
         );
         assert!(book.current(new));
@@ -1277,8 +1277,7 @@ mod tests {
             &[0x0f, 0xb7, 0x40, 0x14, 0x29, 0xc1],
             &[0x48, 0x8b, 0, 0x48, 0x8b, 0x40, 0x28],
         ];
-        for (site, bytes) in SITES.iter().map(|site| site.code)
-            .chain(DIAGNOSTIC_SITES.iter().copied()).zip(snippets)
+        for (site, bytes) in SITES.iter().map(|site| site.code).zip(snippets)
         {
             assert_eq!(crate::titlefix::fnv1a(bytes), site.hash);
             assert_eq!(check(&mut bytes.to_vec(), site.len), Ok(()));

@@ -779,7 +779,7 @@ impl Book {
 
     fn handover_nested(&self, producer: u64, reset: u64) -> bool {
         for slot in self.open_slots(producer) {
-            if slot.update(|outer| {
+            if slot.mailbox.update(|outer| {
                 if outer.id.producer != producer || outer.reset != reset || !outer.handover {
                     return false;
                 }

@@ -48,7 +48,9 @@ fn thread() -> Option<&'static [AtomicU64; THREAD_WORDS]> {
 // vector-save-through-restore delta after both timing reads.
 pub(in crate::gpu::native_pass) fn thread_diversion(counter_ticks: u64) -> *const u64 {
     thread().map_or(std::ptr::null(), |totals| {
-        totals[2].fetch_add(counter_ticks, Relaxed);
+        if counter_ticks != 0 {
+            totals[2].fetch_add(counter_ticks, Relaxed);
+        }
         totals[0].as_ptr() as *const u64
     })
 }

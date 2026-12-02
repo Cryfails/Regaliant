@@ -197,6 +197,9 @@ pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
     let intervals = arm_intervals(intervals)?;
     require_measurement()?;
     let (label, level, rcs, sample, reader_capture, reader_disables) = arm_settings(label).ok_or(USAGE)?;
+    if level == 3 && intervals != SHORT_INTERVALS {
+        return Err(USAGE);
+    }
     let mut control = CONTROL.lock();
     if [
         tune::native_pass(),

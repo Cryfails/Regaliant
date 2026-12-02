@@ -159,9 +159,16 @@ fn origin_slot(program: u64) -> Option<&'static OriginSlot> {
     SHADER_ORIGINS.get()?.get((key >> (64 - SHADER_ORIGIN_SLOTS.ilog2())) as usize)
 }
 
+#[inline]
 pub(crate) fn record_shader_origin(program: u64, header: u64) {
     let epoch = super::readers::capture_epoch();
-    if epoch == 0 { return; }
+    if epoch != 0 {
+        record_shader_origin_active(program, header, epoch);
+    }
+}
+
+#[cold]
+fn record_shader_origin_active(program: u64, header: u64, epoch: u64) {
     let Some(slot) = origin_slot(program) else { return; };
     let origin = ShaderOrigin { header, at: crate::gpu::flightrec::now() };
     if slot.try_update(|slot| *slot = Some((program, epoch, origin))).is_none() {

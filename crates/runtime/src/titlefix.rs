@@ -1192,7 +1192,8 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
                 p.hook(rva, ranges, cb_init_dispatch as *const () as u64, 2).map(|_| ())
             } else {
                 p.hook_group(ranges, &[crate::patch::GatedHook {
-                    rva, len: f.from.0, handler: crate::engine::handover_cb_init, arg: 0,
+                    rva, len: f.from.0,
+                    handler: crate::patch::GatedHandler::Registers(crate::engine::handover_cb_init), arg: 0,
                     gate: Some((crate::gpu::native_pass::handover::init_gate_address(), u32::MAX)),
                     timing: None,
                 }]).map_err(|(_, reason)| reason)

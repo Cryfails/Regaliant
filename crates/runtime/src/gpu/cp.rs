@@ -8907,21 +8907,20 @@ impl Cp {
         let id_enable = p(3) & (1 << 31) != 0;
         let mut count = p(4);
         let mut observed_count = obs::U;
+        let mut count_unreadable = false;
         let mut count_src = format!("max {count}");
         MDI_PACKETS.fetch_add(1, Ordering::Relaxed);
         if p(3) & (1 << 30) != 0 {
             MDI_COUNT_FROM_MEMORY.fetch_add(1, Ordering::Relaxed);
             // The count may have been written by earlier GPU work.
             let ca = addr64(p(5), p(6));
-            if obs::level() != 0 {
-                observed_count = ca;
-            }
             self.sync_reads_ind(&[(ca, 4)], IAS_MCOUNT);
             let mem = if valid(ca, 4) { Some(unsafe { rd32(ca) }) } else { None };
             count_src = format!("max {count}, memory {ca:#x} = {mem:?}");
             count = mem.map_or(0, |m| count.min(m));
-            if mem.is_none() {
-                obs::execution::note_disposition(obs::code::kind::DRAW, obs::code::disposition::INVALID);
+            if obs::level() != 0 {
+                observed_count = ca;
+                count_unreadable = mem.is_none();
             }
         }
         let capturing = super::capture::capturing();
@@ -8952,8 +8951,13 @@ impl Cp {
             let parent = obs::current();
             if parent != 0 {
                 let _excluded = obs::timing::exclude();
-                let record = obs::execution::Record { ordinal: obs::U, args: obs::U, arg_bytes: obs::U, count: observed_count, cardinality: 0 };
-                record.outcome(parent, obs::code::kind::DRAW, obs::code::disposition::NO_OP, obs::U, obs::U);
+                let (cardinality, disposition) = if count_unreadable {
+                    (obs::U, obs::code::disposition::INVALID)
+                } else {
+                    (0, obs::code::disposition::NO_OP)
+                };
+                let record = obs::execution::Record { ordinal: obs::U, args: obs::U, arg_bytes: obs::U, count: observed_count, cardinality };
+                record.outcome(parent, obs::code::kind::DRAW, disposition, obs::U, obs::U);
             }
         }
         obs::timing::mark_if_enabled(super::core2::rcsc::C_IND);
@@ -10776,13 +10780,14 @@ impl Cp {
             self.note("RELEASE_MEM with GDS data ignored");
         }
         let write = matches!(data_sel, 1..=4);
+        if write && !valid(a, 8) {
+            obs::execution::note_disposition(obs::code::kind::SIDE_EFFECT, obs::code::disposition::INVALID);
+            crate::error!("gpu[{}]: RELEASE_MEM to {a:#x} outside guest memory", self.name);
+            return;
+        }
         if obs::level() != 0 {
             let bytes = match data_sel { 1 => 4, 2..=4 => 8, _ => 0 };
             obs::execution::side_effect(op::RELEASE_MEM.into(), &[a, bytes, int_sel.into(), data_sel.into(), ctx.into()]);
-        }
-        if write && !valid(a, 8) {
-            crate::error!("gpu[{}]: RELEASE_MEM to {a:#x} outside guest memory", self.name);
-            return;
         }
         let (name, at) = (self.name.clone(), self.cur_packet);
         let track = matches!(data_sel, 1 | 2) && (int_sel == 0 || int_sel == 3) && self.self_lbl_on();

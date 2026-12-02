@@ -489,7 +489,8 @@ pub(super) fn commit(c: &mut Committer, cp: &mut Cp, p: &Arc<Piece>, mut out: Re
     sc_add(SC_PIECES, 1);
     // Check 0.
     let tsu = tsc();
-    c.submit_open(cp, tsu, lvl, None);
+    let any_batches = out.segs.iter().any(|s| s.packed.as_ref().is_some_and(|pk| pk.has_batches()));
+    c.submit_open(cp, tsu, lvl, Some(any_batches), true);
     po_add(PO_SUBMIT, tsu);
     let upto = out.stopped.unwrap_or(p.to);
     let rwlog: Arc<WLog> = Arc::new(std::mem::take(&mut out.writes.wlog));
@@ -553,6 +554,10 @@ pub(super) fn commit(c: &mut Committer, cp: &mut Cp, p: &Arc<Piece>, mut out: Re
             let c42 = c42_mark();
             cp.core2_run(at, ((next - at) / 4) as u32, p.depth, p.top_buf, nbufs);
             c42_add(C42_SEG_RUN, c42);
+            if super::sub::level() >= 1 {
+                // (Lane SUB: a run came after the last push.)
+                c.sub_whole = false;
+            }
             if let Some(b) = before {
                 if !cp.core2_chunk_same(&b) {
                     sc_add(SC_STATE, 1);
@@ -570,7 +575,7 @@ pub(super) fn commit(c: &mut Committer, cp: &mut Cp, p: &Arc<Piece>, mut out: Re
             }
             // The committer's own open batch comes before this segment's batches in the stream.
             let ts = tsc();
-            let empty = c.submit_open(cp, ts, lvl, None);
+            let empty = c.submit_open(cp, ts, lvl, Some(seg.packed.as_ref().is_some_and(|pk| pk.has_batches())), true);
             sy_add(SY_SUBMIT, ts);
             if empty {
                 sy_add(SY_SUBMIT_EMPTY, ts);
@@ -617,9 +622,14 @@ pub(super) fn commit(c: &mut Committer, cp: &mut Cp, p: &Arc<Piece>, mut out: Re
             let _who = exec::who_scope(Who::Piece(p.id));
             forward::publish_chunk(seg.fwd.take(), || std::borrow::Cow::Borrowed(&seg.writes), |_| 0);
             if let Some(pk) = seg.packed.take() {
+                let had = pk.has_batches();
                 let c42 = c42_mark();
                 let (_, last) = exec::push_packed(pk);
                 c42_add(C42_SEG_PUSH, c42);
+                if super::sub::level() >= 1 {
+                    // (Lane SUB: the last thing the committer did was push a recorded segment with batches.)
+                    c.sub_whole = had;
+                }
                 if let Some(seq) = last {
                     // (This queue's later work follows these batches; the state is adopted at the end.)
                     cp.core2_depend(seq);

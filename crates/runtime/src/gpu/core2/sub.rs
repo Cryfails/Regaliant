@@ -31,7 +31,8 @@ const S_SLOT_CP_N: usize = 18;
 const S_SLOT_CMD_NS: usize = 19;
 const S_SLOT_CMD_N: usize = 20;
 const N_SC: usize = 21;
-static SC: [AtomicU64; N_SC] = [const { AtomicU64::new(0) }; N_SC];
+/// The second set of the same counters, for the submits of the committer's segment loop (`segment::commit`).
+static SC: [AtomicU64; 2 * N_SC] = [const { AtomicU64::new(0) }; 2 * N_SC];
 
 #[inline]
 fn add(i: usize, n: u64) {
@@ -60,46 +61,48 @@ pub fn reset() {
 /// notes). `after_cmds`: the committer ran commands since the last one. `mix`: what the open batch held
 /// before the call (CP writes, labels, commands, other GPU work, `submit_request`). `open_whole`: the batch
 /// was begun by a run right after a whole recorded piece. `waits`: a run had waits. `slot`: slot wait ns and
-/// count of the runs since the last check 0. `had`: the result has batches.
-pub(super) fn note_check0(after_cmds: bool, cyc: u64, parts: [u64; 4], mix: [u64; 5], open_whole: bool, waits: bool, slot: (u64, u64), had: bool) {
+/// count of the runs since the last check 0. `had`: the result has batches (from the segment loop: the
+/// segment, or the union of the segments, has). `seg`: counted in the segment loop's set.
+pub(super) fn note_check0(seg: bool, after_cmds: bool, cyc: u64, parts: [u64; 4], mix: [u64; 5], open_whole: bool, waits: bool, slot: (u64, u64), had: bool) {
+    let o = if seg { N_SC } else { 0 };
     if after_cmds {
-        add(S_CMD_N, 1);
-        add(S_CMD_CYC, cyc);
-        add(S_SLOT_CMD_NS, slot.0);
-        add(S_SLOT_CMD_N, slot.1);
+        add(o + S_CMD_N, 1);
+        add(o + S_CMD_CYC, cyc);
+        add(o + S_SLOT_CMD_NS, slot.0);
+        add(o + S_SLOT_CMD_N, slot.1);
         return;
     }
-    add(S_CP_N, 1);
-    add(S_CP_CYC, cyc);
+    add(o + S_CP_N, 1);
+    add(o + S_CP_CYC, cyc);
     for (k, &p) in parts.iter().enumerate() {
-        add(S_PART + k, p);
+        add(o + S_PART + k, p);
     }
-    add(S_WRITES, mix[0]);
-    add(S_LABELS, mix[1]);
+    add(o + S_WRITES, mix[0]);
+    add(o + S_LABELS, mix[1]);
     let pure = mix[0] > 0 && mix[2] == 0 && mix[3] == 0;
     if mix[3] > 0 {
-        add(S_OTHER, 1);
+        add(o + S_OTHER, 1);
     }
     if mix[2] > 0 {
-        add(S_CMDS, 1);
+        add(o + S_CMDS, 1);
     }
     if pure {
-        add(S_PURE, 1);
+        add(o + S_PURE, 1);
     }
     if open_whole {
-        add(S_WHOLE, 1);
+        add(o + S_WHOLE, 1);
         if pure && !waits {
-            add(S_WHOLE_PURE, 1);
+            add(o + S_WHOLE_PURE, 1);
         }
     }
     if mix[4] != 0 {
-        add(S_REQ, 1);
+        add(o + S_REQ, 1);
     }
     if !had {
-        add(S_NOBATCH, 1);
+        add(o + S_NOBATCH, 1);
     }
-    add(S_SLOT_CP_NS, slot.0);
-    add(S_SLOT_CP_N, slot.1);
+    add(o + S_SLOT_CP_NS, slot.0);
+    add(o + S_SLOT_CP_N, slot.1);
 }
 
 /// Whether anything counted (the line prints).
@@ -112,13 +115,21 @@ pub fn report(flips: f64, hz: f64) -> Option<String> {
     if !active() {
         return None;
     }
-    let per = |i: usize| c(i) as f64 / flips;
-    let ms = |i: usize| c(i) as f64 * 1e3 / hz / flips;
-    let nsms = |i: usize| c(i) as f64 / 1e6 / flips;
-    let mean = |s: usize| c(s) as f64 / (c(S_CP_N).max(1)) as f64;
-    Some(format!(
-        "check-0 submits (tune core2_sub {}): CP-only a flip {:.1} ({:.2} ms: close {:.2}, deferred-write wait {:.2}, push {:.2}, notes {:.2}), after committer commands a flip {:.1} ({:.2} ms); CP-only batches: CP writes (mean) {:.1}, labels (mean) {:.1}, with other GPU work {:.1}, with commands {:.1}, pure CP writes {:.1}, begun right after a whole recorded piece {:.1} (of them pure with no wait {:.1}), a label another queue waits on {:.1}, before a result with no batches {:.1}; slot waits ms a flip in the runs that filled them: CP-only {:.2} (n {:.1}), after committer commands {:.2} (n {:.1})",
-        level(),
+    let mut line = format!("check-0 submits (tune core2_sub {}): {}", level(), body(0, flips, hz));
+    if c(N_SC + S_CP_N) != 0 || c(N_SC + S_CMD_N) != 0 {
+        line.push_str(&format!("; check-0 submits in the segment loop: {}", body(N_SC, flips, hz)));
+    }
+    Some(line)
+}
+
+/// One set of the lane's counters as text (`o` 0: `commit_piece`'s check 0; `N_SC`: the segment loop's).
+fn body(o: usize, flips: f64, hz: f64) -> String {
+    let per = |i: usize| c(o + i) as f64 / flips;
+    let ms = |i: usize| c(o + i) as f64 * 1e3 / hz / flips;
+    let nsms = |i: usize| c(o + i) as f64 / 1e6 / flips;
+    let mean = |s: usize| c(o + s) as f64 / (c(o + S_CP_N).max(1)) as f64;
+    format!(
+        "CP-only a flip {:.1} ({:.2} ms: close {:.2}, deferred-write wait {:.2}, push {:.2}, notes {:.2}), after committer commands a flip {:.1} ({:.2} ms); CP-only batches: CP writes (mean) {:.1}, labels (mean) {:.1}, with other GPU work {:.1}, with commands {:.1}, pure CP writes {:.1}, begun right after a whole recorded piece {:.1} (of them pure with no wait {:.1}), a label another queue waits on {:.1}, before a result with no batches {:.1}; slot waits ms a flip in the runs that filled them: CP-only {:.2} (n {:.1}), after committer commands {:.2} (n {:.1})",
         per(S_CP_N),
         ms(S_CP_CYC),
         ms(S_PART),
@@ -140,5 +151,5 @@ pub fn report(flips: f64, hz: f64) -> Option<String> {
         per(S_SLOT_CP_N),
         nsms(S_SLOT_CMD_NS),
         per(S_SLOT_CMD_N)
-    ))
+    )
 }

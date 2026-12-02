@@ -347,7 +347,7 @@ pub struct Committer {
     /// Lane SUB (`tune core2_sub` 1 or more, counting only): the last thing the committer did was push a whole
     /// recorded piece that had batches; the open batch was begun by a run right after that; a run since the
     /// last check 0 had waits; the slot wait (ns, count) of the runs since the last check 0.
-    sub_whole: bool,
+    pub(super) sub_whole: bool,
     sub_open_whole: bool,
     sub_waits: bool,
     sub_slot: (u64, u64),
@@ -741,9 +741,9 @@ impl Committer {
     /// does this before each segment after a committer-packet run (`segment::commit`).
     ///
     /// `had` (lane SUB): Some(whether the recorded result has batches) at a piece's check 0 in
-    /// `commit_piece`, counted by `sub::note_check0` at `tune core2_sub` 1 or more; None from the segment
-    /// loop (not counted by content there; the SUB flags are still cleared).
-    pub(super) fn submit_open(&mut self, cp: &mut Cp, t0: u64, lvl: u64, had: Option<bool>) -> bool {
+    /// `commit_piece`, counted by `sub::note_check0` at `tune core2_sub` 1 or more; from the segment loop
+    /// (`seg`) the same, in the set of the segment loop (`had`: the segment, or all of them, has batches).
+    pub(super) fn submit_open(&mut self, cp: &mut Cp, t0: u64, lvl: u64, had: Option<bool>, seg: bool) -> bool {
         // (Lane SUB: `tune core2_sub`, read once for the check.)
         let sl = sub::level();
         SUBMIT_CALLS.fetch_add(1, Ordering::Relaxed);
@@ -759,7 +759,7 @@ impl Committer {
                 let parts = cp.core2_submit_split();
                 c42_add(C42_ELSE, c42);
                 let cyc = tsc().wrapping_sub(t0);
-                sub::note_check0(self.cmds_open, cyc, parts, mix, self.sub_open_whole, self.sub_waits, self.sub_slot, had);
+                sub::note_check0(seg, self.cmds_open, cyc, parts, mix, self.sub_open_whole, self.sub_waits, self.sub_slot, had);
                 if lvl >= 1 {
                     oth::note_submit(self.cmds_open, cyc);
                 }
@@ -859,7 +859,7 @@ impl Committer {
         // check-0 count.)
         let sl = sub::level();
         let had = packed.has_batches();
-        self.submit_open(cp, tsu, lvl, Some(had));
+        self.submit_open(cp, tsu, lvl, Some(had), false);
         po_add(PO_SUBMIT, tsu);
         // (The recorded part: the packets before where the recorder stopped; the rest is the committer's.)
         let upto = out.stopped.unwrap_or(p.to);

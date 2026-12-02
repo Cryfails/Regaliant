@@ -685,7 +685,7 @@ pub mod tune {
 
     /// Core2 (lane C42): the committer's own batch-slot waits. 0 (default): nothing. 1: count only (the
     /// wait time in the run phase by source, and elsewhere). 2: also the slot waits by holder (lane SLT);
-    /// 3: also the committer's slots grow to 24; 4: to 40 (the cap reaches 24 and 40 since lane SLT4:
+    /// 3: also the committer's slots grow to 24; 4: to 40; 5: to 64; 6: to 96 (the cap reaches 24 and 40 since lane SLT4:
     /// `slot_limit` starts at `exec::C42_RING_MAX`). Env `DS_CORE2_C42`. (Entry 305.)
     #[inline]
     pub fn core2_c42() -> u64 {

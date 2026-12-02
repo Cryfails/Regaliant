@@ -2,10 +2,18 @@
 
 use std::fmt;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::desc;
 mod game;
 mod predict;
+pub(super) mod span;
+
+pub(crate) use span::{
+    ACTIVE_WALKS, ADMISSION, LIFETIMES, cancel_fiber, cb_init_hook, exposed,
+    gate_address, grow_attempt, lifetimes_active, new_fiber_lifetime,
+    publish_section_hook, retire_section_hook, walk_entry_hook, walk_exit_hook, SubmitEntry, sealing_active,
+};
 pub(crate) mod report;
 
 struct BootRequest {
@@ -15,6 +23,7 @@ struct BootRequest {
 
 static BOOT_REQUEST: OnceLock<BootRequest> = OnceLock::new();
 static REJECTED_SITE: OnceLock<u64> = OnceLock::new();
+static INSTALLED: AtomicBool = AtomicBool::new(false);
 
 pub(super) const fn valid_level(level: u64) -> bool {
     level <= 1
@@ -58,10 +67,12 @@ pub(crate) fn reject_site(rva: u64, reason: &str) {
     }
 }
 
-pub(crate) fn preflight_complete() {
+pub(crate) fn install_ready() {
+    span::install();
     super::flightrec::measurement_enable(super::flightrec::MeasurementOwner::NativePass, true);
+    INSTALLED.store(true, Ordering::Release);
     if boot_request().level == Some(1) {
-        crate::warn!("{}", LevelError::CheckUnavailable);
+        let _ = set_level(1);
     }
 }
 
@@ -102,9 +113,17 @@ pub(crate) fn set_level(level: u64) -> Result<(), LevelError> {
         if let Some(&rva) = REJECTED_SITE.get() {
             return Err(LevelError::Site(rva));
         }
-        return Err(if requested_at_boot() { LevelError::CheckUnavailable } else { LevelError::Unprepared });
+        if !INSTALLED.load(Ordering::Acquire) {
+            return Err(if requested_at_boot() { LevelError::CheckUnavailable } else { LevelError::Unprepared });
+        }
+        super::tune::store_native_pass(1);
+        span::admission(true);
+    } else {
+        if INSTALLED.load(Ordering::Relaxed) {
+            span::admission(false);
+        }
+        super::tune::store_native_pass(0);
     }
-    super::tune::store_native_pass(level);
     Ok(())
 }
 

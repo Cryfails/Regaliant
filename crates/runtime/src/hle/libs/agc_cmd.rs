@@ -563,6 +563,7 @@ unsafe fn patch_reg_addr(cmd: u64, regs: u64) -> i32 {
     let observe = obs::capture(obs::group::PACKETS);
     let before = if observe { upper::pair32(cmd, 4) } else { (U, U) };
     let (low, high) = (lo(regs), hi(regs));
+    crate::gpu::native_pass::exposed(cmd.saturating_add(4), Some(8));
     unsafe {
         *dw(cmd, 1) = low;
         *dw(cmd, 2) = high;
@@ -579,6 +580,7 @@ unsafe fn patch_reg_count(cmd: u64, n: u32, add: bool) -> i32 {
         return ERR_INVALID;
     }
     let observe = obs::capture(obs::group::PACKETS);
+    crate::gpu::native_pass::exposed(cmd, None);
     if add {
         let p = unsafe { dw(cmd, 3) };
         let before = unsafe { *p };
@@ -968,6 +970,8 @@ sysv! {
             *range = cmd + 4;
             *range.add(1) = count4 + 4;
         }
+        let (exposed, bytes) = (*range, *range.add(1));
+        crate::gpu::native_pass::exposed(exposed, Some(bytes));
         if obs::capture(obs::group::PACKETS) {
             if kind != 0 {
                 payload_query(cmd.checked_add(8).unwrap_or(U), count4);
@@ -984,6 +988,7 @@ sysv! {
         if out.is_null() || cmd == 0 { return ERR_INVALID; }
         let addr = if kind != 0 { cmd + 8 } else { cmd + 4 };
         *out = addr;
+        crate::gpu::native_pass::exposed(addr, None);
         if obs::capture(obs::group::PACKETS) {
             payload_query(addr, U);
         }

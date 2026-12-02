@@ -38,6 +38,7 @@ pub(crate) fn reset() -> Result<(), &'static str> {
     let mut control = CONTROL.lock();
     EPOCH.store(0, Ordering::Release);
     control.active = None;
+    super::span::reset();
     Ok(())
 }
 

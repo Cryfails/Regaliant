@@ -974,25 +974,60 @@ const NATIVE_PASS_SITES: [(u64, usize, u64); 5] = [
     (0x1d0a4fb, 7, 0xea3ec3f71d77b206),
 ];
 
-fn preflight_native_pass(p: &crate::patch::Patcher, ranges: &[(u64, u64)]) {
-    use crate::gpu::native_pass;
+const CB_INIT_SITE: usize = 0x1d0a4fb;
+const CB_OBSERVE: u32 = 1;
+const CB_KCO: u32 = 2;
 
-    if !native_pass::requested_at_boot() {
-        return;
+extern "sysv64" fn shared_cb_init(regs: *const u64, consumers: u32) {
+    crate::gpu::native_pass::cb_init_hook(regs, 0);
+    if consumers & CB_OBSERVE != 0 && obs::history(group::HISTORY) {
+        crate::engine::observe_cb_init(regs, 0);
     }
-    for (rva, len, expected) in NATIVE_PASS_SITES {
+    if consumers & CB_KCO != 0 {
+        crate::engine::cb_init_hook(regs, 0);
+    }
+}
+
+fn install_native_pass(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)], observe_boot: bool) -> bool {
+    use crate::gpu::native_pass as np;
+    use crate::patch::GatedHook;
+
+    if !np::requested_at_boot() {
+        return false;
+    }
+    for &(rva, len, expected) in &NATIVE_PASS_SITES {
         let rel = rva as usize;
-        let actual = p.image.get(rel..rel + len).map(fnv1a);
-        if actual != Some(expected) {
-            native_pass::reject_site(rva, "fingerprint mismatch");
-            return;
-        }
-        if let Err(reason) = p.preflight_hook_span(rva, len, ranges) {
-            native_pass::reject_site(rva, &reason);
-            return;
+        if p.image.get(rel..rel + len).map(fnv1a) != Some(expected) {
+            np::reject_site(rva, "fingerprint mismatch");
+            return false;
         }
     }
-    native_pass::preflight_complete();
+
+    let mut consumers = 0;
+    if observe_boot { consumers |= CB_OBSERVE; }
+    if selected(Some("DS_KCO")) { consumers |= CB_KCO; }
+    let handlers: [HookHandler; 5] = [
+        np::walk_entry_hook, np::walk_exit_hook, np::publish_section_hook,
+        np::retire_section_hook, shared_cb_init,
+    ];
+    let masks = [np::ADMISSION, np::ACTIVE_WALKS, np::LIFETIMES, np::LIFETIMES, np::LIFETIMES];
+    let address = np::gate_address();
+    let hooks: [GatedHook; 5] = std::array::from_fn(|i| {
+        let (rva, len, _) = NATIVE_PASS_SITES[i];
+        let shared = i == 4 && consumers != 0;
+        GatedHook { rva, len, handler: handlers[i], arg: if shared { consumers } else { 0 },
+            gate: (!shared).then_some((address, masks[i])) }
+    });
+    match p.hook_group(ranges, &hooks) {
+        Ok(()) => {
+            np::install_ready();
+            true
+        }
+        Err((rva, reason)) => {
+            np::reject_site(rva, &reason);
+            false
+        }
+    }
 }
 
 /// Applies the fixes to the main executable (`ranges`: its functions, for
@@ -1000,12 +1035,14 @@ fn preflight_native_pass(p: &crate::patch::Patcher, ranges: &[(u64, u64)]) {
 pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
     use crate::gpu::native_observe::visibility as vis;
 
-    preflight_native_pass(p, ranges);
     let observe_boot = crate::gpu::native_observe::boot_level() != 0;
     if observe_boot {
         vis::set_title_image(p.base, p.image.len() as u64);
     }
     if std::env::var("DS_TITLEFIX").ok().as_deref() == Some("0") {
+        if crate::gpu::native_pass::requested_at_boot() {
+            crate::gpu::native_pass::reject_site(NATIVE_PASS_SITES[0].0, "DS_TITLEFIX=0");
+        }
         if observe_boot {
             let sites = FIXES.iter().filter_map(|f| match &f.change {
                 Change::Observe { at, .. } | Change::ObserveShared { at, .. } | Change::ObserveDepth { at } => Some(native_site(p, f, *at, false)),
@@ -1024,8 +1061,23 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
     if observe_boot {
         crate::gpu::native_observe::upper::prepare_callers(p.base, p.image, ranges);
     }
+    let np_installed = install_native_pass(p, ranges, observe_boot);
     let mut sites = Vec::new();
     for (i, f) in FIXES.iter().enumerate() {
+        if np_installed && f.offset == CB_INIT_SITE {
+            let legacy = selected(Some("DS_KCO"));
+            if observe_boot {
+                sites.push(NativeSite {
+                    rva: CB_INIT_SITE as u64, expected_hash: f.from.1, actual_hash: Some(f.from.1),
+                    checked_bytes: f.from.0, installed: true, legacy_selected: legacy,
+                });
+            }
+            if legacy {
+                APPLIED[i].store(true, Ordering::Relaxed);
+                crate::info!("title fix '{}' at eboot+{:#x} ({}): {}", f.name, f.offset, f.kind, f.why);
+            }
+            continue;
+        }
         let (observe, legacy, mut site) = match &f.change {
             Change::ObserveDepth { at } => {
                 let legacy = selected(f.only_with);

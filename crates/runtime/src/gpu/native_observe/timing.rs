@@ -164,7 +164,7 @@ pub(in crate::gpu) fn mark(class: u8) {
 }
 
 pub(in crate::gpu) fn mark_if_enabled(class: u8) {
-    if super::level() != 0 {
+    if super::history(super::group::LOWER) {
         mark(class);
     }
 }
@@ -194,5 +194,5 @@ pub(in crate::gpu) fn exclude() -> Option<Exclusion> {
 }
 
 pub(in crate::gpu) fn exclude_if_enabled() -> Option<Exclusion> {
-    if super::level() != 0 { exclude() } else { None }
+    if super::history(super::group::LOWER) { exclude() } else { None }
 }

@@ -271,12 +271,11 @@ impl<'a> Patcher<'a> {
 
     /// Observer-only hook. The zero path skips the callback and shares the
     /// original displaced instructions with the active path.
-    pub(crate) fn hook_native_observe(&mut self, rel: u64, ranges: &[(u64, u64)], handler: u64, arg: u32) -> Result<u64, String> {
-        let word = crate::gpu::tune::native_observe_word() as u64;
-        self.hook_inner(rel, ranges, handler, arg, Some(word), true)
+    pub(crate) fn hook_native_observe(&mut self, rel: u64, ranges: &[(u64, u64)], handler: u64, arg: u32, group: u32) -> Result<u64, String> {
+        self.hook_inner(rel, ranges, handler, arg, Some(group), true)
     }
 
-    fn hook_inner(&mut self, rel: u64, ranges: &[(u64, u64)], handler: u64, arg: u32, gate: Option<u64>, observe: bool) -> Result<u64, String> {
+    fn hook_inner(&mut self, rel: u64, ranges: &[(u64, u64)], handler: u64, arg: u32, gate: Option<u32>, observe: bool) -> Result<u64, String> {
         use iced_x86::code_asm::*;
         let len = self.displaced_len(rel, ranges)?;
         let at = self.base + rel;
@@ -287,13 +286,27 @@ impl<'a> Patcher<'a> {
             a.lea(rsp, ptr(rsp - 0x80))?; // System V red zone
             let mut disabled = a.create_label();
             let mut replay = a.create_label();
-            if let Some(word) = gate {
+            if let Some(group) = gate {
+                use crate::gpu::native_observe as obs;
                 a.pushfq()?;
                 a.push(rax)?;
-                a.mov(rax, word)?;
-                a.mov(rax, ptr(rax))?;
-                a.test(rax, rax)?;
+                a.mov(rax, obs::group_word())?;
+                a.mov(eax, dword_ptr(rax))?;
+                a.test(eax, group)?;
                 a.jz(disabled)?;
+                if group & (obs::group::HISTORY | obs::group::RESOURCES) != 0 {
+                    let mut ready = a.create_label();
+                    a.test(eax, obs::ISOLATED)?;
+                    a.jz(ready)?;
+                    a.mov(rax, obs::capture_word())?;
+                    a.cmp(dword_ptr(rax), 0)?;
+                    a.jz(disabled)?;
+                    a.set_label(&mut ready)?;
+                } else {
+                    a.mov(rax, obs::capture_word())?;
+                    a.cmp(dword_ptr(rax), 0)?;
+                    a.jz(disabled)?;
+                }
                 a.pop(rax)?;
                 a.popfq()?;
             }

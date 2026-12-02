@@ -365,7 +365,7 @@ fn teb_bounds() -> (u64, u64) {
 pub fn leave_fibers() {
     let fiber = CURRENT.with(Cell::get);
     if fiber != 0 {
-        if obs::level() != 0 {
+        if obs::history(obs::group::HISTORY) {
             observe_suspend(fiber);
         }
         let (base, limit) = THREAD_BOUNDS.with(|c| c.get());
@@ -423,9 +423,9 @@ pub(crate) fn observe_stack(saved_context: bool) -> ObserveStack {
 }
 
 fn observe_migration(fiber: u64, generation: u64, op: u64) {
-    if obs::detail() {
+    if obs::history(obs::group::HISTORY) {
         let stack = observe_stack(false);
-        obs::emit(obs::Tag::Fiber, 0, [fiber, generation, stack.low, stack.high, op, stack.worker, obs::U, obs::U]);
+        obs::emit_history(obs::Tag::Fiber, 0, [fiber, generation, stack.low, stack.high, op, stack.worker, obs::U, obs::U]);
     }
 }
 
@@ -516,7 +516,7 @@ sysv! {
         if fiber == 0 || entry == 0 { return ERR_NULL; }
         if fiber % 8 != 0 || ctx % 16 != 0 { return ERR_ALIGN; }
         if ctx == 0 || ctx_size < 512 { return ERR_RANGE; }
-        let observe = obs::level() != 0;
+        let observe = obs::history(obs::group::HISTORY);
         let generation = if observe { obs::upper::serial() } else { obs::U };
         let f = Fiber {
             name: cstr(name).chars().take(31).collect(),
@@ -543,7 +543,7 @@ sysv! {
         if fiber == 0 { return ERR_NULL; }
         if !valid(fiber) { return ERR_INVALID; }
         if with(|m| m.get(&fiber).is_some_and(|f| f.running)) { return ERR_STATE; }
-        let observe = obs::level() != 0;
+        let observe = obs::history(obs::group::HISTORY);
         let removed = with(|m| m.remove(&fiber));
         let alt = *field(fiber, OBJ_ALT_BASE);
         if alt != 0 {
@@ -563,7 +563,7 @@ sysv! {
         if fiber == 0 { return ERR_NULL; }
         if !valid(fiber) { return ERR_INVALID; }
         if CURRENT.with(|c| c.get()) != 0 { return ERR_PERMISSION; }
-        let observe = obs::level() != 0;
+        let observe = obs::history(obs::group::HISTORY);
         let ok = with(|m| {
             let f = m.get_mut(&fiber).unwrap();
             if f.running { return None; }
@@ -589,7 +589,7 @@ sysv! {
         if !valid(fiber) { return ERR_INVALID; }
         let cur = CURRENT.with(|c| c.get());
         if cur == 0 { return ERR_PERMISSION; }
-        let observe = obs::level() != 0;
+        let observe = obs::history(obs::group::HISTORY);
         let ok = with(|m| {
             if m.get(&fiber).is_none_or(|f| f.running) { return None; }
             let f = m.get_mut(&fiber).unwrap();
@@ -628,7 +628,7 @@ sysv! {
             guard_report(cur, c)
         });
         if let Some(r) = report { crate::error!("{r}"); }
-        if obs::level() != 0 {
+        if obs::history(obs::group::HISTORY) {
             observe_suspend(cur);
         }
         CURRENT.with(|c| c.set(0));

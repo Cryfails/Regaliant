@@ -7658,7 +7658,7 @@ impl Images {
                 v
             }
         };
-        let observed_subresource = if super::native_observe::level() != 0 { Some((mip, layer)) } else { None };
+        let observed_subresource = if super::native_observe::history(super::native_observe::group::LOWER) { Some((mip, layer)) } else { None };
         Ok(Target { observed_subresource, key: k, image: img.image, view, used: img.used, format: s.format, width: (img.key.width >> mip).max(1), height: (img.key.height >> mip).max(1) })
     }
 

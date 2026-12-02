@@ -1,4 +1,4 @@
-use super::{code, current, emit, level, lower::Origin, now, timing, words, Tag, U};
+use super::{code, current, emit, lower::Origin, now, timing, words, Tag, U};
 
 #[derive(Clone, Copy)]
 struct Consumer {
@@ -46,7 +46,7 @@ pub(in crate::gpu) struct WaitClock {
 
 impl WaitClock {
     pub(in crate::gpu) fn start() -> Option<Self> {
-        if level() == 0 {
+        if !super::history(super::group::LOWER) {
             return None;
         }
         Consumer::current().map(|consumer| Self { consumer, first: now() })
@@ -67,7 +67,7 @@ pub(in crate::gpu) struct Publication {
 
 impl Publication {
     pub(in crate::gpu) fn capture() -> Option<Self> {
-        if level() == 0 { return None; }
+        if !super::history(super::group::LOWER) { return None; }
         let parent = current();
         if parent == 0 { return None; }
         Some(Self { parent, queue: Origin::current()?.queue() })

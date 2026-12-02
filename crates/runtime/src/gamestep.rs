@@ -323,7 +323,7 @@ fn own_flip(ring: i32) -> u64 {
 
 pub(crate) extern "sysv64" fn observe_frame_submit(regs: *const u64, _arg: u32) {
     use crate::gpu::native_observe::{self as obs, U, code, upper};
-    if !obs::detail() {
+    if !obs::capture(obs::group::UPPER) {
         return;
     }
     let r = |i: usize| unsafe { *regs.add(i) };

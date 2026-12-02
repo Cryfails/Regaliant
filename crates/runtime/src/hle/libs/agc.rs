@@ -447,7 +447,7 @@ sysv! {
     /// the program-address registers; returns the object through `out`.
     fn sceAgcCreateShader(out: *mut u64, h: u64, code: u64) -> i32 {
         use shader::*;
-        let observe = publish_obs::level() != 0;
+        let observe = publish_obs::history(publish_obs::group::RESOURCES);
         let failed = |stage| {
             observe_shader_create_gap(publication::SHADER_CREATE_FAILED, code, publish_obs::U, &[
                 h, stage, publish_obs::U, publish_obs::U, shader_disposition::FAILED,

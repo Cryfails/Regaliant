@@ -23,10 +23,36 @@ pub(super) mod sync;
 pub(super) mod signature;
 pub(crate) mod upper;
 
+pub(crate) mod group {
+    pub(crate) const UPPER: u32 = 1;
+    pub(crate) const CALLERS: u32 = 2;
+    pub(crate) const PACKETS: u32 = 4;
+    pub(crate) const VISIBILITY: u32 = 8;
+    pub(crate) const RESOURCES: u32 = 16;
+    pub(crate) const HISTORY: u32 = 32;
+    pub(crate) const LOWER: u32 = 64;
+    pub(crate) const BURST: u32 = 128;
+    pub(crate) const PRODUCERS: u32 = UPPER | CALLERS | PACKETS | VISIBILITY | RESOURCES | HISTORY | LOWER;
+    pub(crate) const ALL: u32 = PRODUCERS | BURST;
+
+    pub(crate) const fn valid(mask: u64) -> bool {
+        mask & !(ALL as u64) == 0
+    }
+
+    pub(crate) const fn effective(level: u64, mask: u64) -> u32 {
+        if level == 0 { 0 } else if mask == 0 { PRODUCERS } else { mask as u32 & PRODUCERS }
+    }
+}
+
+const SIGNATURE_INPUTS: u32 = 1 << 8;
+pub(crate) const ISOLATED: u32 = 1 << 9;
+static EFFECTIVE: AtomicU32 = AtomicU32::new(0);
 static BOOT_LEVEL: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn initialize(boot_level: u64) {
+    let mask = super::tune::native_observe_mask();
     BOOT_LEVEL.store(boot_level, Relaxed);
+    update_groups(boot_level, mask);
     if boot_level != 0 {
         start_boot(boot_level);
     }
@@ -40,6 +66,61 @@ pub(crate) fn boot_level() -> u64 {
 pub(crate) fn level() -> u64 {
     // The loader initializes this word before starting the title.
     unsafe { (*super::tune::native_observe_word()).load(Relaxed) }
+}
+
+fn update_groups(level: u64, mask: u64) {
+    let effective = if boot_level() == 0 { 0 } else { group::effective(level, mask) };
+    let signatures = if level == 2 && effective & group::LOWER != 0 { SIGNATURE_INPUTS } else { 0 };
+    let isolated = if effective != 0 && mask != 0 { ISOLATED } else { 0 };
+    EFFECTIVE.store(effective | signatures | isolated, Relaxed);
+}
+
+#[inline(always)]
+pub(crate) fn enabled(groups: u32) -> bool {
+    EFFECTIVE.load(Relaxed) & groups != 0
+}
+
+#[inline(always)]
+pub(crate) fn capture(groups: u32) -> bool {
+    enabled(groups) && detail()
+}
+
+#[inline(always)]
+pub(crate) fn history(groups: u32) -> bool {
+    let state = EFFECTIVE.load(Relaxed);
+    state & groups != 0 && (state & ISOLATED == 0 || detail())
+}
+
+#[inline(always)]
+pub(crate) fn signatures() -> bool {
+    capture(SIGNATURE_INPUTS)
+}
+
+pub(crate) fn group_word() -> u64 {
+    EFFECTIVE.as_ptr() as u64
+}
+
+pub(crate) fn capture_word() -> u64 {
+    DETAIL_RECORD.as_ptr() as u64
+}
+
+pub(super) fn set_mask(value: u64) -> bool {
+    if !group::valid(value) {
+        return false;
+    }
+    if let Some(control) = CONTROL.get() {
+        let mut c = control.lock().unwrap();
+        if value != super::tune::native_observe_mask() {
+            if let Some(win) = c.window.as_mut().filter(|w| w.reset_tick != 0 && w.stop_tick == 0) {
+                win.invalid_level = true;
+            }
+            super::tune::store_native_observe_mask(value);
+            update_groups(level(), value);
+        }
+    } else {
+        super::tune::store_native_observe_mask(value);
+    }
+    true
 }
 
 pub(super) fn set_level(value: u64) -> bool {
@@ -461,11 +542,15 @@ impl Bank {
 struct Writer {
     live: [AtomicU32; 2],
     scope: AtomicU32,
+    caller_counts: [[AtomicU64; 4]; 3],
 }
 
 impl Writer {
     const fn new() -> Self {
-        Self { live: [const { AtomicU32::new(0) }; 2], scope: AtomicU32::new(0) }
+        Self {
+            live: [const { AtomicU32::new(0) }; 2], scope: AtomicU32::new(0),
+            caller_counts: [const { [const { AtomicU64::new(0) }; 4] }; 3],
+        }
     }
 }
 
@@ -540,13 +625,40 @@ fn id_epoch(id: u64) -> u32 {
 
 /// A scope holds detail admission for synchronous children through a stop.
 pub(crate) fn scope(parent: u64) -> Scope {
-    if level() == 0 {
+    if !enabled(group::LOWER) {
         return Scope { previous: None, pin: None, thread_bound: PhantomData };
     }
     let mut scope = (parent != 0 && parent & HISTORY_ID == 0).then(|| pin_detail(id_epoch(parent))).flatten()
         .unwrap_or(Scope { previous: None, pin: None, thread_bound: PhantomData });
     scope.previous = Some(PARENT.with(|p| p.replace(parent)));
     scope
+}
+
+pub(crate) struct CallerProbe {
+    counts: &'static [[AtomicU64; 4]; 3],
+    _pin: Scope,
+}
+
+impl CallerProbe {
+    pub(crate) fn begin(collect: bool) -> Option<Self> {
+        if !collect {
+            return None;
+        }
+        let pin = pin_detail(DETAIL_RECORD.load(Relaxed))?;
+        let writer = CURSOR.with(Cell::get).writer;
+        Some(Self { counts: &STORAGE.get()?.writers[writer].caller_counts, _pin: pin })
+    }
+
+    pub(crate) fn finish(self, kind: u64, [ticks, steps, resolved]: [u64; 3]) {
+        let bucket = match kind {
+            code::kind::DRAW => 0,
+            code::kind::DISPATCH => 1,
+            _ => 2,
+        };
+        for (counter, value) in self.counts[bucket].iter().zip([1, ticks, steps, resolved]) {
+            counter.fetch_add(value, Relaxed);
+        }
+    }
 }
 
 fn pin_detail(epoch: u32) -> Option<Scope> {
@@ -584,6 +696,9 @@ pub(in crate::gpu) struct SubmitStamp {
 
 impl SubmitStamp {
     pub(in crate::gpu) fn capture(graphics_sequence: u64) -> Option<Self> {
+        if !enabled(group::LOWER) {
+            return None;
+        }
         let epoch = DETAIL_RECORD.load(Relaxed);
         let pin = pin_detail(epoch)?;
         Some(Self { epoch, tick: now(), graphics_sequence, _pin: pin })
@@ -600,7 +715,7 @@ impl SubmitStamp {
 }
 
 pub(crate) fn current() -> u64 {
-    if level() == 0 { 0 } else { PARENT.with(Cell::get) }
+    if !enabled(group::LOWER) { 0 } else { PARENT.with(Cell::get) }
 }
 
 fn writer_for(storage: &Storage, bank_id: usize, epoch: u32, flip_admitted: bool) -> Option<usize> {
@@ -1157,6 +1272,7 @@ fn record_level(value: u64) -> bool {
     HISTORY_EPOCH.store(epoch, SeqCst);
     // Keep the gate and bounds ordered against other control writes.
     unsafe { (*super::tune::native_observe_word()).store(value, Relaxed) };
+    update_groups(value, super::tune::native_observe_mask());
     let change = LevelChange { before, after: now(), level: value, history_epoch: epoch };
     if c.changes.len() < LEVEL_CHANGES {
         c.changes.push(change);
@@ -1204,7 +1320,7 @@ pub(crate) fn profile_reset() -> bool {
     let frequency = c.frequency;
     let sampler = c.sampler.as_ref().map(|h| h.thread().clone());
     let Some(win) = c.window.as_mut().filter(|w| w.reset_tick == 0 && w.stop_tick == 0) else { return false };
-    if win.level != 0 {
+    if enabled(group::LOWER) {
         win.queues_at_reset = super::observe_queue_marks();
     }
     win.invalid_level = win.level != level();
@@ -1229,7 +1345,7 @@ pub(crate) fn profile_reset() -> bool {
         sampler.unpark();
     }
 
-    if win.level != 0 && !win.invalid_level {
+    if group::effective(win.level, super::tune::native_observe_mask()) != 0 && !win.invalid_level {
         FLIP_COUNT.store(0, Relaxed);
         REQUESTED.store(win.flips, Relaxed);
         DETAIL_FROM.store(win.reset_sequence.unwrap_or(U), Relaxed);
@@ -1260,7 +1376,7 @@ pub(crate) fn status_before() -> Option<impl FnOnce(&str)> {
     let win = c.window.as_ref()?;
     let epoch = win.epoch;
     let before = Sample::read();
-    if win.level != 0 && win.stop_tick == 0 {
+    if enabled(group::LOWER) && win.stop_tick == 0 {
         execution::prepare_status();
     }
     drop(c);
@@ -1301,7 +1417,7 @@ pub(crate) fn accepted_flip(accepted: super::flightrec::AcceptedFlip) {
 }
 
 fn record_flip(n: u64, submit: u64, ticket: u64, display: u64, generation: u64, boundary_tick: Option<u64>) {
-    if level() == 0 {
+    if !capture(group::PRODUCERS) {
         return;
     }
     let epoch = DETAIL_EPOCH.load(SeqCst);
@@ -1358,7 +1474,7 @@ pub(crate) fn stop() {
     // Pair the cutoff with the writer announcements used for the history
     // snapshot. History keeps accepting rows for the next window.
     std::sync::atomic::fence(SeqCst);
-    if win.level != 0 {
+    if enabled(group::LOWER) {
         win.queues_at_stop = super::observe_queue_marks();
     }
     let mut r = REFERENCE.get().unwrap().lock().unwrap();

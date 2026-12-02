@@ -127,7 +127,7 @@ pub extern "sysv64" fn read_wait(r10: u64) {
 }
 
 extern "sysv64" fn read_wait_observed(r10: u64, observed: &mut DepthObservation) {
-    read_wait_inner(r10, obs::detail().then_some(observed));
+    read_wait_inner(r10, obs::capture(obs::group::VISIBILITY).then_some(observed));
 }
 
 #[inline(always)]
@@ -318,7 +318,7 @@ struct WalkObservation {
 
 impl WalkObservation {
     fn entry(site: u64) -> Self {
-        let entry = if obs::level() != 0 && obs::detail() {
+        let entry = if obs::capture(obs::group::VISIBILITY) {
             vis::range(0, site, vis::WALK_ENTRY, U, U, disposition::OBSERVED)
         } else {
             0
@@ -749,12 +749,13 @@ fn observe_draw(regs: *const u64, set: u64, ctx: u64, draw: u64, cull: u64, draw
 /// render context, rdx the draw pass's descriptor): the pass's view mask and, with GPU culling,
 /// the cull pass's.
 pub extern "sysv64" fn mask_wait_draw(regs: *const u64, _arg: u32) {
+    let upper = obs::capture(obs::group::UPPER);
     let mut walk = WalkObservation::entry(vis::VIEW_DRAW);
     let r = |i: usize| unsafe { *regs.add(i) };
     let (set, ctx, draw) = (r(7), r(6), r(2));
     let fields = (rd32(draw + 0x20), rd32(draw + 0x24));
     let (Some(kind), Some(idx)) = fields else {
-        if walk.entry != 0 {
+        if upper {
             observe_draw(regs, set, ctx, draw, U, (fields.0.map_or(U, u64::from), fields.1.map_or(U, u64::from)), (U, U));
         }
         walk.inputs(set, ctx, draw, None);
@@ -766,7 +767,7 @@ pub extern "sysv64" fn mask_wait_draw(regs: *const u64, _arg: u32) {
     let cull = cull_read.unwrap_or(0);
     let view = if cull != 0 { rd32(cull + 0x44).zip(rd32(cull + 0x48)) } else { None };
     let cull_slot = view.and_then(|(k, i)| mask_slot(k, i as i32));
-    if walk.entry != 0 {
+    if upper {
         observe_draw(regs, set, ctx, draw, cull_read.unwrap_or(U), (kind.into(), idx.into()),
             view.map_or((U, U), |(k, i)| (k.into(), i.into())));
     }
@@ -896,8 +897,11 @@ pub(crate) fn hold_observe_code(counter: u64, compare: &[u8]) -> Result<(Vec<u8>
     // Both branches overwrite the incoming flags at the title comparison.
     a.lea(rsp, ptr(rsp - 0x80))?;
     a.push(rax)?;
-    a.mov(rax, crate::gpu::tune::native_observe_word() as u64)?;
-    a.cmp(qword_ptr(rax), 0)?;
+    a.mov(rax, obs::group_word())?;
+    a.test(dword_ptr(rax), obs::group::VISIBILITY)?;
+    a.jz(original)?;
+    a.mov(rax, obs::capture_word())?;
+    a.cmp(dword_ptr(rax), 0)?;
     a.jz(original)?;
     a.pop(rax)?;
 
@@ -951,7 +955,7 @@ pub(crate) fn hold_observe_code(counter: u64, compare: &[u8]) -> Result<(Vec<u8>
 }
 
 extern "sysv64" fn record_depth(o: &DepthObservation, effective: u64, zero: u64) {
-    if !obs::detail() {
+    if !obs::capture(obs::group::VISIBILITY) {
         return;
     }
     let start = obs::now();

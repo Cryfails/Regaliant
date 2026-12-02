@@ -1,4 +1,4 @@
-//! Pure graphics-pipeline key mapping shared by execution and prediction.
+//! Old-core graphics pipeline key mapping, also used by the Level 1 check.
 
 pub(crate) const MAX_RT: usize = 8;
 

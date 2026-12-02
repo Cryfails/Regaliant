@@ -11,6 +11,7 @@ use super::predict::{
     TOPOLOGY_TRACE, VS_TRANSLATION_TRACE,
 };
 use super::span::{Mailbox, Submitted};
+use crate::gpu::gfx_key::{GfxKey, GfxStageKey, GfxState, target_write_mask};
 use super::witness::{self, JoinGap, Member, PixelFallback, SettledWalk, WitnessField, WitnessGap};
 
 const COMPLETIONS: usize = 4096;
@@ -24,6 +25,7 @@ enum SourceClass {
     CardData,
     Command,
     Derived,
+    Check,
 }
 
 impl SourceClass {
@@ -33,6 +35,7 @@ impl SourceClass {
             Self::CardData => "2",
             Self::Command => "3",
             Self::Derived => "derived",
+            Self::Check => "check",
         }
     }
 }
@@ -61,7 +64,7 @@ const fn command(name: &'static str, next_rva: u32) -> Field {
 }
 
 const INSTANCE_LOCATION: usize = 8;
-const PIPELINE_KEY: usize = 14;
+const PIPELINE_KEY_CHECK: usize = 14;
 const EXIT_STATE: usize = 23;
 const BLEND_RECORD: usize = 24;
 const WRITE_MASKS: usize = 25;
@@ -101,8 +104,8 @@ const FIELDS: [Field; 33] = [
         0x914237,
     ),
     Field {
-        class: SourceClass::Derived,
-        ..field("pipeline.key", "pipeline_inputs", 0xa84e2f)
+        class: SourceClass::Check,
+        ..field("pipeline.key.check", "pipeline_inputs", 0xa84e2f)
     },
     field(
         "pass.attachments",
@@ -349,7 +352,7 @@ fn compare(predicted: &PredictedWalk, settled: &SettledWalk, out: &mut Counts) {
     let mut blend = missing_blend;
     let mut blend_runs = pipeline.blend_runs.get().map(|runs| runs.iter()).unwrap_or_default().peekable();
     // Fields without a reader contribute the same outcome for every member.
-    for i in (2..PIPELINE_KEY).chain(PIPELINE_KEY + 1..20).chain(PIPELINE_UNTRACED) {
+    for i in (2..PIPELINE_KEY_CHECK).chain(PIPELINE_KEY_CHECK + 1..20).chain(PIPELINE_UNTRACED) {
         if ARGUMENT_RECORD_FIELDS.contains(&i) || i == INSTANCE_LOCATION {
             continue;
         }
@@ -473,6 +476,40 @@ fn compare(predicted: &PredictedWalk, settled: &SettledWalk, out: &mut Counts) {
     }
 }
 
+const BLEND_TAIL: TraceId = TraceId { reason: "inherited_blend_controls", next_rva: 0x91182d };
+
+fn pipeline_key_check(pipeline: &PipelineInputs, inputs: BlendInputs) -> Result<GfxKey, TraceId> {
+    let record = *inputs.record.get()?;
+    let target_mask = *inputs.write_masks.get()?;
+    let colors = *pipeline.color_formats.get()?;
+    let depth = *pipeline.depth_format.get()?;
+    let (topology_class, rect) = *pipeline.topology.get()?;
+    let depth_clamp = *pipeline.depth_clamp.get()?;
+    let vertex = *pipeline.vertex_translation.get()?;
+    let pixel = *pipeline.pixel_translation.get()?;
+    let mut blend = [0; 8];
+    let mut masks = [0; 8];
+    for (target, &format) in colors.iter().enumerate() {
+        if format != ash::vk::Format::UNDEFINED.as_raw() {
+            blend[target] = record.control(target).ok_or(BLEND_TAIL)?;
+            masks[target] = target_write_mask(target_mask & pixel.shader_write_masks, target);
+        }
+    }
+    let to_stage = |stage: super::predict::StageTranslation| GfxStageKey {
+        translation: stage.translation,
+        io_mask: stage.io_mask,
+    };
+    Ok(GfxKey::from_state(to_stage(vertex), pixel.stage.map(to_stage), &GfxState {
+        rect,
+        colors,
+        blend,
+        masks,
+        depth,
+        topology_class,
+        depth_clamp,
+    }))
+}
+
 fn compare_pipeline(
     pipeline: &PipelineInputs,
     blend: BlendInputs,
@@ -508,9 +545,9 @@ fn compare_pipeline(
         blend.write_masks.get().copied(), lower.map(|actual| actual.write_masks), paired, settled,
         &mut out.trace[WRITE_MASKS], &mut out.diff[WRITE_MASKS], |&word| u64::from(word),
     ));
-    note(PIPELINE_KEY, compare_pipeline_field(
-        pipeline.key(blend), lower.map(|actual| actual.key), paired, settled,
-        &mut out.trace[PIPELINE_KEY], &mut out.diff[PIPELINE_KEY], value_hash,
+    note(PIPELINE_KEY_CHECK, compare_pipeline_field(
+        pipeline_key_check(pipeline, blend), lower.map(|actual| actual.key), paired, settled,
+        &mut out.trace[PIPELINE_KEY_CHECK], &mut out.diff[PIPELINE_KEY_CHECK], value_hash,
     ));
 }
 
@@ -619,7 +656,7 @@ pub(super) fn render(epoch: u64, rows: &mut String) -> u64 {
                 value.not_readable,
                 value.coverage_gap
             );
-            if i == PIPELINE_KEY && unit == "member" {
+            if i == PIPELINE_KEY_CHECK && unit == "member" {
                 let _ = write!(rows, " inputs_total={PIPELINE_INPUTS}");
                 for (readable, count) in counts.pipeline_readable.iter().enumerate() {
                     let _ = write!(rows, " inputs_readable_{readable}={count}");
@@ -660,6 +697,50 @@ mod tests {
     use crate::gpu::native_pass::game::{ConfiguredAttachments, GameField, GameMemory, GameScope, InstanceBinding, read_attachments, read_walk};
     use crate::gpu::native_pass::predict::{GameMaps, predict_with_cache};
     use crate::gpu::native_pass::witness::{DrawEvidence, IndirectOperands, Occurrence};
+
+    #[test]
+    fn complete_inputs_use_the_renderer_key_mapping() {
+        use super::super::game::BlendRecord;
+        use super::super::predict::{PixelTranslation, StageTranslation};
+        let mut pipeline = PipelineInputs::unreadable();
+        let mut colors = [0; 8];
+        colors[2] = ash::vk::Format::R8G8B8A8_UNORM.as_raw();
+        pipeline.color_formats = GameField::Read(colors);
+        pipeline.depth_format = GameField::Read(0);
+        pipeline.topology = GameField::Read((2, true));
+        pipeline.depth_clamp = GameField::Read(true);
+        let vertex = GfxStageKey { translation: 3, io_mask: 0xf };
+        let pixel = GfxStageKey { translation: 7, io_mask: 3 };
+        pipeline.vertex_translation = GameField::Read(StageTranslation {
+            translation: vertex.translation, io_mask: vertex.io_mask,
+        });
+        pipeline.pixel_translation = GameField::Read(PixelTranslation {
+            stage: Some(StageTranslation { translation: pixel.translation, io_mask: pixel.io_mask }),
+            shader_write_masks: 0x500,
+        });
+        let game = BlendInputs {
+            record: GameField::Read(BlendRecord::Broadcast(0x20000100)),
+            write_masks: GameField::Read(0xb00),
+        };
+        let mut blend = [0; 8];
+        blend[2] = 0x20000100;
+        let mut masks = [0; 8];
+        masks[2] = 1;
+        let witness = GfxKey::from_state(vertex, Some(pixel), &GfxState {
+            rect: true, colors, blend, masks, depth: 0, topology_class: 2, depth_clamp: true,
+        });
+        assert_eq!(pipeline.readable(game), 8);
+        assert_eq!(pipeline_key_check(&pipeline, game), Ok(witness));
+    }
+    #[test]
+    fn check_row_has_its_own_class_and_field_names_are_unique() {
+        for (i, field) in FIELDS.iter().enumerate() {
+            assert!(!FIELDS[..i].iter().any(|previous| previous.name == field.name));
+            assert_ne!(field.name, "pipeline.key");
+        }
+        assert_eq!(FIELDS[PIPELINE_KEY_CHECK].name, "pipeline.key.check");
+        assert_eq!(FIELDS[PIPELINE_KEY_CHECK].class.label(), "check");
+    }
 
     fn prediction(base_available: bool) -> PredictedWalk {
         prediction_with_members(base_available, 1)
@@ -767,8 +848,8 @@ mod tests {
         compare(&predicted, &SettledWalk::fixture(true, vec![witness]), &mut counts);
         assert_eq!(counts.leaves[BLEND_RECORD].equal, 1);
         assert_eq!(counts.leaves[WRITE_MASKS].equal, 1);
-        assert_eq!(counts.leaves[PIPELINE_KEY].not_readable, 1);
-        assert_eq!(counts.leaves[PIPELINE_KEY].different, 0);
+        assert_eq!(counts.leaves[PIPELINE_KEY_CHECK].not_readable, 1);
+        assert_eq!(counts.leaves[PIPELINE_KEY_CHECK].different, 0);
         assert_eq!(counts.pipeline_readable[2], 1);
         assert_eq!((counts.pipeline_fired, counts.pipeline_known), (1, 1));
     }

@@ -4,8 +4,6 @@
 mod desc;
 #[path = "../src/gpu/native_pass/game.rs"]
 mod game;
-#[path = "../src/gpu/gfx_key.rs"]
-mod gfx_key;
 #[path = "../src/gpu/native_pass/predict.rs"]
 mod predict;
 

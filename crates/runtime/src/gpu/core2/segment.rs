@@ -5,7 +5,7 @@
 //! `core2_pass` 0 nothing in this file is entered but the counters' report and `route`, which the
 //! planner's shadow count (`core2_pcount`) calls.
 
-use super::committer::{C42_REST, C42_RERECORD, C42_SEG_PUSH, C42_SEG_RUN, Committer, c42_add, c42_mark};
+use super::committer::{pu_segs, C42_REST, C42_RERECORD, C42_SEG_PUSH, C42_SEG_RUN, Committer, c42_add, c42_mark};
 use super::piece::{Piece, WaitTag};
 use super::planner;
 use super::recorder::{RecOut, to_ranges};
@@ -539,6 +539,7 @@ pub(super) fn commit(c: &mut Committer, cp: &mut Cp, p: &Arc<Piece>, mut out: Re
     let mut state_ok: Option<ChunkState> = None;
     let mut keep: Option<(Vec<(ImageKey, u64, [u32; 2])>, Actions)> = None;
     let mut pushed_cmds = 0u64;
+    let mut segs_pushed = 0u64;
     let mut up_left = up_dep;
     // Where the loop stopped: why, the first packet to record again, and the segment's number.
     let mut halt: Option<(Halt, u64, usize)> = None;
@@ -640,6 +641,7 @@ pub(super) fn commit(c: &mut Committer, cp: &mut Cp, p: &Arc<Piece>, mut out: Re
         ph_add(PH_PUSH, tpu);
         sy_add(SY_PUSH, tpu);
         sc_add(SC_PUSHED, 1);
+        segs_pushed += 1;
         pushed_cmds += seg.cmds;
         add(C_REC_CMDS, seg.cmds);
         if let Some(st) = seg.state.take() {
@@ -647,6 +649,8 @@ pub(super) fn commit(c: &mut Committer, cp: &mut Cp, p: &Arc<Piece>, mut out: Re
         }
         keep = Some((std::mem::take(&mut seg.metas), std::mem::take(&mut seg.acts)));
     }
+    // (Lane PUSH: the piece counts once, its segments by themselves.)
+    pu_segs(segs_pushed);
     // The segments no one will push go back to their slots.
     left.extend(segs.map(|(_, s)| s));
     // (Lane DCL: the first segment failed its check: the clears the piece's check took are still recorded first,

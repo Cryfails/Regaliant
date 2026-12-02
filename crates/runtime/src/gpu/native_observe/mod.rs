@@ -14,6 +14,7 @@ use std::time::Duration;
 use windows_sys::Win32::System::Performance::QueryPerformanceCounter;
 
 pub(crate) mod report;
+pub(crate) mod visibility;
 
 static BOOT_LEVEL: AtomicU64 = AtomicU64::new(0);
 

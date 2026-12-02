@@ -11,7 +11,27 @@ use super::cost::{self, Group, TickPair};
 const INTERVALS: usize = 8;
 const BOUNDARIES: usize = INTERVALS + 3;
 const CUT_SLOTS: usize = 16;
-const FIXED_CUT: usize = 8;
+const UPLOADS: usize = 8;
+const PIPELINES: usize = 9;
+const FIXED_CUT: usize = 10;
+static UPLOAD_COUNT: AtomicU64 = AtomicU64::new(0);
+static PIPELINE_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Texture uploads and recorded guest-to-device buffer copy regions.
+#[inline]
+pub(in crate::gpu) fn note_uploads(count: u64) {
+    if timing_armed() {
+        UPLOAD_COUNT.fetch_add(count, Ordering::Relaxed);
+    }
+}
+
+/// Guest graphics and compute pipelines, including store-only precompiles.
+#[inline]
+pub(in crate::gpu) fn note_pipeline() {
+    if timing_armed() {
+        PIPELINE_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
+}
 const COST_CUT: usize = FIXED_CUT + super::span::COUNTERS;
 const CUT_FIELDS: usize = COST_CUT + cost::FIELDS;
 
@@ -205,6 +225,8 @@ pub(in crate::gpu) fn capture_cut(sequence: u64) {
         tune::core2_rcs(),
         tune::core2(),
         tune::native_pass_sample(),
+        UPLOAD_COUNT.load(Ordering::Relaxed),
+        PIPELINE_COUNT.load(Ordering::Relaxed),
     ];
     let upper = super::span::capture_counts();
     let mut fields = [0; CUT_FIELDS];
@@ -284,7 +306,7 @@ impl Window {
                 std::array::from_fn(|i| cuts.and_then(|(a, b)| b[i].checked_sub(a[i])));
             let settings_match = cuts.is_some_and(|(a, b)| {
                 let expected = [self.level, self.rcs, 0, self.sample];
-                a[4..FIXED_CUT] == expected && b[4..FIXED_CUT] == expected
+                a[4..UPLOADS] == expected && b[4..UPLOADS] == expected
             });
             let [
                 decoded_draw,
@@ -307,8 +329,15 @@ impl Window {
             );
         }
         let shown_count = shown[1..=INTERVALS + 1].iter().flatten().count();
+        let cuts = self.origin.and_then(|_| cut(first).zip(cut(last)));
+        let per_flip = |i: usize| {
+            cuts.and_then(|(a, b)| b[i].checked_sub(a[i]))
+                .map_or_else(|| "unavailable".to_owned(), |n| format!("{:.3}", n as f64 / INTERVALS as f64))
+        };
+        let uploads = per_flip(UPLOADS);
+        let pipelines = per_flip(PIPELINES);
         let mut out = format!(
-            "NPASS WINDOW label={} epoch={} level={} rcs={} sample={} sampled_walks={} walks={walks} first={} last={} shown={shown_count} intervals={intervals} frame_ticks={frame_ticks} hz={} complete=0\n",
+            "NPASS WINDOW label={} epoch={} level={} rcs={} sample={} sampled_walks={} walks={walks} first={} last={} shown={shown_count} intervals={intervals} frame_ticks={frame_ticks} hz={} complete=0 uploads={uploads} pipelines={pipelines}\n",
             self.label,
             self.epoch,
             self.level,
@@ -331,7 +360,6 @@ impl Window {
         );
         out.push_str(&rows);
         self.render_upper(first, last, &mut out);
-        let cuts = self.origin.and_then(|_| cut(first).zip(cut(last)));
         cost::render(&mut out, self.label, INTERVALS, self.pair_ticks, |i| {
             cuts.and_then(|(a, b)| b[COST_CUT + i].checked_sub(a[COST_CUT + i]))
         });

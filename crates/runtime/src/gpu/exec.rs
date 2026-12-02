@@ -5373,7 +5373,10 @@ fn compute_pipeline(out: &rdna::translate::Output, push_mode: bool, cache_key: O
             };
             c.device.destroy_shader_module(module, None);
             match pipeline {
-                Ok(pipeline) => Ok(Pipe { pipeline, layout, set_layout, push }),
+                Ok(pipeline) => {
+                    super::native_pass::report::note_pipeline();
+                    Ok(Pipe { pipeline, layout, set_layout, push })
+                }
                 Err(e) => {
                     c.device.destroy_pipeline_layout(layout, None);
                     c.device.destroy_descriptor_set_layout(set_layout, None);
@@ -5962,7 +5965,7 @@ fn lazy_barriers() -> bool {
 }
 
 /// Records prologue copies grouped by (source, destination) buffer.
-fn record_copies(cmd: vk::CommandBuffer, copies: &mut Vec<(vk::Buffer, vk::Buffer, vk::BufferCopy)>) {
+fn record_copies(cmd: vk::CommandBuffer, copies: &mut Vec<(vk::Buffer, vk::Buffer, vk::BufferCopy)>, uploads: bool) {
     if copies.is_empty() {
         return;
     }
@@ -5988,6 +5991,9 @@ fn record_copies(cmd: vk::CommandBuffer, copies: &mut Vec<(vk::Buffer, vk::Buffe
     }
     // (`DS_WB_SAME=2`: the uploaded pages' kept hashes cleared.)
     super::fe2::hash_clear_uploads(cmd, copies);
+    if uploads {
+        super::native_pass::report::note_uploads(copies.len() as u64);
+    }
     copies.clear();
 }
 
@@ -21149,13 +21155,13 @@ impl Exec {
             return None;
         }
         let (pre, bq) = (self.slots[self.cur].pre, self.slots[self.cur].bq);
-        record_copies(pre, &mut self.pre_copies);
+        record_copies(pre, &mut self.pre_copies, true);
         // (Its trailing barrier marked for merged prologues when no copies
         // follow a middle barrier of its own.)
         let mark = self.batch_lists && !seg_stamps() && self.pre_after.is_empty();
         if !self.pre_after.is_empty() {
             global_barrier(pre);
-            record_copies(pre, &mut self.pre_after);
+            record_copies(pre, &mut self.pre_after, false);
         }
         if !self.dt_pending.is_empty() {
             super::drawtrace::record(pre, &mut self.dt_pending);
@@ -21187,7 +21193,7 @@ impl Exec {
         let x = self.slots[self.cur].xpre;
         unsafe {
             ctx().device.begin_command_buffer(x, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok();
-            record_copies(x, &mut self.xcopies);
+            record_copies(x, &mut self.xcopies, true);
             ctx().device.end_command_buffer(x).ok();
         }
         Some(x)

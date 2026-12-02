@@ -5135,6 +5135,7 @@ impl Images {
                         self.report(format!("partially resident texture: {skipped} (mip, layer) not mapped, {}", if first { "zero-filled" } else { "left as they were" }));
                     }
                     self.uploads += 1;
+                    super::native_pass::report::note_uploads(1);
                     return Ok((t.base, size));
                 }
                 Err(e) => {
@@ -5235,6 +5236,7 @@ impl Images {
                         );
                     }
                     self.uploads += 1;
+                    super::native_pass::report::note_uploads(1);
                     return Ok((t.base, size));
                 }
                 Err(e) => {
@@ -5275,6 +5277,7 @@ impl Images {
             );
         }
         self.uploads += 1;
+        super::native_pass::report::note_uploads(1);
         Ok((t.base, size))
     }
 
@@ -5334,6 +5337,7 @@ impl Images {
                 Ok(_) => {
                     drop(readers);
                     self.uploads += 1;
+                    super::native_pass::report::note_uploads(1);
                     return Ok((t.base, size));
                 }
                 Err(e) => {
@@ -5376,6 +5380,7 @@ impl Images {
             c.device.free_memory(mem, None);
         }
         self.uploads += 1;
+        super::native_pass::report::note_uploads(1);
         Ok((t.base, size))
     }
 
@@ -7339,6 +7344,7 @@ impl Images {
             }
             out[0].fetch_add(1, Relaxed);
             self.uploads += 1;
+            super::native_pass::report::note_uploads(1);
         } else if !live {
             out[1].fetch_add(1, Relaxed);
             return Ok(());

@@ -455,13 +455,78 @@ fn read_membership(
     Membership { count, mask, metadata, passes }
 }
 
+fn with_bytes<const INLINE: usize, T>(
+    memory: &GameMemory<'_>, address: u64, size: usize, use_bytes: impl FnOnce(&[u8]) -> T,
+) -> Option<T> {
+    if size == 0 {
+        return Some(use_bytes(&[]));
+    }
+    let mut local = [0u8; INLINE];
+    let mut heap;
+    let bytes = if size <= INLINE {
+        &mut local[..size]
+    } else {
+        heap = vec![0; size];
+        &mut heap
+    };
+    memory.read(address, bytes)?;
+    Some(use_bytes(bytes))
+}
+
+fn mask_bits(bytes: &[u8], count: u16) -> impl Iterator<Item = usize> + '_ {
+    bytes.chunks_exact(8).enumerate().flat_map(move |(i, bytes)| {
+        let start = 64 * i;
+        let valid = (usize::from(count) - start).min(64);
+        let mut bits = u64::from_le_bytes(bytes.try_into().unwrap()) & (u64::MAX >> (64 - valid));
+        std::iter::from_fn(move || {
+            if bits == 0 { return None; }
+            let bit = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            Some(start + bit)
+        })
+    })
+}
+
+pub(super) fn visible_at_entry(input: &GameScope, memory: &GameMemory<'_>, count: u16) -> Option<bool> {
+    let bytes = usize::from(count).div_ceil(64) * 8;
+    with_bytes::<64, _>(memory, input.mask, bytes, |mask| mask_bits(mask, count).next().is_some())
+}
+
 pub(super) fn count_candidates(
     input: &GameScope, memory: &GameMemory<'_>, count: u16, metadata: u64,
 ) -> Option<(u64, bool)> {
-    let list = read_membership(input, memory, GameField::Read(count), || Some(metadata));
-    let count = list.passes.ok()?.iter().filter(|entry| entry.word & 1 != 0).count();
-    let empty = list.mask.get().ok()?.iter().all(|&word| word == 0);
-    Some((count as u64, empty))
+    let mask_bytes = usize::from(count).div_ceil(64) * 8;
+    with_bytes::<64, _>(memory, input.mask, mask_bytes, |mask| {
+        let mut visible = mask_bits(mask, count).peekable();
+        if visible.peek().is_none() {
+            return Some((0, true));
+        }
+        let pointer = u64::from_le_bytes(memory.scalar(metadata, 0x20)?);
+        with_bytes::<512, _>(memory, pointer, usize::from(count) * 4, |passes| {
+            let accepted = visible.filter(|&bit| passes[4 * bit] & 1 != 0).count();
+            (accepted as u64, false)
+        })
+    })?
+}
+
+#[cfg(test)]
+mod native_pass_visibility_tests {
+    use super::*;
+
+    #[test]
+    fn visible_sample_ignores_empty_masks_and_padding() {
+        let words = ((1u64 << 8) | (1u64 << 63)).to_le_bytes();
+        let memory = GameMemory::new(&|address, out| {
+            if address != 0x2000 { return None; }
+            out.copy_from_slice(&words);
+            Some(())
+        });
+        let scope = GameScope { section: 0, mask: 0x2000, ctx: 0, draw_index: 0 };
+        assert_eq!(visible_at_entry(&scope, &memory, 0), Some(false));
+        assert_eq!(visible_at_entry(&scope, &memory, 8), Some(false));
+        assert_eq!(visible_at_entry(&scope, &memory, 9), Some(true));
+        assert_eq!(visible_at_entry(&GameScope { mask: 0, ..scope }, &memory, 9), None);
+    }
 }
 
 pub(super) fn read_walk(input: &GameScope, memory: &GameMemory<'_>) -> WalkInputs {

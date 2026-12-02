@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::*, fence};
 
 use super::cost::{Group, ReadMeter, TickPair};
 use super::game::{
-    GameField, GameMemory, GameScope, IndexCache, WalkInputs, count_candidates, read_index_cache, read_walk,
+    GameField, GameMemory, GameScope, IndexCache, WalkInputs, count_candidates, read_index_cache, read_walk, visible_at_entry,
 };
 use super::members::{Sample, Stage};
 use super::predict::{GameMaps, PredictedWalk, predict_with_cache};
@@ -142,6 +142,11 @@ impl<T> Mailbox<T> {
     fn take_with(
         &self, predicate: impl FnOnce(&T) -> bool, unpublish: impl FnOnce(), busy: impl FnOnce(),
     ) -> Option<T> {
+        // Exit and cancellation look through mostly empty probe slots.
+        // A vacant slot needs no locked read-modify-write.
+        if self.state.load(Relaxed) == 0 {
+            return None;
+        }
         if let Err(state) = self.state.compare_exchange(2, 1, Acquire, Relaxed) {
             if state == 1 { busy(); }
             return None;
@@ -428,7 +433,8 @@ pub(super) const CANDIDATES: usize = 3;
 pub(super) const LIFECYCLE: usize = 4;
 pub(super) const WRONG_KIND: usize = 5;
 pub(super) const SEALED: usize = 6;
-const REJECT_BASE: usize = 7;
+pub(super) const ELIGIBILITY_UNREADABLE: usize = 7;
+const REJECT_BASE: usize = 8;
 const READ_FAILURE_BASE: usize = REJECT_BASE + 3 * Reject::ALL.len();
 const READ_FAILURES: [&str; 4] = [
     "range_not_readable_in_guest_table",
@@ -756,7 +762,16 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
         return;
     }
     let active = Active;
-    let (sampled, sample) = report::select_walk(epoch);
+    let eligible = if witnesses_active() {
+        let visible = visible_at_entry(&game, &memory, (section.counts >> 32) as u16);
+        if visible.is_none() {
+            book.count(ELIGIBILITY_UNREADABLE, 1);
+        }
+        visible == Some(true)
+    } else {
+        false
+    };
+    let (sampled, sample) = report::select_walk(epoch, eligible);
     let id = WalkId {
         epoch,
         producer,

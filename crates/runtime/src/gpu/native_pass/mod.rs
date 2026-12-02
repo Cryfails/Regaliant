@@ -58,8 +58,19 @@ pub(crate) fn reject_site(rva: u64, reason: &str) {
 }
 
 pub(crate) fn preflight_complete() {
+    if super::flightrec::on() {
+        super::flightrec::measurement_enable(super::flightrec::MeasurementOwner::NativePass, true);
+    }
     if boot_request().level == Some(1) {
         crate::warn!("{}", LevelError::CheckUnavailable);
+    }
+}
+
+pub(super) fn release_measurement() {
+    use super::flightrec::{self, MeasurementOwner::NativePass};
+
+    if flightrec::measurement_owned_by(NativePass) {
+        flightrec::measurement_enable(NativePass, false);
     }
 }
 

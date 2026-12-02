@@ -627,7 +627,9 @@ sysv! {
         let mut g = PORT.lock();
         if g.is_some() { return ERR_RESOURCE_BUSY; }
         static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let generation = if crate::gpu::native_observe::boot_level() != 0 {
+        let generation = if crate::gpu::native_observe::boot_level() != 0
+            || crate::gpu::flightrec::measurement_owned_by(crate::gpu::flightrec::MeasurementOwner::NativePass)
+        {
             NEXT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         } else {
             0

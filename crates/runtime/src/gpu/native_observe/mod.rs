@@ -1250,20 +1250,20 @@ pub(crate) fn reference(on: bool) -> Result<(), String> {
         if !super::flightrec::on() {
             return Err("native reference requires DS_FLIGHTREC=1".into());
         }
-        super::flightrec::measurement_enable(true);
+        super::flightrec::measurement_enable(super::flightrec::MeasurementOwner::Observe, true);
         SAMPLING.store(true, Release);
         match thread::Builder::new().name("native-reference".into()).spawn(sampler) {
             Ok(handle) => control.sampler = Some(handle),
             Err(e) => {
                 SAMPLING.store(false, Release);
-                super::flightrec::measurement_enable(false);
+                super::flightrec::measurement_enable(super::flightrec::MeasurementOwner::Observe, false);
                 return Err(e.to_string());
             }
         }
     } else if !on {
         if let Some(handle) = control.sampler.take() {
             SAMPLING.store(false, Release);
-            super::flightrec::measurement_enable(false);
+            super::flightrec::measurement_enable(super::flightrec::MeasurementOwner::Observe, false);
             REFERENCE_BURST.store(0, Release);
             handle.thread().unpark();
             handle.join().map_err(|_| "native reference sampler failed".to_owned())?;

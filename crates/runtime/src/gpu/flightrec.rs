@@ -18,7 +18,7 @@
 
 use std::cell::Cell;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 const R: Ordering = Ordering::Relaxed;
 
@@ -871,9 +871,15 @@ struct Measurement {
 }
 
 static MEASUREMENT: OnceLock<Measurement> = OnceLock::new();
-static MEASUREMENT_ON: AtomicBool = AtomicBool::new(false);
+static MEASUREMENT_OWNERS: AtomicU8 = AtomicU8::new(0);
 
-pub(crate) fn measurement_enable(enabled: bool) {
+#[derive(Clone, Copy)]
+pub(crate) enum MeasurementOwner {
+    Observe = 1,
+    NativePass = 2,
+}
+
+pub(crate) fn measurement_enable(owner: MeasurementOwner, enabled: bool) {
     if enabled {
         MEASUREMENT.get_or_init(|| Measurement {
             accepted: (0..FLIPS).map(|_| MeasurementSlot::new()).collect(),
@@ -882,13 +888,19 @@ pub(crate) fn measurement_enable(enabled: bool) {
             reset_after: AtomicU64::new(0),
             reset_tick: AtomicU64::new(0),
         });
+        MEASUREMENT_OWNERS.fetch_or(owner as u8, Ordering::AcqRel);
+    } else {
+        MEASUREMENT_OWNERS.fetch_and(!(owner as u8), Ordering::AcqRel);
     }
-    MEASUREMENT_ON.store(enabled, Ordering::Release);
+}
+
+pub(crate) fn measurement_owned_by(owner: MeasurementOwner) -> bool {
+    MEASUREMENT_OWNERS.load(Ordering::Acquire) & owner as u8 != 0
 }
 
 #[inline]
 pub(crate) fn measurement_on() -> bool {
-    MEASUREMENT_ON.load(Ordering::Acquire)
+    MEASUREMENT_OWNERS.load(Ordering::Acquire) != 0
 }
 
 #[inline]

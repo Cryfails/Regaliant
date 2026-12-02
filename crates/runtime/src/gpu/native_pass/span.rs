@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering::*, fence};
 
 use super::cost::{self, ExitMeter, ExitPhase, Group, ReadMeter, TickPair};
 use super::game::{
-    GameField, GameMemory, GameScope, IndexCache, WalkInputs, count_candidates, read_index_cache, read_live_walk, visible_at_entry,
+    BlendRun, GameField, GameMemory, GameScope, IndexCache, TraceId, WalkInputs, count_candidates, read_blend_runs, read_index_cache, read_live_walk, visible_at_entry,
 };
 use super::members::{Sample, Stage};
 use super::predict::{GameMaps, PredictedWalk, predict_with_cache};
@@ -460,6 +460,7 @@ struct Open {
     writer_start: u64,
     inputs: Option<WalkInputs>,
     stamp: TitleStamp,
+    blend_runs: Option<GameField<Vec<BlendRun>>>,
     issues: Vec<Issue>,
     issues_full: bool,
     sample: Option<Sample>,
@@ -1100,7 +1101,7 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
         producer,
         activation: serial(),
     };
-    let (inputs, index_cache, stamp) = if sampled {
+    let (inputs, index_cache, stamp, blend_runs) = if sampled {
         let _predict = TickPair::start(Group::Predict);
         let index_cache = read_index_cache(&memory, cursor.encoder).get().ok().copied();
         let stamp = RefCell::new(TitleStamp { complete: true, ..TitleStamp::default() });
@@ -1114,9 +1115,13 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
             result
         };
         let inputs = live_inputs(&game, &GameMemory::new(&record), section);
-        (Some(inputs), index_cache, stamp.into_inner())
+        let blend_runs = read_blend_runs(
+            &game, &memory, &inputs.members, section.metadata, section.counts as u16,
+            crate::jobidle::image_base,
+        );
+        (Some(inputs), index_cache, stamp.into_inner(), Some(blend_runs))
     } else {
-        (None, None, TitleStamp::default())
+        (None, None, TitleStamp::default(), None)
     };
     let issues = inputs.as_ref().and_then(|inputs| inputs.members.get().ok())
         .map_or_else(Vec::new, |members| Vec::with_capacity(members.len()));
@@ -1134,6 +1139,7 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
         writer_start,
         inputs,
         stamp,
+        blend_runs,
         issues,
         issues_full: false,
         sample,
@@ -1270,7 +1276,19 @@ fn close_walk(book: &Book, open: &mut Open, meter: Option<ReadMeter>) -> Result<
                 .get()
                 .is_ok_and(|finish| start.force == finish.force)
         });
-        predict_with_cache(inputs, &GameMaps, verified_cache)
+        // Reader failures do not alter the walk's admission or join.
+        let blend_runs = open.blend_runs.take().map(|entry| {
+            let exit = read_blend_runs(
+                &game, &memory, &inputs.members, section.metadata, section.counts as u16,
+                crate::jobidle::image_base,
+            );
+            if entry == exit {
+                entry
+            } else {
+                GameField::Unreadable(TraceId { reason: "blend_source_changed", next_rva: 0xa84e2f })
+            }
+        });
+        predict_with_cache(inputs, &GameMaps, verified_cache).with_blend_runs(blend_runs)
     });
     Ok(Some(Closed {
         id: open.id,

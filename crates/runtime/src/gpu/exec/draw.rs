@@ -167,6 +167,8 @@ pub(super) struct DrawDelta {
     fixed: Option<Fixed>,
     // The full key stays on this executor, out of the renderer's Fixed copies.
     observe_key: Option<(u64, GfxKey)>,
+    // Kept with the successful full draw's batch and command position.
+    native_pipeline: Option<((u64, u64), crate::gpu::native_pass::witness::PipelineEvidence)>,
     /// This executor's counts not yet added to `DELTA` and `DELTA_BIND`
     /// (every `DELTA_FLUSH` candidates: nine recording threads adding to
     /// shared counters at every draw contended for their cache lines).
@@ -192,6 +194,11 @@ struct BoundImages {
 const DELTA_FLUSH: u64 = 1024;
 
 impl DrawDelta {
+    fn inherited_pipeline(&self, at: (u64, u64)) -> Option<crate::gpu::native_pass::witness::PipelineEvidence> {
+        let (owner, pipeline) = self.native_pipeline?;
+        (owner == at).then(|| pipeline.inherited())
+    }
+
     /// Counts `k` (`DELTA`'s index; `DELTA_BIND`'s from 9).
     fn count(&mut self, k: usize) {
         self.counts[k] += 1;
@@ -986,8 +993,8 @@ fn scissor(cp: &Cp, area: (u32, u32)) -> (i32, i32, i32, i32) {
 }
 
 /// Pipeline state that is baked into a graphics pipeline.
-#[derive(Hash, Clone, Copy, PartialEq, Eq)]
-struct GfxKey {
+#[derive(Hash, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GfxKey {
     vs: u64,
     ps: u64,
     rect_gs: Option<u32>,
@@ -1017,20 +1024,42 @@ pub(crate) struct GfxState {
     pub depth_clamp: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GfxStageKey {
+    pub translation: u64,
+    pub io_mask: u32,
+}
+
+impl GfxKey {
+    #[inline]
+    pub(crate) fn from_state(vs: GfxStageKey, ps: Option<GfxStageKey>, state: &GfxState) -> Self {
+        Self {
+            vs: vs.translation,
+            ps: ps.map_or(0, |stage| stage.translation),
+            rect_gs: state.rect.then(|| rect_gs_mask(vs.io_mask, ps.map_or(0, |stage| stage.io_mask))),
+            colors: state.colors,
+            blend: state.blend,
+            masks: state.masks,
+            depth: state.depth,
+            topology_class: state.topology_class,
+            depth_clamp: state.depth_clamp,
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn target_write_mask(mask: u32, target: usize) -> u8 {
+    ((mask >> (4 * target)) & 0xf) as u8
+}
+
 /// The pipeline key, its map key (the state hash) and push mode of stages' translations with
 /// `state` (what the draws look up).
 fn gfx_key_of(vs: StageTr, ps: Option<StageTr>, state: &GfxState) -> (GfxKey, u64, bool) {
-    let key = GfxKey {
-        vs: vs.0.key,
-        ps: ps.map_or(0, |p| p.0.key),
-        rect_gs: state.rect.then(|| rect_gs_mask(vs.0.out.param_mask, ps.map_or(0, |p| p.0.out.in_mask))),
-        colors: state.colors,
-        blend: state.blend,
-        masks: state.masks,
-        depth: state.depth,
-        topology_class: state.topology_class,
-        depth_clamp: state.depth_clamp,
-    };
+    let key = GfxKey::from_state(
+        GfxStageKey { translation: vs.0.key, io_mask: vs.0.out.param_mask },
+        ps.map(|p| GfxStageKey { translation: p.0.key, io_mask: p.0.out.in_mask }),
+        state,
+    );
     let bindings: u32 = super::descriptor_bindings(&vs.0.out).chain(ps.iter().flat_map(|p| super::descriptor_bindings(&p.0.out))).map(|b| super::binding_count(b.kind)).sum();
     let push_mode = super::super::tune::push_desc() && bindings <= ctx().max_push;
     let hkey = super::push_key(hash_gfx_key(&key), push_mode);
@@ -1212,7 +1241,7 @@ fn gfx_key_ahead(g: &GfxRegs, vs: &Prepared, ps: Option<&Prepared>) -> Option<(G
     let mut any_color = false;
     if cb_mode == 1 {
         for i in 0..MAX_RT {
-            let m = (g.target_mask >> (4 * i)) & 0xF;
+            let m = target_write_mask(g.target_mask, i);
             if m == 0 || mrt_mask & (1 << i) == 0 || (g.col_format >> (4 * i)) & 0xF == 0 {
                 continue;
             }
@@ -1223,7 +1252,7 @@ fn gfx_key_ahead(g: &GfxRegs, vs: &Prepared, ps: Option<&Prepared>) -> Option<(G
             }
             colors[i] = images::cb_format(fmt, (info >> 8) & 7, (info >> 11) & 3)?.as_raw();
             blend[i] = g.blend[i];
-            masks[i] = m as u8;
+            masks[i] = m;
             any_color = true;
         }
     }
@@ -1252,17 +1281,19 @@ fn gfx_key_ahead(g: &GfxRegs, vs: &Prepared, ps: Option<&Prepared>) -> Option<(G
     if !any_color && depth.is_none() && !super::super::tune::attachless_draws() {
         return None;
     }
-    let key = GfxKey {
-        vs: vs.tr.key,
-        ps: ps.map(|p| p.tr.key).unwrap_or(0),
-        rect_gs: rect.then(|| rect_gs_mask(vs.tr.out.param_mask, ps.map_or(0, |p| p.tr.out.in_mask))),
-        colors,
-        blend,
-        masks,
-        depth: depth.map(|d| d.as_raw()).unwrap_or(vk::Format::UNDEFINED.as_raw()),
-        topology_class: class,
-        depth_clamp: g.clip & (3 << 26) != 0,
-    };
+    let key = GfxKey::from_state(
+        GfxStageKey { translation: vs.tr.key, io_mask: vs.tr.out.param_mask },
+        ps.map(|p| GfxStageKey { translation: p.tr.key, io_mask: p.tr.out.in_mask }),
+        &GfxState {
+            rect,
+            colors,
+            blend,
+            masks,
+            depth: depth.map(|d| d.as_raw()).unwrap_or(vk::Format::UNDEFINED.as_raw()),
+            topology_class: class,
+            depth_clamp: g.clip & (3 << 26) != 0,
+        },
+    );
     let push_mode = match ps {
         Some(p) => super::push_fits(&[vs, p]),
         None => super::push_fits(&[vs]),
@@ -2388,7 +2419,10 @@ impl Exec {
             c.device.cmd_draw_indexed(cmd, count, instances, 0, base_vertex, first_instance);
         }
         use crate::gpu::native_pass::witness as np;
-        np::Batch::record(&mut self.native_batch, || np::DrawEvidence::cached(Some(index)));
+        np::Batch::record(&mut self.native_batch, || np::DrawEvidence {
+            pipeline: self.delta.inherited_pipeline(self.last_draw_end),
+            ..np::DrawEvidence::cached(Some(index))
+        });
         if obs::history(obs::group::LOWER) {
             let args = [count.into(), instances.into(), index.0, index.1.into(), u64::from(base_vertex as u32), first_instance.into()];
             let implementation = obs::code::implementation::REPEAT;
@@ -2525,7 +2559,10 @@ impl Exec {
             }
             self.card_emit(cmd, c, &p, Some(sz));
             use crate::gpu::native_pass::witness as np;
-            np::Batch::record(&mut self.native_batch, || np::DrawEvidence::cached(index));
+            np::Batch::record(&mut self.native_batch, || np::DrawEvidence {
+                pipeline: self.delta.inherited_pipeline(self.last_draw_end),
+                ..np::DrawEvidence::cached(index)
+            });
             if obs::history(obs::group::LOWER) {
                 let args = DrawArgs { count: 0, instances: 0, index, base_vertex: None, first_instance: 0, base_inst: None, card: Some(*c) };
                 let implementation = obs::code::implementation::INDIRECT;
@@ -3377,6 +3414,9 @@ impl Exec {
         // and hazard check (`delta_holds`).
         let was_delta = delta.is_some();
         self.census_kind = 1 + was_delta as u8;
+        use crate::gpu::native_pass::witness as np;
+        let want_pipeline_receipt = np::wants_operands();
+        let pipeline_receipt;
         let (fixed, t_pipe) = match delta {
             Some(f) => {
                 // (The targets' use stamps, as their lookups make.)
@@ -3396,6 +3436,11 @@ impl Exec {
                 for k in 5..9 {
                     lap.mark(k);
                 }
+                pipeline_receipt = if want_pipeline_receipt {
+                    self.delta.inherited_pipeline(self.last_draw_end)
+                } else {
+                    None
+                };
                 (f, since(t0))
             }
             None => {
@@ -3419,7 +3464,7 @@ impl Exec {
                     // mode lost three of its four layers, FINDINGS.md 2026-10-21).
                     let mut surfs: [Option<Surface>; MAX_RT] = [None; MAX_RT];
                     for i in 0..MAX_RT as u32 {
-                        let m = (target_mask >> (4 * i)) & 0xF;
+                        let m = target_write_mask(target_mask, i as usize);
                         if m == 0 || mrt_mask & (1 << i) == 0 || (col_format >> (4 * i)) & 0xF == 0 {
                             continue;
                         }
@@ -3436,7 +3481,7 @@ impl Exec {
                         }
                     }
                     for i in 0..MAX_RT as u32 {
-                        let m = (target_mask >> (4 * i)) & 0xF;
+                        let m = target_write_mask(target_mask, i as usize);
                         let Some(s) = surfs[i as usize] else { continue };
                         let t = images::target(&s).map_err(|e| self.images_err(e))?;
                         if colors.iter().flatten().any(|c| c.view == t.view) {
@@ -3446,7 +3491,7 @@ impl Exec {
                         colors[i as usize] = Some(t);
                         color_metas[i as usize] = (s.meta, s.clear);
                         blend[i as usize] = reg(0x28780 + 4 * i);
-                        masks[i as usize] = m as u8;
+                        masks[i as usize] = m;
                     }
                 }
                 // (Diagnosis: a colour target bound with another metadata than this thread's
@@ -3539,17 +3584,19 @@ impl Exec {
                 }
                 // Pipeline.
                 let depth_clamp = clip & (3 << 26) != 0;
-                let mut key = GfxKey {
-                    vs: vs.tr.key,
-                    ps: ps.as_ref().map(|p| p.tr.key).unwrap_or(0),
-                    rect_gs: rect.then(|| rect_gs_mask(vs.tr.out.param_mask, ps.as_ref().map_or(0, |p| p.tr.out.in_mask))),
-                    colors: colors.map(|c| c.map(|t| t.format.as_raw()).unwrap_or(vk::Format::UNDEFINED.as_raw())),
-                    blend,
-                    masks,
-                    depth: depth.map(|d| d.format.as_raw()).unwrap_or(vk::Format::UNDEFINED.as_raw()),
-                    topology_class: class,
-                    depth_clamp,
-                };
+                let mut key = GfxKey::from_state(
+                    GfxStageKey { translation: vs.tr.key, io_mask: vs.tr.out.param_mask },
+                    ps.as_ref().map(|p| GfxStageKey { translation: p.tr.key, io_mask: p.tr.out.in_mask }),
+                    &GfxState {
+                        rect,
+                        colors: colors.map(|c| c.map(|t| t.format.as_raw()).unwrap_or(vk::Format::UNDEFINED.as_raw())),
+                        blend,
+                        masks,
+                        depth: depth.map(|d| d.format.as_raw()).unwrap_or(vk::Format::UNDEFINED.as_raw()),
+                        topology_class: class,
+                        depth_clamp,
+                    },
+                );
                 let push_mode = match &ps {
                     Some(p) => super::push_fits(&[&vs, p]),
                     None => super::push_fits(&[&vs]),
@@ -3567,6 +3614,7 @@ impl Exec {
                     super::push_key(h, push_mode)
                 };
                 let cached = gfx_pipe_use(hkey);
+                let mut lod_fallback_fired = false;
                 let mut observe_lod_fallback = false;
                 let frame = crate::gpu::frame_now();
                 let Pipe { pipeline, layout, set_layout, push } = match cached {
@@ -3657,6 +3705,7 @@ impl Exec {
                             ps = Some(p2);
                             key = key2;
                             hkey = hkey2;
+                            lod_fallback_fired = true;
                             if obs::history(obs::group::LOWER) {
                                 observe_lod_fallback = true;
                             }
@@ -3686,6 +3735,12 @@ impl Exec {
                         }
                     }
                 };
+                pipeline_receipt = want_pipeline_receipt.then(|| np::PipelineEvidence {
+                    key,
+                    blend: std::array::from_fn(|target| reg(0x28780 + 4 * target as u32)),
+                    write_masks: reg(0x28238),
+                    fallback: if lod_fallback_fired { np::PixelFallback::Fired } else { np::PixelFallback::None },
+                });
                 super::super::pipeuse::note(hkey);
                 // The frames each target was drawn into (`async_gfx`).
                 for t in colors.iter().flatten() {
@@ -4139,9 +4194,9 @@ impl Exec {
                     };
                     c.device.cmd_clear_attachments(cmd, &[ca], &[vk::ClearRect { rect: sc, base_array_layer: 0, layer_count: 1 }]);
                     if colors.iter().all(Option::is_none) {
-                        use crate::gpu::native_pass::witness as np;
                         np::Batch::record(&mut self.native_batch, || np::DrawEvidence {
                             target0: depth.as_ref().map(|target| target.key.base), clear_substitution: true,
+                            pipeline: pipeline_receipt,
                             ..np::DrawEvidence::cached(a.index)
                         });
                         if obs::history(obs::group::LOWER) {
@@ -4452,12 +4507,12 @@ impl Exec {
                 None => c.device.cmd_draw(cmd, a.count, a.instances, base_vertex as u32, a.first_instance),
             }
             }
-            use crate::gpu::native_pass::witness as np;
             np::Batch::record(&mut self.native_batch, || np::DrawEvidence {
                 index: a.index, vertex: Some(vs.addr), pixel: Some(ps.as_ref().map(|ps| ps.addr)),
                 vertex_translation: Some(vs.tr.key), pixel_translation: ps.as_ref().map(|ps| ps.tr.key),
                 target0: colors.first().and_then(Option::as_ref).map(|rt| rt.key.base),
                 clear_substitution: false,
+                pipeline: pipeline_receipt,
             });
             if obs::history(obs::group::LOWER) {
                 let implementation = if run_index.is_some() { obs::code::implementation::RUN_OPEN }
@@ -4580,6 +4635,9 @@ impl Exec {
         // (After everything this draw recorded.)
         self.repeat = repeat.map(|r| Repeat { uses: self.cmd_uses.get(), ..r });
         self.last_draw_end = (self.batch_count, self.cmd_uses.get());
+        if let Some(pipeline) = pipeline_receipt {
+            self.delta.native_pipeline = Some((self.last_draw_end, pipeline));
+        }
         // P2: the run goes on from this draw (`gpu::joins`).
         if super::super::tune::draw_join() != 0 {
             self.delta.join.commit(self.batch_count, self.cmd_uses.get());
@@ -5178,7 +5236,10 @@ impl Exec {
         }
         self.batch_shaders.push(super::DRAW_KEY | ps_addr);
         use crate::gpu::native_pass::witness as np;
-        np::Batch::record(&mut self.native_batch, || np::DrawEvidence::cached(a.index));
+        np::Batch::record(&mut self.native_batch, || np::DrawEvidence {
+            pipeline: self.delta.inherited_pipeline(self.last_draw_end),
+            ..np::DrawEvidence::cached(a.index)
+        });
         if obs::history(obs::group::LOWER) {
             let implementation = obs::code::implementation::APPEND;
             let member = self.observe_draw(a, base_vertex, implementation, 0, r.observe_first.member);

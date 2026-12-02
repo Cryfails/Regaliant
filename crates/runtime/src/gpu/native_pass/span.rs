@@ -402,7 +402,7 @@ pub(in crate::gpu) struct Closed {
     pub(super) predicted: Option<PredictedWalk>,
     pub(super) sample: Option<Sample>,
     members: u64,
-    shader_values: Vec<Range<u64>>,
+    edited: bool,
     writer_start: u64,
     mapping: u64,
     reset: u64,
@@ -412,7 +412,7 @@ pub(in crate::gpu) struct Sealed {
     pub(in crate::gpu) original_ordinal: u32,
     pub(in crate::gpu) accepted_ordinal: u32,
     pub(in crate::gpu) accepted: Range<u64>,
-    pub(super) shader_values: Box<[Range<u64>]>,
+    edited: bool,
     writer_end: u64,
     pub(in crate::gpu) walk: Closed,
 }
@@ -431,8 +431,41 @@ pub(in crate::gpu) struct Submitted {
     pub(in crate::gpu) entries: Box<[SubmitEntry]>,
 }
 
-const WRITER_EXPOSE: u64 = 1;
-const WRITER_SH_VALUES: u64 = 2;
+#[derive(Clone, Copy)]
+#[repr(u64)]
+pub(crate) enum WriterKind {
+    RegAddr,
+    RegCount,
+    PayloadRange,
+    PayloadAddress,
+    ShValues,
+}
+
+#[derive(Clone, Copy)]
+#[repr(usize)]
+pub(super) enum WriterSite {
+    Exit,
+    Seal,
+    Settlement,
+}
+
+pub(super) const WRITER_SITES: [&str; 3] = ["exit", "seal", "settle"];
+pub(super) const WRITER_SOURCES: [&str; 6] = [
+    "reg_addr", "reg_count", "payload_range", "payload_address", "sh_values", "sh_partial",
+];
+
+#[derive(Default)]
+struct WriterScan {
+    sources: u8,
+    error: Option<Reject>,
+}
+
+impl WriterScan {
+    fn result(self, epoch: u64, site: WriterSite) -> Result<bool, Reject> {
+        report::note_late(epoch, site, self.sources, self.error);
+        self.error.map_or(Ok(self.sources != 0), Err)
+    }
+}
 
 pub(super) const HITS: usize = 0;
 pub(super) const EXITS: usize = 1;
@@ -507,48 +540,47 @@ impl Book {
         }
     }
 
-    fn writer(&self, begin: u64, end: u64, kind: u64) -> u64 {
+    fn writer(&self, begin: u64, end: u64, kind: WriterKind) -> u64 {
         let n = self.writer_next.fetch_add(1, AcqRel);
         let slot = &self.writers[n as usize & (WRITER_CAP - 1)];
         let Some((v, w)) = slot.load() else { return n };
         if w[0] < n {
-            slot.store(v, [n, begin, end, kind]);
+            slot.store(v, [n, begin, end, kind as u64]);
         }
         n
     }
 
-    fn scan_writers(
-        &self, begin: u64, end: u64, range: &Range<u64>,
-        mut shader_values: Option<&mut Vec<Range<u64>>>,
-    ) -> Result<(), Reject> {
+    fn scan_writers(&self, begin: u64, end: u64, range: &Range<u64>) -> WriterScan {
+        let mut scan = WriterScan::default();
         if end < begin || end - begin > WRITER_CAP as u64 {
-            return Err(Reject::WriterGap);
+            scan.error = Some(Reject::WriterGap);
+            return scan;
         }
         for n in begin..end {
             let Some((_, [id, lo, hi, kind])) = self.writers[n as usize & (WRITER_CAP - 1)].load()
             else {
-                return Err(Reject::WriterGap);
+                scan.error = Some(Reject::WriterGap);
+                break;
             };
             if id != n {
-                return Err(Reject::WriterGap);
+                scan.error = Some(Reject::WriterGap);
+                break;
             }
             if lo < range.end && range.start < hi {
-                // This receipt names values in an actual reserved SH packet.
-                // They can change shader state, so it grants only the current
-                // index/argument check. Full-byte sealing still fails.
-                if kind == WRITER_SH_VALUES && lo >= range.start && hi <= range.end
-                    && let Some(values) = shader_values.as_deref_mut()
-                {
-                    if values.len() == 256 {
-                        return Err(Reject::Full);
-                    }
-                    values.push(lo..hi);
-                    continue;
+                let mut source = kind;
+                if kind == WriterKind::ShValues as u64 && (lo < range.start || hi > range.end) {
+                    source += 1;
                 }
-                return Err(Reject::LateFill);
+                scan.sources |= 1 << source;
+                // Known edits are property of this occurrence. Only a hole
+                // in provenance or an open-ended exposure bars the join.
+                if hi == u64::MAX {
+                    scan.error = Some(Reject::LateFill);
+                    break;
+                }
             }
         }
-        Ok(())
+        scan
     }
 
     fn mappings_unchanged(&self, old: u64, new: u64, ranges: &[Range<u64>]) -> bool {
@@ -726,17 +758,17 @@ fn payload_tracking() -> Option<&'static Book> {
     BOOK.get()
 }
 
-fn note_exposure(book: &Book, address: u64, bytes: Option<u64>, kind: u64) {
+fn note_exposure(book: &Book, address: u64, bytes: Option<u64>, kind: WriterKind) {
     let end = bytes.and_then(|len| address.checked_add(len)).unwrap_or(u64::MAX);
     if end > address {
         book.writer(address, end, kind);
     }
 }
 
-pub(crate) fn exposed(address: u64, bytes: Option<u64>) {
+pub(crate) fn exposed(address: u64, bytes: Option<u64>, kind: WriterKind) {
     let Some(book) = payload_tracking() else { return };
     let _cost = TickPair::start(Group::PayloadReceipt);
-    note_exposure(book, address, bytes, WRITER_EXPOSE);
+    note_exposure(book, address, bytes, kind);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -783,7 +815,7 @@ pub(crate) fn exposed_payload_address(packet: u64, address: u64, kind: i32) {
     let _cost = TickPair::start(Group::PayloadReceipt);
     if !witnesses_active() {
         // The hooks-only window retains the conservative exposure receipt.
-        note_exposure(book, address, None, WRITER_EXPOSE);
+        note_exposure(book, address, None, WriterKind::PayloadAddress);
         return;
     }
     let mapping = MAP_GEN.load(Acquire);
@@ -804,7 +836,7 @@ pub(crate) fn exposed_payload_address(packet: u64, address: u64, kind: i32) {
                 }
             })
         });
-    note_exposure(book, address, extent, if typed { WRITER_SH_VALUES } else { WRITER_EXPOSE });
+    note_exposure(book, address, extent, if typed { WriterKind::ShValues } else { WriterKind::PayloadAddress });
 }
 
 pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
@@ -996,12 +1028,13 @@ fn close_walk(book: &Book, open: &Open, meter: Option<ReadMeter>) -> Result<Opti
         return Ok(None);
     }
     let inputs = inputs.filter(|_| witnesses_active());
-    let mut shader_values = Vec::new();
+    let mut edited = false;
     let mut writer_start = open.writer_start;
     if inputs.is_some() {
         let _writers = ExitMeter::start(ExitPhase::Writers, timed);
         let end = book.writer_next.load(Acquire);
-        book.scan_writers(writer_start, end, &bytes, Some(&mut shader_values))?;
+        edited = book.scan_writers(writer_start, end, &bytes)
+            .result(open.id.epoch, WriterSite::Exit)?;
         writer_start = end;
     }
     let predicted = inputs.map(|inputs| {
@@ -1018,7 +1051,7 @@ fn close_walk(book: &Book, open: &Open, meter: Option<ReadMeter>) -> Result<Opti
         predicted,
         sample: open.sample,
         members,
-        shader_values,
+        edited,
         writer_start,
         mapping,
         reset: open.reset,
@@ -1077,7 +1110,7 @@ pub(in crate::gpu) fn seal_submission(
     let writer_end = book.writer_next.load(Acquire);
     let mut contention = false;
     for slot in book.occupied_slots() {
-        let Some(mut walk) = book.take_closed(slot, |closed| {
+        let Some(walk) = book.take_closed(slot, |closed| {
             closed.reset < reset
                 || (closed.reset == reset && accepted
                     .iter()
@@ -1110,19 +1143,20 @@ pub(in crate::gpu) fn seal_submission(
             reject(Reject::Overlap);
             continue;
         }
-        let mut shader_values = std::mem::take(&mut walk.shader_values);
-        if let Err(reason) = book.scan_writers(
-            walk.writer_start, writer_end, &walk.bytes,
-            walk.predicted.is_some().then_some(&mut shader_values),
-        ) {
-            reject(reason);
-            continue;
-        }
+        let edited = match book.scan_writers(walk.writer_start, writer_end, &walk.bytes)
+            .result(walk.id.epoch, WriterSite::Seal)
+        {
+            Ok(edited) => walk.edited || edited,
+            Err(reason) => {
+                reject(reason);
+                continue;
+            }
+        };
         spans.push(Sealed {
             original_ordinal: *original,
             accepted_ordinal: *i as u32,
             accepted: range.clone(),
-            shader_values: shader_values.into_boxed_slice(),
+            edited,
             writer_end,
             walk,
         });
@@ -1174,20 +1208,24 @@ pub(in crate::gpu) fn seal_submission(
     for span in &spans {
         if let Some(sample) = span.walk.sample { sample.mark(Stage::NoExecution); }
     }
-    let field_scopes = spans.iter().filter(|span| !span.shader_values.is_empty()).count();
+    let field_scopes = spans.iter().filter(|span| span.edited).count();
     book.count(SEALED, (spans.len() - field_scopes) as u64);
     book.count(FIELD_SCOPES, field_scopes as u64);
     spans
 }
 
-pub(super) fn writer_still_known(span: &Sealed) -> bool {
-    let Some(book) = BOOK.get() else { return false };
+pub(super) fn check_settled_writers(span: &Sealed) -> Result<(), Reject> {
+    let book = BOOK.get().ok_or(Reject::WriterGap)?;
     let walk = &span.walk;
-    book.mappings_unchanged(walk.mapping, MAP_GEN.load(Acquire), std::slice::from_ref(&walk.bytes))
-        && walk.reset == OPEN_RESET.load(Acquire)
-        && book
-            .scan_writers(span.writer_end, book.writer_next.load(Acquire), &walk.bytes, None)
-            .is_ok()
+    if walk.reset != OPEN_RESET.load(Acquire) {
+        return Err(Reject::Cancelled);
+    }
+    if !book.mappings_unchanged(walk.mapping, MAP_GEN.load(Acquire), std::slice::from_ref(&walk.bytes)) {
+        return Err(Reject::Mapping);
+    }
+    book.scan_writers(span.writer_end, book.writer_next.load(Acquire), &walk.bytes)
+        .result(walk.id.epoch, WriterSite::Settlement)?;
+    Ok(())
 }
 
 pub(super) fn capture_counts() -> [u64; COUNTERS] {
@@ -1423,18 +1461,21 @@ mod tests {
     }
 
     #[test]
-    fn only_contained_sh_payloads_can_form_a_field_scope() {
+    fn bounded_writers_keep_coverage_and_unknown_or_missing_history_reject() {
         let book = Book::new();
         let begin = book.writer_next.load(Relaxed);
-        book.writer(0x1028, 0x1040, WRITER_SH_VALUES);
-        book.writer(0x1080, 0x1084, WRITER_EXPOSE);
+        book.writer(0x1028, 0x1040, WriterKind::ShValues);
+        book.writer(0x1040, 0x1044, WriterKind::RegCount);
+        book.writer(0x1080, 0x1088, WriterKind::RegAddr);
         let end = book.writer_next.load(Relaxed);
-        let mut values = Vec::new();
-        assert_eq!(book.scan_writers(begin, end, &(0x1000..0x1080), Some(&mut values)), Ok(()));
-        assert_eq!(values, vec![0x1028..0x1040]);
-        assert_eq!(book.scan_writers(begin, end, &(0x1000..0x1080), None), Err(Reject::LateFill));
-        assert_eq!(book.scan_writers(begin, end, &(0x1000..0x1084), Some(&mut Vec::new())), Err(Reject::LateFill));
-        assert_eq!(book.scan_writers(begin, end, &(0x1030..0x1080), Some(&mut Vec::new())), Err(Reject::LateFill));
+        let scan = book.scan_writers(begin, end, &(0x1030..0x1080));
+        assert_eq!(scan.sources, 1 << WriterKind::RegCount as u64 | 1 << 5);
+        assert_eq!(scan.result(0, WriterSite::Exit), Ok(true));
+        book.writer(0x1060, u64::MAX, WriterKind::PayloadAddress);
+        let scan = book.scan_writers(end, end + 1, &(0x1000..0x1080));
+        assert_eq!(scan.sources, 1 << WriterKind::PayloadAddress as u64);
+        assert_eq!(scan.error, Some(Reject::LateFill));
+        assert_eq!(book.scan_writers(begin, end + 2, &(0x1000..0x1020)).error, Some(Reject::WriterGap));
     }
 
     #[test]

@@ -12,7 +12,7 @@ use super::game::{
 };
 use super::members::{Sample, Stage};
 use super::predict::{GameMaps, PredictedWalk, predict_with_cache};
-use super::report;
+use super::{handover, report};
 use crate::mem::{MAP_GEN, copy_checked_walk, copy_checked_walk_measured};
 
 pub(crate) const ADMISSION: u32 = 1;
@@ -70,7 +70,7 @@ pub(crate) fn new_fiber_lifetime() -> u64 {
     serial()
 }
 
-fn serial() -> u64 {
+pub(super) fn serial() -> u64 {
     SERIAL.fetch_add(1, Relaxed)
 }
 
@@ -92,10 +92,12 @@ pub(super) fn admission(level: u64) {
     }
     if before != 0 {
         GATE.fetch_and(!(ADMISSION | HANDOVER | WITNESSES), AcqRel);
+        handover::set_capture(false);
         // A capture cannot cross a gap in writer or construction history.
         reset();
     }
     if after != 0 {
+        handover::set_capture(level == 3);
         let witnesses = if level == 1 && crate::gpu::tune::native_pass_sample() != 0 {
             WITNESSES
         } else {
@@ -110,6 +112,10 @@ pub(super) fn admission(level: u64) {
 #[inline]
 pub(crate) fn handover_active() -> bool {
     GATE.load(Relaxed) & HANDOVER != 0
+}
+
+pub(super) fn capture_generation() -> u64 {
+    OPEN_RESET.load(Acquire)
 }
 
 pub(super) fn reset() {
@@ -524,7 +530,7 @@ fn live_inputs(game: &GameScope, memory: &GameMemory<'_>, section: SectionWords)
 
 struct Open {
     id: WalkId,
-    handover: bool,
+    construction: Option<handover::Construction>,
     rsp: u64,
     ctx: u64,
     section: SectionWords,
@@ -550,7 +556,7 @@ struct Open {
 
 pub(in crate::gpu) struct Closed {
     pub(super) id: WalkId,
-    handover: bool,
+    construction: Option<handover::Construction>,
     pub(super) bytes: Range<u64>,
     pub(super) predicted: Option<PredictedWalk>,
     pub(super) sample: Option<Sample>,
@@ -571,6 +577,7 @@ pub(in crate::gpu) struct Sealed {
     edited: bool,
     writer_end: u64,
     pub(in crate::gpu) walk: Closed,
+    pub(in crate::gpu) digest: Option<handover::Digest>,
 }
 
 pub(crate) struct SubmitEntry {
@@ -1029,10 +1036,14 @@ fn note_exposure(book: &Book, address: u64, bytes: Option<u64>, kind: WriterKind
     }
 }
 
-pub(crate) fn exposed(address: u64, bytes: Option<u64>, kind: WriterKind) {
-    let Some(book) = payload_tracking() else { return };
-    let _cost = TickPair::start(Group::PayloadReceipt);
-    note_exposure(book, address, bytes, kind);
+#[inline]
+pub(crate) fn patch_mode(address: u64, bytes: u64, kind: WriterKind) -> bool {
+    let gate = GATE.load(Relaxed) & (ADMISSION | HANDOVER);
+    if gate == ADMISSION && let Some(book) = BOOK.get() {
+        let _cost = TickPair::start(Group::PayloadReceipt);
+        note_exposure(book, address, Some(bytes), kind);
+    }
+    gate & HANDOVER != 0
 }
 
 pub(crate) fn exposed_payload_range(header: u32, kind: i32, address: u64, bytes: u64) {
@@ -1231,6 +1242,15 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
         book.reject(Reject::Cursor, 0, 0);
         return;
     };
+    let construction = if handover {
+        let Some(id) = handover::confirm(cursor.object, cursor.bottom..cursor.top, reset) else {
+            book.reject(Reject::Grow, 0, 0);
+            return;
+        };
+        Some(id)
+    } else {
+        None
+    };
     if reset != OPEN_RESET.load(Acquire) {
         book.reject(Reject::Cancelled, 0, 0);
         return;
@@ -1289,7 +1309,7 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
     let instance_locations = Vec::with_capacity(issues.capacity());
     let mut opening = Open {
         id,
-        handover,
+        construction,
         rsp,
         ctx,
         section,
@@ -1340,7 +1360,7 @@ pub(crate) extern "sysv64" fn walk_exit_hook(regs: *const u64, _: u32) {
         .find_map(|slot| slot.take_if(|scope| scope.id.producer == producer && scope.rsp == rsp));
     drop(matching);
     let Some(mut open) = open else { return };
-    if !open.handover { report::note_walk(open.id.epoch, true); }
+    if open.construction.is_none() { report::note_walk(open.id.epoch, true); }
     let meter = _cost.is_some().then(|| ReadMeter::new(Group::WalkExit));
     match close_walk(book, &mut open, meter) {
         Ok(None) => {
@@ -1388,10 +1408,11 @@ fn close_walk(book: &Book, open: &mut Open, meter: Option<ReadMeter>) -> Result<
     let reader = WalkMemory::new(book, mapping, meter);
     let end = cursor(open.ctx, &reader).ok_or(Reject::Cursor)?;
     let bytes = open.cursor.span_to(end)?;
-    if open.handover {
+    if let Some(id) = open.construction {
+        if !handover::construction_is_live(id) { return Err(Reject::Grow); }
         return Ok((!bytes.is_empty()).then_some(Closed {
             id: open.id,
-            handover: true,
+            construction: Some(id),
             bytes,
             predicted: None,
             sample: None,
@@ -1483,7 +1504,7 @@ fn close_walk(book: &Book, open: &mut Open, meter: Option<ReadMeter>) -> Result<
     });
     Ok(Some(Closed {
         id: open.id,
-        handover: false,
+        construction: None,
         bytes,
         predicted,
         sample: open.sample,
@@ -1558,7 +1579,6 @@ pub(in crate::gpu) fn seal_submission(
         }, || contention = true) else {
             continue;
         };
-        if walk.handover { continue; }
         let members = walk.members;
         let bytes = walk.bytes.end - walk.bytes.start;
         let reject = |reason| {
@@ -1582,6 +1602,17 @@ pub(in crate::gpu) fn seal_submission(
         };
         if hits.next().is_some() || walk.bytes.start < range.start || walk.bytes.end > range.end {
             reject(Reject::Overlap);
+            continue;
+        }
+        if let Some(id) = walk.construction {
+            if !handover::construction_is_live(id) {
+                reject(Reject::Grow);
+                continue;
+            }
+            spans.push(Sealed {
+                original_ordinal: *original, accepted_ordinal: *i as u32,
+                accepted: range.clone(), edited: false, writer_end, walk, digest: None,
+            });
             continue;
         }
         let sampled = walk.predicted.is_some();
@@ -1615,6 +1646,7 @@ pub(in crate::gpu) fn seal_submission(
             edited,
             writer_end,
             walk,
+            digest: None,
         });
     }
     // An occupied slot may have overlapped this submit while another thread
@@ -1665,9 +1697,26 @@ pub(in crate::gpu) fn seal_submission(
         if let Some(sample) = span.walk.sample { sample.mark(Stage::NoExecution); }
     }
     let field_scopes = spans.iter().filter(|span| span.edited).count();
-    book.count(SEALED, spans.len() as u64);
+    book.count(SEALED, spans.iter().filter(|span| span.walk.construction.is_none()).count() as u64);
     book.count(FIELD_SCOPES, field_scopes as u64);
     spans
+}
+
+pub(in crate::gpu) fn finalize_submission(spans: &mut Vec<Sealed>) {
+    let generation = capture_generation();
+    spans.retain_mut(|span| {
+        let Some(id) = span.walk.construction else { return true; };
+        if span.walk.reset != generation { return false; }
+        let mapping = MAP_GEN.load(Acquire);
+        span.digest = handover::Digest::seal(id, span.walk.bytes.clone(), mapping).ok();
+        span.digest.is_some()
+    });
+}
+
+pub(super) fn mapping_unchanged(old: u64, range: Range<u64>) -> bool {
+    BOOK.get().is_some_and(|book| {
+        book.mappings_unchanged(old, MAP_GEN.load(Acquire), &[range])
+    })
 }
 
 pub(super) fn check_settled_writers(span: &Sealed) -> Result<(), Reject> {
@@ -1721,7 +1770,7 @@ impl Invocation {
         let first = spans.partition_point(|span| span.accepted_ordinal < ordinal);
         let end = spans.partition_point(|span| span.accepted_ordinal <= ordinal);
         let spans = &spans[first..end];
-        if submitted.sequence == 0 || spans.is_empty() {
+        if submitted.sequence == 0 || spans.iter().all(|span| span.digest.is_some()) {
             return None;
         }
         let number = serial();
@@ -1775,7 +1824,8 @@ pub(super) fn edited_fixture_origin(predicted: PredictedWalk) -> Invocation {
     let bytes = 0x1000..0x1014;
     let writer_end = book.writer_next.load(Relaxed);
     let walk = Closed {
-        handover: false,        id: WalkId { epoch: 0, producer: 2, activation: 3 },
+        construction: None,
+        id: WalkId { epoch: 0, producer: 2, activation: 3 },
         bytes: bytes.clone(),
         predicted: Some(predicted),
         sample: None,
@@ -1795,6 +1845,7 @@ pub(super) fn edited_fixture_origin(predicted: PredictedWalk) -> Invocation {
         edited: true,
         writer_end,
         walk,
+        digest: None,
     };
     book.writer(0x1008, 0x100c, WriterKind::RegCount);
     check_settled_writers_in(&book, &span).unwrap();

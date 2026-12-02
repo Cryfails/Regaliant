@@ -8,6 +8,7 @@ use super::desc;
 mod compare;
 pub(crate) mod cost;
 mod game;
+pub(crate) mod handover;
 mod members;
 pub(super) mod witness;
 mod predict;
@@ -15,7 +16,7 @@ pub(super) mod price;
 pub(super) mod span;
 
 pub(crate) use span::{
-    ACTIVE_WALKS, ADMISSION, GATE, WITNESSES, indexed_issue, SubmitEntry, WriterKind, cancel_fiber, exposed, exposed_payload_address, exposed_payload_range, gate_address, reserve_sh_values,
+    ACTIVE_WALKS, ADMISSION, GATE, WITNESSES, indexed_issue, SubmitEntry, WriterKind, cancel_fiber, handover_active, patch_mode, exposed_payload_address, exposed_payload_range, gate_address, reserve_sh_values,
     instance_bind_hook, instance_gate_address, lifetimes_active, mapping_changed, new_fiber_lifetime, sealing_active, witnesses_active,
     walk_entry_hook, walk_exit_hook,
 };
@@ -31,6 +32,13 @@ static REJECTED_SITE: OnceLock<u64> = OnceLock::new();
 pub(super) const MAX_SAMPLE_RATE: u64 = 64;
 
 static INSTALLED: AtomicBool = AtomicBool::new(false);
+static CB_INIT_INSTALLED: AtomicBool = AtomicBool::new(false);
+const CB_INIT_RVA: u64 = 0x1d0a4fb;
+
+pub(crate) fn cb_init_ready() {
+    CB_INIT_INSTALLED.store(true, Ordering::Release);
+}
+
 
 pub(super) const fn valid_level(level: u64) -> bool {
     matches!(level, 0 | 1 | 3)
@@ -84,7 +92,9 @@ pub(crate) fn install_ready(issue_return: Option<u64>) {
     super::flightrec::measurement_enable(super::flightrec::MeasurementOwner::NativePass, true);
     INSTALLED.store(true, Ordering::Release);
     if let Some(level @ (1 | 3)) = boot_request().level {
-        let _ = set_level(level);
+        if let Err(error) = set_level(level) {
+            crate::warn!("{error}");
+        }
     }
 }
 
@@ -129,6 +139,9 @@ pub(crate) fn set_level(level: u64) -> Result<(), LevelError> {
             return Err(if requested_at_boot() { LevelError::CheckUnavailable } else { LevelError::Unprepared });
         }
         if level == 3 {
+            if !CB_INIT_INSTALLED.load(Ordering::Acquire) {
+                return Err(LevelError::Site(CB_INIT_RVA));
+            }
             price::stop();
             cost::stop_diversions();
             report::stop_legacy_timing();

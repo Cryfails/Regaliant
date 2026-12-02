@@ -3897,12 +3897,19 @@ fn check_submit() -> bool {
     *ON.get_or_init(|| std::env::var("DS_CHECK_SUBMIT").ok().as_deref() == Some("1"))
 }
 
+const BUFFER_HASH_SEED: u64 = 0xcbf2_9ce4_8422_2325;
+
+#[inline]
+fn fold_buffer_hash(hash: u64, word: u32) -> u64 {
+    (hash ^ u64::from(word)).wrapping_mul(0x100_0000_01b3)
+}
+
 fn buffer_hash(addr: u64, size: u32) -> u64 {
     if !cp::guest_readable(addr, 4 * size as u64) {
         return 0;
     }
     let w = unsafe { std::slice::from_raw_parts(addr as *const u32, size as usize) };
-    w.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| (h ^ x as u64).wrapping_mul(0x100_0000_01b3))
+    w.iter().copied().fold(BUFFER_HASH_SEED, fold_buffer_hash)
 }
 
 /// Submission backpressure (`DS_SUBMIT_THROTTLE=1`, diagnostic): a submit
@@ -4767,10 +4774,9 @@ pub(crate) fn submit(queue_id: u32, buffers: Vec<(u64, u32)>, observed: Option<o
     let scout_bufs = (queue_id == GFX && (tune::ingest_scout() != 0 || tune::core2() != 0)).then(|| buffers.clone());
     // (Core2, `tune core2_cplan`: a compute queue's submission goes to its plan, `core2::cplan`.)
     let cplan_bufs = (queue_id != GFX && tune::core2() != 0 && core2::cplan::wanted()).then(|| buffers.clone());
-    let mut native = native.and_then(|entries| {
+    let native = native.and_then(|entries| {
         let spans = native_pass::span::seal_submission(queue_id, &buffers, &entries);
-        (!spans.is_empty()).then(|| Arc::new(native_pass::span::Submitted { queue: queue_id, sequence: 0,
-            entries: entries.into_boxed_slice(), spans: spans.into_boxed_slice() }))
+        (!spans.is_empty()).then_some((entries, spans))
     });
     let mut g = q.pending.lock();
     if throttle() {
@@ -4832,11 +4838,12 @@ pub(crate) fn submit(queue_id: u32, buffers: Vec<(u64, u32)>, observed: Option<o
     }
     // In queue order (under the queue's lock): the replay keeps each queue's.
     replay::note_submitted(queue_id, &buffers);
-    if let Some(native) = &mut native {
-        if let Some(record) = Arc::get_mut(native) {
-            record.sequence = index;
-        }
-    }
+    let native = native.and_then(|(entries, mut spans)| {
+        native_pass::span::finalize_submission(&mut spans);
+        (!spans.is_empty()).then(|| Arc::new(native_pass::span::Submitted {
+            queue: queue_id, sequence: index, entries: entries.into_boxed_slice(), spans: spans.into_boxed_slice(),
+        }))
+    });
     g.push_back(Submission { bufs: buffers, hashes, copies, at: std::time::Instant::now(), ctl: None, index, observed: origin, native, snap });
     q.cv.notify_one();
     // DS_SUBMIT_SYNC=small (up to SMALL_SUBMIT dwords) or =1 (all),

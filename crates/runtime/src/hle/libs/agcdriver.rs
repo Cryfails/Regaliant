@@ -76,10 +76,11 @@ fn submit_one(queue: u32, api: u64, addr: u64, size: u32) {
     } else {
         None
     };
-    use crate::gpu::native_pass as np;
-    let native = np::sealing_active(queue, 1).then(|| vec![np::SubmitEntry {
-        address: addr, words: size, original: 0, accepted: Some(0),
-    }]);
+    use crate::gpu::native_pass::{self as np, cost::{Group, TickPair}};
+    let native = np::sealing_active(queue, 1).then(|| {
+        let _cost = TickPair::start(Group::SubmitReceipt);
+        vec![np::SubmitEntry { address: addr, words: size, original: 0, accepted: Some(0) }]
+    });
     crate::gpu::submit(queue, vec![(addr, size)], observed, native);
 }
 
@@ -93,7 +94,7 @@ unsafe fn submit_many(queue: u32, api: u64, addrs: *const u64, sizes: *const u32
         return ERR_EINVAL;
     }
     let entries = (0..count as usize).map(|i| unsafe { (*addrs.add(i), *sizes.add(i)) });
-    use crate::gpu::native_pass as np;
+    use crate::gpu::native_pass::{self as np, cost::{Group, TickPair}};
     let observe = obs::enabled(obs::group::LOWER);
     let mut native = np::sealing_active(queue, count).then(Vec::new);
     if observe || native.is_some() {
@@ -111,6 +112,7 @@ unsafe fn submit_many(queue: u32, api: u64, addrs: *const u64, sizes: *const u32
                 observed.push(obs::lower::SubmitEntry { base, dw, accepted: ordinal });
             }
             if let Some(native) = &mut native {
+                let _cost = TickPair::start(Group::SubmitReceipt);
                 native.push(np::SubmitEntry {
                     address: base, words: dw, original: original as u32, accepted: u32::try_from(ordinal).ok(),
                 });

@@ -6,11 +6,14 @@ use parking_lot::Mutex;
 
 use crate::gpu::{cp, exec, flightrec, tune};
 
+use super::cost::{self, Group, TickPair};
+
 const INTERVALS: usize = 8;
 const BOUNDARIES: usize = INTERVALS + 3;
 const CUT_SLOTS: usize = 16;
 const FIXED_CUT: usize = 8;
-const CUT_FIELDS: usize = FIXED_CUT + super::span::COUNTERS;
+const COST_CUT: usize = FIXED_CUT + super::span::COUNTERS;
+const CUT_FIELDS: usize = COST_CUT + cost::FIELDS;
 
 static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
 static EPOCH: AtomicU64 = AtomicU64::new(0);
@@ -30,6 +33,7 @@ struct Window {
     level: u64,
     rcs: u64,
     sample: u64,
+    pair_ticks: f64,
     origin: Option<(u64, u64)>,
 }
 
@@ -100,6 +104,7 @@ pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
         level,
         rcs,
         sample,
+        pair_ticks: cost::pair_ticks_per_hit(),
         origin: None,
     });
     FIRST.store(0, Ordering::Relaxed);
@@ -176,6 +181,10 @@ pub(super) fn select_walk(epoch: u64) -> bool {
 
 /// The CP publishes four diagnostic counters and the current settings at the
 /// acceptance cut. These relaxed samples carry no async settlement guarantee.
+pub(super) fn timing_armed() -> bool {
+    EPOCH.load(Ordering::Relaxed) != 0
+}
+
 pub(in crate::gpu) fn capture_cut(sequence: u64) {
     if EPOCH.load(Ordering::Acquire) == 0 {
         return;
@@ -184,6 +193,7 @@ pub(in crate::gpu) fn capture_cut(sequence: u64) {
     if last != 0 && sequence > last + 1 {
         return;
     }
+    let _cost = TickPair::start(Group::FlipCut);
     let cuts = CUTS.get().unwrap();
     let legacy = [
         cp::DRAWS.load(Ordering::Relaxed),
@@ -198,7 +208,8 @@ pub(in crate::gpu) fn capture_cut(sequence: u64) {
     let upper = super::span::capture_counts();
     let mut fields = [0; CUT_FIELDS];
     fields[..FIXED_CUT].copy_from_slice(&legacy);
-    fields[FIXED_CUT..].copy_from_slice(&upper);
+    fields[FIXED_CUT..COST_CUT].copy_from_slice(&upper);
+    fields[COST_CUT..].copy_from_slice(&cost::capture());
     cuts[sequence as usize % CUT_SLOTS].write(sequence, fields);
 }
 
@@ -319,6 +330,10 @@ impl Window {
         );
         out.push_str(&rows);
         self.render_upper(first, last, &mut out);
+        let cuts = self.origin.and_then(|_| cut(first).zip(cut(last)));
+        cost::render(&mut out, self.label, INTERVALS, self.pair_ticks, |i| {
+            cuts.and_then(|(a, b)| b[COST_CUT + i].checked_sub(a[COST_CUT + i]))
+        });
         super::compare::render(self.epoch, &mut out);
         out
     }

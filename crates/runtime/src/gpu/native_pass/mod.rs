@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::desc;
 mod compare;
+pub(crate) mod cost;
 mod game;
 pub(super) mod witness;
 mod predict;

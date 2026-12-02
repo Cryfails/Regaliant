@@ -1430,6 +1430,29 @@ pub fn request_coherent() {
 
 static COHERENT: AtomicBool = AtomicBool::new(false);
 
+/// Alone mode: the executor's start done (its device, the written-bit map, the imports and the
+/// coherence model on, or no executor). The walk waits for it before its first submission
+/// (`Front::begin`): the model the walk follows (`exec_takes`, `exact_wb`) is set there, and the
+/// walk is on the title's first submissions ~0.8 s before it. The commands walked before it had
+/// their loads read on the GPU (`gpu_loads_on`) taken by no take: the boot's first GPU loads read
+/// zeros from pages never copied (runs -101411 and -101852, the courtyard black in both, none of it
+/// in two right runs), and a value made from them at the boot stays.
+static EXEC_READY: AtomicBool = AtomicBool::new(false);
+
+/// `EXEC_READY` waited for (at most two minutes; the executor's own wait for the translated
+/// renderer's device is as long), the wait logged once.
+fn exec_ready_wait() {
+    if EXEC_READY.load(Ordering::Acquire) {
+        return;
+    }
+    let t0 = Instant::now();
+    while !EXEC_READY.load(Ordering::Acquire) && t0.elapsed() < Duration::from_secs(120) && !EXEC_STOP.load(Ordering::Relaxed) && !crate::gpu::shutting_down() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    crate::info!("native exec: alone mode: the walk waited {:.1} ms for the executor's start ({}): the coherence model from the first submission", t0.elapsed().as_secs_f64() * 1e3, if EXEC_READY.load(Ordering::Acquire) { "done" } else { "not done: walked on" });
+    EXEC_READY.store(true, Ordering::Release);
+}
+
 /// `DS_NATIVE_ALONE_EXEC_TAKES=1` with the coherence model and imports (NATIVE-DESIGN.md 7k, the
 /// frame-rate route's step 2): the walk no longer hashes, copies or snapshots the map window's
 /// pages a command reads or writes; it lists them (`Op::Take`), and the executor takes the write
@@ -2203,18 +2226,6 @@ fn late_words_on() -> bool {
 fn gpu_loads_check() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
     *N.get_or_init(|| std::env::var("DS_NATIVE_GPU_LOADS_CHECK").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
-}
-
-/// `DS_NATIVE_GPU_LOADS_ORDER=<bits>` (diagnosis for the GPU loads): a full barrier before every
-/// command with loads read on the GPU (1), or before those whose loads meet pages GPU work wrote
-/// since the last drain or gather (2), as the records' path has one after its copies from the
-/// mirror (`Exec::copy_rec_loads`); and one right after every such command (4), or after those
-/// whose loads meet such pages (8), so that nothing recorded after it (a later take's copy, a CP
-/// write, the next command) changes what its loads read while it runs, as a record's words could
-/// not be.
-fn gpu_loads_order() -> u8 {
-    static N: OnceLock<u8> = OnceLock::new();
-    *N.get_or_init(|| std::env::var("DS_NATIVE_GPU_LOADS_ORDER").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
 }
 
 /// The takes' stamp (`LOOK_CLOCK`): the clock when the walk began the submission, or passed its
@@ -3764,7 +3775,7 @@ struct Disp {
     wb: Vec<(u64, u64)>,
     /// The look clock at its submission's hand-over (`Run::loads_changed`).
     h: u64,
-    /// (`gpu_loads_check`, `gpu_loads_order`: its loads read on the GPU, with its program.)
+    /// (`gpu_loads_check`: its loads read on the GPU, with its program.)
     gpu: Vec<(u64, u32, u64)>,
 }
 
@@ -3810,8 +3821,7 @@ struct DrawOp {
     /// `Exec::draw_join`: whether it may share a rendering instance with draws before it that write
     /// memory, and the spans of the memory it reads and writes.
     join: (bool, Option<(u64, u64)>, Option<(u64, u64)>),
-    /// (`gpu_loads_check`, `gpu_loads_order`: its stages' loads read on the GPU, with their
-    /// programs.)
+    /// (`gpu_loads_check`: its stages' loads read on the GPU, with their programs.)
     gpu: Vec<(u64, u32, u64)>,
 }
 
@@ -4748,6 +4758,9 @@ impl Front {
     /// frame before it, once main's queues are idle: every label it waited
     /// for set).
     pub fn begin(&mut self, queue: u32) {
+        if alone() {
+            exec_ready_wait();
+        }
         if let Some(compare) = self.check_due.take() {
             if self.rewritten {
                 for q in crate::gpu::queue_ids() {
@@ -5048,13 +5061,15 @@ impl Front {
     }
 
     /// A load a program reads on the GPU (`Sources::gpu`): its pages taken into the mirror before
-    /// the command. Outside the takes' window the GPU reads zeros for it: counted, the first logged.
+    /// the command, by the takes at execution or, without them, by the walk's uploads as a
+    /// resource's range. Outside the takes' window the GPU reads zeros for it: counted, the first
+    /// logged.
     fn take_gpu_load(&mut self, a: u64, n: u32, ups: &mut Vec<u64>) {
         if n == 0 {
             return;
         }
         let a = a & !3;
-        if in_window(a, 4 * n as u64) {
+        if !exec_takes() || in_window(a, 4 * n as u64) {
             self.take(a, 4 * n as u64, false, 0, ups);
         } else {
             self.stats.gpu_loads_outside += 1;
@@ -5839,10 +5854,10 @@ impl Front {
                     self.take(a & !3, 4 * n as u64, false, 0, &mut ups);
                 }
             }
-            // (The loads the program reads on the GPU, from the mirror: their pages taken alike.)
-            for &(a, n) in &srcs.gpu {
-                self.take_gpu_load(a, n, &mut ups);
-            }
+        }
+        // (The loads the program reads on the GPU, from the mirror: their pages taken alike.)
+        for &(a, n) in &srcs.gpu {
+            self.take_gpu_load(a, n, &mut ups);
         }
         self.stats.ns_take += t_t.elapsed().as_nanos() as u64;
         let t_u = Tick::now();
@@ -5853,7 +5868,7 @@ impl Front {
         let t_o = Tick::now();
         let own_loads = self.own_loads(&srcs);
         self.stats.ns_own += t_o.elapsed().as_nanos() as u64;
-        self.ops.push(Op::Dispatch(Box::new(Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: rec.to_vec(), groups, cond: self.cond, src: (user.to_vec(), code), own_loads, snap, loads, images: srcs.images.clone(), fmts: srcs.formats.clone(), lod: srcs.lod_counted, note: (self.exact && super::images::traced(prog.hash)).then(|| wranges_note.clone()), wb: if alone() { alone_wb(&wranges, self.queue) } else { Vec::new() }, h: self.load_h, gpu: if gpu_loads_check() > 0 || gpu_loads_order() > 0 { srcs.gpu.iter().map(|&(a, n)| (a, n, prog.hash)).collect() } else { Vec::new() } })));
+        self.ops.push(Op::Dispatch(Box::new(Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: rec.to_vec(), groups, cond: self.cond, src: (user.to_vec(), code), own_loads, snap, loads, images: srcs.images.clone(), fmts: srcs.formats.clone(), lod: srcs.lod_counted, note: (self.exact && super::images::traced(prog.hash)).then(|| wranges_note.clone()), wb: if alone() { alone_wb(&wranges, self.queue) } else { Vec::new() }, h: self.load_h, gpu: if gpu_loads_check() > 0 { srcs.gpu.iter().map(|&(a, n)| (a, n, prog.hash)).collect() } else { Vec::new() } })));
         self.stats.dispatches += 1;
         let t_f = Tick::now();
         // (The fill kernel, `FILL_KERNEL`: the element it stores at each index, its user data
@@ -6394,14 +6409,14 @@ impl Front {
                     self.take(a & !3, 4 * n as u64, false, 0, &mut ups);
                 }
             }
-            // (The loads the programs read on the GPU, from the mirror: their pages taken alike.)
-            for s in [vs, ps].into_iter().flatten() {
-                for &(a, n) in &stages[s].sources().gpu {
-                    self.take_gpu_load(a, n, &mut ups);
-                }
+        }
+        // (The loads the programs read on the GPU, from the mirror: their pages taken alike.)
+        for s in [vs, ps].into_iter().flatten() {
+            for &(a, n) in &stages[s].sources().gpu {
+                self.take_gpu_load(a, n, &mut ups);
             }
         }
-        let gl: Vec<(u64, u32, u64)> = if gpu_loads_check() > 0 || gpu_loads_order() > 0 {
+        let gl: Vec<(u64, u32, u64)> = if gpu_loads_check() > 0 {
             [vs, ps].into_iter().flatten().flat_map(|s| {
                 let h = stages[s].prog.hash;
                 stages[s].sources().gpu.iter().map(move |&(a, n)| (a, n, h))
@@ -7553,8 +7568,11 @@ struct XStats {
     gl_passed_out: u64,
     gl_by_prog: HashMap<u64, [u64; 3]>,
     gl_logged: u64,
-    /// `gpu_loads_order`: the barriers it added.
-    gl_barriers: u64,
+    /// `gpu_loads_check`: record words changed since the walk under commands with GPU loads, by
+    /// program, and lines logged (`Run::gl_words`).
+    gl_words: u64,
+    gl_words_by_prog: HashMap<u64, u64>,
+    gl_words_logged: u64,
     /// `DS_NATIVE_TAKE_OWNERS=1`: each page's last copy as a blind take would make it (the look
     /// clock then): the pages a take copying what its commands read, with no look, would copy.
     blind_clock: HashMap<u64, u64>,
@@ -8504,6 +8522,9 @@ impl Run {
                     if late_words_on() {
                         self.late_words(&d.rec, &cpu, d.h, d.prog.hash);
                     }
+                    if gpu_loads_check() > 0 && !d.gpu.is_empty() {
+                        self.gl_words(&d.rec, &cpu, d.prog.hash, &d.gpu);
+                    }
                     self.stats.guest_words += patch_from_guest(&mut d.rec, &cpu);
                     if loads_watch() == d.prog.hash && self.flips != self.stats.loads_watch_flip {
                         self.stats.loads_watch_flip = self.flips;
@@ -8528,6 +8549,12 @@ impl Run {
                     if late_words_on() {
                         self.late_words(&d.vs.2, &cpu, d.h, d.vs.0.hash);
                     }
+                    if gpu_loads_check() > 0 && !d.gpu.is_empty() {
+                        let g: Vec<(u64, u32, u64)> = d.gpu.iter().filter(|x| x.2 == d.vs.0.hash).copied().collect();
+                        if !g.is_empty() {
+                            self.gl_words(&d.vs.2, &cpu, d.vs.0.hash, &g);
+                        }
+                    }
                     self.stats.guest_words += patch_from_guest(&mut d.vs.2, &cpu);
                     d.vs_own_loads.extend(gpu);
                     if let Some(ps) = d.ps.as_mut() {
@@ -8536,6 +8563,12 @@ impl Run {
                         let cpu = self.loads_changed(cpu, d.h);
                         if late_words_on() {
                             self.late_words(&ps.2, &cpu, d.h, ps.0.hash);
+                        }
+                        if gpu_loads_check() > 0 && !d.gpu.is_empty() {
+                            let g: Vec<(u64, u32, u64)> = d.gpu.iter().filter(|x| x.2 == ps.0.hash).copied().collect();
+                            if !g.is_empty() {
+                                self.gl_words(&ps.2, &cpu, ps.0.hash, &g);
+                            }
                         }
                         self.stats.guest_words += patch_from_guest(&mut ps.2, &cpu);
                         d.ps_own_loads.extend(gpu);
@@ -8565,40 +8598,12 @@ impl Run {
         }
     }
 
-    /// `gpu_loads_order`: a full barrier before a command with GPU loads (1), or before one whose
-    /// loads meet pages GPU work wrote since the last drain or gather (2); after one (4,
-    /// `gpu_loads_order_after`).
-    fn gpu_loads_order_before(&mut self, g: &[(u64, u32, u64)]) -> bool {
-        let mode = gpu_loads_order();
-        if mode == 0 {
-            return false;
-        }
-        let meets = mode & 10 != 0
-            && g.iter().any(|&(a, n, _)| {
-                let a = a & !3;
-                let (p0, p1) = (a >> 12, ((a + 4 * n.max(1) as u64 - 1) >> 12) + 1);
-                self.gpu_dirty.overlaps(p0, p1) || self.dirty_gather.overlaps(p0, p1) || self.pending_union.overlaps(p0, p1) || self.dma_dirty.overlaps(p0, p1)
-            });
-        if mode & 1 != 0 || (mode & 2 != 0 && meets) {
-            self.ex.order_why(4);
-            self.stats.gl_barriers += 1;
-        }
-        meets
-    }
-
-    fn gpu_loads_order_after(&mut self, meets: bool) {
-        let mode = gpu_loads_order();
-        if mode & 4 != 0 || (mode & 8 != 0 && meets) {
-            self.ex.order_why(4);
-            self.stats.gl_barriers += 1;
-        }
-    }
-
     /// `gpu_loads_check`: a sampled command's GPU loads (at most 64 dwords each) as guest memory
-    /// holds them now, those on pages GPU work wrote since the last drain or gather passed over
-    /// (the mirror holds the newer words there), with their pages' state: 1 all copied by a take
-    /// once, 2 one marked written and not copied since, 4 one the write watch marks now (written
-    /// after its window's last look), 8 its window armed.
+    /// holds them now, those on pages the records' path reads from the mirror too passed over
+    /// (`mirror_split`'s: GPU work's not yet gathered), with their pages' state: 1 all copied by a
+    /// take once, 2 one marked written and not copied since, 4 one the write watch marks now
+    /// (written after its window's last look), 8 its window armed, 16 one GPU-written since the
+    /// last drain (gathered since).
     fn gpu_loads_capture(&mut self, g: &[(u64, u32, u64)]) -> Vec<(u64, u64, Vec<u32>, u8)> {
         let every = gpu_loads_check();
         if every == 0 {
@@ -8620,7 +8625,10 @@ impl Run {
                 continue;
             }
             let (p0, p1) = (a >> 12, ((a + 4 * n - 1) >> 12) + 1);
-            if self.gpu_dirty.overlaps(p0, p1) || self.dirty_gather.overlaps(p0, p1) || self.pending_union.overlaps(p0, p1) || self.dma_dirty.overlaps(p0, p1) {
+            // (Passed over where the records' path reads the mirror too, `mirror_split`'s sets: the
+            // pages GPU work wrote since the last drain but gathered since stay compared, as that
+            // path reads them from guest memory.)
+            if self.dirty_gather.overlaps(p0, p1) || self.pending_union.overlaps(p0, p1) || self.dma_dirty.overlaps(p0, p1) {
                 self.stats.gl_passed_gpu += 1;
                 continue;
             }
@@ -8642,6 +8650,9 @@ impl Run {
             }
             if self.arm_was_on && self.win_is_armed(p0 >> sh) {
                 state |= 8;
+            }
+            if self.gpu_dirty.overlaps(p0, p1) {
+                state |= 16;
             }
             out.push((prog, a, words, state));
         }
@@ -8756,7 +8767,7 @@ impl Run {
                     let diff = (0..want.len()).filter(|&j| got[j] != want[j]).count();
                     if self.stats.gl_logged < 80 {
                         self.stats.gl_logged += 1;
-                        crate::info!("native exec: GPU loads check: program {prog:016x} at flip {flip} (read at {}), load {a:#x}+{} dwords (allocator {}, pages: copied {}, marked {}, written after the last look {}, armed {}): {diff} dwords differ, the first {k}: guest memory {:#x} at the command, the mirror {:#x}, guest memory now {}", self.flips, want.len(), crate::engine::owner(a), state & 1 != 0, state & 2 != 0, state & 4 != 0, state & 8 != 0, want[k], got[k], now.as_ref().map_or("unreadable".to_string(), |v| format!("{:#x}", v[k])));
+                        crate::info!("native exec: GPU loads check: program {prog:016x} at flip {flip} (read at {}), load {a:#x}+{} dwords (allocator {}, pages: copied {}, marked {}, written after the last look {}, armed {}, GPU-written since the drain {}): {diff} dwords differ, the first {k}: guest memory {:#x} at the command, the mirror {:#x}, guest memory now {}", self.flips, want.len(), crate::engine::owner(a), state & 1 != 0, state & 2 != 0, state & 4 != 0, state & 8 != 0, state & 16 != 0, want[k], got[k], now.as_ref().map_or("unreadable".to_string(), |v| format!("{:#x}", v[k])));
                     }
                 }
             }
@@ -9600,6 +9611,35 @@ impl Run {
     /// `exec_takes`: a record's load words split into those copied from the mirror on the GPU (in
     /// the map window, in pages GPU work wrote since the last drain, not a T#'s) and those read
     /// from guest memory now (`mirror_loads`).
+    /// `gpu_loads_check`: a command with GPU loads whose record words (its pointers and descriptors:
+    /// the loads the GPU does not read) guest memory holds otherwise now than the walk read them. A
+    /// load on the GPU through such a pointer reads where the walk took nothing. Counted by program,
+    /// the first 60 logged with the command's GPU loads.
+    fn gl_words(&mut self, rec: &[u32], loads: &[(u32, u64, u32)], prog: u64, gl: &[(u64, u32, u64)]) {
+        let mut now = [0u32; 64];
+        for &(at, a, n) in loads {
+            let a = a & !3;
+            let at = at as usize;
+            let n = (n as usize).min(rec.len().saturating_sub(at)).min(now.len());
+            if n == 0 || !readable(a, 4 * n as u64) {
+                continue;
+            }
+            unsafe { std::ptr::copy_nonoverlapping(a as *const u32, now.as_mut_ptr(), n) };
+            let was = &rec[at..at + n];
+            if (0..n).all(|k| now[k] == was[k]) {
+                continue;
+            }
+            *self.stats.gl_words_by_prog.entry(prog).or_insert(0) += 1;
+            self.stats.gl_words += 1;
+            if self.stats.gl_words_logged < 60 {
+                self.stats.gl_words_logged += 1;
+                let g: Vec<String> = gl.iter().take(6).map(|&(x, m, _)| format!("{x:#x}+{m}")).collect();
+                let diff: Vec<String> = (0..n).filter(|&j| now[j] != was[j]).take(6).map(|j| format!("{j}: {:#x} -> {:#x}", was[j], now[j])).collect();
+                crate::info!("native exec: GPU loads: program {prog:016x} at flip {}: its record's load {a:#x}+{n} dwords (allocator {}) changed since the walk ({}); its GPU loads as the walk took them: {}", self.flips, crate::engine::owner(a), diff.join(", "), g.join(" "));
+            }
+        }
+    }
+
     /// `late_words_on`: a record's load words compared with guest memory now, a changed load sorted
     /// by why (see there).
     fn late_words(&mut self, rec: &[u32], loads: &[(u32, u64, u32)], h: u64, prog: u64) {
@@ -10197,10 +10237,10 @@ impl Run {
                 if d.gpu.is_empty() {
                     self.dispatch(*d)
                 } else {
-                    let meets = self.gpu_loads_order_before(&d.gpu);
-                    let chk = self.gpu_loads_capture(&d.gpu);
+                    let mut d = d;
+                    let gpu = std::mem::take(&mut d.gpu);
+                    let chk = self.gpu_loads_capture(&gpu);
                     let r = self.dispatch(*d);
-                    self.gpu_loads_order_after(meets);
                     self.gpu_loads_probe(chk);
                     r
                 }
@@ -10349,10 +10389,10 @@ impl Run {
                 if d.gpu.is_empty() {
                     self.draw(*d)
                 } else {
-                    let meets = self.gpu_loads_order_before(&d.gpu);
-                    let chk = self.gpu_loads_capture(&d.gpu);
+                    let mut d = d;
+                    let gpu = std::mem::take(&mut d.gpu);
+                    let chk = self.gpu_loads_capture(&gpu);
                     let r = self.draw(*d);
-                    self.gpu_loads_order_after(meets);
                     self.gpu_loads_probe(chk);
                     r
                 }
@@ -10400,13 +10440,17 @@ impl Run {
                 }
                 self.stats.gath_union += self.gath_flip.len();
                 self.gath_flip = Pages::default();
-                if self.flips % 600 == 0 && (gpu_loads_check() > 0 || gpu_loads_order() > 0) {
+                if self.flips % 600 == 0 && gpu_loads_check() > 0 {
                     let mut v: Vec<(u64, [u64; 3])> = self.stats.gl_by_prog.drain().filter(|(_, c)| c[1] + c[2] > 0).collect();
                     v.sort_by(|a, b| (b.1[1] + b.1[2]).cmp(&(a.1[1] + a.1[2])));
                     let s: Vec<String> = v.iter().take(16).map(|(p, c)| format!("{p:016x} {} of {} ({} later)", c[1] + c[2], c[0], c[1])).collect();
                     let x = &mut self.stats;
-                    crate::info!("native exec: GPU loads over the last 600 flips: {} commands with them, {} sampled, {} loads compared, {} the same, {} the mirror holding guest memory's later words, {} other; passed over {} on GPU-written pages, {} outside the window or unread; barriers added {}; differing by program: {}", x.gl_cmds, x.gl_sampled, x.gl_loads, x.gl_same, x.gl_newer, x.gl_other, x.gl_passed_gpu, x.gl_passed_out, x.gl_barriers, s.join(", "));
-                    (x.gl_cmds, x.gl_sampled, x.gl_loads, x.gl_same, x.gl_newer, x.gl_other, x.gl_passed_gpu, x.gl_passed_out, x.gl_barriers) = (0, 0, 0, 0, 0, 0, 0, 0, 0);
+                    let mut w: Vec<(u64, u64)> = x.gl_words_by_prog.drain().collect();
+                    w.sort_by(|a, b| b.1.cmp(&a.1));
+                    let ws: Vec<String> = w.iter().take(12).map(|(p, c)| format!("{p:016x} x{c}")).collect();
+                    crate::info!("native exec: GPU loads over the last 600 flips: {} commands with them, {} sampled, {} loads compared, {} the same, {} the mirror holding guest memory's later words, {} other; passed over {} on GPU-written pages, {} outside the window or unread; differing by program: {}; record words changed since the walk under them {} (by program: {})", x.gl_cmds, x.gl_sampled, x.gl_loads, x.gl_same, x.gl_newer, x.gl_other, x.gl_passed_gpu, x.gl_passed_out, s.join(", "), x.gl_words, ws.join(", "));
+                    x.gl_words = 0;
+                    (x.gl_cmds, x.gl_sampled, x.gl_loads, x.gl_same, x.gl_newer, x.gl_other, x.gl_passed_gpu, x.gl_passed_out) = (0, 0, 0, 0, 0, 0, 0, 0);
                 }
                 if self.flips % 600 == 0 && late_words_on() && !self.stats.late_by_owner.is_empty() {
                     let names = crate::engine::names();
@@ -12669,6 +12713,7 @@ fn run(rx: Receiver<Msg>) {
         Ok(x) => x,
         Err(e) => {
             crate::error!("native exec: no native executor: {e}");
+            EXEC_READY.store(true, Ordering::Release);
             return;
         }
     };
@@ -12729,6 +12774,7 @@ fn run(rx: Receiver<Msg>) {
     if exact_wb() && alone_default("DS_NATIVE_ALONE_COHERENT") {
         request_coherent();
     }
+    EXEC_READY.store(true, Ordering::Release);
     let mut check: Option<Box<CheckReq>> = None;
     // (Every frame drawn: the memory watched twice a second on a thread of its own, a step
     // of the executor's running for seconds at times.)

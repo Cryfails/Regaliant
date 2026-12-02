@@ -585,11 +585,13 @@ fn user_count(kind: u8, rsrc2: u32) -> u16 {
     if kind == 0 { ((rsrc2 >> 1) & 0x1F).min(16) as u16 } else { (((rsrc2 >> 1) & 0x1F) | (((rsrc2 >> 27) & 1) << 5)).min(32) as u16 }
 }
 
-/// `DS_NATIVE_GPU_LOADS=1`: programs read their data-only scalar loads on the GPU, from the mirror
-/// (`make_prog`; NATIVE-DESIGN.md 8.2).
+/// Programs read their data-only scalar loads on the GPU, from the mirror (`make_prog`;
+/// NATIVE-DESIGN.md 8.2), on by default since 2026-12-02 (the black fault it brought was the boot's
+/// first commands walked before the executor's start, `exec::EXEC_READY`); `DS_NATIVE_GPU_LOADS=0`
+/// off (diagnosis: each load copied into the record by the walk and read again at execution).
 pub(super) fn gpu_loads_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_NATIVE_GPU_LOADS").ok().as_deref() == Some("1"))
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_GPU_LOADS").ok().as_deref() != Some("0"))
 }
 
 /// `DS_NATIVE_DOM_NEST=1`: each translated block nested in its dominator's guarded region and

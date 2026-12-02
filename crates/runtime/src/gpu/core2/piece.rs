@@ -201,6 +201,14 @@ pub struct Piece {
     /// Commands (draws and dispatches) in it.
     pub cost: u32,
     pub walk_reads: Vec<WalkRead>,
+    /// Lane SCK2: how the walk reads are kept, as the planner read `tune core2_scheck` for the submission:
+    /// 0 as `walk_reads` (the flat list), 1 as `walk_runs` and `walk_vals` only (`walk_reads` is empty), 2 both
+    /// (the check mode).
+    pub wrun: u8,
+    /// Lane SCK2 (`wrun` 1 and 2): the words the walk read, in order, as runs of next-word addresses:
+    /// (address, first index in `walk_vals`, words). Every read is kept, duplicates too.
+    pub walk_runs: Vec<(u64, u32, u32)>,
+    pub walk_vals: Vec<u32>,
     /// Seamless part id.
     pub part: u64,
     pub end: PieceEnd,

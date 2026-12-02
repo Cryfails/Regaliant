@@ -51,11 +51,18 @@ const SW_DUP_WORDS: usize = 10;
 const SW_FLAT: usize = 11;
 /// The run path by part: pass, compare (cycles).
 const SW_RUN: usize = 14;
-const SW_N: usize = 16;
+/// Runs read from an address that is not 4-aligned (expected 0).
+const SW_UNAL: usize = 16;
+const SW_N: usize = 17;
 static SW: [std::sync::atomic::AtomicU64; SW_N] = [const { std::sync::atomic::AtomicU64::new(0) }; SW_N];
 /// What the planner read, by the packet that read it (context, sh, uconfig, other): packets in slots 0 to 3,
 /// words in slots 4 to 7.
 static SW_PLAN: [std::sync::atomic::AtomicU64; 8] = [const { std::sync::atomic::AtomicU64::new(0) }; 8];
+
+/// A run of the run path was not 4-aligned (`Cp::core2_runs_differ`).
+pub(crate) fn sw_unaligned() {
+    SW[SW_UNAL].fetch_add(1, Ordering::Relaxed);
+}
 
 /// The planner read `words` words in one packet of kind `kind` (`Cp::core2_walk_read_kind`).
 pub(super) fn sw_plan(kind: usize, words: usize) {
@@ -138,7 +145,7 @@ pub fn walk_report(flips: f64, hz: f64) -> String {
     let p = |i: usize| SW_PLAN[i].load(Ordering::Relaxed) as f64 / flips;
     let passes = c(SW_PASSES);
     format!(
-        "walk reads (tune core2_scheck 4+): passes a flip {:.1}, words a flip {:.0} ({:.0} bytes), runs a flip {:.1}, cache lines a flip {:.0}, words per pass mean {:.1} and largest {:.0}, passes by words <64 {:.1} / 64-255 {:.1} / 256-1023 {:.1} / 1024+ {:.1}, duplicate runs a flip {:.1} (words {:.0}); words by packet a flip (planned): context {:.0} ({:.1} packets), sh {:.0} ({:.1}), uconfig {:.0} ({:.1}), other {:.0} ({:.1}); flat path ms a flip: build {:.3}, pass {:.3}, compare {:.3}; run path ms a flip: pass {:.3}, compare {:.3}",
+        "walk reads (tune core2_scheck 4+): passes a flip {:.1}, words a flip {:.0} ({:.0} bytes), runs a flip {:.1}, cache lines a flip {:.0}, words per pass mean {:.1} and largest {:.0}, passes by words <64 {:.1} / 64-255 {:.1} / 256-1023 {:.1} / 1024+ {:.1}, duplicate runs a flip {:.1} (words {:.0}); words by packet a flip (planned): context {:.0} ({:.1} packets), sh {:.0} ({:.1}), uconfig {:.0} ({:.1}), other {:.0} ({:.1}); flat path ms a flip: build {:.3}, pass {:.3}, compare {:.3}; run path ms a flip: pass {:.3}, compare {:.3}; unaligned runs a flip {:.2}",
         passes / flips,
         c(SW_WORDS) / flips,
         c(SW_WORDS) * 4.0 / flips,
@@ -164,7 +171,8 @@ pub fn walk_report(flips: f64, hz: f64) -> String {
         ms(SW_FLAT + 1),
         ms(SW_FLAT + 2),
         ms(SW_RUN),
-        ms(SW_RUN + 1)
+        ms(SW_RUN + 1),
+        c(SW_UNAL) / flips
     )
 }
 
@@ -1647,12 +1655,16 @@ impl Committer {
             count(C_MISS_CHAIN);
             return true;
         }
-        if !p.walk_reads.is_empty() {
+        if !p.walk_reads.is_empty() || !p.walk_runs.is_empty() {
             let t = tsc();
-            // (Lane SCK2, `tune core2_scheck` 4 to 6: the same re-read, with its time split and the words counted.)
+            // (Lane SCK2, `tune core2_scheck` 4 to 6: the same re-read, with its time split and the words counted.
+            // A piece the planner kept as runs (`wrun` 1, level 5) is compared to the stored words, not read as a list.)
             let cnt = (4..=6).contains(&super::super::tune::core2_scheck());
             let mut split = [0u64; 3];
-            let bad = if cnt {
+            let mut rs = [0u64; 2];
+            let bad = if p.wrun == 1 {
+                Cp::core2_runs_differ(&p.walk_runs, &p.walk_vals, &mut rs).is_some()
+            } else if cnt {
                 let tb = tsc();
                 let reads: Vec<(u64, u32)> = p.walk_reads.iter().map(|r| (r.addr, r.value)).collect();
                 split[0] = tsc().wrapping_sub(tb);
@@ -1670,8 +1682,15 @@ impl Committer {
                 for i in 0..3 {
                     SW[SW_FLAT + i].fetch_add(split[i], Ordering::Relaxed);
                 }
-                let (runs, vals) = sw_runs_of(&p.walk_reads);
-                sw_count(&runs, &vals);
+                for i in 0..2 {
+                    SW[SW_RUN + i].fetch_add(rs[i], Ordering::Relaxed);
+                }
+                if p.wrun == 0 {
+                    let (runs, vals) = sw_runs_of(&p.walk_reads);
+                    sw_count(&runs, &vals);
+                } else {
+                    sw_count(&p.walk_runs, &p.walk_vals);
+                }
             }
             if bad {
                 count(C_MISS_READS);

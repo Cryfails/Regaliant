@@ -12618,6 +12618,61 @@ impl Cp {
         found
     }
 
+    /// Lane SCK2 (`tune core2_scheck` 5): the words the walk read, kept as runs (`Piece::walk_runs`), as they
+    /// are now: the first address that differs. Under one pass, one range a run: a run unreadable or in no
+    /// mapping differs (counted, `WALK_UNMAPPED`); a readable run is compared to the stored words as one
+    /// slice, read as `core2_hash_range` reads. A run at an address that is not 4-aligned is compared word by
+    /// word (counted, expected 0). `tm` gets the cycles to the end of `guest_pass` in slot 0 and those of the
+    /// compare in slot 1.
+    pub(super) fn core2_runs_differ(runs: &[(u64, u32, u32)], vals: &[u32], tm: &mut [u64; 2]) -> Option<u64> {
+        if runs.is_empty() {
+            return None;
+        }
+        let t0 = super::core2::tsc();
+        let ranges: Vec<(u64, u64)> = runs.iter().map(|&(a, _, n)| (a, 4 * n as u64)).collect();
+        let pass = match guest_pass(&ranges, &WALK_PASSES) {
+            Ok(p) => p,
+            Err(a) => {
+                WALK_UNMAPPED.fetch_add(1, Ordering::Relaxed);
+                tm[0] += super::core2::tsc().wrapping_sub(t0);
+                return Some(a);
+            }
+        };
+        let t1 = super::core2::tsc();
+        tm[0] += t1.wrapping_sub(t0);
+        let mut found = None;
+        for &(a, first, n) in runs {
+            if !pass.readable(a, 4 * n as u64) {
+                WALK_UNMAPPED.fetch_add(1, Ordering::Relaxed);
+                found = Some(a);
+                break;
+            }
+            let want = &vals[first as usize..(first + n) as usize];
+            if a & 3 == 0 {
+                let now = unsafe { std::slice::from_raw_parts(a as *const u32, n as usize) };
+                if now != want {
+                    let i = now.iter().zip(want).position(|(x, y)| x != y).unwrap_or(0);
+                    found = Some(a + 4 * i as u64);
+                    break;
+                }
+            } else {
+                super::core2::committer::sw_unaligned();
+                for (i, &w) in want.iter().enumerate() {
+                    let wa = a + 4 * i as u64;
+                    if unsafe { std::ptr::read_unaligned(wa as *const u32) } != w {
+                        found = Some(wa);
+                        break;
+                    }
+                }
+                if found.is_some() {
+                    break;
+                }
+            }
+        }
+        tm[1] += super::core2::tsc().wrapping_sub(t1);
+        found
+    }
+
     /// The state this command processor is in against the state a piece was planned to start
     /// from: the registers that differ (the first few), and whether the other fields agree.
     /// None: equal (SH registers an indirect draw set are not compared).

@@ -499,7 +499,8 @@ pub mod tune {
     /// to push (a piece the committer records itself runs from its own state); the hash, chain and
     /// walk-read checks stay for every piece. 3: a check mode: both comparisons run for every piece, the
     /// old verdict wins, and the pieces where they disagree are counted. 4: as 2, and the walk reads are
-    /// counted (lane SCK2). Read at every piece (the planner reads 4 and up once a submission). Needs
+    /// counted (lane SCK2). 5: 4, and the planner keeps the walk reads as runs of words that the committer
+    /// compares to the stored values in one pass. Read at every piece (the planner reads 4 and up once a submission). Needs
     /// `core2` 1. Env `DS_CORE2_SCHECK`.
     #[inline]
     pub fn core2_scheck() -> u64 {

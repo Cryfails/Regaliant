@@ -14,6 +14,7 @@ use std::time::Duration;
 use windows_sys::Win32::System::Performance::QueryPerformanceCounter;
 
 pub(crate) mod report;
+pub(crate) mod lower;
 
 static BOOT_LEVEL: AtomicU64 = AtomicU64::new(0);
 
@@ -102,6 +103,15 @@ pub(crate) mod code {
         pub(crate) const HOST_HELPER: u64 = 3;
     }
 
+    pub(crate) mod submit {
+        pub(crate) const DCB: u64 = 1;
+        pub(crate) const MULTI_DCB: u64 = 2;
+        pub(crate) const ACB: u64 = 3;
+        pub(crate) const MULTI_ACB: u64 = 4;
+        pub(crate) const REPLAY: u64 = 5;
+        pub(crate) const CONTROL: u64 = 6;
+    }
+
     pub(crate) mod words {
         pub(crate) const PIPELINE_KEY: u64 = 1;
         pub(crate) const STAGE_KEY: u64 = 2;
@@ -112,6 +122,23 @@ pub(crate) mod code {
         pub(crate) const BOUND_SET: u64 = 7;
         pub(crate) const SAMPLER: u64 = 8;
         pub(crate) const INLINE: u64 = 9;
+        // Root: original submission buffer base and this invocation's entry VA.
+        pub(crate) const ORIGIN: u64 = 10;
+        // Worker Root: source root, source buffer base, run ID, program-order part.
+        pub(crate) const SHARE: u64 = 11;
+        // Packet: operand index in the high 32 bits, dword in the low 32.
+        pub(crate) const OPERANDS: u64 = 12;
+        // Packet: private opcode as actually fetched.
+        pub(crate) const PRIVATE_OP: u64 = 13;
+        // Packet: selected branch, target VA, target size in dwords.
+        pub(crate) const BRANCH: u64 = 14;
+        // Packet: CP frame number and original error code.
+        pub(crate) const FLIP_FAILURE: u64 = 15;
+    }
+
+    pub(crate) mod gap {
+        // Packet reached before its root was admitted.
+        pub(crate) const ROOT: u64 = 1;
     }
 
     pub(crate) mod disposition {

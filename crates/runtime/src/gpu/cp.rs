@@ -12,6 +12,7 @@
 //! labels and CPU/GPU synchronisation stay ordered as on hardware. Draws are
 //! decoded and counted but not rendered yet.
 
+use crate::gpu::native_observe as obs;
 use crate::hle::libs::agc_cmd::{DS_MAGIC, op, pop};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -4025,6 +4026,15 @@ impl Cp {
         r
     }
 
+    pub(super) fn run_observed_share(&mut self, from: u64, to: u64, run: &super::par::Run, part: usize) -> Option<u64> {
+        let _origin = if obs::level() != 0 {
+            run.observe_origin.map(|origin| origin.share(from, to, run.id, part))
+        } else {
+            None
+        };
+        self.run_chunk(from, to)
+    }
+
     fn run_chunk_in(&mut self, from: u64, to: u64, split: &mut Option<Box<super::par::Splitter>>) -> Option<u64> {
         let f = Fetched::new(from, 0);
         let mut to = to;
@@ -4033,29 +4043,50 @@ impl Cp {
         let mut last = unsafe { core::arch::x86_64::_rdtsc() };
         // (`tune run_cross` 3: a run holding CP writes, release labels and own label waits.)
         let x3 = self.x3_own.is_some() && !self.compute;
+        let mut extended = None;
         loop {
             if cur >= to {
                 // (`tune chunk_steal`: the next share of its split when no idle recorder took it.)
                 match split.as_mut().and_then(|s| s.extend()) {
-                    Some(t) if t > cur => to = t,
+                    Some(t) if t > cur => {
+                        if obs::level() != 0 {
+                            drop(extended.take());
+                            extended = split.as_ref().and_then(|s| s.observe_share(cur, t));
+                        }
+                        to = t;
+                    }
                     _ => break,
                 }
             }
             if super::shutting_down() || !valid(cur, 4) {
+                if obs::level() != 0 {
+                    Self::observe_packet_disposition(cur, obs::U, obs::U, obs::U, obs::code::disposition::SKIPPED);
+                }
                 return Some(cur);
             }
             let h = f.rd(cur);
             match h >> 30 {
                 3 => {}
                 2 => {
+                    if obs::level() != 0 {
+                        Self::observe_packet_disposition(cur, 1, h.into(), obs::U, obs::code::disposition::SKIPPED);
+                    }
                     cur += 4;
                     continue;
                 }
-                _ => return Some(cur),
+                _ => {
+                    if obs::level() != 0 {
+                        Self::observe_packet_disposition(cur, 1, h.into(), obs::U, obs::code::disposition::INVALID);
+                    }
+                    return Some(cur);
+                }
             }
             let count = (h >> 16) & 0x3FFF;
             let opcode = (h >> 8) & 0xFF;
             if count == 0x3FFF {
+                if obs::level() != 0 {
+                    Self::observe_packet_disposition(cur, 1, h.into(), obs::U, obs::code::disposition::SKIPPED);
+                }
                 cur += 4;
                 continue;
             }
@@ -4073,6 +4104,10 @@ impl Cp {
             // take otherwise: events, acquires, and WRITE_DATA to registers.)
             let through = self.core2_seg && !self.compute && next <= to && valid(cur, 4 * (n + 1)) && (matches!(opcode, op::EVENT_WRITE | op::ACQUIRE_MEM) || (opcode == op::WRITE_DATA && (f.rd(cur + 4) >> 8) & 0xF == 0));
             if next > to || !valid(cur, 4 * (n + 1)) || !(is_command(opcode) || is_state(opcode) || opcode == op::NOP || par_event(opcode, self.compute) || kept || multi || crossed || through) {
+                if obs::level() != 0 {
+                    let reason = if next > to || !valid(cur, 4 * (n + 1)) { obs::code::disposition::TRUNCATED } else { obs::code::disposition::SKIPPED };
+                    Self::observe_packet_disposition(cur, n + 1, h.into(), Self::observe_kind(opcode), reason);
+                }
                 return Some(cur);
             }
             PACKETS.fetch_add(1, Ordering::Relaxed);
@@ -4105,7 +4140,21 @@ impl Cp {
             // A timestamp or label wait the run holds (`run_pass`); else it
             // and the rest go to the main command processor.
             if kept {
-                let ok = if opcode == op::WRITE_DATA { self.chunk_write_data(n, &p) } else { self.chunk_pass(opcode, cur, &p) };
+                let ok = if obs::level() != 0 {
+                    let kind = Self::observe_kind(opcode);
+                    let packet = obs::lower::packet(cur, n + 1, h.into(), kind);
+                    let _scope = (packet != 0).then(|| obs::scope(packet));
+                    let operands = obs::lower::Operands::new(packet);
+                    let get = |i| operands.read(i, p(i));
+                    let ok = if opcode == op::WRITE_DATA { self.chunk_write_data(n, &get) } else { self.chunk_pass(opcode, cur, &get) };
+                    let reason = if ok { obs::code::disposition::OBSERVED } else { obs::code::disposition::SKIPPED };
+                    obs::lower::packet_disposition(packet, kind, reason);
+                    ok
+                } else if opcode == op::WRITE_DATA {
+                    self.chunk_write_data(n, &p)
+                } else {
+                    self.chunk_pass(opcode, cur, &p)
+                };
                 if !ok {
                     super::par::COMMANDS.fetch_add(commands, Ordering::Relaxed);
                     self.drop_ahead();
@@ -6394,6 +6443,9 @@ impl Cp {
         lap.mark(8);
         let queue = states.into_iter().enumerate().map(|(i, st)| (st, starts[i], if i + 1 < starts.len() { starts[i + 1] } else { run_end })).collect();
         let mut run = super::par::Run::new(queue);
+        if obs::level() != 0 {
+            run.observe_origin = obs::lower::Origin::current();
+        }
         run.timed = true;
         run.expect = expect.into_boxed_slice();
         let mut approved: Vec<u64> = passed.iter().map(|w| w.0).chain(own_waits.iter().copied()).collect();
@@ -9107,6 +9159,7 @@ impl Cp {
         self.depth += 1;
         let mut cur = addr;
         let mut end = addr + 4 * size as u64;
+        let mut chain = None;
         if self.shape() {
             crate::info!("cb shape: enter {addr:#x} ({size} dwords), depth {}, next in submission {}{}", self.depth, self.next_in_submission, self.held_tag());
         }
@@ -9224,6 +9277,9 @@ impl Cp {
                 }
             }
             if !valid(cur, 4) {
+                if obs::level() != 0 {
+                    Self::observe_packet_disposition(cur, obs::U, obs::U, obs::U, obs::code::disposition::INVALID);
+                }
                 crate::error!("gpu[{}]: command pointer {cur:#x} outside guest memory", self.name);
                 break;
             }
@@ -9231,17 +9287,26 @@ impl Cp {
             match h >> 30 {
                 3 => {}
                 2 => {
+                    if obs::level() != 0 {
+                        Self::observe_packet_disposition(cur, 1, h.into(), obs::U, obs::code::disposition::SKIPPED);
+                    }
                     cur += 4;
                     continue;
                 }
                 0 => {
                     // Type-0: base register + (count + 1) values.
                     let n = ((h >> 16) & 0x3FFF) as u64 + 1;
+                    if obs::level() != 0 {
+                        Self::observe_packet_disposition(cur, n + 1, h.into(), obs::U, obs::code::disposition::SKIPPED);
+                    }
                     cur += 4 * (n + 1);
                     self.note("type-0 packet skipped");
                     continue;
                 }
                 _ => {
+                    if obs::level() != 0 {
+                        Self::observe_packet_disposition(cur, 1, h.into(), obs::U, obs::code::disposition::INVALID);
+                    }
                     crate::error!("gpu[{}]: bad packet header {h:#010x} at {cur:#x}", self.name);
                     break;
                 }
@@ -9249,12 +9314,18 @@ impl Cp {
             let count = (h >> 16) & 0x3FFF;
             let opcode = (h >> 8) & 0xFF;
             if count == 0x3FFF {
+                if obs::level() != 0 {
+                    Self::observe_packet_disposition(cur, 1, h.into(), obs::U, obs::code::disposition::SKIPPED);
+                }
                 cur += 4; // header-only NOP
                 continue;
             }
             let n = count as u64 + 1; // payload dwords
             let next = cur + 4 * (n + 1);
             if next > end + 4 * 0x4000 || !valid(cur, 4 * (n + 1)) {
+                if obs::level() != 0 {
+                    Self::observe_packet_disposition(cur, n + 1, h.into(), Self::observe_kind(opcode), obs::code::disposition::TRUNCATED);
+                }
                 crate::error!("gpu[{}]: packet {opcode:#x} at {cur:#x} overruns its buffer", self.name);
                 break;
             }
@@ -9641,7 +9712,12 @@ impl Cp {
             match flow {
                 Flow::Next => cur = next,
                 Flow::Skip(d) => cur = next + 4 * d as u64,
-                Flow::Chain(a, s) => {
+                Flow::Chain(a, s, parent) => {
+                    if obs::level() != 0 {
+                        let origin = obs::lower::Origin::current();
+                        drop(chain.take());
+                        chain = origin.map(|o| o.indirect(a, s, parent));
+                    }
                     cur = a;
                     end = a + 4 * s as u64;
                     self.before_fetch(a, 4 * s as u64);
@@ -9697,7 +9773,54 @@ impl Cp {
         }
     }
 
+    fn observe_kind(opcode: u32) -> u64 {
+        use obs::code::kind::*;
+        match opcode {
+            op::DRAW_INDEX_2 | op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT
+            | op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDEX_MULTI_AUTO => DRAW,
+            op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT => DISPATCH,
+            op::WRITE_DATA | op::COPY_DATA | op::DMA_DATA | op::RELEASE_MEM | op::WAIT_REG_MEM | op::WAIT_REG_MEM64
+            | op::EVENT_WRITE | op::ACQUIRE_MEM | op::PFP_SYNC_ME => SIDE_EFFECT,
+            _ => obs::U,
+        }
+    }
+
+    fn observe_packet_disposition(at: u64, dw: u64, header: u64, kind: u64, disposition: u64) {
+        let parent = obs::lower::packet(at, dw, header, kind);
+        obs::lower::packet_disposition(parent, kind, disposition);
+    }
+
+    fn run_indirect(&mut self, base: u64, size: u32) {
+        let _root = if obs::level() != 0 {
+            obs::lower::Origin::current().map(|o| o.indirect(base, size, obs::current()))
+        } else {
+            None
+        };
+        self.run(base, size);
+    }
+
     fn packet(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32) -> Flow {
+        if obs::level() == 0 {
+            return self.packet_body(opcode, h, at, n, p);
+        }
+        let kind = Self::observe_kind(opcode);
+        let packet = obs::lower::packet(at, n + 1, h.into(), kind);
+        if packet == 0 {
+            return self.packet_body(opcode, h, at, n, p);
+        }
+        let _scope = obs::scope(packet);
+        let operands = obs::lower::Operands::new(packet);
+        let flow = self.packet_body(opcode, h, at, n, &|i| operands.read(i, p(i)));
+        match flow {
+            Flow::Skip(_) => obs::lower::packet_disposition(packet, kind, obs::code::disposition::CONDITIONAL),
+            Flow::Chain(base, size, _) => return Flow::Chain(base, size, packet),
+            Flow::Stop => obs::lower::packet_disposition(packet, kind, obs::code::disposition::SKIPPED),
+            Flow::Next => {}
+        }
+        flow
+    }
+
+    fn packet_body(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32) -> Flow {
         if super::flipw::on() {
             super::flipw::set_packet(at);
         }
@@ -9729,7 +9852,14 @@ impl Cp {
         match opcode {
             op::NOP => {
                 if n >= 2 && p(0) == DS_MAGIC {
-                    return self.private(p(1), at, n - 2, &|i| p(2 + i));
+                    let operation = p(1);
+                    if obs::level() != 0 {
+                        let parent = obs::current();
+                        if parent != 0 {
+                            obs::words(parent, obs::code::words::PRIVATE_OP, &[operation.into()]);
+                        }
+                    }
+                    return self.private(operation, at, n - 2, &|i| p(2 + i));
                 }
             }
             op::SET_CONTEXT_REG | op::SET_CONTEXT_REG_INDEX => self.set_range(Space::Ctx, p(0) & 0xFFFF, n, p),
@@ -10183,7 +10313,15 @@ impl Cp {
                     let v = if valid(a, 4) { unsafe { rd32(a) } } else { 0xdead_beef };
                     crate::info!("trace cond [{}] for flip {}: COND_EXEC at {at:#x} word {a:#x} = {v:#x}, {} dwords {}", self.name, crate::hle::libs::videoout::QUEUED_FLIP.load(Ordering::Relaxed) + 1, skip, if v == 0 { "skipped" } else { "run" });
                 }
-                if valid(a, 4) && unsafe { rd32(a) } == 0 {
+                let skipped = valid(a, 4) && unsafe { rd32(a) } == 0;
+                if obs::level() != 0 {
+                    let parent = obs::current();
+                    if parent != 0 {
+                        let target = at + 4 * (n + 1 + if skipped { u64::from(skip) } else { 0 });
+                        obs::words(parent, obs::code::words::BRANCH, &[u64::from(!skipped), target, obs::U]);
+                    }
+                }
+                if skipped {
                     return Flow::Skip(skip);
                 }
             }
@@ -10192,9 +10330,9 @@ impl Cp {
                 let c = p(2);
                 let size = c & 0xF_FFFF;
                 if c & (1 << 20) != 0 {
-                    return Flow::Chain(a, size);
+                    return Flow::Chain(a, size, 0);
                 }
-                self.run(a, size);
+                self.run_indirect(a, size);
             }
             op::REWIND => {
                 if !self.compute {
@@ -11054,6 +11192,14 @@ impl Cp {
         Flow::Next
     }
 
+    fn observe_flip_failure(frame: u64, error: i32) {
+        let parent = obs::current();
+        if parent != 0 {
+            obs::lower::packet_disposition(parent, obs::code::kind::SIDE_EFFECT, obs::code::disposition::FAILED);
+            obs::words(parent, obs::code::words::FLIP_FAILURE, &[frame, u64::from(error as u32)]);
+        }
+    }
+
     fn private(&mut self, operation: u32, at: u64, n: u64, a: &dyn Fn(u64) -> u32) -> Flow {
         if operation == pop::FLIP && self.main_gfx && !self.compute && DUMP_STATE.load(Ordering::Relaxed) != 0 {
             dump_at_flip(self.sub_index);
@@ -11101,6 +11247,12 @@ impl Cp {
                     Err(e) => crate::warn!("gpu[{}]: flip of buffer {index} (handle {handle:#x}) failed ({e:#x})", self.name),
                 }
                 let n = crate::gpu::FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+                if obs::level() != 0 && self.name == "gpu-gfx" && !self.compute {
+                    match r {
+                        Ok(ticket) => obs::flip_with_ticket(n, self.sub_index, ticket),
+                        Err(error) => Self::observe_flip_failure(n, error),
+                    }
+                }
                 super::capture::on_flip(n);
                 if !self.compute {
                     super::note_run_ahead();
@@ -11153,6 +11305,13 @@ impl Cp {
                     crate::warn!("gpu[{}]: flip of buffer {index} (handle {handle:#x}) failed ({r:#x}); packet at {at:#x}: args {} (memory now: {}), submitted {} ms ago", self.name, words.join(" "), now.join(" "), self.submitted_at.map_or(0, |t| t.elapsed().as_millis()));
                 }
                 let n = crate::gpu::FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+                if obs::level() != 0 && self.name == "gpu-gfx" && !self.compute {
+                    if r == 0 {
+                        obs::flip(n, self.sub_index);
+                    } else {
+                        Self::observe_flip_failure(n, r);
+                    }
+                }
                 super::capture::on_flip(n);
                 if self.main_gfx && self.depth == 1 && super::tune::ingest_scout() != 0 {
                     let t = Instant::now();
@@ -11269,8 +11428,14 @@ impl Cp {
                 let (lo, hi, s) = if pass { (a(7), a(8), a(9)) } else { (a(10), a(11), a(12)) };
                 let target = addr64(lo, hi);
                 let size = s & 0xF_FFFF;
+                if obs::level() != 0 {
+                    let parent = obs::current();
+                    if parent != 0 {
+                        obs::words(parent, obs::code::words::BRANCH, &[u64::from(pass), target, size.into()]);
+                    }
+                }
                 if target != 0 && size != 0 {
-                    self.run(target, size);
+                    self.run_indirect(target, size);
                 }
             }
             pop::DRAW_INDEX_MULTI_INSTANCED => {
@@ -11875,7 +12040,7 @@ impl Cp {
 enum Flow {
     Next,
     Skip(u32),
-    Chain(u64, u32),
+    Chain(u64, u32, u64),
     Stop,
 }
 

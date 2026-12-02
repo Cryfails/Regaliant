@@ -16510,6 +16510,10 @@ pub struct Exec {
     /// `closed_overlap`), and the mailbox the push leaves its results in.
     parked: usize,
     parked_writes: super::ranges::Ranges,
+    /// `tune core2_rdw` 3: (slot, writes) of each packed batch not yet pushed or dropped, and whether
+    /// the list holds every parked batch (it does not when a batch was packed below level 3).
+    parked_list: Vec<(usize, super::ranges::Ranges)>,
+    parked_exact: bool,
     mailbox: std::sync::Arc<Mutex<Vec<Applied>>>,
     /// Menu & HUD Size (`Exec::scale_ui_layer`): the interface layer's view and the view of our
     /// scaled copy that the composite draw being recorded binds in its place.
@@ -18850,6 +18854,8 @@ impl Exec {
                 par_worker: false,
                 parked: 0,
                 parked_writes: super::ranges::Ranges::new(),
+                parked_list: Vec::new(),
+                parked_exact: true,
                 mailbox: std::sync::Arc::new(Mutex::new(Vec::new())),
                 ui_sub: None,
                 ui_job: None,
@@ -28700,6 +28706,7 @@ impl Exec {
         }
         let list = std::mem::take(&mut self.closed);
         let mut batches = Vec::with_capacity(list.len());
+        let ex = self.rec2 && super::tune::core2_rdw() >= 3;
         for b in list {
             let s = &self.slots[b.slot];
             let (cmd, fence, queries, bq) = (s.cmd, s.fence, s.queries, s.bq);
@@ -28707,6 +28714,11 @@ impl Exec {
             // (Now, not at the push: evicting early is always safe, late is not, the chunk goes on.)
             self.clean_evict(b.writes.iter());
             self.parked_writes.extend(&b.writes);
+            if ex {
+                self.parked_list.push((b.slot, b.writes.clone()));
+            } else {
+                self.parked_exact = false;
+            }
             self.parked += 1;
             let slot = b.slot;
             batches.push((b, PackedSlot { slot, cmd, fence, queries, bq, reset }));
@@ -28726,6 +28738,11 @@ impl Exec {
         for a in list {
             match a {
                 Applied::Pushed { seqs, writes, batches, last } => {
+                    for (s, _) in &seqs {
+                        if let Some(i) = self.parked_list.iter().position(|(x, _)| x == s) {
+                            self.parked_list.remove(i);
+                        }
+                    }
                     for (s, seq) in seqs {
                         self.slots[s].seq = seq;
                         if seq == 0 {
@@ -28743,6 +28760,11 @@ impl Exec {
                     self.parked -= batches.min(self.parked);
                 }
                 Applied::Dropped { slots } => {
+                    for s in &slots {
+                        if let Some(i) = self.parked_list.iter().position(|(x, _)| x == s) {
+                            self.parked_list.remove(i);
+                        }
+                    }
                     let c = ctx();
                     for slot in &slots {
                         let s = &mut self.slots[*slot];
@@ -28765,7 +28787,12 @@ impl Exec {
             }
         }
         if self.parked == 0 {
+            if self.rec2 && super::tune::core2_rdw() >= 3 && !self.parked_writes.is_empty() {
+                super::core2::copy::count(super::core2::copy::K_RDW_CLEAR);
+            }
             self.parked_writes.clear();
+            self.parked_list.clear();
+            self.parked_exact = true;
             // (A worker's: its next chunks find none of these open, as `submit_closed_list` leaves it.)
             if self.par_worker && !self.held {
                 self.held_promises.clear();

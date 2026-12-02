@@ -91,7 +91,19 @@ pub(crate) const K_RDW_WAIT_LATER: usize = 53;
 pub(crate) const K_RDW_WAIT_SAME_OR_EARLIER: usize = 54;
 /// `core2_rdw` 2: held or dead versions kept live because an unfinished batch still writes their destination.
 pub(crate) const K_RDW_KEPT: usize = 55;
-const N: usize = 56;
+/// `core2_rdw` 3: read-wait give-backs by cause (eight cells, `Exec::rdw_cause`), piece starts on a
+/// recorder, those with batches parked, the batches parked, the ranges in the parked union and in the
+/// exact list, starts whose list is not exact, parked reads let through (level 4), parked sets emptied.
+pub(crate) const K_RDW_CAUSE: usize = 56;
+pub(crate) const K_RDW_START: usize = 64;
+pub(crate) const K_RDW_START_PARKED: usize = 65;
+pub(crate) const K_RDW_PARKED_B: usize = 66;
+pub(crate) const K_RDW_UNION_R: usize = 67;
+pub(crate) const K_RDW_EXACT_R: usize = 68;
+pub(crate) const K_RDW_UNTRACKED: usize = 69;
+pub(crate) const K_RDW_LET: usize = 70;
+pub(crate) const K_RDW_CLEAR: usize = 71;
+const N: usize = 72;
 
 /// `DS_CORE2_COVER=1`, read once: the cover counter (it needs `DS_FLIP_WRITES=1`, whose noted
 /// writes it reads).

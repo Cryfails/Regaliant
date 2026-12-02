@@ -2194,15 +2194,6 @@ const LANDED_SHIFT: u64 = 4;
 /// gain +0.9% over six pairs (run -232739, NATIVE-TRIED.md).
 pub static AB_LOAD_FILTER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(2);
 
-/// `DS_NATIVE_TSHARP_SKIP=1`: a T# whose pages no take copied after its submission's hand-over is
-/// not read again at its command (`Run::redo_tsharps`; 81% of them in a short test, run -082130,
-/// the shots right). Off by default: run -082950, with it and the GPU loads on, drew the whole
-/// scene nearly black from the level load on, its twin -082628 right (NATIVE-FINDINGS.md).
-fn tsharp_skip() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_NATIVE_TSHARP_SKIP").ok().as_deref() == Some("1"))
-}
-
 fn load_filter() -> bool {
     ::native::exec::ab(&AB_LOAD_FILTER, || std::env::var("DS_NATIVE_EXEC_LOAD_FILTER").ok().as_deref() == Some("1"))
 }
@@ -2226,6 +2217,58 @@ fn late_words_on() -> bool {
 fn gpu_loads_check() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
     *N.get_or_init(|| std::env::var("DS_NATIVE_GPU_LOADS_CHECK").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
+/// `DS_NATIVE_BATCH_CENSUS=1` (diagnosis, NATIVE-DESIGN.md 8.3's census at the walk): each draw
+/// against the draw before it in the same stretch (nothing but takes and uploads between them)
+/// when both have the same state (programs, pipeline description, targets, dynamic state, the
+/// draw's kind and an indirect draw's stride): how many of their stages' user words and record
+/// words differ, whether the images, buffer ranges and loads the walk resolved are at the same
+/// addresses, the loads' addresses all one delta on, an indirect draw's arguments one stride on.
+/// Every 600 flips, with the program pairs that have the most such draws.
+fn batch_census() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_BATCH_CENSUS").ok().as_deref() == Some("1"))
+}
+
+/// `batch_census`: a draw as the next one is compared with it (vertex and pixel stage).
+#[derive(Default, Clone)]
+struct BcDraw {
+    key: u64,
+    subs: u64,
+    ops_at: usize,
+    user: [Vec<u32>; 2],
+    rec: [Vec<u32>; 2],
+    images: [Vec<u64>; 2],
+    ranges: [Vec<(u64, u64)>; 2],
+    loads: [Vec<u64>; 2],
+    args: Option<(u64, u32)>,
+}
+
+/// `batch_census`: a draw's state as one key.
+fn bc_key(vs: u64, ps: u64, plan: &super::draws::Plan) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (vs, ps).hash(&mut h);
+    plan.desc.hash(&mut h);
+    plan.colors.hash(&mut h);
+    plan.depth.hash(&mut h);
+    plan.extent.hash(&mut h);
+    let d = &plan.dynamic;
+    [d.viewport.x, d.viewport.y, d.viewport.width, d.viewport.height, d.viewport.min_depth, d.viewport.max_depth].map(f32::to_bits).hash(&mut h);
+    (d.scissor.offset.x, d.scissor.offset.y, d.scissor.extent.width, d.scissor.extent.height).hash(&mut h);
+    (d.cull.as_raw(), d.front.as_raw(), d.topology.as_raw(), d.restart, d.z_test, d.z_write, d.z_op.as_raw(), d.s_test).hash(&mut h);
+    for x in &d.stencil {
+        (x.0.as_raw(), x.1.as_raw(), x.2.as_raw(), x.3.as_raw(), x.4, x.5, x.6).hash(&mut h);
+    }
+    d.bias.map(|b| (b.0.to_bits(), b.1.to_bits(), b.2.to_bits())).hash(&mut h);
+    d.blend_constants.map(f32::to_bits).hash(&mut h);
+    match plan.args {
+        ::native::exec::DrawArgs::Direct { .. } => 0u32.hash(&mut h),
+        ::native::exec::DrawArgs::Indexed { ty, .. } => (1u32, ty.as_raw()).hash(&mut h),
+        ::native::exec::DrawArgs::Indirect { stride, count, index, .. } => (2u32, stride, count.is_some(), index.map(|x| x.1.as_raw())).hash(&mut h),
+    }
+    h.finish()
 }
 
 /// The takes' stamp (`LOOK_CLOCK`): the clock when the walk began the submission, or passed its
@@ -4180,6 +4223,18 @@ impl Rule {
 struct FStats {
     /// Writes logged by `DS_NATIVE_EXEC_WATCH_WRITE`.
     watch_writes: u64,
+    /// `batch_census`: the draw before; [draws, the same state as the draw before, runs ended,
+    /// images the same, buffer ranges the same, loads the same, loads one delta on, indirect
+    /// arguments one stride on, indirect, all three the same]; the current run's length; runs by
+    /// length (2, 3-4, 5-8, 9-16, 17-64, 65+); user and record words differing (0, 1, 2, 3-4, 5-8,
+    /// 9+); by program pair [draws, user words, record words, images the same, images and ranges].
+    bc_prev: Option<Box<BcDraw>>,
+    bc: [u64; 10],
+    bc_run: u64,
+    bc_runs: [u64; 6],
+    bc_user: [u64; 6],
+    bc_rec: [u64; 6],
+    bc_pairs: HashMap<(u64, u64), [u64; 5]>,
     /// Loads read on the GPU whose words lay outside the takes' window (`Front::take_gpu_load`).
     gpu_loads_outside: u64,
     /// Indirect draws whose arguments `DS_NATIVE_EXEC_TRACE_DEPTH` logged.
@@ -6033,6 +6088,94 @@ impl Front {
 
     /// The draw's end with its plan made ahead by the records' pre-walk (`shadow::walk_list`): no
     /// registers here (the diagnoses that read them are left out).
+    /// `batch_census`: this draw against the draw before it.
+    fn batch_census_draw(&mut self, stages: &[Stage], vs: usize, ps: Option<usize>, plan: &super::draws::Plan) {
+        let (vh, ph) = (stages[vs].prog.hash, ps.map_or(0, |i| stages[i].prog.hash));
+        let mut cur = BcDraw { key: bc_key(vh, ph, plan), subs: self.stats.subs, ops_at: self.ops.len(), ..Default::default() };
+        for (k, i) in [(0usize, Some(vs)), (1, ps)] {
+            let Some(i) = i else { continue };
+            let x = &stages[i];
+            let src = x.sources();
+            cur.user[k] = x.user.clone();
+            cur.rec[k] = x.rec.clone();
+            cur.images[k] = src.images.iter().map(|y| y.1).collect();
+            cur.ranges[k] = src.ranges.iter().map(|y| (y.1, y.2)).collect();
+            cur.loads[k] = src.loads.iter().map(|y| y.1).chain(src.gpu.iter().map(|y| y.0)).collect();
+        }
+        if let ::native::exec::DrawArgs::Indirect { args, stride, .. } = plan.args {
+            cur.args = Some((args, stride));
+        }
+        // (In the same stretch: the same submission, and nothing but takes and uploads since.)
+        let near = self.stats.bc_prev.as_ref().is_some_and(|p| {
+            p.subs == cur.subs && p.ops_at < self.ops.len() && self.ops[p.ops_at + 1..].iter().all(|o| matches!(o, Op::Take(..) | Op::Upload(_)))
+        });
+        let st = &mut self.stats;
+        st.bc[0] += 1;
+        let same = near && st.bc_prev.as_ref().is_some_and(|p| p.key == cur.key);
+        if same {
+            let p = st.bc_prev.as_ref().unwrap();
+            st.bc[1] += 1;
+            st.bc_run += 1;
+            let diff = |a: &[u32], b: &[u32]| a.iter().zip(b).filter(|(x, y)| x != y).count() + a.len().abs_diff(b.len());
+            let du = diff(&cur.user[0], &p.user[0]) + diff(&cur.user[1], &p.user[1]);
+            let dr = diff(&cur.rec[0], &p.rec[0]) + diff(&cur.rec[1], &p.rec[1]);
+            let bucket = |n: usize| match n {
+                0 => 0,
+                1 => 1,
+                2 => 2,
+                3..=4 => 3,
+                5..=8 => 4,
+                _ => 5,
+            };
+            st.bc_user[bucket(du)] += 1;
+            st.bc_rec[bucket(dr)] += 1;
+            let images = cur.images == p.images;
+            let ranges = cur.ranges == p.ranges;
+            let loads = cur.loads == p.loads;
+            st.bc[3] += images as u64;
+            st.bc[4] += ranges as u64;
+            st.bc[5] += loads as u64;
+            st.bc[9] += (images && ranges && loads) as u64;
+            // (The loads one delta on: every load's address the draw before's plus one constant.)
+            let mut delta = !loads && cur.loads[0].len() == p.loads[0].len() && cur.loads[1].len() == p.loads[1].len();
+            let mut d: Option<i64> = None;
+            for k in 0..2 {
+                for (&a, &b) in cur.loads[k].iter().zip(&p.loads[k]) {
+                    let x = a as i64 - b as i64;
+                    if *d.get_or_insert(x) != x {
+                        delta = false;
+                    }
+                }
+            }
+            st.bc[6] += delta as u64;
+            if let (Some((a, n)), Some((b, _))) = (cur.args, p.args) {
+                st.bc[8] += 1;
+                st.bc[7] += (a == b + n as u64) as u64;
+            }
+            let e = st.bc_pairs.entry((vh, ph)).or_insert([0; 5]);
+            e[0] += 1;
+            e[1] += du as u64;
+            e[2] += dr as u64;
+            e[3] += images as u64;
+            e[4] += (images && ranges) as u64;
+        } else {
+            if st.bc_run > 0 {
+                st.bc[2] += 1;
+                let b = match st.bc_run + 1 {
+                    2 => 0,
+                    3..=4 => 1,
+                    5..=8 => 2,
+                    9..=16 => 3,
+                    17..=64 => 4,
+                    _ => 5,
+                };
+                st.bc_runs[b] += 1;
+            }
+            st.bc_run = 0;
+        }
+        st.bc_prev = Some(Box::new(cur));
+    }
+
     pub fn draw_end_planned(&mut self, planned: Result<super::draws::Plan, &'static str>) {
         self.draw_end_inner(None, Some(planned));
     }
@@ -6522,6 +6665,9 @@ impl Front {
         let vs_fmts = stages[vs.unwrap()].sources().formats.clone();
         let ps_fmts = ps.map_or(Vec::new(), |i| stages[i].sources().formats.clone());
         let (vs_lod, ps_lod) = (stages[vs.unwrap()].sources().lod_counted, ps.and_then(|i| stages[i].sources().lod_counted));
+        if batch_census() {
+            self.batch_census_draw(&stages, vs.unwrap(), ps, &plan);
+        }
         // (The stages' records and user data moved into the op, not copied: ~3% of the walk in
         // heavy views, run -005705. Their sources are read by then.)
         let mut take = |i: usize| (stages[i].prog, stages[i].w, std::mem::take(&mut stages[i].rec), (std::mem::take(&mut stages[i].user), stages[i].code));
@@ -6988,6 +7134,15 @@ impl Front {
             }
             if fliplog_from() > 0 {
                 FLIPLOG_ON.store(self.flips >= fliplog_from() && self.flips < fliplog_from() + 40, Ordering::Relaxed);
+            }
+            if batch_census() && self.flips % 600 == 0 && self.stats.bc[0] > 0 {
+                let s = &mut self.stats;
+                let mut v: Vec<((u64, u64), [u64; 5])> = s.bc_pairs.drain().collect();
+                v.sort_by(|a, b| b.1[0].cmp(&a.1[0]));
+                let top: Vec<String> = v.iter().take(12).map(|((a, b), c)| format!("{a:016x}/{b:016x} {} (user {:.1} and record {:.1} words, images the same {}%, images and buffers {}%)", c[0], c[1] as f64 / c[0] as f64, c[2] as f64 / c[0] as f64, 100 * c[3] / c[0], 100 * c[4] / c[0])).collect();
+                let b = s.bc;
+                crate::info!("native exec: batch census over the last 600 flips: {} draws, {} the same state as the draw before in its stretch ({} runs; by length 2, 3-4, 5-8, 9-16, 17-64, 65+: {:?}); of those, user words differing 0, 1, 2, 3-4, 5-8, 9+: {:?}, record words alike: {:?}; images the same {}, buffer ranges {}, loads {}, all three {}; loads one delta on {}; indirect {} (arguments one stride on {}); the most by programs: {}", b[0], b[1], b[2], s.bc_runs, s.bc_user, s.bc_rec, b[3], b[4], b[5], b[9], b[6], b[8], b[7], top.join("; "));
+                (s.bc, s.bc_runs, s.bc_user, s.bc_rec) = ([0; 10], [0; 6], [0; 6], [0; 6]);
             }
             // (Every frame drawn, every 600 flips: what the walk leaves out, and the taint's roots.)
             if continuous() && self.flips % 600 == 0 {
@@ -7623,9 +7778,6 @@ struct XStats {
     /// as the walk read them (a page under the snapshot unchanged since), those changed (made
     /// again), changed to no format the executor knows, and those the local heap had no room for.
     tsharp_checked: u64,
-    /// T#s not read again: no take copied their pages after their submission's hand-over
-    /// (`redo_tsharps`).
-    tsharp_skipped: u64,
     tsharp_bad_walk: u64,
     /// Programs reported with a T# of no known format (`note_null_tsharps`).
     null_reported: HashSet<u64>,
@@ -10702,7 +10854,6 @@ impl Run {
                         let ready = pb.done.0.lock().keys().filter(|k| pb.prep_keys.contains(k)).count();
                         crate::info!("native prep: of {} kept variants started, {} taken built at their first use, {} built and not used yet, {} not met yet or made by the executor first", self.stats.prep_started, pb.prep_taken, ready, pb.prep_keys.len().saturating_sub(ready));
                     }
-                    crate::info!("native exec: T#s at their commands so far: {} read again, {} passed over (no take copied their pages after their submission's hand-over, `DS_NATIVE_TSHARP_SKIP`)", self.stats.tsharp_checked, self.stats.tsharp_skipped);
                     let is = &self.img.stats;
                     crate::info!("native exec: textures the title's streaming completed chunks of so far: {} noted, {} of the executor's at their bases, {} asked of main's cache at once beyond the flips' own", is.streamed_notes, is.streamed_known, is.streamed_asks);
                     let (h, m, u, hm, mm) = ::native::exec::trcache::stats();
@@ -10900,42 +11051,14 @@ impl Run {
     /// were zeros or garbage (formats 0, 240, 479, 504), and the gate's fog failed on them in
     /// gameplay (run -170807). A T# changed since the walk gets an index of the executor's own
     /// (`Reg::local_index`), the record that index.
-    /// `h`: the look clock at the command's submission's hand-over (`DrawOp::h`): a T# whose pages
-    /// no take copied after it is as the walk read it (the command's takes run before it and copy
-    /// the pages the CPU wrote, its record's loads' among them), so it is not read again
-    /// (`tsharp_skip`, NATIVE-DESIGN.md 8.4: what each draw uses known by identity, not read again;
-    /// ~34 million T#s read again in a short test, none changed, run -033612).
-    fn redo_tsharps(&mut self, w: &Writer<'_>, src: &(Vec<u32>, u64), rec: &mut [u32], snap: Option<usize>, walk: &[(u32, u64, u8)], h: u64) {
+    fn redo_tsharps(&mut self, w: &Writer<'_>, src: &(Vec<u32>, u64), rec: &mut [u32], snap: Option<usize>, walk: &[(u32, u64, u8)]) {
         // (Alone mode with the takes: the T#s read again where the walk found them, their pointer
         // chains not walked again: those were ~4% of the executor's thread in heavy views and in
         // ~34 million T#s read again none had changed, run -033612. The title writes T#s after
         // submitting, not the tables' pointers.)
         let nows: Vec<(u32, u8, Option<[u32; 8]>)> = if snap.is_none() && exec_takes() {
             let mut m = SnapMem { snap: None };
-            let skip = tsharp_skip();
-            let copied = &self.copied_at;
-            let base = MARKS_BASE >> 12;
-            let after = |a: u64| -> bool {
-                if !in_window(a, 32) {
-                    return true;
-                }
-                (a >> 12..=(a + 31) >> 12).any(|p| {
-                    let i = (p - base) as usize;
-                    copied.get(i / COPY_CHUNK).and_then(|c| c.as_ref()).map_or(0, |c| c[i % COPY_CHUNK]) > h
-                })
-            };
-            let mut skipped = 0u64;
-            let v = walk
-                .iter()
-                .filter(|&&(_, a, _)| {
-                    let keep = !skip || after(a);
-                    skipped += !keep as u64;
-                    keep
-                })
-                .map(|&(at, a, kind)| (at, kind, m.tsharp(a)))
-                .collect();
-            self.stats.tsharp_skipped += skipped;
-            v
+            walk.iter().map(|&(at, a, kind)| (at, kind, m.tsharp(a))).collect()
         } else {
             let g = SNAPS.lock();
             let mut m = SnapMem { snap: snap.and_then(|k| g.get(&k)).filter(|s| s.done) };
@@ -11465,7 +11588,7 @@ impl Run {
             }
         }
         if continuous() && !d.prog.layout.handles.is_empty() {
-            self.redo_tsharps(d.w, &d.src, &mut d.rec, d.snap, &d.images, d.h);
+            self.redo_tsharps(d.w, &d.src, &mut d.rec, d.snap, &d.images);
             self.note_null_tsharps(d.prog, &d.rec);
         }
         // (`DS_NATIVE_EXEC_TRACE` with `DS_NATIVE_EXEC_TRACE_READ=1`: a traced dispatch's buffer
@@ -11733,12 +11856,12 @@ impl Run {
         if continuous() {
             // (The records and user data borrowed, not copied, a draw: `DrawOp`'s fields apart.)
             if !d.vs.0.layout.handles.is_empty() {
-                self.redo_tsharps(d.vs.1, &d.vs_src, &mut d.vs.2, d.snap, &d.vs_images, d.h);
+                self.redo_tsharps(d.vs.1, &d.vs_src, &mut d.vs.2, d.snap, &d.vs_images);
                 self.note_null_tsharps(d.vs.0, &d.vs.2);
             }
             if let (Some(ps), Some(src)) = (d.ps.as_mut(), d.ps_src.as_ref()) {
                 if !ps.0.layout.handles.is_empty() {
-                    self.redo_tsharps(ps.1, src, &mut ps.2, d.snap, &d.ps_images, d.h);
+                    self.redo_tsharps(ps.1, src, &mut ps.2, d.snap, &d.ps_images);
                     self.note_null_tsharps(ps.0, &ps.2);
                 }
             }

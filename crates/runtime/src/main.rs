@@ -2692,17 +2692,19 @@ This happens when other software takes that range. Restart the PC and try again.
         std::process::exit(1);
     }
     let _ = gpu::tune::native_pass();
-    let existing_shaders = || cfg.cache.clone().unwrap_or_else(|| cfg.paths.shaders());
-    let default_shaders = || cfg.paths.shaders();
-    let native_input = match gpu::native_pass::direct::store::startup::configure(existing_shaders, default_shaders) {
-        Ok(input) => input,
-        Err(e) => {
-            crate::warn!("native shader object store: {e}");
-            None
+    if gpu::native_pass::requested_at_boot() {
+        let existing_shaders = || cfg.cache.clone().unwrap_or_else(|| cfg.paths.shaders());
+        let default_shaders = || cfg.paths.shaders();
+        let native_input = match gpu::native_pass::direct::store::startup::configure(existing_shaders, default_shaders) {
+            Ok(input) => input,
+            Err(e) => {
+                crate::warn!("native shader object store: {e}");
+                None
+            }
+        };
+        if let Err(e) = gpu::native_pass::direct::capture::arm(existing_shaders, default_shaders, native_input) {
+            crate::warn!("A7 capture: {e}");
         }
-    };
-    if let Err(e) = gpu::native_pass::direct::capture::arm(existing_shaders, default_shaders, native_input) {
-        crate::warn!("A7 capture: {e}");
     }
     RUN_DIR.set(cfg.run_dir.clone()).ok();
     log::set_thread_name("host");

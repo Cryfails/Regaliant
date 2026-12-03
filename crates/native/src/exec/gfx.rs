@@ -658,11 +658,20 @@ impl Exec {
             }
         };
         let probe = self.stencil_probe && stencil.is_some();
-        unsafe { self.gpu.device.cmd_begin_rendering(cb, &ri) };
         self.stats.passes += 1;
         let dr = BatchDraw { pipeline: p.pipeline, layout: p.layout, set: p.set, push, state: *s, ds_clear: t.ds_clear, clear_only, call, marker: None, hash: 0 };
-        self.record_draw(cb, &dr, probe);
-        unsafe { self.gpu.device.cmd_end_rendering(cb) };
+        if super::defer::is_deferred(cb) {
+            // (Deferred: the draw as a batch of its own on the worker, between its condition's
+            // begin and end in the executor's list; no stencil probe there.)
+            let mut colors = [None; 8];
+            colors[..key.n].copy_from_slice(&t.colors[..key.n]);
+            let b = Batch { key, colors, depth: t.depth, extent: t.extent, copies: Vec::new(), guards: Vec::new(), draws: vec![dr], writes: false, jok: true, rspan: None, wspan: None };
+            self.defer_batch(b);
+        } else {
+            unsafe { self.gpu.device.cmd_begin_rendering(cb, &ri) };
+            self.record_draw(cb, &dr, probe);
+            unsafe { self.gpu.device.cmd_end_rendering(cb) };
+        }
         self.end_when(cb, begun);
         if matches!(args, DrawArgs::Indirect { .. }) {
             self.stats.indirect += 1;
@@ -730,6 +739,7 @@ pub(crate) struct RecCtx {
     pub(crate) ring: vk::Buffer,
     pub(crate) heap_set: vk::DescriptorSet,
     pub(crate) ckpt: Option<ash::nv::device_diagnostic_checkpoints::Device>,
+    pub(crate) cond: Option<ash::ext::conditional_rendering::Device>,
 }
 
 /// Records batch `b` into `cb`: its records' copies, its guard passes (`guard`, the guard pass's

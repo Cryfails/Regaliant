@@ -9,6 +9,7 @@
 
 use super::Exec;
 use crate::gpu::Buffer;
+use super::defer::Cmds;
 use ash::vk;
 use rspirv::binary::Assemble;
 use rspirv::dr::{Builder, Instruction, Operand};
@@ -242,7 +243,7 @@ impl Exec {
         self.record_guards(cb, &[job]);
         self.gmark(cb, super::GK_GUARD, 0);
         let mb = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::INDIRECT_COMMAND_READ | vk::AccessFlags::SHADER_READ)];
-        unsafe { self.gpu.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::DRAW_INDIRECT | vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &mb, &[], &[]) };
+        unsafe { self.rc.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::DRAW_INDIRECT | vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &mb, &[], &[]) };
         Ok((buf, off))
     }
 
@@ -292,7 +293,7 @@ impl Exec {
     pub(crate) fn record_guards(&mut self, cb: vk::CommandBuffer, jobs: &[GuardJob]) {
         self.cbind = None;
         let Some(g) = self.guard_pipe() else { return };
-        record_guards_with(&self.gpu.device, cb, g, jobs);
+        record_guards_with(&self.rc, cb, g, jobs);
     }
 
     /// The guard pass's pipeline and layout, once made.
@@ -324,7 +325,7 @@ impl Exec {
 
 /// Records guard passes into `cb` with the guard's pipeline and layout `g` (`Exec::record_guards`,
 /// and the recording worker's batches).
-pub(crate) fn record_guards_with(d: &ash::Device, cb: vk::CommandBuffer, g: (vk::Pipeline, vk::PipelineLayout), jobs: &[GuardJob]) {
+pub(crate) fn record_guards_with<D: super::defer::Cmds + ?Sized>(d: &D, cb: vk::CommandBuffer, g: (vk::Pipeline, vk::PipelineLayout), jobs: &[GuardJob]) {
     unsafe {
         d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, g.0);
         for j in jobs {

@@ -19,6 +19,7 @@ mod gfx;
 mod guard;
 mod share;
 mod images;
+mod defer;
 // (Translated modules kept on disk across runs and builds, NATIVE-DESIGN.md 8.1.)
 pub mod trcache;
 pub use guard::{GUARD_DISPATCH, GUARD_DRAW};
@@ -26,6 +27,7 @@ pub use share::{share_usage, SlotHandle, SHARE_SLOTS};
 pub use gfx::{build_gfx, BuiltGfx, DrawArgs, DynState, GfxDesc, GfxPipe, Targets, JOIN_EXAMPLE, JOIN_WHY};
 pub use images::{block_of, ImageArena, ImageDesc, NImage};
 use ash::vk;
+use defer::Cmds;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
@@ -434,7 +436,19 @@ enum QOp {
     Bind { buffer: vk::Buffer, binds: Vec<vk::SparseMemoryBind>, sem: vk::Semaphore, value: u64 },
     /// Command buffers on `queue` after `waits` (each before all commands), signalling `sem` at
     /// `value`.
-    Submit { queue: vk::Queue, cbs: Vec<vk::CommandBuffer>, waits: Vec<(vk::Semaphore, u64)>, sem: vk::Semaphore, value: u64 },
+    Submit { queue: vk::Queue, cbs: Vec<SubCb>, waits: Vec<(vk::Semaphore, u64)>, sem: vk::Semaphore, value: u64 },
+    /// The recording worker's results (`RecWorker::rx`), handed over before the first submission
+    /// with a batch of its: the thread waits for the batches, the executor goes on.
+    Results(std::sync::mpsc::Receiver<(u64, Result<Vec<vk::CommandBuffer>, String>)>),
+}
+
+/// A submission's command buffer: one recorded, or a batch the recording worker records (its job),
+/// taken by the submission thread from the worker's results before it submits. The executor waited
+/// for them itself before: 8.1% of its thread at the level load (profile run -034057), most of
+/// its ~3.8 ms a flip "submitting", NATIVE-FINDINGS.md 2026-12-03.
+enum SubCb {
+    Cb(vk::CommandBuffer),
+    Job(u64),
 }
 
 /// The executor's submission thread (`submit_thread_on`): the operations sent, in order; how many
@@ -446,6 +460,8 @@ struct Submitter {
     sent: u64,
     done: std::sync::Arc<std::sync::atomic::AtomicU64>,
     ns: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Its time waiting for the recording worker's batches (`SubCb::Job`), not in `ns`.
+    jw: std::sync::Arc<std::sync::atomic::AtomicU64>,
     err: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
 
@@ -456,14 +472,24 @@ impl Submitter {
         let (tx, rx) = std::sync::mpsc::channel::<QOp>();
         let done = Arc::new(AtomicU64::new(0));
         let ns = Arc::new(AtomicU64::new(0));
+        let jw = Arc::new(AtomicU64::new(0));
         let err: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-        let (d2, n2, e2) = (done.clone(), ns.clone(), err.clone());
+        let (d2, n2, j2, e2) = (done.clone(), ns.clone(), jw.clone(), err.clone());
         let thread = std::thread::Builder::new()
             .name("native-submit".into())
             .spawn(move || {
+                // (The recording worker's results once handed over, and those taken ahead of their
+                // submission.)
+                let mut results: Option<std::sync::mpsc::Receiver<(u64, Result<Vec<vk::CommandBuffer>, String>)>> = None;
+                let mut held: std::collections::HashMap<u64, Result<Vec<vk::CommandBuffer>, String>> = std::collections::HashMap::new();
                 while let Ok(op) = rx.recv() {
                     let t0 = Instant::now();
+                    let mut waited = 0u64;
                     let r = match op {
+                        QOp::Results(r) => {
+                            results = Some(r);
+                            Ok(())
+                        }
                         QOp::Bind { buffer, binds, sem, value } => {
                             let bi = [vk::SparseBufferMemoryBindInfo::default().buffer(buffer).binds(&binds)];
                             let (sems, vals) = ([sem], [value]);
@@ -471,7 +497,29 @@ impl Submitter {
                             let info = [vk::BindSparseInfo::default().buffer_binds(&bi).signal_semaphores(&sems).push_next(&mut ts)];
                             unsafe { device.queue_bind_sparse(bind_queue, &info, vk::Fence::null()) }.map_err(|e| format!("bind sparse: {e:?}"))
                         }
-                        QOp::Submit { queue, cbs, waits, sem, value } => {
+                        QOp::Submit { queue, cbs: parts, waits, sem, value } => (|| {
+                            let mut cbs = Vec::with_capacity(parts.len());
+                            for p in parts {
+                                match p {
+                                    SubCb::Cb(c) => cbs.push(c),
+                                    SubCb::Job(id) => {
+                                        let tw = Instant::now();
+                                        let r = loop {
+                                            if let Some(r) = held.remove(&id) {
+                                                break r;
+                                            }
+                                            match results.as_ref().map(|x| x.recv()) {
+                                                Some(Ok((k, r))) => {
+                                                    held.insert(k, r);
+                                                }
+                                                _ => break Err("the recording worker is gone".to_string()),
+                                            }
+                                        };
+                                        waited += tw.elapsed().as_nanos() as u64;
+                                        cbs.extend(r?);
+                                    }
+                                }
+                            }
                             let ws: Vec<vk::Semaphore> = waits.iter().map(|w| w.0).collect();
                             let wv: Vec<u64> = waits.iter().map(|w| w.1).collect();
                             let stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; ws.len()];
@@ -483,7 +531,7 @@ impl Submitter {
                             }
                             let si = [si0.push_next(&mut ts)];
                             unsafe { device.queue_submit(queue, &si, vk::Fence::null()) }.map_err(|e| format!("submit: {e:?}"))
-                        }
+                        })(),
                     };
                     if let Err(e) = r {
                         let mut g = e2.lock().unwrap_or_else(|p| p.into_inner());
@@ -491,12 +539,13 @@ impl Submitter {
                             *g = Some(e);
                         }
                     }
-                    n2.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    n2.fetch_add((t0.elapsed().as_nanos() as u64).saturating_sub(waited), Ordering::Relaxed);
+                    j2.fetch_add(waited, Ordering::Relaxed);
                     d2.fetch_add(1, Ordering::Release);
                 }
             })
             .map_err(|e| format!("the submission thread: {e}"))?;
-        Ok(Submitter { tx: Some(tx), thread: Some(thread), sent: 0, done, ns, err })
+        Ok(Submitter { tx: Some(tx), thread: Some(thread), sent: 0, done, ns, jw, err })
     }
 
     /// Hands `op` over; the first error the thread met before instead (a lost device).
@@ -673,8 +722,10 @@ pub struct Stats {
     pub images_zeroed: u64,
     /// Time in `flush` (sparse binds and the submission), and the binds.
     pub flush_ns: u64,
-    /// The submission thread's own time (`Submitter`), as of the last submission.
+    /// The submission thread's own time (`Submitter`), as of the last submission, and its time
+    /// waiting for the recording worker's batches (`SubCb::Job`).
     pub submit_thread_ns: u64,
+    pub submit_job_wait_ns: u64,
     /// Time waiting for the GPU (all work done: ring wraps, reads).
     pub wait_ns: u64,
     pub binds: u64,
@@ -731,9 +782,9 @@ struct LaneParts {
 struct InFlight {
     value: u64,
     /// The executor's command buffers of the submission (its pool's), and the recording worker's
-    /// (given back to it once the GPU has passed them).
+    /// jobs (their command buffers given back to it once the GPU has passed them).
     cbs: Vec<vk::CommandBuffer>,
-    wcbs: Vec<vk::CommandBuffer>,
+    wjobs: Vec<u64>,
     /// Its GPU timestamps' pair (`Exec::tq`).
     slot: Option<u32>,
 }
@@ -760,16 +811,34 @@ fn rec_worker_on() -> bool {
 
 enum RecMsg {
     Job(u64, gfx::Batch, Option<(vk::Pipeline, vk::PipelineLayout)>),
-    Recycle(Vec<vk::CommandBuffer>),
+    /// Deferred mode (`Exec::defer`): the executor's commands so far, recorded into the open
+    /// command buffer (one begun if none).
+    List(defer::DList),
+    /// Deferred mode: a batch recorded into the open command buffer.
+    Batch(gfx::Batch, Option<(vk::Pipeline, vk::PipelineLayout)>),
+    /// Deferred mode: the open command buffer ended as job `id` (an empty one if none was begun),
+    /// after a command buffer of the records' ring's copy when given (`Exec::ring_copy_cb`'s).
+    End(u64, Option<RingCopy>),
+    /// Jobs whose command buffers the GPU has passed (by number: the submission thread may have
+    /// taken them, `SubCb::Job`).
+    Recycle(Vec<u64>),
     Stop,
+}
+
+/// The records' ring's copy to video memory a deferred submission begins with (`RecMsg::End`).
+struct RingCopy {
+    src: vk::Buffer,
+    dst: vk::Buffer,
+    regions: Vec<vk::BufferCopy>,
 }
 
 /// The recording worker (`rec_worker_on`): its thread, its jobs' channel and their results.
 struct RecWorker {
     tx: std::sync::mpsc::Sender<RecMsg>,
-    rx: std::sync::mpsc::Receiver<(u64, Result<vk::CommandBuffer, String>)>,
+    /// Its results (none once handed to the submission thread, `QOp::Results`).
+    rx: Option<std::sync::mpsc::Receiver<(u64, Result<Vec<vk::CommandBuffer>, String>)>>,
     next: u64,
-    done: std::collections::HashMap<u64, Result<vk::CommandBuffer, String>>,
+    done: std::collections::HashMap<u64, Result<Vec<vk::CommandBuffer>, String>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -778,35 +847,104 @@ impl RecWorker {
     fn start(ctx: std::sync::Arc<gfx::RecCtx>, family: u32) -> Result<RecWorker, String> {
         let pool = vkr(unsafe { ctx.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }, "the recording worker's command pool")?;
         let (tx, wrx) = std::sync::mpsc::channel::<RecMsg>();
-        let (wtx, rx) = std::sync::mpsc::channel::<(u64, Result<vk::CommandBuffer, String>)>();
+        let (wtx, rx) = std::sync::mpsc::channel::<(u64, Result<Vec<vk::CommandBuffer>, String>)>();
         let thread = std::thread::Builder::new()
             .name("native-record".into())
             .spawn(move || {
                 let d = ctx.device.clone();
                 let mut free: Vec<vk::CommandBuffer> = Vec::new();
+                // (Its jobs' command buffers by number, until given back.)
+                let mut held: std::collections::HashMap<u64, Vec<vk::CommandBuffer>> = std::collections::HashMap::new();
                 let mut serial = 0u64;
                 let mut cache = GfxCache::default();
+                // (Deferred mode: the submission's command buffer being recorded, and the first
+                // error met in it, reported at its end.)
+                let mut open: Option<vk::CommandBuffer> = None;
+                let mut failed: Option<String> = None;
+                let begin = |free: &mut Vec<vk::CommandBuffer>| -> Result<vk::CommandBuffer, String> {
+                    let cb = match free.pop() {
+                        Some(c) => c,
+                        None => vkr(unsafe { d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)) }, "command buffer")?[0],
+                    };
+                    vkr(unsafe { d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)) }, "begin")?;
+                    Ok(cb)
+                };
                 while let Ok(m) = wrx.recv() {
                     match m {
                         RecMsg::Job(id, b, guard) => {
-                            let r = (|| -> Result<vk::CommandBuffer, String> {
-                                let cb = match free.pop() {
-                                    Some(c) => c,
-                                    None => vkr(unsafe { d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)) }, "command buffer")?[0],
-                                };
-                                vkr(unsafe { d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)) }, "begin")?;
+                            let r = (|| -> Result<Vec<vk::CommandBuffer>, String> {
+                                let cb = begin(&mut free)?;
                                 serial += 1;
                                 cache = GfxCache { serial, ..Default::default() };
                                 gfx::record_batch_with(&ctx, guard, cb, &b, &mut cache, serial, &mut |_, _, _| {});
                                 vkr(unsafe { d.end_command_buffer(cb) }, "end")?;
-                                Ok(cb)
+                                Ok(vec![cb])
                             })();
+                            if let Ok(v) = &r {
+                                held.insert(id, v.clone());
+                            }
                             if wtx.send((id, r)).is_err() {
                                 break;
                             }
                         }
-                        RecMsg::Recycle(cbs) => {
-                            for cb in cbs {
+                        RecMsg::List(l) => {
+                            if failed.is_none() {
+                                match open.map_or_else(|| begin(&mut free), Ok) {
+                                    Ok(cb) => {
+                                        open = Some(cb);
+                                        unsafe { l.replay(&d, ctx.cond.as_ref(), ctx.ckpt.as_ref(), cb) };
+                                    }
+                                    Err(e) => failed = Some(e),
+                                }
+                            }
+                        }
+                        RecMsg::Batch(b, guard) => {
+                            if failed.is_none() {
+                                match open.map_or_else(|| begin(&mut free), Ok) {
+                                    Ok(cb) => {
+                                        open = Some(cb);
+                                        serial += 1;
+                                        cache = GfxCache { serial, ..Default::default() };
+                                        gfx::record_batch_with(&ctx, guard, cb, &b, &mut cache, serial, &mut |_, _, _| {});
+                                    }
+                                    Err(e) => failed = Some(e),
+                                }
+                            }
+                        }
+                        RecMsg::End(id, pre) => {
+                            let cur = open.take();
+                            let r = (|| -> Result<Vec<vk::CommandBuffer>, String> {
+                                if let Some(e) = failed.take() {
+                                    return Err(e);
+                                }
+                                let mut out = Vec::with_capacity(2);
+                                if let Some(p) = pre {
+                                    let c = begin(&mut free)?;
+                                    let mb = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::UNIFORM_READ | vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE)];
+                                    unsafe {
+                                        d.cmd_copy_buffer(c, p.src, p.dst, &p.regions);
+                                        d.cmd_pipeline_barrier(c, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &mb, &[], &[]);
+                                    }
+                                    vkr(unsafe { d.end_command_buffer(c) }, "end")?;
+                                    out.push(c);
+                                }
+                                let cb = match cur {
+                                    Some(c) => c,
+                                    None => begin(&mut free)?,
+                                };
+                                vkr(unsafe { d.end_command_buffer(cb) }, "end")?;
+                                out.push(cb);
+                                Ok(out)
+                            })();
+                            if let Ok(v) = &r {
+                                held.insert(id, v.clone());
+                            }
+                            if wtx.send((id, r)).is_err() {
+                                break;
+                            }
+                        }
+                        RecMsg::Recycle(ids) => {
+                            for cb in ids.iter().filter_map(|id| held.remove(id)).flatten() {
                                 if unsafe { d.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty()) }.is_ok() {
                                     free.push(cb);
                                 }
@@ -819,7 +957,28 @@ impl RecWorker {
                 unsafe { d.destroy_command_pool(pool, None) };
             })
             .map_err(|e| format!("the recording worker's thread: {e}"))?;
-        Ok(RecWorker { tx, rx, next: 0, done: std::collections::HashMap::new(), thread: Some(thread) })
+        Ok(RecWorker { tx, rx: Some(rx), next: 0, done: std::collections::HashMap::new(), thread: Some(thread) })
+    }
+
+    /// Deferred mode: the executor's list so far, then batch `b`, into the open command buffer.
+    fn send_deferred(&mut self, l: defer::DList, b: Option<(gfx::Batch, Option<(vk::Pipeline, vk::PipelineLayout)>)>) -> Result<(), String> {
+        if l.len() > 0 {
+            self.tx.send(RecMsg::List(l)).map_err(|_| "the recording worker is gone".to_string())?;
+        }
+        if let Some((b, guard)) = b {
+            self.tx.send(RecMsg::Batch(b, guard)).map_err(|_| "the recording worker is gone".to_string())?;
+        }
+        Ok(())
+    }
+
+    /// Deferred mode: the list's rest, and the open command buffer ended as a job (after the ring's
+    /// copy `pre`); the job's number.
+    fn end(&mut self, l: defer::DList, pre: Option<RingCopy>) -> Result<u64, String> {
+        self.send_deferred(l, None)?;
+        let id = self.next;
+        self.next += 1;
+        self.tx.send(RecMsg::End(id, pre)).map_err(|_| "the recording worker is gone".to_string())?;
+        Ok(id)
     }
 
     fn send(&mut self, b: gfx::Batch, guard: Option<(vk::Pipeline, vk::PipelineLayout)>) -> Result<u64, String> {
@@ -829,13 +988,13 @@ impl RecWorker {
         Ok(id)
     }
 
-    /// Job `id`'s command buffer, once recorded.
-    fn wait(&mut self, id: u64) -> Result<vk::CommandBuffer, String> {
+    /// Job `id`'s command buffers, once recorded.
+    fn wait(&mut self, id: u64) -> Result<Vec<vk::CommandBuffer>, String> {
         loop {
             if let Some(r) = self.done.remove(&id) {
                 return r;
             }
-            let (k, r) = self.rx.recv().map_err(|_| "the recording worker is gone".to_string())?;
+            let (k, r) = self.rx.as_ref().ok_or("the recording worker's results are the submission thread's")?.recv().map_err(|_| "the recording worker is gone".to_string())?;
             self.done.insert(k, r);
         }
     }
@@ -852,7 +1011,7 @@ impl RecWorker {
 const TQ_PAIRS: u32 = 4096;
 
 /// A full barrier recorded into `cb`: what follows waits for everything before.
-pub(crate) fn full_barrier_on(d: &ash::Device, cb: vk::CommandBuffer) {
+pub(crate) fn full_barrier_on<D: Cmds + ?Sized>(d: &D, cb: vk::CommandBuffer) {
     let mb = [vk::MemoryBarrier::default()
         .src_access_mask(vk::AccessFlags::MEMORY_WRITE | vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
         .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE | vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE | vk::AccessFlags::INDIRECT_COMMAND_READ)];
@@ -1098,6 +1257,11 @@ pub struct Exec {
     /// The binds' value each lane's submissions have waited for (`flush_lane`): a lane's work after
     /// a bind the other lane's submission took waits for it too.
     bind_waited: [u64; 2],
+    /// The executor's recorder (`defer::Recorder`: the device's calls, or into its list in deferred
+    /// mode), and whether the submission being recorded is deferred (`defer_ok`): its command
+    /// buffer is `defer::deferred_cb`, the worker records its list and batches into one.
+    rc: defer::Recorder,
+    defer: bool,
 }
 
 impl Exec {
@@ -1163,7 +1327,8 @@ impl Exec {
         // work it just submitted, twice a heavy flip, run -233536.)
         let period = unsafe { gpu.instance.get_physical_device_properties(gpu.pdev) }.limits.timestamp_period as f64;
         let tq = unsafe { gpu.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2 * TQ_PAIRS), None) }.ok().map(|p| (p, period));
-        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: RING_BYTES, st_base: 0, st_size: STAGING_BYTES, l1_timeline: vk::Semaphore::null(), l1_value: 0, l1_in_flight: VecDeque::new(), waits: [None, None], waited_l1: 0, waited_sub: [0, 0], marked_since: [false, false], mdi_last_sig: 0, ring_vram, ring_dev, ring_copied: 0, ring_pending: Vec::new(), wbc: None, wbc_on: false, sub: None, join, bind_waited: [0, 0] })
+        let rc = defer::Recorder::new(gpu.device.clone(), gpu.cond.clone(), gpu.ckpt.clone());
+        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: RING_BYTES, st_base: 0, st_size: STAGING_BYTES, l1_timeline: vk::Semaphore::null(), l1_value: 0, l1_in_flight: VecDeque::new(), waits: [None, None], waited_l1: 0, waited_sub: [0, 0], marked_since: [false, false], mdi_last_sig: 0, ring_vram, ring_dev, ring_copied: 0, ring_pending: Vec::new(), wbc: None, wbc_on: false, sub: None, join, bind_waited: [0, 0], rc, defer: false })
     }
 
     /// The pipeline of a program for these group size, RSRC2 and wave size
@@ -1470,7 +1635,7 @@ impl Exec {
             let si = [vk::SubmitInfo::default().wait_semaphores(&ws).wait_dst_stage_mask(&stages).signal_semaphores(&ss).push_next(&mut ts)];
             vkr(unsafe { self.gpu.device.queue_submit(self.gpu.queue, &si, vk::Fence::null()) }, "submit (lanes' join)")?;
         }
-        self.in_flight.push_back(InFlight { value: self.value, cbs: Vec::new(), wcbs: Vec::new(), slot: None });
+        self.in_flight.push_back(InFlight { value: self.value, cbs: Vec::new(), wjobs: Vec::new(), slot: None });
         for (img, views) in self.retire_pending.drain(..) {
             self.retire_queue.push_back((self.value, img, views));
         }
@@ -1596,9 +1761,9 @@ impl Exec {
                 vkr(unsafe { self.gpu.device.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty()) }, "reset")?;
                 self.lane_free(0).push(cb);
             }
-            if !f.wcbs.is_empty() {
+            if !f.wjobs.is_empty() {
                 if let Some(w) = self.rec.as_ref() {
-                    let _ = w.tx.send(RecMsg::Recycle(f.wcbs));
+                    let _ = w.tx.send(RecMsg::Recycle(f.wjobs));
                 }
             }
         }
@@ -1629,17 +1794,17 @@ impl Exec {
     /// The barrier `need_light` asks for.
     fn upload_barrier(&self, cb: vk::CommandBuffer) {
         let mb = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE | vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE | vk::AccessFlags::INDIRECT_COMMAND_READ)];
-        unsafe { self.gpu.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &mb, &[], &[]) };
+        unsafe { self.rc.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &mb, &[], &[]) };
     }
 
     fn full_barrier(&self, cb: vk::CommandBuffer) {
-        full_barrier_on(&self.gpu.device, cb);
+        full_barrier_on(&self.rc, cb);
     }
 
     /// What recording a batch needs, made once (`gfx::RecCtx`).
     pub(crate) fn rec_ctx(&mut self) -> std::sync::Arc<gfx::RecCtx> {
         if self.rec_ctx.is_none() {
-            self.rec_ctx = Some(std::sync::Arc::new(gfx::RecCtx { device: self.gpu.device.clone(), mirror: self.mirror.buffer, ring: self.ring_gpu(), heap_set: self.gpu.heap_set, ckpt: self.gpu.ckpt.clone() }));
+            self.rec_ctx = Some(std::sync::Arc::new(gfx::RecCtx { device: self.gpu.device.clone(), mirror: self.mirror.buffer, ring: self.ring_gpu(), heap_set: self.gpu.heap_set, ckpt: self.gpu.ckpt.clone(), cond: self.gpu.cond.clone() }));
         }
         self.rec_ctx.clone().unwrap()
     }
@@ -1648,6 +1813,13 @@ impl Exec {
     /// here and the batch's own follows it in the submission; the next command begins another
     /// (`cb_in`). Returns the batch back when the worker cannot take it (recorded here then).
     fn hand_batch(&mut self, cb: vk::CommandBuffer, b: gfx::Batch) -> Option<gfx::Batch> {
+        // (Deferred: the batch after the executor's list so far, into the submission's one command
+        // buffer on the worker; the list goes on.)
+        if self.defer {
+            self.stats.passes += 1;
+            self.defer_batch(b);
+            return None;
+        }
         if self.rec_failed || self.gprof.is_some() || !rec_worker_on() {
             return Some(b);
         }
@@ -1678,6 +1850,54 @@ impl Exec {
             _ => self.rec_failed = true,
         }
         None
+    }
+
+    /// Deferred mode (`defer`): batch `b` to the worker after the executor's list so far, both
+    /// recorded into the submission's one command buffer there (`RecMsg::List`, `RecMsg::Batch`).
+    pub(crate) fn defer_batch(&mut self, b: gfx::Batch) {
+        if b.copies_or_guards() {
+            self.stats.full_barriers += 1;
+            // (Its guard passes bind the guard's pipeline: the compute binding is gone, as after
+            // `record_batch`.)
+            self.cbind = None;
+        }
+        let guard = self.guard_pipe();
+        let list = self.rc.take();
+        if self.rec.as_mut().is_none_or(|w| w.send_deferred(list, Some((b, guard))).is_err()) {
+            self.rec_failed = true;
+        }
+    }
+
+    /// Whether the submission begun now is deferred (the recording worker records it all: not with
+    /// lanes, a GPU profile or no worker), the worker started for it.
+    fn defer_ok(&mut self) -> bool {
+        if self.lane != 0 || self.lane_other.is_some() || self.gprof.is_some() || self.rec_failed || !rec_worker_on() || !submit_thread_on() {
+            return false;
+        }
+        if self.rec.is_none() {
+            let ctx = self.rec_ctx();
+            match RecWorker::start(ctx, self.gpu.family) {
+                Ok(w) => self.rec = Some(w),
+                Err(e) => {
+                    eprintln!("native exec: no recording worker: {e}");
+                    self.rec_failed = true;
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// The records' ring's regions written since the last submission (`ring_dev`), for its copy.
+    fn ring_regions(&mut self) -> Option<Vec<vk::BufferCopy>> {
+        self.ring_dev.as_ref()?;
+        let mut regions = std::mem::take(&mut self.ring_pending);
+        if self.ring_copied < self.ring_head {
+            let at = self.ring_base + self.ring_copied;
+            regions.push(vk::BufferCopy { src_offset: at, dst_offset: at, size: self.ring_head - self.ring_copied });
+            self.ring_copied = self.ring_head;
+        }
+        (!regions.is_empty()).then_some(regions)
     }
 
     /// A command buffer continuing the submission after a batch the worker records (`hand_batch`):
@@ -1737,7 +1957,7 @@ impl Exec {
             self.need_full();
             let cb = self.cb()?;
             let dst = self.wb.as_ref().map(|b| b.buffer).unwrap();
-            unsafe { self.gpu.device.cmd_copy_buffer(cb, self.mirror.buffer, dst, &regions) };
+            unsafe { self.rc.cmd_copy_buffer(cb, self.mirror.buffer, dst, &regions) };
             self.need_full();
             self.stats.wb_copies += regions.len() as u64;
             self.stats.wb_bytes += regions.iter().map(|r| r.size).sum::<u64>();
@@ -1785,11 +2005,11 @@ impl Exec {
         let bytes = rdna::kernels::MARK_TOTAL_WORDS as u64 * 4;
         let b = self.gpu.buffer_usage(bytes, false, vk::BufferUsageFlags::INDIRECT_BUFFER)?;
         let cb = self.cb()?;
-        unsafe { self.gpu.device.cmd_fill_buffer(cb, b.buffer, 0, vk::WHOLE_SIZE, 0) };
+        unsafe { self.rc.cmd_fill_buffer(cb, b.buffer, 0, vk::WHOLE_SIZE, 0) };
         self.need_full();
         // (The touched-page list's header is an indirect dispatch's arguments: [count, 1, 1, 0].)
         let cb = self.cb()?;
-        unsafe { self.gpu.device.cmd_fill_buffer(cb, b.buffer, (rdna::kernels::MARK_LIST_AT as u64 + 1) * 4, 8, 1) };
+        unsafe { self.rc.cmd_fill_buffer(cb, b.buffer, (rdna::kernels::MARK_LIST_AT as u64 + 1) * 4, 8, 1) };
         self.need_full();
         // The gather: its ring, layout, set and pipeline.
         let ring_bytes = (rdna::kernels::WB_GATHER_HEADER_DWORDS as u64 + records as u64 * rdna::kernels::WB_GATHER_RECORD_DWORDS as u64) * 4;
@@ -1832,10 +2052,10 @@ impl Exec {
         let bytes = rdna::kernels::MARK_TOTAL_WORDS as u64 * 4;
         let b = self.gpu.buffer_usage(bytes, false, vk::BufferUsageFlags::INDIRECT_BUFFER)?;
         let cb = self.cb()?;
-        unsafe { self.gpu.device.cmd_fill_buffer(cb, b.buffer, 0, vk::WHOLE_SIZE, 0) };
+        unsafe { self.rc.cmd_fill_buffer(cb, b.buffer, 0, vk::WHOLE_SIZE, 0) };
         self.need_full();
         let cb = self.cb()?;
-        unsafe { self.gpu.device.cmd_fill_buffer(cb, b.buffer, (rdna::kernels::MARK_LIST_AT as u64 + 1) * 4, 8, 1) };
+        unsafe { self.rc.cmd_fill_buffer(cb, b.buffer, (rdna::kernels::MARK_LIST_AT as u64 + 1) * 4, 8, 1) };
         self.need_full();
         let records = WB_RING_N.load(std::sync::atomic::Ordering::Relaxed).max(1024) as u64;
         let ring_bytes = (rdna::kernels::WB_GATHER_HEADER_DWORDS as u64 + records * rdna::kernels::WB_GATHER_RECORD_DWORDS as u64) * 4;
@@ -1916,7 +2136,7 @@ impl Exec {
         }
         let heap = self.gpu.heap_set;
         unsafe {
-            let d = &self.gpu.device;
+            let d = &self.rc;
             d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
             d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set, heap], &[]);
             self.cbind = None;
@@ -1927,9 +2147,9 @@ impl Exec {
         self.need_full();
         let cb = self.cb()?;
         unsafe {
-            self.gpu.device.cmd_fill_buffer(cb, marks, list, 4, 0);
+            self.rc.cmd_fill_buffer(cb, marks, list, 4, 0);
             // (The head after this gather, for its act.)
-            self.gpu.device.cmd_copy_buffer(cb, ring, heads, &[vk::BufferCopy { src_offset: 0, dst_offset: (k % WB_HEADS) * 4, size: 4 }]);
+            self.rc.cmd_copy_buffer(cb, ring, heads, &[vk::BufferCopy { src_offset: 0, dst_offset: (k % WB_HEADS) * 4, size: 4 }]);
         }
         self.need_full();
         if let Some(g) = self.wbg.as_mut() {
@@ -1955,7 +2175,7 @@ impl Exec {
         let slot = w.next % WBC_SLOTS;
         w.next += 1;
         let size = (4 + WBC_PAGES) * 4;
-        unsafe { self.gpu.device.cmd_copy_buffer(cb, marks, w.buf.buffer, &[vk::BufferCopy { src_offset: list, dst_offset: slot * size, size }]) };
+        unsafe { self.rc.cmd_copy_buffer(cb, marks, w.buf.buffer, &[vk::BufferCopy { src_offset: list, dst_offset: slot * size, size }]) };
         w.pending.push_back((slot, v, window));
         Ok(())
     }
@@ -1982,7 +2202,7 @@ impl Exec {
         let at = self.staging_alloc(4)?;
         self.need_full();
         let cb = self.cb()?;
-        unsafe { self.gpu.device.cmd_copy_buffer(cb, m, self.staging.buffer, &[vk::BufferCopy { src_offset: 4 * i as u64, dst_offset: at, size: 4 }]) };
+        unsafe { self.rc.cmd_copy_buffer(cb, m, self.staging.buffer, &[vk::BufferCopy { src_offset: 4 * i as u64, dst_offset: at, size: 4 }]) };
         self.need_full();
         self.wait_idle()?;
         let mut b = [0u8; 4];
@@ -2038,17 +2258,17 @@ impl Exec {
     /// passes, one barrier, then the dispatches in order.
     fn record_stretch(&mut self, cb: vk::CommandBuffer, st: IStretch) {
         if !st.copies.is_empty() {
-            unsafe { self.gpu.device.cmd_copy_buffer(cb, self.mirror.buffer, self.ring_gpu(), &st.copies) };
+            unsafe { self.rc.cmd_copy_buffer(cb, self.mirror.buffer, self.ring_gpu(), &st.copies) };
             self.gmark(cb, GK_COPY, 0);
         }
         self.record_guards(cb, &st.guards);
         self.gmark(cb, GK_GUARD, 0);
         let mb = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::INDIRECT_COMMAND_READ | vk::AccessFlags::SHADER_READ | vk::AccessFlags::UNIFORM_READ)];
-        unsafe { self.gpu.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::DRAW_INDIRECT | vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &mb, &[], &[]) };
+        unsafe { self.rc.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::DRAW_INDIRECT | vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &mb, &[], &[]) };
         self.cbind = None;
         for it in &st.items {
             unsafe {
-                let d = &self.gpu.device;
+                let d = &self.rc;
                 if self.cbind != Some((self.cb_serial, it.pipeline, it.set)) {
                     d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, it.pipeline);
                     d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, it.layout, 0, &[it.set, self.gpu.heap_set], &[]);
@@ -2057,8 +2277,8 @@ impl Exec {
                 d.cmd_push_constants(cb, it.layout, vk::ShaderStageFlags::ALL, 0, &it.push.to_le_bytes());
                 d.cmd_dispatch_indirect(cb, it.buf, it.off);
             }
-            if let (Some(mk), Some(ck)) = (it.marker, self.gpu.ckpt.as_ref()) {
-                unsafe { ck.cmd_set_checkpoint(cb, mk as usize as *const std::ffi::c_void) };
+            if let Some(mk) = it.marker {
+                unsafe { self.rc.cmd_set_checkpoint(cb, mk) };
             }
             if it.hash != 0 {
                 self.gmark(cb, GK_DISPATCH, it.hash);
@@ -2122,11 +2342,11 @@ impl Exec {
         // write their words), then a barrier before its dispatch.)
         if !r.copies.is_empty() {
             self.full_barrier(cb);
-            unsafe { self.gpu.device.cmd_copy_buffer(cb, self.mirror.buffer, self.ring_gpu(), &r.copies) };
+            unsafe { self.rc.cmd_copy_buffer(cb, self.mirror.buffer, self.ring_gpu(), &r.copies) };
             self.full_barrier(cb);
             self.stats.full_barriers += 2;
         }
-        let d = &self.gpu.device;
+        let d = &self.rc;
         unsafe {
             if self.cbind != Some((self.cb_serial, r.pipeline, r.set)) {
                 d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, r.pipeline);
@@ -2138,8 +2358,8 @@ impl Exec {
         }
         self.last_groups = r.groups;
         self.stats.runs += 1;
-        if let (Some(mk), Some(ck)) = (r.marker, self.gpu.ckpt.as_ref()) {
-            unsafe { ck.cmd_set_checkpoint(cb, mk as usize as *const std::ffi::c_void) };
+        if let Some(mk) = r.marker {
+            unsafe { self.rc.cmd_set_checkpoint(cb, mk) };
         }
         if r.hash != 0 {
             self.gmark(cb, GK_DISPATCH, r.hash);
@@ -2223,16 +2443,23 @@ impl Exec {
         if self.lane == 1 {
             self.reclaim_l1()?;
         }
-        let cb = match self.free.pop() {
-            Some(c) => c,
-            None => vkr(unsafe { self.gpu.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.pool).command_buffer_count(1)) }, "command buffer")?[0],
+        // (Deferred: no command buffer here, the commands into the recorder's list.)
+        let cb = if self.defer_ok() {
+            self.defer = true;
+            defer::deferred_cb()
+        } else {
+            let cb = match self.free.pop() {
+                Some(c) => c,
+                None => vkr(unsafe { self.gpu.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(self.pool).command_buffer_count(1)) }, "command buffer")?[0],
+            };
+            vkr(unsafe { self.gpu.device.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)) }, "begin")?;
+            cb
         };
-        vkr(unsafe { self.gpu.device.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)) }, "begin")?;
         // (The first command buffer: the zero page zeroed and the LOD statistics started, before
         // the full barrier below.)
         if !self.zero_ready {
             unsafe {
-                let d = &self.gpu.device;
+                let d = &self.rc;
                 d.cmd_fill_buffer(cb, self.zero.buffer, 0, ZERO_BYTES, 0);
                 d.cmd_fill_buffer(cb, self.zero.buffer, ZERO_BYTES, LOD_MIN_BYTES, 15);
                 d.cmd_fill_buffer(cb, self.zero.buffer, ZERO_BYTES + LOD_MIN_BYTES, LOD_STATS_BYTES - LOD_MIN_BYTES, 0);
@@ -2243,14 +2470,14 @@ impl Exec {
             let slot = self.tq_next;
             self.tq_next = (self.tq_next + 1) % TQ_PAIRS;
             unsafe {
-                self.gpu.device.cmd_reset_query_pool(cb, pool, 2 * slot, 2);
-                self.gpu.device.cmd_write_timestamp(cb, vk::PipelineStageFlags::TOP_OF_PIPE, pool, 2 * slot);
+                self.rc.cmd_reset_query_pool(cb, pool, 2 * slot, 2);
+                self.rc.cmd_write_timestamp(cb, vk::PipelineStageFlags::TOP_OF_PIPE, pool, 2 * slot);
             }
             self.cb_slot = Some(slot);
         }
         self.cb_serial += 1;
         if let Some(g) = self.gprof.as_mut().filter(|g| !g.reset) {
-            unsafe { self.gpu.device.cmd_reset_query_pool(cb, g.pool, 0, GPROF_QUERIES) };
+            unsafe { self.rc.cmd_reset_query_pool(cb, g.pool, 0, GPROF_QUERIES) };
             g.reset = true;
         }
         self.gmark(cb, GK_START, 0);
@@ -2278,7 +2505,7 @@ impl Exec {
                 self.gmark(cb, if draw { GK_DRAW } else { GK_DISPATCH }, hash);
             }
         }
-        let (Some(c), Some(cb)) = (&self.gpu.ckpt, self.cb) else { return };
+        let (Some(_), Some(cb)) = (&self.gpu.ckpt, self.cb) else { return };
         if self.marks.len() < RING {
             self.marks.resize(RING, (0, false));
         }
@@ -2298,7 +2525,7 @@ impl Exec {
             it.marker = Some(self.marked);
             return;
         }
-        unsafe { c.cmd_set_checkpoint(cb, self.marked as usize as *const std::ffi::c_void) };
+        unsafe { self.rc.cmd_set_checkpoint(cb, self.marked) };
     }
 
     /// The last checkpoints the queue's work passed, by stage: the dispatch
@@ -2379,40 +2606,60 @@ impl Exec {
         self.dirty = false;
         let slot = self.cb_slot.take();
         if let (Some(s), Some((pool, _))) = (slot, self.tq) {
-            unsafe { self.gpu.device.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, pool, 2 * s + 1) };
+            unsafe { self.rc.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, pool, 2 * s + 1) };
         }
-        vkr(unsafe { self.gpu.device.end_command_buffer(cb) }, "end")?;
-        // (The submission's parts in order: the executor's command buffers and the worker's batches,
-        // each waited for if it is still being recorded.)
-        self.segs.push(Seg::Cb(cb));
-        let (mut all, mut own, mut wcbs) = (Vec::new(), Vec::new(), Vec::new());
-        for sg in std::mem::take(&mut self.segs) {
-            match sg {
-                Seg::Cb(c) => {
-                    all.push(c);
-                    own.push(c);
-                }
-                Seg::Job(id) => {
-                    let c = self.rec.as_mut().ok_or("no recording worker")?.wait(id)?;
-                    all.push(c);
-                    wcbs.push(c);
-                }
-            }
-        }
+        // (The submission's parts in order: the executor's command buffers and the worker's batches.
+        // With the submission thread, a batch is waited for there (`SubCb::Job`) and the executor
+        // goes on; without it, here.)
+        let hand = submit_thread_on();
+        let (mut all, mut own, mut wjobs) = (Vec::new(), Vec::new(), Vec::new());
         // (`ring_dev`: the records written since the last submission copied to video memory
         // first, the commands' copies into their records' slots and their shaders' reads after
         // it. Every record is written before its submission: a run's table is filled as its
         // dispatches join, and `end_pass` above closed the run.)
-        if self.ring_dev.is_some() {
-            let mut regions = std::mem::take(&mut self.ring_pending);
-            if self.ring_copied < self.ring_head {
-                let at = self.ring_base + self.ring_copied;
-                regions.push(vk::BufferCopy { src_offset: at, dst_offset: at, size: self.ring_head - self.ring_copied });
-                self.ring_copied = self.ring_head;
+        if std::mem::take(&mut self.defer) {
+            // (Deferred: the list's rest and the ring's copy to the worker, which ends the
+            // submission's command buffer as a job after its ring copy's.)
+            let dst = self.ring_dev.as_ref().map_or(vk::Buffer::null(), |b| b.buffer);
+            let pre = self.ring_regions().map(|regions| RingCopy { src: self.ring.buffer, dst, regions });
+            if let Some(p) = &pre {
+                self.stats.ring_copied_bytes += p.regions.iter().map(|r| r.size).sum::<u64>();
             }
-            if !regions.is_empty() {
+            let list = self.rc.take();
+            if self.rec_failed {
+                return Err("the recording worker is gone".to_string());
+            }
+            let w = self.rec.as_mut().ok_or("no recording worker")?;
+            let id = w.end(list, pre)?;
+            if hand {
+                all.push(SubCb::Job(id));
+            } else {
+                all.extend(w.wait(id)?.into_iter().map(SubCb::Cb));
+            }
+            wjobs.push(id);
+        } else {
+            vkr(unsafe { self.gpu.device.end_command_buffer(cb) }, "end")?;
+            self.segs.push(Seg::Cb(cb));
+            for sg in std::mem::take(&mut self.segs) {
+                match sg {
+                    Seg::Cb(c) => {
+                        all.push(SubCb::Cb(c));
+                        own.push(c);
+                    }
+                    Seg::Job(id) => {
+                        if hand {
+                            all.push(SubCb::Job(id));
+                        } else {
+                            let v = self.rec.as_mut().ok_or("no recording worker")?.wait(id)?;
+                            all.extend(v.into_iter().map(SubCb::Cb));
+                        }
+                        wjobs.push(id);
+                    }
+                }
+            }
+            if let Some(regions) = self.ring_regions() {
                 let c = self.ring_copy_cb(&regions)?;
-                all.insert(0, c);
+                all.insert(0, SubCb::Cb(c));
                 own.push(c);
             }
         }
@@ -2467,9 +2714,16 @@ impl Exec {
             (self.gpu.queue, self.timeline, self.value)
         };
         if submit_thread_on() {
+            // (The worker's results to the submission thread before its first batch there.)
+            if hand && !wjobs.is_empty() {
+                if let Some(rx) = self.rec.as_mut().and_then(|w| w.rx.take()) {
+                    self.sub_send(QOp::Results(rx))?;
+                }
+            }
             let waits: Vec<(vk::Semaphore, u64)> = wait_sems.iter().copied().zip(wait_vals.iter().copied()).collect();
             self.sub_send(QOp::Submit { queue, cbs: all, waits, sem, value: val })?;
         } else {
+            let all: Vec<vk::CommandBuffer> = all.into_iter().filter_map(|c| if let SubCb::Cb(c) = c { Some(c) } else { None }).collect();
             let vals = [val];
             let sems = [sem];
             let stages = vec![vk::PipelineStageFlags::ALL_COMMANDS; wait_sems.len()];
@@ -2491,7 +2745,7 @@ impl Exec {
             self.stats.flush_ns += t0.elapsed().as_nanos() as u64;
             return Ok(());
         }
-        self.in_flight.push_back(InFlight { value: self.value, cbs: own, wcbs, slot });
+        self.in_flight.push_back(InFlight { value: self.value, cbs: own, wjobs, slot });
         // (With the lanes' join the retirements wait for it instead, `submit_guest_join`.)
         if self.join.is_none() {
             for (img, views) in self.retire_pending.drain(..) {
@@ -2525,7 +2779,7 @@ impl Exec {
         if !g.reset || g.marks.len() >= GPROF_QUERIES as usize {
             return;
         }
-        unsafe { self.gpu.device.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, g.pool, g.marks.len() as u32) };
+        unsafe { self.rc.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, g.pool, g.marks.len() as u32) };
         let groups = if kind == GK_DISPATCH { std::mem::take(&mut self.last_groups) } else { 0 };
         g.marks.push((kind, hash, groups, self.gq));
     }
@@ -2593,6 +2847,7 @@ impl Exec {
         let s = self.sub.as_mut().unwrap();
         let r = s.send(op);
         self.stats.submit_thread_ns = s.ns.load(std::sync::atomic::Ordering::Relaxed);
+        self.stats.submit_job_wait_ns = s.jw.load(std::sync::atomic::Ordering::Relaxed);
         r
     }
 
@@ -2739,7 +2994,7 @@ impl Exec {
                 self.stats.import_bytes += n;
                 k += 1;
             }
-            unsafe { self.gpu.device.cmd_copy_buffer(cb, src, self.mirror.buffer, &regions) };
+            unsafe { self.rc.cmd_copy_buffer(cb, src, self.mirror.buffer, &regions) };
         }
         self.gmark(cb, GK_UPLOAD, 0);
         self.need_light();
@@ -2752,7 +3007,7 @@ impl Exec {
             return Ok(());
         }
         let cb = self.cb()?;
-        unsafe { self.gpu.device.cmd_copy_buffer(cb, self.staging.buffer, self.mirror.buffer, regions) };
+        unsafe { self.rc.cmd_copy_buffer(cb, self.staging.buffer, self.mirror.buffer, regions) };
         self.gmark(cb, GK_UPLOAD, 0);
         regions.clear();
         // (The uploads are to disjoint pages: one barrier after them all, a light one: what
@@ -2775,7 +3030,7 @@ impl Exec {
         if regions.is_empty() {
             return false;
         }
-        unsafe { self.gpu.device.cmd_copy_buffer(cb, self.mirror.buffer, self.ring_gpu(), &regions) };
+        unsafe { self.rc.cmd_copy_buffer(cb, self.mirror.buffer, self.ring_gpu(), &regions) };
         self.stats.ring_loads += regions.iter().map(|r| r.size / 4).sum::<u64>();
         true
     }
@@ -2785,21 +3040,17 @@ impl Exec {
     /// mirror holds zero there); false without the extension or the word.
     fn begin_when(&mut self, cb: vk::CommandBuffer) -> Result<bool, String> {
         let Some(a) = self.when else { return Ok(false) };
-        let Some(c) = self.gpu.cond.as_ref() else { return Ok(false) };
-        if a & 3 != 0 || !self.mirror.contains(a, 4) {
+        if self.gpu.cond.is_none() || a & 3 != 0 || !self.mirror.contains(a, 4) {
             return Ok(false);
         }
-        let info = vk::ConditionalRenderingBeginInfoEXT::default().buffer(self.mirror.buffer).offset(a - self.mirror.base);
-        unsafe { (c.fp().cmd_begin_conditional_rendering_ext)(cb, &info) };
+        unsafe { self.rc.cmd_begin_cond(cb, self.mirror.buffer, a - self.mirror.base) };
         self.stats.conditional += 1;
         Ok(true)
     }
 
     fn end_when(&self, cb: vk::CommandBuffer, begun: bool) {
         if begun {
-            if let Some(c) = self.gpu.cond.as_ref() {
-                unsafe { (c.fp().cmd_end_conditional_rendering_ext)(cb) };
-            }
+            unsafe { self.rc.cmd_end_cond(cb) };
         }
     }
 
@@ -2844,7 +3095,7 @@ impl Exec {
             self.full_barrier(cb);
         }
         let begun = self.begin_when(cb)?;
-        let d = &self.gpu.device;
+        let d = &self.rc;
         let off = (at / 4) as u32;
         unsafe {
             // (Bound once for consecutive dispatches of a program, `cbind`.)
@@ -2888,7 +3139,7 @@ impl Exec {
         let cb = self.cb()?;
         let (zero, rb) = (self.zero.buffer, self.lod_rb.buffer);
         unsafe {
-            let d = &self.gpu.device;
+            let d = &self.rc;
             d.cmd_copy_buffer(cb, zero, rb, &[vk::BufferCopy { src_offset: ZERO_BYTES, dst_offset: (slot % LOD_SLOTS) * LOD_STATS_BYTES, size: LOD_STATS_BYTES }]);
             if reset {
                 // (The fills after the copy has read the counters.)
@@ -2941,7 +3192,7 @@ impl Exec {
         self.mirror.claim(&self.gpu, guest, n)?;
         let cb = self.cb()?;
         let bytes: Vec<u8> = dwords.iter().flat_map(|d| d.to_le_bytes()).collect();
-        unsafe { self.gpu.device.cmd_update_buffer(cb, self.mirror.buffer, guest - self.mirror.base, &bytes) };
+        unsafe { self.rc.cmd_update_buffer(cb, self.mirror.buffer, guest - self.mirror.base, &bytes) };
         self.need_full();
         self.stats.writes += 1;
         Ok(())
@@ -2957,7 +3208,7 @@ impl Exec {
         }
         self.mirror.claim(&self.gpu, guest, bytes)?;
         let cb = self.cb()?;
-        unsafe { self.gpu.device.cmd_fill_buffer(cb, self.mirror.buffer, guest - self.mirror.base, bytes, value) };
+        unsafe { self.rc.cmd_fill_buffer(cb, self.mirror.buffer, guest - self.mirror.base, bytes, value) };
         self.need_full();
         self.stats.fills += 1;
         Ok(())
@@ -2979,12 +3230,12 @@ impl Exec {
         if overlap {
             let at = self.staging_alloc(bytes)?;
             let cb = self.cb()?;
-            unsafe { self.gpu.device.cmd_copy_buffer(cb, self.mirror.buffer, self.staging.buffer, &[vk::BufferCopy { src_offset: s, dst_offset: at, size: bytes }]) };
+            unsafe { self.rc.cmd_copy_buffer(cb, self.mirror.buffer, self.staging.buffer, &[vk::BufferCopy { src_offset: s, dst_offset: at, size: bytes }]) };
             self.full_barrier(cb);
-            unsafe { self.gpu.device.cmd_copy_buffer(cb, self.staging.buffer, self.mirror.buffer, &[vk::BufferCopy { src_offset: at, dst_offset: t, size: bytes }]) };
+            unsafe { self.rc.cmd_copy_buffer(cb, self.staging.buffer, self.mirror.buffer, &[vk::BufferCopy { src_offset: at, dst_offset: t, size: bytes }]) };
         } else {
             let cb = self.cb()?;
-            unsafe { self.gpu.device.cmd_copy_buffer(cb, self.mirror.buffer, self.mirror.buffer, &[vk::BufferCopy { src_offset: s, dst_offset: t, size: bytes }]) };
+            unsafe { self.rc.cmd_copy_buffer(cb, self.mirror.buffer, self.mirror.buffer, &[vk::BufferCopy { src_offset: s, dst_offset: t, size: bytes }]) };
         }
         self.need_full();
         self.stats.copies += 1;
@@ -3003,7 +3254,7 @@ impl Exec {
             // (After all the work recorded before it.)
             self.need_full();
             let cb = self.cb()?;
-            unsafe { self.gpu.device.cmd_copy_buffer(cb, self.mirror.buffer, self.staging.buffer, &[vk::BufferCopy { src_offset: g - self.mirror.base, dst_offset: at, size: chunk.len() as u64 }]) };
+            unsafe { self.rc.cmd_copy_buffer(cb, self.mirror.buffer, self.staging.buffer, &[vk::BufferCopy { src_offset: g - self.mirror.base, dst_offset: at, size: chunk.len() as u64 }]) };
             self.need_full();
             self.wait_idle()?;
             unsafe { std::ptr::copy_nonoverlapping(self.staging.ptr.add(at as usize), chunk.as_mut_ptr(), chunk.len()) };
@@ -3029,7 +3280,7 @@ impl Exec {
                 return Err(e);
             }
         };
-        unsafe { self.gpu.device.cmd_copy_buffer(cb, self.mirror.buffer, self.probes.buffer, &[vk::BufferCopy { src_offset: guest - self.mirror.base, dst_offset: slot as u64 * PROBE_BYTES, size: len }]) };
+        unsafe { self.rc.cmd_copy_buffer(cb, self.mirror.buffer, self.probes.buffer, &[vk::BufferCopy { src_offset: guest - self.mirror.base, dst_offset: slot as u64 * PROBE_BYTES, size: len }]) };
         self.need_full();
         // (The next submission signals the value after this one's, or the one after that when
         // a bind comes first. With the lanes' join, the next join's value, `done`.)

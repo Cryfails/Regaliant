@@ -1,0 +1,431 @@
+//! The executor's commands recorded on the recording worker (`Exec::defer`; not with the lanes, a
+//! GPU profile, the worker or the submission thread off): in this mode the executor's thread records no Vulkan command itself. Its commands go into
+//! a list (`DList`) in the order made, through `Recorder` (the device's own calls, on a command
+//! buffer handle that stands for the list, `deferred_cb`), and the recording worker replays each
+//! list and records each batch of draws, in order, into one command buffer a submission, which the
+//! submission thread submits. The driver's recording was ~20% of the executor's thread at the
+//! level load, half of it ending and beginning a command buffer around each batch the worker took
+//! (profile run -034057, NATIVE-FINDINGS.md 2026-12-03).
+
+// (The recorder's calls are the device's own, unsafe as theirs.)
+#![allow(unsafe_op_in_unsafe_fn)]
+
+use ash::vk;
+use ash::vk::Handle;
+use std::cell::RefCell;
+
+/// The handle standing for the deferred list (no real command buffer's).
+const DEFER_RAW: u64 = 0xD5EF_E44E_D0C0_0001;
+
+/// The command buffer handle the executor records into in deferred mode.
+pub(crate) fn deferred_cb() -> vk::CommandBuffer {
+    vk::CommandBuffer::from_raw(DEFER_RAW)
+}
+
+pub(crate) fn is_deferred(cb: vk::CommandBuffer) -> bool {
+    cb.as_raw() == DEFER_RAW
+}
+
+/// The commands the executor records outside its batches of draws: on the device (recorded at
+/// once) or on the `Recorder` (into its list when the command buffer is `deferred_cb`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) trait Cmds {
+    unsafe fn cmd_copy_buffer(&self, cb: vk::CommandBuffer, src: vk::Buffer, dst: vk::Buffer, regions: &[vk::BufferCopy]);
+    unsafe fn cmd_pipeline_barrier(&self, cb: vk::CommandBuffer, src: vk::PipelineStageFlags, dst: vk::PipelineStageFlags, dep: vk::DependencyFlags, mb: &[vk::MemoryBarrier<'_>], bb: &[vk::BufferMemoryBarrier<'_>], ib: &[vk::ImageMemoryBarrier<'_>]);
+    unsafe fn cmd_fill_buffer(&self, cb: vk::CommandBuffer, buf: vk::Buffer, off: u64, size: u64, data: u32);
+    unsafe fn cmd_update_buffer(&self, cb: vk::CommandBuffer, buf: vk::Buffer, off: u64, data: &[u8]);
+    unsafe fn cmd_push_constants(&self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, stages: vk::ShaderStageFlags, off: u32, data: &[u8]);
+    unsafe fn cmd_bind_pipeline(&self, cb: vk::CommandBuffer, bp: vk::PipelineBindPoint, p: vk::Pipeline);
+    unsafe fn cmd_bind_descriptor_sets(&self, cb: vk::CommandBuffer, bp: vk::PipelineBindPoint, layout: vk::PipelineLayout, first: u32, sets: &[vk::DescriptorSet], dynamic: &[u32]);
+    unsafe fn cmd_dispatch(&self, cb: vk::CommandBuffer, x: u32, y: u32, z: u32);
+    unsafe fn cmd_dispatch_indirect(&self, cb: vk::CommandBuffer, buf: vk::Buffer, off: u64);
+    unsafe fn cmd_copy_buffer_to_image(&self, cb: vk::CommandBuffer, buf: vk::Buffer, img: vk::Image, layout: vk::ImageLayout, regions: &[vk::BufferImageCopy]);
+    unsafe fn cmd_copy_image_to_buffer(&self, cb: vk::CommandBuffer, img: vk::Image, layout: vk::ImageLayout, buf: vk::Buffer, regions: &[vk::BufferImageCopy]);
+    unsafe fn cmd_copy_image(&self, cb: vk::CommandBuffer, src: vk::Image, sl: vk::ImageLayout, dst: vk::Image, dl: vk::ImageLayout, regions: &[vk::ImageCopy]);
+    unsafe fn cmd_clear_color_image(&self, cb: vk::CommandBuffer, img: vk::Image, layout: vk::ImageLayout, color: &vk::ClearColorValue, ranges: &[vk::ImageSubresourceRange]);
+    unsafe fn cmd_clear_depth_stencil_image(&self, cb: vk::CommandBuffer, img: vk::Image, layout: vk::ImageLayout, value: &vk::ClearDepthStencilValue, ranges: &[vk::ImageSubresourceRange]);
+    unsafe fn cmd_write_timestamp(&self, cb: vk::CommandBuffer, stage: vk::PipelineStageFlags, pool: vk::QueryPool, query: u32);
+    unsafe fn cmd_reset_query_pool(&self, cb: vk::CommandBuffer, pool: vk::QueryPool, first: u32, count: u32);
+}
+
+impl Cmds for ash::Device {
+    unsafe fn cmd_copy_buffer(&self, cb: vk::CommandBuffer, src: vk::Buffer, dst: vk::Buffer, regions: &[vk::BufferCopy]) {
+        ash::Device::cmd_copy_buffer(self, cb, src, dst, regions)
+    }
+    unsafe fn cmd_pipeline_barrier(&self, cb: vk::CommandBuffer, src: vk::PipelineStageFlags, dst: vk::PipelineStageFlags, dep: vk::DependencyFlags, mb: &[vk::MemoryBarrier<'_>], bb: &[vk::BufferMemoryBarrier<'_>], ib: &[vk::ImageMemoryBarrier<'_>]) {
+        ash::Device::cmd_pipeline_barrier(self, cb, src, dst, dep, mb, bb, ib)
+    }
+    unsafe fn cmd_fill_buffer(&self, cb: vk::CommandBuffer, buf: vk::Buffer, off: u64, size: u64, data: u32) {
+        ash::Device::cmd_fill_buffer(self, cb, buf, off, size, data)
+    }
+    unsafe fn cmd_update_buffer(&self, cb: vk::CommandBuffer, buf: vk::Buffer, off: u64, data: &[u8]) {
+        ash::Device::cmd_update_buffer(self, cb, buf, off, data)
+    }
+    unsafe fn cmd_push_constants(&self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, stages: vk::ShaderStageFlags, off: u32, data: &[u8]) {
+        ash::Device::cmd_push_constants(self, cb, layout, stages, off, data)
+    }
+    unsafe fn cmd_bind_pipeline(&self, cb: vk::CommandBuffer, bp: vk::PipelineBindPoint, p: vk::Pipeline) {
+        ash::Device::cmd_bind_pipeline(self, cb, bp, p)
+    }
+    unsafe fn cmd_bind_descriptor_sets(&self, cb: vk::CommandBuffer, bp: vk::PipelineBindPoint, layout: vk::PipelineLayout, first: u32, sets: &[vk::DescriptorSet], dynamic: &[u32]) {
+        ash::Device::cmd_bind_descriptor_sets(self, cb, bp, layout, first, sets, dynamic)
+    }
+    unsafe fn cmd_dispatch(&self, cb: vk::CommandBuffer, x: u32, y: u32, z: u32) {
+        ash::Device::cmd_dispatch(self, cb, x, y, z)
+    }
+    unsafe fn cmd_dispatch_indirect(&self, cb: vk::CommandBuffer, buf: vk::Buffer, off: u64) {
+        ash::Device::cmd_dispatch_indirect(self, cb, buf, off)
+    }
+    unsafe fn cmd_copy_buffer_to_image(&self, cb: vk::CommandBuffer, buf: vk::Buffer, img: vk::Image, layout: vk::ImageLayout, regions: &[vk::BufferImageCopy]) {
+        ash::Device::cmd_copy_buffer_to_image(self, cb, buf, img, layout, regions)
+    }
+    unsafe fn cmd_copy_image_to_buffer(&self, cb: vk::CommandBuffer, img: vk::Image, layout: vk::ImageLayout, buf: vk::Buffer, regions: &[vk::BufferImageCopy]) {
+        ash::Device::cmd_copy_image_to_buffer(self, cb, img, layout, buf, regions)
+    }
+    unsafe fn cmd_copy_image(&self, cb: vk::CommandBuffer, src: vk::Image, sl: vk::ImageLayout, dst: vk::Image, dl: vk::ImageLayout, regions: &[vk::ImageCopy]) {
+        ash::Device::cmd_copy_image(self, cb, src, sl, dst, dl, regions)
+    }
+    unsafe fn cmd_clear_color_image(&self, cb: vk::CommandBuffer, img: vk::Image, layout: vk::ImageLayout, color: &vk::ClearColorValue, ranges: &[vk::ImageSubresourceRange]) {
+        ash::Device::cmd_clear_color_image(self, cb, img, layout, color, ranges)
+    }
+    unsafe fn cmd_clear_depth_stencil_image(&self, cb: vk::CommandBuffer, img: vk::Image, layout: vk::ImageLayout, value: &vk::ClearDepthStencilValue, ranges: &[vk::ImageSubresourceRange]) {
+        ash::Device::cmd_clear_depth_stencil_image(self, cb, img, layout, value, ranges)
+    }
+    unsafe fn cmd_write_timestamp(&self, cb: vk::CommandBuffer, stage: vk::PipelineStageFlags, pool: vk::QueryPool, query: u32) {
+        ash::Device::cmd_write_timestamp(self, cb, stage, pool, query)
+    }
+    unsafe fn cmd_reset_query_pool(&self, cb: vk::CommandBuffer, pool: vk::QueryPool, first: u32, count: u32) {
+        ash::Device::cmd_reset_query_pool(self, cb, pool, first, count)
+    }
+}
+
+/// A buffer memory barrier as data (`vk::BufferMemoryBarrier` without its chain).
+#[derive(Clone, Copy)]
+struct BufBar {
+    src: vk::AccessFlags,
+    dst: vk::AccessFlags,
+    qsrc: u32,
+    qdst: u32,
+    buf: vk::Buffer,
+    off: u64,
+    size: u64,
+}
+
+/// An image memory barrier as data (`vk::ImageMemoryBarrier` without its chain).
+#[derive(Clone, Copy)]
+struct ImgBar {
+    src: vk::AccessFlags,
+    dst: vk::AccessFlags,
+    old: vk::ImageLayout,
+    new: vk::ImageLayout,
+    qsrc: u32,
+    qdst: u32,
+    img: vk::Image,
+    range: vk::ImageSubresourceRange,
+}
+
+/// A command of the list; its slices in the list's arrays by (start, count).
+#[derive(Clone, Copy)]
+enum DCmd {
+    CopyBuffer { src: vk::Buffer, dst: vk::Buffer, at: u32, n: u32 },
+    Barrier { src: vk::PipelineStageFlags, dst: vk::PipelineStageFlags, dep: vk::DependencyFlags, mb: (u32, u32), bb: (u32, u32), ib: (u32, u32) },
+    Fill { buf: vk::Buffer, off: u64, size: u64, data: u32 },
+    Update { buf: vk::Buffer, off: u64, at: u32, n: u32 },
+    Push { layout: vk::PipelineLayout, stages: vk::ShaderStageFlags, off: u32, at: u32, n: u32 },
+    BindPipeline { bp: vk::PipelineBindPoint, p: vk::Pipeline },
+    BindSets { bp: vk::PipelineBindPoint, layout: vk::PipelineLayout, first: u32, sets: (u32, u32), dynamic: (u32, u32) },
+    Dispatch([u32; 3]),
+    DispatchIndirect { buf: vk::Buffer, off: u64 },
+    BufToImg { buf: vk::Buffer, img: vk::Image, layout: vk::ImageLayout, at: u32, n: u32 },
+    ImgToBuf { img: vk::Image, layout: vk::ImageLayout, buf: vk::Buffer, at: u32, n: u32 },
+    CopyImage { src: vk::Image, sl: vk::ImageLayout, dst: vk::Image, dl: vk::ImageLayout, at: u32, n: u32 },
+    ClearColor { img: vk::Image, layout: vk::ImageLayout, color: vk::ClearColorValue, at: u32, n: u32 },
+    ClearDepth { img: vk::Image, layout: vk::ImageLayout, value: vk::ClearDepthStencilValue, at: u32, n: u32 },
+    Timestamp { stage: vk::PipelineStageFlags, pool: vk::QueryPool, query: u32 },
+    ResetQueries { pool: vk::QueryPool, first: u32, count: u32 },
+    Checkpoint(u64),
+    BeginCond { buf: vk::Buffer, off: u64 },
+    EndCond,
+}
+
+/// The executor's commands in order, with the data their slices hold.
+#[derive(Default)]
+pub(crate) struct DList {
+    cmds: Vec<DCmd>,
+    copies: Vec<vk::BufferCopy>,
+    mbs: Vec<(vk::AccessFlags, vk::AccessFlags)>,
+    bbs: Vec<BufBar>,
+    ibs: Vec<ImgBar>,
+    bytes: Vec<u8>,
+    sets: Vec<vk::DescriptorSet>,
+    words: Vec<u32>,
+    bimgs: Vec<vk::BufferImageCopy>,
+    icopies: Vec<vk::ImageCopy>,
+    ranges: Vec<vk::ImageSubresourceRange>,
+}
+
+fn span<T: Clone>(v: &mut Vec<T>, s: &[T]) -> (u32, u32) {
+    let at = v.len() as u32;
+    v.extend_from_slice(s);
+    (at, s.len() as u32)
+}
+
+fn span_iter<T>(v: &mut Vec<T>, it: impl Iterator<Item = T>) -> (u32, u32) {
+    let at = v.len();
+    v.extend(it);
+    (at as u32, (v.len() - at) as u32)
+}
+
+fn sl<T>(v: &[T], (at, n): (u32, u32)) -> &[T] {
+    &v[at as usize..(at + n) as usize]
+}
+
+impl DList {
+    pub(crate) fn len(&self) -> usize {
+        self.cmds.len()
+    }
+
+    /// Records the list into `cb` on `d` (conditional rendering and checkpoints where given).
+    ///
+    /// # Safety
+    /// `cb` is being recorded, and every handle in the list is alive.
+    pub(crate) unsafe fn replay(&self, d: &ash::Device, cond: Option<&ash::ext::conditional_rendering::Device>, ckpt: Option<&ash::nv::device_diagnostic_checkpoints::Device>, cb: vk::CommandBuffer) {
+        for c in &self.cmds {
+            match *c {
+                DCmd::CopyBuffer { src, dst, at, n } => d.cmd_copy_buffer(cb, src, dst, sl(&self.copies, (at, n))),
+                // (A barrier of one memory barrier or none, nearly all of them, without the heap.)
+                DCmd::Barrier { src, dst, dep, mb, bb: (_, 0), ib: (_, 0) } if mb.1 <= 1 => {
+                    let one = sl(&self.mbs, mb).first().map(|&(s, t)| vk::MemoryBarrier::default().src_access_mask(s).dst_access_mask(t));
+                    d.cmd_pipeline_barrier(cb, src, dst, dep, one.as_slice(), &[], &[]);
+                }
+                DCmd::Barrier { src, dst, dep, mb, bb, ib } => {
+                    let mbs: Vec<vk::MemoryBarrier> = sl(&self.mbs, mb).iter().map(|&(s, t)| vk::MemoryBarrier::default().src_access_mask(s).dst_access_mask(t)).collect();
+                    let bbs: Vec<vk::BufferMemoryBarrier> = sl(&self.bbs, bb).iter().map(|b| vk::BufferMemoryBarrier::default().src_access_mask(b.src).dst_access_mask(b.dst).src_queue_family_index(b.qsrc).dst_queue_family_index(b.qdst).buffer(b.buf).offset(b.off).size(b.size)).collect();
+                    let ibs: Vec<vk::ImageMemoryBarrier> = sl(&self.ibs, ib).iter().map(|b| vk::ImageMemoryBarrier::default().src_access_mask(b.src).dst_access_mask(b.dst).old_layout(b.old).new_layout(b.new).src_queue_family_index(b.qsrc).dst_queue_family_index(b.qdst).image(b.img).subresource_range(b.range)).collect();
+                    d.cmd_pipeline_barrier(cb, src, dst, dep, &mbs, &bbs, &ibs);
+                }
+                DCmd::Fill { buf, off, size, data } => d.cmd_fill_buffer(cb, buf, off, size, data),
+                DCmd::Update { buf, off, at, n } => d.cmd_update_buffer(cb, buf, off, sl(&self.bytes, (at, n))),
+                DCmd::Push { layout, stages, off, at, n } => d.cmd_push_constants(cb, layout, stages, off, sl(&self.bytes, (at, n))),
+                DCmd::BindPipeline { bp, p } => d.cmd_bind_pipeline(cb, bp, p),
+                DCmd::BindSets { bp, layout, first, sets, dynamic } => d.cmd_bind_descriptor_sets(cb, bp, layout, first, sl(&self.sets, sets), sl(&self.words, dynamic)),
+                DCmd::Dispatch([x, y, z]) => d.cmd_dispatch(cb, x, y, z),
+                DCmd::DispatchIndirect { buf, off } => d.cmd_dispatch_indirect(cb, buf, off),
+                DCmd::BufToImg { buf, img, layout, at, n } => d.cmd_copy_buffer_to_image(cb, buf, img, layout, sl(&self.bimgs, (at, n))),
+                DCmd::ImgToBuf { img, layout, buf, at, n } => d.cmd_copy_image_to_buffer(cb, img, layout, buf, sl(&self.bimgs, (at, n))),
+                DCmd::CopyImage { src, sl: sly, dst, dl, at, n } => d.cmd_copy_image(cb, src, sly, dst, dl, sl(&self.icopies, (at, n))),
+                DCmd::ClearColor { img, layout, color, at, n } => d.cmd_clear_color_image(cb, img, layout, &color, sl(&self.ranges, (at, n))),
+                DCmd::ClearDepth { img, layout, value, at, n } => d.cmd_clear_depth_stencil_image(cb, img, layout, &value, sl(&self.ranges, (at, n))),
+                DCmd::Timestamp { stage, pool, query } => d.cmd_write_timestamp(cb, stage, pool, query),
+                DCmd::ResetQueries { pool, first, count } => d.cmd_reset_query_pool(cb, pool, first, count),
+                DCmd::Checkpoint(m) => {
+                    if let Some(c) = ckpt {
+                        c.cmd_set_checkpoint(cb, m as usize as *const std::ffi::c_void);
+                    }
+                }
+                DCmd::BeginCond { buf, off } => {
+                    if let Some(c) = cond {
+                        let info = vk::ConditionalRenderingBeginInfoEXT::default().buffer(buf).offset(off);
+                        (c.fp().cmd_begin_conditional_rendering_ext)(cb, &info);
+                    }
+                }
+                DCmd::EndCond => {
+                    if let Some(c) = cond {
+                        (c.fp().cmd_end_conditional_rendering_ext)(cb);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The executor's recorder: the device's calls, recorded at once on a real command buffer and
+/// into the list on `deferred_cb`.
+pub(crate) struct Recorder {
+    device: ash::Device,
+    cond: Option<ash::ext::conditional_rendering::Device>,
+    ckpt: Option<ash::nv::device_diagnostic_checkpoints::Device>,
+    list: RefCell<DList>,
+}
+
+impl Recorder {
+    pub(crate) fn new(device: ash::Device, cond: Option<ash::ext::conditional_rendering::Device>, ckpt: Option<ash::nv::device_diagnostic_checkpoints::Device>) -> Recorder {
+        Recorder { device, cond, ckpt, list: RefCell::new(DList::default()) }
+    }
+
+    /// The list recorded so far (an empty one in its place).
+    pub(crate) fn take(&self) -> DList {
+        std::mem::take(&mut *self.list.borrow_mut())
+    }
+
+    fn push(&self, f: impl FnOnce(&mut DList) -> DCmd) {
+        let mut l = self.list.borrow_mut();
+        let c = f(&mut l);
+        l.cmds.push(c);
+    }
+
+    /// A checkpoint's marker (`Exec::checkpoint`), where the device has checkpoints.
+    pub(crate) unsafe fn cmd_set_checkpoint(&self, cb: vk::CommandBuffer, marker: u64) {
+        if is_deferred(cb) {
+            if self.ckpt.is_some() {
+                self.push(|_| DCmd::Checkpoint(marker));
+            }
+        } else if let Some(c) = &self.ckpt {
+            c.cmd_set_checkpoint(cb, marker as usize as *const std::ffi::c_void);
+        }
+    }
+
+    /// Conditional rendering on the word at `buf`+`off` (the CP's COND_EXEC), where the device has it.
+    pub(crate) unsafe fn cmd_begin_cond(&self, cb: vk::CommandBuffer, buf: vk::Buffer, off: u64) {
+        if is_deferred(cb) {
+            if self.cond.is_some() {
+                self.push(|_| DCmd::BeginCond { buf, off });
+            }
+        } else if let Some(c) = &self.cond {
+            let info = vk::ConditionalRenderingBeginInfoEXT::default().buffer(buf).offset(off);
+            (c.fp().cmd_begin_conditional_rendering_ext)(cb, &info);
+        }
+    }
+
+    pub(crate) unsafe fn cmd_end_cond(&self, cb: vk::CommandBuffer) {
+        if is_deferred(cb) {
+            if self.cond.is_some() {
+                self.push(|_| DCmd::EndCond);
+            }
+        } else if let Some(c) = &self.cond {
+            (c.fp().cmd_end_conditional_rendering_ext)(cb);
+        }
+    }
+}
+
+impl Cmds for Recorder {
+    unsafe fn cmd_copy_buffer(&self, cb: vk::CommandBuffer, src: vk::Buffer, dst: vk::Buffer, regions: &[vk::BufferCopy]) {
+        if !is_deferred(cb) {
+            return self.device.cmd_copy_buffer(cb, src, dst, regions);
+        }
+        self.push(|l| {
+            let (at, n) = span(&mut l.copies, regions);
+            DCmd::CopyBuffer { src, dst, at, n }
+        });
+    }
+    unsafe fn cmd_pipeline_barrier(&self, cb: vk::CommandBuffer, src: vk::PipelineStageFlags, dst: vk::PipelineStageFlags, dep: vk::DependencyFlags, mb: &[vk::MemoryBarrier<'_>], bb: &[vk::BufferMemoryBarrier<'_>], ib: &[vk::ImageMemoryBarrier<'_>]) {
+        if !is_deferred(cb) {
+            return self.device.cmd_pipeline_barrier(cb, src, dst, dep, mb, bb, ib);
+        }
+        self.push(|l| DCmd::Barrier {
+            src,
+            dst,
+            dep,
+            mb: span_iter(&mut l.mbs, mb.iter().map(|b| (b.src_access_mask, b.dst_access_mask))),
+            bb: span_iter(&mut l.bbs, bb.iter().map(|b| BufBar { src: b.src_access_mask, dst: b.dst_access_mask, qsrc: b.src_queue_family_index, qdst: b.dst_queue_family_index, buf: b.buffer, off: b.offset, size: b.size })),
+            ib: span_iter(&mut l.ibs, ib.iter().map(|b| ImgBar { src: b.src_access_mask, dst: b.dst_access_mask, old: b.old_layout, new: b.new_layout, qsrc: b.src_queue_family_index, qdst: b.dst_queue_family_index, img: b.image, range: b.subresource_range })),
+        });
+    }
+    unsafe fn cmd_fill_buffer(&self, cb: vk::CommandBuffer, buf: vk::Buffer, off: u64, size: u64, data: u32) {
+        if !is_deferred(cb) {
+            return self.device.cmd_fill_buffer(cb, buf, off, size, data);
+        }
+        self.push(|_| DCmd::Fill { buf, off, size, data });
+    }
+    unsafe fn cmd_update_buffer(&self, cb: vk::CommandBuffer, buf: vk::Buffer, off: u64, data: &[u8]) {
+        if !is_deferred(cb) {
+            return self.device.cmd_update_buffer(cb, buf, off, data);
+        }
+        self.push(|l| {
+            let (at, n) = span(&mut l.bytes, data);
+            DCmd::Update { buf, off, at, n }
+        });
+    }
+    unsafe fn cmd_push_constants(&self, cb: vk::CommandBuffer, layout: vk::PipelineLayout, stages: vk::ShaderStageFlags, off: u32, data: &[u8]) {
+        if !is_deferred(cb) {
+            return self.device.cmd_push_constants(cb, layout, stages, off, data);
+        }
+        self.push(|l| {
+            let (at, n) = span(&mut l.bytes, data);
+            DCmd::Push { layout, stages, off, at, n }
+        });
+    }
+    unsafe fn cmd_bind_pipeline(&self, cb: vk::CommandBuffer, bp: vk::PipelineBindPoint, p: vk::Pipeline) {
+        if !is_deferred(cb) {
+            return self.device.cmd_bind_pipeline(cb, bp, p);
+        }
+        self.push(|_| DCmd::BindPipeline { bp, p });
+    }
+    unsafe fn cmd_bind_descriptor_sets(&self, cb: vk::CommandBuffer, bp: vk::PipelineBindPoint, layout: vk::PipelineLayout, first: u32, sets: &[vk::DescriptorSet], dynamic: &[u32]) {
+        if !is_deferred(cb) {
+            return self.device.cmd_bind_descriptor_sets(cb, bp, layout, first, sets, dynamic);
+        }
+        self.push(|l| DCmd::BindSets { bp, layout, first, sets: span(&mut l.sets, sets), dynamic: span(&mut l.words, dynamic) });
+    }
+    unsafe fn cmd_dispatch(&self, cb: vk::CommandBuffer, x: u32, y: u32, z: u32) {
+        if !is_deferred(cb) {
+            return self.device.cmd_dispatch(cb, x, y, z);
+        }
+        self.push(|_| DCmd::Dispatch([x, y, z]));
+    }
+    unsafe fn cmd_dispatch_indirect(&self, cb: vk::CommandBuffer, buf: vk::Buffer, off: u64) {
+        if !is_deferred(cb) {
+            return self.device.cmd_dispatch_indirect(cb, buf, off);
+        }
+        self.push(|_| DCmd::DispatchIndirect { buf, off });
+    }
+    unsafe fn cmd_copy_buffer_to_image(&self, cb: vk::CommandBuffer, buf: vk::Buffer, img: vk::Image, layout: vk::ImageLayout, regions: &[vk::BufferImageCopy]) {
+        if !is_deferred(cb) {
+            return self.device.cmd_copy_buffer_to_image(cb, buf, img, layout, regions);
+        }
+        self.push(|l| {
+            let (at, n) = span(&mut l.bimgs, regions);
+            DCmd::BufToImg { buf, img, layout, at, n }
+        });
+    }
+    unsafe fn cmd_copy_image_to_buffer(&self, cb: vk::CommandBuffer, img: vk::Image, layout: vk::ImageLayout, buf: vk::Buffer, regions: &[vk::BufferImageCopy]) {
+        if !is_deferred(cb) {
+            return self.device.cmd_copy_image_to_buffer(cb, img, layout, buf, regions);
+        }
+        self.push(|l| {
+            let (at, n) = span(&mut l.bimgs, regions);
+            DCmd::ImgToBuf { img, layout, buf, at, n }
+        });
+    }
+    unsafe fn cmd_copy_image(&self, cb: vk::CommandBuffer, src: vk::Image, sl: vk::ImageLayout, dst: vk::Image, dl: vk::ImageLayout, regions: &[vk::ImageCopy]) {
+        if !is_deferred(cb) {
+            return self.device.cmd_copy_image(cb, src, sl, dst, dl, regions);
+        }
+        self.push(|l| {
+            let (at, n) = span(&mut l.icopies, regions);
+            DCmd::CopyImage { src, sl, dst, dl, at, n }
+        });
+    }
+    unsafe fn cmd_clear_color_image(&self, cb: vk::CommandBuffer, img: vk::Image, layout: vk::ImageLayout, color: &vk::ClearColorValue, ranges: &[vk::ImageSubresourceRange]) {
+        if !is_deferred(cb) {
+            return self.device.cmd_clear_color_image(cb, img, layout, color, ranges);
+        }
+        let color = *color;
+        self.push(|l| {
+            let (at, n) = span(&mut l.ranges, ranges);
+            DCmd::ClearColor { img, layout, color, at, n }
+        });
+    }
+    unsafe fn cmd_clear_depth_stencil_image(&self, cb: vk::CommandBuffer, img: vk::Image, layout: vk::ImageLayout, value: &vk::ClearDepthStencilValue, ranges: &[vk::ImageSubresourceRange]) {
+        if !is_deferred(cb) {
+            return self.device.cmd_clear_depth_stencil_image(cb, img, layout, value, ranges);
+        }
+        let value = *value;
+        self.push(|l| {
+            let (at, n) = span(&mut l.ranges, ranges);
+            DCmd::ClearDepth { img, layout, value, at, n }
+        });
+    }
+    unsafe fn cmd_write_timestamp(&self, cb: vk::CommandBuffer, stage: vk::PipelineStageFlags, pool: vk::QueryPool, query: u32) {
+        if !is_deferred(cb) {
+            return self.device.cmd_write_timestamp(cb, stage, pool, query);
+        }
+        self.push(|_| DCmd::Timestamp { stage, pool, query });
+    }
+    unsafe fn cmd_reset_query_pool(&self, cb: vk::CommandBuffer, pool: vk::QueryPool, first: u32, count: u32) {
+        if !is_deferred(cb) {
+            return self.device.cmd_reset_query_pool(cb, pool, first, count);
+        }
+        self.push(|_| DCmd::ResetQueries { pool, first, count });
+    }
+}

@@ -9,6 +9,7 @@
 //! same texels in the same layout.
 
 use super::{vkr, Exec};
+use super::defer::Cmds;
 use ash::vk;
 
 /// Device memory blocks images are placed in (each image whole in one).
@@ -209,14 +210,14 @@ impl Exec {
             .old_layout(vk::ImageLayout::UNDEFINED)
             .new_layout(vk::ImageLayout::GENERAL)
             .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)];
-        unsafe { self.gpu.device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[], &[], &b) };
+        unsafe { self.rc.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[], &[], &b) };
         // (Zeroed after the change of layout, before any use: `zero_images`.)
         if zero_images() && !block {
             unsafe {
                 if depth {
-                    self.gpu.device.cmd_clear_depth_stencil_image(cb, image, vk::ImageLayout::GENERAL, &vk::ClearDepthStencilValue { depth: 0.0, stencil: 0 }, &[range]);
+                    self.rc.cmd_clear_depth_stencil_image(cb, image, vk::ImageLayout::GENERAL, &vk::ClearDepthStencilValue { depth: 0.0, stencil: 0 }, &[range]);
                 } else {
-                    self.gpu.device.cmd_clear_color_image(cb, image, vk::ImageLayout::GENERAL, &vk::ClearColorValue { uint32: [0; 4] }, &[range]);
+                    self.rc.cmd_clear_color_image(cb, image, vk::ImageLayout::GENERAL, &vk::ClearColorValue { uint32: [0; 4] }, &[range]);
                 }
             }
             self.stats.images_zeroed += 1;
@@ -390,7 +391,7 @@ impl Exec {
         self.need_full();
         let cb = self.cb()?;
         let region = [Self::level_region(img, level, layer, count, at)];
-        unsafe { self.gpu.device.cmd_copy_buffer_to_image(cb, self.staging.buffer, img.image, vk::ImageLayout::GENERAL, &region) };
+        unsafe { self.rc.cmd_copy_buffer_to_image(cb, self.staging.buffer, img.image, vk::ImageLayout::GENERAL, &region) };
         self.need_full();
         self.stats.upload_bytes += bytes.len() as u64;
         Ok(())
@@ -418,7 +419,7 @@ impl Exec {
                         .image_extent(vk::Extent3D { width: 1, height: 1, depth: 1 })
                 })
                 .collect();
-            unsafe { self.gpu.device.cmd_copy_buffer_to_image(cb, self.staging.buffer, img.image, vk::ImageLayout::GENERAL, &regions) };
+            unsafe { self.rc.cmd_copy_buffer_to_image(cb, self.staging.buffer, img.image, vk::ImageLayout::GENERAL, &regions) };
         }
         self.need_full();
         self.stats.upload_bytes += (bytes.len() * texels.len()) as u64;
@@ -438,12 +439,12 @@ impl Exec {
         self.need_full();
         let cb = self.cb()?;
         let a = [Self::level_region(src, 0, 0, layers, at)];
-        unsafe { self.gpu.device.cmd_copy_image_to_buffer(cb, src.image, vk::ImageLayout::GENERAL, self.staging.buffer, &a) };
+        unsafe { self.rc.cmd_copy_image_to_buffer(cb, src.image, vk::ImageLayout::GENERAL, self.staging.buffer, &a) };
         // (The full barrier the next command buffer use records orders the two copies.)
         self.need_full();
         let cb = self.cb()?;
         let b = [Self::level_region(dst, 0, 0, layers, at)];
-        unsafe { self.gpu.device.cmd_copy_buffer_to_image(cb, self.staging.buffer, dst.image, vk::ImageLayout::GENERAL, &b) };
+        unsafe { self.rc.cmd_copy_buffer_to_image(cb, self.staging.buffer, dst.image, vk::ImageLayout::GENERAL, &b) };
         self.need_full();
         self.stats.copies += 1;
         Ok(())
@@ -463,7 +464,7 @@ impl Exec {
                 vk::ImageCopy::default().src_subresource(sub).dst_subresource(sub).extent(vk::Extent3D { width: w, height: h, depth: 1 })
             })
             .collect();
-        unsafe { self.gpu.device.cmd_copy_image(cb, src.image, vk::ImageLayout::GENERAL, dst.image, vk::ImageLayout::GENERAL, &regions) };
+        unsafe { self.rc.cmd_copy_image(cb, src.image, vk::ImageLayout::GENERAL, dst.image, vk::ImageLayout::GENERAL, &regions) };
         self.need_full();
         self.stats.copies += 1;
         Ok(())
@@ -484,8 +485,8 @@ impl Exec {
         let range = [vk::ImageSubresourceRange { aspect_mask: aspect, base_mip_level: 0, level_count: vk::REMAINING_MIP_LEVELS, base_array_layer: first, layer_count: count }];
         unsafe {
             match (depth, color) {
-                (Some((d, s)), _) => self.gpu.device.cmd_clear_depth_stencil_image(cb, img.image, vk::ImageLayout::GENERAL, &vk::ClearDepthStencilValue { depth: d, stencil: s }, &range),
-                (None, Some(c)) => self.gpu.device.cmd_clear_color_image(cb, img.image, vk::ImageLayout::GENERAL, &c, &range),
+                (Some((d, s)), _) => self.rc.cmd_clear_depth_stencil_image(cb, img.image, vk::ImageLayout::GENERAL, &vk::ClearDepthStencilValue { depth: d, stencil: s }, &range),
+                (None, Some(c)) => self.rc.cmd_clear_color_image(cb, img.image, vk::ImageLayout::GENERAL, &c, &range),
                 _ => {}
             }
         }
@@ -504,7 +505,7 @@ impl Exec {
         self.need_full();
         let cb = self.cb()?;
         let region = [Self::level_region(img, level, layer, count, at)];
-        unsafe { self.gpu.device.cmd_copy_image_to_buffer(cb, img.image, vk::ImageLayout::GENERAL, self.staging.buffer, &region) };
+        unsafe { self.rc.cmd_copy_image_to_buffer(cb, img.image, vk::ImageLayout::GENERAL, self.staging.buffer, &region) };
         self.need_full();
         self.wait_idle()?;
         let mut out = vec![0u8; len as usize];
@@ -529,7 +530,7 @@ impl Exec {
             .buffer_offset(at)
             .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::STENCIL, mip_level: level, base_array_layer: layer, layer_count: 1 })
             .image_extent(vk::Extent3D { width: w as u32, height: h as u32, depth: 1 })];
-        unsafe { self.gpu.device.cmd_copy_image_to_buffer(cb, img.image, vk::ImageLayout::GENERAL, self.staging.buffer, &region) };
+        unsafe { self.rc.cmd_copy_image_to_buffer(cb, img.image, vk::ImageLayout::GENERAL, self.staging.buffer, &region) };
         self.need_full();
         self.wait_idle()?;
         let mut out = vec![0u8; len as usize];

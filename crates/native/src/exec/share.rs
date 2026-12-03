@@ -9,6 +9,7 @@
 use super::images::NImage;
 use super::{vkr, Exec};
 use std::time::Instant;
+use super::defer::Cmds;
 use ash::vk;
 
 /// Slots: one being written, one offered, one being read.
@@ -130,7 +131,7 @@ impl Exec {
             .dst_queue_family_index(vk::QUEUE_FAMILY_EXTERNAL)
             .src_access_mask(vk::AccessFlags::TRANSFER_WRITE);
         unsafe {
-            let d = &self.gpu.device;
+            let d = &self.rc;
             d.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &[acquire]);
             d.cmd_copy_image(cb, src.image, vk::ImageLayout::GENERAL, dst, vk::ImageLayout::GENERAL, &[copy]);
             d.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::BOTTOM_OF_PIPE, vk::DependencyFlags::empty(), &[], &[], &[release]);

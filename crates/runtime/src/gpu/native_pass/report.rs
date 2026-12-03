@@ -157,6 +157,7 @@ pub(crate) fn reset() -> Result<(), &'static str> {
     price::stop();
     cost::stop_diversions();
     super::statefn::stop();
+    super::span::fam2::rows::stop();
     readers::stop();
     reader_cost::stop();
     EPOCH.store(0, Ordering::Release);
@@ -194,6 +195,11 @@ fn arm_intervals(intervals: &str) -> Result<usize, &'static str> {
 }
 
 pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
+    arm_with(label, intervals, false)
+}
+
+/// `fam2_rows` turns the second family's row marker on for this window only.
+pub(crate) fn arm_with(label: &str, intervals: &str, fam2_rows: bool) -> Result<(), &'static str> {
     let intervals = arm_intervals(intervals)?;
     require_measurement()?;
     let (label, level, rcs, sample, reader_capture, reader_disables) = arm_settings(label).ok_or(USAGE)?;
@@ -213,6 +219,9 @@ pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
     }
     if control.active.is_some() {
         return Err("npass arm requires the previous window to be reported or reset");
+    }
+    if fam2_rows && (level != 1 || !super::span::fam2::rows::ready()) {
+        return Err("npass arm fam2_rows needs a level 1 label and the row marker hooks");
     }
     CUTS.get_or_init(|| (0..CUT_SLOTS).map(|_| flightrec::MeasurementSlot::new()).collect());
     if level == 1 && sample != 0 {
@@ -256,6 +265,7 @@ pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
     let mode = if level == 3 { HANDOVER_WINDOW | NO_LEGACY_TIMING } else { 0 };
     EPOCH.store(epoch | mode, Ordering::Release);
     super::statefn::arm(epoch, level);
+    super::span::fam2::rows::arm(epoch, fam2_rows);
     readers::arm(epoch, reader_capture && level == 1, level == 1, reader_disables);
     Ok(())
 }
@@ -268,7 +278,7 @@ pub(super) fn readers_off(finish: impl FnOnce()) {
 }
 
 pub(crate) const USAGE: &str =
-    "usage: npass reset | npass arm <X|A|H|A2|L|A3|P|A4|O1|O2|O3|S> <8|128> | npass report";
+    "usage: npass reset | npass arm <X|A|H|A2|L|A3|P|A4|O1|O2|O3|S> <8|128> [fam2_rows] | npass report";
 
 fn require_measurement() -> Result<(), &'static str> {
     if flightrec::measurement_owned_by(flightrec::MeasurementOwner::NativePass) {
@@ -384,6 +394,7 @@ pub(in crate::gpu) fn capture_cut(sequence: u64) {
     let _cost = TickPair::start(Group::FlipCut);
     if sequence == last {
         super::statefn::end(epoch & EPOCH_NUMBER);
+        super::span::fam2::rows::end(epoch & EPOCH_NUMBER);
         readers::end(epoch & EPOCH_NUMBER);
         cost::stop_diversions();
     }
@@ -428,6 +439,7 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
         price::stop();
         cost::stop_diversions();
         super::statefn::stop();
+        super::span::fam2::rows::stop();
         readers::stop();
         EPOCH.store(0, Ordering::Release);
         let eligible = WALK_ORDER.swap(0, Ordering::Relaxed) & ORDINAL_MASK;

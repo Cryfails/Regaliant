@@ -191,6 +191,7 @@ fn arm_settings(label: &str) -> Option<(&'static str, u64, u64, u64, bool, &'sta
         "E1" => ("E1", 1, 0, 0, false, readers::DEFAULT_OFF),
         "A2" => ("A2", 0, 0, 8, false, readers::DEFAULT_OFF),
         "K" => ("K", 1, 0, 1, false, readers::DEFAULT_OFF),
+        "K2" => ("K2", 1, 0, 1, false, readers::DEFAULT_OFF),
         "L" => ("L", 1, 0, 8, true, readers::DEFAULT_OFF),
         "A3" => ("A3", 0, 0, 8, false, readers::DEFAULT_OFF),
         "P" => ("P", 1, 2, 8, false, readers::DEFAULT_OFF),
@@ -201,6 +202,10 @@ fn arm_settings(label: &str) -> Option<(&'static str, u64, u64, u64, bool, &'sta
         _ => return None,
     })
 }
+
+fn packet_only_label(label: &str) -> bool { matches!(label, "K" | "K2") }
+
+fn packet_label(label: &str) -> bool { packet_only_label(label) || label == "L" }
 
 fn arm_intervals(intervals: &str) -> Result<usize, &'static str> {
     match intervals {
@@ -220,6 +225,7 @@ struct ArmOptions {
     reader_proof: bool,
     setters: bool,
     preset_hook: bool,
+    armed_ro_reads: bool,
     view: Option<u32>,
 }
 
@@ -240,6 +246,7 @@ impl ArmOptions {
                 "reader_proof=0" | "reader_proof=1" => options.reader_proof = word.ends_with('1'),
                 "setters" => options.setters = true,
                 "preset_hook" => options.preset_hook = true,
+                "armed_ro_reads" => options.armed_ro_reads = true,
                 word if word.starts_with("view=") => {
                     options.view = Some(word[5..].parse().map_err(|_| USAGE)?);
                 }
@@ -247,6 +254,12 @@ impl ArmOptions {
             }
         }
         Ok(options)
+    }
+
+    fn packet_options(mut self, label: &str) -> Result<Self, &'static str> {
+        if (self.preset_hook || self.armed_ro_reads) && !packet_label(label) { return Err(USAGE); }
+        self.armed_ro_reads |= label == "K2";
+        Ok(self)
     }
 
     fn validate(self, level: u64, reader_capture: bool, intervals: usize) -> Result<(), &'static str> {
@@ -277,7 +290,7 @@ pub(crate) fn arm<'a>(
     arm_window(label, intervals, words, || [
         tune::native_pass(), tune::core2_rcs(), tune::core2(), tune::native_pass_sample(),
     ], |options| {
-        if matches!(label, "K" | "L") && !super::packet::available() {
+        if packet_label(label) && !super::packet::available() {
             return Err("packet capture requires DS_NATIVE_PASS_HOOKS=1 at startup");
         }
         if (label == "L" || options.reader_proof) && readers::registry().is_none() {
@@ -297,10 +310,9 @@ fn arm_window<'a>(
     require_hooks: impl FnOnce(ArmOptions) -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
     let intervals = arm_intervals(intervals)?;
-    let options = ArmOptions::parse(words)?;
     let (label, level, rcs, sample, reader_capture, reader_disables) = arm_settings(label).ok_or(USAGE)?;
+    let options = ArmOptions::parse(words)?.packet_options(label)?;
     options.validate(level, reader_capture, intervals)?;
-    if options.preset_hook && !matches!(label, "K" | "L") { return Err(USAGE); }
     require_measurement()?;
     let ArmOptions { lower_draw, fam2_rows, draw_sites, reader_proof, .. } = options;
     let seal_order = options.seal_order || options.cull_join == Some(true);
@@ -313,8 +325,9 @@ fn arm_window<'a>(
     };
     let mut control = CONTROL.lock();
     let mut tunes = current_tunes();
-    let packet = matches!(label, "K" | "L");
-    if label == "K" && tunes[0..3] == [level, rcs, 0] { tunes[3] = 1; }
+    let packet = packet_label(label);
+    let packet_only = packet_only_label(label);
+    if packet_only && tunes[0..3] == [level, rcs, 0] { tunes[3] = 1; }
     let sample = if reader_capture && tunes[3] == 1 { 1 } else { sample };
     if tunes != [level, rcs, 0, sample] {
         return Err(
@@ -325,9 +338,9 @@ fn arm_window<'a>(
         return Err("npass arm requires the previous window to be reported or reset");
     }
     require_hooks(options)?;
-    if label == "K" && !tune::set("native_pass_sample", 1) { return Err(USAGE); }
+    if packet_only && !tune::set("native_pass_sample", 1) { return Err(USAGE); }
     CUTS.get_or_init(|| (0..CUT_SLOTS).map(|_| flightrec::MeasurementSlot::new()).collect());
-    if level == 1 && sample != 0 && label != "K" {
+    if level == 1 && sample != 0 && !packet_only {
         members::prepare();
         super::compare::prepare();
     }
@@ -378,7 +391,7 @@ fn arm_window<'a>(
     if level != 0 {
         hook_stack::arm(epoch as u32);
     }
-    super::statefn::arm(epoch, if label == "K" { 0 } else { level });
+    super::statefn::arm(epoch, if packet_only { 0 } else { level });
     super::setters::arm(epoch, options.setters);
     if seal_order || reader_proof {
         super::order::arm(epoch);
@@ -392,8 +405,8 @@ fn arm_window<'a>(
     if reader_proof { readers::proof::arm(epoch); }
     super::span::fam2::rows::arm(epoch, fam2_rows || cull_join);
     readers::cull::arm(epoch, cull_join);
-    if packet { super::packet::arm(epoch, label == "K", options.preset_hook); }
-    readers::arm(epoch, reader_capture && level == 1, level == 1 && label != "K", reader_disables);
+    if packet { super::packet::arm(epoch, packet_only, options.preset_hook, options.armed_ro_reads); }
+    readers::arm(epoch, reader_capture && level == 1, level == 1 && !packet_only, reader_disables);
     if draw_sites {
         draw_sites::arm(epoch);
     }
@@ -436,7 +449,7 @@ pub(super) fn readers_off(finish: impl FnOnce()) {
 }
 
 pub(crate) const USAGE: &str =
-    "usage: npass reset | npass arm <X|A|H|E1|A2|K|L|A3|P|A4|O1|O2|O3|S> <8|128> [seal_order=<0|1>] [cull_join=<0|1>] [lower_draw] [fam2_rows] [draw_sites=<0|1>] [reader_proof=<0|1>] [setters] [preset_hook] [view=<n>] | npass report | npass switch stream_receipts <0|1> | npass fault_shadow <0|1>";
+    "usage: npass reset | npass arm <X|A|H|E1|A2|K|K2|L|A3|P|A4|O1|O2|O3|S> <8|128> [seal_order=<0|1>] [cull_join=<0|1>] [lower_draw] [fam2_rows] [draw_sites=<0|1>] [reader_proof=<0|1>] [setters] [preset_hook] [armed_ro_reads] [view=<n>] | npass report | npass switch stream_receipts <0|1> | npass fault_shadow <0|1>";
 
 fn require_measurement() -> Result<(), &'static str> {
     if flightrec::measurement_owned_by(flightrec::MeasurementOwner::NativePass) {
@@ -877,8 +890,8 @@ impl Window {
             sampled,
             pair_ticks: self.pair_ticks,
             report_ticks: if sampled == 0 { 0 } else { comparison_cost.ticks },
-            reader: (self.reader_capture || self.label == "K").then_some(reader_cost::Window {
-                packet: matches!(self.label, "K" | "L"),
+            reader: (self.reader_capture || packet_only_label(self.label)).then_some(reader_cost::Window {
+                packet: packet_label(self.label),
                 packet_full_rate: true,
                 legacy: self.reader_capture,
                 seal_order: self.seal_order,
@@ -921,7 +934,7 @@ impl Window {
             class(C_LOOP), class(C_STATE), class(C_FRONT));
         members::render(&mut out, self.label, self.epoch, sampled);
         out.push_str(&comparison);
-        if matches!(self.label, "K" | "L") {
+        if packet_label(self.label) {
             let clean = self.reader_capture && complete && walk_complete
                 && !out.lines().any(|line| line.starts_with("NPASS READER_LOSS "));
             super::packet::render(&mut out, self.label, self.options.view, &comparison, clean);
@@ -1082,6 +1095,23 @@ mod tests {
         let missing_guard = |ordinal| (ordinal != after + 131).then(|| shown(ordinal)).flatten();
         let report = window.render_with_edges(0, 0, 0, edges, missing_guard, read);
         assert!(report.lines().next().unwrap().contains("complete=0"));
+    }
+
+    #[test]
+    fn k2_is_k_with_armed_ro_reads() {
+        let (_, level, rcs, sample, reader_capture, disables) = arm_settings("K").unwrap();
+        assert_eq!(arm_settings("K2"), Some(("K2", level, rcs, sample, reader_capture, disables)));
+        for label in ["K", "K2"] {
+            assert!(packet_only_label(label));
+            assert!(packet_label(label));
+        }
+        for label in ["K", "L", "A"] {
+            assert!(!ArmOptions::default().packet_options(label).unwrap().armed_ro_reads);
+        }
+        assert!(ArmOptions::default().packet_options("K2").unwrap().armed_ro_reads);
+        let explicit = ArmOptions::parse(["armed_ro_reads"]).unwrap();
+        assert!(explicit.packet_options("K").unwrap().armed_ro_reads);
+        assert!(explicit.packet_options("A").is_err());
     }
 
     #[test]

@@ -3,10 +3,10 @@ use std::cell::UnsafeCell;
 use std::fmt::Write as _;
 use std::mem::MaybeUninit;
 use std::sync::{Arc, OnceLock};
-use std::sync::atomic::{AtomicU8, AtomicUsize, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, AtomicU64, Ordering::*};
 
 use super::readers::pool::DemandZero;
-use crate::mem::GuestCopyError;
+use crate::mem::{GuestCopyError, WalkArmChoice, WalkArmPolicy, WalkCopyObservation};
 use super::cost::reader::{self, PacketTimer, Phase};
 
 // NP10-REPORT.md:10749: peak 200 members, 512 slots (2.56x).
@@ -17,6 +17,15 @@ const SPAN_DRAWS: usize = MEMBERS;
 // DIAG-NP11 section 5 C3 bounds output to the first three mismatches.
 // One slot per requested row, with no spare rows.
 const BIAS_EXAMPLES: usize = 3;
+// Turn 5 B4 bounds actual armed faults to 2,000 per arm. One walk can
+// use the entire budget, so its page list has 2,000 slots (1x the hard
+// bound, with no spare entries). A read racing an arm can also fault,
+// and follows the same list cap. Page numbers fit in u32 below GUEST_END.
+const FAULT_BUDGET: u32 = 2000;
+const FAULTED_PAGES: usize = FAULT_BUDGET as usize;
+const WALK_PAGE_SHIFT: u32 = 12;
+const WALK_PAGE_MASK: u64 = (1 << WALK_PAGE_SHIFT) - 1;
+const _: () = assert!(crate::mem::GUEST_END >> WALK_PAGE_SHIFT < u32::MAX as u64);
 // WD-WALKPACKET.md section 5: 31 walks per flip in all, held at most two flips.
 // Bound 62 per producer, 256 slots (4.13x).
 const PENDING: usize = 256;
@@ -202,6 +211,7 @@ struct Walk {
     span_end: u64,
     hash: u64,
     pass_serial: u64,
+    armed_ro_reads: bool,
     count: usize,
     run_count: usize,
     trackers: Option<[u32; 2]>,
@@ -214,6 +224,7 @@ struct Slot {
     members: UnsafeCell<[MaybeUninit<Member>; MEMBERS]>,
     runs: UnsafeCell<[MaybeUninit<Run>; MEMBERS]>,
     sealed: UnsafeCell<MaybeUninit<SealedLink>>,
+    faulted_pages: UnsafeCell<MaybeUninit<FaultedPages>>,
 }
 
 // OPEN has one producer, CLOSED is immutable until claimed with one CAS,
@@ -318,14 +329,19 @@ const PRESET: u64 = 0x911ab0;
 static ACTIVE: AtomicU64 = AtomicU64::new(0);
 const PRESET_SWITCH: u64 = 1 << 63;
 const PACKET_ONLY: u64 = 1 << 62;
-const WINDOW_BITS: u64 = !(PRESET_SWITCH | PACKET_ONLY);
+const ARMED_RO_READS: u64 = 1 << 61;
+const WINDOW_BITS: u64 = !(PRESET_SWITCH | PACKET_ONLY | ARMED_RO_READS);
+
+fn armed_ro_reads(settings: u64, epoch: u64) -> bool {
+    settings & WINDOW_BITS == epoch && settings & ARMED_RO_READS != 0
+}
 
 pub(super) fn only() -> bool { ACTIVE.load(Relaxed) & PACKET_ONLY != 0 }
 pub(super) fn available() -> bool { POOL.get().is_some() }
 
-pub(super) fn arm(epoch: u64, only: bool, preset: bool) {
+pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool) {
     let Some(pool) = POOL.get() else { return; };
-    for cap in [&pool.producer_cap, &pool.pending_cap, &pool.member_cap, &pool.submission_cap, &pool.caller_cap, &pool.span_draw_cap, &pool.example_cap, &pool.read_failure_cap, &pool.read_sample_cap] {
+    for cap in [&pool.producer_cap, &pool.pending_cap, &pool.member_cap, &pool.submission_cap, &pool.caller_cap, &pool.span_draw_cap, &pool.example_cap, &pool.read_failure_cap, &pool.read_sample_cap, &pool.faulted_pages_cap] {
         cap.reset();
     }
     pool.producer_cap.see(pool.live_producers.load(Relaxed));
@@ -341,6 +357,7 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool) {
         counter.store(0, Relaxed);
     }
     for counter in totals.reach.counters() { counter.store(0, Relaxed); }
+    totals.k2.reset(epoch);
     for (hits, rva) in &pool.loss { hits.store(0, Relaxed); rva.store(0, Relaxed); }
     for check in pool.checks.iter().chain(&pool.header_checks) { check.store(0, Relaxed); }
     for (members, destinations) in &pool.bind_counts { members.store(0, Relaxed); destinations.store(0, Relaxed); }
@@ -358,7 +375,10 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool) {
     pool.batches_live_high.store(pool.batches_live.load(Acquire), Relaxed);
     pool.root_address.store(0, Relaxed);
     pool.root_words.store(0, Relaxed);
-    ACTIVE.store(epoch | if only { PACKET_ONLY } else { 0 } | if preset { PRESET_SWITCH } else { 0 }, Release);
+    ACTIVE.store(epoch
+        | if only { PACKET_ONLY } else { 0 }
+        | if preset { PRESET_SWITCH } else { 0 }
+        | if armed_ro_reads { ARMED_RO_READS } else { 0 }, Release);
     super::span::GATE.fetch_or(super::span::PACKET_WALKS, Release);
 }
 
@@ -442,6 +462,10 @@ pub(super) fn capture_setup(
         return;
     };
     let memory = Memory::current();
+    let memory = if armed_ro_reads(ACTIVE.load(Relaxed), tag) {
+        // Pass setup precedes walk entry, so there is no walk to memoize.
+        memory.with_armed(pool, tag, None)
+    } else { memory };
     let image = crate::jobidle::image_base();
     let caller = title_rva(&memory, rsp, image);
     let result = pool.producer(producer, site == BIND, |_, state| {
@@ -541,9 +565,170 @@ impl ReadFailureRow {
     const fn new() -> Self { Self { count: AtomicU64::new(0), first: ReportSample::new() } }
 }
 
+struct FaultedPages {
+    length: AtomicUsize,
+    pages: [AtomicU32; FAULTED_PAGES],
+}
+
+impl FaultedPages {
+    fn new() -> Self {
+        Self { length: AtomicUsize::new(0), pages: [const { AtomicU32::new(0) }; FAULTED_PAGES] }
+    }
+
+    fn known(&self, start: u64, end: u64) -> Option<u64> {
+        let first = start & !WALK_PAGE_MASK;
+        let length = self.length.load(Acquire);
+        self.pages[..length].iter().filter_map(|cell| {
+            let number = cell.load(Relaxed).checked_sub(1)?;
+            let page = u64::from(number) << WALK_PAGE_SHIFT;
+            (page >= first && page < end).then_some(start.max(page))
+        }).min()
+    }
+
+    fn full(&self) -> bool { self.length.load(Acquire) == self.pages.len() }
+
+    fn record(&self, address: u64, cap: &Cap) {
+        let page = ((address >> WALK_PAGE_SHIFT) + 1) as u32;
+        for (index, cell) in self.pages.iter().enumerate() {
+            let mut found = cell.load(Acquire);
+            if found == 0 {
+                match cell.compare_exchange(0, page, AcqRel, Acquire) {
+                    Ok(_) => {
+                        self.length.fetch_max(index + 1, Release);
+                        cap.see(index + 1);
+                        return;
+                    }
+                    Err(winner) => found = winner,
+                }
+            }
+            if found == page { return; }
+        }
+        cap.hit();
+    }
+}
+
+impl Slot {
+    fn faulted_pages(&self, walk: &Walk) -> Option<&FaultedPages> {
+        // Walk open initializes the list before the slot can become closed.
+        walk.armed_ro_reads.then(|| unsafe { (*self.faulted_pages.get()).assume_init_ref() })
+    }
+
+    fn read_memory<'a>(&'a self, pool: &'a Pool, walk: &Walk, memory: Memory<'a>) -> Memory<'a> {
+        match self.faulted_pages(walk) {
+            Some(pages) => memory.with_armed(pool, walk.epoch, Some(pages)),
+            None => memory,
+        }
+    }
+}
+
+#[derive(Default)]
+struct K2Totals {
+    // Epoch in the high word. The low word holds total reservations
+    // (including real faults) and real faults in two 16-bit fields.
+    budget: AtomicU64,
+    read_ok: AtomicU64,
+    fault: AtomicU64,
+    budget_skipped: AtomicU64,
+}
+
+impl K2Totals {
+    const FAULT_UNIT: u32 = 1 << 16;
+
+    fn reset(&self, epoch: u64) {
+        for cell in [&self.budget, &self.read_ok, &self.fault, &self.budget_skipped] {
+            cell.store(epoch << 32, Relaxed);
+        }
+    }
+
+    fn update(cell: &AtomicU64, epoch: u64, change: impl Fn(u32) -> Option<u32>) -> bool {
+        cell.fetch_update(Relaxed, Relaxed, |old| {
+            if old >> 32 != epoch { return None; }
+            change(old as u32).map(|value| (epoch << 32) | u64::from(value))
+        }).is_ok()
+    }
+
+    fn reserve(&self, epoch: u64) -> bool {
+        // Reserve a potential fault before copying. A successful copy gives
+        // it back. Concurrent attempts cannot overrun the fault budget.
+        Self::update(&self.budget, epoch, |old| ((old & 0xffff) < FAULT_BUDGET).then_some(old + 1))
+    }
+
+    fn budget_hit(&self) -> bool {
+        (self.budget.load(Relaxed) as u32 >> 16) == FAULT_BUDGET
+    }
+
+    fn increment(cell: &AtomicU64, epoch: u64) {
+        Self::update(cell, epoch, |old| Some(old.saturating_add(1)));
+    }
+
+    fn complete(&self, epoch: u64, faulted: bool) -> bool {
+        Self::update(&self.budget, epoch, |old| {
+            Some(if faulted { old + Self::FAULT_UNIT } else { old - 1 })
+        })
+    }
+
+    fn render(&self, out: &mut String, label: &str, faulted_pages_high: usize) {
+        let load = |cell: &AtomicU64| u64::from(cell.load(Relaxed) as u32);
+        let read_ok = load(&self.read_ok);
+        let fault = load(&self.fault);
+        let budget_skipped = load(&self.budget_skipped);
+        let armed_attempts = read_ok + fault + budget_skipped;
+        let budget_hit = u8::from(self.budget_hit());
+        let _ = writeln!(out, "NPASS PACKET_K2 label={label} armed_attempts={armed_attempts} read_ok={read_ok} fault={fault} budget_skipped={budget_skipped} budget={FAULT_BUDGET} budget_hit={budget_hit} faulted_pages_high={faulted_pages_high}");
+    }
+}
+
+#[derive(Clone, Copy)]
+struct K2Access<'a> {
+    totals: &'a K2Totals,
+    cap: &'a Cap,
+    epoch: u64,
+    pages: Option<&'a FaultedPages>,
+}
+
+impl WalkArmPolicy for K2Access<'_> {
+    fn choose(&self, start: u64, end: u64, armed: bool) -> WalkArmChoice {
+        if armed {
+            let full = self.pages.is_some_and(FaultedPages::full);
+            if full { self.cap.hit(); }
+            if full || self.totals.budget_hit() {
+                K2Totals::increment(&self.totals.budget_skipped, self.epoch);
+                return WalkArmChoice::Refuse;
+            }
+        }
+        if let Some(address) = self.pages.and_then(|pages| pages.known(start, end)) {
+            if armed { K2Totals::increment(&self.totals.fault, self.epoch); }
+            return WalkArmChoice::KnownFault(address);
+        }
+        if !armed || self.totals.reserve(self.epoch) { return WalkArmChoice::Copy; }
+        K2Totals::increment(&self.totals.budget_skipped, self.epoch);
+        WalkArmChoice::Refuse
+    }
+
+    fn completed(&self, armed: bool, result: Result<(), u64>) {
+        if armed && !self.totals.complete(self.epoch, result.is_err()) { return; }
+        if let Err(address) = result && let Some(pages) = self.pages
+            && self.totals.budget.load(Relaxed) >> 32 == self.epoch
+        {
+            pages.record(address, self.cap);
+        }
+        if armed {
+            let counter = if result.is_ok() { &self.totals.read_ok } else { &self.totals.fault };
+            K2Totals::increment(counter, self.epoch);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CopyFailure {
+    address: u64,
+    error: GuestCopyError,
+}
+
 #[derive(Clone, Copy)]
 struct Memory<'a> {
     mapping: u64,
+    k2: Option<K2Access<'a>>,
     tracking: Option<(&'a Pool, ReadSite)>,
     _lifetime: std::marker::PhantomData<&'a ()>,
     #[cfg(test)]
@@ -552,42 +737,54 @@ struct Memory<'a> {
 
 impl<'a> Memory<'a> {
     fn current() -> Self {
-        Self { mapping: crate::mem::MAP_GEN.load(Acquire), tracking: None, _lifetime: std::marker::PhantomData,
+        Self { mapping: crate::mem::MAP_GEN.load(Acquire), k2: None, tracking: None, _lifetime: std::marker::PhantomData,
             #[cfg(test)] fixture: None }
     }
 
     #[cfg(test)]
     fn fixture(copy: &'a dyn Fn(u64, &mut [u8]) -> Option<()>) -> Self {
-        Self { mapping: 0, tracking: None, _lifetime: std::marker::PhantomData, fixture: Some(copy) }
+        Self { mapping: 0, k2: None, tracking: None, _lifetime: std::marker::PhantomData, fixture: Some(copy) }
     }
 
     fn for_site(&self, pool: &'a Pool, site: ReadSite) -> Self {
         Self { tracking: Some((pool, site)), ..*self }
     }
 
-    fn read_copy(&self, address: u64, bytes: &mut [u8], refusing_page: &std::cell::Cell<Option<(u64, bool)>>) -> Result<(), GuestCopyError> {
+    fn with_armed(&self, pool: &'a Pool, epoch: u64, pages: Option<&'a FaultedPages>) -> Self {
+        let k2 = K2Access { totals: &pool.totals.k2, cap: &pool.faulted_pages_cap, epoch, pages };
+        Self { k2: Some(k2), ..*self }
+    }
+
+    fn read_copy(&self, address: u64, bytes: &mut [u8], observation: &mut WalkCopyObservation) -> Result<(), GuestCopyError> {
         #[cfg(test)]
         if let Some(copy) = self.fixture { return copy(address, bytes).ok_or(GuestCopyError::Fault); }
         reader::packet_read(bytes.len());
-        if self.tracking.is_some() {
-            crate::mem::copy_checked_walk_observed(address, bytes, self.mapping, refusing_page)
+        if let Some(k2) = self.k2 {
+            crate::mem::copy_checked_walk_armed(address, bytes, self.mapping, &k2, observation)
+        } else if self.tracking.is_some() {
+            let refused = std::cell::Cell::new(None);
+            let result = crate::mem::copy_checked_walk_observed(address, bytes, self.mapping, &refused);
+            observation.refusal = refused.get();
+            result
         } else {
             crate::mem::copy_checked_walk(address, bytes, self.mapping)
         }
     }
 
-    fn copy(&self, address: u64, bytes: &mut [u8]) -> Result<(), GuestCopyError> {
-        let refusal = std::cell::Cell::new(None);
-        self.read_copy(address, bytes, &refusal).inspect_err(|&error| {
+    fn copy(&self, address: u64, bytes: &mut [u8]) -> Result<(), CopyFailure> {
+        let mut observation = WalkCopyObservation::default();
+        self.read_copy(address, bytes, &mut observation).map_err(|error| {
+            let fault_address = if error == GuestCopyError::Fault { observation.fault } else { None };
+            let address = fault_address.unwrap_or(address);
             if let Some((pool, site)) = self.tracking {
-                let refusing_page = (error == GuestCopyError::Armed).then(|| refusal.get()).flatten();
+                let refusing_page = if error == GuestCopyError::Armed { observation.refusal } else { None };
                 let kind = ReadKind::classify(error, refusing_page);
-                // The hosted page size is 4096 (hosted.rs PAGE).
-                let page = refusing_page.map_or(address & !0xfff, |(page, _)| page);
+                let page = refusing_page.map_or(address & !WALK_PAGE_MASK, |(page, _)| page);
                 let armed = refusing_page.is_some() || crate::hosted::armed(page);
                 let held = refusing_page.map_or_else(|| crate::hosted::held(page), |(_, held)| held);
                 pool.note_read_failure(site, ReadFailureSample { kind, address, length: bytes.len(), page, armed, held });
             }
+            CopyFailure { address, error }
         })
     }
 
@@ -602,7 +799,7 @@ impl<'a> Memory<'a> {
         if base == 0 { return Err(reason); }
         let address = base.checked_add(offset).ok_or(reason)?;
         let mut bytes = [0; N];
-        self.copy(address, &mut bytes).map_err(|_| reason.at(address))?;
+        self.copy(address, &mut bytes).map_err(|failure| reason.at(failure.address))?;
         Ok(bytes)
     }
 
@@ -754,6 +951,7 @@ struct Pool {
     read_sample_live: AtomicUsize,
     read_failure_cap: Cap,
     read_sample_cap: Cap,
+    faulted_pages_cap: Cap,
     root_address: AtomicU64,
     root_words: AtomicU64,
     live_producers: AtomicUsize,
@@ -781,7 +979,7 @@ impl Pool {
             read_failure_ordinals: [const { AtomicUsize::new(0) }; ReadSite::COUNT],
             read_failure_samples: [const { [const { ReportSample::new() }; READ_FAILURE_SAMPLES_PER_SITE] }; ReadSite::COUNT],
             read_failure_live: AtomicUsize::new(0), read_sample_live: AtomicUsize::new(0),
-            read_failure_cap: Cap::new(), read_sample_cap: Cap::new(),
+            read_failure_cap: Cap::new(), read_sample_cap: Cap::new(), faulted_pages_cap: Cap::new(),
             root_address: AtomicU64::new(0), root_words: AtomicU64::new(0),
             live_producers: AtomicUsize::new(0),
             batches_live: AtomicUsize::new(0), batches_live_high: AtomicUsize::new(0),
@@ -903,6 +1101,7 @@ impl Pool {
         self.example_cap.render(out, label, "examples", BIAS_EXAMPLES);
         self.read_failure_cap.render(out, label, "readfail", READ_FAILURE_ROWS);
         self.read_sample_cap.render(out, label, "readfail_first", READ_FAILURE_SAMPLES);
+        self.faulted_pages_cap.render(out, label, "faulted_pages", FAULTED_PAGES);
         self.caller_cap.render(out, label, "callers", CALLERS);
     }
 }
@@ -1115,7 +1314,7 @@ fn hash_span_words(memory: &Memory, start: u64, end: u64, mut visit: impl FnMut(
     let mut bytes = [0; 4096];
     while at < end {
         let n = (end - at).min(bytes.len() as u64) as usize;
-        memory.copy(at, &mut bytes[..n]).map_err(|_| Gap::Read.at(at))?;
+        memory.copy(at, &mut bytes[..n]).map_err(|failure| Gap::Read.at(failure.address))?;
         for (i, word) in bytes[..n].chunks_exact(4).enumerate() {
             let word = dword(word, 0);
             visit(at + i as u64 * 4, word);
@@ -1187,12 +1386,18 @@ pub(super) fn walk_open(section: u64, draw: u64, context: u64, rsp: u64) {
     if active == 0 || super::report::scored_epoch() != Some(active) { return; }
     let _cost = PacketTimer::start(Phase::PacketOpen, active);
     let Some(pool) = POOL.get() else { return; };
+    let armed_ro_reads = armed_ro_reads(ACTIVE.load(Relaxed), active);
+    let faulted_pages = armed_ro_reads.then(FaultedPages::new);
     let memory = Memory::current();
-    if !memory.read::<4>(draw, 0x20).is_some_and(|kind| dword(&kind, 0) == 0) { return; }
-    let Some(producer) = super::span::producer() else { return; };
-    let Some(encoder) = memory.u64(context, 0) else { return; };
-    let Some(cb) = memory.u64(encoder, 0) else { return; };
-    let Ok(bounds) = Bounds::read(&memory, cb) else { return; };
+    let (producer, encoder, cb, bounds) = {
+        let probe = if armed_ro_reads { memory.with_armed(pool, active, faulted_pages.as_ref()) } else { memory };
+        if !probe.read::<4>(draw, 0x20).is_some_and(|kind| dword(&kind, 0) == 0) { return; }
+        let Some(producer) = super::span::producer() else { return; };
+        let Some(encoder) = probe.u64(context, 0) else { return; };
+        let Some(cb) = probe.u64(encoder, 0) else { return; };
+        let Ok(bounds) = Bounds::read(&probe, cb) else { return; };
+        (producer, encoder, cb, bounds)
+    };
     let Some(frame) = rsp.checked_sub(8) else { return; };
     pool.producer(producer, true, |index, state| {
         if let Some(id) = state.open {
@@ -1204,14 +1409,18 @@ pub(super) fn walk_open(section: u64, draw: u64, context: u64, rsp: u64) {
         let pass = reaching_pass(state.pass, state.pass_epoch == active, encoder);
         let settings = ACTIVE.load(Relaxed);
         if settings & WINDOW_BITS != active { return; }
-        let values = read_open(pool, &memory, crate::jobidle::image_base(), context, encoder, pass,
+        let probe = if armed_ro_reads { memory.with_armed(pool, active, faulted_pages.as_ref()) } else { memory };
+        let values = read_open(pool, &probe, crate::jobidle::image_base(), context, encoder, pass,
             settings & PRESET_SWITCH != 0);
         let opened = pool.reserve(index, state, Walk {
             epoch: active, producer, caller_rva: if state.pass_epoch == active { state.pass.bind_rva } else { 0 },
             cb, encoder, context, section, frame, bounds,
-            pass_serial: pass.map_or(0, |pass| pass.serial), values, ..Default::default()
+            pass_serial: pass.map_or(0, |pass| pass.serial), values, armed_ro_reads, ..Default::default()
         });
-        if opened.is_some() {
+        if let Some(id) = opened {
+            if let Some(pages) = faulted_pages {
+                unsafe { (*pool.slots[id].faulted_pages.get()).write(pages); }
+            }
             pool.totals.opened.fetch_add(1, Relaxed);
             let caller_rva = if state.pass_epoch == active { state.pass.bind_rva } else { 0 };
             if let Some(caller) = pool.caller(caller_rva) { caller.walks.fetch_add(1, Relaxed); }
@@ -1249,11 +1458,13 @@ fn read_header(
     }
     if stage == 1 && at == 0 { return (HeaderRead::Absent, 0, Ok(None)); }
     let failed = std::cell::Cell::new(None);
-    let result = super::readers::packet_header(at, stage, &|a, bytes| header.copy(a, bytes).ok(), &|a, bytes| {
-        declaration.copy(a, bytes).inspect_err(|_| {
-            if failed.get().is_none() { failed.set(Some(a)); }
-        }).ok()
-    });
+    let retain_failure = |failure: &CopyFailure| {
+        if failed.get().is_none() { failed.set(Some(failure.address)); }
+    };
+    let result = super::readers::packet_header(at, stage,
+        &|a, bytes| header.copy(a, bytes).inspect_err(retain_failure).ok(),
+        &|a, bytes| declaration.copy(a, bytes).inspect_err(retain_failure).ok(),
+    );
     match result {
         Ok(value) if value.complete => (HeaderRead::Pass, 0, Ok(Some(value))),
         Ok(value) => (HeaderRead::Partial, failed.get().unwrap_or(at), Ok(Some(value))),
@@ -1263,7 +1474,8 @@ fn read_header(
                 PacketHeaderError::Layout => HeaderRead::Layout,
                 PacketHeaderError::Stage => HeaderRead::Stage,
             };
-            (check, at, Err(Gap::Header.at(at)))
+            let address = failed.get().unwrap_or(at);
+            (check, address, Err(Gap::Header.at(address)))
         }
     }
 }
@@ -1287,7 +1499,7 @@ pub(super) fn member(cb: u64, draw: u64, bit: u64, frame: u64, offset: u32, modi
         }
         pool.totals.members.fetch_add(1, Relaxed);
         if let Some(caller) = pool.caller(walk.caller_rva) { caller.members.fetch_add(1, Relaxed); }
-        let memory = Memory::current();
+        let memory = slot.read_memory(pool, walk, Memory::current());
         let trackers: Read<[u32; 2]> = (|| {
             let material = memory.read_reason::<4>(frame.checked_sub(0x5c).ok_or(Gap::Frame)?, 0, Gap::Frame)?;
             let state = memory.read_reason::<4>(frame.checked_sub(0x90).ok_or(Gap::Frame)?, 0, Gap::Frame)?;
@@ -1330,14 +1542,16 @@ pub(super) fn walk_exit(frame: u64) {
     let Some(producer) = super::span::producer() else { return; };
     pool.producer(producer, false, |_, state| {
         let Some(id) = state.open else { return; };
-        let walk = unsafe { (*pool.slots[id].walk.get()).assume_init_mut() };
+        let slot = &pool.slots[id];
+        let walk = unsafe { (*slot.walk.get()).assume_init_mut() };
         if walk.frame != frame { return; }
         state.open = None;
         if walk.epoch != active {
             pool.release(id);
             return;
         }
-        finish_walk(pool, id, walk, &Memory::current());
+        let memory = slot.read_memory(pool, walk, Memory::current());
+        finish_walk(pool, id, walk, &memory);
     });
 }
 
@@ -1388,6 +1602,7 @@ pub(super) fn retire_producer(who: u64) {
 #[derive(Default)]
 struct Totals {
     reach: Reach,
+    k2: K2Totals,
     opened: AtomicU64,
     sealed: AtomicU64,
     empty: AtomicU64,
@@ -1658,6 +1873,7 @@ pub(in crate::gpu) fn prepare_submission(queue: u32, buffers: &[(u64, u32)]) -> 
                     pool.release(id);
                     continue;
                 }
+                let memory = slot.read_memory(pool, walk, memory);
                 try_match(pool, id, walk, &mut batch, buffers, oversize, &memory);
             }
         }
@@ -1746,8 +1962,8 @@ fn verify_execution_hash(pool: &Pool, sealed: &SealedLink, walk: &Walk, hash_spa
 
 fn find_draw<T>(
     origin: &Origin, at: u64, active: u64, worker_probe: Option<bool>,
-    hash_span: impl Fn(&Walk) -> Read<u64>,
-    use_draw: impl FnOnce(&Pool, &Walk, &Member, &Run) -> T,
+    hash_span: impl Fn(&Pool, &Walk, Option<&FaultedPages>) -> Read<u64>,
+    use_draw: impl FnOnce(&Pool, &Walk, &Member, &Run, Option<&FaultedPages>) -> T,
 ) -> Option<T> {
     let pool = &origin.batch.pool;
     let reach = worker_probe.map(|_| &pool.totals.reach);
@@ -1760,7 +1976,8 @@ fn find_draw<T>(
             continue;
         }
         let walk = unsafe { (*slot.walk.get()).assume_init_ref() };
-        if walk.epoch != active || !verify_execution_hash(pool, sealed, walk, || hash_span(walk)) { return None; }
+        let pages = slot.faulted_pages(walk);
+        if walk.epoch != active || !verify_execution_hash(pool, sealed, walk, || hash_span(pool, walk, pages)) { return None; }
         let members = unsafe { &(&*slot.members.get())[..walk.count] };
         let Ok(i) = members.binary_search_by_key(&at, |member| unsafe { member.assume_init_ref() }.draw) else {
             if let Some(reach) = reach { reach.key_miss.fetch_add(1, Relaxed); }
@@ -1773,20 +1990,23 @@ fn find_draw<T>(
         }
         let member = unsafe { members[i].assume_init_ref() };
         let run = unsafe { (&*slot.runs.get())[member.run].assume_init_ref() };
-        return Some(use_draw(pool, walk, member, run));
+        return Some(use_draw(pool, walk, member, run, pages));
     }
     if let Some(reach) = reach { reach.span_or_ordinal_miss.fetch_add(1, Relaxed); }
     None
 }
 
-fn with_draw<T>(at: u64, worker_probe: Option<bool>, use_draw: impl FnOnce(&Pool, &Walk, &Member, &Run) -> T) -> Option<T> {
-    with_current_draw(at, epoch(), worker_probe,
-        |walk| span_hash(&Memory::current(), walk.bounds.cursor, walk.span_end), use_draw)
+fn with_draw<T>(at: u64, worker_probe: Option<bool>, use_draw: impl FnOnce(&Pool, &Walk, &Member, &Run, Option<&FaultedPages>) -> T) -> Option<T> {
+    with_current_draw(at, epoch(), worker_probe, |pool, walk, pages| {
+        let memory = Memory::current();
+        let memory = if pages.is_some() { memory.with_armed(pool, walk.epoch, pages) } else { memory };
+        span_hash(&memory, walk.bounds.cursor, walk.span_end)
+    }, use_draw)
 }
 
 fn with_current_draw<T>(
-    at: u64, active: u64, worker_probe: Option<bool>, hash_span: impl Fn(&Walk) -> Read<u64>,
-    use_draw: impl FnOnce(&Pool, &Walk, &Member, &Run) -> T,
+    at: u64, active: u64, worker_probe: Option<bool>, hash_span: impl Fn(&Pool, &Walk, Option<&FaultedPages>) -> Read<u64>,
+    use_draw: impl FnOnce(&Pool, &Walk, &Member, &Run, Option<&FaultedPages>) -> T,
 ) -> Option<T> {
     CURRENT.with_borrow(|current| {
         if worker_probe.is_some() {
@@ -1862,7 +2082,7 @@ pub(in crate::gpu) fn begin_draw(at: u64, worker: bool) -> Option<DrawScope> {
     let active = epoch();
     if active == 0 { return None; }
     let _cost = PacketTimer::start(Phase::PacketHandover, active);
-    with_draw(at, Some(worker), |_, _, member, _| member.consumed.load(Acquire) == 0).filter(|&fresh| fresh)?;
+    with_draw(at, Some(worker), |_, _, member, _, _| member.consumed.load(Acquire) == 0).filter(|&fresh| fresh)?;
     let current = Lower { at, compared: false, operands: None, initiator: None, decoded: None, bind: [Bind::Absent; 2] };
     Some(DrawScope(LOWER.with(|lower| lower.replace(Some(current)))))
 }
@@ -1988,7 +2208,7 @@ struct FieldVerdict {
     different: bool,
 }
 
-fn fields(pool: &Pool, walk: &Walk, member: &Member, run: &Run, lower: Lower, draw: DrawEvidence) -> FieldVerdict {
+fn fields(pool: &Pool, walk: &Walk, member: &Member, run: &Run, lower: Lower, draw: DrawEvidence, pages: Option<&FaultedPages>) -> FieldVerdict {
     let colours = draw.rendering.map(|render| render.colors);
     let pass = walk.values.pass;
     let missing = Err(Gap::Lower);
@@ -2058,7 +2278,7 @@ fn fields(pool: &Pool, walk: &Walk, member: &Member, run: &Run, lower: Lower, dr
     if let (Ok(raster), Ok(expected), Some(decoded)) = (run.raster, scales, decoded)
         && expected != [decoded.biases[0], decoded.biases[2]]
     {
-        pool.note_bias_example(raster, expected, decoded.biases);
+        pool.note_bias_example(raster, expected, decoded.biases, walk.epoch, pages);
     }
     record(26, scales.map(Value::Pair),
         actual(decoded.map(|d| Value::Pair([d.biases[0], d.biases[2]]))), false);
@@ -2115,14 +2335,14 @@ fn fields(pool: &Pool, walk: &Walk, member: &Member, run: &Run, lower: Lower, dr
 pub(in crate::gpu) fn compare_draw(draw: DrawEvidence) {
     let Some(lower) = LOWER.with(|lower| lower.get()) else { return; };
     let _cost = PacketTimer::start(Phase::PacketHandover, epoch());
-    with_draw(lower.at, None, |pool, walk, member, run| {
-        if compare_member(pool, walk, member, run, lower, draw) {
+    with_draw(lower.at, None, |pool, walk, member, run, pages| {
+        if compare_member(pool, walk, member, run, lower, draw, pages) {
             LOWER.with(|local| local.set(Some(Lower { compared: true, ..lower })));
         }
     });
 }
 
-fn compare_member(pool: &Pool, walk: &Walk, member: &Member, run: &Run, lower: Lower, draw: DrawEvidence) -> bool {
+fn compare_member(pool: &Pool, walk: &Walk, member: &Member, run: &Run, lower: Lower, draw: DrawEvidence, pages: Option<&FaultedPages>) -> bool {
     if draw.clear_substitution {
         pool.totals.reach.clear_substitution.fetch_add(1, Relaxed);
         return false;
@@ -2137,7 +2357,7 @@ fn compare_member(pool: &Pool, walk: &Walk, member: &Member, run: &Run, lower: L
     pool.totals.handed_over.fetch_add(1, Relaxed);
     let verdict = {
         let _cost = PacketTimer::start(Phase::PacketCompare, walk.epoch);
-        fields(pool, walk, member, run, lower, draw)
+        fields(pool, walk, member, run, lower, draw, pages)
     };
     let mut flags = MEMBER_CLAIMED;
     if verdict.readable.is_ok() {
@@ -2240,11 +2460,12 @@ fn label_old<'a>(field: &str, comparison: &'a str, clean: bool) -> [&'a str; 3] 
 }
 
 impl Pool {
-    fn note_bias_example(&self, raster: RasterValue, expected: [u32; 2], decoded: [u32; 4]) {
+    fn note_bias_example(&self, raster: RasterValue, expected: [u32; 2], decoded: [u32; 4], epoch: u64, pages: Option<&FaultedPages>) {
         let index = self.examples_used.fetch_add(1, Relaxed);
         self.example_cap.see(index + 1);
         let Some(slot) = self.examples.get(index) else { self.example_cap.hit(); return; };
         let memory = Memory::current();
+        let memory = if pages.is_some() { memory.with_armed(self, epoch, pages) } else { memory };
         let image = crate::jobidle::image_base();
         let template = |offset| memory.read::<12>(image, offset).map(|words| [dword(&words, 0), dword(&words, 8)]);
         slot.write(BiasExample {
@@ -2401,6 +2622,7 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, compariso
     let _ = writeln!(out, "NPASS PACKET_MATCH label={label} sealed={walks_sealed} matched={matched} unmatched={unmatched} hash_equal={hash_equal} hash_different={hash_different} handed_over={handed_over}");
     render_bindings(pool, label, out);
     totals.reach.render(label, out);
+    totals.k2.render(out, label, pool.faulted_pages_cap.peak.load(Relaxed));
     render_bias_examples(pool, label, out);
     render_read_failures(pool, label, out);
     pool.caps(out, label);
@@ -2479,12 +2701,13 @@ pub(in crate::gpu) fn consume_bindings(
     if !lower_active() { return; }
     let Some(mut lower) = LOWER.with(|value| value.get()) else { return; };
     let _cost = PacketTimer::start(Phase::PacketHandover, epoch());
-    with_draw(lower.at, None, |pool, _, _, run| {
+    with_draw(lower.at, None, |pool, walk, _, run, pages| {
         let Ok(root) = run.root else { return; };
         if root.guards.contains(&Guard::Stale) || !root.guards.contains(&Guard::Consumed) { return; }
         let same_generation = forward_at_wait == crate::gpu::forward::generation();
         let stages = [(Some(vs), waited_vs.filter(|_| same_generation)), (ps, waited_ps.filter(|_| same_generation))];
         let memory = Memory::current().for_site(pool, ReadSite::BindDestination);
+        let memory = if pages.is_some() { memory.with_armed(pool, walk.epoch, pages) } else { memory };
         // TRACE-5A Â§2: the proven constants slices and the captured 0x2d0-byte resource table.
         for (i, (bit, regions)) in [(1, &[(0x2a0, 16), (0x978, 4)][..]), (8, &[(0, 0x2d0)][..])]
             .into_iter().enumerate()
@@ -2610,13 +2833,103 @@ mod tests {
     }
 
     fn fixture_compare(at: u64, fail_hash: Option<u64>, worker: bool) -> bool {
-        with_current_draw(at, FIXTURE_EPOCH, Some(worker), |walk| {
+        with_current_draw(at, FIXTURE_EPOCH, Some(worker), |_, walk, _| {
             if fail_hash == Some(walk.hash) { Err(Gap::Read) } else { Ok(walk.hash) }
-        }, |pool, walk, member, run| {
+        }, |pool, walk, member, run, _| {
             if member.consumed.load(Acquire) != 0 { return false; }
             let lower = Lower { at, compared: false, operands: None, initiator: None, decoded: None, bind: [Bind::Absent; 2] };
-            compare_member(pool, walk, member, run, lower, DrawEvidence::cached(None))
+            compare_member(pool, walk, member, run, lower, DrawEvidence::cached(None), None)
         }).unwrap_or(false)
+    }
+
+    #[test]
+    fn k2_counts_guarded_results_and_memoizes_only_in_the_walk() {
+        let totals = K2Totals::default();
+        totals.reset(FIXTURE_EPOCH);
+        let pages = FaultedPages::new();
+        let cap = Cap::new();
+        let access = K2Access { totals: &totals, cap: &cap, epoch: FIXTURE_EPOCH, pages: Some(&pages) };
+        let host_copies = std::cell::Cell::new(0);
+        let run = |access: &K2Access, start, len, protected, outcome| {
+            let mut observation = WalkCopyObservation::default();
+            let result = crate::mem::checked_armed_walk_copy(
+                start, len, || true, |_, _| true, |_, _| protected, access, &mut observation,
+                || { host_copies.set(host_copies.get() + 1); outcome },
+            );
+            (result, observation)
+        };
+        let armed = Some((0x1000, false));
+        assert_eq!(run(&access, 0x1234, 4, armed, Ok(())).0, Ok(()));
+        assert_eq!(totals.budget.load(Relaxed) as u32, 0);
+        let (failed, observation) = run(&access, 0x1ffe, 4, armed, Err(0x2000));
+        assert_eq!(failed, Err(GuestCopyError::Fault));
+        assert_eq!(observation.fault, Some(0x2000));
+        assert_eq!(pages.known(0x1ffe, 0x2002), Some(0x2000));
+        assert_eq!(pages.known(0x1234, 0x1238), None);
+        assert_eq!(run(&access, 0x2001, 2, Some((0x2000, false)), Ok(())).0, Err(GuestCopyError::Fault));
+        assert_eq!(host_copies.get(), 2);
+        let (held, observation) = run(&access, 0x1ffe, 4, Some((0x2000, true)), Ok(()));
+        assert_eq!(held, Err(GuestCopyError::Armed));
+        assert_eq!(ReadKind::classify(held.unwrap_err(), observation.refusal), ReadKind::Held);
+        assert_eq!(host_copies.get(), 2);
+
+        let next_pages = FaultedPages::new();
+        let next = K2Access { pages: Some(&next_pages), ..access };
+        assert_eq!(run(&next, 0x2001, 2, Some((0x2000, false)), Ok(())).0, Ok(()));
+        assert_eq!(host_copies.get(), 3);
+        // An initially unarmed read can race a protection change. Remember
+        // the fault locally without charging the armed-attempt counters.
+        assert_eq!(run(&next, 0x4000, 4, None, Err(0x4000)).0, Err(GuestCopyError::Fault));
+        assert_eq!(run(&next, 0x4001, 2, None, Ok(())).0, Err(GuestCopyError::Fault));
+        assert_eq!(host_copies.get(), 4);
+        let mut out = String::new();
+        totals.render(&mut out, "K2", cap.peak.load(Relaxed));
+        assert_eq!(out, "NPASS PACKET_K2 label=K2 armed_attempts=4 read_ok=2 fault=2 budget_skipped=0 budget=2000 budget_hit=0 faulted_pages_high=1\n");
+    }
+
+    #[test]
+    fn k2_caps_faults_at_the_stretch_budget_and_counts_skipped_ranges() {
+        let totals = K2Totals::default();
+        totals.reset(FIXTURE_EPOCH);
+        let cap = Cap::new();
+        let pages = FaultedPages::new();
+        let access = K2Access { totals: &totals, cap: &cap, epoch: FIXTURE_EPOCH, pages: Some(&pages) };
+        std::thread::scope(|scope| {
+            for worker in 0..4 {
+                scope.spawn(move || {
+                    for i in (worker..FAULTED_PAGES).step_by(4) {
+                        let start = 0x1000 + (i as u64 * 0x1000);
+                        assert!(matches!(access.choose(start, start + 1, true), WalkArmChoice::Copy));
+                        access.completed(true, Err(start));
+                    }
+                });
+            }
+        });
+        assert!(pages.full());
+        // The original walk has reached its list cap. A second walk has
+        // space, but both must decline another armed fault in this arm.
+        let address = (FAULTED_PAGES as u64 + 1) * 0x1000;
+        assert!(matches!(access.choose(address, address + 1, true), WalkArmChoice::Refuse));
+        assert!(matches!(access.choose(0x1000, 0x1001, true), WalkArmChoice::Refuse));
+        let next_pages = FaultedPages::new();
+        let next = K2Access { pages: Some(&next_pages), ..access };
+        assert!(matches!(next.choose(address, address + 1, true), WalkArmChoice::Refuse));
+        assert!(matches!(next.choose(address, address + 1, false), WalkArmChoice::Copy));
+        let mut out = String::new();
+        totals.render(&mut out, "K2", cap.peak.load(Relaxed));
+        assert_eq!(out, "NPASS PACKET_K2 label=K2 armed_attempts=2003 read_ok=0 fault=2000 budget_skipped=3 budget=2000 budget_hit=1 faulted_pages_high=2000\n");
+        out.clear();
+        cap.render(&mut out, "K2", "faulted_pages", FAULTED_PAGES);
+        assert_eq!(out, "NPASS PACKET_CAP label=K2 table=faulted_pages size=2000 hits=2 high_water=2000\n");
+
+        totals.reset(FIXTURE_EPOCH + 1);
+        let in_flight = K2Access { epoch: FIXTURE_EPOCH + 1, ..next };
+        assert!(matches!(in_flight.choose(address, address + 1, true), WalkArmChoice::Copy));
+        totals.reset(FIXTURE_EPOCH + 2);
+        in_flight.completed(true, Err(address));
+        out.clear();
+        totals.render(&mut out, "K", 0);
+        assert_eq!(out, "NPASS PACKET_K2 label=K armed_attempts=0 read_ok=0 fault=0 budget_skipped=0 budget=2000 budget_hit=0 faulted_pages_high=0\n");
     }
 
     #[test]
@@ -2836,7 +3149,7 @@ mod tests {
         let memory = Memory::fixture(&|_, _| None);
         let mut word = [0; 4];
         let tracked = memory.for_site(&pool, ReadSite::Record);
-        assert_eq!(tracked.copy(0x1234, &mut word), Err(GuestCopyError::Fault));
+        assert_eq!(tracked.copy(0x1234, &mut word), Err(CopyFailure { address: 0x1234, error: GuestCopyError::Fault }));
         assert_eq!(pool.read_failures[ReadSite::Record as usize][ReadKind::Fault as usize].count.load(Relaxed), 1);
         assert_eq!(pool.read_failures[ReadSite::Settle as usize][ReadKind::Fault as usize].count.load(Relaxed), 0);
         assert_eq!(ReadKind::classify(GuestCopyError::Armed, Some((0x1000, true))), ReadKind::Held);
@@ -2935,7 +3248,7 @@ mod tests {
         };
         let lower = Lower { at: 1, compared: false, operands: None, initiator: None, decoded: Some(decoded), bind: [Bind::Absent; 2] };
         let draw = DrawEvidence::cached(None);
-        let readable = fields(&pool, &walk, &member, &run, lower, draw).readable;
+        let readable = fields(&pool, &walk, &member, &run, lower, draw, None).readable;
         assert_eq!(readable, Err(Gap::Header));
         note_member_readability(&pool, rva, readable);
         assert_eq!(pool.caller(rva).unwrap().reasons[Gap::Header.index()].load(Relaxed), 1);
@@ -2945,7 +3258,7 @@ mod tests {
         let full_pixel = PacketHeader { inputs: Some(0), complete: true, ..pixel };
         let readable_run = Run { stages: [Ok(Some(vertex)), Ok(Some(full_pixel))], ..run };
         let lower_without_format = Lower { decoded: None, ..lower };
-        let readable = fields(&pool, &walk, &member, &readable_run, lower_without_format, draw).readable;
+        let readable = fields(&pool, &walk, &member, &readable_run, lower_without_format, draw, None).readable;
         assert_eq!(readable, Ok(()));
         note_member_readability(&pool, rva, readable);
         assert_eq!(pool.totals.readable.load(Relaxed), 1);
@@ -2962,7 +3275,7 @@ mod tests {
 
         let partially_read = PacketHeader { complete: false, ..full_pixel };
         let partial_run = Run { stages: [Ok(Some(vertex)), Ok(Some(partially_read))], ..run };
-        assert_eq!(fields(&pool, &walk, &member, &partial_run, lower, draw).readable, Err(Gap::Header));
+        assert_eq!(fields(&pool, &walk, &member, &partial_run, lower, draw, None).readable, Err(Gap::Header));
     }
 
     #[test]

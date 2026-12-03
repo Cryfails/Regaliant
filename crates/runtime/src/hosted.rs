@@ -629,6 +629,13 @@ pub(crate) fn first_armed_page(start: u64, end: u64) -> Option<(u64, bool)> {
     None
 }
 
+/// First held page in a table-checked walk range. A held page's memory
+/// belongs to the old core's release path, even if it is readable to the CPU.
+pub(crate) fn first_held_page(start: u64, end: u64) -> Option<u64> {
+    let s = shared()?;
+    (start & !(PAGE - 1)..end).step_by(PAGE as usize).find(|&page| is_held(s, page))
+}
+
 pub(crate) fn register_walk_copy(ip: u64) -> bool {
     if let Some(s) = shared() {
         s.walk_copy_ip.store(ip, Ordering::Release);

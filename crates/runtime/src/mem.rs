@@ -2527,12 +2527,14 @@ core::arch::global_asm!(
     "rep movsb",
     "ret",
     "ds_walk_copy_abort:",
-    "xor eax, eax",
+    // RIP alone is changed by the handler. RCX still holds the number
+    // of source bytes left at the faulting rep movsb.
+    "lea rax, [rcx + 1]",
     "ret",
 );
 
 unsafe extern "sysv64" {
-    fn ds_walk_copy(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    fn ds_walk_copy(dst: *mut u8, src: *const u8, len: usize) -> usize;
     fn ds_walk_copy_load();
     fn ds_walk_copy_abort();
 }
@@ -2586,6 +2588,109 @@ pub(crate) fn copy_checked_walk_observed(
     }, |copy| copy())
 }
 
+pub(crate) enum WalkArmChoice {
+    Copy,
+    Refuse,
+    KnownFault(u64),
+}
+
+pub(crate) trait WalkArmPolicy {
+    /// Called after the table and generation checks, and only if no page
+    /// is held. An armed Copy decision reserves one possible fault.
+    fn choose(&self, start: u64, end: u64, armed: bool) -> WalkArmChoice;
+    fn completed(&self, armed: bool, result: Result<(), u64>);
+}
+
+#[derive(Default)]
+pub(crate) struct WalkCopyObservation {
+    pub(crate) refusal: Option<(u64, bool)>,
+    pub(crate) fault: Option<u64>,
+}
+
+fn walk_protection(start: u64, end: u64) -> Option<(u64, bool)> {
+    crate::hosted::first_held_page(start, end).map(|page| (page, true))
+        .or_else(|| crate::hosted::first_armed_page(start, end))
+}
+
+pub(crate) fn copy_checked_walk_armed(
+    start: u64, bytes: &mut [u8], expected_mapping: u64,
+    policy: &impl WalkArmPolicy, observation: &mut WalkCopyObservation,
+) -> Result<(), GuestCopyError> {
+    use std::sync::atomic::Ordering::Acquire;
+    if WALK_COPY_IP.load(Acquire) == 0 { return Err(GuestCopyError::Fault); }
+    checked_armed_walk_copy(
+        start, bytes.len(),
+        || MAP_GEN.load(Acquire) == expected_mapping && WALK_PUBLISHING_GEN.load(Acquire) != expected_mapping,
+        |start, end| rg_table(start, end) == Some(true),
+        walk_protection,
+        policy, observation,
+        // SAFETY: the whole source range was checked by the guest table,
+        // and the registered probe catches a read fault before servicing.
+        || unsafe { guarded_walk_transfer(start, bytes) },
+    )
+}
+
+/// SAFETY: the caller must have installed a handler for ds_walk_copy_load
+/// and must own the destination and allow the requested source reads.
+unsafe fn guarded_walk_transfer(start: u64, bytes: &mut [u8]) -> Result<(), u64> {
+    let result = unsafe { ds_walk_copy(bytes.as_mut_ptr(), start as *const u8, bytes.len()) };
+    if result == 1 { return Ok(()); }
+    let remaining = result.saturating_sub(1);
+    let offset = bytes.len().checked_sub(remaining).filter(|&offset| offset < bytes.len()).unwrap_or(0);
+    Err(start + offset as u64)
+}
+
+pub(crate) fn checked_armed_walk_copy(
+    start: u64, len: usize,
+    generation_matches: impl Fn() -> bool,
+    table: impl FnOnce(u64, u64) -> bool,
+    protection: impl Fn(u64, u64) -> Option<(u64, bool)>,
+    policy: &impl WalkArmPolicy, observation: &mut WalkCopyObservation,
+    copy: impl FnOnce() -> Result<(), u64>,
+) -> Result<(), GuestCopyError> {
+    let end = walk_copy_end(start, len)?;
+    if !generation_matches() { return Err(GuestCopyError::Generation); }
+    let readable = table(start, end);
+    let before = if readable { protection(start, end) } else { None };
+    if !generation_matches() { return Err(GuestCopyError::Generation); }
+    if !readable { return Err(GuestCopyError::Table); }
+    if before.is_some_and(|(_, held)| held) {
+        observation.refusal = before;
+        return Err(GuestCopyError::Armed);
+    }
+    let armed = before.is_some();
+    match policy.choose(start, end, armed) {
+        WalkArmChoice::Copy => {}
+        WalkArmChoice::Refuse => {
+            observation.refusal = before;
+            return Err(GuestCopyError::Armed);
+        }
+        WalkArmChoice::KnownFault(address) => {
+            observation.fault = Some(address);
+            return Err(GuestCopyError::Fault);
+        }
+    }
+    let copied = copy();
+    policy.completed(armed, copied);
+    let after = if copied.is_ok() { protection(start, end).filter(|(_, held)| *held) } else { None };
+    if !generation_matches() { return Err(GuestCopyError::Generation); }
+    if let Err(address) = copied {
+        observation.fault = Some(address);
+        return Err(GuestCopyError::Fault);
+    }
+    if after.is_some() {
+        observation.refusal = after;
+        return Err(GuestCopyError::Armed);
+    }
+    Ok(())
+}
+
+fn walk_copy_end(start: u64, len: usize) -> Result<u64, GuestCopyError> {
+    let end = start.checked_add(len as u64).ok_or(GuestCopyError::Table)?;
+    if len == 0 || len > 2 * 1024 * 1024 { return Err(GuestCopyError::Table); }
+    Ok(end)
+}
+
 pub(crate) fn copy_checked_walk_measured(
     start: u64, bytes: &mut [u8], expected_mapping: u64, ticks: &std::cell::Cell<u64>,
 ) -> Result<(), GuestCopyError> {
@@ -2629,10 +2734,7 @@ fn checked_walk_copy(
     armed: impl Fn(u64, u64) -> bool,
     copy: impl FnOnce() -> bool,
 ) -> Result<(), GuestCopyError> {
-    let end = start.checked_add(len as u64).ok_or(GuestCopyError::Table)?;
-    if len == 0 || len > 2 * 1024 * 1024 {
-        return Err(GuestCopyError::Table);
-    }
+    let end = walk_copy_end(start, len)?;
     if !generation_matches() {
         return Err(GuestCopyError::Generation);
     }
@@ -2665,6 +2767,66 @@ fn checked_walk_copy(
 mod native_pass_walk_copy_tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn guarded_walk_transfer_reads_protected_bytes_and_returns_the_exact_fault() {
+        use windows_sys::Win32::System::Diagnostics::Debug::{
+            AddVectoredExceptionHandler, EXCEPTION_POINTERS, RemoveVectoredExceptionHandler,
+        };
+        use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, VirtualProtect};
+
+        unsafe extern "system" fn abort_probe(info: *mut EXCEPTION_POINTERS) -> i32 {
+            unsafe {
+                let record = &*(*info).ExceptionRecord;
+                if record.ExceptionAddress as usize == ds_walk_copy_load as *const () as usize
+                    && record.NumberParameters >= 2
+                    && walk_read_fault(record.ExceptionCode as u32, record.ExceptionInformation[0] as u64)
+                {
+                    (*(*info).ContextRecord).Rip = ds_walk_copy_abort as *const () as u64;
+                    -1
+                } else { 0 }
+            }
+        }
+        struct Fixture {
+            pages: *mut core::ffi::c_void,
+            handler: *mut core::ffi::c_void,
+        }
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                unsafe {
+                    if !self.handler.is_null() { RemoveVectoredExceptionHandler(self.handler); }
+                    if !self.pages.is_null() { VirtualFree(self.pages, 0, MEM_RELEASE); }
+                }
+            }
+        }
+        let fixture = Fixture {
+            pages: unsafe { VirtualAlloc(std::ptr::null(), 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) },
+            handler: unsafe { AddVectoredExceptionHandler(1, Some(abort_probe)) },
+        };
+        assert!(!fixture.pages.is_null());
+        assert!(!fixture.handler.is_null());
+        let base = fixture.pages as u64;
+        let second = base + 4096;
+        let mut old = 0;
+        unsafe {
+            (base as *mut u8).write(0x37);
+            assert_ne!(VirtualProtect(fixture.pages, 4096, PAGE_READONLY, &mut old), 0);
+            assert_ne!(VirtualProtect(second as *const _, 4096, PAGE_NOACCESS, &mut old), 0);
+        }
+        let mut word = [0; 4];
+        assert_eq!(unsafe { guarded_walk_transfer(base, &mut word) }, Ok(()));
+        assert_eq!(word[0], 0x37);
+        assert_eq!(unsafe { guarded_walk_transfer(second - 2, &mut word) }, Err(second));
+        assert_eq!(unsafe { guarded_walk_transfer(second, &mut word) }, Err(second));
+    }
+
+    #[test]
+    fn strict_walk_copy_still_declines_armed_and_held_ranges() {
+        for protected in [(0x1000, false), (0x2000, false), (0x3000, true)] {
+            assert_eq!(checked_walk_copy(protected.0, 4, || true, |_, _| true, |_, _| true,
+                || panic!("the strict path attempted a protected read")), Err(GuestCopyError::Armed));
+        }
+    }
 
     #[test]
     fn reads_in_table_and_rejects_outside_or_changed_mapping() {

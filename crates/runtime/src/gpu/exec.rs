@@ -12864,7 +12864,7 @@ fn replay_lane(lane: usize, specs: &[(u64, SubmitSpec)], mut steps: Vec<Step>) -
 
 fn observe_submit_result(specs: &[(u64, SubmitSpec)], ok: bool) {
     use super::native_pass::witness::BatchDisposition;
-    if super::native_pass::lifetimes_active() {
+    if super::native_pass::witness::submit_batches_active() {
         let state = if ok { BatchDisposition::Submitted } else { BatchDisposition::Failed };
         for (_, spec) in specs {
             if let Some(batch) = &spec.native {

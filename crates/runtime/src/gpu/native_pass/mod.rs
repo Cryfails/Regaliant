@@ -80,6 +80,7 @@ fn boot_request() -> &'static BootRequest {
             })),
         };
         let prepare = matches!(level, Some(1 | 3)) || std::env::var("DS_NATIVE_PASS_HOOKS").as_deref() == Ok("1");
+        crate::hle::libs::fiber::set_boot_diagnostics(prepare);
         BootRequest { level, prepare }
     })
 }

@@ -705,7 +705,7 @@ fn lines(label: &str, t: &Totals) -> String {
     let rows_proved = j[J_ROWS_0] + j[J_ROWS_1] + j[J_ROWS_2];
     let rows_unresolved = c[ROWS].saturating_sub(rows_proved);
     let draws_by_row = j[J_DRAWS_BY_ROW];
-    let complete = t.cut && j[J_SPANS] != 0
+    let complete = c[ROWS] != 0 && t.cut && j[J_SPANS] != 0
         && j[J_SPANS] == c[OPENED]
         && j[J_ROWS] == c[ROWS]
         && j[J_NO_ROW] == 0
@@ -713,9 +713,10 @@ fn lines(label: &str, t: &Totals) -> String {
         && j[J_UNEXECUTED] == 0
         && j[J_UNRESOLVED] == 0
         && rows_unresolved == 0;
+    let join_reason = if c[ROWS] == 0 { "no_rows" } else if complete { "none" } else { "incomplete" };
     let mut out = String::new();
     let _ = writeln!(out,
-        "NPASS FAM2 label={label} spans={} empty={} refused={refused} refused_by={} rows={} rows_0={} rows_1={} rows_2={} draws_in_spans={} draws_no_row={} rows_outside={} join_complete={} rows_marked={} rows_resolved_by_marker={} marks_dropped={} mark_blocks_full={} marker_refused={} rows_proved={rows_proved} rows_unresolved={rows_unresolved} draws_by_row={draws_by_row}",
+        "NPASS FAM2 label={label} spans={} empty={} refused={refused} refused_by={} rows={} rows_0={} rows_1={} rows_2={} draws_in_spans={} draws_no_row={} rows_outside={} join_complete={} rows_marked={} rows_resolved_by_marker={} marks_dropped={} mark_blocks_full={} marker_refused={} rows_proved={rows_proved} rows_unresolved={rows_unresolved} draws_by_row={draws_by_row} join_reason={join_reason}",
         c[ENTERED], c[EMPTY], by.join(","), c[ROWS], j[J_ROWS_0], j[J_ROWS_1], j[J_ROWS_2],
         j[J_DRAWS], j[J_NO_ROW], j[J_OUTSIDE], u8::from(complete),
         j[J_MARKED], j[J_BY_MARKER], j[J_MARKS_DROPPED], j[J_BLOCKS_FULL], t.marker_refused);
@@ -894,7 +895,7 @@ mod tests {
         join[J_DRAWS] = 12;
         let text = lines("L", &Totals { flips: 8, cut: true, cumulative, all_draws: Some(800), join, marker_refused: 0 });
         let rows: Vec<_> = text.lines().collect();
-        assert_eq!(rows[0], "NPASS FAM2 label=L spans=160 empty=40 refused=4 refused_by=fingerprint:1,bounds:0,generation:0,nested:3,missing_exit:0,full:0,patch:0 rows=800 rows_0=4 rows_1=0 rows_2=6 draws_in_spans=12 draws_no_row=0 rows_outside=0 join_complete=0 rows_marked=0 rows_resolved_by_marker=0 marks_dropped=0 mark_blocks_full=0 marker_refused=0 rows_proved=10 rows_unresolved=790 draws_by_row=0");
+        assert_eq!(rows[0], "NPASS FAM2 label=L spans=160 empty=40 refused=4 refused_by=fingerprint:1,bounds:0,generation:0,nested:3,missing_exit:0,full:0,patch:0 rows=800 rows_0=4 rows_1=0 rows_2=6 draws_in_spans=12 draws_no_row=0 rows_outside=0 join_complete=0 rows_marked=0 rows_resolved_by_marker=0 marks_dropped=0 mark_blocks_full=0 marker_refused=0 rows_proved=10 rows_unresolved=790 draws_by_row=0 join_reason=incomplete");
         assert_eq!(rows[1], "NPASS FAM2 SHARE label=L fam2_draws_per_flip=12.500 all_draws_per_flip=100.000 share=0.125000 spans_per_flip=20.000 rows_per_flip=100.000");
         assert_eq!(share(0, 0), None);
         assert_eq!(share(1, 4), Some(0.25));
@@ -902,7 +903,10 @@ mod tests {
             flips: 8, cut: false, cumulative: [0; FIELDS], all_draws: None, join: [0; J_FIELDS], marker_refused: 0,
         });
         assert!(none.contains("fam2_draws_per_flip=unavailable all_draws_per_flip=unavailable share=unavailable "));
-        assert!(none.contains("join_complete=0"));
+        let main = none.lines().next().unwrap();
+        assert!(main.contains(" rows=0 "));
+        assert!(main.contains(" join_complete=0 "));
+        assert!(main.ends_with(" join_reason=no_rows"));
     }
 
     #[test]
@@ -923,7 +927,7 @@ mod tests {
         let text = lines("L", &Totals { flips: 8, cut: true, cumulative, all_draws: Some(9), join, marker_refused: 2 });
         let first = text.lines().next().unwrap();
         assert!(first.ends_with(
-            "join_complete=1 rows_marked=3 rows_resolved_by_marker=5 marks_dropped=1 mark_blocks_full=4 marker_refused=2 rows_proved=5 rows_unresolved=0 draws_by_row=0"
+            "join_complete=1 rows_marked=3 rows_resolved_by_marker=5 marks_dropped=1 mark_blocks_full=4 marker_refused=2 rows_proved=5 rows_unresolved=0 draws_by_row=0 join_reason=none"
         ));
         // The marker resolved every row, so only its own cells moved.
         assert!(first.contains("rows_0=3 rows_1=2 rows_2=0 draws_in_spans=2"));

@@ -36,6 +36,7 @@ use crate::{reg, sysv_on_guest_stack as sysv};
 use parking_lot::Mutex;
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 const FIBER_MAGIC: u64 = 0x5245_4249_4653_4400; // "\0DSFIBER"
 const ERR_NULL: i32 = 0x8059_0001u32 as i32;
@@ -209,6 +210,12 @@ pub unsafe fn on_host_stack<R, F: FnOnce() -> R>(fiber: u64, f: F) -> R {
     }
 }
 
+static BOOT_DIAGNOSTICS: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_boot_diagnostics(prepared: bool) {
+    BOOT_DIAGNOSTICS.store(prepared, Relaxed);
+}
+
 static LIVE_HOST_STACKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static REINIT_LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -232,8 +239,9 @@ pub(crate) fn host_stack_memory() -> (usize, usize) {
 
 unsafe fn free_host_stack(base: u64) {
     use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
-    if unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) } != 0 {
-        LIVE_HOST_STACKS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    let freed = unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+    if BOOT_DIAGNOSTICS.load(Relaxed) && freed != 0 {
+        LIVE_HOST_STACKS.fetch_sub(1, Relaxed);
     }
 }
 
@@ -247,7 +255,9 @@ pub(crate) unsafe extern "win64" fn allocate_host_stack(fiber: u64) {
         }
         *field(fiber, OBJ_ALT_BASE) = base;
         *field(fiber, OBJ_ALT_TOP) = base + ALT_SIZE;
-        LIVE_HOST_STACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if BOOT_DIAGNOSTICS.load(Relaxed) {
+            LIVE_HOST_STACKS.fetch_add(1, Relaxed);
+        }
     }
 }
 
@@ -703,17 +713,17 @@ sysv! {
             }
         }
         crate::info!("fiber {fiber:#x} '{}' entry {} ctx {ctx:#x}+{ctx_size:#x}", f.name, crate::loader::describe_addr(entry));
-        let (prior, first_live_reinit) = with(|m| {
-            let first_live_reinit = m.contains_key(&fiber) && *field(fiber, OBJ_ALT_BASE) != 0
-                && REINIT_LIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0;
+        let prior = with(|m| {
+            if BOOT_DIAGNOSTICS.load(Relaxed) && m.contains_key(&fiber) && *field(fiber, OBJ_ALT_BASE) != 0
+                && REINIT_LIVE.fetch_add(1, Relaxed) == 0
+            {
+                FIRST_REINIT_ADDRESS.store(fiber, Relaxed);
+            }
             std::ptr::write_bytes(fiber as *mut u8, 0, 0x100);
             *(fiber as *mut u64) = FIBER_MAGIC;
             *((fiber + OBJ_RSP) as *mut u64) = rsp;
-            (m.insert(fiber, f), first_live_reinit)
+            m.insert(fiber, f)
         });
-        if first_live_reinit {
-            FIRST_REINIT_ADDRESS.store(fiber, std::sync::atomic::Ordering::Relaxed);
-        }
         if let Some(prior) = prior {
             np::cancel_fiber(prior.np_generation);
         }
@@ -860,6 +870,22 @@ mod native_pass_tests {
 
     #[test]
     fn only_a_live_fiber_with_a_host_stack_counts_on_reinit() {
+        const CHILD: &str = "NPASS_FIBER_CENSUS_TEST";
+        let Ok(mode) = std::env::var(CHILD) else {
+            let (_, test) = concat!(module_path!(), "::only_a_live_fiber_with_a_host_stack_counts_on_reinit")
+                .split_once("::").unwrap();
+            for mode in ["0", "1"] {
+                let result = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", test, "--nocapture"]).env(CHILD, mode)
+                    .env("DS_NATIVE_PASS_HOOKS", mode).env_remove("DS_NATIVE_PASS")
+                    .output().unwrap();
+                assert!(result.status.success(), "{} {:?}", String::from_utf8_lossy(&result.stdout), result.status);
+            }
+            return;
+        };
+        let enabled = mode == "1";
+        assert_eq!(np::requested_at_boot(), enabled);
+        let count = usize::from(enabled);
         let mut object = [0u128; 16];
         let mut context = [0u128; 128];
         let fiber = object.as_mut_ptr() as u64;
@@ -869,19 +895,22 @@ mod native_pass_tests {
                 size_of::<[u128; 128]>() as u64, 0, 0)
         };
         let start = reinit_live();
+        let (stacks, bytes) = host_stack_memory();
         assert_eq!(init(), 0);
         unsafe { allocate_host_stack(fiber) };
+        assert_eq!(host_stack_memory(), (stacks + count, bytes + count * ALT_SIZE as usize));
         let original_stack = unsafe { *field(fiber, OBJ_ALT_BASE) };
         assert_ne!(original_stack, 0);
         assert_eq!(init(), 0);
-        assert_eq!(reinit_live(), start + 1);
+        assert_eq!(reinit_live(), start + count);
         // Only the fixture cleans up the stack that lost its object pointer.
         unsafe { free_host_stack(original_stack) };
         unsafe { allocate_host_stack(fiber) };
         assert_eq!(unsafe { sceFiberFinalize(fiber) }, 0);
         assert_eq!(init(), 0);
-        assert_eq!(reinit_live(), start + 1);
+        assert_eq!(reinit_live(), start + count);
         assert_eq!(unsafe { sceFiberFinalize(fiber) }, 0);
+        assert_eq!(host_stack_memory(), (stacks, bytes));
     }
 }
 

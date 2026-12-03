@@ -113,8 +113,8 @@ impl Row {
     }
 }
 
-pub(in crate::gpu::native_pass) fn arm(epoch: u64) {
-    let storage = STORAGE.get_or_init(|| Storage {
+fn storage() -> &'static Storage {
+    STORAGE.get_or_init(|| Storage {
         shards: (0..THREADS)
             .map(|_| Shard {
                 owner: AtomicU64::new(0),
@@ -130,7 +130,15 @@ pub(in crate::gpu::native_pass) fn arm(epoch: u64) {
         next_page: AtomicU64::new(0),
         drops: AtomicU64::new(0),
         no_thread: AtomicU64::new(0),
-    });
+    })
+}
+
+pub(super) fn prepare() {
+    storage();
+}
+
+pub(in crate::gpu::native_pass) fn arm(epoch: u64) {
+    let storage = storage();
     storage.drops.store(epoch << 32, Relaxed);
     storage.no_thread.store(0, Relaxed);
     textures::arm();

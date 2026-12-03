@@ -516,7 +516,7 @@ pub(super) fn render(
     let phase_qpc: u64 = phases_in_total().filter_map(|phase| phase_ticks[phase as usize]).sum();
     let total_us = || us(setter_tsc, tsc_hz) + us(phase_qpc, hz) - us(counter_qpc, hz);
     let accounting = (|| {
-        if !valid { return Err("incomplete_window"); }
+        if !window.complete || !valid { return Err("incomplete_window"); }
         if missing_sites != 0 || measured_sites == 0 { return Err("reader_site_unavailable"); }
         if missing_phases != 0 { return Err("phase_unavailable"); }
         if delta(THREAD_LOSS) != Some(0) { return Err("thread_capacity"); }
@@ -535,8 +535,11 @@ pub(super) fn render(
         }
         if check != [setter_tsc, phase_qpc, counter_qpc] { return Err("thread_cut_mismatch"); }
         let sampled = [Phase::MemberVersion, Phase::Projection, Phase::Submission].into_iter()
+            .chain(window.cull_join.then_some(Phase::CullSeal))
             .map(|phase| phase_ticks[phase as usize].unwrap()).sum::<u64>();
-        Ok((total_us(), us(sampled, hz), largest))
+        let total = total_us();
+        measured_rate(total, flips)?;
+        Ok((total, us(sampled, hz), largest))
     })();
     let full = (|| {
         if !window.complete { return Err("incomplete_window"); }
@@ -550,13 +553,17 @@ pub(super) fn render(
         sample_cost((total - sampled) / 1000.0, sampled / 1000.0, window.eligible, window.sampled, flips)
             .ok_or("zero_denominator")
     })();
-    let (measured, largest, share) = match accounting {
+    let (measured, measured_reason, largest, share) = match accounting {
         Ok((total, _, largest)) => (
-            format!("{:.3}", total / flips as f64),
+            display_rate(total / flips as f64),
+            "none",
             format!("{:.3}", largest / flips as f64),
-            if total > 0.0 { format!("{:.3}", 100.0 * largest / total) } else { "unavailable".into() },
+            format!("{:.3}", 100.0 * largest / total),
         ),
-        _ => ("unavailable".into(), "unavailable".into(), "unavailable".into()),
+        Err(reason) => (
+            "unavailable".into(), if reason == "no_reader_work" { reason } else { "incomplete" },
+            "unavailable".into(), "unavailable".into(),
+        ),
     };
     let partial = if valid && hz != 0 && tsc_hz != 0 && (measured_sites != 0 || missing_phases < phases_in_total().count()) {
         format!("{:.3}", total_us() / flips as f64)
@@ -572,11 +579,26 @@ pub(super) fn render(
         (true, Ok((_, "measured")), Ok(_)) => "fail",
         _ => "unavailable",
     };
-    let _ = writeln!(out, "NPASS COST label={label} group=reader_total predict_full_ms={display} predict_full_status={status} reason={reason} measured_us_per_flip={measured} largest_thread_us={largest} largest_thread_share={share} partial_us_per_flip={partial} missing_sites={missing_sites} missing_phases={missing_phases} b7={b7}");
+    let _ = writeln!(out, "NPASS COST label={label} group=reader_total predict_full_ms={display} predict_full_status={status} reason={reason} measured_us_per_flip={measured} measured_reason={measured_reason} largest_thread_us={largest} largest_thread_share={share} partial_us_per_flip={partial} missing_sites={missing_sites} missing_phases={missing_phases} b7={b7}");
     CostResult {
         full_ms: full.ok().map(|(ms, _)| ms),
         member_ticks: member.unwrap_or_default(),
     }
+}
+
+fn measured_rate(total: f64, flips: usize) -> Result<f64, &'static str> {
+    if flips == 0 || !total.is_finite() {
+        return Err("incomplete_window");
+    }
+    if total <= 0.0 {
+        return Err("no_reader_work");
+    }
+    Ok(total / flips as f64)
+}
+
+fn display_rate(rate: f64) -> String {
+    let rounded = format!("{rate:.3}");
+    if rounded == "0.000" { rate.to_string() } else { rounded }
 }
 
 fn unavailable(out: &mut String, label: &str, name: &str, status: &str, reason: &str) {
@@ -588,6 +610,15 @@ fn unavailable(out: &mut String, label: &str, name: &str, status: &str, reason: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reader_measurement_requires_positive_work() {
+        assert_eq!(measured_rate(0.0, 8), Err("no_reader_work"));
+        assert_eq!(measured_rate(-1.0, 8), Err("no_reader_work"));
+        assert_eq!(measured_rate(10.0, 0), Err("incomplete_window"));
+        assert_eq!(display_rate(measured_rate(9.0, 8).unwrap()), "1.125");
+        assert!(display_rate(measured_rate(0.001, 8).unwrap()).parse::<f64>().unwrap() > 0.0);
+    }
 
     #[test]
     fn only_sampled_cost_is_scaled() {

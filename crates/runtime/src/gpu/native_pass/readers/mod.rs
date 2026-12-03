@@ -26,7 +26,7 @@ pub(super) fn receipt_memory() -> (super::memory::Usage, super::memory::Usage, s
     let (publications, a10_ring) = indirect::memory_usage();
     let registered: super::memory::Usage = [shader, blend, targets, depth, publications].into_iter().sum();
     let register = super::memory::Usage::new(sites::registration_entries(), registered.bytes());
-    let receipts = [registered, views, raster, a10_ring, proof::memory_usage()].into_iter().sum();
+    let receipts = [views, raster, a10_ring, proof::memory_usage()].into_iter().sum();
     (register, publications, a10_ring, receipts)
 }
 mod state;

@@ -1006,7 +1006,7 @@ mod observe_tests {
             assert_eq!(&p.image[8..21], &[0x90; 13]);
             assert_eq!(p.arena_usage(), (256, 0));
         };
-        install_title_then_native(&mut patcher, title, Some(native));
+        install_title_then_native(&mut patcher, title, Some(native), 0);
     }
 
 
@@ -1068,7 +1068,7 @@ mod observe_tests {
         p.patch_raw_fs_zero(code_end, &mut stats);
         let plan = prepare_native_pass(p.image_view(), false).unwrap();
         install_title_then_native(&mut p, |p| apply_title_fixes(p, &ranges, &FIXES, false, true, true),
-            Some(|p: &mut crate::patch::Patcher| install_native_pass(p, &ranges, plan, true)));
+            Some(|p: &mut crate::patch::Patcher| install_native_pass(p, &ranges, plan, true)), 0);
         assert_ne!(p.arena_usage().1, 0);
     }
 
@@ -1092,7 +1092,7 @@ mod observe_tests {
             });
             install_title_then_native(&mut patcher,
                 |p| apply_title_fixes(p, &[(0, 24)], &table, false, false, false),
-                None::<fn(&mut crate::patch::Patcher)>);
+                None::<fn(&mut crate::patch::Patcher)>, 0);
             return;
         }
         let (_, test) = concat!(module_path!(), "::native_pass_title_fix_failure_preserves_the_table_count")
@@ -1101,8 +1101,32 @@ mod observe_tests {
             .args(["--exact", test, "--nocapture"]).env(CHILD, "1").output().unwrap();
         let stderr = String::from_utf8_lossy(&result.stderr);
         assert!(result.status.success(), "{stderr}");
-        assert!(stderr.contains("TITLEFIX expected=3 installed=2"), "{stderr}");
+        assert!(stderr.contains("TITLEFIX expected=3 installed=2 rejected=1"), "{stderr}");
         assert!(stderr.contains("title fix 'mismatched fixture': unexpected bytes"), "{stderr}");
+    }
+
+    #[test]
+    fn native_pass_rejected_plan_is_counted_on_both_lines() {
+        const CHILD: &str = "NPASS_TITLE_REJECTED_PLAN_TEST";
+        if std::env::var_os(CHILD).is_some() {
+            let mut image = [0x90; 8];
+            let mut trampoline = [0; 64];
+            let mut patcher = crate::patch::Patcher {
+                image: &mut image, base: 0x1000, tls_slot_disp: 0, tramp_base: 0x2000,
+                tramp: &mut trampoline, tramp_used: 0, hook_allocator: None, native_arena: None,
+            };
+            install_title_then_native(&mut patcher, |_| (1, 1),
+                Some(|_: &mut crate::patch::Patcher| {}), 1);
+            return;
+        }
+        let (_, test) = concat!(module_path!(), "::native_pass_rejected_plan_is_counted_on_both_lines")
+            .split_once("::").unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"]).env(CHILD, "1").output().unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success(), "{stderr}");
+        assert!(stderr.contains("TITLEFIX expected=1 installed=1 rejected=1"), "{stderr}");
+        assert!(stderr.contains("NPASS ARENA installed=0 refused=0 rejected=1"), "{stderr}");
     }
 
     #[test]
@@ -1428,11 +1452,12 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
     }
     let shared_cb_init = observe_boot || selected(Some("DS_KCO"));
     let native = native_boot.then(|| prepare_native_pass(p.image_view(), shared_cb_init));
+    let rejected = usize::from(native.as_ref().is_some_and(Result::is_err));
     install_title_then_native(p, |p| apply_title_fixes(p, ranges, &FIXES, observe_boot, native_boot, stop_on_failure),
         native.map(|result| move |p: &mut crate::patch::Patcher| match result {
             Ok(plan) => install_native_pass(p, ranges, plan, stop_on_failure),
             Err((rva, reason)) => crate::gpu::native_pass::reject_site(rva, reason),
-        }));
+        }), rejected);
     crate::gpu::native_pass::memory::reserve(false, || 0);
     crate::gpu::native_pass::finish_startup_handover();
     // The idle job workers' sleep needs all three of its hooks.
@@ -1449,19 +1474,20 @@ fn install_title_then_native(
     p: &mut crate::patch::Patcher,
     install_titles: impl FnOnce(&mut crate::patch::Patcher) -> (usize, usize),
     install_native: Option<impl FnOnce(&mut crate::patch::Patcher)>,
+    rejected: usize,
 ) {
     let (expected, installed) = install_titles(p);
-    log_titlefix(p, expected, installed);
+    log_titlefix(p, expected, installed, expected - installed + rejected);
     if let Some(install_native) = install_native {
-        p.begin_native_arena();
+        p.begin_native_arena(rejected);
         install_native(p);
         p.finish_native_arena();
     }
 }
 
-fn log_titlefix(p: &crate::patch::Patcher, expected: usize, installed: usize) {
+fn log_titlefix(p: &crate::patch::Patcher, expected: usize, installed: usize, rejected: usize) {
     let (arena_used, arena_free) = p.arena_usage();
-    crate::info!("TITLEFIX expected={expected} installed={installed} arena_used={arena_used} arena_free={arena_free}");
+    crate::info!("TITLEFIX expected={expected} installed={installed} rejected={rejected} arena_used={arena_used} arena_free={arena_free}");
 }
 
 fn title_fix_failure(stop_on_failure: bool, message: std::fmt::Arguments<'_>) {
@@ -1518,7 +1544,7 @@ fn apply_title_fixes(
             None => p.image.get(f.offset..f.offset + f.from.0).map(fnv1a),
         };
         if actual_hash != Some(f.from.1) {
-            if stop_on_failure { log_titlefix(p, expected, installed); }
+            if stop_on_failure { log_titlefix(p, expected, installed, 1); }
             title_fix_failure(stop_on_failure, format_args!(
                 "title fix '{}': unexpected bytes at eboot+{:#x} (another title version?); not applied", f.name, f.offset
             ));
@@ -1593,7 +1619,7 @@ fn apply_title_fixes(
             }
             Ok(()) => {}
             Err(e) => {
-                if stop_on_failure { log_titlefix(p, expected, installed); }
+                if stop_on_failure { log_titlefix(p, expected, installed, 1); }
                 title_fix_failure(stop_on_failure, format_args!(
                     "title fix '{}' at eboot+{:#x}: {e}; not applied", f.name, f.offset
                 ));

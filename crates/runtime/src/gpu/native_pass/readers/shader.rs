@@ -428,7 +428,7 @@ impl<const N: usize> Registry<N> {
         self.loss.fetch_add(1, Ordering::AcqRel);
     }
 
-    fn begin(&self, creation: Creation, inserted: impl FnOnce(bool)) -> Result<Ticket, Loss> {
+    fn begin(&self, creation: Creation, displaced: impl FnOnce()) -> Result<Ticket, Loss> {
         let bucket = self.bucket(creation.header);
         bucket.update(|entries| {
             let prior = entries.iter().position(|entry| {
@@ -445,8 +445,10 @@ impl<const N: usize> Registry<N> {
             })).or_else(|| entries.iter().position(|entry| {
                 entry.is_some_and(|entry| entry.declaration == Some(Err(RETIRED)))
             })).ok_or(Loss::Full)?;
-            if entries[way].is_none() { self.occupied.fetch_add(1, Ordering::Relaxed); }
-            inserted(entries[way].is_none());
+            if entries[way].is_some_and(|entry| entry.declaration.is_some_and(|value| value.is_ok())) {
+                self.occupied.fetch_sub(1, Ordering::Relaxed);
+                displaced();
+            }
             let ticket = Ticket {
                 header: creation.header, epoch: creation.epoch, mapping: creation.mapping,
                 loss, way: way as u8,
@@ -461,7 +463,9 @@ impl<const N: usize> Registry<N> {
         })
     }
 
-    fn publish(&self, ticket: Ticket, value: Result<(Declaration, ProgramOrigin), TraceId>) -> Result<(), Loss> {
+    fn publish(
+        &self, ticket: Ticket, value: Result<(Declaration, ProgramOrigin), TraceId>, registered: impl FnOnce(),
+    ) -> Result<(), Loss> {
         let bucket = self.bucket(ticket.header);
         let way = usize::from(ticket.way);
         bucket.update(|entries| {
@@ -470,6 +474,10 @@ impl<const N: usize> Registry<N> {
                     && self.loss.load(Ordering::Acquire) == ticket.loss
             }).ok_or(Loss::Generation)?;
             entry.declaration = Some(value);
+            if value.is_ok() {
+                self.occupied.fetch_add(1, Ordering::Relaxed);
+                registered();
+            }
             bucket.live[way].store(ticket.generation, Ordering::Release);
             Ok(())
         }).unwrap_or(Err(Loss::Busy))
@@ -522,7 +530,7 @@ impl<const N: usize> Registry<N> {
     }
 
     fn discard(
-        &self, header: u64, epoch: u64, matches_owner: impl Fn(Creation) -> bool,
+        &self, header: u64, epoch: u64, matches_owner: impl Fn(Creation) -> bool, retired: impl FnOnce(),
     ) -> Result<bool, Loss> {
         let bucket = self.bucket(header);
         bucket.update(|entries| {
@@ -533,6 +541,10 @@ impl<const N: usize> Registry<N> {
                 })
             }) {
                 bucket.live[way].store(0, Ordering::Release);
+                if entry.as_ref().is_some_and(|entry| entry.declaration.is_some_and(|value| value.is_ok())) {
+                    self.occupied.fetch_sub(1, Ordering::Relaxed);
+                    retired();
+                }
                 entry.as_mut().unwrap().declaration = Some(Err(RETIRED));
                 true
             } else {
@@ -564,7 +576,7 @@ fn stamp(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), CaptureFai
         registry().invalidate();
         return Err(Loss::MissedObservation.into());
     }
-    let ticket = registry().begin(creation, |added| args.registered(1, added))?;
+    let ticket = registry().begin(creation, sites::remove_registration_entry)?;
     PENDING.set(Some((creation, ticket)));
     Ok(())
 }
@@ -576,7 +588,7 @@ fn registered(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), Captu
     }) else {
         // Capture can start while the call is in progress. The unmatched
         // header stays unknown. Keep receipts for other headers in this arm.
-        return match registry().discard(args.gpr(12), args.epoch, |_| true) {
+        return match registry().discard(args.gpr(12), args.epoch, |_| true, sites::remove_registration_entry) {
             Ok(false) => Ok(()),
             Ok(true) => Err(CaptureFailure { state_invalidated: true, ..Loss::MissedObservation.into() }),
             Err(why) => {
@@ -603,10 +615,7 @@ fn registered(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), Captu
     };
     let decoded = checked().map(|declaration| (declaration, origin)).ok_or(HEADER_READ);
     let _insert = PhaseTimer::start(Phase::ShaderInsert, args.epoch);
-    registry().publish(ticket, decoded)?;
-    if decoded.is_ok() {
-        args.registered(1, false);
-    }
+    registry().publish(ticket, decoded, || args.registered(1, true))?;
     Ok(())
 }
 
@@ -625,7 +634,7 @@ fn retire_bundle(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), Ca
             if header != 0 {
                 registry().discard(header, args.epoch, |owner| {
                     owner.bundle == bundle && owner.wrapper == wrapper
-                }).ok()?;
+                }, sites::remove_registration_entry).ok()?;
             }
             wrapper += 16;
         }
@@ -1257,30 +1266,32 @@ mod tests {
     fn recreation_retires_only_the_matching_generation() {
         let book = Registry::<4>::new();
         let first = creation(REGISTRATION_GENERATION);
-        let old = book.begin(first, |_| {}).unwrap();
+        let old = book.begin(first, || {}).unwrap();
+        assert_eq!(book.occupied.load(Ordering::Relaxed), 0);
         let original = Header::new(VERTEX).decode().unwrap();
         assert_eq!(book.lookup(H, Some(first.wrapper), 1, 7).unwrap_err().reason, "shader_create_incomplete");
-        book.publish(old, Ok((original, ORIGIN))).unwrap();
+        book.publish(old, Ok((original, ORIGIN)), || {}).unwrap();
         assert!(book.current(old, 7).is_ok());
         assert_eq!(book.lookup(H, Some(first.wrapper), 1, 7).unwrap(), (old, original, ORIGIN));
         assert_eq!(book.lookup(H, Some(first.wrapper), 2, 7).unwrap(), (old, original, ORIGIN));
         assert_eq!(book.lookup(H, Some(first.wrapper), 2, 8).unwrap_err(), REMAPPED);
-        let other = book.begin(Creation { header: H + 0x100, wrapper: first.wrapper + 16, ..first }, |_| {}).unwrap();
-        book.publish(other, Err(HEADER_READ)).unwrap();
-        assert!(!book.discard(H, REGISTRATION_GENERATION, |owner| owner.bundle == first.bundle + 16).unwrap());
+        let other = book.begin(Creation { header: H + 0x100, wrapper: first.wrapper + 16, ..first }, || {}).unwrap();
+        book.publish(other, Err(HEADER_READ), || panic!("failed decode is not registered")).unwrap();
+        assert_eq!(book.occupied.load(Ordering::Relaxed), 1);
+        assert!(!book.discard(H, REGISTRATION_GENERATION, |owner| owner.bundle == first.bundle + 16, || {}).unwrap());
         assert!(book.current(old, 7).is_ok());
-        assert!(book.discard(H, REGISTRATION_GENERATION, |owner| owner.wrapper == first.wrapper && owner.bundle == first.bundle).unwrap());
+        assert!(book.discard(H, REGISTRATION_GENERATION, |owner| owner.wrapper == first.wrapper && owner.bundle == first.bundle, || {}).unwrap());
         assert!(book.current(old, 7).is_err());
         assert!(book.current(other, 7).is_ok());
         assert_eq!(book.lookup(H, Some(first.wrapper), 2, 7).unwrap_err(), RETIRED);
 
-        let new = book.begin(first, |_| {}).unwrap();
+        let new = book.begin(first, || {}).unwrap();
         let mut header = Header::new(VERTEX);
         header.ptr(SPECIALS + 0x18, (7 << 19) | 4);
         let updated = header.decode().unwrap();
         assert_ne!(old.generation, new.generation);
-        assert_eq!(book.publish(old, Ok((original, ORIGIN))), Err(Loss::Generation));
-        book.publish(new, Ok((updated, ORIGIN))).unwrap();
+        assert_eq!(book.publish(old, Ok((original, ORIGIN)), || {}), Err(Loss::Generation));
+        book.publish(new, Ok((updated, ORIGIN)), || {}).unwrap();
         assert_eq!(book.lookup(H, Some(first.wrapper), 1, 7).unwrap(), (new, updated, ORIGIN));
         assert_eq!(
             rebind(Some(H), FieldState::Read(Some(bound(old, original))), FieldState::Read(Some(bound(new, updated)))),

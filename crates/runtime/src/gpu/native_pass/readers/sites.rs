@@ -46,7 +46,11 @@ const REGISTER_SITES: [u64; 19] = [
     0xa83953, 0xa83971, 0xa86023, 0xa86044,         // material load and queued republication
 ];
 
-const REGISTER_CUT_FIELDS: usize = REGISTER_SITES.len() + 4;
+const REGISTER_CUT_FIELDS: usize = REGISTER_SITES.len() + 5;
+// Keep the two copy totals on one atomic cut. Wrapping subtraction cancels
+// cumulative wrap, with room for over 16 million copies in one stretch.
+const REGISTER_COPY_SHIFT: u32 = 24;
+const REGISTER_COPY_MASK: u64 = (1 << REGISTER_COPY_SHIFT) - 1;
 type RegisterCut = [u64; REGISTER_CUT_FIELDS];
 type LoadCensus = [(u64, u64); REGISTER_SITES.len()];
 
@@ -65,6 +69,7 @@ static REGISTER_ENTRIES: AtomicU64 = AtomicU64::new(0);
 static REGISTER_FULL: AtomicU64 = AtomicU64::new(0);
 static REGISTER_STALE: AtomicU64 = AtomicU64::new(0);
 static REGISTER_REMAP: AtomicU64 = AtomicU64::new(0);
+static REGISTER_COPIES: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn registration_full() {
     REGISTER_FULL.fetch_add(1, Ordering::Relaxed);
@@ -113,6 +118,7 @@ fn registration_counts() -> RegisterCut {
         REGISTER_FULL.load(Ordering::Relaxed),
         REGISTER_STALE.load(Ordering::Relaxed),
         REGISTER_REMAP.load(Ordering::Relaxed),
+        REGISTER_COPIES.load(Ordering::Relaxed),
     ]);
     cut
 }
@@ -125,6 +131,11 @@ pub(in crate::gpu::native_pass) fn render_registration_load(out: &mut String) {
             let _ = writeln!(out, "NPASS REGISTER_LOAD site={site:#x} hits={hits} entries={entries}");
         }
     }
+}
+
+fn copy_delta(first: u64, last: u64) -> (u64, u64) {
+    let diff = last.wrapping_sub(first);
+    (diff & REGISTER_COPY_MASK, diff >> REGISTER_COPY_SHIFT)
 }
 
 pub(in crate::gpu::native_pass) fn render_registration(
@@ -148,7 +159,10 @@ pub(in crate::gpu::native_pass) fn render_registration(
     let full = count(delta(sites + 1));
     let stale_refused = count(delta(sites + 2));
     let remap_refused = count(delta(sites + 3));
-    let _ = writeln!(out, "NPASS REGISTER_TOTAL label={label} sites={sites} entries={entries} capacity={capacity} full={full} stale_refused={stale_refused} remap_refused={remap_refused}");
+    let copied = cuts.map(|(first, last)| copy_delta(first[sites + 4], last[sites + 4]));
+    let copies = count(copied.map(|(copies, _)| copies));
+    let copied_bytes = count(copied.map(|(_, bytes)| bytes));
+    let _ = writeln!(out, "NPASS REGISTER_TOTAL label={label} sites={sites} entries={entries} capacity={capacity} full={full} stale_refused={stale_refused} remap_refused={remap_refused} copies={copies} copied_bytes={copied_bytes}");
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -167,6 +181,12 @@ pub(super) struct HookArgs<'a> {
 }
 
 impl HookArgs<'_> {
+    pub(super) fn registration_copy(&self, bytes: usize) {
+        if self.registration.is_some() {
+            REGISTER_COPIES.fetch_add(((bytes as u64) << REGISTER_COPY_SHIFT) | 1, Ordering::Relaxed);
+        }
+    }
+
     pub(super) fn registered(&self, entries: u64, added: bool) {
         let Some(index) = self.registration else { return };
         REGISTER_COUNTS[index].entries.fetch_add(entries, Ordering::Relaxed);
@@ -489,6 +509,7 @@ pub(crate) fn install_sites(
     }
     super::install_reservation();
     super::super::order::install();
+    super::proof::prepare();
     super::install_groups();
     super::super::witness::install_shader_origins();
     REGISTER_CUTS.get_or_init(|| std::array::from_fn(|_| MeasurementSlot::new()));
@@ -670,6 +691,14 @@ mod tests {
     use std::cell::Cell;
 
     use super::*;
+
+    #[test]
+    fn copy_totals_exclude_load_and_preserve_a_pair_across_wrap() {
+        let first = u64::MAX - 32;
+        let last = first.wrapping_add((4100 << REGISTER_COPY_SHIFT) | 2);
+        assert_eq!(copy_delta(first, last), (2, 4100));
+        assert_eq!(copy_delta(last, last), (0, 0));
+    }
     use crate::hle::libs::fiber;
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::Memory::{

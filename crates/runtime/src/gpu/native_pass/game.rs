@@ -882,6 +882,7 @@ fn visible_bits(words: &[u64]) -> Vec<Visible> {
 struct Membership {
     count: GameField<u16>,
     mask: GameField<Vec<u64>>,
+    indirect: GameField<Option<u64>>,
     metadata: Option<[u8; 40]>,
     passes: Result<Vec<PassWord>, TraceId>,
 }
@@ -908,6 +909,14 @@ fn read_membership(
         Ok((bits, words)) => (Ok(bits), GameField::Read(words)),
         Err(trace) => (Err(trace), GameField::Unreadable(trace)),
     };
+    let indirect = match &visible {
+        Ok(bits) if bits.is_empty() => GameField::Read(None),
+        Ok(_) => GameField::sampled(
+            memory.scalar(input.section, 0x40).map(u64::from_le_bytes).map(Some),
+            ARGUMENT,
+        ),
+        Err(trace) => GameField::Unreadable(*trace),
+    };
     let metadata = visible
         .as_ref()
         .ok()
@@ -927,7 +936,7 @@ fn read_membership(
             }).collect()
         }).ok_or(PASS)
     });
-    Membership { count, mask, metadata, passes }
+    Membership { count, mask, indirect, metadata, passes }
 }
 
 thread_local! {
@@ -1065,18 +1074,10 @@ fn read_walk_fields(
             .or_else(|| memory.scalar(input.section, 0x64).map(u16::from_le_bytes)),
         COUNT,
     );
-    let Membership { count, mask, metadata, passes } = read_membership(input, memory, count, || {
+    let Membership { count, mask, indirect, metadata, passes } = read_membership(input, memory, count, || {
         live.map(|(_, metadata, _)| metadata)
             .or_else(|| memory.scalar(input.section, 0x50).map(u64::from_le_bytes))
     });
-    let indirect = match mask.get() {
-        Ok(words) if words.iter().all(|&word| word == 0) => GameField::Read(None),
-        Ok(_) => GameField::sampled(
-            memory.scalar(input.section, 0x40).map(u64::from_le_bytes).map(Some),
-            ARGUMENT,
-        ),
-        Err(trace) => GameField::Unreadable(trace),
-    };
     let (members, runs) = match &passes {
         Ok(passes) if passes.iter().any(|pass| pass.word & 1 != 0) => match &metadata {
             Some(metadata) => {

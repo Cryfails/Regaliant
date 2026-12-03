@@ -438,7 +438,6 @@ pub(in crate::gpu::native_pass) fn seal(
     epoch: u64, evidence: Option<(&Draw, &[WriteRange], bool)>,
 ) -> Option<Covered> {
     if !armed(epoch) { return None; }
-    let _cost = PhaseTimer::start(Phase::CullSeal, epoch);
     let Some((draw, writes, capture_has_loss)) = evidence else {
         gap(epoch, Gap::AcceptedOrder, None, None, None);
         return None;
@@ -491,6 +490,7 @@ pub(super) struct PublicationSeal {
 pub(super) fn capture_epoch() -> u64 { EPOCH.load(Relaxed) }
 
 pub(super) fn seal_publication(epoch: u64, copy: RecordCopy) -> PublicationSeal {
+    let _cost = PhaseTimer::start(Phase::CullSeal, epoch);
     let (_, bytes, mapping, allocation, _) = copy.cull_publication();
     PublicationSeal {
         epoch, lifetime: super::indirect::cull_lifetime(copy),
@@ -551,6 +551,9 @@ impl Writers {
         &mut self, epoch: u64, bit: u16, projection: Option<&super::Projection>,
         receipt: Option<Receipt>, actual: &Member,
     ) {
+        // Include the frame's writer scan and the final comparison. Section
+        // backing was checked at submission, outside this interval.
+        let _cost = PhaseTimer::start(Phase::CullSeal, epoch);
         let Some(receipt) = receipt.filter(|receipt| receipt.recording.event == Event::Draw) else {
             let _ = seal(epoch, None);
             return;

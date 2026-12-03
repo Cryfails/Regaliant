@@ -394,6 +394,23 @@ impl ViewBook {
         })
     }
 
+    fn publish_replacement(
+        &self, address: u64, window: u64, publish: impl FnOnce() -> Result<(), Loss>,
+    ) -> Result<(), Loss> {
+        if window == 0 { return publish(); }
+        // Keep the view head claimed while publishing, so a later tombstone
+        // cannot be cleared by the earlier replacement.
+        self.edit_head(address, |head| {
+            publish()?;
+            if head.is_some_and(|old| {
+                old.address == address && old.epoch <= window && old.publication.is_none()
+            }) {
+                *head = None;
+            }
+            Ok(())
+        })
+    }
+
     fn retire(&self, address: u64, epoch: u64, mapping: u64) -> Result<(), Loss> {
         self.edit_head(address, |slot| {
             if let Some(head) = slot.as_mut().filter(|head| head.address == address && head.epoch == epoch) {
@@ -612,6 +629,14 @@ fn return_view(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), Capt
     })
 }
 
+fn publish_primary(args: &HookArgs<'_>, window: u64, mapping: u64, view: View) -> Result<(), Loss> {
+    let address = args.gpr(3);
+    let targets = TARGETS.get().ok_or(Loss::Generation)?;
+    views()?.publish_replacement(address, window, || {
+        targets.publish_with_stats(address, args.epoch, mapping, view, Some((args, window)))
+    })
+}
+
 fn publish_color(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), CaptureFailure> {
     let window = sites::epoch();
     view_replacement(args, || {
@@ -626,9 +651,7 @@ fn publish_color(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), Ca
             Ok(inputs) => ViewFormat::Color(inputs),
             Err(why) => ViewFormat::Unreadable(why),
         };
-        TARGETS.get().ok_or(Loss::Generation)?.publish_with_stats(
-            address, args.epoch, map, View { owner, format, derived: None }, Some((args, window)),
-        )
+        publish_primary(args, window, map, View { owner, format, derived: None })
     })
 }
 
@@ -650,9 +673,7 @@ fn publish_depth(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), Ca
         };
         let address = args.gpr(3);
         let owner = read_owner(capture, address)?;
-        TARGETS.get().ok_or(Loss::Generation)?.publish_with_stats(
-            address, args.epoch, map, View { owner, format, derived: None }, Some((args, window)),
-        )
+        publish_primary(args, window, map, View { owner, format, derived: None })
     })
 }
 
@@ -1138,6 +1159,26 @@ mod tests {
         assert_eq!(book.bound(0x200, 1, 2), ViewAtBind::Read(make(5)));
         assert_eq!(book.bound(0x200, 1, 2).verify_owner([9, 0, 2, 0, 0]), ViewAtBind::Unreadable(
             trace("attachment_owner_republished", BIND)));
+    }
+
+    #[test]
+    fn a_primary_replacement_clears_only_a_reaching_tombstone() {
+        let views = ViewBook::new();
+        let targets = ViewBook::with_pending(0);
+        let address = 0x1230;
+        let view = View {
+            owner: [0; 5], format: ViewFormat::Depth(DepthInputs { z: 1, stencil: false }), derived: None,
+        };
+        views.retire(address, 7, 9).unwrap();
+        assert_eq!(views.publish_replacement(address, 7, || Err(Loss::Full)), Err(Loss::Full));
+        assert_eq!(views.lookup(address, 7, 9), Err(trace("attachment_view_retired", RETIRE)));
+        views.publish_replacement(address, 7, || targets.publish(address, 7, 9, view)).unwrap();
+        assert_eq!(views.lookup(address, 7, 9), Ok(None));
+        assert_eq!(targets.lookup(address, 7, 9).unwrap().unwrap().1, view);
+
+        views.publish(address, 7, 9, view).unwrap();
+        views.publish_replacement(address, 7, || targets.publish(address, 7, 9, view)).unwrap();
+        assert_eq!(views.lookup(address, 7, 9).unwrap().unwrap().1, view);
     }
 
     #[test]

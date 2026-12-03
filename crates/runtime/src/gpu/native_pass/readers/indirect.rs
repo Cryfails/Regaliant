@@ -448,7 +448,7 @@ struct Publications {
     sections: RangeLog<(u64, Range)>,
     culls: RangeLog<Range>,
     serial: AtomicU64,
-    lost_epoch: AtomicU64,
+    lost_generation: AtomicU64,
     live: AtomicUsize,
 }
 
@@ -478,7 +478,7 @@ impl Publications {
             sections: RangeLog::new(PUBLICATION_SLOTS),
             culls: RangeLog::new(32),
             serial: AtomicU64::new(1),
-            lost_epoch: AtomicU64::new(0),
+            lost_generation: AtomicU64::new(0),
             live: AtomicUsize::new(0),
         }
     }
@@ -495,9 +495,18 @@ impl Publications {
         self.serial.fetch_add(1, Ordering::Relaxed)
     }
 
+    fn lose_observation(&self) {
+        self.lost_generation.fetch_max(self.generation(), Ordering::Release);
+        sites::registration_stale();
+    }
+
+    fn reaches(&self, publication: Publication) -> bool {
+        publication.generation > self.lost_generation.load(Ordering::Acquire)
+    }
+
     fn store(
         &self, section: u64, epoch: u64, stats: Option<&HookArgs<'_>>,
-        capture: impl FnOnce(&mut [u8]) -> Result<Publication, Failure>,
+        capture: impl FnOnce(&mut [u8], u64) -> Result<Publication, Failure>,
     ) -> Result<Publication, Failure> {
         self.slot(section).try_update(|slot| {
             if slot.current.is_some_and(|prior| prior.allocation.epoch > epoch) {
@@ -508,12 +517,16 @@ impl Publications {
             }
             // A failed replacement cannot reuse the previous data.
             let replaced = slot.current.take().is_some();
-            let publication = capture(&mut slot.bytes).inspect_err(|_| {
-                if replaced {
-                    self.live.fetch_sub(1, Ordering::Relaxed);
-                    if stats.is_some() { sites::remove_registration_entry(); }
-                }
-            })?;
+            // An in-flight capture cannot publish across a recorded loss.
+            let generation = self.generation();
+            let publication = capture(&mut slot.bytes, generation)
+                .and_then(|publication| self.reaches(publication).then_some(publication).ok_or(Failure::Generation))
+                .inspect_err(|_| {
+                    if replaced {
+                        self.live.fetch_sub(1, Ordering::Relaxed);
+                        if stats.is_some() { sites::remove_registration_entry(); }
+                    }
+                })?;
             slot.current = Some(publication);
             if !replaced { self.live.fetch_add(1, Ordering::Relaxed); }
             slot.retired = None;
@@ -522,7 +535,7 @@ impl Publications {
             }
             Ok(publication)
         }).unwrap_or_else(|| {
-            self.lost_epoch.fetch_max(epoch, Ordering::Release);
+            self.lose_observation();
             Err(Failure::Busy)
         })
     }
@@ -535,14 +548,14 @@ impl Publications {
                 sites::remove_registration_entry();
             }
         }).is_none() {
-            self.lost_epoch.fetch_max(epoch, Ordering::Release);
+            self.lose_observation();
         }
     }
 
     fn draw_range(&self, epoch: u64, mapping: u64, section: u64, base: u64, count: u16) -> DrawRange {
         let generation = sites::REGISTRATION_GENERATION;
         let result = (|| {
-            if !sites::registration_reaches(epoch) || self.lost_epoch.load(Ordering::Acquire) == generation {
+            if !sites::registration_reaches(epoch) {
                 return Err(Failure::Generation);
             }
             self.slot(section).try_update(|slot| {
@@ -553,7 +566,7 @@ impl Publications {
                 if id.allocation.mapping != mapping {
                     return Err(Failure::Remapped);
                 }
-                if id.allocation.epoch != generation || id.allocation.base != base || id.count != count {
+                if id.allocation.epoch != generation || id.allocation.base != base || id.count != count || !self.reaches(id) {
                     return Err(Failure::Generation);
                 }
                 Ok(id)
@@ -587,7 +600,7 @@ impl Publications {
             }
             Ok(retiring.is_some())
         }).unwrap_or_else(|| {
-            self.lost_epoch.fetch_max(epoch, Ordering::Release);
+            self.lose_observation();
             Err(Failure::Busy)
         })
     }
@@ -596,16 +609,14 @@ impl Publications {
         if id.allocation.mapping != mapping {
             return Err(Failure::Remapped);
         }
-        if id.allocation.epoch != sites::REGISTRATION_GENERATION
-            || self.lost_epoch.load(Ordering::Acquire) == id.allocation.epoch
-        {
+        if id.allocation.epoch != sites::REGISTRATION_GENERATION {
             return Err(Failure::Generation);
         }
         self.slot(id.section).try_update(|slot| {
             if slot.retired.is_some_and(|retired| retired.matches(id.allocation.epoch, id.section, id.allocation.base)) {
                 return Err(Failure::Retired);
             }
-            if slot.current != Some(id) {
+            if slot.current != Some(id) || !self.reaches(id) {
                 return Err(Failure::Generation);
             }
             if bit >= id.count {
@@ -623,7 +634,7 @@ pub(super) fn cull_lifetime(copy: RecordCopy) -> super::cull::Lifetime {
     use super::cull::Lifetime;
     let id = copy.reaching;
     let Some(book) = PUBLICATIONS.get() else { return Lifetime::Unknown; };
-    if book.lost_epoch.load(Ordering::Acquire) == id.allocation.epoch {
+    if !book.reaches(id) {
         return Lifetime::Unknown;
     }
     book.slot(id.section).try_update(|slot| {
@@ -725,7 +736,7 @@ fn capture_allocation(args: &HookArgs<'_>, reader: &Capture<State>) -> Result<()
         *slot = allocation;
         Ok(())
     }).unwrap_or_else(|| {
-        book.lost_epoch.fetch_max(epoch, Ordering::Release);
+        book.lose_observation();
         Err(Loss::Busy)
     })?;
     Ok(())
@@ -738,7 +749,7 @@ fn capture_publication(args: &HookArgs<'_>, reader: &Capture<State>) -> Result<(
     let caller = args.entry_rsp().and_then(|at| reader.read(at)).map(u64::from_le_bytes);
     let image = crate::jobidle::image_base();
     if caller.is_none() {
-        book.lost_epoch.fetch_max(epoch, Ordering::Release);
+        book.lose_observation();
         failed(&PUBLICATION_FAILURES, window, Failure::Read);
         return Ok(());
     }
@@ -748,7 +759,7 @@ fn capture_publication(args: &HookArgs<'_>, reader: &Capture<State>) -> Result<(
         book.invalidate_section(section, epoch);
         return Ok(());
     }
-    let publication = book.store(section, epoch, Some(args), |target| {
+    let publication = book.store(section, epoch, Some(args), |target, generation| {
         let read = |address, offset| -> Result<u64, Failure> {
             checked_address(address, offset).and_then(|at| reader.read::<8>(at))
                 .map(u64::from_le_bytes).ok_or(Failure::Read)
@@ -786,6 +797,7 @@ fn capture_publication(args: &HookArgs<'_>, reader: &Capture<State>) -> Result<(
         let started = timed.then(flightrec::now);
         reader.copy(base, target).ok_or(Failure::Read)?;
         let ticks = started.map(|start| flightrec::now().saturating_sub(start));
+        args.registration_copy(size);
         if crate::mem::MAP_GEN.load(Ordering::Acquire) != reader.mapping() {
             return Err(Failure::Remapped);
         }
@@ -794,7 +806,7 @@ fn capture_publication(args: &HookArgs<'_>, reader: &Capture<State>) -> Result<(
             COPY_BYTES.add(window, size as u64);
             COPY_TICKS.add(window, ticks);
         }
-        Ok(Publication { section, allocation, generation: book.generation(), count: count_now })
+        Ok(Publication { section, allocation, generation, count: count_now })
     });
     if let Err(reason) = publication {
         if reason == Failure::Capacity {
@@ -1101,15 +1113,17 @@ fn reasons(counters: &[Count; Failure::ALL.len()], epoch: u64, report: &[u64; Fa
 pub(in crate::gpu::native_pass) fn render(
     out: &mut String, label: &str, epoch: u64, flips: usize, complete: bool, comparison: Comparison,
 ) {
+    let boot_max = BOOT_RECORDS_MAX.load(Ordering::Relaxed);
     if COUNTER_WINDOW.load(Ordering::Relaxed) == (epoch << 1 | 1) {
         let Comparison { members, equal, mismatch, .. } = comparison;
-        let _ = writeln!(out, "NPASS A10 label={label} copies=unavailable copies_per_flip=unavailable copy_bytes=unavailable copy_ns=unavailable members_compared={members} words_equal={equal} words_mismatch={mismatch} fail_publication=counter_contention fail_submission=counter_contention retired=unavailable retired_before_draw=unavailable");
+        let copy_records_max = if boot_max == 0 { "unknown".into() } else { boot_max.to_string() };
+        let _ = writeln!(out, "NPASS A10 label={label} copies=unavailable copies_per_flip=unavailable copy_bytes=unavailable copy_ns=unavailable members_compared={members} words_equal={equal} words_mismatch={mismatch} fail_publication=counter_contention fail_submission=counter_contention retired=unavailable retired_before_draw=unavailable copy_records_max={copy_records_max}");
         let _ = writeln!(out, "NPASS A10_OVERLAP label={label} sections=unavailable cull_bases=unavailable intersections=unavailable overlap_loss=unavailable overlap_loss_reason=counter_contention:1");
         return;
     }
     let copies = COPY_HITS.get(epoch);
     let copy_bytes = COPY_BYTES.get(epoch);
-    let maximum = COPY_RECORDS_MAX.get(epoch).max(BOOT_RECORDS_MAX.load(Ordering::Relaxed));
+    let maximum = COPY_RECORDS_MAX.get(epoch).max(boot_max);
     let copy_records_max = if complete && maximum != 0 { maximum.to_string() } else { "unavailable".into() };
     let ticks = COPY_TICKS.get(epoch);
     let hz = flightrec::frequency_hz();
@@ -1158,12 +1172,12 @@ mod tests {
         let book = Publications::new();
         let allocation = Allocation { scratch: 2, base: 0x4000, epoch: sites::REGISTRATION_GENERATION, mapping: 7, generation: 1, count: 71 };
         let publication = Publication { section: 0x1000, allocation, generation: 2, count: 71 };
-        book.store(publication.section, sites::REGISTRATION_GENERATION, None, |bytes| {
+        let publication = book.store(publication.section, sites::REGISTRATION_GENERATION, None, |bytes, generation| {
             for (word, output) in [37u32, 1, 10, (-8i32) as u32, 55].into_iter()
                 .zip(bytes[70 * RECORD_BYTES..].chunks_exact_mut(4)) {
                 output.copy_from_slice(&word.to_le_bytes());
             }
-            Ok(publication)
+            Ok(Publication { generation, ..publication })
         }).unwrap();
         let reaching = book.draw_range(4, 7, publication.section, 0x4000, 71).unwrap();
         assert_eq!(reaching, publication);
@@ -1172,17 +1186,39 @@ mod tests {
         let frozen = book.record(reaching, 70, 7).unwrap();
         assert_eq!(frozen.words, [37, 1, 10, (-8i32) as u32, 55]);
         assert_eq!(book.record(reaching, 71, 7), Err(Failure::Bounds));
-        assert_eq!(book.retire(sites::REGISTRATION_GENERATION, publication.section, 0x4000, Some(2), false), Ok(true));
+        assert_eq!(book.retire(sites::REGISTRATION_GENERATION, publication.section, 0x4000, Some(publication.generation), false), Ok(true));
         assert_eq!(book.record(reaching, 70, 7), Err(Failure::Retired));
-        book.store(publication.section, sites::REGISTRATION_GENERATION, None, |_| Ok(Publication { generation: 3, ..publication })).unwrap();
+        book.store(publication.section, sites::REGISTRATION_GENERATION, None,
+            |_, generation| Ok(Publication { generation, ..publication })).unwrap();
         assert_eq!(book.record(reaching, 70, 7), Err(Failure::Generation));
         let replacement = book.draw_range(4, 7, publication.section, 0x4000, 71).unwrap();
-        assert_eq!(book.retire(sites::REGISTRATION_GENERATION, publication.section, 0x4000, Some(2), false), Err(Failure::Generation));
-        assert_eq!(book.retire(sites::REGISTRATION_GENERATION, publication.section, 0x5000, Some(3), false), Err(Failure::Generation));
+        assert_eq!(book.retire(sites::REGISTRATION_GENERATION, publication.section, 0x4000, Some(publication.generation), false), Err(Failure::Generation));
+        assert_eq!(book.retire(sites::REGISTRATION_GENERATION, publication.section, 0x5000, Some(replacement.generation), false), Err(Failure::Generation));
         assert_eq!(book.draw_range(4, 7, publication.section, 0x4000, 71), Ok(replacement));
-        assert_eq!(book.retire(sites::REGISTRATION_GENERATION, publication.section, 0x4000, Some(3), false), Ok(true));
+        assert_eq!(book.retire(sites::REGISTRATION_GENERATION, publication.section, 0x4000, Some(replacement.generation), false), Ok(true));
         assert_eq!(book.record(replacement, 70, 7), Err(Failure::Retired));
         assert_eq!(frozen.words[3] as i32, -8);
+    }
+
+    #[test]
+    fn unreadable_publication_cuts_old_and_in_flight_generations_only() {
+        let book = Publications::new();
+        let epoch = sites::REGISTRATION_GENERATION;
+        let publish = |section, lose| book.store(section, epoch, None, |_, generation| {
+            if lose { book.lose_observation(); }
+            Ok(Publication {
+                section, generation, count: 1,
+                allocation: Allocation { scratch: 2, base: 0x4000, epoch, mapping: 7, generation, count: 1 },
+            })
+        });
+        let old = publish(0x1000, false).unwrap();
+        assert!(book.record(old, 0, 7).is_ok());
+        assert_eq!(publish(0x2000, true), Err(Failure::Generation));
+        assert_eq!(book.record(old, 0, 7), Err(Failure::Generation));
+        assert_eq!(book.draw_range(4, 7, old.section, 0x4000, 1), Err(Failure::Generation));
+        let fresh = publish(0x1000, false).unwrap();
+        assert!(book.record(fresh, 0, 7).is_ok());
+        assert_eq!(book.draw_range(4, 7, fresh.section, 0x4000, 1), Ok(fresh));
     }
 
     #[test]

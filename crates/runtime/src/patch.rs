@@ -213,6 +213,7 @@ pub struct Patcher<'a> {
 pub(crate) struct NativeArena {
     installed: usize,
     refused: usize,
+    rejected: usize,
 }
 
 const ARENA_FULL: &str = "trampoline space exhausted";
@@ -271,14 +272,14 @@ impl<'a> Patcher<'a> {
         (self.tramp_used, self.tramp.len() - self.tramp_used)
     }
 
-    pub(crate) fn begin_native_arena(&mut self) {
-        self.native_arena = Some(NativeArena::default());
+    pub(crate) fn begin_native_arena(&mut self, rejected: usize) {
+        self.native_arena = Some(NativeArena { rejected, ..NativeArena::default() });
     }
 
     pub(crate) fn finish_native_arena(&mut self) {
-        let NativeArena { installed, refused } = self.native_arena.take().unwrap_or_default();
+        let NativeArena { installed, refused, rejected } = self.native_arena.take().unwrap_or_default();
         let (arena_used, arena_free) = self.arena_usage();
-        crate::info!("NPASS ARENA installed={installed} refused={refused} arena_used={arena_used} arena_free={arena_free}");
+        crate::info!("NPASS ARENA installed={installed} refused={refused} rejected={rejected} arena_used={arena_used} arena_free={arena_free}");
     }
 
     fn trampoline_end(&self, start: usize, len: usize) -> Option<usize> {

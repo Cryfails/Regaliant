@@ -151,7 +151,8 @@ const J_MARKED: usize = 10;
 const J_BY_MARKER: usize = 11;
 const J_MARKS_DROPPED: usize = 12;
 const J_BLOCKS_FULL: usize = 13;
-const J_FIELDS: usize = 14;
+const J_DRAWS_BY_ROW: usize = 14;
+const J_FIELDS: usize = 15;
 static JOIN: [AtomicU64; J_FIELDS] = [const { AtomicU64::new(0) }; J_FIELDS];
 
 /// Add to a cell of one window. A cell that holds an older window restarts.
@@ -292,10 +293,20 @@ impl Span {
 }
 
 fn fold_in(cells: &[AtomicU64; J_FIELDS], epoch: u64, rows: u64, draws: u64) {
-    fold_join(cells, epoch, rows, draws, join_counts(rows, draws));
+    // +ad8f11 is a family 1 draw. This span has no family 2 row marker on
+    // this base. The B8 join supplies measured rows after accepted execution.
+    fold_span(cells, epoch, rows, draws, None);
 }
 
-fn fold_join(cells: &[AtomicU64; J_FIELDS], epoch: u64, rows: u64, draws: u64, join: Join) {
+fn fold_span(cells: &[AtomicU64; J_FIELDS], epoch: u64, rows: u64, draws: u64, marked: Option<Join>) {
+    let (join, draws_by_row) = match marked {
+        Some(join) if join.rows_0 + join.rows_1 + join.rows_2 + join.unresolved == rows
+            && join.rows_1 + 2 * join.rows_2 + join.draws_no_row == draws => {
+            (join, join.rows_1 + 2 * join.rows_2)
+        }
+        Some(_) => (Join { unresolved: rows, draws_no_row: draws, ..Join::default() }, 0),
+        None => (join_counts(rows, draws), 0),
+    };
     bump_in(cells, J_SPANS, epoch, 1);
     bump_in(cells, J_ROWS, epoch, rows);
     bump_in(cells, J_ROWS_0, epoch, join.rows_0);
@@ -306,6 +317,7 @@ fn fold_join(cells: &[AtomicU64; J_FIELDS], epoch: u64, rows: u64, draws: u64, j
     bump_in(cells, J_NO_ROW, epoch, join.draws_no_row);
     bump_in(cells, J_MARKED, epoch, join.marked);
     bump_in(cells, J_BY_MARKER, epoch, join.by_marker);
+    bump_in(cells, J_DRAWS_BY_ROW, epoch, draws_by_row);
 }
 
 impl Drop for Span {
@@ -316,7 +328,7 @@ impl Drop for Span {
             SEALED_STATE if self.seen.load(Relaxed) => {
                 let draws = self.draws();
                 match rows::marked_join(self, draws) {
-                    Some(join) => fold_join(&JOIN, self.epoch, self.rows, draws, join),
+                    Some(join) => fold_span(&JOIN, self.epoch, self.rows, draws, Some(join)),
                     None => fold_in(&JOIN, self.epoch, self.rows, draws),
                 }
             }
@@ -689,16 +701,20 @@ fn lines(label: &str, t: &Totals) -> String {
     let refused: u64 = c[REFUSED..].iter().sum();
     let by: Vec<String> = Refuse::ALL.iter().map(|r| format!("{}:{}", r.name(), c[REFUSED + *r as usize])).collect();
     let j = &t.join;
+    let rows_proved = j[J_ROWS_0] + j[J_ROWS_1] + j[J_ROWS_2];
+    let rows_unresolved = c[ROWS].saturating_sub(rows_proved);
+    let draws_by_row = j[J_DRAWS_BY_ROW];
     let complete = t.cut && j[J_SPANS] != 0
         && j[J_SPANS] == c[OPENED]
         && j[J_ROWS] == c[ROWS]
         && j[J_NO_ROW] == 0
         && j[J_OUTSIDE] == 0
         && j[J_UNEXECUTED] == 0
-        && j[J_UNRESOLVED] == 0;
+        && j[J_UNRESOLVED] == 0
+        && rows_unresolved == 0;
     let mut out = String::new();
     let _ = writeln!(out,
-        "NPASS FAM2 label={label} spans={} empty={} refused={refused} refused_by={} rows={} rows_0={} rows_1={} rows_2={} draws_in_spans={} draws_no_row={} rows_outside={} join_complete={} rows_marked={} rows_resolved_by_marker={} marks_dropped={} mark_blocks_full={} marker_refused={}",
+        "NPASS FAM2 label={label} spans={} empty={} refused={refused} refused_by={} rows={} rows_0={} rows_1={} rows_2={} draws_in_spans={} draws_no_row={} rows_outside={} join_complete={} rows_marked={} rows_resolved_by_marker={} marks_dropped={} mark_blocks_full={} marker_refused={} rows_proved={rows_proved} rows_unresolved={rows_unresolved} draws_by_row={draws_by_row}",
         c[ENTERED], c[EMPTY], by.join(","), c[ROWS], j[J_ROWS_0], j[J_ROWS_1], j[J_ROWS_2],
         j[J_DRAWS], j[J_NO_ROW], j[J_OUTSIDE], u8::from(complete),
         j[J_MARKED], j[J_BY_MARKER], j[J_MARKS_DROPPED], j[J_BLOCKS_FULL], t.marker_refused);
@@ -877,7 +893,7 @@ mod tests {
         join[J_DRAWS] = 12;
         let text = lines("L", &Totals { flips: 8, cut: true, cumulative, all_draws: Some(800), join, marker_refused: 0 });
         let rows: Vec<_> = text.lines().collect();
-        assert_eq!(rows[0], "NPASS FAM2 label=L spans=160 empty=40 refused=4 refused_by=fingerprint:1,bounds:0,generation:0,nested:3,missing_exit:0,full:0,patch:0 rows=800 rows_0=4 rows_1=0 rows_2=6 draws_in_spans=12 draws_no_row=0 rows_outside=0 join_complete=0 rows_marked=0 rows_resolved_by_marker=0 marks_dropped=0 mark_blocks_full=0 marker_refused=0");
+        assert_eq!(rows[0], "NPASS FAM2 label=L spans=160 empty=40 refused=4 refused_by=fingerprint:1,bounds:0,generation:0,nested:3,missing_exit:0,full:0,patch:0 rows=800 rows_0=4 rows_1=0 rows_2=6 draws_in_spans=12 draws_no_row=0 rows_outside=0 join_complete=0 rows_marked=0 rows_resolved_by_marker=0 marks_dropped=0 mark_blocks_full=0 marker_refused=0 rows_proved=10 rows_unresolved=790 draws_by_row=0");
         assert_eq!(rows[1], "NPASS FAM2 SHARE label=L fam2_draws_per_flip=12.500 all_draws_per_flip=100.000 share=0.125000 spans_per_flip=20.000 rows_per_flip=100.000");
         assert_eq!(share(0, 0), None);
         assert_eq!(share(1, 4), Some(0.25));
@@ -906,7 +922,7 @@ mod tests {
         let text = lines("L", &Totals { flips: 8, cut: true, cumulative, all_draws: Some(9), join, marker_refused: 2 });
         let first = text.lines().next().unwrap();
         assert!(first.ends_with(
-            "join_complete=1 rows_marked=3 rows_resolved_by_marker=5 marks_dropped=1 mark_blocks_full=4 marker_refused=2"
+            "join_complete=1 rows_marked=3 rows_resolved_by_marker=5 marks_dropped=1 mark_blocks_full=4 marker_refused=2 rows_proved=5 rows_unresolved=0 draws_by_row=0"
         ));
         // The marker resolved every row, so only its own cells moved.
         assert!(first.contains("rows_0=3 rows_1=2 rows_2=0 draws_in_spans=2"));
@@ -916,7 +932,7 @@ mod tests {
     fn a_marked_span_folds_its_rows_into_the_window_cells() {
         let cells: [AtomicU64; J_FIELDS] = std::array::from_fn(|_| AtomicU64::new(0));
         let join = rows::join_rows(0, 4, [(0, 1), (0, 0)].into_iter(), 0).unwrap();
-        fold_join(&cells, 6, 4, 1, join);
+        fold_span(&cells, 6, 4, 1, Some(join));
         assert_eq!(read_in(&cells, J_SPANS, 6), 1);
         assert_eq!(read_in(&cells, J_ROWS, 6), 4);
         assert_eq!(read_in(&cells, J_ROWS_0, 6), 3);
@@ -928,6 +944,33 @@ mod tests {
         fold_in(&cells, 7, 4, 1);
         assert_eq!(read_in(&cells, J_UNRESOLVED, 7), 4);
         assert_eq!(read_in(&cells, J_BY_MARKER, 7), 0);
+    }
+
+    #[test]
+    fn single_draw_rows_require_accepted_row_evidence() {
+        let cells = std::array::from_fn(|_| AtomicU64::new(0));
+        // One verified packet in each row of the same accepted span.
+        let packets_by_row = [[20], [120], [184]];
+        let mut marked = Join::default();
+        for [_packet] in packets_by_row {
+            marked.rows_1 += 1;
+        }
+        fold_in(&cells, 5, 3, 3);
+        let mut cumulative = [0; FIELDS];
+        cumulative[OPENED] = 1;
+        cumulative[ROWS] = 3;
+        let render = |epoch| lines("L", &Totals {
+            flips: 8, cut: true, cumulative, all_draws: Some(3),
+            join: std::array::from_fn(|i| read_in(&cells, i, epoch)), marker_refused: 0,
+        });
+        assert_eq!(read_in(&cells, J_ROWS_1, 5), 0);
+        assert!(render(5).contains("rows_proved=0 rows_unresolved=3 draws_by_row=0"));
+        fold_span(&cells, 6, 3, 3, Some(marked));
+        assert!(render(6).contains("rows_proved=3 rows_unresolved=0 draws_by_row=3"));
+        // Six decoded draws could force a totals-only result. A conflicting
+        // marker result is a gap even on that otherwise conclusive total.
+        fold_span(&cells, 7, 3, 6, Some(marked));
+        assert!(render(7).contains("rows_proved=0 rows_unresolved=3 draws_by_row=0"));
     }
 
     #[test]

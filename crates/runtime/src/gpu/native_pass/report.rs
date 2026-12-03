@@ -211,6 +211,7 @@ fn arm_intervals(intervals: &str) -> Result<usize, &'static str> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct ArmOptions {
     seal_order: bool,
+    cull_join: bool,
     lower_draw: bool,
     fam2_rows: bool,
     draw_sites: bool,
@@ -224,6 +225,7 @@ impl ArmOptions {
         for word in words {
             match word {
                 "seal_order=0" | "seal_order=1" => options.seal_order = word.ends_with('1'),
+                "cull_join=0" | "cull_join=1" => options.cull_join = word.ends_with('1'),
                 "lower_draw" => options.lower_draw = true,
                 "fam2_rows" => options.fam2_rows = true,
                 "draw_sites=0" | "draw_sites=1" => options.draw_sites = word.ends_with('1'),
@@ -236,7 +238,7 @@ impl ArmOptions {
     }
 
     fn validate(self, level: u64, reader_capture: bool, intervals: usize) -> Result<(), &'static str> {
-        if self.seal_order && (!reader_capture || level != 1) {
+        if (self.seal_order || self.cull_join) && (!reader_capture || level != 1) {
             return Err("seal_order requires the level 1 reader arm");
         }
         if self.reader_proof && (level != 1 || reader_capture) {
@@ -282,7 +284,13 @@ fn arm_window<'a>(
     options.validate(level, reader_capture, intervals)?;
     require_measurement()?;
     let ArmOptions { seal_order, lower_draw, fam2_rows, draw_sites, reader_proof, .. } = options;
-    let reader_disables = if seal_order { readers::ORDER_ON_DISABLES } else { reader_disables };
+    let cull_join = options.cull_join;
+    let reader_disables = match (seal_order, cull_join) {
+        (true, true) => readers::ORDER_ON_DISABLES,
+        (true, false) => readers::ORDER_ON_CULL_OFF,
+        (false, true) => readers::CULL_ON_DISABLES,
+        (false, false) => reader_disables,
+    };
     let mut control = CONTROL.lock();
     let tunes = current_tunes();
     let sample = if reader_capture && tunes[3] == 1 { 1 } else { sample };
@@ -358,6 +366,7 @@ fn arm_window<'a>(
     }
     if reader_proof { readers::proof::arm(epoch); }
     super::span::fam2::rows::arm(epoch, fam2_rows);
+    readers::cull::arm(epoch, cull_join);
     readers::arm(epoch, reader_capture && level == 1, level == 1, reader_disables);
     if draw_sites {
         draw_sites::arm(epoch);
@@ -401,7 +410,7 @@ pub(super) fn readers_off(finish: impl FnOnce()) {
 }
 
 pub(crate) const USAGE: &str =
-    "usage: npass reset | npass arm <X|A|H|E1|A2|L|A3|P|A4|O1|O2|O3|S> <8|128> [seal_order=<0|1>] [lower_draw] [fam2_rows] [draw_sites=<0|1>] [reader_proof=<0|1>] [setters] | npass report | npass switch stream_receipts <0|1> | npass fault_shadow <0|1>";
+    "usage: npass reset | npass arm <X|A|H|E1|A2|L|A3|P|A4|O1|O2|O3|S> <8|128> [seal_order=<0|1>] [cull_join=<0|1>] [lower_draw] [fam2_rows] [draw_sites=<0|1>] [reader_proof=<0|1>] [setters] | npass report | npass switch stream_receipts <0|1> | npass fault_shadow <0|1>";
 
 fn require_measurement() -> Result<(), &'static str> {
     if flightrec::measurement_owned_by(flightrec::MeasurementOwner::NativePass) {
@@ -823,6 +832,7 @@ impl Window {
         super::statefn::render(self.label, self.epoch, self.intervals, self.level, &mut out);
         let setter_census = super::setters::summary(self.options.setters, self.epoch, complete);
         setter_census.render(&mut out, self.label);
+        readers::cull::render(&mut out, self.label, self.epoch);
         let sampled = sampled_count(eligible, self.sample);
         let mut comparison = String::new();
         let comparison_cost = super::compare::render(
@@ -840,6 +850,7 @@ impl Window {
             reader: self.reader_capture.then_some(reader_cost::Window {
                 seal_order: self.seal_order,
                 epoch: self.epoch,
+                cull_join: readers::cull::armed(self.epoch),
                 edges: cuts.as_ref().map(|_| (first, last)),
                 complete: complete && walk_complete,
                 eligible: walk_edges.as_ref().map_or(0, |edge| edge.eligible),

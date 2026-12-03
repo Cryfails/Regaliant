@@ -9,10 +9,18 @@ use crate::titlefix::fnv1a;
 use super::super::{cost::reader, statefn};
 
 pub(super) const CAPTURE: u32 = 1;
-pub(in crate::gpu::native_pass) const DEFAULT_OFF: &[u64] = &[
+pub(in crate::gpu::native_pass) const CULL_ON_DISABLES: &[u64] = &[
     0xab629c, 0xa23f00, 0x1d0cc32, 0x1d10b90,
     0x911ca9, 0x911daa, 0x915540, 0xa04ed0, 0x913136, 0x91509e, 0xada5fa, 0xadaaa4, 0x1d18f4f, 0x1d18be8,
     0xac33e0, 0xad8e6f,
+];
+pub(in crate::gpu::native_pass) const DEFAULT_OFF: &[u64] = &[
+    0xab629c, 0xa23f00, 0x1d0cc32, 0x1d10b90,
+    0x911ca9, 0x911daa, 0x915540, 0xa04ed0, 0x913136, 0x91509e, 0xada5fa, 0xadaaa4, 0x1d18f4f, 0x1d18be8,
+    0xac33e0, 0xad8e6f, super::cull::ROOTS[0], super::cull::ROOTS[1],
+];
+pub(in crate::gpu::native_pass) const ORDER_ON_CULL_OFF: &[u64] = &[
+    0xab629c, 0xa23f00, 0x1d0cc32, 0x1d10b90, 0xac33e0, 0xad8e6f, super::cull::ROOTS[0], super::cull::ROOTS[1],
 ];
 pub(in crate::gpu::native_pass) const ORDER_ON_DISABLES: &[u64] = &[0xab629c, 0xa23f00, 0x1d0cc32, 0x1d10b90, 0xac33e0, 0xad8e6f];
 

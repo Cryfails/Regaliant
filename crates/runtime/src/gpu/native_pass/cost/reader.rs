@@ -83,6 +83,7 @@ pub(in crate::gpu::native_pass) enum Phase {
     ShaderBindMiss,
     Retire,
     Release,
+    CullSeal,
     OrderInit,
     OrderWalk,
     OrderDraw,
@@ -92,9 +93,9 @@ pub(in crate::gpu::native_pass) enum Phase {
 }
 
 impl Phase {
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 15] = [
         Self::EntrySnapshot, Self::MemberVersion, Self::Projection, Self::Submission,
-        Self::ShaderInsert, Self::ShaderBindMiss, Self::Retire, Self::Release,
+        Self::ShaderInsert, Self::ShaderBindMiss, Self::Retire, Self::Release, Self::CullSeal,
         Self::OrderInit, Self::OrderWalk, Self::OrderDraw, Self::SealOrder, Self::OrderWait, Self::OrderImport,
     ];
     fn is_order(self) -> bool { self as usize >= Self::OrderInit as usize }
@@ -115,6 +116,7 @@ impl Phase {
             Self::OrderImport => "reader_order_import",
             Self::Retire => "reader_retire",
             Self::Release => "reader_release",
+            Self::CullSeal => "reader_cull_seal",
         }
     }
 }
@@ -328,6 +330,7 @@ impl Drop for HandlerTimer {
 pub(in crate::gpu::native_pass) struct Window {
     pub(in crate::gpu::native_pass) seal_order: bool,
     pub(in crate::gpu::native_pass) epoch: u64,
+    pub(in crate::gpu::native_pass) cull_join: bool,
     pub(in crate::gpu::native_pass) edges: Option<(u64, u64)>,
     pub(in crate::gpu::native_pass) complete: bool,
     pub(in crate::gpu::native_pass) eligible: u64,
@@ -385,6 +388,7 @@ pub(super) fn render(
     let mut phase_ticks = [None; Phase::ALL.len()];
     for phase in Phase::ALL {
         if phase.is_order() && !window.seal_order { continue; }
+        if matches!(phase, Phase::CullSeal) && !window.cull_join { continue; }
         let i = phase as usize;
         let base = PHASE_BASE + i * PHASE_WORDS;
         let measured = valid && hz != 0 && balanced(base, base + 1) && delta(base).is_some();
@@ -507,6 +511,7 @@ pub(super) fn render(
     let phases_in_total = || Phase::ALL.into_iter().filter(|phase| {
         !matches!(phase, Phase::ShaderInsert | Phase::ShaderBindMiss)
             && (!phase.is_order() || window.seal_order)
+            && (phase != Phase::CullSeal || window.cull_join)
     });
     let missing_phases = phases_in_total().filter(|&phase| phase_ticks[phase as usize].is_none()).count();
     let phase_qpc: u64 = phases_in_total().filter_map(|phase| phase_ticks[phase as usize]).sum();

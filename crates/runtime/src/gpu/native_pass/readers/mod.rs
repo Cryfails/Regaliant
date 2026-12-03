@@ -3,11 +3,12 @@ pub(in crate::gpu::native_pass) mod proof;
 mod pool;
 mod projection;
 pub(super) use projection::{Projection, projection_counts, prepare as prepare_projection};
+pub(super) mod cull;
 mod sites;
 mod state;
 
 pub(crate) use sites::{install_sites, plan_sites, Plan};
-pub(super) use sites::{arm, end, registry, stop, MAX_EPOCH, MAX_SITES, DEFAULT_OFF, ORDER_ON_DISABLES};
+pub(super) use sites::{arm, end, registry, stop, MAX_EPOCH, MAX_SITES, DEFAULT_OFF, CULL_ON_DISABLES, ORDER_ON_DISABLES, ORDER_ON_CULL_OFF};
 pub(super) use sites::{capture_registration, render_registration, render_registration_load};
 pub(super) use state::Loss;
 pub(super) use state::{book_counts, fixed_counts, prepare as prepare_book};
@@ -128,7 +129,7 @@ reader_groups! {
 
 fn site_groups() -> impl Iterator<Item = Sites> {
     [lifetime_sites(), order_sites::sites()].into_iter().chain(GROUPS.iter().map(|group| (group.sites)()))
-        .chain([order_sites::copy_sites()]).chain(proof::site_groups())
+        .chain([order_sites::copy_sites(), cull::sites()]).chain(proof::site_groups())
 }
 
 fn optional_callers(rva: u64) -> &'static [Fingerprint] {
@@ -136,7 +137,10 @@ fn optional_callers(rva: u64) -> &'static [Fingerprint] {
         0xa23f00 => indirect::diagnostic::CALLERS,
         streams::RETIRE_SITE => streams::RETIRE_CALLERS,
         streams::BIND_SITE => streams::BIND_CALLERS,
-        _ => order_sites::callers(rva),
+        _ => {
+            let callers = order_sites::callers(rva);
+            if callers.is_empty() { cull::callers(rva) } else { callers }
+        }
     }
 }
 

@@ -3988,6 +3988,22 @@ mod tests {
     }
 
     #[test]
+    fn np12_unarmed_read_steps() {
+        crate::mem::np12_unarmed_fixture(|address, mapping| {
+            let pool = Pool::new();
+            let pages = FaultedPages::new();
+            let memory = Memory { mapping, ..Memory::current() }.with_armed(&pool, FIXTURE_EPOCH, Some(&pages));
+            let (_, [reads, bytes, armed, sites]) = reader::np12_read_scope(false, || {
+                crate::mem::np12_read_steps(address, mapping, &memory.k2.unwrap().attempt(), |len| {
+                    let sample = reader::PacketRead::start(None, len);
+                    reader::PacketRead::finish(sample, false);
+                }, |at, out| memory.read_copy(at, out, &mut WalkCopyObservation::default()));
+            });
+            assert_eq!([reads, bytes, armed, sites], [240_001, 4_800_020, 0, 0]);
+        });
+    }
+
+    #[test]
     fn np12_site_gate() {
         crate::mem::np12_unarmed_fixture(|at, mapping| {
             let pool = Pool::new();

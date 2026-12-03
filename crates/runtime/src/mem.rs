@@ -2755,6 +2755,93 @@ pub(crate) fn np12_unarmed_fixture(run: impl FnOnce(u64, u64)) {
     drop(fixture);
 }
 
+#[cfg(test)]
+pub(crate) fn np12_read_steps(
+    address: u64, mapping: u64, policy: &impl WalkArmPolicy,
+    mut counter: impl FnMut(usize),
+    mut total: impl FnMut(u64, &mut [u8]) -> Result<(), GuestCopyError>,
+) {
+    use std::hint::black_box;
+    use std::sync::atomic::Ordering::Acquire;
+    use std::time::Instant;
+    const READS: usize = 12_000;
+
+    fn median(address: u64, mut operation: impl FnMut(u64, &mut [u8]) -> u8) -> f64 {
+        let mut samples = [0; 9];
+        let mut bytes = [0x37; 20];
+        for i in 0..=samples.len() {
+            let mut checksum = 0u64;
+            let start = Instant::now();
+            for j in 0..READS {
+                let at = black_box(address + ((j & 63) * 32) as u64);
+                checksum += u64::from(operation(at, black_box(&mut bytes)));
+            }
+            let elapsed = start.elapsed().as_nanos();
+            assert_eq!(checksum, READS as u64 * 0x37);
+            if i != 0 { samples[i - 1] = elapsed; }
+        }
+        samples.sort_unstable();
+        samples[4] as f64 / READS as f64
+    }
+
+    let harness = median(address, |_, bytes| bytes[0]);
+    let generation = median(address, |_, bytes| {
+        black_box(WALK_COPY_IP.load(Acquire));
+        for _ in 0..3 {
+            black_box(MAP_GEN.load(Acquire) == mapping && WALK_PUBLISHING_GEN.load(Acquire) != mapping);
+        }
+        bytes[0]
+    }) - harness;
+    let table_page = median(address, |at, bytes| {
+        let end = walk_copy_end(at, bytes.len()).unwrap();
+        black_box(rg_table(at, end));
+        black_box(walk_protection(at, end));
+        black_box(crate::hosted::first_held_page(at, end));
+        bytes[0]
+    }) - harness;
+    let copy = median(address, |at, bytes| {
+        unsafe { guarded_walk_transfer(at, bytes) }.unwrap();
+        bytes[0]
+    }) - harness;
+    let mut counter_calls = 0;
+    let count = median(address, |_, bytes| {
+        counter(bytes.len());
+        counter_calls += 1;
+        bytes[0]
+    }) - harness;
+    assert_eq!(counter_calls, READS * 10);
+    let full = median(address, |at, bytes| {
+        total(at, bytes).unwrap();
+        bytes[0]
+    }) - harness;
+    for (step, ns) in [("generation", generation), ("table_page", table_page), ("copy", copy),
+        ("counter", count), ("total", full), ("residual", full - generation - table_page - copy - count)]
+    {
+        println!("NP12 UNARMED_STEP step={step} reads={READS} ns_per_read={ns:.3}");
+    }
+    let resolution = (0..64).map(|_| Instant::now().elapsed().as_nanos()).filter(|&ns| ns != 0).min();
+    println!("NP12 UNARMED_RESOLUTION counter_calls_per_read=1 batch_clock_ns={} ns_per_read={}",
+        resolution.map_or_else(|| "unavailable".into(), |ns| ns.to_string()),
+        resolution.map_or_else(|| "unavailable".into(), |ns| format!("{:.4}", ns as f64 / READS as f64)));
+
+    let changed = std::cell::Cell::new(false);
+    let rechecks = std::cell::Cell::new(0);
+    let mut bytes = [0; 20];
+    let result = checked_armed_walk_copy(address, bytes.len(), || {
+        rechecks.set(rechecks.get() + 1);
+        !changed.get()
+    }, |a, b| rg_table(a, b) == Some(true), walk_protection, crate::hosted::first_held_page,
+        policy, &mut WalkCopyObservation::default(), || {
+            let result = unsafe { guarded_walk_transfer(address, &mut bytes) };
+            changed.set(true);
+            result
+        });
+    assert_eq!(result, Err(GuestCopyError::Generation));
+    assert_eq!(rechecks.get(), 3);
+    assert_eq!(bytes, [0x37; 20]);
+    assert_eq!(total(address, &mut bytes), Ok(()));
+}
+
 fn walk_copy_end(start: u64, len: usize) -> Result<u64, GuestCopyError> {
     let end = start.checked_add(len as u64).ok_or(GuestCopyError::Table)?;
     if len == 0 || len > 2 * 1024 * 1024 { return Err(GuestCopyError::Table); }

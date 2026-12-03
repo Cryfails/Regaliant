@@ -23,6 +23,9 @@
 //! recording (PROVENANCE.md); claims and replaced device functions are this
 //! port's.
 
+mod object;
+pub(in crate::gpu) use object::{ShaderState, bind_shaders, scissors_with_count, shader_state, vertex_input, viewports_with_count};
+
 use ash::vk;
 use ash::vk::Handle;
 use parking_lot::Mutex;
@@ -49,6 +52,11 @@ enum Op {
     Begin(vk::CommandBufferUsageFlags),
     End,
     BindPipeline(vk::PipelineBindPoint, vk::Pipeline),
+    BindShaders(Span, Span),
+    ViewportsWithCount(Span),
+    ScissorsWithCount(Span),
+    VertexInput(Span, Span),
+    ShaderState(ShaderState),
     Viewports(u32, Span),
     Scissors(u32, Span),
     LineWidth(f32),
@@ -193,6 +201,41 @@ thread_local! {
 /// The device as loaded: replays, and commands for buffers this thread did
 /// not claim.
 static REAL: OnceLock<ash::Device> = OnceLock::new();
+static SHADER_OBJECTS: OnceLock<ash::ext::shader_object::DeviceFn> = OnceLock::new();
+
+/// Called at device startup, before any native list can be submitted.
+pub(in crate::gpu) fn register_shader_objects(device: &ash::ext::shader_object::Device) {
+    let _ = SHADER_OBJECTS.set(device.fp().clone());
+}
+
+fn shader_objects() -> &'static ash::ext::shader_object::DeviceFn {
+    SHADER_OBJECTS.get().expect("shader-object replay without device startup")
+}
+
+pub(in crate::gpu) enum NativeRoom {
+    Available,
+    Unheld,
+    Full,
+}
+
+/// A single-threaded capacity check before recording a complete native walk.
+/// Between this check and recording, the caller must keep this claim open.
+pub(in crate::gpu) fn native_room(cb: vk::CommandBuffer, ops: usize, words: usize) -> NativeRoom {
+    let Some(i) = claimed(cb).filter(|_| INSTALLED.load(Ordering::Relaxed) && SHADER_OBJECTS.get().is_some()) else {
+        return NativeRoom::Unheld;
+    };
+    LISTS.with(|lists| {
+        let lists = lists.borrow();
+        let Some(list) = lists[i].as_ref() else {
+            return NativeRoom::Unheld;
+        };
+        if ops <= list.ops.capacity() - list.ops.len() && words <= list.arena.capacity() - list.arena.len() {
+            NativeRoom::Available
+        } else {
+            NativeRoom::Full
+        }
+    })
+}
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 /// `DS_RECORD_CHECK=1`: claims of every thread (`ANY`) checked against
 /// the commands sent to the driver.
@@ -345,6 +388,14 @@ pub fn wanted(bit: u64) -> bool {
 }
 
 static FREE: Mutex<Vec<Box<List>>> = Mutex::new(Vec::new());
+
+/// Provision recorder tapes at startup for C2. No caller in the legacy path.
+pub(in crate::gpu) fn preallocate_native_lists(count: usize, ops: usize, words: usize) {
+    let mut free = FREE.lock();
+    for _ in free.len()..count.min(32) {
+        free.push(Box::new(List { ops: Vec::with_capacity(ops), arena: Vec::with_capacity(words), ..List::default() }));
+    }
+}
 
 fn new_list() -> Box<List> {
     FREE.lock().pop().unwrap_or_default()
@@ -626,6 +677,11 @@ unsafe fn play_list_cut(cb: vk::CommandBuffer, l: &mut List, skip: u8, cuts: &[(
                     }
                 }
                 Op::BindPipeline(bp, p) => (f0.cmd_bind_pipeline)(cb, bp, p),
+                Op::BindShaders(stages, shaders) => (shader_objects().cmd_bind_shaders_ext)(cb, stages.n, at(stages).cast(), at(shaders).cast()),
+                Op::ViewportsWithCount(s) => (f3.cmd_set_viewport_with_count)(cb, s.n, at(s).cast()),
+                Op::ScissorsWithCount(s) => (f3.cmd_set_scissor_with_count)(cb, s.n, at(s).cast()),
+                Op::VertexInput(b, a) => (shader_objects().cmd_set_vertex_input_ext)(cb, b.n, at(b).cast(), a.n, at(a).cast()),
+                Op::ShaderState(state) => state.play(cb, shader_objects()),
                 Op::Viewports(first, s) => (f0.cmd_set_viewport)(cb, first, s.n, at(s).cast()),
                 Op::Scissors(first, s) => (f0.cmd_set_scissor)(cb, first, s.n, at(s).cast()),
                 Op::LineWidth(w) => (f0.cmd_set_line_width)(cb, w),

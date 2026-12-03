@@ -46,7 +46,11 @@ pub(super) use types::{Field, LowerLeaf, ProgramOrigin, ShaderStage, Source, Val
 pub(super) fn capture_epoch() -> u64 {
     sites::epoch_relaxed()
 }
-use types::{Capture, FrozenMember, Group, GroupState};
+use types::{Capture, Group, GroupState};
+pub(super) use types::FrozenMember;
+pub(super) use indirect::{COPY_CAPACITY as A10_COPY_CAPACITY, Publication as IndirectPublication};
+#[cfg(test)]
+pub(super) use indirect::RecordCopy as IndirectRecordCopy;
 
 macro_rules! reader_groups {
     ($($group:ident,)*) => {

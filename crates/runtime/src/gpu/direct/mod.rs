@@ -1,0 +1,20 @@
+//! Static shadow walk preparation and recording for native pass.
+#![allow(dead_code)] // C3 supplies the live entry point.
+
+pub(in crate::gpu::native_pass) mod derive;
+pub(in crate::gpu::native_pass) mod record;
+pub(in crate::gpu) mod device;
+pub(in crate::gpu) mod shaders;
+pub(in crate::gpu) mod walk;
+pub(in crate::gpu::native_pass) mod bindings;
+pub(in crate::gpu) mod ring;
+pub(in crate::gpu) mod counts;
+mod draw;
+mod emit;
+mod runs;
+#[cfg(test)]
+mod record_tests;
+#[cfg(test)]
+mod walk_tests;
+#[cfg(test)]
+pub(crate) use walk_tests::alloc_tick;

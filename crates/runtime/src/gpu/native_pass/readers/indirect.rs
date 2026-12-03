@@ -27,7 +27,7 @@ const ADDRESS_MASK: u64 = (1 << 48) - 1;
 const PUBLICATION_SLOTS: usize = 4096;
 // 16 MiB of payload, reserved at install. A section larger than one
 // slot is refused before its source is read.
-const COPY_CAPACITY: usize = 4096;
+pub(in crate::gpu::native_pass) const COPY_CAPACITY: usize = 4096;
 const CULL_BYTES: u64 = 0x493e0;
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -311,6 +311,22 @@ pub(in crate::gpu::native_pass) struct RecordCopy {
     reaching: Publication,
 }
 
+impl RecordCopy {
+    pub(in crate::gpu::native_pass) fn reaching(self) -> Publication {
+        self.reaching
+    }
+
+    #[cfg(test)]
+    pub(in crate::gpu::native_pass) fn test_publication() -> Publication {
+        Publication {
+            section: 1,
+            allocation: Allocation { scratch: 1, base: 0x2000, epoch: 1, mapping: 1, generation: 1, count: 204 },
+            generation: 1,
+            count: 204,
+        }
+    }
+}
+
 struct Slot {
     current: Option<Publication>,
     retired: Option<(u64, u64, u64)>,
@@ -589,8 +605,12 @@ fn capture_publication(args: &HookArgs<'_>, reader: &Capture<State>) -> Result<(
         if count_now > allocation.count || Range::new(base, size as u64).is_none() {
             return Err(Failure::Bounds);
         }
-        let target = target.get_mut(..size).ok_or(Failure::Capacity)?;
         let timed = cost::timed_site(epoch);
+        if timed {
+            // Include valid sections too large to copy so the maximum can size the slot.
+            COPY_RECORDS_MAX.max(epoch, count_now);
+        }
+        let target = target.get_mut(..size).ok_or(Failure::Capacity)?;
         let started = timed.then(flightrec::now);
         reader.copy(base, target).ok_or(Failure::Read)?;
         let ticks = started.map(|start| flightrec::now().saturating_sub(start));
@@ -717,6 +737,23 @@ impl Count {
         let _ = COUNTER_WINDOW.compare_exchange(tag, tag | 1, Ordering::Relaxed, Ordering::Relaxed);
     }
 
+    fn max(&self, epoch: u64, count: u16) {
+        let next = (epoch << 32) | u64::from(count);
+        let mut prior = self.0.load(Ordering::Relaxed);
+        for _ in 0..4 {
+            if prior >= next { return; }
+            match self.0.compare_exchange_weak(prior, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => return,
+                Err(actual) => prior = actual,
+            }
+        }
+        // A missed maximum makes the window unusable for sizing.
+        if prior < next {
+            let tag = epoch << 1;
+            let _ = COUNTER_WINDOW.compare_exchange(tag, tag | 1, Ordering::Relaxed, Ordering::Relaxed);
+        }
+    }
+
     fn get(&self, epoch: u64) -> u64 {
         let word = self.0.load(Ordering::Relaxed);
         if word >> 32 == epoch { u64::from(word as u32) } else { 0 }
@@ -725,6 +762,7 @@ impl Count {
 
 static COPY_HITS: Count = Count::new();
 static COPY_BYTES: Count = Count::new();
+static COPY_RECORDS_MAX: Count = Count::new();
 static COPY_TICKS: Count = Count::new();
 static RETIRED: Count = Count::new();
 static RETIRED_BEFORE_DRAW: Count = Count::new();
@@ -790,12 +828,13 @@ pub(in crate::gpu::native_pass) fn render(
 ) {
     if COUNTER_WINDOW.load(Ordering::Relaxed) == (epoch << 1 | 1) {
         let Comparison { members, equal, mismatch, .. } = comparison;
-        let _ = writeln!(out, "NPASS A10 label={label} copies=unavailable copies_per_flip=unavailable copy_bytes=unavailable copy_ns=unavailable members_compared={members} words_equal={equal} words_mismatch={mismatch} fail_publication=counter_contention fail_submission=counter_contention retired=unavailable retired_before_draw=unavailable");
+        let _ = writeln!(out, "NPASS A10 label={label} copies=unavailable copies_per_flip=unavailable copy_bytes=unavailable copy_ns=unavailable members_compared={members} words_equal={equal} words_mismatch={mismatch} fail_publication=counter_contention fail_submission=counter_contention retired=unavailable retired_before_draw=unavailable copy_records_max=unavailable");
         let _ = writeln!(out, "NPASS A10_OVERLAP label={label} sections=unavailable cull_bases=unavailable intersections=unavailable");
         return;
     }
     let copies = COPY_HITS.get(epoch);
     let copy_bytes = COPY_BYTES.get(epoch);
+    let copy_records_max = if complete { COPY_RECORDS_MAX.get(epoch).to_string() } else { "unavailable".into() };
     let ticks = COPY_TICKS.get(epoch);
     let hz = flightrec::frequency_hz();
     let copy_ns = if hz == 0 || ticks == u64::from(u32::MAX) || !complete { "unavailable".into() }
@@ -807,7 +846,7 @@ pub(in crate::gpu::native_pass) fn render(
     let retired = RETIRED.get(epoch);
     let retired_before_draw = RETIRED_BEFORE_DRAW.get(epoch);
     let Comparison { members, equal, mismatch, .. } = comparison;
-    let _ = writeln!(out, "NPASS A10 label={label} copies={copies} copies_per_flip={copies_per_flip} copy_bytes={copy_bytes} copy_ns={copy_ns} members_compared={members} words_equal={equal} words_mismatch={mismatch} fail_publication={fail_publication} fail_submission={fail_submission} retired={retired} retired_before_draw={retired_before_draw}");
+    let _ = writeln!(out, "NPASS A10 label={label} copies={copies} copies_per_flip={copies_per_flip} copy_bytes={copy_bytes} copy_ns={copy_ns} members_compared={members} words_equal={equal} words_mismatch={mismatch} fail_publication={fail_publication} fail_submission={fail_submission} retired={retired} retired_before_draw={retired_before_draw} copy_records_max={copy_records_max}");
 
     let ranges = PUBLICATIONS.get().and_then(|book| book.sections.values(epoch).zip(book.culls.values(epoch)));
     let (sections, cull_bases, intersections) = match ranges {

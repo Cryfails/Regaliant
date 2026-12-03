@@ -1,0 +1,140 @@
+//! Preparation of unlinked stage objects from final SPIR-V.
+
+use super::device::Device;
+use ash::vk;
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+/// The interface shared by every active graphics stage.
+pub(crate) struct Interface<'a> {
+    pub set_layouts: &'a [vk::DescriptorSetLayout],
+    pub push_ranges: &'a [vk::PushConstantRange],
+    /// A new generation is needed if any set-layout handle is recycled.
+    pub layout_generation: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Spirv<'a> {
+    pub words: &'a [u32],
+    pub required_subgroup_size: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GraphicsShaders {
+    pub vertex: vk::ShaderEXT,
+    pub geometry: vk::ShaderEXT,
+    pub fragment: vk::ShaderEXT,
+}
+
+#[derive(Hash, PartialEq, Eq)]
+struct Key {
+    digest: u64,
+    stage: vk::ShaderStageFlags,
+    next_stage: vk::ShaderStageFlags,
+    subgroup_size: Option<u32>,
+    set_layouts: Box<[vk::DescriptorSetLayout]>,
+    push_ranges: Box<[(vk::ShaderStageFlags, u32, u32)]>,
+    layout_generation: u64,
+}
+
+struct Cached {
+    words: Box<[u32]>,
+    shader: vk::ShaderEXT,
+}
+
+/// The cache lives with the Vulkan context. Objects remain live through replay
+/// and GPU completion. Preparation is the only user of this cache.
+#[derive(Default)]
+pub(super) struct ShaderCache {
+    entries: HashMap<Key, Vec<Cached>>,
+    count: usize,
+}
+
+impl ShaderCache {
+    unsafe fn prepare(
+        &mut self,
+        device: &Device,
+        interface: &Interface<'_>,
+        stage: vk::ShaderStageFlags,
+        next_stage: vk::ShaderStageFlags,
+        spirv: Spirv<'_>,
+    ) -> Result<vk::ShaderEXT, vk::Result> {
+        let mut hash = DefaultHasher::new();
+        spirv.words.hash(&mut hash);
+        let key = Key {
+            digest: hash.finish(),
+            stage,
+            next_stage,
+            subgroup_size: spirv.required_subgroup_size,
+            set_layouts: interface.set_layouts.into(),
+            push_ranges: interface.push_ranges.iter().map(|r| (r.stage_flags, r.offset, r.size)).collect(),
+            layout_generation: interface.layout_generation,
+        };
+        if let Some(cached) = self.entries.get(&key).and_then(|bucket| bucket.iter().find(|e| &*e.words == spirv.words)) {
+            return Ok(cached.shader);
+        }
+        const MAX_OBJECTS: usize = 1024;
+        if self.count >= MAX_OBJECTS {
+            return Err(vk::Result::ERROR_TOO_MANY_OBJECTS);
+        }
+        // The byte view keeps the original u32 pointer alignment and exact words.
+        let bytes = unsafe { std::slice::from_raw_parts(spirv.words.as_ptr().cast::<u8>(), std::mem::size_of_val(spirv.words)) };
+        let mut info = vk::ShaderCreateInfoEXT::default()
+            .stage(stage)
+            .next_stage(next_stage)
+            .code_type(vk::ShaderCodeTypeEXT::SPIRV)
+            .code(bytes)
+            .name(c"main")
+            .set_layouts(interface.set_layouts)
+            .push_constant_ranges(interface.push_ranges);
+        let mut subgroup = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default();
+        if let Some(size) = spirv.required_subgroup_size {
+            subgroup.required_subgroup_size = size;
+            info = info.push_next(&mut subgroup);
+        }
+        let shader = match unsafe { device.shaders.create_shaders(&[info], None) } {
+            Ok(shaders) => shaders[0],
+            Err((shaders, reason)) => {
+                for shader in shaders.into_iter().filter(|&h| h != vk::ShaderEXT::null()) {
+                    unsafe { device.shaders.destroy_shader(shader, None) };
+                }
+                return Err(reason);
+            }
+        };
+        self.entries.entry(key).or_default().push(Cached { words: spirv.words.into(), shader });
+        self.count += 1;
+        Ok(shader)
+    }
+}
+
+impl Device {
+    /// Prepare stages before entering a timed window. The caller supplies the
+    /// final module words, live layouts and the same subgroup request used for
+    /// the corresponding stage. These inputs must be valid for this device.
+    pub(crate) unsafe fn prepare_graphics(
+        &self,
+        interface: &Interface<'_>,
+        vertex: Spirv<'_>,
+        geometry: Option<Spirv<'_>>,
+        fragment: Option<Spirv<'_>>,
+    ) -> Result<GraphicsShaders, vk::Result> {
+        use vk::ShaderStageFlags as Stage;
+
+        if geometry.is_some() && !self.capabilities.geometry_shader {
+            return Err(vk::Result::ERROR_FEATURE_NOT_PRESENT);
+        }
+        let pixel_stage = if fragment.is_some() { Stage::FRAGMENT } else { Stage::empty() };
+        let after_vertex = if geometry.is_some() { Stage::GEOMETRY } else { pixel_stage };
+        let mut cache = self.cache.lock();
+        let vertex = unsafe { cache.prepare(self, interface, Stage::VERTEX, after_vertex, vertex)? };
+        let geometry = match geometry {
+            Some(code) => unsafe { cache.prepare(self, interface, Stage::GEOMETRY, pixel_stage, code)? },
+            None => vk::ShaderEXT::null(),
+        };
+        let fragment = match fragment {
+            Some(code) => unsafe { cache.prepare(self, interface, Stage::FRAGMENT, Stage::empty(), code)? },
+            None => vk::ShaderEXT::null(),
+        };
+        Ok(GraphicsShaders { vertex, geometry, fragment })
+    }
+}

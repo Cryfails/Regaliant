@@ -278,21 +278,30 @@ pub(in crate::gpu) fn begin_issue(
     prologue: bool,
     cb: u64,
 ) -> bool {
-    let mut observed = false;
-    for_member(|score| {
+    let epoch = EPOCH.load(Relaxed);
+    if epoch == 0 {
+        return false;
+    }
+    LOCAL.with_borrow(|local| {
+        let Some(r) = local.as_ref().filter(|r| r.score.epoch == epoch) else { return false; };
+        let on_member = r.packet.2 && r.part.as_ref().is_some_and(|p| p.at == r.packet.0);
+        if !on_member && (prologue || r.close.is_none()) {
+            return false;
+        }
         let key = 1 + ((selected as u64) << 18 | (requested as u64) << 2 | u64::from(prologue));
         BEGIN.replace(Some(BeginTicket {
-            score: score.clone(),
+            score: r.score.clone(),
             key,
             cb,
         }));
-        observed = true;
-    });
-    observed
+        true
+    })
 }
 
 pub(in crate::gpu) fn begin_result(ok: bool) -> bool {
-    if let Some(ticket) = BEGIN.replace(None) {
+    if let Some(ticket) = BEGIN.replace(None)
+        && ticket.score.epoch == EPOCH.load(Relaxed)
+    {
         ticket.played(Some(ok));
         ok
     } else {

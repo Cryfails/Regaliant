@@ -2151,7 +2151,7 @@ fn find_draw<T>(
             let reason = crate::gpu::exec::rres::w2_refuse_unsealed_plan(worker, index.map(|range| range.is_some()));
             super::rres_w2::member(score, super::rres_w2::MemberId {
                 slot: id, producer: walk.producer, walk: walk.serial, ordinal: i,
-            }, at, worker, reason);
+            }, at, members.get(i + 1).map(|m| unsafe { m.assume_init_ref() }.draw), worker, reason);
         }
         if let Some(reach) = reach {
             reach.hit.fetch_add(1, Relaxed);

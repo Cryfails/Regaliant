@@ -274,6 +274,7 @@ pub(in crate::gpu) fn armed() -> bool {
 struct Recording {
     score: Arc<Score>,
     incarnation: u64,
+    end: u64,
     part: Option<Part>,
     packet: (u64, u32, bool),
     close: Option<(u64, Close)>,
@@ -283,6 +284,7 @@ struct Part {
     member: MemberId,
     first: usize,
     at: u64,
+    next_at: Option<u64>,
     moved: bool,
     claims: u64,
 }
@@ -302,17 +304,32 @@ impl Recording {
 thread_local! { static LOCAL: RefCell<Option<Recording>> = const { RefCell::new(None) }; }
 
 pub(super) struct Chunk(Option<Recording>);
-pub(super) fn chunk(epoch: u64) -> Option<Chunk> {
+pub(super) fn chunk(epoch: u64, end: u64) -> Option<Chunk> {
     let score = score(epoch)?;
     let incarnation = 1 + score.next_recording.fetch_add(1, Relaxed);
     score.active_recordings.fetch_add(1, Relaxed);
     Some(Chunk(LOCAL.replace(Some(Recording {
         score,
         incarnation,
+        end,
         part: None,
         packet: (0, 0, false),
         close: None,
     }))))
+}
+
+impl Chunk {
+    pub(super) fn bound(&self, end: u64) {
+        LOCAL.with_borrow_mut(|local| {
+            if let Some(r) = local {
+                if end > r.end {
+                    r.flush_close(None);
+                    r.part = None;
+                }
+                r.end = end;
+            }
+        });
+    }
 }
 
 impl Drop for Chunk {
@@ -328,6 +345,7 @@ pub(super) fn member(
     bank: &Score,
     id: MemberId,
     at: u64,
+    next_at: Option<u64>,
     worker: bool,
     reason: super::rres_w::Reason,
 ) {
@@ -354,12 +372,14 @@ pub(super) fn member(
                 member: id,
                 first: id.ordinal,
                 at,
+                next_at,
                 moved: false,
                 claims: 0,
             });
         } else if let Some(p) = &mut recording.part {
             p.member = id;
             p.at = at;
+            p.next_at = next_at;
         }
         bank.visit(id, first, recording.incarnation, worker, reason);
     });
@@ -408,6 +428,12 @@ pub(in crate::gpu) fn batch_close(batch: u64, site: &'static str, reason: &'stat
         let Some(p) = &mut r.part else {
             return;
         };
+        let (at, opcode, inside) = r.packet;
+        let on_member = inside && at == p.at;
+        let between = p.next_at.is_some_and(|next| next < r.end && p.at <= at && at < next);
+        if !on_member && !between {
+            return;
+        }
         let site = if site == "submit_for" && reason == "full" { "reserve" } else { site };
         let operation = OPERATIONS
             .iter()
@@ -424,7 +450,6 @@ pub(in crate::gpu) fn batch_close(batch: u64, site: &'static str, reason: &'stat
         if p.claims != 0 {
             r.score.after_first.fetch_add(1, Relaxed);
         }
-        let (at, opcode, inside) = r.packet;
         r.close = Some((
             n,
             Close {
@@ -433,7 +458,7 @@ pub(in crate::gpu) fn batch_close(batch: u64, site: &'static str, reason: &'stat
                 first: p.first,
                 at,
                 opcode,
-                previous: (!inside || at != p.at).then_some(p.member.ordinal),
+                previous: (!on_member).then_some(p.member.ordinal),
                 operation,
                 from: batch,
                 to: None,

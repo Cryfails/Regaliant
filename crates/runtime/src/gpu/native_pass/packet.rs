@@ -927,6 +927,10 @@ impl<'a> Memory<'a> {
         result
     }
 
+    fn probe(&self, address: u64, bytes: &mut [u8]) -> Option<()> {
+        self.read_copy(address, bytes, &mut WalkCopyObservation::default()).ok()
+    }
+
     fn copy(&self, address: u64, bytes: &mut [u8]) -> Result<(), CopyFailure> {
         let mut observation = WalkCopyObservation::default();
         self.read_copy(address, bytes, &mut observation).map_err(|error| {
@@ -1770,7 +1774,7 @@ fn read_header_from(
     let result = super::readers::packet_header_snapshot(at, stage,
         &|a, bytes| header.copy(a, bytes).inspect_err(retain_failure).ok(),
         &|a, bytes| declaration.copy(a, bytes).inspect_err(retain_failure).ok(),
-        &|a, bytes| memory.copy(a, bytes).ok(),
+        &|a, bytes| declaration.probe(a, bytes),
     );
     if let Ok(value) = result {
         let count = usize::from(value.pair_count);

@@ -30,7 +30,6 @@ const NO_LOWER_LEAF: &str = "no_lower_raster_depth_leaf";
 const FALLBACK_PRESET: &str = "fallback_preset_unjoined";
 const NOT_SEEN: &str = "constructor_not_seen_since_enable";
 const AMBIGUOUS: &str = "ambiguous_constructor_receipts";
-const BUSY: &str = "constructor_receipts_busy";
 const OUTPUT_COPIED: &str = "constructor_output_copied_before_apply";
 const ASPECTS_OWNER: &str = "active_aspects_owned_by_pass_group";
 
@@ -99,52 +98,65 @@ const WAYS: usize = 4;
 struct Entry<T> {
     key: u64,
     epoch: u64,
-    serial: u64,
     value: T,
 }
 
-/// Bounded, direct-mapped by key, four ways a shard. A claim is one attempt
-/// and never waits. A busy shard is a counted loss. A full shard drops its
-/// oldest entry. Entries of another window never match.
+struct Shard<T> {
+    entries: Mailbox<[Option<Entry<T>>; WAYS]>,
+    lost_epoch: AtomicU64,
+}
+
 struct Table<T: Copy + Send + 'static> {
-    shards: Box<[Mailbox<[Option<Entry<T>>; WAYS]>]>,
-    serial: AtomicU64,
+    shards: Box<[Shard<T>]>,
 }
 
 impl<T: Copy + Send + 'static> Table<T> {
     fn new() -> Self {
         Self {
-            shards: (0..SHARDS).map(|_| state::occupied_slot([None; WAYS])).collect(),
-            serial: AtomicU64::new(1),
+            shards: (0..SHARDS).map(|_| Shard {
+                entries: state::occupied_slot([None; WAYS]),
+                lost_epoch: AtomicU64::new(0),
+            }).collect(),
         }
     }
 
-    fn shard(&self, key: u64) -> &Mailbox<[Option<Entry<T>>; WAYS]> {
+    fn shard(&self, key: u64) -> &Shard<T> {
         let mixed = key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - SHARDS.ilog2());
         &self.shards[mixed as usize]
     }
 
     fn insert(&self, key: u64, epoch: u64, value: T, same: impl Fn(&T, &T) -> bool) -> Result<(), Loss> {
-        let serial = self.serial.fetch_add(1, Relaxed);
-        self.shard(key).try_update(|ways| {
+        let shard = self.shard(key);
+        shard.entries.try_update(|ways| {
             let slot = ways.iter()
                 .position(|w| w.as_ref().is_some_and(|e| e.key == key && e.epoch == epoch && same(&e.value, &value)))
-                .or_else(|| ways.iter().position(|w| w.as_ref().is_none_or(|e| e.epoch != epoch)))
-                .unwrap_or_else(|| {
-                    (0..WAYS).min_by_key(|&i| ways[i].as_ref().map_or(0, |e| e.serial)).unwrap_or(0)
-                });
-            ways[slot] = Some(Entry { key, epoch, serial, value });
-        }).ok_or(Loss::Busy)
+                .or_else(|| ways.iter().position(|w| w.as_ref().is_none_or(|e| e.epoch < epoch)));
+            let Some(slot) = slot else {
+                // Losing one candidate could make a later ambiguous join look unique.
+                shard.lost_epoch.fetch_max(epoch, Relaxed);
+                return Err(Loss::Full);
+            };
+            ways[slot] = Some(Entry { key, epoch, value });
+            Ok(())
+        }).unwrap_or_else(|| {
+            shard.lost_epoch.fetch_max(epoch, Relaxed);
+            Err(Loss::Busy)
+        })
     }
 
     fn lookup(&self, key: u64, epoch: u64, mut visit: impl FnMut(&T)) -> Result<(), Loss> {
-        self.shard(key).try_update(|ways| {
+        let shard = self.shard(key);
+        shard.entries.try_update(|ways| {
+            if shard.lost_epoch.load(Relaxed) >= epoch {
+                return Err(Loss::MissedObservation);
+            }
             for entry in ways.iter().flatten() {
                 if entry.key == key && entry.epoch == epoch {
                     visit(&entry.value);
                 }
             }
-        }).ok_or(Loss::Busy)
+            Ok(())
+        }).ok_or(Loss::Busy)?
     }
 }
 
@@ -188,7 +200,10 @@ fn raster_constructed(
     tables: &Tables, epoch: u64, mode: u32, cull: u32, x0: u32, x1: u32,
 ) -> Result<(), Loss> {
     let mut scene = false;
-    tables.scene.lookup(scene_key(x0, x1), epoch, |_| scene = true)?;
+    tables.scene.lookup(scene_key(x0, x1), epoch, |_| scene = true).inspect_err(|_| {
+        // This constructor still ran, even though its scene receipt was lost.
+        tables.raster.shard(input_key(x0, x1)).lost_epoch.fetch_max(epoch, Relaxed);
+    })?;
     tables.raster.insert(input_key(x0, x1), epoch, RasterCtor { mode, cull, scene },
         |a, b| a.mode == b.mode && a.cull == b.cull)
 }
@@ -221,7 +236,7 @@ fn raster_joined(table: &Table<RasterCtor>, epoch: u64, bias: [u32; 2], slot: Op
             Some(prior) if prior.mode != ctor.mode || prior.cull != ctor.cull => many = true,
             _ => found = Some(*ctor),
         }
-    }).map_err(|_| BUSY)?;
+    }).map_err(Loss::name)?;
     if many { Err(AMBIGUOUS) } else { found.ok_or(NOT_SEEN) }
 }
 
@@ -230,7 +245,7 @@ fn raster_joined(table: &Table<RasterCtor>, epoch: u64, bias: [u32; 2], slot: Op
 /// miss is the expected case until the copy is tapped.
 fn depth_joined(table: &Table<DepthCtor>, epoch: u64, preset: u64) -> Joined<DepthCtor> {
     let mut found = None;
-    table.lookup(preset, epoch, |ctor| found = Some(*ctor)).map_err(|_| BUSY)?;
+    table.lookup(preset, epoch, |ctor| found = Some(*ctor)).map_err(Loss::name)?;
     found.ok_or(OUTPUT_COPIED)
 }
 
@@ -602,17 +617,17 @@ mod tests {
     }
 
     #[test]
-    fn a_full_shard_drops_its_oldest_receipt() {
-        let t = Table::<u32>::new();
-        let keys: Vec<u64> = (0..).map(|i| i * 0x1_0001).filter(|&k| {
-            std::ptr::eq(t.shard(k), t.shard(0))
-        }).take(WAYS + 1).collect();
-        for (i, &key) in keys.iter().enumerate() {
-            t.insert(key, EPOCH, i as u32, |_, _| true).unwrap();
+    fn a_full_shard_cannot_turn_conflicting_receipts_into_a_unique_join() {
+        let table = Table::<u32>::new();
+        for recipe in 0..WAYS as u32 {
+            table.insert(1, EPOCH, recipe, u32::eq).unwrap();
         }
-        let seen = |key| { let mut n = 0; t.lookup(key, EPOCH, |_| n += 1).unwrap(); n };
-        assert_eq!(seen(keys[0]), 0);
-        assert!(keys[1..].iter().all(|&key| seen(key) == 1));
+        assert_eq!(table.insert(1, EPOCH, 9, u32::eq), Err(Loss::Full));
+        assert_eq!(table.lookup(1, EPOCH, |_| panic!("incomplete shard")), Err(Loss::MissedObservation));
+        table.insert(1, EPOCH + 1, 10, u32::eq).unwrap();
+        let mut seen = None;
+        table.lookup(1, EPOCH + 1, |v| seen = Some(*v)).unwrap();
+        assert_eq!(seen, Some(10));
     }
 
     #[test]

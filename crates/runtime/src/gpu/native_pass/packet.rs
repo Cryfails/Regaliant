@@ -384,7 +384,7 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, si
     {
         counter.store(0, Relaxed);
     }
-    for counter in totals.reach.counters().into_iter().chain(&totals.chunk) { counter.store(0, Relaxed); }
+    for counter in totals.reach.counters().into_iter().chain(&totals.chunk).chain(&totals.next) { counter.store(0, Relaxed); }
     totals.k2.reset(epoch);
     for (hits, rva) in &pool.loss { hits.store(0, Relaxed); rva.store(0, Relaxed); }
     for check in pool.checks.iter().chain(&pool.header_checks) { check.store(0, Relaxed); }
@@ -2142,6 +2142,7 @@ struct Totals {
     reach: Reach,
     profile: Profile,
     chunk: [AtomicU64; ChunkEvent::COUNT],
+    next: [AtomicU64; 2],
     k2: K2Totals,
     opened: AtomicU64,
     sealed: AtomicU64,
@@ -2478,6 +2479,10 @@ struct Current {
     chunk: [Cell<u64>; ChunkEvent::COUNT],
     last_replay_slot: Cell<Option<usize>>,
     lookup: Cell<[u64; 8]>,
+    next_part: Cell<Option<NextPart>>,
+    next_counts: Cell<[u64; 2]>,
+    #[cfg(test)]
+    next_enabled: Cell<bool>,
     epoch: u64,
 }
 
@@ -2485,7 +2490,8 @@ impl Current {
     const fn empty() -> Self {
         Self { origin: None, reach: [const { Cell::new(0) }; ReachEvent::DoubleClaims as usize + 1],
             chunk: [const { Cell::new(0) }; ChunkEvent::COUNT], last_replay_slot: Cell::new(None),
-            lookup: Cell::new([0; 8]), epoch: 0 }
+            lookup: Cell::new([0; 8]), next_part: Cell::new(None), next_counts: Cell::new([0; 2]), epoch: 0,
+            #[cfg(test)] next_enabled: Cell::new(true) }
     }
 
     fn note(&self, event: ReachEvent) {
@@ -2568,6 +2574,9 @@ impl Current {
         for (total, count) in profile.rehash.iter().zip([first, first_ticks, replay, replay_ticks]) {
             if count != 0 { total.fetch_add(count, Relaxed); }
         }
+        for (total, count) in pool.totals.next.iter().zip(self.next_counts.get()) {
+            if count != 0 { total.fetch_add(count, Relaxed); }
+        }
         for (total, count) in pool.totals.chunk.iter().zip(self.chunk) {
             if count.get() != 0 { total.fetch_add(count.get(), Relaxed); }
         }
@@ -2598,6 +2607,7 @@ fn mark_current_replay() {
     CURRENT.with_borrow_mut(|current| {
         if let Some(origin) = &mut current.origin { origin.replay = true; }
         current.last_replay_slot.set(None);
+        current.next_part.set(None);
     });
 }
 
@@ -2868,6 +2878,25 @@ struct DrawHint {
     epoch: u64,
 }
 
+#[derive(Clone, Copy)]
+struct NextPart {
+    previous: DrawHint,
+    start: u64,
+    end: u64,
+    accepted: bool,
+}
+
+impl NextPart {
+    fn next(self) -> DrawHint {
+        DrawHint { member: self.previous.member + 1, ..self.previous }
+    }
+
+    fn matches(self, hint: DrawHint) -> bool {
+        self.previous.owner == hint.owner && self.previous.slot == hint.slot
+            && self.previous.serial == hint.serial && self.previous.epoch == hint.epoch
+    }
+}
+
 struct DrawHit<'a> {
     pool: &'a Pool,
     walk: &'a Walk,
@@ -2926,9 +2955,15 @@ fn find_draw<'a>(
     let pool = &origin.batch.pool;
     let begin = matches!(lookup, DrawLookup::Begin { .. });
     let mut probe = LookupProbe::default();
-    let hit = if let Some(hit) = hint.and_then(|hint| hinted_draw(origin, at, active, hint)) {
-        hit
-    } else {
+    let hinted = hint.and_then(|hint| hinted_draw(origin, at, active, hint));
+    if begin && hint.is_some() {
+        CURRENT.with_borrow(|current| {
+            let mut counts = current.next_counts.get();
+            counts[usize::from(hinted.is_none())] += 1;
+            current.next_counts.set(counts);
+        });
+    }
+    let hit = if let Some(hit) = hinted { hit } else {
         let mut next = Some(origin.batch.first);
         loop {
             let Some(reference) = next else {
@@ -2959,18 +2994,28 @@ fn find_draw<'a>(
             break draw_hit(pool, slot, sealed, walk, member, hint);
         }
     };
-    if begin { CURRENT.with_borrow(|current| current.note_chunk_draw(&hit)); }
+    let part_refused = begin && CURRENT.with_borrow(|current| {
+        current.note_chunk_draw(&hit);
+        current.next_part.get().is_some_and(|part| part.matches(hit.hint) && !part.accepted)
+    });
     let replay_claim = origin.replay && matches!(lookup, DrawLookup::Claim)
         && hit.member.consumed.load(Acquire) == 0;
-    if !verify_execution_hash(pool, hit.sealed, hit.walk, replay_claim, || {
+    let accepted = !part_refused && verify_execution_hash(pool, hit.sealed, hit.walk, replay_claim, || {
         let clock = reader::SiteClock::start(site_timers(active));
         let hash = hash_span(pool, hit.walk, hit.pages);
         let ticks = clock.map_or(0, reader::SiteClock::finish);
         CURRENT.with_borrow(|current| current.note_rehash(replay_claim, ticks));
         hash
-    }) {
-        return None;
+    });
+    if begin && !hit.walk.legacy_reads {
+        CURRENT.with_borrow(|current| {
+            #[cfg(test)]
+            if !current.next_enabled.get() { return; }
+            let span = &hit.sealed.span.walk.bytes;
+            current.next_part.set(Some(NextPart { previous: hit.hint, start: span.start, end: span.end, accepted }));
+        });
     }
+    if !accepted { return None; }
     if begin {
         note_reach(ReachEvent::Hit);
         if hit.hint.member == 0 { note_reach(ReachEvent::Index0); }
@@ -2997,6 +3042,10 @@ fn with_current_draw<T>(
             current.note(ReachEvent::BeginCalls);
             if current.origin.is_none() { current.note(ReachEvent::CurrentNone); }
         }
+        let hint = hint.or_else(|| {
+            if !matches!(lookup, DrawLookup::Begin { .. }) { return None; }
+            current.next_part.get().filter(|part| part.start <= at && at < part.end).map(NextPart::next)
+        });
         let hit = find_draw(current.origin.as_ref()?, at, active, lookup, hint, |event| current.note(event), hash_span)?;
         Some(use_draw(hit))
     })
@@ -3666,6 +3715,8 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, compariso
     render_bindings(pool, label, out);
     totals.reach.render(label, out);
     render_chunks(out, label, totals, crate::gpu::tune::chunk_steal());
+    let [next_index_hits, fallbacks] = totals.next.each_ref().map(load);
+    let _ = writeln!(out, "NPASS PACKET_NEXT label={label} next_index_hits={next_index_hits} fallbacks={fallbacks}");
     totals.k2.render(out, label, pool.faulted_pages_cap.peak.load(Relaxed));
     totals.profile.render(out, label);
     render_bias_examples(pool, label, out);
@@ -3985,6 +4036,94 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn np12_part_next_index() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        let pool = Arc::new(Pool::new());
+        let mut pending = PendingBatch::default();
+        const SPAN_MEMBERS: usize = 33;
+        let walks: [usize; 8] = std::array::from_fn(|i| add_worker_walk(&pool, &mut pending,
+            51 + i as u64, 0x2000 + i as u64 * 0x1000, SPAN_MEMBERS));
+        let batch = pending.publish(&pool);
+        let mut origin = fixture_origin(&batch);
+        origin.chunk = Some(WorkerChunk { from: 0x2000, to: 0xa000, first_command: 0, commands: 8 * SPAN_MEMBERS });
+        let guard = origin.worker();
+        let lookup = |at| with_current_draw(at, FIXTURE_EPOCH, DrawLookup::Begin { worker: true }, None,
+            |_, walk, _| Ok(walk.hash), |hit| (hit.hint, hit.run.instance, hit.member.base));
+        let middle = lookup(0x2000 + 10 * 20).unwrap();
+        assert_eq!(middle.0.member, 10);
+        extend_worker_chunk(0x2000, 0xa000, 0, 8 * SPAN_MEMBERS);
+        let next = lookup(0x2000 + 11 * 20).unwrap();
+        assert_eq!((next.0.member, next.1, next.2), (11, middle.1, middle.2));
+        assert_eq!(CURRENT.with_borrow(|c| c.next_counts.get()), [1, 0]);
+        CURRENT.with_borrow(|c| {
+            let mut stale = c.next_part.get().unwrap();
+            stale.previous.serial += 1;
+            c.next_part.set(Some(stale));
+        });
+        assert_eq!(lookup(0x2000 + 12 * 20).unwrap().0.member, 12);
+        assert_eq!(CURRENT.with_borrow(|c| c.next_counts.get()), [1, 1]);
+        let hash_failed = with_current_draw(0x3000 + 20, FIXTURE_EPOCH, DrawLookup::Begin { worker: true }, None,
+            |_, _, _| Ok(0), |_| ());
+        assert!(hash_failed.is_none());
+        assert!(lookup(0x3000 + 40).is_none());
+        assert!(lookup(0x4000).is_some());
+        let slot = &pool.slots[walks[2]];
+        unsafe { (*slot.sealed.get()).assume_init_ref() }.execution_hash.store(2, Release);
+        assert!(lookup(0x4000 + 20).is_none());
+        drop(guard);
+
+        let main = fixture_origin(&batch).worker();
+        let main_lookup = |at| with_current_draw(at, FIXTURE_EPOCH, DrawLookup::Begin { worker: false }, None,
+            |_, walk, _| Ok(walk.hash), |hit| hit.hint.member);
+        assert_eq!((main_lookup(0x2000), main_lookup(0x2014)), (Some(0), Some(1)));
+        mark_current_replay();
+        assert!(CURRENT.with_borrow(|c| c.next_part.get().is_none()));
+        drop(main);
+
+        // Matched lookup and one claim per member. Reset fixture claims
+        // outside the timed batch. Keep first-member and fallback work.
+        let measure = |next: bool| {
+            let accepted = [0, 2, 3, 4, 5, 6, 7];
+            let mut elapsed = [0; 9];
+            let scope = origin.worker();
+            CURRENT.with_borrow(|c| c.next_enabled.set(next));
+            for trial in 0..=elapsed.len() {
+                for &which in &accepted {
+                    let slot = &pool.slots[walks[which]];
+                    for member in unsafe { &(&*slot.members.get())[..SPAN_MEMBERS] } {
+                        unsafe { member.assume_init_ref() }.consumed.store(0, Relaxed);
+                    }
+                    unsafe { (*slot.sealed.get()).assume_init_ref() }.execution_hash.store(0, Relaxed);
+                }
+                CURRENT.with_borrow(|c| c.next_part.set(None));
+                let start = Instant::now();
+                for &which in &accepted {
+                    // A skipped command within the span exercises next-index fallback.
+                    for member in (0..SPAN_MEMBERS).filter(|&member| member != 16) {
+                        let at = black_box(0x2000 + which as u64 * 0x1000 + member as u64 * 20);
+                        with_current_draw(at, FIXTURE_EPOCH, DrawLookup::Begin { worker: true }, None,
+                            |_, walk, _| Ok(walk.hash), |hit| {
+                                assert_eq!(hit.hint.member, member);
+                                assert!(hit.member.consumed.compare_exchange(0, MEMBER_CLAIMED, AcqRel, Acquire).is_ok());
+                            }).unwrap();
+                    }
+                }
+                let ns = start.elapsed().as_nanos();
+                if trial != 0 { elapsed[trial - 1] = ns; }
+            }
+            drop(scope);
+            elapsed.sort_unstable();
+            elapsed[4]
+        };
+        let full = measure(false);
+        let next = measure(true);
+        let owned = 7 * (SPAN_MEMBERS - 1);
+        let saving = (full as f64 - next as f64) / 1000.0 / owned as f64;
+        println!("NP12 PART_PRICE owned_members={owned} full_lookup_ns={full} next_path_ns={next} saving_us_per_owned_member={saving}");
     }
 
     #[test]

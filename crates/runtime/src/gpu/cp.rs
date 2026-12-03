@@ -4133,6 +4133,8 @@ impl Cp {
     }
 
     fn run_chunk_in<const BOUNDED: bool, const A7: bool>(&mut self, from: u64, to: u64, split: &mut Option<Box<super::par::Splitter>>) -> Option<u64> {
+        use super::native_pass::{packet, rres_w};
+        let w_chunk = rres_w::chunk(packet::w_epoch(), to);
         let mut f = Fetched::new(from, 0);
         f.checked = BOUNDED;
         let mut to = to;
@@ -4152,6 +4154,7 @@ impl Cp {
                             extended = split.as_ref().and_then(|s| s.observe_share(cur, t));
                         }
                         to = t;
+                        if let Some(chunk) = &w_chunk { chunk.bound(to); }
                     }
                     _ => break,
                 }
@@ -4286,6 +4289,7 @@ impl Cp {
                     if s.want(commands) {
                         if let Some(mid) = s.split(self.chunk_state(), cur, to, commands, self.compute) {
                             to = mid;
+                            if let Some(chunk) = &w_chunk { chunk.bound(to); }
                         }
                     }
                 }
@@ -8950,6 +8954,8 @@ impl Cp {
             }
             if let Some(e) = self.exec.as_mut() {
                 if e.draw_repeat_cpu(index, w[0], w[1], w[3] as i32, w[4], a7) {
+                    super::native_pass::rres_w2::repeat_draw();
+                    super::native_pass::oldcore::repeat_path();
                     if let Some(((depth, key), t)) = census {
                         super::exec::pass_note(e.prog_class(), depth, key, 3, t.elapsed().as_nanos() as u64);
                     }
@@ -9477,6 +9483,7 @@ impl Cp {
         self.depth += 1;
         let mut cur = addr;
         let mut end = addr + 4 * size as u64;
+        let w_chunk = super::native_pass::rres_w::chunk(super::native_pass::packet::w_epoch(), end);
         let mut chain = None;
         let mut native_chain = None;
         let mut packet_chain = None;
@@ -10001,6 +10008,7 @@ impl Cp {
             }
             // P3 (`tune overlap`): a compute CP's dispatch armed to go past a foreign wait.
             let ov_armed = (dispatch || self.ov_cen.is_some()) && self.ov_pre(opcode, n, &p, f.live);
+            if let Some(chunk) = &w_chunk { chunk.bound(limit); }
             if DUMP_STATE.load(Ordering::Relaxed) == 2 && self.main_gfx && !self.compute {
                 let tag = if self.par_skip.0 == limit && cur < self.par_skip.1 { "serial" } else if self.held.is_some() { "held" } else if self.past_wait.is_some() { "pastwait" } else { "walk" };
                 self.dump_packet(f.base, cur, opcode, n, &p, tag, 0);
@@ -10201,18 +10209,18 @@ impl Cp {
             super::native_pass::direct::capture::CaptureScope::for_draw(at, self)
         } else { None };
         if !obs::history(obs::group::LOWER) {
-            return self.packet_body(opcode, h, at, n, p, a7);
+            return self.oldcore_packet_body(opcode, h, at, n, p, a7);
         }
         let kind = Self::observe_kind(opcode);
         let packet = obs::lower::packet(at, n + 1, h.into(), kind);
         if packet == 0 {
-            return self.packet_body(opcode, h, at, n, p, a7);
+            return self.oldcore_packet_body(opcode, h, at, n, p, a7);
         }
         let _scope = obs::scope(packet);
         let shared = matches!(opcode, op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI);
         let _timing = obs::timing::Timer::begin(packet, kind, if shared { obs::U } else { 0 }, shared);
         let operands = obs::lower::Operands::new(packet);
-        let flow = self.packet_body(opcode, h, at, n, &|i| operands.read(i, p(i)), a7);
+        let flow = self.oldcore_packet_body(opcode, h, at, n, &|i| operands.read(i, p(i)), a7);
         match flow {
             Flow::Skip(_) => obs::lower::packet_disposition(packet, kind, obs::code::disposition::CONDITIONAL),
             Flow::Chain(base, size, _) => return Flow::Chain(base, size, packet),
@@ -10220,6 +10228,12 @@ impl Cp {
             Flow::Next => {}
         }
         flow
+    }
+
+    #[inline]
+    fn oldcore_packet_body(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32, a7: bool) -> Flow {
+        let _w2_packet = super::native_pass::rres_w2::packet(at, opcode);
+        super::native_pass::oldcore::packet(opcode, n, at, self.main_gfx, || self.packet_body(opcode, h, at, n, p, a7))
     }
 
     fn packet_body(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32, a7: bool) -> Flow {
@@ -10333,7 +10347,8 @@ impl Cp {
                 let mut indirect: Option<String> = None;
                 use super::native_pass::witness as np;
                 let native_operands = opcode == op::DRAW_INDEX_INDIRECT && np::wants_operands();
-                let packet_operands = opcode == op::DRAW_INDEX_INDIRECT && super::native_pass::packet::lower_active();
+                let packet_operands = opcode == op::DRAW_INDEX_INDIRECT
+                    && super::native_pass::packet::begin_operands(at, !self.main_gfx, self.exec.as_deref_mut());
                 if packet_operands {
                     super::native_pass::packet::operands(np::IndirectOperands {
                         base: self.draw_indirect_base, offset: p(0), index_base: self.index_base,
@@ -13244,6 +13259,7 @@ impl Cp {
                     }
                     if let (Some(c), Some(e)) = (card, self.exec.as_mut()) {
                         if e.draw_repeat_card(&c, index, args.a7) {
+                            super::native_pass::rres_w2::repeat_draw();
                             let _ = self.take_ahead();
                             self.repeat_ok = true;
                             self.split_if_due();

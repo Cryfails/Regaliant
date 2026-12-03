@@ -22,4 +22,4 @@ mod record_tests;
 #[cfg(test)]
 mod walk_tests;
 #[cfg(test)]
-pub(crate) use walk_tests::alloc_tick;
+pub(crate) use walk_tests::{alloc_tick, count_allocations};

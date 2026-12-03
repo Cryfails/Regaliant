@@ -6,9 +6,13 @@
 //! dynamic-rendering instances that last while the attachments stay the same.
 
 use super::*;
+use ash::vk::Handle as _;
 pub(crate) use crate::gpu::gfx_key::GfxState;
 use crate::gpu::gfx_key::{GfxKey, GfxStageKey, MAX_RT, rect_gs_mask, target_write_mask};
 use crate::gpu::images::{self, Surface, Target};
+use crate::gpu::native_pass::{packet as rres_packet, rres_w as w};
+use crate::gpu::native_pass::rres_w2::route as w2_route;
+use crate::gpu::native_pass::oldcore::{self as old, Path as OldPath, Segment as OldSegment};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::AtomicU32;
 
@@ -1120,6 +1124,19 @@ pub(crate) fn pass_key(cp: &Cp) -> (u64, u64) {
 }
 
 /// Depth/stencil surface from DB_* (None: none bound).
+fn w_depth_handle(target: &Target) -> w::Handle {
+    w::Handle([target.view.as_raw(), target.image.as_raw(), 0])
+}
+
+fn w_depth_try(surface: &Surface) -> Result<w::Handle, w::Reason> {
+    match images::depth_growth_try(surface) {
+        Some(true) => return Err(w::Reason::Grow),
+        None => return Err(w::Reason::GrowCold),
+        Some(false) => {}
+    }
+    images::target_try(surface).as_ref().map(w_depth_handle).ok_or(w::Reason::Attachment)
+}
+
 pub(crate) fn depth_surface(cp: &Cp) -> Option<Surface> {
     let zinfo = ctx_reg(cp, 0x28040);
     let sinfo = ctx_reg(cp, 0x28044);
@@ -2507,6 +2524,13 @@ impl Exec {
         &mut self, index: Option<(u64, u32)>, path: crate::gpu::native_pass::witness::lower_draw::Path,
     ) {
         use crate::gpu::native_pass::witness as np;
+        use np::lower_draw::Path;
+        let old_path = match path {
+            Path::RepeatCpu => OldPath::Repeat,
+            Path::Append => OldPath::Append,
+            _ => OldPath::Unknown,
+        };
+        np::Batch::record_old(&mut self.native_batch, old_path);
         np::Batch::record(&mut self.native_batch, || {
             let epoch = np::lower_draw::epoch();
             let lower_draw = (epoch != 0).then_some(np::lower_draw::Stamp::new(epoch, path));
@@ -2553,7 +2577,11 @@ impl Exec {
         let bytes = count as u64 * index.1 as u64;
         let laps = (!self.compute_cp && super::super::tune::cp_classes()).then(std::time::Instant::now);
         obs::timing::unattributed();
+        old::boundary(OldSegment::Index);
+        let witness = rres_packet::w_epoch() != 0 && w::active();
+        let old = witness.then(w::tick);
         let ih = self.home_bind(index.0, bytes, false, HomeUse::Index);
+        if let Some(old) = old { w::old_time(old); }
         obs::timing::mark_if_enabled(super::super::core2::rcsc::C_IND);
         super::super::cp::idraw_part(3, laps);
         let Some(ih) = ih else { return false };
@@ -2562,6 +2590,7 @@ impl Exec {
         }
         let cmd = self.slots[self.cur].cmd;
         let c = ctx();
+        old::boundary(OldSegment::Emit);
         unsafe {
             if ih.1 != r.index_off {
                 let ty = if index.1 == 4 { vk::IndexType::UINT32 } else { vk::IndexType::UINT16 };
@@ -2571,6 +2600,11 @@ impl Exec {
             c.device.cmd_draw_indexed(cmd, count, instances, 0, base_vertex, first_instance);
         }
         r.capture_emitted(a7);
+        if witness {
+            self.w_sync_batch();
+            w::index_bound(index.0, bytes, ih.0.as_raw(), ih.1);
+            w::recorded(self.batch_count, true);
+        }
         self.record_inherited_draw(Some(index), crate::gpu::native_pass::witness::lower_draw::Path::RepeatCpu);
         if obs::history(obs::group::LOWER) {
             let args = [count.into(), instances.into(), index.0, index.1.into(), u64::from(base_vertex as u32), first_instance.into()];
@@ -3004,10 +3038,9 @@ impl Exec {
     #[inline]
     fn draw_inner(&mut self, cp: &Cp, a: &DrawArgs) -> Result<bool, String> {
         let m = super::super::tune::draw_snap();
-        if m == 0 {
-            return self.draw_inner_body(cp, a);
-        }
-        self.draw_inner_snap(cp, a, m)
+        let result = if m == 0 { self.draw_inner_body(cp, a) } else { self.draw_inner_snap(cp, a, m) };
+        if self.stopped && rres_packet::w_epoch() != 0 { w::stopped(); }
+        result
     }
 
     pub(super) fn draw_inner_body(&mut self, cp: &Cp, a: &DrawArgs) -> Result<bool, String> {
@@ -3572,6 +3605,8 @@ impl Exec {
         // read in order on the GPU; others are waited for if GPU work writes
         // them.
         let index_bytes = |size: u32| a.count as u64 * size as u64;
+        old::boundary(OldSegment::Index);
+        let witness = rres_packet::w_epoch() != 0 && w::active();
         // (Core2, `tune core2_ind`: the card reads the record; it and the whole index buffer are
         // placed through the mirror, never given a home.)
         let card_placed = match (&a.card, a.index) {
@@ -3581,7 +3616,9 @@ impl Exec {
         let index_home = match a.index {
             Some((addr, size)) if a.card.is_none() => {
                 let bytes = index_bytes(size);
+                let old = witness.then(w::tick);
                 let h = self.home_bind(addr, bytes, false, super::HomeUse::Index);
+                if let Some(old) = old { w::old_time(old); }
                 if h.is_none() {
                     self.sync_for(&[(addr, bytes)], SYNC_DRAW_INDICES);
                 }
@@ -3592,6 +3629,7 @@ impl Exec {
             }
             _ => None,
         };
+        old::boundary(OldSegment::Pipeline);
         lap.mark(4);
         // A buffer-delta draw takes the last full draw's targets, pipeline
         // and hazard check (`delta_holds`).
@@ -3606,14 +3644,18 @@ impl Exec {
             Some(f) => {
                 // (witness_b: "configured" is the registers' format, as on the full path; the
                 // delta's own target is the bound one, which the gating may have dropped.)
-                let witness = crate::gpu::native_pass::packet::witness_cost();
-                configured_depth_format = if witness.is_some() {
+                let witness_cost = crate::gpu::native_pass::packet::witness_cost();
+                configured_depth_format = if witness_cost.is_some() {
                     let format = depth_surface(cp).map(|surface| surface.format.as_raw());
-                    drop(witness);
+                    drop(witness_cost);
                     format
                 } else {
                     f.depth.as_ref().map(|target| target.format.as_raw())
                 };
+                if witness && f.depth.is_some() {
+                    self.w_sync_batch();
+                    w::depth_try(|| depth_surface(cp).as_ref().ok_or(w::Reason::Attachment).and_then(w_depth_try));
+                }
                 // (The targets' use stamps, as their lookups make.)
                 let frame = crate::gpu::frame_now();
                 for t in f.colors.iter().flatten().chain(f.depth.iter()) {
@@ -3747,7 +3789,14 @@ impl Exec {
                     // A view of a later slice than the depth image has: grow it
                     // (after the work that used it) instead of a separate image.
                     let s = dsurf.as_ref().unwrap();
-                    if let Some(old) = images::depth_to_grow(s.base, s.width, s.height, s.format, s.layers) {
+                    if witness {
+                        self.w_sync_batch();
+                        w::depth_try(|| w_depth_try(s));
+                    }
+                    let old = witness.then(w::tick);
+                    let grow = images::depth_to_grow(s.base, s.width, s.height, s.format, s.layers);
+                    if let Some(old) = old { w::old_time(old); }
+                    if let Some(old) = grow {
                         self.end_rendering();
                         self.flush_for("depth growth");
                         if self.stopped {
@@ -3756,7 +3805,12 @@ impl Exec {
                         images::with(|im| im.grow_depth(old, s.layers))?;
                     }
                 }
-                let depth = if z_test || s_test || clear_z || clear_s { Some(images::target(dsurf.as_ref().unwrap()).map_err(|e| self.images_err(e))?) } else { None };
+                let depth = if z_test || s_test || clear_z || clear_s {
+                    let old = witness.then(w::tick);
+                    let target = images::target(dsurf.as_ref().unwrap());
+                    if let Some(old) = old { w::old_time(old); }
+                    Some(target.map_err(|e| self.images_err(e))?)
+                } else { None };
                 if draw_traces() {
                     trace_depth_attachment(vs.addr, ps.as_ref().map_or(0, |p| p.addr), &depth, z_write);
                 }
@@ -4051,6 +4105,7 @@ impl Exec {
         let mut observed = obs::signature::Selection::UNKNOWN;
         let mut a7_pair = None;
         let Fixed { colors, depth, area, scissor: (x0, y0, x1, y1), z_test, z_write, s_test, s_write, clear_z, clear_s, dctl, sctl, refm, refm_bf, pipe: Pipe { pipeline, layout, set_layout, push }, .. } = fixed;
+        if witness { w::compare_depth(depth.as_ref().map(w_depth_handle)); }
         // Resources.
         match &ps {
             Some(p) => self.reserve(&[&vs, p], push),
@@ -4078,6 +4133,7 @@ impl Exec {
                 super::BEGIN_STATS[3].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
         }
+        old::boundary(OldSegment::Resource);
         lap.mark(9);
         // P2: this draw's stages as they were prepared, for its run's later draws (`gpu::joins`).
         if super::super::tune::draw_join() != 0 {
@@ -4113,7 +4169,15 @@ impl Exec {
                 self.bind_reuse = Some(k);
                 reused += 1;
             }
-            let mut b = self.bind_stage(p, false)?;
+            if witness {
+                let started = w::tick();
+                self.w_stage_try(p);
+                w::resolver_time(started);
+                w::begin_old_stage();
+            }
+            let bound = self.bind_stage(p, false);
+            if witness { w::end_old_stage(); }
+            let mut b = bound?;
             notes[k] = self.bind_note.take();
             if draw_traces() {
                 trace_ps_binding(p, &b, notes[k], a);
@@ -4151,6 +4215,11 @@ impl Exec {
             }
             if self.stopped {
                 return Err(super::STOPPED.into());
+            }
+            if witness {
+                let started = w::tick();
+                self.w_stage_compare(p, &b);
+                w::resolver_time(started);
             }
             if gens_hold && expect.is_some() && !self.delta.bind_same(k, &b) {
                 delta_mismatch(5, vs_addr, ps_addr);
@@ -4378,6 +4447,7 @@ impl Exec {
                 }
             }
             super::bind_descriptors(cmd, vk::PipelineBindPoint::GRAPHICS, layout, set, &bounds, &mut dc.pushed[0], rebound);
+            old::boundary(OldSegment::State);
             super::push_sgpr_bases(cmd, layout, false, &bounds);
             if delta.is_none() {
                 let vpw = [vp.x.to_bits(), vp.y.to_bits(), vp.width.to_bits(), vp.height.to_bits(), vp.min_depth.to_bits(), vp.max_depth.to_bits()];
@@ -4410,8 +4480,11 @@ impl Exec {
                         color_attachment: 0,
                         clear_value: vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: f32r(reg(0x2802C)), stencil: reg(0x28028) & 0xFF } },
                     };
+                    let only_depth = colors.iter().all(Option::is_none);
+                    if only_depth { old::boundary(OldSegment::Emit); }
                     c.device.cmd_clear_attachments(cmd, &[ca], &[vk::ClearRect { rect: sc, base_array_layer: 0, layer_count: 1 }]);
-                    if colors.iter().all(Option::is_none) {
+                    if only_depth {
+                        np::Batch::record_old(&mut self.native_batch, OldPath::Full);
                         np::Batch::record(&mut self.native_batch, || np::DrawEvidence {
                             target0: depth.as_ref().map(|target| target.key.base), clear_substitution: true,
                             pipeline: pipeline_receipt,
@@ -4649,12 +4722,19 @@ impl Exec {
             }
             // (`ix_how` for `tune draw_trace`: 1 a home, 2 a batch-start copy, 3 a snapshot, 0 in place.)
             let mut ix_how = 0u8;
+            old::boundary(OldSegment::TailIndex);
+            use w2_route::{INDEX, Route};
             let snap = index_home.as_ref().map(|h| (h.0, h.1, 0)).inspect(|_| ix_how = 1).or_else(|| {
                 a.index.filter(|_| a.card.is_none()).and_then(|(addr, size)| {
                     let bytes = a.count as u64 * size as u64;
-                    self.pre_copy(addr, bytes).inspect(|_| ix_how = 2).or_else(|| self.snapshot(addr, bytes, crate::gpu::tune::snap_index()).inspect(|_| ix_how = 3))
+                    w2_route::attempt(INDEX, Route::BatchCopy, self.pre_copy(addr, bytes)).inspect(|_| ix_how = 2)
+                        .or_else(|| w2_route::attempt(INDEX, Route::IndexSnapshot,
+                            self.snapshot(addr, bytes, crate::gpu::tune::snap_index())).inspect(|_| ix_how = 3))
                 })
             });
+            let observed_index_route = match ix_how {
+                1 => Route::Home, 2 => Route::BatchCopy, 3 => Route::IndexSnapshot, _ => Route::Mapped,
+            };
             if let Some(d) = self.dt.as_mut() {
                 d.vs = vs.code_hash;
                 d.ps = ps.as_ref().map_or(0, |p| p.code_hash);
@@ -4679,7 +4759,7 @@ impl Exec {
                     }
                     Some((addr, size)) => {
                         let bytes = a.count as u64 * size as u64;
-                        let Some((buffer, start, _)) = super::span(addr, bytes) else {
+                        let Some((buffer, start, _)) = w2_route::attempt(INDEX, Route::Mapped, super::span(addr, bytes)) else {
                             return Err(format!("index buffer {addr:#x}+{bytes:#x} is not mapped GPU memory (draw skipped)"));
                         };
                         if let Some(s) = super::CP_WRITES.latest(&[(addr, bytes)]) {
@@ -4693,27 +4773,37 @@ impl Exec {
                 None
             };
             if let Some(index) = run_index {
+                if witness && let (Some((addr, _)), Some((buffer, offset, size))) = (a.index, index) {
+                    w::index_bound(addr, index_bytes(size), buffer.as_raw(), offset);
+                }
                 let appendable = !(clear_z || clear_s);
                 // A GPU-resolved pair's run: its later draws are appended from
                 // this draw's bound SGPR data.
                 let gpu_run = gpu_pair.as_ref().map(|d| Box::new(GpuDrawRun::new((vs_addr, ps_addr), d, &vs, ps.as_ref().unwrap(), [cp.reg(Space::Sh, 0x8B), cp.reg(Space::Sh, 0x0B)], base_slot, self.fe2_run_want())));
                 let ps_ring = if sgpr_rings[1] == vk::Buffer::null() { sgpr_rings[0] } else { sgpr_rings[1] };
+                old::boundary(OldSegment::Emit);
                 self.draw_run_open(cmd, layout, a, base_vertex, index, [sgpr_rings[0], ps_ring], sgpr_at, appendable, gpu_run)?;
+                if index.is_some() { w2_route::selected(INDEX, observed_index_route); }
             } else if let (Some(c), Some(p)) = (&a.card, &card_placed) {
+                if witness { w::gap(w::INDEX, w::Gap::Address); }
+                old::boundary(OldSegment::Emit);
                 self.card_emit(cmd, c, p, a.index.map(|i| i.1));
             } else {
             match a.index {
-                Some((_, size)) if snap.is_some() => {
+                Some((addr, size)) if snap.is_some() => {
                     let (sbuf, soff, sbias) = snap.unwrap();
                     super::hot_add(super::Hot::IndexSnaps, 1);
                     super::hot_add(super::Hot::IndexSnapBytes, a.count as u64 * size as u64);
                     let ty = if size == 4 { vk::IndexType::UINT32 } else { vk::IndexType::UINT16 };
                     c.device.cmd_bind_index_buffer(cmd, sbuf, soff + sbias, ty);
+                    if witness { w::index_bound(addr, index_bytes(size), sbuf.as_raw(), soff + sbias); }
+                    old::boundary(OldSegment::Emit);
                     c.device.cmd_draw_indexed(cmd, a.count, a.instances, 0, base_vertex, a.first_instance);
+                    w2_route::selected(INDEX, observed_index_route);
                 }
                 Some((addr, size)) => {
                     let bytes = a.count as u64 * size as u64;
-                    let span = super::span(addr, bytes);
+                    let span = w2_route::attempt(INDEX, Route::Mapped, super::span(addr, bytes));
                     let Some((buffer, start, _)) = span else {
                         return Err(format!("index buffer {addr:#x}+{bytes:#x} is not mapped GPU memory (draw skipped)"));
                     };
@@ -4722,9 +4812,15 @@ impl Exec {
                         self.cpw_after(&[(addr, bytes)], s, 1, true);
                     }
                     c.device.cmd_bind_index_buffer(cmd, buffer, addr - start, ty);
+                    if witness { w::index_bound(addr, bytes, buffer.as_raw(), addr - start); }
+                    old::boundary(OldSegment::Emit);
                     c.device.cmd_draw_indexed(cmd, a.count, a.instances, 0, base_vertex, a.first_instance);
+                    w2_route::selected(INDEX, Route::Mapped);
                 }
-                None => c.device.cmd_draw(cmd, a.count, a.instances, base_vertex as u32, a.first_instance),
+                None => {
+                    old::boundary(OldSegment::Emit);
+                    c.device.cmd_draw(cmd, a.count, a.instances, base_vertex as u32, a.first_instance);
+                }
             }
             }
             if a.a7 && a.index.is_some() && !rect && (class != 2 || ps.as_ref().is_none_or(|p| p.tr.out.bary_gs.is_none())) {
@@ -4734,6 +4830,10 @@ impl Exec {
                         run.a7 = a7_pair;
                     }
                 }
+            }
+            if witness {
+                self.w_sync_batch();
+                w::recorded(self.batch_count, false);
             }
             if lower_epoch != 0 && !was_delta {
                 self.dyncache.lower_pipeline = pipeline_receipt.map(|evidence| BoundPipeline {
@@ -4767,6 +4867,7 @@ impl Exec {
                         .then(|| [xs, xo, ys, yo, zs, zo].map(f32::to_bits)),
                 });
             }
+            np::Batch::record_old(&mut self.native_batch, OldPath::Full);
             np::Batch::record(&mut self.native_batch, || {
                 use np::lower_draw::{Path, Stamp};
                 let path = if was_delta { Path::Delta } else if rebound { Path::FullBind } else { Path::FullUnchanged };
@@ -4907,6 +5008,7 @@ impl Exec {
         self.draw_bounds = bounds;
         // (After everything this draw recorded.)
         self.repeat = repeat.map(|r| Repeat { uses: self.cmd_uses.get(), ..r });
+        if rres_packet::w_epoch() != 0 { w::remember_full(); }
         self.last_draw_end = (self.batch_count, self.cmd_uses.get());
         if want_pipeline_receipt && let Some(pipeline) = pipeline_receipt {
             self.delta.native_pipeline = Some((self.last_draw_end, pipeline));
@@ -5365,6 +5467,7 @@ impl Exec {
     }
 
     fn draw_gpu_append_to(&mut self, r: &mut DrawRun, cp: &Cp, a: &DrawArgs, vs_addr: u64, ps_addr: u64) -> Result<Option<bool>, String> {
+        old::boundary(OldSegment::AppendSetup);
         let stats = &super::GPU_DRAW_APPENDS;
         // Step times of appends (`DS_STEP_LAPS`): checks, imports, image
         // hazards, indices, SGPR data and arguments.
@@ -5523,6 +5626,7 @@ impl Exec {
             }
             items[k] = off;
         }
+        old::boundary(OldSegment::Emit);
         unsafe {
             let n = r.n as usize;
             if r.index.is_some() {

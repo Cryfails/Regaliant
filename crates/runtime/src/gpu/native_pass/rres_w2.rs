@@ -1,0 +1,764 @@
+//! W2 collects evidence without claiming or emitting a draw.
+use std::cell::RefCell;
+use std::fmt::Write as _;
+use std::sync::Arc;
+
+mod coverage;
+pub(in crate::gpu) mod route;
+use std::sync::atomic::{
+    AtomicU32, AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
+
+const DETAILS: usize = 16;
+static EPOCH: AtomicU64 = AtomicU64::new(0);
+static WINDOW: parking_lot::RwLock<Option<Arc<Score>>> = parking_lot::RwLock::new(None);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct MemberId {
+    pub slot: usize,
+    pub producer: u64,
+    pub walk: u64,
+    pub ordinal: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Duplicate {
+    id: MemberId,
+    first: u64,
+    next: u64,
+}
+
+#[derive(Clone, Copy)]
+struct AccountGap {
+    id: MemberId,
+    cause: &'static str,
+}
+
+#[derive(Clone, Copy)]
+struct Close {
+    id: MemberId,
+    incarnation: u64,
+    first: usize,
+    at: u64,
+    opcode: u32,
+    previous: Option<usize>,
+    operation: usize,
+    from: u64,
+    to: Option<u64>,
+    claims: u64,
+}
+
+// One writer per sequence number. Reporting may skip a detail whose writer is still in flight.
+struct Detail<T>(
+    std::cell::UnsafeCell<std::mem::MaybeUninit<T>>,
+    std::sync::atomic::AtomicBool,
+);
+unsafe impl<T: Copy + Send> Sync for Detail<T> {}
+impl<T: Copy> Default for Detail<T> {
+    fn default() -> Self {
+        Self(
+            std::cell::UnsafeCell::new(std::mem::MaybeUninit::uninit()),
+            false.into(),
+        )
+    }
+}
+impl<T: Copy> Detail<T> {
+    fn save(&self, value: T) {
+        unsafe {
+            (*self.0.get()).write(value);
+        }
+        self.1.store(true, Release);
+    }
+    fn read(&self) -> Option<T> {
+        self.1
+            .load(Acquire)
+            .then(|| unsafe { (*self.0.get()).assume_init_read() })
+    }
+}
+
+const OPERATIONS: &[(&str, &str)] = &[
+    ("discard", "discard"),
+    ("reserve", "full"),
+    ("submit_for", "sync"),
+    ("submit_for", "effect"),
+    ("submit_for", "effect order"),
+    ("submit_for", "rc3 label drain"),
+    ("submit_for", "image-cache work"),
+    ("submit_for", "par"),
+    ("submit_for", "repair"),
+    ("submit_for", "core2 piece"),
+    ("submit_for", "held run"),
+    ("submit_for", "chunk"),
+    ("submit_for", "parallel run"),
+    ("submit_for", "wait"),
+    ("submit_for", "label"),
+    ("submit_for", "cmdbuf"),
+    ("submit_for", "overlap"),
+    ("submit_for", "split (diagnostics)"),
+    ("submit_for", "flip slot wait"),
+    ("submit_for", "display buffer wait"),
+    ("unknown", "unknown"),
+];
+const UNKNOWN: usize = OPERATIONS.len() - 1;
+
+#[derive(Default)]
+pub(super) struct Score {
+    epoch: u64,
+    first_recordings: Option<Box<[AtomicU32]>>,
+    matched: AtomicU64,
+    visits: AtomicU64,
+    seen: AtomicU64,
+    repeats: AtomicU64,
+    refused: AtomicU64,
+    resolved: AtomicU64,
+    foreign: AtomicU64,
+    lost: AtomicU64,
+    main: AtomicU64,
+    repeat_draws: AtomicU64,
+    repeat_change: AtomicU64,
+    next_recording: AtomicU64,
+    active_recordings: AtomicU64,
+    parts: AtomicU64,
+    moved_parts: AtomicU64,
+    events: AtomicU64,
+    after_first: AtomicU64,
+    unknown: AtomicU64,
+    details: [Detail<Close>; DETAILS],
+    duplicates: [Detail<Duplicate>; DETAILS],
+    gaps: [Detail<AccountGap>; DETAILS],
+    gap_count: AtomicU64,
+    overflow: [[AtomicU64; OPERATIONS.len()]; 2],
+    packets: AtomicU64,
+    close_checks: AtomicU64,
+    open_checks: AtomicU64,
+    pairs: AtomicU64,
+    routes: route::Counts,
+    direct: coverage::Coverage,
+    probe_lookups: AtomicU64,
+    probe_checks: AtomicU64,
+    probe_exhausted: AtomicU64,
+    probe_high: AtomicU64,
+    probe_ticks: AtomicU64,
+}
+
+impl Score {
+    fn member_cell(&self, id: MemberId) -> Option<&AtomicU32> {
+        self.first_recordings
+            .as_deref()?
+            .get(id.slot * super::packet::MEMBERS + id.ordinal)
+    }
+
+    fn gap(&self, id: MemberId, cause: &'static str) {
+        let n = self.gap_count.fetch_add(1, Relaxed);
+        if let Some(detail) = self.gaps.get(n as usize) {
+            detail.save(AccountGap { id, cause });
+        }
+    }
+
+    pub(super) fn release_slot(&self, slot: usize, producer: u64, walk: u64, count: usize) {
+        for ordinal in 0..count {
+            let id = MemberId {
+                slot,
+                producer,
+                walk,
+                ordinal,
+            };
+            if self
+                .member_cell(id)
+                .is_some_and(|cell| cell.load(Relaxed) == 0)
+            {
+                self.gap(id, "missing");
+            }
+        }
+    }
+
+    pub(super) fn reset_slot(&self, slot: usize, members: usize) {
+        let first = slot * super::packet::MEMBERS;
+        if let Some(cells) = self
+            .first_recordings
+            .as_deref()
+            .and_then(|table| table.get(first..first + members))
+        {
+            for cell in cells {
+                cell.store(0, Relaxed);
+            }
+        }
+    }
+
+    pub(super) fn admit(&self, members: usize) {
+        self.matched.fetch_add(members as u64, Relaxed);
+    }
+
+    fn visit(
+        &self,
+        id: MemberId,
+        first: &AtomicU32,
+        recording: u64,
+        worker: bool,
+        reason: super::rres_w::Reason,
+    ) {
+        let Ok(number) = u32::try_from(recording) else {
+            self.lost.fetch_add(1, Relaxed);
+            return;
+        };
+        match first.compare_exchange(0, number, Relaxed, Relaxed) {
+            Ok(_) => {
+                self.seen.fetch_add(1, Relaxed);
+                self.refused.fetch_add(1, Relaxed);
+                self.routes.refused(reason);
+                if !worker {
+                    self.main.fetch_add(1, Relaxed);
+                }
+            }
+            Err(original) => {
+                let n = self.repeats.fetch_add(1, Relaxed);
+                if let Some(row) = self.duplicates.get(n as usize) {
+                    row.save(Duplicate {
+                        id,
+                        first: original.into(),
+                        next: recording,
+                    });
+                }
+            }
+        }
+    }
+
+    fn record_close(&self, n: u64, close: Close) {
+        if let Some(detail) = self.details.get(n as usize) {
+            detail.save(close);
+        } else {
+            self.overflow[usize::from(close.claims != 0)][close.operation].fetch_add(1, Relaxed);
+        }
+    }
+}
+
+pub(super) fn arm(epoch: u64, slots: usize) -> Arc<Score> {
+    let score = Arc::new(Score {
+        epoch,
+        first_recordings: Some(
+            (0..slots * super::packet::MEMBERS)
+                .map(|_| AtomicU32::new(0))
+                .collect(),
+        ),
+        ..Score::default()
+    });
+    *WINDOW.write() = Some(score.clone());
+    EPOCH.store(epoch, Release);
+    score
+}
+
+pub(super) fn stop() {
+    if armed() {
+        EPOCH.store(0, Release);
+        *WINDOW.write() = None;
+    }
+}
+
+pub(super) fn score(epoch: u64) -> Option<Arc<Score>> {
+    if epoch == 0 || EPOCH.load(Relaxed) != epoch {
+        return None;
+    }
+    let window = WINDOW.try_read()?;
+    window
+        .as_ref()
+        .filter(|window| window.epoch == epoch)
+        .cloned()
+}
+
+#[inline]
+pub(in crate::gpu) fn armed() -> bool {
+    EPOCH.load(Relaxed) != 0
+}
+
+struct Recording {
+    score: Arc<Score>,
+    incarnation: u64,
+    end: u64,
+    part: Option<Part>,
+    packet: (u64, u32, bool),
+    close: Option<(u64, Close)>,
+}
+
+struct Part {
+    member: MemberId,
+    first: usize,
+    at: u64,
+    next_at: Option<u64>,
+    moved: bool,
+    claims: u64,
+}
+
+impl Recording {
+    fn flush_close(&mut self, to: Option<u64>) {
+        if let Some((n, mut close)) = self.close.take() {
+            if to.is_some() {
+                self.score.pairs.fetch_add(1, Relaxed);
+            }
+            close.to = to;
+            self.score.record_close(n, close);
+        }
+    }
+}
+
+thread_local! { static LOCAL: RefCell<Option<Recording>> = const { RefCell::new(None) }; }
+
+pub(super) struct Chunk(Option<Recording>);
+pub(super) fn chunk(epoch: u64, end: u64) -> Option<Chunk> {
+    let score = score(epoch)?;
+    let incarnation = 1 + score.next_recording.fetch_add(1, Relaxed);
+    score.active_recordings.fetch_add(1, Relaxed);
+    Some(Chunk(LOCAL.replace(Some(Recording {
+        score,
+        incarnation,
+        end,
+        part: None,
+        packet: (0, 0, false),
+        close: None,
+    }))))
+}
+
+impl Chunk {
+    pub(super) fn bound(&self, end: u64) {
+        LOCAL.with_borrow_mut(|local| {
+            if let Some(r) = local {
+                if end > r.end {
+                    r.flush_close(None);
+                    r.part = None;
+                }
+                r.end = end;
+            }
+        });
+    }
+}
+
+impl Drop for Chunk {
+    fn drop(&mut self) {
+        if let Some(mut recording) = LOCAL.replace(self.0.take()) {
+            recording.flush_close(None);
+            recording.score.active_recordings.fetch_sub(1, Release);
+        }
+    }
+}
+
+pub(super) fn member(
+    bank: &Score,
+    id: MemberId,
+    at: u64,
+    next_at: Option<u64>,
+    worker: bool,
+    reason: super::rres_w::Reason,
+) {
+    bank.visits.fetch_add(1, Relaxed);
+    let Some(first) = bank.member_cell(id) else {
+        bank.lost.fetch_add(1, Relaxed);
+        bank.gap(id, "lost_slot");
+        return;
+    };
+    LOCAL.with_borrow_mut(|local| {
+        let Some(recording) = local.as_mut().filter(|r| r.score.epoch == bank.epoch) else {
+            bank.foreign.fetch_add(1, Relaxed);
+            bank.gap(id, "foreign_recording");
+            return;
+        };
+        if recording.part.as_ref().is_none_or(|p| {
+            p.member.slot != id.slot
+                || p.member.walk != id.walk
+                || p.member.ordinal.checked_add(1) != Some(id.ordinal)
+        }) {
+            recording.flush_close(None);
+            recording.score.parts.fetch_add(1, Relaxed);
+            recording.part = Some(Part {
+                member: id,
+                first: id.ordinal,
+                at,
+                next_at,
+                moved: false,
+                claims: 0,
+            });
+        } else if let Some(p) = &mut recording.part {
+            p.member = id;
+            p.at = at;
+            p.next_at = next_at;
+        }
+        bank.visit(id, first, recording.incarnation, worker, reason);
+    });
+}
+
+#[inline]
+pub(in crate::gpu) fn packet(at: u64, opcode: u32) -> Option<Packet> {
+    if EPOCH.load(Relaxed) == 0 {
+        return None;
+    }
+    LOCAL.with_borrow_mut(|local| {
+        let r = local.as_mut()?;
+        r.score.packets.fetch_add(1, Relaxed);
+        let previous = r.packet;
+        r.packet = (at, opcode, true);
+        Some(Packet(previous))
+    })
+}
+
+pub(in crate::gpu) struct Packet((u64, u32, bool));
+impl Drop for Packet {
+    fn drop(&mut self) {
+        LOCAL.with_borrow_mut(|local| {
+            if let Some(r) = local {
+                if self.0.2 {
+                    r.packet = self.0;
+                } else {
+                    r.packet.2 = false;
+                }
+            }
+        });
+    }
+}
+
+#[inline]
+pub(in crate::gpu) fn batch_close(batch: u64, site: &'static str, reason: &'static str) {
+    if EPOCH.load(Relaxed) == 0 {
+        return;
+    }
+    LOCAL.with_borrow_mut(|local| {
+        let Some(r) = local else {
+            return;
+        };
+        r.score.close_checks.fetch_add(1, Relaxed);
+        r.flush_close(None);
+        let Some(p) = &mut r.part else {
+            return;
+        };
+        let (at, opcode, inside) = r.packet;
+        let on_member = inside && at == p.at;
+        let between = p.next_at.is_some_and(|next| next < r.end && p.at <= at && at < next);
+        if !on_member && !between {
+            return;
+        }
+        let site = if site == "submit_for" && reason == "full" { "reserve" } else { site };
+        let operation = OPERATIONS
+            .iter()
+            .position(|&op| op == (site, reason))
+            .unwrap_or(UNKNOWN);
+        if operation == UNKNOWN {
+            r.score.unknown.fetch_add(1, Relaxed);
+        }
+        if !p.moved {
+            p.moved = true;
+            r.score.moved_parts.fetch_add(1, Relaxed);
+        }
+        let n = r.score.events.fetch_add(1, Relaxed);
+        if p.claims != 0 {
+            r.score.after_first.fetch_add(1, Relaxed);
+        }
+        r.close = Some((
+            n,
+            Close {
+                id: p.member,
+                incarnation: r.incarnation,
+                first: p.first,
+                at,
+                opcode,
+                previous: (!on_member).then_some(p.member.ordinal),
+                operation,
+                from: batch,
+                to: None,
+                claims: p.claims,
+            },
+        ));
+    });
+}
+
+#[inline]
+pub(in crate::gpu) fn batch_open(batch: u64, confirmed: bool) {
+    if EPOCH.load(Relaxed) == 0 {
+        return;
+    }
+    LOCAL.with_borrow_mut(|local| {
+        if let Some(r) = local {
+            r.score.open_checks.fetch_add(1, Relaxed);
+            if r.close.is_some() && !confirmed {
+                r.score.unknown.fetch_add(1, Relaxed);
+            }
+            r.flush_close(confirmed.then_some(batch));
+        }
+    });
+}
+
+pub(in crate::gpu) fn repeat_setting_changed() {
+    if let Some(score) = score(EPOCH.load(Relaxed)) {
+        score.repeat_change.fetch_add(1, Relaxed);
+    }
+}
+
+#[inline]
+pub(in crate::gpu) fn repeat_draw() {
+    if EPOCH.load(Relaxed) == 0 {
+        return;
+    }
+    LOCAL.with_borrow(|local| {
+        if let Some(r) = local {
+            r.score.repeat_draws.fetch_add(1, Relaxed);
+        }
+    });
+}
+
+fn phase(claims: u64) -> &'static str {
+    if claims == 0 {
+        "before_first"
+    } else {
+        "after_first"
+    }
+}
+
+pub(super) fn probe(probes: usize, exhausted: bool, ticks: u64) {
+    LOCAL.with_borrow(|local| {
+        if let Some(r) = local {
+            r.score.probe_lookups.fetch_add(1, Relaxed);
+            r.score.probe_checks.fetch_add(probes as u64, Relaxed);
+            r.score.probe_ticks.fetch_add(ticks, Relaxed);
+            if exhausted {
+                r.score.probe_exhausted.fetch_add(1, Relaxed);
+            }
+        }
+    });
+}
+
+pub(super) fn unit_high(high: usize) {
+    LOCAL.with_borrow(|local| {
+        if let Some(r) = local {
+            r.score.probe_high.fetch_max(high as u64, Relaxed);
+        }
+    });
+}
+
+pub(super) fn render(out: &mut String, view: Option<u32>, flips: usize, score: &Score) {
+    let view = view.map_or_else(|| "unavailable".into(), |n| n.to_string());
+    let load = |value: &AtomicU64| value.load(Acquire);
+    let matched = load(&score.matched);
+    let unique = load(&score.seen);
+    let repeats = load(&score.repeats);
+    let foreign = load(&score.foreign);
+    let missing = matched.saturating_sub(unique);
+    let pending = load(&score.active_recordings);
+    let lost = load(&score.lost) + unique.saturating_sub(matched);
+    let refused = load(&score.refused);
+    let resolved = load(&score.resolved);
+    let members = load(&score.visits);
+    let _ = writeln!(
+        out,
+        "NPASS RRES_ACCOUNT label=W2 view={view} matched={matched} part_members={members} unique_seen={unique} repeat_attempts={repeats} foreign={foreign} missing={missing} pending={pending} lost={lost} first_refused={refused} resolved={resolved}"
+    );
+    for d in score.duplicates.iter().filter_map(Detail::read) {
+        let MemberId {
+            producer,
+            walk,
+            ordinal,
+            ..
+        } = d.id;
+        let _ = writeln!(
+            out,
+            "NPASS RRES_ACCOUNT_DETAIL label=W2 view={view} epoch={} producer={producer} walk={walk} member={ordinal} recordings={}/{} cause=repeat_identity attempts=2",
+            score.epoch, d.first, d.next
+        );
+    }
+    for AccountGap {
+        id:
+            MemberId {
+                producer,
+                walk,
+                ordinal,
+                ..
+            },
+        cause,
+    } in score.gaps.iter().filter_map(Detail::read)
+    {
+        let _ = writeln!(
+            out,
+            "NPASS RRES_ACCOUNT_DETAIL label=W2 view={view} epoch={} producer={producer} walk={walk} member={ordinal} recordings=none cause={cause} attempts={}",
+            score.epoch,
+            u8::from(cause != "missing")
+        );
+    }
+    let reconciled = matched > 0
+        && matched == unique
+        && unique == refused + resolved
+        && members == unique + repeats + foreign
+        && foreign + missing + pending + lost == 0;
+    score.routes.render(out, &view, matched, reconciled);
+    score.direct.render(
+        out,
+        &view,
+        resolved,
+        reconciled && flips != 0,
+        load(&score.repeat_draws),
+        load(&score.repeat_change) != 0,
+    );
+    // No live reservation or paired span can be proved from the sealed plan.
+    let _ = writeln!(
+        out,
+        "NPASS RRES_W2 label=W2 view={view} matched_members={matched} resolvable_members={resolved} resolvable_share=unavailable"
+    );
+    let format_start = super::rres_w::tick();
+    let mut detailed = 0;
+    for (i, close) in score
+        .details
+        .iter()
+        .enumerate()
+        .filter_map(|(i, d)| Some((i, d.read()?)))
+    {
+        detailed += 1;
+        let Close {
+            id,
+            incarnation,
+            first,
+            at,
+            opcode,
+            previous,
+            operation,
+            from,
+            to,
+            claims,
+        } = close;
+        let (site, reason) = OPERATIONS[operation];
+        let member = previous.map_or_else(
+            || id.ordinal.to_string(),
+            |i| format!("between({i},{})", i + 1),
+        );
+        let to = to.map_or_else(|| "none".into(), |n| n.to_string());
+        let _ = writeln!(
+            out,
+            "NPASS RRES_MOVE label=W2 view={view} event={} part={}/{}/{incarnation}/{first} member={member} at={at:#x} opcode={opcode:#x} operation={site}/{reason} from_batch={from} to_batch={to} phase={} claims={claims}",
+            i + 1,
+            id.slot,
+            id.walk,
+            phase(claims)
+        );
+    }
+    let mut overflow = 0;
+    for (when, row) in score.overflow.iter().enumerate() {
+        for (&(site, reason), count) in OPERATIONS.iter().zip(row) {
+            let events = load(count);
+            overflow += events;
+            if events != 0 {
+                let _ = writeln!(
+                    out,
+                    "NPASS RRES_MOVE_OVERFLOW label=W2 view={view} phase={} operation={site}/{reason} events={events}",
+                    phase(when as u64)
+                );
+            }
+        }
+    }
+    let parts = load(&score.moved_parts);
+    let events = load(&score.events);
+    let after = load(&score.after_first);
+    let before = events.saturating_sub(after);
+    let unknown = load(&score.unknown) + events.saturating_sub(detailed + overflow);
+    let _ = writeln!(
+        out,
+        "NPASS RRES_MOVE_TOTAL label=W2 view={view} parts={parts} events={events} detailed={detailed} overflow={overflow} before_first={before} after_first={after} unknown={unknown}"
+    );
+    let _ = writeln!(
+        out,
+        "NPASS RRES rres_batch_moved label=W2 view={view} parts={parts}"
+    );
+    let slots = super::rres_w::UNIT_CAP;
+    let limit = super::rres_w::W2_PROBES;
+    let (lookups, probes, hits, high) = (
+        load(&score.probe_lookups),
+        load(&score.probe_checks),
+        load(&score.probe_exhausted),
+        load(&score.probe_high),
+    );
+    let hz = crate::hle::kernel::time::tsc_hz().max(1) as f64;
+    let format = super::rres_w::tick().wrapping_sub(format_start) as f64 * 1e6 / hz;
+    let (packets, checks, opens, pairs) = (
+        load(&score.packets),
+        load(&score.close_checks),
+        load(&score.open_checks),
+        load(&score.pairs),
+    );
+    let _ = writeln!(
+        out,
+        "NPASS RRES_MOVE_COST label=W2 view={view} packets={packets} members={members} close_checks={checks} closes={events} open_checks={opens} pairs={pairs} detailed={detailed} overflow={overflow} on_us_per_flip=0.000 off_us_per_flip=0.000 delta_us_per_flip=0.000 format_us={format:.3} paired=0"
+    );
+    let us = load(&score.probe_ticks) as f64 * 1e6 / hz / flips.max(1) as f64;
+    let _ = writeln!(
+        out,
+        "NPASS RRES_PROBES label=W2 view={view} slots={slots} limit={limit} lookups={lookups} probes={probes} exhausted={hits} high_water={high} lookup_us_per_flip={us:.3}"
+    );
+    // No prefix has the independently sealed resource plan on this tree.
+    let _ = writeln!(
+        out,
+        "NPASS RRES_PAIR label=W2 view={view} parts=0 members=0 unpaired={resolved} rres_us=0.000 old_bind_us=0.000 rres_begin_us=0.000 refused_open_us=0.000"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rres_w2_counts_repeat_identity_once_across_recordings() {
+        let score = Score::default();
+        let member = MemberId {
+            slot: 37,
+            producer: 1,
+            walk: 151,
+            ordinal: 3,
+        };
+        let first = AtomicU32::new(0);
+        score.admit(1);
+        score.visit(
+            member,
+            &first,
+            4,
+            true,
+            super::super::rres_w::Reason::NoPlan,
+        );
+        score.visit(
+            member,
+            &first,
+            5,
+            true,
+            super::super::rres_w::Reason::NoPlan,
+        );
+        assert_eq!(score.seen.load(Relaxed), 1);
+        assert_eq!(score.refused.load(Relaxed), 1);
+        assert_eq!(score.repeats.load(Relaxed), 1);
+        let duplicate = score.duplicates[0].read().unwrap();
+        assert_eq!(
+            (duplicate.id, duplicate.first, duplicate.next),
+            (member, 4, 5)
+        );
+    }
+
+    #[test]
+    fn rres_w2_keeps_exact_overflow_after_sixteen_closes() {
+        let score = Score::default();
+        for n in 0..18 {
+            score.record_close(
+                n,
+                Close {
+                    id: MemberId {
+                        slot: 37,
+                        producer: 1,
+                        walk: 11,
+                        ordinal: n as usize,
+                    },
+                    incarnation: 1,
+                    first: 0,
+                    at: n,
+                    opcode: 0,
+                    previous: None,
+                    operation: 1,
+                    from: n,
+                    to: Some(n + 1),
+                    claims: u64::from(n == 17),
+                },
+            );
+        }
+        assert_eq!(score.details.iter().filter_map(Detail::read).count(), 16);
+        assert_eq!(score.overflow[0][1].load(Relaxed), 1);
+        assert_eq!(score.overflow[1][1].load(Relaxed), 1);
+    }
+}

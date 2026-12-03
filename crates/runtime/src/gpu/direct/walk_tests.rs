@@ -27,6 +27,13 @@ pub(crate) fn alloc_tick() {
     });
 }
 
+pub(crate) fn count_allocations<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    ALLOCATIONS.set(Some(0));
+    let result = f();
+    let count = ALLOCATIONS.replace(None).unwrap();
+    (result, count)
+}
+
 const CAPS: Capabilities = Capabilities {
     geometry_shader: true,
     depth_bounds: true,
@@ -458,11 +465,9 @@ fn e5_warmed_emission_allocates_zero_for_64_members_in_both_forms() {
         let mut r = Recorder::new(200);
         assert_eq!(r.emit(&f, mode), Outcome::Owned);
         r.sink.ops.clear();
-        ALLOCATIONS.with(|n| n.set(Some(0)));
-        let result = r.emit(&f, mode);
-        let n = ALLOCATIONS.with(|n| n.replace(None));
+        let (result, n) = count_allocations(|| r.emit(&f, mode));
         assert_eq!(result, Outcome::Owned);
-        assert_eq!(n, Some(0));
+        assert_eq!(n, 0);
     }
 }
 

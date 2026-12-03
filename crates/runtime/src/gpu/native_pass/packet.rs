@@ -11,7 +11,8 @@ use super::cost::reader::{self, PacketTimer, Phase};
 use super::viewport::{BIAS_CLAMP_RESET, PASS_VIEWPORT, ViewRows, console_words, extent_in_range, viewport_from_pass};
 
 // NP10-REPORT.md:10749: peak 200 members, 512 slots (2.56x).
-const MEMBERS: usize = 512;
+pub(super) const MEMBERS: usize = 512;
+pub(super) const SLOT_COUNT: usize = PRODUCERS * PENDING;
 // NP10-REPORT.md:10749: 200 members at 20 bytes each (4,000 B).
 // 10,240 B is 2.56x that peak and fits all 512 contiguous slots.
 const SETTLE_SPAN_BYTES: usize = MEMBERS * 20;
@@ -412,7 +413,10 @@ const K2T_OBSERVE: u64 = 1 << 58;
 // Lane L2W: the pass witness, compare-only rows and B0 binding measurement.
 const WITNESS_B: u64 = 1 << 57;
 const CAPTURE_FAMILY: u64 = 1 << 56;
-const WINDOW_BITS: u64 = !(PRESET_SWITCH | PACKET_ONLY | ARMED_RO_READS | SITE_TIMERS | LEGACY_READS | K2T_OBSERVE | WITNESS_B | CAPTURE_FAMILY);
+const RRES_W: u64 = 1 << 55;
+const RRES_W2: u64 = 1 << 54;
+const WINDOW_BITS: u64 = !(PRESET_SWITCH | PACKET_ONLY | ARMED_RO_READS | SITE_TIMERS | LEGACY_READS
+    | K2T_OBSERVE | WITNESS_B | CAPTURE_FAMILY | RRES_W | RRES_W2);
 
 fn k2t_observes(epoch: u64) -> bool {
     let settings = ACTIVE.load(Relaxed);
@@ -442,7 +446,9 @@ fn armed_ro_reads(settings: u64, epoch: u64) -> bool {
 pub(super) fn only() -> bool { ACTIVE.load(Relaxed) & PACKET_ONLY != 0 }
 pub(super) fn available() -> bool { POOL.get().is_some() }
 
-pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, site_timers: bool, legacy_reads: bool, k2t: bool, witness_b: bool) {
+pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, site_timers: bool,
+    legacy_reads: bool, k2t: bool, witness_b: bool, rres_w: bool, rres_w2: bool,
+) {
     let Some(pool) = POOL.get() else { return; };
     for cap in [&pool.producer_cap, &pool.pending_cap, &pool.member_cap, &pool.submission_cap, &pool.caller_cap, &pool.span_draw_cap, &pool.example_cap, &pool.read_failure_cap, &pool.read_sample_cap, &pool.faulted_pages_cap, &pool.pair_list_cap, &pool.settle_span_cap] {
         cap.reset();
@@ -463,6 +469,12 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, si
         counter.store(0, Relaxed);
     }
     for counter in totals.reach.counters().into_iter().chain(&totals.chunk).chain(&totals.next).chain(&totals.settle).chain(&totals.gaps).chain(&totals.parts) { counter.store(0, Relaxed); }
+    if rres_w {
+        pool.arm_w_parts(epoch);
+        totals.rres_owner.reset();
+        super::rres_w::reset(epoch);
+    }
+    if rres_w2 { super::rres_w::reset(epoch); }
     totals.k2.reset(epoch);
     for (hits, rva) in &pool.loss { hits.store(0, Relaxed); rva.store(0, Relaxed); }
     for check in pool.checks.iter().chain(&pool.header_checks) { check.store(0, Relaxed); }
@@ -499,7 +511,9 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, si
         | if legacy_reads { LEGACY_READS } else { 0 }
         | if k2t { K2T_OBSERVE } else { 0 }
         | if witness_b { WITNESS_B } else { 0 }
-        | if super::direct::capture::enabled() { CAPTURE_FAMILY } else { 0 }, Release);
+        | if super::direct::capture::enabled() { CAPTURE_FAMILY } else { 0 }
+        | if rres_w { RRES_W } else { 0 }
+        | if rres_w2 { RRES_W2 } else { 0 }, Release);
     super::span::GATE.fetch_or(super::span::PACKET_WALKS, Release);
 }
 
@@ -513,6 +527,7 @@ pub(super) fn stop() {
     pool.totals.close_tallies(active);
     if ACTIVE.compare_exchange(settings, 0, AcqRel, Acquire).is_err() { return; }
     super::span::GATE.fetch_and(!super::span::PACKET_WALKS, Release);
+    if settings & RRES_W != 0 { pool.stop_w_parts(active); }
     for (index, producer) in pool.producers.iter().enumerate() {
         if let Some(mut guard) = producer.claim() && let Some(id) = guard.state().open.take() {
             pool.release(id);
@@ -1490,6 +1505,7 @@ struct Pool {
     producers: Box<[Producer]>,
     header_observations: OnceLock<HeaderObservations>,
     slots: DemandZero<Slot>,
+    w_parts: parking_lot::RwLock<Option<(u64, Arc<[AtomicU64]>)>>,
     producer_cap: Cap,
     pending_cap: Cap,
     member_cap: Cap,
@@ -1540,6 +1556,7 @@ impl Pool {
             header_observations: OnceLock::new(),
             // The atomic state is zero (FREE), and both payloads are MaybeUninit.
             slots: unsafe { DemandZero::new(PRODUCERS * PENDING) },
+            w_parts: parking_lot::RwLock::new(None),
             producer_cap: Cap::new(), pending_cap: Cap::new(), member_cap: Cap::new(),
             submission_cap: Cap::new(), span_draw_cap: Cap::new(), example_cap: Cap::new(),
             examples_used: AtomicUsize::new(0), examples: [const { ReportSample::new() }; BIAS_EXAMPLES],
@@ -1567,6 +1584,22 @@ impl Pool {
     fn bytes(&self) -> usize {
         self.producers.len() * size_of::<Producer>() + self.slots.len() * size_of::<Slot>() + size_of::<Self>()
             + self.header_observations.get().map_or(0, HeaderObservations::bytes)
+    }
+
+    fn arm_w_parts(&self, epoch: u64) {
+        let parts = (0..self.slots.len()).map(|_| AtomicU64::new(0)).collect();
+        *self.w_parts.write() = Some((epoch, parts));
+    }
+
+    fn w_parts(&self, epoch: u64) -> Option<Arc<[AtomicU64]>> {
+        let active = self.w_parts.try_read()?;
+        let (armed, parts) = active.as_ref()?;
+        (*armed == epoch).then(|| Arc::clone(parts))
+    }
+
+    fn stop_w_parts(&self, epoch: u64) {
+        let mut active = self.w_parts.write();
+        if active.as_ref().is_some_and(|(armed, _)| *armed == epoch) { *active = None; }
     }
 
     fn producer_index(&self, who: u64, enroll: bool) -> Option<usize> {
@@ -2674,6 +2707,7 @@ struct Totals {
     next: [AtomicU64; 2],
     warm_slots: [AtomicU64; 2],
     parts: [AtomicU64; 13],
+    rres_owner: RresOwnerCounts,
     k2: K2Totals,
     opened: AtomicU64,
     sealed: AtomicU64,
@@ -2736,6 +2770,49 @@ impl Totals {
 enum ReachEvent {
     BeginCalls, CurrentNone, SpanMiss, KeyMiss, Hit, Index0, Worker,
     ScopeUnconsumed, ClearSubstitution, DoubleClaims,
+}
+
+#[derive(Default)]
+struct RresOwnerCounts {
+    matched_members: AtomicU64,
+    worker_members: AtomicU64,
+    main_walks: AtomicU64,
+    main_members: AtomicU64,
+}
+
+impl RresOwnerCounts {
+    fn reset(&self) {
+        self.matched_members.store(0, Relaxed);
+        self.worker_members.store(0, Relaxed);
+        self.main_walks.store(0, Relaxed);
+        self.main_members.store(0, Relaxed);
+    }
+
+    fn first_member(&self, first: &AtomicU8, worker: bool, count: usize) {
+        if first.compare_exchange(0, 1, Relaxed, Relaxed).is_err() {
+            return;
+        }
+        if worker {
+            self.worker_members.fetch_add(count as u64, Relaxed);
+        } else {
+            self.main_walks.fetch_add(1, Relaxed);
+            self.main_members.fetch_add(count as u64, Relaxed);
+        }
+    }
+
+    fn render(&self, out: &mut String, label: &str, view: &str) {
+        let walks = self.main_walks.load(Relaxed);
+        let members = self.main_members.load(Relaxed);
+        let matched = self.matched_members.load(Relaxed);
+        let observed = members + self.worker_members.load(Relaxed);
+        let _ = write!(out, "NPASS RRES main_cp_walk label={label} view={view} walks={walks} members={members} share_of_matched_members=");
+        if matched > 0 && observed == matched {
+            let _ = write!(out, "{:.6}", share(members, matched));
+        } else {
+            out.push_str("unavailable");
+        }
+        let _ = writeln!(out, " matched_members={matched} observed_members={observed}");
+    }
 }
 
 #[derive(Default)]
@@ -2828,11 +2905,16 @@ pub(in crate::gpu) struct Batch(Option<Arc<BatchOwner>>);
 struct BatchOwner {
     first: std::num::NonZeroUsize,
     pool: Arc<Pool>,
+    // A batch keeps its W counters valid across a window stop or re-arm.
+    w_parts: Option<Arc<[AtomicU64]>>,
+    w2: Option<Arc<super::rres_w2::Score>>,
 }
 
 #[derive(Default)]
 struct PendingBatch {
     first: Option<std::num::NonZeroUsize>,
+    w_parts: Option<Arc<[AtomicU64]>>,
+    w2: Option<Arc<super::rres_w2::Score>>,
 }
 
 fn link(id: usize) -> std::num::NonZeroUsize {
@@ -2844,6 +2926,7 @@ struct SealedLink {
     overlap: bool,
     execution_hash: AtomicU8,
     start_seen: AtomicBool,
+    rres_first: Option<AtomicU8>,
     next: Option<std::num::NonZeroUsize>,
 }
 
@@ -2864,6 +2947,13 @@ impl PendingBatch {
                 sealed.next = kept;
                 kept = Some(reference);
                 pool.totals.matched.fetch_add(1, Release);
+                if let Some(w2) = &self.w2 {
+                    w2.admit(unsafe { (*slot.walk.get()).assume_init_ref() }.count);
+                }
+                if self.w_parts.is_some() {
+                    let count = unsafe { (*slot.walk.get()).assume_init_ref() }.count;
+                    pool.totals.rres_owner.matched_members.fetch_add(count as u64, Relaxed);
+                }
             }
         }
         self.first = kept;
@@ -2873,13 +2963,18 @@ impl PendingBatch {
         let (ordinal, start, end) = accepted;
         let span = super::span::Sealed::from_packet(ordinal as u32, start..end,
             walk.bounds.cursor..walk.span_end, walk.epoch, walk.producer, walk.serial, walk.count);
-        unsafe { (*pool.slots[id].sealed.get()).write(SealedLink { span, overlap: false, execution_hash: AtomicU8::new(0), start_seen: AtomicBool::new(false), next: self.first }); }
+        if let Some(parts) = &self.w_parts { parts[id].store(0, Relaxed); }
+        if let Some(w2) = &self.w2 { w2.reset_slot(id, walk.count); }
+        unsafe { (*pool.slots[id].sealed.get()).write(SealedLink {
+            span, overlap: false, execution_hash: AtomicU8::new(0), start_seen: AtomicBool::new(false),
+            rres_first: self.w_parts.as_ref().map(|_| AtomicU8::new(0)), next: self.first,
+        }); }
         self.first = Some(link(id));
     }
 
     fn publish(self, pool: &Arc<Pool>) -> Batch {
         let Some(first) = self.first else { return Batch::default(); };
-        let owner = Arc::new(BatchOwner { first, pool: Arc::clone(pool) });
+        let owner = Arc::new(BatchOwner { first, pool: Arc::clone(pool), w_parts: self.w_parts, w2: self.w2 });
         let identity = Arc::as_ptr(&owner) as usize;
         let mut next = Some(first);
         let mut untallied = 0;
@@ -2934,6 +3029,7 @@ impl Drop for BatchOwner {
             }
             let sealed = unsafe { (*slot.sealed.get()).assume_init_read() };
             next = sealed.next;
+            if let Some(w2) = &self.w2 { w2.release_slot(id, walk.producer, walk.serial, walk.count); }
             drop(sealed);
             pool.release(id);
             released += 1;
@@ -3332,11 +3428,20 @@ impl Drop for BufferGuard {
 // A packet is taken only by its first whole accepted buffer. The queue's
 // buffers already carry accepted ordinals after AGC filters bad entries.
 pub(in crate::gpu) fn prepare_submission(queue: u32, buffers: &[(u64, u32)]) -> Batch {
-    let active = epoch();
+    let settings = ACTIVE.load(Relaxed);
+    let active = settings & WINDOW_BITS;
     if queue != crate::gpu::GFX || active == 0 { return Batch::default(); }
     let _cost = PacketTimer::start(Phase::PacketSeal, active);
     let Some(pool) = POOL.get() else { return Batch::default(); };
     let mut batch = PendingBatch::default();
+    if settings & RRES_W != 0 {
+        let Some(parts) = pool.w_parts(active) else { return Batch::default(); };
+        batch.w_parts = Some(parts);
+    }
+    if settings & RRES_W2 != 0 {
+        let Some(score) = super::rres_w2::score(active) else { return Batch::default(); };
+        batch.w2 = Some(score);
+    }
     let memory = Memory::current();
     pool.submission_cap.see(buffers.len());
     let oversize = buffers.len() > SUBMISSION_ENTRIES;
@@ -3544,6 +3649,7 @@ fn verify_execution_hash(pool: &Pool, sealed: &SealedLink, walk: &Walk, replay: 
 #[derive(Clone, Copy)]
 enum DrawLookup {
     Begin { worker: bool },
+    Rres { worker: bool },
     Bindings,
     Claim,
 }
@@ -3695,12 +3801,47 @@ fn find_draw<'a>(
         });
     }
     if !accepted { return None; }
+    if let DrawLookup::Begin { worker } = lookup && let Some(score) = &origin.batch.w2 {
+        let slot = &pool.slots[hit.hint.slot];
+        let members = unsafe { &(&*slot.members.get())[..hit.walk.count] };
+        let index = super::rres_w::index_range(hit.run.index.ok(), hit.member.settled.and(hit.member.record).ok());
+        let reason = crate::gpu::exec::rres::w2_refuse_unsealed_plan(worker, index.map(|range| range.is_some()));
+        super::rres_w2::member(score, super::rres_w2::MemberId {
+            slot: hit.hint.slot, producer: hit.walk.producer, walk: hit.walk.serial, ordinal: hit.hint.member,
+        }, at, members.get(hit.hint.member + 1).map(|m| unsafe { m.assume_init_ref() }.draw), worker, reason);
+    }
     if begin {
         note_reach(ReachEvent::Hit);
         if hit.hint.member == 0 { note_reach(ReachEvent::Index0); }
         if matches!(lookup, DrawLookup::Begin { worker: true }) { note_reach(ReachEvent::Worker); }
     }
+    if let DrawLookup::Rres { worker } = lookup
+        && let (Some(first), Some(parts)) = (&hit.sealed.rres_first, &origin.batch.w_parts)
+    {
+        if hit.hint.member == 0 { pool.totals.rres_owner.first_member(first, worker, hit.walk.count); }
+        let slot = &pool.slots[hit.hint.slot];
+        let members = unsafe { &(&*slot.members.get())[..hit.walk.count] };
+        rres_member(slot, &parts[hit.hint.slot], hit.walk, members, hit.hint.member, worker);
+    }
     Some(hit)
+}
+
+fn rres_member(slot: &Slot, parts: &AtomicU64, walk: &Walk, members: &[MaybeUninit<Member>], i: usize, worker: bool) {
+    use super::rres_w as w;
+    let key = (walk.epoch, walk.producer, walk.serial);
+    let at = unsafe { members[i].assume_init_ref() }.draw;
+    if let Some(end) = w::part_first(key, i) {
+        let runs = unsafe { &*slot.runs.get() };
+        let part = members[i..].iter().map(|m| unsafe { m.assume_init_ref() })
+            .take_while(|m| m.draw < end)
+            .map(|m| {
+                let run = unsafe { runs[m.run].assume_init_ref() };
+                (m.run, w::index_range(run.index.ok(), m.settled.and(m.record).ok()))
+            });
+        let parts = parts.fetch_add(1, Relaxed) + 1;
+        w::start_part(key, walk.bounds.cursor, i, worker, parts, part);
+    }
+    w::member(key, i, at);
 }
 
 fn with_draw<T>(at: u64, lookup: DrawLookup, hint: Option<DrawHint>, use_draw: impl FnOnce(DrawHit<'_>) -> T) -> Option<T> {
@@ -3793,11 +3934,12 @@ thread_local! {
     static LOWER: std::cell::Cell<Option<Lower>> = const { std::cell::Cell::new(None) };
 }
 
-pub(in crate::gpu) struct DrawScope(Option<Lower>);
+pub(in crate::gpu) struct DrawScope(Option<Lower>, bool);
 
 impl Drop for DrawScope {
     fn drop(&mut self) {
         let lower = LOWER.with(|lower| lower.replace(self.0));
+        if self.1 && let Some(lower) = lower { super::rres_w::finish_member(lower.at); }
         if lower.is_some_and(|lower| !lower.compared) && epoch() != 0 {
             CURRENT.with_borrow(|current| current.note(ReachEvent::ScopeUnconsumed));
         }
@@ -3817,7 +3959,7 @@ pub(in crate::gpu) fn begin_draw(at: u64, worker: bool, command: impl FnOnce() -
         let current = Lower { at, draw_hint, compared: false, operands: None, initiator: None,
             decoded: None, bind: [Bind::Absent; 2], configured_depth: None, viewport: None,
             scissor: None, clip: None, first };
-        DrawScope(LOWER.with(|lower| lower.replace(Some(current))))
+        DrawScope(LOWER.with(|lower| lower.replace(Some(current))), settings & RRES_W != 0)
     });
     drop(cost);
 
@@ -3835,6 +3977,27 @@ fn first_if_witnessed(first: bool, witness_b: bool, epoch: u64) -> bool {
     if !witness_b { return false; }
     let _witness = PacketTimer::start(Phase::PacketCompare, epoch);
     first
+}
+
+pub(in crate::gpu) fn w_epoch() -> u64 {
+    let flags = ACTIVE.load(Relaxed);
+    if flags & (RRES_W | RRES_W2) != 0 { flags & WINDOW_BITS } else { 0 }
+}
+
+pub(in crate::gpu) fn begin_operands(at: u64, worker: bool, exec: Option<&mut crate::gpu::exec::Exec>) -> bool {
+    let settings = ACTIVE.load(Relaxed);
+    if settings & WINDOW_BITS == 0 || !LOWER.with(|lower| lower.get().is_some()) {
+        return false;
+    }
+    if settings & RRES_W != 0 {
+        with_draw(at, DrawLookup::Rres { worker }, None, |_| ());
+        super::rres_w::prepare(exec);
+    }
+    true
+}
+
+pub(super) fn rres_matched_members() -> u64 {
+    POOL.get().map_or(0, |pool| pool.totals.rres_owner.matched_members.load(Relaxed))
 }
 
 pub(in crate::gpu) fn lower_active() -> bool {
@@ -4694,6 +4857,7 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, compariso
     let caller_rva_top = pool.callers.iter().filter(|caller| caller.rva.load(Relaxed) != 0)
         .max_by_key(|caller| load(&caller.members)).map_or(0, |caller| load(&caller.rva) - 1);
     let view = view.map_or_else(|| "unavailable".into(), |view| view.to_string());
+    if matches!(label, "W" | "W0") { totals.rres_owner.render(out, label, &view); }
     let _ = write!(out, "NPASS PACKET label={label} view={view} walks_opened={walks_opened} walks_sealed={walks_sealed} walks_fully_readable={walks_fully_readable} walks_fully_verified={walks_fully_verified} handed_over_readable_share={handed_over_readable_share:.6} walks_empty={walks_empty} members={members} members_sampled={members_sampled} members_readable={members_readable} readable_share={share_total:.6} unmatched={walks_unmatched} freed_unconsumed={freed_unconsumed} settled_equal={settled_equal} settled_different={settled_different} pass_slot_missing={pass_slot_missing} setup_dropped={setup_dropped} caller_rva_top={caller_rva_top:#x}");
     if witness_b {
         let _ = write!(out, " walks_all_compared_equal={walks_all_compared_equal} compared_set=witness_b uncompared=pass.clear.depth");
@@ -5639,6 +5803,50 @@ mod tests {
     }
 
     #[test]
+    fn rres_main_cp_share_uses_member_zero_and_all_matched_members() {
+        let pool = Arc::new(Pool::new());
+        assert!(pool.w_parts(FIXTURE_EPOCH).is_none());
+        pool.arm_w_parts(FIXTURE_EPOCH);
+        let parts = pool.w_parts(FIXTURE_EPOCH).unwrap();
+        assert_eq!(parts.len(), PRODUCERS * PENDING);
+        let mut pending = PendingBatch { w_parts: Some(parts), ..PendingBatch::default() };
+        add_worker_walk(&pool, &mut pending, 396, 0x1000, 2);
+        add_worker_walk(&pool, &mut pending, 397, 0x2000, 3);
+        pending.prune_overlaps(&pool);
+        let batch = pending.publish(&pool);
+        pool.stop_w_parts(FIXTURE_EPOCH);
+        assert!(pool.w_parts(FIXTURE_EPOCH).is_none());
+        let origin = fixture_origin(&batch);
+        let visit = |at, worker| {
+            find_draw(&origin, at, FIXTURE_EPOCH, DrawLookup::Rres { worker }, None,
+                |_| {}, |_, walk, _| Ok(walk.hash)).unwrap();
+        };
+        let ((), allocations) = super::super::direct::count_allocations(|| {
+            visit(0x1000 + 20, false); // A later member cannot decide its walk.
+            visit(0x1000, true);
+            visit(0x1000, false); // A retake cannot change the first thread.
+            visit(0x2000, false);
+            visit(0x2000, false);
+        });
+        assert_eq!(allocations, 0);
+        let mut out = String::new();
+        pool.totals.rres_owner.render(&mut out, "W", "6");
+        assert_eq!(out, "NPASS RRES main_cp_walk label=W view=6 walks=1 members=3 share_of_matched_members=0.600000 matched_members=5 observed_members=5\n");
+        out.clear();
+        pool.totals.rres_owner.reset();
+        pool.totals.rres_owner.render(&mut out, "W", "1");
+        assert_eq!(out, "NPASS RRES main_cp_walk label=W view=1 walks=0 members=0 share_of_matched_members=unavailable matched_members=0 observed_members=0\n");
+        out.clear();
+        pool.totals.rres_owner.matched_members.store(3, Relaxed);
+        pool.totals.rres_owner.render(&mut out, "W", "1");
+        assert!(out.ends_with("share_of_matched_members=unavailable matched_members=3 observed_members=0\n"));
+        out.clear();
+        pool.totals.rres_owner.first_member(&AtomicU8::new(0), true, 3);
+        pool.totals.rres_owner.render(&mut out, "W", "1");
+        assert!(out.ends_with("share_of_matched_members=0.000000 matched_members=3 observed_members=3\n"));
+    }
+
+    #[test]
     fn worker_packet_disjoint_members_handover_once_for_1000_rounds() {
         use std::sync::mpsc::{channel, sync_channel};
         let pool = Arc::new(Pool::new());
@@ -6454,7 +6662,7 @@ mod tests {
         fn arm(&self, only: bool, legacy: bool) {
             stop();
             crate::gpu::tune::store_native_pass(1);
-            arm(FIXTURE_EPOCH, only, false, true, false, legacy, false, false);
+            arm(FIXTURE_EPOCH, only, false, true, false, legacy, false, false, false, false);
             self.reads.set(0);
             self.put(self.cb + 16, &self.draw.to_le_bytes());
         }

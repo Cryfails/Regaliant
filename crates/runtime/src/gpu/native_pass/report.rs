@@ -10,7 +10,7 @@ use crate::patch::hook_stack;
 use super::cost::{self, Group, TickPair, reader as reader_cost};
 use super::draw_sites;
 use super::members::{self, Sample};
-use super::{price, readers};
+use super::{oldcore, price, readers};
 use super::span::{Reject, WRITER_SITES, WRITER_SOURCES, WriterSite};
 
 const SHORT_INTERVALS: usize = 8;
@@ -127,6 +127,9 @@ fn render_late(out: &mut String, label: &str, epoch: u64) {
 static CUTS: OnceLock<Box<[flightrec::MeasurementSlot<CUT_FIELDS>]>> = OnceLock::new();
 
 struct Window {
+    oldcore: Option<std::sync::Arc<oldcore::Counters>>,
+    w2: Option<std::sync::Arc<super::rres_w2::Score>>,
+    meter_edges: bool,
     label: &'static str,
     epoch: u64,
     level: u64,
@@ -151,11 +154,13 @@ struct Window {
 struct Control {
     active: Option<Window>,
     result: Option<String>,
+    oldcore_price: oldcore::Price,
 }
 
 static CONTROL: Mutex<Control> = Mutex::new(Control {
     active: None,
     result: None,
+    oldcore_price: oldcore::Price { base: None, matched: None },
 });
 
 // The runner's control commands run outside the CP and display threads.
@@ -164,6 +169,7 @@ pub(crate) fn reset() -> Result<(), &'static str> {
     let mut control = CONTROL.lock();
     hook_stack::stop();
     price::stop();
+    oldcore::stop();
     cost::stop_diversions();
     super::statefn::stop();
     draw_sites::stop();
@@ -173,6 +179,7 @@ pub(crate) fn reset() -> Result<(), &'static str> {
     super::setters::stop();
     reader_cost::stop();
     super::packet::stop();
+    super::rres_w2::stop();
     super::witness::lower_draw::arm(0);
     EPOCH.store(0, Ordering::Release);
     WALK_ORDER.store(0, Ordering::Relaxed);
@@ -194,6 +201,11 @@ fn arm_settings(label: &str) -> Option<(&'static str, u64, u64, u64, bool, &'sta
         "K2" => ("K2", 1, 0, 1, false, readers::DEFAULT_OFF),
         "K2T" => ("K2T", 1, 0, 1, false, readers::DEFAULT_OFF),
         "R" => ("R", 1, 0, 1, false, readers::DEFAULT_OFF),
+        "W" => ("W", 1, 0, 1, false, readers::DEFAULT_OFF),
+        "W0" => ("W0", 1, 0, 1, false, readers::DEFAULT_OFF),
+        "W2" => ("W2", 1, 0, 1, false, readers::DEFAULT_OFF),
+        "TM" => ("TM", 1, 0, 1, false, readers::DEFAULT_OFF),
+        "T" => ("T", 1, 0, 1, false, readers::DEFAULT_OFF),
         "L" => ("L", 1, 0, 8, true, readers::DEFAULT_OFF),
         "A3" => ("A3", 0, 0, 8, false, readers::DEFAULT_OFF),
         "P" => ("P", 1, 2, 8, false, readers::DEFAULT_OFF),
@@ -205,7 +217,11 @@ fn arm_settings(label: &str) -> Option<(&'static str, u64, u64, u64, bool, &'sta
     })
 }
 
-pub(super) fn packet_only_label(label: &str) -> bool { matches!(label, "K" | "K2" | "K2T" | "R") }
+fn rres_label(label: &str) -> bool { matches!(label, "W" | "W0") }
+
+pub(super) fn packet_only_label(label: &str) -> bool {
+    matches!(label, "K" | "K2" | "K2T" | "R" | "W2") || rres_label(label)
+}
 
 fn packet_label(label: &str) -> bool { packet_only_label(label) || label == "L" }
 
@@ -233,6 +249,7 @@ struct ArmOptions {
     legacy_reads: bool,
     witness_b: bool,
     view: Option<u32>,
+    oldcore_time: oldcore::Mode,
 }
 
 impl ArmOptions {
@@ -257,6 +274,8 @@ impl ArmOptions {
                 "site_timers" => options.site_timers = true,
                 "legacy_reads" => options.legacy_reads = true,
                 "witness_b" => options.witness_b = true,
+                "oldcore_time=match" => options.oldcore_time = oldcore::Mode::Match,
+                "oldcore_time=timed" => options.oldcore_time = oldcore::Mode::Timed,
                 word if word.starts_with("view=") => {
                     options.view = Some(word[5..].parse().map_err(|_| USAGE)?);
                 }
@@ -270,6 +289,10 @@ impl ArmOptions {
         if (self.preset_hook || self.armed_ro_reads || self.site_timers || self.legacy_reads || self.witness_b) && !packet_label(label) { return Err(USAGE); }
         if self.refuse_armed && (label != "K" || self.armed_ro_reads) { return Err(USAGE); }
         self.armed_ro_reads = packet_label(label) && !self.refuse_armed;
+        let expected_mode = match label {
+            "TM" => oldcore::Mode::Match, "T" => oldcore::Mode::Timed, _ => oldcore::Mode::Off,
+        };
+        if self.oldcore_time != expected_mode { return Err(USAGE); }
         Ok(self)
     }
 
@@ -295,6 +318,33 @@ impl ArmOptions {
     }
 }
 
+fn plan_requests_oldcore(plan: &str) -> bool {
+    plan.lines().any(|line| {
+        let Some(command) = line.trim().strip_prefix("print \"dsport-control: npass arm ")
+            .and_then(|line| line.strip_suffix('"')) else { return false; };
+        let mut words = command.split_ascii_whitespace();
+        let (Some(label @ ("TM" | "T")), Some("128")) = (words.next(), words.next()) else { return false; };
+        ArmOptions::parse(words).and_then(|options| options.packet_options(label)).is_ok()
+    })
+}
+
+fn boot_requests_oldcore() -> bool {
+    // The area runner selects its automation file at boot. A precedes the
+    // TM/T commands, so read their explicit opt-in before arming the baseline.
+    static REQUESTED: OnceLock<bool> = OnceLock::new();
+    super::requested_at_boot() && *REQUESTED.get_or_init(|| {
+        let devlog = crate::paths().runtime().join("devlog");
+        let Ok(args) = std::fs::read_to_string(devlog.join("commandlineargs.txt")) else { return false; };
+        let Some(file) = args.split_ascii_whitespace().find_map(|word| word.strip_prefix("+automate_loadfile=#/")) else { return false; };
+        let path = std::path::Path::new(file);
+        let mut components = path.components();
+        if !matches!((components.next(), components.next()), (Some(std::path::Component::Normal(_)), None)) {
+            return false;
+        }
+        std::fs::read_to_string(devlog.join(path)).is_ok_and(|plan| plan_requests_oldcore(&plan))
+    })
+}
+
 pub(crate) fn arm<'a>(
     label: &str, intervals: &str, words: impl IntoIterator<Item = &'a str>,
 ) -> Result<(), &'static str> {
@@ -303,6 +353,9 @@ pub(crate) fn arm<'a>(
     ], |options| {
         if packet_label(label) && !super::packet::available() {
             return Err("packet capture requires DS_NATIVE_PASS_HOOKS=1 at startup");
+        }
+        if options.oldcore_time != oldcore::Mode::Off && !super::span::available() {
+            return Err("old-core timing requires DS_NATIVE_PASS_HOOKS=1 at startup");
         }
         if (label == "L" || options.reader_proof) && readers::registry().is_none() {
             return Err("reader capture requires DS_NATIVE_PASS_HOOKS=1 at startup");
@@ -349,9 +402,17 @@ fn arm_window<'a>(
         return Err("npass arm requires the previous window to be reported or reset");
     }
     require_hooks(options)?;
+    if label == "W2" && tune::draw_repeat() { return Err("npass arm W2 requires draw_repeat=0"); }
+    let oldcore_only = options.oldcore_time != oldcore::Mode::Off;
+    if oldcore_only && (!tune::draw_repeat() || intervals != LONG_INTERVALS
+        || options.lower_draw || options.reader_proof || options.draw_sites || options.setters
+        || options.fam2_rows || options.seal_order || options.cull_join == Some(true))
+    {
+        return Err("npass arm T/TM requires 128 flips, production repeat and no other readers");
+    }
     if packet_only && !tune::set("native_pass_sample", 1) { return Err(USAGE); }
     CUTS.get_or_init(|| (0..CUT_SLOTS).map(|_| flightrec::MeasurementSlot::new()).collect());
-    if level == 1 && sample != 0 && !packet_only {
+    if level == 1 && sample != 0 && !packet_only && !oldcore_only {
         members::prepare();
         super::compare::prepare();
     }
@@ -361,21 +422,28 @@ fn arm_window<'a>(
         return Err("npass window epoch exhausted");
     }
     let handover = (level == 3).then(|| super::handover::Score::arm(epoch)).transpose()?;
-    cost::arm(epoch, level == 1);
-    readers::prepare_projection();
+    cost::arm(epoch, level == 1 && !oldcore_only);
+    if !oldcore_only { readers::prepare_projection(); }
     for cell in &LATE {
         cell.store(epoch << 32, Ordering::Relaxed);
     }
     WALK_ORDER.store((epoch << 32) | (sample << ORDINAL_BITS), Ordering::Relaxed);
     WALK_BALANCE.store(epoch << 32, Ordering::Relaxed);
-    let tsc_pair_ticks = if (reader_capture || reader_proof || packet) && level == 1 {
+    let tsc_pair_ticks = if options.oldcore_time == oldcore::Mode::Timed {
+        reader_cost::tsc_pair_ticks()
+    } else if (reader_capture || reader_proof || packet) && level == 1 {
         let pair = reader_cost::tsc_pair_ticks();
         reader_cost::prepare(epoch, CUT_SLOTS, reader_capture || reader_proof, (packet && super::packet::available()).then_some(pair));
         pair
     } else {
         0.0
     };
+    let meter_edges = oldcore_only || label == "W2" || boot_requests_oldcore();
+    let counters = oldcore_only.then(Default::default);
     control.active = Some(Window {
+        oldcore: counters.clone(),
+        w2: (label == "W2").then(|| super::rres_w2::arm(epoch, super::packet::SLOT_COUNT)),
+        meter_edges,
         label,
         epoch,
         level,
@@ -397,12 +465,20 @@ fn arm_window<'a>(
     });
     FIRST.store(0, Ordering::Relaxed);
     LAST.store(0, Ordering::Relaxed);
-    let mode = if level == 3 { HANDOVER_WINDOW | NO_LEGACY_TIMING } else { 0 };
+    if meter_edges {
+        if label == "A" { control.oldcore_price = oldcore::Price::default(); }
+        if oldcore_only || label == "A" {
+            oldcore::arm(epoch, options.oldcore_time, true, counters.as_ref());
+        }
+        tune_edge(label, "arm");
+    }
+    let mode = if level == 3 { HANDOVER_WINDOW | NO_LEGACY_TIMING }
+        else if oldcore_only { NO_LEGACY_TIMING } else { 0 };
     EPOCH.store(epoch | mode, Ordering::Release);
-    if level != 0 {
+    if level != 0 && !oldcore_only {
         hook_stack::arm(epoch as u32);
     }
-    super::statefn::arm(epoch, if packet_only { 0 } else { level });
+    super::statefn::arm(epoch, if packet_only || oldcore_only { 0 } else { level });
     super::setters::arm(epoch, options.setters);
     if seal_order || reader_proof {
         super::order::arm(epoch);
@@ -416,8 +492,17 @@ fn arm_window<'a>(
     if reader_proof { readers::proof::arm(epoch); }
     super::span::fam2::rows::arm(epoch, fam2_rows || cull_join);
     readers::cull::arm(epoch, cull_join);
-    if packet { super::packet::arm(epoch, packet_only, options.preset_hook, options.armed_ro_reads, options.site_timers, options.legacy_reads, label == "K2T", options.witness_b); }
-    readers::arm(epoch, reader_capture && level == 1, level == 1 && !packet_only, reader_disables);
+    if packet {
+        let rres_w = rres_label(label);
+        if rres_w || label == "W2" {
+            let config = crate::gpu::exec::rres::PlaceConfig::read();
+            let (fe2, r2_check, late_place, img_once) = (config.fe2 as u8, config.r2_check as u8, config.late_place, config.img_once);
+            crate::info!("NPASS RRES_HEADER label={label} fe2={fe2} r2_check={r2_check} late_place={late_place} img_once={img_once}");
+        }
+        super::packet::arm(epoch, packet_only, options.preset_hook, options.armed_ro_reads,
+            options.site_timers, options.legacy_reads, label == "K2T", options.witness_b, rres_w, label == "W2");
+    }
+    readers::arm(epoch, reader_capture && level == 1, level == 1 && !packet_only && !oldcore_only, reader_disables);
     if draw_sites {
         draw_sites::arm(epoch);
     }
@@ -449,6 +534,8 @@ pub(crate) fn switch(name: &str, value: &str) -> Result<(), &'static str> {
 // Serialize a level-zero transition with window arming.
 pub(super) fn readers_off(finish: impl FnOnce()) {
     let _control = CONTROL.lock();
+    super::rres_w2::stop();
+    oldcore::stop();
     hook_stack::stop();
     readers::stop();
     super::order::stop();
@@ -460,7 +547,7 @@ pub(super) fn readers_off(finish: impl FnOnce()) {
 }
 
 pub(crate) const USAGE: &str =
-    "usage: npass reset | npass arm <X|A|H|E1|A2|K|K2|K2T|R|L|A3|P|A4|O1|O2|O3|S> <8|128> [seal_order=<0|1>] [cull_join=<0|1>] [lower_draw] [fam2_rows] [draw_sites=<0|1>] [reader_proof=<0|1>] [setters] [preset_hook] [armed_ro_reads|refuse_armed] [site_timers] [legacy_reads] [witness_b] [view=<n>] | npass report | npass switch stream_receipts <0|1> | npass fault_shadow <0|1>";
+    "usage: npass reset | npass arm <X|A|H|E1|A2|K|K2|K2T|R|TM|T|W|W0|W2|L|A3|P|A4|O1|O2|O3|S> <8|128> [seal_order=<0|1>] [cull_join=<0|1>] [lower_draw] [fam2_rows] [draw_sites=<0|1>] [reader_proof=<0|1>] [setters] [preset_hook] [armed_ro_reads|refuse_armed] [site_timers] [legacy_reads] [witness_b] [oldcore_time=<match|timed>] [view=<n>] | npass report | npass switch stream_receipts <0|1> | npass fault_shadow <0|1>";
 
 fn require_measurement() -> Result<(), &'static str> {
     if flightrec::measurement_owned_by(flightrec::MeasurementOwner::NativePass) {
@@ -501,6 +588,19 @@ pub(super) fn score_fixture_entry(epoch: u64) {
     FIRST.store(0, Ordering::Relaxed);
     LAST.store(1, Ordering::Relaxed);
     EPOCH.store(epoch, Ordering::Release);
+}
+
+pub(super) fn oldcore_sample(epoch: u64) -> Option<(usize, std::sync::Arc<oldcore::Counters>)> {
+    if !oldcore::armed(epoch) { return None; }
+    let flip = flightrec::accepted_sequence().checked_sub(FIRST.load(Ordering::Relaxed))?;
+    if flip >= LONG_INTERVALS as u64 { return None; }
+    Some((flip as usize / (LONG_INTERVALS / oldcore::SEGMENTS), oldcore::window_counters(epoch)?))
+}
+
+fn tune_edge(label: &str, edge: &str) {
+    let (native_pass, native_pass_sample) = (tune::native_pass(), tune::native_pass_sample());
+    let (draw_repeat, buffer_delta, gpu_chains) = (u8::from(tune::draw_repeat()), tune::buffer_delta(), tune::gpu_chains());
+    crate::info!("NPASS TUNE_EDGE label={label} edge={edge} native_pass={native_pass} native_pass_sample={native_pass_sample} draw_repeat={draw_repeat} buffer_delta={buffer_delta} gpu_chains={gpu_chains}");
 }
 
 pub(super) fn handover_epoch() -> Option<u64> {
@@ -640,6 +740,7 @@ pub(in crate::gpu) fn capture_cut(sequence: u64) {
     draw_sites::cut(epoch & EPOCH_NUMBER, sequence, first, last);
     super::setters::cut(epoch & EPOCH_NUMBER, sequence, first, last);
     let _cost = TickPair::start(Group::FlipCut);
+    oldcore::cut_cpu(sequence, first, last);
     if readers::proof::active() == epoch & EPOCH_NUMBER {
         readers::proof::cut(epoch & EPOCH_NUMBER, sequence);
     }
@@ -697,6 +798,7 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
     require_measurement()?;
     let mut control = CONTROL.lock();
     if let Some(window) = control.active.take() {
+        if window.meter_edges { tune_edge(window.label, "end"); }
         hook_stack::stop();
         price::stop();
         cost::stop_diversions();
@@ -715,8 +817,19 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
         crate::hle::libs::fiber::report_reinit_address();
         let mem = super::memory::report(window.label, window.epoch);
         super::packet::stop();
+        super::rres_w2::stop();
         let packet_tallies_complete = !packet_label(window.label) || super::packet::tallies_complete(window.epoch);
-        let result = window.render(eligible, entered, closed, packet_tallies_complete);
+        let mut result = window.render(eligible, entered, closed, packet_tallies_complete);
+        let scored = (LAST.load(Ordering::Relaxed) != 0 && flightrec::accepted_sequence() >= LAST.load(Ordering::Relaxed))
+            .then_some(window.intervals).unwrap_or(0);
+        if let Some(score) = &window.w2 { super::rres_w2::render(&mut result, window.options.view, scored, score); }
+        if window.meter_edges && window.label == "A" { control.oldcore_price.base = oldcore::cpu_per_flip(scored); }
+        if window.options.oldcore_time == oldcore::Mode::Match { control.oldcore_price.matched = oldcore::cpu_per_flip(scored); }
+        oldcore::stop();
+        if let Some(counters) = &window.oldcore {
+            oldcore::render(&mut result, window.label, window.options.view, window.options.oldcore_time, scored,
+                window.tsc_pair_ticks as u64, &control.oldcore_price, counters);
+        }
         reader_cost::stop();
         let mut hook_rows = String::new();
         if window.level != 0 {
@@ -974,6 +1087,9 @@ impl Window {
                 super::packet::render_header_window(&mut out, self.epoch,
                     self.origin.map(|_| first + 1..last + 1), complete);
             }
+            if rres_label(self.label) {
+                super::rres_w::render(&mut out, self.label, self.options.view, intervals);
+            }
         }
         super::packet::render_memory(&mut out, self.label, self.level);
         super::fault::render(&mut out, self.label, self.intervals as u64);
@@ -1175,6 +1291,46 @@ mod tests {
         assert!(witness.packet_options("A").is_err());
         for label in ["K", "K2", "L"] {
             assert!(!ArmOptions::default().packet_options(label).unwrap().witness_b);
+        }
+    }
+
+    #[test]
+    fn oldcore_boot_opt_in_requires_a_meter_arm_in_the_plan() {
+        let baseline = "print \"dsport-control: npass arm A 128\"\n";
+        assert!(!plan_requests_oldcore(baseline));
+        assert!(!plan_requests_oldcore("// print \"dsport-control: npass arm T 128 oldcore_time=timed\""));
+        assert!(!plan_requests_oldcore("print \"dsport-control: npass arm K2 128 oldcore_time=timed\""));
+        assert!(!plan_requests_oldcore("print \"dsport-control: npass arm TM 128 oldcore_time=timed\""));
+        assert!(plan_requests_oldcore("print \"dsport-control: npass arm TM 128 oldcore_time=match view=6\""));
+        assert!(plan_requests_oldcore("print \"dsport-control: npass arm T 128 oldcore_time=timed view=6\""));
+    }
+
+    #[test]
+    fn oldcore_timing_labels_keep_packet_capture_off() {
+        for (label, word, mode) in [
+            ("TM", "oldcore_time=match", oldcore::Mode::Match),
+            ("T", "oldcore_time=timed", oldcore::Mode::Timed),
+        ] {
+            let (_, level, rcs, sample, capture, _) = arm_settings(label).unwrap();
+            assert_eq!((level, rcs, sample, capture), (1, 0, 1, false));
+            assert!(!packet_label(label));
+            let options = ArmOptions::parse([word]).unwrap();
+            assert_eq!(options.packet_options(label).unwrap().oldcore_time, mode);
+            for other in ["A", "K2", "W"] {
+                assert!(options.packet_options(other).is_err());
+            }
+            assert!(ArmOptions::default().packet_options(label).is_err());
+        }
+    }
+
+    #[test]
+    fn rres_w_has_k2_packet_settings() {
+        let (_, level, rcs, sample, capture, disables) = arm_settings("K2").unwrap();
+        for label in ["W", "W0"] {
+            assert_eq!(arm_settings(label), Some((label, level, rcs, sample, capture, disables)));
+            assert!(packet_only_label(label));
+            assert!(rres_label(label));
+            assert_eq!(ArmOptions::default().packet_options(label), ArmOptions::default().packet_options("K2"));
         }
     }
 

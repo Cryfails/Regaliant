@@ -17,6 +17,13 @@ pub(super) const MAX_MEMBERS: u64 = 256 * super::report::LONG_INTERVALS as u64;
 const SLOT_BUDGET: usize = MAX_MEMBERS as usize;
 static LIVE_SLOTS: AtomicUsize = AtomicUsize::new(0);
 static LIVE_EXECUTIONS: AtomicU64 = AtomicU64::new(0);
+// A recorded batch can outlive the window that produced its receipts.
+static UNSETTLED_BATCHES: AtomicUsize = AtomicUsize::new(0);
+
+#[inline(always)]
+pub(in crate::gpu) fn submit_batches_active() -> bool {
+    UNSETTLED_BATCHES.load(Relaxed) != 0 && span::lifetimes_active()
+}
 
 #[inline(always)]
 pub(in crate::gpu) fn executions_active() -> bool {
@@ -780,9 +787,25 @@ pub(in crate::gpu) enum BatchDisposition {
 pub(in crate::gpu) struct Batch {
     members: Vec<PendingMember>,
     terminal: AtomicBool,
+    oldcore: super::oldcore::Batch,
 }
 
 impl Batch {
+    fn empty() -> Self {
+        UNSETTLED_BATCHES.fetch_add(1, Relaxed);
+        Self { members: Vec::new(), terminal: AtomicBool::new(false), oldcore: super::oldcore::Batch::default() }
+    }
+
+    #[cfg(test)]
+    pub(in crate::gpu) fn fixture_empty() -> Self { Self::empty() }
+
+    #[cfg(test)]
+    pub(in crate::gpu) fn fixture_terminal(&self) -> bool { self.terminal.load(Acquire) }
+
+    pub(in crate::gpu) fn record_old(slot: &mut Option<Self>, path: super::oldcore::Path) {
+        super::oldcore::recorded(path, |receipt| receipt.attach(&mut slot.get_or_insert_with(Self::empty).oldcore));
+    }
+
     pub(in crate::gpu) fn record(slot: &mut Option<Self>, value: impl FnOnce() -> DrawEvidence) {
         let mut value = Some(value);
         let packet_draw = super::packet::lower_active().then(|| {
@@ -828,10 +851,7 @@ impl Batch {
                 [None; 2]
             };
             let value = Member { occurrence, operands: p.operands.unwrap(), draw, shader_origins };
-            slot.get_or_insert_with(|| Self {
-                members: Vec::new(),
-                terminal: AtomicBool::new(false),
-            })
+            slot.get_or_insert_with(Self::empty)
             .members
             .push(PendingMember {
                 execution: execution.clone(),
@@ -848,6 +868,8 @@ impl Batch {
         if self.terminal.swap(true, AcqRel) {
             return;
         }
+        UNSETTLED_BATCHES.fetch_sub(1, Relaxed);
+        self.oldcore.settle(matches!(result, BatchDisposition::Submitted));
         let _cost = TickPair::start(Group::BatchReceipt);
         for pending in &self.members {
             if let Some(price) = &pending.price {

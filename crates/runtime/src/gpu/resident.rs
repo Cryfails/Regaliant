@@ -1825,6 +1825,24 @@ pub fn backed_now(base: u64, len: u64) -> bool {
     (first..=last).all(|p| m.backed[(p / 64) as usize].load(Ordering::Acquire) & (1u64 << (p % 64)) != 0)
 }
 
+/// Test the mirror's backing bits without changing its use stamps.
+pub(super) fn backed_try(base: u64, len: u64) -> bool {
+    let Some(m) = MIRROR.get() else { return false };
+    let Some(end) = base.checked_add(len) else { return false };
+    if len == 0 || base < MIRROR_BASE || end > MIRROR_END {
+        return false;
+    }
+    let first = (base - MIRROR_BASE) / m.page;
+    let last = (end - 1 - MIRROR_BASE) / m.page;
+    (first..=last).all(|p| m.backed[(p / 64) as usize].load(Ordering::Acquire) & (1u64 << (p % 64)) != 0)
+}
+
+/// Keep the backing bitmap stable for the ownership check and commit.
+pub(super) fn with_backing_try<T>(f: impl FnOnce() -> T) -> Option<T> {
+    let _backing = MIRROR.get()?.blocks.try_lock()?;
+    Some(f())
+}
+
 /// Backing ahead: a recording thread's backing that bound granules right
 /// after a backed one (a region growing in order: ~40% of the walk's backing
 /// time) has the next `BACK_AHEAD` granules bound by a helper thread, so the

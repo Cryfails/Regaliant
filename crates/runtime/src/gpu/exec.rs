@@ -17,6 +17,7 @@ use super::shaders::{self, Prepared, Resolved};
 use super::verify;
 use super::vk::ctx;
 use ash::vk;
+use super::native_pass::rres_w2::{self as w2, route as w2_route};
 use crate::gpu::native_observe as obs;
 use parking_lot::Mutex;
 use rdna::translate::{BindingKind, RES_INFO_DWORDS};
@@ -43,6 +44,9 @@ macro_rules! dsw {
 }
 
 pub mod draw;
+pub(super) mod rres;
+#[cfg(test)]
+pub(super) mod rres_submit_tests;
 // P3 frame overlap (`tune overlap`, design-p3.md).
 pub(super) mod overlap;
 pub(crate) use draw::{color_surface, depth_surface, pass_key, set_equal_bias, toggle_skip_vs};
@@ -9682,10 +9686,48 @@ impl RangeLog {
         r
     }
 
+    /// A write-log lookup for try-only callers. Err means the log is busy.
+    fn latest_try(&self, reads: &[(u64, u64)]) -> Result<Option<u64>, ()> {
+        let done = done_seq();
+        if self.latest_seq.load(Ordering::SeqCst) <= done || !self.may_overlap(reads, done) {
+            return Ok(None);
+        }
+        let log = self.log.try_read().ok_or(())?;
+        Ok(log.latest_bounded(reads, done, None))
+    }
+
     fn stats_text(&self) -> String {
         let v: Vec<u64> = self.stats.iter().map(|c| c.load(Ordering::Relaxed)).collect();
         format!("{} lookups ({} with nothing unfinished, {} with no bucket overlapping, {} under the lock, {} of them finding a batch)", v[0], v[1], v[2], v[3], v[4])
     }
+}
+
+#[cfg(test)]
+#[test]
+fn rres_latest_try_distinguishes_clean_busy_and_written_ranges() {
+    use super::native_pass::direct::count_allocations;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    static MARKS: SpanMarks = SpanMarks::new();
+    static LOG: RangeLog = RangeLog::new(&MARKS);
+    let range = [(0x40000, 4)];
+    let unrelated = [(0x80000, 4)];
+    let seq = done_seq() + 1;
+    assert_eq!(LOG.latest_try(&range), Ok(None));
+    LOG.note(seq, range[0]);
+    assert_eq!(count_allocations(|| LOG.latest_try(&range)), (Ok(Some(seq)), 0));
+
+    let held = LOG.log.write();
+    let (send, receive) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let results = count_allocations(|| (LOG.latest_try(&range), LOG.latest_try(&unrelated)));
+        let _ = send.send(results);
+    });
+    let results = receive.recv_timeout(Duration::from_secs(2));
+    drop(held);
+    reader.join().unwrap();
+    assert_eq!(results.unwrap(), ((Err(()), Ok(None)), 0));
 }
 
 #[cfg(test)]
@@ -12847,7 +12889,7 @@ fn replay_lane(lane: usize, specs: &[(u64, SubmitSpec)], mut steps: Vec<Step>) -
 
 fn observe_submit_result(specs: &[(u64, SubmitSpec)], ok: bool) {
     use super::native_pass::witness::BatchDisposition;
-    if super::native_pass::witness::executions_active() {
+    if super::native_pass::witness::submit_batches_active() {
         let state = if ok { BatchDisposition::Submitted } else { BatchDisposition::Failed };
         for (_, spec) in specs {
             if let Some(batch) = &spec.native {
@@ -17339,6 +17381,7 @@ pub struct Exec {
     last_cmd_line: std::cell::Cell<u32>,
     /// Batches begun (the repeat checks it).
     batch_count: u64,
+    w2_requested_slot: usize,
     /// The program of the last direct dispatches and how many in a row
     /// (`tune batch_cs`: a run of BATCH_STREAK makes it batchable).
     cs_streak: (u64, u32),
@@ -19552,6 +19595,7 @@ impl Exec {
                 fe2_unsized: false,
                 eager_action: None,
                 batch_count: 0,
+                w2_requested_slot: 0,
             })
         }
     }
@@ -19692,6 +19736,11 @@ impl Exec {
     }
 
     fn begin(&mut self) {
+        w2_route::call(w2_route::Call::Begin);
+        self.begin_with_ready_slot::<false>();
+    }
+
+    fn begin_with_ready_slot<const W_PRECHECKED: bool>(&mut self) {
         if self.recording {
             return;
         }
@@ -19699,7 +19748,7 @@ impl Exec {
         // (Lane RCS2, `tune core2_rcs` 2: the batch begin is a nest, timed apart on a timed command.)
         let m = super::core2::rcsc::nest_mark();
         let price = super::native_pass::price::Nest::begin(super::core2::rcsc::C_BATCH);
-        self.begin_batch();
+        self.begin_batch::<W_PRECHECKED>();
         drop(price);
         super::core2::rcsc::nest_close(super::core2::rcsc::C_BATCH, m);
         if let Some(t) = t0 {
@@ -19708,18 +19757,19 @@ impl Exec {
         }
     }
 
-    fn begin_batch(&mut self) {
+    fn begin_batch<const W_PRECHECKED: bool>(&mut self) {
         if super::runcensus::active() {
             let t = std::time::Instant::now();
-            self.begin_batch_inner();
+            self.begin_batch_inner::<W_PRECHECKED>();
             super::runcensus::note_begin(t.elapsed().as_nanos() as u64);
         } else {
-            self.begin_batch_inner();
+            self.begin_batch_inner::<W_PRECHECKED>();
         }
     }
 
-    fn begin_batch_inner(&mut self) {
+    fn begin_batch_inner<const W_PRECHECKED: bool>(&mut self) {
         let _excluded = obs::timing::exclude_if_enabled();
+        if w2::armed() { self.w2_requested_slot = self.cur; }
         self.batch_count += 1;
         self.repeat = None;
         // (Its batch-start copy segment tried again in each batch: a refusal in the window after a
@@ -20030,12 +20080,17 @@ impl Exec {
             (true, false) => 4,
             (true, true) => 8,
         };
-        self.batch_lists = !self.held && super::vk::defer::wanted(class);
+        self.batch_lists = !W_PRECHECKED && !self.held && super::vk::defer::wanted(class);
         if self.batch_lists {
             super::vk::defer::claim([self.slots[self.cur].cmd, self.slots[self.cur].pre]);
         }
+        let w2_begin_confirmed;
         unsafe {
-            ctx().device.begin_command_buffer(self.cmd(), &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok();
+            use ash::vk::Handle as _;
+            let cmd = self.cmd();
+            let observed = w2_route::begin_issue(self.w2_requested_slot, self.cur, false, cmd.as_raw());
+            let result = ctx().device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT));
+            w2_begin_confirmed = observed && w2_route::begin_result(result.is_ok());
             let qp = self.slots[self.cur].queries;
             if qp != vk::QueryPool::null() {
                 ctx().device.cmd_reset_query_pool(self.cmd(), qp, 0, STAMPS * MAX_TIMED);
@@ -20090,6 +20145,7 @@ impl Exec {
             unsafe { ctx().device.cmd_write_timestamp(self.cmd(), vk::PipelineStageFlags::BOTTOM_OF_PIPE, bq, BQ_BATCH) };
         }
         self.recording = true;
+        w2::batch_open(self.batch_count, w2_begin_confirmed);
         if !self.late.is_empty() {
             // (Cannot happen: a batch's close places or drops what it left.)
             late_add(self.c2_kind(), L_LEAK, 1);
@@ -20303,6 +20359,7 @@ impl Exec {
             self.discard();
             return;
         }
+        super::native_pass::rres_w2::batch_close(self.batch_count, "submit_for", why);
         let t_submit = profiling().then(std::time::Instant::now);
         // (Chunk batches of parallel workers close here without a submission.)
         let mut st = StepTimer(t_submit.filter(|_| !self.deferred), why == "parallel run");
@@ -20789,6 +20846,7 @@ impl Exec {
     /// Drops the recorded batch (process shutdown: label waits were released,
     /// so the work may lack its inputs). The slot stays free.
     fn discard(&mut self) {
+        if self.recording { super::native_pass::rres_w2::batch_close(self.batch_count, "discard", "discard"); }
         drop(self.native_batch.take());
         obs::execution::BatchEvidence::note(self.observe_batch.take(), obs::U, obs::code::disposition::DISCARDED, obs::U);
         self.late_clear();
@@ -20869,6 +20927,7 @@ impl Exec {
     /// must keep it for its work: returned only while no batch is being
     /// recorded, else the batch keeps it).
     pub(super) fn home_bind(&mut self, base: u64, size: u64, written: bool, kind: HomeUse) -> Option<(vk::Buffer, u64, u64, Option<std::sync::Arc<super::homes::HomeBuf>>)> {
+        w2_route::call(w2_route::Call::Home);
         if size == 0 {
             return None;
         }
@@ -21437,6 +21496,7 @@ impl Exec {
     /// compared).
     #[inline]
     pub(super) fn place_binding(&mut self, key: usize, base: u64, size: u64, written: bool) -> Option<(vk::Buffer, u64, u64)> {
+        w2_route::call(w2_route::Call::Binding);
         let mode = super::tune::slot_rep();
         if mode == 0 {
             return self.fe2_place(base, size, written);
@@ -21475,6 +21535,7 @@ impl Exec {
         }
         if valid && mode == 2 {
             self.rep_answer(e.kind, base, size, written, stamp.want);
+            w2_route::attempted(w2_route::VERTEX, w2_route::Route::Slot, true);
             return Some(e.result);
         }
         // (Before the placement: the generations its check is made under, as the memo reads them.)
@@ -21511,6 +21572,7 @@ impl Exec {
     /// the same stamp and generations, is placed on the same pages (its answer ends where that
     /// placement's pages ended).
     pub(super) fn place_index(&mut self, base: u64, size: u64) -> Option<(vk::Buffer, u64, u64)> {
+        w2_route::call(w2_route::Call::Index);
         let mode = super::tune::slot_rep();
         if mode == 0 {
             return self.fe2_place(base, size, false);
@@ -21533,6 +21595,7 @@ impl Exec {
         }
         if let (Some(r), 2) = (hit, mode) {
             self.rep_answer(2, base, size, false, stamp.want);
+            w2_route::attempted(w2_route::INDEX, w2_route::Route::LastIndex, true);
             return Some(r);
         }
         let (ep0, map0, gens0) = (stamp.ep, stamp.map_gen, memo_gens(base, size));
@@ -21902,15 +21965,9 @@ impl Exec {
         }
         // (An exact repeat of a range this batch left is not left twice: the filter is exact, a
         // slot holds the pair itself.)
-        let h = ((lo >> 12).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (hi >> 12).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)) >> 58;
-        if self.late_seen[h as usize] == (lo, hi) {
+        if !rres::late_append(&mut self.late, &mut self.late_seen, &mut self.late_map_gen, (lo, hi), || crate::mem::MAP_GEN.load(Ordering::Acquire)) {
             late_add(k, L_REPEAT, 1);
         } else {
-            self.late_seen[h as usize] = (lo, hi);
-            if self.late.is_empty() {
-                self.late_map_gen = crate::mem::MAP_GEN.load(Ordering::Acquire);
-            }
-            self.late.push((lo, hi));
             late_add(k, L_APPENDED, 1);
             if mode == 3 {
                 self.late_chk.push((lo, hi, memo_gens(lo, hi - lo)));
@@ -21966,14 +22023,7 @@ impl Exec {
         let mut chk = std::mem::take(&mut self.late_chk);
         self.late_seen = [(0, 0); 64];
         late.sort_unstable();
-        // (Each interval with the index of its first range in `late`.)
-        let mut ints: Vec<(u64, u64, usize)> = Vec::with_capacity(late.len().min(64));
-        for (i, &(a, b)) in late.iter().enumerate() {
-            match ints.last_mut() {
-                Some(l) if a <= l.1 && b.max(l.1) - l.0 <= 256 * PAGE => l.1 = l.1.max(b),
-                _ => ints.push((a, b, i)),
-            }
-        }
+        let ints = rres::late_intervals(&late);
         late_add(k, L_BATCHES, 1);
         late_add(k, L_INTERVALS, ints.len() as u64);
         // (`tune cold_chunk` 1: the census's one relaxed load; a run's part 0 notes its lowest range.)
@@ -25887,7 +25937,10 @@ impl Exec {
         let (pre, bq) = (self.slots[self.cur].pre, self.slots[self.cur].bq);
         if !self.pre_open {
             unsafe {
-                c.device.begin_command_buffer(pre, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok();
+                use ash::vk::Handle as _;
+                let observed = w2_route::begin_issue(self.w2_requested_slot, self.cur, true, pre.as_raw());
+                let result = c.device.begin_command_buffer(pre, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT));
+                if observed { w2_route::begin_result(result.is_ok()); }
                 if bq != vk::QueryPool::null() && gpu_qresets() {
                     c.device.cmd_reset_query_pool(pre, bq, BQ_PRE, 2);
                 }
@@ -29963,7 +30016,14 @@ impl Exec {
                         if read_only && self.l3.is_some() && matches!(*res_i, Resolved::Buffer(_)) && super::tune::rc3_label() == 3 && self.l3_unchecked(&[(base, size)]) {
                             self.l3_bind_order(base, size)?;
                         }
-                        let mut tiny =if (tiny_ok && dsw!(self, copy_snap, super::tune::copy_snap()) && super::forward::is_copy_hash(p.code_hash)) || imm.is_some() { self.snapshot_as(base, size, snap_max, false) } else if cs && cm == 2 { self.snapshot_as(base, size, const_snap_max(), false) } else { None };
+                        use w2_route::{Route, VERTEX};
+                        let copy_kernel = tiny_ok && dsw!(self, copy_snap, super::tune::copy_snap()) && super::forward::is_copy_hash(p.code_hash);
+                        let mut observed_copy = w2::armed().then(|| w2_route::early(
+                            copy_kernel, listed && imm.is_some(), spike && imm.is_some(), cs && cm == 2,
+                        )).flatten();
+                        let mut tiny = if copy_kernel || imm.is_some() { self.snapshot_as(base, size, snap_max, false) }
+                            else if cs && cm == 2 { self.snapshot_as(base, size, const_snap_max(), false) } else { None };
+                        if let Some(route) = observed_copy { w2_route::attempted(VERTEX, route, tiny.is_some()); }
                         if cs && cm == 2 {
                             CONST_SNAPS[if tiny.is_some() { 2 } else { 3 }].fetch_add(1, Ordering::Relaxed);
                         }
@@ -29988,6 +30048,7 @@ impl Exec {
                                 crate::info!("gpu[{}]: immediate-mode program {:#018x}: {base:#x}+{size:#x} {}", self.name, p.code_hash, if tiny.is_some() { "bound from a snapshot" } else if imm.is_none() { "not a draw's vertex buffer it can size (the mirror)" } else { "not snapshotted (pending writes, a held batch or no space)" });
                             }
                         }
+                        let mut placed_route = Route::Unknown;
                         let from_mirror = if tiny.is_some() {
                             None
                         } else if super::resident::mirror_mode() {
@@ -30006,7 +30067,8 @@ impl Exec {
                                     crate::info!("gpu[{}]: mirror mode: {:?} shader {:#x} writes {base:#x}+{size:#x}: {what}; atomic {}", self.name, p.stage, p.addr, found.tr.plan.resources[i].atomic);
                                 }
                             }
-                            self.mirror_place(base, size, found.tr.plan.resources[i].written)
+                            placed_route = Route::Mirror;
+                            w2_route::attempt(VERTEX, placed_route, self.mirror_place(base, size, found.tr.plan.resources[i].written))
                         } else if super::fe2::on() && super::fe2::in_span(base, size) {
                             // Diagnostics: large written bindings, the first of each shader
                             // (the global lock once per shader and thread, until 40 are
@@ -30053,7 +30115,8 @@ impl Exec {
                             self.fe2_unsized = false;
                             r
                         } else if read_only && super::resident::enabled() {
-                            self.resident_bind(base, size)
+                            placed_route = Route::ResidentBind;
+                            w2_route::attempt(VERTEX, placed_route, self.resident_bind(base, size))
                         } else {
                             None
                         };
@@ -30072,8 +30135,9 @@ impl Exec {
                                     .map(|h| (h.0, h.1, h.2))
                             })
                         };
-                        if tiny_ok && tiny.is_none() && home.is_none() {
-                            tiny = self.snapshot_as(base, size, 4096, false);
+                        if rres::snapshot::tiny_fallback(tiny_ok, tiny.is_some(), home.is_some()) {
+                            tiny = w2_route::attempt(VERTEX, Route::Tiny, self.snapshot_as(base, size, 4096, false));
+                            observed_copy = Some(Route::Tiny);
                         }
                         if imm_state_on() && home.is_some() && tiny.is_none() && read_only && IMM_PROGS.contains(&p.code_hash) && matches!(*res_i, Resolved::Buffer(_)) {
                             let ep = super::precache::epoch() as u32;
@@ -30102,8 +30166,11 @@ impl Exec {
                         let data_load = read_only && matches!(*res_i, Resolved::Global(_, Some(_)));
                         let snap = if tiny.is_some() {
                             tiny
-                        } else if read_only && resident.is_none() && home.is_none() && data_load && dsw!(self, data_snapshots, super::tune::data_snapshots()) {
-                            self.snapshot_exact(base, size)
+                        } else if rres::snapshot::data_fallback(read_only, resident.is_some(), home.is_some(), data_load)
+                            && dsw!(self, data_snapshots, super::tune::data_snapshots())
+                        {
+                            observed_copy = Some(Route::Data);
+                            w2_route::attempt(VERTEX, Route::Data, self.snapshot_exact(base, size))
                         } else {
                             None
                         };
@@ -30113,7 +30180,14 @@ impl Exec {
                         BindClock::mark(&mut clk, 4);
                         // Other read-only buffers: a copy made at the batch's start
                         // (dispatches only with `tune pre_cs`).
-                        let pre = if read_only && snap.is_none() && mirrored.is_none() && home.is_none() && (!allow_shadow || dsw!(self, pre_cs, super::tune::pre_cs())) { self.pre_copy(base, size) } else { None };
+                        let pre = if rres::snapshot::pre_copy_fallback(read_only, snap.is_some(), mirrored.is_some(), home.is_some())
+                            && (!allow_shadow || dsw!(self, pre_cs, super::tune::pre_cs()))
+                        {
+                            observed_copy = Some(Route::PreCopy);
+                            w2_route::attempt(VERTEX, Route::PreCopy, self.pre_copy(base, size))
+                        } else {
+                            None
+                        };
                         if pre.is_some() {
                             placement = Placement::PreCopy;
                         }
@@ -30135,7 +30209,7 @@ impl Exec {
                             self.race_pending.push(RaceCheck { seq: 0, shader: p.addr, base, words, len: size, hash, queue: self.race_name.clone(), flip: super::FRAMES.load(Ordering::Relaxed), why, cpw, cpw_submit: 0 });
                         }
                         let snap = snap.or(pre);
-                        let mut span = if size > 0 && mirrored.is_none() && snap.is_none() && home.is_none() { span(base, size) } else { None };
+                        let mut span = if size > 0 && mirrored.is_none() && snap.is_none() && home.is_none() { w2_route::attempt(VERTEX, Route::Mapped, span(base, size)) } else { None };
                         if span.is_none() && size > 0 && mirrored.is_none() && snap.is_none() && home.is_none() {
                             // A descriptor reaching past the end of its mappings
                             // (generic sizes on ring allocations): the mapped part
@@ -30144,7 +30218,7 @@ impl Exec {
                                 if end > base && end < base + size {
                                     size = end - base;
                                     how = "mapping_end_clipped";
-                                    span = self::span(base, size);
+                                    span = w2_route::attempt(VERTEX, Route::Clipped, self::span(base, size));
                                 }
                             }
                         }
@@ -30297,7 +30371,10 @@ impl Exec {
                                     // executable's read-only pages, which hold some
                                     // shaders' constants): small read-only ranges
                                     // are copied by the CPU instead of read as zeros.
-                                    let snap = if read_only { self.snapshot(base, size, UNIMPORTABLE_SNAP_MAX) } else { None };
+                                    let snap = if read_only {
+                                        observed_copy = Some(Route::Unimportable);
+                                        w2_route::attempt(VERTEX, Route::Unimportable, self.snapshot(base, size, UNIMPORTABLE_SNAP_MAX))
+                                    } else { None };
                                     match snap {
                                         Some((sbuf, soff, sbias)) => {
                                             placement = Placement::Snapshot;
@@ -30372,6 +30449,23 @@ impl Exec {
                             }
                         }
                         let ri = res_info + RES_INFO_DWORDS as usize * i;
+                        if w2::armed() {
+                            let route = match placement {
+                                Placement::Snapshot | Placement::PreCopy => observed_copy.unwrap_or(Route::Unknown),
+                                Placement::None if info.buffer == vk::Buffer::null() => Route::Null,
+                                Placement::None => Route::Dummy,
+                                Placement::Home => Route::Home,
+                                Placement::Mirrored => placed_route,
+                                Placement::Resident | Placement::Shadow | Placement::ShadowReused => Route::ResidentShadow,
+                                Placement::Host if how == "mapping_end_clipped" => Route::Clipped,
+                                Placement::Host => Route::Mapped,
+                                _ => Route::Unknown,
+                            };
+                            w2_route::selected(VERTEX, route);
+                        }
+                        if matches!(placement, Placement::Snapshot | Placement::PreCopy) {
+                            Self::w_old_copy(p, i, b.kind, res_i);
+                        }
                         p.sgpr_data[ri] = bias as u32;
                         p.sgpr_data[ri + 1] = stride;
                         p.sgpr_data[ri + 2] = bound_size.min(u32::MAX as u64) as u32;

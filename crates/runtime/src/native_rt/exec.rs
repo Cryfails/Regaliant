@@ -3118,8 +3118,9 @@ pub(super) struct GuestOp {
     /// `agcdriver::raise_eop` with this context.
     interrupt: Option<u32>,
     /// A flip: handle, display buffer index, argument, the walk's tag, and when the title handed
-    /// its submission over and the walk walked it (`shadow::hand_clock_ns`).
-    flip: Option<(i32, i32, i64, u64, (u64, u64))>,
+    /// its submission over, the pre-walk and the records' thread handed its chunk on and the walk
+    /// walked it (`shadow::hand_clock_ns`).
+    flip: Option<(i32, i32, i64, u64, [u64; 4])>,
     /// A small DMA copy's source and size: guest memory's bytes copied to `addr` (labels one queue
     /// sets for another, DMA_DATA).
     copy: Option<(u64, u64)>,
@@ -3132,9 +3133,9 @@ enum GuestDone {
     Write(u64, Vec<u32>),
     Clock(u64),
     Eop(u32),
-    /// A flip's ticket, and when the title handed its submission over, the walk walked it and the
-    /// executor reached it (`chain_note`).
-    Commit(u64, [u64; 3]),
+    /// A flip's ticket, and when the title handed its submission over, the pre-walk and the
+    /// records' thread handed it on, the walk walked it and the executor reached it (`chain_note`).
+    Commit(u64, [u64; 5]),
     Copy(u64, u64, u64),
     /// GetLodStats: the title's buffer, the reset, and with measured statistics main's readback
     /// slot number and the host address of the executor's copy of them (`Exec::lod_stats_copy`).
@@ -3159,18 +3160,24 @@ enum GuestDone {
 /// the executor's flip point and the guest thread's commit once the GPU passed it (the stages'
 /// lags at the frame's end: the frame's chain but for its first group's own GPU work,
 /// NATIVE-DESIGN.md 8). Reported and emptied at each window mark.
-static CHAIN_US: parking_lot::Mutex<Vec<[u32; 4]>> = parking_lot::Mutex::new(Vec::new());
+/// The walk's part split by the front's stages: [the pre-walk's (the hand-over to its hand-on of
+/// the flip's chunk), the records' thread's (from there to its hand-on), the walk's own (from
+/// there to the walk's flip)], 0 where a stage gave no stamp.
+static CHAIN_US: parking_lot::Mutex<Vec<[u32; 7]>> = parking_lot::Mutex::new(Vec::new());
 
-fn chain_note(t: [u64; 3]) {
-    let [hand, walked, reached] = t;
+fn chain_note(t: [u64; 5]) {
+    let [hand, pre, rec, walked, reached] = t;
     if hand == 0 || walked < hand || reached < walked {
         return;
     }
     let now = super::shadow::hand_clock_ns().max(reached);
     let us = |a: u64, b: u64| ((b - a) / 1000).min(u32::MAX as u64) as u32;
+    // (In order between the hand-over and the walk's flip; a missing stamp counts as no time.)
+    let pre = pre.clamp(hand, walked);
+    let rec = rec.clamp(pre, walked);
     let mut v = CHAIN_US.lock();
     if v.len() < 1 << 16 {
-        v.push([us(hand, now), us(hand, walked), us(walked, reached), us(reached, now)]);
+        v.push([us(hand, now), us(hand, walked), us(walked, reached), us(reached, now), us(hand, pre), us(pre, rec), us(rec, walked)]);
     }
 }
 
@@ -3187,7 +3194,9 @@ fn chain_report(window: &str) {
         (at(0.5), at(0.9), at(0.1), at(1.0))
     };
     let (a, w, x, g) = (part(0), part(1), part(2), part(3));
+    let (pw, rt, ow) = (part(4), part(5), part(6));
     crate::info!("native exec: window \"{window}\": the flips from the title's hand-over to the GPU's pass (the chain but for the first group's own GPU work) over {} flips: median {:.1} ms (90th percentile {:.1}, 10th {:.1}, most {:.1}); its parts' medians (90th): the walk {:.1} ({:.1}), the executor {:.1} ({:.1}), the GPU {:.1} ({:.1})", v.len(), a.0, a.1, a.2, a.3, w.0, w.1, x.0, x.1, g.0, g.1);
+    crate::info!("native exec: window \"{window}\": the chain's walk part by the front's stages, medians (90th): the pre-walk {:.1} ({:.1}), the records' thread {:.1} ({:.1}), the walk itself {:.1} ({:.1})", pw.0, pw.1, rt.0, rt.1, ow.0, ow.1);
 }
 
 /// Alone mode's diagnosis: guest effects sent by the executor and made by the guest thread (the
@@ -7874,7 +7883,8 @@ impl Front {
             self.ops.push(Op::Flip(buffer, tag));
             if alone() {
                 if let Some((h, i, arg)) = args {
-                    let hand = (super::shadow::CUR_HAND_NS.load(Ordering::Acquire), super::shadow::hand_clock_ns());
+                    let st = &super::shadow::FLIP_STAMPS;
+                    let hand = [super::shadow::CUR_HAND_NS.load(Ordering::Acquire), st[0].swap(0, Ordering::Relaxed), st[1].swap(0, Ordering::Relaxed), super::shadow::hand_clock_ns()];
                     self.ops.push(Op::Guest(Box::new(GuestOp { addr: 0, data: Vec::new(), timestamp: false, interrupt: None, flip: Some((h, i, arg, tag, hand)), copy: None, lod: None })));
                 }
             }
@@ -9892,7 +9902,7 @@ impl Run {
                 crate::info!("native exec: alone mode: flip of buffer {index} reserved at the executor's flip {} ({:?})", self.flips, r);
             }
             match r {
-                Ok(t) => acts.push(GuestDone::Commit(t, [hand.0, hand.1, super::shadow::hand_clock_ns()])),
+                Ok(t) => acts.push(GuestDone::Commit(t, [hand[0], hand[1], hand[2], hand[3], super::shadow::hand_clock_ns()])),
                 Err(e) => crate::warn!("native exec: alone mode: flip of buffer {index} (handle {handle:#x}) failed ({e:#x})"),
             }
             crate::gpu::FRAMES.fetch_add(1, Ordering::Relaxed);

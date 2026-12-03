@@ -512,9 +512,15 @@ enum PreCmd {
     DrawRaw { stages: Vec<PreStage>, regs: Box<Regs>, ds: DrawState, cmd: Command },
     Effect { op: u32, payload: pm4::Words },
     Cond(Option<u64>),
-    Flip { args: pm4::Words, at: u64 },
+    /// A flip, with when the pre-walk and the records' thread handed its chunk on
+    /// (`hand_clock_ns`, 0 where none did: the chain's walk part by stage, `exec::chain_note`).
+    Flip { args: pm4::Words, at: u64, stamps: [u64; 2] },
     Lod(pm4::Words),
 }
+
+/// The flip the walk walks now: when the pre-walk and the records' thread handed its chunk on
+/// (`PreCmd::Flip`'s stamps), taken by `exec::Front::flip`.
+pub(crate) static FLIP_STAMPS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// The records' pre-walk's commands for the walk, in chunks as it decodes them: (submission, the
 /// chunk, the submission's last). In the walk's order, so the walk reads them as they come; whole
@@ -537,11 +543,24 @@ fn pre_chunks() -> &'static (parking_lot::Mutex<std::sync::mpsc::Sender<(u64, Ve
 /// records' thread with `rec_thread_on`.
 fn pre_send(ps: &mut PreState, last: bool) {
     // (The next chunk's list sized ahead: taken empty, it grew five times a chunk.)
-    let chunk = std::mem::replace(&mut ps.list, Vec::with_capacity(PRE_CHUNK + 8));
+    let mut chunk = std::mem::replace(&mut ps.list, Vec::with_capacity(PRE_CHUNK + 8));
+    if std::mem::take(&mut ps.flip_listed) {
+        stamp_flips(&mut chunk, 0);
+    }
     if ps.rec_thread {
         let _ = rec_chunks().0.lock().send((ps.seq, chunk, last));
     } else {
         let _ = pre_chunks().0.lock().send((ps.seq, chunk, last));
+    }
+}
+
+/// A chunk's flips stamped as handed on by the pre-walk (0) or the records' thread (1).
+fn stamp_flips(chunk: &mut [PreCmd], k: usize) {
+    let now = hand_clock_ns();
+    for c in chunk.iter_mut() {
+        if let PreCmd::Flip { stamps, .. } = c {
+            stamps[k] = now;
+        }
     }
 }
 
@@ -584,6 +603,7 @@ fn rec_thread() {
     let mut seq = u64::MAX;
     while let Ok((s, mut chunk, last)) = rx.recv() {
         let t = super::exec::Tick::now();
+        let mut flip = false;
         if s != seq {
             seq = s;
             ps.last = Default::default();
@@ -597,6 +617,7 @@ fn rec_thread() {
                     }
                 }
                 PreCmd::Flip { .. } => {
+                    flip = true;
                     ps.flips += 1;
                     if ps.flips % 100 == 0 {
                         if let Some(c) = ps.census.as_mut() {
@@ -606,6 +627,9 @@ fn rec_thread() {
                 }
                 _ => {}
             }
+        }
+        if flip {
+            stamp_flips(&mut chunk, 1);
         }
         REC_THREAD_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
         let _ = pre_chunks().0.lock().send((s, chunk, last));
@@ -1387,7 +1411,9 @@ fn walk_list(st: &mut State, _queue: u32, list: Vec<PreCmd>) {
                     f.cond(a);
                 }
             }
-            PreCmd::Flip { args, at } => {
+            PreCmd::Flip { args, at, stamps } => {
+                FLIP_STAMPS[0].store(stamps[0], std::sync::atomic::Ordering::Relaxed);
+                FLIP_STAMPS[1].store(stamps[1], std::sync::atomic::Ordering::Relaxed);
                 // (As `walk` makes it: handle, display buffer index and argument.)
                 let buffer = args.get(1).and_then(|&i| crate::hle::libs::videoout::display_buffer(i as i32)).map(|(b, _)| b.addr);
                 let tag = super::compare::walked_flip(at);
@@ -1709,6 +1735,8 @@ struct PreState {
     /// The flips this thread met, and the records' census (`rec_census_on`).
     flips: u64,
     census: Option<Box<RecCensus>>,
+    /// A flip listed in `list` (its chunk's hand-over stamped, `PreCmd::Flip`).
+    flip_listed: bool,
 }
 
 /// `DS_NATIVE_REC_CENSUS=1` (diagnosis): how often the records' pre-walk writes a record it wrote
@@ -2033,7 +2061,8 @@ fn pre_walk(ps: &mut PreState, queue: u32, addr: u64, dwords: u32, depth: u32, s
                         }
                     }
                     if ps.list_on {
-                        ps.list.push(PreCmd::Flip { args, at: addr + 4 * p.at as u64 });
+                        ps.list.push(PreCmd::Flip { args, at: addr + 4 * p.at as u64, stamps: [0; 2] });
+                        ps.flip_listed = true;
                     }
                 }
                 Some(Command::Private { op: 10, args }) if ps.list_on && super::exec::alone() => ps.list.push(PreCmd::Lod(args)),

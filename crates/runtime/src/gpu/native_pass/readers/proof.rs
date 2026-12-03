@@ -13,12 +13,16 @@ mod arena;
 mod order;
 mod reload;
 mod shader;
+mod textures;
 pub(crate) use shader::programmed;
 pub(in crate::gpu::native_pass) use order::walk_entry;
 
 pub(in crate::gpu::native_pass) const GROUP: &str = "reader_proof";
 const THREADS: usize = 48;
-const PER_THREAD: usize = 8192;
+const PAGE_ROWS: usize = 512;
+const RECEIPTS: usize = 1 << 19;
+const PER_THREAD: usize = 1 << 17;
+const SHARD_PAGES: usize = PER_THREAD / PAGE_ROWS;
 const WORDS: usize = 13;
 const METRIC_WORDS: usize = 9;
 const MAX_PROBES: usize = 48;
@@ -33,13 +37,16 @@ struct Shard {
     end: AtomicU64,
     metric_epoch: AtomicU64,
     metrics: [[AtomicU64; METRIC_WORDS]; MAX_PROBES],
-    rows: Box<[MeasurementSlot<WORDS>]>,
+    pages: [AtomicU64; SHARD_PAGES],
 }
 
 struct Storage {
     shards: Box<[Shard]>,
     cuts: Box<[MeasurementSlot<{ MAX_PROBES * METRIC_WORDS }>]>,
+    rows: Box<[MeasurementSlot<WORDS>]>,
+    next_page: AtomicU64,
     drops: AtomicU64,
+    no_thread: AtomicU64,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -83,12 +90,17 @@ pub(in crate::gpu::native_pass) fn arm(epoch: u64) {
             owner: AtomicU64::new(0), end: AtomicU64::new(0),
             metric_epoch: AtomicU64::new(0),
             metrics: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
-            rows: (0..PER_THREAD).map(|_| MeasurementSlot::new()).collect(),
+            pages: std::array::from_fn(|_| AtomicU64::new(0)),
         }).collect(),
         cuts: (0..CUTS).map(|_| MeasurementSlot::new()).collect(),
+        rows: (0..RECEIPTS).map(|_| MeasurementSlot::new()).collect(),
+        next_page: AtomicU64::new(0),
         drops: AtomicU64::new(0),
+        no_thread: AtomicU64::new(0),
     });
     storage.drops.store(epoch << 32, Relaxed);
+    storage.no_thread.store(0, Relaxed);
+    textures::arm();
     for shard in &storage.shards {
         for cell in shard.metrics.iter().flatten() {
             cell.store(epoch << 32, Relaxed);
@@ -144,15 +156,38 @@ fn cursor(storage: &Storage, epoch: u64) -> Cursor {
     })
 }
 
-fn publish(shard: &Shard, epoch: u64, row: Row) -> bool {
+impl Storage {
+    fn slot(&self, shard: &Shard, ordinal: usize, allocate: bool) -> Option<usize> {
+        let page = shard.pages.get(ordinal / PAGE_ROWS)?;
+        let tag = page.load(Relaxed);
+        let index = if tag != 0 {
+            (tag - 1) as usize
+        } else if allocate && self.next_page.load(Relaxed) < (RECEIPTS / PAGE_ROWS) as u64 {
+            // Only the owning thread uses this page descriptor to allocate.
+            let index = self.next_page.fetch_add(1, Relaxed) as usize;
+            if index >= RECEIPTS / PAGE_ROWS { return None; }
+            page.store(index as u64 + 1, Relaxed);
+            index
+        } else { return None; };
+        Some(index * PAGE_ROWS + ordinal % PAGE_ROWS)
+    }
+
+    fn observed(&self, ticket: u64, epoch: u64) -> Option<Row> {
+        if ticket >> 32 != epoch { return None; }
+        let index = (ticket as u32).checked_sub(1)? as usize;
+        self.rows.get(index)?.read(epoch).map(Row::decode)
+    }
+}
+
+fn publish(storage: &Storage, shard: &Shard, epoch: u64, row: Row) -> Option<u64> {
     CURSOR.with(|cell| {
         let mut cursor = cell.get();
-        let Some(slot) = shard.rows.get(cursor.next) else { return false };
-        slot.write(epoch, row.encode());
+        let index = storage.slot(shard, cursor.next, true)?;
+        storage.rows[index].write(epoch, row.encode());
         cursor.next += 1;
         shard.end.store((epoch << 32) | cursor.next as u64, Release);
         cell.set(cursor);
-        true
+        Some((epoch << 32) | (index as u64 + 1))
     })
 }
 
@@ -198,6 +233,10 @@ const PROBES: &[Probe] = &[
     order::WALK_ENTRY, order::WALK_EXIT, order::WALK_DRAW,
     arena::FLIP, arena::RESET_ENTRY, arena::RESET_DONE, arena::ALLOC_ENTRY, arena::ALLOC_DONE,
     arena::EOP, arena::WAIT_START, arena::WAIT_DONE,
+    textures::MATERIAL, textures::SNAPSHOT_ACB, textures::SNAPSHOT_DCB,
+    textures::STREAM_A, textures::STREAM_B, textures::CREATION_0, textures::CREATION_1,
+    textures::CREATION_2, textures::CREATION_3, textures::CREATION_4, textures::CREATION_5,
+    textures::CREATION_6, textures::CREATION_7,
 ];
 
 pub(super) fn site_groups() -> impl Iterator<Item = Sites> {
@@ -213,11 +252,31 @@ struct Read {
     mapping: u64,
     checked: Cell<u64>,
     staging: Cell<u64>,
+    writer: Writer,
+}
+
+struct Writer {
+    storage: &'static Storage,
+    shard: &'static Shard,
+    site: u64,
+    epoch: u64,
+    thread: u64,
+    start: u64,
+    dropped: Cell<u64>,
+}
+
+impl Writer {
+    fn emit(&self, kind: u64, words: [u64; 8]) -> Option<u64> {
+        let row = Row { site: self.site, start: self.start, end: now(), thread: self.thread, kind, words };
+        let ticket = publish(self.storage, self.shard, self.epoch, row);
+        if ticket.is_none() { self.dropped.set(self.dropped.get() + 1); }
+        ticket
+    }
 }
 
 impl Read {
-    fn new() -> Self {
-        Self { mapping: crate::mem::MAP_GEN.load(Acquire), checked: Cell::new(0), staging: Cell::new(0) }
+    fn new(writer: Writer) -> Self {
+        Self { mapping: crate::mem::MAP_GEN.load(Acquire), checked: Cell::new(0), staging: Cell::new(0), writer }
     }
 
     fn copy(&self, address: u64, bytes: &mut [u8], staging: bool) -> Option<()> {
@@ -275,27 +334,25 @@ fn measure(index: usize, epoch: u64, tap: impl FnOnce(&Read) -> Result<Option<(u
     let Some(storage) = STORAGE.get() else { return };
     let cursor = cursor(storage, epoch);
     let Some(shard) = cursor.shard.map(|index| &storage.shards[index]) else {
+        storage.no_thread.fetch_add(1, Relaxed);
         storage.drops.fetch_max((epoch << 32) | 1, Relaxed);
         return;
     };
     shard.metric_epoch.store(epoch, Relaxed);
     let metric = &shard.metrics[index];
     let started = add(&metric[0], epoch, 1);
-    let read = Read::new();
+    let read = Read::new(Writer { storage, shard, site: PROBES[index].code.rva, epoch, thread: cursor.thread, start, dropped: Cell::new(0) });
     let result = tap(&read);
-    let end = now();
-    let mut drop_count = 0;
     let outcome = match result {
         Ok(Some((STAMP_ONLY, _))) => 2,
         Ok(Some((kind, words))) => {
-            if !publish(shard, epoch, Row { site: PROBES[index].code.rva, start, end, thread: cursor.thread, kind, words }) {
-                drop_count = 1;
-            }
+            read.writer.emit(kind, words);
             2
         }
         Ok(None) => 3,
         Err(()) => 4,
     };
+    let drop_count = read.writer.dropped.get();
     let mut intact = started;
     for (field, value) in [(outcome, 1), (5, now().saturating_sub(start)), (6, read.checked.get()),
         (7, read.staging.get()), (8, drop_count), (1, 1)]
@@ -387,18 +444,25 @@ pub(in crate::gpu::native_pass) fn render(
     let mut complete = cuts.is_some();
     let hz = frequency_hz();
     let mut rows = Vec::new();
+    let mut dropped_receipts = storage.no_thread.load(Relaxed);
     for shard in &storage.shards {
         let end = shard.end.load(Acquire);
         if end >> 32 != epoch { continue; }
-        for slot in &shard.rows[..end as u32 as usize] {
-            if let Some(fields) = slot.read(epoch) { rows.push(Row::decode(fields)); }
+        for ordinal in 0..end as u32 as usize {
+            if let Some(fields) = storage.slot(shard, ordinal, false).and_then(|index| storage.rows[index].read(epoch)) {
+                rows.push(Row::decode(fields));
+            }
             else { complete = false; }
         }
+    }
+    for shard in &storage.shards {
+        dropped_receipts += shard.metrics.iter().map(|metric| metric[8].load(Relaxed))
+            .filter(|word| word >> 32 == epoch).map(|word| u64::from(word as u32)).sum::<u64>();
     }
     rows.sort_unstable_by_key(|row| (row.start, row.end));
     let drop_seen = storage.drops.load(Relaxed) == ((epoch << 32) | 1);
     complete &= !drop_seen;
-    let _ = writeln!(out, "NPASS PROOF_CAPTURE label={label} receipts={} loss={} threads={THREADS} receipts_per_thread={PER_THREAD}", rows.len(), u8::from(drop_seen));
+    let _ = writeln!(out, "NPASS PROOF_CAPTURE label={label} receipts={} dropped_receipts={dropped_receipts} loss={} threads={THREADS} capacity={RECEIPTS} receipts_per_thread={PER_THREAD}", rows.len(), u8::from(drop_seen));
     let registry = super::sites::registry();
     for (index, probe) in PROBES.iter().enumerate() {
         let rva = probe.code.rva;
@@ -435,4 +499,5 @@ fn summarize(report: &mut Report<'_>, rows: &[Row]) {
     shader::summarize(report, rows);
     order::summarize(report, rows, None);
     arena::summarize(report, rows, None);
+    textures::summarize(report, rows);
 }

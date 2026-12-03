@@ -9,7 +9,7 @@ const BEGIN_AT: u64 = 0xa14730;
 const END_AT: u64 = 0xa151a0;
 pub(super) const WALK_AT: u64 = 0xad8bc0;
 const WALK_END: u64 = 0xad8fb7;
-const DRAW_AT: u64 = 0xad8f08;
+pub(super) const DRAW_AT: u64 = 0xad8f08;
 
 pub(super) const FORK: Probe = probe(FORK_AT, 6, 0x82d75a35aabe38aa, &[
     fingerprint(FORK_AT, 0x2b, 0x24b1c565d5ee1694),

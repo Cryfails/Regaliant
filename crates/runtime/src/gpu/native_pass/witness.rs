@@ -702,8 +702,8 @@ thread_local! {
 
 pub(in crate::gpu) struct Scope(Option<Packet>);
 
-pub(in crate::gpu) fn begin_packet(opcode: u32, at: u64, words: u64) -> Option<Scope> {
-    if !recording_packets() {
+pub(in crate::gpu) fn begin_packet(gate: u32, opcode: u32, at: u64, words: u64) -> Option<Scope> {
+    if !span::witnesses_enabled(gate) || !executions_active() {
         return None;
     }
     if opcode != crate::hle::libs::agc_cmd::op::DRAW_INDEX_INDIRECT || words != 5 {

@@ -56,8 +56,13 @@ pub(crate) fn lifetimes_active() -> bool {
 
 #[inline(always)]
 pub(crate) fn witnesses_active() -> bool {
+    witnesses_enabled(GATE.load(Relaxed))
+}
+
+#[inline(always)]
+pub(super) fn witnesses_enabled(gate: u32) -> bool {
     let required = ADMISSION | WITNESSES;
-    GATE.load(Relaxed) & (required | OLDCORE_WALKS) == required
+    gate & (required | OLDCORE_WALKS) == required
 }
 
 pub(in crate::gpu) fn set_sample_rate(rate: u64) {

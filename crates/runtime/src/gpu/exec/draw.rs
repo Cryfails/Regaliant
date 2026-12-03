@@ -6,9 +6,11 @@
 //! dynamic-rendering instances that last while the attachments stay the same.
 
 use super::*;
+use ash::vk::Handle as _;
 pub(crate) use crate::gpu::gfx_key::GfxState;
 use crate::gpu::gfx_key::{GfxKey, GfxStageKey, MAX_RT, rect_gs_mask, target_write_mask};
 use crate::gpu::images::{self, Surface, Target};
+use crate::gpu::native_pass::{packet as rres_packet, rres_w as w};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::AtomicU32;
 
@@ -1094,6 +1096,19 @@ pub(crate) fn pass_key(cp: &Cp) -> (u64, u64) {
 }
 
 /// Depth/stencil surface from DB_* (None: none bound).
+fn w_depth_handle(target: &Target) -> w::Handle {
+    w::Handle([target.view.as_raw(), target.image.as_raw(), 0])
+}
+
+fn w_depth_try(surface: &Surface) -> Result<w::Handle, w::Reason> {
+    match images::depth_growth_try(surface) {
+        Some(true) => return Err(w::Reason::Grow),
+        None => return Err(w::Reason::GrowCold),
+        Some(false) => {}
+    }
+    images::target_try(surface).as_ref().map(w_depth_handle).ok_or(w::Reason::Attachment)
+}
+
 pub(crate) fn depth_surface(cp: &Cp) -> Option<Surface> {
     let zinfo = ctx_reg(cp, 0x28040);
     let sinfo = ctx_reg(cp, 0x28044);
@@ -2497,6 +2512,7 @@ impl Exec {
         let bytes = count as u64 * index.1 as u64;
         let laps = (!self.compute_cp && super::super::tune::cp_classes()).then(std::time::Instant::now);
         obs::timing::unattributed();
+        let witness = rres_packet::w_epoch() != 0 && w::active();
         let ih = self.home_bind(index.0, bytes, false, HomeUse::Index);
         obs::timing::mark_if_enabled(super::super::core2::rcsc::C_IND);
         super::super::cp::idraw_part(3, laps);
@@ -2513,6 +2529,11 @@ impl Exec {
                 r.index_off = ih.1;
             }
             c.device.cmd_draw_indexed(cmd, count, instances, 0, base_vertex, first_instance);
+        }
+        if witness {
+            self.w_sync_batch();
+            w::index_bound(index.0, bytes, ih.0.as_raw(), ih.1);
+            w::recorded(self.batch_count, true);
         }
         self.record_inherited_draw(Some(index), crate::gpu::native_pass::witness::lower_draw::Path::RepeatCpu);
         if obs::history(obs::group::LOWER) {
@@ -2946,10 +2967,9 @@ impl Exec {
     #[inline]
     fn draw_inner(&mut self, cp: &Cp, a: &DrawArgs) -> Result<bool, String> {
         let m = super::super::tune::draw_snap();
-        if m == 0 {
-            return self.draw_inner_body(cp, a);
-        }
-        self.draw_inner_snap(cp, a, m)
+        let result = if m == 0 { self.draw_inner_body(cp, a) } else { self.draw_inner_snap(cp, a, m) };
+        if self.stopped && rres_packet::w_epoch() != 0 { w::stopped(); }
+        result
     }
 
     pub(super) fn draw_inner_body(&mut self, cp: &Cp, a: &DrawArgs) -> Result<bool, String> {
@@ -3488,6 +3508,7 @@ impl Exec {
         // read in order on the GPU; others are waited for if GPU work writes
         // them.
         let index_bytes = |size: u32| a.count as u64 * size as u64;
+        let witness = rres_packet::w_epoch() != 0 && w::active();
         // (Core2, `tune core2_ind`: the card reads the record; it and the whole index buffer are
         // placed through the mirror, never given a home.)
         let card_placed = match (&a.card, a.index) {
@@ -3521,6 +3542,10 @@ impl Exec {
         let (fixed, t_pipe) = match delta {
             Some(f) => {
                 configured_depth_format = f.depth.as_ref().map(|target| target.format.as_raw());
+                if witness && f.depth.is_some() {
+                    self.w_sync_batch();
+                    w::depth_try(|| depth_surface(cp).as_ref().ok_or(w::Reason::Attachment).and_then(w_depth_try));
+                }
                 // (The targets' use stamps, as their lookups make.)
                 let frame = crate::gpu::frame_now();
                 for t in f.colors.iter().flatten().chain(f.depth.iter()) {
@@ -3654,7 +3679,12 @@ impl Exec {
                     // A view of a later slice than the depth image has: grow it
                     // (after the work that used it) instead of a separate image.
                     let s = dsurf.as_ref().unwrap();
-                    if let Some(old) = images::depth_to_grow(s.base, s.width, s.height, s.format, s.layers) {
+                    if witness {
+                        self.w_sync_batch();
+                        w::depth_try(|| w_depth_try(s));
+                    }
+                    let grow = images::depth_to_grow(s.base, s.width, s.height, s.format, s.layers);
+                    if let Some(old) = grow {
                         self.end_rendering();
                         self.flush_for("depth growth");
                         if self.stopped {
@@ -3663,7 +3693,10 @@ impl Exec {
                         images::with(|im| im.grow_depth(old, s.layers))?;
                     }
                 }
-                let depth = if z_test || s_test || clear_z || clear_s { Some(images::target(dsurf.as_ref().unwrap()).map_err(|e| self.images_err(e))?) } else { None };
+                let depth = if z_test || s_test || clear_z || clear_s {
+                    let target = images::target(dsurf.as_ref().unwrap());
+                    Some(target.map_err(|e| self.images_err(e))?)
+                } else { None };
                 if draw_traces() {
                     trace_depth_attachment(vs.addr, ps.as_ref().map_or(0, |p| p.addr), &depth, z_write);
                 }
@@ -3957,6 +3990,7 @@ impl Exec {
         };
         let mut observed = obs::signature::Selection::UNKNOWN;
         let Fixed { colors, depth, area, scissor: (x0, y0, x1, y1), z_test, z_write, s_test, s_write, clear_z, clear_s, dctl, sctl, refm, refm_bf, pipe: Pipe { pipeline, layout, set_layout, push }, .. } = fixed;
+        if witness { w::compare_depth(depth.as_ref().map(w_depth_handle)); }
         // Resources.
         match &ps {
             Some(p) => self.reserve(&[&vs, p], push),
@@ -4599,6 +4633,9 @@ impl Exec {
                 None
             };
             if let Some(index) = run_index {
+                if witness && let (Some((addr, _)), Some((buffer, offset, size))) = (a.index, index) {
+                    w::index_bound(addr, index_bytes(size), buffer.as_raw(), offset);
+                }
                 let appendable = !(clear_z || clear_s);
                 // A GPU-resolved pair's run: its later draws are appended from
                 // this draw's bound SGPR data.
@@ -4606,15 +4643,17 @@ impl Exec {
                 let ps_ring = if sgpr_rings[1] == vk::Buffer::null() { sgpr_rings[0] } else { sgpr_rings[1] };
                 self.draw_run_open(cmd, layout, a, base_vertex, index, [sgpr_rings[0], ps_ring], sgpr_at, appendable, gpu_run)?;
             } else if let (Some(c), Some(p)) = (&a.card, &card_placed) {
+                if witness { w::gap(w::INDEX, w::Gap::Address); }
                 self.card_emit(cmd, c, p, a.index.map(|i| i.1));
             } else {
             match a.index {
-                Some((_, size)) if snap.is_some() => {
+                Some((addr, size)) if snap.is_some() => {
                     let (sbuf, soff, sbias) = snap.unwrap();
                     super::hot_add(super::Hot::IndexSnaps, 1);
                     super::hot_add(super::Hot::IndexSnapBytes, a.count as u64 * size as u64);
                     let ty = if size == 4 { vk::IndexType::UINT32 } else { vk::IndexType::UINT16 };
                     c.device.cmd_bind_index_buffer(cmd, sbuf, soff + sbias, ty);
+                    if witness { w::index_bound(addr, index_bytes(size), sbuf.as_raw(), soff + sbias); }
                     c.device.cmd_draw_indexed(cmd, a.count, a.instances, 0, base_vertex, a.first_instance);
                 }
                 Some((addr, size)) => {
@@ -4628,10 +4667,15 @@ impl Exec {
                         self.cpw_after(&[(addr, bytes)], s, 1, true);
                     }
                     c.device.cmd_bind_index_buffer(cmd, buffer, addr - start, ty);
+                    if witness { w::index_bound(addr, bytes, buffer.as_raw(), addr - start); }
                     c.device.cmd_draw_indexed(cmd, a.count, a.instances, 0, base_vertex, a.first_instance);
                 }
                 None => c.device.cmd_draw(cmd, a.count, a.instances, base_vertex as u32, a.first_instance),
             }
+            }
+            if witness {
+                self.w_sync_batch();
+                w::recorded(self.batch_count, false);
             }
             if lower_epoch != 0 && !was_delta {
                 self.dyncache.lower_pipeline = pipeline_receipt.map(|evidence| BoundPipeline {

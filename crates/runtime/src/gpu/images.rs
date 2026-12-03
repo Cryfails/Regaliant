@@ -835,6 +835,8 @@ fn sampler_key_extra() -> u32 {
     aniso | ((bias16 as u32 & 0xff) << 8)
 }
 
+pub(super) fn sampler_extra_try() -> u32 { sampler_key_extra() }
+
 /// The title's own biases on its surface textures' samplers, counted over the first 512 made and
 /// logged once (diagnosis: whether its samplers already sharpen for its own TAA's upscale).
 fn note_title_bias(bias: f32) {
@@ -866,7 +868,11 @@ pub fn sampler_hit(s: [u32; 4], compare: bool) -> Option<vk::Sampler> {
 /// Resolve an existing sampler without growing either memo or waiting on the cache.
 /// An error means the shared cache is busy.
 pub(super) fn sampler_try(s: [u32; 4], compare: bool) -> Result<Option<vk::Sampler>, ()> {
-    let key = (s, compare, sampler_key_extra());
+    sampler_try_with_extra(s, compare, sampler_key_extra())
+}
+
+pub(super) fn sampler_try_with_extra(s: [u32; 4], compare: bool, extra: u32) -> Result<Option<vk::Sampler>, ()> {
+    let key = (s, compare, extra);
     if let Some(sampler) = tls_if_ready(|m| m.samplers.get(&key).copied()) {
         return Ok(Some(sampler));
     }
@@ -1138,14 +1144,18 @@ pub fn depth_to_grow(base: u64, width: u32, height: u32, format: vk::Format, lay
 
 /// True only when the current growth memo says this surface needs no growth.
 pub(super) fn depth_is_ready_try(surface: &Surface) -> bool {
+    depth_growth_try(surface) == Some(false)
+}
+
+pub(super) fn depth_growth_try(surface: &Surface) -> Option<bool> {
     let key = (surface.base, surface.width, surface.height, surface.format.as_raw(), surface.layers);
     tls_if_ready(|m| {
         let generation = LOOKUP_GEN.load(std::sync::atomic::Ordering::Acquire);
         if m.lookup_gen != generation {
             return None;
         }
-        m.grows.get(&key).map(Option::is_none)
-    }).unwrap_or(false)
+        m.grows.get(&key).map(Option::is_some)
+    })
 }
 
 #[cfg(test)]

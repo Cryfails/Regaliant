@@ -2234,13 +2234,14 @@ pub(in crate::gpu) fn w_epoch() -> u64 {
     if flags & RRES_W != 0 { flags & WINDOW_BITS } else { 0 }
 }
 
-pub(in crate::gpu) fn begin_operands(at: u64, worker: bool) -> bool {
+pub(in crate::gpu) fn begin_operands(at: u64, worker: bool, exec: Option<&mut crate::gpu::exec::Exec>) -> bool {
     let settings = ACTIVE.load(Relaxed);
     if settings & WINDOW_BITS == 0 || !LOWER.with(|lower| lower.get().is_some()) {
         return false;
     }
     if settings & RRES_W != 0 {
         with_draw(at, DrawLookup::Rres { worker }, |_, _, _, _, _| ());
+        super::rres_w::prepare(exec);
     }
     true
 }

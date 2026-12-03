@@ -10284,7 +10284,7 @@ impl Cp {
                 use super::native_pass::witness as np;
                 let native_operands = opcode == op::DRAW_INDEX_INDIRECT && np::wants_operands();
                 let packet_operands = opcode == op::DRAW_INDEX_INDIRECT
-                    && super::native_pass::packet::begin_operands(at, !self.main_gfx);
+                    && super::native_pass::packet::begin_operands(at, !self.main_gfx, self.exec.as_deref_mut());
                 if packet_operands {
                     super::native_pass::packet::operands(np::IndirectOperands {
                         base: self.draw_indirect_base, offset: p(0), index_base: self.index_base,

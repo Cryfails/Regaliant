@@ -14,6 +14,7 @@ use super::{
 use crate::gpu::{fe2, precache, resident, shaders, tune, verify};
 use crate::gpu::resident::{MIRROR_BASE, PAGE};
 use crate::mem;
+use crate::gpu::native_pass::rres_w as w;
 
 pub(in crate::gpu) mod snapshot;
 #[cfg(test)]
@@ -146,6 +147,29 @@ pub(in crate::gpu) struct Placement {
 }
 
 impl Exec {
+    pub(in crate::gpu) fn w_config(&self, config: PlaceConfig) -> Result<(), Refusal> { config.check(self.rec2) }
+
+    pub(super) fn w_sync_batch(&self) { w::batch(self.batch_count, self.recording); }
+
+    pub(in crate::gpu) fn w_batch(&self) -> u64 { self.batch_count }
+
+    pub(in crate::gpu) fn w_batch_open(&self) -> bool { self.placement_batch_open() }
+
+    pub(in crate::gpu) fn w_begin(&mut self) -> Result<bool, crate::gpu::native_pass::rres_w::Reason> {
+        use crate::gpu::native_pass::rres_w::Reason;
+        if self.recording { return Ok(false); }
+        // Old begin may grow the slot vector, wait for release, apply parked
+        // work, or take defer::FREE's blocking lock. Only move a ready begin.
+        let deferred_lists = crate::gpu::vk::defer::wanted(if self.deferred { 4 } else { 1 });
+        if self.stopped || self.held || self.past || self.rec2 || self.compute_cp || self.parked != 0
+            || deferred_lists || self.slots.get(self.cur).is_none_or(|slot| slot.seq != 0)
+        {
+            return Err(Reason::BeginBusy);
+        }
+        self.begin();
+        if self.placement_batch_open() { Ok(true) } else { Err(Reason::Batch) }
+    }
+
     fn placement_batch_open(&self) -> bool {
         self.recording && !self.stopped && self.open_gen.load(Relaxed) != u64::MAX
     }

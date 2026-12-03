@@ -365,6 +365,62 @@ pub(super) fn member(walk: Walk, i: usize, at: u64) {
     });
 }
 
+pub(super) fn prepare(exec: Option<&mut Exec>) {
+    LOCAL.with_borrow_mut(|l| {
+        if l.at == 0 { return; }
+        let (Some(p), Some(s)) = (&mut l.part, &mut l.scratch) else { return; };
+        if p.members > 1 { return; }
+        let Some(exec) = exec else { p.refuse(Reason::Batch); return; };
+        p.config_valid = exec.w_config(p.config).is_ok();
+        let nonempty = !s.ranges.is_empty();
+        let start = tick();
+        if nonempty && p.worker && p.config_valid && !exec.w_batch_open() {
+            match exec.w_begin() {
+                Ok(began) => p.began = began,
+                Err(reason) => p.refuse(reason),
+            }
+        }
+        if p.began { p.begin_ticks = tick().wrapping_sub(start); }
+        let start = tick();
+        p.batch = exec.w_batch_open().then(|| exec.w_batch());
+        match exec.begin_place_try(p.config).map_err(Reason::place) {
+            Ok(walk) => p.placement = Some(walk),
+            Err(reason) => p.refuse(reason),
+        }
+        let probe = |p: &mut Part, range: IndexRange, union: bool| -> Answer {
+            if union && range.pages() > 16 { return Err(Reason::UnionSize); }
+            let Some(walk) = &p.placement else { return Err(p.reason.unwrap_or(Reason::Batch)); };
+            p.lookups += 1;
+            use ash::vk::Handle as _;
+            exec.place_try(walk, PlacementKind::Index, range.base, range.bytes)
+                .map(|a| Handle([a.binding.0.as_raw(), a.binding.1, a.binding.2])).map_err(Reason::place)
+        };
+        for (_, union) in &mut s.unions {
+            maximum(UNION_PAGES, union.range.pages());
+            union.answer = Some(probe(p, union.range, true));
+            if let Some(Err(reason)) = union.answer {
+                p.union_refused = true;
+                p.refuse(reason);
+            }
+        }
+        for range in &mut s.ranges {
+            range.answer = Some(probe(p, range.range, false));
+            if let Some(Err(reason)) = range.answer {
+                p.member_refused = true;
+                p.refuse(reason);
+            }
+        }
+        for member in &s.index_members {
+            if let Err(reason) = member.range {
+                p.refuse(reason);
+                p.member_refused = true;
+                p.union_refused = true;
+            }
+        }
+        p.try_ticks += tick().wrapping_sub(start);
+    });
+}
+
 pub(in crate::gpu) fn active() -> bool { LOCAL.with_borrow(|l| l.at != 0) }
 
 pub(in crate::gpu) fn refuse(reason: Reason) {

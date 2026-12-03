@@ -2447,6 +2447,12 @@ impl Exec {
         true
     }
 
+    /// witness_b, inherited members (repeat, append): the viewport and scissor words the old core
+    /// holds for the draw, for the packet's compare. No register read.
+    pub(crate) fn note_inherited_viewport(&self) {
+        crate::gpu::native_pass::packet::viewport(self.dyncache.viewport, self.dyncache.scissor);
+    }
+
     fn record_inherited_draw(
         &mut self, index: Option<(u64, u32)>, path: crate::gpu::native_pass::witness::lower_draw::Path,
     ) {
@@ -3228,19 +3234,30 @@ impl Exec {
         let fwd_g0 = super::super::forward::generation();
         use crate::gpu::native_pass::packet;
         let packet_bindings = packet::lower_active();
+        // (L2W witness_b, B0: a stage whose sync found nothing in flight is as good as one that
+        // waited for the guest word compare; one with words copied on the GPU proves nothing.)
+        let packet_b = packet_bindings && packet::witness_b();
         let packet_vs = packet_bindings.then(|| packet::stage_read_hash(&vs));
-        let mut waited = self.sync_for_stage(&vs.reads, SYNC_DRAW_READS);
-        let packet_vs = packet_vs.filter(|_| waited);
-        let mut packet_ps = None;
+        let vs_state = self.sync_for_stage_state(&vs.reads, SYNC_DRAW_READS);
+        let mut waited = vs_state == packet::SyncState::Waited;
+        let mut ps_state = None;
+        let mut packet_ps_hash = None;
         if let Some(p) = ps.as_ref() {
             // (Nor a pixel stage measuring LOD statistics: its fallback, `lod_fallback`, prepares
             // it again from memory with another SGPR layout.)
             self.sw_set(Some(p), 1, true, sw_refuse.or(lod_measure.then_some(super::SWR_USE)));
-            let read_set = packet_bindings.then(|| packet::stage_read_hash(p));
-            let ps_waited = self.sync_for_stage(&p.reads, SYNC_DRAW_READS);
-            packet_ps = read_set.filter(|_| ps_waited);
-            waited |= ps_waited;
+            packet_ps_hash = packet_bindings.then(|| packet::stage_read_hash(p));
+            let state = self.sync_for_stage_state(&p.reads, SYNC_DRAW_READS);
+            ps_state = Some(state);
+            waited |= state == packet::SyncState::Waited;
         }
+        let mut packet_states = [Some(vs_state), ps_state];
+        if packet_b && !waited && !self.sw_hits.is_empty() {
+            packet_states = packet_states.map(|state| state.map(|_| packet::SyncState::Unproven));
+        }
+        let proven = |state: Option<packet::SyncState>| state.is_some_and(|state| state.proves_guest(packet_b));
+        let packet_vs = packet_vs.filter(|_| proven(packet_states[0]));
+        let packet_ps = packet_ps_hash.filter(|_| proven(packet_states[1]));
         self.sw_set(None, 0, false, None);
         if waited && !self.sw_hits.is_empty() {
             // (Both stages prepared again from memory: their copies' writers waited for on the
@@ -3346,8 +3363,8 @@ impl Exec {
                 }
             }
         }
-        if packet_bindings && cp.name == "gpu-gfx" {
-            packet::consume_bindings(&vs, ps.as_ref(), packet_vs, packet_ps, fwd_g0);
+        if packet_bindings && (cp.name == "gpu-gfx" || packet_b) {
+            packet::consume_bindings(&vs, ps.as_ref(), packet_vs, packet_ps, fwd_g0, packet_states, cp.name != "gpu-gfx");
         }
         drop(batched_guard);
         drop(masks_guard);
@@ -3520,7 +3537,13 @@ impl Exec {
         let configured_depth_format;
         let (fixed, t_pipe) = match delta {
             Some(f) => {
-                configured_depth_format = f.depth.as_ref().map(|target| target.format.as_raw());
+                // (witness_b: "configured" is the registers' format, as on the full path; the
+                // delta's own target is the bound one, which the gating may have dropped.)
+                configured_depth_format = if crate::gpu::native_pass::packet::witness_b_active() {
+                    depth_surface(cp).map(|surface| surface.format.as_raw())
+                } else {
+                    f.depth.as_ref().map(|target| target.format.as_raw())
+                };
                 // (The targets' use stamps, as their lookups make.)
                 let frame = crate::gpu::frame_now();
                 for t in f.colors.iter().flatten().chain(f.depth.iter()) {
@@ -4641,6 +4664,8 @@ impl Exec {
             if crate::gpu::native_pass::packet::lower_active() {
                 let roots = |p: &Prepared| p.user.words().get(..2).and_then(|words| words.try_into().ok());
                 let exports = reg(0x28714);
+                let vpw = [vp.x.to_bits(), vp.y.to_bits(), vp.width.to_bits(), vp.height.to_bits(), vp.min_depth.to_bits(), vp.max_depth.to_bits()];
+                let witness_b = crate::gpu::native_pass::packet::witness_b();
                 crate::gpu::native_pass::packet::decoded_draw(crate::gpu::native_pass::packet::DecodedDraw {
                     raster: reg(0x28814), biases: [reg(0x28B80), reg(0x28B84), reg(0x28B88), reg(0x28B8C)],
                     depth: dctl, configured_depth_format, stencil: sctl, stencil_reference: [refm as u8, refm_bf as u8],
@@ -4650,7 +4675,9 @@ impl Exec {
                     pixel_exports: ps.as_ref().map(|_| std::array::from_fn(|i| ((exports >> (i * 4)) & 15) as u8)),
                     pixel_early: ps.as_ref().map(|p| p.tr.spec.early_tests),
                     root: [roots(&vs), ps.as_ref().and_then(roots)],
-                    viewport: [vp.width.abs() as u32, vp.height.abs() as u32], scissor: self.dyncache.scissor,
+                    // (The recording executor's viewport, which a delta draw leaves as the full draw set it.)
+                    viewport: self.dyncache.viewport.unwrap_or(vpw), scissor: self.dyncache.scissor,
+                    bias_clamp: witness_b.then(|| reg(0x28B7C)),
                 });
             }
             np::Batch::record(&mut self.native_batch, || {
@@ -5405,6 +5432,10 @@ impl Exec {
             run_log_note(r.seq, a, first, base_vertex, r.n - 1);
         }
         self.batch_shaders.push(super::DRAW_KEY | ps_addr);
+        if crate::gpu::native_pass::packet::witness_b_active() {
+            crate::gpu::native_pass::packet::configured_depth(depth_surface(cp).map(|surface| surface.format.as_raw()));
+            self.note_inherited_viewport();
+        }
         self.record_inherited_draw(a.index, crate::gpu::native_pass::witness::lower_draw::Path::Append);
         if obs::history(obs::group::LOWER) {
             let implementation = obs::code::implementation::APPEND;

@@ -13,6 +13,7 @@
 //! Enabled with `DS_GPU=1` (dispatches are otherwise only decoded).
 
 use super::cp::{Cp, Space};
+use super::native_pass::packet::SyncState;
 use super::shaders::{self, Prepared, Resolved};
 use super::verify;
 use super::vk::ctx;
@@ -25562,14 +25563,20 @@ impl Exec {
     /// `sync_for` of a stage's reads (`tune skip_read_waits`: none, a timing
     /// diagnosis with wrong results).
     pub(super) fn sync_for_stage(&mut self, reads: &[(u64, u64)], why: usize) -> bool {
+        self.sync_for_stage_state(reads, why) == SyncState::Waited
+    }
+
+    /// `sync_for_stage` with the three states B0 needs: waited, clean (nothing in flight for those
+    /// reads), unproven (`tune skip_read_waits`: no sync ran).
+    pub(super) fn sync_for_stage_state(&mut self, reads: &[(u64, u64)], why: usize) -> SyncState {
         if super::tune::skip_read_waits() {
-            return false;
+            return SyncState::Unproven;
         }
         if !laps() {
-            return self.sync_for(reads, why);
+            return self.sync_for_state(reads, why);
         }
         let t0 = unsafe { core::arch::x86_64::_rdtsc() };
-        let r = self.sync_for(reads, why);
+        let r = self.sync_for_state(reads, why);
         sync_time(unsafe { core::arch::x86_64::_rdtsc() }.wrapping_sub(t0));
         r
     }
@@ -25604,7 +25611,12 @@ impl Exec {
     }
 
     pub fn sync_for(&mut self, reads: &[(u64, u64)], why: usize) -> bool {
-        let w = self.sync_for_inner(reads, why);
+        self.sync_for_state(reads, why) == SyncState::Waited
+    }
+
+    pub(super) fn sync_for_state(&mut self, reads: &[(u64, u64)], why: usize) -> SyncState {
+        let state = self.sync_for_inner(reads, why);
+        let w = state == SyncState::Waited;
         if obs::history(obs::group::LOWER) && !w && !reads.is_empty() {
             obs::sync::path(reads, obs::U, obs::code::sync::NO_WAIT, why as u64);
         }
@@ -25612,10 +25624,19 @@ impl Exec {
             let this: &Exec = self;
             super::flipw::sync_read(reads, why, w, &|r| this.flipw_unfinished(r), super::flipw::qid(&this.name));
         }
-        w
+        state
     }
 
-    fn sync_for_inner(&mut self, reads: &[(u64, u64)], why: usize) -> bool {
+    /// The reads' state after the sync (B0). Waited: it waited, or a recorder gave the chunk back.
+    /// Clean: it found nothing in flight for the reads (the lean memo, the full check, a core2
+    /// recorder's would-not-wait read, or nothing left after the forwarded cover). Unproven: words
+    /// served from planner versions leave guest memory out of the draw's read.
+    /// Every `false` return of the old bool form is `Clean` or `Unproven` here:
+    /// (1) core2 recorder, nothing left of the reads after the served versions are removed;
+    /// (2) core2 recorder, the read made now and checked at the commit (`held_reads`);
+    /// (3) the lean memo answered clean (`sync_quick`), also when the full sync of the diagnosis check finds nothing;
+    /// (4) `sync_for_full` waited for nothing. The core2 give-back (`stop`) returns `Waited`.
+    fn sync_for_inner(&mut self, reads: &[(u64, u64)], why: usize) -> SyncState {
         if self.rec2 {
             // (Core2: a recorder never waits for the card or its own batch; it gives back, by
             // the kind of read, `flipw`'s kinds.)
@@ -25635,7 +25656,7 @@ impl Exec {
                 super::core2::copy::note_wanted(reads);
             }
             if reads.is_empty() {
-                return false;
+                return if had_served { SyncState::Unproven } else { SyncState::Clean };
             }
             if self.would_wait(reads) {
                 if had_served {
@@ -25655,7 +25676,7 @@ impl Exec {
                     WAIT_WHY[why.min(5)]
                 };
                 self.stop(why_s);
-                return true;
+                return SyncState::Waited;
             }
             // (Not the held pages' release, not a home's write-back: both change shared state, so
             // a read that needs one is given back. A page front end 4 holds is released by a
@@ -25663,17 +25684,17 @@ impl Exec {
             // so the test is the page itself, `c4_any_held`.)
             if reads.iter().any(|&(a, n)| super::fe2::c4_any_held(a, a.saturating_add(n.max(1)))) {
                 self.stop("held page");
-                return true;
+                return SyncState::Waited;
             }
             if super::homes::any_stale(reads) {
                 self.stop("home");
-                return true;
+                return SyncState::Waited;
             }
             // Read now, checked at the commit against everything pushed or written since the claim
             // (`core2::committer`, check 4g). No wait, no release, no write-back.
             self.held_reads.extend_from_slice(reads);
             self.rec2_tag(3, reads.iter().copied());
-            return false;
+            return if had_served { SyncState::Unproven } else { SyncState::Clean };
         }
         if super::tune::title_waits() != 0 {
             super::titlemap::sample_check(reads);
@@ -25692,14 +25713,14 @@ impl Exec {
         // earlier part of the run writes, not submitted yet: checked before the quick answer,
         // which knows only submitted work.)
         if self.ev_run.is_some() && self.ev_read(reads) {
-            return true;
+            return SyncState::Waited;
         }
         if self.sync_quick(reads) {
             if laps() {
                 sync_quick_count();
             }
             if !page_memo_check_on() {
-                return false;
+                return SyncState::Clean;
             }
             // (Diagnosis: the full sync as well; a wait it finds is a wrong answer.)
             let w = self.sync_for_full(reads, why);
@@ -25707,9 +25728,9 @@ impl Exec {
             if w && PAGE_MEMO_CHECKS[10].fetch_add(1, Ordering::Relaxed) < 20 {
                 crate::info!("gpu[{}]: lean sync check: reads {:x?} answered clean, the full sync waited", self.name, &reads[..reads.len().min(4)]);
             }
-            return w;
+            return if w { SyncState::Waited } else { SyncState::Clean };
         }
-        self.sync_for_full(reads, why)
+        if self.sync_for_full(reads, why) { SyncState::Waited } else { SyncState::Clean }
     }
 
     fn sync_for_full(&mut self, reads: &[(u64, u64)], why: usize) -> bool {

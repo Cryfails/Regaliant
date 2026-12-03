@@ -238,12 +238,12 @@ pub(super) fn summarize(report: &mut Report<'_>, rows: &[Row]) {
                 if let Some(is_late) = result { late.observe(is_late, row); }
             }
             ACB_AT | DCB_AT if row.kind < SNAPSHOT_DONE => {
-                let [gen, material, texture, slot, index, base, count, snapshot] = row.words;
+                let [generation, material, texture, slot, index, base, count, snapshot] = row.words;
                 if texture != 0 { seen_tex.insert(texture); }
-                let valid = snapshots.get(&gen).is_some_and(|v| v.len() == 1 && v[0].kind == SNAPSHOT_DONE && v[0].words[1] == snapshot);
+                let valid = snapshots.get(&generation).is_some_and(|v| v.len() == 1 && v[0].kind == SNAPSHOT_DONE && v[0].words[1] == snapshot);
                 if valid && row.kind != NULL_OR_BAD
-                    && used.get(&(gen, material, index, base)).is_some_and(|m| m.words[4] == count)
-                    && matched.insert((gen, material, index, base, slot))
+                    && used.get(&(generation, material, index, base)).is_some_and(|m| m.words[4] == count)
+                    && matched.insert((generation, material, index, base, slot))
                 {
                     compares.observe(row.kind != 0, row);
                 }

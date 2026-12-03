@@ -182,8 +182,8 @@ pub(super) fn summarize(report: &mut Report<'_>, rows: &[Row], receipts: Option<
     for &row in rows {
         match row.site {
             ALLOC_RETURN if row.kind == 0 => {
-                let [pointer, size, _, gen, ..] = row.words;
-                ranges.entry(gen as u32).or_default().ranges.push((pointer, pointer + size));
+                let [pointer, size, _, generation, ..] = row.words;
+                ranges.entry(generation as u32).or_default().ranges.push((pointer, pointer + size));
             }
             RESET_RETURN => resets.entry(row.words[3] as u32).or_default().push(row),
             RESET_AT => *reset_entries.entry(row.words[1] as u32).or_default() += 1,

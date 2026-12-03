@@ -7,7 +7,7 @@ use crate::titlefix::fnv1a;
 use super::super::{cost::reader, statefn};
 
 pub(super) const CAPTURE: u32 = 1;
-pub(in crate::gpu::native_pass) const DEFAULT_OFF: &[u64] = &[0xab629c, 0xa23f00, 0x1d0cc32, 0x1d10b90];
+pub(in crate::gpu::native_pass) const DEFAULT_OFF: &[u64] = &[0xab629c, 0xa23f00, 0x1d0cc32, 0x1d10b90, 0xac33e0, 0xad8e6f];
 
 pub(super) fn optional(rva: u64) -> bool {
     DEFAULT_OFF.contains(&rva)
@@ -332,10 +332,12 @@ pub(super) fn epoch() -> u64 {
 pub(in crate::gpu::native_pass) fn arm(epoch: u64, capture: bool, counters: bool, disabled: &[u64]) {
     let Some(registry) = registry() else { return };
     if capture { super::indirect::arm_counts(epoch); }
+    super::streams::arm(if capture { epoch } else { 0 });
     EPOCH.store(if capture { epoch } else { 0 }, Ordering::Release);
     let mut disabled_mask = 0;
     for (index, site) in registry.physical.iter().enumerate() {
-        let read = capture && !site.subscribers.is_empty() && !disabled.contains(&site.code.rva);
+        let read = capture && !site.subscribers.is_empty()
+            && (!disabled.contains(&site.code.rva) || super::streams::wants(site.code.rva));
         let count = counters && site.counter.is_some();
         let flags = u32::from(read) * CAPTURE | u32::from(count) * COUNTER;
         if !read && capture && !site.subscribers.is_empty() {

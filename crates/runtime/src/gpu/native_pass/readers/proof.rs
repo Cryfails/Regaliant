@@ -9,9 +9,11 @@ use crate::gpu::flightrec::{MeasurementSlot, frequency_hz, now};
 
 use super::sites::{Abi, Fingerprint, Handler, HookArgs, Site, Sites};
 
+mod order;
 mod reload;
 mod shader;
 pub(crate) use shader::programmed;
+pub(in crate::gpu::native_pass) use order::walk_entry;
 
 pub(in crate::gpu::native_pass) const GROUP: &str = "reader_proof";
 const THREADS: usize = 48;
@@ -160,7 +162,7 @@ type Tap = fn(&HookArgs<'_>, &Read) -> TapResult;
 struct Probe {
     code: Fingerprint,
     callers: &'static [Fingerprint],
-    tap: Tap,
+    tap: Option<Tap>,
 }
 
 const fn fingerprint(rva: u64, len: usize, hash: u64) -> Fingerprint {
@@ -168,16 +170,32 @@ const fn fingerprint(rva: u64, len: usize, hash: u64) -> Fingerprint {
 }
 
 const fn probe(rva: u64, len: usize, hash: u64, callers: &'static [Fingerprint], tap: Tap) -> Probe {
-    Probe { code: fingerprint(rva, len, hash), callers, tap }
+    Probe { code: fingerprint(rva, len, hash), callers, tap: Some(tap) }
+}
+
+const fn existing(rva: u64, len: usize, hash: u64) -> Probe {
+    Probe { code: fingerprint(rva, len, hash), callers: &[], tap: None }
+}
+
+const fn site_index(rva: u64) -> usize {
+    let mut index = 0;
+    while index < PROBES.len() {
+        if PROBES[index].code.rva == rva { return index; }
+        index += 1;
+    }
+    panic!("unknown proof site");
 }
 
 const PROBES: &[Probe] = &[
     reload::LAYOUT_ARGS, reload::LAYOUT_DONE, reload::DESCRIPTOR_STORED,
     shader::CREATE_ARGS, shader::CREATE_DONE,
+    order::FORK, order::RENDER_BEGIN, order::RENDER_END, order::COPY_DCB, order::COPY_ACB,
+    order::COPY_BODY, order::SIGNAL_ACB, order::SIGNAL_DCB, order::WAIT_ONE, order::WAIT_TWO,
+    order::WALK_ENTRY, order::WALK_EXIT, order::WALK_DRAW,
 ];
 
 pub(super) fn site_groups() -> impl Iterator<Item = Sites> {
-    PROBES.iter().enumerate().map(|(index, probe)| Sites {
+    PROBES.iter().enumerate().filter(|(_, probe)| probe.tap.is_some()).map(|(index, probe)| Sites {
         name: GROUP, callers: probe.callers,
         hooks: vec![Site {
             code: probe.code, abi: Abi::default(), handler: Handler::Proof(index), optional: true,
@@ -223,10 +241,27 @@ impl Read {
     fn return_rva(&self, stack: u64, offset: u64) -> Option<u64> {
         self.q(stack, offset)?.checked_sub(crate::jobidle::image_base())
     }
+
+    fn renderer(&self) -> Option<u64> {
+        self.global(0x2f65f58).filter(|&renderer| renderer != 0)
+    }
+
+    fn generation(&self) -> Option<u64> {
+        self.d(self.renderer()?, 0xc).map(u64::from)
+    }
+
+    fn cursor(&self, cb: u64) -> Option<u64> {
+        let words = self.bytes::<32>(cb, 0)?;
+        let [bottom, top, up, down] = std::array::from_fn(|i| u64::from_le_bytes(words[8*i..8*i+8].try_into().unwrap()));
+        (bottom != 0 && (bottom | top | up | down) & 3 == 0 && bottom <= up && up <= down && down <= top)
+            .then(|| up - bottom)
+    }
 }
 
 pub(super) fn capture(index: usize, args: &HookArgs<'_>) {
-    measure(index, args.epoch, |read| (PROBES[index].tap)(args, read));
+    if let Some(tap) = PROBES[index].tap {
+        measure(index, args.epoch, |read| tap(args, read));
+    }
 }
 
 fn measure(index: usize, epoch: u64, tap: impl FnOnce(&Read) -> Result<Option<(u64, [u64; 8])>, ()>) {
@@ -287,6 +322,7 @@ struct Report<'a> {
     label: &'a str,
     ticks: Option<(u64, u64)>,
     complete: bool,
+    flips: usize,
 }
 
 impl Report<'_> {
@@ -298,6 +334,11 @@ impl Report<'_> {
         let status = if population != 0 && self.complete { "observed" } else { "undecided" };
         let label = self.label;
         let _ = writeln!(self.out, "NPASS PROOF label={label} rule={rule} check={check} numerator={numerator} population={population} status={status} reason={reason}");
+    }
+
+    fn gap(&mut self, rule: &str, check: &str, observed: u64, reason: &str) {
+        let label = self.label;
+        let _ = writeln!(self.out, "NPASS PROOF label={label} rule={rule} check={check} numerator=0 population=0 status=undecided reason={reason} candidates={observed}");
     }
 }
 
@@ -378,11 +419,12 @@ pub(in crate::gpu::native_pass) fn render(
             complete = false;
         }
     }
-    let report = &mut Report { out, label, ticks: edges.map(|(_, _, first, last)| (first, last)), complete };
+    let report = &mut Report { out, label, ticks: edges.map(|(_, _, first, last)| (first, last)), complete, flips };
     summarize(report, &rows);
 }
 
 fn summarize(report: &mut Report<'_>, rows: &[Row]) {
     reload::summarize(report, rows);
     shader::summarize(report, rows);
+    order::summarize(report, rows, None);
 }

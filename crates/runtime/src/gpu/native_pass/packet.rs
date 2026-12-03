@@ -84,6 +84,13 @@ struct RasterValue {
     bias: [u32; 2],
 }
 
+impl RasterValue {
+    fn scales(self) -> [u32; 2] {
+        // +0x9119a9 shuffles -b1 into the first pair. +0x911a39 uses -b0.
+        [self.bias[1], self.bias[0]].map(|bits| (f32::from_bits(bits) * 16.0).to_bits())
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct OpenValues {
     pass: Read<PassSlot>,
@@ -1507,17 +1514,16 @@ fn fields(pool: &Pool, walk: &Walk, member: &Member, run: &Run, lower: Lower, dr
         actual(decoded.map(|d| d.pixel_exports.map_or(Value::Absent, |c| Value::Scalar(u64::from_le_bytes(c))))), false);
     record(22, stage(1, |h| h.early.map(|early| Value::Scalar(u64::from(early)))),
         actual(decoded.map(|d| d.pixel_early.map_or(Value::Absent, |early| Value::Scalar(u64::from(early))))), false);
-    // +0x911900 emits the constructor control word and the two face bias
-    // pairs. The title scales the slope by 16 when writing each pair.
+    // +0x911900 emits the control word, the two face scales, and -b0
+    // as the offset for both faces.
     record(23, run.raster.map(|v| Value::u32(((v.mode << 3) | v.mode) & 0x360)),
         actual(decoded.map(|d| Value::u32(d.raster & 0x360))), false);
     record(24, run.raster.map(|v| Value::u32(v.cull)),
         actual(decoded.map(|d| Value::u32(d.raster & 3))), false);
     record(25, run.raster.map(|v| Value::Pair([v.bias[0]; 2])),
         actual(decoded.map(|d| Value::Pair([d.biases[1], d.biases[3]]))), false);
-    record(26, run.raster.map(|v| {
-        Value::Pair([(f32::from_bits(v.bias[1]) * 16.0).to_bits(); 2])
-    }), actual(decoded.map(|d| Value::Pair([d.biases[0], d.biases[2]]))), false);
+    record(26, run.raster.map(|v| Value::Pair(v.scales())),
+        actual(decoded.map(|d| Value::Pair([d.biases[0], d.biases[2]]))), false);
     // Selector constants come from the title's +0x904d57 constructor call.
     record(27, walk.values.preset.map(|_| Value::Pair([0x0070_0780, 0])),
         actual(decoded.map(|d| Value::Pair([d.depth & 0x0070_0780, d.stencil & 0x00ff_ffff]))),
@@ -1902,6 +1908,21 @@ pub(super) fn install() -> usize { POOL.get_or_init(Pool::new).bytes() }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bias1_follows_title_lanes() {
+        let record = Raster { bias0: 1.0f32.to_bits(), bias1: 2.0f32.to_bits(), ..Default::default() };
+        let expected = raster_value(record).scales();
+        let front = (-32.0f32).to_bits();
+        let back = (-16.0f32).to_bits();
+        assert_eq!(expected, [front, back]);
+        let counts = FieldCounts::new();
+        for pair in [[front, back], [back, front]] {
+            assert_eq!(counts.compare(Ok(Value::Pair(expected)), Ok(Value::Pair(pair)), false, false), Ok(()));
+        }
+        assert_eq!(counts.equal.load(Relaxed), 1);
+        assert_eq!(counts.different.load(Relaxed), 1);
+    }
 
     #[test]
     fn round_11_review_raster_witness_labels_survive_preset_hook() {

@@ -51,35 +51,35 @@ struct Bounds {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-enum GapKind {
+pub(super) enum GapKind {
     Read, PassSetup, PassEncoder, PassStale, Preset, RasterMismatch, RasterAmbiguous,
     Base, Frame, Header, RootStale, RootLength, Colour, Lower, Unmatched, Settled,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Gap {
+pub(super) struct Gap {
     kind: GapKind,
     address: u64,
 }
 
 #[allow(non_upper_case_globals)]
 impl Gap {
-    const Read: Self = Self::new(GapKind::Read);
-    const PassSetup: Self = Self::new(GapKind::PassSetup);
-    const PassEncoder: Self = Self::new(GapKind::PassEncoder);
-    const PassStale: Self = Self::new(GapKind::PassStale);
-    const Preset: Self = Self::new(GapKind::Preset);
-    const RasterMismatch: Self = Self::new(GapKind::RasterMismatch);
-    const RasterAmbiguous: Self = Self::new(GapKind::RasterAmbiguous);
-    const Base: Self = Self::new(GapKind::Base);
-    const Frame: Self = Self::new(GapKind::Frame);
-    const Header: Self = Self::new(GapKind::Header);
-    const RootStale: Self = Self::new(GapKind::RootStale);
-    const RootLength: Self = Self::new(GapKind::RootLength);
-    const Colour: Self = Self::new(GapKind::Colour);
-    const Lower: Self = Self::new(GapKind::Lower);
-    const Unmatched: Self = Self::new(GapKind::Unmatched);
-    const Settled: Self = Self::new(GapKind::Settled);
+    pub(super) const Read: Self = Self::new(GapKind::Read);
+    pub(super) const PassSetup: Self = Self::new(GapKind::PassSetup);
+    pub(super) const PassEncoder: Self = Self::new(GapKind::PassEncoder);
+    pub(super) const PassStale: Self = Self::new(GapKind::PassStale);
+    pub(super) const Preset: Self = Self::new(GapKind::Preset);
+    pub(super) const RasterMismatch: Self = Self::new(GapKind::RasterMismatch);
+    pub(super) const RasterAmbiguous: Self = Self::new(GapKind::RasterAmbiguous);
+    pub(super) const Base: Self = Self::new(GapKind::Base);
+    pub(super) const Frame: Self = Self::new(GapKind::Frame);
+    pub(super) const Header: Self = Self::new(GapKind::Header);
+    pub(super) const RootStale: Self = Self::new(GapKind::RootStale);
+    pub(super) const RootLength: Self = Self::new(GapKind::RootLength);
+    pub(super) const Colour: Self = Self::new(GapKind::Colour);
+    pub(super) const Lower: Self = Self::new(GapKind::Lower);
+    pub(super) const Unmatched: Self = Self::new(GapKind::Unmatched);
+    pub(super) const Settled: Self = Self::new(GapKind::Settled);
 
     const fn new(kind: GapKind) -> Self { Self { kind, address: 0 } }
     fn at(self, address: u64) -> Self { Self { address, ..self } }
@@ -99,7 +99,7 @@ impl Gap {
     }
 }
 
-type Read<T> = Result<T, Gap>;
+pub(super) type Read<T> = Result<T, Gap>;
 
 const HEADER_NOTE: &str = "header_field_6_awaiting_his_word";
 const PRESET_NOTE: &str = "witness_class3_awaiting_his_word";
@@ -123,10 +123,10 @@ struct Root {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct RasterValue {
-    mode: u32,
-    cull: u32,
-    bias: [u32; 2],
+pub(super) struct RasterValue {
+    pub(super) mode: u32,
+    pub(super) cull: u32,
+    pub(super) bias: [u32; 2],
 }
 
 impl RasterValue {
@@ -273,29 +273,29 @@ struct Owner {
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 #[repr(C)]
-struct Raster {
-    mode: u32,
-    cull: u32,
-    bias0: u32,
-    bias1: u32,
-    ret_rva: u32,
-    serial_lo: u32,
+pub(super) struct Raster {
+    pub(super) mode: u32,
+    pub(super) cull: u32,
+    pub(super) bias0: u32,
+    pub(super) bias1: u32,
+    pub(super) ret_rva: u32,
+    pub(super) serial_lo: u32,
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 #[repr(C)]
-struct PassSlot {
-    serial: u64,
-    encoder: u64,
-    bind_rva: u32,
-    valid: u32,
+pub(super) struct PassSlot {
+    pub(super) serial: u64,
+    pub(super) encoder: u64,
+    pub(super) bind_rva: u32,
+    pub(super) valid: u32,
     colours: [u64; 8],
     depth: u64,
     set_flags: u32,
     pad0: u32,
     owners: [Owner; 9],
     extent: [u32; 2],
-    raster: [Raster; 3],
+    pub(super) raster: [Raster; 3],
     ds_preset: u64,
     ds_reference: u8,
     pad1: [u8; 3],
@@ -318,9 +318,9 @@ const _: () = {
     assert!(std::mem::offset_of!(PassSlot, ds_serial_lo) == 0x110);
 };
 
-const SPOT: u32 = 0xa12ed6;
-const CASCADE: u32 = 0xa136ed;
-const CASCADE_ALT: u32 = 0xa137fb;
+pub(super) const SPOT: u32 = 0xa12ed6;
+pub(super) const CASCADE: u32 = 0xa136ed;
+pub(super) const CASCADE_ALT: u32 = 0xa137fb;
 
 const BIND: u64 = 0x912080;
 const CONSTRUCT_RASTER: u64 = 0x902357;
@@ -1157,7 +1157,7 @@ fn reaching_pass(pass: PassSlot, expected: bool, encoder: u64) -> Read<PassSlot>
     Ok(pass)
 }
 
-fn raster_output(record: Raster, template: u64) -> [u8; 16] {
+pub(super) fn raster_output(record: Raster, template: u64) -> [u8; 16] {
     let bias = if f32::from_bits(record.bias0) != 0.0 || f32::from_bits(record.bias1) != 0.0 {
         0x0100_1808
     } else { 0x0100_0008 };
@@ -1171,12 +1171,12 @@ fn raster_output(record: Raster, template: u64) -> [u8; 16] {
     result
 }
 
-fn raster_value(record: Raster) -> RasterValue {
+pub(super) fn raster_value(record: Raster) -> RasterValue {
     RasterValue { mode: record.mode, cull: record.cull,
         bias: [record.bias0 ^ 0x8000_0000, record.bias1 ^ 0x8000_0000] }
 }
 
-fn match_raster(pass: PassSlot, slots: [[u8; 16]; 3], template: u64, polygon: u8,
+pub(super) fn match_raster(pass: PassSlot, slots: [[u8; 16]; 3], template: u64, polygon: u8,
     fallback: Option<[u8; 16]>) -> [Read<RasterValue>; 3] {
     if polygon != 0 {
         let record = Raster { mode: 0x20, ..Default::default() };

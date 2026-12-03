@@ -7,7 +7,7 @@ pub(super) use projection::{Projection, projection_counts, prepare as prepare_pr
 pub(super) mod cull;
 mod sites;
 pub(super) use projection::memory_usage as projection_memory;
-pub(super) use shader::{PacketHeader, PacketHeaderError, packet_header};
+pub(super) use shader::{PACKET_PAIR_LIMIT, PacketHeader, PacketHeaderError, packet_header, packet_header_snapshot};
 pub(super) use pass::packet_color_formats;
 pub(super) use state::memory_usage as state_memory;
 

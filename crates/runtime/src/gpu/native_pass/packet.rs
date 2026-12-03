@@ -341,7 +341,7 @@ pub(super) fn available() -> bool { POOL.get().is_some() }
 
 pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool) {
     let Some(pool) = POOL.get() else { return; };
-    for cap in [&pool.producer_cap, &pool.pending_cap, &pool.member_cap, &pool.submission_cap, &pool.caller_cap, &pool.span_draw_cap, &pool.example_cap, &pool.read_failure_cap, &pool.read_sample_cap, &pool.faulted_pages_cap] {
+    for cap in [&pool.producer_cap, &pool.pending_cap, &pool.member_cap, &pool.submission_cap, &pool.caller_cap, &pool.span_draw_cap, &pool.example_cap, &pool.read_failure_cap, &pool.read_sample_cap, &pool.faulted_pages_cap, &pool.pair_list_cap] {
         cap.reset();
     }
     pool.producer_cap.see(pool.live_producers.load(Relaxed));
@@ -979,6 +979,7 @@ struct Pool {
     read_failure_cap: Cap,
     read_sample_cap: Cap,
     faulted_pages_cap: Cap,
+    pair_list_cap: Cap,
     root_address: AtomicU64,
     root_words: AtomicU64,
     live_producers: AtomicUsize,
@@ -1006,7 +1007,7 @@ impl Pool {
             read_failure_ordinals: [const { AtomicUsize::new(0) }; ReadSite::COUNT],
             read_failure_samples: [const { [const { ReportSample::new() }; READ_FAILURE_SAMPLES_PER_SITE] }; ReadSite::COUNT],
             read_failure_live: AtomicUsize::new(0), read_sample_live: AtomicUsize::new(0),
-            read_failure_cap: Cap::new(), read_sample_cap: Cap::new(), faulted_pages_cap: Cap::new(),
+            read_failure_cap: Cap::new(), read_sample_cap: Cap::new(), faulted_pages_cap: Cap::new(), pair_list_cap: Cap::new(),
             root_address: AtomicU64::new(0), root_words: AtomicU64::new(0),
             live_producers: AtomicUsize::new(0),
             batches_live: AtomicUsize::new(0), batches_live_high: AtomicUsize::new(0),
@@ -1129,6 +1130,7 @@ impl Pool {
         self.read_failure_cap.render(out, label, "readfail", READ_FAILURE_ROWS);
         self.read_sample_cap.render(out, label, "readfail_first", READ_FAILURE_SAMPLES);
         self.faulted_pages_cap.render(out, label, "faulted_pages", FAULTED_PAGES);
+        self.pair_list_cap.render(out, label, "pair_list", super::readers::PACKET_PAIR_LIMIT);
         self.caller_cap.render(out, label, "callers", CALLERS);
     }
 }
@@ -1254,24 +1256,32 @@ fn root_guard(mode: u32, mask: u32, length: u16) -> Read<Guard> {
     Ok(Guard::Consumed)
 }
 
-fn read_root(pool: &Pool, memory: &Memory, walk: &Walk, material: Read<u64>, state: Read<[u8; 32]>) -> Read<Root> {
+fn read_root(pool: &Pool, memory: &Memory, walk: &Walk, material: Read<u64>, state: Read<[u8; 32]>, headers: [RootHint; 2]) -> Read<Root> {
     let state = state?;
     let base = memory.word_reason(walk.section, 0x38, Gap::Read)?;
     let offset = u64::from((dword(&state, 0x18) << 2) & 0x03ff_fffc);
     let address = base.checked_add(offset).ok_or(Gap::Read)?;
     let mode = memory.read_reason::<4>(walk.encoder, 0x18, Gap::Read)?;
-    let guard = |encoder, cb, mode_mask| {
-        let header = memory.word_reason(walk.encoder, encoder, Gap::Header)?;
-        if memory.word_reason(walk.cb, cb, Gap::Header)? != header {
-            return Err(Gap::Header.at(walk.cb + cb));
-        }
-        let length = if header == 0 { 0 } else {
-            let user = memory.for_site(pool, ReadSite::RootUser).word_reason(header, 8, Gap::Read)?;
-            u16::from_le_bytes(memory.for_site(pool, ReadSite::RootLength).read_reason(user, 0x2a, Gap::Read)?)
+    let guard = |encoder, cb, mode_mask, hint: RootHint| {
+        let user = match hint {
+            Some(user) => user,
+            None => {
+                let header = memory.word_reason(walk.encoder, encoder, Gap::Header)?;
+                if memory.word_reason(walk.cb, cb, Gap::Header)? != header {
+                    return Err(Gap::Header.at(walk.cb + cb));
+                }
+                if header == 0 { None } else {
+                    Some(memory.for_site(pool, ReadSite::RootUser).word_reason(header, 8, Gap::Read)?)
+                }
+            }
+        };
+        let length = match user {
+            Some(user) => u16::from_le_bytes(memory.for_site(pool, ReadSite::RootLength).read_reason(user, 0x2a, Gap::Read)?),
+            None => 0,
         };
         root_guard(dword(&mode, 0), mode_mask, length)
     };
-    let guards = [guard(0x1d0, 0x118, 0xf)?, guard(0x1c8, 0xa8, 0x10)?];
+    let guards = [guard(0x1d0, 0x118, 0xf, headers[0])?, guard(0x1c8, 0xa8, 0x10, headers[1])?];
     // The root setter copies the two dwords of the address carried by
     // its caller (+0x1d0cfd0). The packed table is a separate dereference.
     let words = [address as u32, (address >> 32) as u32];
@@ -1305,14 +1315,14 @@ fn read_run(pool: &Pool, memory: &Memory, walk: &Walk, rbp: u64, ord: u32) -> Ru
         let width = if upper & 0x3fff_0000 == 0x4_0000 { 32 } else { 16 };
         (base, dword(&state, 0x10), width)
     });
-    let (vs_check, vs_gap, vs) = read_header(pool, memory, walk, 0x1d0, 0x118, 2);
-    let (ps_check, ps_gap, ps) = read_header(pool, memory, walk, 0x1c8, 0xa8, 1);
+    let (vs_check, vs_gap, vs, vs_root) = read_header(pool, memory, walk, 0x1d0, 0x118, 2);
+    let (ps_check, ps_gap, ps, ps_root) = read_header(pool, memory, walk, 0x1c8, 0xa8, 1);
     let instance = memory.read_reason::<1>(walk.cb, 0x1e0, Gap::Header).and_then(|[selector]| {
         if selector | 2 != 2 { return Err(Gap::Header.at(walk.cb + 0x1e0)); }
         vs.and_then(|header| header.and_then(|header| header.instance).ok_or(Gap::Header.at(vs_gap)))
     });
     Run {
-        raster, index, root: read_root(pool, memory, walk, material, state), stages: [vs, ps],
+        raster, index, root: read_root(pool, memory, walk, material, state, [vs_root, ps_root]), stages: [vs, ps],
         header_checks: [Some(vs_check), Some(ps_check)], header_gaps: [vs_gap, ps_gap], instance,
     }
 }
@@ -1466,9 +1476,12 @@ impl HeaderRead {
     const COUNT: usize = Self::Absent as usize + 1;
 }
 
+// None needs the old pointer reads. Some(None) is a proven absent stage.
+type RootHint = Option<Option<u64>>;
+
 fn read_header(
     pool: &Pool, memory: &Memory, walk: &Walk, encoder: u64, cb: u64, stage: u8,
-) -> (HeaderRead, u64, Read<Option<super::readers::PacketHeader>>) {
+) -> (HeaderRead, u64, Read<Option<super::readers::PacketHeader>>, RootHint) {
     use super::readers::PacketHeaderError;
 
     let header = memory.for_site(pool, ReadSite::Header);
@@ -1477,24 +1490,29 @@ fn read_header(
         .and_then(|at| header.word_reason(walk.cb, cb, Gap::Header).map(|copy| (at, copy)));
     let (at, copy) = match copies {
         Ok(pair) => pair,
-        Err(why) => return (HeaderRead::Copy, why.address, Err(why)),
+        Err(why) => return (HeaderRead::Copy, why.address, Err(why), None),
     };
     if copy != at {
         let address = walk.cb + cb;
-        return (HeaderRead::PointerMismatch, address, Err(Gap::Header.at(address)));
+        return (HeaderRead::PointerMismatch, address, Err(Gap::Header.at(address)), None);
     }
-    if stage == 1 && at == 0 { return (HeaderRead::Absent, 0, Ok(None)); }
+    if stage == 1 && at == 0 { return (HeaderRead::Absent, 0, Ok(None), Some(None)); }
     let failed = std::cell::Cell::new(None);
     let retain_failure = |failure: &CopyFailure| {
         if failed.get().is_none() { failed.set(Some(failure.address)); }
     };
-    let result = super::readers::packet_header(at, stage,
+    let result = super::readers::packet_header_snapshot(at, stage,
         &|a, bytes| header.copy(a, bytes).inspect_err(retain_failure).ok(),
         &|a, bytes| declaration.copy(a, bytes).inspect_err(retain_failure).ok(),
+        &|a, bytes| memory.copy(a, bytes).ok(),
     );
+    if let Ok(value) = result {
+        let count = usize::from(value.pair_count);
+        if count > pool.pair_list_cap.peak.load(Relaxed) { pool.pair_list_cap.see(count); }
+    }
     match result {
-        Ok(value) if value.complete => (HeaderRead::Pass, 0, Ok(Some(value))),
-        Ok(value) => (HeaderRead::Partial, failed.get().unwrap_or(at), Ok(Some(value))),
+        Ok(value) if value.complete => (HeaderRead::Pass, 0, Ok(Some(value)), Some(Some(value.root_user))),
+        Ok(value) => (HeaderRead::Partial, failed.get().unwrap_or(at), Ok(Some(value)), None),
         Err(error) => {
             let check = match error {
                 PacketHeaderError::Copy => HeaderRead::Copy,
@@ -1502,7 +1520,7 @@ fn read_header(
                 PacketHeaderError::Stage => HeaderRead::Stage,
             };
             let address = failed.get().unwrap_or(at);
-            (check, address, Err(Gap::Header.at(address)))
+            (check, address, Err(Gap::Header.at(address)), None)
         }
     }
 }
@@ -3442,6 +3460,30 @@ mod tests {
     }
 
     #[test]
+    fn packet_header_root_hint_matches_the_original_guard_reads() {
+        let pool = Pool::new();
+        let walk = Walk { encoder: 0x1000, cb: 0x2000, section: 0x6000, ..Default::default() };
+        let copy = |at, out: &mut [u8]| {
+            let word = match at {
+                0x1018 => 0xf,
+                0x11d0 | 0x2118 => 0x3000,
+                0x11c8 | 0x20a8 => 0,
+                0x3008 => 0x4000,
+                0x402a => 2,
+                0x6038 => 0x7000,
+                _ => return None,
+            };
+            out.copy_from_slice(&(word as u64).to_le_bytes()[..out.len()]);
+            Some(())
+        };
+        let memory = Memory::fixture(&copy);
+        let old = read_root(&pool, &memory, &walk, Err(Gap::Read), Ok([0; 32]), [None; 2]);
+        let snap = read_root(&pool, &memory, &walk, Err(Gap::Read), Ok([0; 32]), [Some(Some(0x4000)), Some(None)]);
+        assert_eq!(old, snap);
+        assert_eq!(snap.unwrap().guards, [Guard::Consumed, Guard::NotConsumed]);
+    }
+
+    #[test]
     fn packet_header_checks_distinguish_absence_mismatch_and_copy() {
         let pool = Pool::new();
         let walk = Walk { encoder: 0x1000, cb: 0x2000, ..Default::default() };
@@ -3451,7 +3493,7 @@ mod tests {
                 out.copy_from_slice(&word.to_le_bytes());
                 Some(())
             };
-            let (outcome, address, _) = read_header(&pool, &Memory::fixture(&copy), &walk, 0, 0, 1);
+            let (outcome, address, _, _) = read_header(&pool, &Memory::fixture(&copy), &walk, 0, 0, 1);
             (outcome, address)
         };
         assert_eq!(check(Some(0), Some(0)), (HeaderRead::Absent, 0));
@@ -3472,7 +3514,7 @@ mod tests {
         let member = Member { draw: 1, offset: 0, modifier: 0, base: Ok(1), record: Ok([0; 5]),
             run: 0, settled: Ok(()), consumed: AtomicU8::new(0) };
         let vertex = PacketHeader {
-            entry: 1, hash: 1, complete: true, instance: Some(0), wave: Some(64),
+            entry: 1, root_user: 0, pair_count: 0, pairs_matched: 0, hash: 1, complete: true, instance: Some(0), wave: Some(64),
             inputs: None, colors: None, early: None,
         };
         let pixel = PacketHeader { entry: 2, complete: false, instance: None, colors: Some([0; 8]),

@@ -12,6 +12,8 @@ use super::types::{Capture, CaptureFailure, Field, FieldState, FrozenMember, Hea
 const PIXEL: u8 = 1;
 const VERTEX: u8 = 2;
 const HEADER_BYTES: usize = 0x60;
+// The pair count is an unsigned byte at header+0x5b.
+pub(in crate::gpu::native_pass) const PACKET_PAIR_LIMIT: usize = u8::MAX as usize;
 const MAX_EXTENT: u32 = 2 * 1024 * 1024;
 const MAX_SEMANTICS: usize = 32;
 
@@ -132,6 +134,7 @@ struct HeaderPairs {
     color_formats: Option<[u8; 8]>,
     early_tests: Option<bool>,
     exports: Option<ExportKinds>,
+    matched: u8,
 }
 
 const fn wave(value: u32, wave32_bit: u32) -> u8 {
@@ -143,6 +146,7 @@ fn pixel_pairs(layout: Layout, list: u64, count: u8, read: &Read<'_>) -> HeaderP
         return HeaderPairs::default();
     }
     let mut pairs = [Pair::Missing; PS_PAIRS.len()];
+    let mut matched = 0;
     for index in 0..u64::from(count) {
         let offset = index * 8;
         let Some(reg) = bytes(read, list, offset).map(u32::from_le_bytes) else {
@@ -150,11 +154,13 @@ fn pixel_pairs(layout: Layout, list: u64, count: u8, read: &Read<'_>) -> HeaderP
             return HeaderPairs::default();
         };
         if let Some(index) = PS_PAIRS.iter().position(|&id| id == reg) {
+            matched += 1;
             pairs[index].see(bytes(read, list, offset + 4).map(u32::from_le_bytes));
         }
     }
     let [control, address, colors, exports, z] = pairs.map(Pair::get);
     HeaderPairs {
+        matched,
         wave: control.map(|value| wave(value, 15)),
         input_address: address,
         color_formats: colors.and_then(|value| {
@@ -294,9 +300,12 @@ impl Declaration {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::gpu::native_pass) struct PacketHeader {
     pub(in crate::gpu::native_pass) entry: u64,
+    pub(in crate::gpu::native_pass) root_user: u64,
+    pub(in crate::gpu::native_pass) pair_count: u8,
+    pub(in crate::gpu::native_pass) pairs_matched: u8,
     pub(in crate::gpu::native_pass) hash: u64,
     pub(in crate::gpu::native_pass) complete: bool,
     pub(in crate::gpu::native_pass) instance: Option<u32>,
@@ -312,9 +321,49 @@ pub(in crate::gpu::native_pass) enum PacketHeaderError { Copy, Layout, Stage }
 pub(in crate::gpu::native_pass) fn packet_header(
     header: u64, stage: u8, read_header: &Read<'_>, read: &Read<'_>,
 ) -> Result<PacketHeader, PacketHeaderError> {
-    let data = bytes::<HEADER_BYTES>(read_header, header, 0).ok_or(PacketHeaderError::Copy)?;
+    let (layout, data) = packet_layout(header, stage, read_header)?;
+    Ok(decode_packet_header(layout, &data, read))
+}
+
+fn packet_layout(header: u64, stage: u8, read: &Read<'_>) -> Result<(Layout, [u8; HEADER_BYTES]), PacketHeaderError> {
+    let data = bytes::<HEADER_BYTES>(read, header, 0).ok_or(PacketHeaderError::Copy)?;
     let layout = Layout::decode(header, &data).ok_or(PacketHeaderError::Layout)?;
     if layout.stage != stage { return Err(PacketHeaderError::Stage); }
+    Ok((layout, data))
+}
+
+pub(in crate::gpu::native_pass) fn packet_header_snapshot(
+    header: u64, stage: u8, read_header: &Read<'_>, read: &Read<'_>, bulk: &Read<'_>,
+) -> Result<PacketHeader, PacketHeaderError> {
+    let (layout, data) = packet_layout(header, stage, read_header)?;
+    let specials = address(&data, 0x28);
+    let list = address(&data, 0x18);
+    let list_len = usize::from(data[0x5b]) * 8;
+    let specials_data = (layout.contains(specials, 0x30) && half(&data, 0x58) == 0x30)
+        .then(|| bytes::<0x30>(bulk, specials, 0)).flatten();
+    let mut pairs = [0; PACKET_PAIR_LIMIT * 8];
+    let pairs_data = if stage == PIXEL && list_len != 0 && list & 3 == 0 && layout.contains(list, list_len) {
+        bulk(list, &mut pairs[..list_len]).map(|()| &pairs[..list_len])
+    } else { None };
+    // The decoder still requests and hashes the same slices in the same
+    // order. If a wider read fails, retry only the original slices.
+    let snapshot_read = |at: u64, out: &mut [u8]| {
+        let from = |base, data: &[u8]| {
+            let offset = usize::try_from(at.checked_sub(base)?).ok()?;
+            Some(offset..offset.checked_add(out.len())?).filter(|range| range.end <= data.len())
+        };
+        if let Some(source) = specials_data.as_ref().and_then(|data| from(specials, data).map(|r| &data[r]))
+            .or_else(|| pairs_data.and_then(|data| from(list, data).map(|r| &data[r])))
+        {
+            out.copy_from_slice(source);
+            Some(())
+        } else { read(at, out) }
+    };
+    Ok(decode_packet_header(layout, &data, &snapshot_read))
+}
+
+fn decode_packet_header(layout: Layout, data: &[u8; HEADER_BYTES], read: &Read<'_>) -> PacketHeader {
+    let stage = layout.stage;
     let hash = Cell::new(data.chunks_exact(4).fold(crate::gpu::BUFFER_HASH_SEED,
         |hash, word| crate::gpu::fold_buffer_hash(hash, u32::from_le_bytes(word.try_into().unwrap()))));
     let complete = Cell::new(true);
@@ -326,9 +375,9 @@ pub(in crate::gpu::native_pass) fn packet_header(
         hash.set(out.iter().fold(hash.get(), |hash, &byte| crate::gpu::fold_buffer_hash(hash, u32::from(byte))));
         Some(())
     };
-    let declaration = Declaration::read(layout, &data, &checked);
+    let declaration = Declaration::read(layout, data, &checked);
     let instance = if stage == VERTEX {
-        let specials = address(&data, 0x28);
+        let specials = address(data, 0x28);
         if specials == 0 { Some(0) } else if layout.contains(specials, 0x30) {
             bytes::<10>(&checked, specials, 0x16).map(|data| {
                 let end = half(&data, 0);
@@ -346,10 +395,12 @@ pub(in crate::gpu::native_pass) fn packet_header(
     };
     let complete = complete.get() && declaration.user_range.is_some()
         && declaration.semantics.is_some() && required_fields;
-    Ok(PacketHeader {
-        entry: layout.entry, hash: hash.get(), complete, instance, wave: pairs.wave,
+    PacketHeader {
+        entry: layout.entry, root_user: address(data, 8),
+        pair_count: if stage == PIXEL { data[0x5b] } else { 0 }, pairs_matched: pairs.matched,
+        hash: hash.get(), complete, instance, wave: pairs.wave,
         inputs: pairs.input_address, colors: pairs.color_formats, early: pairs.early_tests,
-    })
+    }
 }
 
 // The title's decoder at +1d0a820. A readable absence compares as zero.
@@ -1190,6 +1241,36 @@ mod tests {
                 out.copy_from_slice(self.0.get(lo..hi)?);
                 Some(())
             }))
+        }
+    }
+
+    #[test]
+    fn packet_header_snapshots_preserve_the_decoder_and_partial_reads() {
+        for stage in [VERTEX, PIXEL] {
+            for count in [0, 1, 10, u8::MAX] {
+                let original = Header::pixel(false, 0);
+                let fixed = if stage == PIXEL { Header::pixel(false, 0) } else { Header::new(stage) };
+                let mut data = fixed.0.to_vec();
+                data.resize(0x1200, 0);
+                let list = 0x300;
+                data[0x18..0x20].copy_from_slice(&(H + list as u64).to_le_bytes());
+                data[0x40..0x44].copy_from_slice(&0x1200u32.to_le_bytes());
+                data[0x5b] = count;
+                for (i, pair) in data[list..list + usize::from(count) * 8].chunks_exact_mut(8).enumerate() {
+                    if i < 9 { pair.copy_from_slice(&original.0[CX + i * 8..CX + (i + 1) * 8]); }
+                }
+                for unreadable in [None, Some(SPECIALS + 0x14), Some(list + 4), Some(list + 20)] {
+                    let read = |at: u64, out: &mut [u8]| {
+                        let offset = usize::try_from(at.checked_sub(H)?).ok()?;
+                        let range = offset..offset.checked_add(out.len())?;
+                        if unreadable.is_some_and(|address| range.contains(&address)) { return None; }
+                        out.copy_from_slice(data.get(range)?);
+                        Some(())
+                    };
+                    assert_eq!(packet_header_snapshot(H, stage, &read, &read, &read),
+                        packet_header(H, stage, &read, &read));
+                }
+            }
         }
     }
 

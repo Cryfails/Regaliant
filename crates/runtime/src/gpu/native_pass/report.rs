@@ -319,6 +319,7 @@ fn arm_window<'a>(
     }
     let handover = (level == 3).then(|| super::handover::Score::arm(epoch)).transpose()?;
     cost::arm(epoch, level == 1);
+    readers::prepare_projection();
     for cell in &LATE {
         cell.store(epoch << 32, Ordering::Relaxed);
     }

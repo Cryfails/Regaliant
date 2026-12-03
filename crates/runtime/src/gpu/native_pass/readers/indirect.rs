@@ -18,6 +18,7 @@ use super::types::{
 const PUBLICATION_RVA: u64 = 0xa237ee;
 const RANGE_RVA: u64 = 0xad8c77;
 const RETIRE_RVA: u64 = 0xade6cf;
+const RETIRE_CALL: u64 = 0xade6d6;
 const CULL_RVA: u64 = 0xa0d6e7;
 const ALLOC_SIZE_RVA: u64 = 0xa23ece;
 const ALLOC_RVA: u64 = 0xa23ed9;
@@ -59,14 +60,15 @@ const fn site(
     ReaderSite { code: Fingerprint { rva, len, hash }, abi, handler }
 }
 
-pub(super) static SITES: LazyLock<[ReaderSite<State>; 7]> = LazyLock::new(|| [
+pub(super) static SITES: LazyLock<[ReaderSite<State>; 8]> = LazyLock::new(|| [
     site(ALLOC_SIZE_RVA, 6, 0x5d699357d2d00279, SCALAR_ABI, capture_allocation_size),
     site(ALLOC_RVA, 8, 0xf1181f72802e1c01, SCALAR_ABI, capture_allocation),
     // +adb2f5 completes the writer before +adbef8 calls the publisher.
     // Both section stores (+a237e4 and +a237e9) precede this hook.
     site(PUBLICATION_RVA, 9, 0x67353f4b4cbeeab5, SCALAR_ABI, capture_publication),
     site(RANGE_RVA, 8, 0x3300918c9b9a0590, SCALAR_ABI, capture_range),
-    site(RETIRE_RVA, 7, 0x02dcf1349269e843, SCALAR_ABI, capture_retirement),
+    site(RETIRE_RVA, 7, 0x02dcf1349269e843, SCALAR_ABI, stage_retirement),
+    site(RETIRE_CALL, 5, 0x16560bbbac057752, SCALAR_ABI, capture_retirement),
     site(CULL_RVA, 9, 0x0e5e8ade3f90793d, Abi { xmm: 1, ..SCALAR_ABI }, capture_cull),
     *diagnostic::SITE,
 ]);
@@ -363,9 +365,24 @@ impl RecordCopy {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Retirement {
+    epoch: u64,
+    section: u64,
+    base: u64,
+    allocation: u64,
+    publication: u64,
+}
+
+impl Retirement {
+    fn matches(self, epoch: u64, section: u64, base: u64) -> bool {
+        (self.epoch, self.section, self.base) == (epoch, section, base)
+    }
+}
+
 struct Slot {
     current: Option<Publication>,
-    retired: Option<(u64, u64, u64)>,
+    retired: Option<Retirement>,
     bytes: [u8; COPY_CAPACITY],
 }
 
@@ -529,7 +546,7 @@ impl Publications {
                 return Err(Failure::Generation);
             }
             self.slot(section).try_update(|slot| {
-                if slot.retired == Some((generation, section, base)) {
+                if slot.retired.is_some_and(|retired| retired.matches(generation, section, base)) {
                     return Err(Failure::Retired);
                 }
                 let id = slot.current.filter(|id| id.section == section).ok_or(Failure::NoPublication)?;
@@ -545,21 +562,28 @@ impl Publications {
         result.inspect_err(|&reason| note_registration_refusal(reason))
     }
 
-    fn retire(&self, epoch: u64, section: u64, base: u64, count: bool) -> Result<bool, Failure> {
+    fn retire(
+        &self, epoch: u64, section: u64, base: u64, observed: Option<u64>, count: bool,
+    ) -> Result<bool, Failure> {
         self.slot(section).try_update(|slot| {
             if slot.current.is_some_and(|p| p.allocation.epoch > epoch) {
                 return Err(Failure::Generation);
             }
             let retiring = slot.current.filter(|id| id.section == section && id.allocation.epoch == epoch);
             if let Some(id) = retiring {
+                if id.allocation.base != base || observed.is_some_and(|generation| generation != id.generation) {
+                    return Err(Failure::Generation);
+                }
                 slot.current = None;
                 self.live.fetch_sub(1, Ordering::Relaxed);
-                slot.retired = Some((epoch, section, id.allocation.base));
+                slot.retired = Some(Retirement {
+                    epoch, section, base, allocation: id.allocation.generation, publication: id.generation,
+                });
                 if count {
                     sites::remove_registration_entry();
                 }
-            } else if slot.current.is_none_or(|p| p.allocation.epoch < epoch || p.section == section) {
-                slot.retired = Some((epoch, section, base));
+            } else if slot.current.is_none_or(|p| p.allocation.epoch < epoch) && slot.retired.is_none() {
+                slot.retired = Some(Retirement { epoch, section, base, allocation: 0, publication: 0 });
             }
             Ok(retiring.is_some())
         }).unwrap_or_else(|| {
@@ -578,7 +602,7 @@ impl Publications {
             return Err(Failure::Generation);
         }
         self.slot(id.section).try_update(|slot| {
-            if slot.retired == Some((id.allocation.epoch, id.section, id.allocation.base)) {
+            if slot.retired.is_some_and(|retired| retired.matches(id.allocation.epoch, id.section, id.allocation.base)) {
                 return Err(Failure::Retired);
             }
             if slot.current != Some(id) {
@@ -611,7 +635,10 @@ pub(super) fn cull_lifetime(copy: RecordCopy) -> super::cull::Lifetime {
             } else {
                 Lifetime::Unknown
             }
-        } else if slot.retired == Some((id.allocation.epoch, id.section, id.allocation.base)) {
+        } else if slot.retired.is_some_and(|retired| {
+            retired.matches(id.allocation.epoch, id.section, id.allocation.base)
+                && retired.allocation == id.allocation.generation && retired.publication == id.generation
+        }) {
             // The retire hook brackets the call, but it has no accepted GPU position.
             // A tombstone first seen after issue cannot prove retirement before issue.
             Lifetime::RetirementOrderUnknown
@@ -749,6 +776,7 @@ fn capture_publication(args: &HookArgs<'_>, reader: &Capture<State>) -> Result<(
         if count_now > allocation.count || Range::new(base, size as u64).is_none() {
             return Err(Failure::Bounds);
         }
+        BOOT_RECORDS_MAX.fetch_max(u64::from(count_now), Ordering::Relaxed);
         let timed = cost::timed_site(window);
         if timed {
             // Include valid sections too large to copy so the maximum can size the slot.
@@ -806,16 +834,52 @@ fn capture_range(args: &HookArgs<'_>, reader: &Capture<State>) -> Result<(), Cap
     Ok(())
 }
 
-fn capture_retirement(args: &HookArgs<'_>, reader: &Capture<State>) -> Result<(), CaptureFailure> {
+#[derive(Clone, Copy)]
+struct RetireIntent {
+    epoch: u64,
+    frame: u64,
+    section: u64,
+    base: u64,
+    publication: u64,
+}
+
+thread_local! {
+    static RETIRE_INTENT: Cell<Option<RetireIntent>> = const { Cell::new(None) };
+}
+
+fn stage_retirement(args: &HookArgs<'_>, reader: &Capture<State>) -> Result<(), CaptureFailure> {
     let Some(book) = PUBLICATIONS.get() else { return Ok(()); };
-    let epoch = args.epoch;
     let section = args.gpr(3);
     let base = checked_address(section, 0x40).and_then(|at| reader.read(at))
         .map(u64::from_le_bytes).map(|address| address & ADDRESS_MASK);
+    let intent = base.and_then(|base| {
+        let publication = book.slot(section).try_update(|slot| {
+            slot.current.filter(|id| id.section == section && id.allocation.base == base
+                && id.allocation.epoch == args.epoch).map_or(0, |id| id.generation)
+        })?;
+        Some(RetireIntent { epoch: args.epoch, frame: args.gpr(5), section, base, publication })
+    });
+    RETIRE_INTENT.set(intent);
+    Ok(())
+}
+
+fn capture_retirement(args: &HookArgs<'_>, _: &Capture<State>) -> Result<(), CaptureFailure> {
+    let Some(book) = PUBLICATIONS.get() else { return Ok(()); };
+    let epoch = args.epoch;
+    let section = args.gpr(3);
+    let base = args.gpr(6) & ADDRESS_MASK;
     let window = sites::epoch_relaxed();
-    match base.map(|base| book.retire(epoch, section, base, true)) {
-        Some(Ok(true)) if cost::timed_site(window) => RETIRED.add(window, 1),
-        None | Some(Err(_)) => { book.lost_epoch.fetch_max(epoch, Ordering::Release); }
+    let Some(intent) = RETIRE_INTENT.take().filter(|intent| {
+        (intent.epoch, intent.frame, intent.section, intent.base) == (epoch, args.gpr(5), section, base)
+    }) else {
+        // No joined generation may survive a missed destructive call.
+        book.invalidate_section(section, epoch);
+        failed(&PUBLICATION_FAILURES, window, Failure::Generation);
+        return Ok(());
+    };
+    match book.retire(epoch, section, base, Some(intent.publication), true) {
+        Ok(true) if cost::timed_site(window) => RETIRED.add(window, 1),
+        Err(reason) => failed(&PUBLICATION_FAILURES, window, reason),
         _ => {}
     }
     Ok(())
@@ -925,6 +989,7 @@ impl Count {
 static COPY_HITS: Count = Count::new();
 static COPY_BYTES: Count = Count::new();
 static COPY_RECORDS_MAX: Count = Count::new();
+static BOOT_RECORDS_MAX: AtomicU64 = AtomicU64::new(0);
 static COPY_TICKS: Count = Count::new();
 static RETIRED: Count = Count::new();
 static RETIRED_BEFORE_DRAW: Count = Count::new();
@@ -1044,7 +1109,7 @@ pub(in crate::gpu::native_pass) fn render(
     }
     let copies = COPY_HITS.get(epoch);
     let copy_bytes = COPY_BYTES.get(epoch);
-    let maximum = COPY_RECORDS_MAX.get(epoch);
+    let maximum = COPY_RECORDS_MAX.get(epoch).max(BOOT_RECORDS_MAX.load(Ordering::Relaxed));
     let copy_records_max = if complete && maximum != 0 { maximum.to_string() } else { "unavailable".into() };
     let ticks = COPY_TICKS.get(epoch);
     let hz = flightrec::frequency_hz();
@@ -1107,12 +1172,15 @@ mod tests {
         let frozen = book.record(reaching, 70, 7).unwrap();
         assert_eq!(frozen.words, [37, 1, 10, (-8i32) as u32, 55]);
         assert_eq!(book.record(reaching, 71, 7), Err(Failure::Bounds));
-        assert_eq!(book.retire(sites::REGISTRATION_GENERATION, publication.section, 0x4000, false), Ok(true));
+        assert_eq!(book.retire(sites::REGISTRATION_GENERATION, publication.section, 0x4000, Some(2), false), Ok(true));
         assert_eq!(book.record(reaching, 70, 7), Err(Failure::Retired));
         book.store(publication.section, sites::REGISTRATION_GENERATION, None, |_| Ok(Publication { generation: 3, ..publication })).unwrap();
         assert_eq!(book.record(reaching, 70, 7), Err(Failure::Generation));
         let replacement = book.draw_range(4, 7, publication.section, 0x4000, 71).unwrap();
-        assert_eq!(book.retire(sites::REGISTRATION_GENERATION, publication.section, 0x5000, false), Ok(true));
+        assert_eq!(book.retire(sites::REGISTRATION_GENERATION, publication.section, 0x4000, Some(2), false), Err(Failure::Generation));
+        assert_eq!(book.retire(sites::REGISTRATION_GENERATION, publication.section, 0x5000, Some(3), false), Err(Failure::Generation));
+        assert_eq!(book.draw_range(4, 7, publication.section, 0x4000, 71), Ok(replacement));
+        assert_eq!(book.retire(sites::REGISTRATION_GENERATION, publication.section, 0x4000, Some(3), false), Ok(true));
         assert_eq!(book.record(replacement, 70, 7), Err(Failure::Retired));
         assert_eq!(frozen.words[3] as i32, -8);
     }

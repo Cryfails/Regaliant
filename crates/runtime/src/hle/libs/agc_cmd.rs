@@ -344,7 +344,9 @@ unsafe fn write_data(cb: u64, compute: bool, dst: u32, cache_policy: u32, addr: 
     let control = (sel << 8) | ((increment & 1) << 16) | (confirm << 20) | ((cache_policy & 3) << 25) | (engine << 30);
     let mut v = vec![hdr(op::WRITE_DATA, 3 + n, compute), control, lo(addr), hi(addr)];
     v.extend_from_slice(unsafe { std::slice::from_raw_parts(data, n as usize) });
-    emit(cb, &v)
+    let packet = emit(cb, &v);
+    crate::gpu::native_pass::readers::finish_acb_signal(cb, addr, data as u64, n, packet);
+    packet
 }
 
 // ---- COPY_DATA: dw1 = src_sel | dst_sel<<8 | src_cp<<13 | count_sel<<16 |

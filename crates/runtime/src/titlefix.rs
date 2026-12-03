@@ -1029,6 +1029,8 @@ mod observe_tests {
                 println!("{line}");
             }
             assert!(result.status.success(), "{stderr}");
+            assert!(stderr.lines().any(|line| line.contains("NPASS ARENA installed=")
+                && line.contains(" refused=0 ")), "{stderr}");
             return;
         }
         let bytes = std::fs::read(path).unwrap();

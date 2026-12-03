@@ -582,6 +582,7 @@ impl Drop for Execution {
         packets.sort_unstable_by_key(|p| (p.span, p.start));
         let mut members = self.members.finish();
         members.sort_unstable_by_key(|(span, member, _)| (*span, member.occurrence.packet_offset));
+        let mut cull_writers = super::readers::cull::Writers::default();
         for (index, span) in self.submitted.spans.iter().enumerate() {
             if span.accepted_ordinal != self.ordinal || span.walk.id.epoch == 0
                 || self.start > span.walk.bytes.start
@@ -614,7 +615,6 @@ impl Drop for Execution {
             let join = join_positions(bits, &span.walk.issues, packets, &members, span.accepted.start, failure);
             let cull_epoch = span.walk.id.epoch;
             let cull = super::readers::cull::armed(cull_epoch);
-            let mut cull_writers = super::readers::cull::Writers::default();
             if self.order.is_some() || cull {
                 for &(upper, lower) in &join.pairs {
                     let offset = members[lower].occurrence.packet_offset;

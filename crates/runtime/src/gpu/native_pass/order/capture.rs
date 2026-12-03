@@ -317,6 +317,7 @@ pub(in crate::gpu::native_pass) fn accept(
     } else {
         None
     };
+    drop(_timer);
     if accepted.is_some() {
         if let Some(reader) = attempt.reader {
             let _timer = PhaseTimer::start(Phase::Retire, reader.epoch);

@@ -248,6 +248,8 @@ pub(in crate::gpu::native_pass) struct Projection {
     pub(in crate::gpu::native_pass) indirect: Option<indirect::RecordCopy>,
     deferred: Option<Handle<Deferred>>,
     pub(super) cull_seal: Option<super::cull::PublicationSeal>,
+    pub(super) indirect_failure: Option<A10Failure>,
+    cull_epoch: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -276,7 +278,10 @@ impl Projection {
     }
 
     fn resolve(&mut self, memory: &GameMemory<'_>) -> bool {
-        self.cull_seal = self.indirect.and_then(super::cull::seal_publication);
+        self.cull_epoch = super::cull::capture_epoch();
+        if self.cull_epoch != 0 {
+            self.cull_seal = self.indirect.map(|copy| super::cull::seal_publication(self.cull_epoch, copy));
+        }
         let Some(epoch) = self.deferred.as_ref().map(|deferred| deferred.epoch) else { return true };
         let _cost = PhaseTimer::start(Phase::Submission, epoch);
         let deferred = self.deferred.take().unwrap();
@@ -344,7 +349,7 @@ fn project_with_gates(walk: &WalkVersions, bit: u16, member: Option<&IssueVersio
     };
     let frozen = match frozen {
         Ok(member) => member,
-        Err(trace) => return Some(Projection { values: Values::Uniform { trace, gates }, generation: None, indirect: None, deferred: None, cull_seal: None }),
+        Err(trace) => return Some(Projection { values: Values::Uniform { trace, gates }, generation: None, indirect: None, deferred: None, cull_seal: None, indirect_failure: None, cull_epoch: 0 }),
     };
     let mut deferred = false;
     let mut indirect = None;
@@ -378,12 +383,14 @@ fn project_with_gates(walk: &WalkVersions, bit: u16, member: Option<&IssueVersio
     } else {
         None
     };
-    Some(Projection { values: Values::Fields(values), generation: Some(frozen.state.generation), indirect, deferred, cull_seal: None })
+    Some(Projection { values: Values::Fields(values), generation: Some(frozen.state.generation), indirect, deferred, cull_seal: None, indirect_failure: frozen.indirect.err(), cull_epoch: 0 })
 }
 
 impl super::super::predict::SubmissionInput for Option<Projection> {
     fn reads_indirect(&self) -> bool {
-        self.is_some()
+        // The settle comparison has no accepted coverage yet at this edge.
+        // Keep the existing submit snapshot available during cull validation.
+        self.as_ref().is_some_and(|projection| projection.cull_epoch == 0)
     }
 
     fn resolve(&mut self, memory: &GameMemory<'_>) {

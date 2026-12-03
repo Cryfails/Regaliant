@@ -477,7 +477,8 @@ impl<T: Clone + Default> Book<T> {
         let index = (hash(encoder) >> (64 - ENCODER_BUCKETS.ilog2())) as usize;
         self.slots[index].try_update(|slots| {
             let entry = slots.iter().flatten().find(|entry| {
-                entry.seen.epoch == epoch && entry.seen.encoder == encoder && entry.seen.cb == cb
+                entry.seen.epoch == epoch && entry.seen.encoder == encoder
+                    && (entry.seen.cb == 0 || entry.seen.cb == cb)
             })?;
             Some(Lifetime::new(epoch, encoder, cb, entry.state.generation))
         }).ok_or_else(|| Loss::Busy.into())
@@ -488,7 +489,8 @@ impl<T: Clone + Default> Book<T> {
         self.slots[index].try_update(|slots| {
             if let Some(slot) = slots.iter_mut().find(|slot| slot.as_ref().is_some_and(|entry| {
                 entry.seen.epoch == ticket.epoch && entry.seen.encoder == ticket.encoder
-                    && entry.seen.cb == ticket.cb && entry.state.generation == ticket.generation
+                    && (entry.seen.cb == 0 || entry.seen.cb == ticket.cb)
+                    && entry.state.generation == ticket.generation
             })) {
                 *slot = None;
                 self.occupied.fetch_sub(1, Relaxed);

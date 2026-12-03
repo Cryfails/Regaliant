@@ -133,7 +133,6 @@ pub(in crate::gpu::native_pass) fn diversion_addresses(site: usize) -> (u64, u64
 pub(in crate::gpu::native_pass) fn prepare(epoch: u64, slots: usize) {
     CUTS.get_or_init(|| (0..slots).map(|_| MeasurementSlot::new()).collect());
     readers::prepare_book(epoch);
-    readers::prepare_projection();
     for cell in DIVERSION.iter().flatten().chain(HANDLER.iter().flatten()).chain(PHASES.iter().flatten()) {
         cell.store(0, Relaxed);
     }

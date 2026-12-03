@@ -208,9 +208,9 @@ pub(in crate::gpu::native_pass) struct Draw {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::gpu::native_pass) enum Lifetime {
     Unknown,
+    RetirementOrderUnknown,
     #[cfg(test)]
     Retired,
-    RetirementOrderUnknown,
     Live(u64),
 }
 
@@ -484,19 +484,19 @@ pub(super) struct PublicationSeal {
     backing: Option<Backing>,
 }
 
-pub(super) fn seal_publication(copy: RecordCopy) -> Option<PublicationSeal> {
-    let epoch = EPOCH.load(Relaxed);
-    if epoch == 0 { return None; }
+pub(super) fn capture_epoch() -> u64 { EPOCH.load(Relaxed) }
+
+pub(super) fn seal_publication(epoch: u64, copy: RecordCopy) -> PublicationSeal {
     let (_, bytes, mapping, allocation, _) = copy.cull_publication();
-    Some(PublicationSeal {
+    PublicationSeal {
         epoch, lifetime: super::indirect::cull_lifetime(copy),
         backing: backing(copy.base, bytes, mapping, allocation),
-    })
+    }
 }
 
 #[derive(Default)]
 pub(in crate::gpu::native_pass) struct Writers {
-    frame: Option<u32>,
+    frame: Option<(u64, u32)>,
     ranges: Vec<WriteRange>,
     loss: bool,
     full: bool,
@@ -504,8 +504,8 @@ pub(in crate::gpu::native_pass) struct Writers {
 
 impl Writers {
     fn for_frame(&mut self, epoch: u64, frame: u32) {
-        if self.frame == Some(frame) { return; }
-        self.frame = Some(frame);
+        if self.frame == Some((epoch, frame)) { return; }
+        self.frame = Some((epoch, frame));
         self.loss = false;
         self.full = false;
         self.ranges.clear();
@@ -553,7 +553,12 @@ impl Writers {
         };
         let position = Position::from(receipt.key);
         let Some((copy, captured)) = projection.and_then(|p| p.indirect.zip(p.cull_seal)) else {
-            gap(epoch, Gap::Publication, None, None, Some(position));
+            let reason = match projection.and_then(|p| p.indirect_failure) {
+                Some(super::indirect::Failure::Retired) => Gap::Retired,
+                Some(super::indirect::Failure::Remapped) => Gap::Remapped,
+                _ => Gap::Publication,
+            };
+            gap(epoch, reason, None, None, Some(position));
             return;
         };
         let (section, bytes, _, _, publication) = copy.cull_publication();

@@ -1,4 +1,5 @@
 mod order_sites;
+pub(crate) use order_sites::finish_acb_signal;
 pub(in crate::gpu::native_pass) mod proof;
 mod pool;
 mod projection;

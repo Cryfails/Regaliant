@@ -26,7 +26,7 @@ pub(super) fn sites() -> Sites {
             site(fingerprint(0x913136, 8, 0xa016a33e6632ed6a), finish_copy),
             site(fingerprint(0x91509e, 8, 0x1c0fcaa79b520927), finish_copy),
             site(fingerprint(0x1d18be8, 7, 0xd970d4d86d2035d8), signal),
-            site(fingerprint(0x1d18f4f, 11, 0xaa34b0d460ceec7c), signal),
+            site(fingerprint(0x1d18f4a, 5, 0x774c0d22ce956550), stage_acb_signal),
             site(fingerprint(0xada5fa, 8, 0x9c96e69cd575a319), cull),
             site(fingerprint(0xadaaa4, 8, 0xf55836e7f151939f), cull),
         ],
@@ -90,7 +90,7 @@ pub(super) fn callers(rva: u64) -> &'static [Fingerprint] {
             fingerprint(0x912926, 0x27, 0xb9906cd95632225d),
             fingerprint(0x912c42, 0x27, 0xb83120f07060a885),
         ] },
-        0x1d18f4f => const { &[
+        0x1d18f4a => const { &[
             fingerprint(0xaac918, 0x10, 0x2c8e6e93798a7bb7),
             fingerprint(0x915257, 0x24, 0xd8688adee568f9fe),
             fingerprint(0x1d18f2e, 0x25, 0x8f5aa454218ff527),
@@ -221,20 +221,68 @@ fn finish_copy(args: &HookArgs<'_>) -> Result<bool, Loss> {
 fn signal(args: &HookArgs<'_>) -> Result<bool, Loss> {
     let rbp = args.gpr(5);
     let caller = return_site(rbp.checked_add(8).ok_or(Loss::Mapping)?).ok_or(Loss::Mapping)?;
-    let (object, label) = if args.site == 0x1d18be8 {
-        if !matches!(caller, 0x91294d | 0x912c69) { return Ok(false); }
-        (args.gpr(12), order::word(rbp.checked_sub(0x60).ok_or(Loss::Mapping)?).ok_or(Loss::Mapping)?)
-    } else {
-        if caller != 0x91527b { return Ok(false); }
-        let parent = order::word(rbp).ok_or(Loss::Mapping)?;
-        let outer = return_site(parent.checked_add(8).ok_or(Loss::Mapping)?).ok_or(Loss::Mapping)?;
-        if outer != 0xaac928 { return Ok(false); }
-        (args.gpr(14), args.gpr(3))
-    };
+    if !matches!(caller, 0x91294d | 0x912c69) { return Ok(false); }
+    let object = args.gpr(12);
+    let label = order::word(rbp.checked_sub(0x60).ok_or(Loss::Mapping)?).ok_or(Loss::Mapping)?;
     let value = order::word(rbp.checked_sub(0x38).ok_or(Loss::Mapping)?).ok_or(Loss::Mapping)?;
     if label == 0 || label & 7 != 0 || args.gpr(0) == 0 { return Err(Loss::Mapping); }
     record_site(args.epoch, Event::Signal, object, args.gpr(0), 24, args.site,
         [label, value, u64::MAX, 8])
+}
+
+#[derive(Clone, Copy)]
+struct AcbSignal {
+    epoch: u64,
+    object: u64,
+    generation: u64,
+    producer: u64,
+    label: u64,
+    data: u64,
+    value: u64,
+}
+
+thread_local! {
+    static ACB_SIGNAL: Cell<Option<AcbSignal>> = const { Cell::new(None) };
+}
+
+fn stage_acb_signal(args: &HookArgs<'_>) -> Result<bool, Loss> {
+    ACB_SIGNAL.set(None);
+    // The epilogue at +1d18f53 is also reached without this WRITE_DATA.
+    // Keep the original call/return and finish from the actual packet emit.
+    let rbp = args.gpr(5);
+    if return_site(rbp.checked_add(8).ok_or(Loss::Mapping)?) != Some(0x91527b) {
+        return Ok(false);
+    }
+    let parent = order::word(rbp).ok_or(Loss::Mapping)?;
+    if return_site(parent.checked_add(8).ok_or(Loss::Mapping)?) != Some(0xaac928) {
+        return Ok(false);
+    }
+    let object = args.gpr(7);
+    let label = args.gpr(1);
+    let data = rbp.checked_sub(0x38).ok_or(Loss::Mapping)?;
+    if label == 0 || label & 7 != 0 || args.gpr(8) != data || args.gpr(9) != 2 {
+        return Err(Loss::Mapping);
+    }
+    let (generation, _, _) = order::generation(args.epoch, object).ok_or(Loss::Generation)?;
+    let producer = span::producer().ok_or(Loss::MissedObservation)?;
+    let value = order::word(data).ok_or(Loss::Mapping)?;
+    ACB_SIGNAL.set(Some(AcbSignal { epoch: args.epoch, object, generation, producer, label, data, value }));
+    Ok(true)
+}
+
+pub(crate) fn finish_acb_signal(object: u64, label: u64, data: u64, words: u32, packet: u64) {
+    let epoch = order::epoch();
+    if epoch == 0 { return; }
+    let Some(signal) = ACB_SIGNAL.take().filter(|stamp| stamp.epoch == epoch) else { return; };
+    let _cost = super::super::cost::reader::PhaseTimer::start(super::super::cost::reader::Phase::OrderImport, epoch);
+    if (object, label, data, words) != (signal.object, signal.label, signal.data, 2)
+        || packet == 0 || span::producer() != Some(signal.producer)
+        || order::generation(epoch, object).map(|(id, _, _)| id) != Some(signal.generation)
+        || record_site(epoch, Event::Signal, object, packet, 24, 0x1d18f4f,
+            [label, signal.value, u64::MAX, 8]).is_err()
+    {
+        order::lose(epoch);
+    }
 }
 
 fn cull(args: &HookArgs<'_>) -> Result<bool, Loss> {

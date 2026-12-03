@@ -159,7 +159,7 @@ pub(super) fn index_range(index: Option<(u64, u32, u32)>, record: Option<[u32; 5
 }
 
 #[derive(Clone, Copy)]
-struct IndexProbe { range: IndexRange, answer: Option<Answer>, compared: bool, different: bool }
+struct IndexProbe { range: IndexRange, answer: Option<Answer>, reached: bool, compared: bool, different: bool }
 #[derive(Clone, Copy)]
 struct IndexMember { run: usize, range_slot: Result<Option<usize>, Reason> }
 struct Scratch {
@@ -194,10 +194,10 @@ impl Scratch {
                     union.range.base = union.range.base.min(range.base);
                     union.range.bytes = end - union.range.base;
                 } else {
-                    self.unions.push((run, IndexProbe { range, answer: None, compared: false, different: false }));
+                    self.unions.push((run, IndexProbe { range, answer: None, reached: false, compared: false, different: false }));
                 }
                 self.ranges.iter().position(|p| p.range == range).unwrap_or_else(|| {
-                    self.ranges.push(IndexProbe { range, answer: None, compared: false, different: false });
+                    self.ranges.push(IndexProbe { range, answer: None, reached: false, compared: false, different: false });
                     self.ranges.len() - 1
                 })
             }));
@@ -211,6 +211,11 @@ impl Scratch {
         self.unions.clear();
         self.ranges.clear();
     }
+    fn reach_index(&mut self, member: usize) {
+        if let Some(IndexMember { range_slot: Ok(Some(slot)), .. }) = self.index_members.get(member) {
+            self.ranges[*slot].reached = true;
+        }
+    }
 }
 
 type Walk = (u64, u64, u64); // epoch, producer, serial
@@ -221,6 +226,7 @@ struct Part {
     last: usize,
     worker: bool,
     bound: u64,
+    shortened: bool,
     members: u64,
     reason: Option<Reason>,
     reasons: u64,
@@ -308,6 +314,7 @@ impl Chunk {
                 if end != local.end { local.flush(); }
             } else if let Some(part) = &mut local.part {
                 if part.bound > end {
+                    part.shortened = true;
                     part.refuse(Reason::IndexPart);
                     part.union_refused = true;
                 }
@@ -351,7 +358,7 @@ pub(super) fn start_part(walk: Walk, address: u64, first: usize, worker: bool, p
         maximum(INDEX_HIGH, l.scratch.as_ref().map_or(0, |s| s.index_members.len()) as u64);
         if full { add(INDEX_FULL, 1); }
         let mut part = Part {
-            walk, address, first, last: first, worker, bound: l.end, members: 0,
+            walk, address, first, last: first, worker, bound: l.end, shortened: false, members: 0,
             reason: None, reasons: 0, batch: None, placement: None, config: rres::PlaceConfig::read(),
             depth: None, began: false, used_begin: false, moved: false, unit_count: 0,
             old_ticks: 0, try_ticks: 0, begin_ticks: 0, lookups: 0, hits: 0,
@@ -377,6 +384,7 @@ pub(super) fn member(walk: Walk, i: usize, at: u64) {
             p.last = i;
             p.members += 1;
             p.repeat_source = l.repeat_source;
+            if let Some(s) = &mut l.scratch { s.reach_index(i - p.first); }
             l.at = if l.scratch.is_some() { at } else { 0 };
         }
     });
@@ -899,6 +907,7 @@ impl Local {
         self.at = 0;
         let Some(p) = self.part.take() else { return; };
         if p.walk.0 != EPOCH.load(Relaxed) { return; }
+        details::ranges(&p, self.scratch.as_deref());
         add(MEMBERS, p.members);
         maximum(MEMBERS_MAX, p.members);
         if !p.worker { add(MEMBERS_MAIN, p.members); }
@@ -949,6 +958,8 @@ impl Local {
 
 mod report;
 pub(super) use report::render;
+mod details;
+pub(super) use details::arm as arm_ranges;
 
 #[cfg(test)]
 mod tests;

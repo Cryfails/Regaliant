@@ -51,7 +51,7 @@ struct Close {
 }
 
 // One writer per sequence number. Reporting may skip a detail whose writer is still in flight.
-struct Detail<T>(
+pub(super) struct Detail<T>(
     std::cell::UnsafeCell<std::mem::MaybeUninit<T>>,
     std::sync::atomic::AtomicBool,
 );
@@ -65,13 +65,13 @@ impl<T: Copy> Default for Detail<T> {
     }
 }
 impl<T: Copy> Detail<T> {
-    fn save(&self, value: T) {
+    pub(super) fn save(&self, value: T) {
         unsafe {
             (*self.0.get()).write(value);
         }
         self.1.store(true, Release);
     }
-    fn read(&self) -> Option<T> {
+    pub(super) fn read(&self) -> Option<T> {
         self.1
             .load(Acquire)
             .then(|| unsafe { (*self.0.get()).assume_init_read() })

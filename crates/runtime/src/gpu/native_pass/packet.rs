@@ -475,6 +475,7 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, si
         pool.arm_w_parts(epoch);
         totals.rres_owner.reset();
         super::rres_w::reset(epoch);
+        super::rres_w::arm_ranges(epoch);
     }
     if rres_w2 { super::rres_w::reset(epoch); }
     if rres_w || rres_w2 { pool.w_batch_losses.store(epoch << 32, Relaxed); }

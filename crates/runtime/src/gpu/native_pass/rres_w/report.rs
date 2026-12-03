@@ -10,6 +10,7 @@ pub(in crate::gpu::native_pass) fn render(out: &mut String, label: &str, view: O
     let losses = super::super::packet::rres_batch_losses(EPOCH.load(Relaxed));
     let _ = writeln!(out, "NPASS RRES_BATCH_LOSS label={label} view={view} batches={losses}");
     let (walks, parts, members) = (t[WALKS], t[PARTS], t[MEMBERS]);
+    details::render(out, label, &view, EPOCH.load(Relaxed), parts);
     let (parts_main_cp, members_main_cp) = (t[PARTS_MAIN], t[MEMBERS_MAIN]);
     let (members_per_part_max, parts_per_walk_max) = (t[MEMBERS_MAX], t[PARTS_MAX]);
     let _ = writeln!(out, "NPASS RRES_PART label={label} view={view} walks={walks} parts={parts} members={members} parts_main_cp={parts_main_cp} members_main_cp={members_main_cp} members_per_part_max={members_per_part_max} parts_per_walk_max={parts_per_walk_max}");

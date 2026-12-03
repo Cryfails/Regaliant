@@ -10730,9 +10730,19 @@ impl Cp {
     }
 
     fn set_range(&mut self, space: Space, first: u32, n: u64, p: &dyn Fn(u64) -> u32) {
+        let census = self.setter_packet(space);
         for i in 1..n {
-            self.set_reg(space, first + (i - 1) as u32, p(i));
+            let register = first + (i - 1) as u32;
+            let value = p(i);
+            if let Some(packet) = &census { packet.write(space, register, value); }
+            self.set_reg(space, register, value);
         }
+    }
+
+    #[inline]
+    fn setter_packet(&self, space: Space) -> Option<super::native_pass::setters::Packet> {
+        if space == Space::Sh || self.scout || self.core2 || self.core2_rec { return None; }
+        super::native_pass::setters::Packet::begin()
     }
 
     /// Our indirect register packets: memory holds `n` {offset, value} pairs.
@@ -10750,9 +10760,12 @@ impl Cp {
         if super::flipw::on() {
             super::flipw::read(super::flipw::K_REGS, a, 8 * n as u64, false, None);
         }
+        let census = self.setter_packet(space);
         for i in 0..n as u64 {
             let (o, v) = unsafe { (rd32(a + 8 * i), rd32(a + 8 * i + 4)) };
-            self.set_reg(space, o & 0xFFFF, v);
+            let register = o & 0xFFFF;
+            if let Some(packet) = &census { packet.write(space, register, v); }
+            self.set_reg(space, register, v);
         }
     }
 
@@ -10856,9 +10869,10 @@ impl Cp {
                 }
             }
             0 => {
+                let census = self.setter_packet(Space::Ctx);
                 for i in 0..count {
                     let r = (a as u32).wrapping_add(if no_incr { 0 } else { 4 * i as u32 });
-                    self.write_reg_addr(r, p(3 + i));
+                    self.write_reg_addr(r, p(3 + i), census.as_ref());
                 }
             }
             _ => {
@@ -10870,15 +10884,17 @@ impl Cp {
         }
     }
 
-    fn write_reg_addr(&mut self, r: u32, v: u32) {
-        match r {
-            0x28000..=0x2FFFF => self.set_reg(Space::Ctx, (r - CTX_BASE) / 4, v),
-            0xB000..=0xBFFF => self.set_reg(Space::Sh, (r - SH_BASE) / 4, v),
-            0x30000..=0x3FFFF => self.set_reg(Space::Uc, (r - UC_BASE) / 4, v),
+    fn write_reg_addr(&mut self, r: u32, v: u32, census: Option<&super::native_pass::setters::Packet>) {
+        let (space, index) = match r {
+            0x28000..=0x2FFFF => (Space::Ctx, (r - CTX_BASE) / 4),
+            0xB000..=0xBFFF => (Space::Sh, (r - SH_BASE) / 4),
+            0x30000..=0x3FFFF => (Space::Uc, (r - UC_BASE) / 4),
             // Dword-index form (MMIO offsets).
-            _ if r < 0x10000 => self.write_reg_addr(r * 4, v),
-            _ => {}
-        }
+            _ if r < 0x10000 => return self.write_reg_addr(r * 4, v, census),
+            _ => return,
+        };
+        if let Some(packet) = census { packet.write(space, index, v); }
+        self.set_reg(space, index, v);
     }
 
     fn copy_data(&mut self, p: &dyn Fn(u64) -> u32) {
@@ -10939,7 +10955,8 @@ impl Cp {
                 if obs::history(obs::group::LOWER) {
                     obs::execution::side_effect(op::COPY_DATA.into(), &[src.into(), dst.into(), src_v, dst_a, 4, v]);
                 }
-                self.write_reg_addr(dst_a as u32, v as u32);
+                let census = self.setter_packet(Space::Ctx);
+                self.write_reg_addr(dst_a as u32, v as u32, census.as_ref());
             }
             _ => {
                 obs::execution::note_disposition(obs::code::kind::SIDE_EFFECT, obs::code::disposition::UNSUPPORTED);

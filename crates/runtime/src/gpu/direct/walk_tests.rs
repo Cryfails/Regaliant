@@ -650,8 +650,8 @@ fn e8_nine_recorders_share_one_immutable_store_and_merge_totals() {
 #[test]
 fn source_report_distinguishes_console_game_host_and_unreadable() {
     assert_eq!(
-        default_line(DEFAULTS[0]),
-        "NPASS C2_DEFAULT field=pipeline.primitive_restart class=unreadable source=\"class_d_awaiting_split\""
+        default_line(DEFAULTS[4]),
+        "NPASS C2_DEFAULT field=raster.depth_clip class=unreadable source=\"depth_clip_card_order_pending\""
     );
     let row = |source| DefaultRow {
         field: "example",

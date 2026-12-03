@@ -288,10 +288,11 @@ fn drain(
     mut witness_counts: Option<&mut (super::rank::Ranking, super::runs::Runs)>,
     reader_capture: bool,
     lower_draw: bool,
+    setters: super::setters::Summary,
 ) -> Counts {
     let mut counts = Counts::new();
     if reader_capture {
-        counts.readers.enable(lower_draw);
+        counts.readers.enable(lower_draw, setters);
     }
     let Some(inbox) = INBOX.get() else { return counts };
     let mut completed: Vec<_> = inbox.iter().filter_map(|slot| {
@@ -632,11 +633,12 @@ pub(super) struct ReportCost {
 }
 
 pub(super) fn render(
-    epoch: u64, label: &str, enabled: bool, reader_capture: bool, lower_draw: bool, flips: usize, complete: bool, rows: &mut String,
+    epoch: u64, label: &str, enabled: bool, reader_capture: bool, lower_draw: bool, flips: usize, complete: bool,
+    setters: super::setters::Summary, rows: &mut String,
 ) -> ReportCost {
     let start = crate::gpu::flightrec::now();
     let mut witness_counts = enabled.then(|| (super::rank::Ranking::new(), super::runs::Runs::default()));
-    let counts = drain(epoch, witness_counts.as_mut(), reader_capture, lower_draw);
+    let counts = drain(epoch, witness_counts.as_mut(), reader_capture, lower_draw, setters);
     if let Some((ranking, runs)) = witness_counts {
         ranking.render(label, rows);
         runs.render(label, rows);

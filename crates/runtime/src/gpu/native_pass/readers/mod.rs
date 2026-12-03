@@ -150,6 +150,7 @@ pub(super) struct WalkVersions {
     epoch: u64,
     title: WalkTitle,
     shader_diagnostics: bool,
+    polygon_mode: Option<u32>,
     pub(super) entry: MemberState,
     members: Vec<IssueVersion>,
     indirect: Option<DrawRange>,
@@ -162,14 +163,16 @@ fn unavailable(reason: state::Loss) -> TraceId {
 }
 
 impl WalkVersions {
-    pub(super) fn enter(epoch: u64, title: WalkTitle, mapping: u64, producer: u64) -> Option<Self> {
+    pub(super) fn enter(
+        epoch: u64, title: WalkTitle, mapping: u64, producer: u64, memory: &super::game::GameMemory<'_>,
+    ) -> Option<Self> {
         if sites::epoch() != epoch || epoch == 0 {
             return None;
         }
         let _cost = PhaseTimer::start(Phase::EntrySnapshot, epoch);
         let entry = snapshot(epoch, title.encoder, title.cb, mapping, producer, 0xad8bc0);
         Some(Self {
-            epoch, title, entry, members: Vec::new(), indirect: None, shader_diagnostics: !optional_site_disabled(0x1d10b90),
+            epoch, title, entry, polygon_mode: super::game::read_shadow_polygon_mode(memory, title.context), members: Vec::new(), indirect: None, shader_diagnostics: !optional_site_disabled(0x1d10b90),
         })
     }
 
@@ -250,6 +253,7 @@ struct Deferred {
     state: state::Snapshot<GroupStates>,
     entry: state::Snapshot<GroupStates>,
     fields: Vec<usize>,
+    polygon_mode: Option<u32>,
 }
 
 impl Projection {
@@ -258,7 +262,7 @@ impl Projection {
         let _cost = PhaseTimer::start(Phase::Submission, epoch);
         let deferred = self.deferred.take().unwrap();
         let member = FrozenMember {
-            walk: deferred.title, bit: deferred.bit, state: &deferred.state, entry: &deferred.entry, shader_modifier: None, indirect: Err(A10Failure::NoRange),
+            walk: deferred.title, bit: deferred.bit, state: &deferred.state, entry: &deferred.entry, polygon_mode: deferred.polygon_mode, shader_modifier: None, indirect: Err(A10Failure::NoRange),
         };
         for (i, field) in fields().enumerate() {
             if deferred.fields.contains(&i) && let Some(resolve) = field.resolve {
@@ -274,7 +278,7 @@ fn project(walk: &WalkVersions, bit: u16, member: Option<&IssueVersion>) -> Opti
     }
     let frozen = match (member, &walk.entry) {
         (Some(issue), Ok(entry)) => issue.state.as_ref().map(|state| FrozenMember {
-            walk: walk.title, bit, state, entry, shader_modifier: issue.modifier, indirect: issue.indirect,
+            walk: walk.title, bit, state, entry, polygon_mode: walk.polygon_mode, shader_modifier: issue.modifier, indirect: issue.indirect,
         }).map_err(|trace| *trace),
         (_, Err(trace)) => Err(*trace),
         (None, _) => Err(TraceId { reason: "no_title_issue", next_rva: 0xad8f11 }),
@@ -311,7 +315,7 @@ fn project(walk: &WalkVersions, bit: u16, member: Option<&IssueVersion>) -> Opti
     let generation = frozen.as_ref().ok().map(|member| member.state.generation);
     let deferred = frozen.ok().filter(|_| !deferred.is_empty()).map(|member| Deferred {
         epoch: walk.epoch, title: member.walk, bit: member.bit, state: member.state.clone(),
-        entry: member.entry.clone(), fields: deferred,
+        entry: member.entry.clone(), fields: deferred, polygon_mode: member.polygon_mode,
     });
     Some(Projection { values, generation, indirect, deferred })
 }

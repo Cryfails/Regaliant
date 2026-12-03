@@ -376,6 +376,12 @@ pub(super) struct IndexCache {
     pub(super) width_selector: u8,
 }
 
+pub(super) fn read_shadow_polygon_mode(memory: &GameMemory<'_>, context: u64) -> Option<u32> {
+    let renderer = u64::from_le_bytes(memory.scalar::<8>(context, 0x68)?);
+    let wireframe = memory.scalar::<1>(renderer, 0xd86)?[0] != 0;
+    Some(if wireframe { 0x20 } else { 0x40 })
+}
+
 pub(super) fn read_index_cache(memory: &GameMemory<'_>, encoder: u64) -> GameField<IndexCache> {
     let value = (|| {
         let force = memory.scalar::<1>(encoder, 8)?[0] & 1 != 0;

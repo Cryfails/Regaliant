@@ -30,7 +30,7 @@ pub(super) fn resolved_defaults() -> [DefaultRow; 10] {
             5 => u64::MAX,
             _ => 0,
         };
-        row.source = DefaultSource::ConsoleReset { value, source: "test console register" };
+        row.source = DefaultSource::HostConstant { value, why: "synthetic fixed state" };
     }
     rows
 }
@@ -117,7 +117,7 @@ impl Fixture {
     pub fn walk(&self) -> NativeWalk<'_> {
         NativeWalk {
             family: self.family, identity: self.identity, technique: self.technique, state: self.state,
-            defaults: &[], materials: &self.materials, runs: &self.runs, members: &self.members,
+            defaults: &[], setter_census: Default::default(), materials: &self.materials, runs: &self.runs, members: &self.members,
         }
     }
 
@@ -134,13 +134,19 @@ fn assert_refused(fixture: &Fixture, field: &'static str) {
 }
 
 #[test]
-fn r1_consumed_fields_fail_closed_and_each_waiting_row_has_its_own_reason() {
+fn r1_consumed_fields_fail_closed_without_readers_or_census() {
     let fixture = Fixture::new(2);
     for (i, row) in DEFAULTS.iter().enumerate() {
         let mut table = resolved_defaults();
         table[i] = *row;
         let result = derive(&fixture.walk(), &table, &mut [], &mut []);
-        assert_eq!(result.err(), Some(NotOwned::at(row.field, "class_d_awaiting_split", 0)));
+        let expected = match row.source {
+            DefaultSource::ConsoleReset { .. } => "console_reset_census_off",
+            DefaultSource::GameWord { .. } => "constructor_word_unavailable",
+            DefaultSource::Unreadable(reason) => reason,
+            DefaultSource::HostConstant { .. } => continue,
+        };
+        assert_eq!(result.err(), Some(NotOwned::at(row.field, expected, 0)));
     }
     macro_rules! missing {
         ($($($field:ident).+ => $name:literal),+ $(,)?) => {$({

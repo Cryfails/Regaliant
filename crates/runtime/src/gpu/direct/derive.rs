@@ -124,15 +124,28 @@ fn check_stream(stream: VertexStream, inline: [u32; 4], ordinary: bool) -> Resul
     Err(NotOwned::at("stream.selection", reason, 0xa23318))
 }
 
-fn default_word(state: DefaultState, defaults: &[DefaultWord], table: &[DefaultRow; 10]) -> Result<u64, NotOwned> {
+fn default_word(state: DefaultState, walk: &NativeWalk<'_>, table: &[DefaultRow; 10]) -> Result<u64, NotOwned> {
     let row = table[state as usize];
     match row.source {
         DefaultSource::GameWord { field, .. } => {
-            let word = defaults.iter().find(|word| word.field == field)
+            let word = walk.defaults.iter().find(|word| word.field == field)
                 .ok_or(NotOwned::at(field, "constructor_word_unavailable", 0))?;
-            title(word.value, field)
+            let value = title(word.value, field)?;
+            if !matches!(state, DefaultState::PolygonMode) { return Ok(value); }
+            match value {
+                0x40 => Ok(0),
+                0x20 => Ok(1),
+                _ => Err(NotOwned::at(field, "polygon_mode_unsupported", 0x902350)),
+            }
         }
-        DefaultSource::ConsoleReset { value, .. } | DefaultSource::HostConstant { value, .. } => Ok(value),
+        DefaultSource::ConsoleReset { value, source } => {
+            let reset = super::super::setters::Field::for_state(row.field)
+                .filter(|field| field.reset() == (value, source))
+                .ok_or(NotOwned::at(row.field, "console_reset_source_mismatch", 0))?;
+            walk.setter_census.allow(reset).map_err(|reason| NotOwned::at(row.field, reason, 0))?;
+            Ok(value)
+        }
+        DefaultSource::HostConstant { value, .. } => Ok(value),
         DefaultSource::Unreadable(trace) => Err(NotOwned::at(row.field, trace, 0)),
     }
 }
@@ -152,7 +165,7 @@ pub(super) struct FixedState {
 }
 
 fn fixed(walk: &NativeWalk<'_>, table: &[DefaultRow; 10]) -> Result<FixedState, NotOwned> {
-    let word = |state| default_word(state, walk.defaults, table);
+    let word = |state| default_word(state, walk, table);
     let flag = |state: DefaultState| match word(state)? {
         0 => Ok(false),
         1 => Ok(true),

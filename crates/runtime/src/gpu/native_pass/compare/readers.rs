@@ -6,6 +6,7 @@ use crate::gpu::native_pass::game::{GameField, TraceId};
 use crate::gpu::native_pass::predict::PredictedMember;
 use crate::gpu::native_pass::readers::{self, Field, LowerLeaf, ProgramOrigin, Projection, ShaderStage, Source, Value};
 use crate::gpu::native_pass::span::WalkId;
+use crate::gpu::native_pass::setters;
 use crate::gpu::native_pass::witness::{Member, Occurrence, ShaderOrigin};
 
 mod lower_draw;
@@ -64,10 +65,12 @@ pub(super) struct Rows {
     header: HeaderCounts,
     a10: readers::A10Comparison,
     lower_draw: Option<LowerRows>,
+    setters: setters::Summary,
 }
 
 impl Rows {
-    pub(super) fn enable(&mut self, lower_draw: bool) {
+    pub(super) fn enable(&mut self, lower_draw: bool, setters: setters::Summary) {
+        self.setters = setters;
         self.lower_draw = lower_draw.then(LowerRows::default);
         self.rows = readers::fields().map(|field| Row {
             field, members: Total::default(), walks: Total::default(),
@@ -101,6 +104,8 @@ impl Rows {
             };
             let game = expected.reader.as_ref().and_then(|projection| projection.values.get(i))
                 .map_or(Err(TraceId { reason: "no_reader_snapshot", next_rva }), GameField::get);
+            let game = qualified_value(row.field, game, self.setters);
+            let game = game.as_ref().map_err(|trace| *trace);
             let lower = self.lower_draw.as_mut().and_then(|rows| rows.member(row.field, first, game, actual));
             let (result, trace) = match game {
                 Ok(Value::HeaderPair { stage, origin, .. }) => {
@@ -174,9 +179,10 @@ impl Rows {
                 _ => ("multiple", next_rva),
             };
             let annotation = match (source, row.field.lower) {
-                (Source::HeaderPair, _) => " witness=same_origin",
-                (_, LowerLeaf::RawArgument(_)) => " source=copy",
-                _ => "",
+                (Source::HeaderPair, _) => " witness=same_origin".to_owned(),
+                (Source::ConsoleReset(field), _) => format!(" source={:?}", field.reset().1),
+                (_, LowerLeaf::RawArgument(_)) => " source=copy".to_owned(),
+                _ => String::new(),
             };
             for (unit, value) in [("member", row.members), ("walk", row.walks)] {
                 let _ = writeln!(out,
@@ -195,6 +201,20 @@ impl Rows {
                     first.walk, first.occurrence, row.members.different, first.generation, first.bit);
             }
         }
+    }
+}
+
+fn qualified_value(
+    field: &Field, value: Result<&Value, TraceId>, census: setters::Summary,
+) -> Result<Value, TraceId> {
+    let Source::ConsoleReset(reset) = field.source else { return value.copied(); };
+    let trace = |reason| TraceId { reason, next_rva: field.next_rva };
+    census.allow(reset).map_err(trace)?;
+    match value? {
+        Value::ConsoleReset { value, source } if (*value as u64, *source) == reset.reset() => {
+            Ok(Value::Bool(*value))
+        }
+        _ => Err(trace("console_reset_source_mismatch")),
     }
 }
 

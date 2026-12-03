@@ -1,0 +1,264 @@
+//! Explicit register writes between the accepted flip cuts.
+
+use std::fmt::Write;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
+
+use crate::gpu::cp::Space;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_pass) enum Field {
+    Restart,
+    SampleMask,
+    AlphaToCoverage,
+    DepthClamp,
+    LogicOp,
+    Discard,
+}
+
+impl Field {
+    const ALL: [Self; 6] = [
+        Self::Restart, Self::SampleMask, Self::AlphaToCoverage,
+        Self::DepthClamp, Self::LogicOp, Self::Discard,
+    ];
+
+    pub(super) const fn name(self) -> &'static str {
+        match self {
+            Self::Restart => "primitive_restart",
+            Self::SampleMask => "sample_mask",
+            Self::AlphaToCoverage => "alpha_to_coverage",
+            Self::DepthClamp => "depth_clamp",
+            Self::LogicOp => "logic_op",
+            Self::Discard => "rasterizer_discard",
+        }
+    }
+
+    pub(super) fn for_state(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|field| match *field {
+            Self::LogicOp => name == "blend.logic_op_enable",
+            _ => name.rsplit_once('.').is_some_and(|(_, name)| name == field.name()),
+        })
+    }
+
+    pub(super) const fn reset(self) -> (u64, &'static str) {
+        match self {
+            Self::Restart => (0, "GE_MULTI_PRIM_IB_RESET_EN uconfig 0x24b, agc_defaults.rs:69 (public research table, the only source; this family is always a triangle list)"),
+            Self::SampleMask => (0xffff_ffff, "PA_SC_AA_MASK 0x30e/0x30f, agc_defaults.rs:127 (public research table; only bit 0 matters at one sample)"),
+            Self::AlphaToCoverage => (0, "DB_ALPHA_TO_MASK 0x2dc bit 0, agc_defaults.rs:50 (public research table, the only source)"),
+            Self::DepthClamp => (1, "DB_RENDER_OVERRIDE 0x003 bit 16 = 0, agc_defaults.rs:157 (public research table, the only source for the value; bit position from the public kernel header gc_10_3_0_sh_mask.h); Vulkan depthClampEnable true is a host mapping"),
+            Self::LogicOp => (0, "CB_COLOR_CONTROL 0x202, agc_defaults.rs:73; corroborated: the five title writers +0x1d21dea, +0x1d2250d, +0x1d229ca, +0x1d22e2f, +0x1d232f5 all write 0xCC"),
+            Self::Discard => (0, "PA_CL_CLIP_CNTL bit 22, agc_defaults.rs:94 (public research table); corroborated: the old core skips a draw with the bit set and the frame draws"),
+        }
+    }
+}
+
+const REGISTERS: [&[&str]; 6] = [
+    &["0x24b", "0x2a5"], &["0x30e", "0x30f"], &["0x2dc"], &["0x003"], &["0x202"], &["0x204"],
+];
+
+struct Counts {
+    writes: [[AtomicU64; 2]; 6],
+    violating: [AtomicU64; 6],
+    clip_pairs: [AtomicU64; 4],
+}
+
+impl Counts {
+    const fn new() -> Self {
+        Self {
+            writes: [const { [const { AtomicU64::new(0) }; 2] }; 6],
+            violating: [const { AtomicU64::new(0) }; 6],
+            clip_pairs: [const { AtomicU64::new(0) }; 4],
+        }
+    }
+
+    fn write(&self, space: Space, register: u32, value: u32) {
+        let (field, index, violation) = match (space, register) {
+            (Space::Uc, 0x24b) => (Field::Restart, 0, true),
+            (Space::Ctx, 0x2a5) => (Field::Restart, 1, true),
+            (Space::Ctx, 0x30e) => (Field::SampleMask, 0, true),
+            (Space::Ctx, 0x30f) => (Field::SampleMask, 1, true),
+            (Space::Ctx, 0x2dc) => (Field::AlphaToCoverage, 0, true),
+            (Space::Ctx, 0x003) => (Field::DepthClamp, 0, value & (1 << 16) != 0),
+            (Space::Ctx, 0x202) => (Field::LogicOp, 0, (value >> 16) & 0xff != 0xcc),
+            (Space::Ctx, 0x204) => {
+                // Print the bits in the order named in the trace: 26 then 27.
+                let pair = ((value >> 25) & 2) | ((value >> 27) & 1);
+                self.clip_pairs[pair as usize].fetch_add(1, Relaxed);
+                (Field::Discard, 0, value & (1 << 22) != 0)
+            }
+            _ => return,
+        };
+        self.writes[field as usize][index].fetch_add(1, Relaxed);
+        if violation { self.violating[field as usize].fetch_add(1, Relaxed); }
+    }
+
+    fn read(&self) -> Totals {
+        Totals {
+            writes: self.writes.each_ref().map(|row| row.each_ref().map(|word| word.load(Relaxed))),
+            violating: self.violating.each_ref().map(|word| word.load(Relaxed)),
+            clip_pairs: self.clip_pairs.each_ref().map(|word| word.load(Relaxed)),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Totals {
+    writes: [[u64; 2]; 6],
+    violating: [u64; 6],
+    clip_pairs: [u64; 4],
+}
+
+#[derive(Clone, Copy, Default)]
+pub(in crate::gpu::native_pass) struct Summary {
+    armed: bool,
+    totals: Option<Totals>,
+}
+
+impl Summary {
+    pub(super) fn allow(self, field: Field) -> Result<(), &'static str> {
+        match (self.armed, self.totals) {
+            (false, _) => Err("console_reset_census_off"),
+            (true, None) => Err("console_reset_census_unavailable"),
+            (true, Some(totals)) if totals.violating[field as usize] != 0 => Err("console_reset_setter_seen"),
+            (true, Some(_)) => Ok(()),
+        }
+    }
+
+    pub(super) fn render(self, out: &mut String, label: &str) {
+        if !self.armed { return; }
+        let number = |value: Option<u64>| value.map_or_else(|| "unavailable".into(), |n| n.to_string());
+        for field in Field::ALL {
+            let name = field.name();
+            let i = field as usize;
+            let regs = REGISTERS[i].join(",");
+            let writes = number(self.totals.map(|t| t.writes[i].into_iter().sum()));
+            let violating = number(self.totals.map(|t| t.violating[i]));
+            let _ = write!(out, "NPASS SETTER label={label} field={name} regs={regs} writes={writes} violating={violating}");
+            let per_register = REGISTERS[i].iter().enumerate().map(|(index, reg)|
+                format!("{reg}:{}", number(self.totals.map(|t| t.writes[i][index]))))
+                .collect::<Vec<_>>().join(",");
+            let _ = write!(out, " reg_writes={per_register}");
+            if field == Field::Discard {
+                let [a, b, c, d] = std::array::from_fn::<_, 4, _>(|i| number(self.totals.map(|t| t.clip_pairs[i])));
+                let _ = write!(out, " clip_pairs=00:{a},01:{b},10:{c},11:{d}");
+            }
+            out.push('\n');
+        }
+        let violating = number(self.totals.map(|t| t.violating.into_iter().sum()));
+        let windows = u8::from(self.totals.is_some());
+        let _ = writeln!(out, "NPASS SETTER_TOTAL label={label} fields=6 violating={violating} windows={windows}");
+    }
+}
+
+static ARMED: AtomicU64 = AtomicU64::new(0);
+static ACTIVE: AtomicU64 = AtomicU64::new(0);
+static FINISHED: AtomicU64 = AtomicU64::new(0);
+static STARTED_PACKETS: AtomicU64 = AtomicU64::new(0);
+static FINISHED_PACKETS: AtomicU64 = AtomicU64::new(0);
+static IN_FLIGHT: AtomicU64 = AtomicU64::new(0);
+static OPEN_AT: AtomicU64 = AtomicU64::new(0);
+static CLOSE_AT: AtomicU64 = AtomicU64::new(0);
+static SETTLED: AtomicBool = AtomicBool::new(false);
+static COUNTS: Counts = Counts::new();
+
+pub(super) fn arm(epoch: u64, enabled: bool) {
+    ARMED.store(if enabled { epoch } else { 0 }, Release);
+    FINISHED.store(0, Relaxed);
+}
+
+pub(super) fn stop() {
+    ARMED.store(0, Release);
+    ACTIVE.store(0, Release);
+}
+
+pub(super) fn cut(epoch: u64, sequence: u64, first: u64, last: u64) {
+    if ARMED.load(Relaxed) != epoch || last == 0 { return; }
+    if sequence == first {
+        let start = STARTED_PACKETS.load(Acquire);
+        let settled = IN_FLIGHT.load(Acquire) == 0 && start == FINISHED_PACKETS.load(Acquire);
+        // No old writers can be admitted between the reset and publication.
+        if settled {
+            for cell in COUNTS.writes.iter().flatten().chain(&COUNTS.violating).chain(&COUNTS.clip_pairs) {
+                cell.store(0, Relaxed);
+            }
+        }
+        OPEN_AT.store(start, Relaxed);
+        SETTLED.store(settled, Relaxed);
+        ACTIVE.store(epoch, Release);
+    } else if sequence == last {
+        ACTIVE.store(0, Release);
+        let end = STARTED_PACKETS.load(Acquire);
+        let settled = IN_FLIGHT.load(Acquire) == 0 && end == FINISHED_PACKETS.load(Acquire);
+        SETTLED.fetch_and(settled, Relaxed);
+        CLOSE_AT.store(end, Relaxed);
+        FINISHED.store(epoch, Release);
+    }
+}
+
+pub(super) fn summary(armed: bool, epoch: u64, complete: bool) -> Summary {
+    let totals = (armed && complete && FINISHED.load(Acquire) == epoch
+        && SETTLED.load(Relaxed) && OPEN_AT.load(Relaxed) < CLOSE_AT.load(Relaxed))
+        .then(|| COUNTS.read());
+    Summary { armed, totals }
+}
+
+pub(in crate::gpu) struct Packet;
+
+impl Packet {
+    #[inline]
+    pub(in crate::gpu) fn begin() -> Option<Self> {
+        let epoch = ACTIVE.load(Relaxed);
+        if epoch == 0 { return None; }
+        IN_FLIGHT.fetch_add(1, AcqRel);
+        if ACTIVE.load(Acquire) != epoch {
+            IN_FLIGHT.fetch_sub(1, Release);
+            return None;
+        }
+        STARTED_PACKETS.fetch_add(1, Relaxed);
+        Some(Self)
+    }
+
+    pub(in crate::gpu) fn write(&self, space: Space, register: u32, value: u32) {
+        COUNTS.write(space, register, value);
+    }
+}
+
+impl Drop for Packet {
+    fn drop(&mut self) {
+        FINISHED_PACKETS.fetch_add(1, Release);
+        IN_FLIGHT.fetch_sub(1, Release);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_each_violating_setter_and_guards_reset_values() {
+        let counts = Counts::new();
+        let summary = |armed| Summary { armed, totals: Some(counts.read()) };
+        for (field, space, reg, value) in [
+            (Field::Restart, Space::Uc, 0x24b, 0),
+            (Field::SampleMask, Space::Ctx, 0x30f, u32::MAX),
+            (Field::AlphaToCoverage, Space::Ctx, 0x2dc, 0),
+            (Field::DepthClamp, Space::Ctx, 0x003, 1 << 16),
+            (Field::LogicOp, Space::Ctx, 0x202, 0xcd << 16),
+            (Field::Discard, Space::Ctx, 0x204, 1 << 22),
+        ] {
+            assert_eq!(summary(false).allow(field), Err("console_reset_census_off"));
+            assert_eq!(summary(true).allow(field), Ok(()));
+            counts.write(space, reg, value);
+            assert_eq!(summary(true).allow(field), Err("console_reset_setter_seen"));
+        }
+        counts.write(Space::Ctx, 0x204, 1 << 27);
+        counts.write(Space::Ctx, 0x204, 1 << 26);
+        counts.write(Space::Ctx, 0x204, (1 << 26) | (1 << 27));
+        counts.write(Space::Ctx, 0x202, 0xcc << 16);
+        counts.write(Space::Ctx, 0x003, 1 << 29);
+        counts.write(Space::Ctx, 0x24b, 1);
+        assert_eq!(counts.read().clip_pairs, [1; 4]);
+        assert_eq!(counts.read().violating, [1; 6]);
+        assert_eq!(counts.read().writes[Field::LogicOp as usize], [2, 0]);
+        assert_eq!(counts.read().writes[Field::Restart as usize], [1, 0]);
+    }
+}

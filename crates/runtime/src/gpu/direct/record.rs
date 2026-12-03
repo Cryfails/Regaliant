@@ -2,7 +2,7 @@
 
 use ash::vk;
 
-use super::super::game::TraceId;
+use super::super::{game::TraceId, setters};
 use super::super::readers::{A10_COPY_CAPACITY, FrozenMember, IndirectPublication, ProgramOrigin, WalkTitle};
 
 pub const SHADOW_WALK: u32 = 0xad8bc0;
@@ -79,6 +79,7 @@ pub struct NativeWalk<'a> {
     pub technique: Field<u32>,
     pub state: WalkState,
     pub defaults: &'a [DefaultWord],
+    pub setter_census: setters::Summary,
     pub materials: &'a [MaterialRun],
     pub runs: &'a [StateRun<'a>],
     /// In issue order. The reader supplies this slice from its per-thread storage.
@@ -188,23 +189,37 @@ pub enum DefaultState {
     PolygonMode,
 }
 
-const fn awaiting(field: &'static str) -> DefaultRow {
-    DefaultRow { field, source: DefaultSource::Unreadable("class_d_awaiting_split") }
+const fn console_reset(field: &'static str, register: setters::Field) -> DefaultRow {
+    let (value, source) = register.reset();
+    DefaultRow { field, source: DefaultSource::ConsoleReset { value, source } }
 }
 
-/// The integration lead fills these rows after verifying each trace source.
-/// Name the port's default table on the row if it is the sole evidence.
 pub const DEFAULTS: [DefaultRow; 10] = [
-    awaiting("pipeline.primitive_restart"),
-    awaiting("pipeline.rasterizer_discard"),
-    awaiting("raster.depth_bounds_test"),
-    awaiting("raster.depth_clamp"),
-    awaiting("raster.depth_clip"),
-    awaiting("raster.sample_mask"),
-    awaiting("raster.alpha_to_coverage"),
-    awaiting("raster.alpha_to_one"),
-    awaiting("blend.logic_op_enable"),
-    awaiting("raster.polygon_mode"),
+    console_reset("pipeline.primitive_restart", setters::Field::Restart),
+    console_reset("pipeline.rasterizer_discard", setters::Field::Discard),
+    DefaultRow {
+        field: "raster.depth_bounds_test",
+        source: DefaultSource::GameWord {
+            field: "raster.depth_bounds_test",
+            source: "DB_DEPTH_CONTROL constructor +0x902450, bit 3 of the title word (clear on this family)",
+        },
+    },
+    console_reset("raster.depth_clamp", setters::Field::DepthClamp),
+    DefaultRow { field: "raster.depth_clip", source: DefaultSource::Unreadable("depth_clip_card_order_pending") },
+    console_reset("raster.sample_mask", setters::Field::SampleMask),
+    console_reset("raster.alpha_to_coverage", setters::Field::AlphaToCoverage),
+    DefaultRow {
+        field: "raster.alpha_to_one",
+        source: DefaultSource::HostConstant { value: 0, why: "no console register; the pixel shader's alpha is exported as written" },
+    },
+    console_reset("blend.logic_op_enable", setters::Field::LogicOp),
+    DefaultRow {
+        field: "raster.polygon_mode",
+        source: DefaultSource::GameWord {
+            field: "raster.polygon_mode",
+            source: "PA_SU_SC_MODE_CNTL constructor +0x902350 (fill 0x40, line 0x20); LINE when u8[u64[C+0x68]+0xd86] != 0, read per walk",
+        },
+    },
 ];
 
 const _: () = {

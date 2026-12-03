@@ -161,6 +161,7 @@ pub(in crate::gpu::native_pass) enum Value {
     HeaderPair { stage: ShaderStage, origin: ProgramOrigin, input: HeaderInput },
     Exports(ExportMasks),
     Stream(super::streams::StreamValue),
+    ConsoleReset { value: bool, source: &'static str },
 }
 
 #[derive(Clone, Copy)]
@@ -168,6 +169,7 @@ pub(in crate::gpu::native_pass) enum Source {
     Title,
     CardData,
     HeaderPair,
+    ConsoleReset(super::super::setters::Field),
 }
 
 impl Source {
@@ -176,6 +178,7 @@ impl Source {
             Self::Title => "1",
             Self::CardData => "2",
             Self::HeaderPair => "header_pair",
+            Self::ConsoleReset(_) => "console_reset",
         }
     }
 }
@@ -239,6 +242,7 @@ pub(in crate::gpu::native_pass) struct FrozenMember<'a> {
     pub(in crate::gpu::native_pass) state: &'a Snapshot<GroupStates>,
     pub(in crate::gpu::native_pass) entry: &'a Snapshot<GroupStates>,
     pub(in crate::gpu::native_pass) shader_modifier: Option<u64>,
+    pub(in crate::gpu::native_pass) polygon_mode: Option<u32>,
     pub(in crate::gpu::native_pass) indirect: Result<super::indirect::RecordCopy, super::indirect::Failure>,
 }
 

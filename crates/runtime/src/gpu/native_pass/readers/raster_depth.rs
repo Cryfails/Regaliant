@@ -365,6 +365,8 @@ fn reference_setter(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(),
 // ---------------------------------------------------------------- fields
 
 const MODE: &str = "dynamic.state.raster.mode";
+const POLYGON_MODE: &str = "raster.polygon_mode";
+const DEPTH_BOUNDS: &str = "raster.depth_bounds_test";
 const CULL: &str = "dynamic.state.raster.cull";
 const BIAS0: &str = "dynamic.state.raster.bias0";
 const BIAS1: &str = "dynamic.state.raster.bias1";
@@ -416,10 +418,31 @@ pub(super) static FIELDS: &[Field] = &[
     field(REFERENCE, Some(Face::Front), 0x911ab0),
     field(REFERENCE, Some(Face::Back), 0x911ab0),
     field(ASPECTS, None, 0x912080),
+    field(POLYGON_MODE, None, 0x902350),
+    field(DEPTH_BOUNDS, None, 0x902450),
 ];
 
-pub(super) fn project(field: &Field, state: Option<&State>, _: &FrozenMember<'_>) -> FieldState<Value> {
-    leaf(field, state)
+pub(super) fn project(field: &Field, state: Option<&State>, member: &FrozenMember<'_>) -> FieldState<Value> {
+    match field.name {
+        POLYGON_MODE => {
+            let result = member.polygon_mode.ok_or("shadow_polygon_flag_unreadable").and_then(|selected| {
+                let raster = state.and_then(|state| state.raster).ok_or("constructor_word_unavailable")?;
+                let ctor = raster.recipe?;
+                (ctor.mode == selected).then_some(Value::U32(selected))
+                    .ok_or("shadow_polygon_constructor_mismatch")
+            });
+            read(result, field)
+        }
+        DEPTH_BOUNDS => {
+            let result = state.and_then(|state| state.depth).ok_or("constructor_word_unavailable")
+                .and_then(|depth| depth).map(|ctor| {
+                    let [edx, ecx, r8d, _] = ctor.select;
+                    Value::U32(((edx | ecx | r8d) >> 3) & 1)
+                });
+            read(result, field)
+        }
+        _ => leaf(field, state),
+    }
 }
 
 fn read(result: Joined<Value>, field: &Field) -> FieldState<Value> {

@@ -169,6 +169,7 @@ pub(crate) fn reset() -> Result<(), &'static str> {
     super::span::fam2::rows::stop();
     readers::stop();
     super::order::stop();
+    super::setters::stop();
     reader_cost::stop();
     super::witness::lower_draw::arm(0);
     EPOCH.store(0, Ordering::Release);
@@ -336,6 +337,7 @@ pub(crate) fn arm<'a>(
         hook_stack::arm(epoch as u32);
     }
     super::statefn::arm(epoch, level);
+    super::setters::arm(epoch, options.setters);
     if seal_order || reader_proof {
         super::order::arm(epoch);
         if !super::CB_INIT_INSTALLED.load(Ordering::Acquire)
@@ -382,6 +384,7 @@ pub(super) fn readers_off(finish: impl FnOnce()) {
     hook_stack::stop();
     readers::stop();
     super::order::stop();
+    super::setters::stop();
     super::witness::lower_draw::arm(0);
     draw_sites::stop();
     super::span::fam2::rows::stop();
@@ -502,7 +505,9 @@ pub(in crate::gpu) fn capture_cut(sequence: u64) {
     if last != 0 && sequence > last + 1 {
         return;
     }
-    draw_sites::cut(epoch & EPOCH_NUMBER, sequence, FIRST.load(Ordering::Relaxed), last);
+    let first = FIRST.load(Ordering::Relaxed);
+    draw_sites::cut(epoch & EPOCH_NUMBER, sequence, first, last);
+    super::setters::cut(epoch & EPOCH_NUMBER, sequence, first, last);
     let _cost = TickPair::start(Group::FlipCut);
     if readers::proof::active() == epoch & EPOCH_NUMBER {
         readers::proof::cut(epoch & EPOCH_NUMBER, sequence);
@@ -561,6 +566,7 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
         super::span::fam2::rows::stop();
         readers::stop();
         super::order::stop();
+        super::setters::stop();
         super::witness::lower_draw::arm(0);
         EPOCH.store(0, Ordering::Release);
         let eligible = WALK_ORDER.swap(0, Ordering::Relaxed) & ORDINAL_MASK;
@@ -742,11 +748,18 @@ impl Window {
         render_late(&mut out, self.label, self.epoch);
         if self.seal_order { super::order::render(self.epoch, self.label, &mut out); }
         super::statefn::render(self.label, self.epoch, self.intervals, self.level, &mut out);
+        let setter_census = super::setters::summary(self.options.setters, self.epoch, complete);
+        setter_census.render(&mut out, self.label);
+        if self.options.setters {
+            for row in super::direct::record::DEFAULTS {
+                let _ = writeln!(out, "{}", super::direct::counts::default_line(row));
+            }
+        }
         let sampled = sampled_count(eligible, self.sample);
         let mut comparison = String::new();
         let comparison_cost = super::compare::render(
             self.epoch, self.label, self.level != 0, self.reader_capture, self.lower_draw, self.intervals,
-            complete && entered == closed, &mut comparison,
+            complete && entered == closed, setter_census, &mut comparison,
         );
         let reader_full_ms = cost::render(&mut out, self.label, cost::WindowCost {
             epoch: self.epoch,

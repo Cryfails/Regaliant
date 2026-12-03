@@ -1438,7 +1438,7 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
         super::readers::WalkVersions::enter(epoch, super::readers::WalkTitle {
             section: section.address, descriptor: draw, context: ctx,
             encoder: cursor.encoder, cb: cursor.object,
-        }, mapping, producer)
+        }, mapping, producer, &memory)
     } else {
         None
     };

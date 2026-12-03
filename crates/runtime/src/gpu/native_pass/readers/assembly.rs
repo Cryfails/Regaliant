@@ -17,14 +17,11 @@
 //! into `S+8` or `E+0x198`. This lane records the bound source range only.
 //! The compacted-index question stays open and is not answered here.
 //!
-//! Console default evidence only (the shared owner admits defaults). The
-//! local AGC table lists primitive restart enable (`GE_MULTI_PRIM_IB_RESET_EN`,
-//! register 0x24b) with reset value 0 and the restart index with reset
-//! `0xffffffff`, from its secondary v11 data. It has no rasterizer discard
-//! entry. No setter hit count for either exists yet, so neither is admitted.
+//! Restart and discard carry the named console reset source. Comparison
+//! admits either value only after the scored window's setter census.
 
 use super::super::game::TraceId;
-use super::super::tables;
+use super::super::{setters, tables};
 use super::sites::{Abi, Fingerprint, HookArgs};
 use super::state::Loss;
 use super::types::{
@@ -252,7 +249,6 @@ pub(super) const CALLERS: &[Fingerprint] = &[
 
 const TOPOLOGY_NEXT: u32 = 0xab629c;
 const RESTART_DISCARD_NEXT: u32 = 0x914360;
-const NO_SETTER: &str = "no_proved_title_setter";
 
 const fn field(name: &'static str, next_rva: u32, lower: LowerLeaf) -> Field {
     Field { name, source: Source::Title, slot: None, face: None, next_rva, lower, resolve: None }
@@ -263,9 +259,14 @@ pub(super) const FIELDS: &[Field] = &[
     field("index.base", 0xad8e38, LowerLeaf::IndexBase),
     field("index.count", 0xad8e75, LowerLeaf::IndexCount),
     field("index.width", 0xad8e91, LowerLeaf::IndexWidth),
-    // The lower receipts are witness only. No title setter is proved for either.
-    field("pipeline.primitive_restart", RESTART_DISCARD_NEXT, LowerLeaf::PrimitiveRestart),
-    field("pipeline.rasterizer_discard", RESTART_DISCARD_NEXT, LowerLeaf::RasterizerDiscard),
+    Field {
+        source: Source::ConsoleReset(setters::Field::Restart),
+        ..field("pipeline.primitive_restart", RESTART_DISCARD_NEXT, LowerLeaf::PrimitiveRestart)
+    },
+    Field {
+        source: Source::ConsoleReset(setters::Field::Discard),
+        ..field("pipeline.rasterizer_discard", RESTART_DISCARD_NEXT, LowerLeaf::RasterizerDiscard)
+    },
 ];
 
 fn topology_value(selector: u32, next_rva: u32) -> FieldState<Value> {
@@ -280,6 +281,10 @@ fn leaf<T>(value: Option<T>, make: impl FnOnce(T) -> Value) -> FieldState<Value>
 }
 
 fn value_of(field: &Field, state: Option<&State>) -> FieldState<Value> {
+    if let Source::ConsoleReset(reset) = field.source {
+        let (value, source) = reset.reset();
+        return FieldState::Read(Value::ConsoleReset { value: value != 0, source });
+    }
     let state = state.copied();
     match field.name {
         "pipeline.topology" => state.and_then(|s| s.topology)
@@ -287,9 +292,6 @@ fn value_of(field: &Field, state: Option<&State>) -> FieldState<Value> {
         "index.base" => leaf(state.and_then(|s| s.base), Value::Address),
         "index.count" => leaf(state.and_then(|s| s.count), Value::U32),
         "index.width" => leaf(state.and_then(|s| s.width), Value::U32),
-        "pipeline.primitive_restart" | "pipeline.rasterizer_discard" => {
-            FieldState::Unreadable(TraceId { reason: NO_SETTER, next_rva: field.next_rva })
-        }
         _ => FieldState::Unreadable(TraceId { reason: "unknown_assembly_field", next_rva: field.next_rva }),
     }
 }
@@ -473,12 +475,11 @@ mod tests {
     }
 
     #[test]
-    fn restart_and_discard_stay_named_gaps_even_with_a_full_state() {
+    fn restart_and_discard_keep_their_console_sources() {
         let state = State { topology: Some(4), base: Some(1), count: Some(2), width: Some(4) };
         for name in ["pipeline.primitive_restart", "pipeline.rasterizer_discard"] {
-            assert_eq!(read(&state, name), FieldState::Unreadable(TraceId {
-                reason: NO_SETTER, next_rva: RESTART_DISCARD_NEXT,
-            }));
+            let (_, source) = setters::Field::for_state(name).unwrap().reset();
+            assert_eq!(read(&state, name), FieldState::Read(Value::ConsoleReset { value: false, source }));
         }
     }
 }

@@ -697,7 +697,10 @@ fn rec_thread() {
                                         let full = watched.len() >= 4096;
                                         match watched.get_mut(&la) {
                                             Some(wt) => {
-                                                REC_WAITS[if wt.0 { 16 } else { 17 }].fetch_add(1, Ordering::Relaxed);
+                                                let n = REC_WAITS[if wt.0 { 16 } else { 17 }].fetch_add(1, Ordering::Relaxed);
+                                                if wt.0 && n < 40 {
+                                                    crate::info!("native shadow: the records' thread met a memory wait at once on flag {la:#x}, 0 in guest memory since its last pass (flip {})", ps.flips);
+                                                }
                                                 wt.0 = false;
                                             }
                                             None if !full => {

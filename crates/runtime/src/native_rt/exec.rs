@@ -2996,6 +2996,9 @@ fn wb_apply(ptr: usize, heads: usize, k: u64) {
                 let run = (!(m >> b)).trailing_zeros().min(32 - b);
                 let d0 = w * 32 + b as usize;
                 let vals: Vec<u32> = (0..run as usize).map(|k| unsafe { std::ptr::read_volatile(rec.add(33 + d0 + k)) }).collect();
+                if wb_turn_on() {
+                    wb_turn_count(1, base + 4 * d0 as u64, &vals);
+                }
                 crate::gpu::cp::native_guest_write(base + 4 * d0 as u64, &vals);
                 dwords += run as u64;
                 m = if b + run >= 32 { 0 } else { m & !(((1u32 << run) - 1) << b) };
@@ -3009,6 +3012,48 @@ fn wb_apply(ptr: usize, heads: usize, k: u64) {
     WB_APPLIED[1].fetch_add(dwords, Ordering::Relaxed);
     WB_APPLIED[2].store(unsafe { std::ptr::read_volatile(hdr.add(2)) } as u64, Ordering::Relaxed);
     WB_APPLIED[3].store(unsafe { std::ptr::read_volatile(hdr.add(4)) } as u64, Ordering::Relaxed);
+}
+
+/// `DS_NATIVE_WB_TURN=1` (diagnosis): the write-backs' dwords that turn a guest 0 into 1 counted
+/// by kind (whole ranges from the mirror, the gather's marked dwords), the first 40 of each logged
+/// with their address. The fog fault's lead (NATIVE-FINDINGS.md 2026-12-03): a title's flag reset
+/// to 0 read 1 again before its producer ran, perhaps a whole range from the mirror written back
+/// over the reset.
+fn wb_turn_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("DS_NATIVE_WB_TURN").ok().as_deref() == Some("1");
+        if on {
+            crate::info!("native exec: alone mode: the write-backs' dwords that turn a guest 0 into 1 counted (DS_NATIVE_WB_TURN)");
+        }
+        on
+    })
+}
+
+/// `wb_turn_on`'s counts by kind (0 whole ranges, 1 the gather): dwords written, changed, 0 to 1.
+static WB_TURN: [[AtomicU64; 3]; 2] = [const { [const { AtomicU64::new(0) }; 3] }; 2];
+
+fn wb_turn_count(kind: usize, a: u64, words: &[u32]) {
+    if !crate::gpu::cp::guest_readable(a, 4 * words.len() as u64) {
+        return;
+    }
+    let mut changed = 0u64;
+    for (k, &w) in words.iter().enumerate() {
+        let at = a + 4 * k as u64;
+        let old = unsafe { std::ptr::read_volatile(at as *const u32) };
+        if old != w {
+            changed += 1;
+            if old == 0 && w == 1 {
+                let i = WB_TURN[kind][2].fetch_add(1, Ordering::Relaxed);
+                if i < 40 || i % 2000 == 0 {
+                    let what = if kind == 0 { "a whole range's write-back" } else { "the gather" };
+                    crate::info!("native exec: alone mode: {what} turns {at:#x} from 0 to 1 (written {a:#x}+{:#x}; such dwords so far {}; whole ranges' dwords written {}, changed {}; the gather's {}, {})", 4 * words.len(), i + 1, WB_TURN[0][0].load(Ordering::Relaxed), WB_TURN[0][1].load(Ordering::Relaxed), WB_TURN[1][0].load(Ordering::Relaxed), WB_TURN[1][1].load(Ordering::Relaxed));
+                }
+            }
+        }
+    }
+    WB_TURN[kind][0].fetch_add(words.len() as u64, Ordering::Relaxed);
+    WB_TURN[kind][1].fetch_add(changed, Ordering::Relaxed);
 }
 
 /// Exact write-backs: pages and dwords written to guest memory, and the pages the gather dropped (its
@@ -3288,6 +3333,9 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                                     for (off, a, n) in list {
                                         let src = (base as u64 + off) as *const u32;
                                         let words: Vec<u32> = (0..n / 4).map(|k| unsafe { std::ptr::read_volatile(src.add(k as usize)) }).collect();
+                                        if wb_turn_on() {
+                                            wb_turn_count(0, a, &words);
+                                        }
                                         crate::gpu::cp::native_guest_write(a, &words);
                                     }
                                 }

@@ -210,6 +210,11 @@ pub unsafe fn on_host_stack<R, F: FnOnce() -> R>(fiber: u64, f: F) -> R {
 }
 
 static LIVE_HOST_STACKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static REINIT_LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub(crate) fn reinit_live() -> usize {
+    REINIT_LIVE.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 pub(crate) fn host_stack_memory() -> (usize, usize) {
     let entries = LIVE_HOST_STACKS.load(std::sync::atomic::Ordering::Relaxed);
@@ -688,11 +693,19 @@ sysv! {
                 *((ctx + i * 8) as *mut u64) = GUARD_WORD;
             }
         }
-        std::ptr::write_bytes(fiber as *mut u8, 0, 0x100);
-        *(fiber as *mut u64) = FIBER_MAGIC;
-        *((fiber + OBJ_RSP) as *mut u64) = rsp;
         crate::info!("fiber {fiber:#x} '{}' entry {} ctx {ctx:#x}+{ctx_size:#x}", f.name, crate::loader::describe_addr(entry));
-        if let Some(prior) = with(|m| m.insert(fiber, f)) {
+        let (prior, first_live_reinit) = with(|m| {
+            let first_live_reinit = m.contains_key(&fiber) && *field(fiber, OBJ_ALT_BASE) != 0
+                && REINIT_LIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0;
+            std::ptr::write_bytes(fiber as *mut u8, 0, 0x100);
+            *(fiber as *mut u64) = FIBER_MAGIC;
+            *((fiber + OBJ_RSP) as *mut u64) = rsp;
+            (m.insert(fiber, f), first_live_reinit)
+        });
+        if first_live_reinit {
+            crate::info!("NPASS FIBER_REINIT address={fiber:#x}");
+        }
+        if let Some(prior) = prior {
             np::cancel_fiber(prior.np_generation);
         }
         if observe {
@@ -829,6 +842,37 @@ sysv! {
         let n: String = cstr(name).chars().take(31).collect();
         if with(|m| m.get_mut(&fiber).map(|f| f.name = n)).is_none() { return ERR_INVALID; }
         0
+    }
+}
+
+#[cfg(test)]
+mod native_pass_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_live_fiber_with_a_host_stack_counts_on_reinit() {
+        let mut object = [0u128; 16];
+        let mut context = [0u128; 128];
+        let fiber = object.as_mut_ptr() as u64;
+        let ctx = context.as_mut_ptr() as u64;
+        let init = || unsafe {
+            _sceFiberInitializeImpl(fiber, c"fixture".as_ptr().cast(), 1, 0, ctx,
+                size_of::<[u128; 128]>() as u64, 0, 0)
+        };
+        let start = reinit_live();
+        assert_eq!(init(), 0);
+        unsafe { allocate_host_stack(fiber) };
+        let original_stack = unsafe { *field(fiber, OBJ_ALT_BASE) };
+        assert_ne!(original_stack, 0);
+        assert_eq!(init(), 0);
+        assert_eq!(reinit_live(), start + 1);
+        // Only the fixture cleans up the stack that lost its object pointer.
+        unsafe { free_host_stack(original_stack) };
+        unsafe { allocate_host_stack(fiber) };
+        assert_eq!(unsafe { sceFiberFinalize(fiber) }, 0);
+        assert_eq!(init(), 0);
+        assert_eq!(reinit_live(), start + 1);
+        assert_eq!(unsafe { sceFiberFinalize(fiber) }, 0);
     }
 }
 

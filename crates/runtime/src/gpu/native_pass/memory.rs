@@ -61,7 +61,7 @@ impl Snapshot {
             structures: [book, receipts, versions, projection, a10_ring,
                 Usage::new(fiber_entries, fiber_bytes), register, publications],
             private_bytes: private_bytes(),
-            fiber_reinit_live: 0,
+            fiber_reinit_live: crate::hle::libs::fiber::reinit_live(),
             projection_peak,
             issues_peak,
         }

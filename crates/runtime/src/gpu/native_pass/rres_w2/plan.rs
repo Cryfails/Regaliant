@@ -7,6 +7,7 @@ pub(in crate::gpu::native_pass) enum Seal {
     #[default]
     Unsealed,
     Missing,
+    RegistryBusy,
     Handle(u16),
 }
 
@@ -22,6 +23,7 @@ pub(in crate::gpu::native_pass) fn seal(vs: Option<PacketHeader>, pixel_absent: 
     match store_client::resolve(vs, None, None, None, None) {
         store_client::Resolved::Handle(handle) => Seal::Handle(handle),
         store_client::Resolved::Miss => Seal::Missing,
+        store_client::Resolved::RegistryBusy => Seal::RegistryBusy,
         store_client::Resolved::Unformed(_) => Seal::Unsealed,
     }
 }
@@ -29,6 +31,7 @@ pub(in crate::gpu::native_pass) fn seal(vs: Option<PacketHeader>, pixel_absent: 
 pub(in crate::gpu::native_pass) fn refuse(seal: Seal) -> ExtraRefusal {
     match seal {
         Seal::Missing => ExtraRefusal::StoreMissing,
+        Seal::RegistryBusy => ExtraRefusal::RegistryBusy,
         Seal::Unsealed => ExtraRefusal::StoreUnsealed,
         Seal::Handle(handle) => plan_refusal(store_client::resource_facts(handle).is_some()),
     }

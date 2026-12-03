@@ -276,14 +276,14 @@ pub(crate) fn shader_registration_for_program(addr: u64) -> Option<(u64, Option<
 
 pub(crate) fn shader_store_registrations_try(
     entries: [Option<u64>; 2],
-) -> [Option<crate::gpu::native_pass::direct::store_client::StageStamp>; 2] {
-    let Some(shaders) = SHADERS.try_lock() else { return [None; 2]; };
-    entries.map(|entry| {
+) -> Option<[Option<crate::gpu::native_pass::direct::store_client::StageStamp>; 2]> {
+    let shaders = SHADERS.try_lock()?;
+    Some(entries.map(|entry| {
         let addr = entry?;
         let &(number, stamp) = shaders.store_stamps.get(&addr)?;
         // A registration made while the pass was off has no new stamp.
         (shaders.programs.get(&addr)?.number == number).then_some(stamp)
-    })
+    }))
 }
 
 /// Draw-modifier bit of primitive shaders that take an instance offset in

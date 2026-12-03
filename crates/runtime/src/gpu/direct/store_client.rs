@@ -33,6 +33,7 @@ fn checked_stage(header: PacketHeader, stamp: Option<StageStamp>, failure: Unfor
 pub(in crate::gpu::native_pass) enum Resolved {
     Handle(u16),
     Miss,
+    RegistryBusy,
     Unformed(Unformed),
 }
 
@@ -61,7 +62,9 @@ pub(in crate::gpu::native_pass) fn resolve(
     if ps.is_some() && early_ok_draw.is_none() {
         return Resolved::Unformed(Unformed::EarlyOk);
     }
-    let [vertex, pixel] = crate::hle::libs::agc::shader_store_registrations_try([Some(vs.entry), ps.map(|header| header.entry)]);
+    let Some([vertex, pixel]) = crate::hle::libs::agc::shader_store_registrations_try(
+        [Some(vs.entry), ps.map(|header| header.entry)],
+    ) else { return Resolved::RegistryBusy; };
     let id = (|| {
         let vs = checked_stage(vs, vertex, Unformed::VertexHeader)?;
         let ps = ps.map(|header| checked_stage(header, pixel, Unformed::PixelHeader)).transpose()?;

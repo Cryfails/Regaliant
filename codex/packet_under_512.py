@@ -86,6 +86,10 @@ def compare(before, after):
             one(rows, "RRES_CAP", label=label, table="w_index_members", high_water="65")
         one(rows, "RRES_ACCOUNT", label="W2", unique_seen="65", missing="0")
 
+    # Final-owner chain return has its own phase on the chunked path.
+    new = [(tag, row) for tag, row in new
+           if not (tag == "FIXTURE_PHASE" and row.get("group") == "packet_release")]
+
     def inventory(rows):
         return Counter((tag, tuple(sorted(fields.items()))) for tag, fields in rows)
 
@@ -122,6 +126,8 @@ def self_test():
     new = fixture("NPASS PACKET_POOL label=L members_peak_per_walk=65 chunks_peak_in_use=3 "
                   "chunks_not_returned=0 pool_refusals=0\n")
     compare(old, new)
+    release = "NPASS FIXTURE_PHASE label=L group=packet_release hits=1\n"
+    compare(old, new.replace(END, release + END))
     compare(old, new.replace("reads=17 sampled=0", "sampled=0 reads=17"))
     row = "NPASS PACKET_SITE site=root reads=17 sampled=0\n"
     for changed in [new.replace(row, ""), new.replace(row, row * 2),

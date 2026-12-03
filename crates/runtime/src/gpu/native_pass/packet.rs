@@ -3172,7 +3172,7 @@ impl Drop for BatchOwner {
             next = sealed.next;
             if let Some(w2) = &self.w2 { w2.release_slot(id, walk.producer, walk.serial, pool.view(walk).handles()); }
             drop(sealed);
-            let _return_cost = (epoch() == walk.epoch).then(|| PacketTimer::start(Phase::PacketSeal, walk.epoch));
+            let _return_cost = (epoch() == walk.epoch).then(|| PacketTimer::start(Phase::PacketRelease, walk.epoch));
             pool.release(id);
             released += 1;
         }

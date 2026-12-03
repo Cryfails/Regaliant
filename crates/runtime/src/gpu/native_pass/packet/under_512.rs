@@ -48,6 +48,12 @@ fn packet_under_512_report() {
             });
         }
         println!("BEGIN UNDER512\n{report}END UNDER512");
+        for label in ["L", "K", "K2", "K2T", "R", "W", "W0", "W2"] {
+            assert_eq!(e1_counts(&report, &format!("NPASS FIXTURE_PHASE label={label} group=packet_seal "),
+                &["hits", "raw"]), [1, 1], "{label} submission seal");
+            assert_eq!(e1_counts(&report, &format!("NPASS FIXTURE_PHASE label={label} group=packet_release "),
+                &["hits", "raw"]), [1, 1], "{label} final owner return");
+        }
     });
 }
 

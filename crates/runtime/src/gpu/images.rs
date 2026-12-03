@@ -695,6 +695,24 @@ pub fn img_once_line() -> String {
 /// cache's generation, the T#'s base generation, the region's) decides.
 static SHARED_VIEWS: parking_lot::RwLock<Option<HashMap<[u32; 8], ViewMemo>>> = parking_lot::RwLock::new(None);
 
+/// Probe the sampled-view memos using the window's scrubbing setting.
+/// Err means the shared view memo is busy.
+pub(super) fn view_try(t: &Tsharp, frame: u64, any_frame: bool) -> Result<Option<(vk::ImageView, vk::Image)>, ()> {
+    let key = memo_raw(t);
+    let valid = |memo: &ViewMemo| memo.miss(t, frame, any_frame) == 0;
+    let memo = match tls_if_ready(|m| m.views.get(&key).filter(|m| valid(m)).copied()) {
+        Some(memo) => Some(memo),
+        None => {
+            let shared = SHARED_VIEWS.try_read().ok_or(())?;
+            shared.as_ref().and_then(|views| views.get(&key)).filter(|m| valid(m)).copied()
+        }
+    };
+    Ok(memo.map(|m| {
+        m.used.stamp(frame);
+        (m.view, m.image)
+    }))
+}
+
 /// `Images::view` from this thread's memo (sampled views only), under the switch `tune img_once`
 /// as `mode` (read by the caller once for its stage).
 pub fn view_hit_m(t: &Tsharp, frame: u64, mode: u64) -> Option<(vk::ImageView, vk::Image)> {
@@ -1049,6 +1067,17 @@ pub fn take_giveback() -> Option<&'static str> {
     REC.with(|r| r.borrow_mut().as_mut().and_then(|x| x.giveback.take()))
 }
 
+/// Probe the old draw's attachment memo at its current generation.
+pub(super) fn target_try(s: &Surface) -> Option<Target> {
+    let key = surface_key(s);
+    let target = tls_if_ready(|m| {
+        let generation = LOOKUP_GEN.load(std::sync::atomic::Ordering::Acquire);
+        (m.lookup_gen == generation).then(|| m.targets.get(&key).copied()).flatten()
+    })?;
+    target.used.stamp(super::frame_now());
+    Some(target)
+}
+
 /// `Images::target`, from this thread's memo when it holds. A core2 recorder takes only a target
 /// that exists as the surface asks (no image made, no owner changed): its bookkeeping is kept for
 /// the commit; else the piece is given back (`take_giveback`).
@@ -1127,6 +1156,60 @@ mod rres_try_tests {
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
+    fn depth_surface_fixture() -> Surface {
+        Surface {
+            base: 0x4000, format: vk::Format::D32_SFLOAT, width: 64, height: 64,
+            layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0,
+            meta: 0, clear: [0; 2],
+        }
+    }
+
+    #[test]
+    fn rres_target_try_reads_only_the_current_memo() {
+        let surface = depth_surface_fixture();
+        let images = IMAGES.lock();
+        assert_eq!(count_allocations(|| target_try(&surface)), (None, 0));
+        let target = Target {
+            key: ImageKey {
+                base: surface.base, format: surface.format, width: 64, height: 64,
+                layers: 1, levels: 1, ty3d: false, cube: false,
+            },
+            image: vk::Image::from_raw(1), view: vk::ImageView::from_raw(2),
+            observed_subresource: None, used: UseStamp::new(0),
+            format: surface.format, width: 64, height: 64,
+        };
+        tls(|m| m.targets.insert(surface_key(&surface), target));
+        assert_eq!(count_allocations(|| target_try(&surface)), (Some(target), 0));
+        tls(|m| m.lookup_gen = m.lookup_gen.wrapping_sub(1));
+        assert_eq!(count_allocations(|| target_try(&surface)), (None, 0));
+        drop(images);
+    }
+
+    #[test]
+    fn rres_view_try_checks_generation_and_refuses_a_busy_cache() {
+        use std::sync::atomic::Ordering::Acquire;
+        let t = Tsharp::decode(&[1; 8]);
+        let shared = SHARED_VIEWS.write();
+        let (send, receive) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let (busy, allocations) = count_allocations(|| view_try(&t, 1, false));
+            let memo = ViewMemo {
+                frame: 1, gpu_gen: GPU_IMAGES_GEN.load(Acquire), base_gen: base_gen(t.base).load(Acquire),
+                region: None, region_gen: 0, stale: false, view: vk::ImageView::from_raw(1),
+                image: vk::Image::from_raw(2), used: UseStamp::new(0),
+            };
+            tls(|m| m.views.insert(memo_raw(&t), memo));
+            let hit = count_allocations(|| view_try(&t, 1, false));
+            let stale = count_allocations(|| view_try(&t, 2, false));
+            send.send(((busy, allocations), hit, stale)).unwrap();
+        });
+        let result = receive.recv_timeout(Duration::from_secs(2));
+        drop(shared);
+        worker.join().unwrap();
+        assert_eq!(result.unwrap(), ((Err(()), 0), (Ok(Some((vk::ImageView::from_raw(1), vk::Image::from_raw(2)))), 0), (Err(()), 0)));
+        assert_eq!(count_allocations(|| view_try(&t, 1, false)), (Ok(None), 0));
+    }
+
     #[test]
     fn rres_sampler_try_is_prompt_and_allocation_free_while_images_is_held() {
         let words = [1, 2, 3, 4];
@@ -1161,11 +1244,7 @@ mod rres_try_tests {
 
     #[test]
     fn rres_depth_growth_requires_a_current_no_growth_entry() {
-        let surface = Surface {
-            base: 0x4000, format: vk::Format::D32_SFLOAT, width: 64, height: 64,
-            layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0,
-            meta: 0, clear: [0; 2],
-        };
+        let surface = depth_surface_fixture();
         let old = ImageKey {
             base: surface.base, format: surface.format, width: 32, height: 64,
             layers: 1, levels: 1, ty3d: false, cube: false,

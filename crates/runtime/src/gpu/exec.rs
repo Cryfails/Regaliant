@@ -43,6 +43,7 @@ macro_rules! dsw {
 }
 
 pub mod draw;
+pub(super) mod rres;
 // P3 frame overlap (`tune overlap`, design-p3.md).
 pub(super) mod overlap;
 pub(crate) use draw::{color_surface, depth_surface, pass_key, set_equal_bias, toggle_skip_vs};
@@ -21916,15 +21917,9 @@ impl Exec {
         }
         // (An exact repeat of a range this batch left is not left twice: the filter is exact, a
         // slot holds the pair itself.)
-        let h = ((lo >> 12).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (hi >> 12).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)) >> 58;
-        if self.late_seen[h as usize] == (lo, hi) {
+        if !rres::late_append(&mut self.late, &mut self.late_seen, &mut self.late_map_gen, (lo, hi), || crate::mem::MAP_GEN.load(Ordering::Acquire)) {
             late_add(k, L_REPEAT, 1);
         } else {
-            self.late_seen[h as usize] = (lo, hi);
-            if self.late.is_empty() {
-                self.late_map_gen = crate::mem::MAP_GEN.load(Ordering::Acquire);
-            }
-            self.late.push((lo, hi));
             late_add(k, L_APPENDED, 1);
             if mode == 3 {
                 self.late_chk.push((lo, hi, memo_gens(lo, hi - lo)));
@@ -21980,14 +21975,7 @@ impl Exec {
         let mut chk = std::mem::take(&mut self.late_chk);
         self.late_seen = [(0, 0); 64];
         late.sort_unstable();
-        // (Each interval with the index of its first range in `late`.)
-        let mut ints: Vec<(u64, u64, usize)> = Vec::with_capacity(late.len().min(64));
-        for (i, &(a, b)) in late.iter().enumerate() {
-            match ints.last_mut() {
-                Some(l) if a <= l.1 && b.max(l.1) - l.0 <= 256 * PAGE => l.1 = l.1.max(b),
-                _ => ints.push((a, b, i)),
-            }
-        }
+        let ints = rres::late_intervals(&late);
         late_add(k, L_BATCHES, 1);
         late_add(k, L_INTERVALS, ints.len() as u64);
         // (`tune cold_chunk` 1: the census's one relaxed load; a run's part 0 notes its lowest range.)

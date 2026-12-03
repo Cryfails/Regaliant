@@ -136,6 +136,7 @@ struct Window {
     lower_draw: bool,
     reader_proof: bool,
     draw_sites: bool,
+    options: ArmOptions,
     reader_disables: &'static [u64],
     tsc_pair_ticks: f64,
     intervals: usize,
@@ -205,45 +206,65 @@ fn arm_intervals(intervals: &str) -> Result<usize, &'static str> {
     }
 }
 
-pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
-    arm_with_order(label, intervals, false)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ArmOptions {
+    seal_order: bool,
+    lower_draw: bool,
+    fam2_rows: bool,
+    draw_sites: bool,
+    reader_proof: bool,
+    setters: bool,
 }
 
-pub(crate) fn arm_with_order(label: &str, intervals: &str, seal_order: bool) -> Result<(), &'static str> {
-    arm_with_options(label, intervals, seal_order, false, false, false, false)
+impl ArmOptions {
+    fn parse<'a>(words: impl IntoIterator<Item = &'a str>) -> Result<Self, &'static str> {
+        let mut options = Self::default();
+        for word in words {
+            match word {
+                "seal_order=0" | "seal_order=1" => options.seal_order = word.ends_with('1'),
+                "lower_draw" => options.lower_draw = true,
+                "fam2_rows" => options.fam2_rows = true,
+                "draw_sites=0" | "draw_sites=1" => options.draw_sites = word.ends_with('1'),
+                "reader_proof=0" | "reader_proof=1" => options.reader_proof = word.ends_with('1'),
+                "setters" => options.setters = true,
+                _ => return Err(USAGE),
+            }
+        }
+        Ok(options)
+    }
+
+    fn validate(self, level: u64, reader_capture: bool, intervals: usize) -> Result<(), &'static str> {
+        if self.seal_order && (!reader_capture || level != 1) {
+            return Err("seal_order requires the level 1 reader arm");
+        }
+        if self.reader_proof && (level != 1 || reader_capture) {
+            return Err("reader_proof requires a level-1 diagnostic arm with regular reader capture off");
+        }
+        if self.fam2_rows && level != 1 {
+            return Err("npass arm fam2_rows needs a level 1 label and the row marker hooks");
+        }
+        if self.setters && level != 1 {
+            return Err("npass arm setters needs a level 1 label");
+        }
+        if (level == 3 && intervals != SHORT_INTERVALS)
+            || (self.lower_draw && !reader_capture) || (self.draw_sites && level != 1)
+        {
+            return Err(USAGE);
+        }
+        Ok(())
+    }
 }
 
-pub(crate) fn arm_with_lower_draw(label: &str, intervals: &str, lower_draw: bool) -> Result<(), &'static str> {
-    arm_with_options(label, intervals, false, lower_draw, false, false, false)
-}
-
-pub(crate) fn arm_with_reader_proof(label: &str, intervals: &str, reader_proof: bool) -> Result<(), &'static str> {
-    arm_with_options(label, intervals, false, false, reader_proof, false, false)
-}
-
-pub(crate) fn arm_with_draw_sites(label: &str, intervals: &str, draw_sites: bool) -> Result<(), &'static str> {
-    arm_with_options(label, intervals, false, false, false, draw_sites, false)
-}
-
-/// `fam2_rows` turns the second family's row marker on for this window only.
-pub(crate) fn arm_with(label: &str, intervals: &str, fam2_rows: bool) -> Result<(), &'static str> {
-    arm_with_options(label, intervals, false, false, false, false, fam2_rows)
-}
-
-fn arm_with_options(label: &str, intervals: &str, seal_order: bool, lower_draw: bool, reader_proof: bool, draw_sites: bool, fam2_rows: bool) -> Result<(), &'static str> {
+pub(crate) fn arm<'a>(
+    label: &str, intervals: &str, words: impl IntoIterator<Item = &'a str>,
+) -> Result<(), &'static str> {
     let intervals = arm_intervals(intervals)?;
-    require_measurement()?;
+    let options = ArmOptions::parse(words)?;
     let (label, level, rcs, sample, reader_capture, reader_disables) = arm_settings(label).ok_or(USAGE)?;
-    if seal_order && (!reader_capture || level != 1) {
-        return Err("seal_order requires the level 1 reader arm");
-    }
-    if reader_proof && (level != 1 || reader_capture) {
-        return Err("reader_proof requires a level-1 diagnostic arm with regular reader capture off");
-    }
+    options.validate(level, reader_capture, intervals)?;
+    require_measurement()?;
+    let ArmOptions { seal_order, lower_draw, fam2_rows, draw_sites, reader_proof, .. } = options;
     let reader_disables = if seal_order { readers::ORDER_ON_DISABLES } else { reader_disables };
-    if (level == 3 && intervals != SHORT_INTERVALS) || (lower_draw && !reader_capture) || (draw_sites && level != 1) {
-        return Err(USAGE);
-    }
     let mut control = CONTROL.lock();
     if [
         tune::native_pass(),
@@ -298,6 +319,7 @@ fn arm_with_options(label: &str, intervals: &str, seal_order: bool, lower_draw: 
         lower_draw,
         reader_proof,
         draw_sites,
+        options,
         reader_disables,
         tsc_pair_ticks,
         intervals,
@@ -362,11 +384,12 @@ pub(super) fn readers_off(finish: impl FnOnce()) {
     super::order::stop();
     super::witness::lower_draw::arm(0);
     draw_sites::stop();
+    super::span::fam2::rows::stop();
     finish();
 }
 
 pub(crate) const USAGE: &str =
-    "usage: npass reset | npass arm <X|A|H|A2|L|A3|P|A4|O1|O2|O3|S> <8|128> [fam2_rows] | npass report | npass arm L <8|128> seal_order=<0|1>";
+    "usage: npass reset | npass arm <X|A|H|E1|A2|L|A3|P|A4|O1|O2|O3|S> <8|128> [seal_order=<0|1>] [lower_draw] [fam2_rows] [draw_sites=<0|1>] [reader_proof=<0|1>] [setters] | npass report | npass switch stream_receipts <0|1> | npass fault_shadow <0|1>";
 
 fn require_measurement() -> Result<(), &'static str> {
     if flightrec::measurement_owned_by(flightrec::MeasurementOwner::NativePass) {
@@ -875,7 +898,7 @@ mod tests {
 
         let owner = flightrec::MeasurementOwner::NativePass;
         flightrec::measurement_enable(owner, true);
-        arm("A", "128", None).unwrap();
+        arm("A", "128", []).unwrap();
         let mut window = CONTROL.lock().active.take().unwrap();
         reset().unwrap();
         flightrec::measurement_enable(owner, false);
@@ -913,11 +936,34 @@ mod tests {
     }
 
     #[test]
+    fn round_10_arm_validates_combined_runner_words() {
+        for (line, expected) in [
+            ("L 128 seal_order=1 lower_draw fam2_rows setters", ArmOptions {
+                seal_order: true, lower_draw: true, fam2_rows: true, setters: true, ..ArmOptions::default()
+            }),
+            ("H 128 reader_proof=1", ArmOptions { reader_proof: true, ..ArmOptions::default() }),
+            ("L 128", ArmOptions::default()),
+            ("E1 128 draw_sites=1", ArmOptions { draw_sites: true, ..ArmOptions::default() }),
+        ] {
+            let mut parts = line.split_whitespace();
+            let (_, level, _, _, readers, _) = arm_settings(parts.next().unwrap()).unwrap();
+            let intervals = arm_intervals(parts.next().unwrap()).unwrap();
+            let options = ArmOptions::parse(parts).unwrap();
+            assert_eq!(options, expected);
+            assert_eq!(options.validate(level, readers, intervals), Ok(()));
+        }
+        let all = ArmOptions::parse("setters draw_sites=1 reader_proof=1 fam2_rows lower_draw seal_order=1".split_whitespace()).unwrap();
+        assert!(all.seal_order && all.lower_draw && all.fam2_rows && all.draw_sites && all.reader_proof && all.setters);
+        assert!(all.validate(1, true, 128).is_err());
+        assert!(all.validate(1, false, 128).is_err());
+    }
+
+    #[test]
     fn arm_refuses_every_other_interval_length() {
         assert_eq!(arm_intervals("8"), Ok(8));
         assert_eq!(arm_intervals("128"), Ok(128));
         for invalid in ["", "0", "7", "9", "16", "127", "129", "0128", "eight"] {
-            assert_eq!(arm("A", invalid, None), Err(USAGE));
+            assert_eq!(arm("A", invalid, []), Err(USAGE));
         }
     }
 

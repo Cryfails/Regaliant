@@ -1128,34 +1128,14 @@ fn poll_control(path: &Path, state: &mut ControlPoll) {
             }
             "npass" => {
                 use gpu::native_pass::report as npass;
-                match (parts.next(), parts.next(), parts.next(), parts.next(), parts.next()) {
-                    (Some("reset"), None, None, None, None) => npass::reset().map_err(Into::into),
-                    (Some("arm"), Some(label), Some(intervals), None | Some("reader_proof=0"), None) => {
-                        npass::arm(label, intervals).map_err(Into::into)
-                    }
-                    (Some("arm"), Some(label), Some(intervals), Some(order @ ("seal_order=0" | "seal_order=1")), None)
-                        =>
-                    {
-                        npass::arm_with_order(label, intervals, order == "seal_order=1").map_err(Into::into)
-                    }
-                    (Some("arm"), Some(label), Some(intervals), Some("lower_draw"), None) => {
-                        npass::arm_with_lower_draw(label, intervals, true).map_err(Into::into)
-                    }
-                    (Some("arm"), Some(label), Some(intervals), Some("reader_proof=1"), None) => {
-                        npass::arm_with_reader_proof(label, intervals, true).map_err(Into::into)
-                    }
-                    (Some("arm"), Some(label), Some(intervals), Some(sites @ ("draw_sites=0" | "draw_sites=1")), None) => {
-                        let enabled = sites == "draw_sites=1";
-                        npass::arm_with_draw_sites(label, intervals, enabled).map_err(Into::into)
-                    }
-                    (Some("switch"), Some(name), Some(value), None, None) => {
+                match (parts.next(), parts.next(), parts.next()) {
+                    (Some("arm"), Some(label), Some(intervals)) => npass::arm(label, intervals, parts).map_err(Into::into),
+                    (Some("reset"), None, None) => npass::reset().map_err(Into::into),
+                    (Some("report"), None, None) => npass::report(true).map_err(Into::into),
+                    (Some("switch"), Some(name), Some(value)) if parts.next().is_none() => {
                         npass::switch(name, value).map_err(Into::into)
                     }
-                    (Some("arm"), Some(label), Some(intervals), Some("fam2_rows"), None) => {
-                        npass::arm_with(label, intervals, true).map_err(Into::into)
-                    }
-                    (Some("report"), None, None, None, None) => npass::report(true).map_err(Into::into),
-                    (Some("fault_shadow"), Some(value), None, None, None) => gpu::native_pass::fault::set(value).map_err(Into::into),
+                    (Some("fault_shadow"), Some(value), None) => gpu::native_pass::fault::set(value).map_err(Into::into),
                     _ => Err(npass::USAGE.into()),
                 }
             }

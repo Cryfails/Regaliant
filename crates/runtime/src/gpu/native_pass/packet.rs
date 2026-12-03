@@ -4312,7 +4312,7 @@ fn fields_with(pool: &Pool, walk: &Walk, member: &Member, run: &Run, lower: Lowe
     let mut readable = Ok(());
     let mut different = false;
     let mut comparison_missing = false;
-    let mut other_missing = !wb;
+    let mut other_missing = false;
     let mut record = |i: usize, expected: Read<Value>, actual: Read<Value>, witness| {
         let result = pool.fields[i].compare(expected, actual, witness, track_old_coverage(i));
         // An extent the guest cannot encode is a witness-row failure, not a failed game read: the
@@ -4326,7 +4326,7 @@ fn fields_with(pool: &Pool, walk: &Walk, member: &Member, run: &Run, lower: Lowe
         }
         different |= result.different;
         comparison_missing |= result.comparison_missing;
-        other_missing |= wb && result.comparison_missing && !read_not_compared(i, wb);
+        other_missing |= result.comparison_missing && !read_not_compared(i, wb);
         if wb && (expected.is_err() || actual.is_err()) {
             let why = match expected {
                 Err(gap) if gap.kind == GapKind::ExtentOutOfRange => NotCompared::ExtentOutOfRange,
@@ -4859,10 +4859,9 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, compariso
     let view = view.map_or_else(|| "unavailable".into(), |view| view.to_string());
     if matches!(label, "W" | "W0") { totals.rres_owner.render(out, label, &view); }
     let _ = write!(out, "NPASS PACKET label={label} view={view} walks_opened={walks_opened} walks_sealed={walks_sealed} walks_fully_readable={walks_fully_readable} walks_fully_verified={walks_fully_verified} handed_over_readable_share={handed_over_readable_share:.6} walks_empty={walks_empty} members={members} members_sampled={members_sampled} members_readable={members_readable} readable_share={share_total:.6} unmatched={walks_unmatched} freed_unconsumed={freed_unconsumed} settled_equal={settled_equal} settled_different={settled_different} pass_slot_missing={pass_slot_missing} setup_dropped={setup_dropped} caller_rva_top={caller_rva_top:#x}");
-    if witness_b {
-        let _ = write!(out, " walks_all_compared_equal={walks_all_compared_equal} compared_set=witness_b uncompared=pass.clear.depth");
-    }
-    out.push('\n');
+    let (compared_set, uncompared) = if witness_b { ("witness_b", "pass.clear.depth") }
+        else { ("build2", "depth.format,pass.clear.depth") };
+    let _ = writeln!(out, " walks_all_compared_equal={walks_all_compared_equal} compared_set={compared_set} uncompared={uncompared}");
     for caller in &pool.callers {
         let rva = load(&caller.rva);
         if rva == 0 { continue; }

@@ -13,7 +13,9 @@ mod arena;
 mod order;
 mod reload;
 mod shader;
+mod streams;
 mod textures;
+mod vertex;
 pub(crate) use shader::programmed;
 pub(in crate::gpu::native_pass) use order::walk_entry;
 
@@ -237,7 +239,11 @@ const PROBES: &[Probe] = &[
     textures::STREAM_A, textures::STREAM_B, textures::CREATION_0, textures::CREATION_1,
     textures::CREATION_2, textures::CREATION_3, textures::CREATION_4, textures::CREATION_5,
     textures::CREATION_6, textures::CREATION_7,
+    streams::INIT, streams::ROOT_PUBLISHED, streams::RETIRE, streams::REPLACE,
+    streams::ROOT_SETTER, streams::INDEX_BIND,
+    vertex::BIND_ARGS, vertex::BIND_DONE, vertex::RETIRE,
 ];
+const _: () = assert!(PROBES.len() <= MAX_PROBES);
 
 pub(super) fn site_groups() -> impl Iterator<Item = Sites> {
     PROBES.iter().enumerate().filter(|(_, probe)| probe.tap.is_some()).map(|(index, probe)| Sites {
@@ -500,4 +506,6 @@ fn summarize(report: &mut Report<'_>, rows: &[Row]) {
     order::summarize(report, rows, None);
     arena::summarize(report, rows, None);
     textures::summarize(report, rows);
+    streams::summarize(report, rows);
+    vertex::summarize(report, rows);
 }

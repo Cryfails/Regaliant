@@ -4,8 +4,8 @@ use std::{cell::Cell, collections::BTreeMap, fmt::Write};
 
 use super::{Count, HookArgs, Probe, Read, Report, Row, TapResult, fingerprint, probe};
 
-const STAMP: u64 = 0xb8edfe;
-const DONE: u64 = 0xb8ee0d;
+pub(super) const STAMP: u64 = 0xb8edfe;
+pub(super) const DONE: u64 = 0xb8ee0d;
 const CREATE_PATH: &[super::Fingerprint] = &[fingerprint(0xb8edcf, 95, 0xebcd7690d59facac)];
 pub(super) const CREATE_ARGS: Probe = probe(STAMP, 6, 0x24bbb25c7dee1f67, CREATE_PATH, stamp);
 pub(super) const CREATE_DONE: Probe = probe(DONE, 7, 0x25f7c451254f429f, CREATE_PATH, done);
@@ -64,10 +64,10 @@ fn valid_layout(header: u64, entry: u64, size: u32) -> bool {
     size != 0 && entry != 0 && header & 0xff == 0 && header.checked_sub(rounded) == Some(entry)
 }
 
-const JOINED: u64 = 0;
-const BAD_LAYOUT: u64 = 1;
-const PRE_ARM: u64 = 2;
-const MISSING: u64 = 3;
+pub(super) const JOINED: u64 = 0;
+pub(super) const BAD_LAYOUT: u64 = 1;
+pub(super) const PRE_ARM: u64 = 2;
+pub(super) const MISSING: u64 = 3;
 
 fn done(args: &HookArgs<'_>, read: &Read) -> TapResult {
     let header = args.gpr(12);
@@ -76,6 +76,9 @@ fn done(args: &HookArgs<'_>, read: &Read) -> TapResult {
         return Ok(Some((PRE_ARM, [0, header, 0, 0, u64::from(stage), 0, 0, 0])));
     };
     let valid = valid_layout(header, pending.entry, pending.size) && read.q(pending.wrapper, 0).ok_or(())? == header;
+    if valid && pending.stage == 2 {
+        super::vertex::capture_program(read, header, pending.entry, pending.wrapper, pending.serial, pending.size, args.gpr(15) as u32);
+    }
     let (address, registration) = pending.programmed.unwrap_or_default();
     let kind = if !valid { BAD_LAYOUT } else if address == 0 || registration == 0 { MISSING } else { JOINED };
     Ok(Some((kind, [pending.wrapper, header, pending.entry, u64::from(pending.size), u64::from(pending.stage), pending.serial, address, registration])))

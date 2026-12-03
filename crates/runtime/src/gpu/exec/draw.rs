@@ -352,11 +352,45 @@ pub(crate) struct DynCache {
     scissor: Option<[i32; 4]>,
     bias: Option<[u32; 3]>,
     blend: Option<[u32; 4]>,
+    // Owned by the recording executor and reset with its Vulkan state.
+    lower_pipeline: Option<BoundPipeline>,
+}
+
+#[derive(Clone, Copy)]
+struct BoundPipeline {
+    epoch: u64,
+    batch: u64,
+    handle: vk::Pipeline,
+    evidence: crate::gpu::native_pass::witness::PipelineEvidence,
 }
 
 const DYN_SLOTS: usize = 22;
 
 impl DynCache {
+    fn inherited_pipeline(&self, epoch: u64, batch: u64) -> Option<crate::gpu::native_pass::witness::PipelineEvidence> {
+        let bound = self.lower_pipeline.as_ref()?;
+        (bound.epoch == epoch && bound.batch == batch
+            && bound.handle != vk::Pipeline::null() && bound.handle == self.pipeline)
+            .then(|| bound.evidence)
+    }
+
+    fn draw_pipeline(
+        &self, epoch: u64, batch: u64, path: crate::gpu::native_pass::witness::lower_draw::Path,
+    ) -> Option<crate::gpu::native_pass::witness::PipelineEvidence> {
+        use crate::gpu::native_pass::cost::{Group, TickPair};
+        use crate::gpu::native_pass::witness::lower_draw::Path;
+        let _cost = TickPair::start(if path == Path::FullBind {
+            Group::WitnessPipelineFresh
+        } else {
+            Group::WitnessPipelineInherited
+        });
+        let pipeline = self.inherited_pipeline(epoch, batch)?;
+        Some(match path {
+            Path::FullBind | Path::FullUnchanged => pipeline,
+            _ => pipeline.inherited(),
+        })
+    }
+
     /// What it holds apart from the push descriptors (`tune buffer_delta 2`).
     fn sig(&self) -> ([u64; DYN_SLOTS], vk::Pipeline, Option<[u32; 6]>, Option<[i32; 4]>, Option<[u32; 3]>, Option<[u32; 4]>) {
         (self.words, self.pipeline, self.viewport, self.scissor, self.bias, self.blend)
@@ -2399,6 +2433,28 @@ impl Exec {
         true
     }
 
+    fn record_inherited_draw(
+        &mut self, index: Option<(u64, u32)>, path: crate::gpu::native_pass::witness::lower_draw::Path,
+    ) {
+        use crate::gpu::native_pass::witness as np;
+        np::Batch::record(&mut self.native_batch, || {
+            let epoch = np::lower_draw::epoch();
+            let lower_draw = (epoch != 0).then_some(np::lower_draw::Stamp { epoch, path });
+            let pipeline = if lower_draw.is_some() {
+                self.dyncache.draw_pipeline(epoch, self.batch_count, path)
+            } else {
+                self.delta.inherited_pipeline(self.last_draw_end)
+            };
+            np::DrawEvidence {
+                pipeline,
+                lower_draw,
+                rank: witness_rank(&self.dyncache, pipeline, self.rendering.as_ref()),
+                rendering: self.rendering.as_ref().map(Rendering::evidence),
+                ..np::DrawEvidence::cached(index)
+            }
+        });
+    }
+
     /// The same for an indexed indirect draw whose arguments the CPU read
     /// (`tune cpu_args_base`): `index` is its first index's address and the
     /// index size, the others its arguments. Its indices must lie in the
@@ -2444,16 +2500,7 @@ impl Exec {
             }
             c.device.cmd_draw_indexed(cmd, count, instances, 0, base_vertex, first_instance);
         }
-        use crate::gpu::native_pass::witness as np;
-        np::Batch::record(&mut self.native_batch, || {
-            let pipeline = self.delta.inherited_pipeline(self.last_draw_end);
-            np::DrawEvidence {
-                pipeline,
-                rank: witness_rank(&self.dyncache, pipeline, self.rendering.as_ref()),
-                rendering: self.rendering.as_ref().map(Rendering::evidence),
-                ..np::DrawEvidence::cached(Some(index))
-            }
-        });
+        self.record_inherited_draw(Some(index), crate::gpu::native_pass::witness::lower_draw::Path::RepeatCpu);
         if obs::history(obs::group::LOWER) {
             let args = [count.into(), instances.into(), index.0, index.1.into(), u64::from(base_vertex as u32), first_instance.into()];
             let implementation = obs::code::implementation::REPEAT;
@@ -2589,16 +2636,7 @@ impl Exec {
                 r.index_off = o;
             }
             self.card_emit(cmd, c, &p, Some(sz));
-            use crate::gpu::native_pass::witness as np;
-            np::Batch::record(&mut self.native_batch, || {
-                let pipeline = self.delta.inherited_pipeline(self.last_draw_end);
-                np::DrawEvidence {
-                    pipeline,
-                    rank: witness_rank(&self.dyncache, pipeline, self.rendering.as_ref()),
-                    rendering: self.rendering.as_ref().map(Rendering::evidence),
-                    ..np::DrawEvidence::cached(index)
-                }
-            });
+            self.record_inherited_draw(index, crate::gpu::native_pass::witness::lower_draw::Path::RepeatCard);
             if obs::history(obs::group::LOWER) {
                 let args = DrawArgs { count: 0, instances: 0, index, base_vertex: None, first_instance: 0, base_inst: None, card: Some(*c) };
                 let implementation = obs::code::implementation::INDIRECT;
@@ -3452,6 +3490,7 @@ impl Exec {
         self.census_kind = 1 + was_delta as u8;
         use crate::gpu::native_pass::witness as np;
         let want_pipeline_receipt = np::wants_operands();
+        let lower_epoch = np::lower_draw::epoch();
         let pipeline_receipt;
         let (fixed, t_pipe) = match delta {
             Some(f) => {
@@ -3482,6 +3521,9 @@ impl Exec {
                 (f, since(t0))
             }
             None => {
+                if lower_epoch != 0 {
+                    self.dyncache.lower_pipeline = None;
+                }
                 let lookup_gen = images::LOOKUP_GEN.load(Ordering::Acquire);
                 // Color targets: enabled in CB_TARGET_MASK and CB_SHADER_MASK,
                 // exported by the pixel shader with a non-zero export format.
@@ -3773,9 +3815,13 @@ impl Exec {
                         }
                     }
                 };
-                pipeline_receipt = want_pipeline_receipt.then(|| {
+                pipeline_receipt = (want_pipeline_receipt || np::lower_draw::seed_entry(lower_epoch)).then(|| {
                     use crate::gpu::native_pass::cost::{Group, TickPair};
-                    let _cost = TickPair::start(Group::BindingReceipt);
+                    let _cost = TickPair::start(if lower_epoch == 0 {
+                        Group::BindingReceipt
+                    } else {
+                        Group::WitnessPipelineSeed
+                    });
                     np::PipelineEvidence {
                         key,
                         blend: std::array::from_fn(|target| reg(0x28780 + 4 * target as u32)),
@@ -4194,12 +4240,15 @@ impl Exec {
         let dyn_before = expect.map(|_| self.dyncache.sig());
         let dc = &mut self.dyncache;
         let untimed;
+        let rebound = dc.pipeline != pipeline;
         unsafe {
-            let rebound = dc.pipeline != pipeline;
             if rebound {
                 super::note_vk(super::VK_GFX_PIPELINES);
                 c.device.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
                 dc.pipeline = pipeline;
+                if lower_epoch != 0 {
+                    dc.lower_pipeline = None;
+                }
             }
             super::bind_descriptors(cmd, vk::PipelineBindPoint::GRAPHICS, layout, set, &bounds, &mut dc.pushed[0], rebound);
             super::push_sgpr_bases(cmd, layout, false, &bounds);
@@ -4550,14 +4599,30 @@ impl Exec {
                 None => c.device.cmd_draw(cmd, a.count, a.instances, base_vertex as u32, a.first_instance),
             }
             }
-            np::Batch::record(&mut self.native_batch, || np::DrawEvidence {
-                index: a.index, vertex: Some(vs.addr), pixel: Some(ps.as_ref().map(|ps| ps.addr)),
-                vertex_translation: Some(vs.tr.key), pixel_translation: ps.as_ref().map(|ps| ps.tr.key),
-                target0: colors.first().and_then(Option::as_ref).map(|rt| rt.key.base),
-                clear_substitution: false,
-                pipeline: pipeline_receipt,
-                rendering: self.rendering.as_ref().map(Rendering::evidence),
-                rank: witness_rank(&self.dyncache, pipeline_receipt, self.rendering.as_ref()),
+            if lower_epoch != 0 && !was_delta {
+                self.dyncache.lower_pipeline = pipeline_receipt.map(|evidence| BoundPipeline {
+                    epoch: lower_epoch, batch: self.batch_count, handle: pipeline, evidence,
+                });
+            }
+            np::Batch::record(&mut self.native_batch, || {
+                use np::lower_draw::{Path, Stamp};
+                let path = if was_delta { Path::Delta } else if rebound { Path::FullBind } else { Path::FullUnchanged };
+                let lower_draw = (lower_epoch != 0).then_some(Stamp { epoch: lower_epoch, path });
+                let pipeline = if lower_draw.is_some() {
+                    self.dyncache.draw_pipeline(lower_epoch, self.batch_count, path)
+                } else {
+                    pipeline_receipt
+                };
+                np::DrawEvidence {
+                    index: a.index, vertex: Some(vs.addr), pixel: Some(ps.as_ref().map(|ps| ps.addr)),
+                    vertex_translation: Some(vs.tr.key), pixel_translation: ps.as_ref().map(|ps| ps.tr.key),
+                    target0: colors.first().and_then(Option::as_ref).map(|rt| rt.key.base),
+                    clear_substitution: false,
+                    lower_draw,
+                    pipeline,
+                    rendering: self.rendering.as_ref().map(Rendering::evidence),
+                    rank: witness_rank(&self.dyncache, pipeline, self.rendering.as_ref()),
+                }
             });
             if obs::history(obs::group::LOWER) {
                 let implementation = if run_index.is_some() { obs::code::implementation::RUN_OPEN }
@@ -4680,7 +4745,7 @@ impl Exec {
         // (After everything this draw recorded.)
         self.repeat = repeat.map(|r| Repeat { uses: self.cmd_uses.get(), ..r });
         self.last_draw_end = (self.batch_count, self.cmd_uses.get());
-        if let Some(pipeline) = pipeline_receipt {
+        if want_pipeline_receipt && let Some(pipeline) = pipeline_receipt {
             self.delta.native_pipeline = Some((self.last_draw_end, pipeline));
         }
         // P2: the run goes on from this draw (`gpu::joins`).
@@ -5280,16 +5345,7 @@ impl Exec {
             run_log_note(r.seq, a, first, base_vertex, r.n - 1);
         }
         self.batch_shaders.push(super::DRAW_KEY | ps_addr);
-        use crate::gpu::native_pass::witness as np;
-        np::Batch::record(&mut self.native_batch, || {
-            let pipeline = self.delta.inherited_pipeline(self.last_draw_end);
-            np::DrawEvidence {
-                pipeline,
-                rank: witness_rank(&self.dyncache, pipeline, self.rendering.as_ref()),
-                rendering: self.rendering.as_ref().map(Rendering::evidence),
-                ..np::DrawEvidence::cached(a.index)
-            }
-        });
+        self.record_inherited_draw(a.index, crate::gpu::native_pass::witness::lower_draw::Path::Append);
         if obs::history(obs::group::LOWER) {
             let implementation = obs::code::implementation::APPEND;
             let member = self.observe_draw(a, base_vertex, implementation, 0, r.observe_first.member);
@@ -5870,4 +5926,51 @@ pub(super) fn fwd_order_line() -> String {
         return String::new();
     }
     format!("    `fwd_order` (mode {mode}): waited draws {}, generation moved {}, words differing from a fresh read {} (mode 3), stage syncs run again {}, still moving after two {}\n", f[0], f[1], f[2], f[3], f[4])
+}
+
+#[cfg(test)]
+mod native_pass_lower_draw_tests {
+    use super::*;
+    use ash::vk::Handle;
+    use crate::gpu::native_pass::witness::{PipelineEvidence, PixelFallback, lower_draw::Path};
+
+    fn evidence() -> PipelineEvidence {
+        let state = GfxState {
+            rect: false, colors: [0; 8], blend: [0; 8], masks: [0; 8], depth: 0,
+            topology_class: 2, depth_clamp: false,
+        };
+        PipelineEvidence {
+            key: GfxKey::from_state(GfxStageKey { translation: 3, io_mask: 0 }, None, &state),
+            blend: [7; 8],
+            write_masks: 0xf,
+            fallback: PixelFallback::Fired,
+        }
+    }
+
+    #[test]
+    fn one_bind_supplies_two_inherited_draws() {
+        let handle = vk::Pipeline::from_raw(3);
+        let mut dc = DynCache { pipeline: handle, ..Default::default() };
+        dc.lower_pipeline = Some(BoundPipeline { epoch: 7, batch: 9, handle, evidence: evidence() });
+        let fresh = dc.draw_pipeline(7, 9, Path::FullBind).unwrap();
+        assert_eq!(fresh, evidence());
+        for path in [Path::RepeatCpu, Path::RepeatCard, Path::Delta, Path::Append] {
+            assert_eq!(dc.draw_pipeline(7, 9, path), Some(fresh.inherited()));
+        }
+        assert_eq!(dc.draw_pipeline(7, 9, Path::FullUnchanged), Some(fresh));
+    }
+
+    #[test]
+    fn an_old_epoch_batch_or_pipeline_cannot_seed_a_draw() {
+        let handle = vk::Pipeline::from_raw(3);
+        let mut dc = DynCache { pipeline: handle, ..Default::default() };
+        dc.lower_pipeline = Some(BoundPipeline { epoch: 7, batch: 9, handle, evidence: evidence() });
+        assert_eq!(dc.inherited_pipeline(8, 9), None);
+        assert_eq!(dc.inherited_pipeline(7, 10), None);
+        dc.pipeline = vk::Pipeline::from_raw(4);
+        assert_eq!(dc.inherited_pipeline(7, 9), None);
+        dc = DynCache::default();
+        dc.pipeline = handle;
+        assert_eq!(dc.inherited_pipeline(7, 9), None);
+    }
 }

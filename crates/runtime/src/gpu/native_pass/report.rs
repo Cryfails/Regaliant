@@ -130,6 +130,7 @@ struct Window {
     rcs: u64,
     sample: u64,
     reader_capture: bool,
+    lower_draw: bool,
     reader_disables: &'static [u64],
     tsc_pair_ticks: f64,
     intervals: usize,
@@ -159,6 +160,7 @@ pub(crate) fn reset() -> Result<(), &'static str> {
     super::statefn::stop();
     readers::stop();
     reader_cost::stop();
+    super::witness::lower_draw::arm(0);
     EPOCH.store(0, Ordering::Release);
     WALK_ORDER.store(0, Ordering::Relaxed);
     WALK_BALANCE.store(0, Ordering::Relaxed);
@@ -194,10 +196,14 @@ fn arm_intervals(intervals: &str) -> Result<usize, &'static str> {
 }
 
 pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
+    arm_with_lower_draw(label, intervals, false)
+}
+
+pub(crate) fn arm_with_lower_draw(label: &str, intervals: &str, lower_draw: bool) -> Result<(), &'static str> {
     let intervals = arm_intervals(intervals)?;
     require_measurement()?;
     let (label, level, rcs, sample, reader_capture, reader_disables) = arm_settings(label).ok_or(USAGE)?;
-    if level == 3 && intervals != SHORT_INTERVALS {
+    if (level == 3 && intervals != SHORT_INTERVALS) || (lower_draw && !reader_capture) {
         return Err(USAGE);
     }
     let mut control = CONTROL.lock();
@@ -243,6 +249,7 @@ pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
         rcs,
         sample,
         reader_capture,
+        lower_draw,
         reader_disables,
         tsc_pair_ticks,
         intervals,
@@ -257,6 +264,7 @@ pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
     EPOCH.store(epoch | mode, Ordering::Release);
     super::statefn::arm(epoch, level);
     readers::arm(epoch, reader_capture && level == 1, level == 1, reader_disables);
+    super::witness::lower_draw::arm(if lower_draw { epoch } else { 0 });
     Ok(())
 }
 
@@ -264,6 +272,7 @@ pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
 pub(super) fn readers_off(finish: impl FnOnce()) {
     let _control = CONTROL.lock();
     readers::stop();
+    super::witness::lower_draw::arm(0);
     finish();
 }
 
@@ -407,7 +416,8 @@ pub(in crate::gpu) fn capture_cut(sequence: u64) {
     let mut fields = [0; CUT_FIELDS];
     fields[..FIXED_CUT].copy_from_slice(&legacy);
     fields[FIXED_CUT..COST_CUT].copy_from_slice(&upper);
-    fields[COST_CUT..].copy_from_slice(&cost::capture(fam2_enabled));
+    let lower_draw = super::witness::lower_draw::epoch() == epoch & EPOCH_NUMBER;
+    fields[COST_CUT..].copy_from_slice(&cost::capture(fam2_enabled, lower_draw));
     cuts[sequence as usize % CUT_SLOTS].write(sequence, fields);
     if fam2_enabled {
         reader_cost::capture_cut(epoch & EPOCH_NUMBER, sequence);
@@ -429,6 +439,7 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
         cost::stop_diversions();
         super::statefn::stop();
         readers::stop();
+        super::witness::lower_draw::arm(0);
         EPOCH.store(0, Ordering::Release);
         let eligible = WALK_ORDER.swap(0, Ordering::Relaxed) & ORDINAL_MASK;
         let tally = WALK_BALANCE.swap(0, Ordering::Relaxed);
@@ -603,6 +614,7 @@ impl Window {
             epoch: self.epoch,
             flips: self.intervals,
             fam2_enabled: self.level != 0,
+            lower_draw: self.lower_draw,
             sampled,
             pair_ticks: self.pair_ticks,
             report_ticks: if sampled == 0 { 0 } else { comparison_cost.ticks },

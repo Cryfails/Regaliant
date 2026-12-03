@@ -6,6 +6,8 @@ use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 
 
+pub(in crate::gpu) mod lower_draw;
+
 use super::cost::{Group, TickPair};
 use super::members::Stage;
 use super::span::{self, Invocation, Issue, Submitted, WalkId};
@@ -113,6 +115,7 @@ pub(in crate::gpu) struct DrawEvidence {
     pub(in crate::gpu) pixel_translation: Option<u64>,
     pub(in crate::gpu) target0: Option<u64>,
     pub(in crate::gpu) clear_substitution: bool,
+    pub(in crate::gpu) lower_draw: Option<lower_draw::Stamp>,
     pub(in crate::gpu) pipeline: Option<PipelineEvidence>,
     pub(in crate::gpu) rendering: Option<RenderingEvidence>,
     pub(in crate::gpu) rank: super::rank::State,
@@ -128,6 +131,7 @@ impl DrawEvidence {
             pixel_translation: None,
             target0: None,
             clear_substitution: false,
+            lower_draw: None,
             pipeline: None,
             rendering: None,
             rank: super::rank::State::default(),

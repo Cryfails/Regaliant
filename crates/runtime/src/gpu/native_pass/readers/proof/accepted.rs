@@ -41,6 +41,41 @@ impl Invocation {
     }
 }
 
+fn render_invocations(rows: &[Row]) -> BTreeMap<u64, Vec<Invocation>> {
+    let mut views = BTreeMap::<u64, Vec<Invocation>>::new();
+    let mut open = BTreeMap::<(u64, u64), Invocation>::new();
+    for &row in rows {
+        let key = (row.thread, row.words[0]);
+        match row.site {
+            0xa14730 => {
+                let ambiguous = !open.is_empty();
+                for invocation in open.values_mut() { invocation.ambiguous = true; }
+                let invocation = Invocation { begin: Some(row), end: None, ambiguous };
+                if let Some(prior) = open.insert(key, invocation)
+                    && let Some(begin) = prior.begin
+                {
+                    views.entry(begin.words[2]).or_default().push(prior);
+                }
+            }
+            0xa151a0 => {
+                if let Some(mut invocation) = open.remove(&key)
+                    && let Some(begin) = invocation.begin
+                {
+                    invocation.end = Some(row);
+                    views.entry(begin.words[2]).or_default().push(invocation);
+                }
+            }
+            _ => {}
+        }
+    }
+    for invocation in open.into_values() {
+        if let Some(begin) = invocation.begin {
+            views.entry(begin.words[2]).or_default().push(invocation);
+        }
+    }
+    views
+}
+
 fn unique<T>(mut values: impl Iterator<Item = T>) -> Option<T> {
     let first = values.next()?;
     values.next().is_none().then_some(first)
@@ -82,24 +117,10 @@ impl AcceptedRows {
         let mut result = Self::default();
         if !report.complete || lane::capture_has_loss(epoch) { return result; }
 
-        let mut invocations = BTreeMap::<_, Invocation>::new();
-        for &row in rows {
-            if !matches!(row.site, 0xa14730 | 0xa151a0) { continue; }
-            let invocation = invocations.entry((row.thread, row.words[0])).or_default();
-            let edge = if row.site == 0xa14730 { &mut invocation.begin } else { &mut invocation.end };
-            invocation.ambiguous |= edge.replace(row).is_some();
-        }
-        let mut views = BTreeMap::<u64, Vec<Invocation>>::new();
-        for invocation in invocations.into_values() {
-            if let Some(begin) = invocation.begin {
-                views.entry(begin.words[2]).or_default().push(invocation);
-            }
-        }
+        let views = render_invocations(rows);
         let view = |row: Row, frame: u64| {
-            let mut candidates = views.get(&frame)?.iter().filter_map(|invocation| invocation.at(row, frame));
-            let first = candidates.next()?;
-            // The shortcut needs one complete invocation in the render view.
-            (candidates.next().is_none() && views.get(&frame)?.len() == 1).then_some(first)
+            let [invocation] = views.get(&frame)?.as_slice() else { return None; };
+            invocation.at(row, frame)
         };
 
         let mut buffers = BTreeMap::<_, Vec<(Recording, Option<Receipt>)>>::new();
@@ -251,6 +272,12 @@ impl AcceptedRows {
         &mut self, rows: &[Row], view: &impl Fn(Row, u64) -> Option<u64>,
         by_frame: &BTreeMap<u32, Vec<Receipt>>, copies: &BTreeMap<u64, Vec<(Receipt, AcceptedCopy)>>,
     ) {
+        let mut clears = BTreeMap::<_, Vec<Row>>::new();
+        for &row in rows.iter().filter(|r| r.site == 0x9151d0 && r.kind == 0xaac928) {
+            if let Some(invocation) = view(row, row.words[3]) {
+                clears.entry((invocation, row.words[1])).or_default().push(row);
+            }
+        }
         for &row in rows.iter().filter(|r| matches!(r.site, 0xa0e45a | 0xa2b6cd)) {
             let [cb, label, offset, frame, _, generation, ..] = row.words;
             let Some(invocation) = view(row, frame) else { continue; };
@@ -260,10 +287,14 @@ impl AcceptedRows {
                 r.event == Event::Wait && r.object == cb && r.generation == generation
                     && r.args[0] == label && u64::from(receipt.key.s()) == offset
             })) else { continue; };
-            let mut signals = frame_receipts.iter().copied().filter(|receipt|
+            let signals = frame_receipts.iter().copied().filter(|receipt|
                 receipt.recording.event == Event::Signal && receipt.recording.args[0] == label);
-            let Some(signal) = signals.next() else { continue; };
-            if signals.next().is_some() || signal.recording.site != 0x1d18f4f
+            let Some(signal) = unique(signals) else { continue; };
+            let Some([clear]) = clears.get(&(invocation, label)).map(Vec::as_slice) else { continue; };
+            // The fingerprinted +9151d0 route clears the CPU label at
+            // +91526f before issuing the release that writes one.
+            if clear.words[0] != signal.recording.object || clear.words[2] != 1
+                || clear.end > row.start || signal.recording.site != 0x1d18f4f
                 || lane::QueueEdge::from_proved_label(signal, wait).is_none()
             { continue; }
             let Some((_, copy)) = copies.get(&invocation).and_then(|list| unique(list.iter()
@@ -293,5 +324,28 @@ impl AcceptedRows {
                 copies: &self.copies, labels: &self.labels, proved_copy_edges: &self.arena_edges,
             }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_render_invocation_has_its_own_view_even_on_a_reused_stack() {
+        let edge = |site, tick, frame| Row {
+            site, start: tick, end: tick + 1, thread: 7, kind: 0,
+            words: [0x5000, 0, frame, 0, 0, 0, 0, 0],
+        };
+        let rows = [
+            edge(0xa14730, 10, 30),
+            edge(0xa151a0, 20, 31),
+            edge(0xa14730, 30, 31),
+            edge(0xa151a0, 40, 32),
+        ];
+        let views = render_invocations(&rows);
+        assert_eq!(views[&30][0].at(edge(WALK, 15, 30), 30), Some(10));
+        assert_eq!(views[&31][0].at(edge(WALK, 35, 31), 31), Some(30));
+        assert_eq!(views[&31][0].at(edge(WALK, 15, 31), 31), None);
     }
 }

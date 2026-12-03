@@ -23,7 +23,8 @@ const ORDER: u32 = 8;
 const ENABLES: u32 = CAPTURE | COUNTER | PROOF | ORDER;
 const FLAGS: u32 = 4;
 pub(in crate::gpu::native_pass) const MAX_EPOCH: u64 = (u32::MAX >> FLAGS) as u64;
-pub(in crate::gpu::native_pass) const MAX_SITES: usize = 64;
+pub(in crate::gpu::native_pass) const MAX_SITES: usize = 96;
+const DISABLED_WORDS: usize = MAX_SITES.div_ceil(u64::BITS as usize);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Abi {
@@ -122,7 +123,7 @@ pub(in crate::gpu::native_pass) struct Registry {
 
 static REGISTRY: OnceLock<Registry> = OnceLock::new();
 static EPOCH: AtomicU64 = AtomicU64::new(0);
-static DISABLED: AtomicU64 = AtomicU64::new(0);
+static DISABLED: [AtomicU64; DISABLED_WORDS] = [const { AtomicU64::new(0) }; DISABLED_WORDS];
 
 pub(in crate::gpu::native_pass) fn registry() -> Option<&'static Registry> {
     REGISTRY.get()
@@ -148,20 +149,22 @@ impl Registry {
     }
 
     pub(super) fn optional_enabled(&self, rva: u64) -> bool {
-        let disabled = DISABLED.load(Ordering::Relaxed);
         self.physical.iter().enumerate().any(|(index, site)| {
-            site.optional && site.regular() && site.code.rva == rva && disabled & (1 << index) == 0
+            site.optional && site.regular() && site.code.rva == rva
+                && DISABLED[index / 64].load(Ordering::Relaxed) & (1 << (index % 64)) == 0
         })
     }
 
     pub(super) fn group_enabled(&self, group: &str) -> bool {
-        let mut disabled = DISABLED.load(Ordering::Relaxed);
-        while disabled != 0 {
-            let site = &self.physical[disabled.trailing_zeros() as usize];
-            if !site.optional && site.subscribers.iter().any(|(name, _)| *name == group) {
-                return false;
+        for (i, word) in DISABLED.iter().enumerate() {
+            let mut disabled = word.load(Ordering::Relaxed);
+            while disabled != 0 {
+                let site = &self.physical[i * 64 + disabled.trailing_zeros() as usize];
+                if !site.optional && site.subscribers.iter().any(|(name, _)| *name == group) {
+                    return false;
+                }
+                disabled &= disabled - 1;
             }
-            disabled &= disabled - 1;
         }
         true
     }
@@ -359,7 +362,7 @@ pub(in crate::gpu::native_pass) fn arm(epoch: u64, capture: bool, counters: bool
     if capture { super::indirect::arm_counts(epoch); }
     super::streams::arm(if capture { epoch } else { 0 });
     EPOCH.store(if capture { epoch } else { 0 }, Ordering::Release);
-    let mut disabled_mask = 0;
+    let mut disabled_mask = [0; DISABLED_WORDS];
     for (index, site) in registry.physical.iter().enumerate() {
         let read = capture && site.regular()
             && (!disabled.contains(&site.code.rva) || super::streams::wants(site.code.rva));
@@ -369,11 +372,13 @@ pub(in crate::gpu::native_pass) fn arm(epoch: u64, capture: bool, counters: bool
         let flags = u32::from(read) * CAPTURE | u32::from(count) * COUNTER
             | u32::from(prove) * PROOF | u32::from(record) * ORDER;
         if !read && capture && site.regular() {
-            disabled_mask |= 1u64 << index;
+            disabled_mask[index / 64] |= 1u64 << (index % 64);
         }
         site.gate.store(if flags != 0 { (epoch as u32) << FLAGS | flags } else { 0 }, Ordering::Release);
     }
-    DISABLED.store(disabled_mask, Ordering::Relaxed);
+    for (word, mask) in DISABLED.iter().zip(disabled_mask) {
+        word.store(mask, Ordering::Relaxed);
+    }
 }
 
 pub(in crate::gpu::native_pass) fn end(epoch: u64) {

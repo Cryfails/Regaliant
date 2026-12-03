@@ -248,6 +248,12 @@ impl Drop for Completion {
 }
 
 static INBOX: OnceLock<Box<[Mailbox<Completion>]>> = OnceLock::new();
+
+pub(super) fn memory_usage() -> super::memory::Usage {
+    INBOX.get().map_or_else(Default::default, |slots| {
+        super::memory::Usage::new(slots.iter().filter(|slot| slot.occupied()).count(), size_of_val(&**slots))
+    })
+}
 static WRITE_NEXT: AtomicUsize = AtomicUsize::new(0);
 static HELD_MEMBERS: AtomicUsize = AtomicUsize::new(0);
 static FULL: AtomicUsize = AtomicUsize::new(0);

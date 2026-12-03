@@ -331,6 +331,7 @@ impl ReceiptSlot {
 
 struct Receipts<const N: usize> {
     slots: Box<[ReceiptSlot]>,
+    occupied: AtomicU64,
     generation: AtomicU64,
     loss: AtomicU64,
 }
@@ -339,6 +340,7 @@ impl<const N: usize> Receipts<N> {
     fn new() -> Self {
         Self {
             slots: (0..N).map(|_| ReceiptSlot::new()).collect(),
+            occupied: AtomicU64::new(0),
             generation: AtomicU64::new(1),
             loss: AtomicU64::new(0),
         }
@@ -383,6 +385,7 @@ impl<const N: usize> Receipts<N> {
                     }
                 }
             }
+            if slot.is_none() { self.occupied.fetch_add(1, Relaxed); }
             inserted(slot.is_none());
             let generation = self.generation.fetch_add(1, Relaxed);
             *slot = Some(Receipt { stamp, address, generation, loss, recipe, phase });
@@ -440,6 +443,14 @@ const MATERIAL_SLOTS: usize = 4096;
 pub(super) const REGISTRATION_CAPACITY: usize = PRESET_SLOTS + MATERIAL_SLOTS;
 static PRESETS: OnceLock<Receipts<PRESET_SLOTS>> = OnceLock::new();
 static MATERIALS: OnceLock<Receipts<MATERIAL_SLOTS>> = OnceLock::new();
+
+pub(super) fn memory_usage() -> super::super::memory::Usage {
+    fn usage<const N: usize>(book: Option<&Receipts<N>>) -> super::super::memory::Usage {
+        book.map_or_else(Default::default, |book|
+            super::super::memory::Usage::new(book.occupied.load(Relaxed) as usize, size_of_val(&*book.slots)))
+    }
+    [usage(PRESETS.get()), usage(MATERIALS.get())].into_iter().sum()
+}
 
 fn presets() -> &'static Receipts<PRESET_SLOTS> {
     PRESETS.get().expect("blend preset receipts installed")

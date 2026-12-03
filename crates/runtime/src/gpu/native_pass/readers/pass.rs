@@ -481,6 +481,13 @@ impl ViewBook {
 
 static VIEWS: OnceLock<ViewBook> = OnceLock::new();
 static TARGETS: OnceLock<ViewBook> = OnceLock::new();
+
+pub(super) fn memory_usage() -> (super::super::memory::Usage, super::super::memory::Usage) {
+    let usage = |book: &OnceLock<ViewBook>| book.get().map_or_else(Default::default, |book| {
+        book.records.memory_usage(size_of_val(&*book.heads) + size_of_val(&*book.pending))
+    });
+    (usage(&VIEWS), usage(&TARGETS))
+}
 pub(super) fn install() {
     VIEWS.get_or_init(ViewBook::new);
     TARGETS.get_or_init(|| ViewBook::with_pending(0));

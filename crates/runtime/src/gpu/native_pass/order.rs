@@ -148,6 +148,10 @@ impl Receipt {
     }
 }
 
+pub(super) fn memory_usage() -> super::memory::Usage {
+    BOOK.get().map_or_else(Default::default, Book::memory_usage)
+}
+
 pub(crate) fn note_joined(token: Token) {
     if let Some(book) = BOOK.get() { book.joined(token); }
 }

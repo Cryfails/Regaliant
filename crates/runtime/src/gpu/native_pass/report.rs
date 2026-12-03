@@ -645,6 +645,7 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
         let tally = WALK_BALANCE.swap(0, Ordering::Relaxed);
         let entered = tally & WALK_COUNT_MASK;
         let closed = (tally >> WALK_COUNT_BITS) & WALK_COUNT_MASK;
+        let mem = super::memory::report(window.label, window.epoch);
         let result = window.render(eligible, entered, closed);
         reader_cost::stop();
         let mut hook_rows = String::new();
@@ -654,7 +655,7 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
         let mut registration = String::new();
         readers::render_registration_load(&mut registration);
         readers::render_registration(&mut registration, window.label, window.epoch, window.intervals);
-        crate::info!("{result}{hook_rows}{registration}");
+        crate::info!("{result}{hook_rows}{registration}{mem}");
         if window.draw_sites {
             let mut rows = String::new();
             draw_sites::render(window.label, window.epoch, window.intervals, &mut rows);

@@ -134,6 +134,8 @@ impl Index {
 static ROOTS: Index = Index::NEW;
 static GEOMETRY: Index = Index::NEW;
 
+pub(super) fn index_bytes() -> usize { size_of_val(&ROOTS) + size_of_val(&GEOMETRY) }
+
 #[derive(Clone, Copy)]
 struct Init {
     epoch: u64,

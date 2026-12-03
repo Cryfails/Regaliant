@@ -39,10 +39,16 @@ pub(super) fn install() {
     }
 }
 
-#[cfg(test)]
-fn reservation_bytes() -> usize {
-    OUTPUTS.get().unwrap().bytes() + LARGE_VALUES.get().unwrap().bytes()
-        + ISSUES.get().unwrap().bytes() + DEFERRED.get().map_or(0, Pool::bytes)
+pub(super) fn reservation_bytes() -> usize {
+    OUTPUTS.get().map_or(0, Pool::bytes) + LARGE_VALUES.get().map_or(0, Pool::bytes)
+        + ISSUES.get().map_or(0, Pool::bytes) + DEFERRED.get().map_or(0, Pool::bytes)
+}
+
+pub(in crate::gpu::native_pass) fn memory_usage() -> (super::super::memory::Usage, usize, usize) {
+    let entries = [&OUTPUT_LIVE, &LARGE_LIVE, &ISSUE_LIVE, &DEFERRED_LIVE]
+        .into_iter().map(|live| live.load(Relaxed)).sum();
+    (super::super::memory::Usage::new(entries, reservation_bytes()),
+        OUTPUT_PEAK.load(Relaxed), ISSUE_PEAK.load(Relaxed))
 }
 
 pub(in crate::gpu::native_pass) fn prepare() {

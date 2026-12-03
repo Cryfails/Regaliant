@@ -27,6 +27,8 @@ const SNAPSHOT_LOST: u64 = 4;
 // the live title bitset and array supply the actual member or reject reuse.
 static SEEN_INDEX: [AtomicU64; 1024] = [const { AtomicU64::new(0) }; 1024];
 
+pub(super) fn index_bytes() -> usize { size_of_val(&SEEN_INDEX) }
+
 pub(super) fn arm() {
     for word in &SEEN_INDEX {
         word.store(0, Relaxed);

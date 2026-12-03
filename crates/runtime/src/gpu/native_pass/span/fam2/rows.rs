@@ -227,6 +227,13 @@ impl Pool {
 
 static POOL: OnceLock<Pool> = OnceLock::new();
 
+pub(in crate::gpu::native_pass) fn memory_usage() -> super::super::super::memory::Usage {
+    POOL.get().map_or_else(Default::default, |pool| {
+        let entries = pool.blocks.iter().map(|block| block.count.load(Relaxed) as usize).sum();
+        super::super::super::memory::Usage::new(entries, size_of_val(&*pool.blocks))
+    })
+}
+
 /// The right to one block. Dropping it frees the block.
 pub(super) struct Lease {
     pool: &'static Pool,

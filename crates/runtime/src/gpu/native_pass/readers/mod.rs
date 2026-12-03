@@ -5,6 +5,20 @@ mod projection;
 pub(super) use projection::{Projection, projection_counts, prepare as prepare_projection};
 pub(super) mod cull;
 mod sites;
+pub(super) use projection::memory_usage as projection_memory;
+pub(super) use state::memory_usage as state_memory;
+
+pub(super) fn receipt_memory() -> (super::memory::Usage, super::memory::Usage, super::memory::Usage, super::memory::Usage) {
+    let shader = shader::memory_usage();
+    let blend = blend::memory_usage();
+    let (views, targets) = pass::memory_usage();
+    let (raster, depth) = raster_depth::memory_usage();
+    let (publications, a10_ring) = indirect::memory_usage();
+    let registered: super::memory::Usage = [shader, blend, targets, depth, publications].into_iter().sum();
+    let register = super::memory::Usage::new(sites::registration_entries(), registered.bytes());
+    let receipts = [registered, views, raster, a10_ring, proof::memory_usage()].into_iter().sum();
+    (register, publications, a10_ring, receipts)
+}
 mod state;
 
 pub(crate) use sites::{install_sites, plan_sites, Plan};

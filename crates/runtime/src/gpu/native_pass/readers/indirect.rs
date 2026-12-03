@@ -139,6 +139,13 @@ pub(super) mod diagnostic {
 
     static EVENTS: OnceLock<Box<[Mailbox<Option<Record>>]>> = OnceLock::new();
     static NEXT: AtomicUsize = AtomicUsize::new(0);
+    static OCCUPIED: AtomicUsize = AtomicUsize::new(0);
+
+    pub(super) fn memory_usage() -> crate::gpu::native_pass::memory::Usage {
+        EVENTS.get().map_or_else(Default::default, |rows| crate::gpu::native_pass::memory::Usage::new(
+            OCCUPIED.load(Ordering::Relaxed), size_of_val(&**rows),
+        ))
+    }
 
     pub(in crate::gpu::native_pass) static SITE: LazyLock<ReaderSite<State>> =
         LazyLock::new(|| {
@@ -189,7 +196,12 @@ pub(super) mod diagnostic {
             };
             let index = NEXT.fetch_add(1, Ordering::Relaxed) % rows.len();
             rows[index]
-                .try_update(|slot| record(slot, event))
+                .try_update(|slot| {
+                    let vacant = slot.is_none();
+                    record(slot, event)?;
+                    if vacant { OCCUPIED.fetch_add(1, Ordering::Relaxed); }
+                    Ok(())
+                })
                 .ok_or(Loss::Busy)?
         })();
         // These observations are independent of the frozen encoder state.
@@ -374,11 +386,11 @@ impl Range {
     }
 }
 
-struct RangeLog<T>(Box<[Mailbox<Option<(u64, T)>>]>);
+struct RangeLog<T>(Box<[Mailbox<Option<(u64, T)>>]>, AtomicUsize);
 
 impl<T: Copy + PartialEq> RangeLog<T> {
     fn new(capacity: usize) -> Self {
-        Self((0..capacity).map(|_| occupied_slot(None)).collect())
+        Self((0..capacity).map(|_| occupied_slot(None)).collect(), AtomicUsize::new(0))
     }
 
     fn note(&self, key: u64, epoch: u64, value: T) -> Option<()> {
@@ -388,6 +400,7 @@ impl<T: Copy + PartialEq> RangeLog<T> {
                 if slot.is_some_and(|(tag, prior)| tag >= epoch && (tag != epoch || prior != value)) {
                     return false;
                 }
+                if slot.is_none() { self.1.fetch_add(1, Ordering::Relaxed); }
                 *slot = Some((epoch, value));
                 true
             }) == Some(true) {
@@ -395,6 +408,10 @@ impl<T: Copy + PartialEq> RangeLog<T> {
             }
         }
         None
+    }
+
+    fn memory_usage(&self) -> super::super::memory::Usage {
+        super::super::memory::Usage::new(self.1.load(Ordering::Relaxed), size_of_val(&*self.0))
     }
 
     fn values(&self, epoch: u64) -> Option<Vec<T>> {
@@ -415,9 +432,19 @@ struct Publications {
     culls: RangeLog<Range>,
     serial: AtomicU64,
     lost_epoch: AtomicU64,
+    live: AtomicUsize,
 }
 
 static PUBLICATIONS: OnceLock<Publications> = OnceLock::new();
+
+pub(super) fn memory_usage() -> (super::super::memory::Usage, super::super::memory::Usage) {
+    let publications = PUBLICATIONS.get().map_or_else(Default::default, |book| {
+        [super::super::memory::Usage::new(book.live.load(Ordering::Relaxed),
+            size_of_val(&*book.slots) + size_of_val(&*book.allocations)),
+            book.sections.memory_usage(), book.culls.memory_usage()].into_iter().sum()
+    });
+    (publications, diagnostic::memory_usage())
+}
 
 fn hash(key: u64, slots: usize) -> usize {
     let hash = (key >> 3).wrapping_mul(0x9e37_79b9_7f4a_7c15);
@@ -435,6 +462,7 @@ impl Publications {
             culls: RangeLog::new(32),
             serial: AtomicU64::new(1),
             lost_epoch: AtomicU64::new(0),
+            live: AtomicUsize::new(0),
         }
     }
 
@@ -464,11 +492,13 @@ impl Publications {
             // A failed replacement cannot reuse the previous data.
             let replaced = slot.current.take().is_some();
             let publication = capture(&mut slot.bytes).inspect_err(|_| {
-                if replaced && stats.is_some() {
-                    sites::remove_registration_entry();
+                if replaced {
+                    self.live.fetch_sub(1, Ordering::Relaxed);
+                    if stats.is_some() { sites::remove_registration_entry(); }
                 }
             })?;
             slot.current = Some(publication);
+            if !replaced { self.live.fetch_add(1, Ordering::Relaxed); }
             slot.retired = None;
             if let Some(args) = stats {
                 args.registered(1, !replaced);
@@ -484,6 +514,7 @@ impl Publications {
         if self.slot(section).try_update(|slot| {
             if slot.current.is_some_and(|id| id.section == section && id.allocation.epoch == epoch) {
                 slot.current = None;
+                self.live.fetch_sub(1, Ordering::Relaxed);
                 sites::remove_registration_entry();
             }
         }).is_none() {
@@ -522,6 +553,7 @@ impl Publications {
             let retiring = slot.current.filter(|id| id.section == section && id.allocation.epoch == epoch);
             if let Some(id) = retiring {
                 slot.current = None;
+                self.live.fetch_sub(1, Ordering::Relaxed);
                 slot.retired = Some((epoch, section, id.allocation.base));
                 if count {
                     sites::remove_registration_entry();
@@ -652,8 +684,14 @@ fn capture_allocation(args: &HookArgs<'_>, reader: &Capture<State>) -> Result<()
             return Err(Loss::Full);
         }
         match (slot.is_some(), allocation.is_some()) {
-            (false, true) => args.registered(1, true),
-            (true, false) => sites::remove_registration_entry(),
+            (false, true) => {
+                book.live.fetch_add(1, Ordering::Relaxed);
+                args.registered(1, true);
+            }
+            (true, false) => {
+                book.live.fetch_sub(1, Ordering::Relaxed);
+                sites::remove_registration_entry();
+            }
             (true, true) => args.registered(1, false),
             (false, false) => {}
         }
@@ -702,6 +740,7 @@ fn capture_publication(args: &HookArgs<'_>, reader: &Capture<State>) -> Result<(
                 return Err(Failure::Remapped);
             }
             *slot = None;
+            book.live.fetch_sub(1, Ordering::Relaxed);
             sites::remove_registration_entry();
             Ok(allocation)
         }).ok_or(Failure::Busy)??;

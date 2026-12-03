@@ -41,6 +41,7 @@ struct Shard {
     // An OS thread can reclaim its slot after its predecessor has exited.
     owner: AtomicU64,
     end: AtomicU64,
+    occupied: AtomicU64,
     metric_epoch: AtomicU64,
     metrics: [[AtomicU64; METRIC_WORDS]; MAX_PROBES],
     pages: [AtomicU64; SHARD_PAGES],
@@ -118,6 +119,7 @@ pub(in crate::gpu::native_pass) fn arm(epoch: u64) {
             .map(|_| Shard {
                 owner: AtomicU64::new(0),
                 end: AtomicU64::new(0),
+                occupied: AtomicU64::new(0),
                 metric_epoch: AtomicU64::new(0),
                 metrics: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
                 pages: std::array::from_fn(|_| AtomicU64::new(0)),
@@ -138,6 +140,16 @@ pub(in crate::gpu::native_pass) fn arm(epoch: u64) {
         }
     }
     ACTIVE.store(epoch, Release);
+}
+
+pub(super) fn memory_usage() -> super::super::memory::Usage {
+    let tables = streams::index_bytes() + textures::index_bytes();
+    STORAGE.get().map_or_else(|| super::super::memory::Usage::new(0, tables), |storage| {
+        let entries = storage.shards.iter().map(|shard| shard.occupied.load(Relaxed) as usize).sum();
+        let bytes = tables + size_of_val(&*storage.shards) + size_of_val(&*storage.cuts)
+            + size_of_val(&*storage.rows);
+        super::super::memory::Usage::new(entries, bytes)
+    })
 }
 
 pub(crate) fn active() -> u64 {
@@ -233,6 +245,9 @@ fn publish(storage: &Storage, shard: &Shard, epoch: u64, row: Row) -> Option<u64
         let index = storage.slot(shard, cursor.next, true)?;
         storage.rows[index].write(epoch, row.encode());
         cursor.next += 1;
+        if cursor.next as u64 > shard.occupied.load(Relaxed) {
+            shard.occupied.fetch_max(cursor.next as u64, Relaxed);
+        }
         shard.end.store((epoch << 32) | cursor.next as u64, Release);
         cell.set(cursor);
         Some((epoch << 32) | (index as u64 + 1))

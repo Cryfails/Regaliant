@@ -209,6 +209,20 @@ pub unsafe fn on_host_stack<R, F: FnOnce() -> R>(fiber: u64, f: F) -> R {
     }
 }
 
+static LIVE_HOST_STACKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub(crate) fn host_stack_memory() -> (usize, usize) {
+    let entries = LIVE_HOST_STACKS.load(std::sync::atomic::Ordering::Relaxed);
+    (entries, entries * ALT_SIZE as usize)
+}
+
+unsafe fn free_host_stack(base: u64) {
+    use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+    if unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) } != 0 {
+        LIVE_HOST_STACKS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 #[cold]
 pub(crate) unsafe extern "win64" fn allocate_host_stack(fiber: u64) {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
@@ -219,6 +233,7 @@ pub(crate) unsafe extern "win64" fn allocate_host_stack(fiber: u64) {
         }
         *field(fiber, OBJ_ALT_BASE) = base;
         *field(fiber, OBJ_ALT_TOP) = base + ALT_SIZE;
+        LIVE_HOST_STACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -230,8 +245,6 @@ pub(crate) fn test_hook_host_bounds() -> (usize, usize) {
 
 #[cfg(test)]
 pub(crate) fn test_hook_stacks<R>(test: impl Fn(bool) -> R) -> (R, R) {
-    use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
-
     const CONTEXT: usize = 16 * 1024;
     // Leave mapped space below the guard so a regression can be detected
     // without faulting outside the fixture.
@@ -277,7 +290,7 @@ pub(crate) fn test_hook_stacks<R>(test: impl Fn(bool) -> R) -> (R, R) {
     set_stack(0, 0);
     RUN_RSP.with(|saved| saved.set(previous_rsp));
     assert_eq!((thread[fp + 1], thread[fp + 2]), (limit, base));
-    unsafe { VirtualFree(*field(fiber, OBJ_ALT_BASE) as *mut _, 0, MEM_RELEASE) };
+    unsafe { free_host_stack(*field(fiber, OBJ_ALT_BASE)) };
 
     assert!(memory[guard].iter().all(|&word| word == GUARD_WORD));
     results
@@ -698,8 +711,7 @@ sysv! {
         }
         let alt = *field(fiber, OBJ_ALT_BASE);
         if alt != 0 {
-            use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
-            VirtualFree(alt as *mut _, 0, MEM_RELEASE);
+            free_host_stack(alt);
             *field(fiber, OBJ_ALT_BASE) = 0;
         }
         *(fiber as *mut u64) = 0;

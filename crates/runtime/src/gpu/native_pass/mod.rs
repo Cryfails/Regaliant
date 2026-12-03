@@ -15,6 +15,7 @@ pub(crate) mod draw_sites;
 mod game;
 pub(crate) mod handover;
 mod members;
+pub(crate) mod memory;
 pub(crate) mod order;
 pub(super) mod witness;
 pub(crate) use witness::record_shader_origin;

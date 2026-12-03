@@ -185,6 +185,10 @@ impl<T> Mailbox<T> {
         }
     }
 
+    pub(super) fn occupied(&self) -> bool {
+        self.state.load(Relaxed) == 2
+    }
+
     pub(super) fn put(&self, value: T) -> Result<(), T> {
         self.put_with(value, || {})
     }

@@ -78,7 +78,7 @@ impl<const N: usize> Default for Record<N> {
 }
 
 impl<const N: usize> Record<N> {
-    fn publish(&self, ticket: u64, words: [u64; N], init: impl FnOnce()) -> Option<()> {
+    fn publish(&self, ticket: u64, words: [u64; N], init: impl FnOnce()) -> Option<bool> {
         let old = self.ticket.load(Relaxed);
         if old >= ticket { return None; }
         // A stale callback can outlive an arm. Never overwrite its unfinished
@@ -89,7 +89,7 @@ impl<const N: usize> Record<N> {
             word.store(value, Release);
         }
         self.ticket.store(ticket, Release);
-        Some(())
+        Some(old == 0)
     }
 
     fn get(&self, ticket: u64) -> Option<[u64; N]> {
@@ -120,11 +120,12 @@ struct Occurrence {
 struct Log {
     tickets: Tickets,
     records: Box<[Occurrence]>,
+    occupied: AtomicU64,
 }
 
 impl Log {
     fn new(capacity: usize) -> Self {
-        Self { tickets: Tickets::new(capacity), records: slots(capacity) }
+        Self { tickets: Tickets::new(capacity), records: slots(capacity), occupied: AtomicU64::new(0) }
     }
 
     fn get(&self, ticket: u64) -> Option<&Occurrence> {
@@ -146,6 +147,7 @@ pub(super) struct Book {
     objects: Box<[Object]>,
     buffer_tickets: Tickets,
     buffers: Box<[Buffer]>,
+    occupied: AtomicU64,
     writers: Log,
     draws: Log,
     pub(super) loss: AtomicU64,
@@ -168,6 +170,7 @@ impl Book {
             objects: slots(objects),
             buffer_tickets: Tickets::new(buffers),
             buffers: slots(buffers),
+            occupied: AtomicU64::new(0),
             writers: Log::new(writers),
             draws: Log::new(draws),
             loss: AtomicU64::new(0),
@@ -175,6 +178,14 @@ impl Book {
             rejected: Default::default(),
             repeated: Default::default(),
         }
+    }
+
+    pub(super) fn memory_usage(&self) -> super::super::memory::Usage {
+        let entries = [&self.occupied, &self.draws.occupied, &self.writers.occupied]
+            .into_iter().map(|counter| counter.load(Relaxed) as usize).sum();
+        let bytes = size_of_val(self) + size_of_val(&*self.objects) + size_of_val(&*self.buffers)
+            + size_of_val(&*self.writers.records) + size_of_val(&*self.draws.records);
+        super::super::memory::Usage::new(entries, bytes)
     }
 
     pub(super) fn arm(&self, epoch: u64) {
@@ -227,11 +238,12 @@ impl Book {
         }
         let generation = self.buffer_tickets.reserve(epoch, shard(address))?;
         let buffer = self.buffer(generation)?;
-        buffer.geometry.publish(generation, [address, base, end, mapping], || {
+        let vacant = buffer.geometry.publish(generation, [address, base, end, mapping], || {
             buffer.state.store(epoch << 32, Relaxed);
             buffer.published.store(epoch << 32, Relaxed);
             buffer.position.store(epoch << 32, Relaxed);
         })?;
+        if vacant { self.occupied.fetch_add(1, Relaxed); }
         object.generation.compare_exchange(0, generation, Release, Relaxed).ok()?;
         Some(())
     }
@@ -284,7 +296,10 @@ impl Book {
         let [a, b, c, d] = args;
         let header = u64::from(frame) << 32 | u64::from(width) << 8 | kind as u64;
         let sites = u64::from(caller) << 32 | u64::from(site as u32);
-        log.get(ticket)?.value.publish(ticket, [generation, producer, invocation, cursor, header, sites, a, b, c, d], || {})?;
+        let vacant = log.get(ticket)?.value.publish(
+            ticket, [generation, producer, invocation, cursor, header, sites, a, b, c, d], || {},
+        )?;
+        if vacant { log.occupied.fetch_add(1, Relaxed); }
         buffer.published.compare_exchange(state, next, Release, Relaxed).ok()?;
         Some(Token(ticket | if draw { DRAW } else { 0 }))
     }

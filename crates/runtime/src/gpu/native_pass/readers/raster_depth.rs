@@ -118,6 +118,7 @@ struct Entry<T> {
 struct Shard<T> {
     entries: Mailbox<[Option<Entry<T>>; WAYS]>,
     lost_epoch: AtomicU64,
+    occupied: AtomicU64,
 }
 
 struct Table<T: Copy + Send + 'static> {
@@ -130,8 +131,16 @@ impl<T: Copy + Send + 'static> Table<T> {
             shards: (0..SHARDS).map(|_| Shard {
                 entries: state::occupied_slot([None; WAYS]),
                 lost_epoch: AtomicU64::new(0),
+                occupied: AtomicU64::new(0),
             }).collect(),
         }
+    }
+
+    fn memory_usage(&self) -> super::super::memory::Usage {
+        super::super::memory::Usage::new(
+            self.shards.iter().map(|shard| shard.occupied.load(Relaxed) as usize).sum(),
+            size_of_val(&*self.shards),
+        )
     }
 
     fn shard(&self, key: u64) -> &Shard<T> {
@@ -157,6 +166,7 @@ impl<T: Copy + Send + 'static> Table<T> {
                 shard.lost_epoch.fetch_max(epoch, Relaxed);
                 return Err(Loss::Full);
             };
+            if ways[slot].is_none() { shard.occupied.fetch_add(1, Relaxed); }
             inserted(ways[slot].is_none());
             ways[slot] = Some(Entry { key, epoch, value });
             Ok(())
@@ -173,6 +183,7 @@ impl<T: Copy + Send + 'static> Table<T> {
                 slot.is_some_and(|entry| entry.key == key && entry.epoch == epoch)
             }) {
                 *slot = None;
+                shard.occupied.fetch_sub(1, Relaxed);
                 removed();
             }
         }).is_none() {
@@ -206,6 +217,13 @@ static TABLES: OnceLock<Tables> = OnceLock::new();
 
 pub(super) fn install() {
     TABLES.get_or_init(|| Tables { raster: Table::new(), depth: Table::new(), scene: Table::new() });
+}
+
+pub(super) fn memory_usage() -> (super::super::memory::Usage, super::super::memory::Usage) {
+    TABLES.get().map_or_else(Default::default, |tables| (
+        [tables.raster.memory_usage(), tables.scene.memory_usage()].into_iter().sum(),
+        tables.depth.memory_usage(),
+    ))
 }
 
 fn tables() -> &'static Tables {

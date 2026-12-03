@@ -388,6 +388,7 @@ impl Bucket {
 
 struct Registry<const N: usize> {
     buckets: Box<[Bucket]>,
+    occupied: AtomicU64,
     sequence: AtomicU64,
     loss: AtomicU64,
 }
@@ -398,6 +399,12 @@ const BUCKETS: usize = 8192;
 pub(super) const REGISTRATION_CAPACITY: usize = BUCKETS * WAYS;
 static REGISTRY: std::sync::OnceLock<Registry<BUCKETS>> = std::sync::OnceLock::new();
 
+pub(super) fn memory_usage() -> super::super::memory::Usage {
+    REGISTRY.get().map_or_else(Default::default, |registry| super::super::memory::Usage::new(
+        registry.occupied.load(Ordering::Relaxed) as usize, size_of_val(&*registry.buckets),
+    ))
+}
+
 fn registry() -> &'static Registry<BUCKETS> {
     REGISTRY.get().expect("shader registry installed")
 }
@@ -406,6 +413,7 @@ impl<const N: usize> Registry<N> {
     fn new() -> Self {
         Self {
             buckets: (0..N).map(|_| Bucket::new()).collect(),
+            occupied: AtomicU64::new(0),
             sequence: AtomicU64::new(1),
             loss: AtomicU64::new(0),
         }
@@ -437,6 +445,7 @@ impl<const N: usize> Registry<N> {
             })).or_else(|| entries.iter().position(|entry| {
                 entry.is_some_and(|entry| entry.declaration == Some(Err(RETIRED)))
             })).ok_or(Loss::Full)?;
+            if entries[way].is_none() { self.occupied.fetch_add(1, Ordering::Relaxed); }
             inserted(entries[way].is_none());
             let ticket = Ticket {
                 header: creation.header, epoch: creation.epoch, mapping: creation.mapping,

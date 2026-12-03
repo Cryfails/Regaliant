@@ -21,6 +21,7 @@ use crate::gpu::native_pass::report;
 use crate::mem::{MAP_GEN, copy_checked_walk};
 
 pub(in crate::gpu::native_pass) mod rows;
+pub(in crate::gpu::native_pass) use rows::memory_usage;
 
 // ---------------------------------------------------------------------------
 // Sites. The entries and exits are the only places this family hooks.

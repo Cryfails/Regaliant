@@ -162,6 +162,17 @@ pub(super) struct ShaderOrigin {
 const SHADER_ORIGIN_SLOTS: usize = 1 << 15;
 type OriginSlot = span::Mailbox<Option<(u64, u64, ShaderOrigin)>>;
 static SHADER_ORIGINS: OnceLock<Box<[OriginSlot]>> = OnceLock::new();
+static SHADER_ORIGINS_LIVE: AtomicUsize = AtomicUsize::new(0);
+static RECEIPT_ENTRIES: AtomicUsize = AtomicUsize::new(0);
+static RECEIPT_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+pub(super) fn memory_usage() -> super::memory::Usage {
+    let bytes = SHADER_ORIGINS.get().map_or(0, |slots| size_of_val(&**slots));
+    super::memory::Usage::new(
+        SHADER_ORIGINS_LIVE.load(Relaxed) + RECEIPT_ENTRIES.load(Relaxed),
+        bytes + RECEIPT_BYTES.load(Relaxed),
+    )
+}
 
 pub(super) fn install_shader_origins() {
     SHADER_ORIGINS.get_or_init(|| (0..SHADER_ORIGIN_SLOTS)
@@ -189,7 +200,10 @@ pub(crate) fn record_shader_origin(program: u64, header: u64) {
 fn record_shader_origin_active(program: u64, header: u64, epoch: u64) {
     let Some(slot) = origin_slot(program) else { return; };
     let origin = ShaderOrigin { header, at: crate::gpu::flightrec::now() };
-    if slot.try_update(|slot| *slot = Some((program, epoch, origin))).is_none() {
+    if slot.try_update(|slot| {
+        if slot.is_none() { SHADER_ORIGINS_LIVE.fetch_add(1, Relaxed); }
+        *slot = Some((program, epoch, origin));
+    }).is_none() {
         super::cost::reader::note_loss(epoch, super::readers::Loss::Busy, 0xb8ee04);
     }
 }
@@ -400,10 +414,9 @@ unsafe impl<T: Send> Sync for Receipts<T> {}
 
 impl<T> Receipts<T> {
     fn new(capacity: usize) -> Self {
-        Self {
-            next: AtomicUsize::new(0),
-            slots: (0..capacity).map(|_| UnsafeCell::new(MaybeUninit::uninit())).collect(),
-        }
+        let slots: Box<[_]> = (0..capacity).map(|_| UnsafeCell::new(MaybeUninit::uninit())).collect();
+        RECEIPT_BYTES.fetch_add(size_of_val(&*slots), Relaxed);
+        Self { next: AtomicUsize::new(0), slots }
     }
 
     fn push(&self, value: T) -> bool {
@@ -411,11 +424,13 @@ impl<T> Receipts<T> {
         let Some(slot) = self.slots.get(index) else { return false };
         // A producer owns only its reserved slot. No reader has access yet.
         unsafe { (*slot.get()).write(value) };
+        RECEIPT_ENTRIES.fetch_add(1, Relaxed);
         true
     }
 
     fn finish(&mut self) -> Vec<T> {
         let len = std::mem::take(self.next.get_mut()).min(self.slots.len());
+        RECEIPT_ENTRIES.fetch_sub(len, Relaxed);
         self.slots[..len].iter_mut().map(|slot| unsafe { slot.get_mut().assume_init_read() }).collect()
     }
 }
@@ -423,6 +438,8 @@ impl<T> Receipts<T> {
 impl<T> Drop for Receipts<T> {
     fn drop(&mut self) {
         let len = (*self.next.get_mut()).min(self.slots.len());
+        RECEIPT_ENTRIES.fetch_sub(len, Relaxed);
+        RECEIPT_BYTES.fetch_sub(size_of_val(&*self.slots), Relaxed);
         for slot in &mut self.slots[..len] {
             // The final owner sees exactly the initialized prefix.
             unsafe { slot.get_mut().assume_init_drop() };

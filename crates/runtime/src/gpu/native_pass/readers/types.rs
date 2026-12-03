@@ -318,6 +318,7 @@ struct Receipt<T> {
 /// Each group chooses its own domain and passes the proved lifetime at lookup.
 pub(in crate::gpu::native_pass) struct ObjectReceipts<T, const N: usize> {
     slots: Box<[Mailbox<Option<Receipt<T>>>]>,
+    live: AtomicU64,
     sequence: AtomicU64,
     loss: AtomicU64,
 }
@@ -326,6 +327,7 @@ impl<T: Clone, const N: usize> ObjectReceipts<T, N> {
     pub(in crate::gpu::native_pass) fn new() -> Self {
         Self {
             slots: (0..N).map(|_| state::occupied_slot(None)).collect(),
+            live: AtomicU64::new(0),
             sequence: AtomicU64::new(1),
             loss: AtomicU64::new(0),
         }
@@ -354,6 +356,7 @@ impl<T: Clone, const N: usize> ObjectReceipts<T, N> {
             }
             let generation = self.sequence.fetch_add(1, Relaxed);
             let published = Publication { object: ObjectLifetime { address, generation }, sequence: generation, key };
+            if slot.is_none() { self.live.fetch_add(1, Relaxed); }
             *slot = Some(Receipt { published, loss: self.loss.load(Relaxed), value });
             Ok(published)
         })
@@ -378,10 +381,17 @@ impl<T: Clone, const N: usize> ObjectReceipts<T, N> {
         })
     }
 
+    pub(super) fn memory_usage(&self, index_bytes: usize) -> super::super::memory::Usage {
+        super::super::memory::Usage::new(
+            self.live.load(Relaxed) as usize, size_of_val(&*self.slots) + index_bytes,
+        )
+    }
+
     pub(super) fn retire(&self, object: ObjectLifetime, key: ReceiptKey) -> Result<(), Loss> {
         self.access(object.address, |slot| {
             if slot.as_ref().is_some_and(|entry| entry.published.key == key && entry.published.object == object) {
                 *slot = None;
+                self.live.fetch_sub(1, Relaxed);
                 Ok(())
             } else {
                 Err(Loss::Generation)

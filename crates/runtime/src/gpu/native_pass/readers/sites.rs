@@ -93,6 +93,10 @@ fn load_census() -> LoadCensus {
     ))
 }
 
+pub(super) fn registration_entries() -> usize {
+    REGISTER_ENTRIES.load(Ordering::Relaxed) as usize
+}
+
 pub(in crate::gpu::native_pass) fn capture_registration(epoch: u64, last: bool) {
     if let Some(cuts) = REGISTER_CUTS.get() {
         cuts[usize::from(last)].write(epoch, registration_counts());

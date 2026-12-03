@@ -277,6 +277,7 @@ struct Book<T> {
     sequence: AtomicU64,
     loss: AtomicU64,
     census: Census,
+    occupied: AtomicUsize,
 }
 
 fn hash(encoder: u64) -> u64 {
@@ -291,6 +292,7 @@ impl<T: Clone + Default> Book<T> {
             sequence: AtomicU64::new(1),
             loss: AtomicU64::new(0),
             census: Census::default(),
+            occupied: AtomicUsize::new(0),
         }
     }
 
@@ -417,6 +419,7 @@ impl<T: Clone + Default> Book<T> {
             if slot.as_ref().is_some_and(|old| old.seen.epoch == now.epoch) {
                 self.census.retired(now.epoch);
             }
+            if slot.is_none() { self.occupied.fetch_add(1, Relaxed); }
             *slot = Some(next);
             self.census.created(now.epoch);
             Ok(())
@@ -441,6 +444,7 @@ impl<T: Clone + Default> Book<T> {
                     && entry.seen.cb == ticket.cb && entry.state.generation == ticket.generation
             })) {
                 *slot = None;
+                self.occupied.fetch_sub(1, Relaxed);
                 self.census.retired(ticket.epoch);
             }
         }).ok_or_else(|| Loss::Busy.into())
@@ -456,7 +460,9 @@ impl<T: Clone + Default> Book<T> {
         }
         self.with(now, false, |slot| {
             if slot.as_ref().is_none_or(|old| old.seen.epoch < now.epoch) {
-                *slot = Some(self.open(now, false)?);
+                let next = self.open(now, false)?;
+                if slot.is_none() { self.occupied.fetch_add(1, Relaxed); }
+                *slot = Some(next);
                 self.census.created(now.epoch);
             }
             let entry = slot.as_mut().unwrap();
@@ -536,7 +542,13 @@ pub(in crate::gpu::native_pass) fn book_counts(epoch: u64) -> [u64; 5] {
     [read(&book.census.peak), (book.slots.len() * WAYS) as u64, read(&book.census.retired), read(&book.census.full), read(&book.census.full_marks)]
 }
 
-#[cfg(test)]
+pub(in crate::gpu::native_pass) fn memory_usage() -> (super::super::memory::Usage, super::super::memory::Usage) {
+    use super::super::memory::Usage;
+    let (book, fields) = reservation_bytes();
+    let occupied = BOOK.get().map_or(0, |book| book.occupied.load(Relaxed));
+    (Usage::new(occupied, book), Usage::new(LIVE_FIELDS.load(Relaxed), fields))
+}
+
 pub(in crate::gpu::native_pass) fn reservation_bytes() -> (usize, usize) {
     let book = BOOK.get().map_or(0, |book| {
         std::mem::size_of_val(&*book.slots) + std::mem::size_of_val(&*book.marks)

@@ -611,6 +611,9 @@ fn rec_thread() {
     let mut pending: HashMap<u64, Pend> = HashMap::new();
     // (Each such flag's address, by the flip its flag turned met in guest memory.)
     let mut lifes: HashMap<u64, u64> = HashMap::new();
+    // (The flags met at once from an earlier flip, watched in guest memory: a 0 seen since the last
+    // such pass, and whether the flag is 64 bits wide.)
+    let mut watched: HashMap<u64, (bool, bool)> = HashMap::new();
     let mut polled = 0u64;
     while let Ok((s, mut chunk, last)) = rx.recv() {
         let t = super::exec::Tick::now();
@@ -621,9 +624,17 @@ fn rec_thread() {
             past_unmet = false;
         }
         // (The unmet others' flags polled in guest memory every ~0.2 ms: when each turned met.)
-        if census && !pending.is_empty() && hand_clock_ns() > polled + 200_000 {
+        if census && !(pending.is_empty() && watched.is_empty()) && hand_clock_ns() > polled + 200_000 {
             let now = hand_clock_ns();
             polled = now;
+            for (&a, wt) in watched.iter_mut().filter(|(_, wt)| !wt.0) {
+                if crate::gpu::cp::guest_readable(a, if wt.1 { 8 } else { 4 }) {
+                    let v = unsafe { if wt.1 { std::ptr::read_volatile(a as *const u64) } else { std::ptr::read_volatile(a as *const u32) as u64 } };
+                    if v == 0 {
+                        wt.0 = true;
+                    }
+                }
+            }
             for (&a, pd) in pending.iter_mut().filter(|(_, pd)| pd.met.is_none()) {
                 if crate::gpu::cp::guest_readable(a, if pd.wide { 8 } else { 4 }) {
                     let v = unsafe { if pd.wide { std::ptr::read_volatile(a as *const u64) } else { std::ptr::read_volatile(a as *const u32) as u64 } };
@@ -682,6 +693,19 @@ fn rec_thread() {
                                 // earlier flip: the flag of an earlier use, never reset, or written back
                                 // after the title reused its frame memory.)
                                 if let Some(&f) = lifes.get(&la) {
+                                    if f != ps.flips {
+                                        let full = watched.len() >= 4096;
+                                        match watched.get_mut(&la) {
+                                            Some(wt) => {
+                                                REC_WAITS[if wt.0 { 16 } else { 17 }].fetch_add(1, Ordering::Relaxed);
+                                                wt.0 = false;
+                                            }
+                                            None if !full => {
+                                                watched.insert(la, (false, *op == pm4::op::WAIT_REG_MEM64));
+                                            }
+                                            None => {}
+                                        }
+                                    }
                                     let n = REC_WAITS[if f == ps.flips { 4 } else { 5 }].fetch_add(1, Ordering::Relaxed);
                                     if f != ps.flips && n < 30 {
                                         crate::info!("native shadow: the records' thread met a memory wait at once on flag {la:#x}, which an earlier wait's flag there had turned met by its flip {f} (now {})", ps.flips);
@@ -732,7 +756,7 @@ fn rec_thread() {
                     }
                     if census && ps.flips % 100 == 0 {
                         let v = |i: usize| REC_WAITS[i].load(Ordering::Relaxed);
-                        crate::info!("native shadow: the records' thread at its flip {}: the title's memory waits met {}, unmet on a label its GPU commands write {}, unmet on another {} (its label written by a later GPU command {}, met in guest memory first {}; met in guest memory with no GPU command writing it after <1 ms {}, <3 {}, <10 {}, <30 {}, more {}; never met in 4 flips {}), met at once on another label {} (of them on a flag an earlier wait's had turned met at that address in the same flip {}, in an earlier flip {}), its commands {} of them past an unmet other in their submission {} (DS_NATIVE_REC_WAIT)", ps.flips, v(0), v(1), v(2), v(8), v(10), v(11), v(12), v(13), v(14), v(15), v(9), v(3), v(4), v(5), v(7), v(6));
+                        crate::info!("native shadow: the records' thread at its flip {}: the title's memory waits met {}, unmet on a label its GPU commands write {}, unmet on another {} (its label written by a later GPU command {}, met in guest memory first {}; met in guest memory with no GPU command writing it after <1 ms {}, <3 {}, <10 {}, <30 {}, more {}; never met in 4 flips {}), met at once on another label {} (of them on a flag an earlier wait's had turned met at that address in the same flip {}, in an earlier flip {}; such a flag's passes after its first with a 0 seen in guest memory since its last {}, with none {}), its commands {} of them past an unmet other in their submission {} (DS_NATIVE_REC_WAIT)", ps.flips, v(0), v(1), v(2), v(8), v(10), v(11), v(12), v(13), v(14), v(15), v(9), v(3), v(4), v(5), v(16), v(17), v(7), v(6));
                     }
                     if ps.flips % 100 == 0 {
                         if let Some(c) = ps.census.as_mut() {
@@ -772,8 +796,9 @@ fn rec_wait_on() -> bool {
 /// wait's had turned met at that address in the same flip, in an earlier flip, commands past an
 /// unmet other in their submission, commands, unmet others' labels written by a later GPU command,
 /// never met within 4 flips, written by a later GPU command once met in guest memory, met in guest
-/// memory with none writing it by delay (5).
-static REC_WAITS: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
+/// memory with none writing it by delay (5), the passes at once from an earlier flip after a flag's
+/// first with a 0 seen in guest memory since its last pass, with none.
+static REC_WAITS: [std::sync::atomic::AtomicU64; 18] = [const { std::sync::atomic::AtomicU64::new(0) }; 18];
 
 /// An unmet wait of the other kind the records' thread passed (`rec_wait_on`): its flip and time,
 /// its condition, and how long after it its flag turned met in guest memory.

@@ -416,17 +416,31 @@ impl<K: Copy + Eq, V> Table<K, V> {
     }
 
     fn find(&self, key: K, hash: usize) -> Result<&V, DropReason> {
-        self.find_with(key, hash, |probes, result| self.finds.finish(probes, result))
+        self.find_with(key, hash, |probes, result| self.finds.finish(probes, result.map(|(_, value)| value)))
     }
 
     pub(super) fn find_unmetered(&self, key: K, hash: usize) -> Result<&V, DropReason> {
+        self.find_index_unmetered(key, hash).map(|(_, value)| value)
+    }
+
+    pub(super) fn find_index_unmetered(&self, key: K, hash: usize) -> Result<(usize, &V), DropReason> {
         self.find_with(key, hash, |_, result| result)
     }
 
-    fn find_with(&self, key: K, hash: usize, finish: impl FnOnce(usize, Result<&V, DropReason>) -> Result<&V, DropReason>) -> Result<&V, DropReason> {
+    pub(super) fn at_unmetered(&self, index: usize) -> Option<&V> {
+        let cell = self.cells.get(index)?;
+        if cell.status.load(Acquire) != 2 { return None; }
+        // A published address slot is immutable, including the location of its head.
+        Some(&unsafe { (*cell.row.get()).assume_init_ref() }.1)
+    }
+
+    fn find_with<'a, T>(
+        &'a self, key: K, hash: usize, finish: impl FnOnce(usize, Result<(usize, &'a V), DropReason>) -> T,
+    ) -> T {
         let limit = PROBE.min(self.cells.len());
         for step in 0..limit {
-            let cell = &self.cells[hash.wrapping_add(step) & (self.cells.len() - 1)];
+            let index = hash.wrapping_add(step) & (self.cells.len() - 1);
+            let cell = &self.cells[index];
             let result = match cell.status.load(Acquire) {
                 0 => Err(DropReason::Missing),
                 1 => Err(DropReason::Busy),
@@ -435,7 +449,7 @@ impl<K: Copy + Eq, V> Table<K, V> {
                     if *stored != key {
                         continue;
                     }
-                    Ok(data)
+                    Ok((index, data))
                 }
             };
             return finish(step + 1, result);

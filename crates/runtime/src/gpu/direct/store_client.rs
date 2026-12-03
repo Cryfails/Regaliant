@@ -242,6 +242,52 @@ pub(in crate::gpu::native_pass) mod plan {
     }
 }
 
+/// An address slot and its immutable, one-based published version.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::gpu::native_pass) struct StageReceipt {
+    pub address_slot: u16,
+    pub version_index: std::num::NonZeroU16,
+}
+
+const _: () = assert!(ADDRESS_CAP <= (u16::MAX as usize) + 1 && REGISTRATION_CAP <= u16::MAX as usize);
+const _: () = assert!(std::mem::size_of::<StageReceipt>() == 4);
+
+impl Registrations {
+    fn receipt(&self, header: PacketHeader) -> Option<StageReceipt> {
+        let (slot, head) = self.addresses.find_index_unmetered(header.entry, mix(header.entry)).ok()?;
+        let index = head.load(Acquire);
+        let (_, stamp) = self.versions.get(index.checked_sub(1)?)?.get()?;
+        checked_stage(header, Some(*stamp), Unformed::RegisteredBytes).ok()?;
+        Some(StageReceipt {
+            address_slot: slot.try_into().ok()?,
+            version_index: std::num::NonZeroU16::new(index.try_into().ok()?)?,
+        })
+    }
+
+    fn receipt_head(&self, receipt: StageReceipt) -> Option<u16> {
+        self.addresses.at_unmetered(usize::from(receipt.address_slot))?.load(Acquire).try_into().ok()
+    }
+
+    fn receipt_generation(&self, receipt: StageReceipt) -> Option<u64> {
+        self.versions.get(usize::from(receipt.version_index.get()) - 1)?.get().map(|(generation, _)| *generation)
+    }
+}
+
+/// Producer lookup with the same post-relocation header check as first sight.
+pub(in crate::gpu::native_pass) fn registration_receipt(header: PacketHeader) -> Option<StageReceipt> {
+    REGISTRATIONS.get()?.receipt(header)
+}
+
+/// Directly reads the published head. No address hash or probe is needed.
+pub(in crate::gpu::native_pass) fn receipt_head(receipt: StageReceipt) -> Option<u16> {
+    REGISTRATIONS.get()?.receipt_head(receipt)
+}
+
+pub(in crate::gpu::native_pass) fn receipt_generation(receipt: StageReceipt) -> Option<u64> {
+    REGISTRATIONS.get()?.receipt_generation(receipt)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -322,6 +368,32 @@ mod tests {
         rows.publish(header.entry, 3, Some(edited));
         assert!(rows.get(header.entry).is_none(), "full registration table left old generation live");
         assert_eq!(rows.full.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn receipts_keep_the_selected_version_when_the_same_header_is_registered_again() {
+        let rows = Registrations::new(4, 2);
+        let header = header();
+        let registered = RegisteredStage {
+            content: std::num::NonZeroU64::new(1).unwrap(), ps_shader_control: None,
+            inputs: HeaderInputs::Vertex(VertexInputs { wave64: false, instance_location: None }),
+        };
+        let stamp = StageStamp { header_hash: header.hash, registered };
+        assert!(rows.receipt(header).is_none());
+        rows.publish(header.entry, 10, Some(stamp));
+        let first = rows.receipt(header).unwrap();
+        assert_eq!(rows.receipt_generation(first), Some(10));
+        assert_eq!(rows.receipt_head(first), Some(first.version_index.get()));
+        rows.publish(header.entry, 11, Some(stamp));
+        let second = rows.receipt(header).unwrap();
+        assert_eq!(first.address_slot, second.address_slot);
+        assert_ne!(first.version_index, second.version_index);
+        assert_eq!(rows.receipt_generation(first), Some(10));
+        assert_eq!(rows.receipt_generation(second), Some(11));
+        assert_eq!(rows.receipt_head(first), Some(second.version_index.get()));
+        rows.publish(header.entry, 12, None);
+        assert_eq!(rows.receipt_head(second), Some(0));
+        assert!(rows.receipt(header).is_none());
     }
 
     #[test]

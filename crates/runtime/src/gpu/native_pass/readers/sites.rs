@@ -438,6 +438,7 @@ mod tests {
 
     #[test]
     fn installed_gate_preserves_stack_vector_and_flags_with_either_subscriber() {
+        use crate::hle::libs::fiber;
         use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc,
@@ -449,9 +450,16 @@ mod tests {
         static READS: AtomicU32 = AtomicU32::new(0);
         static COUNTS: AtomicU32 = AtomicU32::new(0);
         static WRONG_VIEW: AtomicU32 = AtomicU32::new(0);
+        static TEST_STACK: AtomicU32 = AtomicU32::new(0);
         static GATE: AtomicU32 = AtomicU32::new(0);
         static TIMING: AtomicU64 = AtomicU64::new(7);
         static TOTAL: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+        #[inline(never)]
+        fn touch_reader_frame() {
+            let mut scratch = [0x5a_u8; 9 * 1024];
+            std::hint::black_box(&mut scratch);
+        }
 
         extern "sysv64" fn check(regs: *const u64, _: u32, gate: u32, vectors: *const [u8; 16]) -> *const u64 {
             dispatch_enabled(gate, Some(0), |_| {
@@ -460,6 +468,21 @@ mod tests {
                     WRONG_VIEW.store(1, Ordering::Relaxed);
                 }
             }, |epoch| {
+                let stack = TEST_STACK.load(Ordering::Relaxed);
+                if stack != 0 {
+                    let mut low = 0;
+                    let mut high = 0;
+                    unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits(&mut low, &mut high) };
+                    let rsp: usize;
+                    unsafe { std::arch::asm!("mov {}, rsp", out(reg) rsp, options(nostack, nomem, preserves_flags)) };
+                    if fiber::on_fiber_stack().is_some() || !(low..high).contains(&rsp)
+                        || !(low..high).contains(&(vectors as usize))
+                        || fiber::in_fiber_stack(regs as u64) != (stack == 1)
+                    {
+                        WRONG_VIEW.store(1, Ordering::Relaxed);
+                    }
+                    touch_reader_frame();
+                }
                 let args = HookArgs {
                     regs: unsafe { &*regs.cast::<[u64; 16]>() }, vectors,
                     abi: Abi { xmm: 1, prologue_stack_bytes: 0 }, epoch, site: 8,
@@ -522,6 +545,20 @@ mod tests {
         assert_eq!(WRONG_VIEW.load(Ordering::Relaxed), 0);
         assert_eq!(TOTAL[0].load(Ordering::Relaxed), 1);
         assert_eq!(TOTAL[3].load(Ordering::Relaxed), 1);
+
+        let (guest, nested) = fiber::test_hook_stacks(|on_host| {
+            TEST_STACK.store(if on_host { 2 } else { 1 }, Ordering::Relaxed);
+            GATE.store(0, Ordering::Relaxed);
+            assert_eq!(call(INPUT), expected);
+            GATE.store((7 << FLAGS) | CAPTURE, Ordering::Relaxed);
+            call(INPUT)
+        });
+        TEST_STACK.store(0, Ordering::Relaxed);
+        assert_eq!((guest, nested), (expected, expected));
+        assert_eq!(READS.load(Ordering::Relaxed), 3);
+        assert_eq!(WRONG_VIEW.load(Ordering::Relaxed), 0);
+        assert_eq!(TOTAL[0].load(Ordering::Relaxed), 3);
+        assert_eq!(TOTAL[3].load(Ordering::Relaxed), 3);
     }
 
     #[test]

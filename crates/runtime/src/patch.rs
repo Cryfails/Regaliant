@@ -807,7 +807,7 @@ mod native_pass_diversion_tests {
     use super::*;
 
     #[test]
-    fn timing_emits_two_counter_reads_and_keeps_displaced_bytes() {
+    fn stack_switch_brackets_timing_and_vector_save_and_keeps_displaced_bytes() {
         let mut image = [0x55, 0x48, 0x89, 0xe5, 0x41, 0x57];
         let mut trampoline = [0; 1024];
         let patcher = Patcher {
@@ -819,7 +819,14 @@ mod native_pass_diversion_tests {
             Some(HookGate::Word { address: 0x3000, mask: 1 }),
             true, Some((0x3100, 0x3200)), None, None,
         ).unwrap();
-        assert_eq!(code.windows(2).filter(|bytes| *bytes == [0x0f, 0x31]).count(), 2);
+        let instructions: Vec<_> = Decoder::with_ip(64, &code, 0x2000, DecoderOptions::NONE).iter().collect();
+        let writes_rsp = |i: &Instruction| i.mnemonic() == Mnemonic::Mov && i.op0_register() == Register::RSP;
+        let switch = instructions.iter().position(|i| writes_rsp(i) && i.memory_base() == Register::RBP).unwrap();
+        let restore = instructions.iter().position(|i| writes_rsp(i) && i.op1_register() == Register::RBX).unwrap();
+        let save = instructions.iter().position(|i| matches!(i.mnemonic(), Mnemonic::Xsave64 | Mnemonic::Fxsave64)).unwrap();
+        let reads: Vec<_> = instructions.iter().enumerate().filter_map(|(n, i)| (i.mnemonic() == Mnemonic::Rdtsc).then_some(n)).collect();
+        assert_eq!(reads.len(), 2);
+        assert!(switch < reads[0] && reads[0] < save && save < reads[1] && reads[1] < restore);
         assert!(code.windows(6).any(|bytes| bytes == patcher.image));
     }
 }

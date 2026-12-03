@@ -219,6 +219,51 @@ unsafe fn allocate_host_stack(fiber: u64) {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn test_hook_stacks<R>(test: impl Fn(bool) -> R) -> (R, R) {
+    use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+
+    const CONTEXT: usize = 16 * 1024;
+    // Leave mapped space below the guard so a regression can be detected
+    // without faulting outside the fixture.
+    let mut memory = vec![0_u64; 2 * CONTEXT / 8];
+    let guard = CONTEXT / 8..CONTEXT / 8 + GUARD_WORDS as usize;
+    memory[guard.clone()].fill(GUARD_WORD);
+    let low = memory.as_ptr() as u64 + CONTEXT as u64;
+    let high = low + CONTEXT as u64;
+    let mut object = [0_u64; 0x100 / 8];
+    let fiber = object.as_mut_ptr() as u64;
+    assert_eq!(CURRENT.with(Cell::get), 0);
+    unsafe { allocate_host_stack(fiber) };
+    CURRENT.with(|c| c.set(fiber));
+    set_stack(low, high);
+
+    // Simulate title frames already using part of the context at the hook.
+    let top = high - 7 * 1024;
+    let results = unsafe { call_on_stack(top, low, || {
+        assert_eq!(on_fiber_stack(), Some(fiber));
+        let guest = test(false);
+        assert_eq!(teb_bounds(), (top, low));
+        assert_eq!(*field(fiber, OBJ_GUEST_RSP), 0);
+        let nested = on_host_stack(fiber, || {
+            let before = *field(fiber, OBJ_GUEST_RSP);
+            let bounds = teb_bounds();
+            assert!(in_fiber_stack(before));
+            let result = test(true);
+            assert_eq!(teb_bounds(), bounds);
+            assert_eq!(*field(fiber, OBJ_GUEST_RSP), before);
+            result
+        });
+        (guest, nested)
+    }) };
+    CURRENT.with(|c| c.set(0));
+    set_stack(0, 0);
+    unsafe { VirtualFree(*field(fiber, OBJ_ALT_BASE) as *mut _, 0, MEM_RELEASE) };
+
+    assert!(memory[guard].iter().all(|&word| word == GUARD_WORD));
+    results
+}
+
 /// The guest stack words above the current HLE call (`n` qwords from the
 /// fiber-stack pointer recorded when it moved to the host stack), when the
 /// call came from a fiber (diagnostics: saved registers of guest frames).

@@ -1824,6 +1824,13 @@ struct Totals {
     setup_dropped: AtomicU64,
 }
 
+#[derive(Clone, Copy)]
+#[repr(usize)]
+enum ReachEvent {
+    BeginCalls, CurrentNone, SpanMiss, KeyMiss, Hit, Index0, Worker,
+    ScopeUnconsumed, ClearSubstitution, DoubleClaims,
+}
+
 #[derive(Default)]
 struct Reach {
     begin_calls: AtomicU64,
@@ -1843,6 +1850,13 @@ impl Reach {
         [&self.begin_calls, &self.current_none, &self.span_or_ordinal_miss, &self.key_miss,
             &self.hit, &self.hit_index0, &self.hit_on_worker_cp, &self.scope_unconsumed,
             &self.clear_substitution, &self.double_claims]
+    }
+
+    fn fold(&self, local: &[Cell<u64>; ReachEvent::DoubleClaims as usize + 1]) {
+        for (counter, value) in self.counters().into_iter().zip(local) {
+            let value = value.get();
+            if value != 0 { counter.fetch_add(value, Relaxed); }
+        }
     }
 
     fn render(&self, label: &str, out: &mut String) {
@@ -1981,8 +1995,8 @@ impl Batch {
     }
 
     pub(in crate::gpu) fn buffer(&self, ordinal: usize, replay: bool) -> Option<BufferGuard> {
-        let origin = Origin { batch: Arc::clone(self.0.as_ref()?), ordinal, replay };
-        Some(enter_origin(origin))
+        let origin = self.0.as_ref().map(|batch| Origin { batch: Arc::clone(batch), ordinal, replay });
+        (origin.is_some() || active()).then(|| enter_origin(origin))
     }
 }
 
@@ -2040,13 +2054,39 @@ pub(in crate::gpu) struct Origin {
     replay: bool,
 }
 
+struct Current {
+    origin: Option<Origin>,
+    reach: [Cell<u64>; ReachEvent::DoubleClaims as usize + 1],
+    epoch: u64,
+}
+
+impl Current {
+    const fn empty() -> Self {
+        Self { origin: None, reach: [const { Cell::new(0) }; ReachEvent::DoubleClaims as usize + 1], epoch: 0 }
+    }
+
+    fn note(&self, event: ReachEvent) {
+        if self.origin.is_some() || self.epoch != 0 {
+            let counter = &self.reach[event as usize];
+            counter.set(counter.get() + 1);
+        } else if let Some(pool) = POOL.get() {
+            pool.totals.reach.counters()[event as usize].fetch_add(1, Relaxed);
+        }
+    }
+
+    fn flush(self) {
+        let Some(pool) = self.origin.as_ref().map(|origin| origin.batch.pool.as_ref()).or_else(|| POOL.get()) else { return; };
+        if epoch() == self.epoch { pool.totals.reach.fold(&self.reach); }
+    }
+}
+
 thread_local! {
-    static CURRENT: std::cell::RefCell<Option<Origin>> = const { std::cell::RefCell::new(None) };
+    static CURRENT: std::cell::RefCell<Current> = const { std::cell::RefCell::new(Current::empty()) };
 }
 
 pub(in crate::gpu) fn current_origin() -> Option<Origin> {
     if epoch() == 0 { return None; }
-    CURRENT.with_borrow(Clone::clone)
+    CURRENT.with_borrow(|current| current.origin.clone())
 }
 
 pub(in crate::gpu) fn mark_replay() {
@@ -2055,31 +2095,33 @@ pub(in crate::gpu) fn mark_replay() {
 
 fn mark_current_replay() {
     CURRENT.with_borrow_mut(|current| {
-        if let Some(origin) = current { origin.replay = true; }
+        if let Some(origin) = &mut current.origin { origin.replay = true; }
     });
 }
 
 impl Origin {
-    pub(in crate::gpu) fn worker(&self) -> BufferGuard { enter_origin(self.clone()) }
+    pub(in crate::gpu) fn worker(&self) -> BufferGuard { enter_origin(Some(self.clone())) }
 }
 
-fn enter_origin(origin: Origin) -> BufferGuard {
-    let previous = CURRENT.with(|current| current.replace(Some(origin)));
-    BufferGuard { previous }
+fn enter_origin(origin: Option<Origin>) -> BufferGuard {
+    let next = Current { origin, epoch: epoch(), ..Current::empty() };
+    let previous = CURRENT.with(|current| current.replace(next));
+    BufferGuard { previous: Some(previous) }
 }
 
 pub(in crate::gpu) fn suspend_origin() -> Option<BufferGuard> {
-    if epoch() == 0 { return None; }
-    CURRENT.with(|current| current.take()).map(|origin| BufferGuard { previous: Some(origin) })
+    if epoch() == 0 || !CURRENT.with_borrow(|current| current.origin.is_some()) { return None; }
+    Some(enter_origin(None))
 }
 
 pub(in crate::gpu) struct BufferGuard {
-    previous: Option<Origin>,
+    previous: Option<Current>,
 }
 
 impl Drop for BufferGuard {
     fn drop(&mut self) {
-        drop(CURRENT.with(|current| current.replace(self.previous.take())));
+        let current = CURRENT.with(|current| current.replace(self.previous.take().unwrap()));
+        current.flush();
     }
 }
 
@@ -2307,17 +2349,18 @@ fn hinted_draw<'a>(origin: &'a Origin, at: u64, active: u64, hint: DrawHint) -> 
 
 fn find_draw<'a>(
     origin: &'a Origin, at: u64, active: u64, lookup: DrawLookup, hint: Option<DrawHint>,
+    note_reach: impl Fn(ReachEvent),
     hash_span: impl Fn(&Pool, &Walk, Option<&FaultedPages>) -> Read<u64>,
 ) -> Option<DrawHit<'a>> {
     let pool = &origin.batch.pool;
-    let reach = matches!(lookup, DrawLookup::Begin { .. }).then_some(&pool.totals.reach);
+    let begin = matches!(lookup, DrawLookup::Begin { .. });
     let hit = if let Some(hit) = hint.and_then(|hint| hinted_draw(origin, at, active, hint)) {
         hit
     } else {
         let mut next = Some(origin.batch.first);
         loop {
             let Some(reference) = next else {
-                if let Some(reach) = reach { reach.span_or_ordinal_miss.fetch_add(1, Relaxed); }
+                if begin { note_reach(ReachEvent::SpanMiss); }
                 return None;
             };
             let id = reference.get() - 1;
@@ -2331,7 +2374,7 @@ fn find_draw<'a>(
             if walk.epoch != active { return None; }
             let members = unsafe { &(&*slot.members.get())[..walk.count] };
             let Ok(index) = members.binary_search_by_key(&at, |member| unsafe { member.assume_init_ref() }.draw) else {
-                if let Some(reach) = reach { reach.key_miss.fetch_add(1, Relaxed); }
+                if begin { note_reach(ReachEvent::KeyMiss); }
                 return None;
             };
             let member = unsafe { members[index].assume_init_ref() };
@@ -2345,10 +2388,10 @@ fn find_draw<'a>(
     if !verify_execution_hash(pool, hit.sealed, hit.walk, replay_claim, || hash_span(pool, hit.walk, hit.pages)) {
         return None;
     }
-    if let Some(reach) = reach {
-        reach.hit.fetch_add(1, Relaxed);
-        if hit.hint.member == 0 { reach.hit_index0.fetch_add(1, Relaxed); }
-        if matches!(lookup, DrawLookup::Begin { worker: true }) { reach.hit_on_worker_cp.fetch_add(1, Relaxed); }
+    if begin {
+        note_reach(ReachEvent::Hit);
+        if hit.hint.member == 0 { note_reach(ReachEvent::Index0); }
+        if matches!(lookup, DrawLookup::Begin { worker: true }) { note_reach(ReachEvent::Worker); }
     }
     Some(hit)
 }
@@ -2368,13 +2411,10 @@ fn with_current_draw<T>(
 ) -> Option<T> {
     CURRENT.with_borrow(|current| {
         if matches!(lookup, DrawLookup::Begin { .. }) {
-            let pool = current.as_ref().map(|origin| &origin.batch.pool).or_else(|| POOL.get());
-            if let Some(pool) = pool {
-                pool.totals.reach.begin_calls.fetch_add(1, Relaxed);
-                if current.is_none() { pool.totals.reach.current_none.fetch_add(1, Relaxed); }
-            }
+            current.note(ReachEvent::BeginCalls);
+            if current.origin.is_none() { current.note(ReachEvent::CurrentNone); }
         }
-        find_draw(current.as_ref()?, at, active, lookup, hint, hash_span).map(use_draw)
+        find_draw(current.origin.as_ref()?, at, active, lookup, hint, |event| current.note(event), hash_span).map(use_draw)
     })
 }
 
@@ -2429,10 +2469,8 @@ pub(in crate::gpu) struct DrawScope(Option<Lower>);
 impl Drop for DrawScope {
     fn drop(&mut self) {
         let lower = LOWER.with(|lower| lower.replace(self.0));
-        if lower.is_some_and(|lower| !lower.compared) && epoch() != 0
-            && let Some(pool) = POOL.get()
-        {
-            pool.totals.reach.scope_unconsumed.fetch_add(1, Relaxed);
+        if lower.is_some_and(|lower| !lower.compared) && epoch() != 0 {
+            CURRENT.with_borrow(|current| current.note(ReachEvent::ScopeUnconsumed));
         }
     }
 }
@@ -2719,11 +2757,11 @@ pub(in crate::gpu) fn compare_draw(draw: DrawEvidence) {
 
 fn compare_member(pool: &Pool, walk: &Walk, member: &Member, run: &Run, lower: Lower, draw: DrawEvidence, pages: Option<&FaultedPages>) -> bool {
     if draw.clear_substitution {
-        pool.totals.reach.clear_substitution.fetch_add(1, Relaxed);
+        CURRENT.with_borrow(|current| current.note(ReachEvent::ClearSubstitution));
         return false;
     }
     if member.consumed.compare_exchange(0, MEMBER_CLAIMED, AcqRel, Acquire).is_err() {
-        pool.totals.reach.double_claims.fetch_add(1, Relaxed);
+        CURRENT.with_borrow(|current| current.note(ReachEvent::DoubleClaims));
         return false;
     }
     let words = lower.operands.and_then(|operands| operands.words);
@@ -3441,6 +3479,24 @@ mod tests {
     }
 
     #[test]
+    fn packet_reach_flushes_counts_when_buffer_scope_ends() {
+        let pool = Arc::new(Pool::new());
+        let mut pending = PendingBatch::default();
+        add_worker_walk(&pool, &mut pending, 201, 0x1000, 1);
+        let batch = pending.publish(&pool);
+        let origin = fixture_origin(&batch);
+        let scope = origin.worker();
+        CURRENT.with_borrow(|current| {
+            for _ in 0..3 { current.note(ReachEvent::BeginCalls); }
+            current.note(ReachEvent::SpanMiss);
+        });
+        assert_eq!(pool.totals.reach.begin_calls.load(Relaxed), 0);
+        drop(scope);
+        assert_eq!(pool.totals.reach.begin_calls.load(Relaxed), 3);
+        assert_eq!(pool.totals.reach.span_or_ordinal_miss.load(Relaxed), 1);
+    }
+
+    #[test]
     fn worker_packet_origin_reaches_compare() {
         let pool = Arc::new(Pool::new());
         let mut pending = PendingBatch::default();
@@ -3527,11 +3583,11 @@ mod tests {
         let batch = pending.publish(&pool);
         let origin = fixture_origin(&batch);
         let hash = |_: &Pool, walk: &Walk, _: Option<&FaultedPages>| Ok(walk.hash);
-        let hint = find_draw(&origin, at, FIXTURE_EPOCH, DrawLookup::Begin { worker: false }, None, hash).unwrap().hint;
+        let hint = find_draw(&origin, at, FIXTURE_EPOCH, DrawLookup::Begin { worker: false }, None, |_| {}, hash).unwrap().hint;
         assert!(hinted_draw(&origin, at, FIXTURE_EPOCH, hint).is_some());
         let stale = DrawHint { serial: hint.serial.wrapping_add(1), ..hint };
         assert!(hinted_draw(&origin, at, FIXTURE_EPOCH, stale).is_none());
-        assert_eq!(find_draw(&origin, at, FIXTURE_EPOCH, DrawLookup::Bindings, Some(stale), hash).unwrap().hint.serial, hint.serial);
+        assert_eq!(find_draw(&origin, at, FIXTURE_EPOCH, DrawLookup::Bindings, Some(stale), |_| {}, hash).unwrap().hint.serial, hint.serial);
     }
 
     #[test]
@@ -3568,7 +3624,7 @@ mod tests {
                 buffer = batch.buffer(FIXTURE_ORDINAL, true);
             }
 
-            let origin = CURRENT.with_borrow(|current| current.as_ref().unwrap().clone());
+            let origin = CURRENT.with_borrow(|current| current.origin.as_ref().unwrap().clone());
             std::thread::spawn(move || {
                 let _worker = origin.worker();
                 assert!(!fixture_compare(start, Some(start), true));

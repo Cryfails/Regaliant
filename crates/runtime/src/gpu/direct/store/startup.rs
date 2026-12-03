@@ -49,7 +49,26 @@ pub(in crate::gpu) fn enabled() -> bool {
 }
 
 pub(crate) fn stamp_enabled() -> bool {
-    STAMP_ENABLED.load(Relaxed) && crate::gpu::tune::native_pass() != 0
+    STAMP_ENABLED.load(Relaxed)
+}
+
+static STAMP_BYTES: AtomicU64 = AtomicU64::new(0);
+static STAMP_NS: AtomicU64 = AtomicU64::new(0);
+
+pub(in crate::gpu::native_pass::direct) fn measure_registration<T>(
+    enabled: bool, read: impl FnOnce(Option<&mut u64>) -> T,
+) -> T {
+    if !enabled { return read(None); }
+    let start = Instant::now();
+    let mut bytes = 0;
+    let result = read(Some(&mut bytes));
+    STAMP_BYTES.fetch_add(bytes, Relaxed);
+    STAMP_NS.fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
+    result
+}
+
+pub(in crate::gpu::native_pass) fn registration_cost() -> (u64, f64) {
+    (STAMP_BYTES.load(Relaxed), STAMP_NS.load(Relaxed) as f64 / 1e9)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -178,8 +197,9 @@ impl NativeStore {
             None => crate::warn!("native shader object store: VK_EXT_shader_object is unavailable"),
         }
         let by_store_id = store.by_store_id.values().filter(|id| id.is_some()).count();
-        crate::info!("NATIVE OBJECTS loaded={} compiled=0 incompatible={incompatible} missing={missing} us={} by_store_id={by_store_id}",
-            store.programs.len(), start.elapsed().as_micros());
+        let elapsed = start.elapsed();
+        crate::info!("NATIVE OBJECTS loaded={} compiled=0 incompatible={incompatible} missing={missing} us={} startup_seconds={:.6} by_store_id={by_store_id}",
+            store.programs.len(), elapsed.as_micros(), elapsed.as_secs_f64());
         Some(store)
     }
 

@@ -12,6 +12,8 @@ pub(super) fn note_store_lookup() {
     STORE_LOOKUPS.fetch_add(1, Relaxed);
 }
 
+pub(super) fn store_lookups() -> u64 { STORE_LOOKUPS.load(Relaxed) }
+
 const REASON_SLOTS: usize = 128;
 const OWNED_SLOTS: usize = 32;
 const MISS_SLOTS: usize = 64;

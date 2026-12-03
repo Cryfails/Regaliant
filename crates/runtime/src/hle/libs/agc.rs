@@ -171,7 +171,6 @@ struct ShaderRegistry {
     programs: std::collections::BTreeMap<u64, ShaderRegistration>,
     // At most one stamp per registered address, under the same publication lock.
     stamps: std::collections::BTreeMap<u64, CaptureStamp>,
-    store_stamps: std::collections::BTreeMap<u64, (u64, crate::gpu::native_pass::direct::store_client::StageStamp)>,
 }
 
 #[derive(Clone)]
@@ -190,7 +189,6 @@ impl CaptureStamp {
 static SHADERS: Mutex<ShaderRegistry> = Mutex::new(ShaderRegistry {
     programs: std::collections::BTreeMap::new(),
     stamps: std::collections::BTreeMap::new(),
-    store_stamps: std::collections::BTreeMap::new(),
 });
 
 /// Shader objects created so far (`sceAgcCreateShader`): caches of decoded
@@ -272,18 +270,6 @@ pub(crate) fn shader_registration_for_program(addr: u64) -> Option<(u64, Option<
         shaders.stamps.get(&addr).cloned()
     } else { None };
     Some((entry.number, stamp, entry.capture_stamp))
-}
-
-pub(crate) fn shader_store_registrations(
-    entries: [Option<u64>; 2],
-) -> [Option<crate::gpu::native_pass::direct::store_client::StageStamp>; 2] {
-    let shaders = SHADERS.lock();
-    entries.map(|entry| {
-        let addr = entry?;
-        let &(number, stamp) = shaders.store_stamps.get(&addr)?;
-        // A registration made while the pass was off has no new stamp.
-        (shaders.programs.get(&addr)?.number == number).then_some(stamp)
-    })
 }
 
 /// Draw-modifier bit of primitive shaders that take an instance offset in
@@ -529,8 +515,8 @@ sysv! {
         let capture_session = a7_capture::registration_capture();
         let capture = capture_session == Some(true);
         let stage = *((h + TYPE) as *const u8);
-        let native = if capture { a7_capture::registered_stage(stage, h, code) } else { None };
         let stamp_store = startup::stamp_enabled();
+        let native = if capture { a7_capture::registered_stage(stage, h, code, stamp_store) } else { None };
         let registered = if stamp_store && matches!(stage, 1 | 2) {
             native.as_ref().and_then(a7_capture::Registration::stage)
                 .unwrap_or_else(|| store_client::read_registered_stage(h, code)).ok()
@@ -595,11 +581,7 @@ sysv! {
                     let mut shaders = SHADERS.lock();
                     let r = prior_number.unwrap_or_else(next_registration);
                     if stamp_store {
-                        if let Some(stamp) = store_stamp {
-                            shaders.store_stamps.insert(addr, (r, stamp));
-                        } else {
-                            shaders.store_stamps.remove(&addr);
-                        }
+                        store_client::publish_registration(addr, r, store_stamp);
                     }
                     let previous = shaders.programs.insert(addr, ShaderRegistration {
                         size: size as usize, instance_slot: instance_offset_slot_of(h, stage), capture_stamp: a7.is_some(), number: r,

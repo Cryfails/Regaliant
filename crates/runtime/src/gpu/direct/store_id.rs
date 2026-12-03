@@ -110,13 +110,14 @@ impl RegisteredStage {
         code: u64,
         read: impl FnMut(u64, &mut [u8]) -> Option<()>,
     ) -> Result<Self, Unformed> {
-        Self::read_with_code(h, code, read, |_, _, _| Some(()))
+        Self::read_with_code(h, code, read, None, |_, _, _| Some(()))
     }
 
     pub(super) fn read_with_code(
         h: u64,
         code: u64,
         mut read: impl FnMut(u64, &mut [u8]) -> Option<()>,
+        mut hashed: Option<&mut u64>,
         mut witness: impl FnMut(usize, usize, &[u8]) -> Option<()>,
     ) -> Result<Self, Unformed> {
         let mut prefix = [0; 0x60];
@@ -182,6 +183,7 @@ impl RegisteredStage {
                 full = false;
                 return None;
             }
+            if let Some(total) = hashed.as_deref_mut() { *total += bytes.len() as u64; }
             Some(())
         });
         let content = content.ok_or(if full {

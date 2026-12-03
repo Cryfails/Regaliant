@@ -556,6 +556,29 @@ struct ReadFailureSample {
     held: bool,
 }
 
+#[derive(Clone, Copy)]
+struct ReadFailureExample {
+    failure: ReadFailureSample,
+    protection: Option<u32>,
+}
+
+fn sample_protection(page: u64) -> u32 {
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    let mut info = MaybeUninit::<MEMORY_BASIC_INFORMATION>::zeroed();
+    let size = size_of::<MEMORY_BASIC_INFORMATION>();
+    let read = unsafe { VirtualQuery(page as *const _, info.as_mut_ptr(), size) };
+    if read == size { unsafe { info.assume_init() }.Protect } else { 0 }
+}
+
+fn armed_protection_kind(protection: u32) -> &'static str {
+    use windows_sys::Win32::System::Memory::{PAGE_NOACCESS, PAGE_READONLY};
+    match protection {
+        PAGE_READONLY => "armed_readonly",
+        PAGE_NOACCESS => "armed_noaccess",
+        _ => "armed_other",
+    }
+}
+
 struct ReadFailureRow {
     count: AtomicU64,
     first: ReportSample<ReadFailureSample>,
@@ -892,9 +915,11 @@ impl<T: Copy> ReportSample<T> {
         }
     }
 
-    fn write(&self, value: T) {
+    fn write(&self, value: T) { self.write_sample(|| value); }
+
+    fn write_sample(&self, sample: impl FnOnce() -> T) {
         if self.state.compare_exchange(Self::EMPTY, Self::ACCESSING, Acquire, Relaxed).is_err() { return; }
-        unsafe { (*self.value.get()).write(value); }
+        unsafe { (*self.value.get()).write(sample()); }
         self.finish_access();
     }
 
@@ -946,7 +971,7 @@ struct Pool {
     bind_methods: [AtomicU64; 2],
     read_failures: [[ReadFailureRow; ReadKind::COUNT]; ReadSite::COUNT],
     read_failure_ordinals: [AtomicUsize; ReadSite::COUNT],
-    read_failure_samples: [[ReportSample<ReadFailureSample>; READ_FAILURE_SAMPLES_PER_SITE]; ReadSite::COUNT],
+    read_failure_samples: [[ReportSample<ReadFailureExample>; READ_FAILURE_SAMPLES_PER_SITE]; ReadSite::COUNT],
     read_failure_live: AtomicUsize,
     read_sample_live: AtomicUsize,
     read_failure_cap: Cap,
@@ -2498,7 +2523,13 @@ impl Pool {
         let index = self.read_failure_ordinals[site].fetch_add(1, Relaxed);
         // The first four are a sampling quota. Later cases still count in their row.
         if let Some(slot) = self.read_failure_samples[site].get(index) {
-            slot.write(sample);
+            slot.write_sample(|| {
+                // Only the bounded example records query the OS. Capture it
+                // here because protection can change before the report.
+                let protection = matches!(sample.kind, ReadKind::Unknown | ReadKind::Held)
+                    .then(|| sample_protection(sample.page));
+                ReadFailureExample { failure: sample, protection }
+            });
             self.read_sample_cap.see(self.read_sample_live.fetch_add(1, Relaxed) + 1);
         }
     }
@@ -2512,12 +2543,16 @@ fn render_read_failures(pool: &Pool, label: &str, out: &mut String) {
             let _ = writeln!(out, "NPASS PACKET_READFAIL label={label} site={site} kind={kind} count={count} first_address={address:#x} length={length}");
         }
         for (j, slot) in pool.read_failure_samples[i].iter().enumerate() {
-            let Some(sample) = slot.get() else { continue; };
+            let Some(example) = slot.get() else { continue; };
             let sample_number = j + 1;
-            let ReadFailureSample { kind, address, length, page, armed, held } = sample;
-            let kind = ReadKind::NAMES[kind as usize];
+            let ReadFailureSample { kind, address, length, page, armed, held } = example.failure;
+            let kind = example.protection.map_or(ReadKind::NAMES[kind as usize], armed_protection_kind);
             let (armed, held) = (u8::from(armed), u8::from(held));
-            let _ = writeln!(out, "NPASS PACKET_READFAIL_FIRST label={label} site={site} n={sample_number} kind={kind} address={address:#x} length={length} page={page:#x} armed={armed} held={held}");
+            let _ = write!(out, "NPASS PACKET_READFAIL_FIRST label={label} site={site} n={sample_number} kind={kind} address={address:#x} length={length} page={page:#x} armed={armed} held={held}");
+            if let Some(protection) = example.protection {
+                let _ = write!(out, " prot={protection:#x}");
+            }
+            out.push('\n');
         }
     }
 }
@@ -3141,6 +3176,48 @@ mod tests {
         let mut out = String::new();
         render_loss(&pool, "K", &mut out);
         assert_eq!(out, "NPASS PACKET_LOSS label=K reason=checked_read count=2 first_address=0x1234\n");
+    }
+
+    #[test]
+    fn first_armed_samples_name_the_queried_page_protection() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
+            VirtualAlloc, VirtualFree, VirtualProtect,
+        };
+        struct Allocation(*mut core::ffi::c_void);
+        impl Drop for Allocation {
+            fn drop(&mut self) { unsafe { VirtualFree(self.0, 0, MEM_RELEASE); } }
+        }
+        let allocation = Allocation(unsafe {
+            VirtualAlloc(std::ptr::null(), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+        });
+        assert!(!allocation.0.is_null());
+        let page = allocation.0 as u64;
+        let pool = Pool::new();
+        let sample = ReadFailureSample { kind: ReadKind::Unknown, address: page + 4,
+            length: 4, page, armed: true, held: false };
+        for protect in [PAGE_READONLY, PAGE_NOACCESS, PAGE_READWRITE] {
+            let mut old = 0;
+            assert_ne!(unsafe { VirtualProtect(allocation.0, 4096, protect, &mut old) }, 0);
+            pool.note_read_failure(ReadSite::Record, sample);
+        }
+        pool.note_read_failure(ReadSite::Record, ReadFailureSample { kind: ReadKind::Fault, ..sample });
+        pool.note_read_failure(ReadSite::Record, sample);
+        let mut out = String::new();
+        render_read_failures(&pool, "K", &mut out);
+        assert!(out.contains("site=record kind=unknown count=4 "));
+        let examples: Vec<_> = out.lines().filter(|line| line.starts_with("NPASS PACKET_READFAIL_FIRST")).collect();
+        assert_eq!(examples.len(), 4);
+        for (row, (kind, protection)) in examples.iter().zip([
+            ("armed_readonly", PAGE_READONLY),
+            ("armed_noaccess", PAGE_NOACCESS),
+            ("armed_other", PAGE_READWRITE),
+        ]) {
+            assert!(row.contains(&format!("kind={kind} ")), "{row}");
+            assert!(row.ends_with(&format!(" prot={protection:#x}")), "{row}");
+        }
+        assert!(examples[3].contains("kind=fault "));
+        assert!(!examples[3].contains(" prot="));
     }
 
     #[test]

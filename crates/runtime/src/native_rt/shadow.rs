@@ -601,14 +601,43 @@ fn rec_thread() {
     }
     let rx = rec_chunks().1.lock();
     let mut seq = u64::MAX;
+    // (`rec_wait_on`: past a memory wait of the title's on a label no GPU command writes, not met
+    // at this thread, in this submission; the labels the title's GPU commands write.)
+    let census = rec_wait_on();
+    let mut past_unmet = false;
+    let mut gpu_labels: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    // (The unmet waits' labels of the other kind, by the flip that met them: written by a later GPU
+    // command of the title's, or by none within 4 flips.)
+    let mut pending: HashMap<u64, Pend> = HashMap::new();
+    let mut polled = 0u64;
     while let Ok((s, mut chunk, last)) = rx.recv() {
         let t = super::exec::Tick::now();
         let mut flip = false;
         if s != seq {
             seq = s;
             ps.last = Default::default();
+            past_unmet = false;
+        }
+        // (The unmet others' flags polled in guest memory every ~0.2 ms: when each turned met.)
+        if census && !pending.is_empty() && hand_clock_ns() > polled + 200_000 {
+            let now = hand_clock_ns();
+            polled = now;
+            for (&a, pd) in pending.iter_mut().filter(|(_, pd)| pd.met.is_none()) {
+                if crate::gpu::cp::guest_readable(a, if pd.wide { 8 } else { 4 }) {
+                    let v = unsafe { if pd.wide { std::ptr::read_volatile(a as *const u64) } else { std::ptr::read_volatile(a as *const u32) as u64 } };
+                    if wait_met(pd.func, v & pd.mask, pd.reference & pd.mask) {
+                        pd.met = Some(now - pd.at);
+                    }
+                }
+            }
         }
         for c in chunk.iter_mut() {
+            if census && matches!(c, PreCmd::Dispatch { .. } | PreCmd::Draw { .. } | PreCmd::DrawRaw { .. }) {
+                REC_WAITS[7].fetch_add(1, Ordering::Relaxed);
+                if past_unmet {
+                    REC_WAITS[6].fetch_add(1, Ordering::Relaxed);
+                }
+            }
             match c {
                 PreCmd::Dispatch { stage, .. } => rec_fill(&mut ps, stage),
                 PreCmd::Draw { stages, .. } | PreCmd::DrawRaw { stages, .. } => {
@@ -616,9 +645,75 @@ fn rec_thread() {
                         rec_fill(&mut ps, st);
                     }
                 }
+                PreCmd::Effect { op, payload } if census => {
+                    let w = |k: usize| payload.get(k).copied().unwrap_or(0);
+                    let a64 = |lo: u32, hi: u32| lo as u64 | (hi as u64) << 32;
+                    let mut written: Option<(u64, u64)> = None;
+                    match *op {
+                        pm4::op::RELEASE_MEM if matches!((w(1) >> 29) & 7, 1 | 2) => {
+                            let a = a64(w(2) & !3, w(3));
+                            if gpu_labels.len() < 1 << 16 {
+                                gpu_labels.insert(a);
+                            }
+                            written = Some((a, 8));
+                        }
+                        pm4::op::WRITE_DATA if matches!((w(0) >> 8) & 0xF, 1 | 2 | 5) => {
+                            let a = a64(w(1), w(2));
+                            if gpu_labels.len() < 1 << 16 {
+                                gpu_labels.insert(a);
+                            }
+                            written = Some((a, 4 * payload.len().saturating_sub(3) as u64));
+                        }
+                        pm4::op::DMA_DATA if (w(0) >> 20) & 3 == 0 => {
+                            written = Some((a64(w(3), w(4)), (w(5) & 0x03FF_FFFF) as u64));
+                        }
+                        pm4::op::WAIT_REG_MEM | pm4::op::WAIT_REG_MEM64 => {
+                            if rec_wait_at(*op, payload, &gpu_labels) {
+                                past_unmet = true;
+                                if pending.len() < 1 << 16 {
+                                    let wide = *op == pm4::op::WAIT_REG_MEM64;
+                                    let (reference, mask) = if wide { (a64(w(3), w(4)), a64(w(5), w(6))) } else { (w(3) as u64, w(4) as u64) };
+                                    pending.entry(a64(w(1), w(2))).or_insert(Pend { flip: ps.flips, at: hand_clock_ns(), wide, func: w(0) & 7, reference, mask, met: None });
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    if let Some((a, n)) = written.filter(|_| !pending.is_empty()) {
+                        for k in 0..(n.min(256) / 4).max(1) {
+                            if let Some(pd) = pending.remove(&(a + 4 * k)) {
+                                REC_WAITS[if pd.met.is_some() { 10 } else { 8 }].fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
                 PreCmd::Flip { .. } => {
                     flip = true;
                     ps.flips += 1;
+                    if census {
+                        let f = ps.flips;
+                        pending.retain(|_, pd| {
+                            if pd.flip + 4 > f {
+                                return true;
+                            }
+                            // (Met in guest memory with no GPU command of the title's writing it: by
+                            // how long after the records' thread passed it, <1, <3, <10, <30, more ms.)
+                            match pd.met {
+                                Some(d) => {
+                                    let b = [1_000_000u64, 3_000_000, 10_000_000, 30_000_000].iter().position(|&l| d < l).unwrap_or(4);
+                                    REC_WAITS[11 + b].fetch_add(1, Ordering::Relaxed);
+                                }
+                                None => {
+                                    REC_WAITS[9].fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                            false
+                        });
+                    }
+                    if census && ps.flips % 100 == 0 {
+                        let v = |i: usize| REC_WAITS[i].load(Ordering::Relaxed);
+                        crate::info!("native shadow: the records' thread at its flip {}: the title's memory waits met {}, unmet on a label its GPU commands write {}, unmet on another {} (its label written by a later GPU command {}, met in guest memory first {}; met in guest memory with no GPU command writing it after <1 ms {}, <3 {}, <10 {}, <30 {}, more {}; never met in 4 flips {}), its commands {} of them past an unmet other in their submission {} (DS_NATIVE_REC_WAIT)", ps.flips, v(0), v(1), v(2), v(8), v(10), v(11), v(12), v(13), v(14), v(15), v(9), v(7), v(6));
+                    }
                     if ps.flips % 100 == 0 {
                         if let Some(c) = ps.census.as_mut() {
                             c.report(ps.flips);
@@ -634,6 +729,101 @@ fn rec_thread() {
         REC_THREAD_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
         let _ = pre_chunks().0.lock().send((s, chunk, last));
     }
+}
+
+/// `DS_NATIVE_REC_WAIT=1` (a diagnosis, off by default): the records' thread counts the title's
+/// memory waits it meets with their flags not yet at the value, by whether a GPU command of the
+/// title's had written the flag (RELEASE_MEM, WRITE_DATA: our executor writes it once the GPU
+/// passes) or not, the commands it writes records for past an unmet one of the other kind in the
+/// same submission, and when each such flag turns met in guest memory (the fog fault, NATIVE.md).
+fn rec_wait_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("DS_NATIVE_REC_WAIT").ok().is_some_and(|v| v.trim() == "1" || v.trim() == "count");
+        if on {
+            crate::info!("native shadow: the records' thread counts the title's memory waits unmet at it (DS_NATIVE_REC_WAIT)");
+        }
+        on
+    })
+}
+
+/// The records' thread's census of the title's memory waits (`rec_wait_on`): met, unmet on a label
+/// a GPU command writes, unmet on another, (three unused), commands past an unmet other in their
+/// submission, commands, unmet others' labels
+/// written by a later GPU command, never met within 4 flips, written by a later GPU command once
+/// met in guest memory, met in guest memory with none writing it by delay (5).
+static REC_WAITS: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
+
+/// An unmet wait of the other kind the records' thread passed (`rec_wait_on`): its flip and time,
+/// its condition, and how long after it its flag turned met in guest memory.
+struct Pend {
+    flip: u64,
+    at: u64,
+    wide: bool,
+    func: u32,
+    reference: u64,
+    mask: u64,
+    met: Option<u64>,
+}
+
+fn wait_met(func: u32, v: u64, r: u64) -> bool {
+    match func & 7 {
+        0 => true,
+        1 => v < r,
+        2 => v <= r,
+        3 => v == r,
+        4 => v != r,
+        5 => v >= r,
+        6 => v > r,
+        _ => false,
+    }
+}
+
+/// A memory wait of the title's at the records' thread (`rec_wait_on`): whether its flag, one no GPU
+/// command of the title's had written, was not yet at the value.
+fn rec_wait_at(op: u32, p: &[u32], gpu_labels: &std::collections::HashSet<u64>) -> bool {
+    use std::sync::atomic::Ordering;
+    let w = |k: usize| p.get(k).copied().unwrap_or(0);
+    let c = w(0);
+    if (c >> 4) & 3 != 1 {
+        return false;
+    }
+    let wide = op == pm4::op::WAIT_REG_MEM64;
+    let a64 = |lo: u32, hi: u32| lo as u64 | (hi as u64) << 32;
+    let (reference, mask) = if wide { (a64(w(3), w(4)), a64(w(5), w(6))) } else { (w(3) as u64, w(4) as u64) };
+    let addr = a64(w(1), w(2));
+    let value = || -> Option<u64> {
+        if !crate::gpu::cp::guest_readable(addr, if wide { 8 } else { 4 }) {
+            return None;
+        }
+        Some(unsafe { if wide { std::ptr::read_volatile(addr as *const u64) } else { std::ptr::read_volatile(addr as *const u32) as u64 } })
+    };
+    let met = |v: Option<u64>| {
+        v.is_none_or(|v| {
+            let (v, r) = (v & mask, reference & mask);
+            match c & 7 {
+                0 => true,
+                1 => v < r,
+                2 => v <= r,
+                3 => v == r,
+                4 => v != r,
+                5 => v >= r,
+                6 => v > r,
+                _ => false,
+            }
+        })
+    };
+    let first = value();
+    if met(first) {
+        REC_WAITS[0].fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    let gpu = gpu_labels.contains(&addr);
+    let n = REC_WAITS[if gpu { 1 } else { 2 }].fetch_add(1, Ordering::Relaxed);
+    if n < if gpu { 8 } else { 40 } {
+        crate::info!("native shadow: the records' thread met a memory wait unmet on {}: label {addr:#x} func {} reference {reference:#x} mask {mask:#x}, the label {:#x}", if gpu { "a label a GPU command writes" } else { "another label" }, c & 7, first.unwrap_or(0));
+    }
+    !gpu
 }
 
 /// A listed stage's record written (`PreStage::Todo` made `Done`, or `Raw` where the writer fails).
@@ -1701,9 +1891,9 @@ struct PreSub {
 static PRE_SUBS: Mutex<std::collections::BTreeMap<u64, PreSub>> = Mutex::new(std::collections::BTreeMap::new());
 /// Submissions pre-walked.
 static PREWALKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static PRE_TX: OnceLock<std::sync::mpsc::Sender<(u32, Vec<(u64, u32)>)>> = OnceLock::new();
+static PRE_TX: OnceLock<std::sync::mpsc::Sender<(u32, Vec<(u64, u32)>, u64)>> = OnceLock::new();
 /// The split pre-walk's ranges thread (`prewalk_split`).
-static PRE_RANGES_TX: OnceLock<std::sync::mpsc::Sender<(u32, Vec<(u64, u32)>)>> = OnceLock::new();
+static PRE_RANGES_TX: OnceLock<std::sync::mpsc::Sender<(u32, Vec<(u64, u32)>, u64)>> = OnceLock::new();
 /// A made program, as the walk's cache holds it (None: none could be made).
 type Made = Option<(&'static Prog, &'static Writer<'static>)>;
 /// The walk's programs by (address, stage kind, user dwords) for the pre-walk.
@@ -1895,7 +2085,21 @@ fn prewalk_split() -> bool {
     *ON.get_or_init(|| pre_records() != 0 && std::env::var("DS_NATIVE_PREWALK_SPLIT").ok().as_deref() != Some("0"))
 }
 
-fn prewalk_thread(rx: std::sync::mpsc::Receiver<(u32, Vec<(u64, u32)>)>, ranges: bool, records: bool) {
+/// `DS_NATIVE_PRE_DELAY_US=<n>` (a diagnosis, off by default): the records' pre-walk begins each
+/// submission no sooner than n microseconds after the title handed it over, so the records and
+/// the walk read guest memory that much later (the fog fault's timing, NATIVE.md).
+fn pre_delay_ns() -> u64 {
+    static D: OnceLock<u64> = OnceLock::new();
+    *D.get_or_init(|| {
+        let us = std::env::var("DS_NATIVE_PRE_DELAY_US").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0);
+        if us > 0 {
+            crate::info!("native shadow: the records' pre-walk begins each submission {us} us after its hand-over at the soonest (DS_NATIVE_PRE_DELAY_US, a diagnosis)");
+        }
+        us * 1000
+    })
+}
+
+fn prewalk_thread(rx: std::sync::mpsc::Receiver<(u32, Vec<(u64, u32)>, u64)>, ranges: bool, records: bool) {
     use std::sync::atomic::Ordering;
     crate::thread::pin_native();
     if records {
@@ -1915,7 +2119,14 @@ fn prewalk_thread(rx: std::sync::mpsc::Receiver<(u32, Vec<(u64, u32)>)>, ranges:
             crate::info!("native shadow: the records' pre-walk decodes and lists, its records written in order on a thread of their own (DS_NATIVE_REC_THREAD)");
         }
     }
-    while let Ok((q, b)) = rx.recv() {
+    while let Ok((q, b, hand)) = rx.recv() {
+        let delay = if records { pre_delay_ns() } else { 0 };
+        if delay > 0 {
+            let (due, now) = (hand + delay, hand_clock_ns());
+            if now < due {
+                std::thread::sleep(std::time::Duration::from_nanos(due - now));
+            }
+        }
         let t = super::exec::Tick::now();
         let mut sub = PreSub { ranges: Vec::new(), unknown: false };
         if ps.records && pre_records() != 0 {
@@ -2428,7 +2639,7 @@ pub fn submit(queue: u32, buffers: &[(u64, u32)]) {
         let n = ENQUEUED.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
         if prewalk_mode() != 0 {
             let ptx = PRE_TX.get_or_init(|| {
-                let (ptx, prx) = std::sync::mpsc::channel::<(u32, Vec<(u64, u32)>)>();
+                let (ptx, prx) = std::sync::mpsc::channel::<(u32, Vec<(u64, u32)>, u64)>();
                 let split = prewalk_split();
                 std::thread::Builder::new().name("native-prewalk".into()).spawn(move || prewalk_thread(prx, !split, true)).expect("the native pre-walk's thread");
                 crate::info!("native shadow: alone mode: each submission pre-walked for its written ranges (DS_NATIVE_PREWALK){}", if split { ", on a thread of their own beside the records' (DS_NATIVE_PREWALK_SPLIT)" } else { "" });
@@ -2436,13 +2647,13 @@ pub fn submit(queue: u32, buffers: &[(u64, u32)]) {
             });
             if prewalk_split() {
                 let rtx = PRE_RANGES_TX.get_or_init(|| {
-                    let (rtx, rrx) = std::sync::mpsc::channel::<(u32, Vec<(u64, u32)>)>();
+                    let (rtx, rrx) = std::sync::mpsc::channel::<(u32, Vec<(u64, u32)>, u64)>();
                     std::thread::Builder::new().name("native-preranges".into()).spawn(move || prewalk_thread(rrx, true, false)).expect("the native pre-walk's ranges thread");
                     rtx
                 });
-                let _ = rtx.send((queue, buffers.to_vec()));
+                let _ = rtx.send((queue, buffers.to_vec(), hand_clock_ns()));
             }
-            let _ = ptx.send((queue, buffers.to_vec()));
+            let _ = ptx.send((queue, buffers.to_vec(), hand_clock_ns()));
         }
         let t = Instant::now();
         let _ = tx.send((queue, buffers.to_vec(), h, hand_clock_ns()));

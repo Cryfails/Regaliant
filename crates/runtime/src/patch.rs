@@ -233,6 +233,21 @@ impl GatedHandler {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum HookReplay {
+    Plain,
+    WholeSpan,
+    TailCall { prefix: usize },
+    StackAdjustAndLoad,
+}
+
+#[derive(Clone, Copy)]
+enum Replay {
+    Bytes,
+    Call(u64),
+    StackAdjustAndLoad(u64),
+}
+
 pub(crate) struct GatedHook {
     pub(crate) rva: u64,
     pub(crate) len: usize,
@@ -438,7 +453,7 @@ impl<'a> Patcher<'a> {
             None
         };
         let tramp_at = self.tramp_base + self.tramp_used as u64;
-        let code = self.hook_code(rel, len, tramp_at, handler, arg, gate, observe, None, None, stack_site.as_deref())?;
+        let code = self.hook_code(rel, len, tramp_at, handler, arg, gate, observe, None, None, stack_site.as_deref(), Replay::Bytes)?;
         let trampoline = self.divert(rel, len, &code, tramp_at)?;
         if let Some(site) = stack_site {
             hook_stack::Site::install(site);
@@ -448,20 +463,26 @@ impl<'a> Patcher<'a> {
 
     /// Builds and checks the whole group before changing any site.
     pub(crate) fn hook_group(&mut self, ranges: &[(u64, u64)], sites: &[GatedHook]) -> Result<(), (u64, String)> {
+        self.hook_group_with_replay(ranges, sites, |_| HookReplay::Plain)
+    }
+
+    pub(crate) fn hook_group_with_replay(
+        &mut self, ranges: &[(u64, u64)], sites: &[GatedHook], mode: impl Fn(u64) -> HookReplay,
+    ) -> Result<(), (u64, String)> {
         let Some(first) = sites.first() else { return Ok(()) };
         self.prepare_hook_allocator().map_err(|e| (first.rva, e))?;
         let mut used = self.tramp_used;
         let mut prepared = Vec::with_capacity(sites.len());
         for (index, site) in sites.iter().enumerate() {
             let fault = |e: String| (site.rva, e);
-            self.preflight_hook_span(site.rva, site.len, ranges).map_err(fault)?;
+            let (patch, replay) = self.check_hook_replay(site, ranges, mode(site.rva)).map_err(fault)?;
             if sites[..index].iter().any(|other| {
                 other.rva < site.rva + site.len as u64 && site.rva < other.rva + other.len as u64
             }) {
                 return Err(fault("hook spans overlap".into()));
             }
             let tramp_at = self.tramp_base + used as u64;
-            if enc_jmp(self.base + site.rva, tramp_at).is_none() {
+            if enc_jmp(self.base + patch, tramp_at).is_none() {
                 return Err(fault("trampoline out of rel32 range".into()));
             }
             let gate = site.gate.map(|(address, mask)| HookGate::Word { address, mask });
@@ -470,17 +491,20 @@ impl<'a> Patcher<'a> {
                 match site.handler {
                     GatedHandler::Registers(_) => None,
                     GatedHandler::Arguments { xmm, timing_mask, .. } => Some((xmm, timing_mask)),
-                }, stack_site.as_deref())
+                }, stack_site.as_deref(), replay)
                 .map_err(fault)?;
             let end = used.checked_add(code.len()).ok_or_else(|| fault("trampoline extent overflow".into()))?;
             if end > self.tramp.len() {
                 return Err(fault("trampoline space exhausted".into()));
             }
             used = (end + 15) & !15;
-            prepared.push((site, tramp_at, code, stack_site));
+            let call = matches!(replay, Replay::Call(_));
+            let patch_len = site.len - (patch - site.rva) as usize;
+            prepared.push((site.rva, patch, patch_len, call, tramp_at, code, stack_site));
         }
-        for (site, tramp_at, code, stack_site) in prepared {
-            self.divert(site.rva, site.len, &code, tramp_at).map_err(|e| (site.rva, e))?;
+        for (rva, patch, len, call, tramp_at, code, stack_site) in prepared {
+            self.divert(patch, len, &code, tramp_at).map_err(|e| (rva, e))?;
+            if call { self.image[patch as usize] = 0xe8; }
             if let Some(site) = stack_site {
                 hook_stack::Site::install(site);
             }
@@ -488,7 +512,7 @@ impl<'a> Patcher<'a> {
         Ok(())
     }
 
-    fn hook_code(&self, rel: u64, len: usize, tramp_at: u64, handler: u64, arg: u32, gate: Option<HookGate>, observe: bool, timing: Option<(u64, u64)>, arguments: Option<(u8, u32)>, stack_site: Option<&hook_stack::Site>) -> Result<Vec<u8>, String> {
+    fn hook_code(&self, rel: u64, len: usize, tramp_at: u64, handler: u64, arg: u32, gate: Option<HookGate>, observe: bool, timing: Option<(u64, u64)>, arguments: Option<(u8, u32)>, stack_site: Option<&hook_stack::Site>, replay_code: Replay) -> Result<Vec<u8>, String> {
         use iced_x86::code_asm::*;
         let at = self.base + rel;
         let back = at + len as u64;
@@ -666,9 +690,23 @@ impl<'a> Patcher<'a> {
                 a.lea(rsp, ptr(rsp + frame))?;
                 a.set_label(&mut replay)?;
             }
-            let start = (at - self.base) as usize;
-            a.db(&self.image[start..start + len])?;
-            a.jmp(back)?;
+            let start = rel as usize;
+            match replay_code {
+                Replay::Bytes => {
+                    a.db(&self.image[start..start + len])?;
+                    a.jmp(back)?;
+                }
+                // The original call instruction now targets this diversion.
+                // Keep the exact title return address, including on its shadow stack.
+                Replay::Call(target) => a.jmp(target)?,
+                Replay::StackAdjustAndLoad(address) => {
+                    a.db(&self.image[start..start + 4])?;
+                    // MOV RAX, moffs64 reads the same qword without changing flags.
+                    a.db(&[0x48, 0xa1])?;
+                    a.db(&address.to_le_bytes())?;
+                    a.jmp(back)?;
+                }
+            }
             a.assemble(tramp_at)
         };
         asm().map_err(|e| format!("assemble: {e}"))
@@ -709,6 +747,46 @@ impl<'a> Patcher<'a> {
             return Err("trampoline out of rel32 range".into());
         }
         Ok(())
+    }
+
+    fn check_hook_replay(
+        &self, site: &GatedHook, ranges: &[(u64, u64)], mode: HookReplay,
+    ) -> Result<(u64, Replay), String> {
+        if matches!(mode, HookReplay::Plain) {
+            self.preflight_hook_span(site.rva, site.len, ranges)?;
+            return Ok((site.rva, Replay::Bytes));
+        }
+        use iced_x86::{Mnemonic, OpKind, Register};
+
+        let instructions = self.displaced(site.rva, ranges, site.len)?;
+        if instructions.iter().map(|i| i.len()).sum::<usize>() != site.len {
+            return Err("hook span ends within an instruction".into());
+        }
+        let plain = |i: &Instruction| !i.is_invalid() && !i.is_ip_rel_memory_operand() && i.flow_control() == FlowControl::Next;
+        let result = match mode {
+            HookReplay::WholeSpan if instructions.iter().all(plain) => (site.rva, Replay::Bytes),
+            HookReplay::TailCall { prefix } if site.len == prefix + 5 => {
+                let (call, before) = instructions.split_last().ok_or("missing near call")?;
+                if !before.iter().all(plain) || call.mnemonic() != Mnemonic::Call
+                    || call.op0_kind() != OpKind::NearBranch64 || call.len() != 5
+                {
+                    return Err("expected straight instructions and a final near call".into());
+                }
+                (site.rva + prefix as u64, Replay::Call(call.near_branch_target()))
+            }
+            HookReplay::StackAdjustAndLoad => {
+                let [add, load] = instructions.as_slice() else { return Err("expected stack adjustment and load".into()); };
+                if add.len() != 4 || add.mnemonic() != Mnemonic::Add || add.op0_register() != Register::RSP
+                    || load.mnemonic() != Mnemonic::Mov || load.op0_register() != Register::RAX
+                    || !load.is_ip_rel_memory_operand()
+                {
+                    return Err("expected stack adjustment and RIP-relative qword load".into());
+                }
+                (site.rva, Replay::StackAdjustAndLoad(load.ip_rel_memory_address()))
+            }
+            _ => return Err("instructions unsuitable for the declared hook replay".into()),
+        };
+        Ok(result)
     }
 
     /// The module image as patched so far (module-relative).
@@ -760,6 +838,14 @@ impl<'a> Patcher<'a> {
     /// jump displaces. They must not be RIP-relative or branches, and no
     /// branch in the function may target their interior.
     fn displaced_len(&self, rel: u64, ranges: &[(u64, u64)]) -> Result<usize, String> {
+        let displaced = self.displaced(rel, ranges, 5)?;
+        if displaced.iter().any(|i| i.is_ip_rel_memory_operand() || i.flow_control() != FlowControl::Next) {
+            return Err("displaced instructions are RIP-relative or change control flow".into());
+        }
+        Ok(displaced.iter().map(|i| i.len()).sum())
+    }
+
+    fn displaced(&self, rel: u64, ranges: &[(u64, u64)], minimum: usize) -> Result<Vec<Instruction>, String> {
         let &(fstart, fend) = ranges.iter().find(|r| r.0 <= rel && rel < r.1).ok_or("not inside a known function")?;
         let code = &self.image[fstart as usize..fend as usize];
         let mut targets = Vec::new();
@@ -772,21 +858,18 @@ impl<'a> Patcher<'a> {
             if matches!(ins.flow_control(), FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch) && ins.op0_kind() == OpKind::NearBranch64 {
                 targets.push(ins.near_branch64());
             }
-            if ins.ip() >= at && displaced.iter().map(|i| i.len()).sum::<usize>() < 5 {
+            if ins.ip() >= at && displaced.iter().map(|i| i.len()).sum::<usize>() < minimum {
                 displaced.push(ins);
             }
         }
         let len: usize = displaced.iter().map(|i| i.len()).sum();
-        if displaced.first().map(|i| i.ip()) != Some(at) || len < 5 {
+        if displaced.first().map(|i| i.ip()) != Some(at) || len < minimum {
             return Err("not an instruction boundary (or function too short)".into());
-        }
-        if displaced.iter().any(|i| i.is_ip_rel_memory_operand() || i.flow_control() != FlowControl::Next) {
-            return Err("displaced instructions are RIP-relative or change control flow".into());
         }
         if targets.iter().any(|&t| t > at && t < at + len as u64) {
             return Err("a branch targets the patched bytes".into());
         }
-        Ok(len)
+        Ok(displaced)
     }
 
     /// Decodes each function range and applies patches. `ranges` are module-relative.
@@ -880,6 +963,59 @@ mod native_pass_diversion_tests {
     use super::*;
 
     #[test]
+    fn relocated_round_10_call_and_rip_load_keep_the_title_result() {
+        use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+        use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        static GATE: AtomicU32 = AtomicU32::new(0);
+        static HITS: AtomicU32 = AtomicU32::new(0);
+        extern "sysv64" fn observe(_: *const u64, _: u32) { HITS.fetch_add(1, Relaxed); }
+
+        struct Allocation(*mut core::ffi::c_void);
+        impl Drop for Allocation {
+            fn drop(&mut self) { unsafe { VirtualFree(self.0, 0, MEM_RELEASE); } }
+        }
+        let code = Allocation(unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE) });
+        assert!(!code.0.is_null());
+        let base = code.0 as u64;
+        let memory = unsafe { std::slice::from_raw_parts_mut(code.0.cast::<u8>(), 4096) };
+        let (image, tramp) = memory.split_at_mut(128);
+        // Four bytes of stack setup, three of argument setup, then CALL.
+        // The callee returns the return address the title actually pushed.
+        image[..17].copy_from_slice(&[0x48, 0x83, 0xec, 8, 0x48, 0x89, 0xf7,
+            0xe8, 20, 0, 0, 0, 0x48, 0x83, 0xc4, 8, 0xc3]);
+        image[32..37].copy_from_slice(&[0x48, 0x8b, 0x04, 0x24, 0xc3]);
+        // This load follows a stack adjustment, like the order signal tap.
+        image[48..64].copy_from_slice(&[0x48, 0x83, 0xec, 16, 0x48, 0x83, 0xc4, 16,
+            0x48, 0x8b, 0x05, 17, 0, 0, 0, 0xc3]);
+        image[80..88].copy_from_slice(&0xa112feedu64.to_le_bytes());
+        let mut patcher = Patcher {
+            image, base, tls_slot_disp: 0, tramp_base: base + 128,
+            tramp, tramp_used: 0, hook_allocator: None,
+        };
+        let spec = |rva, len| GatedHook {
+            rva, len, handler: GatedHandler::Registers(observe), arg: 0,
+            gate: Some((GATE.as_ptr() as u64, 1)), timing: None,
+        };
+        patcher.hook_group_with_replay(&[(0, 17), (48, 64)], &[spec(4, 8), spec(52, 11)], |rva| {
+            if rva == 4 { HookReplay::TailCall { prefix: 3 } } else { HookReplay::StackAdjustAndLoad }
+        }).unwrap();
+        assert_ne!(unsafe { FlushInstructionCache(GetCurrentProcess(), code.0, 4096) }, 0);
+        let call: extern "sysv64" fn() -> u64 = unsafe { std::mem::transmute(base as usize) };
+        let load: extern "sysv64" fn() -> u64 = unsafe { std::mem::transmute((base + 48) as usize) };
+        for (gate, hits) in [(0, 0), (1, 2)] {
+            GATE.store(gate, Relaxed);
+            assert_eq!(call(), base + 12);
+            assert_eq!(load(), 0xa112feed);
+            assert_eq!(HITS.load(Relaxed), hits);
+        }
+    }
+
+    #[test]
     fn stack_switch_brackets_timing_and_vector_save_and_keeps_displaced_bytes() {
         let mut image = [0x55, 0x48, 0x89, 0xe5, 0x41, 0x57];
         let mut trampoline = [0; 1024];
@@ -890,7 +1026,7 @@ mod native_pass_diversion_tests {
         let code = patcher.hook_code(
             0, 6, 0x2000, 0x4000, 0,
             Some(HookGate::Word { address: 0x3000, mask: 1 }),
-            true, Some((0x3100, 0x3200)), None, None,
+            true, Some((0x3100, 0x3200)), None, None, super::Replay::Bytes,
         ).unwrap();
         let instructions: Vec<_> = Decoder::with_ip(64, &code, 0x2000, DecoderOptions::NONE).iter().collect();
         let writes_rsp = |i: &Instruction| i.mnemonic() == Mnemonic::Mov && i.op0_register() == Register::RSP;

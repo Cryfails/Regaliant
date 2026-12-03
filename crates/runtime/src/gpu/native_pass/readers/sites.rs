@@ -1,7 +1,7 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use crate::patch::{GatedHandler, GatedHook, Patcher};
+use crate::patch::{GatedHandler, GatedHook, HookReplay, Patcher};
 use crate::titlefix::fnv1a;
 
 use super::super::{cost::reader, statefn};
@@ -262,6 +262,16 @@ pub(crate) fn plan_sites(image: &[u8], reserved: &[(u64, usize)]) -> Plan {
     plan
 }
 
+fn replay(rva: u64) -> HookReplay {
+    match rva {
+        0xad8e6f => HookReplay::TailCall { prefix: 0 },
+        0x913136 | 0x91509e | 0xada5fa | 0xadaaa4 => HookReplay::TailCall { prefix: 3 },
+        0x1d18f4f => HookReplay::StackAdjustAndLoad,
+        0xa0e45a | 0xa2b6cd => HookReplay::WholeSpan,
+        _ => HookReplay::Plain,
+    }
+}
+
 fn hook(physical: &Physical, index: usize, timed: bool) -> GatedHook {
     GatedHook {
         rva: physical.code.rva,
@@ -308,7 +318,7 @@ fn add_group(
         subscriptions.push((index, site.handler));
     }
     let hooks: Vec<_> = additions.iter().enumerate().map(|(i, site)| hook(site, start + i, group.name != super::proof::GROUP)).collect();
-    p.hook_group(ranges, &hooks).map_err(|(rva, reason)| fail(rva, reason))?;
+    p.hook_group_with_replay(ranges, &hooks, replay).map_err(|(rva, reason)| fail(rva, reason))?;
     registry.physical.extend(additions);
     for (index, handler) in subscriptions {
         registry.physical[index].subscribers.push((group.name, handler));
@@ -406,10 +416,14 @@ pub(in crate::gpu::native_pass) fn stop() {
 extern "sysv64" fn dispatch(regs: *const u64, index: u32, gate: u32, vectors: *const [u8; 16]) -> *const u64 {
     let Some(site) = registry().and_then(|r| r.physical.get(index as usize)) else { return std::ptr::null() };
     let tag = u64::from(gate >> FLAGS);
+    let mut abi = site.abi;
+    if matches!(replay(site.code.rva), HookReplay::TailCall { .. }) {
+        abi.prologue_stack_bytes += 8;
+    }
     if gate & PROOF != 0 && super::proof::active() == tag {
         // The proof subscriber may run with all regular readers disabled.
         let regs = unsafe { &*regs.cast::<[u64; 16]>() };
-        let args = HookArgs { regs, vectors, abi: site.abi, epoch: tag, site: site.code.rva };
+        let args = HookArgs { regs, vectors, abi, epoch: tag, site: site.code.rva };
         for (_, handler) in &site.subscribers {
             if let Handler::Proof(index) = *handler { super::proof::capture(index, &args); }
         }
@@ -433,7 +447,7 @@ extern "sysv64" fn dispatch(regs: *const u64, index: u32, gate: u32, vectors: *c
         });
         // The trampoline keeps the bank and vector copies live until return.
         let regs = unsafe { &*regs.cast::<[u64; 16]>() };
-        let args = HookArgs { regs, vectors, abi: site.abi, epoch: tag, site: site.code.rva };
+        let args = HookArgs { regs, vectors, abi, epoch: tag, site: site.code.rva };
         for (_, handler) in &site.subscribers {
             let result = match *handler {
                 Handler::Order(call) => {
@@ -860,10 +874,25 @@ mod tests {
         }
         let image_size = spans.iter().map(|(&at, &len)| at as usize + len).max().unwrap();
         let mut image = vec![0; image_size];
+        let special: BTreeMap<u64, &[u8]> = [
+            (0xad8e6f, &[0xe8, 0x7c, 0x23, 0x23, 0x01][..]),
+            (0x913136, &[0x4c, 0x89, 0xf7, 0xe8, 0x32, 0xd7, 0x3f, 0x01][..]),
+            (0x91509e, &[0x48, 0x89, 0xdf, 0xe8, 0x2a, 0xe4, 0x3f, 0x01][..]),
+            (0xada5fa, &[0x4c, 0x89, 0xef, 0xe8, 0x6e, 0x62, 0x23, 0x01][..]),
+            (0xadaaa4, &[0x4c, 0x89, 0xe7, 0xe8, 0x24, 0x8a, 0x23, 0x01][..]),
+            (0x1d18f4f, &[0x48, 0x83, 0xc4, 0x10, 0x48, 0x8b, 0x05, 0x66, 0x93, 0x9b, 0x00][..]),
+            (0xa0e45a, &[0x68, 0x90, 0x01, 0x00, 0x00, 0x41, 0x56, 0x6a, 0x01][..]),
+            (0xa2b6cd, &[0x68, 0x90, 0x01, 0x00, 0x00, 0x41, 0x57, 0x6a, 0x01][..]),
+        ].into_iter().collect();
         let ranges: Vec<_> = spans.iter().map(|(&at, &len)| {
             let start = at as usize;
-            image[start..start + len - 1].fill(0x66);
-            image[start + len - 1] = 0x90;
+            if let Some(bytes) = special.get(&at) {
+                assert_eq!(fnv1a(bytes), expected[&at].0.hash);
+                image[start..start + len].copy_from_slice(bytes);
+            } else {
+                image[start..start + len - 1].fill(0x66);
+                image[start + len - 1] = 0x90;
+            }
             (at, at + len as u64)
         }).collect();
         let mut tramp = vec![0; 512 * 1024];
@@ -885,7 +914,17 @@ mod tests {
         assert!(!expected.contains_key(&0xad8bc0));
         assert_eq!(site(0xad8e68).code.len, 7);
         assert_eq!(site(0xad8e6f).code.len, 5);
-        assert!(spans.keys().all(|&rva| patcher.image[rva as usize] == 0xe9));
+        for &rva in spans.keys() {
+            let offset = rva as usize;
+            match replay(rva) {
+                HookReplay::TailCall { prefix } => {
+                    assert_eq!(&patcher.image[offset..offset + prefix], &special[&rva][..prefix]);
+                    assert_eq!(patcher.image[offset + prefix], 0xe8);
+                    assert_ne!(&patcher.image[offset + prefix + 1..offset + prefix + 5], &special[&rva][prefix + 1..]);
+                }
+                _ => assert_eq!(patcher.image[offset], 0xe9),
+            }
+        }
     }
 
     #[test]

@@ -318,7 +318,7 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool) {
     for caller in &pool.callers { caller.reset(); }
     for field in &pool.fields { field.reset(); }
     let totals = &pool.totals;
-    for counter in [&totals.opened, &totals.sealed, &totals.members, &totals.readable,
+    for counter in [&totals.opened, &totals.sealed, &totals.empty, &totals.members, &totals.readable,
         &totals.unmatched, &totals.freed, &totals.matched, &totals.hash_equal, &totals.hash_different,
         &totals.handed_over, &totals.settled_equal, &totals.settled_different, &totals.pass_missing]
     {
@@ -1092,24 +1092,33 @@ pub(super) fn walk_exit(frame: u64) {
         let walk = unsafe { (*pool.slots[id].walk.get()).assume_init_mut() };
         if walk.frame != frame { return; }
         state.open = None;
-        if walk.epoch != active || walk.count == 0 || walk.count > MEMBERS {
+        if walk.epoch != active {
             pool.release(id);
             return;
         }
-        let memory = Memory::current();
-        let end = Bounds::read(&memory, walk.cb).ok()
-            .filter(|end| end.same_backing(walk.bounds))
-            .and_then(|end| span_hash(&memory, walk.bounds.cursor, end.cursor).ok().map(|hash| (end.cursor, hash)));
-        if let Some((end, hash)) = end {
-            walk.span_end = end;
-            walk.hash = hash;
-            pool.totals.sealed.fetch_add(1, Relaxed);
-            pool.close(id);
-        } else {
-            pool.totals.unmatched.fetch_add(1, Relaxed);
-            pool.release(id);
-        }
+        finish_walk(pool, id, walk, &Memory::current());
     });
+}
+
+fn finish_walk(pool: &Pool, id: usize, walk: &mut Walk, memory: &Memory) {
+    if walk.count == 0 {
+        pool.totals.empty.fetch_add(1, Relaxed);
+        if let Some(caller) = pool.caller(walk.caller_rva) { caller.walks_empty.fetch_add(1, Relaxed); }
+        pool.release(id);
+        return;
+    }
+    let end = (walk.count <= MEMBERS).then(|| Bounds::read(memory, walk.cb).ok()).flatten()
+        .filter(|end| end.same_backing(walk.bounds))
+        .and_then(|end| span_hash(memory, walk.bounds.cursor, end.cursor).ok().map(|hash| (end.cursor, hash)));
+    if let Some((end, hash)) = end {
+        walk.span_end = end;
+        walk.hash = hash;
+        pool.totals.sealed.fetch_add(1, Relaxed);
+        pool.close(id);
+    } else {
+        pool.totals.unmatched.fetch_add(1, Relaxed);
+        pool.release(id);
+    }
 }
 
 pub(super) fn retire_producer(who: u64) {
@@ -1129,6 +1138,7 @@ pub(super) fn retire_producer(who: u64) {
 struct Totals {
     opened: AtomicU64,
     sealed: AtomicU64,
+    empty: AtomicU64,
     members: AtomicU64,
     readable: AtomicU64,
     unmatched: AtomicU64,
@@ -1140,6 +1150,12 @@ struct Totals {
     settled_equal: AtomicU64,
     settled_different: AtomicU64,
     pass_missing: AtomicU64,
+}
+
+fn unmatched_walks(opened: u64, sealed: u64, empty: u64) -> u64 {
+    // The walk ledger classifies at the report cut. PACKET_MATCH tracks
+    // refusals after sealing independently.
+    opened.saturating_sub(sealed + empty)
 }
 
 fn overlap(start: u64, end: u64, left: u64, right: u64) -> bool {
@@ -1725,6 +1741,7 @@ const CALLERS: usize = 512;
 struct Caller {
     rva: AtomicU64,
     walks: AtomicU64,
+    walks_empty: AtomicU64,
     members: AtomicU64,
     readable: AtomicU64,
     reasons: [AtomicU64; Gap::ALL.len()],
@@ -1732,12 +1749,13 @@ struct Caller {
 
 impl Caller {
     const fn new() -> Self {
-        Self { rva: AtomicU64::new(0), walks: AtomicU64::new(0), members: AtomicU64::new(0),
+        Self { rva: AtomicU64::new(0), walks: AtomicU64::new(0), walks_empty: AtomicU64::new(0), members: AtomicU64::new(0),
             readable: AtomicU64::new(0), reasons: [const { AtomicU64::new(0) }; Gap::ALL.len()] }
     }
 
     fn reset(&self) {
         self.walks.store(0, Relaxed);
+        self.walks_empty.store(0, Relaxed);
         self.members.store(0, Relaxed);
         self.readable.store(0, Relaxed);
         for reason in &self.reasons { reason.store(0, Relaxed); }
@@ -1818,6 +1836,8 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, compariso
     let load = |a: &AtomicU64| a.load(Relaxed);
     let walks_opened = load(&totals.opened);
     let walks_sealed = load(&totals.sealed);
+    let walks_empty = load(&totals.empty);
+    let walks_unmatched = unmatched_walks(walks_opened, walks_sealed, walks_empty);
     let members = load(&totals.members);
     let members_sampled = members;
     let members_readable = load(&totals.readable);
@@ -1834,18 +1854,19 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, compariso
     let caller_rva_top = pool.callers.iter().filter(|caller| caller.rva.load(Relaxed) != 0)
         .max_by_key(|caller| load(&caller.members)).map_or(0, |caller| load(&caller.rva) - 1);
     let view = view.map_or_else(|| "unavailable".into(), |view| view.to_string());
-    let _ = writeln!(out, "NPASS PACKET label={label} view={view} walks_opened={walks_opened} walks_sealed={walks_sealed} members={members} members_sampled={members_sampled} members_readable={members_readable} readable_share={share_total:.6} unmatched={unmatched} freed_unconsumed={freed_unconsumed} settled_equal={settled_equal} settled_different={settled_different} pass_slot_missing={pass_slot_missing} caller_rva_top={caller_rva_top:#x}");
+    let _ = writeln!(out, "NPASS PACKET label={label} view={view} walks_opened={walks_opened} walks_sealed={walks_sealed} walks_empty={walks_empty} members={members} members_sampled={members_sampled} members_readable={members_readable} readable_share={share_total:.6} unmatched={walks_unmatched} freed_unconsumed={freed_unconsumed} settled_equal={settled_equal} settled_different={settled_different} pass_slot_missing={pass_slot_missing} caller_rva_top={caller_rva_top:#x}");
     for caller in &pool.callers {
         let rva = load(&caller.rva);
         if rva == 0 { continue; }
         let caller_rva = rva - 1;
         let walks = load(&caller.walks);
+        let walks_empty = load(&caller.walks_empty);
         let members = load(&caller.members);
         let readable = load(&caller.readable);
         let readable_share = share(readable, members);
         let top_reason = Gap::ALL.into_iter().map(|reason| (load(&caller.reasons[reason.index()]), reason))
             .filter(|(n, _)| *n != 0).max_by_key(|(n, _)| *n).map_or("none", |(_, reason)| reason.name());
-        let _ = writeln!(out, "NPASS PACKET_CALLER label={label} caller_rva={caller_rva:#x} walks={walks} members={members} readable={readable} readable_share={readable_share:.6} top_reason={top_reason}");
+        let _ = writeln!(out, "NPASS PACKET_CALLER label={label} caller_rva={caller_rva:#x} walks={walks} walks_empty={walks_empty} members={members} readable={readable} readable_share={readable_share:.6} top_reason={top_reason}");
     }
     render_fields(out, label, &pool.fields, comparison, clean);
     render_loss(pool, label, out);
@@ -2031,6 +2052,55 @@ pub(super) fn install() -> usize { POOL.get_or_init(Pool::new).bytes() }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_walk_is_a_distinct_ledger_outcome() {
+        let pool = Pool::new();
+        pool.producer(1, true, |index, state| {
+            let id = pool.reserve(index, state, Walk { caller_rva: SPOT, ..Default::default() }).unwrap();
+            state.open = None;
+            let walk = unsafe { (*pool.slots[id].walk.get()).assume_init_mut() };
+            finish_walk(&pool, id, walk, &Memory::fixture(&|_, _| None));
+            assert_eq!(pool.slots[id].state.load(Relaxed), FREE);
+        }).unwrap();
+        let empty = pool.totals.empty.load(Relaxed);
+        assert_eq!(empty, 1);
+        assert_eq!(pool.caller(SPOT).unwrap().walks_empty.load(Relaxed), 1);
+        let opened = 3;
+        let sealed = 1;
+        let unmatched = unmatched_walks(opened, sealed, empty);
+        assert_eq!(unmatched, 1);
+        assert_eq!(opened, sealed + empty + unmatched);
+    }
+
+    #[test]
+    fn packet_source_keeps_existing_static_and_legacy_state_boundaries() {
+        for (source, allowed) in [
+            (include_str!("packet.rs"), &["ACTIVE", "CURRENT", "LOWER", "POOL"][..]),
+            (include_str!("readers/shader.rs"), &["REGISTRY", "PENDING", "SLOT_UPDATES", "SELECTION"][..]),
+        ] {
+            let (production, _) = source.split_once("#[cfg(test)]\nmod tests")
+                .or_else(|| source.split_once("#[cfg(test)]\r\nmod tests")).unwrap();
+            let mut statics = Vec::new();
+            for line in production.lines().map(|line| line.split("//").next().unwrap().trim()) {
+                let mut tokens = line.split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '\'')))
+                    .filter(|token| !token.is_empty());
+                while let Some(token) = tokens.next() {
+                    if token == "static" {
+                        let name = tokens.next().unwrap();
+                        statics.push(if name == "mut" { tokens.next().unwrap() } else { name });
+                    }
+                    assert!(!matches!(token, "Book" | "receipts" | "versions"), "{line}");
+                }
+                let compact: String = line.chars().filter(|ch| !ch.is_whitespace()).collect();
+                if compact.contains("state::") {
+                    assert!(allowed.contains(&"REGISTRY") && matches!(compact.as_str(),
+                        "usesuper::state::{Loss,UNKNOWN_SINCE_ENABLE};" | "super::state::version_fields!("), "{line}");
+                }
+            }
+            assert_eq!(statics, allowed);
+        }
+    }
 
     #[test]
     fn first_loss_reports_the_failed_address() {

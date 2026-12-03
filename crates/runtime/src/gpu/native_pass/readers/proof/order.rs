@@ -139,15 +139,21 @@ thread_local! {
     static WALKS: Cell<[Option<Walk>; 8]> = const { Cell::new([None; 8]) };
 }
 
+fn producer() -> Option<u64> {
+    let (fiber, generation) = crate::hle::libs::fiber::native_pass_lifetime();
+    if fiber { (generation != 0).then_some((generation << 1) | 1) }
+    else { Some(super::CURSOR.get().thread << 1) }
+}
+
 pub(super) fn scope(epoch: u64) -> Option<Walk> {
-    let producer = crate::gpu::native_pass::span::producer()?;
+    let producer = producer()?;
     WALKS.get().into_iter().flatten().filter(|walk| walk.epoch == epoch && walk.producer == producer)
         .min_by_key(|walk| walk.stack).filter(|walk| walk.cb != 0)
 }
 
 pub(in crate::gpu::native_pass) fn walk_entry(epoch: u64, stack: u64, section: u64, draw: u64, ctx: u64) {
     measure(const { site_index(WALK_AT) }, epoch, |read| {
-        let producer = crate::gpu::native_pass::span::producer().ok_or(())?;
+        let producer = producer().ok_or(())?;
         let mut walks = WALKS.get();
         // Remove expired or unwound records from this producer before push.
         for prior in &mut walks {
@@ -174,7 +180,7 @@ pub(in crate::gpu::native_pass) fn walk_entry(epoch: u64, stack: u64, section: u
 fn walk_exit(args: &HookArgs<'_>, _: &Read) -> TapResult {
         let epoch = args.epoch;
         let stack = args.gpr(5).checked_add(8).ok_or(())?;
-        let producer = crate::gpu::native_pass::span::producer().ok_or(())?;
+        let producer = producer().ok_or(())?;
         let mut walks = WALKS.get();
         let slot = walks.iter_mut().find(|slot| slot.is_some_and(|w| w.epoch == epoch && w.producer == producer && w.stack == stack)).ok_or(())?;
         let walk = slot.take().unwrap();

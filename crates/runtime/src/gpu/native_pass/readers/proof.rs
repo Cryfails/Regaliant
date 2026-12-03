@@ -9,6 +9,7 @@ use crate::gpu::flightrec::{MeasurementSlot, frequency_hz, now};
 
 use super::sites::{Abi, Fingerprint, Handler, HookArgs, Site, Sites};
 
+mod arena;
 mod order;
 mod reload;
 mod shader;
@@ -157,6 +158,9 @@ fn publish(shard: &Shard, epoch: u64, row: Row) -> bool {
 
 type TapResult = Result<Option<(u64, [u64; 8])>, ()>;
 type Tap = fn(&HookArgs<'_>, &Read) -> TapResult;
+const STAMP_ONLY: u64 = u64::MAX;
+
+fn stamp_only() -> TapResult { Ok(Some((STAMP_ONLY, [0; 8]))) }
 
 #[derive(Clone, Copy)]
 struct Probe {
@@ -192,6 +196,8 @@ const PROBES: &[Probe] = &[
     order::FORK, order::RENDER_BEGIN, order::RENDER_END, order::COPY_DCB, order::COPY_ACB,
     order::COPY_BODY, order::SIGNAL_ACB, order::SIGNAL_DCB, order::WAIT_ONE, order::WAIT_TWO,
     order::WALK_ENTRY, order::WALK_EXIT, order::WALK_DRAW,
+    arena::FLIP, arena::RESET_ENTRY, arena::RESET_DONE, arena::ALLOC_ENTRY, arena::ALLOC_DONE,
+    arena::EOP, arena::WAIT_START, arena::WAIT_DONE,
 ];
 
 pub(super) fn site_groups() -> impl Iterator<Item = Sites> {
@@ -280,6 +286,7 @@ fn measure(index: usize, epoch: u64, tap: impl FnOnce(&Read) -> Result<Option<(u
     let end = now();
     let mut drop_count = 0;
     let outcome = match result {
+        Ok(Some((STAMP_ONLY, _))) => 2,
         Ok(Some((kind, words))) => {
             if !publish(shard, epoch, Row { site: PROBES[index].code.rva, start, end, thread: cursor.thread, kind, words }) {
                 drop_count = 1;
@@ -427,4 +434,5 @@ fn summarize(report: &mut Report<'_>, rows: &[Row]) {
     reload::summarize(report, rows);
     shader::summarize(report, rows);
     order::summarize(report, rows, None);
+    arena::summarize(report, rows, None);
 }

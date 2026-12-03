@@ -249,10 +249,10 @@ impl Exec {
     }
 
     pub(super) fn w_old_copy(p: &Prepared, i: usize, kind: BindingKind, resource: &Resolved) {
-        if crate::gpu::native_pass::packet::w_epoch() != 0 && w::active()
-            && let Some(key) = w_key(p, i, kind, resource)
-        {
-            w::old_snapshot(key);
+        if crate::gpu::native_pass::packet::w_epoch() != 0 && w::stage_armed() {
+            w::end_old_stage();
+            if let Some(key) = w_key(p, i, kind, resource) { w::old_snapshot(key); }
+            w::begin_old_stage();
         }
     }
 

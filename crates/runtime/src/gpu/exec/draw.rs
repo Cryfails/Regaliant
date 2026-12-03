@@ -2513,7 +2513,9 @@ impl Exec {
         let laps = (!self.compute_cp && super::super::tune::cp_classes()).then(std::time::Instant::now);
         obs::timing::unattributed();
         let witness = rres_packet::w_epoch() != 0 && w::active();
+        let old = witness.then(w::tick);
         let ih = self.home_bind(index.0, bytes, false, HomeUse::Index);
+        if let Some(old) = old { w::old_time(old); }
         obs::timing::mark_if_enabled(super::super::core2::rcsc::C_IND);
         super::super::cp::idraw_part(3, laps);
         let Some(ih) = ih else { return false };
@@ -3518,7 +3520,9 @@ impl Exec {
         let index_home = match a.index {
             Some((addr, size)) if a.card.is_none() => {
                 let bytes = index_bytes(size);
+                let old = witness.then(w::tick);
                 let h = self.home_bind(addr, bytes, false, super::HomeUse::Index);
+                if let Some(old) = old { w::old_time(old); }
                 if h.is_none() {
                     self.sync_for(&[(addr, bytes)], SYNC_DRAW_INDICES);
                 }
@@ -3683,7 +3687,9 @@ impl Exec {
                         self.w_sync_batch();
                         w::depth_try(|| w_depth_try(s));
                     }
+                    let old = witness.then(w::tick);
                     let grow = images::depth_to_grow(s.base, s.width, s.height, s.format, s.layers);
+                    if let Some(old) = old { w::old_time(old); }
                     if let Some(old) = grow {
                         self.end_rendering();
                         self.flush_for("depth growth");
@@ -3694,7 +3700,9 @@ impl Exec {
                     }
                 }
                 let depth = if z_test || s_test || clear_z || clear_s {
+                    let old = witness.then(w::tick);
                     let target = images::target(dsurf.as_ref().unwrap());
+                    if let Some(old) = old { w::old_time(old); }
                     Some(target.map_err(|e| self.images_err(e))?)
                 } else { None };
                 if draw_traces() {
@@ -4053,8 +4061,15 @@ impl Exec {
                 self.bind_reuse = Some(k);
                 reused += 1;
             }
-            if witness { self.w_stage_try(p); }
-            let mut b = self.bind_stage(p, false)?;
+            if witness {
+                let started = w::tick();
+                self.w_stage_try(p);
+                w::resolver_time(started);
+                w::begin_old_stage();
+            }
+            let bound = self.bind_stage(p, false);
+            if witness { w::end_old_stage(); }
+            let mut b = bound?;
             notes[k] = self.bind_note.take();
             if draw_traces() {
                 trace_ps_binding(p, &b, notes[k], a);
@@ -4093,7 +4108,11 @@ impl Exec {
             if self.stopped {
                 return Err(super::STOPPED.into());
             }
-            if witness { self.w_stage_compare(p, &b); }
+            if witness {
+                let started = w::tick();
+                self.w_stage_compare(p, &b);
+                w::resolver_time(started);
+            }
             if gens_hold && expect.is_some() && !self.delta.bind_same(k, &b) {
                 delta_mismatch(5, vs_addr, ps_addr);
             }

@@ -160,6 +160,7 @@ pub(in crate::gpu::native_pass) enum Value {
     Interpolation(super::shader::Interpolation),
     HeaderPair { stage: ShaderStage, origin: ProgramOrigin, input: HeaderInput },
     Exports(ExportMasks),
+    Stream(super::streams::StreamValue),
 }
 
 #[derive(Clone, Copy)]

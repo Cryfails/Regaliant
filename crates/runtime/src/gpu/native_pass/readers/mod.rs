@@ -34,7 +34,9 @@ fn lifetime_sites() -> Sites {
     }
 }
 
+mod streams;
 mod types;
+pub(super) use streams::{render as render_streams, set_switch as set_stream_switch};
 pub(super) use indirect::{Comparison as A10Comparison, Failure as A10Failure, DrawRange, render as render_a10};
 pub(super) use shader::{HEADER_PAIR_GROUPS, HEADER_PAIR_REGISTERS};
 pub(super) use types::{Field, LowerLeaf, ProgramOrigin, ShaderStage, Source, Value, WalkTitle};
@@ -107,6 +109,8 @@ fn site_groups() -> impl Iterator<Item = Sites> {
 fn optional_callers(rva: u64) -> &'static [Fingerprint] {
     match rva {
         0xa23f00 => indirect::diagnostic::CALLERS,
+        streams::RETIRE_SITE => streams::RETIRE_CALLERS,
+        streams::BIND_SITE => streams::BIND_CALLERS,
         _ => &[],
     }
 }

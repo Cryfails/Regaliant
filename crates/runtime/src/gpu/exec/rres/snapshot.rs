@@ -3,6 +3,7 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::gpu) enum Decision {
     Mirror,
+    /// The old rule attempts an early copy, so the resolver must refuse.
     Snapshot,
     Unknown(&'static str),
 }
@@ -25,14 +26,11 @@ pub(in crate::gpu) struct Inputs {
     pub spike_snap: u64,
     pub const_snap: u64,
     pub placed_in_mirror: bool,
-    /// A completed old bind observed selecting Snapshot or PreCopy.
-    pub copied: bool,
+    /// The old bind's tiny-buffer eligibility before it attempts any copy.
+    pub tiny_ok: bool,
 }
 
 pub(in crate::gpu) fn snapshot_test(input: Inputs) -> Decision {
-    if input.copied {
-        return Decision::Snapshot;
-    }
     let Some(resource) = input.resource else {
         return Decision::Unknown("no_plan_bit");
     };
@@ -43,6 +41,9 @@ pub(in crate::gpu) fn snapshot_test(input: Inputs) -> Decision {
         return Decision::Unknown("pointer");
     }
     if resource.copy_kernel {
+        if input.tiny_ok && input.copy_snap {
+            return Decision::Snapshot;
+        }
         return Decision::Unknown("copy_kernel");
     }
     if resource.listed {
@@ -80,7 +81,7 @@ mod tests {
     const BUFFER: Resource = Resource { written: false, pointer: false, copy_kernel: false, listed: false };
     const DEFAULTS: Inputs = Inputs {
         resource: Some(BUFFER), copy_snap: true, data_snapshots: true, spike_snap: 0,
-        const_snap: 0, placed_in_mirror: true, copied: false,
+        const_snap: 0, placed_in_mirror: true, tiny_ok: false,
     };
 
     #[test]
@@ -103,23 +104,27 @@ mod tests {
 
     #[test]
     fn rres_snapshot_test_agrees_with_settled_old_copy_branches() {
-        // early copy, tiny eligible, home, resident, data load, copies succeed
-        for (early, tiny_ok, home, resident, data_load, copies, expected) in [
-            (false, true, true, false, false, true, Decision::Mirror),
-            (false, false, true, false, false, true, Decision::Mirror),
-            (true, true, false, false, false, true, Decision::Snapshot),
-            (false, true, false, false, false, true, Decision::Snapshot),
-            (false, false, false, false, true, true, Decision::Snapshot),
-            (false, false, false, false, false, true, Decision::Snapshot),
-            (false, false, false, true, false, true, Decision::Unknown("no_placement")),
-            (false, true, false, false, false, false, Decision::Unknown("no_placement")),
+        // Each row gives the resolver's inputs, then the independent old bind outcomes.
+        // An early copy or a missing mirror answer refuses even if the old copy later fails.
+        for (kernel, tiny_ok, mirror, home, resident, data_load, copies, prediction, old_copied) in [
+            (false, true, true, true, false, false, true, Decision::Mirror, false),
+            (false, false, true, true, false, false, true, Decision::Mirror, false),
+            (true, true, true, false, false, false, true, Decision::Snapshot, true),
+            (true, true, true, true, false, false, false, Decision::Snapshot, false),
+            (false, true, false, false, false, false, true, Decision::Unknown("no_placement"), true),
+            (false, false, false, false, false, true, true, Decision::Unknown("no_placement"), true),
+            (false, false, false, false, false, false, true, Decision::Unknown("no_placement"), true),
+            (false, false, false, false, true, false, true, Decision::Unknown("no_placement"), false),
+            (false, true, false, false, false, false, false, Decision::Unknown("no_placement"), false),
+            // Inject disagreement. The observed copy must leave the mirror prediction visible.
+            (false, true, true, false, false, false, true, Decision::Mirror, true),
         ] {
-            // Allocation and guest readability are fixture outcomes. The
-            // old bind and fixture use the same fallback predicates.
-            let tiny = (early || tiny_fallback(tiny_ok, false, home)) && copies;
+            let resource = Resource { copy_kernel: kernel, ..BUFFER };
+            let answer = snapshot_test(Inputs { resource: Some(resource), placed_in_mirror: mirror, tiny_ok, ..DEFAULTS });
+            let tiny = ((tiny_ok && kernel) || tiny_fallback(tiny_ok, false, home)) && copies;
             let data = !tiny && data_fallback(true, resident, home, data_load) && copies;
             let pre = pre_copy_fallback(true, tiny || data, resident, home) && copies;
-            assert_eq!(snapshot_test(Inputs { placed_in_mirror: home, copied: tiny || data || pre, ..DEFAULTS }), expected);
+            assert_eq!((answer, tiny || data || pre), (prediction, old_copied));
         }
     }
 }

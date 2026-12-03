@@ -14,6 +14,7 @@ pub(super) const WITNESS_DIFFERS: &str = "depth_clip_witness_differs";
 pub(super) const CHANGED: &str = "depth_clip_changed_in_walk";
 pub(super) const WINDOW_OPEN: &str = "window_open_at_walk";
 pub(super) const WINDOW_UNKNOWN: &str = "depth_clip_window_unknown";
+pub(super) const NO_LOCAL_EVENT: &str = "clip_no_local_event";
 const PRODUCER_MISSING: &str = "slot_producer_missing";
 const WORD_UNREAD: &str = "depth_clip_word_unread";
 
@@ -82,8 +83,7 @@ impl ClipSlot {
         };
     }
 
-    fn check(&self, encoder: u64, epoch: u64) -> Result<(), &'static str> {
-        if self.epoch != epoch { return Err(WINDOW_UNKNOWN); }
+    fn check(&self, encoder: u64) -> Result<(), &'static str> {
         match self.window {
             Window::Open(open) if open == encoder => Err(WINDOW_OPEN),
             Window::Closed | Window::Open(_) => Ok(()),
@@ -146,6 +146,9 @@ pub(super) struct Checks {
     window_nested: AtomicU64,
     window_open_at_walk: AtomicU64,
     window_unknown: AtomicU64,
+    no_local_event_walks: AtomicU64,
+    no_local_event_witness_equal: AtomicU64,
+    no_local_event_witness_differs: AtomicU64,
     changed_in_walk: AtomicU64,
     slot_producer_missing: AtomicU64,
     lost_epoch: AtomicU64,
@@ -161,6 +164,7 @@ impl Checks {
         for count in [&self.walks, &self.image_mismatch, &self.witness_differs, &self.candidate_route_covered,
             &self.reset_emits, &self.opens, &self.closes, &self.close_unmatched, &self.window_nested,
             &self.window_open_at_walk, &self.window_unknown, &self.changed_in_walk,
+            &self.no_local_event_walks, &self.no_local_event_witness_equal, &self.no_local_event_witness_differs,
             &self.slot_producer_missing, &self.word_unread, &self.words_01, &self.words_00,
             &self.words_other, &self.bit22] {
             count.store(0, Relaxed);
@@ -200,11 +204,14 @@ impl Checks {
         self.walks.fetch_add(1, Relaxed);
         let result = if !image_ok {
             Err(IMAGE_MISMATCH)
+        } else if slot.epoch != epoch {
+            Err(NO_LOCAL_EVENT)
         } else if self.lost_epoch.load(Acquire) == epoch {
             Err(WINDOW_UNKNOWN)
         } else {
-            slot.check(encoder, epoch)
+            slot.check(encoder)
         };
+        if result == Err(NO_LOCAL_EVENT) { self.no_local_event_walks.fetch_add(1, Relaxed); }
         match result {
             Err(IMAGE_MISMATCH) => self.image_mismatch.fetch_add(1, Relaxed),
             Err(WINDOW_OPEN) => self.window_open_at_walk.fetch_add(1, Relaxed),
@@ -232,7 +239,16 @@ impl Checks {
         Err(WITNESS_DIFFERS)
     }
 
-    pub(super) fn render(&self, out: &mut String, label: &str, view: &str) {
+    pub(super) fn note_no_local_event_witness(&self, word: u32) {
+        let counter = if word & CLIP_MASK == CLOSED_WORD {
+            &self.no_local_event_witness_equal
+        } else {
+            &self.no_local_event_witness_differs
+        };
+        counter.fetch_add(1, Relaxed);
+    }
+
+    pub(super) fn render(&self, out: &mut String, label: &str, view: &str, hooks: bool) {
         let walks = self.walks.load(Relaxed);
         let witness_differs = self.witness_differs.load(Relaxed);
         let image_mismatch = self.image_mismatch.load(Relaxed);
@@ -249,7 +265,15 @@ impl Checks {
         let words_00 = load(&self.words_00);
         let words_other = load(&self.words_other);
         let bit22 = load(&self.bit22);
-        let _ = writeln!(out, "NPASS PACKET_CLIP label={label} view={view} reset_emits={reset_emits} opens={opens} closes={closes} close_unmatched={close_unmatched} window_nested={window_nested} window_open_at_walk={window_open_at_walk} changed_in_walk={changed_in_walk} witness_differs={witness_differs} image_mismatch={image_mismatch} walks={walks} candidate_route_covered={candidate_route_covered} words_01={words_01} words_00={words_00} words_other={words_other} bit22={bit22}");
+        let _ = write!(out, "NPASS PACKET_CLIP label={label} view={view} reset_emits={reset_emits} opens={opens} closes={closes} close_unmatched={close_unmatched} window_nested={window_nested} window_open_at_walk={window_open_at_walk} changed_in_walk={changed_in_walk} witness_differs={witness_differs} image_mismatch={image_mismatch} walks={walks} candidate_route_covered={candidate_route_covered} words_01={words_01} words_00={words_00} words_other={words_other} bit22={bit22}");
+        if hooks {
+            let walks = load(&self.no_local_event_walks);
+            let equal = load(&self.no_local_event_witness_equal);
+            let differs = load(&self.no_local_event_witness_differs);
+            let unobserved = walks.saturating_sub(equal + differs);
+            let _ = write!(out, " clip_no_local_event_walks={walks} clip_no_local_event_witness_equal={equal} clip_no_local_event_witness_differs={differs} clip_no_local_event_witness_unobserved={unobserved}");
+        }
+        out.push('\n');
         super::packet::render_refusal(out, label, WITNESS_DIFFERS, witness_differs);
         super::packet::render_refusal(out, label, IMAGE_MISMATCH, image_mismatch);
     }
@@ -259,6 +283,7 @@ impl Checks {
             (WINDOW_OPEN, &self.window_open_at_walk), ("window_nested", &self.window_nested),
             ("close_unmatched", &self.close_unmatched), (CHANGED, &self.changed_in_walk),
             (WINDOW_UNKNOWN, &self.window_unknown), (PRODUCER_MISSING, &self.slot_producer_missing),
+            (NO_LOCAL_EVENT, &self.no_local_event_walks),
             (WORD_UNREAD, &self.word_unread),
         ] {
             super::packet::render_refusal(out, label, reason, counter.load(Relaxed));

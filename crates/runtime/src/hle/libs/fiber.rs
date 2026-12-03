@@ -220,7 +220,7 @@ unsafe fn allocate_host_stack(fiber: u64) {
 }
 
 #[cfg(test)]
-pub(crate) fn test_hook_stacks<R>(test: impl Fn(bool) -> R) -> (R, R) {
+pub(crate) fn test_hook_stacks<R>(test: impl Fn(bool, (u64, u64)) -> R) -> (R, R) {
     use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
 
     const CONTEXT: usize = 16 * 1024;
@@ -235,6 +235,7 @@ pub(crate) fn test_hook_stacks<R>(test: impl Fn(bool) -> R) -> (R, R) {
     let fiber = object.as_mut_ptr() as u64;
     assert_eq!(CURRENT.with(Cell::get), 0);
     unsafe { allocate_host_stack(fiber) };
+    let host_bounds = unsafe { (*field(fiber, OBJ_ALT_BASE), *field(fiber, OBJ_ALT_TOP)) };
     CURRENT.with(|c| c.set(fiber));
     set_stack(low, high);
 
@@ -242,14 +243,14 @@ pub(crate) fn test_hook_stacks<R>(test: impl Fn(bool) -> R) -> (R, R) {
     let top = high - 7 * 1024;
     let results = unsafe { call_on_stack(top, low, || {
         assert_eq!(on_fiber_stack(), Some(fiber));
-        let guest = test(false);
+        let guest = test(false, host_bounds);
         assert_eq!(teb_bounds(), (top, low));
         assert_eq!(*field(fiber, OBJ_GUEST_RSP), 0);
         let nested = on_host_stack(fiber, || {
             let before = *field(fiber, OBJ_GUEST_RSP);
             let bounds = teb_bounds();
             assert!(in_fiber_stack(before));
-            let result = test(true);
+            let result = test(true, host_bounds);
             assert_eq!(teb_bounds(), bounds);
             assert_eq!(*field(fiber, OBJ_GUEST_RSP), before);
             result

@@ -439,6 +439,7 @@ mod tests {
     #[test]
     fn installed_gate_preserves_stack_vector_and_flags_with_either_subscriber() {
         use crate::hle::libs::fiber;
+        use std::cell::Cell;
         use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc,
@@ -447,25 +448,26 @@ mod tests {
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
         const INPUT: u32 = 0xa112feed;
-        const FAILURES: [&str; 6] = [
-            "counter received vectors", "handler on guest stack", "rsp outside limits",
-            "vectors outside limits", "register bank on wrong stack", "reader args differ",
+        const FAILURES: [&str; 7] = [
+            "counter received vectors", "handler on guest stack", "rsp outside host allocation",
+            "vectors outside host allocation", "register bank on wrong stack", "reader args differ",
+            "TEB bounds differ from host allocation",
         ];
         static READS: AtomicU32 = AtomicU32::new(0);
         static COUNTS: AtomicU32 = AtomicU32::new(0);
         static WRONG_VIEW: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
-        static TEST_STACK: AtomicU32 = AtomicU32::new(0);
         static GATE: AtomicU32 = AtomicU32::new(0);
         static TIMING: AtomicU64 = AtomicU64::new(7);
         static TOTAL: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
         type StackSample = (usize, usize, usize, (usize, usize), (usize, usize));
         thread_local! {
-            static STACK_SAMPLES: std::cell::Cell<[Option<StackSample>; 3]> = const { std::cell::Cell::new([None; 3]) };
+            static TEST_STACK: Cell<(usize, (usize, usize))> = const { Cell::new((0, (0, 0))) };
+            static STACK_SAMPLES: Cell<[Option<StackSample>; 3]> = const { Cell::new([None; 3]) };
         }
 
         fn assert_views() {
-            let samples = STACK_SAMPLES.with(std::cell::Cell::get);
+            let samples = STACK_SAMPLES.with(Cell::get);
             let failures: Vec<_> = ["OS", "guest entry", "nested HLE entry"].into_iter().enumerate()
                 .filter_map(|(stack, name)| {
                     let bits = WRONG_VIEW[stack].load(Ordering::Relaxed);
@@ -475,7 +477,7 @@ mod tests {
                         .collect();
                     Some((name, names, samples[stack]))
                 }).collect();
-            assert!(failures.is_empty(), "bad hook views (rsp, regs, vectors, API bounds, TEB bounds) {failures:x?}");
+            assert!(failures.is_empty(), "bad hook views (rsp, regs, vectors, host allocation, TEB bounds) {failures:x?}");
         }
 
         #[inline(never)]
@@ -485,7 +487,7 @@ mod tests {
         }
 
         extern "sysv64" fn check(regs: *const u64, _: u32, gate: u32, vectors: *const [u8; 16]) -> *const u64 {
-            let stack = TEST_STACK.load(Ordering::Relaxed) as usize;
+            let (stack, (low, high)) = TEST_STACK.with(Cell::get);
             dispatch_enabled(gate, Some(0), |_| {
                 COUNTS.fetch_add(1, Ordering::Relaxed);
                 if !vectors.is_null() {
@@ -494,9 +496,8 @@ mod tests {
             }, |epoch| {
                 let mut wrong = 0;
                 if stack != 0 {
-                    let mut low = 0;
-                    let mut high = 0;
-                    unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits(&mut low, &mut high) };
+                    // GetCurrentThreadStackLimits uses the OS stack's reserve
+                    // floor. The fixture owns a separate host allocation.
                     let (rsp, teb_low, teb_high): (usize, usize, usize);
                     unsafe {
                         std::arch::asm!("mov {rsp}, rsp", "mov {lo}, gs:[0x10]", "mov {hi}, gs:[8]",
@@ -507,6 +508,7 @@ mod tests {
                     wrong |= u32::from(!(low..high).contains(&rsp)) << 2;
                     wrong |= u32::from(!(low..high).contains(&(vectors as usize))) << 3;
                     wrong |= u32::from(fiber::in_fiber_stack(regs as u64) != (stack == 1)) << 4;
+                    wrong |= u32::from((teb_low, teb_high) != (low, high)) << 6;
                     STACK_SAMPLES.with(|samples| {
                         let mut values = samples.get();
                         values[stack] = Some((rsp, regs as usize, vectors as usize, (low, high), (teb_low, teb_high)));
@@ -580,14 +582,14 @@ mod tests {
         assert_eq!(TOTAL[0].load(Ordering::Relaxed), 1);
         assert_eq!(TOTAL[3].load(Ordering::Relaxed), 1);
 
-        let (guest, nested) = fiber::test_hook_stacks(|on_host| {
-            TEST_STACK.store(if on_host { 2 } else { 1 }, Ordering::Relaxed);
+        let (guest, nested) = fiber::test_hook_stacks(|on_host, (low, high)| {
+            TEST_STACK.with(|stack| stack.set((if on_host { 2 } else { 1 }, (low as usize, high as usize))));
             GATE.store(0, Ordering::Relaxed);
             assert_eq!(call(INPUT), expected);
             GATE.store((7 << FLAGS) | CAPTURE, Ordering::Relaxed);
             call(INPUT)
         });
-        TEST_STACK.store(0, Ordering::Relaxed);
+        TEST_STACK.with(|stack| stack.set((0, (0, 0))));
         assert_eq!((guest, nested), (expected, expected));
         assert_eq!(READS.load(Ordering::Relaxed), 3);
         assert_views();

@@ -13,12 +13,13 @@ pub(in crate::gpu::native_pass) enum Field {
     DepthClamp,
     LogicOp,
     Discard,
+    BiasClamp,
 }
 
 impl Field {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Restart, Self::SampleMask, Self::AlphaToCoverage,
-        Self::DepthClamp, Self::LogicOp, Self::Discard,
+        Self::DepthClamp, Self::LogicOp, Self::Discard, Self::BiasClamp,
     ];
 
     pub(super) const fn name(self) -> &'static str {
@@ -29,12 +30,14 @@ impl Field {
             Self::DepthClamp => "depth_clamp",
             Self::LogicOp => "logic_op",
             Self::Discard => "rasterizer_discard",
+            Self::BiasClamp => "bias_clamp",
         }
     }
 
     pub(super) fn for_state(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|field| match *field {
             Self::LogicOp => name == "blend.logic_op_enable",
+            Self::BiasClamp => false, // Census evidence only.
             _ => name.rsplit_once('.').is_some_and(|(_, name)| name == field.name()),
         })
     }
@@ -47,26 +50,31 @@ impl Field {
             Self::DepthClamp => (1, "DB_RENDER_OVERRIDE 0x003 bit 16 = 0, agc_defaults.rs:157 (public research table, the only source for the value; bit position from the public kernel header gc_10_3_0_sh_mask.h); Vulkan depthClampEnable true is a host mapping"),
             Self::LogicOp => (0, "CB_COLOR_CONTROL 0x202, agc_defaults.rs:73; corroborated: the five title writers +0x1d21dea, +0x1d2250d, +0x1d229ca, +0x1d22e2f, +0x1d232f5 all write 0xCC"),
             Self::Discard => (0, "PA_CL_CLIP_CNTL bit 22, agc_defaults.rs:94 (public research table); corroborated: the old core skips a draw with the bit set and the frame draws"),
+            Self::BiasClamp => (0, "PA_SU_POLY_OFFSET_CLAMP context 0x2df, agc_defaults.rs:136 (public research table, float +0.0)"),
         }
     }
 }
 
-const REGISTERS: [&[&str]; 6] = [
-    &["0x24b", "0x2a5"], &["0x30e", "0x30f"], &["0x2dc"], &["0x003"], &["0x202"], &["0x204"],
+const FIELDS: usize = Field::ALL.len();
+const VALUE_FIELDS: usize = Field::BiasClamp as usize;
+const REGISTERS: [&[&str]; FIELDS] = [
+    &["0x24b", "0x2a5"], &["0x30e", "0x30f"], &["0x2dc"], &["0x003"], &["0x202"], &["0x204"], &["0x2df"],
 ];
 
 struct Counts {
-    writes: [[AtomicU64; 2]; 6],
-    violating: [AtomicU64; 6],
+    writes: [[AtomicU64; 2]; VALUE_FIELDS],
+    violating: [AtomicU64; VALUE_FIELDS],
     clip_pairs: [AtomicU64; 4],
+    bias_clamp: AtomicU64,
 }
 
 impl Counts {
     const fn new() -> Self {
         Self {
-            writes: [const { [const { AtomicU64::new(0) }; 2] }; 6],
-            violating: [const { AtomicU64::new(0) }; 6],
+            writes: [const { [const { AtomicU64::new(0) }; 2] }; VALUE_FIELDS],
+            violating: [const { AtomicU64::new(0) }; VALUE_FIELDS],
             clip_pairs: [const { AtomicU64::new(0) }; 4],
+            bias_clamp: AtomicU64::new(0),
         }
     }
 
@@ -79,6 +87,11 @@ impl Counts {
             (Space::Ctx, 0x2dc) => (Field::AlphaToCoverage, 0, true),
             (Space::Ctx, 0x003) => (Field::DepthClamp, 0, value & (1 << 16) != 0),
             (Space::Ctx, 0x202) => (Field::LogicOp, 0, (value >> 16) & 0xff != 0xcc),
+            (Space::Ctx, 0x2df) => {
+                // Even an explicit write of the reset value violates the census.
+                self.bias_clamp.fetch_add(1, Relaxed);
+                return;
+            }
             (Space::Ctx, 0x204) => {
                 // Print the bits in the order named in the trace: 26 then 27.
                 let pair = ((value >> 25) & 2) | ((value >> 27) & 1);
@@ -92,18 +105,23 @@ impl Counts {
     }
 
     fn read(&self) -> Totals {
-        Totals {
-            writes: self.writes.each_ref().map(|row| row.each_ref().map(|word| word.load(Relaxed))),
-            violating: self.violating.each_ref().map(|word| word.load(Relaxed)),
-            clip_pairs: self.clip_pairs.each_ref().map(|word| word.load(Relaxed)),
-        }
+        let bias_clamp = self.bias_clamp.load(Relaxed);
+        let mut writes = [[0; 2]; FIELDS];
+        let mut violating = [0; FIELDS];
+        writes[..VALUE_FIELDS].copy_from_slice(
+            &self.writes.each_ref().map(|row| row.each_ref().map(|word| word.load(Relaxed))),
+        );
+        violating[..VALUE_FIELDS].copy_from_slice(&self.violating.each_ref().map(|word| word.load(Relaxed)));
+        writes[Field::BiasClamp as usize][0] = bias_clamp;
+        violating[Field::BiasClamp as usize] = bias_clamp;
+        Totals { writes, violating, clip_pairs: self.clip_pairs.each_ref().map(|word| word.load(Relaxed)) }
     }
 }
 
 #[derive(Clone, Copy)]
 struct Totals {
-    writes: [[u64; 2]; 6],
-    violating: [u64; 6],
+    writes: [[u64; 2]; FIELDS],
+    violating: [u64; FIELDS],
     clip_pairs: [u64; 4],
 }
 
@@ -117,7 +135,11 @@ impl Summary {
     #[cfg(test)]
     pub(super) fn fixture(violation: Option<Field>) -> Self {
         let counts = Counts::new();
-        if let Some(field) = violation { counts.violating[field as usize].store(1, Relaxed); }
+        match violation {
+            Some(Field::BiasClamp) => counts.bias_clamp.store(1, Relaxed),
+            Some(field) => counts.violating[field as usize].store(1, Relaxed),
+            None => {}
+        }
         Self { armed: true, totals: Some(counts.read()) }
     }
 
@@ -152,7 +174,7 @@ impl Summary {
         }
         let violating = number(self.totals.map(|t| t.violating.into_iter().sum()));
         let windows = u8::from(self.totals.is_some());
-        let _ = writeln!(out, "NPASS SETTER_TOTAL label={label} fields=6 violating={violating} windows={windows}");
+        let _ = writeln!(out, "NPASS SETTER_TOTAL label={label} fields={FIELDS} violating={violating} windows={windows}");
     }
 }
 
@@ -184,7 +206,9 @@ pub(super) fn cut(epoch: u64, sequence: u64, first: u64, last: u64) {
         let settled = IN_FLIGHT.load(Acquire) == 0 && start == FINISHED_PACKETS.load(Acquire);
         // No old writers can be admitted between the reset and publication.
         if settled {
-            for cell in COUNTS.writes.iter().flatten().chain(&COUNTS.violating).chain(&COUNTS.clip_pairs) {
+            for cell in COUNTS.writes.iter().flatten().chain(&COUNTS.violating).chain(&COUNTS.clip_pairs)
+                .chain(std::iter::once(&COUNTS.bias_clamp))
+            {
                 cell.store(0, Relaxed);
             }
         }
@@ -241,6 +265,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn indirect_bias_clamp_counts_zero_value_and_ignores_adjacent_scale() {
+        // The live census shares its arm and cut counters across all CPs.
+        const CHILD: &str = "NPASS_SETTER_LOAD_FIXTURE";
+        if std::env::var_os(CHILD).is_none() {
+            let module = module_path!().split_once("::").unwrap().1;
+            let test = format!("{module}::indirect_bias_clamp_counts_zero_value_and_ignores_adjacent_scale");
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &test, "--nocapture"]).env(CHILD, "1").output().unwrap();
+            assert!(result.status.success(), "{}\n{}", String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr));
+            return;
+        }
+
+        crate::mem::np12_unarmed_fixture(|address, _| {
+            let mut cp = crate::gpu::cp::Cp::new("setter-fixture", false);
+            for (epoch, register, value, hits) in [(1, 0x2df, 0, 1), (2, 0x2e0, 1.0f32.to_bits(), 0)] {
+                // The fixture owns the mapped guest page for the LOAD pair.
+                unsafe { std::ptr::copy_nonoverlapping([register, value].as_ptr(), address as *mut u32, 2); }
+                arm(epoch, true);
+                cut(epoch, 10, 10, 11);
+                cp.load_context_pairs_fixture(address);
+                assert_eq!(cp.reg(Space::Ctx, register), value);
+                cut(epoch, 11, 10, 11);
+
+                let mut out = String::new();
+                summary(false, epoch, true).render(&mut out, "L");
+                assert!(out.is_empty());
+                summary(true, epoch, true).render(&mut out, "L");
+                let row = format!("NPASS SETTER label=L field=bias_clamp regs=0x2df writes={hits} violating={hits} reg_writes=0x2df:{hits}");
+                assert!(out.lines().any(|line| line == row), "missing {row} in:\n{out}");
+                let total = format!("NPASS SETTER_TOTAL label=L fields=7 violating={hits} windows=1");
+                assert!(out.lines().any(|line| line == total), "missing {total} in:\n{out}");
+            }
+            stop();
+        });
+    }
+
+    #[test]
     fn counts_each_violating_setter_and_guards_reset_values() {
         let counts = Counts::new();
         let summary = |armed| Summary { armed, totals: Some(counts.read()) };
@@ -264,7 +326,7 @@ mod tests {
         counts.write(Space::Ctx, 0x003, 1 << 29);
         counts.write(Space::Ctx, 0x24b, 1);
         assert_eq!(counts.read().clip_pairs, [1; 4]);
-        assert_eq!(counts.read().violating, [1; 6]);
+        assert_eq!(counts.read().violating, [1, 1, 1, 1, 1, 1, 0]);
         assert_eq!(counts.read().writes[Field::LogicOp as usize], [2, 0]);
         assert_eq!(counts.read().writes[Field::Restart as usize], [1, 0]);
     }

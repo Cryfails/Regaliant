@@ -10890,6 +10890,11 @@ impl Cp {
         }
     }
 
+    #[cfg(test)]
+    pub(in crate::gpu) fn load_context_pairs_fixture(&mut self, address: u64) {
+        self.load_pairs(Space::Ctx, address, 1);
+    }
+
     fn write_data(&mut self, n: u64, p: &dyn Fn(u64) -> u32) {
         let c = p(0);
         let dst = (c >> 8) & 0xF;

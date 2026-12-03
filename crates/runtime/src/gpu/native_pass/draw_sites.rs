@@ -111,14 +111,17 @@ pub(crate) fn guard_spans() -> impl Iterator<Item = (u64, usize)> {
     GUARDS.iter().map(|g| (g.rva, g.len))
 }
 
-pub(crate) fn install(p: &mut Patcher<'_>, ranges: &[(u64, u64)]) {
-    let _ = TITLE.set(install_hooks(p, ranges));
+pub(crate) fn install(p: &mut Patcher<'_>, ranges: &[(u64, u64)], plan: Result<(), (u64, String)>) {
+    let _ = TITLE.set(plan.and_then(|()| install_hooks(p, ranges)));
 }
 
-fn install_hooks(p: &mut Patcher<'_>, ranges: &[(u64, u64)]) -> Result<Title, (u64, String)> {
+pub(crate) fn plan(image: &[u8], reserved: &[(u64, usize)]) -> Result<(), (u64, String)> {
     for g in &GUARDS {
+        if crate::titlefix::overlaps_reserved((g.rva, g.len), reserved) {
+            return Err((g.rva, "guard overlaps a reserved hook".into()));
+        }
         let start = g.rva as usize;
-        if p.image.get(start..start + g.span).map(crate::titlefix::fnv1a) != Some(g.hash) {
+        if image.get(start..start + g.span).map(crate::titlefix::fnv1a) != Some(g.hash) {
             return Err((g.rva, "guard fingerprint mismatch".into()));
         }
     }
@@ -127,20 +130,28 @@ fn install_hooks(p: &mut Patcher<'_>, ranges: &[(u64, u64)]) -> Result<Title, (u
         let displacement = (GUARDS[guard].rva as i64 - i64::from(rva + CALL_LEN)) as i32;
         let mut expected = [0xe8; CALL_LEN as usize];
         expected[1..].copy_from_slice(&displacement.to_le_bytes());
-        if p.image.get(start..start + expected.len()) != Some(expected.as_slice()) {
+        if image.get(start..start + expected.len()) != Some(expected.as_slice()) {
             return Err((u64::from(rva), "draw call fingerprint mismatch".into()));
         }
         let start = frame as usize;
-        if frame != 0 && p.image.get(start..start + 4) != Some(&[0x55, 0x48, 0x89, 0xe5]) {
+        if frame != 0 && image.get(start..start + 4) != Some(&[0x55, 0x48, 0x89, 0xe5]) {
             return Err((u64::from(frame), "draw caller frame fingerprint mismatch".into()));
         }
     }
-    let hooks: [GatedHook; GUARDS.len()] = std::array::from_fn(|index| {
-        let g = &GUARDS[index];
-        guard_hook(g.rva, g.len, index as u32, &GATE, hit)
-    });
+    Ok(())
+}
+
+fn install_hooks(p: &mut Patcher<'_>, ranges: &[(u64, u64)]) -> Result<Title, (u64, String)> {
+    let hooks = hook_specs();
     p.hook_group(ranges, &hooks)?;
     Ok(Title { base: p.base })
+}
+
+pub(crate) fn hook_specs() -> [GatedHook; GUARDS.len()] {
+    std::array::from_fn(|index| {
+        let g = &GUARDS[index];
+        guard_hook(g.rva, g.len, index as u32, &GATE, hit)
+    })
 }
 
 pub(super) fn guard_hook(

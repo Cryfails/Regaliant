@@ -1073,12 +1073,16 @@ struct NativePassPlan {
     counters: bool,
     instance: bool,
     fam2: [bool; 2],
+    rows: [bool; 2],
+    draw: Result<(), (u64, String)>,
+    cb_init: bool,
+    shared_cb_init: bool,
     readers: crate::gpu::native_pass::readers::Plan,
 }
 
 // A caller fingerprint can cover a reserved fix's bytes. Read the image
 // before the title fixes divert it, then install the planned sites afterwards.
-fn prepare_native_pass(image: &[u8]) -> Result<NativePassPlan, (u64, &'static str)> {
+fn prepare_native_pass(image: &[u8], shared_cb_init: bool) -> Result<NativePassPlan, (u64, &'static str)> {
     use crate::gpu::native_pass as np;
 
     for &(rva, len, expected) in &NATIVE_PASS_SITES {
@@ -1117,11 +1121,23 @@ fn prepare_native_pass(image: &[u8]) -> Result<NativePassPlan, (u64, &'static st
         let at = rva as usize;
         image.get(at..at + len).map(fnv1a)
     });
+    let reserved = title_and_walk_spans();
+    let mut draw_reserved = reserved.clone();
+    draw_reserved.extend(np::FAM2_ROW_SITES.iter().map(|site| (site.rva, site.len)));
+    let draw = np::draw_sites::plan(image, &draw_reserved);
+    let rows = np::fam2_rows_admit(fam2, |rva, len| {
+        let at = rva as usize;
+        image.get(at..at + len).map(<[u8]>::to_vec)
+    });
     Ok(NativePassPlan {
         attachments,
         counters: native_state_functions_match(image),
         instance,
         fam2,
+        rows,
+        draw,
+        cb_init: image.get(0x1d0a4fb..0x1d0a502).map(fnv1a) == Some(0xea3ec3f71d77b206),
+        shared_cb_init,
         readers: np::readers::plan_sites(image, &reader_reserved_sites()),
     })
 }
@@ -1147,8 +1163,19 @@ fn install_native_pass(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)], pla
             if plan.attachments {
                 np::ATTACHMENT_TITLE_BASE.store(p.base, Ordering::Release);
             }
-            install_native_pass_fam2(p, ranges, plan.fam2);
-            np::draw_sites::install(p, ranges);
+            install_native_pass_fam2(p, ranges, plan.fam2, plan.rows);
+            np::draw_sites::install(p, ranges, plan.draw);
+            if !plan.shared_cb_init {
+                let spec = native_cb_init_spec();
+                if plan.cb_init {
+                    match p.hook_group(ranges, &[spec]) {
+                        Ok(()) => np::cb_init_ready(),
+                        Err((rva, reason)) => crate::warn!("NPASS READER_INSTALL label=boot group=seal_order rva={rva:#x} status=refused reason={reason:?}"),
+                    }
+                } else {
+                    crate::warn!("NPASS READER_INSTALL label=boot group=seal_order rva={:#x} status=refused reason="site fingerprint mismatch"", spec.rva);
+                }
+            }
             np::install_ready(p.base.checked_add(0xad8f16));
         }
         Err((rva, reason)) => np::reject_site(rva, &reason),
@@ -1171,17 +1198,39 @@ pub(crate) fn native_walk_hook_specs() -> [crate::patch::GatedHook; 2] {
     })
 }
 
-fn reader_reserved_sites() -> Vec<(u64, usize)> {
+pub(crate) fn native_cb_init_spec() -> crate::patch::GatedHook {
+    use crate::patch::{GatedHandler, GatedHook};
+    GatedHook {
+        rva: 0x1d0a4fb, len: 7,
+        handler: GatedHandler::Registers(crate::engine::handover_cb_init), arg: 0,
+        gate: Some((crate::gpu::native_pass::handover::init_gate_address(), u32::MAX)),
+        timing: None,
+    }
+}
+
+fn title_and_walk_spans() -> Vec<(u64, usize)> {
     use crate::gpu::native_pass as np;
-    // Existing callbacks and title fixes retain ownership of their spans.
-    // The four STATEFN sites are installed as subscribers by the reader layer.
+    // Title fixes and standalone hooks own these spans. The four STATEFN
+    // sites are installed as subscribers by the reader layer.
     NATIVE_PASS_SITES.iter().map(|&(rva, len, _)| (rva, len))
         .chain([(0xa84e1f, 5)])
         .chain(np::FAM2_SITES.iter().map(|site| (site.rva, site.len)))
-        .chain(np::draw_sites::guard_spans())
-        .chain(np::FAM2_ROW_SITES.iter().map(|site| (site.rva, site.len)))
         .chain(FIXES.iter().map(|fix| (fix.offset as u64, fix.from.0)))
         .collect()
+}
+
+pub(crate) fn overlaps_reserved((rva, len): (u64, usize), reserved: &[(u64, usize)]) -> bool {
+    reserved.iter().any(|&(other, bytes)| {
+        rva < other.saturating_add(bytes as u64) && other < rva.saturating_add(len as u64)
+    })
+}
+
+fn reader_reserved_sites() -> Vec<(u64, usize)> {
+    use crate::gpu::native_pass as np;
+    let mut spans = title_and_walk_spans();
+    spans.extend(np::draw_sites::guard_spans());
+    spans.extend(np::FAM2_ROW_SITES.iter().map(|site| (site.rva, site.len)));
+    spans
 }
 
 fn native_state_functions_match(image: &[u8]) -> bool {
@@ -1198,7 +1247,7 @@ fn native_state_functions_match(image: &[u8]) -> bool {
 // The CPU model consumers. A failed fingerprint or patch refuses only this
 // family. It never turns off the first family's hooks.
 fn install_native_pass_fam2(
-    p: &mut crate::patch::Patcher, ranges: &[(u64, u64)], admitted: [bool; 2],
+    p: &mut crate::patch::Patcher, ranges: &[(u64, u64)], admitted: [bool; 2], rows: [bool; 2],
 ) {
     use crate::gpu::native_pass as np;
     use crate::patch::{GatedHandler, GatedHook};
@@ -1218,23 +1267,16 @@ fn install_native_pass_fam2(
         crate::warn!("native_pass: second family hooks refused at eboot+{rva:#x} ({reason})");
         return;
     }
-    install_native_pass_fam2_rows(p, ranges, admitted);
+    install_native_pass_fam2_rows(p, ranges, rows);
 }
 
 // The row marker of the second family: one hook before each call of the
 // per-row issue function. It has its own fingerprints and shape check, and a
 // refusal removes only the marker. The entry and exit hooks stay.
-fn install_native_pass_fam2_rows(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)], entry_ok: [bool; 2]) {
+fn install_native_pass_fam2_rows(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)], ready: [bool; 2]) {
     use crate::gpu::native_pass as np;
     use crate::patch::GatedHook;
 
-    let ready = {
-        let image: &[u8] = &*p.image;
-        np::fam2_rows_admit(entry_ok, |rva, len| {
-            let at = rva as usize;
-            image.get(at..at + len).map(<[u8]>::to_vec)
-        })
-    };
     let hooks: Vec<GatedHook> = np::FAM2_ROW_SITES.iter().enumerate()
         .filter(|(_, site)| ready[site.consumer as usize])
         .map(|(index, _)| np::fam2_row_spec(index))
@@ -1283,7 +1325,8 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
     if observe_boot {
         crate::gpu::native_observe::upper::prepare_callers(p.base, p.image, ranges);
     }
-    let native = native_boot.then(|| prepare_native_pass(p.image_view()));
+    let shared_cb_init = observe_boot || selected(Some("DS_KCO"));
+    let native = native_boot.then(|| prepare_native_pass(p.image_view(), shared_cb_init));
     install_title_then_native(p, |p| apply_title_fixes(p, ranges, observe_boot, native_boot),
         native.map(|result| move |p: &mut crate::patch::Patcher| match result {
             Ok(plan) => install_native_pass(p, ranges, plan),
@@ -1349,7 +1392,7 @@ fn apply_title_fixes(
             }
             _ => (false, selected(f.only_with), None),
         };
-        let handover_init = f.offset == 0x1d0a4fb && native_boot;
+        let handover_init = f.offset == 0x1d0a4fb && native_boot && (observe || legacy);
         if !observe && !legacy && !handover_init {
             sites.extend(site);
             continue;
@@ -1372,15 +1415,8 @@ fn apply_title_fixes(
             let result = if observe {
                 p.hook_native_shared(rva, ranges, cb_init_dispatch as *const () as u64, 1 | (u32::from(legacy) << 1))
                     .map(|_| ())
-            } else if legacy {
-                p.hook_native_shared(rva, ranges, cb_init_dispatch as *const () as u64, 2).map(|_| ())
             } else {
-                p.hook_group(ranges, &[crate::patch::GatedHook {
-                    rva, len: f.from.0,
-                    handler: crate::patch::GatedHandler::Registers(crate::engine::handover_cb_init), arg: 0,
-                    gate: Some((crate::gpu::native_pass::handover::init_gate_address(), u32::MAX)),
-                    timing: None,
-                }]).map_err(|(_, reason)| reason)
+                p.hook_native_shared(rva, ranges, cb_init_dispatch as *const () as u64, 2).map(|_| ())
             };
             if result.is_ok() {
                 crate::gpu::native_pass::cb_init_ready();

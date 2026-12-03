@@ -1141,6 +1141,7 @@ mod tests {
             let label = parts.next().unwrap();
             let intervals = parts.next().unwrap();
             let (_, level, rcs, sample, _, _) = arm_settings(label).unwrap();
+            let expected = ArmOptions { armed_ro_reads: packet_label(label), ..expected };
             arm_window(label, intervals, parts, || [level, rcs, 0, sample], |options| {
                 // Title fingerprints are covered by installation checks.
                 assert_eq!(options, expected);

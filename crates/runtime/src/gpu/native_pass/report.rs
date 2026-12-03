@@ -196,6 +196,7 @@ fn arm_settings(label: &str) -> Option<(&'static str, u64, u64, u64, bool, &'sta
         "K" => ("K", 1, 0, 1, false, readers::DEFAULT_OFF),
         "K2" => ("K2", 1, 0, 1, false, readers::DEFAULT_OFF),
         "W" => ("W", 1, 0, 1, false, readers::DEFAULT_OFF),
+        "W0" => ("W0", 1, 0, 1, false, readers::DEFAULT_OFF),
         "TM" => ("TM", 1, 0, 1, false, readers::DEFAULT_OFF),
         "T" => ("T", 1, 0, 1, false, readers::DEFAULT_OFF),
         "L" => ("L", 1, 0, 8, true, readers::DEFAULT_OFF),
@@ -209,7 +210,7 @@ fn arm_settings(label: &str) -> Option<(&'static str, u64, u64, u64, bool, &'sta
     })
 }
 
-fn rres_label(label: &str) -> bool { label == "W" }
+fn rres_label(label: &str) -> bool { matches!(label, "W" | "W0") }
 
 fn packet_only_label(label: &str) -> bool { matches!(label, "K" | "K2") || rres_label(label) }
 
@@ -488,7 +489,7 @@ pub(super) fn readers_off(finish: impl FnOnce()) {
 }
 
 pub(crate) const USAGE: &str =
-    "usage: npass reset | npass arm <X|A|H|E1|A2|K|K2|TM|T|W|L|A3|P|A4|O1|O2|O3|S> <8|128> [seal_order=<0|1>] [cull_join=<0|1>] [lower_draw] [fam2_rows] [draw_sites=<0|1>] [reader_proof=<0|1>] [setters] [preset_hook] [armed_ro_reads] [oldcore_time=<match|timed>] [view=<n>] | npass report | npass switch stream_receipts <0|1> | npass fault_shadow <0|1>";
+    "usage: npass reset | npass arm <X|A|H|E1|A2|K|K2|TM|T|W|W0|L|A3|P|A4|O1|O2|O3|S> <8|128> [seal_order=<0|1>] [cull_join=<0|1>] [lower_draw] [fam2_rows] [draw_sites=<0|1>] [reader_proof=<0|1>] [setters] [preset_hook] [armed_ro_reads] [oldcore_time=<match|timed>] [view=<n>] | npass report | npass switch stream_receipts <0|1> | npass fault_shadow <0|1>";
 
 fn require_measurement() -> Result<(), &'static str> {
     if flightrec::measurement_owned_by(flightrec::MeasurementOwner::NativePass) {
@@ -1200,9 +1201,12 @@ mod tests {
     #[test]
     fn rres_w_has_k2_packet_settings() {
         let (_, level, rcs, sample, capture, disables) = arm_settings("K2").unwrap();
-        assert_eq!(arm_settings("W"), Some(("W", level, rcs, sample, capture, disables)));
-        assert!(packet_only_label("W"));
-        assert_eq!(ArmOptions::default().packet_options("W"), ArmOptions::default().packet_options("K2"));
+        for label in ["W", "W0"] {
+            assert_eq!(arm_settings(label), Some((label, level, rcs, sample, capture, disables)));
+            assert!(packet_only_label(label));
+            assert!(rres_label(label));
+            assert_eq!(ArmOptions::default().packet_options(label), ArmOptions::default().packet_options("K2"));
+        }
     }
 
     #[test]

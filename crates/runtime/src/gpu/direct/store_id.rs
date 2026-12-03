@@ -1,4 +1,4 @@
-//! Registration data and shader object keys shared by capture and C2.
+//! Registration data and shader store ids shared by capture and C2.
 
 use std::num::NonZeroU64;
 use std::ops::Range;

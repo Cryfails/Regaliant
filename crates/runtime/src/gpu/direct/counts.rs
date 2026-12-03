@@ -1,9 +1,16 @@
 //! Recorder-local tallies. Reports read the drained counters off the frame.
 
 use std::fmt::Write;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use super::derive::ProgramShape;
 use super::record::{DEFAULTS, DefaultRow, DefaultSource, Family, NotOwned};
+
+static STORE_LOOKUPS: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn note_store_lookup() {
+    STORE_LOOKUPS.fetch_add(1, Relaxed);
+}
 
 const REASON_SLOTS: usize = 128;
 const OWNED_SLOTS: usize = 32;
@@ -231,6 +238,7 @@ impl ThreadCounts {
         if reasons.is_empty() {
             reasons.push('-');
         }
+        let store_lookups = STORE_LOOKUPS.load(Relaxed);
         let c = self.counts;
         let copy = copy_name(arm);
         let mut host_constants = String::new();
@@ -247,7 +255,7 @@ impl ThreadCounts {
             host_constants.push('-');
         }
         format!(
-            "NPASS C2 label={label} epoch={epoch} arm={arm} copy={copy} walks_seen={} walks_owned={} walks_returned={} reasons={reasons} split_draws={} state_calls_walk={} state_calls_member={} binds={} push_desc={} sgpr_bytes={} index_binds={} uploads={} upload_bytes={} ring_bytes_walk_max={} ring_bytes_flip_max={} ring_full={} rendering_begun={} rendering_reused={} unheld={} foreign_shader={} store_miss={} host_constants={host_constants} copied_records={} draw_calls={} dropped={}",
+            "NPASS C2 label={label} epoch={epoch} arm={arm} copy={copy} walks_seen={} walks_owned={} walks_returned={} reasons={reasons} split_draws={} state_calls_walk={} state_calls_member={} binds={} push_desc={} sgpr_bytes={} index_binds={} uploads={} upload_bytes={} ring_bytes_walk_max={} ring_bytes_flip_max={} ring_full={} rendering_begun={} rendering_reused={} unheld={} foreign_shader={} store_miss={} store_lookups={store_lookups} host_constants={host_constants} copied_records={} draw_calls={} dropped={}",
             self.walks_seen,
             self.walks_owned,
             self.walks_returned,

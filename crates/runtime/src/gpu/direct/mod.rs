@@ -4,6 +4,7 @@
 pub(crate) mod capture;
 pub(crate) mod store_id;
 pub(crate) mod store;
+pub(crate) mod store_client;
 pub(in crate::gpu::native_pass) mod derive;
 pub(in crate::gpu::native_pass) mod record;
 pub(in crate::gpu) mod device;

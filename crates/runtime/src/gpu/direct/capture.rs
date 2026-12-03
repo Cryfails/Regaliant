@@ -200,6 +200,12 @@ struct RegisteredSource {
 #[derive(Clone, Copy)]
 pub(crate) struct Registration(Result<RegisteredSource, DropReason>);
 
+impl Registration {
+    pub(crate) fn stage(&self) -> Option<Result<RegisteredStage, Unformed>> {
+        self.0.as_ref().ok().map(|source| source.native.map(|native| native.stage))
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct HeaderStamp {
     content: u64,

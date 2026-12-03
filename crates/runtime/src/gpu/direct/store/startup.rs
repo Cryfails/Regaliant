@@ -12,9 +12,10 @@ use ash::vk;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::Instant;
 
+static STAMP_ENABLED: AtomicBool = AtomicBool::new(false);
 static PATHS: OnceLock<Paths> = OnceLock::new();
 
 struct Paths {
@@ -25,7 +26,9 @@ struct Paths {
 pub(crate) fn configure(
     protected: impl FnOnce() -> PathBuf, default_store: impl FnOnce() -> PathBuf,
 ) -> Result<Option<&'static Path>, String> {
-    let (Some(store), Some(input)) = (std::env::var_os("DS_NATIVE_STORE"), std::env::var_os("DS_NATIVE_INPUT")) else {
+    let store = std::env::var_os("DS_NATIVE_STORE");
+    STAMP_ENABLED.store(store.is_some(), Relaxed);
+    let (Some(store), Some(input)) = (store, std::env::var_os("DS_NATIVE_INPUT")) else {
         return Ok(None);
     };
     if store.is_empty() || input.is_empty() {
@@ -42,6 +45,10 @@ pub(crate) fn configure(
 
 pub(in crate::gpu) fn enabled() -> bool {
     PATHS.get().is_some()
+}
+
+pub(crate) fn stamp_enabled() -> bool {
+    STAMP_ENABLED.load(Relaxed)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -93,6 +100,7 @@ struct PairKey {
 }
 
 struct Ready {
+    handle: u16,
     prepared: PreparedObjects,
     headers: Headers,
     vs_id: u64,
@@ -140,6 +148,7 @@ fn index_store_id(
 #[derive(Default)]
 pub(in crate::gpu) struct NativeStore {
     programs: BTreeMap<u64, Ready>,
+    handles: Vec<u64>,
     families: BTreeMap<PairKey, u64>,
     by_layout: BTreeMap<vk::DescriptorSetLayout, u64>,
     by_store_id: BTreeMap<StoreId, Option<u64>>,
@@ -206,8 +215,11 @@ impl NativeStore {
                         let ps_key = program.ps.as_ref().zip(ps_spec.as_ref()).map(|(p, spec)| StageKey::record(p, spec));
                         let prepared = objects.keep();
                         self.by_layout.insert(prepared.set_layout, row.id);
+                        // The existing 512-program load bound fits in a u16.
+                        let handle = self.handles.len() as u16;
+                        self.handles.push(row.id);
                         self.programs.insert(row.id, Ready {
-                            prepared, headers, vs_id: row.vs, ps_id: row.ps, vs_key, ps_key, vs_spec, ps_spec,
+                            handle, prepared, headers, vs_id: row.vs, ps_id: row.ps, vs_key, ps_key, vs_spec, ps_spec,
                             bindings: program.bindings, store_ids: program.store_ids,
                         });
                     }
@@ -249,8 +261,12 @@ impl NativeStore {
         self.programs.get(&id).map(|ready| ready.prepared)
     }
 
-    pub(in crate::gpu) fn lookup_store_id(&self, id: &StoreId) -> Option<PreparedObjects> {
-        self.lookup_pair(self.by_store_id.get(id).copied().flatten()?)
+    fn lookup_store_id(&self, id: &StoreId) -> Option<&Ready> {
+        self.programs.get(&self.by_store_id.get(id).copied().flatten()?)
+    }
+
+    pub(in crate::gpu) fn lookup_handle(&self, handle: u16) -> Option<PreparedObjects> {
+        self.lookup_pair(*self.handles.get(usize::from(handle))?)
     }
 
     pub(in crate::gpu::native_pass::direct) fn cached(
@@ -284,9 +300,9 @@ impl NativeStore {
 impl Device {
     /// The C2 lookup uses the registration's native inputs. The caller can
     /// hand a walk back whole before emitting any commands.
-    pub(crate) fn prepared_objects_by_store_id(&self, id: &StoreId) -> Result<PreparedObjects, StoreRefusal> {
+    pub(crate) fn prepared_objects_by_store_id(&self, id: &StoreId) -> Result<(u16, PreparedObjects), StoreRefusal> {
         let store = self.store.as_ref().ok_or(StoreRefusal::Disabled)?;
-        store.lookup_store_id(id).ok_or_else(|| {
+        store.lookup_store_id(id).map(|ready| (ready.handle, ready.prepared)).ok_or_else(|| {
             store.misses.fetch_add(1, Relaxed);
             StoreRefusal::StoreMiss
         })

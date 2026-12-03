@@ -4375,7 +4375,7 @@ fn worker(q: &'static Queue, name: &str) {
         // kept until it settles, to run again from the wait if what was
         // recorded past it is dropped (`Cp::take_rewind_sub`).
         if cp.holds_across() {
-            kept.push(Kept { index: batch.index, observed: batch.observed.clone(), native: batch.native.clone(), packet: batch.packet.clone(), bufs: batch.bufs.clone(), at: batch.at });
+            kept.push(Kept { index: batch.index, observed: batch.observed.clone(), native: batch.native.clone(), packet: batch.packet.retain_for_replay(native_pass::packet::active), bufs: batch.bufs.clone(), at: batch.at });
         }
         // (Timelines: how long the submission waited in the queue, how many
         // more wait behind it, and its run: what a planner ahead of the
@@ -4452,8 +4452,7 @@ fn worker(q: &'static Queue, name: &str) {
             if REWINDS.fetch_add(1, Ordering::Relaxed) < 40 {
                 crate::info!("gpu[{name}]: going back into submission {s} at {addr:#x} (buffer {buf}; {} submissions kept, from {})", kept.len(), kept.first().map_or(0, |x| x.index));
             }
-            let again: Vec<Kept> = kept[k..].to_vec();
-            for (j, x) in again.iter().enumerate() {
+            for (j, x) in kept[k..].iter().enumerate() {
                 let from = if j == 0 { Some((buf, addr)) } else { None };
                 run_kept(&mut cp, x, from, q.id, name);
                 if cp.rewind_sub_pending() {
@@ -4463,7 +4462,7 @@ fn worker(q: &'static Queue, name: &str) {
         }
         if cp.holds_across() {
             if !kept.iter().any(|x| x.index == batch.index) {
-                kept.push(Kept { index: batch.index, observed: batch.observed.clone(), native: batch.native.clone(), packet: batch.packet.clone(), bufs: batch.bufs.clone(), at: batch.at });
+                kept.push(Kept { index: batch.index, observed: batch.observed.clone(), native: batch.native.clone(), packet: batch.packet.retain_for_replay(native_pass::packet::active), bufs: batch.bufs.clone(), at: batch.at });
             }
         } else {
             kept.clear();
@@ -4483,7 +4482,6 @@ fn worker(q: &'static Queue, name: &str) {
 
 /// A submission kept while the graphics command processor records past a
 /// label wait or a run (its number, command buffers and arrival).
-#[derive(Clone)]
 struct Kept {
     index: u64,
     observed: Option<obs::lower::SubmissionLease>,
@@ -4535,7 +4533,7 @@ fn run_buffer(cp: &mut cp::Cp, queue: u32, observed: Option<&obs::lower::Submiss
     native: Option<&Arc<native_pass::span::Submitted>>, packet: &native_pass::packet::Batch,
     ordinal: usize, base: u64, size: u32, start: u64, replay: bool,
 ) {
-    let _packet = if native_pass::packet::active() { packet.buffer(ordinal) } else { None };
+    let _packet = if native_pass::packet::active() { packet.buffer(ordinal, replay) } else { None };
     let _native = native.and_then(|index| native_pass::span::OriginGuard::buffer(index, ordinal, start, replay));
     let _origin = if obs::enabled(obs::group::LOWER) {
         let origin = observed.and_then(|o| o.incoming(ordinal, base, size));

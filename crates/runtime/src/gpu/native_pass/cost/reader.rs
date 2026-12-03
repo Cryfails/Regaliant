@@ -423,6 +423,11 @@ impl Drop for PacketTimer {
     }
 }
 
+fn packet_b7(b7_us_per_flip: Option<f64>, completed_handovers: u64) -> &'static str {
+    let Some(us) = b7_us_per_flip.filter(|_| completed_handovers != 0) else { return "unavailable"; };
+    if us < 1000.0 { "pass" } else { "fail" }
+}
+
 fn render_packet_cost(
     out: &mut String, label: &str, window: &Window, flips: usize,
     delta: impl Fn(usize) -> Option<u64>, phase_ticks: &[Option<u64>; Phase::ALL.len()],
@@ -441,8 +446,10 @@ fn render_packet_cost(
     let compare_ticks = phase_ticks[Phase::PacketCompare as usize];
     let b7_ticks = walk_ticks + handover_ticks;
     let per_flip_us = |ticks: u64| ticks as f64 * 1_000_000.0 / hz as f64 / flips as f64;
-    let b7 = if !available || hits(Phase::PacketMember) == 0 || !window.packet_full_rate { "unavailable" }
-        else if per_flip_us(b7_ticks) < 1000.0 { "pass" } else { "fail" };
+    let b7_window = available && hits(Phase::PacketMember) != 0 && window.packet_full_rate;
+    // The compare timer only completes after a member has been handed over.
+    // Its hit count is evidence of work, while its time stays outside B7.
+    let b7 = packet_b7(b7_window.then(|| per_flip_us(b7_ticks)), hits(Phase::PacketCompare));
     let display = |ticks| if available { format!("{:.3}", per_flip_us(ticks)) } else { "unavailable".into() };
     let walk_read_us = display(walk_ticks);
     let handover_us = display(handover_ticks);
@@ -753,6 +760,14 @@ fn unavailable(out: &mut String, label: &str, name: &str, status: &str, reason: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packet_b7_requires_a_completed_handover() {
+        assert_eq!(packet_b7(Some(20.0), 0), "unavailable");
+        assert_eq!(packet_b7(Some(999.0), 1), "pass");
+        assert_eq!(packet_b7(Some(1000.0), 1), "fail");
+        assert_eq!(packet_b7(None, 1), "unavailable");
+    }
 
     #[test]
     fn reader_measurement_requires_positive_work() {

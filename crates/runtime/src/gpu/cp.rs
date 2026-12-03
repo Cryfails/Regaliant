@@ -6754,6 +6754,7 @@ impl Cp {
         // (`tune run_guard`: before any chunk after a note is given its turn, in either path below.)
         if self.par.as_ref().is_some_and(|p| p.run.guard != 0) {
             if let Some(at) = self.guard_check() {
+                super::native_pass::packet::mark_replay();
                 return at;
             }
         }
@@ -6819,6 +6820,7 @@ impl Cp {
             super::par::PIPE[10].fetch_add(1, Ordering::Relaxed);
             self.par_cancel();
             self.set_chunk_state(&done.state);
+            super::native_pass::packet::mark_replay();
             return done.stopped.unwrap_or(to);
         }
         // (Before the run ends below.)
@@ -6855,6 +6857,7 @@ impl Cp {
             None => {}
         }
         if done.stopped.is_some() {
+            super::native_pass::packet::mark_replay();
             super::par::note_stop(done.why);
             // (`tune run_cross` 3's census: what this command processor records on from the stop is
             // the chunk's part.)
@@ -6946,6 +6949,7 @@ impl Cp {
             self.note_chunk_costs(sig, n, first, &done.costs);
         }
         if done.stopped.is_some() {
+            super::native_pass::packet::mark_replay();
             super::par::note_stop(done.why);
             super::par::STOPS.fetch_add(1, Ordering::Relaxed);
             HELD_RUNS[2].fetch_add(1, Ordering::Relaxed);
@@ -7054,6 +7058,7 @@ impl Cp {
                     self.held_truncate(&[]);
                 }
                 self.fe2_set_run(0, 0);
+                super::native_pass::packet::mark_replay();
                 from
             }
         }
@@ -7423,6 +7428,7 @@ impl Cp {
                 self.rewind = Some((w.buf, w.at));
                 return None;
             }
+            super::native_pass::packet::mark_replay();
             return Some(w.at);
         }
         // The label passed: front end 2's view as after any wait (the
@@ -7772,6 +7778,7 @@ impl Cp {
             self.rewind = Some((buf, to));
             return None;
         }
+        super::native_pass::packet::mark_replay();
         Some(to)
     }
 
@@ -13900,6 +13907,7 @@ impl Cp {
             self.pred = w.pred;
             self.fence_pending = w.fence_pending;
             self.drop_ahead();
+            super::native_pass::packet::mark_replay();
             return Some(w.at);
         }
         // (Nothing recorded, stopped at its own dispatch, its writer still running: that dispatch

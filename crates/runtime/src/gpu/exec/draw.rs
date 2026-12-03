@@ -3237,27 +3237,39 @@ impl Exec {
         // (L2W witness_b, B0: a stage whose sync found nothing in flight is as good as one that
         // waited for the guest word compare; one with words copied on the GPU proves nothing.)
         let packet_b = packet_bindings && packet::witness_b();
-        let packet_vs = packet_bindings.then(|| packet::stage_read_hash(&vs));
-        let vs_state = self.sync_for_stage_state(&vs.reads, SYNC_DRAW_READS);
-        let mut waited = vs_state == packet::SyncState::Waited;
-        let mut ps_state = None;
-        let mut packet_ps_hash = None;
+        let mut packet_states = [None; 2];
+        let mut sync_stage = |exec: &mut Self, stage: &Prepared, index: usize| {
+            let hash = packet_bindings.then(|| packet::stage_read_hash(stage));
+            if !packet_b {
+                let waited = exec.sync_for_stage(&stage.reads, SYNC_DRAW_READS);
+                return (waited, hash.filter(|_| waited));
+            }
+            let state = if super::super::tune::skip_read_waits() {
+                packet::SyncState::Unproven
+            } else if exec.sync_for_stage_enabled(&stage.reads, SYNC_DRAW_READS) {
+                packet::SyncState::Waited
+            } else if exec.rec2 && super::super::forward::uncovered_served(&stage.reads).is_some() {
+                packet::SyncState::Unproven
+            } else {
+                packet::SyncState::Clean
+            };
+            packet_states[index] = Some(state);
+            (state == packet::SyncState::Waited, hash.filter(|_| state.proves_guest(true)))
+        };
+        let (mut waited, mut packet_vs) = sync_stage(self, &vs, 0);
+        let mut packet_ps = None;
         if let Some(p) = ps.as_ref() {
-            // (Nor a pixel stage measuring LOD statistics: its fallback, `lod_fallback`, prepares
-            // it again from memory with another SGPR layout.)
+            // The LOD fallback prepares the stage again with another SGPR layout.
             self.sw_set(Some(p), 1, true, sw_refuse.or(lod_measure.then_some(super::SWR_USE)));
-            packet_ps_hash = packet_bindings.then(|| packet::stage_read_hash(p));
-            let state = self.sync_for_stage_state(&p.reads, SYNC_DRAW_READS);
-            ps_state = Some(state);
-            waited |= state == packet::SyncState::Waited;
+            let (ps_waited, hash) = sync_stage(self, p, 1);
+            packet_ps = hash;
+            waited |= ps_waited;
         }
-        let mut packet_states = [Some(vs_state), ps_state];
         if packet_b && !waited && !self.sw_hits.is_empty() {
             packet_states = packet_states.map(|state| state.map(|_| packet::SyncState::Unproven));
+            packet_vs = None;
+            packet_ps = None;
         }
-        let proven = |state: Option<packet::SyncState>| state.is_some_and(|state| state.proves_guest(packet_b));
-        let packet_vs = packet_vs.filter(|_| proven(packet_states[0]));
-        let packet_ps = packet_ps_hash.filter(|_| proven(packet_states[1]));
         self.sw_set(None, 0, false, None);
         if waited && !self.sw_hits.is_empty() {
             // (Both stages prepared again from memory: their copies' writers waited for on the

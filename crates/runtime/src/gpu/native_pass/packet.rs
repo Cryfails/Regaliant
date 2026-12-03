@@ -349,7 +349,9 @@ pub(in crate::gpu) fn witness_b() -> bool {
 }
 
 /// Whether the calling thread holds a draw scope of a witness_b window.
-pub(in crate::gpu) fn witness_b_active() -> bool { witness_b() && lower_active() }
+pub(in crate::gpu) fn witness_b_active() -> bool {
+    crate::gpu::tune::native_pass() == 1 && witness_b() && LOWER.with(|lower| lower.get().is_some())
+}
 
 fn armed_ro_reads(settings: u64, epoch: u64) -> bool {
     settings & WINDOW_BITS == epoch && settings & ARMED_RO_READS != 0

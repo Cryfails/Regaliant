@@ -269,7 +269,10 @@ pub(crate) fn arm_with_order(label: &str, intervals: &str, seal_order: bool) -> 
     super::statefn::arm(epoch, level);
     if seal_order {
         super::order::arm(epoch);
-        if !super::CB_INIT_INSTALLED.load(Ordering::Acquire) {
+        if !super::CB_INIT_INSTALLED.load(Ordering::Acquire)
+            || readers::registry().is_none_or(|registry| registry.refused.iter().any(|site|
+                site.group == "seal_order" || site.group == "bindings"))
+        {
             super::order::lose(epoch);
         }
     }
@@ -286,7 +289,7 @@ pub(super) fn readers_off(finish: impl FnOnce()) {
 }
 
 pub(crate) const USAGE: &str =
-    "usage: npass reset | npass arm <X|A|H|A2|L|A3|P|A4|O1|O2|O3|S> <8|128> | npass report | npass arm L <8|128> seal_order=1";
+    "usage: npass reset | npass arm <X|A|H|A2|L|A3|P|A4|O1|O2|O3|S> <8|128> | npass report | npass arm L <8|128> seal_order=<0|1>";
 
 fn require_measurement() -> Result<(), &'static str> {
     if flightrec::measurement_owned_by(flightrec::MeasurementOwner::NativePass) {

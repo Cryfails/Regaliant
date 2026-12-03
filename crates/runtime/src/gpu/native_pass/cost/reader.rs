@@ -10,9 +10,10 @@ use crate::gpu::native_pass::readers::{self, Loss, MAX_SITES};
 // The trampoline uses these word offsets directly.
 // Completed hits, TSC ticks, maximum TSC ticks, started hits.
 static DIVERSION: [[AtomicU64; 4]; MAX_SITES] = [const { [const { AtomicU64::new(0) }; 4] }; MAX_SITES];
-// Completed handlers, QPC ticks, reads, checked bytes, counter QPC ticks and staging bytes.
-static HANDLER: [[AtomicU64; 6]; MAX_SITES] = [const { [const { AtomicU64::new(0) }; 6] }; MAX_SITES];
-const SITE_WORDS: usize = 9;
+// Completed handlers, QPC ticks, reads, checked bytes, counter QPC ticks, staging bytes,
+// order captures, declines and losses.
+static HANDLER: [[AtomicU64; 9]; MAX_SITES] = [const { [const { AtomicU64::new(0) }; 9] }; MAX_SITES];
+const SITE_WORDS: usize = 12;
 const PHASE_WORDS: usize = 4;
 const PHASE_BASE: usize = MAX_SITES * SITE_WORDS;
 const LOSS_BASE: usize = PHASE_BASE + Phase::ALL.len() * PHASE_WORDS;
@@ -83,13 +84,14 @@ pub(in crate::gpu::native_pass) enum Phase {
     OrderDraw,
     SealOrder,
     OrderWait,
+    OrderImport,
 }
 
 impl Phase {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::EntrySnapshot, Self::MemberVersion, Self::Projection, Self::Submission,
         Self::ShaderInsert, Self::ShaderBindMiss,
-        Self::OrderInit, Self::OrderWalk, Self::OrderDraw, Self::SealOrder, Self::OrderWait,
+        Self::OrderInit, Self::OrderWalk, Self::OrderDraw, Self::SealOrder, Self::OrderWait, Self::OrderImport,
     ];
     fn is_order(self) -> bool { self as usize >= Self::OrderInit as usize }
 
@@ -106,6 +108,7 @@ impl Phase {
             Self::OrderDraw => "reader_order_draw",
             Self::SealOrder => "reader_seal_order",
             Self::OrderWait => "reader_order_wait",
+            Self::OrderImport => "reader_order_import",
         }
     }
 }
@@ -150,6 +153,7 @@ pub(in crate::gpu::native_pass) fn capture_cut(epoch: u64, sequence: u64) {
                 diversion[3].load(Relaxed), diversion[0].load(Relaxed), diversion[1].load(Relaxed),
                 handler[0].load(Relaxed), handler[1].load(Relaxed), handler[2].load(Relaxed),
                 handler[3].load(Relaxed), handler[4].load(Relaxed), handler[5].load(Relaxed),
+                handler[6].load(Relaxed), handler[7].load(Relaxed), handler[8].load(Relaxed),
             ]);
         }
     }
@@ -242,6 +246,15 @@ pub(in crate::gpu::native_pass) fn note_read(bytes: usize, staging: bool) {
             slot.set(Some(count));
         }
     });
+}
+
+pub(in crate::gpu::native_pass) fn note_order_site(site: usize, result: Result<bool, Loss>) {
+    let counter = match result {
+        Ok(true) => 6,
+        Ok(false) => 7,
+        Err(_) => 8,
+    };
+    HANDLER[site][counter].fetch_add(1, Relaxed);
 }
 
 pub(in crate::gpu::native_pass) fn timed_site(epoch: u64) -> bool {
@@ -421,7 +434,16 @@ pub(super) fn render(
             let per_flip = us(ticks, tsc_hz) / flips as f64;
             let hits_per_flip = hits as f64 / flips as f64;
             let tsc_pair = window.tsc_pair_ticks;
-            let _ = writeln!(out, "NPASS COST label={label} group={name} hits={hits} ticks={ticks} max_ticks={max} per_flip_us={per_flip:.3} pair_ticks_per_hit={tsc_pair:.3} cut=1 hits_per_flip={hits_per_flip:.3} clock=tsc hz={tsc_hz} coverage=vector_save_to_restore status=measured handler_ticks={handler_ticks} handler_hz={hz} counter_ticks={counter_ticks} reads={reads} read_bytes={read_bytes} checked_read_bytes={checked_read_bytes} staging_bytes={staging_bytes}");
+            let _ = write!(out, "NPASS COST label={label} group={name} hits={hits} ticks={ticks} max_ticks={max} per_flip_us={per_flip:.3} pair_ticks_per_hit={tsc_pair:.3} cut=1 hits_per_flip={hits_per_flip:.3} clock=tsc hz={tsc_hz} coverage=vector_save_to_restore status=measured handler_ticks={handler_ticks} handler_hz={hz} counter_ticks={counter_ticks} reads={reads} read_bytes={read_bytes} checked_read_bytes={checked_read_bytes} staging_bytes={staging_bytes}");
+            if window.seal_order && registry.subscribers(site).any(|group| group == "seal_order") {
+                let captured = delta(base + 9).unwrap_or(0);
+                let declined = delta(base + 10).unwrap_or(0);
+                let lost = delta(base + 11).unwrap_or(0);
+                let ns_per_hit = if hits == 0 { "unavailable".into() }
+                    else { format!("{:.3}", us(ticks, tsc_hz) * 1000.0 / hits as f64) };
+                let _ = write!(out, " captured={captured} declined={declined} lost={lost} ns_per_hit={ns_per_hit}");
+            }
+            out.push('\n');
             if let Some((tsc, counter)) = &mut setters {
                 *tsc += ticks;
                 *counter += counter_ticks;

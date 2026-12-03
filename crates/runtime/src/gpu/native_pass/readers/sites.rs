@@ -58,7 +58,7 @@ impl HookArgs<'_> {
 
 #[derive(Clone, Copy)]
 pub(super) enum Handler {
-    Order(fn(&HookArgs<'_>) -> Result<(), super::state::Loss>),
+    Order(fn(&HookArgs<'_>) -> Result<bool, super::state::Loss>),
     Lifetime(fn(&HookArgs<'_>) -> Result<(), super::state::Loss>),
     Group { index: usize, call: fn(usize, &HookArgs<'_>) -> Result<(), super::types::CaptureFailure> },
 }
@@ -400,8 +400,9 @@ extern "sysv64" fn dispatch(regs: *const u64, index: u32, gate: u32, vectors: *c
                 Handler::Order(call) => {
                     if super::super::order::epoch() != tag { continue; }
                     let result = call(&args);
+                    if timed { reader::note_order_site(index as usize, result); }
                     if result.is_err() { super::super::order::lose(tag); }
-                    result
+                    result.map(|_| ())
                 }
                 Handler::Lifetime(call) => call(&args),
                 Handler::Group { index, call } => call(index, &args).map_err(|failure| {

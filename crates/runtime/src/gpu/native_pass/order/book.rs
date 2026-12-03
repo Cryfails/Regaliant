@@ -99,9 +99,12 @@ impl<const N: usize> Record<N> {
 struct Buffer {
     geometry: Record<4>,
     state: AtomicU64,
+    published: AtomicU64,
+    position: AtomicU64,
     route: Record<1>,
     accepted: Record<3>,
     repeated: AtomicU64,
+    refused: AtomicU64,
 }
 
 #[derive(Default)]
@@ -215,11 +218,15 @@ impl Book {
         let old = object.generation.load(Acquire);
         if ticket_epoch(old) > epoch { return None; }
         object.generation.compare_exchange(old, 0, Release, Relaxed).ok()?;
-        if base == 0 || (address | base | end) & 3 != 0 || end <= base { return None; }
+        if base == 0 || (address | base | end) & 3 != 0 || end <= base || end - base > 1 << 30 {
+            return None;
+        }
         let generation = self.buffer_tickets.reserve(epoch, shard(address))?;
         let buffer = self.buffer(generation)?;
         buffer.geometry.publish(generation, [address, base, end, mapping], || {
             buffer.state.store(epoch << 32, Relaxed);
+            buffer.published.store(epoch << 32, Relaxed);
+            buffer.position.store(epoch << 32, Relaxed);
         })?;
         object.generation.compare_exchange(0, generation, Release, Relaxed).ok()?;
         Some(())
@@ -261,6 +268,12 @@ impl Book {
         let next = state.checked_add(1)?;
         if next & CLOSED != 0 { return None; }
         buffer.state.compare_exchange(state, next, Release, Relaxed).ok()?;
+        let previous = buffer.position.load(Acquire);
+        if previous >> 32 != epoch || cursor - base < u64::from(previous as u32) {
+            return None;
+        }
+        let position = epoch << 32 | (stop - base);
+        buffer.position.compare_exchange(previous, position, Release, Relaxed).ok()?;
         let draw = kind == Event::Draw;
         let log = if draw { &self.draws } else { &self.writers };
         let ticket = log.tickets.reserve(epoch, shard(object))?;
@@ -268,6 +281,7 @@ impl Book {
         let header = u64::from(frame) << 32 | u64::from(width) << 8 | kind as u64;
         let sites = u64::from(caller) << 32 | u64::from(site as u32);
         log.get(ticket)?.value.publish(ticket, [generation, producer, invocation, cursor, header, sites, a, b, c, d], || {})?;
+        buffer.published.compare_exchange(state, next, Release, Relaxed).ok()?;
         Some(Token(ticket | if draw { DRAW } else { 0 }))
     }
 
@@ -284,7 +298,14 @@ impl Book {
             self.drop_event(epoch);
             return None;
         }
-        buffer.route.publish(generation, [route as u64], || {})
+        buffer.route.publish(generation, [route as u64], || {})?;
+        if buffer.published.load(Acquire) != state {
+            buffer.refused.fetch_max(generation, Relaxed);
+            self.reject(epoch, route);
+            self.drop_event(epoch);
+            return None;
+        }
+        Some(())
     }
 
     pub(super) fn reject(&self, epoch: u64, route: Route) {
@@ -296,7 +317,9 @@ impl Book {
         let buffer = self.buffer(generation)?;
         let [address, base, end, _] = buffer.geometry.get(generation)?;
         let range = entry.bytes()?;
-        if !route.matches_queue(entry.queue) || entry.sequence == 0
+        let expected = buffer.state.load(Acquire) & !CLOSED;
+        if buffer.refused.load(Acquire) >= generation || buffer.published.load(Acquire) != expected
+            || !route.matches_queue(entry.queue) || entry.sequence == 0
             || entry.original != 0 || entry.ordinal != 0
             || range.start != base || range.end > end
             || self.current(epoch, address)?.0 != generation
@@ -521,6 +544,21 @@ mod tests {
             epoch: EPOCH, entry: entry(queue, 11, BASE), position,
             route: if queue == crate::gpu::GFX { Route::FinalDcb } else { Route::Acb },
         }
+    }
+
+    #[test]
+    fn a_rewind_or_an_unpublished_event_refuses_the_entire_cut() {
+        let book = book();
+        book.construct(EPOCH, OBJECT, BASE, BASE + 0x1000, 0).unwrap();
+        let first = event(&book, OBJECT, 1, BASE + 24, Event::Draw);
+        let token = book.append(first, 20).unwrap();
+        assert!(book.append(Recording { cursor: BASE + 20, ..first }, 20).is_none());
+        assert!(book.close(EPOCH, first.generation, Route::OrdinaryDcb).is_none());
+        let buffer = book.buffer(first.generation).unwrap();
+        // Simulate the delayed publication catching up after the close.
+        buffer.published.store((EPOCH << 32) | 2, Release);
+        assert!(book.accept(first.generation, Route::OrdinaryDcb, entry(crate::gpu::GFX, 1, BASE)).is_none());
+        assert!(book.receipt(token).is_none());
     }
 
     #[test]

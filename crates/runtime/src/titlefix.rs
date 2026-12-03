@@ -944,7 +944,9 @@ extern "sysv64" fn native_and_legacy(regs: *const u64, arg: u32) {
 }
 
 extern "sysv64" fn cb_init_dispatch(regs: *const u64, flags: u32) {
-    crate::engine::handover_cb_init(regs, 0);
+    if crate::gpu::native_pass::handover::init_active() {
+        crate::engine::handover_cb_init(regs, 0);
+    }
     if flags & 1 != 0 && obs::history(group::HISTORY) {
         crate::engine::observe_cb_init(regs, 0);
     }

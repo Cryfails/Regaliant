@@ -34,6 +34,8 @@ fn with_book<T>(f: impl FnOnce(&mut ConstructionBook) -> T) -> Option<T> {
 
 pub(crate) fn init_gate_address() -> u64 { LIVE.as_ptr() as u64 }
 
+pub(crate) fn init_active() -> bool { LIVE.load(Relaxed) != 0 }
+
 #[inline]
 pub(crate) fn tracking() -> bool { LIVE.load(Relaxed) & !ORDER_INIT != 0 }
 

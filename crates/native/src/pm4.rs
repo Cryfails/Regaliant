@@ -411,7 +411,7 @@ mod tests {
             cmds,
             vec![
                 Command::Dispatch { groups: [4, 1, 1], initiator: 0x41 },
-                Command::Private { op: 1, args: vec![7, 8] },
+                Command::Private { op: 1, args: Words::new(&[7, 8]) },
                 Command::Call { addr: 0x10_1234_5670, dwords: 0x40, chain: false },
             ]
         );
@@ -469,7 +469,7 @@ mod tests {
         pkt(&mut v, op::NOP, &[DS_MAGIC, 12, 1], false);
         let (mut regs, mut ds) = (Regs::default(), DrawState::default());
         let cmds: Vec<Command> = Walk::new(&v).filter_map(|p| apply(&p.unwrap(), &mut regs, &mut ds, &mut |_, _| false).unwrap()).collect();
-        assert_eq!(cmds, vec![Command::ClearState, Command::Private { op: 12, args: vec![1] }]);
+        assert_eq!(cmds, vec![Command::ClearState, Command::Private { op: 12, args: Words::new(&[1]) }]);
     }
 
     #[test]

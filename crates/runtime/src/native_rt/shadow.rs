@@ -532,7 +532,8 @@ fn pre_chunks() -> &'static (parking_lot::Mutex<std::sync::mpsc::Sender<(u64, Ve
 
 /// The pre-walk's commands so far handed to the walk (`last`: the submission's end).
 fn pre_send(ps: &mut PreState, last: bool) {
-    let chunk = std::mem::take(&mut ps.list);
+    // (The next chunk's list sized ahead: taken empty, it grew five times a chunk.)
+    let chunk = std::mem::replace(&mut ps.list, Vec::with_capacity(PRE_CHUNK + 8));
     let _ = pre_chunks().0.lock().send((ps.seq, chunk, last));
 }
 
@@ -1998,40 +1999,41 @@ fn pre_record(ps: &mut PreState, prog: &'static Prog, w: &'static Writer<'static
     if CUR_SEQ.load(std::sync::atomic::Ordering::Acquire) > ps.seq {
         return;
     }
-    if let Some(rec) = pre_record_rec(ps, prog, w, kind, addr, user) {
+    if let Ok(rec) = pre_record_rec(ps, prog, w, kind, addr, user.to_vec()) {
         PRE_RECS.lock().insert((ps.seq, idx, kind), rec);
     }
 }
 
 /// A stage's record written by the pre-walk (the last one of its kind again when its program and
-/// user words are the same); None when the writer failed (the walk writes it and meets the error).
-fn pre_record_rec(ps: &mut PreState, prog: &'static Prog, w: &'static Writer<'static>, kind: u8, addr: u64, user: &[u32]) -> Option<std::sync::Arc<PreRec>> {
+/// user words are the same); the user words back when the writer failed (the walk writes it and
+/// meets the error).
+fn pre_record_rec(ps: &mut PreState, prog: &'static Prog, w: &'static Writer<'static>, kind: u8, addr: u64, user: Vec<u32>) -> Result<std::sync::Arc<PreRec>, Vec<u32>> {
     let n = w.dwords();
     let k = (kind as usize).min(3);
     if let Some(l) = ps.last[k].as_ref().filter(|l| l.addr == addr && l.user == user && l.rec.len() == n) {
         if let Some(c) = ps.census.as_mut() {
             c.n[(kind != 0) as usize][0] += 1;
         }
-        return Some(l.clone());
+        return Ok(l.clone());
     }
     let mut buf = vec![0u32; n];
     let mut srcs = ::native::record::Sources::default();
     let (r, owners) = {
         let mut g = reg();
         g.cmd_owners.clear();
-        let r = w.write_ex(user, addr, &mut Guest, &mut *g, &mut buf, Some(&mut srcs));
+        let r = w.write_ex(&user, addr, &mut Guest, &mut *g, &mut buf, Some(&mut srcs));
         (r, g.cmd_owners.clone())
     };
     let Ok(outcome) = r else {
         ps.last[k] = None;
-        return None;
+        return Err(user);
     };
-    let p = std::sync::Arc::new(PreRec { addr, user: user.to_vec(), rec: buf, srcs, outcome, owners });
+    let p = std::sync::Arc::new(PreRec { addr, user, rec: buf, srcs, outcome, owners });
     if let Some(c) = ps.census.as_mut() {
-        c.note(prog, ps.flips, addr, kind, user, &p.rec);
+        c.note(prog, ps.flips, addr, kind, &p.user, &p.rec);
     }
     ps.last[k] = Some(p.clone());
-    Some(p)
+    Ok(p)
 }
 
 /// A stage of the command at hand for the walk's list (`walk_list_on`).
@@ -2046,9 +2048,9 @@ fn pre_stage_list(ps: &mut PreState, regs: &Regs, kind: u8) -> PreStage {
     match found {
         None => PreStage::Raw { kind, addr, nuser, user },
         Some(None) => PreStage::Missing { kind, addr },
-        Some(Some((prog, w))) => match pre_record_rec(ps, prog, w, kind, addr, &user) {
-            Some(rec) => PreStage::Done { kind, prog, w, addr, rec },
-            None => PreStage::Raw { kind, addr, nuser, user },
+        Some(Some((prog, w))) => match pre_record_rec(ps, prog, w, kind, addr, user) {
+            Ok(rec) => PreStage::Done { kind, prog, w, addr, rec },
+            Err(user) => PreStage::Raw { kind, addr, nuser, user },
         },
     }
 }

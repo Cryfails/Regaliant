@@ -4684,6 +4684,8 @@ impl Exec {
                 let exports = reg(0x28714);
                 let vpw = [vp.x.to_bits(), vp.y.to_bits(), vp.width.to_bits(), vp.height.to_bits(), vp.min_depth.to_bits(), vp.max_depth.to_bits()];
                 let witness_b = crate::gpu::native_pass::packet::witness_b();
+                // (The witness_b captures below are timed as compare work; with witness_b off no timer runs.)
+                let _witness = witness_b.then(crate::gpu::native_pass::packet::witness_cost);
                 crate::gpu::native_pass::packet::decoded_draw(crate::gpu::native_pass::packet::DecodedDraw {
                     raster: reg(0x28814), biases: [reg(0x28B80), reg(0x28B84), reg(0x28B88), reg(0x28B8C)],
                     depth: dctl, configured_depth_format, stencil: sctl, stencil_reference: [refm as u8, refm_bf as u8],

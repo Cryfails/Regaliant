@@ -2196,8 +2196,17 @@ pub(in crate::gpu) fn begin_draw(at: u64, worker: bool) -> Option<DrawScope> {
     if active == 0 { return None; }
     let _cost = PacketTimer::start(Phase::PacketHandover, active);
     let (_, first) = with_draw(at, DrawLookup::Begin { worker }, |_, _, member, _, _, first| (member.consumed.load(Acquire) == 0, first)).filter(|&(fresh, _)| fresh)?;
+    let first = first_if_witnessed(first, witness_b_on(active), active);
     let current = Lower { at, compared: false, operands: None, initiator: None, decoded: None, bind: [Bind::Absent; 2], configured_depth: None, viewport: None, scissor: None, clip: None, first };
     Some(DrawScope(LOWER.with(|lower| lower.replace(Some(current)))))
+}
+
+/// The first-member mark of a walk, kept only under witness_b and timed as compare work. With
+/// witness_b off the mark is never kept and no timer runs, so B7 matches build 2.
+fn first_if_witnessed(first: bool, witness_b: bool, epoch: u64) -> bool {
+    if !witness_b { return false; }
+    let _witness = PacketTimer::start(Phase::PacketCompare, epoch);
+    first
 }
 
 pub(in crate::gpu) fn lower_active() -> bool {
@@ -2515,7 +2524,15 @@ fn fields_with(pool: &Pool, walk: &Walk, member: &Member, run: &Run, lower: Lowe
     let mut other_missing = false;
     let mut record = |i: usize, expected: Read<Value>, actual: Read<Value>, witness| {
         let result = pool.fields[i].compare(expected, actual, witness, track_old_coverage(i));
-        readable = readable.and(result.readable);
+        // An extent the guest cannot encode is a witness-row failure, not a failed game read: the
+        // member keeps its readability, but the row stays uncompared (never verified, never all equal).
+        let range_failed = wb && matches!(expected, Err(gap) if gap.kind == GapKind::ExtentOutOfRange);
+        if range_failed {
+            comparison_missing = true;
+            other_missing = true;
+        } else {
+            readable = readable.and(result.readable);
+        }
         different |= result.different;
         comparison_missing |= result.comparison_missing;
         other_missing |= result.comparison_missing && !read_not_compared(i, wb);
@@ -4249,6 +4266,37 @@ mod tests {
         text.clear();
         pool.view.render(&mut text, "B");
         assert!(text.contains("console_walks=0 console_unread=1"), "{text}");
+    }
+
+    #[test]
+    fn notes2_witness_b_off_keeps_no_first_member_mark() {
+        // Off: no mark kept, whatever the lookup said. On: the lookup's answer stands.
+        assert!(!first_if_witnessed(true, false, 1));
+        assert!(!first_if_witnessed(false, false, 1));
+        assert!(first_if_witnessed(true, true, 1));
+        assert!(!first_if_witnessed(false, true, 1));
+    }
+
+    #[test]
+    fn notes2_out_of_range_extent_keeps_a_good_game_read_readable() {
+        let draw = l2w_rendering(None);
+        let lower = Lower { decoded: Some(l2w_decoded()), ..l2w_lower() };
+        let (walk, member, run) = l2w_fixture();
+        let good = fields_with(&Pool::new(), &walk, &member, &run, lower, draw, None, true);
+        assert!(good.readable.is_ok());
+        let (mut walk, member, run) = l2w_fixture();
+        walk.values.pass.as_mut().unwrap().extent = [32768, 128];
+        let pool = Pool::new();
+        let verdict = fields_with(&pool, &walk, &member, &run, lower, draw, None, true);
+        // The game read worked: the member stays readable, but nothing claims it verified or equal.
+        assert!(verdict.readable.is_ok());
+        assert_eq!(verdict.member_flags() & MEMBER_READABLE, MEMBER_READABLE);
+        assert_eq!(verdict.member_flags() & MEMBER_VERIFIED, 0);
+        assert_eq!(verdict.all_equal_flag(), 0);
+        for field in [33, 37, 38] {
+            assert_eq!(pool.fields[field].not_compared[NotCompared::ExtentOutOfRange as usize].load(Relaxed), 1, "{field}");
+            assert_eq!(pool.fields[field].missing[Gap::ExtentOutOfRange.index()].load(Relaxed), 1);
+        }
     }
 
     #[test]

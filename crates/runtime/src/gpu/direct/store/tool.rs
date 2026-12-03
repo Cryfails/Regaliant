@@ -429,6 +429,24 @@ fn run(request: Request, protected: &Path, default_store: &Path) -> Result<(), S
     let store = independent_path(&independent_path(&request.store, protected)?, default_store)?;
     independent_path(&store, &input)?;
 
+    // The capture records the cache used by the game. A direct CLI invocation
+    // can otherwise select a different cache for the overlap and metadata checks.
+    match read_limited(&child(&input, "boot-cache.txt")?, 128 * 1024) {
+        Ok(bytes) => {
+            let text = std::str::from_utf8(&bytes).map_err(|_| "invalid boot cache path")?;
+            let mut lines = text.lines();
+            let recorded = Path::new(lines.next().ok_or("empty boot cache path")?);
+            if lines.next().is_some() || !recorded.is_absolute() {
+                return Err("invalid boot cache path".into());
+            }
+            if super::path_parts(&super::resolved(recorded)?) != super::path_parts(&super::resolved(protected)?) {
+                return Err("--cache differs from the captured boot cache".into());
+            }
+        }
+        // Older captures use the cache supplied by the caller.
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.to_string()),
+    }
     let before = existing(protected);
     let result = (|| {
         crate::gpu::native_pass::direct::device::enable_tool();

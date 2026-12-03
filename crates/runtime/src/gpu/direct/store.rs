@@ -618,12 +618,15 @@ pub(super) fn reparse(metadata: &fs::Metadata) -> bool {
     metadata.file_attributes() & 0x400 != 0
 }
 
+fn path_parts(path: &Path) -> Vec<String> {
+    path.components().map(|part| part.as_os_str().to_string_lossy().to_lowercase()).collect()
+}
+
 pub(super) fn independent_path(candidate: &Path, existing: &Path) -> Result<PathBuf, String> {
     let candidate = resolved(candidate)?;
     let existing = resolved(existing)?;
-    let components = |p: &Path| p.components().map(|part| part.as_os_str().to_string_lossy().to_lowercase()).collect::<Vec<_>>();
-    let new_parts = components(&candidate);
-    let old_parts = components(&existing);
+    let new_parts = path_parts(&candidate);
+    let old_parts = path_parts(&existing);
     if new_parts.starts_with(&old_parts) || old_parts.starts_with(&new_parts) {
         return Err("A7 path overlaps a protected path".into());
     }

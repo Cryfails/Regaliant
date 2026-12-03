@@ -46,6 +46,7 @@ struct Request {
 #[cfg(test)]
 thread_local! {
     static TEST_CAPTURE: Cell<Option<&'static Capture>> = const { Cell::new(None) };
+    static TEST_CAPTURE_PAUSED: Cell<bool> = const { Cell::new(false) };
     static BEFORE_NATIVE_COPY: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -58,9 +59,18 @@ pub(in crate::gpu) fn requested_at_startup() -> bool {
 pub(crate) fn enabled() -> bool {
     #[cfg(test)]
     if TEST_CAPTURE.with(Cell::get).is_some() {
-        return true;
+        return !TEST_CAPTURE_PAUSED.with(Cell::get);
     }
     ENABLED.load(Relaxed) && crate::gpu::tune::native_pass() != 0
+}
+
+/// Registration stamps survive a pause after activation.
+pub(crate) fn has_registration_stamps() -> bool {
+    #[cfg(test)]
+    if TEST_CAPTURE.with(Cell::get).is_some() {
+        return true;
+    }
+    ENABLED.load(Relaxed)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -912,14 +922,25 @@ pub(crate) fn shader_created(addr: u64, header: u64, program_lo: u32, source: Re
     ProgramStamp(publish())
 }
 
-pub(in crate::gpu) fn associate(addr: u64, code_hash: u64, stamp: ProgramStamp, insts: &Instructions) -> Option<Instructions> {
-    let flight = Capture::enter()?;
+pub(in crate::gpu) enum DecodeAssociation {
+    Bound(Instructions),
+    Retry,
+    Refused,
+}
+
+pub(in crate::gpu) fn associate(addr: u64, code_hash: u64, stamp: ProgramStamp, insts: &Instructions) -> DecodeAssociation {
+    let Some(flight) = Capture::enter() else { return DecodeAssociation::Retry };
     let state = flight.0;
-    let retained = state.bind_decode(addr, code_hash, stamp, insts).ok()?;
+    let retained = match state.bind_decode(addr, code_hash, stamp, insts) {
+        Ok(retained) => retained,
+        Err(DropReason::Busy) => return DecodeAssociation::Retry,
+        Err(_) => return DecodeAssociation::Refused,
+    };
     if let Ok(stamp) = stamp.0 {
+        // The draw can retry a busy insert using the published decode stamp.
         let _ = state.insert_association(((addr, stamp.content), code_hash));
     }
-    Some(retained)
+    DecodeAssociation::Bound(retained)
 }
 
 pub(in crate::gpu) struct CaptureScope {
@@ -1540,6 +1561,68 @@ mod tests {
             assert_eq!(full.associations.finds.full.load(Relaxed), 1);
             assert_eq!(full.retained.full(), 0);
         });
+    }
+
+    #[test]
+    fn cached_decode_from_a_pause_associates_on_first_active_use() {
+        let temp = super::super::store::tests::Temp::new();
+        let memory = GuestShaders::new();
+        let state = test_state(&temp.0, 64, PAIRS);
+        with_capture(state, || {
+            let words = [0xbf810000];
+            let addr = memory.code(0, &words);
+            memory.register(addr, words.len(), 0);
+
+            TEST_CAPTURE_PAUSED.with(|paused| paused.set(true));
+            let (insts, hash) = crate::gpu::shaders::program_local(addr).unwrap();
+            TEST_CAPTURE_PAUSED.with(|paused| paused.set(false));
+            assert_eq!(state.associations.used(), 0);
+            let ready = prepare_registered(addr);
+            assert_eq!(ready.code_hash, hash);
+            assert!(Arc::ptr_eq(&ready.insts, &insts));
+            assert!(state.find_association(&ready).is_ok());
+        });
+    }
+
+    #[test]
+    fn decode_cache_retries_busy_and_keeps_permanently_refused_decodes() {
+        let temp = super::super::store::tests::Temp::new();
+        let memory = GuestShaders::new();
+        let words = [0xbf810000];
+        for busy in [true, false] {
+            let state = test_state(&temp.0, 64, PAIRS);
+            with_capture(state, || {
+                let addr = memory.code(if busy { 0 } else { 0x200 }, &words);
+                memory.register(addr, words.len(), 0);
+                let stamp = crate::hle::libs::agc::shader_registration_for_program(addr).unwrap().1.unwrap().program;
+                let target = DecodeKey { addr, code: hash_words(&words), stamp };
+                let filler = Arc::new(Local(Arc::new(rdna::decode_program(&words).unwrap())));
+                let blocker = |i| DecodeKey { addr: target.addr ^ 8, code: i as u64, stamp };
+
+                let first = if busy {
+                    let mut cached = None;
+                    state.decoded.retain(blocker(0), target.hash(), || {
+                        cached = Some(crate::gpu::shaders::program_local(addr).unwrap().0);
+                        filler.clone()
+                    }).unwrap();
+                    assert_eq!(state.associations.used(), 0);
+                    cached.unwrap()
+                } else {
+                    for i in 0..PROBE {
+                        state.decoded.retain(blocker(i), target.hash().wrapping_add(i), || filler.clone()).unwrap();
+                    }
+                    crate::gpu::shaders::program_local(addr).unwrap().0
+                };
+                let second = prepare_registered(addr);
+                assert!(Arc::ptr_eq(&first, &second.insts));
+                if busy {
+                    assert!(state.find_association(&second).is_ok());
+                } else {
+                    assert_eq!(state.decoded.inserts.full.load(Relaxed), 1);
+                    assert_eq!(state.find_association(&second), Err(DropReason::Missing));
+                }
+            });
+        }
     }
 
     #[test]

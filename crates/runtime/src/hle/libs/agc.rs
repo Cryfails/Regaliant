@@ -262,11 +262,13 @@ pub fn shader_registration(addr: u64) -> Option<u64> {
     SHADERS.lock().programs.get(&addr).map(|entry| entry.number)
 }
 
-/// Read the A7 stamp with the existing registration lookup when capture is armed.
+/// Read the current A7 stamp, including while capture is paused.
 pub(crate) fn shader_registration_for_program(addr: u64) -> Option<(u64, Option<CaptureStamp>)> {
     let shaders = SHADERS.lock();
     let number = shaders.programs.get(&addr)?.number;
-    let stamp = if crate::gpu::native_pass::direct::capture::enabled() { shaders.stamps.get(&addr).cloned() } else { None };
+    let stamp = if crate::gpu::native_pass::direct::capture::has_registration_stamps() {
+        shaders.stamps.get(&addr).filter(|stamp| stamp.is_current(number)).cloned()
+    } else { None };
     Some((number, stamp))
 }
 

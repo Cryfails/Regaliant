@@ -213,7 +213,7 @@ thread_local! {
     /// preparation clones the handle, not the shared reference count the
     /// recording threads all touch (only a new preparation keeps a shared
     /// clone).
-    static LOCAL_PROGRAMS: std::cell::RefCell<super::fx::Map<u64, (u64, u64, Instructions, u64)>> = std::cell::RefCell::new(super::fx::Map::default());
+    static LOCAL_PROGRAMS: std::cell::RefCell<super::fx::Map<u64, LocalProgram>> = std::cell::RefCell::new(super::fx::Map::default());
     static LOCAL_PLANS: std::cell::RefCell<super::fx::Map<u64, std::rc::Rc<Arc<Plan>>>> = std::cell::RefCell::new(super::fx::Map::default());
     /// The reader's sizes in the last full preparation of each plan (ranges
     /// read, words read, pointers loaded): its vectors start at that
@@ -364,6 +364,28 @@ pub(crate) fn program(addr: u64) -> Result<(Arc<Vec<rdna::Inst>>, u64), String> 
     program_local(addr).map(|(p, h)| (Arc::clone(&p.0), h))
 }
 
+struct LocalProgram {
+    generation: u64,
+    registration: u64,
+    instructions: Instructions,
+    hash: u64,
+    capture_pending: bool,
+}
+
+impl LocalProgram {
+    fn associate_capture(&mut self, addr: u64, stamp: &crate::hle::libs::agc::CaptureStamp) {
+        use super::native_pass::direct::capture::{self, DecodeAssociation};
+        match capture::associate(addr, self.hash, stamp.program, &self.instructions) {
+            DecodeAssociation::Bound(instructions) => {
+                self.instructions = instructions;
+                self.capture_pending = false;
+            }
+            DecodeAssociation::Refused => self.capture_pending = false,
+            DecodeAssociation::Retry => {}
+        }
+    }
+}
+
 /// `program` as this thread's handle on it.
 pub(super) fn program_local(addr: u64) -> Result<(Instructions, u64), String> {
     use crate::hle::libs::agc;
@@ -373,13 +395,27 @@ pub(super) fn program_local(addr: u64) -> Result<(Instructions, u64), String> {
     let hit = LOCAL_PROGRAMS.with(|c| {
         let mut c = c.borrow_mut();
         let e = c.get_mut(&addr)?;
-        if e.0 != regs {
-            if agc::shader_registration(addr) != Some(e.1) {
+        if e.generation != regs {
+            if agc::shader_registration(addr) != Some(e.registration) {
                 return None;
             }
-            e.0 = regs;
+            e.generation = regs;
         }
-        Some((e.2.clone(), e.3))
+        if e.capture_pending && super::native_pass::direct::capture::enabled() {
+            let (number, stamp) = agc::shader_registration_for_program(addr)?;
+            if number != e.registration {
+                return None;
+            }
+            if let Some(stamp) = stamp {
+                if !stamp.is_current(number) {
+                    return None;
+                }
+                e.associate_capture(addr, &stamp);
+            } else {
+                e.capture_pending = false;
+            }
+        }
+        Some((e.instructions.clone(), e.hash))
     });
     if let Some(h) = hit {
         return Ok(h);
@@ -390,32 +426,32 @@ pub(super) fn program_local(addr: u64) -> Result<(Instructions, u64), String> {
         before_decode();
     }
     let (insts, hash) = program_checked(addr)?;
-    let mut insts = Arc::new(Local(insts));
-    if let Some((r, stamp)) = reg {
-        if let Some(stamp) = stamp {
-            // Keep the renderer's decode if it crossed a registration. A later
-            // preparation can pick up the new stamp with a fresh lookup.
-            if !stamp.is_current(r) {
-                return Ok((insts, hash));
-            }
-            let Some(associated) = super::native_pass::direct::capture::associate(addr, hash, stamp.program, &insts) else {
-                // The next preparation must retry the capture association.
-                return Ok((insts, hash));
-            };
-            insts = associated;
+    let insts = Arc::new(Local(insts));
+    let Some((r, stamp)) = reg else { return Ok((insts, hash)) };
+    let mut entry = LocalProgram {
+        generation: regs, registration: r, instructions: insts, hash, capture_pending: stamp.is_some(),
+    };
+    if let Some(stamp) = stamp {
+        // A decode that crossed a registration cannot be associated or cached for it.
+        if !stamp.is_current(r) {
+            return Ok((entry.instructions, hash));
         }
-        LOCAL_PROGRAMS.with(|c| c.borrow_mut().insert(addr, (regs, r, insts.clone(), hash)));
+        if super::native_pass::direct::capture::enabled() {
+            entry.associate_capture(addr, &stamp);
+        }
     }
-    Ok((insts, hash))
+    let instructions = entry.instructions.clone();
+    LOCAL_PROGRAMS.with(|c| c.borrow_mut().insert(addr, entry));
+    Ok((instructions, hash))
 }
 
 /// Registration already checked by this thread for these selected instruction objects.
 pub(super) fn observed_registration(p: &Prepared) -> Option<u64> {
     LOCAL_PROGRAMS.with(|cache| {
         let cache = cache.try_borrow().ok()?;
-        let (generation, registration, insts, hash) = cache.get(&p.addr)?;
-        (Arc::ptr_eq(insts, &p.insts) && *hash == p.code_hash
-            && *generation == crate::hle::libs::agc::shader_registrations()).then_some(*registration)
+        let entry = cache.get(&p.addr)?;
+        (Arc::ptr_eq(&entry.instructions, &p.insts) && entry.hash == p.code_hash
+            && entry.generation == crate::hle::libs::agc::shader_registrations()).then_some(entry.registration)
     })
 }
 

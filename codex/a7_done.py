@@ -2,6 +2,7 @@
 Inputs (under the current directory, or A7_PR if set):
   P\\test-area-a7-a-out.txt   boot runner output (names the session folder; its dsport.log is the session log)
   P\\a7\\capture\\manifest.txt  what the capture wrote at shutdown
+  P\\a7\\capture\\misses.txt    additional programs selected by the tool (optional)
   P\\codex\\a7-tool-out.txt    output of scripts/native-objects.sh (build then reload)
   P\\codex\\a7-family.txt      the family a7cap.sh handed to the tool (optional; else picked the same way)
 Family pick rule (same as a7cap.sh): among 'counts family=' lines with recorded==draws>0 and dropped=0 that also have
@@ -66,7 +67,7 @@ def session_log_path(out_text):
     return Path(m[1].rstrip(";").replace("\\", "/")) / "dsport.log" if m else None
 
 
-def run_checks(out, outp, log, logp, man, manp, tool, toolp, famtxt):
+def run_checks(out, outp, log, logp, man, manp, tool, toolp, famtxt, misses=None):
     res = []
 
     def add(ok, name, text):
@@ -128,15 +129,20 @@ def run_checks(out, outp, log, logp, man, manp, tool, toolp, famtxt):
             s = sum(r["draws"] for r in rows)
             want = num(counts.get(fam, {}), "draws")
             add(want is not None and s == want, "capture pair rows", f"{len(rows)} pairs, draws sum {s:.0f} vs counts draws {want} [{ln(manp, rows[0]['_line'])}]")
-    # The tool joins manifest rows by program before counting distinct shader store ids.
-    rows = pairs.get(fam, []) if fam else []
+    # Join the tool inputs for this family. Capture completeness above uses manifest.txt alone.
+    extra = parse_manifest(misses)[1] if misses is not None else {}
     selected = {}
-    for row in rows:
-        ids = selected.setdefault(row["id"], set())
-        ids.update(tag for tag in row["store_ids"] if tag.startswith("k1:"))
-    program_count = len(selected)
-    want_ids = len(set().union(*selected.values()))
-    want_unformed = sum(not ids for ids in selected.values())
+    conflicting = None
+    for path, source in ((Path(manp).with_name("misses.txt"), extra), (manp, pairs)):
+        for row in source.get(fam, []):
+            current = selected.setdefault(row["id"], dict(row, _path=path, store_ids=set()))
+            if (current["vs"], current["ps"]) != (row["vs"], row["ps"]):
+                conflicting = f" conflicting_stages={row['id']} [{ln(path, row['_line'])}]"
+            current["store_ids"].update(tag for tag in row["store_ids"] if tag.startswith("k1:"))
+    rows = list(selected.values())
+    program_count = len(rows)
+    want_ids = len(set().union(*(row["store_ids"] for row in rows)))
+    want_unformed = sum(not row["store_ids"] for row in rows)
 
     # 4. tool lines
     if tool is None:
@@ -154,8 +160,9 @@ def run_checks(out, outp, log, logp, man, manp, tool, toolp, famtxt):
             nr("tool unformed", "no A7 PROGRAMS line")
         else:
             d = kv(l)
-            ok = program_count > 0 and num(d, "expected") == num(d, "found") == program_count and d.get("missing") == "-"
-            add(ok, "tool PROGRAMS", f"expected={d.get('expected')} found={d.get('found')} missing={d.get('missing')} [{ln(toolp, i)}]")
+            ok = not conflicting and program_count > 0 and num(d, "expected") == num(d, "found") == program_count and d.get("missing") == "-"
+            add(ok, "tool PROGRAMS", f"expected={d.get('expected')} found={d.get('found')} missing={d.get('missing')} [{ln(toolp, i)}]"
+                + (conflicting or ""))
             measured = num(d, "store_ids") == want_ids and num(d, "unformed") == want_unformed
             info = (f"store_ids={d.get('store_ids')} unformed={d.get('unformed')} "
                     f"expected_store_ids={want_ids} expected_unformed={want_unformed} [{ln(toolp, i)}]")
@@ -163,11 +170,11 @@ def run_checks(out, outp, log, logp, man, manp, tool, toolp, famtxt):
                 add(False, "tool unformed", info + " (no manifest rows to check null pixel shaders)")
             else:
                 nullps = [r for r in rows if r["ps"] == "-"]
-                bad = [r for r in nullps if not any(t.startswith("k1:") for t in r["store_ids"])]
+                bad = [r for r in nullps if not r["store_ids"]]
                 with_ps = [r for r in rows if r["ps"] != "-"]
-                unf_ps = [r for r in with_ps if not any(t.startswith("k1:") for t in r["store_ids"])]
+                unf_ps = [r for r in with_ps if not r["store_ids"]]
                 add(measured and not bad, "tool unformed", f"{info}; null-PS pairs {len(nullps)} unformed {len(bad)}; PS pairs {len(with_ps)} unformed {len(unf_ps)} (expected on this base)"
-                    + (f" first bad pair {bad[0]['id']} [{ln(manp, bad[0]['_line'])}]" if bad else ""))
+                    + (f" first bad pair {bad[0]['id']} [{ln(bad[0]['_path'], bad[0]['_line'])}]" if bad else ""))
         i, l = last("A7 SPIRV")
         if l is None:
             add(False, "tool SPIRV", "no A7 SPIRV line")
@@ -255,7 +262,7 @@ def main():
     manp = PR / "a7" / "capture" / "manifest.txt"
     toolp = PR / "codex" / "a7-tool-out.txt"
     famtxt = read(PR / "codex" / "a7-family.txt")
-    return finish(run_checks(out, outp, log, logp, read(manp), manp, read(toolp), toolp, famtxt))
+    return finish(run_checks(out, outp, log, logp, read(manp), manp, read(toolp), toolp, famtxt, read(manp.with_name("misses.txt"))))
 
 
 # ---------------------------------------------------------------- self-test
@@ -358,6 +365,16 @@ def self_test():
         rc = sys.modules[__name__].main_files()
         PR = old
     expect("file mode over a temp tree: exit 0", rc == 0)
+    out, log, man, tool = fx()
+    extra_id = EXAMPLE_STORE_ID.replace(":0000000000000001:", ":0000000000000003:")
+    misses = (f"pair {BOOT4_FAMILY} 00000000000000ab vs=00000000000000b2 ps=00000000000000c1 draws=1 store_ids={extra_id}\n"
+              f"pair {BOOT4_FAMILY} 00000000000000ad vs=00000000000000b4 ps=00000000000000c2 draws=1 store_ids=unformed:early_ok\n")
+    tool = (tool.replace("expected=2 found=2", "expected=3 found=3").replace("store_ids=1", "store_ids=2")
+            .replace("same=2", "same=3").replace("total ok=2", "total ok=3"))
+    joined = run_checks(out, Path("out.txt"), log, Path("dsport.log"), man, Path("manifest.txt"),
+                        tool, Path("tool.txt"), None, misses)
+    expect("a program only in misses.txt counts once alongside manifest programs",
+           all(status == "PASS" for status, _, _ in joined))
     print("SELF-TEST " + ("PASS" if ok else "FAIL"))
     return 0 if ok else 1
 
@@ -369,7 +386,8 @@ def main_files():
     log = read(logp) if logp else None
     manp = PR / "a7" / "capture" / "manifest.txt"
     toolp = PR / "codex" / "a7-tool-out.txt"
-    return finish(run_checks(out, outp, log, logp, read(manp), manp, read(toolp), toolp, read(PR / "codex" / "a7-family.txt")))
+    return finish(run_checks(out, outp, log, logp, read(manp), manp, read(toolp), toolp, read(PR / "codex" / "a7-family.txt"),
+                             read(manp.with_name("misses.txt"))))
 
 
 def pick_cmd(path):

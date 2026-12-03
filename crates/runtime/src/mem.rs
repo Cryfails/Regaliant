@@ -2725,6 +2725,36 @@ pub(crate) fn checked_armed_walk_copy(
     Ok(())
 }
 
+#[cfg(test)]
+pub(crate) fn np12_unarmed_fixture(run: impl FnOnce(u64, u64)) {
+    use std::sync::atomic::Ordering::{Acquire, AcqRel, Release};
+    use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree};
+
+    let _guard = MEM.lock();
+    // The early heap reserved the guest range before the harness started.
+    let address = GUEST_END - (2 << 20);
+    if mixed() { mixed_make(address, address + RG_GRAN).unwrap(); }
+    let page = unsafe { VirtualAlloc(address as _, RG_GRAN as usize, MEM_COMMIT, PAGE_READWRITE) };
+    assert_eq!(page as u64, address, "fixture commit failed: {}", last_error());
+    let previous = WALK_COPY_IP.swap(ds_walk_copy_load as *const () as u64, AcqRel);
+    struct Fixture { address: u64, previous: u64 }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            WALK_COPY_IP.store(self.previous, Release);
+            let first = self.address >> RG_SHIFT;
+            rg_set_range(first, first + 1, false, false);
+            unsafe { VirtualFree(self.address as _, RG_GRAN as usize, MEM_DECOMMIT); }
+        }
+    }
+    let fixture = Fixture { address, previous };
+    let first = address >> RG_SHIFT;
+    rg_set_range(first, first + 1, true, false);
+    // The fixture owns the committed page for the lifetime of every copy.
+    unsafe { std::ptr::write_bytes(page.cast::<u8>(), 0x37, RG_GRAN as usize); }
+    run(address, MAP_GEN.load(Acquire));
+    drop(fixture);
+}
+
 fn walk_copy_end(start: u64, len: usize) -> Result<u64, GuestCopyError> {
     let end = start.checked_add(len as u64).ok_or(GuestCopyError::Table)?;
     if len == 0 || len > 2 * 1024 * 1024 { return Err(GuestCopyError::Table); }

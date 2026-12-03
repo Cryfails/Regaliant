@@ -419,6 +419,7 @@ pub(in crate::gpu::native_pass) fn packet_read_counts() -> (u64, u64) {
     PACKET_READS.with(|current| current.get().map_or((0, 0), |count| (count.reads, count.armed)))
 }
 
+#[derive(Clone, Copy)]
 pub(in crate::gpu::native_pass) struct SiteClock(u64);
 
 impl SiteClock {
@@ -467,30 +468,46 @@ pub(in crate::gpu::native_pass) struct PacketRead {
 
 impl PacketRead {
     pub(in crate::gpu::native_pass) fn start(site: Option<usize>, bytes: usize) -> Option<Self> {
+        let count = PACKET_READS.with(|current| {
+            let mut count = current.get()?;
+            count.reads += 1;
+            count.bytes += bytes as u64;
+            current.set(Some(count));
+            count.site_timers.then_some(count)
+        })?;
+        Some(Self::start_site(site.unwrap_or(count.site_base), bytes, true))
+    }
+
+    #[cfg(test)]
+    pub(in crate::gpu::native_pass) fn start_build3(site: Option<usize>, bytes: usize) -> Option<Self> {
         let count = PACKET_READS.with(Cell::get)?;
         let site = site.unwrap_or(count.site_base);
         packet_counters(|count| {
             count.reads += 1;
             count.bytes += bytes as u64;
         });
+        Some(Self::start_site(site, bytes, count.site_timers))
+    }
+
+    fn start_site(site: usize, bytes: usize, timed: bool) -> Self {
         let sample = PACKET_SITES.with_borrow_mut(|sites| {
             sites.used |= 1 << site;
             let row = &mut sites.rows[site];
             row.reads += 1;
             row.bytes += bytes as u64;
-            if !count.site_timers { return false; }
+            if !timed { return false; }
             sites.samples += 1;
             sites.samples % 64 == 0
         });
-        Some(Self { site, timer: SiteClock::start(sample) })
+        Self { site, timer: SiteClock::start(sample) }
     }
 
-    pub(in crate::gpu::native_pass) fn finish(self, armed: bool) {
-        let ticks = self.timer.map(SiteClock::finish);
+    pub(in crate::gpu::native_pass) fn finish(sample: Option<Self>, armed: bool) {
+        let ticks = sample.as_ref().and_then(|read| read.timer.map(SiteClock::finish));
         if armed { packet_counters(|count| count.armed += 1); }
-        if armed || ticks.is_some() {
+        if let Some(read) = sample && (armed || ticks.is_some()) {
             PACKET_SITES.with_borrow_mut(|sites| {
-                let row = &mut sites.rows[self.site];
+                let row = &mut sites.rows[read.site];
                 row.armed += u64::from(armed);
                 if let Some(ticks) = ticks { row.sampled += 1; row.ticks += ticks; }
             });
@@ -498,8 +515,12 @@ impl PacketRead {
     }
 }
 
+pub(in crate::gpu::native_pass) fn packet_sites_enabled() -> bool {
+    PACKET_READS.with(Cell::get).is_some_and(|count| count.site_timers)
+}
+
 pub(in crate::gpu::native_pass) fn sample_k2_clock() -> Option<fn() -> u64> {
-    if !PACKET_READS.with(Cell::get).is_some_and(|count| count.site_timers) { return None; }
+    if !packet_sites_enabled() { return None; }
     // Keep the next sample pending until the protection scan actually
     // finds an unheld armed range. Untaken scans never enter the sample row.
     PACKET_SITES.with_borrow(|sites|
@@ -517,14 +538,24 @@ pub(in crate::gpu::native_pass) fn packet_optional_pairs(pairs: u64) {
 }
 
 pub(in crate::gpu::native_pass) fn packet_k2_profile(values: [u64; 5]) {
-    if PACKET_READS.with(Cell::get).is_none() { return; }
+    if !packet_sites_enabled() { return; }
     PACKET_SITES.with_borrow_mut(|sites| {
         for (counter, value) in sites.k2.iter_mut().zip(values) { *counter += value; }
     });
 }
 
 pub(in crate::gpu::native_pass) fn packet_site_armed(site: usize) -> u64 {
-    PACKET_SITES.with_borrow(|sites| sites.rows[site].armed)
+    if packet_sites_enabled() { PACKET_SITES.with_borrow(|sites| sites.rows[site].armed) } else { 0 }
+}
+
+#[cfg(test)]
+pub(in crate::gpu::native_pass) fn np12_read_scope<T>(site_timers: bool, run: impl FnOnce() -> T) -> (T, [u64; 4]) {
+    let prior = PACKET_READS.with(|slot| slot.replace(Some(PacketReads { site_timers, ..Default::default() })));
+    let result = run();
+    let phase = PACKET_READS.with(|slot| slot.replace(prior)).unwrap();
+    let site = PACKET_SITES.with_borrow(|sites| sites.rows.iter().map(|row| row.reads).sum());
+    flush_sites(0);
+    (result, [phase.reads, phase.bytes, phase.armed, site])
 }
 
 pub(in crate::gpu::native_pass) struct PacketReadScope {
@@ -1107,7 +1138,9 @@ mod tests {
         PACKET_READS.with(|slot| slot.set(Some(PacketReads::default())));
         assert!(SiteClock::start(false).is_none());
         for _ in 0..512 {
-            PacketRead::start(Some(0), 20).unwrap().finish(true);
+            let sample = PacketRead::start(Some(0), 20);
+            assert!(sample.is_none());
+            PacketRead::finish(sample, true);
             assert!(sample_k2_clock().is_none());
         }
         assert_eq!(packet_read_counts(), (512, 512));

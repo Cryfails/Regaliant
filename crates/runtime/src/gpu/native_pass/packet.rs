@@ -940,18 +940,32 @@ impl<'a> Memory<'a> {
     }
 
     fn read_copy(&self, address: u64, bytes: &mut [u8], observation: &mut WalkCopyObservation) -> Result<(), GuestCopyError> {
+        self.read_copy_accounted::<false>(address, bytes, observation)
+    }
+
+    fn read_copy_accounted<const BUILD3: bool>(
+        &self, address: u64, bytes: &mut [u8], observation: &mut WalkCopyObservation,
+    ) -> Result<(), GuestCopyError> {
         #[cfg(test)]
         if let Some(copy) = self.fixture { return copy(address, bytes).ok_or(GuestCopyError::Fault); }
-        let sample = reader::PacketRead::start(self.tracking.map(|(_, site)| site as usize), bytes.len());
+        let site = self.tracking.map(|(_, site)| site as usize);
+        #[cfg(test)]
+        let sample = if BUILD3 { reader::PacketRead::start_build3(site, bytes.len()) }
+            else { reader::PacketRead::start(site, bytes.len()) };
+        #[cfg(not(test))]
+        let sample = reader::PacketRead::start(site, bytes.len());
+        let profile = BUILD3 || sample.is_some();
         let result = if let Some(k2) = self.k2 {
-            observation.clock = reader::sample_k2_clock();
+            if profile { observation.clock = reader::sample_k2_clock(); }
             let result = crate::mem::copy_checked_walk_armed(address, bytes, self.mapping, self.legacy, &k2.attempt(), observation);
-            reader::packet_optional_pairs(observation.pairs);
-            if observation.k2_eligible {
-                reader::packet_k2_armed();
-                if observation.pairs != 0 {
-                    let [protect, policy, copy] = observation.timing;
-                    reader::packet_k2_profile([0, protect, policy, copy, 1]);
+            if profile {
+                reader::packet_optional_pairs(observation.pairs);
+                if observation.k2_eligible {
+                    reader::packet_k2_armed();
+                    if observation.pairs != 0 {
+                        let [protect, policy, copy] = observation.timing;
+                        reader::packet_k2_profile([0, protect, policy, copy, 1]);
+                    }
                 }
             }
             result
@@ -962,7 +976,7 @@ impl<'a> Memory<'a> {
             observation.armed = observation.refusal.is_some();
             result
         };
-        if let Some(sample) = sample { sample.finish(observation.armed); }
+        reader::PacketRead::finish(sample, observation.armed);
         result
     }
 
@@ -3929,6 +3943,81 @@ pub(super) fn install() -> usize { POOL.get_or_init(|| Arc::new(Pool::new())).by
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn np12_price_unarmed(name: &str, mut copy: impl FnMut(u64, &mut [u8]) -> Result<(), GuestCopyError>, address: u64) {
+        use std::hint::black_box;
+        use std::time::Instant;
+        let mut destination = [0; 20];
+        let mut times = [0; 9];
+        let reads = 12_000;
+        for trial in 0..=times.len() {
+            let start = Instant::now();
+            for step in 0..reads {
+                let at = address + ((step & 63) * 32) as u64;
+                copy(black_box(at), black_box(&mut destination)).unwrap();
+                black_box(destination[step % 20]);
+            }
+            let elapsed = start.elapsed().as_nanos();
+            assert_eq!(destination, [0x37; 20]);
+            if trial != 0 { times[trial - 1] = elapsed; }
+        }
+        times.sort_unstable();
+        let ns = times[times.len() / 2] as f64 / reads as f64;
+        println!("NP12 READ_OVERHEAD mode={name} reads={reads} ns_per_read={ns:.3}");
+    }
+
+    #[test]
+    fn np12_read_overhead() {
+        crate::mem::np12_unarmed_fixture(|address, mapping| {
+            let pool = Pool::new();
+            let pages = FaultedPages::new();
+            let memory = Memory { mapping, ..Memory::current() }.with_armed(&pool, FIXTURE_EPOCH, Some(&pages));
+            let _ = reader::np12_read_scope(false, || {
+                np12_price_unarmed("build3", |at, bytes| memory.read_copy_accounted::<true>(at, bytes, &mut WalkCopyObservation::default()), address);
+            });
+            let access = memory.k2.unwrap();
+            np12_price_unarmed("bypass", |at, bytes| {
+                crate::mem::copy_checked_walk_armed(at, bytes, mapping, false, &access.attempt(), &mut WalkCopyObservation::default())
+            }, address);
+            for (mode, on) in [("off", false), ("on", true)] {
+                let _ = reader::np12_read_scope(on, || {
+                    np12_price_unarmed(mode, |at, bytes| memory.read_copy(at, bytes, &mut WalkCopyObservation::default()), address);
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn np12_site_gate() {
+        crate::mem::np12_unarmed_fixture(|at, mapping| {
+            let pool = Pool::new();
+            for enabled in [false, true] {
+                pool.totals.k2.reset(FIXTURE_EPOCH);
+                let pages = FaultedPages::new();
+                let memory = Memory { mapping, ..Memory::current() }.with_armed(&pool, FIXTURE_EPOCH, Some(&pages));
+                let (_, counters) = reader::np12_read_scope(enabled, || {
+                    let mut bytes = [0; 20];
+                    assert_eq!(memory.read_copy(at, &mut bytes, &mut WalkCopyObservation::default()), Ok(()));
+                    assert_eq!(bytes, [0x37; 20]);
+                    let stale = Memory { mapping: mapping ^ 1, ..memory };
+                    assert_eq!(stale.read_copy(at, &mut bytes, &mut WalkCopyObservation::default()), Err(GuestCopyError::Generation));
+
+                    let sample = reader::PacketRead::start(Some(ReadSite::Record as usize), 20);
+                    assert_eq!(sample.is_some(), enabled);
+                    let attempt = memory.k2.unwrap().attempt();
+                    assert!(matches!(attempt.choose(at, at + 20, true), WalkArmChoice::Copy));
+                    attempt.completed(true, Err(at));
+                    let another = memory.k2.unwrap().attempt();
+                    assert!(matches!(another.choose(at, at + 20, true), WalkArmChoice::KnownFault(_)));
+                    reader::PacketRead::finish(sample, true);
+                });
+                assert_eq!(counters, [3, 60, 1, if enabled { 3 } else { 0 }]);
+                pages.flush_reads(&pool.totals.k2, FIXTURE_EPOCH);
+                assert_eq!(pool.totals.k2.fault.load(Relaxed) as u32, 2);
+                assert_eq!(pool.totals.k2.budget.load(Relaxed) as u32, K2Totals::FAULT_UNIT + 1);
+            }
+        });
+    }
 
     fn fixture_member(draw: u64, flags: u8) -> Member {
         Member { draw, offset: 0, modifier: 0, base: Ok(0), record: Ok([0; 5]),

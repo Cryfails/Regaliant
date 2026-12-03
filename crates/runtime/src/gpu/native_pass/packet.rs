@@ -3431,10 +3431,14 @@ fn share(readable: u64, members: u64) -> f64 {
     if members == 0 { 0.0 } else { readable as f64 / members as f64 }
 }
 
-pub(super) fn render_memory(out: &mut String, label: &str) {
+pub(super) fn render_memory(out: &mut String, label: &str, level: u64) {
     let Some(pool) = POOL.get() else { return; };
     let batches_live = pool.batches_live.load(Acquire);
     let batches_live_high = pool.batches_live_high.load(Relaxed);
+    if level == 0 {
+        let _ = writeln!(out, "NPASS PACKET_MEM label={label} batches_live={batches_live} batches_live_high={batches_live_high}");
+        return;
+    }
     let untallied_walks = pool.untallied_walks.load(Relaxed);
     let tally_calls = pool.totals.profile.tally_calls.load(Relaxed);
     let tally_ticks = pool.totals.profile.tally_ticks.load(Relaxed);

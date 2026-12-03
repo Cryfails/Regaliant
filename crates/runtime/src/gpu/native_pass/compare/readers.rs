@@ -94,8 +94,11 @@ impl Rows {
                 walk, generation: expected.reader.as_ref().and_then(|p| p.generation), bit: expected.bit(),
                 occurrence: actual.map(|member| member.occurrence),
             };
-            let game = expected.reader.as_ref().and_then(|projection| projection.values.get(i))
-                .map_or(Err(TraceId { reason: "no_reader_snapshot", next_rva }), GameField::get);
+            let value = expected.reader.as_ref().map_or(
+                GameField::Unreadable(TraceId { reason: "no_reader_snapshot", next_rva }),
+                |projection| projection.value(i, row.field),
+            );
+            let game = value.get();
             let (result, trace) = match game {
                 Ok(Value::HeaderPair { stage, origin, .. }) => {
                     let witness = actual.and_then(|member| member.shader_origins[match stage {

@@ -168,6 +168,11 @@ pub(in crate::gpu::native_pass) struct Snapshot<T> {
 }
 
 impl<T: Default> Snapshot<T> {
+    #[cfg(test)]
+    pub(super) fn fixture() -> Self {
+        Self { generation: 1, sequence: 1, unset: NO_SETTER, data: T::default() }
+    }
+
     pub(super) fn values(&self) -> &T {
         &self.data
     }
@@ -486,6 +491,7 @@ pub(in crate::gpu::native_pass) fn book_counts(epoch: u64) -> [u64; 4] {
     [read(&book.census.peak), (book.slots.len() * WAYS) as u64, read(&book.census.retired), read(&book.census.full)]
 }
 
+#[cfg(test)]
 pub(in crate::gpu::native_pass) fn reservation_bytes() -> (usize, usize) {
     let book = BOOK.get().map_or(0, |book| {
         std::mem::size_of_val(&*book.slots) + std::mem::size_of_val(&*book.marks)

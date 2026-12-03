@@ -41,10 +41,10 @@ impl<T> Pool<T> {
     }
 
     pub(super) fn reserve(&'static self, value: T) -> Option<Handle<T>> {
-        self.reserve_with(|| value)
+        self.reserve_with(|| Some(value))
     }
 
-    pub(super) fn reserve_with(&'static self, value: impl FnOnce() -> T) -> Option<Handle<T>> {
+    pub(super) fn reserve_with(&'static self, value: impl FnOnce() -> Option<T>) -> Option<Handle<T>> {
         let start = NEXT_WORD.get() % self.free.len();
         for step in 0..self.free.len().min(64) {
             let word = (start + step) % self.free.len();
@@ -62,7 +62,11 @@ impl<T> Pool<T> {
             let index = word * 64 + bit;
             let slot = &self.slots[index];
             // The bitmap excludes every other handle until the final release.
-            unsafe { (*slot.data.get()).write(value()) };
+            let Some(value) = value() else {
+                free.fetch_or(mask, Release);
+                return None;
+            };
+            unsafe { (*slot.data.get()).write(value) };
             slot.refs.store(1, Relaxed);
             let live = self.live.fetch_add(1, Relaxed) + 1;
             self.high_water.fetch_max(live, Relaxed);

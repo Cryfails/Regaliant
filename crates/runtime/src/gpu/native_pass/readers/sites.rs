@@ -316,6 +316,7 @@ pub(crate) fn install_sites(
         }
     }
     super::state::install();
+    super::projection::install();
     super::install_groups();
     super::super::witness::install_shader_origins();
     let _ = REGISTRY.set(registry);

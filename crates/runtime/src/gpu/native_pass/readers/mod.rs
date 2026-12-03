@@ -1,4 +1,6 @@
 mod pool;
+mod projection;
+pub(super) use projection::{Projection, projection_counts, prepare as prepare_projection};
 mod sites;
 mod state;
 
@@ -45,7 +47,8 @@ pub(super) use types::{Field, LowerLeaf, ProgramOrigin, ShaderStage, Source, Val
 pub(super) fn capture_epoch() -> u64 {
     sites::epoch_relaxed()
 }
-use types::{Capture, FrozenMember, Group, GroupState};
+use types::{Capture, Group, GroupState};
+use projection::{IssueRows, IssueVersion, project};
 
 macro_rules! reader_groups {
     ($($group:ident,)*) => {
@@ -75,6 +78,8 @@ macro_rules! reader_groups {
                 cache.$group.get_or_init(|| <Self as state::VersionFields>::read(&states.$group)).as_ref()
             }
         })*
+
+        const FIELD_COUNT: usize = 0 $(+ $group::FIELDS.len())*;
 
         static GROUPS: &[Group] = &[$(
             Group {
@@ -140,23 +145,16 @@ fn encoder_generation(args: &HookArgs<'_>) -> Result<(), state::Failure> {
 
 pub(super) type MemberState = Result<state::Snapshot<GroupStates>, TraceId>;
 
-struct IssueVersion {
-    bit: u16,
-    state: MemberState,
-    modifier: Option<u64>,
-    indirect: Result<indirect::RecordCopy, A10Failure>,
-}
-
 pub(super) struct WalkVersions {
     epoch: u64,
     title: WalkTitle,
     shader_diagnostics: bool,
     pub(super) entry: MemberState,
-    members: Vec<IssueVersion>,
+    members: IssueRows,
     indirect: Option<DrawRange>,
 }
 
-use super::game::{GameField, TraceId};
+use super::game::TraceId;
 
 fn unavailable(reason: state::Loss) -> TraceId {
     TraceId { reason: reason.name(), next_rva: 0x910f7e }
@@ -170,7 +168,7 @@ impl WalkVersions {
         let _cost = PhaseTimer::start(Phase::EntrySnapshot, epoch);
         let entry = snapshot(epoch, title.encoder, title.cb, mapping, producer, 0xad8bc0);
         Some(Self {
-            epoch, title, entry, members: Vec::new(), indirect: None, shader_diagnostics: !optional_site_disabled(0x1d10b90),
+            epoch, title, entry, members: IssueRows::default(), indirect: None, shader_diagnostics: !optional_site_disabled(0x1d10b90),
         })
     }
 
@@ -212,7 +210,17 @@ impl WalkVersions {
         };
         let modifier = self.shader_diagnostics.then(|| shader::take_modifier(epoch, cb, mapping)).flatten();
         let indirect = indirect::freeze(epoch, self.indirect, bit);
-        self.members.push(IssueVersion { bit, state: result, modifier, indirect });
+        if !self.members.push(IssueVersion { bit, state: result, modifier, indirect }) {
+            metrics::note_loss(epoch, Loss::Full, 0xad8f11);
+        }
+    }
+}
+
+impl Drop for WalkVersions {
+    fn drop(&mut self) {
+        let _cost = PhaseTimer::start(Phase::Release, self.epoch);
+        self.members.clear();
+        let _ = std::mem::replace(&mut self.entry, Err(unavailable(Loss::Generation)));
     }
 }
 
@@ -239,103 +247,6 @@ pub(super) fn all_groups_registered() -> bool {
 
 pub(super) fn fields() -> impl Iterator<Item = &'static Field> {
     GROUPS.iter().flat_map(|group| group.fields)
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Projection {
-    pub(super) values: Vec<GameField<Value>>,
-    pub(super) generation: Option<u64>,
-    pub(super) indirect: Option<indirect::RecordCopy>,
-    deferred: Option<Deferred>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Deferred {
-    epoch: u64,
-    title: WalkTitle,
-    bit: u16,
-    state: state::Snapshot<GroupStates>,
-    entry: state::Snapshot<GroupStates>,
-    fields: Vec<usize>,
-}
-
-impl Projection {
-    pub(super) fn resolve(&mut self, memory: &super::game::GameMemory<'_>) {
-        let Some(epoch) = self.deferred.as_ref().map(|deferred| deferred.epoch) else { return };
-        let _cost = PhaseTimer::start(Phase::Submission, epoch);
-        let deferred = self.deferred.take().unwrap();
-        let member = FrozenMember {
-            walk: deferred.title, bit: deferred.bit, state: &deferred.state, entry: &deferred.entry, shader_modifier: None,
-            indirect: Err(A10Failure::NoRange), groups: ProjectedGroups::default(), inherited: ProjectedGroups::default(),
-        };
-        for (i, field) in fields().enumerate() {
-            if deferred.fields.contains(&i) && let Some(resolve) = field.resolve {
-                self.values[i] = resolve(&member, memory);
-            }
-        }
-    }
-}
-
-fn project(walk: &WalkVersions, bit: u16, member: Option<&IssueVersion>) -> Option<Projection> {
-    if GROUPS.is_empty() {
-        return None;
-    }
-    let frozen = match (member, &walk.entry) {
-        (Some(issue), Ok(entry)) => issue.state.as_ref().map(|state| FrozenMember {
-            walk: walk.title, bit, state, entry, shader_modifier: issue.modifier, indirect: issue.indirect,
-            groups: ProjectedGroups::default(), inherited: ProjectedGroups::default(),
-        }).map_err(|trace| *trace),
-        (_, Err(trace)) => Err(*trace),
-        (None, _) => Err(TraceId { reason: "no_title_issue", next_rva: 0xad8f11 }),
-    };
-    let mut deferred = Vec::new();
-    let mut values = Vec::new();
-    let mut indirect = None;
-    for group in GROUPS {
-        let group_error = match sites::registry() {
-            Some(registry) if registry.group_installed(group.name) => {
-                (!registry.group_enabled(group.name)).then_some("required_site_disabled")
-            }
-            _ => Some("reader_group_refused"),
-        };
-        for field in group.fields {
-            let error = field_gate(field, group_error, |rva| !optional_site_disabled(rva));
-            let value = match (error, &frozen) {
-                (Some(trace), _) => GameField::Unreadable(trace),
-                (_, Ok(member)) => {
-                    let result = (group.project)(field, member);
-                    if matches!(field.lower, LowerLeaf::RawArgument(_)) && matches!(result, types::FieldState::Read(_)) {
-                        indirect = member.indirect.ok();
-                    }
-                    if matches!(result, types::FieldState::AtSubmission) && field.resolve.is_some() {
-                        deferred.push(values.len());
-                    }
-                    member.value(field, result)
-                }
-                (_, Err(trace)) => GameField::Unreadable(*trace),
-            };
-            values.push(value);
-        }
-    }
-    let generation = frozen.as_ref().ok().map(|member| member.state.generation);
-    let deferred = frozen.ok().filter(|_| !deferred.is_empty()).map(|member| Deferred {
-        epoch: walk.epoch, title: member.walk, bit: member.bit, state: member.state.clone(),
-        entry: member.entry.clone(), fields: deferred,
-    });
-    Some(Projection { values, generation, indirect, deferred })
-}
-
-
-impl super::predict::SubmissionInput for Option<Projection> {
-    fn reads_indirect(&self) -> bool {
-        self.is_some()
-    }
-
-    fn resolve(&mut self, memory: &super::game::GameMemory<'_>) {
-        if let Some(projection) = self {
-            projection.resolve(memory);
-        }
-    }
 }
 
 #[cfg(test)]

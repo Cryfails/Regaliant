@@ -117,6 +117,15 @@ pub(super) const CALLERS: &[Fingerprint] = &[
 pub(super) mod diagnostic {
     use super::*;
 
+    #[test]
+    fn overlap_losses_name_each_cause_and_stay_in_their_window() {
+        let counters = std::array::from_fn(|_| Count::new());
+        counters[OverlapLoss::SectionLog as usize].add(6, 3);
+        counters[OverlapLoss::CullRange as usize].add(6, 1);
+        assert_eq!(overlap_losses(&counters, 6), (4, "section_log_full_or_busy:3,cull_range_unavailable:1".into()));
+        assert_eq!(overlap_losses(&counters, 7), (0, "none".into()));
+    }
+
     const SLOTS: usize = 4096;
 
     #[derive(Clone, Copy)]
@@ -625,15 +634,20 @@ fn capture_range(args: &HookArgs<'_>, reader: &Capture<State>) -> Result<(), Cap
         let base = base_at.and_then(|at| reader.read(at)).map(u64::from_le_bytes).ok_or(Failure::Read)? & ADDRESS_MASK;
         let count = count_at.and_then(|at| reader.read(at)).map(u16::from_le_bytes).ok_or(Failure::Read)?;
         if cost::timed_site(epoch) {
-            let range = Range::new(base, u64::from(count) * RECORD_BYTES as u64);
-            if count != 0 && range.and_then(|range| book.sections.note(section ^ base, epoch, (section, range))).is_none() {
-                OVERLAP_LOSS.add(epoch, 1);
+            if count != 0 {
+                match Range::new(base, u64::from(count) * RECORD_BYTES as u64) {
+                    None => OverlapLoss::SectionRange.note(epoch),
+                    Some(range) if book.sections.note(section ^ base, epoch, (section, range)).is_none() => {
+                        OverlapLoss::SectionLog.note(epoch);
+                    }
+                    _ => {}
+                }
             }
         }
         book.draw_range(epoch, reader.mapping(), section, base, count)
     })();
     if draw == Err(Failure::Read) && cost::timed_site(epoch) {
-        OVERLAP_LOSS.add(epoch, 1);
+        OverlapLoss::SectionRead.note(epoch);
     }
     super::super::span::note_indirect_range(epoch, section, draw);
     Ok(())
@@ -655,14 +669,17 @@ fn capture_retirement(args: &HookArgs<'_>, reader: &Capture<State>) -> Result<()
 
 fn capture_cull(args: &HookArgs<'_>, _: &Capture<State>) -> Result<(), CaptureFailure> {
     if cost::timed_site(args.epoch) {
-        let seen = (|| {
-            let bytes = args.xmm(0)?;
-            let base = u64::from_le_bytes(bytes[..8].try_into().unwrap()) & ADDRESS_MASK;
-            let range = Range::new(base, CULL_BYTES)?;
-            PUBLICATIONS.get()?.culls.note(base, args.epoch, range)
-        })();
-        if seen.is_none() {
-            OVERLAP_LOSS.add(args.epoch, 1);
+        let range = args.xmm(0)
+            .map(|bytes| u64::from_le_bytes(bytes[..8].try_into().unwrap()) & ADDRESS_MASK)
+            .and_then(|base| Range::new(base, CULL_BYTES));
+        let failure = match (range, PUBLICATIONS.get()) {
+            (None, _) => Some(OverlapLoss::CullRange),
+            (_, None) => Some(OverlapLoss::MissingBook),
+            (Some(range), Some(book)) => book.culls.note(range.base, args.epoch, range)
+                .is_none().then_some(OverlapLoss::CullLog),
+        };
+        if let Some(failure) = failure {
+            failure.note(args.epoch);
         }
     }
     Ok(())
@@ -734,7 +751,55 @@ static COPY_BYTES: Count = Count::new();
 static COPY_TICKS: Count = Count::new();
 static RETIRED: Count = Count::new();
 static RETIRED_BEFORE_DRAW: Count = Count::new();
-static OVERLAP_LOSS: Count = Count::new();
+#[repr(usize)]
+#[derive(Clone, Copy)]
+enum OverlapLoss {
+    SectionRead,
+    SectionRange,
+    SectionLog,
+    CullRange,
+    CullLog,
+    MissingBook,
+}
+
+impl OverlapLoss {
+    const ALL: [Self; 6] = [
+        Self::SectionRead, Self::SectionRange, Self::SectionLog,
+        Self::CullRange, Self::CullLog, Self::MissingBook,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::SectionRead => "section_checked_read_failed",
+            Self::SectionRange => "section_range_invalid",
+            Self::SectionLog => "section_log_full_or_busy",
+            Self::CullRange => "cull_range_unavailable",
+            Self::CullLog => "cull_log_full_or_busy",
+            Self::MissingBook => "publications_unavailable",
+        }
+    }
+
+    fn note(self, epoch: u64) {
+        OVERLAP_LOSSES[self as usize].add(epoch, 1);
+    }
+}
+
+static OVERLAP_LOSSES: [Count; OverlapLoss::ALL.len()] = [const { Count::new() }; OverlapLoss::ALL.len()];
+
+fn overlap_losses(counters: &[Count; OverlapLoss::ALL.len()], epoch: u64) -> (u64, String) {
+    let mut total = 0;
+    let mut reasons = String::new();
+    for (reason, counter) in OverlapLoss::ALL.into_iter().zip(counters) {
+        let count = counter.get(epoch);
+        if count != 0 {
+            total += count;
+            if !reasons.is_empty() { reasons.push(','); }
+            let _ = write!(reasons, "{}:{count}", reason.name());
+        }
+    }
+    if reasons.is_empty() { reasons.push_str("none"); }
+    (total, reasons)
+}
 static PUBLICATION_FAILURES: [Count; Failure::ALL.len()] = [const { Count::new() }; Failure::ALL.len()];
 static SUBMISSION_FAILURES: [Count; Failure::ALL.len()] = [const { Count::new() }; Failure::ALL.len()];
 
@@ -797,7 +862,7 @@ pub(in crate::gpu::native_pass) fn render(
     if COUNTER_WINDOW.load(Ordering::Relaxed) == (epoch << 1 | 1) {
         let Comparison { members, equal, mismatch, .. } = comparison;
         let _ = writeln!(out, "NPASS A10 label={label} copies=unavailable copies_per_flip=unavailable copy_bytes=unavailable copy_ns=unavailable members_compared={members} words_equal={equal} words_mismatch={mismatch} fail_publication=counter_contention fail_submission=counter_contention retired=unavailable retired_before_draw=unavailable");
-        let _ = writeln!(out, "NPASS A10_OVERLAP label={label} sections=unavailable cull_bases=unavailable intersections=unavailable");
+        let _ = writeln!(out, "NPASS A10_OVERLAP label={label} sections=unavailable cull_bases=unavailable intersections=unavailable overlap_loss=unavailable overlap_loss_reason=counter_contention:1");
         return;
     }
     let copies = COPY_HITS.get(epoch);
@@ -815,10 +880,11 @@ pub(in crate::gpu::native_pass) fn render(
     let Comparison { members, equal, mismatch, .. } = comparison;
     let _ = writeln!(out, "NPASS A10 label={label} copies={copies} copies_per_flip={copies_per_flip} copy_bytes={copy_bytes} copy_ns={copy_ns} members_compared={members} words_equal={equal} words_mismatch={mismatch} fail_publication={fail_publication} fail_submission={fail_submission} retired={retired} retired_before_draw={retired_before_draw}");
 
+    let (overlap_loss, overlap_loss_reason) = overlap_losses(&OVERLAP_LOSSES, epoch);
     let ranges = PUBLICATIONS.get().and_then(|book| book.sections.values(epoch).zip(book.culls.values(epoch)));
     let (sections, cull_bases, intersections) = match ranges {
         Some((sections, culls)) => {
-            let count = if complete && OVERLAP_LOSS.get(epoch) == 0 && !sections.is_empty() && !culls.is_empty() {
+            let count = if complete && overlap_loss == 0 && !sections.is_empty() && !culls.is_empty() {
                 intersections(&sections, &culls).to_string()
             } else {
                 "unavailable".into()
@@ -827,7 +893,7 @@ pub(in crate::gpu::native_pass) fn render(
         }
         None => ("unavailable".into(), "unavailable".into(), "unavailable".into()),
     };
-    let _ = writeln!(out, "NPASS A10_OVERLAP label={label} sections={sections} cull_bases={cull_bases} intersections={intersections}");
+    let _ = writeln!(out, "NPASS A10_OVERLAP label={label} sections={sections} cull_bases={cull_bases} intersections={intersections} overlap_loss={overlap_loss} overlap_loss_reason={overlap_loss_reason}");
 }
 
 #[cfg(test)]

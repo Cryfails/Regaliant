@@ -79,7 +79,7 @@ impl Gap {
     fn name(self) -> &'static str {
         ["checked_read", "pass_setup_unread", "pass_slot_encoder", "pass_slot_stale",
          "preset_218", "raster_slot_mismatch", "raster_ambiguous", "argument_base_disagrees",
-         "walk_frame", "header_content", "root_stale_guard_off", "root_length",
+         "walk_frame", "header_read", "root_stale_guard_off", "root_length",
          "colour_owner_consumed", "old_core_unread", "unmatched", "settled_different"][self.index()]
     }
 }
@@ -147,6 +147,8 @@ struct Run {
     index: Read<(u64, u32, u32)>,
     root: Read<Root>,
     stages: [Read<Option<super::readers::PacketHeader>>; 2],
+    header_checks: [Option<HeaderRead>; 2],
+    header_gaps: [u64; 2],
     instance: Read<u32>,
 }
 
@@ -154,7 +156,7 @@ impl Default for Run {
     fn default() -> Self {
         Self {
             raster: Err(Gap::Frame), index: Err(Gap::Frame), root: Err(Gap::Frame),
-            stages: [Err(Gap::Frame); 2], instance: Err(Gap::Frame),
+            stages: [Err(Gap::Frame); 2], header_checks: [None; 2], header_gaps: [0; 2], instance: Err(Gap::Frame),
         }
     }
 }
@@ -323,7 +325,7 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool) {
         counter.store(0, Relaxed);
     }
     for (hits, rva) in &pool.loss { hits.store(0, Relaxed); rva.store(0, Relaxed); }
-    for check in &pool.checks { check.store(0, Relaxed); }
+    for check in pool.checks.iter().chain(&pool.header_checks) { check.store(0, Relaxed); }
     for (members, destinations) in &pool.bind_counts { members.store(0, Relaxed); destinations.store(0, Relaxed); }
     for count in &pool.bind_methods { count.store(0, Relaxed); }
     for count in pool.read_failures.iter().flatten() { count.store(0, Relaxed); }
@@ -587,7 +589,8 @@ struct Pool {
     caller_cap: Cap,
     caller_live: AtomicUsize,
     loss: [(AtomicU64, AtomicU64); Gap::ALL.len()],
-    checks: [AtomicU64; 10],
+    checks: [AtomicU64; 9],
+    header_checks: [AtomicU64; HeaderRead::COUNT],
     bind_counts: [(AtomicU64, AtomicU64); 7],
     bind_methods: [AtomicU64; 2],
     read_failures: [[AtomicU64; 4]; ReadSite::COUNT],
@@ -606,7 +609,8 @@ impl Pool {
             submission_cap: Cap::new(), totals: Totals::default(), fields: [const { FieldCounts::new() }; FIELD_NAMES.len()],
             callers: [const { Caller::new() }; CALLERS], caller_cap: Cap::new(), caller_live: AtomicUsize::new(0),
             loss: [const { (AtomicU64::new(0), AtomicU64::new(0)) }; Gap::ALL.len()],
-            checks: [const { AtomicU64::new(0) }; 10],
+            checks: [const { AtomicU64::new(0) }; 9],
+            header_checks: [const { AtomicU64::new(0) }; HeaderRead::COUNT],
             bind_counts: [const { (AtomicU64::new(0), AtomicU64::new(0)) }; 7],
             bind_methods: [const { AtomicU64::new(0) }; 2],
             read_failures: [const { [const { AtomicU64::new(0) }; 4] }; ReadSite::COUNT],
@@ -882,7 +886,7 @@ fn read_root(memory: &Memory, walk: &Walk, material: Read<u64>, state: Read<[u8;
     Ok(Root { address, words, guards, selection, destinations: [packed(1), packed(8)] })
 }
 
-fn read_run(memory: &Memory, walk: &Walk, rbp: u64, ord: u32) -> Run {
+fn read_run(pool: &Pool, memory: &Memory, walk: &Walk, rbp: u64, ord: u32) -> Run {
     let material = (|| {
         let list = memory.u64(rbp.checked_sub(0x70)?, 0)?;
         let table = memory.u64(list, 0x10)?;
@@ -900,18 +904,16 @@ fn read_run(memory: &Memory, walk: &Walk, rbp: u64, ord: u32) -> Run {
         let width = if upper & 0x3fff_0000 == 0x4_0000 { 32 } else { 16 };
         (base, dword(&state, 0x10), width)
     });
-    let header = |encoder, cb, stage| {
-        let at = memory.word_reason(walk.encoder, encoder, Gap::Header)?;
-        if memory.word_reason(walk.cb, cb, Gap::Header)? != at { return Err(Gap::Header.at(walk.cb + cb)); }
-        if stage == 1 && at == 0 { return Ok(None); }
-        super::readers::packet_header(at, stage, &|a, bytes| memory.copy(a, bytes).ok())
-            .map(Some).ok_or_else(|| Gap::Header.at(at))
-    };
-    let stages = [header(0x1d0, 0x118, 2), header(0x1c8, 0xa8, 1)];
-    let instance = if memory.read::<1>(walk.cb, 0x1e0).is_some_and(|[selector]| selector | 2 == 2) {
-        stages[0].and_then(|header| header.and_then(|header| header.instance).ok_or(Gap::Header))
-    } else { Err(Gap::Header) };
-    Run { raster, index, root: read_root(memory, walk, material, state), stages, instance }
+    let (vs_check, vs_gap, vs) = read_header(pool, memory, walk, 0x1d0, 0x118, 2);
+    let (ps_check, ps_gap, ps) = read_header(pool, memory, walk, 0x1c8, 0xa8, 1);
+    let instance = memory.read_reason::<1>(walk.cb, 0x1e0, Gap::Header).and_then(|[selector]| {
+        if selector | 2 != 2 { return Err(Gap::Header.at(walk.cb + 0x1e0)); }
+        vs.and_then(|header| header.and_then(|header| header.instance).ok_or(Gap::Header.at(vs_gap)))
+    });
+    Run {
+        raster, index, root: read_root(memory, walk, material, state), stages: [vs, ps],
+        header_checks: [Some(vs_check), Some(ps_check)], header_gaps: [vs_gap, ps_gap], instance,
+    }
 }
 
 fn argument_base(memory: &Memory, section: u64, rbp: u64) -> Read<u64> {
@@ -983,11 +985,49 @@ pub(super) fn walk_open(section: u64, draw: u64, context: u64, rsp: u64) {
     });
 }
 
-fn header_check(stage: usize, header: Read<Option<super::readers::PacketHeader>>) -> usize {
-    match header {
-        Ok(Some(header)) if header.complete => 4,
-        Ok(None) if stage == 1 => 9,
-        _ => 5,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+enum HeaderRead { Pass, PointerMismatch, Copy, Layout, Stage, Partial, Absent }
+
+impl HeaderRead {
+    const COUNT: usize = Self::Absent as usize + 1;
+}
+
+fn read_header(
+    pool: &Pool, memory: &Memory, walk: &Walk, encoder: u64, cb: u64, stage: u8,
+) -> (HeaderRead, u64, Read<Option<super::readers::PacketHeader>>) {
+    use super::readers::PacketHeaderError;
+
+    let header = memory.for_site(pool, ReadSite::Header);
+    let declaration = memory.for_site(pool, ReadSite::HeaderDecl);
+    let copies = header.word_reason(walk.encoder, encoder, Gap::Header)
+        .and_then(|at| header.word_reason(walk.cb, cb, Gap::Header).map(|copy| (at, copy)));
+    let (at, copy) = match copies {
+        Ok(pair) => pair,
+        Err(why) => return (HeaderRead::Copy, why.address, Err(why)),
+    };
+    if copy != at {
+        let address = walk.cb + cb;
+        return (HeaderRead::PointerMismatch, address, Err(Gap::Header.at(address)));
+    }
+    if stage == 1 && at == 0 { return (HeaderRead::Absent, 0, Ok(None)); }
+    let failed = std::cell::Cell::new(None);
+    let result = super::readers::packet_header(at, stage, &|a, bytes| header.copy(a, bytes).ok(), &|a, bytes| {
+        declaration.copy(a, bytes).inspect_err(|_| {
+            if failed.get().is_none() { failed.set(Some(a)); }
+        }).ok()
+    });
+    match result {
+        Ok(value) if value.complete => (HeaderRead::Pass, 0, Ok(Some(value))),
+        Ok(value) => (HeaderRead::Partial, failed.get().unwrap_or(at), Ok(Some(value))),
+        Err(error) => {
+            let check = match error {
+                PacketHeaderError::Copy => HeaderRead::Copy,
+                PacketHeaderError::Layout => HeaderRead::Layout,
+                PacketHeaderError::Stage => HeaderRead::Stage,
+            };
+            (check, at, Err(Gap::Header.at(at)))
+        }
     }
 }
 
@@ -1018,9 +1058,9 @@ pub(super) fn member(cb: u64, draw: u64, bit: u64, frame: u64, offset: u32, modi
         })();
         if trackers.is_none() || trackers != walk.trackers || walk.run_count == 0 {
             let _cost = PacketTimer::start(Phase::PacketRun, active);
-            let run = trackers.map_or_else(Run::default, |trackers| read_run(&memory, walk, frame, trackers[0]));
-            for (stage, header) in run.stages.into_iter().enumerate() {
-                pool.checks[header_check(stage, header)].fetch_add(1, Relaxed);
+            let run = trackers.map_or_else(Run::default, |trackers| read_run(pool, &memory, walk, frame, trackers[0]));
+            for check in run.header_checks.into_iter().flatten() {
+                pool.header_checks[check as usize].fetch_add(1, Relaxed);
             }
             if let Ok(root) = run.root {
                 for guard in root.guards { pool.checks[6 + guard as usize].fetch_add(1, Relaxed); }
@@ -1576,7 +1616,7 @@ fn fields(pool: &Pool, walk: &Walk, member: &Member, run: &Run, lower: Lower, dr
     record(16, program(0), draw.vertex.map(Value::Scalar).ok_or(Gap::Lower), false);
     record(17, program(1), draw.pixel.map(|p| p.map_or(Value::Absent, Value::Scalar)).ok_or(Gap::Lower), false);
     let stage = |index: usize, field: fn(super::readers::PacketHeader) -> Option<Value>| {
-        run.stages[index].and_then(|header| header.map_or(Ok(Value::Absent), |header| field(header).ok_or(Gap::Header)))
+        run.stages[index].and_then(|header| header.map_or(Ok(Value::Absent), |header| field(header).ok_or(Gap::Header.at(run.header_gaps[index]))))
     };
     record(18, stage(0, |h| h.wave.map(|wave| Value::u32(u32::from(wave)))),
         actual(decoded.map(|d| Value::u32(d.vertex_wave as u32))), false);
@@ -1641,8 +1681,9 @@ fn fields(pool: &Pool, walk: &Walk, member: &Member, run: &Run, lower: Lower, dr
     record(35, pass.map(|pass| if pass.bind_rva == CASCADE { Value::Absent }
         else { Value::Pair([1.0f32.to_bits(), 0]) }), missing, false);
     readable.and_then(|()| {
-        let partial_header = run.stages.iter().any(|header| matches!(header, Ok(Some(header)) if !header.complete));
-        if partial_header { Err(Gap::Header) } else { Ok(()) }
+        if let Some(index) = run.stages.iter().position(|header| matches!(header, Ok(Some(header)) if !header.complete)) {
+            Err(Gap::Header.at(run.header_gaps[index]))
+        } else { Ok(()) }
     })
 }
 
@@ -1808,11 +1849,12 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, compariso
     }
     render_fields(out, label, &pool.fields, comparison, clean);
     render_loss(pool, label, out);
-    let [preset_ok, preset_bad, colour_ok, colour_bad, header_ok, header_bad, consumed, not_consumed, stale, pixel_absent] =
-        pool.checks.each_ref().map(load);
+    let [preset_ok, preset_bad, colour_ok, colour_bad, _, _, consumed, not_consumed, stale] = pool.checks.each_ref().map(load);
+    let [header_ok, pointer_mismatch, copy, layout, stage, partial, absent] = pool.header_checks.each_ref().map(load);
+    let header_bad = pointer_mismatch + copy + layout + stage + partial;
     let _ = writeln!(out, "NPASS PACKET_CHECK label={label} check=preset_218 pass={preset_ok} fail={preset_bad}");
     let _ = writeln!(out, "NPASS PACKET_CHECK label={label} check=null_colour_owners pass={colour_ok} fail={colour_bad}");
-    let _ = writeln!(out, "NPASS PACKET_CHECK label={label} check=header_content pass={header_ok} fail={header_bad} pixel_absent={pixel_absent}");
+    let _ = writeln!(out, "NPASS PACKET_CHECK label={label} check=header_read pass={header_ok} fail={header_bad} pointer_mismatch={pointer_mismatch} copy={copy} layout={layout} stage={stage} partial={partial} absent={absent}");
     let _ = writeln!(out, "NPASS PACKET_CHECK label={label} check=root_guard consumed={consumed} not_consumed={not_consumed} stale={stale}");
     let _ = writeln!(out, "NPASS PACKET_MATCH label={label} sealed={walks_sealed} matched={matched} unmatched={unmatched} hash_equal={hash_equal} hash_different={hash_different} handed_over={handed_over}");
     render_bindings(pool, label, out);
@@ -2049,17 +2091,22 @@ mod tests {
     }
 
     #[test]
-    fn round_11_review_packet_header_checks_distinguish_absence_and_failure() {
-        use super::super::readers::PacketHeader;
-        let header = PacketHeader {
-            complete: true, hash: 0, entry: 1, instance: None, wave: Some(32),
-            inputs: Some(0), colors: Some([0; 8]), early: Some(false),
+    fn packet_header_checks_distinguish_absence_mismatch_and_copy() {
+        let pool = Pool::new();
+        let walk = Walk { encoder: 0x1000, cb: 0x2000, ..Default::default() };
+        let check = |vs, cb| {
+            let copy = |at, out: &mut [u8]| {
+                let word: u64 = match at { 0x1000 => vs?, 0x2000 => cb?, _ => return None };
+                out.copy_from_slice(&word.to_le_bytes());
+                Some(())
+            };
+            let (outcome, address, _) = read_header(&pool, &Memory::fixture(&copy), &walk, 0, 0, 1);
+            (outcome, address)
         };
-        assert_eq!(header_check(1, Ok(Some(header))), 4);
-        assert_eq!(header_check(1, Ok(Some(PacketHeader { complete: false, hash: 1, ..header }))), 5);
-        assert_eq!(header_check(1, Err(Gap::Header)), 5);
-        assert_eq!(header_check(1, Ok(None)), 9);
-        assert_eq!(header_check(0, Ok(None)), 5);
+        assert_eq!(check(Some(0), Some(0)), (HeaderRead::Absent, 0));
+        assert_eq!(check(Some(1), Some(2)), (HeaderRead::PointerMismatch, 0x2000));
+        assert_eq!(check(Some(1), None), (HeaderRead::Copy, 0x2000));
+        assert_eq!(check(Some(0x3000), Some(0x3000)), (HeaderRead::Copy, 0x3000));
     }
 
     #[test]
@@ -2083,7 +2130,7 @@ mod tests {
             selection: Ok(0), destinations: [None; 2] };
         let run = Run {
             raster: Ok(RasterValue { mode: 0, cull: 0, bias: [0; 2] }), index: Ok((0, 0, 16)),
-            root: Ok(root), stages: [Ok(Some(vertex)), Ok(Some(pixel))], instance: Ok(0),
+            root: Ok(root), stages: [Ok(Some(vertex)), Ok(Some(pixel))], instance: Ok(0), ..Default::default()
         };
         let format = ash::vk::Format::D32_SFLOAT.as_raw();
         let decoded = DecodedDraw {

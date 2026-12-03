@@ -306,10 +306,15 @@ pub(in crate::gpu::native_pass) struct PacketHeader {
     pub(in crate::gpu::native_pass) early: Option<bool>,
 }
 
-pub(in crate::gpu::native_pass) fn packet_header(header: u64, stage: u8, read: &Read<'_>) -> Option<PacketHeader> {
-    let data = bytes::<HEADER_BYTES>(read, header, 0)?;
-    let layout = Layout::decode(header, &data)?;
-    if layout.stage != stage { return None; }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_pass) enum PacketHeaderError { Copy, Layout, Stage }
+
+pub(in crate::gpu::native_pass) fn packet_header(
+    header: u64, stage: u8, read_header: &Read<'_>, read: &Read<'_>,
+) -> Result<PacketHeader, PacketHeaderError> {
+    let data = bytes::<HEADER_BYTES>(read_header, header, 0).ok_or(PacketHeaderError::Copy)?;
+    let layout = Layout::decode(header, &data).ok_or(PacketHeaderError::Layout)?;
+    if layout.stage != stage { return Err(PacketHeaderError::Stage); }
     let hash = Cell::new(data.chunks_exact(4).fold(crate::gpu::BUFFER_HASH_SEED,
         |hash, word| crate::gpu::fold_buffer_hash(hash, u32::from_le_bytes(word.try_into().unwrap()))));
     let complete = Cell::new(true);
@@ -341,7 +346,7 @@ pub(in crate::gpu::native_pass) fn packet_header(header: u64, stage: u8, read: &
     };
     let complete = complete.get() && declaration.user_range.is_some()
         && declaration.semantics.is_some() && required_fields;
-    Some(PacketHeader {
+    Ok(PacketHeader {
         entry: layout.entry, hash: hash.get(), complete, instance, wave: pairs.wave,
         inputs: pairs.input_address, colors: pairs.color_formats, early: pairs.early_tests,
     })
@@ -1191,12 +1196,15 @@ mod tests {
     #[test]
     fn round_11_review_shader_content_requires_complete_reads() {
         let fixture = Header::pixel(false, 0);
-        let decode = |unmapped| packet_header(H, PIXEL, &|at, out| {
-            let lo = usize::try_from(at.checked_sub(H)?).ok()?;
-            if Some(lo) == unmapped { return None; }
-            out.copy_from_slice(fixture.0.get(lo..lo.checked_add(out.len())?)?);
-            Some(())
-        }).unwrap();
+        let decode = |unmapped| {
+            let read = |at: u64, out: &mut [u8]| {
+                let lo = usize::try_from(at.checked_sub(H)?).ok()?;
+                if Some(lo) == unmapped { return None; }
+                out.copy_from_slice(fixture.0.get(lo..lo.checked_add(out.len())?)?);
+                Some(())
+            };
+            packet_header(H, PIXEL, &read, &read).unwrap()
+        };
         let complete = decode(None);
         let partial = decode(Some(CX + 4));
         assert!(complete.complete);
@@ -1205,12 +1213,17 @@ mod tests {
 
         let mut outside = fixture;
         outside.ptr(0x28, SH);
-        let header = packet_header(H, PIXEL, &|at, out| {
+        let read = |at: u64, out: &mut [u8]| {
             let lo = usize::try_from(at.checked_sub(H)?).ok()?;
             out.copy_from_slice(outside.0.get(lo..lo.checked_add(out.len())?)?);
             Some(())
-        }).unwrap();
+        };
+        let header = packet_header(H, PIXEL, &read, &read).unwrap();
         assert!(!header.complete);
+        assert_eq!(packet_header(H, PIXEL, &|_, _| None, &read).unwrap_err(), PacketHeaderError::Copy);
+        assert_eq!(packet_header(H, VERTEX, &read, &read).unwrap_err(), PacketHeaderError::Stage);
+        let bad_layout = |_: u64, out: &mut [u8]| { out.fill(0); Some(()) };
+        assert_eq!(packet_header(H, PIXEL, &bad_layout, &read).unwrap_err(), PacketHeaderError::Layout);
     }
 
     #[test]

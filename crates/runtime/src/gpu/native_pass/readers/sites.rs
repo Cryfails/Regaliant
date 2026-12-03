@@ -418,7 +418,70 @@ fn dispatch_enabled(gate: u32, counter: Option<u32>, count: impl FnOnce(u32), ca
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
+    use crate::hle::libs::fiber;
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc,
+        VirtualFree, VirtualProtect,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThreadStackLimits};
+
+    const INPUT: u32 = 0xa112feed;
+    const EXPECTED: u64 = INPUT as u64 | 1 << 32;
+
+    struct ReaderHook(*mut core::ffi::c_void);
+
+    impl ReaderHook {
+        fn install(
+            check: extern "sysv64" fn(*const u64, u32, u32, *const [u8; 16]) -> *const u64,
+            gate: &'static AtomicU32,
+            timing: Option<(u64, u64)>,
+        ) -> Self {
+            let code = Self(unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) });
+            assert!(!code.0.is_null());
+            // Save entry RSP in R8, copy EDI to XMM0 and set carry before the
+            // hook. Return the XMM0 value and carry to check their restoration.
+            let guest = [
+                0x49, 0x89, 0xe0, 0x66, 0x0f, 0x6e, 0xc7, 0xf9,
+                0x90, 0x90, 0x90, 0x90, 0x90,
+                0x66, 0x0f, 0x7e, 0xc0, 0x0f, 0x92, 0xc2, 0x0f, 0xb6, 0xd2,
+                0x48, 0xc1, 0xe2, 0x20, 0x48, 0x09, 0xd0, 0xc3,
+            ];
+            let memory = unsafe { std::slice::from_raw_parts_mut(code.0.cast::<u8>(), 4096) };
+            let (image, tramp) = memory.split_at_mut(64);
+            image[..guest.len()].copy_from_slice(&guest);
+            let mut patcher = Patcher {
+                image, base: code.0 as u64, tls_slot_disp: 0, tramp_base: code.0 as u64 + 64,
+                tramp, tramp_used: 0, hook_allocator: None,
+            };
+            patcher.hook_group(&[(0, guest.len() as u64)], &[GatedHook {
+                rva: 8, len: 5, arg: 0,
+                handler: GatedHandler::Arguments { call: check, xmm: 1, timing_mask: CAPTURE },
+                gate: Some((gate.as_ptr() as u64, ENABLES)),
+                timing,
+            }]).unwrap();
+            let mut protection = 0;
+            assert_ne!(unsafe { VirtualProtect(code.0, 4096, PAGE_EXECUTE_READ, &mut protection) }, 0);
+            assert_ne!(unsafe { FlushInstructionCache(GetCurrentProcess(), code.0, 4096) }, 0);
+            code
+        }
+
+        fn call(&self) -> u64 {
+            let call: extern "sysv64" fn(u32) -> u64 = unsafe { std::mem::transmute(self.0) };
+            call(INPUT)
+        }
+    }
+
+    impl Drop for ReaderHook {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { VirtualFree(self.0, 0, MEM_RELEASE); }
+            }
+        }
+    }
 
     #[test]
     fn capture_off_beside_a_live_counter() {
@@ -438,16 +501,6 @@ mod tests {
 
     #[test]
     fn installed_gate_preserves_stack_vector_and_flags_with_either_subscriber() {
-        use crate::hle::libs::fiber;
-        use std::cell::Cell;
-        use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
-        use windows_sys::Win32::System::Memory::{
-            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc,
-            VirtualFree, VirtualProtect,
-        };
-        use windows_sys::Win32::System::Threading::GetCurrentProcess;
-
-        const INPUT: u32 = 0xa112feed;
         const FAILURES: [&str; 7] = [
             "counter received vectors", "handler on guest stack", "rsp outside host allocation",
             "vectors outside host allocation", "register bank on wrong stack", "reader args differ",
@@ -535,48 +588,15 @@ mod tests {
             std::ptr::null()
         }
 
-        struct Code(*mut core::ffi::c_void);
-        impl Drop for Code {
-            fn drop(&mut self) {
-                unsafe { VirtualFree(self.0, 0, MEM_RELEASE); }
-            }
-        }
-        let code = Code(unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) });
-        assert!(!code.0.is_null());
-        // Save entry RSP in R8, copy EDI to XMM0 and set carry before the hook.
-        // Return the XMM0 value and carry so both restoration paths are checked.
-        let guest = [
-            0x49, 0x89, 0xe0, 0x66, 0x0f, 0x6e, 0xc7, 0xf9,
-            0x90, 0x90, 0x90, 0x90, 0x90,
-            0x66, 0x0f, 0x7e, 0xc0, 0x0f, 0x92, 0xc2, 0x0f, 0xb6, 0xd2,
-            0x48, 0xc1, 0xe2, 0x20, 0x48, 0x09, 0xd0, 0xc3,
-        ];
-        let memory = unsafe { std::slice::from_raw_parts_mut(code.0.cast::<u8>(), 4096) };
-        let (image, tramp) = memory.split_at_mut(64);
-        image[..guest.len()].copy_from_slice(&guest);
-        let mut patcher = Patcher {
-            image, base: code.0 as u64, tls_slot_disp: 0, tramp_base: code.0 as u64 + 64,
-            tramp, tramp_used: 0, hook_allocator: None,
-        };
-        patcher.hook_group(&[(0, guest.len() as u64)], &[GatedHook {
-            rva: 8, len: 5, arg: 0,
-            handler: GatedHandler::Arguments { call: check, xmm: 1, timing_mask: CAPTURE },
-            gate: Some((GATE.as_ptr() as u64, ENABLES)),
-            timing: Some((TIMING.as_ptr() as u64, TOTAL[0].as_ptr() as u64)),
-        }]).unwrap();
-        let mut protection = 0;
-        assert_ne!(unsafe { VirtualProtect(code.0, 4096, PAGE_EXECUTE_READ, &mut protection) }, 0);
-        assert_ne!(unsafe { FlushInstructionCache(GetCurrentProcess(), code.0, 4096) }, 0);
-        let call: extern "sysv64" fn(u32) -> u64 = unsafe { std::mem::transmute(code.0) };
-        let expected = u64::from(INPUT) | 1 << 32;
-        assert_eq!(call(INPUT), expected);
+        let hook = ReaderHook::install(check, &GATE, Some((TIMING.as_ptr() as u64, TOTAL[0].as_ptr() as u64)));
+        assert_eq!(hook.call(), EXPECTED);
         GATE.store((7 << FLAGS) | COUNTER, Ordering::Relaxed);
-        assert_eq!(call(INPUT), expected);
+        assert_eq!(hook.call(), EXPECTED);
         assert_eq!(COUNTS.load(Ordering::Relaxed), 1);
         assert_eq!(READS.load(Ordering::Relaxed), 0);
         assert_eq!(TOTAL[3].load(Ordering::Relaxed), 0);
         GATE.store((7 << FLAGS) | CAPTURE, Ordering::Relaxed);
-        assert_eq!(call(INPUT), expected);
+        assert_eq!(hook.call(), EXPECTED);
         assert_eq!(COUNTS.load(Ordering::Relaxed), 1);
         assert_eq!(READS.load(Ordering::Relaxed), 1);
         assert_views();
@@ -586,19 +606,93 @@ mod tests {
         let (guest, nested) = fiber::test_hook_stacks(|on_host| {
             TEST_STACK.with(|stack| stack.set(if on_host { 2 } else { 1 }));
             GATE.store(0, Ordering::Relaxed);
-            assert_eq!(call(INPUT), expected);
+            assert_eq!(hook.call(), EXPECTED);
             if !on_host {
                 assert_eq!(fiber::test_hook_host_bounds(), (0, 0));
             }
             GATE.store((7 << FLAGS) | CAPTURE, Ordering::Relaxed);
-            call(INPUT)
+            hook.call()
         });
         TEST_STACK.with(|stack| stack.set(0));
-        assert_eq!((guest, nested), (expected, expected));
+        assert_eq!((guest, nested), (EXPECTED, EXPECTED));
         assert_eq!(READS.load(Ordering::Relaxed), 3);
         assert_views();
         assert_eq!(TOTAL[0].load(Ordering::Relaxed), 3);
         assert_eq!(TOTAL[3].load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn host_stack_bounds_with_forced_os_stack_placement() {
+        const RUNS: u32 = 20;
+        static GATE: AtomicU32 = AtomicU32::new((7 << FLAGS) | CAPTURE);
+
+        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        struct Counts {
+            api_matches: [u32; 2],
+            old_passes: [u32; 2],
+            new_passes: [u32; 2],
+        }
+        thread_local! {
+            static COUNTS: Cell<Counts> = Cell::new(Counts::default());
+        }
+
+        fn with_os_stack_floor(floor: usize) -> ((usize, usize), (usize, usize)) {
+            let (mut api_low, mut api_high) = (0, 0);
+            let (teb_low, teb_high): (usize, usize);
+            // Only the bounds query runs with the substituted floor. The
+            // live allocation and both TEB stack bounds are left intact.
+            unsafe {
+                std::arch::asm!(
+                    "sub rsp, 32",
+                    "mov r12, gs:[0x1478]",
+                    "mov gs:[0x1478], {floor}",
+                    "call {query}",
+                    "mov r8, gs:[0x10]",
+                    "mov r9, gs:[8]",
+                    "mov gs:[0x1478], r12",
+                    "add rsp, 32",
+                    floor = in(reg) floor,
+                    query = in(reg) GetCurrentThreadStackLimits as *const () as usize,
+                    in("rcx") &mut api_low,
+                    in("rdx") &mut api_high,
+                    out("r12") _,
+                    lateout("r8") teb_low,
+                    lateout("r9") teb_high,
+                    clobber_abi("win64"),
+                );
+            }
+            ((api_low, api_high), (teb_low, teb_high))
+        }
+
+        extern "sysv64" fn check(_: *const u64, _: u32, _: u32, vectors: *const [u8; 16]) -> *const u64 {
+            let (low, high) = fiber::test_hook_host_bounds();
+            let rsp: usize;
+            unsafe { std::arch::asm!("mov {}, rsp", out(reg) rsp, options(nostack, nomem, preserves_flags)) };
+            let mut counts = COUNTS.get();
+            for (placement, floor) in [high, low.saturating_sub(0x10000)].into_iter().enumerate() {
+                let (api, teb) = with_os_stack_floor(floor);
+                let contains = |(low, high)| (low..high).contains(&rsp) && (low..high).contains(&(vectors as usize));
+                counts.api_matches[placement] += u32::from(api == (floor, high));
+                counts.old_passes[placement] += u32::from(contains(api));
+                counts.new_passes[placement] += u32::from(teb == (low, high) && contains((low, high)));
+            }
+            COUNTS.set(counts);
+            std::ptr::null()
+        }
+
+        let hook = ReaderHook::install(check, &GATE, None);
+        let (guest, nested) = fiber::test_hook_stacks(|_| {
+            COUNTS.set(Counts::default());
+            for _ in 0..RUNS {
+                assert_eq!(hook.call(), EXPECTED);
+            }
+            COUNTS.get()
+        });
+        for (entry, counts) in [("guest", guest), ("nested HLE", nested)] {
+            assert_eq!(counts, Counts { api_matches: [RUNS; 2], old_passes: [0, RUNS], new_passes: [RUNS; 2] }, "{entry}");
+            println!("{entry} host below OS floor old_pass={}/{} new_pass={}/{}", counts.old_passes[0], RUNS, counts.new_passes[0], RUNS);
+            println!("{entry} host above OS floor old_pass={}/{} new_pass={}/{}", counts.old_passes[1], RUNS, counts.new_passes[1], RUNS);
+        }
     }
 
     #[test]

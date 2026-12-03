@@ -134,7 +134,6 @@ struct HeaderPairs {
     color_formats: Option<[u8; 8]>,
     early_tests: Option<bool>,
     exports: Option<ExportKinds>,
-    matched: u8,
 }
 
 const fn wave(value: u32, wave32_bit: u32) -> u8 {
@@ -146,7 +145,6 @@ fn pixel_pairs(layout: Layout, list: u64, count: u8, read: &Read<'_>) -> HeaderP
         return HeaderPairs::default();
     }
     let mut pairs = [Pair::Missing; PS_PAIRS.len()];
-    let mut matched = 0;
     for index in 0..u64::from(count) {
         let offset = index * 8;
         let Some(reg) = bytes(read, list, offset).map(u32::from_le_bytes) else {
@@ -154,13 +152,11 @@ fn pixel_pairs(layout: Layout, list: u64, count: u8, read: &Read<'_>) -> HeaderP
             return HeaderPairs::default();
         };
         if let Some(index) = PS_PAIRS.iter().position(|&id| id == reg) {
-            matched += 1;
             pairs[index].see(bytes(read, list, offset + 4).map(u32::from_le_bytes));
         }
     }
     let [control, address, colors, exports, z] = pairs.map(Pair::get);
     HeaderPairs {
-        matched,
         wave: control.map(|value| wave(value, 15)),
         input_address: address,
         color_formats: colors.and_then(|value| {
@@ -367,8 +363,16 @@ fn decode_packet_header(layout: Layout, data: &[u8; HEADER_BYTES], read: &Read<'
     let hash = Cell::new(data.chunks_exact(4).fold(crate::gpu::BUFFER_HASH_SEED,
         |hash, word| crate::gpu::fold_buffer_hash(hash, u32::from_le_bytes(word.try_into().unwrap()))));
     let complete = Cell::new(true);
-    let checked = |address, out: &mut [u8]| {
-        if read(address, out).is_none() {
+    let pairs_matched = Cell::new(0u8);
+    let list = address(data, 0x18);
+    let pair_bytes = u64::from(data[0x5b]) * 8;
+    let checked = |at: u64, out: &mut [u8]| {
+        if stage == PIXEL && out.len() == 4
+            && at.checked_sub(list).is_some_and(|offset| offset < pair_bytes && offset % 8 == 4)
+        {
+            pairs_matched.set(pairs_matched.get().saturating_add(1));
+        }
+        if read(at, out).is_none() {
             complete.set(false);
             return None;
         }
@@ -397,7 +401,7 @@ fn decode_packet_header(layout: Layout, data: &[u8; HEADER_BYTES], read: &Read<'
         && declaration.semantics.is_some() && required_fields;
     PacketHeader {
         entry: layout.entry, root_user: address(data, 8),
-        pair_count: if stage == PIXEL { data[0x5b] } else { 0 }, pairs_matched: pairs.matched,
+        pair_count: if stage == PIXEL { data[0x5b] } else { 0 }, pairs_matched: pairs_matched.get(),
         hash: hash.get(), complete, instance, wave: pairs.wave,
         inputs: pairs.input_address, colors: pairs.color_formats, early: pairs.early_tests,
     }

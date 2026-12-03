@@ -1510,6 +1510,33 @@ pub fn overlay(addr: u64, out: &mut [u32]) {
     }
 }
 
+// Read the same cover and before/after words used by uncovered and overlay,
+// but from the old core's already prepared local view. This diagnostic never
+// refreshes LOCAL or ends an entry. Both actions can allocate or take a lock.
+pub(in crate::gpu) enum PacketWord { Covered(u32), Uncovered, Unknown }
+
+pub(in crate::gpu) fn packet_word(address: u64, guest: u32) -> PacketWord {
+    if HERE.with(|here| here.get()) != 1 || VIEW_ON.with(|view| view.get())
+        || HELD.with(|held| held.borrow().is_some())
+    { return PacketWord::Unknown; }
+    if COUNT.load(Ordering::Acquire) == 0 { return PacketWord::Uncovered; }
+    let snapshot = GEN.load(Ordering::Acquire);
+    let result = LOCAL.with(|local| {
+        let Ok(local) = local.try_borrow() else { return PacketWord::Unknown; };
+        if local.0 != snapshot { return PacketWord::Unknown; }
+        for (base, bytes, words, before, earlier) in &local.1 {
+            if *base <= address && address < base + bytes {
+                let index = ((address - base) / 4) as usize;
+                return if guest == words[index] || before_copy(before, earlier, index, guest) {
+                    PacketWord::Covered(words[index])
+                } else { PacketWord::Unknown };
+            }
+        }
+        PacketWord::Uncovered
+    });
+    if GEN.load(Ordering::Acquire) == snapshot { result } else { PacketWord::Unknown }
+}
+
 /// `reads` without the parts entries cover (the reader took the forwarded
 /// words there, so GPU work writing them need not complete first). None:
 /// nothing covered (use `reads` as they are).

@@ -130,6 +130,7 @@ struct Member {
     run: usize,
     settled: Read<()>,
     consumed: bool,
+    bind: [Bind; 2],
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -284,6 +285,9 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool) {
     }
     for (hits, rva) in &pool.loss { hits.store(0, Relaxed); rva.store(0, Relaxed); }
     for check in &pool.checks { check.store(0, Relaxed); }
+    for (members, destinations) in &pool.bind_counts { members.store(0, Relaxed); destinations.store(0, Relaxed); }
+    pool.root_address.store(0, Relaxed);
+    pool.root_words.store(0, Relaxed);
     ACTIVE.store(epoch | if only { PACKET_ONLY } else { 0 } | if preset { PRESET_SWITCH } else { 0 }, Release);
     super::span::GATE.fetch_or(super::span::PACKET_WALKS, Release);
 }
@@ -502,6 +506,9 @@ struct Pool {
     caller_live: AtomicUsize,
     loss: [(AtomicU64, AtomicU64); Gap::ALL.len()],
     checks: [AtomicU64; 9],
+    bind_counts: [(AtomicU64, AtomicU64); 7],
+    root_address: AtomicU64,
+    root_words: AtomicU64,
     live_producers: AtomicUsize,
 }
 
@@ -516,6 +523,8 @@ impl Pool {
             callers: [const { Caller::new() }; CALLERS], caller_cap: Cap::new(), caller_live: AtomicUsize::new(0),
             loss: [const { (AtomicU64::new(0), AtomicU64::new(0)) }; Gap::ALL.len()],
             checks: [const { AtomicU64::new(0) }; 9],
+            bind_counts: [const { (AtomicU64::new(0), AtomicU64::new(0)) }; 7],
+            root_address: AtomicU64::new(0), root_words: AtomicU64::new(0),
             live_producers: AtomicUsize::new(0),
         }
     }
@@ -924,7 +933,7 @@ pub(super) fn member(cb: u64, draw: u64, bit: u64, frame: u64, offset: u32, modi
         } else { Err(Gap::Frame) };
         let record = argument_words(&memory, base, offset);
         let draw = Member { draw, offset, modifier, base, record, run: walk.run_count - 1,
-            settled: Err(Gap::Unmatched), consumed: false };
+            settled: Err(Gap::Unmatched), consumed: false, bind: [Bind::Absent; 2] };
         pool.append(id, draw);
     });
 }
@@ -1440,6 +1449,7 @@ pub(in crate::gpu) fn compare_draw(draw: DrawEvidence) {
     with_draw(lower.at, |pool, walk, member, run| {
         if member.consumed || draw.clear_substitution { return; }
         member.consumed = true;
+        note_bindings(pool, member, run);
         pool.totals.handed_over.fetch_add(1, Relaxed);
         if fields(pool, walk, member, run, lower, draw) {
             pool.totals.readable.fetch_add(1, Relaxed);
@@ -1580,7 +1590,147 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, compariso
     let _ = writeln!(out, "NPASS PACKET_CHECK label={label} check=header_content pass={header_ok} fail={header_bad}");
     let _ = writeln!(out, "NPASS PACKET_CHECK label={label} check=root_guard consumed={consumed} not_consumed={not_consumed} stale={stale}");
     let _ = writeln!(out, "NPASS PACKET_MATCH label={label} sealed={walks_sealed} matched={matched} unmatched={unmatched} hash_equal={hash_equal} hash_different={hash_different} handed_over={handed_over}");
+    render_bindings(pool, label, out);
     pool.caps(out, label);
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Bind {
+    #[default]
+    Absent,
+    Readable,
+    NeedsWait,
+    Unreadable,
+    Different,
+}
+
+fn stage_read_hash(stage: &crate::gpu::shaders::Prepared) -> u64 {
+    stage.reads.iter().fold(crate::gpu::BUFFER_HASH_SEED, |hash, &(address, size)| {
+        [address as u32, (address >> 32) as u32, size as u32, (size >> 32) as u32]
+            .into_iter().fold(hash, crate::gpu::fold_buffer_hash)
+    })
+}
+
+pub(in crate::gpu) fn binding_read_set(stage: &crate::gpu::shaders::Prepared) -> Option<u64> {
+    lower_active().then(|| stage_read_hash(stage))
+}
+
+fn word_matches(coverage: crate::gpu::forward::PacketWord, waited: bool, guest: u32, expected: u32) -> Bind {
+    use crate::gpu::forward::PacketWord;
+    let now = match coverage {
+        PacketWord::Covered(word) => word,
+        PacketWord::Uncovered if waited => guest,
+        PacketWord::Uncovered | PacketWord::Unknown => return Bind::NeedsWait,
+    };
+    if now == expected { Bind::Readable } else { Bind::Different }
+}
+
+fn bind_compare(
+    base: u64, regions: &[(u64, u64)], stages: [(Option<&crate::gpu::shaders::Prepared>, Option<u64>); 2],
+    memory: &Memory<'_>,
+) -> Bind {
+    if base == 0 { return Bind::Unreadable; }
+    let mut result = Bind::NeedsWait;
+    for (stage, waited) in stages {
+        let Some(stage) = stage else { continue; };
+        let waited = waited.is_some_and(|hash| hash == stage_read_hash(stage));
+        let mut position = 0usize;
+        for &(address, len) in &stage.reads {
+            let Ok(words) = usize::try_from(len / 4) else { return Bind::Unreadable; };
+            let Some(end) = position.checked_add(words) else { return Bind::Unreadable; };
+            let Some(expected) = stage.words.get(position..end) else { return Bind::Unreadable; };
+            position = end;
+            for &(offset, count) in regions {
+                let Some(start) = base.checked_add(offset) else { return Bind::Unreadable; };
+                let Some(stop) = start.checked_add(count) else { return Bind::Unreadable; };
+                let Some(read_end) = address.checked_add(len) else { return Bind::Unreadable; };
+                if !overlap(start, stop, address, read_end) { continue; }
+                let (lo, hi) = (start.max(address), stop.min(read_end));
+                if (lo | hi | address) & 3 != 0 { return Bind::Unreadable; }
+                for at in (lo..hi).step_by(4) {
+                    let Some(word) = memory.read::<4>(at, 0).map(u32::from_le_bytes) else { return Bind::Unreadable; };
+                    let Some(&want) = expected.get(((at - address) / 4) as usize) else { return Bind::Unreadable; };
+                    let status = word_matches(crate::gpu::forward::packet_word(at, word), waited, word, want);
+                    if status != Bind::Readable { return status; }
+                    result = status;
+                }
+            }
+        }
+    }
+    result
+}
+
+pub(in crate::gpu) fn consume_bindings(
+    vs: &crate::gpu::shaders::Prepared, ps: Option<&crate::gpu::shaders::Prepared>,
+    waited_vs: Option<u64>, waited_ps: Option<u64>, forward_at_wait: u64,
+) {
+    if !lower_active() { return; }
+    let Some(lower) = LOWER.with(|value| value.get()) else { return; };
+    with_draw(lower.at, |_, _, member, run| {
+        let Ok(root) = run.root else { return; };
+        if root.guards.contains(&Guard::Stale) || !root.guards.contains(&Guard::Consumed) { return; }
+        let same_generation = forward_at_wait == crate::gpu::forward::generation();
+        let stages = [(Some(vs), waited_vs.filter(|_| same_generation)), (ps, waited_ps.filter(|_| same_generation))];
+        let memory = Memory::current();
+        // TRACE-5A §2: the proven constants slices and the captured 0x2d0-byte resource table.
+        for (i, (bit, regions)) in [(1, &[(0x2a0, 16), (0x978, 4)][..]), (8, &[(0, 0x2d0)][..])]
+            .into_iter().enumerate()
+        {
+            if root.selection & (1 << bit) == 0 { continue; }
+            member.bind[i] = root.destinations[i].map_or(Bind::Unreadable, |base| bind_compare(base, regions, stages, &memory));
+        }
+    });
+}
+
+fn note_bindings(pool: &Pool, member: &Member, run: &Run) {
+    let root = run.root.and_then(|root| {
+        if root.guards.contains(&Guard::Stale) { return Err(Gap::RootStale); }
+        root.guards.contains(&Guard::Consumed).then_some(root).ok_or(Gap::Read)
+    });
+    if let Ok(root) = root {
+        pool.bind_counts[0].0.fetch_add(1, Relaxed);
+        if pool.root_address.compare_exchange(0, root.address, Relaxed, Relaxed).is_ok() {
+            pool.root_words.store(u64::from(root.words[0]) | (u64::from(root.words[1]) << 32), Relaxed);
+        }
+        for (i, (bit, value)) in [1, 8].into_iter().zip(member.bind).enumerate() {
+            if root.selection & (1 << bit) == 0 { continue; }
+            let row = match value {
+                Bind::Readable => 1,
+                Bind::NeedsWait | Bind::Absent => 2,
+                Bind::Unreadable => 3,
+                Bind::Different => 4,
+            };
+            let (members, destinations) = &pool.bind_counts[row];
+            members.fetch_add(1, Relaxed);
+            destinations.fetch_add(1, Relaxed);
+            if root.destinations[i].is_none() && row == 2 {
+                destinations.fetch_sub(1, Relaxed);
+            }
+        }
+        pool.bind_counts[5].0.fetch_add(1, Relaxed);
+    } else {
+        pool.bind_counts[6].0.fetch_add(1, Relaxed);
+    }
+}
+
+fn render_bindings(pool: &Pool, label: &str, out: &mut String) {
+    let root_address = pool.root_address.load(Relaxed);
+    let root_words = pool.root_words.load(Relaxed);
+    let names = ["root_words", "contents", "needs_wait", "checked_read", "different",
+        "cull_output", "root_unreadable"];
+    for (i, (reason, (members, destinations))) in names.into_iter().zip(&pool.bind_counts).enumerate() {
+        let members = members.load(Relaxed);
+        let destinations = destinations.load(Relaxed);
+        let readable = if i < 2 { members } else { 0 };
+        let not_readable = members - readable;
+        let destinations_failed = if i >= 2 { destinations } else { 0 };
+        let _ = write!(out, "NPASS PACKET_BIND label={label} members={members} readable={readable} not_readable={not_readable} reason={reason} destinations={destinations} destinations_failed={destinations_failed}");
+        if i == 0 {
+            let _ = write!(out, " root_address={root_address:#x} root_words={:#x},{:#x}",
+                root_words as u32, (root_words >> 32) as u32);
+        }
+        out.push('\n');
+    }
 }
 
 static POOL: OnceLock<Pool> = OnceLock::new();
@@ -1628,6 +1778,17 @@ mod tests {
     }
 
     #[test]
+    fn binding_destinations_fail_independently() {
+        use crate::gpu::forward::PacketWord;
+        let outcomes = [
+            word_matches(PacketWord::Unknown, false, 11, 21),
+            word_matches(PacketWord::Covered(42), false, 17, 42),
+        ];
+        assert_eq!(outcomes, [Bind::NeedsWait, Bind::Readable]);
+        assert_eq!(word_matches(PacketWord::Uncovered, true, 42, 42), Bind::Readable);
+    }
+
+    #[test]
     fn packet_match_failures_leave_next_packet_matchable() {
         let pool = Pool::new();
         let copy = |at, bytes: &mut [u8]| {
@@ -1652,7 +1813,7 @@ mod tests {
                 let id = pool.reserve(i, producer, Walk { producer: who, bounds, span_end: start + 20,
                     hash: if bad_hash { hash ^ 1 } else { hash }, cb: 0x5000, ..Default::default() }).unwrap();
                 assert!(pool.append(id, Member { draw: start, offset: 0, modifier: 0, base: Ok(0x8000),
-                    record: Ok([0; 5]), run: 0, settled: Err(Gap::Unmatched), consumed: false }));
+                    record: Ok([0; 5]), run: 0, settled: Err(Gap::Unmatched), consumed: false, bind: [Bind::Absent; 2] }));
                 producer.open = None;
                 pool.close(id);
                 let slot = &pool.slots[id];
@@ -1686,7 +1847,7 @@ mod tests {
             pool.producer(who, true, |index, producer| {
                 let id = pool.reserve(index, producer, Walk { producer: who, ..Default::default() }).unwrap();
                 assert!(pool.append(id, Member { draw: draw as u64, offset: 0, modifier: 0, base: Ok(1), record: Ok([0; 5]),
-                    run: 0, settled: Ok(()), consumed: false }));
+                    run: 0, settled: Ok(()), consumed: false, bind: [Bind::Absent; 2] }));
                 producer.open = None;
                 pool.close(id);
             }).unwrap();

@@ -3226,12 +3226,18 @@ impl Exec {
         self.sw_set(Some(&vs), 0, true, sw_refuse);
         // (`tune fwd_order`: the forward generation the stages' covers were checked at.)
         let fwd_g0 = super::super::forward::generation();
+        let packet_vs = crate::gpu::native_pass::packet::binding_read_set(&vs);
         let mut waited = self.sync_for_stage(&vs.reads, SYNC_DRAW_READS);
+        let packet_vs = packet_vs.filter(|_| waited);
+        let mut packet_ps = None;
         if let Some(p) = ps.as_ref() {
             // (Nor a pixel stage measuring LOD statistics: its fallback, `lod_fallback`, prepares
             // it again from memory with another SGPR layout.)
             self.sw_set(Some(p), 1, true, sw_refuse.or(lod_measure.then_some(super::SWR_USE)));
-            waited |= self.sync_for_stage(&p.reads, SYNC_DRAW_READS);
+            let read_set = crate::gpu::native_pass::packet::binding_read_set(p);
+            let ps_waited = self.sync_for_stage(&p.reads, SYNC_DRAW_READS);
+            packet_ps = read_set.filter(|_| ps_waited);
+            waited |= ps_waited;
         }
         self.sw_set(None, 0, false, None);
         if waited && !self.sw_hits.is_empty() {
@@ -3337,6 +3343,9 @@ impl Exec {
                     }
                 }
             }
+        }
+        if cp.name == "gpu-gfx" {
+            crate::gpu::native_pass::packet::consume_bindings(&vs, ps.as_ref(), packet_vs, packet_ps, fwd_g0);
         }
         drop(batched_guard);
         drop(masks_guard);

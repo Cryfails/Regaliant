@@ -2387,17 +2387,8 @@ impl FieldCounts {
 
     fn note_not_compared(&self, why: NotCompared) { self.not_compared[why as usize].fetch_add(1, Relaxed); }
 
-    // A read-only row: counts the member under `reason` and keeps the first observed value.
-    #[allow(dead_code)]
-    // It never touches a member's readability or verification.
-    fn observe(&self, reason: Gap, value: Option<[u32; 2]>) {
-        let Some(value) = value else {
-            self.missing[Gap::Lower.index()].fetch_add(1, Relaxed);
-            self.note_not_compared(NotCompared::NoDecodedDraw);
-            return;
-        };
-        self.missing[reason.index()].fetch_add(1, Relaxed);
-        self.note_not_compared(NotCompared::Untraced);
+    fn note_first(&self, value: [u32; 2]) {
+        if self.first_state.load(Relaxed) != 0 { return; }
         if self.first_state.compare_exchange(0, 1, AcqRel, Acquire).is_ok() {
             self.first[0].store(u64::from(value[0]), Relaxed);
             self.first[1].store(u64::from(value[1]), Relaxed);
@@ -2663,6 +2654,10 @@ fn fields_with(pool: &Pool, walk: &Walk, member: &Member, run: &Run, lower: Lowe
             draw.rendering.map(|render| Value::Pair([render.area.0, render.area.1])).ok_or(Gap::Lower), false);
         record(37, expected_viewport.map(viewport_sign), actual(viewport_words.map(viewport_sign)), false);
         record(38, expected_viewport.map(depth_range_value), actual(viewport_words.map(depth_range_value)), false);
+        if let Some(words) = viewport_words {
+            pool.fields[37].note_first([words[3], words[1]]);
+            pool.fields[38].note_first([words[4], words[5]]);
+        }
         // Decision 21.1: the old core's register 0x28B7C against the AGC defaults table entry.
         record(39, Ok(Value::u32(BIAS_CLAMP_RESET)), actual(decoded.and_then(|d| d.bias_clamp).map(Value::u32)), false);
         // WD-7B section 5: bits 26 and 27 of PA_CL_CLIP_CNTL are 0b01 in the guest's closed window.
@@ -3992,6 +3987,13 @@ mod tests {
         for field in ["viewport.extent", "viewport.y_sign", "viewport.depth_range"] {
             let row = text.lines().find(|line| line.contains(&format!("field={field} "))).unwrap();
             assert!(row.ends_with("compared=1 not_compared=0 reason_top=none reason_top_n=0 label_note=viewport_from_pass_witness_expectation_only"), "{row}");
+        }
+        text.clear();
+        render_fields(&mut text, "B", &pool.fields, "", false, true);
+        for (field, first) in [("viewport.y_sign", "first_observed=[0xc3000000,0x43000000]"),
+                               ("viewport.depth_range", "first_observed=[0x0,0x3f800000]")] {
+            let row = text.lines().find(|line| line.contains(&format!("field={field} "))).unwrap();
+            assert!(row.ends_with(first), "{row}");
         }
         // +H (no Y flip) is different in row 33 and in the sign.
         let pool = Pool::new();

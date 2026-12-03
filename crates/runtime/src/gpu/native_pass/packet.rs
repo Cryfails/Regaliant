@@ -359,6 +359,7 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, rr
     }
     for counter in totals.reach.counters() { counter.store(0, Relaxed); }
     if rres_w {
+        pool.arm_w_parts(epoch);
         totals.rres_owner.reset();
         super::rres_w::reset(epoch);
     }
@@ -389,10 +390,12 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, rr
 }
 
 pub(super) fn stop() {
-    let active = ACTIVE.swap(0, AcqRel) & WINDOW_BITS;
+    let settings = ACTIVE.swap(0, AcqRel);
+    let active = settings & WINDOW_BITS;
     if active == 0 { return; }
     super::span::GATE.fetch_and(!super::span::PACKET_WALKS, Release);
     let Some(pool) = POOL.get() else { return; };
+    if settings & RRES_W != 0 { pool.stop_w_parts(active); }
     for (index, producer) in pool.producers.iter().enumerate() {
         if let Some(mut guard) = producer.claim() && let Some(id) = guard.state().open.take() {
             pool.release(id);
@@ -959,6 +962,7 @@ struct BiasExample {
 struct Pool {
     producers: Box<[Producer]>,
     slots: DemandZero<Slot>,
+    w_parts: parking_lot::RwLock<Option<(u64, Arc<[AtomicU64]>)>>,
     producer_cap: Cap,
     pending_cap: Cap,
     member_cap: Cap,
@@ -998,6 +1002,7 @@ impl Pool {
             producers: (0..PRODUCERS).map(|_| Producer::new()).collect(),
             // The atomic state is zero (FREE), and both payloads are MaybeUninit.
             slots: unsafe { DemandZero::new(PRODUCERS * PENDING) },
+            w_parts: parking_lot::RwLock::new(None),
             producer_cap: Cap::new(), pending_cap: Cap::new(), member_cap: Cap::new(),
             submission_cap: Cap::new(), span_draw_cap: Cap::new(), example_cap: Cap::new(),
             examples_used: AtomicUsize::new(0), examples: [const { ReportSample::new() }; BIAS_EXAMPLES],
@@ -1021,6 +1026,22 @@ impl Pool {
 
     fn bytes(&self) -> usize {
         self.producers.len() * size_of::<Producer>() + self.slots.len() * size_of::<Slot>() + size_of::<Self>()
+    }
+
+    fn arm_w_parts(&self, epoch: u64) {
+        let parts = (0..self.slots.len()).map(|_| AtomicU64::new(0)).collect();
+        *self.w_parts.write() = Some((epoch, parts));
+    }
+
+    fn w_parts(&self, epoch: u64) -> Option<Arc<[AtomicU64]>> {
+        let active = self.w_parts.try_read()?;
+        let (armed, parts) = active.as_ref()?;
+        (*armed == epoch).then(|| Arc::clone(parts))
+    }
+
+    fn stop_w_parts(&self, epoch: u64) {
+        let mut active = self.w_parts.write();
+        if active.as_ref().is_some_and(|(armed, _)| *armed == epoch) { *active = None; }
     }
 
     fn producer_index(&self, who: u64, enroll: bool) -> Option<usize> {
@@ -1782,29 +1803,25 @@ pub(in crate::gpu) struct Batch(Option<Arc<BatchOwner>>);
 struct BatchOwner {
     first: std::num::NonZeroUsize,
     pool: Arc<Pool>,
+    // A batch keeps its W counters valid across a window stop or re-arm.
+    w_parts: Option<Arc<[AtomicU64]>>,
 }
 
 #[derive(Default)]
 struct PendingBatch {
     first: Option<std::num::NonZeroUsize>,
-    rres_w: bool,
+    w_parts: Option<Arc<[AtomicU64]>>,
 }
 
 fn link(id: usize) -> std::num::NonZeroUsize {
     std::num::NonZeroUsize::new(id + 1).unwrap()
 }
 
-#[derive(Default)]
-struct RresWalk {
-    first: AtomicU8,
-    parts: AtomicU64,
-}
-
 struct SealedLink {
     span: super::span::Sealed,
     overlap: bool,
     execution_hash: AtomicU8,
-    rres: Option<RresWalk>,
+    rres_first: Option<AtomicU8>,
     next: Option<std::num::NonZeroUsize>,
 }
 
@@ -1825,7 +1842,7 @@ impl PendingBatch {
                 sealed.next = kept;
                 kept = Some(reference);
                 pool.totals.matched.fetch_add(1, Relaxed);
-                if self.rres_w {
+                if self.w_parts.is_some() {
                     let count = unsafe { (*slot.walk.get()).assume_init_ref() }.count;
                     pool.totals.rres_owner.matched_members.fetch_add(count as u64, Relaxed);
                 }
@@ -1838,16 +1855,17 @@ impl PendingBatch {
         let (ordinal, start, end) = accepted;
         let span = super::span::Sealed::from_packet(ordinal as u32, start..end,
             walk.bounds.cursor..walk.span_end, walk.epoch, walk.producer, walk.serial, walk.count);
+        if let Some(parts) = &self.w_parts { parts[id].store(0, Relaxed); }
         unsafe { (*pool.slots[id].sealed.get()).write(SealedLink {
             span, overlap: false, execution_hash: AtomicU8::new(0),
-            rres: self.rres_w.then(RresWalk::default), next: self.first,
+            rres_first: self.w_parts.as_ref().map(|_| AtomicU8::new(0)), next: self.first,
         }); }
         self.first = Some(link(id));
     }
 
     fn publish(self, pool: &Arc<Pool>) -> Batch {
         let Some(first) = self.first else { return Batch::default(); };
-        let owner = Arc::new(BatchOwner { first, pool: Arc::clone(pool) });
+        let owner = Arc::new(BatchOwner { first, pool: Arc::clone(pool), w_parts: self.w_parts });
         let live = pool.batches_live.fetch_add(1, AcqRel) + 1;
         pool.batches_live_high.fetch_max(live, Relaxed);
         Batch(Some(owner))
@@ -1960,7 +1978,11 @@ pub(in crate::gpu) fn prepare_submission(queue: u32, buffers: &[(u64, u32)]) -> 
     if queue != crate::gpu::GFX || active == 0 { return Batch::default(); }
     let _cost = PacketTimer::start(Phase::PacketSeal, active);
     let Some(pool) = POOL.get() else { return Batch::default(); };
-    let mut batch = PendingBatch { rres_w: settings & RRES_W != 0, ..PendingBatch::default() };
+    let mut batch = PendingBatch::default();
+    if settings & RRES_W != 0 {
+        let Some(parts) = pool.w_parts(active) else { return Batch::default(); };
+        batch.w_parts = Some(parts);
+    }
     let memory = Memory::current();
     pool.submission_cap.see(buffers.len());
     let oversize = buffers.len() > SUBMISSION_ENTRIES;
@@ -2087,7 +2109,8 @@ fn find_draw<T>(
     let reach = matches!(lookup, DrawLookup::Begin { .. }).then_some(&pool.totals.reach);
     let mut next = Some(origin.batch.first);
     while let Some(reference) = next {
-        let slot = &pool.slots[reference.get() - 1];
+        let id = reference.get() - 1;
+        let slot = &pool.slots[id];
         let sealed = unsafe { (*slot.sealed.get()).assume_init_ref() };
         next = sealed.next;
         if sealed.span.accepted_ordinal as usize != origin.ordinal || !sealed.span.walk.bytes.contains(&at) {
@@ -2112,9 +2135,11 @@ fn find_draw<T>(
             if i == 0 { reach.hit_index0.fetch_add(1, Relaxed); }
             if matches!(lookup, DrawLookup::Begin { worker: true }) { reach.hit_on_worker_cp.fetch_add(1, Relaxed); }
         }
-        if let DrawLookup::Rres { worker } = lookup && let Some(rres) = &sealed.rres {
-            if i == 0 { pool.totals.rres_owner.first_member(&rres.first, worker, walk.count); }
-            rres_member(slot, &rres.parts, walk, members, i, worker);
+        if let DrawLookup::Rres { worker } = lookup
+            && let (Some(first), Some(parts)) = (&sealed.rres_first, &origin.batch.w_parts)
+        {
+            if i == 0 { pool.totals.rres_owner.first_member(first, worker, walk.count); }
+            rres_member(slot, &parts[id], walk, members, i, worker);
         }
         let run = unsafe { (&*slot.runs.get())[member.run].assume_init_ref() };
         return Some(use_draw(pool, walk, member, run, pages));
@@ -3149,11 +3174,17 @@ mod tests {
     #[test]
     fn rres_main_cp_share_uses_member_zero_and_all_matched_members() {
         let pool = Arc::new(Pool::new());
-        let mut pending = PendingBatch { rres_w: true, ..PendingBatch::default() };
+        assert!(pool.w_parts(FIXTURE_EPOCH).is_none());
+        pool.arm_w_parts(FIXTURE_EPOCH);
+        let parts = pool.w_parts(FIXTURE_EPOCH).unwrap();
+        assert_eq!(parts.len(), PRODUCERS * PENDING);
+        let mut pending = PendingBatch { w_parts: Some(parts), ..PendingBatch::default() };
         add_worker_walk(&pool, &mut pending, 396, 0x1000, 2);
         add_worker_walk(&pool, &mut pending, 397, 0x2000, 3);
         pending.prune_overlaps(&pool);
         let batch = pending.publish(&pool);
+        pool.stop_w_parts(FIXTURE_EPOCH);
+        assert!(pool.w_parts(FIXTURE_EPOCH).is_none());
         let origin = fixture_origin(&batch);
         let visit = |at, worker| {
             find_draw(&origin, at, FIXTURE_EPOCH, DrawLookup::Rres { worker },

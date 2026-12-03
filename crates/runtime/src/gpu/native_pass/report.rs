@@ -128,6 +128,7 @@ static CUTS: OnceLock<Box<[flightrec::MeasurementSlot<CUT_FIELDS>]>> = OnceLock:
 
 struct Window {
     oldcore: Option<std::sync::Arc<oldcore::Counters>>,
+    meter_edges: bool,
     label: &'static str,
     epoch: u64,
     level: u64,
@@ -301,6 +302,33 @@ impl ArmOptions {
     }
 }
 
+fn plan_requests_oldcore(plan: &str) -> bool {
+    plan.lines().any(|line| {
+        let Some(command) = line.trim().strip_prefix("print \"dsport-control: npass arm ")
+            .and_then(|line| line.strip_suffix('"')) else { return false; };
+        let mut words = command.split_ascii_whitespace();
+        let (Some(label @ ("TM" | "T")), Some("128")) = (words.next(), words.next()) else { return false; };
+        ArmOptions::parse(words).and_then(|options| options.packet_options(label)).is_ok()
+    })
+}
+
+fn boot_requests_oldcore() -> bool {
+    // The area runner selects its automation file at boot. A precedes the
+    // TM/T commands, so read their explicit opt-in before arming the baseline.
+    static REQUESTED: OnceLock<bool> = OnceLock::new();
+    super::requested_at_boot() && *REQUESTED.get_or_init(|| {
+        let devlog = crate::paths().runtime().join("devlog");
+        let Ok(args) = std::fs::read_to_string(devlog.join("commandlineargs.txt")) else { return false; };
+        let Some(file) = args.split_ascii_whitespace().find_map(|word| word.strip_prefix("+automate_loadfile=#/")) else { return false; };
+        let path = std::path::Path::new(file);
+        let mut components = path.components();
+        if !matches!((components.next(), components.next()), (Some(std::path::Component::Normal(_)), None)) {
+            return false;
+        }
+        std::fs::read_to_string(devlog.join(path)).is_ok_and(|plan| plan_requests_oldcore(&plan))
+    })
+}
+
 pub(crate) fn arm<'a>(
     label: &str, intervals: &str, words: impl IntoIterator<Item = &'a str>,
 ) -> Result<(), &'static str> {
@@ -393,9 +421,11 @@ fn arm_window<'a>(
     } else {
         0.0
     };
+    let meter_edges = oldcore_only || boot_requests_oldcore();
     let counters = oldcore_only.then(Default::default);
     control.active = Some(Window {
         oldcore: counters.clone(),
+        meter_edges,
         label,
         epoch,
         level,
@@ -417,9 +447,13 @@ fn arm_window<'a>(
     });
     FIRST.store(0, Ordering::Relaxed);
     LAST.store(0, Ordering::Relaxed);
-    if label == "A" { control.oldcore_price = oldcore::Price::default(); }
-    oldcore::arm(epoch, options.oldcore_time, oldcore_only || label == "A", counters.as_ref());
-    tune_edge(label, "arm");
+    if meter_edges {
+        if label == "A" { control.oldcore_price = oldcore::Price::default(); }
+        if oldcore_only || label == "A" {
+            oldcore::arm(epoch, options.oldcore_time, true, counters.as_ref());
+        }
+        tune_edge(label, "arm");
+    }
     let mode = if level == 3 { HANDOVER_WINDOW | NO_LEGACY_TIMING }
         else if oldcore_only { NO_LEGACY_TIMING } else { 0 };
     EPOCH.store(epoch | mode, Ordering::Release);
@@ -726,7 +760,7 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
     require_measurement()?;
     let mut control = CONTROL.lock();
     if let Some(window) = control.active.take() {
-        tune_edge(window.label, "end");
+        if window.meter_edges { tune_edge(window.label, "end"); }
         hook_stack::stop();
         price::stop();
         cost::stop_diversions();
@@ -748,7 +782,7 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
         let mut result = window.render(eligible, entered, closed);
         let scored = (LAST.load(Ordering::Relaxed) != 0 && flightrec::accepted_sequence() >= LAST.load(Ordering::Relaxed))
             .then_some(window.intervals).unwrap_or(0);
-        if window.label == "A" { control.oldcore_price.base = oldcore::cpu_per_flip(scored); }
+        if window.meter_edges && window.label == "A" { control.oldcore_price.base = oldcore::cpu_per_flip(scored); }
         if window.options.oldcore_time == oldcore::Mode::Match { control.oldcore_price.matched = oldcore::cpu_per_flip(scored); }
         oldcore::stop();
         if let Some(counters) = &window.oldcore {
@@ -1183,6 +1217,17 @@ mod tests {
         let explicit = ArmOptions::parse(["armed_ro_reads"]).unwrap();
         assert!(explicit.packet_options("K").unwrap().armed_ro_reads);
         assert!(explicit.packet_options("A").is_err());
+    }
+
+    #[test]
+    fn oldcore_boot_opt_in_requires_a_meter_arm_in_the_plan() {
+        let baseline = "print \"dsport-control: npass arm A 128\"\n";
+        assert!(!plan_requests_oldcore(baseline));
+        assert!(!plan_requests_oldcore("// print \"dsport-control: npass arm T 128 oldcore_time=timed\""));
+        assert!(!plan_requests_oldcore("print \"dsport-control: npass arm K2 128 oldcore_time=timed\""));
+        assert!(!plan_requests_oldcore("print \"dsport-control: npass arm TM 128 oldcore_time=timed\""));
+        assert!(plan_requests_oldcore("print \"dsport-control: npass arm TM 128 oldcore_time=match view=6\""));
+        assert!(plan_requests_oldcore("print \"dsport-control: npass arm T 128 oldcore_time=timed view=6\""));
     }
 
     #[test]

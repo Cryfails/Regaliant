@@ -31,7 +31,10 @@ const RETAINED_PAIRS: usize = SHARDS * PAIRS;
 const PROBE: usize = 16;
 const CLOSED: u64 = 1 << 63;
 
-static ENABLED: AtomicBool = AtomicBool::new(false);
+const NO_REQUEST: u8 = 0;
+const INACTIVE: u8 = 1;
+const ARMED: u8 = 2;
+static CAPTURE_MODE: AtomicU8 = AtomicU8::new(NO_REQUEST);
 static STATE: OnceLock<Capture> = OnceLock::new();
 static REQUEST: OnceLock<Request> = OnceLock::new();
 
@@ -55,13 +58,27 @@ pub(in crate::gpu) fn requested_at_startup() -> bool {
     REQUEST.get().is_some()
 }
 
+/// None for a boot without capture. A configured session can pause and resume.
+#[inline]
+pub(crate) fn registration_capture() -> Option<bool> {
+    #[cfg(test)]
+    if TEST_CAPTURE.with(Cell::get).is_some() {
+        return Some(!TEST_CAPTURE_PAUSED.with(Cell::get));
+    }
+    match CAPTURE_MODE.load(Relaxed) {
+        NO_REQUEST => None,
+        ARMED => Some(crate::gpu::tune::native_pass() != 0),
+        _ => Some(false),
+    }
+}
+
 #[inline(always)]
 pub(crate) fn enabled() -> bool {
     #[cfg(test)]
     if TEST_CAPTURE.with(Cell::get).is_some() {
         return !TEST_CAPTURE_PAUSED.with(Cell::get);
     }
-    ENABLED.load(Relaxed) && crate::gpu::tune::native_pass() != 0
+    CAPTURE_MODE.load(Relaxed) == ARMED && crate::gpu::tune::native_pass() != 0
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -835,7 +852,9 @@ pub(crate) fn configure(existing: impl FnOnce() -> PathBuf, default_store: impl 
     let Some(path) = env.as_deref().map(Path::new).or(miss_input) else { return Ok(()) };
     REQUEST.set(Request {
         path: path.into(), existing: existing(), default_store: default_store(), misses_only, activated: OnceLock::new(),
-    }).map_err(|_| "capture already configured".into())
+    }).map_err(|_| "capture already configured")?;
+    let _ = CAPTURE_MODE.compare_exchange(NO_REQUEST, INACTIVE, Relaxed, Relaxed);
+    Ok(())
 }
 
 pub(in crate::gpu) fn activate() {
@@ -873,7 +892,7 @@ fn arm(request: &Request) -> Result<(), String> {
         misses_only: request.misses_only,
     };
     STATE.set(state).map_err(|_| "capture already armed")?;
-    ENABLED.store(true, Relaxed);
+    CAPTURE_MODE.store(ARMED, Relaxed);
     Ok(())
 }
 
@@ -1381,7 +1400,7 @@ pub(crate) fn claim_shutdown() -> bool {
 
 pub(crate) fn finish() {
     let Some(state) = STATE.get() else { return };
-    if !ENABLED.swap(false, Relaxed) {
+    if CAPTURE_MODE.swap(INACTIVE, Relaxed) != ARMED {
         return;
     }
     state.active.fetch_or(CLOSED, AcqRel);

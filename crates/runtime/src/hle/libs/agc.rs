@@ -526,7 +526,8 @@ sysv! {
             return ERR_INVALID_SHADER_PROGRAM;
         }
         use crate::gpu::native_pass::direct::{capture as a7_capture, store_client, store::startup};
-        let capture = a7_capture::enabled();
+        let capture_session = a7_capture::registration_capture();
+        let capture = capture_session == Some(true);
         let stage = *((h + TYPE) as *const u8);
         let native = if capture { a7_capture::registered_stage(stage, h, code) } else { None };
         let stamp_store = startup::stamp_enabled();
@@ -593,7 +594,17 @@ sysv! {
                     let prior_number = (!stamped).then(next_registration);
                     let mut shaders = SHADERS.lock();
                     let r = prior_number.unwrap_or_else(next_registration);
-                    if capture {
+                    if stamp_store {
+                        if let Some(stamp) = store_stamp {
+                            shaders.store_stamps.insert(addr, (r, stamp));
+                        } else {
+                            shaders.store_stamps.remove(&addr);
+                        }
+                    }
+                    let previous = shaders.programs.insert(addr, ShaderRegistration {
+                        size: size as usize, instance_slot: instance_offset_slot_of(h, stage), capture_stamp: a7.is_some(), number: r,
+                    });
+                    if capture_session.is_some() && (capture || previous.as_ref().is_some_and(|entry| entry.capture_stamp)) {
                         use std::collections::btree_map::Entry;
                         use std::sync::atomic::Ordering::Release;
                         match (shaders.stamps.entry(addr), a7) {
@@ -611,21 +622,6 @@ sysv! {
                                 entry.remove().number.store(r, Release);
                             }
                             (Entry::Vacant(_), None) => {}
-                        }
-                    }
-                    if stamp_store {
-                        if let Some(stamp) = store_stamp {
-                            shaders.store_stamps.insert(addr, (r, stamp));
-                        } else {
-                            shaders.store_stamps.remove(&addr);
-                        }
-                    }
-                    let previous = shaders.programs.insert(addr, ShaderRegistration {
-                        size: size as usize, instance_slot: instance_offset_slot_of(h, stage), capture_stamp: a7.is_some(), number: r,
-                    });
-                    if !capture && previous.as_ref().is_some_and(|entry| entry.capture_stamp) {
-                        if let Some(stamp) = shaders.stamps.remove(&addr) {
-                            stamp.number.store(r, std::sync::atomic::Ordering::Release);
                         }
                     }
                     let commit = observe.then(|| {

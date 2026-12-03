@@ -609,6 +609,8 @@ fn rec_thread() {
     // (The unmet waits' labels of the other kind, by the flip that met them: written by a later GPU
     // command of the title's, or by none within 4 flips.)
     let mut pending: HashMap<u64, Pend> = HashMap::new();
+    // (Each such flag's address, by the flip its flag turned met in guest memory.)
+    let mut lifes: HashMap<u64, u64> = HashMap::new();
     let mut polled = 0u64;
     while let Ok((s, mut chunk, last)) = rx.recv() {
         let t = super::exec::Tick::now();
@@ -627,6 +629,10 @@ fn rec_thread() {
                     let v = unsafe { if pd.wide { std::ptr::read_volatile(a as *const u64) } else { std::ptr::read_volatile(a as *const u32) as u64 } };
                     if wait_met(pd.func, v & pd.mask, pd.reference & pd.mask) {
                         pd.met = Some(now - pd.at);
+                        if lifes.len() > 1 << 17 {
+                            lifes.clear();
+                        }
+                        lifes.insert(a, ps.flips);
                     }
                 }
             }
@@ -668,7 +674,21 @@ fn rec_thread() {
                             written = Some((a64(w(3), w(4)), (w(5) & 0x03FF_FFFF) as u64));
                         }
                         pm4::op::WAIT_REG_MEM | pm4::op::WAIT_REG_MEM64 => {
-                            if rec_wait_at(*op, payload, &gpu_labels) {
+                            let r = rec_wait_at(*op, payload, &gpu_labels);
+                            let la = a64(w(1), w(2));
+                            if r == 1 && !gpu_labels.contains(&la) {
+                                REC_WAITS[3].fetch_add(1, Ordering::Relaxed);
+                                // (In the same flip: another waiter of the same flag, set already. In an
+                                // earlier flip: the flag of an earlier use, never reset, or written back
+                                // after the title reused its frame memory.)
+                                if let Some(&f) = lifes.get(&la) {
+                                    let n = REC_WAITS[if f == ps.flips { 4 } else { 5 }].fetch_add(1, Ordering::Relaxed);
+                                    if f != ps.flips && n < 30 {
+                                        crate::info!("native shadow: the records' thread met a memory wait at once on flag {la:#x}, which an earlier wait's flag there had turned met by its flip {f} (now {})", ps.flips);
+                                    }
+                                }
+                            }
+                            if r == 3 {
                                 past_unmet = true;
                                 if pending.len() < 1 << 16 {
                                     let wide = *op == pm4::op::WAIT_REG_MEM64;
@@ -712,7 +732,7 @@ fn rec_thread() {
                     }
                     if census && ps.flips % 100 == 0 {
                         let v = |i: usize| REC_WAITS[i].load(Ordering::Relaxed);
-                        crate::info!("native shadow: the records' thread at its flip {}: the title's memory waits met {}, unmet on a label its GPU commands write {}, unmet on another {} (its label written by a later GPU command {}, met in guest memory first {}; met in guest memory with no GPU command writing it after <1 ms {}, <3 {}, <10 {}, <30 {}, more {}; never met in 4 flips {}), its commands {} of them past an unmet other in their submission {} (DS_NATIVE_REC_WAIT)", ps.flips, v(0), v(1), v(2), v(8), v(10), v(11), v(12), v(13), v(14), v(15), v(9), v(7), v(6));
+                        crate::info!("native shadow: the records' thread at its flip {}: the title's memory waits met {}, unmet on a label its GPU commands write {}, unmet on another {} (its label written by a later GPU command {}, met in guest memory first {}; met in guest memory with no GPU command writing it after <1 ms {}, <3 {}, <10 {}, <30 {}, more {}; never met in 4 flips {}), met at once on another label {} (of them on a flag an earlier wait's had turned met at that address in the same flip {}, in an earlier flip {}), its commands {} of them past an unmet other in their submission {} (DS_NATIVE_REC_WAIT)", ps.flips, v(0), v(1), v(2), v(8), v(10), v(11), v(12), v(13), v(14), v(15), v(9), v(3), v(4), v(5), v(7), v(6));
                     }
                     if ps.flips % 100 == 0 {
                         if let Some(c) = ps.census.as_mut() {
@@ -748,10 +768,11 @@ fn rec_wait_on() -> bool {
 }
 
 /// The records' thread's census of the title's memory waits (`rec_wait_on`): met, unmet on a label
-/// a GPU command writes, unmet on another, (three unused), commands past an unmet other in their
-/// submission, commands, unmet others' labels
-/// written by a later GPU command, never met within 4 flips, written by a later GPU command once
-/// met in guest memory, met in guest memory with none writing it by delay (5).
+/// a GPU command writes, unmet on another, met at once on another, of them on a flag an earlier
+/// wait's had turned met at that address in the same flip, in an earlier flip, commands past an
+/// unmet other in their submission, commands, unmet others' labels written by a later GPU command,
+/// never met within 4 flips, written by a later GPU command once met in guest memory, met in guest
+/// memory with none writing it by delay (5).
 static REC_WAITS: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
 
 /// An unmet wait of the other kind the records' thread passed (`rec_wait_on`): its flip and time,
@@ -779,14 +800,14 @@ fn wait_met(func: u32, v: u64, r: u64) -> bool {
     }
 }
 
-/// A memory wait of the title's at the records' thread (`rec_wait_on`): whether its flag, one no GPU
-/// command of the title's had written, was not yet at the value.
-fn rec_wait_at(op: u32, p: &[u32], gpu_labels: &std::collections::HashSet<u64>) -> bool {
+/// A memory wait of the title's at the records' thread (`rec_wait_on`): 1 met at once, 2 unmet on a
+/// flag a GPU command of the title's had written, 3 unmet on another, 0 not a memory wait.
+fn rec_wait_at(op: u32, p: &[u32], gpu_labels: &std::collections::HashSet<u64>) -> u8 {
     use std::sync::atomic::Ordering;
     let w = |k: usize| p.get(k).copied().unwrap_or(0);
     let c = w(0);
     if (c >> 4) & 3 != 1 {
-        return false;
+        return 0;
     }
     let wide = op == pm4::op::WAIT_REG_MEM64;
     let a64 = |lo: u32, hi: u32| lo as u64 | (hi as u64) << 32;
@@ -816,14 +837,18 @@ fn rec_wait_at(op: u32, p: &[u32], gpu_labels: &std::collections::HashSet<u64>) 
     let first = value();
     if met(first) {
         REC_WAITS[0].fetch_add(1, Ordering::Relaxed);
-        return false;
+        return 1;
     }
     let gpu = gpu_labels.contains(&addr);
     let n = REC_WAITS[if gpu { 1 } else { 2 }].fetch_add(1, Ordering::Relaxed);
     if n < if gpu { 8 } else { 40 } {
         crate::info!("native shadow: the records' thread met a memory wait unmet on {}: label {addr:#x} func {} reference {reference:#x} mask {mask:#x}, the label {:#x}", if gpu { "a label a GPU command writes" } else { "another label" }, c & 7, first.unwrap_or(0));
     }
-    !gpu
+    if gpu {
+        2
+    } else {
+        3
+    }
 }
 
 /// A listed stage's record written (`PreStage::Todo` made `Done`, or `Raw` where the writer fails).

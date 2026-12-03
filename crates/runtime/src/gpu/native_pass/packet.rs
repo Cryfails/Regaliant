@@ -233,6 +233,21 @@ impl EmptyCaller {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct EmptyWitness {
+    mask: u64,
+    count: u16,
+}
+
+#[derive(Clone, Copy)]
+struct E1Failure {
+    witness: EmptyWitness,
+    section: u64,
+    bit: u64,
+    count: Result<u16, GuestCopyError>,
+    word: Result<u64, GuestCopyError>,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct Walk {
     epoch: u64,
@@ -240,6 +255,7 @@ struct Walk {
     producer: u64,
     caller_rva: u32,
     empty_caller: EmptyCaller,
+    empty_witness: Option<EmptyWitness>,
     observe_runs: bool,
     frame: u64,
     cb: u64,
@@ -426,6 +442,10 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, si
     for check in pool.checks.iter().chain(&pool.header_checks) { check.store(0, Relaxed); }
     for (members, destinations) in &pool.bind_counts { members.store(0, Relaxed); destinations.store(0, Relaxed); }
     for count in &pool.bind_methods { count.store(0, Relaxed); }
+    for counter in [&totals.e1_fallback_walks, &totals.e1_fallback_members, &totals.e1_empty_captured]
+        .into_iter().chain(&totals.e1_probe)
+    { counter.store(0, Relaxed); }
+    pool.e1_failure.reset();
     pool.examples_used.store(0, Relaxed);
     for example in &pool.examples { example.reset(); }
     for row in pool.read_failures.iter().flatten() {
@@ -1031,6 +1051,13 @@ impl<'a> Memory<'a> {
         result
     }
 
+    fn e1_copy(&self, address: u64, bytes: &mut [u8]) -> Result<(), GuestCopyError> {
+        #[cfg(test)]
+        if let Some(copy) = self.fixture { return copy(address, bytes).ok_or(GuestCopyError::Fault); }
+        // The visibility witness never uses the armed walk policy or its credit.
+        crate::mem::copy_checked_walk(address, bytes, self.mapping)
+    }
+
     fn probe(&self, address: u64, bytes: &mut [u8]) -> Option<()> {
         self.read_copy(address, bytes, &mut WalkCopyObservation::default()).ok()
     }
@@ -1438,6 +1465,7 @@ struct Pool {
     example_cap: Cap,
     examples_used: AtomicUsize,
     examples: [ReportSample<BiasExample>; BIAS_EXAMPLES],
+    e1_failure: ReportSample<E1Failure>,
     totals: Totals,
     fields: [FieldCounts; FIELD_NAMES.len()],
     callers: [Caller; CALLERS],
@@ -1476,6 +1504,7 @@ impl Pool {
             producer_cap: Cap::new(), pending_cap: Cap::new(), member_cap: Cap::new(),
             submission_cap: Cap::new(), span_draw_cap: Cap::new(), example_cap: Cap::new(),
             examples_used: AtomicUsize::new(0), examples: [const { ReportSample::new() }; BIAS_EXAMPLES],
+            e1_failure: ReportSample::new(),
             totals: Totals::default(), fields: [const { FieldCounts::new() }; FIELD_NAMES.len()],
             callers: [const { Caller::new() }; CALLERS], caller_cap: Cap::new(), caller_live: AtomicUsize::new(0),
             loss: [const { (AtomicU64::new(0), AtomicU64::new(0)) }; Gap::ALL.len()],
@@ -2036,38 +2065,93 @@ impl<'a> SpanDraws<'a> {
     }
 }
 
-pub(super) fn walk_open(section: u64, draw: u64, context: u64, rsp: u64) {
+fn probe_empty(memory: &Memory<'_>, section: u64, mask: u64, bytes: &mut u64) -> Option<EmptyWitness> {
+    let mut raw_count = [0; 2];
+    *bytes = 2;
+    memory.e1_copy(section.checked_add(0x64)?, &mut raw_count).ok()?;
+    let count = u16::from_le_bytes(raw_count);
+    let len = usize::from(count).div_ceil(64) * 8;
+    let mut block = [0u8; 64];
+    for at in (0..len).step_by(block.len()) {
+        let chunk = (len - at).min(block.len());
+        *bytes += chunk as u64;
+        memory.e1_copy(mask.checked_add(at as u64)?, &mut block[..chunk]).ok()?;
+        if super::game::mask_bits(&block[..chunk], count - (at * 8) as u16).next().is_some() {
+            return None;
+        }
+    }
+    Some(EmptyWitness { mask, count })
+}
+
+pub(super) fn e1_probe_cut(epoch: u64) -> [u64; 4] {
+    let settings = ACTIVE.load(Relaxed);
+    if settings & PACKET_ONLY == 0 || settings & WINDOW_BITS != epoch { return [0; 4]; }
+    let Some(pool) = POOL.get() else { return [0; 4]; };
+    let [started, probes, bytes, ticks] = &pool.totals.e1_probe;
+    // A probe starting while the cut is read must leave the cut unbalanced.
+    let completed = probes.load(Acquire);
+    let bytes = bytes.load(Relaxed);
+    let ticks = ticks.load(Relaxed);
+    [started.load(Acquire), completed, bytes, ticks]
+}
+
+pub(super) fn walk_open(section: u64, draw: u64, context: u64, rsp: u64, mask_kind: impl FnOnce() -> (u64, u32)) {
     let active = epoch();
     if active == 0 || super::report::scored_epoch() != Some(active) { return; }
-    let _cost = PacketTimer::start(Phase::PacketOpen, active);
     let Some(pool) = POOL.get() else { return; };
+    walk_open_for_epoch(pool, Memory::current(), active, section, draw, context, rsp, mask_kind);
+}
+
+fn walk_open_for_epoch(pool: &Pool, memory: Memory<'_>, active: u64, section: u64, draw: u64,
+    context: u64, rsp: u64, mask_kind: impl FnOnce() -> (u64, u32),
+) {
+    let settings = ACTIVE.load(Relaxed);
+    if settings & WINDOW_BITS != active { return; }
+    let witness = if settings & PACKET_ONLY != 0 {
+        let (mask, kind) = mask_kind();
+        if kind == 0 {
+            let [started, probes, bytes, ticks] = &pool.totals.e1_probe;
+            started.fetch_add(1, Relaxed);
+            let mut read_bytes = 0;
+            let clock = reader::SiteClock::start(true).unwrap();
+            let witness = probe_empty(&memory, section, mask, &mut read_bytes);
+            let elapsed = clock.finish();
+            if epoch() == active {
+                bytes.fetch_add(read_bytes, Relaxed);
+                ticks.fetch_add(elapsed, Relaxed);
+                probes.fetch_add(1, Release);
+            }
+            witness
+        } else { None }
+    } else { None };
+
+    let _cost = PacketTimer::start(Phase::PacketOpen, active);
     pool.totals.profile.open_calls.fetch_add(1, Relaxed);
     let mut profile = CallerTiming::new(active, true);
-    let settings = ACTIVE.load(Relaxed);
-    let memory = Memory::current().with_legacy(settings & LEGACY_READS != 0);
+    let memory = memory.with_legacy(settings & LEGACY_READS != 0);
     if memory.legacy && armed_ro_reads(settings, active) {
-        walk_open_legacy(pool, memory, active, section, draw, context, rsp, &mut profile);
+        walk_open_legacy(pool, memory, active, section, draw, context, rsp, witness, &mut profile);
     } else {
-        walk_open_from(pool, memory, active, section, draw, context, rsp, None, &mut profile);
+        walk_open_from(pool, memory, active, section, draw, context, rsp, witness, None, &mut profile);
     }
 }
 
 #[inline(never)]
 fn walk_open_legacy(
     pool: &Pool, memory: Memory<'_>, active: u64, section: u64, draw: u64, context: u64, rsp: u64,
-    profile: &mut CallerTiming,
+    witness: Option<EmptyWitness>, profile: &mut CallerTiming,
 ) {
     let clock = reader::SiteClock::start(site_timers(active));
     let mut pages = FaultedPages::new();
     if let Some(clock) = clock {
         pool.totals.profile.faulted_init_ticks.fetch_add(clock.finish(), Relaxed);
     }
-    walk_open_from(pool, memory, active, section, draw, context, rsp, Some(&mut pages), profile);
+    walk_open_from(pool, memory, active, section, draw, context, rsp, witness, Some(&mut pages), profile);
 }
 
 fn walk_open_from(
     pool: &Pool, memory: Memory<'_>, active: u64, section: u64, draw: u64, context: u64, rsp: u64,
-    legacy_pages: Option<&mut FaultedPages>, profile: &mut CallerTiming,
+    witness: Option<EmptyWitness>, legacy_pages: Option<&mut FaultedPages>, profile: &mut CallerTiming,
 ) {
     let armed_ro_reads = armed_ro_reads(ACTIVE.load(Relaxed), active);
     let (producer, encoder, cb, bounds) = {
@@ -2088,7 +2172,9 @@ fn walk_open_from(
             state.open = None;
             pool.release(id);
         }
-        let (caller_rva, empty_caller, pass) = walk_pass(state.pass, state.pass_epoch == active, encoder);
+        let (caller_rva, eligible, pass) = walk_pass(state.pass, state.pass_epoch == active, encoder);
+        let empty_witness = witness.filter(|_| eligible == EmptyCaller::Expected);
+        let empty_caller = if empty_witness.is_some() { EmptyCaller::Expected } else { EmptyCaller::Ordinary };
         let settings = ACTIVE.load(Relaxed);
         if settings & WINDOW_BITS != active { return; }
         let read_values = |probe: &Memory| read_open(pool, probe, crate::jobidle::image_base(), context,
@@ -2098,7 +2184,8 @@ fn walk_open_from(
             read_values(&probe)
         });
         let opened = pool.reserve(index, state, Walk {
-            epoch: active, producer, caller_rva, empty_caller, observe_runs: settings & K2T_OBSERVE != 0,
+            epoch: active, producer, caller_rva, empty_caller, empty_witness,
+            observe_runs: settings & K2T_OBSERVE != 0,
             cb, encoder, context, section, frame, bounds,
             pass_serial: pass.map_or(0, |pass| pass.serial), armed_ro_reads, legacy_reads: memory.legacy, ..Default::default()
         });
@@ -2211,6 +2298,16 @@ fn read_header_from(
     }
 }
 
+fn check_empty_witness(memory: &Memory<'_>, section: u64, bit: u64, witness: EmptyWitness) -> E1Failure {
+    let mut count = [0; 2];
+    let mut word = [0; 8];
+    let count_read = section.checked_add(0x64).ok_or(GuestCopyError::Table)
+        .and_then(|at| memory.e1_copy(at, &mut count)).map(|()| u16::from_le_bytes(count));
+    let word_read = witness.mask.checked_add((bit / 64) * 8).ok_or(GuestCopyError::Table)
+        .and_then(|at| memory.e1_copy(at, &mut word)).map(|()| u64::from_le_bytes(word));
+    E1Failure { witness, section, bit, count: count_read, word: word_read }
+}
+
 pub(super) fn member(cb: u64, draw: u64, bit: u64, frame: u64, offset: u32, modifier: u64) {
     let settings = ACTIVE.load(Relaxed);
     let active = settings & WINDOW_BITS;
@@ -2228,7 +2325,20 @@ pub(super) fn member(cb: u64, draw: u64, bit: u64, frame: u64, offset: u32, modi
         let slot = &pool.slots[id];
         let walk = unsafe { (*slot.walk.get()).assume_init_mut() };
         if walk.epoch != active || walk.frame != frame || walk.cb != cb { return; }
-        if !walk.empty_caller.accept_member(&pool.totals) { return; }
+        if walk.empty_caller != EmptyCaller::Ordinary {
+            drop(cost.take());
+            let first_refusal = walk.empty_caller == EmptyCaller::Expected;
+            walk.empty_caller.accept_member(&pool.totals);
+            pool.totals.e1_fallback_members.fetch_add(1, Relaxed);
+            if first_refusal {
+                pool.totals.e1_fallback_walks.fetch_add(1, Relaxed);
+                if let Some(witness) = walk.empty_witness {
+                    let failure = check_empty_witness(&Memory::current(), walk.section, bit, witness);
+                    pool.e1_failure.write(failure);
+                }
+            }
+            return;
+        }
         if walk.count >= MEMBERS {
             if walk.count == MEMBERS { pool.member_cap.hit(); }
             walk.count += 1;
@@ -2358,6 +2468,9 @@ fn finish_walk(pool: &Pool, id: usize, walk: &mut Walk, memory: &Memory) {
         return;
     }
     if walk.count == 0 {
+        if walk.empty_caller == EmptyCaller::Ordinary && ACTIVE.load(Relaxed) & PACKET_ONLY != 0 {
+            pool.totals.e1_empty_captured.fetch_add(1, Relaxed);
+        }
         pool.totals.empty.fetch_add(1, Relaxed);
         if let Some(caller) = pool.caller(walk.caller_rva) { caller.walks_empty.fetch_add(1, Relaxed); }
         if let Some(end) = moved {
@@ -2532,6 +2645,10 @@ struct Totals {
     fully_verified: AtomicU64,
     setup_dropped: AtomicU64,
     empty_caller_member: AtomicU64,
+    e1_probe: [AtomicU64; 4],
+    e1_fallback_walks: AtomicU64,
+    e1_fallback_members: AtomicU64,
+    e1_empty_captured: AtomicU64,
 }
 
 impl Totals {
@@ -4162,6 +4279,30 @@ pub(super) fn render_memory(out: &mut String, label: &str, level: u64) {
     let _ = writeln!(out, "NPASS PACKET_MEM label={label} batches_live={batches_live} batches_live_high={batches_live_high} untallied_walks={untallied_walks} tally_calls={tally_calls} tally_ticks={tally_ticks}");
 }
 
+fn render_e1(pool: &Pool, label: &str, out: &mut String) {
+    let load = |n: &AtomicU64| n.load(Relaxed);
+    let [_, probes, bytes, ticks] = pool.totals.e1_probe.each_ref().map(load);
+    let walks = load(&pool.totals.e1_fallback_walks);
+    let members = load(&pool.totals.e1_fallback_members);
+    let empty_walks_with_value_read = load(&pool.totals.e1_empty_captured);
+    let _ = writeln!(out, "NPASS E1_PROBE label={label} probes={probes} bytes={bytes} ticks={ticks}");
+    let _ = write!(out, "NPASS E1_FALLBACK label={label} walks={walks} members={members} empty_walks_with_value_read={empty_walks_with_value_read}");
+    if let Some(first) = pool.e1_failure.get() {
+        let E1Failure { witness, section, bit, count, word } = first;
+        let reason = match (count, word) {
+            (Err(_), _) => "count_read",
+            (_, Err(_)) => "word_read",
+            (Ok(count), _) if count != witness.count => "count_changed",
+            (_, Ok(word)) if word & (1 << (bit % 64)) != 0 => "bit_visible",
+            _ => "unchanged",
+        };
+        let _ = write!(out, " reason={reason} section={section:#x} mask={:#x} bit={bit} open_count={} count={count:?} word={word:?}", witness.mask, witness.count);
+    } else {
+        out.push_str(" reason=none");
+    }
+    out.push('\n');
+}
+
 pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, comparison: &str, clean: bool) {
     let Some(pool) = POOL.get() else { return; };
     let totals = &pool.totals;
@@ -4180,6 +4321,7 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, compariso
     let freed_unconsumed = load(&totals.freed);
     let empty_caller_member = load(&totals.empty_caller_member);
     let _ = writeln!(out, "NPASS PACKET_EMPTY label={label} empty_caller_member={empty_caller_member}");
+    if super::report::packet_only_label(label) { render_e1(pool, label, out); }
     let settled_equal = load(&totals.settled_equal);
     let settled_different = load(&totals.settled_different);
     let pass_slot_missing = load(&totals.pass_missing);
@@ -5767,6 +5909,323 @@ mod tests {
         for count in &pool.totals.warm_slots { count.store(0, Relaxed); }
         slot.note_first_use(&pool.totals, FIXTURE_EPOCH + 1);
         assert_eq!(pool.totals.warm_slots.each_ref().map(|c| c.load(Relaxed)), [1, 0]);
+    }
+
+    struct E1Fixture {
+        base: u64, mapping: u64, producer: u64, begin: u64, draw: u64,
+        cb: u64, frame: u64, section: u64, context: u64, kind: u64, encoder: u64,
+        reads: Cell<u64>, renderer: Cell<u64>, blocked: Cell<Option<u64>>,
+    }
+
+    fn e1_test(name: &str, run: impl FnOnce(&E1Fixture)) {
+        // The live entry points below use process-wide packet and tune state.
+        const CHILD: &str = "NPASS_E1_WALK_FIXTURE";
+        if std::env::var_os(CHILD).is_none() {
+            let module = module_path!().split_once("::").unwrap().1;
+            let test = format!("{module}::{name}");
+            let ran = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &test, "--nocapture"]).env(CHILD, "1").output().unwrap();
+            assert!(ran.status.success(), "{}\n{}", String::from_utf8_lossy(&ran.stdout),
+                String::from_utf8_lossy(&ran.stderr));
+            return;
+        }
+
+        crate::mem::np12_unarmed_fixture(|base, mapping| {
+            assert!(crate::gpu::tune::set("native_pass_sample", 1));
+            crate::jobidle::set_image(base, 0);
+            install();
+            let producer = super::super::span::producer().unwrap();
+            let (begin, draw, end) = (base + 0x1000, base + 0x1100, base + 0x2000);
+            let (cb, frame, section, context, kind) = (end, base + 0x3000, base + 0x4000, base + 0x4100, base + 0x4300);
+            let encoder = base + 0x4500;
+            let put = |at: u64, bytes: &[u8]| {
+                // Every target is inside this fixture's committed guest granule.
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len()); }
+            };
+            unsafe { std::ptr::write_bytes(base as *mut u8, 0, 0x10000); }
+            for (at, value) in [
+                (cb, begin), (cb + 8, end), (cb + 16, draw), (cb + 24, end),
+                (context, encoder), (encoder, cb), (frame - 0xa8, section), (frame - 0xa0, context),
+                (frame - 0x58, base + 0x6000), (section + 0x40, base + 0x6000), (section + 0x38, base + 0x6300),
+                (frame - 0x78, base + 0x5100), (frame - 0x70, base + 0x5200),
+                (base + 0x5210, base + 0x5300), (base + 0x5300, base + 0x6400),
+                (encoder + 0x1d0, base + 0x7000), (cb + 0x118, base + 0x7000),
+                (base + 0x7008, base + 0x7400), (base + 0x7010, base + 0x6f00),
+                (base + 0x7028, base + 0x7060),
+            ] { put(at, &value.to_le_bytes()); }
+            for (at, value) in [
+                (frame - 0x5c, 1u32), (base + 0x7000, 0x3433_3231), (base + 0x7004, 0x18),
+                (base + 0x7040, 0x100), (base + 0x7044, 0x100), (base + 0x7068, 0x2d5),
+            ] { put(at, &value.to_le_bytes()); }
+            put(base + 0x7058, &[0x30]);
+            put(base + 0x705a, &[2]);
+
+            put(context + 0x68, &(base + 0x7800).to_le_bytes());
+            put(base + 0x8de8, &(base + 0x9000).to_le_bytes());
+            put(base + 0x8586, &[1]);
+            put(base + 0x821c, &0x0070_0780u32.to_le_bytes());
+            put(encoder + 0xdc, &0x0070_0780u32.to_le_bytes());
+            let raster = raster_output(Raster { mode: 0x20, ..Default::default() }, 0);
+            put(base + 0x8168, &raster);
+            for i in 0..3 { put(encoder + 0x1d8 + i * 16, &raster); }
+            run(&E1Fixture { base, mapping, producer, begin, draw, cb, frame, section, context, kind, encoder,
+                reads: Cell::new(0), renderer: Cell::new(base + 0x8000), blocked: Cell::new(None) });
+        });
+    }
+
+    impl E1Fixture {
+        fn pool(&self) -> &Pool { POOL.get().unwrap() }
+        fn mask(&self) -> u64 { self.base + 0x9600 }
+
+        fn copy(&self, at: u64, bytes: &mut [u8]) -> Option<()> {
+            match at.checked_sub(self.base)? {
+                0x2f0a5f8 | 0x2f65f58 => bytes.copy_from_slice(&self.renderer.get().to_le_bytes()),
+                0x27831a8 => bytes.fill(0),
+                _ => {
+                    if self.blocked.get() == Some(at & !0xfff) { return None; }
+                    return crate::mem::copy_checked_walk(at, bytes, self.mapping).ok();
+                }
+            }
+            if at == self.base + 0x2f0a5f8 { self.reads.set(self.reads.get() + 1); }
+            Some(())
+        }
+
+        fn put(&self, at: u64, bytes: &[u8]) {
+            assert!((self.base..self.base + 0x10000).contains(&at)
+                && at + bytes.len() as u64 <= self.base + 0x10000);
+            // This test owns the committed guest granule.
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len()); }
+        }
+
+        fn arm(&self, only: bool, legacy: bool) {
+            stop();
+            crate::gpu::tune::store_native_pass(1);
+            arm(FIXTURE_EPOCH, only, false, true, false, legacy, false);
+            self.reads.set(0);
+            self.put(self.cb + 16, &self.draw.to_le_bytes());
+        }
+
+        fn bind(&self, bind_rva: u32) -> PassSlot {
+            let pass = PassSlot { encoder: self.encoder, serial: 1, bind_rva, valid: 1, ..Default::default() };
+            self.pool().producer(self.producer, true, |_, state| {
+                state.pass_epoch = FIXTURE_EPOCH;
+                state.pass = pass;
+            }).unwrap();
+            pass
+        }
+
+        fn open(&self, memory: Memory<'_>) {
+            let active = epoch();
+            if active == 0 { return; }
+            walk_open_for_epoch(self.pool(), memory, active, self.section, self.kind, self.context, self.frame + 8, || (self.mask(), 0));
+        }
+
+        fn visibility(&self, count: u16, bits: u64) {
+            self.put(self.section + 0x64, &count.to_le_bytes());
+            self.put(self.mask(), &bits.to_le_bytes());
+        }
+
+        fn open_walk(&self) -> Walk {
+            self.pool().producer(self.producer, false, |_, state| {
+                let slot = &self.pool().slots[state.open.unwrap()];
+                *unsafe { (*slot.walk.get()).assume_init_ref() }
+            }).unwrap()
+        }
+
+        fn emit(&self, at: u64, bit: u64) {
+            self.put(at, &0xc003_2500u32.to_le_bytes());
+            self.put(self.cb + 16, &(at + 20).to_le_bytes());
+            member(self.cb, at, bit, self.frame, bit as u32 * 20, 0);
+        }
+
+        fn exit(&self) { walk_exit(self.frame); }
+
+        fn submit(&self, draw: u64) {
+            let batch = prepare_submission(crate::gpu::GFX, &[(self.begin, 1024)]);
+            let _buffer = batch.buffer(0, false).unwrap();
+            let capture = current_origin().unwrap();
+            let _worker = enter_worker_chunk(Some(&capture), draw, draw + 20, || 1).unwrap();
+            let _draw = begin_draw(draw, true, || 0);
+            compare_draw(DrawEvidence::cached(None));
+        }
+
+        fn report(&self, label: &str) -> String {
+            let mut report = String::new();
+            render(&mut report, label, None, "", true);
+            report
+        }
+    }
+
+    fn e1_counts(report: &str, prefix: &str, keys: &[&str]) -> Vec<u64> {
+        let row = report.lines().find(|row| row.starts_with(prefix))
+            .unwrap_or_else(|| panic!("missing {prefix} row"));
+        keys.iter().map(|key| row.split_whitespace().find_map(|word| {
+            let (field, value) = word.split_once('=')?;
+            (field == *key).then(|| value.parse().unwrap())
+        }).unwrap()).collect()
+    }
+
+    #[test]
+    fn cascade_bind_can_produce_a_member() {
+        e1_test("cascade_bind_can_produce_a_member", |f| {
+            f.arm(true, false);
+            let copy = |at, bytes: &mut [u8]| f.copy(at, bytes);
+            let memory = Memory::fixture(&copy);
+            let pass = f.bind(CASCADE);
+            f.visibility(1, 1);
+            f.open(memory);
+            let captured = f.open_walk().values.pass;
+            f.emit(f.draw, 0);
+            f.exit();
+
+            f.visibility(1, 0);
+            f.open(memory);
+            f.exit();
+            f.bind(SPOT);
+            f.open(memory);
+            f.exit();
+            f.submit(f.draw);
+            let report = f.report("K2");
+            assert_eq!(e1_counts(&report, "NPASS PACKET ", &["walks_opened", "walks_empty", "walks_sealed", "members", "unmatched"]),
+                [3, 2, 1, 1, 0], "opened, empty, sealed, members, unmatched");
+            assert_eq!(captured, Ok(pass));
+            assert_eq!(e1_counts(&report, "NPASS PACKET ", &["members_readable"]), [1]);
+            assert_eq!(e1_counts(&report, "NPASS PACKET_CALLER label=K2 caller_rva=0xa136ed ",
+                &["walks", "walks_empty", "walks_cursor_moved", "members"]), [2, 1, 1, 1]);
+            assert_eq!(e1_counts(&report, "NPASS PACKET_MATCH ", &["sealed", "matched", "unmatched", "hash_equal", "handed_over"]),
+                [1, 1, 0, 1, 1]);
+            assert_eq!(e1_counts(&report, "NPASS PACKET_REACH ",
+                &["begin_calls", "current_none", "hit", "hit_index0", "hit_on_worker_cp"]), [1, 0, 1, 1, 1]);
+        });
+    }
+
+    #[test]
+    fn deferred_equals_open() {
+        e1_test("deferred_equals_open", |f| {
+            let copy = |at, bytes: &mut [u8]| f.copy(at, bytes);
+            for (legacy, caller) in [(false, SPOT), (false, CASCADE), (true, SPOT), (true, CASCADE)] {
+                f.arm(true, legacy);
+                f.renderer.set(f.base + 0x8000);
+                f.blocked.set(None);
+                f.put(f.base + 0x8586, &[1]);
+                f.put(f.base + 0x821c, &0u32.to_le_bytes());
+                f.put(f.encoder + 0xec, &[3]);
+                f.put(f.encoder + 0xf4, &[5]);
+                let pass = f.bind(caller);
+                let memory = Memory::fixture(&copy).with_legacy(legacy);
+                let expected = read_open(f.pool(), &memory, f.base, f.context, f.encoder, Ok(pass), false);
+                assert!(expected.preset.is_err());
+                assert_eq!(expected.stencil, Ok(Some([3, 5])));
+                f.reads.set(0);
+                f.visibility(1, 1);
+                f.open(memory);
+                assert_eq!(f.reads.get(), 1, "visible bind must capture at entry");
+                assert_eq!(format!("{:?}", f.open_walk().values), format!("{expected:?}"));
+                f.put(f.base + 0x8586, &[0]);
+                f.renderer.set(f.base + 0xa000);
+                f.blocked.set(Some(f.base + 0x8000));
+                f.put(f.encoder + 0xec, &[7]);
+                use windows_sys::Win32::System::Memory::{PAGE_NOACCESS, VirtualProtect};
+                let page = (f.base + 0x8000) as *const std::ffi::c_void;
+                let mut protection = 0;
+                assert_ne!(unsafe { VirtualProtect(page, 0x1000, PAGE_NOACCESS, &mut protection) }, 0);
+                f.emit(f.draw, 0);
+                let mut previous = 0;
+                assert_ne!(unsafe { VirtualProtect(page, 0x1000, protection, &mut previous) }, 0);
+                assert_eq!(format!("{:?}", f.open_walk().values), format!("{expected:?}"));
+                f.exit();
+                f.submit(f.draw);
+                let report = f.report(if legacy { "R" } else { "K2" });
+                assert_eq!(e1_counts(&report, "NPASS PACKET_MATCH ", &["sealed", "matched", "handed_over"]), [1, 1, 1]);
+                assert_eq!(e1_counts(&report, "NPASS PACKET_CHECK label=", &["pass", "fail"]), [0, 1]);
+                assert_eq!(f.reads.get(), 1);
+
+                f.visibility(1, 1 << 63);
+                f.open(memory);
+                f.exit();
+                assert_eq!(f.reads.get(), 1, "padding alone must skip value reads");
+
+                if legacy {
+                    let i = f.pool().find_producer(f.producer, 0).unwrap();
+                    let slots = &f.pool().slots[i * PENDING..(i + 1) * PENDING];
+                    for slot in slots { assert_eq!(slot.state.swap(OPEN, Relaxed), FREE); }
+                    f.visibility(1, 1);
+                    f.blocked.set(Some(f.mask() & !0xfff));
+                    f.open(memory);
+                    for slot in slots { slot.state.store(FREE, Relaxed); }
+                    assert_eq!(f.reads.get(), 2, "legacy capture precedes a failed reserve");
+                    assert_eq!(f.pool().checks[1].load(Relaxed), 1, "failed reserve cannot publish open checks");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn empty_witness_contradicted() {
+        e1_test("empty_witness_contradicted", |f| {
+            let copy = |at, bytes: &mut [u8]| f.copy(at, bytes);
+            let memory = Memory::fixture(&copy);
+            for visible_at_recheck in [true, false] {
+                f.arm(true, false);
+                f.bind(CASCADE);
+                f.visibility(2, 0);
+                f.open(memory);
+                f.visibility(2, 1);
+                if !visible_at_recheck { f.visibility(2, 0); }
+                f.emit(f.draw, 0);
+                f.emit(f.draw + 20, 1);
+                f.exit();
+                assert!(prepare_submission(crate::gpu::GFX, &[(f.begin, 1024)]).0.is_none());
+                let report = f.report("K2");
+                assert_eq!(e1_counts(&report, "NPASS E1_FALLBACK ", &["walks", "members"]), [1, 2]);
+                assert!(report.contains(if visible_at_recheck { "reason=bit_visible" } else { "reason=unchanged" }));
+                assert_eq!(e1_counts(&report, "NPASS PACKET_MATCH ", &["sealed", "unmatched"]), [0, 1]);
+                for at in [f.draw, f.draw + 20] {
+                    assert_eq!(Memory::current().read::<4>(at, 0), Some(0xc003_2500u32.to_le_bytes()));
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn e1_packet_arms_only() {
+        e1_test("e1_packet_arms_only", |f| {
+            let copy = |at, bytes: &mut [u8]| f.copy(at, bytes);
+            let memory = Memory::fixture(&copy);
+            f.arm(true, false);
+            stop();
+            crate::gpu::tune::store_native_pass(0);
+            f.open(memory);
+            assert_eq!(f.reads.get(), 0);
+            assert_eq!(f.pool().totals.opened.load(Relaxed), 0);
+            assert_eq!(f.pool().totals.e1_probe[1].load(Relaxed), 0);
+
+            for (only, label) in [(true, "K2"), (false, "L")] {
+                f.arm(only, false);
+                f.bind(CASCADE);
+                let bit = if only {
+                    f.visibility(513, 0);
+                    f.put(f.mask() + 64, &1u64.to_le_bytes());
+                    512
+                } else {
+                    f.visibility(1, 1);
+                    0
+                };
+                f.open(memory);
+                assert_eq!(f.reads.get(), 1, "{label} visible walk takes ordinary capture");
+                f.emit(f.draw, bit);
+                f.exit();
+                f.submit(f.draw);
+                let report = f.report(label);
+                assert_eq!(e1_counts(&report, "NPASS PACKET_MATCH ", &["matched", "handed_over"]), [1, 1]);
+                if only {
+                    assert_eq!(e1_counts(&report, "NPASS E1_PROBE ", &["probes", "bytes"]), [1, 74]);
+                } else {
+                    assert!(!report.lines().any(|line| line.starts_with("NPASS E1_")));
+                    assert_eq!(f.pool().totals.e1_probe[1].load(Relaxed), 0);
+                }
+            }
+        });
     }
 
     #[test]

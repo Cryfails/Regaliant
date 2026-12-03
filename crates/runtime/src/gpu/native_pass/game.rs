@@ -969,7 +969,7 @@ fn with_bytes<const INLINE: usize, T>(
     })
 }
 
-fn mask_bits(bytes: &[u8], count: u16) -> impl Iterator<Item = usize> + '_ {
+pub(super) fn mask_bits(bytes: &[u8], count: u16) -> impl Iterator<Item = usize> + '_ {
     bytes.chunks_exact(8).enumerate().flat_map(move |(i, bytes)| {
         let start = 64 * i;
         let valid = (usize::from(count) - start).min(64);

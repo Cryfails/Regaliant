@@ -205,7 +205,7 @@ fn arm_settings(label: &str) -> Option<(&'static str, u64, u64, u64, bool, &'sta
     })
 }
 
-fn packet_only_label(label: &str) -> bool { matches!(label, "K" | "K2" | "K2T" | "R") }
+pub(super) fn packet_only_label(label: &str) -> bool { matches!(label, "K" | "K2" | "K2T" | "R") }
 
 fn packet_label(label: &str) -> bool { packet_only_label(label) || label == "L" }
 
@@ -671,7 +671,8 @@ pub(in crate::gpu) fn capture_cut(sequence: u64) {
             WALK_BALANCE.load(Ordering::Relaxed),
             WALK_ORDER.load(Ordering::Relaxed),
             WALK_CLOSE_EPOCH_MISMATCH.load(Ordering::Relaxed),
-        ], || super::packet::warm_slots(epoch & EPOCH_NUMBER));
+        ], || super::packet::warm_slots(epoch & EPOCH_NUMBER),
+            || super::packet::e1_probe_cut(epoch & EPOCH_NUMBER));
     }
     if last != 0 && sequence == first && legacy[4] == 1 && epoch & NO_LEGACY_TIMING == 0 {
         cost::start_diversions(epoch & EPOCH_NUMBER);

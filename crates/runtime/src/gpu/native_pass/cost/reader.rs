@@ -27,7 +27,8 @@ const WALK_BASE: usize = SEAL_DROPS + 1;
 const MOVED_COMPARE: usize = WALK_BASE + 3;
 const B7_EXTRA_PAIRS: usize = MOVED_COMPARE + 1;
 const WARM_SLOTS: usize = B7_EXTRA_PAIRS + 1;
-const WORDS: usize = WARM_SLOTS + 2;
+const E1_PROBE: usize = WARM_SLOTS + 2;
+const WORDS: usize = E1_PROBE + 4;
 static THREAD_TOTALS: [[AtomicU64; THREAD_WORDS]; THREADS] =
     [const { [const { AtomicU64::new(0) }; THREAD_WORDS] }; THREADS];
 static THREAD_EPOCHS: [AtomicU64; THREADS] = [const { AtomicU64::new(0) }; THREADS];
@@ -208,7 +209,9 @@ pub(in crate::gpu::native_pass) fn stop() {
     CUT_EPOCH.store(0, Release);
 }
 
-pub(in crate::gpu::native_pass) fn capture_cut(epoch: u64, sequence: u64, walks: impl FnOnce() -> [u64; 3], warm: impl FnOnce() -> [u64; 2]) {
+pub(in crate::gpu::native_pass) fn capture_cut(epoch: u64, sequence: u64, walks: impl FnOnce() -> [u64; 3],
+    warm: impl FnOnce() -> [u64; 2], e1: impl FnOnce() -> [u64; 4],
+) {
     if CUT_EPOCH.load(Relaxed) != epoch {
         return;
     }
@@ -248,7 +251,8 @@ pub(in crate::gpu::native_pass) fn capture_cut(epoch: u64, sequence: u64, walks:
     fields[WALK_BASE..MOVED_COMPARE].copy_from_slice(&walks());
     fields[MOVED_COMPARE] = MOVED_COMPARE_TICKS.load(Relaxed);
     fields[B7_EXTRA_PAIRS] = EXTRA_TIMER_PAIRS.load(Relaxed);
-    fields[WARM_SLOTS..].copy_from_slice(&warm());
+    fields[WARM_SLOTS..E1_PROBE].copy_from_slice(&warm());
+    fields[E1_PROBE..].copy_from_slice(&e1());
     cuts[sequence as usize % cuts.len()].write(sequence, fields);
 }
 
@@ -811,7 +815,7 @@ fn render_packet_warm(out: &mut String, label: &str, window: &Window) {
 fn render_packet_cost(
     out: &mut String, label: &str, window: &Window, flips: usize,
     delta: impl Fn(usize) -> Option<u64>, thread_delta: impl Fn(usize) -> Option<i64>,
-    phase_ticks: &[Option<u64>; Phase::ALL.len()],
+    phase_ticks: &[Option<u64>; Phase::ALL.len()], e1_balanced: bool,
 ) {
     let hz = frequency_hz();
     let tsc_hz = crate::hle::kernel::time::tsc_hz();
@@ -867,6 +871,15 @@ fn render_packet_cost(
     } else { "unavailable".into() };
     let [largest_walk_us, largest_handover_us] = packet_thread_maxima(thread_delta).map(format_max);
     let _ = writeln!(out, "NPASS PACKET_THREADS label={label} largest_walk_us={largest_walk_us} largest_handover_us={largest_handover_us}");
+    if super::super::report::packet_only_label(label) {
+        let price = e1_balanced.then(|| {
+            m0_us(delta(E1_PROBE + 3)?, delta(E1_PROBE + 1)?, pair, tsc_hz, flips, complete)
+        }).flatten();
+        let including = m0.zip(price).map(|(m0, price)| m0 + price);
+        let format_us = |value: Option<f64>| value.map_or_else(|| "unavailable".into(), |us| us.to_string());
+        let _ = writeln!(out, "NPASS E1_COST label={label} probe_us_per_flip={} b7_m0_plus_probe_us={}",
+            format_us(price), format_us(including));
+    }
 }
 
 
@@ -1066,7 +1079,8 @@ pub(super) fn render(
     }
     if window.packet {
         let thread_delta = |i: usize| cuts.as_ref().map(|(a, b)| b[i].wrapping_sub(a[i]) as i64);
-        render_packet_cost(out, label, window, flips, delta, thread_delta, &phase_ticks);
+        render_packet_cost(out, label, window, flips, delta, thread_delta, &phase_ticks,
+            balanced(E1_PROBE, E1_PROBE + 1));
         render_packet_warm(out, label, window);
         // The schema bound is Phase::ALL, including four site_timers phases.
         let size = Phase::ALL.len();
@@ -1193,7 +1207,7 @@ mod tests {
             b[phase_word(Phase::PacketMember, 1)] = flips;
             b[phase_word(Phase::PacketMember, 4)] = 104 * flips;
             b[phase_word(Phase::PacketCompare, 1)] = flips;
-            b[WARM_SLOTS..].copy_from_slice(&[first, ever]);
+            b[WARM_SLOTS..E1_PROBE].copy_from_slice(&[first, ever]);
             b
         };
         let mid = cut(32, 100, 50);

@@ -477,6 +477,7 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, si
         super::rres_w::reset(epoch);
     }
     if rres_w2 { super::rres_w::reset(epoch); }
+    if rres_w || rres_w2 { pool.w_batch_losses.store(epoch << 32, Relaxed); }
     totals.k2.reset(epoch);
     for (hits, rva) in &pool.loss { hits.store(0, Relaxed); rva.store(0, Relaxed); }
     for check in pool.checks.iter().chain(&pool.header_checks) { check.store(0, Relaxed); }
@@ -1508,6 +1509,7 @@ struct Pool {
     header_observations: OnceLock<HeaderObservations>,
     slots: DemandZero<Slot>,
     w_parts: parking_lot::RwLock<Option<(u64, Arc<[AtomicU64]>)>>,
+    w_batch_losses: AtomicU64,
     producer_cap: Cap,
     pending_cap: Cap,
     member_cap: Cap,
@@ -1559,6 +1561,7 @@ impl Pool {
             // The atomic state is zero (FREE), and both payloads are MaybeUninit.
             slots: unsafe { DemandZero::new(PRODUCERS * PENDING) },
             w_parts: parking_lot::RwLock::new(None),
+            w_batch_losses: AtomicU64::new(0),
             producer_cap: Cap::new(), pending_cap: Cap::new(), member_cap: Cap::new(),
             submission_cap: Cap::new(), span_draw_cap: Cap::new(), example_cap: Cap::new(),
             examples_used: AtomicUsize::new(0), examples: [const { ReportSample::new() }; BIAS_EXAMPLES],
@@ -1597,6 +1600,16 @@ impl Pool {
         let active = self.w_parts.try_read()?;
         let (armed, parts) = active.as_ref()?;
         (*armed == epoch).then(|| Arc::clone(parts))
+    }
+
+    fn submission_measurement<T>(&self, epoch: u64, get: impl FnOnce() -> Option<T>) -> Option<T> {
+        let measurement = get();
+        if measurement.is_none() {
+            let _ = self.w_batch_losses.fetch_update(Relaxed, Relaxed, |value| {
+                (value >> 32 == epoch && (value as u32) < u32::MAX).then(|| value + 1)
+            });
+        }
+        measurement
     }
 
     fn stop_w_parts(&self, epoch: u64) {
@@ -3441,13 +3454,14 @@ pub(in crate::gpu) fn prepare_submission(queue: u32, buffers: &[(u64, u32)]) -> 
     let _cost = PacketTimer::start(Phase::PacketSeal, active);
     let Some(pool) = POOL.get() else { return Batch::default(); };
     let mut batch = PendingBatch::default();
-    if settings & RRES_W != 0 {
-        let Some(parts) = pool.w_parts(active) else { return Batch::default(); };
-        batch.w_parts = Some(parts);
-    }
-    if settings & RRES_W2 != 0 {
-        let Some(score) = super::rres_w2::score(active) else { return Batch::default(); };
-        batch.w2 = Some(score);
+    if settings & (RRES_W | RRES_W2) != 0 {
+        let Some((parts, score)) = pool.submission_measurement(active, || {
+            let parts = if settings & RRES_W != 0 { Some(pool.w_parts(active)?) } else { None };
+            let score = if settings & RRES_W2 != 0 { Some(super::rres_w2::score(active)?) } else { None };
+            Some((parts, score))
+        }) else { return Batch::default(); };
+        batch.w_parts = parts;
+        batch.w2 = score;
     }
     let memory = Memory::current();
     pool.submission_cap.see(buffers.len());
@@ -4006,6 +4020,13 @@ pub(in crate::gpu) fn begin_operands(at: u64, worker: bool, exec: Option<&mut cr
         super::rres_w::prepare(exec);
     }
     true
+}
+
+pub(super) fn rres_batch_losses(epoch: u64) -> u64 {
+    POOL.get().map_or(0, |pool| {
+        let value = pool.w_batch_losses.load(Acquire);
+        if value >> 32 == epoch { u64::from(value as u32) } else { 0 }
+    })
 }
 
 pub(super) fn rres_matched_members() -> u64 {
@@ -5811,6 +5832,25 @@ mod tests {
         }).join().unwrap();
         let member = unsafe { (&*pool.slots[id].members.get())[0].assume_init_ref() };
         assert_eq!(member.consumed.load(Acquire), MEMBER_CLAIMED);
+    }
+
+    #[test]
+    fn rres_submission_counts_held_w_and_w2_metadata_locks() {
+        let pool = Pool::new();
+        let w2 = parking_lot::RwLock::new(Some(super::super::rres_w2::Score::for_epoch(FIXTURE_EPOCH)));
+        pool.w_batch_losses.store(FIXTURE_EPOCH << 32, Relaxed);
+        pool.arm_w_parts(FIXTURE_EPOCH);
+        let w_lock = pool.w_parts.write();
+        let w2_lock = w2.write();
+        let ((), allocations) = super::super::direct::count_allocations(|| {
+            assert!(pool.submission_measurement(FIXTURE_EPOCH, || pool.w_parts(FIXTURE_EPOCH)).is_none());
+            assert!(pool.submission_measurement(FIXTURE_EPOCH, || super::super::rres_w2::try_score(&w2, FIXTURE_EPOCH)).is_none());
+        });
+        assert_eq!(allocations, 0);
+        drop((w_lock, w2_lock));
+        assert!(pool.submission_measurement(FIXTURE_EPOCH, || pool.w_parts(FIXTURE_EPOCH)).is_some());
+        assert!(pool.submission_measurement(FIXTURE_EPOCH, || super::super::rres_w2::try_score(&w2, FIXTURE_EPOCH)).is_some());
+        assert_eq!(pool.w_batch_losses.load(Relaxed), (FIXTURE_EPOCH << 32) | 2);
     }
 
     #[test]

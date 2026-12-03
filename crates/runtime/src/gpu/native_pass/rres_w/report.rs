@@ -7,6 +7,8 @@ pub(in crate::gpu::native_pass) fn render(out: &mut String, label: &str, view: O
     let t = TOTAL.each_ref().map(|c| c.load(Relaxed));
     let matched = super::super::packet::rres_matched_members();
     let view = view.map_or_else(|| "unavailable".into(), |view| view.to_string());
+    let losses = super::super::packet::rres_batch_losses(EPOCH.load(Relaxed));
+    let _ = writeln!(out, "NPASS RRES_BATCH_LOSS label={label} view={view} batches={losses}");
     let (walks, parts, members) = (t[WALKS], t[PARTS], t[MEMBERS]);
     let (parts_main_cp, members_main_cp) = (t[PARTS_MAIN], t[MEMBERS_MAIN]);
     let (members_per_part_max, parts_per_walk_max) = (t[MEMBERS_MAX], t[PARTS_MAX]);
@@ -47,8 +49,8 @@ pub(in crate::gpu::native_pass) fn render(out: &mut String, label: &str, view: O
         let unit_share = ratio(unit_direct, units);
         let members_for_coverage = resolved + r[9 + Gap::RepeatOutside as usize] + r[9 + Gap::RepeatWords as usize];
         let member_share = ratio(compared, members_for_coverage);
-        let units_pass = u8::from(units > 0 && unit_share >= 0.99 && different == 0);
-        let members_pass = u8::from(members_for_coverage > 0 && member_share >= 0.99 && different == 0);
+        let units_pass = u8::from(losses == 0 && units > 0 && unit_share >= 0.99 && different == 0);
+        let members_pass = u8::from(losses == 0 && members_for_coverage > 0 && member_share >= 0.99 && different == 0);
         let _ = writeln!(out, "NPASS RRES_PASS label={label} view={view} kind={kind} unit_share={unit_share:.6} member_share={member_share:.6} units_pass={units_pass} members_pass={members_pass}");
     }
     let hz = crate::hle::kernel::time::tsc_hz();

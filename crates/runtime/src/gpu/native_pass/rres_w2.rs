@@ -267,11 +267,22 @@ pub(super) fn score(epoch: u64) -> Option<Arc<Score>> {
     if epoch == 0 || EPOCH.load(Relaxed) != epoch {
         return None;
     }
-    let window = WINDOW.try_read()?;
+    try_score(&WINDOW, epoch)
+}
+
+pub(super) fn try_score(window: &parking_lot::RwLock<Option<Arc<Score>>>, epoch: u64) -> Option<Arc<Score>> {
+    let window = window.try_read()?;
     window
         .as_ref()
         .filter(|window| window.epoch == epoch)
         .cloned()
+}
+
+#[cfg(test)]
+impl Score {
+    pub(super) fn for_epoch(epoch: u64) -> Arc<Self> {
+        Arc::new(Self { epoch, ..Self::default() })
+    }
 }
 
 #[inline]
@@ -621,10 +632,12 @@ pub(super) fn render(out: &mut String, view: Option<u32>, flips: usize, score: &
     let foreign = load(&score.foreign);
     let missing = matched.saturating_sub(unique);
     let pending = load(&score.active_recordings);
-    let lost = load(&score.lost) + unique.saturating_sub(matched);
+    let batches_lost = super::packet::rres_batch_losses(score.epoch);
+    let lost = load(&score.lost) + unique.saturating_sub(matched) + batches_lost;
     let refused = load(&score.refused);
     let resolved = load(&score.resolved);
     let members = load(&score.visits);
+    let _ = writeln!(out, "NPASS RRES_BATCH_LOSS label=W2 view={view} batches={batches_lost}");
     let _ = writeln!(
         out,
         "NPASS RRES_ACCOUNT label=W2 view={view} matched={matched} part_members={members} unique_seen={unique} repeat_attempts={repeats} foreign={foreign} missing={missing} pending={pending} lost={lost} first_refused={refused} resolved={resolved}"

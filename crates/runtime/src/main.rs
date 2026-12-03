@@ -2693,7 +2693,6 @@ This happens when other software takes that range. Restart the PC and try again.
     }
     let _ = gpu::tune::native_pass();
     if gpu::native_pass::requested_at_boot() {
-        // Prepare registration at load. Sampling and object preload wait for an active level.
         let existing_shaders = || cfg.cache.clone().unwrap_or_else(|| cfg.paths.shaders());
         let default_shaders = || cfg.paths.shaders();
         let native_input = match gpu::native_pass::direct::store::startup::configure(existing_shaders, default_shaders) {

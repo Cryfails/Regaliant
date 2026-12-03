@@ -1005,7 +1005,7 @@ fn init_inner() -> Result<(), String> {
         let mut pb_feat = pbin::Features { s_type: pbin::ST_FEATURES, p_next: std::ptr::null_mut(), pipeline_binaries: 1 };
         let mut pb_cache = pbin::CacheControl { s_type: pbin::ST_CACHE_CONTROL, p_next: std::ptr::null(), disable_internal_cache: 1 };
         crate::gpu::upscale::apply_features(&mut features, &mut f11, &mut f12, &mut f13, &up_dev);
-        let direct_boot = tool || super::native_pass::direct::store::startup::enabled();
+        let direct_boot = tool || (super::native_pass::direct::store::startup::enabled() && super::tune::native_pass() != 0);
         let mut direct_features = direct_boot.then(|| direct::Enable::query(&instance, pdev, dev_has, &features, &props.limits)).flatten();
         if let Some(enabled) = &direct_features {
             enabled.add_extensions(&mut dexts);
@@ -1137,10 +1137,7 @@ fn init_inner() -> Result<(), String> {
             }
         }
         let direct = if direct_boot { direct::Enable::finish(direct_features, &instance, pdev, &device) } else { None };
-        if !tool && direct_boot && direct.is_none() {
-            crate::warn!("native shader object store: VK_EXT_shader_object is unavailable");
-        }
-        let ctx = Ctx {
+        let mut ctx = Ctx {
             direct,
             pbin,
             batches,
@@ -1210,10 +1207,13 @@ fn init_inner() -> Result<(), String> {
                 ctx.limits.max_memory_allocation_count
             );
         }
-        CTX.set(ctx).ok();
-        if !tool && super::tune::native_pass() != 0 {
-            super::native_pass::direct::store::startup::activate();
+        if direct_boot && !tool {
+            let native = super::native_pass::direct::store::startup::NativeStore::load(&ctx);
+            if let Some(device) = &mut ctx.direct {
+                device.store = native;
+            }
         }
+        CTX.set(ctx).ok();
         crate::info!("Vulkan memory heaps: {}", ctx_heaps());
         crate::info!("Vulkan memory types: {}", ctx_types());
         Ok(())

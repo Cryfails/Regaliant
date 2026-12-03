@@ -63,7 +63,7 @@ pub(in crate::gpu::native_pass) fn resolve(
 }
 
 pub(in crate::gpu::native_pass) fn objects(handle: u16) -> Option<PreparedObjects> {
-    crate::gpu::vk::try_ctx()?.direct.as_ref()?.store.get()?.lookup_handle(handle)
+    crate::gpu::vk::try_ctx()?.direct.as_ref()?.store.as_ref()?.lookup_handle(handle)
 }
 
 #[cfg(test)]

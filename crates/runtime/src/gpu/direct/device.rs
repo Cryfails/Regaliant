@@ -34,7 +34,7 @@ pub(crate) struct Device {
     pub shaders: ext::shader_object::Device,
     pub capabilities: Capabilities,
     pub(super) cache: parking_lot::Mutex<super::shaders::ShaderCache>,
-    pub(in crate::gpu) store: std::sync::OnceLock<super::store::startup::NativeStore>,
+    pub(in crate::gpu) store: Option<super::store::startup::NativeStore>,
 }
 
 /// Feature structures are kept alive through vkCreateDevice.
@@ -186,7 +186,7 @@ impl Enable {
         enabled.map(|features| {
             let shaders = ext::shader_object::Device::new(instance, device);
             crate::gpu::vk::defer::register_shader_objects(&shaders);
-            Device { shaders, capabilities: features.capabilities, cache: Default::default(), store: std::sync::OnceLock::new() }
+            Device { shaders, capabilities: features.capabilities, cache: Default::default(), store: None }
         })
     }
 }

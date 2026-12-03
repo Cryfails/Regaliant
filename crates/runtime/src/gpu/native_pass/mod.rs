@@ -172,7 +172,6 @@ pub(crate) fn set_level(level: u64) -> Result<(), LevelError> {
             if !CB_INIT_INSTALLED.load(Ordering::Acquire) {
                 return Err(LevelError::Site(CB_INIT_RVA));
             }
-            direct::store::startup::activate();
             report::readers_off(|| {
                 price::stop();
                 cost::stop_diversions();
@@ -183,7 +182,6 @@ pub(crate) fn set_level(level: u64) -> Result<(), LevelError> {
                 super::tune::store_native_pass(level);
             });
         } else {
-            direct::store::startup::activate();
             static DEFAULTS_LOGGED: AtomicBool = AtomicBool::new(false);
             if !DEFAULTS_LOGGED.swap(true, Ordering::Relaxed) {
                 for row in direct::record::DEFAULTS {

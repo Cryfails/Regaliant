@@ -133,7 +133,7 @@ impl Device {
     ) -> Result<GraphicsShaders, vk::Result> {
         use vk::ShaderStageFlags as Stage;
 
-        if let Some(cached) = self.store.get().and_then(|store| store.cached(interface, vertex, geometry, fragment)) {
+        if let Some(cached) = self.store.as_ref().and_then(|store| store.cached(interface, vertex, geometry, fragment)) {
             return cached;
         }
         if geometry.is_some() && !self.capabilities.geometry_shader {

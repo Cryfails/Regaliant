@@ -929,9 +929,12 @@ impl<'a> Memory<'a> {
             observation.clock = reader::sample_k2_clock();
             let result = crate::mem::copy_checked_walk_armed(address, bytes, self.mapping, self.legacy, &k2.attempt(), observation);
             reader::packet_optional_pairs(observation.pairs);
-            if observation.armed && observation.pairs != 0 {
-                let [protect, policy, copy] = observation.timing;
-                reader::packet_k2_profile([0, protect, policy, copy, 1]);
+            if observation.k2_eligible {
+                reader::packet_k2_armed();
+                if observation.pairs != 0 {
+                    let [protect, policy, copy] = observation.timing;
+                    reader::packet_k2_profile([0, protect, policy, copy, 1]);
+                }
             }
             result
         } else {

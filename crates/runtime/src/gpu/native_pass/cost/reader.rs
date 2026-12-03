@@ -500,10 +500,16 @@ impl PacketRead {
 
 pub(in crate::gpu::native_pass) fn sample_k2_clock() -> Option<fn() -> u64> {
     if !PACKET_READS.with(Cell::get).is_some_and(|count| count.site_timers) { return None; }
-    PACKET_SITES.with_borrow_mut(|sites| {
-        sites.k2_samples += 1;
-        (sites.k2_samples % 256 == 0).then_some(packet_tick as fn() -> u64)
-    })
+    // Keep the next sample pending until the protection scan actually
+    // finds an unheld armed range. Untaken scans never enter the sample row.
+    PACKET_SITES.with_borrow(|sites|
+        (sites.k2_samples % 256 == 255).then_some(packet_tick as fn() -> u64))
+}
+
+pub(in crate::gpu::native_pass) fn packet_k2_armed() {
+    if PACKET_READS.with(Cell::get).is_some_and(|count| count.site_timers) {
+        PACKET_SITES.with_borrow_mut(|sites| sites.k2_samples += 1);
+    }
 }
 
 pub(in crate::gpu::native_pass) fn packet_optional_pairs(pairs: u64) {
@@ -563,7 +569,6 @@ pub(in crate::gpu::native_pass) struct PacketTimer {
     epoch: u64,
     start: u64,
     prior: Option<PacketReads>,
-    enclosing_start: Option<u64>,
 }
 
 impl PacketTimer {
@@ -577,18 +582,19 @@ impl PacketTimer {
                 _ => phase,
             }
         };
-        let (prior, enclosing_start) = PACKET_READS.with(|cell| {
-            let outer = cell.get().is_some().then(packet_tick);
-            (cell.replace(Some(PacketReads { site_timers, site_base: phase.read_site(), ..Default::default() })), outer)
-        });
-        PHASES[phase as usize].0[0].fetch_add(1, Relaxed);
-        Some(Self { phase, epoch, start: packet_tick(), prior, enclosing_start })
+        let reads = PacketReads { site_timers, site_base: phase.read_site(), ..Default::default() };
+        let prior = PACKET_READS.with(|cell| cell.replace(Some(reads)));
+        // The enclosing row already guards measurement cuts while a child
+        // is live. Defer the child's start RMW to its bookkeeping interval.
+        if prior.is_none() { PHASES[phase as usize].0[0].fetch_add(1, Relaxed); }
+        Some(Self { phase, epoch, start: packet_tick(), prior })
     }
 }
 
 impl Drop for PacketTimer {
     fn drop(&mut self) {
-        let elapsed = packet_tick().saturating_sub(self.start);
+        let body_end = packet_tick();
+        let elapsed = body_end.saturating_sub(self.start);
         let reads = PACKET_READS.with(|cell| cell.replace(self.prior)).unwrap_or_default();
         if active_epoch() != Some(self.epoch) {
             if self.prior.is_none() { flush_sites(self.epoch); }
@@ -600,6 +606,7 @@ impl Drop for PacketTimer {
         let convert = |ticks| (ticks as f64 * ratio) as u64;
         let qpc = convert(net);
         let totals = &PHASES[self.phase as usize].0;
+        if self.prior.is_some() { totals[0].fetch_add(1, Relaxed); }
         let worker = if matches!(self.phase, Phase::PacketCompare) { None } else { thread(self.epoch) };
         if let Some(thread) = worker {
             thread[1].fetch_add(qpc, Relaxed);
@@ -620,8 +627,8 @@ impl Drop for PacketTimer {
             }
         }
         if self.prior.is_none() { flush_sites(self.epoch); }
-        let moved = self.enclosing_start.map_or(0, |start| {
-            let (inclusive, moved) = packet_child_ticks(start, packet_tick(), elapsed);
+        let moved = self.prior.map_or(0, |_| {
+            let (inclusive, moved) = packet_child_ticks(self.start, body_end, packet_tick());
             PACKET_READS.with(|cell| {
                 if let Some(mut parent) = cell.get() {
                     parent.children += inclusive;
@@ -643,9 +650,8 @@ impl Drop for PacketTimer {
     }
 }
 
-fn packet_child_ticks(start: u64, end: u64, body: u64) -> (u64, u64) {
-    let inclusive = end.saturating_sub(start);
-    (inclusive, inclusive.saturating_sub(body))
+fn packet_child_ticks(start: u64, body_end: u64, end: u64) -> (u64, u64) {
+    (end.saturating_sub(start), end.saturating_sub(body_end))
 }
 
 fn packet_b7(b7_us_per_flip: Option<f64>, completed_handovers: u64) -> &'static str {
@@ -1003,6 +1009,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn packet_k2_samples_the_next_armed_read_after_255() {
+        PACKET_READS.with(|slot| slot.set(Some(PacketReads { site_timers: true, ..Default::default() })));
+        for _ in 0..255 {
+            assert!(sample_k2_clock().is_none());
+            packet_k2_armed();
+        }
+        for _ in 0..5 { assert!(sample_k2_clock().is_some()); }
+        packet_k2_armed();
+        assert!(sample_k2_clock().is_none());
+        PACKET_READS.with(|slot| slot.set(None));
+    }
+
+    #[test]
     fn packet_site_timers_off_never_starts_a_probe() {
         FIXTURE_TICK.with(|clock| clock.set(Some(10)));
         PACKET_READS.with(|slot| slot.set(Some(PacketReads::default())));
@@ -1021,11 +1040,9 @@ mod tests {
     #[test]
     fn packet_nested_window_charges_bookkeeping_to_child() {
         FIXTURE_TICK.with(|clock| clock.set(Some(100)));
-        let outer = packet_tick();
         let start = packet_tick();
-        let end = packet_tick();
-        let body = end - start;
-        assert_eq!(packet_child_ticks(outer, packet_tick(), body), (3, 2));
+        let body_end = packet_tick();
+        assert_eq!(packet_child_ticks(start, body_end, packet_tick()), (2, 1));
         FIXTURE_TICK.with(|clock| clock.set(None));
         assert_eq!(std::mem::align_of::<PhaseRow>(), 64);
     }

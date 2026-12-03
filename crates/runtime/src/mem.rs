@@ -2606,6 +2606,7 @@ pub(crate) struct WalkCopyObservation {
     pub(crate) refusal: Option<(u64, bool)>,
     pub(crate) fault: Option<u64>,
     pub(crate) armed: bool,
+    pub(crate) k2_eligible: bool,
     pub(crate) clock: Option<fn() -> u64>,
     pub(crate) timing: [u64; 3],
     pub(crate) pairs: u64,
@@ -2668,6 +2669,8 @@ pub(crate) fn checked_armed_walk_copy(
         observation.pairs += 1;
     }
     observation.armed = before.is_some();
+    observation.k2_eligible = before.is_some_and(|(_, held)| !held);
+    if !observation.k2_eligible { observation.clock = None; }
     if !generation_matches() { return Err(GuestCopyError::Generation); }
     if !readable { return Err(GuestCopyError::Table); }
     if before.is_some_and(|(_, held)| held) {

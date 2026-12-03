@@ -3030,8 +3030,12 @@ fn wb_turn_on() -> bool {
     })
 }
 
-/// `wb_turn_on`'s counts by kind (0 whole ranges, 1 the gather): dwords written, changed, 0 to 1.
-static WB_TURN: [[AtomicU64; 3]; 2] = [const { [const { AtomicU64::new(0) }; 3] }; 2];
+/// `wb_turn_on`'s counts by kind (0 whole ranges, 1 the gather, 2 the labels): dwords written,
+/// changed, 0 to 1.
+static WB_TURN: [[AtomicU64; 3]; 3] = [const { [const { AtomicU64::new(0) }; 3] }; 3];
+
+/// `wb_turn_on`: the turns from 0 to 1 of flags the census saw reset (`shadow::reset_seen`).
+static WB_TURN_RESET: AtomicU64 = AtomicU64::new(0);
 
 fn wb_turn_count(kind: usize, a: u64, words: &[u32]) {
     if !crate::gpu::cp::guest_readable(a, 4 * words.len() as u64) {
@@ -3044,9 +3048,15 @@ fn wb_turn_count(kind: usize, a: u64, words: &[u32]) {
         if old != w {
             changed += 1;
             if old == 0 && w == 1 {
+                if super::shadow::reset_seen(at) {
+                    let r = WB_TURN_RESET.fetch_add(1, Ordering::Relaxed);
+                    if r < 80 {
+                        crate::info!("native exec: alone mode: {} turns flag {at:#x}, seen reset by the census, from 0 to 1 ({} such so far)", ["a whole range's write-back", "the gather", "a label's write"][kind], r + 1);
+                    }
+                }
                 let i = WB_TURN[kind][2].fetch_add(1, Ordering::Relaxed);
                 if i < 40 || i % 2000 == 0 {
-                    let what = if kind == 0 { "a whole range's write-back" } else { "the gather" };
+                    let what = ["a whole range's write-back", "the gather", "a label's write"][kind];
                     crate::info!("native exec: alone mode: {what} turns {at:#x} from 0 to 1 (written {a:#x}+{:#x}; such dwords so far {}; whole ranges' dwords written {}, changed {}; the gather's {}, {})", 4 * words.len(), i + 1, WB_TURN[0][0].load(Ordering::Relaxed), WB_TURN[0][1].load(Ordering::Relaxed), WB_TURN[1][0].load(Ordering::Relaxed), WB_TURN[1][1].load(Ordering::Relaxed));
                 }
             }
@@ -3301,7 +3311,12 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                     }
                     for a in acts {
                         match a {
-                            GuestDone::Write(addr, data) => crate::gpu::cp::native_guest_write(addr, &data),
+                            GuestDone::Write(addr, data) => {
+                                if wb_turn_on() {
+                                    wb_turn_count(2, addr, &data);
+                                }
+                                crate::gpu::cp::native_guest_write(addr, &data)
+                            }
                             GuestDone::Clock(addr) => crate::gpu::cp::native_timestamp(addr),
                             GuestDone::Eop(ctx) => crate::hle::libs::agcdriver::raise_eop(ctx),
                             GuestDone::Commit(t, hand) => {

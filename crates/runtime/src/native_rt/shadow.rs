@@ -632,6 +632,11 @@ fn rec_thread() {
                     let v = unsafe { if wt.1 { std::ptr::read_volatile(a as *const u64) } else { std::ptr::read_volatile(a as *const u32) as u64 } };
                     if v == 0 {
                         wt.0 = true;
+                        RESET_SEEN.lock().get_or_insert_with(std::collections::HashSet::new).insert(a);
+                        let k = RESET_LOGS.fetch_add(1, Ordering::Relaxed);
+                        if k < 80 {
+                            crate::info!("native shadow: the records' thread saw flag {a:#x} 0 in guest memory after its last pass");
+                        }
                     }
                 }
             }
@@ -783,6 +788,16 @@ fn rec_thread() {
 /// title's had written the flag (RELEASE_MEM, WRITE_DATA: our executor writes it once the GPU
 /// passes) or not, the commands it writes records for past an unmet one of the other kind in the
 /// same submission, and when each such flag turns met in guest memory (the fog fault, NATIVE.md).
+/// The flags the records' thread's census saw 0 in guest memory after a pass (`DS_NATIVE_REC_WAIT`),
+/// for the write-backs' count (`DS_NATIVE_WB_TURN`), and the first such sightings logged.
+static RESET_SEEN: parking_lot::Mutex<Option<std::collections::HashSet<u64>>> = parking_lot::Mutex::new(None);
+static RESET_LOGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether the census saw the flag at `a` reset (0 after a pass).
+pub(super) fn reset_seen(a: u64) -> bool {
+    RESET_SEEN.lock().as_ref().is_some_and(|s| s.contains(&a))
+}
+
 fn rec_wait_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {

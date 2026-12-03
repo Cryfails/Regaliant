@@ -64,15 +64,6 @@ pub(crate) fn enabled() -> bool {
     ENABLED.load(Relaxed) && crate::gpu::tune::native_pass() != 0
 }
 
-/// Registration stamps survive a pause after activation.
-pub(crate) fn has_registration_stamps() -> bool {
-    #[cfg(test)]
-    if TEST_CAPTURE.with(Cell::get).is_some() {
-        return true;
-    }
-    ENABLED.load(Relaxed)
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DropReason {
     Busy = 0,
@@ -1609,7 +1600,7 @@ mod tests {
             let keys = [0x800, 0xa00, 0xc00].map(|offset| {
                 let addr = memory.code(offset, &words);
                 memory.register(addr, 1, 0);
-                let (_, stamp) = crate::hle::libs::agc::shader_registration_for_program(addr).unwrap();
+                let (_, stamp, _) = crate::hle::libs::agc::shader_registration_for_program(addr).unwrap();
                 ((addr, stamp.unwrap().program.0.unwrap().content), code_hash)
             });
             let home = |key| association_hash(key) & 1;

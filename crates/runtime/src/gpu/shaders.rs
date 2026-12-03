@@ -369,20 +369,42 @@ struct LocalProgram {
     registration: u64,
     instructions: Instructions,
     hash: u64,
-    capture_pending: bool,
 }
 
 impl LocalProgram {
-    fn associate_capture(&mut self, addr: u64, stamp: &crate::hle::libs::agc::CaptureStamp) {
+    // The low bit is set only while this decode is waiting for capture.
+    const PENDING: u64 = 1;
+
+    fn associate_capture(&mut self, addr: u64, stamp: &crate::hle::libs::agc::CaptureStamp, epoch: u64) {
         use super::native_pass::direct::capture::{self, DecodeAssociation};
         match capture::associate(addr, self.hash, stamp.program, &self.instructions) {
-            DecodeAssociation::Bound(instructions) => {
-                self.instructions = instructions;
-                self.capture_pending = false;
-            }
-            DecodeAssociation::Refused => self.capture_pending = false,
-            DecodeAssociation::Retry => {}
+            DecodeAssociation::Bound(instructions) => self.instructions = instructions,
+            DecodeAssociation::Refused => {}
+            DecodeAssociation::Retry => return,
         }
+        self.generation = epoch;
+    }
+
+    fn refresh(&mut self, addr: u64, epoch: u64) -> Option<()> {
+        use crate::hle::libs::agc;
+        let pending = self.generation & Self::PENDING;
+        if pending != 0 && super::native_pass::direct::capture::enabled() {
+            let (number, stamp, eligible) = agc::shader_registration_for_program(addr)?;
+            if number != self.registration { return None; }
+            self.generation = epoch | Self::PENDING;
+            if let Some(stamp) = stamp {
+                if !stamp.is_current(number) { return None; }
+                self.associate_capture(addr, &stamp, epoch);
+            } else if !eligible {
+                self.generation = epoch;
+            }
+        } else {
+            if self.generation & !Self::PENDING != epoch && agc::shader_registration(addr) != Some(self.registration) {
+                return None;
+            }
+            self.generation = epoch | pending;
+        }
+        Some(())
     }
 }
 
@@ -391,29 +413,12 @@ pub(super) fn program_local(addr: u64) -> Result<(Instructions, u64), String> {
     use crate::hle::libs::agc;
     // A program from a shader object stays as decoded until a shader object
     // is created again at its address (or anywhere: then it is checked).
-    let regs = agc::shader_registrations();
+    let epoch = agc::shader_registrations() << 1;
     let hit = LOCAL_PROGRAMS.with(|c| {
         let mut c = c.borrow_mut();
         let e = c.get_mut(&addr)?;
-        if e.generation != regs {
-            if agc::shader_registration(addr) != Some(e.registration) {
-                return None;
-            }
-            e.generation = regs;
-        }
-        if e.capture_pending && super::native_pass::direct::capture::enabled() {
-            let (number, stamp) = agc::shader_registration_for_program(addr)?;
-            if number != e.registration {
-                return None;
-            }
-            if let Some(stamp) = stamp {
-                if !stamp.is_current(number) {
-                    return None;
-                }
-                e.associate_capture(addr, &stamp);
-            } else {
-                e.capture_pending = false;
-            }
+        if e.generation != epoch {
+            e.refresh(addr, epoch)?;
         }
         Some((e.instructions.clone(), e.hash))
     });
@@ -427,9 +432,10 @@ pub(super) fn program_local(addr: u64) -> Result<(Instructions, u64), String> {
     }
     let (insts, hash) = program_checked(addr)?;
     let insts = Arc::new(Local(insts));
-    let Some((r, stamp)) = reg else { return Ok((insts, hash)) };
+    let Some((r, stamp, eligible)) = reg else { return Ok((insts, hash)) };
     let mut entry = LocalProgram {
-        generation: regs, registration: r, instructions: insts, hash, capture_pending: stamp.is_some(),
+        generation: epoch | u64::from(eligible),
+        registration: r, instructions: insts, hash,
     };
     if let Some(stamp) = stamp {
         // A decode that crossed a registration cannot be associated or cached for it.
@@ -437,7 +443,7 @@ pub(super) fn program_local(addr: u64) -> Result<(Instructions, u64), String> {
             return Ok((entry.instructions, hash));
         }
         if super::native_pass::direct::capture::enabled() {
-            entry.associate_capture(addr, &stamp);
+            entry.associate_capture(addr, &stamp, epoch);
         }
     }
     let instructions = entry.instructions.clone();
@@ -451,7 +457,7 @@ pub(super) fn observed_registration(p: &Prepared) -> Option<u64> {
         let cache = cache.try_borrow().ok()?;
         let entry = cache.get(&p.addr)?;
         (Arc::ptr_eq(&entry.instructions, &p.insts) && entry.hash == p.code_hash
-            && entry.generation == crate::hle::libs::agc::shader_registrations()).then_some(entry.registration)
+            && entry.generation & !LocalProgram::PENDING == crate::hle::libs::agc::shader_registrations() << 1).then_some(entry.registration)
     })
 }
 

@@ -162,6 +162,7 @@ static DEFAULTS_PTR: Mutex<(u64, u64)> = Mutex::new((0, 0));
 struct ShaderRegistration {
     size: usize,
     instance_slot: Option<u8>,
+    capture_stamp: bool,
     number: u64,
 }
 
@@ -262,14 +263,14 @@ pub fn shader_registration(addr: u64) -> Option<u64> {
     SHADERS.lock().programs.get(&addr).map(|entry| entry.number)
 }
 
-/// Read the current A7 stamp, including while capture is paused.
-pub(crate) fn shader_registration_for_program(addr: u64) -> Option<(u64, Option<CaptureStamp>)> {
+/// The registration retains its stamp eligibility across a capture pause.
+pub(crate) fn shader_registration_for_program(addr: u64) -> Option<(u64, Option<CaptureStamp>, bool)> {
     let shaders = SHADERS.lock();
-    let number = shaders.programs.get(&addr)?.number;
-    let stamp = if crate::gpu::native_pass::direct::capture::has_registration_stamps() {
-        shaders.stamps.get(&addr).filter(|stamp| stamp.is_current(number)).cloned()
+    let entry = shaders.programs.get(&addr)?;
+    let stamp = if entry.capture_stamp && crate::gpu::native_pass::direct::capture::enabled() {
+        shaders.stamps.get(&addr).cloned()
     } else { None };
-    Some((number, stamp))
+    Some((entry.number, stamp, entry.capture_stamp))
 }
 
 pub(crate) fn shader_store_registrations(
@@ -619,7 +620,7 @@ sysv! {
                         }
                     }
                     let previous = shaders.programs.insert(addr, ShaderRegistration {
-                        size: size as usize, instance_slot: instance_offset_slot_of(h, stage), number: r,
+                        size: size as usize, instance_slot: instance_offset_slot_of(h, stage), capture_stamp: a7.is_some(), number: r,
                     });
                     let commit = observe.then(|| {
                         let order = OBS_SHADER_INSERT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;

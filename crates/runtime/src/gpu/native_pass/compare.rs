@@ -986,8 +986,11 @@ mod tests {
         assert_eq!(super::super::report::scored_epoch(), None);
         assert!(!super::super::span::fault_skip(0x1000, 5));
         super::super::fault::set("1").unwrap();
+        crate::gpu::tune::store_native_pass(1);
         assert!(super::super::span::fault_skip(0x1000, 5));
         assert!(!super::super::span::fault_skip(0x1014, 5));
+        crate::gpu::tune::store_native_pass(0);
+        assert!(!super::super::span::fault_skip(0x1000, 5));
         assert_eq!(super::super::fault::skipped(), 0);
     }
 

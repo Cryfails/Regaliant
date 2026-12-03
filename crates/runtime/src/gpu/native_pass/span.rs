@@ -2261,7 +2261,7 @@ pub(in crate::gpu) fn count_decoded(at: u64, words: u64, draw: bool) {
 /// One relaxed load when the switch is 0.
 #[inline]
 pub(in crate::gpu) fn fault_skip(at: u64, words: u64) -> bool {
-    if !super::fault::armed() || !origins_active() {
+    if !super::fault::armed() || crate::gpu::tune::native_pass() == 0 || !origins_active() {
         return false;
     }
     INVOCATION.with(|slot| {

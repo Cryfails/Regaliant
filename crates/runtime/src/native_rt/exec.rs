@@ -2347,21 +2347,6 @@ fn take_stamp_sub() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_ALONE_TAKE_STAMP").ok().as_deref() != Some("stretch"))
 }
 
-/// `DS_NATIVE_TAKE_RECHECK=1|census`: the windows a take skips as looked at after its stamp
-/// (`take_stamp_sub`) peeked at over the take's pages without a reset (`ww::peek`, no translation
-/// flush): written since their last look, they are due after all (`1`) or counted and logged
-/// (`census`). The stamp holds only if the title writes a submission's data before handing it
-/// over: with the walk earlier (the record workers), the picture broke in every boot (the castle
-/// walls black, red and green at the level load) and came right with the stamp taken later.
-fn take_recheck() -> u8 {
-    static N: OnceLock<u8> = OnceLock::new();
-    *N.get_or_init(|| match std::env::var("DS_NATIVE_TAKE_RECHECK").ok().as_deref() {
-        Some("1") => 1,
-        Some("census") => 2,
-        _ => 0,
-    })
-}
-
 /// `DS_NATIVE_ALONE_LOOK_EVERY_END=1` (diagnosis): every submission's end makes every window be
 /// looked at again, as before `LOOK_CLOCK`.
 fn look_every_end() -> bool {
@@ -3781,25 +3766,6 @@ fn compare(func: u32, v: u64, r: u64) -> bool {
         _ => false,
     }
 }
-
-/// `DS_NATIVE_WAIT_WALK=0|census` (alone mode, diagnosis): the waits passed on the walk's value
-/// of their label alone (guest memory and the executor's own value not met as they pass) counted
-/// by label (`census`) or the walk's value not used (`0`). The walk reads a label as it walks the
-/// wait, which can be before the executor has run that label's earlier producer or reset.
-fn wait_walk() -> u8 {
-    static N: OnceLock<u8> = OnceLock::new();
-    *N.get_or_init(|| match std::env::var("DS_NATIVE_WAIT_WALK").ok().as_deref() {
-        Some("0") => 0,
-        Some("census") => 2,
-        _ => 1,
-    })
-}
-
-/// `wait_walk`'s census: waits passed on the walk's value alone, those of them whose label the
-/// executor holds a value of its own that is not met, and by label (count, own not met, the last
-/// values: walk, guest, own).
-static WAIT_WALK_ONLY: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-static WAIT_WALK_BY: parking_lot::Mutex<Option<HashMap<u64, (u64, u64, u64, u64, u64)>>> = parking_lot::Mutex::new(None);
 
 fn guest_value(a: u64, wide: bool) -> Option<u64> {
     if !readable(a, if wide { 8 } else { 4 }) {
@@ -7934,14 +7900,6 @@ struct XStats {
     /// found no longer all armed (a CPU write or a disarm), windows disarmed at a switch-off, pages
     /// a look right after arming found written.
     looks_passed: u64,
-    /// The takes' rechecks (`take_recheck`): windows skipped as looked at peeked without a reset,
-    /// those found written since their last look and their pages, the time (ns); by allocator
-    /// (`engine::owner`: windows, pages).
-    recheck_peeks: u64,
-    recheck_hits: u64,
-    recheck_pages: u64,
-    recheck_ns: u64,
-    recheck_by_owner: HashMap<u8, [u64; 2]>,
     arms: u64,
     arm_fails: u64,
     arms_lost: u64,
@@ -8421,25 +8379,7 @@ impl Run {
             let due = |a: u64| self.label_due.get(&a).copied().unwrap_or(0);
             let delivered = done >= due(addr) && (!wide || done >= due(addr + 4));
             let held = self.blocked.get(&q).is_some_and(|t| t.elapsed() > Duration::from_millis(100));
-            let ww = wait_walk();
-            let by_walk = ww != 0 && walk.is_some_and(ok);
-            let by_own = own.is_some_and(ok) && (!delivered || held);
-            let g = guest_value(addr, wide);
-            let by_guest = g.is_some_and(ok);
-            if ww == 2 && by_walk && !by_own && !by_guest {
-                let own_any = self.wait_value(addr, wide);
-                let own_not = own_any.is_some_and(|v| !ok(v));
-                WAIT_WALK_ONLY[0].fetch_add(1, Ordering::Relaxed);
-                WAIT_WALK_ONLY[1].fetch_add(own_not as u64, Ordering::Relaxed);
-                let mut m = WAIT_WALK_BY.lock();
-                let e = m.get_or_insert_with(HashMap::new).entry(addr).or_insert((0, 0, 0, 0, 0));
-                e.0 += 1;
-                e.1 += own_not as u64;
-                e.2 = walk.unwrap_or(0);
-                e.3 = g.unwrap_or(u64::MAX);
-                e.4 = own_any.unwrap_or(u64::MAX);
-            }
-            return by_walk || by_own || by_guest;
+            return walk.is_some_and(ok) || (own.is_some_and(ok) && (!delivered || held)) || guest_value(addr, wide).is_some_and(ok);
         }
         // (Every frame drawn, beside main: a wait main's command processor has gone past (it has
         // begun a later submission of the wait's queue) was met for the console's CP, whoever set
@@ -9354,37 +9294,6 @@ impl Run {
             );
             let per = |i: usize| cur.counts[i].saturating_sub(p.counts[i]) as f64 / fl;
             crate::info!("native exec: a flip's work in the last {} flips: {:.0} rendering instances begun, {:.0} indirect commands ({:.0} through the guard pass), {:.0} looks of the write watch for {:.0} takes ({:.0} passed waits left the looks as they were); the title's reads of GPU results waited {:.1} times for {:.1} ms, and for the walk {:.1} times for {:.1} ms; the GPU busy {:.1} ms in its command buffers; {:.0} dispatches joined into {:.0} runs ({:.1} begun anew for words an earlier dispatch of the run writes); the walk's records {:.0} reused, {:.0} written; command buffers handed to the GPU early {:.1}; batches of draws begun with none open {:.0}, in a new command buffer {:.0}, for a barrier {:.0}, for other targets {:.0}, after draws writing memory {:.0}; the records' ring copied to video memory {:.2} MiB", fl as u64, per(0), per(1), per(2), per(3), per(4), per(11), per(5), per(6) / 1e3, per(12), per(13) / 1e3, per(7) / 1e6, per(8), per(9), per(10), per(14), per(15), per(16), per(17), per(18), per(19), per(20), per(21), per(22) / 1048576.0);
-            if wait_walk() == 2 {
-                let m = WAIT_WALK_BY.lock();
-                let mut v: Vec<(u64, (u64, u64, u64, u64, u64))> = m.as_ref().map(|m| m.iter().map(|(k, x)| (*k, *x)).collect()).unwrap_or_default();
-                drop(m);
-                v.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
-                let by: Vec<String> = v
-                    .iter()
-                    .take(8)
-                    .map(|(a, x)| format!("{a:#x}: {} ({} own not met; last walk {:#x}, guest {:#x}, own {:#x})", x.0, x.1, x.2, x.3, x.4))
-                    .collect();
-                crate::info!(
-                    "native exec: waits passed on the walk's value of their label alone so far: {} ({} of them with the executor's own value not met); by label: {}",
-                    WAIT_WALK_ONLY[0].load(Ordering::Relaxed),
-                    WAIT_WALK_ONLY[1].load(Ordering::Relaxed),
-                    by.join(", ")
-                );
-            }
-            if take_recheck() != 0 {
-                let mut v: Vec<(u8, [u64; 2])> = self.stats.recheck_by_owner.iter().map(|(k, x)| (*k, *x)).collect();
-                v.sort_by(|a, b| b.1[0].cmp(&a.1[0]));
-                let by: Vec<String> = v.iter().take(6).map(|(o, x)| format!("allocator {o}: {} ({} pages)", x[0], x[1])).collect();
-                crate::info!(
-                    "native exec: the takes' rechecks so far: {} windows skipped as looked at peeked without a reset ({:.0} ms), {} of them written since their last look ({} pages){}; by allocator: {}",
-                    self.stats.recheck_peeks,
-                    self.stats.recheck_ns as f64 / 1e6,
-                    self.stats.recheck_hits,
-                    self.stats.recheck_pages,
-                    if take_recheck() == 1 { ", looked at again" } else { "" },
-                    by.join(", ")
-                );
-            }
             {
                 let w = self.ex.stats.barrier_why;
                 let all = self.ex.stats.full_barriers.max(1) as f64;
@@ -9707,73 +9616,6 @@ impl Run {
         Ok(())
     }
 
-    /// The windows a take skipped as looked at after its stamp `req` (`take_recheck`): (window, the
-    /// take's first page in it, its end), each window peeked at once over the take's pages without
-    /// a reset (`ww::peek`). Written since its last look (or the write watch cannot tell), a window
-    /// is due after all (`1`, into the sorted `due`) or counted and logged (`census`).
-    fn recheck(&mut self, rc: u8, req: u64, rechecks: &mut Vec<(u64, u64, u64)>, due: &mut Vec<u64>) {
-        let t = Tick::now();
-        let sh = look_shift();
-        rechecks.sort_unstable();
-        let mut v: Vec<u64> = Vec::new();
-        let mut more: Vec<u64> = Vec::new();
-        let mut i = 0;
-        while i < rechecks.len() {
-            let (win, mut q0, mut q1) = rechecks[i];
-            let mut j = i + 1;
-            while j < rechecks.len() && rechecks[j].0 == win {
-                q0 = q0.min(rechecks[j].1);
-                q1 = q1.max(rechecks[j].2);
-                j += 1;
-            }
-            i = j;
-            // (A window this take looks at anyway: due already.)
-            if q1 <= q0 || due.binary_search(&win).is_ok() {
-                continue;
-            }
-            v.clear();
-            self.stats.recheck_peeks += 1;
-            let told = super::ww::peek(q0, q1, &mut v);
-            if told && v.is_empty() {
-                continue;
-            }
-            self.stats.recheck_hits += 1;
-            self.stats.recheck_pages += v.len() as u64;
-            let o = crate::engine::owner(q0 << 12);
-            let e = self.stats.recheck_by_owner.entry(o).or_insert([0; 2]);
-            e[0] += 1;
-            e[1] += v.len() as u64;
-            if rc == 2 {
-                static N: AtomicU64 = AtomicU64::new(0);
-                if N.fetch_add(1, Ordering::Relaxed) < 40 {
-                    let last = self.taken.get(&win).copied().unwrap_or(0);
-                    let pages: Vec<String> = v.iter().take(6).map(|p| format!("{:#x}", p << 12)).collect();
-                    crate::info!(
-                        "native exec: take recheck at flip {} on queue {:#x}: window {:#x} (the take's pages {:#x}..{:#x}, allocator {o}) skipped as looked at (its look at clock {last}, the take's stamp {req}, the clock now {}) holds {} pages written since{}: [{}]",
-                        self.flips,
-                        self.cur_queue,
-                        win << sh << 12,
-                        q0 << 12,
-                        q1 << 12,
-                        LOOK_CLOCK.load(Ordering::SeqCst),
-                        v.len(),
-                        if told { "" } else { " (the write watch could not tell)" },
-                        pages.join(" ")
-                    );
-                }
-            } else {
-                self.taken.insert(win, LOOK_CLOCK.fetch_add(1, Ordering::SeqCst) + 1);
-                more.push(win);
-            }
-        }
-        if !more.is_empty() {
-            due.extend(more);
-            due.sort_unstable();
-            due.dedup();
-        }
-        self.stats.recheck_ns += t.elapsed().as_nanos() as u64;
-    }
-
     /// Lanes: copies from imported guest memory into the mirror (`copies`: buffer, offset, address,
     /// bytes), recorded on this lane, after the other lane's gathers of their pages still in flight
     /// (`gath_lanes`; this lane's own are before them in its queue's order).
@@ -9885,17 +9727,12 @@ impl Run {
         // each look's own cost, a lock, the query and its bookkeeping.)
         let sh = look_shift();
         let mut due: Vec<u64> = Vec::new();
-        let rc = take_recheck();
-        let mut rechecks: Vec<(u64, u64, u64)> = Vec::new();
         for &(p0, p1) in &ranges {
             if p0 < base || p1 > base + 64 * words as u64 || p1 <= p0 {
                 continue;
             }
             for win in (p0 >> sh)..=((p1 - 1) >> sh) {
                 if self.taken.get(&win).is_some_and(|&s| s > req) {
-                    if rc != 0 {
-                        rechecks.push((win, p0.max(win << sh), p1.min((win + 1) << sh)));
-                    }
                     continue;
                 }
                 self.taken.insert(win, LOOK_CLOCK.fetch_add(1, Ordering::SeqCst) + 1);
@@ -9904,9 +9741,6 @@ impl Run {
         }
         due.sort_unstable();
         due.dedup();
-        if !rechecks.is_empty() {
-            self.recheck(rc, req, &mut rechecks, &mut due);
-        }
         // (Armed windows: a window whose pages are all still armed was not written since it was
         // armed and looked at once more, `arm_on`.)
         if self.arm_was_on && !due.is_empty() {

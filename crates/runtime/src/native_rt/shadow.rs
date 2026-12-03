@@ -248,30 +248,6 @@ impl Registry for IdRegistry {
     }
 }
 
-/// The registry as the record workers use it (`rec_workers`): locked for each lookup instead of
-/// a whole record, the T#'s key worked out before the lock, the images' owners gathered for the
-/// record.
-struct SharedReg<'a> {
-    owners: &'a mut Vec<u8>,
-}
-
-impl Registry for SharedReg<'_> {
-    fn image(&mut self, raw: &[u32; 8], view: View) -> Result<u32, String> {
-        let (t, view, base) = image_key(raw, view);
-        self.owners.push(crate::engine::owner(base));
-        reg().image_keyed(raw, &t, view)
-    }
-    fn sampler(&mut self, s: &[u32; 4], compare: bool) -> Result<u32, String> {
-        reg().sampler_of(s, compare)
-    }
-    fn address(&mut self, addr: u64, size: u64) -> Option<(u64, u64)> {
-        reg_address(addr, size)
-    }
-    fn zero_page(&self) -> u64 {
-        0
-    }
-}
-
 /// A buffer's device address and the bytes from it the GPU's view of guest memory holds
 /// (`Registry::address`).
 fn reg_address(addr: u64, _size: u64) -> Option<(u64, u64)> {
@@ -523,124 +499,6 @@ enum PreStage {
     Raw { kind: u8, addr: u64, nuser: u16, user: Vec<u32> },
     /// A program made before that failed.
     Missing { kind: u8, addr: u64 },
-    /// Its record handed to a record worker (`rec_workers`): the walk takes it from the slot,
-    /// waiting where it is not written yet.
-    Pending { kind: u8, prog: &'static Prog, w: &'static Writer<'static>, addr: u64, nuser: u16, slot: std::sync::Arc<RecSlot> },
-}
-
-/// `DS_NATIVE_REC_WORKERS=<n>`: the records' pre-walk decodes and plans each submission and hands
-/// the records to write to `n` threads of their own (`rec_worker`), which write them beside it
-/// with the registry locked for each lookup (`SharedReg`); the walk takes each in order, waiting
-/// for one not written yet (`slot_wait`). Record writing was ~28 ms of the pre-walk's 34-42 a flip
-/// at the level load, the slowest stage there (run -232114). 0: the pre-walk writes them itself.
-fn rec_workers() -> usize {
-    static N: OnceLock<usize> = OnceLock::new();
-    *N.get_or_init(|| std::env::var("DS_NATIVE_REC_WORKERS").ok().and_then(|v| v.parse().ok()).unwrap_or(0).min(8))
-}
-
-/// A record handed to a record worker (`rec_workers`), filled once.
-#[derive(Default)]
-pub(super) struct RecSlot {
-    out: OnceLock<SlotOut>,
-}
-
-/// What a record worker made of a record: the record, or its user words where the writer failed
-/// (the walk then writes it and meets the error, `PreStage::Raw`).
-enum SlotOut {
-    Done(std::sync::Arc<PreRec>),
-    Failed(Vec<u32>),
-}
-
-/// A record for a record worker to write.
-struct RecJob {
-    slot: std::sync::Arc<RecSlot>,
-    w: &'static Writer<'static>,
-    addr: u64,
-    user: Vec<u32>,
-}
-
-/// The record workers' jobs, a batch at a time (`rec_jobs_flush`).
-static REC_JOBS: OnceLock<(parking_lot::Mutex<std::sync::mpsc::Sender<Vec<RecJob>>>, parking_lot::Mutex<std::sync::mpsc::Receiver<Vec<RecJob>>>)> = OnceLock::new();
-
-fn rec_jobs() -> &'static (parking_lot::Mutex<std::sync::mpsc::Sender<Vec<RecJob>>>, parking_lot::Mutex<std::sync::mpsc::Receiver<Vec<RecJob>>>) {
-    REC_JOBS.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel();
-        (parking_lot::Mutex::new(tx), parking_lot::Mutex::new(rx))
-    })
-}
-
-/// The record workers' busy time, and the walk's waits for their records: (ns busy, records
-/// written, waits, ns waited).
-static REC_WORKER_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
-
-/// The record workers' host threads, for the guest profiler (`DS_PROFILE_EXEC=1`).
-pub static REC_WORKER_TIDS: [std::sync::atomic::AtomicU32; 8] = [const { std::sync::atomic::AtomicU32::new(0) }; 8];
-
-/// The records handed out so far (`PreState::jobs`) to the record workers.
-fn rec_jobs_flush(ps: &mut PreState) {
-    if !ps.jobs.is_empty() {
-        let _ = rec_jobs().0.lock().send(std::mem::take(&mut ps.jobs));
-    }
-}
-
-/// The record jobs handed out a batch at a time: a send each was a lock and a wake each.
-const JOB_BATCH: usize = 8;
-
-/// A record worker (`rec_workers`): writes the records handed to it, each into its slot.
-fn rec_worker(i: usize) {
-    use std::sync::atomic::Ordering;
-    crate::thread::pin_native();
-    REC_WORKER_TIDS[i].store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }, Ordering::Relaxed);
-    loop {
-        let batch = { rec_jobs().1.lock().recv() };
-        let Ok(batch) = batch else { return };
-        let t = super::exec::Tick::now();
-        let n = batch.len() as u64;
-        for mut j in batch {
-            let w = j.w;
-            let n = w.dwords();
-            let mut buf = vec![0u32; n];
-            let mut srcs = ::native::record::Sources::default();
-            let mut owners = Vec::new();
-            // (A writer's panic leaves the record to the walk instead of its slot empty for good.)
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| w.write_ex(&j.user, j.addr, &mut Guest, &mut SharedReg { owners: &mut owners }, &mut buf, Some(&mut srcs))));
-            let out = match r {
-                Ok(Ok(outcome)) => SlotOut::Done(std::sync::Arc::new(PreRec { addr: j.addr, user: std::mem::take(&mut j.user), rec: buf, srcs, outcome, owners })),
-                _ => SlotOut::Failed(std::mem::take(&mut j.user)),
-            };
-            let _ = j.slot.out.set(out);
-        }
-        REC_WORKER_STATS[0].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
-        REC_WORKER_STATS[1].fetch_add(n, Ordering::Relaxed);
-    }
-}
-
-/// A record worker's record once written: at once where it is, else spinning a while and then
-/// yielding (none waits long: the workers run ahead of the walk). None after 2 s (a worker gone).
-fn slot_wait(slot: &RecSlot) -> Option<&SlotOut> {
-    use std::sync::atomic::Ordering;
-    if let Some(o) = slot.out.get() {
-        return Some(o);
-    }
-    let t = super::exec::Tick::now();
-    let mut spins = 0u32;
-    let out = loop {
-        if let Some(o) = slot.out.get() {
-            break Some(o);
-        }
-        spins += 1;
-        if spins < 4096 {
-            std::hint::spin_loop();
-        } else {
-            if t.elapsed() > std::time::Duration::from_secs(2) {
-                break None;
-            }
-            std::thread::yield_now();
-        }
-    };
-    REC_WORKER_STATS[2].fetch_add(1, Ordering::Relaxed);
-    REC_WORKER_STATS[3].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
-    out
 }
 
 /// A command the records' pre-walk decoded, in its submission's order (`walk_list`).
@@ -674,7 +532,6 @@ fn pre_chunks() -> &'static (parking_lot::Mutex<std::sync::mpsc::Sender<(u64, Ve
 
 /// The pre-walk's commands so far handed to the walk (`last`: the submission's end).
 fn pre_send(ps: &mut PreState, last: bool) {
-    rec_jobs_flush(ps);
     let chunk = std::mem::take(&mut ps.list);
     let _ = pre_chunks().0.lock().send((ps.seq, chunk, last));
 }
@@ -719,9 +576,9 @@ fn take_pre(idx: u32, kind: u8, addr: u64, user: &[u32], n: usize) -> Option<std
     (r.addr == addr && r.user == user && r.rec.len() == n).then_some(r)
 }
 
-/// `DS_NATIVE_LIST_CHECK=1` (diagnosis): each record the walk takes from its list (the pre-walk's
-/// or a record worker's, `rec_workers`) written again by the walk and compared (`pre_check`; the
-/// counts in the pre-walk records' report).
+/// `DS_NATIVE_LIST_CHECK=1` (diagnosis): each record the walk takes from the pre-walk's list
+/// written again by the walk and compared (`pre_check`; the counts in the pre-walk records'
+/// report).
 fn list_check_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_LIST_CHECK").ok().as_deref() == Some("1"))
@@ -1546,32 +1403,6 @@ fn list_stage(st: &mut State, stage: PreStage, disp: Option<(::native::exec::Gro
                 }
             }
         }
-        PreStage::Pending { kind, prog, w, addr, nuser, slot } => {
-            // (The record from its slot: moved out where the walk holds the slot's last reference.)
-            let written = slot_wait(&slot).is_some();
-            let s = match written {
-                false => {
-                    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-                    if !SAID.swap(true, Ordering::Relaxed) {
-                        crate::warn!("native shadow: a record worker did not write the record of program {addr:#x} in 2 s: its stage left out");
-                    }
-                    PreStage::Missing { kind, addr }
-                }
-                true => match std::sync::Arc::try_unwrap(slot) {
-                    Ok(s) => match s.out.into_inner() {
-                        Some(SlotOut::Done(rec)) => PreStage::Done { kind, prog, w, addr, rec },
-                        Some(SlotOut::Failed(user)) => PreStage::Raw { kind, addr, nuser, user },
-                        None => PreStage::Missing { kind, addr },
-                    },
-                    Err(slot) => match slot.out.get() {
-                        Some(SlotOut::Done(rec)) => PreStage::Done { kind, prog, w, addr, rec: rec.clone() },
-                        Some(SlotOut::Failed(user)) => PreStage::Raw { kind, addr, nuser, user: user.clone() },
-                        None => PreStage::Missing { kind, addr },
-                    },
-                },
-            };
-            list_stage(st, s, disp);
-        }
         PreStage::Missing { kind: _, addr } => {
             st.frame.failed_stages += 1;
             if disp.is_some() {
@@ -1603,7 +1434,7 @@ fn flip(st: &mut State) {
     }
     if prewalk_mode() != 0 && st.flips % 100 == 0 {
         let p = |i: usize| PRE_STATS[i].load(std::sync::atomic::Ordering::Relaxed);
-        crate::info!("native shadow: pre-walk at walk flip {}: the title's reads of GPU results went on without the walk {} times and waited for it {} times; {} written ranges of the walk not found by the pre-walk ({} not pre-walked yet when walked); the pre-walk {:.0} ms so far; the walk waited for its lists {} times, {:.0} ms so far; the record workers {:.0} ms so far over {} records, the walk waited for theirs {} times, {:.0} ms so far", st.flips, p(0), p(1), p(2), p(3), p(4) as f64 / 1e6, LIST_WAITS[0].load(std::sync::atomic::Ordering::Relaxed), LIST_WAITS[1].load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6, REC_WORKER_STATS[0].load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6, REC_WORKER_STATS[1].load(std::sync::atomic::Ordering::Relaxed), REC_WORKER_STATS[2].load(std::sync::atomic::Ordering::Relaxed), REC_WORKER_STATS[3].load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6);
+        crate::info!("native shadow: pre-walk at walk flip {}: the title's reads of GPU results went on without the walk {} times and waited for it {} times; {} written ranges of the walk not found by the pre-walk ({} not pre-walked yet when walked); the pre-walk {:.0} ms so far; the walk waited for its lists {} times, {:.0} ms so far", st.flips, p(0), p(1), p(2), p(3), p(4) as f64 / 1e6, LIST_WAITS[0].load(std::sync::atomic::Ordering::Relaxed), LIST_WAITS[1].load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6);
     }
     if reuse_mode() == 2 && st.flips % 100 == 0 {
         let r = |i: usize| REUSED[i].load(std::sync::atomic::Ordering::Relaxed);
@@ -1783,12 +1614,6 @@ struct PreState {
     /// The flips this thread met, and the records' census (`rec_census_on`).
     flips: u64,
     census: Option<Box<RecCensus>>,
-    /// With record workers (`rec_workers`): the records handed out not yet sent to them, and this
-    /// submission's last handed out of each stage kind (its program's writer, address and user
-    /// words, and its slot), whose stage again takes the same slot.
-    workers: bool,
-    jobs: Vec<RecJob>,
-    last_job: [Option<(usize, u64, Vec<u32>, std::sync::Arc<RecSlot>)>; 4],
 }
 
 /// `DS_NATIVE_REC_CENSUS=1` (diagnosis): how often the records' pre-walk writes a record it wrote
@@ -1960,15 +1785,6 @@ fn prewalk_thread(rx: std::sync::mpsc::Receiver<(u32, Vec<(u64, u32)>)>, ranges:
     }
     if ps.list_on {
         crate::info!("native shadow: alone mode: the records' pre-walk hands the walk each submission's decoded commands (DS_NATIVE_WALK_LIST)");
-        let n = rec_workers();
-        if n > 0 {
-            ps.workers = true;
-            ps.census = None;
-            for i in 0..n {
-                let _ = std::thread::Builder::new().name(format!("native-recw{i}")).spawn(move || rec_worker(i));
-            }
-            crate::info!("native shadow: the records' pre-walk hands its records to {n} record workers of their own, the registry locked for each lookup (DS_NATIVE_REC_WORKERS; the records' census off with them)");
-        }
     }
     while let Ok((q, b)) = rx.recv() {
         let t = super::exec::Tick::now();
@@ -1976,7 +1792,6 @@ fn prewalk_thread(rx: std::sync::mpsc::Receiver<(u32, Vec<(u64, u32)>)>, ranges:
         if ps.records && pre_records() != 0 {
             ps.cmd_idx = 0;
             ps.last = Default::default();
-            ps.last_job = Default::default();
             // (Records of submissions walked already, left by commands the walk did not take.)
             let walked = WALKED.load(Ordering::Acquire);
             let mut g = PRE_RECS.lock();
@@ -2084,10 +1899,10 @@ fn pre_walk(ps: &mut PreState, queue: u32, addr: u64, dwords: u32, depth: u32, s
                             // (The plan as `exec::Front::draw_end` makes it: the pixel stage's exports and
                             // whether a stage writes memory.)
                             let ps_mrt = stages.iter().find_map(|s| match s {
-                                PreStage::Done { kind: 1, prog, .. } | PreStage::Pending { kind: 1, prog, .. } => Some(prog.mrt),
+                                PreStage::Done { kind: 1, prog, .. } => Some(prog.mrt),
                                 _ => None,
                             });
-                            let writes = stages.iter().any(|s| matches!(s, PreStage::Done { prog, .. } | PreStage::Pending { prog, .. } if prog.writes));
+                            let writes = stages.iter().any(|s| matches!(s, PreStage::Done { prog, .. } if prog.writes));
                             let planned = if super::draws::on() { super::draws::plan(&regs, &ds, &c, ps_mrt, writes) } else { Err("draws off") };
                             ps.list.push(PreCmd::Draw { stages, planned });
                         if ps.list.len() >= PRE_CHUNK {
@@ -2231,30 +2046,6 @@ fn pre_stage_list(ps: &mut PreState, regs: &Regs, kind: u8) -> PreStage {
     match found {
         None => PreStage::Raw { kind, addr, nuser, user },
         Some(None) => PreStage::Missing { kind, addr },
-        Some(Some((prog, w))) if ps.workers => {
-            // (The same record as this submission's last of the kind: its slot again.)
-            let k = (kind as usize).min(3);
-            let wa = w as *const Writer<'static> as usize;
-            if let Some((_, _, _, slot)) = ps.last_job[k].as_ref().filter(|l| l.0 == wa && l.1 == addr && l.2 == user) {
-                return PreStage::Pending { kind, prog, w, addr, nuser, slot: slot.clone() };
-            }
-            let slot = std::sync::Arc::new(RecSlot::default());
-            match ps.last_job[k].as_mut() {
-                Some(l) => {
-                    l.0 = wa;
-                    l.1 = addr;
-                    l.2.clear();
-                    l.2.extend_from_slice(&user);
-                    l.3 = slot.clone();
-                }
-                None => ps.last_job[k] = Some((wa, addr, user.clone(), slot.clone())),
-            }
-            ps.jobs.push(RecJob { slot: slot.clone(), w, addr, user });
-            if ps.jobs.len() >= JOB_BATCH {
-                rec_jobs_flush(ps);
-            }
-            PreStage::Pending { kind, prog, w, addr, nuser, slot }
-        }
         Some(Some((prog, w))) => match pre_record_rec(ps, prog, w, kind, addr, &user) {
             Some(rec) => PreStage::Done { kind, prog, w, addr, rec },
             None => PreStage::Raw { kind, addr, nuser, user },

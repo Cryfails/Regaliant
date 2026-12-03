@@ -77,12 +77,6 @@ fn sampler() {
             if t != 0 {
                 threads.push((t, "native-prewalk".to_string()));
             }
-            for w in &crate::native_rt::shadow::REC_WORKER_TIDS {
-                let t = w.load(std::sync::atomic::Ordering::Relaxed);
-                if t != 0 {
-                    threads.push((t, "native-recw".to_string()));
-                }
-            }
         }
         let mut samples: Vec<(String, String, u64)> = Vec::with_capacity(threads.len());
         for (tid, name) in threads {

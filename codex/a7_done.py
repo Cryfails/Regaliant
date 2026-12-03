@@ -224,7 +224,7 @@ def run_checks(out, outp, log, logp, man, manp, tool, toolp, famtxt):
                 programs, resources, checked, equal, different, absent = (int(fields[name]) for name in (
                     "programs", "resources", "checked", "equal", "different", "absent"))
                 ok = (fields.get("label") == "resource_write_bits,class_P"
-                      and min(programs, resources, checked, equal, different, absent) >= 0
+                      and programs > 0 and checked > 0 and absent >= 0
                       and resources == checked + absent and checked == equal + different and different == 0)
             except (ValueError, KeyError):
                 ok = False
@@ -326,12 +326,10 @@ def self_test():
                     "shardfull": "capture caps", "headerline": "capture caps",
                     "zeroids": "tool unformed", "zerounformed": "tool unformed",
                     "zerosame": "tool SPIRV", "shortreload": "tool RELOAD",
-                    "different_resource_bits": "capture resource write bits",
+                    "zero_resource_bits": "capture resource write bits", "different_resource_bits": "capture resource write bits",
                     "no_resource_bits": "capture resource write bits"}.items():
         res, _ = run(**{k: True})
         expect(f"{k} -> FAIL {name}", res.get(name) == "FAIL")
-    empty, _ = run(zero_resource_bits=True)
-    expect("zero resource write bits row is counted", empty.get("capture resource write bits") == "PASS")
     res, missing = run(noman=True, notool=True)
     expect("missing manifest and tool -> NOT RUN, no crash", res.get("capture counts") == "NOT RUN" and res.get("tool RESULT") == "NOT RUN")
     from contextlib import redirect_stdout

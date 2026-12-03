@@ -190,19 +190,19 @@ impl NativeStore {
         let rows = || initial.pairs.iter().chain(&misses.pairs)
             .flat_map(|(&family, rows)| rows.iter().map(move |row| (family, row)));
         let mut tried = BTreeSet::new();
-        let mut unreadable = BTreeSet::new();
+        let mut unavailable = BTreeSet::new();
         for (family, row) in rows() {
             if !tried.contains(&row.id) {
+                if self.programs.len() >= 512 {
+                    unavailable.insert(row.id);
+                    continue;
+                }
                 let Ok(program) = tool::read_program(&paths.input, row) else {
-                    unreadable.insert(row.id);
+                    unavailable.insert(row.id);
                     continue;
                 };
                 tried.insert(row.id);
-                unreadable.remove(&row.id);
-                if self.programs.len() >= 512 {
-                    *missing += 1;
-                    continue;
-                }
+                unavailable.remove(&row.id);
                 let headers = Headers::new(c, &program);
                 let attempt = tool::attempt(&folder, row.id, headers, |binaries| {
                     vulkan::load(c, d, &program, headers, &binaries.vs, binaries.fs.as_deref())
@@ -234,7 +234,7 @@ impl NativeStore {
                 }
             }
         }
-        *missing += unreadable.len() as u64;
+        *missing += unavailable.len() as u64;
         for (_, row) in rows() {
             self.index_row(row);
         }

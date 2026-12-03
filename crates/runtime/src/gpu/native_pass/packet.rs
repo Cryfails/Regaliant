@@ -2937,6 +2937,38 @@ mod tests {
         Origin { batch: Arc::clone(batch.0.as_ref().unwrap()), ordinal: FIXTURE_ORDINAL, replay: false }
     }
 
+    fn capture_origin_fixture() -> Origin {
+        let pool = Arc::new(Pool::new());
+        let mut pending = PendingBatch::default();
+        let id = add_worker_walk(&pool, &mut pending, 1, 0x1000, 1);
+        let mut pass = PassSlot::default();
+        pass.colours[0] = 0x2000;
+        pass.colours[3] = 0x3000;
+        pass.colours[6] = 0x4000;
+        pass.owners[0].usage = 1;
+        pass.owners[6].usage = 3;
+        // The pending batch has not published the claimed slot yet.
+        let walk = unsafe { (*pool.slots[id].walk.get()).assume_init_mut() };
+        walk.section = 0x122f28abf0;
+        walk.draw_index = 2;
+        walk.values.pass = Ok(pass);
+        fixture_origin(&pending.publish(&pool))
+    }
+
+    #[test]
+    fn packet_only_capture_origin_returns_the_sealed_family_and_colour_count() {
+        let origin = capture_origin_fixture();
+        assert_eq!(capture_origin(&origin, 0x1000), Some(((0x122f28abf0, 2), Some(2))));
+        assert_eq!(capture_origin(&origin, 0x2000), None);
+    }
+
+    #[test]
+    fn replayed_packet_cannot_open_a_capture_origin() {
+        let mut origin = capture_origin_fixture();
+        origin.replay = true;
+        assert_eq!(capture_origin(&origin, 0x1000), None);
+    }
+
     fn fixture_compare(at: u64, fail_hash: Option<u64>, worker: bool) -> bool {
         let hash_span = |_: &Pool, walk: &Walk, _: Option<&FaultedPages>| {
             Ok(if fail_hash == Some(walk.hash) { walk.hash ^ 1 } else { walk.hash })

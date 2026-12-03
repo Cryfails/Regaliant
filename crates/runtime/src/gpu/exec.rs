@@ -19707,6 +19707,10 @@ impl Exec {
     }
 
     fn begin(&mut self) {
+        self.begin_with_ready_slot::<false>();
+    }
+
+    fn begin_with_ready_slot<const W_PRECHECKED: bool>(&mut self) {
         if self.recording {
             return;
         }
@@ -19714,7 +19718,7 @@ impl Exec {
         // (Lane RCS2, `tune core2_rcs` 2: the batch begin is a nest, timed apart on a timed command.)
         let m = super::core2::rcsc::nest_mark();
         let price = super::native_pass::price::Nest::begin(super::core2::rcsc::C_BATCH);
-        self.begin_batch();
+        self.begin_batch::<W_PRECHECKED>();
         drop(price);
         super::core2::rcsc::nest_close(super::core2::rcsc::C_BATCH, m);
         if let Some(t) = t0 {
@@ -19723,17 +19727,17 @@ impl Exec {
         }
     }
 
-    fn begin_batch(&mut self) {
+    fn begin_batch<const W_PRECHECKED: bool>(&mut self) {
         if super::runcensus::active() {
             let t = std::time::Instant::now();
-            self.begin_batch_inner();
+            self.begin_batch_inner::<W_PRECHECKED>();
             super::runcensus::note_begin(t.elapsed().as_nanos() as u64);
         } else {
-            self.begin_batch_inner();
+            self.begin_batch_inner::<W_PRECHECKED>();
         }
     }
 
-    fn begin_batch_inner(&mut self) {
+    fn begin_batch_inner<const W_PRECHECKED: bool>(&mut self) {
         let _excluded = obs::timing::exclude_if_enabled();
         self.batch_count += 1;
         self.repeat = None;
@@ -20045,7 +20049,7 @@ impl Exec {
             (true, false) => 4,
             (true, true) => 8,
         };
-        self.batch_lists = !self.held && super::vk::defer::wanted(class);
+        self.batch_lists = !W_PRECHECKED && !self.held && super::vk::defer::wanted(class);
         if self.batch_lists {
             super::vk::defer::claim([self.slots[self.cur].cmd, self.slots[self.cur].pre]);
         }

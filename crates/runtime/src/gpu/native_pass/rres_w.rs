@@ -826,6 +826,7 @@ pub(super) fn reset(epoch: u64) {
     for cell in TOTAL.iter().chain(REFUSE.iter().flatten().flatten()).chain(CHECK.iter().flatten()).chain(PRICE.iter().flatten()) {
         cell.store(0, Relaxed);
     }
+    rres::warm_w_options();
     SCRATCH_POOL.get_or_init(|| std::array::from_fn(|_| {
         add(SCRATCH, 1);
         Mutex::new(Scratch::new())

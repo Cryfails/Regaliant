@@ -148,6 +148,11 @@ pub(in crate::gpu) struct Placement {
     update: Update,
 }
 
+pub(in crate::gpu) fn warm_w_options() {
+    super::snap_prog(0);
+    super::profiling();
+}
+
 impl Exec {
     pub(super) fn w_stage_try(&self, p: &Prepared) {
         let Some(config) = w::stage_config() else { return; };
@@ -270,12 +275,17 @@ impl Exec {
         // Old begin may grow the slot vector, wait for release, apply parked
         // work, or take defer::FREE's blocking lock. Only move a ready begin.
         let deferred_lists = crate::gpu::vk::defer::wanted(if self.deferred { 4 } else { 1 });
+        let Some(slot) = self.slots.get(self.cur) else { return Err(Reason::BeginBusy); };
+        let trims = |capacity: u64, want: u64| capacity != 0 && (capacity < want || capacity > 2 * want);
         if self.stopped || self.held || self.past || self.rec2 || self.compute_cp || self.parked != 0
-            || deferred_lists || self.slots.get(self.cur).is_none_or(|slot| slot.seq != 0)
+            || deferred_lists || slot.seq != 0 || super::profiling()
+            || trims(slot.shadow_cap, self.seg_want[0])
+            || (self.pre_used == 0 && trims(slot.pre_cap, self.seg_want[1]))
         {
             return Err(Reason::BeginBusy);
         }
-        self.begin();
+        // Keep the defer choice just checked even if its tune changes during begin.
+        self.begin_with_ready_slot::<true>();
         if self.placement_batch_open() { Ok(true) } else { Err(Reason::Batch) }
     }
 

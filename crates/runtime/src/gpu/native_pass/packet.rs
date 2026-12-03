@@ -6,6 +6,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, AtomicUsize, AtomicU64, Ordering::*};
 
 use super::readers::pool::DemandZero;
+use crate::mem::GuestCopyError;
 use super::cost::reader::{self, PacketTimer, Phase};
 
 // NP10-REPORT.md:10749: peak 200 members, 512 slots (2.56x).
@@ -296,6 +297,7 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool) {
     for check in &pool.checks { check.store(0, Relaxed); }
     for (members, destinations) in &pool.bind_counts { members.store(0, Relaxed); destinations.store(0, Relaxed); }
     for count in &pool.bind_methods { count.store(0, Relaxed); }
+    for count in pool.read_failures.iter().flatten() { count.store(0, Relaxed); }
     pool.root_address.store(0, Relaxed);
     pool.root_words.store(0, Relaxed);
     ACTIVE.store(epoch | if only { PACKET_ONLY } else { 0 } | if preset { PRESET_SWITCH } else { 0 }, Release);
@@ -410,8 +412,23 @@ pub(super) fn capture_setup(
     });
 }
 
+#[derive(Clone, Copy)]
+#[repr(usize)]
+enum ReadSite {
+    Record, Settle, Header, HeaderDecl, HeaderLayout, HeaderStage,
+    RootUser, RootLength, RasterSelector, RasterOpen, BindDestination,
+}
+
+impl ReadSite {
+    // DIAG-NP11 section 5 C4 names 11 sites. Direct index per site and
+    // GuestCopyError variant; there is no insertion or load-factor margin.
+    const COUNT: usize = 11;
+}
+
+#[derive(Clone, Copy)]
 struct Memory<'a> {
     mapping: u64,
+    tracking: Option<(&'a Pool, ReadSite)>,
     _lifetime: std::marker::PhantomData<&'a ()>,
     #[cfg(test)]
     fixture: Option<&'a dyn Fn(u64, &mut [u8]) -> Option<()>>,
@@ -419,26 +436,38 @@ struct Memory<'a> {
 
 impl<'a> Memory<'a> {
     fn current() -> Self {
-        Self { mapping: crate::mem::MAP_GEN.load(Acquire), _lifetime: std::marker::PhantomData,
+        Self { mapping: crate::mem::MAP_GEN.load(Acquire), tracking: None, _lifetime: std::marker::PhantomData,
             #[cfg(test)] fixture: None }
     }
 
     #[cfg(test)]
     fn fixture(copy: &'a dyn Fn(u64, &mut [u8]) -> Option<()>) -> Self {
-        Self { mapping: 0, _lifetime: std::marker::PhantomData, fixture: Some(copy) }
+        Self { mapping: 0, tracking: None, _lifetime: std::marker::PhantomData, fixture: Some(copy) }
     }
 
-    fn copy(&self, address: u64, bytes: &mut [u8]) -> Option<()> {
+    fn for_site(&self, pool: &'a Pool, site: ReadSite) -> Self {
+        Self { tracking: Some((pool, site)), ..*self }
+    }
+
+    fn read_copy(&self, address: u64, bytes: &mut [u8]) -> Result<(), GuestCopyError> {
         #[cfg(test)]
-        if let Some(copy) = self.fixture { return copy(address, bytes); }
+        if let Some(copy) = self.fixture { return copy(address, bytes).ok_or(GuestCopyError::Fault); }
         reader::packet_read(bytes.len());
-        crate::mem::copy_checked_walk(address, bytes, self.mapping).ok()
+        crate::mem::copy_checked_walk(address, bytes, self.mapping)
+    }
+
+    fn copy(&self, address: u64, bytes: &mut [u8]) -> Result<(), GuestCopyError> {
+        self.read_copy(address, bytes).inspect_err(|&kind| {
+            if let Some((pool, site)) = self.tracking {
+                pool.read_failures[site as usize][kind as usize].fetch_add(1, Relaxed);
+            }
+        })
     }
 
     fn read<const N: usize>(&self, base: u64, offset: u64) -> Option<[u8; N]> {
         if base == 0 { return None; }
         let mut bytes = [0; N];
-        self.copy(base.checked_add(offset)?, &mut bytes)?;
+        self.copy(base.checked_add(offset)?, &mut bytes).ok()?;
         Some(bytes)
     }
 
@@ -520,6 +549,7 @@ struct Pool {
     checks: [AtomicU64; 10],
     bind_counts: [(AtomicU64, AtomicU64); 7],
     bind_methods: [AtomicU64; 2],
+    read_failures: [[AtomicU64; 4]; ReadSite::COUNT],
     root_address: AtomicU64,
     root_words: AtomicU64,
     live_producers: AtomicUsize,
@@ -538,6 +568,7 @@ impl Pool {
             checks: [const { AtomicU64::new(0) }; 10],
             bind_counts: [const { (AtomicU64::new(0), AtomicU64::new(0)) }; 7],
             bind_methods: [const { AtomicU64::new(0) }; 2],
+            read_failures: [const { [const { AtomicU64::new(0) }; 4] }; ReadSite::COUNT],
             root_address: AtomicU64::new(0), root_words: AtomicU64::new(0),
             live_producers: AtomicUsize::new(0),
         }
@@ -766,7 +797,7 @@ fn read_open(memory: &Memory, image: u64, c: u64, e: u64, pass: Read<PassSlot>, 
             .map(Some).ok_or(Gap::Read)
     };
     let compacted_indices = super::readers::compacted_start(
-        &mut |address, bytes| memory.copy(address, bytes), super::readers::stream_renderer_global(),
+        &mut |address, bytes| memory.copy(address, bytes).ok(), super::readers::stream_renderer_global(),
     );
     OpenValues { pass, raster, polygon, preset, stencil, witness_label: !switch, compacted_indices }
 }
@@ -830,7 +861,7 @@ fn read_run(memory: &Memory, walk: &Walk, rbp: u64, ord: u32) -> Run {
         let at = memory.u64(walk.encoder, encoder).ok_or(Gap::Header)?;
         if memory.u64(walk.cb, cb) != Some(at) { return Err(Gap::Header); }
         if stage == 1 && at == 0 { return Ok(None); }
-        super::readers::packet_header(at, stage, &|a, bytes| memory.copy(a, bytes))
+        super::readers::packet_header(at, stage, &|a, bytes| memory.copy(a, bytes).ok())
             .map(Some).ok_or(Gap::Header)
     };
     let stages = [header(0x1d0, 0x118, 2), header(0x1c8, 0xa8, 1)];
@@ -860,7 +891,7 @@ fn span_hash(memory: &Memory, start: u64, end: u64) -> Read<u64> {
     let mut bytes = [0; 4096];
     while at < end {
         let n = (end - at).min(bytes.len() as u64) as usize;
-        memory.copy(at, &mut bytes[..n]).ok_or(Gap::Read)?;
+        memory.copy(at, &mut bytes[..n]).map_err(|_| Gap::Read)?;
         for word in bytes[..n].chunks_exact(4) {
             hash = crate::gpu::fold_buffer_hash(hash, dword(word, 0));
         }
@@ -960,7 +991,7 @@ pub(super) fn member(cb: u64, draw: u64, bit: u64, frame: u64, offset: u32, modi
         let base = if in_frame && bit.checked_mul(20) == Some(u64::from(offset)) {
             argument_base(&memory, walk.section, frame)
         } else { Err(Gap::Frame) };
-        let record = argument_words(&memory, base, offset);
+        let record = argument_words(&memory.for_site(pool, ReadSite::Record), base, offset);
         let draw = Member { draw, offset, modifier, base, record, run: walk.run_count - 1,
             settled: Err(Gap::Unmatched), consumed: false, bind: [Bind::Absent; 2] };
         pool.append(id, draw);
@@ -1239,7 +1270,7 @@ fn try_match(pool: &Pool, id: usize, walk: &Walk, batch: &mut Batch,
     for member in members {
         let member = unsafe { member.assume_init_mut() };
         member.settled = member.record.and_then(|before| {
-            let after = argument_words(memory, member.base, member.offset)?;
+            let after = argument_words(&memory.for_site(pool, ReadSite::Settle), member.base, member.offset)?;
             if before == after {
                 pool.totals.settled_equal.fetch_add(1, Relaxed);
                 Ok(())
@@ -1908,6 +1939,17 @@ pub(super) fn install() -> usize { POOL.get_or_init(Pool::new).bytes() }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_failures_keep_guest_copy_kind_at_the_read_site() {
+        let pool = Pool::new();
+        let memory = Memory::fixture(&|_, _| None);
+        let mut word = [0; 4];
+        let tracked = memory.for_site(&pool, ReadSite::Record);
+        assert_eq!(tracked.copy(0x1234, &mut word), Err(GuestCopyError::Fault));
+        assert_eq!(pool.read_failures[ReadSite::Record as usize][GuestCopyError::Fault as usize].load(Relaxed), 1);
+        assert_eq!(pool.read_failures[ReadSite::Settle as usize][GuestCopyError::Fault as usize].load(Relaxed), 0);
+    }
 
     #[test]
     fn bias1_follows_title_lanes() {

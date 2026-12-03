@@ -10,6 +10,8 @@ use crate::gpu::flightrec::{MeasurementSlot, frequency_hz, now};
 use super::sites::{Abi, Fingerprint, Handler, HookArgs, Site, Sites};
 
 mod reload;
+mod shader;
+pub(crate) use shader::programmed;
 
 pub(in crate::gpu::native_pass) const GROUP: &str = "reader_proof";
 const THREADS: usize = 48;
@@ -92,7 +94,7 @@ pub(in crate::gpu::native_pass) fn arm(epoch: u64) {
     ACTIVE.store(epoch, Release);
 }
 
-pub(in crate::gpu::native_pass) fn active() -> u64 {
+pub(crate) fn active() -> u64 {
     ACTIVE.load(Relaxed)
 }
 
@@ -171,6 +173,7 @@ const fn probe(rva: u64, len: usize, hash: u64, callers: &'static [Fingerprint],
 
 const PROBES: &[Probe] = &[
     reload::LAYOUT_ARGS, reload::LAYOUT_DONE, reload::DESCRIPTOR_STORED,
+    shader::CREATE_ARGS, shader::CREATE_DONE,
 ];
 
 pub(super) fn site_groups() -> impl Iterator<Item = Sites> {
@@ -316,6 +319,10 @@ impl Count {
 
     fn print(&self, report: &mut Report<'_>, rule: &str, check: &str, reason: &str) {
         report.count(rule, check, self.numerator, self.population, reason);
+        self.print_first(report, rule, check);
+    }
+
+    fn print_first(&self, report: &mut Report<'_>, rule: &str, check: &str) {
         if let Some(row) = self.first {
             let label = report.label;
             let _ = writeln!(report.out, "NPASS PROOF_FIRST label={label} rule={rule} check={check} rva={:#x} thread={} values={:x?}", row.site, row.thread, row.words);
@@ -377,4 +384,5 @@ pub(in crate::gpu::native_pass) fn render(
 
 fn summarize(report: &mut Report<'_>, rows: &[Row]) {
     reload::summarize(report, rows);
+    shader::summarize(report, rows);
 }

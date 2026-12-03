@@ -786,9 +786,9 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
         super::packet::stop();
         super::rres_w2::stop();
         let mut result = window.render(eligible, entered, closed);
-        if let Some(score) = &window.w2 { super::rres_w2::render(&mut result, window.options.view, score); }
         let scored = (LAST.load(Ordering::Relaxed) != 0 && flightrec::accepted_sequence() >= LAST.load(Ordering::Relaxed))
             .then_some(window.intervals).unwrap_or(0);
+        if let Some(score) = &window.w2 { super::rres_w2::render(&mut result, window.options.view, scored, score); }
         if window.meter_edges && window.label == "A" { control.oldcore_price.base = oldcore::cpu_per_flip(scored); }
         if window.options.oldcore_time == oldcore::Mode::Match { control.oldcore_price.matched = oldcore::cpu_per_flip(scored); }
         oldcore::stop();

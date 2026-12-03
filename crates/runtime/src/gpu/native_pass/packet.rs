@@ -365,6 +365,7 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, rr
         totals.rres_owner.reset();
         super::rres_w::reset(epoch);
     }
+    if rres_w2 { super::rres_w::reset(epoch); }
     totals.k2.reset(epoch);
     for (hits, rva) in &pool.loss { hits.store(0, Relaxed); rva.store(0, Relaxed); }
     for check in pool.checks.iter().chain(&pool.header_checks) { check.store(0, Relaxed); }

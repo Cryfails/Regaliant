@@ -8,8 +8,9 @@ use crate::gpu::exec::rres::{self, PlacementKind};
 use crate::gpu::{exec::Exec, tune};
 
 pub(super) const INDEX_CAP: usize = super::packet::MEMBERS;
-const UNIT_CAP: usize = 256;
+pub(super) const UNIT_CAP: usize = 256;
 const PROBES: usize = 8;
+pub(super) const W2_PROBES: usize = 16;
 const KINDS: usize = 5;
 const GROUPS: [&str; 5] = ["placement", "target", "view", "snapshot", "other"];
 const NAMES: [&str; KINDS] = ["depth", "index", "vsharp", "tsharp", "ssharp"];
@@ -163,6 +164,7 @@ struct IndexProbe { range: IndexRange, answer: Option<Answer>, compared: bool, d
 struct IndexMember { run: usize, range_slot: Result<Option<usize>, Reason> }
 struct Scratch {
     units: Box<[Option<Unit>]>,
+    probe_limit: usize,
     index_members: Vec<IndexMember>,
     unions: Vec<(usize, IndexProbe)>,
     ranges: Vec<IndexProbe>,
@@ -174,6 +176,7 @@ impl Scratch {
     fn new() -> Self {
         Self {
             units: vec![None; UNIT_CAP].into_boxed_slice(),
+            probe_limit: PROBES,
             index_members: Vec::with_capacity(INDEX_CAP),
             unions: Vec::with_capacity(INDEX_CAP),
             ranges: Vec::with_capacity(INDEX_CAP),
@@ -336,7 +339,10 @@ pub(super) fn start_part(walk: Walk, address: u64, first: usize, worker: bool, p
         if l.scratch.is_none() {
             l.scratch = SCRATCH_POOL.get().and_then(|pool| pool.iter().find_map(Mutex::try_lock));
         }
-        let full = l.scratch.as_mut().is_none_or(|scratch| scratch.fill(index));
+        let full = l.scratch.as_mut().is_none_or(|scratch| {
+            scratch.probe_limit = if super::rres_w2::armed() { W2_PROBES } else { PROBES };
+            scratch.fill(index)
+        });
         maximum(PARTS_MAX, parts_for_walk);
         add(PARTS, 1);
         if parts_for_walk == 1 { add(WALKS, 1); }
@@ -549,14 +555,26 @@ fn unit_slot(s: &Scratch, key: Key) -> Option<(usize, bool)> {
     let mut hash = crate::gpu::fx::FxHasher::default();
     key.hash(&mut hash);
     let first = hash.finish() as usize & (UNIT_CAP - 1);
-    (0..PROBES).find_map(|step| {
+    if s.probe_limit == W2_PROBES {
+        let start = tick();
+        let (result, probes) = unit_slot_from(s, key, first, s.probe_limit);
+        super::rres_w2::probe(probes, result.is_none(), tick().wrapping_sub(start));
+        result
+    } else {
+        unit_slot_from(s, key, first, s.probe_limit).0
+    }
+}
+
+fn unit_slot_from(s: &Scratch, key: Key, first: usize, limit: usize) -> (Option<(usize, bool)>, usize) {
+    for step in 0..limit {
         let i = (first + step) & (UNIT_CAP - 1);
         match s.units[i] {
-            None => Some((i, false)),
-            Some(unit) if unit.key == key => Some((i, true)),
-            _ => None,
+            None => return (Some((i, false)), step + 1),
+            Some(unit) if unit.key == key => return (Some((i, true)), step + 1),
+            _ => {}
         }
-    })
+    }
+    (None, limit)
 }
 
 pub(in crate::gpu) fn try_unit(key: Key, range_pages: u64, probe: impl FnOnce() -> Answer) {
@@ -585,13 +603,14 @@ pub(in crate::gpu) fn try_unit(key: Key, range_pages: u64, probe: impl FnOnce() 
     });
     let answer = slot.map(|slot| (slot, probe()));
     LOCAL.with_borrow_mut(|l| {
-        let p = l.part.as_mut().unwrap();
+        let (p, s) = (l.part.as_mut().unwrap(), l.scratch.as_mut().unwrap());
         if let Some((slot, answer)) = answer {
             if key.kind == VSHARP {
                 p.vsharps += 1;
                 if range_pages > 16 { p.large_vsharps += 1; }
             }
             p.unit_count += 1;
+            if s.probe_limit == W2_PROBES { super::rres_w2::unit_high(p.unit_count); }
             maximum(UNIT_HIGH, p.unit_count as u64);
             match answer {
                 Ok(_) => {
@@ -600,7 +619,7 @@ pub(in crate::gpu) fn try_unit(key: Key, range_pages: u64, probe: impl FnOnce() 
                 }
                 Err(reason) => { p.refuse(reason); p.evidence[key.kind].refused = true; }
             }
-            l.scratch.as_mut().unwrap().units[slot] = Some(Unit { key, answer, compared: false, image_gen });
+            s.units[slot] = Some(Unit { key, answer, compared: false, image_gen });
         }
     });
 }
@@ -608,10 +627,9 @@ pub(in crate::gpu) fn try_unit(key: Key, range_pages: u64, probe: impl FnOnce() 
 pub(in crate::gpu) fn compare_unit(key: Key, actual: Option<Handle>) {
     LOCAL.with_borrow_mut(|l| {
         let (p, s) = (l.part.as_mut().unwrap(), l.scratch.as_ref().unwrap());
-        if let Some((i, true)) = unit_slot(s, key)
-            && let Some(unit) = s.units[i]
-            && let Ok(expected) = unit.answer
-        {
+        let Some((i, true)) = unit_slot(s, key) else { return; };
+        let Some(unit) = s.units[i] else { return; };
+        if let Ok(expected) = unit.answer {
             let proof = &mut p.evidence[key.kind];
             proof.resolved = true;
             if let Some(actual) = actual
@@ -622,7 +640,7 @@ pub(in crate::gpu) fn compare_unit(key: Key, actual: Option<Handle>) {
             } else {
                 proof.gap = Some(Gap::Missing);
             }
-        } else if unit_slot(s, key).is_some_and(|(i, hit)| hit && s.units[i].is_some_and(|unit| unit.answer.is_err())) {
+        } else {
             p.evidence[key.kind].refused = true;
         }
     });
@@ -851,6 +869,28 @@ pub(super) fn reset(epoch: u64) {
         Mutex::new(Scratch::new())
     }));
     EPOCH.store(epoch, Relaxed);
+}
+
+#[cfg(test)]
+#[test]
+fn rres_w2_probe_width_uses_the_same_table_and_bounded_checks() {
+    let mut scratch = Scratch::new();
+    let key = Key { kind: VSHARP, program: 0, slot: 18, variant: 0, words: [0; 8] };
+    let start = UNIT_CAP - 4;
+    for step in 0..15 {
+        let occupied = Key { slot: step, ..key };
+        scratch.units[(start + step) & (UNIT_CAP - 1)] = Some(Unit {
+            key: occupied, answer: Err(Reason::NoPlan), compared: false, image_gen: 0,
+        });
+    }
+    assert_eq!(scratch.units.len(), 256);
+    assert_eq!(std::mem::size_of::<Option<Unit>>(), 112);
+    assert_eq!(unit_slot_from(&scratch, key, start, PROBES), (None, 8));
+    let empty = (start + 15) & (UNIT_CAP - 1);
+    assert_eq!(unit_slot_from(&scratch, key, start, W2_PROBES), (Some((empty, false)), 16));
+    scratch.units[empty] = Some(Unit { key, answer: Err(Reason::NoPlan), compared: false, image_gen: 0 });
+    assert_eq!(unit_slot_from(&scratch, key, start, W2_PROBES), (Some((empty, true)), 16));
+    assert_eq!(unit_slot_from(&scratch, Key { slot: 19, ..key }, start, W2_PROBES), (None, 16));
 }
 
 impl Local {

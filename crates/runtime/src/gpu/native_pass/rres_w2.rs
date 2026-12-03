@@ -124,6 +124,11 @@ pub(super) struct Score {
     open_checks: AtomicU64,
     pairs: AtomicU64,
     routes: route::Counts,
+    probe_lookups: AtomicU64,
+    probe_checks: AtomicU64,
+    probe_exhausted: AtomicU64,
+    probe_high: AtomicU64,
+    probe_ticks: AtomicU64,
 }
 
 impl Score {
@@ -436,7 +441,28 @@ fn phase(claims: u64) -> &'static str {
     }
 }
 
-pub(super) fn render(out: &mut String, view: Option<u32>, score: &Score) {
+pub(super) fn probe(probes: usize, exhausted: bool, ticks: u64) {
+    LOCAL.with_borrow(|local| {
+        if let Some(r) = local {
+            r.score.probe_lookups.fetch_add(1, Relaxed);
+            r.score.probe_checks.fetch_add(probes as u64, Relaxed);
+            r.score.probe_ticks.fetch_add(ticks, Relaxed);
+            if exhausted {
+                r.score.probe_exhausted.fetch_add(1, Relaxed);
+            }
+        }
+    });
+}
+
+pub(super) fn unit_high(high: usize) {
+    LOCAL.with_borrow(|local| {
+        if let Some(r) = local {
+            r.score.probe_high.fetch_max(high as u64, Relaxed);
+        }
+    });
+}
+
+pub(super) fn render(out: &mut String, view: Option<u32>, flips: usize, score: &Score) {
     let view = view.map_or_else(|| "unavailable".into(), |n| n.to_string());
     let load = |value: &AtomicU64| value.load(Acquire);
     let matched = load(&score.matched);
@@ -471,17 +497,12 @@ pub(super) fn render(out: &mut String, view: Option<u32>, score: &Score) {
         && unique == refused + resolved
         && foreign + missing + pending + lost == 0;
     score.routes.render(out, &view, matched, reconciled);
-    if reconciled
-        && load(&score.repeat_draws) == 0
-        && load(&score.repeat_change) == 0
-        && !crate::gpu::tune::draw_repeat()
-    {
-        let share = resolved as f64 / matched as f64;
-        let _ = writeln!(
-            out,
-            "NPASS RRES_W2 label=W2 view={view} matched_members={matched} resolvable_members={resolved} resolvable_share={share:.6}"
-        );
-    }
+    // No live reservation or paired span can be proved from the sealed plan.
+    let _ = writeln!(
+        out,
+        "NPASS RRES_W2 label=W2 view={view} matched_members={matched} resolvable_members={resolved} resolvable_share=unavailable"
+    );
+    let format_start = super::rres_w::tick();
     let mut detailed = 0;
     for (i, close) in score
         .details
@@ -543,6 +564,36 @@ pub(super) fn render(out: &mut String, view: Option<u32>, score: &Score) {
     let _ = writeln!(
         out,
         "NPASS RRES rres_batch_moved label=W2 view={view} parts={parts}"
+    );
+    let slots = super::rres_w::UNIT_CAP;
+    let limit = super::rres_w::W2_PROBES;
+    let (lookups, probes, hits, high) = (
+        load(&score.probe_lookups),
+        load(&score.probe_checks),
+        load(&score.probe_exhausted),
+        load(&score.probe_high),
+    );
+    let hz = crate::hle::kernel::time::tsc_hz().max(1) as f64;
+    let format = super::rres_w::tick().wrapping_sub(format_start) as f64 * 1e6 / hz;
+    let (packets, checks, opens, pairs) = (
+        load(&score.packets),
+        load(&score.close_checks),
+        load(&score.open_checks),
+        load(&score.pairs),
+    );
+    let _ = writeln!(
+        out,
+        "NPASS RRES_MOVE_COST label=W2 view={view} packets={packets} members={members} close_checks={checks} closes={events} open_checks={opens} pairs={pairs} detailed={detailed} overflow={overflow} on_us_per_flip=0.000 off_us_per_flip=0.000 delta_us_per_flip=0.000 format_us={format:.3} paired=0"
+    );
+    let us = load(&score.probe_ticks) as f64 * 1e6 / hz / flips.max(1) as f64;
+    let _ = writeln!(
+        out,
+        "NPASS RRES_PROBES label=W2 view={view} slots={slots} limit={limit} lookups={lookups} probes={probes} exhausted={hits} high_water={high} lookup_us_per_flip={us:.3}"
+    );
+    // No prefix has the independently sealed resource plan on this tree.
+    let _ = writeln!(
+        out,
+        "NPASS RRES_PAIR label=W2 view={view} parts=0 members=0 unpaired={resolved} rres_us=0.000 old_bind_us=0.000 rres_begin_us=0.000 refused_open_us=0.000"
     );
 }
 

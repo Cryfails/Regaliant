@@ -583,8 +583,12 @@ sysv! {
                     let a7 = native.map(|native| a7_capture::shader_created(addr, h, lo_reg, native));
                     let store_stamp = registered.filter(|_| addr == code)
                         .and_then(|registered| store_client::check_stamp(h, addr, stage, registered));
+                    let stamped = capture || stamp_store;
+                    let next_registration = || REGISTRATIONS.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+                    // Only stamped registrations need the number assigned in publication order.
+                    let prior_number = (!stamped).then(next_registration);
                     let mut shaders = SHADERS.lock();
-                    let r = REGISTRATIONS.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+                    let r = prior_number.unwrap_or_else(next_registration);
                     if capture {
                         use std::collections::btree_map::Entry;
                         use std::sync::atomic::Ordering::Release;
@@ -620,10 +624,15 @@ sysv! {
                         (order, previous.map_or(0, |entry| entry.number))
                     });
                     crate::gpu::native_pass::record_shader_origin(addr, h);
-                    SHADERS_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    if stamped {
+                        SHADERS_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    }
                     drop(shaders);
                     if proof_epoch != 0 && addr == programmed_addr {
                         crate::gpu::native_pass::record_programmed_shader(proof_epoch, out as u64, h, code, stage, addr, r);
+                    }
+                    if !stamped {
+                        SHADERS_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                     }
                     if let Some((order, previous)) = commit {
                         // Registration scans for the low register alone. Require

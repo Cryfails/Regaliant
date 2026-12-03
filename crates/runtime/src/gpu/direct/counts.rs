@@ -238,7 +238,11 @@ impl ThreadCounts {
         if reasons.is_empty() {
             reasons.push('-');
         }
-        let store_lookups = STORE_LOOKUPS.load(Relaxed);
+        let store_lookups = if super::store::startup::enabled() && crate::gpu::tune::native_pass() != 0 {
+            format!(" store_lookups={}", STORE_LOOKUPS.load(Relaxed))
+        } else {
+            String::new()
+        };
         let c = self.counts;
         let copy = copy_name(arm);
         let mut host_constants = String::new();
@@ -255,7 +259,7 @@ impl ThreadCounts {
             host_constants.push('-');
         }
         format!(
-            "NPASS C2 label={label} epoch={epoch} arm={arm} copy={copy} walks_seen={} walks_owned={} walks_returned={} reasons={reasons} split_draws={} state_calls_walk={} state_calls_member={} binds={} push_desc={} sgpr_bytes={} index_binds={} uploads={} upload_bytes={} ring_bytes_walk_max={} ring_bytes_flip_max={} ring_full={} rendering_begun={} rendering_reused={} unheld={} foreign_shader={} store_miss={} store_lookups={store_lookups} host_constants={host_constants} copied_records={} draw_calls={} dropped={}",
+            "NPASS C2 label={label} epoch={epoch} arm={arm} copy={copy} walks_seen={} walks_owned={} walks_returned={} reasons={reasons} split_draws={} state_calls_walk={} state_calls_member={} binds={} push_desc={} sgpr_bytes={} index_binds={} uploads={} upload_bytes={} ring_bytes_walk_max={} ring_bytes_flip_max={} ring_full={} rendering_begun={} rendering_reused={} unheld={} foreign_shader={} store_miss={}{store_lookups} host_constants={host_constants} copied_records={} draw_calls={} dropped={}",
             self.walks_seen,
             self.walks_owned,
             self.walks_returned,

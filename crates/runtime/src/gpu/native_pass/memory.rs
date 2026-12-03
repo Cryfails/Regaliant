@@ -40,6 +40,17 @@ pub(crate) fn private_bytes() -> usize {
     if ok == 0 { 0 } else { counters.PrivateUsage }
 }
 
+pub(crate) fn reserve(hooks: bool, allocate: impl FnOnce() -> usize) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let private_before = private_bytes();
+        let bytes = if hooks { allocate() } else { 0 };
+        let private_after = private_bytes();
+        let hooks = u8::from(hooks);
+        crate::info!("NPASS RESERVE hooks={hooks} bytes={bytes} private_before={private_before} private_after={private_after}");
+    });
+}
+
 struct Snapshot {
     structures: [Usage; 8],
     private_bytes: usize,

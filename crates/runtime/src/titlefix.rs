@@ -1011,6 +1011,66 @@ mod observe_tests {
 
 
     #[test]
+    fn native_pass_measures_the_title_arena_without_running_the_image() {
+        let Some(path) = std::env::var_os("NPASS_ARENA_EBOOT") else { return; };
+        const CHILD: &str = "NPASS_ARENA_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let (_, test) = concat!(module_path!(), "::native_pass_measures_the_title_arena_without_running_the_image")
+                .split_once("::").unwrap();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--nocapture"]).env(CHILD, "1")
+                .env("DS_NATIVE_PASS_HOOKS", "1").env("DS_NATIVE_PASS", "0")
+                .env("DS_NATIVE_OBSERVE", "0").output().unwrap();
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            for line in stderr.lines().filter(|line| line.contains("TITLEFIX expected=")
+                || line.contains("NPASS ARENA ") || line.contains("NPASS RESERVE ")
+                || line.contains("status=refused"))
+            {
+                println!("{line}");
+            }
+            assert!(result.status.success(), "{stderr}");
+            return;
+        }
+        let bytes = std::fs::read(path).unwrap();
+        let bytes = if dsconfig::self_file::is_self(&bytes) {
+            dsconfig::self_file::decrypted_elf(&bytes).unwrap()
+        } else { bytes };
+        let module = sce_elf::Module::parse(bytes).unwrap();
+        let image_size = module.image_span(crate::mem::PAGE);
+        let mut image = vec![0; image_size as usize];
+        let mut frame = None;
+        let mut code_end = 0;
+        for (i, ph) in module.phdrs.iter().enumerate() {
+            if matches!(ph.p_type, sce_elf::PT_LOAD | sce_elf::PT_SCE_RELRO) {
+                if let Some(data) = module.segment_data(i) {
+                    let at = ph.p_vaddr as usize;
+                    image[at..at + data.len()].copy_from_slice(data);
+                }
+                if ph.p_flags & sce_elf::PF_X != 0 { code_end = ph.p_vaddr + ph.p_memsz; }
+            } else if ph.p_type == sce_elf::PT_GNU_EH_FRAME {
+                frame = Some(ph.p_vaddr);
+            }
+        }
+        let base = crate::mem::MODULE_BASE;
+        let view = crate::ehframe::Image { base, bytes: &image };
+        let ranges = crate::ehframe::function_ranges(&view, frame.unwrap()).unwrap();
+        let mut trampoline = vec![0; 0x40000];
+        let mut p = crate::patch::Patcher {
+            image: &mut image, base, tls_slot_disp: crate::patch::teb_tls_slot_offset(0),
+            tramp_base: base + image_size, tramp: &mut trampoline,
+            tramp_used: 0, hook_allocator: None, native_arena: None,
+        };
+        let mut stats = crate::patch::PatchStats::default();
+        p.patch_functions(&ranges, &mut stats);
+        crate::cpucheck::sse4a_rewrite(&mut p, &ranges, "arena fixture");
+        p.patch_raw_fs_zero(code_end, &mut stats);
+        let plan = prepare_native_pass(p.image_view(), false).unwrap();
+        install_title_then_native(&mut p, |p| apply_title_fixes(p, &ranges, &FIXES, false, true, true),
+            Some(|p: &mut crate::patch::Patcher| install_native_pass(p, &ranges, plan, true)));
+        assert_ne!(p.arena_usage().1, 0);
+    }
+
+    #[test]
     fn native_pass_title_fix_failure_preserves_the_table_count() {
         const CHILD: &str = "NPASS_TITLE_FIX_TABLE_TEST";
         if std::env::var_os(CHILD).is_some() {
@@ -1175,7 +1235,9 @@ fn prepare_native_pass(image: &[u8], shared_cb_init: bool) -> Result<NativePassP
     })
 }
 
-fn install_native_pass(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)], plan: NativePassPlan) {
+fn install_native_pass(
+    p: &mut crate::patch::Patcher, ranges: &[(u64, u64)], plan: NativePassPlan, install_readers: bool,
+) {
     use crate::gpu::native_pass as np;
     use crate::patch::{GatedHandler, GatedHook};
 
@@ -1192,7 +1254,9 @@ fn install_native_pass(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)], pla
             } else {
                 Err((0xa84e1f, "instance input fingerprint mismatch".into()))
             };
-            np::readers::install_sites(p, ranges, plan.readers, plan.counters, instance);
+            if install_readers {
+                np::readers::install_sites(p, ranges, plan.readers, plan.counters, instance);
+            }
             if plan.attachments {
                 np::ATTACHMENT_TITLE_BASE.store(p.base, Ordering::Release);
             }
@@ -1336,6 +1400,7 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
         vis::set_title_image(p.base, p.image.len() as u64);
     }
     if std::env::var("DS_TITLEFIX").ok().as_deref() == Some("0") {
+        crate::gpu::native_pass::memory::reserve(false, || 0);
         if native_boot {
             title_fix_failure(stop_on_failure, format_args!(
                 "title fixes off (DS_TITLEFIX=0) reason=\"native pass requires title fixes\""
@@ -1363,9 +1428,10 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
     let native = native_boot.then(|| prepare_native_pass(p.image_view(), shared_cb_init));
     install_title_then_native(p, |p| apply_title_fixes(p, ranges, &FIXES, observe_boot, native_boot, stop_on_failure),
         native.map(|result| move |p: &mut crate::patch::Patcher| match result {
-            Ok(plan) => install_native_pass(p, ranges, plan),
+            Ok(plan) => install_native_pass(p, ranges, plan, stop_on_failure),
             Err((rva, reason)) => crate::gpu::native_pass::reject_site(rva, reason),
         }));
+    crate::gpu::native_pass::memory::reserve(false, || 0);
     crate::gpu::native_pass::finish_startup_handover();
     // The idle job workers' sleep needs all three of its hooks.
     if (1..=3).all(|i| APPLIED[i].load(Ordering::Relaxed)) {
@@ -1399,6 +1465,7 @@ fn log_titlefix(p: &crate::patch::Patcher, expected: usize, installed: usize) {
 fn title_fix_failure(stop_on_failure: bool, message: std::fmt::Arguments<'_>) {
     crate::error!("{message}");
     if stop_on_failure {
+        crate::gpu::native_pass::memory::reserve(false, || 0);
         // The error logger flushes this line. Exit here, before any native
         // site installs and before the loader can start the title.
         std::process::exit(crate::EXIT_START as i32);

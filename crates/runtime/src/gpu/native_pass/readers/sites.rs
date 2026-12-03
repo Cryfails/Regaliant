@@ -488,9 +488,8 @@ pub(crate) fn install_sites(
             registry.refused.push(failed);
         }
     }
-    super::state::install();
+    super::install_reservation();
     super::super::order::install();
-    super::projection::install();
     super::install_groups();
     super::super::witness::install_shader_origins();
     REGISTER_CUTS.get_or_init(|| std::array::from_fn(|_| MeasurementSlot::new()));

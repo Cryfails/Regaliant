@@ -3,6 +3,54 @@
 use std::cell::UnsafeCell;
 use std::mem::MaybeUninit;
 use std::ops::Deref;
+use std::ptr::NonNull;
+
+use windows_sys::Win32::System::Memory::{
+    MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+};
+
+// Windows supplies demand-zero committed pages. Payload memory enters the
+// working set only when a claim reads or writes a slot.
+pub(super) struct DemandZero<T> {
+    ptr: NonNull<T>,
+    len: usize,
+}
+
+unsafe impl<T: Send> Send for DemandZero<T> {}
+unsafe impl<T: Sync> Sync for DemandZero<T> {}
+
+impl<T> DemandZero<T> {
+    /// The caller guarantees that an all-zero bit pattern is a valid T.
+    pub(super) unsafe fn new(len: usize) -> Self {
+        let layout = std::alloc::Layout::array::<T>(len).expect("diagnostic slot size");
+        if layout.size() == 0 {
+            return Self { ptr: NonNull::dangling(), len };
+        }
+        assert!(layout.align() <= 4096);
+        let ptr = unsafe { VirtualAlloc(std::ptr::null(), layout.size(), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        let ptr = NonNull::new(ptr.cast()).unwrap_or_else(|| std::alloc::handle_alloc_error(layout));
+        Self { ptr, len }
+    }
+}
+
+impl<T> Deref for DemandZero<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    }
+}
+
+impl<T> Drop for DemandZero<T> {
+    fn drop(&mut self) {
+        unsafe {
+            std::ptr::drop_in_place(std::ptr::slice_from_raw_parts_mut(self.ptr.as_ptr(), self.len));
+            if self.len != 0 && size_of::<T>() != 0 {
+                VirtualFree(self.ptr.as_ptr().cast(), 0, MEM_RELEASE);
+            }
+        }
+    }
+}
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
 
 struct Slot<T> {
@@ -14,7 +62,7 @@ pub(super) struct Pool<T> {
     free: Box<[AtomicU64]>,
     available: Box<[AtomicU64]>,
     next_summary: AtomicUsize,
-    slots: Box<[Slot<T>]>,
+    slots: DemandZero<Slot<T>>,
     live: &'static AtomicUsize,
     high_water: &'static AtomicUsize,
 }
@@ -32,9 +80,8 @@ impl<T> Pool<T> {
             let words = (capacity - i * 4096).div_ceil(64).min(64);
             AtomicU64::new(u64::MAX >> (64 - words))
         }).collect();
-        let slots = (0..capacity).map(|_| Slot {
-            refs: AtomicUsize::new(0), data: UnsafeCell::new(MaybeUninit::uninit()),
-        }).collect();
+        // Zero references and uninitialized payload are a vacant slot.
+        let slots = unsafe { DemandZero::new(capacity) };
         Self { free, available, next_summary: AtomicUsize::new(0), slots, live, high_water }
     }
 

@@ -1,9 +1,11 @@
+use std::cell::UnsafeCell;
+use std::mem::MaybeUninit;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::*};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::*};
 
 use super::super::game::TraceId;
 use super::super::span::{self, Mailbox};
-use super::{GroupStates, pool::{Handle, Pool}, sites};
+use super::{GroupStates, pool::{DemandZero, Handle, Pool}, sites};
 use crate::mem::{MAP_GEN, copy_checked_walk};
 
 // Round 9 did not record concurrent generations. Keep the existing hash
@@ -271,9 +273,43 @@ impl Census {
     }
 }
 
+struct Bucket<T> {
+    claim: AtomicU8,
+    ways: UnsafeCell<MaybeUninit<[Option<Encoder<T>>; WAYS]>>,
+}
+
+unsafe impl<T: Send> Sync for Bucket<T> {}
+
+impl<T> Bucket<T> {
+    fn try_update<R>(&self, run: impl FnOnce(&mut [Option<Encoder<T>>; WAYS]) -> R) -> Option<R> {
+        let prior = self.claim.load(Relaxed);
+        if prior == 1 || self.claim.compare_exchange(prior, 1, Acquire, Relaxed).is_err() {
+            return None;
+        }
+        // Zero tag denotes untouched storage. Initialize only this bucket.
+        let ways = unsafe {
+            let slot = &mut *self.ways.get();
+            if prior == 0 { slot.write(std::array::from_fn(|_| None)); }
+            slot.assume_init_mut()
+        };
+        let result = run(ways);
+        self.claim.store(2, Release);
+        Some(result)
+    }
+}
+
+impl<T> Drop for Bucket<T> {
+    fn drop(&mut self) {
+        if *self.claim.get_mut() == 2 {
+            unsafe { self.ways.get_mut().assume_init_drop() };
+        }
+    }
+}
+
 struct Book<T> {
-    slots: Box<[Mailbox<[Option<Encoder<T>>; WAYS]>]>,
-    marks: Box<[LossMark]>,
+    slots: DemandZero<Bucket<T>>,
+    marks: DemandZero<LossMark>,
+    used_marks: [AtomicU64; LOSS_MARKS / 64],
     sequence: AtomicU64,
     loss: AtomicU64,
     census: Census,
@@ -287,8 +323,11 @@ fn hash(encoder: u64) -> u64 {
 impl<T: Clone + Default> Book<T> {
     fn new() -> Self {
         Self {
-            slots: (0..ENCODER_BUCKETS).map(|_| occupied_slot(std::array::from_fn(|_| None))).collect(),
-            marks: (0..LOSS_MARKS).map(|_| LossMark::default()).collect(),
+            // A zero tag and uninitialized bucket payload are valid. Each
+            // LossMark field is a zero-valued integer atomic.
+            slots: unsafe { DemandZero::new(ENCODER_BUCKETS) },
+            marks: unsafe { DemandZero::new(LOSS_MARKS) },
+            used_marks: [const { AtomicU64::new(0) }; LOSS_MARKS / 64],
             sequence: AtomicU64::new(1),
             loss: AtomicU64::new(0),
             census: Census::default(),
@@ -299,8 +338,13 @@ impl<T: Clone + Default> Book<T> {
     fn prepare(&self, epoch: u64) {
         // The capture gate is closed while arming. Reclaim the keys, keeping
         // the full epoch in the stamps so a late old write is harmless.
-        for mark in &self.marks {
-            mark.encoder.store(0, Relaxed);
+        for (word, used) in self.used_marks.iter().enumerate() {
+            let mut used = used.swap(0, Relaxed);
+            while used != 0 {
+                let index = word * 64 + used.trailing_zeros() as usize;
+                self.marks[index].encoder.store(0, Relaxed);
+                used &= used - 1;
+            }
         }
         self.loss.store(epoch << 32, Release);
         self.census.prepare(epoch);
@@ -319,7 +363,10 @@ impl<T: Clone + Default> Book<T> {
                 Some(index)
             } else if key == 0 {
                 match cell.compare_exchange(0, encoder, Relaxed, Relaxed) {
-                    Ok(_) => Some(index),
+                    Ok(_) => {
+                        self.used_marks[index / 64].fetch_or(1 << (index % 64), Relaxed);
+                        Some(index)
+                    }
                     Err(winner) if winner == encoder => Some(index),
                     _ => None,
                 }
@@ -551,7 +598,7 @@ pub(in crate::gpu::native_pass) fn memory_usage() -> (super::super::memory::Usag
 
 pub(in crate::gpu::native_pass) fn reservation_bytes() -> (usize, usize) {
     let book = BOOK.get().map_or(0, |book| {
-        std::mem::size_of_val(&*book.slots) + std::mem::size_of_val(&*book.marks)
+        size_of_val(&*book.slots) + size_of_val(&*book.marks) + size_of_val(&book.used_marks)
     });
     (book, FIELD_BYTES.get().copied().unwrap_or(0))
 }

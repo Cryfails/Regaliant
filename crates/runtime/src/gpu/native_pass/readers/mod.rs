@@ -8,6 +8,15 @@ mod sites;
 pub(super) use projection::memory_usage as projection_memory;
 pub(super) use state::memory_usage as state_memory;
 
+fn install_reservation() {
+    super::memory::reserve(true, || {
+        state::install();
+        projection::install();
+        let (book, versions) = state::reservation_bytes();
+        book + versions + projection::reservation_bytes()
+    });
+}
+
 pub(super) fn receipt_memory() -> (super::memory::Usage, super::memory::Usage, super::memory::Usage, super::memory::Usage) {
     let shader = shader::memory_usage();
     let blend = blend::memory_usage();

@@ -265,6 +265,9 @@ pub(crate) fn arm<'a>(
     arm_window(label, intervals, words, || [
         tune::native_pass(), tune::core2_rcs(), tune::core2(), tune::native_pass_sample(),
     ], |options| {
+        if (label == "L" || options.reader_proof) && readers::registry().is_none() {
+            return Err("reader capture requires DS_NATIVE_PASS_HOOKS=1 at startup");
+        }
         if options.draw_sites { draw_sites::require_hooks()?; }
         if options.fam2_rows && !super::span::fam2::rows::ready() {
             return Err("npass arm fam2_rows needs a level 1 label and the row marker hooks");

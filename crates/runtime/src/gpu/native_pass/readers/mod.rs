@@ -1,7 +1,7 @@
 mod order_sites;
 pub(crate) use order_sites::finish_acb_signal;
 pub(in crate::gpu::native_pass) mod proof;
-mod pool;
+pub(super) mod pool;
 mod projection;
 pub(super) use projection::{Projection, projection_counts, prepare as prepare_projection};
 pub(super) mod cull;
@@ -14,7 +14,7 @@ fn install_reservation() {
         state::install();
         projection::install();
         let (book, versions) = state::reservation_bytes();
-        book + versions + projection::reservation_bytes()
+        book + versions + projection::reservation_bytes() + super::packet::install()
     });
 }
 

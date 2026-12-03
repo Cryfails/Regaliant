@@ -11,7 +11,7 @@ use windows_sys::Win32::System::Memory::{
 
 // Windows supplies demand-zero committed pages. Payload memory enters the
 // working set only when a claim reads or writes a slot.
-pub(super) struct DemandZero<T> {
+pub(in crate::gpu::native_pass) struct DemandZero<T> {
     ptr: NonNull<T>,
     len: usize,
 }
@@ -21,7 +21,7 @@ unsafe impl<T: Sync> Sync for DemandZero<T> {}
 
 impl<T> DemandZero<T> {
     /// The caller guarantees that an all-zero bit pattern is a valid T.
-    pub(super) unsafe fn new(len: usize) -> Self {
+    pub(in crate::gpu::native_pass) unsafe fn new(len: usize) -> Self {
         let layout = std::alloc::Layout::array::<T>(len).expect("diagnostic slot size");
         if layout.size() == 0 {
             return Self { ptr: NonNull::dangling(), len };

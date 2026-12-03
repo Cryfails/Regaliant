@@ -4665,7 +4665,7 @@ impl Exec {
                     }
                     Some((addr, size)) => {
                         let bytes = a.count as u64 * size as u64;
-                        let Some((buffer, start, _)) = super::span(addr, bytes) else {
+                        let Some((buffer, start, _)) = w2_route::attempt(INDEX, Route::Mapped, super::span(addr, bytes)) else {
                             return Err(format!("index buffer {addr:#x}+{bytes:#x} is not mapped GPU memory (draw skipped)"));
                         };
                         if let Some(s) = super::CP_WRITES.latest(&[(addr, bytes)]) {
@@ -4711,7 +4711,6 @@ impl Exec {
                     let bytes = a.count as u64 * size as u64;
                     let span = w2_route::attempt(INDEX, Route::Mapped, super::span(addr, bytes));
                     let Some((buffer, start, _)) = span else {
-                        w2_route::selected(INDEX, Route::Unmapped);
                         return Err(format!("index buffer {addr:#x}+{bytes:#x} is not mapped GPU memory (draw skipped)"));
                     };
                     let ty = if size == 4 { vk::IndexType::UINT32 } else { vk::IndexType::UINT16 };

@@ -30019,6 +30019,7 @@ impl Exec {
                                 crate::info!("gpu[{}]: immediate-mode program {:#018x}: {base:#x}+{size:#x} {}", self.name, p.code_hash, if tiny.is_some() { "bound from a snapshot" } else if imm.is_none() { "not a draw's vertex buffer it can size (the mirror)" } else { "not snapshotted (pending writes, a held batch or no space)" });
                             }
                         }
+                        let mut placed_route = Route::Unknown;
                         let from_mirror = if tiny.is_some() {
                             None
                         } else if super::resident::mirror_mode() {
@@ -30037,7 +30038,8 @@ impl Exec {
                                     crate::info!("gpu[{}]: mirror mode: {:?} shader {:#x} writes {base:#x}+{size:#x}: {what}; atomic {}", self.name, p.stage, p.addr, found.tr.plan.resources[i].atomic);
                                 }
                             }
-                            self.mirror_place(base, size, found.tr.plan.resources[i].written)
+                            placed_route = Route::Mirror;
+                            w2_route::attempt(VERTEX, placed_route, self.mirror_place(base, size, found.tr.plan.resources[i].written))
                         } else if super::fe2::on() && super::fe2::in_span(base, size) {
                             // Diagnostics: large written bindings, the first of each shader
                             // (the global lock once per shader and thread, until 40 are
@@ -30084,7 +30086,8 @@ impl Exec {
                             self.fe2_unsized = false;
                             r
                         } else if read_only && super::resident::enabled() {
-                            self.resident_bind(base, size)
+                            placed_route = Route::ResidentBind;
+                            w2_route::attempt(VERTEX, placed_route, self.resident_bind(base, size))
                         } else {
                             None
                         };
@@ -30423,8 +30426,7 @@ impl Exec {
                                 Placement::None if info.buffer == vk::Buffer::null() => Route::Null,
                                 Placement::None => Route::Dummy,
                                 Placement::Home => Route::Home,
-                                Placement::Mirrored if super::resident::mirror_mode() => Route::Mirror,
-                                Placement::Mirrored => Route::Unknown,
+                                Placement::Mirrored => placed_route,
                                 Placement::Resident | Placement::Shadow | Placement::ShadowReused => Route::ResidentShadow,
                                 Placement::Host if how == "mapping_end_clipped" => Route::Clipped,
                                 Placement::Host => Route::Mapped,

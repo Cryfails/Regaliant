@@ -250,12 +250,13 @@ def run_checks(out, outp, log, logp, man, manp, tool, toolp, famtxt, misses=None
             j, guard = guards[0]
             fields, guard_fields = kv(line), kv(guard)
             try:
-                programs, formed, unformed_kill, equal, different = (int(fields[name]) for name in (
-                    "programs", "formed", "unformed_kill", "equal", "different"))
+                programs, formed, unformed_kill, equal, different, failed = (int(fields[name]) for name in (
+                    "programs", "formed", "unformed_kill", "equal", "different", "failed"))
                 ok = (fields.get("label") == "early_ok,class_a_plus_field7_check"
+                      and fields.get("flags") == "old_core"
                       and guard_fields.get("label") == "header field 7, KILL_ENABLE, awaiting his word"
-                      and min(programs, formed, unformed_kill, equal) >= 0 and different == 0
-                      and programs == formed + unformed_kill and formed == equal + different
+                      and formed > 0 and unformed_kill >= 0 and different == failed == 0
+                      and programs == formed + unformed_kill + failed and formed == equal + different
                       and int(guard_fields["early_ok_kill_awaiting_word"]) == unformed_kill
                       and int(guard_fields["shader_control_witness_differs"]) == 0)
             except (ValueError, KeyError):
@@ -322,9 +323,11 @@ def fx(**f):
                 f" resources={checked} checked={checked} equal={checked - different} different={different} absent=0\n")
     formed = unformed_kill = int(not f.get("zero_early_ok"))
     different = int(bool(f.get("different_early_ok")))
+    failed = int(bool(f.get("failed_early_ok")))
+    flags = "native" if f.get("wrong_early_ok_flags") else "old_core"
     if not f.get("no_early_ok"):
-        log += (f"A7 EARLY_OK label=early_ok,class_a_plus_field7_check programs={formed + unformed_kill}"
-                f" formed={formed} unformed_kill={unformed_kill} equal={formed - different} different={different}\n")
+        log += (f"A7 EARLY_OK label=early_ok,class_a_plus_field7_check flags={flags} programs={formed + unformed_kill + failed}"
+                f" formed={formed} unformed_kill={unformed_kill} equal={formed - different} different={different} failed={failed}\n")
     log += ('A7 EARLY_OK_CHECK label="header field 7, KILL_ENABLE, awaiting his word"'
             f" early_ok_kill_awaiting_word={unformed_kill} shader_control_witness_differs={int(bool(f.get('shader_control_differs')))}\n")
     if f.get("wrongfamily"):
@@ -368,11 +371,11 @@ def self_test():
                     "zerosame": "tool SPIRV", "shortreload": "tool RELOAD",
                     "zero_resource_bits": "capture resource write bits", "different_resource_bits": "capture resource write bits",
                     "no_resource_bits": "capture resource write bits", "different_early_ok": "capture early_ok",
-                    "no_early_ok": "capture early_ok", "shader_control_differs": "capture early_ok"}.items():
+                    "no_early_ok": "capture early_ok", "shader_control_differs": "capture early_ok",
+                    "zero_early_ok": "capture early_ok", "failed_early_ok": "capture early_ok",
+                    "wrong_early_ok_flags": "capture early_ok"}.items():
         res, _ = run(**{k: True})
         expect(f"{k} -> FAIL {name}", res.get(name) == "FAIL")
-    res, _ = run(zero_early_ok=True)
-    expect("zero_early_ok -> PASS capture early_ok", res.get("capture early_ok") == "PASS")
     res, missing = run(noman=True, notool=True)
     expect("missing manifest and tool -> NOT RUN, no crash", res.get("capture counts") == "NOT RUN" and res.get("tool RESULT") == "NOT RUN")
     from contextlib import redirect_stdout

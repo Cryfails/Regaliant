@@ -1214,18 +1214,23 @@ struct EarlyOkCheck {
     programs: usize,
     formed: usize,
     unformed_kill: usize,
+    failed: usize,
     equal: usize,
     different: usize,
     shader_control_witness_differs: usize,
 }
 
 impl EarlyOkCheck {
-    fn observe(&mut self, program: &Program, sample: &Sample) -> Result<(), String> {
-        let Some((saved, shader)) = program.ps.as_ref().zip(sample.pair.0.ps.as_ref()) else { return Ok(()) };
+    fn observe(&mut self, program: &Program, sample: &Sample) {
+        let Some((saved, shader)) = program.ps.as_ref().zip(sample.pair.0.ps.as_ref()) else { return };
         let observations = &sample.early_ok;
-        let Some(old_control) = observations.first_control else { return Ok(()) };
-        let dsc = recorded_shader_control(&saved.header).ok_or("captured pixel stage has no unique 0x203 pair")?;
-        let a2m = alpha_to_mask_reset().map_err(|_| "early_ok alpha-to-coverage reset unavailable")?;
+        let Some(old_control) = observations.first_control else { return };
+        let observed = observations.states.count_ones() as usize;
+        self.programs += observed;
+        let (Some(dsc), Ok(a2m)) = (recorded_shader_control(&saved.header), alpha_to_mask_reset()) else {
+            self.failed += observed;
+            return;
+        };
         if observations.control_changed || old_control != dsc {
             self.shader_control_witness_differs += 1;
         }
@@ -1235,7 +1240,6 @@ impl EarlyOkCheck {
             if observations.states & (1 << bits) == 0 {
                 continue;
             }
-            self.programs += 1;
             match native_early_ok(dsc, a2m, bits & 1 != 0, bits & 2 != 0, bits & 4 != 0) {
                 Ok(value) => {
                     self.formed += 1;
@@ -1246,13 +1250,12 @@ impl EarlyOkCheck {
                 Err(_) => self.unformed_kill += 1,
             }
         }
-        Ok(())
     }
 
     fn log(&self) {
         crate::info!(
-            "A7 EARLY_OK label=early_ok,class_a_plus_field7_check programs={} formed={} unformed_kill={} equal={} different={}",
-            self.programs, self.formed, self.unformed_kill, self.equal, self.different,
+            "A7 EARLY_OK label=early_ok,class_a_plus_field7_check flags=old_core programs={} formed={} unformed_kill={} equal={} different={} failed={}",
+            self.programs, self.formed, self.unformed_kill, self.equal, self.different, self.failed,
         );
         crate::info!(
             r#"A7 EARLY_OK_CHECK label="header field 7, KILL_ENABLE, awaiting his word" early_ok_kill_awaiting_word={} shader_control_witness_differs={}"#,
@@ -1308,7 +1311,7 @@ fn drain(state: &Capture) -> Result<(), String> {
                     continue;
                 }
             };
-            early_ok_check.observe(&program, sample)?;
+            early_ok_check.observe(&program, sample);
             match output.entry((key.family, program.id())) {
                 std::collections::btree_map::Entry::Vacant(entry) => {
                     entry.insert((program, sample.draws, sample.pair));
@@ -1665,6 +1668,33 @@ mod tests {
     }
 
     #[test]
+    fn decode_crossing_a_paused_registration_cannot_bind_the_old_stamp() {
+        let temp = super::super::store::tests::Temp::new();
+        let memory = std::rc::Rc::new(GuestShaders::new());
+        let state = test_state(&temp.0, 64, PAIRS);
+        with_capture(state, || {
+            let addr = memory.code(0, &[0xbf810000]);
+            memory.register(addr, 1, 0);
+            let (original, stamp, _) = crate::hle::libs::agc::shader_registration_for_program(addr).unwrap();
+            let fixture = memory.clone();
+            let code = [0xbf800000, 0xbf810000];
+            crate::gpu::shaders::BEFORE_COLD_DECODE.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    TEST_CAPTURE_PAUSED.set(true);
+                    fixture.code(0, &code);
+                    fixture.register(addr, code.len(), 1);
+                    TEST_CAPTURE_PAUSED.set(false);
+                }));
+            });
+            let raced = prepare_registered(addr);
+            assert_eq!(raced.code_hash, hash_words(&code));
+            assert!(!stamp.unwrap().is_current(original));
+            assert_eq!(state.find_association(&raced), Err(DropReason::Missing));
+            assert_eq!(state.associations.used(), 0);
+        });
+    }
+
+    #[test]
     fn decode_cache_retries_busy_and_keeps_permanently_refused_decodes() {
         let temp = super::super::store::tests::Temp::new();
         let memory = GuestShaders::new();
@@ -2003,6 +2033,47 @@ mod tests {
         assert_eq!(shard.pairs.iter().flatten().count(), PROBE + 1);
         assert_eq!(state.retained.full(), 0);
         assert_eq!(shard.pairs_probe.full.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn bad_shader_control_observations_keep_the_capture_manifest() {
+        for copies in [0, 2] {
+            let temp = super::super::store::tests::Temp::new();
+            let (state, vs) = fixture(&temp.0);
+            let ps_addr = vs.addr + 0x100;
+            let insts = Arc::new(Local(vs.insts.0.clone()));
+            let insts = state.bind_decode(ps_addr, vs.code_hash, stamp(2), &insts).unwrap();
+            let code = code_words(&insts, vs.code_hash).unwrap();
+            let mut spec = vs.tr.spec.clone();
+            spec.stage = rdna::translate::Stage::Fragment;
+            let tr = crate::gpu::shaders::translate_code_unkept(&code, vs.code_hash, spec).unwrap();
+            let mut ps = prepared(ps_addr, vs.code_hash, insts, Arc::new(Local(Arc::new(tr))));
+            ps.stage = rdna::translate::Stage::Fragment;
+            let mut bytes = [0; MAX_HEADER_BYTES];
+            bytes[0x1b] = copies;
+            for pair in bytes[0x1e..0x1e + usize::from(copies) * 8].chunks_exact_mut(8) {
+                pair[..4].copy_from_slice(&0x203u32.to_le_bytes());
+            }
+            let len = 0x1e + usize::from(copies) * 8;
+            let header = Header { len, hash: checksum(&bytes[..len]), bytes, native: NativeWitness::new(Unformed::RegisteredBytes) };
+            assert!(state.insert_header((ps_addr, 2), || header).is_ok());
+            assert!(state.insert_association(((ps_addr, 2), ps.code_hash)).is_ok());
+            let witness = EarlyOkWitness { shader_control: 0, z_write: false, s_write: false, early_auto: true };
+            {
+                let _scope = CaptureScope::open(Capture::enter_state(state).unwrap(), 0, FAMILY, Some(0), Some(witness));
+                assert!(accepted_full(&vs, Some(&ps), false).is_some());
+            }
+            let shard = unsafe { &*state.shards[0].get() };
+            let (receipt, sample) = shard.pairs.iter().flatten().next().unwrap();
+            let mut check = EarlyOkCheck::default();
+            check.observe(&program(state, receipt, sample).unwrap(), sample);
+            assert_eq!((check.programs, check.formed, check.failed), (1, 0, 1));
+            drain(state).unwrap();
+            let manifest = Manifest::read(&temp.0).unwrap();
+            let rows = manifest.complete(FAMILY).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert!(rows[0].ps.is_some());
+        }
     }
 
     #[test]

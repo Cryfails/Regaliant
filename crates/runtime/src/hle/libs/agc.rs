@@ -181,6 +181,7 @@ pub(crate) struct CaptureStamp {
 }
 
 impl CaptureStamp {
+    /// The registration replaces this number even if capture is paused.
     pub(crate) fn is_current(&self, number: u64) -> bool {
         self.number.load(std::sync::atomic::Ordering::Acquire) == number
     }
@@ -622,6 +623,11 @@ sysv! {
                     let previous = shaders.programs.insert(addr, ShaderRegistration {
                         size: size as usize, instance_slot: instance_offset_slot_of(h, stage), capture_stamp: a7.is_some(), number: r,
                     });
+                    if !capture && previous.as_ref().is_some_and(|entry| entry.capture_stamp) {
+                        if let Some(stamp) = shaders.stamps.remove(&addr) {
+                            stamp.number.store(r, std::sync::atomic::Ordering::Release);
+                        }
+                    }
                     let commit = observe.then(|| {
                         let order = OBS_SHADER_INSERT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                         (order, previous.map_or(0, |entry| entry.number))

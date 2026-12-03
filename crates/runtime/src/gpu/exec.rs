@@ -20111,6 +20111,7 @@ impl Exec {
             unsafe { ctx().device.cmd_write_timestamp(self.cmd(), vk::PipelineStageFlags::BOTTOM_OF_PIPE, bq, BQ_BATCH) };
         }
         self.recording = true;
+        super::native_pass::rres_w2::batch_open(self.batch_count);
         if !self.late.is_empty() {
             // (Cannot happen: a batch's close places or drops what it left.)
             late_add(self.c2_kind(), L_LEAK, 1);
@@ -20324,6 +20325,7 @@ impl Exec {
             self.discard();
             return;
         }
+        super::native_pass::rres_w2::batch_close(self.batch_count, if why == "full" { "reserve" } else { "submit_for" }, why);
         let t_submit = profiling().then(std::time::Instant::now);
         // (Chunk batches of parallel workers close here without a submission.)
         let mut st = StepTimer(t_submit.filter(|_| !self.deferred), why == "parallel run");
@@ -20810,6 +20812,7 @@ impl Exec {
     /// Drops the recorded batch (process shutdown: label waits were released,
     /// so the work may lack its inputs). The slot stays free.
     fn discard(&mut self) {
+        if self.recording { super::native_pass::rres_w2::batch_close(self.batch_count, "discard", "discard"); }
         drop(self.native_batch.take());
         obs::execution::BatchEvidence::note(self.observe_batch.take(), obs::U, obs::code::disposition::DISCARDED, obs::U);
         self.late_clear();

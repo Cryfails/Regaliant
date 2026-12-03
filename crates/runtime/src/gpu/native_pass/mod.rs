@@ -18,6 +18,7 @@ mod members;
 pub(crate) mod packet;
 pub(in crate::gpu) mod oldcore;
 pub(in crate::gpu) mod rres_w;
+pub(in crate::gpu) mod rres_w2;
 pub(crate) mod memory;
 pub(crate) mod order;
 pub(super) mod witness;

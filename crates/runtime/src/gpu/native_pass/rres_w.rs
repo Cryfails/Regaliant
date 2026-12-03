@@ -287,14 +287,14 @@ thread_local! {
     }) };
 }
 
-pub(in crate::gpu) struct Chunk { previous: (u64, u64) }
+pub(in crate::gpu) struct Chunk { previous: (u64, u64), _w2: Option<super::rres_w2::Chunk> }
 pub(in crate::gpu) fn chunk(epoch: u64, end: u64) -> Option<Chunk> {
     (epoch != 0).then(|| LOCAL.with_borrow_mut(|local| {
         local.flush();
         let previous = (local.epoch, local.end);
         local.epoch = epoch;
         local.end = end;
-        Chunk { previous }
+        Chunk { previous, _w2: super::rres_w2::chunk(epoch) }
     }))
 }
 impl Chunk {

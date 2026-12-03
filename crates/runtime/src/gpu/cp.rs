@@ -8909,6 +8909,7 @@ impl Cp {
             let census = super::exec::prog_census().then(|| (super::exec::pass_key(self), Instant::now()));
             if let Some(e) = self.exec.as_mut() {
                 if e.draw_repeat_cpu(index, w[0], w[1], w[3] as i32, w[4]) {
+                    super::native_pass::rres_w2::repeat_draw();
                     super::native_pass::oldcore::repeat_path();
                     if let Some(((depth, key), t)) = census {
                         super::exec::pass_note(e.prog_class(), depth, key, 3, t.elapsed().as_nanos() as u64);
@@ -10175,6 +10176,7 @@ impl Cp {
 
     #[inline]
     fn oldcore_packet_body(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32) -> Flow {
+        let _w2_packet = super::native_pass::rres_w2::packet(at, opcode);
         super::native_pass::oldcore::packet(opcode, n, at, self.main_gfx, || self.packet_body(opcode, h, at, n, p))
     }
 
@@ -13196,6 +13198,7 @@ impl Cp {
                     let (card, index) = (args.card, args.index);
                     if let (Some(c), Some(e)) = (card, self.exec.as_mut()) {
                         if e.draw_repeat_card(&c, index) {
+                            super::native_pass::rres_w2::repeat_draw();
                             let _ = self.take_ahead();
                             self.repeat_ok = true;
                             self.split_if_due();

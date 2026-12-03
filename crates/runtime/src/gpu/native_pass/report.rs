@@ -128,6 +128,7 @@ static CUTS: OnceLock<Box<[flightrec::MeasurementSlot<CUT_FIELDS>]>> = OnceLock:
 
 struct Window {
     oldcore: Option<std::sync::Arc<oldcore::Counters>>,
+    w2: Option<std::sync::Arc<super::rres_w2::Score>>,
     meter_edges: bool,
     label: &'static str,
     epoch: u64,
@@ -178,6 +179,7 @@ pub(crate) fn reset() -> Result<(), &'static str> {
     super::setters::stop();
     reader_cost::stop();
     super::packet::stop();
+    super::rres_w2::stop();
     super::witness::lower_draw::arm(0);
     EPOCH.store(0, Ordering::Release);
     WALK_ORDER.store(0, Ordering::Relaxed);
@@ -199,6 +201,7 @@ fn arm_settings(label: &str) -> Option<(&'static str, u64, u64, u64, bool, &'sta
         "K2" => ("K2", 1, 0, 1, false, readers::DEFAULT_OFF),
         "W" => ("W", 1, 0, 1, false, readers::DEFAULT_OFF),
         "W0" => ("W0", 1, 0, 1, false, readers::DEFAULT_OFF),
+        "W2" => ("W2", 1, 0, 1, false, readers::DEFAULT_OFF),
         "TM" => ("TM", 1, 0, 1, false, readers::DEFAULT_OFF),
         "T" => ("T", 1, 0, 1, false, readers::DEFAULT_OFF),
         "L" => ("L", 1, 0, 8, true, readers::DEFAULT_OFF),
@@ -214,7 +217,7 @@ fn arm_settings(label: &str) -> Option<(&'static str, u64, u64, u64, bool, &'sta
 
 fn rres_label(label: &str) -> bool { matches!(label, "W" | "W0") }
 
-fn packet_only_label(label: &str) -> bool { matches!(label, "K" | "K2") || rres_label(label) }
+fn packet_only_label(label: &str) -> bool { matches!(label, "K" | "K2" | "W2") || rres_label(label) }
 
 fn packet_label(label: &str) -> bool { packet_only_label(label) || label == "L" }
 
@@ -272,7 +275,7 @@ impl ArmOptions {
 
     fn packet_options(mut self, label: &str) -> Result<Self, &'static str> {
         if (self.preset_hook || self.armed_ro_reads) && !packet_label(label) { return Err(USAGE); }
-        self.armed_ro_reads |= label == "K2" || rres_label(label);
+        self.armed_ro_reads |= matches!(label, "K2" | "W2") || rres_label(label);
         let expected_mode = match label {
             "TM" => oldcore::Mode::Match, "T" => oldcore::Mode::Timed, _ => oldcore::Mode::Off,
         };
@@ -386,6 +389,7 @@ fn arm_window<'a>(
         return Err("npass arm requires the previous window to be reported or reset");
     }
     require_hooks(options)?;
+    if label == "W2" && tune::draw_repeat() { return Err("npass arm W2 requires draw_repeat=0"); }
     let oldcore_only = options.oldcore_time != oldcore::Mode::Off;
     if oldcore_only && (!tune::draw_repeat() || intervals != LONG_INTERVALS
         || options.lower_draw || options.reader_proof || options.draw_sites || options.setters
@@ -421,10 +425,11 @@ fn arm_window<'a>(
     } else {
         0.0
     };
-    let meter_edges = oldcore_only || boot_requests_oldcore();
+    let meter_edges = oldcore_only || label == "W2" || boot_requests_oldcore();
     let counters = oldcore_only.then(Default::default);
     control.active = Some(Window {
         oldcore: counters.clone(),
+        w2: (label == "W2").then(|| super::rres_w2::arm(epoch, super::packet::SLOT_COUNT)),
         meter_edges,
         label,
         epoch,
@@ -476,12 +481,12 @@ fn arm_window<'a>(
     readers::cull::arm(epoch, cull_join);
     if packet {
         let rres_w = rres_label(label);
-        if rres_w {
+        if rres_w || label == "W2" {
             let config = crate::gpu::exec::rres::PlaceConfig::read();
             let (fe2, r2_check, late_place, img_once) = (config.fe2 as u8, config.r2_check as u8, config.late_place, config.img_once);
             crate::info!("NPASS RRES_HEADER label={label} fe2={fe2} r2_check={r2_check} late_place={late_place} img_once={img_once}");
         }
-        super::packet::arm(epoch, packet_only, options.preset_hook, options.armed_ro_reads, rres_w);
+        super::packet::arm(epoch, packet_only, options.preset_hook, options.armed_ro_reads, rres_w, label == "W2");
     }
     readers::arm(epoch, reader_capture && level == 1, level == 1 && !packet_only && !oldcore_only, reader_disables);
     if draw_sites {
@@ -527,7 +532,7 @@ pub(super) fn readers_off(finish: impl FnOnce()) {
 }
 
 pub(crate) const USAGE: &str =
-    "usage: npass reset | npass arm <X|A|H|E1|A2|K|K2|TM|T|W|W0|L|A3|P|A4|O1|O2|O3|S> <8|128> [seal_order=<0|1>] [cull_join=<0|1>] [lower_draw] [fam2_rows] [draw_sites=<0|1>] [reader_proof=<0|1>] [setters] [preset_hook] [armed_ro_reads] [oldcore_time=<match|timed>] [view=<n>] | npass report | npass switch stream_receipts <0|1> | npass fault_shadow <0|1>";
+    "usage: npass reset | npass arm <X|A|H|E1|A2|K|K2|TM|T|W|W0|W2|L|A3|P|A4|O1|O2|O3|S> <8|128> [seal_order=<0|1>] [cull_join=<0|1>] [lower_draw] [fam2_rows] [draw_sites=<0|1>] [reader_proof=<0|1>] [setters] [preset_hook] [armed_ro_reads] [oldcore_time=<match|timed>] [view=<n>] | npass report | npass switch stream_receipts <0|1> | npass fault_shadow <0|1>";
 
 fn require_measurement() -> Result<(), &'static str> {
     if flightrec::measurement_owned_by(flightrec::MeasurementOwner::NativePass) {
@@ -779,7 +784,9 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
         crate::hle::libs::fiber::report_reinit_address();
         let mem = super::memory::report(window.label, window.epoch);
         super::packet::stop();
+        super::rres_w2::stop();
         let mut result = window.render(eligible, entered, closed);
+        if let Some(score) = &window.w2 { super::rres_w2::render(&mut result, window.options.view, score); }
         let scored = (LAST.load(Ordering::Relaxed) != 0 && flightrec::accepted_sequence() >= LAST.load(Ordering::Relaxed))
             .then_some(window.intervals).unwrap_or(0);
         if window.meter_edges && window.label == "A" { control.oldcore_price.base = oldcore::cpu_per_flip(scored); }

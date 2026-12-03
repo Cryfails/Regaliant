@@ -11,6 +11,7 @@ use super::cost::reader::{self, PacketTimer, Phase};
 
 // NP10-REPORT.md:10749: peak 200 members, 512 slots (2.56x).
 pub(super) const MEMBERS: usize = 512;
+pub(super) const SLOT_COUNT: usize = PRODUCERS * PENDING;
 // NP10-REPORT.md:10749: peak 200 member draws in a walk. Count at most
 // 512 span draws per walk (2.56x) and retain the uncapped high water.
 const SPAN_DRAWS: usize = MEMBERS;
@@ -331,7 +332,8 @@ const PRESET_SWITCH: u64 = 1 << 63;
 const PACKET_ONLY: u64 = 1 << 62;
 const ARMED_RO_READS: u64 = 1 << 61;
 const RRES_W: u64 = 1 << 60;
-const WINDOW_BITS: u64 = !(PRESET_SWITCH | PACKET_ONLY | ARMED_RO_READS | RRES_W);
+const RRES_W2: u64 = 1 << 59;
+const WINDOW_BITS: u64 = !(PRESET_SWITCH | PACKET_ONLY | ARMED_RO_READS | RRES_W | RRES_W2);
 
 fn armed_ro_reads(settings: u64, epoch: u64) -> bool {
     settings & WINDOW_BITS == epoch && settings & ARMED_RO_READS != 0
@@ -340,7 +342,7 @@ fn armed_ro_reads(settings: u64, epoch: u64) -> bool {
 pub(super) fn only() -> bool { ACTIVE.load(Relaxed) & PACKET_ONLY != 0 }
 pub(super) fn available() -> bool { POOL.get().is_some() }
 
-pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, rres_w: bool) {
+pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, rres_w: bool, rres_w2: bool) {
     let Some(pool) = POOL.get() else { return; };
     for cap in [&pool.producer_cap, &pool.pending_cap, &pool.member_cap, &pool.submission_cap, &pool.caller_cap, &pool.span_draw_cap, &pool.example_cap, &pool.read_failure_cap, &pool.read_sample_cap, &pool.faulted_pages_cap] {
         cap.reset();
@@ -385,7 +387,8 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, rr
         | if only { PACKET_ONLY } else { 0 }
         | if preset { PRESET_SWITCH } else { 0 }
         | if armed_ro_reads { ARMED_RO_READS } else { 0 }
-        | if rres_w { RRES_W } else { 0 }, Release);
+        | if rres_w { RRES_W } else { 0 }
+        | if rres_w2 { RRES_W2 } else { 0 }, Release);
     super::span::GATE.fetch_or(super::span::PACKET_WALKS, Release);
 }
 
@@ -1805,12 +1808,14 @@ struct BatchOwner {
     pool: Arc<Pool>,
     // A batch keeps its W counters valid across a window stop or re-arm.
     w_parts: Option<Arc<[AtomicU64]>>,
+    w2: Option<Arc<super::rres_w2::Score>>,
 }
 
 #[derive(Default)]
 struct PendingBatch {
     first: Option<std::num::NonZeroUsize>,
     w_parts: Option<Arc<[AtomicU64]>>,
+    w2: Option<Arc<super::rres_w2::Score>>,
 }
 
 fn link(id: usize) -> std::num::NonZeroUsize {
@@ -1842,6 +1847,9 @@ impl PendingBatch {
                 sealed.next = kept;
                 kept = Some(reference);
                 pool.totals.matched.fetch_add(1, Relaxed);
+                if let Some(w2) = &self.w2 {
+                    w2.admit(unsafe { (*slot.walk.get()).assume_init_ref() }.count);
+                }
                 if self.w_parts.is_some() {
                     let count = unsafe { (*slot.walk.get()).assume_init_ref() }.count;
                     pool.totals.rres_owner.matched_members.fetch_add(count as u64, Relaxed);
@@ -1856,6 +1864,7 @@ impl PendingBatch {
         let span = super::span::Sealed::from_packet(ordinal as u32, start..end,
             walk.bounds.cursor..walk.span_end, walk.epoch, walk.producer, walk.serial, walk.count);
         if let Some(parts) = &self.w_parts { parts[id].store(0, Relaxed); }
+        if let Some(w2) = &self.w2 { w2.reset_slot(id, walk.count); }
         unsafe { (*pool.slots[id].sealed.get()).write(SealedLink {
             span, overlap: false, execution_hash: AtomicU8::new(0),
             rres_first: self.w_parts.as_ref().map(|_| AtomicU8::new(0)), next: self.first,
@@ -1865,7 +1874,7 @@ impl PendingBatch {
 
     fn publish(self, pool: &Arc<Pool>) -> Batch {
         let Some(first) = self.first else { return Batch::default(); };
-        let owner = Arc::new(BatchOwner { first, pool: Arc::clone(pool), w_parts: self.w_parts });
+        let owner = Arc::new(BatchOwner { first, pool: Arc::clone(pool), w_parts: self.w_parts, w2: self.w2 });
         let live = pool.batches_live.fetch_add(1, AcqRel) + 1;
         pool.batches_live_high.fetch_max(live, Relaxed);
         Batch(Some(owner))
@@ -1982,6 +1991,10 @@ pub(in crate::gpu) fn prepare_submission(queue: u32, buffers: &[(u64, u32)]) -> 
     if settings & RRES_W != 0 {
         let Some(parts) = pool.w_parts(active) else { return Batch::default(); };
         batch.w_parts = Some(parts);
+    }
+    if settings & RRES_W2 != 0 {
+        let Some(score) = super::rres_w2::score(active) else { return Batch::default(); };
+        batch.w2 = Some(score);
     }
     let memory = Memory::current();
     pool.submission_cap.see(buffers.len());
@@ -2130,6 +2143,11 @@ fn find_draw<T>(
         if !verify_execution_hash(pool, sealed, walk, replay_claim, || hash_span(pool, walk, pages)) {
             return None;
         }
+        if let DrawLookup::Begin { worker } = lookup && let Some(score) = &origin.batch.w2 {
+            super::rres_w2::member(score, super::rres_w2::MemberId {
+                slot: id, producer: walk.producer, walk: walk.serial, ordinal: i,
+            }, at, worker);
+        }
         if let Some(reach) = reach {
             reach.hit.fetch_add(1, Relaxed);
             if i == 0 { reach.hit_index0.fetch_add(1, Relaxed); }
@@ -2261,7 +2279,7 @@ pub(in crate::gpu) fn begin_draw(at: u64, worker: bool) -> Option<DrawScope> {
 
 pub(in crate::gpu) fn w_epoch() -> u64 {
     let flags = ACTIVE.load(Relaxed);
-    if flags & RRES_W != 0 { flags & WINDOW_BITS } else { 0 }
+    if flags & (RRES_W | RRES_W2) != 0 { flags & WINDOW_BITS } else { 0 }
 }
 
 pub(in crate::gpu) fn begin_operands(at: u64, worker: bool, exec: Option<&mut crate::gpu::exec::Exec>) -> bool {

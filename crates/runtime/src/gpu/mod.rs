@@ -3457,6 +3457,9 @@ pub mod tune {
         }
         match ALL.iter().find(|t| t.name == name) {
             Some(t) => {
+                if name == "draw_repeat" && draw_repeat() != (v != 0) {
+                    super::native_pass::rres_w2::repeat_setting_changed();
+                }
                 t.value.store(v, Ordering::Relaxed);
                 GEN.fetch_add(1, Ordering::AcqRel);
                 true

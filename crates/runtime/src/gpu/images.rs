@@ -707,10 +707,7 @@ pub(super) fn view_try(t: &Tsharp, frame: u64, any_frame: bool) -> Result<Option
             shared.as_ref().and_then(|views| views.get(&key)).filter(|m| valid(m)).copied()
         }
     };
-    Ok(memo.map(|m| {
-        m.used.stamp(frame);
-        (m.view, m.image)
-    }))
+    Ok(memo.map(|m| (m.view, m.image)))
 }
 
 /// `Images::view` from this thread's memo (sampled views only), under the switch `tune img_once`
@@ -1076,12 +1073,10 @@ pub fn take_giveback() -> Option<&'static str> {
 /// Probe the old draw's attachment memo at its current generation.
 pub(super) fn target_try(s: &Surface) -> Option<Target> {
     let key = surface_key(s);
-    let target = tls_if_ready(|m| {
+    tls_if_ready(|m| {
         let generation = LOOKUP_GEN.load(std::sync::atomic::Ordering::Acquire);
         (m.lookup_gen == generation).then(|| m.targets.get(&key).copied()).flatten()
-    })?;
-    target.used.stamp(super::frame_now());
-    Some(target)
+    })
 }
 
 /// `Images::target`, from this thread's memo when it holds. A core2 recorder takes only a target

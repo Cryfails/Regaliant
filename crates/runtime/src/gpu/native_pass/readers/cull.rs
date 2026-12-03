@@ -15,7 +15,7 @@ use super::types::Capture;
 use super::Loss;
 use crate::gpu::desc::Vsharp;
 
-pub(super) const ROOTS: [u64; 2] = [0xada53d, 0xadaa01];
+pub(in crate::gpu::native_pass) const ROOTS: [u64; 2] = [0xada53d, 0xadaa01];
 pub(in crate::gpu::native_pass) const ARG_BYTES: u64 = 0x493e0;
 pub(in crate::gpu::native_pass) const INDEX_BYTES: u64 = 0x7000000;
 const RENDERER: u64 = 0x2f75da8;
@@ -41,8 +41,8 @@ pub(super) fn sites() -> Sites {
 
 pub(super) fn callers(rva: u64) -> &'static [Fingerprint] {
     match rva {
-        0xada53d => &[stamp(0xada53d, 56, 0x22df84382055d7bc)],
-        0xadaa01 => &[stamp(0xadaa01, 52, 0x0c781aee73fa32b8)],
+        0xada53d => const { &[stamp(0xada53d, 56, 0x22df84382055d7bc)] },
+        0xadaa01 => const { &[stamp(0xadaa01, 52, 0x0c781aee73fa32b8)] },
         _ => &[],
     }
 }
@@ -62,6 +62,7 @@ struct Pending {
     site: u64,
     producer: u64,
     frame: u64,
+    root: u64,
     destination: Destination,
 }
 
@@ -92,8 +93,14 @@ fn capture(args: &HookArgs<'_>) -> Result<(), Loss> {
         Some(Destination { args, indices, mapping: reader.mapping() })
     };
     let Some(destination) = read() else { return Err(Loss::Mapping); };
-    let Some(producer) = super::super::span::producer() else { return Err(Loss::MissedObservation); };
-    PENDING.set(Some(Pending { epoch, site: args.site, producer, frame: args.gpr(5), destination }));
+    let producer = super::super::span::producer().ok_or(Loss::MissedObservation)?;
+    let (base, index) = if args.site == ROOTS[0] {
+        (args.gpr(1), args.gpr(2))
+    } else {
+        (args.gpr(2), args.gpr(6))
+    };
+    let root = index.checked_mul(8).and_then(|offset| base.checked_add(offset)).ok_or(Loss::Mapping)?;
+    PENDING.set(Some(Pending { epoch, site: args.site, producer, frame: args.gpr(5), root, destination }));
     Ok(())
 }
 
@@ -103,10 +110,10 @@ fn describes(descriptor: Vsharp, base: u64, bytes: u64) -> bool {
 }
 
 /// Lane 1 consumes this once at the dispatch return, before recording its
-/// token. The caller must clear a pending stamp on a failed append.
+/// token. The root is the checked value from [RBP-0x38] at dispatch.
 #[allow(dead_code)] // Order is supplied by the integration branch.
 pub(in crate::gpu::native_pass) fn take_dispatch(
-    epoch: u64, site: u64, producer: u64, frame: u64,
+    epoch: u64, site: u64, producer: u64, frame: u64, dispatch_root: u64,
 ) -> Option<Destination> {
     let root = match site {
         0xada5fa => ROOTS[0],
@@ -115,7 +122,7 @@ pub(in crate::gpu::native_pass) fn take_dispatch(
     };
     let pending = PENDING.take()?;
     (pending.epoch == epoch && pending.site == root && pending.producer == producer
-        && pending.frame == frame).then_some(pending.destination)
+        && pending.frame == frame && pending.root == dispatch_root).then_some(pending.destination)
 }
 
 /// Lane 1 Key's accepted coordinates. A same-address replay or unbound
@@ -148,8 +155,8 @@ pub(in crate::gpu::native_pass) struct Backing {
 
 impl Backing {
     fn range(self) -> Option<Range<u64>> {
-        (self.generation != 0 && self.bytes != 0)
-            .then(|| Some(self.offset..self.offset.checked_add(self.bytes)?)).flatten()
+        let end = self.offset.checked_add(self.bytes)?;
+        (self.generation != 0 && self.offset < end).then_some(self.offset..end)
     }
 }
 
@@ -439,12 +446,12 @@ pub(in crate::gpu::native_pass) fn render(out: &mut String, label: &str, epoch: 
     let first = FIRST.get().and_then(|first| first.try_update(|example| {
         (example.epoch == epoch).then(|| example.clone())
     })).flatten().map(|example| {
-            let range = example.range.as_ref().unwrap();
-            let position = |p: Option<Position>| p.map_or("none".into(), |p| {
-                format!("{}:{}:{}:{}", p.queue, p.n, p.ordinal, p.s)
-            });
-            format!("{}:{:#x}..{:#x}:write={}:draw={}", example.reason.name(), range.start,
-                range.end, position(example.write), position(example.draw))
+        let range = example.range.as_ref().unwrap();
+        let position = |p: Option<Position>| p.map_or("none".into(), |p| {
+            format!("{}:{}:{}:{}", p.queue, p.n, p.ordinal, p.s)
+        });
+        format!("{}:{:#x}..{:#x}:write={}:draw={}", example.reason.name(), range.start,
+            range.end, position(example.write), position(example.draw))
     }).unwrap_or_else(|| "none".into());
     let _ = writeln!(out,
         "NPASS CULL label={label} physical_destinations={physical_destinations} clears_matched={clears_matched} dispatches_matched={dispatches_matched} draws_matched={draws_matched} sections_compared={sections_compared} intersections={intersections} retired_before_draw={retired_before_draw} words_equal={words_equal} words_mismatch={words_mismatch} reason={reason} first={first}");

@@ -117,14 +117,6 @@ pub(super) const CALLERS: &[Fingerprint] = &[
 pub(super) mod diagnostic {
     use super::*;
 
-    #[test]
-    fn overlap_losses_name_each_cause_and_stay_in_their_window() {
-        let counters = std::array::from_fn(|_| Count::new());
-        counters[OverlapLoss::SectionLog as usize].add(6, 3);
-        counters[OverlapLoss::CullRange as usize].add(6, 1);
-        assert_eq!(overlap_losses(&counters, 6), (4, "section_log_full_or_busy:3,cull_range_unavailable:1".into()));
-        assert_eq!(overlap_losses(&counters, 7), (0, "none".into()));
-    }
 
     const SLOTS: usize = 4096;
 
@@ -899,6 +891,15 @@ pub(in crate::gpu::native_pass) fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlap_losses_name_each_cause_and_stay_in_their_window() {
+        let counters = std::array::from_fn(|_| Count::new());
+        counters[OverlapLoss::SectionLog as usize].add(6, 3);
+        counters[OverlapLoss::CullRange as usize].add(6, 1);
+        assert_eq!(overlap_losses(&counters, 6), (4, "section_log_full_or_busy:3,cull_range_unavailable:1".into()));
+        assert_eq!(overlap_losses(&counters, 7), (0, "none".into()));
+    }
 
     #[test]
     fn copy_freezes_sparse_records_and_refuses_retirement_or_reuse() {

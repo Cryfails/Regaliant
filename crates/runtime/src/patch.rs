@@ -86,6 +86,58 @@ fn enc_jmp(from: u64, to: u64) -> Option<[u8; 5]> {
     Some(b)
 }
 
+/// RBX keeps the guest register bank. RBP names the switched fiber, or zero
+/// if RSP already belongs to the thread or fiber's host stack.
+fn hook_stack_enter(a: &mut iced_x86::code_asm::CodeAssembler, entry_offset: i32) -> Result<(), iced_x86::IcedError> {
+    use crate::hle::libs::fiber::{OBJ_ALT_BASE, OBJ_ALT_TOP, OBJ_GUEST_RSP, hook_stack_tls};
+    use iced_x86::code_asm::*;
+
+    let tls = hook_stack_tls();
+    let mut already_host = a.create_label();
+    let mut ready = a.create_label();
+    a.mov(rax, qword_ptr(0x58).gs())?;
+    a.mov(rax, qword_ptr(rax + tls.slot))?;
+    a.mov(rbp, qword_ptr(rax + tls.fiber))?;
+    a.test(rbp, rbp)?;
+    a.jz(ready)?;
+    a.lea(rdx, ptr(rbx + entry_offset))?;
+    a.cmp(rdx, qword_ptr(rax + tls.low))?;
+    a.jb(already_host)?;
+    a.cmp(rdx, qword_ptr(rax + tls.high))?;
+    a.jae(already_host)?;
+
+    // Use the current top, which guest_callback lowers when the host stack
+    // already has suspended frames. All switch bookkeeping goes on the host.
+    a.mov(rsp, qword_ptr(rbp + OBJ_ALT_TOP as i32))?;
+    a.push(qword_ptr(rbp + OBJ_GUEST_RSP as i32))?;
+    a.push(qword_ptr(8).gs())?;
+    a.push(qword_ptr(0x10).gs())?;
+    a.mov(r15, rsp)?;
+    a.mov(qword_ptr(rbp + OBJ_GUEST_RSP as i32), rbx)?;
+    a.lea(rcx, ptr(r15 + 24))?;
+    a.mov(qword_ptr(8).gs(), rcx)?;
+    a.mov(rcx, qword_ptr(rbp + OBJ_ALT_BASE as i32))?;
+    a.mov(qword_ptr(0x10).gs(), rcx)?;
+    a.jmp(ready)?;
+    a.set_label(&mut already_host)?;
+    a.xor(ebp, ebp)?;
+    a.set_label(&mut ready)
+}
+
+fn hook_stack_leave(a: &mut iced_x86::code_asm::CodeAssembler) -> Result<(), iced_x86::IcedError> {
+    use crate::hle::libs::fiber::OBJ_GUEST_RSP;
+    use iced_x86::code_asm::*;
+
+    let mut ready = a.create_label();
+    a.test(rbp, rbp)?;
+    a.jz(ready)?;
+    a.mov(rsp, r15)?;
+    a.pop(qword_ptr(0x10).gs())?;
+    a.pop(qword_ptr(8).gs())?;
+    a.pop(qword_ptr(rbp + OBJ_GUEST_RSP as i32))?;
+    a.set_label(&mut ready)
+}
+
 pub struct Patcher<'a> {
     /// Host-writable view of the module image, indexed by module-relative vaddr.
     pub image: &'a mut [u8],
@@ -401,6 +453,8 @@ impl<'a> Patcher<'a> {
             }
             a.pushfq()?;
             a.mov(rbx, rsp)?;
+            // Both stack moves and the TEB updates are outside diversion timing.
+            hook_stack_enter(&mut a, frame + 17 * 8)?;
             if arguments.is_some() {
                 a.mov(r12d, dword_ptr(rbx + 17 * 8))?;
             }
@@ -453,7 +507,7 @@ impl<'a> Patcher<'a> {
             a.mov(rax, handler)?;
             a.call(rax)?;
             if arguments.is_some() && timing.is_some() {
-                a.mov(r15, rax)?;
+                a.mov(r12, rax)?;
             }
             if arguments.is_some_and(|(mask, _)| mask != 0) {
                 a.add(rsp, 8 * 16)?;
@@ -482,9 +536,9 @@ impl<'a> Patcher<'a> {
                 a.lock().add(qword_ptr(r11 + 8), rax)?;
                 if arguments.is_some() {
                     let mut no_thread = a.create_label();
-                    a.test(r15, r15)?;
+                    a.test(r12, r12)?;
                     a.jz(no_thread)?;
-                    a.lock().add(qword_ptr(r15), rax)?;
+                    a.lock().add(qword_ptr(r12), rax)?;
                     a.set_label(&mut no_thread)?;
                 }
                 a.mov(rdx, rax)?;
@@ -504,6 +558,7 @@ impl<'a> Patcher<'a> {
                 }
                 a.set_label(&mut inactive)?;
             }
+            hook_stack_leave(&mut a)?;
             a.mov(rsp, rbx)?;
             a.popfq()?;
             for r in [rax, rcx, rdx, rbx] {

@@ -13,7 +13,7 @@
 //! The title sizes fiber stacks for its own code (16 KiB for most job
 //! fibers), so HLE functions and the exception handler do not run on them:
 //! called on a fiber's own stack they move to a host stack owned by that
-//! fiber (`on_host_stack`, 1 MiB, allocated on first use), and guest
+//! fiber (`on_host_stack`, 1 MiB, allocated on first activation), and guest
 //! callbacks made from there return to the fiber's stack below the caller's
 //! frames (`guest_callback`). Both stacks belong to the fiber, so a fiber
 //! that switches away inside a callback can resume on any thread. The
@@ -168,13 +168,13 @@ const OBJ_RSP: u64 = 0x08;
 const OBJ_BUSY: u64 = 0x10;
 
 /// The fiber's host stack (lowest address; 0 until first used).
-const OBJ_ALT_BASE: u64 = 0x18;
+pub(crate) const OBJ_ALT_BASE: u64 = 0x18;
 /// Where the next move to the host stack starts (below the frames of an HLE
 /// call whose guest callback is running).
-const OBJ_ALT_TOP: u64 = 0x20;
+pub(crate) const OBJ_ALT_TOP: u64 = 0x20;
 /// The fiber-stack pointer of the HLE call running on the host stack (0:
 /// none), below which its guest callbacks run.
-const OBJ_GUEST_RSP: u64 = 0x28;
+pub(crate) const OBJ_GUEST_RSP: u64 = 0x28;
 const ALT_SIZE: u64 = 1 << 20;
 /// Room left between a frame and the stack its callee moves to.
 const CALL_GAP: u64 = 0x400;
@@ -197,21 +197,25 @@ pub fn on_fiber_stack() -> Option<u64> {
 /// fiber's own stack) on the fiber's host stack.
 pub unsafe fn on_host_stack<R, F: FnOnce() -> R>(fiber: u64, f: F) -> R {
     unsafe {
-        let mut base = *field(fiber, OBJ_ALT_BASE);
-        if base == 0 {
-            use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
-            base = VirtualAlloc(std::ptr::null(), ALT_SIZE as usize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as u64;
-            if base == 0 {
-                crate::fatal_exit(0xD521, "fiber host stack allocation failed");
-            }
-            *field(fiber, OBJ_ALT_BASE) = base;
-            *field(fiber, OBJ_ALT_TOP) = base + ALT_SIZE;
-        }
+        let base = *field(fiber, OBJ_ALT_BASE);
         let prev = *field(fiber, OBJ_GUEST_RSP);
         *field(fiber, OBJ_GUEST_RSP) = current_rsp();
         let r = call_on_stack(*field(fiber, OBJ_ALT_TOP), base, f);
         *field(fiber, OBJ_GUEST_RSP) = prev;
         r
+    }
+}
+
+#[cold]
+unsafe fn allocate_host_stack(fiber: u64) {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+    unsafe {
+        let base = VirtualAlloc(std::ptr::null(), ALT_SIZE as usize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as u64;
+        if base == 0 {
+            crate::fatal_exit(0xD521, "fiber host stack allocation failed");
+        }
+        *field(fiber, OBJ_ALT_BASE) = base;
+        *field(fiber, OBJ_ALT_TOP) = base + ALT_SIZE;
     }
 }
 
@@ -274,7 +278,14 @@ fn claim(fiber: u64) -> u64 {
             crate::warn!("fiber {fiber:#x}: still waiting for its context ({spins} spins)");
         }
     }
-    unsafe { *((fiber + OBJ_RSP) as *const u64) }
+    unsafe {
+        // The first guest instruction may hit a hook. Set up the same stack
+        // HLE uses as soon as we own the fiber and before running that code.
+        if *field(fiber, OBJ_ALT_BASE) == 0 {
+            allocate_host_stack(fiber);
+        }
+        *field(fiber, OBJ_RSP)
+    }
 }
 
 /// Pattern in the lowest bytes of each context (contexts of at least
@@ -342,6 +353,35 @@ thread_local! {
     static STACK_HI: Cell<u64> = const { Cell::new(0) };
     static OBSERVED: Cell<(u64, u64, u32)> = const { Cell::new((0, obs::U, 0)) };
     static NP_GENERATION: Cell<u64> = const { Cell::new(0) };
+}
+
+pub(crate) struct HookStackTls {
+    pub(crate) slot: i32,
+    pub(crate) fiber: i32,
+    pub(crate) low: i32,
+    pub(crate) high: i32,
+}
+
+/// The const Cells use native PE TLS. Resolve their displacements when
+/// building the trampoline so it can read them without a call or a spill.
+pub(crate) fn hook_stack_tls() -> HookStackTls {
+    unsafe extern "C" {
+        static _tls_index: u32;
+    }
+    let vector: u64;
+    unsafe {
+        std::arch::asm!("mov {}, qword ptr gs:[0x58]", out(reg) vector,
+            options(nostack, preserves_flags, readonly));
+    }
+    let index = unsafe { _tls_index } as usize;
+    let base = unsafe { *((vector as *const u64).add(index)) };
+    let offset = |cell: &Cell<u64>| i32::try_from(cell.as_ptr() as i64 - base as i64).unwrap();
+    HookStackTls {
+        slot: i32::try_from(index * 8).unwrap(),
+        fiber: CURRENT.with(offset),
+        low: STACK_LO.with(offset),
+        high: STACK_HI.with(offset),
+    }
 }
 
 pub(crate) fn native_pass_lifetime() -> (bool, u64) {
@@ -603,10 +643,10 @@ sysv! {
         let Some((lo, hi, generation, np_generation)) = ok else { return ERR_STATE };
         restore_np_fiber(np_generation);
         THREAD_BOUNDS.with(|c| c.set(teb_bounds()));
+        let rsp = claim(fiber);
         CURRENT.with(|c| c.set(fiber));
         set_stack(lo, hi);
         RUN_RESULT_PTR.with(|c| c.set(ret_out as u64));
-        let rsp = claim(fiber);
         if observe {
             observe_resume(fiber, generation);
         }
@@ -639,9 +679,9 @@ sysv! {
         if observe {
             observe_suspend(cur);
         }
+        let rsp = claim(fiber);
         CURRENT.with(|c| c.set(fiber));
         set_stack(lo, hi);
-        let rsp = claim(fiber);
         if observe {
             observe_resume(fiber, generation);
         }

@@ -907,7 +907,10 @@ mod tests {
         // and check the bit flags the reader reports for the wider masks.
         let wide = Run { mask: Some(MASK | BIT7 | BIT9), ..run() };
         let receipt = look(&memory, &lives, wide);
-        assert_eq!(receipt.optional_bits, BIT7 | BIT9);
+        // The base mask 0x15b already holds optional bit 4.
+        assert_eq!(receipt.optional_bits, OPTIONAL_MASK);
+        assert!(receipt.optional_bits & BIT7 != 0 && receipt.optional_bits & BIT9 != 0);
+        assert_eq!(look(&memory, &lives, run()).optional_bits, 0x10);
     }
 
     #[test]

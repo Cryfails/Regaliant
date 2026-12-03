@@ -3037,6 +3037,18 @@ static WB_TURN: [[AtomicU64; 3]; 3] = [const { [const { AtomicU64::new(0) }; 3] 
 /// `wb_turn_on`: the turns from 0 to 1 of flags the census saw reset (`shadow::reset_seen`).
 static WB_TURN_RESET: AtomicU64 = AtomicU64::new(0);
 
+/// `DS_NATIVE_WB_TURN=1`: the last CP write the executor ran to each flag the census saw reset
+/// (the executor's flip, the queue), for `Run::flag_pass_note`; the first 200 logged.
+static FLAG_WRITES: parking_lot::Mutex<Option<HashMap<u64, (u64, u32)>>> = parking_lot::Mutex::new(None);
+
+fn flag_write_note(a: u64, flip: u64, q: u32, v: u32, due: u64) {
+    FLAG_WRITES.lock().get_or_insert_with(HashMap::new).insert(a, (flip, q));
+    static N: AtomicU64 = AtomicU64::new(0);
+    if N.fetch_add(1, Ordering::Relaxed) < 200 {
+        crate::info!("native exec: a CP write to flag {a:#x}, seen reset by the census, by queue {q:#x} at the executor's flip {flip}: {v:#x} (due at {due})");
+    }
+}
+
 fn wb_turn_count(kind: usize, a: u64, words: &[u32]) {
     if !crate::gpu::cp::guest_readable(a, 4 * words.len() as u64) {
         return;
@@ -8962,6 +8974,21 @@ impl Run {
         guest_value(addr, wide).is_some_and(ok)
     }
 
+    /// `DS_NATIVE_WB_TURN=1`: a wait on a flag the census saw reset, run: what passed it and the
+    /// last CP write to the flag the executor ran (its flip and queue), the first 300 logged.
+    fn flag_pass_note(&self, q: u32, addr: u64, wide: bool, walk: Option<u64>, epoch: u64) {
+        static N: AtomicU64 = AtomicU64::new(0);
+        if N.fetch_add(1, Ordering::Relaxed) >= 300 {
+            return;
+        }
+        let own = self.wait_value(addr, wide).filter(|_| self.is_fresh(addr, wide));
+        let due = self.label_due.get(&addr).copied().unwrap_or(0);
+        let done = GUEST_V_DONE.load(Ordering::Acquire);
+        let last = FLAG_WRITES.lock().as_ref().and_then(|m| m.get(&addr).copied());
+        let other = if self.cross(q, addr, wide) { "another queue writes it" } else { "no other queue writes it" };
+        crate::info!("native exec: a wait on flag {addr:#x}, seen reset by the census, run on queue {q:#x} at the executor's flip {} (the walk's {epoch}): the walk's value {walk:x?}, the executor's own {own:x?} (due at {due}, the GPU past {done}), guest memory's {:x?}, {other}; the last CP write to it {last:?} (flip, queue)", self.flips, guest_value(addr, wide));
+    }
+
     /// Runs every queue until each waits or is empty.
     fn step(&mut self) -> bool {
         if continuous() {
@@ -9853,7 +9880,10 @@ impl Run {
     /// Runs a queue's first op, which `passes` let through.
     fn run_front(&mut self, q: u32) {
         self.blocked.remove(&q);
-        if let Some(&Op::Wait { addr, wide, func, reference, mask, walk, .. }) = self.queues.get(&q).and_then(|v| v.front()) {
+        if let Some(&Op::Wait { addr, wide, func, reference, mask, walk, epoch, .. }) = self.queues.get(&q).and_then(|v| v.front()) {
+            if wb_turn_on() && super::shadow::reset_seen(addr) {
+                self.flag_pass_note(q, addr, wide, walk, epoch);
+            }
             // (How it passed, for the guard's line: the label, its reference, the
             // executor's value, set in this frame, the walk's value, another queue's
             // label, guest memory now.)
@@ -11283,6 +11313,9 @@ impl Run {
                     self.fresh.insert(addr + 4 * k as u64);
                     if alone() {
                         self.label_due.insert(addr + 4 * k as u64, due);
+                    }
+                    if wb_turn_on() && super::shadow::reset_seen(addr + 4 * k as u64) {
+                        flag_write_note(addr + 4 * k as u64, self.flips, q, *v, due);
                     }
                 }
                 // (`load_filter`: the CP write's page joins the gathered set, stamped as it lands.)

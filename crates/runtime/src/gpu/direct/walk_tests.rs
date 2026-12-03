@@ -54,6 +54,7 @@ struct Store {
 impl ProgramSource for Store {
     fn lookup(&self, key: ProgramShape) -> Option<Program<'_>> {
         let vertex = StagePlan {
+            code_hash: 0x1000,
             dwords: 40,
             sgpr_pc: 0,
             sgpr_binding: 0,
@@ -66,6 +67,8 @@ impl ProgramSource for Store {
                 location: ResourceLocation::Stream { entry: 0 },
                 binding: 1,
                 info_dst: Some(32),
+                written: Some(false),
+                global: Some(false),
             }],
         };
         Some(Program {

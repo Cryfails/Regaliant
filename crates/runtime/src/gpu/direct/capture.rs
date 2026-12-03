@@ -1,5 +1,6 @@
 //! Bounded capture of the input to ahead-of-time shader objects.
 
+use super::bindings::ResourceWriteBits;
 use super::store_id::{Fnv, StoreId, RegisteredStage, Unformed, content_hash};
 use super::store::{
     Counts, Family, Manifest, NativeTag, NativeTags, PairRow, Program, StageRecord, MAX_CODE_WORDS, MAX_HEADER_BYTES,
@@ -7,6 +8,7 @@ use super::store::{
 };
 use crate::gpu::shaders::{Instructions, Prepared, Translated, hash_words};
 use std::cell::{Cell, UnsafeCell};
+use rdna::analysis::{ResKind, Resource};
 use std::collections::BTreeMap;
 use std::mem::MaybeUninit;
 use std::path::{Path, PathBuf};
@@ -1090,6 +1092,14 @@ fn program(state: &Capture, key: &PairKey, sample: &Sample) -> Result<Program, D
             code_hash: p.hash,
             spec: spec.to_words(),
             spirv_hash: words_hash(&crate::gpu::exec::module_code_for_objects(&p.tr.out.spirv)),
+            write_bits: Some(p.tr.plan.resources.iter().map(|resource| ResourceWriteBits {
+                written: resource.written,
+                global: match resource.kind {
+                    ResKind::Buffer => Some(false),
+                    ResKind::Global => Some(true),
+                    _ => None,
+                },
+            }).collect()),
         }, native))
     };
     let stages = sample.pair.0;
@@ -1108,13 +1118,59 @@ fn program(state: &Capture, key: &PairKey, sample: &Sample) -> Result<Program, D
     Ok(Program { vs, ps: ps.map(|(record, _)| record), push: key.push, sgpr_pc, flags, bindings, store_ids })
 }
 
+#[derive(Default)]
+struct ResourceWriteCheck {
+    programs: usize,
+    resources: usize,
+    checked: usize,
+    equal: usize,
+    different: usize,
+    absent: usize,
+}
+
+impl ResourceWriteCheck {
+    fn observe(&mut self, recorded: &Program, witness: &RetainedPair) {
+        self.programs += 1;
+        self.stage(recorded.vs.write_bits.as_deref(), &witness.vs.tr.plan.resources);
+        if let Some((record, shader)) = recorded.ps.as_ref().zip(witness.ps.as_ref()) {
+            self.stage(record.write_bits.as_deref(), &shader.tr.plan.resources);
+        }
+    }
+
+    fn stage(&mut self, recorded: Option<&[ResourceWriteBits]>, witness: &[Resource]) {
+        let recorded = recorded.unwrap_or_default();
+        self.resources += recorded.len().max(witness.len());
+        self.absent += witness.len().saturating_sub(recorded.len());
+        self.checked += recorded.len();
+        self.different += recorded.len().saturating_sub(witness.len());
+        for (bits, resource) in recorded.iter().zip(witness) {
+            let same_kind = match bits.global {
+                Some(false) => resource.kind == ResKind::Buffer,
+                Some(true) => resource.kind == ResKind::Global,
+                None => !matches!(resource.kind, ResKind::Buffer | ResKind::Global),
+            };
+            let equal = bits.written == resource.written && same_kind;
+            self.equal += usize::from(equal);
+            self.different += usize::from(!equal);
+        }
+    }
+
+    fn line(&self) -> String {
+        format!(
+            "A7 RESOURCE_WRITE_BITS label=resource_write_bits,class_P programs={} resources={} checked={} equal={} different={} absent={}",
+            self.programs, self.resources, self.checked, self.equal, self.different, self.absent,
+        )
+    }
+}
+
 fn drain(state: &Capture) -> Result<(), String> {
     let mut manifest = if state.misses_only {
         Manifest::read_misses(&state.path)?
     } else {
         Manifest::default()
     };
-    let mut output: BTreeMap<(Family, u64), (Program, u64)> = BTreeMap::new();
+    let mut output: BTreeMap<(Family, u64), (Program, u64, DrawPair)> = BTreeMap::new();
+    let mut write_check = ResourceWriteCheck::default();
     let mut shard_pairs_max = 0;
     let mut shard_full = 0;
     let mut shard_pairs_probe = 0;
@@ -1155,10 +1211,15 @@ fn drain(state: &Capture) -> Result<(), String> {
             };
             match output.entry((key.family, program.id())) {
                 std::collections::btree_map::Entry::Vacant(entry) => {
-                    entry.insert((program, sample.draws));
+                    entry.insert((program, sample.draws, sample.pair));
                 }
                 std::collections::btree_map::Entry::Occupied(mut entry) => {
-                    let (stored, draws) = entry.get_mut();
+                    let (stored, draws, _) = entry.get_mut();
+                    if stored.vs.write_bits != program.vs.write_bits
+                        || stored.ps.as_ref().map(|s| &s.write_bits) != program.ps.as_ref().map(|s| &s.write_bits)
+                    {
+                        write_check.observe(stored, sample.pair.0);
+                    }
                     stored.store_ids.extend(program.store_ids);
                     *draws += sample.draws;
                 }
@@ -1166,12 +1227,15 @@ fn drain(state: &Capture) -> Result<(), String> {
         }
     }
     std::fs::create_dir_all(&state.path).map_err(|e| e.to_string())?;
-    for ((family, id), (program, draws)) in output {
+    for ((family, id), (program, draws, witness)) in output {
         let pair = PairRow {
             id, vs: program.vs.id(), ps: program.ps.as_ref().map(StageRecord::id), draws,
             store_ids: program.store_ids.clone(),
         };
         program.write(&state.path)?;
+        // Check the persisted facts against the original old-core translation.
+        // The witness does not participate in selecting or accepting a native resource.
+        write_check.observe(&Program::read(&state.path, id)?, witness.0);
         let pairs = manifest.pairs.entry(family).or_default();
         if let Some(row) = pairs.iter_mut().find(|row| row.id == id) {
             row.draws += draws;
@@ -1203,6 +1267,7 @@ fn drain(state: &Capture) -> Result<(), String> {
         shard_pairs_probe, shard_counts_probe, shard_counts_max, FAMILIES, state.associations.finds.full.load(Relaxed),
         state.headers.index.finds.full.load(Relaxed),
     ));
+    crate::info!("{}", write_check.line());
     manifest.write(&state.path, state.misses_only)
 }
 
@@ -1825,6 +1890,27 @@ mod tests {
 
     fn test_header(hash: u64) -> Header {
         Header { len: 0, hash, bytes: [0; MAX_HEADER_BYTES], native: NativeWitness::new(Unformed::RegisteredBytes) }
+    }
+
+    #[test]
+    fn resource_write_bits_check_counts_differences_and_absence() {
+        let witness = [Resource {
+            kind: ResKind::Buffer, written: true, formatted: false, read: false, atomic: false,
+            extent: None, table: None, dwords: Vec::new(),
+        }, Resource {
+            kind: ResKind::Global, written: false, formatted: false, read: true, atomic: false,
+            extent: None, table: None, dwords: Vec::new(),
+        }];
+        let mut check = ResourceWriteCheck::default();
+        assert_eq!(check.line(),
+            "A7 RESOURCE_WRITE_BITS label=resource_write_bits,class_P programs=0 resources=0 checked=0 equal=0 different=0 absent=0");
+        let saved = [
+            ResourceWriteBits { written: true, global: Some(false) },
+            ResourceWriteBits { written: false, global: Some(false) },
+        ];
+        check.stage(Some(&saved), &witness);
+        check.stage(None, &witness);
+        assert_eq!((check.resources, check.checked, check.equal, check.different, check.absent), (4, 2, 1, 1, 2));
     }
 
     #[test]

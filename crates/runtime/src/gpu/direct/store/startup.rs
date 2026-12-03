@@ -1,5 +1,6 @@
 //! The immutable shader-object cache handed to C2 at device startup.
 
+use super::super::bindings::{ResourceWriteBits, StageResourceFacts};
 use super::tool::{self, Folder, ReloadError};
 use super::vulkan::{self, Headers, Identity};
 use super::{Binding, Family, Manifest, NativeTag, NativeTags, PreparedObjects, StageRecord, checksum, independent_path, words_hash};
@@ -110,6 +111,8 @@ struct Ready {
     vs_spec: Spec,
     ps_spec: Option<Spec>,
     bindings: Vec<Binding>,
+    vs_write_bits: Option<Vec<ResourceWriteBits>>,
+    ps_write_bits: Option<Vec<ResourceWriteBits>>,
     store_ids: NativeTags,
 }
 
@@ -119,6 +122,9 @@ impl Ready {
         self.headers.vs == other.headers.vs && self.headers.fs == other.headers.fs
             && self.prepared.push == other.prepared.push && self.prepared.sgpr_pc == other.prepared.sgpr_pc
             && self.bindings == other.bindings
+            && self.vs_key.code_hash == other.vs_key.code_hash
+            && self.ps_key.map(|stage| stage.code_hash) == other.ps_key.map(|stage| stage.code_hash)
+            && self.vs_write_bits == other.vs_write_bits && self.ps_write_bits == other.ps_write_bits
             && user_layout(&self.vs_spec) == user_layout(&other.vs_spec)
             && self.ps_spec.as_ref().map(user_layout) == other.ps_spec.as_ref().map(user_layout)
     }
@@ -221,6 +227,7 @@ impl NativeStore {
                         self.programs.insert(row.id, Ready {
                             handle, prepared, headers, vs_id: row.vs, ps_id: row.ps, vs_key, ps_key, vs_spec, ps_spec,
                             bindings: program.bindings, store_ids: program.store_ids,
+                            vs_write_bits: program.vs.write_bits, ps_write_bits: program.ps.and_then(|stage| stage.write_bits),
                         });
                     }
                     Err(ReloadError::Incompatible) => *incompatible += 1,
@@ -267,6 +274,17 @@ impl NativeStore {
 
     pub(in crate::gpu) fn lookup_handle(&self, handle: u16) -> Option<PreparedObjects> {
         self.lookup_pair(*self.handles.get(usize::from(handle))?)
+    }
+
+    pub(in crate::gpu::native_pass) fn resource_facts(
+        &self, handle: u16,
+    ) -> Option<(StageResourceFacts<'_>, Option<StageResourceFacts<'_>>)> {
+        let ready = self.programs.get(self.handles.get(usize::from(handle))?)?;
+        let vertex = StageResourceFacts { code_hash: ready.vs_key.code_hash, write_bits: ready.vs_write_bits.as_deref() };
+        let pixel = ready.ps_key.map(|stage| StageResourceFacts {
+            code_hash: stage.code_hash, write_bits: ready.ps_write_bits.as_deref(),
+        });
+        Some((vertex, pixel))
     }
 
     pub(in crate::gpu::native_pass::direct) fn cached(

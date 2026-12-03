@@ -209,6 +209,26 @@ def run_checks(out, outp, log, logp, man, manp, tool, toolp, famtxt):
             if full:
                 detail += f" {full[0][1].strip()} [{ln(logp, full[0][0])}]"
             add(ok, "capture caps", detail)
+    # 13. Resource write metadata read back from the capture matched the witness.
+    check = "capture resource write bits"
+    if log is None:
+        nr(check, "no session log")
+    else:
+        reports = [(i, line) for i, line in enumerate(log.splitlines()) if "A7 RESOURCE_WRITE_BITS " in line]
+        if len(reports) != 1:
+            add(False, check, f"expected one A7 RESOURCE_WRITE_BITS line, found {len(reports)}")
+        else:
+            i, line = reports[0]
+            fields = kv(line)
+            try:
+                programs, resources, checked, equal, different, absent = (int(fields[name]) for name in (
+                    "programs", "resources", "checked", "equal", "different", "absent"))
+                ok = (fields.get("label") == "resource_write_bits,class_P"
+                      and min(programs, resources, checked, equal, different, absent) >= 0
+                      and resources == checked + absent and checked == equal + different and different == 0)
+            except (ValueError, KeyError):
+                ok = False
+            add(ok, check, f"{line.split('A7 RESOURCE_WRITE_BITS ', 1)[1]} [{ln(logp, i)}]")
     return res
 
 
@@ -262,6 +282,11 @@ def fx(**f):
         man += f"caps retain_code=0 retained_full=0 shard_full={shard_full} association_full=0 header_full={header_full} | fill headers=0/32768 header_index=0/65536\n"
     if f.get("headerline"):
         log += "W: A7 HEADER_FULL addr=0x1 content=0x2 probes=16 fill=16/32768\n"
+    if not f.get("no_resource_bits"):
+        checked = 0 if f.get("zero_resource_bits") else 3
+        different = int(bool(f.get("different_resource_bits")))
+        log += (f"A7 RESOURCE_WRITE_BITS label=resource_write_bits,class_P programs={int(checked != 0)}"
+                f" resources={checked} checked={checked} equal={checked - different} different={different} absent=0\n")
     if f.get("wrongfamily"):
         man = man.replace(BOOT4_FAMILY, "0x10:3")
     if f.get("badsum"):
@@ -292,7 +317,7 @@ def self_test():
         print(("self-test ok   " if cond else "self-test FAIL ") + label)
         ok &= cond
     base, r = run()
-    expect("good fixtures: zero fail, zero not run", all(s == "PASS" for s in base.values()) and len(base) == 12)
+    expect("good fixtures: zero fail, zero not run", all(s == "PASS" for s in base.values()) and len(base) == 13)
     expect("picked family matches boot 4", any(f"family={BOOT4_FAMILY} expected_family={BOOT4_FAMILY} draws=10" in t for _, n, t in r if n == "capture counts"))
     for k, name in {"short": "boot complete", "nodone": "boot complete", "nosmoke": "smoke count", "warn": "capture warnings",
                     "partial": "capture counts", "nullbad": "tool unformed", "badsum": "capture pair rows", "missing": "tool PROGRAMS",
@@ -300,9 +325,13 @@ def self_test():
                     "wrongfamily": "capture counts", "nocaps": "capture caps", "headerfull": "capture caps",
                     "shardfull": "capture caps", "headerline": "capture caps",
                     "zeroids": "tool unformed", "zerounformed": "tool unformed",
-                    "zerosame": "tool SPIRV", "shortreload": "tool RELOAD"}.items():
+                    "zerosame": "tool SPIRV", "shortreload": "tool RELOAD",
+                    "different_resource_bits": "capture resource write bits",
+                    "no_resource_bits": "capture resource write bits"}.items():
         res, _ = run(**{k: True})
         expect(f"{k} -> FAIL {name}", res.get(name) == "FAIL")
+    empty, _ = run(zero_resource_bits=True)
+    expect("zero resource write bits row is counted", empty.get("capture resource write bits") == "PASS")
     res, missing = run(noman=True, notool=True)
     expect("missing manifest and tool -> NOT RUN, no crash", res.get("capture counts") == "NOT RUN" and res.get("tool RESULT") == "NOT RUN")
     from contextlib import redirect_stdout

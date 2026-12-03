@@ -6,6 +6,7 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
+use super::bindings::ResourceWriteBits;
 use super::store_id::Fnv;
 use crate::gpu::shaders::hash_words;
 use rdna::translate::{Spec, Stage};
@@ -22,14 +23,17 @@ pub(super) use native::{NativeTag, NativeTags};
 #[cfg(test)]
 pub(super) mod tests;
 
-const PROGRAM_MAGIC: &[u8; 8] = b"DSA7P002";
+const PROGRAM_MAGIC: &[u8; 8] = b"DSA7P003";
+const PROGRAM_MAGIC_V2: &[u8; 8] = b"DSA7P002";
 const PROGRAM_MAGIC_V1: &[u8; 8] = b"DSA7P001";
 const BINARY_MAGIC: &[u8; 8] = b"DSA7B002";
 pub(super) const MAX_CODE_WORDS: usize = 65_536;
 pub(super) const MAX_HEADER_BYTES: usize = 0x1e + 2 * 255 * 8;
 const MAX_SPEC_BYTES: usize = 256 * 1024;
 pub(super) const MAX_BINDINGS: usize = 512;
-const MAX_PROGRAM_BYTES: usize = 2 * (4 * MAX_CODE_WORDS + MAX_HEADER_BYTES + MAX_SPEC_BYTES) + 16 * MAX_BINDINGS + native::MAX_NATIVE_BYTES + 1024;
+// The final analysis visits each instruction once and records at most
+// an image and its sampler. There is at least one word per instruction.
+const MAX_PROGRAM_BYTES: usize = 2 * (6 * MAX_CODE_WORDS + MAX_HEADER_BYTES + MAX_SPEC_BYTES) + 16 * MAX_BINDINGS + native::MAX_NATIVE_BYTES + 1024;
 pub(super) const MAX_BINARY_BYTES: usize = 64 * 1024 * 1024;
 
 pub(super) fn checksum(bytes: &[u8]) -> u64 {
@@ -113,6 +117,7 @@ pub(super) struct StageRecord {
     pub code_hash: u64,
     pub spec: String,
     pub spirv_hash: u64,
+    pub write_bits: Option<Vec<ResourceWriteBits>>,
 }
 
 impl StageRecord {
@@ -140,6 +145,7 @@ impl StageRecord {
         if !(0x1e..=MAX_HEADER_BYTES).contains(&self.header.len())
             || self.code.is_empty() || self.code.len() > MAX_CODE_WORDS
             || self.spec.len() > MAX_SPEC_BYTES
+            || self.write_bits.as_ref().is_some_and(|bits| bits.len() > 2 * self.code.len())
         {
             return Err("stage lengths are out of bounds".into());
         }
@@ -171,7 +177,46 @@ impl StageRecord {
         let code_hash = input.u64()?;
         let spec = std::str::from_utf8(input.bytes(MAX_SPEC_BYTES)?).map_err(|_| "invalid spec text")?.into();
         let spirv_hash = input.u64()?;
-        Ok(Self { header, code, code_hash, spec, spirv_hash })
+        Ok(Self { header, code, code_hash, spec, spirv_hash, write_bits: None })
+    }
+
+    fn encode_write_bits(&self, out: &mut Vec<u8>) {
+        out.push(u8::from(self.write_bits.is_some()));
+        if let Some(bits) = &self.write_bits {
+            put_u32(out, bits.len() as u32);
+            out.extend(bits.iter().map(|bit| u8::from(bit.written) | match bit.global {
+                None => 0,
+                Some(false) => 2,
+                Some(true) => 4,
+            }));
+        }
+    }
+
+    fn decode_write_bits(&mut self, input: &mut Bytes<'_>) -> Result<(), String> {
+        if input.boolean()? {
+            let count = input.len(2 * self.code.len())?;
+            let bits = input.take(count)?.iter().map(|&byte| {
+                let global = match byte & !1 {
+                    0 => None,
+                    2 => Some(false),
+                    4 => Some(true),
+                    _ => return Err("invalid resource write bits"),
+                };
+                Ok(ResourceWriteBits { written: byte & 1 != 0, global })
+            }).collect::<Result<Vec<_>, _>>()?;
+            self.write_bits = Some(bits);
+        }
+        Ok(())
+    }
+
+    fn merge_write_bits(&mut self, mut old: Self) -> Result<(), String> {
+        let current = self.write_bits.take();
+        let saved = old.write_bits.take();
+        if *self != old || matches!((&current, &saved), (Some(a), Some(b)) if a != b) {
+            return Err("different program data for the same pair ID".into());
+        }
+        self.write_bits = current.or(saved);
+        Ok(())
     }
 }
 
@@ -236,13 +281,23 @@ impl Program {
             ps.encode(&mut out);
         }
         put_bytes(&mut out, native::encode(&self.store_ids).as_bytes());
+        self.vs.encode_write_bits(&mut out);
+        if let Some(ps) = &self.ps {
+            ps.encode_write_bits(&mut out);
+        }
         seal(&mut out);
         Ok(out)
     }
 
     fn decode(bytes: &[u8]) -> Result<Self, String> {
-        let v2 = bytes.starts_with(PROGRAM_MAGIC);
-        let mut input = Bytes::checked(bytes, if v2 { PROGRAM_MAGIC } else { PROGRAM_MAGIC_V1 })?;
+        let magic = if bytes.starts_with(PROGRAM_MAGIC) {
+            PROGRAM_MAGIC
+        } else if bytes.starts_with(PROGRAM_MAGIC_V2) {
+            PROGRAM_MAGIC_V2
+        } else {
+            PROGRAM_MAGIC_V1
+        };
+        let mut input = Bytes::checked(bytes, magic)?;
         if input.bytes(128)? != rdna::SOURCE_HASH.as_bytes() {
             return Err("translator source hash differs".into());
         }
@@ -256,14 +311,20 @@ impl Program {
         for _ in 0..count {
             bindings.push(Binding { slot: input.u32()?, kind: input.u32()?, count: input.u32()?, stages: input.u32()? });
         }
-        let vs = StageRecord::decode(&mut input)?;
-        let ps = has_ps.then(|| StageRecord::decode(&mut input)).transpose()?;
-        let store_ids = if v2 {
+        let mut vs = StageRecord::decode(&mut input)?;
+        let mut ps = has_ps.then(|| StageRecord::decode(&mut input)).transpose()?;
+        let store_ids = if magic != PROGRAM_MAGIC_V1 {
             let text = std::str::from_utf8(input.bytes(native::MAX_NATIVE_BYTES)?).map_err(|_| "invalid shader store id text")?;
             native::decode(text)?
         } else {
             native::legacy()
         };
+        if magic == PROGRAM_MAGIC {
+            vs.decode_write_bits(&mut input)?;
+            if let Some(ps) = &mut ps {
+                ps.decode_write_bits(&mut input)?;
+            }
+        }
         input.end()?;
         let program = Self { vs, ps, push, sgpr_pc, flags, bindings, store_ids };
         program.validate()?;
@@ -290,10 +351,14 @@ impl Program {
         match read_limited(&path, MAX_PROGRAM_BYTES) {
             Ok(bytes) => {
                 let old = Self::decode(&bytes)?;
-                if (&old.vs, &old.ps, old.push, old.sgpr_pc, old.flags, &old.bindings)
-                    != (&self.vs, &self.ps, self.push, self.sgpr_pc, self.flags, &self.bindings)
+                if (old.ps.is_some(), old.push, old.sgpr_pc, old.flags, &old.bindings)
+                    != (self.ps.is_some(), self.push, self.sgpr_pc, self.flags, &self.bindings)
                 {
                     return Err("different program data for the same pair ID".into());
+                }
+                self.vs.merge_write_bits(old.vs)?;
+                if let Some((stage, saved)) = self.ps.as_mut().zip(old.ps) {
+                    stage.merge_write_bits(saved)?;
                 }
                 self.store_ids.extend(old.store_ids);
             }

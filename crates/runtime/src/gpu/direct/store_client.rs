@@ -1,6 +1,7 @@
 //! First-sight lookup for the packet consumer.
 
 use super::super::readers::{PacketHeader, packet_header};
+use super::bindings::StageResourceFacts;
 use super::store::PreparedObjects;
 use super::store_id::{MrtClasses, RegisteredStage, StoreId, Unformed};
 
@@ -64,6 +65,13 @@ pub(in crate::gpu::native_pass) fn resolve(
 
 pub(in crate::gpu::native_pass) fn objects(handle: u16) -> Option<PreparedObjects> {
     crate::gpu::vk::try_ctx()?.direct.as_ref()?.store.as_ref()?.lookup_handle(handle)
+}
+
+/// Saved resource facts for the stage plan, indexed by the translator's plan order.
+pub(in crate::gpu::native_pass) fn resource_facts(
+    handle: u16,
+) -> Option<(StageResourceFacts<'static>, Option<StageResourceFacts<'static>>)> {
+    crate::gpu::vk::try_ctx()?.direct.as_ref()?.store.as_ref()?.resource_facts(handle)
 }
 
 #[cfg(test)]

@@ -29,6 +29,7 @@ pub(in crate::gpu::native_pass::direct) fn sample() -> Program {
             code,
             spec: spec.into(),
             spirv_hash: 0x1234,
+            write_bits: None,
         },
         ps: None,
         push: false,
@@ -42,12 +43,21 @@ pub(in crate::gpu::native_pass::direct) fn sample() -> Program {
 #[test]
 fn codec_round_trip_and_bad_checksum() {
     let mut pair = sample();
+    pair.vs.write_bits = Some(vec![
+        ResourceWriteBits { written: false, global: Some(false) },
+        ResourceWriteBits { written: true, global: Some(true) },
+    ]);
     let mut ps = sample().vs;
     ps.spec = ps.spec.replacen("s1 v ", "s1 f ", 1);
+    ps.write_bits = Some(vec![ResourceWriteBits { written: true, global: None }]);
     pair.ps = Some(ps);
     pair.bindings.push(Binding { slot: 1, kind: 7, count: 2, stages: 1 });
     let mut bytes = pair.encode().unwrap();
     assert_eq!(Program::decode(&bytes).unwrap(), pair);
+    let mut invalid = bytes[..bytes.len() - 8].to_vec();
+    *invalid.last_mut().unwrap() = 6;
+    seal(&mut invalid);
+    assert_eq!(Program::decode(&invalid).unwrap_err(), "invalid resource write bits");
     bytes[8] ^= 1;
     assert_eq!(Program::decode(&bytes).unwrap_err(), "bad checksum");
     pair.vs.code[0] ^= 1;
@@ -76,7 +86,7 @@ fn store_ids_round_trip_in_records_and_both_manifest_spellings() {
     let current = text.replace("native=", "store_ids=");
     assert_eq!(fs::read_to_string(dir.0.join("manifest.txt")).unwrap(), current);
     assert_eq!(Manifest::parse(&current).unwrap().complete(family).unwrap()[0].store_ids, row.store_ids);
-    assert!(encoded.starts_with(b"DSA7P002"));
+    assert!(encoded.starts_with(b"DSA7P003"));
 
     if let Some(path) = std::env::var_os("DS_C2S_BOOT4_CAPTURE") {
         let path = PathBuf::from(path);
@@ -85,22 +95,59 @@ fn store_ids_round_trip_in_records_and_both_manifest_spellings() {
         assert_eq!(rows.len(), 2);
         for row in rows {
             let program = tool::read_program(&path, row).unwrap();
-            assert!(program.ps.is_some());
+            assert_eq!(program.vs.write_bits, None);
+            assert_eq!(program.ps.as_ref().unwrap().write_bits, None);
             assert_eq!(program.store_ids, NativeTags::from([NativeTag::Unformed(
                 crate::gpu::native_pass::direct::store_id::Unformed::EarlyOk,
             )]));
         }
     }
 
+    // The sample has one absent table (one byte) after the shader store ids.
     let mut old = encoded;
+    old.truncate(old.len() - 1 - 8);
+    old[..8].copy_from_slice(PROGRAM_MAGIC_V2);
+    seal(&mut old);
+    let v2 = Program::decode(&old).unwrap();
+    assert_eq!(v2, stored);
+    assert_eq!(v2.vs.write_bits, None);
     old.truncate(old.len() - tags.len() - 4 - 8);
     old[..8].copy_from_slice(PROGRAM_MAGIC_V1);
     seal(&mut old);
-    assert_eq!(Program::decode(&old).unwrap().store_ids, native::legacy());
+    let v1 = Program::decode(&old).unwrap();
+    assert_eq!(v1.store_ids, native::legacy());
+    assert_eq!(v1.vs.write_bits, None);
 
     let ps = "k1:000000000000000b:0000000000000016:1:0:1.00000002.00000003.1.4.180:--f-----:0";
     assert_eq!(native::encode(&native::decode(ps).unwrap()), ps);
     assert!(native::decode(&ps.replace("--f-----:0", "--------:0")).is_err());
+}
+
+#[test]
+fn recapture_adds_bits_without_changing_the_record_id_or_losing_them_on_rewrite() {
+    let dir = Temp::new();
+    let legacy = sample();
+    let id = legacy.id();
+    let path = dir.0.join("programs").join(format!("{id:016x}.a7p"));
+    fs::create_dir(path.parent().unwrap()).unwrap();
+    let mut encoded = legacy.encode().unwrap();
+    encoded.truncate(encoded.len() - 1 - 8);
+    encoded[..8].copy_from_slice(PROGRAM_MAGIC_V2);
+    seal(&mut encoded);
+    fs::write(&path, encoded).unwrap();
+
+    let mut fresh = sample();
+    let bits = vec![ResourceWriteBits { written: true, global: Some(false) }];
+    fresh.vs.write_bits = Some(bits.clone());
+    assert_eq!(fresh.id(), id);
+    fresh.write(&dir.0).unwrap();
+    assert_eq!(Program::read(&dir.0, id).unwrap().vs.write_bits.as_deref(), Some(bits.as_slice()));
+
+    legacy.write(&dir.0).unwrap();
+    let mut conflict = sample();
+    conflict.vs.write_bits = Some(vec![ResourceWriteBits { written: false, global: Some(false) }]);
+    assert_eq!(conflict.write(&dir.0).unwrap_err(), "different program data for the same pair ID");
+    assert_eq!(Program::read(&dir.0, id).unwrap().vs.write_bits, Some(bits));
 }
 
 #[test]

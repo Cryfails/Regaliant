@@ -33,6 +33,7 @@ pub trait ProgramSource {
 
 #[derive(Clone, Copy)]
 pub struct StagePlan<'a> {
+    pub code_hash: u64,
     pub dwords: u16,
     /// Byte offset in the two-dword push constant range, 0 for VS, 4 for FS.
     pub sgpr_pc: u8,
@@ -76,6 +77,25 @@ pub struct ResourceRead {
     pub location: ResourceLocation,
     pub binding: u32,
     pub info_dst: Option<u16>,
+    /// None when the capture predates resource write metadata.
+    pub written: Option<bool>,
+    /// Some(false) is Buffer, Some(true) is Global.
+    pub global: Option<bool>,
+}
+
+/// Class P facts in translation-plan order, before mapping to descriptor slots.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ResourceWriteBits {
+    pub written: bool,
+    /// None for resources other than Buffer and Global.
+    pub global: Option<bool>,
+}
+
+#[derive(Clone, Copy)]
+pub struct StageResourceFacts<'a> {
+    pub code_hash: u64,
+    /// None means this stage has no captured metadata, even if it binds resources.
+    pub write_bits: Option<&'a [ResourceWriteBits]>,
 }
 
 #[derive(Clone, Copy)]

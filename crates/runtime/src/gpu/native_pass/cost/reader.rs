@@ -873,7 +873,8 @@ fn render_packet_cost(
     let _ = writeln!(out, "NPASS PACKET_THREADS label={label} largest_walk_us={largest_walk_us} largest_handover_us={largest_handover_us}");
     if super::super::report::packet_only_label(label) {
         let price = e1_balanced.then(|| {
-            m0_us(delta(E1_PROBE + 3)?, delta(E1_PROBE + 1)?, pair, tsc_hz, flips, complete)
+            let probes = delta(E1_PROBE + 1)?;
+            m0_us(delta(E1_PROBE + 3)?, probes, pair, tsc_hz, flips, complete && probes != 0)
         }).flatten();
         let including = m0.zip(price).map(|(m0, price)| m0 + price);
         let format_us = |value: Option<f64>| value.map_or_else(|| "unavailable".into(), |us| us.to_string());

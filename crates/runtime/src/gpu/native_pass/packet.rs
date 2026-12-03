@@ -2095,74 +2095,78 @@ pub(super) fn e1_probe_cut(epoch: u64) -> [u64; 4] {
     [started.load(Acquire), completed, bytes, ticks]
 }
 
-pub(super) fn walk_open(section: u64, draw: u64, context: u64, rsp: u64, mask_kind: impl FnOnce() -> (u64, u32)) {
+pub(super) fn walk_open(section: u64, draw: u64, context: u64, rsp: u64, mask: impl FnOnce() -> u64) {
     let active = epoch();
     if active == 0 || super::report::scored_epoch() != Some(active) { return; }
-    let Some(pool) = POOL.get() else { return; };
-    walk_open_for_epoch(pool, Memory::current(), active, section, draw, context, rsp, mask_kind);
+    walk_open_for_epoch(|| POOL.get().map(Arc::as_ref), Memory::current, active, section, draw, context, rsp, mask);
 }
 
-fn walk_open_for_epoch(pool: &Pool, memory: Memory<'_>, active: u64, section: u64, draw: u64,
-    context: u64, rsp: u64, mask_kind: impl FnOnce() -> (u64, u32),
+fn walk_open_for_epoch<'a>(pool: impl FnOnce() -> Option<&'a Pool>, memory: impl FnOnce() -> Memory<'a>,
+    active: u64, section: u64, draw: u64, context: u64, rsp: u64, mask: impl FnOnce() -> u64,
 ) {
-    let settings = ACTIVE.load(Relaxed);
-    if settings & WINDOW_BITS != active { return; }
-    let witness = if settings & PACKET_ONLY != 0 {
-        let (mask, kind) = mask_kind();
-        if kind == 0 {
-            let [started, probes, bytes, ticks] = &pool.totals.e1_probe;
-            started.fetch_add(1, Relaxed);
-            let mut read_bytes = 0;
-            let clock = reader::SiteClock::start(true).unwrap();
-            let witness = probe_empty(&memory, section, mask, &mut read_bytes);
-            let elapsed = clock.finish();
-            if epoch() == active {
-                bytes.fetch_add(read_bytes, Relaxed);
-                ticks.fetch_add(elapsed, Relaxed);
-                probes.fetch_add(1, Release);
-            }
-            witness
-        } else { None }
-    } else { None };
-
     let _cost = PacketTimer::start(Phase::PacketOpen, active);
+    let Some(pool) = pool() else { return; };
     pool.totals.profile.open_calls.fetch_add(1, Relaxed);
     let mut profile = CallerTiming::new(active, true);
-    let memory = memory.with_legacy(settings & LEGACY_READS != 0);
+    let settings = ACTIVE.load(Relaxed);
+    if settings & WINDOW_BITS != active { return; }
+    let memory = memory().with_legacy(settings & LEGACY_READS != 0);
     if memory.legacy && armed_ro_reads(settings, active) {
-        walk_open_legacy(pool, memory, active, section, draw, context, rsp, witness, &mut profile);
+        walk_open_legacy(pool, memory, active, section, draw, context, rsp, mask, &mut profile);
     } else {
-        walk_open_from(pool, memory, active, section, draw, context, rsp, witness, None, &mut profile);
+        walk_open_from(pool, memory, active, section, draw, context, rsp, mask, None, &mut profile);
     }
+}
+
+fn timed_empty_probe(pool: &Pool, memory: &Memory<'_>, active: u64, section: u64, mask: impl FnOnce() -> u64,
+    profile: &mut CallerTiming,
+) -> Option<EmptyWitness> {
+    let [started, probes, bytes, ticks] = &pool.totals.e1_probe;
+    started.fetch_add(1, Relaxed);
+    let mut read_bytes = 0;
+    let clock = reader::SiteClock::start(true).unwrap();
+    let witness = probe_empty(memory, section, mask(), &mut read_bytes);
+    let elapsed = clock.finish_excluded();
+    profile.excluded_probe_ticks = elapsed;
+    if epoch() == active {
+        bytes.fetch_add(read_bytes, Relaxed);
+        ticks.fetch_add(elapsed, Relaxed);
+        probes.fetch_add(1, Release);
+    }
+    witness
 }
 
 #[inline(never)]
 fn walk_open_legacy(
     pool: &Pool, memory: Memory<'_>, active: u64, section: u64, draw: u64, context: u64, rsp: u64,
-    witness: Option<EmptyWitness>, profile: &mut CallerTiming,
+    mask: impl FnOnce() -> u64, profile: &mut CallerTiming,
 ) {
     let clock = reader::SiteClock::start(site_timers(active));
     let mut pages = FaultedPages::new();
     if let Some(clock) = clock {
         pool.totals.profile.faulted_init_ticks.fetch_add(clock.finish(), Relaxed);
     }
-    walk_open_from(pool, memory, active, section, draw, context, rsp, witness, Some(&mut pages), profile);
+    walk_open_from(pool, memory, active, section, draw, context, rsp, mask, Some(&mut pages), profile);
 }
 
 fn walk_open_from(
     pool: &Pool, memory: Memory<'_>, active: u64, section: u64, draw: u64, context: u64, rsp: u64,
-    witness: Option<EmptyWitness>, legacy_pages: Option<&mut FaultedPages>, profile: &mut CallerTiming,
+    mask: impl FnOnce() -> u64, legacy_pages: Option<&mut FaultedPages>, profile: &mut CallerTiming,
 ) {
-    let armed_ro_reads = armed_ro_reads(ACTIVE.load(Relaxed), active);
-    let (producer, encoder, cb, bounds) = {
+    let settings = ACTIVE.load(Relaxed);
+    let armed_ro_reads = armed_ro_reads(settings, active);
+    let (producer, encoder, cb, bounds, witness) = {
         // Every refused precheck exits before a walk is admitted.
         let probe = if armed_ro_reads { memory.with_armed(pool, active, legacy_pages.as_deref()) } else { memory };
         if !probe.read::<4>(draw, 0x20).is_some_and(|kind| dword(&kind, 0) == 0) { return; }
+        let witness = if settings & PACKET_ONLY != 0 && settings & WINDOW_BITS == active {
+            timed_empty_probe(pool, &memory, active, section, mask, profile)
+        } else { None };
         let Some(producer) = super::span::producer() else { return; };
         let Some(encoder) = probe.u64(context, 0) else { return; };
         let Some(cb) = probe.u64(encoder, 0) else { return; };
         let Ok(bounds) = Bounds::read(&probe, cb) else { return; };
-        (producer, encoder, cb, bounds)
+        (producer, encoder, cb, bounds, witness)
     };
     let Some(frame) = rsp.checked_sub(8) else { return; };
     pool.producer(producer, true, |index, state| {
@@ -2402,18 +2406,19 @@ pub(super) fn member(cb: u64, draw: u64, bit: u64, frame: u64, offset: u32, modi
 
 struct CallerTiming {
     clock: Option<reader::SiteClock>,
+    excluded_probe_ticks: u64,
     open: bool,
 }
 
 impl CallerTiming {
     fn new(epoch: u64, open: bool) -> Self {
-        Self { clock: reader::SiteClock::start(site_timers(epoch)), open }
+        Self { clock: reader::SiteClock::start(site_timers(epoch)), excluded_probe_ticks: 0, open }
     }
 
     fn finish(&mut self, caller: &Caller) {
         if let Some(clock) = self.clock.take() {
             let ticks = if self.open { &caller.open_ticks } else { &caller.exit_ticks };
-            ticks.fetch_add(clock.finish(), Relaxed);
+            ticks.fetch_add(clock.finish().saturating_sub(self.excluded_probe_ticks), Relaxed);
         }
     }
 }
@@ -6017,7 +6022,8 @@ mod tests {
         fn open(&self, memory: Memory<'_>) {
             let active = epoch();
             if active == 0 { return; }
-            walk_open_for_epoch(self.pool(), memory, active, self.section, self.kind, self.context, self.frame + 8, || (self.mask(), 0));
+            walk_open_for_epoch(|| Some(self.pool()), || memory, active,
+                self.section, self.kind, self.context, self.frame + 8, || self.mask());
         }
 
         fn visibility(&self, count: u16, bits: u64) {
@@ -6063,6 +6069,67 @@ mod tests {
             let (field, value) = word.split_once('=')?;
             (field == *key).then(|| value.parse().unwrap())
         }).unwrap()).collect()
+    }
+
+    #[test]
+    fn e1_probe_uses_checked_draw_kind() {
+        e1_test("e1_probe_uses_checked_draw_kind", |f| {
+            f.arm(true, false);
+            f.bind(CASCADE);
+            f.visibility(1, 0);
+            super::super::report::score_fixture_entry(FIXTURE_EPOCH);
+            let mut regs = [0u64; 16];
+            regs[1] = f.context;
+            regs[2] = f.kind;
+            regs[4] = f.frame + 8 - (0x80 + 11 * 8);
+            regs[6] = f.mask();
+            regs[7] = f.section;
+            regs[11] = 7;
+            super::super::span::walk_entry_hook(regs.as_ptr(), 0);
+            assert_eq!(f.pool().totals.e1_probe[1].load(Relaxed), 1,
+                "a checked kind-zero draw must probe with nonzero R11D");
+            assert_eq!(f.open_walk().empty_caller, EmptyCaller::Expected);
+            f.exit();
+
+            regs[11] = 0;
+            f.put(f.kind + 0x20, &2u32.to_le_bytes());
+            super::super::span::walk_entry_hook(regs.as_ptr(), 0);
+            regs[2] = 0;
+            super::super::span::walk_entry_hook(regs.as_ptr(), 0);
+            assert_eq!(f.pool().totals.e1_probe[1].load(Relaxed), 1);
+            assert_eq!(f.pool().totals.opened.load(Relaxed), 1);
+        });
+    }
+
+    #[test]
+    fn e1_packet_open_times_lookup_and_excludes_probe() {
+        e1_test("e1_packet_open_times_lookup_and_excludes_probe", |f| {
+            f.arm(true, false);
+            f.bind(CASCADE);
+            f.visibility(1, 0);
+            let kind_reads = Cell::new(0);
+            let [hits, raw, reads, bytes, extras] = reader::packet_open_fixture(FIXTURE_EPOCH, |tick| {
+                let copy = |at, bytes: &mut [u8]| {
+                    if at == f.kind + 0x20 { kind_reads.set(kind_reads.get() + 1); }
+                    if at == f.section + 0x64 || at == f.mask() { tick(); }
+                    f.copy(at, bytes)
+                };
+                walk_open_for_epoch(|| {
+                    tick();
+                    reader::np12_fixture_copy(5);
+                    Some(f.pool())
+                }, || {
+                    tick();
+                    reader::np12_fixture_copy(7);
+                    Memory::fixture(&copy)
+                }, FIXTURE_EPOCH, f.section, f.kind, f.context, f.frame + 8, || f.mask());
+            });
+            assert_eq!([reads, bytes], [2, 12], "pool lookup and mapping load belong to PacketOpen");
+            assert_eq!([hits, raw, extras], [1, 4, 0], "the enclosed E1 clock interval stays out of B7");
+            assert_eq!(f.pool().totals.e1_probe[3].load(Relaxed), 3);
+            assert_eq!(kind_reads.get(), 1, "probe and admission share the checked draw-kind read");
+            f.exit();
+        });
     }
 
     #[test]

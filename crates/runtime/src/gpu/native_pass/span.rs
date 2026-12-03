@@ -1370,7 +1370,7 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
     if GATE.load(Relaxed) & PACKET_WALKS != 0 {
         if let Some(rsp) = saved(regs, 4).checked_add(SAVED_RSP_BIAS) {
             super::packet::walk_open(saved(regs, 7), saved(regs, 2), saved(regs, 1), rsp,
-                || (saved(regs, 6), saved(regs, 11) as u32));
+                || saved(regs, 6));
         }
         if super::packet::only() { return; }
     }

@@ -493,6 +493,14 @@ pub(super) fn scored_epoch() -> Option<u64> {
     scored_epoch_for(false)
 }
 
+#[cfg(test)]
+pub(super) fn score_fixture_entry(epoch: u64) {
+    // Used in an isolated child with no live flight recorder.
+    FIRST.store(0, Ordering::Relaxed);
+    LAST.store(1, Ordering::Relaxed);
+    EPOCH.store(epoch, Ordering::Release);
+}
+
 pub(super) fn handover_epoch() -> Option<u64> {
     scored_epoch_for(true)
 }

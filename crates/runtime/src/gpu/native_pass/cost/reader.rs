@@ -439,6 +439,14 @@ impl SiteClock {
         packet_counters(|count| count.extra_pairs += 1);
         ticks
     }
+
+    pub(in crate::gpu::native_pass) fn finish_excluded(self) -> u64 {
+        let ticks = packet_tick().saturating_sub(self.0);
+        // The separate interval includes its pair. Subtract it once from the
+        // enclosing packet phase, without charging an extra pair there.
+        packet_counters(|count| count.children += ticks);
+        ticks
+    }
 }
 
 // DIAG-NP11B section 4 C3 specifies 11 sites plus the seven base phases.
@@ -575,6 +583,22 @@ pub(in crate::gpu::native_pass) fn np12_phase_fixture<T>(run: impl FnOnce() -> T
     });
     FIXTURE_TICK.with(|clock| clock.set(prior));
     (result, [1, raw, reads, bytes, armed, sites])
+}
+
+#[cfg(test)]
+pub(in crate::gpu::native_pass) fn packet_open_fixture(epoch: u64, run: impl FnOnce(fn() -> u64)) -> [u64; 5] {
+    // The calling fixture runs in its own process.
+    prepare(epoch, 1, false, None);
+    DIVERSION_EPOCH.store(epoch, Relaxed);
+    FIXTURE_TICK.with(|clock| clock.set(Some(100)));
+    run(packet_tick);
+    let row = &PHASES[Phase::PacketOpen as usize].0;
+    let result = [1, 4, 5, 6].map(|word| row[word].load(Relaxed));
+    let extra = EXTRA_TIMER_PAIRS.load(Relaxed);
+    FIXTURE_TICK.with(|clock| clock.set(None));
+    DIVERSION_EPOCH.store(0, Relaxed);
+    stop();
+    [result[0], result[1], result[2], result[3], extra]
 }
 
 #[cfg(test)]

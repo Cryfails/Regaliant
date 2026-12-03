@@ -162,7 +162,8 @@ impl CodeArena {
         if digest.finish() != source.code_hash {
             return Err(Unformed::CodeChanged);
         }
-        Ok(NativeRegistration { stage: source.stage, code: span })
+        // A retry can reuse a larger reservation. Publish only the bytes copied.
+        Ok(NativeRegistration { stage: source.stage, code: CodeSpan { len: offset, ..span } })
     }
 
     fn matches(&self, span: CodeSpan, words: &[u32]) -> bool {

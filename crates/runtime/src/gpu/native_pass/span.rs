@@ -1818,6 +1818,8 @@ pub(in crate::gpu) fn seal_submission(
         };
         drop(_witness_cost);
         if let Some(predicted) = &mut walk.predicted {
+            // Order receipts are bound by lane 1 on the integration branch.
+            let _ = super::readers::cull::seal(walk.id.epoch, None);
             let meter = _cost.is_some().then(|| ReadMeter::new(Group::SealSubmit));
             let reader = WalkMemory::new(book, mapping, meter);
             let read = |at, bytes: &mut [u8]| reader.copy(at, bytes);

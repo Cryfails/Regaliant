@@ -78,12 +78,13 @@ pub(in crate::gpu::native_pass) enum Phase {
     Submission,
     ShaderInsert,
     ShaderBindMiss,
+    CullSeal,
 }
 
 impl Phase {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::EntrySnapshot, Self::MemberVersion, Self::Projection, Self::Submission,
-        Self::ShaderInsert, Self::ShaderBindMiss,
+        Self::ShaderInsert, Self::ShaderBindMiss, Self::CullSeal,
     ];
     fn name(self) -> &'static str {
         match self {
@@ -93,6 +94,7 @@ impl Phase {
             Self::Submission => "reader_submission",
             Self::ShaderInsert => "reader_shader_insert",
             Self::ShaderBindMiss => "reader_shader_bind_miss",
+            Self::CullSeal => "reader_cull_seal",
         }
     }
 }
@@ -266,6 +268,7 @@ impl Drop for HandlerTimer {
 }
 
 pub(in crate::gpu::native_pass) struct Window {
+    pub(in crate::gpu::native_pass) cull_join: bool,
     pub(in crate::gpu::native_pass) edges: Option<(u64, u64)>,
     pub(in crate::gpu::native_pass) complete: bool,
     pub(in crate::gpu::native_pass) eligible: u64,
@@ -324,6 +327,7 @@ pub(super) fn render(
     let us = |ticks: u64, hz: u64| ticks as f64 * 1_000_000.0 / hz as f64;
     let mut phase_ticks = [None; Phase::ALL.len()];
     for phase in Phase::ALL {
+        if matches!(phase, Phase::CullSeal) && !window.cull_join { continue; }
         let i = phase as usize;
         let base = PHASE_BASE + i * PHASE_WORDS;
         let measured = valid && hz != 0 && balanced(base, base + 1) && delta(base).is_some();

@@ -1,3 +1,4 @@
+pub(super) mod cull;
 mod sites;
 mod state;
 
@@ -101,13 +102,13 @@ reader_groups! {
 }
 
 fn site_groups() -> impl Iterator<Item = Sites> {
-    std::iter::once(lifetime_sites()).chain(GROUPS.iter().map(|group| (group.sites)()))
+    std::iter::once(lifetime_sites()).chain(GROUPS.iter().map(|group| (group.sites)())).chain(std::iter::once(cull::sites()))
 }
 
 fn optional_callers(rva: u64) -> &'static [Fingerprint] {
     match rva {
         0xa23f00 => indirect::diagnostic::CALLERS,
-        _ => &[],
+        _ => cull::callers(rva),
     }
 }
 

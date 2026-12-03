@@ -311,6 +311,12 @@ pub(in crate::gpu::native_pass) struct RecordCopy {
     reaching: Publication,
 }
 
+impl RecordCopy {
+    pub(super) fn publication_generation(self) -> u64 {
+        self.reaching.generation
+    }
+}
+
 struct Slot {
     current: Option<Publication>,
     retired: Option<(u64, u64, u64)>,

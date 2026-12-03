@@ -196,9 +196,21 @@ fn arm_intervals(intervals: &str) -> Result<usize, &'static str> {
 }
 
 pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
+    arm_with_cull_join(label, intervals, false)
+}
+
+pub(crate) fn arm_with_cull_join(label: &str, intervals: &str, cull_join: bool) -> Result<(), &'static str> {
     let intervals = arm_intervals(intervals)?;
     require_measurement()?;
     let (label, level, rcs, sample, reader_capture, reader_disables) = arm_settings(label).ok_or(USAGE)?;
+    if cull_join && (!reader_capture || level != 1) {
+        return Err("cull_join requires the level 1 reader arm");
+    }
+    let reader_disables = if cull_join { reader_disables } else {
+        const DISABLES: &[u64] = &[0xab629c, 0xa23f00, 0x1d0cc32, 0x1d10b90,
+            readers::cull::ROOTS[0], readers::cull::ROOTS[1]];
+        DISABLES
+    };
     if level == 3 && intervals != SHORT_INTERVALS {
         return Err(USAGE);
     }
@@ -261,6 +273,7 @@ pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
         hook_stack::arm(epoch as u32);
     }
     super::statefn::arm(epoch, level);
+    readers::cull::arm(epoch, cull_join);
     readers::arm(epoch, reader_capture && level == 1, level == 1, reader_disables);
     Ok(())
 }
@@ -274,7 +287,7 @@ pub(super) fn readers_off(finish: impl FnOnce()) {
 }
 
 pub(crate) const USAGE: &str =
-    "usage: npass reset | npass arm <X|A|H|A2|L|A3|P|A4|O1|O2|O3|S> <8|128> | npass report";
+    "usage: npass reset | npass arm <X|A|H|A2|L|A3|P|A4|O1|O2|O3|S> <8|128> | npass report | npass arm L <8|128> cull_join=<0|1>";
 
 fn require_measurement() -> Result<(), &'static str> {
     if flightrec::measurement_owned_by(flightrec::MeasurementOwner::NativePass) {
@@ -604,6 +617,7 @@ impl Window {
         self.render_upper(first, last, entered, closed, &mut out);
         render_late(&mut out, self.label, self.epoch);
         super::statefn::render(self.label, self.epoch, self.intervals, self.level, &mut out);
+        readers::cull::render(&mut out, self.label, self.epoch);
         let sampled = sampled_count(eligible, self.sample);
         let mut comparison = String::new();
         let comparison_cost = super::compare::render(
@@ -618,6 +632,7 @@ impl Window {
             pair_ticks: self.pair_ticks,
             report_ticks: if sampled == 0 { 0 } else { comparison_cost.ticks },
             reader: self.reader_capture.then_some(reader_cost::Window {
+                cull_join: readers::cull::armed(self.epoch),
                 edges: cuts.as_ref().map(|_| (first, last)),
                 complete: complete && entered == closed,
                 eligible,

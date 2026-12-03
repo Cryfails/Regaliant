@@ -22,7 +22,7 @@
 use ::native::pm4::{self, Command, DrawState, Regs, Space, Walk};
 use ::native::record::{Memory, Outcome, Registry, View, Writer};
 use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -53,37 +53,46 @@ thread_local! {
     static SPANS: std::cell::RefCell<Spans> = const { std::cell::RefCell::new(Spans { at: [(0, 0); 8], next: 0, generation: u64::MAX }) };
 }
 
+/// Whether guest memory [addr, addr + n) can be read now (the readable spans this thread found
+/// last first, `Spans`).
+fn guest_known(addr: u64, n: u64) -> bool {
+    if addr == 0 {
+        return false;
+    }
+    let end = addr.saturating_add(n);
+    let generation = crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire);
+    let known = SPANS.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.generation != generation {
+            *c = Spans { at: [(0, 0); 8], next: 0, generation };
+        }
+        c.at.iter().any(|&(s, e)| addr >= s && end <= e)
+    });
+    if !known {
+        if !crate::gpu::cp::guest_readable(addr, n) {
+            return false;
+        }
+        if let Some((s, e)) = crate::mem::readable_span(addr) {
+            if end <= e {
+                SPANS.with(|c| {
+                    let mut c = c.borrow_mut();
+                    if c.generation == generation {
+                        let k = c.next;
+                        c.at[k] = (s, e);
+                        c.next = (k + 1) % 8;
+                    }
+                });
+            }
+        }
+    }
+    true
+}
+
 impl Memory for Guest {
     fn read(&mut self, addr: u64, out: &mut [u32]) -> bool {
         let n = 4 * out.len() as u64;
-        if addr == 0 {
+        if !guest_known(addr, n) {
             return false;
-        }
-        let end = addr.saturating_add(n);
-        let generation = crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire);
-        let known = SPANS.with(|c| {
-            let mut c = c.borrow_mut();
-            if c.generation != generation {
-                *c = Spans { at: [(0, 0); 8], next: 0, generation };
-            }
-            c.at.iter().any(|&(s, e)| addr >= s && end <= e)
-        });
-        if !known {
-            if !crate::gpu::cp::guest_readable(addr, n) {
-                return false;
-            }
-            if let Some((s, e)) = crate::mem::readable_span(addr) {
-                if end <= e {
-                    SPANS.with(|c| {
-                        let mut c = c.borrow_mut();
-                        if c.generation == generation {
-                            let k = c.next;
-                            c.at[k] = (s, e);
-                            c.next = (k + 1) % 8;
-                        }
-                    });
-                }
-            }
         }
         unsafe { std::ptr::copy_nonoverlapping(addr as *const u8, out.as_mut_ptr() as *mut u8, n as usize) };
         true
@@ -206,22 +215,86 @@ fn view_age() -> u64 {
     *N.get_or_init(|| std::env::var("DS_NATIVE_VIEW_AGE").ok().and_then(|v| v.parse().ok()).unwrap_or(300).max(16))
 }
 
+/// A T#'s view as the registry keys it, worked out without the registry: its identity, the view
+/// with the T#'s own class, and the image's base (its owner's, `engine::owner`).
+fn image_key(raw: &[u32; 8], view: View) -> ([u32; 8], View, u64) {
+    // (The view's class the T#'s own, an integer image read and written as one; the executor
+    // types the modules by it (`exec::Run::image_classes`). The fixed float class made an R8_UINT
+    // storage image R8_UNORM, and the tile counts stored into it zeros.)
+    let mut view = view;
+    if let Some(k) = crate::gpu::images::Images::key_of(&crate::gpu::desc::Tsharp::decode(raw)) {
+        view.class = super::images::natural_class(k.format);
+    }
+    // (Keyed by identity: the streaming feedback's bits rotate every frame.)
+    let t = ::native::record::image_identity(raw);
+    let base = ((t[0] as u64) << 8) | (((t[1] & 0xFF) as u64) << 40);
+    (t, view, base)
+}
+
 impl Registry for IdRegistry {
     fn image(&mut self, raw: &[u32; 8], view: View) -> Result<u32, String> {
-        // (The view's class the T#'s own, an integer image read and written as one; the
-        // executor types the modules by it (`exec::Run::image_classes`). The fixed float class
-        // made an R8_UINT storage image R8_UNORM, and the tile counts stored into it zeros.)
-        let mut view = view;
-        if let Some(k) = crate::gpu::images::Images::key_of(&crate::gpu::desc::Tsharp::decode(raw)) {
-            view.class = super::images::natural_class(k.format);
-        }
-        // (Keyed by identity: the streaming feedback's bits rotate every frame.)
-        let t = &::native::record::image_identity(raw);
+        let (t, view, base) = image_key(raw, view);
+        self.cmd_owners.push(crate::engine::owner(base));
+        self.image_keyed(raw, &t, view)
+    }
+    fn sampler(&mut self, s: &[u32; 4], compare: bool) -> Result<u32, String> {
+        self.sampler_of(s, compare)
+    }
+    fn address(&mut self, addr: u64, size: u64) -> Option<(u64, u64)> {
+        reg_address(addr, size)
+    }
+    fn zero_page(&self) -> u64 {
+        0
+    }
+}
+
+/// The registry as the record workers use it (`rec_workers`): locked for each lookup instead of
+/// a whole record, the T#'s key worked out before the lock, the images' owners gathered for the
+/// record.
+struct SharedReg<'a> {
+    owners: &'a mut Vec<u8>,
+}
+
+impl Registry for SharedReg<'_> {
+    fn image(&mut self, raw: &[u32; 8], view: View) -> Result<u32, String> {
+        let (t, view, base) = image_key(raw, view);
+        self.owners.push(crate::engine::owner(base));
+        reg().image_keyed(raw, &t, view)
+    }
+    fn sampler(&mut self, s: &[u32; 4], compare: bool) -> Result<u32, String> {
+        reg().sampler_of(s, compare)
+    }
+    fn address(&mut self, addr: u64, size: u64) -> Option<(u64, u64)> {
+        reg_address(addr, size)
+    }
+    fn zero_page(&self) -> u64 {
+        0
+    }
+}
+
+/// A buffer's device address and the bytes from it the GPU's view of guest memory holds
+/// (`Registry::address`).
+fn reg_address(addr: u64, _size: u64) -> Option<(u64, u64)> {
+    // (The executor's span, `exec::SPAN_BASE`..`SPAN_END`: placing only main's span (up to
+    // 0x18_0000_0000) left out a program whose buffers lay above it at the gate, and its taint
+    // spread to ~280 programs every frame drawn: the scene unlit, run -163209.)
+    use super::exec::{SPAN_BASE, SPAN_END};
+    // (A null buffer, address 0: none of its bytes available, so that its reads are zeros and its
+    // writes go nowhere, as main runs it. Counted unplaced, its program was left out at the gate
+    // (b65ee39a31c6fa92, a buffer of 0x15000 bytes at 0) and the taint spread from it to ~280
+    // programs every frame drawn: the scene unlit, run -163925.)
+    if addr == 0 {
+        return Some((0, 0));
+    }
+    (SPAN_BASE..SPAN_END).contains(&addr).then(|| (addr, SPAN_END - addr))
+}
+
+impl IdRegistry {
+    /// The heap index of a T#'s view by its key (`image_key`).
+    fn image_keyed(&mut self, raw: &[u32; 8], t: &[u32; 8], view: View) -> Result<u32, String> {
         if self.census {
             self.frame_images.insert(*t);
         }
-        let base = ((t[0] as u64) << 8) | (((t[1] & 0xFF) as u64) << 40);
-        self.cmd_owners.push(crate::engine::owner(base));
         if !self.images.contains_key(&(*t, view)) {
             let base = t[0] as u64 | ((t[1] as u64 & 0xFF) << 32);
             if let Some(prev) = self.by_base.get(&base) {
@@ -249,7 +322,8 @@ impl Registry for IdRegistry {
         VIEWS_NEW.store(true, std::sync::atomic::Ordering::Release);
         Ok(i)
     }
-    fn sampler(&mut self, s: &[u32; 4], compare: bool) -> Result<u32, String> {
+
+    fn sampler_of(&mut self, s: &[u32; 4], compare: bool) -> Result<u32, String> {
         if let Some(&i) = self.samplers.get(&(*s, compare)) {
             return Ok(i);
         }
@@ -262,23 +336,6 @@ impl Registry for IdRegistry {
         self.new_samplers.push((i, *s, compare));
         VIEWS_NEW.store(true, std::sync::atomic::Ordering::Release);
         Ok(i)
-    }
-    fn address(&mut self, addr: u64, _size: u64) -> Option<(u64, u64)> {
-        // (The executor's span, `exec::SPAN_BASE`..`SPAN_END`: placing only main's span (up to
-        // 0x18_0000_0000) left out a program whose buffers lay above it at the gate, and its
-        // taint spread to ~280 programs every frame drawn: the scene unlit, run -163209.)
-        use super::exec::{SPAN_BASE, SPAN_END};
-        // (A null buffer, address 0: none of its bytes available, so that its reads are zeros and
-        // its writes go nowhere, as main runs it. Counted unplaced, its program was left out at
-        // the gate (b65ee39a31c6fa92, a buffer of 0x15000 bytes at 0) and the taint spread from
-        // it to ~280 programs every frame drawn: the scene unlit, run -163925.)
-        if addr == 0 {
-            return Some((0, 0));
-        }
-        (SPAN_BASE..SPAN_END).contains(&addr).then(|| (addr, SPAN_END - addr))
-    }
-    fn zero_page(&self) -> u64 {
-        0
     }
 }
 
@@ -466,6 +523,124 @@ enum PreStage {
     Raw { kind: u8, addr: u64, nuser: u16, user: Vec<u32> },
     /// A program made before that failed.
     Missing { kind: u8, addr: u64 },
+    /// Its record handed to a record worker (`rec_workers`): the walk takes it from the slot,
+    /// waiting where it is not written yet.
+    Pending { kind: u8, prog: &'static Prog, w: &'static Writer<'static>, addr: u64, nuser: u16, slot: std::sync::Arc<RecSlot> },
+}
+
+/// `DS_NATIVE_REC_WORKERS=<n>`: the records' pre-walk decodes and plans each submission and hands
+/// the records to write to `n` threads of their own (`rec_worker`), which write them beside it
+/// with the registry locked for each lookup (`SharedReg`); the walk takes each in order, waiting
+/// for one not written yet (`slot_wait`). Record writing was ~28 ms of the pre-walk's 34-42 a flip
+/// at the level load, the slowest stage there (run -232114). 0: the pre-walk writes them itself.
+fn rec_workers() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_NATIVE_REC_WORKERS").ok().and_then(|v| v.parse().ok()).unwrap_or(0).min(8))
+}
+
+/// A record handed to a record worker (`rec_workers`), filled once.
+#[derive(Default)]
+pub(super) struct RecSlot {
+    out: OnceLock<SlotOut>,
+}
+
+/// What a record worker made of a record: the record, or its user words where the writer failed
+/// (the walk then writes it and meets the error, `PreStage::Raw`).
+enum SlotOut {
+    Done(std::sync::Arc<PreRec>),
+    Failed(Vec<u32>),
+}
+
+/// A record for a record worker to write.
+struct RecJob {
+    slot: std::sync::Arc<RecSlot>,
+    w: &'static Writer<'static>,
+    addr: u64,
+    user: Vec<u32>,
+}
+
+/// The record workers' jobs, a batch at a time (`rec_jobs_flush`).
+static REC_JOBS: OnceLock<(parking_lot::Mutex<std::sync::mpsc::Sender<Vec<RecJob>>>, parking_lot::Mutex<std::sync::mpsc::Receiver<Vec<RecJob>>>)> = OnceLock::new();
+
+fn rec_jobs() -> &'static (parking_lot::Mutex<std::sync::mpsc::Sender<Vec<RecJob>>>, parking_lot::Mutex<std::sync::mpsc::Receiver<Vec<RecJob>>>) {
+    REC_JOBS.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        (parking_lot::Mutex::new(tx), parking_lot::Mutex::new(rx))
+    })
+}
+
+/// The record workers' busy time, and the walk's waits for their records: (ns busy, records
+/// written, waits, ns waited).
+static REC_WORKER_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// The record workers' host threads, for the guest profiler (`DS_PROFILE_EXEC=1`).
+pub static REC_WORKER_TIDS: [std::sync::atomic::AtomicU32; 8] = [const { std::sync::atomic::AtomicU32::new(0) }; 8];
+
+/// The records handed out so far (`PreState::jobs`) to the record workers.
+fn rec_jobs_flush(ps: &mut PreState) {
+    if !ps.jobs.is_empty() {
+        let _ = rec_jobs().0.lock().send(std::mem::take(&mut ps.jobs));
+    }
+}
+
+/// The record jobs handed out a batch at a time: a send each was a lock and a wake each.
+const JOB_BATCH: usize = 8;
+
+/// A record worker (`rec_workers`): writes the records handed to it, each into its slot.
+fn rec_worker(i: usize) {
+    use std::sync::atomic::Ordering;
+    crate::thread::pin_native();
+    REC_WORKER_TIDS[i].store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }, Ordering::Relaxed);
+    loop {
+        let batch = { rec_jobs().1.lock().recv() };
+        let Ok(batch) = batch else { return };
+        let t = super::exec::Tick::now();
+        let n = batch.len() as u64;
+        for mut j in batch {
+            let w = j.w;
+            let n = w.dwords();
+            let mut buf = vec![0u32; n];
+            let mut srcs = ::native::record::Sources::default();
+            let mut owners = Vec::new();
+            // (A writer's panic leaves the record to the walk instead of its slot empty for good.)
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| w.write_ex(&j.user, j.addr, &mut Guest, &mut SharedReg { owners: &mut owners }, &mut buf, Some(&mut srcs))));
+            let out = match r {
+                Ok(Ok(outcome)) => SlotOut::Done(std::sync::Arc::new(PreRec { addr: j.addr, user: std::mem::take(&mut j.user), rec: buf, srcs, outcome, owners })),
+                _ => SlotOut::Failed(std::mem::take(&mut j.user)),
+            };
+            let _ = j.slot.out.set(out);
+        }
+        REC_WORKER_STATS[0].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        REC_WORKER_STATS[1].fetch_add(n, Ordering::Relaxed);
+    }
+}
+
+/// A record worker's record once written: at once where it is, else spinning a while and then
+/// yielding (none waits long: the workers run ahead of the walk). None after 2 s (a worker gone).
+fn slot_wait(slot: &RecSlot) -> Option<&SlotOut> {
+    use std::sync::atomic::Ordering;
+    if let Some(o) = slot.out.get() {
+        return Some(o);
+    }
+    let t = super::exec::Tick::now();
+    let mut spins = 0u32;
+    let out = loop {
+        if let Some(o) = slot.out.get() {
+            break Some(o);
+        }
+        spins += 1;
+        if spins < 4096 {
+            std::hint::spin_loop();
+        } else {
+            if t.elapsed() > std::time::Duration::from_secs(2) {
+                break None;
+            }
+            std::thread::yield_now();
+        }
+    };
+    REC_WORKER_STATS[2].fetch_add(1, Ordering::Relaxed);
+    REC_WORKER_STATS[3].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    out
 }
 
 /// A command the records' pre-walk decoded, in its submission's order (`walk_list`).
@@ -499,18 +674,21 @@ fn pre_chunks() -> &'static (parking_lot::Mutex<std::sync::mpsc::Sender<(u64, Ve
 
 /// The pre-walk's commands so far handed to the walk (`last`: the submission's end).
 fn pre_send(ps: &mut PreState, last: bool) {
+    rec_jobs_flush(ps);
     let chunk = std::mem::take(&mut ps.list);
     let _ = pre_chunks().0.lock().send((ps.seq, chunk, last));
 }
 
-/// A record the pre-walk wrote: its program, user words, words, sources, outcome and image owners.
-struct PreRec {
-    addr: u64,
-    user: Vec<u32>,
-    rec: Vec<u32>,
-    srcs: ::native::record::Sources,
-    outcome: Outcome,
-    owners: Vec<u8>,
+/// A record: its program's address, user words, words, sources, outcome and image owners. The
+/// pre-walk's and the walk's own; the walk's ops carry it as it is (`exec::RecRef`), copying its
+/// words only where the executor changes them.
+pub(super) struct PreRec {
+    pub(super) addr: u64,
+    pub(super) user: Vec<u32>,
+    pub(super) rec: Vec<u32>,
+    pub(super) srcs: ::native::record::Sources,
+    pub(super) outcome: Outcome,
+    pub(super) owners: Vec<u8>,
 }
 
 /// The pre-walk's records by (submission, command, stage kind); its position, (submission << 24)
@@ -539,6 +717,14 @@ fn take_pre(idx: u32, kind: u8, addr: u64, user: &[u32], n: usize) -> Option<std
     }
     let r = PRE_RECS.lock().remove(&(seq, idx, kind))?;
     (r.addr == addr && r.user == user && r.rec.len() == n).then_some(r)
+}
+
+/// `DS_NATIVE_LIST_CHECK=1` (diagnosis): each record the walk takes from its list (the pre-walk's
+/// or a record worker's, `rec_workers`) written again by the walk and compared (`pre_check`; the
+/// counts in the pre-walk records' report).
+fn list_check_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_LIST_CHECK").ok().as_deref() == Some("1"))
 }
 
 /// `DS_NATIVE_PRE_RECORDS=check`: the pre-walk's record against the one the walk just wrote.
@@ -738,7 +924,7 @@ fn program(st: &mut State, kind: u8, addr: u64, user_sgprs: u16) -> Option<(&'st
     st.frame.new_progs += 1;
     st.progs.insert((addr, kind, user_sgprs), made);
     if prewalk_mode() != 0 {
-        PRE_PROGS.write().get_or_insert_with(HashMap::new).insert((addr, kind, user_sgprs), made);
+        PRE_PROGS.write().get_or_insert_with(Default::default).insert((addr, kind, user_sgprs), made);
     }
     made
 }
@@ -891,11 +1077,13 @@ fn record(st: &mut State, regs: &Regs, kinds: &[u8], cmd: Option<&Command>) -> u
                     f.views(nv, nsm);
                 }
             }
+            let pre = |outcome: Outcome| std::sync::Arc::new(PreRec { addr, user: user.to_vec(), rec: buf[..n].to_vec(), srcs, outcome, owners: owners.clone() });
             match (kind, &r, cmd) {
-                (0, Ok(o), Some(Command::Dispatch { groups, initiator })) => f.dispatch(dispatch_local(regs), regs.get(Space::Sh, 0x213), prog, w, user.to_vec(), addr, buf[..n].to_vec(), o, ::native::exec::Groups::Direct(*groups), *initiator, srcs),
-                (0, Ok(o), Some(Command::DispatchIndirect { addr: a, initiator })) => f.dispatch(dispatch_local(regs), regs.get(Space::Sh, 0x213), prog, w, user.to_vec(), addr, buf[..n].to_vec(), o, ::native::exec::Groups::Indirect(*a), *initiator, srcs),
+                (0, Ok(o), Some(Command::Dispatch { groups, initiator })) => f.dispatch(dispatch_local(regs), regs.get(Space::Sh, 0x213), prog, w, pre(*o), ::native::exec::Groups::Direct(*groups), *initiator),
+                (0, Ok(o), Some(Command::DispatchIndirect { addr: a, initiator })) => f.dispatch(dispatch_local(regs), regs.get(Space::Sh, 0x213), prog, w, pre(*o), ::native::exec::Groups::Indirect(*a), *initiator),
                 (0, _, _) => f.no_program(addr, || match &r { Err(e) => format!("its record not written: {e:?}"), Ok(_) => "not a dispatch command".to_string() }),
-                _ => f.stage(kind, prog, w, user.to_vec(), addr, buf[..n].to_vec(), r.as_ref().ok(), r.as_ref().err().map(|e| e.as_str()), srcs),
+                (_, Ok(o), _) => f.stage(kind, prog, w, pre(*o), None),
+                (_, Err(e), _) => f.stage(kind, prog, w, pre(Outcome::default()), Some(e.as_str())),
             }
         }
         st.buf = buf;
@@ -1298,20 +1486,28 @@ fn list_stage(st: &mut State, stage: PreStage, disp: Option<(::native::exec::Gro
     match stage {
         PreStage::Done { kind, prog, w, addr, rec } => {
             PRE_REC_STATS[0].fetch_add(1, Ordering::Relaxed);
+            if list_check_on() {
+                let mut buf = vec![0u32; w.dwords()];
+                let mut srcs = ::native::record::Sources::default();
+                let (r, owners) = {
+                    let mut g = reg();
+                    g.cmd_owners.clear();
+                    let r = w.write_ex(&rec.user, addr, &mut Guest, &mut *g, &mut buf, Some(&mut srcs));
+                    (r, g.cmd_owners.clone())
+                };
+                pre_check(&rec, &buf, &srcs, &r, &owners, kind, addr);
+            }
             add(st, &rec.outcome);
             if let Some(f) = st.exec.as_mut() {
                 f.image_owners(&rec.owners);
                 views(f);
-                // (The pre-walk's record moved into the op where the walk holds its last reference,
-                // not copied: the walk's copies and allocations were ~35% of its thread at the
-                // level load, run -155750.)
-                let (user, words, srcs, outcome) = match std::sync::Arc::try_unwrap(rec) {
-                    Ok(r) => (r.user, r.rec, r.srcs, r.outcome),
-                    Err(r) => (r.user.clone(), r.rec.clone(), r.srcs.clone(), r.outcome),
-                };
+                // (The pre-walk's record into the op as it is, shared with the ops naming the same
+                // one, `exec::RecRef`: copied here, the walk's copies and allocations were ~35% of
+                // its thread at the level load, run -155750.)
+                let _ = addr;
                 match disp {
-                    Some((groups, initiator, local, rsrc2)) => f.dispatch(local, rsrc2, prog, w, user, addr, words, &outcome, groups, initiator, srcs),
-                    None => f.stage(kind, prog, w, user, addr, words, Some(&outcome), None, srcs),
+                    Some((groups, initiator, local, rsrc2)) => f.dispatch(local, rsrc2, prog, w, rec, groups, initiator),
+                    None => f.stage(kind, prog, w, rec, None),
                 }
             }
         }
@@ -1341,12 +1537,40 @@ fn list_stage(st: &mut State, stage: PreStage, disp: Option<(::native::exec::Gro
             if let Some(f) = st.exec.as_mut() {
                 f.image_owners(&owners);
                 views(f);
+                let pre = |outcome: Outcome| std::sync::Arc::new(PreRec { addr, user, rec: buf, srcs, outcome, owners });
                 match (disp, &r) {
-                    (Some((groups, initiator, local, rsrc2)), Ok(o)) => f.dispatch(local, rsrc2, prog, w, user, addr, buf, o, groups, initiator, srcs),
+                    (Some((groups, initiator, local, rsrc2)), Ok(o)) => f.dispatch(local, rsrc2, prog, w, pre(*o), groups, initiator),
                     (Some(_), Err(e)) => f.no_program(addr, || format!("its record not written: {e:?}")),
-                    (None, _) => f.stage(kind, prog, w, user, addr, buf, r.as_ref().ok(), r.as_ref().err().map(|e| e.as_str()), srcs),
+                    (None, Ok(o)) => f.stage(kind, prog, w, pre(*o), None),
+                    (None, Err(e)) => f.stage(kind, prog, w, pre(Outcome::default()), Some(e.as_str())),
                 }
             }
+        }
+        PreStage::Pending { kind, prog, w, addr, nuser, slot } => {
+            // (The record from its slot: moved out where the walk holds the slot's last reference.)
+            let written = slot_wait(&slot).is_some();
+            let s = match written {
+                false => {
+                    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    if !SAID.swap(true, Ordering::Relaxed) {
+                        crate::warn!("native shadow: a record worker did not write the record of program {addr:#x} in 2 s: its stage left out");
+                    }
+                    PreStage::Missing { kind, addr }
+                }
+                true => match std::sync::Arc::try_unwrap(slot) {
+                    Ok(s) => match s.out.into_inner() {
+                        Some(SlotOut::Done(rec)) => PreStage::Done { kind, prog, w, addr, rec },
+                        Some(SlotOut::Failed(user)) => PreStage::Raw { kind, addr, nuser, user },
+                        None => PreStage::Missing { kind, addr },
+                    },
+                    Err(slot) => match slot.out.get() {
+                        Some(SlotOut::Done(rec)) => PreStage::Done { kind, prog, w, addr, rec: rec.clone() },
+                        Some(SlotOut::Failed(user)) => PreStage::Raw { kind, addr, nuser, user: user.clone() },
+                        None => PreStage::Missing { kind, addr },
+                    },
+                },
+            };
+            list_stage(st, s, disp);
         }
         PreStage::Missing { kind: _, addr } => {
             st.frame.failed_stages += 1;
@@ -1379,7 +1603,7 @@ fn flip(st: &mut State) {
     }
     if prewalk_mode() != 0 && st.flips % 100 == 0 {
         let p = |i: usize| PRE_STATS[i].load(std::sync::atomic::Ordering::Relaxed);
-        crate::info!("native shadow: pre-walk at walk flip {}: the title's reads of GPU results went on without the walk {} times and waited for it {} times; {} written ranges of the walk not found by the pre-walk ({} not pre-walked yet when walked); the pre-walk {:.0} ms so far; the walk waited for its lists {} times, {:.0} ms so far", st.flips, p(0), p(1), p(2), p(3), p(4) as f64 / 1e6, LIST_WAITS[0].load(std::sync::atomic::Ordering::Relaxed), LIST_WAITS[1].load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6);
+        crate::info!("native shadow: pre-walk at walk flip {}: the title's reads of GPU results went on without the walk {} times and waited for it {} times; {} written ranges of the walk not found by the pre-walk ({} not pre-walked yet when walked); the pre-walk {:.0} ms so far; the walk waited for its lists {} times, {:.0} ms so far; the record workers {:.0} ms so far over {} records, the walk waited for theirs {} times, {:.0} ms so far", st.flips, p(0), p(1), p(2), p(3), p(4) as f64 / 1e6, LIST_WAITS[0].load(std::sync::atomic::Ordering::Relaxed), LIST_WAITS[1].load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6, REC_WORKER_STATS[0].load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6, REC_WORKER_STATS[1].load(std::sync::atomic::Ordering::Relaxed), REC_WORKER_STATS[2].load(std::sync::atomic::Ordering::Relaxed), REC_WORKER_STATS[3].load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6);
     }
     if reuse_mode() == 2 && st.flips % 100 == 0 {
         let r = |i: usize| REUSED[i].load(std::sync::atomic::Ordering::Relaxed);
@@ -1533,7 +1757,7 @@ static PRE_RANGES_TX: OnceLock<std::sync::mpsc::Sender<(u32, Vec<(u64, u32)>)>> 
 /// A made program, as the walk's cache holds it (None: none could be made).
 type Made = Option<(&'static Prog, &'static Writer<'static>)>;
 /// The walk's programs by (address, stage kind, user dwords) for the pre-walk.
-static PRE_PROGS: parking_lot::RwLock<Option<HashMap<(u64, u8, u16), Made>>> = parking_lot::RwLock::new(None);
+static PRE_PROGS: parking_lot::RwLock<Option<crate::gpu::fx::Map<(u64, u8, u16), Made>>> = parking_lot::RwLock::new(None);
 /// The hand-over's order: the walk and the pre-walk number the submissions alike.
 static SUBMIT_ORDER: Mutex<()> = Mutex::new(());
 /// The title's reads of GPU results that went on without waiting for the walk, those that waited
@@ -1556,6 +1780,161 @@ struct PreState {
     /// The records' thread with `walk_list_on`: this submission's decoded commands for the walk.
     list_on: bool,
     list: Vec<PreCmd>,
+    /// The flips this thread met, and the records' census (`rec_census_on`).
+    flips: u64,
+    census: Option<Box<RecCensus>>,
+    /// With record workers (`rec_workers`): the records handed out not yet sent to them, and this
+    /// submission's last handed out of each stage kind (its program's writer, address and user
+    /// words, and its slot), whose stage again takes the same slot.
+    workers: bool,
+    jobs: Vec<RecJob>,
+    last_job: [Option<(usize, u64, Vec<u32>, std::sync::Arc<RecSlot>)>; 4],
+}
+
+/// `DS_NATIVE_REC_CENSUS=1` (diagnosis): how often the records' pre-walk writes a record it wrote
+/// before for the same program and user words, and whether its words came out the same, by the
+/// flips since, and which parts of a record differ (NATIVE-DESIGN.md 8 point 4).
+fn rec_census_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_REC_CENSUS").ok().as_deref() == Some("1"))
+}
+
+/// The records' census (`rec_census_on`).
+#[derive(Default)]
+struct RecCensus {
+    /// (program, stage kind, user words) by hash: the record words' hash and the flip they were
+    /// last written in.
+    seen: crate::gpu::fx::Map<u64, (u64, u64)>,
+    /// Dispatches (0) and draws' stages (1): reused as the last of their kind, written, new keys,
+    /// then the same words / other words written before in the same flip, 1 flip back, 2-3 back,
+    /// 4 or more back.
+    n: [[u64; 11]; 2],
+    /// The record dwords written, and of them those of records the same as before.
+    dwords: [u64; 2],
+    /// Each key's last words, each program's record parts by dword (`census_parts`), and for
+    /// records whose words differed from their key's last ones: by dispatches and draws' stages,
+    /// the records differing in each part and the dwords; examples logged so far.
+    prev: crate::gpu::fx::Map<u64, Vec<u32>>,
+    parts: crate::gpu::fx::Map<u64, Vec<u8>>,
+    diff: [[u64; 10]; 2],
+    diff_dw: [[u64; 10]; 2],
+    examples: u32,
+}
+
+/// The parts of a record's words (`RecCensus::parts`).
+const CENSUS_PARTS: [&str; 10] = ["user", "loads", "res info", "lod", "code", "addresses", "handles", "tables", "other", "ranges"];
+
+/// Each dword of a program's record by part (`CENSUS_PARTS`), from its plan and layout.
+fn census_parts(prog: &Prog) -> Vec<u8> {
+    use rdna::translate as tl;
+    let plan = &prog.plan;
+    let n = prog.layout.dwords as usize;
+    let mut m = vec![8u8; n];
+    let mut set = |a: usize, b: usize, v: u8| {
+        for x in m.iter_mut().take(b.min(n)).skip(a) {
+            *x = v;
+        }
+    };
+    set(0, tl::SGPR_DATA_USER as usize, 0);
+    for (j, &o) in tl::load_offsets(plan).iter().enumerate() {
+        set(o as usize, (o + plan.loads[j].dwords) as usize, 1);
+    }
+    let nres = plan.resources.len();
+    let ri = tl::res_info_offset(plan) as usize;
+    set(ri, ri + tl::RES_INFO_DWORDS as usize * nres, 2);
+    let cb = tl::code_base_offset(plan) as usize;
+    set(cb, cb + 2, 4);
+    let li = tl::lod_info_offset(plan) as usize;
+    let ai = tl::addr_info_offset(plan) as usize;
+    set(li, ai, 3);
+    set(ai, ai + tl::ADDR_HEADER_DWORDS as usize, 5);
+    for r in 0..nres {
+        let e = ai + (tl::ADDR_HEADER_DWORDS + tl::ADDR_INFO_DWORDS * r as u32) as usize;
+        set(e, e + 2, 5);
+        set(e + 2, e + 4, 9);
+    }
+    for h in &prog.layout.handles {
+        let v = if matches!(h.kind, rdna::translate::native::HandleKind::Table { .. }) { 7 } else { 6 };
+        set(h.at as usize, (h.at + h.dwords) as usize, v);
+    }
+    m
+}
+
+impl RecCensus {
+    fn note(&mut self, prog: &Prog, flip: u64, addr: u64, kind: u8, user: &[u32], rec: &[u32]) {
+        use std::hash::Hasher;
+        let c = (kind != 0) as usize;
+        self.n[c][1] += 1;
+        self.dwords[0] += rec.len() as u64;
+        let mut h = crate::gpu::fx::FxHasher::default();
+        h.write_u64(addr);
+        h.write_u8(kind);
+        h.write_usize(user.len());
+        for &u in user {
+            h.write_u32(u);
+        }
+        let key = h.finish();
+        let mut h = crate::gpu::fx::FxHasher::default();
+        for &w in rec {
+            h.write_u32(w);
+        }
+        let words = h.finish();
+        match self.seen.insert(key, (words, flip)) {
+            None => self.n[c][2] += 1,
+            Some((w, f)) => {
+                let slot = match flip.saturating_sub(f) {
+                    0 => 3,
+                    1 => 5,
+                    2 | 3 => 7,
+                    _ => 9,
+                };
+                self.n[c][slot + (w != words) as usize] += 1;
+                if w == words {
+                    self.dwords[1] += rec.len() as u64;
+                }
+                if w != words {
+                    if let Some(old) = self.prev.get(&key).filter(|o| o.len() == rec.len()) {
+                        let parts = self.parts.entry(prog.hash).or_insert_with(|| census_parts(prog));
+                        let mut hit = [false; 10];
+                        let mut shown = Vec::new();
+                        for (i, (&a, &b)) in old.iter().zip(rec).enumerate() {
+                            if a != b {
+                                let part = parts.get(i).copied().unwrap_or(8) as usize;
+                                hit[part] = true;
+                                self.diff_dw[c][part] += 1;
+                                if shown.len() < 6 {
+                                    shown.push(format!("{i} ({}) {a:08x}->{b:08x}", CENSUS_PARTS[part]));
+                                }
+                            }
+                        }
+                        for (k, &h) in hit.iter().enumerate() {
+                            self.diff[c][k] += h as u64;
+                        }
+                        if flip >= 2450 && self.examples < 40 {
+                            self.examples += 1;
+                            crate::info!("native shadow: record census: {} {:016x} at pre-walk flip {flip}, written {} flips before with other words: {}", if kind == 0 { "dispatch" } else { "draw stage" }, prog.hash, flip.saturating_sub(f), shown.join(", "));
+                        }
+                    }
+                }
+            }
+        }
+        self.prev.insert(key, rec.to_vec());
+    }
+
+    fn report(&mut self, flip: u64) {
+        let f = |n: &[u64; 11]| format!("{} reused as the last, {} written: {} new, the same words / other words written before in the same flip {}/{}, 1 flip back {}/{}, 2-3 back {}/{}, 4 or more back {}/{}", n[0], n[1], n[2], n[3], n[4], n[5], n[6], n[7], n[8], n[9], n[10]);
+        crate::info!("native shadow: record census at pre-walk flip {flip} (the last 100): dispatches {}; draws' stages {}; record dwords written {}, {} of them in records the same as before; {} keys kept", f(&self.n[0]), f(&self.n[1]), self.dwords[0], self.dwords[1], self.seen.len());
+        let d = |c: usize| (0..10).filter(|&k| self.diff[c][k] > 0).map(|k| format!("{} {} ({} dwords)", CENSUS_PARTS[k], self.diff[c][k], self.diff_dw[c][k])).collect::<Vec<_>>().join(", ");
+        crate::info!("native shadow: record census at pre-walk flip {flip}: the records unlike their key's last, by the parts that differed: dispatches [{}]; draws' stages [{}]", d(0), d(1));
+        self.n = Default::default();
+        self.dwords = [0; 2];
+        self.diff = Default::default();
+        self.diff_dw = Default::default();
+        // (Keys not written for 16 flips forgotten.)
+        self.seen.retain(|_, v| v.1 + 16 > flip);
+        let seen = &self.seen;
+        self.prev.retain(|k, _| seen.contains_key(k));
+    }
 }
 
 /// `DS_NATIVE_PREWALK_SPLIT=0`: one pre-walk thread finds a submission's written ranges and writes
@@ -1575,8 +1954,21 @@ fn prewalk_thread(rx: std::sync::mpsc::Receiver<(u32, Vec<(u64, u32)>)>, ranges:
         PREWALK_TID.store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }, Ordering::Relaxed);
     }
     let mut ps = PreState { ranges, records, list_on: records && walk_list_on(), ..Default::default() };
+    if records && rec_census_on() {
+        ps.census = Some(Box::default());
+        crate::info!("native shadow: the records' census on (DS_NATIVE_REC_CENSUS)");
+    }
     if ps.list_on {
         crate::info!("native shadow: alone mode: the records' pre-walk hands the walk each submission's decoded commands (DS_NATIVE_WALK_LIST)");
+        let n = rec_workers();
+        if n > 0 {
+            ps.workers = true;
+            ps.census = None;
+            for i in 0..n {
+                let _ = std::thread::Builder::new().name(format!("native-recw{i}")).spawn(move || rec_worker(i));
+            }
+            crate::info!("native shadow: the records' pre-walk hands its records to {n} record workers of their own, the registry locked for each lookup (DS_NATIVE_REC_WORKERS; the records' census off with them)");
+        }
     }
     while let Ok((q, b)) = rx.recv() {
         let t = super::exec::Tick::now();
@@ -1584,6 +1976,7 @@ fn prewalk_thread(rx: std::sync::mpsc::Receiver<(u32, Vec<(u64, u32)>)>, ranges:
         if ps.records && pre_records() != 0 {
             ps.cmd_idx = 0;
             ps.last = Default::default();
+            ps.last_job = Default::default();
             // (Records of submissions walked already, left by commands the walk did not take.)
             let walked = WALKED.load(Ordering::Acquire);
             let mut g = PRE_RECS.lock();
@@ -1691,10 +2084,10 @@ fn pre_walk(ps: &mut PreState, queue: u32, addr: u64, dwords: u32, depth: u32, s
                             // (The plan as `exec::Front::draw_end` makes it: the pixel stage's exports and
                             // whether a stage writes memory.)
                             let ps_mrt = stages.iter().find_map(|s| match s {
-                                PreStage::Done { kind: 1, prog, .. } => Some(prog.mrt),
+                                PreStage::Done { kind: 1, prog, .. } | PreStage::Pending { kind: 1, prog, .. } => Some(prog.mrt),
                                 _ => None,
                             });
-                            let writes = stages.iter().any(|s| matches!(s, PreStage::Done { prog, .. } if prog.writes));
+                            let writes = stages.iter().any(|s| matches!(s, PreStage::Done { prog, .. } | PreStage::Pending { prog, .. } if prog.writes));
                             let planned = if super::draws::on() { super::draws::plan(&regs, &ds, &c, ps_mrt, writes) } else { Err("draws off") };
                             ps.list.push(PreCmd::Draw { stages, planned });
                         if ps.list.len() >= PRE_CHUNK {
@@ -1716,7 +2109,17 @@ fn pre_walk(ps: &mut PreState, queue: u32, addr: u64, dwords: u32, depth: u32, s
                         ps.list.push(PreCmd::Effect { op, payload });
                     }
                 }
-                Some(Command::Private { op: 1, args }) if ps.list_on => ps.list.push(PreCmd::Flip { args, at: addr + 4 * p.at as u64 }),
+                Some(Command::Private { op: 1, args }) => {
+                    ps.flips += 1;
+                    if ps.flips % 100 == 0 {
+                        if let Some(c) = ps.census.as_mut() {
+                            c.report(ps.flips);
+                        }
+                    }
+                    if ps.list_on {
+                        ps.list.push(PreCmd::Flip { args, at: addr + 4 * p.at as u64 });
+                    }
+                }
                 Some(Command::Private { op: 10, args }) if ps.list_on && super::exec::alone() => ps.list.push(PreCmd::Lod(args)),
                 Some(Command::Call { addr: a, dwords: n, chain: true }) => {
                     next = Some((a, n));
@@ -1775,22 +2178,25 @@ fn pre_done(ps: &PreState, idx: u32) {
 
 /// The record of a stage, written ahead for the walk (`pre_records`): the last one of its kind in
 /// this submission again for the same program and user words (as the walk reuses them).
-fn pre_record(ps: &mut PreState, w: &'static Writer<'static>, kind: u8, addr: u64, user: &[u32], idx: u32) {
+fn pre_record(ps: &mut PreState, prog: &'static Prog, w: &'static Writer<'static>, kind: u8, addr: u64, user: &[u32], idx: u32) {
     // (The walk already past this submission: no use.)
     if CUR_SEQ.load(std::sync::atomic::Ordering::Acquire) > ps.seq {
         return;
     }
-    if let Some(rec) = pre_record_rec(ps, w, kind, addr, user) {
+    if let Some(rec) = pre_record_rec(ps, prog, w, kind, addr, user) {
         PRE_RECS.lock().insert((ps.seq, idx, kind), rec);
     }
 }
 
 /// A stage's record written by the pre-walk (the last one of its kind again when its program and
 /// user words are the same); None when the writer failed (the walk writes it and meets the error).
-fn pre_record_rec(ps: &mut PreState, w: &'static Writer<'static>, kind: u8, addr: u64, user: &[u32]) -> Option<std::sync::Arc<PreRec>> {
+fn pre_record_rec(ps: &mut PreState, prog: &'static Prog, w: &'static Writer<'static>, kind: u8, addr: u64, user: &[u32]) -> Option<std::sync::Arc<PreRec>> {
     let n = w.dwords();
     let k = (kind as usize).min(3);
     if let Some(l) = ps.last[k].as_ref().filter(|l| l.addr == addr && l.user == user && l.rec.len() == n) {
+        if let Some(c) = ps.census.as_mut() {
+            c.n[(kind != 0) as usize][0] += 1;
+        }
         return Some(l.clone());
     }
     let mut buf = vec![0u32; n];
@@ -1806,6 +2212,9 @@ fn pre_record_rec(ps: &mut PreState, w: &'static Writer<'static>, kind: u8, addr
         return None;
     };
     let p = std::sync::Arc::new(PreRec { addr, user: user.to_vec(), rec: buf, srcs, outcome, owners });
+    if let Some(c) = ps.census.as_mut() {
+        c.note(prog, ps.flips, addr, kind, user, &p.rec);
+    }
     ps.last[k] = Some(p.clone());
     Some(p)
 }
@@ -1822,7 +2231,31 @@ fn pre_stage_list(ps: &mut PreState, regs: &Regs, kind: u8) -> PreStage {
     match found {
         None => PreStage::Raw { kind, addr, nuser, user },
         Some(None) => PreStage::Missing { kind, addr },
-        Some(Some((prog, w))) => match pre_record_rec(ps, w, kind, addr, &user) {
+        Some(Some((prog, w))) if ps.workers => {
+            // (The same record as this submission's last of the kind: its slot again.)
+            let k = (kind as usize).min(3);
+            let wa = w as *const Writer<'static> as usize;
+            if let Some((_, _, _, slot)) = ps.last_job[k].as_ref().filter(|l| l.0 == wa && l.1 == addr && l.2 == user) {
+                return PreStage::Pending { kind, prog, w, addr, nuser, slot: slot.clone() };
+            }
+            let slot = std::sync::Arc::new(RecSlot::default());
+            match ps.last_job[k].as_mut() {
+                Some(l) => {
+                    l.0 = wa;
+                    l.1 = addr;
+                    l.2.clear();
+                    l.2.extend_from_slice(&user);
+                    l.3 = slot.clone();
+                }
+                None => ps.last_job[k] = Some((wa, addr, user.clone(), slot.clone())),
+            }
+            ps.jobs.push(RecJob { slot: slot.clone(), w, addr, user });
+            if ps.jobs.len() >= JOB_BATCH {
+                rec_jobs_flush(ps);
+            }
+            PreStage::Pending { kind, prog, w, addr, nuser, slot }
+        }
+        Some(Some((prog, w))) => match pre_record_rec(ps, prog, w, kind, addr, &user) {
             Some(rec) => PreStage::Done { kind, prog, w, addr, rec },
             None => PreStage::Raw { kind, addr, nuser, user },
         },
@@ -1850,7 +2283,7 @@ fn pre_stage(ps: &mut PreState, regs: &Regs, kind: u8, sub: &mut PreSub, idx: u3
     }
     let user: Vec<u32> = (0..(nuser as usize).min(user_max)).map(|k| regs.get(Space::Sh, user_reg + k as u32)).collect();
     if ps.records && pre_records() != 0 {
-        pre_record(ps, w, kind, addr, &user, idx);
+        pre_record(ps, prog, w, kind, addr, &user, idx);
     }
     if !ps.ranges || !prog.writes {
         return;

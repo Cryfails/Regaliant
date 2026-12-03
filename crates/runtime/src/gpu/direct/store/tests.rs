@@ -55,7 +55,7 @@ fn codec_round_trip_and_bad_checksum() {
 }
 
 #[test]
-fn native_tags_round_trip_in_both_records_and_manifest() {
+fn store_ids_round_trip_in_records_and_both_manifest_spellings() {
     let mut pair = sample();
     let tags = "k1:000000000000000b:0000000000000000:1:0:-:-:-,unformed:registered_bytes";
     pair.store_ids = native::decode(tags).unwrap();
@@ -73,7 +73,24 @@ fn native_tags_round_trip_in_both_records_and_manifest() {
     let row = &manifest.complete(family).unwrap()[0];
     let stored = tool::read_program(&dir.0, row).unwrap();
     assert_eq!(stored.store_ids, row.store_ids);
-    assert_eq!(fs::read_to_string(dir.0.join("manifest.txt")).unwrap(), text);
+    let current = text.replace("native=", "store_ids=");
+    assert_eq!(fs::read_to_string(dir.0.join("manifest.txt")).unwrap(), current);
+    assert_eq!(Manifest::parse(&current).unwrap().complete(family).unwrap()[0].store_ids, row.store_ids);
+    assert!(encoded.starts_with(b"DSA7P002"));
+
+    if let Some(path) = std::env::var_os("DS_C2S_BOOT4_CAPTURE") {
+        let path = PathBuf::from(path);
+        let manifest = Manifest::read(&path).unwrap();
+        let rows = manifest.complete(Family(0x122f28abf0, 2)).unwrap();
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            let program = tool::read_program(&path, row).unwrap();
+            assert!(program.ps.is_some());
+            assert_eq!(program.store_ids, NativeTags::from([NativeTag::Unformed(
+                crate::gpu::native_pass::direct::store_id::Unformed::EarlyOk,
+            )]));
+        }
+    }
 
     let mut old = encoded;
     old.truncate(old.len() - tags.len() - 4 - 8);
@@ -117,7 +134,7 @@ counts family=0xad8bc0:0 draws=5 recorded=5 dropped=0 reasons=0,0,0\n";
     let dir = Temp::new();
     let manifest = Manifest::parse(text).unwrap();
     manifest.write(&dir.0, false).unwrap();
-    let rewritten = text.replace("ps=- draws=5", "ps=- draws=5 native=unformed:legacy_record")
+    let rewritten = text.replace("ps=- draws=5", "ps=- draws=5 store_ids=unformed:legacy_record")
         .replace("reasons=0,0,0", "reasons=0,0,0,0");
     assert_eq!(fs::read_to_string(dir.0.join("manifest.txt")).unwrap(), rewritten);
     assert_eq!(manifest.complete(family).unwrap()[0].draws, 5);
@@ -136,4 +153,25 @@ counts family=0xad8bc0:0 draws=5 recorded=5 dropped=0 reasons=0,0,0\n";
     let empty = "counts family=0xad8bc0:0 draws=0 recorded=0 dropped=0 reasons=0,0,0";
     assert!(Manifest::parse(empty).unwrap().complete(family).is_err());
     assert!(Manifest::parse(&text.replace("recorded=5", "recorded=4")).is_err());
+}
+
+#[test]
+fn saved_shaders_use_store_id_names() {
+    let obsolete = [concat!("Native", "Key"), concat!("native_", "key")];
+    for (path, source) in [
+        ("capture", include_str!("../capture.rs")),
+        ("counts", include_str!("../counts.rs")),
+        ("derive", include_str!("../derive.rs")),
+        ("direct", include_str!("../mod.rs")),
+        ("store", include_str!("../store.rs")),
+        ("store client", include_str!("../store_client.rs")),
+        ("store ids", include_str!("../store_id.rs")),
+        ("store decoder", include_str!("native.rs")),
+        ("store startup", include_str!("startup.rs")),
+        ("store tool", include_str!("tool.rs")),
+    ] {
+        for name in obsolete {
+            assert!(!source.contains(name), "{path} uses {name}");
+        }
+    }
 }

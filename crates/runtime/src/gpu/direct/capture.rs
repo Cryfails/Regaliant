@@ -1674,10 +1674,10 @@ mod tests {
         check_manifest(&temp.0, 1);
         let manifest = Manifest::read(&temp.0).unwrap();
         assert_eq!(manifest.caps.as_deref(), Some(
-            "caps retain_code=1 retained_full=1 shard_full=1 association_full=2 header_full=2 | fill retained=1/1 associations=1/1 headers=1/1 arena=8/16 shard_pairs_max=1 header_events=0 header_distinct=1 association_events=2 association_distinct=1"
+            "caps retain_code=1 retained_full=1 shard_full=1 association_full=2 header_full=2 | fill retained=1/1 associations=1/1 headers=1/1 header_index=1/1 arena=8/16 shard_pairs_max=1 header_events=0 header_distinct=1 association_events=2 association_distinct=1"
         ));
         assert_eq!(manifest.probes.as_deref(), Some(
-            "probes retained=1 associations=1 headers=1 shard_pairs=1 shard_counts=1 | fill shard_counts_max=1/2048 | lookup_caps associations=1 headers=1"
+            "probes retained=1 associations=1 headers=1/16 shard_pairs=1 shard_counts=1 | fill shard_counts_max=1/2048 | lookup_caps associations=1 headers=1"
         ));
     }
 
@@ -1751,6 +1751,55 @@ mod tests {
         assert!(!arena.matches(span, &[0x04030200]));
         assert!(!arena.matches(span, &[0x04030201, 0x08070605, 0]));
         assert!(arena.reserve(1).is_none());
+    }
+
+    #[test]
+    fn header_index_replays_the_boot4_shape() {
+        let headers = HeaderIndex::new(HEADER_INDEX_CAP, HEADER_CAP);
+        assert_eq!((headers.used(), headers.index.max_probe()), (0, 0));
+        for event in 0..16_246 {
+            let i = event % 15_752;
+            let key = (0x1000_0000 + 256 * i, i * 0x1234);
+            let hash = mix(header_seed(key));
+            let header = headers.retain(key, hash, || test_header(i), |line| panic!("{line}")).unwrap();
+            assert_eq!(header.hash, i);
+            assert!(std::ptr::eq(headers.find(key, hash).unwrap(), header));
+        }
+        assert_eq!(headers.used(), 15_752);
+        assert_eq!(headers.index.full(), 0);
+        assert_eq!(headers.index.max_probe(), 7);
+    }
+
+    #[test]
+    fn header_index_reports_the_seventeenth_collision() {
+        let headers = HeaderIndex::new(HEADER_INDEX_CAP, HEADER_CAP);
+        for i in 0..PROBE as u64 {
+            headers.retain((i, 0x42), 0, || test_header(i), |line| panic!("{line}")).unwrap();
+        }
+        let mut message = None;
+        let failure = headers.retain((0x10, 0x42), 0, || panic!("claimed a row after the probe bound"), |line| {
+            message = Some(line.to_string());
+        });
+        assert_eq!(message.as_deref(), Some("A7 HEADER_FULL addr=0x10 content=0x42 probes=16 fill=16/32768"));
+        assert_eq!(failure.err(), Some(DropReason::Cap));
+        assert_eq!(headers.used(), 16);
+        assert_eq!(headers.index.inserts.full.load(Relaxed), 1);
+        assert_eq!(headers.index.finds.full.load(Relaxed), 0);
+        assert_eq!(headers.index.max_probe(), PROBE);
+    }
+
+    fn test_header(hash: u64) -> Header {
+        Header { len: 0, hash, bytes: [0; MAX_HEADER_BYTES], native: NativeWitness::new(Unformed::RegisteredBytes) }
+    }
+
+    #[test]
+    fn empty_capture_reports_the_header_probe_bound() {
+        let temp = super::super::store::tests::Temp::new();
+        let state = test_state(&temp.0, 16, PAIRS);
+        drain(state).unwrap();
+        let manifest = Manifest::read(&temp.0).unwrap();
+        assert!(manifest.probes.unwrap().contains("headers=0/16"));
+        assert!(manifest.caps.unwrap().contains("headers=0/16 header_index=0/16"));
     }
 
     #[test]

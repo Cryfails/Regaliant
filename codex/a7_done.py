@@ -1,0 +1,359 @@
+"""a7_done.py: the done-list of the A7 capture boot and tool run (test tool, not reviewed).
+Inputs (under the current directory, or A7_PR if set):
+  P\\test-area-a7-a-out.txt   boot runner output (names the session folder; its dsport.log is the session log)
+  P\\a7\\capture\\manifest.txt  what the capture wrote at shutdown
+  P\\codex\\a7-tool-out.txt    output of scripts/native-objects.sh (build then reload)
+  P\\codex\\a7-family.txt      the family a7cap.sh handed to the tool (optional; else picked the same way)
+Family pick rule (same as a7cap.sh): among 'counts family=' lines with recorded==draws>0 and dropped=0 that also have
+pair rows, the one with the most draws. Every item prints 'PASS|FAIL|NOT RUN <name>: <numbers> [file:line]'.
+Last line 'A7 DONE: n pass, n fail, n not run'. Exit 0 no fail, 1 any fail, 3 script error. '--self-test' runs fixtures."""
+import os
+import re
+import sys
+import tempfile
+from pathlib import Path
+
+PR = Path(os.environ.get("A7_PR") or Path.cwd())
+BOOT4_FAMILY = "0x122f28abf0:2"
+
+
+def kv(line):
+    return {k: v.strip('"') for k, v in re.findall(r'([\w.]+)=("[^"]*"|\S+)', line)}
+
+
+def ln(path, idx):
+    return f"{Path(path).name}:{idx + 1}"
+
+
+def num(d, k):
+    try:
+        return float(d[k])
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def parse_manifest(text):
+    """counts: family -> dict; pairs: family -> list of dict(id, vs, ps, draws, shader store id tokens, line index)."""
+    counts, pairs = {}, {}
+    for i, line in enumerate(text.splitlines()):
+        w = line.split()
+        if not w:
+            continue
+        if w[0] == "counts":
+            d = kv(line)
+            if "family" in d:
+                counts[d["family"]] = dict(d, _line=i)
+        elif w[0] == "pair" and len(w) >= 3:
+            d = kv(line)
+            ids = d.get("store_ids", d.get("native", ""))
+            pairs.setdefault(w[1], []).append({"id": w[2], "vs": d.get("vs"), "ps": d.get("ps"), "draws": num(d, "draws") or 0,
+                                               "store_ids": [t for t in ids.split(",") if t], "_line": i})
+    return counts, pairs
+
+
+def pick_family(counts, pairs):
+    best = None
+    for fam, d in counts.items():
+        draws, rec, drop = num(d, "draws"), num(d, "recorded"), num(d, "dropped")
+        if draws and draws > 0 and rec == draws and drop == 0 and fam in pairs:
+            if best is None or draws > num(counts[best], "draws"):
+                best = fam
+    return best
+
+
+def session_log_path(out_text):
+    m = re.search(r"area-a7-a session (\S+)", out_text)
+    return Path(m[1].rstrip(";").replace("\\", "/")) / "dsport.log" if m else None
+
+
+def run_checks(out, outp, log, logp, man, manp, tool, toolp, famtxt):
+    res = []
+
+    def add(ok, name, text):
+        res.append(("PASS" if ok else "FAIL", name, text))
+
+    def nr(name, why):
+        res.append(("NOT RUN", name, why))
+
+    # 1. boot complete with every planned stretch
+    if out is None:
+        nr("boot complete", "no runner output")
+    else:
+        idx = next((i for i, l in enumerate(out.splitlines()) if "AREA RESULT" in l), None)
+        if idx is None:
+            add(False, "boot complete", "no AREA RESULT line")
+        else:
+            line = out.splitlines()[idx]
+            m = re.search(r"(\d+) condition stretches seen of (\d+) planned; done marker: (\w+)", line)
+            ok = bool(m) and m[1] == m[2] and int(m[2]) > 0 and m[3] == "seen" and "SMOKE FAIL" not in line
+            add(ok, "boot complete", f"{line.strip()[:150]} [{ln(outp, idx)}]")
+    # 2. smoke count above zero
+    if log is None:
+        nr("smoke count", "no session log")
+        nr("capture warnings", "no session log")
+    else:
+        rows = [(i, l) for i, l in enumerate(log.splitlines()) if "NPASS WINDOW label=L " in l]
+        good = [(i, l) for i, l in rows if (num(kv(l), "decoded_draws") or 0) > 0 and (num(kv(l), "family_draws") or 0) > 0]
+        if good:
+            i, l = good[0]
+            d = kv(l)
+            add(True, "smoke count", f"decoded_draws={d['decoded_draws']} family_draws={d['family_draws']} [{ln(logp, i)}]")
+        else:
+            add(False, "smoke count", f"{len(rows)} NPASS WINDOW label=L rows, none with decoded_draws and family_draws above zero")
+        bad = [(i, l) for i, l in enumerate(log.splitlines()) if "A7 capture" in l]
+        add(not bad, "capture warnings", "none" if not bad else f"{len(bad)} line(s), first: {bad[0][1].strip()[:120]} [{ln(logp, bad[0][0])}]")
+    # 3. capture counts for the chosen family
+    counts, pairs, fam = {}, {}, None
+    if man is None:
+        nr("capture counts", "no manifest.txt")
+        nr("capture pair rows", "no manifest.txt")
+    else:
+        counts, pairs = parse_manifest(man)
+        fam = (famtxt or "").strip() or pick_family(counts, pairs)
+        tot = sum(num(d, "draws") or 0 for d in counts.values())
+        drp = sum(num(d, "dropped") or 0 for d in counts.values())
+        if not counts:
+            add(False, "capture counts", "manifest has no counts lines")
+        elif fam is None or fam not in counts:
+            add(False, "capture counts", f"no family with recorded==draws>0 and dropped=0 ({len(counts)} families, draws={tot:.0f}, dropped={drp:.0f})")
+        else:
+            d = counts[fam]
+            ok = fam == BOOT4_FAMILY and (num(d, "draws") or 0) > 0 and num(d, "recorded") == num(d, "draws") and num(d, "dropped") == 0
+            add(ok, "capture counts", f"family={fam} expected_family={BOOT4_FAMILY} draws={d.get('draws')} recorded={d.get('recorded')} dropped={d.get('dropped')} "
+                                      f"reasons={d.get('reasons')} [{ln(manp, d['_line'])}] (all {len(counts)} families: draws={tot:.0f} dropped={drp:.0f})")
+        rows = pairs.get(fam, []) if fam else []
+        if not rows:
+            add(False, "capture pair rows", f"no pair rows for family {fam}")
+        else:
+            s = sum(r["draws"] for r in rows)
+            want = num(counts.get(fam, {}), "draws")
+            add(want is not None and s == want, "capture pair rows", f"{len(rows)} pairs, draws sum {s:.0f} vs counts draws {want} [{ln(manp, rows[0]['_line'])}]")
+    # 4. tool lines
+    if tool is None:
+        for n in ("tool PROGRAMS", "tool unformed", "tool SPIRV", "tool RELOAD", "tool EXISTING", "tool RESULT"):
+            nr(n, "no a7-tool-out.txt")
+    else:
+        tl = tool.splitlines()
+
+        def last(prefix):
+            hits = [(i, l) for i, l in enumerate(tl) if l.startswith(prefix)]
+            return hits[-1] if hits else (None, None)
+        i, l = last("A7 PROGRAMS")
+        if l is None:
+            add(False, "tool PROGRAMS", "no A7 PROGRAMS line")
+            nr("tool unformed", "no A7 PROGRAMS line")
+        else:
+            d = kv(l)
+            ok = num(d, "expected") is not None and num(d, "expected") == num(d, "found") and num(d, "found") > 0 and d.get("missing") == "-"
+            add(ok, "tool PROGRAMS", f"expected={d.get('expected')} found={d.get('found')} missing={d.get('missing')} [{ln(toolp, i)}]")
+            info = f"store_ids={d.get('store_ids')} unformed={d.get('unformed')} [{ln(toolp, i)}]"
+            rows = pairs.get(fam, []) if fam else []
+            if man is None or not rows:
+                add(True, "tool unformed", info + " (no manifest rows to check null pixel shaders)")
+            else:
+                nullps = [r for r in rows if r["ps"] == "-"]
+                bad = [r for r in nullps if not any(t.startswith("k1:") for t in r["store_ids"])]
+                with_ps = [r for r in rows if r["ps"] != "-"]
+                unf_ps = [r for r in with_ps if not any(t.startswith("k1:") for t in r["store_ids"])]
+                add(not bad, "tool unformed", f"{info}; null-PS pairs {len(nullps)} unformed {len(bad)}; PS pairs {len(with_ps)} unformed {len(unf_ps)} (expected on this base)"
+                    + (f" first bad pair {bad[0]['id']} [{ln(manp, bad[0]['_line'])}]" if bad else ""))
+        i, l = last("A7 SPIRV")
+        if l is None:
+            add(False, "tool SPIRV", "no A7 SPIRV line")
+        else:
+            d = kv(l)
+            add(num(d, "differ") == 0, "tool SPIRV", f"same={d.get('same')} differ={d.get('differ')} [{ln(toolp, i)}]")
+        i, l = last("A7 RELOAD total")
+        if l is None:
+            add(False, "tool RELOAD", "no A7 RELOAD total line")
+        else:
+            d = kv(l)
+            add(num(d, "incompatible") == 0 and num(d, "failed") == 0 and (num(d, "ok") or 0) > 0, "tool RELOAD",
+                f"ok={d.get('ok')} incompatible={d.get('incompatible')} failed={d.get('failed')} [{ln(toolp, i)}]")
+        i, l = last("A7 EXISTING")
+        if l is None:
+            add(False, "tool EXISTING", "no A7 EXISTING line")
+        else:
+            add("unchanged=yes" in l, "tool EXISTING", f"{l.strip()[-60:]} [{ln(toolp, i)}]")
+        i, l = last("A7 RESULT")
+        if l is None:
+            add(False, "tool RESULT", "no A7 RESULT line")
+        else:
+            add(l.strip() == "A7 RESULT PASS", "tool RESULT", f"{l.strip()[:120]} [{ln(toolp, i)}]")
+    # 12. Every capture table stayed inside its bound.
+    if man is None or log is None:
+        nr("capture caps", "needs manifest and session log")
+    else:
+        caps = [(i, line) for i, line in enumerate(man.splitlines()) if line.startswith("caps ")]
+        full = [(i, line) for i, line in enumerate(log.splitlines()) if "A7 HEADER_FULL " in line]
+        if len(caps) != 1:
+            add(False, "capture caps", f"expected one caps line, found {len(caps)}")
+        else:
+            i, line = caps[0]
+            fields = {k: v for k, v in kv(line).items() if k.endswith("_full")}
+            expected = {"retained_full", "shard_full", "association_full", "header_full"}
+            ok = expected <= fields.keys() and all(v == "0" for v in fields.values()) and not full
+            detail = f"{line.split(' |', 1)[0]} [{ln(manp, i)}]"
+            if full:
+                detail += f" {full[0][1].strip()} [{ln(logp, full[0][0])}]"
+            add(ok, "capture caps", detail)
+    return res
+
+
+def finish(res):
+    for s, n, t in res:
+        print(f"{s} {n}: {t}")
+    c = {k: sum(1 for s, _, _ in res if s == k) for k in ("PASS", "FAIL", "NOT RUN")}
+    print(f"A7 DONE: {c['PASS']} pass, {c['FAIL']} fail, {c['NOT RUN']} not run")
+    return 1 if c["FAIL"] else 0
+
+
+def read(p):
+    p = Path(p)
+    return p.read_text(encoding="utf-8", errors="replace") if p.exists() else None
+
+
+def main():
+    if "--self-test" in sys.argv:
+        return self_test()
+    outp = PR / "test-area-a7-a-out.txt"
+    out = read(outp)
+    logp = session_log_path(out) if out else None
+    log = read(logp) if logp else None
+    manp = PR / "a7" / "capture" / "manifest.txt"
+    toolp = PR / "codex" / "a7-tool-out.txt"
+    famtxt = read(PR / "codex" / "a7-family.txt")
+    return finish(run_checks(out, outp, log, logp, read(manp), manp, read(toolp), toolp, famtxt))
+
+
+# ---------------------------------------------------------------- self-test
+EXAMPLE_STORE_ID = "k1:0000000000000001:0000000000000002:0:-:0.00000000.00000000.0.0.0:ff:-"
+
+
+def fx(**f):
+    out = ("  area-a7-a session X:/fake/log1; \nAREA RESULT 4-2 (area-a7-a): %s condition stretches seen of 3 planned; done marker: %s\n"
+           % ("2" if f.get("short") else "3", "NOT SEEN (x)" if f.get("nodone") else "seen"))
+    log = ("NPASS WINDOW label=L epoch=1 level=1 decoded_draws=%s family_draws=%s x\n" %
+           ("0.000" if f.get("nosmoke") else "312.500", "0.000" if f.get("nosmoke") else "12.500"))
+    if f.get("warn"):
+        log += "W: A7 capture: capture needs a fresh session directory\n"
+    rec = "5" if f.get("partial") else "10"
+    drop = "5" if f.get("partial") else "0"
+    man = f"pair {BOOT4_FAMILY} 00000000000000aa vs=00000000000000b1 ps=- draws=6 store_ids={'unformed:early_ok' if f.get('nullbad') else EXAMPLE_STORE_ID}\n"
+    man += f"pair {BOOT4_FAMILY} 00000000000000ab vs=00000000000000b2 ps=00000000000000c1 draws=4 store_ids=unformed:early_ok\n"
+    man += f"pair 0x20:1 00000000000000ac vs=00000000000000b3 ps=- draws=99 store_ids={EXAMPLE_STORE_ID}\n"
+    man += f"counts family={BOOT4_FAMILY} draws=10 recorded={rec} dropped={drop} reasons={'0,5,0' if f.get('partial') else '0,0,0'}\n"
+    man += "counts family=0x20:1 draws=99 recorded=90 dropped=9 reasons=9,0,0\n"
+    if not f.get("nocaps"):
+        header_full = int(bool(f.get("headerfull")))
+        shard_full = int(bool(f.get("shardfull")))
+        man += f"caps retain_code=0 retained_full=0 shard_full={shard_full} association_full=0 header_full={header_full} | fill headers=0/32768 header_index=0/65536\n"
+    if f.get("headerline"):
+        log += "W: A7 HEADER_FULL addr=0x1 content=0x2 probes=16 fill=16/32768\n"
+    if f.get("wrongfamily"):
+        man = man.replace(BOOT4_FAMILY, "0x10:3")
+    if f.get("badsum"):
+        man = man.replace("draws=6 ", "draws=5 ")
+    exp = "3" if f.get("missing") else "2"
+    tool = ("A7 DRIVER uuid=ab version=1 vendor=10de device=1 driver_version=2 driver_id=4\n"
+            f"A7 PROGRAMS expected=2 found={'1' if f.get('missing') else '2'} missing={'00000000000000aa' if f.get('missing') else '-'} store_ids=1 unformed=1\n"
+            f"A7 SPIRV same=2 differ={'1' if f.get('differ') else '0'}\n"
+            f"A7 RELOAD total ok=2 incompatible={'1' if f.get('incompat') else '0'} failed=0 read_us=5 create_us=9\n"
+            f"A7 EXISTING before files=3 newest_ms=1 after files=3 newest_ms=1 unchanged={'no' if f.get('changed') else 'yes'}\n"
+            f"{'A7 RESULT FAIL x' if f.get('rfail') else 'A7 RESULT PASS'}\n")
+    return out, log, man, tool
+
+
+def self_test():
+    ok = True
+
+    def run(**f):
+        out, log, man, tool = fx(**f)
+        if f.get("noman"):
+            man = None
+        if f.get("notool"):
+            tool = None
+        r = run_checks(out, Path("out.txt"), log, Path("dsport.log"), man, Path("manifest.txt"), tool, Path("tool.txt"), None)
+        return {n: s for s, n, _ in r}, r
+
+    def expect(label, cond):
+        nonlocal ok
+        print(("self-test ok   " if cond else "self-test FAIL ") + label)
+        ok &= cond
+    base, r = run()
+    expect("good fixtures: zero fail, zero not run", all(s == "PASS" for s in base.values()) and len(base) == 12)
+    expect("picked family matches boot 4", any(f"family={BOOT4_FAMILY} expected_family={BOOT4_FAMILY} draws=10" in t for _, n, t in r if n == "capture counts"))
+    for k, name in {"short": "boot complete", "nodone": "boot complete", "nosmoke": "smoke count", "warn": "capture warnings",
+                    "partial": "capture counts", "nullbad": "tool unformed", "badsum": "capture pair rows", "missing": "tool PROGRAMS",
+                                        "differ": "tool SPIRV", "incompat": "tool RELOAD", "changed": "tool EXISTING", "rfail": "tool RESULT",
+                    "wrongfamily": "capture counts", "nocaps": "capture caps", "headerfull": "capture caps",
+                    "shardfull": "capture caps", "headerline": "capture caps"}.items():
+        res, _ = run(**{k: True})
+        expect(f"{k} -> FAIL {name}", res.get(name) == "FAIL")
+    res, _ = run(noman=True, notool=True)
+    expect("missing manifest and tool -> NOT RUN, no crash", res.get("capture counts") == "NOT RUN" and res.get("tool RESULT") == "NOT RUN")
+    # file mode: write fixtures to a temp tree and read them back through main()
+    global PR
+    old = PR
+    with tempfile.TemporaryDirectory() as t:
+        out, log, man, tool = fx()
+        (Path(t) / "logs").mkdir()
+        (Path(t) / "logs" / "dsport.log").write_text(log)
+        (Path(t) / "a7" / "capture").mkdir(parents=True)
+        (Path(t) / "codex").mkdir()
+        (Path(t) / "test-area-a7-a-out.txt").write_text(out.replace("X:/fake/log1", (Path(t) / "logs").as_posix()))
+        (Path(t) / "a7" / "capture" / "manifest.txt").write_text(man)
+        (Path(t) / "codex" / "a7-tool-out.txt").write_text(tool)
+        PR = Path(t)
+        rc = sys.modules[__name__].main_files()
+        PR = old
+    expect("file mode over a temp tree: exit 0", rc == 0)
+    print("SELF-TEST " + ("PASS" if ok else "FAIL"))
+    return 0 if ok else 1
+
+
+def main_files():
+    outp = PR / "test-area-a7-a-out.txt"
+    out = read(outp)
+    logp = session_log_path(out) if out else None
+    log = read(logp) if logp else None
+    manp = PR / "a7" / "capture" / "manifest.txt"
+    toolp = PR / "codex" / "a7-tool-out.txt"
+    return finish(run_checks(out, outp, log, logp, read(manp), manp, read(toolp), toolp, read(PR / "codex" / "a7-family.txt")))
+
+
+def pick_cmd(path):
+    """--pick-family <manifest>: print the family a7cap.sh hands to the tool; exit 1 if none qualifies."""
+    counts, pairs = parse_manifest(Path(path).read_text(encoding="utf-8", errors="replace"))
+    fam = pick_family(counts, pairs)
+    if fam:
+        print(fam)
+        return 0
+    print("no family with recorded==draws>0 and dropped=0 and pair rows", file=sys.stderr)
+    return 1
+
+
+def write_fixtures(root):
+    """--fixtures <P root>: write one good set of inputs under a scratch root (stub runs of a7cap.sh only)."""
+    root = Path(root)
+    out, log, man, tool = fx()
+    (root / "logs").mkdir(parents=True, exist_ok=True)
+    (root / "logs" / "dsport.log").write_text(log)
+    (root / "a7" / "capture").mkdir(parents=True, exist_ok=True)
+    (root / "test-area-a7-a-out.txt").write_text(out.replace("X:/fake/log1", (root / "logs").as_posix()))
+    (root / "a7" / "capture" / "manifest.txt").write_text(man)
+    (root / "codex").mkdir(parents=True, exist_ok=True)
+    (root / "codex" / "a7-tool-fixture.txt").write_text(tool)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        if "--pick-family" in sys.argv:
+            sys.exit(pick_cmd(sys.argv[sys.argv.index("--pick-family") + 1]))
+        if "--fixtures" in sys.argv:
+            sys.exit(write_fixtures(sys.argv[sys.argv.index("--fixtures") + 1]))
+        sys.exit(main_files() if "--self-test" not in sys.argv else main())
+    except Exception as e:  # script error
+        print(f"a7_done.py script error: {e!r}")
+        sys.exit(3)

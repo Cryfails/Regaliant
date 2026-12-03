@@ -65,3 +65,37 @@ pub(in crate::gpu::native_pass) fn resolve(
 pub(in crate::gpu::native_pass) fn objects(handle: u16) -> Option<PreparedObjects> {
     crate::gpu::vk::try_ctx()?.direct.as_ref()?.store.as_ref()?.lookup_handle(handle)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::store_id::{HeaderInputs, VertexInputs};
+
+    fn header() -> PacketHeader {
+        PacketHeader {
+            entry: 0x100, hash: 0x99, complete: true,
+            instance: Some(0), wave: Some(32), inputs: None, colors: None, early: None,
+        }
+    }
+
+    #[test]
+    fn packet_hash_only_checks_the_registered_stage() {
+        let header = header();
+        let registered = RegisteredStage {
+            content: std::num::NonZeroU64::new(0x42).unwrap(),
+            inputs: HeaderInputs::Vertex(VertexInputs { wave64: false, instance_location: None }),
+        };
+        let stamp = Some(StageStamp { header_hash: header.hash, registered });
+        assert_eq!(checked_stage(header, stamp, Unformed::VertexHeader), Ok(registered));
+        let edited = PacketHeader { hash: 0x11, ..header };
+        assert_eq!(checked_stage(edited, stamp, Unformed::VertexHeader), Err(Unformed::VertexHeader));
+        let partial = PacketHeader { complete: false, ..header };
+        assert_eq!(checked_stage(partial, stamp, Unformed::VertexHeader), Err(Unformed::VertexHeader));
+    }
+
+    #[test]
+    fn pixel_header_early_tests_cannot_supply_early_ok() {
+        let ps = PacketHeader { early: Some(true), ..header() };
+        assert_eq!(resolve(header(), Some(ps), Some(0), None, None), Resolved::Unformed(Unformed::EarlyOk));
+    }
+}

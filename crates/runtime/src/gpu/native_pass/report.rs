@@ -607,7 +607,7 @@ impl Window {
         let sampled = sampled_count(eligible, self.sample);
         let mut comparison = String::new();
         let comparison_cost = super::compare::render(
-            self.epoch, self.label, self.level != 0, self.reader_capture, self.intervals,
+            self.epoch, self.label, self.level != 0, self.reader_capture, self.lower_draw, self.intervals,
             complete && entered == closed, &mut comparison,
         );
         let reader_full_ms = cost::render(&mut out, self.label, cost::WindowCost {

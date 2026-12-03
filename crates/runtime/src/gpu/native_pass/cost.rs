@@ -38,14 +38,15 @@ pub(crate) enum Group {
     WitnessPipelineSeed,
     WitnessPipelineFresh,
     WitnessPipelineInherited,
+    WitnessPipelinePosition,
 }
 
-const NAMES: [&str; Group::WitnessPipelineInherited as usize + 1] = [
+const NAMES: [&str; Group::WitnessPipelinePosition as usize + 1] = [
     "walk_entry", "walk_exit", "lifecycle", "payload_receipt", "submit_receipt",
     "seal_submit", "origin_receipt", "packet_receipt", "issue_receipt", "instance_bind", "instance_issue", "binding_receipt", "batch_receipt",
     "comparison", "predict", "witness_seal", "witness_exit", "family_decode", "flip_accept", "flip_cut", "flip_presented", "flip_shown",
     "fam2_entry", "fam2_exit", "fam2_join",
-    "witness_pipeline_seed", "witness_pipeline_fresh", "witness_pipeline_inherited",
+    "witness_pipeline_seed", "witness_pipeline_fresh", "witness_pipeline_inherited", "witness_pipeline_position",
 ];
 const READ_BASE: usize = 2 * NAMES.len();
 const EXIT_BASE: usize = READ_BASE + 10;
@@ -322,7 +323,7 @@ pub(super) fn render(
     let witness_ticks = [
         Group::WitnessSeal, Group::WitnessExit, Group::OriginReceipt, Group::IssueReceipt, Group::PacketReceipt,
         Group::BindingReceipt, Group::BatchReceipt, Group::Comparison,
-        // Fresh and inherited snapshots are subphases of BindingReceipt.
+        // Snapshot and position costs are subphases of BindingReceipt and Comparison.
         Group::WitnessPipelineSeed,
     ].into_iter().map(group_ticks).sum::<u64>()
         // The issue receipt also encloses the title's per-issue reader.

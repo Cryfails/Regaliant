@@ -8,6 +8,9 @@ use crate::gpu::native_pass::readers::{self, Field, LowerLeaf, ProgramOrigin, Pr
 use crate::gpu::native_pass::span::WalkId;
 use crate::gpu::native_pass::witness::{Member, Occurrence, ShaderOrigin};
 
+mod lower_draw;
+use lower_draw::LowerRows;
+
 #[derive(Clone, Copy)]
 struct First {
     walk: WalkId,
@@ -60,10 +63,12 @@ pub(super) struct Rows {
     rows: Vec<Row>,
     header: HeaderCounts,
     a10: readers::A10Comparison,
+    lower_draw: Option<LowerRows>,
 }
 
 impl Rows {
-    pub(super) fn enable(&mut self) {
+    pub(super) fn enable(&mut self, lower_draw: bool) {
+        self.lower_draw = lower_draw.then(LowerRows::default);
         self.rows = readers::fields().map(|field| Row {
             field, members: Total::default(), walks: Total::default(),
             reasons: BTreeMap::new(), difference: None,
@@ -96,6 +101,7 @@ impl Rows {
             };
             let game = expected.reader.as_ref().and_then(|projection| projection.values.get(i))
                 .map_or(Err(TraceId { reason: "no_reader_snapshot", next_rva }), GameField::get);
+            let lower = self.lower_draw.as_mut().and_then(|rows| rows.member(row.field, first, game, actual));
             let (result, trace) = match game {
                 Ok(Value::HeaderPair { stage, origin, .. }) => {
                     let witness = actual.and_then(|member| member.shader_origins[match stage {
@@ -110,7 +116,7 @@ impl Rows {
                 Ok(_) if matches!(row.field.lower, LowerLeaf::RawArgument(_)) && a10_failure.is_some() => {
                     (Outcome::Gap, Some(TraceId { reason: a10_failure.unwrap().name(), next_rva }))
                 }
-                Ok(game) => match lower_value(row.field.lower, actual) {
+                Ok(game) => match lower.unwrap_or_else(|| lower_value(row.field.lower, actual)) {
                     Err(reason) => (Outcome::Gap, Some(TraceId { reason, next_rva })),
                     Ok(witness) if witness == *game => (Outcome::Equal, None),
                     Ok(witness) if std::mem::discriminant(&witness) != std::mem::discriminant(game) => {
@@ -155,6 +161,9 @@ impl Rows {
             let HeaderCounts { members, same_origin, other_origin, unreadable } = self.header;
             let fields = readers::HEADER_PAIR_GROUPS;
             let _ = writeln!(out, "NPASS HEADER_PAIR label={label} fields={fields} registers={registers} members={members} same_origin={same_origin} other_origin={other_origin} unreadable={unreadable}");
+        }
+        if let Some(lower) = self.lower_draw {
+            lower.render(out, label, flips, complete);
         }
         for row in self.rows {
             let Field { name, source, slot, face, next_rva, .. } = *row.field;

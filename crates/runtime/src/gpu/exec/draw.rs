@@ -2453,7 +2453,7 @@ impl Exec {
         use crate::gpu::native_pass::witness as np;
         np::Batch::record(&mut self.native_batch, || {
             let epoch = np::lower_draw::epoch();
-            let lower_draw = (epoch != 0).then_some(np::lower_draw::Stamp { epoch, path });
+            let lower_draw = (epoch != 0).then_some(np::lower_draw::Stamp::new(epoch, path));
             let pipeline = if lower_draw.is_some() {
                 self.dyncache.draw_pipeline(epoch, self.batch_count, path)
             } else {
@@ -4623,7 +4623,7 @@ impl Exec {
             np::Batch::record(&mut self.native_batch, || {
                 use np::lower_draw::{Path, Stamp};
                 let path = if was_delta { Path::Delta } else if rebound { Path::FullBind } else { Path::FullUnchanged };
-                let lower_draw = (lower_epoch != 0).then_some(Stamp { epoch: lower_epoch, path });
+                let lower_draw = (lower_epoch != 0).then_some(Stamp::new(lower_epoch, path));
                 let pipeline = if lower_draw.is_some() {
                     self.dyncache.draw_pipeline(lower_epoch, self.batch_count, path)
                 } else {

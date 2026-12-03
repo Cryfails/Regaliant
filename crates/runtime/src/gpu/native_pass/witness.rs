@@ -437,6 +437,7 @@ pub(in crate::gpu) struct Execution {
     ordinal: u32,
     start: u64,
     capacity: usize,
+    lower_epoch: u64,
     packets: Receipts<PacketFootprint>,
     members: Receipts<MemberReceipt>,
     incomplete: AtomicBool,
@@ -452,9 +453,43 @@ impl Execution {
         LIVE_EXECUTIONS.fetch_add(1, Relaxed);
         Self {
             submitted, ordinal, start, capacity,
+            lower_epoch: lower_draw::epoch(),
             packets: Receipts::new(capacity),
             members: Receipts::new(capacity),
             incomplete: AtomicBool::new(!reserved),
+        }
+    }
+
+    fn bind_lower_positions(
+        &self, span: &span::Sealed, bits: impl Iterator<Item = u16>, join: &Join, members: &mut [Member],
+        accepted: impl Fn(&Issue) -> Option<lower_draw::PortPosition>,
+    ) {
+        // The old walk join identifies the title issue. Lane 1 supplies
+        // Accepted::receipt(issue token) here for final position credit.
+        let mut entries = self.submitted.entries.iter().filter(|entry| entry.accepted == Some(self.ordinal));
+        let base = entries.next().filter(|entry| entry.original == span.original_ordinal
+            && entry.address == span.accepted.start
+            && u64::from(entry.words) * 4 == span.accepted.end - span.accepted.start
+            && entries.next().is_none()).map(|entry| entry.address);
+        let mut pairs = join.pairs.iter().peekable();
+        let mut issues = span.walk.issues.iter().peekable();
+        for (upper, bit) in bits.enumerate() {
+            let Some(&(_, lower)) = pairs.next_if(|&&(index, _)| index == upper) else { continue };
+            let member = &mut members[lower];
+            let Some(stamp) = &mut member.draw.lower_draw else { continue };
+            if stamp.epoch != self.lower_epoch || member.occurrence.original_ordinal != span.original_ordinal {
+                stamp.position = lower_draw::PositionStatus::Wrong;
+                continue;
+            }
+            while issues.next_if(|issue| issue.bit < bit).is_some() {}
+            let issue = issues.next_if(|issue| issue.bit == bit);
+            let joined = issue.zip(base).and_then(|(issue, base)| {
+                span.accepted.contains(&issue.packet).then(|| lower_draw::PortPosition {
+                    queue: self.submitted.queue, sequence: self.submitted.sequence,
+                    ordinal: self.ordinal, offset: issue.packet - base,
+                })
+            });
+            stamp.position = lower_draw::check_position(member.occurrence, joined, issue.and_then(&accepted));
         }
     }
 
@@ -544,7 +579,7 @@ impl Drop for Execution {
             let prices = if receipts.iter().any(|(_, _, price)| price.is_some()) {
                 receipts.iter_mut().map(|(_, _, price)| price.take()).collect()
             } else { Vec::new() };
-            let members: Vec<_> = receipts.iter().map(|(_, receipt, _)| *receipt).collect();
+            let mut members: Vec<_> = receipts.iter().map(|(_, receipt, _)| *receipt).collect();
             let (issued, zero_records) = issued_counts(packets, &members, span.accepted.start);
             let failure = if let Err(reason) = span::check_settled_writers(span) {
                 if let Some(sample) = span.walk.sample {
@@ -558,6 +593,12 @@ impl Drop for Execution {
             };
             let bits = predicted.members().get().into_iter().flatten().map(|member| member.bit());
             let join = join_positions(bits, &span.walk.issues, packets, &members, span.accepted.start, failure);
+            if self.lower_epoch == span.walk.id.epoch && !join.pairs.is_empty() {
+                let _cost = TickPair::start(Group::WitnessPipelinePosition);
+                let expected = predicted.members().get().into_iter().flatten();
+                let bits = expected.map(|member| member.bit());
+                self.bind_lower_positions(span, bits, &join, &mut members, |_| None);
+            }
             if let Some(sample) = span.walk.sample {
                 if failure != Some(JoinGap::WriterHistory) {
                     sample.mark(if !members.is_empty() {

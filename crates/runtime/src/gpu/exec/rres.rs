@@ -15,6 +15,8 @@ use crate::gpu::{fe2, precache, resident, shaders, tune, verify};
 use crate::gpu::resident::{MIRROR_BASE, PAGE};
 use crate::mem;
 
+pub(in crate::gpu) mod snapshot;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::gpu) enum Refusal {
     Batch,

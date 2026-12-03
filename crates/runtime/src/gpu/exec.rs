@@ -30069,7 +30069,7 @@ impl Exec {
                                     .map(|h| (h.0, h.1, h.2))
                             })
                         };
-                        if tiny_ok && tiny.is_none() && home.is_none() {
+                        if rres::snapshot::tiny_fallback(tiny_ok, tiny.is_some(), home.is_some()) {
                             tiny = self.snapshot_as(base, size, 4096, false);
                         }
                         if imm_state_on() && home.is_some() && tiny.is_none() && read_only && IMM_PROGS.contains(&p.code_hash) && matches!(*res_i, Resolved::Buffer(_)) {
@@ -30099,7 +30099,9 @@ impl Exec {
                         let data_load = read_only && matches!(*res_i, Resolved::Global(_, Some(_)));
                         let snap = if tiny.is_some() {
                             tiny
-                        } else if read_only && resident.is_none() && home.is_none() && data_load && dsw!(self, data_snapshots, super::tune::data_snapshots()) {
+                        } else if rres::snapshot::data_fallback(read_only, resident.is_some(), home.is_some(), data_load)
+                            && dsw!(self, data_snapshots, super::tune::data_snapshots())
+                        {
                             self.snapshot_exact(base, size)
                         } else {
                             None
@@ -30110,7 +30112,13 @@ impl Exec {
                         BindClock::mark(&mut clk, 4);
                         // Other read-only buffers: a copy made at the batch's start
                         // (dispatches only with `tune pre_cs`).
-                        let pre = if read_only && snap.is_none() && mirrored.is_none() && home.is_none() && (!allow_shadow || dsw!(self, pre_cs, super::tune::pre_cs())) { self.pre_copy(base, size) } else { None };
+                        let pre = if rres::snapshot::pre_copy_fallback(read_only, snap.is_some(), mirrored.is_some(), home.is_some())
+                            && (!allow_shadow || dsw!(self, pre_cs, super::tune::pre_cs()))
+                        {
+                            self.pre_copy(base, size)
+                        } else {
+                            None
+                        };
                         if pre.is_some() {
                             placement = Placement::PreCopy;
                         }

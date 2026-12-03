@@ -2637,11 +2637,11 @@ fn settle_member(pool: &Pool, member: &mut Member, after: impl FnOnce() -> Read<
 }
 
 fn settle_members(pool: &Pool, members: &mut [Member], memory: &Memory<'_>, bulk: bool) {
-    let individual = memory.for_site(pool, ReadSite::Settle);
+    let settle = memory.for_site(pool, ReadSite::Settle);
     if !bulk {
         for member in members {
             let (base, offset) = (member.base, member.offset);
-            settle_member(pool, member, || argument_words(&individual, base, offset));
+            settle_member(pool, member, || argument_words(&settle, base, offset));
         }
         return;
     }
@@ -2666,7 +2666,7 @@ fn settle_members(pool: &Pool, members: &mut [Member], memory: &Memory<'_>, bulk
                 pool.settle_span_cap.hit();
                 None
             } else {
-                base.checked_add(u64::from(min)).and_then(|at| memory.copy(at, &mut bytes[..span]).ok())
+                base.checked_add(u64::from(min)).and_then(|at| settle.probe(at, &mut bytes[..span]))
                     .map(|()| &bytes[..span])
             }
         } else { None };
@@ -2678,7 +2678,7 @@ fn settle_members(pool: &Pool, members: &mut [Member], memory: &Memory<'_>, bulk
                     let at = (offset - min) as usize;
                     Ok(std::array::from_fn(|i| dword(data, at + i * 4)))
                 }
-                None => argument_words(&individual, base, offset),
+                None => argument_words(&settle, base, offset),
             });
         }
     }

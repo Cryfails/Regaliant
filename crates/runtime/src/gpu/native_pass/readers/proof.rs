@@ -12,19 +12,14 @@ use crate::gpu::flightrec::{MeasurementSlot, frequency_hz, now};
 
 use super::sites::{Abi, Fingerprint, Handler, HookArgs, Site, Sites};
 
-mod arena;
-mod order;
+pub(in crate::gpu::native_pass) mod arena;
+pub(in crate::gpu::native_pass) mod order;
 mod reload;
 mod shader;
 mod streams;
 mod textures;
 mod vertex;
-pub(in crate::gpu::native_pass) use arena::{Label as ArenaLabel, Receipts as ArenaReceipts};
 pub(in crate::gpu::native_pass) use order::walk_entry;
-pub(in crate::gpu::native_pass) use order::{
-    Accepted, AcceptedCopy, AcceptedDraw, AcceptedWalk, CopyRoute, Handoff, Queue,
-    Receipts as OrderReceipts, SignalWait,
-};
 pub(crate) use shader::programmed;
 
 pub(in crate::gpu::native_pass) const GROUP: &str = "reader_proof";
@@ -85,8 +80,8 @@ pub(in crate::gpu::native_pass) struct Row {
 /// position. Pass complete populations only. A refused join stays empty.
 #[derive(Default)]
 pub(in crate::gpu::native_pass) struct AcceptedInputs<'a> {
-    pub(in crate::gpu::native_pass) order: Option<OrderReceipts<'a>>,
-    pub(in crate::gpu::native_pass) arena: Option<ArenaReceipts<'a>>,
+    pub(in crate::gpu::native_pass) order: Option<order::Receipts<'a>>,
+    pub(in crate::gpu::native_pass) arena: Option<arena::Receipts<'a>>,
     pub(in crate::gpu::native_pass) seal: Option<SealCost>,
 }
 

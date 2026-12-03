@@ -460,6 +460,7 @@ mod tests {
             assert_eq!(epoch, 7);
             hits.set(hits.get() + 1);
         });
+        dispatch_enabled(tag | PROOF, Some(3), |_| panic!("proof-only counter"), |_| panic!("proof-only reader"));
         dispatch_enabled(0, Some(3), |_| panic!("counter off"), |_| panic!("reader off"));
         assert_eq!(hits.get(), 2);
     }

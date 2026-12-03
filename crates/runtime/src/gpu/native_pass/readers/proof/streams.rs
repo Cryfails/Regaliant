@@ -244,13 +244,7 @@ fn published(args: &HookArgs<'_>, read: &Read) -> TapResult {
         return Err(());
     }
     let alternate = read.bytes::<1>(args.gpr(12), 0x5c).ok_or(())?[0] & 2 != 0;
-    let kind = if init.buffered != 0 {
-        BUFFERED
-    } else if alternate {
-        ALTERNATE
-    } else {
-        ORDINARY
-    };
+    let kind = u64::from(alternate) * ALTERNATE | u64::from(init.buffered != 0) * BUFFERED;
     ROOTS.publish(
         read,
         root,
@@ -383,7 +377,7 @@ fn bind_root(args: &HookArgs<'_>, read: &Read) -> TapResult {
     }
     // Buffered parts are a distinct population. The plain part proof does
     // not admit their table even if the pointer happens to match today.
-    if init.kind == BUFFERED || table != geometric_table {
+    if init.kind & BUFFERED != 0 || table != geometric_table {
         return Ok(Some((INELIGIBLE, words)));
     }
     let descriptors = read.bytes::<176>(table, 0).ok_or(())?;
@@ -391,6 +385,8 @@ fn bind_root(args: &HookArgs<'_>, read: &Read) -> TapResult {
     if ROOTS.ticket(root, args.epoch) != ticket
         || !geometry_ready(read, set, lifetime, geometric_table)
         || read.q(root, 0).ok_or(())? != table
+        || read.q(mesh, 0x70).ok_or(())? != geometry
+        || read.q(geometry, GEO_TABLE).ok_or(())? != geometric_table
     {
         return Ok(Some((STALE, words)));
     }
@@ -463,8 +459,11 @@ pub(super) fn summarize(report: &mut Report<'_>, rows: &[Row]) {
                 counts[1].observe(row.words[1] != row.words[3], row);
             }
             PUBLISH_AT => {
-                if row.kind != ALTERNATE {
-                    counts[2].observe(row.kind == BUFFERED || row.words[3] != row.words[4], row);
+                if row.kind & ALTERNATE == 0 {
+                    counts[2].observe(
+                        row.kind & BUFFERED != 0 || row.words[3] != row.words[4],
+                        row,
+                    );
                 }
             }
             RETIRE_AT => {

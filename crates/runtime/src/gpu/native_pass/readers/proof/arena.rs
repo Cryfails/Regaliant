@@ -292,6 +292,13 @@ fn bad_slot(before: u64, after: u64) -> bool {
     before > 1 || after != (before ^ 1)
 }
 
+fn generation_differs(prior: Row, next: Row) -> bool {
+    let [_, before_generation, before, after_generation, ..] = next.words;
+    before_generation != after_generation
+        || (prior.words[3] as u32).wrapping_add(1) != after_generation as u32
+        || prior.words[4] != before
+}
+
 #[derive(Clone, Copy)]
 pub(in crate::gpu::native_pass) struct Label {
     pub(in crate::gpu::native_pass) key: Accepted,
@@ -326,8 +333,7 @@ pub(super) fn summarize(report: &mut Report<'_>, rows: &[Row], receipts: Option<
     let mut ranges = BTreeMap::<u32, RangeIndex>::new();
     let mut resets = BTreeMap::<u32, Vec<Row>>::new();
     let mut reset_entries = BTreeMap::<u32, u64>::new();
-    let mut labels = BTreeMap::<u32, u64>::new();
-    let mut label_waits = BTreeMap::<u32, Row>::new();
+    let mut labels = BTreeMap::<u32, Option<u64>>::new();
     for &row in rows {
         match row.site {
             ALLOC_RETURN if row.kind == 0 => {
@@ -341,10 +347,10 @@ pub(super) fn summarize(report: &mut Report<'_>, rows: &[Row], receipts: Option<
             RESET_RETURN => resets.entry(row.words[3] as u32).or_default().push(row),
             RESET_AT => *reset_entries.entry(row.words[1] as u32).or_default() += 1,
             EOP_AT => {
-                labels.insert(row.words[2] as u32, row.words[1]);
-            }
-            WAIT_RETURN => {
-                label_waits.insert(row.words[1] as u32, row);
+                labels
+                    .entry(row.words[2] as u32)
+                    .and_modify(|address| *address = None)
+                    .or_insert(Some(row.words[1]));
             }
             _ => {}
         }
@@ -371,7 +377,17 @@ pub(super) fn summarize(report: &mut Report<'_>, rows: &[Row], receipts: Option<
     );
     let mut flips = 0;
     let mut c2_candidates = 0;
+    let mut prior_resets = BTreeMap::<u64, Row>::new();
+    let mut wait_gap = Count::default();
     for &row in rows {
+        if row.site == RESET_RETURN {
+            let prior = prior_resets.insert(row.words[0], row);
+            if report.scored(row)
+                && let Some(prior) = prior
+            {
+                gen_step.observe(generation_differs(prior, row), row);
+            }
+        }
         // The handle can be sampled in the left guard before the scored flips.
         if row.site == FLIP_AT && row.kind == 1 && handle_index.population == 0 {
             handle_index.observe(row.words[2] < 2, row);
@@ -391,19 +407,8 @@ pub(super) fn summarize(report: &mut Report<'_>, rows: &[Row], receipts: Option<
                 );
             }
             RESET_RETURN => {
-                let [_, before_gen, before, after_gen, after, ..] = row.words;
+                let [_, _, before, _, after, ..] = row.words;
                 slots.observe(bad_slot(before, after), row);
-                if let Some(prior) = resets
-                    .get(&(after_gen as u32).wrapping_sub(1))
-                    .filter(|v| v.len() == 1)
-                {
-                    gen_step.observe(
-                        before_gen != after_gen
-                            || (prior[0].words[3] as u32).wrapping_add(1) != after_gen as u32
-                            || prior[0].words[4] != before,
-                        row,
-                    );
-                }
             }
             ALLOC_RETURN => {
                 bad_alloc.observe(row.kind != 0, row);
@@ -421,7 +426,9 @@ pub(super) fn summarize(report: &mut Report<'_>, rows: &[Row], receipts: Option<
             }
             WAIT_RETURN => {
                 let frame = (row.words[1] as u32).wrapping_sub(2);
-                if let Some(&label) = labels.get(&frame) {
+                let label = labels.get(&frame).copied().flatten();
+                wait_gap.observe(label.is_none(), row);
+                if let Some(label) = label {
                     labels_seen.observe(
                         label != row.words[3] || u64::from(frame) != row.words[4],
                         row,
@@ -458,6 +465,7 @@ pub(super) fn summarize(report: &mut Report<'_>, rows: &[Row], receipts: Option<
     next_overlap.print(report, "G4", "overlap_c_plus_1", "arena_allocation_ranges");
     report.require(&[EOP_AT, WAIT_RETURN]);
     labels_seen.print(report, "G4", "label_wait_differs", "eop_and_renderer_wait");
+    wait_gap.print(report, "G4", "label_wait_unjoined", "eop_and_renderer_wait");
     report.gap(
         "G4",
         "outstanding_arena_jobs",
@@ -484,6 +492,16 @@ pub(super) fn summarize(report: &mut Report<'_>, rows: &[Row], receipts: Option<
         return;
     };
     let mut more_overlap = Count::default();
+    let mut label_unjoined = Count::default();
+    let mut accepted_labels = BTreeMap::<u32, Option<Label>>::new();
+    for &label in receipts.labels {
+        if labels.get(&label.frame).copied().flatten() == Some(label.address) {
+            accepted_labels
+                .entry(label.frame)
+                .and_modify(|entry| *entry = None)
+                .or_insert(Some(label));
+        }
+    }
     for &row in rows {
         if row.site != ALLOC_RETURN || row.kind != 0 || !report.scored(row) {
             continue;
@@ -493,15 +511,18 @@ pub(super) fn summarize(report: &mut Report<'_>, rows: &[Row], receipts: Option<
         let Some(prior) = ranges.get(&c) else {
             continue;
         };
-        let Some(label) = receipts
-            .labels
-            .iter()
-            .find(|l| l.frame == c && labels.get(&c) == Some(&l.address))
-        else {
-            continue;
-        };
-        if label.observed_tick.is_some_and(|tick| row.end < tick) {
-            more_overlap.observe(prior.overlaps(ptr, ptr + size), row);
+        match accepted_labels
+            .get(&c)
+            .copied()
+            .flatten()
+            .and_then(|label| label.observed_tick)
+        {
+            Some(tick) if row.end < tick => {
+                label_unjoined.observe(false, row);
+                more_overlap.observe(prior.overlaps(ptr, ptr + size), row);
+            }
+            Some(tick) if row.start >= tick => label_unjoined.observe(false, row),
+            _ => label_unjoined.observe(true, row),
         }
     }
     let (mut late_copy, mut unjoined) = (0, 0);
@@ -520,9 +541,7 @@ pub(super) fn summarize(report: &mut Report<'_>, rows: &[Row], receipts: Option<
         {
             continue;
         }
-        let label = receipts.labels.iter().find(|label| {
-            label.frame == copy.frame && labels.get(&copy.frame) == Some(&label.address)
-        });
+        let label = accepted_labels.get(&copy.frame).copied().flatten();
         if let Some(late) = label
             .and_then(|label| copy_after_label(copy.key, label.key, receipts.proved_copy_edges))
         {
@@ -537,6 +556,12 @@ pub(super) fn summarize(report: &mut Report<'_>, rows: &[Row], receipts: Option<
         report,
         "G4",
         "overlap_c_plus_2_before_label",
+        "accepted_label_completion",
+    );
+    label_unjoined.print(
+        report,
+        "G4",
+        "c_plus_2_label_unjoined",
         "accepted_label_completion",
     );
     report.count(
@@ -558,6 +583,30 @@ pub(super) fn summarize(report: &mut Report<'_>, rows: &[Row], receipts: Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generation_jump_fails_and_wrap_is_contiguous() {
+        let reset = |generation: u32, before, after| Row {
+            site: RESET_RETURN,
+            start: 0,
+            end: 0,
+            thread: 1,
+            kind: 0,
+            words: [
+                0,
+                u64::from(generation),
+                before,
+                u64::from(generation),
+                after,
+                0,
+                0,
+                0,
+            ],
+        };
+        assert!(generation_differs(reset(3, 0, 1), reset(5, 1, 0)));
+        assert!(!generation_differs(reset(3, 0, 1), reset(4, 1, 0)));
+        assert!(!generation_differs(reset(u32::MAX, 0, 1), reset(0, 1, 0)));
+    }
 
     #[test]
     fn rejects_slot_reuse_and_detects_nested_live_ranges() {

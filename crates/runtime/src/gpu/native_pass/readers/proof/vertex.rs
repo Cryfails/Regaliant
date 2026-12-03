@@ -1,6 +1,9 @@
 //! G6. Analyze code copied from a successful live title create, after capture.
 
-use std::{cell::Cell, collections::BTreeMap};
+use std::{
+    cell::Cell,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use super::{
     Count, HookArgs, Probe, Read, Report, Row, TapResult, fingerprint, order, probe, shader,
@@ -309,6 +312,7 @@ pub(super) fn summarize(report: &mut Report<'_>, rows: &[Row]) {
     let mut programs = BTreeMap::<Identity, Program>::new();
     let mut live = BTreeMap::<u64, Lifetime>::new();
     let mut bindings = BTreeMap::<(u64, u64, u64, u64), Identity>::new();
+    let mut generations = BTreeSet::new();
     let mut checks: [Count; 6] = std::array::from_fn(|_| Count::default());
     for &row in rows {
         match row.site {
@@ -383,11 +387,12 @@ pub(super) fn summarize(report: &mut Report<'_>, rows: &[Row]) {
                     .get_mut(&entry.identity)
                     .map_or(Loads::Unsupported, Program::loads);
                 checks[2].observe(loads == Loads::Unsupported, row);
-                if let Loads::Decoded {
-                    root,
-                    position,
-                    bad_descriptor,
-                } = loads
+                if generations.insert(entry.identity)
+                    && let Loads::Decoded {
+                        root,
+                        position,
+                        bad_descriptor,
+                    } = loads
                 {
                     checks[3].observe(!root, row);
                     if root {
@@ -407,8 +412,21 @@ pub(super) fn summarize(report: &mut Report<'_>, rows: &[Row]) {
         "vs_position_descriptor_missing",
         "vs_descriptor_load_shape_differs",
     ];
-    for (name, check) in names.into_iter().zip(checks) {
-        check.print(report, "G6", name, "live_primary_vs");
+    let candidates = checks[1].population.saturating_sub(checks[1].numerator);
+    report.count(
+        "G6",
+        "vs_generations_joined",
+        generations.len() as u64,
+        candidates,
+        "live_primary_vs_binds",
+    );
+    for (index, (name, check)) in names.into_iter().zip(checks).enumerate() {
+        let scope = if index >= 3 {
+            "live_primary_vs_generations"
+        } else {
+            "live_primary_vs_binds"
+        };
+        check.print(report, "G6", name, scope);
     }
 }
 

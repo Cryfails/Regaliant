@@ -407,7 +407,7 @@ fn walk_issue(args: &HookArgs<'_>, read: &Read) -> TapResult {
 /// Lane 1 supplies this only for accepted entries with a proved object
 /// lifetime, producer and position. An address or an attempted submit cannot
 /// build this evidence. Ordinary and final DCB routes share a queue domain.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(in crate::gpu::native_pass) enum Queue {
     Dcb,
     Acb,
@@ -532,7 +532,22 @@ struct DrawChecks {
 }
 
 fn same_view(a: Accepted, b: Accepted) -> bool {
-    (a.invocation, a.view) == (b.invocation, b.view)
+    view_key(a) == view_key(b)
+}
+
+fn view_key(key: Accepted) -> (u64, u64) {
+    (key.invocation, key.view)
+}
+
+fn producer_key(key: Accepted) -> (Queue, u64, u64, u64, u64, u64) {
+    (
+        key.queue,
+        key.port_queue,
+        key.n,
+        key.object,
+        key.generation,
+        key.producer,
+    )
 }
 
 fn last_constants(walk: AcceptedWalk, copies: &[AcceptedCopy]) -> Option<&AcceptedCopy> {
@@ -756,8 +771,32 @@ pub(super) fn summarize(report: &mut Report<'_>, rows: &[Row], receipts: Option<
         return;
     };
     let mut writes = Count::default();
+    let mut writes_by_object = BTreeMap::<_, Vec<_>>::new();
+    let mut copies_by_view = BTreeMap::<_, Vec<_>>::new();
+    let mut edges_by_view = BTreeMap::<_, Vec<_>>::new();
+    for &write in receipts.writes {
+        writes_by_object
+            .entry(producer_key(write))
+            .or_default()
+            .push(write);
+    }
+    for &copy in receipts.copies {
+        copies_by_view
+            .entry(view_key(copy.key))
+            .or_default()
+            .push(copy);
+    }
+    for &edge in receipts.material_edges {
+        edges_by_view
+            .entry(view_key(edge.wait))
+            .or_default()
+            .push(edge);
+    }
     for fork in receipts.handoffs {
-        for &write in receipts.writes {
+        for &write in writes_by_object
+            .get(&producer_key(fork.key))
+            .map_or(&[][..], Vec::as_slice)
+        {
             if let Some(late) = write_after_fork(fork.key, write) {
                 writes.observe(late, fork.row);
             }
@@ -769,10 +808,13 @@ pub(super) fn summarize(report: &mut Report<'_>, rows: &[Row], receipts: Option<
     let mut source = Count::default();
     let mut source_missing = Count::default();
     for &walk in receipts.walks {
-        if let Some(bad) = own_constants_count(walk, receipts.copies) {
+        let copies = copies_by_view
+            .get(&view_key(walk.key))
+            .map_or(&[][..], Vec::as_slice);
+        if let Some(bad) = own_constants_count(walk, copies) {
             own.observe(bad, walk.row);
         }
-        let copy = last_constants(walk, receipts.copies);
+        let copy = last_constants(walk, copies);
         source_missing.observe(copy.is_none(), walk.row);
         if let Some(copy) = copy {
             source.observe(copy.source != walk.constants_source, walk.row);
@@ -799,7 +841,10 @@ pub(super) fn summarize(report: &mut Report<'_>, rows: &[Row], receipts: Option<
     );
     let mut counts: [Count; 4] = std::array::from_fn(|_| Count::default());
     for &draw in receipts.draws {
-        let result = draw_checks(draw, receipts.copies, receipts.material_edges);
+        let view = view_key(draw.key);
+        let copies = copies_by_view.get(&view).map_or(&[][..], Vec::as_slice);
+        let edges = edges_by_view.get(&view).map_or(&[][..], Vec::as_slice);
+        let result = draw_checks(draw, copies, edges);
         if let Some(n) = result.intervening {
             counts[0].observe_amount(n, draw.row);
             counts[1].observe(n != 0, draw.row);
@@ -943,5 +988,48 @@ mod tests {
             .material,
             Some(true)
         );
+    }
+
+    #[test]
+    fn material_acb_requires_a_linked_signal_and_matching_earlier_wait() {
+        let draw = AcceptedDraw {
+            key: key(2, 4),
+            constants_route: 0xa12f03,
+            job: 8,
+            material_acb: true,
+            row: Row {
+                site: DRAW_AT,
+                start: 0,
+                end: 0,
+                thread: 0,
+                kind: 0,
+                words: [0; 8],
+            },
+        };
+        let acb = |s| Accepted {
+            queue: Queue::Acb,
+            port_queue: 2,
+            ..key(1, s)
+        };
+        let mut copy = copy(1, 0, CopyRoute::Material);
+        copy.key = acb(0);
+        let edge = SignalWait {
+            signal: acb(1),
+            wait: key(2, 3),
+            signal_address: 0x5000,
+            wait_address: 0x5000,
+            ordered_copy: copy.key,
+        };
+        assert_eq!(draw_checks(draw, &[copy], &[edge]).material, Some(false));
+        let wrong = SignalWait {
+            wait_address: 0x6000,
+            ..edge
+        };
+        assert_eq!(draw_checks(draw, &[copy], &[wrong]).material, Some(true));
+        let late = SignalWait {
+            wait: key(2, 5),
+            ..edge
+        };
+        assert_eq!(draw_checks(draw, &[copy], &[late]).material, Some(true));
     }
 }

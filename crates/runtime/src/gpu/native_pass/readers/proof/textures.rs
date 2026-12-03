@@ -402,7 +402,7 @@ pub(super) fn summarize(report: &mut Report<'_>, rows: &[Row]) {
     let mut materials = BTreeMap::<(u64, u64, u64), Row>::new();
     let mut last = BTreeMap::<u64, Row>::new();
     let mut used = BTreeMap::<(u64, u64, u64, u64), Row>::new();
-    let mut first_writer = BTreeMap::<u64, Row>::new();
+    let mut first_writer = BTreeMap::<(u64, u64), Row>::new();
     let mut seen_tex = BTreeSet::<u64>::new();
     let (mut chain, mut late, mut timing_gap, mut compares, mut snap_loss, mut creation) = (
         Count::default(),
@@ -437,10 +437,14 @@ pub(super) fn summarize(report: &mut Report<'_>, rows: &[Row]) {
                 }
             }
             FIRST_STREAM | SECOND_STREAM => {
-                first_writer.entry(row.words[0]).or_insert(row);
+                first_writer
+                    .entry((row.words[2], row.words[0]))
+                    .or_insert(row);
             }
             site if is_creation(site) => {
-                first_writer.entry(row.words[0]).or_insert(row);
+                first_writer
+                    .entry((row.words[2], row.words[0]))
+                    .or_insert(row);
             }
             _ => {}
         }
@@ -579,14 +583,22 @@ pub(super) fn summarize(report: &mut Report<'_>, rows: &[Row]) {
         creation.numerator,
         "texture_registration_lifetime_unproved",
     );
-    if let Some(failure) = compares.first
-        && let Some(writer) = first_writer.get(&failure.words[2])
-    {
+    if let Some(failure) = compares.first {
         let label = report.label;
+        let (generation, object) = (failure.words[0], failure.words[2]);
+        let (site, thread, reason) = first_writer
+            .get(&(generation, object))
+            .filter(|writer| writer.start <= failure.end)
+            .map_or((0, 0, "writer_unseen"), |writer| {
+                (
+                    writer.site,
+                    writer.thread,
+                    "first_observed_same_frame_address",
+                )
+            });
         let _ = writeln!(
             report.out,
-            "NPASS PROOF_WRITER label={label} rule=G5 object={:#x} rva={:#x} thread={} generation={} reason=first_observed_address",
-            writer.words[0], writer.site, writer.thread, writer.words[2]
+            "NPASS PROOF_WRITER label={label} rule=G5 object={object:#x} rva={site:#x} thread={thread} generation={generation} reason={reason}"
         );
     }
 }

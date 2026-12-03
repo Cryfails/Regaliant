@@ -55,6 +55,15 @@ impl Gap {
 
 type Read<T> = Result<T, Gap>;
 
+const HEADER_NOTE: &str = "header_field_6_awaiting_his_word";
+const PRESET_NOTE: &str = "witness_class3_awaiting_his_word";
+
+impl OpenValues {
+    fn preset_note(&self) -> &'static str {
+        if self.witness_label { PRESET_NOTE } else { "none" }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Guard { Consumed, NotConsumed, Stale }
 

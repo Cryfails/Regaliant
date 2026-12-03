@@ -217,6 +217,7 @@ struct ArmOptions {
     draw_sites: bool,
     reader_proof: bool,
     setters: bool,
+    preset_hook: bool,
 }
 
 impl ArmOptions {
@@ -235,6 +236,7 @@ impl ArmOptions {
                 "draw_sites=0" | "draw_sites=1" => options.draw_sites = word.ends_with('1'),
                 "reader_proof=0" | "reader_proof=1" => options.reader_proof = word.ends_with('1'),
                 "setters" => options.setters = true,
+                "preset_hook" => options.preset_hook = true,
                 _ => return Err(USAGE),
             }
         }
@@ -289,6 +291,7 @@ fn arm_window<'a>(
     let options = ArmOptions::parse(words)?;
     let (label, level, rcs, sample, reader_capture, reader_disables) = arm_settings(label).ok_or(USAGE)?;
     options.validate(level, reader_capture, intervals)?;
+    if options.preset_hook && !matches!(label, "K" | "L") { return Err(USAGE); }
     require_measurement()?;
     let ArmOptions { lower_draw, fam2_rows, draw_sites, reader_proof, .. } = options;
     let seal_order = options.seal_order || options.cull_join == Some(true);
@@ -419,7 +422,7 @@ pub(super) fn readers_off(finish: impl FnOnce()) {
 }
 
 pub(crate) const USAGE: &str =
-    "usage: npass reset | npass arm <X|A|H|E1|A2|L|A3|P|A4|O1|O2|O3|S> <8|128> [seal_order=<0|1>] [cull_join=<0|1>] [lower_draw] [fam2_rows] [draw_sites=<0|1>] [reader_proof=<0|1>] [setters] | npass report | npass switch stream_receipts <0|1> | npass fault_shadow <0|1>";
+    "usage: npass reset | npass arm <X|A|H|E1|A2|L|A3|P|A4|O1|O2|O3|S> <8|128> [seal_order=<0|1>] [cull_join=<0|1>] [lower_draw] [fam2_rows] [draw_sites=<0|1>] [reader_proof=<0|1>] [setters] [preset_hook] | npass report | npass switch stream_receipts <0|1> | npass fault_shadow <0|1>";
 
 fn require_measurement() -> Result<(), &'static str> {
     if flightrec::measurement_owned_by(flightrec::MeasurementOwner::NativePass) {

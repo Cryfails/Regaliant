@@ -8934,7 +8934,7 @@ impl Cp {
     /// repeat of the draw before when it can be (`tune draw_repeat`), else
     /// recorded in full; a vertex stage that needs the word on the CPU gets
     /// it in its register as before. The outcome.
-    fn draw_cpu_args_base(&mut self, w: [u32; 5], sz: u32, inst_loc: u32, a7: bool) -> std::borrow::Cow<'static, str> {
+    fn draw_cpu_args_base(&mut self, gate: u32, w: [u32; 5], sz: u32, inst_loc: u32, a7: bool) -> std::borrow::Cow<'static, str> {
         const GS_USER_DATA: u32 = 0x8C;
         let index = (self.index_base + w[2] as u64 * sz as u64, sz);
         let laps = (!self.compute && super::tune::cp_classes()).then(Instant::now);
@@ -8954,8 +8954,12 @@ impl Cp {
             }
             if let Some(e) = self.exec.as_mut() {
                 if e.draw_repeat_cpu(index, w[0], w[1], w[3] as i32, w[4], a7) {
-                    super::native_pass::rres_w2::repeat_draw();
-                    super::native_pass::oldcore::repeat_path();
+                    if gate & super::native_pass::PACKET_WALKS != 0 {
+                        super::native_pass::rres_w2::repeat_draw();
+                    }
+                    if gate & super::native_pass::OLDCORE_WALKS != 0 {
+                        super::native_pass::oldcore::repeat_path();
+                    }
                     if let Some(((depth, key), t)) = census {
                         super::exec::pass_note(e.prog_class(), depth, key, 3, t.elapsed().as_nanos() as u64);
                     }
@@ -10237,12 +10241,12 @@ impl Cp {
             super::native_pass::rres_w2::packet(at, opcode)
         } else { None };
         if gate & super::native_pass::OLDCORE_WALKS != 0 {
-            return super::native_pass::oldcore::packet(opcode, n, at, self.main_gfx, || self.packet_body(opcode, h, at, n, p, a7));
+            return super::native_pass::oldcore::packet(opcode, n, at, self.main_gfx, || self.packet_body(gate, opcode, h, at, n, p, a7));
         }
-        self.packet_body(opcode, h, at, n, p, a7)
+        self.packet_body(gate, opcode, h, at, n, p, a7)
     }
 
-    fn packet_body(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32, a7: bool) -> Flow {
+    fn packet_body(&mut self, gate: u32, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32, a7: bool) -> Flow {
         if super::flipw::on() {
             super::flipw::set_packet(at);
         }
@@ -10369,7 +10373,7 @@ impl Cp {
                         super::core2::rcsc::lap(super::core2::rcsc::C_FRONT);
                         super::native_pass::price::lap(super::core2::rcsc::C_FRONT);
                     }
-                    let r = self.ind_card_single(opcode, p, native_operands, a7);
+                    let r = self.ind_card_single(gate, opcode, p, native_operands, a7);
                     if self.rcs_cls {
                         super::core2::rcsc::lap(super::core2::rcsc::C_IND);
                         super::native_pass::price::lap(super::core2::rcsc::C_IND);
@@ -10486,7 +10490,7 @@ impl Cp {
                                 // (`tune cpu_args_base`): drawn here.
                                 Some(sz) if ok => {
                                     ia(IA_ARGBASE);
-                                    multi = Some(self.draw_cpu_args_base(w, sz, inst_loc, a7));
+                                    multi = Some(self.draw_cpu_args_base(gate, w, sz, inst_loc, a7));
                                     None
                                 }
                                 sz => {
@@ -13231,7 +13235,7 @@ impl Cp {
 
     /// A single indirect draw (0x24, 0x25) the card reads: its arguments, with no record read.
     /// The count and instances are placeholders (1); the card takes them from the record.
-    fn ind_card_single(&mut self, opcode: u32, p: &dyn Fn(u64) -> u32, native_operands: bool, a7: bool) -> (Option<super::exec::DrawArgs>, Option<std::borrow::Cow<'static, str>>) {
+    fn ind_card_single(&mut self, gate: u32, opcode: u32, p: &dyn Fn(u64) -> u32, native_operands: bool, a7: bool) -> (Option<super::exec::DrawArgs>, Option<std::borrow::Cow<'static, str>>) {
         let indexed = opcode == op::DRAW_INDEX_INDIRECT;
         let rec = if indexed { 20 } else { 16 };
         let offset = p(0);
@@ -13265,7 +13269,9 @@ impl Cp {
                     }
                     if let (Some(c), Some(e)) = (card, self.exec.as_mut()) {
                         if e.draw_repeat_card(&c, index, args.a7) {
-                            super::native_pass::rres_w2::repeat_draw();
+                            if gate & super::native_pass::PACKET_WALKS != 0 {
+                                super::native_pass::rres_w2::repeat_draw();
+                            }
                             let _ = self.take_ahead();
                             self.repeat_ok = true;
                             self.split_if_due();

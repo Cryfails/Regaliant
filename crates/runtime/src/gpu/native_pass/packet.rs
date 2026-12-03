@@ -156,7 +156,7 @@ impl Default for OpenValues {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Run {
     raster: Read<RasterValue>,
     index: Read<(u64, u32, u32)>,
@@ -1296,14 +1296,37 @@ fn read_root(pool: &Pool, memory: &Memory, walk: &Walk, material: Read<u64>, sta
     Ok(Root { address, words, guards, selection, destinations: [packed(1), packed(8)] })
 }
 
-fn read_run(pool: &Pool, memory: &Memory, walk: &Walk, rbp: u64, ord: u32) -> Run {
+// The slices are the fixed title offsets, ending at frame-0x50,
+// encoder+0x1d8, and CB+0x1e1. A failed wide read uses the original words.
+type FrameWords = [u8; 0x58];
+
+fn frame_words<const N: usize>(memory: &Memory, frame: u64, snapshot: Option<&FrameWords>, back: usize, reason: Gap) -> Read<[u8; N]> {
+    if let Some(data) = snapshot {
+        let start = 0xa8 - back;
+        return Ok(data[start..start + N].try_into().unwrap());
+    }
+    memory.read_reason(frame.checked_sub(back as u64).ok_or(reason)?, 0, reason)
+}
+
+fn read_trackers(memory: &Memory, frame: u64, snapshot: Option<&FrameWords>) -> Read<[u32; 2]> {
+    let material = frame_words::<4>(memory, frame, snapshot, 0x5c, Gap::Frame)?;
+    let state = frame_words::<4>(memory, frame, snapshot, 0x90, Gap::Frame)?;
+    Ok([dword(&material, 0), dword(&state, 0)])
+}
+
+#[derive(Default)]
+struct RunWords {
+    encoder: Option<[u8; 16]>,
+    cb: Option<[u8; 0x139]>,
+}
+
+fn read_run(pool: &Pool, memory: &Memory, walk: &Walk, rbp: u64, ord: u32, snapshot: Option<&FrameWords>, merge: bool) -> Run {
     let material = (|| {
-        let list = memory.word_reason(rbp.checked_sub(0x70).ok_or(Gap::Frame)?, 0, Gap::Frame)?;
+        let list = u64::from_le_bytes(frame_words(memory, rbp, snapshot, 0x70, Gap::Frame)?);
         let table = memory.word_reason(list, 0x10, Gap::Frame)?;
         memory.word_reason(table, u64::from(ord.checked_sub(1).ok_or(Gap::Frame)?) * 8, Gap::Frame)
     })();
-    let state = rbp.checked_sub(0x78).ok_or(Gap::Frame)
-        .and_then(|at| memory.word_reason(at, 0, Gap::Frame))
+    let state = frame_words(memory, rbp, snapshot, 0x78, Gap::Frame).map(u64::from_le_bytes)
         .and_then(|at| memory.read_reason::<32>(at, 0, Gap::Frame));
     let raster = (|| {
         let selector = memory.for_site(pool, ReadSite::RasterSelector).read_reason::<4>(material?, 0x3e0, Gap::Read)?;
@@ -1315,9 +1338,16 @@ fn read_run(pool: &Pool, memory: &Memory, walk: &Walk, rbp: u64, ord: u32) -> Ru
         let width = if upper & 0x3fff_0000 == 0x4_0000 { 32 } else { 16 };
         (base, dword(&state, 0x10), width)
     });
-    let (vs_check, vs_gap, vs, vs_root) = read_header(pool, memory, walk, 0x1d0, 0x118, 2);
-    let (ps_check, ps_gap, ps, ps_root) = read_header(pool, memory, walk, 0x1c8, 0xa8, 1);
-    let instance = memory.read_reason::<1>(walk.cb, 0x1e0, Gap::Header).and_then(|[selector]| {
+    let words = if merge {
+        RunWords { encoder: memory.read(walk.encoder, 0x1c8), cb: memory.read(walk.cb, 0xa8) }
+    } else { RunWords::default() };
+    let (vs_check, vs_gap, vs, vs_root) = read_header_from(pool, memory, walk, 0x1d0, 0x118, 2, &words);
+    let (ps_check, ps_gap, ps, ps_root) = read_header_from(pool, memory, walk, 0x1c8, 0xa8, 1, &words);
+    let selector = words.cb.as_ref().map_or_else(
+        || memory.read_reason::<1>(walk.cb, 0x1e0, Gap::Header),
+        |data| Ok([data[0x1e0 - 0xa8]]),
+    );
+    let instance = selector.and_then(|[selector]| {
         if selector | 2 != 2 { return Err(Gap::Header.at(walk.cb + 0x1e0)); }
         vs.and_then(|header| header.and_then(|header| header.instance).ok_or(Gap::Header.at(vs_gap)))
     });
@@ -1328,7 +1358,11 @@ fn read_run(pool: &Pool, memory: &Memory, walk: &Walk, rbp: u64, ord: u32) -> Ru
 }
 
 fn argument_base(memory: &Memory, section: u64, rbp: u64) -> Read<u64> {
-    let v = memory.read_reason::<8>(rbp.checked_sub(0x58).ok_or(Gap::Read)?, 0, Gap::Read)?;
+    argument_base_from(memory, section, rbp, None)
+}
+
+fn argument_base_from(memory: &Memory, section: u64, rbp: u64, snapshot: Option<&FrameWords>) -> Read<u64> {
+    let v = frame_words::<8>(memory, rbp, snapshot, 0x58, Gap::Read)?;
     let base = qword(&v, 0) & ((1 << 48) - 1);
     let from_section = memory.word_reason(section, 0x40, Gap::Read)? & ((1 << 48) - 1);
     (base != 0 && base == from_section).then_some(base).ok_or(Gap::Base)
@@ -1482,12 +1516,26 @@ type RootHint = Option<Option<u64>>;
 fn read_header(
     pool: &Pool, memory: &Memory, walk: &Walk, encoder: u64, cb: u64, stage: u8,
 ) -> (HeaderRead, u64, Read<Option<super::readers::PacketHeader>>, RootHint) {
+    read_header_from(pool, memory, walk, encoder, cb, stage, &RunWords::default())
+}
+
+fn read_header_from(
+    pool: &Pool, memory: &Memory, walk: &Walk, encoder: u64, cb: u64, stage: u8, words: &RunWords,
+) -> (HeaderRead, u64, Read<Option<super::readers::PacketHeader>>, RootHint) {
     use super::readers::PacketHeaderError;
 
     let header = memory.for_site(pool, ReadSite::Header);
     let declaration = memory.for_site(pool, ReadSite::HeaderDecl);
-    let copies = header.word_reason(walk.encoder, encoder, Gap::Header)
-        .and_then(|at| header.word_reason(walk.cb, cb, Gap::Header).map(|copy| (at, copy)));
+    let encoder_word = words.encoder.as_ref().map_or_else(
+        || header.word_reason(walk.encoder, encoder, Gap::Header),
+        |data| Ok(qword(data, (encoder - 0x1c8) as usize)),
+    );
+    let copies = encoder_word.and_then(|at| {
+        words.cb.as_ref().map_or_else(
+            || header.word_reason(walk.cb, cb, Gap::Header),
+            |data| Ok(qword(data, (cb - 0xa8) as usize)),
+        ).map(|copy| (at, copy))
+    });
     let (at, copy) = match copies {
         Ok(pair) => pair,
         Err(why) => return (HeaderRead::Copy, why.address, Err(why), None),
@@ -1545,14 +1593,11 @@ pub(super) fn member(cb: u64, draw: u64, bit: u64, frame: u64, offset: u32, modi
         pool.totals.members.fetch_add(1, Relaxed);
         if let Some(caller) = pool.caller(walk.caller_rva) { caller.members.fetch_add(1, Relaxed); }
         let memory = slot.read_memory(pool, walk, Memory::current());
-        let trackers: Read<[u32; 2]> = (|| {
-            let material = memory.read_reason::<4>(frame.checked_sub(0x5c).ok_or(Gap::Frame)?, 0, Gap::Frame)?;
-            let state = memory.read_reason::<4>(frame.checked_sub(0x90).ok_or(Gap::Frame)?, 0, Gap::Frame)?;
-            Ok([dword(&material, 0), dword(&state, 0)])
-        })();
+        let snapshot = frame.checked_sub(0xa8).and_then(|at| memory.read::<0x58>(at, 0));
+        let trackers = read_trackers(&memory, frame, snapshot.as_ref());
         if trackers.is_err() || trackers.ok() != walk.trackers || walk.run_count == 0 {
             let _cost = PacketTimer::start(Phase::PacketRun, active);
-            let run = trackers.map_or_else(Run::unread, |trackers| read_run(pool, &memory, walk, frame, trackers[0]));
+            let run = trackers.map_or_else(Run::unread, |trackers| read_run(pool, &memory, walk, frame, trackers[0], snapshot.as_ref(), true));
             for check in run.header_checks.into_iter().flatten() {
                 pool.header_checks[check as usize].fetch_add(1, Relaxed);
             }
@@ -1565,12 +1610,12 @@ pub(super) fn member(cb: u64, draw: u64, bit: u64, frame: u64, offset: u32, modi
         }
         let base = (|| {
             let at = frame.checked_sub(0xa8).ok_or(Gap::Frame)?;
-            let frame_words = memory.read_reason::<16>(at, 0, Gap::Frame)?;
-            if qword(&frame_words, 0) != walk.section || qword(&frame_words, 8) != walk.context {
+            let frame_data = frame_words::<16>(&memory, frame, snapshot.as_ref(), 0xa8, Gap::Frame)?;
+            if qword(&frame_data, 0) != walk.section || qword(&frame_data, 8) != walk.context {
                 return Err(Gap::Frame.at(at));
             }
             if bit.checked_mul(20) != Some(u64::from(offset)) { return Err(Gap::Frame); }
-            argument_base(&memory, walk.section, frame)
+            argument_base_from(&memory, walk.section, frame, snapshot.as_ref())
         })();
         let record = argument_words(&memory.for_site(pool, ReadSite::Record), base, offset);
         let draw = Member { draw, offset, modifier, base, record, run: walk.run_count - 1,
@@ -3456,6 +3501,36 @@ mod tests {
             }
             let ds = text.lines().find(|line| line.contains("field=dynamic.state.depth_stencil ")).unwrap();
             assert!(ds.ends_with(if preset_hook { "none" } else { PRESET_NOTE }), "{ds}");
+        }
+    }
+
+    #[test]
+    fn packet_merged_frame_and_run_words_match_original_reads() {
+        let pool = Pool::new();
+        let frame = 0x3000;
+        let walk = Walk { encoder: 0x1000, cb: 0x2000, section: 0x4000, ..Default::default() };
+        let mut bytes = [0; 0x6000];
+        bytes[frame - 0x5c..frame - 0x5c + 4].copy_from_slice(&1u32.to_le_bytes());
+        for (at, word) in [(frame - 0x58, 0x5000u64), (0x4040, 0x5000), (0x11d0, 0x5800), (0x2118, 0x5810)] {
+            bytes[at..at + 8].copy_from_slice(&word.to_le_bytes());
+        }
+        for unreadable in [None, Some(frame - 0xa0), Some(frame - 0x5c), Some(0x2120)] {
+            let copy = |address: u64, out: &mut [u8]| {
+                let start = address as usize;
+                let range = start..start.checked_add(out.len())?;
+                if unreadable.is_some_and(|at| range.contains(&at)) { return None; }
+                out.copy_from_slice(bytes.get(range)?);
+                Some(())
+            };
+            let memory = Memory::fixture(&copy);
+            let frame = frame as u64;
+            let snapshot = memory.read::<0x58>(frame - 0xa8, 0);
+            assert_eq!(read_trackers(&memory, frame, snapshot.as_ref()), read_trackers(&memory, frame, None));
+            let base = argument_base_from(&memory, walk.section, frame, snapshot.as_ref());
+            assert_eq!(base, argument_base(&memory, walk.section, frame));
+            assert_eq!(argument_words(&memory, base, 20), argument_words(&memory, argument_base(&memory, walk.section, frame), 20));
+            assert_eq!(read_run(&pool, &memory, &walk, frame, 1, snapshot.as_ref(), true),
+                read_run(&pool, &memory, &walk, frame, 1, None, false));
         }
     }
 

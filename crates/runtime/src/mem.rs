@@ -609,7 +609,7 @@ pub fn rg_readable(a: u64, len: u64) -> Option<bool> {
 }
 
 #[inline]
-fn rg_table(a: u64, end: u64) -> Option<bool> {
+pub(crate) fn rg_table(a: u64, end: u64) -> Option<bool> {
     use std::sync::atomic::Ordering;
     if a < GUEST_BASE || end > GUEST_END || end <= a {
         return None;

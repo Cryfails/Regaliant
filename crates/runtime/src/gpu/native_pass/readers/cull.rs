@@ -466,7 +466,7 @@ pub(in crate::gpu::native_pass) fn seal(
 fn backing(base: u64, bytes: u64, mapping: u64, generation: u64) -> Option<Backing> {
     let end = base.checked_add(bytes)?;
     if base == 0 || bytes == 0 || generation == 0 || crate::sections::on()
-        || crate::mem::rg_readable(base, bytes) != Some(true)
+        || crate::mem::rg_table(base, end) != Some(true)
     {
         return None;
     }

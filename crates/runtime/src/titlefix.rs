@@ -1011,6 +1011,39 @@ mod observe_tests {
 
 
     #[test]
+    fn native_pass_title_fix_failure_preserves_the_table_count() {
+        const CHILD: &str = "NPASS_TITLE_FIX_TABLE_TEST";
+        if std::env::var_os(CHILD).is_some() {
+            let mut image = [0x90; 24];
+            let mut trampoline = [0; 256];
+            let mut patcher = crate::patch::Patcher {
+                image: &mut image, base: 0x1000, tls_slot_disp: 0, tramp_base: 0x2000,
+                tramp: &mut trampoline, tramp_used: 0, hook_allocator: None, native_arena: None,
+            };
+            let valid = fnv1a(&[0x90; 5]);
+            let table = [
+                ("first", 0, valid), ("mismatched fixture", 8, 0), ("last", 16, valid),
+            ].map(|(name, offset, hash)| Fix {
+                name, offset, from: (5, hash),
+                change: Change::Insert { at: 0, code: |_| Vec::new() },
+                kind: "fixture", why: "fixture", only_with: None,
+            });
+            install_title_then_native(&mut patcher,
+                |p| apply_title_fixes(p, &[(0, 24)], &table, false, false, false),
+                None::<fn(&mut crate::patch::Patcher)>);
+            return;
+        }
+        let (_, test) = concat!(module_path!(), "::native_pass_title_fix_failure_preserves_the_table_count")
+            .split_once("::").unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"]).env(CHILD, "1").output().unwrap();
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success(), "{stderr}");
+        assert!(stderr.contains("TITLEFIX expected=3 installed=2"), "{stderr}");
+        assert!(stderr.contains("title fix 'mismatched fixture': unexpected bytes"), "{stderr}");
+    }
+
+    #[test]
     fn native_pass_title_fix_failure_stops_only_prepared_boots() {
         use crate::patch::Patcher;
 
@@ -1024,7 +1057,7 @@ mod observe_tests {
                 tramp: &mut trampoline, tramp_used: 0, hook_allocator: None, native_arena: None,
             };
             let prepared = crate::gpu::native_pass::requested_at_boot();
-            let (expected, installed) = apply_title_fixes(&mut patcher, &[], false, prepared);
+            let (expected, installed) = apply_title_fixes(&mut patcher, &[], &FIXES, false, prepared, prepared);
             assert!(expected > 0);
             assert_eq!(installed, 0);
             return;
@@ -1298,12 +1331,13 @@ fn install_native_pass_fam2_rows(p: &mut crate::patch::Patcher, ranges: &[(u64, 
 pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
     let observe_boot = crate::gpu::native_observe::boot_level() != 0;
     let native_boot = crate::gpu::native_pass::requested_at_boot();
+    let stop_on_failure = std::env::var("DS_NATIVE_PASS_HOOKS").as_deref() == Ok("1");
     if observe_boot {
         vis::set_title_image(p.base, p.image.len() as u64);
     }
     if std::env::var("DS_TITLEFIX").ok().as_deref() == Some("0") {
         if native_boot {
-            title_fix_failure(native_boot, format_args!(
+            title_fix_failure(stop_on_failure, format_args!(
                 "title fixes off (DS_TITLEFIX=0) reason=\"native pass requires title fixes\""
             ));
         }
@@ -1327,7 +1361,7 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
     }
     let shared_cb_init = observe_boot || selected(Some("DS_KCO"));
     let native = native_boot.then(|| prepare_native_pass(p.image_view(), shared_cb_init));
-    install_title_then_native(p, |p| apply_title_fixes(p, ranges, observe_boot, native_boot),
+    install_title_then_native(p, |p| apply_title_fixes(p, ranges, &FIXES, observe_boot, native_boot, stop_on_failure),
         native.map(|result| move |p: &mut crate::patch::Patcher| match result {
             Ok(plan) => install_native_pass(p, ranges, plan),
             Err((rva, reason)) => crate::gpu::native_pass::reject_site(rva, reason),
@@ -1349,8 +1383,7 @@ fn install_title_then_native(
     install_native: Option<impl FnOnce(&mut crate::patch::Patcher)>,
 ) {
     let (expected, installed) = install_titles(p);
-    let (arena_used, arena_free) = p.arena_usage();
-    crate::info!("TITLEFIX expected={expected} installed={installed} arena_used={arena_used} arena_free={arena_free}");
+    log_titlefix(p, expected, installed);
     if let Some(install_native) = install_native {
         p.begin_native_arena();
         install_native(p);
@@ -1358,9 +1391,14 @@ fn install_title_then_native(
     }
 }
 
-fn title_fix_failure(native_boot: bool, message: std::fmt::Arguments<'_>) {
+fn log_titlefix(p: &crate::patch::Patcher, expected: usize, installed: usize) {
+    let (arena_used, arena_free) = p.arena_usage();
+    crate::info!("TITLEFIX expected={expected} installed={installed} arena_used={arena_used} arena_free={arena_free}");
+}
+
+fn title_fix_failure(stop_on_failure: bool, message: std::fmt::Arguments<'_>) {
     crate::error!("{message}");
-    if native_boot {
+    if stop_on_failure {
         // The error logger flushes this line. Exit here, before any native
         // site installs and before the loader can start the title.
         std::process::exit(crate::EXIT_START as i32);
@@ -1368,13 +1406,15 @@ fn title_fix_failure(native_boot: bool, message: std::fmt::Arguments<'_>) {
 }
 
 fn apply_title_fixes(
-    p: &mut crate::patch::Patcher, ranges: &[(u64, u64)], observe_boot: bool, native_boot: bool,
+    p: &mut crate::patch::Patcher, ranges: &[(u64, u64)], table: &[Fix],
+    observe_boot: bool, native_boot: bool, stop_on_failure: bool,
 ) -> (usize, usize) {
-    let mut expected = 0;
-    let mut installed = 0;
     let mut sites = Vec::new();
-    for (i, f) in FIXES.iter().enumerate() {
-        let (observe, legacy, mut site) = match &f.change {
+    // The version table and its startup predicates determine the expected
+    // entries before any fingerprint check can fail or any patch can run.
+    let mut planned = Vec::new();
+    for (i, f) in table.iter().enumerate() {
+        let (observe, legacy, site) = match &f.change {
             Change::ObserveDepth { at } => {
                 let legacy = selected(f.only_with);
                 let site = observe_boot.then(|| native_site(p, f, *at, legacy));
@@ -1397,13 +1437,18 @@ fn apply_title_fixes(
             sites.extend(site);
             continue;
         }
-        expected += 1;
+        planned.push((i, f, observe, legacy, handover_init, site));
+    }
+    let expected = planned.len();
+    let mut installed = 0;
+    for (i, f, observe, legacy, handover_init, mut site) in planned {
         let actual_hash = match site {
             Some(site) => site.actual_hash,
             None => p.image.get(f.offset..f.offset + f.from.0).map(fnv1a),
         };
         if actual_hash != Some(f.from.1) {
-            title_fix_failure(native_boot, format_args!(
+            if stop_on_failure { log_titlefix(p, expected, installed); }
+            title_fix_failure(stop_on_failure, format_args!(
                 "title fix '{}': unexpected bytes at eboot+{:#x} (another title version?); not applied", f.name, f.offset
             ));
             sites.extend(site);
@@ -1476,9 +1521,12 @@ fn apply_title_fixes(
                 crate::info!("title fix '{}' at eboot+{:#x} ({}): {}", f.name, f.offset, f.kind, f.why);
             }
             Ok(()) => {}
-            Err(e) => title_fix_failure(native_boot, format_args!(
-                "title fix '{}' at eboot+{:#x}: {e}; not applied", f.name, f.offset
-            )),
+            Err(e) => {
+                if stop_on_failure { log_titlefix(p, expected, installed); }
+                title_fix_failure(stop_on_failure, format_args!(
+                    "title fix '{}' at eboot+{:#x}: {e}; not applied", f.name, f.offset
+                ));
+            }
         }
     }
     if observe_boot {

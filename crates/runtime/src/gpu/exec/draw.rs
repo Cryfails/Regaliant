@@ -4696,6 +4696,11 @@ impl Exec {
                     // (The recording executor's viewport, which a delta draw leaves as the full draw set it.)
                     viewport: self.dyncache.viewport.unwrap_or(vpw), scissor: self.dyncache.scissor,
                     bias_clamp: witness_b.then(|| reg(0x28B7C)),
+                    // (L2W turn 2, witness_b: words the old core already read; no new register read.)
+                    clip,
+                    z_words: witness_b.then(|| [zs.to_bits(), zo.to_bits()]),
+                    console: (witness_b && crate::gpu::native_pass::packet::first_member())
+                        .then(|| [xs, xo, ys, yo, zs, zo].map(f32::to_bits)),
                 });
             }
             np::Batch::record(&mut self.native_batch, || {
@@ -5455,6 +5460,7 @@ impl Exec {
             let witness = crate::gpu::native_pass::packet::witness_cost();
             if witness.is_some() {
                 crate::gpu::native_pass::packet::configured_depth(depth_surface(cp).map(|surface| surface.format.as_raw()));
+                crate::gpu::native_pass::packet::clip(ctx_reg(cp, 0x28810));
                 self.note_inherited_viewport();
             }
         }

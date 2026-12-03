@@ -8910,6 +8910,7 @@ impl Cp {
                 let witness = super::native_pass::packet::witness_cost();
                 if witness.is_some() && self.exec.is_some() {
                     super::native_pass::packet::configured_depth(super::exec::depth_surface(self).map(|surface| surface.format.as_raw()));
+                    super::native_pass::packet::clip(self.reg(Space::Ctx, 0x204));
                     if let Some(e) = self.exec.as_ref() { e.note_inherited_viewport(); }
                 }
             }
@@ -13196,6 +13197,7 @@ impl Cp {
                         let witness = super::native_pass::packet::witness_cost();
                         if witness.is_some() && card.is_some() && self.exec.is_some() {
                             super::native_pass::packet::configured_depth(super::exec::depth_surface(self).map(|surface| surface.format.as_raw()));
+                            super::native_pass::packet::clip(self.reg(Space::Ctx, 0x204));
                             if let Some(e) = self.exec.as_ref() { e.note_inherited_viewport(); }
                         }
                     }

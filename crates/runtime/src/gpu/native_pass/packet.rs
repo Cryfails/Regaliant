@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, AtomicU64,
 use super::readers::pool::DemandZero;
 use crate::mem::{GuestCopyError, WalkArmChoice, WalkArmPolicy, WalkCopyObservation};
 use super::cost::reader::{self, PacketTimer, Phase};
+use super::viewport::{BIAS_CLAMP_RESET, PASS_VIEWPORT, ViewRows, console_words, extent_in_range, viewport_from_pass};
 
 // NP10-REPORT.md:10749: peak 200 members, 512 slots (2.56x).
 const MEMBERS: usize = 512;
@@ -54,7 +55,7 @@ struct Bounds {
 enum GapKind {
     Read, PassSetup, PassEncoder, PassStale, Preset, RasterMismatch, RasterAmbiguous,
     Base, Frame, Header, RootStale, RootLength, Colour, Lower, Unmatched, Settled,
-    ViewportUntraced, NoExpected,
+    ViewportUntraced, NoExpected, ExtentOutOfRange,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,18 +82,21 @@ impl Gap {
     const Lower: Self = Self::new(GapKind::Lower);
     const Unmatched: Self = Self::new(GapKind::Unmatched);
     const Settled: Self = Self::new(GapKind::Settled);
+    #[allow(dead_code)]
     const ViewportUntraced: Self = Self::new(GapKind::ViewportUntraced);
+    #[allow(dead_code)]
     const NoExpected: Self = Self::new(GapKind::NoExpected);
+    const ExtentOutOfRange: Self = Self::new(GapKind::ExtentOutOfRange);
 
     const fn new(kind: GapKind) -> Self { Self { kind, address: 0 } }
     fn at(self, address: u64) -> Self { Self { address, ..self } }
     fn index(self) -> usize { self.kind as usize }
 
-    const ALL: [Self; 18] = [
+    const ALL: [Self; 19] = [
         Self::Read, Self::PassSetup, Self::PassEncoder, Self::PassStale, Self::Preset,
         Self::RasterMismatch, Self::RasterAmbiguous, Self::Base, Self::Frame, Self::Header,
         Self::RootStale, Self::RootLength, Self::Colour, Self::Lower, Self::Unmatched, Self::Settled,
-        Self::ViewportUntraced, Self::NoExpected,
+        Self::ViewportUntraced, Self::NoExpected, Self::ExtentOutOfRange,
     ];
 
     fn name(self) -> &'static str {
@@ -100,7 +104,7 @@ impl Gap {
          "preset_218", "raster_slot_mismatch", "raster_ambiguous", "argument_base_disagrees",
          "walk_frame", "header_read", "root_stale_guard_off", "root_length",
          "colour_owner_consumed", "old_core_unread", "unmatched", "settled_different",
-         "viewport_untraced", "no_expected_value"][self.index()]
+         "viewport_untraced", "no_expected_value", "extent_out_of_range"][self.index()]
     }
 }
 
@@ -398,6 +402,7 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, wi
     pool.root_words.store(0, Relaxed);
     pool.witness_b.store(witness_b, Relaxed);
     for count in &pool.sync_counts { count.store(0, Relaxed); }
+    pool.view.reset();
     ACTIVE.store(epoch
         | if only { PACKET_ONLY } else { 0 }
         | if preset { PRESET_SWITCH } else { 0 }
@@ -1009,6 +1014,8 @@ struct Pool {
     witness_b: AtomicBool,
     // B0: the stage sync states of the stages bound at the draw (waited, clean, unproven).
     sync_counts: [AtomicU64; 3],
+    // L2W turn 2: the viewport witness rows' own counters (witness_b only).
+    view: ViewRows,
     live_producers: AtomicUsize,
     batches_live: AtomicUsize,
     batches_live_high: AtomicUsize,
@@ -1036,7 +1043,7 @@ impl Pool {
             read_failure_live: AtomicUsize::new(0), read_sample_live: AtomicUsize::new(0),
             read_failure_cap: Cap::new(), read_sample_cap: Cap::new(), faulted_pages_cap: Cap::new(),
             root_address: AtomicU64::new(0), root_words: AtomicU64::new(0),
-            witness_b: AtomicBool::new(false), sync_counts: [const { AtomicU64::new(0) }; 3],
+            witness_b: AtomicBool::new(false), sync_counts: [const { AtomicU64::new(0) }; 3], view: ViewRows::new(),
             live_producers: AtomicUsize::new(0),
             batches_live: AtomicUsize::new(0), batches_live_high: AtomicUsize::new(0),
         }
@@ -2047,7 +2054,7 @@ enum DrawLookup {
 fn find_draw<T>(
     origin: &Origin, at: u64, active: u64, lookup: DrawLookup,
     hash_span: impl Fn(&Pool, &Walk, Option<&FaultedPages>) -> Read<u64>,
-    use_draw: impl FnOnce(&Pool, &Walk, &Member, &Run, Option<&FaultedPages>) -> T,
+    use_draw: impl FnOnce(&Pool, &Walk, &Member, &Run, Option<&FaultedPages>, bool) -> T,
 ) -> Option<T> {
     let pool = &origin.batch.pool;
     let reach = matches!(lookup, DrawLookup::Begin { .. }).then_some(&pool.totals.reach);
@@ -2079,13 +2086,13 @@ fn find_draw<T>(
             if matches!(lookup, DrawLookup::Begin { worker: true }) { reach.hit_on_worker_cp.fetch_add(1, Relaxed); }
         }
         let run = unsafe { (&*slot.runs.get())[member.run].assume_init_ref() };
-        return Some(use_draw(pool, walk, member, run, pages));
+        return Some(use_draw(pool, walk, member, run, pages, i == 0));
     }
     if let Some(reach) = reach { reach.span_or_ordinal_miss.fetch_add(1, Relaxed); }
     None
 }
 
-fn with_draw<T>(at: u64, lookup: DrawLookup, use_draw: impl FnOnce(&Pool, &Walk, &Member, &Run, Option<&FaultedPages>) -> T) -> Option<T> {
+fn with_draw<T>(at: u64, lookup: DrawLookup, use_draw: impl FnOnce(&Pool, &Walk, &Member, &Run, Option<&FaultedPages>, bool) -> T) -> Option<T> {
     with_current_draw(at, epoch(), lookup, |pool, walk, pages| {
         let memory = Memory::current();
         let memory = if pages.is_some() { memory.with_armed(pool, walk.epoch, pages) } else { memory };
@@ -2095,7 +2102,7 @@ fn with_draw<T>(at: u64, lookup: DrawLookup, use_draw: impl FnOnce(&Pool, &Walk,
 
 fn with_current_draw<T>(
     at: u64, active: u64, lookup: DrawLookup, hash_span: impl Fn(&Pool, &Walk, Option<&FaultedPages>) -> Read<u64>,
-    use_draw: impl FnOnce(&Pool, &Walk, &Member, &Run, Option<&FaultedPages>) -> T,
+    use_draw: impl FnOnce(&Pool, &Walk, &Member, &Run, Option<&FaultedPages>, bool) -> T,
 ) -> Option<T> {
     CURRENT.with_borrow(|current| {
         if matches!(lookup, DrawLookup::Begin { .. }) {
@@ -2124,6 +2131,10 @@ struct Lower {
     configured_depth: Option<Option<i32>>,
     viewport: Option<[u32; 6]>,
     scissor: Option<[i32; 4]>,
+    // PA_CL_CLIP_CNTL (0x28810) of an inherited member, set by the witness_b setter.
+    clip: Option<u32>,
+    // The first member of its walk (the console words are checked there only).
+    first: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -2146,6 +2157,12 @@ pub(in crate::gpu) struct DecodedDraw {
     pub(in crate::gpu) scissor: Option<[i32; 4]>,
     // PA_SU_POLY_OFFSET_CLAMP (0x28B7C), read under witness_b only.
     pub(in crate::gpu) bias_clamp: Option<u32>,
+    // PA_CL_CLIP_CNTL (0x28810), the word draw_inner already read.
+    pub(in crate::gpu) clip: u32,
+    // witness_b: the old core's Z scale and Z offset words (0x2844C, 0x28450), every decoded member.
+    pub(in crate::gpu) z_words: Option<[u32; 2]>,
+    // witness_b, a walk's first member only: the six console words 0x2843C..0x28450 in register order.
+    pub(in crate::gpu) console: Option<[u32; 6]>,
 }
 
 pub(in crate::gpu) fn decoded_draw(value: DecodedDraw) {
@@ -2178,8 +2195,8 @@ pub(in crate::gpu) fn begin_draw(at: u64, worker: bool) -> Option<DrawScope> {
     let active = epoch();
     if active == 0 { return None; }
     let _cost = PacketTimer::start(Phase::PacketHandover, active);
-    with_draw(at, DrawLookup::Begin { worker }, |_, _, member, _, _| member.consumed.load(Acquire) == 0).filter(|&fresh| fresh)?;
-    let current = Lower { at, compared: false, operands: None, initiator: None, decoded: None, bind: [Bind::Absent; 2], configured_depth: None, viewport: None, scissor: None };
+    let (_, first) = with_draw(at, DrawLookup::Begin { worker }, |_, _, member, _, _, first| (member.consumed.load(Acquire) == 0, first)).filter(|&(fresh, _)| fresh)?;
+    let current = Lower { at, compared: false, operands: None, initiator: None, decoded: None, bind: [Bind::Absent; 2], configured_depth: None, viewport: None, scissor: None, clip: None, first };
     Some(DrawScope(LOWER.with(|lower| lower.replace(Some(current)))))
 }
 
@@ -2220,6 +2237,22 @@ pub(in crate::gpu) fn viewport(words: Option<[u32; 6]>, scissor: Option<[i32; 4]
     });
 }
 
+/// witness_b, inherited members only: PA_CL_CLIP_CNTL (0x28810) as the old core holds it. The
+/// caller checks `witness_b_active` first.
+pub(in crate::gpu) fn clip(word: u32) {
+    LOWER.with(|lower| {
+        if let Some(mut current) = lower.get() {
+            current.clip = Some(word);
+            lower.set(Some(current));
+        }
+    });
+}
+
+/// witness_b: the draw in scope is the first member of its walk (read only when witness_b is on).
+pub(in crate::gpu) fn first_member() -> bool {
+    LOWER.with(|lower| lower.get().is_some_and(|current| current.first))
+}
+
 pub(in crate::gpu) fn raw_words(words: [u32; 5], instance_location: u32) {
     LOWER.with(|lower| {
         if let Some(mut current) = lower.get() && let Some(operands) = current.operands.as_mut() {
@@ -2258,9 +2291,11 @@ impl Value {
     }
 }
 
-// Rows 36.. exist only in a witness_b window; the first 36 are build 2's rows.
+// Rows 36.. exist only in a witness_b window; the first 36 are build 2's rows. Rows 33, 37 and 38
+// compare against `viewport_from_pass` (a witness expectation only); 39 against the AGC defaults
+// table; 40 against the closed window the guest emits (WD-7B section 5).
 const BUILD2_FIELDS: usize = 36;
-const FIELD_NAMES: [(&str, &str); 40] = [
+const FIELD_NAMES: [(&str, &str); 41] = [
     ("color.formats", "1"), ("depth.format", "1"),
     ("blend.record", "1"), ("write.masks", "1"),
     ("argument.index_count", "2"), ("argument.instance_count", "2"),
@@ -2277,7 +2312,7 @@ const FIELD_NAMES: [(&str, &str); 40] = [
     ("pass.attachments.depth.configured_format", "1"),
     ("viewport.extent", "1"), ("scissor.rectangle", "1"), ("pass.clear.depth", "1"),
     ("pass.render_area", "1"), ("viewport.y_sign", "witness"), ("viewport.depth_range", "witness"),
-    ("dynamic.state.raster.bias_clamp", "witness"),
+    ("dynamic.state.raster.bias_clamp", "witness"), ("raster.depth_clip", "1"),
 ];
 
 // Fields the packet reads but never compares: no old-core witness exists at the draw.
@@ -2288,20 +2323,20 @@ fn read_not_compared(field: usize, witness_b: bool) -> bool { field == 35 || (!w
 #[repr(u8)]
 enum NotCompared {
     ExpectedUnread, NoDecodedDraw, InheritedPath, RenderingNone, NoOperands, NoDrawEvidence,
-    ColourBound, NoDepthSurface, NoScissor, RootUnobserved, Untraced, Other,
+    ColourBound, NoDepthSurface, NoScissor, RootUnobserved, Untraced, Other, ExtentOutOfRange,
 }
 
 impl NotCompared {
-    const COUNT: usize = 12;
+    const COUNT: usize = 13;
     const NAMES: [&'static str; Self::COUNT] = [
         "expected_unread", "no_decoded_draw", "inherited_path", "rendering_none", "no_operands",
         "no_draw_evidence", "colour_target_bound", "no_depth_surface", "no_scissor", "root_unobserved",
-        "untraced", "other",
+        "untraced", "other", "extent_out_of_range",
     ];
     const ALL: [Self; Self::COUNT] = [
         Self::ExpectedUnread, Self::NoDecodedDraw, Self::InheritedPath, Self::RenderingNone,
         Self::NoOperands, Self::NoDrawEvidence, Self::ColourBound, Self::NoDepthSurface,
-        Self::NoScissor, Self::RootUnobserved, Self::Untraced, Self::Other,
+        Self::NoScissor, Self::RootUnobserved, Self::Untraced, Self::Other, Self::ExtentOutOfRange,
     ];
 
     fn name(self) -> &'static str { Self::NAMES[self as usize] }
@@ -2320,10 +2355,11 @@ impl NotCompared {
             30 => decoded.unwrap_or(Self::RootUnobserved),
             32 if decoded == Some(Self::NoDecodedDraw) => Self::NoDecodedDraw,
             32 => Self::NoDepthSurface,
-            33 => if lower.viewport.is_some() { Self::Other } else { decoded.unwrap_or(Self::Other) },
+            33 | 37 | 38 => if lower.viewport.is_some() { Self::Other } else { decoded.unwrap_or(Self::Other) },
             34 if decoded == Some(Self::NoDecodedDraw) => Self::NoDecodedDraw,
             34 => Self::NoScissor,
-            35 | 37..=39 => Self::Untraced,
+            35 => Self::Untraced,
+            39 | 40 => decoded.unwrap_or(Self::Other),
             _ => Self::Other,
         }
     }
@@ -2352,6 +2388,7 @@ impl FieldCounts {
     fn note_not_compared(&self, why: NotCompared) { self.not_compared[why as usize].fetch_add(1, Relaxed); }
 
     // A read-only row: counts the member under `reason` and keeps the first observed value.
+    #[allow(dead_code)]
     // It never touches a member's readability or verification.
     fn observe(&self, reason: Gap, value: Option<[u32; 2]>) {
         let Some(value) = value else {
@@ -2396,6 +2433,33 @@ impl FieldCounts {
     }
 }
 
+/// The words `viewport_from_pass` gives for a pass extent; a zero or oversize extent is a gap.
+fn viewport_expectation(extent: [u32; 2]) -> Read<[u32; 6]> {
+    if extent_in_range(extent) { Ok(viewport_from_pass(extent2d(extent), PASS_VIEWPORT)) } else { Err(Gap::ExtentOutOfRange) }
+}
+
+fn missing_viewport() -> Read<[u32; 6]> { Err(Gap::Lower) }
+
+fn extent2d(extent: [u32; 2]) -> ash::vk::Extent2D { ash::vk::Extent2D { width: extent[0], height: extent[1] } }
+
+/// The sign bit of the viewport height word (1: negative, the Y flip).
+fn viewport_sign(words: [u32; 6]) -> Value { Value::u32(words[3] >> 31) }
+
+/// The depth range's min and max as f32 values (-0.0 is 0.0).
+fn depth_range_value(words: [u32; 6]) -> Value {
+    Value::Pair([float_bits(f32::from_bits(words[4])), float_bits(f32::from_bits(words[5]))])
+}
+
+/// The label a witness_b row carries (None: the row's ordinary label applies).
+fn row_note(field: usize, witness_b: bool) -> Option<&'static str> {
+    match field {
+        33 | 37 | 38 if witness_b => Some(super::viewport::EXPECTATION_NOTE),
+        39 => Some(super::viewport::CLAMP_NOTE),
+        40 => Some(super::viewport::CLIP_NOTE),
+        _ => None,
+    }
+}
+
 fn no_colour(pass: PassSlot) -> bool {
     !pass.colours.into_iter().zip(pass.owners).any(|(owner, info)| owner != 0 && info.usage | 2 == 3)
 }
@@ -2411,7 +2475,7 @@ fn pass_colours(pass: PassSlot) -> Read<Value> {
         .map(Value::Formats).ok_or(Gap::Read)
 }
 
-fn track_old_coverage(field: usize) -> bool { matches!(field, 1 | 32 | 35) }
+fn track_old_coverage(field: usize) -> bool { matches!(field, 1 | 32 | 35 | 40) }
 
 struct FieldVerdict {
     readable: Read<()>,
@@ -2465,8 +2529,11 @@ fn fields_with(pool: &Pool, walk: &Walk, member: &Member, run: &Run, lower: Lowe
         comparison_missing |= result.comparison_missing;
         other_missing |= result.comparison_missing && !read_not_compared(i, wb);
         if wb && (expected.is_err() || actual.is_err()) {
-            let why = if expected.is_err() { NotCompared::ExpectedUnread }
-                else { NotCompared::of_missing_actual(i, &lower, &draw) };
+            let why = match expected {
+                Err(gap) if gap.kind == GapKind::ExtentOutOfRange => NotCompared::ExtentOutOfRange,
+                Err(_) => NotCompared::ExpectedUnread,
+                Ok(_) => NotCompared::of_missing_actual(i, &lower, &draw),
+            };
             pool.fields[i].note_not_compared(why);
         }
     };
@@ -2572,11 +2639,13 @@ fn fields_with(pool: &Pool, walk: &Walk, member: &Member, run: &Run, lower: Lowe
         actual(decoded.map(|d| d.configured_depth_format).or(lower.configured_depth).flatten()
             .map(|format| Value::format(Some(format)))), false);
     let viewport_words = decoded.map(|d| d.viewport).or(lower.viewport);
+    // witness_b: the words `viewport_from_pass` gives for the pass extent (TRACE-VIEWPORT section 3).
+    // A witness expectation only: nothing consumes it. A zero or oversize extent is never guessed.
+    let expected_viewport = if wb { pass.and_then(|pass| viewport_expectation(pass.extent)) } else { missing_viewport() };
     if wb {
-        // x, y, width and height as f32 values, compared exactly: a negative height is not the positive
-        // extent, and an origin of 0.25 is not 0.
-        record(33, pass.map(|pass| Value::Floats([0, 0, float_bits(pass.extent[0] as f32), float_bits(pass.extent[1] as f32)])),
-            actual(viewport_words.map(|v| viewport_value(v))), false);
+        // x, y, width and height as f32 values, compared exactly: the sign is part of h, and an
+        // origin of 0.25 is not 0.
+        record(33, expected_viewport.map(viewport_value), actual(viewport_words.map(viewport_value)), false);
     } else {
         record(33, pass.map(|pass| Value::Pair(pass.extent)),
             actual(decoded.map(|d| Value::Pair([f32::from_bits(d.viewport[2]).abs() as u32, f32::from_bits(d.viewport[3]).abs() as u32]))), false);
@@ -2592,9 +2661,21 @@ fn fields_with(pool: &Pool, walk: &Walk, member: &Member, run: &Run, lower: Lowe
         // read-only witness rows with no expected value yet. They never gate a member.
         record(36, pass.map(|pass| Value::Pair(pass.extent)),
             draw.rendering.map(|render| Value::Pair([render.area.0, render.area.1])).ok_or(Gap::Lower), false);
-        pool.fields[37].observe(Gap::ViewportUntraced, viewport_words.map(|v| [v[3], v[1]]));
-        pool.fields[38].observe(Gap::ViewportUntraced, viewport_words.map(|v| [v[4], v[5]]));
-        pool.fields[39].observe(Gap::NoExpected, decoded.and_then(|d| d.bias_clamp).map(|clamp| [clamp, 0]));
+        record(37, expected_viewport.map(viewport_sign), actual(viewport_words.map(viewport_sign)), false);
+        record(38, expected_viewport.map(depth_range_value), actual(viewport_words.map(depth_range_value)), false);
+        // Decision 21.1: the old core's register 0x28B7C against the AGC defaults table entry.
+        record(39, Ok(Value::u32(BIAS_CLAMP_RESET)), actual(decoded.and_then(|d| d.bias_clamp).map(Value::u32)), false);
+        // WD-7B section 5: bits 26 and 27 of PA_CL_CLIP_CNTL are 0b01 in the guest's closed window.
+        let clip = decoded.map(|d| d.clip).or(lower.clip);
+        record(40, Ok(Value::u32(0b01)), actual(clip.map(|clip| Value::u32((clip >> 26) & 3))), false);
+        if let Some(clip) = clip { pool.view.note_host_mapping(clip); }
+        pool.view.note_z(decoded.and_then(|d| d.z_words));
+        if lower.first {
+            // One load set per walk: the console words of the first member against the old core's six registers.
+            let words = pass.ok().filter(|pass| extent_in_range(pass.extent)).zip(decoded.and_then(|d| d.console))
+                .map(|(pass, actual)| (console_words(extent2d(pass.extent), PASS_VIEWPORT), actual));
+            pool.view.note_console(words);
+        }
     }
     let readable = readable.and_then(|()| {
         if let Some(index) = run.stages.iter().position(|header| matches!(header, Ok(Some(header)) if !header.complete)) {
@@ -2607,7 +2688,7 @@ fn fields_with(pool: &Pool, walk: &Walk, member: &Member, run: &Run, lower: Lowe
 pub(in crate::gpu) fn compare_draw(draw: DrawEvidence) {
     let Some(lower) = LOWER.with(|lower| lower.get()) else { return; };
     let _cost = PacketTimer::start(Phase::PacketHandover, epoch());
-    with_draw(lower.at, DrawLookup::Claim, |pool, walk, member, run, pages| {
+    with_draw(lower.at, DrawLookup::Claim, |pool, walk, member, run, pages, _| {
         if compare_member(pool, walk, member, run, lower, draw, pages) {
             LOWER.with(|local| local.set(Some(Lower { compared: true, ..lower })));
         }
@@ -2824,6 +2905,7 @@ fn render_fields(out: &mut String, label: &str, fields: &[FieldCounts; FIELD_NAM
         let reason = Gap::ALL.into_iter().map(|reason| (load(&counts.missing[reason.index()]), reason))
             .filter(|(n, _)| *n != 0).max_by_key(|(n, _)| *n).map_or("none", |(_, reason)| reason.name());
         let label_note = if i == 30 { HEADER_NOTE }
+            else if let Some(note) = row_note(i, witness_b) { note }
             else if matches!(i, 23..=26 | 29) || counts.witness.load(Relaxed) != 0 { PRESET_NOTE } else { "none" };
         let [old_equal, old_different, old_not_readable] = label_old(field, comparison, clean);
         let coverage;
@@ -2842,12 +2924,14 @@ fn render_fields(out: &mut String, label: &str, fields: &[FieldCounts; FIELD_NAM
 // witness_b: per field, members compared and members not compared with the top reason.
 fn render_coverage(out: &mut String, label: &str, fields: &[FieldCounts; FIELD_NAMES.len()]) {
     let load = |a: &AtomicU64| a.load(Relaxed);
-    for ((field, _), counts) in FIELD_NAMES.iter().zip(fields) {
+    for (i, ((field, _), counts)) in FIELD_NAMES.iter().zip(fields).enumerate() {
         let compared = load(&counts.equal) + load(&counts.different);
         let not_compared: u64 = counts.not_compared.iter().map(load).sum();
         let (top, top_n) = NotCompared::ALL.into_iter().map(|why| (why, load(&counts.not_compared[why as usize])))
             .filter(|(_, n)| *n != 0).max_by_key(|(_, n)| *n).map_or(("none", 0), |(why, n)| (why.name(), n));
-        let _ = writeln!(out, "NPASS PACKET_COVERAGE label={label} field={field} compared={compared} not_compared={not_compared} reason_top={top} reason_top_n={top_n}");
+        let _ = write!(out, "NPASS PACKET_COVERAGE label={label} field={field} compared={compared} not_compared={not_compared} reason_top={top} reason_top_n={top_n}");
+        if let Some(note) = row_note(i, true) { let _ = write!(out, " label_note={note}"); }
+        out.push('\n');
     }
 }
 
@@ -2914,7 +2998,7 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, compariso
         let _ = writeln!(out, "NPASS PACKET_CALLER label={label} caller_rva={caller_rva:#x} walks={walks} walks_empty={walks_empty} walks_cursor_moved={walks_cursor_moved} span_draws={span_draws} members={members} span_draws_not_member={span_draws_not_member} members_outside_span={members_outside_span} readable={readable} readable_share={readable_share:.6} top_reason={top_reason}");
     }
     render_fields(out, label, &pool.fields, comparison, clean, witness_b);
-    if witness_b { render_coverage(out, label, &pool.fields); }
+    if witness_b { render_coverage(out, label, &pool.fields); pool.view.render(out, label); }
     render_loss(pool, label, out);
     let [preset_ok, preset_bad, colour_ok, colour_bad, _, _, consumed, not_consumed, stale] = pool.checks.each_ref().map(load);
     let [header_ok, pointer_mismatch, copy, layout, stage, partial, absent] = pool.header_checks.each_ref().map(load);
@@ -3050,7 +3134,7 @@ pub(in crate::gpu) fn consume_bindings(
     let Some(mut lower) = LOWER.with(|value| value.get()) else { return; };
     // A worker's call exists only under witness_b: timed in the compare group, outside the B7 sum.
     let _cost = PacketTimer::start(if worker { Phase::PacketCompare } else { Phase::PacketHandover }, epoch());
-    with_draw(lower.at, DrawLookup::Bindings, |pool, walk, _, run, pages| {
+    with_draw(lower.at, DrawLookup::Bindings, |pool, walk, _, run, pages, _| {
         let Ok(root) = run.root else { return; };
         if root.guards.contains(&Guard::Stale) || !root.guards.contains(&Guard::Consumed) { return; }
         if pool.witness_b.load(Relaxed) {
@@ -3196,12 +3280,12 @@ mod tests {
             Ok(if fail_hash == Some(walk.hash) { walk.hash ^ 1 } else { walk.hash })
         };
         if with_current_draw(at, FIXTURE_EPOCH, DrawLookup::Begin { worker }, hash_span,
-            |_, _, member, _, _| member.consumed.load(Acquire) == 0) != Some(true)
+            |_, _, member, _, _, _| member.consumed.load(Acquire) == 0) != Some(true)
         {
             return false;
         }
-        with_current_draw(at, FIXTURE_EPOCH, DrawLookup::Claim, hash_span, |pool, walk, member, run, _| {
-            let lower = Lower { at, compared: false, operands: None, initiator: None, decoded: None, bind: [Bind::Absent; 2], configured_depth: None, viewport: None, scissor: None };
+        with_current_draw(at, FIXTURE_EPOCH, DrawLookup::Claim, hash_span, |pool, walk, member, run, _, _| {
+            let lower = Lower { at, compared: false, operands: None, initiator: None, decoded: None, bind: [Bind::Absent; 2], configured_depth: None, viewport: None, scissor: None, clip: None, first: false };
             compare_member(pool, walk, member, run, lower, DrawEvidence::cached(None), None)
         }).unwrap_or(false)
     }
@@ -3768,8 +3852,9 @@ mod tests {
             stencil_reference: [0; 2], topology: 4, vertex_wave: 64, pixel_wave: Some(64),
             pixel_inputs: Some(0), pixel_exports: Some([0; 8]), pixel_early: Some(false),
             root: [None; 2], viewport: [0; 6], scissor: None, bias_clamp: None,
+            clip: 0x0400_0000, z_words: None, console: None,
         };
-        let lower = Lower { at: 1, compared: false, operands: None, initiator: None, decoded: Some(decoded), bind: [Bind::Absent; 2], configured_depth: None, viewport: None, scissor: None };
+        let lower = Lower { at: 1, compared: false, operands: None, initiator: None, decoded: Some(decoded), bind: [Bind::Absent; 2], configured_depth: None, viewport: None, scissor: None, clip: None, first: false };
         let draw = DrawEvidence::cached(None);
         let readable = fields(&pool, &walk, &member, &run, lower, draw, None).readable;
         assert_eq!(readable, Err(Gap::Header));
@@ -3830,7 +3915,7 @@ mod tests {
 
     fn l2w_lower() -> Lower {
         Lower { at: 1, compared: false, operands: None, initiator: None, decoded: None,
-            bind: [Bind::Absent; 2], configured_depth: None, viewport: None, scissor: None }
+            bind: [Bind::Absent; 2], configured_depth: None, viewport: None, scissor: None, clip: None, first: false }
     }
 
     fn l2w_rendering(depth: Option<ash::vk::Format>) -> DrawEvidence {
@@ -3884,6 +3969,7 @@ mod tests {
             stencil_reference: [0; 2], topology: 4, vertex_wave: 64, pixel_wave: Some(64),
             pixel_inputs: Some(0), pixel_exports: Some([0; 8]), pixel_early: Some(false),
             root: [None; 2], viewport: [0; 6], scissor: None, bias_clamp: None,
+            clip: 0x0400_0000, z_words: None, console: None,
         };
         let lower = Lower { decoded: Some(decoded), ..inherited };
         fields_with(&pool, &walk, &member, &run, lower, l2w_rendering(Some(F::D32_SFLOAT_S8_UINT)), None, true);
@@ -3893,33 +3979,52 @@ mod tests {
     #[test]
     fn round_12_inherited_viewport_and_scissor_compare_signed_rectangles() {
         let (walk, member, run) = l2w_fixture();
-        let words = |y: f32, height: f32| [0.0f32, y, 256.0, height, 0.25, 0.75].map(f32::to_bits);
+        // viewport_from_pass for the 256x128 pass: [0, H, W, -H, 0, 1].
+        let words = |y: f32, height: f32, min: f32, max: f32| [0.0f32, y, 256.0, height, min, max].map(f32::to_bits);
         let draw = l2w_rendering(None);
         let pool = Pool::new();
-        let lower = Lower { viewport: Some(words(0.0, 128.0)), scissor: Some([0, 0, 256, 128]), ..l2w_lower() };
+        let lower = Lower { viewport: Some(words(128.0, -128.0, 0.0, 1.0)), scissor: Some([0, 0, 256, 128]), ..l2w_lower() };
         fields_with(&pool, &walk, &member, &run, lower, draw, None, true);
-        assert_eq!(count(&pool, 33), [1, 0, 0]);
-        assert_eq!(count(&pool, 34), [1, 0, 0]);
-        // The first observed sign and Z range print as not readable (untraced), with the value.
+        for field in [33, 34, 37, 38] { assert_eq!(count(&pool, field), [1, 0, 0], "{field}"); }
+        // The coverage line says the viewport rows are a witness expectation only.
         let mut text = String::new();
-        render_fields(&mut text, "B", &pool.fields, "", false, true);
-        let row = text.lines().find(|line| line.contains("field=viewport.y_sign ")).unwrap();
-        assert!(row.contains("equal=0 different=0 not_readable=1 reason=viewport_untraced"), "{row}");
-        assert!(row.ends_with(&format!("first_observed=[{:#x},{:#x}]", 128.0f32.to_bits(), 0.0f32.to_bits())), "{row}");
-        let row = text.lines().find(|line| line.contains("field=viewport.depth_range ")).unwrap();
-        assert!(row.contains("not_readable=1 reason=viewport_untraced"), "{row}");
-        assert!(row.ends_with(&format!("first_observed=[{:#x},{:#x}]", 0.25f32.to_bits(), 0.75f32.to_bits())), "{row}");
-        // A flipped viewport against the positive expected rectangle is different.
+        render_coverage(&mut text, "B", &pool.fields);
+        for field in ["viewport.extent", "viewport.y_sign", "viewport.depth_range"] {
+            let row = text.lines().find(|line| line.contains(&format!("field={field} "))).unwrap();
+            assert!(row.ends_with("compared=1 not_compared=0 reason_top=none reason_top_n=0 label_note=viewport_from_pass_witness_expectation_only"), "{row}");
+        }
+        // +H (no Y flip) is different in row 33 and in the sign.
         let pool = Pool::new();
-        let flipped = Lower { viewport: Some(words(128.0, -128.0)), ..lower };
-        fields_with(&pool, &walk, &member, &run, flipped, draw, None, true);
+        let unflipped = Lower { viewport: Some(words(0.0, 128.0, 0.0, 1.0)), ..lower };
+        fields_with(&pool, &walk, &member, &run, unflipped, draw, None, true);
         assert_eq!(count(&pool, 33), [0, 1, 0]);
-        // No viewport and no decoded draw: row 33 is missing, the read-only rows count old_core_unread.
+        assert_eq!(count(&pool, 37), [0, 1, 0]);
+        assert_eq!(count(&pool, 38), [1, 0, 0]);
+        // A depth range of (0.5, 1.0) is different.
+        let pool = Pool::new();
+        let half = Lower { viewport: Some(words(128.0, -128.0, 0.5, 1.0)), ..lower };
+        fields_with(&pool, &walk, &member, &run, half, draw, None, true);
+        assert_eq!(count(&pool, 38), [0, 1, 0]);
+        assert_eq!(count(&pool, 33), [1, 0, 0]);
+        // No viewport and no decoded draw: the rows count not_compared with their reason.
         let pool = Pool::new();
         fields_with(&pool, &walk, &member, &run, l2w_lower(), draw, None, true);
-        assert_eq!(count(&pool, 33), [0, 0, 0]);
-        assert_eq!(pool.fields[33].not_compared[NotCompared::NoDecodedDraw as usize].load(Relaxed), 1);
-        assert_eq!(pool.fields[37].missing[Gap::Lower.index()].load(Relaxed), 1);
+        for field in [33, 37, 38] {
+            assert_eq!(count(&pool, field), [0, 0, 0]);
+            assert_eq!(pool.fields[field].not_compared[NotCompared::NoDecodedDraw as usize].load(Relaxed), 1, "{field}");
+        }
+        // An extent the guest cannot encode is never guessed: zero or above 32767.
+        for extent in [[0, 128], [256, 0], [32768, 128]] {
+            let (mut walk, member, run) = l2w_fixture();
+            walk.values.pass.as_mut().unwrap().extent = extent;
+            let pool = Pool::new();
+            fields_with(&pool, &walk, &member, &run, lower, draw, None, true);
+            for field in [33, 37, 38] {
+                assert_eq!(count(&pool, field), [0, 0, 0]);
+                assert_eq!(pool.fields[field].not_compared[NotCompared::ExtentOutOfRange as usize].load(Relaxed), 1, "{field}");
+                assert_eq!(pool.fields[field].missing[Gap::ExtentOutOfRange.index()].load(Relaxed), 1);
+            }
+        }
     }
 
     #[test]
@@ -3930,8 +4035,9 @@ mod tests {
         let verdict = fields_with(&pool, &walk, &member, &run, inherited, l2w_rendering(None), None, true);
         // Render area against the pass extent.
         assert_eq!(count(&pool, 36), [1, 0, 0]);
-        // The bias clamp has no inherited witness: counted as unread, never compared.
-        assert_eq!(pool.fields[39].missing[Gap::Lower.index()].load(Relaxed), 1);
+        // The bias clamp and the clip word have no inherited witness here: not compared, with a reason.
+        assert_eq!(pool.fields[39].not_compared[NotCompared::InheritedPath as usize].load(Relaxed), 1);
+        assert_eq!(pool.fields[40].not_compared[NotCompared::InheritedPath as usize].load(Relaxed), 1);
         // The decoded fields of an inherited member are named, not hidden.
         assert!(verdict.other_missing);
         assert_eq!(verdict.all_equal_flag(), 0);
@@ -3943,14 +4049,15 @@ mod tests {
         let row = text.lines().find(|line| line.contains("field=pass.clear.depth ")).unwrap();
         assert!(row.contains("compared=0 not_compared=1 reason_top=untraced reason_top_n=1"), "{row}");
         assert_eq!(text.lines().count(), FIELD_NAMES.len());
-        // A bias clamp the decoded draw carries is observed once, with its first value.
+        // A bias clamp the decoded draw carries is compared with the reset value of the AGC defaults table.
         let pool = Pool::new();
         let decoded = DecodedDraw {
             raster: 0, biases: [0; 4], depth: 0, configured_depth_format: None, stencil: 0,
             stencil_reference: [0; 2], topology: 4, vertex_wave: 64, pixel_wave: Some(64),
             pixel_inputs: Some(0), pixel_exports: Some([0; 8]), pixel_early: Some(false),
-            root: [None; 2], viewport: [0.0f32, 0.0, 256.0, 128.0, 0.0, 1.0].map(f32::to_bits),
+            root: [None; 2], viewport: [0.0f32, 128.0, 256.0, -128.0, 0.0, 1.0].map(f32::to_bits),
             scissor: Some([0, 0, 256, 128]), bias_clamp: Some(0x3f80_0000),
+            clip: 0x0400_0000, z_words: None, console: None,
         };
         let lower = Lower { decoded: Some(decoded), ..l2w_lower() };
         fields_with(&pool, &walk, &member, &run, lower, l2w_rendering(None), None, true);
@@ -3958,8 +4065,8 @@ mod tests {
         text.clear();
         render_fields(&mut text, "B", &pool.fields, "", false, true);
         let row = text.lines().find(|line| line.contains("field=dynamic.state.raster.bias_clamp ")).unwrap();
-        assert!(row.contains("not_readable=2 reason=no_expected_value"), "{row}");
-        assert!(row.ends_with("first_observed=[0x3f800000,0x0]"), "{row}");
+        assert!(row.contains("equal=0 different=2 not_readable=0"), "{row}");
+        assert!(row.ends_with("label_note=public_table_not_a_console_capture"), "{row}");
         assert_eq!(count(&pool, 33), [2, 0, 0]);
     }
 
@@ -3969,8 +4076,13 @@ mod tests {
         let (walk, member, run) = l2w_fixture();
         let pool = Pool::new();
         let lower = Lower { configured_depth: Some(Some(F::D32_SFLOAT_S8_UINT.as_raw())),
-            viewport: Some([0; 6]), scissor: Some([0, 0, 256, 128]), ..l2w_lower() };
+            viewport: Some([0; 6]), scissor: Some([0, 0, 256, 128]), clip: Some(0), first: true, ..l2w_lower() };
         fields_with(&pool, &walk, &member, &run, lower, l2w_rendering(Some(F::D32_SFLOAT_S8_UINT)), None, false);
+        // L2W turn 2: off, no viewport row counter moves either.
+        let mut view = String::new();
+        pool.view.render(&mut view, "K");
+        assert!(view.contains("viewport_z_half=0 z_pair_1_0=0 z_pair_half_half=0 z_pair_other=0 z_unread=0 viewport_console_differs=0 console_walks=0 console_unread=0"), "{view}");
+        assert!(view.contains("members=0 clamp_on_clip_off=0"), "{view}");
         // Field 1 is the owner byte with no witness, as in build 2: no compare, one old gap.
         assert_eq!(count(&pool, 1), [0, 0, 1]);
         for field in BUILD2_FIELDS..FIELD_NAMES.len() {
@@ -4004,6 +4116,153 @@ mod tests {
         assert_eq!(text.lines().count(), 8);
         assert!(text.contains("members=2 readable=0 not_readable=2 reason=absent"), "{text}");
         assert!(text.contains("members=2 readable=0 not_readable=2 reason=needs_wait"), "{text}");
+    }
+
+    // A decoded draw of the 256x128 fixture pass, as the old core sees it with the pass viewport.
+    fn l2w_decoded() -> DecodedDraw {
+        DecodedDraw {
+            raster: 0, biases: [0; 4], depth: 0, configured_depth_format: None, stencil: 0,
+            stencil_reference: [0; 2], topology: 4, vertex_wave: 64, pixel_wave: Some(64),
+            pixel_inputs: Some(0), pixel_exports: Some([0; 8]), pixel_early: Some(false),
+            root: [None; 2], viewport: [0.0f32, 128.0, 256.0, -128.0, 0.0, 1.0].map(f32::to_bits),
+            scissor: Some([0, 0, 256, 128]), bias_clamp: Some(0),
+            clip: 0x0400_0000, z_words: Some([1.0f32.to_bits(), 0]), console: None,
+        }
+    }
+
+    #[test]
+    fn l2w2_depth_clip_row_compares_the_closed_window_word() {
+        let (walk, member, run) = l2w_fixture();
+        let draw = l2w_rendering(None);
+        let compare = |lower: Lower| {
+            let pool = Pool::new();
+            fields_with(&pool, &walk, &member, &run, lower, draw, None, true);
+            pool
+        };
+        let decoded = |clip| Lower { decoded: Some(DecodedDraw { clip, ..l2w_decoded() }), ..l2w_lower() };
+        assert_eq!(count(&compare(decoded(0x0400_0000)), 40), [1, 0, 0]);
+        assert_eq!(count(&compare(decoded(0)), 40), [0, 1, 0]);
+        assert_eq!(count(&compare(decoded(0x0c00_0000)), 40), [0, 1, 0]);
+        // An inherited member compares the word its setter stored.
+        let inherited = Lower { configured_depth: Some(None), clip: Some(0x0400_0000), ..l2w_lower() };
+        assert_eq!(count(&compare(inherited), 40), [1, 0, 0]);
+        let inherited = Lower { clip: Some(0x0800_0000), ..inherited };
+        assert_eq!(count(&compare(inherited), 40), [0, 1, 0]);
+        // Neither a decoded draw nor a setter word: not compared with its reason, and one old gap.
+        let none = compare(Lower { configured_depth: Some(None), ..l2w_lower() });
+        assert_eq!(count(&none, 40), [0, 0, 1]);
+        assert_eq!(none.fields[40].not_compared[NotCompared::InheritedPath as usize].load(Relaxed), 1);
+        let none = compare(l2w_lower());
+        assert_eq!(count(&none, 40), [0, 0, 1]);
+        assert_eq!(none.fields[40].not_compared[NotCompared::NoDecodedDraw as usize].load(Relaxed), 1);
+        // The host mapping prints apart: clamp on and clip off when either bit is set.
+        let pool = Pool::new();
+        for clip in [0x0400_0000, 0, 0x0c00_0000, 0x0800_0000] {
+            let lower = decoded(clip);
+            fields_with(&pool, &walk, &member, &run, lower, draw, None, true);
+        }
+        let mut text = String::new();
+        pool.view.render(&mut text, "B");
+        assert!(text.contains("NPASS PACKET_HOST_MAPPING label=B field=raster.depth_clip label_note=host_mapping members=4 clamp_on_clip_off=3"), "{text}");
+        text.clear();
+        render_fields(&mut text, "B", &pool.fields, "", false, true);
+        let row = text.lines().find(|line| line.contains("field=raster.depth_clip ")).unwrap();
+        assert!(row.contains("equal=1 different=3") && row.ends_with("label_note=game_immediate_closed_window"), "{row}");
+    }
+
+    #[test]
+    fn l2w2_bias_clamp_row_compares_the_table_reset_value() {
+        let (walk, member, run) = l2w_fixture();
+        let compare = |clamp: Option<u32>| {
+            let pool = Pool::new();
+            let lower = Lower { decoded: Some(DecodedDraw { bias_clamp: clamp, ..l2w_decoded() }), ..l2w_lower() };
+            fields_with(&pool, &walk, &member, &run, lower, l2w_rendering(None), None, true);
+            pool
+        };
+        assert_eq!(BIAS_CLAMP_RESET, 0);
+        assert_eq!(count(&compare(Some(0)), 39), [1, 0, 0]);
+        let different = compare(Some(0x3f80_0000));
+        assert_eq!(count(&different, 39), [0, 1, 0]);
+        let mut text = String::new();
+        render_fields(&mut text, "B", &different.fields, "", false, true);
+        let row = text.lines().find(|line| line.contains("field=dynamic.state.raster.bias_clamp ")).unwrap();
+        assert!(row.ends_with("label_note=public_table_not_a_console_capture"), "{row}");
+        // A decoded draw read without witness_b has no clamp word: not compared, never equal.
+        let unread = compare(None);
+        assert_eq!(count(&unread, 39), [0, 0, 0]);
+        assert_eq!(unread.fields[39].not_compared[NotCompared::Other as usize].load(Relaxed), 1);
+    }
+
+    #[test]
+    fn l2w2_z_half_and_console_words_at_a_walks_first_member() {
+        let (mut walk, member, run) = l2w_fixture();
+        walk.values.pass.as_mut().unwrap().extent = [1024, 1024];
+        let words = super::super::viewport::console_words(extent2d([1024, 1024]), PASS_VIEWPORT);
+        let decoded = |viewport_z: [f32; 2], z: [f32; 2], console: Option<[u32; 6]>| DecodedDraw {
+            viewport: [0.0f32, 1024.0, 1024.0, -1024.0, viewport_z[0], viewport_z[1]].map(f32::to_bits),
+            z_words: Some(z.map(f32::to_bits)), console, ..l2w_decoded()
+        };
+        let draw = l2w_rendering(None);
+        let pool = Pool::new();
+        let lower = |decoded, first| Lower { decoded: Some(decoded), first, ..l2w_lower() };
+        // The first member's console words equal the old core's six words.
+        fields_with(&pool, &walk, &member, &run, lower(decoded([0.0, 1.0], [1.0, 0.0], Some(words)), true), draw, None, true);
+        assert_eq!(count(&pool, 33), [1, 0, 0]);
+        assert_eq!(count(&pool, 38), [1, 0, 0]);
+        // A later member of the walk carries no console words and counts nothing.
+        fields_with(&pool, &walk, &member, &run, lower(decoded([0.0, 1.0], [1.0, 0.0], None), false), draw, None, true);
+        let mut text = String::new();
+        pool.view.render(&mut text, "B");
+        assert!(text.contains("viewport_z_half=0 z_pair_1_0=2 z_pair_half_half=0 z_pair_other=0 z_unread=0 viewport_console_differs=0 console_walks=1 console_unread=0"), "{text}");
+        // One flipped word is counted once, under the word that differed first.
+        let mut flipped = words;
+        flipped[3] = 0.0f32.to_bits();
+        fields_with(&pool, &walk, &member, &run, lower(decoded([0.0, 1.0], [1.0, 0.0], Some(flipped)), true), draw, None, true);
+        text.clear();
+        pool.view.render(&mut text, "B");
+        assert!(text.contains("viewport_console_differs=1 console_walks=2 console_unread=0 first_differs_xs=0 first_differs_xo=0 first_differs_ys=0 first_differs_yo=1 first_differs_zs=0 first_differs_zo=0"), "{text}");
+        // Z scale and offset 0.5 and 0.5: the depth range is different, viewport_z_half counts it.
+        let pool = Pool::new();
+        let mut half = words;
+        half[4] = 0.5f32.to_bits();
+        half[5] = 0.5f32.to_bits();
+        fields_with(&pool, &walk, &member, &run, lower(decoded([0.5, 1.0], [0.5, 0.5], Some(half)), true), draw, None, true);
+        // (Console words of the old core: xs..yo as the pass makes them, zs and zo 0.5 and 0.5.)
+        assert_eq!(count(&pool, 38), [0, 1, 0]);
+        text.clear();
+        pool.view.render(&mut text, "B");
+        assert!(text.contains("viewport_z_half=1 z_pair_1_0=0 z_pair_half_half=1 z_pair_other=0"), "{text}");
+        assert!(text.contains("viewport_console_differs=1 console_walks=1") && text.contains("first_differs_zs=1"), "{text}");
+        // An inherited member reads no Z words, and a first member without console words is counted unread.
+        let pool = Pool::new();
+        fields_with(&pool, &walk, &member, &run, Lower { first: true, ..l2w_lower() }, draw, None, true);
+        text.clear();
+        pool.view.render(&mut text, "B");
+        assert!(text.contains("z_unread=1 viewport_console_differs=0 console_walks=0 console_unread=1"), "{text}");
+        // An extent the guest cannot encode makes the console expectation unread, never a guess.
+        let (mut walk, member, run) = l2w_fixture();
+        walk.values.pass.as_mut().unwrap().extent = [0, 1024];
+        let pool = Pool::new();
+        fields_with(&pool, &walk, &member, &run, lower(decoded([0.0, 1.0], [1.0, 0.0], Some(words)), true), draw, None, true);
+        text.clear();
+        pool.view.render(&mut text, "B");
+        assert!(text.contains("console_walks=0 console_unread=1"), "{text}");
+    }
+
+    #[test]
+    fn l2w2_begin_lookup_names_the_first_member_of_a_walk() {
+        let pool = Arc::new(Pool::new());
+        let mut pending = PendingBatch::default();
+        add_worker_walk(&pool, &mut pending, 203, 0x3000, 3);
+        let batch = pending.publish(&pool);
+        let origin = fixture_origin(&batch);
+        std::thread::spawn(move || {
+            let _buffer = origin.worker();
+            let hash_span = |_: &Pool, walk: &Walk, _: Option<&FaultedPages>| Ok(walk.hash);
+            let first = |at| with_current_draw(at, FIXTURE_EPOCH, DrawLookup::Begin { worker: true }, hash_span,
+                |_, _, _, _, _, first| first);
+            assert_eq!([first(0x3000), first(0x3014), first(0x3028)], [Some(true), Some(false), Some(false)]);
+        }).join().unwrap();
     }
 
     #[test]

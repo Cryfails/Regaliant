@@ -42,6 +42,7 @@ pub(super) struct Runs {
     contiguous_members: u64,
     records_read: u64,
     zero_count_members: u64,
+    members_per_walk_max: u64,
 }
 
 struct Run {
@@ -73,6 +74,7 @@ impl Runs {
             }
         }
         result.finish(run);
+        result.members_per_walk_max = result.members;
         result
     }
 
@@ -90,8 +92,8 @@ impl Runs {
     pub(super) fn render(&self, label: &str, out: &mut String) {
         let mean = if self.runs == 0 { 0.0 } else { self.members as f64 / self.runs as f64 };
         let zero = if self.records_read == 0 { "-".to_owned() } else { self.zero_count_members.to_string() };
-        let _ = writeln!(out, "NPASS RUNS label={label} walks={} members={} runs={} members_per_run_mean={mean:.3} members_per_run_max={} contiguous_runs={} contiguous_members={} zero_count_members={zero}",
-            self.walks, self.members, self.runs, self.max, self.contiguous_runs, self.contiguous_members);
+        let _ = writeln!(out, "NPASS RUNS label={label} walks={} members={} runs={} members_per_run_mean={mean:.3} members_per_run_max={} contiguous_runs={} contiguous_members={} zero_count_members={zero} members_per_walk_max={}",
+            self.walks, self.members, self.runs, self.max, self.contiguous_runs, self.contiguous_members, self.members_per_walk_max);
     }
 }
 
@@ -105,6 +107,7 @@ impl AddAssign<&Self> for Runs {
         self.contiguous_members += other.contiguous_members;
         self.records_read += other.records_read;
         self.zero_count_members += other.zero_count_members;
+        self.members_per_walk_max = self.members_per_walk_max.max(other.members_per_walk_max);
     }
 }
 
@@ -130,10 +133,10 @@ mod tests {
         runs += &Runs::walk([(a, args(8, 120, None))]);
         let mut out = String::new();
         runs.render("L", &mut out);
-        assert_eq!(out, "NPASS RUNS label=L walks=2 members=8 runs=4 members_per_run_mean=2.000 members_per_run_max=3 contiguous_runs=2 contiguous_members=4 zero_count_members=1\n");
+        assert_eq!(out, "NPASS RUNS label=L walks=2 members=8 runs=4 members_per_run_mean=2.000 members_per_run_max=3 contiguous_runs=2 contiguous_members=4 zero_count_members=1 members_per_walk_max=7\n");
         out.clear();
         Runs::walk([(a, None)]).render("L", &mut out);
-        assert!(out.ends_with("contiguous_runs=0 contiguous_members=0 zero_count_members=-\n"));
+        assert!(out.ends_with("contiguous_runs=0 contiguous_members=0 zero_count_members=- members_per_walk_max=1\n"));
     }
 
     #[test]

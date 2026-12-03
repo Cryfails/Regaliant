@@ -3,11 +3,11 @@
 use ash::vk;
 
 use super::super::game::TraceId;
-use super::super::readers::{FrozenMember, IndirectPublication, ProgramOrigin, WalkTitle};
+use super::super::readers::{A10_COPY_CAPACITY, FrozenMember, IndirectPublication, ProgramOrigin, WalkTitle};
 
 pub const SHADOW_WALK: u32 = 0xad8bc0;
 pub const RECORD_BYTES: usize = 20;
-pub const MAX_MEMBERS: usize = 4096 / RECORD_BYTES; // A10's 4096-byte copy.
+pub const MAX_MEMBERS: usize = A10_COPY_CAPACITY / RECORD_BYTES;
 pub const COLOR_SLOTS: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -207,6 +207,18 @@ pub const DEFAULTS: [DefaultRow; 10] = [
     awaiting("raster.polygon_mode"),
 ];
 
+const _: () = {
+    let mut i = 0;
+    while i < DEFAULTS.len() {
+        let source = match DEFAULTS[i].source {
+            DefaultSource::GameWord { source, .. } | DefaultSource::ConsoleReset { source, .. } => source,
+            DefaultSource::HostConstant { why, .. } | DefaultSource::Unreadable(why) => why,
+        };
+        assert!(!source.is_empty(), "name the evidence for each C2 default row");
+        i += 1;
+    }
+};
+
 pub struct DefaultWord {
     pub field: &'static str,
     pub value: Field<u64>,
@@ -291,6 +303,7 @@ pub struct MemberDraw {
 
 #[derive(Clone, Copy)]
 pub struct NativeMember {
+    pub walk: WalkTitle,
     pub bit: u16,
     pub run: u16,
     pub offset: Field<u32>,
@@ -311,6 +324,6 @@ impl NativeMember {
             },
             Err(reason) => Field::unreadable("argument.words", reason.name(), 0xad8f00),
         };
-        Self { bit: frozen.bit, run, offset, draw, modifier, instance_location }
+        Self { walk: frozen.walk, bit: frozen.bit, run, offset, draw, modifier, instance_location }
     }
 }

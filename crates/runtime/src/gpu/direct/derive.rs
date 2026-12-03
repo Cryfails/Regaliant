@@ -344,7 +344,7 @@ pub(super) fn derive(
 ) -> Result<DerivedState, NotOwned> {
     // The caller already checked the family without touching its recorder slot.
     let fixed = fixed(walk, table)?;
-    title(walk.identity, "walk.identity")?;
+    let identity = title(walk.identity, "walk.identity")?;
     if title(walk.technique, "walk.technique")? != 0 {
         return Err(NotOwned::reason("walk.technique"));
     }
@@ -377,6 +377,9 @@ pub(super) fn derive(
         let start = next;
         let mut location = None;
         while let Some(m) = walk.members.get(next).filter(|m| usize::from(m.run) == i) {
+            if m.walk != identity {
+                return Err(NotOwned::reason("member.walk_identity"));
+            }
             let (derived, loc, proof) = member(m, index)?;
             if last_bit.is_some_and(|bit| bit >= derived.bit) || a10.is_some_and(|old| old != proof) {
                 return Err(NotOwned::reason("argument.order_or_version"));

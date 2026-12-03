@@ -13,6 +13,7 @@ pub(crate) struct Capabilities {
     pub logic_op: bool,
     pub max_indirect_count: u32,
     pub draw_indirect_first_instance: bool,
+    pub depth_bias_clamp: bool,
     pub fill_mode_non_solid: bool,
     pub wide_lines: bool,
 }
@@ -83,6 +84,7 @@ impl Enable {
             alpha_to_one: core.alpha_to_one != vk::FALSE,
             logic_op: core.logic_op != vk::FALSE,
             draw_indirect_first_instance: core.draw_indirect_first_instance != vk::FALSE,
+            depth_bias_clamp: core.depth_bias_clamp != vk::FALSE,
             fill_mode_non_solid: core.fill_mode_non_solid != vk::FALSE,
             wide_lines: core.wide_lines != vk::FALSE,
             max_indirect_count: if core.multi_draw_indirect != vk::FALSE { limits.max_draw_indirect_count } else { 1 },

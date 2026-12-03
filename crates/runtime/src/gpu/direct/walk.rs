@@ -419,8 +419,12 @@ fn prepare(
 ) -> Result<Ready, NotOwned> {
     let state = price.phase(DERIVE, || derive(walk, table, &mut scratch.runs, &mut scratch.members))?;
     let members = &scratch.members[..walk.members.len()];
-    if mode != Mode::Expanded && !caps.draw_indirect_first_instance && members.iter().any(|m| m.words[4] != 0) {
-        return Err(NotOwned::reason("draw_indirect_first_instance"));
+    if mode != Mode::Expanded && !caps.draw_indirect_first_instance {
+        return Err(NotOwned::at(
+            "first_instance",
+            "drawIndirectFirstInstance_unavailable",
+            0,
+        ));
     }
     let open = sink.open_rendering();
     let rendering = price.phase(BINDINGS, || rendering(&state, resolver))?;
@@ -431,7 +435,7 @@ fn prepare(
     {
         return Err(NotOwned::reason("pass.attachments.load_store"));
     }
-    let state = State::from_derived(&state, scratch.runs[0]);
+    let state = price.phase(DERIVE, || State::from_derived(&state, scratch.runs[0]));
     scratch.prepared.clear();
     scratch.sgpr.clear();
     let mut found: Option<(u16, Program<'_>)> = None;
@@ -458,26 +462,25 @@ fn prepare(
         })?;
         scratch.prepared.push(prepared);
     }
-    // A conservative bound for the complete walk, including both rendering
-    // commands, all base state, and two changed raster commands per material.
-    let ops = 72 + 3 * walk.materials.len() + 3 * walk.runs.len() + members.len();
-    let base_words = 16 + (COLOR_SLOTS + 2) * std::mem::size_of::<vk::RenderingAttachmentInfo<'_>>().div_ceil(8);
-    let descriptor_words = std::mem::size_of::<vk::WriteDescriptorSet<'_>>().div_ceil(8)
-        + std::mem::size_of::<vk::DescriptorBufferInfo>()
-            .max(std::mem::size_of::<vk::DescriptorImageInfo>())
-            .div_ceil(8);
-    let words = base_words
-        + 5 * walk.materials.len()
-        + walk.runs.len()
-        + descriptor_words
-            * scratch
-                .prepared
-                .iter()
-                .map(|r| r.descriptors.items().len())
-                .sum::<usize>();
-    sink.room(ops, words)?;
+    price.phase(DERIVE, || {
+        // Reserve room for the complete walk, including both rendering
+        // commands, base state, and two changed raster commands per material.
+        let ops = 72 + 3 * walk.materials.len() + 3 * walk.runs.len() + members.len();
+        let base_words = 16 + (COLOR_SLOTS + 2) * std::mem::size_of::<vk::RenderingAttachmentInfo<'_>>().div_ceil(8);
+        let descriptor_words = std::mem::size_of::<vk::WriteDescriptorSet<'_>>().div_ceil(8)
+            + std::mem::size_of::<vk::DescriptorBufferInfo>()
+                .max(std::mem::size_of::<vk::DescriptorImageInfo>())
+                .div_ceil(8);
+        let descriptors = scratch
+            .prepared
+            .iter()
+            .map(|r| r.descriptors.items().len())
+            .sum::<usize>();
+        let words = base_words + 5 * walk.materials.len() + walk.runs.len() + descriptor_words * descriptors;
+        sink.room(ops, words)
+    })?;
     let card = (mode != Mode::Expanded).then_some(members);
-    let uploaded = price.phase(BINDINGS, || upload.stage(window.flip, &scratch.sgpr, card))?;
+    let uploaded = upload.stage(window.flip, &scratch.sgpr, card, price)?;
     Ok(Ready { state, begin, uploaded })
 }
 
@@ -628,6 +631,9 @@ impl<'a, S: Sink> WalkEmitter<'a, S> {
             sgpr_bytes: std::mem::size_of_val(scratch.sgpr.as_slice()) as u64,
             copied_records: ready.uploaded.copied_records,
             copy_bytes: ready.uploaded.copy_bytes,
+            uploads: u64::from(mode != Mode::Expanded),
+            ring_bytes_walk_max: ready.uploaded.copy_bytes,
+            ring_bytes_flip_max: ready.uploaded.flip_bytes,
             ..WalkCounts::default()
         };
         if let Some(rendering) = ready.begin {

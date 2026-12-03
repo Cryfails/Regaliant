@@ -142,6 +142,24 @@ impl State {
     /// any part of a draw. The caller validates attachments and other Vulkan
     /// limits when preparing the draw.
     pub(in crate::gpu) fn validate(&self, caps: Capabilities, shader: GraphicsShaders) -> Result<(), &'static str> {
+        let vp = self.viewport.0.map(f32::from_bits);
+        if !vp.iter().all(|v| v.is_finite()) || vp[2] <= 0.0 || vp[3] == 0.0
+            || !(0.0..=1.0).contains(&vp[4]) || !(0.0..=1.0).contains(&vp[5])
+        {
+            return Err("dynamic.state.viewport");
+        }
+        let fits = |offset: i32, size: u32| offset >= 0 && i64::from(offset) + i64::from(size) <= i64::from(i32::MAX);
+        if !fits(self.scissor.offset.x, self.scissor.extent.width) || !fits(self.scissor.offset.y, self.scissor.extent.height) {
+            return Err("dynamic.state.scissor");
+        }
+        let line_width = f32::from_bits(self.line_width);
+        if !line_width.is_finite() || line_width <= 0.0 {
+            return Err("dynamic.state.raster.line_width");
+        }
+        let bias = self.depth_bias.map(f32::from_bits);
+        if !bias.iter().all(|v| v.is_finite()) || (!caps.depth_bias_clamp && bias[1] != 0.0) {
+            return Err("dynamic.state.raster.depth_bias");
+        }
         if self.samples.as_raw().count_ones() != 1 || self.samples.as_raw() > 64 {
             return Err("sample_count");
         }

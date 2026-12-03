@@ -54,11 +54,13 @@ impl Fixture {
         let mut vsharp = [[0u32; 4]; 11];
         vsharp[0] = index;
         let publication = IndirectRecordCopy::test_publication();
+        let identity = WalkTitle { section: 1, descriptor: 2, context: 3, encoder: 4, cb: 5 };
         Self {
             family: Family { rva: SHADOW_WALK, kind: 0, mask: 99, single_mask: true, draw_index: 0 },
-            identity: title(WalkTitle { section: 1, descriptor: 2, context: 3, encoder: 4, cb: 5 }),
+            identity: title(identity),
             technique: title(0),
             members: (0..count).map(|bit| NativeMember {
+                walk: identity,
                 run: 0,
                 bit: bit as u16,
                 offset: title(bit as u32 * 20),
@@ -183,6 +185,9 @@ fn r1_consumed_fields_fail_closed_and_each_waiting_row_has_its_own_reason() {
     f.state.depth_bias_enable = title(false);
     f.state.stencil_test = title(true);
     assert_refused(&f, "stencil.front");
+    f.state.stencil_test = title(false);
+    f.members[1].walk.cb += 1;
+    assert_refused(&f, "member.walk_identity");
 }
 
 #[test]

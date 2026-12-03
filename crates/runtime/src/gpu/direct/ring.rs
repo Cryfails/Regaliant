@@ -5,8 +5,9 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use ash::vk;
 
+use super::counts::{BINDINGS, Price, UPLOAD};
 use super::derive::DerivedMember;
-use super::record::{NotOwned, RECORD_BYTES};
+use super::record::{MAX_MEMBERS, NotOwned, RECORD_BYTES};
 
 pub const RING_BYTES: usize = 64 * 1024;
 
@@ -16,33 +17,33 @@ pub const RING_BYTES: usize = 64 * 1024;
 pub struct FlipBudget(AtomicU64);
 
 impl FlipBudget {
-    fn reserve(&self, flip: u64, requested: usize) -> bool {
+    fn reserve(&self, flip: u64, requested: usize) -> Option<usize> {
         const BITS: usize = 17;
         if flip >= 1 << (64 - BITS) || requested > RING_BYTES {
-            return false;
+            return None;
         }
         let mut current = self.0.load(Relaxed);
         for _ in 0..4 {
             let old_flip = current >> BITS;
             if old_flip > flip {
-                return false;
+                return None;
             }
             let used = if old_flip == flip {
                 current as usize & ((1 << BITS) - 1)
             } else {
                 0
             };
-            let next = used + requested;
-            if next > RING_BYTES {
-                return false;
+            let total = used + requested;
+            if total > RING_BYTES {
+                return None;
             }
-            let next = (flip << BITS) | next as u64;
+            let next = (flip << BITS) | total as u64;
             match self.0.compare_exchange_weak(current, next, Relaxed, Relaxed) {
-                Ok(_) => return true,
+                Ok(_) => return Some(total),
                 Err(latest) => current = latest,
             }
         }
-        false
+        None
     }
 }
 
@@ -104,10 +105,17 @@ pub struct Uploaded {
     pub indirect_base: u64,
     pub copied_records: u64,
     pub copy_bytes: u64,
+    pub flip_bytes: u64,
 }
 
 pub(super) trait Upload {
-    fn stage(&mut self, flip: u64, sgpr: &[u32], card: Option<&[DerivedMember]>) -> Result<Uploaded, NotOwned>;
+    fn stage(
+        &mut self,
+        flip: u64,
+        sgpr: &[u32],
+        card: Option<&[DerivedMember]>,
+        price: &mut Price,
+    ) -> Result<Uploaded, NotOwned>;
 }
 
 /// Both rings belong to one slot. C3 retains the slot or its lease until the
@@ -117,6 +125,7 @@ pub struct RecorderUpload<'a> {
     indirect: Arc<Allocation>,
     sgpr_cursor: Cursor,
     indirect_cursor: Cursor,
+    card_scratch: [u8; MAX_MEMBERS * RECORD_BYTES],
     budget: &'a FlipBudget,
 }
 
@@ -131,6 +140,7 @@ impl<'a> RecorderUpload<'a> {
             budget,
             sgpr_cursor: Cursor::default(),
             indirect_cursor: Cursor::default(),
+            card_scratch: [0; MAX_MEMBERS * RECORD_BYTES],
         })
     }
 
@@ -157,8 +167,24 @@ pub(super) fn record_bytes(words: [u32; 5]) -> [u8; RECORD_BYTES] {
     out
 }
 
+pub(super) fn pack_records(members: &[DerivedMember], bytes: &mut [u8]) {
+    // Only set bits have frozen records. Holes keep their bit offsets and
+    // no indirect call can reach them.
+    bytes.fill(0);
+    for member in members {
+        let offset = usize::from(member.bit) * RECORD_BYTES;
+        bytes[offset..][..RECORD_BYTES].copy_from_slice(&record_bytes(member.words));
+    }
+}
+
 impl Upload for RecorderUpload<'_> {
-    fn stage(&mut self, flip: u64, sgpr: &[u32], card: Option<&[DerivedMember]>) -> Result<Uploaded, NotOwned> {
+    fn stage(
+        &mut self,
+        flip: u64,
+        sgpr: &[u32],
+        card: Option<&[DerivedMember]>,
+        price: &mut Price,
+    ) -> Result<Uploaded, NotOwned> {
         let mut sgpr_cursor = self.sgpr_cursor;
         let mut indirect_cursor = self.indirect_cursor;
         let sgpr_bytes = std::mem::size_of_val(sgpr);
@@ -172,24 +198,30 @@ impl Upload for RecorderUpload<'_> {
             ..Uploaded::default()
         };
         if let Some(members) = card {
-            let reserved = card_bytes(members);
-            let base = indirect_cursor
-                .reserve(reserved)
-                .ok_or(NotOwned::reason("indirect_ring_full"))?;
-            if !self.budget.reserve(flip, reserved) {
-                return Err(NotOwned::reason("indirect_flip_budget"));
-            }
-            for member in members {
-                let offset = base + usize::from(member.bit) * RECORD_BYTES;
-                unsafe { self.indirect.write(offset, &record_bytes(member.words)) };
-            }
-            uploaded.indirect = self.indirect.buffer;
-            uploaded.indirect_base = base as u64;
-            uploaded.copied_records = members.len() as u64;
-            uploaded.copy_bytes = (members.len() * RECORD_BYTES) as u64;
+            price.phase(UPLOAD, || {
+                let size = card_bytes(members);
+                let base = indirect_cursor
+                    .reserve(size)
+                    .ok_or(NotOwned::at("ring_full", "indirect_ring_full", 0))?;
+                let flip_bytes =
+                    self.budget
+                        .reserve(flip, size)
+                        .ok_or(NotOwned::at("ring_full", "indirect_flip_budget", 0))?;
+                let packed = &mut self.card_scratch[..size];
+                pack_records(members, packed);
+                unsafe { self.indirect.write(base, packed) };
+                uploaded.indirect = self.indirect.buffer;
+                uploaded.indirect_base = base as u64;
+                uploaded.copied_records = members.len() as u64;
+                uploaded.copy_bytes = size as u64;
+                uploaded.flip_bytes = flip_bytes as u64;
+                Ok(())
+            })?;
         }
-        let bytes = unsafe { std::slice::from_raw_parts(sgpr.as_ptr().cast::<u8>(), sgpr_bytes) };
-        unsafe { self.sgpr.write(sgpr_base, bytes) };
+        price.phase(BINDINGS, || {
+            let bytes = unsafe { std::slice::from_raw_parts(sgpr.as_ptr().cast::<u8>(), sgpr_bytes) };
+            unsafe { self.sgpr.write(sgpr_base, bytes) };
+        });
         self.sgpr_cursor = sgpr_cursor;
         self.indirect_cursor = indirect_cursor;
         Ok(uploaded)
@@ -204,12 +236,12 @@ mod tests {
     fn budgets_and_cursors_return_whole_walks() {
         let budget = FlipBudget::default();
         let mut cursor = Cursor::default();
-        assert!(budget.reserve(1, RING_BYTES - 20));
-        assert!(!budget.reserve(1, 40));
-        assert!(budget.reserve(1, 20));
-        assert!(!budget.reserve(1, 20));
-        assert!(budget.reserve(2, 20));
-        assert!(!budget.reserve(1, 20));
+        assert_eq!(budget.reserve(1, RING_BYTES - 20), Some(RING_BYTES - 20));
+        assert_eq!(budget.reserve(1, 40), None);
+        assert_eq!(budget.reserve(1, 20), Some(RING_BYTES));
+        assert_eq!(budget.reserve(1, 20), None);
+        assert_eq!(budget.reserve(2, 20), Some(20));
+        assert_eq!(budget.reserve(1, 20), None);
         assert_eq!(cursor.reserve(RING_BYTES - 4), Some(0));
         assert_eq!(cursor.reserve(8), None);
         assert_eq!(cursor.reserve(4), Some(RING_BYTES - 4));

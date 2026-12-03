@@ -4,14 +4,14 @@ use std::sync::Barrier;
 use ash::vk::{self, Handle};
 
 use super::bindings::*;
-use super::counts::{ThreadCounts, default_line, price_line};
+use super::counts::{Price, ThreadCounts, UPLOAD, default_line, price_line};
 use super::derive::{DerivedMember, Index, NativeKey};
 use super::device::Capabilities;
 use super::draw::Draw;
 use super::emit::Command;
 use super::record::*;
 use super::record_tests::{Fixture, resolved_defaults, title};
-use super::ring::{Upload, Uploaded, card_bytes, record_bytes};
+use super::ring::{Upload, Uploaded, card_bytes, pack_records};
 use super::shaders::GraphicsShaders;
 use super::walk::*;
 
@@ -31,6 +31,7 @@ const CAPS: Capabilities = Capabilities {
     geometry_shader: true,
     depth_bounds: true,
     depth_clamp: true,
+    depth_bias_clamp: true,
     depth_clip: true,
     alpha_to_one: true,
     logic_op: true,
@@ -122,6 +123,7 @@ struct TestUpload {
     stage_calls: u32,
     card_base: u64,
     card: [u8; 4096],
+    refusal: Option<NotOwned>,
 }
 
 impl TestUpload {
@@ -130,12 +132,22 @@ impl TestUpload {
             stage_calls: 0,
             card_base,
             card: [0; 4096],
+            refusal: None,
         }
     }
 }
 
 impl Upload for TestUpload {
-    fn stage(&mut self, flip: u64, sgpr: &[u32], card: Option<&[DerivedMember]>) -> Result<Uploaded, NotOwned> {
+    fn stage(
+        &mut self,
+        flip: u64,
+        sgpr: &[u32],
+        card: Option<&[DerivedMember]>,
+        price: &mut Price,
+    ) -> Result<Uploaded, NotOwned> {
+        if let Some(reason) = self.refusal {
+            return Err(reason);
+        }
         assert_eq!(flip, WINDOW.flip);
         assert_eq!(sgpr[0], 0x04030201);
         assert_eq!(&sgpr[32..36], &[10, 20, 30, 40]);
@@ -147,15 +159,13 @@ impl Upload for TestUpload {
             ..Uploaded::default()
         };
         if let Some(members) = card {
-            assert!(card_bytes(members) <= self.card.len());
-            for m in members {
-                let offset = usize::from(m.bit) * RECORD_BYTES;
-                self.card[offset..][..RECORD_BYTES].copy_from_slice(&record_bytes(m.words));
-            }
+            let bytes = card_bytes(members);
+            price.phase(UPLOAD, || pack_records(members, &mut self.card[..bytes]));
             out.indirect = vk::Buffer::from_raw(9);
             out.indirect_base = self.card_base;
             out.copied_records = members.len() as u64;
-            out.copy_bytes = out.copied_records * RECORD_BYTES as u64;
+            out.copy_bytes = bytes as u64;
+            out.flip_bytes = bytes as u64;
         }
         Ok(out)
     }
@@ -300,9 +310,11 @@ fn e1_twenty_card_reads_have_one_state_setup_and_one_upload() {
     let f = Fixture::new(20);
     let mut r = Recorder::new(200);
     assert_eq!(r.emit(&f, Mode::CardRead), Outcome::Owned);
-    let line = r.counts.line("C", 1);
+    let line = r.counts.line("C", 1, 1);
     assert!(line.contains("split_draws=20") && line.contains("state_calls_member=0 binds=1 push_desc=1"));
-    assert!(line.ends_with("copy=ring copied_records=20 copy_bytes=400 draw_calls=20 dropped=0"));
+    assert!(line.contains("arm=1 copy=ring"));
+    assert!(line.contains("uploads=1 upload_bytes=400 ring_bytes_walk_max=400 ring_bytes_flip_max=400 ring_full=0"));
+    assert!(line.ends_with("copied_records=20 draw_calls=20 dropped=0"));
     assert_eq!(r.upload.stage_calls, 1);
     let calls: Vec<_> = r
         .sink
@@ -318,7 +330,11 @@ fn e1_twenty_card_reads_have_one_state_setup_and_one_upload() {
     r.sink.ops.clear();
     assert_eq!(r.emit(&f, Mode::CardRead), Outcome::Owned);
     assert!(!r.sink.ops.contains(&Op::Begin));
-    assert!(r.counts.line("C", 1).contains("rendering_begun=1 rendering_reused=1"));
+    assert!(
+        r.counts
+            .line("C", 1, 1)
+            .contains("rendering_begun=1 rendering_reused=1")
+    );
 }
 
 #[test]
@@ -362,13 +378,19 @@ fn e3_runs_stop_at_a_hole_run_boundary_or_draw_index_consumer() {
             })
             .collect();
         assert_eq!(draws, [(0, 2), (60, 2), (100, 1)]);
+        assert!(r.upload.card[40..60].iter().all(|&byte| byte == 0));
+        assert!(
+            r.counts
+                .line("C", 1, 3)
+                .contains("upload_bytes=120 ring_bytes_walk_max=120")
+        );
         assert_eq!(r.sink.ops.iter().filter(|op| **op == Op::Descriptors).count(), 2);
         assert!(r.sink.ops.contains(&Op::Push([32, 0])) && r.sink.ops.contains(&Op::Push([72, 0])));
     }
     let mut r = Recorder::new(200);
     let store = Store { reads_draw_index: true };
     assert_eq!(r.emit_with(&f, Mode::Runs, &store, WINDOW), Outcome::Owned);
-    assert!(r.counts.line("C", 1).contains("draw_calls=5"));
+    assert!(r.counts.line("C", 1, 1).contains("draw_calls=5"));
 }
 
 #[test]
@@ -385,7 +407,13 @@ fn e4_family_guard_precedes_every_lookup_upload_and_count() {
         }
     }
     impl Upload for Unreachable {
-        fn stage(&mut self, _: u64, _: &[u32], _: Option<&[DerivedMember]>) -> Result<Uploaded, NotOwned> {
+        fn stage(
+            &mut self,
+            _: u64,
+            _: &[u32],
+            _: Option<&[DerivedMember]>,
+            _: &mut Price,
+        ) -> Result<Uploaded, NotOwned> {
             panic!("ring touched before family")
         }
     }
@@ -459,8 +487,8 @@ fn e6_sink_order_is_bind_state_descriptors_bases_index_draw() {
     );
     assert!(
         r.counts
-            .line("C", 1)
-            .contains("unheld=0 foreign_shader=0 store_miss=0 copy=none")
+            .line("C", 1, 2)
+            .contains("unheld=0 foreign_shader=0 store_miss=0")
     );
 }
 
@@ -486,6 +514,97 @@ fn e7_refusals_record_nothing_and_only_an_owned_exit_invalidates() {
         (r.counts.walks_seen, r.counts.walks_owned, r.counts.walks_returned),
         (3, 1, 2)
     );
+}
+
+#[test]
+fn invalid_view_scissor_and_depth_bias_refuse_before_recording() {
+    for field in [
+        "dynamic.state.viewport",
+        "dynamic.state.scissor",
+        "dynamic.state.raster.depth_bias",
+    ] {
+        let mut f = Fixture::new(1);
+        match field {
+            "dynamic.state.viewport" => f.state.viewport = title([0; 6]),
+            "dynamic.state.scissor" => {
+                f.state.scissor = title(vk::Rect2D {
+                    offset: vk::Offset2D { x: -1, y: 0 },
+                    ..Default::default()
+                });
+            }
+            _ => {
+                f.state.depth_bias_enable = title(true);
+                f.state.depth_bias = title([0, 1f32.to_bits(), 0]);
+            }
+        }
+        let mut r = Recorder::new(200);
+        let result = record_selected(
+            &f.walk(),
+            &resolved_defaults(),
+            WINDOW,
+            Mode::Expanded,
+            Capabilities {
+                depth_bias_clamp: false,
+                ..CAPS
+            },
+            &STORE,
+            &Resources,
+            &mut r.sink,
+            &mut r.scratch,
+            &mut r.upload,
+            &mut r.counts,
+        );
+        assert_eq!(result, Outcome::NotOwned(NotOwned::reason(field)));
+        assert_eq!(r.upload.stage_calls, 0);
+        assert!(r.sink.ops.is_empty());
+    }
+}
+
+#[test]
+fn indirect_arms_require_first_instance_support_even_for_zero() {
+    let mut f = Fixture::new(1);
+    if let Field::Read { value, .. } = &mut f.members[0].draw {
+        value.words.0[4] = 0;
+    }
+    for mode in [Mode::CardRead, Mode::Runs, Mode::Expanded] {
+        let mut r = Recorder::new(200);
+        let result = record_selected(
+            &f.walk(),
+            &resolved_defaults(),
+            WINDOW,
+            mode,
+            Capabilities {
+                draw_indirect_first_instance: false,
+                ..CAPS
+            },
+            &STORE,
+            &Resources,
+            &mut r.sink,
+            &mut r.scratch,
+            &mut r.upload,
+            &mut r.counts,
+        );
+        if mode == Mode::Expanded {
+            assert_eq!(result, Outcome::Owned);
+        } else {
+            assert!(matches!(result, Outcome::NotOwned(reason) if reason.field == "first_instance"));
+            assert_eq!(r.upload.stage_calls, 0);
+            assert!(r.sink.ops.is_empty());
+        }
+    }
+}
+
+#[test]
+fn full_card_ring_or_budget_returns_the_whole_walk() {
+    let f = Fixture::new(2);
+    let mut r = Recorder::new(200);
+    for trace in ["indirect_ring_full", "indirect_flip_budget"] {
+        let refusal = NotOwned::at("ring_full", trace, 0);
+        r.upload.refusal = Some(refusal);
+        assert_eq!(r.emit(&f, Mode::CardRead), Outcome::NotOwned(refusal));
+        assert!(r.sink.ops.is_empty());
+    }
+    assert!(r.counts.line("C", 1, 1).contains("ring_full=2"));
 }
 
 #[test]
@@ -520,12 +639,12 @@ fn e8_nine_recorders_share_one_immutable_store_and_merge_totals() {
         all.owned_lines("C").next().unwrap(),
         "NPASS C2_OWNED label=C walk=+0xad8bc0 draw_index=0 walks=9 members=180"
     );
+    assert!(all.line("C", 1, 1).contains("copied_records=100 draw_calls=180"));
+    let price = price_line("C", 1, &recs, 1, 10_000_000);
     assert!(
-        all.line("C", 1)
-            .contains("copy=ring copied_records=100 copy_bytes=2000 draw_calls=180")
+        price.starts_with("NPASS C2_PRICE label=C arm=1 copy=ring draws=180 derive_ns=")
+            && price.ends_with(" threads=9")
     );
-    let price = price_line("C", &recs, 1, 10_000_000);
-    assert!(price.starts_with("NPASS C2_PRICE label=C draws=180 derive_ns=") && price.ends_with(" threads=9"));
 }
 
 #[test]

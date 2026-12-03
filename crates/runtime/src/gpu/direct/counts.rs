@@ -3,7 +3,7 @@
 use std::fmt::Write;
 
 use super::derive::NativeKey;
-use super::record::{DefaultRow, DefaultSource, Family, NotOwned};
+use super::record::{DEFAULTS, DefaultRow, DefaultSource, Family, NotOwned};
 
 const REASON_SLOTS: usize = 128;
 const OWNED_SLOTS: usize = 32;
@@ -13,15 +13,17 @@ pub(super) const STATE: usize = 1;
 pub(super) const BINDS: usize = 2;
 pub(super) const BINDINGS: usize = 3;
 pub(super) const DRAW: usize = 4;
+pub(super) const UPLOAD: usize = 5;
+const PHASES: usize = 6;
 
 pub(super) struct Price {
     on: bool,
-    pub ticks: [u64; 5],
+    pub ticks: [u64; PHASES],
 }
 
 impl Price {
     pub fn new(on: bool) -> Self {
-        Self { on, ticks: [0; 5] }
+        Self { on, ticks: [0; PHASES] }
     }
 
     pub fn phase<T>(&mut self, n: usize, action: impl FnOnce() -> T) -> T {
@@ -53,6 +55,9 @@ pub(super) struct WalkCounts {
     pub rendering_reused: u64,
     pub copied_records: u64,
     pub copy_bytes: u64,
+    pub uploads: u64,
+    pub ring_bytes_walk_max: u64,
+    pub ring_bytes_flip_max: u64,
 }
 
 impl WalkCounts {
@@ -69,6 +74,9 @@ impl WalkCounts {
         self.rendering_reused += other.rendering_reused;
         self.copied_records += other.copied_records;
         self.copy_bytes += other.copy_bytes;
+        self.uploads += other.uploads;
+        self.ring_bytes_walk_max = self.ring_bytes_walk_max.max(other.ring_bytes_walk_max);
+        self.ring_bytes_flip_max = self.ring_bytes_flip_max.max(other.ring_bytes_flip_max);
     }
 }
 
@@ -86,13 +94,14 @@ pub struct ThreadCounts {
     unheld: u64,
     foreign_shader: u64,
     store_miss: u64,
+    ring_full: u64,
     counts: WalkCounts,
     reasons: [Option<(&'static str, u64)>; REASON_SLOTS],
     owned: [Option<Owned>; OWNED_SLOTS],
     misses: [Option<NativeKey>; MISS_SLOTS],
     dropped: u64,
     priced_draws: u64,
-    ticks: [u64; 5],
+    ticks: [u64; PHASES],
 }
 
 impl Default for ThreadCounts {
@@ -104,13 +113,14 @@ impl Default for ThreadCounts {
             unheld: 0,
             foreign_shader: 0,
             store_miss: 0,
+            ring_full: 0,
             counts: WalkCounts::default(),
             reasons: [None; REASON_SLOTS],
             owned: [None; OWNED_SLOTS],
             misses: [None; MISS_SLOTS],
             dropped: 0,
             priced_draws: 0,
-            ticks: [0; 5],
+            ticks: [0; PHASES],
         }
     }
 }
@@ -140,6 +150,7 @@ impl ThreadCounts {
         self.unheld += u64::from(reason.field == "unheld");
         self.foreign_shader += u64::from(reason.field == "foreign_shader");
         self.store_miss += u64::from(reason.field == "store_miss");
+        self.ring_full += u64::from(reason.field == "ring_full");
         self.add_reason(reason.field, 1);
         if let Some(key) = key {
             self.add_miss(key);
@@ -191,6 +202,7 @@ impl ThreadCounts {
         self.unheld += other.unheld;
         self.foreign_shader += other.foreign_shader;
         self.store_miss += other.store_miss;
+        self.ring_full += other.ring_full;
         self.counts.add(other.counts);
         self.dropped += other.dropped;
         self.priced_draws += other.priced_draws;
@@ -208,7 +220,7 @@ impl ThreadCounts {
         }
     }
 
-    pub fn line(&self, label: &str, epoch: u64) -> String {
+    pub fn line(&self, label: &str, epoch: u64, arm: u8) -> String {
         let mut reasons = String::new();
         for (field, n) in self.reasons.iter().flatten() {
             if !reasons.is_empty() {
@@ -220,9 +232,22 @@ impl ThreadCounts {
             reasons.push('-');
         }
         let c = self.counts;
-        let copy = if c.copied_records == 0 { "none" } else { "ring" };
+        let copy = copy_name(arm);
+        let mut host_constants = String::new();
+        for row in DEFAULTS
+            .iter()
+            .filter(|row| matches!(row.source, DefaultSource::HostConstant { .. }))
+        {
+            if !host_constants.is_empty() {
+                host_constants.push(',');
+            }
+            host_constants.push_str(row.field);
+        }
+        if host_constants.is_empty() {
+            host_constants.push('-');
+        }
         format!(
-            "NPASS C2 label={label} epoch={epoch} walks_seen={} walks_owned={} walks_returned={} reasons={reasons} split_draws={} state_calls_walk={} state_calls_member={} binds={} push_desc={} sgpr_bytes={} index_binds={} rendering_begun={} rendering_reused={} unheld={} foreign_shader={} store_miss={} copy={copy} copied_records={} copy_bytes={} draw_calls={} dropped={}",
+            "NPASS C2 label={label} epoch={epoch} arm={arm} copy={copy} walks_seen={} walks_owned={} walks_returned={} reasons={reasons} split_draws={} state_calls_walk={} state_calls_member={} binds={} push_desc={} sgpr_bytes={} index_binds={} uploads={} upload_bytes={} ring_bytes_walk_max={} ring_bytes_flip_max={} ring_full={} rendering_begun={} rendering_reused={} unheld={} foreign_shader={} store_miss={} host_constants={host_constants} copied_records={} draw_calls={} dropped={}",
             self.walks_seen,
             self.walks_owned,
             self.walks_returned,
@@ -233,13 +258,17 @@ impl ThreadCounts {
             c.push_desc,
             c.sgpr_bytes,
             c.index_binds,
+            c.uploads,
+            c.copy_bytes,
+            c.ring_bytes_walk_max,
+            c.ring_bytes_flip_max,
+            self.ring_full,
             c.rendering_begun,
             c.rendering_reused,
             self.unheld,
             self.foreign_shader,
             self.store_miss,
             c.copied_records,
-            c.copy_bytes,
             c.draw_calls,
             self.dropped,
         )
@@ -255,8 +284,12 @@ impl ThreadCounts {
     }
 }
 
-pub fn price_line(label: &str, recorders: &[ThreadCounts], flips: u64, hz: u64) -> String {
-    let mut ticks = [0; 5];
+fn copy_name(arm: u8) -> &'static str {
+    if matches!(arm, 1 | 3) { "ring" } else { "none" }
+}
+
+pub fn price_line(label: &str, arm: u8, recorders: &[ThreadCounts], flips: u64, hz: u64) -> String {
+    let mut ticks = [0; PHASES];
     let mut draws = 0;
     let mut largest = 0;
     let mut threads = 0;
@@ -276,12 +309,13 @@ pub fn price_line(label: &str, recorders: &[ThreadCounts], flips: u64, hz: u64) 
             format!("{:.3}", ticks as f64 * scale / hz as f64 / denominator as f64)
         }
     };
-    let [derive, state, binds, bindings, draw] = ticks.map(|t| price(t, 1e9, draws));
+    let [derive, state, binds, bindings, draw, upload] = ticks.map(|t| price(t, 1e9, draws));
     let ns = price(total, 1e9, draws);
     let us = price(total, 1e6, flips);
     let thread_us = price(largest, 1e6, flips);
+    let copy = copy_name(arm);
     format!(
-        "NPASS C2_PRICE label={label} draws={draws} derive_ns={derive} state_ns={state} binds_ns={binds} bindings_ns={bindings} draw_ns={draw} ns_per_draw={ns} us_per_flip={us} largest_thread_us={thread_us} threads={threads}"
+        "NPASS C2_PRICE label={label} arm={arm} copy={copy} draws={draws} derive_ns={derive} upload_ns={upload} state_ns={state} binds_ns={binds} bindings_ns={bindings} draw_ns={draw} ns_per_draw={ns} us_per_flip={us} largest_thread_us={thread_us} threads={threads}"
     )
 }
 

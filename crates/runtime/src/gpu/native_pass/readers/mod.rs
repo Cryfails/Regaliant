@@ -44,7 +44,7 @@ pub(super) fn capture_epoch() -> u64 {
 }
 use types::{Capture, Group, GroupState};
 pub(super) use types::FrozenMember;
-pub(super) use indirect::Publication as IndirectPublication;
+pub(super) use indirect::{COPY_CAPACITY as A10_COPY_CAPACITY, Publication as IndirectPublication};
 #[cfg(test)]
 pub(super) use indirect::RecordCopy as IndirectRecordCopy;
 

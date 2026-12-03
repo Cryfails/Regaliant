@@ -223,6 +223,7 @@ struct Walk {
 
 struct Slot {
     state: AtomicU8,
+    batch_owner: AtomicUsize,
     walk: UnsafeCell<MaybeUninit<Walk>>,
     members: UnsafeCell<[MaybeUninit<Member>; MEMBERS]>,
     runs: UnsafeCell<[MaybeUninit<Run>; MEMBERS]>,
@@ -1115,6 +1116,7 @@ impl Pool {
         self.mark_unready(id);
         let producer = &self.producers[index];
         let was_last = producer.pending.fetch_sub(1, AcqRel) == 1;
+        self.slots[id].batch_owner.store(0, Relaxed);
         self.slots[id].state.store(FREE, Release);
         if was_last && producer.retired.load(Acquire) != 0 {
             self.release_producer(index);
@@ -1858,6 +1860,14 @@ impl PendingBatch {
     fn publish(self, pool: &Arc<Pool>) -> Batch {
         let Some(first) = self.first else { return Batch::default(); };
         let owner = Arc::new(BatchOwner { first, pool: Arc::clone(pool) });
+        let identity = Arc::as_ptr(&owner) as usize;
+        let mut next = Some(first);
+        while let Some(reference) = next {
+            let slot = &pool.slots[reference.get() - 1];
+            let sealed = unsafe { (*slot.sealed.get()).assume_init_ref() };
+            slot.batch_owner.store(identity, Release);
+            next = sealed.next;
+        }
         let live = pool.batches_live.fetch_add(1, AcqRel) + 1;
         pool.batches_live_high.fetch_max(live, Relaxed);
         Batch(Some(owner))
@@ -2136,49 +2146,101 @@ enum DrawLookup {
     Claim,
 }
 
-fn find_draw<T>(
-    origin: &Origin, at: u64, active: u64, lookup: DrawLookup,
-    hash_span: impl Fn(&Pool, &Walk, Option<&FaultedPages>) -> Read<u64>,
-    use_draw: impl FnOnce(&Pool, &Walk, &Member, &Run, Option<&FaultedPages>) -> T,
-) -> Option<T> {
-    let pool = &origin.batch.pool;
-    let reach = matches!(lookup, DrawLookup::Begin { .. }).then_some(&pool.totals.reach);
-    let mut next = Some(origin.batch.first);
-    while let Some(reference) = next {
-        let slot = &pool.slots[reference.get() - 1];
-        let sealed = unsafe { (*slot.sealed.get()).assume_init_ref() };
-        next = sealed.next;
-        if sealed.span.accepted_ordinal as usize != origin.ordinal || !sealed.span.walk.bytes.contains(&at) {
-            continue;
-        }
-        let walk = unsafe { (*slot.walk.get()).assume_init_ref() };
-        if walk.epoch != active { return None; }
-        let members = unsafe { &(&*slot.members.get())[..walk.count] };
-        let Ok(i) = members.binary_search_by_key(&at, |member| unsafe { member.assume_init_ref() }.draw) else {
-            if let Some(reach) = reach { reach.key_miss.fetch_add(1, Relaxed); }
-            return None;
-        };
-        let member = unsafe { members[i].assume_init_ref() };
-        let pages = slot.faulted_pages(walk);
-        let replay_claim = origin.replay && matches!(lookup, DrawLookup::Claim)
-            && member.consumed.load(Acquire) == 0;
-        if !verify_execution_hash(pool, sealed, walk, replay_claim, || hash_span(pool, walk, pages)) {
-            return None;
-        }
-        if let Some(reach) = reach {
-            reach.hit.fetch_add(1, Relaxed);
-            if i == 0 { reach.hit_index0.fetch_add(1, Relaxed); }
-            if matches!(lookup, DrawLookup::Begin { worker: true }) { reach.hit_on_worker_cp.fetch_add(1, Relaxed); }
-        }
-        let run = unsafe { (&*slot.runs.get())[member.run].assume_init_ref() };
-        return Some(use_draw(pool, walk, member, run, pages));
-    }
-    if let Some(reach) = reach { reach.span_or_ordinal_miss.fetch_add(1, Relaxed); }
-    None
+#[derive(Clone, Copy)]
+struct DrawHint {
+    owner: usize,
+    slot: usize,
+    member: usize,
+    serial: u64,
+    epoch: u64,
 }
 
-fn with_draw<T>(at: u64, lookup: DrawLookup, use_draw: impl FnOnce(&Pool, &Walk, &Member, &Run, Option<&FaultedPages>) -> T) -> Option<T> {
-    with_current_draw(at, epoch(), lookup, |pool, walk, pages| {
+struct DrawHit<'a> {
+    pool: &'a Pool,
+    walk: &'a Walk,
+    member: &'a Member,
+    run: &'a Run,
+    pages: Option<&'a FaultedPages>,
+    sealed: &'a SealedLink,
+    hint: DrawHint,
+}
+
+fn draw_hit<'a>(
+    pool: &'a Pool, slot: &'a Slot, sealed: &'a SealedLink, walk: &'a Walk,
+    member: &'a Member, hint: DrawHint,
+) -> DrawHit<'a> {
+    let run = unsafe { (&*slot.runs.get())[member.run].assume_init_ref() };
+    DrawHit { pool, walk, member, run, pages: slot.faulted_pages(walk), sealed, hint }
+}
+
+fn hinted_draw<'a>(origin: &'a Origin, at: u64, active: u64, hint: DrawHint) -> Option<DrawHit<'a>> {
+    if hint.epoch != active || hint.owner != Arc::as_ptr(&origin.batch) as usize { return None; }
+    let pool = &origin.batch.pool;
+    let slot = pool.slots.get(hint.slot)?;
+    // This match proves the published slot is owned by the live CURRENT
+    // batch, which keeps the initialized payload alive through the lookup.
+    if slot.batch_owner.load(Acquire) != hint.owner { return None; }
+    let sealed = unsafe { (*slot.sealed.get()).assume_init_ref() };
+    let walk = unsafe { (*slot.walk.get()).assume_init_ref() };
+    if sealed.span.accepted_ordinal as usize != origin.ordinal || walk.serial != hint.serial
+        || walk.epoch != active || hint.member >= walk.count
+    {
+        return None;
+    }
+    let member = unsafe { (&*slot.members.get())[hint.member].assume_init_ref() };
+    (member.draw == at).then(|| draw_hit(pool, slot, sealed, walk, member, hint))
+}
+
+fn find_draw<'a>(
+    origin: &'a Origin, at: u64, active: u64, lookup: DrawLookup, hint: Option<DrawHint>,
+    hash_span: impl Fn(&Pool, &Walk, Option<&FaultedPages>) -> Read<u64>,
+) -> Option<DrawHit<'a>> {
+    let pool = &origin.batch.pool;
+    let reach = matches!(lookup, DrawLookup::Begin { .. }).then_some(&pool.totals.reach);
+    let hit = if let Some(hit) = hint.and_then(|hint| hinted_draw(origin, at, active, hint)) {
+        hit
+    } else {
+        let mut next = Some(origin.batch.first);
+        loop {
+            let Some(reference) = next else {
+                if let Some(reach) = reach { reach.span_or_ordinal_miss.fetch_add(1, Relaxed); }
+                return None;
+            };
+            let id = reference.get() - 1;
+            let slot = &pool.slots[id];
+            let sealed = unsafe { (*slot.sealed.get()).assume_init_ref() };
+            next = sealed.next;
+            if sealed.span.accepted_ordinal as usize != origin.ordinal || !sealed.span.walk.bytes.contains(&at) {
+                continue;
+            }
+            let walk = unsafe { (*slot.walk.get()).assume_init_ref() };
+            if walk.epoch != active { return None; }
+            let members = unsafe { &(&*slot.members.get())[..walk.count] };
+            let Ok(index) = members.binary_search_by_key(&at, |member| unsafe { member.assume_init_ref() }.draw) else {
+                if let Some(reach) = reach { reach.key_miss.fetch_add(1, Relaxed); }
+                return None;
+            };
+            let member = unsafe { members[index].assume_init_ref() };
+            let hint = DrawHint { owner: Arc::as_ptr(&origin.batch) as usize, slot: id,
+                member: index, serial: walk.serial, epoch: active };
+            break draw_hit(pool, slot, sealed, walk, member, hint);
+        }
+    };
+    let replay_claim = origin.replay && matches!(lookup, DrawLookup::Claim)
+        && hit.member.consumed.load(Acquire) == 0;
+    if !verify_execution_hash(pool, hit.sealed, hit.walk, replay_claim, || hash_span(pool, hit.walk, hit.pages)) {
+        return None;
+    }
+    if let Some(reach) = reach {
+        reach.hit.fetch_add(1, Relaxed);
+        if hit.hint.member == 0 { reach.hit_index0.fetch_add(1, Relaxed); }
+        if matches!(lookup, DrawLookup::Begin { worker: true }) { reach.hit_on_worker_cp.fetch_add(1, Relaxed); }
+    }
+    Some(hit)
+}
+
+fn with_draw<T>(at: u64, lookup: DrawLookup, hint: Option<DrawHint>, use_draw: impl FnOnce(DrawHit<'_>) -> T) -> Option<T> {
+    with_current_draw(at, epoch(), lookup, hint, |pool, walk, pages| {
         let memory = Memory::current();
         let memory = if pages.is_some() { memory.with_armed(pool, walk.epoch, pages) } else { memory };
         span_hash(&memory, walk.bounds.cursor, walk.span_end)
@@ -2186,8 +2248,9 @@ fn with_draw<T>(at: u64, lookup: DrawLookup, use_draw: impl FnOnce(&Pool, &Walk,
 }
 
 fn with_current_draw<T>(
-    at: u64, active: u64, lookup: DrawLookup, hash_span: impl Fn(&Pool, &Walk, Option<&FaultedPages>) -> Read<u64>,
-    use_draw: impl FnOnce(&Pool, &Walk, &Member, &Run, Option<&FaultedPages>) -> T,
+    at: u64, active: u64, lookup: DrawLookup, hint: Option<DrawHint>,
+    hash_span: impl Fn(&Pool, &Walk, Option<&FaultedPages>) -> Read<u64>,
+    use_draw: impl FnOnce(DrawHit<'_>) -> T,
 ) -> Option<T> {
     CURRENT.with_borrow(|current| {
         if matches!(lookup, DrawLookup::Begin { .. }) {
@@ -2197,7 +2260,7 @@ fn with_current_draw<T>(
                 if current.is_none() { pool.totals.reach.current_none.fetch_add(1, Relaxed); }
             }
         }
-        find_draw(current.as_ref()?, at, active, lookup, hash_span, use_draw)
+        find_draw(current.as_ref()?, at, active, lookup, hint, hash_span).map(use_draw)
     })
 }
 
@@ -2207,6 +2270,7 @@ use super::witness::{DrawEvidence, IndirectOperands};
 #[derive(Clone, Copy)]
 struct Lower {
     at: u64,
+    draw_hint: Option<DrawHint>,
     compared: bool,
     operands: Option<IndirectOperands>,
     initiator: Option<u32>,
@@ -2263,8 +2327,9 @@ pub(in crate::gpu) fn begin_draw(at: u64, worker: bool) -> Option<DrawScope> {
     let active = epoch();
     if active == 0 { return None; }
     let _cost = PacketTimer::start(Phase::PacketHandover, active);
-    with_draw(at, DrawLookup::Begin { worker }, |_, _, member, _, _| member.consumed.load(Acquire) == 0).filter(|&fresh| fresh)?;
-    let current = Lower { at, compared: false, operands: None, initiator: None, decoded: None, bind: [Bind::Absent; 2] };
+    let draw_hint = with_draw(at, DrawLookup::Begin { worker }, None,
+        |hit| (hit.member.consumed.load(Acquire) == 0).then_some(hit.hint)).flatten()?;
+    let current = Lower { at, draw_hint: Some(draw_hint), compared: false, operands: None, initiator: None, decoded: None, bind: [Bind::Absent; 2] };
     Some(DrawScope(LOWER.with(|lower| lower.replace(Some(current)))))
 }
 
@@ -2531,8 +2596,8 @@ fn fields(pool: &Pool, walk: &Walk, member: &Member, run: &Run, lower: Lower, dr
 pub(in crate::gpu) fn compare_draw(draw: DrawEvidence) {
     let Some(lower) = LOWER.with(|lower| lower.get()) else { return; };
     let _cost = PacketTimer::start(Phase::PacketHandover, epoch());
-    with_draw(lower.at, DrawLookup::Claim, |pool, walk, member, run, pages| {
-        if compare_member(pool, walk, member, run, lower, draw, pages) {
+    with_draw(lower.at, DrawLookup::Claim, lower.draw_hint, |hit| {
+        if compare_member(hit.pool, hit.walk, hit.member, hit.run, lower, draw, hit.pages) {
             LOWER.with(|local| local.set(Some(Lower { compared: true, ..lower })));
         }
     });
@@ -2906,7 +2971,8 @@ pub(in crate::gpu) fn consume_bindings(
     if !lower_active() { return; }
     let Some(mut lower) = LOWER.with(|value| value.get()) else { return; };
     let _cost = PacketTimer::start(Phase::PacketHandover, epoch());
-    with_draw(lower.at, DrawLookup::Bindings, |pool, walk, _, run, pages| {
+    with_draw(lower.at, DrawLookup::Bindings, lower.draw_hint, |hit| {
+        let DrawHit { pool, walk, run, pages, .. } = hit;
         let Ok(root) = run.root else { return; };
         if root.guards.contains(&Guard::Stale) || !root.guards.contains(&Guard::Consumed) { return; }
         let same_generation = forward_at_wait == crate::gpu::forward::generation();
@@ -3041,14 +3107,12 @@ mod tests {
         let hash_span = |_: &Pool, walk: &Walk, _: Option<&FaultedPages>| {
             Ok(if fail_hash == Some(walk.hash) { walk.hash ^ 1 } else { walk.hash })
         };
-        if with_current_draw(at, FIXTURE_EPOCH, DrawLookup::Begin { worker }, hash_span,
-            |_, _, member, _, _| member.consumed.load(Acquire) == 0) != Some(true)
-        {
-            return false;
-        }
-        with_current_draw(at, FIXTURE_EPOCH, DrawLookup::Claim, hash_span, |pool, walk, member, run, _| {
-            let lower = Lower { at, compared: false, operands: None, initiator: None, decoded: None, bind: [Bind::Absent; 2] };
-            compare_member(pool, walk, member, run, lower, DrawEvidence::cached(None), None)
+        let Some(hint) = with_current_draw(at, FIXTURE_EPOCH, DrawLookup::Begin { worker }, None, hash_span,
+            |hit| (hit.member.consumed.load(Acquire) == 0).then_some(hit.hint)).flatten()
+        else { return false; };
+        with_current_draw(at, FIXTURE_EPOCH, DrawLookup::Claim, Some(hint), hash_span, |hit| {
+            let lower = Lower { at, draw_hint: Some(hint), compared: false, operands: None, initiator: None, decoded: None, bind: [Bind::Absent; 2] };
+            compare_member(hit.pool, hit.walk, hit.member, hit.run, lower, DrawEvidence::cached(None), hit.pages)
         }).unwrap_or(false)
     }
 
@@ -3218,6 +3282,22 @@ mod tests {
             barrier.wait();
         });
         assert_eq!(pool.slots[id].state.load(Acquire), FREE);
+    }
+
+    #[test]
+    fn packet_draw_hint_rejects_reused_identity_and_falls_back() {
+        let pool = Arc::new(Pool::new());
+        let mut pending = PendingBatch::default();
+        let at = 0x1000;
+        add_worker_walk(&pool, &mut pending, 401, at, 1);
+        let batch = pending.publish(&pool);
+        let origin = fixture_origin(&batch);
+        let hash = |_: &Pool, walk: &Walk, _: Option<&FaultedPages>| Ok(walk.hash);
+        let hint = find_draw(&origin, at, FIXTURE_EPOCH, DrawLookup::Begin { worker: false }, None, hash).unwrap().hint;
+        assert!(hinted_draw(&origin, at, FIXTURE_EPOCH, hint).is_some());
+        let stale = DrawHint { serial: hint.serial.wrapping_add(1), ..hint };
+        assert!(hinted_draw(&origin, at, FIXTURE_EPOCH, stale).is_none());
+        assert_eq!(find_draw(&origin, at, FIXTURE_EPOCH, DrawLookup::Bindings, Some(stale), hash).unwrap().hint.serial, hint.serial);
     }
 
     #[test]
@@ -3726,7 +3806,7 @@ mod tests {
             pixel_inputs: Some(0), pixel_exports: Some([0; 8]), pixel_early: Some(false),
             root: [None; 2], viewport: [0; 2], scissor: None,
         };
-        let lower = Lower { at: 1, compared: false, operands: None, initiator: None, decoded: Some(decoded), bind: [Bind::Absent; 2] };
+        let lower = Lower { at: 1, draw_hint: None, compared: false, operands: None, initiator: None, decoded: Some(decoded), bind: [Bind::Absent; 2] };
         let draw = DrawEvidence::cached(None);
         let readable = fields(&pool, &walk, &member, &run, lower, draw, None).readable;
         assert_eq!(readable, Err(Gap::Header));

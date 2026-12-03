@@ -130,6 +130,7 @@ struct Window {
     rcs: u64,
     sample: u64,
     reader_capture: bool,
+    reader_proof: bool,
     reader_disables: &'static [u64],
     tsc_pair_ticks: f64,
     intervals: usize,
@@ -194,9 +195,16 @@ fn arm_intervals(intervals: &str) -> Result<usize, &'static str> {
 }
 
 pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
+    arm_with_reader_proof(label, intervals, false)
+}
+
+pub(crate) fn arm_with_reader_proof(label: &str, intervals: &str, reader_proof: bool) -> Result<(), &'static str> {
     let intervals = arm_intervals(intervals)?;
     require_measurement()?;
     let (label, level, rcs, sample, reader_capture, reader_disables) = arm_settings(label).ok_or(USAGE)?;
+    if reader_proof && (level != 1 || reader_capture) {
+        return Err("reader_proof requires a level-1 diagnostic arm with regular reader capture off");
+    }
     if level == 3 && intervals != SHORT_INTERVALS {
         return Err(USAGE);
     }
@@ -243,6 +251,7 @@ pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
         rcs,
         sample,
         reader_capture,
+        reader_proof,
         reader_disables,
         tsc_pair_ticks,
         intervals,
@@ -256,6 +265,7 @@ pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
     let mode = if level == 3 { HANDOVER_WINDOW | NO_LEGACY_TIMING } else { 0 };
     EPOCH.store(epoch | mode, Ordering::Release);
     super::statefn::arm(epoch, level);
+    if reader_proof { readers::proof::arm(epoch); }
     readers::arm(epoch, reader_capture && level == 1, level == 1, reader_disables);
     Ok(())
 }
@@ -382,6 +392,9 @@ pub(in crate::gpu) fn capture_cut(sequence: u64) {
         return;
     }
     let _cost = TickPair::start(Group::FlipCut);
+    if readers::proof::active() == epoch & EPOCH_NUMBER {
+        readers::proof::cut(epoch & EPOCH_NUMBER, sequence);
+    }
     if sequence == last {
         super::statefn::end(epoch & EPOCH_NUMBER);
         readers::end(epoch & EPOCH_NUMBER);
@@ -589,6 +602,11 @@ impl Window {
         if let Some(handover) = &self.handover {
             handover.render(&mut out, intervals, flightrec::frequency_hz());
             return out;
+        }
+        if self.reader_proof {
+            let edges = accepted[1].zip(accepted[self.intervals + 1]).filter(|_| complete)
+                .map(|(a, b)| (a.sequence, b.sequence, a.tick, b.tick));
+            readers::proof::render(&mut out, self.label, self.epoch, self.intervals, edges);
         }
         self.render_upper(first, last, entered, closed, &mut out);
         render_late(&mut out, self.label, self.epoch);

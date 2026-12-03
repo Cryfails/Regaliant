@@ -13,8 +13,9 @@ pub(super) fn optional(rva: u64) -> bool {
     DEFAULT_OFF.contains(&rva)
 }
 const COUNTER: u32 = 2;
-const ENABLES: u32 = CAPTURE | COUNTER;
-const FLAGS: u32 = 2;
+const PROOF: u32 = 4;
+const ENABLES: u32 = CAPTURE | COUNTER | PROOF;
+const FLAGS: u32 = 3;
 pub(in crate::gpu::native_pass) const MAX_EPOCH: u64 = (u32::MAX >> FLAGS) as u64;
 pub(in crate::gpu::native_pass) const MAX_SITES: usize = 64;
 
@@ -54,6 +55,7 @@ impl HookArgs<'_> {
 
 #[derive(Clone, Copy)]
 pub(super) enum Handler {
+    Proof(usize),
     Lifetime(fn(&HookArgs<'_>) -> Result<(), super::state::Loss>),
     Group { index: usize, call: fn(usize, &HookArgs<'_>) -> Result<(), super::types::CaptureFailure> },
 }
@@ -72,6 +74,10 @@ pub(super) struct Site {
     pub(super) abi: Abi,
     pub(super) handler: Handler,
     pub(super) optional: bool,
+}
+
+impl Handler {
+    fn regular(self) -> bool { !matches!(self, Self::Proof(_)) }
 }
 
 pub(super) struct Sites {
@@ -97,6 +103,10 @@ struct Physical {
     subscribers: Vec<(&'static str, Handler)>,
 }
 
+impl Physical {
+    fn regular(&self) -> bool { self.subscribers.iter().any(|(_, handler)| handler.regular()) }
+}
+
 pub(in crate::gpu::native_pass) struct Registry {
     physical: Vec<Box<Physical>>,
     pub(in crate::gpu::native_pass) refused: Vec<Refusal>,
@@ -113,7 +123,8 @@ pub(in crate::gpu::native_pass) fn registry() -> Option<&'static Registry> {
 
 impl Registry {
     pub(in crate::gpu::native_pass) fn sites(&self) -> impl Iterator<Item = (usize, u64, bool, bool)> + '_ {
-        self.physical.iter().enumerate().map(|(i, site)| (i, site.code.rva, !site.subscribers.is_empty(), site.optional))
+        self.physical.iter().enumerate().filter(|(_, site)| site.regular() || site.counter.is_some())
+            .map(|(i, site)| (i, site.code.rva, site.regular(), site.optional))
     }
 
     pub(super) fn group_installed(&self, group: &str) -> bool {
@@ -121,18 +132,18 @@ impl Registry {
     }
 
     pub(in crate::gpu::native_pass) fn subscribers(&self, index: usize) -> impl Iterator<Item = &'static str> + '_ {
-        self.physical[index].subscribers.iter().map(|(group, _)| *group)
+        self.physical[index].subscribers.iter().filter(|(_, handler)| handler.regular()).map(|(group, _)| *group)
     }
 
     pub(in crate::gpu::native_pass) fn optional_owner(&self, rva: u64) -> Option<&'static str> {
         self.physical.iter().find(|site| site.optional && site.code.rva == rva)?
-            .subscribers.first().map(|(group, _)| *group)
+            .subscribers.iter().find(|(_, handler)| handler.regular()).map(|(group, _)| *group)
     }
 
     pub(super) fn optional_enabled(&self, rva: u64) -> bool {
         let disabled = DISABLED.load(Ordering::Relaxed);
         self.physical.iter().enumerate().any(|(index, site)| {
-            site.optional && site.code.rva == rva && disabled & (1 << index) == 0
+            site.optional && site.regular() && site.code.rva == rva && disabled & (1 << index) == 0
         })
     }
 
@@ -210,6 +221,10 @@ pub(crate) fn plan_sites(image: &[u8], reserved: &[(u64, usize)]) -> Plan {
     let mut optional = Vec::new();
     for mut group in super::site_groups() {
         let name = group.name;
+        if name == super::proof::GROUP {
+            optional.push(group);
+            continue;
+        }
         let (optionals, required): (Vec<_>, Vec<_>) = group.hooks.into_iter().partition(|site| site.optional);
         group.hooks = required;
         optional.extend(optionals.into_iter().map(|site| Sites {
@@ -263,7 +278,7 @@ fn add_group(
             overlaps(code, (prior.code.rva, prior.code.len)));
         let index = if let Some(index) = existing {
             let prior = &registry.physical[index];
-            if prior.optional != site.optional {
+            if site.handler.regular() && prior.optional != site.optional {
                 return Err(fail(code.rva, "incompatible shared hook enable".into()));
             }
             if let Some(reason) = conflict(site, prior.code, prior.abi) {
@@ -272,7 +287,7 @@ fn add_group(
             index
         } else {
             let index = start + additions.len();
-            if index >= MAX_SITES {
+            if site.handler.regular() && index >= MAX_SITES {
                 return Err(fail(code.rva, "physical site capacity exhausted".into()));
             }
             additions.push(Box::new(Physical {
@@ -282,7 +297,7 @@ fn add_group(
         };
         subscriptions.push((index, site.handler));
     }
-    let hooks: Vec<_> = additions.iter().enumerate().map(|(i, site)| hook(site, start + i, true)).collect();
+    let hooks: Vec<_> = additions.iter().enumerate().map(|(i, site)| hook(site, start + i, group.name != super::proof::GROUP)).collect();
     p.hook_group(ranges, &hooks).map_err(|(rva, reason)| fail(rva, reason))?;
     registry.physical.extend(additions);
     for (index, handler) in subscriptions {
@@ -331,14 +346,16 @@ pub(super) fn epoch() -> u64 {
 
 pub(in crate::gpu::native_pass) fn arm(epoch: u64, capture: bool, counters: bool, disabled: &[u64]) {
     let Some(registry) = registry() else { return };
+    let proof = super::proof::active() == epoch;
     if capture { super::indirect::arm_counts(epoch); }
     EPOCH.store(if capture { epoch } else { 0 }, Ordering::Release);
     let mut disabled_mask = 0;
     for (index, site) in registry.physical.iter().enumerate() {
-        let read = capture && !site.subscribers.is_empty() && !disabled.contains(&site.code.rva);
+        let read = capture && site.regular() && !disabled.contains(&site.code.rva);
+        let prove = proof && site.subscribers.iter().any(|(_, handler)| !handler.regular());
         let count = counters && site.counter.is_some();
-        let flags = u32::from(read) * CAPTURE | u32::from(count) * COUNTER;
-        if !read && capture && !site.subscribers.is_empty() {
+        let flags = u32::from(read) * CAPTURE | u32::from(count) * COUNTER | u32::from(prove) * PROOF;
+        if !read && capture && site.regular() {
             disabled_mask |= 1u64 << index;
         }
         site.gate.store(if flags != 0 { (epoch as u32) << FLAGS | flags } else { 0 }, Ordering::Release);
@@ -347,6 +364,7 @@ pub(in crate::gpu::native_pass) fn arm(epoch: u64, capture: bool, counters: bool
 }
 
 pub(in crate::gpu::native_pass) fn end(epoch: u64) {
+    super::proof::end(epoch);
     let _ = EPOCH.compare_exchange(epoch, 0, Ordering::AcqRel, Ordering::Relaxed);
     if let Some(registry) = registry() {
         let tag = (epoch as u32) << FLAGS;
@@ -358,6 +376,7 @@ pub(in crate::gpu::native_pass) fn end(epoch: u64) {
 }
 
 pub(in crate::gpu::native_pass) fn stop() {
+    super::proof::stop();
     EPOCH.store(0, Ordering::Release);
     if let Some(registry) = registry() {
         for site in &registry.physical {
@@ -369,6 +388,14 @@ pub(in crate::gpu::native_pass) fn stop() {
 extern "sysv64" fn dispatch(regs: *const u64, index: u32, gate: u32, vectors: *const [u8; 16]) -> *const u64 {
     let Some(site) = registry().and_then(|r| r.physical.get(index as usize)) else { return std::ptr::null() };
     let tag = u64::from(gate >> FLAGS);
+    if gate & PROOF != 0 && super::proof::active() == tag {
+        // The proof subscriber may run with all regular readers disabled.
+        let regs = unsafe { &*regs.cast::<[u64; 16]>() };
+        let args = HookArgs { regs, vectors, abi: site.abi, epoch: tag, site: site.code.rva };
+        for (_, handler) in &site.subscribers {
+            if let Handler::Proof(index) = *handler { super::proof::capture(index, &args); }
+        }
+    }
     let timed = gate & CAPTURE != 0 && reader::timed_site(tag);
     let counter_ticks = std::cell::Cell::new(0);
     let mut totals = std::ptr::null();
@@ -391,6 +418,7 @@ extern "sysv64" fn dispatch(regs: *const u64, index: u32, gate: u32, vectors: *c
         let args = HookArgs { regs, vectors, abi: site.abi, epoch: tag, site: site.code.rva };
         for (_, handler) in &site.subscribers {
             let result = match *handler {
+                Handler::Proof(_) => continue,
                 Handler::Lifetime(call) => call(&args),
                 Handler::Group { index, call } => call(index, &args).map_err(|failure| {
                     if !failure.state_invalidated {

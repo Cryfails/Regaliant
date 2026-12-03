@@ -2666,7 +2666,7 @@ impl Exec {
     /// The last checkpoints the queue's work passed, by stage: the dispatch
     /// or draw it had reached.
     pub fn checkpoint_report(&self) -> String {
-        let Some(c) = &self.gpu.ckpt else { return "no checkpoints (the extension absent, or DS_NATIVE_EXEC_CHECKPOINTS=0)".into() };
+        let Some(c) = &self.gpu.ckpt else { return "no checkpoints (DS_NATIVE_EXEC_CHECKPOINTS=1 turns them on, where the driver has them)".into() };
         let n = unsafe { c.get_queue_checkpoint_data_len(self.gpu.queue) };
         let mut out = vec![vk::CheckpointDataNV::default(); n];
         unsafe { c.get_queue_checkpoint_data(self.gpu.queue, &mut out) };

@@ -2468,9 +2468,12 @@ thread_local! {
     static CURRENT: std::cell::RefCell<Current> = const { std::cell::RefCell::new(Current::empty()) };
 }
 
-pub(in crate::gpu) fn current_origin() -> Option<Origin> {
+// Active runs without a batch still need a scope for their reach counters.
+pub(in crate::gpu) struct WorkerCapture(Option<Origin>);
+
+pub(in crate::gpu) fn current_origin() -> Option<WorkerCapture> {
     if epoch() == 0 { return None; }
-    CURRENT.with_borrow(|current| current.origin.clone())
+    Some(WorkerCapture(CURRENT.with_borrow(|current| current.origin.clone())))
 }
 
 pub(in crate::gpu) fn mark_replay() {
@@ -2489,9 +2492,10 @@ impl Origin {
     fn worker(&self) -> BufferGuard { enter_origin(Some(self.clone())) }
 }
 
-pub(in crate::gpu) fn enter_worker_chunk(origin: Option<&Origin>, from: u64, to: u64) -> Option<BufferGuard> {
+pub(in crate::gpu) fn enter_worker_chunk(capture: Option<&WorkerCapture>, from: u64, to: u64) -> Option<BufferGuard> {
+    let capture = capture?;
     if !active() { return None; }
-    let origin = origin.cloned().map(|mut origin| {
+    let origin = capture.0.clone().map(|mut origin| {
         origin.chunk = Some((from, to));
         origin
     });

@@ -363,6 +363,10 @@ pub(in crate::gpu::native_pass) fn arm(epoch: u64, enabled: bool) {
     EPOCH.store(if enabled { epoch } else { 0 }, Relaxed);
 }
 
+pub(in crate::gpu::native_pass) fn stop() {
+    EPOCH.store(0, Relaxed);
+}
+
 pub(in crate::gpu::native_pass) fn armed(epoch: u64) -> bool {
     epoch != 0 && EPOCH.load(Relaxed) == epoch
 }
@@ -584,7 +588,6 @@ impl Writers {
 }
 
 pub(in crate::gpu::native_pass) fn render(out: &mut String, label: &str, epoch: u64) {
-    if !armed(epoch) { return; }
     let [physical_destinations, clears_matched, dispatches_matched, sections_compared, intersections, draws_matched, words_equal, words_mismatch] =
         TOTALS.each_ref().map(|counter| count(counter, epoch));
     let retired_before_draw = count(&REASONS[Gap::Retired as usize], epoch);

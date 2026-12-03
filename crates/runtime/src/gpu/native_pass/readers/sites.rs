@@ -562,6 +562,7 @@ pub(in crate::gpu::native_pass) fn end(epoch: u64) {
 }
 
 pub(in crate::gpu::native_pass) fn stop() {
+    super::cull::stop();
     super::proof::stop();
     EPOCH.store(0, Ordering::Release);
     if let Some(registry) = registry() {

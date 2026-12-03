@@ -220,6 +220,10 @@ struct ArmOptions {
 }
 
 impl ArmOptions {
+    fn cull_enabled(self) -> bool {
+        self.cull_join.unwrap_or(self.seal_order)
+    }
+
     fn parse<'a>(words: impl IntoIterator<Item = &'a str>) -> Result<Self, &'static str> {
         let mut options = Self::default();
         for word in words {
@@ -288,7 +292,7 @@ fn arm_window<'a>(
     require_measurement()?;
     let ArmOptions { lower_draw, fam2_rows, draw_sites, reader_proof, .. } = options;
     let seal_order = options.seal_order || options.cull_join == Some(true);
-    let cull_join = options.cull_join.unwrap_or(seal_order);
+    let cull_join = options.cull_enabled();
     let reader_disables = match (seal_order, cull_join) {
         (true, true) => readers::ORDER_ON_DISABLES,
         (true, false) => readers::ORDER_ON_CULL_OFF,
@@ -839,7 +843,8 @@ impl Window {
         super::statefn::render(self.label, self.epoch, self.intervals, self.level, &mut out);
         let setter_census = super::setters::summary(self.options.setters, self.epoch, complete);
         setter_census.render(&mut out, self.label);
-        readers::cull::render(&mut out, self.label, self.epoch);
+        let cull_join = self.options.cull_enabled();
+        if cull_join { readers::cull::render(&mut out, self.label, self.epoch); }
         let sampled = sampled_count(eligible, self.sample);
         let mut comparison = String::new();
         let comparison_cost = super::compare::render(
@@ -857,7 +862,7 @@ impl Window {
             reader: self.reader_capture.then_some(reader_cost::Window {
                 seal_order: self.seal_order,
                 epoch: self.epoch,
-                cull_join: readers::cull::armed(self.epoch),
+                cull_join,
                 edges: cuts.as_ref().map(|_| (first, last)),
                 complete: complete && walk_complete,
                 eligible: walk_edges.as_ref().map_or(0, |edge| edge.eligible),

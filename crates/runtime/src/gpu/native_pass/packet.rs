@@ -197,6 +197,14 @@ struct Member {
     run: usize,
     settled: Read<()>,
     consumed: AtomicU8,
+    handover: UnsafeCell<Option<HandoverOutcome>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct HandoverOutcome {
+    bindings: [Bind; 2],
+    cull_loss: bool,
+    readable: Read<()>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -996,6 +1004,7 @@ struct Pool {
     live_producers: AtomicUsize,
     batches_live: AtomicUsize,
     batches_live_high: AtomicUsize,
+    untallied_walks: AtomicUsize,
 }
 
 impl Pool {
@@ -1022,6 +1031,7 @@ impl Pool {
             root_address: AtomicU64::new(0), root_words: AtomicU64::new(0),
             live_producers: AtomicUsize::new(0),
             batches_live: AtomicUsize::new(0), batches_live_high: AtomicUsize::new(0),
+            untallied_walks: AtomicUsize::new(0),
         }
     }
 
@@ -1633,7 +1643,7 @@ pub(super) fn member(cb: u64, draw: u64, bit: u64, frame: u64, offset: u32, modi
         })();
         let record = argument_words(&memory.for_site(pool, ReadSite::Record), base, offset);
         let draw = Member { draw, offset, modifier, base, record, run: walk.run_count - 1,
-            settled: Err(Gap::Unmatched), consumed: AtomicU8::new(0) };
+            settled: Err(Gap::Unmatched), consumed: AtomicU8::new(0), handover: UnsafeCell::new(None) };
         pool.append(id, draw);
     });
 }
@@ -1862,12 +1872,15 @@ impl PendingBatch {
         let owner = Arc::new(BatchOwner { first, pool: Arc::clone(pool) });
         let identity = Arc::as_ptr(&owner) as usize;
         let mut next = Some(first);
+        let mut untallied = 0;
         while let Some(reference) = next {
             let slot = &pool.slots[reference.get() - 1];
             let sealed = unsafe { (*slot.sealed.get()).assume_init_ref() };
             slot.batch_owner.store(identity, Release);
+            untallied += 1;
             next = sealed.next;
         }
+        pool.untallied_walks.fetch_add(untallied, Relaxed);
         let live = pool.batches_live.fetch_add(1, AcqRel) + 1;
         pool.batches_live_high.fetch_max(live, Relaxed);
         Batch(Some(owner))
@@ -1889,24 +1902,33 @@ impl Drop for BatchOwner {
     fn drop(&mut self) {
         let pool = &self.pool;
         let mut next = Some(self.first);
+        let mut tallied = 0;
         while let Some(reference) = next {
             let id = reference.get() - 1;
             let slot = &pool.slots[id];
             let walk = unsafe { (*slot.walk.get()).assume_init_ref() };
             if epoch() == walk.epoch {
                 let members = unsafe { &(&*slot.members.get())[..walk.count] };
-                note_completed_walk(&pool.totals, members);
+                let runs = unsafe { &(&*slot.runs.get())[..] };
+                tally_completed_walk(pool, walk.caller_rva, members, runs);
             }
             let sealed = unsafe { (*slot.sealed.get()).assume_init_read() };
             next = sealed.next;
             drop(sealed);
             pool.release(id);
+            tallied += 1;
         }
+        pool.untallied_walks.fetch_sub(tallied, Relaxed);
         pool.batches_live.fetch_sub(1, AcqRel);
     }
 }
 
+#[cfg(test)]
 fn note_completed_walk(totals: &Totals, members: &[MaybeUninit<Member>]) {
+    fold_completed_walk(totals, members, |_| {});
+}
+
+fn fold_completed_walk(totals: &Totals, members: &[MaybeUninit<Member>], mut note: impl FnMut(&Member)) {
     let mut remaining = 0;
     let mut readable = true;
     let mut verified = true;
@@ -1916,6 +1938,7 @@ fn note_completed_walk(totals: &Totals, members: &[MaybeUninit<Member>]) {
         remaining += u64::from(flags & MEMBER_CLAIMED == 0);
         readable &= flags & MEMBER_READABLE != 0;
         verified &= flags & MEMBER_VERIFIED != 0;
+        if flags & MEMBER_CLAIMED != 0 { note(member); }
     }
     totals.freed.fetch_add(remaining, Relaxed);
     if readable { totals.fully_readable.fetch_add(1, Relaxed); }
@@ -2614,14 +2637,15 @@ fn compare_member(pool: &Pool, walk: &Walk, member: &Member, run: &Run, lower: L
     }
     let words = lower.operands.and_then(|operands| operands.words);
     let cull_loss = uses_compacted_indices(walk.values.compacted_indices, draw.index, words);
-    note_bindings(pool, lower.bind, run, cull_loss);
-    pool.totals.handed_over.fetch_add(1, Relaxed);
     let verdict = {
         let _cost = PacketTimer::start(Phase::PacketCompare, walk.epoch);
         fields(pool, walk, member, run, lower, draw, pages)
     };
+    // The successful claimant has exclusive write access until publication.
+    unsafe {
+        *member.handover.get() = Some(HandoverOutcome { bindings: lower.bind, cull_loss, readable: verdict.readable });
+    }
     member.consumed.store(verdict.member_flags(), Release);
-    note_member_readability(pool, walk.caller_rva, verdict.readable);
     true
 }
 
@@ -2831,7 +2855,8 @@ pub(super) fn render_memory(out: &mut String, label: &str) {
     let Some(pool) = POOL.get() else { return; };
     let batches_live = pool.batches_live.load(Acquire);
     let batches_live_high = pool.batches_live_high.load(Relaxed);
-    let _ = writeln!(out, "NPASS PACKET_MEM label={label} batches_live={batches_live} batches_live_high={batches_live_high}");
+    let untallied_walks = pool.untallied_walks.load(Relaxed);
+    let _ = writeln!(out, "NPASS PACKET_MEM label={label} batches_live={batches_live} batches_live_high={batches_live_high} untallied_walks={untallied_walks}");
 }
 
 pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, comparison: &str, clean: bool) {
@@ -2999,46 +3024,105 @@ fn uses_compacted_indices(compacted: Option<u64>, index: Option<(u64, u32)>, wor
     instances != 0 && start.checked_add(bytes).is_some() && super::readers::in_compacted(start, bytes, compacted)
 }
 
-fn note_bindings(pool: &Pool, bindings: [Bind; 2], run: &Run, cull_loss: bool) {
-    let root = run.root.and_then(|root| {
-        if root.guards.contains(&Guard::Stale) { return Err(Gap::RootStale); }
-        root.guards.contains(&Guard::Consumed).then_some(root).ok_or(Gap::Read)
-    });
-    if let Ok(root) = root {
-        pool.bind_counts[0].0.fetch_add(1, Relaxed);
-        if pool.root_address.compare_exchange(0, root.address, Relaxed, Relaxed).is_ok() {
+#[derive(Default)]
+struct WalkTallies {
+    bind_counts: [(u64, u64); 7],
+    bind_methods: [u64; 2],
+    root: Option<Root>,
+    handed_over: u64,
+    readable: u64,
+    losses: [(u64, u64); Gap::ALL.len()],
+}
+
+impl WalkTallies {
+    fn bindings(&mut self, bindings: [Bind; 2], run: &Run, cull_loss: bool) {
+        let root = run.root.and_then(|root| {
+            if root.guards.contains(&Guard::Stale) { return Err(Gap::RootStale); }
+            root.guards.contains(&Guard::Consumed).then_some(root).ok_or(Gap::Read)
+        });
+        if let Ok(root) = root {
+            self.bind_counts[0].0 += 1;
+            if self.root.is_none() { self.root = Some(root); }
+            for (i, (bit, value)) in [1, 8].into_iter().zip(bindings).enumerate() {
+                if root.selection.is_ok_and(|selection| selection & (1 << bit) == 0) { continue; }
+                let row = match value {
+                    Bind::Guest => {
+                        self.bind_methods[0] += 1;
+                        1
+                    }
+                    Bind::Overlay => {
+                        self.bind_methods[1] += 1;
+                        1
+                    }
+                    Bind::NeedsWait | Bind::Absent if root.selection.is_ok() => 2,
+                    Bind::NeedsWait | Bind::Absent => 3,
+                    Bind::Unreadable => 3,
+                    Bind::Different => 4,
+                };
+                self.bind_counts[row].0 += 1;
+                self.bind_counts[row].1 += u64::from(root.destinations[i].is_some() || row != 2);
+            }
+        } else {
+            self.bind_counts[6].0 += 1;
+        }
+        if cull_loss {
+            self.bind_counts[5].0 += 1;
+            self.bind_counts[5].1 += 1;
+        }
+    }
+
+    fn flush_bindings(&self, pool: &Pool) {
+        for ((members, destinations), (m, d)) in pool.bind_counts.iter().zip(self.bind_counts) {
+            if m != 0 { members.fetch_add(m, Relaxed); }
+            if d != 0 { destinations.fetch_add(d, Relaxed); }
+        }
+        for (counter, count) in pool.bind_methods.iter().zip(self.bind_methods) {
+            if count != 0 { counter.fetch_add(count, Relaxed); }
+        }
+        if let Some(root) = self.root
+            && pool.root_address.compare_exchange(0, root.address, Relaxed, Relaxed).is_ok()
+        {
             pool.root_words.store(u64::from(root.words[0]) | (u64::from(root.words[1]) << 32), Relaxed);
         }
-        for (i, (bit, value)) in [1, 8].into_iter().zip(bindings).enumerate() {
-            if root.selection.is_ok_and(|selection| selection & (1 << bit) == 0) { continue; }
-            let row = match value {
-                Bind::Guest => {
-                    pool.bind_methods[0].fetch_add(1, Relaxed);
-                    1
-                }
-                Bind::Overlay => {
-                    pool.bind_methods[1].fetch_add(1, Relaxed);
-                    1
-                }
-                Bind::NeedsWait | Bind::Absent if root.selection.is_ok() => 2,
-                Bind::NeedsWait | Bind::Absent => 3,
-                Bind::Unreadable => 3,
-                Bind::Different => 4,
-            };
-            let (members, destinations) = &pool.bind_counts[row];
-            members.fetch_add(1, Relaxed);
-            destinations.fetch_add(1, Relaxed);
-            if root.destinations[i].is_none() && row == 2 {
-                destinations.fetch_sub(1, Relaxed);
+    }
+}
+
+fn note_bindings(pool: &Pool, bindings: [Bind; 2], run: &Run, cull_loss: bool) {
+    let mut tally = WalkTallies::default();
+    tally.bindings(bindings, run, cull_loss);
+    tally.flush_bindings(pool);
+}
+
+fn tally_completed_walk(pool: &Pool, rva: u32, members: &[MaybeUninit<Member>], runs: &[MaybeUninit<Run>]) {
+    let mut tally = WalkTallies::default();
+    fold_completed_walk(&pool.totals, members, |member| {
+        // The final batch owner runs this when no worker can access the slot.
+        let Some(effect) = (unsafe { *member.handover.get() }) else { return; };
+        tally.bindings(effect.bindings, unsafe { runs[member.run].assume_init_ref() }, effect.cull_loss);
+        tally.handed_over += 1;
+        match effect.readable {
+            Ok(()) => tally.readable += 1,
+            Err(gap) => {
+                let (count, address) = &mut tally.losses[gap.index()];
+                *count += 1;
+                if *address == 0 { *address = gap.address; }
             }
         }
-    } else {
-        pool.bind_counts[6].0.fetch_add(1, Relaxed);
+    });
+    if tally.handed_over == 0 { return; }
+    tally.flush_bindings(pool);
+    pool.totals.handed_over.fetch_add(tally.handed_over, Relaxed);
+    let caller = pool.caller(rva);
+    if tally.readable != 0 {
+        pool.totals.readable.fetch_add(tally.readable, Relaxed);
+        if let Some(caller) = caller { caller.readable.fetch_add(tally.readable, Relaxed); }
     }
-    if cull_loss {
-        let (members, destinations) = &pool.bind_counts[5];
-        members.fetch_add(1, Relaxed);
-        destinations.fetch_add(1, Relaxed);
+    for (i, (count, address)) in tally.losses.into_iter().enumerate() {
+        if count == 0 { continue; }
+        if let Some(caller) = caller { caller.reasons[i].fetch_add(count, Relaxed); }
+        let (hits, first) = &pool.loss[i];
+        hits.fetch_add(count, Relaxed);
+        if address != 0 { let _ = first.compare_exchange(0, address, Relaxed, Relaxed); }
     }
 }
 
@@ -3075,7 +3159,7 @@ mod tests {
 
     fn fixture_member(draw: u64, flags: u8) -> Member {
         Member { draw, offset: 0, modifier: 0, base: Ok(0), record: Ok([0; 5]),
-            run: 0, settled: Ok(()), consumed: AtomicU8::new(flags) }
+            run: 0, settled: Ok(()), consumed: AtomicU8::new(flags), handover: UnsafeCell::new(None) }
     }
 
     // Epoch used only by the fixture lookup. The real arm gate stays off.
@@ -3440,6 +3524,38 @@ mod tests {
     }
 
     #[test]
+    fn packet_walk_handover_fold_matches_mixed_individual_tallies() {
+        let pool = Pool::new();
+        let individual = Pool::new();
+        let root = Root { address: 0x4200, words: [0x4200, 0], guards: [Guard::Consumed, Guard::NotConsumed],
+            selection: Ok((1 << 1) | (1 << 8)), destinations: [Some(1), Some(2)] };
+        let run = Run { root: Ok(root), ..Default::default() };
+        let outcomes = [
+            HandoverOutcome { bindings: [Bind::Guest, Bind::Overlay], cull_loss: false, readable: Ok(()) },
+            HandoverOutcome { bindings: [Bind::NeedsWait, Bind::Different], cull_loss: true, readable: Err(Gap::Read.at(0x1234)) },
+        ];
+        let members = outcomes.map(|effect| {
+            note_bindings(&individual, effect.bindings, &run, effect.cull_loss);
+            note_member_readability(&individual, SPOT, effect.readable);
+            individual.totals.handed_over.fetch_add(1, Relaxed);
+            let flags = MEMBER_CLAIMED | if effect.readable.is_ok() { MEMBER_READABLE } else { 0 };
+            let member = fixture_member(1, flags);
+            unsafe { *member.handover.get() = Some(effect); }
+            MaybeUninit::new(member)
+        });
+        tally_completed_walk(&pool, SPOT, &members, &[MaybeUninit::new(run)]);
+        let report = |pool: &Pool| {
+            let mut text = String::new();
+            render_bindings(pool, "K", &mut text);
+            render_loss(pool, "K", &mut text);
+            text
+        };
+        assert_eq!(report(&pool), report(&individual));
+        assert_eq!(pool.totals.handed_over.load(Relaxed), 2);
+        assert_eq!(pool.totals.readable.load(Relaxed), 1);
+    }
+
+    #[test]
     fn walk_requires_every_member_to_be_readable_and_verified() {
         let totals = Totals::default();
         let member = |flags| MaybeUninit::new(fixture_member(1, flags));
@@ -3786,7 +3902,7 @@ mod tests {
             pass: Ok(pass), preset: Ok(()), stencil: Ok(None), polygon: Ok(0), ..Default::default()
         }, ..Default::default() };
         let member = Member { draw: 1, offset: 0, modifier: 0, base: Ok(1), record: Ok([0; 5]),
-            run: 0, settled: Ok(()), consumed: AtomicU8::new(0) };
+            run: 0, settled: Ok(()), consumed: AtomicU8::new(0), handover: UnsafeCell::new(None) };
         let vertex = PacketHeader {
             entry: 1, root_user: 0, pair_count: 0, pairs_matched: 0, hash: 1, complete: true, instance: Some(0), wave: Some(64),
             inputs: None, colors: None, early: None,
@@ -3847,7 +3963,7 @@ mod tests {
             selection: Ok(0), destinations: [None; 2] };
         let run = Run { root: Ok(root), ..Default::default() };
         let member = Member { draw: 1, offset: 0, modifier: 0, base: Ok(1), record: Ok([0; 5]),
-            run: 0, settled: Ok(()), consumed: AtomicU8::new(0) };
+            run: 0, settled: Ok(()), consumed: AtomicU8::new(0), handover: UnsafeCell::new(None) };
         let compacted = Some(0x1000);
         let words = Some([2, 1, 0, 0, 0]);
         note_bindings(&pool, [Bind::Absent; 2], &run, uses_compacted_indices(compacted, Some((0x800, 2)), words));
@@ -3932,7 +4048,7 @@ mod tests {
                         (argument_words(&memory, base, 0)? == words).then_some(()).ok_or(Gap::Settled)
                     });
                     assert!(pool.append(id, Member { draw: 0x1000, offset: 0, modifier: 0, base, record,
-                        run: 0, settled, consumed: AtomicU8::new(0) }));
+                        run: 0, settled, consumed: AtomicU8::new(0), handover: UnsafeCell::new(None) }));
                     state.open = None;
                     pool.release(id);
                     settled
@@ -3974,7 +4090,7 @@ mod tests {
                 let id = pool.reserve(i, producer, Walk { producer: who, bounds, span_end: start + 20,
                     hash: if bad_hash { hash ^ 1 } else { hash }, cb: 0x5000, ..Default::default() }).unwrap();
                 assert!(pool.append(id, Member { draw: start, offset: 0, modifier: 0, base: Ok(0x8000),
-                    record: Ok([0; 5]), run: 0, settled: Err(Gap::Unmatched), consumed: AtomicU8::new(0) }));
+                    record: Ok([0; 5]), run: 0, settled: Err(Gap::Unmatched), consumed: AtomicU8::new(0), handover: UnsafeCell::new(None) }));
                 producer.open = None;
                 pool.close(id);
                 let slot = &pool.slots[id];
@@ -4031,7 +4147,7 @@ mod tests {
             pool.producer(who, true, |index, producer| {
                 let id = pool.reserve(index, producer, Walk { producer: who, ..Default::default() }).unwrap();
                 assert!(pool.append(id, Member { draw: draw as u64, offset: 0, modifier: 0, base: Ok(1), record: Ok([0; 5]),
-                    run: 0, settled: Ok(()), consumed: AtomicU8::new(0) }));
+                    run: 0, settled: Ok(()), consumed: AtomicU8::new(0), handover: UnsafeCell::new(None) }));
                 producer.open = None;
                 pool.close(id);
             }).unwrap();

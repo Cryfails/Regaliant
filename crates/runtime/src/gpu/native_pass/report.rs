@@ -346,7 +346,7 @@ fn arm_window<'a>(
     WALK_BALANCE.store(epoch << 32, Ordering::Relaxed);
     let tsc_pair_ticks = if (reader_capture || reader_proof || packet) && level == 1 {
         let pair = reader_cost::tsc_pair_ticks();
-        reader_cost::prepare(epoch, CUT_SLOTS, reader_capture || reader_proof, packet.then_some(pair));
+        reader_cost::prepare(epoch, CUT_SLOTS, reader_capture || reader_proof, (packet && super::packet::available()).then_some(pair));
         pair
     } else {
         0.0

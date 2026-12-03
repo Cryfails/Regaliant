@@ -287,6 +287,7 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool) {
     for (hits, rva) in &pool.loss { hits.store(0, Relaxed); rva.store(0, Relaxed); }
     for check in &pool.checks { check.store(0, Relaxed); }
     for (members, destinations) in &pool.bind_counts { members.store(0, Relaxed); destinations.store(0, Relaxed); }
+    for count in &pool.bind_methods { count.store(0, Relaxed); }
     pool.root_address.store(0, Relaxed);
     pool.root_words.store(0, Relaxed);
     ACTIVE.store(epoch | if only { PACKET_ONLY } else { 0 } | if preset { PRESET_SWITCH } else { 0 }, Release);
@@ -510,6 +511,7 @@ struct Pool {
     loss: [(AtomicU64, AtomicU64); Gap::ALL.len()],
     checks: [AtomicU64; 9],
     bind_counts: [(AtomicU64, AtomicU64); 7],
+    bind_methods: [AtomicU64; 2],
     root_address: AtomicU64,
     root_words: AtomicU64,
     live_producers: AtomicUsize,
@@ -527,6 +529,7 @@ impl Pool {
             loss: [const { (AtomicU64::new(0), AtomicU64::new(0)) }; Gap::ALL.len()],
             checks: [const { AtomicU64::new(0) }; 9],
             bind_counts: [const { (AtomicU64::new(0), AtomicU64::new(0)) }; 7],
+            bind_methods: [const { AtomicU64::new(0) }; 2],
             root_address: AtomicU64::new(0), root_words: AtomicU64::new(0),
             live_producers: AtomicUsize::new(0),
         }
@@ -1689,7 +1692,8 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, compariso
 enum Bind {
     #[default]
     Absent,
-    Readable,
+    Guest,
+    Overlay,
     NeedsWait,
     Unreadable,
     Different,
@@ -1708,12 +1712,11 @@ pub(in crate::gpu) fn binding_read_set(stage: &crate::gpu::shaders::Prepared) ->
 
 fn word_matches(coverage: crate::gpu::forward::PacketWord, waited: bool, guest: u32, expected: u32) -> Bind {
     use crate::gpu::forward::PacketWord;
-    let now = match coverage {
-        PacketWord::Covered(word) => word,
-        PacketWord::Uncovered if waited => guest,
-        PacketWord::Uncovered | PacketWord::Unknown => return Bind::NeedsWait,
-    };
-    if now == expected { Bind::Readable } else { Bind::Different }
+    match coverage {
+        PacketWord::Covered(word) => if word == expected { Bind::Overlay } else { Bind::Different },
+        PacketWord::Uncovered if waited => if guest == expected { Bind::Guest } else { Bind::Different },
+        PacketWord::Uncovered | PacketWord::Unknown => Bind::NeedsWait,
+    }
 }
 
 fn bind_compare(
@@ -1742,8 +1745,12 @@ fn bind_compare(
                     let Some(word) = memory.read::<4>(at, 0).map(u32::from_le_bytes) else { return Bind::Unreadable; };
                     let Some(&want) = expected.get(((at - address) / 4) as usize) else { return Bind::Unreadable; };
                     let status = word_matches(crate::gpu::forward::packet_word(at, word), waited, word, want);
-                    if status != Bind::Readable { return status; }
-                    result = status;
+                    match status {
+                        Bind::Overlay => result = Bind::Overlay,
+                        Bind::Guest if result != Bind::Overlay => result = Bind::Guest,
+                        Bind::Guest => {}
+                        _ => return status,
+                    }
                 }
             }
         }
@@ -1787,7 +1794,14 @@ fn note_bindings(pool: &Pool, member: &Member, run: &Run) {
         for (i, (bit, value)) in [1, 8].into_iter().zip(member.bind).enumerate() {
             if root.selection.is_ok_and(|selection| selection & (1 << bit) == 0) { continue; }
             let row = match value {
-                Bind::Readable => 1,
+                Bind::Guest => {
+                    pool.bind_methods[0].fetch_add(1, Relaxed);
+                    1
+                }
+                Bind::Overlay => {
+                    pool.bind_methods[1].fetch_add(1, Relaxed);
+                    1
+                }
                 Bind::NeedsWait | Bind::Absent if root.selection.is_ok() => 2,
                 Bind::NeedsWait | Bind::Absent => 3,
                 Bind::Unreadable => 3,
@@ -1817,7 +1831,10 @@ fn render_bindings(pool: &Pool, label: &str, out: &mut String) {
         let readable = if i < 2 { members } else { 0 };
         let not_readable = members - readable;
         let destinations_failed = if i >= 2 { destinations } else { 0 };
-        let _ = write!(out, "NPASS PACKET_BIND label={label} members={members} readable={readable} not_readable={not_readable} reason={reason} destinations={destinations} destinations_failed={destinations_failed}");
+        let [read_guest_only, read_overlay] = if i == 1 { pool.bind_methods.each_ref().map(|count| count.load(Relaxed)) }
+            else { [0, 0] };
+        let label_note = if (1..=4).contains(&i) { "class2_via_old_core_copy" } else { "none" };
+        let _ = write!(out, "NPASS PACKET_BIND label={label} members={members} readable={readable} not_readable={not_readable} reason={reason} destinations={destinations} destinations_failed={destinations_failed} read_guest_only={read_guest_only} read_overlay={read_overlay} label_note={label_note}");
         if i == 0 {
             let _ = write!(out, " root_address={root_address:#x} root_words={:#x},{:#x}",
                 root_words as u32, (root_words >> 32) as u32);
@@ -1877,8 +1894,8 @@ mod tests {
             word_matches(PacketWord::Unknown, false, 11, 21),
             word_matches(PacketWord::Covered(42), false, 17, 42),
         ];
-        assert_eq!(outcomes, [Bind::NeedsWait, Bind::Readable]);
-        assert_eq!(word_matches(PacketWord::Uncovered, true, 42, 42), Bind::Readable);
+        assert_eq!(outcomes, [Bind::NeedsWait, Bind::Overlay]);
+        assert_eq!(word_matches(PacketWord::Uncovered, true, 42, 42), Bind::Guest);
     }
 
     #[test]

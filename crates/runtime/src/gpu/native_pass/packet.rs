@@ -5396,6 +5396,9 @@ static POOL: OnceLock<Arc<Pool>> = OnceLock::new();
 pub(super) fn install() -> usize { POOL.get_or_init(|| Arc::new(Pool::new())).bytes() }
 
 #[cfg(test)]
+pub(super) use tests::{assert_clip_hooks_off_keeps_packet_disposition, assert_clip_image_refuses_two_walks};
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -5500,6 +5503,30 @@ mod tests {
 
     fn lane_7b_pass(outcome: ViewportOutcome) -> PassSlot {
         PassSlot { viewport: outcome, valid: 1, encoder: 0x6000, bind_rva: SPOT, ..Default::default() }
+    }
+
+    pub(in crate::gpu::native_pass) fn assert_clip_image_refuses_two_walks(image: Option<bool>) {
+        assert_eq!(image, Some(false));
+        let pool = Pool::new();
+        let pass = lane_7b_pass(ViewportOutcome::Emitted);
+        let slot = clip::ClipSlot::default();
+        for _ in 0..2 {
+            assert_eq!(pool.clip_checks.check_open(&slot, pass.encoder, 7, false), Err(clip::IMAGE_MISMATCH));
+        }
+        assert_eq!(pool.clip_checks.image_mismatch.load(Relaxed), 2);
+        for _ in 0..2 {
+            assert!(!lane_7b_accepts(&pool, CLIP_CHECK | CLIP_HOOKS | CLIP_BAD_IMAGE, pass));
+        }
+        assert_eq!(pool.clip_checks.image_mismatch.load(Relaxed), 4);
+    }
+
+    pub(in crate::gpu::native_pass) fn assert_clip_hooks_off_keeps_packet_disposition() {
+        let pool = Pool::new();
+        let pass = lane_7b_pass(ViewportOutcome::Emitted);
+        assert!(lane_7b_accepts(&pool, 0, pass));
+        let mut out = String::new();
+        pool.clip_checks.render(&mut out, "K2", "6");
+        assert_eq!(out.lines().next().unwrap(), "NPASS PACKET_CLIP label=K2 view=6 reset_emits=0 opens=0 closes=0 close_unmatched=0 window_nested=0 window_open_at_walk=0 changed_in_walk=0 witness_differs=0 image_mismatch=0 walks=0 candidate_route_covered=0 words_01=0 words_00=0 words_other=0 bit22=0");
     }
 
     fn lane_7b_clip_emit(pool: &Pool, site: u64, encoder: u64, word: Option<u32>, tag: u64) {

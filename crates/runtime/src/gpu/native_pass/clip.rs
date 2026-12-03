@@ -5,6 +5,8 @@ pub(super) const GROUP: &str = "packet_depth_clip";
 pub(super) const RESET: u64 = 0x903871;
 pub(super) const OPEN: u64 = 0x994b22;
 pub(super) const CLOSE: u64 = 0x994f35;
+pub(super) const SITES: [u64; 3] = [RESET, OPEN, CLOSE];
+pub(super) const ORIGINAL: [u8; 5] = [0x41, 0x80, 0x66, 0x0e, 0xfe];
 pub(super) const CLOSED_WORD: u32 = 0x0400_0000;
 const CLIP_MASK: u32 = 0x0c00_0000;
 pub(super) const IMAGE_MISMATCH: &str = "depth_clip_image_mismatch";
@@ -102,6 +104,33 @@ pub(super) fn image_matches(image: &[u8]) -> bool {
             (0x994f0b, &b"\x25\xff\xff\xff\xf3\xbf\xf8\x01\x00\x00\x49\x8d\xb6\xf8\x00\x00\x00\xba\x01\x00\x00\x00\x0d\x00\x00\x00\x04\x41\x89\x86\xfc\x00\x00\x00\x49\x03\x3e\xe8\xbb\x33\x38\x01\x41\x80\x66\x0e\xfe"[..]),
             (0x1d182f0, &b"\x55\x48\x89\xe5\x41\x57\x41\x56\x41\x55\x41\x54\x53\x48\x83\xec\x18"[..]),
         ].into_iter().all(|(at, bytes)| read(at, bytes.len()) == Some(bytes))
+}
+
+pub(super) fn original_matches(image: &[u8]) -> bool {
+    SITES.into_iter().all(|site| {
+        let at = site as usize;
+        image.get(at..at + ORIGINAL.len()) == Some(&ORIGINAL)
+    })
+}
+
+pub(super) fn verify_readback(image: &mut [u8], base: u64, targets: [u64; SITES.len()]) -> Result<(), u64> {
+    for (site, target) in SITES.into_iter().zip(targets) {
+        let at = site as usize;
+        let expected = crate::patch::enc_jmp(base + site, target);
+        if expected.is_none() || image.get(at..at + ORIGINAL.len()) != expected.as_ref().map(|jump| &jump[..]) {
+            restore_originals(image);
+            return Err(site);
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn restore_originals(image: &mut [u8]) {
+    for site in SITES {
+        let at = site as usize;
+        image[at..at + ORIGINAL.len()].copy_from_slice(&ORIGINAL);
+    }
+    assert!(original_matches(image), "restoring the depth clip hook bytes failed");
 }
 
 #[derive(Default)]

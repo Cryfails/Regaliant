@@ -2876,7 +2876,7 @@ impl std::hash::Hasher for KeyHasher {
     }
 }
 
-fn patch_from_guest(rec: &mut RecRef, loads: &[(u32, u64, u32)]) -> u64 {
+fn patch_from_guest(rec: &mut RecRef, loads: &[(u32, u64, u32)], prog: u64) -> u64 {
     // (`DS_NATIVE_ALONE_GUEST_WORDS=0`, diagnosis: the walk's words kept.)
     static OFF: OnceLock<bool> = OnceLock::new();
     if *OFF.get_or_init(|| std::env::var("DS_NATIVE_ALONE_GUEST_WORDS").ok().as_deref() == Some("0")) {
@@ -2910,8 +2910,15 @@ fn patch_from_guest(rec: &mut RecRef, loads: &[(u32, u64, u32)]) -> u64 {
             unsafe { std::ptr::copy_nonoverlapping((a + 4 * k as u64) as *const u32, buf.as_mut_ptr(), c) };
             if rec.words()[at + k..at + k + c] != buf[..c] {
                 let dst = &mut rec.words_mut()[at + k..at + k + c];
-                for (d, &v) in dst.iter_mut().zip(&buf[..c]) {
+                for (j, (d, &v)) in dst.iter_mut().zip(&buf[..c]).enumerate() {
                     if *d != v {
+                        // (The first ones logged: words a write-back changed after the walk read
+                        // them, which the landed stamps catch, `stamp_landed`.)
+                        static LOGGED: AtomicU64 = AtomicU64::new(0);
+                        if LOGGED.fetch_add(1, Ordering::Relaxed) < 48 {
+                            let w = a + 4 * (k + j) as u64;
+                            crate::info!("native exec: a record's load word changed since the walk: program {prog:016x}, guest {w:#x} (allocator {}), {:#x} at the walk, {v:#x} now", crate::engine::owner(w), *d);
+                        }
                         *d = v;
                         words += 1;
                     }
@@ -9815,7 +9822,7 @@ impl Run {
                     if gpu_loads_check() > 0 && !d.gpu.is_empty() {
                         self.gl_words(d.rec.words(), &cpu, d.prog.hash, &d.gpu);
                     }
-                    self.stats.guest_words += patch_from_guest(&mut d.rec, &cpu);
+                    self.stats.guest_words += patch_from_guest(&mut d.rec, &cpu, d.prog.hash);
                     if loads_watch() == d.prog.hash && self.flips != self.stats.loads_watch_flip {
                         self.stats.loads_watch_flip = self.flips;
                         self.loads_watch_log(d.rec.words(), &gpu, &cpu);
@@ -9856,7 +9863,7 @@ impl Run {
                                 self.gl_words(d.vs.2.words(), &cpu, d.vs.0.hash, &g);
                             }
                         }
-                        self.stats.guest_words += patch_from_guest(&mut d.vs.2, &cpu);
+                        self.stats.guest_words += patch_from_guest(&mut d.vs.2, &cpu, d.vs.0.hash);
                         d.vs_own_loads.extend(gpu);
                     }
                     if let Some(ps) = d.ps.as_mut().filter(|_| !ps_clean) {
@@ -9873,7 +9880,7 @@ impl Run {
                                     self.gl_words(ps.2.words(), &cpu, ps.0.hash, &g);
                                 }
                             }
-                            self.stats.guest_words += patch_from_guest(&mut ps.2, &cpu);
+                            self.stats.guest_words += patch_from_guest(&mut ps.2, &cpu, ps.0.hash);
                             d.ps_own_loads.extend(gpu);
                         }
                     }
@@ -12049,12 +12056,12 @@ impl Run {
                     self.order.push((self.seq, q, "draw".to_string()));
                 }
                 if d.gpu.is_empty() {
-                    self.draw(*d)
+                    self.draw(d)
                 } else {
                     let mut d = d;
                     let gpu = std::mem::take(&mut d.gpu);
                     let chk = self.gpu_loads_capture(&gpu);
-                    let r = self.draw(*d);
+                    let r = self.draw(d);
                     self.gpu_loads_probe(chk);
                     r
                 }
@@ -13643,7 +13650,9 @@ impl Run {
         Ok(())
     }
 
-    fn draw(&mut self, mut d: DrawOp) -> Result<(), String> {
+    /// (`d` in its box: moved out of it, ~1.4% of the executor's thread at the level load went to
+    /// copying the op, run -215126.)
+    fn draw(&mut self, mut d: Box<DrawOp>) -> Result<(), String> {
         if continuous() {
             // (The records and user data borrowed, not copied, a draw: `DrawOp`'s fields apart.)
             if !d.vs.0.layout.handles.is_empty() {

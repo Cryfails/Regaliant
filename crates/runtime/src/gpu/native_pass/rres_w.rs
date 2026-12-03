@@ -224,6 +224,8 @@ struct Part {
     address: u64,
     first: usize,
     last: usize,
+    last_at: u64,
+    next_at: Option<u64>,
     worker: bool,
     bound: u64,
     shortened: bool,
@@ -237,6 +239,7 @@ struct Part {
     began: bool,
     used_begin: bool,
     moved: bool,
+    closes: details::Closes,
     unit_count: usize,
     old_ticks: u64,
     try_ticks: u64,
@@ -288,11 +291,12 @@ struct Local {
     at: u64,
     repeat_source: Option<Walk>,
     stage_start: u64,
+    packet: (u64, u32, bool),
 }
 thread_local! {
     static LOCAL: RefCell<Local> = const { RefCell::new(Local {
         epoch: 0, end: 0, scratch: None, part: None, at: 0,
-        repeat_source: None, stage_start: 0,
+        repeat_source: None, stage_start: 0, packet: (0, 0, false),
     }) };
 }
 
@@ -358,9 +362,9 @@ pub(super) fn start_part(walk: Walk, address: u64, first: usize, worker: bool, p
         maximum(INDEX_HIGH, l.scratch.as_ref().map_or(0, |s| s.index_members.len()) as u64);
         if full { add(INDEX_FULL, 1); }
         let mut part = Part {
-            walk, address, first, last: first, worker, bound: l.end, shortened: false, members: 0,
+            walk, address, first, last: first, last_at: address, next_at: None, worker, bound: l.end, shortened: false, members: 0,
             reason: None, reasons: 0, batch: None, placement: None, config: rres::PlaceConfig::read(),
-            depth: None, began: false, used_begin: false, moved: false, unit_count: 0,
+            depth: None, began: false, used_begin: false, moved: false, closes: details::Closes::default(), unit_count: 0,
             old_ticks: 0, try_ticks: 0, begin_ticks: 0, lookups: 0, hits: 0,
             evidence: [Evidence::default(); KINDS], member_units: [0; 4], drawn: false, stopped: false,
             repeat: false, member_index: None, member_union: None, vsharps: 0, large_vsharps: 0, scratch_full: full,
@@ -378,10 +382,12 @@ pub(super) fn start_part(walk: Walk, address: u64, first: usize, worker: bool, p
     });
 }
 
-pub(super) fn member(walk: Walk, i: usize, at: u64) {
+pub(super) fn member(walk: Walk, i: usize, at: u64, next_at: Option<u64>) {
     LOCAL.with_borrow_mut(|l| {
         if let Some(p) = l.part.as_mut().filter(|p| p.walk == walk) {
             p.last = i;
+            p.last_at = at;
+            p.next_at = next_at;
             p.members += 1;
             p.repeat_source = l.repeat_source;
             if let Some(s) = &mut l.scratch { s.reach_index(i - p.first); }
@@ -477,6 +483,11 @@ pub(in crate::gpu) fn batch(batch: u64, opened: bool) {
     LOCAL.with_borrow_mut(|l| {
         if l.at == 0 { return; }
         if let Some(p) = &mut l.part && p.batch.is_some_and(|old| old != batch) && !p.moved {
+            if p.closes.last() != Some(batch) {
+                let (at, opcode, _) = l.packet;
+                let movement = p.closes.reopen(batch).unwrap_or_else(|| details::Move::unattributed(p, at, opcode, batch));
+                details::movement(p.walk.0, movement);
+            }
             p.moved = true;
             p.depth = None;
             p.placement = None;
@@ -485,6 +496,51 @@ pub(in crate::gpu) fn batch(batch: u64, opened: bool) {
             if let Some(s) = &mut l.scratch { s.units.fill(None); }
         } else if let Some(p) = &mut l.part && p.batch.is_none() && opened {
             p.batch = Some(batch);
+        }
+    });
+}
+
+pub(super) struct Packet((u64, u32, bool));
+pub(super) fn packet(at: u64, opcode: u32) -> Packet {
+    LOCAL.with_borrow_mut(|l| {
+        Packet(std::mem::replace(&mut l.packet, (at, opcode, true)))
+    })
+}
+impl Drop for Packet {
+    fn drop(&mut self) {
+        LOCAL.with_borrow_mut(|l| {
+            if self.0.2 {
+                l.packet = self.0;
+            } else {
+                l.packet.2 = false;
+            }
+        });
+    }
+}
+
+pub(super) fn batch_close(batch: u64, site: &'static str, reason: &'static str) {
+    // w_begin can be entered while W itself holds the thread-local scratch.
+    // This case opens the first batch and cannot close a measured old batch.
+    LOCAL.with(|local| {
+        let Ok(mut l) = local.try_borrow_mut() else { return; };
+        let (at, opcode, active) = l.packet;
+        let end = l.end;
+        let Some(p) = &mut l.part else { return; };
+        let between = p.next_at.is_some_and(|next| p.last_at <= at && at < next && next < end);
+        if (active && at == p.last_at) || between {
+            let close = details::Move::closed(p, at, opcode, batch, site, reason);
+            p.closes.close(close);
+        }
+    });
+}
+
+pub(super) fn batch_open(batch: u64, ok: bool) {
+    if !ok { return; }
+    LOCAL.with(|local| {
+        let Ok(mut l) = local.try_borrow_mut() else { return; };
+        let Some(p) = &mut l.part else { return; };
+        if let Some(movement) = p.closes.reopen(batch) {
+            details::movement(p.walk.0, movement);
         }
     });
 }

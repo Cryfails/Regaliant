@@ -2,6 +2,7 @@
 use std::cell::RefCell;
 use std::fmt::Write as _;
 use std::sync::Arc;
+use super::packet::{self, RresMode};
 
 mod coverage;
 pub(super) mod plan;
@@ -12,6 +13,7 @@ use std::sync::atomic::{
 };
 
 const DETAILS: usize = 16;
+const MOVE_DETAILS: usize = 8192;
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 static WINDOW: parking_lot::RwLock<Option<Arc<Score>>> = parking_lot::RwLock::new(None);
 
@@ -45,8 +47,10 @@ struct Close {
     opcode: u32,
     previous: Option<usize>,
     operation: usize,
+    closing: (&'static str, &'static str),
     from: u64,
     to: Option<u64>,
+    confirmed: bool,
     claims: u64,
 }
 
@@ -124,8 +128,10 @@ pub(super) struct Score {
     moved_parts: AtomicU64,
     events: AtomicU64,
     after_first: AtomicU64,
+    proved_before_first: AtomicU64,
     unknown: AtomicU64,
     details: [Detail<Close>; DETAILS],
+    extra_moves: Box<[Detail<Close>]>,
     duplicates: [Detail<Duplicate>; DETAILS],
     gaps: [Detail<AccountGap>; DETAILS],
     gap_count: AtomicU64,
@@ -233,8 +239,18 @@ impl Score {
     }
 
     fn record_close(&self, n: u64, close: Close) {
-        if let Some(detail) = self.details.get(n as usize) {
+        let slot = if n < DETAILS as u64 {
+            self.details.get(n as usize)
+        } else {
+            self.extra_moves.get(n as usize - DETAILS)
+        };
+        if let Some(detail) = slot {
             detail.save(close);
+            if close.confirmed && close.claims == 0 && close.operation != UNKNOWN
+                && close.to.is_some_and(|to| to != close.from)
+            {
+                self.proved_before_first.fetch_add(1, Relaxed);
+            }
         } else {
             self.overflow[usize::from(close.claims != 0)][close.operation].fetch_add(1, Relaxed);
         }
@@ -249,6 +265,7 @@ pub(super) fn arm(epoch: u64, slots: usize) -> Arc<Score> {
                 .map(|_| AtomicU32::new(0))
                 .collect(),
         ),
+        extra_moves: (DETAILS..MOVE_DETAILS).map(|_| Detail::default()).collect(),
         ..Score::default()
     });
     *WINDOW.write() = Some(score.clone());
@@ -312,12 +329,13 @@ struct Part {
 }
 
 impl Recording {
-    fn flush_close(&mut self, to: Option<u64>) {
+    fn flush_close(&mut self, to: Option<u64>, confirmed: bool) {
         if let Some((n, mut close)) = self.close.take() {
             if to.is_some() {
                 self.score.pairs.fetch_add(1, Relaxed);
             }
             close.to = to;
+            close.confirmed = confirmed;
             self.score.record_close(n, close);
         }
     }
@@ -345,7 +363,7 @@ impl Chunk {
         LOCAL.with_borrow_mut(|local| {
             if let Some(r) = local {
                 if end > r.end {
-                    r.flush_close(None);
+                    r.flush_close(None, false);
                     r.part = None;
                 }
                 r.end = end;
@@ -357,7 +375,7 @@ impl Chunk {
 impl Drop for Chunk {
     fn drop(&mut self) {
         if let Some(mut recording) = LOCAL.replace(self.0.take()) {
-            recording.flush_close(None);
+            recording.flush_close(None, false);
             recording.score.active_recordings.fetch_sub(1, Release);
         }
     }
@@ -395,7 +413,7 @@ pub(super) fn member(
                 || p.member.walk != id.walk
                 || p.member.ordinal.checked_add(1) != Some(id.ordinal)
         }) {
-            recording.flush_close(None);
+            recording.flush_close(None, false);
             recording.score.parts.fetch_add(1, Relaxed);
             recording.part = Some(Part {
                 member: id,
@@ -473,20 +491,24 @@ pub(in crate::gpu) fn range_extent(base: u64, bytes: Option<u64>, bias: u64, spa
 
 #[inline]
 pub(in crate::gpu) fn packet(at: u64, opcode: u32) -> Option<Packet> {
-    if EPOCH.load(Relaxed) == 0 {
-        return None;
+    if matches!(packet::rres_mode()?, RresMode::Shadow) {
+        return Some(Packet { _shadow: Some(super::rres_w::packet(at, opcode)), _preflight: None });
     }
     LOCAL.with_borrow_mut(|local| {
         let r = local.as_mut()?;
         r.score.packets.fetch_add(1, Relaxed);
         let previous = r.packet;
         r.packet = (at, opcode, true);
-        Some(Packet(previous))
+        Some(Packet { _shadow: None, _preflight: Some(PreflightPacket(previous)) })
     })
 }
 
-pub(in crate::gpu) struct Packet((u64, u32, bool));
-impl Drop for Packet {
+pub(in crate::gpu) struct Packet {
+    _shadow: Option<super::rres_w::Packet>,
+    _preflight: Option<PreflightPacket>,
+}
+struct PreflightPacket((u64, u32, bool));
+impl Drop for PreflightPacket {
     fn drop(&mut self) {
         LOCAL.with_borrow_mut(|local| {
             if let Some(r) = local {
@@ -502,15 +524,17 @@ impl Drop for Packet {
 
 #[inline]
 pub(in crate::gpu) fn batch_close(batch: u64, site: &'static str, reason: &'static str) {
-    if EPOCH.load(Relaxed) == 0 {
-        return;
+    match packet::rres_mode() {
+        None => return,
+        Some(RresMode::Shadow) => return super::rres_w::batch_close(batch, site, reason),
+        Some(RresMode::Preflight) => {}
     }
     LOCAL.with_borrow_mut(|local| {
         let Some(r) = local else {
             return;
         };
         r.score.close_checks.fetch_add(1, Relaxed);
-        r.flush_close(None);
+        r.flush_close(None, false);
         let Some(p) = &mut r.part else {
             return;
         };
@@ -552,8 +576,10 @@ pub(in crate::gpu) fn batch_close(batch: u64, site: &'static str, reason: &'stat
                 opcode,
                 previous: (!on_member).then_some(p.member.ordinal),
                 operation,
+                closing: (site, reason),
                 from: batch,
                 to: None,
+                confirmed: false,
                 claims: p.claims,
             },
         ));
@@ -561,9 +587,11 @@ pub(in crate::gpu) fn batch_close(batch: u64, site: &'static str, reason: &'stat
 }
 
 #[inline]
-pub(in crate::gpu) fn batch_open(batch: u64, confirmed: bool) {
-    if EPOCH.load(Relaxed) == 0 {
-        return;
+pub(in crate::gpu) fn batch_open(batch: u64, recorded: bool, confirmed: bool) {
+    match packet::rres_mode() {
+        None => return,
+        Some(RresMode::Shadow) => return super::rres_w::batch_open(batch, recorded),
+        Some(RresMode::Preflight) => {}
     }
     LOCAL.with_borrow_mut(|local| {
         if let Some(r) = local {
@@ -571,7 +599,7 @@ pub(in crate::gpu) fn batch_open(batch: u64, confirmed: bool) {
             if r.close.is_some() && !confirmed {
                 r.score.unknown.fetch_add(1, Relaxed);
             }
-            r.flush_close(confirmed.then_some(batch));
+            r.flush_close(recorded.then_some(batch), confirmed);
         }
     });
 }
@@ -684,7 +712,7 @@ pub(super) fn render(out: &mut String, view: Option<u32>, flips: usize, score: &
         &view,
         resolved,
         matched,
-        reconciled && flips != 0,
+        reconciled && flips != 0 && load(&score.events) == load(&score.proved_before_first),
         load(&score.repeat_draws),
         load(&score.repeat_change) != 0,
     );
@@ -698,6 +726,8 @@ pub(super) fn render(out: &mut String, view: Option<u32>, flips: usize, score: &
     for (i, close) in score
         .details
         .iter()
+        .chain(&score.extra_moves)
+        .take(load(&score.events) as usize)
         .enumerate()
         .filter_map(|(i, d)| Some((i, d.read()?)))
     {
@@ -709,12 +739,13 @@ pub(super) fn render(out: &mut String, view: Option<u32>, flips: usize, score: &
             at,
             opcode,
             previous,
-            operation,
+            closing: (site, reason),
             from,
             to,
+            confirmed,
             claims,
+            ..
         } = close;
-        let (site, reason) = OPERATIONS[operation];
         let member = previous.map_or_else(
             || id.ordinal.to_string(),
             |i| format!("between({i},{})", i + 1),
@@ -722,11 +753,12 @@ pub(super) fn render(out: &mut String, view: Option<u32>, flips: usize, score: &
         let to = to.map_or_else(|| "none".into(), |n| n.to_string());
         let _ = writeln!(
             out,
-            "NPASS RRES_MOVE label=W2 view={view} event={} part={}/{}/{incarnation}/{first} member={member} at={at:#x} opcode={opcode:#x} operation={site}/{reason} from_batch={from} to_batch={to} phase={} claims={claims}",
+            "NPASS RRES_MOVE label=W2 view={view} event={} part={}/{}/{incarnation}/{first} member={member} at={at:#x} opcode={opcode:#x} operation={site}/{reason} from_batch={from} to_batch={to} phase={} claims={claims} begin_confirmed={}",
             i + 1,
             id.slot,
             id.walk,
-            phase(claims)
+            phase(claims),
+            u8::from(confirmed)
         );
     }
     let mut overflow = 0;
@@ -746,11 +778,12 @@ pub(super) fn render(out: &mut String, view: Option<u32>, flips: usize, score: &
     let parts = load(&score.moved_parts);
     let events = load(&score.events);
     let after = load(&score.after_first);
-    let before = events.saturating_sub(after);
-    let unknown = load(&score.unknown) + events.saturating_sub(detailed + overflow);
+    let before = load(&score.proved_before_first);
+    let unproved = events.saturating_sub(before + after);
+    let unknown = load(&score.unknown) + events.saturating_sub(detailed);
     let _ = writeln!(
         out,
-        "NPASS RRES_MOVE_TOTAL label=W2 view={view} parts={parts} events={events} detailed={detailed} overflow={overflow} before_first={before} after_first={after} unknown={unknown}"
+        "NPASS RRES_MOVE_TOTAL label=W2 view={view} parts={parts} events={events} detailed={detailed} overflow={overflow} before_first={before} after_first={after} unproved={unproved} unknown={unknown}"
     );
     let _ = writeln!(
         out,
@@ -848,8 +881,10 @@ mod tests {
                     opcode: 0,
                     previous: None,
                     operation: 1,
+                    closing: ("reserve", "full"),
                     from: n,
                     to: Some(n + 1),
+                    confirmed: true,
                     claims: u64::from(n == 17),
                 },
             );
@@ -857,5 +892,6 @@ mod tests {
         assert_eq!(score.details.iter().filter_map(Detail::read).count(), 16);
         assert_eq!(score.overflow[0][1].load(Relaxed), 1);
         assert_eq!(score.overflow[1][1].load(Relaxed), 1);
+        assert_eq!(score.proved_before_first.load(Relaxed), 16);
     }
 }

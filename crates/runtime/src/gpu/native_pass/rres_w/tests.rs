@@ -55,24 +55,24 @@ fn rres_w_two_runs_repeat_and_delta_keep_provenance_separate() {
     assert_eq!(part_first(walk, 0), Some(0x2000));
     start_part(walk, 0x1000, 0, true, 1, inputs());
     let (_, allocations) = count_allocations(|| {
-        member(walk, 0, 0x1000);
+        member(walk, 0, 0x1000, Some(0x1014));
         try_unit(sample, 0, || Ok(selected));
         compare_unit(sample, Some(selected));
         recorded(1, false);
         remember_full();
         finish_member(0x1000);
 
-        member(walk, 1, 0x1014);
+        member(walk, 1, 0x1014, Some(0x1028));
         recorded(1, true);
         finish_member(0x1014);
 
-        member(walk, 2, 0x1028);
+        member(walk, 2, 0x1028, Some(0x103c));
         try_unit(sample, 0, || panic!("delta should reuse the try answer in this part"));
         compare_unit(sample, Some(selected));
         recorded(1, false);
         finish_member(0x1028);
 
-        member(walk, 3, 0x103c);
+        member(walk, 3, 0x103c, None);
         stopped();
         finish_member(0x103c);
     });

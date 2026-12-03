@@ -3868,7 +3868,8 @@ fn rres_member(slot: &Slot, parts: &AtomicU64, walk: &Walk, members: &[MaybeUnin
         let parts = parts.fetch_add(1, Relaxed) + 1;
         w::start_part(key, walk.bounds.cursor, i, worker, parts, part);
     }
-    w::member(key, i, at);
+    let next = members.get(i + 1).map(|m| unsafe { m.assume_init_ref() }.draw);
+    w::member(key, i, at, next);
 }
 
 fn with_draw<T>(at: u64, lookup: DrawLookup, hint: Option<DrawHint>, use_draw: impl FnOnce(DrawHit<'_>) -> T) -> Option<T> {
@@ -4009,6 +4010,17 @@ fn first_if_witnessed(first: bool, witness_b: bool, epoch: u64) -> bool {
 pub(in crate::gpu) fn w_epoch() -> u64 {
     let flags = ACTIVE.load(Relaxed);
     if flags & (RRES_W | RRES_W2) != 0 { flags & WINDOW_BITS } else { 0 }
+}
+
+pub(super) enum RresMode { Shadow, Preflight }
+
+#[inline]
+pub(super) fn rres_mode() -> Option<RresMode> {
+    match ACTIVE.load(Relaxed) & (RRES_W | RRES_W2) {
+        RRES_W => Some(RresMode::Shadow),
+        RRES_W2 => Some(RresMode::Preflight),
+        _ => None,
+    }
 }
 
 pub(in crate::gpu) fn begin_operands(at: u64, worker: bool, exec: Option<&mut crate::gpu::exec::Exec>) -> bool {

@@ -4375,7 +4375,7 @@ fn worker(q: &'static Queue, name: &str) {
         // kept until it settles, to run again from the wait if what was
         // recorded past it is dropped (`Cp::take_rewind_sub`).
         if cp.holds_across() {
-            kept.push(Kept { index: batch.index, observed: batch.observed.clone(), native: batch.native.clone(), bufs: batch.bufs.clone(), at: batch.at });
+            kept.push(Kept { index: batch.index, observed: batch.observed.clone(), native: batch.native.clone(), packet: batch.packet.clone(), bufs: batch.bufs.clone(), at: batch.at });
         }
         // (Timelines: how long the submission waited in the queue, how many
         // more wait behind it, and its run: what a planner ahead of the
@@ -4463,7 +4463,7 @@ fn worker(q: &'static Queue, name: &str) {
         }
         if cp.holds_across() {
             if !kept.iter().any(|x| x.index == batch.index) {
-                kept.push(Kept { index: batch.index, observed: batch.observed.clone(), native: batch.native.clone(), bufs: batch.bufs.clone(), at: batch.at });
+                kept.push(Kept { index: batch.index, observed: batch.observed.clone(), native: batch.native.clone(), packet: batch.packet.clone(), bufs: batch.bufs.clone(), at: batch.at });
             }
         } else {
             kept.clear();
@@ -4471,6 +4471,7 @@ fn worker(q: &'static Queue, name: &str) {
         if throttle() || waits_for_completion(&batch.bufs) {
             cp.finish();
         }
+        drop(batch.packet);
         let _g = q.pending.lock();
         let d = q.done.fetch_add(1, Ordering::SeqCst) + 1;
         q.done_cv.notify_all();
@@ -4487,6 +4488,7 @@ struct Kept {
     index: u64,
     observed: Option<obs::lower::SubmissionLease>,
     native: Option<Arc<native_pass::span::Submitted>>,
+    packet: native_pass::packet::Batch,
     bufs: Vec<(u64, u32)>,
     at: std::time::Instant,
 }
@@ -4510,12 +4512,12 @@ fn run_kept(cp: &mut cp::Cp, k: &Kept, from: Option<(usize, u64)>, queue: u32, n
             // (Its end too: a run gone past that ended there, nothing left
             // of the buffer to run; taken for outside, the buffer ran again
             // from its start.)
-            Some(a) if a >= addr && a <= addr + 4 * size as u64 => run_buffer(cp, queue, k.observed.as_ref(), k.native.as_ref(), i, addr, size, a, true),
+            Some(a) if a >= addr && a <= addr + 4 * size as u64 => run_buffer(cp, queue, k.observed.as_ref(), k.native.as_ref(), &k.packet, i, addr, size, a, true),
             Some(a) => {
                 crate::error!("gpu[{name}]: rewind to {a:#x} outside its command buffer {addr:#x}");
-                run_buffer(cp, queue, k.observed.as_ref(), k.native.as_ref(), i, addr, size, addr, true)
+                run_buffer(cp, queue, k.observed.as_ref(), k.native.as_ref(), &k.packet, i, addr, size, addr, true)
             }
-            None => run_buffer(cp, queue, k.observed.as_ref(), k.native.as_ref(), i, addr, size, addr, true),
+            None => run_buffer(cp, queue, k.observed.as_ref(), k.native.as_ref(), &k.packet, i, addr, size, addr, true),
         }
         if cp.rewind_sub_pending() {
             return;
@@ -4530,8 +4532,10 @@ fn run_kept(cp: &mut cp::Cp, k: &Kept, from: Option<(usize, u64)>, queue: u32, n
 }
 
 fn run_buffer(cp: &mut cp::Cp, queue: u32, observed: Option<&obs::lower::SubmissionLease>,
-    native: Option<&Arc<native_pass::span::Submitted>>, ordinal: usize, base: u64, size: u32, start: u64, replay: bool,
+    native: Option<&Arc<native_pass::span::Submitted>>, packet: &native_pass::packet::Batch,
+    ordinal: usize, base: u64, size: u32, start: u64, replay: bool,
 ) {
+    let _packet = packet.buffer(ordinal);
     let _native = native.and_then(|index| native_pass::span::OriginGuard::buffer(index, ordinal, start, replay));
     let _origin = if obs::enabled(obs::group::LOWER) {
         let origin = observed.and_then(|o| o.incoming(ordinal, base, size));
@@ -4579,8 +4583,7 @@ fn run_submission(cp: &mut cp::Cp, batch: &Submission, queue: u32, name: &str) {
                     crate::warn!("gpu[{name}]: command buffer {addr:#x} ({size} dwords) changed between its submission and its execution ({} ms later)", batch.at.elapsed().as_millis());
                 }
             }
-            let _packet = (!batch.packet.is_empty()).then(|| batch.packet.buffer(i));
-            run_buffer(cp, queue, batch.observed.as_ref(), batch.native.as_ref(), i, addr, size, from.take().unwrap_or(addr), replay);
+            run_buffer(cp, queue, batch.observed.as_ref(), batch.native.as_ref(), &batch.packet, i, addr, size, from.take().unwrap_or(addr), replay);
             if cp.rewind_sub_pending() {
                 return;
             }

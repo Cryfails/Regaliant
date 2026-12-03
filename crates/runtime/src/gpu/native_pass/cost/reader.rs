@@ -430,15 +430,15 @@ fn render_packet_cost(
     let hz = frequency_hz();
     let tsc_hz = crate::hle::kernel::time::tsc_hz();
     let walk = [Phase::PacketOpen, Phase::PacketMember, Phase::PacketRun, Phase::PacketExit, Phase::PacketSeal];
-    let available = flips != 0 && window.complete && hz != 0 && tsc_hz != 0
-        && walk.into_iter().chain([Phase::PacketHandover, Phase::PacketCompare])
-            .all(|phase| phase_ticks[phase as usize].is_some())
-        && delta(THREAD_LOSS) == Some(0);
+    let complete = flips != 0 && window.complete && hz != 0 && tsc_hz != 0;
+    let available = complete && delta(THREAD_LOSS) == Some(0)
+        && walk.into_iter().chain([Phase::PacketHandover])
+            .all(|phase| phase_ticks[phase as usize].is_some());
     let hits = |phase: Phase| delta(PHASE_BASE + phase as usize * PHASE_WORDS + 1).unwrap_or(0);
     let ticks = |phase: Phase| phase_ticks[phase as usize].unwrap_or(0);
     let walk_ticks = walk.into_iter().map(ticks).sum::<u64>();
     let handover_ticks = ticks(Phase::PacketHandover);
-    let compare_ticks = ticks(Phase::PacketCompare);
+    let compare_ticks = phase_ticks[Phase::PacketCompare as usize];
     let b7_ticks = walk_ticks + handover_ticks;
     let per_flip_us = |ticks: u64| ticks as f64 * 1_000_000.0 / hz as f64 / flips as f64;
     let b7 = if !available || hits(Phase::PacketMember) == 0 || !window.packet_full_rate { "unavailable" }
@@ -446,7 +446,8 @@ fn render_packet_cost(
     let display = |ticks| if available { format!("{:.3}", per_flip_us(ticks)) } else { "unavailable".into() };
     let walk_read_us = display(walk_ticks);
     let handover_us = display(handover_ticks);
-    let compare_us = display(compare_ticks);
+    let compare_us = compare_ticks.filter(|_| complete)
+        .map_or_else(|| "unavailable".into(), |ticks| format!("{:.3}", per_flip_us(ticks)));
     let b7_sum_us = display(b7_ticks);
     let largest = (0..THREADS).filter_map(|i| delta(THREAD_BASE + i * THREAD_WORDS + 3)).max().unwrap_or(0);
     let largest_thread_us = display(largest);

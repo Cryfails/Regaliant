@@ -926,6 +926,7 @@ impl Window {
                 && !out.lines().any(|line| line.starts_with("NPASS READER_LOSS "));
             super::packet::render(&mut out, self.label, self.options.view, &comparison, clean);
         }
+        super::packet::render_memory(&mut out, self.label);
         super::fault::render(&mut out, self.label, self.intervals as u64);
         if self.level != 0 {
             super::span::fam2::render(

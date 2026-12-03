@@ -2,7 +2,7 @@
 use std::cell::UnsafeCell;
 use std::fmt::Write as _;
 use std::mem::MaybeUninit;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU8, AtomicUsize, AtomicU64, Ordering::*};
 
 use super::readers::pool::DemandZero;
@@ -158,16 +158,24 @@ struct Run {
     instance: Read<u32>,
 }
 
-impl Default for Run {
-    fn default() -> Self {
+impl Run {
+    fn unread(why: Gap) -> Self {
         Self {
-            raster: Err(Gap::Frame), index: Err(Gap::Frame), root: Err(Gap::Frame),
-            stages: [Err(Gap::Frame); 2], header_checks: [None; 2], header_gaps: [0; 2], instance: Err(Gap::Frame),
+            raster: Err(why), index: Err(why), root: Err(why),
+            stages: [Err(why); 2], header_checks: [None; 2], header_gaps: [0; 2], instance: Err(why),
         }
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+impl Default for Run {
+    fn default() -> Self { Self::unread(Gap::Frame) }
+}
+
+const MEMBER_CLAIMED: u8 = 1;
+const MEMBER_READABLE: u8 = 2;
+const MEMBER_VERIFIED: u8 = 4;
+
+#[derive(Debug)]
 struct Member {
     draw: u64,
     offset: u32,
@@ -176,10 +184,7 @@ struct Member {
     record: Read<[u32; 5]>,
     run: usize,
     settled: Read<()>,
-    consumed: bool,
-    readable: bool,
-    verified: bool,
-    bind: [Bind; 2],
+    consumed: AtomicU8,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -212,7 +217,9 @@ struct Slot {
 }
 
 // OPEN has one producer, CLOSED is immutable until claimed with one CAS,
-// and CLAIMED has one consumer. No payload is read from a FREE slot.
+// and CLAIMED has an exclusive acceptor before publication. After publication,
+// payloads are shared and only their atomics are modified. The last batch
+// owner releases the slots. No payload is read from a FREE slot.
 unsafe impl Sync for Slot {}
 
 struct Cap {
@@ -348,6 +355,7 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool) {
     for sample in pool.read_failure_samples.iter().flatten() { sample.reset(); }
     pool.read_failure_live.store(0, Relaxed);
     pool.read_sample_live.store(0, Relaxed);
+    pool.batches_live_high.store(pool.batches_live.load(Acquire), Relaxed);
     pool.root_address.store(0, Relaxed);
     pool.root_words.store(0, Relaxed);
     ACTIVE.store(epoch | if only { PACKET_ONLY } else { 0 } | if preset { PRESET_SWITCH } else { 0 }, Release);
@@ -665,27 +673,48 @@ impl Drop for ProducerClaim<'_> {
 }
 
 struct ReportSample<T> {
-    ready: AtomicU8,
+    state: AtomicU8,
     value: UnsafeCell<MaybeUninit<T>>,
 }
 
-// The owning counter issues each index once per window. Reporting reads
-// only published values, and the report edge resets the array when idle.
+// A single reader or writer owns the payload during each access. Reset
+// cancels an in-flight sample without making its storage available early.
 unsafe impl<T: Copy + Send> Sync for ReportSample<T> {}
 
 impl<T: Copy> ReportSample<T> {
-    const fn new() -> Self { Self { ready: AtomicU8::new(0), value: UnsafeCell::new(MaybeUninit::uninit()) } }
+    const EMPTY: u8 = 0;
+    const ACCESSING: u8 = 1;
+    const READY: u8 = 2;
+    const CANCELLED: u8 = 3;
+
+    const fn new() -> Self { Self { state: AtomicU8::new(Self::EMPTY), value: UnsafeCell::new(MaybeUninit::uninit()) } }
+
+    fn finish_access(&self) {
+        if self.state.compare_exchange(Self::ACCESSING, Self::READY, AcqRel, Acquire).is_err() {
+            self.state.store(Self::EMPTY, Release);
+        }
+    }
 
     fn write(&self, value: T) {
+        if self.state.compare_exchange(Self::EMPTY, Self::ACCESSING, Acquire, Relaxed).is_err() { return; }
         unsafe { (*self.value.get()).write(value); }
-        self.ready.store(1, Release);
+        self.finish_access();
     }
 
     fn get(&self) -> Option<T> {
-        (self.ready.load(Acquire) != 0).then(|| unsafe { *(*self.value.get()).assume_init_ref() })
+        self.state.compare_exchange(Self::READY, Self::ACCESSING, Acquire, Relaxed).ok()?;
+        let value = unsafe { *(*self.value.get()).assume_init_ref() };
+        self.finish_access();
+        Some(value)
     }
 
-    fn reset(&self) { self.ready.store(0, Relaxed); }
+    fn reset(&self) {
+        let _ = self.state.fetch_update(AcqRel, Acquire, |state| match state {
+            Self::READY => Some(Self::EMPTY),
+            Self::ACCESSING => Some(Self::CANCELLED),
+            _ => None,
+        });
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -728,6 +757,8 @@ struct Pool {
     root_address: AtomicU64,
     root_words: AtomicU64,
     live_producers: AtomicUsize,
+    batches_live: AtomicUsize,
+    batches_live_high: AtomicUsize,
 }
 
 impl Pool {
@@ -753,6 +784,7 @@ impl Pool {
             read_failure_cap: Cap::new(), read_sample_cap: Cap::new(),
             root_address: AtomicU64::new(0), root_words: AtomicU64::new(0),
             live_producers: AtomicUsize::new(0),
+            batches_live: AtomicUsize::new(0), batches_live_high: AtomicUsize::new(0),
         }
     }
 
@@ -1030,12 +1062,13 @@ fn read_root(pool: &Pool, memory: &Memory, walk: &Walk, material: Read<u64>, sta
 
 fn read_run(pool: &Pool, memory: &Memory, walk: &Walk, rbp: u64, ord: u32) -> Run {
     let material = (|| {
-        let list = memory.u64(rbp.checked_sub(0x70)?, 0)?;
-        let table = memory.u64(list, 0x10)?;
-        memory.u64(table, u64::from(ord.checked_sub(1)?) * 8)
-    })().ok_or(Gap::Frame);
-    let state = rbp.checked_sub(0x78).and_then(|at| memory.u64(at, 0))
-        .and_then(|at| memory.read::<32>(at, 0)).ok_or(Gap::Frame);
+        let list = memory.word_reason(rbp.checked_sub(0x70).ok_or(Gap::Frame)?, 0, Gap::Frame)?;
+        let table = memory.word_reason(list, 0x10, Gap::Frame)?;
+        memory.word_reason(table, u64::from(ord.checked_sub(1).ok_or(Gap::Frame)?) * 8, Gap::Frame)
+    })();
+    let state = rbp.checked_sub(0x78).ok_or(Gap::Frame)
+        .and_then(|at| memory.word_reason(at, 0, Gap::Frame))
+        .and_then(|at| memory.read_reason::<32>(at, 0, Gap::Frame));
     let raster = (|| {
         let selector = memory.for_site(pool, ReadSite::RasterSelector).read_reason::<4>(material?, 0x3e0, Gap::Read)?;
         walk.values.raster[match dword(&selector, 0) { 1 => 1, 2 => 2, _ => 0 }]
@@ -1255,14 +1288,14 @@ pub(super) fn member(cb: u64, draw: u64, bit: u64, frame: u64, offset: u32, modi
         pool.totals.members.fetch_add(1, Relaxed);
         if let Some(caller) = pool.caller(walk.caller_rva) { caller.members.fetch_add(1, Relaxed); }
         let memory = Memory::current();
-        let trackers = (|| {
-            let material = memory.read::<4>(frame.checked_sub(0x5c)?, 0)?;
-            let state = memory.read::<4>(frame.checked_sub(0x90)?, 0)?;
-            Some([dword(&material, 0), dword(&state, 0)])
+        let trackers: Read<[u32; 2]> = (|| {
+            let material = memory.read_reason::<4>(frame.checked_sub(0x5c).ok_or(Gap::Frame)?, 0, Gap::Frame)?;
+            let state = memory.read_reason::<4>(frame.checked_sub(0x90).ok_or(Gap::Frame)?, 0, Gap::Frame)?;
+            Ok([dword(&material, 0), dword(&state, 0)])
         })();
-        if trackers.is_none() || trackers != walk.trackers || walk.run_count == 0 {
+        if trackers.is_err() || trackers.ok() != walk.trackers || walk.run_count == 0 {
             let _cost = PacketTimer::start(Phase::PacketRun, active);
-            let run = trackers.map_or_else(Run::default, |trackers| read_run(pool, &memory, walk, frame, trackers[0]));
+            let run = trackers.map_or_else(Run::unread, |trackers| read_run(pool, &memory, walk, frame, trackers[0]));
             for check in run.header_checks.into_iter().flatten() {
                 pool.header_checks[check as usize].fetch_add(1, Relaxed);
             }
@@ -1271,16 +1304,20 @@ pub(super) fn member(cb: u64, draw: u64, bit: u64, frame: u64, offset: u32, modi
             }
             unsafe { (&mut *slot.runs.get())[walk.run_count].write(run); }
             walk.run_count += 1;
-            walk.trackers = trackers;
+            walk.trackers = trackers.ok();
         }
-        let in_frame = frame.checked_sub(0xa8).and_then(|at| memory.read::<16>(at, 0))
-            .is_some_and(|bytes| qword(&bytes, 0) == walk.section && qword(&bytes, 8) == walk.context);
-        let base = if in_frame && bit.checked_mul(20) == Some(u64::from(offset)) {
+        let base = (|| {
+            let at = frame.checked_sub(0xa8).ok_or(Gap::Frame)?;
+            let frame_words = memory.read_reason::<16>(at, 0, Gap::Frame)?;
+            if qword(&frame_words, 0) != walk.section || qword(&frame_words, 8) != walk.context {
+                return Err(Gap::Frame.at(at));
+            }
+            if bit.checked_mul(20) != Some(u64::from(offset)) { return Err(Gap::Frame); }
             argument_base(&memory, walk.section, frame)
-        } else { Err(Gap::Frame) };
+        })();
         let record = argument_words(&memory.for_site(pool, ReadSite::Record), base, offset);
         let draw = Member { draw, offset, modifier, base, record, run: walk.run_count - 1,
-            settled: Err(Gap::Unmatched), consumed: false, readable: false, verified: false, bind: [Bind::Absent; 2] };
+            settled: Err(Gap::Unmatched), consumed: AtomicU8::new(0) };
         pool.append(id, draw);
     });
 }
@@ -1447,8 +1484,16 @@ impl Slot {
 
 // These links belong to one accepted queue submission, using the pool's
 // stable slot indices. The queue already owns its Submission storage.
+#[derive(Default, Clone)]
+pub(in crate::gpu) struct Batch(Option<Arc<BatchOwner>>);
+
+struct BatchOwner {
+    first: std::num::NonZeroUsize,
+    pool: &'static Pool,
+}
+
 #[derive(Default)]
-pub(in crate::gpu) struct Batch {
+struct PendingBatch {
     first: Option<std::num::NonZeroUsize>,
 }
 
@@ -1459,13 +1504,11 @@ fn link(id: usize) -> std::num::NonZeroUsize {
 struct SealedLink {
     span: super::span::Sealed,
     overlap: bool,
-    execution_hash: Option<bool>,
+    execution_hash: AtomicU8,
     next: Option<std::num::NonZeroUsize>,
 }
 
-impl Batch {
-    pub(in crate::gpu) fn is_empty(&self) -> bool { self.first.is_none() }
-
+impl PendingBatch {
     fn prune_overlaps(&mut self, pool: &Pool) {
         let mut next = self.first;
         let mut kept = None;
@@ -1491,21 +1534,30 @@ impl Batch {
         let (ordinal, start, end) = accepted;
         let span = super::span::Sealed::from_packet(ordinal as u32, start..end,
             walk.bounds.cursor..walk.span_end, walk.epoch, walk.producer, walk.serial, walk.count);
-        unsafe { (*pool.slots[id].sealed.get()).write(SealedLink { span, overlap: false, execution_hash: None, next: self.first }); }
+        unsafe { (*pool.slots[id].sealed.get()).write(SealedLink { span, overlap: false, execution_hash: AtomicU8::new(0), next: self.first }); }
         self.first = Some(link(id));
     }
 
-    pub(in crate::gpu) fn buffer(&self, ordinal: usize) -> BufferGuard<'_> {
-        let previous = CURRENT.with(|current| current.replace((self.first, ordinal)));
-        BufferGuard { _batch: self, previous }
+    fn publish(self, pool: &'static Pool) -> Batch {
+        let Some(first) = self.first else { return Batch::default(); };
+        let owner = Arc::new(BatchOwner { first, pool });
+        let live = pool.batches_live.fetch_add(1, AcqRel) + 1;
+        pool.batches_live_high.fetch_max(live, Relaxed);
+        Batch(Some(owner))
     }
 }
 
-impl Drop for Batch {
+impl Batch {
+    pub(in crate::gpu) fn buffer(&self, ordinal: usize) -> Option<BufferGuard> {
+        let origin = Origin { batch: Arc::clone(self.0.as_ref()?), ordinal };
+        Some(enter_origin(origin))
+    }
+}
+
+impl Drop for BatchOwner {
     fn drop(&mut self) {
-        if self.is_empty() { return; }
-        let Some(pool) = POOL.get() else { return; };
-        let mut next = self.first;
+        let pool = self.pool;
+        let mut next = Some(self.first);
         while let Some(reference) = next {
             let id = reference.get() - 1;
             let slot = &pool.slots[id];
@@ -1519,6 +1571,7 @@ impl Drop for Batch {
             drop(sealed);
             pool.release(id);
         }
+        pool.batches_live.fetch_sub(1, AcqRel);
     }
 }
 
@@ -1528,37 +1581,63 @@ fn note_completed_walk(totals: &Totals, members: &[MaybeUninit<Member>]) {
     let mut verified = true;
     for member in members {
         let member = unsafe { member.assume_init_ref() };
-        remaining += u64::from(!member.consumed);
-        readable &= member.consumed && member.readable;
-        verified &= member.verified;
+        let flags = member.consumed.load(Acquire);
+        remaining += u64::from(flags & MEMBER_CLAIMED == 0);
+        readable &= flags & MEMBER_READABLE != 0;
+        verified &= flags & MEMBER_VERIFIED != 0;
     }
     totals.freed.fetch_add(remaining, Relaxed);
     if readable { totals.fully_readable.fetch_add(1, Relaxed); }
     if readable && verified { totals.fully_verified.fetch_add(1, Relaxed); }
 }
 
+#[derive(Clone)]
+pub(in crate::gpu) struct Origin {
+    batch: Arc<BatchOwner>,
+    ordinal: usize,
+}
+
 thread_local! {
-    static CURRENT: std::cell::Cell<(Option<std::num::NonZeroUsize>, usize)> =
-        const { std::cell::Cell::new((None, 0)) };
+    static CURRENT: std::cell::RefCell<Option<Origin>> = const { std::cell::RefCell::new(None) };
 }
 
-pub(in crate::gpu) struct BufferGuard<'a> {
-    _batch: &'a Batch,
-    previous: (Option<std::num::NonZeroUsize>, usize),
+pub(in crate::gpu) fn current_origin() -> Option<Origin> {
+    if epoch() == 0 { return None; }
+    CURRENT.with_borrow(Clone::clone)
 }
 
-impl Drop for BufferGuard<'_> {
-    fn drop(&mut self) { CURRENT.with(|current| current.set(self.previous)); }
+impl Origin {
+    pub(in crate::gpu) fn worker(&self) -> BufferGuard { enter_origin(self.clone()) }
+}
+
+fn enter_origin(origin: Origin) -> BufferGuard {
+    let previous = CURRENT.with(|current| current.replace(Some(origin)));
+    BufferGuard { previous }
+}
+
+pub(in crate::gpu) fn suspend_origin() -> Option<BufferGuard> {
+    if epoch() == 0 { return None; }
+    CURRENT.with(|current| current.take()).map(|origin| BufferGuard { previous: Some(origin) })
+}
+
+pub(in crate::gpu) struct BufferGuard {
+    previous: Option<Origin>,
+}
+
+impl Drop for BufferGuard {
+    fn drop(&mut self) {
+        drop(CURRENT.with(|current| current.replace(self.previous.take())));
+    }
 }
 
 // A packet is taken only by its first whole accepted buffer. The queue's
 // buffers already carry accepted ordinals after AGC filters bad entries.
 pub(in crate::gpu) fn prepare_submission(queue: u32, buffers: &[(u64, u32)]) -> Batch {
-    let mut batch = Batch::default();
     let active = epoch();
-    if queue != crate::gpu::GFX || active == 0 { return batch; }
+    if queue != crate::gpu::GFX || active == 0 { return Batch::default(); }
     let _cost = PacketTimer::start(Phase::PacketSeal, active);
-    let Some(pool) = POOL.get() else { return batch; };
+    let Some(pool) = POOL.get() else { return Batch::default(); };
+    let mut batch = PendingBatch::default();
     let memory = Memory::current();
     pool.submission_cap.see(buffers.len());
     let oversize = buffers.len() > SUBMISSION_ENTRIES;
@@ -1584,10 +1663,10 @@ pub(in crate::gpu) fn prepare_submission(queue: u32, buffers: &[(u64, u32)]) -> 
         }
     }
     batch.prune_overlaps(pool);
-    batch
+    batch.publish(pool)
 }
 
-fn try_match(pool: &Pool, id: usize, walk: &Walk, batch: &mut Batch,
+fn try_match(pool: &Pool, id: usize, walk: &Walk, batch: &mut PendingBatch,
     buffers: &[(u64, u32)], oversize: bool, memory: &Memory<'_>) -> bool {
     let rejected = || {
         pool.totals.unmatched.fetch_add(1, Relaxed);
@@ -1602,19 +1681,6 @@ fn try_match(pool: &Pool, id: usize, walk: &Walk, batch: &mut Batch,
         Match::Take(ordinal, start, end) => (ordinal, start, end),
     };
     let members = unsafe { &mut (&mut *pool.slots[id].members.get())[..walk.count] };
-    let mut next = batch.first;
-    let mut overlaps = false;
-    while let Some(reference) = next {
-        let other = unsafe { (*pool.slots[reference.get() - 1].sealed.get()).assume_init_mut() };
-        let span = &other.span;
-        if span.accepted_ordinal == selected.0 as u32
-            && overlap(walk.bounds.cursor, walk.span_end, span.walk.bytes.start, span.walk.bytes.end)
-        {
-            other.overlap = true;
-            overlaps = true;
-        }
-        next = other.next;
-    }
     let mut draws = SpanDraws::new(walk.bounds.cursor, walk.span_end, members);
     let hash = hash_span_words(memory, walk.bounds.cursor, walk.span_end, |at, word| draws.visit(at, word));
     if hash != Ok(walk.hash) {
@@ -1637,6 +1703,20 @@ fn try_match(pool: &Pool, id: usize, walk: &Walk, batch: &mut Batch,
             }
         });
     }
+    // Only a verified span can make another verified span ambiguous.
+    let mut next = batch.first;
+    let mut overlaps = false;
+    while let Some(reference) = next {
+        let other = unsafe { (*pool.slots[reference.get() - 1].sealed.get()).assume_init_mut() };
+        let span = &other.span;
+        if span.accepted_ordinal == selected.0 as u32
+            && overlap(walk.bounds.cursor, walk.span_end, span.walk.bytes.start, span.walk.bytes.end)
+        {
+            other.overlap = true;
+            overlaps = true;
+        }
+        next = other.next;
+    }
     batch.push(pool, id, walk, selected);
     if overlaps {
         unsafe { (*pool.slots[id].sealed.get()).assume_init_mut().overlap = true; }
@@ -1644,51 +1724,76 @@ fn try_match(pool: &Pool, id: usize, walk: &Walk, batch: &mut Batch,
     true
 }
 
-fn with_draw<T>(at: u64, worker_probe: Option<bool>, use_draw: impl FnOnce(&Pool, &Walk, &mut Member, &Run) -> T) -> Option<T> {
-    CURRENT.with(|current| {
-        let (mut next, ordinal) = current.get();
-        let pool = POOL.get()?;
-        let reach = worker_probe.map(|_| &pool.totals.reach);
+fn verify_execution_hash(pool: &Pool, sealed: &SealedLink, walk: &Walk, hash_span: impl FnOnce() -> Read<u64>) -> bool {
+    const VALID: u8 = 1;
+    const INVALID: u8 = 2;
+    let known = sealed.execution_hash.load(Acquire);
+    if known != 0 { return known == VALID; }
+    // A concurrent worker can verify the same packet rather than waiting.
+    // Only the first verdict is published and counted.
+    let verdict = if hash_span() == Ok(walk.hash) { VALID } else { INVALID };
+    match sealed.execution_hash.compare_exchange(0, verdict, AcqRel, Acquire) {
+        Ok(_) => {
+            if verdict == INVALID {
+                pool.totals.hash_different.fetch_add(1, Relaxed);
+                pool.totals.unmatched.fetch_add(1, Relaxed);
+            }
+            verdict == VALID
+        }
+        Err(winner) => winner == VALID,
+    }
+}
+
+fn find_draw<T>(
+    origin: &Origin, at: u64, active: u64, worker_probe: Option<bool>,
+    hash_span: impl Fn(&Walk) -> Read<u64>,
+    use_draw: impl FnOnce(&Pool, &Walk, &Member, &Run) -> T,
+) -> Option<T> {
+    let pool = origin.batch.pool;
+    let reach = worker_probe.map(|_| &pool.totals.reach);
+    let mut next = Some(origin.batch.first);
+    while let Some(reference) = next {
+        let slot = &pool.slots[reference.get() - 1];
+        let sealed = unsafe { (*slot.sealed.get()).assume_init_ref() };
+        next = sealed.next;
+        if sealed.span.accepted_ordinal as usize != origin.ordinal || !sealed.span.walk.bytes.contains(&at) {
+            continue;
+        }
+        let walk = unsafe { (*slot.walk.get()).assume_init_ref() };
+        if walk.epoch != active || !verify_execution_hash(pool, sealed, walk, || hash_span(walk)) { return None; }
+        let members = unsafe { &(&*slot.members.get())[..walk.count] };
+        let Ok(i) = members.binary_search_by_key(&at, |member| unsafe { member.assume_init_ref() }.draw) else {
+            if let Some(reach) = reach { reach.key_miss.fetch_add(1, Relaxed); }
+            return None;
+        };
         if let Some(reach) = reach {
-            reach.begin_calls.fetch_add(1, Relaxed);
-            if next.is_none() {
-                reach.current_none.fetch_add(1, Relaxed);
-                return None;
-            }
+            reach.hit.fetch_add(1, Relaxed);
+            if i == 0 { reach.hit_index0.fetch_add(1, Relaxed); }
+            if worker_probe == Some(true) { reach.hit_on_worker_cp.fetch_add(1, Relaxed); }
         }
-        while let Some(reference) = next {
-            let slot = &pool.slots[reference.get() - 1];
-            let sealed = unsafe { (*slot.sealed.get()).assume_init_mut() };
-            next = sealed.next;
-            if sealed.span.accepted_ordinal as usize != ordinal || !sealed.span.walk.bytes.contains(&at) {
-                continue;
-            }
-            let walk = unsafe { (*slot.walk.get()).assume_init_ref() };
-            if epoch() != walk.epoch { return None; }
-            if !*sealed.execution_hash.get_or_insert_with(|| {
-                let ok = span_hash(&Memory::current(), walk.bounds.cursor, walk.span_end) == Ok(walk.hash);
-                if !ok {
-                    pool.totals.hash_different.fetch_add(1, Relaxed);
-                    pool.totals.unmatched.fetch_add(1, Relaxed);
-                }
-                ok
-            }) { return None; }
-            let members = unsafe { &mut (&mut *slot.members.get())[..walk.count] };
-            let Ok(i) = members.binary_search_by_key(&at, |member| unsafe { member.assume_init_ref() }.draw) else {
-                if let Some(reach) = reach { reach.key_miss.fetch_add(1, Relaxed); }
-                return None;
-            };
-            if let Some(reach) = reach {
-                reach.hit.fetch_add(1, Relaxed);
-                if i == 0 { reach.hit_index0.fetch_add(1, Relaxed); }
-                if worker_probe == Some(true) { reach.hit_on_worker_cp.fetch_add(1, Relaxed); }
-            }
-            let member = unsafe { members[i].assume_init_mut() };
-            let run = unsafe { (&*slot.runs.get())[member.run].assume_init_ref() };
-            return Some(use_draw(pool, walk, member, run));
+        let member = unsafe { members[i].assume_init_ref() };
+        let run = unsafe { (&*slot.runs.get())[member.run].assume_init_ref() };
+        return Some(use_draw(pool, walk, member, run));
+    }
+    if let Some(reach) = reach { reach.span_or_ordinal_miss.fetch_add(1, Relaxed); }
+    None
+}
+
+fn with_draw<T>(at: u64, worker_probe: Option<bool>, use_draw: impl FnOnce(&Pool, &Walk, &Member, &Run) -> T) -> Option<T> {
+    with_current_draw(at, epoch(), worker_probe,
+        |walk| span_hash(&Memory::current(), walk.bounds.cursor, walk.span_end), use_draw)
+}
+
+fn with_current_draw<T>(
+    at: u64, active: u64, worker_probe: Option<bool>, hash_span: impl Fn(&Walk) -> Read<u64>,
+    use_draw: impl FnOnce(&Pool, &Walk, &Member, &Run) -> T,
+) -> Option<T> {
+    CURRENT.with_borrow(|current| {
+        if worker_probe.is_some() && let Some(pool) = POOL.get() {
+            pool.totals.reach.begin_calls.fetch_add(1, Relaxed);
+            if current.is_none() { pool.totals.reach.current_none.fetch_add(1, Relaxed); }
         }
-        if let Some(reach) = reach { reach.span_or_ordinal_miss.fetch_add(1, Relaxed); }
-        None
+        find_draw(current.as_ref()?, at, active, worker_probe, hash_span, use_draw)
     })
 }
 
@@ -1702,6 +1807,7 @@ struct Lower {
     operands: Option<IndirectOperands>,
     initiator: Option<u32>,
     decoded: Option<DecodedDraw>,
+    bind: [Bind; 2],
 }
 
 #[derive(Clone, Copy)]
@@ -1753,8 +1859,8 @@ pub(in crate::gpu) fn begin_draw(at: u64, worker: bool) -> Option<DrawScope> {
     let active = epoch();
     if active == 0 { return None; }
     let _cost = PacketTimer::start(Phase::PacketHandover, active);
-    with_draw(at, Some(worker), |_, _, member, _| !member.consumed).filter(|&fresh| fresh)?;
-    let current = Lower { at, compared: false, operands: None, initiator: None, decoded: None };
+    with_draw(at, Some(worker), |_, _, member, _| member.consumed.load(Acquire) == 0).filter(|&fresh| fresh)?;
+    let current = Lower { at, compared: false, operands: None, initiator: None, decoded: None, bind: [Bind::Absent; 2] };
     Some(DrawScope(LOWER.with(|lower| lower.replace(Some(current)))))
 }
 
@@ -1840,18 +1946,20 @@ impl FieldCounts {
         self.witness.store(0, Relaxed);
     }
 
-    fn compare(&self, expected: Read<Value>, actual: Read<Value>, witness: bool, track_old: bool) -> Read<()> {
+    fn compare(&self, expected: Read<Value>, actual: Read<Value>, witness: bool, track_old: bool) -> FieldVerdict {
         if witness { self.witness.store(1, Relaxed); }
         if track_old && actual.is_err() { self.old_missing.fetch_add(1, Relaxed); }
-        match (expected, actual) {
+        let different = match (expected, actual) {
             (Ok(expected), Ok(actual)) => {
-                let count = if expected == actual { &self.equal } else { &self.different };
+                let different = expected != actual;
+                let count = if different { &self.different } else { &self.equal };
                 count.fetch_add(1, Relaxed);
+                different
             }
-            (Err(why), _) => { self.missing[why.index()].fetch_add(1, Relaxed); }
-            (Ok(_), Err(_)) => {}
-        }
-        expected.map(|_| ())
+            (Err(why), _) => { self.missing[why.index()].fetch_add(1, Relaxed); false }
+            (Ok(_), Err(_)) => false,
+        };
+        FieldVerdict { readable: expected.map(|_| ()), different }
     }
 }
 
@@ -1889,9 +1997,9 @@ fn fields(pool: &Pool, walk: &Walk, member: &Member, run: &Run, lower: Lower, dr
     let mut readable = Ok(());
     let mut different = false;
     let mut record = |i: usize, expected, actual, witness| {
-        different |= matches!((expected, actual), (Ok(predicted), Ok(decoded)) if predicted != decoded);
         let result = pool.fields[i].compare(expected, actual, witness, track_old_coverage(i));
-        readable = readable.and(result);
+        readable = readable.and(result.readable);
+        different |= result.different;
     };
     record(0, pass.and_then(pass_colours), colours.map(Value::Formats).ok_or(Gap::Lower), false);
     record(1, pass.map(|pass| if pass.depth == 0 { Value::Absent }
@@ -2005,25 +2113,37 @@ pub(in crate::gpu) fn compare_draw(draw: DrawEvidence) {
     let Some(lower) = LOWER.with(|lower| lower.get()) else { return; };
     let _cost = PacketTimer::start(Phase::PacketHandover, epoch());
     with_draw(lower.at, None, |pool, walk, member, run| {
-        if draw.clear_substitution {
-            pool.totals.reach.clear_substitution.fetch_add(1, Relaxed);
-            return;
+        if compare_member(pool, walk, member, run, lower, draw) {
+            LOWER.with(|local| local.set(Some(Lower { compared: true, ..lower })));
         }
-        if member.consumed { return; }
-        member.consumed = true;
-        LOWER.with(|local| local.set(Some(Lower { compared: true, ..lower })));
-        let words = lower.operands.and_then(|operands| operands.words);
-        let cull_loss = uses_compacted_indices(walk.values.compacted_indices, draw.index, words);
-        note_bindings(pool, member, run, cull_loss);
-        pool.totals.handed_over.fetch_add(1, Relaxed);
-        let verdict = {
-            let _cost = PacketTimer::start(Phase::PacketCompare, walk.epoch);
-            fields(pool, walk, member, run, lower, draw)
-        };
-        member.readable = verdict.readable.is_ok();
-        member.verified = member.readable && !verdict.different;
-        note_member_readability(pool, walk.caller_rva, verdict.readable);
     });
+}
+
+fn compare_member(pool: &Pool, walk: &Walk, member: &Member, run: &Run, lower: Lower, draw: DrawEvidence) -> bool {
+    if draw.clear_substitution {
+        pool.totals.reach.clear_substitution.fetch_add(1, Relaxed);
+        return false;
+    }
+    if member.consumed.compare_exchange(0, MEMBER_CLAIMED, AcqRel, Acquire).is_err() {
+        pool.totals.reach.double_claims.fetch_add(1, Relaxed);
+        return false;
+    }
+    let words = lower.operands.and_then(|operands| operands.words);
+    let cull_loss = uses_compacted_indices(walk.values.compacted_indices, draw.index, words);
+    note_bindings(pool, lower.bind, run, cull_loss);
+    pool.totals.handed_over.fetch_add(1, Relaxed);
+    let verdict = {
+        let _cost = PacketTimer::start(Phase::PacketCompare, walk.epoch);
+        fields(pool, walk, member, run, lower, draw)
+    };
+    let mut flags = MEMBER_CLAIMED;
+    if verdict.readable.is_ok() {
+        flags |= MEMBER_READABLE;
+        if !verdict.different { flags |= MEMBER_VERIFIED; }
+    }
+    member.consumed.store(flags, Release);
+    note_member_readability(pool, walk.caller_rva, verdict.readable);
+    true
 }
 
 fn note_member_readability(pool: &Pool, caller_rva: u32, readable: Read<()>) {
@@ -2044,7 +2164,7 @@ fn note_member_readability(pool: &Pool, caller_rva: u32, readable: Read<()>) {
     }
 }
 
-// TRACE-PASS-SETUP §1d: direct rel32 scan to +0x912080 found 116
+// TRACE-PASS-SETUP Â§1d: direct rel32 scan to +0x912080 found 116
 // caller returns. Allow the missing return (117); 512 slots (4.38x).
 const CALLERS: usize = 512;
 
@@ -2213,6 +2333,13 @@ fn share(readable: u64, members: u64) -> f64 {
     if members == 0 { 0.0 } else { readable as f64 / members as f64 }
 }
 
+pub(super) fn render_memory(out: &mut String, label: &str) {
+    let Some(pool) = POOL.get() else { return; };
+    let batches_live = pool.batches_live.load(Acquire);
+    let batches_live_high = pool.batches_live_high.load(Relaxed);
+    let _ = writeln!(out, "NPASS PACKET_MEM label={label} batches_live={batches_live} batches_live_high={batches_live_high}");
+}
+
 pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, comparison: &str, clean: bool) {
     let Some(pool) = POOL.get() else { return; };
     let totals = &pool.totals;
@@ -2347,22 +2474,23 @@ pub(in crate::gpu) fn consume_bindings(
     waited_vs: Option<u64>, waited_ps: Option<u64>, forward_at_wait: u64,
 ) {
     if !lower_active() { return; }
-    let Some(lower) = LOWER.with(|value| value.get()) else { return; };
+    let Some(mut lower) = LOWER.with(|value| value.get()) else { return; };
     let _cost = PacketTimer::start(Phase::PacketHandover, epoch());
-    with_draw(lower.at, None, |pool, _, member, run| {
+    with_draw(lower.at, None, |pool, _, _, run| {
         let Ok(root) = run.root else { return; };
         if root.guards.contains(&Guard::Stale) || !root.guards.contains(&Guard::Consumed) { return; }
         let same_generation = forward_at_wait == crate::gpu::forward::generation();
         let stages = [(Some(vs), waited_vs.filter(|_| same_generation)), (ps, waited_ps.filter(|_| same_generation))];
         let memory = Memory::current().for_site(pool, ReadSite::BindDestination);
-        // TRACE-5A §2: the proven constants slices and the captured 0x2d0-byte resource table.
+        // TRACE-5A Â§2: the proven constants slices and the captured 0x2d0-byte resource table.
         for (i, (bit, regions)) in [(1, &[(0x2a0, 16), (0x978, 4)][..]), (8, &[(0, 0x2d0)][..])]
             .into_iter().enumerate()
         {
-            let Ok(selection) = root.selection else { member.bind[i] = Bind::Unreadable; continue; };
+            let Ok(selection) = root.selection else { lower.bind[i] = Bind::Unreadable; continue; };
             if selection & (1 << bit) == 0 { continue; }
-            member.bind[i] = root.destinations[i].map_or(Bind::Unreadable, |base| bind_compare(base, regions, stages, &memory));
+            lower.bind[i] = root.destinations[i].map_or(Bind::Unreadable, |base| bind_compare(base, regions, stages, &memory));
         }
+        LOWER.with(|value| value.set(Some(lower)));
     });
 }
 
@@ -2374,7 +2502,7 @@ fn uses_compacted_indices(compacted: Option<u64>, index: Option<(u64, u32)>, wor
     instances != 0 && start.checked_add(bytes).is_some() && super::readers::in_compacted(start, bytes, compacted)
 }
 
-fn note_bindings(pool: &Pool, member: &Member, run: &Run, cull_loss: bool) {
+fn note_bindings(pool: &Pool, bindings: [Bind; 2], run: &Run, cull_loss: bool) {
     let root = run.root.and_then(|root| {
         if root.guards.contains(&Guard::Stale) { return Err(Gap::RootStale); }
         root.guards.contains(&Guard::Consumed).then_some(root).ok_or(Gap::Read)
@@ -2384,7 +2512,7 @@ fn note_bindings(pool: &Pool, member: &Member, run: &Run, cull_loss: bool) {
         if pool.root_address.compare_exchange(0, root.address, Relaxed, Relaxed).is_ok() {
             pool.root_words.store(u64::from(root.words[0]) | (u64::from(root.words[1]) << 32), Relaxed);
         }
-        for (i, (bit, value)) in [1, 8].into_iter().zip(member.bind).enumerate() {
+        for (i, (bit, value)) in [1, 8].into_iter().zip(bindings).enumerate() {
             if root.selection.is_ok_and(|selection| selection & (1 << bit) == 0) { continue; }
             let row = match value {
                 Bind::Guest => {
@@ -2448,18 +2576,173 @@ pub(super) fn install() -> usize { POOL.get_or_init(Pool::new).bytes() }
 mod tests {
     use super::*;
 
+    fn fixture_member(draw: u64, flags: u8) -> Member {
+        Member { draw, offset: 0, modifier: 0, base: Ok(0), record: Ok([0; 5]),
+            run: 0, settled: Ok(()), consumed: AtomicU8::new(flags) }
+    }
+
+    // Epoch used only by the fixture lookup. The real arm gate stays off.
+    const FIXTURE_EPOCH: u64 = 97;
+    const FIXTURE_ORDINAL: usize = 7;
+
+    fn add_worker_walk(pool: &Pool, batch: &mut PendingBatch, who: u64, start: u64, count: usize) -> usize {
+        pool.producer(who, true, |index, state| {
+            let end = start + count as u64 * 20;
+            let bounds = Bounds { begin: start, cursor: start, ceiling: end, end };
+            let id = pool.reserve(index, state, Walk { epoch: FIXTURE_EPOCH, bounds, span_end: end,
+                hash: start, caller_rva: SPOT, ..Default::default() }).unwrap();
+            let slot = &pool.slots[id];
+            unsafe { (&mut *slot.runs.get())[0].write(Run::default()); }
+            for j in 0..count { assert!(pool.append(id, fixture_member(start + j as u64 * 20, 0))); }
+            state.open = None;
+            slot.state.store(CLAIMED, Release);
+            let walk = unsafe { (*slot.walk.get()).assume_init_ref() };
+            batch.push(pool, id, walk, (FIXTURE_ORDINAL, start, end));
+            id
+        }).unwrap()
+    }
+
+    fn fixture_origin(batch: &Batch) -> Origin {
+        Origin { batch: Arc::clone(batch.0.as_ref().unwrap()), ordinal: FIXTURE_ORDINAL }
+    }
+
+    fn fixture_compare(at: u64, fail_hash: Option<u64>, worker: bool) -> bool {
+        with_current_draw(at, FIXTURE_EPOCH, Some(worker), |walk| {
+            if fail_hash == Some(walk.hash) { Err(Gap::Read) } else { Ok(walk.hash) }
+        }, |pool, walk, member, run| {
+            if member.consumed.load(Acquire) != 0 { return false; }
+            let lower = Lower { at, compared: false, operands: None, initiator: None, decoded: None, bind: [Bind::Absent; 2] };
+            compare_member(pool, walk, member, run, lower, DrawEvidence::cached(None))
+        }).unwrap_or(false)
+    }
+
+    #[test]
+    fn worker_packet_origin_reaches_compare() {
+        let pool = POOL.get_or_init(Pool::new);
+        let mut pending = PendingBatch::default();
+        let id = add_worker_walk(pool, &mut pending, 201, 0x1000, 1);
+        let batch = pending.publish(pool);
+        let origin = fixture_origin(&batch);
+        std::thread::spawn(move || {
+            assert!(!fixture_compare(0x1000, None, true));
+            let _buffer = origin.worker();
+            assert!(fixture_compare(0x1000, None, true));
+        }).join().unwrap();
+        let member = unsafe { (&*pool.slots[id].members.get())[0].assume_init_ref() };
+        assert_eq!(member.consumed.load(Acquire), MEMBER_CLAIMED);
+    }
+
+    #[test]
+    fn worker_packet_disjoint_members_handover_once_for_1000_rounds() {
+        use std::sync::mpsc::{channel, sync_channel};
+        let pool = POOL.get_or_init(Pool::new);
+        let start = 0x2000;
+        let (done, completed) = channel();
+        let workers = (0..4).map(|worker| {
+            let (send, receive) = sync_channel::<Origin>(0);
+            let done = done.clone();
+            let task = std::thread::spawn(move || {
+                for origin in receive {
+                    let count = {
+                        let _buffer = origin.worker();
+                        (worker..176).step_by(4).filter(|&index| {
+                            fixture_compare(start + index as u64 * 20, None, true)
+                        }).count()
+                    };
+                    done.send(count).unwrap();
+                }
+            });
+            (send, task)
+        }).collect::<Vec<_>>();
+        for _ in 0..1000 {
+            let mut pending = PendingBatch::default();
+            let id = add_worker_walk(pool, &mut pending, 202, start, 176);
+            let batch = pending.publish(pool);
+            for (send, _) in &workers { send.send(fixture_origin(&batch)).unwrap(); }
+            assert_eq!((0..4).map(|_| completed.recv().unwrap()).sum::<usize>(), 176);
+            let members = unsafe { &(&*pool.slots[id].members.get())[..176] };
+            assert!(members.iter().all(|member| {
+                unsafe { member.assume_init_ref() }.consumed.load(Acquire) == MEMBER_CLAIMED
+            }));
+        }
+        for (send, task) in workers { drop(send); task.join().unwrap(); }
+        assert_eq!(pool.totals.reach.double_claims.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn worker_packet_origin_keeps_slots_after_queue_drops() {
+        let pool = POOL.get_or_init(Pool::new);
+        let mut pending = PendingBatch::default();
+        let id = add_worker_walk(pool, &mut pending, 203, 0x3000, 1);
+        let batch = pending.publish(pool);
+        let origin = fixture_origin(&batch);
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let worker_barrier = &barrier;
+            scope.spawn(move || {
+                let _buffer = origin.worker();
+                drop(origin);
+                worker_barrier.wait();
+                worker_barrier.wait();
+                assert!(fixture_compare(0x3000, None, true));
+            });
+            barrier.wait();
+            drop(batch);
+            assert_eq!(pool.slots[id].state.load(Acquire), CLAIMED);
+            barrier.wait();
+        });
+        assert_eq!(pool.slots[id].state.load(Acquire), FREE);
+    }
+
+    #[test]
+    fn worker_packet_replayed_draw_hands_over_once() {
+        let pool = POOL.get_or_init(Pool::new);
+        let mut pending = PendingBatch::default();
+        add_worker_walk(pool, &mut pending, 204, 0x4000, 1);
+        let batch = pending.publish(pool);
+        let _buffer = batch.buffer(FIXTURE_ORDINAL).unwrap();
+        assert!(fixture_compare(0x4000, None, false));
+        assert!(!fixture_compare(0x4000, None, false));
+    }
+
+    #[test]
+    fn worker_packet_hash_failure_is_local_to_one_packet() {
+        let pool = POOL.get_or_init(Pool::new);
+        let mut pending = PendingBatch::default();
+        let starts = [0x5000, 0x6000, 0x7000];
+        let ids = starts.map(|start| add_worker_walk(pool, &mut pending, 205, start, 12));
+        let batch = pending.publish(pool);
+        let origin = fixture_origin(&batch);
+        std::thread::scope(|scope| {
+            for worker in 0..4 {
+                let origin = origin.clone();
+                scope.spawn(move || {
+                    let _buffer = origin.worker();
+                    for (i, start) in starts.into_iter().enumerate() {
+                        for j in (worker..12).step_by(4) {
+                            assert_eq!(fixture_compare(start + j as u64 * 20, Some(starts[0]), true), i != 0);
+                        }
+                    }
+                });
+            }
+        });
+        for (i, id) in ids.into_iter().enumerate() {
+            let members = unsafe { &(&*pool.slots[id].members.get())[..12] };
+            for member in members {
+                let flags = unsafe { member.assume_init_ref() }.consumed.load(Acquire);
+                assert_eq!(flags, if i == 0 { 0 } else { MEMBER_CLAIMED });
+            }
+        }
+    }
+
     #[test]
     fn walk_requires_every_member_to_be_readable_and_verified() {
         let totals = Totals::default();
-        let good = Member {
-            draw: 1, offset: 0, modifier: 0, base: Ok(0), record: Ok([0; 5]), run: 0,
-            settled: Ok(()), consumed: true, readable: true, verified: true, bind: [Bind::Absent; 2],
-        };
-        let different = Member { verified: false, ..good };
-        let untouched = Member { consumed: false, readable: false, verified: false, ..good };
-        note_completed_walk(&totals, &[MaybeUninit::new(good), MaybeUninit::new(untouched)]);
-        note_completed_walk(&totals, &[MaybeUninit::new(good), MaybeUninit::new(different)]);
-        note_completed_walk(&totals, &[MaybeUninit::new(good)]);
+        let member = |flags| MaybeUninit::new(fixture_member(1, flags));
+        let good = MEMBER_CLAIMED | MEMBER_READABLE | MEMBER_VERIFIED;
+        note_completed_walk(&totals, &[member(good), member(0)]);
+        note_completed_walk(&totals, &[member(good), member(MEMBER_CLAIMED | MEMBER_READABLE)]);
+        note_completed_walk(&totals, &[member(good)]);
         assert_eq!(totals.freed.load(Relaxed), 1);
         assert_eq!(totals.fully_readable.load(Relaxed), 2);
         assert_eq!(totals.fully_verified.load(Relaxed), 1);
@@ -2571,7 +2854,7 @@ mod tests {
         assert_eq!(expected, [front, back]);
         let counts = FieldCounts::new();
         for pair in [[front, back], [back, front]] {
-            assert_eq!(counts.compare(Ok(Value::Pair(expected)), Ok(Value::Pair(pair)), false, false), Ok(()));
+            assert_eq!(counts.compare(Ok(Value::Pair(expected)), Ok(Value::Pair(pair)), false, false).readable, Ok(()));
         }
         assert_eq!(counts.equal.load(Relaxed), 1);
         assert_eq!(counts.different.load(Relaxed), 1);
@@ -2585,7 +2868,7 @@ mod tests {
             let open = read_open(&pool, &memory, 0, 0, 0, Err(Gap::PassSetup), preset_hook);
             let fields = [const { FieldCounts::new() }; FIELD_NAMES.len()];
             let value = Ok(Value::u32(0));
-            assert_eq!(fields[27].compare(value, value, open.witness_label, false), Ok(()));
+            assert_eq!(fields[27].compare(value, value, open.witness_label, false).readable, Ok(()));
             let mut text = String::new();
             render_fields(&mut text, "K", &fields, "", false);
             for i in [23, 24, 25, 26, 29] {
@@ -2627,7 +2910,7 @@ mod tests {
             pass: Ok(pass), preset: Ok(()), stencil: Ok(None), polygon: Ok(0), ..Default::default()
         }, ..Default::default() };
         let member = Member { draw: 1, offset: 0, modifier: 0, base: Ok(1), record: Ok([0; 5]),
-            run: 0, settled: Ok(()), consumed: false, readable: false, verified: false, bind: [Bind::Absent; 2] };
+            run: 0, settled: Ok(()), consumed: AtomicU8::new(0) };
         let vertex = PacketHeader {
             entry: 1, hash: 1, complete: true, instance: Some(0), wave: Some(64),
             inputs: None, colors: None, early: None,
@@ -2647,7 +2930,7 @@ mod tests {
             pixel_inputs: Some(0), pixel_exports: Some([0; 8]), pixel_early: Some(false),
             root: [None; 2], viewport: [0; 2], scissor: None,
         };
-        let lower = Lower { at: 1, compared: false, operands: None, initiator: None, decoded: Some(decoded) };
+        let lower = Lower { at: 1, compared: false, operands: None, initiator: None, decoded: Some(decoded), bind: [Bind::Absent; 2] };
         let draw = DrawEvidence::cached(None);
         let readable = fields(&pool, &walk, &member, &run, lower, draw).readable;
         assert_eq!(readable, Err(Gap::Header));
@@ -2686,10 +2969,10 @@ mod tests {
             selection: Ok(0), destinations: [None; 2] };
         let run = Run { root: Ok(root), ..Default::default() };
         let member = Member { draw: 1, offset: 0, modifier: 0, base: Ok(1), record: Ok([0; 5]),
-            run: 0, settled: Ok(()), consumed: false, readable: false, verified: false, bind: [Bind::Absent; 2] };
+            run: 0, settled: Ok(()), consumed: AtomicU8::new(0) };
         let compacted = Some(0x1000);
         let words = Some([2, 1, 0, 0, 0]);
-        note_bindings(&pool, &member, &run, uses_compacted_indices(compacted, Some((0x800, 2)), words));
+        note_bindings(&pool, [Bind::Absent; 2], &run, uses_compacted_indices(compacted, Some((0x800, 2)), words));
         let mut text = String::new();
         render_bindings(&pool, "K", &mut text);
         assert!(text.contains("members=1 readable=1 not_readable=0 reason=root_words "));
@@ -2699,7 +2982,7 @@ mod tests {
         assert!(!uses_compacted_indices(compacted, index, None));
         assert!(!uses_compacted_indices(compacted, index, Some([0, 1, 0, 0, 0])));
         let run_without_root = Run::default();
-        note_bindings(&pool, &member, &run_without_root, uses_compacted_indices(compacted, index, words));
+        note_bindings(&pool, [Bind::Absent; 2], &run_without_root, uses_compacted_indices(compacted, index, words));
         text.clear();
         render_bindings(&pool, "K", &mut text);
         assert!(text.contains("members=1 readable=0 not_readable=1 reason=cull_output destinations=1 destinations_failed=1 "));
@@ -2771,7 +3054,7 @@ mod tests {
                         (argument_words(&memory, base, 0)? == words).then_some(()).ok_or(Gap::Settled)
                     });
                     assert!(pool.append(id, Member { draw: 0x1000, offset: 0, modifier: 0, base, record,
-                        run: 0, settled, consumed: false, readable: false, verified: false, bind: [Bind::Absent; 2] }));
+                        run: 0, settled, consumed: AtomicU8::new(0) }));
                     state.open = None;
                     pool.release(id);
                     settled
@@ -2804,7 +3087,7 @@ mod tests {
             Some(())
         };
         let memory = Memory::fixture(&copy);
-        let mut batch = Batch::default();
+        let mut batch = PendingBatch::default();
         let mut attempt = |who, start, stale, bad_hash, oversize| {
             pool.producer(who, true, |i, producer| {
                 let bounds = Bounds { begin: if stale { 0x1010 } else { 0x1000 }, end: 0x2000,
@@ -2813,7 +3096,7 @@ mod tests {
                 let id = pool.reserve(i, producer, Walk { producer: who, bounds, span_end: start + 20,
                     hash: if bad_hash { hash ^ 1 } else { hash }, cb: 0x5000, ..Default::default() }).unwrap();
                 assert!(pool.append(id, Member { draw: start, offset: 0, modifier: 0, base: Ok(0x8000),
-                    record: Ok([0; 5]), run: 0, settled: Err(Gap::Unmatched), consumed: false, readable: false, verified: false, bind: [Bind::Absent; 2] }));
+                    record: Ok([0; 5]), run: 0, settled: Err(Gap::Unmatched), consumed: AtomicU8::new(0) }));
                 producer.open = None;
                 pool.close(id);
                 let slot = &pool.slots[id];
@@ -2837,6 +3120,29 @@ mod tests {
         assert!(!attempt(4, 0x1200, true, false, false));
         assert!(!attempt(4, 0x1200, false, false, true));
         assert!(attempt(4, 0x1300, false, false, false));
+
+        let mut batch = PendingBatch::default();
+        let start = 0x1100;
+        let hash = span_hash(&memory, start, start + 20).unwrap();
+        let mut try_overlap = |who, hash| pool.producer(who, true, |index, producer| {
+            let bounds = Bounds { begin: 0x1000, end: 0x2000, cursor: start, ceiling: 0x1fff };
+            let id = pool.reserve(index, producer, Walk {
+                producer: who, bounds, span_end: start + 20, hash, cb: 0x5000, ..Default::default()
+            }).unwrap();
+            assert!(pool.append(id, fixture_member(start, 0)));
+            producer.open = None;
+            pool.close(id);
+            assert!(pool.slots[id].claim_closed());
+            pool.mark_unready(id);
+            let walk = unsafe { (*pool.slots[id].walk.get()).assume_init_ref() };
+            try_match(&pool, id, walk, &mut batch, &[(0x1000, 1024)], false, &memory)
+        }).unwrap();
+        assert!(try_overlap(5, hash));
+        assert!(!try_overlap(6, hash ^ 1));
+        batch.prune_overlaps(&pool);
+        let good = batch.first.unwrap().get() - 1;
+        unsafe { (*pool.slots[good].sealed.get()).assume_init_drop(); }
+        pool.release(good);
     }
 
     #[test]
@@ -2847,7 +3153,7 @@ mod tests {
             pool.producer(who, true, |index, producer| {
                 let id = pool.reserve(index, producer, Walk { producer: who, ..Default::default() }).unwrap();
                 assert!(pool.append(id, Member { draw: draw as u64, offset: 0, modifier: 0, base: Ok(1), record: Ok([0; 5]),
-                    run: 0, settled: Ok(()), consumed: false, readable: false, verified: false, bind: [Bind::Absent; 2] }));
+                    run: 0, settled: Ok(()), consumed: AtomicU8::new(0) }));
                 producer.open = None;
                 pool.close(id);
             }).unwrap();

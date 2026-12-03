@@ -4085,6 +4085,7 @@ impl Cp {
 
     pub(super) fn run_observed_share(&mut self, from: u64, to: u64, run: &super::par::Run, chunk: usize, share: usize) -> Option<u64> {
         let _native = run.native_origin.as_ref().map(super::native_pass::span::OriginGuard::worker);
+        let _packet = run.packet_origin.as_ref().map(super::native_pass::packet::Origin::worker);
         let _origin = if obs::enabled(obs::group::LOWER) {
             run.observe_origin.map(|origin| origin.share(from, to, run.id, super::par::part_of(run, chunk, share)))
         } else {
@@ -6559,6 +6560,8 @@ impl Cp {
             run.observe_origin = obs::lower::Origin::current().map(obs::lower::Origin::for_share);
         }
         run.native_origin = super::native_pass::span::current_origin();
+        // par_plan bounds every chunk by this fetch's command buffer end.
+        run.packet_origin = super::native_pass::packet::current_origin();
         run.timed = true;
         run.expect = expect.into_boxed_slice();
         let mut approved: Vec<u64> = passed.iter().map(|w| w.0).chain(own_waits.iter().copied()).collect();
@@ -9422,6 +9425,7 @@ impl Cp {
         let mut end = addr + 4 * size as u64;
         let mut chain = None;
         let mut native_chain = None;
+        let mut packet_chain = None;
         if self.shape() {
             crate::info!("cb shape: enter {addr:#x} ({size} dwords), depth {}, next in submission {}{}", self.depth, self.next_in_submission, self.held_tag());
         }
@@ -10031,6 +10035,9 @@ impl Cp {
                 Flow::Next => cur = next,
                 Flow::Skip(d) => cur = next + 4 * d as u64,
                 Flow::Chain(a, s, parent) => {
+                    if packet_chain.is_none() {
+                        packet_chain = super::native_pass::packet::suspend_origin();
+                    }
                     if native_chain.is_none() {
                         native_chain = super::native_pass::span::OriginGuard::unproved_child();
                     }
@@ -10113,6 +10120,7 @@ impl Cp {
     }
 
     fn run_indirect(&mut self, base: u64, size: u32) {
+        let _packet = super::native_pass::packet::suspend_origin();
         let _native = super::native_pass::span::OriginGuard::unproved_child();
         let _root = if obs::enabled(obs::group::LOWER) {
             obs::lower::Origin::current().map(|o| o.indirect(base, size, obs::current()))

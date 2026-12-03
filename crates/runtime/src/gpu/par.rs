@@ -157,6 +157,7 @@ pub struct Run {
     pub(super) observe_origin: Option<super::native_observe::lower::Origin>,
     pub(super) handover_bounds: bool,
     pub(super) native_origin: Option<super::native_pass::span::Invocation>,
+    pub(super) packet_origin: Option<super::native_pass::packet::Origin>,
     /// Chunk i: its start state (taken by the worker that records it), its
     /// first packet and the packet after it.
     chunks: Vec<(Mutex<Option<Box<ChunkState>>>, u64, u64)>,
@@ -590,6 +591,7 @@ impl Run {
             observe_origin: None,
             handover_bounds: false,
             native_origin: None,
+            packet_origin: None,
             chunks: chunks.into_iter().map(|(s, a, b)| (Mutex::new(Some(s)), a, b)).collect(),
             next: AtomicUsize::new(0),
             turn: AtomicUsize::new(0),

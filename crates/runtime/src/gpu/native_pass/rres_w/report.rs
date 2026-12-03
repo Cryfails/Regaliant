@@ -55,7 +55,7 @@ pub(in crate::gpu::native_pass) fn render(out: &mut String, label: &str, view: O
     let us = |ticks: u64| ratio(ticks, hz) * 1e6 / flips.max(1) as f64;
     let (rres_us, old_bind_us, rres_begin_us) = (us(t[TRY_TICKS]), us(t[OLD_TICKS]), us(t[BEGIN_TICKS]));
     let (runs, lookups, dedup_hits) = (t[RUNS], t[LOOKUPS], t[HITS]);
-    let cost_pass = u8::from(hz > 0 && t[OLD_TICKS] > 0 && rres_us <= old_bind_us);
+    let cost_pass = u8::from(hz > 0 && members > 0 && lookups > 0 && t[TRY_TICKS] > 0 && t[OLD_TICKS] > 0 && rres_us <= old_bind_us);
     let _ = writeln!(out, "NPASS RRES_COST label={label} view={view} rres_us={rres_us:.3} old_bind_us={old_bind_us:.3} rres_begin_us={rres_begin_us:.3} members={members} runs={runs} walks={parts} lookups={lookups} dedup_hits={dedup_hits} cost_pass={cost_pass}");
     for (group, row) in GROUPS.into_iter().zip(&PRICE) {
         let [walks, members, ticks] = row.each_ref().map(|c| c.load(Relaxed));

@@ -160,7 +160,7 @@ pub(super) fn index_range(index: Option<(u64, u32, u32)>, record: Option<[u32; 5
 #[derive(Clone, Copy)]
 struct IndexProbe { range: IndexRange, answer: Option<Answer>, compared: bool, different: bool }
 #[derive(Clone, Copy)]
-struct IndexMember { run: usize, range: Result<Option<IndexRange>, Reason> }
+struct IndexMember { run: usize, range_slot: Result<Option<usize>, Reason> }
 struct Scratch {
     units: Box<[Option<Unit>]>,
     index_members: Vec<IndexMember>,
@@ -184,8 +184,7 @@ impl Scratch {
         let mut full = false;
         for (run, range) in index {
             if self.index_members.len() == INDEX_CAP { full = true; break; }
-            self.index_members.push(IndexMember { run, range });
-            if let Ok(Some(range)) = range {
+            let range_slot = range.map(|range| range.map(|range| {
                 if let Some((id, union)) = self.unions.last_mut().filter(|(id, _)| *id == run) {
                     let _ = id;
                     let end = union.range.end().max(range.end());
@@ -194,10 +193,12 @@ impl Scratch {
                 } else {
                     self.unions.push((run, IndexProbe { range, answer: None, compared: false, different: false }));
                 }
-                if !self.ranges.iter().any(|p| p.range == range) {
+                self.ranges.iter().position(|p| p.range == range).unwrap_or_else(|| {
                     self.ranges.push(IndexProbe { range, answer: None, compared: false, different: false });
-                }
-            }
+                    self.ranges.len() - 1
+                })
+            }));
+            self.index_members.push(IndexMember { run, range_slot });
         }
         full
     }
@@ -238,7 +239,7 @@ struct Part {
     drawn: bool,
     stopped: bool,
     repeat: bool,
-    member_index: Option<IndexRange>,
+    member_index: Option<usize>,
     member_union: Option<(usize, bool)>,
     vsharps: u64,
     large_vsharps: u64,
@@ -420,7 +421,7 @@ pub(super) fn prepare(exec: Option<&mut Exec>) {
             }
         }
         for member in &s.index_members {
-            if let Err(reason) = member.range {
+            if let Err(reason) = member.range_slot {
                 p.refuse(reason);
                 p.member_refused = true;
                 p.union_refused = true;
@@ -474,8 +475,13 @@ pub(in crate::gpu) fn batch(batch: u64, opened: bool) {
 }
 
 pub(in crate::gpu) fn depth_try(probe: impl FnOnce() -> Answer) {
+    if !LOCAL.with_borrow_mut(|l| {
+        if l.at == 0 { return false; }
+        let Some(p) = l.part.as_mut().filter(|p| !p.moved) else { return false; };
+        p.evidence[DEPTH].resolved |= matches!(p.depth, Some(Ok(_)));
+        p.depth.is_none()
+    }) { return; }
     let generation = crate::gpu::images::LOOKUP_GEN.load(Relaxed);
-    if !LOCAL.with_borrow(|l| l.at != 0 && l.part.as_ref().is_some_and(|p| p.depth.is_none() && !p.moved)) { return; }
     let start = tick();
     let answer = probe();
     LOCAL.with_borrow_mut(|l| {
@@ -485,7 +491,7 @@ pub(in crate::gpu) fn depth_try(probe: impl FnOnce() -> Answer) {
         p.try_ticks += tick().wrapping_sub(start);
         p.lookups += 1;
         match answer {
-            Ok(_) => { CHECK[DEPTH][UNIT_N].fetch_add(1, Relaxed); }
+            Ok(_) => { p.evidence[DEPTH].resolved = true; CHECK[DEPTH][UNIT_N].fetch_add(1, Relaxed); }
             Err(reason) => p.refuse(reason),
         }
     });
@@ -514,7 +520,9 @@ pub(in crate::gpu) fn index_bound(base: u64, bytes: u64, buffer: u64, offset: u6
         let (p, s) = (l.part.as_mut().unwrap(), l.scratch.as_mut().unwrap());
         if p.moved { return; }
         let Some(member) = s.index_members.get(p.last - p.first) else { return; };
-        let Ok(Some(range)) = member.range else { return; };
+        let Ok(Some(slot)) = member.range_slot else { return; };
+        let probe = &s.ranges[slot];
+        let range = probe.range;
         if range.base != base || range.bytes != bytes {
             p.evidence[INDEX].gap = Some(Gap::Missing);
             return;
@@ -524,9 +532,9 @@ pub(in crate::gpu) fn index_bound(base: u64, bytes: u64, buffer: u64, offset: u6
             let delta = base.checked_sub(probe.range.base)?;
             Some(b == buffer && from.checked_add(delta) == Some(offset) && available.saturating_sub(delta) >= bytes)
         };
-        if let Some(equal) = s.ranges.iter().find(|probe| probe.range == range).and_then(eq) {
+        if let Some(equal) = eq(probe) {
             p.evidence[INDEX].compare(equal);
-            p.member_index = Some(range);
+            p.member_index = Some(slot);
         }
         if p.reasons & (1 << Reason::IndexPart as u8) == 0
             && let Some(equal) = s.unions.iter().find(|(run, _)| *run == member.run).and_then(|(_, p)| eq(p))
@@ -557,7 +565,15 @@ pub(in crate::gpu) fn try_unit(key: Key, range_pages: u64, probe: impl FnOnce() 
         let (p, s) = (l.part.as_mut().unwrap(), l.scratch.as_ref().unwrap());
         if p.scratch_full || p.moved { return None; }
         match unit_slot(s, key) {
-            Some((_, true)) => { p.hits += 1; None }
+            Some((i, true)) => {
+                p.hits += 1;
+                match s.units[i].map(|unit| unit.answer) {
+                    Some(Ok(_)) => p.evidence[key.kind].resolved = true,
+                    Some(Err(_)) => p.evidence[key.kind].refused = true,
+                    None => {}
+                }
+                None
+            }
             Some((i, false)) => { p.lookups += 1; Some(i) }
             None => {
                 p.scratch_full = true;
@@ -694,6 +710,11 @@ pub(super) fn finish_member(at: u64) {
         if l.at != at || l.at == 0 { return; }
         l.at = 0;
         let (p, s) = (l.part.as_mut().unwrap(), l.scratch.as_mut().unwrap());
+        if let Some(member) = s.index_members.get(p.last - p.first)
+            && let Ok(Some(slot)) = member.range_slot
+        {
+            p.evidence[INDEX].resolved |= matches!(s.ranges[slot].answer, Some(Ok(_)));
+        }
         for (kind, proof) in p.evidence.iter_mut().enumerate() {
             let row = &CHECK[kind];
             let reason = if p.stopped {
@@ -707,7 +728,7 @@ pub(super) fn finish_member(at: u64) {
                 // sealed resource words with which to prove this equality.
                 Some(if p.repeat_source == Some(p.walk) { Gap::RepeatWords } else { Gap::RepeatOutside })
             } else {
-                proof.gap
+                proof.gap.or_else(|| (proof.resolved && !proof.equal && !proof.different).then_some(Gap::Missing))
             };
             if proof.resolved && !proof.refused { row[RESOLVED].fetch_add(1, Relaxed); }
             if proof.different && p.drawn && !p.stopped && !p.moved {
@@ -726,10 +747,8 @@ pub(super) fn finish_member(at: u64) {
             *proof = Evidence::default();
         }
         if p.drawn && !p.stopped && !p.moved {
-            if let Some(range) = p.member_index.take()
-                && let Some(probe) = s.ranges.iter_mut().find(|probe| probe.range == range)
-            {
-                probe.compared = true;
+            if let Some(slot) = p.member_index.take() {
+                s.ranges[slot].compared = true;
             }
             if let Some((run, equal)) = p.member_union.take()
                 && let Some((_, probe)) = s.unions.iter_mut().find(|(id, _)| *id == run)

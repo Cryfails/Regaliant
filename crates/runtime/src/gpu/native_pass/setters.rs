@@ -14,12 +14,13 @@ pub(in crate::gpu::native_pass) enum Field {
     LogicOp,
     Discard,
     BiasClamp,
+    LineWidth,
 }
 
 impl Field {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Restart, Self::SampleMask, Self::AlphaToCoverage,
-        Self::DepthClamp, Self::LogicOp, Self::Discard, Self::BiasClamp,
+        Self::DepthClamp, Self::LogicOp, Self::Discard, Self::BiasClamp, Self::LineWidth,
     ];
 
     pub(super) const fn name(self) -> &'static str {
@@ -31,6 +32,7 @@ impl Field {
             Self::LogicOp => "logic_op",
             Self::Discard => "rasterizer_discard",
             Self::BiasClamp => "bias_clamp",
+            Self::LineWidth => "line_width",
         }
     }
 
@@ -51,14 +53,19 @@ impl Field {
             Self::LogicOp => (0, "CB_COLOR_CONTROL 0x202, agc_defaults.rs:73; corroborated: the five title writers +0x1d21dea, +0x1d2250d, +0x1d229ca, +0x1d22e2f, +0x1d232f5 all write 0xCC"),
             Self::Discard => (0, "PA_CL_CLIP_CNTL bit 22, agc_defaults.rs:94 (public research table); corroborated: the old core skips a draw with the bit set and the frame draws"),
             Self::BiasClamp => (0, "PA_SU_POLY_OFFSET_CLAMP context 0x2df, agc_defaults.rs:136 (public research table, float +0.0)"),
+            Self::LineWidth => (line_width_bits(0x0000_0008) as u64, "PA_SU_LINE_CNTL context 0x282 (0x28A08), agc_defaults.rs:129 reset 0x00000008. INFERRED width in pixels from Mesa radeonsi si_state.c: WIDTH[15:0] = si_pack_float_12p4(line_width / 2)"),
         }
     }
+}
+
+const fn line_width_bits(word: u32) -> u32 {
+    ((word & 0xffff) as f32 / 8.0).to_bits()
 }
 
 const FIELDS: usize = Field::ALL.len();
 const VALUE_FIELDS: usize = Field::BiasClamp as usize;
 const REGISTERS: [&[&str]; FIELDS] = [
-    &["0x24b", "0x2a5"], &["0x30e", "0x30f"], &["0x2dc"], &["0x003"], &["0x202"], &["0x204"], &["0x2df"],
+    &["0x24b", "0x2a5"], &["0x30e", "0x30f"], &["0x2dc"], &["0x003"], &["0x202"], &["0x204"], &["0x2df"], &["0x282"],
 ];
 
 struct Counts {
@@ -66,6 +73,7 @@ struct Counts {
     violating: [AtomicU64; VALUE_FIELDS],
     clip_pairs: [AtomicU64; 4],
     bias_clamp: AtomicU64,
+    line_width: AtomicU64,
 }
 
 impl Counts {
@@ -75,6 +83,7 @@ impl Counts {
             violating: [const { AtomicU64::new(0) }; VALUE_FIELDS],
             clip_pairs: [const { AtomicU64::new(0) }; 4],
             bias_clamp: AtomicU64::new(0),
+            line_width: AtomicU64::new(0),
         }
     }
 
@@ -92,6 +101,10 @@ impl Counts {
                 self.bias_clamp.fetch_add(1, Relaxed);
                 return;
             }
+            (Space::Ctx, 0x282) => {
+                self.line_width.fetch_add(1, Relaxed);
+                return;
+            }
             (Space::Ctx, 0x204) => {
                 // Print the bits in the order named in the trace: 26 then 27.
                 let pair = ((value >> 25) & 2) | ((value >> 27) & 1);
@@ -106,6 +119,7 @@ impl Counts {
 
     fn read(&self) -> Totals {
         let bias_clamp = self.bias_clamp.load(Relaxed);
+        let line_width = self.line_width.load(Relaxed);
         let mut writes = [[0; 2]; FIELDS];
         let mut violating = [0; FIELDS];
         writes[..VALUE_FIELDS].copy_from_slice(
@@ -114,6 +128,8 @@ impl Counts {
         violating[..VALUE_FIELDS].copy_from_slice(&self.violating.each_ref().map(|word| word.load(Relaxed)));
         writes[Field::BiasClamp as usize][0] = bias_clamp;
         violating[Field::BiasClamp as usize] = bias_clamp;
+        writes[Field::LineWidth as usize][0] = line_width;
+        violating[Field::LineWidth as usize] = line_width;
         Totals { writes, violating, clip_pairs: self.clip_pairs.each_ref().map(|word| word.load(Relaxed)) }
     }
 }
@@ -137,6 +153,7 @@ impl Summary {
         let counts = Counts::new();
         match violation {
             Some(Field::BiasClamp) => counts.bias_clamp.store(1, Relaxed),
+            Some(Field::LineWidth) => counts.line_width.store(1, Relaxed),
             Some(field) => counts.violating[field as usize].store(1, Relaxed),
             None => {}
         }
@@ -207,7 +224,7 @@ pub(super) fn cut(epoch: u64, sequence: u64, first: u64, last: u64) {
         // No old writers can be admitted between the reset and publication.
         if settled {
             for cell in COUNTS.writes.iter().flatten().chain(&COUNTS.violating).chain(&COUNTS.clip_pairs)
-                .chain(std::iter::once(&COUNTS.bias_clamp))
+                .chain([&COUNTS.bias_clamp, &COUNTS.line_width])
             {
                 cell.store(0, Relaxed);
             }
@@ -280,7 +297,13 @@ mod tests {
 
         crate::mem::np12_unarmed_fixture(|address, _| {
             let mut cp = crate::gpu::cp::Cp::new("setter-fixture", false);
-            for (epoch, register, value, hits) in [(1, 0x2df, 0, 1), (2, 0x2e0, 1.0f32.to_bits(), 0)] {
+            for (epoch, field, register, value, hits) in [
+                (1, Field::BiasClamp, 0x2df, 0, 1),
+                (2, Field::BiasClamp, 0x2e0, 1.0f32.to_bits(), 0),
+                (3, Field::LineWidth, 0x282, 0, 1),
+                (4, Field::LineWidth, 0x283, 0, 0),
+                (5, Field::LineWidth, 0x282, 8, 1),
+            ] {
                 // The fixture owns the mapped guest page for the LOAD pair.
                 unsafe { std::ptr::copy_nonoverlapping([register, value].as_ptr(), address as *mut u32, 2); }
                 arm(epoch, true);
@@ -293,9 +316,11 @@ mod tests {
                 summary(false, epoch, true).render(&mut out, "L");
                 assert!(out.is_empty());
                 summary(true, epoch, true).render(&mut out, "L");
-                let row = format!("NPASS SETTER label=L field=bias_clamp regs=0x2df writes={hits} violating={hits} reg_writes=0x2df:{hits}");
+                let name = field.name();
+                let [reg] = REGISTERS[field as usize] else { unreachable!() };
+                let row = format!("NPASS SETTER label=L field={name} regs={reg} writes={hits} violating={hits} reg_writes={reg}:{hits}");
                 assert!(out.lines().any(|line| line == row), "missing {row} in:\n{out}");
-                let total = format!("NPASS SETTER_TOTAL label=L fields=7 violating={hits} windows=1");
+                let total = format!("NPASS SETTER_TOTAL label=L fields=8 violating={hits} windows=1");
                 assert!(out.lines().any(|line| line == total), "missing {total} in:\n{out}");
             }
             stop();
@@ -326,7 +351,7 @@ mod tests {
         counts.write(Space::Ctx, 0x003, 1 << 29);
         counts.write(Space::Ctx, 0x24b, 1);
         assert_eq!(counts.read().clip_pairs, [1; 4]);
-        assert_eq!(counts.read().violating, [1, 1, 1, 1, 1, 1, 0]);
+        assert_eq!(counts.read().violating, [1, 1, 1, 1, 1, 1, 0, 0]);
         assert_eq!(counts.read().writes[Field::LogicOp as usize], [2, 0]);
         assert_eq!(counts.read().writes[Field::Restart as usize], [1, 0]);
     }

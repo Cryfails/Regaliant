@@ -126,17 +126,23 @@ fn check_stream(stream: VertexStream, inline: [u32; 4], ordinary: bool) -> Resul
 
 fn default_word(state: DefaultState, walk: &NativeWalk<'_>, table: &[DefaultRow; 10]) -> Result<u64, NotOwned> {
     let row = table[state as usize];
+    let value = resolve_default(row, walk)?;
+    if !matches!(state, DefaultState::PolygonMode) || !matches!(row.source, DefaultSource::GameWord { .. }) {
+        return Ok(value);
+    }
+    match value {
+        0x40 => Ok(0),
+        0x20 => Ok(1),
+        _ => Err(NotOwned::at(row.field, "polygon_mode_unsupported", 0x902350)),
+    }
+}
+
+fn resolve_default(row: DefaultRow, walk: &NativeWalk<'_>) -> Result<u64, NotOwned> {
     match row.source {
         DefaultSource::GameWord { field, .. } => {
             let word = walk.defaults.iter().find(|word| word.field == field)
                 .ok_or(NotOwned::at(field, "constructor_word_unavailable", 0))?;
-            let value = title(word.value, field)?;
-            if !matches!(state, DefaultState::PolygonMode) { return Ok(value); }
-            match value {
-                0x40 => Ok(0),
-                0x20 => Ok(1),
-                _ => Err(NotOwned::at(field, "polygon_mode_unsupported", 0x902350)),
-            }
+            title(word.value, field)
         }
         DefaultSource::ConsoleReset { value, source } => {
             let reset = super::super::setters::Field::for_state(row.field)
@@ -254,7 +260,8 @@ pub(super) struct DerivedState {
     pub logic_op: Option<vk::LogicOp>,
 }
 
-fn derive_state(s: &WalkState, fixed: FixedState) -> Result<DerivedState, NotOwned> {
+fn derive_state(walk: &NativeWalk<'_>, fixed: FixedState) -> Result<DerivedState, NotOwned> {
+    let s = &walk.state;
     title(s.configured, "pass.attachments.configured")?;
     let attachments = title_or_card(s.attachments, "pass.attachments")?;
     let color_count = title_or_card(s.color_count, "pass.attachments.color_count")?;
@@ -306,7 +313,7 @@ fn derive_state(s: &WalkState, fixed: FixedState) -> Result<DerivedState, NotOwn
         },
         depth_bounds: if fixed.depth_bounds_test { title(s.depth_bounds, "raster.depth_bounds")? }
             else { [0, 1f32.to_bits()] },
-        line_width: title(s.line_width, "dynamic.state.raster.line_width")?,
+        line_width: resolve_default(LINE_WIDTH_DEFAULT, walk)? as u32,
         blend_constants: (color_count > 0).then(|| title(s.blend_constants, "blend.constants")).transpose()?,
         logic_op: (color_count > 0 && fixed.logic_op_enable).then(|| title(s.logic_op, "blend.logic_op")).transpose()?,
     })
@@ -369,7 +376,7 @@ pub(super) fn derive(
     if walk.runs.is_empty() || walk.members.is_empty() {
         return Err(NotOwned::reason("walk_empty"));
     }
-    let state = derive_state(&walk.state, fixed)?;
+    let state = derive_state(walk, fixed)?;
     let mut next = 0;
     let mut last_bit = None;
     let mut a10 = None;

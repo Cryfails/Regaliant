@@ -1,9 +1,13 @@
 use ash::vk;
 
+#[cfg(test)]
 use super::derive::DerivedMember;
-use super::record::{DrawWords, RECORD_BYTES};
+use super::record::RECORD_BYTES;
+#[cfg(test)]
+use super::record::DrawWords;
+#[cfg(test)]
 use super::ring::Uploaded;
-use super::runs::first_run;
+#[cfg(test)]
 use super::walk::Mode;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,39 +74,29 @@ fn w2_index_words(
     Some(words)
 }
 
+#[cfg(test)]
 pub(super) fn draws(
-    mut members: &[DerivedMember],
+    members: &[DerivedMember],
     mode: Mode,
-    limit: u32,
     upload: Uploaded,
     mut emit: impl FnMut(Draw),
 ) -> u64 {
-    let mut calls = 0;
-    while let Some(member) = members.first() {
-        let count = match mode {
+    for member in members {
+        match mode {
             Mode::Expanded => {
                 let (n, instances, first, vertex, instance) = DrawWords(member.words).expanded();
                 emit(Draw::Expanded(n, instances, first, vertex, instance));
-                1
             }
-            Mode::CardRead | Mode::Runs => {
-                let count = if mode == Mode::Runs {
-                    first_run(members, limit)
-                } else {
-                    1
-                };
+            Mode::CardRead => {
                 emit(Draw::Indirect {
                     buffer: upload.indirect,
                     offset: upload.indirect_base + u64::from(member.bit) * RECORD_BYTES as u64,
-                    count,
+                    count: 1,
                 });
-                count as usize
             }
-        };
-        calls += 1;
-        members = &members[count..];
+        }
     }
-    calls
+    members.len() as u64
 }
 
 #[cfg(test)]
@@ -166,7 +160,7 @@ mod tests {
             let members = [DerivedMember { bit: 0, words }];
             let mut expanded = None;
             assert_eq!(
-                draws(&members, Mode::Expanded, 1, Uploaded::default(), |draw| {
+                draws(&members, Mode::Expanded, Uploaded::default(), |draw| {
                     expanded = Some(draw)
                 }),
                 1
@@ -182,7 +176,7 @@ mod tests {
                 ..Uploaded::default()
             };
             assert_eq!(
-                draws(&members, Mode::Runs, 1, upload, |draw| command = Some(draw)),
+                draws(&members, Mode::CardRead, upload, |draw| command = Some(draw)),
                 1
             );
             assert_eq!(

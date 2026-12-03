@@ -603,13 +603,14 @@ impl ReadFailureRow {
 }
 
 struct FaultedPages {
+    read_ok: AtomicU64,
     length: AtomicUsize,
     pages: [AtomicU32; FAULTED_PAGES],
 }
 
 impl FaultedPages {
     fn new() -> Self {
-        Self { length: AtomicUsize::new(0), pages: [const { AtomicU32::new(0) }; FAULTED_PAGES] }
+        Self { read_ok: AtomicU64::new(0), length: AtomicUsize::new(0), pages: [const { AtomicU32::new(0) }; FAULTED_PAGES] }
     }
 
     fn known(&self, start: u64, end: u64) -> Option<u64> {
@@ -627,6 +628,12 @@ impl FaultedPages {
         let length = self.length.load(Relaxed);
         for cell in &self.pages[..length] { cell.store(0, Relaxed); }
         self.length.store(0, Relaxed);
+        self.read_ok.store(0, Relaxed);
+    }
+
+    fn flush_reads(&self, totals: &K2Totals, epoch: u64) {
+        let reads = self.read_ok.swap(0, Relaxed);
+        if reads != 0 { K2Totals::add(&totals.read_ok, epoch, reads as u32); }
     }
 
     fn full(&self) -> bool { self.length.load(Acquire) == self.pages.len() }
@@ -701,7 +708,11 @@ impl K2Totals {
     }
 
     fn increment(cell: &AtomicU64, epoch: u64) {
-        Self::update(cell, epoch, |old| Some(old.saturating_add(1)));
+        Self::add(cell, epoch, 1);
+    }
+
+    fn add(cell: &AtomicU64, epoch: u64, count: u32) {
+        Self::update(cell, epoch, |old| Some(old.saturating_add(count)));
     }
 
     fn complete(&self, epoch: u64, faulted: bool) -> bool {
@@ -756,8 +767,12 @@ impl WalkArmPolicy for K2Access<'_> {
             pages.record(address, self.cap);
         }
         if armed {
-            let counter = if result.is_ok() { &self.totals.read_ok } else { &self.totals.fault };
-            K2Totals::increment(counter, self.epoch);
+            if result.is_ok() && let Some(pages) = self.pages {
+                pages.read_ok.fetch_add(1, Relaxed);
+            } else {
+                let counter = if result.is_ok() { &self.totals.read_ok } else { &self.totals.fault };
+                K2Totals::increment(counter, self.epoch);
+            }
         }
     }
 }
@@ -1126,8 +1141,13 @@ impl Pool {
         self.mark_unready(id);
         let producer = &self.producers[index];
         let was_last = producer.pending.fetch_sub(1, AcqRel) == 1;
-        self.slots[id].batch_owner.store(0, Relaxed);
-        self.slots[id].state.store(FREE, Release);
+        let slot = &self.slots[id];
+        let walk = unsafe { (*slot.walk.get()).assume_init_ref() };
+        if let Some(pages) = slot.faulted_pages(walk) {
+            pages.flush_reads(&self.totals.k2, walk.epoch);
+        }
+        slot.batch_owner.store(0, Relaxed);
+        slot.state.store(FREE, Release);
         if was_last && producer.retired.load(Acquire) != 0 {
             self.release_producer(index);
         }
@@ -3240,9 +3260,37 @@ mod tests {
         assert_eq!(run(&next, 0x4000, 4, None, Err(0x4000)).0, Err(GuestCopyError::Fault));
         assert_eq!(run(&next, 0x4001, 2, None, Ok(())).0, Err(GuestCopyError::Fault));
         assert_eq!(host_copies.get(), 4);
+        assert_eq!(totals.read_ok.load(Relaxed) as u32, 0);
+        pages.flush_reads(&totals, FIXTURE_EPOCH);
+        next_pages.flush_reads(&totals, FIXTURE_EPOCH);
         let mut out = String::new();
         totals.render(&mut out, "K2", cap.peak.load(Relaxed));
         assert_eq!(out, "NPASS PACKET_K2 label=K2 armed_attempts=4 read_ok=2 fault=2 budget_skipped=0 budget=2000 budget_hit=0 faulted_pages_high=1\n");
+    }
+
+    #[test]
+    fn packet_slot_release_folds_armed_reads_for_empty_and_unmatched_walks() {
+        let pool = Pool::new();
+        pool.totals.k2.reset(FIXTURE_EPOCH);
+        let who = 3;
+        pool.producer(who, true, |index, producer| {
+            for count in [0, 1] {
+                let id = pool.reserve(index, producer, Walk {
+                    producer: who, epoch: FIXTURE_EPOCH, armed_ro_reads: true, count, ..Default::default()
+                }).unwrap();
+                let read = pool.slots[id].read_memory(&pool, unsafe {
+                    (*pool.slots[id].walk.get()).assume_init_ref()
+                }, Memory::current());
+                let access = read.k2.unwrap();
+                assert!(matches!(access.choose(0x1000, 0x1001, true), WalkArmChoice::Copy));
+                access.completed(true, Ok(()));
+                producer.open = None;
+                pool.release(id);
+            }
+        }).unwrap();
+        let mut out = String::new();
+        pool.totals.k2.render(&mut out, "K2", 0);
+        assert!(out.contains("armed_attempts=2 read_ok=2 fault=0 budget_skipped=0"));
     }
 
     #[test]

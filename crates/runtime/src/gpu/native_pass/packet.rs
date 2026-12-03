@@ -264,6 +264,58 @@ const PACKET_ONLY: u64 = 1 << 62;
 const WINDOW_BITS: u64 = !(PRESET_SWITCH | PACKET_ONLY);
 
 pub(super) fn only() -> bool { ACTIVE.load(Relaxed) & PACKET_ONLY != 0 }
+pub(super) fn available() -> bool { POOL.get().is_some() }
+
+pub(super) fn arm(epoch: u64, only: bool, preset: bool) {
+    let Some(pool) = POOL.get() else { return; };
+    for cap in [&pool.producer_cap, &pool.pending_cap, &pool.member_cap, &pool.submission_cap, &pool.caller_cap] {
+        cap.reset();
+    }
+    pool.producer_cap.see(pool.live_producers.load(Relaxed));
+    pool.caller_live.store(0, Relaxed);
+    for caller in &pool.callers { caller.reset(); }
+    for field in &pool.fields { field.reset(); }
+    let totals = &pool.totals;
+    for counter in [&totals.opened, &totals.sealed, &totals.members, &totals.readable,
+        &totals.unmatched, &totals.freed, &totals.matched, &totals.hash_equal, &totals.hash_different,
+        &totals.handed_over, &totals.settled_equal, &totals.settled_different, &totals.pass_missing]
+    {
+        counter.store(0, Relaxed);
+    }
+    for (hits, rva) in &pool.loss { hits.store(0, Relaxed); rva.store(0, Relaxed); }
+    for check in &pool.checks { check.store(0, Relaxed); }
+    ACTIVE.store(epoch | if only { PACKET_ONLY } else { 0 } | if preset { PRESET_SWITCH } else { 0 }, Release);
+    super::span::GATE.fetch_or(super::span::PACKET_WALKS, Release);
+}
+
+pub(super) fn stop() {
+    let active = ACTIVE.swap(0, AcqRel) & WINDOW_BITS;
+    if active == 0 { return; }
+    super::span::GATE.fetch_and(!super::span::PACKET_WALKS, Release);
+    let Some(pool) = POOL.get() else { return; };
+    for (index, producer) in pool.producers.iter().enumerate() {
+        if let Some(mut guard) = producer.claim() && let Some(id) = guard.state().open.take() {
+            pool.release(id);
+        }
+        for (j, ready) in producer.ready.iter().enumerate() {
+            let mut bits = ready.load(Acquire);
+            while bits != 0 {
+                let k = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let id = index * PENDING + j * 64 + k;
+                let slot = &pool.slots[id];
+                if !slot.claim_closed() { continue; }
+                let walk = unsafe { (*slot.walk.get()).assume_init_ref() };
+                if walk.epoch == active {
+                    pool.totals.unmatched.fetch_add(1, Relaxed);
+                    pool.totals.freed.fetch_add(walk.count as u64, Relaxed);
+                }
+                pool.release(id);
+            }
+        }
+    }
+}
+
 fn epoch() -> u64 { ACTIVE.load(Relaxed) & WINDOW_BITS }
 
 pub(super) fn setup_wanted(rva: u64, epoch: u64) -> bool {

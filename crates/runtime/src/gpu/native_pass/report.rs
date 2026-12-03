@@ -172,6 +172,7 @@ pub(crate) fn reset() -> Result<(), &'static str> {
     super::order::stop();
     super::setters::stop();
     reader_cost::stop();
+    super::packet::stop();
     super::witness::lower_draw::arm(0);
     EPOCH.store(0, Ordering::Release);
     WALK_ORDER.store(0, Ordering::Relaxed);
@@ -189,6 +190,7 @@ fn arm_settings(label: &str) -> Option<(&'static str, u64, u64, u64, bool, &'sta
         "H" => ("H", 1, 0, 0, false, readers::DEFAULT_OFF),
         "E1" => ("E1", 1, 0, 0, false, readers::DEFAULT_OFF),
         "A2" => ("A2", 0, 0, 8, false, readers::DEFAULT_OFF),
+        "K" => ("K", 1, 0, 1, false, readers::DEFAULT_OFF),
         "L" => ("L", 1, 0, 8, true, readers::DEFAULT_OFF),
         "A3" => ("A3", 0, 0, 8, false, readers::DEFAULT_OFF),
         "P" => ("P", 1, 2, 8, false, readers::DEFAULT_OFF),
@@ -218,6 +220,7 @@ struct ArmOptions {
     reader_proof: bool,
     setters: bool,
     preset_hook: bool,
+    view: Option<u32>,
 }
 
 impl ArmOptions {
@@ -237,6 +240,9 @@ impl ArmOptions {
                 "reader_proof=0" | "reader_proof=1" => options.reader_proof = word.ends_with('1'),
                 "setters" => options.setters = true,
                 "preset_hook" => options.preset_hook = true,
+                word if word.starts_with("view=") => {
+                    options.view = Some(word[5..].parse().map_err(|_| USAGE)?);
+                }
                 _ => return Err(USAGE),
             }
         }
@@ -271,6 +277,9 @@ pub(crate) fn arm<'a>(
     arm_window(label, intervals, words, || [
         tune::native_pass(), tune::core2_rcs(), tune::core2(), tune::native_pass_sample(),
     ], |options| {
+        if matches!(label, "K" | "L") && !super::packet::available() {
+            return Err("packet capture requires DS_NATIVE_PASS_HOOKS=1 at startup");
+        }
         if (label == "L" || options.reader_proof) && readers::registry().is_none() {
             return Err("reader capture requires DS_NATIVE_PASS_HOOKS=1 at startup");
         }
@@ -303,7 +312,9 @@ fn arm_window<'a>(
         (false, false) => reader_disables,
     };
     let mut control = CONTROL.lock();
-    let tunes = current_tunes();
+    let mut tunes = current_tunes();
+    let packet = matches!(label, "K" | "L");
+    if label == "K" && tunes[0..3] == [level, rcs, 0] { tunes[3] = 1; }
     let sample = if reader_capture && tunes[3] == 1 { 1 } else { sample };
     if tunes != [level, rcs, 0, sample] {
         return Err(
@@ -314,8 +325,9 @@ fn arm_window<'a>(
         return Err("npass arm requires the previous window to be reported or reset");
     }
     require_hooks(options)?;
+    if label == "K" && !tune::set("native_pass_sample", 1) { return Err(USAGE); }
     CUTS.get_or_init(|| (0..CUT_SLOTS).map(|_| flightrec::MeasurementSlot::new()).collect());
-    if level == 1 && sample != 0 {
+    if level == 1 && sample != 0 && label != "K" {
         members::prepare();
         super::compare::prepare();
     }
@@ -365,7 +377,7 @@ fn arm_window<'a>(
     if level != 0 {
         hook_stack::arm(epoch as u32);
     }
-    super::statefn::arm(epoch, level);
+    super::statefn::arm(epoch, if label == "K" { 0 } else { level });
     super::setters::arm(epoch, options.setters);
     if seal_order || reader_proof {
         super::order::arm(epoch);
@@ -379,7 +391,8 @@ fn arm_window<'a>(
     if reader_proof { readers::proof::arm(epoch); }
     super::span::fam2::rows::arm(epoch, fam2_rows || cull_join);
     readers::cull::arm(epoch, cull_join);
-    readers::arm(epoch, reader_capture && level == 1, level == 1, reader_disables);
+    if packet { super::packet::arm(epoch, label == "K", options.preset_hook); }
+    readers::arm(epoch, reader_capture && level == 1, level == 1 && label != "K", reader_disables);
     if draw_sites {
         draw_sites::arm(epoch);
     }
@@ -422,7 +435,7 @@ pub(super) fn readers_off(finish: impl FnOnce()) {
 }
 
 pub(crate) const USAGE: &str =
-    "usage: npass reset | npass arm <X|A|H|E1|A2|L|A3|P|A4|O1|O2|O3|S> <8|128> [seal_order=<0|1>] [cull_join=<0|1>] [lower_draw] [fam2_rows] [draw_sites=<0|1>] [reader_proof=<0|1>] [setters] [preset_hook] | npass report | npass switch stream_receipts <0|1> | npass fault_shadow <0|1>";
+    "usage: npass reset | npass arm <X|A|H|E1|A2|K|L|A3|P|A4|O1|O2|O3|S> <8|128> [seal_order=<0|1>] [cull_join=<0|1>] [lower_draw] [fam2_rows] [draw_sites=<0|1>] [reader_proof=<0|1>] [setters] [preset_hook] [view=<n>] | npass report | npass switch stream_receipts <0|1> | npass fault_shadow <0|1>";
 
 fn require_measurement() -> Result<(), &'static str> {
     if flightrec::measurement_owned_by(flightrec::MeasurementOwner::NativePass) {
@@ -658,6 +671,7 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
         let closed = (tally >> WALK_COUNT_BITS) & WALK_COUNT_MASK;
         crate::hle::libs::fiber::report_reinit_address();
         let mem = super::memory::report(window.label, window.epoch);
+        super::packet::stop();
         let result = window.render(eligible, entered, closed);
         reader_cost::stop();
         let mut hook_rows = String::new();
@@ -903,6 +917,10 @@ impl Window {
             class(C_LOOP), class(C_STATE), class(C_FRONT));
         members::render(&mut out, self.label, self.epoch, sampled);
         out.push_str(&comparison);
+        if matches!(self.label, "K" | "L") {
+            let clean = self.reader_capture && !out.lines().any(|line| line.starts_with("NPASS READER_LOSS "));
+            super::packet::render(&mut out, self.label, self.options.view, &comparison, clean);
+        }
         super::fault::render(&mut out, self.label, self.intervals as u64);
         if self.level != 0 {
             super::span::fam2::render(

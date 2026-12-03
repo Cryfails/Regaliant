@@ -97,6 +97,7 @@ pub(super) fn admission(level: u64) {
     if before == after {
         return;
     }
+    if level != 1 { super::packet::stop(); }
     if before != 0 {
         GATE.fetch_and(!(ADMISSION | HANDOVER | WITNESSES), AcqRel);
         handover::set_capture(false);
@@ -1772,6 +1773,7 @@ fn intersects(a: &Range<u64>, b: &Range<u64>) -> bool {
 pub(crate) fn sealing_active(queue: u32, entries: u32) -> bool {
     if queue != crate::gpu::GFX { return false; }
     let gate = GATE.load(Relaxed);
+    if gate & PACKET_WALKS != 0 && super::packet::only() { return false; }
     if gate & (ADMISSION | ACTIVE_WALKS) == 0 {
         return false;
     }

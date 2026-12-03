@@ -351,7 +351,13 @@ const PACKET_ONLY: u64 = 1 << 62;
 const ARMED_RO_READS: u64 = 1 << 61;
 const SITE_TIMERS: u64 = 1 << 60;
 const LEGACY_READS: u64 = 1 << 59;
-const WINDOW_BITS: u64 = !(PRESET_SWITCH | PACKET_ONLY | ARMED_RO_READS | SITE_TIMERS | LEGACY_READS);
+const K2T_OBSERVE: u64 = 1 << 58;
+const WINDOW_BITS: u64 = !(PRESET_SWITCH | PACKET_ONLY | ARMED_RO_READS | SITE_TIMERS | LEGACY_READS | K2T_OBSERVE);
+
+fn k2t_observes(epoch: u64) -> bool {
+    let settings = ACTIVE.load(Relaxed);
+    settings & WINDOW_BITS == epoch && settings & K2T_OBSERVE != 0
+}
 
 pub(super) fn site_timers(epoch: u64) -> bool {
     let active = ACTIVE.load(Relaxed);
@@ -365,7 +371,7 @@ fn armed_ro_reads(settings: u64, epoch: u64) -> bool {
 pub(super) fn only() -> bool { ACTIVE.load(Relaxed) & PACKET_ONLY != 0 }
 pub(super) fn available() -> bool { POOL.get().is_some() }
 
-pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, site_timers: bool, legacy_reads: bool) {
+pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, site_timers: bool, legacy_reads: bool, k2t: bool) {
     let Some(pool) = POOL.get() else { return; };
     for cap in [&pool.producer_cap, &pool.pending_cap, &pool.member_cap, &pool.submission_cap, &pool.caller_cap, &pool.span_draw_cap, &pool.example_cap, &pool.read_failure_cap, &pool.read_sample_cap, &pool.faulted_pages_cap, &pool.pair_list_cap, &pool.settle_span_cap] {
         cap.reset();
@@ -384,7 +390,7 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, si
     {
         counter.store(0, Relaxed);
     }
-    for counter in totals.reach.counters().into_iter().chain(&totals.chunk).chain(&totals.next) { counter.store(0, Relaxed); }
+    for counter in totals.reach.counters().into_iter().chain(&totals.chunk).chain(&totals.next).chain(&totals.settle).chain(&totals.gaps) { counter.store(0, Relaxed); }
     totals.k2.reset(epoch);
     for (hits, rva) in &pool.loss { hits.store(0, Relaxed); rva.store(0, Relaxed); }
     for check in pool.checks.iter().chain(&pool.header_checks) { check.store(0, Relaxed); }
@@ -408,7 +414,8 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, si
         | if preset { PRESET_SWITCH } else { 0 }
         | if armed_ro_reads { ARMED_RO_READS } else { 0 }
         | if site_timers { SITE_TIMERS } else { 0 }
-        | if legacy_reads { LEGACY_READS } else { 0 }, Release);
+        | if legacy_reads { LEGACY_READS } else { 0 }
+        | if k2t { K2T_OBSERVE } else { 0 }, Release);
     super::span::GATE.fetch_or(super::span::PACKET_WALKS, Release);
 }
 
@@ -2157,6 +2164,8 @@ struct Totals {
     handed_over: AtomicU64,
     tallied_walks: AtomicU64,
     pending_at_close: AtomicU64,
+    settle: [AtomicU64; 3],
+    gaps: [AtomicU64; 5],
     settled_equal: AtomicU64,
     settled_different: AtomicU64,
     pass_missing: AtomicU64,
@@ -2758,7 +2767,7 @@ fn try_match(pool: &Pool, id: usize, walk: &Walk, batch: &mut PendingBatch,
     pool.totals.hash_equal.fetch_add(1, Relaxed);
     // Acceptance holds the entire initialized slice exclusively until publication.
     let members = unsafe { std::slice::from_raw_parts_mut(members.as_mut_ptr().cast::<Member>(), members.len()) };
-    settle_members(pool, members, memory, !walk.legacy_reads);
+    settle_members_profiled(pool, members, memory, !walk.legacy_reads, k2t_observes(walk.epoch));
     // Only a verified span can make another verified span ambiguous.
     let mut next = batch.first;
     let mut overlaps = false;
@@ -2792,7 +2801,12 @@ fn settle_member(pool: &Pool, member: &mut Member, after: impl FnOnce() -> Read<
     });
 }
 
+#[cfg(test)]
 fn settle_members(pool: &Pool, members: &mut [Member], memory: &Memory<'_>, bulk: bool) {
+    settle_members_profiled(pool, members, memory, bulk, false);
+}
+
+fn settle_members_profiled(pool: &Pool, members: &mut [Member], memory: &Memory<'_>, bulk: bool, histogram: bool) {
     let settle = memory.for_site(pool, ReadSite::Settle);
     if !bulk {
         for member in members {
@@ -2802,41 +2816,78 @@ fn settle_members(pool: &Pool, members: &mut [Member], memory: &Memory<'_>, bulk
         return;
     }
 
-    // A bit per member in the existing 512-slot table. Repeated bases share
-    // one bulk read even when their draws are interleaved.
-    let mut visited = [0u64; MEMBERS / 64];
-    let mut bytes = [0; SETTLE_SPAN_BYTES];
-    for start in 0..members.len() {
-        if visited[start / 64] & (1 << (start % 64)) != 0 { continue; }
-        let base = members[start].base;
-        let mut min = u32::MAX;
-        let mut max = 0;
-        for member in members[start..].iter().filter(|m| m.base == base && m.record.is_ok()) {
-            min = min.min(member.offset);
-            max = max.max(member.offset);
+    // One u16 index per existing member slot (1,024 B). The sealed
+    // member slice keeps its draw order. The 4,096 B start radius is D32.3.
+    let mut scratch = [0u16; MEMBERS];
+    let mut count = 0;
+    for (index, member) in members.iter_mut().enumerate() {
+        if member.record.is_err() || member.base.is_err() {
+            let base = member.base;
+            settle_member(pool, member, || base.map(|_| unreachable!()));
+        } else {
+            scratch[count] = index as u16;
+            count += 1;
         }
-        let snap = if let Ok(base) = base && min <= max {
-            let span = (u64::from(max) + 20 - u64::from(min)) as usize;
-            if span > pool.settle_span_cap.peak.load(Relaxed) { pool.settle_span_cap.see(span); }
-            if span > bytes.len() {
-                pool.settle_span_cap.hit();
-                None
-            } else {
-                base.checked_add(u64::from(min)).and_then(|at| settle.probe(at, &mut bytes[..span]))
-                    .map(|()| &bytes[..span])
-            }
-        } else { None };
-        for (index, member) in members.iter_mut().enumerate().skip(start).filter(|(_, m)| m.base == base) {
-            visited[index / 64] |= 1 << (index % 64);
+    }
+    let indices = &mut scratch[..count];
+    let key = |index: u16| {
+        let member = &members[index as usize];
+        (member.base.unwrap(), member.offset)
+    };
+    indices.sort_unstable_by_key(|&index| key(index));
+
+    let mut gaps = [0; 5];
+    if histogram {
+        for adjacent in indices.windows(2) {
+            let (base, first) = key(adjacent[0]);
+            let (next_base, next) = key(adjacent[1]);
+            if base != next_base { continue; }
+            let bin = match next - first {
+                0..=1024 => 0, 1025..=4096 => 1, 4097..=8192 => 2, 8193..=16384 => 3, _ => 4,
+            };
+            gaps[bin] += 1;
+        }
+    }
+    let mut bytes = [0u8; SETTLE_SPAN_BYTES];
+    let mut stats = [0; 3];
+    let mut high = 0;
+    let mut rest = &indices[..];
+    while let Some((&first, _)) = rest.split_first() {
+        let start = &members[first as usize];
+        let (base, min) = (start.base.unwrap(), start.offset);
+        let cluster_len = rest.iter().take_while(|&&index| {
+            let member = &members[index as usize];
+            member.base == Ok(base) && member.offset - min <= 4096
+        }).count();
+        let (cluster, tail) = rest.split_at(cluster_len);
+        rest = tail;
+        let last = members[*cluster.last().unwrap() as usize].offset;
+        let len = (last - min) as usize + 20;
+        high = high.max(len);
+        stats[0] += 1;
+        stats[1] += len as u64;
+        stats[2] += cluster_len as u64;
+        let snapshot = if len <= bytes.len() {
+            base.checked_add(u64::from(min)).and_then(|at| settle.probe(at, &mut bytes[..len]))
+                .map(|()| &bytes[..len])
+        } else {
+            pool.settle_span_cap.hit();
+            None
+        };
+        for &index in cluster {
+            let member = &mut members[index as usize];
             let offset = member.offset;
-            settle_member(pool, member, || match snap {
-                Some(data) => {
+            settle_member(pool, member, || {
+                if let Some(data) = snapshot {
                     let at = (offset - min) as usize;
-                    Ok(std::array::from_fn(|i| dword(data, at + i * 4)))
-                }
-                None => argument_words(&settle, base, offset),
+                    Ok(std::array::from_fn(|word| dword(data, at + word * 4)))
+                } else { argument_words(&settle, Ok(base), offset) }
             });
         }
+    }
+    if high > pool.settle_span_cap.peak.load(Relaxed) { pool.settle_span_cap.see(high); }
+    for (counter, value) in pool.totals.settle.iter().zip(stats).chain(pool.totals.gaps.iter().zip(gaps)) {
+        if value != 0 { counter.fetch_add(value, Relaxed); }
     }
 }
 
@@ -3717,6 +3768,14 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, compariso
     render_chunks(out, label, totals, crate::gpu::tune::chunk_steal());
     let [next_index_hits, fallbacks] = totals.next.each_ref().map(load);
     let _ = writeln!(out, "NPASS PACKET_NEXT label={label} next_index_hits={next_index_hits} fallbacks={fallbacks}");
+    let [clusters, cluster_bytes, cluster_members] = totals.settle.each_ref().map(load);
+    let members_per_cluster = if clusters == 0 { "unavailable".to_owned() }
+        else { (cluster_members as f64 / clusters as f64).to_string() };
+    let _ = writeln!(out, "NPASS PACKET_SETTLE label={label} clusters={clusters} cluster_bytes={cluster_bytes} cluster_members={cluster_members} members_per_cluster={members_per_cluster}");
+    if label == "K2T" {
+        let [le_1k, le_4k, le_8k, le_16k, more] = totals.gaps.each_ref().map(load);
+        let _ = writeln!(out, "NPASS PACKET_GAPS label={label} le_1k={le_1k} le_4k={le_4k} le_8k={le_8k} le_16k={le_16k} more={more}");
+    }
     totals.k2.render(out, label, pool.faulted_pages_cap.peak.load(Relaxed));
     totals.profile.render(out, label);
     render_bias_examples(pool, label, out);
@@ -5000,11 +5059,39 @@ mod tests {
     }
 
     #[test]
+    fn np12_settle_clusters() {
+        let order = [(0x1000, 0), (0x9000, 4097), (0x1000, 4096), (0x9000, 0),
+            (0x1000, 4097), (0x1000, 4097), (0x1000, 20_000)];
+        let make = || order.map(|(base, offset)| Member { base: Ok(base), offset,
+            ..fixture_member(u64::from(offset), 0) });
+        for refuse_wide in [false, true] {
+            let copy = |at, out: &mut [u8]| {
+                if refuse_wide && out.len() > 20 { return None; }
+                out.fill(if at >= 0x9000 { 1 } else { 0 });
+                Some(())
+            };
+            let memory = Memory::fixture(&copy);
+            let pool = Pool::new();
+            let reference = Pool::new();
+            let mut clustered = make();
+            let mut scalar = make();
+            settle_members_profiled(&pool, &mut clustered, &memory, true, true);
+            settle_members(&reference, &mut scalar, &memory, false);
+            assert_eq!(clustered.each_ref().map(|m| (m.base.unwrap(), m.offset)), order);
+            assert_eq!(clustered.map(|m| m.settled), scalar.map(|m| m.settled));
+            assert_eq!(pool.totals.settle.each_ref().map(|n| n.load(Relaxed)), [5, 4196, 7]);
+            assert_eq!(pool.totals.gaps.each_ref().map(|n| n.load(Relaxed)), [2, 1, 1, 1, 0]);
+            assert_eq!(pool.settle_span_cap.peak.load(Relaxed), 4116);
+            assert_eq!(pool.settle_span_cap.hits.load(Relaxed), 0);
+        }
+    }
+
+    #[test]
     fn packet_bulk_settle_matches_original_for_sparse_and_oversized_runs() {
-        for (offsets, blocked, capped) in [
-            ([0, 20, 40], None, false),
-            ([0, 20, 100], Some(60), false),
-            ([0, 20, SETTLE_SPAN_BYTES as u32], None, true),
+        for (offsets, blocked) in [
+            ([0, 20, 40], None),
+            ([0, 20, 100], Some(60)),
+            ([0, 20, SETTLE_SPAN_BYTES as u32], None),
         ] {
             let fixture = |at: u64, out: &mut [u8]| {
                 let start = usize::try_from(at.checked_sub(0x1000)?).ok()?;
@@ -5030,7 +5117,7 @@ mod tests {
             assert_eq!(a.map(|m| m.settled), b.map(|m| m.settled));
             assert_eq!(pool.totals.settled_equal.load(Relaxed), baseline.totals.settled_equal.load(Relaxed));
             assert_eq!(pool.totals.settled_different.load(Relaxed), baseline.totals.settled_different.load(Relaxed));
-            assert_eq!(pool.settle_span_cap.hits.load(Relaxed), u64::from(capped));
+            assert_eq!(pool.settle_span_cap.hits.load(Relaxed), 0);
         }
     }
 

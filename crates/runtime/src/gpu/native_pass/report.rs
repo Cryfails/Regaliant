@@ -414,7 +414,7 @@ fn arm_window<'a>(
     if reader_proof { readers::proof::arm(epoch); }
     super::span::fam2::rows::arm(epoch, fam2_rows || cull_join);
     readers::cull::arm(epoch, cull_join);
-    if packet { super::packet::arm(epoch, packet_only, options.preset_hook, options.armed_ro_reads, options.site_timers, options.legacy_reads); }
+    if packet { super::packet::arm(epoch, packet_only, options.preset_hook, options.armed_ro_reads, options.site_timers, options.legacy_reads, label == "K2T"); }
     readers::arm(epoch, reader_capture && level == 1, level == 1 && !packet_only, reader_disables);
     if draw_sites {
         draw_sites::arm(epoch);

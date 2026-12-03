@@ -4,22 +4,30 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use super::super::game::{GameField, GameMemory, TraceId};
 use super::super::span::Mailbox;
 use super::sites::{Abi, Fingerprint, HookArgs, Sites};
-use super::state::{self, Loss, Snapshot};
-use super::GroupStates;
+use super::state::{self, Loss, Snapshot, VersionFields};
+use super::{GroupStates, ProjectedGroups};
 
-pub(in crate::gpu::native_pass) trait GroupState: Copy + Default + PartialEq + Send + 'static {
-    fn get(states: &GroupStates) -> Option<&Self>;
-    fn get_mut(states: &mut GroupStates) -> &mut Self;
+pub(in crate::gpu::native_pass) trait GroupState: VersionFields {
+    fn versions_mut(states: &mut GroupStates) -> &mut Self::Frozen;
+    fn project_state<'a>(states: &GroupStates, cache: &'a ProjectedGroups) -> Option<&'a Self>;
 }
 
 pub(in crate::gpu::native_pass) struct CaptureFailure {
     pub(super) reason: Loss,
     pub(super) state_invalidated: bool,
+    pub(super) encoder: Option<u64>,
+    pub(super) first: bool,
 }
 
 impl From<Loss> for CaptureFailure {
     fn from(reason: Loss) -> Self {
-        Self { reason, state_invalidated: false }
+        Self { reason, state_invalidated: false, encoder: None, first: true }
+    }
+}
+
+impl CaptureFailure {
+    pub(super) fn for_encoder(reason: Loss, encoder: u64) -> Self {
+        Self { encoder: (encoder != 0).then_some(encoder), ..reason.into() }
     }
 }
 
@@ -50,9 +58,9 @@ impl<S: GroupState> Capture<S> {
     }
 
     pub(in crate::gpu::native_pass) fn apply(&self, encoder: u64, event: impl FnOnce(&mut S, u64)) -> Result<(), CaptureFailure> {
-        state::apply(encoder, self.epoch, self.mapping, |states, sequence| {
-            event(S::get_mut(states), sequence);
-        }).map_err(|reason| CaptureFailure { reason, state_invalidated: true })
+        state::apply(encoder, self.epoch, self.mapping, event).map_err(|failure| CaptureFailure {
+            reason: failure.why, state_invalidated: true, encoder: Some(encoder), first: failure.first,
+        })
     }
 
     pub(in crate::gpu::native_pass) fn read<const N: usize>(&self, address: u64) -> Option<[u8; N]> {
@@ -236,15 +244,17 @@ pub(in crate::gpu::native_pass) struct FrozenMember<'a> {
     pub(in crate::gpu::native_pass) entry: &'a Snapshot<GroupStates>,
     pub(in crate::gpu::native_pass) shader_modifier: Option<u64>,
     pub(in crate::gpu::native_pass) indirect: Result<super::indirect::RecordCopy, super::indirect::Failure>,
+    pub(super) groups: ProjectedGroups,
+    pub(super) inherited: ProjectedGroups,
 }
 
 impl FrozenMember<'_> {
     pub(in crate::gpu::native_pass) fn group<S: GroupState>(&self) -> Option<&S> {
-        self.state.values().and_then(S::get)
+        S::project_state(self.state.values(), &self.groups)
     }
 
     pub(in crate::gpu::native_pass) fn inherited<S: GroupState>(&self) -> Option<&S> {
-        self.entry.values().and_then(S::get)
+        S::project_state(self.entry.values(), &self.inherited)
     }
 
     pub(in crate::gpu::native_pass) fn value(&self, field: &Field, result: FieldState<Value>) -> GameField<Value> {

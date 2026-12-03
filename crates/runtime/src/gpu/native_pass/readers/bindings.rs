@@ -43,6 +43,10 @@ pub(super) struct State {
     root: Option<Root>,
 }
 
+super::state::version_fields!(
+    root: Option<Root>,
+);
+
 #[derive(Clone, Copy, PartialEq)]
 struct Root {
     epoch: u64,
@@ -185,7 +189,9 @@ fn return_rva(args: &HookArgs<'_>, capture: &Capture<State>, from_entry: u64) ->
 }
 
 fn capture_root(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), CaptureFailure> {
-    if return_rva(args, capture, 0)? != ROOT_RETURN {
+    if return_rva(args, capture, 0)
+        .map_err(|why| CaptureFailure::for_encoder(why, args.gpr(7)))? != ROOT_RETURN
+    {
         return Ok(());
     }
     let section = args.gpr(13);

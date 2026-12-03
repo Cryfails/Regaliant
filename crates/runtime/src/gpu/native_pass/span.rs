@@ -574,6 +574,7 @@ pub(in crate::gpu) struct Closed {
     pub(in crate::gpu) bytes: Range<u64>,
     pub(super) predicted: Option<ClosedPrediction>,
     pub(super) reader_capture: bool,
+    reader_lifetime: Option<super::readers::Lifetime>,
     pub(super) sample: Option<Sample>,
     pub(super) issues: Vec<Issue>,
     pub(super) issues_full: bool,
@@ -1574,7 +1575,7 @@ fn close_walk(book: &Book, open: &mut Open, meter: Option<ReadMeter>) -> Result<
             construction: Some(construction),
             bytes,
             predicted: None,
-            reader_capture: false,
+            reader_capture: false, reader_lifetime: None,
             sample: None,
             issues: Vec::new(),
             issues_full: false,
@@ -1680,6 +1681,7 @@ fn close_walk(book: &Book, open: &mut Open, meter: Option<ReadMeter>) -> Result<
         bytes,
         predicted: predicted.map(|walk| ClosedPrediction { walk, run_members }),
         reader_capture: open.reader_versions.is_some(),
+        reader_lifetime: open.reader_versions.as_ref().and_then(WalkVersions::lifetime),
         sample: open.sample,
         issues: std::mem::take(&mut open.issues),
         issues_full: open.issues_full,
@@ -1787,6 +1789,12 @@ pub(in crate::gpu) fn seal_submission(
         if hits.next().is_some() || walk.bytes.start < range.start || walk.bytes.end > range.end {
             reject(Reject::Overlap);
             continue;
+        }
+        if let Some(lifetime) = walk.reader_lifetime
+            && super::readers::capture_epoch() == lifetime.epoch
+        {
+            let _cost = cost::reader::PhaseTimer::start(cost::reader::Phase::Retire, lifetime.epoch);
+            super::readers::retire(lifetime);
         }
         if let Some((id, stamp)) = walk.construction {
             if !id.contains_submission(range) || !handover::unsubmitted(id, stamp) {
@@ -1921,7 +1929,7 @@ pub(super) fn fixture_marker(original: u32, ordinal: u32, accepted: Range<u64>, 
         digest: Some(digest),
         walk: Closed {
             id: WalkId { epoch: 0, producer: 2, activation: serial() }, attempt, bytes,
-            construction: None, predicted: None, reader_capture: false, sample: None, issues: Vec::new(),
+            construction: None, predicted: None, reader_capture: false, reader_lifetime: None, sample: None, issues: Vec::new(),
             issues_full: false, members: 0, edited: false, data: DataRanges::default(),
             writer_start: 0, mapping: 0, reset: 0, fam2: None,
         },
@@ -2084,7 +2092,7 @@ pub(super) fn edited_fixture_origin(predicted: PredictedWalk<Option<Projection>>
         id: WalkId { epoch: 0, producer: 2, activation: 3 },
         bytes: bytes.clone(),
         predicted: Some(ClosedPrediction { walk: predicted, run_members: None }),
-        reader_capture: false,
+        reader_capture: false, reader_lifetime: None,
         sample: None,
         issues: vec![Issue { bit: 0, packet: bytes.start }],
         issues_full: false,

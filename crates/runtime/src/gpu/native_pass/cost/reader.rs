@@ -78,10 +78,11 @@ pub(in crate::gpu::native_pass) enum Phase {
     Submission,
     ShaderInsert,
     ShaderBindMiss,
+    Retire,
 }
 
 impl Phase {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::EntrySnapshot, Self::MemberVersion, Self::Projection, Self::Submission,
         Self::ShaderInsert, Self::ShaderBindMiss,
     ];
@@ -93,6 +94,7 @@ impl Phase {
             Self::Submission => "reader_submission",
             Self::ShaderInsert => "reader_shader_insert",
             Self::ShaderBindMiss => "reader_shader_bind_miss",
+            Self::Retire => "reader_retire",
         }
     }
 }
@@ -108,6 +110,7 @@ pub(in crate::gpu::native_pass) fn diversion_addresses(site: usize) -> (u64, u64
 
 pub(in crate::gpu::native_pass) fn prepare(epoch: u64, slots: usize) {
     CUTS.get_or_init(|| (0..slots).map(|_| MeasurementSlot::new()).collect());
+    readers::prepare_book(epoch);
     for cell in DIVERSION.iter().flatten().chain(HANDLER.iter().flatten()).chain(PHASES.iter().flatten()) {
         cell.store(0, Relaxed);
     }
@@ -266,6 +269,7 @@ impl Drop for HandlerTimer {
 }
 
 pub(in crate::gpu::native_pass) struct Window {
+    pub(in crate::gpu::native_pass) epoch: u64,
     pub(in crate::gpu::native_pass) edges: Option<(u64, u64)>,
     pub(in crate::gpu::native_pass) complete: bool,
     pub(in crate::gpu::native_pass) eligible: u64,
@@ -418,6 +422,10 @@ pub(super) fn render(
             let _ = writeln!(out, "NPASS READER_LOSS label={label} reason={} count={count} first_rva={rva:#x}", why.name());
         }
     }
+    let [live, capacity, retired, full_bucket] = readers::book_counts(window.epoch);
+    let [updates, noops, frozen_copies, high_water, exhausted] = readers::fixed_counts();
+    let _ = writeln!(out, "NPASS READER_BOOK label={label} live_max={live} capacity={capacity} retired={retired} full_bucket={full_bucket} full_versions={exhausted}");
+    let _ = writeln!(out, "NPASS FIXED label={label} updates={updates} noops={noops} frozen_copies={frozen_copies} allocations=0 high_water={high_water} exhausted={exhausted}");
     let entry = phase_ticks[Phase::EntrySnapshot as usize];
     let member = phase_ticks[Phase::MemberVersion as usize];
     let accounting = (|| {
@@ -429,6 +437,7 @@ pub(super) fn render(
         }
         let (tsc, counters) = setters.ok_or("reader_site_unavailable")?;
         let entry = entry.ok_or("phase_unavailable")?;
+        let retire = phase_ticks[Phase::Retire as usize].ok_or("phase_unavailable")?;
         let sampled = member.and_then(|m| Some(m + phase_ticks[Phase::Projection as usize]? + phase_ticks[Phase::Submission as usize]?))
             .ok_or("phase_unavailable")?;
         if delta(THREAD_LOSS) != Some(0) {
@@ -447,8 +456,8 @@ pub(super) fn render(
             if !net.is_finite() || net < 0.0 { return Err("thread_cut_unavailable"); }
             largest = largest.max(net);
         }
-        if check != [tsc, entry + sampled, counters] { return Err("thread_cut_mismatch"); }
-        let always_us = us(tsc, tsc_hz) + us(entry, hz) - us(counters, hz);
+        if check != [tsc, entry + sampled + retire, counters] { return Err("thread_cut_mismatch"); }
+        let always_us = us(tsc, tsc_hz) + us(entry + retire, hz) - us(counters, hz);
         let sampled_us = us(sampled, hz);
         let measured = always_us + sampled_us;
         Ok((always_us, sampled_us, measured, largest))

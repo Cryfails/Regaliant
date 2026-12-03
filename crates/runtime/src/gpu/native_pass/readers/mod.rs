@@ -1,9 +1,12 @@
+mod pool;
 mod sites;
 mod state;
 
 pub(crate) use sites::{install_sites, plan_sites};
 pub(super) use sites::{arm, end, registry, stop, MAX_EPOCH, MAX_SITES, DEFAULT_OFF};
 pub(super) use state::Loss;
+pub(super) use state::{book_counts, fixed_counts, prepare as prepare_book};
+pub(super) use state::{Lifetime, retire};
 use super::cost::reader::{self as metrics, Phase, PhaseTimer};
 
 use sites::{Abi, Fingerprint, HookArgs, Site, Sites};
@@ -52,15 +55,24 @@ macro_rules! reader_groups {
             $($group::install();)*
         }
 
-        #[derive(Clone, Default, PartialEq)]
+        #[derive(Clone, Default)]
         pub(super) struct GroupStates {
-            $($group: Option<$group::State>,)*
+            $($group: <$group::State as state::VersionFields>::Frozen,)*
+        }
+
+        #[derive(Default)]
+        struct ProjectedGroups {
+            $($group: std::cell::OnceCell<Option<$group::State>>,)*
+        }
+
+        fn install_versions() -> usize {
+            0 $(+ <$group::State as state::VersionFields>::install_versions())*
         }
 
         $(impl GroupState for $group::State {
-            fn get(states: &GroupStates) -> Option<&Self> { states.$group.as_ref() }
-            fn get_mut(states: &mut GroupStates) -> &mut Self {
-                states.$group.get_or_insert_with(Self::default)
+            fn versions_mut(states: &mut GroupStates) -> &mut Self::Frozen { &mut states.$group }
+            fn project_state<'a>(states: &GroupStates, cache: &'a ProjectedGroups) -> Option<&'a Self> {
+                cache.$group.get_or_init(|| <Self as state::VersionFields>::read(&states.$group)).as_ref()
             }
         })*
 
@@ -122,7 +134,7 @@ fn field_gate(field: &Field, group_error: Option<&'static str>, enabled: impl Fn
     }).map(|reason| TraceId { reason, next_rva: field.next_rva })
 }
 
-fn encoder_generation(args: &HookArgs<'_>) -> Result<(), Loss> {
+fn encoder_generation(args: &HookArgs<'_>) -> Result<(), state::Failure> {
     state::begin_generation(args.gpr(7), args.epoch)
 }
 
@@ -175,6 +187,10 @@ impl WalkVersions {
         }
     }
 
+    pub(super) fn lifetime(&self) -> Option<Lifetime> {
+        self.entry.as_ref().ok().map(|entry| Lifetime::new(self.epoch, self.title.encoder, self.title.cb, entry.generation))
+    }
+
     pub(super) fn indirect_range(&mut self, draw: DrawRange) {
         self.indirect = Some(draw);
     }
@@ -204,13 +220,15 @@ fn snapshot(epoch: u64, encoder: u64, cb: u64, mapping: u64, producer: u64, site
     let result = if sites::registry().is_none_or(|registry| {
         !registry.group_installed(LIFETIME_GROUP) || !registry.group_enabled(LIFETIME_GROUP)
     }) {
-        Err(state::Loss::Generation)
+        Err(state::Loss::Generation.into())
     } else {
         state::snapshot(encoder, cb, mapping, producer, epoch)
     };
-    result.map_err(|why| {
-        metrics::note_loss(epoch, why, site);
-        unavailable(why)
+    result.map_err(|failure| {
+        if failure.first {
+            metrics::note_loss(epoch, failure.why, site);
+        }
+        unavailable(failure.why)
     })
 }
 
@@ -247,7 +265,8 @@ impl Projection {
         let _cost = PhaseTimer::start(Phase::Submission, epoch);
         let deferred = self.deferred.take().unwrap();
         let member = FrozenMember {
-            walk: deferred.title, bit: deferred.bit, state: &deferred.state, entry: &deferred.entry, shader_modifier: None, indirect: Err(A10Failure::NoRange),
+            walk: deferred.title, bit: deferred.bit, state: &deferred.state, entry: &deferred.entry, shader_modifier: None,
+            indirect: Err(A10Failure::NoRange), groups: ProjectedGroups::default(), inherited: ProjectedGroups::default(),
         };
         for (i, field) in fields().enumerate() {
             if deferred.fields.contains(&i) && let Some(resolve) = field.resolve {
@@ -264,6 +283,7 @@ fn project(walk: &WalkVersions, bit: u16, member: Option<&IssueVersion>) -> Opti
     let frozen = match (member, &walk.entry) {
         (Some(issue), Ok(entry)) => issue.state.as_ref().map(|state| FrozenMember {
             walk: walk.title, bit, state, entry, shader_modifier: issue.modifier, indirect: issue.indirect,
+            groups: ProjectedGroups::default(), inherited: ProjectedGroups::default(),
         }).map_err(|trace| *trace),
         (_, Err(trace)) => Err(*trace),
         (None, _) => Err(TraceId { reason: "no_title_issue", next_rva: 0xad8f11 }),

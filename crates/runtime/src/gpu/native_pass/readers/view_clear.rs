@@ -150,8 +150,7 @@ impl Clears {
     }
 }
 
-/// One encoder generation's viewport, scissor and clear state. Small on
-/// purpose: a setter after an issued member copies it.
+/// One encoder generation's viewport, scissor and clear state.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(in crate::gpu::native_pass) struct State {
     viewport: Seen<Viewport>,
@@ -160,6 +159,14 @@ pub(in crate::gpu::native_pass) struct State {
     clip_depth: Seen<u32>,
     clears: Clears,
 }
+
+super::state::version_fields!(
+    viewport: Seen<Viewport>,
+    target: Seen<(u32, u32)>,
+    scissor: Seen<Scissor>,
+    clip_depth: Seen<u32>,
+    clears: Clears,
+);
 
 impl State {
     fn set_rect_viewport(&mut self, rect: [i32; 4]) {
@@ -384,7 +391,7 @@ fn lane(vector: [u8; 16], index: usize) -> u32 {
 /// one ordered update that appends the request.
 fn clear_request(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), CaptureFailure> {
     let (Some(color), Some(extra), Some(depth)) = (args.xmm(0), args.xmm(1), args.xmm(2)) else {
-        return Err(CaptureFailure::from(Loss::MissedObservation));
+        return Err(CaptureFailure::for_encoder(Loss::MissedObservation, args.gpr(RDI)));
     };
     let encoder = args.gpr(RDI);
     let flags = reg32(args, RSI);

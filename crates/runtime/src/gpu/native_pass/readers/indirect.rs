@@ -33,6 +33,14 @@ const CULL_BYTES: u64 = 0x493e0;
 #[derive(Clone, Copy, Default, PartialEq)]
 pub(super) struct State;
 
+impl super::state::VersionFields for State {
+    type Frozen = ();
+    fn install_versions() -> usize { 0 }
+    fn read(_: &()) -> Option<Self> { None }
+    fn write(_: &mut (), _: Self) -> Result<bool, Loss> { Ok(false) }
+}
+
+
 const SCALAR_ABI: Abi = Abi {
     xmm: 0,
     prologue_stack_bytes: 0,
@@ -186,6 +194,8 @@ pub(super) mod diagnostic {
         result.map_err(|reason| CaptureFailure {
             reason,
             state_invalidated: true,
+            encoder: None,
+            first: true,
         })
     }
 

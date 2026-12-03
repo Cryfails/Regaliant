@@ -618,6 +618,7 @@ impl Window {
             pair_ticks: self.pair_ticks,
             report_ticks: if sampled == 0 { 0 } else { comparison_cost.ticks },
             reader: self.reader_capture.then_some(reader_cost::Window {
+                epoch: self.epoch,
                 edges: cuts.as_ref().map(|_| (first, last)),
                 complete: complete && entered == closed,
                 eligible,

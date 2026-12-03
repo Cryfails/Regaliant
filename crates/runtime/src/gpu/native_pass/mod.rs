@@ -179,6 +179,12 @@ pub(crate) fn set_level(level: u64) -> Result<(), LevelError> {
                 super::tune::store_native_pass(level);
             });
         } else {
+            static DEFAULTS_LOGGED: AtomicBool = AtomicBool::new(false);
+            if !DEFAULTS_LOGGED.swap(true, Ordering::Relaxed) {
+                for row in direct::record::DEFAULTS {
+                    crate::info!("{}", direct::counts::default_line(row));
+                }
+            }
             span::admission(level);
             super::tune::store_native_pass(level);
         }

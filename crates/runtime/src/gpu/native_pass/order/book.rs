@@ -445,10 +445,9 @@ impl Book {
 }
 
 fn increment(cell: &AtomicU64, epoch: u64) {
-    let prior = cell.load(Relaxed);
-    if prior >> 32 == epoch && prior as u32 != u32::MAX {
-        cell.fetch_add(1, Relaxed);
-    }
+    let _ = cell.fetch_update(Relaxed, Relaxed, |prior| {
+        (prior >> 32 == epoch && prior as u32 != u32::MAX).then(|| prior + 1)
+    });
 }
 
 fn count(cell: &AtomicU64, epoch: u64) -> u32 {

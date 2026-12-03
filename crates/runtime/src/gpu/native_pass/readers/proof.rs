@@ -694,7 +694,7 @@ pub(in crate::gpu::native_pass) fn render(
         if let Some(failure) = refused {
             let _ = writeln!(
                 out,
-                "NPASS READER_INSTALL label={label} group={GROUP} rva={rva:#x} status=refused reason={:?}",
+                "NPASS READER_INSTALL label={label} group=proof rva={rva:#x} status=refused reason={:?}",
                 failure.reason
             );
             issues[index] = Some("site_refused");

@@ -93,15 +93,18 @@ impl Index {
         for _ in 0..8 {
             let entry = &self.0[at];
             let prior = entry.key.load(Relaxed);
-            if prior == key
-                || (prior == 0
-                    && create
-                    && entry.key.compare_exchange(0, key, Relaxed, Relaxed).is_ok())
-            {
+            if prior == key {
                 return Some(entry);
             }
-            if prior == 0 && !create {
-                break;
+            if prior == 0 {
+                if !create {
+                    break;
+                }
+                match entry.key.compare_exchange(0, key, Relaxed, Relaxed) {
+                    Ok(_) => return Some(entry),
+                    Err(found) if found == key => return Some(entry),
+                    Err(_) => {}
+                }
             }
             at = (at + 1) & (INDEX_SLOTS - 1);
         }

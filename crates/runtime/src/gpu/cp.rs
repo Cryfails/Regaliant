@@ -10730,11 +10730,16 @@ impl Cp {
     }
 
     fn set_range(&mut self, space: Space, first: u32, n: u64, p: &dyn Fn(u64) -> u32) {
-        let census = self.setter_packet(space);
+        let Some(census) = self.setter_packet(space) else {
+            for i in 1..n {
+                self.set_reg(space, first + (i - 1) as u32, p(i));
+            }
+            return;
+        };
         for i in 1..n {
             let register = first + (i - 1) as u32;
             let value = p(i);
-            if let Some(packet) = &census { packet.write(space, register, value); }
+            census.write(space, register, value);
             self.set_reg(space, register, value);
         }
     }
@@ -10760,11 +10765,17 @@ impl Cp {
         if super::flipw::on() {
             super::flipw::read(super::flipw::K_REGS, a, 8 * n as u64, false, None);
         }
-        let census = self.setter_packet(space);
+        let Some(census) = self.setter_packet(space) else {
+            for i in 0..n as u64 {
+                let (o, v) = unsafe { (rd32(a + 8 * i), rd32(a + 8 * i + 4)) };
+                self.set_reg(space, o & 0xFFFF, v);
+            }
+            return;
+        };
         for i in 0..n as u64 {
             let (o, v) = unsafe { (rd32(a + 8 * i), rd32(a + 8 * i + 4)) };
             let register = o & 0xFFFF;
-            if let Some(packet) = &census { packet.write(space, register, v); }
+            census.write(space, register, v);
             self.set_reg(space, register, v);
         }
     }

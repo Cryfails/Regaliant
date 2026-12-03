@@ -521,12 +521,12 @@ pub(super) fn bump(epoch: u64, which: Count) {
 
 struct Example {
     state: AtomicU64,
-    words: [AtomicU64; 5],
+    words: [AtomicU64; 6],
 }
 
 impl Example {
     const fn new() -> Self {
-        Self { state: AtomicU64::new(0), words: [const { AtomicU64::new(0) }; 5] }
+        Self { state: AtomicU64::new(0), words: [const { AtomicU64::new(0) }; 6] }
     }
 
     fn offer(&self, receipt: &Receipt) {
@@ -536,6 +536,7 @@ impl Example {
         let words = [
             receipt.table, receipt.digest, receipt.position.base, receipt.index.base,
             u64::from(receipt.vertices.unwrap_or(0)) << 32 | u64::from(receipt.index.count),
+            verdict_count(receipt.verdict) as u64,
         ];
         for (cell, word) in self.words.iter().zip(words) {
             cell.store(word, Relaxed);
@@ -543,7 +544,7 @@ impl Example {
         self.state.store(2, Release);
     }
 
-    fn read(&self) -> Option<[u64; 5]> {
+    fn read(&self) -> Option<[u64; 6]> {
         (self.state.load(Acquire) == 2).then(|| self.words.each_ref().map(|cell| cell.load(Relaxed)))
     }
 
@@ -554,7 +555,6 @@ impl Example {
 
 static FIRST_VALID: Example = Example::new();
 static FIRST_FAILED: Example = Example::new();
-static FAILED_VERDICT: AtomicU64 = AtomicU64::new(0);
 
 /// Called by the control thread when a reader window arms.
 pub(super) fn arm(epoch: u64) {
@@ -566,7 +566,6 @@ pub(super) fn arm(epoch: u64) {
     }
     FIRST_VALID.clear();
     FIRST_FAILED.clear();
-    FAILED_VERDICT.store(0, Relaxed);
     if enabled() {
         TAG.store(epoch, Release);
     }
@@ -609,7 +608,6 @@ pub(super) fn capture(epoch: u64, read: &mut Read<'_>, run: Run) -> Receipt {
             FIRST_VALID.offer(&receipt);
         } else if receipt.table != 0 && receipt.digest != 0 {
             FIRST_FAILED.offer(&receipt);
-            let _ = FAILED_VERDICT.compare_exchange(0, verdict_count(receipt.verdict) as u64 + 1, Relaxed, Relaxed);
         }
     }
     receipt
@@ -672,10 +670,9 @@ pub(in crate::gpu::native_pass) fn render(out: &mut String, label: &str, epoch: 
     let _ = write!(line, " unknown_vs=unavailable init_join=unavailable");
     let _ = writeln!(out, "{line}");
     for (name, example) in [("valid", &FIRST_VALID), ("failed", &FIRST_FAILED)] {
-        if let Some([table, digest, position, index, counts]) = example.read() {
+        if let Some([table, digest, position, index, counts, verdict]) = example.read() {
             let verdict = if name == "failed" {
-                let index = FAILED_VERDICT.load(Relaxed).saturating_sub(1) as usize;
-                format!(" verdict={}", NAMES.get(index).copied().unwrap_or("unknown"))
+                format!(" verdict={}", NAMES.get(verdict as usize).copied().unwrap_or("unknown"))
             } else {
                 String::new()
             };

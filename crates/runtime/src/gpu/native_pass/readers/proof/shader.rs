@@ -159,7 +159,11 @@ pub(super) fn summarize(report: &mut Report<'_>, rows: &[Row]) {
         let mut checks: [Count; 7] = std::array::from_fn(|_| Count::default());
         let mut deltas = BTreeMap::<i128, u64>::new();
         for &row in rows {
-            if row.site != DONE || row.words[4] != stage || !report.scored(row) {
+            if row.site != DONE
+                || !matches!(row.kind, JOINED | BAD_LAYOUT | PRE_ARM | MISSING)
+                || row.words[4] != stage
+                || !report.scored(row)
+            {
                 continue;
             }
             let joined = row.kind == JOINED;

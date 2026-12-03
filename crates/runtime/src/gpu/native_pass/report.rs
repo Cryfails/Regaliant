@@ -756,11 +756,6 @@ impl Window {
         super::statefn::render(self.label, self.epoch, self.intervals, self.level, &mut out);
         let setter_census = super::setters::summary(self.options.setters, self.epoch, complete);
         setter_census.render(&mut out, self.label);
-        if self.options.setters {
-            for row in super::direct::record::DEFAULTS {
-                let _ = writeln!(out, "{}", super::direct::counts::default_line(row));
-            }
-        }
         let sampled = sampled_count(eligible, self.sample);
         let mut comparison = String::new();
         let comparison_cost = super::compare::render(

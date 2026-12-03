@@ -588,6 +588,54 @@ pub fn wb_owners_on() -> bool {
 
 /// The pages of a gather's list the census copies (a larger list counted, its first pages read).
 pub const WBC_PAGES: u64 = 16384;
+
+/// `DS_NATIVE_GPU_PRIVATE` (core system 2, NATIVE-DESIGN.md 7l): the MiBs of the written-bit map's
+/// span (from `PRIVATE_BASE`, 32 GiB) whose GPU stores set no marks (C5, `Spec::marks_held`), a
+/// bit each, as the runtime last set them in the map's held region (`Exec::held_fill`). Their
+/// GPU-written words stay in the mirror: the gathers never store them into guest memory.
+pub static PRIVATE_MIBS: [std::sync::atomic::AtomicU64; 512] = [const { std::sync::atomic::AtomicU64::new(0) }; 512];
+/// The span's first byte while any MiB is held (0: none).
+pub static PRIVATE_BASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The censuses of what could read those MiBs' stale guest words or put them back over the
+/// mirror's: the pages uploaded into the mirror from guest memory there (`upload_many`,
+/// `copy_imports`), and the reads of guest memory there by the walk's and the records' threads
+/// (the runtime's `shadow::Guest`).
+pub static PRIVATE_UPLOADS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static PRIVATE_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `PRIVATE_UPLOADS` by the caller of `upload_many` or `copy_imports`: (its call site, pages, the
+/// first such upload's guest address and bytes), 16 sites at most.
+type PrivateSite = (&'static std::panic::Location<'static>, u64, u64, u64);
+static PRIVATE_SITES: std::sync::Mutex<Vec<PrivateSite>> = std::sync::Mutex::new(Vec::new());
+
+fn private_note(site: &'static std::panic::Location<'static>, guest: u64, n: u64) {
+    let pages = n.div_ceil(4096);
+    PRIVATE_UPLOADS.fetch_add(pages, std::sync::atomic::Ordering::Relaxed);
+    if let Ok(mut v) = PRIVATE_SITES.lock() {
+        if let Some(e) = v.iter_mut().find(|e| std::ptr::eq(e.0, site)) {
+            e.1 += pages;
+        } else if v.len() < 16 {
+            v.push((site, pages, guest, n));
+        }
+    }
+}
+
+/// `PRIVATE_SITES` as (file:line, pages, first guest address, its bytes).
+pub fn private_sites() -> Vec<(String, u64, u64, u64)> {
+    PRIVATE_SITES.lock().map(|v| v.iter().map(|e| (format!("{}:{}", e.0.file().rsplit(['/', '\\']).next().unwrap_or(""), e.0.line()), e.1, e.2, e.3)).collect()).unwrap_or_default()
+}
+
+/// Whether guest [a, a + n) touches a MiB of `PRIVATE_MIBS`.
+#[inline]
+pub fn private_hit(a: u64, n: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let base = PRIVATE_BASE.load(Relaxed);
+    if base == 0 || n == 0 || a.saturating_add(n) <= base {
+        return false;
+    }
+    let (m0, m1) = ((a.max(base) - base) >> 20, ((a + n - 1 - base) >> 20).min(32767));
+    (m0..=m1).any(|m| PRIVATE_MIBS[(m / 64) as usize].load(Relaxed) >> (m % 64) & 1 != 0)
+}
 const WBC_SLOTS: u64 = 128;
 
 /// `wb_owners_on`'s copies: a host-visible slot each (the list's 4 header words and its first
@@ -2224,6 +2272,21 @@ impl Exec {
         Ok(k)
     }
 
+    /// `DS_NATIVE_GPU_PRIVATE`: words [first, first + n) of the written-bit map's held region (C5,
+    /// `MARK_HELD_AT`: a bit a page of the span) set to `value` after the work before it, the work
+    /// after it ordered after the fill. Lane 0's map only (the lanes are off).
+    pub fn held_fill(&mut self, first: u32, n: u32, value: u32) -> Result<(), String> {
+        let Some(m) = self.wmarks.as_ref().map(|m| m.buffer) else { return Err("no written-bit map".into()) };
+        if n == 0 || first + n > rdna::kernels::MARK_HELD_WORDS {
+            return Ok(());
+        }
+        self.need_full();
+        let cb = self.cb()?;
+        unsafe { self.rc.cmd_fill_buffer(cb, m, (rdna::kernels::MARK_HELD_AT as u64 + first as u64) * 4, n as u64 * 4, value) };
+        self.need_full();
+        Ok(())
+    }
+
     /// The gathers' census (`wb_owners_on`): the touched-page list at `list` in `marks` (its header
     /// and first `WBC_PAGES` pages) copied into the next free slot, where the gather recorded next
     /// reads it (after the same barrier). With every slot in flight the gather is left out.
@@ -3030,12 +3093,17 @@ impl Exec {
     }
 
     /// Copies guest bytes into the mirror: (guest address, bytes) each.
+    #[track_caller]
     pub fn upload_many(&mut self, items: &[(u64, &[u8])]) -> Result<(), String> {
+        let site = std::panic::Location::caller();
         // (One copy command for them all, pieces next to each other in both the staging ring and
         // the mirror merged: a snapshot's pages, ~6,400 a flip at the main menu, were a command
         // each.)
         let mut regions: Vec<vk::BufferCopy> = Vec::new();
         for &(guest, bytes) in items {
+            if private_hit(guest, bytes.len() as u64) {
+                private_note(site, guest, bytes.len() as u64);
+            }
             for (k, chunk) in bytes.chunks(CHUNK).enumerate() {
                 let g = guest + (k * CHUNK) as u64;
                 let n = chunk.len() as u64;
@@ -3061,12 +3129,17 @@ impl Exec {
     /// Copies into the mirror from imported guest memory, by the GPU in its order (alone mode's
     /// fast coherence, NATIVE-DESIGN.md 7k): each (imported buffer, offset in it, guest address,
     /// bytes), the mirror's pages claimed first; one light barrier after them, as `upload_many`.
+    #[track_caller]
     pub fn copy_imports(&mut self, copies: &[(vk::Buffer, u64, u64, u64)]) -> Result<(), String> {
+        let site = std::panic::Location::caller();
         if copies.is_empty() {
             return Ok(());
         }
         for &(_, _, g, n) in copies {
             self.mirror.claim(&self.gpu, g, n)?;
+            if private_hit(g, n) {
+                private_note(site, g, n);
+            }
         }
         let cb = self.cb()?;
         let mut k = 0;

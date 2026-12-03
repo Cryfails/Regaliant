@@ -2942,10 +2942,51 @@ fn arm_pause() -> u64 {
 /// growing, run -154654.)
 fn exact_marks(s: &mut rdna::translate::Spec, partitioned: bool) {
     s.write_marks = exact_wb();
+    s.marks_held = exact_wb() && gpu_private_on();
     s.touch_test = exact_wb();
     s.marks_part = exact_wb() && partitioned;
     s.mark_twice = exact_wb() && mark_twice();
 }
+
+/// GPU-private memory (core system 2's GPU side, NATIVE-DESIGN.md 7l; on by default in alone mode
+/// since 2026-12-03, `DS_NATIVE_GPU_PRIVATE=0` off): the MiBs the engine map gives to the GPU-type
+/// `RTSharedAllocator` (the render targets' shared memory; `DS_NATIVE_GPU_PRIVATE=<name
+/// prefix>[+<prefix>...]` names others, for probes) have their GPU stores left unmarked (C5,
+/// `Spec::marks_held`, the written-bit map's held region set per MiB, `Run::private_flip`), so the
+/// gathers never store them into guest memory: ~42% of the gathers' pages over a run and their
+/// largest gathers (runs -101411 and -104142, NATIVE-FINDINGS.md 2026-12-03). Their words stay in
+/// the mirror; the CPU's reads there would be stale. The title's CPU leaves that memory alone in
+/// play (`DS_NATIVE_GPU_PRIVATE_WATCH`); the GPU-type `PageAllocator` cannot be held this way (the
+/// walk reads it: the picture broke, run -105821). Counted: our own reads there
+/// (`native::exec::PRIVATE_READS`) and the uploads that put guest words back over the mirror's, by
+/// their call site (`PRIVATE_UPLOADS`, `native::exec::private_sites`).
+fn gpu_private_names() -> &'static [String] {
+    static N: OnceLock<Vec<String>> = OnceLock::new();
+    N.get_or_init(|| match std::env::var("DS_NATIVE_GPU_PRIVATE").ok().as_deref() {
+        Some("0") | Some("") => Vec::new(),
+        None | Some("1") => vec!["RTSharedAllocator".to_string()],
+        Some(v) => v.split(['+', ',']).map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect(),
+    })
+}
+
+fn gpu_private_on() -> bool {
+    alone() && !gpu_private_names().is_empty()
+}
+
+/// `DS_NATIVE_GPU_PRIVATE_WATCH=1` (diagnosis): the held MiBs (`DS_NATIVE_GPU_PRIVATE`) armed
+/// against any access through the host every 256 flips (not the arm targets' windows, which are
+/// `Run::arm_flip`'s), so the CPU's touches of them show: the pages whose armed bits a fault
+/// cleared since their arming are counted (`PRIVATE_TOUCHED`), and with `DS_NATIVE_ARM_CENSUS=1`
+/// the faults are listed by owner and instruction. A touched page read the guest's stale words
+/// (the GPU's stay in the mirror).
+fn gpu_private_watch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_GPU_PRIVATE_WATCH").ok().as_deref() == Some("1"))
+}
+
+/// `gpu_private_watch`: the held pages the CPU touched (their armed bits cleared by a fault), the
+/// MiBs armed, and those the host could not arm.
+static PRIVATE_TOUCHED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 /// `DS_NATIVE_MARK_TWICE=1` (timing diagnosis): every marked store sets its dwords' bits twice
 /// (`Spec::mark_twice`), so the marks' share of the GPU's time shows as the difference.
@@ -8628,6 +8669,13 @@ struct Run {
     arm_pause_until: u64,
     arm_targets: [bool; 256],
     arm_rounds: u64,
+    /// `DS_NATIVE_GPU_PRIVATE`: the engine allocators named (by ID), the flip they were read at
+    /// (0: not yet), and the held MiBs as last written to the GPU's map (`Run::private_flip`).
+    private_ids: [bool; 256],
+    private_ids_at: u64,
+    private_mibs: Vec<u64>,
+    /// `gpu_private_watch`: the MiBs armed against any access through the host.
+    private_armed: Vec<u64>,
     arm_was_on: bool,
     /// `arm_cpu_on` at the last arming round.
     arm_cpu_was: bool,
@@ -10856,6 +10904,139 @@ impl Run {
     /// Armed windows at each flip (`arm_on`): every 16 flips the quiet windows of the targets armed
     /// through the host (runs of neighbours together), then looked at once more (a write between
     /// their last look and the arming is taken then); switched off, every window armed disarmed.
+    /// `DS_NATIVE_GPU_PRIVATE`: every 16 flips, the MiBs of the written-bit map's span the engine
+    /// map gives to the named GPU-type allocators (their IDs read again every 256 flips), and the
+    /// held region's words of those that changed written in the GPU's order (`Exec::held_fill`):
+    /// set, the MiB's stores set no marks from the work after it; cleared, they mark again (the
+    /// MiB left those allocators: its unmarked words were theirs). A census line every 608 flips.
+    fn private_flip(&mut self) {
+        if !gpu_private_on() || !exact_wb() || self.flips % 16 != 0 {
+            return;
+        }
+        if self.private_ids_at == 0 || self.flips >= self.private_ids_at + 256 {
+            let names = gpu_private_names();
+            let mut ids = [false; 256];
+            for a in crate::engine::allocators() {
+                if a.mtype == 2 && a.id != 0 && names.iter().any(|n| a.name.starts_with(n.as_str())) {
+                    ids[a.id as usize] = true;
+                }
+            }
+            self.private_ids = ids;
+            self.private_ids_at = self.flips.max(1);
+        }
+        let n = (rdna::kernels::MARK_SPAN_BYTES >> 20) as usize;
+        if self.private_mibs.len() != n / 64 {
+            self.private_mibs = vec![0; n / 64];
+        }
+        let mut now = vec![0u64; n / 64];
+        for m in 0..n {
+            if self.private_ids[crate::engine::owner(MARKS_BASE + ((m as u64) << 20)) as usize] {
+                now[m / 64] |= 1 << (m % 64);
+            }
+        }
+        // (Runs of MiBs that changed the same way.)
+        let bit = |v: &[u64], m: usize| v[m / 64] >> (m % 64) & 1 != 0;
+        let mut runs: Vec<(usize, usize, bool)> = Vec::new();
+        let mut m = 0;
+        while m < n {
+            let on = bit(&now, m);
+            if on == bit(&self.private_mibs, m) {
+                m += 1;
+                continue;
+            }
+            let mut e = m + 1;
+            while e < n && bit(&now, e) == on && bit(&self.private_mibs, e) != on {
+                e += 1;
+            }
+            runs.push((m, e, on));
+            m = e;
+        }
+        let (mut set, mut cleared) = (0usize, 0usize);
+        for &(m0, m1, on) in &runs {
+            // (A MiB is 256 pages: 8 words of the held region.)
+            if let Err(err) = self.ex.held_fill((m0 * 8) as u32, ((m1 - m0) * 8) as u32, if on { u32::MAX } else { 0 }) {
+                crate::warn!("native exec: GPU-private memory: the held region not written: {err}");
+                return;
+            }
+            if on {
+                set += m1 - m0;
+            } else {
+                cleared += m1 - m0;
+            }
+        }
+        if !runs.is_empty() {
+            for (i, w) in now.iter().enumerate() {
+                ::native::exec::PRIVATE_MIBS[i].store(*w, Ordering::Relaxed);
+            }
+            ::native::exec::PRIVATE_BASE.store(MARKS_BASE, Ordering::Relaxed);
+            self.private_mibs = now;
+            static N: AtomicU64 = AtomicU64::new(0);
+            if N.fetch_add(1, Ordering::Relaxed) < 40 {
+                let held: u32 = self.private_mibs.iter().map(|w| w.count_ones()).sum();
+                crate::info!("native exec: GPU-private memory (DS_NATIVE_GPU_PRIVATE {:?}) at flip {}: {set} MiB held, {cleared} released in {} runs; {held} MiB held now", gpu_private_names(), self.flips, runs.len());
+            }
+        }
+        if gpu_private_watch() && self.flips % 256 == 0 {
+            if self.private_armed.len() != n / 64 {
+                self.private_armed = vec![0; n / 64];
+            }
+            let (mut touched, mut armed, mut failed) = (0u64, 0u64, 0u64);
+            for m in 0..n {
+                let (held, was) = (bit(&self.private_mibs, m), bit(&self.private_armed, m));
+                if !held && !was {
+                    continue;
+                }
+                let a = MARKS_BASE + ((m as u64) << 20);
+                if was {
+                    // (64 pages a word of armed bits.)
+                    let t: u32 = (0..4u64).map(|k| (!crate::hosted::armed_word(a + (k << 18))).count_ones()).sum();
+                    touched += t as u64;
+                    if !held {
+                        crate::hosted::disarm(a, 1 << 20);
+                        self.private_armed[m / 64] &= !(1 << (m % 64));
+                        continue;
+                    }
+                    if t == 0 {
+                        continue;
+                    }
+                }
+                if self.arm_targets[crate::engine::owner(a) as usize] {
+                    continue;
+                }
+                match crate::hosted::arm_noaccess(a, 1 << 20) {
+                    Ok(()) => {
+                        self.private_armed[m / 64] |= 1 << (m % 64);
+                        armed += 1;
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        if PRIVATE_TOUCHED[2].load(Ordering::Relaxed) + failed <= 4 {
+                            crate::info!("native exec: GPU-private memory: MiB {a:#x} not armed against access: {e}");
+                        }
+                    }
+                }
+            }
+            PRIVATE_TOUCHED[0].fetch_add(touched, Ordering::Relaxed);
+            PRIVATE_TOUCHED[1].fetch_add(armed, Ordering::Relaxed);
+            PRIVATE_TOUCHED[2].fetch_add(failed, Ordering::Relaxed);
+            if touched > 0 {
+                static N: AtomicU64 = AtomicU64::new(0);
+                if N.fetch_add(1, Ordering::Relaxed) < 40 {
+                    crate::info!("native exec: GPU-private memory at flip {}: {touched} held pages touched by the CPU in the last 256 flips; {armed} MiB armed again (DS_NATIVE_GPU_PRIVATE_WATCH)", self.flips);
+                }
+            }
+        }
+        if self.flips % 608 == 0 {
+            let held: u32 = self.private_mibs.iter().map(|w| w.count_ones()).sum();
+            crate::info!("native exec: GPU-private memory at flip {}: {held} MiB held; so far {} pages uploaded into them from guest memory, {} reads of guest memory there by the walk and the records (DS_NATIVE_GPU_PRIVATE){}", self.flips, ::native::exec::PRIVATE_UPLOADS.load(Ordering::Relaxed), ::native::exec::PRIVATE_READS.load(Ordering::Relaxed), if gpu_private_watch() { format!("; the watch: {} held pages touched by the CPU, {} MiB armings, {} failed", PRIVATE_TOUCHED[0].load(Ordering::Relaxed), PRIVATE_TOUCHED[1].load(Ordering::Relaxed), PRIVATE_TOUCHED[2].load(Ordering::Relaxed)) } else { String::new() });
+            let sites = ::native::exec::private_sites();
+            if !sites.is_empty() {
+                let names = crate::engine::names();
+                crate::info!("native exec: GPU-private memory: the uploads into held MiBs by their caller: {}", sites.iter().map(|(s, p, g, n)| format!("{s} {p} pages (the first {g:#x}+{n:#x}, {})", names.get(&crate::engine::owner(*g)).cloned().unwrap_or_else(|| "?".into()))).collect::<Vec<_>>().join("; "));
+            }
+        }
+    }
+
     fn arm_flip(&mut self) {
         if !arm_on() {
             if self.arm_was_on {
@@ -11498,6 +11679,7 @@ impl Run {
                     self.ab_phase = (g, self.flips, self.ex.stats.gpu_busy_ns, self.stats.busy);
                 }
                 self.arm_flip();
+                self.private_flip();
                 if self.flips % 600 == 0 && self.stats.arms > 0 {
                     let armed: u32 = looks().armed.iter().map(|w| w.load(Ordering::Relaxed).count_ones()).sum();
                     crate::info!("native exec: armed windows: {} armed now ({} MiB); so far {} looks passed over, {} windows armed, {} arms failed, {} armed windows looked at again (a CPU write or a disarm), {} disarmed (switch-offs and brakes), {} brakes, {} pages found written right after arming; {} labels put back over takes' copies", armed, (armed as u64) << (look_shift() + 12) >> 20, self.stats.looks_passed, self.stats.arms, self.stats.arm_fails, self.stats.arms_lost, self.stats.disarms, self.stats.arm_brakes, self.stats.arm_late_pages, self.stats.label_overlays);
@@ -13899,7 +14081,7 @@ fn run(rx: Receiver<Msg>) {
             Err(e) => crate::warn!("native exec: alone mode: no written-bit map ({e}): ranges written back as before"),
         }
     }
-    let mut r = Run { wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), gath_lanes: VecDeque::new(), dma_dirty: Pages::default(), imports: None, known: Vec::new(), look_floor: 0, label_due: Default::default(), pending_labels: BTreeMap::new(), label_rel: Default::default(), win_copy: Default::default(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), ab_phase: (0, 0, 0, Duration::ZERO), chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false };
+    let mut r = Run { wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), gath_lanes: VecDeque::new(), dma_dirty: Pages::default(), imports: None, known: Vec::new(), look_floor: 0, label_due: Default::default(), pending_labels: BTreeMap::new(), label_rel: Default::default(), win_copy: Default::default(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), ab_phase: (0, 0, 0, Duration::ZERO), chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new() };
     // (The pipelines kept from earlier runs started on the prebuild workers, NATIVE-DESIGN.md 8.1;
     // not with the translator's probe, whose spec they lack.)
     if alone() && prebuild_on() && super::prep::on() && probe_spec().is_none() {

@@ -94,6 +94,10 @@ impl Memory for Guest {
         if !guest_known(addr, n) {
             return false;
         }
+        // (`DS_NATIVE_GPU_PRIVATE`'s census: a read of MiBs whose GPU words stay in the mirror.)
+        if ::native::exec::private_hit(addr, n) {
+            ::native::exec::PRIVATE_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         unsafe { std::ptr::copy_nonoverlapping(addr as *const u8, out.as_mut_ptr() as *mut u8, n as usize) };
         true
     }

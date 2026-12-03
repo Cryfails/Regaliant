@@ -2307,9 +2307,11 @@ impl NotCompared {
             16 | 17 => Self::NoDrawEvidence,
             18..=29 | 31 => decoded.unwrap_or(Self::Other),
             30 => decoded.unwrap_or(Self::RootUnobserved),
-            32 => decoded.unwrap_or(Self::NoDepthSurface),
+            32 if decoded == Some(Self::NoDecodedDraw) => Self::NoDecodedDraw,
+            32 => Self::NoDepthSurface,
             33 => if lower.viewport.is_some() { Self::Other } else { decoded.unwrap_or(Self::Other) },
-            34 => if lower.scissor.is_some() { Self::Other } else { decoded.unwrap_or(Self::NoScissor) },
+            34 if decoded == Some(Self::NoDecodedDraw) => Self::NoDecodedDraw,
+            34 => Self::NoScissor,
             35 | 37..=39 => Self::Untraced,
             _ => Self::Other,
         }

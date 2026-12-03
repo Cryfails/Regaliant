@@ -1161,6 +1161,9 @@ mod rres_try_tests {
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
+    // Serialize tests that touch IMAGES, including checks made with it unlocked.
+    static IMAGES_TESTS: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
     fn depth_surface_fixture() -> Surface {
         Surface {
             base: 0x4000, format: vk::Format::D32_SFLOAT, width: 64, height: 64,
@@ -1171,8 +1174,14 @@ mod rres_try_tests {
 
     #[test]
     fn rres_target_try_reads_only_the_current_memo() {
+        let _test = IMAGES_TESTS.lock();
+        check_target_try(|| {});
+    }
+
+    fn check_target_try(while_images_is_held: impl FnOnce()) {
         let surface = depth_surface_fixture();
         let images = IMAGES.lock();
+        while_images_is_held();
         assert_eq!(count_allocations(|| target_try(&surface)), (None, 0));
         let target = Target {
             key: ImageKey {
@@ -1217,6 +1226,11 @@ mod rres_try_tests {
 
     #[test]
     fn rres_sampler_try_is_prompt_and_allocation_free_while_images_is_held() {
+        check_sampler_try(|| {});
+    }
+
+    fn check_sampler_try(before_empty_check: impl FnOnce()) {
+        let _test = IMAGES_TESTS.lock();
         let words = [1, 2, 3, 4];
         let images = IMAGES.lock();
         assert!(images.is_none());
@@ -1244,7 +1258,36 @@ mod rres_try_tests {
         drop(images);
         worker.join().unwrap();
         assert!(fastest.unwrap() < Duration::from_micros(10));
+        before_empty_check();
         assert_eq!(sampler_try(words, false), Ok(None));
+    }
+
+    #[test]
+    fn rres_sampler_try_isolates_the_empty_check_from_target_try() {
+        std::thread::scope(|scope| {
+            let (start, start_target) = mpsc::channel();
+            let (attempted, target_attempted) = mpsc::channel();
+            let (finish, sampler_finished) = mpsc::channel::<()>();
+            let target = scope.spawn(move || {
+                if start_target.recv().is_err() { return; }
+                if let Some(_test) = IMAGES_TESTS.try_lock() {
+                    // Exercise the target fixture with IMAGES held through the empty check.
+                    check_target_try(|| {
+                        attempted.send(()).unwrap();
+                        let _ = sampler_finished.recv();
+                    });
+                } else {
+                    attempted.send(()).unwrap();
+                    rres_target_try_reads_only_the_current_memo();
+                }
+            });
+            check_sampler_try(|| {
+                start.send(()).unwrap();
+                target_attempted.recv().unwrap();
+            });
+            drop(finish);
+            target.join().unwrap();
+        });
     }
 
     #[test]

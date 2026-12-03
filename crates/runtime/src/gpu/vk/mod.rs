@@ -1252,7 +1252,8 @@ impl Ctx {
         let props = p2.memory_properties;
         let i = (0..props.memory_heap_count as usize).filter(|&i| props.memory_heaps[i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)).max_by_key(|&i| props.memory_heaps[i].size)?;
         drop(p2);
-        Some((budget.heap_usage[i].saturating_sub(sim_system_bytes()), budget.heap_budget[i].min(vram_cap()).min(sim_vram_limit().unwrap_or(u64::MAX))))
+        let used = budget.heap_usage[i].saturating_sub(sim_system_bytes()).saturating_sub(IMPORTED_TWICE.load(std::sync::atomic::Ordering::Relaxed));
+        Some((used, budget.heap_budget[i].min(vram_cap()).min(sim_vram_limit().unwrap_or(u64::MAX))))
     }
 
     /// This process's usage of the largest heap that is not device-local (imported guest memory
@@ -1351,9 +1352,40 @@ impl Ctx {
     }
 }
 
+/// Video memory one of this process's devices imported from the other (the native line's executor
+/// over main's image memory), bytes, set by the executor: the driver counts it in the process's
+/// use of the device-local heap once for each device, so `device_budget` takes it out once. At the
+/// level load ~5 GB of main's textures were counted twice: the process at 20-24.5 of the 4090's
+/// 23.4 GB budget by the driver's count, ~15.5 GB in fact (the census of every allocation: the
+/// count was what both devices allocated, the imports again, and ~0.9 GB of the rest in seven
+/// readings from 6.6 to 20.4 GB, run -030016), and no allocation failed at "25.7 of 23.2 GB".
+/// Both pressure checks read that count: the executor's (over 90%: its images unused for 30 flips
+/// given back and made again, ~8% slower at the level load in about half the boots) and main's
+/// eviction (textures evicted, new ones placed in system memory). NATIVE-FINDINGS 2026-12-03.
+pub static IMPORTED_TWICE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Main's device allocations so far by kind (`note_alloc`): bytes and count, frees not counted (an
+/// upper bound on what each kind holds), for the native line's memory line (`alloc_census`).
+static ALLOC_SO_FAR: parking_lot::Mutex<Vec<(String, u64, u64)>> = parking_lot::Mutex::new(Vec::new());
+
+/// `ALLOC_SO_FAR` as "kind MiB (count)".
+pub fn alloc_census() -> String {
+    ALLOC_SO_FAR.lock().iter().map(|(k, b, n)| format!("{k} {} MiB ({n})", b >> 20)).collect::<Vec<_>>().join(", ")
+}
+
 /// `DS_IMPORT_LOG=1` (diagnosis): a memory allocation logged with its time, to line the
 /// driver's submission stalls up with the allocations beside them.
 pub fn note_alloc(what: &str, size: u64, t0: std::time::Instant) {
+    {
+        let mut g = ALLOC_SO_FAR.lock();
+        match g.iter_mut().find(|e| e.0 == what) {
+            Some(e) => {
+                e.1 += size;
+                e.2 += 1;
+            }
+            None => g.push((what.to_string(), size, 1)),
+        }
+    }
     static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if *LOG.get_or_init(|| std::env::var("DS_IMPORT_LOG").ok().as_deref() == Some("1")) {
         crate::info!("gpu: allocated {what} ({} KiB) in {} us", size >> 10, t0.elapsed().as_micros());
@@ -2075,8 +2107,12 @@ impl Ctx {
             }
             let mut fl = vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
             let ai = vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(ty).push_next(&mut fl);
+            let t0 = std::time::Instant::now();
             let mem = match self.device.allocate_memory(&ai, None) {
-                Ok(m) => m,
+                Ok(m) => {
+                    note_alloc("addressed buffer memory", req.size, t0);
+                    m
+                }
                 Err(e) => {
                     self.note_alloc_fail(ty, req.size);
                     self.device.destroy_buffer(buf, None);

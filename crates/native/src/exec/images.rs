@@ -52,10 +52,17 @@ const DEDICATED_MIN: u64 = 1 << 20;
 #[derive(Default)]
 pub struct ImageArena {
     blocks: Vec<(u32, vk::DeviceMemory, u64)>,
-    /// Memory another device on this GPU exported, imported once each (by the exporter's id), and
-    /// the images made over it now and their bytes (`make_image_over`).
-    imports: std::collections::HashMap<u64, vk::DeviceMemory>,
+    /// Memory another device on this GPU exported, imported once each (by the exporter's id: its
+    /// memory, bytes and whether it is video memory), and the images made over it now and their
+    /// bytes (`make_image_over`).
+    imports: std::collections::HashMap<u64, (vk::DeviceMemory, u64, bool)>,
+    /// The bytes imported so far (given back ones too).
     pub imported_bytes: u64,
+    /// The imports held now, bytes, and those in video memory: the driver counts these in the
+    /// process's use of the device-local heap once more, for this device beside the exporter's
+    /// (VK_EXT_memory_budget and Windows' own count alike; NATIVE-FINDINGS 2026-12-03).
+    pub imports_held: u64,
+    pub imports_local: u64,
     pub shared: u64,
     pub shared_bytes: u64,
     /// Images given memory of their own, and those retired (`retire_image`) and their bytes.
@@ -66,6 +73,11 @@ pub struct ImageArena {
 }
 
 impl ImageArena {
+    /// The blocks' memory (bytes) and the imports held (count, bytes), for the memory line.
+    pub fn census(&self) -> (u64, usize, u64) {
+        (self.blocks.len() as u64 * IMAGE_BLOCK, self.imports.len(), self.imports_held)
+    }
+
     pub fn free(&mut self, d: &ash::Device) {
         for (_, m, _) in self.blocks.drain(..) {
             unsafe { d.free_memory(m, None) };
@@ -216,28 +228,37 @@ impl Exec {
     /// Memory another device on this GPU exported (`handle`, a Windows handle the caller closes),
     /// `size` bytes of memory type `ty` (the same physical device's types), imported once for `id`.
     pub fn import_memory(&mut self, id: u64, handle: isize, size: u64, ty: u32) -> Result<vk::DeviceMemory, String> {
-        if let Some(&m) = self.images.imports.get(&id) {
+        if let Some(&(m, _, _)) = self.images.imports.get(&id) {
             return Ok(m);
         }
         let mut import = vk::ImportMemoryWin32HandleInfoKHR::default().handle_type(vk::ExternalMemoryHandleTypeFlags::OPAQUE_WIN32).handle(handle as vk::HANDLE);
         let ai = vk::MemoryAllocateInfo::default().allocation_size(size).memory_type_index(ty).push_next(&mut import);
         let m = vkr(unsafe { self.gpu.device.allocate_memory(&ai, None) }, "importing image memory")?;
-        self.images.imports.insert(id, m);
+        let local = self.gpu.memory_type(1 << ty, vk::MemoryPropertyFlags::DEVICE_LOCAL).is_some();
+        self.images.imports.insert(id, (m, size, local));
         self.images.imported_bytes += size;
+        self.images.imports_held += size;
+        if local {
+            self.images.imports_local += size;
+        }
         Ok(m)
     }
 
     /// The memory imported for `id`, if any.
     pub fn imported(&self, id: u64) -> Option<vk::DeviceMemory> {
-        self.images.imports.get(&id).copied()
+        self.images.imports.get(&id).map(|e| e.0)
     }
 
     /// Imports given back (their exporter freed them; no image over them is left), and how many.
     pub fn release_imports(&mut self, ids: &[u64]) -> u64 {
         let mut n = 0;
         for id in ids {
-            if let Some(m) = self.images.imports.remove(id) {
+            if let Some((m, size, local)) = self.images.imports.remove(id) {
                 unsafe { self.gpu.device.free_memory(m, None) };
+                self.images.imports_held -= size;
+                if local {
+                    self.images.imports_local -= size;
+                }
                 n += 1;
             }
         }

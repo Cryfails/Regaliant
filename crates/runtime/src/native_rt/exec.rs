@@ -3383,6 +3383,13 @@ fn trace_target_on(flips: u64) -> bool {
     base != 0 && flips >= from && TRACE_TARGET_LINES.fetch_add(1, Ordering::Relaxed) < n
 }
 
+/// `DS_NATIVE_PRESSURE_VRAM_PCT=<n>` (diagnosis): memory pressure while the process's video memory
+/// is above n% of its budget (90 by default; past 100 never for video memory).
+fn pressure_vram_pct() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_NATIVE_PRESSURE_VRAM_PCT").ok().and_then(|v| v.parse().ok()).unwrap_or(90))
+}
+
 fn evict_keep() -> Option<u64> {
     static N: OnceLock<Option<u64>> = OnceLock::new();
     *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_EVICT_KEEP").ok().and_then(|v| v.parse().ok()))
@@ -3600,6 +3607,9 @@ static EXEC_SHARED_BYTES: AtomicU64 = AtomicU64::new(0);
 static EXEC_MIRROR_BYTES: AtomicU64 = AtomicU64::new(0);
 /// The mirror's blocks of device memory (`Mirror::held_bytes`), bytes.
 static EXEC_MIRROR_HELD: AtomicU64 = AtomicU64::new(0);
+/// The executor's image blocks' bytes, its imports of main's memory (count, bytes) and the
+/// dedicated images' count, for the memory line (`ImageArena::census`).
+static EXEC_IMG_CENSUS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// Every frame drawn: the title's flip (plus one; 0: never) at which the walk last read or wrote
 /// each 64 KiB of the span (`Front::take`, its CP writes, fills and copies): the executor gives
@@ -3706,7 +3716,7 @@ impl std::ops::Sub for Tick {
 fn memory_line(phys: u64, commit: u64) -> String {
     let main = crate::gpu::images::native_census().unwrap_or_else(|| "main's images busy".to_string());
     let win = crate::hostload::ours_vram().map_or("?".to_string(), |b| (b >> 20).to_string());
-    format!("{}; {main}; the process's dedicated video memory as Windows counts it {win} MiB", memory_line_own(phys, commit))
+    format!("{}; {main}; main's device allocations so far (frees not counted): {}; the process's dedicated video memory as Windows counts it {win} MiB", memory_line_own(phys, commit), crate::gpu::vk::alloc_census())
 }
 
 /// The process's use of the largest heap that is not device-local and its budget (VK_EXT_memory_budget).
@@ -3719,14 +3729,25 @@ fn memory_line_own(phys: u64, commit: u64) -> String {
     let vram = crate::gpu::vk::ctx().device_budget().map_or("unknown".to_string(), |(u, b)| format!("{} of budget {} MiB", u >> 20, b >> 20));
     // (The system-memory heap: the imports of guest memory and every host-visible allocation of
     // both devices count there; a lost device's report gives it too.)
-    let vram = format!("{vram}, system memory's heap {}", host_heap());
+    let vram = format!("{vram} (and {} MiB the driver counts twice: main's video memory the executor imported), system memory's heap {}", crate::gpu::vk::IMPORTED_TWICE.load(Ordering::Relaxed) >> 20, host_heap());
     let snaps: u64 = SNAPS.lock().values().map(|s| s.copied.values().map(|b| b.len() as u64).sum::<u64>()).sum();
+    let (bl, bn, bm, bmn) = ::native::gpu::buffer_census();
+    let ic = |i: usize| EXEC_IMG_CENSUS[i].load(Ordering::Relaxed);
     format!(
-        "{phys} MiB of memory and {commit} MiB of commit available; this process {private} MiB committed, {resident} MiB resident; video memory (the process) {vram}; the executor's images {} MiB (and {} MiB over main's memory), its mirror's pages {} MiB (in {} MiB of blocks), snapshots held {} MiB, queued uploads {} MiB",
+        "{phys} MiB of memory and {commit} MiB of commit available; this process {private} MiB committed, {resident} MiB resident; video memory (the process) {vram}; the executor's images {} MiB (and {} MiB over main's memory; its image blocks {} MiB, {} images in memory of their own, its imports of main's memory {} ({} MiB)), its mirror's pages {} MiB (in {} MiB of blocks), its buffers {} MiB in video memory ({}) and {} MiB mapped ({}; the largest, MiB: {}), snapshots held {} MiB, queued uploads {} MiB",
         EXEC_IMAGE_BYTES.load(Ordering::Relaxed) >> 20,
         EXEC_SHARED_BYTES.load(Ordering::Relaxed) >> 20,
+        ic(0) >> 20,
+        ic(3),
+        ic(1),
+        ic(2) >> 20,
         EXEC_MIRROR_BYTES.load(Ordering::Relaxed) >> 20,
         EXEC_MIRROR_HELD.load(Ordering::Relaxed) >> 20,
+        bl >> 20,
+        bn,
+        bm >> 20,
+        bmn,
+        ::native::gpu::buffer_largest(8),
         snaps >> 20,
         QUEUED_BYTES.load(Ordering::Relaxed) >> 20
     )
@@ -11459,6 +11480,12 @@ impl Run {
                     EXEC_IMAGE_BYTES.store(self.ex.images.bytes, Ordering::Relaxed);
                     EXEC_SHARED_BYTES.store(self.ex.images.shared_bytes, Ordering::Relaxed);
                     EXEC_MIRROR_HELD.store(self.ex.mirror.held_bytes(), Ordering::Relaxed);
+                    let (blocks, nimp, imp) = self.ex.images.census();
+                    crate::gpu::vk::IMPORTED_TWICE.store(self.ex.images.imports_local, Ordering::Relaxed);
+                    EXEC_IMG_CENSUS[0].store(blocks, Ordering::Relaxed);
+                    EXEC_IMG_CENSUS[1].store(nimp as u64, Ordering::Relaxed);
+                    EXEC_IMG_CENSUS[2].store(imp, Ordering::Relaxed);
+                    EXEC_IMG_CENSUS[3].store(self.ex.images.dedicated.saturating_sub(self.ex.images.retired), Ordering::Relaxed);
                     EXEC_MIRROR_BYTES.store(self.ex.mirror.pages * self.ex.mirror.page, Ordering::Relaxed);
                 }
                 let mark = WINDOW_MARK_EXEC.lock().take();
@@ -13596,10 +13623,13 @@ fn run(rx: Receiver<Msg>) {
                 }
                 let Some((phys, commit)) = avail_mib() else { continue };
                 ticks += 1;
-                let vram_hot = crate::gpu::vk::ctx().device_budget().is_some_and(|(u, b)| b > 0 && u * 10 > b * 9);
+                let budget = crate::gpu::vk::ctx().device_budget();
+                let vram_hot = budget.is_some_and(|(u, b)| b > 0 && u * 100 > b * pressure_vram_pct());
                 let hot = vram_hot || phys < PRESSURE_MEMORY_MIB;
-                if hot != MEM_PRESSURE.swap(hot, Ordering::Relaxed) && ticks % 2 == 0 {
-                    crate::info!("native exec: memory pressure {} ({phys} MiB free, video memory near its budget {vram_hot})", if hot { "on: textures unused for 30 flips given back" } else { "off" });
+                // (Every change logged: on even ticks only, the level load's spells went unseen in
+                // half the boots, NATIVE-FINDINGS 2026-12-03.)
+                if hot != MEM_PRESSURE.swap(hot, Ordering::Relaxed) {
+                    crate::info!("native exec: memory pressure {} ({phys} MiB free, video memory {} MiB of budget {} MiB)", if hot { "on: textures unused for 30 flips given back" } else { "off" }, budget.map_or(0, |b| b.0 >> 20), budget.map_or(0, |b| b.1 >> 20));
                 }
                 if ticks % 20 == 0 {
                     crate::info!("native exec: memory: {}", memory_line(phys, commit));

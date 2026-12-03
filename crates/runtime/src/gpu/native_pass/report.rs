@@ -511,6 +511,15 @@ fn scored_epoch_for(handover: bool) -> Option<u64> {
         .then_some(epoch & EPOCH_NUMBER)
 }
 
+pub(super) fn header_observation_flip(epoch: u64) -> Option<usize> {
+    let last = LAST.load(Ordering::Acquire);
+    let first = FIRST.load(Ordering::Relaxed);
+    let sequence = flightrec::accepted_sequence();
+    let flip = sequence.checked_sub(first)? as usize;
+    (last != 0 && sequence < last && flip < LONG_INTERVALS
+        && EPOCH.load(Ordering::Acquire) == epoch).then_some(flip)
+}
+
 fn sampled(ordinal: u64, rate: u64) -> bool {
     rate != 0 && ordinal % rate == 0
 }
@@ -950,6 +959,10 @@ impl Window {
             let clean = self.reader_capture && complete && walk_complete
                 && !out.lines().any(|line| line.starts_with("NPASS READER_LOSS "));
             super::packet::render(&mut out, self.label, self.options.view, &comparison, clean);
+            if self.label == "K2T" {
+                super::packet::render_header_window(&mut out, self.epoch,
+                    self.origin.map(|_| first + 1..last + 1), complete);
+            }
         }
         super::packet::render_memory(&mut out, self.label, self.level);
         super::fault::render(&mut out, self.label, self.intervals as u64);

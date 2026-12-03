@@ -561,6 +561,24 @@ pub(in crate::gpu::native_pass) fn np12_read_scope<T>(site_timers: bool, run: im
     (result, [phase.reads, phase.bytes, phase.armed, site])
 }
 
+#[cfg(test)]
+pub(in crate::gpu::native_pass) fn np12_phase_fixture<T>(run: impl FnOnce() -> T) -> (T, [u64; 6]) {
+    let prior = FIXTURE_TICK.with(|clock| clock.replace(Some(100)));
+    let ((result, raw), [reads, bytes, armed, sites]) = np12_read_scope(false, || {
+        let start = packet_tick();
+        let result = run();
+        (result, packet_tick() - start)
+    });
+    FIXTURE_TICK.with(|clock| clock.set(prior));
+    (result, [1, raw, reads, bytes, armed, sites])
+}
+
+#[cfg(test)]
+pub(in crate::gpu::native_pass) fn np12_fixture_copy(len: usize) {
+    let sample = PacketRead::start(None, len);
+    PacketRead::finish(sample, false);
+}
+
 pub(in crate::gpu::native_pass) struct PacketReadScope {
     epoch: u64,
     prior: Option<PacketReads>,

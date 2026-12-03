@@ -153,11 +153,13 @@ pub(super) fn attempt<T>(
     load: impl FnOnce(&Binaries) -> Result<(T, u128), (vk::Result, u128)>,
 ) -> Attempt<T> {
     let read = Instant::now();
-    let binaries = folder.read(id, headers);
+    let binaries = folder.read(id, headers).and_then(|binaries| {
+        validate(&binaries).map_err(ReloadError::Failed)?;
+        Ok(binaries)
+    });
     let read_us = read.elapsed().as_micros();
     let mut create_us = 0;
     let result = binaries.and_then(|binaries| {
-        validate(&binaries).map_err(ReloadError::Failed)?;
         match load(&binaries) {
             Ok((objects, us)) => {
                 create_us = us;

@@ -422,6 +422,9 @@ fn arm_window<'a>(
         return Err("npass window epoch exhausted");
     }
     let handover = (level == 3).then(|| super::handover::Score::arm(epoch)).transpose()?;
+    if packet { super::packet::prepare()?; }
+    if rres_label(label) { super::rres_w::prepare_spill()?; }
+    let w2 = (label == "W2").then(|| super::rres_w2::arm(epoch)).transpose()?;
     cost::arm(epoch, level == 1 && !oldcore_only);
     if !oldcore_only { readers::prepare_projection(); }
     for cell in &LATE {
@@ -442,7 +445,7 @@ fn arm_window<'a>(
     let counters = oldcore_only.then(Default::default);
     control.active = Some(Window {
         oldcore: counters.clone(),
-        w2: (label == "W2").then(|| super::rres_w2::arm(epoch, super::packet::SLOT_COUNT)),
+        w2,
         meter_edges,
         label,
         epoch,

@@ -69,7 +69,12 @@ impl FreeChunks {
     }
 
     pub(in crate::gpu::native_pass) fn take(&self, home: usize) -> Option<Id> {
+        self.take_noted(home, || {})
+    }
+
+    fn take_noted(&self, home: usize, reserved: impl FnOnce()) -> Option<Id> {
         self.credit.fetch_update(Acquire, Relaxed, |n| n.checked_sub(1)).ok()?;
+        reserved();
         // A credit guarantees a free bit. Account for other concurrent clears.
         loop {
             for distance in 0..STRIPES {
@@ -147,9 +152,8 @@ impl Bank {
     }
 
     /// The last owner detaches once and reads next before freeing each chunk.
-    pub(super) unsafe fn release(&self, chain: &mut Chain, mut len: usize, mut runs: usize) -> usize {
+    pub(super) unsafe fn release(&self, chain: &mut Chain, mut len: usize, mut runs: usize, mut note: impl FnMut()) {
         let mut id = std::mem::take(chain).first;
-        let mut returned = 0;
         while id != 0 {
             let chunk = self.chunk(id);
             let next = self.next(id);
@@ -160,11 +164,10 @@ impl Bank {
             }
             len -= members;
             runs -= run_cells;
+            note();
             self.free.put(id);
-            returned += 1;
             id = next;
         }
-        returned
     }
 }
 
@@ -174,9 +177,9 @@ pub(super) struct Chain { first: Id, tail: Id, run_tail: Id }
 pub(super) struct Writer<'a> { bank: &'a Bank, chain: &'a mut Chain, home: usize }
 
 impl Writer<'_> {
-    pub(super) fn ensure_room(&mut self, ordinal: usize) -> Option<bool> {
-        if ordinal % WIDTH != 0 { return Some(false); }
-        let id = self.bank.free.take(self.home)?;
+    pub(super) fn ensure_room(&mut self, ordinal: usize, reserved: impl FnOnce()) -> bool {
+        if ordinal % WIDTH != 0 { return true; }
+        let Some(id) = self.bank.free.take_noted(self.home, reserved) else { return false; };
         unsafe { *self.bank.chunk(id).next.get() = 0; }
         if self.chain.first == 0 { self.chain.first = id; }
         if self.chain.tail != 0 { unsafe { *self.bank.chunk(self.chain.tail).next.get() = u32::from(id); } }
@@ -186,7 +189,7 @@ impl Writer<'_> {
         if q % GROUP == 0 { unsafe { (&mut *head.groups.get())[q / GROUP] = id; } }
         let leader = unsafe { (&*head.groups.get())[q / GROUP] };
         unsafe { (&mut *self.bank.chunk(leader).directory.get())[q % GROUP] = id; }
-        Some(true)
+        true
     }
 
     pub(super) fn push_run(&mut self, ordinal: usize, value: Run) -> RunRef {

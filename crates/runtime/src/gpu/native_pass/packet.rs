@@ -35,12 +35,41 @@ struct Bounds {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Gap {
+#[repr(u8)]
+enum GapKind {
     Read, PassSetup, PassEncoder, PassStale, Preset, RasterMismatch, RasterAmbiguous,
     Base, Frame, Header, RootStale, RootLength, Colour, Lower, Unmatched, Settled,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Gap {
+    kind: GapKind,
+    address: u64,
+}
+
+#[allow(non_upper_case_globals)]
 impl Gap {
+    const Read: Self = Self::new(GapKind::Read);
+    const PassSetup: Self = Self::new(GapKind::PassSetup);
+    const PassEncoder: Self = Self::new(GapKind::PassEncoder);
+    const PassStale: Self = Self::new(GapKind::PassStale);
+    const Preset: Self = Self::new(GapKind::Preset);
+    const RasterMismatch: Self = Self::new(GapKind::RasterMismatch);
+    const RasterAmbiguous: Self = Self::new(GapKind::RasterAmbiguous);
+    const Base: Self = Self::new(GapKind::Base);
+    const Frame: Self = Self::new(GapKind::Frame);
+    const Header: Self = Self::new(GapKind::Header);
+    const RootStale: Self = Self::new(GapKind::RootStale);
+    const RootLength: Self = Self::new(GapKind::RootLength);
+    const Colour: Self = Self::new(GapKind::Colour);
+    const Lower: Self = Self::new(GapKind::Lower);
+    const Unmatched: Self = Self::new(GapKind::Unmatched);
+    const Settled: Self = Self::new(GapKind::Settled);
+
+    const fn new(kind: GapKind) -> Self { Self { kind, address: 0 } }
+    fn at(self, address: u64) -> Self { Self { address, ..self } }
+    fn index(self) -> usize { self.kind as usize }
+
     const ALL: [Self; 16] = [
         Self::Read, Self::PassSetup, Self::PassEncoder, Self::PassStale, Self::Preset,
         Self::RasterMismatch, Self::RasterAmbiguous, Self::Base, Self::Frame, Self::Header,
@@ -51,7 +80,7 @@ impl Gap {
         ["checked_read", "pass_setup_unread", "pass_slot_encoder", "pass_slot_stale",
          "preset_218", "raster_slot_mismatch", "raster_ambiguous", "argument_base_disagrees",
          "walk_frame", "header_content", "root_stale_guard_off", "root_length",
-         "colour_owner_consumed", "old_core_unread", "unmatched", "settled_different"][self as usize]
+         "colour_owner_consumed", "old_core_unread", "unmatched", "settled_different"][self.index()]
     }
 }
 
@@ -471,6 +500,18 @@ impl<'a> Memory<'a> {
         Some(bytes)
     }
 
+    fn read_reason<const N: usize>(&self, base: u64, offset: u64, reason: Gap) -> Read<[u8; N]> {
+        if base == 0 { return Err(reason); }
+        let address = base.checked_add(offset).ok_or(reason)?;
+        let mut bytes = [0; N];
+        self.copy(address, &mut bytes).map_err(|_| reason.at(address))?;
+        Ok(bytes)
+    }
+
+    fn word_reason(&self, base: u64, offset: u64, reason: Gap) -> Read<u64> {
+        self.read_reason(base, offset, reason).map(u64::from_le_bytes)
+    }
+
     fn u64(&self, base: u64, offset: u64) -> Option<u64> {
         self.read(base, offset).map(u64::from_le_bytes)
     }
@@ -763,13 +804,13 @@ fn preset_content(bytes: &[u8; 32]) -> bool {
 
 fn read_open(memory: &Memory, image: u64, c: u64, e: u64, pass: Read<PassSlot>, switch: bool) -> OpenValues {
     let renderer = memory.u64(image, 0x2f0a5f8);
-    let polygon = memory.u64(c, 0x68).and_then(|at| memory.read::<1>(at, 0xd86))
-        .map(|[byte]| byte).ok_or(Gap::Read);
+    let polygon = memory.word_reason(c, 0x68, Gap::Read)
+        .and_then(|at| memory.read_reason(at, 0xd86, Gap::Read)).map(|[byte]| byte);
     let raster = (|| {
         let pass = pass?;
         let polygon = polygon?;
-        let slots = memory.read::<48>(e, 0x1d8).ok_or(Gap::Read)?;
-        let template = memory.u64(image, 0x27831a8).ok_or(Gap::Read)?;
+        let slots = memory.read_reason::<48>(e, 0x1d8, Gap::Read)?;
+        let template = memory.word_reason(image, 0x27831a8, Gap::Read)?;
         let fallback = if polygon != 0 { renderer.and_then(|r| memory.read::<16>(r, 0x168)) } else { None };
         Ok(match_raster(pass, std::array::from_fn(|i| slots[i * 16..i * 16 + 16].try_into().unwrap()),
             template, polygon, fallback))
@@ -784,17 +825,17 @@ fn read_open(memory: &Memory, image: u64, c: u64, e: u64, pass: Read<PassSlot>, 
         } else {
             renderer.and_then(|r| r.checked_add(0x218)).ok_or(Gap::Read)?
         };
-        let bytes = memory.read::<32>(pointer, 0).ok_or(Gap::Read)?;
+        let bytes = memory.read_reason::<32>(pointer, 0, Gap::Read)?;
         if !switch {
-            let reaching = memory.read::<16>(e, 0xd8).ok_or(Gap::Read)?;
-            let dirty = memory.read::<4>(e, 0xc).ok_or(Gap::Read)?;
+            let reaching = memory.read_reason::<16>(e, 0xd8, Gap::Read)?;
+            let dirty = memory.read_reason::<4>(e, 0xc, Gap::Read)?;
             if reaching != bytes[..16] || dword(&dirty, 0) & 0x600 != 0 { return Err(Gap::Preset); }
         }
         preset_content(&bytes).then_some(()).ok_or(Gap::Preset)
     })();
     let stencil = if preset.is_ok() { Ok(None) } else if let Err(why) = pass { Err(why) } else {
-        (|| Some([memory.read::<1>(e, 0xec)?[0], memory.read::<1>(e, 0xf4)?[0]]))()
-            .map(Some).ok_or(Gap::Read)
+        (|| Ok(Some([memory.read_reason::<1>(e, 0xec, Gap::Read)?[0],
+            memory.read_reason::<1>(e, 0xf4, Gap::Read)?[0]])))()
     };
     let compacted_indices = super::readers::compacted_start(
         &mut |address, bytes| memory.copy(address, bytes).ok(), super::readers::stream_renderer_global(),
@@ -811,16 +852,18 @@ fn root_guard(mode: u32, mask: u32, length: u16) -> Read<Guard> {
 
 fn read_root(memory: &Memory, walk: &Walk, material: Read<u64>, state: Read<[u8; 32]>) -> Read<Root> {
     let state = state?;
-    let base = memory.u64(walk.section, 0x38).ok_or(Gap::Read)?;
+    let base = memory.word_reason(walk.section, 0x38, Gap::Read)?;
     let offset = u64::from((dword(&state, 0x18) << 2) & 0x03ff_fffc);
     let address = base.checked_add(offset).ok_or(Gap::Read)?;
-    let mode = memory.read::<4>(walk.encoder, 0x18).ok_or(Gap::Read)?;
+    let mode = memory.read_reason::<4>(walk.encoder, 0x18, Gap::Read)?;
     let guard = |encoder, cb, mode_mask| {
-        let header = memory.u64(walk.encoder, encoder).ok_or(Gap::Header)?;
-        if memory.u64(walk.cb, cb) != Some(header) { return Err(Gap::Header); }
+        let header = memory.word_reason(walk.encoder, encoder, Gap::Header)?;
+        if memory.word_reason(walk.cb, cb, Gap::Header)? != header {
+            return Err(Gap::Header.at(walk.cb + cb));
+        }
         let length = if header == 0 { 0 } else {
-            let user = memory.u64(header, 8).ok_or(Gap::Read)?;
-            u16::from_le_bytes(memory.read(user, 0x2a).ok_or(Gap::Read)?)
+            let user = memory.word_reason(header, 8, Gap::Read)?;
+            u16::from_le_bytes(memory.read_reason(user, 0x2a, Gap::Read)?)
         };
         root_guard(dword(&mode, 0), mode_mask, length)
     };
@@ -848,7 +891,7 @@ fn read_run(memory: &Memory, walk: &Walk, rbp: u64, ord: u32) -> Run {
     let state = rbp.checked_sub(0x78).and_then(|at| memory.u64(at, 0))
         .and_then(|at| memory.read::<32>(at, 0)).ok_or(Gap::Frame);
     let raster = (|| {
-        let selector = memory.read::<4>(material?, 0x3e0).ok_or(Gap::Read)?;
+        let selector = memory.read_reason::<4>(material?, 0x3e0, Gap::Read)?;
         walk.values.raster[match dword(&selector, 0) { 1 => 1, 2 => 2, _ => 0 }]
     })();
     let index = state.map(|state| {
@@ -858,11 +901,11 @@ fn read_run(memory: &Memory, walk: &Walk, rbp: u64, ord: u32) -> Run {
         (base, dword(&state, 0x10), width)
     });
     let header = |encoder, cb, stage| {
-        let at = memory.u64(walk.encoder, encoder).ok_or(Gap::Header)?;
-        if memory.u64(walk.cb, cb) != Some(at) { return Err(Gap::Header); }
+        let at = memory.word_reason(walk.encoder, encoder, Gap::Header)?;
+        if memory.word_reason(walk.cb, cb, Gap::Header)? != at { return Err(Gap::Header.at(walk.cb + cb)); }
         if stage == 1 && at == 0 { return Ok(None); }
         super::readers::packet_header(at, stage, &|a, bytes| memory.copy(a, bytes).ok())
-            .map(Some).ok_or(Gap::Header)
+            .map(Some).ok_or_else(|| Gap::Header.at(at))
     };
     let stages = [header(0x1d0, 0x118, 2), header(0x1c8, 0xa8, 1)];
     let instance = if memory.read::<1>(walk.cb, 0x1e0).is_some_and(|[selector]| selector | 2 == 2) {
@@ -872,14 +915,14 @@ fn read_run(memory: &Memory, walk: &Walk, rbp: u64, ord: u32) -> Run {
 }
 
 fn argument_base(memory: &Memory, section: u64, rbp: u64) -> Read<u64> {
-    let v = rbp.checked_sub(0x58).and_then(|at| memory.read::<8>(at, 0)).ok_or(Gap::Read)?;
+    let v = memory.read_reason::<8>(rbp.checked_sub(0x58).ok_or(Gap::Read)?, 0, Gap::Read)?;
     let base = qword(&v, 0) & ((1 << 48) - 1);
-    let from_section = memory.u64(section, 0x40).ok_or(Gap::Read)? & ((1 << 48) - 1);
+    let from_section = memory.word_reason(section, 0x40, Gap::Read)? & ((1 << 48) - 1);
     (base != 0 && base == from_section).then_some(base).ok_or(Gap::Base)
 }
 
 fn argument_words(memory: &Memory, base: Read<u64>, offset: u32) -> Read<[u32; 5]> {
-    let bytes = memory.read::<20>(base?, u64::from(offset)).ok_or(Gap::Read)?;
+    let bytes = memory.read_reason::<20>(base?, u64::from(offset), Gap::Read)?;
     Ok(std::array::from_fn(|i| dword(&bytes, i * 4)))
 }
 
@@ -1465,7 +1508,7 @@ impl FieldCounts {
                 let count = if expected == actual { &self.equal } else { &self.different };
                 count.fetch_add(1, Relaxed);
             }
-            (Err(why), _) => { self.missing[why as usize].fetch_add(1, Relaxed); }
+            (Err(why), _) => { self.missing[why.index()].fetch_add(1, Relaxed); }
             (Ok(_), Err(_)) => {}
         }
         expected.map(|_| ())
@@ -1624,10 +1667,12 @@ fn note_member_readability(pool: &Pool, caller_rva: u32, readable: Read<()>) {
             if let Some(caller) = caller { caller.readable.fetch_add(1, Relaxed); }
         }
         Err(reason) => {
-            if let Some(caller) = caller { caller.reasons[reason as usize].fetch_add(1, Relaxed); }
-            let (hits, first) = &pool.loss[reason as usize];
+            if let Some(caller) = caller { caller.reasons[reason.index()].fetch_add(1, Relaxed); }
+            let (hits, first) = &pool.loss[reason.index()];
             hits.fetch_add(1, Relaxed);
-            let _ = first.compare_exchange(0, 0xad8f11, Relaxed, Relaxed);
+            if reason.address != 0 {
+                let _ = first.compare_exchange(0, reason.address, Relaxed, Relaxed);
+            }
         }
     }
 }
@@ -1691,13 +1736,24 @@ fn label_old<'a>(field: &str, comparison: &'a str, clean: bool) -> [&'a str; 3] 
     })
 }
 
+fn render_loss(pool: &Pool, label: &str, out: &mut String) {
+    for reason in Gap::ALL {
+        let (count, first_address) = &pool.loss[reason.index()];
+        let count = count.load(Relaxed);
+        let first_address = first_address.load(Relaxed);
+        if count != 0 {
+            let _ = writeln!(out, "NPASS PACKET_LOSS label={label} reason={} count={count} first_address={first_address:#x}", reason.name());
+        }
+    }
+}
+
 fn render_fields(out: &mut String, label: &str, fields: &[FieldCounts; FIELD_NAMES.len()], comparison: &str, clean: bool) {
     let load = |a: &AtomicU64| a.load(Relaxed);
     for (i, ((field, class), counts)) in FIELD_NAMES.iter().zip(fields).enumerate() {
         let equal = load(&counts.equal);
         let different = load(&counts.different);
         let not_readable: u64 = counts.missing.iter().map(load).sum();
-        let reason = Gap::ALL.into_iter().map(|reason| (load(&counts.missing[reason as usize]), reason))
+        let reason = Gap::ALL.into_iter().map(|reason| (load(&counts.missing[reason.index()]), reason))
             .filter(|(n, _)| *n != 0).max_by_key(|(n, _)| *n).map_or("none", |(_, reason)| reason.name());
         let label_note = if i == 30 { HEADER_NOTE }
             else if matches!(i, 23..=26 | 29) || counts.witness.load(Relaxed) != 0 { PRESET_NOTE } else { "none" };
@@ -1746,18 +1802,12 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, compariso
         let members = load(&caller.members);
         let readable = load(&caller.readable);
         let readable_share = share(readable, members);
-        let top_reason = Gap::ALL.into_iter().map(|reason| (load(&caller.reasons[reason as usize]), reason))
+        let top_reason = Gap::ALL.into_iter().map(|reason| (load(&caller.reasons[reason.index()]), reason))
             .filter(|(n, _)| *n != 0).max_by_key(|(n, _)| *n).map_or("none", |(_, reason)| reason.name());
         let _ = writeln!(out, "NPASS PACKET_CALLER label={label} caller_rva={caller_rva:#x} walks={walks} members={members} readable={readable} readable_share={readable_share:.6} top_reason={top_reason}");
     }
     render_fields(out, label, &pool.fields, comparison, clean);
-    for reason in Gap::ALL {
-        let count = load(&pool.loss[reason as usize].0);
-        let first_rva = load(&pool.loss[reason as usize].1);
-        if count != 0 {
-            let _ = writeln!(out, "NPASS PACKET_LOSS label={label} reason={} count={count} first_rva={first_rva:#x}", reason.name());
-        }
-    }
+    render_loss(pool, label, out);
     let [preset_ok, preset_bad, colour_ok, colour_bad, header_ok, header_bad, consumed, not_consumed, stale, pixel_absent] =
         pool.checks.each_ref().map(load);
     let _ = writeln!(out, "NPASS PACKET_CHECK label={label} check=preset_218 pass={preset_ok} fail={preset_bad}");
@@ -1941,6 +1991,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn first_loss_reports_the_failed_address() {
+        let pool = Pool::new();
+        let memory = Memory::fixture(&|_, _| None);
+        let failed = argument_words(&memory, Ok(0x1234), 0).map(|_| ());
+        note_member_readability(&pool, SPOT, failed);
+        note_member_readability(&pool, SPOT, Err(Gap::Read.at(0x4567)));
+        let mut out = String::new();
+        render_loss(&pool, "K", &mut out);
+        assert_eq!(out, "NPASS PACKET_LOSS label=K reason=checked_read count=2 first_address=0x1234\n");
+    }
+
+    #[test]
     fn read_failures_keep_guest_copy_kind_at_the_read_site() {
         let pool = Pool::new();
         let memory = Memory::fixture(&|_, _| None);
@@ -2035,8 +2097,8 @@ mod tests {
         let readable = fields(&pool, &walk, &member, &run, lower, draw);
         assert_eq!(readable, Err(Gap::Header));
         note_member_readability(&pool, rva, readable);
-        assert_eq!(pool.caller(rva).unwrap().reasons[Gap::Header as usize].load(Relaxed), 1);
-        assert_eq!(pool.loss[Gap::Header as usize].0.load(Relaxed), 1);
+        assert_eq!(pool.caller(rva).unwrap().reasons[Gap::Header.index()].load(Relaxed), 1);
+        assert_eq!(pool.loss[Gap::Header.index()].0.load(Relaxed), 1);
         assert_eq!(pool.totals.readable.load(Relaxed), 0);
 
         let full_pixel = PacketHeader { inputs: Some(0), complete: true, ..pixel };
@@ -2099,7 +2161,7 @@ mod tests {
             Some(())
         };
         assert_eq!(argument_base(&Memory::fixture(&copy), 0x3000, 0x5000), Ok(0x0000_1234_4321_0010));
-        assert_eq!(argument_base(&Memory::fixture(&copy), 0x3004, 0x5000), Err(Gap::Read));
+        assert_eq!(argument_base(&Memory::fixture(&copy), 0x3004, 0x5000), Err(Gap::Read.at(0x3044)));
         assert_eq!(root_guard(0x11, 0xf, 2), Ok(Guard::Consumed));
         assert_eq!(root_guard(0x11, 0x10, 0), Ok(Guard::NotConsumed));
         assert_eq!(root_guard(0x20, 0xf, 2), Ok(Guard::Stale));
@@ -2163,7 +2225,7 @@ mod tests {
             assert_eq!(allocations, 0);
             result
         };
-        assert_eq!(attempt(7, true), Err(Gap::Read));
+        assert_eq!(attempt(7, true), Err(Gap::Read.at(0x8000)));
         assert_eq!(attempt(7, false), Ok(()));
         assert_eq!(attempt(9, false), Ok(()));
     }

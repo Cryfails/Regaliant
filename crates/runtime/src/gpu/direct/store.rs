@@ -398,7 +398,12 @@ impl Manifest {
                     }
                     let store_ids = match columns.next() {
                         None => native::legacy(),
-                        Some(field) => native::decode(field.strip_prefix("native=").ok_or("expected shader store ids")?)?,
+                        Some(field) => {
+                            let ids = field.strip_prefix("store_ids=")
+                                .or_else(|| field.strip_prefix("native=")) // Boot 4 manifest.
+                                .ok_or("expected shader store ids")?;
+                            native::decode(ids)?
+                        }
                     };
                     result.pairs.entry(family).or_default().push(PairRow { id, vs, ps, draws, store_ids });
                 }
@@ -471,7 +476,7 @@ impl Manifest {
         for (family, pairs) in &self.pairs {
             for row in pairs {
                 let ps = row.ps.map_or_else(|| "-".into(), |id| format!("{id:016x}"));
-                writeln!(text, "pair {family} {:016x} vs={:016x} ps={ps} draws={} native={}",
+                writeln!(text, "pair {family} {:016x} vs={:016x} ps={ps} draws={} store_ids={}",
                     row.id, row.vs, row.draws, native::encode(&row.store_ids)).unwrap();
             }
         }

@@ -205,20 +205,20 @@ fn load_programs(input: &Path, family: Family) -> Result<Programs, String> {
         }
     }
     let missing_ids = if missing.is_empty() { "-".into() } else { missing.join(",") };
-    let mut keys = std::collections::BTreeSet::new();
+    let mut ids = std::collections::BTreeSet::new();
     let mut unformed = 0;
     for (row, _) in &good {
         let mut formed = false;
         for &tag in &row.store_ids {
-            if let super::NativeTag::Id(key) = tag {
-                keys.insert(key);
+            if let super::NativeTag::Id(id) = tag {
+                ids.insert(id);
                 formed = true;
             }
         }
         unformed += usize::from(!formed);
     }
     let line = format!("A7 PROGRAMS expected={} found={} missing={missing_ids} store_ids={} unformed={unformed}",
-        rows.len(), good.len(), keys.len());
+        rows.len(), good.len(), ids.len());
     println!("{line}");
     if !missing.is_empty() || good.is_empty() {
         return Err(line);

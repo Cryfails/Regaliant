@@ -704,11 +704,11 @@ impl Capture {
 
 thread_local! {
     static SHARD: Cell<Option<usize>> = const { Cell::new(None) };
-    static PACKET: Cell<Option<Packet>> = const { Cell::new(None) };
+    static CAPTURE_SCOPE: Cell<Option<CaptureState>> = const { Cell::new(None) };
 }
 
 #[derive(Clone, Copy)]
-struct Packet {
+struct CaptureState {
     state: &'static Capture,
     family: Family,
     shard: usize,
@@ -826,8 +826,8 @@ pub(in crate::gpu) fn associate(addr: u64, code_hash: u64, stamp: ProgramStamp, 
     Some(retained)
 }
 
-pub(in crate::gpu) struct Scope {
-    previous: Option<Packet>,
+pub(in crate::gpu) struct CaptureScope {
+    previous: Option<CaptureState>,
     flight: Flight,
 }
 
@@ -844,16 +844,16 @@ fn thread_shard(state: &Capture) -> Option<usize> {
     Some(id)
 }
 
-impl Scope {
+impl CaptureScope {
     fn open(flight: Flight, shard: usize, family: Family, color_count: Option<u8>) -> Self {
-        let packet = Packet { state: flight.0, family, shard, color_count, outcome: Err(DropReason::Unreadable) };
-        Self { previous: PACKET.with(|slot| slot.replace(Some(packet))), flight }
+        let packet = CaptureState { state: flight.0, family, shard, color_count, outcome: Err(DropReason::Unreadable) };
+        Self { previous: CAPTURE_SCOPE.with(|slot| slot.replace(Some(packet))), flight }
     }
 }
 
-impl Drop for Scope {
+impl Drop for CaptureScope {
     fn drop(&mut self) {
-        if let Some(packet) = PACKET.with(|slot| slot.replace(self.previous)) {
+        if let Some(packet) = CAPTURE_SCOPE.with(|slot| slot.replace(self.previous)) {
             let state = self.flight.0;
             // Only this thread accesses its shard while the flight is live.
             let shard = unsafe { &mut *state.shards[packet.shard].get() };
@@ -877,7 +877,7 @@ fn record(shard: &mut Shard, family: Family, pair: DrawPair, color_count: Option
 /// The common receipt for a full indexed draw. Keep its pair even if this
 /// packet has no origin so that an ensuing family repeat can reuse it.
 pub(in crate::gpu) fn accepted_full(vs: &Prepared, ps: Option<&Prepared>, push: bool) -> Option<DrawPair> {
-    if let Some(packet) = PACKET.with(Cell::get) {
+    if let Some(packet) = CAPTURE_SCOPE.with(Cell::get) {
         let pair = packet.state.retain(vs, ps, push);
         accepted(pair);
         pair.ok()
@@ -894,7 +894,7 @@ pub(in crate::gpu) fn accepted_reuse(a7: bool, pair: Option<DrawPair>) {
 }
 
 fn accepted(pair: Result<DrawPair, DropReason>) {
-    PACKET.with(|slot| {
+    CAPTURE_SCOPE.with(|slot| {
         let Some(mut packet) = slot.get() else { return };
         if packet.outcome.is_ok() {
             return;
@@ -1314,7 +1314,7 @@ mod tests {
             let missing = prepare_registered(unregistered);
             assert_eq!(state.retain(&missing, None, false).err(), Some(DropReason::Missing));
             assert!(state.associations.used() < state.associations.cells.len());
-            let _packet = Scope::open(Capture::enter_state(state).unwrap(), 0, FAMILY, Some(0));
+            let _packet = CaptureScope::open(Capture::enter_state(state).unwrap(), 0, FAMILY, Some(0));
             assert!(accepted_full(&missing, None, false).is_none());
         });
         drain(state).unwrap();
@@ -1483,7 +1483,7 @@ mod tests {
     }
 
     fn full_indexed_draw(state: &'static Capture, stage: &Prepared) -> DrawPair {
-        let _packet = Scope::open(Capture::enter_state(state).unwrap(), 0, FAMILY, Some(0));
+        let _packet = CaptureScope::open(Capture::enter_state(state).unwrap(), 0, FAMILY, Some(0));
         accepted_full(stage, None, false).expect("full indexed draw retained")
     }
 
@@ -1503,7 +1503,7 @@ mod tests {
         let pair = full_indexed_draw(state, &stage);
         let repeat = Repeat::new(Selection::UNKNOWN, 0, 2, vk::Buffer::null(), 0, Some(pair));
         {
-            let _packet = Scope::open(Capture::enter_state(state).unwrap(), 0, FAMILY, Some(0));
+            let _packet = CaptureScope::open(Capture::enter_state(state).unwrap(), 0, FAMILY, Some(0));
             repeat.capture_emitted(true);
         }
         drain(state).unwrap();
@@ -1519,7 +1519,7 @@ mod tests {
         let card = CardArgs { record: 0x2000, indexed: true, count: 1, stride: 20, count_addr: 0, index_count: 9 };
         let args = DrawArgs::card_single(true, card, Some((0x3000, 2)), Some(2));
         {
-            let _packet = Scope::open(Capture::enter_state(state).unwrap(), 0, FAMILY, Some(0));
+            let _packet = CaptureScope::open(Capture::enter_state(state).unwrap(), 0, FAMILY, Some(0));
             repeat.capture_emitted(args.a7);
         }
         drain(state).unwrap();
@@ -1532,7 +1532,7 @@ mod tests {
         let (state, stage) = fixture(&temp.0);
         let pair = full_indexed_draw(state, &stage);
         {
-            let _packet = Scope::open(Capture::enter_state(state).unwrap(), 0, FAMILY, Some(0));
+            let _packet = CaptureScope::open(Capture::enter_state(state).unwrap(), 0, FAMILY, Some(0));
             DrawRun::append_fixture(pair);
         }
         drain(state).unwrap();
@@ -1660,7 +1660,7 @@ mod tests {
             let mut ps = prepared(ps_addr, vs.code_hash, insts, vs.tr.clone());
             ps.stage = rdna::translate::Stage::Fragment;
             state.insert_association(((ps_addr, registration), ps.code_hash)).unwrap();
-            let _packet = Scope::open(Capture::enter_state(state).unwrap(), 0, FAMILY, Some(1));
+            let _packet = CaptureScope::open(Capture::enter_state(state).unwrap(), 0, FAMILY, Some(1));
             assert!(accepted_full(&vs, Some(&ps), false).is_some());
         }
         let shard = unsafe { &*state.shards[0].get() };

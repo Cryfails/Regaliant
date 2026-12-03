@@ -31,6 +31,15 @@ const CLOSED: u64 = 1 << 63;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static STATE: OnceLock<Capture> = OnceLock::new();
+static REQUEST: OnceLock<Request> = OnceLock::new();
+
+struct Request {
+    path: PathBuf,
+    existing: PathBuf,
+    default_store: PathBuf,
+    misses_only: bool,
+    activated: OnceLock<()>,
+}
 
 #[cfg(test)]
 thread_local! {
@@ -38,9 +47,9 @@ thread_local! {
     static BEFORE_NATIVE_COPY: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
-/// The startup decision stays fixed after capture stops at shutdown.
-pub(in crate::gpu) fn armed_at_startup() -> bool {
-    STATE.get().is_some()
+/// Select the capture-capable loops even when capture will activate later.
+pub(in crate::gpu) fn requested_at_startup() -> bool {
+    REQUEST.get().is_some()
 }
 
 #[inline(always)]
@@ -49,12 +58,7 @@ pub(crate) fn enabled() -> bool {
     if TEST_CAPTURE.with(Cell::get).is_some() {
         return true;
     }
-    ENABLED.load(Relaxed)
-}
-
-#[inline]
-pub(in crate::gpu) fn sampling() -> bool {
-    enabled() && crate::gpu::tune::native_pass() != 0
+    ENABLED.load(Relaxed) && crate::gpu::tune::native_pass() != 0
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -791,7 +795,7 @@ struct CaptureState {
     outcome: Result<(), DropReason>,
 }
 
-pub(crate) fn arm(existing: impl FnOnce() -> PathBuf, default_store: impl FnOnce() -> PathBuf, miss_input: Option<&Path>) -> Result<(), String> {
+pub(crate) fn configure(existing: impl FnOnce() -> PathBuf, default_store: impl FnOnce() -> PathBuf, miss_input: Option<&Path>) -> Result<(), String> {
     let Some(setting) = std::env::var_os("DS_A7_CAPTURE") else { return Ok(()) };
     if setting == "0" {
         return Ok(());
@@ -800,9 +804,24 @@ pub(crate) fn arm(existing: impl FnOnce() -> PathBuf, default_store: impl FnOnce
     let env = Some(setting).filter(|p| !p.is_empty());
     let misses_only = env.is_none();
     let Some(path) = env.as_deref().map(Path::new).or(miss_input) else { return Ok(()) };
-    let boot_cache = std::path::absolute(existing()).map_err(|e| e.to_string())?;
-    let path = independent_path(&independent_path(path, &boot_cache)?, &default_store())?;
-    if !misses_only && child(&path, "manifest.txt")?.exists() {
+    REQUEST.set(Request {
+        path: path.into(), existing: existing(), default_store: default_store(), misses_only, activated: OnceLock::new(),
+    }).map_err(|_| "capture already configured".into())
+}
+
+pub(in crate::gpu) fn activate() {
+    let Some(request) = REQUEST.get() else { return };
+    request.activated.get_or_init(|| {
+        if let Err(error) = arm(request) {
+            crate::warn!("A7 capture: {error}");
+        }
+    });
+}
+
+fn arm(request: &Request) -> Result<(), String> {
+    let boot_cache = std::path::absolute(&request.existing).map_err(|e| e.to_string())?;
+    let path = independent_path(&independent_path(&request.path, &boot_cache)?, &request.default_store)?;
+    if !request.misses_only && child(&path, "manifest.txt")?.exists() {
         return Err("capture needs a fresh session directory".into());
     }
     let state = Capture {
@@ -822,7 +841,7 @@ pub(crate) fn arm(existing: impl FnOnce() -> PathBuf, default_store: impl FnOnce
         next_shard: AtomicUsize::new(0),
         active: AtomicU64::new(0),
         overflow: AtomicBool::new(false),
-        misses_only,
+        misses_only: request.misses_only,
     };
     STATE.set(state).map_err(|_| "capture already armed")?;
     ENABLED.store(true, Relaxed);
@@ -997,7 +1016,7 @@ pub(super) fn header_hash(p: &Prepared) -> Option<u64> {
 }
 
 pub(super) fn miss(family: Family, vs: &Prepared, ps: Option<&Prepared>, push: bool) {
-    if !sampling() {
+    if !enabled() {
         return;
     }
     let Some(flight) = Capture::enter() else { return };

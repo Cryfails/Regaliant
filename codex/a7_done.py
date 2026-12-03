@@ -128,6 +128,16 @@ def run_checks(out, outp, log, logp, man, manp, tool, toolp, famtxt):
             s = sum(r["draws"] for r in rows)
             want = num(counts.get(fam, {}), "draws")
             add(want is not None and s == want, "capture pair rows", f"{len(rows)} pairs, draws sum {s:.0f} vs counts draws {want} [{ln(manp, rows[0]['_line'])}]")
+    # The tool joins manifest rows by program before counting distinct shader store ids.
+    rows = pairs.get(fam, []) if fam else []
+    selected = {}
+    for row in rows:
+        ids = selected.setdefault(row["id"], set())
+        ids.update(tag for tag in row["store_ids"] if tag.startswith("k1:"))
+    program_count = len(selected)
+    want_ids = len(set().union(*selected.values()))
+    want_unformed = sum(not ids for ids in selected.values())
+
     # 4. tool lines
     if tool is None:
         for n in ("tool PROGRAMS", "tool unformed", "tool SPIRV", "tool RELOAD", "tool EXISTING", "tool RESULT"):
@@ -144,11 +154,11 @@ def run_checks(out, outp, log, logp, man, manp, tool, toolp, famtxt):
             nr("tool unformed", "no A7 PROGRAMS line")
         else:
             d = kv(l)
-            ok = num(d, "expected") is not None and num(d, "expected") == num(d, "found") and num(d, "found") > 0 and d.get("missing") == "-"
+            ok = program_count > 0 and num(d, "expected") == num(d, "found") == program_count and d.get("missing") == "-"
             add(ok, "tool PROGRAMS", f"expected={d.get('expected')} found={d.get('found')} missing={d.get('missing')} [{ln(toolp, i)}]")
-            measured = num(d, "store_ids") is not None and num(d, "unformed") is not None
-            info = f"store_ids={d.get('store_ids')} unformed={d.get('unformed')} [{ln(toolp, i)}]"
-            rows = pairs.get(fam, []) if fam else []
+            measured = num(d, "store_ids") == want_ids and num(d, "unformed") == want_unformed
+            info = (f"store_ids={d.get('store_ids')} unformed={d.get('unformed')} "
+                    f"expected_store_ids={want_ids} expected_unformed={want_unformed} [{ln(toolp, i)}]")
             if man is None or not rows:
                 add(False, "tool unformed", info + " (no manifest rows to check null pixel shaders)")
             else:
@@ -163,14 +173,15 @@ def run_checks(out, outp, log, logp, man, manp, tool, toolp, famtxt):
             add(False, "tool SPIRV", "no A7 SPIRV line")
         else:
             d = kv(l)
-            add(num(d, "differ") == 0, "tool SPIRV", f"same={d.get('same')} differ={d.get('differ')} [{ln(toolp, i)}]")
+            add(program_count > 0 and num(d, "same") == program_count and num(d, "differ") == 0, "tool SPIRV",
+                f"same={d.get('same')} differ={d.get('differ')} expected_programs={program_count} [{ln(toolp, i)}]")
         i, l = last("A7 RELOAD total")
         if l is None:
             add(False, "tool RELOAD", "no A7 RELOAD total line")
         else:
             d = kv(l)
-            add(num(d, "incompatible") == 0 and num(d, "failed") == 0 and (num(d, "ok") or 0) > 0, "tool RELOAD",
-                f"ok={d.get('ok')} incompatible={d.get('incompatible')} failed={d.get('failed')} [{ln(toolp, i)}]")
+            add(program_count > 0 and num(d, "ok") == program_count and num(d, "incompatible") == num(d, "failed") == 0, "tool RELOAD",
+                f"ok={d.get('ok')} incompatible={d.get('incompatible')} failed={d.get('failed')} expected_programs={program_count} [{ln(toolp, i)}]")
         i, l = last("A7 EXISTING")
         if l is None:
             add(False, "tool EXISTING", "no A7 EXISTING line")
@@ -255,11 +266,10 @@ def fx(**f):
         man = man.replace(BOOT4_FAMILY, "0x10:3")
     if f.get("badsum"):
         man = man.replace("draws=6 ", "draws=5 ")
-    exp = "3" if f.get("missing") else "2"
     tool = ("A7 DRIVER uuid=ab version=1 vendor=10de device=1 driver_version=2 driver_id=4\n"
-            f"A7 PROGRAMS expected=2 found={'1' if f.get('missing') else '2'} missing={'00000000000000aa' if f.get('missing') else '-'} store_ids=1 unformed=1\n"
-            f"A7 SPIRV same=2 differ={'1' if f.get('differ') else '0'}\n"
-            f"A7 RELOAD total ok=2 incompatible={'1' if f.get('incompat') else '0'} failed=0 read_us=5 create_us=9\n"
+            f"A7 PROGRAMS expected=2 found={'1' if f.get('missing') else '2'} missing={'00000000000000aa' if f.get('missing') else '-'} store_ids={0 if f.get('zeroids') else 1} unformed={0 if f.get('zerounformed') else 1}\n"
+            f"A7 SPIRV same={0 if f.get('zerosame') else 2} differ={'1' if f.get('differ') else '0'}\n"
+            f"A7 RELOAD total ok={1 if f.get('shortreload') else 2} incompatible={'1' if f.get('incompat') else '0'} failed=0 read_us=5 create_us=9\n"
             f"A7 EXISTING before files=3 newest_ms=1 after files=3 newest_ms=1 unchanged={'no' if f.get('changed') else 'yes'}\n"
             f"{'A7 RESULT FAIL x' if f.get('rfail') else 'A7 RESULT PASS'}\n")
     return out, log, man, tool
@@ -288,7 +298,9 @@ def self_test():
                     "partial": "capture counts", "nullbad": "tool unformed", "badsum": "capture pair rows", "missing": "tool PROGRAMS",
                                         "differ": "tool SPIRV", "incompat": "tool RELOAD", "changed": "tool EXISTING", "rfail": "tool RESULT",
                     "wrongfamily": "capture counts", "nocaps": "capture caps", "headerfull": "capture caps",
-                    "shardfull": "capture caps", "headerline": "capture caps"}.items():
+                    "shardfull": "capture caps", "headerline": "capture caps",
+                    "zeroids": "tool unformed", "zerounformed": "tool unformed",
+                    "zerosame": "tool SPIRV", "shortreload": "tool RELOAD"}.items():
         res, _ = run(**{k: True})
         expect(f"{k} -> FAIL {name}", res.get(name) == "FAIL")
     res, missing = run(noman=True, notool=True)

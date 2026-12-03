@@ -2702,7 +2702,7 @@ This happens when other software takes that range. Restart the PC and try again.
                 None
             }
         };
-        if let Err(e) = gpu::native_pass::direct::capture::arm(existing_shaders, default_shaders, native_input) {
+        if let Err(e) = gpu::native_pass::direct::capture::configure(existing_shaders, default_shaders, native_input) {
             crate::warn!("A7 capture: {e}");
         }
     }

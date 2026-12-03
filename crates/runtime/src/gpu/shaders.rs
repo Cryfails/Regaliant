@@ -398,9 +398,11 @@ pub(super) fn program_local(addr: u64) -> Result<(Instructions, u64), String> {
             if !stamp.is_current(r) {
                 return Ok((insts, hash));
             }
-            if let Some(associated) = super::native_pass::direct::capture::associate(addr, hash, stamp.program, &insts) {
-                insts = associated;
-            }
+            let Some(associated) = super::native_pass::direct::capture::associate(addr, hash, stamp.program, &insts) else {
+                // The next preparation must retry the capture association.
+                return Ok((insts, hash));
+            };
+            insts = associated;
         }
         LOCAL_PROGRAMS.with(|c| c.borrow_mut().insert(addr, (regs, r, insts.clone(), hash)));
     }

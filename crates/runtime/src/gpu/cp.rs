@@ -3719,7 +3719,7 @@ impl Cp {
     }
 
     fn build(name: &str, compute: bool, scout: bool) -> Cp {
-        let packet_loops = if super::native_pass::direct::capture::armed_at_startup() {
+        let packet_loops = if super::native_pass::direct::capture::requested_at_startup() {
             PacketLoops::new::<true>()
         } else {
             PacketLoops::new::<false>()
@@ -10180,7 +10180,7 @@ impl Cp {
         let _packet = if opcode == op::DRAW_INDEX_INDIRECT && n == 4 {
             super::native_pass::packet::begin_draw(at, !self.main_gfx)
         } else { None };
-        let a7 = Self::a7_indexed_draw::<A7>(opcode, super::native_pass::direct::capture::sampling);
+        let a7 = Self::a7_indexed_draw::<A7>(opcode, super::native_pass::direct::capture::enabled);
         let _capture = if a7 && _packet.is_some() {
             super::native_pass::direct::capture::CaptureScope::for_draw(at)
         } else { None };

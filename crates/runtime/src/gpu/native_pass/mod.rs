@@ -168,10 +168,11 @@ pub(crate) fn set_level(level: u64) -> Result<(), LevelError> {
         if !INSTALLED.load(Ordering::Acquire) {
             return Err(if requested_at_boot() { LevelError::CheckUnavailable } else { LevelError::Unprepared });
         }
+        if level == 3 && !CB_INIT_INSTALLED.load(Ordering::Acquire) {
+            return Err(LevelError::Site(CB_INIT_RVA));
+        }
+        direct::capture::activate();
         if level == 3 {
-            if !CB_INIT_INSTALLED.load(Ordering::Acquire) {
-                return Err(LevelError::Site(CB_INIT_RVA));
-            }
             report::readers_off(|| {
                 price::stop();
                 cost::stop_diversions();

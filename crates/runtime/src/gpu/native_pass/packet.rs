@@ -2192,13 +2192,15 @@ pub(in crate::gpu) fn begin_draw(at: u64, worker: bool) -> Option<DrawScope> {
     Some(DrawScope(LOWER.with(|lower| lower.replace(Some(current)))))
 }
 
-/// Census only. The W resource witness needs a proven packet depth base and
-/// bind provenance for the legacy repeat path.
-pub(in crate::gpu) fn rres_handover(at: u64, worker: bool) {
-    if ACTIVE.load(Relaxed) & RRES_W == 0 {
-        return;
+pub(in crate::gpu) fn begin_operands(at: u64, worker: bool) -> bool {
+    let settings = ACTIVE.load(Relaxed);
+    if settings & WINDOW_BITS == 0 || !LOWER.with(|lower| lower.get().is_some()) {
+        return false;
     }
-    with_draw(at, DrawLookup::Rres { worker }, |_, _, _, _, _| ());
+    if settings & RRES_W != 0 {
+        with_draw(at, DrawLookup::Rres { worker }, |_, _, _, _, _| ());
+    }
+    true
 }
 
 pub(in crate::gpu) fn lower_active() -> bool {

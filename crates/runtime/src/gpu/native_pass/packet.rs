@@ -282,6 +282,7 @@ struct Walk {
     span_end: u64,
     hash: u64,
     pass_serial: u64,
+    clip_changed: bool,
     armed_ro_reads: bool,
     legacy_reads: bool,
     count: usize,
@@ -423,7 +424,8 @@ const VIEWPORT_BIND: u64 = 1 << 53;
 const VIEWPORT_BAD_IMAGE: u64 = 1 << 52;
 const CLIP_CHECK: u64 = 1 << 51;
 const CLIP_BAD_IMAGE: u64 = 1 << 50;
-const LANE_7B: u64 = VIEWPORT_BIND | VIEWPORT_BAD_IMAGE | CLIP_CHECK | CLIP_BAD_IMAGE;
+const CLIP_HOOKS: u64 = 1 << 49;
+const LANE_7B: u64 = VIEWPORT_BIND | VIEWPORT_BAD_IMAGE | CLIP_CHECK | CLIP_BAD_IMAGE | CLIP_HOOKS;
 const WINDOW_BITS: u64 = !(PRESET_SWITCH | PACKET_ONLY | ARMED_RO_READS | SITE_TIMERS | LEGACY_READS
     | K2T_OBSERVE | WITNESS_B | CAPTURE_FAMILY | RRES_W | RRES_W2 | LANE_7B);
 
@@ -457,7 +459,7 @@ pub(super) fn available() -> bool { POOL.get().is_some() }
 
 pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, site_timers: bool,
     legacy_reads: bool, k2t: bool, witness_b: bool, rres_w: bool, rres_w2: bool,
-    clip_image: Option<bool>, viewport_image: Option<bool>,
+    clip_image: Option<bool>, viewport_image: Option<bool>, clip_hooks: bool,
 ) {
     let Some(pool) = POOL.get() else { return; };
     for cap in [&pool.producer_cap, &pool.pending_cap, &pool.member_cap, &pool.submission_cap, &pool.caller_cap, &pool.span_draw_cap, &pool.example_cap, &pool.read_failure_cap, &pool.read_sample_cap, &pool.faulted_pages_cap, &pool.pair_list_cap, &pool.settle_span_cap] {
@@ -518,6 +520,7 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, si
         pool.clip_checks.reset();
         lane_7b |= CLIP_CHECK;
         if !ok { lane_7b |= CLIP_BAD_IMAGE; }
+        if clip_hooks { lane_7b |= CLIP_HOOKS; }
     }
     if let Some(ok) = viewport_image {
         pool.viewport_binds.reset();
@@ -591,7 +594,9 @@ pub(super) fn setup_wanted(rva: u64, epoch: u64) -> bool {
     epoch != 0 && active & WINDOW_BITS == epoch
         && (matches!(rva, BIND | CONSTRUCT_RASTER) || rva == PRESET && active & PRESET_SWITCH != 0
             || matches!(rva, viewport_bind::EMIT | viewport_bind::BOUND)
-                && active & (VIEWPORT_BIND | VIEWPORT_BAD_IMAGE) == VIEWPORT_BIND)
+                && active & (VIEWPORT_BIND | VIEWPORT_BAD_IMAGE) == VIEWPORT_BIND
+            || matches!(rva, clip::RESET | clip::OPEN | clip::CLOSE)
+                && active & (CLIP_HOOKS | CLIP_BAD_IMAGE) == CLIP_HOOKS)
 }
 
 fn title_rva(memory: &Memory, rsp: Option<u64>, image: u64) -> u32 {
@@ -719,6 +724,28 @@ fn note_viewport_bound(pool: &Pool, who: u64, encoder: u64, tag: u64) {
 
 fn current_viewport_pass(state: &mut ProducerState, encoder: u64, tag: u64) -> Option<&mut PassSlot> {
     (state.pass_epoch == tag && encoder != 0 && state.pass.encoder == encoder).then_some(&mut state.pass)
+}
+
+pub(super) fn capture_clip(site: u64, encoder: u64, tag: u64) {
+    if !setup_wanted(site, tag) { return; }
+    let Some(pool) = POOL.get() else { return; };
+    capture_clip_from(pool, &Memory::current(), super::span::producer(), site, encoder, tag);
+}
+
+fn capture_clip_from(pool: &Pool, memory: &Memory, who: Option<u64>, site: u64, encoder: u64, tag: u64) {
+    let Some(event) = clip::Event::at(site) else { return; };
+    let word = memory.read::<4>(encoder, 0xfc).map(u32::from_le_bytes);
+    let captured = who.and_then(|who| pool.producer(who, true, |_, state| {
+        pool.clip_checks.observe(&mut state.clip, event, encoder, word, tag);
+        if let Some(id) = state.open
+            && (event != clip::Event::Reset || !clip::word_matches(event, word))
+        {
+            // A producer claim owns the OPEN slot until walk_exit closes it.
+            let walk = unsafe { (*pool.slots[id].walk.get()).assume_init_mut() };
+            if walk.epoch == tag { walk.clip_changed = true; }
+        }
+    }));
+    if captured.is_none() { pool.clip_checks.missing_producer(event, word, tag); }
 }
 
 #[derive(Clone, Copy)]
@@ -1228,6 +1255,7 @@ fn qword(bytes: &[u8], offset: usize) -> u64 {
 struct ProducerState {
     pass_epoch: u64,
     pass: PassSlot,
+    clip: clip::ClipSlot,
     open: Option<usize>,
     next: usize,
     serial: u64,
@@ -2332,6 +2360,11 @@ fn walk_open_from(
         let empty_caller = if empty_witness.is_some() { EmptyCaller::Expected } else { EmptyCaller::Ordinary };
         let settings = ACTIVE.load(Relaxed);
         if settings & WINDOW_BITS != active { return; }
+        if settings & CLIP_HOOKS != 0
+            && pool.clip_checks.check_open(&state.clip, encoder, active, settings & CLIP_BAD_IMAGE == 0).is_err()
+        {
+            return;
+        }
         let read_values = |probe: &Memory| read_open(pool, probe, crate::jobidle::image_base(), context,
             encoder, pass, settings);
         let before_reserve = (memory.legacy && empty_caller == EmptyCaller::Ordinary).then(|| {
@@ -3602,11 +3635,12 @@ fn check_lane_7b(pool: &Pool, walk: &Walk, settings: u64) -> Result<(), &'static
             walk.values.pass.ok().and(walk.values.viewport), walk.count)
     } else { Ok(()) };
     if settings & CLIP_CHECK != 0 {
-        pool.clip_checks.walks.fetch_add(1, Relaxed);
+        if settings & CLIP_HOOKS == 0 { pool.clip_checks.walks.fetch_add(1, Relaxed); }
         if settings & CLIP_BAD_IMAGE != 0 {
             pool.clip_checks.image_mismatch.fetch_add(1, Relaxed);
             return Err(clip::IMAGE_MISMATCH);
         }
+        if settings & CLIP_HOOKS != 0 { pool.clip_checks.check_sealed(walk.clip_changed, walk.epoch)?; }
     }
     viewport
 }
@@ -4050,7 +4084,11 @@ pub(in crate::gpu) fn begin_draw(at: u64, worker: bool, command: impl FnOnce() -
             {
                 // C3's claim/LEGACY transition is not present in this recorder yet.
                 // Keep the witness for the old-core comparison in the meantime.
-                let _ = hit.pool.clip_checks.check_witness(clip_word());
+                if hit.pool.clip_checks.check_witness(clip_word()).is_ok()
+                    && settings & CLIP_HOOKS != 0
+                {
+                    hit.pool.clip_checks.candidate_route_covered.fetch_add(1, Relaxed);
+                }
             }
             (hit.hint, hit.walk.legacy_reads, unconsumed)
         })?;
@@ -4970,6 +5008,7 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, compariso
     let view = view.map_or_else(|| "unavailable".into(), |view| view.to_string());
     let lane_7b = pool.lane_7b.load(Relaxed);
     if lane_7b & CLIP_CHECK != 0 { pool.clip_checks.render(out, label, &view); }
+    if lane_7b & CLIP_HOOKS != 0 { pool.clip_checks.render_hooks(out, label); }
     if lane_7b & VIEWPORT_BIND != 0 {
         let (witness_differs, z_half) = if witness_b { pool.view.viewport_counts() } else { (0, 0) };
         pool.viewport_binds.render(out, label, &view, witness_differs, z_half);
@@ -5411,22 +5450,28 @@ mod tests {
         assert!(out.contains("binds=5 emitted=1 skipped=3 unseen=1 spot_emitted=1 spot_skipped=0 cascade_emitted=0 cascade_skipped=1 prologue_emitted=0 prologue_skipped=1 other_emitted=0 other_skipped=1 emit_hits=4 emit_other_caller=1 emit_unmatched=2"), "{out}");
     }
 
-    fn lane_7b_accepts(pool: &Pool, settings: u64, pass: PassSlot) -> bool {
-        let copy = |at, out: &mut [u8]| {
+    fn lane_7b_walk_memory() -> impl Fn(u64, &mut [u8]) -> Option<()> {
+        |at, out: &mut [u8]| {
             match (at, out.len()) {
                 (0x5000, 16) => {
                     out[..8].copy_from_slice(&0x1000_u64.to_le_bytes());
                     out[8..].copy_from_slice(&0x2000_u64.to_le_bytes());
                 }
-                (0x1100, 20) => {
-                    out.fill(0);
-                    out[..4].copy_from_slice(&0xc003_2500_u32.to_le_bytes());
+                (0x1100, 20 | 40) => {
+                    for draw in out.chunks_exact_mut(20) {
+                        draw.fill(0);
+                        draw[..4].copy_from_slice(&0xc003_2500_u32.to_le_bytes());
+                    }
                 }
                 (0x8000, 20) => out.fill(0),
                 _ => return None,
             }
             Some(())
-        };
+        }
+    }
+
+    fn lane_7b_accepts(pool: &Pool, settings: u64, pass: PassSlot) -> bool {
+        let copy = lane_7b_walk_memory();
         let memory = Memory::fixture(&copy);
         let values = read_open(pool, &memory, 0, 0, pass.encoder,
             reaching_pass(pass, true, pass.encoder), settings);
@@ -5455,6 +5500,95 @@ mod tests {
 
     fn lane_7b_pass(outcome: ViewportOutcome) -> PassSlot {
         PassSlot { viewport: outcome, valid: 1, encoder: 0x6000, bind_rva: SPOT, ..Default::default() }
+    }
+
+    fn lane_7b_clip_emit(pool: &Pool, site: u64, encoder: u64, word: Option<u32>, tag: u64) {
+        let copy = |at, out: &mut [u8]| {
+            assert_eq!(at, encoder + 0xfc);
+            out.copy_from_slice(&word?.to_le_bytes());
+            Some(())
+        };
+        capture_clip_from(pool, &Memory::fixture(&copy), Some(2), site, encoder, tag);
+    }
+
+    #[test]
+    fn lane_7b_clip_matches_only_known_windows_on_the_producer() {
+        let pool = Pool::new();
+        let encoder = 0x6000;
+        let check = |encoder, tag| pool.producer(2, true, |_, state|
+            pool.clip_checks.check_open(&state.clip, encoder, tag, true)).unwrap();
+        let emit = |site, encoder, word, tag| lane_7b_clip_emit(&pool, site, encoder, word, tag);
+        let mut tag = 19;
+        assert_eq!(check(encoder, tag), Err(clip::WINDOW_UNKNOWN));
+        emit(clip::RESET, encoder, Some(clip::CLOSED_WORD | 0x0208_0037), tag);
+        // This unrelated emit has no clip hook and never tries to read the word.
+        emit(0x1d18444, encoder, None, tag);
+        emit(clip::OPEN, encoder, Some(0x0108_000b), tag);
+        assert_eq!(check(encoder, tag), Err(clip::WINDOW_OPEN));
+        assert_eq!(check(encoder + 8, tag), Ok(()));
+        emit(clip::CLOSE, encoder, Some(clip::CLOSED_WORD | 0x0008_0007), tag);
+        assert_eq!(check(encoder, tag), Ok(()));
+        emit(clip::CLOSE, encoder + 8, Some(clip::CLOSED_WORD), tag);
+        assert_eq!(check(encoder, tag), Err(clip::WINDOW_UNKNOWN));
+        tag += 1;
+        emit(clip::OPEN, encoder, None, tag);
+        assert_eq!(check(encoder, tag), Err(clip::WINDOW_UNKNOWN));
+        tag += 1;
+        emit(clip::OPEN, encoder, Some(0), tag);
+        emit(clip::OPEN, encoder + 8, Some(0), tag);
+        assert_eq!(check(encoder, tag), Err(clip::WINDOW_UNKNOWN));
+        tag += 1;
+        assert_eq!(check(encoder, tag), Err(clip::WINDOW_UNKNOWN));
+        emit(clip::RESET, encoder, Some(clip::CLOSED_WORD), tag);
+        assert_eq!(check(encoder, tag), Ok(()));
+
+        let mut out = String::new();
+        pool.clip_checks.render(&mut out, "K2", "6");
+        pool.clip_checks.render_hooks(&mut out, "K2");
+        assert_eq!(out.lines().next().unwrap(), "NPASS PACKET_CLIP label=K2 view=6 reset_emits=2 opens=4 closes=2 close_unmatched=1 window_nested=1 window_open_at_walk=1 changed_in_walk=0 witness_differs=0 image_mismatch=0 walks=9 candidate_route_covered=0 words_01=4 words_00=3 words_other=0 bit22=0");
+        assert!(out.contains("reason=depth_clip_word_unread count=1 "), "{out}");
+        assert!(out.contains("reason=depth_clip_window_unknown count=5 "), "{out}");
+    }
+
+    #[test]
+    fn lane_7b_clip_change_between_members_survives_close_and_refuses_publication() {
+        let pool = Pool::new();
+        let tag = 29;
+        let encoder = 0x6000;
+        let copy = lane_7b_walk_memory();
+        let memory = Memory::fixture(&copy);
+        let start = 0x1100;
+        let end = start + 40;
+        lane_7b_clip_emit(&pool, clip::RESET, encoder, Some(clip::CLOSED_WORD), tag);
+        let id = pool.producer(2, false, |index, state| {
+            assert_eq!(pool.clip_checks.check_open(&state.clip, encoder, tag, true), Ok(()));
+            let id = pool.reserve(index, state, Walk {
+                producer: 2, epoch: tag, encoder, span_end: end, cb: 0x5000,
+                bounds: Bounds { begin: 0x1000, end: 0x2000, cursor: start, ceiling: 0x1fff },
+                hash: span_hash(&memory, start, end).unwrap(), ..Walk::default()
+            }).unwrap();
+            assert!(pool.append(id, Member { base: Ok(0x8000), ..fixture_member(start, 0) }));
+            id
+        }).unwrap();
+        lane_7b_clip_emit(&pool, clip::OPEN, encoder, Some(0), tag);
+        lane_7b_clip_emit(&pool, clip::CLOSE, encoder, Some(clip::CLOSED_WORD), tag);
+        pool.producer(2, false, |_, state| {
+            assert!(pool.append(id, Member { base: Ok(0x8000), ..fixture_member(start + 20, 0) }));
+            state.open = None;
+            pool.close(id);
+        }).unwrap();
+        let slot = &pool.slots[id];
+        assert!(slot.claim_closed());
+        pool.mark_unready(id);
+        let walk = unsafe { (*slot.walk.get()).assume_init_ref() };
+        assert!(walk.clip_changed);
+        let mut batch = PendingBatch::default();
+        assert!(!try_match(&pool, id, walk, &mut batch, &[(0x1000, 1024)], false, &memory, CLIP_CHECK | CLIP_HOOKS));
+        assert!(batch.first.is_none());
+        assert_eq!(slot.state.load(Relaxed), FREE);
+        let mut out = String::new();
+        pool.clip_checks.render_hooks(&mut out, "K2");
+        assert!(out.contains("reason=depth_clip_changed_in_walk count=1 "), "{out}");
     }
 
     #[test]
@@ -6939,7 +7073,7 @@ mod tests {
         fn arm(&self, only: bool, legacy: bool) {
             stop();
             crate::gpu::tune::store_native_pass(1);
-            arm(FIXTURE_EPOCH, only, false, true, false, legacy, false, false, false, false, None, None);
+            arm(FIXTURE_EPOCH, only, false, true, false, legacy, false, false, false, false, None, None, false);
             self.reads.set(0);
             self.put(self.cb + 16, &self.draw.to_le_bytes());
         }

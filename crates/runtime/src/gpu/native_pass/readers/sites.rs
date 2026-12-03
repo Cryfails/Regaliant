@@ -6,7 +6,7 @@ use crate::gpu::flightrec::MeasurementSlot;
 use crate::patch::{GatedHandler, GatedHook, HookReplay, Patcher};
 use crate::titlefix::fnv1a;
 
-use super::super::{cost::reader, statefn};
+use super::super::{clip, cost::reader, statefn};
 
 pub(super) const CAPTURE: u32 = 1;
 pub(in crate::gpu::native_pass) const CULL_ON_DISABLES: &[u64] = &[
@@ -279,6 +279,7 @@ pub(in crate::gpu::native_pass) struct Registry {
     pub(in crate::gpu::native_pass) refused: Vec<Refusal>,
     pub(in crate::gpu::native_pass) instance: Result<(), (u64, String)>,
     pub(in crate::gpu::native_pass) clip_image: Option<bool>,
+    clip_hooks_requested: bool,
 }
 
 static REGISTRY: OnceLock<Registry> = OnceLock::new();
@@ -290,6 +291,10 @@ pub(in crate::gpu::native_pass) fn registry() -> Option<&'static Registry> {
 }
 
 impl Registry {
+    pub(in crate::gpu::native_pass) fn clip_hook_image(&self) -> Option<bool> {
+        self.clip_hooks_requested.then(|| self.group_installed(clip::GROUP))
+    }
+
     pub(in crate::gpu::native_pass) fn viewport_image(&self) -> bool {
         self.clip_image.is_some() && self.group_installed(super::viewport_bind::GROUP)
     }
@@ -338,6 +343,38 @@ pub(crate) struct Plan {
     admitted: Vec<Sites>,
     refused: Vec<Refusal>,
     clip_image: Option<bool>,
+    clip_hooks_requested: bool,
+}
+
+fn clip_sites() -> Sites {
+    const NO_VECTORS: Abi = Abi { xmm: 0, prologue_stack_bytes: 0 };
+    const fn site(rva: u64, len: usize, hash: u64, abi: Abi, handler: Handler) -> Site {
+        Site { code: Fingerprint { rva, len, hash }, abi, handler, optional: false }
+    }
+    Sites {
+        name: clip::GROUP,
+        hooks: vec![
+            site(clip::RESET, 5, 0x34b1f724ae0dc352, NO_VECTORS, Handler::Packet),
+            site(clip::OPEN, 5, 0x34b1f724ae0dc352, NO_VECTORS, Handler::Packet),
+            site(clip::CLOSE, 5, 0x34b1f724ae0dc352, NO_VECTORS, Handler::Packet),
+        ],
+        callers: &[],
+    }
+}
+
+fn plan_clip(plan: &mut Plan, image: &[u8], reserved: &[(u64, usize)]) {
+    if !plan.clip_hooks_requested { return; }
+    let group = clip_sites();
+    let result = if clip::image_matches(image) {
+        validate(image, reserved, &group)
+    } else {
+        Err(Refusal { group: group.name, rva: clip::RESET,
+            reason: clip::IMAGE_MISMATCH.into(), optional: false })
+    };
+    match result {
+        Ok(()) => plan.admitted.push(group),
+        Err(failed) => plan.refused.push(failed),
+    }
 }
 
 fn matches(image: &[u8], code: Fingerprint) -> bool {
@@ -394,7 +431,8 @@ fn conflict(site: &Site, code: Fingerprint, abi: Abi) -> Option<&'static str> {
 pub(crate) fn plan_sites(image: &[u8], reserved: &[(u64, usize)]) -> Plan {
     let lane_7b = std::env::var("DS_NPASS_7B").as_deref() == Ok("1");
     let mut plan = Plan { admitted: Vec::new(), refused: Vec::new(),
-        clip_image: lane_7b.then(|| super::super::clip::image_matches(image)) };
+        clip_image: lane_7b.then(|| clip::image_matches(image)),
+        clip_hooks_requested: std::env::var("DS_NPASS_CLIP_HOOKS").as_deref() == Ok("1") };
     let mut optional = Vec::new();
     for mut group in super::site_groups() {
         let name = group.name;
@@ -439,6 +477,7 @@ pub(crate) fn plan_sites(image: &[u8], reserved: &[(u64, usize)]) -> Plan {
             }
         }
     }
+    plan_clip(&mut plan, image, reserved);
     plan
 }
 
@@ -497,7 +536,7 @@ fn add_group(
         };
         subscriptions.push((index, site.handler));
     }
-    let timed = group.name != super::proof::GROUP && group.name != super::viewport_bind::GROUP;
+    let timed = !matches!(group.name, super::proof::GROUP | super::viewport_bind::GROUP | clip::GROUP);
     let hooks: Vec<_> = additions.iter().enumerate().map(|(i, site)| hook(site, start + i, timed)).collect();
     p.hook_group_with_replay(ranges, &hooks, replay).map_err(|(rva, reason)| fail(rva, reason))?;
     registry.physical.extend(additions);
@@ -511,7 +550,8 @@ pub(crate) fn install_sites(
     p: &mut Patcher<'_>, ranges: &[(u64, u64)], plan: Plan, counters: bool,
     instance: Result<(), (u64, String)>,
 ) {
-    let mut registry = Registry { physical: Vec::new(), refused: plan.refused, instance, clip_image: plan.clip_image };
+    let mut registry = Registry { physical: Vec::new(), refused: plan.refused, instance,
+        clip_image: plan.clip_image, clip_hooks_requested: plan.clip_hooks_requested };
     if counters {
         let physical: Vec<_> = statefn::OFFSETS.iter().enumerate().map(|(index, &rva)| {
             let code = Fingerprint { rva, len: 6, hash: 0x82d75a35aabe38aa };
@@ -640,6 +680,7 @@ extern "sysv64" fn dispatch(regs: *const u64, index: u32, gate: u32, vectors: *c
         let regs = unsafe { &*regs.cast::<[u64; 16]>() };
         let args = HookArgs { regs, vectors, abi, epoch: tag, site: site.code.rva, registration: None };
         match site.code.rva {
+            clip::RESET | clip::OPEN | clip::CLOSE => packet::capture_clip(site.code.rva, args.gpr(14), tag),
             viewport_bind::EMIT => packet::capture_viewport_emit(args.gpr(3), args.gpr(5), tag),
             viewport_bind::BOUND => packet::capture_viewport_bound(args.gpr(14), tag),
             _ => {
@@ -1163,7 +1204,8 @@ mod tests {
             tramp_base: 0x2400_0000, tramp: &mut tramp, tramp_used: 0, hook_allocator: None, native_arena: None,
         };
         patcher.hook_group(&ranges, &extra).unwrap();
-        let mut registry = Registry { physical: Vec::new(), refused: Vec::new(), instance: Ok(()), clip_image: None };
+        let mut registry = Registry { physical: Vec::new(), refused: Vec::new(), instance: Ok(()),
+            clip_image: None, clip_hooks_requested: false };
         for group in required.into_iter().chain(optional) {
             add_group(&mut patcher, &ranges, &mut registry, group).unwrap();
         }

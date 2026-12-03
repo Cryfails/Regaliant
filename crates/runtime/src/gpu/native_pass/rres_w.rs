@@ -1,6 +1,8 @@
 //! W-only observations. Handle answers, member evidence and part state stay on the CP thread.
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::OnceLock;
+use parking_lot::{Mutex, MutexGuard};
 
 use crate::gpu::exec::rres::{self, PlacementKind};
 use crate::gpu::{exec::Exec, tune};
@@ -165,6 +167,9 @@ struct Scratch {
     unions: Vec<(usize, IndexProbe)>,
     ranges: Vec<IndexProbe>,
 }
+
+// One graphics CP and up to sixteen parallel workers. Only W arms this pool.
+static SCRATCH_POOL: OnceLock<[Mutex<Scratch>; 17]> = OnceLock::new();
 impl Scratch {
     fn new() -> Self {
         Self {
@@ -173,6 +178,28 @@ impl Scratch {
             unions: Vec::with_capacity(INDEX_CAP),
             ranges: Vec::with_capacity(INDEX_CAP),
         }
+    }
+    fn fill(&mut self, index: impl Iterator<Item = (usize, Result<Option<IndexRange>, Reason>)>) -> bool {
+        self.clear();
+        let mut full = false;
+        for (run, range) in index {
+            if self.index_members.len() == INDEX_CAP { full = true; break; }
+            self.index_members.push(IndexMember { run, range });
+            if let Ok(Some(range)) = range {
+                if let Some((id, union)) = self.unions.last_mut().filter(|(id, _)| *id == run) {
+                    let _ = id;
+                    let end = union.range.end().max(range.end());
+                    union.range.base = union.range.base.min(range.base);
+                    union.range.bytes = end - union.range.base;
+                } else {
+                    self.unions.push((run, IndexProbe { range, answer: None, compared: false, different: false }));
+                }
+                if !self.ranges.iter().any(|p| p.range == range) {
+                    self.ranges.push(IndexProbe { range, answer: None, compared: false, different: false });
+                }
+            }
+        }
+        full
     }
     fn clear(&mut self) {
         self.units.fill(None);
@@ -246,7 +273,7 @@ impl Part {
 struct Local {
     epoch: u64,
     end: u64,
-    scratch: Option<Scratch>,
+    scratch: Option<MutexGuard<'static, Scratch>>,
     part: Option<Part>,
     at: u64,
     repeat_source: Option<Walk>,
@@ -289,6 +316,7 @@ impl Drop for Chunk {
         LOCAL.with_borrow_mut(|local| {
             local.flush();
             (local.epoch, local.end) = self.previous;
+            if local.epoch == 0 { local.scratch = None; }
         });
     }
 }
@@ -303,35 +331,16 @@ pub(super) fn part_first(walk: Walk, i: usize) -> Option<u64> {
 pub(super) fn start_part(walk: Walk, address: u64, first: usize, worker: bool, parts_for_walk: u64, index: impl Iterator<Item = (usize, Result<Option<IndexRange>, Reason>)>) {
     LOCAL.with_borrow_mut(|l| {
         l.flush();
-        let scratch = l.scratch.get_or_insert_with(|| {
-            add(SCRATCH, 1);
-            Scratch::new()
-        });
         let started = tick();
-        scratch.clear();
-        let mut full = false;
-        for (run, range) in index {
-            if scratch.index_members.len() == INDEX_CAP { full = true; break; }
-            scratch.index_members.push(IndexMember { run, range });
-            if let Ok(Some(range)) = range {
-                if let Some((id, union)) = scratch.unions.last_mut().filter(|(id, _)| *id == run) {
-                    let _ = id;
-                    let end = union.range.end().max(range.end());
-                    union.range.base = union.range.base.min(range.base);
-                    union.range.bytes = end - union.range.base;
-                } else {
-                    scratch.unions.push((run, IndexProbe { range, answer: None, compared: false, different: false }));
-                }
-                if !scratch.ranges.iter().any(|p| p.range == range) {
-                    scratch.ranges.push(IndexProbe { range, answer: None, compared: false, different: false });
-                }
-            }
+        if l.scratch.is_none() {
+            l.scratch = SCRATCH_POOL.get().and_then(|pool| pool.iter().find_map(Mutex::try_lock));
         }
+        let full = l.scratch.as_mut().is_none_or(|scratch| scratch.fill(index));
         maximum(PARTS_MAX, parts_for_walk);
         add(PARTS, 1);
         if parts_for_walk == 1 { add(WALKS, 1); }
         if !worker { add(PARTS_MAIN, 1); }
-        maximum(INDEX_HIGH, scratch.index_members.len() as u64);
+        maximum(INDEX_HIGH, l.scratch.as_ref().map_or(0, |s| s.index_members.len()) as u64);
         if full { add(INDEX_FULL, 1); }
         let mut part = Part {
             walk, address, first, last: first, worker, bound: l.end, members: 0,
@@ -360,7 +369,7 @@ pub(super) fn member(walk: Walk, i: usize, at: u64) {
             p.last = i;
             p.members += 1;
             p.repeat_source = l.repeat_source;
-            l.at = at;
+            l.at = if l.scratch.is_some() { at } else { 0 };
         }
     });
 }
@@ -817,6 +826,10 @@ pub(super) fn reset(epoch: u64) {
     for cell in TOTAL.iter().chain(REFUSE.iter().flatten().flatten()).chain(CHECK.iter().flatten()).chain(PRICE.iter().flatten()) {
         cell.store(0, Relaxed);
     }
+    SCRATCH_POOL.get_or_init(|| std::array::from_fn(|_| {
+        add(SCRATCH, 1);
+        Mutex::new(Scratch::new())
+    }));
     EPOCH.store(epoch, Relaxed);
 }
 

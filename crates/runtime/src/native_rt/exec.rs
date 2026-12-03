@@ -2969,6 +2969,23 @@ fn gpu_private_names() -> &'static [String] {
     })
 }
 
+/// The title's labels written into the mirror as buffer markers at the bottom of the pipe, with no
+/// barrier before or after them (`Exec::write_marker`; a wait on such a label still asks for its
+/// barrier): RELEASE_MEM's, and a WRITE_DATA of up to 4 dwords met while a full barrier is already
+/// asked for (the title's partial flush before its label, a wait, an earlier label), that barrier
+/// left asked for the next command. Otherwise a full barrier pair around each label (~290 a flip
+/// at the level load, a queue's wait on its own label 1-4 marks later). On by default in alone
+/// mode since 2026-12-03 (the GPU ~1.6 ms a flip lighter, the level load +3.5%, the turn +7.5%);
+/// `DS_NATIVE_LABEL_MARKERS=0` off, `=1` RELEASE_MEM's only.
+fn label_markers() -> u8 {
+    static ON: OnceLock<u8> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("DS_NATIVE_LABEL_MARKERS").ok().and_then(|v| v.parse().ok()) {
+        Some(v) => v,
+        None if alone() => 2,
+        None => 0,
+    })
+}
+
 fn gpu_private_on() -> bool {
     alone() && !gpu_private_names().is_empty()
 }
@@ -4629,8 +4646,8 @@ enum Op {
     /// Guest bytes copied at the submission, for the mirror.
     Upload(Vec<(u64, Vec<u8>)>),
     Dispatch(Box<Disp>),
-    /// A CP write (labels: the executor's promises).
-    Write { addr: u64, data: Vec<u32> },
+    /// A CP write (labels: the executor's promises); `wd` WRITE_DATA's (not RELEASE_MEM's).
+    Write { addr: u64, data: Vec<u32>, wd: bool },
     /// `epoch`: the flips the walk had met when it met the wait; `walk`: the
     /// label's value in guest memory then.
     /// `exec_takes`: the map window's pages (page numbers [p0, p1)) the next command reads or
@@ -7587,14 +7604,14 @@ impl Front {
         }
     }
 
-    fn cp_write(&mut self, addr: u64, data: Vec<u32>) {
+    fn cp_write(&mut self, addr: u64, data: Vec<u32>, wd: bool) {
         let (first, n) = (data.first().copied(), data.len() as u64);
         mark_touch(addr, addr + 4 * data.len() as u64);
         gc_note(self.queue, "write", 0, &[(addr, 4 * data.len() as u64, true)]);
         if alone() {
             note_writers(&[(addr, 4 * data.len() as u64)], self.queue);
         }
-        self.ops.push(Op::Write { addr, data });
+        self.ops.push(Op::Write { addr, data, wd });
         self.stats.writes += 1;
         self.fast_clears(addr, addr + 4 * n, first, 0);
     }
@@ -7633,8 +7650,8 @@ impl Front {
                 let a = a64(w(2) & !3, w(3));
                 let data = a64(w(4), w(5));
                 match data_sel {
-                    1 => self.cp_write(a, vec![data as u32]),
-                    2 => self.cp_write(a, vec![data as u32, (data >> 32) as u32]),
+                    1 => self.cp_write(a, vec![data as u32], false),
+                    2 => self.cp_write(a, vec![data as u32, (data >> 32) as u32], false),
                     3 | 4 => self.stats.timestamps += 1,
                     _ => {}
                 }
@@ -7665,7 +7682,7 @@ impl Front {
                 if matches!(dst, 1 | 2 | 5) && p.len() > 3 {
                     let vals = if no_incr { vec![*p.last().unwrap()] } else { p[3..].to_vec() };
                     let guest = alone().then(|| vals.clone());
-                    self.cp_write(a64(w(1), w(2)), vals);
+                    self.cp_write(a64(w(1), w(2)), vals, true);
                     if let Some(data) = guest {
                         self.ops.push(Op::Guest(Box::new(GuestOp { addr: a64(w(1), w(2)), data, timestamp: false, interrupt: None, flip: None, copy: None, lod: None })));
                     }
@@ -8800,7 +8817,7 @@ impl Run {
             return;
         }
         for o in &s.ops {
-            if let Op::Write { addr, data } = o {
+            if let Op::Write { addr, data, .. } = o {
                 for k in 0..data.len() as u64 {
                     let v = self.writers.entry(addr + 4 * k).or_default();
                     if !v.contains(&s.queue) {
@@ -8884,7 +8901,7 @@ impl Run {
         }
         let sq = self.seqs.entry(s.queue).or_default();
         for o in &ops {
-            if let Op::Write { addr, data } = o {
+            if let Op::Write { addr, data, .. } = o {
                 for k in 0..data.len() as u64 {
                     self.pending_writes.entry(addr + 4 * k).or_default().insert((self.next_seq, s.queue));
                 }
@@ -9890,6 +9907,9 @@ impl Run {
                 if self.ex.stats.lane_changes > 0 {
                     crate::info!("native exec: lanes: {} changes of lane so far, {} waits across them ({} of them copies after the other lane's gathers), {} joins", self.ex.stats.lane_changes, self.ex.stats.lane_waits, self.stats.lane_gath_waits, self.ex.stats.joins);
                 }
+                if self.ex.stats.markers > 0 {
+                    crate::info!("native exec: labels' dwords written as buffer markers so far {} (DS_NATIVE_LABEL_MARKERS)", self.ex.stats.markers);
+                }
                 let sites = ::native::exec::barrier_sites();
                 if !sites.is_empty() {
                     let n: u64 = sites.iter().map(|e| e.2).sum();
@@ -9948,7 +9968,7 @@ impl Run {
         }
         let Some(o) = self.queues.get_mut(&q).and_then(|v| v.pop_front()) else { return };
         let seq = self.seqs.get_mut(&q).and_then(|v| v.pop_front());
-        if let (Op::Write { addr, data }, Some(s)) = (&o, seq) {
+        if let (Op::Write { addr, data, .. }, Some(s)) = (&o, seq) {
             for k in 0..data.len() as u64 {
                 if let Some(set) = self.pending_writes.get_mut(&(addr + 4 * k)) {
                     set.remove(&(s, q));
@@ -11482,14 +11502,19 @@ impl Run {
                     r
                 }
             }
-            Op::Write { addr, data } => {
+            Op::Write { addr, data, wd } => {
                 self.ex.gsync(0, addr);
                 let lw = label_watch();
                 if lw != 0 && addr <= lw && lw < addr + 4 * data.len() as u64 && label_line() {
                     crate::info!("native exec: label {lw:#x} at flip {}: a CP write by queue {q:#x}: {:x?}", self.flips, &data[((lw - addr) / 4) as usize..((lw - addr) / 4 + 2).min(data.len() as u64) as usize]);
                 }
-                // (RELEASE_MEM and WRITE_DATA write after the work before them.)
-                self.ex.order_why(0);
+                // (RELEASE_MEM and WRITE_DATA write after the work before them: as buffer markers,
+                // `label_markers`, or after a full barrier.)
+                let lm = label_markers();
+                let mark = lm >= 1 && self.ex.markers_ok() && (!wd || (lm >= 2 && data.len() <= 4 && self.ex.full_pending()));
+                if !mark {
+                    self.ex.order_why(0);
+                }
                 let due = self.ex.submitted() + 1;
                 for (k, v) in data.iter().enumerate() {
                     self.labels.insert(addr + 4 * k as u64, *v);
@@ -11527,7 +11552,11 @@ impl Run {
                     }
                 }
                 if in_span(addr, 4 * data.len() as u64) {
-                    self.ex.write(addr, &data)
+                    if mark {
+                        self.ex.write_marker(addr, &data)
+                    } else {
+                        self.ex.write(addr, &data)
+                    }
                 } else {
                     Ok(())
                 }

@@ -740,6 +740,7 @@ pub(crate) struct RecCtx {
     pub(crate) heap_set: vk::DescriptorSet,
     pub(crate) ckpt: Option<ash::nv::device_diagnostic_checkpoints::Device>,
     pub(crate) cond: Option<ash::ext::conditional_rendering::Device>,
+    pub(crate) marker: Option<ash::amd::buffer_marker::Device>,
 }
 
 /// Records batch `b` into `cb`: its records' copies, its guard passes (`guard`, the guard pass's

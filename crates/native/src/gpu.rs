@@ -66,6 +66,9 @@ pub struct Gpu {
     /// a marker after each dispatch and draw, read back when its work does
     /// not end (`Exec::checkpoint_report`).
     pub ckpt: Option<ash::nv::device_diagnostic_checkpoints::Device>,
+    /// VK_AMD_buffer_marker: a value written once the work before has reached a stage, without
+    /// a barrier (the title's labels at the end of the pipe, `DS_NATIVE_LABEL_MARKERS`).
+    pub marker: Option<ash::amd::buffer_marker::Device>,
     /// The device's samplers may filter anisotropically and use
     /// `MIRROR_CLAMP_TO_EDGE` (both enabled when it has them).
     pub sampler_aniso: bool,
@@ -575,6 +578,10 @@ impl Gpu {
         if want_ckpt {
             ext_names.push(ash::nv::device_diagnostic_checkpoints::NAME.as_ptr());
         }
+        let want_marker = has_ext(ash::amd::buffer_marker::NAME);
+        if want_marker {
+            ext_names.push(ash::amd::buffer_marker::NAME.as_ptr());
+        }
         let want_ext_mem = has_ext(ash::khr::external_memory_win32::NAME);
         if want_ext_mem {
             ext_names.push(ash::khr::external_memory_win32::NAME.as_ptr());
@@ -648,6 +655,7 @@ impl Gpu {
         let cond = want_cond.then(|| ash::ext::conditional_rendering::Device::new(&instance, &device));
         let fault = want_fault.then(|| ash::ext::device_fault::Device::new(&instance, &device));
         let ckpt = want_ckpt.then(|| ash::nv::device_diagnostic_checkpoints::Device::new(&instance, &device));
+        let marker = want_marker.then(|| ash::amd::buffer_marker::Device::new(&instance, &device));
         let ext_mem = want_ext_mem.then(|| ash::khr::external_memory_win32::Device::new(&instance, &device));
         let ext_host = want_host.then(|| ash::ext::external_memory_host::Device::new(&instance, &device));
         let queue = unsafe { device.get_device_queue(family, 0) };
@@ -676,7 +684,7 @@ impl Gpu {
         let layouts = [heap_layout];
         let heap_set = vkr(unsafe { device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(heap_pool).set_layouts(&layouts)) }, "heap set")?[0];
         let cmd_pool = vkr(unsafe { device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }, "command pool")?;
-        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, cqueue, jqueue, share_families, name, subgroup_size, sparse: sparse_ok, partitioned: want_part, ext_host, import_align, max_reconv: want_mr, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt, sampler_aniso: base.sampler_anisotropy == vk::TRUE, mirror_clamp: have12.sampler_mirror_clamp_to_edge == vk::TRUE, ext_mem, device_uuid, pcache: vk::PipelineCache::null(), pcache_path: None, pcache_dirty: std::sync::atomic::AtomicBool::new(false), pcache_saver: std::sync::Mutex::new(None) })
+        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, cqueue, jqueue, share_families, name, subgroup_size, sparse: sparse_ok, partitioned: want_part, ext_host, import_align, max_reconv: want_mr, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt, marker, sampler_aniso: base.sampler_anisotropy == vk::TRUE, mirror_clamp: have12.sampler_mirror_clamp_to_edge == vk::TRUE, ext_mem, device_uuid, pcache: vk::PipelineCache::null(), pcache_path: None, pcache_dirty: std::sync::atomic::AtomicBool::new(false), pcache_saver: std::sync::Mutex::new(None) })
     }
 
     pub(crate) fn memory_type(&self, bits: u32, want: vk::MemoryPropertyFlags) -> Option<u32> {

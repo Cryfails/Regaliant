@@ -144,6 +144,7 @@ enum DCmd {
     Timestamp { stage: vk::PipelineStageFlags, pool: vk::QueryPool, query: u32 },
     ResetQueries { pool: vk::QueryPool, first: u32, count: u32 },
     Checkpoint(u64),
+    Marker { stage: vk::PipelineStageFlags, buf: vk::Buffer, off: u64, value: u32 },
     BeginCond { buf: vk::Buffer, off: u64 },
     EndCond,
 }
@@ -185,11 +186,12 @@ impl DList {
         self.cmds.len()
     }
 
-    /// Records the list into `cb` on `d` (conditional rendering and checkpoints where given).
+    /// Records the list into `cb` on `d` (conditional rendering, checkpoints and buffer markers where
+    /// given).
     ///
     /// # Safety
     /// `cb` is being recorded, and every handle in the list is alive.
-    pub(crate) unsafe fn replay(&self, d: &ash::Device, cond: Option<&ash::ext::conditional_rendering::Device>, ckpt: Option<&ash::nv::device_diagnostic_checkpoints::Device>, cb: vk::CommandBuffer) {
+    pub(crate) unsafe fn replay(&self, d: &ash::Device, cond: Option<&ash::ext::conditional_rendering::Device>, ckpt: Option<&ash::nv::device_diagnostic_checkpoints::Device>, mark: Option<&ash::amd::buffer_marker::Device>, cb: vk::CommandBuffer) {
         for c in &self.cmds {
             match *c {
                 DCmd::CopyBuffer { src, dst, at, n } => d.cmd_copy_buffer(cb, src, dst, sl(&self.copies, (at, n))),
@@ -223,6 +225,11 @@ impl DList {
                         c.cmd_set_checkpoint(cb, m as usize as *const std::ffi::c_void);
                     }
                 }
+                DCmd::Marker { stage, buf, off, value } => {
+                    if let Some(m) = mark {
+                        m.cmd_write_buffer_marker(cb, stage, buf, off, value);
+                    }
+                }
                 DCmd::BeginCond { buf, off } => {
                     if let Some(c) = cond {
                         let info = vk::ConditionalRenderingBeginInfoEXT::default().buffer(buf).offset(off);
@@ -245,12 +252,13 @@ pub(crate) struct Recorder {
     device: ash::Device,
     cond: Option<ash::ext::conditional_rendering::Device>,
     ckpt: Option<ash::nv::device_diagnostic_checkpoints::Device>,
+    marker: Option<ash::amd::buffer_marker::Device>,
     list: RefCell<DList>,
 }
 
 impl Recorder {
-    pub(crate) fn new(device: ash::Device, cond: Option<ash::ext::conditional_rendering::Device>, ckpt: Option<ash::nv::device_diagnostic_checkpoints::Device>) -> Recorder {
-        Recorder { device, cond, ckpt, list: RefCell::new(DList::default()) }
+    pub(crate) fn new(device: ash::Device, cond: Option<ash::ext::conditional_rendering::Device>, ckpt: Option<ash::nv::device_diagnostic_checkpoints::Device>, marker: Option<ash::amd::buffer_marker::Device>) -> Recorder {
+        Recorder { device, cond, ckpt, marker, list: RefCell::new(DList::default()) }
     }
 
     /// The list recorded so far (an empty one in its place).
@@ -272,6 +280,18 @@ impl Recorder {
             }
         } else if let Some(c) = &self.ckpt {
             c.cmd_set_checkpoint(cb, marker as usize as *const std::ffi::c_void);
+        }
+    }
+
+    /// A buffer marker: `value` written at `buf`+`off` once the work before has reached `stage`,
+    /// where the device has them.
+    pub(crate) unsafe fn cmd_write_marker(&self, cb: vk::CommandBuffer, stage: vk::PipelineStageFlags, buf: vk::Buffer, off: u64, value: u32) {
+        if is_deferred(cb) {
+            if self.marker.is_some() {
+                self.push(|_| DCmd::Marker { stage, buf, off, value });
+            }
+        } else if let Some(m) = &self.marker {
+            m.cmd_write_buffer_marker(cb, stage, buf, off, value);
         }
     }
 

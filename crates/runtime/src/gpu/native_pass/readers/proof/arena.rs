@@ -17,27 +17,55 @@ const WAIT_AT: u64 = 0x9040f1;
 const WAIT_RETURN: u64 = 0x904126;
 const WAIT_PATH: &[super::Fingerprint] = &[fingerprint(0x9040ec, 0x41, 0xf48f4973163a113d)];
 
-pub(super) const FLIP: Probe = probe(FLIP_AT, 6, 0x82d75a35aabe38aa, &[
-    fingerprint(0xa1518b, 5, 0xf84855b8684efbed), fingerprint(FLIP_AT, 0x1d, 0x0e5dc1eea3f02b1a),
-], flip);
+pub(super) const FLIP: Probe = probe(
+    FLIP_AT,
+    6,
+    0x82d75a35aabe38aa,
+    &[
+        fingerprint(0xa1518b, 5, 0xf84855b8684efbed),
+        fingerprint(FLIP_AT, 0x1d, 0x0e5dc1eea3f02b1a),
+    ],
+    flip,
+);
 pub(super) const RESET_ENTRY: Probe = probe(RESET_AT, 5, 0x0c3a1f7669bc43c3, &[], reset_entry);
-pub(super) const RESET_DONE: Probe = probe(RESET_RETURN, 7, 0x15df431e17655805, &[
-    fingerprint(0x811c27, 0x25, 0x31b4fbe2213a0ab6),
-], reset_done);
-pub(super) const ALLOC_ENTRY: Probe = probe(ALLOC_AT, 6, 0x82d75a35aabe38aa, &[
-    fingerprint(0x7f9cf0, 0x1b, 0xbb9949b46d2c94a7),
-], alloc_entry);
-pub(super) const ALLOC_DONE: Probe = probe(ALLOC_RETURN, 5, 0xf09bb2dab950a421, &[
-    fingerprint(0x7f9f02, 0x59, 0xe491a67bebb7c472),
-], alloc_done);
-pub(super) const EOP: Probe = probe(EOP_AT, 6, 0x82d75a35aabe38aa, &[
-    fingerprint(0x904030, 76, 0x03fea51cf0cb699d),
-], eop);
+pub(super) const RESET_DONE: Probe = probe(
+    RESET_RETURN,
+    7,
+    0x15df431e17655805,
+    &[fingerprint(0x811c27, 0x25, 0x31b4fbe2213a0ab6)],
+    reset_done,
+);
+pub(super) const ALLOC_ENTRY: Probe = probe(
+    ALLOC_AT,
+    6,
+    0x82d75a35aabe38aa,
+    &[fingerprint(0x7f9cf0, 0x1b, 0xbb9949b46d2c94a7)],
+    alloc_entry,
+);
+pub(super) const ALLOC_DONE: Probe = probe(
+    ALLOC_RETURN,
+    5,
+    0xf09bb2dab950a421,
+    &[fingerprint(0x7f9f02, 0x59, 0xe491a67bebb7c472)],
+    alloc_done,
+);
+pub(super) const EOP: Probe = probe(
+    EOP_AT,
+    6,
+    0x82d75a35aabe38aa,
+    &[fingerprint(0x904030, 76, 0x03fea51cf0cb699d)],
+    eop,
+);
 pub(super) const WAIT_START: Probe = probe(WAIT_AT, 7, 0x99b82a6b04e5f96a, WAIT_PATH, wait);
 pub(super) const WAIT_DONE: Probe = probe(WAIT_RETURN, 7, 0xd93ad27ef85777f6, WAIT_PATH, wait);
 
 #[derive(Clone, Copy)]
-struct Stamp { epoch: u64, frame: u64, generation: u64, value: u64 }
+struct Stamp {
+    epoch: u64,
+    frame: u64,
+    generation: u64,
+    value: u64,
+}
 
 thread_local! {
     static RESET: Cell<Option<Stamp>> = const { Cell::new(None) };
@@ -46,7 +74,9 @@ thread_local! {
 }
 
 fn flip(args: &HookArgs<'_>, read: &Read) -> TapResult {
-    if read.return_rva(args.entry_rsp().ok_or(())?, 0).ok_or(())? != 0xa15190 { return Ok(None); }
+    if read.return_rva(args.entry_rsp().ok_or(())?, 0).ok_or(())? != 0xa15190 {
+        return Ok(None);
+    }
     let renderer = args.gpr(7);
     let generation = u64::from(read.d(renderer, 0xc).ok_or(())?);
     let handle_read = HANDLE_EPOCH.get() != args.epoch;
@@ -54,9 +84,26 @@ fn flip(args: &HookArgs<'_>, read: &Read) -> TapResult {
         let address = crate::jobidle::image_base().checked_add(HANDLE).ok_or(())?;
         let bytes = read.bytes::<12>(address, 8).ok_or(())?;
         HANDLE_EPOCH.set(args.epoch);
-        (u32::from_le_bytes(bytes[8..].try_into().unwrap()), u64::from_le_bytes(bytes[..8].try_into().unwrap()))
-    } else { (0, 0) };
-    Ok(Some((u64::from(handle_read), [renderer, generation, u64::from(index), pointer, args.gpr(5), 0, 0, 0])))
+        (
+            u32::from_le_bytes(bytes[8..].try_into().unwrap()),
+            u64::from_le_bytes(bytes[..8].try_into().unwrap()),
+        )
+    } else {
+        (0, 0)
+    };
+    Ok(Some((
+        u64::from(handle_read),
+        [
+            renderer,
+            generation,
+            u64::from(index),
+            pointer,
+            args.gpr(5),
+            0,
+            0,
+            0,
+        ],
+    )))
 }
 
 fn matches_object(pointer: u64, rva: u64) -> bool {
@@ -65,61 +112,146 @@ fn matches_object(pointer: u64, rva: u64) -> bool {
 
 fn reset_entry(args: &HookArgs<'_>, read: &Read) -> TapResult {
     let object = args.gpr(7);
-    if !matches_object(object, ARENA) { return Ok(None); }
-    let frame = args.entry_rsp().and_then(|sp| sp.checked_sub(8)).ok_or(())?;
+    if !matches_object(object, ARENA) {
+        return Ok(None);
+    }
+    let frame = args
+        .entry_rsp()
+        .and_then(|sp| sp.checked_sub(8))
+        .ok_or(())?;
     let generation = read.generation().ok_or(())?;
     let value = u64::from(read.d(object, 0x90).ok_or(())?);
-    RESET.set(Some(Stamp { epoch: args.epoch, frame, generation, value }));
+    RESET.set(Some(Stamp {
+        epoch: args.epoch,
+        frame,
+        generation,
+        value,
+    }));
     Ok(Some((0, [object, generation, value, frame, 0, 0, 0, 0])))
 }
 
 fn reset_done(args: &HookArgs<'_>, read: &Read) -> TapResult {
     let object = args.gpr(3);
-    if !matches_object(object, ARENA) { return Ok(None); }
-    let stamp = RESET.take().filter(|stamp| stamp.epoch == args.epoch && stamp.frame == args.gpr(5)).ok_or(())?;
+    if !matches_object(object, ARENA) {
+        return Ok(None);
+    }
+    let stamp = RESET
+        .take()
+        .filter(|stamp| stamp.epoch == args.epoch && stamp.frame == args.gpr(5))
+        .ok_or(())?;
     let generation = read.generation().ok_or(())?;
     let slot = u64::from(read.d(object, 0x90).ok_or(())?);
-    Ok(Some((0, [object, stamp.generation, stamp.value, generation, slot, stamp.frame, 0, 0])))
+    Ok(Some((
+        0,
+        [
+            object,
+            stamp.generation,
+            stamp.value,
+            generation,
+            slot,
+            stamp.frame,
+            0,
+            0,
+        ],
+    )))
 }
 
 fn alloc_entry(args: &HookArgs<'_>, read: &Read) -> TapResult {
-    if !matches_object(args.gpr(6), HANDLE) { return Ok(None); }
-    let frame = args.entry_rsp().and_then(|sp| sp.checked_sub(8)).ok_or(())?;
+    if !matches_object(args.gpr(6), HANDLE) {
+        return Ok(None);
+    }
+    let frame = args
+        .entry_rsp()
+        .and_then(|sp| sp.checked_sub(8))
+        .ok_or(())?;
     let generation = read.generation().ok_or(())?;
     let value = args.gpr(7);
-    ALLOCATION.set(Some(Stamp { epoch: args.epoch, frame, generation, value }));
+    ALLOCATION.set(Some(Stamp {
+        epoch: args.epoch,
+        frame,
+        generation,
+        value,
+    }));
     // The return receipt carries the frame and size. This bounded TLS stamp
     // avoids spending a journal row on every allocator invocation.
     super::stamp_only()
 }
 
 fn alloc_done(args: &HookArgs<'_>, read: &Read) -> TapResult {
-    if !matches_object(args.gpr(12), HANDLE) { return Ok(None); }
-    let stamp = ALLOCATION.take().filter(|stamp| stamp.epoch == args.epoch && stamp.frame == args.gpr(5)).ok_or(())?;
+    if !matches_object(args.gpr(12), HANDLE) {
+        return Ok(None);
+    }
+    let stamp = ALLOCATION
+        .take()
+        .filter(|stamp| stamp.epoch == args.epoch && stamp.frame == args.gpr(5))
+        .ok_or(())?;
     let size = args.gpr(3);
     let generation = read.generation().ok_or(())?;
     let caller = read.return_rva(stamp.frame, 8).ok_or(())?;
     let pointer = args.gpr(0);
-    let valid = pointer != 0 && size != 0 && size == stamp.value && stamp.generation == generation
+    let valid = pointer != 0
+        && size != 0
+        && size == stamp.value
+        && stamp.generation == generation
         && pointer.checked_add(size).is_some();
-    Ok(Some((u64::from(!valid), [pointer, size, caller, generation, stamp.generation, stamp.frame, 0, 0])))
+    Ok(Some((
+        u64::from(!valid),
+        [
+            pointer,
+            size,
+            caller,
+            generation,
+            stamp.generation,
+            stamp.frame,
+            0,
+            0,
+        ],
+    )))
 }
 
 fn wait(args: &HookArgs<'_>, read: &Read) -> TapResult {
     let renderer = args.gpr(3);
     let generation = u64::from(read.d(renderer, 0xc).ok_or(())?);
     let parity = u64::from(read.d(renderer, 0x918).ok_or(())?);
-    if parity > 1 { return Err(()); }
+    if parity > 1 {
+        return Err(());
+    }
     let label = read.q(renderer, 0x8e8 + 8 * parity).ok_or(())?;
     let expected = read.q(renderer, 0x8f8 + 8 * parity).ok_or(())?;
     // At WAIT_RETURN either branch has already observed the equality.
-    Ok(Some((0, [renderer, generation, parity, label, expected, args.gpr(5), 0, 0])))
+    Ok(Some((
+        0,
+        [
+            renderer,
+            generation,
+            parity,
+            label,
+            expected,
+            args.gpr(5),
+            0,
+            0,
+        ],
+    )))
 }
 
 fn eop(args: &HookArgs<'_>, read: &Read) -> TapResult {
-    if read.return_rva(args.entry_rsp().ok_or(())?, 0).ok_or(())? != 0x904071 { return Ok(None); }
+    if read.return_rva(args.entry_rsp().ok_or(())?, 0).ok_or(())? != 0x904071 {
+        return Ok(None);
+    }
     let cb = args.gpr(7);
-    Ok(Some((0, [cb, args.gpr(8), u64::from(args.gpr(9) as u32), read.cursor(cb).ok_or(())?, args.gpr(5), 0, 0, 0])))
+    Ok(Some((
+        0,
+        [
+            cb,
+            args.gpr(8),
+            u64::from(args.gpr(9) as u32),
+            read.cursor(cb).ok_or(())?,
+            args.gpr(5),
+            0,
+            0,
+            0,
+        ],
+    )))
 }
 
 #[derive(Default)]
@@ -133,12 +265,21 @@ impl RangeIndex {
     fn finish(&mut self) {
         self.ranges.sort_unstable();
         let mut max_end = 0;
-        self.max_end = self.ranges.iter().map(|&(_, end)| { max_end = end.max(max_end); max_end }).collect();
+        self.max_end = self
+            .ranges
+            .iter()
+            .map(|&(_, end)| {
+                max_end = end.max(max_end);
+                max_end
+            })
+            .collect();
     }
 
     fn overlaps(&self, start: u64, end: u64) -> bool {
         let count = self.ranges.partition_point(|&(other, _)| other < end);
-        count.checked_sub(1).is_some_and(|i| self.max_end[i] > start)
+        count
+            .checked_sub(1)
+            .is_some_and(|i| self.max_end[i] > start)
     }
 
     fn covers(&self, start: u64, end: u64) -> bool {
@@ -147,25 +288,33 @@ impl RangeIndex {
     }
 }
 
-fn bad_slot(before: u64, after: u64) -> bool { before > 1 || after != (before ^ 1) }
+fn bad_slot(before: u64, after: u64) -> bool {
+    before > 1 || after != (before ^ 1)
+}
 
 #[derive(Clone, Copy)]
-struct Label {
-    key: Accepted,
-    frame: u32,
-    address: u64,
-    observed_tick: Option<u64>,
+pub(in crate::gpu::native_pass) struct Label {
+    pub(in crate::gpu::native_pass) key: Accepted,
+    pub(in crate::gpu::native_pass) frame: u32,
+    pub(in crate::gpu::native_pass) address: u64,
+    pub(in crate::gpu::native_pass) observed_tick: Option<u64>,
 }
 
-pub(super) struct Receipts<'a> {
-    copies: &'a [AcceptedCopy],
-    labels: &'a [Label],
+pub(in crate::gpu::native_pass) struct Receipts<'a> {
+    pub(in crate::gpu::native_pass) copies: &'a [AcceptedCopy],
+    pub(in crate::gpu::native_pass) labels: &'a [Label],
     // A separate signal and wait can prove an otherwise late copy's edge.
-    proved_copy_edges: &'a [(Accepted, Accepted)],
+    pub(in crate::gpu::native_pass) proved_copy_edges: &'a [(Accepted, Accepted)],
 }
 
-fn copy_after_label(copy: Accepted, label: Accepted, proved_edges: &[(Accepted, Accepted)]) -> Option<bool> {
-    if proved_edges.contains(&(copy, label)) { return Some(false); }
+fn copy_after_label(
+    copy: Accepted,
+    label: Accepted,
+    proved_edges: &[(Accepted, Accepted)],
+) -> Option<bool> {
+    if proved_edges.contains(&(copy, label)) {
+        return Some(false);
+    }
     match (copy.earlier(label), label.earlier(copy)) {
         (Some(true), _) => Some(false),
         (_, Some(true)) => Some(true),
@@ -183,18 +332,42 @@ pub(super) fn summarize(report: &mut Report<'_>, rows: &[Row], receipts: Option<
         match row.site {
             ALLOC_RETURN if row.kind == 0 => {
                 let [pointer, size, _, generation, ..] = row.words;
-                ranges.entry(generation as u32).or_default().ranges.push((pointer, pointer + size));
+                ranges
+                    .entry(generation as u32)
+                    .or_default()
+                    .ranges
+                    .push((pointer, pointer + size));
             }
             RESET_RETURN => resets.entry(row.words[3] as u32).or_default().push(row),
             RESET_AT => *reset_entries.entry(row.words[1] as u32).or_default() += 1,
-            EOP_AT => { labels.insert(row.words[2] as u32, row.words[1]); }
-            WAIT_RETURN => { label_waits.insert(row.words[1] as u32, row); }
+            EOP_AT => {
+                labels.insert(row.words[2] as u32, row.words[1]);
+            }
+            WAIT_RETURN => {
+                label_waits.insert(row.words[1] as u32, row);
+            }
             _ => {}
         }
     }
     ranges.values_mut().for_each(RangeIndex::finish);
-    let (mut handle_index, mut handle_pointer, mut reset_count, mut slots, mut gen_step, mut bad_alloc, mut next_overlap, mut labels_seen) = (
-        Count::default(), Count::default(), Count::default(), Count::default(), Count::default(), Count::default(), Count::default(), Count::default(),
+    let (
+        mut handle_index,
+        mut handle_pointer,
+        mut reset_count,
+        mut slots,
+        mut gen_step,
+        mut bad_alloc,
+        mut next_overlap,
+        mut labels_seen,
+    ) = (
+        Count::default(),
+        Count::default(),
+        Count::default(),
+        Count::default(),
+        Count::default(),
+        Count::default(),
+        Count::default(),
+        Count::default(),
     );
     let mut flips = 0;
     let mut c2_candidates = 0;
@@ -204,63 +377,129 @@ pub(super) fn summarize(report: &mut Report<'_>, rows: &[Row], receipts: Option<
             handle_index.observe(row.words[2] < 2, row);
             handle_pointer.observe(row.words[3] != 0, row);
         }
-        if !report.scored(row) { continue; }
+        if !report.scored(row) {
+            continue;
+        }
         match row.site {
             FLIP_AT => {
                 flips += 1;
                 let generation = (row.words[1] as u32).wrapping_add(1);
                 let paired = resets.get(&generation).map_or(0, Vec::len);
-                reset_count.observe(reset_entries.get(&generation) != Some(&1) || paired != 1, row);
+                reset_count.observe(
+                    reset_entries.get(&generation) != Some(&1) || paired != 1,
+                    row,
+                );
             }
             RESET_RETURN => {
                 let [_, before_gen, before, after_gen, after, ..] = row.words;
                 slots.observe(bad_slot(before, after), row);
-                if let Some(prior) = resets.get(&(after_gen as u32).wrapping_sub(1)).filter(|v| v.len() == 1) {
-                    gen_step.observe(before_gen != after_gen || (prior[0].words[3] as u32).wrapping_add(1) != after_gen as u32
-                        || prior[0].words[4] != before, row);
+                if let Some(prior) = resets
+                    .get(&(after_gen as u32).wrapping_sub(1))
+                    .filter(|v| v.len() == 1)
+                {
+                    gen_step.observe(
+                        before_gen != after_gen
+                            || (prior[0].words[3] as u32).wrapping_add(1) != after_gen as u32
+                            || prior[0].words[4] != before,
+                        row,
+                    );
                 }
             }
             ALLOC_RETURN => {
                 bad_alloc.observe(row.kind != 0, row);
-                if row.kind != 0 { continue; }
+                if row.kind != 0 {
+                    continue;
+                }
                 let [ptr, size, _, generation, ..] = row.words;
                 let frame = generation as u32;
                 if let Some(previous) = ranges.get(&frame.wrapping_sub(1)) {
                     next_overlap.observe(previous.overlaps(ptr, ptr + size), row);
                 }
-                if ranges.contains_key(&frame.wrapping_sub(2)) { c2_candidates += 1; }
+                if ranges.contains_key(&frame.wrapping_sub(2)) {
+                    c2_candidates += 1;
+                }
             }
             WAIT_RETURN => {
                 let frame = (row.words[1] as u32).wrapping_sub(2);
                 if let Some(&label) = labels.get(&frame) {
-                    labels_seen.observe(label != row.words[3] || u64::from(frame) != row.words[4], row);
+                    labels_seen.observe(
+                        label != row.words[3] || u64::from(frame) != row.words[4],
+                        row,
+                    );
                 }
             }
             _ => {}
         }
     }
-    handle_index.print(report, "G4", "handle_index_below_two", "first_renderer_flip");
-    handle_pointer.print(report, "G4", "handle_pointer_nonzero", "first_renderer_flip");
+    report.require(&[FLIP_AT]);
+    handle_index.print(
+        report,
+        "G4",
+        "handle_index_below_two",
+        "first_renderer_flip",
+    );
+    handle_pointer.print(
+        report,
+        "G4",
+        "handle_pointer_nonzero",
+        "first_renderer_flip",
+    );
+    report.require(&[FLIP_AT, RESET_AT, RESET_RETURN]);
     reset_count.print(report, "G4", "reset_count_differs", "renderer_frames");
-    slots.print(report, "G4", "slot_alternation_differs", "reset_entry_and_store");
+    slots.print(
+        report,
+        "G4",
+        "slot_alternation_differs",
+        "reset_entry_and_store",
+    );
     gen_step.print(report, "G4", "generation_step_differs", "successive_resets");
+    report.require(&[ALLOC_AT, ALLOC_RETURN]);
     bad_alloc.print(report, "G4", "allocation_unreadable", "allocator_returns");
     next_overlap.print(report, "G4", "overlap_c_plus_1", "arena_allocation_ranges");
+    report.require(&[EOP_AT, WAIT_RETURN]);
     labels_seen.print(report, "G4", "label_wait_differs", "eop_and_renderer_wait");
-    report.gap("G4", "outstanding_arena_jobs", flips, "arena_job_lifecycle_census_unproved");
+    report.gap(
+        "G4",
+        "outstanding_arena_jobs",
+        flips,
+        "arena_job_lifecycle_census_unproved",
+    );
     let Some(receipts) = receipts else {
-        report.gap("G4", "overlap_c_plus_2_before_label", c2_candidates, "lane1_arena_label_order_not_wired");
-        let copies = rows.iter().filter(|r| [0x9131c0, 0x914e10, 0x912e60].contains(&r.site) && report.scored(**r)).count() as u64;
-        report.gap("G4", "arena_copies_after_label", copies, "lane1_arena_label_order_not_wired");
+        report.gap(
+            "G4",
+            "overlap_c_plus_2_before_label",
+            c2_candidates,
+            "lane1_arena_label_order_not_wired",
+        );
+        let copies = rows
+            .iter()
+            .filter(|r| [0x9131c0, 0x914e10, 0x912e60].contains(&r.site) && report.scored(**r))
+            .count() as u64;
+        report.gap(
+            "G4",
+            "arena_copies_after_label",
+            copies,
+            "lane1_arena_label_order_not_wired",
+        );
         return;
     };
     let mut more_overlap = Count::default();
     for &row in rows {
-        if row.site != ALLOC_RETURN || row.kind != 0 || !report.scored(row) { continue; }
+        if row.site != ALLOC_RETURN || row.kind != 0 || !report.scored(row) {
+            continue;
+        }
         let [ptr, size, _, generation, ..] = row.words;
         let c = (generation as u32).wrapping_sub(2);
-        let Some(prior) = ranges.get(&c) else { continue; };
-        let Some(label) = receipts.labels.iter().find(|l| l.frame == c && labels.get(&c) == Some(&l.address)) else { continue; };
+        let Some(prior) = ranges.get(&c) else {
+            continue;
+        };
+        let Some(label) = receipts
+            .labels
+            .iter()
+            .find(|l| l.frame == c && labels.get(&c) == Some(&l.address))
+        else {
+            continue;
+        };
         if label.observed_tick.is_some_and(|tick| row.end < tick) {
             more_overlap.observe(prior.overlaps(ptr, ptr + size), row);
         }
@@ -268,17 +507,52 @@ pub(super) fn summarize(report: &mut Report<'_>, rows: &[Row], receipts: Option<
     let (mut late_copy, mut unjoined) = (0, 0);
     let mut eligible = 0;
     for copy in receipts.copies {
-        let Some(end) = copy.source.checked_add(copy.bytes).filter(|_| copy.bytes != 0) else { continue; };
-        if !ranges.get(&copy.frame).is_some_and(|arena| arena.covers(copy.source, end)) { continue; }
-        let label = receipts.labels.iter().find(|label| label.frame == copy.frame && labels.get(&copy.frame) == Some(&label.address));
-        if let Some(late) = label.and_then(|label| copy_after_label(copy.key, label.key, receipts.proved_copy_edges)) {
+        let Some(end) = copy
+            .source
+            .checked_add(copy.bytes)
+            .filter(|_| copy.bytes != 0)
+        else {
+            continue;
+        };
+        if !ranges
+            .get(&copy.frame)
+            .is_some_and(|arena| arena.covers(copy.source, end))
+        {
+            continue;
+        }
+        let label = receipts.labels.iter().find(|label| {
+            label.frame == copy.frame && labels.get(&copy.frame) == Some(&label.address)
+        });
+        if let Some(late) = label
+            .and_then(|label| copy_after_label(copy.key, label.key, receipts.proved_copy_edges))
+        {
             eligible += 1;
             late_copy += u64::from(late);
-        } else { unjoined += 1; }
+        } else {
+            unjoined += 1;
+        }
     }
-    more_overlap.print(report, "G4", "overlap_c_plus_2_before_label", "accepted_label_completion");
-    report.count("G4", "arena_copies_after_label", late_copy, eligible, "accepted_order");
-    report.count("G4", "arena_copy_label_unjoined", unjoined, eligible + unjoined, "accepted_order");
+    report.require(&[EOP_AT, ALLOC_AT, ALLOC_RETURN, WAIT_AT, WAIT_RETURN]);
+    more_overlap.print(
+        report,
+        "G4",
+        "overlap_c_plus_2_before_label",
+        "accepted_label_completion",
+    );
+    report.count(
+        "G4",
+        "arena_copies_after_label",
+        late_copy,
+        eligible,
+        "accepted_order",
+    );
+    report.count(
+        "G4",
+        "arena_copy_label_unjoined",
+        unjoined,
+        eligible + unjoined,
+        "accepted_order",
+    );
 }
 
 #[cfg(test)]
@@ -291,7 +565,10 @@ mod tests {
         assert!(!bad_slot(1, 0));
         assert!(bad_slot(1, 1));
         assert!(bad_slot(5, 4));
-        let mut ranges = RangeIndex { ranges: vec![(64, 96), (16, 80), (32, 35)], ..RangeIndex::default() };
+        let mut ranges = RangeIndex {
+            ranges: vec![(64, 96), (16, 80), (32, 35)],
+            ..RangeIndex::default()
+        };
         ranges.finish();
         assert!(ranges.overlaps(38, 50));
         assert!(!ranges.overlaps(96, 100));

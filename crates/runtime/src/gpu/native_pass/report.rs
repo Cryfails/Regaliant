@@ -606,7 +606,8 @@ impl Window {
         if self.reader_proof {
             let edges = accepted[1].zip(accepted[self.intervals + 1]).filter(|_| complete)
                 .map(|(a, b)| (a.sequence, b.sequence, a.tick, b.tick));
-            readers::proof::render(&mut out, self.label, self.epoch, self.intervals, edges);
+            readers::proof::render(&mut out, self.label, self.epoch, self.intervals, edges,
+                readers::proof::AcceptedInputs::default());
         }
         self.render_upper(first, last, entered, closed, &mut out);
         render_late(&mut out, self.label, self.epoch);

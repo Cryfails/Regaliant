@@ -36,25 +36,61 @@ fn stamp(args: &HookArgs<'_>, read: &Read) -> TapResult {
     let serial = NEXT.get().checked_add(1).ok_or(())?;
     NEXT.set(serial);
     let record = Creation {
-        epoch: args.epoch, serial, frame: args.gpr(5), wrapper: args.gpr(7), header,
+        epoch: args.epoch,
+        serial,
+        frame: args.gpr(5),
+        wrapper: args.gpr(7),
+        header,
         // R13 is the title's argument A. The invoked relocation writes A to
         // H+0x10; reading the as-yet unrelocated word here would read a different value.
-        entry: args.gpr(13), size: u32::from_le_bytes([size0, size1, size2, size3]), stage,
+        entry: args.gpr(13),
+        size: u32::from_le_bytes([size0, size1, size2, size3]),
+        stage,
         programmed: None,
     };
     PENDING.set(Some(record));
-    Ok(Some((0, [record.wrapper, header, record.entry, u64::from(record.size), u64::from(stage), serial, 0, 0])))
+    Ok(Some((
+        0,
+        [
+            record.wrapper,
+            header,
+            record.entry,
+            u64::from(record.size),
+            u64::from(stage),
+            serial,
+            0,
+            0,
+        ],
+    )))
 }
 
 // Called directly by the same sceAgcCreateShader invocation, after the old
 // core has independently relocated and registered the actual program pair.
-pub(crate) fn programmed(epoch: u64, wrapper: u64, header: u64, code: u64, stage: u8, address: u64, registration: u64) {
-    if epoch == 0 { return; }
+pub(crate) fn programmed(
+    epoch: u64,
+    wrapper: u64,
+    header: u64,
+    code: u64,
+    stage: u8,
+    address: u64,
+    registration: u64,
+) {
+    if epoch == 0 {
+        return;
+    }
     if let Some(mut pending) = PENDING.get().filter(|p| {
-        p.epoch == epoch && p.wrapper == wrapper && p.header == header && p.entry == code && p.stage == stage
+        p.epoch == epoch
+            && p.wrapper == wrapper
+            && p.header == header
+            && p.entry == code
+            && p.stage == stage
     }) {
         // One exact witness is required. Never use an earlier address hit.
-        pending.programmed = Some(if pending.programmed.is_none() { (address, registration) } else { (0, 0) });
+        pending.programmed = Some(if pending.programmed.is_none() {
+            (address, registration)
+        } else {
+            (0, 0)
+        });
         PENDING.set(Some(pending));
     }
 }
@@ -71,25 +107,61 @@ pub(super) const MISSING: u64 = 3;
 
 fn done(args: &HookArgs<'_>, read: &Read) -> TapResult {
     let header = args.gpr(12);
-    let Some(pending) = PENDING.take().filter(|p| p.epoch == args.epoch && p.frame == args.gpr(5) && p.header == header) else {
+    let Some(pending) = PENDING
+        .take()
+        .filter(|p| p.epoch == args.epoch && p.frame == args.gpr(5) && p.header == header)
+    else {
         let [stage] = read.bytes(header, 0x5a).ok_or(())?;
-        return Ok(Some((PRE_ARM, [0, header, 0, 0, u64::from(stage), 0, 0, 0])));
+        return Ok(Some((
+            PRE_ARM,
+            [0, header, 0, 0, u64::from(stage), 0, 0, 0],
+        )));
     };
-    let valid = valid_layout(header, pending.entry, pending.size) && read.q(pending.wrapper, 0).ok_or(())? == header;
+    let valid = valid_layout(header, pending.entry, pending.size)
+        && read.q(pending.wrapper, 0).ok_or(())? == header;
     if valid && pending.stage == 2 {
-        super::vertex::capture_program(read, header, pending.entry, pending.wrapper, pending.serial, pending.size, args.gpr(15) as u32);
+        super::vertex::capture_program(
+            read,
+            header,
+            pending.entry,
+            pending.wrapper,
+            pending.serial,
+            pending.size,
+            args.gpr(15) as u32,
+        );
     }
     let (address, registration) = pending.programmed.unwrap_or_default();
-    let kind = if !valid { BAD_LAYOUT } else if address == 0 || registration == 0 { MISSING } else { JOINED };
-    Ok(Some((kind, [pending.wrapper, header, pending.entry, u64::from(pending.size), u64::from(pending.stage), pending.serial, address, registration])))
+    let kind = if !valid {
+        BAD_LAYOUT
+    } else if address == 0 || registration == 0 {
+        MISSING
+    } else {
+        JOINED
+    };
+    Ok(Some((
+        kind,
+        [
+            pending.wrapper,
+            header,
+            pending.entry,
+            u64::from(pending.size),
+            u64::from(pending.stage),
+            pending.serial,
+            address,
+            registration,
+        ],
+    )))
 }
 
 pub(super) fn summarize(report: &mut Report<'_>, rows: &[Row]) {
+    report.require(&[STAMP, DONE]);
     for (stage, name) in [(2, "program_vs"), (1, "program_ps")] {
         let mut checks: [Count; 7] = std::array::from_fn(|_| Count::default());
         let mut deltas = BTreeMap::<i128, u64>::new();
         for &row in rows {
-            if row.site != DONE || row.words[4] != stage || !report.scored(row) { continue; }
+            if row.site != DONE || row.words[4] != stage || !report.scored(row) {
+                continue;
+            }
             let joined = row.kind == JOINED;
             let delta = i128::from(row.words[6]) - i128::from(row.words[2]);
             checks[0].observe(true, row);
@@ -103,13 +175,34 @@ pub(super) fn summarize(report: &mut Report<'_>, rows: &[Row]) {
                 *deltas.entry(delta).or_default() += 1;
             }
         }
-        for (i, check) in ["eligible", "joined", "zero", "nonzero", "bad_layout", "pre_arm", "missing_witness"].into_iter().enumerate() {
-            report.count(name, check, checks[i].numerator, checks[i].population, "same_create_witness");
+        for (i, check) in [
+            "eligible",
+            "joined",
+            "zero",
+            "nonzero",
+            "bad_layout",
+            "pre_arm",
+            "missing_witness",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            report.count(
+                name,
+                check,
+                checks[i].numerator,
+                checks[i].population,
+                "same_create_witness",
+            );
         }
         checks[3].print_first(report, name, "nonzero");
         let label = report.label;
         for (delta, count) in deltas {
-            let _ = writeln!(report.out, "NPASS PROOF_DELTA label={label} stage={name} delta={delta} numerator={count} population={}", checks[1].numerator);
+            let _ = writeln!(
+                report.out,
+                "NPASS PROOF_DELTA label={label} stage={name} delta={delta} numerator={count} population={}",
+                checks[1].numerator
+            );
         }
     }
 }
@@ -127,8 +220,17 @@ mod tests {
 
     #[test]
     fn witness_is_bound_to_the_exact_pending_create() {
-        let pending = Creation { epoch: 5, serial: 1, frame: 2, wrapper: 3, header: 0x6000,
-            entry: 0x5e00, size: 257, stage: 2, programmed: None };
+        let pending = Creation {
+            epoch: 5,
+            serial: 1,
+            frame: 2,
+            wrapper: 3,
+            header: 0x6000,
+            entry: 0x5e00,
+            size: 257,
+            stage: 2,
+            programmed: None,
+        };
         PENDING.set(Some(pending));
         programmed(6, 3, 0x6000, 0x5e00, 2, 0x5e00, 9);
         programmed(5, 4, 0x6000, 0x5e00, 2, 0x5e00, 9);

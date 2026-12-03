@@ -3,7 +3,10 @@
 use std::cell::Cell;
 use std::fmt::Write;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::atomic::{
+    AtomicU64,
+    Ordering::{Acquire, Relaxed, Release},
+};
 
 use crate::gpu::flightrec::{MeasurementSlot, frequency_hz, now};
 
@@ -16,8 +19,13 @@ mod shader;
 mod streams;
 mod textures;
 mod vertex;
-pub(crate) use shader::programmed;
+pub(in crate::gpu::native_pass) use arena::{Label as ArenaLabel, Receipts as ArenaReceipts};
 pub(in crate::gpu::native_pass) use order::walk_entry;
+pub(in crate::gpu::native_pass) use order::{
+    Accepted, AcceptedCopy, AcceptedDraw, AcceptedWalk, CopyRoute, Handoff, Queue,
+    Receipts as OrderReceipts, SignalWait,
+};
+pub(crate) use shader::programmed;
 
 pub(in crate::gpu::native_pass) const GROUP: &str = "reader_proof";
 const THREADS: usize = 48;
@@ -64,13 +72,29 @@ thread_local! {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct Row {
-    site: u64,
-    start: u64,
-    end: u64,
-    thread: u64,
-    kind: u64,
-    words: [u64; 8],
+pub(in crate::gpu::native_pass) struct Row {
+    pub(in crate::gpu::native_pass) site: u64,
+    pub(in crate::gpu::native_pass) start: u64,
+    pub(in crate::gpu::native_pass) end: u64,
+    pub(in crate::gpu::native_pass) thread: u64,
+    pub(in crate::gpu::native_pass) kind: u64,
+    pub(in crate::gpu::native_pass) words: [u64; 8],
+}
+
+/// The lane 1 adapter resolves title receipts to one accepted object and
+/// position. Pass complete populations only. A refused join stays empty.
+#[derive(Default)]
+pub(in crate::gpu::native_pass) struct AcceptedInputs<'a> {
+    pub(in crate::gpu::native_pass) order: Option<OrderReceipts<'a>>,
+    pub(in crate::gpu::native_pass) arena: Option<ArenaReceipts<'a>>,
+    pub(in crate::gpu::native_pass) seal: Option<SealCost>,
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::gpu::native_pass) struct SealCost {
+    pub(in crate::gpu::native_pass) ticks: u64,
+    pub(in crate::gpu::native_pass) comparisons: u64,
+    pub(in crate::gpu::native_pass) dropped_receipts: u64,
 }
 
 impl Row {
@@ -82,18 +106,28 @@ impl Row {
     }
 
     fn decode(fields: [u64; WORDS]) -> Self {
-        Self { site: fields[0], start: fields[1], end: fields[2], thread: fields[3], kind: fields[4], words: fields[5..].try_into().unwrap() }
+        Self {
+            site: fields[0],
+            start: fields[1],
+            end: fields[2],
+            thread: fields[3],
+            kind: fields[4],
+            words: fields[5..].try_into().unwrap(),
+        }
     }
 }
 
 pub(in crate::gpu::native_pass) fn arm(epoch: u64) {
     let storage = STORAGE.get_or_init(|| Storage {
-        shards: (0..THREADS).map(|_| Shard {
-            owner: AtomicU64::new(0), end: AtomicU64::new(0),
-            metric_epoch: AtomicU64::new(0),
-            metrics: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
-            pages: std::array::from_fn(|_| AtomicU64::new(0)),
-        }).collect(),
+        shards: (0..THREADS)
+            .map(|_| Shard {
+                owner: AtomicU64::new(0),
+                end: AtomicU64::new(0),
+                metric_epoch: AtomicU64::new(0),
+                metrics: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
+                pages: std::array::from_fn(|_| AtomicU64::new(0)),
+            })
+            .collect(),
         cuts: (0..CUTS).map(|_| MeasurementSlot::new()).collect(),
         rows: (0..RECEIPTS).map(|_| MeasurementSlot::new()).collect(),
         next_page: AtomicU64::new(0),
@@ -131,8 +165,11 @@ fn add(cell: &AtomicU64, epoch: u64, amount: u64) -> bool {
         return false;
     }
     let value = u64::from(old as u32).saturating_add(amount);
-    if value > u64::from(u32::MAX) { return false; }
-    cell.compare_exchange(old, (epoch << 32) | value, Relaxed, Relaxed).is_ok()
+    if value > u64::from(u32::MAX) {
+        return false;
+    }
+    cell.compare_exchange(old, (epoch << 32) | value, Relaxed, Relaxed)
+        .is_ok()
 }
 
 fn cursor(storage: &Storage, epoch: u64) -> Cursor {
@@ -140,17 +177,25 @@ fn cursor(storage: &Storage, epoch: u64) -> Cursor {
         let mut cursor = cell.get();
         if cursor.thread == 0 {
             // SAFETY: this queries the current thread without taking ownership.
-            cursor.thread = u64::from(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() });
+            cursor.thread =
+                u64::from(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() });
             cursor.shard = storage.shards.iter().position(|shard| {
                 shard.owner.load(Relaxed) == cursor.thread
-                    || shard.owner.compare_exchange(0, cursor.thread, Relaxed, Relaxed).is_ok()
+                    || shard
+                        .owner
+                        .compare_exchange(0, cursor.thread, Relaxed, Relaxed)
+                        .is_ok()
             });
         }
         if cursor.epoch != epoch {
             cursor.epoch = epoch;
             cursor.next = cursor.shard.map_or(0, |index| {
                 let mark = storage.shards[index].end.load(Acquire);
-                if mark >> 32 == epoch { mark as u32 as usize } else { 0 }
+                if mark >> 32 == epoch {
+                    mark as u32 as usize
+                } else {
+                    0
+                }
             });
         }
         cell.set(cursor);
@@ -167,15 +212,21 @@ impl Storage {
         } else if allocate && self.next_page.load(Relaxed) < (RECEIPTS / PAGE_ROWS) as u64 {
             // Only the owning thread uses this page descriptor to allocate.
             let index = self.next_page.fetch_add(1, Relaxed) as usize;
-            if index >= RECEIPTS / PAGE_ROWS { return None; }
+            if index >= RECEIPTS / PAGE_ROWS {
+                return None;
+            }
             page.store(index as u64 + 1, Relaxed);
             index
-        } else { return None; };
+        } else {
+            return None;
+        };
         Some(index * PAGE_ROWS + ordinal % PAGE_ROWS)
     }
 
     fn observed(&self, ticket: u64, epoch: u64) -> Option<Row> {
-        if ticket >> 32 != epoch { return None; }
+        if ticket >> 32 != epoch {
+            return None;
+        }
         let index = (ticket as u32).checked_sub(1)? as usize;
         self.rows.get(index)?.read(epoch).map(Row::decode)
     }
@@ -197,7 +248,9 @@ type TapResult = Result<Option<(u64, [u64; 8])>, ()>;
 type Tap = fn(&HookArgs<'_>, &Read) -> TapResult;
 const STAMP_ONLY: u64 = u64::MAX;
 
-fn stamp_only() -> TapResult { Ok(Some((STAMP_ONLY, [0; 8]))) }
+fn stamp_only() -> TapResult {
+    Ok(Some((STAMP_ONLY, [0; 8])))
+}
 
 #[derive(Clone, Copy)]
 struct Probe {
@@ -210,48 +263,106 @@ const fn fingerprint(rva: u64, len: usize, hash: u64) -> Fingerprint {
     Fingerprint { rva, len, hash }
 }
 
-const fn probe(rva: u64, len: usize, hash: u64, callers: &'static [Fingerprint], tap: Tap) -> Probe {
-    Probe { code: fingerprint(rva, len, hash), callers, tap: Some(tap) }
+const fn probe(
+    rva: u64,
+    len: usize,
+    hash: u64,
+    callers: &'static [Fingerprint],
+    tap: Tap,
+) -> Probe {
+    Probe {
+        code: fingerprint(rva, len, hash),
+        callers,
+        tap: Some(tap),
+    }
 }
 
 const fn existing(rva: u64, len: usize, hash: u64) -> Probe {
-    Probe { code: fingerprint(rva, len, hash), callers: &[], tap: None }
+    Probe {
+        code: fingerprint(rva, len, hash),
+        callers: &[],
+        tap: None,
+    }
 }
 
 const fn site_index(rva: u64) -> usize {
     let mut index = 0;
     while index < PROBES.len() {
-        if PROBES[index].code.rva == rva { return index; }
+        if PROBES[index].code.rva == rva {
+            return index;
+        }
         index += 1;
     }
     panic!("unknown proof site");
 }
 
 const PROBES: &[Probe] = &[
-    reload::LAYOUT_ARGS, reload::LAYOUT_DONE, reload::DESCRIPTOR_STORED,
-    shader::CREATE_ARGS, shader::CREATE_DONE,
-    order::FORK, order::RENDER_BEGIN, order::RENDER_END, order::COPY_DCB, order::COPY_ACB,
-    order::COPY_BODY, order::SIGNAL_ACB, order::SIGNAL_DCB, order::WAIT_ONE, order::WAIT_TWO,
-    order::WALK_ENTRY, order::WALK_EXIT, order::WALK_DRAW,
-    arena::FLIP, arena::RESET_ENTRY, arena::RESET_DONE, arena::ALLOC_ENTRY, arena::ALLOC_DONE,
-    arena::EOP, arena::WAIT_START, arena::WAIT_DONE,
-    textures::MATERIAL, textures::SNAPSHOT_ACB, textures::SNAPSHOT_DCB,
-    textures::STREAM_A, textures::STREAM_B, textures::CREATION_0, textures::CREATION_1,
-    textures::CREATION_2, textures::CREATION_3, textures::CREATION_4, textures::CREATION_5,
-    textures::CREATION_6, textures::CREATION_7,
-    streams::INIT, streams::ROOT_PUBLISHED, streams::RETIRE, streams::REPLACE,
-    streams::ROOT_SETTER, streams::INDEX_BIND,
-    vertex::BIND_ARGS, vertex::BIND_DONE, vertex::RETIRE,
+    reload::LAYOUT_ARGS,
+    reload::LAYOUT_DONE,
+    reload::DESCRIPTOR_STORED,
+    shader::CREATE_ARGS,
+    shader::CREATE_DONE,
+    order::FORK,
+    order::RENDER_BEGIN,
+    order::RENDER_END,
+    order::COPY_DCB,
+    order::COPY_ACB,
+    order::COPY_BODY,
+    order::SIGNAL_ACB,
+    order::SIGNAL_DCB,
+    order::WAIT_ONE,
+    order::WAIT_TWO,
+    order::WALK_ENTRY,
+    order::WALK_EXIT,
+    order::WALK_DRAW,
+    arena::FLIP,
+    arena::RESET_ENTRY,
+    arena::RESET_DONE,
+    arena::ALLOC_ENTRY,
+    arena::ALLOC_DONE,
+    arena::EOP,
+    arena::WAIT_START,
+    arena::WAIT_DONE,
+    textures::MATERIAL,
+    textures::SNAPSHOT_ACB,
+    textures::SNAPSHOT_DCB,
+    textures::STREAM_A,
+    textures::STREAM_B,
+    textures::CREATION_0,
+    textures::CREATION_1,
+    textures::CREATION_2,
+    textures::CREATION_3,
+    textures::CREATION_4,
+    textures::CREATION_5,
+    textures::CREATION_6,
+    textures::CREATION_7,
+    streams::INIT,
+    streams::ROOT_PUBLISHED,
+    streams::RETIRE,
+    streams::REPLACE,
+    streams::ROOT_SETTER,
+    streams::INDEX_BIND,
+    vertex::BIND_ARGS,
+    vertex::BIND_DONE,
+    vertex::RETIRE,
 ];
 const _: () = assert!(PROBES.len() <= MAX_PROBES);
 
 pub(super) fn site_groups() -> impl Iterator<Item = Sites> {
-    PROBES.iter().enumerate().filter(|(_, probe)| probe.tap.is_some()).map(|(index, probe)| Sites {
-        name: GROUP, callers: probe.callers,
-        hooks: vec![Site {
-            code: probe.code, abi: Abi::default(), handler: Handler::Proof(index), optional: true,
-        }],
-    })
+    PROBES
+        .iter()
+        .enumerate()
+        .filter(|(_, probe)| probe.tap.is_some())
+        .map(|(index, probe)| Sites {
+            name: GROUP,
+            callers: probe.callers,
+            hooks: vec![Site {
+                code: probe.code,
+                abi: Abi::default(),
+                handler: Handler::Proof(index),
+                optional: true,
+            }],
+        })
 }
 
 struct Read {
@@ -273,20 +384,38 @@ struct Writer {
 
 impl Writer {
     fn emit(&self, kind: u64, words: [u64; 8]) -> Option<u64> {
-        let row = Row { site: self.site, start: self.start, end: now(), thread: self.thread, kind, words };
+        let row = Row {
+            site: self.site,
+            start: self.start,
+            end: now(),
+            thread: self.thread,
+            kind,
+            words,
+        };
         let ticket = publish(self.storage, self.shard, self.epoch, row);
-        if ticket.is_none() { self.dropped.set(self.dropped.get() + 1); }
+        if ticket.is_none() {
+            self.dropped.set(self.dropped.get() + 1);
+        }
         ticket
     }
 }
 
 impl Read {
     fn new(writer: Writer) -> Self {
-        Self { mapping: crate::mem::MAP_GEN.load(Acquire), checked: Cell::new(0), staging: Cell::new(0), writer }
+        Self {
+            mapping: crate::mem::MAP_GEN.load(Acquire),
+            checked: Cell::new(0),
+            staging: Cell::new(0),
+            writer,
+        }
     }
 
     fn copy(&self, address: u64, bytes: &mut [u8], staging: bool) -> Option<()> {
-        let count = if staging { &self.staging } else { &self.checked };
+        let count = if staging {
+            &self.staging
+        } else {
+            &self.checked
+        };
         count.set(count.get() + bytes.len() as u64);
         crate::mem::copy_checked_walk(address, bytes, self.mapping).ok()
     }
@@ -310,7 +439,8 @@ impl Read {
     }
 
     fn return_rva(&self, stack: u64, offset: u64) -> Option<u64> {
-        self.q(stack, offset)?.checked_sub(crate::jobidle::image_base())
+        self.q(stack, offset)?
+            .checked_sub(crate::jobidle::image_base())
     }
 
     fn renderer(&self) -> Option<u64> {
@@ -323,8 +453,14 @@ impl Read {
 
     fn cursor(&self, cb: u64) -> Option<u64> {
         let words = self.bytes::<32>(cb, 0)?;
-        let [bottom, top, up, down] = std::array::from_fn(|i| u64::from_le_bytes(words[8*i..8*i+8].try_into().unwrap()));
-        (bottom != 0 && (bottom | top | up | down) & 3 == 0 && bottom <= up && up <= down && down <= top)
+        let [bottom, top, up, down] = std::array::from_fn(|i| {
+            u64::from_le_bytes(words[8 * i..8 * i + 8].try_into().unwrap())
+        });
+        (bottom != 0
+            && (bottom | top | up | down) & 3 == 0
+            && bottom <= up
+            && up <= down
+            && down <= top)
             .then(|| up - bottom)
     }
 }
@@ -335,7 +471,11 @@ pub(super) fn capture(index: usize, args: &HookArgs<'_>) {
     }
 }
 
-fn measure(index: usize, epoch: u64, tap: impl FnOnce(&Read) -> Result<Option<(u64, [u64; 8])>, ()>) {
+fn measure(
+    index: usize,
+    epoch: u64,
+    tap: impl FnOnce(&Read) -> Result<Option<(u64, [u64; 8])>, ()>,
+) {
     let start = now();
     let Some(storage) = STORAGE.get() else { return };
     let cursor = cursor(storage, epoch);
@@ -347,7 +487,15 @@ fn measure(index: usize, epoch: u64, tap: impl FnOnce(&Read) -> Result<Option<(u
     shard.metric_epoch.store(epoch, Relaxed);
     let metric = &shard.metrics[index];
     let started = add(&metric[0], epoch, 1);
-    let read = Read::new(Writer { storage, shard, site: PROBES[index].code.rva, epoch, thread: cursor.thread, start, dropped: Cell::new(0) });
+    let read = Read::new(Writer {
+        storage,
+        shard,
+        site: PROBES[index].code.rva,
+        epoch,
+        thread: cursor.thread,
+        start,
+        dropped: Cell::new(0),
+    });
     let result = tap(&read);
     let outcome = match result {
         Ok(Some((STAMP_ONLY, _))) => 2,
@@ -360,10 +508,17 @@ fn measure(index: usize, epoch: u64, tap: impl FnOnce(&Read) -> Result<Option<(u
     };
     let drop_count = read.writer.dropped.get();
     let mut intact = started;
-    for (field, value) in [(outcome, 1), (5, now().saturating_sub(start)), (6, read.checked.get()),
-        (7, read.staging.get()), (8, drop_count), (1, 1)]
-    {
-        if value != 0 { intact &= add(&metric[field], epoch, value); }
+    for (field, value) in [
+        (outcome, 1),
+        (5, now().saturating_sub(start)),
+        (6, read.checked.get()),
+        (7, read.staging.get()),
+        (8, drop_count),
+        (1, 1),
+    ] {
+        if value != 0 {
+            intact &= add(&metric[field], epoch, value);
+        }
     }
     if !intact || drop_count != 0 {
         // This flag is conservative when bounds or metrics are incomplete.
@@ -373,14 +528,20 @@ fn measure(index: usize, epoch: u64, tap: impl FnOnce(&Read) -> Result<Option<(u
 
 pub(in crate::gpu::native_pass) fn cut(epoch: u64, sequence: u64) {
     let Some(storage) = STORAGE.get() else { return };
-    if storage.drops.load(Relaxed) >> 32 != epoch { return; }
+    if storage.drops.load(Relaxed) >> 32 != epoch {
+        return;
+    }
     let mut fields = [0; MAX_PROBES * METRIC_WORDS];
     for shard in &storage.shards {
-        if shard.metric_epoch.load(Relaxed) != epoch { continue; }
+        if shard.metric_epoch.load(Relaxed) != epoch {
+            continue;
+        }
         for (index, metric) in shard.metrics.iter().take(PROBES.len()).enumerate() {
             for (field, count) in metric.iter().enumerate() {
                 let word = count.load(Relaxed);
-                if word >> 32 == epoch { fields[index * METRIC_WORDS + field] += u64::from(word as u32); }
+                if word >> 32 == epoch {
+                    fields[index * METRIC_WORDS + field] += u64::from(word as u32);
+                }
             }
         }
     }
@@ -393,22 +554,45 @@ struct Report<'a> {
     ticks: Option<(u64, u64)>,
     complete: bool,
     flips: usize,
+    issues: [Option<&'static str>; MAX_PROBES],
+    issue: Option<&'static str>,
 }
 
 impl Report<'_> {
     fn scored(&self, row: Row) -> bool {
-        self.ticks.is_some_and(|(first, last)| row.start >= first && row.end < last)
+        self.ticks
+            .is_some_and(|(first, last)| row.start >= first && row.end < last)
+    }
+
+    fn require(&mut self, sites: &[u64]) {
+        self.issue = sites.iter().find_map(|&site| self.issues[site_index(site)]);
     }
 
     fn count(&mut self, rule: &str, check: &str, numerator: u64, population: u64, reason: &str) {
-        let status = if population != 0 && self.complete { "observed" } else { "undecided" };
+        let problem = if self.complete {
+            self.issue
+        } else {
+            Some("incomplete_capture")
+        };
+        let status = if population != 0 && problem.is_none() {
+            "observed"
+        } else {
+            "undecided"
+        };
+        let reason = problem.unwrap_or(reason);
         let label = self.label;
-        let _ = writeln!(self.out, "NPASS PROOF label={label} rule={rule} check={check} numerator={numerator} population={population} status={status} reason={reason}");
+        let _ = writeln!(
+            self.out,
+            "NPASS PROOF label={label} rule={rule} check={check} numerator={numerator} population={population} status={status} reason={reason}"
+        );
     }
 
     fn gap(&mut self, rule: &str, check: &str, observed: u64, reason: &str) {
         let label = self.label;
-        let _ = writeln!(self.out, "NPASS PROOF label={label} rule={rule} check={check} numerator=0 population=0 status=undecided reason={reason} candidates={observed}");
+        let _ = writeln!(
+            self.out,
+            "NPASS PROOF label={label} rule={rule} check={check} numerator=0 population=0 status=undecided reason={reason} candidates={observed}"
+        );
     }
 }
 
@@ -421,9 +605,13 @@ struct Count {
 
 impl Count {
     fn observe(&mut self, numerator: bool, row: Row) {
+        self.observe_amount(u64::from(numerator), row);
+    }
+
+    fn observe_amount(&mut self, numerator: u64, row: Row) {
         self.population += 1;
-        if numerator {
-            self.numerator += 1;
+        if numerator != 0 {
+            self.numerator = self.numerator.saturating_add(numerator);
             self.first.get_or_insert(row);
         }
     }
@@ -436,75 +624,188 @@ impl Count {
     fn print_first(&self, report: &mut Report<'_>, rule: &str, check: &str) {
         if let Some(row) = self.first {
             let label = report.label;
-            let _ = writeln!(report.out, "NPASS PROOF_FIRST label={label} rule={rule} check={check} rva={:#x} thread={} values={:x?}", row.site, row.thread, row.words);
+            let _ = writeln!(
+                report.out,
+                "NPASS PROOF_FIRST label={label} rule={rule} check={check} rva={:#x} thread={} values={:x?}",
+                row.site, row.thread, row.words
+            );
         }
     }
 }
 
 pub(in crate::gpu::native_pass) fn render(
-    out: &mut String, label: &str, epoch: u64, flips: usize,
+    out: &mut String,
+    label: &str,
+    epoch: u64,
+    flips: usize,
     edges: Option<(u64, u64, u64, u64)>,
+    inputs: AcceptedInputs<'_>,
 ) {
+    let report_start = now();
     let Some(storage) = STORAGE.get() else { return };
-    let cuts = edges.and_then(|(a, b, _, _)| storage.cuts[a as usize % CUTS].read(a).zip(storage.cuts[b as usize % CUTS].read(b)));
+    let cuts = edges.and_then(|(a, b, _, _)| {
+        storage.cuts[a as usize % CUTS]
+            .read(a)
+            .zip(storage.cuts[b as usize % CUTS].read(b))
+    });
     let mut complete = cuts.is_some();
     let hz = frequency_hz();
     let mut rows = Vec::new();
     let mut dropped_receipts = storage.no_thread.load(Relaxed);
     for shard in &storage.shards {
         let end = shard.end.load(Acquire);
-        if end >> 32 != epoch { continue; }
+        if end >> 32 != epoch {
+            continue;
+        }
         for ordinal in 0..end as u32 as usize {
-            if let Some(fields) = storage.slot(shard, ordinal, false).and_then(|index| storage.rows[index].read(epoch)) {
+            if let Some(fields) = storage
+                .slot(shard, ordinal, false)
+                .and_then(|index| storage.rows[index].read(epoch))
+            {
                 rows.push(Row::decode(fields));
+            } else {
+                complete = false;
             }
-            else { complete = false; }
         }
     }
     for shard in &storage.shards {
-        dropped_receipts += shard.metrics.iter().map(|metric| metric[8].load(Relaxed))
-            .filter(|word| word >> 32 == epoch).map(|word| u64::from(word as u32)).sum::<u64>();
+        dropped_receipts += shard
+            .metrics
+            .iter()
+            .map(|metric| metric[8].load(Relaxed))
+            .filter(|word| word >> 32 == epoch)
+            .map(|word| u64::from(word as u32))
+            .sum::<u64>();
     }
     rows.sort_unstable_by_key(|row| (row.start, row.end));
     let drop_seen = storage.drops.load(Relaxed) == ((epoch << 32) | 1);
-    complete &= !drop_seen;
-    let _ = writeln!(out, "NPASS PROOF_CAPTURE label={label} receipts={} dropped_receipts={dropped_receipts} loss={} threads={THREADS} capacity={RECEIPTS} receipts_per_thread={PER_THREAD}", rows.len(), u8::from(drop_seen));
+    complete &= storage.no_thread.load(Relaxed) == 0 && (!drop_seen || dropped_receipts != 0);
+    let _ = writeln!(
+        out,
+        "NPASS PROOF_CAPTURE label={label} receipts={} dropped_receipts={dropped_receipts} loss={} threads={THREADS} capacity={RECEIPTS} receipts_per_thread={PER_THREAD}",
+        rows.len(),
+        u8::from(drop_seen)
+    );
     let registry = super::sites::registry();
+    let mut issues = [None; MAX_PROBES];
     for (index, probe) in PROBES.iter().enumerate() {
         let rva = probe.code.rva;
-        let refused = registry.and_then(|registry| registry.refused.iter().find(|r| r.group == GROUP && r.rva == rva));
+        let refused = registry.and_then(|registry| {
+            registry
+                .refused
+                .iter()
+                .find(|r| r.group == GROUP && r.rva == rva)
+        });
         if let Some(failure) = refused {
-            let _ = writeln!(out, "NPASS READER_INSTALL label={label} group={GROUP} rva={rva:#x} status=refused reason={:?}", failure.reason);
-            complete = false;
+            let _ = writeln!(
+                out,
+                "NPASS READER_INSTALL label={label} group={GROUP} rva={rva:#x} status=refused reason={:?}",
+                failure.reason
+            );
+            issues[index] = Some("site_refused");
         }
         let base = index * METRIC_WORDS;
-        let metric = cuts.as_ref().and_then(|(first, last)| {
-            let delta: [u64; METRIC_WORDS] = std::array::from_fn(|i| last[base + i].wrapping_sub(first[base + i]));
-            (refused.is_none() && !drop_seen && hz != 0 && flips != 0
-                && first[base] == first[base + 1] && last[base] == last[base + 1]
-                && delta[1] == delta[2] + delta[3] + delta[4]).then_some(delta)
+        let arm_losses = storage.shards.iter().fold([0, 0], |mut totals, shard| {
+            for (total, field) in totals.iter_mut().zip([4, 8]) {
+                let word = shard.metrics[index][field].load(Relaxed);
+                if word >> 32 == epoch {
+                    *total += u64::from(word as u32);
+                }
+            }
+            totals
         });
-        if let Some([_, hits, captured, declined, failed, ticks, bytes, staging, lost]) = metric {
+        let [failed, lost] = arm_losses;
+        if failed != 0 || lost != 0 {
+            issues[index] = Some(if lost != 0 {
+                "receipt_capacity"
+            } else {
+                "title_read_or_identity_loss"
+            });
+        }
+        let metric = cuts.as_ref().and_then(|(first, last)| {
+            let delta: [u64; METRIC_WORDS] =
+                std::array::from_fn(|i| last[base + i].wrapping_sub(first[base + i]));
+            (refused.is_none()
+                && hz != 0
+                && flips != 0
+                && first[base] == first[base + 1]
+                && last[base] == last[base + 1]
+                && delta[1] == delta[2] + delta[3] + delta[4])
+                .then_some(delta)
+        });
+        if let Some(
+            [
+                _,
+                hits,
+                captured,
+                declined,
+                failed,
+                ticks,
+                bytes,
+                staging,
+                lost,
+            ],
+        ) = metric
+        {
             let per_flip = hits as f64 / flips as f64;
             let us = ticks as f64 * 1e6 / hz as f64 / flips as f64;
-            let ns = if hits == 0 { "unavailable".into() } else { format!("{:.3}", ticks as f64 * 1e9 / hz as f64 / hits as f64) };
-            let _ = writeln!(out, "NPASS COST label={label} group=reader_{rva:x} arm={GROUP} hits={hits} hits_per_flip={per_flip:.3} captured={captured} declined={declined} failed={failed} ns_per_hit={ns} per_flip_us={us:.3} checked_read_bytes={bytes} staging_bytes={staging} lost={lost} coverage=callback");
-            complete &= failed == 0 && lost == 0;
+            let ns = if hits == 0 {
+                "unavailable".into()
+            } else {
+                format!("{:.3}", ticks as f64 * 1e9 / hz as f64 / hits as f64)
+            };
+            let _ = writeln!(
+                out,
+                "NPASS COST label={label} group=reader_{rva:x} arm={GROUP} hits={hits} hits_per_flip={per_flip:.3} captured={captured} declined={declined} failed={failed} ns_per_hit={ns} per_flip_us={us:.3} checked_read_bytes={bytes} staging_bytes={staging} lost={lost} coverage=callback"
+            );
         } else {
-            let reason = if refused.is_some() { "site_refused" } else { "incomplete_cut" };
-            let _ = writeln!(out, "NPASS COST label={label} group=reader_{rva:x} arm={GROUP} hits=unavailable hits_per_flip=unavailable captured=unavailable declined=unavailable failed=unavailable ns_per_hit=unavailable per_flip_us=unavailable checked_read_bytes=unavailable staging_bytes=unavailable lost=unavailable reason={reason}");
-            complete = false;
+            let reason = if refused.is_some() {
+                "site_refused"
+            } else {
+                "incomplete_cut"
+            };
+            let _ = writeln!(
+                out,
+                "NPASS COST label={label} group=reader_{rva:x} arm={GROUP} hits=unavailable hits_per_flip=unavailable captured=unavailable declined=unavailable failed=unavailable ns_per_hit=unavailable per_flip_us=unavailable checked_read_bytes=unavailable staging_bytes=unavailable lost=unavailable reason={reason}"
+            );
         }
     }
-    let report = &mut Report { out, label, ticks: edges.map(|(_, _, first, last)| (first, last)), complete, flips };
-    summarize(report, &rows);
+    let seal_complete = complete && hz != 0 && flips != 0;
+    if let Some(seal) = inputs.seal.filter(|_| seal_complete) {
+        let us = seal.ticks as f64 * 1e6 / hz as f64 / flips as f64;
+        let _ = writeln!(
+            out,
+            "NPASS COST label={label} group=reader_proof_seal status=measured ticks={} hz={hz} per_flip_us={us:.3} comparisons={} dropped_receipts={}",
+            seal.ticks, seal.comparisons, seal.dropped_receipts
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "NPASS COST label={label} group=reader_proof_seal status=unavailable ticks=unavailable per_flip_us=unavailable comparisons=unavailable dropped_receipts=unavailable reason=lane1_seal_timing_not_supplied"
+        );
+    }
+    let report = &mut Report {
+        out,
+        label,
+        ticks: edges.map(|(_, _, first, last)| (first, last)),
+        complete,
+        flips,
+        issues,
+        issue: None,
+    };
+    summarize(report, &rows, inputs);
+    let ticks = now().saturating_sub(report_start);
+    let _ = writeln!(
+        report.out,
+        "NPASS COST label={label} group=reader_proof_report ticks={ticks} hz={hz} coverage=outside_flip"
+    );
 }
 
-fn summarize(report: &mut Report<'_>, rows: &[Row]) {
+fn summarize(report: &mut Report<'_>, rows: &[Row], inputs: AcceptedInputs<'_>) {
     reload::summarize(report, rows);
     shader::summarize(report, rows);
-    order::summarize(report, rows, None);
-    arena::summarize(report, rows, None);
+    order::summarize(report, rows, inputs.order);
+    arena::summarize(report, rows, inputs.arena);
     textures::summarize(report, rows);
     streams::summarize(report, rows);
     vertex::summarize(report, rows);

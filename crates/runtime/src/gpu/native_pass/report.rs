@@ -302,7 +302,7 @@ pub(crate) fn arm<'a>(
     }
     WALK_ORDER.store((epoch << 32) | (sample << ORDINAL_BITS), Ordering::Relaxed);
     WALK_BALANCE.store(epoch << 32, Ordering::Relaxed);
-    let tsc_pair_ticks = if reader_capture && level >= 1 {
+    let tsc_pair_ticks = if (reader_capture || reader_proof) && level == 1 {
         reader_cost::prepare(epoch, CUT_SLOTS);
         reader_cost::tsc_pair_ticks()
     } else {
@@ -336,7 +336,7 @@ pub(crate) fn arm<'a>(
         hook_stack::arm(epoch as u32);
     }
     super::statefn::arm(epoch, level);
-    if seal_order {
+    if seal_order || reader_proof {
         super::order::arm(epoch);
         if !super::CB_INIT_INSTALLED.load(Ordering::Acquire)
             || readers::registry().is_none_or(|registry| registry.refused.iter().any(|site|
@@ -736,7 +736,7 @@ impl Window {
             let edges = accepted[1].zip(accepted[self.intervals + 1]).filter(|_| complete)
                 .map(|(a, b)| (a.sequence, b.sequence, a.tick, b.tick));
             readers::proof::render(&mut out, self.label, self.epoch, self.intervals, edges,
-                readers::proof::AcceptedInputs::default());
+                edges.and_then(|(a, b, _, _)| reader_cost::seal_cost(a, b)));
         }
         self.render_upper(first, last, entered, closed, &mut out);
         render_late(&mut out, self.label, self.epoch);

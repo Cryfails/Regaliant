@@ -69,6 +69,14 @@ pub(in crate::gpu) enum PositionStatus {
     Accepted,
 }
 
+impl PortPosition {
+    pub(super) fn from_receipt(receipt: super::super::order::Receipt) -> Self {
+        let key = receipt.key;
+        let entry = key.entry();
+        Self { queue: entry.queue, sequence: key.n(), ordinal: entry.ordinal, offset: u64::from(key.s()) }
+    }
+}
+
 pub(super) fn check_position(
     occurrence: super::Occurrence, joined: Option<PortPosition>, accepted: Option<PortPosition>,
 ) -> PositionStatus {
@@ -90,6 +98,21 @@ pub(super) fn check_position(
 mod tests {
     use super::*;
     use crate::gpu::native_pass::witness::Occurrence;
+
+    #[test]
+    fn lower_draw_credits_only_the_supplied_accepted_receipts_position() {
+        let receipt = super::super::super::order::accepted_fixture(16);
+        let accepted = PortPosition::from_receipt(receipt);
+        let candidate = PortPosition { queue: crate::gpu::GFX, sequence: 20, ordinal: 0, offset: 16 };
+        let occurrence = Occurrence {
+            queue: crate::gpu::GFX, submit: 20, original_ordinal: 0, accepted_ordinal: 0,
+            invocation: 1, replay: 0, packet_offset: 16, expanded_ordinal: 0,
+        };
+        assert_eq!(check_position(occurrence, Some(candidate), Some(accepted)), PositionStatus::Accepted);
+        let wrong = super::super::super::order::accepted_fixture(20);
+        assert_eq!(check_position(occurrence, Some(candidate), Some(PortPosition::from_receipt(wrong))),
+            PositionStatus::Wrong);
+    }
 
     #[test]
     fn a_candidate_needs_the_exact_accepted_entry_and_position() {

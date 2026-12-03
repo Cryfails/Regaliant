@@ -464,7 +464,7 @@ impl Execution {
 
     fn bind_lower_positions(
         &self, span: &span::Sealed, bits: impl Iterator<Item = u16>, join: &Join, members: &mut [Member],
-        accepted: impl Fn(&Issue) -> Option<lower_draw::PortPosition>,
+        accepted: impl Fn(&Issue) -> Option<super::order::Receipt>,
     ) {
         // The old walk join identifies the title issue. Lane 1 supplies
         // Accepted::receipt(issue token) here for final position credit.
@@ -491,7 +491,7 @@ impl Execution {
                     ordinal: self.ordinal, offset: issue.packet - base,
                 })
             });
-            stamp.position = lower_draw::check_position(member.occurrence, joined, issue.and_then(&accepted));
+            stamp.position = lower_draw::check_position(member.occurrence, joined, issue.and_then(&accepted).map(lower_draw::PortPosition::from_receipt));
         }
     }
 
@@ -611,7 +611,9 @@ impl Drop for Execution {
                 let _cost = TickPair::start(Group::WitnessPipelinePosition);
                 let expected = predicted.members().get().into_iter().flatten();
                 let bits = expected.map(|member| member.bit());
-                self.bind_lower_positions(span, bits, &join, &mut members, |_| None);
+                self.bind_lower_positions(span, bits, &join, &mut members, |issue| {
+                    self.order?.receipt(issue.order?)
+                });
             }
             if let Some(sample) = span.walk.sample {
                 if failure != Some(JoinGap::WriterHistory) {

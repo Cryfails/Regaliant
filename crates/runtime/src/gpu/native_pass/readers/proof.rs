@@ -12,7 +12,8 @@ use crate::gpu::flightrec::{MeasurementSlot, frequency_hz, now};
 
 use super::sites::{Abi, Fingerprint, Handler, HookArgs, Site, Sites};
 
-pub(in crate::gpu::native_pass) mod arena;
+pub(in crate::gpu::native_pass) mod accepted;
+mod arena;
 pub(in crate::gpu::native_pass) mod order;
 mod reload;
 mod shader;
@@ -82,7 +83,6 @@ pub(in crate::gpu::native_pass) struct Row {
 pub(in crate::gpu::native_pass) struct AcceptedInputs<'a> {
     pub(in crate::gpu::native_pass) order: Option<order::Receipts<'a>>,
     pub(in crate::gpu::native_pass) arena: Option<arena::Receipts<'a>>,
-    pub(in crate::gpu::native_pass) seal: Option<SealCost>,
 }
 
 #[derive(Clone, Copy)]
@@ -634,7 +634,7 @@ pub(in crate::gpu::native_pass) fn render(
     epoch: u64,
     flips: usize,
     edges: Option<(u64, u64, u64, u64)>,
-    inputs: AcceptedInputs<'_>,
+    seal: Option<SealCost>,
 ) {
     let report_start = now();
     let Some(storage) = STORAGE.get() else { return };
@@ -766,7 +766,7 @@ pub(in crate::gpu::native_pass) fn render(
         }
     }
     let seal_complete = complete && hz != 0 && flips != 0;
-    if let Some(seal) = inputs.seal.filter(|_| seal_complete) {
+    if let Some(seal) = seal.filter(|_| seal_complete) {
         let us = seal.ticks as f64 * 1e6 / hz as f64 / flips as f64;
         let _ = writeln!(
             out,
@@ -776,7 +776,7 @@ pub(in crate::gpu::native_pass) fn render(
     } else {
         let _ = writeln!(
             out,
-            "NPASS COST label={label} group=reader_proof_seal status=unavailable ticks=unavailable per_flip_us=unavailable comparisons=unavailable dropped_receipts=unavailable reason=lane1_seal_timing_not_supplied"
+            "NPASS COST label={label} group=reader_proof_seal status=unavailable ticks=unavailable per_flip_us=unavailable comparisons=unavailable dropped_receipts=unavailable reason=incomplete_seal_cut"
         );
     }
     let report = &mut Report {
@@ -788,7 +788,8 @@ pub(in crate::gpu::native_pass) fn render(
         issues,
         issue: None,
     };
-    summarize(report, &rows, inputs);
+    let accepted = accepted::AcceptedRows::join(epoch, report, &rows);
+    summarize(report, &rows, accepted.inputs());
     let ticks = now().saturating_sub(report_start);
     let _ = writeln!(
         report.out,

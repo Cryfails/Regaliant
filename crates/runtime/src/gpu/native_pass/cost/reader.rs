@@ -21,7 +21,8 @@ const THREADS: usize = 128;
 const THREAD_WORDS: usize = 3;
 const THREAD_BASE: usize = LOSS_BASE + Loss::ALL.len();
 const THREAD_LOSS: usize = THREAD_BASE + THREADS * THREAD_WORDS;
-const WORDS: usize = THREAD_LOSS + 1;
+const SEAL_DROPS: usize = THREAD_LOSS + 1;
+const WORDS: usize = SEAL_DROPS + 1;
 static THREAD_TOTALS: [[AtomicU64; THREAD_WORDS]; THREADS] =
     [const { [const { AtomicU64::new(0) }; THREAD_WORDS] }; THREADS];
 static THREAD_EPOCHS: [AtomicU64; THREADS] = [const { AtomicU64::new(0) }; THREADS];
@@ -174,7 +175,22 @@ pub(in crate::gpu::native_pass) fn capture_cut(epoch: u64, sequence: u64) {
         }
     }
     fields[THREAD_LOSS] = THREAD_DROPS.load(Relaxed);
+    fields[SEAL_DROPS] = super::super::order::seal_dropped(epoch);
     cuts[sequence as usize % cuts.len()].write(sequence, fields);
+}
+
+pub(in crate::gpu::native_pass) fn seal_cost(first: u64, last: u64) -> Option<super::super::readers::proof::SealCost> {
+    let cuts = CUTS.get()?;
+    let a = cuts[first as usize % cuts.len()].read(first)?;
+    let b = cuts[last as usize % cuts.len()].read(last)?;
+    let start = PHASE_BASE + Phase::SealOrder as usize * PHASE_WORDS;
+    if a[start] != a[start + 1] || b[start] != b[start + 1] { return None; }
+    let comparisons = b[start + 1].checked_sub(a[start + 1])?;
+    (comparisons != 0).then_some(super::super::readers::proof::SealCost {
+        ticks: b[start + 2].checked_sub(a[start + 2])?,
+        comparisons,
+        dropped_receipts: b[SEAL_DROPS].checked_sub(a[SEAL_DROPS])?,
+    })
 }
 
 pub(in crate::gpu::native_pass) fn note_loss(epoch: u64, why: Loss, site: u64) {

@@ -247,8 +247,8 @@ fn eop(args: &HookArgs<'_>, read: &Read) -> TapResult {
             u64::from(args.gpr(9) as u32),
             read.cursor(cb).ok_or(())?,
             args.gpr(5),
-            0,
-            0,
+            super::super::super::order::generation(args.epoch, cb).map_or(0, |v| v.0),
+            super::super::super::span::producer().unwrap_or(0),
             0,
         ],
     )))
@@ -477,7 +477,7 @@ pub(super) fn summarize(report: &mut Report<'_>, rows: &[Row], receipts: Option<
             "G4",
             "overlap_c_plus_2_before_label",
             c2_candidates,
-            "lane1_arena_label_order_not_wired",
+            "accepted_arena_label_order_incomplete",
         );
         let copies = rows
             .iter()
@@ -487,7 +487,7 @@ pub(super) fn summarize(report: &mut Report<'_>, rows: &[Row], receipts: Option<
             "G4",
             "arena_copies_after_label",
             copies,
-            "lane1_arena_label_order_not_wired",
+            "accepted_arena_label_order_incomplete",
         );
         return;
     };

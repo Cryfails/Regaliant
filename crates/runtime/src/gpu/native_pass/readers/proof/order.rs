@@ -176,7 +176,7 @@ fn copy_words(args: &HookArgs<'_>, read: &Read, route: u64, acb: bool) -> TapRes
     // The DCB wrapper calls the copy body with the encoder, whose first
     // word names the command object. The ACB identity is left to lane 1.
     let (cb, position) = if acb {
-        (0, 0)
+        (encoder, read.cursor(encoder).ok_or(())?)
     } else {
         let cb = read.q(encoder, 0).ok_or(())?;
         (cb, read.cursor(cb).ok_or(())?)
@@ -191,7 +191,7 @@ fn copy_words(args: &HookArgs<'_>, read: &Read, route: u64, acb: bool) -> TapRes
             cb,
             position,
             read.generation().ok_or(())?,
-            args.gpr(5),
+            super::super::super::order::generation(args.epoch, cb).map_or(0, |v| v.0),
         ],
     )))
 }
@@ -244,7 +244,7 @@ fn wait(args: &HookArgs<'_>, read: &Read) -> TapResult {
             read.cursor(cb).ok_or(())?,
             read.generation().ok_or(())?,
             args.gpr(5),
-            0,
+            super::super::super::order::generation(args.epoch, cb).map_or(0, |v| v.0),
             0,
             0,
         ],
@@ -350,7 +350,7 @@ pub(in crate::gpu::native_pass) fn walk_entry(
                 position,
                 walk.generation,
                 section,
-                producer,
+                super::super::super::order::generation(epoch, walk.cb).map_or(0, |v| v.0),
             ],
         )))
     });
@@ -399,7 +399,7 @@ fn walk_issue(args: &HookArgs<'_>, read: &Read) -> TapResult {
             walk.generation,
             walk.section,
             bit,
-            walk.producer,
+            super::super::super::order::generation(args.epoch, cb).map_or(0, |v| v.0),
         ],
     )))
 }
@@ -486,7 +486,7 @@ pub(in crate::gpu::native_pass) struct AcceptedDraw {
     pub(in crate::gpu::native_pass) key: Accepted,
     pub(in crate::gpu::native_pass) constants_route: u64,
     pub(in crate::gpu::native_pass) job: u64,
-    pub(in crate::gpu::native_pass) material_acb: bool,
+    pub(in crate::gpu::native_pass) material_acb: Option<bool>,
     pub(in crate::gpu::native_pass) row: Row,
 }
 
@@ -617,7 +617,7 @@ fn draw_checks(draw: AcceptedDraw, copies: &[AcceptedCopy], edges: &[SignalWait]
         let second_later = draw.key.earlier(second.key)?;
         Some(!(first_earlier && second_later && draw.key.n < second.key.n))
     });
-    result.material = if draw.material_acb {
+    result.material = if draw.material_acb == Some(true) {
         Some(!edges.iter().any(|e| {
             e.signal_address != 0
                 && e.signal_address == e.wait_address
@@ -634,7 +634,7 @@ fn draw_checks(draw: AcceptedDraw, copies: &[AcceptedCopy], edges: &[SignalWait]
                         && c.key.earlier(e.signal) == Some(true)
                 })
         }))
-    } else if dcb_order_known {
+    } else if draw.material_acb == Some(false) && dcb_order_known {
         Some(!ahead.any(|c| c.route == CopyRoute::Material && c.key.same_object(draw.key)))
     } else {
         None
@@ -751,22 +751,22 @@ pub(super) fn summarize(report: &mut Report<'_>, rows: &[Row], receipts: Option<
             "G1",
             "main_writes_after_fork",
             forks,
-            "lane1_accepted_order_not_wired",
+            "accepted_order_incomplete",
         );
         report.gap(
             "G1",
             "own_constants_copy_count_differs",
             walks,
-            "lane1_accepted_order_not_wired",
+            "accepted_order_incomplete",
         );
         report.gap(
             "G1",
             "constants_source_differs",
             walks,
-            "lane1_accepted_order_not_wired",
+            "accepted_order_incomplete",
         );
         for &(rule, check) in CHECKS {
-            report.gap(rule, check, draws, "lane1_accepted_order_not_wired");
+            report.gap(rule, check, draws, "accepted_order_incomplete");
         }
         return;
     };
@@ -943,7 +943,7 @@ mod tests {
             key: key(2, 4),
             constants_route: 0xa12f03,
             job: 8,
-            material_acb: false,
+            material_acb: Some(false),
             row: Row {
                 site: DRAW_AT,
                 start: 0,
@@ -979,7 +979,7 @@ mod tests {
         assert_eq!(
             draw_checks(
                 AcceptedDraw {
-                    material_acb: true,
+                    material_acb: Some(true),
                     ..draw
                 },
                 &copies,
@@ -996,7 +996,7 @@ mod tests {
             key: key(2, 4),
             constants_route: 0xa12f03,
             job: 8,
-            material_acb: true,
+            material_acb: Some(true),
             row: Row {
                 site: DRAW_AT,
                 start: 0,

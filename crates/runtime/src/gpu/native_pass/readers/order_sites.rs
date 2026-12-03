@@ -34,6 +34,29 @@ pub(super) fn sites() -> Sites {
     }
 }
 
+pub(super) fn copy_sites() -> Sites {
+    Sites {
+        name: "seal_order",
+        hooks: vec![
+            Site { optional: false, ..site(fingerprint(0x912e60, 6, 0x82d75a35aabe38aa), copy_entry) },
+            Site { optional: false, ..site(fingerprint(0x914e10, 6, 0x82d75a35aabe38aa), copy_entry) },
+        ],
+        callers: super::bindings::CALLERS,
+    }
+}
+
+fn copy_entry(args: &HookArgs<'_>) -> Result<bool, Loss> {
+    let rsp = args.entry_rsp().ok_or(Loss::Mapping)?;
+    let caller = return_site(rsp).ok_or(Loss::Mapping)?;
+    let outer = if args.site == 0x912e60 && caller == 0x9131ce {
+        return_site(rsp.checked_add(0x20).ok_or(Loss::Mapping)?).ok_or(Loss::Mapping)?
+    } else {
+        0
+    };
+    begin_copy(args, caller, outer).ok_or(Loss::Mapping)?;
+    Ok(false)
+}
+
 pub(super) fn callers(rva: u64) -> &'static [Fingerprint] {
     match rva {
         0x911ca9 => const { &[
@@ -137,7 +160,7 @@ thread_local! {
     static COPY: Cell<Option<CopyCall>> = const { Cell::new(None) };
 }
 
-pub(super) fn begin_copy(args: &HookArgs<'_>, caller: u64, outer: u64) -> Option<()> {
+fn begin_copy(args: &HookArgs<'_>, caller: u64, outer: u64) -> Option<()> {
     let direct = match (args.site, caller) {
         (0x912e60, 0x9131ce) if matches!(outer, 0xa00d70 | 0xa047e3 | 0xab6a36) => outer,
         (0x914e10, 0xaac8e2) | (0x912e60, 0xaad2c2) => caller,

@@ -5,12 +5,14 @@ use std::sync::atomic::{AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 
 mod book;
 use book::{Book, BOOK};
+#[cfg(test)]
+pub(super) use book::accepted_fixture;
 
 mod capture;
 pub(crate) use capture::{Attempt, construct, epoch, invalidate, take_attempt, wait};
 pub(super) use capture::{
     accept, arm, cancel_walks, checked, draw, end, enter_walk, frame, generation,
-    install, leave_walk, lose, record, render, stop, submit_route, word,
+    install, leave_walk, lose, record, render, seal_dropped, stop, submit_route, word,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -170,6 +172,12 @@ pub(crate) fn visit_recordings(
             }
         });
     }
+}
+
+pub(super) fn accepted_position(epoch: u64, object: u64, generation: u64, offset: u64) -> Option<Key> {
+    if book::ticket_epoch(generation) != epoch { return None; }
+    let book = BOOK.get()?;
+    book.position_at_offset(object, generation, offset)
 }
 
 pub(crate) fn capture_has_loss(epoch: u64) -> bool {

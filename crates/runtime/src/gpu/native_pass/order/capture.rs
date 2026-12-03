@@ -3,6 +3,12 @@
 use super::*;
 
 static EPOCH: AtomicU64 = AtomicU64::new(0);
+static SEAL_DROPS: AtomicU64 = AtomicU64::new(0);
+
+pub(in crate::gpu::native_pass) fn seal_dropped(epoch: u64) -> u64 {
+    let count = SEAL_DROPS.load(Relaxed);
+    if count >> 32 == epoch { u64::from(count as u32) } else { 0 }
+}
 
 #[inline]
 pub(crate) fn epoch() -> u64 {
@@ -16,6 +22,7 @@ pub(in crate::gpu::native_pass) fn install() {
 pub(in crate::gpu::native_pass) fn arm(epoch: u64) {
     if let Some(book) = BOOK.get() {
         book.arm(epoch);
+        SEAL_DROPS.store(epoch << 32, Relaxed);
         EPOCH.store(epoch, Release);
         super::super::handover::set_order_init(true);
         super::super::span::GATE.fetch_or(super::super::span::ORDER_WALKS, Release);
@@ -305,6 +312,9 @@ pub(in crate::gpu::native_pass) fn accept(
         None
     };
     if accepted.is_none() {
+        let _ = SEAL_DROPS.fetch_update(Relaxed, Relaxed, |count| {
+            (count >> 32 == attempt.epoch && count as u32 != u32::MAX).then(|| count + 1)
+        });
         book.reject(attempt.epoch, attempt.route);
         lose(attempt.epoch);
     }

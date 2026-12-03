@@ -109,7 +109,8 @@ reader_groups! {
 }
 
 fn site_groups() -> impl Iterator<Item = Sites> {
-    [lifetime_sites(), order_sites::sites()].into_iter().chain(GROUPS.iter().map(|group| (group.sites)())).chain(proof::site_groups())
+    [lifetime_sites(), order_sites::sites()].into_iter().chain(GROUPS.iter().map(|group| (group.sites)()))
+        .chain([order_sites::copy_sites()]).chain(proof::site_groups())
 }
 
 fn optional_callers(rva: u64) -> &'static [Fingerprint] {

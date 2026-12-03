@@ -1020,16 +1020,7 @@ fn install_native_pass(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
         }
     }
 
-    let handlers: [HookHandler; 2] = [np::walk_entry_hook, np::walk_exit_hook];
-    let masks = [np::ADMISSION, np::ACTIVE_WALKS | np::ORDER_WALKS];
-    let address = np::gate_address();
-    let hooks: [GatedHook; 2] = std::array::from_fn(|i| {
-        let (rva, len, _) = NATIVE_PASS_SITES[i];
-        GatedHook {
-            rva, len, handler: GatedHandler::Registers(handlers[i]), arg: 0, gate: Some((address, masks[i])),
-            timing: Some(np::cost::diversion_addresses(i)),
-        }
-    });
+    let hooks = native_walk_hook_specs();
     let attachments = NATIVE_PASS_ATTACHMENT_PATH.iter().all(|&(rva, len, expected)| {
         p.image.get(rva..rva + len).map(fnv1a) == Some(expected)
     });
@@ -1066,6 +1057,22 @@ fn install_native_pass(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
         }
         Err((rva, reason)) => np::reject_site(rva, &reason),
     }
+}
+
+pub(crate) fn native_walk_hook_specs() -> [crate::patch::GatedHook; 2] {
+    use crate::gpu::native_pass as np;
+    use crate::patch::{GatedHandler, GatedHook};
+
+    let handlers: [HookHandler; 2] = [np::walk_entry_hook, np::walk_exit_hook];
+    let masks = [np::ADMISSION, np::ACTIVE_WALKS | np::ORDER_WALKS];
+    let address = np::gate_address();
+    std::array::from_fn(|i| {
+        let (rva, len, _) = NATIVE_PASS_SITES[i];
+        GatedHook {
+            rva, len, handler: GatedHandler::Registers(handlers[i]), arg: 0, gate: Some((address, masks[i])),
+            timing: Some(np::cost::diversion_addresses(i)),
+        }
+    })
 }
 
 fn reader_reserved_sites() -> Vec<(u64, usize)> {

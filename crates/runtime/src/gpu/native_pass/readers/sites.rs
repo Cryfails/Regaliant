@@ -19,8 +19,9 @@ pub(super) fn optional(rva: u64) -> bool {
 }
 const COUNTER: u32 = 2;
 const PROOF: u32 = 4;
-const ENABLES: u32 = CAPTURE | COUNTER | PROOF;
-const FLAGS: u32 = 3;
+const ORDER: u32 = 8;
+const ENABLES: u32 = CAPTURE | COUNTER | PROOF | ORDER;
+const FLAGS: u32 = 4;
 pub(in crate::gpu::native_pass) const MAX_EPOCH: u64 = (u32::MAX >> FLAGS) as u64;
 pub(in crate::gpu::native_pass) const MAX_SITES: usize = 64;
 
@@ -262,7 +263,7 @@ fn hook(physical: &Physical, index: usize, timed: bool) -> GatedHook {
     GatedHook {
         rva: physical.code.rva,
         len: physical.code.len,
-        handler: GatedHandler::Arguments { call: dispatch, xmm: physical.abi.xmm, timing_mask: CAPTURE },
+        handler: GatedHandler::Arguments { call: dispatch, xmm: physical.abi.xmm, timing_mask: CAPTURE | ORDER },
         arg: index as u32,
         gate: Some((physical.gate.as_ptr() as u64, ENABLES)),
         timing: timed.then(|| reader::diversion_addresses(index)),
@@ -354,6 +355,7 @@ pub(super) fn epoch() -> u64 {
 pub(in crate::gpu::native_pass) fn arm(epoch: u64, capture: bool, counters: bool, disabled: &[u64]) {
     let Some(registry) = registry() else { return };
     let proof = super::proof::active() == epoch;
+    let order = super::super::order::epoch() == epoch;
     if capture { super::indirect::arm_counts(epoch); }
     super::streams::arm(if capture { epoch } else { 0 });
     EPOCH.store(if capture { epoch } else { 0 }, Ordering::Release);
@@ -363,7 +365,9 @@ pub(in crate::gpu::native_pass) fn arm(epoch: u64, capture: bool, counters: bool
             && (!disabled.contains(&site.code.rva) || super::streams::wants(site.code.rva));
         let prove = proof && site.subscribers.iter().any(|(_, handler)| !handler.regular());
         let count = counters && site.counter.is_some();
-        let flags = u32::from(read) * CAPTURE | u32::from(count) * COUNTER | u32::from(prove) * PROOF;
+        let record = order && site.subscribers.iter().any(|(_, h)| matches!(h, Handler::Order(_)));
+        let flags = u32::from(read) * CAPTURE | u32::from(count) * COUNTER
+            | u32::from(prove) * PROOF | u32::from(record) * ORDER;
         if !read && capture && site.regular() {
             disabled_mask |= 1u64 << index;
         }
@@ -405,19 +409,19 @@ extern "sysv64" fn dispatch(regs: *const u64, index: u32, gate: u32, vectors: *c
             if let Handler::Proof(index) = *handler { super::proof::capture(index, &args); }
         }
     }
-    let timed = gate & CAPTURE != 0 && reader::timed_site(tag);
+    let read = gate & CAPTURE != 0 && epoch() == tag;
+    let record = gate & ORDER != 0 && super::super::order::epoch() == tag;
+    let timed = gate & (CAPTURE | ORDER) != 0 && reader::timed_site(tag);
     let counter_ticks = std::cell::Cell::new(0);
     let mut totals = std::ptr::null();
-    dispatch_enabled(gate, site.counter, |counter| {
+    if gate & COUNTER != 0 && let Some(counter) = site.counter {
         let start = timed.then(crate::gpu::flightrec::now);
         statefn::hit(regs, counter);
         if let Some(start) = start {
             counter_ticks.set(crate::gpu::flightrec::now().saturating_sub(start));
         }
-    }, |tag| {
-        if epoch() != tag {
-            return;
-        }
+    }
+    if read || record {
         let _timer = timed.then(|| {
             totals = reader::thread_diversion(tag, counter_ticks.get());
             reader::HandlerTimer::start(tag, index as usize, counter_ticks.get())
@@ -428,13 +432,14 @@ extern "sysv64" fn dispatch(regs: *const u64, index: u32, gate: u32, vectors: *c
         for (_, handler) in &site.subscribers {
             let result = match *handler {
                 Handler::Order(call) => {
-                    if super::super::order::epoch() != tag { continue; }
+                    if !record { continue; }
                     let result = call(&args);
                     if timed { reader::note_order_site(index as usize, result); }
                     if result.is_err() { super::super::order::lose(tag); }
                     result.map(|_| ())
                 }
                 Handler::Proof(_) => continue,
+                _ if !read => continue,
                 Handler::Lifetime(call) => call(&args),
                 Handler::Group { index, call } => call(index, &args).map_err(|failure| {
                     if !failure.state_invalidated {
@@ -447,10 +452,11 @@ extern "sysv64" fn dispatch(regs: *const u64, index: u32, gate: u32, vectors: *c
                 reader::note_loss(tag, why, site.code.rva);
             }
         }
-    });
+    }
     totals
 }
 
+#[cfg(test)]
 fn dispatch_enabled(gate: u32, counter: Option<u32>, count: impl FnOnce(u32), capture: impl FnOnce(u64)) {
     if gate & COUNTER != 0 && let Some(counter) = counter {
         count(counter);
@@ -509,7 +515,8 @@ mod tests {
             // Preserve the lane's displaced length. Replace its title bytes
             // with NOPs between the setup and the return probe.
             image.copy_within(13..guest.len(), 8 + spec.len);
-            image[8..8 + spec.len].fill(0x90);
+            image[8..7 + spec.len].fill(0x66);
+            image[7 + spec.len] = 0x90;
             let len = (guest.len() - 5 + spec.len) as u64;
             spec.rva = 8;
             let mut patcher = Patcher {
@@ -806,6 +813,74 @@ mod tests {
             println!("{entry} host below OS floor old_pass={}/{} new_pass={}/{}", counts.old_passes[0], RUNS, counts.new_passes[0], RUNS);
             println!("{entry} host above OS floor old_pass={}/{} new_pass={}/{}", counts.old_passes[1], RUNS, counts.new_passes[1], RUNS);
         }
+    }
+
+    #[test]
+    fn merged_round_10_site_table_patches_each_span_once() {
+        use crate::gpu::native_pass as np;
+        use std::collections::BTreeMap;
+
+        let walk = crate::titlefix::native_walk_hook_specs();
+        let mut extra: Vec<_> = (0..np::FAM2_ROW_SITES.len()).map(np::fam2_row_spec).collect();
+        static GATE: AtomicU32 = AtomicU32::new(0);
+        for (index, (rva, len)) in np::draw_sites::guard_spans().enumerate() {
+            extra.push(np::draw_sites::guard_hook(rva, len, index as u32, &GATE, dispatch));
+        }
+        extra.extend(walk);
+        let mut spans = BTreeMap::new();
+        for spec in &extra {
+            assert_eq!(spans.insert(spec.rva, spec.len), None);
+        }
+
+        let mut required = Vec::new();
+        let mut optional = Vec::new();
+        let mut expected = BTreeMap::<u64, (Fingerprint, Abi)>::new();
+        for mut group in super::super::site_groups() {
+            for site in &group.hooks {
+                let code = site.code;
+                match expected.insert(code.rva, (code, site.abi)) {
+                    Some((prior, abi)) => assert_eq!(conflict(site, prior, abi), None, "{:#x}", code.rva),
+                    None => assert_eq!(spans.insert(code.rva, code.len), None, "{:#x}", code.rva),
+                }
+            }
+            let (later, first): (Vec<_>, Vec<_>) = group.hooks.into_iter().partition(|site| site.optional);
+            group.hooks = first;
+            optional.extend(later.into_iter().map(|site| Sites { name: group.name, hooks: vec![site], callers: &[] }));
+            required.push(group);
+        }
+        for (&rva, &len) in &spans {
+            if let Some((&next, _)) = spans.range((std::ops::Bound::Excluded(rva), std::ops::Bound::Unbounded)).next() {
+                assert!(rva + len as u64 <= next, "overlap at {rva:#x} and {next:#x}");
+            }
+        }
+        let image_size = spans.iter().map(|(&at, &len)| at as usize + len).max().unwrap();
+        let mut image = vec![0; image_size];
+        let ranges: Vec<_> = spans.iter().map(|(&at, &len)| {
+            let start = at as usize;
+            image[start..start + len - 1].fill(0x66);
+            image[start + len - 1] = 0x90;
+            (at, at + len as u64)
+        }).collect();
+        let mut tramp = vec![0; 512 * 1024];
+        let mut patcher = Patcher {
+            image: &mut image, base: 0x2000_0000, tls_slot_disp: 0,
+            tramp_base: 0x2400_0000, tramp: &mut tramp, tramp_used: 0, hook_allocator: None,
+        };
+        patcher.hook_group(&ranges, &extra).unwrap();
+        let mut registry = Registry { physical: Vec::new(), refused: Vec::new(), instance: Ok(()) };
+        for group in required.into_iter().chain(optional) {
+            add_group(&mut patcher, &ranges, &mut registry, group).unwrap();
+        }
+        assert_eq!(registry.physical.len(), expected.len());
+        let site = |rva| registry.physical.iter().find(|site| site.code.rva == rva).unwrap();
+        let subscribers = |rva| site(rva).subscribers.iter().map(|(name, _)| *name).collect::<Vec<_>>();
+        assert_eq!(subscribers(0x9819d0), ["bindings", super::super::proof::GROUP]);
+        assert_eq!(subscribers(0xa04ed0), ["seal_order", super::super::proof::GROUP]);
+        assert_eq!(subscribers(0x912e60), ["bindings", "seal_order", super::super::proof::GROUP]);
+        assert!(!expected.contains_key(&0xad8bc0));
+        assert_eq!(site(0xad8e68).code.len, 7);
+        assert_eq!(site(0xad8e6f).code.len, 5);
+        assert!(spans.keys().all(|&rva| patcher.image[rva as usize] == 0xe9));
     }
 
     #[test]

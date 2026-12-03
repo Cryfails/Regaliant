@@ -420,11 +420,6 @@ fn capture_copy(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), Cap
     } else {
         0
     };
-    if super::super::order::epoch() == args.epoch
-        && super::order_sites::begin_copy(args, caller, outer).is_none()
-    {
-        super::super::order::lose(args.epoch);
-    }
     let Some(kind) = copy_kind(args.site, caller, outer) else {
         return Ok(());
     };

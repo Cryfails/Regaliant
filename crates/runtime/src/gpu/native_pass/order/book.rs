@@ -21,7 +21,7 @@ fn shard(value: u64) -> usize {
     ((value ^ (value >> 12)).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 60) as usize
 }
 
-fn ticket_epoch(ticket: u64) -> u64 { (ticket & !DRAW) >> 32 }
+pub(super) fn ticket_epoch(ticket: u64) -> u64 { (ticket & !DRAW) >> 32 }
 
 fn slot_index(ticket: u64, size: usize) -> Option<usize> {
     let index = (ticket & INDEX_MASK).checked_sub(1)? as usize;
@@ -363,21 +363,29 @@ impl Book {
 
     pub(super) fn receipt(&self, token: Token) -> Option<Receipt> {
         let (recording, width) = self.read_occurrence(token)?;
-        let generation = recording.generation;
+        let key = self.position(recording.object, recording.generation, recording.cursor, width)?;
+        Some(Receipt { token, recording, key })
+    }
+
+    pub(super) fn position_at_offset(&self, object: u64, generation: u64, offset: u64) -> Option<Key> {
+        let [_, base, _, _] = self.buffer(generation)?.geometry.get(generation)?;
+        self.position(object, generation, base.checked_add(offset)?, 0)
+    }
+
+    fn position(&self, expected: u64, generation: u64, cursor: u64, width: u32) -> Option<Key> {
         let buffer = self.buffer(generation)?;
         let [object, base, _, _] = buffer.geometry.get(generation)?;
         let [route] = buffer.route.get(generation)?;
         let [sequence, queue, words] = buffer.accepted.get(generation)?;
         let entry = Entry { queue: queue as u32, sequence, original: 0, ordinal: 0, base, words: words as u32 };
         let range = entry.bytes()?;
-        let position = u32::try_from(recording.cursor.checked_sub(base)?).ok()?;
-        if object != recording.object || !range.contains(&recording.cursor)
-            || recording.cursor.checked_add(u64::from(width))? > range.end
+        let position = u32::try_from(cursor.checked_sub(base)?).ok()?;
+        if object != expected || !range.contains(&cursor) || cursor & 3 != 0
+            || cursor.checked_add(u64::from(width))? > range.end
         {
             return None;
         }
-        let key = Key { epoch: recording.epoch, route: Route::decode(route)?, entry, position };
-        Some(Receipt { token, recording, key })
+        Some(Key { epoch: ticket_epoch(generation), route: Route::decode(route)?, entry, position })
     }
 
     pub(super) fn joined(&self, token: Token) {
@@ -448,6 +456,24 @@ fn count(cell: &AtomicU64, epoch: u64) -> u32 {
     if value >> 32 == epoch { value as u32 } else { 0 }
 }
 
+
+#[cfg(test)]
+pub(in crate::gpu::native_pass) fn accepted_fixture(offset: u32) -> Receipt {
+    let book = Book::with_limits(64, 64, 64, 64);
+    let (epoch, object, base) = (7, 0x20000, 0x40000);
+    book.arm(epoch);
+    book.construct(epoch, object, base, base + 0x100, 0).unwrap();
+    let generation = book.current(epoch, object).unwrap().0;
+    let token = book.append(Recording {
+        epoch, event: Event::Draw, object, generation, producer: 1, frame: 3,
+        invocation: 1, cursor: base + u64::from(offset), site: 0, caller: 0, args: [0; 4],
+    }, 20).unwrap();
+    book.close(epoch, generation, Route::OrdinaryDcb).unwrap();
+    book.accept(generation, Route::OrdinaryDcb, Entry {
+        queue: crate::gpu::GFX, sequence: 20, original: 0, ordinal: 0, base, words: 64,
+    }).unwrap();
+    book.receipt(token).unwrap()
+}
 
 #[cfg(test)]
 mod tests {

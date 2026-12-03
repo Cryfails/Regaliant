@@ -144,6 +144,8 @@ impl Totals {
             }
         }
         let _ = writeln!(out, "NPASS C2 label={label} arm=2 matched={matched} prepared_parts=0 split_draws=0 sync_waited_parts=0 sync_wait_us=0");
+        use super::super::direct::{counts::default_line, record::LINE_WIDTH_DEFAULT};
+        let _ = writeln!(out, "{}", default_line(LINE_WIDTH_DEFAULT));
         render_inputs(out, label, view, matched);
     }
 }
@@ -152,7 +154,8 @@ fn render_inputs(out: &mut String, label: &str, view: Option<u32>, matched: u64)
     let view = view.map_or_else(|| "unavailable".to_owned(), |view| view.to_string());
     for (rows, reason) in [
         (&[28, 30, 31, 32, 39, 40, 41, 42, 43, 44, 45, 47, 48, 49, 50, 51, 52][..], "program_interface"),
-        (&[29, 66], "l7a_preset_defaults_unavailable"),
+        (&[29], "program_interface"),
+        (&[66], "line_width_interval_unverified"),
         (&[77, 78, 80], "viewport_or_clip_unavailable"),
         (&[87], "live_bias_clamp_uncompared"),
         (&[90, 93, 94, 95, 96], "rendering_claim_unavailable"),

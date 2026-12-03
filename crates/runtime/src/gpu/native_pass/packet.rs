@@ -63,7 +63,7 @@ struct Bounds {
 enum GapKind {
     Read, PassSetup, PassEncoder, PassStale, Preset, RasterMismatch, RasterAmbiguous,
     Base, Frame, Header, RootStale, RootLength, Colour, Lower, Unmatched, Settled,
-    ViewportUntraced, NoExpected, ExtentOutOfRange,
+    ViewportUntraced, NoExpected, ExtentOutOfRange, RasterOrder,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,16 +95,17 @@ impl Gap {
     #[allow(dead_code)]
     const NoExpected: Self = Self::new(GapKind::NoExpected);
     const ExtentOutOfRange: Self = Self::new(GapKind::ExtentOutOfRange);
+    const RasterOrder: Self = Self::new(GapKind::RasterOrder);
 
     const fn new(kind: GapKind) -> Self { Self { kind, address: 0 } }
     fn at(self, address: u64) -> Self { Self { address, ..self } }
     fn index(self) -> usize { self.kind as usize }
 
-    const ALL: [Self; 19] = [
+    const ALL: [Self; 20] = [
         Self::Read, Self::PassSetup, Self::PassEncoder, Self::PassStale, Self::Preset,
         Self::RasterMismatch, Self::RasterAmbiguous, Self::Base, Self::Frame, Self::Header,
         Self::RootStale, Self::RootLength, Self::Colour, Self::Lower, Self::Unmatched, Self::Settled,
-        Self::ViewportUntraced, Self::NoExpected, Self::ExtentOutOfRange,
+        Self::ViewportUntraced, Self::NoExpected, Self::ExtentOutOfRange, Self::RasterOrder,
     ];
 
     fn name(self) -> &'static str {
@@ -112,7 +113,7 @@ impl Gap {
          "preset_218", "raster_slot_mismatch", "raster_ambiguous", "argument_base_disagrees",
          "walk_frame", "header_read", "root_stale_guard_off", "root_length",
          "colour_owner_consumed", "old_core_unread", "unmatched", "settled_different",
-         "viewport_untraced", "no_expected_value", "extent_out_of_range"][self.index()]
+         "viewport_untraced", "no_expected_value", "extent_out_of_range", "raster_order"][self.index()]
     }
 }
 
@@ -147,6 +148,10 @@ pub(super) struct RasterValue {
 }
 
 impl RasterValue {
+    fn winding(self) -> bool { (self.mode | self.cull) & 4 != 0 }
+
+    fn bias_enabled(self) -> bool { self.bias.into_iter().any(|bits| f32::from_bits(bits) != 0.0) }
+
     fn scales(self) -> [u32; 2] {
         // +0x9119a9 shuffles -b1 into the first pair. +0x911a39 uses -b0.
         [self.bias[1], self.bias[0]].map(|bits| (f32::from_bits(bits) * 16.0).to_bits())
@@ -158,9 +163,10 @@ struct OpenValues {
     pass: Read<PassSlot>,
     raster: [Read<RasterValue>; 3],
     polygon: Read<u8>,
-    preset: Read<()>,
+    preset: Read<[u8; 32]>,
     stencil: Read<Option<[u8; 2]>>,
     witness_label: bool,
+    raster_check: Option<bool>,
     compacted_indices: Option<u64>,
 }
 
@@ -168,7 +174,8 @@ impl Default for OpenValues {
     fn default() -> Self {
         Self {
             pass: Err(Gap::PassSetup), raster: [Err(Gap::Read); 3], polygon: Err(Gap::Read),
-            preset: Err(Gap::Read), stencil: Err(Gap::Read), witness_label: true, compacted_indices: None,
+            preset: Err(Gap::Read), stencil: Err(Gap::Read), witness_label: true, raster_check: None,
+            compacted_indices: None,
         }
     }
 }
@@ -391,6 +398,25 @@ pub(super) struct PassSlot {
     pad2: u32,
 }
 
+impl PassSlot {
+    // Bits 1 through 3 mark the records. The corresponding high bits mark repeats
+    // within this bind, so overwriting a record cannot hide a duplicate call.
+    const RASTER_REPEAT_SHIFT: u32 = 24;
+
+    fn capture_raster(&mut self, slot: usize, record: Raster, check_order: bool) {
+        let valid = 2 << slot;
+        if check_order && self.valid & valid != 0 {
+            self.valid |= valid << Self::RASTER_REPEAT_SHIFT;
+        }
+        self.raster[slot] = record;
+        self.valid |= valid;
+    }
+
+    pub(super) fn raster_repeated(&self, slot: usize) -> bool {
+        self.valid & ((2 << slot) << Self::RASTER_REPEAT_SHIFT) != 0
+    }
+}
+
 const _: () = {
     assert!(size_of::<PassSlot>() == 0x118);
     assert!(std::mem::offset_of!(PassSlot, colours) == 0x18);
@@ -425,10 +451,11 @@ const WITNESS_B: u64 = 1 << 57;
 const CAPTURE_FAMILY: u64 = 1 << 56;
 const RRES_W: u64 = 1 << 55;
 const RRES_W2: u64 = 1 << 54;
-const C2W: u64 = 1 << 53;
-const C3_RETAINED: u64 = 1 << 52;
-const WINDOW_BITS: u64 = !(PRESET_SWITCH | PACKET_ONLY | ARMED_RO_READS | SITE_TIMERS | LEGACY_READS
-    | K2T_OBSERVE | WITNESS_B | CAPTURE_FAMILY | RRES_W | RRES_W2 | C2W | C3_RETAINED);
+const K2_PRESET: u64 = 1 << 53;
+const C2W: u64 = 1 << 52;
+const C3_RETAINED: u64 = 1 << 51;
+const WINDOW_BITS: u64 = !(K2_PRESET | PRESET_SWITCH | PACKET_ONLY | ARMED_RO_READS | SITE_TIMERS
+    | LEGACY_READS | K2T_OBSERVE | WITNESS_B | CAPTURE_FAMILY | RRES_W | RRES_W2 | C2W | C3_RETAINED);
 
 fn k2t_observes(epoch: u64) -> bool {
     let settings = ACTIVE.load(Relaxed);
@@ -459,7 +486,7 @@ pub(super) fn only() -> bool { ACTIVE.load(Relaxed) & PACKET_ONLY != 0 }
 pub(super) fn available() -> bool { POOL.get().is_some() }
 
 pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, site_timers: bool,
-    legacy_reads: bool, k2t: bool, witness_b: bool, rres_w: bool, rres_w2: bool, c3: Option<Arc<c3::Score>>,
+    legacy_reads: bool, label: &str, witness_b: bool, rres_w: bool, rres_w2: bool, c3: Option<Arc<c3::Score>>,
 ) {
     let Some(pool) = POOL.get() else { return; };
     let c2w = c3.is_some();
@@ -514,14 +541,18 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, si
     pool.batches_live_high.store(pool.batches_live.load(Acquire), Relaxed);
     pool.root_address.store(0, Relaxed);
     pool.root_words.store(0, Relaxed);
+    let k2t = label == "K2T";
+    let k2_preset = preset && (label == "K2" || c2w);
     if k2t { pool.header_observations.get_or_init(HeaderObservations::new).arm(epoch, &pool.producers); }
     pool.witness_b.store(witness_b, Relaxed);
+    pool.preset_hook.store(k2_preset, Relaxed);
     if witness_b {
         for count in &pool.sync_counts { count.store(0, Relaxed); }
         pool.view.reset();
     }
     let settings = epoch
         | if only { PACKET_ONLY } else { 0 }
+        | if k2_preset { K2_PRESET } else { 0 }
         | if preset { PRESET_SWITCH } else { 0 }
         | if armed_ro_reads { ARMED_RO_READS } else { 0 }
         | if site_timers { SITE_TIMERS } else { 0 }
@@ -658,11 +689,10 @@ pub(super) fn capture_setup(
             CONSTRUCT_RASTER if (third as u32) < 3 => {
                 let Some([bias0, bias1]) = bias else { return; };
                 let k = (third & 3) as usize;
-                pass.raster[k] = Raster {
+                pass.capture_raster(k, Raster {
                     mode: second as u32, cull: third as u32, bias0, bias1,
                     ret_rva: caller, serial_lo: pass.serial as u32,
-                };
-                pass.valid |= 2 << k;
+                }, settings & K2_PRESET != 0);
             }
             PRESET if matches!(caller, 0xa13001 | 0xa13f94) && encoder == pass.encoder => {
                 pass.ds_preset = second;
@@ -1563,6 +1593,7 @@ struct Pool {
     root_words: AtomicU64,
     // The window of the last arm was a witness_b window (kept for the report, after the stop).
     witness_b: AtomicBool,
+    preset_hook: AtomicBool,
     // B0: the stage sync states of the stages bound at the draw (waited, clean, unproven).
     sync_counts: [AtomicU64; 3],
     // L2W turn 2: the viewport witness rows' own counters (witness_b only).
@@ -1599,7 +1630,8 @@ impl Pool {
             read_failure_live: AtomicUsize::new(0), read_sample_live: AtomicUsize::new(0),
             read_failure_cap: Cap::new(), read_sample_cap: Cap::new(), faulted_pages_cap: Cap::new(), pair_list_cap: Cap::new(), settle_span_cap: Cap::new(),
             root_address: AtomicU64::new(0), root_words: AtomicU64::new(0),
-            witness_b: AtomicBool::new(false), sync_counts: [const { AtomicU64::new(0) }; 3], view: ViewRows::new(),
+            witness_b: AtomicBool::new(false), preset_hook: AtomicBool::new(false),
+            sync_counts: [const { AtomicU64::new(0) }; 3], view: ViewRows::new(),
             live_producers: AtomicUsize::new(0),
             batches_live: AtomicUsize::new(0), batches_live_high: AtomicUsize::new(0),
             untallied_walks: AtomicUsize::new(0),
@@ -1838,12 +1870,14 @@ fn preset_content(bytes: &[u8; 32]) -> bool {
         && dword(bytes, 12) & 0x00ff_ffff == 0
 }
 
-fn read_open(pool: &Pool, memory: &Memory, image: u64, c: u64, e: u64, pass: Read<PassSlot>, switch: bool) -> OpenValues {
+fn read_open(pool: &Pool, memory: &Memory, image: u64, c: u64, e: u64, pass: Read<PassSlot>, settings: u64) -> OpenValues {
+    let switch = settings & PRESET_SWITCH != 0;
+    let k2_preset = settings & K2_PRESET != 0;
     let raster_memory = memory.for_site(pool, ReadSite::RasterOpen);
     let renderer = raster_memory.word_reason(image, 0x2f0a5f8, Gap::Read);
     let polygon = raster_memory.word_reason(c, 0x68, Gap::Read)
         .and_then(|at| raster_memory.read_reason(at, 0xd86, Gap::Read)).map(|[byte]| byte);
-    let raster = (|| {
+    let byte_match = (|| {
         let pass = pass?;
         let polygon = polygon?;
         let slots = raster_memory.read_reason::<48>(e, 0x1d8, Gap::Read)?;
@@ -1852,6 +1886,16 @@ fn read_open(pool: &Pool, memory: &Memory, image: u64, c: u64, e: u64, pass: Rea
         Ok(match_raster(pass, std::array::from_fn(|i| slots[i * 16..i * 16 + 16].try_into().unwrap()),
             template, polygon, fallback))
     })().unwrap_or_else(|why| [Err(why); 3]);
+    let (raster, raster_check) = if k2_preset {
+        let ordered = pass.and_then(|pass| polygon.map(|polygon|
+            super::direct::preset::raster_by_order(&pass, pass.bind_rva, polygon)
+                .map(|result| result.map_err(|_| Gap::RasterOrder))))
+            .unwrap_or_else(|why| [Err(why); 3]);
+        let matches = ordered.iter().zip(byte_match).all(|(source, check)| source.is_ok() && check.is_ok());
+        (ordered, Some(matches))
+    } else {
+        (byte_match, None)
+    };
     let preset = (|| {
         let pass = pass?;
         let pointer = if switch {
@@ -1868,16 +1912,18 @@ fn read_open(pool: &Pool, memory: &Memory, image: u64, c: u64, e: u64, pass: Rea
             let dirty = memory.read_reason::<4>(e, 0xc, Gap::Read)?;
             if reaching != bytes[..16] || dword(&dirty, 0) & 0x600 != 0 { return Err(Gap::Preset); }
         }
-        preset_content(&bytes).then_some(()).ok_or(Gap::Preset)
+        (k2_preset || preset_content(&bytes)).then_some(bytes).ok_or(Gap::Preset)
     })();
-    let stencil = if preset.is_ok() { Ok(None) } else if let Err(why) = pass { Err(why) } else {
+    let stencil = if k2_preset {
+        preset.and_then(|bytes| preset_content(&bytes).then_some(None).ok_or(Gap::Preset))
+    } else if preset.is_ok() { Ok(None) } else if let Err(why) = pass { Err(why) } else {
         (|| Ok(Some([memory.read_reason::<1>(e, 0xec, Gap::Read)?[0],
             memory.read_reason::<1>(e, 0xf4, Gap::Read)?[0]])))()
     };
     let compacted_indices = super::readers::compacted_start(
         &mut |address, bytes| memory.copy(address, bytes).ok(), super::readers::stream_renderer_global(),
     );
-    OpenValues { pass, raster, polygon, preset, stencil, witness_label: !switch, compacted_indices }
+    OpenValues { pass, raster, polygon, preset, stencil, witness_label: !switch, raster_check, compacted_indices }
 }
 
 fn root_guard(mode: u32, mask: u32, length: u16) -> Read<Guard> {
@@ -2287,7 +2333,7 @@ fn walk_open_from(
         let settings = ACTIVE.load(Relaxed);
         if settings & WINDOW_BITS != active { return; }
         let read_values = |probe: &Memory| read_open(pool, probe, crate::jobidle::image_base(), context,
-            encoder, pass, settings & PRESET_SWITCH != 0);
+            encoder, pass, settings);
         let before_reserve = (memory.legacy && empty_caller == EmptyCaller::Ordinary).then(|| {
             let probe = if armed_ro_reads { memory.with_armed(pool, active, legacy_pages.as_deref()) } else { memory };
             read_values(&probe)
@@ -2309,8 +2355,12 @@ fn walk_open_from(
             if empty_caller == EmptyCaller::Ordinary {
                 let values = before_reserve.unwrap_or_else(|| read_values(&slot.read_memory(pool, walk, memory)));
                 walk.values = values;
-                pool.checks[usize::from(values.preset.is_err())].fetch_add(1, Relaxed);
+                let preset_218 = if values.raster_check.is_some() { values.stencil.is_ok() } else { values.preset.is_ok() };
+                pool.checks[usize::from(!preset_218)].fetch_add(1, Relaxed);
                 pool.checks[2 + usize::from(!pass.is_ok_and(no_colour))].fetch_add(1, Relaxed);
+                if let Some(passed) = values.raster_check {
+                    pool.checks[4 + usize::from(!passed)].fetch_add(1, Relaxed);
+                }
                 if pass.is_err() { pool.totals.pass_missing.fetch_add(1, Relaxed); }
             }
             pool.totals.opened.fetch_add(1, Relaxed);
@@ -3995,6 +4045,8 @@ struct Lower {
     operands: Option<IndirectOperands>,
     initiator: Option<u32>,
     decoded: Option<DecodedDraw>,
+    preset_epoch: u64,
+    preset_draw: Option<PresetDraw>,
     bind: [Bind; 2],
     // Inherited members (repeat, append) have no DecodedDraw: the witness_b setters fill these.
     configured_depth: Option<Option<i32>>,
@@ -4036,10 +4088,27 @@ pub(in crate::gpu) struct DecodedDraw {
     pub(in crate::gpu) console: Option<[u32; 6]>,
 }
 
-pub(in crate::gpu) fn decoded_draw(value: DecodedDraw) {
+#[derive(Clone, Copy)]
+pub(in crate::gpu) struct PresetDraw {
+    pub(in crate::gpu) raster: u32,
+    pub(in crate::gpu) biases: [u32; 4],
+    pub(in crate::gpu) depth: u32,
+    pub(in crate::gpu) stencil: u32,
+    pub(in crate::gpu) bias_enabled: Option<bool>,
+}
+
+pub(in crate::gpu) fn decoded_draw(value: DecodedDraw, bias_enabled: impl FnOnce() -> Option<bool>) {
     LOWER.with(|lower| {
         if let Some(mut current) = lower.get() {
             current.decoded = Some(value);
+            if current.preset_epoch != 0 && crate::gpu::tune::native_pass() == 1
+                && preset_witness_active(current.preset_epoch, ACTIVE.load(Relaxed))
+            {
+                current.preset_draw = Some(PresetDraw {
+                    raster: value.raster, biases: value.biases, depth: value.depth, stencil: value.stencil,
+                    bias_enabled: bias_enabled(),
+                });
+            }
             lower.set(Some(current));
         }
     });
@@ -4088,7 +4157,8 @@ pub(in crate::gpu) fn begin_draw(at: u64, worker: bool, command: impl FnOnce() -
         // A legacy comparison may have run on a recording that was discarded.
         // Its retry gets a settlement receipt without taking a second compare CAS.
         let current = Lower { at, draw_hint, compared: !unconsumed, operands: None, initiator: None,
-            decoded: None, bind: [Bind::Absent; 2], configured_depth: None, viewport: None,
+            decoded: None,
+            preset_epoch: if unconsumed && settings & K2_PRESET != 0 { active } else { 0 }, preset_draw: None, bind: [Bind::Absent; 2], configured_depth: None, viewport: None,
             scissor: None, clip: None, first, c3: c3_old, c3_recorded: false };
         DrawScope(LOWER.with(|lower| lower.replace(Some(current))), settings & RRES_W != 0, attempt)
     });
@@ -4230,11 +4300,13 @@ impl Value {
     }
 }
 
-// Rows 36.. exist only in a witness_b window; the first 36 are build 2's rows. Rows 33, 37 and 38
+// Rows 36 through 40 exist only in a witness_b window; the first 36 are build 2's rows. Rows 33, 37 and 38
 // compare against `viewport_from_pass` (a witness expectation only); 39 against the AGC defaults
 // table; 40 against the closed window the guest emits (WD-7B section 5).
 const BUILD2_FIELDS: usize = 36;
-const FIELD_NAMES: [(&str, &str); 41] = [
+const RASTER_WINDING: usize = 41;
+const RASTER_BIAS_ENABLE: usize = 42;
+const FIELD_NAMES: [(&str, &str); 43] = [
     ("color.formats", "1"), ("depth.format", "1"),
     ("blend.record", "1"), ("write.masks", "1"),
     ("argument.index_count", "2"), ("argument.instance_count", "2"),
@@ -4252,6 +4324,7 @@ const FIELD_NAMES: [(&str, &str); 41] = [
     ("viewport.extent", "1"), ("scissor.rectangle", "1"), ("pass.clear.depth", "1"),
     ("pass.render_area", "1"), ("viewport.y_sign", "witness"), ("viewport.depth_range", "witness"),
     ("dynamic.state.raster.bias_clamp", "witness"), ("raster.depth_clip", "1"),
+    ("dynamic.state.raster.front_face", "1"), ("dynamic.state.raster.depth_bias_enable", "1"),
 ];
 
 // Fields the packet reads but never compares: no old-core witness exists at the draw.
@@ -4449,7 +4522,7 @@ fn fields_with(pool: &Pool, walk: &Walk, member: &Member, run: &Run, lower: Lowe
     let unconsumed = pass.and_then(|pass| no_colour(pass).then_some(Value::NotConsumed).ok_or(Gap::Colour));
     let absent_colour = lower_no_colour.filter(|&none| none).map(|_| Value::NotConsumed).ok_or(Gap::Lower);
     let mut readable = Ok(());
-    let mut different = false;
+    let mut different = walk.values.raster_check == Some(false);
     let mut comparison_missing = false;
     let mut other_missing = false;
     let mut record = |i: usize, expected: Read<Value>, actual: Read<Value>, witness| {
@@ -4526,32 +4599,52 @@ fn fields_with(pool: &Pool, walk: &Walk, member: &Member, run: &Run, lower: Lowe
         actual(decoded.map(|d| d.pixel_early.map_or(Value::Absent, |early| Value::Scalar(u64::from(early))))), false);
     // +0x911900 emits the control word, the two face scales, and -b0
     // as the offset for both faces.
+    let k2_preset = walk.values.raster_check.is_some();
+    let raster = lower.preset_draw.map(|d| d.raster).or_else(|| decoded.map(|d| d.raster));
+    let biases = lower.preset_draw.map(|d| d.biases).or_else(|| decoded.map(|d| d.biases));
     record(23, run.raster.map(|v| Value::u32(((v.mode << 3) | v.mode) & 0x360)),
-        actual(decoded.map(|d| Value::u32(d.raster & 0x360))), false);
+        actual(raster.map(|word| Value::u32(word & 0x360))), false);
     record(24, run.raster.map(|v| Value::u32(v.cull)),
-        actual(decoded.map(|d| Value::u32(d.raster & 3))), false);
+        actual(raster.map(|word| Value::u32(word & 3))), false);
     record(25, run.raster.map(|v| Value::Pair([v.bias[0]; 2])),
-        actual(decoded.map(|d| Value::Pair([d.biases[1], d.biases[3]]))), false);
+        actual(biases.map(|words| Value::Pair([words[1], words[3]]))), false);
     let scales = run.raster.map(RasterValue::scales);
-    if let (Ok(raster), Ok(expected), Some(decoded)) = (run.raster, scales, decoded)
-        && expected != [decoded.biases[0], decoded.biases[2]]
+    if let (Ok(raster), Ok(expected), Some(biases)) = (run.raster, scales, biases)
+        && expected != [biases[0], biases[2]]
     {
-        pool.note_bias_example(raster, expected, decoded.biases, walk, pages);
+        pool.note_bias_example(raster, expected, biases, walk, pages);
     }
     record(26, scales.map(Value::Pair),
-        actual(decoded.map(|d| Value::Pair([d.biases[0], d.biases[2]]))), false);
-    // Selector constants come from the title's +0x904d57 constructor call.
-    record(27, walk.values.preset.map(|_| Value::Pair([0x0070_0780, 0])),
-        actual(decoded.map(|d| Value::Pair([d.depth & 0x0070_0780, d.stencil & 0x00ff_ffff]))),
-        walk.values.witness_label);
-    record(28, walk.values.stencil.map(|v| v.map_or(Value::NotConsumed, |v|
-        Value::Pair(v.map(u32::from)))), actual(decoded.map(|d| {
-            if d.depth & 0x0070_0780 == 0x0070_0780 && d.stencil & 0x00ff_ffff == 0 {
-                Value::NotConsumed
-            } else { Value::Pair(d.stencil_reference.map(u32::from)) }
-        })), walk.values.witness_label);
+        actual(biases.map(|words| Value::Pair([words[0], words[2]]))), false);
+    if k2_preset {
+        record(27, walk.values.preset.map(|bytes| Value::Pair([dword(&bytes, 4), dword(&bytes, 12)])),
+            actual(lower.preset_draw.map(|d| Value::Pair([d.depth, d.stencil]))), false);
+        // S218 has ALWAYS compares and all KEEP ops. Compare masks cannot affect the test,
+        // and shaders.rs's stencil write predicate is false for any write masks.
+        record(28, walk.values.stencil.map(|_| Value::NotConsumed),
+            actual(lower.preset_draw.map(|d| {
+                if d.depth & 1 == 0 || d.depth & 0x0070_0780 == 0x0070_0780 && d.stencil & 0x00ff_ffff == 0 {
+                    Value::NotConsumed
+                } else { Value::Pair([d.depth, d.stencil]) }
+            })), false);
+        let boolean = |value| Value::Scalar(u64::from(value));
+        record(RASTER_WINDING, run.raster.map(|v| boolean(v.winding())),
+            actual(raster.map(|word| boolean(word & 4 != 0))), false);
+        record(RASTER_BIAS_ENABLE, run.raster.map(|v| boolean(v.bias_enabled())),
+            actual(lower.preset_draw.and_then(|d| d.bias_enabled).map(boolean)), false);
+    } else {
+        // Build 2's selector constants come from the title's +0x904d57 constructor call.
+        record(27, walk.values.preset.map(|_| Value::Pair([0x0070_0780, 0])),
+            actual(decoded.map(|d| Value::Pair([d.depth & 0x0070_0780, d.stencil & 0x00ff_ffff]))), walk.values.witness_label);
+        record(28, walk.values.stencil.map(|v| v.map_or(Value::NotConsumed, |v|
+            Value::Pair(v.map(u32::from)))), actual(decoded.map(|d| {
+                if d.depth & 0x0070_0780 == 0x0070_0780 && d.stencil & 0x00ff_ffff == 0 {
+                    Value::NotConsumed
+                } else { Value::Pair(d.stencil_reference.map(u32::from)) }
+            })), walk.values.witness_label);
+    }
     record(29, walk.values.polygon.map(|v| Value::Scalar(u64::from(v != 0))),
-        actual(decoded.map(|d| Value::Scalar(u64::from(d.raster & 0x360 == 0x120)))), false);
+        actual(raster.map(|word| Value::Scalar(u64::from(word & 0x360 == 0x120)))), false);
     let root = run.root.and_then(|root| {
         if root.guards.contains(&Guard::Stale) { Err(Gap::RootStale) }
         else if root.guards.contains(&Guard::Consumed) { Ok(Value::Pair(root.words)) }
@@ -4880,16 +4973,20 @@ fn render_loss(pool: &Pool, label: &str, out: &mut String) {
     }
 }
 
-fn render_fields(out: &mut String, label: &str, fields: &[FieldCounts; FIELD_NAMES.len()], comparison: &str, clean: bool, witness_b: bool) {
+fn render_fields(out: &mut String, label: &str, fields: &[FieldCounts; FIELD_NAMES.len()], comparison: &str, clean: bool,
+    witness_b: bool, preset_hook: bool,
+) {
     let load = |a: &AtomicU64| a.load(Relaxed);
-    let shown = if witness_b { FIELD_NAMES.len() } else { BUILD2_FIELDS };
-    for (i, ((field, class), counts)) in FIELD_NAMES.iter().zip(fields).enumerate().take(shown) {
+    for (i, ((field, class), counts)) in FIELD_NAMES.iter().zip(fields).enumerate() {
+        if (BUILD2_FIELDS..RASTER_WINDING).contains(&i) && !witness_b { continue; }
+        if i >= RASTER_WINDING && !preset_hook { continue; }
         let equal = load(&counts.equal);
         let different = load(&counts.different);
         let not_readable: u64 = counts.missing.iter().map(load).sum();
         let reason = Gap::ALL.into_iter().map(|reason| (load(&counts.missing[reason.index()]), reason))
             .filter(|(n, _)| *n != 0).max_by_key(|(n, _)| *n).map_or("none", |(_, reason)| reason.name());
-        let label_note = if i == 30 { HEADER_NOTE }
+        let label_note = if preset_hook && matches!(i, 23..=29 | RASTER_WINDING | RASTER_BIAS_ENABLE) { "none" }
+            else if i == 30 { HEADER_NOTE }
             else if let Some(note) = row_note(i, witness_b) { note }
             else if matches!(i, 23..=26 | 29) || counts.witness.load(Relaxed) != 0 { PRESET_NOTE } else { "none" };
         let [old_equal, old_different, old_not_readable] = label_old(field, comparison, clean);
@@ -4907,9 +5004,10 @@ fn render_fields(out: &mut String, label: &str, fields: &[FieldCounts; FIELD_NAM
 }
 
 // witness_b: per field, members compared and members not compared with the top reason.
-fn render_coverage(out: &mut String, label: &str, fields: &[FieldCounts; FIELD_NAMES.len()]) {
+fn render_coverage(out: &mut String, label: &str, fields: &[FieldCounts; FIELD_NAMES.len()], preset_hook: bool) {
     let load = |a: &AtomicU64| a.load(Relaxed);
     for (i, ((field, _), counts)) in FIELD_NAMES.iter().zip(fields).enumerate() {
+        if i >= RASTER_WINDING && !preset_hook { continue; }
         let compared = load(&counts.equal) + load(&counts.different);
         let not_compared: u64 = counts.not_compared.iter().map(load).sum();
         let (top, top_n) = NotCompared::ALL.into_iter().map(|why| (why, load(&counts.not_compared[why as usize])))
@@ -4995,6 +5093,7 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, compariso
     let walks_fully_verified = load(&totals.fully_verified);
     let walks_all_compared_equal = load(&totals.all_equal);
     let witness_b = pool.witness_b.load(Relaxed);
+    let preset_hook = pool.preset_hook.load(Relaxed);
     let setup_dropped = load(&totals.setup_dropped);
     let walks_unmatched = unmatched_walks(walks_opened, walks_sealed, walks_empty);
     let members = load(&totals.members);
@@ -5041,13 +5140,16 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, compariso
             .filter(|(n, _)| *n != 0).max_by_key(|(n, _)| *n).map_or("none", |(_, reason)| reason.name());
         let _ = writeln!(out, "NPASS PACKET_CALLER label={label} caller_rva={caller_rva:#x} walks={walks} walks_empty={walks_empty} walks_cursor_moved={walks_cursor_moved} span_draws={span_draws} members={members} span_draws_not_member={span_draws_not_member} members_outside_span={members_outside_span} readable={readable} readable_share={readable_share:.6} top_reason={top_reason} open_ticks={open_ticks} exit_ticks={exit_ticks}");
     }
-    render_fields(out, label, &pool.fields, comparison, clean, witness_b);
-    if witness_b { render_coverage(out, label, &pool.fields); pool.view.render(out, label); }
+    render_fields(out, label, &pool.fields, comparison, clean, witness_b, preset_hook);
+    if witness_b { render_coverage(out, label, &pool.fields, preset_hook); pool.view.render(out, label); }
     render_loss(pool, label, out);
-    let [preset_ok, preset_bad, colour_ok, colour_bad, _, _, consumed, not_consumed, stale] = pool.checks.each_ref().map(load);
+    let [preset_ok, preset_bad, colour_ok, colour_bad, raster_ok, raster_bad, consumed, not_consumed, stale] = pool.checks.each_ref().map(load);
     let [header_ok, pointer_mismatch, copy, layout, stage, partial, absent] = pool.header_checks.each_ref().map(load);
     let header_bad = pointer_mismatch + copy + layout + stage + partial;
     let _ = writeln!(out, "NPASS PACKET_CHECK label={label} check=preset_218 pass={preset_ok} fail={preset_bad}");
+    if preset_hook {
+        let _ = writeln!(out, "NPASS PACKET_CHECK label={label} check=raster_bytes pass={raster_ok} fail={raster_bad}");
+    }
     let _ = writeln!(out, "NPASS PACKET_CHECK label={label} check=null_colour_owners pass={colour_ok} fail={colour_bad}");
     let _ = writeln!(out, "NPASS PACKET_CHECK label={label} check=header_read pass={header_ok} fail={header_bad} pointer_mismatch={pointer_mismatch} copy={copy} layout={layout} stage={stage} partial={partial} absent={absent}");
     let _ = writeln!(out, "NPASS PACKET_CHECK label={label} check=root_guard consumed={consumed} not_consumed={not_consumed} stale={stale}");
@@ -5182,6 +5284,28 @@ pub(in crate::gpu) struct WitnessCost(#[allow(dead_code)] Option<PacketTimer>);
 /// no timer call at all, when witness_b is off.
 pub(in crate::gpu) fn witness_cost() -> Option<WitnessCost> {
     witness_b_active().then(|| WitnessCost(PacketTimer::start(Phase::PacketCompare, epoch())))
+}
+
+fn preset_witness_active(epoch: u64, settings: u64) -> bool {
+    epoch != 0 && settings & (K2_PRESET | WINDOW_BITS) == (K2_PRESET | epoch)
+}
+
+/// Capture inherited raster/depth state under the preset switch, then start the usual
+/// witness_b timer when requested. The disabled paths share the original settings load.
+pub(in crate::gpu) fn inherited_witness_cost(read: impl FnOnce() -> Option<PresetDraw>) -> Option<WitnessCost> {
+    if crate::gpu::tune::native_pass() != 1 { return None; }
+    let settings = ACTIVE.load(Relaxed);
+    if settings & K2_PRESET != 0 {
+        LOWER.with(|lower| {
+            if let Some(mut current) = lower.get().filter(|current| preset_witness_active(current.preset_epoch, settings)) {
+                let _cost = PacketTimer::start(Phase::PacketCompare, settings & WINDOW_BITS);
+                current.preset_draw = read();
+                lower.set(Some(current));
+            }
+        });
+    }
+    (settings & WINDOW_BITS != 0 && settings & WITNESS_B != 0 && LOWER.with(|lower| lower.get().is_some()))
+        .then(|| WitnessCost(PacketTimer::start(Phase::PacketCompare, epoch())))
 }
 
 pub(in crate::gpu) fn consume_bindings(
@@ -6599,20 +6723,21 @@ mod tests {
     }
 
     #[test]
-    fn round_11_review_raster_witness_labels_survive_preset_hook() {
+    fn raster_and_preset_labels_follow_the_preset_hook() {
         let memory = Memory::fixture(&|_, _| None);
         for preset_hook in [false, true] {
             let pool = Pool::new();
-            let open = read_open(&pool, &memory, 0, 0, 0, Err(Gap::PassSetup), preset_hook);
+            let open = read_open(&pool, &memory, 0, 0, 0, Err(Gap::PassSetup),
+                if preset_hook { PRESET_SWITCH | K2_PRESET } else { 0 });
             let fields = [const { FieldCounts::new() }; FIELD_NAMES.len()];
             let value = Ok(Value::u32(0));
             assert_eq!(fields[27].compare(value, value, open.witness_label, false).readable, Ok(()));
             let mut text = String::new();
-            render_fields(&mut text, "K", &fields, "", false, false);
+            render_fields(&mut text, "K2", &fields, "", false, false, preset_hook);
             for i in [23, 24, 25, 26, 29] {
                 let field = FIELD_NAMES[i].0;
                 let row = text.lines().find(|line| line.contains(&format!("field={field} "))).unwrap();
-                assert!(row.ends_with(PRESET_NOTE), "{row}");
+                assert!(row.ends_with(if preset_hook { "none" } else { PRESET_NOTE }), "{row}");
             }
             let ds = text.lines().find(|line| line.contains("field=dynamic.state.depth_stencil ")).unwrap();
             assert!(ds.ends_with(if preset_hook { "none" } else { PRESET_NOTE }), "{ds}");
@@ -6984,7 +7109,7 @@ mod tests {
             stop();
             crate::gpu::tune::store_native_pass(1);
             let score = c2.then(|| Arc::new(c3::Score::new(FIXTURE_EPOCH, c3::Mode::Native)));
-            arm(FIXTURE_EPOCH, only, false, true, false, legacy, false, false, false, false, score);
+            arm(FIXTURE_EPOCH, only, false, true, false, legacy, "K2", false, false, false, score);
             self.reads.set(0);
             self.put(self.cb + 16, &self.draw.to_le_bytes());
         }
@@ -7124,6 +7249,58 @@ mod tests {
     }
 
     #[test]
+    fn raster_bytes_checks_m1_walk_and_rejects_swapped_constructor_records() {
+        e1_test("raster_bytes_checks_m1_walk_and_rejects_swapped_constructor_records", |f| {
+            crate::gpu::tune::store_native_pass(1);
+            arm(FIXTURE_EPOCH, true, true, true, false, false, "K2", false, false, false, None);
+            let memory = |at, bytes: &mut [u8]| f.copy(at, bytes);
+            let preset = f.renderer.get() + 0x218;
+            f.put(preset + 4, &0xa070_0783u32.to_le_bytes());
+            f.put(preset + 12, &0x0f00_0000u32.to_le_bytes());
+            // The cache deliberately differs. K2P takes the argument that reached the setter.
+            f.put(f.renderer.get() + 0x586, &[0]);
+            f.visibility(1, 1);
+            let mut pass = PassSlot { valid: 17, serial: 1, encoder: f.encoder, bind_rva: SPOT,
+                ds_preset: preset, ds_serial_lo: 1, ..Default::default() };
+            for (i, ret_rva) in super::super::direct::preset::SPOT_RETURNS.into_iter().enumerate() {
+                let record = Raster { mode: 0x40, cull: i as u32, ret_rva, serial_lo: 1, ..Default::default() };
+                pass.capture_raster(i, record, true);
+                f.put(f.encoder + 0x1d8 + i as u64 * 16, &raster_output(record, 0));
+            }
+            let row = "NPASS PACKET_CHECK label=K2 check=raster_bytes ";
+            for case in 0..3 {
+                let mut observed = pass;
+                if case == 1 { observed.raster.swap(0, 1); }
+                if case == 2 { observed.capture_raster(0, observed.raster[0], true); }
+                f.pool().producer(f.producer, true, |_, state| {
+                    state.pass_epoch = FIXTURE_EPOCH;
+                    state.pass = observed;
+                }).unwrap();
+                f.open(Memory::fixture(&memory));
+                let values = f.open_walk().values;
+                assert_eq!(values.raster_check, Some(case == 0));
+                let bytes = values.preset.unwrap();
+                assert_eq!([dword(&bytes, 4), dword(&bytes, 12)], [0xa070_0783, 0x0f00_0000]);
+                assert_eq!(values.raster[0], if case == 0 { Ok(raster_value(pass.raster[0])) } else { Err(Gap::RasterOrder) });
+                assert_eq!(e1_counts(&f.report("K2"), row, &["pass", "fail"]), [1, case]);
+                f.exit();
+            }
+            let settings = ACTIVE.load(Relaxed);
+            assert!(preset_witness_active(FIXTURE_EPOCH, settings));
+            assert!(!preset_witness_active(FIXTURE_EPOCH + 1, settings));
+            stop();
+            arm(FIXTURE_EPOCH, true, true, true, false, false, "K", false, false, false, None);
+            assert!(setup_wanted(PRESET, FIXTURE_EPOCH));
+            assert!(!preset_witness_active(FIXTURE_EPOCH, ACTIVE.load(Relaxed)));
+            assert!(!f.report("K").contains("check=raster_bytes"));
+            f.arm(true, false);
+            assert!(inherited_witness_cost(|| panic!("preset capture ran with the switch off")).is_none());
+            assert!(!f.report("K2").contains(row));
+            stop();
+        });
+    }
+
+    #[test]
     fn e1_probe_uses_checked_draw_kind() {
         e1_test("e1_probe_uses_checked_draw_kind", |f| {
             f.arm(true, false);
@@ -7232,7 +7409,7 @@ mod tests {
                 f.put(f.encoder + 0xf4, &[5]);
                 let pass = f.bind(caller);
                 let memory = Memory::fixture(&copy).with_legacy(legacy);
-                let expected = read_open(f.pool(), &memory, f.base, f.context, f.encoder, Ok(pass), false);
+                let expected = read_open(f.pool(), &memory, f.base, f.context, f.encoder, Ok(pass), 0);
                 assert!(expected.preset.is_err());
                 assert_eq!(expected.stencil, Ok(Some([3, 5])));
                 f.reads.set(0);
@@ -7373,12 +7550,12 @@ mod tests {
             }
             let id = pool.reserve(producer, state, Walk {
                 caller_rva: 0xa137fb, empty_caller: EmptyCaller::for_rva(0xa137fb),
-                values: OpenValues { preset: Ok(()), ..Default::default() }, ..Default::default()
+                values: OpenValues { preset: Ok([0; 32]), ..Default::default() }, ..Default::default()
             }).unwrap();
             assert_eq!(Some(id), reused);
             let walk = unsafe { (*pool.slots[id].walk.get()).assume_init_mut() };
             assert!(walk.empty_caller.accept_member(&pool.totals));
-            assert_eq!(walk.values.preset, Ok(()));
+            assert_eq!(walk.values.preset, Ok([0; 32]));
             assert!(pool.append(id, fixture_member(0x4020, 0)));
             assert_eq!(unsafe { (&*pool.slots[id].members.get())[0].assume_init_ref() }.draw, 0x4020);
             state.open = None;
@@ -7513,7 +7690,7 @@ mod tests {
             let walk = Walk { encoder: 0x1000, cb: 0x2000, section: 0x4000, legacy_reads: legacy, values: OpenValues {
                 pass: Ok(PassSlot { depth: 1, bind_rva: SPOT, ..Default::default() }),
                 raster: [Ok(raster_value(Raster::default())); 3],
-                preset: Ok(()), stencil: Ok(None), polygon: Ok(0), ..Default::default()
+                preset: Ok([0; 32]), stencil: Ok(None), polygon: Ok(0), ..Default::default()
             }, ..Default::default() };
             let copy = |at, out: &mut [u8]| {
                 reader::np12_fixture_copy(out.len());
@@ -7604,7 +7781,7 @@ mod tests {
         let rva = SPOT;
         let pass = PassSlot { bind_rva: rva, depth: 1, ..Default::default() };
         let walk = Walk { caller_rva: rva, values: OpenValues {
-            pass: Ok(pass), preset: Ok(()), stencil: Ok(None), polygon: Ok(0), ..Default::default()
+            pass: Ok(pass), preset: Ok([0; 32]), stencil: Ok(None), polygon: Ok(0), ..Default::default()
         }, ..Default::default() };
         let member = Member { draw: 1, offset: 0, modifier: 0, base: Ok(1), record: Ok([0; 5]),
             run: 0, settled: Ok(()), consumed: AtomicU8::new(0), c3_outcome: AtomicU8::new(0), handover: UnsafeCell::new(None) };
@@ -7647,7 +7824,7 @@ mod tests {
         note_member_readability(&pool, rva, verdict.readable);
         assert_eq!(pool.totals.readable.load(Relaxed), 1);
         let mut text = String::new();
-        render_fields(&mut text, "K", &pool.fields, "", false, false);
+        render_fields(&mut text, "K", &pool.fields, "", false, false, false);
         for field in ["depth.format", "pass.clear.depth"] {
             let row = text.lines().find(|line| line.contains(&format!("field={field} "))).unwrap();
             assert!(row.contains("equal=0 different=0 not_readable=0 reason=none"), "{row}");
@@ -7668,7 +7845,7 @@ mod tests {
         let mut pass = PassSlot { bind_rva: SPOT, depth: 1, extent: [256, 128], ..Default::default() };
         pass.owners[8].stencil_present = 1;
         let walk = Walk { caller_rva: SPOT, values: OpenValues {
-            pass: Ok(pass), preset: Ok(()), stencil: Ok(None), polygon: Ok(0), ..Default::default()
+            pass: Ok(pass), preset: Ok([0; 32]), stencil: Ok(None), polygon: Ok(0), ..Default::default()
         }, ..Default::default() };
         let member = Member { base: Ok(1), ..fixture_member(1, 0) };
         let vertex = PacketHeader {
@@ -7688,7 +7865,7 @@ mod tests {
     }
 
     fn l2w_lower() -> Lower {
-        Lower { at: 1, draw_hint: None, compared: false, operands: None, initiator: None, decoded: None,
+        Lower { at: 1, draw_hint: None, compared: false, operands: None, initiator: None, decoded: None, preset_epoch: 0, preset_draw: None,
             bind: [Bind::Absent; 2], configured_depth: None, viewport: None, scissor: None, clip: None, first: false, c3: false, c3_recorded: false }
     }
 
@@ -7702,6 +7879,49 @@ mod tests {
     fn count(pool: &Pool, field: usize) -> [u64; 3] {
         let counts = &pool.fields[field];
         [counts.equal.load(Relaxed), counts.different.load(Relaxed), counts.old_missing.load(Relaxed)]
+    }
+
+    #[test]
+    fn preset_rows_use_full_words_and_cover_fill_and_line() {
+        let (mut walk, member, mut run) = l2w_fixture();
+        let pool = Pool::new();
+        walk.values.witness_label = false;
+        walk.values.raster_check = Some(true);
+        let depth = 0xa070_0783u32;
+        let stencil = 0x0f00_0000u32;
+        let mut bytes = [0; 32];
+        bytes[4..8].copy_from_slice(&depth.to_le_bytes());
+        bytes[12..16].copy_from_slice(&stencil.to_le_bytes());
+        bytes[0x12] = 0xff; // Nonzero write mask is unused under KEEP.
+        walk.values.preset = Ok(bytes);
+        for (is_line, record, raster, bias_enabled) in [
+            (false, Raster { mode: 0x44, bias0: 1f32.to_bits(), bias1: 2f32.to_bits(), ..Raster::default() },
+                0x1a6c, true),
+            (true, Raster { mode: 0x20, ..Raster::default() }, 0x128, false),
+        ] {
+            walk.values.polygon = Ok(u8::from(is_line));
+            let value = raster_value(record);
+            let [front, back] = value.scales();
+            run.raster = Ok(value);
+            // Inherited members do not have a DecodedDraw.
+            let mut lower = l2w_lower();
+            lower.preset_draw = Some(PresetDraw { raster, biases: [front, value.bias[0], back, value.bias[0]],
+                depth, stencil, bias_enabled: Some(bias_enabled) });
+            fields_with(&pool, &walk, &member, &run, lower, l2w_rendering(None), None, false);
+            let witness = lower.preset_draw.as_mut().unwrap();
+            witness.depth ^= 4;
+            witness.stencil ^= 0x1000_0000;
+            witness.raster ^= 4;
+            witness.bias_enabled = Some(!bias_enabled);
+            fields_with(&pool, &walk, &member, &run, lower, l2w_rendering(None), None, false);
+        }
+        for field in [27, RASTER_WINDING, RASTER_BIAS_ENABLE] {
+            assert_eq!(count(&pool, field), [2, 2, 0], "{field}");
+        }
+        assert_eq!(count(&pool, 28), [4, 0, 0]);
+        for field in [23, 24, 25, 26, 29] {
+            assert_eq!(count(&pool, field), [4, 0, 0], "{field}");
+        }
     }
 
     #[test]
@@ -7762,13 +7982,13 @@ mod tests {
         for field in [33, 34, 37, 38] { assert_eq!(count(&pool, field), [1, 0, 0], "{field}"); }
         // The coverage line says the viewport rows are a witness expectation only.
         let mut text = String::new();
-        render_coverage(&mut text, "B", &pool.fields);
+        render_coverage(&mut text, "B", &pool.fields, false);
         for field in ["viewport.extent", "viewport.y_sign", "viewport.depth_range"] {
             let row = text.lines().find(|line| line.contains(&format!("field={field} "))).unwrap();
             assert!(row.ends_with("compared=1 not_compared=0 reason_top=none reason_top_n=0 label_note=viewport_from_pass_witness_expectation_only"), "{row}");
         }
         text.clear();
-        render_fields(&mut text, "B", &pool.fields, "", false, true);
+        render_fields(&mut text, "B", &pool.fields, "", false, true, false);
         for (field, first) in [("viewport.y_sign", "first_observed=[0xc3000000,0x43000000]"),
                                ("viewport.depth_range", "first_observed=[0x0,0x3f800000]")] {
             let row = text.lines().find(|line| line.contains(&format!("field={field} "))).unwrap();
@@ -7824,12 +8044,12 @@ mod tests {
         assert_eq!(verdict.all_equal_flag(), 0);
         pool.fields[18].note_not_compared(NotCompared::InheritedPath);
         let mut text = String::new();
-        render_coverage(&mut text, "B", &pool.fields);
+        render_coverage(&mut text, "B", &pool.fields, false);
         let row = text.lines().find(|line| line.contains("field=stage.vertex.wave ")).unwrap();
         assert_eq!(row, "NPASS PACKET_COVERAGE label=B field=stage.vertex.wave compared=0 not_compared=2 reason_top=inherited_path reason_top_n=2");
         let row = text.lines().find(|line| line.contains("field=pass.clear.depth ")).unwrap();
         assert!(row.contains("compared=0 not_compared=1 reason_top=untraced reason_top_n=1"), "{row}");
-        assert_eq!(text.lines().count(), FIELD_NAMES.len());
+        assert_eq!(text.lines().count(), RASTER_WINDING);
         // A bias clamp the decoded draw carries is compared with the reset value of the AGC defaults table.
         let pool = Pool::new();
         let decoded = DecodedDraw {
@@ -7844,7 +8064,7 @@ mod tests {
         fields_with(&pool, &walk, &member, &run, lower, l2w_rendering(None), None, true);
         fields_with(&pool, &walk, &member, &run, lower, l2w_rendering(None), None, true);
         text.clear();
-        render_fields(&mut text, "B", &pool.fields, "", false, true);
+        render_fields(&mut text, "B", &pool.fields, "", false, true, false);
         let row = text.lines().find(|line| line.contains("field=dynamic.state.raster.bias_clamp ")).unwrap();
         assert!(row.contains("equal=0 different=2 not_readable=0"), "{row}");
         assert!(row.ends_with("label_note=public_table_not_a_console_capture"), "{row}");
@@ -7866,7 +8086,7 @@ mod tests {
         assert!(view.contains("members=0 clamp_on_clip_off=0"), "{view}");
         // Field 1 is the owner byte with no witness, as in build 2: no compare, one old gap.
         assert_eq!(count(&pool, 1), [0, 0, 1]);
-        for field in BUILD2_FIELDS..FIELD_NAMES.len() {
+        for field in BUILD2_FIELDS..RASTER_WINDING {
             let counts = &pool.fields[field];
             assert_eq!(counts.equal.load(Relaxed) + counts.different.load(Relaxed), 0, "{field}");
             assert_eq!(counts.missing.iter().map(|count| count.load(Relaxed)).sum::<u64>(), 0, "{field}");
@@ -7876,7 +8096,7 @@ mod tests {
             assert_eq!(counts.not_compared.iter().map(|count| count.load(Relaxed)).sum::<u64>(), 0);
         }
         let mut text = String::new();
-        render_fields(&mut text, "K", &pool.fields, "", false, false);
+        render_fields(&mut text, "K", &pool.fields, "", false, false, false);
         assert_eq!(text.lines().count(), BUILD2_FIELDS);
         assert!(!text.contains("first_observed"));
         // The absent row exists only in a witness_b window; off, Absent stays in needs_wait.
@@ -7946,7 +8166,7 @@ mod tests {
         pool.view.render(&mut text, "B");
         assert!(text.contains("NPASS PACKET_HOST_MAPPING label=B field=raster.depth_clip label_note=host_mapping members=4 clamp_on_clip_off=3"), "{text}");
         text.clear();
-        render_fields(&mut text, "B", &pool.fields, "", false, true);
+        render_fields(&mut text, "B", &pool.fields, "", false, true, false);
         let row = text.lines().find(|line| line.contains("field=raster.depth_clip ")).unwrap();
         assert!(row.contains("equal=1 different=3") && row.ends_with("label_note=game_immediate_closed_window"), "{row}");
     }
@@ -7965,7 +8185,7 @@ mod tests {
         let different = compare(Some(0x3f80_0000));
         assert_eq!(count(&different, 39), [0, 1, 0]);
         let mut text = String::new();
-        render_fields(&mut text, "B", &different.fields, "", false, true);
+        render_fields(&mut text, "B", &different.fields, "", false, true, false);
         let row = text.lines().find(|line| line.contains("field=dynamic.state.raster.bias_clamp ")).unwrap();
         assert!(row.ends_with("label_note=public_table_not_a_console_capture"), "{row}");
         // A decoded draw read without witness_b has no clamp word: not compared, never equal.

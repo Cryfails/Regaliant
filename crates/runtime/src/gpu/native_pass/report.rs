@@ -534,7 +534,7 @@ fn arm_window<'a>(
             crate::info!("NPASS RRES_HEADER label={label} fe2={fe2} r2_check={r2_check} late_place={late_place} img_once={img_once}");
         }
         super::packet::arm(epoch, packet_only, options.preset_hook, options.armed_ro_reads,
-            options.site_timers, options.legacy_reads, label == "K2T", options.witness_b, rres_w, label == "W2", c3);
+            options.site_timers, options.legacy_reads, label, options.witness_b, rres_w, label == "W2", c3);
     }
     readers::arm(epoch, reader_capture && level == 1, level == 1 && !packet_only && !oldcore_only, reader_disables);
     if draw_sites {

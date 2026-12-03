@@ -131,11 +131,14 @@ pub(super) fn check_walk(walk: &Walk, members: &[Member], runs: &[MaybeUninit<Ru
     if !no_colour(pass) { return Err(Reason::Colour); }
     if pass.depth == 0 { return Err(Reason::DepthAbsent); }
     if pass.owners[8].format != 3 { return Err(Reason::DepthEnum); }
-    walk.values.preset.map_err(Reason::Pass)?;
+    let preset = walk.values.preset.map_err(Reason::Pass)?;
+    if walk.values.witness_label || walk.values.raster_check.is_none() { return Err(Reason::Preset); }
+    if walk.values.raster_check == Some(false) { return Err(Reason::Pass(Gap::RasterOrder)); }
+    super::super::direct::preset::decode_depth_stencil(&preset).map_err(|_| Reason::Preset)?;
     if walk.values.stencil.map_err(Reason::Unreadable)?.is_some() { return Err(Reason::Stencil); }
-    // L7A has not published a checked draw source for the depth write state
-    // in this tree. The class-3 S218 witness cannot form the shader pair.
-    Err(Reason::Preset)
+    // The approved writer interval is still required for clip. A captured
+    // constructor preset does not supply that interval or a shader plan.
+    Err(Reason::DepthClip)
 }
 
 #[derive(Default)]
@@ -394,8 +397,8 @@ pub(in crate::gpu::native_pass) fn render(out: &mut String, label: &str, view: O
         let net = (ticks as f64 - pair * hits as f64).max(0.0);
         let per_unit = scaled(net, 1e9, hits);
         let per_flip = scaled(net, 1e6, flips as u64);
-        let largest = scaled(largest as f64, 1e6, 1);
-        let _ = writeln!(out, "NPASS C3_COST label={label} group={group} hits={hits} ticks={ticks} timer_pair_ticks={pair:.3} per_unit_ns={per_unit} us_per_flip={per_flip} largest_thread_us={largest}");
+        let largest = scaled(largest as f64, 1e6, u64::from(hits != 0));
+        let _ = writeln!(out, "NPASS C3_COST label={label} group={group} hits={hits} ticks={ticks} timer_pair_ticks={pair:.3} per_unit_ns={per_unit} us_per_flip={per_flip} largest_thread_us=unavailable largest_recorder_us={largest}");
     }
     let verdict = if replay + both + dup_old + discarded_old + missed + pending + lost > 0 { "fail" } else { "unproved" };
     let _ = writeln!(out, "NPASS C3_SMOKE label={label} flips={flips} native_parts=0 members_native={native} replay_after_emit={replay} double_claims={both} old_draw_in_owned={dup_old} old_draw_after_discard={discarded_old} owned_unexecuted={missed} receipts_pending={pending} receipts_lost={lost} verdict={verdict}");

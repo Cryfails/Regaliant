@@ -388,6 +388,10 @@ pub(in crate::gpu) fn capture_cut(sequence: u64) {
         return;
     }
     let _cost = TickPair::start(Group::FlipCut);
+    let first = FIRST.load(Ordering::Relaxed);
+    if last != 0 && (sequence == first || sequence == last) {
+        readers::capture_registration(epoch & EPOCH_NUMBER, sequence == last);
+    }
     if sequence == last {
         super::statefn::end(epoch & EPOCH_NUMBER);
         readers::end(epoch & EPOCH_NUMBER);
@@ -418,7 +422,7 @@ pub(in crate::gpu) fn capture_cut(sequence: u64) {
     if fam2_enabled {
         reader_cost::capture_cut(epoch & EPOCH_NUMBER, sequence);
     }
-    if last != 0 && sequence == FIRST.load(Ordering::Relaxed) && legacy[4] == 1 && epoch & NO_LEGACY_TIMING == 0 {
+    if last != 0 && sequence == first && legacy[4] == 1 && epoch & NO_LEGACY_TIMING == 0 {
         cost::start_diversions(epoch & EPOCH_NUMBER);
     }
 }
@@ -447,7 +451,10 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
         if window.level != 0 {
             hook_stack::render(&mut hook_rows, window.label, window.epoch as u32);
         }
-        crate::info!("{result}{hook_rows}");
+        let mut registration = String::new();
+        readers::render_registration_load(&mut registration);
+        readers::render_registration(&mut registration, window.label, window.epoch, window.intervals);
+        crate::info!("{result}{hook_rows}{registration}");
         control.result = Some(if window.level == 3 { String::new() } else { result });
     } else if explicit {
         if let Some(result) = &control.result {

@@ -2,6 +2,7 @@ use std::fmt::Write as _;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
+use crate::gpu::flightrec::MeasurementSlot;
 use crate::patch::{GatedHandler, GatedHook, Patcher};
 use crate::titlefix::fnv1a;
 
@@ -29,7 +30,7 @@ const REGISTER_SITES: [u64; 18] = [
     0xa83953, 0xa83971, 0xa86023, 0xa86044,         // material load and queued republication
 ];
 
-pub(in crate::gpu::native_pass) const REGISTER_CUT_FIELDS: usize = REGISTER_SITES.len() + 4;
+const REGISTER_CUT_FIELDS: usize = REGISTER_SITES.len() + 4;
 type RegisterCut = [u64; REGISTER_CUT_FIELDS];
 type LoadCensus = [(u64, u64); REGISTER_SITES.len()];
 
@@ -43,6 +44,7 @@ static REGISTER_COUNTS: [RegisterSite; REGISTER_SITES.len()] = [const {
     RegisterSite { hits: AtomicU64::new(0), entries: AtomicU64::new(0) }
 }; REGISTER_SITES.len()];
 static REGISTER_LOAD: OnceLock<LoadCensus> = OnceLock::new();
+static REGISTER_CUTS: OnceLock<[MeasurementSlot<REGISTER_CUT_FIELDS>; 2]> = OnceLock::new();
 static REGISTER_ENTRIES: AtomicU64 = AtomicU64::new(0);
 static REGISTER_FULL: AtomicU64 = AtomicU64::new(0);
 static REGISTER_STALE: AtomicU64 = AtomicU64::new(0);
@@ -75,7 +77,13 @@ fn load_census() -> LoadCensus {
     ))
 }
 
-pub(in crate::gpu::native_pass) fn capture_registration() -> RegisterCut {
+pub(in crate::gpu::native_pass) fn capture_registration(epoch: u64, last: bool) {
+    if let Some(cuts) = REGISTER_CUTS.get() {
+        cuts[usize::from(last)].write(epoch, registration_counts());
+    }
+}
+
+fn registration_counts() -> RegisterCut {
     let mut cut = [0; REGISTER_CUT_FIELDS];
     for (field, site) in cut.iter_mut().zip(&REGISTER_COUNTS) {
         *field = site.hits.load(Ordering::Relaxed);
@@ -100,12 +108,11 @@ pub(in crate::gpu::native_pass) fn render_registration_load(out: &mut String) {
 }
 
 pub(in crate::gpu::native_pass) fn render_registration(
-    out: &mut String, label: &str, flips: usize, cuts: Option<(&[u64], &[u64])>,
+    out: &mut String, label: &str, epoch: u64, flips: usize,
 ) {
-    if registry().is_none() {
-        return;
-    }
-    let delta = |i: usize| cuts.and_then(|(first, last)| last[i].checked_sub(first[i]));
+    let Some(slots) = REGISTER_CUTS.get() else { return };
+    let cuts = slots[0].read(epoch).zip(slots[1].read(epoch));
+    let delta = |i: usize| cuts.as_ref().and_then(|(first, last)| last[i].checked_sub(first[i]));
     let count = |n: Option<u64>| n.map_or_else(|| "unavailable".into(), |n| n.to_string());
     for (i, site) in REGISTER_SITES.into_iter().enumerate() {
         let hits = delta(i);
@@ -437,6 +444,7 @@ pub(crate) fn install_sites(
     super::state::install();
     super::install_groups();
     super::super::witness::install_shader_origins();
+    REGISTER_CUTS.get_or_init(|| std::array::from_fn(|_| MeasurementSlot::new()));
     if REGISTRY.set(registry).is_ok() {
         for site in &REGISTRY.get().unwrap().physical {
             if site.registration.is_some() {

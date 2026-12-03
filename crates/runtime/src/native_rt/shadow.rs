@@ -499,6 +499,9 @@ enum PreStage {
     Raw { kind: u8, addr: u64, nuser: u16, user: Vec<u32> },
     /// A program made before that failed.
     Missing { kind: u8, addr: u64 },
+    /// Its record to write on the records' thread (`rec_thread_on`), which makes it `Done` (or
+    /// `Raw` where the writer fails) before the walk gets it.
+    Todo { kind: u8, prog: &'static Prog, w: &'static Writer<'static>, addr: u64, nuser: u16, user: Vec<u32> },
 }
 
 /// A command the records' pre-walk decoded, in its submission's order (`walk_list`).
@@ -530,11 +533,95 @@ fn pre_chunks() -> &'static (parking_lot::Mutex<std::sync::mpsc::Sender<(u64, Ve
     })
 }
 
-/// The pre-walk's commands so far handed to the walk (`last`: the submission's end).
+/// The pre-walk's commands so far handed to the walk (`last`: the submission's end), through the
+/// records' thread with `rec_thread_on`.
 fn pre_send(ps: &mut PreState, last: bool) {
     // (The next chunk's list sized ahead: taken empty, it grew five times a chunk.)
     let chunk = std::mem::replace(&mut ps.list, Vec::with_capacity(PRE_CHUNK + 8));
-    let _ = pre_chunks().0.lock().send((ps.seq, chunk, last));
+    if ps.rec_thread {
+        let _ = rec_chunks().0.lock().send((ps.seq, chunk, last));
+    } else {
+        let _ = pre_chunks().0.lock().send((ps.seq, chunk, last));
+    }
+}
+
+/// The records' pre-walk in two threads (on, `DS_NATIVE_REC_THREAD=0` off). The pre-walk decodes,
+/// plans and lists each submission's commands, their stages' records left to write
+/// (`PreStage::Todo`); the records' thread (`native-records`) writes them in the same order, as
+/// the pre-walk did, and hands each chunk on to the walk. At the level load the pre-walk 27-28 ->
+/// 13-14 ms a flip, the records' thread 16-17, the walk's waits for its lists 4.2 -> ~1, the turn
+/// +3.2% (NATIVE-FINDINGS.md 2026-12-03: it lost while the executor set the pace).
+fn rec_thread_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| walk_list_on() && std::env::var("DS_NATIVE_REC_THREAD").ok().as_deref() != Some("0"))
+}
+
+/// The pre-walk's chunks for the records' thread (`rec_thread_on`), as `PRE_CHUNKS` carries them.
+static REC_CHUNKS: OnceLock<(parking_lot::Mutex<std::sync::mpsc::Sender<(u64, Vec<PreCmd>, bool)>>, parking_lot::Mutex<std::sync::mpsc::Receiver<(u64, Vec<PreCmd>, bool)>>)> = OnceLock::new();
+
+fn rec_chunks() -> &'static (parking_lot::Mutex<std::sync::mpsc::Sender<(u64, Vec<PreCmd>, bool)>>, parking_lot::Mutex<std::sync::mpsc::Receiver<(u64, Vec<PreCmd>, bool)>>) {
+    REC_CHUNKS.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        (parking_lot::Mutex::new(tx), parking_lot::Mutex::new(rx))
+    })
+}
+
+/// The records' thread's busy time (ns) and its id (the guest profiler's `DS_PROFILE_EXEC=1`).
+static REC_THREAD_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static REC_TID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The records' thread (`rec_thread_on`): each chunk's records written in order, each submission's
+/// last record of each kind given out again as the pre-walk gives it (`pre_record_rec`).
+fn rec_thread() {
+    use std::sync::atomic::Ordering;
+    crate::thread::pin_native();
+    REC_TID.store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }, Ordering::Relaxed);
+    let mut ps = PreState { records: true, list_on: true, ..Default::default() };
+    if rec_census_on() {
+        ps.census = Some(Box::default());
+    }
+    let rx = rec_chunks().1.lock();
+    let mut seq = u64::MAX;
+    while let Ok((s, mut chunk, last)) = rx.recv() {
+        let t = super::exec::Tick::now();
+        if s != seq {
+            seq = s;
+            ps.last = Default::default();
+        }
+        for c in chunk.iter_mut() {
+            match c {
+                PreCmd::Dispatch { stage, .. } => rec_fill(&mut ps, stage),
+                PreCmd::Draw { stages, .. } | PreCmd::DrawRaw { stages, .. } => {
+                    for st in stages.iter_mut() {
+                        rec_fill(&mut ps, st);
+                    }
+                }
+                PreCmd::Flip { .. } => {
+                    ps.flips += 1;
+                    if ps.flips % 100 == 0 {
+                        if let Some(c) = ps.census.as_mut() {
+                            c.report(ps.flips);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        REC_THREAD_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        let _ = pre_chunks().0.lock().send((s, chunk, last));
+    }
+}
+
+/// A listed stage's record written (`PreStage::Todo` made `Done`, or `Raw` where the writer fails).
+fn rec_fill(ps: &mut PreState, s: &mut PreStage) {
+    if !matches!(s, PreStage::Todo { .. }) {
+        return;
+    }
+    let PreStage::Todo { kind, prog, w, addr, nuser, user } = std::mem::replace(s, PreStage::Missing { kind: 0, addr: 0 }) else { unreachable!() };
+    *s = match pre_record_rec(ps, prog, w, kind, addr, user) {
+        Ok(rec) => PreStage::Done { kind, prog, w, addr, rec },
+        Err(user) => PreStage::Raw { kind, addr, nuser, user },
+    };
 }
 
 /// A record: its program's address, user words, words, sources, outcome and image owners. The
@@ -1414,6 +1501,8 @@ fn list_stage(st: &mut State, stage: PreStage, disp: Option<(::native::exec::Gro
                 }
             }
         }
+        // (The records' thread writes every listed one before the walk gets it.)
+        PreStage::Todo { kind, addr, nuser, user, .. } => list_stage(st, PreStage::Raw { kind, addr, nuser, user }, disp),
     }
 }
 
@@ -1437,7 +1526,7 @@ fn flip(st: &mut State) {
     }
     if prewalk_mode() != 0 && st.flips % 100 == 0 {
         let p = |i: usize| PRE_STATS[i].load(std::sync::atomic::Ordering::Relaxed);
-        crate::info!("native shadow: pre-walk at walk flip {}: the title's reads of GPU results went on without the walk {} times and waited for it {} times; {} written ranges of the walk not found by the pre-walk ({} not pre-walked yet when walked); the pre-walk {:.0} ms so far; the walk waited for its lists {} times, {:.0} ms so far", st.flips, p(0), p(1), p(2), p(3), p(4) as f64 / 1e6, LIST_WAITS[0].load(std::sync::atomic::Ordering::Relaxed), LIST_WAITS[1].load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6);
+        crate::info!("native shadow: pre-walk at walk flip {}: the title's reads of GPU results went on without the walk {} times and waited for it {} times; {} written ranges of the walk not found by the pre-walk ({} not pre-walked yet when walked); the pre-walk {:.0} ms so far; the walk waited for its lists {} times, {:.0} ms so far; the records' thread {:.0} ms so far", st.flips, p(0), p(1), p(2), p(3), p(4) as f64 / 1e6, LIST_WAITS[0].load(std::sync::atomic::Ordering::Relaxed), LIST_WAITS[1].load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6, REC_THREAD_NS.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6);
     }
     if reuse_mode() == 2 && st.flips % 100 == 0 {
         let r = |i: usize| REUSED[i].load(std::sync::atomic::Ordering::Relaxed);
@@ -1612,9 +1701,11 @@ struct PreState {
     /// of GPU results wait for those, `prewalk_clear`), the records written ahead, or both.
     ranges: bool,
     records: bool,
-    /// The records' thread with `walk_list_on`: this submission's decoded commands for the walk.
+    /// The records' thread with `walk_list_on`: this submission's decoded commands for the walk,
+    /// their records written on the records' thread of their own (`rec_thread_on`).
     list_on: bool,
     list: Vec<PreCmd>,
+    rec_thread: bool,
     /// The flips this thread met, and the records' census (`rec_census_on`).
     flips: u64,
     census: Option<Box<RecCensus>>,
@@ -1789,6 +1880,12 @@ fn prewalk_thread(rx: std::sync::mpsc::Receiver<(u32, Vec<(u64, u32)>)>, ranges:
     }
     if ps.list_on {
         crate::info!("native shadow: alone mode: the records' pre-walk hands the walk each submission's decoded commands (DS_NATIVE_WALK_LIST)");
+        if rec_thread_on() {
+            ps.rec_thread = true;
+            ps.census = None;
+            std::thread::Builder::new().name("native-records".into()).spawn(rec_thread).expect("the native records' thread");
+            crate::info!("native shadow: the records' pre-walk decodes and lists, its records written in order on a thread of their own (DS_NATIVE_REC_THREAD)");
+        }
     }
     while let Ok((q, b)) = rx.recv() {
         let t = super::exec::Tick::now();
@@ -1903,10 +2000,10 @@ fn pre_walk(ps: &mut PreState, queue: u32, addr: u64, dwords: u32, depth: u32, s
                             // (The plan as `exec::Front::draw_end` makes it: the pixel stage's exports and
                             // whether a stage writes memory.)
                             let ps_mrt = stages.iter().find_map(|s| match s {
-                                PreStage::Done { kind: 1, prog, .. } => Some(prog.mrt),
+                                PreStage::Done { kind: 1, prog, .. } | PreStage::Todo { kind: 1, prog, .. } => Some(prog.mrt),
                                 _ => None,
                             });
-                            let writes = stages.iter().any(|s| matches!(s, PreStage::Done { prog, .. } if prog.writes));
+                            let writes = stages.iter().any(|s| matches!(s, PreStage::Done { prog, .. } | PreStage::Todo { prog, .. } if prog.writes));
                             let planned = if super::draws::on() { super::draws::plan(&regs, &ds, &c, ps_mrt, writes) } else { Err("draws off") };
                             ps.list.push(PreCmd::Draw { stages, planned });
                         if ps.list.len() >= PRE_CHUNK {
@@ -2051,6 +2148,7 @@ fn pre_stage_list(ps: &mut PreState, regs: &Regs, kind: u8) -> PreStage {
     match found {
         None => PreStage::Raw { kind, addr, nuser, user },
         Some(None) => PreStage::Missing { kind, addr },
+        Some(Some((prog, w))) if ps.rec_thread => PreStage::Todo { kind, prog, w, addr, nuser, user },
         Some(Some((prog, w))) => match pre_record_rec(ps, prog, w, kind, addr, user) {
             Ok(rec) => PreStage::Done { kind, prog, w, addr, rec },
             Err(user) => PreStage::Raw { kind, addr, nuser, user },

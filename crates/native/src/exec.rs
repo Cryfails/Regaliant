@@ -811,14 +811,15 @@ fn rec_worker_on() -> bool {
 
 enum RecMsg {
     Job(u64, gfx::Batch, Option<(vk::Pipeline, vk::PipelineLayout)>),
-    /// Deferred mode (`Exec::defer`): the executor's commands so far, recorded into the open
-    /// command buffer (one begun if none).
-    List(defer::DList),
+    /// Deferred mode (`Exec::defer`): the executor's commands so far on lane `l` (its queue
+    /// family's pool), recorded into the open command buffer (one begun if none).
+    List(defer::DList, u8),
     /// Deferred mode: a batch recorded into the open command buffer.
     Batch(gfx::Batch, Option<(vk::Pipeline, vk::PipelineLayout)>),
-    /// Deferred mode: the open command buffer ended as job `id` (an empty one if none was begun),
-    /// after a command buffer of the records' ring's copy when given (`Exec::ring_copy_cb`'s).
-    End(u64, Option<RingCopy>),
+    /// Deferred mode: the open command buffer ended as job `id` of lane `l` (an empty one if none
+    /// was begun), after a command buffer of the records' ring's copy when given
+    /// (`Exec::ring_copy_cb`'s).
+    End(u64, Option<RingCopy>, u8),
     /// Jobs whose command buffers the GPU has passed (by number: the submission thread may have
     /// taken them, `SubCb::Job`).
     Recycle(Vec<u64>),
@@ -843,8 +844,9 @@ struct RecWorker {
 }
 
 impl RecWorker {
-    /// Its thread with a command pool of its own on queue family `family`.
-    fn start(ctx: std::sync::Arc<gfx::RecCtx>, family: u32) -> Result<RecWorker, String> {
+    /// Its thread with a command pool of its own on queue family `family`, and one on `cfam` (the
+    /// lanes' compute family, lane 1's) made at lane 1's first command buffer.
+    fn start(ctx: std::sync::Arc<gfx::RecCtx>, family: u32, cfam: Option<u32>) -> Result<RecWorker, String> {
         let pool = vkr(unsafe { ctx.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }, "the recording worker's command pool")?;
         let (tx, wrx) = std::sync::mpsc::channel::<RecMsg>();
         let (wtx, rx) = std::sync::mpsc::channel::<(u64, Result<Vec<vk::CommandBuffer>, String>)>();
@@ -852,19 +854,27 @@ impl RecWorker {
             .name("native-record".into())
             .spawn(move || {
                 let d = ctx.device.clone();
-                let mut free: Vec<vk::CommandBuffer> = Vec::new();
-                // (Its jobs' command buffers by number, until given back.)
-                let mut held: std::collections::HashMap<u64, Vec<vk::CommandBuffer>> = std::collections::HashMap::new();
+                // (By lane: lane 0's pool, lane 1's once made.)
+                let mut pools = [pool, vk::CommandPool::null()];
+                let mut free: [Vec<vk::CommandBuffer>; 2] = [Vec::new(), Vec::new()];
+                // (Its jobs' command buffers by number, with their lane, until given back.)
+                let mut held: std::collections::HashMap<u64, (usize, Vec<vk::CommandBuffer>)> = std::collections::HashMap::new();
                 let mut serial = 0u64;
                 let mut cache = GfxCache::default();
-                // (Deferred mode: the submission's command buffer being recorded, and the first
-                // error met in it, reported at its end.)
-                let mut open: Option<vk::CommandBuffer> = None;
+                // (Deferred mode: the submission's command buffer being recorded with its lane, and
+                // the first error met in it, reported at its end.)
+                let mut open: Option<(vk::CommandBuffer, usize)> = None;
                 let mut failed: Option<String> = None;
-                let begin = |free: &mut Vec<vk::CommandBuffer>| -> Result<vk::CommandBuffer, String> {
-                    let cb = match free.pop() {
+                let begin = |pools: &mut [vk::CommandPool; 2], free: &mut [Vec<vk::CommandBuffer>; 2], l: usize| -> Result<vk::CommandBuffer, String> {
+                    let cb = match free[l].pop() {
                         Some(c) => c,
-                        None => vkr(unsafe { d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)) }, "command buffer")?[0],
+                        None => {
+                            if pools[l] == vk::CommandPool::null() {
+                                let f = cfam.ok_or("lane 1's commands with no compute family")?;
+                                pools[l] = vkr(unsafe { d.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(f).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }, "the recording worker's lane 1 pool")?;
+                            }
+                            vkr(unsafe { d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pools[l]).command_buffer_count(1)) }, "command buffer")?[0]
+                        }
                     };
                     vkr(unsafe { d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)) }, "begin")?;
                     Ok(cb)
@@ -873,7 +883,7 @@ impl RecWorker {
                     match m {
                         RecMsg::Job(id, b, guard) => {
                             let r = (|| -> Result<Vec<vk::CommandBuffer>, String> {
-                                let cb = begin(&mut free)?;
+                                let cb = begin(&mut pools, &mut free, 0)?;
                                 serial += 1;
                                 cache = GfxCache { serial, ..Default::default() };
                                 gfx::record_batch_with(&ctx, guard, cb, &b, &mut cache, serial, &mut |_, _, _| {});
@@ -881,17 +891,24 @@ impl RecWorker {
                                 Ok(vec![cb])
                             })();
                             if let Ok(v) = &r {
-                                held.insert(id, v.clone());
+                                held.insert(id, (0, v.clone()));
                             }
                             if wtx.send((id, r)).is_err() {
                                 break;
                             }
                         }
-                        RecMsg::List(l) => {
+                        RecMsg::List(l, lane) => {
+                            let lane = lane as usize;
                             if failed.is_none() {
-                                match open.map_or_else(|| begin(&mut free), Ok) {
+                                // (A lane's submission ends before the other lane's commands begin.)
+                                let r = match open {
+                                    Some((cb, ol)) if ol == lane => Ok(cb),
+                                    Some(_) => Err("a list for one lane while the other's command buffer was open".to_string()),
+                                    None => begin(&mut pools, &mut free, lane),
+                                };
+                                match r {
                                     Ok(cb) => {
-                                        open = Some(cb);
+                                        open = Some((cb, lane));
                                         unsafe { l.replay(&d, ctx.cond.as_ref(), ctx.ckpt.as_ref(), cb) };
                                     }
                                     Err(e) => failed = Some(e),
@@ -900,9 +917,15 @@ impl RecWorker {
                         }
                         RecMsg::Batch(b, guard) => {
                             if failed.is_none() {
-                                match open.map_or_else(|| begin(&mut free), Ok) {
+                                // (Draws are the graphics queue's: lane 0.)
+                                let r = match open {
+                                    Some((cb, 0)) => Ok(cb),
+                                    Some(_) => Err("a batch of draws on lane 1".to_string()),
+                                    None => begin(&mut pools, &mut free, 0),
+                                };
+                                match r {
                                     Ok(cb) => {
-                                        open = Some(cb);
+                                        open = Some((cb, 0));
                                         serial += 1;
                                         cache = GfxCache { serial, ..Default::default() };
                                         gfx::record_batch_with(&ctx, guard, cb, &b, &mut cache, serial, &mut |_, _, _| {});
@@ -911,7 +934,8 @@ impl RecWorker {
                                 }
                             }
                         }
-                        RecMsg::End(id, pre) => {
+                        RecMsg::End(id, pre, lane) => {
+                            let lane = lane as usize;
                             let cur = open.take();
                             let r = (|| -> Result<Vec<vk::CommandBuffer>, String> {
                                 if let Some(e) = failed.take() {
@@ -919,7 +943,7 @@ impl RecWorker {
                                 }
                                 let mut out = Vec::with_capacity(2);
                                 if let Some(p) = pre {
-                                    let c = begin(&mut free)?;
+                                    let c = begin(&mut pools, &mut free, lane)?;
                                     let mb = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::UNIFORM_READ | vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE)];
                                     unsafe {
                                         d.cmd_copy_buffer(c, p.src, p.dst, &p.regions);
@@ -929,41 +953,47 @@ impl RecWorker {
                                     out.push(c);
                                 }
                                 let cb = match cur {
-                                    Some(c) => c,
-                                    None => begin(&mut free)?,
+                                    Some((c, l)) if l == lane => c,
+                                    Some(_) => return Err("a submission ended on the other lane than its commands'".to_string()),
+                                    None => begin(&mut pools, &mut free, lane)?,
                                 };
                                 vkr(unsafe { d.end_command_buffer(cb) }, "end")?;
                                 out.push(cb);
                                 Ok(out)
                             })();
                             if let Ok(v) = &r {
-                                held.insert(id, v.clone());
+                                held.insert(id, (lane, v.clone()));
                             }
                             if wtx.send((id, r)).is_err() {
                                 break;
                             }
                         }
                         RecMsg::Recycle(ids) => {
-                            for cb in ids.iter().filter_map(|id| held.remove(id)).flatten() {
-                                if unsafe { d.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty()) }.is_ok() {
-                                    free.push(cb);
+                            for (l, cbs) in ids.iter().filter_map(|id| held.remove(id)) {
+                                for cb in cbs {
+                                    if unsafe { d.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty()) }.is_ok() {
+                                        free[l].push(cb);
+                                    }
                                 }
                             }
                         }
                         RecMsg::Stop => break,
                     }
                 }
-                // (The executor stops it once its GPU is idle: its command buffers go with the pool.)
-                unsafe { d.destroy_command_pool(pool, None) };
+                // (The executor stops it once its GPU is idle: its command buffers go with the pools.)
+                for p in pools.into_iter().filter(|&p| p != vk::CommandPool::null()) {
+                    unsafe { d.destroy_command_pool(p, None) };
+                }
             })
             .map_err(|e| format!("the recording worker's thread: {e}"))?;
         Ok(RecWorker { tx, rx: Some(rx), next: 0, done: std::collections::HashMap::new(), thread: Some(thread) })
     }
 
-    /// Deferred mode: the executor's list so far, then batch `b`, into the open command buffer.
-    fn send_deferred(&mut self, l: defer::DList, b: Option<(gfx::Batch, Option<(vk::Pipeline, vk::PipelineLayout)>)>) -> Result<(), String> {
+    /// Deferred mode: the executor's list so far on lane `lane`, then batch `b`, into the open
+    /// command buffer.
+    fn send_deferred(&mut self, l: defer::DList, b: Option<(gfx::Batch, Option<(vk::Pipeline, vk::PipelineLayout)>)>, lane: usize) -> Result<(), String> {
         if l.len() > 0 {
-            self.tx.send(RecMsg::List(l)).map_err(|_| "the recording worker is gone".to_string())?;
+            self.tx.send(RecMsg::List(l, lane as u8)).map_err(|_| "the recording worker is gone".to_string())?;
         }
         if let Some((b, guard)) = b {
             self.tx.send(RecMsg::Batch(b, guard)).map_err(|_| "the recording worker is gone".to_string())?;
@@ -971,13 +1001,13 @@ impl RecWorker {
         Ok(())
     }
 
-    /// Deferred mode: the list's rest, and the open command buffer ended as a job (after the ring's
-    /// copy `pre`); the job's number.
-    fn end(&mut self, l: defer::DList, pre: Option<RingCopy>) -> Result<u64, String> {
-        self.send_deferred(l, None)?;
+    /// Deferred mode: the list's rest, and the open command buffer ended as a job of lane `lane`
+    /// (after the ring's copy `pre`); the job's number.
+    fn end(&mut self, l: defer::DList, pre: Option<RingCopy>, lane: usize) -> Result<u64, String> {
+        self.send_deferred(l, None, lane)?;
         let id = self.next;
         self.next += 1;
-        self.tx.send(RecMsg::End(id, pre)).map_err(|_| "the recording worker is gone".to_string())?;
+        self.tx.send(RecMsg::End(id, pre, lane as u8)).map_err(|_| "the recording worker is gone".to_string())?;
         Ok(id)
     }
 
@@ -1224,7 +1254,7 @@ pub struct Exec {
     st_size: u64,
     l1_timeline: vk::Semaphore,
     l1_value: u64,
-    l1_in_flight: VecDeque<(u64, Vec<vk::CommandBuffer>)>,
+    l1_in_flight: VecDeque<(u64, Vec<vk::CommandBuffer>, Vec<u64>)>,
     /// Each lane's next submission's wait on the other lane's timeline (`lane_wait`, and in the
     /// serial form every change of lane), and the lane-1 value lane 0's submissions have waited
     /// for (`flush`'s join).
@@ -1477,10 +1507,16 @@ impl Exec {
         }
         let done = vkr(unsafe { self.gpu.device.get_semaphore_counter_value(self.l1_timeline) }, "lane 1's timeline value")?;
         while self.l1_in_flight.front().is_some_and(|f| f.0 <= done) {
-            let (_, cbs) = self.l1_in_flight.pop_front().unwrap();
+            let (_, cbs, wjobs) = self.l1_in_flight.pop_front().unwrap();
             for cb in cbs {
                 vkr(unsafe { self.gpu.device.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty()) }, "reset")?;
                 self.lane_free(1).push(cb);
+            }
+            // (Lane 1's deferred jobs back to the worker, as lane 0's are in `reclaim`.)
+            if !wjobs.is_empty() {
+                if let Some(w) = self.rec.as_ref() {
+                    let _ = w.tx.send(RecMsg::Recycle(wjobs));
+                }
             }
         }
         Ok(())
@@ -1801,6 +1837,12 @@ impl Exec {
         full_barrier_on(&self.rc, cb);
     }
 
+    /// The lanes' compute family (lane 1's), if the compute-family queue is there.
+    fn compute_family(&self) -> Option<u32> {
+        self.gpu.cqueue?;
+        self.gpu.share_families.iter().copied().find(|&f| f != self.gpu.family)
+    }
+
     /// What recording a batch needs, made once (`gfx::RecCtx`).
     pub(crate) fn rec_ctx(&mut self) -> std::sync::Arc<gfx::RecCtx> {
         if self.rec_ctx.is_none() {
@@ -1825,7 +1867,7 @@ impl Exec {
         }
         if self.rec.is_none() {
             let ctx = self.rec_ctx();
-            match RecWorker::start(ctx, self.gpu.family) {
+            match RecWorker::start(ctx, self.gpu.family, self.compute_family()) {
                 Ok(w) => self.rec = Some(w),
                 Err(e) => {
                     eprintln!("native exec: no recording worker: {e}");
@@ -1863,20 +1905,21 @@ impl Exec {
         }
         let guard = self.guard_pipe();
         let list = self.rc.take();
-        if self.rec.as_mut().is_none_or(|w| w.send_deferred(list, Some((b, guard))).is_err()) {
+        let lane = self.lane;
+        if self.rec.as_mut().is_none_or(|w| w.send_deferred(list, Some((b, guard)), lane).is_err()) {
             self.rec_failed = true;
         }
     }
 
-    /// Whether the submission begun now is deferred (the recording worker records it all: not with
-    /// lanes, a GPU profile or no worker), the worker started for it.
+    /// Whether the submission begun now is deferred (the recording worker records it all, on either
+    /// lane: not with a GPU profile or no worker), the worker started for it.
     fn defer_ok(&mut self) -> bool {
-        if self.lane != 0 || self.lane_other.is_some() || self.gprof.is_some() || self.rec_failed || !rec_worker_on() || !submit_thread_on() {
+        if self.gprof.is_some() || self.rec_failed || !rec_worker_on() || !submit_thread_on() {
             return false;
         }
         if self.rec.is_none() {
             let ctx = self.rec_ctx();
-            match RecWorker::start(ctx, self.gpu.family) {
+            match RecWorker::start(ctx, self.gpu.family, self.compute_family()) {
                 Ok(w) => self.rec = Some(w),
                 Err(e) => {
                     eprintln!("native exec: no recording worker: {e}");
@@ -2630,7 +2673,7 @@ impl Exec {
                 return Err("the recording worker is gone".to_string());
             }
             let w = self.rec.as_mut().ok_or("no recording worker")?;
-            let id = w.end(list, pre)?;
+            let id = w.end(list, pre, self.lane)?;
             if hand {
                 all.push(SubCb::Job(id));
             } else {
@@ -2740,7 +2783,7 @@ impl Exec {
             // submission, which waits for this one.)
             self.st_marks.submitted(self.st_head, val);
             self.ring_marks.submitted(self.ring_head, val);
-            self.l1_in_flight.push_back((val, own));
+            self.l1_in_flight.push_back((val, own, wjobs));
             self.stats.submits += 1;
             self.stats.flush_ns += t0.elapsed().as_nanos() as u64;
             return Ok(());

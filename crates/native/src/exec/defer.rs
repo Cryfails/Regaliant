@@ -1,5 +1,5 @@
-//! The executor's commands recorded on the recording worker (`Exec::defer`; not with the lanes, a
-//! GPU profile, the worker or the submission thread off): in this mode the executor's thread records no Vulkan command itself. Its commands go into
+//! The executor's commands recorded on the recording worker (`Exec::defer`; not with a GPU profile,
+//! the worker or the submission thread off): in this mode the executor's thread records no Vulkan command itself. Its commands go into
 //! a list (`DList`) in the order made, through `Recorder` (the device's own calls, on a command
 //! buffer handle that stands for the list, `deferred_cb`), and the recording worker replays each
 //! list and records each batch of draws, in order, into one command buffer a submission, which the

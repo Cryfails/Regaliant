@@ -1126,7 +1126,7 @@ fn install_native_pass_fam2(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]
 // refusal removes only the marker. The entry and exit hooks stay.
 fn install_native_pass_fam2_rows(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)], entry_ok: [bool; 2]) {
     use crate::gpu::native_pass as np;
-    use crate::patch::{GatedHandler, GatedHook};
+    use crate::patch::GatedHook;
 
     let ready = {
         let image: &[u8] = &*p.image;
@@ -1137,10 +1137,7 @@ fn install_native_pass_fam2_rows(p: &mut crate::patch::Patcher, ranges: &[(u64, 
     };
     let hooks: Vec<GatedHook> = np::FAM2_ROW_SITES.iter().enumerate()
         .filter(|(_, site)| ready[site.consumer as usize])
-        .map(|(index, site)| GatedHook {
-            rva: site.rva, len: site.len, handler: GatedHandler::Registers(np::fam2_row_hook), arg: index as u32,
-            gate: Some((np::fam2_rows_gate(), u32::MAX)), timing: None,
-        })
+        .map(|(index, _)| np::fam2_row_spec(index))
         .collect();
     if hooks.is_empty() {
         return;

@@ -37,8 +37,8 @@ pub(crate) use span::fam2::{
     exit_gate_address as fam2_exit_gate, exit_hook as fam2_exit_hook, patch_refused as fam2_patch_refused,
 };
 pub(crate) use span::fam2::rows::{
-    ROW_SITES as FAM2_ROW_SITES, admit as fam2_rows_admit, gate_address as fam2_rows_gate, installed as fam2_rows_installed,
-    patch_refused as fam2_rows_refused, row_hook as fam2_row_hook,
+    ROW_SITES as FAM2_ROW_SITES, admit as fam2_rows_admit, hook_spec as fam2_row_spec, installed as fam2_rows_installed,
+    patch_refused as fam2_rows_refused,
 };
 pub(crate) mod report;
 

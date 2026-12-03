@@ -484,6 +484,15 @@ mod tests {
             gate: &'static AtomicU32,
             timing: Option<(u64, u64)>,
         ) -> Self {
+            Self::install_spec(GatedHook {
+                rva: 8, len: 5, arg: 0,
+                handler: GatedHandler::Arguments { call: check, xmm: 1, timing_mask: CAPTURE },
+                gate: Some((gate.as_ptr() as u64, ENABLES)),
+                timing,
+            })
+        }
+
+        fn install_spec(mut spec: GatedHook) -> Self {
             let code = Self(unsafe { VirtualAlloc(std::ptr::null(), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) });
             assert!(!code.0.is_null());
             // Save entry RSP in R8, copy EDI to XMM0 and set carry before the
@@ -497,16 +506,17 @@ mod tests {
             let memory = unsafe { std::slice::from_raw_parts_mut(code.0.cast::<u8>(), 4096) };
             let (image, tramp) = memory.split_at_mut(64);
             image[..guest.len()].copy_from_slice(&guest);
+            // Preserve the lane's displaced length. Replace its title bytes
+            // with NOPs between the setup and the return probe.
+            image.copy_within(13..guest.len(), 8 + spec.len);
+            image[8..8 + spec.len].fill(0x90);
+            let len = (guest.len() - 5 + spec.len) as u64;
+            spec.rva = 8;
             let mut patcher = Patcher {
                 image, base: code.0 as u64, tls_slot_disp: 0, tramp_base: code.0 as u64 + 64,
                 tramp, tramp_used: 0, hook_allocator: None,
             };
-            patcher.hook_group(&[(0, guest.len() as u64)], &[GatedHook {
-                rva: 8, len: 5, arg: 0,
-                handler: GatedHandler::Arguments { call: check, xmm: 1, timing_mask: CAPTURE },
-                gate: Some((gate.as_ptr() as u64, ENABLES)),
-                timing,
-            }]).unwrap();
+            patcher.hook_group(&[(0, len)], &[spec]).unwrap();
             let mut protection = 0;
             assert_ne!(unsafe { VirtualProtect(code.0, 4096, PAGE_EXECUTE_READ, &mut protection) }, 0);
             assert_ne!(unsafe { FlushInstructionCache(GetCurrentProcess(), code.0, 4096) }, 0);
@@ -664,6 +674,64 @@ mod tests {
         assert_views();
         assert_eq!(TOTAL[0].load(Ordering::Relaxed), 3);
         assert_eq!(TOTAL[3].load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn round_10_lane_hooks_leave_the_fiber_guard_unchanged() {
+        use crate::gpu::native_pass as np;
+
+        static GATE: AtomicU32 = AtomicU32::new(0);
+        static SEEN: AtomicU32 = AtomicU32::new(0);
+        extern "sysv64" fn registers(_: *const u64, lane: u32) {
+            let rsp: usize;
+            unsafe { std::arch::asm!("mov {}, rsp", out(reg) rsp, options(nostack, nomem, preserves_flags)) };
+            if fiber::on_fiber_stack().is_none() {
+                let (low, high) = fiber::test_hook_host_bounds();
+                if (low..high).contains(&rsp) {
+                    SEEN.fetch_or(1 << lane, Ordering::Relaxed);
+                }
+            }
+            let mut scratch = [0x5a; 9 * 1024];
+            std::hint::black_box(&mut scratch);
+        }
+        extern "sysv64" fn arguments(regs: *const u64, lane: u32, _: u32, _: *const [u8; 16]) -> *const u64 {
+            registers(regs, lane);
+            std::ptr::null()
+        }
+        let order = super::super::order_sites::sites().hooks[0];
+        let stream = super::super::site_groups().flat_map(|group| group.hooks)
+            .find(|site| site.code.rva == super::super::streams::BIND_SITE).unwrap();
+        let proof = super::super::proof::site_groups().next().unwrap().hooks[0];
+        let reader_hook = |site: Site, index| {
+            let physical = Physical {
+                code: site.code, abi: site.abi, gate: AtomicU32::new(0),
+                counter: None, optional: site.optional, subscribers: vec![("test", site.handler)],
+            };
+            let mut spec = hook(&physical, index, false);
+            spec.gate = Some((GATE.as_ptr() as u64, ENABLES));
+            if let GatedHandler::Arguments { xmm, timing_mask, .. } = spec.handler {
+                spec.handler = GatedHandler::Arguments { call: arguments, xmm, timing_mask };
+            }
+            spec
+        };
+        let (guard_at, guard_len) = np::draw_sites::guard_spans().next().unwrap();
+        let guard = np::draw_sites::guard_hook(guard_at, guard_len, 3, &GATE, arguments);
+        let mut row = np::fam2_row_spec(0);
+        row.arg = 4;
+        row.gate = Some((GATE.as_ptr() as u64, u32::MAX));
+        row.handler = GatedHandler::Registers(registers);
+        let hooks = [reader_hook(order, 0), reader_hook(stream, 1), reader_hook(proof, 2), guard, row]
+            .map(ReaderHook::install_spec);
+
+        fiber::test_hook_stacks(|_| {
+            SEEN.store(0, Ordering::Relaxed);
+            GATE.store(0, Ordering::Relaxed);
+            for hook in &hooks { assert_eq!(hook.call(), EXPECTED); }
+            assert_eq!(SEEN.load(Ordering::Relaxed), 0);
+            GATE.store(u32::MAX, Ordering::Relaxed);
+            for hook in &hooks { assert_eq!(hook.call(), EXPECTED); }
+            assert_eq!(SEEN.load(Ordering::Relaxed), 0x1f);
+        });
     }
 
     #[test]

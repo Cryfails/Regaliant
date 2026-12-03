@@ -143,7 +143,7 @@ fn install_hooks(p: &mut Patcher<'_>, ranges: &[(u64, u64)]) -> Result<Title, (u
     Ok(Title { base: p.base })
 }
 
-fn guard_hook(
+pub(super) fn guard_hook(
     rva: u64, len: usize, index: u32, gate: &AtomicU32,
     call: extern "sysv64" fn(*const u64, u32, u32, *const [u8; 16]) -> *const u64,
 ) -> GatedHook {
@@ -469,7 +469,7 @@ mod tests {
         image[..6].copy_from_slice(&[0xe8, 11, 0, 0, 0, 0xc3]);
         image[16..27].copy_from_slice(&[0x55, 0x48, 0x89, 0xe5, 0xe8, 7, 0, 0, 0, 0x5d, 0xc3]);
         image[32..49].copy_from_slice(&guard);
-        let mut patcher = Patcher { image, base, tls_slot_disp: 0, tramp_base: base + 64, tramp, tramp_used: 0 };
+        let mut patcher = Patcher { image, base, tls_slot_disp: 0, tramp_base: base + 64, tramp, tramp_used: 0, hook_allocator: None };
         let run: extern "sysv64" fn(u64, u64, u32) -> u32 = unsafe { std::mem::transmute(code.0) };
 
         patcher.hook_group(&[(32, 49)], &[guard_hook(32, 6, 3, &TEST_GATE, check)]).unwrap();

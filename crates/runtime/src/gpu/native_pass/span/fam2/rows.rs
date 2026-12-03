@@ -42,6 +42,15 @@ pub(crate) const ROW_SITES: [RowSite; 3] = [
     RowSite { rva: 0xab5db4, len: 6, fp_len: 13, hash: 0x582fda2a4b7cc28d, consumer: 1 },
     RowSite { rva: 0xab5dd7, len: 6, fp_len: 13, hash: 0x06cc973b4015a8fa, consumer: 1 },
 ];
+pub(crate) fn hook_spec(index: usize) -> crate::patch::GatedHook {
+    let site = &ROW_SITES[index];
+    crate::patch::GatedHook {
+        rva: site.rva, len: site.len,
+        handler: crate::patch::GatedHandler::Registers(row_hook), arg: index as u32,
+        gate: Some((gate_address(), u32::MAX)), timing: None,
+    }
+}
+
 const ROW_CALL_TARGET: u64 = 0xaba900;
 const SITE_MASK: u32 = 3;
 

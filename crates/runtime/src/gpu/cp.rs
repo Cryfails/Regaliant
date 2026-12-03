@@ -10125,7 +10125,7 @@ impl Cp {
     fn packet(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32) -> Flow {
         let _native = super::native_pass::witness::begin_packet(opcode, at, n + 1);
         let _packet = if opcode == op::DRAW_INDEX_INDIRECT && n == 4 {
-            super::native_pass::packet::begin_draw(at)
+            super::native_pass::packet::begin_draw(at, !self.main_gfx)
         } else { None };
         if !obs::history(obs::group::LOWER) {
             return self.packet_body(opcode, h, at, n, p);

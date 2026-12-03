@@ -324,6 +324,7 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool) {
     {
         counter.store(0, Relaxed);
     }
+    for counter in totals.reach.counters() { counter.store(0, Relaxed); }
     for (hits, rva) in &pool.loss { hits.store(0, Relaxed); rva.store(0, Relaxed); }
     for check in pool.checks.iter().chain(&pool.header_checks) { check.store(0, Relaxed); }
     for (members, destinations) in &pool.bind_counts { members.store(0, Relaxed); destinations.store(0, Relaxed); }
@@ -1136,6 +1137,7 @@ pub(super) fn retire_producer(who: u64) {
 
 #[derive(Default)]
 struct Totals {
+    reach: Reach,
     opened: AtomicU64,
     sealed: AtomicU64,
     empty: AtomicU64,
@@ -1150,6 +1152,35 @@ struct Totals {
     settled_equal: AtomicU64,
     settled_different: AtomicU64,
     pass_missing: AtomicU64,
+}
+
+#[derive(Default)]
+struct Reach {
+    begin_calls: AtomicU64,
+    current_none: AtomicU64,
+    span_or_ordinal_miss: AtomicU64,
+    key_miss: AtomicU64,
+    hit: AtomicU64,
+    hit_index0: AtomicU64,
+    hit_on_worker_cp: AtomicU64,
+    scope_unconsumed: AtomicU64,
+    clear_substitution: AtomicU64,
+    double_claims: AtomicU64,
+}
+
+impl Reach {
+    fn counters(&self) -> [&AtomicU64; 10] {
+        [&self.begin_calls, &self.current_none, &self.span_or_ordinal_miss, &self.key_miss,
+            &self.hit, &self.hit_index0, &self.hit_on_worker_cp, &self.scope_unconsumed,
+            &self.clear_substitution, &self.double_claims]
+    }
+
+    fn render(&self, label: &str, out: &mut String) {
+        let [begin_calls, current_none, span_or_ordinal_miss, key_miss, hit, hit_index0,
+            hit_on_worker_cp, scope_unconsumed, clear_substitution, double_claims] =
+            self.counters().map(|count| count.load(Relaxed));
+        let _ = writeln!(out, "NPASS PACKET_REACH label={label} begin_calls={begin_calls} current_none={current_none} span_or_ordinal_miss={span_or_ordinal_miss} key_miss={key_miss} hit={hit} hit_index0={hit_index0} hit_on_worker_cp={hit_on_worker_cp} scope_unconsumed={scope_unconsumed} clear_substitution={clear_substitution} double_claims={double_claims}");
+    }
 }
 
 fn unmatched_walks(opened: u64, sealed: u64, empty: u64) -> u64 {
@@ -1386,10 +1417,18 @@ fn try_match(pool: &Pool, id: usize, walk: &Walk, batch: &mut Batch,
     true
 }
 
-fn with_draw<T>(at: u64, use_draw: impl FnOnce(&Pool, &Walk, &mut Member, &Run) -> T) -> Option<T> {
+fn with_draw<T>(at: u64, worker_probe: Option<bool>, use_draw: impl FnOnce(&Pool, &Walk, &mut Member, &Run) -> T) -> Option<T> {
     CURRENT.with(|current| {
         let (mut next, ordinal) = current.get();
         let pool = POOL.get()?;
+        let reach = worker_probe.map(|_| &pool.totals.reach);
+        if let Some(reach) = reach {
+            reach.begin_calls.fetch_add(1, Relaxed);
+            if next.is_none() {
+                reach.current_none.fetch_add(1, Relaxed);
+                return None;
+            }
+        }
         while let Some(reference) = next {
             let slot = &pool.slots[reference.get() - 1];
             let sealed = unsafe { (*slot.sealed.get()).assume_init_mut() };
@@ -1409,11 +1448,20 @@ fn with_draw<T>(at: u64, use_draw: impl FnOnce(&Pool, &Walk, &mut Member, &Run) 
                 ok
             }) { return None; }
             let members = unsafe { &mut (&mut *slot.members.get())[..walk.count] };
-            let i = members.binary_search_by_key(&at, |member| unsafe { member.assume_init_ref() }.draw).ok()?;
+            let Ok(i) = members.binary_search_by_key(&at, |member| unsafe { member.assume_init_ref() }.draw) else {
+                if let Some(reach) = reach { reach.key_miss.fetch_add(1, Relaxed); }
+                return None;
+            };
+            if let Some(reach) = reach {
+                reach.hit.fetch_add(1, Relaxed);
+                if i == 0 { reach.hit_index0.fetch_add(1, Relaxed); }
+                if worker_probe == Some(true) { reach.hit_on_worker_cp.fetch_add(1, Relaxed); }
+            }
             let member = unsafe { members[i].assume_init_mut() };
             let run = unsafe { (&*slot.runs.get())[member.run].assume_init_ref() };
             return Some(use_draw(pool, walk, member, run));
         }
+        if let Some(reach) = reach { reach.span_or_ordinal_miss.fetch_add(1, Relaxed); }
         None
     })
 }
@@ -1424,6 +1472,7 @@ use super::witness::{DrawEvidence, IndirectOperands};
 #[derive(Clone, Copy)]
 struct Lower {
     at: u64,
+    compared: bool,
     operands: Option<IndirectOperands>,
     initiator: Option<u32>,
     decoded: Option<DecodedDraw>,
@@ -1464,13 +1513,20 @@ thread_local! {
 pub(in crate::gpu) struct DrawScope(Option<Lower>);
 
 impl Drop for DrawScope {
-    fn drop(&mut self) { LOWER.with(|lower| lower.set(self.0)); }
+    fn drop(&mut self) {
+        let lower = LOWER.with(|lower| lower.replace(self.0));
+        if lower.is_some_and(|lower| !lower.compared) && epoch() != 0
+            && let Some(pool) = POOL.get()
+        {
+            pool.totals.reach.scope_unconsumed.fetch_add(1, Relaxed);
+        }
+    }
 }
 
-pub(in crate::gpu) fn begin_draw(at: u64) -> Option<DrawScope> {
+pub(in crate::gpu) fn begin_draw(at: u64, worker: bool) -> Option<DrawScope> {
     if epoch() == 0 { return None; }
-    with_draw(at, |_, _, member, _| !member.consumed).filter(|&fresh| fresh)?;
-    let current = Lower { at, operands: None, initiator: None, decoded: None };
+    with_draw(at, Some(worker), |_, _, member, _| !member.consumed).filter(|&fresh| fresh)?;
+    let current = Lower { at, compared: false, operands: None, initiator: None, decoded: None };
     Some(DrawScope(LOWER.with(|lower| lower.replace(Some(current)))))
 }
 
@@ -1705,9 +1761,14 @@ fn fields(pool: &Pool, walk: &Walk, member: &Member, run: &Run, lower: Lower, dr
 
 pub(in crate::gpu) fn compare_draw(draw: DrawEvidence) {
     let Some(lower) = LOWER.with(|lower| lower.get()) else { return; };
-    with_draw(lower.at, |pool, walk, member, run| {
-        if member.consumed || draw.clear_substitution { return; }
+    with_draw(lower.at, None, |pool, walk, member, run| {
+        if draw.clear_substitution {
+            pool.totals.reach.clear_substitution.fetch_add(1, Relaxed);
+            return;
+        }
+        if member.consumed { return; }
         member.consumed = true;
+        LOWER.with(|local| local.set(Some(Lower { compared: true, ..lower })));
         let words = lower.operands.and_then(|operands| operands.words);
         let cull_loss = uses_compacted_indices(walk.values.compacted_indices, draw.index, words);
         note_bindings(pool, member, run, cull_loss);
@@ -1879,6 +1940,7 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, compariso
     let _ = writeln!(out, "NPASS PACKET_CHECK label={label} check=root_guard consumed={consumed} not_consumed={not_consumed} stale={stale}");
     let _ = writeln!(out, "NPASS PACKET_MATCH label={label} sealed={walks_sealed} matched={matched} unmatched={unmatched} hash_equal={hash_equal} hash_different={hash_different} handed_over={handed_over}");
     render_bindings(pool, label, out);
+    totals.reach.render(label, out);
     pool.caps(out, label);
 }
 
@@ -1954,7 +2016,7 @@ pub(in crate::gpu) fn consume_bindings(
 ) {
     if !lower_active() { return; }
     let Some(lower) = LOWER.with(|value| value.get()) else { return; };
-    with_draw(lower.at, |_, _, member, run| {
+    with_draw(lower.at, None, |_, _, member, run| {
         let Ok(root) = run.root else { return; };
         if root.guards.contains(&Guard::Stale) || !root.guards.contains(&Guard::Consumed) { return; }
         let same_generation = forward_at_wait == crate::gpu::forward::generation();
@@ -2209,7 +2271,7 @@ mod tests {
             pixel_inputs: Some(0), pixel_exports: Some([0; 8]), pixel_early: Some(false),
             root: [None; 2], viewport: [0; 2], scissor: None,
         };
-        let lower = Lower { at: 1, operands: None, initiator: None, decoded: Some(decoded) };
+        let lower = Lower { at: 1, compared: false, operands: None, initiator: None, decoded: Some(decoded) };
         let draw = DrawEvidence::cached(None);
         let readable = fields(&pool, &walk, &member, &run, lower, draw);
         assert_eq!(readable, Err(Gap::Header));

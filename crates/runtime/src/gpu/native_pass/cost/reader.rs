@@ -23,7 +23,8 @@ const THREAD_BASE: usize = LOSS_BASE + Loss::ALL.len();
 const THREAD_LOSS: usize = THREAD_BASE + THREADS * THREAD_WORDS;
 const SEAL_DROPS: usize = THREAD_LOSS + 1;
 const WALK_BASE: usize = SEAL_DROPS + 1;
-const WORDS: usize = WALK_BASE + 3;
+const MOVED_COMPARE: usize = WALK_BASE + 3;
+const WORDS: usize = MOVED_COMPARE + 1;
 static THREAD_TOTALS: [[AtomicU64; THREAD_WORDS]; THREADS] =
     [const { [const { AtomicU64::new(0) }; THREAD_WORDS] }; THREADS];
 static THREAD_EPOCHS: [AtomicU64; THREADS] = [const { AtomicU64::new(0) }; THREADS];
@@ -139,9 +140,13 @@ impl Phase {
 }
 
 // Started, completed, summed QPC ticks, maximum QPC ticks.
-static PHASES: [[AtomicU64; PHASE_WORDS]; Phase::ALL.len()] = [
-    const { [const { AtomicU64::new(0) }; PHASE_WORDS] }; Phase::ALL.len()
+#[repr(align(64))]
+struct PhaseRow([AtomicU64; PHASE_WORDS]);
+
+static PHASES: [PhaseRow; Phase::ALL.len()] = [
+    const { PhaseRow([const { AtomicU64::new(0) }; PHASE_WORDS]) }; Phase::ALL.len()
 ];
+static MOVED_COMPARE_TICKS: AtomicU64 = AtomicU64::new(0);
 
 pub(in crate::gpu::native_pass) fn diversion_addresses(site: usize) -> (u64, u64) {
     (DIVERSION_EPOCH.as_ptr() as u64, DIVERSION[site][0].as_ptr() as u64)
@@ -155,13 +160,14 @@ pub(in crate::gpu::native_pass) fn prepare(epoch: u64, slots: usize, legacy: boo
         PACKET_CLOCK.store(ratio.to_bits(), Relaxed);
         PACKET_PAIR.store(pair as u64, Relaxed);
     }
-    for cell in DIVERSION.iter().flatten().chain(HANDLER.iter().flatten()).chain(PHASES.iter().flatten()) {
+    for cell in DIVERSION.iter().flatten().chain(HANDLER.iter().flatten()).chain(PHASES.iter().flat_map(|row| &row.0)) {
         cell.store(0, Relaxed);
     }
     for (loss, site) in LOSSES.iter().zip(&LOSS_SITES) {
         loss.store(epoch << 32, Relaxed);
         site.store(0, Relaxed);
     }
+    MOVED_COMPARE_TICKS.store(0, Relaxed);
     CUT_EPOCH.store(epoch, Release);
 }
 
@@ -190,7 +196,7 @@ pub(in crate::gpu::native_pass) fn capture_cut(epoch: u64, sequence: u64, walks:
     }
     for (i, phase) in PHASES.iter().enumerate() {
         let start = PHASE_BASE + i * PHASE_WORDS;
-        for (target, value) in fields[start..start + PHASE_WORDS].iter_mut().zip(phase) {
+        for (target, value) in fields[start..start + PHASE_WORDS].iter_mut().zip(&phase.0) {
             *target = value.load(Relaxed);
         }
     }
@@ -206,7 +212,8 @@ pub(in crate::gpu::native_pass) fn capture_cut(epoch: u64, sequence: u64, walks:
     }
     fields[THREAD_LOSS] = THREAD_DROPS.load(Relaxed);
     fields[SEAL_DROPS] = super::super::order::seal_dropped(epoch);
-    fields[WALK_BASE..].copy_from_slice(&walks());
+    fields[WALK_BASE..MOVED_COMPARE].copy_from_slice(&walks());
+    fields[MOVED_COMPARE] = MOVED_COMPARE_TICKS.load(Relaxed);
     cuts[sequence as usize % cuts.len()].write(sequence, fields);
 }
 
@@ -217,7 +224,7 @@ fn cut(sequence: u64) -> Option<[u64; WORDS]> {
 
 pub(in crate::gpu::native_pass) fn walk_cuts(first: u64, last: u64) -> Option<([u64; 3], [u64; 3])> {
     let (first, last) = cut(first).zip(cut(last))?;
-    Some((first[WALK_BASE..].try_into().ok()?, last[WALK_BASE..].try_into().ok()?))
+    Some((first[WALK_BASE..MOVED_COMPARE].try_into().ok()?, last[WALK_BASE..MOVED_COMPARE].try_into().ok()?))
 }
 
 pub(in crate::gpu::native_pass) fn seal_cost(first: u64, last: u64) -> Option<super::super::readers::proof::SealCost> {
@@ -259,7 +266,7 @@ impl PhaseTimer {
         if active_epoch() != Some(epoch) {
             return None;
         }
-        PHASES[phase as usize][0].fetch_add(1, Relaxed);
+        PHASES[phase as usize].0[0].fetch_add(1, Relaxed);
         Some(Self { epoch, phase, start: now() })
     }
 }
@@ -270,7 +277,7 @@ impl Drop for PhaseTimer {
         if DIVERSION_EPOCH.load(Relaxed) != self.epoch {
             return;
         }
-        let totals = &PHASES[self.phase as usize];
+        let totals = &PHASES[self.phase as usize].0;
         if !matches!(self.phase, Phase::ShaderInsert | Phase::ShaderBindMiss) && let Some(thread) = thread(self.epoch) {
             thread[1].fetch_add(ticks, Relaxed);
         }
@@ -372,7 +379,20 @@ pub(in crate::gpu::native_pass) fn packet_read(bytes: usize) {
     });
 }
 
+#[cfg(test)]
+thread_local! {
+    static FIXTURE_TICK: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
 fn packet_tick() -> u64 {
+    #[cfg(test)]
+    if let Some(tick) = FIXTURE_TICK.with(|clock| {
+        let tick = clock.get()?;
+        clock.set(Some(tick + 1));
+        Some(tick)
+    }) {
+        return tick;
+    }
     use std::arch::x86_64::{_mm_lfence, _rdtsc};
     unsafe {
         _mm_lfence();
@@ -387,40 +407,67 @@ pub(in crate::gpu::native_pass) struct PacketTimer {
     epoch: u64,
     start: u64,
     prior: Option<PacketReads>,
+    enclosing_start: Option<u64>,
 }
 
 impl PacketTimer {
     pub(in crate::gpu::native_pass) fn start(phase: Phase, epoch: u64) -> Option<Self> {
         if active_epoch() != Some(epoch) { return None; }
-        let prior = PACKET_READS.with(|cell| cell.replace(Some(PacketReads::default())));
-        PHASES[phase as usize][0].fetch_add(1, Relaxed);
-        Some(Self { phase, epoch, start: packet_tick(), prior })
+        let (prior, enclosing_start) = PACKET_READS.with(|cell| {
+            let outer = cell.get().is_some().then(packet_tick);
+            (cell.replace(Some(PacketReads::default())), outer)
+        });
+        PHASES[phase as usize].0[0].fetch_add(1, Relaxed);
+        Some(Self { phase, epoch, start: packet_tick(), prior, enclosing_start })
     }
 }
 
 impl Drop for PacketTimer {
     fn drop(&mut self) {
         let elapsed = packet_tick().saturating_sub(self.start);
-        let reads = PACKET_READS.with(|cell| cell.replace(self.prior.map(|mut parent| {
-            parent.children += elapsed;
-            parent
-        }))).unwrap_or_default();
+        let reads = PACKET_READS.with(|cell| cell.replace(self.prior)).unwrap_or_default();
         if active_epoch() != Some(self.epoch) { return; }
         let raw = elapsed.saturating_sub(reads.children);
         let net = raw.saturating_sub(PACKET_PAIR.load(Relaxed));
-        let qpc = (net as f64 * f64::from_bits(PACKET_CLOCK.load(Relaxed))) as u64;
-        let totals = &PHASES[self.phase as usize];
-        if !matches!(self.phase, Phase::PacketCompare) && let Some(thread) = thread(self.epoch) {
+        let ratio = f64::from_bits(PACKET_CLOCK.load(Relaxed));
+        let convert = |ticks| (ticks as f64 * ratio) as u64;
+        let qpc = convert(net);
+        let totals = &PHASES[self.phase as usize].0;
+        let worker = if matches!(self.phase, Phase::PacketCompare) { None } else { thread(self.epoch) };
+        if let Some(thread) = worker {
             thread[1].fetch_add(qpc, Relaxed);
             thread[3].fetch_add(qpc, Relaxed);
         }
         totals[2].fetch_add(qpc, Relaxed);
-        totals[3].fetch_max(qpc, Relaxed);
         totals[4].fetch_add(raw, Relaxed);
         totals[5].fetch_add(reads.reads, Relaxed);
         totals[6].fetch_add(reads.bytes, Relaxed);
+        let moved = self.enclosing_start.map_or(0, |start| {
+            let (inclusive, moved) = packet_child_ticks(start, packet_tick(), elapsed);
+            PACKET_READS.with(|cell| {
+                if let Some(mut parent) = cell.get() {
+                    parent.children += inclusive;
+                    cell.set(Some(parent));
+                }
+            });
+            totals[2].fetch_add(convert(moved), Relaxed);
+            totals[4].fetch_add(moved, Relaxed);
+            if let Some(thread) = worker {
+                thread[1].fetch_add(convert(moved), Relaxed);
+                thread[3].fetch_add(convert(moved), Relaxed);
+            } else if matches!(self.phase, Phase::PacketCompare) {
+                MOVED_COMPARE_TICKS.fetch_add(convert(moved), Relaxed);
+            }
+            moved
+        });
+        totals[3].fetch_max(convert(net + moved), Relaxed);
         totals[1].fetch_add(1, Relaxed);
     }
+}
+
+fn packet_child_ticks(start: u64, end: u64, body: u64) -> (u64, u64) {
+    let inclusive = end.saturating_sub(start);
+    (inclusive, inclusive.saturating_sub(body))
 }
 
 fn packet_b7(b7_us_per_flip: Option<f64>, completed_handovers: u64) -> &'static str {
@@ -456,9 +503,10 @@ fn render_packet_cost(
     let compare_us = compare_ticks.filter(|_| complete)
         .map_or_else(|| "unavailable".into(), |ticks| format!("{:.3}", per_flip_us(ticks)));
     let b7_sum_us = display(b7_ticks);
+    let moved_us = display(delta(MOVED_COMPARE).unwrap_or(0));
     let largest = (0..THREADS).filter_map(|i| delta(THREAD_BASE + i * THREAD_WORDS + 3)).max().unwrap_or(0);
     let largest_thread_us = display(largest);
-    let _ = writeln!(out, "NPASS PACKET_COST label={label} walk_read_us={walk_read_us} handover_us={handover_us} b7_sum_us={b7_sum_us} compare_us={compare_us} largest_thread_us={largest_thread_us} b7={b7}");
+    let _ = writeln!(out, "NPASS PACKET_COST label={label} walk_read_us={walk_read_us} handover_us={handover_us} b7_sum_us={b7_sum_us} compare_us={compare_us} moved_us={moved_us} largest_thread_us={largest_thread_us} b7={b7}");
 }
 
 
@@ -760,6 +808,18 @@ fn unavailable(out: &mut String, label: &str, name: &str, status: &str, reason: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packet_nested_window_charges_bookkeeping_to_child() {
+        FIXTURE_TICK.with(|clock| clock.set(Some(100)));
+        let outer = packet_tick();
+        let start = packet_tick();
+        let end = packet_tick();
+        let body = end - start;
+        assert_eq!(packet_child_ticks(outer, packet_tick(), body), (3, 2));
+        FIXTURE_TICK.with(|clock| clock.set(None));
+        assert_eq!(std::mem::align_of::<PhaseRow>(), 64);
+    }
 
     #[test]
     fn packet_b7_requires_a_completed_handover() {

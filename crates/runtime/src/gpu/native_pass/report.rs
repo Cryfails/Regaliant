@@ -192,6 +192,8 @@ fn arm_settings(label: &str) -> Option<(&'static str, u64, u64, u64, bool, &'sta
         "A2" => ("A2", 0, 0, 8, false, readers::DEFAULT_OFF),
         "K" => ("K", 1, 0, 1, false, readers::DEFAULT_OFF),
         "K2" => ("K2", 1, 0, 1, false, readers::DEFAULT_OFF),
+        "K2T" => ("K2T", 1, 0, 1, false, readers::DEFAULT_OFF),
+        "R" => ("R", 1, 0, 1, false, readers::DEFAULT_OFF),
         "L" => ("L", 1, 0, 8, true, readers::DEFAULT_OFF),
         "A3" => ("A3", 0, 0, 8, false, readers::DEFAULT_OFF),
         "P" => ("P", 1, 2, 8, false, readers::DEFAULT_OFF),
@@ -203,7 +205,7 @@ fn arm_settings(label: &str) -> Option<(&'static str, u64, u64, u64, bool, &'sta
     })
 }
 
-fn packet_only_label(label: &str) -> bool { matches!(label, "K" | "K2") }
+fn packet_only_label(label: &str) -> bool { matches!(label, "K" | "K2" | "K2T" | "R") }
 
 fn packet_label(label: &str) -> bool { packet_only_label(label) || label == "L" }
 
@@ -456,7 +458,7 @@ pub(super) fn readers_off(finish: impl FnOnce()) {
 }
 
 pub(crate) const USAGE: &str =
-    "usage: npass reset | npass arm <X|A|H|E1|A2|K|K2|L|A3|P|A4|O1|O2|O3|S> <8|128> [seal_order=<0|1>] [cull_join=<0|1>] [lower_draw] [fam2_rows] [draw_sites=<0|1>] [reader_proof=<0|1>] [setters] [preset_hook] [armed_ro_reads|refuse_armed] [site_timers] [legacy_reads] [view=<n>] | npass report | npass switch stream_receipts <0|1> | npass fault_shadow <0|1>";
+    "usage: npass reset | npass arm <X|A|H|E1|A2|K|K2|K2T|R|L|A3|P|A4|O1|O2|O3|S> <8|128> [seal_order=<0|1>] [cull_join=<0|1>] [lower_draw] [fam2_rows] [draw_sites=<0|1>] [reader_proof=<0|1>] [setters] [preset_hook] [armed_ro_reads|refuse_armed] [site_timers] [legacy_reads] [view=<n>] | npass report | npass switch stream_receipts <0|1> | npass fault_shadow <0|1>";
 
 fn require_measurement() -> Result<(), &'static str> {
     if flightrec::measurement_owned_by(flightrec::MeasurementOwner::NativePass) {
@@ -693,7 +695,8 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
         crate::hle::libs::fiber::report_reinit_address();
         let mem = super::memory::report(window.label, window.epoch);
         super::packet::stop();
-        let result = window.render(eligible, entered, closed);
+        let packet_tallies_complete = !packet_label(window.label) || super::packet::tallies_complete(window.epoch);
+        let result = window.render(eligible, entered, closed, packet_tallies_complete);
         reader_cost::stop();
         let mut hook_rows = String::new();
         if window.level != 0 {
@@ -728,8 +731,8 @@ fn share_value(value: Option<f64>) -> String {
 }
 
 impl Window {
-    fn render(&self, eligible: u64, entered: u64, closed: u64) -> String {
-        self.render_with_edges(eligible, entered, closed, flightrec::accepted, flightrec::presentation, cut)
+    fn render(&self, eligible: u64, entered: u64, closed: u64, packet_tallies_complete: bool) -> String {
+        self.render_with_edges(eligible, entered, closed, packet_tallies_complete, flightrec::accepted, flightrec::presentation, cut)
     }
 
     fn render_with_edges(
@@ -737,6 +740,7 @@ impl Window {
         eligible: u64,
         entered: u64,
         closed: u64,
+        packet_tallies_complete: bool,
         accepted_flip: impl Fn(u64) -> Option<flightrec::AcceptedFlip>,
         presentation: impl Fn(u64) -> Option<flightrec::PresentedFlip>,
         cut: impl Fn(u64) -> Option<[u64; CUT_FIELDS]>,
@@ -771,7 +775,7 @@ impl Window {
         // still has its own availability and coherence fields below.
         // Keep the level-0 short-window report's original completeness value.
         let mut complete = (self.level != 0 || self.intervals != SHORT_INTERVALS)
-            && left_guard && right_guard;
+            && left_guard && right_guard && packet_tallies_complete;
         for j in 1..=self.intervals {
             let accept = accepted[j + 1].map_or(0, |edge| edge.sequence);
             let display = shown[j + 1].map_or(0, |edge| edge.ordinal);
@@ -1094,21 +1098,23 @@ mod tests {
             cuts[sequence as usize % CUT_SLOTS].write(sequence, fields);
         }
         let read = |sequence| cuts[sequence as usize % CUT_SLOTS].read(sequence);
-        let report = window.render_with_edges(0, 0, 0, edges, shown, read);
+        let report = window.render_with_edges(0, 0, 0, true, edges, shown, read);
         let header = report.lines().next().unwrap();
         assert!(header.contains("shown=129 intervals=128 frame_ticks=1280"));
         assert!(header.contains("complete=1"));
         assert_eq!(report.lines().filter(|line| line.starts_with("NPASS FLIP ")).count(), 128);
+        let unfinished = window.render_with_edges(0, 0, 0, false, edges, shown, read);
+        assert!(unfinished.lines().next().unwrap().contains("complete=0"));
 
         let missing_guard = |ordinal| (ordinal != after + 131).then(|| shown(ordinal)).flatten();
-        let report = window.render_with_edges(0, 0, 0, edges, missing_guard, read);
+        let report = window.render_with_edges(0, 0, 0, true, edges, missing_guard, read);
         assert!(report.lines().next().unwrap().contains("complete=0"));
     }
 
     #[test]
     fn packet_cost_options_are_valid_on_packet_labels_only() {
         let options = ArmOptions::parse(["site_timers", "legacy_reads"]).unwrap();
-        for label in ["K", "K2", "L"] {
+        for label in ["K", "K2", "K2T", "R", "L"] {
             let armed = options.packet_options(label).unwrap();
             assert!(armed.site_timers && armed.legacy_reads && armed.armed_ro_reads);
         }
@@ -1118,18 +1124,20 @@ mod tests {
     #[test]
     fn packet_defaults_to_armed_reads_with_a_k_only_refusal_override() {
         let (_, level, rcs, sample, reader_capture, disables) = arm_settings("K").unwrap();
-        assert_eq!(arm_settings("K2"), Some(("K2", level, rcs, sample, reader_capture, disables)));
-        for label in ["K", "K2"] {
+        for label in ["K2", "K2T", "R"] {
+            assert_eq!(arm_settings(label), Some((label, level, rcs, sample, reader_capture, disables)));
+        }
+        for label in ["K", "K2", "K2T", "R"] {
             assert!(packet_only_label(label));
             assert!(packet_label(label));
         }
-        for label in ["K", "K2", "L"] {
+        for label in ["K", "K2", "K2T", "R", "L"] {
             assert!(ArmOptions::default().packet_options(label).unwrap().armed_ro_reads);
         }
         assert!(!ArmOptions::default().packet_options("A").unwrap().armed_ro_reads);
         let refuse = ArmOptions::parse(["refuse_armed"]).unwrap();
         assert!(!refuse.packet_options("K").unwrap().armed_ro_reads);
-        for label in ["K2", "L", "A"] { assert!(refuse.packet_options(label).is_err()); }
+        for label in ["K2", "K2T", "R", "L", "A"] { assert!(refuse.packet_options(label).is_err()); }
         assert!(ArmOptions::parse(["armed_ro_reads", "refuse_armed"]).unwrap().packet_options("K").is_err());
         let explicit = ArmOptions::parse(["armed_ro_reads"]).unwrap();
         assert!(explicit.packet_options("K").unwrap().armed_ro_reads);

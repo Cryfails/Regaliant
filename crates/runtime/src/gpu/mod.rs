@@ -2228,8 +2228,8 @@ pub mod tune {
     /// (workers that finished their chunks, or were given the run without one) take the others,
     /// recorded at once from walked start states and submitted in turn order after it, before the
     /// next chunk (`par::Splitter`, `par::Steal`). Not in held, gated (`pipe_runs`) or
-    /// event-crossing (`run_events`) runs, nor on the compute queues. 0 off (the default, as
-    /// before); e.g. 20: at 2x the mean.
+    /// event-crossing (`run_events`) runs, nor on the compute queues. 0 off.
+    /// Default 20: at 2x the mean.
     #[inline]
     pub fn chunk_steal() -> u64 {
         get(216)

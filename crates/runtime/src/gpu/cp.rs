@@ -822,11 +822,8 @@ struct ParRun {
     /// The run holds flushes or cache actions (`par_event`): later CP
     /// writes follow the GPU work before them.
     sync: bool,
-    /// Its signature and command count, and each worker chunk's first
-    /// command (`tune par_cost`; signature 0: not timed).
+    /// Its signature (`tune par_cost`; 0: not timed).
     sig: u64,
-    n: usize,
-    firsts: Vec<usize>,
     /// What its chunks' batches write (`DS_RUN_PROBE` only).
     writes: super::ranges::Ranges,
     /// The state at its end, walked when it was planned (`tune
@@ -4085,7 +4082,9 @@ impl Cp {
 
     pub(super) fn run_observed_share(&mut self, from: u64, to: u64, run: &super::par::Run, chunk: usize, share: usize) -> Option<u64> {
         let _native = run.native_origin.as_ref().map(super::native_pass::span::OriginGuard::worker);
-        let packet = super::native_pass::packet::enter_worker_chunk(run.packet_origin.as_ref(), from, to);
+        let packet = super::native_pass::packet::enter_worker_chunk(
+            run.packet_origin.as_ref(), from, to, || run.chunk_commands(chunk, share),
+        );
         let _origin = if obs::enabled(obs::group::LOWER) {
             run.observe_origin.map(|origin| origin.share(from, to, run.id, super::par::part_of(run, chunk, share)))
         } else {
@@ -4117,7 +4116,7 @@ impl Cp {
         loop {
             if cur >= to {
                 // (`tune chunk_steal`: the next share of its split when no idle recorder took it.)
-                match split.as_mut().and_then(|s| s.extend()) {
+                match split.as_mut().and_then(|s| s.extend(commands as usize)) {
                     Some(t) if t > cur => {
                         if obs::history(obs::group::LOWER) {
                             drop(extended.take());
@@ -6568,6 +6567,8 @@ impl Cp {
         run.native_origin = super::native_pass::span::current_origin();
         // par_plan bounds every chunk by this fetch's command buffer end.
         run.packet_origin = super::native_pass::packet::current_origin();
+        run.firsts = firsts;
+        run.n = n;
         run.timed = true;
         run.expect = expect.into_boxed_slice();
         let mut approved: Vec<u64> = passed.iter().map(|w| w.0).chain(own_waits.iter().copied()).collect();
@@ -6732,7 +6733,7 @@ impl Cp {
         } else {
             None
         };
-        self.par = Some(ParRun { starts, end: run_end, next: 0, run, waited_ns: 0, sync, sig, n, firsts, writes: Default::default(), end_state, end_unknown, buf, sub: self.sub_index, held: held_run, unheld: None, gated: gating != 0, ev_prefix: None, cen, guard_stopped: false, guard_counted: false });
+        self.par = Some(ParRun { starts, end: run_end, next: 0, run, waited_ns: 0, sync, sig, writes: Default::default(), end_state, end_unknown, buf, sub: self.sub_index, held: held_run, unheld: None, gated: gating != 0, ev_prefix: None, cen, guard_stopped: false, guard_counted: false });
         if ph {
             super::flightrec::count(super::flightrec::C_SPLIT);
         }
@@ -6763,7 +6764,7 @@ impl Cp {
             }
         }
         // (`tune pipe_cp` 1: a run with no own part is at its first collect at once.)
-        let no_own = super::tune::pipe_cp() != 0 && self.par.as_ref().is_some_and(|p| p.next == 0 && p.firsts.first() == Some(&0));
+        let no_own = super::tune::pipe_cp() != 0 && self.par.as_ref().is_some_and(|p| p.next == 0 && p.run.firsts.first() == Some(&0));
         if self.past_ok() {
             if no_own {
                 super::par::PIPE_CP[2].fetch_add(1, Ordering::Relaxed);
@@ -6828,7 +6829,7 @@ impl Cp {
             return done.stopped.unwrap_or(to);
         }
         // (Before the run ends below.)
-        let cost_key = self.par.as_ref().filter(|p| p.sig != 0 && !done.costs.is_empty()).and_then(|p| Some((p.sig, p.n, *p.firsts.get(i)?)));
+        let cost_key = self.par.as_ref().filter(|p| p.sig != 0 && !done.costs.is_empty()).and_then(|p| Some((p.sig, p.run.n, *p.run.firsts.get(i)?)));
         match self.par.as_mut() {
             Some(pr) if last => {
                 if self.main_gfx && super::runprobe::on() {
@@ -6942,7 +6943,7 @@ impl Cp {
         let (done, waited) = run.collect_held(i);
         tw.end(&self.name, || "wait: held chunk".into());
         HELD_RUNS[4].fetch_add(waited, Ordering::Relaxed);
-        let cost_key = self.par.as_ref().filter(|p| p.sig != 0 && !done.costs.is_empty()).and_then(|p| Some((p.sig, p.n, *p.firsts.get(i)?)));
+        let cost_key = self.par.as_ref().filter(|p| p.sig != 0 && !done.costs.is_empty()).and_then(|p| Some((p.sig, p.run.n, *p.run.firsts.get(i)?)));
         let mut taken: Option<Box<Unheld>> = None;
         if last {
             taken = self.par.take().and_then(|p| p.unheld);
@@ -7607,8 +7608,8 @@ impl Cp {
                 e.depend_on(seq, false);
             }
             if pr.sig != 0 && !done.costs.is_empty() {
-                if let Some(&first) = pr.firsts.get(i) {
-                    let (sig, n) = (pr.sig, pr.n);
+                if let Some(&first) = pr.run.firsts.get(i) {
+                    let (sig, n) = (pr.sig, pr.run.n);
                     self.note_chunk_costs(sig, n, first, &done.costs);
                 }
             }
@@ -10146,7 +10147,7 @@ impl Cp {
     fn packet(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32) -> Flow {
         let _native = super::native_pass::witness::begin_packet(opcode, at, n + 1);
         let _packet = if opcode == op::DRAW_INDEX_INDIRECT && n == 4 {
-            super::native_pass::packet::begin_draw(at, !self.main_gfx)
+            super::native_pass::packet::begin_draw(at, !self.main_gfx, || self.chunk_cmds as usize)
         } else { None };
         if !obs::history(obs::group::LOWER) {
             return self.packet_body(opcode, h, at, n, p);

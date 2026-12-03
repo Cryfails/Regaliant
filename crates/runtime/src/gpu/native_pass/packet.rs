@@ -3,7 +3,7 @@ use std::cell::{Cell, UnsafeCell};
 use std::fmt::Write as _;
 use std::mem::MaybeUninit;
 use std::sync::{Arc, OnceLock};
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, AtomicU64, Ordering::*};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, AtomicU64, Ordering::*};
 
 use super::readers::pool::DemandZero;
 use crate::mem::{GuestCopyError, WalkArmChoice, WalkArmPolicy, WalkCopyObservation};
@@ -376,6 +376,7 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, si
     for field in &pool.fields { field.reset(); }
     let totals = &pool.totals;
     totals.profile.reset();
+    totals.tallied_walks.store(epoch << 32, Relaxed);
     for counter in [&totals.opened, &totals.sealed, &totals.empty, &totals.members, &totals.readable,
         &totals.unmatched, &totals.freed, &totals.matched, &totals.hash_equal, &totals.hash_different,
         &totals.handed_over, &totals.settled_equal, &totals.settled_different, &totals.pass_missing,
@@ -412,10 +413,15 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, si
 }
 
 pub(super) fn stop() {
-    let active = ACTIVE.swap(0, AcqRel) & WINDOW_BITS;
+    let settings = ACTIVE.load(Acquire);
+    let active = settings & WINDOW_BITS;
     if active == 0 { return; }
-    super::span::GATE.fetch_and(!super::span::PACKET_WALKS, Release);
     let Some(pool) = POOL.get() else { return; };
+    // Sample before disabling capture. A later release can drop the live
+    // count even though it can no longer write its tallies into this window.
+    pool.totals.close_tallies(active);
+    if ACTIVE.compare_exchange(settings, 0, AcqRel, Acquire).is_err() { return; }
+    super::span::GATE.fetch_and(!super::span::PACKET_WALKS, Release);
     for (index, producer) in pool.producers.iter().enumerate() {
         if let Some(mut guard) = producer.claim() && let Some(id) = guard.state().open.take() {
             pool.release(id);
@@ -437,6 +443,10 @@ pub(super) fn stop() {
             }
         }
     }
+}
+
+pub(super) fn tallies_complete(epoch: u64) -> bool {
+    POOL.get().is_none_or(|pool| pool.totals.tallies_complete(epoch))
 }
 
 fn epoch() -> u64 { ACTIVE.load(Relaxed) & WINDOW_BITS }
@@ -702,11 +712,7 @@ impl Slot {
     }
 
     fn read_memory<'a>(&'a self, pool: &'a Pool, walk: &Walk, memory: Memory<'a>) -> Memory<'a> {
-        let memory = memory.with_legacy(walk.legacy_reads);
-        match self.faulted_pages(walk) {
-            Some(pages) => memory.with_armed(pool, walk.epoch, Some(pages)),
-            None => memory,
-        }
+        memory.for_walk(pool, walk, self.faulted_pages(walk))
     }
 }
 
@@ -918,6 +924,11 @@ impl<'a> Memory<'a> {
     }
 
     fn with_legacy(self, legacy: bool) -> Self { Self { legacy, ..self } }
+
+    fn for_walk(self, pool: &'a Pool, walk: &Walk, pages: Option<&'a FaultedPages>) -> Self {
+        let memory = self.with_legacy(walk.legacy_reads);
+        if pages.is_some() { memory.with_armed(pool, walk.epoch, pages) } else { memory }
+    }
 
     fn for_site(&self, pool: &'a Pool, site: ReadSite) -> Self {
         Self { tracking: Some((pool, site)), ..*self }
@@ -2129,12 +2140,41 @@ struct Totals {
     hash_equal: AtomicU64,
     hash_different: AtomicU64,
     handed_over: AtomicU64,
+    tallied_walks: AtomicU64,
+    pending_at_close: AtomicU64,
     settled_equal: AtomicU64,
     settled_different: AtomicU64,
     pass_missing: AtomicU64,
     fully_readable: AtomicU64,
     fully_verified: AtomicU64,
     setup_dropped: AtomicU64,
+}
+
+impl Totals {
+    fn close_tallies(&self, epoch: u64) {
+        if !self.tallies_complete(epoch) {
+            self.pending_at_close.fetch_max(epoch, Release);
+        }
+    }
+
+    fn tallies_complete(&self, epoch: u64) -> bool {
+        let finished = self.tallied_walks.load(Acquire);
+        finished >> 32 == epoch
+            && self.matched.load(Acquire) == u64::from(finished as u32)
+            && self.pending_at_close.load(Acquire) != epoch
+    }
+
+    fn finish_tallies(&self, epoch: u64, walks: u32) {
+        if walks == 0 { return; }
+        let mut word = self.tallied_walks.load(Relaxed);
+        while word >> 32 == epoch {
+            let count = (word as u32).saturating_add(walks);
+            match self.tallied_walks.compare_exchange_weak(word, (epoch << 32) | u64::from(count), Release, Relaxed) {
+                Ok(_) => return,
+                Err(next) => word = next,
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -2249,6 +2289,7 @@ struct SealedLink {
     span: super::span::Sealed,
     overlap: bool,
     execution_hash: AtomicU8,
+    start_seen: AtomicBool,
     next: Option<std::num::NonZeroUsize>,
 }
 
@@ -2268,7 +2309,7 @@ impl PendingBatch {
             } else {
                 sealed.next = kept;
                 kept = Some(reference);
-                pool.totals.matched.fetch_add(1, Relaxed);
+                pool.totals.matched.fetch_add(1, Release);
             }
         }
         self.first = kept;
@@ -2278,7 +2319,7 @@ impl PendingBatch {
         let (ordinal, start, end) = accepted;
         let span = super::span::Sealed::from_packet(ordinal as u32, start..end,
             walk.bounds.cursor..walk.span_end, walk.epoch, walk.producer, walk.serial, walk.count);
-        unsafe { (*pool.slots[id].sealed.get()).write(SealedLink { span, overlap: false, execution_hash: AtomicU8::new(0), next: self.first }); }
+        unsafe { (*pool.slots[id].sealed.get()).write(SealedLink { span, overlap: false, execution_hash: AtomicU8::new(0), start_seen: AtomicBool::new(false), next: self.first }); }
         self.first = Some(link(id));
     }
 
@@ -2317,12 +2358,15 @@ impl Drop for BatchOwner {
     fn drop(&mut self) {
         let pool = &self.pool;
         let mut next = Some(self.first);
+        let mut released = 0;
         let mut tallied = 0;
+        let mut tally_epoch = 0;
         while let Some(reference) = next {
             let id = reference.get() - 1;
             let slot = &pool.slots[id];
             let walk = unsafe { (*slot.walk.get()).assume_init_ref() };
             if epoch() == walk.epoch {
+                tally_epoch = walk.epoch;
                 let members = unsafe { &(&*slot.members.get())[..walk.count] };
                 let runs = unsafe { &(&*slot.runs.get())[..] };
                 if walk.legacy_reads {
@@ -2332,14 +2376,16 @@ impl Drop for BatchOwner {
                     tally_completed_walk(pool, walk.caller_rva, members, runs);
                     pool.totals.profile.note_tally(clock);
                 }
+                tallied += 1;
             }
             let sealed = unsafe { (*slot.sealed.get()).assume_init_read() };
             next = sealed.next;
             drop(sealed);
             pool.release(id);
-            tallied += 1;
+            released += 1;
         }
-        pool.untallied_walks.fetch_sub(tallied, Relaxed);
+        pool.totals.finish_tallies(tally_epoch, tallied);
+        pool.untallied_walks.fetch_sub(released, Relaxed);
         pool.batches_live.fetch_sub(1, AcqRel);
     }
 }
@@ -2371,15 +2417,45 @@ pub(in crate::gpu) struct Origin {
     batch: Arc<BatchOwner>,
     ordinal: usize,
     replay: bool,
-    chunk: Option<(u64, u64)>,
+    chunk: Option<WorkerChunk>,
+}
+
+#[derive(Clone, Copy)]
+struct WorkerChunk {
+    from: u64,
+    to: u64,
+    first_command: usize,
+    commands: usize,
+}
+
+impl WorkerChunk {
+    fn start_bucket(self, command: usize) -> Option<usize> {
+        let index = command.checked_sub(self.first_command)?;
+        if index >= self.commands { return None; }
+        // Index zero has its own row. Quarter zero excludes that index.
+        Some(if index == 0 { 0 } else { 1 + index * 4 / self.commands })
+    }
 }
 
 #[derive(Clone, Copy)]
 #[repr(usize)]
-enum ChunkEvent { WalksSplit, MembersSplit, WorkerStops, Replays }
+enum ChunkEvent {
+    WalksSplit,
+    MembersSplit,
+    WorkerStops,
+    Replays,
+    SplitBoundaries,
+    // Planner decision 24.6 fixes five start buckets, their five split
+    // counts and the main CP count. These are counters, without a queue.
+    AtStart,
+    Q0, Q1, Q2, Q3,
+    SplitAtStart,
+    SplitQ0, SplitQ1, SplitQ2, SplitQ3,
+    MainCp,
+}
 
 impl ChunkEvent {
-    const COUNT: usize = Self::Replays as usize + 1;
+    const COUNT: usize = Self::MainCp as usize + 1;
 }
 
 struct Current {
@@ -2432,14 +2508,34 @@ impl Current {
     fn note_chunk_draw(&self, hit: &DrawHit<'_>) {
         let Some(origin) = &self.origin else { return; };
         let bytes = &hit.sealed.span.walk.bytes;
-        if let Some((from, to)) = origin.chunk
-            && (bytes.start < from || bytes.end > to)
+        if let Some(chunk) = origin.chunk
+            && (bytes.start < chunk.from || bytes.end > chunk.to)
         {
             self.chunk_event(ChunkEvent::MembersSplit);
             if hit.hint.member == 0 { self.chunk_event(ChunkEvent::WalksSplit); }
         }
         if origin.replay && self.last_replay_slot.replace(Some(hit.hint.slot)) != Some(hit.hint.slot) {
             self.chunk_event(ChunkEvent::Replays);
+        }
+    }
+
+    fn note_chunk_start(&self, hint: DrawHint, command: impl FnOnce() -> usize) {
+        let Some(origin) = &self.origin else { return; };
+        if hint.owner != Arc::as_ptr(&origin.batch) as usize { return; }
+        // begin_draw just matched this slot. The same batch still owns it.
+        let slot = &origin.batch.pool.slots[hint.slot];
+        let sealed = unsafe { (*slot.sealed.get()).assume_init_ref() };
+        if let Some(chunk) = origin.chunk {
+            let Some(bucket) = chunk.start_bucket(command()) else { return; };
+            if sealed.start_seen.swap(true, Relaxed) { return; }
+            let counter = &self.chunk[ChunkEvent::AtStart as usize + bucket];
+            counter.set(counter.get() + 1);
+            if sealed.span.walk.bytes.end > chunk.to {
+                let split = &self.chunk[ChunkEvent::SplitAtStart as usize + bucket];
+                split.set(split.get() + 1);
+            }
+        } else if !sealed.start_seen.swap(true, Relaxed) {
+            self.chunk_event(ChunkEvent::MainCp);
         }
     }
 
@@ -2471,6 +2567,10 @@ thread_local! {
 // Active runs without a batch still need a scope for their reach counters.
 pub(in crate::gpu) struct WorkerCapture(Option<Origin>);
 
+impl WorkerCapture {
+    pub(in crate::gpu) fn has_batch(&self) -> bool { self.0.is_some() }
+}
+
 pub(in crate::gpu) fn current_origin() -> Option<WorkerCapture> {
     if epoch() == 0 { return None; }
     Some(WorkerCapture(CURRENT.with_borrow(|current| current.origin.clone())))
@@ -2492,14 +2592,42 @@ impl Origin {
     fn worker(&self) -> BufferGuard { enter_origin(Some(self.clone())) }
 }
 
-pub(in crate::gpu) fn enter_worker_chunk(capture: Option<&WorkerCapture>, from: u64, to: u64) -> Option<BufferGuard> {
+pub(in crate::gpu) fn enter_worker_chunk(
+    capture: Option<&WorkerCapture>, from: u64, to: u64, commands: impl FnOnce() -> usize,
+) -> Option<BufferGuard> {
     let capture = capture?;
     if !active() { return None; }
     let origin = capture.0.clone().map(|mut origin| {
-        origin.chunk = Some((from, to));
+        origin.chunk = Some(WorkerChunk { from, to, first_command: 0, commands: commands() });
         origin
     });
     Some(enter_origin(origin))
+}
+
+pub(in crate::gpu) fn extend_worker_chunk(from: u64, to: u64, first_command: usize, commands: usize) {
+    CURRENT.with_borrow_mut(|current| {
+        if let Some(origin) = &mut current.origin {
+            origin.chunk = Some(WorkerChunk { from, to, first_command, commands });
+        }
+    });
+}
+
+pub(in crate::gpu) fn note_worker_splits(boundaries: &[u64]) {
+    CURRENT.with_borrow(|current| {
+        let Some(origin) = &current.origin else { return; };
+        let mut next = Some(origin.batch.first);
+        let mut hits = 0;
+        while let Some(reference) = next {
+            let slot = &origin.batch.pool.slots[reference.get() - 1];
+            let sealed = unsafe { (*slot.sealed.get()).assume_init_ref() };
+            next = sealed.next;
+            if sealed.span.accepted_ordinal as usize != origin.ordinal { continue; }
+            let bytes = &sealed.span.walk.bytes;
+            hits += boundaries.iter().filter(|&&at| bytes.start < at && at < bytes.end).count() as u64;
+        }
+        let counter = &current.chunk[ChunkEvent::SplitBoundaries as usize];
+        counter.set(counter.get() + hits);
+    });
 }
 
 pub(in crate::gpu) fn note_worker_stop(at: u64) {
@@ -2917,14 +3045,21 @@ impl Drop for DrawScope {
     }
 }
 
-pub(in crate::gpu) fn begin_draw(at: u64, worker: bool) -> Option<DrawScope> {
+pub(in crate::gpu) fn begin_draw(at: u64, worker: bool, command: impl FnOnce() -> usize) -> Option<DrawScope> {
     let active = epoch();
     if active == 0 { return None; }
-    let _cost = PacketTimer::start(Phase::PacketBegin, active);
-    let draw_hint = with_draw(at, DrawLookup::Begin { worker }, None,
-        |hit| (hit.member.consumed.load(Acquire) == 0).then(|| (!hit.walk.legacy_reads).then_some(hit.hint))).flatten()?;
+    let cost = PacketTimer::start(Phase::PacketBegin, active);
+    let (hint, legacy) = with_draw(at, DrawLookup::Begin { worker }, None,
+        |hit| (hit.member.consumed.load(Acquire) == 0).then_some((hit.hint, hit.walk.legacy_reads))).flatten()?;
+    let draw_hint = (!legacy).then_some(hint);
     let current = Lower { at, draw_hint, compared: false, operands: None, initiator: None, decoded: None, bind: [Bind::Absent; 2] };
-    Some(DrawScope(LOWER.with(|lower| lower.replace(Some(current)))))
+    let scope = DrawScope(LOWER.with(|lower| lower.replace(Some(current))));
+    drop(cost);
+
+    if hint.member == 0 {
+        CURRENT.with_borrow(|current| current.note_chunk_start(hint, command));
+    }
+    Some(scope)
 }
 
 pub(in crate::gpu) fn lower_active() -> bool {
@@ -3133,7 +3268,7 @@ fn fields(pool: &Pool, walk: &Walk, member: &Member, run: &Run, lower: Lower, dr
     if let (Ok(raster), Ok(expected), Some(decoded)) = (run.raster, scales, decoded)
         && expected != [decoded.biases[0], decoded.biases[2]]
     {
-        pool.note_bias_example(raster, expected, decoded.biases, walk.epoch, pages);
+        pool.note_bias_example(raster, expected, decoded.biases, walk, pages);
     }
     record(26, scales.map(Value::Pair),
         actual(decoded.map(|d| Value::Pair([d.biases[0], d.biases[2]]))), false);
@@ -3324,12 +3459,11 @@ fn label_old<'a>(field: &str, comparison: &'a str, clean: bool) -> [&'a str; 3] 
 }
 
 impl Pool {
-    fn note_bias_example(&self, raster: RasterValue, expected: [u32; 2], decoded: [u32; 4], epoch: u64, pages: Option<&FaultedPages>) {
+    fn note_bias_example(&self, raster: RasterValue, expected: [u32; 2], decoded: [u32; 4], walk: &Walk, pages: Option<&FaultedPages>) {
         let index = self.examples_used.fetch_add(1, Relaxed);
         self.example_cap.see(index + 1);
         let Some(slot) = self.examples.get(index) else { self.example_cap.hit(); return; };
-        let memory = Memory::current();
-        let memory = if pages.is_some() { memory.with_armed(self, epoch, pages) } else { memory };
+        let memory = Memory::current().for_walk(self, walk, pages);
         let image = crate::jobidle::image_base();
         let template = |offset| memory.read::<12>(image, offset).map(|words| [dword(&words, 0), dword(&words, 8)]);
         slot.write(BiasExample {
@@ -3337,6 +3471,14 @@ impl Pool {
             template_4f0: template(0x27834f0), template_4e0: template(0x27834e0),
         });
     }
+}
+
+fn render_chunks(out: &mut String, label: &str, totals: &Totals, chunk_steal: u64) {
+    let [walks_split, members_split, worker_stops_in_walk, replays_in_walk, splits_in_walk,
+        at_start, q0, q1, q2, q3, split_at_start, split_q0, split_q1, split_q2, split_q3, main_cp] =
+        totals.chunk.each_ref().map(|counter| counter.load(Relaxed));
+    let _ = writeln!(out, "NPASS PACKET_CHUNK label={label} walks_split={walks_split} members_split={members_split} worker_stops_in_walk={worker_stops_in_walk} replays_in_walk={replays_in_walk} chunk_steal={chunk_steal} splits_in_walk={splits_in_walk}");
+    let _ = writeln!(out, "NPASS PACKET_CHUNK_START label={label} at_start={at_start} q0={q0} q1={q1} q2={q2} q3={q3} split_at_start={split_at_start} split_q0={split_q0} split_q1={split_q1} split_q2={split_q2} split_q3={split_q3} main_cp={main_cp}");
 }
 
 fn render_bias_examples(pool: &Pool, label: &str, out: &mut String) {
@@ -3509,9 +3651,7 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, compariso
     let _ = writeln!(out, "NPASS PACKET_MATCH label={label} sealed={walks_sealed} matched={matched} unmatched={unmatched} hash_equal={hash_equal} hash_different={hash_different} handed_over={handed_over}");
     render_bindings(pool, label, out);
     totals.reach.render(label, out);
-    let [walks_split, members_split, worker_stops_in_walk, replays_in_walk] = totals.chunk.each_ref().map(load);
-    let chunk_steal = crate::gpu::tune::chunk_steal();
-    let _ = writeln!(out, "NPASS PACKET_CHUNK label={label} walks_split={walks_split} members_split={members_split} worker_stops_in_walk={worker_stops_in_walk} replays_in_walk={replays_in_walk} chunk_steal={chunk_steal}");
+    render_chunks(out, label, totals, crate::gpu::tune::chunk_steal());
     totals.k2.render(out, label, pool.faulted_pages_cap.peak.load(Relaxed));
     totals.profile.render(out, label);
     render_bias_examples(pool, label, out);
@@ -3983,25 +4123,105 @@ mod tests {
     }
 
     #[test]
+    fn packet_window_remembers_pending_tallies_at_close() {
+        let totals = Totals::default();
+        totals.tallied_walks.store(FIXTURE_EPOCH << 32, Relaxed);
+        totals.matched.store(2, Relaxed);
+        totals.finish_tallies(FIXTURE_EPOCH, 1);
+        totals.close_tallies(FIXTURE_EPOCH);
+        totals.finish_tallies(FIXTURE_EPOCH, 1);
+        assert!(!totals.tallies_complete(FIXTURE_EPOCH));
+
+        totals.tallied_walks.store((FIXTURE_EPOCH + 1) << 32, Relaxed);
+        totals.matched.store(1, Relaxed);
+        totals.finish_tallies(FIXTURE_EPOCH, 1);
+        assert!(!totals.tallies_complete(FIXTURE_EPOCH + 1));
+        totals.finish_tallies(FIXTURE_EPOCH + 1, 1);
+        totals.close_tallies(FIXTURE_EPOCH + 1);
+        assert!(totals.tallies_complete(FIXTURE_EPOCH + 1));
+    }
+
+    #[test]
+    fn packet_example_memory_carries_the_walk_fault_credit_policy() {
+        let pool = Pool::new();
+        let pages = FaultedPages::new();
+        for legacy_reads in [false, true] {
+            let walk = Walk { epoch: FIXTURE_EPOCH, armed_ro_reads: true, legacy_reads, ..Default::default() };
+            let memory = Memory::current().for_walk(&pool, &walk, Some(&pages));
+            let access = memory.k2.unwrap();
+            assert_eq!(access.legacy, legacy_reads);
+            assert_eq!(access.epoch, FIXTURE_EPOCH);
+            assert!(std::ptr::eq(access.pages.unwrap(), &pages));
+        }
+    }
+
+    #[test]
     fn packet_chunk_counts_split_stop_and_replay_with_the_matching_ordinal() {
         let pool = Arc::new(Pool::new());
         let mut pending = PendingBatch::default();
         add_worker_walk(&pool, &mut pending, 201, 0x1000, 2);
         let batch = pending.publish(&pool);
-        let origin = Origin { chunk: Some((0x1000, 0x1014)), ..fixture_origin(&batch) };
+        let origin = Origin { chunk: Some(WorkerChunk { from: 0x1000, to: 0x1014, first_command: 0, commands: 1 }),
+            ..fixture_origin(&batch) };
         let worker = origin.worker();
         let lookup = |at| with_current_draw(at, FIXTURE_EPOCH, DrawLookup::Begin { worker: true }, None,
             |_, walk, _| Ok(walk.hash), |_| ());
         assert_eq!(lookup(0x1000), Some(()));
         note_worker_stop(0x1014);
         note_worker_stop(0x2000);
+        note_worker_splits(&[0x1000, 0x100c, 0x1014, 0x1028, 0x2000]);
         drop(worker);
         let replay = Origin { chunk: None, replay: true, ..origin };
         let _replay = replay.worker();
         assert_eq!(lookup(0x1000), Some(()));
         assert_eq!(lookup(0x1014), Some(()));
         drop(_replay);
-        assert_eq!(pool.totals.chunk.each_ref().map(|counter| counter.load(Relaxed)), [1, 1, 1, 1]);
+        let counts = pool.totals.chunk.each_ref().map(|counter| counter.load(Relaxed));
+        assert_eq!(&counts[..5], &[1, 1, 1, 1, 2]);
+    }
+
+    #[test]
+    fn packet_chunk_start_buckets_use_command_indices_including_extended_shares() {
+        let chunk = WorkerChunk { from: 0x1000, to: 0x2000, first_command: 10, commands: 20 };
+        assert_eq!([9, 10, 11, 14, 15, 20, 25, 29, 30].map(|index| chunk.start_bucket(index)),
+            [None, Some(0), Some(1), Some(1), Some(2), Some(3), Some(4), Some(4), None]);
+    }
+
+    #[test]
+    fn packet_chunk_start_rows_count_once_and_include_main_cp() {
+        let pool = Arc::new(Pool::new());
+        let mut pending = PendingBatch::default();
+        for (which, start) in [0x1000, 0x1040, 0x1080].into_iter().enumerate() {
+            add_worker_walk(&pool, &mut pending, 301 + which as u64, start, 2);
+        }
+        let batch = pending.publish(&pool);
+        let worker = Origin { chunk: Some(WorkerChunk { from: 0x1000, to: 0x1060, first_command: 0, commands: 8 }),
+            ..fixture_origin(&batch) };
+        let scope = worker.worker();
+        let note = |at, index| {
+            let hint = with_current_draw(at, FIXTURE_EPOCH, DrawLookup::Begin { worker: true }, None,
+                |_, walk, _| Ok(walk.hash), |hit| hit.hint).unwrap();
+            CURRENT.with_borrow(|current| current.note_chunk_start(hint, || index));
+        };
+        note(0x1000, 0);
+        note(0x1040, 6);
+        note(0x1040, 6);
+        drop(scope);
+        let main = Origin { chunk: None, ..worker };
+        let scope = main.worker();
+        note(0x1040, 0);
+        note(0x1080, 0);
+        drop(scope);
+
+        let mut out = String::new();
+        render_chunks(&mut out, "K2T", &pool.totals, 17);
+        assert!(out.lines().next().unwrap().ends_with("chunk_steal=17 splits_in_walk=0"));
+        assert_eq!(out.lines().nth(1).unwrap(),
+            "NPASS PACKET_CHUNK_START label=K2T at_start=1 q0=0 q1=0 q2=0 q3=1 split_at_start=0 split_q0=0 split_q1=0 split_q2=0 split_q3=1 main_cp=1");
+        out.clear();
+        render_chunks(&mut out, "R", &Totals::default(), 20);
+        assert_eq!(out.lines().nth(1).unwrap(),
+            "NPASS PACKET_CHUNK_START label=R at_start=0 q0=0 q1=0 q2=0 q3=0 split_at_start=0 split_q0=0 split_q1=0 split_q2=0 split_q3=0 main_cp=0");
     }
 
     #[test]

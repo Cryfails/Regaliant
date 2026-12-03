@@ -158,6 +158,9 @@ pub struct Run {
     pub(super) handover_bounds: bool,
     pub(super) native_origin: Option<super::native_pass::span::Invocation>,
     pub(super) packet_origin: Option<super::native_pass::packet::WorkerCapture>,
+    /// The planner's existing command indices, also used by main to fold recording costs.
+    pub(super) firsts: Vec<usize>,
+    pub(super) n: usize,
     /// Chunk i: its start state (taken by the worker that records it), its
     /// first packet and the packet after it.
     chunks: Vec<(Mutex<Option<Box<ChunkState>>>, u64, u64)>,
@@ -425,6 +428,7 @@ struct Share {
     from: u64,
     to: u64,
     state: Mutex<Option<Box<ChunkState>>>,
+    commands: usize,
 }
 
 /// What the shares committed so far add up to, in program order: their per-command costs, writes,
@@ -449,12 +453,13 @@ impl Steal {
 /// The share boundaries of what a chunk has left (`tune chunk_steal`): its commands' ends from
 /// where it is (`ends`) split into `p` + 1 shares of equal command counts; the starts of shares
 /// 1..=p (each the end of a command, as the planner's chunk starts).
-fn share_starts(ends: &[u64], p: usize) -> Vec<u64> {
+/// Also return the command count of each share before the final remainder.
+fn share_starts(ends: &[u64], p: usize) -> (Vec<u64>, usize) {
     let q = ends.len() / (p + 1);
     if p == 0 || q == 0 {
-        return Vec::new();
+        return (Vec::new(), 0);
     }
-    (1..=p).map(|j| ends[j * q - 1]).collect()
+    ((1..=p).map(|j| ends[j * q - 1]).collect(), q)
 }
 
 /// A worker's chunk while it records (`Cp::run_chunk`; `tune chunk_steal`): past its budget (the
@@ -513,13 +518,13 @@ impl Splitter {
         let (min_rest, min_share) = ((hz * 150e-6) as u64, (hz * 60e-6) as u64);
         let idle = self.run.idle.load(Ordering::Acquire);
         let p = idle.min(MAX_STOLEN).min((rest / min_share.max(1)).saturating_sub(1) as usize).min((ends.len() / 2).saturating_sub(1));
-        let starts = share_starts(&ends, p);
+        let (starts, share_commands) = share_starts(&ends, p);
         if rest < min_rest || starts.is_empty() {
             STEAL[10].fetch_add(1, Ordering::Relaxed);
             return None;
         }
         let mut shares = Vec::with_capacity(starts.len() + 1);
-        shares.push(Share { from: cur, to: starts[0], state: Mutex::new(None) });
+        shares.push(Share { from: cur, to: starts[0], state: Mutex::new(None), commands: share_commands });
         let mut st = st;
         let mut at = cur;
         for (j, &s) in starts.iter().enumerate() {
@@ -527,8 +532,11 @@ impl Splitter {
                 return None;
             }
             at = s;
-            let end = starts.get(j + 1).copied().unwrap_or(to);
-            shares.push(Share { from: s, to: end, state: Mutex::new(Some(Box::new(st.clone()))) });
+            let (end, commands) = starts.get(j + 1).map_or_else(
+                || (to, ends.len() - (j + 1) * share_commands),
+                |&end| (end, share_commands),
+            );
+            shares.push(Share { from: s, to: end, state: Mutex::new(Some(Box::new(st.clone()))), commands });
         }
         let steal = Arc::new(Steal::new(self.t0, shares));
         if self.run.steals[self.i].set(steal.clone()).is_err() {
@@ -539,6 +547,9 @@ impl Splitter {
         STEAL[0].fetch_add(1, Ordering::Relaxed);
         STEAL[1].fetch_add(starts.len() as u64, Ordering::Relaxed);
         self.run.steal_notify();
+        if self.run.packet_origin.as_ref().is_some_and(|capture| capture.has_batch()) {
+            super::native_pass::packet::note_worker_splits(&starts);
+        }
         Some(starts[0])
     }
 
@@ -548,12 +559,16 @@ impl Splitter {
 
     /// At the end of this recording's shares: the next share's end when no idle recorder took
     /// it (merged into this recording), else None.
-    pub fn extend(&mut self) -> Option<u64> {
+    pub fn extend(&mut self, first_command: usize) -> Option<u64> {
         let s = self.steal.as_ref()?;
         let nx = self.last + 1;
         if nx < s.shares.len() && s.claim[nx].compare_exchange(SHARE_OPEN, SHARE_MERGED, Ordering::AcqRel, Ordering::Acquire).is_ok() {
             self.last = nx;
-            s.shares[nx].state.lock().take();
+            let next = &s.shares[nx];
+            next.state.lock().take();
+            if self.run.packet_origin.as_ref().is_some_and(|capture| capture.has_batch()) {
+                super::native_pass::packet::extend_worker_chunk(next.from, next.to, first_command, next.commands);
+            }
             STEAL[3].fetch_add(1, Ordering::Relaxed);
             return Some(s.shares[nx].to);
         }
@@ -578,6 +593,15 @@ pub fn new_run_id() -> u64 {
 }
 
 impl Run {
+    pub(super) fn chunk_commands(&self, chunk: usize, share: usize) -> usize {
+        if share != 0 {
+            return self.steals[chunk].get().map_or(0, |steal| steal.shares[share].commands);
+        }
+        self.firsts.get(chunk).map_or(0, |&first| {
+            self.firsts.get(chunk + 1).copied().unwrap_or(self.n) - first
+        })
+    }
+
     /// The run of `chunks` ([start state, first packet, end]).
     pub fn new(chunks: Vec<(Box<ChunkState>, u64, u64)>) -> Run {
         let n = chunks.len();
@@ -592,6 +616,8 @@ impl Run {
             handover_bounds: false,
             native_origin: None,
             packet_origin: None,
+            firsts: Vec::new(),
+            n: 0,
             chunks: chunks.into_iter().map(|(s, a, b)| (Mutex::new(Some(s)), a, b)).collect(),
             next: AtomicUsize::new(0),
             turn: AtomicUsize::new(0),
@@ -2614,28 +2640,28 @@ mod tests {
     #[test]
     fn par_share_starts_equal_counts() {
         let ends: Vec<u64> = (1..=10).map(|k| k * 0x10).collect();
-        assert_eq!(share_starts(&ends, 1), vec![0x50]);
-        assert_eq!(share_starts(&ends, 3), vec![0x20, 0x40, 0x60]);
-        assert!(share_starts(&ends, 0).is_empty());
-        assert!(share_starts(&ends[..2], 3).is_empty());
+        assert_eq!(share_starts(&ends, 1), (vec![0x50], 5));
+        assert_eq!(share_starts(&ends, 3), (vec![0x20, 0x40, 0x60], 2));
+        assert!(share_starts(&ends, 0).0.is_empty());
+        assert!(share_starts(&ends[..2], 3).0.is_empty());
     }
 
     #[test]
     fn par_steal_share_claimed_once() {
         let run = Arc::new(Run::new(Vec::new()));
-        let shares = (0..4u64).map(|b| Share { from: b * 16, to: b * 16 + 16, state: Mutex::new(None) }).collect();
+        let shares = (0..4u64).map(|b| Share { from: b * 16, to: b * 16 + 16, state: Mutex::new(None), commands: 1 }).collect();
         let s = Arc::new(Steal::new(0, shares));
         // (The chunk's own recording at the end of share 0; an idle recorder took share 2.)
         let mut own = Splitter::share(run.clone(), 0, s.clone(), 0);
         assert!(s.claim[2].compare_exchange(SHARE_OPEN, SHARE_TAKEN, Ordering::AcqRel, Ordering::Acquire).is_ok());
-        assert_eq!(own.extend(), Some(32));
+        assert_eq!(own.extend(1), Some(32));
         assert_eq!(own.last, 1);
-        assert_eq!(own.extend(), None);
+        assert_eq!(own.extend(1), None);
         // (The idle recorder of share 2 merges share 3, which no one took.)
         let mut thief = Splitter::share(run.clone(), 0, s.clone(), 2);
-        assert_eq!(thief.extend(), Some(64));
+        assert_eq!(thief.extend(1), Some(64));
         assert_eq!(thief.last, 3);
-        assert_eq!(thief.extend(), None);
+        assert_eq!(thief.extend(1), None);
         assert!(s.claim.iter().all(|c| c.load(Ordering::Acquire) != SHARE_OPEN));
     }
 

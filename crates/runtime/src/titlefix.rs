@@ -6,7 +6,7 @@
 //! logged, and `DS_TITLEFIX=0` turns them all off (to investigate the
 //! underlying problem).
 
-use crate::gpu::native_observe::{self as obs, group};
+use crate::gpu::native_observe::{self as obs, group, visibility as vis};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 type HookHandler = extern "sysv64" fn(*const u64, u32);
@@ -1009,6 +1009,49 @@ mod observe_tests {
         install_title_then_native(&mut patcher, title, Some(native));
     }
 
+
+    #[test]
+    fn native_pass_title_fix_failure_stops_only_prepared_boots() {
+        use crate::patch::Patcher;
+
+        const CHILD: &str = "NPASS_TITLE_FIX_FAILURE_TEST";
+        const TEST: &str = concat!(module_path!(), "::native_pass_title_fix_failure_stops_only_prepared_boots");
+        if std::env::var_os(CHILD).is_some() {
+            let mut image = [0x90; 32];
+            let mut trampoline = [0; 256];
+            let mut patcher = Patcher {
+                image: &mut image, base: 0x1000, tls_slot_disp: 0, tramp_base: 0x2000,
+                tramp: &mut trampoline, tramp_used: 0, hook_allocator: None, native_arena: None,
+            };
+            let prepared = crate::gpu::native_pass::requested_at_boot();
+            let (expected, installed) = apply_title_fixes(&mut patcher, &[], false, prepared);
+            assert!(expected > 0);
+            assert_eq!(installed, 0);
+            return;
+        }
+
+        // The libtest filter omits the binary crate's name.
+        let (_, test) = TEST.split_once("::").unwrap();
+        let exe = std::env::current_exe().unwrap();
+        for hooks in ["1", "0"] {
+            let result = std::process::Command::new(&exe)
+                .args(["--exact", test, "--nocapture"])
+                .env(CHILD, "1")
+                .env_remove("DS_NATIVE_PASS")
+                .env("DS_NATIVE_PASS_HOOKS", hooks)
+                .output().unwrap();
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            let first = " E: title fix 'collision mesh unload keeps a slot index': unexpected bytes at eboot+0xd5372 (another title version?); not applied";
+            assert!(stderr.contains(first), "{stderr}");
+            if hooks == "1" {
+                assert_eq!(result.status.code(), Some(crate::EXIT_START as i32));
+                assert_eq!(stderr.lines().filter(|line| line.contains(" E: title fix ")).count(), 1, "{stderr}");
+            } else {
+                assert!(result.status.success(), "{stderr}");
+            }
+        }
+    }
+
 }
 
 const NATIVE_PASS_SITES: [(u64, usize, u64); 2] = [
@@ -1169,15 +1212,16 @@ fn install_native_pass_fam2(
 /// Applies the fixes to the main executable (`ranges`: its functions, for
 /// inserted code).
 pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
-    use crate::gpu::native_observe::visibility as vis;
-
     let observe_boot = crate::gpu::native_observe::boot_level() != 0;
+    let native_boot = crate::gpu::native_pass::requested_at_boot();
     if observe_boot {
         vis::set_title_image(p.base, p.image.len() as u64);
     }
     if std::env::var("DS_TITLEFIX").ok().as_deref() == Some("0") {
-        if crate::gpu::native_pass::requested_at_boot() {
-            crate::gpu::native_pass::reject_site(NATIVE_PASS_SITES[0].0, "DS_TITLEFIX=0");
+        if native_boot {
+            title_fix_failure(native_boot, format_args!(
+                "title fixes off (DS_TITLEFIX=0) reason=\"native pass requires title fixes\""
+            ));
         }
         if observe_boot {
             let sites = FIXES.iter().filter_map(|f| match &f.change {
@@ -1197,8 +1241,7 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
     if observe_boot {
         crate::gpu::native_observe::upper::prepare_callers(p.base, p.image, ranges);
     }
-    let native = crate::gpu::native_pass::requested_at_boot().then(|| prepare_native_pass(p.image_view()));
-    let native_boot = native.is_some();
+    let native = native_boot.then(|| prepare_native_pass(p.image_view()));
     install_title_then_native(p, |p| apply_title_fixes(p, ranges, observe_boot, native_boot),
         native.map(|result| move |p: &mut crate::patch::Patcher| match result {
             Ok(plan) => install_native_pass(p, ranges, plan),
@@ -1227,6 +1270,15 @@ fn install_title_then_native(
         p.begin_native_arena();
         install_native(p);
         p.finish_native_arena();
+    }
+}
+
+fn title_fix_failure(native_boot: bool, message: std::fmt::Arguments<'_>) {
+    crate::error!("{message}");
+    if native_boot {
+        // The error logger flushes this line. Exit here, before any native
+        // site installs and before the loader can start the title.
+        std::process::exit(crate::EXIT_START as i32);
     }
 }
 
@@ -1266,7 +1318,9 @@ fn apply_title_fixes(
             None => p.image.get(f.offset..f.offset + f.from.0).map(fnv1a),
         };
         if actual_hash != Some(f.from.1) {
-            crate::warn!("title fix '{}': unexpected bytes at eboot+{:#x} (another title version?); not applied", f.name, f.offset);
+            title_fix_failure(native_boot, format_args!(
+                "title fix '{}': unexpected bytes at eboot+{:#x} (another title version?); not applied", f.name, f.offset
+            ));
             sites.extend(site);
             continue;
         }
@@ -1344,7 +1398,9 @@ fn apply_title_fixes(
                 crate::info!("title fix '{}' at eboot+{:#x} ({}): {}", f.name, f.offset, f.kind, f.why);
             }
             Ok(()) => {}
-            Err(e) => crate::warn!("title fix '{}' at eboot+{:#x}: {e}; not applied", f.name, f.offset),
+            Err(e) => title_fix_failure(native_boot, format_args!(
+                "title fix '{}' at eboot+{:#x}: {e}; not applied", f.name, f.offset
+            )),
         }
     }
     if observe_boot {

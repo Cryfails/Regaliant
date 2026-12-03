@@ -25565,6 +25565,11 @@ impl Exec {
         if super::tune::skip_read_waits() {
             return false;
         }
+        self.sync_for_stage_enabled(reads, why)
+    }
+
+    #[inline]
+    fn sync_for_stage_enabled(&mut self, reads: &[(u64, u64)], why: usize) -> bool {
         if !laps() {
             return self.sync_for(reads, why);
         }

@@ -29,6 +29,7 @@ pub(super) mod rank;
 mod runs;
 pub(super) mod span;
 pub(crate) mod statefn;
+mod viewport;
 
 pub(crate) use span::{
     ACTIVE_WALKS, ADMISSION, GATE, ORDER_WALKS, PACKET_WALKS, WITNESSES, indexed_issue, SubmitEntry, WriterKind, cancel_fiber, handover_active, patch_mode, exposed_payload_address, exposed_payload_range, gate_address, reserve_sh_values,

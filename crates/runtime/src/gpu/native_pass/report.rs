@@ -226,6 +226,7 @@ struct ArmOptions {
     setters: bool,
     preset_hook: bool,
     armed_ro_reads: bool,
+    refuse_armed: bool,
     view: Option<u32>,
 }
 
@@ -247,6 +248,7 @@ impl ArmOptions {
                 "setters" => options.setters = true,
                 "preset_hook" => options.preset_hook = true,
                 "armed_ro_reads" => options.armed_ro_reads = true,
+                "refuse_armed" => options.refuse_armed = true,
                 word if word.starts_with("view=") => {
                     options.view = Some(word[5..].parse().map_err(|_| USAGE)?);
                 }
@@ -258,7 +260,8 @@ impl ArmOptions {
 
     fn packet_options(mut self, label: &str) -> Result<Self, &'static str> {
         if (self.preset_hook || self.armed_ro_reads) && !packet_label(label) { return Err(USAGE); }
-        self.armed_ro_reads |= label == "K2";
+        if self.refuse_armed && (label != "K" || self.armed_ro_reads) { return Err(USAGE); }
+        self.armed_ro_reads = packet_label(label) && !self.refuse_armed;
         Ok(self)
     }
 
@@ -449,7 +452,7 @@ pub(super) fn readers_off(finish: impl FnOnce()) {
 }
 
 pub(crate) const USAGE: &str =
-    "usage: npass reset | npass arm <X|A|H|E1|A2|K|K2|L|A3|P|A4|O1|O2|O3|S> <8|128> [seal_order=<0|1>] [cull_join=<0|1>] [lower_draw] [fam2_rows] [draw_sites=<0|1>] [reader_proof=<0|1>] [setters] [preset_hook] [armed_ro_reads] [view=<n>] | npass report | npass switch stream_receipts <0|1> | npass fault_shadow <0|1>";
+    "usage: npass reset | npass arm <X|A|H|E1|A2|K|K2|L|A3|P|A4|O1|O2|O3|S> <8|128> [seal_order=<0|1>] [cull_join=<0|1>] [lower_draw] [fam2_rows] [draw_sites=<0|1>] [reader_proof=<0|1>] [setters] [preset_hook] [armed_ro_reads|refuse_armed] [view=<n>] | npass report | npass switch stream_receipts <0|1> | npass fault_shadow <0|1>";
 
 fn require_measurement() -> Result<(), &'static str> {
     if flightrec::measurement_owned_by(flightrec::MeasurementOwner::NativePass) {
@@ -1098,17 +1101,21 @@ mod tests {
     }
 
     #[test]
-    fn k2_is_k_with_armed_ro_reads() {
+    fn packet_defaults_to_armed_reads_with_a_k_only_refusal_override() {
         let (_, level, rcs, sample, reader_capture, disables) = arm_settings("K").unwrap();
         assert_eq!(arm_settings("K2"), Some(("K2", level, rcs, sample, reader_capture, disables)));
         for label in ["K", "K2"] {
             assert!(packet_only_label(label));
             assert!(packet_label(label));
         }
-        for label in ["K", "L", "A"] {
-            assert!(!ArmOptions::default().packet_options(label).unwrap().armed_ro_reads);
+        for label in ["K", "K2", "L"] {
+            assert!(ArmOptions::default().packet_options(label).unwrap().armed_ro_reads);
         }
-        assert!(ArmOptions::default().packet_options("K2").unwrap().armed_ro_reads);
+        assert!(!ArmOptions::default().packet_options("A").unwrap().armed_ro_reads);
+        let refuse = ArmOptions::parse(["refuse_armed"]).unwrap();
+        assert!(!refuse.packet_options("K").unwrap().armed_ro_reads);
+        for label in ["K2", "L", "A"] { assert!(refuse.packet_options(label).is_err()); }
+        assert!(ArmOptions::parse(["armed_ro_reads", "refuse_armed"]).unwrap().packet_options("K").is_err());
         let explicit = ArmOptions::parse(["armed_ro_reads"]).unwrap();
         assert!(explicit.packet_options("K").unwrap().armed_ro_reads);
         assert!(explicit.packet_options("A").is_err());

@@ -499,8 +499,19 @@ fn normalize_view(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), C
     })
 }
 
-fn return_view(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), CaptureFailure> {
+fn view_replacement(args: &HookArgs<'_>, run: impl FnOnce() -> Result<(), Loss>) -> Result<(), CaptureFailure> {
     view_observation(args, || {
+        run().inspect_err(|_| {
+            if let Some(book) = VIEWS.get() {
+                // The title may already have replaced this object at the same address.
+                let _ = book.retire(args.gpr(3), args.epoch, mapping());
+            }
+        })
+    })
+}
+
+fn return_view(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), CaptureFailure> {
+    view_replacement(args, || {
         let book = views()?;
         let frame = args.gpr(5);
         let producer = span::producer();
@@ -537,7 +548,7 @@ fn return_view(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), Capt
 }
 
 fn publish_color(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), CaptureFailure> {
-    view_observation(args, || {
+    view_replacement(args, || {
         let map = mapping();
         if args.gpr(0) as u32 != 0 {
             return Ok(());
@@ -554,7 +565,7 @@ fn publish_color(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), Ca
 }
 
 fn publish_depth(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), CaptureFailure> {
-    view_observation(args, || {
+    view_replacement(args, || {
         let map = mapping();
         if args.gpr(0) as u32 != 0 {
             return Ok(());

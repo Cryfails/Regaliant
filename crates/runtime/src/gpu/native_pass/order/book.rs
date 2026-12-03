@@ -48,10 +48,10 @@ impl Tickets {
     }
 
     fn reserve(&self, epoch: u64, shard: usize) -> Option<u64> {
-        let next = self.next[shard].0.fetch_add(1, Relaxed);
-        let index = u64::from(next as u32) + 1;
-        (next >> 32 == epoch && index <= self.per_shard as u64)
-            .then_some(next | ((shard as u64) << SHARD_SHIFT)).map(|ticket| ticket + 1)
+        let next = self.next[shard].0.fetch_update(Relaxed, Relaxed, |word| {
+            (word >> 32 == epoch && (word as u32 as usize) < self.per_shard).then_some(word + 1)
+        }).ok()?;
+        Some((next | ((shard as u64) << SHARD_SHIFT)) + 1)
     }
 
     fn visit(&self, epoch: u64, mut visit: impl FnMut(u64)) {

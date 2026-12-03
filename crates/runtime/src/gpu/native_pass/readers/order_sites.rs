@@ -108,7 +108,7 @@ fn return_site(stack: u64) -> Option<u64> {
 fn submit(args: &HookArgs<'_>) -> Result<bool, Loss> {
     let epoch = args.epoch;
     let rbp = args.gpr(5);
-    let (route, object, packet) = match args.site {
+    let (route, object, packet, encoder) = match args.site {
         0x911ca9 | 0x911daa => {
             let caller = return_site(rbp.checked_add(8).ok_or(Loss::Mapping)?)
                 .ok_or(Loss::Mapping)?;
@@ -117,17 +117,17 @@ fn submit(args: &HookArgs<'_>) -> Result<bool, Loss> {
                 (0x911daa, 0xa1896c) => (Route::FinalDcb, args.gpr(3)),
                 _ => return Ok(false),
             };
-            (route, order::word(encoder).ok_or(Loss::Mapping)?, rbp.checked_sub(0x60))
+            (route, order::word(encoder).ok_or(Loss::Mapping)?, rbp.checked_sub(0x60), encoder)
         }
         _ => {
             let rsp = args.entry_rsp().ok_or(Loss::Mapping)?;
             if return_site(rsp).ok_or(Loss::Mapping)? != 0xa1892c { return Ok(false); }
-            (Route::Acb, args.gpr(7), rsp.checked_sub(40))
+            (Route::Acb, args.gpr(7), rsp.checked_sub(40), 0)
         }
     };
     let packet = packet.ok_or(Loss::Mapping)?;
     // A rejected attempt is counted by the order book, not a setter loss.
-    Ok(order::submit_route(epoch, route, object, packet).is_some())
+    Ok(order::submit_route(epoch, route, object, packet, encoder).is_some())
 }
 
 fn fork(args: &HookArgs<'_>) -> Result<bool, Loss> {

@@ -220,7 +220,7 @@ impl Lifetime {
 
 struct Encoder<T> {
     seen: Observation,
-    loss_serial: u64,
+    loss_serial: u32,
     mark_index: usize,
     mark_at_begin: u64,
     invalid: Option<Loss>,
@@ -300,6 +300,7 @@ impl<T: Clone + Default> Book<T> {
         for mark in &self.marks {
             mark.encoder.store(0, Relaxed);
         }
+        self.loss.store(epoch << 32, Release);
         self.census.prepare(epoch);
     }
 
@@ -342,8 +343,22 @@ impl<T: Clone + Default> Book<T> {
             // If the directory is exhausted for this address, it also
             // refuses every attempt to open that encoder.
         } else {
-            self.loss.fetch_add(1, AcqRel);
+            let _ = self.loss.fetch_update(AcqRel, Relaxed, |word| {
+                let armed = word >> 32;
+                if armed == epoch {
+                    (word as u32 != u32::MAX).then_some(word + 1)
+                } else if armed < epoch {
+                    Some((epoch << 32) | 1)
+                } else {
+                    None
+                }
+            });
         }
+    }
+
+    fn unknown_loss(&self, epoch: u64) -> u32 {
+        let word = self.loss.load(Acquire);
+        if word >> 32 == epoch { word as u32 } else { 0 }
     }
 
     fn no_mark_cell(&self, epoch: u64) -> Failure {
@@ -387,7 +402,7 @@ impl<T: Clone + Default> Book<T> {
         let generation = self.sequence.fetch_add(1, Relaxed);
         let unset = if started { NO_SETTER } else { UNKNOWN_SINCE_ENABLE };
         Ok(Encoder {
-            seen: now, loss_serial: self.loss.load(Acquire), mark_index,
+            seen: now, loss_serial: self.unknown_loss(now.epoch), mark_index,
             mark_at_begin: if started { mark } else { 0 }, invalid: None,
             state: Snapshot { generation, sequence: generation, unset, data: T::default() },
         })
@@ -406,6 +421,16 @@ impl<T: Clone + Default> Book<T> {
             self.census.created(now.epoch);
             Ok(())
         })
+    }
+
+    fn lifetime(&self, epoch: u64, encoder: u64, cb: u64) -> Result<Option<Lifetime>, Failure> {
+        let index = (hash(encoder) >> (64 - ENCODER_BUCKETS.ilog2())) as usize;
+        self.slots[index].try_update(|slots| {
+            let entry = slots.iter().flatten().find(|entry| {
+                entry.seen.epoch == epoch && entry.seen.encoder == encoder && entry.seen.cb == cb
+            })?;
+            Some(Lifetime::new(epoch, encoder, cb, entry.state.generation))
+        }).ok_or_else(|| Loss::Busy.into())
     }
 
     fn retire(&self, ticket: Lifetime) -> Result<(), Failure> {
@@ -442,7 +467,7 @@ impl<T: Clone + Default> Book<T> {
                 return Err(Failure { why, first: false });
             }
             let mark = self.marks[entry.mark_index].seen.load(Acquire);
-            let result = if entry.loss_serial != self.loss.load(Acquire)
+            let result = if entry.loss_serial != self.unknown_loss(now.epoch)
                 || (mark >> 32 == now.epoch && mark != entry.mark_at_begin)
             {
                 Err(Failure { why: Loss::MissedObservation, first: false })
@@ -532,6 +557,16 @@ pub(super) fn begin_generation(encoder: u64, epoch: u64) -> Result<(), Failure> 
         return Err(Loss::Encoder.into());
     }
     book.begin_generation(Observation { epoch, encoder, cb: 0, mapping, producer: 0 })
+}
+
+pub(in crate::gpu::native_pass) fn submit_lifetime(epoch: u64, encoder: u64, cb: u64) -> Option<Lifetime> {
+    if encoder == 0 || cb == 0 || sites::epoch_relaxed() != epoch {
+        return None;
+    }
+    BOOK.get()?.lifetime(epoch, encoder, cb).unwrap_or_else(|failure| {
+        super::metrics::note_loss(epoch, failure.why, 0);
+        None
+    })
 }
 
 pub(in crate::gpu::native_pass) fn retire(ticket: Lifetime) {
@@ -758,6 +793,19 @@ mod tests {
         assert_eq!(failure.why, Loss::Full);
         assert_eq!(frozen.values().as_deref(), Some(&1));
         assert_eq!(snapshot(&book, AT), Err(Loss::Full));
+    }
+
+    #[test]
+    fn a_late_unknown_loss_does_not_poison_the_next_arm() {
+        let book = Book::<u64>::new();
+        book.prepare(7);
+        book.invalidate(7, None);
+        assert_eq!(book.unknown_loss(7), 1);
+        book.prepare(8);
+        book.invalidate(7, None);
+        assert_eq!(book.unknown_loss(8), 0);
+        book.invalidate(8, None);
+        assert_eq!(book.unknown_loss(8), 1);
     }
 
     #[test]

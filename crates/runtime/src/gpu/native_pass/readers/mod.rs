@@ -12,7 +12,7 @@ pub(super) use sites::{arm, end, registry, stop, MAX_EPOCH, MAX_SITES, DEFAULT_O
 pub(super) use sites::{capture_registration, render_registration, render_registration_load};
 pub(super) use state::Loss;
 pub(super) use state::{book_counts, fixed_counts, prepare as prepare_book};
-pub(super) use state::{Lifetime, retire};
+pub(super) use state::{Lifetime, submit_lifetime, retire};
 use super::cost::reader::{self as metrics, Phase, PhaseTimer};
 
 use sites::{Abi, Fingerprint, HookArgs, Site, Sites};

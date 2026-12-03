@@ -212,13 +212,16 @@ pub(crate) struct Attempt {
     packet: u64,
     base: u64,
     words: u32,
+    reader: Option<super::super::readers::Lifetime>,
 }
 
 thread_local! {
     static PENDING: Cell<Option<Attempt>> = const { Cell::new(None) };
 }
 
-pub(in crate::gpu::native_pass) fn submit_route(epoch: u64, route: Route, object: u64, packet: u64) -> Option<()> {
+pub(in crate::gpu::native_pass) fn submit_route(
+    epoch: u64, route: Route, object: u64, packet: u64, encoder: u64,
+) -> Option<()> {
     let book = BOOK.get()?;
     if let Some(stale) = PENDING.replace(None).filter(|a| a.epoch == epoch) {
         book.reject(epoch, stale.route);
@@ -253,7 +256,10 @@ pub(in crate::gpu::native_pass) fn submit_route(epoch: u64, route: Route, object
         }
         let words = u32::try_from(cursor.checked_sub(base)? / 4).ok()?;
         if words == 0 || words > 0xfffff { return None; }
-        Some(Attempt { epoch, generation, route, queue, producer: super::super::span::producer()?, packet, base, words })
+        // Keep the exact reader generation alongside the order generation.
+        // Neither an address reuse nor a newer field version can replace it.
+        let reader = super::super::readers::submit_lifetime(epoch, encoder, object);
+        Some(Attempt { epoch, generation, route, queue, producer: super::super::span::producer()?, packet, base, words, reader })
     })();
     if let Some(attempt) = attempt {
         PENDING.set(Some(attempt));
@@ -311,7 +317,12 @@ pub(in crate::gpu::native_pass) fn accept(
     } else {
         None
     };
-    if accepted.is_none() {
+    if accepted.is_some() {
+        if let Some(reader) = attempt.reader {
+            let _timer = PhaseTimer::start(Phase::Retire, reader.epoch);
+            super::super::readers::retire(reader);
+        }
+    } else {
         let _ = SEAL_DROPS.fetch_update(Relaxed, Relaxed, |count| {
             (count >> 32 == attempt.epoch && count as u32 != u32::MAX).then(|| count + 1)
         });

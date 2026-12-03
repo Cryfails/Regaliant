@@ -47,19 +47,25 @@ const LINKS: usize = 2;
 const PATH_THREAD: usize = PATHS.len() * THREADS.len();
 
 static ACTIVE: AtomicU64 = AtomicU64::new(0);
-static COUNTER_EPOCH: AtomicU64 = AtomicU64::new(0);
+// Only the control thread publishes. Title producers can share the pointer
+// concurrently. Recorders already have it in the accepted issue.
+static PUBLISHED: parking_lot::RwLock<Option<(u64, Arc<Counters>)>> =
+    parking_lot::RwLock::new(None);
 static CUT_CPU: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static CUT_ARMED: AtomicBool = AtomicBool::new(false);
-static CAPTURED: AtomicU64 = AtomicU64::new(0);
-static MATCHED: AtomicU64 = AtomicU64::new(0);
-static ISSUE_DROPS: AtomicU64 = AtomicU64::new(0);
-static ADDRESS_PEAK: AtomicU64 = AtomicU64::new(0);
-static ISSUE_PEAK: AtomicU64 = AtomicU64::new(0);
-static LINK_DROPS: AtomicU64 = AtomicU64::new(0);
-static LINK_PEAK: AtomicU64 = AtomicU64::new(0);
-static UNPUBLISHED_ORIGINS: AtomicU64 = AtomicU64::new(0);
-static PENDING_LINKS: AtomicU64 = AtomicU64::new(0);
-static COUNTS: [Rows; PATH_THREAD] = [const { Rows::new() }; PATH_THREAD];
+#[derive(Default)]
+pub(super) struct Counters {
+    captured: AtomicU64,
+    matched: AtomicU64,
+    issue_drops: AtomicU64,
+    address_peak: AtomicU64,
+    issue_peak: AtomicU64,
+    link_drops: AtomicU64,
+    link_peak: AtomicU64,
+    unpublished_origins: AtomicU64,
+    pending_links: AtomicU64,
+    rows: [Rows; PATH_THREAD],
+}
 
 #[derive(Clone, Copy, Default)]
 struct Measure {
@@ -71,6 +77,7 @@ struct Measure {
     samples: [u64; SEGMENTS],
     sample_ticks: [u64; SEGMENTS],
 }
+#[derive(Default)]
 struct Rows {
     attempts: AtomicU64,
     ticks: AtomicU64,
@@ -83,36 +90,6 @@ struct Rows {
     sample_ticks: [AtomicU64; SEGMENTS],
 }
 impl Rows {
-    const fn new() -> Self {
-        Self {
-            attempts: AtomicU64::new(0),
-            ticks: AtomicU64::new(0),
-            replays: AtomicU64::new(0),
-            failed: AtomicU64::new(0),
-            members: AtomicU64::new(0),
-            discarded: AtomicU64::new(0),
-            reached: [const { AtomicU64::new(0) }; SEGMENTS],
-            samples: [const { AtomicU64::new(0) }; SEGMENTS],
-            sample_ticks: [const { AtomicU64::new(0) }; SEGMENTS],
-        }
-    }
-    fn clear(&self) {
-        for a in [
-            &self.attempts,
-            &self.ticks,
-            &self.replays,
-            &self.failed,
-            &self.members,
-            &self.discarded,
-        ]
-        .into_iter()
-        .chain(&self.reached)
-        .chain(&self.samples)
-        .chain(&self.sample_ticks)
-        {
-            a.store(0, Relaxed);
-        }
-    }
     fn add(&self, m: Measure) {
         for (to, value) in [
             (&self.attempts, m.attempts),
@@ -132,50 +109,45 @@ impl Rows {
     }
 }
 
-pub(super) fn arm(epoch: u64, mode: Mode, meter_price: bool) {
-    for a in [
-        &CAPTURED,
-        &MATCHED,
-        &ISSUE_DROPS,
-        &ADDRESS_PEAK,
-        &ISSUE_PEAK,
-        &LINK_DROPS,
-        &LINK_PEAK,
-        &UNPUBLISHED_ORIGINS,
-        &PENDING_LINKS,
-    ]
-    .into_iter()
-    .chain(&CUT_CPU)
-    {
-        a.store(0, Relaxed);
+pub(super) fn arm(epoch: u64, mode: Mode, meter_price: bool, counters: Option<&Arc<Counters>>) {
+    for cut in &CUT_CPU {
+        cut.store(0, Relaxed);
     }
-    for row in &COUNTS {
-        row.clear();
-    }
-    COUNTER_EPOCH.store(epoch, Release);
     CUT_ARMED.store(meter_price, Release);
-    if mode != Mode::Off {
+    if let Some(counters) = counters {
+        *PUBLISHED.write() = Some((epoch, Arc::clone(counters)));
         ACTIVE.store((epoch << 2) | mode as u64, Release);
         super::span::GATE.fetch_or(super::span::OLDCORE_WALKS, Release);
     }
 }
 pub(super) fn stop() {
-    ACTIVE.store(0, Release);
+    if ACTIVE.swap(0, AcqRel) != 0 {
+        *PUBLISHED.write() = None;
+    }
     CUT_ARMED.store(false, Release);
     super::span::GATE.fetch_and(!super::span::OLDCORE_WALKS, Release);
 }
 pub(super) fn armed(epoch: u64) -> bool {
     epoch != 0 && ACTIVE.load(Acquire) >> 2 == epoch
 }
-pub(super) fn issue_drop() {
-    ISSUE_DROPS.fetch_add(1, Relaxed);
-}
-pub(super) fn issued() {
-    CAPTURED.fetch_add(1, Relaxed);
+pub(super) fn window_counters(epoch: u64) -> Option<Arc<Counters>> {
+    let slot = PUBLISHED.try_read()?;
+    let (published, counters) = slot.as_ref()?;
+    (*published == epoch).then(|| Arc::clone(counters))
 }
 
-pub(super) fn issue_peak(count: usize) {
-    ADDRESS_PEAK.fetch_max(count as u64, Relaxed);
+impl Counters {
+    pub(super) fn issue_drop(&self) {
+        self.issue_drops.fetch_add(1, Relaxed);
+    }
+
+    pub(super) fn issued(&self) {
+        self.captured.fetch_add(1, Relaxed);
+    }
+
+    pub(super) fn issue_peak(&self, count: usize) {
+        self.address_peak.fetch_max(count as u64, Relaxed);
+    }
 }
 
 struct Link {
@@ -199,6 +171,7 @@ struct Issue {
     links: [Link; LINKS],
 }
 pub(super) struct Issues {
+    counters: Arc<Counters>,
     epoch: u64,
     sample: usize,
     issues: Box<[Issue]>,
@@ -208,8 +181,11 @@ impl Issues {
         epoch: u64,
         sample: usize,
         addresses: impl ExactSizeIterator<Item = u64>,
+        counters: Arc<Counters>,
     ) -> Arc<Self> {
-        ISSUE_PEAK.fetch_max(addresses.len() as u64, Relaxed);
+        counters
+            .issue_peak
+            .fetch_max(addresses.len() as u64, Relaxed);
         let issues = addresses
             .map(|at| Issue {
                 at,
@@ -219,6 +195,7 @@ impl Issues {
             })
             .collect();
         Arc::new(Self {
+            counters,
             epoch,
             sample,
             issues,
@@ -262,16 +239,15 @@ impl Batch {
         let head = unsafe { &mut *self.head.get() };
         while let Some(receipt) = head.take() {
             *head = unsafe { (*receipt.node().next.get()).take() };
-            if COUNTER_EPOCH.load(Acquire) == receipt.issues.epoch {
-                if submitted {
-                    if !receipt.issues.issues[receipt.index].done.swap(true, AcqRel) {
-                        COUNTS[receipt.row].members.fetch_add(1, Relaxed);
-                    }
-                } else {
-                    COUNTS[receipt.row].discarded.fetch_add(1, Relaxed);
+            let counters = &receipt.issues.counters;
+            if submitted {
+                if !receipt.issues.issues[receipt.index].done.swap(true, AcqRel) {
+                    counters.rows[receipt.row].members.fetch_add(1, Relaxed);
                 }
-                PENDING_LINKS.fetch_sub(1, Release);
+            } else {
+                counters.rows[receipt.row].discarded.fetch_add(1, Relaxed);
             }
+            counters.pending_links.fetch_sub(1, Release);
             receipt.node().used.store(false, Release);
         }
     }
@@ -297,12 +273,13 @@ struct Attempt {
 }
 #[derive(Default)]
 struct Totals {
-    epoch: u64,
+    counters: Option<Arc<Counters>>,
     rows: [Measure; PATH_THREAD],
 }
 thread_local! {
     static ATTEMPT: RefCell<Option<Attempt>> = const { RefCell::new(None) };
-    static LOCAL: RefCell<Totals> = const { RefCell::new(Totals { epoch: 0, rows: [Measure {
+    static LOCAL_DIRTY: Cell<bool> = const { Cell::new(false) };
+    static LOCAL: RefCell<Totals> = const { RefCell::new(Totals { counters: None, rows: [Measure {
         attempts: 0, ticks: 0, replays: 0, failed: 0, reached: [0; SEGMENTS],
         samples: [0; SEGMENTS], sample_ticks: [0; SEGMENTS],
     }; PATH_THREAD] }) };
@@ -324,7 +301,7 @@ fn find(at: u64, main: bool, flags: u64) -> Option<Attempt> {
         let item = &issues.issues[index];
         let prior = item.attempted.swap(true, Relaxed);
         if !prior {
-            MATCHED.fetch_add(1, Relaxed);
+            issues.counters.matched.fetch_add(1, Relaxed);
         }
         Some(Attempt {
             issues: Arc::clone(issues),
@@ -374,15 +351,7 @@ fn measured<T>(attempt: Option<Attempt>, body: impl FnOnce() -> T) -> T {
     };
     let timed = attempt.timed;
     let decode = attempt.sample == Segment::Decode as usize;
-    LOCAL.with_borrow_mut(|tally| {
-        if tally.epoch != attempt.issues.epoch {
-            *tally = Totals {
-                epoch: attempt.issues.epoch,
-                ..Totals::default()
-            };
-            UNPUBLISHED_ORIGINS.fetch_add(1, Relaxed);
-        }
-    });
+    LOCAL.with_borrow_mut(|tally| tally.claim(&attempt.issues.counters));
     let old = ATTEMPT.replace(Some(attempt));
     let start = if timed { clock() } else { 0 };
     let result = body();
@@ -399,6 +368,7 @@ fn measured<T>(attempt: Option<Attempt>, body: impl FnOnce() -> T) -> T {
             a.reached |= 1 << Segment::Decode as usize;
         }
         LOCAL.with_borrow_mut(|tally| {
+            tally.claim(&a.issues.counters);
             let row = &mut tally.rows[a.path as usize * 2 + a.thread];
             row.attempts += 1;
             row.ticks += end.saturating_sub(start);
@@ -418,22 +388,36 @@ fn measured<T>(attempt: Option<Attempt>, body: impl FnOnce() -> T) -> T {
     result
 }
 
-pub(super) fn flush() {
-    if ACTIVE.load(Relaxed) == 0 && UNPUBLISHED_ORIGINS.load(Relaxed) == 0 {
-        return;
-    }
-    LOCAL.with_borrow_mut(|tally| {
-        if tally.epoch == 0 {
+impl Totals {
+    fn claim(&mut self, counters: &Arc<Counters>) {
+        if self
+            .counters
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, counters))
+        {
             return;
         }
-        let tally = std::mem::take(tally);
-        if tally.epoch == COUNTER_EPOCH.load(Acquire) {
-            for (row, delta) in COUNTS.iter().zip(tally.rows) {
+        self.publish();
+        self.counters = Some(Arc::clone(counters));
+        LOCAL_DIRTY.set(true);
+        counters.unpublished_origins.fetch_add(1, Relaxed);
+    }
+
+    fn publish(&mut self) {
+        if let Some(counters) = self.counters.take() {
+            for (row, delta) in counters.rows.iter().zip(std::mem::take(&mut self.rows)) {
                 row.add(delta);
             }
-            UNPUBLISHED_ORIGINS.fetch_sub(1, Release);
+            counters.unpublished_origins.fetch_sub(1, Release);
         }
-    });
+    }
+}
+
+pub(super) fn flush() {
+    if LOCAL_DIRTY.get() {
+        LOCAL.with_borrow_mut(Totals::publish);
+        LOCAL_DIRTY.set(false);
+    }
 }
 
 #[inline]
@@ -486,20 +470,21 @@ pub(in crate::gpu) fn recorded(path: Path, push: impl FnOnce(ReceiptHandle)) {
         };
         a.path = path;
         a.emitted = true;
+        let counters = &a.issues.counters;
         let issue = &a.issues.issues[a.index];
         let Some(link) = issue.links.iter().position(|link| {
             link.used
                 .compare_exchange(false, true, Acquire, Relaxed)
                 .is_ok()
         }) else {
-            LINK_DROPS.fetch_add(1, Relaxed);
+            counters.link_drops.fetch_add(1, Relaxed);
             return;
         };
         let occupancy = link as u64 + 1;
-        if LINK_PEAK.load(Relaxed) < occupancy {
-            LINK_PEAK.fetch_max(occupancy, Relaxed);
+        if counters.link_peak.load(Relaxed) < occupancy {
+            counters.link_peak.fetch_max(occupancy, Relaxed);
         }
-        PENDING_LINKS.fetch_add(1, Relaxed);
+        counters.pending_links.fetch_add(1, Relaxed);
         push(ReceiptHandle(Receipt {
             issues: Arc::clone(&a.issues),
             index: a.index,
@@ -569,6 +554,7 @@ pub(super) fn render(
     flips: usize,
     correction_ticks: u64,
     price: &Price,
+    counters: &Counters,
 ) {
     let view = view.map_or_else(|| "unavailable".into(), |view| view.to_string());
     let mode_name = if mode == Mode::Timed {
@@ -580,11 +566,14 @@ pub(super) fn render(
     let us = |ticks: f64| ticks * 1e6 / hz / flips.max(1) as f64;
     let corrected =
         |ticks: u64, n: u64| ticks.saturating_sub(n.saturating_mul(correction_ticks)) as f64;
-    let at = |p, t| &COUNTS[p * 2 + t];
+    let at = |p, t| &counters.rows[p * 2 + t];
     let load = |a: &AtomicU64| a.load(Relaxed);
-    let unpublished_origins = UNPUBLISHED_ORIGINS.load(Acquire);
-    let pending_links = PENDING_LINKS.load(Acquire);
-    let unmatched = CAPTURED.load(Relaxed).saturating_sub(MATCHED.load(Relaxed));
+    let unpublished_origins = counters.unpublished_origins.load(Acquire);
+    let pending_links = counters.pending_links.load(Acquire);
+    let unmatched = counters
+        .captured
+        .load(Relaxed)
+        .saturating_sub(counters.matched.load(Relaxed));
     let mut paths = [0.0; PATHS.len()];
     let mut total_members = 0;
     for (path, name) in std::iter::once((None, "all")).chain(
@@ -661,22 +650,22 @@ pub(super) fn render(
         (
             "oldcore_issue_addresses",
             ISSUE_CAP,
-            ISSUE_DROPS.load(Relaxed),
-            ADDRESS_PEAK.load(Relaxed),
+            counters.issue_drops.load(Relaxed),
+            counters.address_peak.load(Relaxed),
             std::mem::size_of::<u64>(),
         ),
         (
             "oldcore_issues",
             ISSUE_CAP,
             0,
-            ISSUE_PEAK.load(Relaxed),
+            counters.issue_peak.load(Relaxed),
             std::mem::size_of::<Issue>(),
         ),
         (
             "oldcore_issue_links",
             LINKS,
-            LINK_DROPS.load(Relaxed),
-            LINK_PEAK.load(Relaxed),
+            counters.link_drops.load(Relaxed),
+            counters.link_peak.load(Relaxed),
             std::mem::size_of::<Link>(),
         ),
     ] {
@@ -716,7 +705,9 @@ mod tests {
     fn oldcore_meter_preserves_commands_and_settles_replays_once_without_allocating() {
         let epoch = 580;
         let at = 0x1000;
-        let origin = span::oldcore_fixture_origin(epoch, at, Segment::Index as usize);
+        let counters = Arc::new(Counters::default());
+        let origin =
+            span::oldcore_fixture_origin(epoch, at, Segment::Index as usize, counters.clone());
         let run = |origin: &span::Invocation, main, path, submit| {
             let _origin = span::OriginGuard::worker(origin);
             let mut batch = None;
@@ -740,20 +731,22 @@ mod tests {
         let off = run(&origin, false, Path::Full, false);
         assert_eq!(off, ([0x11, 0x22, 0x33], 7));
 
-        arm(epoch, Mode::Match, false);
-        issued();
+        arm(epoch, Mode::Match, false, Some(&counters));
+        counters.issued();
         let (matched, allocated) = count_allocations(|| run(&origin, false, Path::Full, false));
         assert_eq!(off, matched);
         assert_eq!(allocated, 0);
-        assert_eq!(COUNTS[0].ticks.load(Relaxed), 0);
-        assert_eq!(COUNTS[0].members.load(Relaxed), 0);
+        assert_eq!(counters.rows[0].ticks.load(Relaxed), 0);
+        assert_eq!(counters.rows[0].members.load(Relaxed), 0);
         stop();
 
         let epoch = epoch + 1;
-        let origin = span::oldcore_fixture_origin(epoch, at, Segment::Index as usize);
-        arm(epoch, Mode::Timed, false);
-        issued();
-        issued(); // A captured issue that was never decoded.
+        let counters = Arc::new(Counters::default());
+        let origin =
+            span::oldcore_fixture_origin(epoch, at, Segment::Index as usize, counters.clone());
+        arm(epoch, Mode::Timed, false, Some(&counters));
+        counters.issued();
+        counters.issued(); // A captured issue that was never decoded.
         let (results, allocated) = count_allocations(|| {
             [
                 run(&origin, false, Path::Full, false), // Discarded worker batch.
@@ -764,10 +757,13 @@ mod tests {
         stop();
         assert_eq!(allocated, 0);
         assert_eq!(results, [off; 3]);
-        assert_eq!(UNPUBLISHED_ORIGINS.load(Relaxed), 0);
-        assert_eq!(PENDING_LINKS.load(Relaxed), 0);
-        assert_eq!(CAPTURED.load(Relaxed) - MATCHED.load(Relaxed), 1);
-        let [worker, main, duplicate] = [&COUNTS[0], &COUNTS[3], &COUNTS[5]];
+        assert_eq!(counters.unpublished_origins.load(Relaxed), 0);
+        assert_eq!(counters.pending_links.load(Relaxed), 0);
+        assert_eq!(
+            counters.captured.load(Relaxed) - counters.matched.load(Relaxed),
+            1
+        );
+        let [worker, main, duplicate] = [&counters.rows[0], &counters.rows[3], &counters.rows[5]];
         let read = |counter: &AtomicU64| counter.load(Relaxed);
         assert_eq!(
             [
@@ -797,5 +793,30 @@ mod tests {
             assert!(read(&row.ticks) > 0);
             assert_eq!(read(&row.samples[Segment::Index as usize]), 1);
         }
+
+        // A recording and its thread tally can outlive the arm that accepted them.
+        let old_epoch = epoch + 1;
+        let old = Arc::new(Counters::default());
+        let origin = span::oldcore_fixture_origin(old_epoch, at, 0, old.clone());
+        arm(old_epoch, Mode::Match, false, Some(&old));
+        let guard = span::OriginGuard::worker(&origin);
+        let mut late = None;
+        packet(DRAW_INDEX_INDIRECT, 4, at, false, || {
+            witness::Batch::record_old(&mut late, Path::Full)
+        });
+        stop();
+        let next = Arc::new(Counters::default());
+        arm(old_epoch + 1, Mode::Timed, false, Some(&next));
+        late.unwrap().settle(witness::BatchDisposition::Submitted);
+        drop(guard);
+        stop();
+        assert_eq!(read(&old.rows[0].members), 1);
+        assert_eq!(read(&old.rows[0].attempts), 1);
+        for counters in [&old, &next] {
+            assert_eq!(read(&counters.pending_links), 0);
+            assert_eq!(read(&counters.unpublished_origins), 0);
+        }
+        assert_eq!(read(&next.rows[0].members), 0);
+        assert_eq!(read(&next.rows[0].attempts), 0);
     }
 }

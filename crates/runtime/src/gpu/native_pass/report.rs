@@ -127,6 +127,7 @@ fn render_late(out: &mut String, label: &str, epoch: u64) {
 static CUTS: OnceLock<Box<[flightrec::MeasurementSlot<CUT_FIELDS>]>> = OnceLock::new();
 
 struct Window {
+    oldcore: Option<std::sync::Arc<oldcore::Counters>>,
     label: &'static str,
     epoch: u64,
     level: u64,
@@ -392,7 +393,9 @@ fn arm_window<'a>(
     } else {
         0.0
     };
+    let counters = oldcore_only.then(Default::default);
     control.active = Some(Window {
+        oldcore: counters.clone(),
         label,
         epoch,
         level,
@@ -415,7 +418,7 @@ fn arm_window<'a>(
     FIRST.store(0, Ordering::Relaxed);
     LAST.store(0, Ordering::Relaxed);
     if label == "A" { control.oldcore_price = oldcore::Price::default(); }
-    oldcore::arm(epoch, options.oldcore_time, oldcore_only || label == "A");
+    oldcore::arm(epoch, options.oldcore_time, oldcore_only || label == "A", counters.as_ref());
     tune_edge(label, "arm");
     let mode = if level == 3 { HANDOVER_WINDOW | NO_LEGACY_TIMING }
         else if oldcore_only { NO_LEGACY_TIMING } else { 0 };
@@ -525,10 +528,11 @@ pub(super) fn scored_epoch() -> Option<u64> {
     scored_epoch_for(false)
 }
 
-pub(super) fn oldcore_sample(epoch: u64) -> Option<usize> {
+pub(super) fn oldcore_sample(epoch: u64) -> Option<(usize, std::sync::Arc<oldcore::Counters>)> {
     if !oldcore::armed(epoch) { return None; }
     let flip = flightrec::accepted_sequence().checked_sub(FIRST.load(Ordering::Relaxed))?;
-    (flip < LONG_INTERVALS as u64).then_some(flip as usize / (LONG_INTERVALS / oldcore::SEGMENTS))
+    if flip >= LONG_INTERVALS as u64 { return None; }
+    Some((flip as usize / (LONG_INTERVALS / oldcore::SEGMENTS), oldcore::window_counters(epoch)?))
 }
 
 fn tune_edge(label: &str, edge: &str) {
@@ -747,9 +751,9 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
         if window.label == "A" { control.oldcore_price.base = oldcore::cpu_per_flip(scored); }
         if window.options.oldcore_time == oldcore::Mode::Match { control.oldcore_price.matched = oldcore::cpu_per_flip(scored); }
         oldcore::stop();
-        if window.options.oldcore_time != oldcore::Mode::Off {
+        if let Some(counters) = &window.oldcore {
             oldcore::render(&mut result, window.label, window.options.view, window.options.oldcore_time, scored,
-                window.tsc_pair_ticks as u64, &control.oldcore_price);
+                window.tsc_pair_ticks as u64, &control.oldcore_price, counters);
         }
         reader_cost::stop();
         let mut hook_rows = String::new();

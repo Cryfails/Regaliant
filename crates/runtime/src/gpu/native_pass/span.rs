@@ -580,6 +580,7 @@ struct Open {
 }
 
 struct OldcoreCapture {
+    counters: std::sync::Arc<super::oldcore::Counters>,
     sample: usize,
     addresses: Vec<u64>,
 }
@@ -1392,7 +1393,7 @@ fn oldcore_issue(cb: u64, packet: u64, guest_rbp: u64) {
                 return false;
             }
             let Some(capture) = &mut open.oldcore_capture else { return false; };
-            super::oldcore::issued();
+            capture.counters.issued();
             // Keep the real issue receipt. Metadata and draw arguments are
             // intentionally absent from the meter's producer work.
             if packet >= open.cursor.up && packet.checked_add(20).is_some_and(|end| end <= open.cursor.top)
@@ -1400,7 +1401,7 @@ fn oldcore_issue(cb: u64, packet: u64, guest_rbp: u64) {
             {
                 capture.addresses.push(packet);
             } else {
-                super::oldcore::issue_drop();
+                capture.counters.issue_drop();
             }
             true
         }) { break; }
@@ -1562,7 +1563,8 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
     let issues = inputs.as_ref().and_then(|inputs| inputs.members.get().ok())
         .map_or_else(Vec::new, |members| Vec::with_capacity(members.len()));
     let instance_locations = Vec::with_capacity(issues.capacity());
-    let oldcore_capture = oldcore_sample.map(|sample| OldcoreCapture {
+    let oldcore_capture = oldcore_sample.map(|(sample, counters)| OldcoreCapture {
+        counters,
         sample, addresses: Vec::with_capacity(super::oldcore::ISSUE_CAP),
     });
     let mut opening = Open {
@@ -1686,7 +1688,7 @@ fn close_walk(book: &Book, open: &mut Open, meter: Option<ReadMeter>) -> Result<
     let end = cursor(open.ctx, &reader).ok_or(Reject::Cursor)?;
     let bytes = open.cursor.span_to(end)?;
     if let Some(capture) = &mut open.oldcore_capture {
-        super::oldcore::issue_peak(capture.addresses.len());
+        capture.counters.issue_peak(capture.addresses.len());
         capture.addresses.sort_unstable();
         capture.addresses.dedup();
         let valid = capture.addresses.partition_point(|at| at.checked_add(20).is_some_and(|end| end <= bytes.end));
@@ -1694,7 +1696,7 @@ fn close_walk(book: &Book, open: &mut Open, meter: Option<ReadMeter>) -> Result<
         return Ok(Some(Closed {
             id: open.id, attempt: None, construction: None, bytes, predicted: None,
             reader_capture: false, reader_lifetime: None, sample: None,
-            oldcore_issues: Some(super::oldcore::Issues::new(open.id.epoch, capture.sample, capture.addresses[..valid].iter().copied())),
+            oldcore_issues: Some(super::oldcore::Issues::new(open.id.epoch, capture.sample, capture.addresses[..valid].iter().copied(), capture.counters.clone())),
             issues: Vec::new(), issues_full: false, members: valid as u64,
             edited: false, data: DataRanges::default(), writer_start: open.writer_start,
             mapping, reset: open.reset, fam2: None,
@@ -2262,7 +2264,7 @@ impl Invocation {
 }
 
 #[cfg(test)]
-pub(super) fn oldcore_fixture_origin(epoch: u64, at: u64, sample: usize) -> Invocation {
+pub(super) fn oldcore_fixture_origin(epoch: u64, at: u64, sample: usize, counters: std::sync::Arc<super::oldcore::Counters>) -> Invocation {
     let bytes = at..at + 20;
     let span = Sealed {
         original_ordinal: 0, accepted_ordinal: 0, accepted: bytes.clone(), edited: false,
@@ -2271,7 +2273,7 @@ pub(super) fn oldcore_fixture_origin(epoch: u64, at: u64, sample: usize) -> Invo
             id: WalkId { epoch, producer: 2, activation: serial() },
             bytes, attempt: None, construction: None, predicted: None,
             reader_capture: false, reader_lifetime: None, sample: None, issues: Vec::new(),
-            oldcore_issues: Some(super::oldcore::Issues::new(epoch, sample, [at].into_iter())),
+            oldcore_issues: Some(super::oldcore::Issues::new(epoch, sample, [at].into_iter(), counters)),
             issues_full: false, members: 1, edited: false, data: DataRanges::default(), writer_start: 0,
             mapping: MAP_GEN.load(Acquire), reset: OPEN_RESET.load(Acquire), fam2: None,
         },

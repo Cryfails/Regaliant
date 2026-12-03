@@ -348,6 +348,11 @@ pub(super) fn render(
         let cut = u8::from(pair.is_some());
         let max = MAXIMA[i].load(Relaxed);
         let max_ticks = if max >> 32 == epoch { max as u32 } else { 0 };
+        if i >= Group::WitnessPipelineSeed as usize && cut == 0 {
+            let _ = writeln!(out,
+                "NPASS COST label={label} group={name} hits={hits} ticks={ticks} max_ticks={max_ticks} per_flip_us=unavailable pair_ticks_per_hit={pair_ticks:.3} cut={cut}");
+            continue;
+        }
         let _ = write!(out,
             "NPASS COST label={label} group={name} hits={hits} ticks={ticks} max_ticks={max_ticks} per_flip_us={per_flip:.3} pair_ticks_per_hit={pair_ticks:.3} cut={cut}");
         if let Some(field) = read_field(i) {

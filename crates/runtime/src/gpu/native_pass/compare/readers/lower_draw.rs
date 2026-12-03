@@ -49,14 +49,17 @@ impl LowerRows {
         let counts = &mut self.counts[path][leaf];
         counts.eligible += 1;
         counts.native_unreadable += u64::from(native.is_err());
-        counts.wrong_position += u64::from(position == PositionStatus::Wrong);
-        counts.missing += u64::from(value.is_err());
-        counts.pending_order += u64::from(position == PositionStatus::AwaitingOrder);
-        if value.is_ok() && matches!(position, PositionStatus::Accepted | PositionStatus::AwaitingOrder) {
-            if path == Path::FullBind as usize {
-                counts.fresh += 1;
-            } else {
-                counts.inherited += 1;
+        match position {
+            PositionStatus::Wrong => counts.wrong_position += 1,
+            PositionStatus::Unjoined => counts.missing += 1,
+            _ if value.is_err() => counts.missing += 1,
+            PositionStatus::Accepted | PositionStatus::AwaitingOrder => {
+                counts.pending_order += u64::from(position == PositionStatus::AwaitingOrder);
+                if path == Path::FullBind as usize {
+                    counts.fresh += 1;
+                } else {
+                    counts.inherited += 1;
+                }
             }
         }
         let candidate_difference = position == PositionStatus::AwaitingOrder
@@ -100,7 +103,7 @@ impl LowerRows {
             "unavailable".to_owned()
         };
         let _ = writeln!(out,
-            "NPASS LOWER_DRAW_COST label={label} group=witness_pipeline_projection hits={hits} ticks={ticks} per_flip_us={per_flip}");
+            "NPASS COST label={label} group=witness_pipeline_projection hits={hits} ticks={ticks} per_flip_us={per_flip}");
     }
 }
 

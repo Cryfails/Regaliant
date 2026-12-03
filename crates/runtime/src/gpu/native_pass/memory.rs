@@ -98,6 +98,20 @@ pub(super) fn report(label: &str, epoch: u64) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn np12_mem_edge() {
+        use super::{Snapshot, Usage};
+        for (label, epoch, fibers) in [("A", 1, 0), ("R", 2, 49), ("R", 3, 50), ("A4", 4, 0)] {
+            let mut structures = [Usage::new(17, 1234); 8];
+            structures[5] = Usage::new(fibers, fibers * (1 << 20));
+            let line = Snapshot { structures, private_bytes: 31, fiber_reinit_live: 32,
+                projection_peak: 33, issues_peak: 34 }.line(label, epoch);
+            assert!(line.starts_with(&format!("NPASS MEM label={label} epoch={epoch} ")));
+            assert!(line.contains(&format!(" a10_ring_bytes=1234 fiber_entries={fibers} fiber_bytes={} register_entries=17 ", fibers * (1 << 20))));
+            assert!(line.ends_with(" private_bytes=31 fiber_reinit_live=32 projection_peak=33 issues_peak=34\n"));
+        }
+    }
+
+    #[test]
     fn every_memory_counter_is_numeric() {
         let line = super::report("A", 7);
         let [prefix, name, label, rest] = line.trim_end().splitn(4, ' ').collect::<Vec<_>>()[..] else {

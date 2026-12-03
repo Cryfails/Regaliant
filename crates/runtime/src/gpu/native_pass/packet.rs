@@ -331,7 +331,8 @@ static ACTIVE: AtomicU64 = AtomicU64::new(0);
 const PRESET_SWITCH: u64 = 1 << 63;
 const PACKET_ONLY: u64 = 1 << 62;
 const ARMED_RO_READS: u64 = 1 << 61;
-const WINDOW_BITS: u64 = !(PRESET_SWITCH | PACKET_ONLY | ARMED_RO_READS);
+const CAPTURE_FAMILY: u64 = 1 << 60;
+const WINDOW_BITS: u64 = !(PRESET_SWITCH | PACKET_ONLY | ARMED_RO_READS | CAPTURE_FAMILY);
 
 fn armed_ro_reads(settings: u64, epoch: u64) -> bool {
     settings & WINDOW_BITS == epoch && settings & ARMED_RO_READS != 0
@@ -379,6 +380,7 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool) {
     ACTIVE.store(epoch
         | if only { PACKET_ONLY } else { 0 }
         | if preset { PRESET_SWITCH } else { 0 }
+        | if super::direct::capture::enabled() { CAPTURE_FAMILY } else { 0 }
         | if armed_ro_reads { ARMED_RO_READS } else { 0 }, Release);
     super::span::GATE.fetch_or(super::span::PACKET_WALKS, Release);
 }
@@ -1410,7 +1412,8 @@ impl<'a> SpanDraws<'a> {
 }
 
 pub(super) fn walk_open(section: u64, draw: u64, context: u64, rsp: u64) {
-    let active = epoch();
+    let settings = ACTIVE.load(Relaxed);
+    let active = settings & WINDOW_BITS;
     if active == 0 || super::report::scored_epoch() != Some(active) { return; }
     let draw_index;
     let _cost = PacketTimer::start(Phase::PacketOpen, active);
@@ -1420,9 +1423,15 @@ pub(super) fn walk_open(section: u64, draw: u64, context: u64, rsp: u64) {
     let memory = Memory::current();
     let (producer, encoder, cb, bounds) = {
         let probe = if armed_ro_reads { memory.with_armed(pool, active, faulted_pages.as_ref()) } else { memory };
-        let Some(kind_and_index) = probe.read::<8>(draw, 0x20) else { return; };
-        if dword(&kind_and_index, 0) != 0 { return; }
-        draw_index = dword(&kind_and_index, 4) as i32;
+        draw_index = if settings & CAPTURE_FAMILY != 0 {
+            let Some(kind_and_index) = probe.read::<8>(draw, 0x20) else { return; };
+            if dword(&kind_and_index, 0) != 0 { return; }
+            dword(&kind_and_index, 4) as i32
+        } else {
+            let Some(kind) = probe.read::<4>(draw, 0x20) else { return; };
+            if dword(&kind, 0) != 0 { return; }
+            0
+        };
         let Some(producer) = super::span::producer() else { return; };
         let Some(encoder) = probe.u64(context, 0) else { return; };
         let Some(cb) = probe.u64(encoder, 0) else { return; };

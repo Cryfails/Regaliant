@@ -14,6 +14,9 @@ const MEMBERS: usize = 512;
 // NP10-REPORT.md:10749: peak 200 member draws in a walk. Count at most
 // 512 span draws per walk (2.56x) and retain the uncapped high water.
 const SPAN_DRAWS: usize = MEMBERS;
+// DIAG-NP11 section 5 C3 bounds output to the first three mismatches.
+// One slot per requested row, with no spare rows.
+const BIAS_EXAMPLES: usize = 3;
 // WD-WALKPACKET.md section 5: 31 walks per flip in all, held at most two flips.
 // Bound 62 per producer, 256 slots (4.13x).
 const PENDING: usize = 256;
@@ -313,7 +316,7 @@ pub(super) fn available() -> bool { POOL.get().is_some() }
 
 pub(super) fn arm(epoch: u64, only: bool, preset: bool) {
     let Some(pool) = POOL.get() else { return; };
-    for cap in [&pool.producer_cap, &pool.pending_cap, &pool.member_cap, &pool.submission_cap, &pool.caller_cap, &pool.span_draw_cap] {
+    for cap in [&pool.producer_cap, &pool.pending_cap, &pool.member_cap, &pool.submission_cap, &pool.caller_cap, &pool.span_draw_cap, &pool.example_cap] {
         cap.reset();
     }
     pool.producer_cap.see(pool.live_producers.load(Relaxed));
@@ -332,6 +335,8 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool) {
     for check in pool.checks.iter().chain(&pool.header_checks) { check.store(0, Relaxed); }
     for (members, destinations) in &pool.bind_counts { members.store(0, Relaxed); destinations.store(0, Relaxed); }
     for count in &pool.bind_methods { count.store(0, Relaxed); }
+    pool.examples_used.store(0, Relaxed);
+    for example in &pool.examples { example.reset(); }
     for count in pool.read_failures.iter().flatten() { count.store(0, Relaxed); }
     pool.root_address.store(0, Relaxed);
     pool.root_words.store(0, Relaxed);
@@ -580,6 +585,39 @@ impl Drop for ProducerClaim<'_> {
     fn drop(&mut self) { self.0.busy.store(0, Release); }
 }
 
+struct ReportSample<T> {
+    ready: AtomicU8,
+    value: UnsafeCell<MaybeUninit<T>>,
+}
+
+// The owning counter issues each index once per window. Reporting reads
+// only published values, and the report edge resets the array when idle.
+unsafe impl<T: Copy + Send> Sync for ReportSample<T> {}
+
+impl<T: Copy> ReportSample<T> {
+    const fn new() -> Self { Self { ready: AtomicU8::new(0), value: UnsafeCell::new(MaybeUninit::uninit()) } }
+
+    fn write(&self, value: T) {
+        unsafe { (*self.value.get()).write(value); }
+        self.ready.store(1, Release);
+    }
+
+    fn get(&self) -> Option<T> {
+        (self.ready.load(Acquire) != 0).then(|| unsafe { *(*self.value.get()).assume_init_ref() })
+    }
+
+    fn reset(&self) { self.ready.store(0, Relaxed); }
+}
+
+#[derive(Clone, Copy)]
+struct BiasExample {
+    raw: [u32; 2],
+    expected: [u32; 2],
+    decoded: [u32; 4],
+    template_4f0: Option<[u32; 2]>,
+    template_4e0: Option<[u32; 2]>,
+}
+
 struct Pool {
     producers: Box<[Producer]>,
     slots: DemandZero<Slot>,
@@ -588,6 +626,9 @@ struct Pool {
     member_cap: Cap,
     submission_cap: Cap,
     span_draw_cap: Cap,
+    example_cap: Cap,
+    examples_used: AtomicUsize,
+    examples: [ReportSample<BiasExample>; BIAS_EXAMPLES],
     totals: Totals,
     fields: [FieldCounts; FIELD_NAMES.len()],
     callers: [Caller; CALLERS],
@@ -611,7 +652,9 @@ impl Pool {
             // The atomic state is zero (FREE), and both payloads are MaybeUninit.
             slots: unsafe { DemandZero::new(PRODUCERS * PENDING) },
             producer_cap: Cap::new(), pending_cap: Cap::new(), member_cap: Cap::new(),
-            submission_cap: Cap::new(), span_draw_cap: Cap::new(), totals: Totals::default(), fields: [const { FieldCounts::new() }; FIELD_NAMES.len()],
+            submission_cap: Cap::new(), span_draw_cap: Cap::new(), example_cap: Cap::new(),
+            examples_used: AtomicUsize::new(0), examples: [const { ReportSample::new() }; BIAS_EXAMPLES],
+            totals: Totals::default(), fields: [const { FieldCounts::new() }; FIELD_NAMES.len()],
             callers: [const { Caller::new() }; CALLERS], caller_cap: Cap::new(), caller_live: AtomicUsize::new(0),
             loss: [const { (AtomicU64::new(0), AtomicU64::new(0)) }; Gap::ALL.len()],
             checks: [const { AtomicU64::new(0) }; 9],
@@ -736,6 +779,7 @@ impl Pool {
         self.member_cap.render(out, label, "members_per_walk", MEMBERS);
         self.submission_cap.render(out, label, "submission_entries", SUBMISSION_ENTRIES);
         self.span_draw_cap.render(out, label, "span_draws_per_walk", SPAN_DRAWS);
+        self.example_cap.render(out, label, "examples", BIAS_EXAMPLES);
         self.caller_cap.render(out, label, "callers", CALLERS);
     }
 }
@@ -1782,7 +1826,13 @@ fn fields(pool: &Pool, walk: &Walk, member: &Member, run: &Run, lower: Lower, dr
         actual(decoded.map(|d| Value::u32(d.raster & 3))), false);
     record(25, run.raster.map(|v| Value::Pair([v.bias[0]; 2])),
         actual(decoded.map(|d| Value::Pair([d.biases[1], d.biases[3]]))), false);
-    record(26, run.raster.map(|v| Value::Pair(v.scales())),
+    let scales = run.raster.map(RasterValue::scales);
+    if let (Ok(raster), Ok(expected), Some(decoded)) = (run.raster, scales, decoded)
+        && expected != [decoded.biases[0], decoded.biases[2]]
+    {
+        pool.note_bias_example(raster, expected, decoded.biases);
+    }
+    record(26, scales.map(Value::Pair),
         actual(decoded.map(|d| Value::Pair([d.biases[0], d.biases[2]]))), false);
     // Selector constants come from the title's +0x904d57 constructor call.
     record(27, walk.values.preset.map(|_| Value::Pair([0x0070_0780, 0])),
@@ -1941,6 +1991,33 @@ fn label_old<'a>(field: &str, comparison: &'a str, clean: bool) -> [&'a str; 3] 
     })
 }
 
+impl Pool {
+    fn note_bias_example(&self, raster: RasterValue, expected: [u32; 2], decoded: [u32; 4]) {
+        let index = self.examples_used.fetch_add(1, Relaxed);
+        self.example_cap.see(index + 1);
+        let Some(slot) = self.examples.get(index) else { self.example_cap.hit(); return; };
+        let memory = Memory::current();
+        let image = crate::jobidle::image_base();
+        let template = |offset| memory.read::<12>(image, offset).map(|words| [dword(&words, 0), dword(&words, 8)]);
+        slot.write(BiasExample {
+            raw: raster.bias.map(|bits| bits ^ 0x8000_0000), expected, decoded,
+            template_4f0: template(0x27834f0), template_4e0: template(0x27834e0),
+        });
+    }
+}
+
+fn render_bias_examples(pool: &Pool, label: &str, out: &mut String) {
+    let pair = |words: Option<[u32; 2]>| words.map_or("unavailable".into(), |[a, b]| format!("[{a:#x},{b:#x}]"));
+    for example in pool.examples.iter().filter_map(ReportSample::get) {
+        let [b0, b1] = example.raw;
+        let expected = pair(Some(example.expected));
+        let [s0, o0, s1, o1] = example.decoded;
+        let t4f0 = pair(example.template_4f0);
+        let t4e0 = pair(example.template_4e0);
+        let _ = writeln!(out, "NPASS PACKET_EXAMPLE label={label} field=dynamic.state.raster.bias1 b0={b0:#x} b1={b1:#x} expected={expected} decoded=[{s0:#x},{o0:#x},{s1:#x},{o1:#x}] template_4f0={t4f0} template_4e0={t4e0}");
+    }
+}
+
 fn render_loss(pool: &Pool, label: &str, out: &mut String) {
     for reason in Gap::ALL {
         let (count, first_address) = &pool.loss[reason.index()];
@@ -2030,6 +2107,7 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, compariso
     let _ = writeln!(out, "NPASS PACKET_MATCH label={label} sealed={walks_sealed} matched={matched} unmatched={unmatched} hash_equal={hash_equal} hash_different={hash_different} handed_over={handed_over}");
     render_bindings(pool, label, out);
     totals.reach.render(label, out);
+    render_bias_examples(pool, label, out);
     pool.caps(out, label);
 }
 

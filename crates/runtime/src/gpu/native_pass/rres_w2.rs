@@ -2,6 +2,8 @@
 use std::cell::RefCell;
 use std::fmt::Write as _;
 use std::sync::Arc;
+
+pub(in crate::gpu) mod route;
 use std::sync::atomic::{
     AtomicU32, AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
@@ -121,6 +123,7 @@ pub(super) struct Score {
     close_checks: AtomicU64,
     open_checks: AtomicU64,
     pairs: AtomicU64,
+    routes: route::Counts,
 }
 
 impl Score {
@@ -141,7 +144,14 @@ impl Score {
         self.matched.fetch_add(members as u64, Relaxed);
     }
 
-    fn visit(&self, id: MemberId, first: &AtomicU32, recording: u64, worker: bool) {
+    fn visit(
+        &self,
+        id: MemberId,
+        first: &AtomicU32,
+        recording: u64,
+        worker: bool,
+        reason: super::rres_w::Reason,
+    ) {
         let Ok(number) = u32::try_from(recording) else {
             self.lost.fetch_add(1, Relaxed);
             return;
@@ -150,6 +160,7 @@ impl Score {
             Ok(_) => {
                 self.seen.fetch_add(1, Relaxed);
                 self.refused.fetch_add(1, Relaxed);
+                self.routes.refused(reason);
                 if !worker {
                     self.main.fetch_add(1, Relaxed);
                 }
@@ -208,6 +219,11 @@ pub(super) fn score(epoch: u64) -> Option<Arc<Score>> {
         .cloned()
 }
 
+#[inline]
+pub(in crate::gpu) fn armed() -> bool {
+    EPOCH.load(Relaxed) != 0
+}
+
 struct Recording {
     score: Arc<Score>,
     incarnation: u64,
@@ -261,7 +277,13 @@ impl Drop for Chunk {
     }
 }
 
-pub(super) fn member(bank: &Score, id: MemberId, at: u64, worker: bool) {
+pub(super) fn member(
+    bank: &Score,
+    id: MemberId,
+    at: u64,
+    worker: bool,
+    reason: super::rres_w::Reason,
+) {
     let index = id.slot * super::packet::MEMBERS + id.ordinal;
     let Some(first) = bank
         .first_recordings
@@ -294,7 +316,7 @@ pub(super) fn member(bank: &Score, id: MemberId, at: u64, worker: bool) {
             p.member = id;
             p.at = at;
         }
-        bank.visit(id, first, recording.incarnation, worker);
+        bank.visit(id, first, recording.incarnation, worker, reason);
     });
 }
 
@@ -448,6 +470,7 @@ pub(super) fn render(out: &mut String, view: Option<u32>, score: &Score) {
         && matched == unique
         && unique == refused + resolved
         && foreign + missing + pending + lost == 0;
+    score.routes.render(out, &view, matched, reconciled);
     if reconciled
         && load(&score.repeat_draws) == 0
         && load(&score.repeat_change) == 0
@@ -538,8 +561,20 @@ mod tests {
         };
         let first = AtomicU32::new(0);
         score.admit(1);
-        score.visit(member, &first, 4, true);
-        score.visit(member, &first, 5, true);
+        score.visit(
+            member,
+            &first,
+            4,
+            true,
+            super::super::rres_w::Reason::NoPlan,
+        );
+        score.visit(
+            member,
+            &first,
+            5,
+            true,
+            super::super::rres_w::Reason::NoPlan,
+        );
         assert_eq!(score.seen.load(Relaxed), 1);
         assert_eq!(score.refused.load(Relaxed), 1);
         assert_eq!(score.repeats.load(Relaxed), 1);

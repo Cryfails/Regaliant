@@ -17,6 +17,7 @@ use super::shaders::{self, Prepared, Resolved};
 use super::verify;
 use super::vk::ctx;
 use ash::vk;
+use super::native_pass::rres_w2::{self as w2, route as w2_route};
 use crate::gpu::native_observe as obs;
 use parking_lot::Mutex;
 use rdna::translate::{BindingKind, RES_INFO_DWORDS};
@@ -17356,6 +17357,7 @@ pub struct Exec {
     last_cmd_line: std::cell::Cell<u32>,
     /// Batches begun (the repeat checks it).
     batch_count: u64,
+    w2_requested_slot: usize,
     /// The program of the last direct dispatches and how many in a row
     /// (`tune batch_cs`: a run of BATCH_STREAK makes it batchable).
     cs_streak: (u64, u32),
@@ -19569,6 +19571,7 @@ impl Exec {
                 fe2_unsized: false,
                 eager_action: None,
                 batch_count: 0,
+                w2_requested_slot: 0,
             })
         }
     }
@@ -19709,6 +19712,7 @@ impl Exec {
     }
 
     fn begin(&mut self) {
+        w2_route::call(w2_route::Call::Begin);
         self.begin_with_ready_slot::<false>();
     }
 
@@ -19741,6 +19745,7 @@ impl Exec {
 
     fn begin_batch_inner<const W_PRECHECKED: bool>(&mut self) {
         let _excluded = obs::timing::exclude_if_enabled();
+        if w2::armed() { self.w2_requested_slot = self.cur; }
         self.batch_count += 1;
         self.repeat = None;
         // (Its batch-start copy segment tried again in each batch: a refusal in the window after a
@@ -20056,7 +20061,10 @@ impl Exec {
             super::vk::defer::claim([self.slots[self.cur].cmd, self.slots[self.cur].pre]);
         }
         unsafe {
-            ctx().device.begin_command_buffer(self.cmd(), &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok();
+            use ash::vk::Handle as _;
+            let observed = w2_route::begin_issue(self.w2_requested_slot, self.cur, false, self.cmd().as_raw());
+            let result = ctx().device.begin_command_buffer(self.cmd(), &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT));
+            if observed { w2_route::begin_result(result.is_ok()); }
             let qp = self.slots[self.cur].queries;
             if qp != vk::QueryPool::null() {
                 ctx().device.cmd_reset_query_pool(self.cmd(), qp, 0, STAMPS * MAX_TIMED);
@@ -20893,6 +20901,7 @@ impl Exec {
     /// must keep it for its work: returned only while no batch is being
     /// recorded, else the batch keeps it).
     pub(super) fn home_bind(&mut self, base: u64, size: u64, written: bool, kind: HomeUse) -> Option<(vk::Buffer, u64, u64, Option<std::sync::Arc<super::homes::HomeBuf>>)> {
+        w2_route::call(w2_route::Call::Home);
         if size == 0 {
             return None;
         }
@@ -21461,6 +21470,7 @@ impl Exec {
     /// compared).
     #[inline]
     pub(super) fn place_binding(&mut self, key: usize, base: u64, size: u64, written: bool) -> Option<(vk::Buffer, u64, u64)> {
+        w2_route::call(w2_route::Call::Binding);
         let mode = super::tune::slot_rep();
         if mode == 0 {
             return self.fe2_place(base, size, written);
@@ -21499,6 +21509,7 @@ impl Exec {
         }
         if valid && mode == 2 {
             self.rep_answer(e.kind, base, size, written, stamp.want);
+            w2_route::attempted(w2_route::VERTEX, w2_route::Route::Slot, true);
             return Some(e.result);
         }
         // (Before the placement: the generations its check is made under, as the memo reads them.)
@@ -21535,6 +21546,7 @@ impl Exec {
     /// the same stamp and generations, is placed on the same pages (its answer ends where that
     /// placement's pages ended).
     pub(super) fn place_index(&mut self, base: u64, size: u64) -> Option<(vk::Buffer, u64, u64)> {
+        w2_route::call(w2_route::Call::Index);
         let mode = super::tune::slot_rep();
         if mode == 0 {
             return self.fe2_place(base, size, false);
@@ -21557,6 +21569,7 @@ impl Exec {
         }
         if let (Some(r), 2) = (hit, mode) {
             self.rep_answer(2, base, size, false, stamp.want);
+            w2_route::attempted(w2_route::INDEX, w2_route::Route::LastIndex, true);
             return Some(r);
         }
         let (ep0, map0, gens0) = (stamp.ep, stamp.map_gen, memo_gens(base, size));
@@ -25893,7 +25906,10 @@ impl Exec {
         let (pre, bq) = (self.slots[self.cur].pre, self.slots[self.cur].bq);
         if !self.pre_open {
             unsafe {
-                c.device.begin_command_buffer(pre, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok();
+                use ash::vk::Handle as _;
+                let observed = w2_route::begin_issue(self.w2_requested_slot, self.cur, true, pre.as_raw());
+                let result = c.device.begin_command_buffer(pre, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT));
+                if observed { w2_route::begin_result(result.is_ok()); }
                 if bq != vk::QueryPool::null() && gpu_qresets() {
                     c.device.cmd_reset_query_pool(pre, bq, BQ_PRE, 2);
                 }
@@ -29969,7 +29985,14 @@ impl Exec {
                         if read_only && self.l3.is_some() && matches!(*res_i, Resolved::Buffer(_)) && super::tune::rc3_label() == 3 && self.l3_unchecked(&[(base, size)]) {
                             self.l3_bind_order(base, size)?;
                         }
-                        let mut tiny =if (tiny_ok && dsw!(self, copy_snap, super::tune::copy_snap()) && super::forward::is_copy_hash(p.code_hash)) || imm.is_some() { self.snapshot_as(base, size, snap_max, false) } else if cs && cm == 2 { self.snapshot_as(base, size, const_snap_max(), false) } else { None };
+                        use w2_route::{Route, VERTEX};
+                        let copy_kernel = tiny_ok && dsw!(self, copy_snap, super::tune::copy_snap()) && super::forward::is_copy_hash(p.code_hash);
+                        let mut observed_copy = w2::armed().then(|| w2_route::early(
+                            copy_kernel, listed && imm.is_some(), spike && imm.is_some(), cs && cm == 2,
+                        )).flatten();
+                        let mut tiny = if copy_kernel || imm.is_some() { self.snapshot_as(base, size, snap_max, false) }
+                            else if cs && cm == 2 { self.snapshot_as(base, size, const_snap_max(), false) } else { None };
+                        if let Some(route) = observed_copy { w2_route::attempted(VERTEX, route, tiny.is_some()); }
                         if cs && cm == 2 {
                             CONST_SNAPS[if tiny.is_some() { 2 } else { 3 }].fetch_add(1, Ordering::Relaxed);
                         }
@@ -30079,7 +30102,8 @@ impl Exec {
                             })
                         };
                         if rres::snapshot::tiny_fallback(tiny_ok, tiny.is_some(), home.is_some()) {
-                            tiny = self.snapshot_as(base, size, 4096, false);
+                            tiny = w2_route::attempt(VERTEX, Route::Tiny, self.snapshot_as(base, size, 4096, false));
+                            observed_copy = Some(Route::Tiny);
                         }
                         if imm_state_on() && home.is_some() && tiny.is_none() && read_only && IMM_PROGS.contains(&p.code_hash) && matches!(*res_i, Resolved::Buffer(_)) {
                             let ep = super::precache::epoch() as u32;
@@ -30111,7 +30135,8 @@ impl Exec {
                         } else if rres::snapshot::data_fallback(read_only, resident.is_some(), home.is_some(), data_load)
                             && dsw!(self, data_snapshots, super::tune::data_snapshots())
                         {
-                            self.snapshot_exact(base, size)
+                            observed_copy = Some(Route::Data);
+                            w2_route::attempt(VERTEX, Route::Data, self.snapshot_exact(base, size))
                         } else {
                             None
                         };
@@ -30124,7 +30149,8 @@ impl Exec {
                         let pre = if rres::snapshot::pre_copy_fallback(read_only, snap.is_some(), mirrored.is_some(), home.is_some())
                             && (!allow_shadow || dsw!(self, pre_cs, super::tune::pre_cs()))
                         {
-                            self.pre_copy(base, size)
+                            observed_copy = Some(Route::PreCopy);
+                            w2_route::attempt(VERTEX, Route::PreCopy, self.pre_copy(base, size))
                         } else {
                             None
                         };
@@ -30149,7 +30175,7 @@ impl Exec {
                             self.race_pending.push(RaceCheck { seq: 0, shader: p.addr, base, words, len: size, hash, queue: self.race_name.clone(), flip: super::FRAMES.load(Ordering::Relaxed), why, cpw, cpw_submit: 0 });
                         }
                         let snap = snap.or(pre);
-                        let mut span = if size > 0 && mirrored.is_none() && snap.is_none() && home.is_none() { span(base, size) } else { None };
+                        let mut span = if size > 0 && mirrored.is_none() && snap.is_none() && home.is_none() { w2_route::attempt(VERTEX, Route::Mapped, span(base, size)) } else { None };
                         if span.is_none() && size > 0 && mirrored.is_none() && snap.is_none() && home.is_none() {
                             // A descriptor reaching past the end of its mappings
                             // (generic sizes on ring allocations): the mapped part
@@ -30158,7 +30184,7 @@ impl Exec {
                                 if end > base && end < base + size {
                                     size = end - base;
                                     how = "mapping_end_clipped";
-                                    span = self::span(base, size);
+                                    span = w2_route::attempt(VERTEX, Route::Clipped, self::span(base, size));
                                 }
                             }
                         }
@@ -30311,7 +30337,10 @@ impl Exec {
                                     // executable's read-only pages, which hold some
                                     // shaders' constants): small read-only ranges
                                     // are copied by the CPU instead of read as zeros.
-                                    let snap = if read_only { self.snapshot(base, size, UNIMPORTABLE_SNAP_MAX) } else { None };
+                                    let snap = if read_only {
+                                        observed_copy = Some(Route::Unimportable);
+                                        w2_route::attempt(VERTEX, Route::Unimportable, self.snapshot(base, size, UNIMPORTABLE_SNAP_MAX))
+                                    } else { None };
                                     match snap {
                                         Some((sbuf, soff, sbias)) => {
                                             placement = Placement::Snapshot;
@@ -30386,6 +30415,21 @@ impl Exec {
                             }
                         }
                         let ri = res_info + RES_INFO_DWORDS as usize * i;
+                        if w2::armed() {
+                            let route = match placement {
+                                Placement::Snapshot | Placement::PreCopy => observed_copy.unwrap_or(Route::Unknown),
+                                Placement::None if info.buffer == vk::Buffer::null() => Route::Null,
+                                Placement::None => Route::Dummy,
+                                Placement::Home => Route::Home,
+                                Placement::Mirrored if super::resident::mirror_mode() => Route::Mirror,
+                                Placement::Mirrored => Route::Unknown,
+                                Placement::Resident | Placement::Shadow | Placement::ShadowReused => Route::ResidentShadow,
+                                Placement::Host if how == "mapping_end_clipped" => Route::Clipped,
+                                Placement::Host => Route::Mapped,
+                                _ => Route::Unknown,
+                            };
+                            w2_route::selected(VERTEX, route);
+                        }
                         if matches!(placement, Placement::Snapshot | Placement::PreCopy) {
                             Self::w_old_copy(p, i, b.kind, res_i);
                         }

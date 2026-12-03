@@ -129,6 +129,7 @@ pub type ExternalFn = Box<dyn FnOnce(vk::CommandBuffer) + Send>;
 #[derive(Default)]
 pub struct List {
     ops: Vec<Op>,
+    w2_begin: Option<crate::gpu::native_pass::rres_w2::route::BeginTicket>,
     /// The commands' arrays (8-byte words: no structure here needs more
     /// alignment).
     arena: Vec<u64>,
@@ -407,6 +408,7 @@ fn recycle(mut l: Box<List>) {
         return;
     }
     l.ops.clear();
+    l.w2_begin = None;
     l.arena.clear();
     l.externals.clear();
     l.seams = [(0, 0); 3];
@@ -667,8 +669,12 @@ unsafe fn play_list_cut(cb: vk::CommandBuffer, l: &mut List, skip: u8, cuts: &[(
         unsafe {
             match *op {
                 Op::Begin(flags) => {
+                    let ticket = l.w2_begin.take();
                     if skip & SKIP_BEGIN == 0 {
-                        let _ = (f0.begin_command_buffer)(cb, &vk::CommandBufferBeginInfo::default().flags(flags));
+                        let result = (f0.begin_command_buffer)(cb, &vk::CommandBufferBeginInfo::default().flags(flags));
+                        if let Some(ticket) = ticket { ticket.played(Some(result == vk::Result::SUCCESS)); }
+                    } else if let Some(ticket) = ticket {
+                        ticket.played(None);
                     }
                 }
                 Op::End => {
@@ -918,7 +924,11 @@ shim!(set_primitive_restart_enable, fp_v1_3.cmd_set_primitive_restart_enable, (e
 
 unsafe extern "system" fn begin_command_buffer(cb: vk::CommandBuffer, info: *const vk::CommandBufferBeginInfo<'_>) -> vk::Result {
     let flags = unsafe { (*info).flags };
-    if record(cb, |l| l.ops.push(Op::Begin(flags))) {
+    if record(cb, |l| {
+        use ash::vk::Handle as _;
+        l.w2_begin = crate::gpu::native_pass::rres_w2::route::deferred_begin(cb.as_raw());
+        l.ops.push(Op::Begin(flags));
+    }) {
         return vk::Result::SUCCESS;
     }
     direct(cb);

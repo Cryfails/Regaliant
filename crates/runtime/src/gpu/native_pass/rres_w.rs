@@ -24,9 +24,9 @@ macro_rules! reasons {
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         #[repr(u8)]
         pub(in crate::gpu) enum Reason { $($name),+ }
-        const REASONS: &[Reason] = &[$(Reason::$name),+];
+        pub(super) const REASONS: &[Reason] = &[$(Reason::$name),+];
         impl Reason {
-            fn name(self) -> &'static str { match self { $(Self::$name => $text),+ } }
+            pub(super) fn name(self) -> &'static str { match self { $(Self::$name => $text),+ } }
         }
     }
 }

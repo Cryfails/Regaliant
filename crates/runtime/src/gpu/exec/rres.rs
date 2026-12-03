@@ -22,6 +22,19 @@ pub(in crate::gpu) mod snapshot;
 #[cfg(test)]
 mod tests;
 
+/// Gate the packet-only route before touching the executor. The current sealed
+/// Run lacks translated resource identity even when its index proof succeeds.
+pub(in crate::gpu) fn w2_refuse_unsealed_plan(
+    worker: bool, index: Result<bool, w::Reason>,
+) -> w::Reason {
+    if !worker { return w::Reason::Main; }
+    match index {
+        Err(reason) => reason,
+        Ok(false) => w::Reason::Size,
+        Ok(true) => w::Reason::NoPlan,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::gpu) enum Refusal {
     Batch,

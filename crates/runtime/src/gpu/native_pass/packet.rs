@@ -2144,9 +2144,12 @@ fn find_draw<T>(
             return None;
         }
         if let DrawLookup::Begin { worker } = lookup && let Some(score) = &origin.batch.w2 {
+            let run = unsafe { (&*slot.runs.get())[member.run].assume_init_ref() };
+            let index = super::rres_w::index_range(run.index.ok(), member.settled.and(member.record).ok());
+            let reason = crate::gpu::exec::rres::w2_refuse_unsealed_plan(worker, index.map(|range| range.is_some()));
             super::rres_w2::member(score, super::rres_w2::MemberId {
                 slot: id, producer: walk.producer, walk: walk.serial, ordinal: i,
-            }, at, worker);
+            }, at, worker, reason);
         }
         if let Some(reach) = reach {
             reach.hit.fetch_add(1, Relaxed);

@@ -11,6 +11,7 @@ pub(crate) use crate::gpu::gfx_key::GfxState;
 use crate::gpu::gfx_key::{GfxKey, GfxStageKey, MAX_RT, rect_gs_mask, target_write_mask};
 use crate::gpu::images::{self, Surface, Target};
 use crate::gpu::native_pass::{packet as rres_packet, rres_w as w};
+use crate::gpu::native_pass::rres_w2::route as w2_route;
 use crate::gpu::native_pass::oldcore::{self as old, Path as OldPath, Segment as OldSegment};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::AtomicU32;
@@ -4628,12 +4629,18 @@ impl Exec {
             // (`ix_how` for `tune draw_trace`: 1 a home, 2 a batch-start copy, 3 a snapshot, 0 in place.)
             let mut ix_how = 0u8;
             old::boundary(OldSegment::TailIndex);
+            use w2_route::{INDEX, Route};
             let snap = index_home.as_ref().map(|h| (h.0, h.1, 0)).inspect(|_| ix_how = 1).or_else(|| {
                 a.index.filter(|_| a.card.is_none()).and_then(|(addr, size)| {
                     let bytes = a.count as u64 * size as u64;
-                    self.pre_copy(addr, bytes).inspect(|_| ix_how = 2).or_else(|| self.snapshot(addr, bytes, crate::gpu::tune::snap_index()).inspect(|_| ix_how = 3))
+                    w2_route::attempt(INDEX, Route::BatchCopy, self.pre_copy(addr, bytes)).inspect(|_| ix_how = 2)
+                        .or_else(|| w2_route::attempt(INDEX, Route::IndexSnapshot,
+                            self.snapshot(addr, bytes, crate::gpu::tune::snap_index())).inspect(|_| ix_how = 3))
                 })
             });
+            let observed_index_route = match ix_how {
+                1 => Route::Home, 2 => Route::BatchCopy, 3 => Route::IndexSnapshot, _ => Route::Mapped,
+            };
             if let Some(d) = self.dt.as_mut() {
                 d.vs = vs.code_hash;
                 d.ps = ps.as_ref().map_or(0, |p| p.code_hash);
@@ -4682,6 +4689,7 @@ impl Exec {
                 let ps_ring = if sgpr_rings[1] == vk::Buffer::null() { sgpr_rings[0] } else { sgpr_rings[1] };
                 old::boundary(OldSegment::Emit);
                 self.draw_run_open(cmd, layout, a, base_vertex, index, [sgpr_rings[0], ps_ring], sgpr_at, appendable, gpu_run)?;
+                if index.is_some() { w2_route::selected(INDEX, observed_index_route); }
             } else if let (Some(c), Some(p)) = (&a.card, &card_placed) {
                 if witness { w::gap(w::INDEX, w::Gap::Address); }
                 old::boundary(OldSegment::Emit);
@@ -4697,11 +4705,13 @@ impl Exec {
                     if witness { w::index_bound(addr, index_bytes(size), sbuf.as_raw(), soff + sbias); }
                     old::boundary(OldSegment::Emit);
                     c.device.cmd_draw_indexed(cmd, a.count, a.instances, 0, base_vertex, a.first_instance);
+                    w2_route::selected(INDEX, observed_index_route);
                 }
                 Some((addr, size)) => {
                     let bytes = a.count as u64 * size as u64;
-                    let span = super::span(addr, bytes);
+                    let span = w2_route::attempt(INDEX, Route::Mapped, super::span(addr, bytes));
                     let Some((buffer, start, _)) = span else {
+                        w2_route::selected(INDEX, Route::Unmapped);
                         return Err(format!("index buffer {addr:#x}+{bytes:#x} is not mapped GPU memory (draw skipped)"));
                     };
                     let ty = if size == 4 { vk::IndexType::UINT32 } else { vk::IndexType::UINT16 };
@@ -4712,6 +4722,7 @@ impl Exec {
                     if witness { w::index_bound(addr, bytes, buffer.as_raw(), addr - start); }
                     old::boundary(OldSegment::Emit);
                     c.device.cmd_draw_indexed(cmd, a.count, a.instances, 0, base_vertex, a.first_instance);
+                    w2_route::selected(INDEX, Route::Mapped);
                 }
                 None => {
                     old::boundary(OldSegment::Emit);

@@ -981,7 +981,9 @@ pub(super) fn walk_exit(frame: u64) {
 }
 
 pub(super) fn retire_producer(who: u64) {
-    if let Some(pool) = POOL.get() && let Some(index) = pool.producer_index(who, false) {
+    if let Some(pool) = POOL.get() && pool.live_producers.load(Acquire) != 0
+        && let Some(index) = pool.producer_index(who, false)
+    {
         let producer = &pool.producers[index];
         producer.retired.store(1, Release);
         if let Some(mut guard) = producer.claim() && let Some(id) = guard.state().open.take() {
@@ -1106,6 +1108,7 @@ impl Batch {
 
 impl Drop for Batch {
     fn drop(&mut self) {
+        if self.is_empty() { return; }
         let Some(pool) = POOL.get() else { return; };
         let mut next = self.first;
         while let Some(reference) = next {
@@ -1699,15 +1702,11 @@ enum Bind {
     Different,
 }
 
-fn stage_read_hash(stage: &crate::gpu::shaders::Prepared) -> u64 {
+pub(in crate::gpu) fn stage_read_hash(stage: &crate::gpu::shaders::Prepared) -> u64 {
     stage.reads.iter().fold(crate::gpu::BUFFER_HASH_SEED, |hash, &(address, size)| {
         [address as u32, (address >> 32) as u32, size as u32, (size >> 32) as u32]
             .into_iter().fold(hash, crate::gpu::fold_buffer_hash)
     })
-}
-
-pub(in crate::gpu) fn binding_read_set(stage: &crate::gpu::shaders::Prepared) -> Option<u64> {
-    lower_active().then(|| stage_read_hash(stage))
 }
 
 fn word_matches(coverage: crate::gpu::forward::PacketWord, waited: bool, guest: u32, expected: u32) -> Bind {

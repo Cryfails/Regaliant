@@ -60,7 +60,7 @@ pub(super) static CALLERS: &[Fingerprint] = &[
     fingerprint(0xa83931, 72, 0x38c7abe8a2234553),
     fingerprint(0xa86010, 59, 0xf7a577ea518e541c),
     fingerprint(0xa843d0, 219, 0x944adaa98e7ce463),
-    fingerprint(0x25106e8, 32, 0xc8ba8a8a3677d75c),
+    fingerprint(0x25106e8, 32, 0x04764fafbdaec3cd),
     fingerprint(0xa84de0, 203, 0x887e173038f30c25),
     fingerprint(0x91165a, 4, 0xe115316e27202d97),
     fingerprint(0x911846, 4, 0xe115516e272063f7),
@@ -783,6 +783,21 @@ fn project_state(field: &Field, state: Option<&State>) -> FieldState<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selector_jump_table_fingerprint_matches_the_title() {
+        // Eight little-endian rel32 entries from the read-only table.
+        let entries = [
+            0xfe573d13u32, 0xfe573da5, 0xfe573d7b, 0xfe573d01,
+            0xfe573d8d, 0xfe573d25, 0xfe573d3d, 0xfe573d01,
+        ];
+        let bytes: [u8; 32] = std::array::from_fn(|i| entries[i / 4].to_le_bytes()[i % 4]);
+        let fingerprint = CALLERS.iter().find(|item| item.rva == 0x25106e8).unwrap();
+        assert_eq!(fingerprint.len, bytes.len());
+        let measured = crate::titlefix::fnv1a(&bytes);
+        assert_eq!(fingerprint.hash, measured);
+        assert_ne!(measured, 0xc8ba8a8a3677d75c);
+    }
 
     fn selected(five: bool) -> Selection {
         Selection {

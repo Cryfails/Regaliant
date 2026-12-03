@@ -270,6 +270,7 @@ fn arm_with_options(label: &str, intervals: &str, seal_order: bool, lower_draw: 
         super::compare::prepare();
     }
     let epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
+    super::fault::reset();
     if epoch > readers::MAX_EPOCH.min(EPOCH_NUMBER) || (draw_sites && epoch > draw_sites::MAX_EPOCH) {
         return Err("npass window epoch exhausted");
     }
@@ -770,6 +771,7 @@ impl Window {
             class(C_LOOP), class(C_STATE), class(C_FRONT));
         members::render(&mut out, self.label, self.epoch, sampled);
         out.push_str(&comparison);
+        super::fault::render(&mut out, self.label, self.intervals as u64);
         if self.level != 0 {
             super::span::fam2::render(
                 &mut out, self.label, self.epoch, self.intervals as u64,

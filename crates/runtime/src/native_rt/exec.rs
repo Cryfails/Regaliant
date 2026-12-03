@@ -2435,6 +2435,27 @@ fn reread_cpu() -> bool {
     ::native::exec::ab(&AB_REREAD_CPU, || std::env::var("DS_NATIVE_REREAD_CPU").ok().as_deref() == Some("1"))
 }
 
+/// The write-backs' landings stamped (`Run::stamp_landed`) wherever the records' load words are read
+/// again by them (`Run::loads_changed` with `reread_cpu` off). From a5b43e51 (2026-12-02) to
+/// 2026-12-03 they were stamped only with `load_filter` on, which is off by default: no load word was
+/// read again where a GPU write-back landed on its page after the hand-over. `DS_NATIVE_LANDED=0`
+/// (diagnosis): as then.
+fn landed_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    !reread_cpu() && *ON.get_or_init(|| std::env::var("DS_NATIVE_LANDED").ok().as_deref() != Some("0"))
+}
+
+/// `DS_NATIVE_LOADS_FOOT=0` (A/B; core system 2): a record's load words checked at its command load
+/// by load (`Run::mirror_split`, `Run::loads_changed`), as before 2026-12-03. Otherwise its pages,
+/// gathered into up to three ranges, are checked once each first (`Run::loads_clean`), and only a
+/// record with a page GPU work wrote that guest memory does not hold yet, or one a write-back landed
+/// on after its hand-over, is checked load by load. Those checks were ~10% of the executor's thread
+/// at the level load (run -215126's profile). Off with the diagnoses that read every record's loads.
+fn loads_foot() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    !reread_cpu() && *ON.get_or_init(|| std::env::var("DS_NATIVE_LOADS_FOOT").ok().as_deref() != Some("0") && !late_words_on() && gpu_loads_check() == 0 && loads_watch() == 0)
+}
+
 /// `DS_NATIVE_LATE_WORDS=1` (diagnosis for the GPU loads, core system 2): a record's load words
 /// that guest memory holds otherwise at the command's execution than the walk read them, sorted
 /// by why: a GPU write-back landed on their pages after the submission's hand-over, or the CPU
@@ -8772,6 +8793,8 @@ struct XStats {
     /// Records' loads read again from guest memory, and those passed over (`loads_changed`).
     loads_kept: u64,
     loads_skipped: u64,
+    /// Records whose loads needed nothing at their command, their pages checked by range (`loads_foot`).
+    loads_clean: u64,
     /// `late_words_on`: loads whose words changed after the walk read them, by engine allocator:
     /// [changed, a write-back landed, the CPU's seen by a look since, the CPU's after the last
     /// look]; and the lines logged.
@@ -9779,6 +9802,10 @@ impl Run {
                     self.stats.snap_words += snap_patch_rec(&SNAPS.lock(), si, &mut d.rec, &pre.srcs.loads);
                 } else if exec_takes() && !d.rec.srcs().loads.is_empty() {
                     d.loads_done = true;
+                    if loads_foot() && self.loads_clean(&d.rec.srcs().loads, d.h) {
+                        self.stats.loads_clean += 1;
+                        return;
+                    }
                     let pre = d.rec.pre.clone();
                     let (gpu, cpu) = self.mirror_split(&pre.srcs.images, &pre.srcs.loads);
                     let cpu = self.loads_changed(cpu.as_deref().unwrap_or(&pre.srcs.loads), d.h);
@@ -9809,8 +9836,15 @@ impl Run {
                     }
                 } else if exec_takes() {
                     d.loads_done = true;
+                    let foot = loads_foot();
+                    let vs_clean = foot && (d.vs.2.srcs().loads.is_empty() || self.loads_clean(&d.vs.2.srcs().loads, d.h));
+                    let ps_clean = foot && d.ps.as_ref().is_none_or(|ps| ps.2.srcs().loads.is_empty() || self.loads_clean(&ps.2.srcs().loads, d.h));
+                    self.stats.loads_clean += vs_clean as u64 + (ps_clean && d.ps.is_some()) as u64;
+                    if vs_clean && ps_clean {
+                        return;
+                    }
                     let pre = d.vs.2.pre.clone();
-                    if !pre.srcs.loads.is_empty() {
+                    if !vs_clean && !pre.srcs.loads.is_empty() {
                         let (gpu, cpu) = self.mirror_split(&pre.srcs.images, &pre.srcs.loads);
                         let cpu = self.loads_changed(cpu.as_deref().unwrap_or(&pre.srcs.loads), d.h);
                         if late_words_on() {
@@ -9825,7 +9859,7 @@ impl Run {
                         self.stats.guest_words += patch_from_guest(&mut d.vs.2, &cpu);
                         d.vs_own_loads.extend(gpu);
                     }
-                    if let Some(ps) = d.ps.as_mut() {
+                    if let Some(ps) = d.ps.as_mut().filter(|_| !ps_clean) {
                         let pre = ps.2.pre.clone();
                         if !pre.srcs.loads.is_empty() {
                             let (gpu, cpu) = self.mirror_split(&pre.srcs.images, &pre.srcs.loads);
@@ -11102,7 +11136,7 @@ impl Run {
     /// in guest memory, stamped on the takes' copy clock (`loads_changed`): the write watch does
     /// not see them, and a record's words read before they landed are stale.
     fn stamp_landed(&mut self, p: &Pages) {
-        if p.is_empty() || !(load_filter() || late_words_on()) {
+        if p.is_empty() || !(load_filter() || late_words_on() || landed_on()) {
             return;
         }
         let c = LOOK_CLOCK.fetch_add(1, Ordering::SeqCst) + 1;
@@ -11490,11 +11524,9 @@ impl Run {
 
     /// The loads whose words GPU work wrote and guest memory does not hold yet (taken from the
     /// mirror on the GPU), and the others, None when all of them are.
-    fn mirror_split(&mut self, tsharps: &[(u32, u64, u8)], loads: &[(u32, u64, u32)]) -> (Vec<(u32, u64, u32)>, Option<Vec<(u32, u64, u32)>>) {
-        // (GPU work's results not yet in guest memory: written since the last gather, or by a gather
-        // the guest thread has not done yet. Every page written since the last drain counted, ~40 ms
-        // a heavy gameplay flip went to copying nearly every record's words from the mirror, run
-        // -220615 against -220140.)
+    /// The gathers the guest thread has done since the last look: their pages stamped as landed
+    /// (`stamp_landed`) and out of the pending union (`mirror_split`, `loads_clean`).
+    fn settle_gathers(&mut self) {
         let done = GUEST_V_DONE.load(Ordering::Acquire);
         if self.gather_pending.front().is_some_and(|&(v, _)| v <= done) {
             while self.gather_pending.front().is_some_and(|&(v, _)| v <= done) {
@@ -11510,6 +11542,60 @@ impl Run {
             }
             self.pending_union = u;
         }
+    }
+
+    /// Whether a record's load words need nothing at its command (`loads_foot`): none outside the
+    /// marks window, none on a page GPU work wrote that guest memory does not hold yet (the sets
+    /// `mirror_split` reads) and none on a page a write-back landed on after `h` (the clocks
+    /// `loads_changed` reads). Its loads' pages gathered into up to three ranges in one pass, each
+    /// range checked once; false where they need more ranges (checked load by load then).
+    fn loads_clean(&mut self, loads: &[(u32, u64, u32)], h: u64) -> bool {
+        let mut r = [(0u64, 0u64); 3];
+        let mut n = 0usize;
+        for &(_, a, k) in loads {
+            if k == 0 {
+                continue;
+            }
+            let a = a & !3;
+            let len = 4 * k as u64;
+            if !in_window(a, len) {
+                return false;
+            }
+            let (p0, p1) = (a >> 12, ((a + len - 1) >> 12) + 1);
+            match r[..n].iter_mut().find(|x| p0 <= x.1 && x.0 <= p1) {
+                Some(x) => *x = (x.0.min(p0), x.1.max(p1)),
+                None if n < 3 => {
+                    r[n] = (p0, p1);
+                    n += 1;
+                }
+                None => return false,
+            }
+        }
+        self.settle_gathers();
+        let spans = [self.dirty_gather.span(), self.pending_union.span(), self.dma_dirty.span()];
+        let base = MARKS_BASE >> 12;
+        for &(p0, p1) in &r[..n] {
+            let near = |k: usize| spans[k].is_some_and(|(lo, hi)| p0 < hi && lo < p1);
+            if (near(0) && self.dirty_gather.overlaps(p0, p1)) || (near(1) && self.pending_union.overlaps(p0, p1)) || (near(2) && self.dma_dirty.overlaps(p0, p1)) {
+                return false;
+            }
+            if !self.landed_at.is_empty() && p0 >= base {
+                for blk in (p0 - base) >> LANDED_SHIFT..=(p1 - 1 - base) >> LANDED_SHIFT {
+                    if self.landed_at.get(blk as usize).is_some_and(|&c| c > h) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn mirror_split(&mut self, tsharps: &[(u32, u64, u8)], loads: &[(u32, u64, u32)]) -> (Vec<(u32, u64, u32)>, Option<Vec<(u32, u64, u32)>>) {
+        // (GPU work's results not yet in guest memory: written since the last gather, or by a gather
+        // the guest thread has not done yet. Every page written since the last drain counted, ~40 ms
+        // a heavy gameplay flip went to copying nearly every record's words from the mirror, run
+        // -220615 against -220140.)
+        self.settle_gathers();
         // (Each set's span first: most loads lie outside them all, and three interval lookups a
         // load were ~5% of the executor's thread in heavy views, run -020852.)
         let spans = [self.dirty_gather.span(), self.pending_union.span(), self.dma_dirty.span()];
@@ -12073,8 +12159,9 @@ impl Run {
                     let s: Vec<String> = v.iter().map(|(o, c)| format!("{o} {}: {} changed, {} landed, {} the CPU's seen by a look since, {} the CPU's after the last look", names.get(o).map_or("?", |s| s.as_str()), c[0], c[1], c[2], c[3])).collect();
                     crate::info!("native exec: late words over the last 600 flips (loads, by engine allocator): {}", s.join("; "));
                 }
-                if self.flips % 600 == 0 && self.stats.loads_kept + self.stats.loads_skipped > 0 {
-                    crate::info!("native exec: records' loads read again from guest memory over the last 600 flips: {:.0} a flip, {:.0} passed over (their pages not copied since their submission's hand-over); chunks of copy clocks {}", self.stats.loads_kept as f64 / 600.0, self.stats.loads_skipped as f64 / 600.0, self.copied_at.iter().filter(|c| c.is_some()).count());
+                if self.flips % 600 == 0 && self.stats.loads_kept + self.stats.loads_skipped + self.stats.loads_clean > 0 {
+                    crate::info!("native exec: records' loads read again from guest memory over the last 600 flips: {:.0} a flip, {:.0} passed over (their pages not copied since their submission's hand-over); records whose loads needed nothing, their pages checked by range, {:.0} a flip; chunks of copy clocks {}", self.stats.loads_kept as f64 / 600.0, self.stats.loads_skipped as f64 / 600.0, self.stats.loads_clean as f64 / 600.0, self.copied_at.iter().filter(|c| c.is_some()).count());
+                    self.stats.loads_clean = 0;
                     self.stats.loads_kept = 0;
                     self.stats.loads_skipped = 0;
                 }

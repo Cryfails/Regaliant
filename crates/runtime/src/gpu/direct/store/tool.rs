@@ -238,38 +238,62 @@ fn translator_gate(switch: Option<&str>) -> Result<(), String> {
     }
 }
 
+fn check_sources(
+    programs: &[(PairRow, Program)], mut report: impl FnMut(&str), mut refuse: impl FnMut(&str),
+) -> Result<Vec<Sources>, String> {
+    let mut same = 0;
+    let mut differ = 0;
+    let mut recipe_refused = 0;
+    let mut translation_error = None;
+    let mut sources = Vec::with_capacity(programs.len());
+    let mut max_rows = 0;
+    for (row, program) in programs {
+        let checked = match Sources::check(program) {
+            Ok(checked) => checked,
+            Err(reason) => {
+                refuse(&format!("A7 SOURCE_REFUSED prog={:016x} reason={reason}", row.id));
+                translation_error.get_or_insert(reason);
+                continue;
+            }
+        };
+        if checked.hashes_match { same += 1; } else { differ += 1; }
+        match checked.sources {
+            Ok(source) => {
+                let size = |rows: &[recipe::RecipeRow]| 12 + 16 * rows.len();
+                let vs_bytes = size(&source.recipes.vs);
+                let fs_bytes = source.recipes.fs.as_deref().map_or(0, size);
+                max_rows = max_rows.max(source.recipes.vs.len()).max(source.recipes.fs.as_ref().map_or(0, Vec::len));
+                report(&format!("A7 STORE_RECIPE prog={:016x} vs_bytes={vs_bytes} fs_bytes={fs_bytes}", row.id));
+                sources.push(source);
+            }
+            Err(reason) => {
+                recipe_refused += 1;
+                refuse(&format!("A7 STORE_RECIPE_REFUSED prog={:016x} reason={reason}", row.id));
+            }
+        }
+    }
+    let line = format!("A7 SPIRV same={same} differ={differ}");
+    report(&line);
+    report(&format!("A7 STORE_RECIPE_CAP rows={max_rows}/{}", recipe::MAX_ROWS));
+    if recipe_refused != 0 {
+        let line = format!("A7 RECIPE_REFUSALS total={recipe_refused}");
+        report(&line);
+        return Err(line);
+    }
+    if differ != 0 {
+        return Err(line);
+    }
+    if let Some(reason) = translation_error {
+        return Err(reason);
+    }
+    Ok(sources)
+}
+
 fn compile(
     c: &runtime_vk::Ctx, d: &Device, folder: &Folder,
     programs: &[(PairRow, Program)], measure: bool,
 ) -> Result<(), String> {
-    let mut same = 0;
-    let mut differ = 0;
-    let mut sources = Vec::with_capacity(programs.len());
-    let mut max_rows = 0;
-    for (row, program) in programs {
-        let result = Sources::new(program);
-        if let Ok(source) = &result {
-            let size = |rows: &[recipe::RecipeRow]| 12 + 16 * rows.len();
-            let vs_bytes = size(&source.recipes.vs);
-            let fs_bytes = source.recipes.fs.as_deref().map_or(0, size);
-            max_rows = max_rows.max(source.recipes.vs.len()).max(source.recipes.fs.as_ref().map_or(0, Vec::len));
-            println!("A7 STORE_RECIPE prog={:016x} vs_bytes={vs_bytes} fs_bytes={fs_bytes}", row.id);
-            same += 1;
-        } else {
-            differ += 1;
-            if let Err(reason) = &result {
-                eprintln!("A7 STORE_RECIPE_REFUSED prog={:016x} reason={reason}", row.id);
-            }
-        }
-        sources.push(result);
-    }
-    let line = format!("A7 SPIRV same={same} differ={differ}");
-    println!("{line}");
-    println!("A7 STORE_RECIPE_CAP rows={max_rows}/{}", recipe::MAX_ROWS);
-    if differ != 0 {
-        return Err(line);
-    }
-    let sources = sources.into_iter().collect::<Result<Vec<_>, _>>()?;
+    let sources = check_sources(programs, |line| println!("{line}"), |line| eprintln!("{line}"))?;
     let nonce = measure.then(exec::fresh_module_nonce);
     let mut translate_total = 0;
     let mut create_total = 0;
@@ -502,6 +526,64 @@ mod tests {
     use super::super::BinaryHeader;
     use super::super::tests::Temp;
 
+    fn source_report(bad_recipe: bool, different_hash: bool) -> (bool, Vec<String>, Vec<String>) {
+        let mut program = super::super::tests::sample();
+        let stage = &mut program.vs;
+        let translation = crate::gpu::shaders::translate_code_unkept(
+            &stage.code, stage.code_hash, stage.key_spec().unwrap(),
+        ).unwrap();
+        let module = exec::module_code_for_objects(&translation.out.spirv);
+        stage.spirv_hash = super::super::words_hash(&module) ^ u64::from(different_hash);
+        stage.write_bits = (!bad_recipe).then(Vec::new);
+        (program.flags, program.sgpr_pc, program.bindings) = exec::draw::a7_layout(&translation, None, program.push);
+        let row = PairRow {
+            id: 7, vs: program.vs.id(), ps: None, draws: 1, store_ids: program.store_ids.clone(),
+        };
+        let mut reports = Vec::new();
+        let mut refusals = Vec::new();
+        let result = check_sources(&[(row, program)], |s| reports.push(s.to_owned()), |s| refusals.push(s.to_owned()));
+        (result.is_ok(), reports, refusals)
+    }
+
+    #[test]
+    fn recipe_refusal_preserves_the_equal_spirv_count() {
+        let (ok, reports, refusals) = source_report(true, false);
+        assert!(!ok);
+        assert!(reports.iter().any(|line| line == "A7 SPIRV same=1 differ=0"), "{reports:?}");
+        assert!(reports.iter().any(|line| line == "A7 RECIPE_REFUSALS total=1"), "{reports:?}");
+        assert_eq!(refusals, ["A7 STORE_RECIPE_REFUSED prog=0000000000000007 reason=recipe_write_bits_absent"]);
+    }
+
+    #[test]
+    fn spirv_difference_does_not_refuse_a_valid_recipe() {
+        let (ok, reports, refusals) = source_report(false, true);
+        assert!(!ok);
+        assert!(reports.iter().any(|line| line == "A7 SPIRV same=0 differ=1"), "{reports:?}");
+        assert!(refusals.is_empty(), "{refusals:?}");
+        assert!(!reports.iter().any(|line| line.starts_with("A7 RECIPE_REFUSALS ")), "{reports:?}");
+    }
+
+    #[test]
+    fn recipe_refusal_and_spirv_difference_are_both_reported() {
+        let (ok, reports, refusals) = source_report(true, true);
+        assert!(!ok);
+        assert!(reports.iter().any(|line| line == "A7 SPIRV same=0 differ=1"), "{reports:?}");
+        assert!(reports.iter().any(|line| line == "A7 RECIPE_REFUSALS total=1"), "{reports:?}");
+        assert_eq!(refusals, ["A7 STORE_RECIPE_REFUSED prog=0000000000000007 reason=recipe_write_bits_absent"]);
+    }
+
+    #[test]
+    fn valid_recipe_and_equal_spirv_keep_the_build_rows() {
+        let (ok, reports, refusals) = source_report(false, false);
+        assert!(ok);
+        assert!(refusals.is_empty());
+        assert_eq!(reports, [
+            "A7 STORE_RECIPE prog=0000000000000007 vs_bytes=44 fs_bytes=0".to_owned(),
+            "A7 SPIRV same=1 differ=0".to_owned(),
+            format!("A7 STORE_RECIPE_CAP rows=2/{}", recipe::MAX_ROWS),
+        ]);
+    }
+
     fn binary(value: u8) -> Binaries {
         use recipe::{RecipeOp, RecipeRow};
         Binaries {
@@ -596,7 +678,9 @@ mod tests {
         let pair = program.id();
         program.write(&root.0).unwrap();
         let program = Program::read(&root.0, pair).unwrap();
-        let source = Sources::new(&program).unwrap();
+        let checked = Sources::check(&program).unwrap();
+        assert!(checked.hashes_match);
+        let source = checked.sources.unwrap();
         let make_header = |stage, next_stage, spirv_hash| BinaryHeader { stage, next_stage, spirv_hash,
             bindings_hash: super::super::bindings_hash(program.flags, &program.bindings), subgroup_size: 0 };
         let headers = Headers {

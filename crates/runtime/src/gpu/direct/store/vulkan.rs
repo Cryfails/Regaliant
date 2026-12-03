@@ -263,32 +263,35 @@ pub(in crate::gpu::native_pass::direct) struct Sources {
     pub(super) recipes: Recipes,
 }
 
+pub(super) struct CheckedSources {
+    pub hashes_match: bool,
+    pub sources: Result<Sources, &'static str>,
+}
+
 impl Sources {
-    pub fn new(program: &Program) -> Result<Self, String> {
+    pub(super) fn check(program: &Program) -> Result<CheckedSources, String> {
         let start = Instant::now();
         let translate = |p: &super::StageRecord| shaders::translate_code_unkept(&p.code, p.code_hash, p.key_spec()?);
         let vs = translate(&program.vs)?;
         let fs = program.ps.as_ref().map(translate).transpose()?;
         let (flags, sgpr_pc, bindings) = exec::draw::a7_layout(&vs, fs.as_ref(), program.push);
-        if (flags, sgpr_pc, &bindings) != (program.flags, program.sgpr_pc, &program.bindings) {
-            return Err("translated layout differs from the capture".into());
-        }
         let module = |t: &shaders::Translated| exec::module_code_for_objects(&t.out.spirv).into_owned();
         let vs_words = module(&vs);
         let fs_words = fs.as_ref().map(module);
         let translate_us = start.elapsed().as_micros();
-        let recipes = Recipes {
-            vs: recipe::project(&vs, &program.vs, &bindings)?,
-            fs: fs.as_ref().zip(program.ps.as_ref()).map(|(t, p)| recipe::project(t, p, &bindings)).transpose()?,
-        };
-        let sources = Self { vs: vs_words, fs: fs_words, recipes, translate_us };
-        if !sources.hashes_match(program) { return Err("recipe_spirv_differs".into()); }
-        Ok(sources)
-    }
-
-    pub fn hashes_match(&self, program: &Program) -> bool {
-        words_hash(&self.vs) == program.vs.spirv_hash
-            && self.fs.as_deref().map(words_hash) == program.ps.as_ref().map(|p| p.spirv_hash)
+        let hashes_match = words_hash(&vs_words) == program.vs.spirv_hash
+            && fs_words.as_deref().map(words_hash) == program.ps.as_ref().map(|p| p.spirv_hash);
+        let sources = (|| {
+            if (flags, sgpr_pc, &bindings) != (program.flags, program.sgpr_pc, &program.bindings) {
+                return Err("translated layout differs from the capture");
+            }
+            let recipes = Recipes {
+                vs: recipe::project(&vs, &program.vs, &bindings)?,
+                fs: fs.as_ref().zip(program.ps.as_ref()).map(|(t, p)| recipe::project(t, p, &bindings)).transpose()?,
+            };
+            Ok(Self { vs: vs_words, fs: fs_words, recipes, translate_us })
+        })();
+        Ok(CheckedSources { hashes_match, sources })
     }
 
     pub fn create<'a>(

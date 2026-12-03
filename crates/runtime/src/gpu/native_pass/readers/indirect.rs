@@ -834,7 +834,8 @@ pub(in crate::gpu::native_pass) fn render(
     }
     let copies = COPY_HITS.get(epoch);
     let copy_bytes = COPY_BYTES.get(epoch);
-    let copy_records_max = if complete { COPY_RECORDS_MAX.get(epoch).to_string() } else { "unavailable".into() };
+    let maximum = COPY_RECORDS_MAX.get(epoch);
+    let copy_records_max = if complete && maximum != 0 { maximum.to_string() } else { "unavailable".into() };
     let ticks = COPY_TICKS.get(epoch);
     let hz = flightrec::frequency_hz();
     let copy_ns = if hz == 0 || ticks == u64::from(u32::MAX) || !complete { "unavailable".into() }

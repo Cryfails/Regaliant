@@ -10,8 +10,9 @@ pub(super) const CAPTURE: u32 = 1;
 pub(in crate::gpu::native_pass) const DEFAULT_OFF: &[u64] = &[
     0xab629c, 0xa23f00, 0x1d0cc32, 0x1d10b90,
     0x911ca9, 0x911daa, 0x915540, 0xa04ed0, 0x913136, 0x91509e, 0xada5fa, 0xadaaa4, 0x1d18f4f, 0x1d18be8,
+    0xac33e0, 0xad8e6f,
 ];
-pub(in crate::gpu::native_pass) const ORDER_ON_DISABLES: &[u64] = &[0xab629c, 0xa23f00, 0x1d0cc32, 0x1d10b90];
+pub(in crate::gpu::native_pass) const ORDER_ON_DISABLES: &[u64] = &[0xab629c, 0xa23f00, 0x1d0cc32, 0x1d10b90, 0xac33e0, 0xad8e6f];
 
 pub(super) fn optional(rva: u64) -> bool {
     DEFAULT_OFF.contains(&rva)
@@ -354,10 +355,12 @@ pub(in crate::gpu::native_pass) fn arm(epoch: u64, capture: bool, counters: bool
     let Some(registry) = registry() else { return };
     let proof = super::proof::active() == epoch;
     if capture { super::indirect::arm_counts(epoch); }
+    super::streams::arm(if capture { epoch } else { 0 });
     EPOCH.store(if capture { epoch } else { 0 }, Ordering::Release);
     let mut disabled_mask = 0;
     for (index, site) in registry.physical.iter().enumerate() {
-        let read = capture && site.regular() && !disabled.contains(&site.code.rva);
+        let read = capture && site.regular()
+            && (!disabled.contains(&site.code.rva) || super::streams::wants(site.code.rva));
         let prove = proof && site.subscribers.iter().any(|(_, handler)| !handler.regular());
         let count = counters && site.counter.is_some();
         let flags = u32::from(read) * CAPTURE | u32::from(count) * COUNTER | u32::from(prove) * PROOF;

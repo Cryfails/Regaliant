@@ -157,6 +157,7 @@ impl Rows {
     pub(super) fn render(self, label: &str, epoch: u64, flips: usize, complete: bool, out: &mut String) {
         if !self.rows.is_empty() {
             readers::render_a10(out, label, epoch, flips, complete, self.a10);
+            readers::render_streams(out, label, epoch);
             let registers = readers::HEADER_PAIR_REGISTERS.map(|register| format!("{register:#x}")).join(",");
             let HeaderCounts { members, same_origin, other_origin, unreadable } = self.header;
             let fields = readers::HEADER_PAIR_GROUPS;

@@ -6,6 +6,7 @@ use std::sync::atomic::{
 use super::super::game::TraceId;
 use super::Loss;
 use super::sites::{Abi, Fingerprint, HookArgs};
+use super::streams;
 use super::types::{
     Capture, CaptureFailure, Field, FieldState, FrozenMember, LowerLeaf, ReaderSite, Source, Value,
 };
@@ -49,6 +50,8 @@ struct Root {
     section: u64,
     sequence: u64,
     layout: Result<Layout, TraceId>,
+    // Present only while the `stream_receipts` switch is on.
+    stream: Option<streams::Receipt>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -68,6 +71,9 @@ pub(super) const SITES: &[ReaderSite<State>] = &[
     site(COPY_WRAPPER, 5, 0x0c3a1f7669bc43c3, observe_copy_wrapper),
     site(MATERIAL_COPY, 6, 0x82d75a35aabe38aa, capture_copy),
     site(COPY_BODY, 6, 0x82d75a35aabe38aa, capture_copy),
+    // Optional sites of the `stream_receipts` switch, off unless it is on.
+    site(streams::RETIRE_SITE, 6, 0x82d75b35aabe3a5d, capture_stream_setter),
+    site(streams::BIND_SITE, 5, 0xd5d4864d3195db6a, capture_stream_bind),
 ];
 
 const fn site(
@@ -189,19 +195,59 @@ fn capture_root(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), Cap
         return Ok(());
     }
     let section = args.gpr(13);
-    let layout = read_layout(args, capture);
+    let frame = read_frame(args, capture);
+    // RSI is the root. The state run record is S = R15 + RBX.
+    let stream = streams::enabled().then(|| {
+        streams::capture(
+            args.epoch,
+            &mut |address: u64, bytes: &mut [u8]| capture.copy(address, bytes),
+            streams::Run {
+                root: args.gpr(6),
+                run: args.gpr(15).wrapping_add(args.gpr(3)),
+                mask: frame.ok().map(|(_, mask)| mask),
+                renderer: streams::renderer_global(),
+            },
+        )
+    });
+    let layout = read_layout(args, capture, frame);
     capture.apply(args.gpr(7), |state, sequence| {
         state.root = Some(Root {
             epoch: args.epoch,
             section,
             sequence,
             layout,
+            stream,
         });
     })
 }
 
-fn read_layout(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<Layout, TraceId> {
-    // RBP is still the walk frame. R10 holds the section metadata table.
+// +ac33e0/6. RDI=set, RSI=new table array. The array it replaces sits at
+// set+0x58 and is retired by the title through +903460.
+fn capture_stream_setter(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), CaptureFailure> {
+    streams::note_setter(args.epoch, &mut |address: u64, bytes: &mut [u8]| capture.copy(address, bytes), args.gpr(7), args.gpr(6));
+    Ok(())
+}
+
+// +ad8e6f/5. RSI=index base, R15D=count, R14=encoder. Taken only when the
+// encoder's cached base differs, as in the title.
+fn capture_stream_bind(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), CaptureFailure> {
+    let bind = streams::observe_bind(
+        args.epoch,
+        &mut |address: u64, bytes: &mut [u8]| capture.copy(address, bytes),
+        streams::renderer_global(),
+        args.gpr(6),
+        args.gpr(15) as u32,
+    );
+    capture.apply(args.gpr(14), |state, _| {
+        if let Some(stream) = state.root.as_mut().and_then(|root| root.stream.as_mut()) {
+            stream.bind = Some(bind);
+        }
+    })
+}
+
+// The frame gives the material and its slot mask. RBP is still the walk
+// frame. R10 holds the section metadata table.
+fn read_frame(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(u64, u32), TraceId> {
     let ordinal = args
         .gpr(5)
         .checked_sub(0x5c)
@@ -224,6 +270,15 @@ fn read_layout(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<Layout, 
         .and_then(|at| capture.read(at))
         .map(u32::from_le_bytes)
         .ok_or(ROOT_MASK)?;
+    Ok((material, mask))
+}
+
+fn read_layout(
+    args: &HookArgs<'_>,
+    capture: &Capture<State>,
+    frame: Result<(u64, u32), TraceId>,
+) -> Result<Layout, TraceId> {
+    let (material, mask) = frame?;
     let root = args.gpr(6);
     let read_word = |offset| {
         if root == 0 {
@@ -489,7 +544,7 @@ pub(super) fn project(
             Some(Err(why)) => FieldState::Unreadable(why),
             None => FieldState::Unseen,
         },
-        "stream.selection" => FieldState::Unreadable(VERTEX_STREAM),
+        "stream.selection" => streams::project(root.map(|root| root.stream), VERTEX_STREAM),
         "slot.sampler_constants" => {
             let copy = root.and_then(|root| COPIES[CopyKind::Resource as usize].latest(root.epoch));
             FieldState::Unreadable(copy.map_or(RESOURCE_COPY_GAP, |_| SUBMITTED_ORDER))

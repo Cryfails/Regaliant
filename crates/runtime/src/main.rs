@@ -1138,6 +1138,9 @@ fn poll_control(path: &Path, state: &mut ControlPoll) {
                     (Some("arm"), Some(label), Some(intervals), Some("reader_proof=1"), None) => {
                         npass::arm_with_reader_proof(label, intervals, true).map_err(Into::into)
                     }
+                    (Some("switch"), Some(name), Some(value), None, None) => {
+                        npass::switch(name, value).map_err(Into::into)
+                    }
                     (Some("report"), None, None, None, None) => npass::report(true).map_err(Into::into),
                     _ => Err(npass::USAGE.into()),
                 }

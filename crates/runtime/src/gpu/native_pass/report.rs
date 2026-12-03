@@ -307,6 +307,27 @@ fn arm_with_options(label: &str, intervals: &str, seal_order: bool, lower_draw: 
     Ok(())
 }
 
+/// An arm control of a reader switch (`npass switch <name> <0|1>`). It changes
+/// only between windows and every switch defaults to 0.
+pub(crate) fn switch(name: &str, value: &str) -> Result<(), &'static str> {
+    let on = match value {
+        "0" => false,
+        "1" => true,
+        _ => return Err("usage: npass switch stream_receipts <0|1>"),
+    };
+    require_measurement()?;
+    let control = CONTROL.lock();
+    if control.active.is_some() {
+        return Err("npass switch requires the previous window to be reported or reset");
+    }
+    match name {
+        "stream_receipts" => readers::set_stream_switch(on),
+        _ => return Err("usage: npass switch stream_receipts <0|1>"),
+    }
+    drop(control);
+    Ok(())
+}
+
 // Serialize a level-zero transition with window arming.
 pub(super) fn readers_off(finish: impl FnOnce()) {
     let _control = CONTROL.lock();

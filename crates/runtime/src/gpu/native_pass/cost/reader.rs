@@ -95,14 +95,17 @@ pub(in crate::gpu::native_pass) enum Phase {
     PacketRun,
     PacketExit,
     PacketSeal,
+    PacketHandover,
+    PacketCompare,
 }
 
 impl Phase {
-    const ALL: [Self; 20] = [
+    const ALL: [Self; 22] = [
         Self::EntrySnapshot, Self::MemberVersion, Self::Projection, Self::Submission,
         Self::ShaderInsert, Self::ShaderBindMiss, Self::Retire, Self::Release, Self::CullSeal,
         Self::OrderInit, Self::OrderWalk, Self::OrderDraw, Self::SealOrder, Self::OrderWait, Self::OrderImport,
         Self::PacketOpen, Self::PacketMember, Self::PacketRun, Self::PacketExit, Self::PacketSeal,
+        Self::PacketHandover, Self::PacketCompare,
     ];
     fn is_order(self) -> bool { (Self::OrderInit as usize..Self::PacketOpen as usize).contains(&(self as usize)) }
     fn is_packet(self) -> bool { self as usize >= Self::PacketOpen as usize }
@@ -129,6 +132,8 @@ impl Phase {
             Self::PacketRun => "packet_run",
             Self::PacketExit => "packet_exit",
             Self::PacketSeal => "packet_seal",
+            Self::PacketHandover => "packet_handover",
+            Self::PacketCompare => "packet_compare",
         }
     }
 }
@@ -405,7 +410,7 @@ impl Drop for PacketTimer {
         let net = raw.saturating_sub(PACKET_PAIR.load(Relaxed));
         let qpc = (net as f64 * f64::from_bits(PACKET_CLOCK.load(Relaxed))) as u64;
         let totals = &PHASES[self.phase as usize];
-        if let Some(thread) = thread(self.epoch) {
+        if !matches!(self.phase, Phase::PacketCompare) && let Some(thread) = thread(self.epoch) {
             thread[1].fetch_add(qpc, Relaxed);
             thread[3].fetch_add(qpc, Relaxed);
         }
@@ -424,36 +429,28 @@ fn render_packet_cost(
 ) {
     let hz = frequency_hz();
     let tsc_hz = crate::hle::kernel::time::tsc_hz();
-    let phases = [Phase::PacketOpen, Phase::PacketMember, Phase::PacketRun, Phase::PacketExit, Phase::PacketSeal];
-    let mut all = [0; 5];
+    let walk = [Phase::PacketOpen, Phase::PacketMember, Phase::PacketRun, Phase::PacketExit, Phase::PacketSeal];
     let available = flips != 0 && window.complete && hz != 0 && tsc_hz != 0
-        && phases.iter().all(|phase| phase_ticks[*phase as usize].is_some())
+        && walk.into_iter().chain([Phase::PacketHandover, Phase::PacketCompare])
+            .all(|phase| phase_ticks[phase as usize].is_some())
         && delta(THREAD_LOSS) == Some(0);
-    let row = |phase: Phase| {
-        let base = PHASE_BASE + phase as usize * PHASE_WORDS;
-        [delta(base + 1).unwrap_or(0), delta(base + 4).unwrap_or(0),
-            phase_ticks[phase as usize].unwrap_or(0), delta(base + 5).unwrap_or(0), delta(base + 6).unwrap_or(0)]
-    };
-    for phase in phases {
-        for (sum, value) in all.iter_mut().zip(row(phase)) { *sum += value; }
-    }
-    let packet_member_count = row(Phase::PacketMember)[0];
+    let hits = |phase: Phase| delta(PHASE_BASE + phase as usize * PHASE_WORDS + 1).unwrap_or(0);
+    let ticks = |phase: Phase| phase_ticks[phase as usize].unwrap_or(0);
+    let walk_ticks = walk.into_iter().map(ticks).sum::<u64>();
+    let handover_ticks = ticks(Phase::PacketHandover);
+    let compare_ticks = ticks(Phase::PacketCompare);
+    let b7_ticks = walk_ticks + handover_ticks;
     let per_flip_us = |ticks: u64| ticks as f64 * 1_000_000.0 / hz as f64 / flips as f64;
+    let b7 = if !available || hits(Phase::PacketMember) == 0 || !window.packet_full_rate { "unavailable" }
+        else if per_flip_us(b7_ticks) < 1000.0 { "pass" } else { "fail" };
+    let display = |ticks| if available { format!("{:.3}", per_flip_us(ticks)) } else { "unavailable".into() };
+    let walk_read_us = display(walk_ticks);
+    let handover_us = display(handover_ticks);
+    let compare_us = display(compare_ticks);
+    let b7_sum_us = display(b7_ticks);
     let largest = (0..THREADS).filter_map(|i| delta(THREAD_BASE + i * THREAD_WORDS + 3)).max().unwrap_or(0);
-    let b7 = if !available || packet_member_count == 0 || !window.packet_full_rate { "unavailable" }
-        else if per_flip_us(all[2]) < 1000.0 { "pass" } else { "fail" };
-    let worker_us_per_flip = if available { format!("{:.3}", per_flip_us(all[2])) } else { "unavailable".into() };
-    let largest_thread_us = if available { format!("{:.3}", per_flip_us(largest)) } else { "unavailable".into() };
-    let pair_ns = if tsc_hz != 0 { window.tsc_pair_ticks * 1e9 / tsc_hz as f64 } else { 0.0 };
-    for (group, [hits, ticks, qpc, reads, read_bytes]) in phases.into_iter().map(|phase| (phase.name(), row(phase)))
-        .chain([("total", all)])
-    {
-        let per_flip_us = if available { format!("{:.3}", per_flip_us(qpc)) } else { "unavailable".into() };
-        let per_unit_ns = if available && hits != 0 {
-            format!("{:.3}", qpc as f64 * 1e9 / hz as f64 / hits as f64)
-        } else { "unavailable".into() };
-        let _ = writeln!(out, "NPASS PACKET_COST label={label} sample=1 group={group} hits={hits} ticks={ticks} per_flip_us={per_flip_us} per_unit_ns={per_unit_ns} pair_ns={pair_ns:.3} reads={reads} read_bytes={read_bytes} worker_us_per_flip={worker_us_per_flip} largest_thread_us={largest_thread_us} b7={b7}");
-    }
+    let largest_thread_us = display(largest);
+    let _ = writeln!(out, "NPASS PACKET_COST label={label} walk_read_us={walk_read_us} handover_us={handover_us} b7_sum_us={b7_sum_us} compare_us={compare_us} largest_thread_us={largest_thread_us} b7={b7}");
 }
 
 
@@ -648,7 +645,7 @@ pub(super) fn render(
     let member = phase_ticks[Phase::MemberVersion as usize];
     // Insert/bind timing is already covered by the setter diversions.
     let phases_in_total = || Phase::ALL.into_iter().filter(|phase| {
-        !matches!(phase, Phase::ShaderInsert | Phase::ShaderBindMiss)
+        !matches!(phase, Phase::ShaderInsert | Phase::ShaderBindMiss | Phase::PacketCompare)
             && (if phase.is_packet() { window.packet } else { window.legacy })
             && (!phase.is_order() || window.seal_order)
             && (!matches!(phase, Phase::CullSeal) || window.cull_join)

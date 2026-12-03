@@ -1666,7 +1666,6 @@ fn with_draw<T>(at: u64, worker_probe: Option<bool>, use_draw: impl FnOnce(&Pool
             let walk = unsafe { (*slot.walk.get()).assume_init_ref() };
             if epoch() != walk.epoch { return None; }
             if !*sealed.execution_hash.get_or_insert_with(|| {
-                let _cost = PacketTimer::start(Phase::PacketSeal, walk.epoch);
                 let ok = span_hash(&Memory::current(), walk.bounds.cursor, walk.span_end) == Ok(walk.hash);
                 if !ok {
                     pool.totals.hash_different.fetch_add(1, Relaxed);
@@ -1751,7 +1750,9 @@ impl Drop for DrawScope {
 }
 
 pub(in crate::gpu) fn begin_draw(at: u64, worker: bool) -> Option<DrawScope> {
-    if epoch() == 0 { return None; }
+    let active = epoch();
+    if active == 0 { return None; }
+    let _cost = PacketTimer::start(Phase::PacketHandover, active);
     with_draw(at, Some(worker), |_, _, member, _| !member.consumed).filter(|&fresh| fresh)?;
     let current = Lower { at, compared: false, operands: None, initiator: None, decoded: None };
     Some(DrawScope(LOWER.with(|lower| lower.replace(Some(current)))))
@@ -2002,6 +2003,7 @@ fn fields(pool: &Pool, walk: &Walk, member: &Member, run: &Run, lower: Lower, dr
 
 pub(in crate::gpu) fn compare_draw(draw: DrawEvidence) {
     let Some(lower) = LOWER.with(|lower| lower.get()) else { return; };
+    let _cost = PacketTimer::start(Phase::PacketHandover, epoch());
     with_draw(lower.at, None, |pool, walk, member, run| {
         if draw.clear_substitution {
             pool.totals.reach.clear_substitution.fetch_add(1, Relaxed);
@@ -2014,7 +2016,10 @@ pub(in crate::gpu) fn compare_draw(draw: DrawEvidence) {
         let cull_loss = uses_compacted_indices(walk.values.compacted_indices, draw.index, words);
         note_bindings(pool, member, run, cull_loss);
         pool.totals.handed_over.fetch_add(1, Relaxed);
-        let verdict = fields(pool, walk, member, run, lower, draw);
+        let verdict = {
+            let _cost = PacketTimer::start(Phase::PacketCompare, walk.epoch);
+            fields(pool, walk, member, run, lower, draw)
+        };
         member.readable = verdict.readable.is_ok();
         member.verified = member.readable && !verdict.different;
         note_member_readability(pool, walk.caller_rva, verdict.readable);
@@ -2343,6 +2348,7 @@ pub(in crate::gpu) fn consume_bindings(
 ) {
     if !lower_active() { return; }
     let Some(lower) = LOWER.with(|value| value.get()) else { return; };
+    let _cost = PacketTimer::start(Phase::PacketHandover, epoch());
     with_draw(lower.at, None, |pool, _, member, run| {
         let Ok(root) = run.root else { return; };
         if root.guards.contains(&Guard::Stale) || !root.guards.contains(&Guard::Consumed) { return; }

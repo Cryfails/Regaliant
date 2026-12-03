@@ -1,0 +1,818 @@
+//! W-only observations. Handle answers, member evidence and part state stay on the CP thread.
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+use crate::gpu::exec::rres::{self, PlacementKind};
+use crate::gpu::{exec::Exec, tune};
+
+pub(super) const INDEX_CAP: usize = super::packet::MEMBERS;
+const UNIT_CAP: usize = 256;
+const PROBES: usize = 8;
+const KINDS: usize = 5;
+const GROUPS: [&str; 5] = ["placement", "target", "view", "snapshot", "other"];
+const NAMES: [&str; KINDS] = ["depth", "index", "vsharp", "tsharp", "ssharp"];
+pub(in crate::gpu) const DEPTH: usize = 0;
+pub(in crate::gpu) const INDEX: usize = 1;
+pub(in crate::gpu) const VSHARP: usize = 2;
+pub(in crate::gpu) const TSHARP: usize = 3;
+pub(in crate::gpu) const SSHARP: usize = 4;
+
+macro_rules! reasons {
+    ($($name:ident = $text:literal),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[repr(u8)]
+        pub(in crate::gpu) enum Reason { $($name),+ }
+        const REASONS: &[Reason] = &[$(Reason::$name),+];
+        impl Reason {
+            fn name(self) -> &'static str { match self { $(Self::$name => $text),+ } }
+        }
+    }
+}
+reasons! {
+    Main = "main_cp_walk", Fe2 = "resolver_fe2_off",
+    LatePlace = "resolver_config:late_place", Fuse = "resolver_config:fuse_war",
+    RecUp = "resolver_config:rec_up", Spike = "resolver_config:spike_snap", Const = "resolver_config:const_snap",
+    R2 = "resolver_config:r2_check", ImgOnce = "resolver_config:img_once", Rec2 = "resolver_config:rec2",
+    MirrorMode = "resolver_config:mirror_mode", Cross = "resolver_config:run_cross",
+    Batch = "resolver_batch", BeginBusy = "resolver_batch:begin_busy",
+    Images = "resolver_busy:images", Views = "resolver_busy:shared_views", WriteLog = "resolver_busy:write_log",
+    Repaged = "resolver_busy:repaged", Mapping = "resolver_busy:mapping", Backing = "resolver_busy:backing",
+    Attachment = "resolver_attachment_missing:memo_cold", Grow = "resolver_depth_grow:needed",
+    GrowCold = "resolver_depth_grow:memo_cold", TargetDiffers = "target_differs",
+    Written = "resolver_buffer_place:written", Unsized = "resolver_buffer_place:unsized",
+    Size = "resolver_buffer_place:size", Span = "resolver_buffer_place:span", Read = "resolver_buffer_place:read",
+    Backed = "resolver_buffer_place:backed", Cpw = "resolver_buffer_place:cpw",
+    Map = "resolver_buffer_place:map", ExecState = "resolver_buffer_place:exec",
+    Memo = "resolver_buffer_place:memo_miss", SlotRep = "resolver_buffer_place:slot_rep",
+    BufferCpw = "resolver_buffer_cpw", MapMoved = "resolver_map_moved", LateRoom = "resolver_late_room",
+    NoPlan = "resolver_buffer_snapshot_needed:no_plan_bit", SnapWritten = "resolver_buffer_snapshot_needed:written",
+    Pointer = "resolver_buffer_snapshot_needed:pointer", Copy = "resolver_buffer_snapshot_needed:copy_kernel",
+    Listed = "resolver_buffer_snapshot_needed:listed", Switch = "resolver_buffer_snapshot_needed:switch",
+    NoPlacement = "resolver_buffer_snapshot_needed:no_placement", IndexCpw = "index_cp_write",
+    IndexBounds = "index_bounds", IndexUnsettled = "index_unsettled", UnionSize = "index_union_size",
+    IndexPart = "index_part_moved", ImageMiss = "resolver_image_miss", ImageShape = "resolver_image_shape",
+    TargetSampled = "target_sampled", SamplerMiss = "resolver_sampler_miss", Full = "resolver_scratch_full",
+}
+const _: () = assert!(REASONS.len() <= 64);
+
+impl Reason {
+    pub(in crate::gpu) fn place(reason: rres::Refusal) -> Self {
+        use rres::Refusal::*;
+        match reason {
+            Batch => Self::Batch, Fe2Off => Self::Fe2, BufferCpw => Self::BufferCpw,
+            IndexCpw => Self::IndexCpw, LateRoom => Self::LateRoom, MapMoved => Self::MapMoved,
+            Config(s) => match s {
+                "late_place" => Self::LatePlace, "fuse_war" => Self::Fuse, "rec_up" => Self::RecUp,
+                "spike_snap" => Self::Spike, "const_snap" => Self::Const, "r2_check" => Self::R2,
+                "img_once" => Self::ImgOnce, "rec2" => Self::Rec2, "mirror_mode" => Self::MirrorMode,
+                "run_cross" => Self::Cross, _ => Self::ExecState,
+            },
+            Busy(s) => match s {
+                "images" => Self::Images, "shared_views" => Self::Views, "write_log" => Self::WriteLog,
+                "repaged" => Self::Repaged, "mapping" => Self::Mapping, _ => Self::Backing,
+            },
+            BufferPlace(s) => match s {
+                "written" => Self::Written, "unsized" => Self::Unsized, "size" => Self::Size,
+                "span" => Self::Span, "read" => Self::Read, "backed" => Self::Backed, "cpw" => Self::Cpw,
+                "map" => Self::Map, "exec" => Self::ExecState, "slot_rep" => Self::SlotRep, _ => Self::Memo,
+            },
+        }
+    }
+
+    pub(in crate::gpu) fn snapshot(name: &str) -> Self {
+        match name {
+            "written" => Self::SnapWritten, "pointer" => Self::Pointer, "copy_kernel" => Self::Copy,
+            "listed" => Self::Listed, "switch" => Self::Switch, "no_placement" => Self::NoPlacement,
+            _ => Self::NoPlan,
+        }
+    }
+
+    fn group(self) -> usize {
+        match self {
+            Self::Written | Self::Unsized | Self::Size | Self::Span | Self::Read | Self::Backed |
+            Self::Cpw | Self::Map | Self::ExecState | Self::Memo | Self::SlotRep | Self::BufferCpw |
+            Self::LateRoom | Self::UnionSize | Self::IndexCpw => 0,
+            Self::Attachment | Self::Grow | Self::GrowCold | Self::TargetDiffers => 1,
+            Self::Views | Self::ImageMiss | Self::ImageShape | Self::TargetSampled | Self::Images | Self::SamplerMiss => 2,
+            Self::NoPlan | Self::SnapWritten | Self::Pointer | Self::Copy | Self::Listed | Self::Switch | Self::NoPlacement => 3,
+            _ => 4,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+#[repr(usize)]
+pub(in crate::gpu) enum Gap { Unbound, RepeatOutside, RepeatWords, Address, OldStopped, OldSkipped, Missing, BatchMoved }
+const GAPS: [&str; 8] = ["depth_unbound", "w_repeat_outside_walk", "w_repeat_words", "address_binding", "old_stopped", "old_skipped", "old_binding_missing", "rres_batch_moved"];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::gpu) struct Handle(pub [u64; 3]);
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(in crate::gpu) struct Key {
+    pub kind: usize,
+    pub program: u64,
+    pub slot: usize,
+    pub variant: u32,
+    pub words: [u32; 8],
+}
+type Answer = Result<Handle, Reason>;
+
+#[derive(Clone, Copy)]
+struct Unit {
+    key: Key,
+    answer: Answer,
+    compared: bool,
+    image_gen: u64,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Evidence { resolved: bool, equal: bool, different: bool, refused: bool, gap: Option<Gap> }
+impl Evidence {
+    fn compare(&mut self, matches: bool) {
+        self.resolved = true;
+        self.equal |= matches;
+        self.different |= !matches;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct IndexRange { pub base: u64, pub bytes: u64 }
+impl IndexRange {
+    fn end(self) -> u64 { self.base + self.bytes }
+    fn pages(self) -> u64 { ((self.end() - 1) >> 12) - (self.base >> 12) + 1 }
+}
+pub(super) fn index_range(index: Option<(u64, u32, u32)>, record: Option<[u32; 5]>) -> Result<Option<IndexRange>, Reason> {
+    let [count, instances, first, _, _] = record.ok_or(Reason::IndexUnsettled)?;
+    if count == 0 || instances == 0 { return Ok(None); }
+    let (base, capacity, width) = index.ok_or(Reason::IndexUnsettled)?;
+    if !matches!(width, 16 | 32) || first.checked_add(count).is_none_or(|last| last > capacity) {
+        return Err(Reason::IndexBounds);
+    }
+    let width = u64::from(width / 8);
+    let base = base.checked_add(u64::from(first) * width).ok_or(Reason::IndexBounds)?;
+    let bytes = u64::from(count) * width;
+    base.checked_add(bytes).ok_or(Reason::IndexBounds)?;
+    Ok(Some(IndexRange { base, bytes }))
+}
+
+#[derive(Clone, Copy)]
+struct IndexProbe { range: IndexRange, answer: Option<Answer>, compared: bool, different: bool }
+#[derive(Clone, Copy)]
+struct IndexMember { run: usize, range: Result<Option<IndexRange>, Reason> }
+struct Scratch {
+    units: Box<[Option<Unit>]>,
+    index_members: Vec<IndexMember>,
+    unions: Vec<(usize, IndexProbe)>,
+    ranges: Vec<IndexProbe>,
+}
+impl Scratch {
+    fn new() -> Self {
+        Self {
+            units: vec![None; UNIT_CAP].into_boxed_slice(),
+            index_members: Vec::with_capacity(INDEX_CAP),
+            unions: Vec::with_capacity(INDEX_CAP),
+            ranges: Vec::with_capacity(INDEX_CAP),
+        }
+    }
+    fn clear(&mut self) {
+        self.units.fill(None);
+        self.index_members.clear();
+        self.unions.clear();
+        self.ranges.clear();
+    }
+}
+
+type Walk = (u64, u64, u64); // epoch, producer, serial
+struct Part {
+    walk: Walk,
+    address: u64,
+    first: usize,
+    last: usize,
+    worker: bool,
+    bound: u64,
+    members: u64,
+    reason: Option<Reason>,
+    reasons: u64,
+    batch: Option<u64>,
+    placement: Option<rres::PlacementWalk>,
+    config: rres::PlaceConfig,
+    depth: Option<Answer>,
+    began: bool,
+    used_begin: bool,
+    moved: bool,
+    unit_count: usize,
+    old_ticks: u64,
+    try_ticks: u64,
+    begin_ticks: u64,
+    lookups: u64,
+    hits: u64,
+    evidence: [Evidence; KINDS],
+    member_units: [u64; 4],
+    drawn: bool,
+    stopped: bool,
+    repeat: bool,
+    member_index: Option<IndexRange>,
+    member_union: Option<(usize, bool)>,
+    vsharps: u64,
+    large_vsharps: u64,
+    scratch_full: bool,
+    stage: StageConfig,
+    config_valid: bool,
+    old_snapshot: [u64; 2],
+    repeat_source: Option<Walk>,
+    union_refused: bool,
+    member_refused: bool,
+    depth_unit: bool,
+    depth_gen: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::gpu) struct StageConfig {
+    pub frame: u64,
+    pub sampler_extra: u32,
+    pub scrubbing: bool,
+    pub copy_snap: bool,
+    pub data_snapshots: bool,
+}
+
+impl Part {
+    fn refuse(&mut self, reason: Reason) {
+        self.reason.get_or_insert(reason);
+        self.reasons |= 1 << reason as u8;
+    }
+}
+
+#[derive(Default)]
+struct Local {
+    epoch: u64,
+    end: u64,
+    scratch: Option<Scratch>,
+    part: Option<Part>,
+    at: u64,
+    repeat_source: Option<Walk>,
+    stage_start: u64,
+}
+thread_local! {
+    static LOCAL: RefCell<Local> = const { RefCell::new(Local {
+        epoch: 0, end: 0, scratch: None, part: None, at: 0,
+        repeat_source: None, stage_start: 0,
+    }) };
+}
+
+pub(in crate::gpu) struct Chunk { previous: (u64, u64) }
+pub(in crate::gpu) fn chunk(epoch: u64, end: u64) -> Option<Chunk> {
+    (epoch != 0).then(|| LOCAL.with_borrow_mut(|local| {
+        local.flush();
+        let previous = (local.epoch, local.end);
+        local.epoch = epoch;
+        local.end = end;
+        Chunk { previous }
+    }))
+}
+impl Chunk {
+    pub(in crate::gpu) fn bound(&self, end: u64) {
+        LOCAL.with_borrow_mut(|local| {
+            if end >= local.end {
+                if end != local.end { local.flush(); }
+            } else if let Some(part) = &mut local.part {
+                if part.bound > end {
+                    part.refuse(Reason::IndexPart);
+                    part.union_refused = true;
+                }
+            }
+            local.end = end;
+        });
+    }
+}
+impl Drop for Chunk {
+    fn drop(&mut self) {
+        LOCAL.with_borrow_mut(|local| {
+            local.flush();
+            (local.epoch, local.end) = self.previous;
+        });
+    }
+}
+
+pub(super) fn part_first(walk: Walk, i: usize) -> Option<u64> {
+    LOCAL.with_borrow(|l| {
+        (l.epoch == walk.0 && l.part.as_ref().is_none_or(|p| p.walk != walk || p.last.checked_add(1) != Some(i)))
+            .then_some(l.end)
+    })
+}
+
+pub(super) fn start_part(walk: Walk, address: u64, first: usize, worker: bool, parts_for_walk: u64, index: impl Iterator<Item = (usize, Result<Option<IndexRange>, Reason>)>) {
+    LOCAL.with_borrow_mut(|l| {
+        l.flush();
+        let scratch = l.scratch.get_or_insert_with(|| {
+            add(SCRATCH, 1);
+            Scratch::new()
+        });
+        let started = tick();
+        scratch.clear();
+        let mut full = false;
+        for (run, range) in index {
+            if scratch.index_members.len() == INDEX_CAP { full = true; break; }
+            scratch.index_members.push(IndexMember { run, range });
+            if let Ok(Some(range)) = range {
+                if let Some((id, union)) = scratch.unions.last_mut().filter(|(id, _)| *id == run) {
+                    let _ = id;
+                    let end = union.range.end().max(range.end());
+                    union.range.base = union.range.base.min(range.base);
+                    union.range.bytes = end - union.range.base;
+                } else {
+                    scratch.unions.push((run, IndexProbe { range, answer: None, compared: false, different: false }));
+                }
+                if !scratch.ranges.iter().any(|p| p.range == range) {
+                    scratch.ranges.push(IndexProbe { range, answer: None, compared: false, different: false });
+                }
+            }
+        }
+        maximum(PARTS_MAX, parts_for_walk);
+        add(PARTS, 1);
+        if parts_for_walk == 1 { add(WALKS, 1); }
+        if !worker { add(PARTS_MAIN, 1); }
+        maximum(INDEX_HIGH, scratch.index_members.len() as u64);
+        if full { add(INDEX_FULL, 1); }
+        let mut part = Part {
+            walk, address, first, last: first, worker, bound: l.end, members: 0,
+            reason: None, reasons: 0, batch: None, placement: None, config: rres::PlaceConfig::read(),
+            depth: None, began: false, used_begin: false, moved: false, unit_count: 0,
+            old_ticks: 0, try_ticks: 0, begin_ticks: 0, lookups: 0, hits: 0,
+            evidence: [Evidence::default(); KINDS], member_units: [0; 4], drawn: false, stopped: false,
+            repeat: false, member_index: None, member_union: None, vsharps: 0, large_vsharps: 0, scratch_full: full,
+            stage: StageConfig {
+                frame: crate::gpu::frame_now(), sampler_extra: crate::gpu::images::sampler_extra_try(),
+                scrubbing: crate::gpu::images::scrubbing(), copy_snap: tune::copy_snap(), data_snapshots: tune::data_snapshots(),
+            },
+            config_valid: false, old_snapshot: [0; 2], repeat_source: None,
+            union_refused: false, member_refused: false, depth_unit: false, depth_gen: 0,
+        };
+        if !worker { part.refuse(Reason::Main); }
+        if full { part.refuse(Reason::Full); }
+        part.try_ticks = tick().wrapping_sub(started);
+        l.part = Some(part);
+    });
+}
+
+pub(super) fn member(walk: Walk, i: usize, at: u64) {
+    LOCAL.with_borrow_mut(|l| {
+        if let Some(p) = l.part.as_mut().filter(|p| p.walk == walk) {
+            p.last = i;
+            p.members += 1;
+            p.repeat_source = l.repeat_source;
+            l.at = at;
+        }
+    });
+}
+
+pub(in crate::gpu) fn active() -> bool { LOCAL.with_borrow(|l| l.at != 0) }
+
+pub(in crate::gpu) fn refuse(reason: Reason) {
+    LOCAL.with_borrow_mut(|l| {
+        if l.at != 0 { l.part.as_mut().unwrap().refuse(reason); }
+    });
+}
+
+pub(in crate::gpu) fn is_depth_image(image: u64) -> bool {
+    LOCAL.with_borrow(|l| {
+        l.part.as_ref().is_some_and(|p| matches!(p.depth, Some(Ok(Handle([_, d, _]))) if d == image))
+    })
+}
+
+pub(in crate::gpu) fn stage_config() -> Option<StageConfig> {
+    LOCAL.with_borrow(|l| {
+        l.part.as_ref().filter(|p| l.at != 0 && p.config_valid && !p.moved).map(|p| p.stage)
+    })
+}
+
+pub(in crate::gpu) fn try_place(exec: &Exec, kind: PlacementKind, base: u64, size: u64) -> Result<rres::Placement, Reason> {
+    LOCAL.with_borrow(|l| {
+        let p = l.part.as_ref().ok_or(Reason::Batch)?;
+        exec.place_try(p.placement.as_ref().ok_or(Reason::Batch)?, kind, base, size).map_err(Reason::place)
+    })
+}
+
+pub(in crate::gpu) fn batch(batch: u64, opened: bool) {
+    LOCAL.with_borrow_mut(|l| {
+        if l.at == 0 { return; }
+        if let Some(p) = &mut l.part && p.batch.is_some_and(|old| old != batch) && !p.moved {
+            p.moved = true;
+            p.depth = None;
+            p.placement = None;
+            p.member_units = [0; 4];
+            p.refuse(Reason::Batch);
+            if let Some(s) = &mut l.scratch { s.units.fill(None); }
+        } else if let Some(p) = &mut l.part && p.batch.is_none() && opened {
+            p.batch = Some(batch);
+        }
+    });
+}
+
+pub(in crate::gpu) fn depth_try(probe: impl FnOnce() -> Answer) {
+    let generation = crate::gpu::images::LOOKUP_GEN.load(Relaxed);
+    if !LOCAL.with_borrow(|l| l.at != 0 && l.part.as_ref().is_some_and(|p| p.depth.is_none() && !p.moved)) { return; }
+    let start = tick();
+    let answer = probe();
+    LOCAL.with_borrow_mut(|l| {
+        let p = l.part.as_mut().unwrap();
+        p.depth = Some(answer);
+        p.depth_gen = generation;
+        p.try_ticks += tick().wrapping_sub(start);
+        p.lookups += 1;
+        match answer {
+            Ok(_) => { CHECK[DEPTH][UNIT_N].fetch_add(1, Relaxed); }
+            Err(reason) => p.refuse(reason),
+        }
+    });
+}
+
+pub(in crate::gpu) fn compare_depth(actual: Option<Handle>) {
+    LOCAL.with_borrow_mut(|l| {
+        if l.at == 0 { return; }
+        let p = l.part.as_mut().unwrap();
+        if let (Some(Ok(expected)), Some(actual)) = (p.depth, actual) {
+            if p.depth_gen != crate::gpu::images::LOOKUP_GEN.load(Relaxed) {
+                p.evidence[DEPTH].resolved = true;
+                p.evidence[DEPTH].gap = Some(Gap::Missing);
+                return;
+            }
+            p.evidence[DEPTH].compare(expected == actual);
+        } else if actual.is_none() {
+            p.evidence[DEPTH].gap = Some(Gap::Unbound);
+        }
+    });
+}
+
+pub(in crate::gpu) fn index_bound(base: u64, bytes: u64, buffer: u64, offset: u64) {
+    LOCAL.with_borrow_mut(|l| {
+        if l.at == 0 { return; }
+        let (p, s) = (l.part.as_mut().unwrap(), l.scratch.as_mut().unwrap());
+        if p.moved { return; }
+        let Some(member) = s.index_members.get(p.last - p.first) else { return; };
+        let Ok(Some(range)) = member.range else { return; };
+        if range.base != base || range.bytes != bytes {
+            p.evidence[INDEX].gap = Some(Gap::Missing);
+            return;
+        }
+        let eq = |probe: &IndexProbe| {
+            let Some(Ok(Handle([b, from, available]))) = probe.answer else { return None; };
+            let delta = base.checked_sub(probe.range.base)?;
+            Some(b == buffer && from.checked_add(delta) == Some(offset) && available.saturating_sub(delta) >= bytes)
+        };
+        if let Some(equal) = s.ranges.iter().find(|probe| probe.range == range).and_then(eq) {
+            p.evidence[INDEX].compare(equal);
+            p.member_index = Some(range);
+        }
+        if p.reasons & (1 << Reason::IndexPart as u8) == 0
+            && let Some(equal) = s.unions.iter().find(|(run, _)| *run == member.run).and_then(|(_, p)| eq(p))
+        {
+            p.member_union = Some((member.run, equal));
+        }
+    });
+}
+
+fn unit_slot(s: &Scratch, key: Key) -> Option<(usize, bool)> {
+    use std::hash::{Hash, Hasher};
+    let mut hash = crate::gpu::fx::FxHasher::default();
+    key.hash(&mut hash);
+    let first = hash.finish() as usize & (UNIT_CAP - 1);
+    (0..PROBES).find_map(|step| {
+        let i = (first + step) & (UNIT_CAP - 1);
+        match s.units[i] {
+            None => Some((i, false)),
+            Some(unit) if unit.key == key => Some((i, true)),
+            _ => None,
+        }
+    })
+}
+
+pub(in crate::gpu) fn try_unit(key: Key, range_pages: u64, probe: impl FnOnce() -> Answer) {
+    let image_gen = crate::gpu::images::LOOKUP_GEN.load(Relaxed);
+    let slot = LOCAL.with_borrow_mut(|l| {
+        let (p, s) = (l.part.as_mut().unwrap(), l.scratch.as_ref().unwrap());
+        if p.scratch_full || p.moved { return None; }
+        match unit_slot(s, key) {
+            Some((_, true)) => { p.hits += 1; None }
+            Some((i, false)) => { p.lookups += 1; Some(i) }
+            None => {
+                p.scratch_full = true;
+                p.refuse(Reason::Full);
+                add(UNIT_FULL, 1);
+                None
+            }
+        }
+    });
+    let answer = slot.map(|slot| (slot, probe()));
+    LOCAL.with_borrow_mut(|l| {
+        let p = l.part.as_mut().unwrap();
+        if let Some((slot, answer)) = answer {
+            if key.kind == VSHARP {
+                p.vsharps += 1;
+                if range_pages > 16 { p.large_vsharps += 1; }
+            }
+            p.unit_count += 1;
+            maximum(UNIT_HIGH, p.unit_count as u64);
+            match answer {
+                Ok(_) => {
+                    CHECK[key.kind][UNIT_N].fetch_add(1, Relaxed);
+                    p.evidence[key.kind].resolved = true;
+                }
+                Err(reason) => { p.refuse(reason); p.evidence[key.kind].refused = true; }
+            }
+            l.scratch.as_mut().unwrap().units[slot] = Some(Unit { key, answer, compared: false, image_gen });
+        }
+    });
+}
+
+pub(in crate::gpu) fn compare_unit(key: Key, actual: Option<Handle>) {
+    LOCAL.with_borrow_mut(|l| {
+        let (p, s) = (l.part.as_mut().unwrap(), l.scratch.as_ref().unwrap());
+        if let Some((i, true)) = unit_slot(s, key)
+            && let Some(unit) = s.units[i]
+            && let Ok(expected) = unit.answer
+        {
+            let proof = &mut p.evidence[key.kind];
+            proof.resolved = true;
+            if let Some(actual) = actual
+                && (key.kind != TSHARP || unit.image_gen == crate::gpu::images::LOOKUP_GEN.load(Relaxed))
+            {
+                proof.compare(expected == actual);
+                p.member_units[i / 64] |= 1 << (i % 64);
+            } else {
+                proof.gap = Some(Gap::Missing);
+            }
+        } else if unit_slot(s, key).is_some_and(|(i, hit)| hit && s.units[i].is_some_and(|unit| unit.answer.is_err())) {
+            p.evidence[key.kind].refused = true;
+        }
+    });
+}
+
+pub(in crate::gpu) fn gap(kind: usize, reason: Gap) {
+    LOCAL.with_borrow_mut(|l| {
+        if l.at != 0 { l.part.as_mut().unwrap().evidence[kind].gap = Some(reason); }
+    });
+}
+
+pub(in crate::gpu) fn old_time(start: u64) {
+    let spent = tick().wrapping_sub(start);
+    LOCAL.with_borrow_mut(|l| {
+        if l.at != 0 {
+            l.part.as_mut().unwrap().old_ticks += spent;
+        }
+    });
+}
+
+pub(in crate::gpu) fn begin_old_stage() {
+    LOCAL.with_borrow_mut(|l| l.stage_start = tick());
+}
+
+pub(in crate::gpu) fn stage_armed() -> bool { LOCAL.with_borrow(|l| l.stage_start != 0) }
+
+pub(in crate::gpu) fn resolver_time(start: u64) {
+    let ticks = tick().wrapping_sub(start);
+    LOCAL.with_borrow_mut(|l| {
+        if l.at != 0 { l.part.as_mut().unwrap().try_ticks += ticks; }
+    });
+}
+
+pub(in crate::gpu) fn end_old_stage() {
+    let now = tick();
+    LOCAL.with_borrow_mut(|l| {
+        let start = std::mem::take(&mut l.stage_start);
+        if start != 0 && l.at != 0 { l.part.as_mut().unwrap().old_ticks += now.wrapping_sub(start); }
+    });
+}
+
+pub(in crate::gpu) fn old_snapshot(key: Key) {
+    let start = tick();
+    LOCAL.with_borrow_mut(|l| {
+        if l.at != 0 {
+            let s = l.scratch.as_ref().unwrap();
+            let mirror = unit_slot(s, key).filter(|&(_, hit)| hit).and_then(|(i, _)| s.units[i]).map(|u| u.answer.is_ok());
+            let p = l.part.as_mut().unwrap();
+            if let Some(mirror) = mirror {
+                p.old_snapshot[usize::from(mirror)] += 1;
+            } else {
+                p.evidence[VSHARP].gap = Some(Gap::Missing);
+            }
+            p.try_ticks += tick().wrapping_sub(start);
+        }
+    });
+}
+
+pub(in crate::gpu) fn stopped() {
+    LOCAL.with_borrow_mut(|l| {
+        if l.at != 0 { l.part.as_mut().unwrap().stopped = true; }
+    });
+}
+
+pub(in crate::gpu) fn recorded(batch: u64, repeat: bool) {
+    LOCAL.with_borrow_mut(|l| {
+        if l.at == 0 { return; }
+        let p = l.part.as_mut().unwrap();
+        p.drawn = true;
+        p.repeat = repeat;
+        if p.batch.is_none() { p.batch = Some(batch); }
+        p.used_begin |= p.batch == Some(batch);
+    });
+}
+
+/// Called at the legacy repeat store on every W draw, including non-members.
+pub(in crate::gpu) fn remember_full() {
+    LOCAL.with_borrow_mut(|l| {
+        l.repeat_source = if l.at != 0 { l.part.as_ref().filter(|p| p.drawn).map(|p| p.walk) } else { None };
+    });
+}
+
+pub(super) fn finish_member(at: u64) {
+    LOCAL.with_borrow_mut(|l| {
+        if l.at != at || l.at == 0 { return; }
+        l.at = 0;
+        let (p, s) = (l.part.as_mut().unwrap(), l.scratch.as_mut().unwrap());
+        for (kind, proof) in p.evidence.iter_mut().enumerate() {
+            let row = &CHECK[kind];
+            let reason = if p.stopped {
+                Some(Gap::OldStopped)
+            } else if p.moved {
+                Some(Gap::BatchMoved)
+            } else if !p.drawn {
+                Some(Gap::OldSkipped)
+            } else if p.repeat && kind != INDEX {
+                // The sealed Run has draw arguments and headers, but no
+                // sealed resource words with which to prove this equality.
+                Some(if p.repeat_source == Some(p.walk) { Gap::RepeatWords } else { Gap::RepeatOutside })
+            } else {
+                proof.gap
+            };
+            if proof.resolved && !proof.refused { row[RESOLVED].fetch_add(1, Relaxed); }
+            if proof.different && p.drawn && !p.stopped && !p.moved {
+                row[DIFFERENT].fetch_add(1, Relaxed);
+            }
+            if let Some(reason) = reason {
+                row[9 + reason as usize].fetch_add(1, Relaxed);
+            } else if !proof.refused && (proof.equal || proof.different) {
+                row[DIRECT].fetch_add(1, Relaxed);
+                if !proof.different { row[EQUAL].fetch_add(1, Relaxed); }
+                if kind == DEPTH && !p.depth_unit {
+                    p.depth_unit = true;
+                    row[UNIT_OK].fetch_add(1, Relaxed);
+                }
+            }
+            *proof = Evidence::default();
+        }
+        if p.drawn && !p.stopped && !p.moved {
+            if let Some(range) = p.member_index.take()
+                && let Some(probe) = s.ranges.iter_mut().find(|probe| probe.range == range)
+            {
+                probe.compared = true;
+            }
+            if let Some((run, equal)) = p.member_union.take()
+                && let Some((_, probe)) = s.unions.iter_mut().find(|(id, _)| *id == run)
+            {
+                probe.compared = true;
+                probe.different |= !equal;
+            }
+            for (group, mut bits) in p.member_units.into_iter().enumerate() {
+                while bits != 0 {
+                    let i = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    if let Some(unit) = &mut s.units[group * 64 + i] && !unit.compared {
+                        unit.compared = true;
+                        CHECK[unit.key.kind][UNIT_OK].fetch_add(1, Relaxed);
+                    }
+                }
+            }
+            CHECK[VSHARP][SNAP_REFUSED].fetch_add(p.old_snapshot[0], Relaxed);
+            CHECK[VSHARP][SNAP_MIRROR].fetch_add(p.old_snapshot[1], Relaxed);
+        }
+        p.member_units = [0; 4];
+        p.old_snapshot = [0; 2];
+        p.drawn = false;
+        p.stopped = false;
+        p.repeat = false;
+        p.member_index = None;
+        p.member_union = None;
+    });
+}
+
+pub(in crate::gpu) fn tick() -> u64 {
+    unsafe {
+        core::arch::x86_64::_mm_lfence();
+        core::arch::x86_64::_rdtsc()
+    }
+}
+
+// Window counters only. Packet state and handles never leave the recording thread.
+const WALKS: usize = 0;
+const PARTS: usize = 1;
+const MEMBERS: usize = 2;
+const PARTS_MAIN: usize = 3;
+const MEMBERS_MAIN: usize = 4;
+const MEMBERS_MAX: usize = 5;
+const PARTS_MAX: usize = 6;
+const SCRATCH: usize = 7;
+const INDEX_HIGH: usize = 8;
+const INDEX_FULL: usize = 9;
+const UNION_PAGES: usize = 10;
+const UNIT_HIGH: usize = 11;
+const UNIT_FULL: usize = 12;
+const UNION_REFUSED: usize = 13;
+const RANGE_REFUSED: usize = 14;
+const TRY_TICKS: usize = 15;
+const OLD_TICKS: usize = 16;
+const BEGIN_TICKS: usize = 17;
+const LOOKUPS: usize = 18;
+const HITS: usize = 19;
+const RUNS: usize = 20;
+const RESOLVABLE: usize = 21;
+const RESOLVED_MEMBERS: usize = 22;
+const BEGUN: usize = 23;
+const BEGUN_MEMBERS: usize = 24;
+const UNUSED: usize = 25;
+const UNUSED_MEMBERS: usize = 26;
+const MOVED: usize = 27;
+const LARGE_VSHARPS: usize = 28;
+const VSHARPS_MAX: usize = 29;
+const UNIONS_HIGH: usize = 30;
+const RANGES_HIGH: usize = 31;
+const UNION_REFUSED_PARTS: usize = 32;
+const RANGE_REFUSED_PARTS: usize = 33;
+const UNION_COMPARED: usize = 34;
+const UNION_DIFFERENT: usize = 35;
+static EPOCH: AtomicU64 = AtomicU64::new(0);
+static TOTAL: [AtomicU64; 36] = [const { AtomicU64::new(0) }; 36];
+static REFUSE: [[[AtomicU64; 3]; REASONS.len()]; 2] =
+    [const { [const { [const { AtomicU64::new(0) }; 3] }; REASONS.len()] }; 2];
+const UNIT_N: usize = 0;
+const UNIT_OK: usize = 1;
+const RESOLVED: usize = 2;
+const DIRECT: usize = 3;
+const INHERITED: usize = 4;
+const EQUAL: usize = 5;
+const DIFFERENT: usize = 6;
+const SNAP_REFUSED: usize = 7;
+const SNAP_MIRROR: usize = 8;
+static CHECK: [[AtomicU64; 9 + GAPS.len()]; KINDS] = [const { [const { AtomicU64::new(0) }; 9 + GAPS.len()] }; KINDS];
+static PRICE: [[AtomicU64; 3]; GROUPS.len()] = [const { [const { AtomicU64::new(0) }; 3] }; GROUPS.len()];
+fn add(i: usize, n: u64) { if n != 0 { TOTAL[i].fetch_add(n, Relaxed); } }
+fn maximum(i: usize, n: u64) { TOTAL[i].fetch_max(n, Relaxed); }
+
+pub(super) fn reset(epoch: u64) {
+    for cell in TOTAL.iter().chain(REFUSE.iter().flatten().flatten()).chain(CHECK.iter().flatten()).chain(PRICE.iter().flatten()) {
+        cell.store(0, Relaxed);
+    }
+    EPOCH.store(epoch, Relaxed);
+}
+
+impl Local {
+    fn flush(&mut self) {
+        self.at = 0;
+        let Some(p) = self.part.take() else { return; };
+        if p.walk.0 != EPOCH.load(Relaxed) { return; }
+        add(MEMBERS, p.members);
+        maximum(MEMBERS_MAX, p.members);
+        if !p.worker { add(MEMBERS_MAIN, p.members); }
+        add(RUNS, self.scratch.as_ref().map_or(0, |s| s.unions.len() as u64));
+        if let Some(s) = &self.scratch {
+            maximum(UNIONS_HIGH, s.unions.len() as u64);
+            maximum(RANGES_HIGH, s.ranges.len() as u64);
+            let unions = s.unions.iter().map(|(_, probe)| probe)
+                .filter(|_| p.reasons & (1 << Reason::IndexPart as u8) == 0);
+            add(UNION_COMPARED, unions.clone().filter(|probe| probe.compared).count() as u64);
+            add(UNION_DIFFERENT, unions.filter(|probe| probe.different).count() as u64);
+            CHECK[INDEX][UNIT_N].fetch_add(s.ranges.iter().filter(|p| matches!(p.answer, Some(Ok(_)))).count() as u64, Relaxed);
+            CHECK[INDEX][UNIT_OK].fetch_add(s.ranges.iter().filter(|p| p.compared).count() as u64, Relaxed);
+        }
+        add(TRY_TICKS, p.try_ticks);
+        add(OLD_TICKS, p.old_ticks);
+        add(BEGIN_TICKS, p.begin_ticks);
+        add(LOOKUPS, p.lookups);
+        add(HITS, p.hits);
+        add(LARGE_VSHARPS, p.large_vsharps);
+        maximum(VSHARPS_MAX, p.vsharps);
+        if p.union_refused { add(UNION_REFUSED, p.members); add(UNION_REFUSED_PARTS, 1); }
+        if p.member_refused { add(RANGE_REFUSED, p.members); add(RANGE_REFUSED_PARTS, 1); }
+        if p.began {
+            add(BEGUN, 1); add(BEGUN_MEMBERS, p.members);
+            if !p.used_begin { add(UNUSED, 1); add(UNUSED_MEMBERS, p.members); }
+        }
+        if p.moved { add(MOVED, 1); }
+        if let Some(first) = p.reason {
+            let count = |row: &[AtomicU64; 3]| {
+                row[0].fetch_add(1, Relaxed);
+                row[1].fetch_add(p.members, Relaxed);
+                let _ = row[2].compare_exchange(0, p.address, Relaxed, Relaxed);
+            };
+            count(&REFUSE[0][first as usize]);
+            for &reason in REASONS {
+                if p.reasons & (1 << reason as u8) != 0 { count(&REFUSE[1][reason as usize]); }
+            }
+            let price = &PRICE[first.group()];
+            price[0].fetch_add(1, Relaxed);
+            price[1].fetch_add(p.members, Relaxed);
+            price[2].fetch_add(p.old_ticks, Relaxed);
+        } else {
+            add(RESOLVABLE, 1); add(RESOLVED_MEMBERS, p.members);
+        }
+    }
+}

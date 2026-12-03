@@ -16,6 +16,7 @@ mod game;
 pub(crate) mod handover;
 mod members;
 pub(crate) mod packet;
+pub(in crate::gpu) mod rres_w;
 pub(crate) mod memory;
 pub(crate) mod order;
 pub(super) mod witness;

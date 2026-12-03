@@ -4101,6 +4101,8 @@ impl Cp {
     }
 
     fn run_chunk_in<const BOUNDED: bool>(&mut self, from: u64, to: u64, split: &mut Option<Box<super::par::Splitter>>) -> Option<u64> {
+        use super::native_pass::{packet, rres_w};
+        let w_chunk = rres_w::chunk(packet::w_epoch(), to);
         let mut f = Fetched::new(from, 0);
         f.checked = BOUNDED;
         let mut to = to;
@@ -4120,6 +4122,7 @@ impl Cp {
                             extended = split.as_ref().and_then(|s| s.observe_share(cur, t));
                         }
                         to = t;
+                        if let Some(chunk) = &w_chunk { chunk.bound(to); }
                     }
                     _ => break,
                 }
@@ -4254,6 +4257,7 @@ impl Cp {
                     if s.want(commands) {
                         if let Some(mid) = s.split(self.chunk_state(), cur, to, commands, self.compute) {
                             to = mid;
+                            if let Some(chunk) = &w_chunk { chunk.bound(to); }
                         }
                     }
                 }
@@ -9432,6 +9436,7 @@ impl Cp {
         self.depth += 1;
         let mut cur = addr;
         let mut end = addr + 4 * size as u64;
+        let w_chunk = super::native_pass::rres_w::chunk(super::native_pass::packet::w_epoch(), end);
         let mut chain = None;
         let mut native_chain = None;
         let mut packet_chain = None;
@@ -9956,6 +9961,7 @@ impl Cp {
             }
             // P3 (`tune overlap`): a compute CP's dispatch armed to go past a foreign wait.
             let ov_armed = (dispatch || self.ov_cen.is_some()) && self.ov_pre(opcode, n, &p, f.live);
+            if let Some(chunk) = &w_chunk { chunk.bound(limit); }
             if DUMP_STATE.load(Ordering::Relaxed) == 2 && self.main_gfx && !self.compute {
                 let tag = if self.par_skip.0 == limit && cur < self.par_skip.1 { "serial" } else if self.held.is_some() { "held" } else if self.past_wait.is_some() { "pastwait" } else { "walk" };
                 self.dump_packet(f.base, cur, opcode, n, &p, tag, 0);
@@ -10277,7 +10283,8 @@ impl Cp {
                 let mut indirect: Option<String> = None;
                 use super::native_pass::witness as np;
                 let native_operands = opcode == op::DRAW_INDEX_INDIRECT && np::wants_operands();
-                let packet_operands = opcode == op::DRAW_INDEX_INDIRECT && super::native_pass::packet::begin_operands(at, !self.main_gfx);
+                let packet_operands = opcode == op::DRAW_INDEX_INDIRECT
+                    && super::native_pass::packet::begin_operands(at, !self.main_gfx);
                 if packet_operands {
                     super::native_pass::packet::operands(np::IndirectOperands {
                         base: self.draw_indirect_base, offset: p(0), index_base: self.index_base,

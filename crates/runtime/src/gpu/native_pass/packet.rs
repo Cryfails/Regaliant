@@ -10,7 +10,7 @@ use crate::mem::{GuestCopyError, WalkArmChoice, WalkArmPolicy, WalkCopyObservati
 use super::cost::reader::{self, PacketTimer, Phase};
 
 // NP10-REPORT.md:10749: peak 200 members, 512 slots (2.56x).
-const MEMBERS: usize = 512;
+pub(super) const MEMBERS: usize = 512;
 // NP10-REPORT.md:10749: peak 200 member draws in a walk. Count at most
 // 512 span draws per walk (2.56x) and retain the uncapped high water.
 const SPAN_DRAWS: usize = MEMBERS;
@@ -358,7 +358,10 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, rr
         counter.store(0, Relaxed);
     }
     for counter in totals.reach.counters() { counter.store(0, Relaxed); }
-    if rres_w { totals.rres_owner.reset(); }
+    if rres_w {
+        totals.rres_owner.reset();
+        super::rres_w::reset(epoch);
+    }
     totals.k2.reset(epoch);
     for (hits, rva) in &pool.loss { hits.store(0, Relaxed); rva.store(0, Relaxed); }
     for check in pool.checks.iter().chain(&pool.header_checks) { check.store(0, Relaxed); }
@@ -1796,6 +1799,7 @@ struct SealedLink {
     overlap: bool,
     execution_hash: AtomicU8,
     rres_first: Option<AtomicU8>,
+    rres_parts: AtomicU64,
     next: Option<std::num::NonZeroUsize>,
 }
 
@@ -1831,7 +1835,7 @@ impl PendingBatch {
             walk.bounds.cursor..walk.span_end, walk.epoch, walk.producer, walk.serial, walk.count);
         unsafe { (*pool.slots[id].sealed.get()).write(SealedLink {
             span, overlap: false, execution_hash: AtomicU8::new(0),
-            rres_first: self.rres_w.then(|| AtomicU8::new(0)), next: self.first,
+            rres_first: self.rres_w.then(|| AtomicU8::new(0)), rres_parts: AtomicU64::new(0), next: self.first,
         }); }
         self.first = Some(link(id));
     }
@@ -2103,16 +2107,33 @@ fn find_draw<T>(
             if i == 0 { reach.hit_index0.fetch_add(1, Relaxed); }
             if matches!(lookup, DrawLookup::Begin { worker: true }) { reach.hit_on_worker_cp.fetch_add(1, Relaxed); }
         }
-        if let DrawLookup::Rres { worker } = lookup
-            && i == 0 && let Some(first) = &sealed.rres_first
-        {
-            pool.totals.rres_owner.first_member(first, worker, walk.count);
+        if let DrawLookup::Rres { worker } = lookup && let Some(first) = &sealed.rres_first {
+            if i == 0 { pool.totals.rres_owner.first_member(first, worker, walk.count); }
+            rres_member(slot, sealed, walk, members, i, worker);
         }
         let run = unsafe { (&*slot.runs.get())[member.run].assume_init_ref() };
         return Some(use_draw(pool, walk, member, run, pages));
     }
     if let Some(reach) = reach { reach.span_or_ordinal_miss.fetch_add(1, Relaxed); }
     None
+}
+
+fn rres_member(slot: &Slot, sealed: &SealedLink, walk: &Walk, members: &[MaybeUninit<Member>], i: usize, worker: bool) {
+    use super::rres_w as w;
+    let key = (walk.epoch, walk.producer, walk.serial);
+    let at = unsafe { members[i].assume_init_ref() }.draw;
+    if let Some(end) = w::part_first(key, i) {
+        let runs = unsafe { &*slot.runs.get() };
+        let part = members[i..].iter().map(|m| unsafe { m.assume_init_ref() })
+            .take_while(|m| m.draw < end)
+            .map(|m| {
+                let run = unsafe { runs[m.run].assume_init_ref() };
+                (m.run, w::index_range(run.index.ok(), m.settled.and(m.record).ok()))
+            });
+        let parts = sealed.rres_parts.fetch_add(1, Relaxed) + 1;
+        w::start_part(key, walk.bounds.cursor, i, worker, parts, part);
+    }
+    w::member(key, i, at);
 }
 
 fn with_draw<T>(at: u64, lookup: DrawLookup, use_draw: impl FnOnce(&Pool, &Walk, &Member, &Run, Option<&FaultedPages>) -> T) -> Option<T> {
@@ -2184,11 +2205,12 @@ thread_local! {
     static LOWER: std::cell::Cell<Option<Lower>> = const { std::cell::Cell::new(None) };
 }
 
-pub(in crate::gpu) struct DrawScope(Option<Lower>);
+pub(in crate::gpu) struct DrawScope(Option<Lower>, bool);
 
 impl Drop for DrawScope {
     fn drop(&mut self) {
         let lower = LOWER.with(|lower| lower.replace(self.0));
+        if self.1 && let Some(lower) = lower { super::rres_w::finish_member(lower.at); }
         if lower.is_some_and(|lower| !lower.compared) && epoch() != 0
             && let Some(pool) = POOL.get()
         {
@@ -2198,12 +2220,18 @@ impl Drop for DrawScope {
 }
 
 pub(in crate::gpu) fn begin_draw(at: u64, worker: bool) -> Option<DrawScope> {
-    let active = epoch();
+    let flags = ACTIVE.load(Relaxed);
+    let active = flags & WINDOW_BITS;
     if active == 0 { return None; }
     let _cost = PacketTimer::start(Phase::PacketHandover, active);
     with_draw(at, DrawLookup::Begin { worker }, |_, _, member, _, _| member.consumed.load(Acquire) == 0).filter(|&fresh| fresh)?;
     let current = Lower { at, compared: false, operands: None, initiator: None, decoded: None, bind: [Bind::Absent; 2] };
-    Some(DrawScope(LOWER.with(|lower| lower.replace(Some(current)))))
+    Some(DrawScope(LOWER.with(|lower| lower.replace(Some(current))), flags & RRES_W != 0))
+}
+
+pub(in crate::gpu) fn w_epoch() -> u64 {
+    let flags = ACTIVE.load(Relaxed);
+    if flags & RRES_W != 0 { flags & WINDOW_BITS } else { 0 }
 }
 
 pub(in crate::gpu) fn begin_operands(at: u64, worker: bool) -> bool {
@@ -2215,6 +2243,10 @@ pub(in crate::gpu) fn begin_operands(at: u64, worker: bool) -> bool {
         with_draw(at, DrawLookup::Rres { worker }, |_, _, _, _, _| ());
     }
     true
+}
+
+pub(super) fn rres_matched_members() -> u64 {
+    POOL.get().map_or(0, |pool| pool.totals.rres_owner.matched_members.load(Relaxed))
 }
 
 pub(in crate::gpu) fn lower_active() -> bool {

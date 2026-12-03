@@ -9341,18 +9341,24 @@ impl Cp {
     /// the GPU reaches the patched packets (copying them at submission broke
     /// rendering).
     pub fn run(&mut self, addr: u64, size: u32) {
+        self.run_recorded::<false>(addr, size, None);
+    }
+
+    fn run_recorded<const MARKED: bool>(&mut self, addr: u64, size: u32,
+        occurrence: Option<&mut super::native_pass::handover::Occurrence>,
+    ) {
         // (Lane RCS2, `tune core2_rcs` 2: the old core's main graphics command processor closes record
         // classes on its packets. A nested run, an indirect buffer, keeps the outer span. Counting only.)
         if !self.rcs_cls && super::core2::rcsc::want_serial(self.main_gfx, self.compute) {
             self.rcs_cls = true;
             let g = super::core2::rcsc::serial_begin();
             let price = super::native_pass::price::Span::begin(super::native_pass::price::MAIN);
-            self.run_body::<false>(addr, size, None);
+            self.run_body::<MARKED>(addr, size, occurrence);
             drop(price);
             drop(g);
             self.rcs_cls = false;
         } else {
-            self.run_body::<false>(addr, size, None);
+            self.run_body::<MARKED>(addr, size, occurrence);
         }
     }
 
@@ -9372,7 +9378,7 @@ impl Cp {
             self.clear_handover_plans();
             if super::tune::ingest_scout() != 0 { super::scout::state_jumped(); }
         }
-        self.run_body::<true>(start, remaining, Some(&mut occurrence));
+        self.run_recorded::<true>(start, remaining, Some(&mut occurrence));
         if self.rewind_sub.is_some() || self.rewind.is_some() {
             // The rejected stretch can start in an earlier buffer. Keep the
             // decision until that buffer's replay comes back to this one.
@@ -9444,31 +9450,14 @@ impl Cp {
                     let split_time = occurrence.split_time();
                     let exit = occurrence.inside();
                     let range = occurrence.span().unwrap().clone();
-                    if !exit && self.handover_overlap(&range) {
-                        // Leave assigned work with its existing collector.
+                    if self.stretch_open() {
+                        // A diagnostic boundary must not force a label wait or collect a worker.
+                        occurrence.reached();
+                        occurrence.refuse(Refusal::UnsettledLegacy);
+                    } else if !exit && self.handover_overlap(&range) {
                         occurrence.reached();
                         occurrence.refuse(Refusal::OverlappingHelper);
                     } else {
-                        if self.stretch_open() {
-                            let nonempty = self.past.is_some() || self.par.is_some()
-                                || self.held.as_ref().is_some_and(|held| held.commands != 0);
-                            self.held_stop("native pass boundary", cur);
-                            let resume = self.settle_held();
-                            if nonempty && !self.stretch_open() {
-                                split_time.held_flushed();
-                            }
-                            match resume {
-                                Some(c) if c != cur => {
-                                    cur = c;
-                                    continue;
-                                }
-                                None => break,
-                                Some(_) => {}
-                            }
-                            if self.stretch_open() {
-                                continue;
-                            }
-                        }
                         self.clear_handover_plans();
                         if exit {
                             occurrence.finish();

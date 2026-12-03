@@ -80,6 +80,7 @@ pub(super) fn serial() -> u64 {
 pub(super) fn install() {
     BOOK.get_or_init(Book::new);
     fam2::install();
+    handover::install();
     GATE.fetch_or(LIFETIMES, Release);
     set_sample_rate(crate::gpu::tune::native_pass_sample());
 }
@@ -1342,6 +1343,9 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
     let reader = WalkMemory::new(book, mapping, meter);
     let read = |at, bytes: &mut [u8]| reader.copy(at, bytes);
     let memory = GameMemory::new(&read);
+    // Even a filtered inner walk invalidates the enclosing candidate.
+    let handover_producer = handover.then(producer).flatten();
+    let nested = handover_producer.is_some_and(|who| book.handover_nested(who, reset));
     let Some(game) = GameScope::single_mask_kind_zero(section, mask, draw, ctx, &memory) else {
         if !reader.failed.get() {
             book.count(WRONG_KIND, 1);
@@ -1365,7 +1369,7 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
         section
     };
     let attempt = handover.then(|| handover::Attempt::begin(epoch)).flatten();
-    let Some(producer) = producer() else {
+    let Some(producer) = (if handover { handover_producer } else { producer() }) else {
         preseal(&attempt, Reject::Unmatched);
         return;
     };
@@ -1385,7 +1389,7 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
         return;
     }
     if handover {
-        if book.handover_nested(producer, reset) {
+        if nested {
             preseal(&attempt, Reject::Overlap);
             return;
         }

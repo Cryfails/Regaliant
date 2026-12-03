@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 
-use parking_lot::Mutex;
+use super::span::Mailbox;
+use std::sync::OnceLock;
 
 use crate::mem::{MAP_GEN, copy_checked_walk};
 
@@ -16,7 +17,19 @@ const SCRATCH_BYTES: usize = 4096;
 // Capture bit and published marker references share the lifecycle gate.
 static LIVE: AtomicU32 = AtomicU32::new(0);
 static INVALIDATED: AtomicU64 = AtomicU64::new(0);
-static CONSTRUCTIONS: Mutex<ConstructionBook> = Mutex::new(ConstructionBook::new());
+static CONSTRUCTIONS: OnceLock<Mailbox<ConstructionBook>> = OnceLock::new();
+
+pub(super) fn install() {
+    CONSTRUCTIONS.get_or_init(|| {
+        let slot = Mailbox::new();
+        let _ = slot.put(ConstructionBook::new());
+        slot
+    });
+}
+
+fn with_book<T>(f: impl FnOnce(&mut ConstructionBook) -> T) -> Option<T> {
+    CONSTRUCTIONS.get()?.try_update(f)
+}
 
 pub(crate) fn init_gate_address() -> u64 { LIVE.as_ptr() as u64 }
 
@@ -66,6 +79,13 @@ struct Intent {
     id: Construction,
     confirmed: bool,
     submitted: u64,
+    live: Arc<AtomicBool>,
+}
+
+impl Drop for Intent {
+    fn drop(&mut self) {
+        self.live.store(false, Release);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,7 +135,7 @@ impl ConstructionBook {
             self.by_backing.clear();
         }
         self.by_object.insert(id.object, id.begin);
-        self.by_backing.insert(id.begin, Intent { id, confirmed: false, submitted: 0 });
+        self.by_backing.insert(id.begin, Intent { id, confirmed: false, submitted: 0, live: Arc::new(AtomicBool::new(true)) });
     }
 
     fn confirm(&mut self, object: u64, backing: Range<u64>, capture: u64, invalidated: u64) -> Option<Construction> {
@@ -135,6 +155,7 @@ impl ConstructionBook {
             .map(|entry| entry.submitted)
     }
 
+    #[cfg(test)]
     fn contains(&self, id: Construction) -> bool {
         self.submission_stamp(id).is_some()
     }
@@ -174,20 +195,20 @@ impl ConstructionBook {
 }
 
 pub(crate) fn init_intent(object: u64, begin: u64, end: u64) {
-    let Some(mut book) = CONSTRUCTIONS.try_lock() else {
+    let invalidated = INVALIDATED.load(Acquire);
+    if with_book(|book| {
+        if object == 0 || begin == 0 || (object | begin | end) & 3 != 0 || end <= begin || end - begin > 1 << 30 {
+            book.retire(object);
+            return;
+        }
+        let generation = super::span::serial();
+        book.intent(Construction {
+            object, begin, end, construction: generation, backing: generation,
+            capture: super::span::capture_generation(), mapping: MAP_GEN.load(Acquire), invalidated,
+        });
+    }).is_none() {
         INVALIDATED.fetch_add(1, AcqRel);
-        return;
-    };
-    if object == 0 || begin == 0 || (object | begin | end) & 3 != 0 || end <= begin || end - begin > 1 << 30 {
-        book.retire(object);
-        return;
     }
-    let generation = super::span::serial();
-    book.intent(Construction {
-        object, begin, end, construction: generation, backing: generation,
-        capture: super::span::capture_generation(), mapping: MAP_GEN.load(Acquire),
-        invalidated: INVALIDATED.load(Acquire),
-    });
 }
 
 #[inline]
@@ -198,43 +219,32 @@ pub(crate) fn invalidate_grow(object: u64) -> bool {
 }
 
 pub(crate) fn retire(object: u64) {
-    if let Some(mut book) = CONSTRUCTIONS.try_lock() {
-        book.retire(object);
-    } else {
+    if with_book(|book| book.retire(object)).is_none() {
         INVALIDATED.fetch_add(1, AcqRel);
     }
 }
 
 pub(super) fn confirm(object: u64, backing: Range<u64>, capture: u64) -> Option<(Construction, u64)> {
-    let (id, stamp) = {
-        let mut book = CONSTRUCTIONS.try_lock()?;
+    let (id, stamp) = with_book(|book| {
         let id = book.confirm(object, backing, capture, INVALIDATED.load(Acquire))?;
-        (id, book.submission_stamp(id)?)
-    };
+        Some((id, book.submission_stamp(id)?))
+    })??;
     super::span::mapping_unchanged(id.mapping, id.begin..id.end).then_some((id, stamp))
 }
 
 pub(super) fn unsubmitted(id: Construction, stamp: u64) -> bool {
     id.invalidated == INVALIDATED.load(Acquire)
-        && CONSTRUCTIONS.try_lock().is_some_and(|book| book.submission_stamp(id) == Some(stamp))
+        && with_book(|book| book.submission_stamp(id)) == Some(Some(stamp))
         && super::span::mapping_unchanged(id.mapping, id.begin..id.end)
 }
 
 /// Called in graphics queue order even when this submission has no marker.
 pub(in crate::gpu) fn note_acceptance(buffers: &[(u64, u32)], sequence: u64) {
     if LIVE.load(Relaxed) & 1 == 0 { return; }
-    if let Some(mut book) = CONSTRUCTIONS.try_lock() {
-        book.note_accepted(buffers, sequence);
-    } else {
+    if with_book(|book| book.note_accepted(buffers, sequence)).is_none() {
         // Missing the acceptance would let a late close claim a later submit.
         INVALIDATED.fetch_add(1, AcqRel);
     }
-}
-
-pub(super) fn construction_is_live(id: Construction) -> bool {
-    id.invalidated == INVALIDATED.load(Acquire)
-        && CONSTRUCTIONS.try_lock().is_some_and(|book| book.contains(id))
-        && super::span::mapping_unchanged(id.mapping, id.begin..id.end)
 }
 
 pub(crate) struct WriteTicket {
@@ -245,14 +255,12 @@ pub(crate) struct WriteTicket {
 }
 
 pub(crate) fn prepare_write(object: Option<u64>, start: u64, bytes: u64, op: WriteOp) -> Option<WriteTicket> {
-    CONSTRUCTIONS.try_lock()?.prepare_write(object, start, bytes, op, INVALIDATED.load(Acquire))
+    with_book(|book| book.prepare_write(object, start, bytes, op, INVALIDATED.load(Acquire)))?
 }
 
 impl WriteTicket {
     pub(crate) fn complete(self) {
-        if let Some(mut book) = CONSTRUCTIONS.try_lock() {
-            book.complete_write(self, INVALIDATED.load(Acquire));
-        }
+        let _ = with_book(|book| book.complete_write(self, INVALIDATED.load(Acquire)));
     }
 }
 
@@ -268,6 +276,7 @@ pub(in crate::gpu) struct Digest {
     bytes: u64,
     mapping: u64,
     construction: Construction,
+    live: Arc<AtomicBool>,
     _published: Published,
 }
 
@@ -326,19 +335,32 @@ impl Digest {
             return Err(HashError::Unreadable);
         }
         let value = read_hash(range.clone(), mapping, None, counts)?;
-        if !unsubmitted(id, stamp) { return Err(HashError::Unreadable); }
-        Ok(Self { value, bytes: range.end - range.start, mapping, construction: id, _published: published })
+        let live = with_book(|book| {
+            let intent = book.by_backing.get(&id.begin)?;
+            (intent.confirmed && intent.id == id && intent.submitted == stamp).then(|| intent.live.clone())
+        }).flatten().ok_or(HashError::Unreadable)?;
+        if id.invalidated != INVALIDATED.load(Acquire) || !super::span::mapping_unchanged(id.mapping, id.begin..id.end) {
+            return Err(HashError::Unreadable);
+        }
+        Ok(Self { value, bytes: range.end - range.start, mapping, construction: id, live, _published: published })
+    }
+
+    // The recorder checks the title's published lifetime without claiming its book.
+    fn construction_is_live(&self) -> bool {
+        let id = self.construction;
+        self.live.load(Acquire) && id.invalidated == INVALIDATED.load(Acquire)
+            && super::span::mapping_unchanged(id.mapping, id.begin..id.end)
     }
 
     fn compare(&self, range: Range<u64>, image: Option<&[u32]>, counts: Option<&HashCounts>) -> Result<bool, HashError> {
         if range.end.checked_sub(range.start) != Some(self.bytes)
-            || !construction_is_live(self.construction)
+            || !self.construction_is_live()
             || !super::span::mapping_unchanged(self.mapping, range.clone())
         {
             return Err(HashError::Unreadable);
         }
         let value = read_hash(range, MAP_GEN.load(Acquire), image, counts)?;
-        if !construction_is_live(self.construction) { return Err(HashError::Unreadable); }
+        if !self.construction_is_live() { return Err(HashError::Unreadable); }
         Ok(self.value == value)
     }
 }
@@ -352,13 +374,19 @@ pub(in crate::gpu) enum Refusal {
     Nesting,
     UnknownReplay,
     ChangedAfterSeal,
+    UnsettledLegacy,
 }
 
 use std::fmt::Write;
 
-const REASONS: usize = 6;
+const REASONS: usize = 7;
 const EPOCHS_KEPT: usize = 16;
-static SCORES: parking_lot::RwLock<VecDeque<Arc<Score>>> = parking_lot::RwLock::new(VecDeque::new());
+struct ScoreSlot {
+    value: Mailbox<Option<Arc<Score>>>,
+    lost_epoch: AtomicU64,
+}
+
+static SCORES: OnceLock<[ScoreSlot; EPOCHS_KEPT]> = OnceLock::new();
 
 #[derive(Default)]
 pub(super) struct HashCounts {
@@ -386,12 +414,17 @@ pub(super) struct Score {
 }
 
 impl Score {
-    pub(super) fn arm(epoch: u64) -> Arc<Self> {
+    pub(super) fn arm(epoch: u64) -> Result<Arc<Self>, &'static str> {
         let score = Arc::new(Self { epoch, ..Self::default() });
-        let mut epochs = SCORES.write();
-        if epochs.len() == EPOCHS_KEPT { epochs.pop_front(); }
-        epochs.push_back(score.clone());
-        score
+        let slots = SCORES.get_or_init(|| std::array::from_fn(|_| {
+            let value = Mailbox::new();
+            let _ = value.put(None);
+            ScoreSlot { value, lost_epoch: AtomicU64::new(0) }
+        }));
+        let slot = &slots[epoch as usize % EPOCHS_KEPT];
+        slot.value.try_update(|stored| *stored = Some(score.clone()))
+            .ok_or("handover score slot busy")?;
+        Ok(score)
     }
 
     fn refusal(&self, after_seal: bool, reason: Refusal) {
@@ -412,11 +445,13 @@ impl Score {
         let equal = number(&self.hash_equal);
         let pre = number(&self.pre);
         let after = number(&self.after);
-        let [no_seal, overlapping_helper, late_fill, nesting, unknown_replay, changed_after_seal] =
+        let [no_seal, overlapping_helper, late_fill, nesting, unknown_replay, changed_after_seal, unsettled_legacy] =
             std::array::from_fn(|i| number(&self.reasons[i]));
-        let pending = pending_before.max(self.pending.load(Acquire));
+        let lost = SCORES.get().is_some_and(|slots|
+            slots[self.epoch as usize % EPOCHS_KEPT].lost_epoch.load(Acquire) == self.epoch);
+        let pending = pending_before.max(self.pending.load(Acquire)) + u64::from(lost);
         let epoch = self.epoch;
-        let _ = writeln!(out, "NPASS HANDOVER label=S epoch={epoch} owner=LEGACY sealed={sealed} hash_equal={equal} handed_over={handovers} refused_preseal={pre} refused_after_seal={after} no_seal={no_seal} overlapping_helper={overlapping_helper} late_fill={late_fill} nesting={nesting} unknown_replay={unknown_replay} changed_after_seal={changed_after_seal} pending={pending}");
+        let _ = writeln!(out, "NPASS HANDOVER label=S epoch={epoch} owner=LEGACY sealed={sealed} hash_equal={equal} handed_over={handovers} refused_preseal={pre} refused_after_seal={after} no_seal={no_seal} overlapping_helper={overlapping_helper} late_fill={late_fill} nesting={nesting} unknown_replay={unknown_replay} changed_after_seal={changed_after_seal} unsettled_legacy={unsettled_legacy} pending={pending} score_lookup_lost={}", u8::from(lost));
         let split = number(&self.split_ticks);
         let _ = writeln!(out, "NPASS SPLIT label=S epoch={epoch} lookahead_bounded={} chunks_split={} held_flushed={} split_ticks={split} hz={hz} split_us_per_flip={} split_us_per_handover={}",
             number(&self.lookahead_bounded), number(&self.chunks_split), number(&self.held_flushed), us(split, flips as u64), us(split, handovers));
@@ -431,7 +466,23 @@ impl Score {
 
 fn score_at(epoch: u64) -> Option<Arc<Score>> {
     if epoch == 0 { return None; }
-    SCORES.try_read()?.iter().find(|score| score.epoch == epoch).cloned()
+    thread_local! {
+        static LAST: RefCell<Option<Arc<Score>>> = const { RefCell::new(None) };
+    }
+    LAST.with(|cache| {
+        if let Some(score) = cache.borrow().as_ref().filter(|score| score.epoch == epoch) {
+            return Some(score.clone());
+        }
+        let slot = &SCORES.get()?[epoch as usize % EPOCHS_KEPT];
+        let score = slot.value.try_update(|stored| stored.as_ref().filter(|score| score.epoch == epoch).cloned())
+            .unwrap_or_else(|| {
+                // A missing score leaves this window incomplete.
+                slot.lost_epoch.fetch_max(epoch, Release);
+                None
+            })?;
+        *cache.borrow_mut() = Some(score.clone());
+        Some(score)
+    })
 }
 
 pub(in crate::gpu) fn bounded_lookahead(epoch: Option<u64>) {
@@ -487,12 +538,6 @@ pub(in crate::gpu) struct SplitTime(Option<(Arc<Score>, u64)>);
 impl SplitTime {
     fn start(score: Option<Arc<Score>>) -> Self {
         Self(score.map(|score| (score, super::super::flightrec::now())))
-    }
-
-    pub(in crate::gpu) fn held_flushed(&self) {
-        if let Some((score, _)) = &self.0 {
-            score.held_flushed.fetch_add(1, Relaxed);
-        }
     }
 }
 
@@ -728,7 +773,7 @@ mod tests {
     fn marker(words: &[u32], range: Range<u64>, score: &Arc<Score>) -> super::super::span::Sealed {
         let digest = Digest {
             value: hash_words(words, range.clone(), None).unwrap(),
-            bytes: range.end - range.start, mapping: 1, construction: construction(1),
+            bytes: range.end - range.start, mapping: 1, construction: construction(1), live: Arc::new(AtomicBool::new(true)),
             _published: Published::new(),
         };
         fixture_marker(2, 0, BASE..BASE + words.len() as u64 * 4, range, digest,

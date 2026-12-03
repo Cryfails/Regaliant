@@ -223,6 +223,7 @@ pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
     if epoch > readers::MAX_EPOCH.min(EPOCH_NUMBER) {
         return Err("npass window epoch exhausted");
     }
+    let handover = (level == 3).then(|| super::handover::Score::arm(epoch)).transpose()?;
     cost::arm(epoch, level == 1);
     for cell in &LATE {
         cell.store(epoch << 32, Ordering::Relaxed);
@@ -247,7 +248,7 @@ pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
         intervals,
         pair_ticks: if level == 3 { 0.0 } else { cost::pair_ticks_per_hit() },
         price: if rcs == 2 { price::arm(epoch) } else { None },
-        handover: (level == 3).then(|| super::handover::Score::arm(epoch)),
+        handover,
         origin: None,
     });
     FIRST.store(0, Ordering::Relaxed);

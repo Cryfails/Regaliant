@@ -52,6 +52,11 @@ pub(crate) fn enabled() -> bool {
     ENABLED.load(Relaxed)
 }
 
+#[inline]
+pub(in crate::gpu) fn sampling() -> bool {
+    enabled() && crate::gpu::tune::native_pass() != 0
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DropReason {
     Busy = 0,
@@ -915,6 +920,16 @@ fn thread_shard(state: &Capture) -> Option<usize> {
 }
 
 impl CaptureScope {
+    pub(in crate::gpu) fn for_draw(at: u64) -> Option<Self> {
+        use crate::gpu::native_pass::packet;
+        let origin = packet::current_origin()?;
+        let ((section, draw_index), color_count) = packet::capture_origin(&origin, at)?;
+        let flight = Capture::enter()?;
+        if flight.0.misses_only { return None; }
+        let shard = thread_shard(flight.0)?;
+        Some(Self::open(flight, shard, Family(section, draw_index), color_count))
+    }
+
     fn open(flight: Flight, shard: usize, family: Family, color_count: Option<u8>) -> Self {
         let packet = CaptureState { state: flight.0, family, shard, color_count, outcome: Err(DropReason::Unreadable) };
         Self { previous: CAPTURE_SCOPE.with(|slot| slot.replace(Some(packet))), flight }
@@ -982,7 +997,7 @@ pub(super) fn header_hash(p: &Prepared) -> Option<u64> {
 }
 
 pub(super) fn miss(family: Family, vs: &Prepared, ps: Option<&Prepared>, push: bool) {
-    if !enabled() {
+    if !sampling() {
         return;
     }
     let Some(flight) = Capture::enter() else { return };

@@ -10180,7 +10180,10 @@ impl Cp {
         let _packet = if opcode == op::DRAW_INDEX_INDIRECT && n == 4 {
             super::native_pass::packet::begin_draw(at, !self.main_gfx)
         } else { None };
-        let a7 = Self::a7_indexed_draw::<A7>(opcode, super::native_pass::direct::capture::enabled);
+        let a7 = Self::a7_indexed_draw::<A7>(opcode, super::native_pass::direct::capture::sampling);
+        let _capture = if a7 && _packet.is_some() {
+            super::native_pass::direct::capture::CaptureScope::for_draw(at)
+        } else { None };
         if !obs::history(obs::group::LOWER) {
             return self.packet_body(opcode, h, at, n, p, a7);
         }

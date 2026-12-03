@@ -6,7 +6,7 @@ Inputs (under the current directory, or A7_PR if set):
   P\\codex\\a7-family.txt      the family a7cap.sh handed to the tool (optional; else picked the same way)
 Family pick rule (same as a7cap.sh): among 'counts family=' lines with recorded==draws>0 and dropped=0 that also have
 pair rows, the one with the most draws. Every item prints 'PASS|FAIL|NOT RUN <name>: <numbers> [file:line]'.
-Last line 'A7 DONE: n pass, n fail, n not run'. Exit 0 no fail, 1 any fail, 3 script error. '--self-test' runs fixtures."""
+Last line 'A7 DONE: n pass, n fail, n not run'. Exit 0 all pass, 1 failed or missing check, 3 script error. '--self-test' runs fixtures."""
 import os
 import re
 import sys
@@ -146,16 +146,17 @@ def run_checks(out, outp, log, logp, man, manp, tool, toolp, famtxt):
             d = kv(l)
             ok = num(d, "expected") is not None and num(d, "expected") == num(d, "found") and num(d, "found") > 0 and d.get("missing") == "-"
             add(ok, "tool PROGRAMS", f"expected={d.get('expected')} found={d.get('found')} missing={d.get('missing')} [{ln(toolp, i)}]")
+            measured = num(d, "store_ids") is not None and num(d, "unformed") is not None
             info = f"store_ids={d.get('store_ids')} unformed={d.get('unformed')} [{ln(toolp, i)}]"
             rows = pairs.get(fam, []) if fam else []
             if man is None or not rows:
-                add(True, "tool unformed", info + " (no manifest rows to check null pixel shaders)")
+                add(False, "tool unformed", info + " (no manifest rows to check null pixel shaders)")
             else:
                 nullps = [r for r in rows if r["ps"] == "-"]
                 bad = [r for r in nullps if not any(t.startswith("k1:") for t in r["store_ids"])]
                 with_ps = [r for r in rows if r["ps"] != "-"]
                 unf_ps = [r for r in with_ps if not any(t.startswith("k1:") for t in r["store_ids"])]
-                add(not bad, "tool unformed", f"{info}; null-PS pairs {len(nullps)} unformed {len(bad)}; PS pairs {len(with_ps)} unformed {len(unf_ps)} (expected on this base)"
+                add(measured and not bad, "tool unformed", f"{info}; null-PS pairs {len(nullps)} unformed {len(bad)}; PS pairs {len(with_ps)} unformed {len(unf_ps)} (expected on this base)"
                     + (f" first bad pair {bad[0]['id']} [{ln(manp, bad[0]['_line'])}]" if bad else ""))
         i, l = last("A7 SPIRV")
         if l is None:
@@ -205,7 +206,7 @@ def finish(res):
         print(f"{s} {n}: {t}")
     c = {k: sum(1 for s, _, _ in res if s == k) for k in ("PASS", "FAIL", "NOT RUN")}
     print(f"A7 DONE: {c['PASS']} pass, {c['FAIL']} fail, {c['NOT RUN']} not run")
-    return 1 if c["FAIL"] else 0
+    return 1 if c["FAIL"] or c["NOT RUN"] else 0
 
 
 def read(p):
@@ -290,8 +291,18 @@ def self_test():
                     "shardfull": "capture caps", "headerline": "capture caps"}.items():
         res, _ = run(**{k: True})
         expect(f"{k} -> FAIL {name}", res.get(name) == "FAIL")
-    res, _ = run(noman=True, notool=True)
+    res, missing = run(noman=True, notool=True)
     expect("missing manifest and tool -> NOT RUN, no crash", res.get("capture counts") == "NOT RUN" and res.get("tool RESULT") == "NOT RUN")
+    from contextlib import redirect_stdout
+    from io import StringIO
+
+    with redirect_stdout(StringIO()):
+        missing_rc = finish(missing)
+    expect("missing required measurements -> exit 1", missing_rc == 1)
+    legacy = fx()[2].replace(" store_ids=", " native=")
+    _, pairs = parse_manifest(legacy)
+    expect("legacy manifest still supplies shader store ids",
+           pairs[BOOT4_FAMILY][0]["store_ids"] == [EXAMPLE_STORE_ID])
     # file mode: write fixtures to a temp tree and read them back through main()
     global PR
     old = PR

@@ -24,7 +24,7 @@ pub(super) mod tests;
 
 const PROGRAM_MAGIC: &[u8; 8] = b"DSA7P002";
 const PROGRAM_MAGIC_V1: &[u8; 8] = b"DSA7P001";
-const BINARY_MAGIC: &[u8; 8] = b"DSA7B001";
+const BINARY_MAGIC: &[u8; 8] = b"DSA7B002";
 pub(super) const MAX_CODE_WORDS: usize = 65_536;
 pub(super) const MAX_HEADER_BYTES: usize = 0x1e + 2 * 255 * 8;
 const MAX_SPEC_BYTES: usize = 256 * 1024;
@@ -313,11 +313,12 @@ pub(super) struct BinaryHeader {
     pub subgroup_size: u32,
 }
 
-pub(super) fn write_binary(path: &Path, header: BinaryHeader, binary: &[u8]) -> Result<(), String> {
+pub(super) fn write_binary(path: &Path, identity: &str, header: BinaryHeader, binary: &[u8]) -> Result<(), String> {
     if binary.is_empty() || binary.len() > MAX_BINARY_BYTES {
         return Err("shader binary size is out of bounds".into());
     }
     let mut out = BINARY_MAGIC.to_vec();
+    put_bytes(&mut out, identity.as_bytes());
     put_u32(&mut out, header.stage);
     put_u32(&mut out, header.next_stage);
     put_u64(&mut out, header.spirv_hash);
@@ -328,9 +329,12 @@ pub(super) fn write_binary(path: &Path, header: BinaryHeader, binary: &[u8]) -> 
     atomic_write(path, &out).map_err(|e| e.to_string())
 }
 
-pub(super) fn read_binary(path: &Path, expected: BinaryHeader) -> Result<Vec<u8>, String> {
-    let bytes = read_limited(path, MAX_BINARY_BYTES + 64).map_err(|e| e.to_string())?;
+pub(super) fn read_binary(path: &Path, identity: &str, expected: BinaryHeader) -> Result<Vec<u8>, String> {
+    let bytes = read_limited(path, MAX_BINARY_BYTES + 8 * 1024 + 64).map_err(|e| e.to_string())?;
     let mut input = Bytes::checked(&bytes, BINARY_MAGIC)?;
+    if input.bytes(8 * 1024)? != identity.as_bytes() {
+        return Err("shader binary driver identity differs".into());
+    }
     let header = BinaryHeader {
         stage: input.u32()?,
         next_stage: input.u32()?,

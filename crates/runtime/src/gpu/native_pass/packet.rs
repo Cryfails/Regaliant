@@ -207,6 +207,7 @@ struct Walk {
     encoder: u64,
     context: u64,
     section: u64,
+    draw_index: i32,
     bounds: Bounds,
     span_end: u64,
     hash: u64,
@@ -1411,6 +1412,7 @@ impl<'a> SpanDraws<'a> {
 pub(super) fn walk_open(section: u64, draw: u64, context: u64, rsp: u64) {
     let active = epoch();
     if active == 0 || super::report::scored_epoch() != Some(active) { return; }
+    let draw_index;
     let _cost = PacketTimer::start(Phase::PacketOpen, active);
     let Some(pool) = POOL.get() else { return; };
     let armed_ro_reads = armed_ro_reads(ACTIVE.load(Relaxed), active);
@@ -1418,7 +1420,9 @@ pub(super) fn walk_open(section: u64, draw: u64, context: u64, rsp: u64) {
     let memory = Memory::current();
     let (producer, encoder, cb, bounds) = {
         let probe = if armed_ro_reads { memory.with_armed(pool, active, faulted_pages.as_ref()) } else { memory };
-        if !probe.read::<4>(draw, 0x20).is_some_and(|kind| dword(&kind, 0) == 0) { return; }
+        let Some(kind_and_index) = probe.read::<8>(draw, 0x20) else { return; };
+        if dword(&kind_and_index, 0) != 0 { return; }
+        draw_index = dword(&kind_and_index, 4) as i32;
         let Some(producer) = super::span::producer() else { return; };
         let Some(encoder) = probe.u64(context, 0) else { return; };
         let Some(cb) = probe.u64(encoder, 0) else { return; };
@@ -1440,6 +1444,7 @@ pub(super) fn walk_open(section: u64, draw: u64, context: u64, rsp: u64) {
         let values = read_open(pool, &probe, crate::jobidle::image_base(), context, encoder, pass,
             settings & PRESET_SWITCH != 0);
         let opened = pool.reserve(index, state, Walk {
+            draw_index,
             epoch: active, producer, caller_rva: if state.pass_epoch == active { state.pass.bind_rva } else { 0 },
             cb, encoder, context, section, frame, bounds,
             pass_serial: pass.map_or(0, |pass| pass.serial), values, armed_ro_reads, ..Default::default()
@@ -1851,6 +1856,26 @@ thread_local! {
 pub(in crate::gpu) fn current_origin() -> Option<Origin> {
     if epoch() == 0 { return None; }
     CURRENT.with_borrow(Clone::clone)
+}
+
+/// Read the sealed walk after begin_draw has validated the indexed command.
+pub(in crate::gpu) fn capture_origin(origin: &Origin, at: u64) -> Option<((u64, i32), Option<u8>)> {
+    if origin.replay { return None; }
+    let mut next = Some(origin.batch.first);
+    while let Some(reference) = next {
+        let slot = &origin.batch.pool.slots[reference.get() - 1];
+        let sealed = unsafe { (*slot.sealed.get()).assume_init_ref() };
+        next = sealed.next;
+        if sealed.span.accepted_ordinal as usize == origin.ordinal && sealed.span.walk.bytes.contains(&at) {
+            let walk = unsafe { (*slot.walk.get()).assume_init_ref() };
+            let colors = match walk.values.pass.and_then(pass_colours) {
+                Ok(Value::Formats(slots)) => Some(slots.iter().flatten().count() as u8),
+                _ => None,
+            };
+            return Some(((walk.section, walk.draw_index), colors));
+        }
+    }
+    None
 }
 
 pub(in crate::gpu) fn mark_replay() {

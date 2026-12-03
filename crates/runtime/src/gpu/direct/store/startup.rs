@@ -48,7 +48,7 @@ pub(in crate::gpu) fn enabled() -> bool {
 }
 
 pub(crate) fn stamp_enabled() -> bool {
-    STAMP_ENABLED.load(Relaxed) && crate::gpu::tune::native_pass() != 0
+    STAMP_ENABLED.load(Relaxed)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -155,26 +155,28 @@ pub(in crate::gpu) struct NativeStore {
     misses: AtomicU64,
 }
 
+/// Populate the immutable device store at the first active level, outside sampling.
+pub(in crate::gpu) fn activate() {
+    let Some(paths) = PATHS.get() else { return };
+    let Some(ctx) = runtime_vk::try_ctx() else { return };
+    if let Some(device) = &ctx.direct {
+        device.store.get_or_init(|| NativeStore::load(ctx, device, paths));
+    }
+}
+
 impl NativeStore {
-    pub(in crate::gpu) fn load(c: &runtime_vk::Ctx) -> Option<Self> {
-        let paths = PATHS.get()?;
+    fn load(c: &runtime_vk::Ctx, d: &Device, paths: &Paths) -> Self {
         let start = Instant::now();
         let mut store = Self::default();
         let (mut incompatible, mut missing) = (0, 0);
-        match c.direct.as_ref() {
-            Some(d) => {
-                let identity = Identity::query(c);
-                let result = store.load_records(c, d, paths, &identity, &mut incompatible, &mut missing);
-                if let Err(error) = result {
-                    crate::warn!("native shader object store: {error}");
-                }
-            }
-            None => crate::warn!("native shader object store: VK_EXT_shader_object is unavailable"),
+        let identity = Identity::query(c);
+        if let Err(error) = store.load_records(c, d, paths, &identity, &mut incompatible, &mut missing) {
+            crate::warn!("native shader object store: {error}");
         }
         let by_store_id = store.by_store_id.values().filter(|id| id.is_some()).count();
         crate::info!("NATIVE OBJECTS loaded={} compiled=0 incompatible={incompatible} missing={missing} us={} by_store_id={by_store_id}",
             store.programs.len(), start.elapsed().as_micros());
-        Some(store)
+        store
     }
 
     fn load_records(
@@ -301,7 +303,7 @@ impl Device {
     /// The C2 lookup uses the registration's native inputs. The caller can
     /// hand a walk back whole before emitting any commands.
     pub(crate) fn prepared_objects_by_store_id(&self, id: &StoreId) -> Result<(u16, PreparedObjects), StoreRefusal> {
-        let store = self.store.as_ref().ok_or(StoreRefusal::Disabled)?;
+        let store = self.store.get().ok_or(StoreRefusal::Disabled)?;
         store.lookup_store_id(id).map(|ready| (ready.handle, ready.prepared)).ok_or_else(|| {
             store.misses.fetch_add(1, Relaxed);
             StoreRefusal::StoreMiss
@@ -312,7 +314,7 @@ impl Device {
     pub(crate) fn prepared_objects(
         &self, family: Family, vs: &Prepared, ps: Option<&Prepared>, push: bool,
     ) -> Result<PreparedObjects, StoreRefusal> {
-        let store = self.store.as_ref().ok_or(StoreRefusal::Disabled)?;
+        let store = self.store.get().ok_or(StoreRefusal::Disabled)?;
         let ready = (|| {
             let vs_key = StageKey::live(vs)?;
             let ps_key = match ps {
@@ -336,7 +338,7 @@ impl Device {
     }
 
     pub(crate) fn store_miss(&self) -> u64 {
-        self.store.as_ref().map_or(0, |store| store.misses.load(Relaxed))
+        self.store.get().map_or(0, |store| store.misses.load(Relaxed))
     }
 }
 

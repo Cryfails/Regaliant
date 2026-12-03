@@ -42,29 +42,18 @@ impl Folder {
         Ok(Self { dir: child(root, identity.folder_name())?, identity: identity.text() })
     }
 
-    fn current(&self) -> Result<bool, String> {
-        let path = child(&self.dir, "identity.txt")?;
-        match read_limited(&path, 8 * 1024) {
-            Ok(data) => Ok(data == self.identity.as_bytes()),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(err) => Err(err.to_string()),
-        }
-    }
-
     fn binary_path(&self, id: u64, stage: &str) -> Result<PathBuf, String> {
-        child(&self.dir, format!("{id:016x}-{stage}.bin"))
+        let driver = checksum(self.identity.as_bytes());
+        child(&self.dir, format!("{id:016x}-{stage}-{driver:016x}.bin"))
     }
 
     fn read(&self, id: u64, headers: Headers) -> Result<Binaries, ReloadError> {
-        if !self.current().map_err(ReloadError::Failed)? {
-            return Err(ReloadError::Missing);
-        }
         let read = |stage, header| {
             let path = self.binary_path(id, stage).map_err(ReloadError::Failed)?;
             match fs::symlink_metadata(&path) {
                 Err(err) if err.kind() == io::ErrorKind::NotFound => Err(ReloadError::Missing),
                 Err(err) => Err(ReloadError::Failed(err.to_string())),
-                Ok(_) => read_binary(&path, header).map_err(ReloadError::Failed),
+                Ok(_) => read_binary(&path, &self.identity, header).map_err(ReloadError::Failed),
             }
         };
         let vs = read("vs", headers.vs)?;
@@ -74,9 +63,9 @@ impl Folder {
 
     fn write_pair(&self, id: u64, headers: Headers, binaries: Binaries) -> Result<(), String> {
         fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
-        write_binary(&self.binary_path(id, "vs")?, headers.vs, &binaries.vs)?;
+        write_binary(&self.binary_path(id, "vs")?, &self.identity, headers.vs, &binaries.vs)?;
         if let Some((header, fs)) = headers.fs.zip(binaries.fs) {
-            write_binary(&self.binary_path(id, "fs")?, header, &fs)?;
+            write_binary(&self.binary_path(id, "fs")?, &self.identity, header, &fs)?;
         }
         Ok(())
     }
@@ -105,7 +94,8 @@ impl Folder {
 
     fn repair_marker(&self, pair: u64) -> Result<PathBuf, String> {
         let driver = checksum(self.identity.as_bytes());
-        child(&self.dir, format!("repair-{driver:016x}-{pair:016x}.txt"))
+        // A repair marker from the previous binary envelope cannot satisfy this load.
+        child(&self.dir, format!("repair-b002-{driver:016x}-{pair:016x}.txt"))
     }
 }
 
@@ -549,6 +539,42 @@ mod tests {
         assert!(attempt(&folder, 8, headers, fake).result.is_ok());
         assert_eq!(other.read(7, headers).unwrap().vs, [55]);
         assert!(matches!(other.read(8, headers), Err(ReloadError::Missing)));
+    }
+
+    #[test]
+    fn partial_rebuild_cannot_publish_an_old_driver_binary() {
+        let root = Temp::new();
+        let old_driver = identity();
+        let mut new_driver = identity();
+        new_driver.driver_version += 1;
+        let old = Folder::new(&root.0, &old_driver).unwrap();
+        let new = Folder::new(&root.0, &new_driver).unwrap();
+        assert_eq!(old.dir, new.dir);
+        let head = BinaryHeader { stage: 1, next_stage: 0, spirv_hash: 8, bindings_hash: 9, subgroup_size: 32 };
+        let headers = Headers { vs: head, fs: None };
+        let binary = |value| Binaries { vs: vec![value], fs: None };
+        old.write_pair(1, headers, binary(31)).unwrap();
+        old.write_pair(2, headers, binary(32)).unwrap();
+        old.publish_identity().unwrap();
+        new.write_pair(1, headers, binary(41)).unwrap();
+        new.publish_identity().unwrap();
+
+        assert_eq!(new.read(1, headers).unwrap().vs, [41]);
+        assert!(matches!(new.read(2, headers), Err(ReloadError::Missing)));
+        assert_eq!(old.read(2, headers).unwrap().vs, [32]);
+
+        let driver = checksum(new.identity.as_bytes());
+        let old_marker = child(&new.dir, format!("repair-{driver:016x}-0000000000000002.txt")).unwrap();
+        fs::write(old_marker, new.identity.as_bytes()).unwrap();
+        assert!(repair(&new, vec![2], |id| *id, |work| {
+            assert_eq!(work, &[2]);
+            new.write_pair(2, headers, binary(42))
+        }).unwrap());
+        assert_eq!(new.read(2, headers).unwrap().vs, [42]);
+
+        fs::copy(old.binary_path(2, "vs").unwrap(), new.binary_path(2, "vs").unwrap()).unwrap();
+        assert!(matches!(new.read(2, headers), Err(ReloadError::Failed(reason))
+            if reason == "shader binary driver identity differs"));
     }
 
     #[test]

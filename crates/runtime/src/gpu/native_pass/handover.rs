@@ -1069,7 +1069,7 @@ mod tests {
         for tag in ["HANDOVER", "SPLIT", "HASH"] {
             assert_eq!(result.lines().filter(|row| row.starts_with(&format!("NPASS {tag} label=S epoch=1 "))).count(), 1);
         }
-        assert!(result.contains("late_fill=0 nesting=0 unknown_replay=0 changed_after_seal=0 pending=0"));
+        assert!(result.contains("late_fill=0 nesting=0 unknown_replay=0 changed_after_seal=0 unsettled_legacy=0 pending=0"));
         assert!(result.contains("split_us_per_flip=unavailable split_us_per_handover=unavailable"));
         assert!(result.contains("seal_us_per_flip=unavailable marker_us_per_flip=unavailable hash_us_per_flip=unavailable"));
     }

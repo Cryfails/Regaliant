@@ -10,6 +10,7 @@ pub(crate) mod cost;
 mod game;
 pub(crate) mod handover;
 mod members;
+pub(crate) mod order;
 pub(super) mod witness;
 pub(crate) use witness::record_shader_origin;
 mod predict;
@@ -22,7 +23,7 @@ pub(super) mod span;
 pub(crate) mod statefn;
 
 pub(crate) use span::{
-    ACTIVE_WALKS, ADMISSION, GATE, WITNESSES, indexed_issue, SubmitEntry, WriterKind, cancel_fiber, handover_active, patch_mode, exposed_payload_address, exposed_payload_range, gate_address, reserve_sh_values,
+    ACTIVE_WALKS, ADMISSION, GATE, ORDER_WALKS, WITNESSES, indexed_issue, SubmitEntry, WriterKind, cancel_fiber, handover_active, patch_mode, exposed_payload_address, exposed_payload_range, gate_address, reserve_sh_values,
     instance_bind_hook, instance_gate_address, lifetimes_active, mapping_changed, new_fiber_lifetime, sealing_active, witnesses_active,
     walk_entry_hook, walk_exit_hook,
 };

@@ -130,6 +130,7 @@ struct Window {
     rcs: u64,
     sample: u64,
     reader_capture: bool,
+    seal_order: bool,
     reader_disables: &'static [u64],
     tsc_pair_ticks: f64,
     intervals: usize,
@@ -158,6 +159,7 @@ pub(crate) fn reset() -> Result<(), &'static str> {
     cost::stop_diversions();
     super::statefn::stop();
     readers::stop();
+    super::order::stop();
     reader_cost::stop();
     EPOCH.store(0, Ordering::Release);
     WALK_ORDER.store(0, Ordering::Relaxed);
@@ -194,9 +196,17 @@ fn arm_intervals(intervals: &str) -> Result<usize, &'static str> {
 }
 
 pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
+    arm_with_order(label, intervals, false)
+}
+
+pub(crate) fn arm_with_order(label: &str, intervals: &str, seal_order: bool) -> Result<(), &'static str> {
     let intervals = arm_intervals(intervals)?;
     require_measurement()?;
     let (label, level, rcs, sample, reader_capture, reader_disables) = arm_settings(label).ok_or(USAGE)?;
+    if seal_order && (!reader_capture || level != 1) {
+        return Err("seal_order requires the level 1 reader arm");
+    }
+    let reader_disables = if seal_order { readers::ORDER_ON_DISABLES } else { reader_disables };
     if level == 3 && intervals != SHORT_INTERVALS {
         return Err(USAGE);
     }
@@ -243,6 +253,7 @@ pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
         rcs,
         sample,
         reader_capture,
+        seal_order,
         reader_disables,
         tsc_pair_ticks,
         intervals,
@@ -256,6 +267,12 @@ pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
     let mode = if level == 3 { HANDOVER_WINDOW | NO_LEGACY_TIMING } else { 0 };
     EPOCH.store(epoch | mode, Ordering::Release);
     super::statefn::arm(epoch, level);
+    if seal_order {
+        super::order::arm(epoch);
+        if !super::CB_INIT_INSTALLED.load(Ordering::Acquire) {
+            super::order::lose(epoch);
+        }
+    }
     readers::arm(epoch, reader_capture && level == 1, level == 1, reader_disables);
     Ok(())
 }
@@ -264,11 +281,12 @@ pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
 pub(super) fn readers_off(finish: impl FnOnce()) {
     let _control = CONTROL.lock();
     readers::stop();
+    super::order::stop();
     finish();
 }
 
 pub(crate) const USAGE: &str =
-    "usage: npass reset | npass arm <X|A|H|A2|L|A3|P|A4|O1|O2|O3|S> <8|128> | npass report";
+    "usage: npass reset | npass arm <X|A|H|A2|L|A3|P|A4|O1|O2|O3|S> <8|128> | npass report | npass arm L <8|128> seal_order=1";
 
 fn require_measurement() -> Result<(), &'static str> {
     if flightrec::measurement_owned_by(flightrec::MeasurementOwner::NativePass) {
@@ -385,6 +403,7 @@ pub(in crate::gpu) fn capture_cut(sequence: u64) {
     if sequence == last {
         super::statefn::end(epoch & EPOCH_NUMBER);
         readers::end(epoch & EPOCH_NUMBER);
+        super::order::end(epoch & EPOCH_NUMBER);
         cost::stop_diversions();
     }
     let cuts = CUTS.get().unwrap();
@@ -429,6 +448,7 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
         cost::stop_diversions();
         super::statefn::stop();
         readers::stop();
+        super::order::stop();
         EPOCH.store(0, Ordering::Release);
         let eligible = WALK_ORDER.swap(0, Ordering::Relaxed) & ORDINAL_MASK;
         let tally = WALK_BALANCE.swap(0, Ordering::Relaxed);
@@ -592,6 +612,7 @@ impl Window {
         }
         self.render_upper(first, last, entered, closed, &mut out);
         render_late(&mut out, self.label, self.epoch);
+        if self.seal_order { super::order::render(self.epoch, self.label, &mut out); }
         super::statefn::render(self.label, self.epoch, self.intervals, self.level, &mut out);
         let sampled = sampled_count(eligible, self.sample);
         let mut comparison = String::new();
@@ -607,6 +628,7 @@ impl Window {
             pair_ticks: self.pair_ticks,
             report_ticks: if sampled == 0 { 0 } else { comparison_cost.ticks },
             reader: self.reader_capture.then_some(reader_cost::Window {
+                seal_order: self.seal_order,
                 edges: cuts.as_ref().map(|_| (first, last)),
                 complete: complete && entered == closed,
                 eligible,

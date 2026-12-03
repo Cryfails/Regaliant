@@ -15,6 +15,7 @@ const WRITE_CAP: usize = 4096;
 const SCRATCH_BYTES: usize = 4096;
 
 // Capture bit and published marker references share the lifecycle gate.
+const ORDER_INIT: u32 = 1 << 31;
 static LIVE: AtomicU32 = AtomicU32::new(0);
 static INVALIDATED: AtomicU64 = AtomicU64::new(0);
 static CONSTRUCTIONS: OnceLock<Mailbox<ConstructionBook>> = OnceLock::new();
@@ -34,7 +35,12 @@ fn with_book<T>(f: impl FnOnce(&mut ConstructionBook) -> T) -> Option<T> {
 pub(crate) fn init_gate_address() -> u64 { LIVE.as_ptr() as u64 }
 
 #[inline]
-pub(crate) fn tracking() -> bool { LIVE.load(Relaxed) != 0 }
+pub(crate) fn tracking() -> bool { LIVE.load(Relaxed) & !ORDER_INIT != 0 }
+
+pub(super) fn set_order_init(enabled: bool) {
+    if enabled { LIVE.fetch_or(ORDER_INIT, Release); }
+    else { LIVE.fetch_and(!ORDER_INIT, Release); }
+}
 
 pub(super) fn set_capture(active: bool) {
     if active {
@@ -781,7 +787,7 @@ mod tests {
     }
 
     fn submit(spans: Vec<super::super::span::Sealed>) -> Arc<Submitted> {
-        Arc::new(Submitted { queue: GFX, sequence: 7, entries: Box::new([]), spans: spans.into_boxed_slice() })
+        Arc::new(Submitted { queue: GFX, sequence: 7, entries: Box::new([]), order: None, spans: spans.into_boxed_slice() })
     }
 
     fn test_score() -> Arc<Score> {

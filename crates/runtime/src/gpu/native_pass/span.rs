@@ -22,8 +22,9 @@ pub(crate) const ADMISSION: u32 = 1;
 const LIFETIMES: u32 = 2;
 pub(crate) const WITNESSES: u32 = 4;
 const HANDOVER: u32 = 8;
-pub(crate) const ACTIVE_WALKS: u32 = !15;
-const ONE_WALK: u32 = 16;
+pub(crate) const ORDER_WALKS: u32 = 16;
+pub(crate) const ACTIVE_WALKS: u32 = !31;
+const ONE_WALK: u32 = 32;
 const PROBES: usize = 16;
 const MAX_SUBMIT_ENTRIES: u32 = 64;
 const OPEN_CAP: usize = 4096;
@@ -459,6 +460,7 @@ impl Reject {
 pub(super) struct Issue {
     pub(super) bit: u16,
     pub(super) packet: u64,
+    pub(super) order: Option<super::order::Token>,
 }
 
 // Revalidate the exact game bytes already used by the sampled predictor.
@@ -622,6 +624,7 @@ pub(crate) struct SubmitEntry {
 pub(in crate::gpu) struct Submitted {
     pub(in crate::gpu) queue: u32,
     pub(in crate::gpu) sequence: u64,
+    pub(in crate::gpu) order: Option<super::order::Accepted>,
     pub(in crate::gpu) spans: Box<[Sealed]>,
     pub(in crate::gpu) entries: Box<[SubmitEntry]>,
 }
@@ -1123,6 +1126,8 @@ pub(super) fn sampled_walk_active(epoch: u64) -> bool {
 
 pub(crate) fn cancel_fiber(producer: u64) {
     if producer != 0 {
+        let order_epoch = super::order::epoch();
+        if order_epoch != 0 { super::order::cancel_walks(order_epoch, producer); }
         if let Some(book) = BOOK.get() {
             let _cost = TickPair::start(Group::Lifecycle);
             book.cancel(producer, Reject::Cancelled);
@@ -1292,15 +1297,18 @@ pub(crate) fn indexed_issue(cb: u64, packet: u64, bit: u64) {
     let Some(book) = BOOK.get() else { return };
     let Ok(bit) = u16::try_from(bit) else { return };
     let Some(producer) = producer() else { return };
+    let order_epoch = super::order::epoch();
+    let order = if order_epoch == 0 { None } else { super::order::draw(order_epoch, cb, producer, packet, bit) };
     let _cost = TickPair::start(Group::IssueReceipt);
     for slot in book.open_slots(producer) {
         if slot.mailbox.update(|open| {
             if open.id.producer != producer || open.cursor.object != cb {
                 return false;
             }
-            if open.inputs.is_some() && packet >= open.cursor.up && packet < open.cursor.top {
+            let within = packet >= open.cursor.up && packet < open.cursor.top;
+            if open.inputs.is_some() && within {
                 if open.issues.len() < open.issues.capacity() {
-                    open.issues.push(Issue { bit, packet });
+                    open.issues.push(Issue { bit, packet, order });
                     if let Some(versions) = &mut open.reader_versions {
                         versions.issue(open.id.epoch, open.cursor.encoder, cb, open.mapping, producer, bit);
                     }
@@ -1346,7 +1354,15 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
     // Even a filtered inner walk invalidates the enclosing candidate.
     let handover_producer = handover.then(producer).flatten();
     let nested = handover_producer.is_some_and(|who| book.handover_nested(who, reset));
-    let Some(game) = GameScope::single_mask_kind_zero(section, mask, draw, ctx, &memory) else {
+    let game = GameScope::single_mask_kind_zero(section, mask, draw, ctx, &memory);
+    let order_epoch = super::order::epoch();
+    if order_epoch != 0 {
+        if game.is_none() && reader.failed.get() { super::order::lose(order_epoch); }
+        if let Some(rsp) = saved(regs, 4).checked_add(SAVED_RSP_BIAS) {
+            super::order::enter_walk(order_epoch, rsp, section, ctx, game.is_some());
+        }
+    }
+    let Some(game) = game else {
         if !reader.failed.get() {
             book.count(WRONG_KIND, 1);
         }
@@ -1500,6 +1516,13 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
 }
 
 pub(crate) extern "sysv64" fn walk_exit_hook(regs: *const u64, _: u32) {
+    let order_epoch = super::order::epoch();
+    if order_epoch != 0 {
+        if let Some(rsp) = saved(regs, 4).checked_add(SAVED_RSP_BIAS + FRAME_BYTES) {
+            super::order::leave_walk(order_epoch, rsp);
+        }
+        if GATE.load(Relaxed) & ACTIVE_WALKS == 0 { return; }
+    }
     let _cost = TickPair::start(Group::WalkExit);
     let Some(book) = BOOK.get() else { return };
     book.count(EXITS, 1);
@@ -1730,7 +1753,7 @@ pub(super) fn accepted_extents(buffers: &[(u64, u32)], entries: &[SubmitEntry]) 
         .collect()
 }
 
-pub(in crate::gpu) fn seal_submission(
+pub(in crate::gpu) fn prepare_submission(
     queue: u32,
     buffers: &[(u64, u32)],
     entries: &[SubmitEntry],
@@ -1928,6 +1951,14 @@ pub(super) fn fixture_marker(original: u32, ordinal: u32, accepted: Range<u64>, 
     }
 }
 
+// The queue assigns its sequence under the existing enqueue guard. The
+// expensive walk preparation stays outside that guard.
+pub(in crate::gpu) fn seal_submission(
+    queue: u32, sequence: u64, buffers: &[(u64, u32)], attempt: Option<super::order::Attempt>,
+) -> Option<super::order::Accepted> {
+    super::order::accept(attempt?, queue, sequence, buffers)
+}
+
 pub(in crate::gpu) fn finalize_submission(spans: &mut Vec<Sealed>) {
     let generation = capture_generation();
     spans.retain_mut(|span| {
@@ -2040,7 +2071,7 @@ impl Invocation {
                 let issues = spans.iter().filter(|span| start <= span.walk.bytes.start)
                     .filter_map(|span| span.walk.predicted.as_ref()?.members().get().ok())
                     .map(|members| members.len()).sum();
-                std::sync::Arc::new(super::witness::Execution::new(submitted.clone(), ordinal, start, issues))
+                std::sync::Arc::new(super::witness::Execution::new(submitted.clone(), ordinal, start, issues, replay))
             });
         Some(Self {
             submitted: submitted.clone(),
@@ -2050,6 +2081,10 @@ impl Invocation {
             evidence,
             start,
         })
+    }
+
+    pub(in crate::gpu) fn order_receipt(&self, token: super::order::Token) -> Option<super::order::Receipt> {
+        self.submitted.order?.occurrence(self.ordinal, self.start, self.replay != 0)?.receipt(token)
     }
 
     pub(in crate::gpu) fn span_index(&self, packet: u64, words: u64) -> Option<usize> {
@@ -2086,7 +2121,7 @@ pub(super) fn edited_fixture_origin(predicted: PredictedWalk<Option<Projection>>
         predicted: Some(ClosedPrediction { walk: predicted, run_members: None }),
         reader_capture: false,
         sample: None,
-        issues: vec![Issue { bit: 0, packet: bytes.start }],
+        issues: vec![Issue { bit: 0, packet: bytes.start, order: None }],
         issues_full: false,
         members: 1,
         edited: false,
@@ -2110,6 +2145,7 @@ pub(super) fn edited_fixture_origin(predicted: PredictedWalk<Option<Projection>>
     let submitted = std::sync::Arc::new(Submitted {
         queue: crate::gpu::GFX,
         sequence: 1,
+        order: None,
         spans: Box::new([span]),
         entries: Box::new([]),
     });

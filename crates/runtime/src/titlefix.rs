@@ -944,9 +944,7 @@ extern "sysv64" fn native_and_legacy(regs: *const u64, arg: u32) {
 }
 
 extern "sysv64" fn cb_init_dispatch(regs: *const u64, flags: u32) {
-    if crate::gpu::native_pass::handover::tracking() {
-        crate::engine::handover_cb_init(regs, 0);
-    }
+    crate::engine::handover_cb_init(regs, 0);
     if flags & 1 != 0 && obs::history(group::HISTORY) {
         crate::engine::observe_cb_init(regs, 0);
     }
@@ -1021,7 +1019,7 @@ fn install_native_pass(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
     }
 
     let handlers: [HookHandler; 2] = [np::walk_entry_hook, np::walk_exit_hook];
-    let masks = [np::ADMISSION, np::ACTIVE_WALKS];
+    let masks = [np::ADMISSION, np::ACTIVE_WALKS | np::ORDER_WALKS];
     let address = np::gate_address();
     let hooks: [GatedHook; 2] = std::array::from_fn(|i| {
         let (rva, len, _) = NATIVE_PASS_SITES[i];

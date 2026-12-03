@@ -418,6 +418,7 @@ pub(in crate::gpu) struct Execution {
     submitted: Arc<Submitted>,
     ordinal: u32,
     start: u64,
+    order: Option<super::order::Accepted>,
     capacity: usize,
     packets: Receipts<PacketFootprint>,
     members: Receipts<MemberReceipt>,
@@ -425,15 +426,16 @@ pub(in crate::gpu) struct Execution {
 }
 
 impl Execution {
-    pub(in crate::gpu) fn new(submitted: Arc<Submitted>, ordinal: u32, start: u64, issues: usize) -> Self {
+    pub(in crate::gpu) fn new(submitted: Arc<Submitted>, ordinal: u32, start: u64, issues: usize, replay: bool) -> Self {
         let capacity = issues.min(SLOT_BUDGET);
         let reserved = LIVE_SLOTS.fetch_update(Relaxed, Relaxed, |current| {
             current.checked_add(capacity).filter(|&sum| sum <= SLOT_BUDGET)
         }).is_ok();
         let capacity = if reserved { capacity } else { 0 };
         LIVE_EXECUTIONS.fetch_add(1, Relaxed);
+        let order = submitted.order.and_then(|order| order.occurrence(ordinal, start, replay));
         Self {
-            submitted, ordinal, start, capacity,
+            submitted, ordinal, start, order, capacity,
             packets: Receipts::new(capacity),
             members: Receipts::new(capacity),
             incomplete: AtomicBool::new(!reserved),
@@ -540,6 +542,18 @@ impl Drop for Execution {
             };
             let bits = predicted.members().get().into_iter().flatten().map(|member| member.bit());
             let join = join_positions(bits, &span.walk.issues, packets, &members, span.accepted.start, failure);
+            if let Some(order) = self.order {
+                for &(_, lower) in &join.pairs {
+                    let offset = members[lower].occurrence.packet_offset;
+                    let Some(packet) = span.accepted.start.checked_add(offset) else { continue; };
+                    let index = span.walk.issues.partition_point(|issue| issue.packet < packet);
+                    let token = span.walk.issues.get(index)
+                        .filter(|issue| issue.packet == packet).and_then(|issue| issue.order);
+                    if let Some(receipt) = token.and_then(|token| order.receipt(token)) {
+                        super::order::note_joined(receipt.token());
+                    }
+                }
+            }
             if let Some(sample) = span.walk.sample {
                 if failure != Some(JoinGap::WriterHistory) {
                     sample.mark(if !members.is_empty() {
@@ -792,11 +806,11 @@ mod tests {
     #[test]
     fn position_join_retains_neighbors_around_missing_and_duplicate_receipts() {
         let issues = [
-            Issue { bit: 0, packet: 100 },
-            Issue { bit: 2, packet: 120 },
-            Issue { bit: 3, packet: 140 },
-            Issue { bit: 4, packet: 160 },
-            Issue { bit: 5, packet: 180 },
+            Issue { bit: 0, packet: 100, order: None },
+            Issue { bit: 2, packet: 120, order: None },
+            Issue { bit: 3, packet: 140, order: None },
+            Issue { bit: 4, packet: 160, order: None },
+            Issue { bit: 5, packet: 180, order: None },
         ];
         let packets = [
             PacketFootprint { span: 0, start: 100, zero_record: false, record: None },
@@ -816,7 +830,7 @@ mod tests {
         assert!(blocked.pairs.is_empty());
         assert_eq!(blocked.gaps[JoinGap::WriterHistory as usize], 6);
 
-        let alias = [issues[0], issues[1], Issue { bit: 3, packet: 80 }, Issue { bit: 4, packet: 100 }];
+        let alias = [issues[0], issues[1], Issue { bit: 3, packet: 80, order: None }, Issue { bit: 4, packet: 100, order: None }];
         let blocked = join_positions(0..=5, &alias, &packets, &lower, 100, None);
         assert!(blocked.pairs.is_empty());
         assert_eq!(blocked.gaps[JoinGap::AmbiguousPosition as usize], 6);
@@ -824,7 +838,7 @@ mod tests {
 
     #[test]
     fn speculative_packet_receipts_do_not_hide_one_submitted_draw() {
-        let issues = [Issue { bit: 0, packet: 100 }];
+        let issues = [Issue { bit: 0, packet: 100, order: None }];
         let packets = [
             PacketFootprint { span: 0, start: 100, zero_record: true, record: None },
             PacketFootprint { span: 0, start: 100, zero_record: false, record: None },

@@ -78,13 +78,21 @@ pub(in crate::gpu::native_pass) enum Phase {
     Submission,
     ShaderInsert,
     ShaderBindMiss,
+    OrderInit,
+    OrderWalk,
+    OrderDraw,
+    SealOrder,
+    OrderWait,
 }
 
 impl Phase {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 11] = [
         Self::EntrySnapshot, Self::MemberVersion, Self::Projection, Self::Submission,
         Self::ShaderInsert, Self::ShaderBindMiss,
+        Self::OrderInit, Self::OrderWalk, Self::OrderDraw, Self::SealOrder, Self::OrderWait,
     ];
+    fn is_order(self) -> bool { self as usize >= Self::OrderInit as usize }
+
     fn name(self) -> &'static str {
         match self {
             Self::EntrySnapshot => "reader_entry_snapshot",
@@ -93,6 +101,11 @@ impl Phase {
             Self::Submission => "reader_submission",
             Self::ShaderInsert => "reader_shader_insert",
             Self::ShaderBindMiss => "reader_shader_bind_miss",
+            Self::OrderInit => "reader_1d0a4fb",
+            Self::OrderWalk => "reader_order_walk",
+            Self::OrderDraw => "reader_order_draw",
+            Self::SealOrder => "reader_seal_order",
+            Self::OrderWait => "reader_order_wait",
         }
     }
 }
@@ -266,6 +279,7 @@ impl Drop for HandlerTimer {
 }
 
 pub(in crate::gpu::native_pass) struct Window {
+    pub(in crate::gpu::native_pass) seal_order: bool,
     pub(in crate::gpu::native_pass) edges: Option<(u64, u64)>,
     pub(in crate::gpu::native_pass) complete: bool,
     pub(in crate::gpu::native_pass) eligible: u64,
@@ -324,6 +338,7 @@ pub(super) fn render(
     let us = |ticks: u64, hz: u64| ticks as f64 * 1_000_000.0 / hz as f64;
     let mut phase_ticks = [None; Phase::ALL.len()];
     for phase in Phase::ALL {
+        if phase.is_order() && !window.seal_order { continue; }
         let i = phase as usize;
         let base = PHASE_BASE + i * PHASE_WORDS;
         let measured = valid && hz != 0 && balanced(base, base + 1) && delta(base).is_some();
@@ -333,7 +348,14 @@ pub(super) fn render(
             let hits = delta(base + 1).unwrap();
             let max = cuts.as_ref().unwrap().1[base + 3];
             let per_flip = us(ticks, hz) / flips as f64;
-            let _ = writeln!(out, "NPASS COST label={label} group={name} hits={hits} ticks={ticks} max_ticks={max} per_flip_us={per_flip:.3} pair_ticks_per_hit={pair_ticks:.3} cut=1 clock=qpc hz={hz} status=measured");
+            let _ = write!(out, "NPASS COST label={label} group={name} hits={hits} ticks={ticks} max_ticks={max} per_flip_us={per_flip:.3} pair_ticks_per_hit={pair_ticks:.3} cut=1 clock=qpc hz={hz} status=measured");
+            if phase.is_order() {
+                let hits_per_flip = hits as f64 / flips as f64;
+                let ns_per_hit = if hits == 0 { "unavailable".into() }
+                    else { format!("{:.3}", us(ticks, hz) * 1000.0 / hits as f64) };
+                let _ = write!(out, " hits_per_flip={hits_per_flip:.3} ns_per_hit={ns_per_hit}");
+            }
+            out.push('\n');
         } else {
             unavailable(out, label, name, "unavailable", "incomplete_cut");
         }
@@ -427,6 +449,11 @@ pub(super) fn render(
         if delta(PHASE_BASE + 1) != Some(window.eligible) {
             return Err("entry_denominator_mismatch");
         }
+        let order = if window.seal_order {
+            Phase::ALL.into_iter().filter(|phase| phase.is_order())
+                .try_fold(0, |sum, phase| Some(sum + phase_ticks[phase as usize]?))
+                .ok_or("order_phase_unavailable")?
+        } else { 0 };
         let (tsc, counters) = setters.ok_or("reader_site_unavailable")?;
         let entry = entry.ok_or("phase_unavailable")?;
         let sampled = member.and_then(|m| Some(m + phase_ticks[Phase::Projection as usize]? + phase_ticks[Phase::Submission as usize]?))
@@ -447,8 +474,8 @@ pub(super) fn render(
             if !net.is_finite() || net < 0.0 { return Err("thread_cut_unavailable"); }
             largest = largest.max(net);
         }
-        if check != [tsc, entry + sampled, counters] { return Err("thread_cut_mismatch"); }
-        let always_us = us(tsc, tsc_hz) + us(entry, hz) - us(counters, hz);
+        if check != [tsc, entry + sampled + order, counters] { return Err("thread_cut_mismatch"); }
+        let always_us = us(tsc, tsc_hz) + us(entry + order, hz) - us(counters, hz);
         let sampled_us = us(sampled, hz);
         let measured = always_us + sampled_us;
         Ok((always_us, sampled_us, measured, largest))

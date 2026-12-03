@@ -1836,7 +1836,10 @@ pub(crate) extern "sysv64" fn observe_cb_init(regs: *const u64, _arg: u32) {
 
 pub(crate) extern "sysv64" fn handover_cb_init(regs: *const u64, _arg: u32) {
     let (cb, begin, end) = unsafe { (*regs, *regs.add(6), *regs.add(2)) };
-    crate::gpu::native_pass::handover::init_intent(cb, begin, end);
+    use crate::gpu::native_pass::{handover, order};
+    let epoch = order::epoch();
+    if epoch != 0 { order::construct(epoch, cb, begin, end); }
+    if handover::tracking() { handover::init_intent(cb, begin, end); }
 }
 
 /// At the end of the library's command-buffer init (eboot+0x1d0a4fb, `mov

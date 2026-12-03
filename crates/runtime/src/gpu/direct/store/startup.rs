@@ -250,6 +250,10 @@ impl NativeStore {
                             vs_write_bits: program.vs.write_bits, ps_write_bits: program.ps.and_then(|stage| stage.write_bits),
                         });
                     }
+                    Err(ReloadError::Version) => {
+                        *incompatible += 1;
+                        crate::warn!("A7 STORE_VERSION prog={:016x} found=DSA7B002 expected=DSA7B003", row.id);
+                    }
                     Err(ReloadError::Incompatible) => *incompatible += 1,
                     Err(_) => *missing += 1,
                 }

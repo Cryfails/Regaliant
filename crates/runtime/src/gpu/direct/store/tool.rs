@@ -1,7 +1,7 @@
 //! The no-game native shader object tool.
 
 use super::vulkan::{self, Binaries, Headers, Identity, Sources};
-use super::{Family, Manifest, PairRow, Program, atomic_write, child, checksum, independent_path, read_binary, read_limited, reparse, write_binary};
+use super::{BinaryReadError, Family, Manifest, PairRow, Program, atomic_write, child, checksum, independent_path, read_binary, read_limited, reparse, write_binary};
 use super::recipe::{self, Recipes};
 use crate::gpu::native_pass::direct::device::Device;
 use crate::gpu::{exec, trcache, vk as runtime_vk};
@@ -54,7 +54,10 @@ impl Folder {
             match fs::symlink_metadata(&path) {
                 Err(err) if err.kind() == io::ErrorKind::NotFound => Err(ReloadError::Missing),
                 Err(err) => Err(ReloadError::Failed(err.to_string())),
-                Ok(_) => read_binary(&path, &self.identity, header, id).map_err(ReloadError::Failed),
+                Ok(_) => read_binary(&path, &self.identity, header, id).map_err(|error| match error {
+                    BinaryReadError::Version => ReloadError::Version,
+                    BinaryReadError::Record(reason) => ReloadError::Failed(reason),
+                }),
             }
         };
         let (vs_rows, vs) = read("vs", headers.vs)?;
@@ -108,6 +111,7 @@ impl Folder {
 #[derive(Debug)]
 pub(super) enum ReloadError {
     Missing,
+    Version,
     Incompatible,
     Vulkan(vk::Result),
     Failed(String),
@@ -117,6 +121,7 @@ impl ReloadError {
     fn result(&self) -> String {
         match self {
             Self::Missing => "failed:missing".into(),
+            Self::Version => "failed:binary_version".into(),
             Self::Incompatible => "incompatible".into(),
             Self::Vulkan(rc) => format!("failed:{}", rc.as_raw()),
             Self::Failed(_) => "failed:record".into(),
@@ -507,6 +512,41 @@ mod tests {
                 fs: None,
             },
         }
+    }
+
+    #[test]
+    fn intact_b002_is_refused_before_validation_and_the_loader() {
+        use super::super::{BINARY_MAGIC_V2, Bytes, put_bytes, put_u32, put_u64, seal};
+        let root = Temp::new();
+        let folder = Folder::new(&root.0, &identity()).unwrap();
+        let id = 7;
+        let head = BinaryHeader { stage: 1, next_stage: 0, spirv_hash: 8, bindings_hash: 9, subgroup_size: 32 };
+        let headers = Headers { vs: head, fs: None };
+        let path = folder.binary_path(id, "vs").unwrap();
+        fs::create_dir_all(&folder.dir).unwrap();
+        let mut old = BINARY_MAGIC_V2.to_vec();
+        put_bytes(&mut old, folder.identity.as_bytes());
+        put_u32(&mut old, head.stage);
+        put_u32(&mut old, head.next_stage);
+        put_u64(&mut old, head.spirv_hash);
+        put_u64(&mut old, head.bindings_hash);
+        put_u32(&mut old, head.subgroup_size);
+        put_bytes(&mut old, &[42]);
+        seal(&mut old);
+        assert_eq!(Bytes::checked(&old, BINARY_MAGIC_V2).unwrap().bytes(8192).unwrap(), folder.identity.as_bytes());
+        fs::write(&path, &old).unwrap();
+        let result: Attempt<()> = attempt(&folder, id, headers,
+            |_| panic!("B002 reached recipe validation"), |_| panic!("B002 reached the Vulkan callback"));
+        let error = result.result.err().unwrap();
+        assert!(matches!(error, ReloadError::Version));
+        assert!(!error.needs_repair());
+        assert_eq!(result.create_us, 0);
+        assert_eq!(fs::read(&path).unwrap(), old);
+        folder.write_pair(id, headers, binary(42)).unwrap();
+        assert!(attempt(&folder, id, headers, |_| Ok(()), |b| {
+            assert_eq!(b.vs, [42]);
+            Ok(((), 1))
+        }).result.is_ok());
     }
 
     #[test]

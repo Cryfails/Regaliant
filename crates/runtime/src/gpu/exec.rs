@@ -20063,8 +20063,9 @@ impl Exec {
         let w2_begin_confirmed;
         unsafe {
             use ash::vk::Handle as _;
-            let observed = w2_route::begin_issue(self.w2_requested_slot, self.cur, false, self.cmd().as_raw());
-            let result = ctx().device.begin_command_buffer(self.cmd(), &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT));
+            let cmd = self.cmd();
+            let observed = w2_route::begin_issue(self.w2_requested_slot, self.cur, false, cmd.as_raw());
+            let result = ctx().device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT));
             w2_begin_confirmed = observed && w2_route::begin_result(result.is_ok());
             let qp = self.slots[self.cur].queries;
             if qp != vk::QueryPool::null() {
@@ -20334,7 +20335,7 @@ impl Exec {
             self.discard();
             return;
         }
-        super::native_pass::rres_w2::batch_close(self.batch_count, if why == "full" { "reserve" } else { "submit_for" }, why);
+        super::native_pass::rres_w2::batch_close(self.batch_count, "submit_for", why);
         let t_submit = profiling().then(std::time::Instant::now);
         // (Chunk batches of parallel workers close here without a submission.)
         let mut st = StepTimer(t_submit.filter(|_| !self.deferred), why == "parallel run");

@@ -520,6 +520,7 @@ pub(crate) fn switch(name: &str, value: &str) -> Result<(), &'static str> {
 // Serialize a level-zero transition with window arming.
 pub(super) fn readers_off(finish: impl FnOnce()) {
     let _control = CONTROL.lock();
+    super::rres_w2::stop();
     oldcore::stop();
     hook_stack::stop();
     readers::stop();

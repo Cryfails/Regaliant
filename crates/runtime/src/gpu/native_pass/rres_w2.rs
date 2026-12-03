@@ -249,7 +249,8 @@ pub(super) fn arm(epoch: u64, slots: usize) -> Arc<Score> {
 }
 
 pub(super) fn stop() {
-    if EPOCH.swap(0, std::sync::atomic::Ordering::AcqRel) != 0 {
+    if armed() {
+        EPOCH.store(0, Release);
         *WINDOW.write() = None;
     }
 }
@@ -407,6 +408,7 @@ pub(in crate::gpu) fn batch_close(batch: u64, site: &'static str, reason: &'stat
         let Some(p) = &mut r.part else {
             return;
         };
+        let site = if site == "submit_for" && reason == "full" { "reserve" } else { site };
         let operation = OPERATIONS
             .iter()
             .position(|&op| op == (site, reason))

@@ -2622,7 +2622,7 @@ pub(crate) fn copy_checked_walk_armed(
         start, bytes.len(),
         || MAP_GEN.load(Acquire) == expected_mapping && WALK_PUBLISHING_GEN.load(Acquire) != expected_mapping,
         |start, end| rg_table(start, end) == Some(true),
-        walk_protection,
+        walk_protection, crate::hosted::first_held_page,
         policy, observation,
         // SAFETY: the whole source range was checked by the guest table,
         // and the registered probe catches a read fault before servicing.
@@ -2644,7 +2644,8 @@ pub(crate) fn checked_armed_walk_copy(
     start: u64, len: usize,
     generation_matches: impl Fn() -> bool,
     table: impl FnOnce(u64, u64) -> bool,
-    protection: impl Fn(u64, u64) -> Option<(u64, bool)>,
+    protection: impl FnOnce(u64, u64) -> Option<(u64, bool)>,
+    held_after: impl FnOnce(u64, u64) -> Option<u64>,
     policy: &impl WalkArmPolicy, observation: &mut WalkCopyObservation,
     copy: impl FnOnce() -> Result<(), u64>,
 ) -> Result<(), GuestCopyError> {
@@ -2672,14 +2673,14 @@ pub(crate) fn checked_armed_walk_copy(
     }
     let copied = copy();
     policy.completed(armed, copied);
-    let after = if copied.is_ok() { protection(start, end).filter(|(_, held)| *held) } else { None };
+    let after = if copied.is_ok() { held_after(start, end) } else { None };
     if !generation_matches() { return Err(GuestCopyError::Generation); }
     if let Err(address) = copied {
         observation.fault = Some(address);
         return Err(GuestCopyError::Fault);
     }
-    if after.is_some() {
-        observation.refusal = after;
+    if let Some(page) = after {
+        observation.refusal = Some((page, true));
         return Err(GuestCopyError::Armed);
     }
     Ok(())
@@ -2818,6 +2819,28 @@ mod native_pass_walk_copy_tests {
         assert_eq!(word[0], 0x37);
         assert_eq!(unsafe { guarded_walk_transfer(second - 2, &mut word) }, Err(second));
         assert_eq!(unsafe { guarded_walk_transfer(second, &mut word) }, Err(second));
+    }
+
+    #[test]
+    fn armed_walk_after_copy_only_refuses_newly_held_pages() {
+        struct TryCopy;
+        impl WalkArmPolicy for TryCopy {
+            fn choose(&self, _: u64, _: u64, _: bool) -> WalkArmChoice { WalkArmChoice::Copy }
+            fn completed(&self, _: bool, _: Result<(), u64>) {}
+        }
+        for new_held in [false, true] {
+            let protection = Cell::new(None);
+            let mut observation = WalkCopyObservation::default();
+            let result = checked_armed_walk_copy(0x1000, 4, || true, |_, _| true,
+                |_, _| protection.get(), |_, _| {
+                    protection.get().filter(|&(_, held)| held).map(|(page, _)| page)
+                }, &TryCopy, &mut observation, || {
+                    protection.set(Some((0x1000, new_held)));
+                    Ok(())
+                });
+            assert_eq!(result, if new_held { Err(GuestCopyError::Armed) } else { Ok(()) });
+            assert_eq!(observation.refusal, new_held.then_some((0x1000, true)));
+        }
     }
 
     #[test]

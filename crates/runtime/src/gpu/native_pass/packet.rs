@@ -3231,7 +3231,8 @@ mod tests {
         let run = |access: &K2Access, start, len, protected, outcome| {
             let mut observation = WalkCopyObservation::default();
             let result = crate::mem::checked_armed_walk_copy(
-                start, len, || true, |_, _| true, |_, _| protected, access, &mut observation,
+                start, len, || true, |_, _| true, |_, _| protected,
+                |_, _| protected.filter(|&(_, held)| held).map(|(page, _)| page), access, &mut observation,
                 || { host_copies.set(host_copies.get() + 1); outcome },
             );
             (result, observation)

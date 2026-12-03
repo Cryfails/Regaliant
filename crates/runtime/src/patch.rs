@@ -19,6 +19,8 @@
 
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind, Register};
 
+pub(crate) mod hook_stack;
+
 #[derive(Default, Debug)]
 pub struct PatchStats {
     pub functions: usize,
@@ -88,7 +90,9 @@ fn enc_jmp(from: u64, to: u64) -> Option<[u8; 5]> {
 
 /// RBX keeps the guest register bank. RBP names the switched fiber, or zero
 /// if RSP already belongs to the thread or fiber's host stack.
-fn hook_stack_enter(a: &mut iced_x86::code_asm::CodeAssembler, entry_offset: i32) -> Result<(), iced_x86::IcedError> {
+fn hook_stack_enter(
+    a: &mut iced_x86::code_asm::CodeAssembler, entry_offset: i32, site: Option<&hook_stack::Site>,
+) -> Result<(), iced_x86::IcedError> {
     use crate::hle::libs::fiber::{OBJ_ALT_BASE, OBJ_ALT_TOP, OBJ_GUEST_RSP, hook_stack_tls};
     use iced_x86::code_asm::*;
 
@@ -101,10 +105,10 @@ fn hook_stack_enter(a: &mut iced_x86::code_asm::CodeAssembler, entry_offset: i32
     a.test(rbp, rbp)?;
     a.jz(ready)?;
     a.lea(rdx, ptr(rbx + entry_offset))?;
-    a.cmp(rdx, qword_ptr(rax + tls.low))?;
-    a.jb(already_host)?;
     a.cmp(rdx, qword_ptr(rax + tls.high))?;
     a.jae(already_host)?;
+    a.sub(rdx, qword_ptr(rax + tls.low))?;
+    a.jb(already_host)?;
 
     // Use the current top, which guest_callback lowers when the host stack
     // already has suspended frames. All switch bookkeeping goes on the host.
@@ -118,6 +122,9 @@ fn hook_stack_enter(a: &mut iced_x86::code_asm::CodeAssembler, entry_offset: i32
     a.mov(qword_ptr(8).gs(), rcx)?;
     a.mov(rcx, qword_ptr(rbp + OBJ_ALT_BASE as i32))?;
     a.mov(qword_ptr(0x10).gs(), rcx)?;
+    if let Some(site) = site {
+        hook_stack::emit(a, site)?;
+    }
     a.jmp(ready)?;
     a.set_label(&mut already_host)?;
     a.xor(ebp, ebp)?;
@@ -364,8 +371,13 @@ impl<'a> Patcher<'a> {
     fn hook_inner(&mut self, rel: u64, ranges: &[(u64, u64)], handler: u64, arg: u32, gate: Option<HookGate>, observe: bool) -> Result<u64, String> {
         let len = self.displaced_len(rel, ranges)?;
         let tramp_at = self.tramp_base + self.tramp_used as u64;
-        let code = self.hook_code(rel, len, tramp_at, handler, arg, gate, observe, None, None)?;
-        self.divert(rel, len, &code, tramp_at)
+        let stack_site = crate::gpu::native_pass::requested_at_boot().then(|| hook_stack::Site::new(rel));
+        let code = self.hook_code(rel, len, tramp_at, handler, arg, gate, observe, None, None, stack_site.as_deref())?;
+        let trampoline = self.divert(rel, len, &code, tramp_at)?;
+        if let Some(site) = stack_site {
+            hook_stack::Site::install(site);
+        }
+        Ok(trampoline)
     }
 
     /// Builds and checks the whole group before changing any site.
@@ -385,26 +397,30 @@ impl<'a> Patcher<'a> {
                 return Err(fault("trampoline out of rel32 range".into()));
             }
             let gate = site.gate.map(|(address, mask)| HookGate::Word { address, mask });
+            let stack_site = crate::gpu::native_pass::requested_at_boot().then(|| hook_stack::Site::new(site.rva));
             let code = self.hook_code(site.rva, site.len, tramp_at, site.handler.address(), site.arg, gate, true, site.timing,
                 match site.handler {
                     GatedHandler::Registers(_) => None,
                     GatedHandler::Arguments { xmm, timing_mask, .. } => Some((xmm, timing_mask)),
-                })
+                }, stack_site.as_deref())
                 .map_err(fault)?;
             let end = used.checked_add(code.len()).ok_or_else(|| fault("trampoline extent overflow".into()))?;
             if end > self.tramp.len() {
                 return Err(fault("trampoline space exhausted".into()));
             }
             used = (end + 15) & !15;
-            prepared.push((site, tramp_at, code));
+            prepared.push((site, tramp_at, code, stack_site));
         }
-        for (site, tramp_at, code) in prepared {
+        for (site, tramp_at, code, stack_site) in prepared {
             self.divert(site.rva, site.len, &code, tramp_at).map_err(|e| (site.rva, e))?;
+            if let Some(site) = stack_site {
+                hook_stack::Site::install(site);
+            }
         }
         Ok(())
     }
 
-    fn hook_code(&self, rel: u64, len: usize, tramp_at: u64, handler: u64, arg: u32, gate: Option<HookGate>, observe: bool, timing: Option<(u64, u64)>, arguments: Option<(u8, u32)>) -> Result<Vec<u8>, String> {
+    fn hook_code(&self, rel: u64, len: usize, tramp_at: u64, handler: u64, arg: u32, gate: Option<HookGate>, observe: bool, timing: Option<(u64, u64)>, arguments: Option<(u8, u32)>, stack_site: Option<&hook_stack::Site>) -> Result<Vec<u8>, String> {
         use iced_x86::code_asm::*;
         let at = self.base + rel;
         let back = at + len as u64;
@@ -454,7 +470,7 @@ impl<'a> Patcher<'a> {
             a.pushfq()?;
             a.mov(rbx, rsp)?;
             // Both stack moves and the TEB updates are outside diversion timing.
-            hook_stack_enter(&mut a, frame + 17 * 8)?;
+            hook_stack_enter(&mut a, frame + 17 * 8, stack_site)?;
             if arguments.is_some() {
                 a.mov(r12d, dword_ptr(rbx + 17 * 8))?;
             }
@@ -801,7 +817,7 @@ mod native_pass_diversion_tests {
         let code = patcher.hook_code(
             0, 6, 0x2000, 0x4000, 0,
             Some(HookGate::Word { address: 0x3000, mask: 1 }),
-            true, Some((0x3100, 0x3200)), None,
+            true, Some((0x3100, 0x3200)), None, None,
         ).unwrap();
         assert_eq!(code.windows(2).filter(|bytes| *bytes == [0x0f, 0x31]).count(), 2);
         assert!(code.windows(6).any(|bytes| bytes == patcher.image));

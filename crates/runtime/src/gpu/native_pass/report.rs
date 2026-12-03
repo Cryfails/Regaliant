@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use parking_lot::Mutex;
 
 use crate::gpu::{cp, exec, flightrec, tune};
+use crate::patch::hook_stack;
 
 use super::cost::{self, Group, TickPair, reader as reader_cost};
 use super::members::{self, Sample};
@@ -154,6 +155,7 @@ static CONTROL: Mutex<Control> = Mutex::new(Control {
 pub(crate) fn reset() -> Result<(), &'static str> {
     require_measurement()?;
     let mut control = CONTROL.lock();
+    hook_stack::stop();
     price::stop();
     cost::stop_diversions();
     super::statefn::stop();
@@ -255,6 +257,9 @@ pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
     LAST.store(0, Ordering::Relaxed);
     let mode = if level == 3 { HANDOVER_WINDOW | NO_LEGACY_TIMING } else { 0 };
     EPOCH.store(epoch | mode, Ordering::Release);
+    if level != 0 {
+        hook_stack::arm(epoch as u32);
+    }
     super::statefn::arm(epoch, level);
     readers::arm(epoch, reader_capture && level == 1, level == 1, reader_disables);
     Ok(())
@@ -263,6 +268,7 @@ pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
 // Serialize a level-zero transition with window arming.
 pub(super) fn readers_off(finish: impl FnOnce()) {
     let _control = CONTROL.lock();
+    hook_stack::stop();
     readers::stop();
     finish();
 }
@@ -425,6 +431,7 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
     require_measurement()?;
     let mut control = CONTROL.lock();
     if let Some(window) = control.active.take() {
+        hook_stack::stop();
         price::stop();
         cost::stop_diversions();
         super::statefn::stop();
@@ -436,7 +443,11 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
         let closed = (tally >> WALK_COUNT_BITS) & WALK_COUNT_MASK;
         let result = window.render(eligible, entered, closed);
         reader_cost::stop();
-        crate::info!("{result}");
+        let mut hook_rows = String::new();
+        if window.level != 0 {
+            hook_stack::render(&mut hook_rows, window.label, window.epoch as u32);
+        }
+        crate::info!("{result}{hook_rows}");
         control.result = Some(if window.level == 3 { String::new() } else { result });
     } else if explicit {
         if let Some(result) = &control.result {

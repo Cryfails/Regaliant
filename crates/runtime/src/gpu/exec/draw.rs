@@ -2520,6 +2520,20 @@ impl Exec {
         crate::gpu::native_pass::packet::viewport(self.dyncache.viewport, self.dyncache.scissor);
     }
 
+    fn recorded_depth_bias_enable(&self) -> Option<bool> {
+        self.dyncache.words[18].checked_sub(1).map(|value| value != 0)
+    }
+
+    pub(in crate::gpu) fn inherited_raster_depth(&self, cp: &Cp) -> crate::gpu::native_pass::packet::PresetDraw {
+        crate::gpu::native_pass::packet::PresetDraw {
+            raster: ctx_reg(cp, 0x28814),
+            biases: [0x28B80, 0x28B84, 0x28B88, 0x28B8C].map(|reg| ctx_reg(cp, reg)),
+            depth: ctx_reg(cp, 0x28800),
+            stencil: ctx_reg(cp, 0x2842C),
+            bias_enabled: self.recorded_depth_bias_enable(),
+        }
+    }
+
     fn record_inherited_draw(
         &mut self, index: Option<(u64, u32)>, path: crate::gpu::native_pass::witness::lower_draw::Path,
     ) {
@@ -4865,7 +4879,7 @@ impl Exec {
                     z_words: witness_b.then(|| [zs.to_bits(), zo.to_bits()]),
                     console: (witness_b && crate::gpu::native_pass::packet::first_member())
                         .then(|| [xs, xo, ys, yo, zs, zo].map(f32::to_bits)),
-                });
+                }, || self.recorded_depth_bias_enable());
             }
             np::Batch::record_old(&mut self.native_batch, OldPath::Full);
             np::Batch::record(&mut self.native_batch, || {
@@ -5651,7 +5665,7 @@ impl Exec {
         self.batch_shaders.push(super::DRAW_KEY | ps_addr);
         {
             // (witness_b only: the capture is timed in the compare group, off the B7 sum.)
-            let witness = crate::gpu::native_pass::packet::witness_cost();
+            let witness = crate::gpu::native_pass::packet::inherited_witness_cost(|| Some(self.inherited_raster_depth(cp)));
             if witness.is_some() {
                 crate::gpu::native_pass::packet::configured_depth(depth_surface(cp).map(|surface| surface.format.as_raw()));
                 crate::gpu::native_pass::packet::clip(ctx_reg(cp, 0x28810));

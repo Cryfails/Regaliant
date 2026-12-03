@@ -1,6 +1,6 @@
 //! Depth-stencil preset words and raster state by constructor order.
 //!
-//! Pure functions. Nothing here is called from a boot path yet (lane L7A step 2 wires them).
+//! Pure functions shared by the direct and packet state readers.
 
 use ash::vk;
 
@@ -93,8 +93,8 @@ pub(in crate::gpu::native_pass) fn decode_depth_stencil(bytes: &[u8; 32]) -> Res
 /// this bind. Polygon line mode keeps the `R+0x168` fallback (the caller still
 /// checks those bytes); every slot is then the line value. A missing record
 /// refuses as `PassStale`, a record under the wrong call as `RasterMismatch`,
-/// and a repeated call as `RasterAmbiguous` (a dedicated `raster_order` gap
-/// kind is a step 2 change in packet.rs).
+/// and a repeated call as `RasterAmbiguous`. The packet reports these as
+/// `raster_order` gaps when this is the source.
 pub(in crate::gpu::native_pass) fn raster_by_order(slot: &PassSlot, bind_rva: u32, polygon: u8) -> [Read<RasterValue>; 3] {
     if polygon != 0 {
         let mut line = packet::Raster::default();
@@ -108,12 +108,13 @@ pub(in crate::gpu::native_pass) fn raster_by_order(slot: &PassSlot, bind_rva: u3
     };
     let known = |k: usize| slot.valid & (2 << k) != 0 && slot.raster[k].serial_lo == slot.serial as u32;
     std::array::from_fn(|i| {
-        let hits = (0..3).filter(|&k| known(k) && slot.raster[k].ret_rva == returns[i]).collect::<Vec<_>>();
-        match hits[..] {
-            [] => Err(Gap::PassStale),
-            [k] if k == i => Ok(packet::raster_value(slot.raster[k])),
-            [_] => Err(Gap::RasterMismatch),
-            _ => Err(Gap::RasterAmbiguous),
+        if slot.raster_repeated(i) { return Err(Gap::RasterAmbiguous); }
+        let mut hits = (0..3).filter(|&k| known(k) && slot.raster[k].ret_rva == returns[i]);
+        match (hits.next(), hits.next()) {
+            (None, _) => Err(Gap::PassStale),
+            (_, Some(_)) => Err(Gap::RasterAmbiguous),
+            (Some(k), None) if k == i => Ok(packet::raster_value(slot.raster[k])),
+            _ => Err(Gap::RasterMismatch),
         }
     })
 }

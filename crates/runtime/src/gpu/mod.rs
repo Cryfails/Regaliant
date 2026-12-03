@@ -3703,6 +3703,7 @@ struct Submission {
     /// Immutable observer origin recorded at queue assignment.
     observed: Option<obs::lower::SubmissionLease>,
     native: Option<Arc<native_pass::span::Submitted>>,
+    packet: native_pass::packet::Batch,
     /// `tune sub_snap`: the pages as of the title's submit (graphics queue; None when off).
     snap: Option<Arc<subsnap::Img>>,
 }
@@ -3738,7 +3739,7 @@ pub(crate) fn enqueue(queue_id: u32, bufs: Vec<(u64, u32)>, ctl: Option<Ctl>) {
         q.id, index, observe_graphics_sequence,
         Some(obs::lower::SubmitInfo { api: obs::code::submit::REPLAY, entries: entries.entries() }), bufs.len(),
     ));
-    g.push_back(Submission { bufs, hashes: Vec::new(), copies: Vec::new(), at: std::time::Instant::now(), ctl, index, observed: origin, native: None, snap: None });
+    g.push_back(Submission { bufs, hashes: Vec::new(), copies: Vec::new(), at: std::time::Instant::now(), ctl, index, observed: origin, native: None, packet: Default::default(), snap: None });
     drop(g);
     q.cv.notify_one();
     if let (Some(entries), Some(stamp)) = (observed, stamp) {
@@ -4578,6 +4579,7 @@ fn run_submission(cp: &mut cp::Cp, batch: &Submission, queue: u32, name: &str) {
                     crate::warn!("gpu[{name}]: command buffer {addr:#x} ({size} dwords) changed between its submission and its execution ({} ms later)", batch.at.elapsed().as_millis());
                 }
             }
+            let _packet = (!batch.packet.is_empty()).then(|| batch.packet.buffer(i));
             run_buffer(cp, queue, batch.observed.as_ref(), batch.native.as_ref(), i, addr, size, from.take().unwrap_or(addr), replay);
             if cp.rewind_sub_pending() {
                 return;
@@ -4779,6 +4781,7 @@ pub(crate) fn submit(queue_id: u32, buffers: Vec<(u64, u32)>, observed: Option<o
     let scout_bufs = (queue_id == GFX && (tune::ingest_scout() != 0 || tune::core2() != 0)).then(|| buffers.clone());
     // (Core2, `tune core2_cplan`: a compute queue's submission goes to its plan, `core2::cplan`.)
     let cplan_bufs = (queue_id != GFX && tune::core2() != 0 && core2::cplan::wanted()).then(|| buffers.clone());
+    let packet = native_pass::packet::prepare_submission(queue_id, &buffers);
     let native = native.and_then(|entries| {
         let spans = native_pass::span::prepare_submission(queue_id, &buffers, &entries);
         (!spans.is_empty()).then_some((entries, spans))
@@ -4854,7 +4857,7 @@ pub(crate) fn submit(queue_id: u32, buffers: Vec<(u64, u32)>, observed: Option<o
         native_pass::handover::note_acceptance(&buffers, index);
     }
     let scout_native = scout_bufs.as_ref().and(native.as_ref()).cloned();
-    g.push_back(Submission { bufs: buffers, hashes, copies, at: std::time::Instant::now(), ctl: None, index, observed: origin, native, snap });
+    g.push_back(Submission { bufs: buffers, hashes, copies, at: std::time::Instant::now(), ctl: None, index, observed: origin, native, packet, snap });
     q.cv.notify_one();
     // DS_SUBMIT_SYNC=small (up to SMALL_SUBMIT dwords) or =1 (all),
     // diagnostic: the submit returns once its work completed (no CPU/GPU

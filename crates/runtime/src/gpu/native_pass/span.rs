@@ -620,6 +620,23 @@ pub(in crate::gpu) struct Sealed {
     pub(in crate::gpu) digest: Option<handover::Digest>,
 }
 
+impl Sealed {
+    pub(super) fn from_packet(
+        ordinal: u32, accepted: Range<u64>, bytes: Range<u64>, epoch: u64, producer: u64,
+        serial: u64, members: usize,
+    ) -> Self {
+        Self {
+            original_ordinal: ordinal, accepted_ordinal: ordinal, accepted, edited: false, writer_end: 0,
+            digest: None, walk: Closed {
+                id: WalkId { epoch, producer, activation: serial }, bytes, attempt: None, construction: None,
+                predicted: None, reader_capture: false, reader_lifetime: None, sample: None, issues: Vec::new(),
+                issues_full: false, members: members as u64, edited: false, data: DataRanges::default(),
+                writer_start: 0, mapping: 0, reset: 0, fam2: None,
+            },
+        }
+    }
+}
+
 pub(crate) struct SubmitEntry {
     pub(crate) address: u64,
     pub(crate) words: u32,

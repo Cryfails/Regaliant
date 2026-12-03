@@ -6478,6 +6478,8 @@ impl Images {
         (c.is_some(), self.overwritten_keys.contains(&k), c.is_some_and(|v| v.1.is_some()))
     }
 
+    pub(super) fn rres_target_cached(&self, key: ImageKey) -> bool { self.map.contains_key(&key) }
+
     /// Core2 (`tune core2_x3n`, counting): `meta_pending_elsewhere`, with whether the clear's value is
     /// known (None: no such clear).
     pub fn meta_pending_info(&self, key: ImageKey, meta: u64) -> Option<bool> {

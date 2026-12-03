@@ -199,10 +199,10 @@ impl Score {
         worker: bool,
         reason: Refusal,
         index_required: Option<bool>,
-    ) {
+    ) -> bool {
         let Ok(number) = u32::try_from(recording) else {
             self.lost.fetch_add(1, Relaxed);
-            return;
+            return false;
         };
         match first.compare_exchange(0, number, Relaxed, Relaxed) {
             Ok(_) => {
@@ -216,6 +216,7 @@ impl Score {
                 if !worker {
                     self.main.fetch_add(1, Relaxed);
                 }
+                true
             }
             Err(original) => {
                 let n = self.repeats.fetch_add(1, Relaxed);
@@ -226,6 +227,7 @@ impl Score {
                         next: recording,
                     });
                 }
+                false
             }
         }
     }
@@ -293,6 +295,8 @@ struct Part {
     next_at: Option<u64>,
     moved: bool,
     claims: u64,
+    first_visit: bool,
+    clear_seen: bool,
 }
 
 impl Recording {
@@ -388,13 +392,15 @@ pub(super) fn member(
                 next_at,
                 moved: false,
                 claims: 0,
+                first_visit: false,
+                clear_seen: false,
             });
         } else if let Some(p) = &mut recording.part {
             p.member = id;
             p.at = at;
             p.next_at = next_at;
         }
-        bank.visit(
+        let first_visit = bank.visit(
             id,
             first,
             recording.incarnation,
@@ -402,6 +408,36 @@ pub(super) fn member(
             reason,
             index_required,
         );
+        if let Some(part) = &mut recording.part {
+            part.first_visit = first_visit;
+            part.clear_seen = false;
+        }
+    });
+}
+
+pub(in crate::gpu) fn clear_candidate() -> bool {
+    armed()
+        && LOCAL.with_borrow(|local| {
+            local.as_ref().is_some_and(|r| {
+                r.packet.2
+                    && r.part
+                        .as_ref()
+                        .is_some_and(|p| p.at == r.packet.0 && p.first_visit && !p.clear_seen)
+            })
+        })
+}
+
+pub(in crate::gpu) fn clear_result(reason: Option<route::ExtraRefusal>) {
+    LOCAL.with_borrow_mut(|local| {
+        if let Some(r) = local
+            && let Some(part) = &mut r.part
+            && !part.clear_seen
+        {
+            part.clear_seen = true;
+            if let Some(reason) = reason {
+                r.score.routes.extra(reason, false);
+            }
+        }
     });
 }
 

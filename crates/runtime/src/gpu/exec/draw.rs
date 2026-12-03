@@ -3583,6 +3583,10 @@ impl Exec {
             }
         }
         let expect = if delta_mode == 2 { delta.take() } else { None };
+        if delta.is_some() && crate::gpu::native_pass::rres_w2::clear_candidate() {
+            // The old delta continues to own the cached target and clear state.
+            crate::gpu::native_pass::rres_w2::clear_result(Some(w2_route::ExtraRefusal::ClearUnknown));
+        }
         if delta.is_none() {
             let mut textures = std::mem::take(&mut self.tex_scratch);
             textures.clear();
@@ -4022,6 +4026,17 @@ impl Exec {
                 // Profile: the step's parts by draw kind ([draws, grow ns, check
                 // ns, pending, resolve ns]).
                 let hz_t = dsw!(self, profiling, profiling()).then(std::time::Instant::now);
+                if crate::gpu::native_pass::rres_w2::clear_candidate() {
+                    let targets = colors.iter().enumerate().filter_map(|(i, c)| {
+                        c.as_ref().map(|t| (t.key, Some(color_metas[i].0)))
+                    }).chain(depth.iter().map(|t| (t.key, dsurf.as_ref().map(|s| s.meta))));
+                    let textures_unproved = std::iter::once(&vs).chain(ps.iter()).any(|stage| {
+                        stage.found.resources.iter().any(|r| matches!(r, Resolved::Image(_) | Resolved::ImageTable(_)))
+                    });
+                    let reason = self.w2_clear_targets(targets, clear_z || clear_s,
+                        colors.iter().any(Option::is_some), textures_unproved);
+                    crate::gpu::native_pass::rres_w2::clear_result(reason);
+                }
                 // Depth arrays sampled with more layers than rendered so far.
                 match &ps {
                     Some(p) => self.grow_sampled_depth(&[&vs, p]),

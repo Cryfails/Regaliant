@@ -19,6 +19,7 @@ use crate::gpu::native_pass::rres_w as w;
 use ash::vk::Handle as _;
 
 pub(in crate::gpu) mod snapshot;
+mod clear;
 #[cfg(test)]
 mod tests;
 

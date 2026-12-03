@@ -34,7 +34,7 @@ pub(in crate::gpu) const INDEX: usize = 1;
 names!(ExtraRefusal, EXTRA,
     StoreMissing => "resolver_store_id_missing", StoreUnsealed => "resolver_store_id_unsealed",
     PlanMissing => "resolver_resource_plan_missing", PlanUnsealed => "resolver_resource_plan_unsealed",
-    ClearPending => "clear_pending", ClearSubstitution => "clear_substitution", ClearUnknown => "clear_unproven",
+    ClearPending => "clear_pending", ClearAliased => "clear_aliased", ClearSubstitution => "clear_substitution", ClearUnknown => "clear_unproven",
     Fallback => "resolver_fallback_unproven", UnimportableSnapshot => "resolver_buffer_snapshot_needed:unimportable_64k",
     Card => "index_card_path", Address => "resolver_address_path", Begin => "resolver_begin_unproven",
     Late => "resolver_late_unproven", Upload => "resolver_upload_failed", Capacity => "defer_capacity",

@@ -784,6 +784,12 @@ pub(in crate::gpu) struct Batch {
 
 impl Batch {
     pub(in crate::gpu) fn record(slot: &mut Option<Self>, value: impl FnOnce() -> DrawEvidence) {
+        let mut value = Some(value);
+        let packet_draw = super::packet::lower_active().then(|| {
+            let draw = value.take().unwrap()();
+            super::packet::compare_draw(draw);
+            draw
+        });
         if !recording_packets() {
             return;
         }
@@ -814,7 +820,7 @@ impl Batch {
                 expanded_ordinal: p.emitted,
             };
             p.emitted += 1;
-            let draw = value();
+            let draw = packet_draw.unwrap_or_else(|| value.take().unwrap()());
             let epoch = span.walk.id.epoch;
             let shader_origins = if span.walk.reader_capture {
                 [draw.vertex, draw.pixel.flatten()].map(|program| program.and_then(|pc| shader_origin(pc, epoch)))

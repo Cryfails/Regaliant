@@ -8,6 +8,7 @@ pub(super) mod cull;
 mod sites;
 pub(super) use projection::memory_usage as projection_memory;
 pub(super) use shader::{PacketHeader, packet_header};
+pub(super) use pass::packet_color_formats;
 pub(super) use state::memory_usage as state_memory;
 
 fn install_reservation() {

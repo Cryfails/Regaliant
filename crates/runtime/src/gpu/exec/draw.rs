@@ -3503,7 +3503,7 @@ impl Exec {
         let was_delta = delta.is_some();
         self.census_kind = 1 + was_delta as u8;
         use crate::gpu::native_pass::witness as np;
-        let want_pipeline_receipt = np::wants_operands();
+        let want_pipeline_receipt = np::wants_operands() || crate::gpu::native_pass::packet::lower_active();
         let lower_epoch = np::lower_draw::epoch();
         let pipeline_receipt;
         let (fixed, t_pipe) = match delta {

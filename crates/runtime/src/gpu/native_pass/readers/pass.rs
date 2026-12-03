@@ -752,6 +752,19 @@ impl ColorInputs {
     }
 }
 
+pub(in crate::gpu::native_pass) fn packet_color_formats(
+    colours: [u64; 8], owners: [[u8; 2]; 9], set_flags: u32,
+) -> Option<[Option<i32>; 8]> {
+    let mut formats = [None; 8];
+    for (i, address) in colours.into_iter().enumerate() {
+        let [format, usage] = owners[i];
+        if address != 0 && usage | 2 == 3 {
+            formats[i] = Some(primary_inputs(format, set_flags & 1 != 0).ok()?.format().ok()?);
+        }
+    }
+    Some(formats)
+}
+
 fn primary_inputs(format: u8, variant: bool) -> Result<ColorInputs, TraceId> {
     // The color target constructor called at +900162 selects the AGC
     // data-format enum (+250e500) and swizzle (+250e670) at +8ffb0d.

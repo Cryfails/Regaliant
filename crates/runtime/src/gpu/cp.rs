@@ -10124,6 +10124,9 @@ impl Cp {
 
     fn packet(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32) -> Flow {
         let _native = super::native_pass::witness::begin_packet(opcode, at, n + 1);
+        let _packet = if opcode == op::DRAW_INDEX_INDIRECT && n == 4 {
+            super::native_pass::packet::begin_draw(at)
+        } else { None };
         if !obs::history(obs::group::LOWER) {
             return self.packet_body(opcode, h, at, n, p);
         }
@@ -10257,6 +10260,14 @@ impl Cp {
                 let mut indirect: Option<String> = None;
                 use super::native_pass::witness as np;
                 let native_operands = opcode == op::DRAW_INDEX_INDIRECT && np::wants_operands();
+                let packet_operands = opcode == op::DRAW_INDEX_INDIRECT && super::native_pass::packet::lower_active();
+                if packet_operands {
+                    super::native_pass::packet::operands(np::IndirectOperands {
+                        base: self.draw_indirect_base, offset: p(0), index_base: self.index_base,
+                        index_count: self.index_count, index_width: self.index_size(),
+                        instance_location: None, words: None,
+                    }, p(3));
+                }
                 // (Core2, `tune core2_ind`: the card reads the record; nothing is read here.)
                 let (card_single, card_drawn) = if matches!(opcode, op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT) {
                     // (Lane RCS2: the arm's front closes before the indirect arguments begin.)
@@ -10348,6 +10359,7 @@ impl Cp {
                                 // The guard may have reread the record.
                                 np::raw_words(w, inst_loc);
                             }
+                            if packet_operands { super::native_pass::packet::raw_words(w, inst_loc); }
                             if w[0] == 0 || w[1] == 0 {
                                 if native_operands {
                                     np::zero_validated();

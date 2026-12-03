@@ -441,7 +441,8 @@ const WITNESS_B: u64 = 1 << 57;
 const CAPTURE_FAMILY: u64 = 1 << 56;
 const RRES_W: u64 = 1 << 55;
 const RRES_W2: u64 = 1 << 54;
-const WINDOW_BITS: u64 = !(PRESET_SWITCH | PACKET_ONLY | ARMED_RO_READS | SITE_TIMERS | LEGACY_READS
+const K2_PRESET: u64 = 1 << 53;
+const WINDOW_BITS: u64 = !(K2_PRESET | PRESET_SWITCH | PACKET_ONLY | ARMED_RO_READS | SITE_TIMERS | LEGACY_READS
     | K2T_OBSERVE | WITNESS_B | CAPTURE_FAMILY | RRES_W | RRES_W2);
 
 fn k2t_observes(epoch: u64) -> bool {
@@ -473,7 +474,7 @@ pub(super) fn only() -> bool { ACTIVE.load(Relaxed) & PACKET_ONLY != 0 }
 pub(super) fn available() -> bool { POOL.get().is_some() }
 
 pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, site_timers: bool,
-    legacy_reads: bool, k2t: bool, witness_b: bool, rres_w: bool, rres_w2: bool,
+    legacy_reads: bool, label: &str, witness_b: bool, rres_w: bool, rres_w2: bool,
 ) {
     let Some(pool) = POOL.get() else { return; };
     for cap in [&pool.producer_cap, &pool.pending_cap, &pool.member_cap, &pool.submission_cap, &pool.caller_cap, &pool.span_draw_cap, &pool.example_cap, &pool.read_failure_cap, &pool.read_sample_cap, &pool.faulted_pages_cap, &pool.pair_list_cap, &pool.settle_span_cap] {
@@ -523,15 +524,18 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, si
     pool.batches_live_high.store(pool.batches_live.load(Acquire), Relaxed);
     pool.root_address.store(0, Relaxed);
     pool.root_words.store(0, Relaxed);
+    let k2t = label == "K2T";
+    let k2_preset = label == "K2" && preset;
     if k2t { pool.header_observations.get_or_init(HeaderObservations::new).arm(epoch, &pool.producers); }
     pool.witness_b.store(witness_b, Relaxed);
-    pool.preset_hook.store(preset, Relaxed);
+    pool.preset_hook.store(k2_preset, Relaxed);
     if witness_b {
         for count in &pool.sync_counts { count.store(0, Relaxed); }
         pool.view.reset();
     }
     ACTIVE.store(epoch
         | if only { PACKET_ONLY } else { 0 }
+        | if k2_preset { K2_PRESET } else { 0 }
         | if preset { PRESET_SWITCH } else { 0 }
         | if armed_ro_reads { ARMED_RO_READS } else { 0 }
         | if site_timers { SITE_TIMERS } else { 0 }
@@ -667,7 +671,7 @@ pub(super) fn capture_setup(
                 pass.capture_raster(k, Raster {
                     mode: second as u32, cull: third as u32, bias0, bias1,
                     ret_rva: caller, serial_lo: pass.serial as u32,
-                }, settings & PRESET_SWITCH != 0);
+                }, settings & K2_PRESET != 0);
             }
             PRESET if matches!(caller, 0xa13001 | 0xa13f94) && encoder == pass.encoder => {
                 pass.ds_preset = second;
@@ -1841,7 +1845,9 @@ fn preset_content(bytes: &[u8; 32]) -> bool {
         && dword(bytes, 12) & 0x00ff_ffff == 0
 }
 
-fn read_open(pool: &Pool, memory: &Memory, image: u64, c: u64, e: u64, pass: Read<PassSlot>, switch: bool) -> OpenValues {
+fn read_open(pool: &Pool, memory: &Memory, image: u64, c: u64, e: u64, pass: Read<PassSlot>, settings: u64) -> OpenValues {
+    let switch = settings & PRESET_SWITCH != 0;
+    let k2_preset = settings & K2_PRESET != 0;
     let raster_memory = memory.for_site(pool, ReadSite::RasterOpen);
     let renderer = raster_memory.word_reason(image, 0x2f0a5f8, Gap::Read);
     let polygon = raster_memory.word_reason(c, 0x68, Gap::Read)
@@ -1855,7 +1861,7 @@ fn read_open(pool: &Pool, memory: &Memory, image: u64, c: u64, e: u64, pass: Rea
         Ok(match_raster(pass, std::array::from_fn(|i| slots[i * 16..i * 16 + 16].try_into().unwrap()),
             template, polygon, fallback))
     })().unwrap_or_else(|why| [Err(why); 3]);
-    let (raster, raster_check) = if switch {
+    let (raster, raster_check) = if k2_preset {
         let ordered = pass.and_then(|pass| polygon.map(|polygon|
             super::direct::preset::raster_by_order(&pass, pass.bind_rva, polygon)
                 .map(|result| result.map_err(|_| Gap::RasterOrder))))
@@ -1881,9 +1887,9 @@ fn read_open(pool: &Pool, memory: &Memory, image: u64, c: u64, e: u64, pass: Rea
             let dirty = memory.read_reason::<4>(e, 0xc, Gap::Read)?;
             if reaching != bytes[..16] || dword(&dirty, 0) & 0x600 != 0 { return Err(Gap::Preset); }
         }
-        (switch || preset_content(&bytes)).then_some(bytes).ok_or(Gap::Preset)
+        (k2_preset || preset_content(&bytes)).then_some(bytes).ok_or(Gap::Preset)
     })();
-    let stencil = if switch {
+    let stencil = if k2_preset {
         preset.and_then(|bytes| preset_content(&bytes).then_some(None).ok_or(Gap::Preset))
     } else if preset.is_ok() { Ok(None) } else if let Err(why) = pass { Err(why) } else {
         (|| Ok(Some([memory.read_reason::<1>(e, 0xec, Gap::Read)?[0],
@@ -2302,7 +2308,7 @@ fn walk_open_from(
         let settings = ACTIVE.load(Relaxed);
         if settings & WINDOW_BITS != active { return; }
         let read_values = |probe: &Memory| read_open(pool, probe, crate::jobidle::image_base(), context,
-            encoder, pass, settings & PRESET_SWITCH != 0);
+            encoder, pass, settings);
         let before_reserve = (memory.legacy && empty_caller == EmptyCaller::Ordinary).then(|| {
             let probe = if armed_ro_reads { memory.with_armed(pool, active, legacy_pages.as_deref()) } else { memory };
             read_values(&probe)
@@ -2324,7 +2330,7 @@ fn walk_open_from(
             if empty_caller == EmptyCaller::Ordinary {
                 let values = before_reserve.unwrap_or_else(|| read_values(&slot.read_memory(pool, walk, memory)));
                 walk.values = values;
-                let preset_218 = if values.witness_label { values.preset.is_ok() } else { values.stencil.is_ok() };
+                let preset_218 = if values.raster_check.is_some() { values.stencil.is_ok() } else { values.preset.is_ok() };
                 pool.checks[usize::from(!preset_218)].fetch_add(1, Relaxed);
                 pool.checks[2 + usize::from(!pass.is_ok_and(no_colour))].fetch_add(1, Relaxed);
                 if let Some(passed) = values.raster_check {
@@ -3926,7 +3932,7 @@ struct Lower {
     operands: Option<IndirectOperands>,
     initiator: Option<u32>,
     decoded: Option<DecodedDraw>,
-    preset_hook: bool,
+    preset_epoch: u64,
     preset_draw: Option<PresetDraw>,
     bind: [Bind; 2],
     // Inherited members (repeat, append) have no DecodedDraw: the witness_b setters fill these.
@@ -3980,7 +3986,9 @@ pub(in crate::gpu) fn decoded_draw(value: DecodedDraw, bias_enabled: impl FnOnce
     LOWER.with(|lower| {
         if let Some(mut current) = lower.get() {
             current.decoded = Some(value);
-            if current.preset_hook {
+            if current.preset_epoch != 0 && crate::gpu::tune::native_pass() == 1
+                && preset_witness_active(current.preset_epoch, ACTIVE.load(Relaxed))
+            {
                 current.preset_draw = Some(PresetDraw {
                     raster: value.raster, biases: value.biases, depth: value.depth, stencil: value.stencil,
                     bias_enabled: bias_enabled(),
@@ -4018,7 +4026,7 @@ pub(in crate::gpu) fn begin_draw(at: u64, worker: bool, command: impl FnOnce() -
         let draw_hint = (!legacy).then_some(hint);
         let first = first_if_witnessed(hint.member == 0, settings & WITNESS_B != 0, active);
         let current = Lower { at, draw_hint, compared: false, operands: None, initiator: None,
-            decoded: None, preset_hook: settings & PRESET_SWITCH != 0, preset_draw: None,
+            decoded: None, preset_epoch: if settings & K2_PRESET != 0 { active } else { 0 }, preset_draw: None,
             bind: [Bind::Absent; 2], configured_depth: None, viewport: None,
             scissor: None, clip: None, first };
         DrawScope(LOWER.with(|lower| lower.replace(Some(current))), settings & RRES_W != 0)
@@ -4452,7 +4460,7 @@ fn fields_with(pool: &Pool, walk: &Walk, member: &Member, run: &Run, lower: Lowe
         actual(decoded.map(|d| d.pixel_early.map_or(Value::Absent, |early| Value::Scalar(u64::from(early))))), false);
     // +0x911900 emits the control word, the two face scales, and -b0
     // as the offset for both faces.
-    let preset_hook = !walk.values.witness_label;
+    let k2_preset = walk.values.raster_check.is_some();
     let raster = lower.preset_draw.map(|d| d.raster).or_else(|| decoded.map(|d| d.raster));
     let biases = lower.preset_draw.map(|d| d.biases).or_else(|| decoded.map(|d| d.biases));
     record(23, run.raster.map(|v| Value::u32(((v.mode << 3) | v.mode) & 0x360)),
@@ -4469,7 +4477,7 @@ fn fields_with(pool: &Pool, walk: &Walk, member: &Member, run: &Run, lower: Lowe
     }
     record(26, scales.map(Value::Pair),
         actual(biases.map(|words| Value::Pair([words[0], words[2]]))), false);
-    if preset_hook {
+    if k2_preset {
         record(27, walk.values.preset.map(|bytes| Value::Pair([dword(&bytes, 4), dword(&bytes, 12)])),
             actual(lower.preset_draw.map(|d| Value::Pair([d.depth, d.stencil]))), false);
         // S218 has ALWAYS compares and all KEEP ops. Compare masks cannot affect the test,
@@ -4488,13 +4496,13 @@ fn fields_with(pool: &Pool, walk: &Walk, member: &Member, run: &Run, lower: Lowe
     } else {
         // Build 2's selector constants come from the title's +0x904d57 constructor call.
         record(27, walk.values.preset.map(|_| Value::Pair([0x0070_0780, 0])),
-            actual(decoded.map(|d| Value::Pair([d.depth & 0x0070_0780, d.stencil & 0x00ff_ffff]))), true);
+            actual(decoded.map(|d| Value::Pair([d.depth & 0x0070_0780, d.stencil & 0x00ff_ffff]))), walk.values.witness_label);
         record(28, walk.values.stencil.map(|v| v.map_or(Value::NotConsumed, |v|
             Value::Pair(v.map(u32::from)))), actual(decoded.map(|d| {
                 if d.depth & 0x0070_0780 == 0x0070_0780 && d.stencil & 0x00ff_ffff == 0 {
                     Value::NotConsumed
                 } else { Value::Pair(d.stencil_reference.map(u32::from)) }
-            })), true);
+            })), walk.values.witness_label);
     }
     record(29, walk.values.polygon.map(|v| Value::Scalar(u64::from(v != 0))),
         actual(raster.map(|word| Value::Scalar(u64::from(word & 0x360 == 0x120)))), false);
@@ -5118,14 +5126,18 @@ pub(in crate::gpu) fn witness_cost() -> Option<WitnessCost> {
     witness_b_active().then(|| WitnessCost(PacketTimer::start(Phase::PacketCompare, epoch())))
 }
 
+fn preset_witness_active(epoch: u64, settings: u64) -> bool {
+    epoch != 0 && settings & (K2_PRESET | WINDOW_BITS) == (K2_PRESET | epoch)
+}
+
 /// Capture inherited raster/depth state under the preset switch, then start the usual
 /// witness_b timer when requested. The disabled paths share the original settings load.
 pub(in crate::gpu) fn inherited_witness_cost(read: impl FnOnce() -> Option<PresetDraw>) -> Option<WitnessCost> {
     if crate::gpu::tune::native_pass() != 1 { return None; }
     let settings = ACTIVE.load(Relaxed);
-    if settings & PRESET_SWITCH != 0 {
+    if settings & K2_PRESET != 0 {
         LOWER.with(|lower| {
-            if let Some(mut current) = lower.get().filter(|current| current.preset_hook) {
+            if let Some(mut current) = lower.get().filter(|current| preset_witness_active(current.preset_epoch, settings)) {
                 let _cost = PacketTimer::start(Phase::PacketCompare, settings & WINDOW_BITS);
                 current.preset_draw = read();
                 lower.set(Some(current));
@@ -6397,12 +6409,13 @@ mod tests {
         let memory = Memory::fixture(&|_, _| None);
         for preset_hook in [false, true] {
             let pool = Pool::new();
-            let open = read_open(&pool, &memory, 0, 0, 0, Err(Gap::PassSetup), preset_hook);
+            let open = read_open(&pool, &memory, 0, 0, 0, Err(Gap::PassSetup),
+                if preset_hook { PRESET_SWITCH | K2_PRESET } else { 0 });
             let fields = [const { FieldCounts::new() }; FIELD_NAMES.len()];
             let value = Ok(Value::u32(0));
             assert_eq!(fields[27].compare(value, value, open.witness_label, false).readable, Ok(()));
             let mut text = String::new();
-            render_fields(&mut text, "K", &fields, "", false, false, preset_hook);
+            render_fields(&mut text, "K2", &fields, "", false, false, preset_hook);
             for i in [23, 24, 25, 26, 29] {
                 let field = FIELD_NAMES[i].0;
                 let row = text.lines().find(|line| line.contains(&format!("field={field} "))).unwrap();
@@ -6773,7 +6786,7 @@ mod tests {
         fn arm(&self, only: bool, legacy: bool) {
             stop();
             crate::gpu::tune::store_native_pass(1);
-            arm(FIXTURE_EPOCH, only, false, true, false, legacy, false, false, false, false);
+            arm(FIXTURE_EPOCH, only, false, true, false, legacy, "K2", false, false, false);
             self.reads.set(0);
             self.put(self.cb + 16, &self.draw.to_le_bytes());
         }
@@ -6843,7 +6856,7 @@ mod tests {
     fn raster_bytes_checks_m1_walk_and_rejects_swapped_constructor_records() {
         e1_test("raster_bytes_checks_m1_walk_and_rejects_swapped_constructor_records", |f| {
             crate::gpu::tune::store_native_pass(1);
-            arm(FIXTURE_EPOCH, true, true, true, false, false, false, false, false, false);
+            arm(FIXTURE_EPOCH, true, true, true, false, false, "K2", false, false, false);
             let memory = |at, bytes: &mut [u8]| f.copy(at, bytes);
             let preset = f.renderer.get() + 0x218;
             f.put(preset + 4, &0xa070_0783u32.to_le_bytes());
@@ -6876,6 +6889,14 @@ mod tests {
                 assert_eq!(e1_counts(&f.report("K2"), row, &["pass", "fail"]), [1, case]);
                 f.exit();
             }
+            let settings = ACTIVE.load(Relaxed);
+            assert!(preset_witness_active(FIXTURE_EPOCH, settings));
+            assert!(!preset_witness_active(FIXTURE_EPOCH + 1, settings));
+            stop();
+            arm(FIXTURE_EPOCH, true, true, true, false, false, "K", false, false, false);
+            assert!(setup_wanted(PRESET, FIXTURE_EPOCH));
+            assert!(!preset_witness_active(FIXTURE_EPOCH, ACTIVE.load(Relaxed)));
+            assert!(!f.report("K").contains("check=raster_bytes"));
             f.arm(true, false);
             assert!(inherited_witness_cost(|| panic!("preset capture ran with the switch off")).is_none());
             assert!(!f.report("K2").contains(row));
@@ -6992,7 +7013,7 @@ mod tests {
                 f.put(f.encoder + 0xf4, &[5]);
                 let pass = f.bind(caller);
                 let memory = Memory::fixture(&copy).with_legacy(legacy);
-                let expected = read_open(f.pool(), &memory, f.base, f.context, f.encoder, Ok(pass), false);
+                let expected = read_open(f.pool(), &memory, f.base, f.context, f.encoder, Ok(pass), 0);
                 assert!(expected.preset.is_err());
                 assert_eq!(expected.stencil, Ok(Some([3, 5])));
                 f.reads.set(0);
@@ -7448,7 +7469,7 @@ mod tests {
     }
 
     fn l2w_lower() -> Lower {
-        Lower { at: 1, draw_hint: None, compared: false, operands: None, initiator: None, decoded: None, preset_hook: false, preset_draw: None,
+        Lower { at: 1, draw_hint: None, compared: false, operands: None, initiator: None, decoded: None, preset_epoch: 0, preset_draw: None,
             bind: [Bind::Absent; 2], configured_depth: None, viewport: None, scissor: None, clip: None, first: false }
     }
 
@@ -7469,6 +7490,7 @@ mod tests {
         let (mut walk, member, mut run) = l2w_fixture();
         let pool = Pool::new();
         walk.values.witness_label = false;
+        walk.values.raster_check = Some(true);
         let depth = 0xa070_0783u32;
         let stencil = 0x0f00_0000u32;
         let mut bytes = [0; 32];

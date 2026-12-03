@@ -1217,11 +1217,32 @@ struct HeaderObservationBlock {
     runs: UnsafeCell<[MaybeUninit<ObservedRun>; MEMBERS]>,
 }
 
+struct HeaderObservationDrops {
+    by_flip: [u64; HEADER_OBSERVATION_FLIPS],
+    capacity: u64,
+    missed_producers: u64,
+}
+
+impl Default for HeaderObservationDrops {
+    fn default() -> Self {
+        Self { by_flip: [0; HEADER_OBSERVATION_FLIPS], capacity: 0, missed_producers: 0 }
+    }
+}
+
 struct HeaderObservationCursor {
     epoch: u64,
     tail: usize, // One-based block index. Zero means no block.
     used: usize,
-    drops: [u64; HEADER_OBSERVATION_FLIPS],
+    drops: HeaderObservationDrops,
+}
+
+impl HeaderObservationCursor {
+    fn select_epoch(&mut self, epoch: u64) -> bool {
+        if self.epoch == epoch { return true; }
+        if self.epoch > epoch { return false; }
+        *self = Self { epoch, tail: 0, used: 0, drops: HeaderObservationDrops::default() };
+        true
+    }
 }
 
 struct HeaderObservations {
@@ -1255,22 +1276,30 @@ impl HeaderObservations {
 
     fn bytes(&self) -> usize { size_of_val(&*self.blocks) + size_of_val(&*self.cursors) }
 
+    // The caller holds this producer's claim.
+    unsafe fn publish(&self, producer: usize, epoch: u64, active: u64, run: ObservedRun) {
+        if active == epoch && self.epoch.load(Acquire) == epoch {
+            unsafe { self.append(producer, epoch, run); }
+        } else {
+            let cursor = unsafe { &mut *self.cursors[producer].get() };
+            if cursor.select_epoch(epoch) {
+                cursor.drops.by_flip[run.flip] += 1;
+            }
+        }
+    }
+
     // The caller holds this producer's claim and has checked the active epoch.
     unsafe fn append(&self, producer: usize, epoch: u64, run: ObservedRun) {
         let cursor = unsafe { &mut *self.cursors[producer].get() };
-        if cursor.epoch != epoch {
-            cursor.epoch = epoch;
-            cursor.tail = 0;
-            cursor.used = 0;
-            cursor.drops.fill(0);
-        }
+        if !cursor.select_epoch(epoch) { return; }
         if cursor.tail == 0 || cursor.used == MEMBERS {
             let index = self.next.load(Relaxed);
             let index = if index < self.blocks.len() {
                 self.next.fetch_add(1, Relaxed)
             } else { index };
             let Some(block) = self.blocks.get(index) else {
-                cursor.drops[run.flip] += 1;
+                cursor.drops.by_flip[run.flip] += 1;
+                cursor.drops.capacity += 1;
                 return;
             };
             // The block allocator gives this block exclusively to this
@@ -1287,11 +1316,12 @@ impl HeaderObservations {
     // The producer is claimed and capture cannot resume while the borrowed
     // rows are in use. A busy producer is excluded by the caller.
     unsafe fn collect<'a>(&'a self, producer: usize, epoch: u64, runs: &mut Vec<&'a ObservedRun>,
-        drops: &mut [u64; HEADER_OBSERVATION_FLIPS],
+        drops: &mut HeaderObservationDrops,
     ) {
         let cursor = unsafe { &*self.cursors[producer].get() };
         if cursor.epoch != epoch { return; }
-        for (total, count) in drops.iter_mut().zip(cursor.drops) { *total += count; }
+        for (total, count) in drops.by_flip.iter_mut().zip(cursor.drops.by_flip) { *total += count; }
+        drops.capacity += cursor.drops.capacity;
         let mut link = cursor.tail;
         let mut used = cursor.used;
         while link != 0 {
@@ -1354,7 +1384,7 @@ impl ObservationSummary {
 
 fn render_header_observations(
     out: &mut String, interval: std::ops::Range<u64>, mut runs: Vec<&ObservedRun>,
-    drops: &[u64; HEADER_OBSERVATION_FLIPS], bytes_reserved: usize, complete: bool,
+    drops: &HeaderObservationDrops, bytes_reserved: usize, complete: bool,
 ) {
     // Order raw observations by flip and publication time across producers.
     // The first copy stays the baseline even after a different one is found.
@@ -1379,15 +1409,16 @@ fn render_header_observations(
             summary.note(headers, checked, changed, unreadable);
             window.note(headers, checked, changed, unreadable);
         }
-        summary.render(out, "flip", flip, drops[index], bytes_reserved, complete);
+        summary.render(out, "flip", flip, drops.by_flip[index], bytes_reserved, complete);
     }
-    let dropped: u64 = drops.iter().sum();
-    window.render(out, "window", 0, dropped, bytes_reserved, complete && remaining.peek().is_none());
+    let dropped = drops.by_flip.iter().sum::<u64>() + drops.missed_producers;
+    window.render(out, "window", 0, dropped, bytes_reserved,
+        complete && window.checked != 0 && remaining.peek().is_none());
     let mut pairs = window.pairs.into_iter().collect::<Vec<_>>();
     pairs.sort_unstable_by_key(|&(pair, _)| pair);
     let cap = HEADER_OBSERVATIONS;
-    let high_water = runs.len() as u64 + dropped;
-    let _ = writeln!(out, "NPASS PACKET_CAP label=K2T table=header_observations size={cap} hits={dropped} high_water={high_water}");
+    let high_water = runs.len() as u64 + drops.capacity;
+    let _ = writeln!(out, "NPASS PACKET_CAP label=K2T table=header_observations size={cap} hits={} high_water={high_water}", drops.capacity);
     let _ = writeln!(out, "NPASS PACKET_CAP label=K2T table=shader_pairs size={cap} hits=0 high_water={}", pairs.len());
     for ([vs, ps], runs) in pairs {
         let ps = if ps == 0 { "0".to_owned() } else { format!("{ps:#x}") };
@@ -1623,6 +1654,13 @@ fn reaching_pass(pass: PassSlot, expected: bool, encoder: u64) -> Read<PassSlot>
     if pass.encoder != encoder { return Err(Gap::PassEncoder); }
     if pass.valid & 1 == 0 { return Err(Gap::Read); }
     Ok(pass)
+}
+
+fn walk_pass(pass: PassSlot, current: bool, encoder: u64) -> (u32, EmptyCaller, Read<PassSlot>) {
+    let caller = if current { pass.bind_rva } else { 0 };
+    let reached = reaching_pass(pass, current, encoder);
+    let empty = if reached.is_ok() { EmptyCaller::for_rva(caller) } else { EmptyCaller::Ordinary };
+    (caller, empty, reached)
 }
 
 fn raster_output(record: Raster, template: u64) -> [u8; 16] {
@@ -2050,10 +2088,7 @@ fn walk_open_from(
             state.open = None;
             pool.release(id);
         }
-        let pass_is_current = state.pass_epoch == active;
-        let caller_rva = if pass_is_current { state.pass.bind_rva } else { 0 };
-        let empty_caller = EmptyCaller::for_rva(caller_rva);
-        let pass = reaching_pass(state.pass, pass_is_current, encoder);
+        let (caller_rva, empty_caller, pass) = walk_pass(state.pass, state.pass_epoch == active, encoder);
         let settings = ACTIVE.load(Relaxed);
         if settings & WINDOW_BITS != active { return; }
         let read_values = |probe: &Memory| read_open(pool, probe, crate::jobidle::image_base(), context,
@@ -2177,8 +2212,14 @@ fn read_header_from(
 }
 
 pub(super) fn member(cb: u64, draw: u64, bit: u64, frame: u64, offset: u32, modifier: u64) {
-    let active = epoch();
+    let settings = ACTIVE.load(Relaxed);
+    let active = settings & WINDOW_BITS;
     if active == 0 { return; }
+    // Assign a newly observed run to its first member's arrival. The
+    // accepted flip may advance during the guarded reads or publication.
+    let observation_flip = if settings & K2T_OBSERVE != 0 {
+        super::report::header_observation_flip(active)
+    } else { None };
     let mut cost = PacketTimer::start(Phase::PacketMember, active);
     let Some(pool) = POOL.get() else { return; };
     let Some(producer) = super::span::producer() else { return; };
@@ -2205,7 +2246,7 @@ pub(super) fn member(cb: u64, draw: u64, bit: u64, frame: u64, offset: u32, modi
         if trackers.is_err() || trackers.ok() != walk.trackers || walk.run_count == 0 {
             let _cost = PacketTimer::start(Phase::PacketRun, active);
             let mut trace = RunProfile::default();
-            let observe = walk.observe_runs.then(|| observation.insert(ObservedHeaders::default()));
+            let observe = observation_flip.map(|_| observation.insert(ObservedHeaders::default()));
             let run = trackers.map_or_else(Run::unread, |trackers| {
                 read_run(pool, &memory, walk, frame, trackers[0], snapshot.as_ref(), !walk.legacy_reads, &mut trace, observe)
             });
@@ -2238,13 +2279,12 @@ pub(super) fn member(cb: u64, draw: u64, bit: u64, frame: u64, offset: u32, modi
             let walk = unsafe { (*slot.walk.get()).assume_init_mut() };
             walk.header_profile.state_change(previous, trackers.ok());
             if let Some(headers) = observation
-                && let Some(flip) = super::report::header_observation_flip(active)
-                && epoch() == active && let Some(journal) = pool.header_observations.get()
-                && journal.epoch.load(Acquire) == active
+                && let Some(flip) = observation_flip
+                && let Some(journal) = pool.header_observations.get()
             {
                 let order = crate::gpu::flightrec::now();
                 // The member callback still holds this producer's claim.
-                unsafe { journal.append(producer, active, ObservedRun { order, flip, headers }); }
+                unsafe { journal.publish(producer, active, epoch(), ObservedRun { order, flip, headers }); }
             }
         }
     });
@@ -4091,17 +4131,20 @@ pub(super) fn render_header_window(out: &mut String, epoch: u64, bounds: Option<
     let Some(journal) = pool.header_observations.get() else { return; };
     let active = journal.epoch.load(Acquire) == epoch;
     let mut runs = Vec::new();
-    let mut drops = [0; HEADER_OBSERVATION_FLIPS];
-    let mut available = complete && active && bounds.is_some();
-    if active {
-        for (index, producer) in pool.producers.iter().enumerate() {
-            let Some(_claim) = producer.claim() else { available = false; continue; };
-            // Packet capture has stopped, and the report control excludes a
-            // new arm until rendering is done. Already-open writers test the
-            // epoch before appending, with the same producer claim held.
-            unsafe { journal.collect(index, epoch, &mut runs, &mut drops); }
-        }
+    let mut drops = HeaderObservationDrops::default();
+    for (index, producer) in pool.producers.iter().enumerate() {
+        let Some(_claim) = producer.claim() else {
+            // The writer's contribution cannot be merged at this cut.
+            // Count that failed merge once without guessing a flip or run count.
+            drops.missed_producers += 1;
+            continue;
+        };
+        // Packet capture has stopped, and the report control excludes a
+        // new arm through rendering. An unavailable journal can still have
+        // drop-only cursors from rejected publications in this window.
+        unsafe { journal.collect(index, epoch, &mut runs, &mut drops); }
     }
+    let available = complete && active && bounds.is_some() && drops.missed_producers == 0;
     render_header_observations(out, bounds.unwrap_or(0..0), runs, &drops, journal.bytes(), available);
 }
 
@@ -5531,6 +5574,60 @@ mod tests {
     }
 
     #[test]
+    fn np12_review_empty_caller_requires_its_valid_bind() {
+        let pass = PassSlot { bind_rva: SPOT, encoder: 0x1000, valid: 1, ..Default::default() };
+        let (caller, empty, matched) = walk_pass(pass, true, 0x1000);
+        assert_eq!(caller, SPOT);
+        assert_eq!(empty, EmptyCaller::Expected);
+        assert_eq!(matched, Ok(pass));
+        for (pass, encoder, failure) in [
+            (pass, 0x2000, Gap::PassEncoder),
+            (PassSlot { valid: 0, ..pass }, 0x1000, Gap::Read),
+        ] {
+            let (caller, mut empty, reached) = walk_pass(pass, true, encoder);
+            assert_eq!(caller, SPOT);
+            assert_eq!(reached, Err(failure));
+            assert!(empty.accept_member(&Totals::default()));
+        }
+    }
+
+    #[test]
+    fn np12_review_header_final_flip_and_failed_publication() {
+        let pool = Pool::new();
+        let journal = HeaderObservations::new();
+        journal.arm(FIXTURE_EPOCH, &pool.producers);
+        let last_flip = HEADER_OBSERVATION_FLIPS - 1;
+        let captured = observed_run(last_flip, 1, 0x100, 0, 7);
+        let rejected = observed_run(last_flip, 2, 0x200, 0, 7);
+        let mut runs = Vec::new();
+        let mut drops = HeaderObservationDrops::default();
+        let _claim = pool.producers[0].claim().unwrap();
+        // The final accepted flip has advanced by publication. The captured
+        // records still belong to the last scored interval.
+        unsafe {
+            journal.publish(0, FIXTURE_EPOCH, FIXTURE_EPOCH, captured);
+            journal.publish(0, FIXTURE_EPOCH, 0, rejected);
+            journal.collect(0, FIXTURE_EPOCH, &mut runs, &mut drops);
+        }
+        assert_eq!(runs.iter().map(|run| run.flip).collect::<Vec<_>>(), [last_flip]);
+        assert_eq!(drops.by_flip[last_flip], 1);
+        assert_eq!(drops.capacity, 0);
+        let mut report = String::new();
+        render_header_observations(&mut report, 1..HEADER_OBSERVATION_FLIPS as u64 + 1, runs, &drops, journal.bytes(), true);
+        let flip = report.lines().find(|row| row.contains("scope=flip flip=128 ")).unwrap();
+        assert!(flip.contains("drops=1") && flip.ends_with("complete=no"));
+        assert!(report.contains("table=header_observations size=262144 hits=0 high_water=1"));
+    }
+
+    #[test]
+    fn np12_review_empty_header_window_is_incomplete() {
+        let mut report = String::new();
+        render_header_observations(&mut report, 1..2, Vec::new(), &HeaderObservationDrops::default(), 0, true);
+        assert!(report.lines().any(|row| row.contains("scope=flip flip=1 ") && row.ends_with("complete=yes")));
+        assert!(report.lines().any(|row| row.contains("scope=window flip=0 ") && row.ends_with("complete=no")));
+    }
+
+    #[test]
     fn np12_live_header_pairs_merge_flips_and_producers() {
         let pool = Pool::new();
         let journal = HeaderObservations::new();
@@ -5549,7 +5646,7 @@ mod tests {
             }
         });
         let mut runs = Vec::new();
-        let mut drops = [0; HEADER_OBSERVATION_FLIPS];
+        let mut drops = HeaderObservationDrops::default();
         for (index, producer) in pool.producers.iter().enumerate() {
             let _claim = producer.claim().unwrap();
             // Both producer threads are joined before the merge borrows rows.
@@ -5576,7 +5673,7 @@ mod tests {
     fn np12_live_header_pairs_overflow_and_unknown() {
         let journal = HeaderObservations::new();
         let mut runs = Vec::new();
-        let mut drops = [0; HEADER_OBSERVATION_FLIPS];
+        let mut drops = HeaderObservationDrops::default();
         // This fixture owns both cursors for all writes and the report.
         unsafe {
             journal.append(0, FIXTURE_EPOCH, observed_run(0, 10, 0x100, 0, 7));
@@ -5610,7 +5707,7 @@ mod tests {
         let _writer = pool.producers[1].claim().unwrap();
         unsafe { journal.append(1, FIXTURE_EPOCH + 2, observed_run(0, 10, 0x200, 0, 7)); }
         let mut records = Vec::new();
-        let mut drops = [0; HEADER_OBSERVATION_FLIPS];
+        let mut drops = HeaderObservationDrops::default();
         let _previous = pool.producers[0].claim().unwrap();
         unsafe {
             journal.collect(0, FIXTURE_EPOCH + 2, &mut records, &mut drops);

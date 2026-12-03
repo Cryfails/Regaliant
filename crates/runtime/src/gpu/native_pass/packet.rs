@@ -11,6 +11,9 @@ use super::cost::reader::{self, PacketTimer, Phase};
 
 // NP10-REPORT.md:10749: peak 200 members, 512 slots (2.56x).
 const MEMBERS: usize = 512;
+// NP10-REPORT.md:10749: 200 members at 20 bytes each (4,000 B).
+// 10,240 B is 2.56x that peak and fits all 512 contiguous slots.
+const SETTLE_SPAN_BYTES: usize = MEMBERS * 20;
 // NP10-REPORT.md:10749: peak 200 member draws in a walk. Count at most
 // 512 span draws per walk (2.56x) and retain the uncapped high water.
 const SPAN_DRAWS: usize = MEMBERS;
@@ -341,7 +344,7 @@ pub(super) fn available() -> bool { POOL.get().is_some() }
 
 pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool) {
     let Some(pool) = POOL.get() else { return; };
-    for cap in [&pool.producer_cap, &pool.pending_cap, &pool.member_cap, &pool.submission_cap, &pool.caller_cap, &pool.span_draw_cap, &pool.example_cap, &pool.read_failure_cap, &pool.read_sample_cap, &pool.faulted_pages_cap, &pool.pair_list_cap] {
+    for cap in [&pool.producer_cap, &pool.pending_cap, &pool.member_cap, &pool.submission_cap, &pool.caller_cap, &pool.span_draw_cap, &pool.example_cap, &pool.read_failure_cap, &pool.read_sample_cap, &pool.faulted_pages_cap, &pool.pair_list_cap, &pool.settle_span_cap] {
         cap.reset();
     }
     pool.producer_cap.see(pool.live_producers.load(Relaxed));
@@ -980,6 +983,7 @@ struct Pool {
     read_sample_cap: Cap,
     faulted_pages_cap: Cap,
     pair_list_cap: Cap,
+    settle_span_cap: Cap,
     root_address: AtomicU64,
     root_words: AtomicU64,
     live_producers: AtomicUsize,
@@ -1007,7 +1011,7 @@ impl Pool {
             read_failure_ordinals: [const { AtomicUsize::new(0) }; ReadSite::COUNT],
             read_failure_samples: [const { [const { ReportSample::new() }; READ_FAILURE_SAMPLES_PER_SITE] }; ReadSite::COUNT],
             read_failure_live: AtomicUsize::new(0), read_sample_live: AtomicUsize::new(0),
-            read_failure_cap: Cap::new(), read_sample_cap: Cap::new(), faulted_pages_cap: Cap::new(), pair_list_cap: Cap::new(),
+            read_failure_cap: Cap::new(), read_sample_cap: Cap::new(), faulted_pages_cap: Cap::new(), pair_list_cap: Cap::new(), settle_span_cap: Cap::new(),
             root_address: AtomicU64::new(0), root_words: AtomicU64::new(0),
             live_producers: AtomicUsize::new(0),
             batches_live: AtomicUsize::new(0), batches_live_high: AtomicUsize::new(0),
@@ -1131,6 +1135,7 @@ impl Pool {
         self.read_sample_cap.render(out, label, "readfail_first", READ_FAILURE_SAMPLES);
         self.faulted_pages_cap.render(out, label, "faulted_pages", FAULTED_PAGES);
         self.pair_list_cap.render(out, label, "pair_list", super::readers::PACKET_PAIR_LIMIT);
+        self.settle_span_cap.render(out, label, "settle_span", SETTLE_SPAN_BYTES);
         self.caller_cap.render(out, label, "callers", CALLERS);
     }
 }
@@ -2011,19 +2016,9 @@ fn try_match(pool: &Pool, id: usize, walk: &Walk, batch: &mut PendingBatch,
     let all_members_present = draws.matched == members.len();
     if !draws.record(pool, walk.caller_rva) || !all_members_present { return rejected(); }
     pool.totals.hash_equal.fetch_add(1, Relaxed);
-    for member in members {
-        let member = unsafe { member.assume_init_mut() };
-        member.settled = member.record.and_then(|before| {
-            let after = argument_words(&memory.for_site(pool, ReadSite::Settle), member.base, member.offset)?;
-            if before == after {
-                pool.totals.settled_equal.fetch_add(1, Relaxed);
-                Ok(())
-            } else {
-                pool.totals.settled_different.fetch_add(1, Relaxed);
-                Err(Gap::Settled)
-            }
-        });
-    }
+    // Acceptance holds the entire initialized slice exclusively until publication.
+    let members = unsafe { std::slice::from_raw_parts_mut(members.as_mut_ptr().cast::<Member>(), members.len()) };
+    settle_members(pool, members, memory, true);
     // Only a verified span can make another verified span ambiguous.
     let mut next = batch.first;
     let mut overlaps = false;
@@ -2043,6 +2038,66 @@ fn try_match(pool: &Pool, id: usize, walk: &Walk, batch: &mut PendingBatch,
         unsafe { (*pool.slots[id].sealed.get()).assume_init_mut().overlap = true; }
     }
     true
+}
+
+fn settle_member(pool: &Pool, member: &mut Member, after: impl FnOnce() -> Read<[u32; 5]>) {
+    member.settled = member.record.and_then(|before| {
+        if before == after()? {
+            pool.totals.settled_equal.fetch_add(1, Relaxed);
+            Ok(())
+        } else {
+            pool.totals.settled_different.fetch_add(1, Relaxed);
+            Err(Gap::Settled)
+        }
+    });
+}
+
+fn settle_members(pool: &Pool, members: &mut [Member], memory: &Memory<'_>, bulk: bool) {
+    let individual = memory.for_site(pool, ReadSite::Settle);
+    if !bulk {
+        for member in members {
+            let (base, offset) = (member.base, member.offset);
+            settle_member(pool, member, || argument_words(&individual, base, offset));
+        }
+        return;
+    }
+
+    // A bit per member in the existing 512-slot table. Repeated bases share
+    // one bulk read even when their draws are interleaved.
+    let mut visited = [0u64; MEMBERS / 64];
+    let mut bytes = [0; SETTLE_SPAN_BYTES];
+    for start in 0..members.len() {
+        if visited[start / 64] & (1 << (start % 64)) != 0 { continue; }
+        let base = members[start].base;
+        let mut min = u32::MAX;
+        let mut max = 0;
+        for member in members[start..].iter().filter(|m| m.base == base && m.record.is_ok()) {
+            min = min.min(member.offset);
+            max = max.max(member.offset);
+        }
+        let snap = if let Ok(base) = base && min <= max {
+            let span = (u64::from(max) + 20 - u64::from(min)) as usize;
+            if span > pool.settle_span_cap.peak.load(Relaxed) { pool.settle_span_cap.see(span); }
+            if span > bytes.len() {
+                pool.settle_span_cap.hit();
+                None
+            } else {
+                base.checked_add(u64::from(min)).and_then(|at| memory.copy(at, &mut bytes[..span]).ok())
+                    .map(|()| &bytes[..span])
+            }
+        } else { None };
+        for (index, member) in members.iter_mut().enumerate().skip(start).filter(|(_, m)| m.base == base) {
+            visited[index / 64] |= 1 << (index % 64);
+            let offset = member.offset;
+            settle_member(pool, member, || match snap {
+                Some(data) => {
+                    let at = (offset - min) as usize;
+                    Ok(std::array::from_fn(|i| dword(data, at + i * 4)))
+                }
+                None => argument_words(&individual, base, offset),
+            });
+        }
+    }
 }
 
 fn verify_execution_hash(pool: &Pool, sealed: &SealedLink, walk: &Walk, replay: bool, hash_span: impl FnOnce() -> Read<u64>) -> bool {
@@ -3501,6 +3556,41 @@ mod tests {
             }
             let ds = text.lines().find(|line| line.contains("field=dynamic.state.depth_stencil ")).unwrap();
             assert!(ds.ends_with(if preset_hook { "none" } else { PRESET_NOTE }), "{ds}");
+        }
+    }
+
+    #[test]
+    fn packet_bulk_settle_matches_original_for_sparse_and_oversized_runs() {
+        for (offsets, blocked, capped) in [
+            ([0, 20, 40], None, false),
+            ([0, 20, 100], Some(60), false),
+            ([0, 20, SETTLE_SPAN_BYTES as u32], None, true),
+        ] {
+            let fixture = |at: u64, out: &mut [u8]| {
+                let start = usize::try_from(at.checked_sub(0x1000)?).ok()?;
+                if blocked.is_some_and(|at| (start..start + out.len()).contains(&at)) { return None; }
+                out.fill(0);
+                if (start..start + out.len()).contains(&20) { out[20 - start] = 1; }
+                Some(())
+            };
+            let memory = Memory::fixture(&fixture);
+            let members = || offsets.map(|offset| {
+                let mut member = fixture_member(1, 0);
+                member.base = Ok(0x1000);
+                member.offset = offset;
+                member.settled = Err(Gap::Unmatched);
+                member
+            });
+            let pool = Pool::new();
+            let baseline = Pool::new();
+            let mut a = members();
+            let mut b = members();
+            settle_members(&pool, &mut a, &memory, true);
+            settle_members(&baseline, &mut b, &memory, false);
+            assert_eq!(a.map(|m| m.settled), b.map(|m| m.settled));
+            assert_eq!(pool.totals.settled_equal.load(Relaxed), baseline.totals.settled_equal.load(Relaxed));
+            assert_eq!(pool.totals.settled_different.load(Relaxed), baseline.totals.settled_different.load(Relaxed));
+            assert_eq!(pool.settle_span_cap.hits.load(Relaxed), u64::from(capped));
         }
     }
 

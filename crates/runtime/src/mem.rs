@@ -2617,7 +2617,7 @@ fn walk_protection(start: u64, end: u64) -> Option<(u64, bool)> {
 }
 
 pub(crate) fn copy_checked_walk_armed(
-    start: u64, bytes: &mut [u8], expected_mapping: u64,
+    start: u64, bytes: &mut [u8], expected_mapping: u64, legacy_reads: bool,
     policy: &impl WalkArmPolicy, observation: &mut WalkCopyObservation,
 ) -> Result<(), GuestCopyError> {
     use std::sync::atomic::Ordering::Acquire;
@@ -2626,7 +2626,12 @@ pub(crate) fn copy_checked_walk_armed(
         start, bytes.len(),
         || MAP_GEN.load(Acquire) == expected_mapping && WALK_PUBLISHING_GEN.load(Acquire) != expected_mapping,
         |start, end| rg_table(start, end) == Some(true),
-        walk_protection, crate::hosted::first_held_page,
+        walk_protection,
+        |start, end| if legacy_reads {
+            walk_protection(start, end).filter(|&(_, held)| held).map(|(page, _)| page)
+        } else {
+            crate::hosted::first_held_page(start, end)
+        },
         policy, observation,
         // SAFETY: the whole source range was checked by the guest table,
         // and the registered probe catches a read fault before servicing.

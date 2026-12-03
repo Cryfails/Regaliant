@@ -223,6 +223,7 @@ struct Walk {
     hash: u64,
     pass_serial: u64,
     armed_ro_reads: bool,
+    legacy_reads: bool,
     count: usize,
     run_count: usize,
     trackers: Option<[u32; 2]>,
@@ -237,7 +238,7 @@ struct Slot {
     members: UnsafeCell<[MaybeUninit<Member>; MEMBERS]>,
     runs: UnsafeCell<[MaybeUninit<Run>; MEMBERS]>,
     sealed: UnsafeCell<MaybeUninit<SealedLink>>,
-    faulted_pages: FaultedPages,
+    faulted_pages: UnsafeCell<FaultedPages>,
 }
 
 // OPEN has one producer, CLOSED is immutable until claimed with one CAS,
@@ -344,7 +345,8 @@ const PRESET_SWITCH: u64 = 1 << 63;
 const PACKET_ONLY: u64 = 1 << 62;
 const ARMED_RO_READS: u64 = 1 << 61;
 const SITE_TIMERS: u64 = 1 << 60;
-const WINDOW_BITS: u64 = !(PRESET_SWITCH | PACKET_ONLY | ARMED_RO_READS | SITE_TIMERS);
+const LEGACY_READS: u64 = 1 << 59;
+const WINDOW_BITS: u64 = !(PRESET_SWITCH | PACKET_ONLY | ARMED_RO_READS | SITE_TIMERS | LEGACY_READS);
 
 pub(super) fn site_timers(epoch: u64) -> bool {
     let active = ACTIVE.load(Relaxed);
@@ -358,7 +360,7 @@ fn armed_ro_reads(settings: u64, epoch: u64) -> bool {
 pub(super) fn only() -> bool { ACTIVE.load(Relaxed) & PACKET_ONLY != 0 }
 pub(super) fn available() -> bool { POOL.get().is_some() }
 
-pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, site_timers: bool) {
+pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, site_timers: bool, legacy_reads: bool) {
     let Some(pool) = POOL.get() else { return; };
     for cap in [&pool.producer_cap, &pool.pending_cap, &pool.member_cap, &pool.submission_cap, &pool.caller_cap, &pool.span_draw_cap, &pool.example_cap, &pool.read_failure_cap, &pool.read_sample_cap, &pool.faulted_pages_cap, &pool.pair_list_cap, &pool.settle_span_cap] {
         cap.reset();
@@ -399,7 +401,8 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, si
         | if only { PACKET_ONLY } else { 0 }
         | if preset { PRESET_SWITCH } else { 0 }
         | if armed_ro_reads { ARMED_RO_READS } else { 0 }
-        | if site_timers { SITE_TIMERS } else { 0 }, Release);
+        | if site_timers { SITE_TIMERS } else { 0 }
+        | if legacy_reads { LEGACY_READS } else { 0 }, Release);
     super::span::GATE.fetch_or(super::span::PACKET_WALKS, Release);
 }
 
@@ -484,8 +487,9 @@ pub(super) fn capture_setup(
         if site == BIND { pool.totals.setup_dropped.fetch_add(1, Relaxed); }
         return;
     };
-    let memory = Memory::current();
-    let memory = if armed_ro_reads(ACTIVE.load(Relaxed), tag) {
+    let settings = ACTIVE.load(Relaxed);
+    let memory = Memory::current().with_legacy(settings & LEGACY_READS != 0);
+    let memory = if armed_ro_reads(settings, tag) {
         // Pass setup precedes walk entry, so there is no walk to memoize.
         memory.with_armed(pool, tag, None)
     } else { memory };
@@ -681,10 +685,17 @@ impl FaultedPages {
 
 impl Slot {
     fn faulted_pages(&self, walk: &Walk) -> Option<&FaultedPages> {
-        walk.armed_ro_reads.then_some(&self.faulted_pages)
+        walk.armed_ro_reads.then(|| self.pages())
+    }
+
+    fn pages(&self) -> &FaultedPages {
+        // A live slot owns its page list. Only the unpublished producer
+        // replaces the list in the legacy fixture path.
+        unsafe { &*self.faulted_pages.get() }
     }
 
     fn read_memory<'a>(&'a self, pool: &'a Pool, walk: &Walk, memory: Memory<'a>) -> Memory<'a> {
+        let memory = memory.with_legacy(walk.legacy_reads);
         match self.faulted_pages(walk) {
             Some(pages) => memory.with_armed(pool, walk.epoch, Some(pages)),
             None => memory,
@@ -770,6 +781,7 @@ struct K2Access<'a> {
     cap: &'a Cap,
     epoch: u64,
     pages: Option<&'a FaultedPages>,
+    legacy: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -784,7 +796,7 @@ impl<'a> K2Access<'a> {
     fn attempt(self) -> K2Attempt<'a> { K2Attempt { access: self, credit: Cell::new(Credit::None) } }
 
     fn skipped(&self) {
-        if let Some(pages) = self.pages {
+        if !self.legacy && let Some(pages) = self.pages {
             pages.skipped.fetch_add(1, Relaxed);
         } else {
             K2Totals::increment(&self.totals.budget_skipped, self.epoch);
@@ -792,7 +804,7 @@ impl<'a> K2Access<'a> {
     }
 
     fn acquire_credit(&self) -> Credit {
-        if let Some(pages) = self.pages {
+        if !self.legacy && let Some(pages) = self.pages {
             let credit = &pages.credit;
             match credit.compare_exchange(1, 2, Acquire, Relaxed) {
                 Ok(_) => return Credit::Walk,
@@ -812,7 +824,7 @@ impl<'a> K2Access<'a> {
 
 impl WalkArmPolicy for K2Attempt<'_> {
     fn choose(&self, start: u64, end: u64, armed: bool) -> WalkArmChoice {
-        let K2Access { totals, cap, pages, .. } = self.access;
+        let K2Access { totals, cap, epoch, pages, legacy } = self.access;
         if armed {
             let full = pages.is_some_and(FaultedPages::full);
             if full { cap.hit(); }
@@ -822,7 +834,10 @@ impl WalkArmPolicy for K2Attempt<'_> {
             }
         }
         if let Some(pages) = pages && let Some(address) = pages.known(start, end) {
-            if armed { pages.cached_faults.fetch_add(1, Relaxed); }
+            if armed {
+                if legacy { K2Totals::increment(&totals.fault, epoch); }
+                else { pages.cached_faults.fetch_add(1, Relaxed); }
+            }
             return WalkArmChoice::KnownFault(address);
         }
         if !armed { return WalkArmChoice::Copy; }
@@ -839,7 +854,7 @@ impl WalkArmPolicy for K2Attempt<'_> {
     }
 
     fn completed(&self, armed: bool, result: Result<(), u64>) {
-        let K2Access { totals, cap, epoch, pages } = self.access;
+        let K2Access { totals, cap, epoch, pages, legacy } = self.access;
         let failed = result.is_err();
         let recorded = match self.credit.replace(Credit::None) {
             Credit::None => true,
@@ -857,7 +872,7 @@ impl WalkArmPolicy for K2Attempt<'_> {
             pages.record(address, cap);
         }
         if armed {
-            if result.is_ok() && let Some(pages) = pages {
+            if result.is_ok() && !legacy && let Some(pages) = pages {
                 pages.read_ok.fetch_add(1, Relaxed);
             } else {
                 let counter = if result.is_ok() { &totals.read_ok } else { &totals.fault };
@@ -877,6 +892,7 @@ struct CopyFailure {
 struct Memory<'a> {
     mapping: u64,
     k2: Option<K2Access<'a>>,
+    legacy: bool,
     tracking: Option<(&'a Pool, ReadSite)>,
     _lifetime: std::marker::PhantomData<&'a ()>,
     #[cfg(test)]
@@ -885,21 +901,23 @@ struct Memory<'a> {
 
 impl<'a> Memory<'a> {
     fn current() -> Self {
-        Self { mapping: crate::mem::MAP_GEN.load(Acquire), k2: None, tracking: None, _lifetime: std::marker::PhantomData,
+        Self { mapping: crate::mem::MAP_GEN.load(Acquire), k2: None, legacy: false, tracking: None, _lifetime: std::marker::PhantomData,
             #[cfg(test)] fixture: None }
     }
 
     #[cfg(test)]
     fn fixture(copy: &'a dyn Fn(u64, &mut [u8]) -> Option<()>) -> Self {
-        Self { mapping: 0, k2: None, tracking: None, _lifetime: std::marker::PhantomData, fixture: Some(copy) }
+        Self { mapping: 0, k2: None, legacy: false, tracking: None, _lifetime: std::marker::PhantomData, fixture: Some(copy) }
     }
+
+    fn with_legacy(self, legacy: bool) -> Self { Self { legacy, ..self } }
 
     fn for_site(&self, pool: &'a Pool, site: ReadSite) -> Self {
         Self { tracking: Some((pool, site)), ..*self }
     }
 
     fn with_armed(&self, pool: &'a Pool, epoch: u64, pages: Option<&'a FaultedPages>) -> Self {
-        let k2 = K2Access { totals: &pool.totals.k2, cap: &pool.faulted_pages_cap, epoch, pages };
+        let k2 = K2Access { totals: &pool.totals.k2, cap: &pool.faulted_pages_cap, epoch, pages, legacy: self.legacy };
         Self { k2: Some(k2), ..*self }
     }
 
@@ -909,7 +927,7 @@ impl<'a> Memory<'a> {
         let sample = reader::PacketRead::start(self.tracking.map(|(_, site)| site as usize), bytes.len());
         let result = if let Some(k2) = self.k2 {
             observation.clock = reader::sample_k2_clock();
-            let result = crate::mem::copy_checked_walk_armed(address, bytes, self.mapping, &k2.attempt(), observation);
+            let result = crate::mem::copy_checked_walk_armed(address, bytes, self.mapping, self.legacy, &k2.attempt(), observation);
             reader::packet_optional_pairs(observation.pairs);
             if observation.armed && observation.pairs != 0 {
                 let [protect, policy, copy] = observation.timing;
@@ -1204,9 +1222,9 @@ impl Pool {
             producer.next = (offset + 1) % PENDING;
             producer.serial = producer.serial.wrapping_add(1);
             walk.serial = producer.serial;
-            if walk.armed_ro_reads {
+            if walk.armed_ro_reads && !walk.legacy_reads {
                 let clock = reader::SiteClock::start(site_timers(walk.epoch));
-                slot.faulted_pages.clear();
+                slot.pages().clear();
                 if let Some(clock) = clock {
                     self.totals.profile.faulted_init_ticks.fetch_add(clock.finish(), Relaxed);
                 }
@@ -1562,7 +1580,8 @@ fn read_run(pool: &Pool, memory: &Memory, walk: &Walk, rbp: u64, ord: u32, snaps
     let root_length_site = ReadSite::RootLength as usize;
     let length_before = reader::packet_site_armed(root_length_site);
     let packed_armed = Cell::new(0);
-    let root = read_root(pool, memory, walk, material, state, [vs_root, ps_root], &packed_armed);
+    let root = read_root(pool, memory, walk, material, state,
+        if memory.legacy { [None; 2] } else { [vs_root, ps_root] }, &packed_armed);
     profile.root_length_armed = reader::packet_site_armed(root_length_site) - length_before;
     profile.packed_armed = packed_armed.get();
     profile.armed = reader::packet_read_counts().1 > armed_before;
@@ -1674,11 +1693,36 @@ pub(super) fn walk_open(section: u64, draw: u64, context: u64, rsp: u64) {
     let Some(pool) = POOL.get() else { return; };
     pool.totals.profile.open_calls.fetch_add(1, Relaxed);
     let mut profile = CallerTiming::new(active, true);
+    let settings = ACTIVE.load(Relaxed);
+    let memory = Memory::current().with_legacy(settings & LEGACY_READS != 0);
+    if memory.legacy && armed_ro_reads(settings, active) {
+        walk_open_legacy(pool, memory, active, section, draw, context, rsp, &mut profile);
+    } else {
+        walk_open_from(pool, memory, active, section, draw, context, rsp, None, &mut profile);
+    }
+}
+
+#[inline(never)]
+fn walk_open_legacy(
+    pool: &Pool, memory: Memory<'_>, active: u64, section: u64, draw: u64, context: u64, rsp: u64,
+    profile: &mut CallerTiming,
+) {
+    let clock = reader::SiteClock::start(site_timers(active));
+    let mut pages = FaultedPages::new();
+    if let Some(clock) = clock {
+        pool.totals.profile.faulted_init_ticks.fetch_add(clock.finish(), Relaxed);
+    }
+    walk_open_from(pool, memory, active, section, draw, context, rsp, Some(&mut pages), profile);
+}
+
+fn walk_open_from(
+    pool: &Pool, memory: Memory<'_>, active: u64, section: u64, draw: u64, context: u64, rsp: u64,
+    legacy_pages: Option<&mut FaultedPages>, profile: &mut CallerTiming,
+) {
     let armed_ro_reads = armed_ro_reads(ACTIVE.load(Relaxed), active);
-    let memory = Memory::current();
     let (producer, encoder, cb, bounds) = {
         // Every refused precheck exits before a walk is admitted.
-        let probe = if armed_ro_reads { memory.with_armed(pool, active, None) } else { memory };
+        let probe = if armed_ro_reads { memory.with_armed(pool, active, legacy_pages.as_deref()) } else { memory };
         if !probe.read::<4>(draw, 0x20).is_some_and(|kind| dword(&kind, 0) == 0) { return; }
         let Some(producer) = super::span::producer() else { return; };
         let Some(encoder) = probe.u64(context, 0) else { return; };
@@ -1697,17 +1741,26 @@ pub(super) fn walk_open(section: u64, draw: u64, context: u64, rsp: u64) {
         let pass = reaching_pass(state.pass, state.pass_epoch == active, encoder);
         let settings = ACTIVE.load(Relaxed);
         if settings & WINDOW_BITS != active { return; }
+        let read_values = |probe: &Memory| read_open(pool, probe, crate::jobidle::image_base(), context,
+            encoder, pass, settings & PRESET_SWITCH != 0);
+        let before_reserve = memory.legacy.then(|| {
+            let probe = if armed_ro_reads { memory.with_armed(pool, active, legacy_pages.as_deref()) } else { memory };
+            read_values(&probe)
+        });
         let opened = pool.reserve(index, state, Walk {
             epoch: active, producer, caller_rva: if state.pass_epoch == active { state.pass.bind_rva } else { 0 },
             cb, encoder, context, section, frame, bounds,
-            pass_serial: pass.map_or(0, |pass| pass.serial), armed_ro_reads, ..Default::default()
+            pass_serial: pass.map_or(0, |pass| pass.serial), armed_ro_reads, legacy_reads: memory.legacy, ..Default::default()
         });
         if let Some(id) = opened {
             let slot = &pool.slots[id];
+            if let Some(pages) = legacy_pages {
+                // The producer owns the unpublished slot. Both lists
+                // consist entirely of atomics and own no resources.
+                unsafe { slot.faulted_pages.get().write(std::ptr::read(pages)); }
+            }
             let walk = unsafe { (*slot.walk.get()).assume_init_mut() };
-            let probe = slot.read_memory(pool, walk, memory);
-            let values = read_open(pool, &probe, crate::jobidle::image_base(), context, encoder, pass,
-                settings & PRESET_SWITCH != 0);
+            let values = before_reserve.unwrap_or_else(|| read_values(&slot.read_memory(pool, walk, memory)));
             walk.values = values;
             pool.totals.opened.fetch_add(1, Relaxed);
             let caller_rva = if state.pass_epoch == active { state.pass.bind_rva } else { 0 };
@@ -1771,11 +1824,13 @@ fn read_header_from(
     let retain_failure = |failure: &CopyFailure| {
         if failed.get().is_none() { failed.set(Some(failure.address)); }
     };
-    let result = super::readers::packet_header_snapshot(at, stage,
-        &|a, bytes| header.copy(a, bytes).inspect_err(retain_failure).ok(),
-        &|a, bytes| declaration.copy(a, bytes).inspect_err(retain_failure).ok(),
-        &|a, bytes| declaration.probe(a, bytes),
-    );
+    let fixed = |a, bytes: &mut [u8]| header.copy(a, bytes).inspect_err(retain_failure).ok();
+    let fields = |a, bytes: &mut [u8]| declaration.copy(a, bytes).inspect_err(retain_failure).ok();
+    let result = if memory.legacy {
+        super::readers::packet_header(at, stage, &fixed, &fields)
+    } else {
+        super::readers::packet_header_snapshot(at, stage, &fixed, &fields, &|a, bytes| declaration.probe(a, bytes))
+    };
     if let Ok(value) = result {
         let count = usize::from(value.pair_count);
         if count > pool.pair_list_cap.peak.load(Relaxed) { pool.pair_list_cap.see(count); }
@@ -1815,13 +1870,13 @@ pub(super) fn member(cb: u64, draw: u64, bit: u64, frame: u64, offset: u32, modi
         pool.totals.members.fetch_add(1, Relaxed);
         if let Some(caller) = pool.caller(walk.caller_rva) { caller.members.fetch_add(1, Relaxed); }
         let memory = slot.read_memory(pool, walk, Memory::current());
-        let snapshot = frame.checked_sub(0xa8).and_then(|at| memory.read::<0x58>(at, 0));
+        let snapshot = (!walk.legacy_reads).then(|| frame.checked_sub(0xa8).and_then(|at| memory.read::<0x58>(at, 0))).flatten();
         let trackers = read_trackers(&memory, frame, snapshot.as_ref());
         if trackers.is_err() || trackers.ok() != walk.trackers || walk.run_count == 0 {
             let _cost = PacketTimer::start(Phase::PacketRun, active);
             let mut trace = RunProfile::default();
             let run = trackers.map_or_else(Run::unread, |trackers|
-                read_run(pool, &memory, walk, frame, trackers[0], snapshot.as_ref(), true, &mut trace));
+                read_run(pool, &memory, walk, frame, trackers[0], snapshot.as_ref(), !walk.legacy_reads, &mut trace));
             walk.header_profile.note(trace, &run);
             for check in run.header_checks.into_iter().flatten() {
                 pool.header_checks[check as usize].fetch_add(1, Relaxed);
@@ -2514,7 +2569,7 @@ fn try_match(pool: &Pool, id: usize, walk: &Walk, batch: &mut PendingBatch,
     pool.totals.hash_equal.fetch_add(1, Relaxed);
     // Acceptance holds the entire initialized slice exclusively until publication.
     let members = unsafe { std::slice::from_raw_parts_mut(members.as_mut_ptr().cast::<Member>(), members.len()) };
-    settle_members(pool, members, memory, true);
+    settle_members(pool, members, memory, !walk.legacy_reads);
     // Only a verified span can make another verified span ambiguous.
     let mut next = batch.first;
     let mut overlaps = false;
@@ -2746,7 +2801,7 @@ fn find_draw<'a>(
 
 fn with_draw<T>(at: u64, lookup: DrawLookup, hint: Option<DrawHint>, use_draw: impl FnOnce(DrawHit<'_>) -> T) -> Option<T> {
     with_current_draw(at, epoch(), lookup, hint, |pool, walk, pages| {
-        let memory = Memory::current();
+        let memory = Memory::current().with_legacy(walk.legacy_reads);
         let memory = if pages.is_some() { memory.with_armed(pool, walk.epoch, pages) } else { memory };
         span_hash(&memory, walk.bounds.cursor, walk.span_end)
     }, use_draw)
@@ -2830,8 +2885,8 @@ pub(in crate::gpu) fn begin_draw(at: u64, worker: bool) -> Option<DrawScope> {
     if active == 0 { return None; }
     let _cost = PacketTimer::start(Phase::PacketBegin, active);
     let draw_hint = with_draw(at, DrawLookup::Begin { worker }, None,
-        |hit| (hit.member.consumed.load(Acquire) == 0).then_some(hit.hint)).flatten()?;
-    let current = Lower { at, draw_hint: Some(draw_hint), compared: false, operands: None, initiator: None, decoded: None, bind: [Bind::Absent; 2] };
+        |hit| (hit.member.consumed.load(Acquire) == 0).then(|| (!hit.walk.legacy_reads).then_some(hit.hint))).flatten()?;
+    let current = Lower { at, draw_hint, compared: false, operands: None, initiator: None, decoded: None, bind: [Bind::Absent; 2] };
     Some(DrawScope(LOWER.with(|lower| lower.replace(Some(current)))))
 }
 
@@ -3116,15 +3171,24 @@ fn compare_member(pool: &Pool, walk: &Walk, member: &Member, run: &Run, lower: L
     }
     let words = lower.operands.and_then(|operands| operands.words);
     let cull_loss = uses_compacted_indices(walk.values.compacted_indices, draw.index, words);
+    if walk.legacy_reads {
+        note_bindings(pool, lower.bind, run, cull_loss);
+        pool.totals.handed_over.fetch_add(1, Relaxed);
+    }
     let verdict = {
         let _cost = PacketTimer::start(Phase::PacketCompare, walk.epoch);
         fields(pool, walk, member, run, lower, draw, pages)
     };
     // The successful claimant has exclusive write access until publication.
-    unsafe {
-        *member.handover.get() = Some(HandoverOutcome { bindings: lower.bind, cull_loss, readable: verdict.readable });
+    if walk.legacy_reads {
+        member.consumed.store(verdict.member_flags(), Release);
+        note_member_readability(pool, walk.caller_rva, verdict.readable);
+    } else {
+        unsafe {
+            *member.handover.get() = Some(HandoverOutcome { bindings: lower.bind, cull_loss, readable: verdict.readable });
+        }
+        member.consumed.store(verdict.member_flags(), Release);
     }
-    member.consumed.store(verdict.member_flags(), Release);
     true
 }
 
@@ -3491,7 +3555,7 @@ pub(in crate::gpu) fn consume_bindings(
         if root.guards.contains(&Guard::Stale) || !root.guards.contains(&Guard::Consumed) { return; }
         let same_generation = forward_at_wait == crate::gpu::forward::generation();
         let stages = [(Some(vs), waited_vs.filter(|_| same_generation)), (ps, waited_ps.filter(|_| same_generation))];
-        let memory = Memory::current().for_site(pool, ReadSite::BindDestination);
+        let memory = Memory::current().with_legacy(walk.legacy_reads).for_site(pool, ReadSite::BindDestination);
         let memory = if pages.is_some() { memory.with_armed(pool, walk.epoch, pages) } else { memory };
         // TRACE-5A Â§2: the proven constants slices and the captured 0x2d0-byte resource table.
         for (i, (bit, regions)) in [(1, &[(0x2a0, 16), (0x978, 4)][..]), (8, &[(0, 0x2d0)][..])]
@@ -3577,9 +3641,46 @@ impl WalkTallies {
 }
 
 fn note_bindings(pool: &Pool, bindings: [Bind; 2], run: &Run, cull_loss: bool) {
-    let mut tally = WalkTallies::default();
-    tally.bindings(bindings, run, cull_loss);
-    tally.flush_bindings(pool);
+    let root = run.root.and_then(|root| {
+        if root.guards.contains(&Guard::Stale) { return Err(Gap::RootStale); }
+        root.guards.contains(&Guard::Consumed).then_some(root).ok_or(Gap::Read)
+    });
+    if let Ok(root) = root {
+        pool.bind_counts[0].0.fetch_add(1, Relaxed);
+        if pool.root_address.compare_exchange(0, root.address, Relaxed, Relaxed).is_ok() {
+            pool.root_words.store(u64::from(root.words[0]) | (u64::from(root.words[1]) << 32), Relaxed);
+        }
+        for (i, (bit, value)) in [1, 8].into_iter().zip(bindings).enumerate() {
+            if root.selection.is_ok_and(|selection| selection & (1 << bit) == 0) { continue; }
+            let row = match value {
+                Bind::Guest => {
+                    pool.bind_methods[0].fetch_add(1, Relaxed);
+                    1
+                }
+                Bind::Overlay => {
+                    pool.bind_methods[1].fetch_add(1, Relaxed);
+                    1
+                }
+                Bind::NeedsWait | Bind::Absent if root.selection.is_ok() => 2,
+                Bind::NeedsWait | Bind::Absent => 3,
+                Bind::Unreadable => 3,
+                Bind::Different => 4,
+            };
+            let (members, destinations) = &pool.bind_counts[row];
+            members.fetch_add(1, Relaxed);
+            destinations.fetch_add(1, Relaxed);
+            if root.destinations[i].is_none() && row == 2 {
+                destinations.fetch_sub(1, Relaxed);
+            }
+        }
+    } else {
+        pool.bind_counts[6].0.fetch_add(1, Relaxed);
+    }
+    if cull_loss {
+        let (members, destinations) = &pool.bind_counts[5];
+        members.fetch_add(1, Relaxed);
+        destinations.fetch_add(1, Relaxed);
+    }
 }
 
 fn tally_completed_walk(pool: &Pool, rva: u32, members: &[MaybeUninit<Member>], runs: &[MaybeUninit<Run>]) {
@@ -3695,7 +3796,7 @@ mod tests {
         totals.reset(FIXTURE_EPOCH);
         let pages = FaultedPages::new();
         let cap = Cap::new();
-        let access = K2Access { totals: &totals, cap: &cap, epoch: FIXTURE_EPOCH, pages: Some(&pages) };
+        let access = K2Access { totals: &totals, cap: &cap, epoch: FIXTURE_EPOCH, pages: Some(&pages), legacy: false };
         let host_copies = std::cell::Cell::new(0);
         let run = |access: &K2Access, start, len, protected, outcome| {
             let mut observation = WalkCopyObservation::default();
@@ -3769,7 +3870,7 @@ mod tests {
         totals.reset(FIXTURE_EPOCH);
         let cap = Cap::new();
         let pages = FaultedPages::new();
-        let access = K2Access { totals: &totals, cap: &cap, epoch: FIXTURE_EPOCH, pages: Some(&pages) };
+        let access = K2Access { totals: &totals, cap: &cap, epoch: FIXTURE_EPOCH, pages: Some(&pages), legacy: false };
         totals.budget.store((FIXTURE_EPOCH << 32) | u64::from((FAULT_BUDGET - 1) * (K2Totals::FAULT_UNIT + 1)), Relaxed);
         let read = access.attempt();
         for _ in 0..3 {
@@ -3794,7 +3895,7 @@ mod tests {
         totals.reset(FIXTURE_EPOCH);
         let cap = Cap::new();
         let pages = FaultedPages::new();
-        let access = K2Access { totals: &totals, cap: &cap, epoch: FIXTURE_EPOCH, pages: Some(&pages) };
+        let access = K2Access { totals: &totals, cap: &cap, epoch: FIXTURE_EPOCH, pages: Some(&pages), legacy: false };
         std::thread::scope(|scope| {
             for worker in 0..4 {
                 scope.spawn(move || {
@@ -4375,7 +4476,7 @@ mod tests {
         pool.producer(1, true, |index, producer| {
             let walk = Walk { armed_ro_reads: true, ..Default::default() };
             let id = pool.reserve(index, producer, walk).unwrap();
-            let pages = &pool.slots[id].faulted_pages;
+            let pages = pool.slots[id].pages();
             pages.record(0x2000, &pool.faulted_pages_cap);
             pages.record(0x4000, &pool.faulted_pages_cap);
             pool.release(id);
@@ -4454,6 +4555,61 @@ mod tests {
             assert_eq!(read_run(&pool, &memory, &walk, frame, 1, snapshot.as_ref(), true, &mut RunProfile::default()),
                 read_run(&pool, &memory, &walk, frame, 1, None, false, &mut RunProfile::default()));
         }
+    }
+
+    #[test]
+    fn k2_and_legacy_reads_agree_on_a_complete_fixture_walk() {
+        let mut bytes = [0; 0x8000];
+        let frame = 0x3000;
+        for (at, value) in [
+            (frame - 0x58, 0x6000u64), (frame - 0x78, 0x5100), (frame - 0x70, 0x5200),
+            (0x5210, 0x5300), (0x5300, 0x6400), (0x4040, 0x6000), (0x4038, 0x6300),
+            (0x11d0, 0x7000), (0x2118, 0x7000), (0x7008, 0x7400), (0x7010, 0x6f00), (0x7028, 0x7060),
+        ] {
+            bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        for (at, value) in [
+            (frame - 0x5c, 1u32), (0x7000, 0x3433_3231), (0x7004, 0x18),
+            (0x7040, 0x100), (0x7044, 0x100), (0x7068, 0x2d5),
+        ] {
+            bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        bytes[0x7058] = 0x30;
+        bytes[0x705a] = 2;
+        let copy = |at: u64, out: &mut [u8]| {
+            let start = at as usize;
+            out.copy_from_slice(bytes.get(start..start.checked_add(out.len())?)?);
+            Some(())
+        };
+        let measure = |legacy| {
+            let pool = Pool::new();
+            let walk = Walk { encoder: 0x1000, cb: 0x2000, section: 0x4000, legacy_reads: legacy, values: OpenValues {
+                pass: Ok(PassSlot { depth: 1, bind_rva: SPOT, ..Default::default() }),
+                raster: [Ok(raster_value(Raster::default())); 3],
+                preset: Ok(()), stencil: Ok(None), polygon: Ok(0), ..Default::default()
+            }, ..Default::default() };
+            let memory = Memory::fixture(&copy).with_legacy(legacy);
+            let frame = frame as u64;
+            let snapshot = (!legacy).then(|| memory.read::<0x58>(frame - 0xa8, 0)).flatten();
+            let run = read_run(&pool, &memory, &walk, frame, 1, snapshot.as_ref(), !legacy, &mut RunProfile::default());
+            let member = |offset| {
+                let base = argument_base_from(&memory, walk.section, frame, snapshot.as_ref());
+                Member { base, offset, record: argument_words(&memory, base, offset), ..fixture_member(1, 0) }
+            };
+            let mut members = [member(0), member(20)];
+            settle_members(&pool, &mut members, &memory, !legacy);
+            let lower = Lower { at: 1, draw_hint: None, compared: false, operands: None, initiator: None,
+                decoded: None, bind: [Bind::Absent; 2] };
+            let draw = DrawEvidence::cached(None);
+            let settled = members.each_ref().map(|member| member.settled);
+            let readable = members.each_ref().map(|member| fields(&pool, &walk, member, &run, lower, draw, None).readable);
+            (run, settled, readable)
+        };
+        let result = measure(false);
+        assert!(result.0.stages[0].unwrap().unwrap().complete);
+        assert_eq!(result.1, [Ok(()); 2]);
+        assert_eq!(result.2, [Ok(()); 2]);
+        assert_eq!(result, measure(true));
     }
 
     #[test]

@@ -1138,6 +1138,10 @@ fn poll_control(path: &Path, state: &mut ControlPoll) {
                     (Some("arm"), Some(label), Some(intervals), Some("reader_proof=1"), None) => {
                         npass::arm_with_reader_proof(label, intervals, true).map_err(Into::into)
                     }
+                    (Some("arm"), Some(label), Some(intervals), Some(sites @ ("draw_sites=0" | "draw_sites=1")), None) => {
+                        let enabled = sites == "draw_sites=1";
+                        npass::arm_with_draw_sites(label, intervals, enabled).map_err(Into::into)
+                    }
                     (Some("switch"), Some(name), Some(value), None, None) => {
                         npass::switch(name, value).map_err(Into::into)
                     }

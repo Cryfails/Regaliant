@@ -807,10 +807,10 @@ sysv! {
     fn sceAgcDcbDrawIndexIndirect(cb: u64, offset: u32, modifier: u64) -> u64 {
         draw_index_indirect(cb, offset, modifier)
     }
-    fn draw_index_indirect_identified(cb: u64, offset: u32, modifier: u64, bit: u64) -> u64 {
+    fn draw_index_indirect_identified(cb: u64, offset: u32, modifier: u64, bit: u64, guest_rbp: u64) -> u64 {
         let packet = draw_index_indirect(cb, offset, modifier);
         if packet != 0 {
-            crate::gpu::native_pass::indexed_issue(cb, packet, bit);
+            crate::gpu::native_pass::indexed_issue(cb, packet, bit, guest_rbp);
         }
         packet
     }
@@ -1059,24 +1059,31 @@ fn draw_index_indirect(cb: u64, offset: u32, modifier: u64) -> u64 {
     emit(cb, &[hdr(op::DRAW_INDEX_INDIRECT, 4, DCB), offset, 0, 0, draw_initiator(modifier, 0)])
 }
 
-// The known title wrapper tail-jumps to this import. Save the set bit before
-// the Rust prologue can reuse r12. Other callers keep the original entry.
+// The known title wrapper tail-jumps to this import. Save the bit and walk
+// frame before the Rust prologue can reuse r12 or rbp. Other callers keep
+// the original entry and its argument registers.
+const INDEXED_WITNESS_BITS: u32 = crate::gpu::native_pass::WITNESSES | crate::gpu::native_pass::ADMISSION;
+const INDEXED_ENTRY_BITS: u32 = INDEXED_WITNESS_BITS | crate::gpu::native_pass::PACKET_WALKS;
+const _: () = assert!(crate::gpu::native_pass::PACKET_WALKS > INDEXED_WITNESS_BITS);
 #[unsafe(naked)]
 unsafe extern "sysv64" fn draw_index_indirect_entry(_: u64, _: u32, _: u64) -> u64 {
     std::arch::naked_asm!(
         "mov eax, dword ptr [rip + {gate}]",
-        "and eax, {witnesses}",
+        "and eax, {entry_bits}",
+        // The packet bit is above both witness bits. Otherwise both witness bits are required.
         "cmp eax, {witnesses}",
-        "jne 2f",
+        "jb 2f",
         "mov rax, qword ptr [rip + {caller}]",
         "cmp [rsp], rax",
         "jne 2f",
         "mov rcx, r12",
+        "mov r8, rbp",
         "jmp {identified}",
         "2:",
         "jmp {original}",
         gate = sym crate::gpu::native_pass::GATE,
-        witnesses = const { crate::gpu::native_pass::WITNESSES | crate::gpu::native_pass::ADMISSION },
+        entry_bits = const INDEXED_ENTRY_BITS,
+        witnesses = const INDEXED_WITNESS_BITS,
         caller = sym crate::gpu::native_pass::INDEXED_ISSUE_RETURN,
         identified = sym draw_index_indirect_identified,
         original = sym sceAgcDcbDrawIndexIndirect,
@@ -1141,6 +1148,56 @@ pub fn register(r: &mut Registry) {
 #[cfg(test)]
 mod native_writer_tests {
     use super::*;
+
+    #[test]
+    fn native_pass_unarmed_draw_entry_keeps_original_arguments() {
+        use iced_x86::{Decoder, DecoderOptions, Mnemonic, Register};
+
+        // The cold prefix writes only EAX, then jumps straight to the original import.
+        let entry = draw_index_indirect_entry as *const u8;
+        let bytes = unsafe { std::slice::from_raw_parts(entry, 32) };
+        let mut decoder = Decoder::with_ip(64, bytes, entry as u64, DecoderOptions::NONE);
+        for mnemonic in [Mnemonic::Mov, Mnemonic::And, Mnemonic::Cmp] {
+            let instruction = decoder.decode();
+            assert_eq!(instruction.mnemonic(), mnemonic);
+            assert_eq!(instruction.op0_register(), Register::EAX);
+        }
+        let branch = decoder.decode();
+        assert_eq!(branch.mnemonic(), Mnemonic::Jb);
+        let original = branch.near_branch_target() as *const u8;
+        let jump = Decoder::with_ip(64, unsafe { std::slice::from_raw_parts(original, 5) },
+            original as u64, DecoderOptions::NONE).decode();
+        assert_eq!(jump.mnemonic(), Mnemonic::Jmp);
+        assert_eq!(jump.near_branch_target(), sceAgcDcbDrawIndexIndirect as *const () as u64);
+
+        // Run the actual tail jump with the boot-default gate in a fresh process.
+        const CHILD: &str = "NPASS_UNARMED_DRAW_ENTRY_FIXTURE";
+        if std::env::var_os(CHILD).is_none() {
+            let (_, test) = concat!(module_path!(), "::native_pass_unarmed_draw_entry_keeps_original_arguments")
+                .split_once("::").unwrap();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--nocapture"]).env(CHILD, "1")
+                .env_remove("DS_INDIRECT_TRACE").output().unwrap();
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stdout));
+            return;
+        }
+        assert_eq!(crate::gpu::native_pass::GATE.load(std::sync::atomic::Ordering::Relaxed), 0);
+        let mut words = [0u32; 10];
+        let bottom = words.as_mut_ptr() as u64;
+        let top = bottom + 40;
+        let mut cb = [bottom, top, bottom, top, 0, 0, 0];
+        let cb_address = cb.as_mut_ptr() as u64;
+        let offset = 0x1234_5678;
+        let opaque = 0x100;
+        let no_opaque = opaque | (1 << 32);
+        unsafe {
+            assert_eq!(draw_index_indirect_entry(cb_address, offset, opaque), bottom);
+            assert_eq!(draw_index_indirect_entry(cb_address, offset, no_opaque), bottom + 20);
+        }
+        assert_eq!(cb[2], top);
+        let header = hdr(op::DRAW_INDEX_INDIRECT, 4, DCB);
+        assert_eq!(words, [header, offset, 0, 0, 0x20, header, offset, 0, 0, 0]);
+    }
 
     #[test]
     fn side_effect_packets_are_classified_with_an_unknown_target() {

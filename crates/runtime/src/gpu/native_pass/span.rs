@@ -23,8 +23,9 @@ const LIFETIMES: u32 = 2;
 pub(crate) const WITNESSES: u32 = 4;
 const HANDOVER: u32 = 8;
 pub(crate) const ORDER_WALKS: u32 = 16;
-pub(crate) const ACTIVE_WALKS: u32 = !31;
-const ONE_WALK: u32 = 32;
+pub(crate) const PACKET_WALKS: u32 = 32;
+const ONE_WALK: u32 = 64;
+pub(crate) const ACTIVE_WALKS: u32 = !(ONE_WALK - 1);
 const PROBES: usize = 16;
 const MAX_SUBMIT_ENTRIES: u32 = 64;
 const OPEN_CAP: usize = 4096;
@@ -1298,7 +1299,7 @@ pub(super) fn note_indirect_range(epoch: u64, section: u64, draw: super::readers
 
 /// Called by the existing indexed-indirect import only for the selected
 /// child. The title's r12 identifies the bit without using the draw operand.
-pub(crate) fn indexed_issue(cb: u64, packet: u64, bit: u64) {
+pub(crate) fn indexed_issue(cb: u64, packet: u64, bit: u64, _guest_rbp: u64) {
     let Some(book) = BOOK.get() else { return };
     let Ok(bit) = u16::try_from(bit) else { return };
     let Some(producer) = producer() else { return };

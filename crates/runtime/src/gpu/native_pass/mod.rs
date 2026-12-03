@@ -190,7 +190,10 @@ pub(crate) fn set_level(level: u64) -> Result<(), LevelError> {
         } else {
             static DEFAULTS_LOGGED: AtomicBool = AtomicBool::new(false);
             if !DEFAULTS_LOGGED.swap(true, Ordering::Relaxed) {
-                for row in direct::record::DEFAULTS {
+                let mut defaults = direct::record::DEFAULTS;
+                defaults[direct::record::DefaultState::DepthClip as usize].source =
+                    direct::record::DefaultSource::Unreadable("depth_clip_card_order_pending");
+                for row in defaults {
                     crate::info!("{}", direct::counts::default_line(row));
                 }
             }

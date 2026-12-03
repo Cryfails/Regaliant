@@ -5007,6 +5007,11 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, compariso
         .max_by_key(|caller| load(&caller.members)).map_or(0, |caller| load(&caller.rva) - 1);
     let view = view.map_or_else(|| "unavailable".into(), |view| view.to_string());
     let lane_7b = pool.lane_7b.load(Relaxed);
+    if lane_7b & (CLIP_CHECK | CLIP_BAD_IMAGE) == CLIP_CHECK {
+        use super::direct::{counts, record};
+        let row = record::DEFAULTS[record::DefaultState::DepthClip as usize];
+        let _ = writeln!(out, "{} label={label}", counts::default_line(row));
+    }
     if lane_7b & CLIP_CHECK != 0 { pool.clip_checks.render(out, label, &view); }
     if lane_7b & CLIP_HOOKS != 0 { pool.clip_checks.render_hooks(out, label); }
     if lane_7b & VIEWPORT_BIND != 0 {

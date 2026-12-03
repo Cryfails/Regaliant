@@ -455,7 +455,7 @@ mod tests {
             image[..guest.len()].copy_from_slice(&guest);
             let mut patcher = Patcher {
                 image, base: code.0 as u64, tls_slot_disp: 0, tramp_base: code.0 as u64 + 64,
-                tramp, tramp_used: 0, hook_allocator: None,
+                tramp, tramp_used: 0, hook_allocator: None, native_arena: None,
             };
             patcher.hook_group(&[(0, guest.len() as u64)], &[GatedHook {
                 rva: 8, len: 5, arg: 0,

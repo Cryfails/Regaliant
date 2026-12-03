@@ -976,6 +976,39 @@ mod observe_tests {
         assert_eq!(NATIVE.load(Ordering::Relaxed), 0);
         assert_eq!(LEGACY.load(Ordering::Relaxed), 1);
     }
+
+    #[test]
+    fn native_pass_title_fix_owns_the_last_arena_bytes() {
+        use crate::patch::{GatedHandler, GatedHook, Patcher};
+
+        extern "sysv64" fn handler(_: *const u64, _: u32) {}
+
+        let mut image = [0x90; 32];
+        let mut trampoline = [0; 256];
+        let mut patcher = Patcher {
+            image: &mut image, base: 0x1000, tls_slot_disp: 0, tramp_base: 0x2000,
+            tramp: &mut trampoline, tramp_used: 0, hook_allocator: Some(0x2800), native_arena: None,
+        };
+        let ranges = [(0, 32)];
+        let title = |p: &mut Patcher| {
+            // The insertion, five displaced bytes and its jump fill the arena.
+            p.insert(0, &ranges, &[0x90; 246]).unwrap();
+            assert_eq!(p.arena_usage(), (256, 0));
+            (1, 1)
+        };
+        let native = |p: &mut Patcher| {
+            assert_eq!(p.image[0], 0xe9);
+            let site = |rva| GatedHook {
+                rva, len: 5, handler: GatedHandler::Registers(handler), arg: 0, gate: None, timing: None,
+            };
+            let failed = p.hook_group(&ranges, &[site(8), site(16)]).unwrap_err();
+            assert_eq!(failed, (8, "trampoline space exhausted".into()));
+            assert_eq!(&p.image[8..21], &[0x90; 13]);
+            assert_eq!(p.arena_usage(), (256, 0));
+        };
+        install_title_then_native(&mut patcher, title, Some(native));
+    }
+
 }
 
 const NATIVE_PASS_SITES: [(u64, usize, u64); 2] = [
@@ -1165,6 +1198,43 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
         crate::gpu::native_observe::upper::prepare_callers(p.base, p.image, ranges);
     }
     let native = crate::gpu::native_pass::requested_at_boot().then(|| prepare_native_pass(p.image_view()));
+    let native_boot = native.is_some();
+    install_title_then_native(p, |p| apply_title_fixes(p, ranges, observe_boot, native_boot),
+        native.map(|result| move |p: &mut crate::patch::Patcher| match result {
+            Ok(plan) => install_native_pass(p, ranges, plan),
+            Err((rva, reason)) => crate::gpu::native_pass::reject_site(rva, reason),
+        }));
+    crate::gpu::native_pass::finish_startup_handover();
+    // The idle job workers' sleep needs all three of its hooks.
+    if (1..=3).all(|i| APPLIED[i].load(Ordering::Relaxed)) {
+        crate::jobidle::enable();
+    }
+    // Raw mouse look needs both of its hooks.
+    if (4..=5).all(|i| APPLIED[i].load(Ordering::Relaxed)) {
+        crate::camhook::enable();
+    }
+}
+
+fn install_title_then_native(
+    p: &mut crate::patch::Patcher,
+    install_titles: impl FnOnce(&mut crate::patch::Patcher) -> (usize, usize),
+    install_native: Option<impl FnOnce(&mut crate::patch::Patcher)>,
+) {
+    let (expected, installed) = install_titles(p);
+    let (arena_used, arena_free) = p.arena_usage();
+    crate::info!("TITLEFIX expected={expected} installed={installed} arena_used={arena_used} arena_free={arena_free}");
+    if let Some(install_native) = install_native {
+        p.begin_native_arena();
+        install_native(p);
+        p.finish_native_arena();
+    }
+}
+
+fn apply_title_fixes(
+    p: &mut crate::patch::Patcher, ranges: &[(u64, u64)], observe_boot: bool, native_boot: bool,
+) -> (usize, usize) {
+    let mut expected = 0;
+    let mut installed = 0;
     let mut sites = Vec::new();
     for (i, f) in FIXES.iter().enumerate() {
         let (observe, legacy, mut site) = match &f.change {
@@ -1185,11 +1255,12 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
             }
             _ => (false, selected(f.only_with), None),
         };
-        let handover_init = f.offset == 0x1d0a4fb && crate::gpu::native_pass::requested_at_boot();
+        let handover_init = f.offset == 0x1d0a4fb && native_boot;
         if !observe && !legacy && !handover_init {
             sites.extend(site);
             continue;
         }
+        expected += 1;
         let actual_hash = match site {
             Some(site) => site.actual_hash,
             None => p.image.get(f.offset..f.offset + f.from.0).map(fnv1a),
@@ -1264,6 +1335,9 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
             site.installed = observe_applied && done.is_ok();
         }
         sites.extend(site);
+        if done.is_ok() {
+            installed += 1;
+        }
         match done {
             Ok(()) if legacy => {
                 APPLIED[i].store(true, Ordering::Relaxed);
@@ -1273,23 +1347,10 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
             Err(e) => crate::warn!("title fix '{}' at eboot+{:#x}: {e}; not applied", f.name, f.offset),
         }
     }
-    match native {
-        Some(Ok(plan)) => install_native_pass(p, ranges, plan),
-        Some(Err((rva, reason))) => crate::gpu::native_pass::reject_site(rva, reason),
-        None => {}
-    }
-    crate::gpu::native_pass::finish_startup_handover();
     if observe_boot {
         let _ = NATIVE_SITES.set(sites);
     }
-    // The idle job workers' sleep needs all three of its hooks.
-    if (1..=3).all(|i| APPLIED[i].load(Ordering::Relaxed)) {
-        crate::jobidle::enable();
-    }
-    // Raw mouse look needs both of its hooks.
-    if (4..=5).all(|i| APPLIED[i].load(Ordering::Relaxed)) {
-        crate::camhook::enable();
-    }
+    (expected, installed)
 }
 
 /// For the status report: how often the applied fixes' code ran.

@@ -10890,7 +10890,7 @@ impl Cp {
             0xB000..=0xBFFF => (Space::Sh, (r - SH_BASE) / 4),
             0x30000..=0x3FFFF => (Space::Uc, (r - UC_BASE) / 4),
             // Dword-index form (MMIO offsets).
-            _ if r < 0x10000 => return self.write_reg_addr(r * 4, v, census),
+            1..=0xFFFF => return self.write_reg_addr(r * 4, v, census),
             _ => return,
         };
         if let Some(packet) = census { packet.write(space, index, v); }

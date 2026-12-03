@@ -4096,7 +4096,9 @@ impl Cp {
         } else {
             self.run_chunk(from, to)
         };
-        if packet.is_some() && let Some(at) = stopped {
+        if packet.is_some() && let Some(at) = stopped
+            && self.exec.as_ref().is_some_and(|exec| exec.stopped)
+        {
             super::native_pass::packet::note_worker_stop(at);
         }
         stopped

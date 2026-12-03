@@ -247,6 +247,7 @@ struct Slot {
 // owner releases the slots. No payload is read from a FREE slot.
 unsafe impl Sync for Slot {}
 
+#[derive(Default)]
 struct Cap {
     hits: AtomicU64,
     peak: AtomicUsize,
@@ -258,6 +259,10 @@ impl Cap {
     }
 
     fn see(&self, count: usize) { self.peak.fetch_max(count, Relaxed); }
+    fn note_fixed_size(&self, bytes: usize) {
+        if self.peak.load(Relaxed) == 0 { self.see(bytes); }
+    }
+
     fn hit(&self) { self.hits.fetch_add(1, Relaxed); }
 
     fn render(&self, out: &mut String, label: &str, table: &str, size: usize) {
@@ -481,7 +486,9 @@ pub(super) fn capture_setup(
     site: u64, encoder: u64, second: u64, third: u64, rsp: Option<u64>, bias: Option<[u32; 2]>, tag: u64,
 ) {
     if !setup_wanted(site, tag) { return; }
-    let _cost = only().then(|| PacketTimer::start(Phase::PacketSetup, tag)).flatten();
+    let timed = only() || site_timers(tag);
+    let _cost = timed.then(|| PacketTimer::start(Phase::PacketSetup, tag)).flatten();
+    let _counts = (!timed).then(|| reader::PacketReadScope::count(Phase::PacketSetup, tag)).flatten();
     let Some(pool) = POOL.get() else { return; };
     let Some(producer) = super::span::producer() else {
         if site == BIND { pool.totals.setup_dropped.fetch_add(1, Relaxed); }
@@ -1509,7 +1516,6 @@ struct RunProfile {
     addresses: [u64; 2],
     reads: [u64; 2],
     armed: bool,
-    pixel_list_armed: bool,
     root_length_armed: u64,
     packed_armed: u64,
 }
@@ -1522,7 +1528,7 @@ impl HeaderProfile {
         });
         let repeated = |stage: usize| u64::from(trace.addresses[stage] != 0 && trace.addresses[stage] == self.previous[stage]);
         let values = [1, u64::from(trace.armed), trace.reads[0], trace.reads[1], pair_count,
-            pair_count, matched, if trace.pixel_list_armed { 0 } else { pair_count },
+            pair_count, matched, if trace.armed { 0 } else { pair_count },
             trace.root_length_armed, trace.packed_armed, repeated(0), repeated(1)];
         for (i, value) in values.into_iter().enumerate() {
             if i == 5 { self.counts[i] = self.counts[i].max(value); } else { self.counts[i] += value; }
@@ -1560,18 +1566,20 @@ fn read_run(pool: &Pool, memory: &Memory, walk: &Walk, rbp: u64, ord: u32, snaps
         (base, dword(&state, 0x10), width)
     });
     let words = if merge {
+        let [_, encoder, cb] = &pool.totals.profile.frame_snapshots;
+        encoder.note_fixed_size(16);
+        cb.note_fixed_size(0x139);
         RunWords { encoder: memory.read(walk.encoder, 0x1c8), cb: memory.read(walk.cb, 0xa8) }
     } else { RunWords::default() };
     let header_address = Cell::new(0);
     let (before_vs, _) = reader::packet_read_counts();
     let (vs_check, vs_gap, vs, vs_root) = read_header_from(pool, memory, walk, 0x1d0, 0x118, 2, &words, &header_address);
-    let (before_ps, armed_ps) = reader::packet_read_counts();
+    let (before_ps, _) = reader::packet_read_counts();
     let vs_at = header_address.replace(0);
     let (ps_check, ps_gap, ps, ps_root) = read_header_from(pool, memory, walk, 0x1c8, 0xa8, 1, &words, &header_address);
-    let (after_ps, armed_after_ps) = reader::packet_read_counts();
+    let (after_ps, _) = reader::packet_read_counts();
     profile.addresses = [vs_at, header_address.get()];
     profile.reads = [before_ps - before_vs, after_ps - before_ps];
-    profile.pixel_list_armed = armed_after_ps > armed_ps;
     let selector = words.cb.as_ref().map_or_else(
         || memory.read_reason::<1>(walk.cb, 0x1e0, Gap::Header),
         |data| Ok([data[0x1e0 - 0xa8]]),
@@ -1875,6 +1883,7 @@ pub(super) fn member(cb: u64, draw: u64, bit: u64, frame: u64, offset: u32, modi
         let memory = slot.read_memory(pool, walk, Memory::current());
         let snapshot = (!walk.legacy_reads).then(|| frame.checked_sub(0xa8).and_then(|at| memory.read::<0x58>(at, 0))).flatten();
         let trackers = read_trackers(&memory, frame, snapshot.as_ref());
+        if snapshot.is_some() { pool.totals.profile.frame_snapshots[0].note_fixed_size(0x58); }
         if trackers.is_err() || trackers.ok() != walk.trackers || walk.run_count == 0 {
             let _cost = PacketTimer::start(Phase::PacketRun, active);
             let mut trace = RunProfile::default();
@@ -2002,6 +2011,9 @@ pub(super) fn retire_producer(who: u64) {
 
 #[derive(Default)]
 struct Profile {
+    frame_snapshots: [Cap; 3],
+    tally_calls: AtomicU64,
+    tally_ticks: AtomicU64,
     sites: [[AtomicU64; 5]; reader::PACKET_SITE_COUNT],
     open_calls: AtomicU64,
     open_admitted: AtomicU64,
@@ -2017,13 +2029,20 @@ struct Profile {
 
 impl Profile {
     fn reset(&self) {
+        for cap in &self.frame_snapshots { cap.reset(); }
         for counter in self.sites.iter().flatten().chain(&self.header)
             .chain(&self.rehash).chain(self.long_calls.iter().flatten())
             .chain([&self.open_calls, &self.open_admitted, &self.faulted_init_ticks,
-                &self.link_visits, &self.link_visits_max, &self.search_steps, &self.search_steps_max])
+                &self.link_visits, &self.link_visits_max, &self.search_steps, &self.search_steps_max,
+                &self.tally_calls, &self.tally_ticks])
         {
             counter.store(0, Relaxed);
         }
+    }
+
+    fn note_tally(&self, clock: Option<reader::SiteClock>) {
+        self.tally_calls.fetch_add(1, Relaxed);
+        if let Some(clock) = clock { self.tally_ticks.fetch_add(clock.finish(), Relaxed); }
     }
 
     fn render(&self, out: &mut String, label: &str) {
@@ -2037,6 +2056,11 @@ impl Profile {
         for (site, row) in ReadSite::NAMES.into_iter().chain(untagged).zip(&self.sites) {
             let [reads, armed, bytes, sampled, sampled_ticks] = row.each_ref().map(load);
             let _ = writeln!(out, "NPASS PACKET_SITE label={label} site={site} reads={reads} armed={armed} bytes={bytes} sampled={sampled} sampled_ticks={sampled_ticks}");
+        }
+        for (cap, (table, size)) in self.frame_snapshots.iter().zip([
+            ("frame_words", 0x58), ("run_encoder_words", 16), ("run_cb_words", 0x139),
+        ]) {
+            cap.render(out, label, table, size);
         }
         let high_water = self.sites.iter().filter(|row| load(&row[0]) > 0).count();
         let size = self.sites.len();
@@ -2301,7 +2325,13 @@ impl Drop for BatchOwner {
             if epoch() == walk.epoch {
                 let members = unsafe { &(&*slot.members.get())[..walk.count] };
                 let runs = unsafe { &(&*slot.runs.get())[..] };
-                tally_completed_walk(pool, walk.caller_rva, members, runs);
+                if walk.legacy_reads {
+                    fold_completed_walk(&pool.totals, members, |_| {});
+                } else {
+                    let clock = reader::SiteClock::start(site_timers(walk.epoch));
+                    tally_completed_walk(pool, walk.caller_rva, members, runs);
+                    pool.totals.profile.note_tally(clock);
+                }
             }
             let sealed = unsafe { (*slot.sealed.get()).assume_init_read() };
             next = sealed.next;
@@ -2783,6 +2813,7 @@ fn find_draw<'a>(
             break draw_hit(pool, slot, sealed, walk, member, hint);
         }
     };
+    if begin { CURRENT.with_borrow(|current| current.note_chunk_draw(&hit)); }
     let replay_claim = origin.replay && matches!(lookup, DrawLookup::Claim)
         && hit.member.consumed.load(Acquire) == 0;
     if !verify_execution_hash(pool, hit.sealed, hit.walk, replay_claim, || {
@@ -2821,7 +2852,6 @@ fn with_current_draw<T>(
             if current.origin.is_none() { current.note(ReachEvent::CurrentNone); }
         }
         let hit = find_draw(current.origin.as_ref()?, at, active, lookup, hint, |event| current.note(event), hash_span)?;
-        if matches!(lookup, DrawLookup::Begin { .. }) { current.note_chunk_draw(&hit); }
         Some(use_draw(hit))
     })
 }
@@ -3406,7 +3436,9 @@ pub(super) fn render_memory(out: &mut String, label: &str) {
     let batches_live = pool.batches_live.load(Acquire);
     let batches_live_high = pool.batches_live_high.load(Relaxed);
     let untallied_walks = pool.untallied_walks.load(Relaxed);
-    let _ = writeln!(out, "NPASS PACKET_MEM label={label} batches_live={batches_live} batches_live_high={batches_live_high} untallied_walks={untallied_walks}");
+    let tally_calls = pool.totals.profile.tally_calls.load(Relaxed);
+    let tally_ticks = pool.totals.profile.tally_ticks.load(Relaxed);
+    let _ = writeln!(out, "NPASS PACKET_MEM label={label} batches_live={batches_live} batches_live_high={batches_live_high} untallied_walks={untallied_walks} tally_calls={tally_calls} tally_ticks={tally_ticks}");
 }
 
 pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, comparison: &str, clean: bool) {

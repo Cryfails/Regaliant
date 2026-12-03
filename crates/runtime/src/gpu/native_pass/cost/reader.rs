@@ -517,6 +517,7 @@ pub(in crate::gpu::native_pass) fn packet_optional_pairs(pairs: u64) {
 }
 
 pub(in crate::gpu::native_pass) fn packet_k2_profile(values: [u64; 5]) {
+    if PACKET_READS.with(Cell::get).is_none() { return; }
     PACKET_SITES.with_borrow_mut(|sites| {
         for (counter, value) in sites.k2.iter_mut().zip(values) { *counter += value; }
     });
@@ -524,6 +525,27 @@ pub(in crate::gpu::native_pass) fn packet_k2_profile(values: [u64; 5]) {
 
 pub(in crate::gpu::native_pass) fn packet_site_armed(site: usize) -> u64 {
     PACKET_SITES.with_borrow(|sites| sites.rows[site].armed)
+}
+
+pub(in crate::gpu::native_pass) struct PacketReadScope {
+    epoch: u64,
+    prior: Option<PacketReads>,
+}
+
+impl PacketReadScope {
+    pub(in crate::gpu::native_pass) fn count(phase: Phase, epoch: u64) -> Option<Self> {
+        if active_epoch() != Some(epoch) { return None; }
+        let reads = PacketReads { site_base: phase.read_site(), ..Default::default() };
+        let prior = PACKET_READS.with(|slot| slot.replace(Some(reads)));
+        Some(Self { epoch, prior })
+    }
+}
+
+impl Drop for PacketReadScope {
+    fn drop(&mut self) {
+        PACKET_READS.with(|slot| slot.set(self.prior));
+        if self.prior.is_none() { flush_sites(self.epoch); }
+    }
 }
 
 fn flush_sites(epoch: u64) {
@@ -776,6 +798,7 @@ pub(super) fn render(
         let measured = valid && hz != 0 && balanced(base, base + 1) && delta(base).is_some();
         phase_ticks[i] = measured.then(|| delta(base + 2)).flatten();
         let name = phase.name();
+        let [reads, read_bytes, armed] = [5, 6, 7].map(|word| delta(base + word).unwrap_or(0));
         if let Some(ticks) = phase_ticks[i] {
             let hits = delta(base + 1).unwrap();
             let max = cuts.as_ref().unwrap().1[base + 3];
@@ -788,10 +811,11 @@ pub(super) fn render(
                 let _ = write!(out, " hits_per_flip={hits_per_flip:.3} ns_per_hit={ns_per_hit}");
             }
             if phase.is_packet() {
-                let [reads, read_bytes, armed] = [5, 6, 7].map(|word| delta(base + word).unwrap_or(0));
                 let _ = write!(out, " reads={reads} read_bytes={read_bytes} armed={armed}");
             }
             out.push('\n');
+        } else if phase.is_packet() {
+            let _ = writeln!(out, "NPASS COST label={label} group={name} status=unavailable reason=incomplete_cut reads={reads} read_bytes={read_bytes} armed={armed}");
         } else {
             unavailable(out, label, name, "unavailable", "incomplete_cut");
         }
@@ -896,7 +920,13 @@ pub(super) fn render(
     let [project_capacity, project_peak, project_drops, large_capacity, large_peak, issue_peak, issue_drops] = readers::projection_counts();
     let _ = writeln!(out, "NPASS READER_PROJECT label={label} capacity={project_capacity} high_water={project_peak} dropped={project_drops} structured_capacity={large_capacity} structured_high_water={large_peak} issue_high_water={issue_peak} issue_dropped={issue_drops}");
     }
-    if window.packet { render_packet_cost(out, label, window, flips, delta, &phase_ticks); }
+    if window.packet {
+        render_packet_cost(out, label, window, flips, delta, &phase_ticks);
+        // The schema bound is Phase::ALL, including four site_timers phases.
+        let size = Phase::ALL.len();
+        let high_water = PHASES.iter().filter(|row| row.0[0].load(Relaxed) != 0).count();
+        let _ = writeln!(out, "NPASS PACKET_CAP label={label} table=phase_rows size={size} hits=0 high_water={high_water}");
+    }
     let member = phase_ticks[Phase::MemberVersion as usize];
     // Insert/bind timing is already covered by the setter diversions.
     let phases_in_total = || Phase::ALL.into_iter().filter(|phase| {

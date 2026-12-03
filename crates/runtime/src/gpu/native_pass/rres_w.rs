@@ -55,6 +55,7 @@ reasons! {
     IndexBounds = "index_bounds", IndexUnsettled = "index_unsettled", UnionSize = "index_union_size",
     IndexPart = "index_part_moved", ImageMiss = "resolver_image_miss", ImageShape = "resolver_image_shape",
     TargetSampled = "target_sampled", SamplerMiss = "resolver_sampler_miss", Full = "resolver_scratch_full",
+    IndexShortExtent = "index_extent_short",
 }
 const _: () = assert!(REASONS.len() <= 64);
 
@@ -94,7 +95,7 @@ impl Reason {
         match self {
             Self::Written | Self::Unsized | Self::Size | Self::Span | Self::Read | Self::Backed |
             Self::Cpw | Self::Map | Self::ExecState | Self::Memo | Self::SlotRep | Self::BufferCpw |
-            Self::LateRoom | Self::UnionSize | Self::IndexCpw => 0,
+            Self::LateRoom | Self::UnionSize | Self::IndexCpw | Self::IndexShortExtent => 0,
             Self::Attachment | Self::Grow | Self::GrowCold | Self::TargetDiffers => 1,
             Self::Views | Self::ImageMiss | Self::ImageShape | Self::TargetSampled | Self::Images | Self::SamplerMiss => 2,
             Self::NoPlan | Self::SnapWritten | Self::Pointer | Self::Copy | Self::Listed | Self::Switch | Self::NoPlacement => 3,
@@ -160,6 +161,16 @@ pub(super) fn index_range(index: Option<(u64, u32, u32)>, record: Option<[u32; 5
 
 #[derive(Clone, Copy)]
 struct IndexProbe { range: IndexRange, answer: Option<Answer>, reached: bool, compared: bool, different: bool }
+impl IndexProbe {
+    fn record_answer(&mut self, answer: Answer) -> Option<Reason> {
+        // The placement memo can hit by key while holding a clipped extent.
+        let answer = answer.and_then(|handle| {
+            if handle.0[2] < self.range.bytes { Err(Reason::IndexShortExtent) } else { Ok(handle) }
+        });
+        self.answer = Some(answer);
+        answer.err()
+    }
+}
 #[derive(Clone, Copy)]
 struct IndexMember { run: usize, range_slot: Result<Option<usize>, Reason> }
 struct Scratch {
@@ -428,15 +439,13 @@ pub(super) fn prepare(exec: Option<&mut Exec>) {
         };
         for (_, union) in &mut s.unions {
             maximum(UNION_PAGES, union.range.pages());
-            union.answer = Some(probe(p, union.range, true));
-            if let Some(Err(reason)) = union.answer {
+            if let Some(reason) = union.record_answer(probe(p, union.range, true)) {
                 p.union_refused = true;
                 p.refuse(reason);
             }
         }
         for range in &mut s.ranges {
-            range.answer = Some(probe(p, range.range, false));
-            if let Some(Err(reason)) = range.answer {
+            if let Some(reason) = range.record_answer(probe(p, range.range, false)) {
                 p.member_refused = true;
                 p.refuse(reason);
             }

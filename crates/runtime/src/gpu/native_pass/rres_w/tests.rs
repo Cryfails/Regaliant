@@ -2,6 +2,22 @@ use super::*;
 use crate::gpu::native_pass::direct::count_allocations;
 
 #[test]
+fn rres_review_short_cached_index_extent_does_not_score() {
+    let range = IndexRange { base: 0x1000, bytes: 0x2000 };
+    let mut scratch = Scratch::new();
+    scratch.fill([(0, Ok(Some(range)))].into_iter());
+    for probe in std::iter::once(&mut scratch.unions[0].1).chain(&mut scratch.ranges) {
+        let refuse = probe.record_answer(Ok(Handle([1, 0, 0x1000])));
+        assert_eq!(refuse.map(Reason::name), Some("index_extent_short"));
+        assert!(probe.answer.is_some_and(|answer| answer.is_err()));
+        assert!(!probe.compared);
+        let full = Handle([1, 0, range.bytes]);
+        assert_eq!(probe.record_answer(Ok(full)), None);
+        assert_eq!(probe.answer, Some(Ok(full)));
+    }
+}
+
+#[test]
 fn rres_w_index_ranges_are_checked_and_union_can_exceed_sixteen_pages() {
     let index = Some((0x1000, 64_000, 32));
     let a = index_range(index, Some([32, 1, 0, 0, 0])).unwrap().unwrap();

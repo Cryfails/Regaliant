@@ -2610,6 +2610,17 @@ fn take_check() -> u64 {
 /// Long flip ops logged (at most 200 a run).
 static FLIP_PARTS: AtomicU64 = AtomicU64::new(0);
 
+/// `DS_NATIVE_WALK_LISTS=0`: the walk's old way, every command's image bases looked up and its
+/// pages and bases listed for the taint even when nothing is tainted, and each submission's op list
+/// grown from empty. On (the default): those lists made only while something is tainted or a
+/// watch is on (they are read only then), and the op list reserved at the submission's start to
+/// its queue's last length (the walk's allocations ~13% of its thread at the level load, its
+/// draws' lists and image bases most of them, run -064523).
+fn walk_lists() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_WALK_LISTS").ok().as_deref() != Some("0"))
+}
+
 /// `DS_NATIVE_GROUP_CENSUS=<n>[,<from>]` (a diagnosis): at every n-th flip of the walk from flip
 /// `from` on (600 by default; 12 a run at most), the memory each command of the frame after it reads and writes, and of the
 /// frame after that the commands handed over up to 30 ms after its flip's hand-over, into
@@ -4911,6 +4922,8 @@ pub struct Front {
     rule: Rule,
     queue: u32,
     ops: Vec<Op>,
+    /// Each queue's last submission's op count (`walk_lists`).
+    ops_hint: HashMap<u32, usize>,
     upload_bytes: u64,
     flips: u64,
     /// A held check at the next submission: Some(compare).
@@ -5032,7 +5045,7 @@ impl Front {
         if ww_wanted() {
             super::ww::enable(SPAN_BASE, SPAN_END);
         }
-        Front { take_pages: Vec::new(), stretch_takes: Vec::new(), stretch_start: 0, take_stamp: 0, load_h: 0, tx, rule: Rule::default(), queue: 0, ops: Vec::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, resync: false, resync_now: false, paused: false, pending: None, exact: false, dumps_done: false, target_dumped: false, depth_frames: 0, dumped: HashSet::new(), frame_ids: Vec::new(), last_unreadable: 0, flips_sent: 0, cmd_owners: Vec::new(), image_census: HashMap::new(), idx_base: HashMap::new(), stages: Vec::new(), cond: None, traced_ranges: Vec::new(), metas: BTreeMap::new(), meta_blocks: Default::default(), image_bases: BTreeSet::new(), conds: 0, cond_effects: 0, held: Vec::new(), frame_read: Pages::default(), release_due: false, rewritten: false, pending_views: (Vec::new(), Vec::new()), snap_of: HashMap::new(), sub_index: 0, sub_snap: None, own_memo: HashSet::new(), own_now_ver: 0, dead: false, stats: FStats::default() }
+        Front { take_pages: Vec::new(), stretch_takes: Vec::new(), stretch_start: 0, take_stamp: 0, load_h: 0, tx, rule: Rule::default(), queue: 0, ops: Vec::new(), ops_hint: HashMap::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, resync: false, resync_now: false, paused: false, pending: None, exact: false, dumps_done: false, target_dumped: false, depth_frames: 0, dumped: HashSet::new(), frame_ids: Vec::new(), last_unreadable: 0, flips_sent: 0, cmd_owners: Vec::new(), image_census: HashMap::new(), idx_base: HashMap::new(), stages: Vec::new(), cond: None, traced_ranges: Vec::new(), metas: BTreeMap::new(), meta_blocks: Default::default(), image_bases: BTreeSet::new(), conds: 0, cond_effects: 0, held: Vec::new(), frame_read: Pages::default(), release_due: false, rewritten: false, pending_views: (Vec::new(), Vec::new()), snap_of: HashMap::new(), sub_index: 0, sub_snap: None, own_memo: HashSet::new(), own_now_ver: 0, dead: false, stats: FStats::default() }
     }
 
     /// Whether the checked frame's flip was walked and its held submissions
@@ -5367,6 +5380,11 @@ impl Front {
             self.hold_check(compare);
         }
         self.queue = queue;
+        if walk_lists() && self.ops.capacity() == 0 {
+            if let Some(&n) = self.ops_hint.get(&queue) {
+                self.ops.reserve(n.min(1 << 15));
+            }
+        }
         self.ops.clear();
         self.upload_bytes = 0;
         self.take_stamp = LOOK_CLOCK.load(Ordering::SeqCst);
@@ -5718,6 +5736,7 @@ impl Front {
         if alone() {
             *ALONE_WALKED.lock().entry(self.queue).or_insert(0) += 1;
         }
+        self.ops_hint.insert(self.queue, self.ops.len());
         let sub = Sub { queue: self.queue, ops: std::mem::take(&mut self.ops), upload_bytes: self.upload_bytes };
         self.stats.subs += 1;
         if self.exact && hold_frame() && !continuous() {
@@ -5739,6 +5758,7 @@ impl Front {
             return;
         }
         self.flush_takes();
+        self.ops_hint.insert(self.queue, self.ops.len());
         let sub = Sub { queue: self.queue, ops: std::mem::take(&mut self.ops), upload_bytes: std::mem::take(&mut self.upload_bytes) };
         self.stretch_start = 0;
         self.stats.streamed += 1;
@@ -6289,7 +6309,8 @@ impl Front {
             Groups::Indirect(a) => Some(a >> 12),
             Groups::Direct(_) => None,
         };
-        let (img_read, img_stored) = self.handle_bases(prog, rec);
+        // (Read only for the taint and the watch: none while neither is on, `walk_lists`.)
+        let (img_read, img_stored) = if walk_lists() && self.rule.tainted.is_empty() && self.rule.tainted_bases.is_empty() && !watch_on(self.flips) { (Vec::new(), Vec::new()) } else { self.handle_bases(prog, rec) };
         if watch_on(self.flips) {
             let rs: Vec<String> = img_read.iter().filter(|&&b| watched(b)).map(|b| format!("{b:#x}")).collect();
             let st: Vec<String> = img_stored.iter().filter(|&&b| watched(b)).map(|b| format!("{b:#x}")).collect();
@@ -6891,7 +6912,9 @@ impl Front {
         let mut stored_all = Vec::new();
         let mut in_pages: Vec<(u64, u64)> = Vec::new();
         let mut in_bases: Vec<u64> = Vec::new();
-        for s in &stages {
+        // (Read only for the taint: none while nothing is tainted, `walk_lists`.)
+        let quiet = walk_lists() && self.rule.tainted.is_empty() && self.rule.tainted_bases.is_empty();
+        for s in stages.iter().filter(|_| !quiet) {
             let ranges = &s.sources().ranges;
             let (read, stored) = self.handle_bases(s.prog, &s.pre.rec);
             tainted |= (!self.rule.tainted.is_empty()

@@ -1465,9 +1465,11 @@ fn log_titlefix(p: &crate::patch::Patcher, expected: usize, installed: usize) {
 }
 
 fn title_fix_failure(stop_on_failure: bool, message: std::fmt::Arguments<'_>) {
-    crate::error!("{message}");
     if stop_on_failure {
         crate::gpu::native_pass::memory::reserve(false, || 0);
+    }
+    crate::error!("{message}");
+    if stop_on_failure {
         // The error logger flushes this line. Exit here, before any native
         // site installs and before the loader can start the title.
         std::process::exit(crate::EXIT_START as i32);

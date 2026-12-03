@@ -2572,13 +2572,24 @@ pub(crate) enum GuestCopyError {
 pub(crate) fn copy_checked_walk(
     start: u64, bytes: &mut [u8], expected_mapping: u64,
 ) -> Result<(), GuestCopyError> {
-    copy_checked_walk_with(start, bytes, expected_mapping, |copy| copy())
+    copy_checked_walk_with(start, bytes, expected_mapping, crate::hosted::range_armed, |copy| copy())
+}
+
+pub(crate) fn copy_checked_walk_observed(
+    start: u64, bytes: &mut [u8], expected_mapping: u64,
+    refusing_page: &std::cell::Cell<Option<(u64, bool)>>,
+) -> Result<(), GuestCopyError> {
+    copy_checked_walk_with(start, bytes, expected_mapping, |start, end| {
+        let found = crate::hosted::first_armed_page(start, end);
+        refusing_page.set(found);
+        found.is_some()
+    }, |copy| copy())
 }
 
 pub(crate) fn copy_checked_walk_measured(
     start: u64, bytes: &mut [u8], expected_mapping: u64, ticks: &std::cell::Cell<u64>,
 ) -> Result<(), GuestCopyError> {
-    copy_checked_walk_with(start, bytes, expected_mapping, |copy| {
+    copy_checked_walk_with(start, bytes, expected_mapping, crate::hosted::range_armed, |copy| {
         let before = crate::gpu::flightrec::now();
         let ok = copy();
         let elapsed = crate::gpu::flightrec::now().saturating_sub(before);
@@ -2590,6 +2601,7 @@ pub(crate) fn copy_checked_walk_measured(
 #[inline]
 fn copy_checked_walk_with(
     start: u64, bytes: &mut [u8], expected_mapping: u64,
+    armed: impl Fn(u64, u64) -> bool,
     transfer: impl FnOnce(&mut dyn FnMut() -> bool) -> bool,
 ) -> Result<(), GuestCopyError> {
     use std::sync::atomic::Ordering::Acquire;
@@ -2602,7 +2614,7 @@ fn copy_checked_walk_with(
         len,
         || MAP_GEN.load(Acquire) == expected_mapping && WALK_PUBLISHING_GEN.load(Acquire) != expected_mapping,
         |start, end| rg_table(start, end) == Some(true),
-        crate::hosted::range_armed,
+        armed,
         // SAFETY: the destination is our live slice. A source read fault
         // at the copy instruction resumes at its abort return.
         || transfer(&mut || unsafe { ds_walk_copy(bytes.as_mut_ptr(), start as *const u8, len) == 1 }),

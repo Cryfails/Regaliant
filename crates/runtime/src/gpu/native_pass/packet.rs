@@ -316,7 +316,7 @@ pub(super) fn available() -> bool { POOL.get().is_some() }
 
 pub(super) fn arm(epoch: u64, only: bool, preset: bool) {
     let Some(pool) = POOL.get() else { return; };
-    for cap in [&pool.producer_cap, &pool.pending_cap, &pool.member_cap, &pool.submission_cap, &pool.caller_cap, &pool.span_draw_cap, &pool.example_cap] {
+    for cap in [&pool.producer_cap, &pool.pending_cap, &pool.member_cap, &pool.submission_cap, &pool.caller_cap, &pool.span_draw_cap, &pool.example_cap, &pool.read_failure_cap, &pool.read_sample_cap] {
         cap.reset();
     }
     pool.producer_cap.see(pool.live_producers.load(Relaxed));
@@ -337,7 +337,14 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool) {
     for count in &pool.bind_methods { count.store(0, Relaxed); }
     pool.examples_used.store(0, Relaxed);
     for example in &pool.examples { example.reset(); }
-    for count in pool.read_failures.iter().flatten() { count.store(0, Relaxed); }
+    for row in pool.read_failures.iter().flatten() {
+        row.count.store(0, Relaxed);
+        row.first.reset();
+    }
+    for count in &pool.read_failure_ordinals { count.store(0, Relaxed); }
+    for sample in pool.read_failure_samples.iter().flatten() { sample.reset(); }
+    pool.read_failure_live.store(0, Relaxed);
+    pool.read_sample_live.store(0, Relaxed);
     pool.root_address.store(0, Relaxed);
     pool.root_words.store(0, Relaxed);
     ACTIVE.store(epoch | if only { PACKET_ONLY } else { 0 } | if preset { PRESET_SWITCH } else { 0 }, Release);
@@ -460,9 +467,60 @@ enum ReadSite {
 }
 
 impl ReadSite {
-    // DIAG-NP11 section 5 C4 names 11 sites. Direct index per site and
-    // GuestCopyError variant; there is no insertion or load-factor margin.
-    const COUNT: usize = 11;
+    // DIAG-NP11 section 5 C4 enumerates exactly 11 sites.
+    const COUNT: usize = Self::BindDestination as usize + 1;
+    const NAMES: [&'static str; Self::COUNT] = [
+        "record", "settle", "header", "header_decl", "header_layout", "header_stage",
+        "root_user", "root_length", "raster_selector", "raster_open", "bind_destination",
+    ];
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+enum ReadKind { Table, Generation, ArmedReadonly, ArmedNoaccess, Held, Fault, Unknown }
+
+impl ReadKind {
+    const COUNT: usize = Self::Unknown as usize + 1;
+    const NAMES: [&'static str; Self::COUNT] = [
+        "table", "generation", "armed_readonly", "armed_noaccess", "held", "fault", "unknown",
+    ];
+
+    fn classify(error: GuestCopyError, refusing_page: Option<(u64, bool)>) -> Self {
+        match error {
+            GuestCopyError::Table => Self::Table,
+            GuestCopyError::Generation => Self::Generation,
+            GuestCopyError::Armed if refusing_page.is_some_and(|(_, held)| held) => Self::Held,
+            // Both unheld protection modes share one bitmap bit.
+            GuestCopyError::Armed => Self::Unknown,
+            GuestCopyError::Fault => Self::Fault,
+        }
+    }
+}
+
+// DIAG-NP11 section 5 C4 and the turn 4 brief: 11 sites x 7 fixed kinds
+// = 77 rows, plus 4 observations x 11 sites = 44 samples. Both are direct
+// index tables with 1x exact coverage of their enumerated bound.
+const READ_FAILURE_ROWS: usize = ReadSite::COUNT * ReadKind::COUNT;
+const READ_FAILURE_SAMPLES_PER_SITE: usize = 4;
+const READ_FAILURE_SAMPLES: usize = ReadSite::COUNT * READ_FAILURE_SAMPLES_PER_SITE;
+
+#[derive(Clone, Copy)]
+struct ReadFailureSample {
+    kind: ReadKind,
+    address: u64,
+    length: usize,
+    page: u64,
+    armed: bool,
+    held: bool,
+}
+
+struct ReadFailureRow {
+    count: AtomicU64,
+    first: ReportSample<ReadFailureSample>,
+}
+
+impl ReadFailureRow {
+    const fn new() -> Self { Self { count: AtomicU64::new(0), first: ReportSample::new() } }
 }
 
 #[derive(Clone, Copy)]
@@ -489,17 +547,28 @@ impl<'a> Memory<'a> {
         Self { tracking: Some((pool, site)), ..*self }
     }
 
-    fn read_copy(&self, address: u64, bytes: &mut [u8]) -> Result<(), GuestCopyError> {
+    fn read_copy(&self, address: u64, bytes: &mut [u8], refusing_page: &std::cell::Cell<Option<(u64, bool)>>) -> Result<(), GuestCopyError> {
         #[cfg(test)]
         if let Some(copy) = self.fixture { return copy(address, bytes).ok_or(GuestCopyError::Fault); }
         reader::packet_read(bytes.len());
-        crate::mem::copy_checked_walk(address, bytes, self.mapping)
+        if self.tracking.is_some() {
+            crate::mem::copy_checked_walk_observed(address, bytes, self.mapping, refusing_page)
+        } else {
+            crate::mem::copy_checked_walk(address, bytes, self.mapping)
+        }
     }
 
     fn copy(&self, address: u64, bytes: &mut [u8]) -> Result<(), GuestCopyError> {
-        self.read_copy(address, bytes).inspect_err(|&kind| {
+        let refusal = std::cell::Cell::new(None);
+        self.read_copy(address, bytes, &refusal).inspect_err(|&error| {
             if let Some((pool, site)) = self.tracking {
-                pool.read_failures[site as usize][kind as usize].fetch_add(1, Relaxed);
+                let refusing_page = (error == GuestCopyError::Armed).then(|| refusal.get()).flatten();
+                let kind = ReadKind::classify(error, refusing_page);
+                // The hosted page size is 4096 (hosted.rs PAGE).
+                let page = refusing_page.map_or(address & !0xfff, |(page, _)| page);
+                let armed = refusing_page.is_some() || crate::hosted::armed(page);
+                let held = refusing_page.map_or_else(|| crate::hosted::held(page), |(_, held)| held);
+                pool.note_read_failure(site, ReadFailureSample { kind, address, length: bytes.len(), page, armed, held });
             }
         })
     }
@@ -639,7 +708,13 @@ struct Pool {
     header_checks: [AtomicU64; HeaderRead::COUNT],
     bind_counts: [(AtomicU64, AtomicU64); 7],
     bind_methods: [AtomicU64; 2],
-    read_failures: [[AtomicU64; 4]; ReadSite::COUNT],
+    read_failures: [[ReadFailureRow; ReadKind::COUNT]; ReadSite::COUNT],
+    read_failure_ordinals: [AtomicUsize; ReadSite::COUNT],
+    read_failure_samples: [[ReportSample<ReadFailureSample>; READ_FAILURE_SAMPLES_PER_SITE]; ReadSite::COUNT],
+    read_failure_live: AtomicUsize,
+    read_sample_live: AtomicUsize,
+    read_failure_cap: Cap,
+    read_sample_cap: Cap,
     root_address: AtomicU64,
     root_words: AtomicU64,
     live_producers: AtomicUsize,
@@ -661,7 +736,11 @@ impl Pool {
             header_checks: [const { AtomicU64::new(0) }; HeaderRead::COUNT],
             bind_counts: [const { (AtomicU64::new(0), AtomicU64::new(0)) }; 7],
             bind_methods: [const { AtomicU64::new(0) }; 2],
-            read_failures: [const { [const { AtomicU64::new(0) }; 4] }; ReadSite::COUNT],
+            read_failures: [const { [const { ReadFailureRow::new() }; ReadKind::COUNT] }; ReadSite::COUNT],
+            read_failure_ordinals: [const { AtomicUsize::new(0) }; ReadSite::COUNT],
+            read_failure_samples: [const { [const { ReportSample::new() }; READ_FAILURE_SAMPLES_PER_SITE] }; ReadSite::COUNT],
+            read_failure_live: AtomicUsize::new(0), read_sample_live: AtomicUsize::new(0),
+            read_failure_cap: Cap::new(), read_sample_cap: Cap::new(),
             root_address: AtomicU64::new(0), root_words: AtomicU64::new(0),
             live_producers: AtomicUsize::new(0),
         }
@@ -780,6 +859,8 @@ impl Pool {
         self.submission_cap.render(out, label, "submission_entries", SUBMISSION_ENTRIES);
         self.span_draw_cap.render(out, label, "span_draws_per_walk", SPAN_DRAWS);
         self.example_cap.render(out, label, "examples", BIAS_EXAMPLES);
+        self.read_failure_cap.render(out, label, "readfail", READ_FAILURE_ROWS);
+        self.read_sample_cap.render(out, label, "readfail_first", READ_FAILURE_SAMPLES);
         self.caller_cap.render(out, label, "callers", CALLERS);
     }
 }
@@ -856,16 +937,17 @@ fn preset_content(bytes: &[u8; 32]) -> bool {
         && dword(bytes, 12) & 0x00ff_ffff == 0
 }
 
-fn read_open(memory: &Memory, image: u64, c: u64, e: u64, pass: Read<PassSlot>, switch: bool) -> OpenValues {
-    let renderer = memory.u64(image, 0x2f0a5f8);
-    let polygon = memory.word_reason(c, 0x68, Gap::Read)
-        .and_then(|at| memory.read_reason(at, 0xd86, Gap::Read)).map(|[byte]| byte);
+fn read_open(pool: &Pool, memory: &Memory, image: u64, c: u64, e: u64, pass: Read<PassSlot>, switch: bool) -> OpenValues {
+    let raster_memory = memory.for_site(pool, ReadSite::RasterOpen);
+    let renderer = raster_memory.word_reason(image, 0x2f0a5f8, Gap::Read);
+    let polygon = raster_memory.word_reason(c, 0x68, Gap::Read)
+        .and_then(|at| raster_memory.read_reason(at, 0xd86, Gap::Read)).map(|[byte]| byte);
     let raster = (|| {
         let pass = pass?;
         let polygon = polygon?;
-        let slots = memory.read_reason::<48>(e, 0x1d8, Gap::Read)?;
-        let template = memory.word_reason(image, 0x27831a8, Gap::Read)?;
-        let fallback = if polygon != 0 { renderer.and_then(|r| memory.read::<16>(r, 0x168)) } else { None };
+        let slots = raster_memory.read_reason::<48>(e, 0x1d8, Gap::Read)?;
+        let template = raster_memory.word_reason(image, 0x27831a8, Gap::Read)?;
+        let fallback = if polygon != 0 { Some(raster_memory.read_reason::<16>(renderer?, 0x168, Gap::Read)?) } else { None };
         Ok(match_raster(pass, std::array::from_fn(|i| slots[i * 16..i * 16 + 16].try_into().unwrap()),
             template, polygon, fallback))
     })().unwrap_or_else(|why| [Err(why); 3]);
@@ -877,7 +959,7 @@ fn read_open(memory: &Memory, image: u64, c: u64, e: u64, pass: Read<PassSlot>, 
             }
             pass.ds_preset
         } else {
-            renderer.and_then(|r| r.checked_add(0x218)).ok_or(Gap::Read)?
+            renderer?.checked_add(0x218).ok_or(Gap::Read)?
         };
         let bytes = memory.read_reason::<32>(pointer, 0, Gap::Read)?;
         if !switch {
@@ -904,7 +986,7 @@ fn root_guard(mode: u32, mask: u32, length: u16) -> Read<Guard> {
     Ok(Guard::Consumed)
 }
 
-fn read_root(memory: &Memory, walk: &Walk, material: Read<u64>, state: Read<[u8; 32]>) -> Read<Root> {
+fn read_root(pool: &Pool, memory: &Memory, walk: &Walk, material: Read<u64>, state: Read<[u8; 32]>) -> Read<Root> {
     let state = state?;
     let base = memory.word_reason(walk.section, 0x38, Gap::Read)?;
     let offset = u64::from((dword(&state, 0x18) << 2) & 0x03ff_fffc);
@@ -916,8 +998,8 @@ fn read_root(memory: &Memory, walk: &Walk, material: Read<u64>, state: Read<[u8;
             return Err(Gap::Header.at(walk.cb + cb));
         }
         let length = if header == 0 { 0 } else {
-            let user = memory.word_reason(header, 8, Gap::Read)?;
-            u16::from_le_bytes(memory.read_reason(user, 0x2a, Gap::Read)?)
+            let user = memory.for_site(pool, ReadSite::RootUser).word_reason(header, 8, Gap::Read)?;
+            u16::from_le_bytes(memory.for_site(pool, ReadSite::RootLength).read_reason(user, 0x2a, Gap::Read)?)
         };
         root_guard(dword(&mode, 0), mode_mask, length)
     };
@@ -945,7 +1027,7 @@ fn read_run(pool: &Pool, memory: &Memory, walk: &Walk, rbp: u64, ord: u32) -> Ru
     let state = rbp.checked_sub(0x78).and_then(|at| memory.u64(at, 0))
         .and_then(|at| memory.read::<32>(at, 0)).ok_or(Gap::Frame);
     let raster = (|| {
-        let selector = memory.read_reason::<4>(material?, 0x3e0, Gap::Read)?;
+        let selector = memory.for_site(pool, ReadSite::RasterSelector).read_reason::<4>(material?, 0x3e0, Gap::Read)?;
         walk.values.raster[match dword(&selector, 0) { 1 => 1, 2 => 2, _ => 0 }]
     })();
     let index = state.map(|state| {
@@ -961,7 +1043,7 @@ fn read_run(pool: &Pool, memory: &Memory, walk: &Walk, rbp: u64, ord: u32) -> Ru
         vs.and_then(|header| header.and_then(|header| header.instance).ok_or(Gap::Header.at(vs_gap)))
     });
     Run {
-        raster, index, root: read_root(memory, walk, material, state), stages: [vs, ps],
+        raster, index, root: read_root(pool, memory, walk, material, state), stages: [vs, ps],
         header_checks: [Some(vs_check), Some(ps_check)], header_gaps: [vs_gap, ps_gap], instance,
     }
 }
@@ -1079,7 +1161,7 @@ pub(super) fn walk_open(section: u64, draw: u64, context: u64, rsp: u64) {
         let pass = reaching_pass(state.pass, state.pass_epoch == active, encoder);
         let settings = ACTIVE.load(Relaxed);
         if settings & WINDOW_BITS != active { return; }
-        let values = read_open(&memory, crate::jobidle::image_base(), context, encoder, pass,
+        let values = read_open(pool, &memory, crate::jobidle::image_base(), context, encoder, pass,
             settings & PRESET_SWITCH != 0);
         let opened = pool.reserve(index, state, Walk {
             epoch: active, producer, caller_rva: if state.pass_epoch == active { state.pass.bind_rva } else { 0 },
@@ -2018,6 +2100,41 @@ fn render_bias_examples(pool: &Pool, label: &str, out: &mut String) {
     }
 }
 
+impl Pool {
+    fn note_read_failure(&self, site: ReadSite, sample: ReadFailureSample) {
+        let site = site as usize;
+        let row = &self.read_failures[site][sample.kind as usize];
+        if row.count.fetch_add(1, Relaxed) == 0 {
+            row.first.write(sample);
+            self.read_failure_cap.see(self.read_failure_live.fetch_add(1, Relaxed) + 1);
+        }
+        let index = self.read_failure_ordinals[site].fetch_add(1, Relaxed);
+        // The first four are a sampling quota. Later cases still count in their row.
+        if let Some(slot) = self.read_failure_samples[site].get(index) {
+            slot.write(sample);
+            self.read_sample_cap.see(self.read_sample_live.fetch_add(1, Relaxed) + 1);
+        }
+    }
+}
+
+fn render_read_failures(pool: &Pool, label: &str, out: &mut String) {
+    for (i, site) in ReadSite::NAMES.into_iter().enumerate() {
+        for (kind, row) in ReadKind::NAMES.into_iter().zip(&pool.read_failures[i]) {
+            let count = row.count.load(Relaxed);
+            let (address, length) = row.first.get().map_or((0, 0), |sample| (sample.address, sample.length));
+            let _ = writeln!(out, "NPASS PACKET_READFAIL label={label} site={site} kind={kind} count={count} first_address={address:#x} length={length}");
+        }
+        for (j, slot) in pool.read_failure_samples[i].iter().enumerate() {
+            let Some(sample) = slot.get() else { continue; };
+            let sample_number = j + 1;
+            let ReadFailureSample { kind, address, length, page, armed, held } = sample;
+            let kind = ReadKind::NAMES[kind as usize];
+            let (armed, held) = (u8::from(armed), u8::from(held));
+            let _ = writeln!(out, "NPASS PACKET_READFAIL_FIRST label={label} site={site} n={sample_number} kind={kind} address={address:#x} length={length} page={page:#x} armed={armed} held={held}");
+        }
+    }
+}
+
 fn render_loss(pool: &Pool, label: &str, out: &mut String) {
     for reason in Gap::ALL {
         let (count, first_address) = &pool.loss[reason.index()];
@@ -2108,6 +2225,7 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, compariso
     render_bindings(pool, label, out);
     totals.reach.render(label, out);
     render_bias_examples(pool, label, out);
+    render_read_failures(pool, label, out);
     pool.caps(out, label);
 }
 
@@ -2183,12 +2301,12 @@ pub(in crate::gpu) fn consume_bindings(
 ) {
     if !lower_active() { return; }
     let Some(lower) = LOWER.with(|value| value.get()) else { return; };
-    with_draw(lower.at, None, |_, _, member, run| {
+    with_draw(lower.at, None, |pool, _, member, run| {
         let Ok(root) = run.root else { return; };
         if root.guards.contains(&Guard::Stale) || !root.guards.contains(&Guard::Consumed) { return; }
         let same_generation = forward_at_wait == crate::gpu::forward::generation();
         let stages = [(Some(vs), waited_vs.filter(|_| same_generation)), (ps, waited_ps.filter(|_| same_generation))];
-        let memory = Memory::current();
+        let memory = Memory::current().for_site(pool, ReadSite::BindDestination);
         // TRACE-5A §2: the proven constants slices and the captured 0x2d0-byte resource table.
         for (i, (bit, regions)) in [(1, &[(0x2a0, 16), (0x978, 4)][..]), (8, &[(0, 0x2d0)][..])]
             .into_iter().enumerate()
@@ -2368,8 +2486,15 @@ mod tests {
         let mut word = [0; 4];
         let tracked = memory.for_site(&pool, ReadSite::Record);
         assert_eq!(tracked.copy(0x1234, &mut word), Err(GuestCopyError::Fault));
-        assert_eq!(pool.read_failures[ReadSite::Record as usize][GuestCopyError::Fault as usize].load(Relaxed), 1);
-        assert_eq!(pool.read_failures[ReadSite::Settle as usize][GuestCopyError::Fault as usize].load(Relaxed), 0);
+        assert_eq!(pool.read_failures[ReadSite::Record as usize][ReadKind::Fault as usize].count.load(Relaxed), 1);
+        assert_eq!(pool.read_failures[ReadSite::Settle as usize][ReadKind::Fault as usize].count.load(Relaxed), 0);
+        assert_eq!(ReadKind::classify(GuestCopyError::Armed, Some((0x1000, true))), ReadKind::Held);
+        assert_eq!(ReadKind::classify(GuestCopyError::Armed, Some((0x1000, false))), ReadKind::Unknown);
+        assert_eq!(ReadKind::classify(GuestCopyError::Armed, None), ReadKind::Unknown);
+        let mut out = String::new();
+        render_read_failures(&pool, "K", &mut out);
+        assert!(out.contains("site=record kind=fault count=1 first_address=0x1234 length=4"));
+        assert!(out.contains("site=record n=1 kind=fault address=0x1234 length=4 page=0x1000 armed=0 held=0"));
     }
 
     #[test]
@@ -2391,7 +2516,8 @@ mod tests {
     fn round_11_review_raster_witness_labels_survive_preset_hook() {
         let memory = Memory::fixture(&|_, _| None);
         for preset_hook in [false, true] {
-            let open = read_open(&memory, 0, 0, 0, Err(Gap::PassSetup), preset_hook);
+            let pool = Pool::new();
+            let open = read_open(&pool, &memory, 0, 0, 0, Err(Gap::PassSetup), preset_hook);
             let fields = [const { FieldCounts::new() }; FIELD_NAMES.len()];
             let value = Ok(Value::u32(0));
             assert_eq!(fields[27].compare(value, value, open.witness_label, false), Ok(()));

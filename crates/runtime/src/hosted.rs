@@ -604,7 +604,12 @@ pub fn armed(a: u64) -> bool {
 
 /// Every examined page belongs to the caller's checked guest extent.
 pub(crate) fn range_armed(start: u64, end: u64) -> bool {
-    let Some(s) = shared() else { return false };
+    first_armed_page(start, end).is_some()
+}
+
+/// The first armed page and its held bit at the refusal check.
+pub(crate) fn first_armed_page(start: u64, end: u64) -> Option<(u64, bool)> {
+    let s = shared()?;
     let mut page = start & !(PAGE - 1);
     while page < end {
         let word = page & !(64 * PAGE - 1);
@@ -613,13 +618,15 @@ pub(crate) fn range_armed(start: u64, end: u64) -> bool {
             let lo = (page - word) / PAGE;
             let hi = (next - word).div_ceil(PAGE);
             let mask = (u64::MAX << lo) & (u64::MAX >> (64 - hi));
-            if bits.load(Ordering::Acquire) & mask != 0 {
-                return true;
+            let armed = bits.load(Ordering::Acquire) & mask;
+            if armed != 0 {
+                let page = word + u64::from(armed.trailing_zeros()) * PAGE;
+                return Some((page, is_held(s, page)));
             }
         }
         page = next;
     }
-    false
+    None
 }
 
 pub(crate) fn register_walk_copy(ip: u64) -> bool {

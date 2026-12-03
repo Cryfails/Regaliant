@@ -16,6 +16,7 @@ from pathlib import Path
 
 PR = Path(os.environ.get("A7_PR") or Path.cwd())
 BOOT4_FAMILY = "0x122f28abf0:2"
+BOOT4_PROGRAM_IDS = {"202dbe71b44e08c0", "f222b5de25987fc3"}
 
 
 def kv(line):
@@ -111,6 +112,7 @@ def run_checks(out, outp, log, logp, man, manp, tool, toolp, famtxt, misses=None
     else:
         counts, pairs = parse_manifest(man)
         fam = (famtxt or "").strip() or pick_family(counts, pairs)
+        rows = pairs.get(fam, [])
         tot = sum(num(d, "draws") or 0 for d in counts.values())
         drp = sum(num(d, "dropped") or 0 for d in counts.values())
         if not counts:
@@ -119,10 +121,13 @@ def run_checks(out, outp, log, logp, man, manp, tool, toolp, famtxt, misses=None
             add(False, "capture counts", f"no family with recorded==draws>0 and dropped=0 ({len(counts)} families, draws={tot:.0f}, dropped={drp:.0f})")
         else:
             d = counts[fam]
-            ok = fam == BOOT4_FAMILY and (num(d, "draws") or 0) > 0 and num(d, "recorded") == num(d, "draws") and num(d, "dropped") == 0
-            add(ok, "capture counts", f"family={fam} expected_family={BOOT4_FAMILY} draws={d.get('draws')} recorded={d.get('recorded')} dropped={d.get('dropped')} "
+            program_ids = {row["id"] for row in rows}
+            draws = num(d, "draws")
+            ok = (program_ids == BOOT4_PROGRAM_IDS and draws is not None and draws > 0
+                  and num(d, "recorded") == draws and num(d, "dropped") == 0)
+            add(ok, "capture counts", f"family={fam} boot4_address={BOOT4_FAMILY} programs={','.join(sorted(program_ids)) or '-'} "
+                                      f"draws={d.get('draws')} recorded={d.get('recorded')} dropped={d.get('dropped')} "
                                       f"reasons={d.get('reasons')} [{ln(manp, d['_line'])}] (all {len(counts)} families: draws={tot:.0f} dropped={drp:.0f})")
-        rows = pairs.get(fam, []) if fam else []
         if not rows:
             add(False, "capture pair rows", f"no pair rows for family {fam}")
         else:
@@ -294,10 +299,12 @@ def main():
 
 
 # ---------------------------------------------------------------- self-test
+EXAMPLE_FAMILY = "0x10:1"
+EXAMPLE_PROGRAM_IDS = ("202dbe71b44e08c0", "f222b5de25987fc3")
 EXAMPLE_STORE_ID = "k1:0000000000000001:0000000000000002:0:-:0.00000000.00000000.0.0.0:ff:-"
 
 
-def fx(**f):
+def fx(family=EXAMPLE_FAMILY, **f):
     out = ("  area-a7-a session X:/fake/log1; \nAREA RESULT 4-2 (area-a7-a): %s condition stretches seen of 3 planned; done marker: %s\n"
            % ("2" if f.get("short") else "3", "NOT SEEN (x)" if f.get("nodone") else "seen"))
     log = ("NPASS WINDOW label=L epoch=1 level=1 decoded_draws=%s family_draws=%s x\n" %
@@ -306,10 +313,11 @@ def fx(**f):
         log += "W: A7 capture: capture needs a fresh session directory\n"
     rec = "5" if f.get("partial") else "10"
     drop = "5" if f.get("partial") else "0"
-    man = f"pair {BOOT4_FAMILY} 00000000000000aa vs=00000000000000b1 ps=- draws=6 store_ids={'unformed:early_ok' if f.get('nullbad') else EXAMPLE_STORE_ID}\n"
-    man += f"pair {BOOT4_FAMILY} 00000000000000ab vs=00000000000000b2 ps=00000000000000c1 draws=4 store_ids=unformed:early_ok\n"
+    first_id, second_id = ("00000000000000aa", "00000000000000ab") if f.get("wrongfamily") else EXAMPLE_PROGRAM_IDS
+    man = f"pair {family} {first_id} vs=00000000000000b1 ps=- draws=6 store_ids={'unformed:early_ok' if f.get('nullbad') else EXAMPLE_STORE_ID}\n"
+    man += f"pair {family} {second_id} vs=00000000000000b2 ps=00000000000000c1 draws=4 store_ids=unformed:early_ok\n"
     man += f"pair 0x20:1 00000000000000ac vs=00000000000000b3 ps=- draws=99 store_ids={EXAMPLE_STORE_ID}\n"
-    man += f"counts family={BOOT4_FAMILY} draws=10 recorded={rec} dropped={drop} reasons={'0,5,0' if f.get('partial') else '0,0,0'}\n"
+    man += f"counts family={family} draws=10 recorded={rec} dropped={drop} reasons={'0,5,0' if f.get('partial') else '0,0,0'}\n"
     man += "counts family=0x20:1 draws=99 recorded=90 dropped=9 reasons=9,0,0\n"
     if not f.get("nocaps"):
         header_full = int(bool(f.get("headerfull")))
@@ -333,12 +341,10 @@ def fx(**f):
                 f" formed={formed} equal={formed - different} different={different} failed={failed}{old_unformed}\n")
     log += ('A7 EARLY_OK_CHECK label="header field 7, KILL_ENABLE, approved (RPERF-G220, G223)"'
             f" shader_control_witness_differs={int(bool(f.get('shader_control_differs')))}{old_guard}\n")
-    if f.get("wrongfamily"):
-        man = man.replace(BOOT4_FAMILY, "0x10:3")
     if f.get("badsum"):
         man = man.replace("draws=6 ", "draws=5 ")
     tool = ("A7 DRIVER uuid=ab version=1 vendor=10de device=1 driver_version=2 driver_id=4\n"
-            f"A7 PROGRAMS expected=2 found={'1' if f.get('missing') else '2'} missing={'00000000000000aa' if f.get('missing') else '-'} store_ids={0 if f.get('zeroids') else 1} unformed={0 if f.get('zerounformed') else 1}\n"
+            f"A7 PROGRAMS expected=2 found={'1' if f.get('missing') else '2'} missing={first_id if f.get('missing') else '-'} store_ids={0 if f.get('zeroids') else 1} unformed={0 if f.get('zerounformed') else 1}\n"
             f"A7 SPIRV same={0 if f.get('zerosame') else 2} differ={'1' if f.get('differ') else '0'}\n"
             f"A7 RELOAD total ok={1 if f.get('shortreload') else 2} incompatible={'1' if f.get('incompat') else '0'} failed=0 read_us=5 create_us=9\n"
             f"A7 EXISTING before files=3 newest_ms=1 after files=3 newest_ms=1 unchanged={'no' if f.get('changed') else 'yes'}\n"
@@ -364,7 +370,10 @@ def self_test():
         ok &= cond
     base, r = run()
     expect("good fixtures: zero fail, zero not run", all(s == "PASS" for s in base.values()) and len(base) == 14)
-    expect("picked family matches boot 4", any(f"family={BOOT4_FAMILY} expected_family={BOOT4_FAMILY} draws=10" in t for _, n, t in r if n == "capture counts"))
+    expect("picked family reports both program ids",
+           any(f"programs={','.join(EXAMPLE_PROGRAM_IDS)}" in detail for _, name, detail in r if name == "capture counts"))
+    res, _ = run(family="0x10:3")
+    expect("matching programs at a different family address -> PASS capture counts", res.get("capture counts") == "PASS")
     for k, name in {"short": "boot complete", "nodone": "boot complete", "nosmoke": "smoke count", "warn": "capture warnings",
                     "partial": "capture counts", "nullbad": "tool unformed", "badsum": "capture pair rows", "missing": "tool PROGRAMS",
                                         "differ": "tool SPIRV", "incompat": "tool RELOAD", "changed": "tool EXISTING", "rfail": "tool RESULT",
@@ -395,7 +404,7 @@ def self_test():
     legacy = fx()[2].replace(" store_ids=", " native=")
     _, pairs = parse_manifest(legacy)
     expect("legacy manifest still supplies shader store ids",
-           pairs[BOOT4_FAMILY][0]["store_ids"] == [EXAMPLE_STORE_ID])
+           pairs[EXAMPLE_FAMILY][0]["store_ids"] == [EXAMPLE_STORE_ID])
     # file mode: write fixtures to a temp tree and read them back through main()
     global PR
     old = PR
@@ -414,8 +423,8 @@ def self_test():
     expect("file mode over a temp tree: exit 0", rc == 0)
     out, log, man, tool = fx()
     extra_id = EXAMPLE_STORE_ID.replace(":0000000000000001:", ":0000000000000003:")
-    misses = (f"pair {BOOT4_FAMILY} 00000000000000ab vs=00000000000000b2 ps=00000000000000c1 draws=1 store_ids={extra_id}\n"
-              f"pair {BOOT4_FAMILY} 00000000000000ad vs=00000000000000b4 ps=00000000000000c2 draws=1 store_ids=unformed:early_ok\n")
+    misses = (f"pair {EXAMPLE_FAMILY} {EXAMPLE_PROGRAM_IDS[1]} vs=00000000000000b2 ps=00000000000000c1 draws=1 store_ids={extra_id}\n"
+              f"pair {EXAMPLE_FAMILY} 00000000000000ad vs=00000000000000b4 ps=00000000000000c2 draws=1 store_ids=unformed:early_ok\n")
     tool = (tool.replace("expected=2 found=2", "expected=3 found=3").replace("store_ids=1", "store_ids=2")
             .replace("same=2", "same=3").replace("total ok=2", "total ok=3"))
     joined = run_checks(out, Path("out.txt"), log, Path("dsport.log"), man, Path("manifest.txt"),

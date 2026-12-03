@@ -30462,6 +30462,10 @@ impl Exec {
                                 _ => Route::Unknown,
                             };
                             w2_route::selected(VERTEX, route);
+                            if let Resolved::Buffer(v) = res_i {
+                                let span = bound_size.checked_add(bias).map(|size| (info.offset, size.min(info.range)));
+                                w2::range_extent(v.base, v.byte_size(), bias, span);
+                            }
                         }
                         if matches!(placement, Placement::Snapshot | Placement::PreCopy) {
                             Self::w_old_copy(p, i, b.kind, res_i);

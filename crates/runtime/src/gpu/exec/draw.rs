@@ -3623,6 +3623,9 @@ impl Exec {
                 let old = witness.then(w::tick);
                 let h = self.home_bind(addr, bytes, false, super::HomeUse::Index);
                 if let Some(old) = old { w::old_time(old); }
+                if crate::gpu::native_pass::rres_w2::armed() && bytes != 0 {
+                    crate::gpu::native_pass::rres_w2::range_extent(addr, Some(bytes), 0, h.as_ref().map(|h| (h.1, h.2)));
+                }
                 if h.is_none() {
                     self.sync_for(&[(addr, bytes)], SYNC_DRAW_INDICES);
                 }

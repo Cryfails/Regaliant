@@ -297,6 +297,7 @@ struct Part {
     claims: u64,
     first_visit: bool,
     clear_seen: bool,
+    full_range_seen: bool,
 }
 
 impl Recording {
@@ -394,6 +395,7 @@ pub(super) fn member(
                 claims: 0,
                 first_visit: false,
                 clear_seen: false,
+                full_range_seen: false,
             });
         } else if let Some(p) = &mut recording.part {
             p.member = id;
@@ -411,6 +413,7 @@ pub(super) fn member(
         if let Some(part) = &mut recording.part {
             part.first_visit = first_visit;
             part.clear_seen = false;
+            part.full_range_seen = false;
         }
     });
 }
@@ -437,6 +440,22 @@ pub(in crate::gpu) fn clear_result(reason: Option<route::ExtraRefusal>) {
             if let Some(reason) = reason {
                 r.score.routes.extra(reason, false);
             }
+        }
+    });
+}
+
+pub(in crate::gpu) fn range_extent(base: u64, bytes: Option<u64>, bias: u64, span: Option<(u64, u64)>) {
+    use crate::gpu::exec::rres::whole::Interval;
+    if bytes.zip(span).is_some_and(|(bytes, (offset, available))|
+        Interval::covered(base, bytes, bias, offset, available).is_ok()) { return; }
+    LOCAL.with_borrow_mut(|local| {
+        if let Some(recording) = local
+            && let Some(part) = &mut recording.part
+            && recording.packet.2 && recording.packet.0 == part.at
+            && part.first_visit && !part.full_range_seen
+        {
+            part.full_range_seen = true;
+            recording.score.routes.extra(route::ExtraRefusal::Full, false);
         }
     });
 }

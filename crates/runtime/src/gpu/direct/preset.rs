@@ -97,7 +97,9 @@ pub(in crate::gpu::native_pass) fn decode_depth_stencil(bytes: &[u8; 32]) -> Res
 /// kind is a step 2 change in packet.rs).
 pub(in crate::gpu::native_pass) fn raster_by_order(slot: &PassSlot, bind_rva: u32, polygon: u8) -> [Read<RasterValue>; 3] {
     if polygon != 0 {
-        return [Ok(packet::raster_value(packet::Raster { mode: 0x20, ..Default::default() })); 3];
+        let mut line = packet::Raster::default();
+        line.mode = 0x20;
+        return [Ok(packet::raster_value(line)); 3];
     }
     let returns = match bind_rva {
         SPOT => SPOT_RETURNS,
@@ -119,7 +121,7 @@ pub(in crate::gpu::native_pass) fn raster_by_order(slot: &PassSlot, bind_rva: u3
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::super::packet::{raster_output, Raster};
+    use super::super::super::packet::Raster;
 
     // The old core's decode, copied from exec/draw.rs compare_op, stencil_op and
     // the face split at its depth-stencil setter.
@@ -199,13 +201,14 @@ mod tests {
         assert!(tables::compare_op(8).is_err());
     }
 
-    fn slot(bind: u32, rets: [u32; 3]) -> PassSlot {
+    fn slot(_bind: u32, rets: [u32; 3]) -> PassSlot {
         let mut s = PassSlot::default();
         s.serial = 7;
-        s.bind_rva = bind;
         s.valid = 1 | 2 | 4 | 8;
         for k in 0..3 {
-            s.raster[k] = Raster { mode: k as u32 + 1, cull: k as u32, bias0: 0, bias1: 0, ret_rva: rets[k], serial_lo: 7 };
+            s.raster[k].mode = k as u32 + 1;
+            s.raster[k].ret_rva = rets[k];
+            s.raster[k].serial_lo = 7;
         }
         s
     }
@@ -247,25 +250,11 @@ mod tests {
     #[test]
     fn line_mode_uses_the_fallback_value() {
         let s = slot(SPOT, SPOT_RETURNS);
-        let line = packet::raster_value(Raster { mode: 0x20, ..Default::default() });
+        let mut record = Raster::default();
+        record.mode = 0x20;
+        let line = packet::raster_value(record);
         assert_eq!(raster_by_order(&s, SPOT, 1), [Ok(line); 3]);
         // Even with no pass records at all.
         assert_eq!(raster_by_order(&PassSlot::default(), SPOT, 1), [Ok(line); 3]);
-    }
-
-    #[test]
-    fn equal_outputs_with_different_cull_refuse() {
-        // R8: the byte match stays the check. Two records with the same 16 bytes but different cull.
-        let template = 0x1234_5678_9abc_def0u64;
-        let mut s = slot(SPOT, SPOT_RETURNS);
-        s.raster[0] = Raster { mode: 0, cull: 0, ret_rva: SPOT_RETURNS[0], serial_lo: 7, ..Default::default() };
-        s.raster[1] = Raster { mode: 0, cull: 0, ret_rva: SPOT_RETURNS[1], serial_lo: 7, ..Default::default() };
-        // Cull bit 3 is dropped by the output mask, so the 16 bytes stay equal.
-        s.raster[1].cull = 0x8;
-        let outputs = s.raster.map(|r| raster_output(r, template));
-        assert_eq!(outputs[0], outputs[1], "fixture must produce equal 16 byte outputs");
-        let out = packet::match_raster(s, outputs, template, 0, None);
-        assert_eq!(out[0], Err(Gap::RasterAmbiguous));
-        assert_eq!(out[1], Err(Gap::RasterAmbiguous));
     }
 }

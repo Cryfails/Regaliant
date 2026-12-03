@@ -51,7 +51,7 @@ struct Bounds {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-pub(super) enum GapKind {
+enum GapKind {
     Read, PassSetup, PassEncoder, PassStale, Preset, RasterMismatch, RasterAmbiguous,
     Base, Frame, Header, RootStale, RootLength, Colour, Lower, Unmatched, Settled,
 }
@@ -64,22 +64,22 @@ pub(super) struct Gap {
 
 #[allow(non_upper_case_globals)]
 impl Gap {
-    pub(super) const Read: Self = Self::new(GapKind::Read);
+    const Read: Self = Self::new(GapKind::Read);
     pub(super) const PassSetup: Self = Self::new(GapKind::PassSetup);
-    pub(super) const PassEncoder: Self = Self::new(GapKind::PassEncoder);
+    const PassEncoder: Self = Self::new(GapKind::PassEncoder);
     pub(super) const PassStale: Self = Self::new(GapKind::PassStale);
-    pub(super) const Preset: Self = Self::new(GapKind::Preset);
+    const Preset: Self = Self::new(GapKind::Preset);
     pub(super) const RasterMismatch: Self = Self::new(GapKind::RasterMismatch);
     pub(super) const RasterAmbiguous: Self = Self::new(GapKind::RasterAmbiguous);
-    pub(super) const Base: Self = Self::new(GapKind::Base);
-    pub(super) const Frame: Self = Self::new(GapKind::Frame);
-    pub(super) const Header: Self = Self::new(GapKind::Header);
-    pub(super) const RootStale: Self = Self::new(GapKind::RootStale);
-    pub(super) const RootLength: Self = Self::new(GapKind::RootLength);
-    pub(super) const Colour: Self = Self::new(GapKind::Colour);
-    pub(super) const Lower: Self = Self::new(GapKind::Lower);
-    pub(super) const Unmatched: Self = Self::new(GapKind::Unmatched);
-    pub(super) const Settled: Self = Self::new(GapKind::Settled);
+    const Base: Self = Self::new(GapKind::Base);
+    const Frame: Self = Self::new(GapKind::Frame);
+    const Header: Self = Self::new(GapKind::Header);
+    const RootStale: Self = Self::new(GapKind::RootStale);
+    const RootLength: Self = Self::new(GapKind::RootLength);
+    const Colour: Self = Self::new(GapKind::Colour);
+    const Lower: Self = Self::new(GapKind::Lower);
+    const Unmatched: Self = Self::new(GapKind::Unmatched);
+    const Settled: Self = Self::new(GapKind::Settled);
 
     const fn new(kind: GapKind) -> Self { Self { kind, address: 0 } }
     fn at(self, address: u64) -> Self { Self { address, ..self } }
@@ -124,9 +124,9 @@ struct Root {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct RasterValue {
-    pub(super) mode: u32,
-    pub(super) cull: u32,
-    pub(super) bias: [u32; 2],
+    mode: u32,
+    cull: u32,
+    bias: [u32; 2],
 }
 
 impl RasterValue {
@@ -275,9 +275,9 @@ struct Owner {
 #[repr(C)]
 pub(super) struct Raster {
     pub(super) mode: u32,
-    pub(super) cull: u32,
-    pub(super) bias0: u32,
-    pub(super) bias1: u32,
+    cull: u32,
+    bias0: u32,
+    bias1: u32,
     pub(super) ret_rva: u32,
     pub(super) serial_lo: u32,
 }
@@ -286,8 +286,8 @@ pub(super) struct Raster {
 #[repr(C)]
 pub(super) struct PassSlot {
     pub(super) serial: u64,
-    pub(super) encoder: u64,
-    pub(super) bind_rva: u32,
+    encoder: u64,
+    bind_rva: u32,
     pub(super) valid: u32,
     colours: [u64; 8],
     depth: u64,
@@ -1157,7 +1157,7 @@ fn reaching_pass(pass: PassSlot, expected: bool, encoder: u64) -> Read<PassSlot>
     Ok(pass)
 }
 
-pub(super) fn raster_output(record: Raster, template: u64) -> [u8; 16] {
+fn raster_output(record: Raster, template: u64) -> [u8; 16] {
     let bias = if f32::from_bits(record.bias0) != 0.0 || f32::from_bits(record.bias1) != 0.0 {
         0x0100_1808
     } else { 0x0100_0008 };
@@ -1176,7 +1176,7 @@ pub(super) fn raster_value(record: Raster) -> RasterValue {
         bias: [record.bias0 ^ 0x8000_0000, record.bias1 ^ 0x8000_0000] }
 }
 
-pub(super) fn match_raster(pass: PassSlot, slots: [[u8; 16]; 3], template: u64, polygon: u8,
+fn match_raster(pass: PassSlot, slots: [[u8; 16]; 3], template: u64, polygon: u8,
     fallback: Option<[u8; 16]>) -> [Read<RasterValue>; 3] {
     if polygon != 0 {
         let record = Raster { mode: 0x20, ..Default::default() };
@@ -3732,5 +3732,21 @@ mod tests {
         pool.caps(&mut text, "K");
         assert!(text.contains("table=pending_per_producer size=256 hits=1 high_water=256"));
         assert!(text.contains("table=producers size=64 hits=0 high_water=1"));
+    }
+
+    #[test]
+    fn equal_outputs_with_different_cull_refuse() {
+        // R8 (return RVAs are the spot constructor returns from direct/preset.rs): the byte match stays the check. Two records with the same 16 bytes but different cull.
+        let template = 0x1234_5678_9abc_def0u64;
+        let mut s = PassSlot { serial: 7, valid: 1 | 2 | 4 | 8, ..Default::default() };
+        s.raster[0] = Raster { mode: 0, cull: 0, ret_rva: 0xa12f2c, serial_lo: 7, ..Default::default() };
+        s.raster[1] = Raster { mode: 0, cull: 0, ret_rva: 0xa12f5a, serial_lo: 7, ..Default::default() };
+        // Cull bit 3 is dropped by the output mask, so the 16 bytes stay equal.
+        s.raster[1].cull = 0x8;
+        let outputs = s.raster.map(|r| raster_output(r, template));
+        assert_eq!(outputs[0], outputs[1], "fixture must produce equal 16 byte outputs");
+        let out = match_raster(s, outputs, template, 0, None);
+        assert_eq!(out[0], Err(Gap::RasterAmbiguous));
+        assert_eq!(out[1], Err(Gap::RasterAmbiguous));
     }
 }

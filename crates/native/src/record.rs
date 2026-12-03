@@ -130,6 +130,38 @@ pub struct Sources {
     pub lod_counted: Option<u64>,
 }
 
+/// The words of a run's member record that are its own (`Writer::member`), as record dword ranges:
+/// its user words, the loads and the resources it reads apart from its run's first (a read-only
+/// buffer's or global base's information and address entries); those resources, and the loads it
+/// reads apart (its CPU loads' record offset, address and dwords; those it reads on the GPU).
+#[derive(Clone, Debug, Default)]
+pub struct MemberParts {
+    pub words: Vec<(u32, u32)>,
+    pub res: Vec<u32>,
+    pub loads: Vec<(u32, u64, u32)>,
+    pub gpu: Vec<(u64, u32)>,
+}
+
+/// Why `Writer::member` made no record (the whole writer writes it then).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotMember {
+    /// Its user words' count, or the first's chains, unlike its own.
+    Shape = 0,
+    /// A pointer, descriptor or load it reads apart did not read.
+    Read = 1,
+    /// A written resource's descriptor differs.
+    Written = 2,
+    /// An image's, sampler's or table's descriptor differs.
+    Image = 3,
+    /// A typed buffer's format differs (another pipeline).
+    Format = 4,
+    /// A buffer outside the GPU's view.
+    Unplaced = 5,
+}
+
+/// A chain's value where a record's writing read none (`Writer::write_tpl`).
+pub const TPL_UNKNOWN: u64 = u64::MAX;
+
 /// One record's working state: the command's words, memory, the pointer
 /// chains read so far, and the counts.
 struct Ctx<'m> {
@@ -545,6 +577,205 @@ impl<'a> Writer<'a> {
         (self.addr_at + tl::ADDR_HEADER_DWORDS + tl::ADDR_INFO_DWORDS * r as u32) as usize
     }
 
+    /// Resource `i`'s (a buffer's) information and address entries from its V# (`write_inner`,
+    /// `member`): its range in guest memory as the sources list it (4-aligned base, bytes).
+    fn buffer_entry(&self, i: usize, v: &[u32; 4], zp: u64, reg: &mut dyn Registry, out: &mut [u32], o: &mut Outcome) -> (u64, u64) {
+        let ri = (self.res_info + tl::RES_INFO_DWORDS * i as u32) as usize;
+        let ai = self.address_entry(i);
+        let (base, stride, records, oob) = vsharp(v);
+        let extent = if stride == 0 { records as u64 } else { records as u64 * stride as u64 };
+        let b3 = base & 3;
+        let limit = if oob <= 1 && stride != 0 { records } else { u32::MAX };
+        let bias = base & mark_align();
+        let range = (bias + extent).next_multiple_of(4);
+        out[ri] = bias as u32;
+        out[ri + 1] = stride;
+        out[ri + 2] = extent.min(u32::MAX as u64) as u32;
+        out[ri + 3] = limit;
+        match reg.address(base - bias, range.max(4)) {
+            Some((va, avail)) => {
+                out[ai] = va as u32;
+                out[ai + 1] = (va >> 32) as u32;
+                out[ai + 2] = range.min(avail).min(u32::MAX as u64) as u32;
+                out[ai + 3] = mark_word(base - bias, range.min(avail));
+            }
+            None => {
+                o.unplaced += 1;
+                out[ai] = zp as u32;
+                out[ai + 1] = (zp >> 32) as u32;
+                out[ai + 2] = 0;
+                out[ai + 3] = u32::MAX;
+            }
+        }
+        (base - b3, (b3 + extent).next_multiple_of(4))
+    }
+
+    /// Resource `i`'s (a global base's) information and address entries from its pointer
+    /// (`buffer_entry`'s).
+    fn global_entry(&self, i: usize, w: &[u32; 2], zp: u64, reg: &mut dyn Registry, out: &mut [u32], o: &mut Outcome) -> (u64, u64) {
+        let ri = (self.res_info + tl::RES_INFO_DWORDS * i as u32) as usize;
+        let ai = self.address_entry(i);
+        let base = (w[0] as u64 | ((w[1] as u64) << 32)) & ADDR_MASK;
+        let size = self.plan.resources[i].extent.map(|e| e as u64).unwrap_or(256 << 20);
+        let b3 = base & 3;
+        let bias = base & mark_align();
+        out[ri] = bias as u32;
+        out[ri + 2] = size.min(u32::MAX as u64) as u32;
+        out[ri + 3] = u32::MAX;
+        match reg.address(base - bias, (bias + size).next_multiple_of(4)) {
+            Some((va, avail)) => {
+                out[ai] = va as u32;
+                out[ai + 1] = (va >> 32) as u32;
+                out[ai + 2] = (bias + size).min(avail).min(u32::MAX as u64) as u32;
+                out[ai + 3] = mark_word(base - bias, (bias + size).min(avail));
+            }
+            None => {
+                o.unplaced += 1;
+                out[ai] = zp as u32;
+                out[ai + 1] = (zp >> 32) as u32;
+                out[ai + 2] = 0;
+                out[ai + 3] = u32::MAX;
+            }
+        }
+        (base - b3, (b3 + size).next_multiple_of(4))
+    }
+
+    /// The chains' values a record's writing read, by their number (`TPL_UNKNOWN` where it read
+    /// none: `write_tpl`).
+    fn link_values(&self, c: &mut Ctx, l: &mut Vec<u64>) {
+        l.clear();
+        for id in 0..self.links.len() as u32 {
+            let v = match self.links[id as usize] {
+                Link::User(_) | Link::Pc(_) => self.chain(id, c),
+                Link::Mem(..) => c.known(id).flatten(),
+            };
+            l.push(v.unwrap_or(TPL_UNKNOWN));
+        }
+    }
+
+    /// A member of a run of this program's commands (core system 3, NATIVE-DESIGN.md 8 (3)): its
+    /// run's first record (`write_tpl`'s user words, chains' values, words and sources) with this
+    /// command's user words, and what they reach apart from the first's read again: each chain in
+    /// its order, a pointer read where the first's was being the first's (memory read moments
+    /// before, as the whole writer would read it), the loads whose pointers differ, and the
+    /// read-only buffers and global bases whose descriptors differ (their entries written as the
+    /// whole writer writes them). Its words into `out`, its sources into `srcs`, the words,
+    /// resources and loads that are its own into `parts`; `vary` a scratch list. The dwords it
+    /// read, or why it is no member: an image, sampler, table or written resource whose descriptor
+    /// differs, a typed buffer of another format, a read that failed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn member(&self, user: &[u32], code_base: u64, mem: &mut dyn Memory, reg: &mut dyn Registry, first: (&[u32], &[u64], &[u32], &Sources), out: &mut [u32], srcs: &mut Sources, parts: &mut MemberParts, vary: &mut Vec<bool>) -> Result<u32, NotMember> {
+        let (f_user, f_links, f_rec, f_srcs) = first;
+        let n = self.dwords();
+        if user.len() != f_user.len() || f_links.len() != self.links.len() || out.len() < n || f_rec.len() < n {
+            return Err(NotMember::Shape);
+        }
+        let mut c = Ctx::new(user, code_base, mem);
+        let c = &mut c;
+        // The chains, each after those it is read from.
+        vary.clear();
+        for (id, &f) in f_links.iter().enumerate() {
+            let v = match self.links[id] {
+                Link::User(_) | Link::Pc(_) => self.chain(id as u32, c).unwrap_or(TPL_UNKNOWN),
+                // (One the first's writing did not read: nor does this one's.)
+                Link::Mem(..) if f == TPL_UNKNOWN => TPL_UNKNOWN,
+                Link::Mem(inner, _) if !vary[inner as usize] => {
+                    c.note(id as u32, Some(f));
+                    f
+                }
+                Link::Mem(..) => self.chain(id as u32, c).ok_or(NotMember::Read)?,
+            };
+            vary.push(v != f);
+        }
+        out[..n].copy_from_slice(&f_rec[..n]);
+        let k = user.len().min(tl::SGPR_DATA_USER as usize);
+        out[..k].copy_from_slice(&user[..k]);
+        parts.words.clear();
+        parts.res.clear();
+        parts.loads.clear();
+        parts.gpu.clear();
+        if k > 0 {
+            parts.words.push((0, k as u32));
+        }
+        srcs.ranges.clear();
+        srcs.ranges.extend_from_slice(&f_srcs.ranges);
+        srcs.images.clear();
+        srcs.images.extend_from_slice(&f_srcs.images);
+        srcs.formats.clear();
+        srcs.formats.extend_from_slice(&f_srcs.formats);
+        srcs.lod_counted = f_srcs.lod_counted;
+        srcs.loads.clear();
+        srcs.gpu.clear();
+        // The resources whose descriptors come through a chain that differs, or from user words that
+        // differ: read again where they are read-only buffers or global bases.
+        let zp = reg.zero_page();
+        for (i, r) in self.plan.resources.iter().enumerate() {
+            let differs = self.descs[i].dws.iter().any(|&d| match d {
+                Dw::Mem(ch, _) | Dw::PtrLo(ch, _) | Dw::PtrHi(ch, _) => vary[ch as usize],
+                Dw::User(u) => user.get(u as usize) != f_user.get(u as usize),
+                Dw::Unknown | Dw::Const(_) => false,
+            });
+            if !differs {
+                continue;
+            }
+            if r.written {
+                return Err(NotMember::Written);
+            }
+            let range = match r.kind {
+                ResKind::Buffer => {
+                    let v = self.desc::<4>(i, c).ok_or(NotMember::Read)?;
+                    if r.formatted && f_srcs.formats.iter().find(|e| e.0 == i as u32).map(|e| e.1) != Some(v[3]) {
+                        return Err(NotMember::Format);
+                    }
+                    self.buffer_entry(i, &v, zp, reg, out, &mut c.o)
+                }
+                ResKind::Global => {
+                    let w = self.desc::<2>(i, c).ok_or(NotMember::Read)?;
+                    self.global_entry(i, &w, zp, reg, out, &mut c.o)
+                }
+                ResKind::Image | ResKind::Sampler | ResKind::ImageTable => return Err(NotMember::Image),
+            };
+            if c.o.unplaced > 0 {
+                return Err(NotMember::Unplaced);
+            }
+            let e = srcs.ranges.iter_mut().find(|e| e.0 == i).ok_or(NotMember::Read)?;
+            (e.1, e.2) = range;
+            let ri = self.res_info + tl::RES_INFO_DWORDS * i as u32;
+            let ai = self.address_entry(i) as u32;
+            parts.words.push((ri, ri + tl::RES_INFO_DWORDS));
+            parts.words.push((ai, ai + tl::ADDR_INFO_DWORDS));
+            parts.res.push(i as u32);
+        }
+        // The loads: those whose pointers differ read again.
+        for (i, l) in self.plan.loads.iter().enumerate() {
+            let ch = self.load_link[i];
+            let own = vary[ch as usize];
+            let a = self.chain(ch, c).and_then(|b| b.checked_add(l.offset as u64));
+            if self.gpu_load(i) {
+                if let Some(a) = a {
+                    srcs.gpu.push((a, l.dwords));
+                    if own {
+                        parts.gpu.push((a, l.dwords));
+                    }
+                }
+                continue;
+            }
+            let at = self.load_offsets[i];
+            let a = a.ok_or(NotMember::Read)?;
+            srcs.loads.push((at, a, l.dwords));
+            if own {
+                let dst = &mut out[at as usize..(at + l.dwords) as usize];
+                if !c.mem.read(a, dst) {
+                    return Err(NotMember::Read);
+                }
+                c.o.read += l.dwords;
+                parts.words.push((at, at + l.dwords));
+                parts.loads.push((at, a, l.dwords));
+            }
+        }
+        Ok(c.o.read)
+    }
+
     /// Writes the record of a command with these user data words into `out`
     /// (`dwords()` long). `code_base`: the program's guest address.
     pub fn write(&self, user: &[u32], code_base: u64, mem: &mut dyn Memory, reg: &mut dyn Registry, out: &mut [u32]) -> Result<Outcome, String> {
@@ -554,11 +785,24 @@ impl<'a> Writer<'a> {
     /// `write`, and with `srcs` the command's `sources` as well, from the same pass: the pointers
     /// and descriptors the record reads are those the sources name (a second pass read them all
     /// again, ~33% of the walk the record writing, run -011019).
-    pub fn write_ex(&self, user: &[u32], code_base: u64, mem: &mut dyn Memory, reg: &mut dyn Registry, out: &mut [u32], mut srcs: Option<&mut Sources>) -> Result<Outcome, String> {
+    pub fn write_ex(&self, user: &[u32], code_base: u64, mem: &mut dyn Memory, reg: &mut dyn Registry, out: &mut [u32], srcs: Option<&mut Sources>) -> Result<Outcome, String> {
+        self.write_all(user, code_base, mem, reg, out, srcs, None)
+    }
+
+    /// `write_ex` with its sources, and the chains' values as it read them by their number
+    /// (`TPL_UNKNOWN` where it read none) into `links`: a run's first record, whose members
+    /// `member` makes from it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_tpl(&self, user: &[u32], code_base: u64, mem: &mut dyn Memory, reg: &mut dyn Registry, out: &mut [u32], srcs: &mut Sources, links: &mut Vec<u64>) -> Result<Outcome, String> {
+        self.write_all(user, code_base, mem, reg, out, Some(srcs), Some(links))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_all(&self, user: &[u32], code_base: u64, mem: &mut dyn Memory, reg: &mut dyn Registry, out: &mut [u32], mut srcs: Option<&mut Sources>, links: Option<&mut Vec<u64>>) -> Result<Outcome, String> {
         if out.len() < self.dwords() {
             return Err(format!("record of {} dwords for a layout of {}", out.len(), self.dwords()));
         }
-        let r = self.write_inner(user, code_base, mem, reg, out, srcs.as_deref_mut());
+        let r = self.write_inner(user, code_base, mem, reg, out, srcs.as_deref_mut(), links);
         if self.spec.lod_stats {
             use std::sync::atomic::Ordering::Relaxed;
             let counted = self.lod_counted(out);
@@ -597,7 +841,8 @@ impl<'a> Writer<'a> {
         counted
     }
 
-    fn write_inner(&self, user: &[u32], code_base: u64, mem: &mut dyn Memory, reg: &mut dyn Registry, out: &mut [u32], mut srcs: Option<&mut Sources>) -> Result<Outcome, String> {
+    #[allow(clippy::too_many_arguments)]
+    fn write_inner(&self, user: &[u32], code_base: u64, mem: &mut dyn Memory, reg: &mut dyn Registry, out: &mut [u32], mut srcs: Option<&mut Sources>, links: Option<&mut Vec<u64>>) -> Result<Outcome, String> {
         if let Some(s) = srcs.as_deref_mut() {
             *s = Sources { ranges: Vec::with_capacity(self.plan.resources.len()), loads: Vec::with_capacity(self.plan.loads.len()), images: Vec::new(), gpu: Vec::with_capacity(self.n_gpu()), formats: Vec::with_capacity(self.n_formats), lod_counted: None };
         }
@@ -638,71 +883,27 @@ impl<'a> Writer<'a> {
         out[self.addr_at as usize + 1] = (zp >> 32) as u32;
         // Resources.
         for (i, r) in self.plan.resources.iter().enumerate() {
-            let ri = (self.res_info + tl::RES_INFO_DWORDS * i as u32) as usize;
-            let ai = (self.addr_at + tl::ADDR_HEADER_DWORDS + tl::ADDR_INFO_DWORDS * i as u32) as usize;
             match r.kind {
                 ResKind::Buffer => {
                     let Some(v) = self.desc::<4>(i, c) else {
+                        let ai = self.address_entry(i);
                         out[ai] = zp as u32;
                         out[ai + 1] = (zp >> 32) as u32;
                         continue;
                     };
-                    let (base, stride, records, oob) = vsharp(&v);
-                    let extent = if stride == 0 { records as u64 } else { records as u64 * stride as u64 };
+                    let range = self.buffer_entry(i, &v, zp, reg, out, &mut c.o);
                     if let Some(s) = srcs.as_deref_mut() {
-                        let b3 = base & 3;
-                        s.ranges.push((i, base - b3, (b3 + extent).next_multiple_of(4)));
+                        s.ranges.push((i, range.0, range.1));
                         if r.formatted {
                             s.formats.push((i as u32, v[3]));
-                        }
-                    }
-                    let limit = if oob <= 1 && stride != 0 { records } else { u32::MAX };
-                    let bias = base & mark_align();
-                    let range = (bias + extent).next_multiple_of(4);
-                    out[ri] = bias as u32;
-                    out[ri + 1] = stride;
-                    out[ri + 2] = extent.min(u32::MAX as u64) as u32;
-                    out[ri + 3] = limit;
-                    match reg.address(base - bias, range.max(4)) {
-                        Some((va, avail)) => {
-                            out[ai] = va as u32;
-                            out[ai + 1] = (va >> 32) as u32;
-                            out[ai + 2] = range.min(avail).min(u32::MAX as u64) as u32;
-                            out[ai + 3] = mark_word(base - bias, range.min(avail));
-                        }
-                        None => {
-                            c.o.unplaced += 1;
-                            out[ai] = zp as u32;
-                            out[ai + 1] = (zp >> 32) as u32;
-                            out[ai + 3] = u32::MAX;
                         }
                     }
                 }
                 ResKind::Global => {
                     let Some(w) = self.desc::<2>(i, c) else { continue };
-                    let base = (w[0] as u64 | ((w[1] as u64) << 32)) & ADDR_MASK;
-                    let size = r.extent.map(|e| e as u64).unwrap_or(256 << 20);
+                    let range = self.global_entry(i, &w, zp, reg, out, &mut c.o);
                     if let Some(s) = srcs.as_deref_mut() {
-                        let b3 = base & 3;
-                        s.ranges.push((i, base - b3, (b3 + size).next_multiple_of(4)));
-                    }
-                    let bias = base & mark_align();
-                    out[ri] = bias as u32;
-                    out[ri + 2] = size.min(u32::MAX as u64) as u32;
-                    out[ri + 3] = u32::MAX;
-                    match reg.address(base - bias, (bias + size).next_multiple_of(4)) {
-                        Some((va, avail)) => {
-                            out[ai] = va as u32;
-                            out[ai + 1] = (va >> 32) as u32;
-                            out[ai + 2] = (bias + size).min(avail).min(u32::MAX as u64) as u32;
-                            out[ai + 3] = mark_word(base - bias, (bias + size).min(avail));
-                        }
-                        None => {
-                            c.o.unplaced += 1;
-                            out[ai] = zp as u32;
-                            out[ai + 1] = (zp >> 32) as u32;
-                            out[ai + 3] = u32::MAX;
-                        }
+                        s.ranges.push((i, range.0, range.1));
                     }
                 }
                 ResKind::Image | ResKind::Sampler | ResKind::ImageTable => {}
@@ -827,6 +1028,9 @@ impl<'a> Writer<'a> {
         if let Some(sr) = srcs {
             sr.images = self.image_sources_in(c);
         }
+        if let Some(l) = links {
+            self.link_values(c, l);
+        }
         Ok(c.o)
     }
 }
@@ -920,7 +1124,7 @@ mod tests {
         let mut out = vec![0xFFFF_FFFF; w.dwords()];
         let user = [table as u32, (table >> 32) as u32, 99];
         let o = w.write(&user, 0x10_0888_0000, &mut mem, &mut reg, &mut out).unwrap();
-        assert_eq!(o, Outcome { read: 2 + 8 + 4 + 4, unread: 0, unresolved: 0, unplaced: 0, table_long: 0, table_long_base: 0 });
+        assert_eq!(o, Outcome { read: 2 + 8 + 4 + 4, unread: 0, unresolved: 0, unplaced: 0, table_long: 0, table_long_base: 0, not_images: 0 });
         assert_eq!(&out[..3], &user);
         let lo = tl::load_offsets(&plan)[0] as usize;
         assert_eq!(&out[lo..lo + 2], &[7, 8]);
@@ -961,5 +1165,78 @@ mod tests {
         // The unresolved buffer reads the zero page.
         let ai = (tl::addr_info_offset(&plan) + tl::ADDR_HEADER_DWORDS) as usize;
         assert_eq!(&out[ai..ai + 2], &[0, 0xD100]);
+    }
+
+    /// A run's member (`Writer::member`) is the record the whole writer writes for it: an item
+    /// pointer in user data 0-1, the item's mesh block pointer at +0 (a read-only buffer's V# at
+    /// its +0), the pass's block pointer at +8 (a written buffer's V# at its +0), and a load of 2
+    /// dwords from the item at +0x10.
+    #[test]
+    fn member_is_the_whole_writers_record() {
+        let item = Ptr::User(0);
+        let mesh = Ptr::Mem(Box::new(item.clone()), 0);
+        let pass = Ptr::Mem(Box::new(item.clone()), 8);
+        let v4 = |p: &Ptr| (0..4).map(|k| Prov::Mem(p.clone(), 4 * k)).collect::<Vec<_>>();
+        let mut plan = Plan::default();
+        plan.resources.push(res(ResKind::Buffer, v4(&mesh)));
+        let mut wr = res(ResKind::Buffer, v4(&pass));
+        wr.written = true;
+        plan.resources.push(wr);
+        plan.loads.push(ScalarLoad { ptr: item.clone(), offset: 0x10, dwords: 2 });
+        let spec = spec(vec![tl::ResSpec::Buffer { format: 0, dst_sel: 0 }, tl::ResSpec::Buffer { format: 0, dst_sel: 0 }]);
+        let layout = tl::native::layout(&[], &plan, &spec).unwrap();
+        let w = Writer::new(&plan, &spec, &layout);
+        let mut m = HashMap::new();
+        let mut put = |a: u64, v: &[u32]| {
+            for (k, &x) in v.iter().enumerate() {
+                m.insert(a + 4 * k as u64, x);
+            }
+        };
+        let (mesh_x, mesh_y, pass_p, pass_q) = (0x13_0000_0000u64, 0x13_0100_0000u64, 0x13_0200_0000u64, 0x13_0300_0000u64);
+        put(mesh_x, &[0x8000_0000, 0x0010_0013, 16, 0x3000_0000]);
+        put(mesh_y, &[0x9000_0004, 0x0010_0013, 32, 0x3000_0000]);
+        put(pass_p, &[0xA000_0000, 0x0010_0013, 8, 0x3000_0000]);
+        put(pass_q, &[0xB000_0000, 0x0010_0013, 8, 0x3000_0000]);
+        let items = 0x12_0000_0000u64;
+        let item_at = |k: u64| items + 0x28 * k;
+        for (k, (mesh, pass, a, b)) in [(mesh_x, pass_p, 11, 12), (mesh_x, pass_p, 21, 22), (mesh_y, pass_p, 31, 32), (mesh_x, pass_q, 41, 42)].into_iter().enumerate() {
+            let at = item_at(k as u64);
+            put(at, &[mesh as u32, (mesh >> 32) as u32, pass as u32, (pass >> 32) as u32, a, b]);
+        }
+        let mut mem = Mem(m);
+        let mut reg = Reg::default();
+        let code = 0x10_0888_0000u64;
+        let user = |k: u64| [item_at(k) as u32, (item_at(k) >> 32) as u32, 5];
+        let ua = user(0);
+        let mut first = vec![0; w.dwords()];
+        let mut fsrcs = Sources::default();
+        let mut links = Vec::new();
+        let fo = w.write_tpl(&ua, code, &mut mem, &mut reg, &mut first, &mut fsrcs, &mut links).unwrap();
+        assert_eq!((fo.unread, fo.unresolved, fo.unplaced), (0, 0, 0));
+        let mut vary = Vec::new();
+        for (k, own_res) in [(1u64, 0usize), (2, 1)] {
+            let ub = user(k);
+            let mut whole = vec![0; w.dwords()];
+            let mut wsrcs = Sources::default();
+            w.write_ex(&ub, code, &mut mem, &mut reg, &mut whole, Some(&mut wsrcs)).unwrap();
+            let mut out = vec![0xFFFF_FFFF; w.dwords()];
+            let mut srcs = Sources::default();
+            let mut parts = MemberParts::default();
+            w.member(&ub, code, &mut mem, &mut reg, (&ua, &links, &first, &fsrcs), &mut out, &mut srcs, &mut parts, &mut vary).unwrap();
+            assert_eq!(out, whole, "item {k}");
+            assert_eq!((&srcs.ranges, &srcs.loads, &srcs.gpu, &srcs.images, &srcs.formats), (&wsrcs.ranges, &wsrcs.loads, &wsrcs.gpu, &wsrcs.images, &wsrcs.formats), "item {k}");
+            assert_eq!(parts.res.len(), own_res, "item {k}");
+            assert_eq!(parts.loads.len(), 1, "item {k}");
+            // (Every word unlike the first's is in its own ranges.)
+            for (d, (&x, &y)) in out.iter().zip(&first).enumerate() {
+                if x != y {
+                    assert!(parts.words.iter().any(|&(a, b)| a as usize <= d && d < b as usize), "item {k}: word {d} not its own");
+                }
+            }
+        }
+        let mut out = vec![0; w.dwords()];
+        let mut srcs = Sources::default();
+        let mut parts = MemberParts::default();
+        assert_eq!(w.member(&user(3), code, &mut mem, &mut reg, (&ua, &links, &first, &fsrcs), &mut out, &mut srcs, &mut parts, &mut vary), Err(NotMember::Written));
     }
 }

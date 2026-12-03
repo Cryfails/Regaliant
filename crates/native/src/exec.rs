@@ -1542,7 +1542,6 @@ impl Exec {
     /// The record writer must have had a registry that returns guest
     /// addresses (`address(a) = a`) and zero for the zero page.
     pub fn place(&mut self, w: &Writer, plan: &rdna::analysis::Plan, rec: &mut [u32]) -> Result<(), String> {
-        use rdna::analysis::ResKind;
         let zero = self.zero.address;
         let at = w.address_entry(0) - rdna::translate::ADDR_HEADER_DWORDS as usize;
         if at + 1 < rec.len() {
@@ -1557,31 +1556,51 @@ impl Exec {
             rec[at + 3] = (m >> 32) as u32;
         }
         for (r, res) in plan.resources.iter().enumerate() {
-            if !matches!(res.kind, ResKind::Buffer | ResKind::Global) {
-                continue;
-            }
-            let e = w.address_entry(r);
-            if e + 2 >= rec.len() {
-                continue;
-            }
-            let va = rec[e] as u64 | (rec[e + 1] as u64) << 32;
-            let range = rec[e + 2] as u64;
-            let dev = if va != 0 && self.mirror.contains(va, range.max(4)) {
-                let before = self.mirror.pages;
-                let claim = if matches!(res.kind, ResKind::Global) && res.extent.is_none() && !res.written && self.gpu.sparse_strict && global_claim_cap() { range.min(GLOBAL_CLAIM_CAP) } else { range };
-                self.mirror.claim(&self.gpu, va, claim.max(4))?;
-                let grew = self.mirror.pages.saturating_sub(before);
-                if grew > 0 {
-                    let k = if matches!(res.kind, ResKind::Buffer) { 0 } else if res.extent.is_some() { 1 } else { 2 };
-                    MIRROR_GROWN[k].fetch_add(grew * self.mirror.page, std::sync::atomic::Ordering::Relaxed);
-                }
-                self.mirror.device_address(va)
-            } else {
-                zero
-            };
-            rec[e] = dev as u32;
-            rec[e + 1] = (dev >> 32) as u32;
+            self.place_one(w, res, r, rec)?;
         }
+        Ok(())
+    }
+
+    /// `place` for these resources alone: a run's member's own buffers (`record::MemberParts`),
+    /// over its run's first record as `place` placed it.
+    pub fn place_res(&mut self, w: &Writer, plan: &rdna::analysis::Plan, rec: &mut [u32], which: &[u32]) -> Result<(), String> {
+        for &r in which {
+            if let Some(res) = plan.resources.get(r as usize) {
+                self.place_one(w, res, r as usize, rec)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Resource `r`'s address entry (`place`): a buffer's or global base's guest address made the
+    /// mirror's device address, its pages claimed.
+    fn place_one(&mut self, w: &Writer, res: &rdna::analysis::Resource, r: usize, rec: &mut [u32]) -> Result<(), String> {
+        use rdna::analysis::ResKind;
+        if !matches!(res.kind, ResKind::Buffer | ResKind::Global) {
+            return Ok(());
+        }
+        let e = w.address_entry(r);
+        if e + 2 >= rec.len() {
+            return Ok(());
+        }
+        let zero = self.zero.address;
+        let va = rec[e] as u64 | (rec[e + 1] as u64) << 32;
+        let range = rec[e + 2] as u64;
+        let dev = if va != 0 && self.mirror.contains(va, range.max(4)) {
+            let before = self.mirror.pages;
+            let claim = if matches!(res.kind, ResKind::Global) && res.extent.is_none() && !res.written && self.gpu.sparse_strict && global_claim_cap() { range.min(GLOBAL_CLAIM_CAP) } else { range };
+            self.mirror.claim(&self.gpu, va, claim.max(4))?;
+            let grew = self.mirror.pages.saturating_sub(before);
+            if grew > 0 {
+                let k = if matches!(res.kind, ResKind::Buffer) { 0 } else if res.extent.is_some() { 1 } else { 2 };
+                MIRROR_GROWN[k].fetch_add(grew * self.mirror.page, std::sync::atomic::Ordering::Relaxed);
+            }
+            self.mirror.device_address(va)
+        } else {
+            zero
+        };
+        rec[e] = dev as u32;
+        rec[e + 1] = (dev >> 32) as u32;
         Ok(())
     }
 
@@ -2569,7 +2588,12 @@ impl Exec {
             }
         }
         r.groups += gx;
-        r.writes.extend(self.disp_writes.drain(..));
+        // (Each range once: a run's members bring their first's again, `record::MemberParts`.)
+        for x in self.disp_writes.drain(..) {
+            if !r.writes.contains(&x) {
+                r.writes.push(x);
+            }
+        }
         self.stats.ring_loads += copies.iter().map(|c| c.size / 4).sum::<u64>();
         r.copies.extend(copies);
         self.stats.dispatches += 1;

@@ -625,6 +625,7 @@ fn rec_thread() {
         if s != seq {
             seq = s;
             ps.last = Default::default();
+            ps.run = Default::default();
             past_unmet = false;
         }
         // (The unmet others' flags polled in guest memory every ~0.2 ms: when each turned met.)
@@ -920,6 +921,11 @@ pub(super) struct PreRec {
     pub(super) srcs: ::native::record::Sources,
     pub(super) outcome: Outcome,
     pub(super) owners: Vec<u8>,
+    /// Its run (`item_runs`): the run's first record's number, its members' too; 0 outside runs.
+    pub(super) run: u64,
+    /// A run's member: the words, resources and loads that are its own, the rest its first's
+    /// (`Writer::member`).
+    pub(super) member: Option<Box<::native::record::MemberParts>>,
 }
 
 /// The pre-walk's records by (submission, command, stage kind); its position, (submission << 24)
@@ -1308,7 +1314,7 @@ fn record(st: &mut State, regs: &Regs, kinds: &[u8], cmd: Option<&Command>) -> u
                     f.views(nv, nsm);
                 }
             }
-            let pre = |outcome: Outcome| std::sync::Arc::new(PreRec { addr, user: user.to_vec(), rec: buf[..n].to_vec(), srcs, outcome, owners: owners.clone() });
+            let pre = |outcome: Outcome| std::sync::Arc::new(PreRec { addr, user: user.to_vec(), rec: buf[..n].to_vec(), srcs, outcome, owners: owners.clone(), run: 0, member: None });
             match (kind, &r, cmd) {
                 (0, Ok(o), Some(Command::Dispatch { groups, initiator })) => f.dispatch(dispatch_local(regs), regs.get(Space::Sh, 0x213), prog, w, pre(*o), ::native::exec::Groups::Direct(*groups), *initiator),
                 (0, Ok(o), Some(Command::DispatchIndirect { addr: a, initiator })) => f.dispatch(dispatch_local(regs), regs.get(Space::Sh, 0x213), prog, w, pre(*o), ::native::exec::Groups::Indirect(*a), *initiator),
@@ -1372,6 +1378,149 @@ fn record(st: &mut State, regs: &Regs, kinds: &[u8], cmd: Option<&Command>) -> u
         }
     }
     ns
+}
+
+/// `DS_NATIVE_ITEM_CENSUS=<hash>+<hash>` (diagnosis): those programs' records, each guest read by
+/// its place in the writer's order (a plan's chains are read the same way every time): its size,
+/// whether its address is the record before's at that place (a run's shared blocks), its first
+/// page's owner, armed or not, and whether its words changed since that address was last read;
+/// the programs' runs (consecutive records of one program among a stage kind's) and their user
+/// pointers' strides. What
+/// a run's per-item chains reach and how often it changes, for core system 3's GPU-resolved item
+/// batches (NATIVE-DESIGN.md 8 (3)).
+fn item_census_progs() -> &'static [u64] {
+    static P: OnceLock<Vec<u64>> = OnceLock::new();
+    P.get_or_init(|| std::env::var("DS_NATIVE_ITEM_CENSUS").ok().map(|v| v.split('+').filter_map(|h| u64::from_str_radix(h.trim(), 16).ok()).collect()).unwrap_or_default())
+}
+
+/// A read's place in an item census (`ItemProg::pos`).
+#[derive(Default)]
+struct ItemPos {
+    n: u64,
+    bytes: u64,
+    same: u64,
+    armed: u64,
+    seen: u64,
+    changed: u64,
+    owners: HashMap<u8, u64>,
+}
+
+/// An item census's program (`item_census_progs`).
+#[derive(Default)]
+struct ItemProg {
+    recs: u64,
+    run: u64,
+    runs: u64,
+    run_recs: u64,
+    hist: [u64; 8],
+    strides: HashMap<i64, u64>,
+    prev_ptr: Option<u64>,
+    prev_log: Vec<(u64, u64)>,
+    pos: Vec<ItemPos>,
+}
+
+#[derive(Default)]
+struct ItemCensus {
+    progs: HashMap<u64, ItemProg>,
+    /// The program of the last record written of each stage kind (any program), the words last
+    /// read at each address (a hash), the flip the counts started at.
+    last: [u64; 4],
+    words: HashMap<u64, u64>,
+    from: u64,
+}
+
+static ITEM_CENSUS: Mutex<Option<ItemCensus>> = Mutex::new(None);
+
+fn item_run_end(p: &mut ItemProg) {
+    if p.run > 0 {
+        p.runs += 1;
+        p.run_recs += p.run;
+        p.hist[(63 - p.run.leading_zeros() as usize).min(7)] += 1;
+        p.run = 0;
+    }
+}
+
+/// A record written (`pre_record_rec`): `log` its guest reads when its program is in the census.
+fn item_census_note(hash: u64, kind: u8, flips: u64, user: &[u32], log: &[(u64, u64)]) {
+    let mut g = ITEM_CENSUS.lock();
+    let c = g.get_or_insert_with(Default::default);
+    let k = (kind as usize).min(3);
+    let consecutive = c.last[k] == hash;
+    if !consecutive {
+        if let Some(p) = c.progs.get_mut(&c.last[k]) {
+            item_run_end(p);
+        }
+    }
+    c.last[k] = hash;
+    if !item_census_progs().contains(&hash) {
+        return;
+    }
+    let ItemCensus { progs, words, .. } = c;
+    let p = progs.entry(hash).or_default();
+    p.recs += 1;
+    p.run += 1;
+    let ptr = (user.len() >= 2).then(|| user[0] as u64 | (user[1] as u64) << 32);
+    if consecutive {
+        if let (Some(a), Some(b)) = (ptr, p.prev_ptr) {
+            *p.strides.entry(a.wrapping_sub(b) as i64).or_default() += 1;
+        }
+    }
+    for (k, &(a, n)) in log.iter().enumerate().take(48) {
+        if p.pos.len() <= k {
+            p.pos.push(ItemPos::default());
+        }
+        let e = &mut p.pos[k];
+        e.n += 1;
+        e.bytes += n;
+        if consecutive && p.prev_log.get(k).is_some_and(|&(b, _)| b == a) {
+            e.same += 1;
+        }
+        if crate::hosted::armed(a) {
+            e.armed += 1;
+        }
+        *e.owners.entry(crate::engine::owner(a)).or_default() += 1;
+        if n <= 256 {
+            let mut buf = [0u32; 64];
+            let w = &mut buf[..(n / 4) as usize];
+            if Guest.read(a, w) {
+                let h = w.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| (h ^ x as u64).wrapping_mul(0x100_0000_01b3));
+                if let Some(old) = words.insert(a ^ n << 56, h) {
+                    e.seen += 1;
+                    if old != h {
+                        e.changed += 1;
+                    }
+                }
+            }
+        }
+    }
+    if words.len() > 1 << 21 {
+        words.clear();
+    }
+    p.prev_ptr = ptr;
+    p.prev_log.clear();
+    p.prev_log.extend_from_slice(log);
+    if flips < c.from + 300 {
+        return;
+    }
+    let fl = (flips - c.from).max(1) as f64;
+    c.from = flips;
+    let names = crate::engine::names();
+    let name = |o: u8| names.get(&o).cloned().unwrap_or_else(|| if o == 0 { "none".to_string() } else { format!("owner {o}") });
+    let pct = |a: u64, b: u64| if b == 0 { 0.0 } else { 100.0 * a as f64 / b as f64 };
+    for (h, p) in c.progs.iter_mut() {
+        item_run_end(p);
+        let mut st: Vec<(i64, u64)> = p.strides.iter().map(|(&k, &v)| (k, v)).collect();
+        st.sort_by_key(|x| std::cmp::Reverse(x.1));
+        let strides = st.iter().take(5).map(|&(k, v)| format!("{k:+#x} {:.0}%", pct(v, p.recs))).collect::<Vec<_>>().join(", ");
+        let places = p.pos.iter().enumerate().map(|(k, e)| {
+            let mut o: Vec<(u8, u64)> = e.owners.iter().map(|(&k, &v)| (k, v)).collect();
+            o.sort_by_key(|x| std::cmp::Reverse(x.1));
+            let os = o.iter().take(3).map(|&(k, v)| format!("{} {:.0}%", name(k), pct(v, e.n))).collect::<Vec<_>>().join(", ");
+            format!("#{k} {}B (in {:.0}% of the records) the record before's {:.0}%, armed {:.0}%, changed {:.0}% of {} seen before, owners {os}", e.bytes / e.n.max(1), pct(e.n, p.recs), pct(e.same, e.n), pct(e.armed, e.n), pct(e.changed, e.seen), e.seen)
+        }).collect::<Vec<_>>().join("; ");
+        crate::info!("native shadow: the item census {h:016x} over {fl:.0} flips: {:.0} records a flip; runs {:.1} a flip, {:.1} records each (lengths 1 {}, 2-3 {}, 4-7 {}, 8-15 {}, 16-31 {}, 32-63 {}, 64-127 {}, 128+ {}); the user pointer's strides within runs {strides}; reads by place: {places}", p.recs as f64 / fl, p.runs as f64 / fl, p.run_recs as f64 / p.runs.max(1) as f64, p.hist[0], p.hist[1], p.hist[2], p.hist[3], p.hist[4], p.hist[5], p.hist[6], p.hist[7]);
+        *p = ItemProg { prev_ptr: p.prev_ptr, prev_log: std::mem::take(&mut p.prev_log), ..Default::default() };
+    }
 }
 
 /// A logging view of guest memory: the ranges read.
@@ -1772,7 +1921,7 @@ fn list_stage(st: &mut State, stage: PreStage, disp: Option<(::native::exec::Gro
             if let Some(f) = st.exec.as_mut() {
                 f.image_owners(&owners);
                 views(f);
-                let pre = |outcome: Outcome| std::sync::Arc::new(PreRec { addr, user, rec: buf, srcs, outcome, owners });
+                let pre = |outcome: Outcome| std::sync::Arc::new(PreRec { addr, user, rec: buf, srcs, outcome, owners, run: 0, member: None });
                 match (disp, &r) {
                     (Some((groups, initiator, local, rsrc2)), Ok(o)) => f.dispatch(local, rsrc2, prog, w, pre(*o), groups, initiator),
                     (Some(_), Err(e)) => f.no_program(addr, || format!("its record not written: {e:?}")),
@@ -1999,6 +2148,11 @@ struct PreState {
     census: Option<Box<RecCensus>>,
     /// A flip listed in `list` (its chunk's hand-over stamped, `PreCmd::Flip`).
     flip_listed: bool,
+    /// The run at hand by stage kind (`item_runs`), the chains' values of the record being written
+    /// as a first, and `Writer::member`'s scratch list.
+    run: [Option<RunTpl>; 4],
+    tpl_links: Vec<u64>,
+    member_vary: Vec<bool>,
 }
 
 /// `DS_NATIVE_REC_CENSUS=1` (diagnosis): how often the records' pre-walk writes a record it wrote
@@ -2317,6 +2471,7 @@ fn prewalk_thread(rx: std::sync::mpsc::Receiver<(u32, Vec<(u64, u32)>, u64)>, ra
         if ps.records && pre_records() != 0 {
             ps.cmd_idx = 0;
             ps.last = Default::default();
+            ps.run = Default::default();
             // (Records of submissions walked already, left by commands the walk did not take.)
             let walked = WALKED.load(Ordering::Acquire);
             let mut g = PRE_RECS.lock();
@@ -2532,6 +2687,129 @@ fn pre_record(ps: &mut PreState, prog: &'static Prog, w: &'static Writer<'static
 /// A stage's record written by the pre-walk (the last one of its kind again when its program and
 /// user words are the same); the user words back when the writer failed (the walk writes it and
 /// meets the error).
+/// Item runs, on by default (`DS_NATIVE_ITEM_RUNS=0` off; `check`: each member also written whole and
+/// compared, the whole record taken where they differ): consecutive dispatches of one program written as members of their
+/// run's first record (`Writer::member`: its user words, and what they reach apart from the first's
+/// read again), the walk and the executor taking only what is a member's own
+/// (`exec::Front::dispatch_member`, `exec::Run::dispatch_member`). Core system 3's per-item work
+/// (NATIVE-DESIGN.md 8 (3)): the culls' runs share their pass's and sampler's blocks and mostly
+/// their meshes' (NATIVE-FINDINGS.md 2026-12-03 night, the item census). On: the level load +6.4%,
+/// the turn +3.9%, the executor ~1.8 ms a flip lighter at the level load (NATIVE-FINDINGS.md
+/// 2026-12-03 night, the members' A/B).
+pub(super) fn item_runs() -> u8 {
+    static M: OnceLock<u8> = OnceLock::new();
+    *M.get_or_init(|| match std::env::var("DS_NATIVE_ITEM_RUNS").ok().as_deref() {
+        Some("0") => 0,
+        Some("check") => 2,
+        _ => 1,
+    })
+}
+
+/// `DS_NATIVE_ITEM_RUNS_DRAWS=1` with `item_runs`: the draws' stages written as run members too (the
+/// item draws' vertex stages: their user words and meshes differ by item, NATIVE-FINDINGS.md
+/// 2026-12-03 night); their records are whole, the walk and the executor take them as any.
+pub(super) fn item_runs_draws() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_ITEM_RUNS_DRAWS").ok().as_deref() == Some("1"))
+}
+
+/// The records' thread's item runs (`item_runs`): members made, runs begun (firsts), records no
+/// member by `NotMember` (shape, read, written, image, format, unplaced), checked members the same
+/// as the whole writer's and unlike it.
+pub(super) static ITEM_RUN_REC: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+
+/// `DS_NATIVE_ITEM_RUNS_CENSUS=1` (diagnosis): the item runs' members and the records no member, by
+/// program and why (`NotMember`'s six, then members), for the item runs' report.
+pub(super) fn item_runs_census() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_ITEM_RUNS_CENSUS").ok().as_deref() == Some("1"))
+}
+
+pub(super) static ITEM_RUNS_BY_PROG: Mutex<Option<HashMap<u64, [u64; 7]>>> = Mutex::new(None);
+
+fn item_runs_note(hash: u64, k: usize) {
+    if item_runs_census() {
+        ITEM_RUNS_BY_PROG.lock().get_or_insert_with(HashMap::new).entry(hash).or_default()[k] += 1;
+    }
+}
+
+/// The runs' numbers (`PreRec::run`).
+static RUN_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// A run's first record on the records' thread (`item_runs`): its program's address and hash, the
+/// record, and its chains' values (`Writer::write_tpl`).
+struct RunTpl {
+    addr: u64,
+    hash: u64,
+    first: std::sync::Arc<PreRec>,
+    links: Vec<u64>,
+}
+
+/// The records' thread's registry for run members (`Writer::member`): buffer addresses as
+/// `IdRegistry` gives them; a member's images and samplers are its first's.
+struct AddrReg;
+
+impl Registry for AddrReg {
+    fn image(&mut self, _raw: &[u32; 8], _view: View) -> Result<u32, String> {
+        Err("a run member's images are its first's".to_string())
+    }
+    fn sampler(&mut self, _s: &[u32; 4], _compare: bool) -> Result<u32, String> {
+        Err("a run member's samplers are its first's".to_string())
+    }
+    fn address(&mut self, addr: u64, size: u64) -> Option<(u64, u64)> {
+        reg_address(addr, size)
+    }
+    fn zero_page(&self) -> u64 {
+        0
+    }
+}
+
+/// This dispatch's record as a member of the run at hand (`item_runs`), or its user words back where
+/// it is none (the whole writer's then).
+#[allow(clippy::too_many_arguments)]
+fn member_rec(ps: &mut PreState, prog: &'static Prog, w: &'static Writer<'static>, k: usize, addr: u64, user: Vec<u32>, n: usize) -> Result<std::sync::Arc<PreRec>, Vec<u32>> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let Some(t) = ps.run[k].as_ref().filter(|t| t.addr == addr && t.hash == prog.hash) else {
+        return Err(user);
+    };
+    let first = t.first.clone();
+    let mut buf = vec![0u32; n];
+    let mut srcs = ::native::record::Sources::default();
+    let mut parts = ::native::record::MemberParts::default();
+    let r = w.member(&user, addr, &mut Guest, &mut AddrReg, (&first.user, &t.links, &first.rec, &first.srcs), &mut buf, &mut srcs, &mut parts, &mut ps.member_vary);
+    let read = match r {
+        Ok(read) => read,
+        Err(why) => {
+            ITEM_RUN_REC[2 + why as usize].fetch_add(1, Relaxed);
+            item_runs_note(prog.hash, why as usize);
+            return Err(user);
+        }
+    };
+    if item_runs() == 2 {
+        let mut whole = vec![0u32; n];
+        let mut ws = ::native::record::Sources::default();
+        let owned = {
+            let mut g = reg();
+            g.cmd_owners.clear();
+            let r = w.write_ex(&user, addr, &mut Guest, &mut *g, &mut whole, Some(&mut ws));
+            r.is_ok_and(|o| o.unread == 0 && o.unresolved == 0 && o.unplaced == 0) && g.cmd_owners == first.owners
+        };
+        let same = owned && whole == buf && ws.ranges == srcs.ranges && ws.loads == srcs.loads && ws.gpu == srcs.gpu && ws.images == srcs.images && ws.formats == srcs.formats && ws.lod_counted == srcs.lod_counted;
+        if !same {
+            let k = ITEM_RUN_REC[9].fetch_add(1, Relaxed);
+            if k < 24 {
+                let differ: Vec<String> = whole.iter().zip(&buf).enumerate().filter(|(_, (a, b))| a != b).take(6).map(|(i, (a, b))| format!("@{i} {b:#x} (whole {a:#x})")).collect();
+                crate::info!("native shadow: item runs: a member of {:016x} unlike the whole writer's record (taken instead): words [{}], ranges {}, loads {}, GPU loads {}, images {}, formats {}, owners and outcome {}; its own words {:?}, resources {:?}", prog.hash, differ.join(", "), ws.ranges == srcs.ranges, ws.loads == srcs.loads, ws.gpu == srcs.gpu, ws.images == srcs.images, ws.formats == srcs.formats, owned, parts.words, parts.res);
+            }
+            return Err(user);
+        }
+        ITEM_RUN_REC[8].fetch_add(1, Relaxed);
+    }
+    ITEM_RUN_REC[0].fetch_add(1, Relaxed);
+    item_runs_note(prog.hash, 6);
+    Ok(std::sync::Arc::new(PreRec { addr, user, rec: buf, srcs, outcome: Outcome { read, ..first.outcome }, owners: first.owners.clone(), run: first.run, member: Some(Box::new(parts)) }))
+}
+
 fn pre_record_rec(ps: &mut PreState, prog: &'static Prog, w: &'static Writer<'static>, kind: u8, addr: u64, user: Vec<u32>) -> Result<std::sync::Arc<PreRec>, Vec<u32>> {
     let n = w.dwords();
     let k = (kind as usize).min(3);
@@ -2541,21 +2819,56 @@ fn pre_record_rec(ps: &mut PreState, prog: &'static Prog, w: &'static Writer<'st
         }
         return Ok(l.clone());
     }
+    // (A member of the run at hand, `item_runs`; else this record begins a run.)
+    let runs = item_runs() > 0 && (kind == 0 || item_runs_draws());
+    let user = if runs {
+        match member_rec(ps, prog, w, k, addr, user, n) {
+            Ok(p) => {
+                ps.last[k] = Some(p.clone());
+                return Ok(p);
+            }
+            Err(u) => u,
+        }
+    } else {
+        user
+    };
     let mut buf = vec![0u32; n];
     let mut srcs = ::native::record::Sources::default();
     let mut log: Vec<(u64, u64)> = Vec::new();
-    let logged = ps.census.is_some() && rec_sources_on();
+    let items = !item_census_progs().is_empty();
+    let logged = ps.census.is_some() && rec_sources_on() || items && item_census_progs().contains(&prog.hash);
     let (r, owners) = {
         let mut g = reg();
         g.cmd_owners.clear();
-        let r = if logged { w.write_ex(&user, addr, &mut Logged(&mut log), &mut *g, &mut buf, Some(&mut srcs)) } else { w.write_ex(&user, addr, &mut Guest, &mut *g, &mut buf, Some(&mut srcs)) };
+        let r = match (logged, runs) {
+            (true, true) => w.write_tpl(&user, addr, &mut Logged(&mut log), &mut *g, &mut buf, &mut srcs, &mut ps.tpl_links),
+            (true, false) => w.write_ex(&user, addr, &mut Logged(&mut log), &mut *g, &mut buf, Some(&mut srcs)),
+            (false, true) => w.write_tpl(&user, addr, &mut Guest, &mut *g, &mut buf, &mut srcs, &mut ps.tpl_links),
+            (false, false) => w.write_ex(&user, addr, &mut Guest, &mut *g, &mut buf, Some(&mut srcs)),
+        };
         (r, g.cmd_owners.clone())
     };
     let Ok(outcome) = r else {
         ps.last[k] = None;
+        if runs {
+            ps.run[k] = None;
+        }
         return Err(user);
     };
-    let p = std::sync::Arc::new(PreRec { addr, user, rec: buf, srcs, outcome, owners });
+    if items {
+        item_census_note(prog.hash, kind, ps.flips, &user, &log);
+    }
+    // (A record the walk runs begins a run: one it leaves out, none.)
+    let run = if runs && outcome.unread == 0 && outcome.unresolved == 0 && outcome.unplaced == 0 { RUN_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) } else { 0 };
+    let p = std::sync::Arc::new(PreRec { addr, user, rec: buf, srcs, outcome, owners, run, member: None });
+    if runs {
+        let old = ps.run[k].take();
+        if run != 0 {
+            let links = std::mem::replace(&mut ps.tpl_links, old.map(|t| t.links).unwrap_or_default());
+            ps.run[k] = Some(RunTpl { addr, hash: prog.hash, first: p.clone(), links });
+            ITEM_RUN_REC[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
     if let Some(c) = ps.census.as_mut() {
         let sc = logged.then(|| src_class(&log, &p.srcs.images));
         c.note(prog, ps.flips, addr, kind, &p.user, &p.rec, sc.as_ref());

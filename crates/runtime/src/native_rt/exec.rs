@@ -4631,6 +4631,32 @@ impl RecRef {
     }
 }
 
+/// The item runs' counts on the walk's and the executor's side (`shadow::item_runs`): the walk's
+/// members, the executor's over their run's first, those checked the same as the full path's and
+/// unlike it, and members the executor ran as any dispatch; then the same four for draws
+/// (`Run::draw_member`: drawn over their run's first, checked alike, unlike, drawn as any draw).
+static ITEM_RUNS_X: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+/// The records' thread's counts and these at the last report.
+static ITEM_RUNS_PREV: parking_lot::Mutex<[u64; 19]> = parking_lot::Mutex::new([0; 19]);
+
+/// The item runs' report (`shadow::item_runs`): a flip's counts in the last `fl` flips.
+fn item_runs_report(fl: f64) {
+    let r = &super::shadow::ITEM_RUN_REC;
+    let now: [u64; 19] = std::array::from_fn(|i| if i < 10 { r[i].load(Ordering::Relaxed) } else { ITEM_RUNS_X[i - 10].load(Ordering::Relaxed) });
+    let mut prev = ITEM_RUNS_PREV.lock();
+    let d: [f64; 19] = std::array::from_fn(|i| now[i].saturating_sub(prev[i]) as f64 / fl.max(1.0));
+    *prev = now;
+    if super::shadow::item_runs_census() {
+        if let Some(m) = super::shadow::ITEM_RUNS_BY_PROG.lock().take() {
+            let mut v: Vec<(u64, [u64; 7])> = m.into_iter().collect();
+            v.sort_by_key(|e| std::cmp::Reverse(e.1[..6].iter().sum::<u64>()));
+            let top: Vec<String> = v.iter().take(12).map(|(h, c)| format!("{h:016x} {:.0} members, no member {:.0} (written {:.0}, image {:.0}, format {:.0}, other {:.0})", c[6] as f64 / fl, c[..6].iter().sum::<u64>() as f64 / fl, c[2] as f64 / fl, c[3] as f64 / fl, c[4] as f64 / fl, (c[0] + c[1] + c[5]) as f64 / fl)).collect();
+            crate::info!("native exec: item runs by program, a flip in the last {fl:.0} flips, the most refused: {}", top.join("; "));
+        }
+    }
+    crate::info!("native exec: item runs, a flip in the last {fl:.0} flips: the records' thread {:.0} members, {:.0} runs begun; no member for the shape {:.1}, a failed read {:.1}, a written resource {:.1}, an image {:.1}, a format {:.1}, a buffer outside {:.1}; checked {:.0} as the whole writer's, {:.1} unlike it; the walk's members {:.0}; the executor's {:.0} over their run's first (checked {:.0} as the full path's, {:.1} unlike it), {:.1} run as any dispatch; the draws' members {:.0} drawn over their run's first (checked {:.0} as the full path's, {:.1} unlike it), {:.1} drawn as any draw", d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15], d[16], d[17], d[18]);
+}
+
 /// Records gathered before they go to the grave's thread (`Run::grave_flush`; at every flip too).
 const GRAVE_BATCH: usize = 512;
 
@@ -4639,6 +4665,38 @@ const GRAVE_BATCH: usize = 512;
 fn grave_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_GRAVE").ok().as_deref() != Some("0"))
+}
+
+/// An item run's first dispatch as the executor ran it (`Run::dispatch_member`, `shadow::item_runs`):
+/// its run, its pipeline's key and the streak's, the op it or its run's last member ran as
+/// (`Run::op_n`) and their queue, its written ranges, and its words as placed (taken from the
+/// executor's last record when its first member comes).
+struct MemberTpl {
+    run: u64,
+    key: PipeKey,
+    pkey: (u64, bool, [u32; 3], u32, u64),
+    op_n: u64,
+    queue: u32,
+    wb: Vec<(u64, u64)>,
+    placed: Option<Vec<u32>>,
+}
+
+/// An item run of draws as the executor drew its last (`Run::draw_member`,
+/// `shadow::item_runs_draws`): its run, its pipeline's key, the op it ran as and its queue,
+/// whether its stages store and whether it was noted as writing its depth target, its vertex
+/// stage's words as its first placed them (taken from the executor's last record when its first
+/// member comes), and its last draw's pixel stage as it came in (its words before its T#s were read
+/// again and placed): a member whose pixel stage's words are these draws with the executor's last
+/// pixel record as it is.
+struct DrawTpl {
+    run: u64,
+    key: u64,
+    op_n: u64,
+    queue: u32,
+    writes: bool,
+    depth_written: bool,
+    vs_placed: Option<Vec<u32>>,
+    ps_in: Option<Vec<u32>>,
 }
 
 /// A dispatch as the executor runs it.
@@ -6474,6 +6532,61 @@ impl Front {
     /// A record's load words whose memory the executor's own work writes
     /// (every page of it own when the walk meets the command): those come
     /// from the mirror on the GPU before the command (`Exec::rec_loads`).
+    /// Whether a run's member (`shadow::item_runs`) takes `dispatch_member`: the op before it is a
+    /// dispatch of its run with the same group, waves and no condition, both small and direct, and
+    /// nothing tainted, exact, traced, watched or censused here.
+    #[allow(clippy::too_many_arguments)]
+    fn member_walk_ok(&self, pre: &super::shadow::PreRec, prog: &Prog, local: [u32; 3], rsrc2: u32, initiator: u32, groups: Groups) -> bool {
+        let small = matches!(groups, Groups::Direct(g) if g[1] == 1 && g[2] == 1 && g[0] >= 1 && g[0] <= ::native::exec::RUN_SMALL);
+        let wave64 = initiator & (1 << 15) == 0;
+        small
+            && self.cond.is_none()
+            && !self.exact
+            && exec_takes()
+            && self.rule.tainted.is_empty()
+            && self.rule.tainted_bases.is_empty()
+            && prog.hash != FILL_KERNEL
+            && !super::images::traced(prog.hash)
+            && !watch_on(self.flips)
+            && group_census() == 0
+            && gpu_loads_check() == 0
+            && matches!(self.ops.last(), Some(Op::Dispatch(d)) if d.rec.pre.run == pre.run && d.prog.hash == prog.hash && d.local == local && d.rsrc2 == rsrc2 && d.wave64 == wave64 && d.cond.is_none() && matches!(d.groups, Groups::Direct(_)))
+    }
+
+    /// A run's member (`shadow::item_runs`) right after its run's dispatch: the pages of what it
+    /// reads apart from its run's first taken (its own buffers, its loads read apart and those read
+    /// on the GPU), its load words in the executor's own pages listed, and its op. Its run's other
+    /// buffers, its written ranges and their clears and fills are its first's.
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_member(&mut self, local: [u32; 3], rsrc2: u32, prog: &'static Prog, w: &'static Writer<'static>, pre: std::sync::Arc<super::shadow::PreRec>, groups: Groups, initiator: u32) {
+        let t = Tick::now();
+        let mut ups = Vec::new();
+        if let Some(m) = pre.member.as_deref() {
+            for &(r, base, size) in &pre.srcs.ranges {
+                if m.res.contains(&(r as u32)) {
+                    self.take(base, size, false, prog.hash, &mut ups);
+                }
+            }
+            for &(_, a, n) in &m.loads {
+                if n > 0 && in_window(a & !3, 4 * n as u64) {
+                    self.take(a & !3, 4 * n as u64, false, 0, &mut ups);
+                }
+            }
+            for &(a, n) in &m.gpu {
+                self.take_gpu_load(a, n, &mut ups);
+            }
+        }
+        self.upload(ups);
+        let own_loads = self.own_loads(&pre.srcs);
+        if prog_census() {
+            prog_census_note(0, prog.hash, 0, true, false, false);
+        }
+        self.ops.push(Op::Dispatch(Box::new(Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: RecRef::new(pre), groups, cond: None, own_loads, snap: None, loads_done: false, note: None, wb: Vec::new(), h: self.load_h, gpu: Vec::new() })));
+        self.stats.dispatches += 1;
+        ITEM_RUNS_X[0].fetch_add(1, Ordering::Relaxed);
+        self.stats.ns += t.elapsed().as_nanos() as u64;
+    }
+
     fn own_loads(&self, srcs: &::native::record::Sources) -> Vec<(u32, u64, u32)> {
         if self.rule.own.is_empty() || !own_loads_on() || srcs.loads.is_empty() {
             return Vec::new();
@@ -6535,6 +6648,11 @@ impl Front {
 
     pub(super) fn dispatch(&mut self, local: [u32; 3], rsrc2: u32, prog: &'static Prog, w: &'static Writer<'static>, pre: std::sync::Arc<super::shadow::PreRec>, groups: Groups, initiator: u32) {
         if !self.active() {
+            return;
+        }
+        // (A run's member right after its run's dispatch: only what is its own, `dispatch_member`.)
+        if pre.member.is_some() && self.member_walk_ok(&pre, prog, local, rsrc2, initiator, groups) {
+            self.dispatch_member(local, rsrc2, prog, w, pre, groups, initiator);
             return;
         }
         let out = &pre.outcome;
@@ -8922,6 +9040,11 @@ struct Run {
     prev_draw: bool,
     /// The buffers shared records are placed in (`RecRef::into_vec_in`): a draw's two stages.
     rec_bufs: [Vec<u32>; 2],
+    /// The ops run so far (`run_op`), the item run whose dispatch ran last (`dispatch_member`) and
+    /// the one whose draw did (`draw_member`).
+    op_n: u64,
+    member_tpl: Option<MemberTpl>,
+    draw_tpl: Option<DrawTpl>,
     /// Records the executor is done with (`RecRef::into_vec_in`), sent to be dropped on a thread
     /// of their own (`grave_flush`); `DS_NATIVE_GRAVE=0`: dropped here.
     grave: Vec<std::sync::Arc<super::shadow::PreRec>>,
@@ -10066,6 +10189,9 @@ impl Run {
                 self.stats.tsharp_bad,
                 self.stats.tsharp_full
             );
+            if super::shadow::item_runs() > 0 {
+                item_runs_report(fl);
+            }
             let per = |i: usize| cur.counts[i].saturating_sub(p.counts[i]) as f64 / fl;
             crate::info!("native exec: a flip's work in the last {} flips: {:.0} rendering instances begun, {:.0} indirect commands ({:.0} through the guard pass), {:.0} looks of the write watch for {:.0} takes ({:.0} passed waits left the looks as they were); the title's reads of GPU results waited {:.1} times for {:.1} ms, and for the walk {:.1} times for {:.1} ms; the GPU busy {:.1} ms in its command buffers; {:.0} dispatches joined into {:.0} runs ({:.1} begun anew for words an earlier dispatch of the run writes); the walk's records {:.0} reused, {:.0} written; command buffers handed to the GPU early {:.1}; batches of draws begun with none open {:.0}, in a new command buffer {:.0}, for a barrier {:.0}, for other targets {:.0}, after draws writing memory {:.0}; the records' ring copied to video memory {:.2} MiB", fl as u64, per(0), per(1), per(2), per(3), per(4), per(11), per(5), per(6) / 1e3, per(12), per(13) / 1e3, per(7) / 1e6, per(8), per(9), per(10), per(14), per(15), per(16), per(17), per(18), per(19), per(20), per(21), per(22) / 1048576.0);
             crate::info!("native exec: the takes' looks, a flip in the last {} flips: {:.1} passed waits raised the takes' floor; the executor waited {:.1} times for looks under way on the look thread ({:.2} ms); the look thread{}: {:.0} takes handed over, {:.0} looks over {:.0} windows ({:.0} pages found written, {:.1} looks that could not tell), {:.0} windows passed over as looked at after the take's stamp or under way, {:.0} armed ones left to the executor, busy {:.2} ms", fl as u64, per(25), per(23), per(24) / 1e6, if look_thread_on() { "" } else { " (off)" }, per(26), per(27), per(28), per(30), per(33), per(31), per(32), per(29) / 1e6);
@@ -11537,6 +11663,7 @@ impl Run {
 
     fn run_op(&mut self, q: u32, o: Op) {
         doing(OP_KINDS[op_kind(&o)]);
+        self.op_n += 1;
         self.ex.gq = q;
         // (`DS_NATIVE_LANES=1`: the title's compute queues' ops recorded for the compute-family queue,
         // the graphics ring's for the graphics queue, NATIVE-DESIGN.md 7m; serial for now.)
@@ -12998,7 +13125,131 @@ impl Run {
         Ok(())
     }
 
+    /// A run's member (`shadow::item_runs`) right after its run's dispatch on the same queue: its
+    /// run's first as `place` placed it, with the member's own words over it (`record::MemberParts`)
+    /// and its own buffers placed, every load's words as the executor patched them, and its run's
+    /// pipeline. Its T#s, image classes, pipeline key and views are its first's. `Err(d)` where it
+    /// runs as any dispatch. With `check` the full path's words beside it, taken where they differ.
+    fn dispatch_member(&mut self, mut d: Disp) -> Result<Result<(), String>, Disp> {
+        let run = d.rec.pre.run;
+        let ok = self.member_tpl.as_ref().is_some_and(|t| t.run == run && t.op_n + 1 == self.op_n && t.queue == self.cur_queue) && d.cond.is_none() && d.snap.is_none() && matches!(d.groups, Groups::Direct(_)) && order_watch().is_none() && !trace_read() && !skipped_prog(d.prog.hash);
+        if !ok {
+            return Err(d);
+        }
+        let (key, pkey) = match self.member_tpl.as_ref() {
+            Some(t) => (t.key, t.pkey),
+            None => return Err(d),
+        };
+        if !self.pipes.get(&key).is_some_and(|p| p.is_some()) {
+            return Err(d);
+        }
+        // (Its first just ran: its words as placed are the executor's last.)
+        if self.member_tpl.as_ref().is_some_and(|t| t.placed.is_none()) {
+            let placed = self.rec_bufs[0].clone();
+            if let Some(t) = self.member_tpl.as_mut() {
+                t.placed = Some(placed);
+            }
+        }
+        let pre = d.rec.pre.clone();
+        let Some(m) = pre.member.as_deref() else { return Err(d) };
+        let mut rec = std::mem::take(&mut self.rec_bufs[0]);
+        {
+            let placed: &[u32] = self.member_tpl.as_ref().and_then(|t| t.placed.as_deref()).unwrap_or(&[]);
+            let words = d.rec.words();
+            let fits = placed.len() == words.len() && m.words.iter().all(|&(a, b)| a <= b && b as usize <= words.len()) && d.rec.srcs().loads.iter().all(|&(at, _, n)| (at + n) as usize <= words.len());
+            if !fits {
+                self.rec_bufs[0] = rec;
+                return Err(d);
+            }
+            rec.clear();
+            rec.extend_from_slice(placed);
+            for &(a, b) in &m.words {
+                rec[a as usize..b as usize].copy_from_slice(&words[a as usize..b as usize]);
+            }
+            // (Every load's words as the executor patched them before it ran, not only its own.)
+            for &(at, _, n) in &d.rec.srcs().loads {
+                rec[at as usize..(at + n) as usize].copy_from_slice(&words[at as usize..(at + n) as usize]);
+            }
+        }
+        if !m.res.is_empty() {
+            if let Err(e) = self.ex.place_res(d.w, &d.prog.plan, &mut rec, &m.res) {
+                self.rec_bufs[0] = rec;
+                return Ok(Err(e));
+            }
+        }
+        if super::shadow::item_runs() == 2 {
+            if continuous() && !d.prog.layout.handles.is_empty() {
+                self.redo_tsharps(d.w, &mut d.rec, d.snap);
+            }
+            let mut full = d.rec.words().to_vec();
+            if self.ex.place(d.w, &d.prog.plan, &mut full).is_ok() && full.len() == rec.len() {
+                let differ: Vec<usize> = (0..rec.len()).filter(|&i| rec[i] != full[i]).collect();
+                if differ.is_empty() {
+                    ITEM_RUNS_X[2].fetch_add(1, Ordering::Relaxed);
+                } else {
+                    let k = ITEM_RUNS_X[3].fetch_add(1, Ordering::Relaxed);
+                    if k < 24 {
+                        let at: Vec<String> = differ.iter().take(6).map(|&i| format!("@{i} {:#x} (full {:#x})", rec[i], full[i])).collect();
+                        crate::info!("native exec: item runs: a member of {:016x} at flip {} unlike the full path's words (taken instead): {} words [{}]; its own words {:?}, resources {:?}", d.prog.hash, self.flips, differ.len(), at.join(", "), m.words, m.res);
+                    }
+                    rec.clear();
+                    rec.extend_from_slice(&full);
+                }
+            }
+        }
+        if self.streak.0 == pkey {
+            self.streak.1 += 1;
+        } else {
+            self.streak = (pkey, 1);
+        }
+        let Some(pipe) = self.pipes.get(&key).and_then(|p| p.as_ref()) else {
+            self.rec_bufs[0] = rec;
+            return Err(d);
+        };
+        self.ex.when = None;
+        {
+            let (h, q, g) = (d.prog.hash, self.cur_queue, d.groups);
+            self.img.note_frame_op(|| format!("dispatch {h:016x} queue {q:#x} groups {}", match g { Groups::Direct(g) => format!("{g:?}"), Groups::Indirect(a) => format!("indirect {a:#x}") }));
+        }
+        self.ex.rec_loads[0] = std::mem::take(&mut d.own_loads);
+        if let Some(t) = self.member_tpl.as_ref() {
+            self.ex.disp_writes.extend_from_slice(&t.wb);
+        }
+        let r = self.ex.dispatch(pipe, &rec, d.groups);
+        self.ex.disp_writes.clear();
+        self.ex.checkpoint(d.prog.hash, false);
+        if !d.prog.layout.handles.is_empty() {
+            self.img.trace_after(&mut self.ex, &d.prog.layout, &rec, d.prog.hash);
+        }
+        self.ex.rec_loads[0].clear();
+        self.rec_bufs[0] = rec;
+        if let Some(t) = self.member_tpl.as_mut() {
+            t.op_n = self.op_n;
+        }
+        drop(pre);
+        let Disp { rec: RecRef { pre, .. }, .. } = d;
+        if grave_on() {
+            self.grave.push(pre);
+            if self.grave.len() >= GRAVE_BATCH {
+                self.grave_flush();
+            }
+        }
+        if r.is_ok() {
+            self.stats.dispatches += 1;
+            ITEM_RUNS_X[1].fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(r)
+    }
+
     fn dispatch(&mut self, mut d: Disp) -> Result<(), String> {
+        // (A run's member right after its run's dispatch: over its first as placed, `dispatch_member`.)
+        if d.rec.pre.member.is_some() {
+            match self.dispatch_member(d) {
+                Ok(r) => return r,
+                Err(back) => d = back,
+            }
+        }
+        let (run, is_member) = (d.rec.pre.run, d.rec.pre.member.is_some());
         if let Some((consumer, producer)) = order_watch() {
             if d.prog.hash == producer {
                 self.stats.ow_prod += 1;
@@ -13265,7 +13516,14 @@ impl Run {
         self.ex.rec_loads[0] = std::mem::take(&mut d.own_loads);
         // (Its written ranges: a later dispatch of its run whose record's words they hold begins a
         // new run, `Exec::disp_writes`.)
+        let wb_first = (run != 0 && !is_member).then(|| d.wb.clone());
         self.ex.disp_writes = std::mem::take(&mut d.wb);
+        // (A member run as any dispatch: its run's written ranges, its first's, `dispatch_member`.)
+        if is_member {
+            if let Some(t) = self.member_tpl.as_ref().filter(|t| t.run == run) {
+                self.ex.disp_writes.extend_from_slice(&t.wb);
+            }
+        }
         let r = self.ex.dispatch(pipe, &rec, d.groups);
         self.ex.disp_writes.clear();
         self.ex.checkpoint(d.prog.hash, false);
@@ -13279,12 +13537,258 @@ impl Run {
             self.grave_flush();
         }
         r?;
+        // (An item run's first: its members go over it, `dispatch_member`; a member run whole: its run
+        // goes on while its first's words are kept.)
+        if run != 0 {
+            if let Some(wb) = wb_first {
+                self.member_tpl = Some(MemberTpl { run, key, pkey, op_n: self.op_n, queue: self.cur_queue, wb, placed: None });
+            } else if let Some(t) = self.member_tpl.as_mut().filter(|t| t.run == run && t.placed.is_some()) {
+                t.op_n = self.op_n;
+            } else {
+                self.member_tpl = None;
+            }
+            if is_member {
+                ITEM_RUNS_X[4].fetch_add(1, Ordering::Relaxed);
+            }
+        }
         self.stats.t_record += t2.elapsed();
         self.stats.dispatches += 1;
         Ok(())
     }
 
+    /// A run's draw member (`shadow::item_runs_draws`) right after its run's last draw: its vertex
+    /// stage over its first's words as placed, its own words over them and its own buffers placed;
+    /// its pixel stage the executor's last when its words came in as the last draw's did; the
+    /// pipeline, the targets and their views the last draw's. No T#s read again, no image classes,
+    /// key, placement, preparation or views per member. Given back (`Err`) to the full path when it
+    /// is not one.
+    #[allow(clippy::result_large_err)]
+    fn draw_member(&mut self, mut d: DrawOp) -> Result<Result<(), String>, DrawOp> {
+        let t0 = Tick::now();
+        let run = d.vs.2.pre.run;
+        let q = self.ex.gq;
+        let (key, take_placed, depth_noted) = {
+            let Some(t) = self.draw_tpl.as_ref() else { return Err(d) };
+            let ps_same = match (&d.ps, &t.ps_in) {
+                (None, None) => true,
+                (Some(x), Some(w)) => x.2.words() == &w[..],
+                _ => false,
+            };
+            let ok = t.run == run
+                && t.op_n + 1 == self.op_n
+                && t.queue == q
+                && !t.writes
+                && ps_same
+                && d.cond.is_none()
+                && d.snap.is_none()
+                && d.wb.is_empty()
+                && d.xdump.is_none()
+                && !trace_read()
+                && !depth_bisect_on()
+                && trace_depth() == 0
+                && !stencil_probe_on()
+                && indirect_log_flip() == 0
+                && !guard_read()
+                && order_watch().is_none()
+                && self.prev_draw
+                && self.last_tgt.as_ref().is_some_and(|c| c.0 == d.plan.colors && c.1 == d.plan.depth);
+            if !ok {
+                return Err(d);
+            }
+            (t.key, t.vs_placed.is_none(), t.depth_written)
+        };
+        // (The pipeline's key the last draw's: its stages' programs and classes, and the plan's parts
+        // the key is made of, the same.)
+        let p = &d.plan;
+        let key_same = self.last_gfx_key.as_ref().is_some_and(|(l, k)| *k == key && l.2 == d.vs.0.id && l.3 == d.ps.as_ref().map(|x| x.0.id) && l.4 == p.desc && l.5 == p.ps && l.6 == p.vs_wave64 && l.7 == p.base_instance);
+        if !key_same || !self.gfx.get(&key).is_some_and(|g| g.is_some()) {
+            return Err(d);
+        }
+        // (Its first just drew: its vertex stage's words as placed are the executor's last.)
+        if take_placed {
+            let placed = self.rec_bufs[0].clone();
+            if let Some(t) = self.draw_tpl.as_mut() {
+                t.vs_placed = Some(placed);
+            }
+        }
+        let pre = d.vs.2.pre.clone();
+        let Some(m) = pre.member.as_deref() else { return Err(d) };
+        let t_key = Tick::now();
+        let mut rec = std::mem::take(&mut self.rec_bufs[0]);
+        {
+            let placed: &[u32] = self.draw_tpl.as_ref().and_then(|t| t.vs_placed.as_deref()).unwrap_or(&[]);
+            let words = d.vs.2.words();
+            let fits = placed.len() == words.len() && m.words.iter().all(|&(a, b)| a <= b && b as usize <= words.len()) && d.vs.2.srcs().loads.iter().all(|&(at, _, n)| (at + n) as usize <= words.len());
+            if !fits {
+                self.rec_bufs[0] = rec;
+                return Err(d);
+            }
+            rec.clear();
+            rec.extend_from_slice(placed);
+            for &(a, b) in &m.words {
+                rec[a as usize..b as usize].copy_from_slice(&words[a as usize..b as usize]);
+            }
+            // (Every load's words as the executor patched them before it ran, not only its own.)
+            for &(at, _, n) in &d.vs.2.srcs().loads {
+                rec[at as usize..(at + n) as usize].copy_from_slice(&words[at as usize..(at + n) as usize]);
+            }
+        }
+        if !m.res.is_empty() {
+            if let Err(e) = self.ex.place_res(d.vs.1, &d.vs.0.plan, &mut rec, &m.res) {
+                self.rec_bufs[0] = rec;
+                return Ok(Err(e));
+            }
+        }
+        // (`check`: both stages' words as the full path makes them, taken where they differ.)
+        if super::shadow::item_runs() == 2 {
+            if continuous() && !d.vs.0.layout.handles.is_empty() {
+                self.redo_tsharps(d.vs.1, &mut d.vs.2, d.snap);
+            }
+            let mut full = d.vs.2.words().to_vec();
+            let mut unlike = 0usize;
+            if self.ex.place(d.vs.1, &d.vs.0.plan, &mut full).is_ok() && full.len() == rec.len() {
+                let differ: Vec<usize> = (0..rec.len()).filter(|&i| rec[i] != full[i]).collect();
+                if !differ.is_empty() {
+                    unlike += 1;
+                    let k = ITEM_RUNS_X[7].load(Ordering::Relaxed);
+                    if k < 24 {
+                        let at: Vec<String> = differ.iter().take(6).map(|&i| format!("@{i} {:#x} (full {:#x})", rec[i], full[i])).collect();
+                        crate::info!("native exec: item runs: a draw member's vertex stage {:016x} at flip {} unlike the full path's words (taken instead): {} words [{}]; its own words {:?}, resources {:?}", d.vs.0.hash, self.flips, differ.len(), at.join(", "), m.words, m.res);
+                    }
+                    rec.clear();
+                    rec.extend_from_slice(&full);
+                }
+            }
+            if let Some(ps) = d.ps.as_mut() {
+                if continuous() && !ps.0.layout.handles.is_empty() {
+                    self.redo_tsharps(ps.1, &mut ps.2, d.snap);
+                }
+                let mut full = ps.2.words().to_vec();
+                if self.ex.place(ps.1, &ps.0.plan, &mut full).is_ok() && full != self.rec_bufs[1] {
+                    unlike += 1;
+                    let k = ITEM_RUNS_X[7].load(Ordering::Relaxed);
+                    if k < 24 {
+                        let last = &self.rec_bufs[1];
+                        let differ: Vec<usize> = (0..full.len().min(last.len())).filter(|&i| last[i] != full[i]).collect();
+                        let at: Vec<String> = differ.iter().take(6).map(|&i| format!("@{i} {:#x} (full {:#x})", last[i], full[i])).collect();
+                        crate::info!("native exec: item runs: a draw member's pixel stage {:016x} at flip {} unlike the full path's words (taken instead): {} words of {} against {} [{}]", ps.0.hash, self.flips, differ.len(), full.len(), last.len(), at.join(", "));
+                    }
+                    if !ps.0.layout.handles.is_empty() {
+                        if let Err(e) = self.img.prepare(&mut self.ex, &ps.0.layout, &full, ps.0.hash) {
+                            self.rec_bufs[0] = rec;
+                            return Ok(Err(format!("ps {:016x}: its images: {e}", ps.0.hash)));
+                        }
+                    }
+                    self.rec_bufs[1] = full;
+                }
+            }
+            if unlike == 0 {
+                ITEM_RUNS_X[6].fetch_add(1, Ordering::Relaxed);
+            } else {
+                ITEM_RUNS_X[7].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let t_prep = Tick::now();
+        let p = &d.plan;
+        let (colors, depth) = match self.last_tgt.as_ref() {
+            Some(c) => (c.2, c.3),
+            None => {
+                self.rec_bufs[0] = rec;
+                return Err(d);
+            }
+        };
+        if let Some((s, _)) = &p.depth {
+            if let Err(e) = self.img.feed_depth(&mut self.ex, &s.key) {
+                self.rec_bufs[0] = rec;
+                return Ok(Err(format!("depth target's feed: {e}")));
+            }
+        }
+        let ds_clear = p.ds_clear.map(|(z, s, d, st)| {
+            let mut a = ash::vk::ImageAspectFlags::empty();
+            if z {
+                a |= ash::vk::ImageAspectFlags::DEPTH;
+            }
+            if s {
+                a |= ash::vk::ImageAspectFlags::STENCIL;
+            }
+            (a, d, st)
+        });
+        let targets = ::native::exec::Targets { colors, depth, extent: p.extent, ds_clear };
+        let t_tgt = Tick::now();
+        let Some(pipe) = self.gfx.get(&key).and_then(|g| g.as_ref()) else {
+            self.rec_bufs[0] = rec;
+            return Err(d);
+        };
+        self.ex.when = None;
+        {
+            let (vs, cq) = (d.vs.0.hash, self.cur_queue);
+            let ps = d.ps.as_ref().map_or(0, |x| x.0.hash);
+            self.img.note_frame_op(|| format!("draw vs {vs:016x} ps {ps:016x} queue {cq:#x}"));
+        }
+        self.ex.rec_loads = [std::mem::take(&mut d.vs_own_loads), std::mem::take(&mut d.ps_own_loads)];
+        self.ex.stencil_probe = false;
+        self.ex.draw_writes = false;
+        self.ex.draw_join = d.join;
+        let prec: Option<&[u32]> = if d.ps.is_some() { Some(&self.rec_bufs[1][..]) } else { None };
+        let r = self.ex.draw(pipe, &rec, prec, &targets, &p.dynamic, p.args);
+        let writer = d.ps.as_ref().map_or(d.vs.0.hash, |x| x.0.hash);
+        self.ex.checkpoint(writer, true);
+        let t_rec = Tick::now();
+        self.ex.draw_join = (false, None, None);
+        self.ex.when = None;
+        self.ex.rec_loads = [Vec::new(), Vec::new()];
+        self.rec_bufs[0] = rec;
+        if let Err(e) = r {
+            return Ok(Err(e));
+        }
+        // (Its colour targets were noted written by the run's last draw, with the same writer; its
+        // depth target where that draw did not note it.)
+        if !depth_noted {
+            if let Some((s, _)) = &p.depth {
+                if p.dynamic.z_write || p.ds_clear.is_some() {
+                    let k = self.img.resolved(&s.key);
+                    self.img.written.insert(k, writer);
+                    if let Some(t) = self.draw_tpl.as_mut() {
+                        t.depth_written = true;
+                    }
+                }
+            }
+        }
+        if let Some(t) = self.draw_tpl.as_mut() {
+            t.op_n = self.op_n;
+        }
+        self.stats.draw_parts[0] += t_key - t0;
+        self.stats.draw_parts[1] += t_prep - t_key;
+        self.stats.draw_parts[2] += t_tgt - t_prep;
+        self.stats.draw_parts[3] += t_rec - t_tgt;
+        drop(pre);
+        let DrawOp { vs: (_, _, RecRef { pre: vpre, .. }), ps, .. } = d;
+        if grave_on() {
+            self.grave.push(vpre);
+            if let Some((_, _, RecRef { pre: ppre, .. })) = ps {
+                self.grave.push(ppre);
+            }
+            if self.grave.len() >= GRAVE_BATCH {
+                self.grave_flush();
+            }
+        }
+        self.stats.draws += 1;
+        ITEM_RUNS_X[5].fetch_add(1, Ordering::Relaxed);
+        self.stats.t_draws += t0.elapsed();
+        Ok(Ok(()))
+    }
+
     fn draw(&mut self, mut d: DrawOp) -> Result<(), String> {
+        // (A run's member right after its run's last draw: over its first as placed, `draw_member`.)
+        if d.vs.2.pre.member.is_some() {
+            match self.draw_member(d) {
+                Ok(r) => return r,
+                Err(back) => d = back,
+            }
+        }
+        let (run, is_member) = (d.vs.2.pre.run, d.vs.2.pre.member.is_some());
+        // (A run's draw: its pixel stage's words as they came in, for the members after it.)
+        let ps_in = if run != 0 { d.ps.as_ref().map(|x| x.2.words().to_vec()) } else { None };
         if continuous() {
             // (The records and user data borrowed, not copied, a draw: `DrawOp`'s fields apart.)
             if !d.vs.0.layout.handles.is_empty() {
@@ -13635,10 +14139,12 @@ impl Run {
             let k = self.img.resolved(&s.key);
             self.img.written.insert(k, writer);
         }
+        let mut depth_written = false;
         if let Some((s, _)) = &p.depth {
             if p.dynamic.z_write || p.ds_clear.is_some() {
                 let k = self.img.resolved(&s.key);
                 self.img.written.insert(k, writer);
+                depth_written = true;
             }
         }
         self.rec_bufs[0] = vrec;
@@ -13647,6 +14153,25 @@ impl Run {
         }
         if self.grave.len() >= GRAVE_BATCH {
             self.grave_flush();
+        }
+        // (An item run's first: its members go over it, `draw_member`; a member drawn whole: its
+        // run goes on while its first's words are kept.)
+        if run != 0 {
+            let q = self.ex.gq;
+            if !is_member {
+                self.draw_tpl = Some(DrawTpl { run, key, op_n: self.op_n, queue: q, writes, depth_written, vs_placed: None, ps_in });
+            } else if let Some(t) = self.draw_tpl.as_mut().filter(|t| t.run == run && t.queue == q && t.vs_placed.is_some()) {
+                t.op_n = self.op_n;
+                t.key = key;
+                t.writes = writes;
+                t.depth_written = depth_written;
+                t.ps_in = ps_in;
+            } else {
+                self.draw_tpl = None;
+            }
+            if is_member {
+                ITEM_RUNS_X[8].fetch_add(1, Ordering::Relaxed);
+            }
         }
         self.stats.draws += 1;
         self.stats.t_draws += t0.elapsed();
@@ -14328,7 +14853,7 @@ fn run(rx: Receiver<Msg>) {
             Err(e) => crate::warn!("native exec: alone mode: no written-bit map ({e}): ranges written back as before"),
         }
     }
-    let mut r = Run { wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), gath_lanes: VecDeque::new(), dma_dirty: Pages::default(), imports: None, known: Vec::new(), look_floor: 0, label_due: Default::default(), pending_labels: BTreeMap::new(), label_rel: Default::default(), win_copy: Default::default(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), ab_phase: (0, 0, 0, Duration::ZERO), chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), grave: Vec::new(), grave_tx: None, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new() };
+    let mut r = Run { wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), gath_lanes: VecDeque::new(), dma_dirty: Pages::default(), imports: None, known: Vec::new(), look_floor: 0, label_due: Default::default(), pending_labels: BTreeMap::new(), label_rel: Default::default(), win_copy: Default::default(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), ab_phase: (0, 0, 0, Duration::ZERO), chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), op_n: 0, member_tpl: None, draw_tpl: None, grave: Vec::new(), grave_tx: None, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new() };
     // (The pipelines kept from earlier runs started on the prebuild workers, NATIVE-DESIGN.md 8.1;
     // not with the translator's probe, whose spec they lack.)
     if alone() && prebuild_on() && super::prep::on() && probe_spec().is_none() {

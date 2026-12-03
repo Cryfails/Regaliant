@@ -1656,6 +1656,7 @@ struct Totals {
 #[derive(Default)]
 struct RresOwnerCounts {
     matched_members: AtomicU64,
+    worker_members: AtomicU64,
     main_walks: AtomicU64,
     main_members: AtomicU64,
 }
@@ -1663,12 +1664,18 @@ struct RresOwnerCounts {
 impl RresOwnerCounts {
     fn reset(&self) {
         self.matched_members.store(0, Relaxed);
+        self.worker_members.store(0, Relaxed);
         self.main_walks.store(0, Relaxed);
         self.main_members.store(0, Relaxed);
     }
 
     fn first_member(&self, first: &AtomicU8, worker: bool, count: usize) {
-        if first.compare_exchange(0, 1, Relaxed, Relaxed).is_ok() && !worker {
+        if first.compare_exchange(0, 1, Relaxed, Relaxed).is_err() {
+            return;
+        }
+        if worker {
+            self.worker_members.fetch_add(count as u64, Relaxed);
+        } else {
             self.main_walks.fetch_add(1, Relaxed);
             self.main_members.fetch_add(count as u64, Relaxed);
         }
@@ -1677,8 +1684,15 @@ impl RresOwnerCounts {
     fn render(&self, out: &mut String, label: &str, view: &str) {
         let walks = self.main_walks.load(Relaxed);
         let members = self.main_members.load(Relaxed);
-        let share_of_matched_members = share(members, self.matched_members.load(Relaxed));
-        let _ = writeln!(out, "NPASS RRES main_cp_walk label={label} view={view} walks={walks} members={members} share_of_matched_members={share_of_matched_members:.6}");
+        let matched = self.matched_members.load(Relaxed);
+        let observed = members + self.worker_members.load(Relaxed);
+        let _ = write!(out, "NPASS RRES main_cp_walk label={label} view={view} walks={walks} members={members} share_of_matched_members=");
+        if matched > 0 && observed == matched {
+            let _ = write!(out, "{:.6}", share(members, matched));
+        } else {
+            out.push_str("unavailable");
+        }
+        let _ = writeln!(out, " matched_members={matched} observed_members={observed}");
     }
 }
 
@@ -3117,11 +3131,19 @@ mod tests {
         assert_eq!(allocations, 0);
         let mut out = String::new();
         pool.totals.rres_owner.render(&mut out, "W", "6");
-        assert_eq!(out, "NPASS RRES main_cp_walk label=W view=6 walks=1 members=3 share_of_matched_members=0.600000\n");
+        assert_eq!(out, "NPASS RRES main_cp_walk label=W view=6 walks=1 members=3 share_of_matched_members=0.600000 matched_members=5 observed_members=5\n");
         out.clear();
         pool.totals.rres_owner.reset();
         pool.totals.rres_owner.render(&mut out, "W", "1");
-        assert_eq!(out, "NPASS RRES main_cp_walk label=W view=1 walks=0 members=0 share_of_matched_members=0.000000\n");
+        assert_eq!(out, "NPASS RRES main_cp_walk label=W view=1 walks=0 members=0 share_of_matched_members=unavailable matched_members=0 observed_members=0\n");
+        out.clear();
+        pool.totals.rres_owner.matched_members.store(3, Relaxed);
+        pool.totals.rres_owner.render(&mut out, "W", "1");
+        assert!(out.ends_with("share_of_matched_members=unavailable matched_members=3 observed_members=0\n"));
+        out.clear();
+        pool.totals.rres_owner.first_member(&AtomicU8::new(0), true, 3);
+        pool.totals.rres_owner.render(&mut out, "W", "1");
+        assert!(out.ends_with("share_of_matched_members=0.000000 matched_members=3 observed_members=3\n"));
     }
 
     #[test]

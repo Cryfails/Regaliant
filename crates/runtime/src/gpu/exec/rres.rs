@@ -14,7 +14,9 @@ use super::{
 use crate::gpu::{fe2, precache, resident, shaders, tune, verify};
 use crate::gpu::resident::{MIRROR_BASE, PAGE};
 use crate::mem;
+use super::{Bound, Prepared, Resolved, BindingKind};
 use crate::gpu::native_pass::rres_w as w;
+use ash::vk::Handle as _;
 
 pub(in crate::gpu) mod snapshot;
 #[cfg(test)]
@@ -147,6 +149,113 @@ pub(in crate::gpu) struct Placement {
 }
 
 impl Exec {
+    pub(super) fn w_stage_try(&self, p: &Prepared) {
+        let Some(config) = w::stage_config() else { return; };
+        self.w_sync_batch();
+        let found = &p.found;
+        for binding in &found.tr.out.bindings {
+            let Some(i) = binding.kind_resource() else { continue; };
+            let Some(resource) = found.resources.get(i) else { continue; };
+            let Some(key) = w_key(p, i, binding.kind, resource) else {
+                if matches!(binding.kind, BindingKind::Address(_)) {
+                    w::gap(w::VSHARP, w::Gap::Address);
+                } else if matches!(resource, Resolved::Global(..)) {
+                    w::refuse(w::Reason::Pointer);
+                } else if matches!(binding.kind, BindingKind::StorageImage(_) | BindingKind::StorageImageMips(_) | BindingKind::ImageArray(_)) {
+                    w::refuse(w::Reason::ImageShape);
+                }
+                continue;
+            };
+            let pages = match resource {
+                Resolved::Buffer(v) => v.byte_size().filter(|&n| n > 0)
+                    .and_then(|n| v.base.checked_add(n - 1)).map_or(0, |end| (end >> 12) - (v.base >> 12) + 1),
+                _ => 0,
+            };
+            w::try_unit(key, pages, || match resource {
+                Resolved::Buffer(v) => {
+                    let size = v.byte_size().ok_or(w::Reason::Unsized)?;
+                    let written = found.tr.plan.resources[i].written;
+                    let place = w::try_place(self, PlacementKind::Vertex { slot: Some(key.slot), written, sized: true }, v.base, size);
+                    let candidate = snapshot::snapshot_test(snapshot::Inputs {
+                        resource: Some(snapshot::Resource {
+                            written, pointer: false, copy_kernel: crate::gpu::forward::is_copy_hash(p.code_hash),
+                            listed: super::snap_prog(p.code_hash),
+                        }),
+                        copy_snap: config.copy_snap, data_snapshots: config.data_snapshots,
+                        spike_snap: 0, const_snap: 0,
+                        placed_in_mirror: place.is_ok(), tiny_ok: !written && size > 0 && size <= super::TINY_SNAP_BYTES,
+                    });
+                    match candidate {
+                        snapshot::Decision::Snapshot => return Err(w::Reason::Copy),
+                        snapshot::Decision::Unknown("no_placement") => {}
+                        snapshot::Decision::Unknown(name) => return Err(w::Reason::snapshot(name)),
+                        snapshot::Decision::Mirror => {}
+                    }
+                    let (buffer, offset, avail) = place?.binding;
+                    let aligned = offset & !127;
+                    let bias = offset - aligned;
+                    let mut range = (bias + size).next_multiple_of(4).min(bias + avail);
+                    if found.tr.spec.hw_bounds && i < 64 && found.tr.out.unchecked_res & (1u64 << i) != 0 {
+                        range = range.min((bias & !3) + size.next_multiple_of(4));
+                    }
+                    Ok(w::Handle([buffer.as_raw(), aligned, range]))
+                }
+                Resolved::Image(t) => {
+                    use rdna::translate::{ImageDim, ResSpec};
+                    let reinterpreted = match found.tr.spec.resources.get(i) {
+                        Some(ResSpec::Image { dim: ImageDim::D2Array, .. }) => t.ty == 9,
+                        Some(ResSpec::Image { dim: ImageDim::D2, .. }) => t.ty == 13,
+                        _ => false,
+                    };
+                    if !super::d3or2d_bound(&found.tr.spec, binding.kind, i, t)
+                        || reinterpreted || crate::gpu::images::vk_format(t.format) == Some(vk::Format::R8_UINT)
+                    {
+                        return Err(w::Reason::ImageShape);
+                    }
+                    let (view, image) = crate::gpu::images::view_try(t, config.frame, config.scrubbing)
+                        .map_err(|_| w::Reason::Views)?.ok_or(w::Reason::ImageMiss)?;
+                    if w::is_depth_image(image.as_raw()) { return Err(w::Reason::TargetSampled); }
+                    Ok(w::Handle([view.as_raw(), 0, 0]))
+                }
+                Resolved::Sampler(raw) => {
+                    let compare = matches!(binding.kind, BindingKind::CompareSampler(_));
+                    let sampler = crate::gpu::images::sampler_try_with_extra(*raw, compare, config.sampler_extra)
+                        .map_err(|_| w::Reason::Images)?.ok_or(w::Reason::SamplerMiss)?;
+                    Ok(w::Handle([sampler.as_raw(), 0, 0]))
+                }
+                _ => Err(w::Reason::NoPlan),
+            });
+        }
+    }
+
+    pub(super) fn w_stage_compare(&self, p: &Prepared, bound: &Bound) {
+        self.w_sync_batch();
+        for binding in &p.found.tr.out.bindings {
+            let Some(i) = binding.kind_resource() else { continue; };
+            let Some(resource) = p.found.resources.get(i) else { continue; };
+            let Some(key) = w_key(p, i, binding.kind, resource) else { continue; };
+            let actual = if key.kind == w::VSHARP {
+                bound.bufs.iter().find(|(n, _)| *n == binding.binding)
+                    .map(|(_, info)| w::Handle([info.buffer.as_raw(), info.offset, info.range]))
+            } else {
+                bound.imgs.iter().find(|(n, ty, _)| {
+                    *n == binding.binding && if key.kind == w::TSHARP { *ty == vk::DescriptorType::SAMPLED_IMAGE }
+                    else { *ty == vk::DescriptorType::SAMPLER }
+                }).map(|(_, _, info)| if key.kind == w::TSHARP { w::Handle([info.image_view.as_raw(), 0, 0]) }
+                    else { w::Handle([info.sampler.as_raw(), 0, 0]) })
+            };
+            w::compare_unit(key, actual);
+        }
+    }
+
+    pub(super) fn w_old_copy(p: &Prepared, i: usize, kind: BindingKind, resource: &Resolved) {
+        if crate::gpu::native_pass::packet::w_epoch() != 0 && w::active()
+            && let Some(key) = w_key(p, i, kind, resource)
+        {
+            w::old_snapshot(key);
+        }
+    }
+
     pub(in crate::gpu) fn w_config(&self, config: PlaceConfig) -> Result<(), Refusal> { config.check(self.rec2) }
 
     pub(super) fn w_sync_batch(&self) { w::batch(self.batch_count, self.recording); }
@@ -334,6 +443,27 @@ impl Exec {
             Ok(true)
         }).ok_or(Refusal::Busy("backing"))?
     }
+}
+
+fn w_key(p: &Prepared, i: usize, binding: BindingKind, resource: &Resolved) -> Option<w::Key> {
+    let mut words = [0; 8];
+    let (kind, variant) = match (binding, resource) {
+        (BindingKind::Buffer(_), Resolved::Buffer(v)) => {
+            words[..4].copy_from_slice(&v.raw);
+            (w::VSHARP, 0)
+        }
+        (BindingKind::Image(_) | BindingKind::ImageAlt(_), Resolved::Image(t)) => {
+            words = t.raw;
+            (w::TSHARP, u32::from(matches!(binding, BindingKind::ImageAlt(_))) |
+                (u32::from(super::d3or2d_bound(&p.found.tr.spec, binding, i, t)) << 1))
+        }
+        (BindingKind::Sampler(_) | BindingKind::CompareSampler(_), Resolved::Sampler(raw)) => {
+            words[..4].copy_from_slice(raw);
+            (w::SSHARP, u32::from(matches!(binding, BindingKind::CompareSampler(_))))
+        }
+        _ => return None,
+    };
+    Some(w::Key { kind, program: p.code_hash, slot: std::sync::Arc::as_ptr(&p.found.tr) as usize ^ (i << 48), variant, words })
 }
 
 fn pages(base: u64, size: u64) -> Result<Range, &'static str> {

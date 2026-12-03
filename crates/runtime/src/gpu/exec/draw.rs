@@ -4053,6 +4053,7 @@ impl Exec {
                 self.bind_reuse = Some(k);
                 reused += 1;
             }
+            if witness { self.w_stage_try(p); }
             let mut b = self.bind_stage(p, false)?;
             notes[k] = self.bind_note.take();
             if draw_traces() {
@@ -4092,6 +4093,7 @@ impl Exec {
             if self.stopped {
                 return Err(super::STOPPED.into());
             }
+            if witness { self.w_stage_compare(p, &b); }
             if gens_hold && expect.is_some() && !self.delta.bind_same(k, &b) {
                 delta_mismatch(5, vs_addr, ps_addr);
             }
@@ -4837,6 +4839,7 @@ impl Exec {
         self.draw_bounds = bounds;
         // (After everything this draw recorded.)
         self.repeat = repeat.map(|r| Repeat { uses: self.cmd_uses.get(), ..r });
+        if rres_packet::w_epoch() != 0 { w::remember_full(); }
         self.last_draw_end = (self.batch_count, self.cmd_uses.get());
         if want_pipeline_receipt && let Some(pipeline) = pipeline_receipt {
             self.delta.native_pipeline = Some((self.last_draw_end, pipeline));

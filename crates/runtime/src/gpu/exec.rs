@@ -30377,6 +30377,9 @@ impl Exec {
                             }
                         }
                         let ri = res_info + RES_INFO_DWORDS as usize * i;
+                        if matches!(placement, Placement::Snapshot | Placement::PreCopy) {
+                            Self::w_old_copy(p, i, b.kind, res_i);
+                        }
                         p.sgpr_data[ri] = bias as u32;
                         p.sgpr_data[ri + 1] = stride;
                         p.sgpr_data[ri + 2] = bound_size.min(u32::MAX as u64) as u32;

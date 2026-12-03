@@ -1076,6 +1076,7 @@ fn reader_reserved_sites() -> Vec<(u64, usize)> {
         .chain([(0xa84e1f, 5)])
         .chain(np::FAM2_SITES.iter().map(|site| (site.rva, site.len)))
         .chain(np::draw_sites::guard_spans())
+        .chain(np::FAM2_ROW_SITES.iter().map(|site| (site.rva, site.len)))
         .chain(FIXES.iter().map(|fix| (fix.offset as u64, fix.from.0)))
         .collect()
 }
@@ -1115,6 +1116,41 @@ fn install_native_pass_fam2(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]
     if let Err((rva, reason)) = p.hook_group(ranges, &hooks) {
         np::fam2_patch_refused(hooks.len() as u64);
         crate::warn!("native_pass: second family hooks refused at eboot+{rva:#x} ({reason})");
+        return;
+    }
+    install_native_pass_fam2_rows(p, ranges, admitted);
+}
+
+// The row marker of the second family: one hook before each call of the
+// per-row issue function. It has its own fingerprints and shape check, and a
+// refusal removes only the marker. The entry and exit hooks stay.
+fn install_native_pass_fam2_rows(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)], entry_ok: [bool; 2]) {
+    use crate::gpu::native_pass as np;
+    use crate::patch::{GatedHandler, GatedHook};
+
+    let ready = {
+        let image: &[u8] = &*p.image;
+        np::fam2_rows_admit(entry_ok, |rva, len| {
+            let at = rva as usize;
+            image.get(at..at + len).map(<[u8]>::to_vec)
+        })
+    };
+    let hooks: Vec<GatedHook> = np::FAM2_ROW_SITES.iter().enumerate()
+        .filter(|(_, site)| ready[site.consumer as usize])
+        .map(|(index, site)| GatedHook {
+            rva: site.rva, len: site.len, handler: GatedHandler::Registers(np::fam2_row_hook), arg: index as u32,
+            gate: Some((np::fam2_rows_gate(), u32::MAX)), timing: None,
+        })
+        .collect();
+    if hooks.is_empty() {
+        return;
+    }
+    match p.hook_group(ranges, &hooks) {
+        Ok(()) => np::fam2_rows_installed(ready),
+        Err((rva, reason)) => {
+            np::fam2_rows_refused(hooks.len() as u64);
+            crate::warn!("native_pass: row marker hooks refused at eboot+{rva:#x} ({reason})");
+        }
     }
 }
 

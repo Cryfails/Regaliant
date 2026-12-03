@@ -20,6 +20,8 @@ use crate::gpu::native_pass::cost::{self, Group, TickPair};
 use crate::gpu::native_pass::report;
 use crate::mem::{MAP_GEN, copy_checked_walk};
 
+pub(in crate::gpu::native_pass) mod rows;
+
 // ---------------------------------------------------------------------------
 // Sites. The entries and exits are the only places this family hooks.
 
@@ -144,7 +146,12 @@ const J_DRAWS: usize = 6;
 const J_NO_ROW: usize = 7;
 const J_OUTSIDE: usize = 8;
 const J_UNEXECUTED: usize = 9;
-const J_FIELDS: usize = 10;
+// The row marker's cells. They stay zero while `fam2_rows` is off.
+const J_MARKED: usize = 10;
+const J_BY_MARKER: usize = 11;
+const J_MARKS_DROPPED: usize = 12;
+const J_BLOCKS_FULL: usize = 13;
+const J_FIELDS: usize = 14;
 static JOIN: [AtomicU64; J_FIELDS] = [const { AtomicU64::new(0) }; J_FIELDS];
 
 /// Add to a cell of one window. A cell that holds an older window restarts.
@@ -180,6 +187,9 @@ pub(super) struct Join {
     pub(super) rows_2: u64,
     pub(super) unresolved: u64,
     pub(super) draws_no_row: u64,
+    // Set only by the row marker: rows that had a mark, and rows it resolved.
+    pub(super) marked: u64,
+    pub(super) by_marker: u64,
 }
 
 /// A row issues at most two draws. The hooks see the span, not each row, so a
@@ -222,6 +232,8 @@ pub(super) struct Span {
     tally: AtomicU64,
     // The best earlier invocation, so a replay is not counted twice.
     best: AtomicU32,
+    // The row marker's block, only while `fam2_rows` is on.
+    lease: Option<rows::Lease>,
 }
 
 impl Span {
@@ -232,7 +244,13 @@ impl Span {
             seen: AtomicBool::new(false),
             tally: AtomicU64::new(0),
             best: AtomicU32::new(0),
+            lease: None,
         }
+    }
+
+    fn with_lease(mut self, lease: rows::Lease) -> Self {
+        self.lease = Some(lease);
+        self
     }
 
     fn touch(&self, number: u64, add: u32) {
@@ -274,7 +292,10 @@ impl Span {
 }
 
 fn fold_in(cells: &[AtomicU64; J_FIELDS], epoch: u64, rows: u64, draws: u64) {
-    let join = join_counts(rows, draws);
+    fold_join(cells, epoch, rows, draws, join_counts(rows, draws));
+}
+
+fn fold_join(cells: &[AtomicU64; J_FIELDS], epoch: u64, rows: u64, draws: u64, join: Join) {
     bump_in(cells, J_SPANS, epoch, 1);
     bump_in(cells, J_ROWS, epoch, rows);
     bump_in(cells, J_ROWS_0, epoch, join.rows_0);
@@ -283,13 +304,22 @@ fn fold_in(cells: &[AtomicU64; J_FIELDS], epoch: u64, rows: u64, draws: u64) {
     bump_in(cells, J_UNRESOLVED, epoch, join.unresolved);
     bump_in(cells, J_DRAWS, epoch, draws);
     bump_in(cells, J_NO_ROW, epoch, join.draws_no_row);
+    bump_in(cells, J_MARKED, epoch, join.marked);
+    bump_in(cells, J_BY_MARKER, epoch, join.by_marker);
 }
 
 impl Drop for Span {
     fn drop(&mut self) {
         let _cost = TickPair::start(Group::Fam2Join);
+        bump_in(&JOIN, J_MARKS_DROPPED, self.epoch, rows::dropped(self));
         match self.outcome.load(Relaxed) {
-            SEALED_STATE if self.seen.load(Relaxed) => fold_in(&JOIN, self.epoch, self.rows, self.draws()),
+            SEALED_STATE if self.seen.load(Relaxed) => {
+                let draws = self.draws();
+                match rows::marked_join(self, draws) {
+                    Some(join) => fold_join(&JOIN, self.epoch, self.rows, draws, join),
+                    None => fold_in(&JOIN, self.epoch, self.rows, draws),
+                }
+            }
             SEALED_STATE => bump_in(&JOIN, J_UNEXECUTED, self.epoch, self.rows),
             // Never sealed: no accepted command bytes held this span.
             _ => bump_in(&JOIN, J_OUTSIDE, self.epoch, self.rows),
@@ -334,6 +364,9 @@ struct Open {
     mapping: u64,
     reset: u64,
     epoch: u64,
+    // The row marker's block and the window gate it was claimed under.
+    lease: Option<rows::Lease>,
+    rows_gate: u32,
     _guard: OpenGuard,
 }
 
@@ -456,13 +489,33 @@ pub(crate) extern "sysv64" fn entry_hook(regs: *const u64, consumer: u32) {
     count(OPENED, 1);
     count(ROWS, rows);
     let (begin, end) = list.map_or((0, 0), list_words);
+    // The row marker is off unless its arm control is on for this window.
+    let rows_gate = rows::gate_for(epoch, consumer);
+    let lease = if rows_gate == 0 {
+        None
+    } else {
+        let lease = rows::claim(cursor.up);
+        if lease.is_none() {
+            bump_in(&JOIN, J_BLOCKS_FULL, epoch, 1);
+        }
+        lease
+    };
+    let handle = lease.as_ref().map(rows::Lease::handle);
+    let track = (rows_gate != 0).then(|| rows::Track {
+        producer, rsp, up: cursor.object.wrapping_add(16), mapping, gate: rows_gate, consumer,
+    });
     let mut open = Open {
-        producer, consumer, rsp, ctx, slot, owner, begin, end, rows, cursor, mapping, reset, epoch,
+        producer, consumer, rsp, ctx, slot, owner, begin, end, rows, cursor, mapping, reset, epoch, lease, rows_gate,
         _guard: OpenGuard::new(),
     };
     for slot in open_slots(table, producer) {
         match slot.put(open) {
-            Ok(()) => return,
+            Ok(()) => {
+                if let Some(track) = &track {
+                    rows::track(handle, track);
+                }
+                return;
+            }
             Err(returned) => open = returned,
         }
     }
@@ -478,11 +531,14 @@ pub(crate) extern "sysv64" fn exit_hook(regs: *const u64, consumer: u32) {
     let consumer = (consumer & 1) as u8;
     // Both prologues push rbp and set it to rsp. Both exit sites precede the pops.
     let Some(rsp) = saved(regs, 5).checked_add(8) else { return };
-    let Some(open) = open_slots(table, producer)
+    let Some(mut open) = open_slots(table, producer)
         .find_map(|slot| slot.take_if(|open| open.producer == producer && open.consumer == consumer && open.rsp == rsp))
     else {
         return;
     };
+    rows::untrack(producer, rsp);
+    // The marks count only if the control stayed on for the whole span.
+    let lease = if open.rows_gate != 0 && open.rows_gate == rows::gate_now() { open.lease.take() } else { None };
     if open.reset != OPEN_RESET.load(Acquire) || open.mapping != MAP_GEN.load(Acquire) {
         refuse(Refuse::Generation);
         return;
@@ -498,6 +554,10 @@ pub(crate) extern "sysv64" fn exit_hook(regs: *const u64, consumer: u32) {
     count(CLOSED, 1);
     let epoch = open.epoch;
     let span = Span::new(epoch, open.consumer, open.slot, open.owner, open.begin, open.end, open.rows);
+    let span = match lease {
+        Some(lease) => span.with_lease(lease),
+        None => span,
+    };
     if bytes.is_empty() {
         // Rows that wrote no command bytes issued no draws.
         span.sealed();
@@ -596,8 +656,9 @@ pub(super) fn merge(spans: &mut Vec<Sealed>, extra: Vec<Sealed>) {
 
 /// A decoded draw fell in this family's span. The window total counts it only
 /// while its own window is scored.
-pub(super) fn note_draw(record: &Span, number: u64, scored: bool) {
+pub(super) fn note_draw(record: &Span, number: u64, scored: bool, at: u64) {
     record.draw(number);
+    rows::note_draw(record, number, at);
     if scored {
         count(DRAWS, 1);
     }
@@ -612,6 +673,7 @@ struct Totals {
     cumulative: [u64; FIELDS],
     all_draws: Option<u64>,
     join: [u64; J_FIELDS],
+    marker_refused: u64,
 }
 
 fn per_flip(total: u64, flips: u64, cut: bool) -> String {
@@ -636,9 +698,10 @@ fn lines(label: &str, t: &Totals) -> String {
         && j[J_UNRESOLVED] == 0;
     let mut out = String::new();
     let _ = writeln!(out,
-        "NPASS FAM2 label={label} spans={} empty={} refused={refused} refused_by={} rows={} rows_0={} rows_1={} rows_2={} draws_in_spans={} draws_no_row={} rows_outside={} join_complete={}",
+        "NPASS FAM2 label={label} spans={} empty={} refused={refused} refused_by={} rows={} rows_0={} rows_1={} rows_2={} draws_in_spans={} draws_no_row={} rows_outside={} join_complete={} rows_marked={} rows_resolved_by_marker={} marks_dropped={} mark_blocks_full={} marker_refused={}",
         c[ENTERED], c[EMPTY], by.join(","), c[ROWS], j[J_ROWS_0], j[J_ROWS_1], j[J_ROWS_2],
-        j[J_DRAWS], j[J_NO_ROW], j[J_OUTSIDE], u8::from(complete));
+        j[J_DRAWS], j[J_NO_ROW], j[J_OUTSIDE], u8::from(complete),
+        j[J_MARKED], j[J_BY_MARKER], j[J_MARKS_DROPPED], j[J_BLOCKS_FULL], t.marker_refused);
     let family = per_flip(c[DRAWS], t.flips, t.cut);
     let all = t.all_draws.map_or_else(|| "unavailable".to_owned(), |n| per_flip(n, t.flips, t.cut));
     let ratio = t.all_draws.filter(|_| t.cut).and_then(|all| share(c[DRAWS], all))
@@ -667,7 +730,9 @@ pub(in crate::gpu::native_pass) fn render(
         }
     });
     let join = std::array::from_fn(|i| read_in(&JOIN, i, epoch));
-    out.push_str(&lines(label, &Totals { flips, cut, cumulative, all_draws: all_draws.filter(|_| cut), join }));
+    out.push_str(&lines(label, &Totals {
+        flips, cut, cumulative, all_draws: all_draws.filter(|_| cut), join, marker_refused: rows::refused(),
+    }));
 }
 
 #[cfg(test)]
@@ -810,15 +875,59 @@ mod tests {
         join[J_ROWS_0] = 4;
         join[J_ROWS_2] = 6;
         join[J_DRAWS] = 12;
-        let text = lines("L", &Totals { flips: 8, cut: true, cumulative, all_draws: Some(800), join });
+        let text = lines("L", &Totals { flips: 8, cut: true, cumulative, all_draws: Some(800), join, marker_refused: 0 });
         let rows: Vec<_> = text.lines().collect();
-        assert_eq!(rows[0], "NPASS FAM2 label=L spans=160 empty=40 refused=4 refused_by=fingerprint:1,bounds:0,generation:0,nested:3,missing_exit:0,full:0,patch:0 rows=800 rows_0=4 rows_1=0 rows_2=6 draws_in_spans=12 draws_no_row=0 rows_outside=0 join_complete=0");
+        assert_eq!(rows[0], "NPASS FAM2 label=L spans=160 empty=40 refused=4 refused_by=fingerprint:1,bounds:0,generation:0,nested:3,missing_exit:0,full:0,patch:0 rows=800 rows_0=4 rows_1=0 rows_2=6 draws_in_spans=12 draws_no_row=0 rows_outside=0 join_complete=0 rows_marked=0 rows_resolved_by_marker=0 marks_dropped=0 mark_blocks_full=0 marker_refused=0");
         assert_eq!(rows[1], "NPASS FAM2 SHARE label=L fam2_draws_per_flip=12.500 all_draws_per_flip=100.000 share=0.125000 spans_per_flip=20.000 rows_per_flip=100.000");
         assert_eq!(share(0, 0), None);
         assert_eq!(share(1, 4), Some(0.25));
-        let none = lines("L", &Totals { flips: 8, cut: false, cumulative: [0; FIELDS], all_draws: None, join: [0; J_FIELDS] });
+        let none = lines("L", &Totals {
+            flips: 8, cut: false, cumulative: [0; FIELDS], all_draws: None, join: [0; J_FIELDS], marker_refused: 0,
+        });
         assert!(none.contains("fam2_draws_per_flip=unavailable all_draws_per_flip=unavailable share=unavailable "));
         assert!(none.contains("join_complete=0"));
+    }
+
+    #[test]
+    fn marker_keys_are_appended_after_join_complete() {
+        let mut cumulative = [0; FIELDS];
+        cumulative[OPENED] = 2;
+        cumulative[ROWS] = 5;
+        let mut join = [0; J_FIELDS];
+        join[J_SPANS] = 2;
+        join[J_ROWS] = 5;
+        join[J_ROWS_0] = 3;
+        join[J_ROWS_1] = 2;
+        join[J_DRAWS] = 2;
+        join[J_MARKED] = 3;
+        join[J_BY_MARKER] = 5;
+        join[J_MARKS_DROPPED] = 1;
+        join[J_BLOCKS_FULL] = 4;
+        let text = lines("L", &Totals { flips: 8, cut: true, cumulative, all_draws: Some(9), join, marker_refused: 2 });
+        let first = text.lines().next().unwrap();
+        assert!(first.ends_with(
+            "join_complete=1 rows_marked=3 rows_resolved_by_marker=5 marks_dropped=1 mark_blocks_full=4 marker_refused=2"
+        ));
+        // The marker resolved every row, so only its own cells moved.
+        assert!(first.contains("rows_0=3 rows_1=2 rows_2=0 draws_in_spans=2"));
+    }
+
+    #[test]
+    fn a_marked_span_folds_its_rows_into_the_window_cells() {
+        let cells: [AtomicU64; J_FIELDS] = std::array::from_fn(|_| AtomicU64::new(0));
+        let join = rows::join_rows(0, 4, [(0, 1), (0, 0)].into_iter(), 0).unwrap();
+        fold_join(&cells, 6, 4, 1, join);
+        assert_eq!(read_in(&cells, J_SPANS, 6), 1);
+        assert_eq!(read_in(&cells, J_ROWS, 6), 4);
+        assert_eq!(read_in(&cells, J_ROWS_0, 6), 3);
+        assert_eq!(read_in(&cells, J_ROWS_1, 6), 1);
+        assert_eq!(read_in(&cells, J_UNRESOLVED, 6), 0);
+        assert_eq!(read_in(&cells, J_MARKED, 6), 2);
+        assert_eq!(read_in(&cells, J_BY_MARKER, 6), 4);
+        // Without marks the same span stays unresolved.
+        fold_in(&cells, 7, 4, 1);
+        assert_eq!(read_in(&cells, J_UNRESOLVED, 7), 4);
+        assert_eq!(read_in(&cells, J_BY_MARKER, 7), 0);
     }
 
     #[test]
@@ -830,7 +939,9 @@ mod tests {
         let mut cumulative = [0; FIELDS];
         cumulative[OPENED] = 1;
         cumulative[ROWS] = 2;
-        let base = |join: [u64; J_FIELDS]| Totals { flips: 8, cut: true, cumulative, all_draws: Some(1), join };
+        let base = |join: [u64; J_FIELDS]| Totals {
+            flips: 8, cut: true, cumulative, all_draws: Some(1), join, marker_refused: 0,
+        };
         assert!(lines("L", &base(join)).contains("join_complete=1"));
         let mut pending = base(join);
         pending.cumulative[OPENED] += 1;

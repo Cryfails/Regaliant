@@ -1145,6 +1145,9 @@ fn poll_control(path: &Path, state: &mut ControlPoll) {
                     (Some("switch"), Some(name), Some(value), None, None) => {
                         npass::switch(name, value).map_err(Into::into)
                     }
+                    (Some("arm"), Some(label), Some(intervals), Some("fam2_rows"), None) => {
+                        npass::arm_with(label, intervals, true).map_err(Into::into)
+                    }
                     (Some("report"), None, None, None, None) => npass::report(true).map_err(Into::into),
                     _ => Err(npass::USAGE.into()),
                 }

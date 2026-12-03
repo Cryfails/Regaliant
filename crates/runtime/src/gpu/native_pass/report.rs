@@ -165,6 +165,7 @@ pub(crate) fn reset() -> Result<(), &'static str> {
     cost::stop_diversions();
     super::statefn::stop();
     draw_sites::stop();
+    super::span::fam2::rows::stop();
     readers::stop();
     super::order::stop();
     reader_cost::stop();
@@ -209,22 +210,27 @@ pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
 }
 
 pub(crate) fn arm_with_order(label: &str, intervals: &str, seal_order: bool) -> Result<(), &'static str> {
-    arm_with_options(label, intervals, seal_order, false, false, false)
+    arm_with_options(label, intervals, seal_order, false, false, false, false)
 }
 
 pub(crate) fn arm_with_lower_draw(label: &str, intervals: &str, lower_draw: bool) -> Result<(), &'static str> {
-    arm_with_options(label, intervals, false, lower_draw, false, false)
+    arm_with_options(label, intervals, false, lower_draw, false, false, false)
 }
 
 pub(crate) fn arm_with_reader_proof(label: &str, intervals: &str, reader_proof: bool) -> Result<(), &'static str> {
-    arm_with_options(label, intervals, false, false, reader_proof, false)
+    arm_with_options(label, intervals, false, false, reader_proof, false, false)
 }
 
 pub(crate) fn arm_with_draw_sites(label: &str, intervals: &str, draw_sites: bool) -> Result<(), &'static str> {
-    arm_with_options(label, intervals, false, false, false, draw_sites)
+    arm_with_options(label, intervals, false, false, false, draw_sites, false)
 }
 
-fn arm_with_options(label: &str, intervals: &str, seal_order: bool, lower_draw: bool, reader_proof: bool, draw_sites: bool) -> Result<(), &'static str> {
+/// `fam2_rows` turns the second family's row marker on for this window only.
+pub(crate) fn arm_with(label: &str, intervals: &str, fam2_rows: bool) -> Result<(), &'static str> {
+    arm_with_options(label, intervals, false, false, false, false, fam2_rows)
+}
+
+fn arm_with_options(label: &str, intervals: &str, seal_order: bool, lower_draw: bool, reader_proof: bool, draw_sites: bool, fam2_rows: bool) -> Result<(), &'static str> {
     let intervals = arm_intervals(intervals)?;
     require_measurement()?;
     let (label, level, rcs, sample, reader_capture, reader_disables) = arm_settings(label).ok_or(USAGE)?;
@@ -254,6 +260,9 @@ fn arm_with_options(label: &str, intervals: &str, seal_order: bool, lower_draw: 
     }
     if draw_sites {
         draw_sites::require_hooks()?;
+    }
+    if fam2_rows && (level != 1 || !super::span::fam2::rows::ready()) {
+        return Err("npass arm fam2_rows needs a level 1 label and the row marker hooks");
     }
     CUTS.get_or_init(|| (0..CUT_SLOTS).map(|_| flightrec::MeasurementSlot::new()).collect());
     if level == 1 && sample != 0 {
@@ -314,6 +323,7 @@ fn arm_with_options(label: &str, intervals: &str, seal_order: bool, lower_draw: 
         }
     }
     if reader_proof { readers::proof::arm(epoch); }
+    super::span::fam2::rows::arm(epoch, fam2_rows);
     readers::arm(epoch, reader_capture && level == 1, level == 1, reader_disables);
     if draw_sites {
         draw_sites::arm(epoch);
@@ -355,7 +365,7 @@ pub(super) fn readers_off(finish: impl FnOnce()) {
 }
 
 pub(crate) const USAGE: &str =
-    "usage: npass reset | npass arm <X|A|H|A2|L|A3|P|A4|O1|O2|O3|S> <8|128> | npass report | npass arm L <8|128> seal_order=<0|1>";
+    "usage: npass reset | npass arm <X|A|H|A2|L|A3|P|A4|O1|O2|O3|S> <8|128> [fam2_rows] | npass report | npass arm L <8|128> seal_order=<0|1>";
 
 fn require_measurement() -> Result<(), &'static str> {
     if flightrec::measurement_owned_by(flightrec::MeasurementOwner::NativePass) {
@@ -475,6 +485,7 @@ pub(in crate::gpu) fn capture_cut(sequence: u64) {
     }
     if sequence == last {
         super::statefn::end(epoch & EPOCH_NUMBER);
+        super::span::fam2::rows::end(epoch & EPOCH_NUMBER);
         readers::end(epoch & EPOCH_NUMBER);
         super::order::end(epoch & EPOCH_NUMBER);
         cost::stop_diversions();
@@ -523,6 +534,7 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
         cost::stop_diversions();
         super::statefn::stop();
         draw_sites::stop();
+        super::span::fam2::rows::stop();
         readers::stop();
         super::order::stop();
         super::witness::lower_draw::arm(0);

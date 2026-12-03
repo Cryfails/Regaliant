@@ -33,6 +33,10 @@ pub(crate) use span::fam2::{
     SITES as FAM2_SITES, admit as fam2_admit, entry_gate_address as fam2_entry_gate, entry_hook as fam2_entry_hook,
     exit_gate_address as fam2_exit_gate, exit_hook as fam2_exit_hook, patch_refused as fam2_patch_refused,
 };
+pub(crate) use span::fam2::rows::{
+    ROW_SITES as FAM2_ROW_SITES, admit as fam2_rows_admit, gate_address as fam2_rows_gate, installed as fam2_rows_installed,
+    patch_refused as fam2_rows_refused, row_hook as fam2_row_hook,
+};
 pub(crate) mod report;
 
 struct BootRequest {
@@ -165,6 +169,7 @@ pub(crate) fn set_level(level: u64) -> Result<(), LevelError> {
                 price::stop();
                 cost::stop_diversions();
                 statefn::stop();
+                span::fam2::rows::stop();
                 report::stop_legacy_timing();
                 span::admission(level);
                 super::tune::store_native_pass(level);
@@ -180,6 +185,7 @@ pub(crate) fn set_level(level: u64) -> Result<(), LevelError> {
                 price::stop();
                 cost::stop_diversions();
                 statefn::stop();
+                span::fam2::rows::stop();
             }
             super::tune::store_native_pass(0);
         });

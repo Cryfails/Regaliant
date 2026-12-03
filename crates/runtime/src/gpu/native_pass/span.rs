@@ -2184,7 +2184,7 @@ pub(in crate::gpu) fn count_decoded(at: u64, words: u64, draw: bool) {
         let epoch = walk.id.epoch;
         if let Some(record) = &walk.fam2 {
             if draw {
-                fam2::note_draw(record, invocation.number, report::scored_epoch() == Some(epoch));
+                fam2::note_draw(record, invocation.number, report::scored_epoch() == Some(epoch), at);
             }
             return;
         }

@@ -54,6 +54,12 @@ struct Close {
     claims: u64,
 }
 
+impl Close {
+    fn attributed(&self) -> bool {
+        self.confirmed && self.operation != UNKNOWN && self.to.is_some_and(|to| to != self.from)
+    }
+}
+
 // One writer per sequence number. Reporting may skip a detail whose writer is still in flight.
 pub(super) struct Detail<T>(
     std::cell::UnsafeCell<std::mem::MaybeUninit<T>>,
@@ -129,7 +135,6 @@ pub(super) struct Score {
     events: AtomicU64,
     after_first: AtomicU64,
     proved_before_first: AtomicU64,
-    unknown: AtomicU64,
     details: [Detail<Close>; DETAILS],
     extra_moves: Box<[Detail<Close>]>,
     duplicates: [Detail<Duplicate>; DETAILS],
@@ -246,9 +251,7 @@ impl Score {
         };
         if let Some(detail) = slot {
             detail.save(close);
-            if close.confirmed && close.claims == 0 && close.operation != UNKNOWN
-                && close.to.is_some_and(|to| to != close.from)
-            {
+            if close.claims == 0 && close.attributed() {
                 self.proved_before_first.fetch_add(1, Relaxed);
             }
         } else {
@@ -555,9 +558,6 @@ pub(in crate::gpu) fn batch_close(batch: u64, site: &'static str, reason: &'stat
             .iter()
             .position(|&op| op == (site, reason))
             .unwrap_or(UNKNOWN);
-        if operation == UNKNOWN {
-            r.score.unknown.fetch_add(1, Relaxed);
-        }
         if !p.moved {
             p.moved = true;
             r.score.moved_parts.fetch_add(1, Relaxed);
@@ -596,9 +596,6 @@ pub(in crate::gpu) fn batch_open(batch: u64, recorded: bool, confirmed: bool) {
     LOCAL.with_borrow_mut(|local| {
         if let Some(r) = local {
             r.score.open_checks.fetch_add(1, Relaxed);
-            if r.close.is_some() && !confirmed {
-                r.score.unknown.fetch_add(1, Relaxed);
-            }
             r.flush_close(recorded.then_some(batch), confirmed);
         }
     });
@@ -622,12 +619,8 @@ pub(in crate::gpu) fn repeat_draw() {
     });
 }
 
-fn phase(claims: u64) -> &'static str {
-    if claims == 0 {
-        "before_first"
-    } else {
-        "after_first"
-    }
+fn phase(claims: u64, attributed: bool) -> &'static str {
+    if claims != 0 { "after_first" } else if attributed { "before_first" } else { "unproved" }
 }
 
 pub(super) fn probe(probes: usize, exhausted: bool, ticks: u64) {
@@ -723,6 +716,7 @@ pub(super) fn render(out: &mut String, view: Option<u32>, flips: usize, score: &
     );
     let format_start = super::rres_w::tick();
     let mut detailed = 0;
+    let mut attributed = 0;
     for (i, close) in score
         .details
         .iter()
@@ -732,6 +726,7 @@ pub(super) fn render(out: &mut String, view: Option<u32>, flips: usize, score: &
         .filter_map(|(i, d)| Some((i, d.read()?)))
     {
         detailed += 1;
+        attributed += u64::from(close.attributed());
         let Close {
             id,
             incarnation,
@@ -757,7 +752,7 @@ pub(super) fn render(out: &mut String, view: Option<u32>, flips: usize, score: &
             i + 1,
             id.slot,
             id.walk,
-            phase(claims),
+            phase(claims, close.attributed()),
             u8::from(confirmed)
         );
     }
@@ -770,7 +765,7 @@ pub(super) fn render(out: &mut String, view: Option<u32>, flips: usize, score: &
                 let _ = writeln!(
                     out,
                     "NPASS RRES_MOVE_OVERFLOW label=W2 view={view} phase={} operation={site}/{reason} events={events}",
-                    phase(when as u64)
+                    phase(when as u64, false)
                 );
             }
         }
@@ -780,7 +775,7 @@ pub(super) fn render(out: &mut String, view: Option<u32>, flips: usize, score: &
     let after = load(&score.after_first);
     let before = load(&score.proved_before_first);
     let unproved = events.saturating_sub(before + after);
-    let unknown = load(&score.unknown) + events.saturating_sub(detailed);
+    let unknown = events.saturating_sub(attributed);
     let _ = writeln!(
         out,
         "NPASS RRES_MOVE_TOTAL label=W2 view={view} parts={parts} events={events} detailed={detailed} overflow={overflow} before_first={before} after_first={after} unproved={unproved} unknown={unknown}"

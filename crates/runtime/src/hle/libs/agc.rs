@@ -159,9 +159,35 @@ static DEFAULTS_PTR: Mutex<(u64, u64)> = Mutex::new((0, 0));
 // u16 special_sizes, u8 type, u8 num_cx_registers, u8 num_sh_registers}.
 // Pointers are stored self-relative until sceAgcCreateShader relocates them.
 
-/// Shader programs created by the title: program address -> (stage, code
-/// bytes, instance-offset user-data slot, registration number).
-static SHADERS: Mutex<std::collections::BTreeMap<u64, (u8, usize, Option<u8>, u64)>> = Mutex::new(std::collections::BTreeMap::new());
+struct ShaderRegistration {
+    size: usize,
+    instance_slot: Option<u8>,
+    number: u64,
+}
+
+/// Shader programs created by the title, indexed by program address.
+struct ShaderRegistry {
+    programs: std::collections::BTreeMap<u64, ShaderRegistration>,
+    // At most one stamp per registered address, under the same publication lock.
+    stamps: std::collections::BTreeMap<u64, CaptureStamp>,
+}
+
+#[derive(Clone)]
+pub(crate) struct CaptureStamp {
+    pub(crate) program: crate::gpu::native_pass::direct::capture::ProgramStamp,
+    number: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl CaptureStamp {
+    pub(crate) fn is_current(&self, number: u64) -> bool {
+        self.number.load(std::sync::atomic::Ordering::Acquire) == number
+    }
+}
+
+static SHADERS: Mutex<ShaderRegistry> = Mutex::new(ShaderRegistry {
+    programs: std::collections::BTreeMap::new(),
+    stamps: std::collections::BTreeMap::new(),
+});
 
 /// Shader objects created so far (`sceAgcCreateShader`): caches of decoded
 /// programs stay valid while it is unchanged.
@@ -188,7 +214,7 @@ fn observe_shader_create_gap(reason: u64, base: u64, bytes: u64, create: &[u64])
 
 /// Code size of the program at `addr` (from its shader object), if known.
 pub fn shader_code_size(addr: u64) -> Option<usize> {
-    SHADERS.lock().get(&addr).map(|&(_, n, _, _)| n).filter(|&n| n > 0 && n < 1 << 20)
+    SHADERS.lock().programs.get(&addr).map(|entry| entry.size).filter(|&n| n > 0 && n < 1 << 20)
 }
 
 /// User-data slot (counted from the stage's first user SGPR) in which the
@@ -216,7 +242,7 @@ pub fn instance_offset_slot(addr: u64) -> Option<u32> {
         if let Some(&v) = m.1.get(&addr) {
             return v;
         }
-        let v = SHADERS.lock().get(&addr).and_then(|&(_, _, s, _)| s).map(u32::from);
+        let v = SHADERS.lock().programs.get(&addr).and_then(|entry| entry.instance_slot).map(u32::from);
         m.1.insert(addr, v);
         v
     });
@@ -231,7 +257,15 @@ pub fn shader_registrations() -> u64 {
 
 /// The registration number of the shader object whose program is at `addr`.
 pub fn shader_registration(addr: u64) -> Option<u64> {
-    SHADERS.lock().get(&addr).map(|&(_, _, _, r)| r)
+    SHADERS.lock().programs.get(&addr).map(|entry| entry.number)
+}
+
+/// Read the A7 stamp with the existing registration lookup when capture is armed.
+pub(crate) fn shader_registration_for_program(addr: u64) -> Option<(u64, Option<CaptureStamp>)> {
+    let shaders = SHADERS.lock();
+    let number = shaders.programs.get(&addr)?.number;
+    let stamp = if crate::gpu::native_pass::direct::capture::enabled() { shaders.stamps.get(&addr).cloned() } else { None };
+    Some((number, stamp))
 }
 
 /// Draw-modifier bit of primitive shaders that take an instance offset in
@@ -473,6 +507,12 @@ sysv! {
             if observe { failed(publish_obs::U); }
             return ERR_INVALID_SHADER_PROGRAM;
         }
+        let capture = crate::gpu::native_pass::direct::capture::enabled();
+        let native = if capture {
+            crate::gpu::native_pass::direct::capture::registered_stage(*((h + TYPE) as *const u8), h, code)
+        } else {
+            None
+        };
         for f in [USER_DATA, CX_REGS, SH_REGS, SPECIALS, INPUT_SEMANTICS, OUTPUT_SEMANTICS] {
             relocate(h + f);
         }
@@ -520,12 +560,37 @@ sysv! {
                     let addr = ((rd32(e + 4) as u64) << 8) | (((rd32(e + 12) & 0xFF) as u64) << 40);
                     let code_bytes = u64::from(rd32(h + SHADER_SIZE));
                     let size = (code + code_bytes).saturating_sub(addr);
+                    // Publish the capture stamp together with the registration. Finish
+                    // the snapshot before invalidating any decoded-program caches.
+                    let a7 = native.map(|native| crate::gpu::native_pass::direct::capture::shader_created(addr, h, lo_reg, native));
                     let r = REGISTRATIONS.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
                     let mut shaders = SHADERS.lock();
-                    let previous = shaders.insert(addr, (stage, size as usize, instance_offset_slot_of(h, stage), r));
+                    if capture {
+                        use std::collections::btree_map::Entry;
+                        use std::sync::atomic::Ordering::Release;
+                        match (shaders.stamps.entry(addr), a7) {
+                            (Entry::Occupied(mut entry), Some(program)) => {
+                                let stamp = entry.get_mut();
+                                stamp.number.store(r, Release);
+                                stamp.program = program;
+                            }
+                            (Entry::Vacant(entry), Some(program)) => {
+                                entry.insert(CaptureStamp {
+                                    program, number: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(r)),
+                                });
+                            }
+                            (Entry::Occupied(entry), None) => {
+                                entry.remove().number.store(r, Release);
+                            }
+                            (Entry::Vacant(_), None) => {}
+                        }
+                    }
+                    let previous = shaders.programs.insert(addr, ShaderRegistration {
+                        size: size as usize, instance_slot: instance_offset_slot_of(h, stage), number: r,
+                    });
                     let commit = observe.then(|| {
                         let order = OBS_SHADER_INSERT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                        (order, previous.map_or(0, |(_, _, _, registration)| registration))
+                        (order, previous.map_or(0, |entry| entry.number))
                     });
                     crate::gpu::native_pass::record_shader_origin(addr, h);
                     drop(shaders);

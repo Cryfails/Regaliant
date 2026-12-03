@@ -38,7 +38,7 @@ fn mapped<T>(value: tables::Mapped<T>, name: &'static str) -> Result<T, NotOwned
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct NativeKey {
+pub struct ProgramShape {
     pub vs_hash: u64,
     pub ps_hash: u64,
     pub spec: NativeSpec,
@@ -72,7 +72,7 @@ fn stage_hash(stage: Stage, field: &'static str) -> Result<u64, NotOwned> {
     Ok(hash)
 }
 
-fn program_key(material: &MaterialRun, colors: u8, instance_location: u32) -> Result<NativeKey, NotOwned> {
+fn program_shape(material: &MaterialRun, colors: u8, instance_location: u32) -> Result<ProgramShape, NotOwned> {
     title(material.material, "material.identity")?;
     let vertex = title(material.vertex, "stage.vertex")?;
     let vs_hash = stage_hash(vertex, "stage.vertex.content_hash")?;
@@ -93,7 +93,7 @@ fn program_key(material: &MaterialRun, colors: u8, instance_location: u32) -> Re
     } else {
         (0, None)
     };
-    Ok(NativeKey { vs_hash, ps_hash, spec: NativeSpec { vs_wave_size, ps, instance_location } })
+    Ok(ProgramShape { vs_hash, ps_hash, spec: NativeSpec { vs_wave_size, ps, instance_location } })
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -314,7 +314,7 @@ fn derive_state(s: &WalkState, fixed: FixedState) -> Result<DerivedState, NotOwn
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct DerivedRun {
-    pub key: NativeKey,
+    pub key: ProgramShape,
     pub cull: vk::CullModeFlags,
     pub front: vk::FrontFace,
     pub root: u64,
@@ -373,7 +373,7 @@ pub(super) fn derive(
     let mut next = 0;
     let mut last_bit = None;
     let mut a10 = None;
-    let mut material_key: Option<(u16, NativeKey, vk::CullModeFlags, vk::FrontFace)> = None;
+    let mut material_shape: Option<(u16, ProgramShape, vk::CullModeFlags, vk::FrontFace)> = None;
     for (i, (run, out)) in walk.runs.iter().zip(runs).enumerate() {
         let address = title(run.state_address, "state.address")?;
         let root = title(run.root, "bindings.root")?;
@@ -407,21 +407,21 @@ pub(super) fn derive(
             next += 1;
         }
         let location = location.ok_or(NotOwned::reason("state_run_order"))?;
-        let (key, cull, front) = if let Some((_, key, cull, front)) = material_key.filter(|k| k.0 == run.material) {
+        let (key, cull, front) = if let Some((_, key, cull, front)) = material_shape.filter(|k| k.0 == run.material) {
             if key.spec.instance_location != location {
                 return Err(NotOwned::reason("argument.instance_location"));
             }
             (key, cull, front)
         } else {
-            let expected = material_key.map_or(0, |prior| usize::from(prior.0) + 1);
+            let expected = material_shape.map_or(0, |prior| usize::from(prior.0) + 1);
             if expected != usize::from(run.material) {
                 return Err(NotOwned::reason("material_run_order"));
             }
             let material = walk.materials.get(expected).ok_or(NotOwned::reason("material_run_order"))?;
-            let key = program_key(material, state.color_count, location)?;
+            let key = program_shape(material, state.color_count, location)?;
             let cull = title(material.cull, "dynamic.state.raster.cull")?;
             let front = title(material.front, "dynamic.state.raster.mode")?;
-            material_key = Some((run.material, key, cull, front));
+            material_shape = Some((run.material, key, cull, front));
             (key, cull, front)
         };
         *out = DerivedRun { key, cull, front, root, stream: Some(stream), index, start: start as u16, end: next as u16 };
@@ -429,7 +429,7 @@ pub(super) fn derive(
     if next != walk.members.len() {
         return Err(NotOwned::reason("state_run_order"));
     }
-    if material_key.map_or(0, |last| usize::from(last.0) + 1) != walk.materials.len() {
+    if material_shape.map_or(0, |last| usize::from(last.0) + 1) != walk.materials.len() {
         return Err(NotOwned::reason("material_run_order"));
     }
     Ok(state)

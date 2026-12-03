@@ -1,0 +1,1695 @@
+//! Bounded capture of the input to ahead-of-time shader objects.
+
+use super::store_id::{Fnv, StoreId, RegisteredStage, Unformed, content_hash};
+use super::store::{
+    Counts, Family, Manifest, NativeTag, NativeTags, PairRow, Program, StageRecord, MAX_CODE_WORDS, MAX_HEADER_BYTES,
+    atomic_write, checksum, child, independent_path, normalize_header, words_hash,
+};
+use crate::gpu::shaders::{Instructions, Prepared, Translated, hash_words};
+use std::cell::{Cell, UnsafeCell};
+use std::collections::BTreeMap;
+use std::mem::MaybeUninit;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::*};
+use std::sync::{Arc, OnceLock};
+
+// Boot 3 admitted or refused 15,927 header events and 14,381 association events.
+const HEADER_CAP: usize = 32_768;
+const ASSOCIATION_CAP: usize = 32_768;
+// One captured handle per program and receipt outcome, with room for refused programs.
+const DECODE_CAP: usize = 4 * ASSOCIATION_CAP;
+const NATIVE_CODE_CAP: usize = 32 * 1024 * 1024;
+const SHARDS: usize = 32;
+const FAMILIES: usize = 2048;
+const PAIRS: usize = 512;
+const RETAINED_PAIRS: usize = SHARDS * PAIRS;
+const PROBE: usize = 16;
+const CLOSED: u64 = 1 << 63;
+
+static ENABLED: AtomicBool = AtomicBool::new(false);
+static STATE: OnceLock<Capture> = OnceLock::new();
+
+#[cfg(test)]
+thread_local! {
+    static TEST_CAPTURE: Cell<Option<&'static Capture>> = const { Cell::new(None) };
+    static BEFORE_NATIVE_COPY: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The startup decision stays fixed after capture stops at shutdown.
+pub(in crate::gpu) fn armed_at_startup() -> bool {
+    STATE.get().is_some()
+}
+
+#[inline(always)]
+pub(crate) fn enabled() -> bool {
+    #[cfg(test)]
+    if TEST_CAPTURE.with(Cell::get).is_some() {
+        return true;
+    }
+    ENABLED.load(Relaxed)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DropReason {
+    Busy = 0,
+    Cap = 1,
+    Unreadable = 2,
+    Missing = 3,
+}
+
+impl DropReason {
+    fn count(self, counts: &mut Counts, draws: u64) {
+        counts.dropped += draws;
+        match self {
+            Self::Busy => counts.busy += draws,
+            Self::Cap => counts.cap += draws,
+            Self::Unreadable => counts.unreadable += draws,
+            Self::Missing => counts.missing += draws,
+        }
+    }
+}
+
+struct Flight(&'static Capture);
+
+impl Drop for Flight {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Release);
+    }
+}
+
+impl Capture {
+    fn enter() -> Option<Flight> {
+        #[cfg(test)]
+        if let Some(state) = TEST_CAPTURE.with(Cell::get) {
+            return Self::enter_state(state);
+        }
+        Self::enter_state(STATE.get()?)
+    }
+
+    fn enter_state(state: &'static Self) -> Option<Flight> {
+        let flight = Flight(state);
+        if state.active.fetch_add(1, Acquire) & CLOSED != 0 {
+            return None;
+        }
+        Some(flight)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CodeSpan {
+    offset: usize,
+    len: usize,
+}
+
+/// Bounded space for the original program bytes. A header reserves its own
+/// slice on the first copy attempt and reuses it until verified.
+struct CodeArena {
+    bytes: Box<[UnsafeCell<MaybeUninit<u8>>]>,
+    next: AtomicUsize,
+    used: AtomicUsize,
+}
+
+impl CodeArena {
+    fn new(size: usize) -> Self {
+        Self {
+            bytes: (0..size).map(|_| UnsafeCell::new(MaybeUninit::uninit())).collect(),
+            next: AtomicUsize::new(0),
+            used: AtomicUsize::new(0),
+        }
+    }
+
+    fn reserve(&self, len: usize) -> Option<CodeSpan> {
+        let offset = self.next.fetch_add(len, Relaxed);
+        if offset.checked_add(len)? > self.bytes.len() {
+            return None;
+        }
+        self.used.fetch_add(len, Relaxed);
+        Some(CodeSpan { offset, len })
+    }
+
+    fn copy(&self, span: CodeSpan, offset: usize, bytes: &[u8]) -> Option<()> {
+        if offset.checked_add(bytes.len())? > span.len {
+            return None;
+        }
+        // Only the registering thread can write its reservation.
+        unsafe {
+            let dst = self.bytes.as_ptr().cast::<u8>().cast_mut().add(span.offset + offset);
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+        }
+        Some(())
+    }
+
+    fn capture(&self, addr: u64, source: NativeSource, span: CodeSpan) -> Result<NativeRegistration, Unformed> {
+        #[cfg(test)]
+        if let Some(before_copy) = BEFORE_NATIVE_COPY.with(|hook| hook.borrow_mut().take()) {
+            before_copy();
+        }
+        let map = crate::mem::MAP_GEN.load(Acquire);
+        let mut block = [0u8; 4096];
+        let mut digest = Fnv::new();
+        let mut offset = 0;
+        while offset < source.len {
+            let bytes = &mut block[..(source.len - offset).min(4096)];
+            crate::mem::copy_checked_diagnostic(addr + offset as u64, bytes, map)
+                .ok_or(Unformed::RegisteredBytes)?;
+            self.copy(span, offset, bytes).ok_or(Unformed::CodeCapacity)?;
+            digest.bytes(bytes);
+            offset += bytes.len();
+        }
+        if digest.finish() != source.code_hash {
+            return Err(Unformed::CodeChanged);
+        }
+        Ok(NativeRegistration { stage: source.stage, code: span })
+    }
+
+    fn matches(&self, span: CodeSpan, words: &[u32]) -> bool {
+        let len = std::mem::size_of_val(words);
+        if len > span.len {
+            return false;
+        }
+        // The completed reservation is immutable and published with Header.
+        let bytes = unsafe { std::slice::from_raw_parts(self.bytes.as_ptr().cast::<u8>().add(span.offset), len) };
+        bytes.chunks_exact(4).zip(words).all(|(bytes, word)| bytes == word.to_le_bytes())
+    }
+}
+
+#[derive(Clone, Copy)]
+struct NativeRegistration {
+    stage: RegisteredStage,
+    code: CodeSpan,
+}
+
+#[derive(Clone, Copy)]
+struct NativeSource {
+    stage: RegisteredStage,
+    len: usize,
+    code_hash: u64,
+}
+
+#[derive(Clone, Copy)]
+struct RegisteredSource {
+    code: u64,
+    content: u64,
+    native: Result<NativeSource, Unformed>,
+}
+
+/// The pre-relocation fingerprint and the optional native witness source.
+#[derive(Clone, Copy)]
+pub(crate) struct Registration(Result<RegisteredSource, DropReason>);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct HeaderStamp {
+    content: u64,
+    refused: Option<DropReason>,
+}
+
+/// A program's registered content identity and publication outcome.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ProgramStamp(Result<HeaderStamp, DropReason>);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct HeaderReceipt {
+    key: HeaderKey,
+    refused: Option<DropReason>,
+}
+
+impl HeaderReceipt {
+    fn seed(self) -> u64 {
+        combine_hash(header_seed(self.key), self.refused.map_or(0, |reason| reason as u64 + 1))
+    }
+}
+
+struct NativeWitness {
+    state: AtomicU8,
+    span: UnsafeCell<Option<CodeSpan>>,
+    verified: UnsafeCell<MaybeUninit<NativeRegistration>>,
+    original: Unformed,
+}
+
+// The copying state gives one writer access to the reservation. A verified
+// result is published with a release store and stays immutable.
+unsafe impl Sync for NativeWitness {}
+
+impl NativeWitness {
+    const IDLE: u8 = 0;
+    const COPYING: u8 = 1;
+    const VERIFIED: u8 = 2;
+    const READ_FAILED: u8 = 3;
+    const CODE_CHANGED: u8 = 4;
+    const FULL: u8 = 5;
+
+    fn new(original: Unformed) -> Self {
+        Self {
+            state: AtomicU8::new(Self::IDLE), span: UnsafeCell::new(None),
+            verified: UnsafeCell::new(MaybeUninit::uninit()), original,
+        }
+    }
+
+    fn offer(&self, arena: &CodeArena, addr: u64, source: NativeSource) {
+        let state = self.state.load(Relaxed);
+        if matches!(state, Self::COPYING | Self::VERIFIED | Self::FULL)
+            || self.state.compare_exchange(state, Self::COPYING, Acquire, Relaxed).is_err()
+        {
+            return;
+        }
+        // Only the claimed writer can access the reservation or fill its bytes.
+        let span = unsafe { &mut *self.span.get() };
+        if span.is_none() {
+            *span = arena.reserve(source.len);
+        }
+        let result = span.ok_or(Unformed::CodeCapacity).and_then(|span| arena.capture(addr, source, span));
+        let state = match result {
+            Ok(verified) => {
+                unsafe { (*self.verified.get()).write(verified) };
+                Self::VERIFIED
+            }
+            Err(Unformed::CodeCapacity) => Self::FULL,
+            Err(Unformed::CodeChanged) => Self::CODE_CHANGED,
+            Err(_) => Self::READ_FAILED,
+        };
+        self.state.store(state, Release);
+    }
+
+    fn get(&self) -> Result<NativeRegistration, Unformed> {
+        match self.state.load(Acquire) {
+            Self::VERIFIED => Ok(unsafe { *(*self.verified.get()).assume_init_ref() }),
+            Self::CODE_CHANGED => Err(Unformed::CodeChanged),
+            Self::READ_FAILED => Err(Unformed::RegisteredBytes),
+            Self::FULL => Err(Unformed::CodeCapacity),
+            _ => Err(self.original),
+        }
+    }
+}
+
+struct Header {
+    len: usize,
+    hash: u64,
+    bytes: [u8; MAX_HEADER_BYTES],
+    native: NativeWitness,
+}
+
+impl Header {
+    fn snapshot(h: u64, program_lo: u32) -> Option<Self> {
+        use crate::hle::libs::agc::shader::{CX_REGS, NUM_CX, NUM_SH, SH_REGS};
+        let map = crate::mem::MAP_GEN.load(Acquire);
+        let copy = |addr, dst: &mut [u8]| crate::mem::copy_checked_diagnostic(addr, dst, map);
+        let mut data = Self {
+            len: 0x1e, hash: 0, bytes: [0; MAX_HEADER_BYTES], native: NativeWitness::new(Unformed::RegisteredBytes),
+        };
+        copy(h + 0x40, &mut data.bytes[..data.len])?;
+        let cx = usize::from(data.bytes[(NUM_CX - 0x40) as usize]);
+        let sh = usize::from(data.bytes[(NUM_SH - 0x40) as usize]);
+        for (field, count) in [(CX_REGS, cx), (SH_REGS, sh)] {
+            if count != 0 {
+                let mut ptr = [0; 8];
+                copy(h + field, &mut ptr)?;
+                let end = data.len + count * 8;
+                copy(u64::from_le_bytes(ptr), &mut data.bytes[data.len..end])?;
+                data.len = end;
+            }
+        }
+        normalize_header(&mut data.bytes[..data.len], cx, program_lo)?;
+        data.hash = checksum(&data.bytes[..data.len]);
+        Some(data)
+    }
+}
+
+/// A writer either publishes an immutable cell or releases it unused.
+/// Readers never wait for a writer.
+struct Publish<K, V> {
+    status: AtomicU8,
+    row: UnsafeCell<MaybeUninit<(K, V)>>,
+}
+
+// Publication uses a release store, and all reads of row follow an acquire.
+unsafe impl<K: Send + Sync, V: Send + Sync> Sync for Publish<K, V> {}
+
+#[derive(Default)]
+struct ProbeStats {
+    max: AtomicUsize,
+    full: AtomicU64,
+}
+
+impl ProbeStats {
+    fn observe(&self, probes: usize) {
+        if probes > self.max.load(Relaxed) {
+            self.max.fetch_max(probes, Relaxed);
+        }
+    }
+
+    fn finish<T>(&self, probes: usize, result: Result<T, DropReason>) -> Result<T, DropReason> {
+        self.observe(probes);
+        if matches!(result, Err(DropReason::Cap)) {
+            self.full.fetch_add(1, Relaxed);
+        }
+        result
+    }
+}
+
+struct Table<K, V> {
+    cells: Box<[Publish<K, V>]>,
+    inserts: ProbeStats,
+    finds: ProbeStats,
+}
+
+impl<K: Copy + Eq, V> Table<K, V> {
+    fn new(size: usize) -> Self {
+        Self {
+            cells: (0..size).map(|_| Publish {
+                status: AtomicU8::new(0),
+                row: UnsafeCell::new(MaybeUninit::uninit()),
+            }).collect(),
+            inserts: ProbeStats::default(),
+            finds: ProbeStats::default(),
+        }
+    }
+
+    fn used(&self) -> usize {
+        self.cells.iter().filter(|cell| cell.status.load(Relaxed) == 2).count()
+    }
+
+    fn full(&self) -> u64 {
+        self.inserts.full.load(Relaxed) + self.finds.full.load(Relaxed)
+    }
+
+    fn max_probe(&self) -> usize {
+        self.inserts.max.load(Relaxed).max(self.finds.max.load(Relaxed))
+    }
+
+    fn find(&self, key: K, hash: usize) -> Result<&V, DropReason> {
+        let limit = PROBE.min(self.cells.len());
+        for step in 0..limit {
+            let cell = &self.cells[hash.wrapping_add(step) & (self.cells.len() - 1)];
+            let result = match cell.status.load(Acquire) {
+                0 => Err(DropReason::Missing),
+                1 => Err(DropReason::Busy),
+                _ => {
+                    let (stored, data) = unsafe { (*cell.row.get()).assume_init_ref() };
+                    if *stored != key {
+                        continue;
+                    }
+                    Ok(data)
+                }
+            };
+            return self.finds.finish(step + 1, result);
+        }
+        self.finds.finish(limit, Err(DropReason::Cap))
+    }
+
+    fn insert(&self, key: K, hash: usize, value: V) -> Result<(), DropReason> {
+        self.retain(key, hash, || value).map(|_| ())
+    }
+
+    fn retain(&self, key: K, hash: usize, value: impl FnOnce() -> V) -> Result<&V, DropReason> {
+        self.try_retain(key, hash, || Ok(value()))
+    }
+
+    fn try_retain(&self, key: K, hash: usize, value: impl FnOnce() -> Result<V, DropReason>) -> Result<&V, DropReason> {
+        let limit = PROBE.min(self.cells.len());
+        for step in 0..limit {
+            let cell = &self.cells[hash.wrapping_add(step) & (self.cells.len() - 1)];
+            let mut status = cell.status.load(Acquire);
+            if status == 0 {
+                match cell.status.compare_exchange(0, 1, Acquire, Acquire) {
+                    Ok(_) => {
+                        let value = match value() {
+                            Ok(value) => value,
+                            Err(reason) => {
+                                // Other probes stop at writing cells. Releasing an
+                                // unpublished cell cannot hide another published row.
+                                cell.status.store(0, Release);
+                                return self.inserts.finish(step + 1, Err(reason));
+                            }
+                        };
+                        let (_, retained) = unsafe { (*cell.row.get()).write((key, value)) };
+                        let retained = &*retained;
+                        cell.status.store(2, Release);
+                        return self.inserts.finish(step + 1, Ok(retained));
+                    }
+                    Err(published) => status = published,
+                }
+            }
+            let result = match status {
+                1 => Err(DropReason::Busy),
+                _ => {
+                    let (stored, retained) = unsafe { (*cell.row.get()).assume_init_ref() };
+                    if *stored != key {
+                        continue;
+                    }
+                    Ok(retained)
+                }
+            };
+            return self.inserts.finish(step + 1, result);
+        }
+        self.inserts.finish(limit, Err(DropReason::Cap))
+    }
+}
+
+type Translation = Arc<Translated>;
+// Program address and fingerprint of the registered header and code.
+type HeaderKey = (u64, u64);
+// The decode's code hash also distinguishes edited code at the same address.
+type AssociationKey = (HeaderKey, u64);
+
+// The stable key keeps repeated cold decodes and workers from filling an
+// append-only pointer map. A separate outcome can retain its own refusal.
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct DecodeKey {
+    addr: u64,
+    code: u64,
+    stamp: ProgramStamp,
+}
+
+impl DecodeKey {
+    fn hash(self) -> usize {
+        let stamp = match self.stamp.0 {
+            Ok(stamp) => HeaderReceipt { key: (self.addr, stamp.content), refused: stamp.refused }.seed(),
+            Err(reason) => combine_hash(self.addr, reason as u64),
+        };
+        mix(combine_hash(stamp, self.code))
+    }
+}
+
+fn draw_stage<T>(kind: u8, capture: impl FnOnce() -> T) -> Option<T> {
+    // Only NGG and pixel shaders can appear in an indexed draw pair.
+    matches!(kind, 1 | 2).then(capture)
+}
+
+struct Capture {
+    path: PathBuf,
+    boot_cache: PathBuf,
+    shutdown_owner: AtomicBool,
+    retain_code: AtomicU64,
+    retained: Table<RetainedKey, RetainedPair>,
+    header_events: AtomicU64,
+    headers: Table<HeaderKey, Header>,
+    native_code: CodeArena,
+    association_events: AtomicU64,
+    associations: Table<AssociationKey, ()>,
+    decoded: Table<DecodeKey, Instructions>,
+    decode_stamps: Table<usize, ProgramStamp>,
+    shards: Box<[UnsafeCell<Shard>]>,
+    next_shard: AtomicUsize,
+    active: AtomicU64,
+    overflow: AtomicBool,
+    misses_only: bool,
+}
+
+// Each recording thread claims a different shard. The drain exclusively reads
+// the shards after closing admission and observing that all flights ended.
+unsafe impl Sync for Capture {}
+
+struct Shard {
+    counts: Box<[Option<(Family, Counts)>]>,
+    pairs: Box<[Option<(PairKey, Sample)>]>,
+    counts_probe: ProbeStats,
+    pairs_probe: ProbeStats,
+}
+
+impl Shard {
+    fn new() -> Self {
+        Self {
+            counts: (0..FAMILIES).map(|_| None).collect(),
+            pairs: (0..PAIRS).map(|_| None).collect(),
+            counts_probe: ProbeStats::default(),
+            pairs_probe: ProbeStats::default(),
+        }
+    }
+
+    fn record_counts(&mut self, family: Family, outcome: Result<(), DropReason>) -> bool {
+        let Ok(at) = slot(&self.counts, family, family_hash(family), &self.counts_probe) else {
+            return false;
+        };
+        let (_, counts) = self.counts[at].get_or_insert((family, Counts {
+            draws: 0, recorded: 0, dropped: 0, busy: 0, cap: 0, unreadable: 0, missing: 0,
+        }));
+        counts.draws += 1;
+        match outcome {
+            Ok(()) => counts.recorded += 1,
+            Err(reason) => reason.count(counts, 1),
+        }
+        true
+    }
+}
+
+fn slot<K: Eq, V>(
+    table: &[Option<(K, V)>], key: K, hash: usize, stats: &ProbeStats,
+) -> Result<usize, DropReason> {
+    let limit = PROBE.min(table.len());
+    for step in 0..limit {
+        let at = hash.wrapping_add(step) & (table.len() - 1);
+        if table[at].as_ref().is_none_or(|(found, _)| *found == key) {
+            return stats.finish(step + 1, Ok(at));
+        }
+    }
+    stats.finish(limit, Err(DropReason::Cap))
+}
+
+fn mix(n: u64) -> usize {
+    let n = (n ^ (n >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    let n = (n ^ (n >> 27)).wrapping_mul(0x94d049bb133111eb);
+    (n ^ (n >> 31)) as usize
+}
+
+fn family_hash(Family(address, index): Family) -> usize {
+    mix(address ^ (index as u64).rotate_left(32))
+}
+
+fn combine_hash(seed: u64, field: u64) -> u64 {
+    (seed.rotate_left(17) ^ field).wrapping_mul(0x9e3779b97f4a7c15).rotate_left(27)
+}
+
+fn header_seed((addr, content): HeaderKey) -> u64 {
+    combine_hash(addr, content)
+}
+
+fn association_hash((header, decode): AssociationKey) -> usize {
+    mix(combine_hash(header_seed(header), decode))
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct StageKey {
+    header: HeaderReceipt,
+    code: u64,
+    translation: usize,
+}
+
+fn stage_seed(key: StageKey) -> u64 {
+    combine_hash(combine_hash(key.header.seed(), key.code), key.translation as u64)
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct PairKey {
+    family: Family,
+    vs: StageKey,
+    ps: Option<StageKey>,
+    push: bool,
+    color_count: Option<u8>,
+}
+
+impl PairKey {
+    fn hash(self) -> usize {
+        let vs = combine_hash(family_hash(self.family) as u64, stage_seed(self.vs));
+        let stages = combine_hash(vs, self.ps.map_or(0, stage_seed));
+        let color = self.color_count.map_or(0, |n| u64::from(n) + 1);
+        mix(combine_hash(stages, u64::from(self.push) | (color << 1)))
+    }
+}
+
+struct StageSample {
+    header: HeaderReceipt,
+    instructions: Instructions,
+    tr: Translation,
+    hash: u64,
+}
+
+impl StageSample {
+    fn key(&self) -> StageKey {
+        StageKey { header: self.header, code: self.hash, translation: Arc::as_ptr(&self.tr) as usize }
+    }
+}
+
+type RetainedKey = (StageKey, Option<StageKey>, bool);
+
+struct RetainedPair {
+    vs: StageSample,
+    ps: Option<StageSample>,
+    push: bool,
+}
+
+/// A published immutable pair can move with an executor between workers.
+#[derive(Clone, Copy)]
+pub(in crate::gpu) struct DrawPair(&'static RetainedPair);
+
+struct Sample {
+    pair: DrawPair,
+    draws: u64,
+}
+
+impl Capture {
+    fn bind_decode(&self, addr: u64, code: u64, stamp: ProgramStamp, insts: &Instructions) -> Result<Instructions, DropReason> {
+        let key = DecodeKey { addr, code, stamp };
+        let retained = self.decoded.try_retain(key, key.hash(), || {
+            let ptr = Arc::as_ptr(insts) as usize;
+            self.decode_stamps.insert(ptr, mix(ptr as u64), stamp)?;
+            // Keep the address and its stamp valid until capture shuts down.
+            Ok(insts.clone())
+        })?;
+        Ok(retained.clone())
+    }
+
+    fn find_association(&self, stage: &Prepared) -> Result<HeaderReceipt, DropReason> {
+        let ptr = Arc::as_ptr(&stage.insts) as usize;
+        let stamp = self.decode_stamps.find(ptr, mix(ptr as u64))?.0?;
+        let header = (stage.addr, stamp.content);
+        let key = (header, stage.code_hash);
+        match self.associations.find(key, association_hash(key)) {
+            Ok(_) => {}
+            // A refusal while another writer was publishing must not poison a cached decode.
+            Err(DropReason::Missing) => self.insert_association(key)?,
+            Err(reason) => return Err(reason),
+        }
+        Ok(HeaderReceipt { key: header, refused: stamp.refused })
+    }
+
+    fn insert_association(&self, key: AssociationKey) -> Result<(), DropReason> {
+        self.association_events.fetch_add(1, Relaxed);
+        self.associations.insert(key, association_hash(key), ())
+    }
+
+    fn find_header(&self, header: HeaderKey) -> Result<&Header, DropReason> {
+        self.headers.find(header, mix(header_seed(header)))
+    }
+
+    fn resolve_header(&self, receipt: HeaderReceipt) -> Result<&Header, DropReason> {
+        self.find_header(receipt.key).map_err(|reason| receipt.refused.unwrap_or(reason))
+    }
+
+    fn insert_header(&self, key: HeaderKey, header: impl FnOnce() -> Header) -> Result<&Header, DropReason> {
+        self.headers.retain(key, mix(header_seed(key)), header)
+    }
+
+    fn retain(&'static self, vs: &Prepared, ps: Option<&Prepared>, push: bool) -> Result<DrawPair, DropReason> {
+        let fits = |p: &Prepared| p.insts.last().is_some_and(|i| {
+            i.pc as usize / 4 + usize::from(i.len) <= MAX_CODE_WORDS
+        });
+        if !fits(vs) || ps.is_some_and(|p| !fits(p)) {
+            self.retain_code.fetch_add(1, Relaxed);
+            return Err(DropReason::Cap);
+        }
+        let identity = |p: &Prepared| -> Result<StageKey, DropReason> {
+            Ok(StageKey {
+                header: self.find_association(p)?,
+                code: p.code_hash,
+                translation: Arc::as_ptr(&p.tr.0) as usize,
+            })
+        };
+        let key = (identity(vs)?, ps.map(identity).transpose()?, push);
+        let stages = combine_hash(stage_seed(key.0), key.1.map_or(0, stage_seed));
+        let hash = mix(combine_hash(stages, u64::from(push)));
+        let sample = |p: &Prepared, id: StageKey| StageSample {
+            header: id.header, instructions: p.insts.clone(), tr: p.tr.0.clone(), hash: p.code_hash,
+        };
+        self.retained.retain(key, hash, || RetainedPair {
+            vs: sample(vs, key.0),
+            ps: ps.zip(key.1).map(|(p, id)| sample(p, id)),
+            push,
+        }).map(DrawPair)
+    }
+
+    fn claim_shutdown(&self) -> bool {
+        !self.shutdown_owner.swap(true, AcqRel)
+    }
+}
+
+thread_local! {
+    static SHARD: Cell<Option<usize>> = const { Cell::new(None) };
+    static PACKET: Cell<Option<Packet>> = const { Cell::new(None) };
+}
+
+#[derive(Clone, Copy)]
+struct Packet {
+    state: &'static Capture,
+    family: Family,
+    shard: usize,
+    color_count: Option<u8>,
+    outcome: Result<(), DropReason>,
+}
+
+pub(crate) fn arm(existing: impl FnOnce() -> PathBuf, default_store: impl FnOnce() -> PathBuf, miss_input: Option<&Path>) -> Result<(), String> {
+    let Some(setting) = std::env::var_os("DS_A7_CAPTURE") else { return Ok(()) };
+    if setting == "0" {
+        return Ok(());
+    }
+    // An explicitly empty setting can use the configured store's miss input.
+    let env = Some(setting).filter(|p| !p.is_empty());
+    let misses_only = env.is_none();
+    let Some(path) = env.as_deref().map(Path::new).or(miss_input) else { return Ok(()) };
+    let boot_cache = std::path::absolute(existing()).map_err(|e| e.to_string())?;
+    let path = independent_path(&independent_path(path, &boot_cache)?, &default_store())?;
+    if !misses_only && child(&path, "manifest.txt")?.exists() {
+        return Err("capture needs a fresh session directory".into());
+    }
+    let state = Capture {
+        path,
+        boot_cache,
+        shutdown_owner: AtomicBool::new(false),
+        retain_code: AtomicU64::new(0),
+        retained: Table::new(RETAINED_PAIRS),
+        header_events: AtomicU64::new(0),
+        headers: Table::new(HEADER_CAP),
+        native_code: CodeArena::new(NATIVE_CODE_CAP),
+        association_events: AtomicU64::new(0),
+        associations: Table::new(ASSOCIATION_CAP),
+        decoded: Table::new(DECODE_CAP),
+        decode_stamps: Table::new(DECODE_CAP),
+        shards: (0..SHARDS).map(|_| UnsafeCell::new(Shard::new())).collect(),
+        next_shard: AtomicUsize::new(0),
+        active: AtomicU64::new(0),
+        overflow: AtomicBool::new(false),
+        misses_only,
+    };
+    STATE.set(state).map_err(|_| "capture already armed")?;
+    ENABLED.store(true, Relaxed);
+    Ok(())
+}
+
+pub(crate) fn registered_stage(kind: u8, header: u64, code: u64) -> Option<Registration> {
+    draw_stage(kind, || Registration(read_registration(header, code)))
+}
+
+fn read_registration(header: u64, code: u64) -> Result<RegisteredSource, DropReason> {
+    let _flight = Capture::enter().ok_or(DropReason::Busy)?;
+    let map = crate::mem::MAP_GEN.load(Acquire);
+    let read = |addr, dst: &mut [u8]| crate::mem::copy_checked_diagnostic(addr, dst, map);
+    let mut digest = Fnv::new();
+    let mut len = 0;
+    let native = RegisteredStage::read_with_code(header, code, read, |size, _, bytes| {
+        len = size;
+        digest.bytes(bytes);
+        Some(())
+    }).map(|stage| NativeSource { stage, len, code_hash: digest.finish() });
+
+    let content = match native {
+        Ok(source) => source.stage.content,
+        // A native layout or input rejection still has its own program identity.
+        Err(_) => {
+            let mut sizes = [0; 8];
+            read(header + 0x40, &mut sizes).ok_or(DropReason::Unreadable)?;
+            let header_len = u64::from(u32::from_le_bytes(sizes[..4].try_into().unwrap()));
+            let code_len = u64::from(u32::from_le_bytes(sizes[4..].try_into().unwrap()));
+            let header_len = if (0x60..=0x10000).contains(&header_len) { header_len } else { 0x60 };
+            if !(4..=0x100000).contains(&code_len) {
+                return Err(DropReason::Unreadable);
+            }
+            let h_end = header.checked_add(header_len).ok_or(DropReason::Unreadable)?;
+            let c_end = code.checked_add(code_len).ok_or(DropReason::Unreadable)?;
+            content_hash(header..h_end, code..c_end, read).ok_or(DropReason::Unreadable)?
+        }
+    };
+    Ok(RegisteredSource { code, content: content.get(), native })
+}
+
+pub(crate) fn shader_created(addr: u64, header: u64, program_lo: u32, source: Registration) -> ProgramStamp {
+    let publish = || {
+        let flight = Capture::enter().ok_or(DropReason::Busy)?;
+        let state = flight.0;
+        state.header_events.fetch_add(1, Relaxed);
+        let source = source.0?;
+        let mut header = Header::snapshot(header, program_lo).ok_or(DropReason::Unreadable)?;
+        let content = combine_hash(source.content, header.hash);
+        let key = (addr, content);
+        let native = if source.code == addr { source.native } else { Err(Unformed::RegisteredLayout) };
+        header.native = NativeWitness::new(native.err().unwrap_or(Unformed::RegisteredBytes));
+        let refused = match state.insert_header(key, || header) {
+            Ok(saved) => {
+                if let Ok(native) = native {
+                    saved.native.offer(&state.native_code, addr, native);
+                }
+                None
+            }
+            Err(reason) => Some(reason),
+        };
+        // An identical publisher can still supply the header before drain.
+        Ok(HeaderStamp { content, refused })
+    };
+    ProgramStamp(publish())
+}
+
+pub(in crate::gpu) fn associate(addr: u64, code_hash: u64, stamp: ProgramStamp, insts: &Instructions) -> Option<Instructions> {
+    let flight = Capture::enter()?;
+    let state = flight.0;
+    let retained = state.bind_decode(addr, code_hash, stamp, insts).ok()?;
+    if let Ok(stamp) = stamp.0 {
+        let _ = state.insert_association(((addr, stamp.content), code_hash));
+    }
+    Some(retained)
+}
+
+pub(in crate::gpu) struct Scope {
+    previous: Option<Packet>,
+    flight: Flight,
+}
+
+fn thread_shard(state: &Capture) -> Option<usize> {
+    let id = SHARD.with(|slot| {
+        let id = slot.get().unwrap_or_else(|| state.next_shard.fetch_add(1, Relaxed));
+        slot.set(Some(id));
+        id
+    });
+    if id >= SHARDS {
+        state.overflow.store(true, Relaxed);
+        return None;
+    }
+    Some(id)
+}
+
+impl Scope {
+    fn open(flight: Flight, shard: usize, family: Family, color_count: Option<u8>) -> Self {
+        let packet = Packet { state: flight.0, family, shard, color_count, outcome: Err(DropReason::Unreadable) };
+        Self { previous: PACKET.with(|slot| slot.replace(Some(packet))), flight }
+    }
+}
+
+impl Drop for Scope {
+    fn drop(&mut self) {
+        if let Some(packet) = PACKET.with(|slot| slot.replace(self.previous)) {
+            let state = self.flight.0;
+            // Only this thread accesses its shard while the flight is live.
+            let shard = unsafe { &mut *state.shards[packet.shard].get() };
+            if !shard.record_counts(packet.family, packet.outcome) {
+                state.overflow.store(true, Relaxed);
+            }
+        }
+    }
+}
+
+fn record(shard: &mut Shard, family: Family, pair: DrawPair, color_count: Option<u8>) -> Result<(), DropReason> {
+    let stages = pair.0;
+    let ps = stages.ps.as_ref();
+    let key = PairKey { family, vs: stages.vs.key(), ps: ps.map(StageSample::key), push: stages.push, color_count: ps.and(color_count) };
+    let at = slot(&shard.pairs, key, key.hash(), &shard.pairs_probe)?;
+    let (_, sample) = shard.pairs[at].get_or_insert((key, Sample { pair, draws: 0 }));
+    sample.draws += 1;
+    Ok(())
+}
+
+/// The common receipt for a full indexed draw. Keep its pair even if this
+/// packet has no origin so that an ensuing family repeat can reuse it.
+pub(in crate::gpu) fn accepted_full(vs: &Prepared, ps: Option<&Prepared>, push: bool) -> Option<DrawPair> {
+    if let Some(packet) = PACKET.with(Cell::get) {
+        let pair = packet.state.retain(vs, ps, push);
+        accepted(pair);
+        pair.ok()
+    } else {
+        let flight = Capture::enter()?;
+        flight.0.retain(vs, ps, push).ok()
+    }
+}
+
+pub(in crate::gpu) fn accepted_reuse(a7: bool, pair: Option<DrawPair>) {
+    if a7 {
+        accepted(pair.ok_or(DropReason::Unreadable));
+    }
+}
+
+fn accepted(pair: Result<DrawPair, DropReason>) {
+    PACKET.with(|slot| {
+        let Some(mut packet) = slot.get() else { return };
+        if packet.outcome.is_ok() {
+            return;
+        }
+        let state = packet.state;
+        let shard = unsafe { &mut *state.shards[packet.shard].get() };
+        packet.outcome = pair.and_then(|pair| record(shard, packet.family, pair, packet.color_count));
+        slot.set(Some(packet));
+    });
+}
+
+pub(super) fn header_hash(p: &Prepared) -> Option<u64> {
+    let state = STATE.get()?;
+    Some(state.resolve_header(state.find_association(p).ok()?).ok()?.hash)
+}
+
+pub(super) fn miss(family: Family, vs: &Prepared, ps: Option<&Prepared>, push: bool) {
+    if !enabled() {
+        return;
+    }
+    let Some(flight) = Capture::enter() else { return };
+    // A capture boot already counts packets through the normal draw hooks.
+    if !flight.0.misses_only {
+        return;
+    }
+    let Some(id) = thread_shard(flight.0) else { return };
+    let shard = unsafe { &mut *flight.0.shards[id].get() };
+    let outcome = flight.0.retain(vs, ps, push)
+        .and_then(|pair| record(shard, family, pair, None));
+    if !shard.record_counts(family, outcome) {
+        flight.0.overflow.store(true, Relaxed);
+    }
+}
+
+/// The selected decoded instructions preserve all source words, including
+/// literal, DPP/SDWA and NSA words. Their extent is the same as program_code.
+fn code_words(insts: &[rdna::Inst], code_hash: u64) -> Option<Vec<u32>> {
+    use rdna::{Enc, Ext};
+    let last = insts.last()?;
+    let len = last.pc as usize / 4 + usize::from(last.len);
+    if len > MAX_CODE_WORDS {
+        return None;
+    }
+    let mut words = Vec::with_capacity(len);
+    for i in insts {
+        if i.pc as usize != words.len() * 4 {
+            return None;
+        }
+        let start = words.len();
+        words.push(i.w0);
+        match i.ext {
+            Ext::Dpp16(word) | Ext::Dpp8(word, _) | Ext::Sdwa(word) => words.push(word),
+            Ext::None => {
+                if matches!(i.enc, Enc::Smem | Enc::Vop3 | Enc::Vop3p | Enc::Ds | Enc::Mubuf | Enc::Mtbuf | Enc::Mimg | Enc::Exp | Enc::Flat | Enc::Global | Enc::Scratch) {
+                    words.push(i.w1);
+                }
+                if let Some(literal) = i.lit {
+                    words.push(literal);
+                }
+                if i.enc == Enc::Mimg {
+                    for group in i.nsa[..(usize::from(i.len).checked_sub(2)? * 4).min(i.nsa.len())].chunks_exact(4) {
+                        words.push(u32::from_le_bytes(group.try_into().unwrap()));
+                    }
+                }
+            }
+        }
+        if words.len() - start != usize::from(i.len) {
+            return None;
+        }
+    }
+    (hash_words(&words) == code_hash).then_some(words)
+}
+
+fn program(state: &Capture, key: &PairKey, sample: &Sample) -> Result<Program, DropReason> {
+    let stage = |p: &StageSample| {
+        let h = state.resolve_header(p.header)?;
+        let code = code_words(&p.instructions, p.hash).ok_or(DropReason::Unreadable)?;
+        let native = h.native.get().and_then(|registration| {
+            state.native_code.matches(registration.code, &code)
+                .then_some(registration.stage).ok_or(Unformed::CodeChanged)
+        });
+        let spec = &p.tr.spec;
+        if spec.code_base != 0 {
+            return Err(DropReason::Unreadable);
+        }
+        Ok((StageRecord {
+            header: h.bytes[..h.len].into(),
+            code,
+            code_hash: p.hash,
+            spec: spec.to_words(),
+            spirv_hash: words_hash(&crate::gpu::exec::module_code_for_objects(&p.tr.out.spirv)),
+        }, native))
+    };
+    let stages = sample.pair.0;
+    let (vs, native_vs) = stage(&stages.vs)?;
+    let ps = match stages.ps.as_ref() {
+        Some(sample) => Some(stage(sample)?),
+        None => None,
+    };
+    let (flags, sgpr_pc, bindings) = crate::gpu::exec::draw::a7_layout(&stages.vs.tr, stages.ps.as_ref().map(|s| s.tr.as_ref()), key.push);
+    // The pass and raster readers on this base do not supply MRT number
+    // class or early_ok. The key builder omits them for a null pixel stage.
+    let store_id = native_vs.and_then(|vs| {
+        StoreId::new(vs, ps.as_ref().map(|(_, native)| *native).transpose()?, key.color_count, None, None)
+    });
+    let store_ids = NativeTags::from([NativeTag::from(store_id)]);
+    Ok(Program { vs, ps: ps.map(|(record, _)| record), push: key.push, sgpr_pc, flags, bindings, store_ids })
+}
+
+fn drain(state: &Capture) -> Result<(), String> {
+    let mut manifest = if state.misses_only {
+        Manifest::read_misses(&state.path)?
+    } else {
+        Manifest::default()
+    };
+    let mut output: BTreeMap<(Family, u64), (Program, u64)> = BTreeMap::new();
+    let mut shard_pairs_max = 0;
+    let mut shard_full = 0;
+    let mut shard_pairs_probe = 0;
+    let mut shard_counts_probe = 0;
+    let mut shard_counts_max = 0;
+    if state.overflow.load(Relaxed) {
+        return Err("family counters overflowed".into());
+    }
+    for shard in &state.shards {
+        // The main thread has closed admission and all flights have ended.
+        let shard = unsafe { &*shard.get() };
+        for &(family, counts) in shard.counts.iter().flatten() {
+            let entry = manifest.counts.entry(family).or_insert(Counts {
+                draws: 0, recorded: 0, dropped: 0, busy: 0, cap: 0, unreadable: 0, missing: 0,
+            });
+            entry.draws += counts.draws;
+            entry.recorded += counts.recorded;
+            entry.dropped += counts.dropped;
+            entry.busy += counts.busy;
+            entry.cap += counts.cap;
+            entry.unreadable += counts.unreadable;
+            entry.missing += counts.missing;
+        }
+        shard_counts_max = shard_counts_max.max(shard.counts.iter().flatten().count());
+        shard_pairs_max = shard_pairs_max.max(shard.pairs.iter().flatten().count());
+        shard_full += shard.pairs_probe.full.load(Relaxed);
+        shard_pairs_probe = shard_pairs_probe.max(shard.pairs_probe.max.load(Relaxed));
+        shard_counts_probe = shard_counts_probe.max(shard.counts_probe.max.load(Relaxed));
+        for (key, sample) in shard.pairs.iter().flatten() {
+            let program = match program(state, key, sample) {
+                Ok(program) => program,
+                Err(reason) => {
+                    let counts = manifest.counts.get_mut(&key.family).unwrap();
+                    counts.recorded -= sample.draws;
+                    reason.count(counts, sample.draws);
+                    continue;
+                }
+            };
+            match output.entry((key.family, program.id())) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    entry.insert((program, sample.draws));
+                }
+                std::collections::btree_map::Entry::Occupied(mut entry) => {
+                    let (stored, draws) = entry.get_mut();
+                    stored.store_ids.extend(program.store_ids);
+                    *draws += sample.draws;
+                }
+            }
+        }
+    }
+    std::fs::create_dir_all(&state.path).map_err(|e| e.to_string())?;
+    for ((family, id), (program, draws)) in output {
+        let pair = PairRow {
+            id, vs: program.vs.id(), ps: program.ps.as_ref().map(StageRecord::id), draws,
+            store_ids: program.store_ids.clone(),
+        };
+        program.write(&state.path)?;
+        let pairs = manifest.pairs.entry(family).or_default();
+        if let Some(row) = pairs.iter_mut().find(|row| row.id == id) {
+            row.draws += draws;
+            row.store_ids.extend(pair.store_ids);
+        } else {
+            pairs.push(pair);
+        }
+    }
+    if !state.misses_only {
+        let cache = state.boot_cache.to_str().ok_or("boot cache path is not UTF-8")?;
+        atomic_write(&child(&state.path, "boot-cache.txt")?, format!("{cache}\n").as_bytes())
+            .map_err(|e| e.to_string())?;
+    }
+    let header_distinct = state.headers.used();
+    let association_distinct = state.associations.used();
+    manifest.caps = Some(format!(
+        "caps retain_code={} retained_full={} shard_full={} association_full={} header_full={} | fill retained={}/{} associations={}/{} headers={}/{} arena={}/{} shard_pairs_max={} header_events={} header_distinct={} association_events={} association_distinct={}",
+        state.retain_code.load(Relaxed), state.retained.full(), shard_full,
+        state.associations.full() + state.decoded.full() + state.decode_stamps.finds.full.load(Relaxed),
+        state.headers.full(), state.retained.used(), state.retained.cells.len(), association_distinct,
+        state.associations.cells.len(), header_distinct, state.headers.cells.len(),
+        state.native_code.used.load(Relaxed), state.native_code.bytes.len(), shard_pairs_max,
+        state.header_events.load(Relaxed), header_distinct, state.association_events.load(Relaxed), association_distinct,
+    ));
+    // Lookups can hit the probe bound even when an earlier insertion did not.
+    manifest.probes = Some(format!(
+        "probes retained={} associations={} headers={} shard_pairs={} shard_counts={} | fill shard_counts_max={}/{} | lookup_caps associations={} headers={}",
+        state.retained.max_probe(), state.associations.max_probe(), state.headers.max_probe(),
+        shard_pairs_probe, shard_counts_probe, shard_counts_max, FAMILIES, state.associations.finds.full.load(Relaxed),
+        state.headers.finds.full.load(Relaxed),
+    ));
+    manifest.write(&state.path, state.misses_only)
+}
+
+/// The claim stays held until process exit, including after capture is disabled.
+pub(crate) fn claim_shutdown() -> bool {
+    STATE.get().is_none_or(Capture::claim_shutdown)
+}
+
+pub(crate) fn finish() {
+    let Some(state) = STATE.get() else { return };
+    if !ENABLED.swap(false, Relaxed) {
+        return;
+    }
+    state.active.fetch_or(CLOSED, AcqRel);
+    let start = std::time::Instant::now();
+    while state.active.load(Acquire) != CLOSED {
+        if start.elapsed() >= std::time::Duration::from_secs(2) {
+            crate::warn!("A7 capture could not drain the recording threads");
+            return;
+        }
+        std::thread::yield_now();
+    }
+    if let Err(e) = drain(state) {
+        crate::warn!("A7 capture: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu::exec::draw::{CardArgs, DrawArgs, DrawRun, Repeat};
+    use crate::gpu::native_observe::signature::Selection;
+    use crate::gpu::shaders::{Found, Local, UserData};
+    use ash::vk;
+
+    const FAMILY: Family = Family(0xad8bc0, 0);
+
+    fn prepared(addr: u64, code_hash: u64, insts: Instructions, tr: Arc<Local<Translated>>) -> Prepared {
+        let found = Arc::new(Found {
+            insts, tr,
+            resources: Vec::new(), res_addrs: Vec::new(), reads: Vec::new(),
+            words: Vec::new(), unread: Vec::new(), data_loads: Vec::new(),
+        });
+        Prepared {
+            stage: rdna::translate::Stage::Vertex, addr, found: found.into(),
+            sgpr_data: Vec::new(), user: UserData::new(&[]),
+            map_gen: 0, images_gen: 0, cmp_images: 0, cmp_depth: 0, code_hash, ahead: 0,
+        }
+    }
+
+    fn fixture(path: &Path) -> (&'static Capture, Prepared) {
+        fixture_with_limits(path, 16, PAIRS)
+    }
+
+    fn test_state(path: &Path, cells: usize, shard_pairs: usize) -> &'static Capture {
+        let mut shard = Shard::new();
+        shard.pairs = (0..shard_pairs).map(|_| None).collect();
+        Box::leak(Box::new(Capture {
+            path: path.into(), boot_cache: path.join("portable cache"),
+            shutdown_owner: AtomicBool::new(false), retain_code: AtomicU64::new(0), retained: Table::new(cells),
+            header_events: AtomicU64::new(0), headers: Table::new(cells),
+            native_code: CodeArena::new(16), association_events: AtomicU64::new(0),
+            associations: Table::new(cells), decoded: Table::new((cells * 4).max(32)),
+            decode_stamps: Table::new((cells * 4).max(32)),
+            shards: vec![UnsafeCell::new(shard)].into_boxed_slice(),
+            next_shard: AtomicUsize::new(0), active: AtomicU64::new(0), overflow: AtomicBool::new(false),
+            misses_only: false,
+        }))
+    }
+
+    fn fixture_with_limits(path: &Path, cells: usize, shard_pairs: usize) -> (&'static Capture, Prepared) {
+        use super::super::store::tests::sample;
+        let source = sample().vs;
+        let spec = source.key_spec().unwrap();
+        let tr = crate::gpu::shaders::translate_code_unkept(&source.code, source.code_hash, spec).unwrap();
+        let addr = 0x1000;
+        let state = test_state(path, cells, shard_pairs);
+        let insts = Arc::new(Local(Arc::new(rdna::decode_program(&source.code).unwrap())));
+        let insts = state.bind_decode(addr, source.code_hash, stamp(1), &insts).unwrap();
+        let stage = prepared(addr, source.code_hash, insts, Arc::new(Local(Arc::new(tr))));
+        let mut bytes = [0; MAX_HEADER_BYTES];
+        bytes[..source.header.len()].copy_from_slice(&source.header);
+        let header = Header { len: source.header.len(), hash: checksum(&source.header), bytes, native: NativeWitness::new(Unformed::RegisteredBytes) };
+        assert!(state.insert_header((addr, 1), || header).is_ok());
+        assert!(state.insert_association(((addr, 1), source.code_hash)).is_ok());
+        (state, stage)
+    }
+
+    fn stamp(content: u64) -> ProgramStamp {
+        ProgramStamp(Ok(HeaderStamp { content, refused: None }))
+    }
+
+    fn with_capture<T>(state: &'static Capture, body: impl FnOnce() -> T) -> T {
+        struct Restore(Option<&'static Capture>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                TEST_CAPTURE.set(self.0);
+            }
+        }
+        let _restore = Restore(TEST_CAPTURE.replace(Some(state)));
+        body()
+    }
+
+    struct GuestShaders {
+        base: u64,
+        precompile: u64,
+        _serial: parking_lot::MutexGuard<'static, ()>,
+    }
+
+    impl GuestShaders {
+        const SIZE: u64 = 0x10000;
+
+        fn new() -> Self {
+            use crate::mem::{MEM, VmaKind};
+            static NEXT: AtomicU64 = AtomicU64::new(0x730_0700_0000);
+            static SERIAL: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+            let serial = SERIAL.lock();
+            let addr = NEXT.fetch_add(Self::SIZE, Relaxed);
+            MEM.lock().map(addr, Self::SIZE, VmaKind::Flexible, 3, 0, 0, "A7 test shaders").unwrap();
+            let precompile = crate::gpu::tune::precompile();
+            assert!(crate::gpu::tune::set("precompile", 0));
+            Self { base: addr, precompile, _serial: serial }
+        }
+
+        fn code(&self, offset: u64, words: &[u32]) -> u64 {
+            let addr = self.base + offset;
+            assert!(offset + 0x200 <= Self::SIZE && words.len() <= 0x100 / 4);
+            unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), addr as *mut u32, words.len()) };
+            addr
+        }
+
+        fn register(&self, addr: u64, words: usize, header_marker: u32) {
+            use crate::hle::libs::agc::{sceAgcCreateShader, shader::*};
+            let h = addr + 0x100;
+            let header = unsafe { std::slice::from_raw_parts_mut(h as *mut u8, 0xa0) };
+            header.fill(0);
+            for (offset, word) in [(0, MAGIC), (4, VERSION), (0x40, 0xa0), (0x44, (words * 4) as u32),
+                (0x9c, header_marker), (0x58, 0x00020030), (0x60, 0x0c8), (0x68, 0x0c9), (0x78, 0x2d5)]
+            {
+                header[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
+            }
+            header[NUM_SH as usize] = 2;
+            header[SH_REGS as usize] = 0x40;
+            header[SPECIALS as usize] = 0x48;
+            let mut out = 0;
+            assert_eq!(unsafe { sceAgcCreateShader(&mut out, h, addr) }, 0);
+            assert_eq!(out, h);
+        }
+    }
+
+    impl Drop for GuestShaders {
+        fn drop(&mut self) {
+            crate::mem::MEM.lock().unmap_range(self.base, self.base + Self::SIZE);
+            crate::gpu::tune::set("precompile", self.precompile);
+        }
+    }
+
+    fn prepare_registered(addr: u64) -> Prepared {
+        let (insts, hash) = crate::gpu::shaders::program_local(addr).unwrap();
+        let source = super::super::store::tests::sample().vs;
+        let code = code_words(&insts, hash).unwrap();
+        let tr = crate::gpu::shaders::translate_code_unkept(&code, hash, source.key_spec().unwrap()).unwrap();
+        prepared(addr, hash, insts, Arc::new(Local(Arc::new(tr))))
+    }
+
+    #[test]
+    fn real_program_decode_and_association_paths() {
+        let temp = super::super::store::tests::Temp::new();
+        let memory = GuestShaders::new();
+        let state = test_state(&temp.0, 64, PAIRS);
+        with_capture(state, || {
+            let addr = memory.code(0, &[0xbf810000]);
+            memory.register(addr, 1, 0);
+            let first = prepare_registered(addr);
+            let first_key = state.find_association(&first).unwrap();
+            std::thread::scope(|threads| {
+                threads.spawn(|| with_capture(state, || {
+                    assert!(state.retain(&first, None, false).is_ok(), "a moved preparation keeps its association");
+                    let other = prepare_registered(addr);
+                    assert!(Arc::ptr_eq(&first.insts, &other.insts));
+                    assert!(state.retain(&other, None, false).is_ok(), "a new worker associates its decode");
+                })).join().unwrap();
+            });
+
+            memory.register(addr, 1, 0);
+            let same = prepare_registered(addr);
+            assert!(Arc::ptr_eq(&first.insts, &same.insts));
+            assert_eq!(state.find_association(&same).unwrap(), first_key);
+            assert_eq!((state.headers.used(), state.associations.used()), (1, 1));
+            assert_eq!(state.native_code.used.load(Relaxed), 4);
+
+            memory.register(addr, 1, 1);
+            let header_only = prepare_registered(addr);
+            assert!(Arc::ptr_eq(&first.insts.0, &header_only.insts.0));
+            let changed_header = state.find_association(&header_only).unwrap();
+            assert_ne!(changed_header, first_key);
+            assert_eq!(state.find_association(&first).unwrap(), first_key);
+
+            memory.code(0, &[0xbf800000, 0xbf810000]);
+            memory.register(addr, 2, 1);
+            let decoded = prepare_registered(addr);
+            assert_ne!(first.code_hash, decoded.code_hash);
+            assert!(!Arc::ptr_eq(&first.insts.0, &decoded.insts.0));
+            assert_ne!(state.find_association(&decoded).unwrap(), changed_header);
+            assert!(state.retain(&decoded, None, false).is_ok(), "a re-decode associates its new program");
+            assert_eq!((state.headers.used(), state.associations.used()), (3, 3));
+            assert_eq!(state.header_events.load(Relaxed), 4);
+            assert_eq!(state.association_events.load(Relaxed), 5);
+            assert_eq!(state.native_code.used.load(Relaxed), 16);
+
+            let unregistered = memory.code(0x200, &[0xbf810000]);
+            assert!(crate::hle::libs::agc::shader_registration_for_program(unregistered).is_none());
+            let missing = prepare_registered(unregistered);
+            assert_eq!(state.retain(&missing, None, false).err(), Some(DropReason::Missing));
+            assert!(state.associations.used() < state.associations.cells.len());
+            let _packet = Scope::open(Capture::enter_state(state).unwrap(), 0, FAMILY, Some(0));
+            assert!(accepted_full(&missing, None, false).is_none());
+        });
+        drain(state).unwrap();
+        let manifest = Manifest::read(&temp.0).unwrap();
+        let counts = manifest.counts[&FAMILY];
+        assert_eq!((counts.draws, counts.dropped, counts.unreadable, counts.missing), (1, 1, 0, 1));
+
+        let partial = test_state(&temp.0, 2, PAIRS);
+        with_capture(partial, || {
+            // Three real registrations give a collision in one of the two probe windows.
+            let words = [0xbf810000];
+            let code_hash = hash_words(&words);
+            let keys = [0x800, 0xa00, 0xc00].map(|offset| {
+                let addr = memory.code(offset, &words);
+                memory.register(addr, 1, 0);
+                let (_, stamp) = crate::hle::libs::agc::shader_registration_for_program(addr).unwrap();
+                ((addr, stamp.unwrap().program.0.unwrap().content), code_hash)
+            });
+            let home = |key| association_hash(key) & 1;
+            let (writer, contender) = keys[1..].iter().find(|&&key| home(key) == home(keys[0]))
+                .map_or((keys[1], keys[2]), |&key| (keys[0], key));
+            let contender_addr = (contender.0).0;
+            let mut refused = None;
+            partial.associations.retain(writer, association_hash(writer), || {
+                let stage = prepare_registered(contender_addr);
+                assert_eq!(partial.associations.used(), 0);
+                assert_eq!(partial.associations.find(contender, association_hash(contender)), Err(DropReason::Busy));
+                refused = Some(stage);
+            }).unwrap();
+
+            // The refused insert left a free cell, and program_local still returns its cached handle.
+            assert_eq!(partial.associations.find(contender, association_hash(contender)), Err(DropReason::Missing));
+            let cached = prepare_registered(contender_addr);
+            assert!(Arc::ptr_eq(&refused.unwrap().insts, &cached.insts));
+            assert_eq!(partial.association_events.load(Relaxed), 1);
+            assert!(partial.retain(&cached, None, false).is_ok());
+            assert_eq!(partial.associations.used(), 2);
+            assert_eq!(partial.association_events.load(Relaxed), 2);
+        });
+
+        let full = test_state(&temp.0, 1, PAIRS);
+        with_capture(full, || {
+            let a = memory.code(0x400, &[0xbf810000]);
+            memory.register(a, 1, 0);
+            assert!(full.retain(&prepare_registered(a), None, false).is_ok());
+            let b = memory.code(0x600, &[0xbf810000]);
+            memory.register(b, 1, 0);
+            let refused = prepare_registered(b);
+            assert_eq!(full.associations.inserts.full.load(Relaxed), 1);
+            let cache_hit = prepare_registered(b);
+            assert!(Arc::ptr_eq(&refused.insts, &cache_hit.insts));
+            assert_eq!(full.associations.inserts.full.load(Relaxed), 1, "the cache hit never retries");
+            assert_eq!(full.retain(&cache_hit, None, false).err(), Some(DropReason::Cap));
+            assert_eq!(full.associations.finds.full.load(Relaxed), 1);
+            assert_eq!(full.retained.full(), 0);
+        });
+    }
+
+    #[test]
+    fn armed_cold_decode_rechecks_its_registration() {
+        let temp = super::super::store::tests::Temp::new();
+        let memory = std::rc::Rc::new(GuestShaders::new());
+        let state = test_state(&temp.0, 64, PAIRS);
+        with_capture(state, || {
+            let addr = memory.code(0, &[0xbf810000]);
+            memory.register(addr, 1, 0);
+            let original = crate::hle::libs::agc::shader_registration(addr).unwrap();
+            let code = [0xbf800000, 0xbf810000];
+            let fixture = memory.clone();
+            crate::gpu::shaders::BEFORE_COLD_DECODE.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || {
+                    fixture.code(0, &code);
+                    fixture.register(addr, code.len(), 1);
+                }));
+            });
+
+            let raced = prepare_registered(addr);
+            assert_eq!(raced.code_hash, hash_words(&code));
+            assert_ne!(crate::hle::libs::agc::shader_registration(addr), Some(original));
+            assert_eq!(state.find_association(&raced), Err(DropReason::Missing));
+            assert_eq!(state.associations.used(), 0);
+
+            let current = prepare_registered(addr);
+            assert_eq!(current.code_hash, raced.code_hash);
+            let receipt = state.find_association(&current).unwrap();
+            let header = state.resolve_header(receipt).unwrap();
+            assert!(state.native_code.matches(header.native.get().unwrap().code, &code));
+            full_indexed_draw(state, &current);
+        });
+        drain(state).unwrap();
+        check_manifest(&temp.0, 1);
+    }
+
+    #[test]
+    fn a_refused_header_keeps_busy_until_the_exact_header_arrives() {
+        let memory = GuestShaders::new();
+        let words = [0xbf810000];
+        for recover in [false, true] {
+            let temp = super::super::store::tests::Temp::new();
+            let addr = memory.code(if recover { 0x200 } else { 0 }, &words);
+            let reference = test_state(&temp.0, 2, PAIRS);
+            let key = with_capture(reference, || {
+                memory.register(addr, words.len(), 0);
+                reference.find_association(&prepare_registered(addr)).unwrap().key
+            });
+            let state = test_state(&temp.0, 2, PAIRS);
+            with_capture(state, || {
+                let blocker = (addr + 0x100, key.1);
+                state.headers.retain(blocker, mix(header_seed(key)), || {
+                    memory.register(addr, words.len(), 0);
+                    let stage = prepare_registered(addr);
+                    let receipt = state.find_association(&stage).unwrap();
+                    assert_eq!(receipt.key, key);
+                    assert_eq!(receipt.refused, Some(DropReason::Busy));
+                    full_indexed_draw(state, &stage);
+                    Header { len: 0, hash: 0, bytes: [0; MAX_HEADER_BYTES], native: NativeWitness::new(Unformed::RegisteredBytes) }
+                }).unwrap();
+                assert_eq!(state.find_header(key).err(), Some(DropReason::Missing));
+                if recover {
+                    memory.register(addr, words.len(), 0);
+                }
+            });
+            drain(state).unwrap();
+            let manifest = Manifest::read(&temp.0).unwrap();
+            let counts = manifest.counts[&FAMILY];
+            assert_eq!((counts.draws, counts.recorded, counts.busy, counts.missing),
+                (1, u64::from(recover), u64::from(!recover), 0));
+            if recover {
+                check_manifest(&temp.0, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn identical_registration_repairs_an_unverified_native_copy() {
+        let temp = super::super::store::tests::Temp::new();
+        let memory = GuestShaders::new();
+        let state = test_state(&temp.0, 64, PAIRS);
+        let code = [0xbf810000];
+        with_capture(state, || {
+            let addr = memory.code(0, &code);
+            BEFORE_NATIVE_COPY.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(move || unsafe { (addr as *mut u32).write(0xbf800000) }));
+            });
+            memory.register(addr, code.len(), 0);
+            memory.code(0, &code);
+            let stage = prepare_registered(addr);
+            let key = state.find_association(&stage).unwrap().key;
+            let header = state.find_header(key).unwrap();
+            assert_eq!(header.native.get().err(), Some(Unformed::CodeChanged));
+            assert_eq!(state.native_code.used.load(Relaxed), 4);
+            full_indexed_draw(state, &stage);
+
+            memory.register(addr, code.len(), 0);
+            let again = prepare_registered(addr);
+            assert_eq!(state.find_association(&again).unwrap().key, key);
+            assert!(state.native_code.matches(header.native.get().unwrap().code, &code));
+            assert_eq!(state.headers.used(), 1);
+            assert_eq!(state.native_code.used.load(Relaxed), 4);
+            assert!(Arc::ptr_eq(&stage.insts, &again.insts));
+        });
+        drain(state).unwrap();
+        check_manifest(&temp.0, 1);
+        let manifest = Manifest::read(&temp.0).unwrap();
+        assert!(matches!(manifest.complete(FAMILY).unwrap()[0].store_ids.iter().next(), Some(NativeTag::Id(_))));
+    }
+
+    fn full_indexed_draw(state: &'static Capture, stage: &Prepared) -> DrawPair {
+        let _packet = Scope::open(Capture::enter_state(state).unwrap(), 0, FAMILY, Some(0));
+        accepted_full(stage, None, false).expect("full indexed draw retained")
+    }
+
+    fn check_manifest(path: &Path, expected: u64) {
+        let manifest = Manifest::read(path).unwrap();
+        let counts = manifest.counts[&FAMILY];
+        assert_eq!((counts.recorded, counts.draws, counts.dropped), (expected, expected, 0));
+        let rows = manifest.complete(FAMILY).unwrap();
+        assert_eq!(rows.iter().map(|row| row.draws).sum::<u64>(), expected);
+        assert!(Program::read(path, rows[0].id).is_ok());
+    }
+
+    #[test]
+    fn cpu_repeat_records_the_pair_after_emission() {
+        let temp = super::super::store::tests::Temp::new();
+        let (state, stage) = fixture(&temp.0);
+        let pair = full_indexed_draw(state, &stage);
+        let repeat = Repeat::new(Selection::UNKNOWN, 0, 2, vk::Buffer::null(), 0, Some(pair));
+        {
+            let _packet = Scope::open(Capture::enter_state(state).unwrap(), 0, FAMILY, Some(0));
+            repeat.capture_emitted(true);
+        }
+        drain(state).unwrap();
+        check_manifest(&temp.0, 2);
+    }
+
+    #[test]
+    fn card_repeat_carries_the_capture_flag_and_pair() {
+        let temp = super::super::store::tests::Temp::new();
+        let (state, stage) = fixture(&temp.0);
+        let pair = full_indexed_draw(state, &stage);
+        let repeat = Repeat::new(Selection::UNKNOWN, 0, 2, vk::Buffer::null(), 0, Some(pair));
+        let card = CardArgs { record: 0x2000, indexed: true, count: 1, stride: 20, count_addr: 0, index_count: 9 };
+        let args = DrawArgs::card_single(true, card, Some((0x3000, 2)), Some(2));
+        {
+            let _packet = Scope::open(Capture::enter_state(state).unwrap(), 0, FAMILY, Some(0));
+            repeat.capture_emitted(args.a7);
+        }
+        drain(state).unwrap();
+        check_manifest(&temp.0, 2);
+    }
+
+    #[test]
+    fn batched_draw_records_an_open_and_accepted_append() {
+        let temp = super::super::store::tests::Temp::new();
+        let (state, stage) = fixture(&temp.0);
+        let pair = full_indexed_draw(state, &stage);
+        {
+            let _packet = Scope::open(Capture::enter_state(state).unwrap(), 0, FAMILY, Some(0));
+            DrawRun::append_fixture(pair);
+        }
+        drain(state).unwrap();
+        check_manifest(&temp.0, 2);
+    }
+
+    #[test]
+    fn simultaneous_shutdowns_allow_one_complete_manifest() {
+        let temp = super::super::store::tests::Temp::new();
+        let (state, stage) = fixture(&temp.0);
+        full_indexed_draw(state, &stage);
+        let (started, writing) = std::sync::mpsc::channel();
+        let (checked, can_publish) = std::sync::mpsc::channel();
+        let publications = AtomicUsize::new(0);
+        std::thread::scope(|threads| {
+            let count = &publications;
+            let owner = threads.spawn(move || {
+                assert!(state.claim_shutdown());
+                started.send(()).unwrap();
+                can_publish.recv().unwrap();
+                drain(state).unwrap();
+                count.fetch_add(1, Relaxed);
+            });
+            writing.recv().unwrap();
+            let other = threads.spawn(move || {
+                let owns = state.claim_shutdown();
+                let premature = state.path.join("manifest.txt").exists();
+                checked.send(()).unwrap();
+                assert!(!owns);
+                assert!(!premature);
+            });
+            other.join().unwrap();
+            owner.join().unwrap();
+        });
+        assert_eq!(publications.load(Relaxed), 1);
+        assert!(!state.claim_shutdown());
+        check_manifest(&temp.0, 1);
+        assert_eq!(std::fs::read_to_string(temp.0.join("boot-cache.txt")).unwrap().trim_end(), state.boot_cache.to_str().unwrap());
+    }
+
+    #[test]
+    fn cap_sites_and_high_water_are_published_in_the_manifest() {
+        let temp = super::super::store::tests::Temp::new();
+        let (state, stage) = fixture_with_limits(&temp.0, 1, 1);
+        let pair = full_indexed_draw(state, &stage);
+        let mut too_long = rdna::decode_program(&[0xbf810000]).unwrap();
+        too_long.last_mut().unwrap().pc = (MAX_CODE_WORDS * 4) as u32;
+        let oversized = prepared(
+            stage.addr, stage.code_hash, Arc::new(Local(Arc::new(too_long))), stage.tr.clone(),
+        );
+        assert_eq!(state.retain(&oversized, None, false).err(), Some(DropReason::Cap));
+        assert_eq!(state.retain(&stage, None, true).err(), Some(DropReason::Cap));
+        {
+            let shard = unsafe { &mut *state.shards[0].get() };
+            assert_eq!(record(shard, Family(FAMILY.0, FAMILY.1 + 1), pair, None), Err(DropReason::Cap));
+        }
+        let missing = (stage.addr + 0x100, 2);
+        let insts = Arc::new(Local(stage.insts.0.clone()));
+        let insts = state.bind_decode(missing.0, stage.code_hash, stamp(missing.1), &insts).unwrap();
+        let missing_stage = prepared(missing.0, stage.code_hash, insts, stage.tr.clone());
+        assert_eq!(state.insert_association((missing, stage.code_hash)), Err(DropReason::Cap));
+        assert_eq!(state.retain(&missing_stage, None, false).err(), Some(DropReason::Cap));
+        let header = Header { len: 0, hash: 0, bytes: [0; MAX_HEADER_BYTES], native: NativeWitness::new(Unformed::RegisteredBytes) };
+        assert_eq!(state.insert_header(missing, || header).err(), Some(DropReason::Cap));
+        assert_eq!(state.find_header(missing).err(), Some(DropReason::Cap));
+        assert!(state.native_code.reserve(8).is_some());
+        assert!(state.native_code.reserve(9).is_none());
+
+        drain(state).unwrap();
+        check_manifest(&temp.0, 1);
+        let manifest = Manifest::read(&temp.0).unwrap();
+        assert_eq!(manifest.caps.as_deref(), Some(
+            "caps retain_code=1 retained_full=1 shard_full=1 association_full=2 header_full=2 | fill retained=1/1 associations=1/1 headers=1/1 arena=8/16 shard_pairs_max=1 header_events=0 header_distinct=1 association_events=2 association_distinct=1"
+        ));
+        assert_eq!(manifest.probes.as_deref(), Some(
+            "probes retained=1 associations=1 headers=1 shard_pairs=1 shard_counts=1 | fill shard_counts_max=1/2048 | lookup_caps associations=1 headers=1"
+        ));
+    }
+
+    #[test]
+    fn capture_tables_skip_the_boots_compute_registrations() {
+        let temp = super::super::store::tests::Temp::new();
+        let (state, stage) = fixture_with_limits(&temp.0, 1, 1);
+        let compute_addr = stage.addr + 0x100;
+        for generation in 2..=7458 {
+            // Match the failed boot's 7,457 compute registration notifications.
+            assert!(registered_stage(0, 0, compute_addr).is_none());
+            assert!(draw_stage(0, || state.insert_association(((compute_addr, generation), stage.code_hash))).is_none());
+        }
+        assert!(draw_stage(1, || ()).is_some());
+        assert!(draw_stage(2, || ()).is_some());
+        assert_eq!((state.headers.used(), state.associations.used()), (1, 1));
+        assert_eq!((state.headers.full(), state.associations.full()), (0, 0));
+        full_indexed_draw(state, &stage);
+        drain(state).unwrap();
+        check_manifest(&temp.0, 1);
+    }
+
+    #[test]
+    fn worker_wrappers_for_the_same_registration_reuse_the_retained_pair() {
+        let temp = super::super::store::tests::Temp::new();
+        let (state, stage) = fixture(&temp.0);
+        let pair = full_indexed_draw(state, &stage);
+        let insts = Arc::new(Local(stage.insts.0.clone()));
+        let insts = state.bind_decode(stage.addr, stage.code_hash, stamp(1), &insts).unwrap();
+        let other_worker = prepared(stage.addr, stage.code_hash, insts, Arc::new(Local(stage.tr.0.clone())));
+        state.insert_association(((stage.addr, 1), other_worker.code_hash)).unwrap();
+        let again = full_indexed_draw(state, &other_worker);
+        assert!(std::ptr::eq(pair.0, again.0));
+        assert_eq!(state.retained.used(), 1);
+        drain(state).unwrap();
+        check_manifest(&temp.0, 2);
+    }
+
+    #[test]
+    fn new_pixel_registrations_do_not_share_one_probe_window() {
+        let temp = super::super::store::tests::Temp::new();
+        let (state, vs) = fixture_with_limits(&temp.0, 256, PAIRS);
+        // Hold the VS and the PS translation fixed. The previous retained and
+        // shard hashes sent all these registrations to the same starting slot.
+        let ps_addr = vs.addr + 0x100;
+        for registration in 2..=(PROBE as u64 + 2) {
+            let insts = Arc::new(Local(vs.insts.0.clone()));
+            let insts = state.bind_decode(ps_addr, vs.code_hash, stamp(registration), &insts).unwrap();
+            let mut ps = prepared(ps_addr, vs.code_hash, insts, vs.tr.clone());
+            ps.stage = rdna::translate::Stage::Fragment;
+            state.insert_association(((ps_addr, registration), ps.code_hash)).unwrap();
+            let _packet = Scope::open(Capture::enter_state(state).unwrap(), 0, FAMILY, Some(1));
+            assert!(accepted_full(&vs, Some(&ps), false).is_some());
+        }
+        let shard = unsafe { &*state.shards[0].get() };
+        let draws = (PROBE + 1) as u64;
+        let counts = shard.counts.iter().flatten().find(|(family, _)| *family == FAMILY).unwrap().1;
+        assert_eq!((counts.draws, counts.recorded, counts.dropped), (draws, draws, 0));
+        assert_eq!(state.retained.used(), PROBE + 1);
+        assert_eq!(shard.pairs.iter().flatten().count(), PROBE + 1);
+        assert_eq!(state.retained.full(), 0);
+        assert_eq!(shard.pairs_probe.full.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn selected_prefix_must_match_the_registered_generation() {
+        let arena = CodeArena::new(8);
+        let span = arena.reserve(8).unwrap();
+        arena.copy(span, 0, &[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        assert!(arena.matches(span, &[0x04030201]));
+        assert!(!arena.matches(span, &[0x04030200]));
+        assert!(!arena.matches(span, &[0x04030201, 0x08070605, 0]));
+        assert!(arena.reserve(1).is_none());
+    }
+
+    #[test]
+    fn recording_retains_original_words() {
+        let code = [0xbf800000, 0xbf810000, 0xbf800000];
+        let insts = rdna::decode_program(&code).unwrap();
+        let selected = &code[..2];
+        assert_eq!(code_words(&insts, hash_words(selected)).as_deref(), Some(selected));
+        assert!(code_words(&insts, hash_words(&code)).is_none());
+    }
+}

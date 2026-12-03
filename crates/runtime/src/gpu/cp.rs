@@ -287,9 +287,32 @@ pub fn repeat_ends_line() -> String {
     v.iter().take(6).map(|(c, k)| format!("{k:#x} {c}")).collect::<Vec<_>>().join(", ")
 }
 
+type SerialPackets = fn(&mut Cp, u64, u32, Option<&mut super::native_pass::handover::Occurrence>);
+type ChunkPackets = fn(&mut Cp, u64, u64, &mut Option<Box<super::par::Splitter>>) -> Option<u64>;
+
+struct PacketLoops {
+    serial: SerialPackets,
+    serial_marked: SerialPackets,
+    chunk: ChunkPackets,
+    chunk_bounded: ChunkPackets,
+}
+
+impl PacketLoops {
+    const fn new<const A7: bool>() -> Self {
+        Self {
+            serial: Cp::run_body::<false, A7>,
+            serial_marked: Cp::run_body::<true, A7>,
+            chunk: Cp::run_chunk_in::<false, A7>,
+            chunk_bounded: Cp::run_chunk_in::<true, A7>,
+        }
+    }
+}
+
 pub struct Cp {
     handover_rewinds: super::native_pass::handover::Rewinds,
     pub name: String,
+    // Chosen from startup state. Each loop calls its specialized packet path directly.
+    packet_loops: PacketLoops,
     /// Outcome of the last draw (frame captures; no allocation per draw).
     pub last_draw: std::borrow::Cow<'static, str>,
     /// `DS_ARGS_CHECK`: the address and words the indirect draw being executed read.
@@ -3696,8 +3719,14 @@ impl Cp {
     }
 
     fn build(name: &str, compute: bool, scout: bool) -> Cp {
+        let packet_loops = if super::native_pass::direct::capture::armed_at_startup() {
+            PacketLoops::new::<true>()
+        } else {
+            PacketLoops::new::<false>()
+        };
         Cp {
             name: name.to_string(),
+            packet_loops,
             last_draw: std::borrow::Cow::Borrowed(""),
             args_checked: None,
             repeat_ok: false,
@@ -4063,7 +4092,7 @@ impl Cp {
                 if self.rcs_cls && !super::core2::rcsc::in_span() {
                     self.rcs_cls = false;
                 }
-                self.run_chunk_in::<BOUNDED>(from, to, &mut split)
+                (if BOUNDED { self.packet_loops.chunk_bounded } else { self.packet_loops.chunk })(self, from, to, &mut split)
             }
             Some(b) => {
                 let prev = self.rcs_cls;
@@ -4072,7 +4101,7 @@ impl Cp {
                 let price = if b == super::core2::rcsc::B_OLD_WK {
                     super::native_pass::price::Span::begin(super::native_pass::price::WORKER)
                 } else { None };
-                let r = self.run_chunk_in::<BOUNDED>(from, to, &mut split);
+                let r = (if BOUNDED { self.packet_loops.chunk_bounded } else { self.packet_loops.chunk })(self, from, to, &mut split);
                 drop(price);
                 drop(g);
                 self.rcs_cls = prev;
@@ -4100,7 +4129,7 @@ impl Cp {
         }
     }
 
-    fn run_chunk_in<const BOUNDED: bool>(&mut self, from: u64, to: u64, split: &mut Option<Box<super::par::Splitter>>) -> Option<u64> {
+    fn run_chunk_in<const BOUNDED: bool, const A7: bool>(&mut self, from: u64, to: u64, split: &mut Option<Box<super::par::Splitter>>) -> Option<u64> {
         let mut f = Fetched::new(from, 0);
         f.checked = BOUNDED;
         let mut to = to;
@@ -4274,7 +4303,7 @@ impl Cp {
             if command && ((matches!(opcode, op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT) && super::compile::at_first_uses()) || (matches!(opcode, op::DRAW_INDEX_2 | op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI) && super::compile::gfx_ahead())) {
                 self.compile_ctx.set(Some((f.base, next, to, f.checked, None)));
             }
-            let flow = self.packet(opcode, h, cur, n, &p);
+            let flow = self.packet::<A7>(opcode, h, cur, n, &p);
             if self.rcs_cls {
                 super::native_pass::price::packet_end(opcode, command);
                 super::core2::rcsc::pkt_post(opcode, command, super::core2::rcsc::is_draw(opcode));
@@ -8896,7 +8925,7 @@ impl Cp {
     /// repeat of the draw before when it can be (`tune draw_repeat`), else
     /// recorded in full; a vertex stage that needs the word on the CPU gets
     /// it in its register as before. The outcome.
-    fn draw_cpu_args_base(&mut self, w: [u32; 5], sz: u32, inst_loc: u32) -> std::borrow::Cow<'static, str> {
+    fn draw_cpu_args_base(&mut self, w: [u32; 5], sz: u32, inst_loc: u32, a7: bool) -> std::borrow::Cow<'static, str> {
         const GS_USER_DATA: u32 = 0x8C;
         let index = (self.index_base + w[2] as u64 * sz as u64, sz);
         let laps = (!self.compute && super::tune::cp_classes()).then(Instant::now);
@@ -8904,7 +8933,7 @@ impl Cp {
             // (The pass census: a repeat's time by its pass, `exec::pass_note` kind 3.)
             let census = super::exec::prog_census().then(|| (super::exec::pass_key(self), Instant::now()));
             if let Some(e) = self.exec.as_mut() {
-                if e.draw_repeat_cpu(index, w[0], w[1], w[3] as i32, w[4]) {
+                if e.draw_repeat_cpu(index, w[0], w[1], w[3] as i32, w[4], a7) {
                     if let Some(((depth, key), t)) = census {
                         super::exec::pass_note(e.prog_class(), depth, key, 3, t.elapsed().as_nanos() as u64);
                     }
@@ -8922,12 +8951,12 @@ impl Cp {
             }
         }
         let _full = FullLap(laps);
-        self.draw(super::exec::DrawArgs { count: w[0], instances: w[1], index: Some(index), base_vertex: Some(w[3] as i32), first_instance: w[4], base_inst: Some((inst_loc - GS_USER_DATA) as u16), card: None });
+        self.draw(super::exec::DrawArgs { a7, count: w[0], instances: w[1], index: Some(index), base_vertex: Some(w[3] as i32), first_instance: w[4], base_inst: Some((inst_loc - GS_USER_DATA) as u16), card: None });
         if self.last_draw == super::exec::NEEDS_CPU_ARGS {
             ia(IA_ARGBASE + 2);
             // The start instance in its register, as before.
             self.set_reg(Space::Sh, inst_loc, w[4]);
-            self.draw(super::exec::DrawArgs { count: w[0], instances: w[1], index: Some(index), base_vertex: Some(w[3] as i32), first_instance: 0, base_inst: None, card: None });
+            self.draw(super::exec::DrawArgs { a7, count: w[0], instances: w[1], index: Some(index), base_vertex: Some(w[3] as i32), first_instance: 0, base_inst: None, card: None });
             if self.rcs_cls {
                 super::core2::rcsc::lap(super::core2::rcsc::C_IND);
                 super::native_pass::price::lap(super::core2::rcsc::C_IND);
@@ -9166,9 +9195,9 @@ impl Cp {
                 ia_index(w[0], self.index_count, sz);
             }
             let (args, bv, si) = if indexed {
-                (super::exec::DrawArgs { count: w[0], instances: w[1], index: Some((self.index_base + w[2] as u64 * sz as u64, sz)), base_vertex: Some(w[3] as i32), first_instance: w[4], base_inst: None, card: None }, w[3], w[4])
+                (super::exec::DrawArgs { a7: false, count: w[0], instances: w[1], index: Some((self.index_base + w[2] as u64 * sz as u64, sz)), base_vertex: Some(w[3] as i32), first_instance: w[4], base_inst: None, card: None }, w[3], w[4])
             } else {
-                (super::exec::DrawArgs { count: w[0], instances: w[1], index: None, base_vertex: Some(w[2] as i32), first_instance: w[3], base_inst: None, card: None }, w[2], w[3])
+                (super::exec::DrawArgs { a7: false, count: w[0], instances: w[1], index: None, base_vertex: Some(w[2] as i32), first_instance: w[3], base_inst: None, card: None }, w[2], w[3])
             };
             if vtx_loc != 0 {
                 self.set_reg(Space::Sh, vtx_loc, bv);
@@ -9365,12 +9394,12 @@ impl Cp {
             self.rcs_cls = true;
             let g = super::core2::rcsc::serial_begin();
             let price = super::native_pass::price::Span::begin(super::native_pass::price::MAIN);
-            self.run_body::<MARKED>(addr, size, occurrence);
+            (if MARKED { self.packet_loops.serial_marked } else { self.packet_loops.serial })(self, addr, size, occurrence);
             drop(price);
             drop(g);
             self.rcs_cls = false;
         } else {
-            self.run_body::<MARKED>(addr, size, occurrence);
+            (if MARKED { self.packet_loops.serial_marked } else { self.packet_loops.serial })(self, addr, size, occurrence);
         }
     }
 
@@ -9421,7 +9450,7 @@ impl Cp {
             || self.past.as_ref().is_some_and(|past| overlaps(&past.pr))
     }
 
-    fn run_body<const MARKED: bool>(&mut self, addr: u64, size: u32,
+    fn run_body<const MARKED: bool, const A7: bool>(&mut self, addr: u64, size: u32,
         mut handover: Option<&mut super::native_pass::handover::Occurrence>,
     ) {
         use super::native_pass::handover::{HashError, Refusal};
@@ -9965,7 +9994,7 @@ impl Cp {
                 super::core2::rcsc::pkt_pre_serial();
                 super::native_pass::price::packet_begin(cur, n + 1, opcode, h);
             }
-            let flow = self.packet(opcode, h, cur, n, &p);
+            let flow = self.packet::<A7>(opcode, h, cur, n, &p);
             if rcs_pkt {
                 let command = command || matches!(opcode, op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI);
                 super::native_pass::price::packet_end(opcode, command);
@@ -10139,24 +10168,32 @@ impl Cp {
         self.run(base, size);
     }
 
-    fn packet(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32) -> Flow {
+    #[inline(always)]
+    fn a7_indexed_draw<const A7: bool>(opcode: u32, enabled: impl FnOnce() -> bool) -> bool {
+        // Direct indexed draws can seed a run whose indirect members have A7 origins.
+        A7 && matches!(opcode, op::DRAW_INDEX_INDIRECT | op::DRAW_INDEX_2 | op::DRAW_INDEX_OFFSET_2)
+            && enabled()
+    }
+
+    fn packet<const A7: bool>(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32) -> Flow {
         let _native = super::native_pass::witness::begin_packet(opcode, at, n + 1);
         let _packet = if opcode == op::DRAW_INDEX_INDIRECT && n == 4 {
             super::native_pass::packet::begin_draw(at, !self.main_gfx)
         } else { None };
+        let a7 = Self::a7_indexed_draw::<A7>(opcode, super::native_pass::direct::capture::enabled);
         if !obs::history(obs::group::LOWER) {
-            return self.packet_body(opcode, h, at, n, p);
+            return self.packet_body(opcode, h, at, n, p, a7);
         }
         let kind = Self::observe_kind(opcode);
         let packet = obs::lower::packet(at, n + 1, h.into(), kind);
         if packet == 0 {
-            return self.packet_body(opcode, h, at, n, p);
+            return self.packet_body(opcode, h, at, n, p, a7);
         }
         let _scope = obs::scope(packet);
         let shared = matches!(opcode, op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI);
         let _timing = obs::timing::Timer::begin(packet, kind, if shared { obs::U } else { 0 }, shared);
         let operands = obs::lower::Operands::new(packet);
-        let flow = self.packet_body(opcode, h, at, n, &|i| operands.read(i, p(i)));
+        let flow = self.packet_body(opcode, h, at, n, &|i| operands.read(i, p(i)), a7);
         match flow {
             Flow::Skip(_) => obs::lower::packet_disposition(packet, kind, obs::code::disposition::CONDITIONAL),
             Flow::Chain(base, size, _) => return Flow::Chain(base, size, packet),
@@ -10166,7 +10203,7 @@ impl Cp {
         flow
     }
 
-    fn packet_body(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32) -> Flow {
+    fn packet_body(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32, a7: bool) -> Flow {
         if super::flipw::on() {
             super::flipw::set_packet(at);
         }
@@ -10292,7 +10329,7 @@ impl Cp {
                         super::core2::rcsc::lap(super::core2::rcsc::C_FRONT);
                         super::native_pass::price::lap(super::core2::rcsc::C_FRONT);
                     }
-                    let r = self.ind_card_single(opcode, p, native_operands);
+                    let r = self.ind_card_single(opcode, p, native_operands, a7);
                     if self.rcs_cls {
                         super::core2::rcsc::lap(super::core2::rcsc::C_IND);
                         super::native_pass::price::lap(super::core2::rcsc::C_IND);
@@ -10315,9 +10352,9 @@ impl Cp {
                 let args = match opcode {
                     op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT if multi.is_some() => None,
                     op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT if card_single.is_some() => card_single,
-                    op::DRAW_INDEX_AUTO => Some(super::exec::DrawArgs { count: p(0), instances, index: None, base_vertex: None, first_instance: 0, base_inst: None, card: None }),
-                    op::DRAW_INDEX_2 => self.index_size().map(|sz| super::exec::DrawArgs { count: p(3), instances, index: Some((addr64(p(1), p(2)), sz)), base_vertex: None, first_instance: 0, base_inst: None, card: None }),
-                    op::DRAW_INDEX_OFFSET_2 => self.index_size().map(|sz| super::exec::DrawArgs { count: p(2), instances, index: Some((self.index_base + p(1) as u64 * sz as u64, sz)), base_vertex: None, first_instance: 0, base_inst: None, card: None }),
+                    op::DRAW_INDEX_AUTO => Some(super::exec::DrawArgs { a7: false, count: p(0), instances, index: None, base_vertex: None, first_instance: 0, base_inst: None, card: None }),
+                    op::DRAW_INDEX_2 => self.index_size().map(|sz| super::exec::DrawArgs { a7, count: p(3), instances, index: Some((addr64(p(1), p(2)), sz)), base_vertex: None, first_instance: 0, base_inst: None, card: None }),
+                    op::DRAW_INDEX_OFFSET_2 => self.index_size().map(|sz| super::exec::DrawArgs { a7, count: p(2), instances, index: Some((self.index_base + p(1) as u64 * sz as u64, sz)), base_vertex: None, first_instance: 0, base_inst: None, card: None }),
                     op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT => {
                         // Arguments may have been written by earlier GPU work.
                         let offset = p(0);
@@ -10370,7 +10407,7 @@ impl Cp {
                             if super::capture::capturing() {
                                 indirect = Some(format!("args {w:?} locs {vtx_loc:#x}/{inst_loc:#x}"));
                             }
-                            Some((super::exec::DrawArgs { count: w[0], instances: w[1], index: None, base_vertex: Some(w[2] as i32), first_instance: w[3], base_inst: None, card: None }, w[2], w[3]))
+                            Some((super::exec::DrawArgs { a7: false, count: w[0], instances: w[1], index: None, base_vertex: Some(w[2] as i32), first_instance: w[3], base_inst: None, card: None }, w[2], w[3]))
                         } else if let Some(w) = (opcode == op::DRAW_INDEX_INDIRECT && valid(a, 20)).then(|| unsafe { [rd32(a), rd32(a + 4), rd32(a + 8), rd32(a + 12), rd32(a + 16)] }).and_then(|w| self.checked_index_args(a, w)) {
                             if native_operands {
                                 // The guard may have reread the record.
@@ -10409,14 +10446,14 @@ impl Cp {
                                 // (`tune cpu_args_base`): drawn here.
                                 Some(sz) if ok => {
                                     ia(IA_ARGBASE);
-                                    multi = Some(self.draw_cpu_args_base(w, sz, inst_loc));
+                                    multi = Some(self.draw_cpu_args_base(w, sz, inst_loc, a7));
                                     None
                                 }
                                 sz => {
                                     if sz.is_some() {
                                         ia(IA_ARGBASE + 1);
                                     }
-                                    sz.map(|sz| (super::exec::DrawArgs { count: w[0], instances: w[1], index: Some((self.index_base + w[2] as u64 * sz as u64, sz)), base_vertex: Some(w[3] as i32), first_instance: w[4], base_inst: None, card: None }, w[3], w[4]))
+                                    sz.map(|sz| (super::exec::DrawArgs { a7, count: w[0], instances: w[1], index: Some((self.index_base + w[2] as u64 * sz as u64, sz)), base_vertex: Some(w[3] as i32), first_instance: w[4], base_inst: None, card: None }, w[3], w[4]))
                                 }
                             }
                         } else {
@@ -13154,7 +13191,7 @@ impl Cp {
 
     /// A single indirect draw (0x24, 0x25) the card reads: its arguments, with no record read.
     /// The count and instances are placeholders (1); the card takes them from the record.
-    fn ind_card_single(&mut self, opcode: u32, p: &dyn Fn(u64) -> u32, native_operands: bool) -> (Option<super::exec::DrawArgs>, Option<std::borrow::Cow<'static, str>>) {
+    fn ind_card_single(&mut self, opcode: u32, p: &dyn Fn(u64) -> u32, native_operands: bool, a7: bool) -> (Option<super::exec::DrawArgs>, Option<std::borrow::Cow<'static, str>>) {
         let indexed = opcode == op::DRAW_INDEX_INDIRECT;
         let rec = if indexed { 20 } else { 16 };
         let offset = p(0);
@@ -13169,20 +13206,16 @@ impl Cp {
                     self.native_index_operands(offset);
                 }
                 super::core2::ind::count(super::core2::ind::I_CARD);
-                let args = super::exec::DrawArgs {
-                    count: 1,
-                    instances: 1,
-                    index: indexed.then_some((self.index_base, sz)),
-                    base_vertex: None,
-                    first_instance: 0,
-                    base_inst: (indexed && inst_loc != 0).then(|| (inst_loc - 0x8C) as u16),
-                    card: Some(super::exec::CardArgs { record: a, indexed, count: 1, stride: rec as u32, count_addr: 0, index_count: self.index_count }),
-                };
+                let card = super::exec::CardArgs { record: a, indexed, count: 1, stride: rec as u32, count_addr: 0, index_count: self.index_count };
+                let args = super::exec::DrawArgs::card_single(
+                    a7, card, indexed.then_some((self.index_base, sz)),
+                    (indexed && inst_loc != 0).then(|| (inst_loc - 0x8C) as u16),
+                );
                 // A repeat of the draw before: the same index binding, a new record offset.
                 if std::mem::take(&mut self.repeat_ok) && super::tune::draw_repeat() {
                     let (card, index) = (args.card, args.index);
                     if let (Some(c), Some(e)) = (card, self.exec.as_mut()) {
-                        if e.draw_repeat_card(&c, index) {
+                        if e.draw_repeat_card(&c, index, args.a7) {
                             let _ = self.take_ahead();
                             self.repeat_ok = true;
                             self.split_if_due();
@@ -13231,6 +13264,7 @@ impl Cp {
         };
         let (index_base, index_count, base_inst) = (self.index_base, self.index_count, (indexed && inst_loc != 0).then(|| (inst_loc - 0x8C) as u16));
         let mk = |record: u64, n: u32, count_addr: u64| super::exec::DrawArgs {
+            a7: false,
             count: 1,
             instances: 1,
             index: indexed.then_some((index_base, sz)),
@@ -13540,6 +13574,16 @@ impl Cp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a7_indexed_draw_checks_capture_only_on_the_armed_path() {
+        for opcode in [op::DRAW_INDEX_2, op::DRAW_INDEX_OFFSET_2, op::DRAW_INDEX_INDIRECT] {
+            assert!(!Cp::a7_indexed_draw::<false>(opcode, || panic!("unarmed loop read A7 state")));
+            assert!(Cp::a7_indexed_draw::<true>(opcode, || true));
+            assert!(!Cp::a7_indexed_draw::<true>(opcode, || false));
+        }
+        assert!(!Cp::a7_indexed_draw::<true>(op::DRAW_INDEX_AUTO, || panic!("untracked opcode read A7 state")));
+    }
 
     /// `tune cp_phases`: a run left serial goes to the bucket of the packet its scan ended at
     /// (`PlanScan::why`), runs of 32 commands or more to their own.

@@ -5,7 +5,7 @@ use ash::vk::{self, Handle};
 
 use super::bindings::*;
 use super::counts::{Price, ThreadCounts, UPLOAD, default_line, price_line};
-use super::derive::{DerivedMember, Index, NativeKey};
+use super::derive::{DerivedMember, Index, ProgramShape};
 use super::device::Capabilities;
 use super::draw::Draw;
 use super::emit::Command;
@@ -52,7 +52,7 @@ struct Store {
 }
 
 impl ProgramSource for Store {
-    fn lookup(&self, key: NativeKey) -> Option<Program<'_>> {
+    fn lookup(&self, key: ProgramShape) -> Option<Program<'_>> {
         let vertex = StagePlan {
             dwords: 40,
             sgpr_pc: 0,
@@ -397,7 +397,7 @@ fn e3_runs_stop_at_a_hole_run_boundary_or_draw_index_consumer() {
 fn e4_family_guard_precedes_every_lookup_upload_and_count() {
     struct Unreachable;
     impl ProgramSource for Unreachable {
-        fn lookup(&self, _: NativeKey) -> Option<Program<'_>> {
+        fn lookup(&self, _: ProgramShape) -> Option<Program<'_>> {
             panic!("store touched before family")
         }
     }

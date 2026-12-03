@@ -415,7 +415,7 @@ fn prepare(
     scratch: &mut Scratch,
     upload: &mut impl Upload,
     price: &mut Price,
-    missed: &mut Option<super::derive::NativeKey>,
+    missed: &mut Option<super::derive::ProgramShape>,
 ) -> Result<Ready, NotOwned> {
     let state = price.phase(DERIVE, || derive(walk, table, &mut scratch.runs, &mut scratch.members))?;
     let members = &scratch.members[..walk.members.len()];

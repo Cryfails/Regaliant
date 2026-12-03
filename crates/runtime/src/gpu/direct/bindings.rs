@@ -2,7 +2,7 @@
 
 use ash::vk;
 
-use super::derive::{DerivedRun, Index, NativeKey, card};
+use super::derive::{DerivedRun, Index, ProgramShape, card};
 use super::record::{NotOwned, ROOT_SLOTS, RootSlot, StateRun, View};
 use super::shaders::GraphicsShaders;
 
@@ -28,7 +28,7 @@ pub struct Program<'a> {
 /// Implement against an immutable startup store. Lookup must never wait,
 /// compile, allocate, or retain the caller's record.
 pub trait ProgramSource {
-    fn lookup(&self, key: NativeKey) -> Option<Program<'_>>;
+    fn lookup(&self, key: ProgramShape) -> Option<Program<'_>>;
 }
 
 #[derive(Clone, Copy)]

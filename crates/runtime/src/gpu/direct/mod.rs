@@ -1,6 +1,9 @@
 //! Static shadow walk preparation and recording for native pass.
 #![allow(dead_code)] // C3 supplies the live entry point.
 
+pub(crate) mod capture;
+pub(crate) mod store_id;
+pub(crate) mod store;
 pub(in crate::gpu::native_pass) mod derive;
 pub(in crate::gpu::native_pass) mod record;
 pub(in crate::gpu) mod device;

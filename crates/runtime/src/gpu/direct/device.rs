@@ -2,6 +2,18 @@
 
 use ash::{ext, vk};
 use std::ffi::{CStr, c_char};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static TOOL: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn enable_tool() {
+    TOOL.store(true, Ordering::Relaxed);
+}
+
+pub(in crate::gpu) fn tool_enabled() -> bool {
+    TOOL.load(Ordering::Relaxed)
+}
+
 /// The Vulkan rules use enabled features, which can differ from support.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Capabilities {
@@ -22,6 +34,7 @@ pub(crate) struct Device {
     pub shaders: ext::shader_object::Device,
     pub capabilities: Capabilities,
     pub(super) cache: parking_lot::Mutex<super::shaders::ShaderCache>,
+    pub(in crate::gpu) store: Option<super::store::startup::NativeStore>,
 }
 
 /// Feature structures are kept alive through vkCreateDevice.
@@ -173,7 +186,7 @@ impl Enable {
         enabled.map(|features| {
             let shaders = ext::shader_object::Device::new(instance, device);
             crate::gpu::vk::defer::register_shader_objects(&shaders);
-            Device { shaders, capabilities: features.capabilities, cache: Default::default() }
+            Device { shaders, capabilities: features.capabilities, cache: Default::default(), store: None }
         })
     }
 }

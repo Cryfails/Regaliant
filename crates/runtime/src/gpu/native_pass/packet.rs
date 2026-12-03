@@ -227,7 +227,7 @@ struct Slot {
     members: UnsafeCell<[MaybeUninit<Member>; MEMBERS]>,
     runs: UnsafeCell<[MaybeUninit<Run>; MEMBERS]>,
     sealed: UnsafeCell<MaybeUninit<SealedLink>>,
-    faulted_pages: UnsafeCell<MaybeUninit<FaultedPages>>,
+    faulted_pages: FaultedPages,
 }
 
 // OPEN has one producer, CLOSED is immutable until claimed with one CAS,
@@ -613,6 +613,13 @@ impl FaultedPages {
         }).min()
     }
 
+    // Only the producer that just claimed a free slot can clear its list.
+    fn clear(&self) {
+        let length = self.length.load(Relaxed);
+        for cell in &self.pages[..length] { cell.store(0, Relaxed); }
+        self.length.store(0, Relaxed);
+    }
+
     fn full(&self) -> bool { self.length.load(Acquire) == self.pages.len() }
 
     fn record(&self, address: u64, cap: &Cap) {
@@ -637,8 +644,7 @@ impl FaultedPages {
 
 impl Slot {
     fn faulted_pages(&self, walk: &Walk) -> Option<&FaultedPages> {
-        // Walk open initializes the list before the slot can become closed.
-        walk.armed_ro_reads.then(|| unsafe { (*self.faulted_pages.get()).assume_init_ref() })
+        walk.armed_ro_reads.then_some(&self.faulted_pages)
     }
 
     fn read_memory<'a>(&'a self, pool: &'a Pool, walk: &Walk, memory: Memory<'a>) -> Memory<'a> {
@@ -1070,6 +1076,7 @@ impl Pool {
             producer.next = (offset + 1) % PENDING;
             producer.serial = producer.serial.wrapping_add(1);
             walk.serial = producer.serial;
+            if walk.armed_ro_reads { slot.faulted_pages.clear(); }
             unsafe { (*slot.walk.get()).write(walk); }
             producer.open = Some(id);
             return Some(id);
@@ -1463,10 +1470,10 @@ pub(super) fn walk_open(section: u64, draw: u64, context: u64, rsp: u64) {
     let _cost = PacketTimer::start(Phase::PacketOpen, active);
     let Some(pool) = POOL.get() else { return; };
     let armed_ro_reads = armed_ro_reads(ACTIVE.load(Relaxed), active);
-    let faulted_pages = armed_ro_reads.then(FaultedPages::new);
     let memory = Memory::current();
     let (producer, encoder, cb, bounds) = {
-        let probe = if armed_ro_reads { memory.with_armed(pool, active, faulted_pages.as_ref()) } else { memory };
+        // Every refused precheck exits before a walk is admitted.
+        let probe = if armed_ro_reads { memory.with_armed(pool, active, None) } else { memory };
         if !probe.read::<4>(draw, 0x20).is_some_and(|kind| dword(&kind, 0) == 0) { return; }
         let Some(producer) = super::span::producer() else { return; };
         let Some(encoder) = probe.u64(context, 0) else { return; };
@@ -1485,18 +1492,18 @@ pub(super) fn walk_open(section: u64, draw: u64, context: u64, rsp: u64) {
         let pass = reaching_pass(state.pass, state.pass_epoch == active, encoder);
         let settings = ACTIVE.load(Relaxed);
         if settings & WINDOW_BITS != active { return; }
-        let probe = if armed_ro_reads { memory.with_armed(pool, active, faulted_pages.as_ref()) } else { memory };
-        let values = read_open(pool, &probe, crate::jobidle::image_base(), context, encoder, pass,
-            settings & PRESET_SWITCH != 0);
         let opened = pool.reserve(index, state, Walk {
             epoch: active, producer, caller_rva: if state.pass_epoch == active { state.pass.bind_rva } else { 0 },
             cb, encoder, context, section, frame, bounds,
-            pass_serial: pass.map_or(0, |pass| pass.serial), values, armed_ro_reads, ..Default::default()
+            pass_serial: pass.map_or(0, |pass| pass.serial), armed_ro_reads, ..Default::default()
         });
         if let Some(id) = opened {
-            if let Some(pages) = faulted_pages {
-                unsafe { (*pool.slots[id].faulted_pages.get()).write(pages); }
-            }
+            let slot = &pool.slots[id];
+            let walk = unsafe { (*slot.walk.get()).assume_init_mut() };
+            let probe = slot.read_memory(pool, walk, memory);
+            let values = read_open(pool, &probe, crate::jobidle::image_base(), context, encoder, pass,
+                settings & PRESET_SWITCH != 0);
+            walk.values = values;
             pool.totals.opened.fetch_add(1, Relaxed);
             let caller_rva = if state.pass_epoch == active { state.pass.bind_rva } else { 0 };
             if let Some(caller) = pool.caller(caller_rva) { caller.walks.fetch_add(1, Relaxed); }
@@ -3557,6 +3564,28 @@ mod tests {
             let ds = text.lines().find(|line| line.contains("field=dynamic.state.depth_stencil ")).unwrap();
             assert!(ds.ends_with(if preset_hook { "none" } else { PRESET_NOTE }), "{ds}");
         }
+    }
+
+    #[test]
+    fn packet_reused_slot_clears_only_the_previous_fault_page_list() {
+        let pool = Pool::new();
+        pool.producer(1, true, |index, producer| {
+            let walk = Walk { armed_ro_reads: true, ..Default::default() };
+            let id = pool.reserve(index, producer, walk).unwrap();
+            let pages = &pool.slots[id].faulted_pages;
+            pages.record(0x2000, &pool.faulted_pages_cap);
+            pages.record(0x4000, &pool.faulted_pages_cap);
+            pool.release(id);
+            producer.open = None;
+            producer.next = id % PENDING;
+            assert_eq!(pool.reserve(index, producer, walk), Some(id));
+            assert_eq!(pages.known(0x2000, 0x5000), None);
+            assert_eq!(pages.length.load(Relaxed), 0);
+            pages.record(0x6000, &pool.faulted_pages_cap);
+            assert_eq!(pages.length.load(Relaxed), 1);
+            assert_eq!(pages.pages[0].load(Relaxed), 7);
+            pool.release(id);
+        }).unwrap();
     }
 
     #[test]

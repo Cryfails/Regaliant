@@ -1,3 +1,4 @@
+use std::ptr::NonNull;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
@@ -69,56 +70,66 @@ pub(super) struct IssueVersion {
 }
 
 struct IssueBlock {
-    base: usize,
     rows: [Option<IssueVersion>; ISSUE_ROWS],
-    prior: Option<Handle<IssueBlock>>,
+    next: Option<Handle<IssueBlock>>,
 }
 
 #[derive(Default)]
 pub(super) struct IssueRows {
-    latest: Option<Handle<IssueBlock>>,
+    first: Option<Handle<IssueBlock>>,
+    tail: Option<NonNull<IssueBlock>>,
     len: usize,
+    pub(super) dropped: bool,
 }
+
+// The tail points into the chain exclusively owned by this value. Moving
+// the list between producers does not move a cell in the fixed pool.
+unsafe impl Send for IssueRows {}
 
 impl IssueRows {
     pub(super) fn push(&mut self, issue: IssueVersion) -> bool {
         let offset = self.len % ISSUE_ROWS;
         if offset == 0 {
-            let prior = &mut self.latest;
-            let block = ISSUES.get().unwrap().reserve_with(|| Some(IssueBlock {
-                base: self.len, rows: [const { None }; ISSUE_ROWS], prior: prior.take(),
-            }));
-            let Some(block) = block else {
+            let new = ISSUES.get().unwrap().reserve(IssueBlock { rows: [const { None }; ISSUE_ROWS], next: None });
+            let Some(mut next) = new else {
+                self.dropped = true;
                 ISSUE_DROPS.fetch_add(1, Relaxed);
                 return false;
             };
-            self.latest = Some(block);
+            let tail = NonNull::new(next.unique_ptr().unwrap());
+            if let Some(mut prior) = self.tail {
+                // The list owns every block, and push borrows the list exclusively.
+                unsafe { prior.as_mut() }.next = Some(next);
+            } else {
+                self.first = Some(next);
+            }
+            self.tail = tail;
         }
-        let block = self.latest.as_mut().and_then(Handle::get_mut).unwrap();
-        block.rows[offset] = Some(issue);
+        // The new or previous tail is in this list and has one owner.
+        unsafe { self.tail.unwrap().as_mut() }.rows[offset] = Some(issue);
         self.len += 1;
         true
     }
 
     pub(super) fn clear(&mut self) {
+        self.tail = None;
         // Unlink before recycling so a long walk cannot recurse while dropping.
-        while let Some(mut block) = self.latest.take() {
-            self.latest = block.get_mut().unwrap().prior.take();
+        while let Some(mut block) = self.first.take() {
+            self.first = block.get_mut().unwrap().next.take();
         }
         self.len = 0;
+        self.dropped = false;
     }
 
     pub(super) fn iter(&self) -> impl Iterator<Item = &IssueVersion> {
-        let mut cached: Option<&IssueBlock> = None;
+        let mut block = self.first.as_deref();
         (0..self.len).map(move |index| {
-            if index % ISSUE_ROWS == 0 {
-                let mut block = self.latest.as_deref().unwrap();
-                while index < block.base {
-                    block = block.prior.as_deref().unwrap();
-                }
-                cached = Some(block);
+            let current = block.unwrap();
+            let offset = index % ISSUE_ROWS;
+            if offset + 1 == ISSUE_ROWS {
+                block = current.next.as_deref();
             }
-            cached.unwrap().rows[index % ISSUE_ROWS].as_ref().unwrap()
+            current.rows[offset].as_ref().unwrap()
         })
     }
 }
@@ -315,6 +326,7 @@ fn project_with_gates(walk: &WalkVersions, bit: u16, member: Option<&IssueVersio
             groups: ProjectedGroups::default(), inherited: ProjectedGroups::default(),
         }).map_err(|trace| *trace),
         (_, Err(trace)) => Err(*trace),
+        (None, _) if walk.members.dropped => Err(TraceId { reason: "reader_capacity", next_rva: 0xad8f11 }),
         (None, _) => Err(TraceId { reason: "no_title_issue", next_rva: 0xad8f11 }),
     };
     let frozen = match frozen {

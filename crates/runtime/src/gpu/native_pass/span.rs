@@ -1750,6 +1750,9 @@ pub(in crate::gpu) fn seal_submission(
     let mut spans = Vec::new();
     let writer_end = book.writer_next.load(Acquire);
     let mut contention = false;
+    let reader_epoch = super::readers::capture_epoch();
+    let mut reader_lifetimes = (reader_epoch != 0).then(|| [None; MAX_SUBMIT_ENTRIES as usize]);
+    let mut ambiguous_lifetime = 0u64;
     for slot in book.occupied_slots() {
         let Some(mut walk) = book.take_closed(slot, |closed| {
             closed.reset < reset
@@ -1791,10 +1794,14 @@ pub(in crate::gpu) fn seal_submission(
             continue;
         }
         if let Some(lifetime) = walk.reader_lifetime
-            && super::readers::capture_epoch() == lifetime.epoch
+            && lifetime.epoch == reader_epoch
+            && let Some(lifetimes) = &mut reader_lifetimes
         {
-            let _cost = cost::reader::PhaseTimer::start(cost::reader::Phase::Retire, lifetime.epoch);
-            super::readers::retire(lifetime);
+            let slot = &mut lifetimes[*i];
+            if slot.is_some_and(|current| current != lifetime) {
+                ambiguous_lifetime |= 1u64 << *i;
+            }
+            *slot = Some(lifetime);
         }
         if let Some((id, stamp)) = walk.construction {
             if !id.contains_submission(range) || !handover::unsubmitted(id, stamp) {
@@ -1845,6 +1852,12 @@ pub(in crate::gpu) fn seal_submission(
             walk,
             digest: None,
         });
+    }
+    for (index, lifetime) in reader_lifetimes.into_iter().flatten().enumerate() {
+        if let Some(lifetime) = lifetime && ambiguous_lifetime & (1 << index) == 0 {
+            let _cost = cost::reader::PhaseTimer::start(cost::reader::Phase::Retire, lifetime.epoch);
+            super::readers::retire(lifetime);
+        }
     }
     // An occupied slot may have overlapped this submit while another thread
     // held it. Invalidate the generation before any address can be reused.

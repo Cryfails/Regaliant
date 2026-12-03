@@ -621,6 +621,8 @@ impl Window {
         }).flatten();
         let (entered, closed) = walk_edges.as_ref().map_or((entered, closed), |edge| (edge.entered, edge.closed));
         let walk_complete = if self.reader_capture { walk_edges.is_some() } else { entered == closed };
+        let (scored_eligible, scored_sampled) = walk_edges.as_ref()
+            .map_or((eligible, sampled_count(eligible, self.sample)), |edge| (edge.eligible, edge.sampled));
         let per_flip = |i: usize| {
             cuts.and_then(|(a, b)| b[i].checked_sub(a[i]))
                 .map_or_else(|| "unavailable".to_owned(), |n| format!("{:.3}", n as f64 / self.intervals as f64))
@@ -638,13 +640,12 @@ impl Window {
             (per_flip(UPLOADS), per_flip(PIPELINES))
         };
         let mut out = format!(
-            "NPASS WINDOW label={} epoch={} level={} rcs={} sample={} sampled_walks={} walks={entered} sample_eligible={eligible} first={} last={} shown={shown_count} intervals={intervals} frame_ticks={frame_ticks} hz={} complete={} uploads={uploads} pipelines={pipelines} decoded_draws={decoded_draws} decoded_dispatches={decoded_dispatches} family_draws={family_draws} family_dispatches={family_dispatches}\n",
+            "NPASS WINDOW label={} epoch={} level={} rcs={} sample={} sampled_walks={scored_sampled} walks={entered} sample_eligible={scored_eligible} first={} last={} shown={shown_count} intervals={intervals} frame_ticks={frame_ticks} hz={} complete={} uploads={uploads} pipelines={pipelines} decoded_draws={decoded_draws} decoded_dispatches={decoded_dispatches} family_draws={family_draws} family_dispatches={family_dispatches}\n",
             self.label,
             self.epoch,
             self.level,
             self.rcs,
             self.sample,
-            sampled_count(eligible, self.sample),
             if self.origin.is_some() { first } else { 0 },
             if self.origin.is_some() { last } else { 0 },
             flightrec::frequency_hz(),
@@ -687,6 +688,7 @@ impl Window {
                 complete: complete && walk_complete,
                 eligible: walk_edges.as_ref().map_or(0, |edge| edge.eligible),
                 sampled: walk_edges.as_ref().map_or(0, |edge| edge.sampled),
+                full_rate: self.sample == 1,
                 disables: self.reader_disables,
                 tsc_pair_ticks: self.tsc_pair_ticks,
                 native_gaps: comparison_cost.reader_gaps,
@@ -694,7 +696,7 @@ impl Window {
         }, |i| cuts.and_then(|(a, b)| b[COST_CUT + i].checked_sub(a[COST_CUT + i])));
         let delta = |index: usize| cuts.and_then(|(a, b)| b[index].checked_sub(a[index]));
         let (predict_ticks, sample_members) = cost::prediction_totals(|field| delta(COST_CUT + field));
-        let scale = cuts.and_then(|_| scale_sample(eligible, sampled));
+        let scale = cuts.and_then(|_| scale_sample(scored_eligible, scored_sampled));
         let scored = self.intervals as f64;
         let visible = delta(FIXED_CUT + super::span::VISIBLE)
             .filter(|_| self.level != 0).map(|n| n as f64 / scored);
@@ -713,7 +715,7 @@ impl Window {
         let price_status = if self.rcs == 2 && self.price.is_none() { "bank_full" } else { price.status };
         let class = |i: u8| share_value((price_status == "ok").then_some(price.classes[i as usize]));
         use super::super::core2::rcsc::*;
-        let _ = writeln!(out, "NPASS SHARE label={} visible_walks_per_flip={} sampled_walks={sampled} eligible_walks={eligible} sampled_members={sample_members} members_per_flip={} decoded_draws_per_flip={decoded_draws} family_draws_per_flip={family_draws} draw_share={} predict_full_ms={} shader_ms={} desc_ms={} sync_ms={} indirect_ms={} loop_ms={} state_ms={} front_ms={} price_status={price_status}",
+        let _ = writeln!(out, "NPASS SHARE label={} visible_walks_per_flip={} sampled_walks={scored_sampled} eligible_walks={scored_eligible} sampled_members={sample_members} members_per_flip={} decoded_draws_per_flip={decoded_draws} family_draws_per_flip={family_draws} draw_share={} predict_full_ms={} shader_ms={} desc_ms={} sync_ms={} indirect_ms={} loop_ms={} state_ms={} front_ms={} price_status={price_status}",
             self.label, share_value(visible), share_value(full_members), share_value(share),
             share_value(predict_full_ms), class(C_SHADER), class(C_DESC), class(C_MEM), class(C_IND),
             class(C_LOOP), class(C_STATE), class(C_FRONT));

@@ -233,6 +233,7 @@ struct Encoder<T> {
 struct LossMark {
     encoder: AtomicU64,
     seen: AtomicU64,
+    full_epoch: AtomicU64,
 }
 
 #[derive(Default)]
@@ -241,6 +242,7 @@ struct Census {
     peak: AtomicU64,
     retired: AtomicU64,
     full: AtomicU64,
+    full_marks: AtomicU64,
 }
 
 fn add(cell: &AtomicU64, epoch: u64, by: i64) -> Option<u64> {
@@ -252,7 +254,7 @@ fn add(cell: &AtomicU64, epoch: u64, by: i64) -> Option<u64> {
 
 impl Census {
     fn prepare(&self, epoch: u64) {
-        for cell in [&self.live, &self.peak, &self.retired, &self.full] {
+        for cell in [&self.live, &self.peak, &self.retired, &self.full, &self.full_marks] {
             cell.store(epoch << 32, Relaxed);
         }
     }
@@ -335,19 +337,34 @@ impl<T: Clone + Default> Book<T> {
         }
     }
 
+    fn no_mark_cell(&self, epoch: u64) -> Failure {
+        let first = self.census.full_marks.compare_exchange(
+            epoch << 32, (epoch << 32) | 1, Relaxed, Relaxed,
+        ).is_ok();
+        Failure { why: Loss::Full, first }
+    }
+
+    fn bucket_full(&self, now: Observation, beginning: bool) -> Failure {
+        let Some(index) = self.mark_index(now.encoder) else { return self.no_mark_cell(now.epoch) };
+        let previous = self.marks[index].full_epoch.fetch_max(now.epoch, Relaxed);
+        let first = previous < now.epoch || beginning;
+        if first {
+            add(&self.census.full, now.epoch, 1);
+            self.invalidate(now.epoch, Some(now.encoder));
+        }
+        Failure { why: Loss::Full, first }
+    }
+
     fn with<R>(
-        &self, now: Observation, f: impl FnOnce(&mut Option<Encoder<T>>) -> Result<R, Failure>,
+        &self, now: Observation, beginning: bool,
+        f: impl FnOnce(&mut Option<Encoder<T>>) -> Result<R, Failure>,
     ) -> Result<R, Failure> {
         let index = (hash(now.encoder) >> (64 - ENCODER_BUCKETS.ilog2())) as usize;
         self.slots[index].try_update(|slots| {
             let found = slots.iter().position(|slot| slot.as_ref().is_some_and(|e| e.seen.encoder == now.encoder));
             let slot = found.or_else(|| slots.iter().position(|slot| {
                 slot.as_ref().is_none_or(|e| e.seen.epoch < now.epoch)
-            })).ok_or_else(|| {
-                add(&self.census.full, now.epoch, 1);
-                self.invalidate(now.epoch, Some(now.encoder));
-                Failure::from(Loss::Full)
-            })?;
+            })).ok_or_else(|| self.bucket_full(now, beginning))?;
             f(&mut slots[slot])
         }).unwrap_or_else(|| {
             self.invalidate(now.epoch, Some(now.encoder));
@@ -356,10 +373,7 @@ impl<T: Clone + Default> Book<T> {
     }
 
     fn open(&self, now: Observation, started: bool) -> Result<Encoder<T>, Failure> {
-        let mark_index = self.mark_index(now.encoder).ok_or_else(|| {
-            add(&self.census.full, now.epoch, 1);
-            Failure::from(Loss::Full)
-        })?;
+        let mark_index = self.mark_index(now.encoder).ok_or_else(|| self.no_mark_cell(now.epoch))?;
         let mark = self.marks[mark_index].seen.load(Acquire);
         let generation = self.sequence.fetch_add(1, Relaxed);
         let unset = if started { NO_SETTER } else { UNKNOWN_SINCE_ENABLE };
@@ -371,7 +385,7 @@ impl<T: Clone + Default> Book<T> {
     }
 
     fn begin_generation(&self, now: Observation) -> Result<(), Failure> {
-        self.with(now, |slot| {
+        self.with(now, true, |slot| {
             if slot.as_ref().is_some_and(|old| old.seen.epoch > now.epoch) {
                 return Err(Loss::Generation.into());
             }
@@ -395,10 +409,7 @@ impl<T: Clone + Default> Book<T> {
                 *slot = None;
                 self.census.retired(ticket.epoch);
             }
-        }).ok_or_else(|| {
-            self.invalidate(ticket.epoch, Some(ticket.encoder));
-            Loss::Busy.into()
-        })
+        }).ok_or_else(|| Loss::Busy.into())
     }
 
     fn observe<R>(
@@ -409,7 +420,7 @@ impl<T: Clone + Default> Book<T> {
             self.invalidate(now.epoch, None);
             return Err(Loss::Encoder.into());
         }
-        self.with(now, |slot| {
+        self.with(now, false, |slot| {
             if slot.as_ref().is_none_or(|old| old.seen.epoch < now.epoch) {
                 *slot = Some(self.open(now, false)?);
                 self.census.created(now.epoch);
@@ -482,13 +493,13 @@ pub(in crate::gpu::native_pass) fn prepare(epoch: u64) {
     }
 }
 
-pub(in crate::gpu::native_pass) fn book_counts(epoch: u64) -> [u64; 4] {
-    let Some(book) = BOOK.get() else { return [0; 4] };
+pub(in crate::gpu::native_pass) fn book_counts(epoch: u64) -> [u64; 5] {
+    let Some(book) = BOOK.get() else { return [0; 5] };
     let read = |cell: &AtomicU64| {
         let word = cell.load(Relaxed);
         if word >> 32 == epoch { u64::from(word as u32) } else { 0 }
     };
-    [read(&book.census.peak), (book.slots.len() * WAYS) as u64, read(&book.census.retired), read(&book.census.full)]
+    [read(&book.census.peak), (book.slots.len() * WAYS) as u64, read(&book.census.retired), read(&book.census.full), read(&book.census.full_marks)]
 }
 
 #[cfg(test)]
@@ -596,6 +607,75 @@ mod tests {
     }
 
     const AT: Observation = Observation { epoch: 1, encoder: 0x10, cb: 0x20, mapping: 3, producer: 4 };
+
+    #[test]
+    fn price_ordered_updates_and_lifetime_without_title_memory() {
+        use std::{hint::black_box, sync::Arc, time::Instant};
+        const ITER: u32 = 8_192;
+        type OldPayload = [u64; 560];
+        let old = occupied_slot(Arc::new([0; 560]));
+        let old_loss = AtomicU64::new(0);
+        let old_sequence = AtomicU64::new(0);
+        let book = Book::<Saved>::new();
+        book.census.prepare(AT.epoch);
+        set(&book, AT, 1).unwrap();
+        let timed = |work: &mut dyn FnMut(u32)| {
+            let start = Instant::now();
+            for n in 1..=ITER { work(black_box(n)); }
+            start.elapsed().as_nanos() as f64 / f64::from(ITER)
+        };
+        let old_update = |word: u32| old.try_update(|data| {
+            black_box(old_loss.load(Acquire));
+            old_sequence.fetch_add(1, Relaxed);
+            if let Some(unique) = Arc::get_mut(data) {
+                unique[0] = u64::from(word);
+            } else {
+                let mut copy: OldPayload = **data;
+                copy[0] = u64::from(word);
+                if copy != **data { *data = Arc::new(copy); }
+            }
+        }).unwrap();
+
+        let unique_before = timed(&mut |n| old_update(n));
+        let unique_after = timed(&mut |n| set(&book, AT, n).unwrap());
+        let frozen_before = timed(&mut |n| {
+            let held = old.try_update(|data| Arc::clone(data)).unwrap();
+            old_update(n);
+            black_box(held);
+        });
+        let frozen_after = timed(&mut |n| {
+            let held = snapshot(&book, AT).unwrap();
+            set(&book, AT, n).unwrap();
+            black_box(held);
+        });
+        let snapshot_before = timed(&mut |_| {
+            black_box(old.try_update(|data| {
+                black_box(old_loss.load(Acquire));
+                Arc::clone(data)
+            }).unwrap());
+        });
+        let snapshot_after = timed(&mut |_| { black_box(snapshot(&book, AT).unwrap()); });
+        let (_, allocations) = crate::allocation_test::count(|| {
+            for n in 1..=ITER {
+                let frozen = snapshot(&book, AT).unwrap();
+                set(&book, AT, n).unwrap();
+                black_box(frozen);
+            }
+        });
+        assert_eq!(allocations, 0);
+        let loss_before = timed(&mut |_| { black_box(old_loss.fetch_add(1, AcqRel)); });
+        let loss_after = timed(&mut |_| book.invalidate(AT.epoch, Some(AT.encoder)));
+
+        let tickets: Vec<_> = (0..256).map(|i| {
+            let at = Observation { encoder: 0x100000 + i * 8, ..AT };
+            let snapshot = snapshot(&book, at).unwrap();
+            Lifetime::new(at.epoch, at.encoder, at.cb, snapshot.generation)
+        }).collect();
+        let start = Instant::now();
+        for ticket in &tickets { book.retire(*ticket).unwrap(); }
+        let retire = start.elapsed().as_nanos() as f64 / tickets.len() as f64;
+        println!("book bench ns/event unique={unique_before:.1}->{unique_after:.1} freeze+update={frozen_before:.1}->{frozen_after:.1} snapshot={snapshot_before:.1}->{snapshot_after:.1} loss_mark={loss_before:.1}->{loss_after:.1} retire=none->{retire:.1}");
+    }
 
     #[test]
     fn reuse_at_the_same_encoder_and_cb_forgets_the_old_fields() {
@@ -721,11 +801,27 @@ mod lifetime_tests {
     }
 
     #[test]
+    fn busy_stale_retirement_cannot_invalidate_the_next_generation() {
+        let book = Book::new();
+        let ticket = capture(&book, FIRST).unwrap();
+        book.begin_generation(FIRST).unwrap();
+        let current = capture(&book, FIRST).unwrap();
+        book.with(FIRST, false, |_| {
+            assert_eq!(book.retire(ticket).unwrap_err().why, Loss::Busy);
+            Ok(())
+        }).unwrap();
+        assert_eq!(capture(&book, FIRST).unwrap(), current);
+    }
+
+    #[test]
     fn full_bucket_marks_the_failed_address_only() {
         let book = Book::new();
         let peers = peers();
         let occupants: Vec<_> = peers[..WAYS].iter().map(|&peer| capture(&book, peer).unwrap()).collect();
-        assert_eq!(capture(&book, peers[WAYS]).unwrap_err().why, Loss::Full);
+        let rejected = capture(&book, peers[WAYS]).unwrap_err();
+        assert_eq!(rejected.why, Loss::Full);
+        assert!(rejected.first);
+        assert!(!capture(&book, peers[WAYS]).unwrap_err().first);
         assert_eq!(capture(&book, peers[1]).unwrap(), occupants[1]);
         book.retire(occupants[0]).unwrap();
         let failure = capture(&book, peers[WAYS]).unwrap_err();

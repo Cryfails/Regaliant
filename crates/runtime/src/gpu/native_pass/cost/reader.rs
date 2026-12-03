@@ -85,7 +85,7 @@ pub(in crate::gpu::native_pass) enum Phase {
 impl Phase {
     const ALL: [Self; 8] = [
         Self::EntrySnapshot, Self::MemberVersion, Self::Projection, Self::Submission,
-        Self::ShaderInsert, Self::ShaderBindMiss,
+        Self::ShaderInsert, Self::ShaderBindMiss, Self::Retire, Self::Release,
     ];
     fn name(self) -> &'static str {
         match self {
@@ -277,6 +277,7 @@ pub(in crate::gpu::native_pass) struct Window {
     pub(in crate::gpu::native_pass) complete: bool,
     pub(in crate::gpu::native_pass) eligible: u64,
     pub(in crate::gpu::native_pass) sampled: u64,
+    pub(in crate::gpu::native_pass) full_rate: bool,
     pub(in crate::gpu::native_pass) disables: &'static [u64],
     pub(in crate::gpu::native_pass) tsc_pair_ticks: f64,
     pub(in crate::gpu::native_pass) native_gaps: bool,
@@ -426,9 +427,9 @@ pub(super) fn render(
             let _ = writeln!(out, "NPASS READER_LOSS label={label} reason={} count={count} first_rva={rva:#x}", why.name());
         }
     }
-    let [live, capacity, retired, full_bucket] = readers::book_counts(window.epoch);
+    let [live, capacity, retired, full_bucket, full_marks] = readers::book_counts(window.epoch);
     let [updates, noops, frozen_copies, high_water, exhausted] = readers::fixed_counts();
-    let _ = writeln!(out, "NPASS READER_BOOK label={label} live_max={live} capacity={capacity} retired={retired} full_bucket={full_bucket} full_versions={exhausted}");
+    let _ = writeln!(out, "NPASS READER_BOOK label={label} live_max={live} capacity={capacity} retired={retired} full_bucket={full_bucket} full_versions={exhausted} full_marks={full_marks}");
     let _ = writeln!(out, "NPASS FIXED label={label} updates={updates} noops={noops} frozen_copies={frozen_copies} allocations=0 high_water={high_water} exhausted={exhausted}");
     let [project_capacity, project_peak, project_drops, large_capacity, large_peak, issue_peak, issue_drops] = readers::projection_counts();
     let _ = writeln!(out, "NPASS READER_PROJECT label={label} capacity={project_capacity} high_water={project_peak} dropped={project_drops} structured_capacity={large_capacity} structured_high_water={large_peak} issue_high_water={issue_peak} issue_dropped={issue_drops}");
@@ -490,9 +491,9 @@ pub(super) fn render(
         Ok((ms, status)) => (format!("{ms:.6}"), status, if ms < 1.0 { "none" } else { "budget_exceeded" }),
         Err(reason) => ("unavailable".into(), "unavailable", reason),
     };
-    let b7 = match (full, accounting) {
-        (Ok((_, "measured")), Ok((total, _, _))) if total / (flips as f64) < 1000.0 => "pass",
-        (Ok((_, "measured")), Ok(_)) => "fail",
+    let b7 = match (window.full_rate, full, accounting) {
+        (true, Ok((_, "measured")), Ok((total, _, _))) if total / (flips as f64) < 1000.0 => "pass",
+        (true, Ok((_, "measured")), Ok(_)) => "fail",
         _ => "unavailable",
     };
     let _ = writeln!(out, "NPASS COST label={label} group=reader_total predict_full_ms={display} predict_full_status={status} reason={reason} measured_us_per_flip={measured} largest_thread_us={largest} largest_thread_share={share} partial_us_per_flip={partial} missing_sites={missing_sites} missing_phases={missing_phases} b7={b7}");

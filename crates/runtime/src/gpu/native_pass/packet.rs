@@ -10,6 +10,9 @@ use crate::mem::{GuestCopyError, WalkArmChoice, WalkArmPolicy, WalkCopyObservati
 use super::cost::reader::{self, PacketTimer, Phase};
 use super::viewport::{BIAS_CLAMP_RESET, PASS_VIEWPORT, ViewRows, console_words, extent_in_range, viewport_from_pass};
 
+mod c2w;
+pub(in crate::gpu) use c2w::issue_native;
+
 // NP10-REPORT.md:10749: peak 200 members, 512 slots (2.56x).
 pub(super) const MEMBERS: usize = 512;
 pub(super) const SLOT_COUNT: usize = PRODUCERS * PENDING;
@@ -415,8 +418,9 @@ const WITNESS_B: u64 = 1 << 57;
 const CAPTURE_FAMILY: u64 = 1 << 56;
 const RRES_W: u64 = 1 << 55;
 const RRES_W2: u64 = 1 << 54;
+const C2W: u64 = 1 << 53;
 const WINDOW_BITS: u64 = !(PRESET_SWITCH | PACKET_ONLY | ARMED_RO_READS | SITE_TIMERS | LEGACY_READS
-    | K2T_OBSERVE | WITNESS_B | CAPTURE_FAMILY | RRES_W | RRES_W2);
+    | K2T_OBSERVE | WITNESS_B | CAPTURE_FAMILY | RRES_W | RRES_W2 | C2W);
 
 fn k2t_observes(epoch: u64) -> bool {
     let settings = ACTIVE.load(Relaxed);
@@ -447,7 +451,7 @@ pub(super) fn only() -> bool { ACTIVE.load(Relaxed) & PACKET_ONLY != 0 }
 pub(super) fn available() -> bool { POOL.get().is_some() }
 
 pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, site_timers: bool,
-    legacy_reads: bool, k2t: bool, witness_b: bool, rres_w: bool, rres_w2: bool,
+    legacy_reads: bool, k2t: bool, witness_b: bool, rres_w: bool, rres_w2: bool, c2w: bool,
 ) {
     let Some(pool) = POOL.get() else { return; };
     for cap in [&pool.producer_cap, &pool.pending_cap, &pool.member_cap, &pool.submission_cap, &pool.caller_cap, &pool.span_draw_cap, &pool.example_cap, &pool.read_failure_cap, &pool.read_sample_cap, &pool.faulted_pages_cap, &pool.pair_list_cap, &pool.settle_span_cap] {
@@ -475,6 +479,7 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, si
         super::rres_w::reset(epoch);
     }
     if rres_w2 { super::rres_w::reset(epoch); }
+    if c2w { pool.c2w.reset(); }
     totals.k2.reset(epoch);
     for (hits, rva) in &pool.loss { hits.store(0, Relaxed); rva.store(0, Relaxed); }
     for check in pool.checks.iter().chain(&pool.header_checks) { check.store(0, Relaxed); }
@@ -513,7 +518,8 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, si
         | if witness_b { WITNESS_B } else { 0 }
         | if super::direct::capture::enabled() { CAPTURE_FAMILY } else { 0 }
         | if rres_w { RRES_W } else { 0 }
-        | if rres_w2 { RRES_W2 } else { 0 }, Release);
+        | if rres_w2 { RRES_W2 } else { 0 }
+        | if c2w { C2W } else { 0 }, Release);
     super::span::GATE.fetch_or(super::span::PACKET_WALKS, Release);
 }
 
@@ -1516,6 +1522,7 @@ struct Pool {
     examples: [ReportSample<BiasExample>; BIAS_EXAMPLES],
     e1_failure: ReportSample<E1Failure>,
     totals: Totals,
+    c2w: c2w::Totals,
     fields: [FieldCounts; FIELD_NAMES.len()],
     callers: [Caller; CALLERS],
     caller_cap: Cap,
@@ -1561,7 +1568,7 @@ impl Pool {
             submission_cap: Cap::new(), span_draw_cap: Cap::new(), example_cap: Cap::new(),
             examples_used: AtomicUsize::new(0), examples: [const { ReportSample::new() }; BIAS_EXAMPLES],
             e1_failure: ReportSample::new(),
-            totals: Totals::default(), fields: [const { FieldCounts::new() }; FIELD_NAMES.len()],
+            totals: Totals::default(), c2w: c2w::Totals::new(), fields: [const { FieldCounts::new() }; FIELD_NAMES.len()],
             callers: [const { Caller::new() }; CALLERS], caller_cap: Cap::new(), caller_live: AtomicUsize::new(0),
             loss: [const { (AtomicU64::new(0), AtomicU64::new(0)) }; Gap::ALL.len()],
             checks: [const { AtomicU64::new(0) }; 9],
@@ -3167,6 +3174,7 @@ struct Current {
     next_part: Cell<Option<NextPart>>,
     next_counts: Cell<[u64; 2]>,
     parts: std::cell::RefCell<PartCensus>,
+    c2w: Option<Box<c2w::Local>>,
     #[cfg(test)]
     next_enabled: Cell<bool>,
     epoch: u64,
@@ -3177,7 +3185,7 @@ impl Current {
         Self { origin: None, reach: [const { Cell::new(0) }; ReachEvent::DoubleClaims as usize + 1],
             chunk: [const { Cell::new(0) }; ChunkEvent::COUNT], last_replay_slot: Cell::new(None),
             lookup: Cell::new([0; 8]), next_part: Cell::new(None), next_counts: Cell::new([0; 2]), parts: std::cell::RefCell::new(PartCensus::new()), epoch: 0,
-            #[cfg(test)] next_enabled: Cell::new(true) }
+            c2w: None, #[cfg(test)] next_enabled: Cell::new(true) }
     }
 
     fn note(&self, event: ReachEvent) {
@@ -3264,6 +3272,7 @@ impl Current {
     fn flush(mut self) {
         let Some(pool) = self.origin.as_ref().map(|origin| origin.batch.pool.as_ref()).or_else(|| POOL.get().map(Arc::as_ref)) else { return; };
         if epoch() != self.epoch { return; }
+        if let Some(c2w) = &self.c2w { c2w.fold(&pool.c2w); }
         pool.totals.reach.fold(&self.reach);
         let [links, link_max, steps, step_max, first, first_ticks, replay, replay_ticks] = self.lookup.get();
         let profile = &pool.totals.profile;
@@ -3946,13 +3955,13 @@ impl Drop for DrawScope {
     }
 }
 
-pub(in crate::gpu) fn begin_draw(at: u64, worker: bool, command: impl FnOnce() -> usize) -> Option<DrawScope> {
+pub(in crate::gpu) fn begin_draw(at: u64, worker: bool, command: impl FnOnce() -> usize) -> (Option<DrawScope>, bool) {
     let settings = ACTIVE.load(Relaxed);
     let active = settings & WINDOW_BITS;
-    if active == 0 { return None; }
+    if active == 0 { return (None, false); }
     let cost = PacketTimer::start(Phase::PacketBegin, active);
-    let (hint, legacy, unconsumed) = with_draw(at, DrawLookup::Begin { worker }, None,
-        |hit| (hit.hint, hit.walk.legacy_reads, hit.member.consumed.load(Acquire) == 0))?;
+    let Some((hint, legacy, unconsumed)) = with_draw(at, DrawLookup::Begin { worker }, None,
+        |hit| (hit.hint, hit.walk.legacy_reads, hit.member.consumed.load(Acquire) == 0)) else { return (None, false); };
     let scope = unconsumed.then(|| {
         let draw_hint = (!legacy).then_some(hint);
         let first = first_if_witnessed(hint.member == 0, settings & WITNESS_B != 0, active);
@@ -3968,7 +3977,12 @@ pub(in crate::gpu) fn begin_draw(at: u64, worker: bool, command: impl FnOnce() -
         current.note_part(hint, worker, command_index);
         if hint.member == 0 && unconsumed { current.note_chunk_start(hint, || command_index); }
     });
-    scope
+    let native = settings & C2W != 0 && !legacy && unconsumed;
+    (scope, native)
+}
+
+pub(super) fn render_c2w(out: &mut String, label: &str, view: Option<u32>) {
+    if let Some(pool) = POOL.get() { pool.c2w.render(out, label, view); }
 }
 
 /// The first-member mark of a walk, kept only under witness_b and timed as compare work. With
@@ -6659,9 +6673,13 @@ mod tests {
         }
 
         fn arm(&self, only: bool, legacy: bool) {
+            self.arm_with_c2(only, legacy, false);
+        }
+
+        fn arm_with_c2(&self, only: bool, legacy: bool, c2: bool) {
             stop();
             crate::gpu::tune::store_native_pass(1);
-            arm(FIXTURE_EPOCH, only, false, true, false, legacy, false, false, false, false);
+            arm(FIXTURE_EPOCH, only, false, true, false, legacy, false, false, false, false, c2);
             self.reads.set(0);
             self.put(self.cb + 16, &self.draw.to_le_bytes());
         }
@@ -6725,6 +6743,40 @@ mod tests {
             let (field, value) = word.split_once('=')?;
             (field == *key).then(|| value.parse().unwrap())
         }).unwrap()).collect()
+    }
+
+    #[test]
+    fn c2w_off_and_forced_old_keep_packet_begin_and_legacy_claim() {
+        e1_test("c2w_off_and_forced_old_keep_packet_begin_and_legacy_claim", |f| {
+            let run = |armed| {
+                f.arm_with_c2(true, false, armed);
+                f.bind(CASCADE);
+                f.visibility(1, 1);
+                f.open(Memory::fixture(&|at, bytes| f.copy(at, bytes)));
+                f.emit(f.draw, 0);
+                f.exit();
+                {
+                    let batch = prepare_submission(crate::gpu::GFX, &[(f.begin, 1024)]);
+                    let _buffer = batch.buffer(0, false).unwrap();
+                    let capture = current_origin().unwrap();
+                    let _worker = enter_worker_chunk(Some(&capture), f.draw, f.draw + 20, || 1).unwrap();
+                    let (_draw, matched) = begin_draw(f.draw, true, || 0);
+                    assert_eq!(matched, armed);
+                    if matched {
+                        assert_eq!(issue_native(f.draw, f.draw + 20, true, true), super::super::direct::part::RuntimeRoute::Old);
+                    }
+                    compare_draw(DrawEvidence::cached(None));
+                }
+                f.report("K2").lines().filter(|line| {
+                    line.starts_with("NPASS PACKET_REACH ") || line.starts_with("NPASS PACKET_PART ")
+                }).map(str::to_owned).collect::<Vec<_>>()
+            };
+            assert_eq!(run(false), run(true));
+            let mut c2 = String::new();
+            render_c2w(&mut c2, "K2", Some(6));
+            assert!(c2.contains("reason=part_small parts=0 members=0"));
+            assert!(c2.contains("split_draws=0 sync_waited_parts=0"));
+        });
     }
 
     #[test]

@@ -4310,7 +4310,7 @@ impl Cp {
             if command && ((matches!(opcode, op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT) && super::compile::at_first_uses()) || (matches!(opcode, op::DRAW_INDEX_2 | op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI) && super::compile::gfx_ahead())) {
                 self.compile_ctx.set(Some((f.base, next, to, f.checked, None)));
             }
-            let flow = self.packet::<A7>(opcode, h, cur, n, &p);
+            let flow = self.packet::<A7>(opcode, h, cur, n, &p, to);
             if self.rcs_cls {
                 super::native_pass::price::packet_end(opcode, command);
                 super::core2::rcsc::pkt_post(opcode, command, super::core2::rcsc::is_draw(opcode));
@@ -10022,7 +10022,7 @@ impl Cp {
                 super::core2::rcsc::pkt_pre_serial();
                 super::native_pass::price::packet_begin(cur, n + 1, opcode, h);
             }
-            let flow = self.packet::<A7>(opcode, h, cur, n, &p);
+            let flow = self.packet::<A7>(opcode, h, cur, n, &p, limit);
             if rcs_pkt {
                 let command = command || matches!(opcode, op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI);
                 super::native_pass::price::packet_end(opcode, command);
@@ -10203,29 +10203,31 @@ impl Cp {
             && enabled()
     }
 
-    fn packet<const A7: bool>(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32) -> Flow {
+    #[inline]
+    fn packet<const A7: bool>(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32, to: u64) -> Flow {
         let gate = super::native_pass::GATE.load(Ordering::Relaxed);
         let _native = super::native_pass::witness::begin_packet(gate, opcode, at, n + 1);
-        let _packet = if opcode == op::DRAW_INDEX_INDIRECT && n == 4 {
+        let (_packet, c2_armed) = if opcode == op::DRAW_INDEX_INDIRECT && n == 4 {
             super::native_pass::packet::begin_draw(at, !self.main_gfx, || self.chunk_cmds as usize)
-        } else { None };
+        } else { (None, false) };
         let a7 = Self::a7_indexed_draw::<A7>(opcode, super::native_pass::direct::capture::enabled);
         let _capture = if a7 && _packet.is_some() {
             super::native_pass::direct::capture::CaptureScope::for_draw(at, self)
         } else { None };
+        let c2_end = if c2_armed { to } else { 0 };
         if !obs::history(obs::group::LOWER) {
-            return self.oldcore_packet_body(gate, opcode, h, at, n, p, a7);
+            return self.oldcore_packet_body(gate, opcode, h, at, n, p, a7, c2_end);
         }
         let kind = Self::observe_kind(opcode);
         let packet = obs::lower::packet(at, n + 1, h.into(), kind);
         if packet == 0 {
-            return self.oldcore_packet_body(gate, opcode, h, at, n, p, a7);
+            return self.oldcore_packet_body(gate, opcode, h, at, n, p, a7, c2_end);
         }
         let _scope = obs::scope(packet);
         let shared = matches!(opcode, op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI);
         let _timing = obs::timing::Timer::begin(packet, kind, if shared { obs::U } else { 0 }, shared);
         let operands = obs::lower::Operands::new(packet);
-        let flow = self.oldcore_packet_body(gate, opcode, h, at, n, &|i| operands.read(i, p(i)), a7);
+        let flow = self.oldcore_packet_body(gate, opcode, h, at, n, &|i| operands.read(i, p(i)), a7, c2_end);
         match flow {
             Flow::Skip(_) => obs::lower::packet_disposition(packet, kind, obs::code::disposition::CONDITIONAL),
             Flow::Chain(base, size, _) => return Flow::Chain(base, size, packet),
@@ -10236,17 +10238,17 @@ impl Cp {
     }
 
     #[inline]
-    fn oldcore_packet_body(&mut self, gate: u32, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32, a7: bool) -> Flow {
+    fn oldcore_packet_body(&mut self, gate: u32, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32, a7: bool, c2_end: u64) -> Flow {
         let _w2_packet = if gate & super::native_pass::PACKET_WALKS != 0 {
             super::native_pass::rres_w2::packet(at, opcode)
         } else { None };
         if gate & super::native_pass::OLDCORE_WALKS != 0 {
-            return super::native_pass::oldcore::packet(opcode, n, at, self.main_gfx, || self.packet_body(gate, opcode, h, at, n, p, a7));
+            return super::native_pass::oldcore::packet(opcode, n, at, self.main_gfx, || self.packet_body(gate, opcode, h, at, n, p, a7, c2_end));
         }
-        self.packet_body(gate, opcode, h, at, n, p, a7)
+        self.packet_body(gate, opcode, h, at, n, p, a7, c2_end)
     }
 
-    fn packet_body(&mut self, gate: u32, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32, a7: bool) -> Flow {
+    fn packet_body(&mut self, gate: u32, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32, a7: bool, c2_end: u64) -> Flow {
         if super::flipw::on() {
             super::flipw::set_packet(at);
         }
@@ -10342,6 +10344,11 @@ impl Cp {
                 DRAWS.fetch_add(1, Ordering::Relaxed);
                 super::native_pass::span::count_decoded(at, n + 1, true);
                 if super::native_pass::span::fault_skip(at, n + 1) {
+                    return Flow::Next;
+                }
+                if c2_end != 0
+                    && !matches!(super::native_pass::packet::issue_native(at, c2_end, !self.main_gfx, self.chunk_cmds == 0), super::native_pass::direct::part::RuntimeRoute::Old)
+                {
                     return Flow::Next;
                 }
                 match opcode {

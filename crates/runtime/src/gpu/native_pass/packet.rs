@@ -207,12 +207,39 @@ struct HandoverOutcome {
     readable: Read<()>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum EmptyCaller {
+    #[default]
+    Ordinary,
+    Expected,
+    Refused,
+}
+
+impl EmptyCaller {
+    fn for_rva(rva: u32) -> Self {
+        if matches!(rva, 0xa12ed6 | 0xa136ed) { Self::Expected } else { Self::Ordinary }
+    }
+
+    fn accept_member(&mut self, totals: &Totals) -> bool {
+        match self {
+            Self::Ordinary => true,
+            Self::Expected => {
+                *self = Self::Refused;
+                totals.empty_caller_member.fetch_add(1, Relaxed);
+                false
+            }
+            Self::Refused => false,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct Walk {
     epoch: u64,
     serial: u64,
     producer: u64,
     caller_rva: u32,
+    empty_caller: EmptyCaller,
     frame: u64,
     cb: u64,
     encoder: u64,
@@ -386,7 +413,7 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, si
     for counter in [&totals.opened, &totals.sealed, &totals.empty, &totals.members, &totals.readable,
         &totals.unmatched, &totals.freed, &totals.matched, &totals.hash_equal, &totals.hash_different,
         &totals.handed_over, &totals.settled_equal, &totals.settled_different, &totals.pass_missing,
-        &totals.fully_readable, &totals.fully_verified, &totals.setup_dropped]
+        &totals.fully_readable, &totals.fully_verified, &totals.setup_dropped, &totals.empty_caller_member]
     {
         counter.store(0, Relaxed);
     }
@@ -1781,17 +1808,20 @@ fn walk_open_from(
             state.open = None;
             pool.release(id);
         }
-        let pass = reaching_pass(state.pass, state.pass_epoch == active, encoder);
+        let pass_is_current = state.pass_epoch == active;
+        let caller_rva = if pass_is_current { state.pass.bind_rva } else { 0 };
+        let empty_caller = EmptyCaller::for_rva(caller_rva);
+        let pass = reaching_pass(state.pass, pass_is_current, encoder);
         let settings = ACTIVE.load(Relaxed);
         if settings & WINDOW_BITS != active { return; }
         let read_values = |probe: &Memory| read_open(pool, probe, crate::jobidle::image_base(), context,
             encoder, pass, settings & PRESET_SWITCH != 0);
-        let before_reserve = memory.legacy.then(|| {
+        let before_reserve = (memory.legacy && empty_caller == EmptyCaller::Ordinary).then(|| {
             let probe = if armed_ro_reads { memory.with_armed(pool, active, legacy_pages.as_deref()) } else { memory };
             read_values(&probe)
         });
         let opened = pool.reserve(index, state, Walk {
-            epoch: active, producer, caller_rva: if state.pass_epoch == active { state.pass.bind_rva } else { 0 },
+            epoch: active, producer, caller_rva, empty_caller,
             cb, encoder, context, section, frame, bounds,
             pass_serial: pass.map_or(0, |pass| pass.serial), armed_ro_reads, legacy_reads: memory.legacy, ..Default::default()
         });
@@ -1803,18 +1833,19 @@ fn walk_open_from(
                 unsafe { slot.faulted_pages.get().write(std::ptr::read(pages)); }
             }
             let walk = unsafe { (*slot.walk.get()).assume_init_mut() };
-            let values = before_reserve.unwrap_or_else(|| read_values(&slot.read_memory(pool, walk, memory)));
-            walk.values = values;
+            if empty_caller == EmptyCaller::Ordinary {
+                let values = before_reserve.unwrap_or_else(|| read_values(&slot.read_memory(pool, walk, memory)));
+                walk.values = values;
+                pool.checks[usize::from(values.preset.is_err())].fetch_add(1, Relaxed);
+                pool.checks[2 + usize::from(!pass.is_ok_and(no_colour))].fetch_add(1, Relaxed);
+                if pass.is_err() { pool.totals.pass_missing.fetch_add(1, Relaxed); }
+            }
             pool.totals.opened.fetch_add(1, Relaxed);
-            let caller_rva = if state.pass_epoch == active { state.pass.bind_rva } else { 0 };
             pool.totals.profile.open_admitted.fetch_add(1, Relaxed);
             if let Some(caller) = pool.caller(caller_rva) {
                 caller.walks.fetch_add(1, Relaxed);
                 profile.finish(caller);
             }
-            pool.checks[usize::from(values.preset.is_err())].fetch_add(1, Relaxed);
-            pool.checks[2 + usize::from(!pass.is_ok_and(no_colour))].fetch_add(1, Relaxed);
-            if pass.is_err() { pool.totals.pass_missing.fetch_add(1, Relaxed); }
         }
     });
 }
@@ -1904,6 +1935,7 @@ pub(super) fn member(cb: u64, draw: u64, bit: u64, frame: u64, offset: u32, modi
         let slot = &pool.slots[id];
         let walk = unsafe { (*slot.walk.get()).assume_init_mut() };
         if walk.epoch != active || walk.frame != frame || walk.cb != cb { return; }
+        if !walk.empty_caller.accept_member(&pool.totals) { return; }
         if walk.count >= MEMBERS {
             if walk.count == MEMBERS { pool.member_cap.hit(); }
             walk.count += 1;
@@ -2002,6 +2034,11 @@ fn finish_walk(pool: &Pool, id: usize, walk: &mut Walk, memory: &Memory) {
     let moved = end.filter(|end| end.cursor != walk.bounds.cursor);
     if moved.is_some() && let Some(caller) = pool.caller(walk.caller_rva) {
         caller.walks_cursor_moved.fetch_add(1, Relaxed);
+    }
+    if walk.empty_caller == EmptyCaller::Refused {
+        pool.totals.unmatched.fetch_add(1, Relaxed);
+        pool.release(id);
+        return;
     }
     if walk.count == 0 {
         pool.totals.empty.fetch_add(1, Relaxed);
@@ -2172,6 +2209,7 @@ struct Totals {
     fully_readable: AtomicU64,
     fully_verified: AtomicU64,
     setup_dropped: AtomicU64,
+    empty_caller_member: AtomicU64,
 }
 
 impl Totals {
@@ -3721,6 +3759,8 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, compariso
     let members_readable = load(&totals.readable);
     let unmatched = load(&totals.unmatched);
     let freed_unconsumed = load(&totals.freed);
+    let empty_caller_member = load(&totals.empty_caller_member);
+    let _ = writeln!(out, "NPASS PACKET_EMPTY label={label} empty_caller_member={empty_caller_member}");
     let settled_equal = load(&totals.settled_equal);
     let settled_different = load(&totals.settled_different);
     let pass_slot_missing = load(&totals.pass_missing);
@@ -5056,6 +5096,50 @@ mod tests {
             assert_eq!(pages.pages[0].load(Relaxed), 7);
             pool.release(id);
         }).unwrap();
+    }
+
+    #[test]
+    fn np12_empty_caller_refusal() {
+        let pool = Pool::new();
+        let memory = Memory::fixture(&|_, bytes| { bytes.fill(0); Some(()) });
+        pool.producer(99, true, |producer, state| {
+            let mut reused = None;
+            for caller_rva in [0xa12ed6, 0xa136ed] {
+                for arrives in [false, true] {
+                    let id = pool.reserve(producer, state, Walk {
+                        caller_rva, empty_caller: EmptyCaller::for_rva(caller_rva), ..Default::default()
+                    }).unwrap();
+                    if let Some(reused) = reused { assert_eq!(id, reused); } else { reused = Some(id); }
+                    let walk = unsafe { (*pool.slots[id].walk.get()).assume_init_mut() };
+                    assert_eq!(walk.empty_caller, EmptyCaller::Expected);
+                    if arrives {
+                        assert!(!walk.empty_caller.accept_member(&pool.totals));
+                        assert!(!walk.empty_caller.accept_member(&pool.totals));
+                    }
+                    state.open = None;
+                    finish_walk(&pool, id, walk, &memory);
+                    assert_eq!(pool.slots[id].state.load(Relaxed), FREE);
+                    state.next = id % PENDING;
+                }
+            }
+            let id = pool.reserve(producer, state, Walk {
+                caller_rva: 0xa137fb, empty_caller: EmptyCaller::for_rva(0xa137fb),
+                values: OpenValues { preset: Ok(()), ..Default::default() }, ..Default::default()
+            }).unwrap();
+            assert_eq!(Some(id), reused);
+            let walk = unsafe { (*pool.slots[id].walk.get()).assume_init_mut() };
+            assert!(walk.empty_caller.accept_member(&pool.totals));
+            assert_eq!(walk.values.preset, Ok(()));
+            assert!(pool.append(id, fixture_member(0x4020, 0)));
+            assert_eq!(unsafe { (&*pool.slots[id].members.get())[0].assume_init_ref() }.draw, 0x4020);
+            state.open = None;
+            pool.release(id);
+        }).unwrap();
+        assert_eq!(pool.totals.empty_caller_member.load(Relaxed), 2);
+        assert_eq!(pool.totals.unmatched.load(Relaxed), 2);
+        assert_eq!(pool.totals.empty.load(Relaxed), 2);
+        assert_eq!(pool.totals.sealed.load(Relaxed), 0);
+        assert_eq!(pool.checks[0].load(Relaxed), 0);
     }
 
     #[test]

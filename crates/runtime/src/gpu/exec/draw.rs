@@ -11,6 +11,7 @@ pub(crate) use crate::gpu::gfx_key::GfxState;
 use crate::gpu::gfx_key::{GfxKey, GfxStageKey, MAX_RT, rect_gs_mask, target_write_mask};
 use crate::gpu::images::{self, Surface, Target};
 use crate::gpu::native_pass::{packet as rres_packet, rres_w as w};
+use crate::gpu::native_pass::oldcore::{self as old, Path as OldPath, Segment as OldSegment};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::AtomicU32;
 
@@ -2466,6 +2467,13 @@ impl Exec {
         &mut self, index: Option<(u64, u32)>, path: crate::gpu::native_pass::witness::lower_draw::Path,
     ) {
         use crate::gpu::native_pass::witness as np;
+        use np::lower_draw::Path;
+        let old_path = match path {
+            Path::RepeatCpu => OldPath::Repeat,
+            Path::Append => OldPath::Append,
+            _ => OldPath::Unknown,
+        };
+        np::Batch::record_old(&mut self.native_batch, old_path);
         np::Batch::record(&mut self.native_batch, || {
             let epoch = np::lower_draw::epoch();
             let lower_draw = (epoch != 0).then_some(np::lower_draw::Stamp::new(epoch, path));
@@ -2512,6 +2520,7 @@ impl Exec {
         let bytes = count as u64 * index.1 as u64;
         let laps = (!self.compute_cp && super::super::tune::cp_classes()).then(std::time::Instant::now);
         obs::timing::unattributed();
+        old::boundary(OldSegment::Index);
         let witness = rres_packet::w_epoch() != 0 && w::active();
         let old = witness.then(w::tick);
         let ih = self.home_bind(index.0, bytes, false, HomeUse::Index);
@@ -2524,6 +2533,7 @@ impl Exec {
         }
         let cmd = self.slots[self.cur].cmd;
         let c = ctx();
+        old::boundary(OldSegment::Emit);
         unsafe {
             if ih.1 != r.index_off {
                 let ty = if index.1 == 4 { vk::IndexType::UINT32 } else { vk::IndexType::UINT16 };
@@ -3510,6 +3520,7 @@ impl Exec {
         // read in order on the GPU; others are waited for if GPU work writes
         // them.
         let index_bytes = |size: u32| a.count as u64 * size as u64;
+        old::boundary(OldSegment::Index);
         let witness = rres_packet::w_epoch() != 0 && w::active();
         // (Core2, `tune core2_ind`: the card reads the record; it and the whole index buffer are
         // placed through the mirror, never given a home.)
@@ -3533,6 +3544,7 @@ impl Exec {
             }
             _ => None,
         };
+        old::boundary(OldSegment::Pipeline);
         lap.mark(4);
         // A buffer-delta draw takes the last full draw's targets, pipeline
         // and hazard check (`delta_holds`).
@@ -4026,6 +4038,7 @@ impl Exec {
                 super::BEGIN_STATS[3].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
             }
         }
+        old::boundary(OldSegment::Resource);
         lap.mark(9);
         // P2: this draw's stages as they were prepared, for its run's later draws (`gpu::joins`).
         if super::super::tune::draw_join() != 0 {
@@ -4339,6 +4352,7 @@ impl Exec {
                 }
             }
             super::bind_descriptors(cmd, vk::PipelineBindPoint::GRAPHICS, layout, set, &bounds, &mut dc.pushed[0], rebound);
+            old::boundary(OldSegment::State);
             super::push_sgpr_bases(cmd, layout, false, &bounds);
             if delta.is_none() {
                 let vpw = [vp.x.to_bits(), vp.y.to_bits(), vp.width.to_bits(), vp.height.to_bits(), vp.min_depth.to_bits(), vp.max_depth.to_bits()];
@@ -4371,8 +4385,11 @@ impl Exec {
                         color_attachment: 0,
                         clear_value: vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: f32r(reg(0x2802C)), stencil: reg(0x28028) & 0xFF } },
                     };
+                    let only_depth = colors.iter().all(Option::is_none);
+                    if only_depth { old::boundary(OldSegment::Emit); }
                     c.device.cmd_clear_attachments(cmd, &[ca], &[vk::ClearRect { rect: sc, base_array_layer: 0, layer_count: 1 }]);
-                    if colors.iter().all(Option::is_none) {
+                    if only_depth {
+                        np::Batch::record_old(&mut self.native_batch, OldPath::Full);
                         np::Batch::record(&mut self.native_batch, || np::DrawEvidence {
                             target0: depth.as_ref().map(|target| target.key.base), clear_substitution: true,
                             pipeline: pipeline_receipt,
@@ -4610,6 +4627,7 @@ impl Exec {
             }
             // (`ix_how` for `tune draw_trace`: 1 a home, 2 a batch-start copy, 3 a snapshot, 0 in place.)
             let mut ix_how = 0u8;
+            old::boundary(OldSegment::TailIndex);
             let snap = index_home.as_ref().map(|h| (h.0, h.1, 0)).inspect(|_| ix_how = 1).or_else(|| {
                 a.index.filter(|_| a.card.is_none()).and_then(|(addr, size)| {
                     let bytes = a.count as u64 * size as u64;
@@ -4662,9 +4680,11 @@ impl Exec {
                 // this draw's bound SGPR data.
                 let gpu_run = gpu_pair.as_ref().map(|d| Box::new(GpuDrawRun::new((vs_addr, ps_addr), d, &vs, ps.as_ref().unwrap(), [cp.reg(Space::Sh, 0x8B), cp.reg(Space::Sh, 0x0B)], base_slot, self.fe2_run_want())));
                 let ps_ring = if sgpr_rings[1] == vk::Buffer::null() { sgpr_rings[0] } else { sgpr_rings[1] };
+                old::boundary(OldSegment::Emit);
                 self.draw_run_open(cmd, layout, a, base_vertex, index, [sgpr_rings[0], ps_ring], sgpr_at, appendable, gpu_run)?;
             } else if let (Some(c), Some(p)) = (&a.card, &card_placed) {
                 if witness { w::gap(w::INDEX, w::Gap::Address); }
+                old::boundary(OldSegment::Emit);
                 self.card_emit(cmd, c, p, a.index.map(|i| i.1));
             } else {
             match a.index {
@@ -4675,6 +4695,7 @@ impl Exec {
                     let ty = if size == 4 { vk::IndexType::UINT32 } else { vk::IndexType::UINT16 };
                     c.device.cmd_bind_index_buffer(cmd, sbuf, soff + sbias, ty);
                     if witness { w::index_bound(addr, index_bytes(size), sbuf.as_raw(), soff + sbias); }
+                    old::boundary(OldSegment::Emit);
                     c.device.cmd_draw_indexed(cmd, a.count, a.instances, 0, base_vertex, a.first_instance);
                 }
                 Some((addr, size)) => {
@@ -4689,9 +4710,13 @@ impl Exec {
                     }
                     c.device.cmd_bind_index_buffer(cmd, buffer, addr - start, ty);
                     if witness { w::index_bound(addr, bytes, buffer.as_raw(), addr - start); }
+                    old::boundary(OldSegment::Emit);
                     c.device.cmd_draw_indexed(cmd, a.count, a.instances, 0, base_vertex, a.first_instance);
                 }
-                None => c.device.cmd_draw(cmd, a.count, a.instances, base_vertex as u32, a.first_instance),
+                None => {
+                    old::boundary(OldSegment::Emit);
+                    c.device.cmd_draw(cmd, a.count, a.instances, base_vertex as u32, a.first_instance);
+                }
             }
             }
             if witness {
@@ -4718,6 +4743,7 @@ impl Exec {
                     viewport: [vp.width.abs() as u32, vp.height.abs() as u32], scissor: self.dyncache.scissor,
                 });
             }
+            np::Batch::record_old(&mut self.native_batch, OldPath::Full);
             np::Batch::record(&mut self.native_batch, || {
                 use np::lower_draw::{Path, Stamp};
                 let path = if was_delta { Path::Delta } else if rebound { Path::FullBind } else { Path::FullUnchanged };
@@ -5290,6 +5316,7 @@ impl Exec {
     }
 
     fn draw_gpu_append_to(&mut self, r: &mut DrawRun, cp: &Cp, a: &DrawArgs, vs_addr: u64, ps_addr: u64) -> Result<Option<bool>, String> {
+        old::boundary(OldSegment::AppendSetup);
         let stats = &super::GPU_DRAW_APPENDS;
         // Step times of appends (`DS_STEP_LAPS`): checks, imports, image
         // hazards, indices, SGPR data and arguments.
@@ -5448,6 +5475,7 @@ impl Exec {
             }
             items[k] = off;
         }
+        old::boundary(OldSegment::Emit);
         unsafe {
             let n = r.n as usize;
             if r.index.is_some() {

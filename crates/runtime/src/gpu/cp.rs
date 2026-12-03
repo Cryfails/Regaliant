@@ -8909,6 +8909,7 @@ impl Cp {
             let census = super::exec::prog_census().then(|| (super::exec::pass_key(self), Instant::now()));
             if let Some(e) = self.exec.as_mut() {
                 if e.draw_repeat_cpu(index, w[0], w[1], w[3] as i32, w[4]) {
+                    super::native_pass::oldcore::repeat_path();
                     if let Some(((depth, key), t)) = census {
                         super::exec::pass_note(e.prog_class(), depth, key, 3, t.elapsed().as_nanos() as u64);
                     }
@@ -10151,18 +10152,18 @@ impl Cp {
             super::native_pass::packet::begin_draw(at, !self.main_gfx)
         } else { None };
         if !obs::history(obs::group::LOWER) {
-            return self.packet_body(opcode, h, at, n, p);
+            return self.oldcore_packet_body(opcode, h, at, n, p);
         }
         let kind = Self::observe_kind(opcode);
         let packet = obs::lower::packet(at, n + 1, h.into(), kind);
         if packet == 0 {
-            return self.packet_body(opcode, h, at, n, p);
+            return self.oldcore_packet_body(opcode, h, at, n, p);
         }
         let _scope = obs::scope(packet);
         let shared = matches!(opcode, op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI);
         let _timing = obs::timing::Timer::begin(packet, kind, if shared { obs::U } else { 0 }, shared);
         let operands = obs::lower::Operands::new(packet);
-        let flow = self.packet_body(opcode, h, at, n, &|i| operands.read(i, p(i)));
+        let flow = self.oldcore_packet_body(opcode, h, at, n, &|i| operands.read(i, p(i)));
         match flow {
             Flow::Skip(_) => obs::lower::packet_disposition(packet, kind, obs::code::disposition::CONDITIONAL),
             Flow::Chain(base, size, _) => return Flow::Chain(base, size, packet),
@@ -10170,6 +10171,11 @@ impl Cp {
             Flow::Next => {}
         }
         flow
+    }
+
+    #[inline]
+    fn oldcore_packet_body(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32) -> Flow {
+        super::native_pass::oldcore::packet(opcode, n, at, self.main_gfx, || self.packet_body(opcode, h, at, n, p))
     }
 
     fn packet_body(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32) -> Flow {

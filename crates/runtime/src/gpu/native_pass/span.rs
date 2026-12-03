@@ -24,7 +24,8 @@ pub(crate) const WITNESSES: u32 = 4;
 const HANDOVER: u32 = 8;
 pub(crate) const ORDER_WALKS: u32 = 16;
 pub(crate) const PACKET_WALKS: u32 = 32;
-const ONE_WALK: u32 = 64;
+pub(crate) const OLDCORE_WALKS: u32 = 64;
+const ONE_WALK: u32 = 128;
 pub(crate) const ACTIVE_WALKS: u32 = !(ONE_WALK - 1);
 const PROBES: usize = 16;
 const MAX_SUBMIT_ENTRIES: u32 = 64;
@@ -56,7 +57,7 @@ pub(crate) fn lifetimes_active() -> bool {
 #[inline(always)]
 pub(crate) fn witnesses_active() -> bool {
     let required = ADMISSION | WITNESSES;
-    GATE.load(Relaxed) & required == required
+    GATE.load(Relaxed) & (required | OLDCORE_WALKS) == required
 }
 
 pub(in crate::gpu) fn set_sample_rate(rate: u64) {
@@ -86,6 +87,8 @@ pub(super) fn install() {
     GATE.fetch_or(LIFETIMES, Release);
     set_sample_rate(crate::gpu::tune::native_pass_sample());
 }
+
+pub(super) fn available() -> bool { BOOK.get().is_some() }
 
 pub(super) fn admission(level: u64) {
     let before = GATE.load(Acquire) & (ADMISSION | HANDOVER);
@@ -567,12 +570,18 @@ struct Open {
     stamp: TitleStamp,
     blend_runs: Option<GameField<Vec<BlendRun>>>,
     issues: Vec<Issue>,
+    oldcore_capture: Option<OldcoreCapture>,
     _instance_active: Option<InstanceActive>,
     instance_binding: InstanceBinding,
     instance_locations: Vec<(u16, GameField<u32>)>,
     issues_full: bool,
     sample: Option<Sample>,
     _active: Active,
+}
+
+struct OldcoreCapture {
+    sample: usize,
+    addresses: Vec<u64>,
 }
 
 pub(in crate::gpu) struct Closed {
@@ -585,6 +594,7 @@ pub(in crate::gpu) struct Closed {
     reader_lifetime: Option<super::readers::Lifetime>,
     pub(super) sample: Option<Sample>,
     pub(super) issues: Vec<Issue>,
+    oldcore_issues: Option<std::sync::Arc<super::oldcore::Issues>>,
     pub(super) issues_full: bool,
     members: u64,
     edited: bool,
@@ -631,6 +641,7 @@ impl Sealed {
             digest: None, walk: Closed {
                 id: WalkId { epoch, producer, activation: serial }, bytes, attempt: None, construction: None,
                 predicted: None, reader_capture: false, reader_lifetime: None, sample: None, issues: Vec::new(),
+                oldcore_issues: None,
                 issues_full: false, members: members as u64, edited: false, data: DataRanges::default(),
                 writer_start: 0, mapping: 0, reset: 0, fam2: None,
             },
@@ -1320,6 +1331,10 @@ pub(super) fn note_indirect_range(epoch: u64, section: u64, draw: super::readers
 /// child. The title's r12 identifies the bit without using the draw operand.
 pub(crate) fn indexed_issue(cb: u64, packet: u64, bit: u64, guest_rbp: u64, offset: u32, modifier: u64) {
     let gate = GATE.load(Relaxed);
+    if gate & OLDCORE_WALKS != 0 {
+        oldcore_issue(cb, packet, guest_rbp);
+        return;
+    }
     if gate & PACKET_WALKS != 0 {
         super::packet::member(cb, packet, bit, guest_rbp, offset, modifier);
         if super::packet::only() { return; }
@@ -1366,6 +1381,32 @@ pub(crate) fn indexed_issue(cb: u64, packet: u64, bit: u64, guest_rbp: u64, offs
     }
 }
 
+fn oldcore_issue(cb: u64, packet: u64, guest_rbp: u64) {
+    let Some(book) = BOOK.get() else { return; };
+    let Some(who) = producer() else { return; };
+    for slot in book.open_slots(who) {
+        if slot.mailbox.update(|open| {
+            if open.id.producer != who || open.cursor.object != cb
+                || open.rsp.checked_sub(8) != Some(guest_rbp) || !super::oldcore::armed(open.id.epoch)
+            {
+                return false;
+            }
+            let Some(capture) = &mut open.oldcore_capture else { return false; };
+            super::oldcore::issued();
+            // Keep the real issue receipt. Metadata and draw arguments are
+            // intentionally absent from the meter's producer work.
+            if packet >= open.cursor.up && packet.checked_add(20).is_some_and(|end| end <= open.cursor.top)
+                && capture.addresses.len() < super::oldcore::ISSUE_CAP
+            {
+                capture.addresses.push(packet);
+            } else {
+                super::oldcore::issue_drop();
+            }
+            true
+        }) { break; }
+    }
+}
+
 pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
     if GATE.load(Relaxed) & PACKET_WALKS != 0 {
         if let Some(rsp) = saved(regs, 4).checked_add(SAVED_RSP_BIAS) {
@@ -1382,6 +1423,11 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
     let Some(book) = BOOK.get() else { return };
     let reset = OPEN_RESET.load(Acquire);
     let epoch = if handover { report::handover_epoch() } else { report::scored_epoch() }.unwrap_or(0);
+    let oldcore_only = GATE.load(Relaxed) & OLDCORE_WALKS != 0;
+    let oldcore_sample = if oldcore_only {
+        let Some(sample) = report::oldcore_sample(epoch) else { return; };
+        Some(sample)
+    } else { None };
     book.count(HITS, 1);
     let (section, mask, draw, ctx) = (
         saved(regs, 7),
@@ -1411,7 +1457,7 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
         }
         return;
     };
-    let section = if handover {
+    let section = if handover || oldcore_only {
         SectionWords { address: section, metadata: 0, counts: 0 }
     } else {
         let Some(section) = SectionWords::read(section, &reader) else {
@@ -1462,7 +1508,7 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
         return;
     }
     let active = Active;
-    let eligible = if !handover && epoch != 0 && witnesses_active() {
+    let eligible = if !handover && !oldcore_only && epoch != 0 && witnesses_active() {
         let visible = visible_at_entry(&game, &memory, (section.counts >> 32) as u16);
         if visible.is_none() {
             book.count(ELIGIBILITY_UNREADABLE, 1);
@@ -1516,6 +1562,9 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
     let issues = inputs.as_ref().and_then(|inputs| inputs.members.get().ok())
         .map_or_else(Vec::new, |members| Vec::with_capacity(members.len()));
     let instance_locations = Vec::with_capacity(issues.capacity());
+    let oldcore_capture = oldcore_sample.map(|sample| OldcoreCapture {
+        sample, addresses: Vec::with_capacity(super::oldcore::ISSUE_CAP),
+    });
     let mut opening = Open {
         id,
         handover,
@@ -1538,6 +1587,7 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
         stamp,
         blend_runs,
         issues,
+        oldcore_capture,
         _instance_active: sampled.then(InstanceActive::begin),
         instance_binding: InstanceBinding::new(),
         instance_locations,
@@ -1635,6 +1685,21 @@ fn close_walk(book: &Book, open: &mut Open, meter: Option<ReadMeter>) -> Result<
     let reader = WalkMemory::new(book, mapping, meter);
     let end = cursor(open.ctx, &reader).ok_or(Reject::Cursor)?;
     let bytes = open.cursor.span_to(end)?;
+    if let Some(capture) = &mut open.oldcore_capture {
+        super::oldcore::issue_peak(capture.addresses.len());
+        capture.addresses.sort_unstable();
+        capture.addresses.dedup();
+        let valid = capture.addresses.partition_point(|at| at.checked_add(20).is_some_and(|end| end <= bytes.end));
+        if valid == 0 { return Ok(None); }
+        return Ok(Some(Closed {
+            id: open.id, attempt: None, construction: None, bytes, predicted: None,
+            reader_capture: false, reader_lifetime: None, sample: None,
+            oldcore_issues: Some(super::oldcore::Issues::new(open.id.epoch, capture.sample, capture.addresses[..valid].iter().copied())),
+            issues: Vec::new(), issues_full: false, members: valid as u64,
+            edited: false, data: DataRanges::default(), writer_start: open.writer_start,
+            mapping, reset: open.reset, fam2: None,
+        }));
+    }
     if open.handover {
         if open.invalid_nested { return Err(Reject::Overlap); }
         if bytes.is_empty() { return Ok(None); }
@@ -1648,6 +1713,7 @@ fn close_walk(book: &Book, open: &mut Open, meter: Option<ReadMeter>) -> Result<
             reader_capture: false, reader_lifetime: None,
             sample: None,
             issues: Vec::new(),
+            oldcore_issues: None,
             issues_full: false,
             members: 0,
             edited: false,
@@ -1754,6 +1820,7 @@ fn close_walk(book: &Book, open: &mut Open, meter: Option<ReadMeter>) -> Result<
         reader_lifetime: open.reader_versions.as_ref().and_then(WalkVersions::lifetime),
         sample: open.sample,
         issues: std::mem::take(&mut open.issues),
+        oldcore_issues: None,
         issues_full: open.issues_full,
         members,
         edited,
@@ -1887,7 +1954,7 @@ pub(in crate::gpu) fn prepare_submission(
         }
         let sampled = walk.predicted.is_some();
         let _witness_cost = sampled.then(|| TickPair::start(Group::WitnessSeal)).flatten();
-        let scan = if walk.fam2.is_some() || walk.id.epoch == 0 {
+        let scan = if walk.fam2.is_some() || walk.id.epoch == 0 || walk.oldcore_issues.is_some() {
             // Family 2 draw counts and out-of-window faults only need the byte range.
             Ok(false)
         } else {
@@ -2014,6 +2081,7 @@ pub(super) fn fixture_marker(original: u32, ordinal: u32, accepted: Range<u64>, 
         walk: Closed {
             id: WalkId { epoch: 0, producer: 2, activation: serial() }, attempt, bytes,
             construction: None, predicted: None, reader_capture: false, reader_lifetime: None, sample: None, issues: Vec::new(),
+            oldcore_issues: None,
             issues_full: false, members: 0, edited: false, data: DataRanges::default(),
             writer_start: 0, mapping: 0, reset: 0, fam2: None,
         },
@@ -2109,6 +2177,22 @@ pub(in crate::gpu) struct Invocation {
 }
 
 impl Invocation {
+    pub(super) fn oldcore_issue(&self, at: u64, epoch: u64) -> Option<(&std::sync::Arc<super::oldcore::Issues>, usize)> {
+        if at < self.start { return None; }
+        let end = at.checked_add(20)?;
+        let spans = &self.submitted.spans;
+        let i = spans.partition_point(|span| (span.accepted_ordinal, span.walk.bytes.start) <= (self.ordinal, at)).checked_sub(1)?;
+        let span = &spans[i];
+        if span.accepted_ordinal != self.ordinal || span.walk.id.epoch != epoch
+            || !span.accepted.contains(&at) || end > span.accepted.end || end > span.walk.bytes.end
+            || span.walk.mapping != MAP_GEN.load(Acquire) || span.walk.reset != OPEN_RESET.load(Acquire)
+        {
+            return None;
+        }
+        let issues = span.walk.oldcore_issues.as_ref()?;
+        Some((issues, issues.find(at)?))
+    }
+
     fn begin(
         submitted: &std::sync::Arc<Submitted>,
         ordinal: usize,
@@ -2178,6 +2262,28 @@ impl Invocation {
 }
 
 #[cfg(test)]
+pub(super) fn oldcore_fixture_origin(epoch: u64, at: u64, sample: usize) -> Invocation {
+    let bytes = at..at + 20;
+    let span = Sealed {
+        original_ordinal: 0, accepted_ordinal: 0, accepted: bytes.clone(), edited: false,
+        writer_end: 0, digest: None,
+        walk: Closed {
+            id: WalkId { epoch, producer: 2, activation: serial() },
+            bytes, attempt: None, construction: None, predicted: None,
+            reader_capture: false, reader_lifetime: None, sample: None, issues: Vec::new(),
+            oldcore_issues: Some(super::oldcore::Issues::new(epoch, sample, [at].into_iter())),
+            issues_full: false, members: 1, edited: false, data: DataRanges::default(), writer_start: 0,
+            mapping: MAP_GEN.load(Acquire), reset: OPEN_RESET.load(Acquire), fam2: None,
+        },
+    };
+    let submitted = std::sync::Arc::new(Submitted {
+        queue: crate::gpu::GFX, sequence: 1, order: None,
+        spans: Box::new([span]), entries: Box::new([]),
+    });
+    Invocation::begin(&submitted, 0, at, false).unwrap()
+}
+
+#[cfg(test)]
 pub(super) fn edited_fixture_origin(predicted: PredictedWalk<Option<Projection>>) -> Invocation {
     let book = Book::new();
     let bytes = 0x1000..0x1014;
@@ -2191,6 +2297,7 @@ pub(super) fn edited_fixture_origin(predicted: PredictedWalk<Option<Projection>>
         reader_capture: false, reader_lifetime: None,
         sample: None,
         issues: vec![Issue { bit: 0, packet: bytes.start, order: None }],
+        oldcore_issues: None,
         issues_full: false,
         members: 1,
         edited: false,
@@ -2316,6 +2423,7 @@ impl OriginGuard {
 
 impl Drop for OriginGuard {
     fn drop(&mut self) {
+        super::oldcore::flush();
         INVOCATION.with(|slot| {
             slot.replace(self.prior.take());
         });

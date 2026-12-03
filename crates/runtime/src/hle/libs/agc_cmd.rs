@@ -1063,14 +1063,15 @@ fn draw_index_indirect(cb: u64, offset: u32, modifier: u64) -> u64 {
 // frame before the Rust prologue can reuse r12 or rbp. Other callers keep
 // the original entry and its argument registers.
 const INDEXED_WITNESS_BITS: u32 = crate::gpu::native_pass::WITNESSES | crate::gpu::native_pass::ADMISSION;
-const INDEXED_ENTRY_BITS: u32 = INDEXED_WITNESS_BITS | crate::gpu::native_pass::PACKET_WALKS;
+const INDEXED_ENTRY_BITS: u32 = INDEXED_WITNESS_BITS | crate::gpu::native_pass::PACKET_WALKS | crate::gpu::native_pass::OLDCORE_WALKS;
 const _: () = assert!(crate::gpu::native_pass::PACKET_WALKS > INDEXED_WITNESS_BITS);
+const _: () = assert!(crate::gpu::native_pass::OLDCORE_WALKS > INDEXED_WITNESS_BITS);
 #[unsafe(naked)]
 unsafe extern "sysv64" fn draw_index_indirect_entry(_: u64, _: u32, _: u64) -> u64 {
     std::arch::naked_asm!(
         "mov eax, dword ptr [rip + {gate}]",
         "and eax, {entry_bits}",
-        // The packet bit is above both witness bits. Otherwise both witness bits are required.
+        // Either standalone capture bit suffices. The legacy gate requires both witness bits.
         "cmp eax, {witnesses}",
         "jb 2f",
         "mov rax, qword ptr [rip + {caller}]",

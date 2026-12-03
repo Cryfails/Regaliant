@@ -592,6 +592,7 @@ pub(crate) extern "sysv64" fn exit_hook(regs: *const u64, consumer: u32) {
         reader_capture: false, reader_lifetime: None,
         sample: None,
         issues: Vec::new(),
+        oldcore_issues: None,
         issues_full: false,
         members: open.rows,
         edited: false,

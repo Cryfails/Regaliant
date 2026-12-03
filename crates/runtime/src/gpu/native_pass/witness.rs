@@ -780,9 +780,18 @@ pub(in crate::gpu) enum BatchDisposition {
 pub(in crate::gpu) struct Batch {
     members: Vec<PendingMember>,
     terminal: AtomicBool,
+    oldcore: super::oldcore::Batch,
 }
 
 impl Batch {
+    fn empty() -> Self {
+        Self { members: Vec::new(), terminal: AtomicBool::new(false), oldcore: super::oldcore::Batch::default() }
+    }
+
+    pub(in crate::gpu) fn record_old(slot: &mut Option<Self>, path: super::oldcore::Path) {
+        super::oldcore::recorded(path, |receipt| receipt.attach(&mut slot.get_or_insert_with(Self::empty).oldcore));
+    }
+
     pub(in crate::gpu) fn record(slot: &mut Option<Self>, value: impl FnOnce() -> DrawEvidence) {
         let mut value = Some(value);
         let packet_draw = super::packet::lower_active().then(|| {
@@ -828,10 +837,7 @@ impl Batch {
                 [None; 2]
             };
             let value = Member { occurrence, operands: p.operands.unwrap(), draw, shader_origins };
-            slot.get_or_insert_with(|| Self {
-                members: Vec::new(),
-                terminal: AtomicBool::new(false),
-            })
+            slot.get_or_insert_with(Self::empty)
             .members
             .push(PendingMember {
                 execution: execution.clone(),
@@ -848,6 +854,7 @@ impl Batch {
         if self.terminal.swap(true, AcqRel) {
             return;
         }
+        self.oldcore.settle(matches!(result, BatchDisposition::Submitted));
         let _cost = TickPair::start(Group::BatchReceipt);
         for pending in &self.members {
             if let Some(price) = &pending.price {

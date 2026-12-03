@@ -192,8 +192,9 @@ impl Headers {
 fn create_objects<'a>(
     c: &'a runtime_vk::Ctx, d: &'a Device, program: &Program, headers: Headers,
     code_type: vk::ShaderCodeTypeEXT, vs: &[u8], fs: Option<&[u8]>,
-) -> Result<(Objects<'a>, u128), vk::Result> {
-    let mut objects = Objects { ctx: c, direct: d, prepared: create_layout(c, program)? };
+) -> Result<(Objects<'a>, u128), (vk::Result, u128)> {
+    let prepared = create_layout(c, program).map_err(|error| (error, 0))?;
+    let mut objects = Objects { ctx: c, direct: d, prepared };
     let set_layout = objects.prepared.set_layout;
     let interface = Interface {
         set_layouts: std::slice::from_ref(&set_layout),
@@ -207,9 +208,10 @@ fn create_objects<'a>(
         )
     };
     let start = Instant::now();
-    objects.prepared.shaders.vertex = create(headers.vs, vs)?;
+    let timed_error = |error| (error, start.elapsed().as_micros());
+    objects.prepared.shaders.vertex = create(headers.vs, vs).map_err(timed_error)?;
     if let Some((head, bytes)) = headers.fs.zip(fs) {
-        objects.prepared.shaders.fragment = create(head, bytes)?;
+        objects.prepared.shaders.fragment = create(head, bytes).map_err(timed_error)?;
     }
     Ok((objects, start.elapsed().as_micros()))
 }
@@ -246,7 +248,7 @@ impl Aligned {
 pub(in crate::gpu::native_pass::direct) fn load<'a>(
     c: &'a runtime_vk::Ctx, d: &'a Device, program: &Program, headers: Headers,
     vs: &[u8], fs: Option<&[u8]>,
-) -> Result<(Objects<'a>, u128), vk::Result> {
+) -> Result<(Objects<'a>, u128), (vk::Result, u128)> {
     // Vulkan requires 16-byte alignment for both binary calls.
     let vs = Aligned::from_bytes(vs);
     let fs = fs.map(Aligned::from_bytes);
@@ -288,6 +290,7 @@ impl Sources {
             unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), std::mem::size_of_val(words)) }
         }
         create_objects(c, d, program, headers, vk::ShaderCodeTypeEXT::SPIRV, bytes(&self.vs), self.fs.as_deref().map(bytes))
+            .map_err(|(error, _)| error)
     }
 
     pub fn nonce(&mut self, value: u32) {

@@ -148,21 +148,20 @@ pub(super) struct Attempt<T> {
 
 pub(super) fn attempt<T>(
     folder: &Folder, id: u64, headers: Headers,
-    load: impl FnOnce(&Binaries) -> Result<(T, u128), vk::Result>,
+    load: impl FnOnce(&Binaries) -> Result<(T, u128), (vk::Result, u128)>,
 ) -> Attempt<T> {
     let read = Instant::now();
     let binaries = folder.read(id, headers);
     let read_us = read.elapsed().as_micros();
     let mut create_us = 0;
     let result = binaries.and_then(|binaries| {
-        let now = Instant::now();
         match load(&binaries) {
             Ok((objects, us)) => {
                 create_us = us;
                 Ok(objects)
             }
-            Err(error) => {
-                create_us = now.elapsed().as_micros();
+            Err((error, us)) => {
+                create_us = us;
                 Err(shader_error(error))
             }
         }
@@ -530,9 +529,10 @@ mod tests {
         folder.publish_identity().unwrap();
         let missing: Attempt<()> = attempt(&folder, 7, headers, |_| panic!("missing files cannot reach the loader"));
         assert!(matches!(missing.result, Err(ReloadError::Missing)));
-        let fake = |b: &Binaries| if b.vs == [42] { Ok(((), 12)) } else { Err(vk::Result::INCOMPATIBLE_SHADER_BINARY_EXT) };
+        let fake = |b: &Binaries| if b.vs == [42] { Ok(((), 12)) } else { Err((vk::Result::INCOMPATIBLE_SHADER_BINARY_EXT, 7)) };
         let mismatch = attempt(&folder, 8, headers, fake);
         assert!(matches!(mismatch.result, Err(ReloadError::Incompatible)));
+        assert_eq!(mismatch.create_us, 7);
         assert!(repair(&folder, vec![7], |id| *id, |_| Err("transient write failure".into())).is_err());
         assert!(repair(&folder, vec![7], |id| *id, |work| {
             assert_eq!(work, &[7]);

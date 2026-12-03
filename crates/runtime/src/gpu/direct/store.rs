@@ -12,6 +12,7 @@ use crate::gpu::shaders::hash_words;
 use rdna::translate::{Spec, Stage};
 
 mod native;
+pub(in crate::gpu::native_pass) mod recipe;
 pub(crate) mod startup;
 pub(crate) mod tool;
 pub(in crate::gpu::native_pass::direct) mod vulkan;
@@ -26,7 +27,7 @@ pub(super) mod tests;
 const PROGRAM_MAGIC: &[u8; 8] = b"DSA7P003";
 const PROGRAM_MAGIC_V2: &[u8; 8] = b"DSA7P002";
 const PROGRAM_MAGIC_V1: &[u8; 8] = b"DSA7P001";
-const BINARY_MAGIC: &[u8; 8] = b"DSA7B002";
+const BINARY_MAGIC: &[u8; 8] = b"DSA7B003";
 pub(super) const MAX_CODE_WORDS: usize = 65_536;
 pub(super) const MAX_HEADER_BYTES: usize = 0x1e + 2 * 255 * 8;
 const MAX_SPEC_BYTES: usize = 256 * 1024;
@@ -378,7 +379,9 @@ pub(super) struct BinaryHeader {
     pub subgroup_size: u32,
 }
 
-pub(super) fn write_binary(path: &Path, identity: &str, header: BinaryHeader, binary: &[u8]) -> Result<(), String> {
+pub(super) fn write_binary(
+    path: &Path, identity: &str, header: BinaryHeader, program: u64, rows: &[recipe::RecipeRow], binary: &[u8],
+) -> Result<(), String> {
     if binary.is_empty() || binary.len() > MAX_BINARY_BYTES {
         return Err("shader binary size is out of bounds".into());
     }
@@ -389,13 +392,17 @@ pub(super) fn write_binary(path: &Path, identity: &str, header: BinaryHeader, bi
     put_u64(&mut out, header.spirv_hash);
     put_u64(&mut out, header.bindings_hash);
     put_u32(&mut out, header.subgroup_size);
+    put_u64(&mut out, program);
+    recipe::write(&mut out, rows)?;
     put_bytes(&mut out, binary);
     seal(&mut out);
     atomic_write(path, &out).map_err(|e| e.to_string())
 }
 
-pub(super) fn read_binary(path: &Path, identity: &str, expected: BinaryHeader) -> Result<Vec<u8>, String> {
-    let bytes = read_limited(path, MAX_BINARY_BYTES + 8 * 1024 + 64).map_err(|e| e.to_string())?;
+pub(super) fn read_binary(
+    path: &Path, identity: &str, expected: BinaryHeader, program: u64,
+) -> Result<(Vec<recipe::RecipeRow>, Vec<u8>), String> {
+    let bytes = read_limited(path, MAX_BINARY_BYTES + 8 * 1024 + 76 + 16 * recipe::MAX_ROWS).map_err(|e| e.to_string())?;
     let mut input = Bytes::checked(&bytes, BINARY_MAGIC)?;
     if input.bytes(8 * 1024)? != identity.as_bytes() {
         return Err("shader binary driver identity differs".into());
@@ -407,12 +414,16 @@ pub(super) fn read_binary(path: &Path, identity: &str, expected: BinaryHeader) -
         bindings_hash: input.u64()?,
         subgroup_size: input.u32()?,
     };
+    if input.u64()? != program {
+        return Err("recipe_program_differs".into());
+    }
+    let rows = recipe::read(&mut input)?;
     let binary = input.bytes(MAX_BINARY_BYTES)?;
     input.end()?;
     if header != expected || binary.is_empty() {
         return Err("shader binary header differs or payload is empty".into());
     }
-    Ok(binary.into())
+    Ok((rows, binary.into()))
 }
 
 /// A manifest keeps counts separate from records so an incomplete capture is

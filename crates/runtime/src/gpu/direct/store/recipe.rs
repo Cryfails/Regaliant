@@ -1,0 +1,366 @@
+//! The symbolic CPU inputs carried by a native driver stage.
+
+use super::{Binding, Bytes, MAX_CODE_WORDS, StageRecord, put_u32};
+use crate::gpu::shaders::Translated;
+use ash::vk;
+use rdna::analysis::{Prov, Ptr, ResKind};
+use rdna::translate::{self as tr, BindingKind, Spec, Stage};
+
+// A stage gets one recipe row per word of the maximum admitted code extent.
+// Longer expressions refuse instead of widening the per-stage storage budget.
+pub(super) const MAX_ROWS: usize = MAX_CODE_WORDS;
+const NONE: u32 = u32::MAX;
+const CAP: &str = "recipe_overflow";
+const MODE: &str = "recipe_unsupported_mode";
+const PROVENANCE: &str = "recipe_unknown_provenance";
+const INVALID: &str = "recipe_invalid";
+const LAYOUT: &str = "recipe_layout_differs";
+const WRITE_BITS: &str = "recipe_write_bits_differ";
+
+/// The binding operands are symbolic. Pointer operands are indices into this
+/// stage's rows. User indices refer to user data before register-base addition.
+#[repr(u16)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecipeOp {
+    Stage = 1,
+    Sgpr,
+    UserPointer,
+    PcPointer,
+    MemoryPointer,
+    Load,
+    Resource,
+    UserWord,
+    Constant,
+    MemoryWord,
+    PointerLow,
+    PointerHigh,
+    Binding,
+}
+
+impl RecipeOp {
+    fn read(tag: u16) -> Option<Self> {
+        use RecipeOp::*;
+        [Stage, Sgpr, UserPointer, PcPointer, MemoryPointer, Load, Resource, UserWord,
+            Constant, MemoryWord, PointerLow, PointerHigh, Binding]
+            .get(usize::from(tag.checked_sub(1)?)).copied()
+    }
+
+    fn pointer(self) -> bool {
+        matches!(self, Self::UserPointer | Self::PcPointer | Self::MemoryPointer)
+    }
+}
+
+/// One row is four little-endian dwords on disk and 16 bytes in the arena.
+///
+/// Stage: flags = Vulkan stage | SGPR storage mode << 8, a = user base |
+/// count << 16, b = user dependency mask, c = SGPR block dwords.
+/// Sgpr: a = binding slot, b = PC offset or u32::MAX, c = code address dword.
+/// Pointer: a = user index, PC low, or parent row, b = PC high or byte offset.
+/// Load: flags = data-only, a = pointer row, b = byte offset, c = destination |
+/// width << 16. Resource: flags = kind and access flags, a = original index,
+/// b = info destination, c = extent (bit 9 in flags means present).
+/// Resource words follow in descriptor order, with pointer row/value in a and
+/// offset/bias in b. Binding: flags = kind (including compare sampler),
+/// a = slot, b = original resource index, c = descriptor count.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RecipeRow {
+    pub op: RecipeOp,
+    pub flags: u16,
+    pub a: u32,
+    pub b: u32,
+    pub c: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<RecipeRow>() == 16);
+
+#[derive(Clone)]
+pub(super) struct Recipes {
+    pub vs: Vec<RecipeRow>,
+    pub fs: Option<Vec<RecipeRow>>,
+}
+
+// Resource kinds in the recipe. Bits 4–9 are written/read/formatted/atomic,
+// contiguous descriptor block, and extent present, respectively.
+const BUFFER: u16 = 0;
+const IMAGE: u16 = 1;
+const SAMPLER: u16 = 2;
+const GLOBAL: u16 = 3;
+const WRITTEN: u16 = 1 << 4;
+const EXTENT: u16 = 1 << 9;
+
+// Output kinds. The two sampler forms can refer to the same resource index.
+const STORAGE_BUFFER: u16 = 0;
+const SAMPLED_IMAGE: u16 = 1;
+const IMAGE_ALT: u16 = 2;
+const STORAGE_IMAGE: u16 = 3;
+const IMAGE_MIPS: u16 = 4;
+const SAMPLE: u16 = 5;
+const COMPARE_SAMPLE: u16 = 6;
+
+fn stage_flag(stage: Stage) -> Result<u32, &'static str> {
+    match stage {
+        Stage::Vertex => Ok(vk::ShaderStageFlags::VERTEX.as_raw()),
+        Stage::Fragment => Ok(vk::ShaderStageFlags::FRAGMENT.as_raw()),
+        _ => Err(MODE),
+    }
+}
+
+fn supported(spec: &Spec) -> bool {
+    !spec.batched && !spec.addresses && spec.gpu_loads == 0 && spec.gpu_res == 0
+        && spec.sgpr_ubo <= 3
+        && spec.sgpr_pc.is_none_or(|pc| pc == tr::sgpr_pc_offset(spec.stage))
+}
+
+fn word_count(kind: u16) -> u32 {
+    match kind {
+        BUFFER | SAMPLER => 4,
+        IMAGE => 8,
+        GLOBAL => 2,
+        _ => 0,
+    }
+}
+
+fn binding_type(flags: u16, resource: u16) -> Option<(vk::DescriptorType, u32)> {
+    use vk::DescriptorType as Vk;
+    Some(match (flags, resource) {
+        (STORAGE_BUFFER, BUFFER | GLOBAL) => (Vk::STORAGE_BUFFER, 1),
+        (SAMPLED_IMAGE | IMAGE_ALT, IMAGE) => (Vk::SAMPLED_IMAGE, 1),
+        (STORAGE_IMAGE, IMAGE) => (Vk::STORAGE_IMAGE, 1),
+        (IMAGE_MIPS, IMAGE) => (Vk::STORAGE_IMAGE, tr::MIP_VIEWS),
+        (SAMPLE | COMPARE_SAMPLE, SAMPLER) => (Vk::SAMPLER, 1),
+        _ => return None,
+    })
+}
+
+struct Projection {
+    rows: Vec<RecipeRow>,
+    users: u32,
+    user_count: u32,
+}
+
+impl Projection {
+    fn add(&mut self, op: RecipeOp, flags: u16, a: u32, b: u32, c: u32) -> Result<u32, &'static str> {
+        let index = self.rows.len();
+        if index == MAX_ROWS { return Err(CAP); }
+        self.rows.push(RecipeRow { op, flags, a, b, c });
+        Ok(index as u32)
+    }
+
+    fn user(&mut self, first: u32, width: u32) -> Result<(), &'static str> {
+        self.users |= user_mask(self.user_count, first, width)?;
+        Ok(())
+    }
+
+    fn pointer(&mut self, mut pointer: &Ptr) -> Result<u32, &'static str> {
+        let mut offsets = Vec::new();
+        while let Ptr::Mem(parent, offset) = pointer {
+            if self.rows.len() + offsets.len() >= MAX_ROWS { return Err(CAP); }
+            offsets.push(*offset);
+            pointer = parent;
+        }
+        let mut index = match *pointer {
+            Ptr::User(first) => {
+                let first = u32::from(first);
+                self.user(first, 2)?;
+                self.add(RecipeOp::UserPointer, 0, first, 0, 0)?
+            }
+            Ptr::Pc(offset) => self.add(RecipeOp::PcPointer, 0, offset as u32, (offset >> 32) as u32, 0)?,
+            Ptr::Mem(..) => unreachable!(),
+        };
+        for offset in offsets.into_iter().rev() {
+            index = self.add(RecipeOp::MemoryPointer, 0, index, offset, 0)?;
+        }
+        Ok(index)
+    }
+
+    fn word(&mut self, prov: &Prov) -> Result<(), &'static str> {
+        let (op, a, b) = match prov {
+            Prov::User(index) => {
+                self.user(u32::from(*index), 1)?;
+                (RecipeOp::UserWord, u32::from(*index), 0)
+            }
+            Prov::Const(value) => (RecipeOp::Constant, *value, 0),
+            Prov::Mem(ptr, offset) => (RecipeOp::MemoryWord, self.pointer(ptr)?, *offset),
+            Prov::PtrLo(ptr, bias) => (RecipeOp::PointerLow, self.pointer(ptr)?, *bias),
+            Prov::PtrHi(ptr, bias) => (RecipeOp::PointerHigh, self.pointer(ptr)?, *bias),
+            Prov::Unknown | Prov::Table(..) => return Err(PROVENANCE),
+        };
+        self.add(op, 0, a, b, 0)?;
+        Ok(())
+    }
+}
+
+fn user_mask(count: u32, first: u32, width: u32) -> Result<u32, &'static str> {
+    if first.checked_add(width).is_none_or(|end| end > count || end > tr::SGPR_DATA_USER) {
+        return Err(PROVENANCE);
+    }
+    Ok(((1 << width) - 1) << first)
+}
+
+pub(super) fn project(t: &Translated, record: &StageRecord, layout: &[Binding]) -> Result<Vec<RecipeRow>, &'static str> {
+    let spec = &t.spec;
+    if !supported(spec) || t.out.batched || t.out.bary_gs.is_some() { return Err(MODE); }
+    let stage = stage_flag(spec.stage)?;
+    let plan = &t.plan;
+    let [sgpr, outputs @ ..] = t.out.bindings.as_slice() else { return Err(MODE) };
+    if !matches!(sgpr.kind, BindingKind::SgprData | BindingKind::SgprUniform) { return Err(MODE); }
+    // The v1 recipe admits u16 destinations and resource indices.
+    if plan.resources.len() > usize::from(u16::MAX) || plan.loads.len() > MAX_ROWS { return Err(CAP); }
+    let mut p = Projection { rows: Vec::new(), users: 0, user_count: u32::from(spec.user_sgprs) };
+    let dims = u32::from(spec.user_base) | p.user_count << 16;
+    p.add(RecipeOp::Stage, stage as u16 | u16::from(spec.sgpr_ubo) << 8, dims, 0, 0)?;
+    p.add(RecipeOp::Sgpr, u16::from(sgpr.kind == BindingKind::SgprUniform),
+        sgpr.binding, t.out.sgpr_pc.unwrap_or(NONE), 0)?;
+    let mut dst = tr::SGPR_DATA_USER;
+    for (index, load) in plan.loads.iter().enumerate() {
+        if !matches!(load.dwords, 1 | 2 | 4 | 8 | 16) || dst + load.dwords > u32::from(u16::MAX) {
+            return Err(CAP);
+        }
+        let ptr = p.pointer(&load.ptr)?;
+        p.add(RecipeOp::Load, u16::from(plan.load_data.get(index).copied().unwrap_or(false)),
+            ptr, load.offset, dst | load.dwords << 16)?;
+        dst += load.dwords;
+    }
+    for (index, res) in plan.resources.iter().enumerate() {
+        let kind = match res.kind {
+            ResKind::Buffer => BUFFER,
+            ResKind::Global => GLOBAL,
+            ResKind::Image => IMAGE,
+            ResKind::Sampler => SAMPLER,
+            ResKind::ImageTable => return Err(MODE),
+        };
+        if res.table.is_some() || res.dwords.len() as u32 != word_count(kind) { return Err(PROVENANCE); }
+        let flags = kind | (u16::from(res.written) << 4) | (u16::from(res.read) << 5)
+            | (u16::from(res.formatted) << 6) | (u16::from(res.atomic) << 7)
+            | (u16::from(plan.blocks.get(index).copied().unwrap_or(false)) << 8)
+            | (u16::from(res.extent.is_some()) << 9);
+        p.add(RecipeOp::Resource, flags, index as u32, dst, res.extent.unwrap_or(0))?;
+        dst += tr::RES_INFO_DWORDS;
+        for word in &res.dwords { p.word(word)?; }
+    }
+    for output in outputs {
+        let (kind, index, count) = match output.kind {
+            BindingKind::Buffer(i) => (STORAGE_BUFFER, i, 1),
+            BindingKind::Image(i) => (SAMPLED_IMAGE, i, 1),
+            BindingKind::ImageAlt(i) => (IMAGE_ALT, i, 1),
+            BindingKind::StorageImage(i) => (STORAGE_IMAGE, i, 1),
+            BindingKind::StorageImageMips(i) => (IMAGE_MIPS, i, tr::MIP_VIEWS),
+            BindingKind::Sampler(i) => (SAMPLE, i, 1),
+            BindingKind::CompareSampler(i) => (COMPARE_SAMPLE, i, 1),
+            _ => return Err(MODE),
+        };
+        if index >= plan.resources.len() { return Err(INVALID); }
+        p.add(RecipeOp::Binding, kind, output.binding, index as u32, count)?;
+    }
+    let dwords = tr::sgpr_data_dwords(plan);
+    if dwords > u32::from(u16::MAX) { return Err(CAP); }
+    p.rows[0].b = p.users;
+    p.rows[0].c = dwords;
+    p.rows[1].c = dst;
+    validate(&p.rows, spec, record, layout)?;
+    Ok(p.rows)
+}
+
+/// Validate once, before any Vulkan work. Destinations and original resource
+/// indices are derived in order, independent of the saved operands.
+pub(super) fn validate(rows: &[RecipeRow], spec: &Spec, record: &StageRecord, layout: &[Binding]) -> Result<(), &'static str> {
+    use RecipeOp::*;
+    if !supported(spec) { return Err(MODE); }
+    let [head, sgpr, rest @ ..] = rows else { return Err(INVALID) };
+    let stage = stage_flag(spec.stage)?;
+    let user_count = u32::from(spec.user_sgprs);
+    if head.op != Stage || head.flags != stage as u16 | u16::from(spec.sgpr_ubo) << 8
+        || head.a != u32::from(spec.user_base) | user_count << 16
+        || user_count > tr::SGPR_DATA_USER || head.c > u32::from(u16::MAX)
+        || sgpr.op != Sgpr || sgpr.flags > 1 || sgpr.b != spec.sgpr_pc.unwrap_or(NONE)
+        || (sgpr.flags == 1 && (!matches!(spec.sgpr_ubo, 1 | 3) || sgpr.b != NONE))
+    {
+        return Err(INVALID);
+    }
+    let mut expected = layout.iter().filter(|row| row.stages == stage);
+    let ty = if sgpr.flags == 1 { vk::DescriptorType::UNIFORM_BUFFER } else { vk::DescriptorType::STORAGE_BUFFER };
+    let mut bind = |slot, ty: vk::DescriptorType, count| {
+        (expected.next() == Some(&Binding { slot, kind: ty.as_raw() as u32, count, stages: stage }))
+            .then_some(()).ok_or(LAYOUT)
+    };
+    bind(sgpr.a, ty, 1)?;
+    let writes = record.write_bits.as_deref().ok_or("recipe_write_bits_absent")?;
+    let mut resources = Vec::new();
+    let mut remaining_words = 0;
+    let mut users = 0;
+    let mut dst = tr::SGPR_DATA_USER;
+    let mut bindings_started = false;
+    for (i, row) in rest.iter().enumerate() {
+        let RecipeRow { op, flags, a, b, c } = *row;
+        let pointer = |index| rows[..i + 2].get(index as usize).is_some_and(|row| row.op.pointer());
+        if bindings_started && op != Binding { return Err(INVALID); }
+        match op {
+            UserPointer if flags == 0 && b == 0 && c == 0 => users |= user_mask(user_count, a, 2)?,
+            PcPointer if flags == 0 && c == 0 => {}
+            MemoryPointer if flags == 0 && c == 0 && pointer(a) => {}
+            Load if resources.is_empty() && flags <= 1 && pointer(a)
+                && c & 0xffff == dst && matches!(c >> 16, 1 | 2 | 4 | 8 | 16) => dst += c >> 16,
+            Resource if remaining_words == 0 && flags & !0x3f3 == 0 && (flags & EXTENT != 0 || c == 0)
+                && a as usize == resources.len() && b == dst => {
+                let kind = flags & 3;
+                let global = match kind { BUFFER => Some(false), GLOBAL => Some(true), _ => None };
+                let bits = writes.get(resources.len()).ok_or(WRITE_BITS)?;
+                if (bits.written, bits.global) != (flags & WRITTEN != 0, global) { return Err(WRITE_BITS); }
+                resources.push(kind);
+                dst += tr::RES_INFO_DWORDS;
+                remaining_words = word_count(kind);
+            }
+            UserWord | Constant | MemoryWord | PointerLow | PointerHigh
+                if flags == 0 && c == 0 && remaining_words != 0 => {
+                match op {
+                    UserWord if b == 0 => users |= user_mask(user_count, a, 1)?,
+                    Constant if b == 0 => {}
+                    MemoryWord | PointerLow | PointerHigh if pointer(a) => {}
+                    _ => return Err(INVALID),
+                }
+                remaining_words -= 1;
+            }
+            Binding if remaining_words == 0 => {
+                bindings_started = true;
+                let &kind = resources.get(b as usize).ok_or(INVALID)?;
+                let (ty, count) = binding_type(flags, kind).ok_or(MODE)?;
+                if c != count { return Err(LAYOUT); }
+                bind(a, ty, count)?;
+            }
+            _ => return Err(INVALID),
+        }
+    }
+    if expected.next().is_some() { return Err(LAYOUT); }
+    if resources.len() != writes.len() { return Err(WRITE_BITS); }
+    if remaining_words != 0 || users != head.b || dst != sgpr.c
+        || head.c != dst + 2 + tr::ADDR_HEADER_DWORDS + tr::ADDR_INFO_DWORDS * resources.len() as u32
+    {
+        return Err(INVALID);
+    }
+    Ok(())
+}
+
+pub(super) fn write(out: &mut Vec<u8>, rows: &[RecipeRow]) -> Result<(), &'static str> {
+    if !(2..=MAX_ROWS).contains(&rows.len()) { return Err(CAP); }
+    put_u32(out, rows.len() as u32);
+    for row in rows {
+        for word in [u32::from(row.op as u16) | u32::from(row.flags) << 16, row.a, row.b, row.c] {
+            put_u32(out, word);
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn read(input: &mut Bytes<'_>) -> Result<Vec<RecipeRow>, String> {
+    let count = input.len(MAX_ROWS).map_err(|_| CAP)?;
+    if count < 2 { return Err("recipe_missing".into()); }
+    let mut bytes = Bytes(input.take(16 * count)?);
+    let mut rows = Vec::with_capacity(count);
+    for _ in 0..count {
+        let tag = bytes.u32()?;
+        let op = RecipeOp::read(tag as u16).ok_or(INVALID)?;
+        rows.push(RecipeRow { op, flags: (tag >> 16) as u16, a: bytes.u32()?, b: bytes.u32()?, c: bytes.u32()? });
+    }
+    Ok(rows)
+}

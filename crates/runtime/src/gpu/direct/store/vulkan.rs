@@ -1,6 +1,7 @@
 //! Device-facing A7 operations. All shader creation happens outside recording.
 
 use super::{BinaryHeader, Program, MAX_BINARY_BYTES, bindings_hash, words_hash};
+use super::recipe::{self, Recipes};
 use crate::gpu::native_pass::direct::device::Device;
 use crate::gpu::native_pass::direct::shaders::{GraphicsShaders, Interface};
 use crate::gpu::{exec, shaders, vk as runtime_vk};
@@ -255,11 +256,11 @@ pub(in crate::gpu::native_pass::direct) fn load<'a>(
     create_objects(c, d, program, headers, vk::ShaderCodeTypeEXT::BINARY, vs.bytes(), fs.as_ref().map(Aligned::bytes))
 }
 
-#[derive(Default)]
 pub(in crate::gpu::native_pass::direct) struct Sources {
     pub vs: Vec<u32>,
     pub fs: Option<Vec<u32>>,
     pub translate_us: u128,
+    pub(super) recipes: Recipes,
 }
 
 impl Sources {
@@ -272,10 +273,16 @@ impl Sources {
         if (flags, sgpr_pc, &bindings) != (program.flags, program.sgpr_pc, &program.bindings) {
             return Err("translated layout differs from the capture".into());
         }
+        let recipes = Recipes {
+            vs: recipe::project(&vs, &program.vs, &bindings)?,
+            fs: fs.as_ref().zip(program.ps.as_ref()).map(|(t, p)| recipe::project(t, p, &bindings)).transpose()?,
+        };
         let module = |t: &shaders::Translated| exec::module_code_for_objects(&t.out.spirv).into_owned();
         let vs = module(&vs);
         let fs = fs.as_ref().map(module);
-        Ok(Self { vs, fs, translate_us: start.elapsed().as_micros() })
+        let sources = Self { vs, fs, recipes, translate_us: start.elapsed().as_micros() };
+        if !sources.hashes_match(program) { return Err("recipe_spirv_differs".into()); }
+        Ok(sources)
     }
 
     pub fn hashes_match(&self, program: &Program) -> bool {
@@ -304,14 +311,28 @@ impl Sources {
 pub(in crate::gpu::native_pass::direct) struct Binaries {
     pub vs: Vec<u8>,
     pub fs: Option<Vec<u8>>,
+    pub(super) recipes: Recipes,
+}
+
+impl Binaries {
+    pub(super) fn validate(&self, program: &Program) -> Result<(), String> {
+        let vs = program.vs.key_spec()?;
+        recipe::validate(&self.recipes.vs, &vs, &program.vs, &program.bindings)?;
+        match (&self.recipes.fs, &program.ps) {
+            (Some(rows), Some(ps)) => recipe::validate(rows, &ps.key_spec()?, ps, &program.bindings)?,
+            (None, None) => {}
+            _ => return Err("recipe_missing".into()),
+        }
+        Ok(())
+    }
 }
 
 impl Objects<'_> {
-    pub fn binaries(&self) -> Result<Binaries, vk::Result> {
+    pub(super) fn binaries(&self, recipes: &Recipes) -> Result<Binaries, vk::Result> {
         let vs = self.binary(self.prepared.shaders.vertex)?;
         let fs = (self.prepared.shaders.fragment != vk::ShaderEXT::null())
             .then(|| self.binary(self.prepared.shaders.fragment)).transpose()?;
-        Ok(Binaries { vs, fs })
+        Ok(Binaries { vs, fs, recipes: recipes.clone() })
     }
 
     fn binary(&self, shader: vk::ShaderEXT) -> Result<Vec<u8>, vk::Result> {

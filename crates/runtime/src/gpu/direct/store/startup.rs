@@ -230,11 +230,11 @@ impl NativeStore {
                 tried.insert(row.id);
                 unavailable.remove(&row.id);
                 let headers = Headers::new(c, &program);
-                let attempt = tool::attempt(&folder, row.id, headers, |binaries| {
+                let attempt = tool::attempt(&folder, row.id, headers, |b| b.validate(&program), |binaries| {
                     vulkan::load(c, d, &program, headers, &binaries.vs, binaries.fs.as_deref())
                 });
                 match attempt.result {
-                    Ok(objects) => {
+                    Ok((objects, _recipes)) => {
                         let vs_spec = program.vs.key_spec()?;
                         let ps_spec = program.ps.as_ref().map(StageRecord::key_spec).transpose()?;
                         let vs_key = StageKey::record(&program.vs, &vs_spec);

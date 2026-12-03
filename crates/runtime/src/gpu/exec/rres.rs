@@ -16,6 +16,8 @@ use crate::gpu::resident::{MIRROR_BASE, PAGE};
 use crate::mem;
 
 pub(in crate::gpu) mod snapshot;
+#[cfg(test)]
+mod tests;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::gpu) enum Refusal {

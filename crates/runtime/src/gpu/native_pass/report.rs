@@ -947,6 +947,9 @@ impl Window {
             let clean = self.reader_capture && complete && walk_complete
                 && !out.lines().any(|line| line.starts_with("NPASS READER_LOSS "));
             super::packet::render(&mut out, self.label, self.options.view, &comparison, clean);
+            if self.label == "W" {
+                super::rres_w::render(&mut out, self.label, self.options.view, intervals);
+            }
         }
         super::packet::render_memory(&mut out, self.label);
         super::fault::render(&mut out, self.label, self.intervals as u64);

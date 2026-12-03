@@ -872,3 +872,6 @@ impl Local {
         }
     }
 }
+
+mod report;
+pub(super) use report::render;

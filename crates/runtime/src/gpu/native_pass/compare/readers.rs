@@ -260,6 +260,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_an_armed_clean_census_can_admit_a_console_reset_for_comparison() {
+        let reset = setters::Field::Restart;
+        let field = readers::fields().find(|field| matches!(field.source, Source::ConsoleReset(r) if r == reset)).unwrap();
+        let candidate = Value::ConsoleReset { value: false, source: reset.reset().1 };
+        assert_eq!(qualified_value(field, Ok(&candidate), setters::Summary::fixture(None)), Ok(Value::Bool(false)));
+        for (census, reason) in [
+            (setters::Summary::fixture(Some(reset)), "console_reset_setter_seen"),
+            (setters::Summary::default(), "console_reset_census_off"),
+        ] {
+            assert_eq!(qualified_value(field, Ok(&candidate), census).unwrap_err().reason, reason);
+        }
+    }
+
+    #[test]
     fn shader_header_pair_checks_origin_and_creation() {
         let mut counts = HeaderCounts::default();
         let origin = ProgramOrigin { header: 0x1000, from: 10, through: 20 };

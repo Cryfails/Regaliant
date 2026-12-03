@@ -259,6 +259,22 @@ impl ArmOptions {
 pub(crate) fn arm<'a>(
     label: &str, intervals: &str, words: impl IntoIterator<Item = &'a str>,
 ) -> Result<(), &'static str> {
+    arm_window(label, intervals, words, || [
+        tune::native_pass(), tune::core2_rcs(), tune::core2(), tune::native_pass_sample(),
+    ], |options| {
+        if options.draw_sites { draw_sites::require_hooks()?; }
+        if options.fam2_rows && !super::span::fam2::rows::ready() {
+            return Err("npass arm fam2_rows needs a level 1 label and the row marker hooks");
+        }
+        Ok(())
+    })
+}
+
+fn arm_window<'a>(
+    label: &str, intervals: &str, words: impl IntoIterator<Item = &'a str>,
+    current_tunes: impl FnOnce() -> [u64; 4],
+    require_hooks: impl FnOnce(ArmOptions) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
     let intervals = arm_intervals(intervals)?;
     let options = ArmOptions::parse(words)?;
     let (label, level, rcs, sample, reader_capture, reader_disables) = arm_settings(label).ok_or(USAGE)?;
@@ -267,12 +283,7 @@ pub(crate) fn arm<'a>(
     let ArmOptions { seal_order, lower_draw, fam2_rows, draw_sites, reader_proof, .. } = options;
     let reader_disables = if seal_order { readers::ORDER_ON_DISABLES } else { reader_disables };
     let mut control = CONTROL.lock();
-    if [
-        tune::native_pass(),
-        tune::core2_rcs(),
-        tune::core2(),
-        tune::native_pass_sample(),
-    ] != [level, rcs, 0, sample] {
+    if current_tunes() != [level, rcs, 0, sample] {
         return Err(
             "npass arm requires the label's native_pass, core2_rcs and native_pass_sample settings and core2=0",
         );
@@ -280,12 +291,7 @@ pub(crate) fn arm<'a>(
     if control.active.is_some() {
         return Err("npass arm requires the previous window to be reported or reset");
     }
-    if draw_sites {
-        draw_sites::require_hooks()?;
-    }
-    if fam2_rows && (level != 1 || !super::span::fam2::rows::ready()) {
-        return Err("npass arm fam2_rows needs a level 1 label and the row marker hooks");
-    }
+    require_hooks(options)?;
     CUTS.get_or_init(|| (0..CUT_SLOTS).map(|_| flightrec::MeasurementSlot::new()).collect());
     if level == 1 && sample != 0 {
         members::prepare();
@@ -866,6 +872,8 @@ fn consecutive_display(a: flightrec::PresentedFlip, b: flightrec::PresentedFlip)
 mod tests {
     use super::*;
 
+    static ARM_TEST: Mutex<()> = Mutex::new(());
+
     #[test]
     fn share_expands_by_actual_eligible_walks_and_sample_size() {
         assert_eq!(scale_sample(184, 23).map(|weight| 450.0 * weight / 8.0), Some(450.0));
@@ -909,6 +917,7 @@ mod tests {
     fn long_arm_keeps_128_flip_cuts_and_both_guards() {
         use crate::hle::libs::videoout::FlipReceipt;
 
+        let _serial = ARM_TEST.lock();
         let owner = flightrec::MeasurementOwner::NativePass;
         flightrec::measurement_enable(owner, true);
         arm("A", "128", []).unwrap();
@@ -949,7 +958,10 @@ mod tests {
     }
 
     #[test]
-    fn round_10_arm_validates_combined_runner_words() {
+    fn round_10_runner_words_arm_the_combined_window() {
+        let _serial = ARM_TEST.lock();
+        let owner = flightrec::MeasurementOwner::NativePass;
+        flightrec::measurement_enable(owner, true);
         for (line, expected) in [
             ("L 128 seal_order=1 lower_draw fam2_rows setters", ArmOptions {
                 seal_order: true, lower_draw: true, fam2_rows: true, setters: true, ..ArmOptions::default()
@@ -959,12 +971,25 @@ mod tests {
             ("E1 128 draw_sites=1", ArmOptions { draw_sites: true, ..ArmOptions::default() }),
         ] {
             let mut parts = line.split_whitespace();
-            let (_, level, _, _, readers, _) = arm_settings(parts.next().unwrap()).unwrap();
-            let intervals = arm_intervals(parts.next().unwrap()).unwrap();
-            let options = ArmOptions::parse(parts).unwrap();
-            assert_eq!(options, expected);
-            assert_eq!(options.validate(level, readers, intervals), Ok(()));
+            let label = parts.next().unwrap();
+            let intervals = parts.next().unwrap();
+            let (_, level, rcs, sample, _, _) = arm_settings(label).unwrap();
+            arm_window(label, intervals, parts, || [level, rcs, 0, sample], |options| {
+                // Title fingerprints are covered by installation checks.
+                assert_eq!(options, expected);
+                Ok(())
+            }).unwrap();
+            {
+                let control = CONTROL.lock();
+                let window = control.active.as_ref().unwrap();
+                assert_eq!(window.options, expected);
+                assert_eq!(window.intervals, 128);
+                assert_eq!(super::super::witness::lower_draw::epoch() == window.epoch, expected.lower_draw);
+                assert_eq!(readers::proof::active() == window.epoch, expected.reader_proof);
+            }
+            reset().unwrap();
         }
+        flightrec::measurement_enable(owner, false);
         let all = ArmOptions::parse("setters draw_sites=1 reader_proof=1 fam2_rows lower_draw seal_order=1".split_whitespace()).unwrap();
         assert!(all.seal_order && all.lower_draw && all.fam2_rows && all.draw_sites && all.reader_proof && all.setters);
         assert!(all.validate(1, true, 128).is_err());

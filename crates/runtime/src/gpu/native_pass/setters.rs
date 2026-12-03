@@ -114,6 +114,13 @@ pub(in crate::gpu::native_pass) struct Summary {
 }
 
 impl Summary {
+    #[cfg(test)]
+    pub(super) fn fixture(violation: Option<Field>) -> Self {
+        let counts = Counts::new();
+        if let Some(field) = violation { counts.violating[field as usize].store(1, Relaxed); }
+        Self { armed: true, totals: Some(counts.read()) }
+    }
+
     pub(super) fn allow(self, field: Field) -> Result<(), &'static str> {
         match (self.armed, self.totals) {
             (false, _) => Err("console_reset_census_off"),

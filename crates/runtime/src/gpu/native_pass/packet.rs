@@ -1,5 +1,5 @@
 //! Family 1 walk packets. A producer writes its open slot; acceptance claims closed slots.
-use std::cell::UnsafeCell;
+use std::cell::{Cell, UnsafeCell};
 use std::fmt::Write as _;
 use std::mem::MaybeUninit;
 use std::sync::{Arc, OnceLock};
@@ -604,13 +604,17 @@ impl ReadFailureRow {
 
 struct FaultedPages {
     read_ok: AtomicU64,
+    cached_faults: AtomicU64,
+    skipped: AtomicU64,
+    credit: AtomicU8,
     length: AtomicUsize,
     pages: [AtomicU32; FAULTED_PAGES],
 }
 
 impl FaultedPages {
     fn new() -> Self {
-        Self { read_ok: AtomicU64::new(0), length: AtomicUsize::new(0), pages: [const { AtomicU32::new(0) }; FAULTED_PAGES] }
+        Self { read_ok: AtomicU64::new(0), cached_faults: AtomicU64::new(0), skipped: AtomicU64::new(0),
+            credit: AtomicU8::new(0), length: AtomicUsize::new(0), pages: [const { AtomicU32::new(0) }; FAULTED_PAGES] }
     }
 
     fn known(&self, start: u64, end: u64) -> Option<u64> {
@@ -633,7 +637,13 @@ impl FaultedPages {
 
     fn flush_reads(&self, totals: &K2Totals, epoch: u64) {
         let reads = self.read_ok.swap(0, Relaxed);
-        if reads != 0 { K2Totals::add(&totals.read_ok, epoch, reads as u32); }
+        let cached = self.cached_faults.swap(0, Relaxed);
+        let skipped = self.skipped.swap(0, Relaxed);
+        for (counter, count) in [(&totals.read_ok, reads), (&totals.fault, cached), (&totals.budget_skipped, skipped)] {
+            if count != 0 { K2Totals::add(counter, epoch, count as u32); }
+        }
+        // Flush takes place at a producer/submit edge or with the final batch owner.
+        if self.credit.swap(0, Relaxed) == 1 { totals.complete(epoch, false); }
     }
 
     fn full(&self) -> bool { self.length.load(Acquire) == self.pages.len() }
@@ -740,38 +750,96 @@ struct K2Access<'a> {
     pages: Option<&'a FaultedPages>,
 }
 
-impl WalkArmPolicy for K2Access<'_> {
+#[derive(Clone, Copy)]
+enum Credit { None, Shared, Walk }
+
+struct K2Attempt<'a> {
+    access: K2Access<'a>,
+    credit: Cell<Credit>,
+}
+
+impl<'a> K2Access<'a> {
+    fn attempt(self) -> K2Attempt<'a> { K2Attempt { access: self, credit: Cell::new(Credit::None) } }
+
+    fn skipped(&self) {
+        if let Some(pages) = self.pages {
+            pages.skipped.fetch_add(1, Relaxed);
+        } else {
+            K2Totals::increment(&self.totals.budget_skipped, self.epoch);
+        }
+    }
+
+    fn acquire_credit(&self) -> Credit {
+        if let Some(pages) = self.pages {
+            let credit = &pages.credit;
+            match credit.compare_exchange(1, 2, Acquire, Relaxed) {
+                Ok(_) => return Credit::Walk,
+                Err(0) if credit.compare_exchange(0, 2, Acquire, Relaxed).is_ok() => {
+                    if self.totals.reserve(self.epoch) { return Credit::Walk; }
+                    credit.store(0, Release);
+                    return Credit::None;
+                }
+                Err(_) => {}
+            }
+        }
+        // A second reader of the same walk, or an open probe without a slot,
+        // must own independent credit before risking a fault.
+        if self.totals.reserve(self.epoch) { Credit::Shared } else { Credit::None }
+    }
+}
+
+impl WalkArmPolicy for K2Attempt<'_> {
     fn choose(&self, start: u64, end: u64, armed: bool) -> WalkArmChoice {
+        let K2Access { totals, cap, pages, .. } = self.access;
         if armed {
-            let full = self.pages.is_some_and(FaultedPages::full);
-            if full { self.cap.hit(); }
-            if full || self.totals.budget_hit() {
-                K2Totals::increment(&self.totals.budget_skipped, self.epoch);
+            let full = pages.is_some_and(FaultedPages::full);
+            if full { cap.hit(); }
+            if full || totals.budget_hit() {
+                self.access.skipped();
                 return WalkArmChoice::Refuse;
             }
         }
-        if let Some(address) = self.pages.and_then(|pages| pages.known(start, end)) {
-            if armed { K2Totals::increment(&self.totals.fault, self.epoch); }
+        if let Some(pages) = pages && let Some(address) = pages.known(start, end) {
+            if armed { pages.cached_faults.fetch_add(1, Relaxed); }
             return WalkArmChoice::KnownFault(address);
         }
-        if !armed || self.totals.reserve(self.epoch) { return WalkArmChoice::Copy; }
-        K2Totals::increment(&self.totals.budget_skipped, self.epoch);
-        WalkArmChoice::Refuse
+        if !armed { return WalkArmChoice::Copy; }
+        match self.access.acquire_credit() {
+            Credit::None => {
+                self.access.skipped();
+                WalkArmChoice::Refuse
+            }
+            credit => {
+                self.credit.set(credit);
+                WalkArmChoice::Copy
+            }
+        }
     }
 
     fn completed(&self, armed: bool, result: Result<(), u64>) {
-        if armed && !self.totals.complete(self.epoch, result.is_err()) { return; }
-        if let Err(address) = result && let Some(pages) = self.pages
-            && self.totals.budget.load(Relaxed) >> 32 == self.epoch
+        let K2Access { totals, cap, epoch, pages } = self.access;
+        let failed = result.is_err();
+        let recorded = match self.credit.replace(Credit::None) {
+            Credit::None => true,
+            Credit::Shared => totals.complete(epoch, failed),
+            Credit::Walk => {
+                let recorded = !failed || totals.complete(epoch, true);
+                pages.unwrap().credit.store(u8::from(!failed), Release);
+                recorded
+            }
+        };
+        if !recorded { return; }
+        if let Err(address) = result && let Some(pages) = pages
+            && totals.budget.load(Relaxed) >> 32 == epoch
         {
-            pages.record(address, self.cap);
+            pages.record(address, cap);
         }
         if armed {
-            if result.is_ok() && let Some(pages) = self.pages {
+            if result.is_ok() && let Some(pages) = pages {
                 pages.read_ok.fetch_add(1, Relaxed);
             } else {
-                let counter = if result.is_ok() { &self.totals.read_ok } else { &self.totals.fault };
-                K2Totals::increment(counter, self.epoch);
+                let counter = if result.is_ok() { &totals.read_ok } else { &totals.fault };
+                K2Totals::increment(counter, epoch);
             }
         }
     }
@@ -818,7 +886,7 @@ impl<'a> Memory<'a> {
         if let Some(copy) = self.fixture { return copy(address, bytes).ok_or(GuestCopyError::Fault); }
         reader::packet_read(bytes.len());
         if let Some(k2) = self.k2 {
-            crate::mem::copy_checked_walk_armed(address, bytes, self.mapping, &k2, observation)
+            crate::mem::copy_checked_walk_armed(address, bytes, self.mapping, &k2.attempt(), observation)
         } else if self.tracking.is_some() {
             let refused = std::cell::Cell::new(None);
             let result = crate::mem::copy_checked_walk_observed(address, bytes, self.mapping, &refused);
@@ -2044,7 +2112,10 @@ pub(in crate::gpu) fn prepare_submission(queue: u32, buffers: &[(u64, u32)]) -> 
                     continue;
                 }
                 let memory = slot.read_memory(pool, walk, memory);
-                try_match(pool, id, walk, &mut batch, buffers, oversize, &memory);
+                let matched = try_match(pool, id, walk, &mut batch, buffers, oversize, &memory);
+                if matched && let Some(pages) = slot.faulted_pages(walk) {
+                    pages.flush_reads(&pool.totals.k2, active);
+                }
             }
         }
     }
@@ -3232,14 +3303,14 @@ mod tests {
             let mut observation = WalkCopyObservation::default();
             let result = crate::mem::checked_armed_walk_copy(
                 start, len, || true, |_, _| true, |_, _| protected,
-                |_, _| protected.filter(|&(_, held)| held).map(|(page, _)| page), access, &mut observation,
+                |_, _| protected.filter(|&(_, held)| held).map(|(page, _)| page), &access.attempt(), &mut observation,
                 || { host_copies.set(host_copies.get() + 1); outcome },
             );
             (result, observation)
         };
         let armed = Some((0x1000, false));
         assert_eq!(run(&access, 0x1234, 4, armed, Ok(())).0, Ok(()));
-        assert_eq!(totals.budget.load(Relaxed) as u32, 0);
+        assert_eq!(totals.budget.load(Relaxed) as u32, 1);
         let (failed, observation) = run(&access, 0x1ffe, 4, armed, Err(0x2000));
         assert_eq!(failed, Err(GuestCopyError::Fault));
         assert_eq!(observation.fault, Some(0x2000));
@@ -3282,7 +3353,7 @@ mod tests {
                 let read = pool.slots[id].read_memory(&pool, unsafe {
                     (*pool.slots[id].walk.get()).assume_init_ref()
                 }, Memory::current());
-                let access = read.k2.unwrap();
+                let access = read.k2.unwrap().attempt();
                 assert!(matches!(access.choose(0x1000, 0x1001, true), WalkArmChoice::Copy));
                 access.completed(true, Ok(()));
                 producer.open = None;
@@ -3295,6 +3366,31 @@ mod tests {
     }
 
     #[test]
+    fn packet_armed_success_reuses_credit_and_overlap_cannot_overrun_budget() {
+        let totals = K2Totals::default();
+        totals.reset(FIXTURE_EPOCH);
+        let cap = Cap::new();
+        let pages = FaultedPages::new();
+        let access = K2Access { totals: &totals, cap: &cap, epoch: FIXTURE_EPOCH, pages: Some(&pages) };
+        totals.budget.store((FIXTURE_EPOCH << 32) | u64::from((FAULT_BUDGET - 1) * (K2Totals::FAULT_UNIT + 1)), Relaxed);
+        let read = access.attempt();
+        for _ in 0..3 {
+            assert!(matches!(read.choose(0x1000, 0x1004, true), WalkArmChoice::Copy));
+            read.completed(true, Ok(()));
+        }
+        assert_eq!(pages.credit.load(Relaxed), 1);
+        assert_eq!(totals.read_ok.load(Relaxed) as u32, 0);
+        assert!(matches!(read.choose(0x1000, 0x1004, true), WalkArmChoice::Copy));
+        assert!(matches!(access.attempt().choose(0x2000, 0x2004, true), WalkArmChoice::Refuse));
+        read.completed(true, Err(0x1000));
+        assert!(totals.budget_hit());
+        pages.flush_reads(&totals, FIXTURE_EPOCH);
+        let mut out = String::new();
+        totals.render(&mut out, "K", 1);
+        assert!(out.contains("armed_attempts=5 read_ok=3 fault=1 budget_skipped=1"));
+    }
+
+    #[test]
     fn k2_caps_faults_at_the_stretch_budget_and_counts_skipped_ranges() {
         let totals = K2Totals::default();
         totals.reset(FIXTURE_EPOCH);
@@ -3304,6 +3400,7 @@ mod tests {
         std::thread::scope(|scope| {
             for worker in 0..4 {
                 scope.spawn(move || {
+                    let access = access.attempt();
                     for i in (worker..FAULTED_PAGES).step_by(4) {
                         let start = 0x1000 + (i as u64 * 0x1000);
                         assert!(matches!(access.choose(start, start + 1, true), WalkArmChoice::Copy));
@@ -3316,12 +3413,16 @@ mod tests {
         // The original walk has reached its list cap. A second walk has
         // space, but both must decline another armed fault in this arm.
         let address = (FAULTED_PAGES as u64 + 1) * 0x1000;
+        let access = access.attempt();
         assert!(matches!(access.choose(address, address + 1, true), WalkArmChoice::Refuse));
         assert!(matches!(access.choose(0x1000, 0x1001, true), WalkArmChoice::Refuse));
         let next_pages = FaultedPages::new();
-        let next = K2Access { pages: Some(&next_pages), ..access };
-        assert!(matches!(next.choose(address, address + 1, true), WalkArmChoice::Refuse));
-        assert!(matches!(next.choose(address, address + 1, false), WalkArmChoice::Copy));
+        let next = K2Access { pages: Some(&next_pages), ..access.access };
+        let probe = next.attempt();
+        assert!(matches!(probe.choose(address, address + 1, true), WalkArmChoice::Refuse));
+        assert!(matches!(probe.choose(address, address + 1, false), WalkArmChoice::Copy));
+        pages.flush_reads(&totals, FIXTURE_EPOCH);
+        next_pages.flush_reads(&totals, FIXTURE_EPOCH);
         let mut out = String::new();
         totals.render(&mut out, "K2", cap.peak.load(Relaxed));
         assert_eq!(out, "NPASS PACKET_K2 label=K2 armed_attempts=2003 read_ok=0 fault=2000 budget_skipped=3 budget=2000 budget_hit=1 faulted_pages_high=2000\n");
@@ -3330,7 +3431,7 @@ mod tests {
         assert_eq!(out, "NPASS PACKET_CAP label=K2 table=faulted_pages size=2000 hits=2 high_water=2000\n");
 
         totals.reset(FIXTURE_EPOCH + 1);
-        let in_flight = K2Access { epoch: FIXTURE_EPOCH + 1, ..next };
+        let in_flight = K2Access { epoch: FIXTURE_EPOCH + 1, ..next }.attempt();
         assert!(matches!(in_flight.choose(address, address + 1, true), WalkArmChoice::Copy));
         totals.reset(FIXTURE_EPOCH + 2);
         in_flight.completed(true, Err(address));

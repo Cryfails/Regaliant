@@ -200,6 +200,9 @@ pub(in crate::gpu::native_pass) enum LowerLeaf {
     RawArgument(u8),
     InstanceLocation,
     WriteMasks,
+    Topology,
+    PrimitiveRestart,
+    RasterizerDiscard,
 }
 
 #[derive(Clone, Copy)]

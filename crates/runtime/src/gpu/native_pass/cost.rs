@@ -35,13 +35,18 @@ pub(crate) enum Group {
     Fam2Entry,
     Fam2Exit,
     Fam2Join,
+    WitnessPipelineSeed,
+    WitnessPipelineFresh,
+    WitnessPipelineInherited,
+    WitnessPipelinePosition,
 }
 
-const NAMES: [&str; Group::Fam2Join as usize + 1] = [
+const NAMES: [&str; Group::WitnessPipelinePosition as usize + 1] = [
     "walk_entry", "walk_exit", "lifecycle", "payload_receipt", "submit_receipt",
     "seal_submit", "origin_receipt", "packet_receipt", "issue_receipt", "instance_bind", "instance_issue", "binding_receipt", "batch_receipt",
     "comparison", "predict", "witness_seal", "witness_exit", "family_decode", "flip_accept", "flip_cut", "flip_presented", "flip_shown",
     "fam2_entry", "fam2_exit", "fam2_join",
+    "witness_pipeline_seed", "witness_pipeline_fresh", "witness_pipeline_inherited", "witness_pipeline_position",
 ];
 const READ_BASE: usize = 2 * NAMES.len();
 const EXIT_BASE: usize = READ_BASE + 10;
@@ -210,9 +215,11 @@ pub(super) fn note_submitted_data(bytes: u64, ranges: u64, skipped: u64) {
     }
 }
 
-pub(super) fn capture(fam2_enabled: bool) -> [u64; FIELDS] {
+pub(super) fn capture(fam2_enabled: bool, lower_draw: bool) -> [u64; FIELDS] {
     std::array::from_fn(|i| {
-        if !fam2_enabled && (2 * Group::Fam2Entry as usize..READ_BASE).contains(&i) {
+        let lower_base = 2 * Group::WitnessPipelineSeed as usize;
+        if (!fam2_enabled && (2 * Group::Fam2Entry as usize..lower_base).contains(&i))
+            || (!lower_draw && (lower_base..READ_BASE).contains(&i)) {
             0
         } else if i < DIVERSION_BASE {
             TOTALS[i].load(Relaxed)
@@ -295,6 +302,7 @@ pub(super) struct WindowCost {
     pub(super) epoch: u64,
     pub(super) flips: usize,
     pub(super) fam2_enabled: bool,
+    pub(super) lower_draw: bool,
     pub(super) sampled: u64,
     pub(super) pair_ticks: f64,
     pub(super) report_ticks: u64,
@@ -304,7 +312,7 @@ pub(super) struct WindowCost {
 pub(super) fn render(
     out: &mut String, label: &str, window: WindowCost, delta: impl Fn(usize) -> Option<u64>,
 ) -> Option<f64> {
-    let WindowCost { epoch, flips, fam2_enabled, sampled, pair_ticks, report_ticks, reader } = window;
+    let WindowCost { epoch, flips, fam2_enabled, lower_draw, sampled, pair_ticks, report_ticks, reader } = window;
     let hz = frequency_hz();
     let group_ticks = |group| delta(2 * group as usize + 1).unwrap_or(0);
     let predict_ticks = group_ticks(Group::Predict);
@@ -315,6 +323,8 @@ pub(super) fn render(
     let witness_ticks = [
         Group::WitnessSeal, Group::WitnessExit, Group::OriginReceipt, Group::IssueReceipt, Group::PacketReceipt,
         Group::BindingReceipt, Group::BatchReceipt, Group::Comparison,
+        // Snapshot and position costs are subphases of BindingReceipt and Comparison.
+        Group::WitnessPipelineSeed,
     ].into_iter().map(group_ticks).sum::<u64>()
         // The issue receipt also encloses the title's per-issue reader.
         .saturating_sub(group_ticks(Group::InstanceIssue))
@@ -323,8 +333,11 @@ pub(super) fn render(
         hz, sampled, predict_ticks, witness_ticks + report_ticks,
         delta(PREDICT_MEMBERS).unwrap_or(0),
     );
-    let group_count = if fam2_enabled { NAMES.len() } else { Group::Fam2Entry as usize };
-    for (i, name) in NAMES[..group_count].iter().enumerate() {
+    let legacy_count = if fam2_enabled { Group::WitnessPipelineSeed } else { Group::Fam2Entry } as usize;
+    for (i, name) in NAMES.iter().enumerate() {
+        if i >= legacy_count && (!lower_draw || i < Group::WitnessPipelineSeed as usize) {
+            continue;
+        }
         let pair = delta(2 * i).zip(delta(2 * i + 1)).filter(|_| flips != 0);
         let (hits, ticks) = pair.unwrap_or_default();
         let per_flip = if flips != 0 {
@@ -335,6 +348,11 @@ pub(super) fn render(
         let cut = u8::from(pair.is_some());
         let max = MAXIMA[i].load(Relaxed);
         let max_ticks = if max >> 32 == epoch { max as u32 } else { 0 };
+        if i >= Group::WitnessPipelineSeed as usize && cut == 0 {
+            let _ = writeln!(out,
+                "NPASS COST label={label} group={name} hits={hits} ticks={ticks} max_ticks={max_ticks} per_flip_us=unavailable pair_ticks_per_hit={pair_ticks:.3} cut={cut}");
+            continue;
+        }
         let _ = write!(out,
             "NPASS COST label={label} group={name} hits={hits} ticks={ticks} max_ticks={max_ticks} per_flip_us={per_flip:.3} pair_ticks_per_hit={pair_ticks:.3} cut={cut}");
         if let Some(field) = read_field(i) {

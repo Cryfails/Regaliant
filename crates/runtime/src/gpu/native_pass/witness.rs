@@ -6,6 +6,8 @@ use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 
 
+pub(in crate::gpu) mod lower_draw;
+
 use super::cost::{Group, TickPair};
 use super::members::Stage;
 use super::span::{self, Invocation, Issue, Submitted, WalkId};
@@ -78,15 +80,29 @@ pub(in crate::gpu) enum PixelFallback {
     Inherited,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::gpu) struct InputAssemblyEvidence {
+    pub(in crate::gpu) topology: Option<ash::vk::PrimitiveTopology>,
+    pub(in crate::gpu) restart: Option<bool>,
+    pub(in crate::gpu) discard: Option<bool>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::gpu) struct PipelineEvidence {
     pub(in crate::gpu) key: crate::gpu::gfx_key::GfxKey,
     pub(in crate::gpu) blend: [u32; 8],
     pub(in crate::gpu) write_masks: u32,
     pub(in crate::gpu) fallback: PixelFallback,
+    pub(in crate::gpu) assembly: InputAssemblyEvidence,
+    pub(in crate::gpu) blend_constants: Option<[u32; 4]>,
 }
 
 impl PipelineEvidence {
+    // Effectively bound blend state, including write masks and inactive slots.
+    pub(in crate::gpu) fn blend_slot(&self, slot: usize) -> Option<ash::vk::PipelineColorBlendAttachmentState> {
+        (slot < crate::gpu::gfx_key::MAX_RT).then(|| crate::gpu::exec::draw::resolved_blend(&self.key, slot))
+    }
+
     pub(in crate::gpu) fn inherited(mut self) -> Self {
         if self.fallback == PixelFallback::Fired {
             self.fallback = PixelFallback::Inherited;
@@ -113,6 +129,7 @@ pub(in crate::gpu) struct DrawEvidence {
     pub(in crate::gpu) pixel_translation: Option<u64>,
     pub(in crate::gpu) target0: Option<u64>,
     pub(in crate::gpu) clear_substitution: bool,
+    pub(in crate::gpu) lower_draw: Option<lower_draw::Stamp>,
     pub(in crate::gpu) pipeline: Option<PipelineEvidence>,
     pub(in crate::gpu) rendering: Option<RenderingEvidence>,
     pub(in crate::gpu) rank: super::rank::State,
@@ -128,6 +145,7 @@ impl DrawEvidence {
             pixel_translation: None,
             target0: None,
             clear_substitution: false,
+            lower_draw: None,
             pipeline: None,
             rendering: None,
             rank: super::rank::State::default(),
@@ -420,6 +438,7 @@ pub(in crate::gpu) struct Execution {
     start: u64,
     order: Option<super::order::Accepted>,
     capacity: usize,
+    lower_epoch: u64,
     packets: Receipts<PacketFootprint>,
     members: Receipts<MemberReceipt>,
     incomplete: AtomicBool,
@@ -436,9 +455,43 @@ impl Execution {
         let order = submitted.order.and_then(|order| order.occurrence(ordinal, start, replay));
         Self {
             submitted, ordinal, start, order, capacity,
+            lower_epoch: lower_draw::epoch(),
             packets: Receipts::new(capacity),
             members: Receipts::new(capacity),
             incomplete: AtomicBool::new(!reserved),
+        }
+    }
+
+    fn bind_lower_positions(
+        &self, span: &span::Sealed, bits: impl Iterator<Item = u16>, join: &Join, members: &mut [Member],
+        accepted: impl Fn(&Issue) -> Option<lower_draw::PortPosition>,
+    ) {
+        // The old walk join identifies the title issue. Lane 1 supplies
+        // Accepted::receipt(issue token) here for final position credit.
+        let mut entries = self.submitted.entries.iter().filter(|entry| entry.accepted == Some(self.ordinal));
+        let base = entries.next().filter(|entry| entry.original == span.original_ordinal
+            && entry.address == span.accepted.start
+            && u64::from(entry.words) * 4 == span.accepted.end - span.accepted.start
+            && entries.next().is_none()).map(|entry| entry.address);
+        let mut pairs = join.pairs.iter().peekable();
+        let mut issues = span.walk.issues.iter().peekable();
+        for (upper, bit) in bits.enumerate() {
+            let Some(&(_, lower)) = pairs.next_if(|&&(index, _)| index == upper) else { continue };
+            let member = &mut members[lower];
+            let Some(stamp) = &mut member.draw.lower_draw else { continue };
+            if stamp.epoch != self.lower_epoch || member.occurrence.original_ordinal != span.original_ordinal {
+                stamp.position = lower_draw::PositionStatus::Wrong;
+                continue;
+            }
+            while issues.next_if(|issue| issue.bit < bit).is_some() {}
+            let issue = issues.next_if(|issue| issue.bit == bit);
+            let joined = issue.zip(base).and_then(|(issue, base)| {
+                span.accepted.contains(&issue.packet).then(|| lower_draw::PortPosition {
+                    queue: self.submitted.queue, sequence: self.submitted.sequence,
+                    ordinal: self.ordinal, offset: issue.packet - base,
+                })
+            });
+            stamp.position = lower_draw::check_position(member.occurrence, joined, issue.and_then(&accepted));
         }
     }
 
@@ -528,7 +581,7 @@ impl Drop for Execution {
             let prices = if receipts.iter().any(|(_, _, price)| price.is_some()) {
                 receipts.iter_mut().map(|(_, _, price)| price.take()).collect()
             } else { Vec::new() };
-            let members: Vec<_> = receipts.iter().map(|(_, receipt, _)| *receipt).collect();
+            let mut members: Vec<_> = receipts.iter().map(|(_, receipt, _)| *receipt).collect();
             let (issued, zero_records) = issued_counts(packets, &members, span.accepted.start);
             let failure = if let Err(reason) = span::check_settled_writers(span) {
                 if let Some(sample) = span.walk.sample {
@@ -553,6 +606,12 @@ impl Drop for Execution {
                         super::order::note_joined(receipt.token());
                     }
                 }
+            }
+            if self.lower_epoch == span.walk.id.epoch && !join.pairs.is_empty() {
+                let _cost = TickPair::start(Group::WitnessPipelinePosition);
+                let expected = predicted.members().get().into_iter().flatten();
+                let bits = expected.map(|member| member.bit());
+                self.bind_lower_positions(span, bits, &join, &mut members, |_| None);
             }
             if let Some(sample) = span.walk.sample {
                 if failure != Some(JoinGap::WriterHistory) {

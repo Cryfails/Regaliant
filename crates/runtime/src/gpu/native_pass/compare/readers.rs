@@ -8,6 +8,9 @@ use crate::gpu::native_pass::readers::{self, Field, LowerLeaf, ProgramOrigin, Pr
 use crate::gpu::native_pass::span::WalkId;
 use crate::gpu::native_pass::witness::{Member, Occurrence, ShaderOrigin};
 
+mod lower_draw;
+use lower_draw::LowerRows;
+
 #[derive(Clone, Copy)]
 struct First {
     walk: WalkId,
@@ -60,10 +63,12 @@ pub(super) struct Rows {
     rows: Vec<Row>,
     header: HeaderCounts,
     a10: readers::A10Comparison,
+    lower_draw: Option<LowerRows>,
 }
 
 impl Rows {
-    pub(super) fn enable(&mut self) {
+    pub(super) fn enable(&mut self, lower_draw: bool) {
+        self.lower_draw = lower_draw.then(LowerRows::default);
         self.rows = readers::fields().map(|field| Row {
             field, members: Total::default(), walks: Total::default(),
             reasons: BTreeMap::new(), difference: None,
@@ -96,6 +101,7 @@ impl Rows {
             };
             let game = expected.reader.as_ref().and_then(|projection| projection.values.get(i))
                 .map_or(Err(TraceId { reason: "no_reader_snapshot", next_rva }), GameField::get);
+            let lower = self.lower_draw.as_mut().and_then(|rows| rows.member(row.field, first, game, actual));
             let (result, trace) = match game {
                 Ok(Value::HeaderPair { stage, origin, .. }) => {
                     let witness = actual.and_then(|member| member.shader_origins[match stage {
@@ -110,7 +116,7 @@ impl Rows {
                 Ok(_) if matches!(row.field.lower, LowerLeaf::RawArgument(_)) && a10_failure.is_some() => {
                     (Outcome::Gap, Some(TraceId { reason: a10_failure.unwrap().name(), next_rva }))
                 }
-                Ok(game) => match lower_value(row.field.lower, actual) {
+                Ok(game) => match lower.unwrap_or_else(|| lower_value(row.field.lower, actual)) {
                     Err(reason) => (Outcome::Gap, Some(TraceId { reason, next_rva })),
                     Ok(witness) if witness == *game => (Outcome::Equal, None),
                     Ok(witness) if std::mem::discriminant(&witness) != std::mem::discriminant(game) => {
@@ -156,6 +162,9 @@ impl Rows {
             let fields = readers::HEADER_PAIR_GROUPS;
             let _ = writeln!(out, "NPASS HEADER_PAIR label={label} fields={fields} registers={registers} members={members} same_origin={same_origin} other_origin={other_origin} unreadable={unreadable}");
         }
+        if let Some(lower) = self.lower_draw {
+            lower.render(out, label, flips, complete);
+        }
         for row in self.rows {
             let Field { name, source, slot, face, next_rva, .. } = *row.field;
             let (reason, next) = match row.reasons.len() {
@@ -192,6 +201,7 @@ fn lower_value(leaf: LowerLeaf, member: Option<&Member>) -> Result<Value, &'stat
     let member = member.ok_or("no_joined_member")?;
     let render = || member.draw.rendering.ok_or("no_rendering_receipt");
     let operands = &member.operands;
+    let assembly = || member.draw.pipeline.as_ref().map(|p| &p.assembly).ok_or("no_pipeline_receipt");
     match leaf {
         LowerLeaf::Missing(reason) => Err(reason),
         LowerLeaf::ColorFormats => Ok(Value::Formats(render()?.colors)),
@@ -216,6 +226,11 @@ fn lower_value(leaf: LowerLeaf, member: Option<&Member>) -> Result<Value, &'stat
             .ok_or("no_instance_location_receipt"),
         LowerLeaf::WriteMasks => member.draw.pipeline.map(|p| Value::U32(p.write_masks))
             .ok_or("no_pipeline_receipt"),
+        LowerLeaf::Topology if member.draw.lower_draw.is_none() => Err("old_pipeline_class_groups_list_fan_strip"),
+        LowerLeaf::Topology => assembly()?.topology.map(|v| Value::U32(v.as_raw() as u32))
+            .ok_or("no_topology_receipt"),
+        LowerLeaf::PrimitiveRestart => assembly()?.restart.map(Value::Bool).ok_or("no_restart_receipt"),
+        LowerLeaf::RasterizerDiscard => assembly()?.discard.map(Value::Bool).ok_or("no_discard_receipt"),
     }
 }
 

@@ -60,7 +60,7 @@ enum GapKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Gap {
+pub(super) struct Gap {
     kind: GapKind,
     address: u64,
 }
@@ -68,12 +68,12 @@ struct Gap {
 #[allow(non_upper_case_globals)]
 impl Gap {
     const Read: Self = Self::new(GapKind::Read);
-    const PassSetup: Self = Self::new(GapKind::PassSetup);
+    pub(super) const PassSetup: Self = Self::new(GapKind::PassSetup);
     const PassEncoder: Self = Self::new(GapKind::PassEncoder);
-    const PassStale: Self = Self::new(GapKind::PassStale);
+    pub(super) const PassStale: Self = Self::new(GapKind::PassStale);
     const Preset: Self = Self::new(GapKind::Preset);
-    const RasterMismatch: Self = Self::new(GapKind::RasterMismatch);
-    const RasterAmbiguous: Self = Self::new(GapKind::RasterAmbiguous);
+    pub(super) const RasterMismatch: Self = Self::new(GapKind::RasterMismatch);
+    pub(super) const RasterAmbiguous: Self = Self::new(GapKind::RasterAmbiguous);
     const Base: Self = Self::new(GapKind::Base);
     const Frame: Self = Self::new(GapKind::Frame);
     const Header: Self = Self::new(GapKind::Header);
@@ -102,7 +102,7 @@ impl Gap {
     }
 }
 
-type Read<T> = Result<T, Gap>;
+pub(super) type Read<T> = Result<T, Gap>;
 
 const HEADER_NOTE: &str = "header_field_6_awaiting_his_word";
 const PRESET_NOTE: &str = "witness_class3_awaiting_his_word";
@@ -126,7 +126,7 @@ struct Root {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct RasterValue {
+pub(super) struct RasterValue {
     mode: u32,
     cull: u32,
     bias: [u32; 2],
@@ -337,29 +337,29 @@ struct Owner {
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 #[repr(C)]
-struct Raster {
-    mode: u32,
+pub(super) struct Raster {
+    pub(super) mode: u32,
     cull: u32,
     bias0: u32,
     bias1: u32,
-    ret_rva: u32,
-    serial_lo: u32,
+    pub(super) ret_rva: u32,
+    pub(super) serial_lo: u32,
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
 #[repr(C)]
-struct PassSlot {
-    serial: u64,
+pub(super) struct PassSlot {
+    pub(super) serial: u64,
     encoder: u64,
     bind_rva: u32,
-    valid: u32,
+    pub(super) valid: u32,
     colours: [u64; 8],
     depth: u64,
     set_flags: u32,
     pad0: u32,
     owners: [Owner; 9],
     extent: [u32; 2],
-    raster: [Raster; 3],
+    pub(super) raster: [Raster; 3],
     ds_preset: u64,
     ds_reference: u8,
     pad1: [u8; 3],
@@ -382,9 +382,9 @@ const _: () = {
     assert!(std::mem::offset_of!(PassSlot, ds_serial_lo) == 0x110);
 };
 
-const SPOT: u32 = 0xa12ed6;
-const CASCADE: u32 = 0xa136ed;
-const CASCADE_ALT: u32 = 0xa137fb;
+pub(super) const SPOT: u32 = 0xa12ed6;
+pub(super) const CASCADE: u32 = 0xa136ed;
+pub(super) const CASCADE_ALT: u32 = 0xa137fb;
 
 const BIND: u64 = 0x912080;
 const CONSTRUCT_RASTER: u64 = 0x902357;
@@ -1706,7 +1706,7 @@ fn raster_output(record: Raster, template: u64) -> [u8; 16] {
     result
 }
 
-fn raster_value(record: Raster) -> RasterValue {
+pub(super) fn raster_value(record: Raster) -> RasterValue {
     RasterValue { mode: record.mode, cull: record.cull,
         bias: [record.bias0 ^ 0x8000_0000, record.bias1 ^ 0x8000_0000] }
 }
@@ -6818,5 +6818,21 @@ mod tests {
         pool.caps(&mut text, "K");
         assert!(text.contains("table=pending_per_producer size=256 hits=1 high_water=256"));
         assert!(text.contains("table=producers size=64 hits=0 high_water=1"));
+    }
+
+    #[test]
+    fn equal_outputs_with_different_cull_refuse() {
+        // R8 (return RVAs are the spot constructor returns from direct/preset.rs): the byte match stays the check. Two records with the same 16 bytes but different cull.
+        let template = 0x1234_5678_9abc_def0u64;
+        let mut s = PassSlot { serial: 7, valid: 1 | 2 | 4 | 8, ..Default::default() };
+        s.raster[0] = Raster { mode: 0, cull: 0, ret_rva: 0xa12f2c, serial_lo: 7, ..Default::default() };
+        s.raster[1] = Raster { mode: 0, cull: 0, ret_rva: 0xa12f5a, serial_lo: 7, ..Default::default() };
+        // Cull bit 3 is dropped by the output mask, so the 16 bytes stay equal.
+        s.raster[1].cull = 0x8;
+        let outputs = s.raster.map(|r| raster_output(r, template));
+        assert_eq!(outputs[0], outputs[1], "fixture must produce equal 16 byte outputs");
+        let out = match_raster(s, outputs, template, 0, None);
+        assert_eq!(out[0], Err(Gap::RasterAmbiguous));
+        assert_eq!(out[1], Err(Gap::RasterAmbiguous));
     }
 }

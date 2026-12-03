@@ -212,6 +212,15 @@ pub unsafe fn on_host_stack<R, F: FnOnce() -> R>(fiber: u64, f: F) -> R {
 static LIVE_HOST_STACKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static REINIT_LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+static FIRST_REINIT_ADDRESS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn report_reinit_address() {
+    let fiber = FIRST_REINIT_ADDRESS.swap(0, std::sync::atomic::Ordering::Relaxed);
+    if fiber != 0 {
+        crate::info!("NPASS FIBER_REINIT address={fiber:#x}");
+    }
+}
+
 pub(crate) fn reinit_live() -> usize {
     REINIT_LIVE.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -703,7 +712,7 @@ sysv! {
             (m.insert(fiber, f), first_live_reinit)
         });
         if first_live_reinit {
-            crate::info!("NPASS FIBER_REINIT address={fiber:#x}");
+            FIRST_REINIT_ADDRESS.store(fiber, std::sync::atomic::Ordering::Relaxed);
         }
         if let Some(prior) = prior {
             np::cancel_fiber(prior.np_generation);

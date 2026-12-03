@@ -649,6 +649,7 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
         let tally = WALK_BALANCE.swap(0, Ordering::Relaxed);
         let entered = tally & WALK_COUNT_MASK;
         let closed = (tally >> WALK_COUNT_BITS) & WALK_COUNT_MASK;
+        crate::hle::libs::fiber::report_reinit_address();
         let mem = super::memory::report(window.label, window.epoch);
         let result = window.render(eligible, entered, closed);
         reader_cost::stop();

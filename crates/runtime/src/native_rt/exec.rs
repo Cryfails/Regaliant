@@ -2610,6 +2610,115 @@ fn take_check() -> u64 {
 /// Long flip ops logged (at most 200 a run).
 static FLIP_PARTS: AtomicU64 = AtomicU64::new(0);
 
+/// `DS_NATIVE_GROUP_CENSUS=<n>[,<from>]` (a diagnosis): at every n-th flip of the walk from flip
+/// `from` on (600 by default; 12 a run at most), the memory each command of the frame after it reads and writes, and of the
+/// frame after that the commands handed over up to 30 ms after its flip's hand-over, into
+/// `group-census-<flip>.tsv` in the run's folder (by command: the title queue, the kind, the
+/// program, the hand-over's time in us, each buffer range, image (its T#'s base, bytes 0) and
+/// target, with whether the command writes it). It shows which commands of a frame the next
+/// frame's first group (handed over right after the flip, NATIVE-DESIGN.md 8, the frame's pace)
+/// must follow: those writing what it reads, or reading or writing what it writes.
+fn group_census() -> u64 {
+    group_census_at().0
+}
+
+/// `group_census`'s every and from.
+fn group_census_at() -> (u64, u64) {
+    static N: OnceLock<(u64, u64)> = OnceLock::new();
+    *N.get_or_init(|| {
+        let v = std::env::var("DS_NATIVE_GROUP_CENSUS").unwrap_or_default();
+        let mut it = v.split(',').map(|x| x.trim().parse::<u64>().ok());
+        let n = it.next().flatten().unwrap_or(0);
+        (n, it.next().flatten().unwrap_or(600))
+    })
+}
+
+/// The census's state (`group_census`): its phase (0 off, 1 the sampled frame, 2 the next one's
+/// start), the sampled flip, the command's index in its frame, the files written, the next
+/// flip's hand-over and the rows.
+struct GroupCensus {
+    phase: u8,
+    flip: u64,
+    idx: u32,
+    files: u32,
+    flip_hand: u64,
+    rows: String,
+}
+
+static GROUP_CENSUS: parking_lot::Mutex<GroupCensus> = parking_lot::Mutex::new(GroupCensus { phase: 0, flip: 0, idx: 0, files: 0, flip_hand: 0, rows: String::new() });
+
+/// The census at the walk's flip `flips` (`group_census`).
+fn gc_flip(flips: u64) {
+    let n = group_census();
+    if n == 0 {
+        return;
+    }
+    let mut g = GROUP_CENSUS.lock();
+    match g.phase {
+        0 => {
+            if flips >= group_census_at().1 && flips % n == 0 && g.files < 12 {
+                g.phase = 1;
+                g.flip = flips;
+                g.idx = 0;
+                g.rows = String::from("phase\tidx\tqueue\tkind\tprog\thand_us\tbase\tbytes\tw\n");
+            }
+        }
+        1 => {
+            let hand = super::shadow::CUR_HAND_NS.load(Ordering::Acquire);
+            g.phase = 2;
+            g.flip_hand = hand;
+            let idx = g.idx;
+            use std::fmt::Write as _;
+            let _ = writeln!(g.rows, "1\t{idx}\t-\tflip\t0\t{}\t0\t0\t0", hand / 1000);
+            g.idx = 0;
+        }
+        _ => gc_write(&mut g),
+    }
+}
+
+/// The census's file (`group_census`).
+fn gc_write(g: &mut GroupCensus) {
+    if let Some(dir) = crate::run_dir() {
+        let _ = std::fs::write(dir.join(format!("group-census-{}.tsv", g.flip)), g.rows.as_bytes());
+    }
+    g.files += 1;
+    g.phase = 0;
+    g.rows = String::new();
+}
+
+/// A command's memory for the census (`group_census`): (base, bytes, written) each.
+fn gc_note(queue: u32, kind: &str, prog: u64, mem: &[(u64, u64, bool)]) {
+    if group_census() == 0 {
+        return;
+    }
+    let mut g = GROUP_CENSUS.lock();
+    if g.phase == 0 {
+        return;
+    }
+    let hand = super::shadow::CUR_HAND_NS.load(Ordering::Acquire);
+    if g.phase == 2 && hand > g.flip_hand + 30_000_000 {
+        gc_write(&mut g);
+        return;
+    }
+    let (ph, idx) = (g.phase, g.idx);
+    g.idx += 1;
+    use std::fmt::Write as _;
+    let rows = &mut g.rows;
+    if mem.is_empty() {
+        let _ = writeln!(rows, "{ph}\t{idx}\t{queue:#x}\t{kind}\t{prog:016x}\t{}\t0\t0\t0", hand / 1000);
+    }
+    for &(b, n, w) in mem {
+        let _ = writeln!(rows, "{ph}\t{idx}\t{queue:#x}\t{kind}\t{prog:016x}\t{}\t{b:#x}\t{n}\t{}", hand / 1000, w as u8);
+    }
+}
+
+/// The guest address of the image the T# at `t` names (its first two dwords' base), for the
+/// census (`group_census`).
+fn tsharp_base(t: u64) -> Option<u64> {
+    let v = guest_value(t, true)?;
+    Some((((v >> 32) & 0xff) << 32 | (v & 0xffff_ffff)) << 8)
+}
+
 /// `DS_NATIVE_LANES=1` (with `DS_NATIVE_SHARE_COMPUTE=1`): the executor's lanes (`Exec::set_lane`):
 /// the compute queues' ops on the compute-family queue. Their first form is serial (each change of
 /// lane waits for the other lane's work), to try the second queue's recording and submission.
@@ -6363,6 +6472,15 @@ impl Front {
         if prog.hash == FILL_KERNEL {
             fill_log(&user[..user.len().min(8)], fill.as_ref(), groups);
         }
+        if group_census() > 0 {
+            let mut mem: Vec<(u64, u64, bool)> = ranges.iter().map(|&(r, b, n)| (b, n, prog.plan.resources.get(r).is_some_and(|x| x.written))).collect();
+            if let Groups::Indirect(a) = groups {
+                mem.push((a, 12, false));
+            }
+            mem.extend(srcs.gpu.iter().map(|&(a, n)| (a, 4 * n as u64, false)));
+            mem.extend(srcs.images.iter().filter_map(|&(_, t, k)| tsharp_base(t).map(|b| (b, 0, matches!(k, 1 | 2)))));
+            gc_note(self.queue, "dispatch", prog.hash, &mem);
+        }
         // (The record with its user words and sources into the op as it is, `RecRef`.)
         let gpu = if gpu_loads_check() > 0 { srcs.gpu.iter().map(|&(a, n)| (a, n, prog.hash)).collect() } else { Vec::new() };
         self.ops.push(Op::Dispatch(Box::new(Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: RecRef::new(pre), groups, cond: self.cond, own_loads, snap, loads_done: false, note: (self.exact && super::images::traced(prog.hash)).then(|| wranges_note.clone()), wb: if alone() { alone_wb(&wranges, self.queue) } else { Vec::new() }, h: self.load_h, gpu })));
@@ -7105,6 +7223,18 @@ impl Front {
         if batch_census() {
             self.batch_census_draw(&stages, vs.unwrap(), ps, &plan);
         }
+        if group_census() > 0 {
+            let mut mem: Vec<(u64, u64, bool)> = Vec::new();
+            for (s, &ranges) in stages.iter().zip(&stage_ranges) {
+                mem.extend(ranges.iter().map(|&(r, b, n)| (b, n, s.prog.plan.resources.get(r).is_some_and(|x| x.written))));
+                mem.extend(s.sources().images.iter().filter_map(|&(_, t, k)| tsharp_base(t).map(|b| (b, 0, matches!(k, 1 | 2)))));
+            }
+            mem.extend(plan.indices.iter().map(|&(a, n)| (a, n, false)));
+            mem.extend(plan.reads.iter().map(|&(a, n)| (a, n, false)));
+            mem.extend(plan.colors.iter().flatten().map(|c| (c.key.base, 0, true)));
+            mem.extend(plan.depth.iter().map(|(d, _)| (d.key.base, 0, true)));
+            gc_note(self.queue, "draw", draw_prog, &mem);
+        }
         // (The stages' records with their user words and sources into the op as they are,
         // `RecRef`: moved apart, ~3% of the walk in heavy views, run -005705.)
         drop(stage_ranges);
@@ -7310,6 +7440,7 @@ impl Front {
     fn cp_write(&mut self, addr: u64, data: Vec<u32>) {
         let (first, n) = (data.first().copied(), data.len() as u64);
         mark_touch(addr, addr + 4 * data.len() as u64);
+        gc_note(self.queue, "write", 0, &[(addr, 4 * data.len() as u64, true)]);
         if alone() {
             note_writers(&[(addr, 4 * data.len() as u64)], self.queue);
         }
@@ -7372,6 +7503,7 @@ impl Front {
                     };
                     let ts = matches!(data_sel, 3 | 4);
                     if !data_v.is_empty() || ts || interrupt.is_some() {
+                        gc_note(self.queue, "label", 0, &[(a, 4 * data_v.len().max(2) as u64, true)]);
                         self.ops.push(Op::Guest(Box::new(GuestOp { addr: a, data: data_v, timestamp: ts, interrupt, flip: None, copy: None, lod: None })));
                     }
                 }
@@ -7405,6 +7537,7 @@ impl Front {
                 if merged_takes() {
                     self.flush_takes();
                 }
+                gc_note(self.queue, "wait", 0, &[(addr, if wide { 8 } else { 4 }, false)]);
                 self.ops.push(Op::Wait { addr, wide, func: c & 7, reference, mask, epoch: self.flips_sent, walk: guest_value(addr, wide), sub: Some((self.queue, self.sub_index)) });
                 // (The commands after the wait: what the CPU wrote before releasing it, if it did
                 // before the walk read its label just now, `take_stamp_sub`.)
@@ -7463,6 +7596,7 @@ impl Front {
                         if alone() {
                             note_writers(&[(dst, bytes)], self.queue);
                         }
+                        gc_note(self.queue, "fill", 0, &[(dst, bytes, true)]);
                         self.ops.push(Op::Fill { addr: dst, bytes, value: src as u32 });
                         if alone() && bytes <= 64 {
                             alone_dma_log("fill", dst, bytes, src);
@@ -7481,6 +7615,7 @@ impl Front {
                         if alone() {
                             note_writers(&[(dst, bytes)], self.queue);
                         }
+                        gc_note(self.queue, "copy", 0, &[(src, bytes, false), (dst, bytes, true)]);
                         self.ops.push(Op::Copy { src, dst, bytes });
                         // (Alone mode: the copy's destination written back from the executor's
                         // results at the next effect, `Run::guest`: the engine's readback helper
@@ -7551,6 +7686,7 @@ impl Front {
     }
 
     pub fn flip(&mut self, buffer: Option<u64>, tag: u64, args: Option<(i32, i32, i64)>) {
+        gc_flip(self.flips);
         if trace_target().0 != 0 {
             let mut g = TRACE_TARGET_SUM.lock();
             if !g.is_empty() {

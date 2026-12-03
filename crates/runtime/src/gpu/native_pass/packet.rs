@@ -73,7 +73,7 @@ struct Root {
     address: u64,
     words: [u32; 2],
     guards: [Guard; 2],
-    selection: u32,
+    selection: Read<u32>,
     destinations: [Option<u64>; 2],
 }
 
@@ -780,16 +780,18 @@ fn read_root(memory: &Memory, walk: &Walk, material: Read<u64>, state: Read<[u8;
         root_guard(dword(&mode, 0), mode_mask, length)
     };
     let guards = [guard(0x1d0, 0x118, 0xf)?, guard(0x1c8, 0xa8, 0x10)?];
-    let bytes = memory.read::<8>(address, 0).ok_or(Gap::Read)?;
-    let selection = memory.read::<4>(material?, 0x3f4).ok_or(Gap::Read)?;
-    let selection = dword(&selection, 0);
+    // The root setter copies the two dwords of the address carried by
+    // its caller (+0x1d0cfd0). The packed table is a separate dereference.
+    let words = [address as u32, (address >> 32) as u32];
+    let selection = material.and_then(|material| memory.read::<4>(material, 0x3f4)
+        .map(u32::from_le_bytes).ok_or(Gap::Read));
     let packed = |bit: u32| {
-        if selection & (1 << bit) == 0 { return None; }
-        let offset = (selection & ((1 << bit) - 1)).count_ones();
+        let mask = selection.ok()?;
+        if mask & (1 << bit) == 0 { return None; }
+        let offset = (mask & ((1 << bit) - 1)).count_ones();
         memory.u64(address, u64::from(offset) * 8)
     };
-    Ok(Root { address, words: [dword(&bytes, 0), dword(&bytes, 4)], guards, selection,
-        destinations: [packed(1), packed(8)] })
+    Ok(Root { address, words, guards, selection, destinations: [packed(1), packed(8)] })
 }
 
 fn read_run(memory: &Memory, walk: &Walk, rbp: u64, ord: u32) -> Run {
@@ -1765,7 +1767,8 @@ pub(in crate::gpu) fn consume_bindings(
         for (i, (bit, regions)) in [(1, &[(0x2a0, 16), (0x978, 4)][..]), (8, &[(0, 0x2d0)][..])]
             .into_iter().enumerate()
         {
-            if root.selection & (1 << bit) == 0 { continue; }
+            let Ok(selection) = root.selection else { member.bind[i] = Bind::Unreadable; continue; };
+            if selection & (1 << bit) == 0 { continue; }
             member.bind[i] = root.destinations[i].map_or(Bind::Unreadable, |base| bind_compare(base, regions, stages, &memory));
         }
     });
@@ -1782,10 +1785,11 @@ fn note_bindings(pool: &Pool, member: &Member, run: &Run) {
             pool.root_words.store(u64::from(root.words[0]) | (u64::from(root.words[1]) << 32), Relaxed);
         }
         for (i, (bit, value)) in [1, 8].into_iter().zip(member.bind).enumerate() {
-            if root.selection & (1 << bit) == 0 { continue; }
+            if root.selection.is_ok_and(|selection| selection & (1 << bit) == 0) { continue; }
             let row = match value {
                 Bind::Readable => 1,
-                Bind::NeedsWait | Bind::Absent => 2,
+                Bind::NeedsWait | Bind::Absent if root.selection.is_ok() => 2,
+                Bind::NeedsWait | Bind::Absent => 3,
                 Bind::Unreadable => 3,
                 Bind::Different => 4,
             };

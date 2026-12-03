@@ -922,7 +922,8 @@ impl Window {
         members::render(&mut out, self.label, self.epoch, sampled);
         out.push_str(&comparison);
         if matches!(self.label, "K" | "L") {
-            let clean = self.reader_capture && !out.lines().any(|line| line.starts_with("NPASS READER_LOSS "));
+            let clean = self.reader_capture && complete && walk_complete
+                && !out.lines().any(|line| line.starts_with("NPASS READER_LOSS "));
             super::packet::render(&mut out, self.label, self.options.view, &comparison, clean);
         }
         super::fault::render(&mut out, self.label, self.intervals as u64);

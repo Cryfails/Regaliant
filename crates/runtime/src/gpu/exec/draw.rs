@@ -4644,7 +4644,7 @@ impl Exec {
                     pixel_exports: ps.as_ref().map(|_| std::array::from_fn(|i| ((exports >> (i * 4)) & 15) as u8)),
                     pixel_early: ps.as_ref().map(|p| p.tr.spec.early_tests),
                     root: [roots(&vs), ps.as_ref().and_then(roots)],
-                    viewport: [vp.width.abs() as u32, vp.height.abs() as u32], scissor: dc.scissor,
+                    viewport: [vp.width.abs() as u32, vp.height.abs() as u32], scissor: self.dyncache.scissor,
                 });
             }
             np::Batch::record(&mut self.native_batch, || {

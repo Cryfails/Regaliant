@@ -44,6 +44,8 @@ macro_rules! dsw {
 
 pub mod draw;
 pub(super) mod rres;
+#[cfg(test)]
+pub(super) mod rres_submit_tests;
 // P3 frame overlap (`tune overlap`, design-p3.md).
 pub(super) mod overlap;
 pub(crate) use draw::{color_surface, depth_surface, pass_key, set_equal_bias, toggle_skip_vs};
@@ -12862,7 +12864,7 @@ fn replay_lane(lane: usize, specs: &[(u64, SubmitSpec)], mut steps: Vec<Step>) -
 
 fn observe_submit_result(specs: &[(u64, SubmitSpec)], ok: bool) {
     use super::native_pass::witness::BatchDisposition;
-    if super::native_pass::witness::executions_active() {
+    if super::native_pass::lifetimes_active() {
         let state = if ok { BatchDisposition::Submitted } else { BatchDisposition::Failed };
         for (_, spec) in specs {
             if let Some(batch) = &spec.native {

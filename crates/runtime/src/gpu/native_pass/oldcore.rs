@@ -697,9 +697,104 @@ pub(super) fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gpu::exec::rres_submit_tests::{in_isolated_process, submit_meter_batches};
     use crate::gpu::native_pass::direct::count_allocations;
     use crate::gpu::native_pass::{span, witness};
     use crate::hle::libs::agc_cmd::op::DRAW_INDEX_INDIRECT;
+
+    #[test]
+    fn oldcore_meter_counts_members_through_the_submit_callback() {
+        if !in_isolated_process(concat!(
+            module_path!(),
+            "::oldcore_meter_counts_members_through_the_submit_callback"
+        )) {
+            return;
+        }
+        crate::gpu::native_pass::install_ready(None);
+        crate::hle::kernel::time::init();
+        let open_window = |epoch, mode| {
+            let counters = Arc::new(Counters::default());
+            arm(epoch, mode, false, Some(&counters));
+            counters
+        };
+        let record = |counters: &Arc<Counters>, epoch, at, main, path| {
+            counters.issued();
+            let origin = span::oldcore_fixture_origin(epoch, at, 0, counters.clone());
+            let guard = span::OriginGuard::worker(&origin);
+            let mut batch = None;
+            packet(DRAW_INDEX_INDIRECT, 4, at, main, || {
+                witness::Batch::record_old(&mut batch, path)
+            });
+            (batch.expect("recorded an old-core receipt"), guard)
+        };
+        let report = |label, mode, counters: &Counters| {
+            let mut out = String::new();
+            render(
+                &mut out,
+                label,
+                Some(6),
+                mode,
+                1,
+                0,
+                &Price::default(),
+                counters,
+            );
+            out
+        };
+
+        for (epoch, label, mode) in [(591, "TM", Mode::Match), (592, "T", Mode::Timed)] {
+            let counters = open_window(epoch, mode);
+            let (full, full_origin) = record(&counters, epoch, 0x1000, false, Path::Full);
+            let (repeat, repeat_origin) = record(&counters, epoch, 0x2000, true, Path::Repeat);
+            submit_meter_batches([full, repeat], true);
+            drop(repeat_origin);
+            drop(full_origin);
+            stop();
+
+            let out = report(label, mode, &counters);
+            let all = out
+                .lines()
+                .find(|line| line.starts_with("NPASS OLDCORE_TIME ") && line.contains(" path=all "))
+                .unwrap();
+            assert!(all.contains(" flips=1 members=2 members_worker=1 members_main=1 unmatched=0 replays=0 failed_attempts=0 "),
+                "two submitted meter members must be credited, got {all}");
+            for path in ["full", "repeat"] {
+                assert!(
+                    out.lines()
+                        .any(|line| line.contains(&format!(" path={path} flips=1 members=1 "))),
+                    "one member on path {path}"
+                );
+            }
+            if mode == Mode::Match {
+                assert!(all.contains(" total_us_per_flip=0.000 "));
+            } else {
+                for row in [
+                    &counters.rows[Path::Full as usize * 2],
+                    &counters.rows[Path::Repeat as usize * 2 + 1],
+                ] {
+                    assert!(row.ticks.load(Relaxed) > 0, "T retains timed body ticks");
+                }
+            }
+        }
+
+        let original = open_window(593, Mode::Match);
+        let (late, late_origin) = record(&original, 593, 0x3000, false, Path::Full);
+        stop();
+        let next = open_window(594, Mode::Match);
+        assert_eq!(submit_meter_batches([late], true), [true]);
+        drop(late_origin);
+        assert_eq!(original.rows[0].members.load(Relaxed), 1);
+        assert_eq!(next.rows[0].members.load(Relaxed), 0);
+        assert_eq!(original.pending_links.load(Relaxed), 0);
+
+        let (failed, failed_origin) = record(&next, 594, 0x4000, false, Path::Full);
+        assert_eq!(submit_meter_batches([failed], false), [true]);
+        drop(failed_origin);
+        stop();
+        assert_eq!(next.rows[0].members.load(Relaxed), 0);
+        assert_eq!(next.rows[0].discarded.load(Relaxed), 1);
+        assert_eq!(next.pending_links.load(Relaxed), 0);
+    }
 
     #[test]
     fn oldcore_meter_preserves_commands_and_settles_replays_once_without_allocating() {

@@ -788,6 +788,12 @@ impl Batch {
         Self { members: Vec::new(), terminal: AtomicBool::new(false), oldcore: super::oldcore::Batch::default() }
     }
 
+    #[cfg(test)]
+    pub(in crate::gpu) fn fixture_empty() -> Self { Self::empty() }
+
+    #[cfg(test)]
+    pub(in crate::gpu) fn fixture_terminal(&self) -> bool { self.terminal.load(Acquire) }
+
     pub(in crate::gpu) fn record_old(slot: &mut Option<Self>, path: super::oldcore::Path) {
         super::oldcore::recorded(path, |receipt| receipt.attach(&mut slot.get_or_insert_with(Self::empty).oldcore));
     }

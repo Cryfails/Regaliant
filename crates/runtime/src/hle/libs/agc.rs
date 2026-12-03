@@ -170,7 +170,7 @@ struct ShaderRegistry {
     programs: std::collections::BTreeMap<u64, ShaderRegistration>,
     // At most one stamp per registered address, under the same publication lock.
     stamps: std::collections::BTreeMap<u64, CaptureStamp>,
-    store_stamps: std::collections::BTreeMap<u64, crate::gpu::native_pass::direct::store_client::StageStamp>,
+    store_stamps: std::collections::BTreeMap<u64, (u64, crate::gpu::native_pass::direct::store_client::StageStamp)>,
 }
 
 #[derive(Clone)]
@@ -274,7 +274,12 @@ pub(crate) fn shader_store_registrations(
     entries: [Option<u64>; 2],
 ) -> [Option<crate::gpu::native_pass::direct::store_client::StageStamp>; 2] {
     let shaders = SHADERS.lock();
-    entries.map(|entry| shaders.store_stamps.get(&entry?).copied())
+    entries.map(|entry| {
+        let addr = entry?;
+        let &(number, stamp) = shaders.store_stamps.get(&addr)?;
+        // A registration made while the pass was off has no new stamp.
+        (shaders.programs.get(&addr)?.number == number).then_some(stamp)
+    })
 }
 
 /// Draw-modifier bit of primitive shaders that take an instance offset in
@@ -602,7 +607,7 @@ sysv! {
                     }
                     if stamp_store {
                         if let Some(stamp) = store_stamp {
-                            shaders.store_stamps.insert(addr, stamp);
+                            shaders.store_stamps.insert(addr, (r, stamp));
                         } else {
                             shaders.store_stamps.remove(&addr);
                         }

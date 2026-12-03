@@ -27,7 +27,7 @@ pub(crate) fn configure(
     protected: impl FnOnce() -> PathBuf, default_store: impl FnOnce() -> PathBuf,
 ) -> Result<Option<&'static Path>, String> {
     let store = std::env::var_os("DS_NATIVE_STORE");
-    STAMP_ENABLED.store(store.is_some(), Relaxed);
+    STAMP_ENABLED.store(store.as_ref().is_some_and(|path| !path.is_empty()), Relaxed);
     let (Some(store), Some(input)) = (store, std::env::var_os("DS_NATIVE_INPUT")) else {
         return Ok(None);
     };
@@ -48,7 +48,7 @@ pub(in crate::gpu) fn enabled() -> bool {
 }
 
 pub(crate) fn stamp_enabled() -> bool {
-    STAMP_ENABLED.load(Relaxed)
+    STAMP_ENABLED.load(Relaxed) && crate::gpu::tune::native_pass() != 0
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

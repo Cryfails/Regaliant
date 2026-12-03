@@ -644,8 +644,7 @@ pub(super) fn unit_high(high: usize) {
     });
 }
 
-pub(super) fn render(out: &mut String, view: Option<u32>, flips: usize, score: &Score) {
-    let view = view.map_or_else(|| "unavailable".into(), |n| n.to_string());
+pub(super) fn render_account(out: &mut String, view: &str, score: &Score, submissions: packet::SubmissionStatus) -> (u64, u64, u64, bool) {
     let load = |value: &AtomicU64| value.load(Acquire);
     let matched = load(&score.matched);
     let unique = load(&score.seen);
@@ -653,16 +652,28 @@ pub(super) fn render(out: &mut String, view: Option<u32>, flips: usize, score: &
     let foreign = load(&score.foreign);
     let missing = matched.saturating_sub(unique);
     let pending = load(&score.active_recordings);
-    let batches_lost = super::packet::rres_batch_losses(score.epoch);
+    let packet::SubmissionStatus { losses: batches_lost, in_flight } = submissions;
     let lost = load(&score.lost) + unique.saturating_sub(matched) + batches_lost;
     let refused = load(&score.refused);
     let resolved = load(&score.resolved);
     let members = load(&score.visits);
-    let _ = writeln!(out, "NPASS RRES_BATCH_LOSS label=W2 view={view} batches={batches_lost}");
+    let _ = writeln!(out, "NPASS RRES_BATCH_LOSS label=W2 view={view} batches={batches_lost} in_flight={in_flight}");
     let _ = writeln!(
         out,
-        "NPASS RRES_ACCOUNT label=W2 view={view} matched={matched} part_members={members} unique_seen={unique} repeat_attempts={repeats} foreign={foreign} missing={missing} pending={pending} lost={lost} first_refused={refused} resolved={resolved}"
+        "NPASS RRES_ACCOUNT label=W2 view={view} matched={matched} part_members={members} unique_seen={unique} repeat_attempts={repeats} foreign={foreign} missing={missing} pending={pending} lost={lost} in_flight={in_flight} first_refused={refused} resolved={resolved}"
     );
+    let reconciled = matched > 0
+        && matched == unique
+        && unique == refused + resolved
+        && members == unique + repeats + foreign
+        && foreign + missing + pending + lost + in_flight == 0;
+    (matched, members, resolved, reconciled)
+}
+
+pub(super) fn render(out: &mut String, view: Option<u32>, flips: usize, score: &Score, submissions: packet::SubmissionStatus) {
+    let view = view.map_or_else(|| "unavailable".into(), |n| n.to_string());
+    let load = |value: &AtomicU64| value.load(Acquire);
+    let (matched, members, resolved, reconciled) = render_account(out, &view, score, submissions);
     for d in score.duplicates.iter().filter_map(Detail::read) {
         let MemberId {
             producer,
@@ -694,11 +705,6 @@ pub(super) fn render(out: &mut String, view: Option<u32>, flips: usize, score: &
             u8::from(cause != "missing")
         );
     }
-    let reconciled = matched > 0
-        && matched == unique
-        && unique == refused + resolved
-        && members == unique + repeats + foreign
-        && foreign + missing + pending + lost == 0;
     score.routes.render(out, &view, matched, reconciled);
     score.direct.render(
         out,

@@ -818,11 +818,16 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
         let mem = super::memory::report(window.label, window.epoch);
         super::packet::stop();
         super::rres_w2::stop();
+        let submissions = if rres_label(window.label) || window.w2.is_some() {
+            super::packet::rres_submission_status(window.epoch)
+        } else {
+            Default::default()
+        };
         let packet_tallies_complete = !packet_label(window.label) || super::packet::tallies_complete(window.epoch);
-        let mut result = window.render(eligible, entered, closed, packet_tallies_complete);
+        let mut result = window.render(eligible, entered, closed, packet_tallies_complete, submissions);
         let scored = (LAST.load(Ordering::Relaxed) != 0 && flightrec::accepted_sequence() >= LAST.load(Ordering::Relaxed))
             .then_some(window.intervals).unwrap_or(0);
-        if let Some(score) = &window.w2 { super::rres_w2::render(&mut result, window.options.view, scored, score); }
+        if let Some(score) = &window.w2 { super::rres_w2::render(&mut result, window.options.view, scored, score, submissions); }
         if window.meter_edges && window.label == "A" { control.oldcore_price.base = oldcore::cpu_per_flip(scored); }
         if window.options.oldcore_time == oldcore::Mode::Match { control.oldcore_price.matched = oldcore::cpu_per_flip(scored); }
         oldcore::stop();
@@ -864,8 +869,8 @@ fn share_value(value: Option<f64>) -> String {
 }
 
 impl Window {
-    fn render(&self, eligible: u64, entered: u64, closed: u64, packet_tallies_complete: bool) -> String {
-        self.render_with_edges(eligible, entered, closed, packet_tallies_complete, flightrec::accepted, flightrec::presentation, cut)
+    fn render(&self, eligible: u64, entered: u64, closed: u64, packet_tallies_complete: bool, submissions: super::packet::SubmissionStatus) -> String {
+        self.render_with_edges(eligible, entered, closed, packet_tallies_complete, submissions, flightrec::accepted, flightrec::presentation, cut)
     }
 
     fn render_with_edges(
@@ -874,6 +879,7 @@ impl Window {
         entered: u64,
         closed: u64,
         packet_tallies_complete: bool,
+        submissions: super::packet::SubmissionStatus,
         accepted_flip: impl Fn(u64) -> Option<flightrec::AcceptedFlip>,
         presentation: impl Fn(u64) -> Option<flightrec::PresentedFlip>,
         cut: impl Fn(u64) -> Option<[u64; CUT_FIELDS]>,
@@ -908,7 +914,7 @@ impl Window {
         // still has its own availability and coherence fields below.
         // Keep the level-0 short-window report's original completeness value.
         let mut complete = (self.level != 0 || self.intervals != SHORT_INTERVALS)
-            && left_guard && right_guard && packet_tallies_complete;
+            && left_guard && right_guard && packet_tallies_complete && submissions.in_flight == 0;
         for j in 1..=self.intervals {
             let accept = accepted[j + 1].map_or(0, |edge| edge.sequence);
             let display = shown[j + 1].map_or(0, |edge| edge.ordinal);
@@ -1088,7 +1094,7 @@ impl Window {
                     self.origin.map(|_| first + 1..last + 1), complete);
             }
             if rres_label(self.label) {
-                super::rres_w::render(&mut out, self.label, self.options.view, intervals);
+                super::rres_w::render(&mut out, self.label, self.options.view, intervals, submissions);
             }
         }
         super::packet::render_memory(&mut out, self.label, self.level);
@@ -1238,16 +1244,19 @@ mod tests {
             cuts[sequence as usize % CUT_SLOTS].write(sequence, fields);
         }
         let read = |sequence| cuts[sequence as usize % CUT_SLOTS].read(sequence);
-        let report = window.render_with_edges(0, 0, 0, true, edges, shown, read);
+        let report = window.render_with_edges(0, 0, 0, true, Default::default(), edges, shown, read);
         let header = report.lines().next().unwrap();
         assert!(header.contains("shown=129 intervals=128 frame_ticks=1280"));
         assert!(header.contains("complete=1"));
         assert_eq!(report.lines().filter(|line| line.starts_with("NPASS FLIP ")).count(), 128);
-        let unfinished = window.render_with_edges(0, 0, 0, false, edges, shown, read);
+        let unfinished = window.render_with_edges(0, 0, 0, false, Default::default(), edges, shown, read);
+        assert!(unfinished.lines().next().unwrap().contains("complete=0"));
+        let submissions = super::super::packet::SubmissionStatus { losses: 0, in_flight: 1 };
+        let unfinished = window.render_with_edges(0, 0, 0, true, submissions, edges, shown, read);
         assert!(unfinished.lines().next().unwrap().contains("complete=0"));
 
         let missing_guard = |ordinal| (ordinal != after + 131).then(|| shown(ordinal)).flatten();
-        let report = window.render_with_edges(0, 0, 0, true, edges, missing_guard, read);
+        let report = window.render_with_edges(0, 0, 0, true, Default::default(), edges, missing_guard, read);
         assert!(report.lines().next().unwrap().contains("complete=0"));
     }
 

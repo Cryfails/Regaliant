@@ -420,7 +420,7 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, si
     {
         counter.store(0, Relaxed);
     }
-    for counter in totals.reach.counters().into_iter().chain(&totals.chunk).chain(&totals.next).chain(&totals.settle).chain(&totals.gaps) { counter.store(0, Relaxed); }
+    for counter in totals.reach.counters().into_iter().chain(&totals.chunk).chain(&totals.next).chain(&totals.settle).chain(&totals.gaps).chain(&totals.parts) { counter.store(0, Relaxed); }
     totals.k2.reset(epoch);
     for (hits, rva) in &pool.loss { hits.store(0, Relaxed); rva.store(0, Relaxed); }
     for check in pool.checks.iter().chain(&pool.header_checks) { check.store(0, Relaxed); }
@@ -2230,6 +2230,7 @@ struct Totals {
     chunk: [AtomicU64; ChunkEvent::COUNT],
     next: [AtomicU64; 2],
     warm_slots: [AtomicU64; 2],
+    parts: [AtomicU64; 13],
     k2: K2Totals,
     opened: AtomicU64,
     sealed: AtomicU64,
@@ -2563,6 +2564,53 @@ impl ChunkEvent {
     const COUNT: usize = Self::MainCp as usize + 1;
 }
 
+// WD-PARTOWN section 2f defines thirteen scalar counters.
+#[derive(Clone, Copy)]
+struct PartCount {
+    hint: DrawHint,
+    worker: bool,
+    members: u64,
+}
+
+struct PartCensus {
+    open: Option<PartCount>,
+    count: [u64; 13],
+}
+
+impl PartCensus {
+    const fn new() -> Self { Self { open: None, count: [0; 13] } }
+
+    fn same_walk(&self, hint: DrawHint) -> bool {
+        self.open.is_some_and(|part| {
+            let first = part.hint;
+            first.owner == hint.owner && first.slot == hint.slot && first.serial == hint.serial
+                && first.epoch == hint.epoch
+        })
+    }
+
+    fn record(&mut self, hint: DrawHint, worker: bool, recording_start: bool, run_cut: bool) {
+        if !self.same_walk(hint) {
+            self.close();
+            self.open = Some(PartCount { hint, worker, members: 0 });
+            self.count[10] += u64::from(recording_start);
+            self.count[11] += u64::from(run_cut);
+        }
+        self.open.as_mut().unwrap().members += 1;
+    }
+
+    fn close(&mut self) {
+        let Some(part) = self.open.take() else { return; };
+        self.count[0] += 1;
+        let main = usize::from(!part.worker);
+        self.count[1 + main] += 1;
+        self.count[3 + main] += part.members;
+        let bucket = match part.members {
+            1 => 5, 2..=4 => 6, 5..=16 => 7, 17..=64 => 8, _ => 9,
+        };
+        self.count[bucket] += 1;
+    }
+}
+
 struct Current {
     origin: Option<Origin>,
     reach: [Cell<u64>; ReachEvent::DoubleClaims as usize + 1],
@@ -2571,6 +2619,7 @@ struct Current {
     lookup: Cell<[u64; 8]>,
     next_part: Cell<Option<NextPart>>,
     next_counts: Cell<[u64; 2]>,
+    parts: std::cell::RefCell<PartCensus>,
     #[cfg(test)]
     next_enabled: Cell<bool>,
     epoch: u64,
@@ -2580,7 +2629,7 @@ impl Current {
     const fn empty() -> Self {
         Self { origin: None, reach: [const { Cell::new(0) }; ReachEvent::DoubleClaims as usize + 1],
             chunk: [const { Cell::new(0) }; ChunkEvent::COUNT], last_replay_slot: Cell::new(None),
-            lookup: Cell::new([0; 8]), next_part: Cell::new(None), next_counts: Cell::new([0; 2]), epoch: 0,
+            lookup: Cell::new([0; 8]), next_part: Cell::new(None), next_counts: Cell::new([0; 2]), parts: std::cell::RefCell::new(PartCensus::new()), epoch: 0,
             #[cfg(test)] next_enabled: Cell::new(true) }
     }
 
@@ -2646,10 +2695,26 @@ impl Current {
             }
         } else if !sealed.start_seen.swap(true, Relaxed) {
             self.chunk_event(ChunkEvent::MainCp);
+            let walk = unsafe { (*slot.walk.get()).assume_init_ref() };
+            self.parts.borrow_mut().count[12] += walk.count as u64;
         }
     }
 
-    fn flush(self) {
+    fn note_part(&self, hint: DrawHint, worker: bool, command_index: usize) {
+        let Some(origin) = &self.origin else { return; };
+        if hint.owner != Arc::as_ptr(&origin.batch) as usize { return; }
+        let mut parts = self.parts.borrow_mut();
+        let cut = if hint.member != 0 && !parts.same_walk(hint) {
+            let slot = &origin.batch.pool.slots[hint.slot];
+            let members = unsafe { &*slot.members.get() };
+            let before = unsafe { members[hint.member - 1].assume_init_ref() };
+            let after = unsafe { members[hint.member].assume_init_ref() };
+            before.run == after.run
+        } else { false };
+        parts.record(hint, worker, worker && command_index == 0, cut);
+    }
+
+    fn flush(mut self) {
         let Some(pool) = self.origin.as_ref().map(|origin| origin.batch.pool.as_ref()).or_else(|| POOL.get().map(Arc::as_ref)) else { return; };
         if epoch() != self.epoch { return; }
         pool.totals.reach.fold(&self.reach);
@@ -2662,6 +2727,11 @@ impl Current {
             if count != 0 { total.fetch_max(count, Relaxed); }
         }
         for (total, count) in profile.rehash.iter().zip([first, first_ticks, replay, replay_ticks]) {
+            if count != 0 { total.fetch_add(count, Relaxed); }
+        }
+        let parts = self.parts.get_mut();
+        parts.close();
+        for (total, count) in pool.totals.parts.iter().zip(parts.count) {
             if count != 0 { total.fetch_add(count, Relaxed); }
         }
         for (total, count) in pool.totals.next.iter().zip(self.next_counts.get()) {
@@ -2698,6 +2768,7 @@ fn mark_current_replay() {
         if let Some(origin) = &mut current.origin { origin.replay = true; }
         current.last_replay_slot.set(None);
         current.next_part.set(None);
+        current.parts.get_mut().close();
     });
 }
 
@@ -3244,17 +3315,22 @@ pub(in crate::gpu) fn begin_draw(at: u64, worker: bool, command: impl FnOnce() -
     let active = epoch();
     if active == 0 { return None; }
     let cost = PacketTimer::start(Phase::PacketBegin, active);
-    let (hint, legacy) = with_draw(at, DrawLookup::Begin { worker }, None,
-        |hit| (hit.member.consumed.load(Acquire) == 0).then_some((hit.hint, hit.walk.legacy_reads))).flatten()?;
-    let draw_hint = (!legacy).then_some(hint);
-    let current = Lower { at, draw_hint, compared: false, operands: None, initiator: None, decoded: None, bind: [Bind::Absent; 2] };
-    let scope = DrawScope(LOWER.with(|lower| lower.replace(Some(current))));
+    let (hint, legacy, unconsumed) = with_draw(at, DrawLookup::Begin { worker }, None,
+        |hit| (hit.hint, hit.walk.legacy_reads, hit.member.consumed.load(Acquire) == 0))?;
+    let scope = unconsumed.then(|| {
+        let draw_hint = (!legacy).then_some(hint);
+        let current = Lower { at, draw_hint, compared: false, operands: None, initiator: None,
+            decoded: None, bind: [Bind::Absent; 2] };
+        DrawScope(LOWER.with(|lower| lower.replace(Some(current))))
+    });
     drop(cost);
 
-    if hint.member == 0 {
-        CURRENT.with_borrow(|current| current.note_chunk_start(hint, command));
-    }
-    Some(scope)
+    let command_index = if worker { command() } else { 0 };
+    CURRENT.with_borrow(|current| {
+        current.note_part(hint, worker, command_index);
+        if hint.member == 0 && unconsumed { current.note_chunk_start(hint, || command_index); }
+    });
+    scope
 }
 
 pub(in crate::gpu) fn lower_active() -> bool {
@@ -3849,6 +3925,9 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, compariso
     render_bindings(pool, label, out);
     totals.reach.render(label, out);
     render_chunks(out, label, totals, crate::gpu::tune::chunk_steal());
+    let [parts, parts_worker, parts_main_cp, members_worker, members_main_cp, m1, m2_4, m5_16, m17_64,
+        m65_up, parts_at_recording_start, runs_cut, main_cp_walk_members] = totals.parts.each_ref().map(load);
+    let _ = writeln!(out, "NPASS PACKET_PART label={label} parts={parts} parts_worker={parts_worker} parts_main_cp={parts_main_cp} members_worker={members_worker} members_main_cp={members_main_cp} m1={m1} m2_4={m2_4} m5_16={m5_16} m17_64={m17_64} m65_up={m65_up} parts_at_recording_start={parts_at_recording_start} runs_cut={runs_cut} main_cp_walk_members={main_cp_walk_members}");
     let [next_index_hits, fallbacks] = totals.next.each_ref().map(load);
     let _ = writeln!(out, "NPASS PACKET_NEXT label={label} next_index_hits={next_index_hits} fallbacks={fallbacks}");
     let [clusters, cluster_bytes, cluster_members] = totals.settle.each_ref().map(load);
@@ -5139,6 +5218,48 @@ mod tests {
             assert_eq!(pages.pages[0].load(Relaxed), 7);
             pool.release(id);
         }).unwrap();
+    }
+
+    #[test]
+    fn np12_part_buckets() {
+        let mut census = PartCensus::new();
+        for (serial, size) in [1, 2, 4, 5, 16, 17, 64, 65].into_iter().enumerate() {
+            for member in 0..size {
+                let hint = DrawHint { owner: 1, slot: 1, serial: serial as u64, epoch: 2, member };
+                census.record(hint, serial < 7, member == 0 && serial < 7, member == 0 && serial == 6);
+            }
+        }
+        census.close();
+        assert_eq!(census.count, [8, 7, 1, 109, 65, 1, 2, 2, 2, 1, 7, 1, 0]);
+
+        let pool = Arc::new(Pool::new());
+        let mut pending = PendingBatch::default();
+        add_worker_walk(&pool, &mut pending, 57, 0x3000, 8);
+        let batch = pending.publish(&pool);
+        let origin = fixture_origin(&batch);
+        let note = |at, worker, index| {
+            let hint = with_current_draw(at, FIXTURE_EPOCH, DrawLookup::Begin { worker }, None,
+                |_, walk, _| Ok(walk.hash), |hit| hit.hint).unwrap();
+            CURRENT.with_borrow(|current| {
+                current.note_part(hint, worker, index);
+                if hint.member == 0 { current.note_chunk_start(hint, || index); }
+            });
+        };
+        let main = origin.worker();
+        note(0x3000, false, 0);
+        drop(main);
+        let worker = Origin { chunk: Some(WorkerChunk { from: 0x3000, to: 0x3050, first_command: 0, commands: 3 }),
+            ..origin.clone() };
+        let first = worker.worker();
+        note(0x3014, true, 0);
+        extend_worker_chunk(0x3028, 0x3064, 1, 3);
+        note(0x3028, true, 1);
+        drop(first);
+        let second = worker.worker();
+        note(0x303c, true, 0);
+        drop(second);
+        assert_eq!(pool.totals.parts.each_ref().map(|c| c.load(Relaxed)),
+            [3, 2, 1, 3, 1, 2, 1, 0, 0, 0, 2, 2, 8]);
     }
 
     #[test]

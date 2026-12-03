@@ -4633,18 +4633,17 @@ impl RecRef {
 
 /// The item runs' counts on the walk's and the executor's side (`shadow::item_runs`): the walk's
 /// members, the executor's over their run's first, those checked the same as the full path's and
-/// unlike it, and members the executor ran as any dispatch; then the same four for draws
-/// (`Run::draw_member`: drawn over their run's first, checked alike, unlike, drawn as any draw).
-static ITEM_RUNS_X: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+/// unlike it, and members the executor ran as any dispatch.
+static ITEM_RUNS_X: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 /// The records' thread's counts and these at the last report.
-static ITEM_RUNS_PREV: parking_lot::Mutex<[u64; 19]> = parking_lot::Mutex::new([0; 19]);
+static ITEM_RUNS_PREV: parking_lot::Mutex<[u64; 15]> = parking_lot::Mutex::new([0; 15]);
 
 /// The item runs' report (`shadow::item_runs`): a flip's counts in the last `fl` flips.
 fn item_runs_report(fl: f64) {
     let r = &super::shadow::ITEM_RUN_REC;
-    let now: [u64; 19] = std::array::from_fn(|i| if i < 10 { r[i].load(Ordering::Relaxed) } else { ITEM_RUNS_X[i - 10].load(Ordering::Relaxed) });
+    let now: [u64; 15] = std::array::from_fn(|i| if i < 10 { r[i].load(Ordering::Relaxed) } else { ITEM_RUNS_X[i - 10].load(Ordering::Relaxed) });
     let mut prev = ITEM_RUNS_PREV.lock();
-    let d: [f64; 19] = std::array::from_fn(|i| now[i].saturating_sub(prev[i]) as f64 / fl.max(1.0));
+    let d: [f64; 15] = std::array::from_fn(|i| now[i].saturating_sub(prev[i]) as f64 / fl.max(1.0));
     *prev = now;
     if super::shadow::item_runs_census() {
         if let Some(m) = super::shadow::ITEM_RUNS_BY_PROG.lock().take() {
@@ -4654,7 +4653,7 @@ fn item_runs_report(fl: f64) {
             crate::info!("native exec: item runs by program, a flip in the last {fl:.0} flips, the most refused: {}", top.join("; "));
         }
     }
-    crate::info!("native exec: item runs, a flip in the last {fl:.0} flips: the records' thread {:.0} members, {:.0} runs begun; no member for the shape {:.1}, a failed read {:.1}, a written resource {:.1}, an image {:.1}, a format {:.1}, a buffer outside {:.1}; checked {:.0} as the whole writer's, {:.1} unlike it; the walk's members {:.0}; the executor's {:.0} over their run's first (checked {:.0} as the full path's, {:.1} unlike it), {:.1} run as any dispatch; the draws' members {:.0} drawn over their run's first (checked {:.0} as the full path's, {:.1} unlike it), {:.1} drawn as any draw", d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15], d[16], d[17], d[18]);
+    crate::info!("native exec: item runs, a flip in the last {fl:.0} flips: the records' thread {:.0} members, {:.0} runs begun; no member for the shape {:.1}, a failed read {:.1}, a written resource {:.1}, an image {:.1}, a format {:.1}, a buffer outside {:.1}; checked {:.0} as the whole writer's, {:.1} unlike it; the walk's members {:.0}; the executor's {:.0} over their run's first (checked {:.0} as the full path's, {:.1} unlike it), {:.1} run as any dispatch", d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11], d[12], d[13], d[14]);
 }
 
 /// Records gathered before they go to the grave's thread (`Run::grave_flush`; at every flip too).
@@ -4679,24 +4678,6 @@ struct MemberTpl {
     queue: u32,
     wb: Vec<(u64, u64)>,
     placed: Option<Vec<u32>>,
-}
-
-/// An item run of draws as the executor drew its last (`Run::draw_member`,
-/// `shadow::item_runs_draws`): its run, its pipeline's key, the op it ran as and its queue,
-/// whether its stages store and whether it was noted as writing its depth target, its vertex
-/// stage's words as its first placed them (taken from the executor's last record when its first
-/// member comes), and its last draw's pixel stage as it came in (its words before its T#s were read
-/// again and placed): a member whose pixel stage's words are these draws with the executor's last
-/// pixel record as it is.
-struct DrawTpl {
-    run: u64,
-    key: u64,
-    op_n: u64,
-    queue: u32,
-    writes: bool,
-    depth_written: bool,
-    vs_placed: Option<Vec<u32>>,
-    ps_in: Option<Vec<u32>>,
 }
 
 /// A dispatch as the executor runs it.
@@ -9040,11 +9021,9 @@ struct Run {
     prev_draw: bool,
     /// The buffers shared records are placed in (`RecRef::into_vec_in`): a draw's two stages.
     rec_bufs: [Vec<u32>; 2],
-    /// The ops run so far (`run_op`), the item run whose dispatch ran last (`dispatch_member`) and
-    /// the one whose draw did (`draw_member`).
+    /// The ops run so far (`run_op`) and the item run whose dispatch ran last (`dispatch_member`).
     op_n: u64,
     member_tpl: Option<MemberTpl>,
-    draw_tpl: Option<DrawTpl>,
     /// Records the executor is done with (`RecRef::into_vec_in`), sent to be dropped on a thread
     /// of their own (`grave_flush`); `DS_NATIVE_GRAVE=0`: dropped here.
     grave: Vec<std::sync::Arc<super::shadow::PreRec>>,
@@ -13132,7 +13111,16 @@ impl Run {
     /// runs as any dispatch. With `check` the full path's words beside it, taken where they differ.
     fn dispatch_member(&mut self, mut d: Disp) -> Result<Result<(), String>, Disp> {
         let run = d.rec.pre.run;
-        let ok = self.member_tpl.as_ref().is_some_and(|t| t.run == run && t.op_n + 1 == self.op_n && t.queue == self.cur_queue) && d.cond.is_none() && d.snap.is_none() && matches!(d.groups, Groups::Direct(_)) && order_watch().is_none() && !trace_read() && !skipped_prog(d.prog.hash);
+        let after = self.member_tpl.as_ref().is_some_and(|t| t.run == run && t.op_n + 1 == self.op_n && t.queue == self.cur_queue);
+        // (Right after its first: its words as placed are the executor's last, taken now whatever
+        // follows, so that a member run whole keeps its run.)
+        if after && self.member_tpl.as_ref().is_some_and(|t| t.placed.is_none()) {
+            let placed = self.rec_bufs[0].clone();
+            if let Some(t) = self.member_tpl.as_mut() {
+                t.placed = Some(placed);
+            }
+        }
+        let ok = after && d.cond.is_none() && d.snap.is_none() && matches!(d.groups, Groups::Direct(_)) && order_watch().is_none() && !trace_read() && !skipped_prog(d.prog.hash);
         if !ok {
             return Err(d);
         }
@@ -13142,13 +13130,6 @@ impl Run {
         };
         if !self.pipes.get(&key).is_some_and(|p| p.is_some()) {
             return Err(d);
-        }
-        // (Its first just ran: its words as placed are the executor's last.)
-        if self.member_tpl.as_ref().is_some_and(|t| t.placed.is_none()) {
-            let placed = self.rec_bufs[0].clone();
-            if let Some(t) = self.member_tpl.as_mut() {
-                t.placed = Some(placed);
-            }
         }
         let pre = d.rec.pre.clone();
         let Some(m) = pre.member.as_deref() else { return Err(d) };
@@ -13556,239 +13537,7 @@ impl Run {
         Ok(())
     }
 
-    /// A run's draw member (`shadow::item_runs_draws`) right after its run's last draw: its vertex
-    /// stage over its first's words as placed, its own words over them and its own buffers placed;
-    /// its pixel stage the executor's last when its words came in as the last draw's did; the
-    /// pipeline, the targets and their views the last draw's. No T#s read again, no image classes,
-    /// key, placement, preparation or views per member. Given back (`Err`) to the full path when it
-    /// is not one.
-    #[allow(clippy::result_large_err)]
-    fn draw_member(&mut self, mut d: DrawOp) -> Result<Result<(), String>, DrawOp> {
-        let t0 = Tick::now();
-        let run = d.vs.2.pre.run;
-        let q = self.ex.gq;
-        let (key, take_placed, depth_noted) = {
-            let Some(t) = self.draw_tpl.as_ref() else { return Err(d) };
-            let ps_same = match (&d.ps, &t.ps_in) {
-                (None, None) => true,
-                (Some(x), Some(w)) => x.2.words() == &w[..],
-                _ => false,
-            };
-            let ok = t.run == run
-                && t.op_n + 1 == self.op_n
-                && t.queue == q
-                && !t.writes
-                && ps_same
-                && d.cond.is_none()
-                && d.snap.is_none()
-                && d.wb.is_empty()
-                && d.xdump.is_none()
-                && !trace_read()
-                && !depth_bisect_on()
-                && trace_depth() == 0
-                && !stencil_probe_on()
-                && indirect_log_flip() == 0
-                && !guard_read()
-                && order_watch().is_none()
-                && self.prev_draw
-                && self.last_tgt.as_ref().is_some_and(|c| c.0 == d.plan.colors && c.1 == d.plan.depth);
-            if !ok {
-                return Err(d);
-            }
-            (t.key, t.vs_placed.is_none(), t.depth_written)
-        };
-        // (The pipeline's key the last draw's: its stages' programs and classes, and the plan's parts
-        // the key is made of, the same.)
-        let p = &d.plan;
-        let key_same = self.last_gfx_key.as_ref().is_some_and(|(l, k)| *k == key && l.2 == d.vs.0.id && l.3 == d.ps.as_ref().map(|x| x.0.id) && l.4 == p.desc && l.5 == p.ps && l.6 == p.vs_wave64 && l.7 == p.base_instance);
-        if !key_same || !self.gfx.get(&key).is_some_and(|g| g.is_some()) {
-            return Err(d);
-        }
-        // (Its first just drew: its vertex stage's words as placed are the executor's last.)
-        if take_placed {
-            let placed = self.rec_bufs[0].clone();
-            if let Some(t) = self.draw_tpl.as_mut() {
-                t.vs_placed = Some(placed);
-            }
-        }
-        let pre = d.vs.2.pre.clone();
-        let Some(m) = pre.member.as_deref() else { return Err(d) };
-        let t_key = Tick::now();
-        let mut rec = std::mem::take(&mut self.rec_bufs[0]);
-        {
-            let placed: &[u32] = self.draw_tpl.as_ref().and_then(|t| t.vs_placed.as_deref()).unwrap_or(&[]);
-            let words = d.vs.2.words();
-            let fits = placed.len() == words.len() && m.words.iter().all(|&(a, b)| a <= b && b as usize <= words.len()) && d.vs.2.srcs().loads.iter().all(|&(at, _, n)| (at + n) as usize <= words.len());
-            if !fits {
-                self.rec_bufs[0] = rec;
-                return Err(d);
-            }
-            rec.clear();
-            rec.extend_from_slice(placed);
-            for &(a, b) in &m.words {
-                rec[a as usize..b as usize].copy_from_slice(&words[a as usize..b as usize]);
-            }
-            // (Every load's words as the executor patched them before it ran, not only its own.)
-            for &(at, _, n) in &d.vs.2.srcs().loads {
-                rec[at as usize..(at + n) as usize].copy_from_slice(&words[at as usize..(at + n) as usize]);
-            }
-        }
-        if !m.res.is_empty() {
-            if let Err(e) = self.ex.place_res(d.vs.1, &d.vs.0.plan, &mut rec, &m.res) {
-                self.rec_bufs[0] = rec;
-                return Ok(Err(e));
-            }
-        }
-        // (`check`: both stages' words as the full path makes them, taken where they differ.)
-        if super::shadow::item_runs() == 2 {
-            if continuous() && !d.vs.0.layout.handles.is_empty() {
-                self.redo_tsharps(d.vs.1, &mut d.vs.2, d.snap);
-            }
-            let mut full = d.vs.2.words().to_vec();
-            let mut unlike = 0usize;
-            if self.ex.place(d.vs.1, &d.vs.0.plan, &mut full).is_ok() && full.len() == rec.len() {
-                let differ: Vec<usize> = (0..rec.len()).filter(|&i| rec[i] != full[i]).collect();
-                if !differ.is_empty() {
-                    unlike += 1;
-                    let k = ITEM_RUNS_X[7].load(Ordering::Relaxed);
-                    if k < 24 {
-                        let at: Vec<String> = differ.iter().take(6).map(|&i| format!("@{i} {:#x} (full {:#x})", rec[i], full[i])).collect();
-                        crate::info!("native exec: item runs: a draw member's vertex stage {:016x} at flip {} unlike the full path's words (taken instead): {} words [{}]; its own words {:?}, resources {:?}", d.vs.0.hash, self.flips, differ.len(), at.join(", "), m.words, m.res);
-                    }
-                    rec.clear();
-                    rec.extend_from_slice(&full);
-                }
-            }
-            if let Some(ps) = d.ps.as_mut() {
-                if continuous() && !ps.0.layout.handles.is_empty() {
-                    self.redo_tsharps(ps.1, &mut ps.2, d.snap);
-                }
-                let mut full = ps.2.words().to_vec();
-                if self.ex.place(ps.1, &ps.0.plan, &mut full).is_ok() && full != self.rec_bufs[1] {
-                    unlike += 1;
-                    let k = ITEM_RUNS_X[7].load(Ordering::Relaxed);
-                    if k < 24 {
-                        let last = &self.rec_bufs[1];
-                        let differ: Vec<usize> = (0..full.len().min(last.len())).filter(|&i| last[i] != full[i]).collect();
-                        let at: Vec<String> = differ.iter().take(6).map(|&i| format!("@{i} {:#x} (full {:#x})", last[i], full[i])).collect();
-                        crate::info!("native exec: item runs: a draw member's pixel stage {:016x} at flip {} unlike the full path's words (taken instead): {} words of {} against {} [{}]", ps.0.hash, self.flips, differ.len(), full.len(), last.len(), at.join(", "));
-                    }
-                    if !ps.0.layout.handles.is_empty() {
-                        if let Err(e) = self.img.prepare(&mut self.ex, &ps.0.layout, &full, ps.0.hash) {
-                            self.rec_bufs[0] = rec;
-                            return Ok(Err(format!("ps {:016x}: its images: {e}", ps.0.hash)));
-                        }
-                    }
-                    self.rec_bufs[1] = full;
-                }
-            }
-            if unlike == 0 {
-                ITEM_RUNS_X[6].fetch_add(1, Ordering::Relaxed);
-            } else {
-                ITEM_RUNS_X[7].fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        let t_prep = Tick::now();
-        let p = &d.plan;
-        let (colors, depth) = match self.last_tgt.as_ref() {
-            Some(c) => (c.2, c.3),
-            None => {
-                self.rec_bufs[0] = rec;
-                return Err(d);
-            }
-        };
-        if let Some((s, _)) = &p.depth {
-            if let Err(e) = self.img.feed_depth(&mut self.ex, &s.key) {
-                self.rec_bufs[0] = rec;
-                return Ok(Err(format!("depth target's feed: {e}")));
-            }
-        }
-        let ds_clear = p.ds_clear.map(|(z, s, d, st)| {
-            let mut a = ash::vk::ImageAspectFlags::empty();
-            if z {
-                a |= ash::vk::ImageAspectFlags::DEPTH;
-            }
-            if s {
-                a |= ash::vk::ImageAspectFlags::STENCIL;
-            }
-            (a, d, st)
-        });
-        let targets = ::native::exec::Targets { colors, depth, extent: p.extent, ds_clear };
-        let t_tgt = Tick::now();
-        let Some(pipe) = self.gfx.get(&key).and_then(|g| g.as_ref()) else {
-            self.rec_bufs[0] = rec;
-            return Err(d);
-        };
-        self.ex.when = None;
-        {
-            let (vs, cq) = (d.vs.0.hash, self.cur_queue);
-            let ps = d.ps.as_ref().map_or(0, |x| x.0.hash);
-            self.img.note_frame_op(|| format!("draw vs {vs:016x} ps {ps:016x} queue {cq:#x}"));
-        }
-        self.ex.rec_loads = [std::mem::take(&mut d.vs_own_loads), std::mem::take(&mut d.ps_own_loads)];
-        self.ex.stencil_probe = false;
-        self.ex.draw_writes = false;
-        self.ex.draw_join = d.join;
-        let prec: Option<&[u32]> = if d.ps.is_some() { Some(&self.rec_bufs[1][..]) } else { None };
-        let r = self.ex.draw(pipe, &rec, prec, &targets, &p.dynamic, p.args);
-        let writer = d.ps.as_ref().map_or(d.vs.0.hash, |x| x.0.hash);
-        self.ex.checkpoint(writer, true);
-        let t_rec = Tick::now();
-        self.ex.draw_join = (false, None, None);
-        self.ex.when = None;
-        self.ex.rec_loads = [Vec::new(), Vec::new()];
-        self.rec_bufs[0] = rec;
-        if let Err(e) = r {
-            return Ok(Err(e));
-        }
-        // (Its colour targets were noted written by the run's last draw, with the same writer; its
-        // depth target where that draw did not note it.)
-        if !depth_noted {
-            if let Some((s, _)) = &p.depth {
-                if p.dynamic.z_write || p.ds_clear.is_some() {
-                    let k = self.img.resolved(&s.key);
-                    self.img.written.insert(k, writer);
-                    if let Some(t) = self.draw_tpl.as_mut() {
-                        t.depth_written = true;
-                    }
-                }
-            }
-        }
-        if let Some(t) = self.draw_tpl.as_mut() {
-            t.op_n = self.op_n;
-        }
-        self.stats.draw_parts[0] += t_key - t0;
-        self.stats.draw_parts[1] += t_prep - t_key;
-        self.stats.draw_parts[2] += t_tgt - t_prep;
-        self.stats.draw_parts[3] += t_rec - t_tgt;
-        drop(pre);
-        let DrawOp { vs: (_, _, RecRef { pre: vpre, .. }), ps, .. } = d;
-        if grave_on() {
-            self.grave.push(vpre);
-            if let Some((_, _, RecRef { pre: ppre, .. })) = ps {
-                self.grave.push(ppre);
-            }
-            if self.grave.len() >= GRAVE_BATCH {
-                self.grave_flush();
-            }
-        }
-        self.stats.draws += 1;
-        ITEM_RUNS_X[5].fetch_add(1, Ordering::Relaxed);
-        self.stats.t_draws += t0.elapsed();
-        Ok(Ok(()))
-    }
-
     fn draw(&mut self, mut d: DrawOp) -> Result<(), String> {
-        // (A run's member right after its run's last draw: over its first as placed, `draw_member`.)
-        if d.vs.2.pre.member.is_some() {
-            match self.draw_member(d) {
-                Ok(r) => return r,
-                Err(back) => d = back,
-            }
-        }
-        let (run, is_member) = (d.vs.2.pre.run, d.vs.2.pre.member.is_some());
-        // (A run's draw: its pixel stage's words as they came in, for the members after it.)
-        let ps_in = if run != 0 { d.ps.as_ref().map(|x| x.2.words().to_vec()) } else { None };
         if continuous() {
             // (The records and user data borrowed, not copied, a draw: `DrawOp`'s fields apart.)
             if !d.vs.0.layout.handles.is_empty() {
@@ -14139,12 +13888,10 @@ impl Run {
             let k = self.img.resolved(&s.key);
             self.img.written.insert(k, writer);
         }
-        let mut depth_written = false;
         if let Some((s, _)) = &p.depth {
             if p.dynamic.z_write || p.ds_clear.is_some() {
                 let k = self.img.resolved(&s.key);
                 self.img.written.insert(k, writer);
-                depth_written = true;
             }
         }
         self.rec_bufs[0] = vrec;
@@ -14153,25 +13900,6 @@ impl Run {
         }
         if self.grave.len() >= GRAVE_BATCH {
             self.grave_flush();
-        }
-        // (An item run's first: its members go over it, `draw_member`; a member drawn whole: its
-        // run goes on while its first's words are kept.)
-        if run != 0 {
-            let q = self.ex.gq;
-            if !is_member {
-                self.draw_tpl = Some(DrawTpl { run, key, op_n: self.op_n, queue: q, writes, depth_written, vs_placed: None, ps_in });
-            } else if let Some(t) = self.draw_tpl.as_mut().filter(|t| t.run == run && t.queue == q && t.vs_placed.is_some()) {
-                t.op_n = self.op_n;
-                t.key = key;
-                t.writes = writes;
-                t.depth_written = depth_written;
-                t.ps_in = ps_in;
-            } else {
-                self.draw_tpl = None;
-            }
-            if is_member {
-                ITEM_RUNS_X[8].fetch_add(1, Ordering::Relaxed);
-            }
         }
         self.stats.draws += 1;
         self.stats.t_draws += t0.elapsed();
@@ -14853,7 +14581,7 @@ fn run(rx: Receiver<Msg>) {
             Err(e) => crate::warn!("native exec: alone mode: no written-bit map ({e}): ranges written back as before"),
         }
     }
-    let mut r = Run { wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), gath_lanes: VecDeque::new(), dma_dirty: Pages::default(), imports: None, known: Vec::new(), look_floor: 0, label_due: Default::default(), pending_labels: BTreeMap::new(), label_rel: Default::default(), win_copy: Default::default(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), ab_phase: (0, 0, 0, Duration::ZERO), chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), op_n: 0, member_tpl: None, draw_tpl: None, grave: Vec::new(), grave_tx: None, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new() };
+    let mut r = Run { wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), gath_lanes: VecDeque::new(), dma_dirty: Pages::default(), imports: None, known: Vec::new(), look_floor: 0, label_due: Default::default(), pending_labels: BTreeMap::new(), label_rel: Default::default(), win_copy: Default::default(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), ab_phase: (0, 0, 0, Duration::ZERO), chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), op_n: 0, member_tpl: None, grave: Vec::new(), grave_tx: None, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new() };
     // (The pipelines kept from earlier runs started on the prebuild workers, NATIVE-DESIGN.md 8.1;
     // not with the translator's probe, whose spec they lack.)
     if alone() && prebuild_on() && super::prep::on() && probe_spec().is_none() {

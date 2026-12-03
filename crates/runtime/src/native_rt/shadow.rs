@@ -2148,8 +2148,9 @@ struct PreState {
     census: Option<Box<RecCensus>>,
     /// A flip listed in `list` (its chunk's hand-over stamped, `PreCmd::Flip`).
     flip_listed: bool,
-    /// The run at hand by stage kind (`item_runs`), the chains' values of the record being written
-    /// as a first, and `Writer::member`'s scratch list.
+    /// The run at hand by stage kind as `last` is (`item_runs`: dispatches' alone, the draws' stages
+    /// as members were not kept, NATIVE-TRIED.md 2026-12-03 night), the chains' values of the record
+    /// being written as a first, and `Writer::member`'s scratch list.
     run: [Option<RunTpl>; 4],
     tpl_links: Vec<u64>,
     member_vary: Vec<bool>,
@@ -2705,14 +2706,6 @@ pub(super) fn item_runs() -> u8 {
     })
 }
 
-/// `DS_NATIVE_ITEM_RUNS_DRAWS=1` with `item_runs`: the draws' stages written as run members too (the
-/// item draws' vertex stages: their user words and meshes differ by item, NATIVE-FINDINGS.md
-/// 2026-12-03 night); their records are whole, the walk and the executor take them as any.
-pub(super) fn item_runs_draws() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_NATIVE_ITEM_RUNS_DRAWS").ok().as_deref() == Some("1"))
-}
-
 /// The records' thread's item runs (`item_runs`): members made, runs begun (firsts), records no
 /// member by `NotMember` (shape, read, written, image, format, unplaced), checked members the same
 /// as the whole writer's and unlike it.
@@ -2820,7 +2813,7 @@ fn pre_record_rec(ps: &mut PreState, prog: &'static Prog, w: &'static Writer<'st
         return Ok(l.clone());
     }
     // (A member of the run at hand, `item_runs`; else this record begins a run.)
-    let runs = item_runs() > 0 && (kind == 0 || item_runs_draws());
+    let runs = item_runs() > 0 && kind == 0;
     let user = if runs {
         match member_rec(ps, prog, w, k, addr, user, n) {
             Ok(p) => {

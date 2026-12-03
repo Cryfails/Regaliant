@@ -91,7 +91,8 @@ fn enc_jmp(from: u64, to: u64) -> Option<[u8; 5]> {
 /// RBX keeps the guest register bank. RBP names the switched fiber, or zero
 /// if RSP already belongs to the thread or fiber's host stack.
 fn hook_stack_enter(
-    a: &mut iced_x86::code_asm::CodeAssembler, entry_offset: i32, site: Option<&hook_stack::Site>,
+    a: &mut iced_x86::code_asm::CodeAssembler, entry_offset: i32, allocator: u64,
+    native_gate: bool, site: Option<&hook_stack::Site>,
 ) -> Result<(), iced_x86::IcedError> {
     use crate::hle::libs::fiber::{OBJ_ALT_BASE, OBJ_ALT_TOP, OBJ_GUEST_RSP, hook_stack_tls};
     use iced_x86::code_asm::*;
@@ -99,6 +100,13 @@ fn hook_stack_enter(
     let tls = hook_stack_tls();
     let mut already_host = a.create_label();
     let mut ready = a.create_label();
+    // Native-only hooks already tested their own gate. Shared hooks can run
+    // independently of native pass, including in a prepared level-zero boot.
+    if !native_gate {
+        a.mov(rax, crate::gpu::native_pass::gate_address())?;
+        a.test(dword_ptr(rax), crate::gpu::native_pass::ADMISSION)?;
+        a.jz(already_host)?;
+    }
     a.mov(rax, qword_ptr(0x58).gs())?;
     a.mov(rax, qword_ptr(rax + tls.slot))?;
     a.mov(rbp, qword_ptr(rax + tls.fiber))?;
@@ -109,6 +117,15 @@ fn hook_stack_enter(
     a.jae(already_host)?;
     a.sub(rdx, qword_ptr(rax + tls.low))?;
     a.jb(already_host)?;
+
+    // A hook can be the first host call on a fiber, even if the lane was
+    // enabled after that fiber started. Provision its stack only on demand.
+    let mut allocated = a.create_label();
+    a.cmp(qword_ptr(rbp + OBJ_ALT_TOP as i32), 0)?;
+    a.jne(allocated)?;
+    a.mov(rsi, qword_ptr(rax + tls.run_rsp))?;
+    a.call(allocator)?;
+    a.set_label(&mut allocated)?;
 
     // Use the current top, which guest_callback lowers when the host stack
     // already has suspended frames. All switch bookkeeping goes on the host.
@@ -145,6 +162,40 @@ fn hook_stack_leave(a: &mut iced_x86::code_asm::CodeAssembler) -> Result<(), ice
     a.set_label(&mut ready)
 }
 
+// Cold path for a fiber's first hook. RSI points to the ds_fiber_switch
+// frame suspended by sceFiberRun. Its limit and base follow the FP word.
+// Borrow that thread stack solely for VirtualAlloc. No guest callback runs.
+fn hook_stack_allocator(at: u64) -> Result<Vec<u8>, iced_x86::IcedError> {
+    use iced_x86::code_asm::*;
+
+    let mut a = CodeAssembler::new(64)?;
+    a.mov(r12, rsp)?;
+    a.mov(r13, rdx)?; // entry headroom
+    a.mov(r14, qword_ptr(8).gs())?;
+    a.mov(r15, qword_ptr(0x10).gs())?;
+    a.mov(rsp, rsi)?;
+    a.mov(rax, qword_ptr(rsi + 16))?;
+    a.mov(qword_ptr(8).gs(), rax)?;
+    a.mov(rax, qword_ptr(rsi + 8))?;
+    a.mov(qword_ptr(0x10).gs(), rax)?;
+    let state = crate::cullread::vector_state();
+    crate::cullread::save_vector(&mut a, state)?;
+    a.mov(rcx, rbp)?;
+    a.sub(rsp, 32)?; // Win64 home space
+    a.mov(rax, crate::hle::libs::fiber::allocate_host_stack as *const () as u64)?;
+    a.call(rax)?;
+    a.add(rsp, 32)?;
+    crate::cullread::restore_vector(&mut a, state)?;
+    a.mov(rax, qword_ptr(0x10).gs())?;
+    a.mov(qword_ptr(rsi + 8), rax)?; // the thread stack may have grown
+    a.mov(rsp, r12)?;
+    a.mov(qword_ptr(8).gs(), r14)?;
+    a.mov(qword_ptr(0x10).gs(), r15)?;
+    a.mov(rdx, r13)?;
+    a.ret()?;
+    a.assemble(at)
+}
+
 pub struct Patcher<'a> {
     /// Host-writable view of the module image, indexed by module-relative vaddr.
     pub image: &'a mut [u8],
@@ -154,6 +205,7 @@ pub struct Patcher<'a> {
     pub tramp_base: u64,
     pub tramp: &'a mut [u8],
     pub tramp_used: usize,
+    pub(crate) hook_allocator: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -199,6 +251,15 @@ impl<'a> Patcher<'a> {
         self.tramp[self.tramp_used..self.tramp_used + code.len()].copy_from_slice(code);
         self.tramp_used = (self.tramp_used + code.len() + 15) & !15;
         Some(at)
+    }
+
+    fn prepare_hook_allocator(&mut self) -> Result<(), String> {
+        if self.hook_allocator.is_none() {
+            let at = self.tramp_base + self.tramp_used as u64;
+            let code = hook_stack_allocator(at).map_err(|e| format!("assemble stack allocator: {e}"))?;
+            self.hook_allocator = Some(self.emit_trampoline(&code).ok_or("trampoline space exhausted")?);
+        }
+        Ok(())
     }
 
     /// Generic rewrite of an FS-relative instruction: a 5-byte `jmp` to a
@@ -370,8 +431,13 @@ impl<'a> Patcher<'a> {
 
     fn hook_inner(&mut self, rel: u64, ranges: &[(u64, u64)], handler: u64, arg: u32, gate: Option<HookGate>, observe: bool) -> Result<u64, String> {
         let len = self.displaced_len(rel, ranges)?;
+        let stack_site = if crate::gpu::native_pass::requested_at_boot() {
+            self.prepare_hook_allocator()?;
+            Some(hook_stack::Site::new(rel))
+        } else {
+            None
+        };
         let tramp_at = self.tramp_base + self.tramp_used as u64;
-        let stack_site = crate::gpu::native_pass::requested_at_boot().then(|| hook_stack::Site::new(rel));
         let code = self.hook_code(rel, len, tramp_at, handler, arg, gate, observe, None, None, stack_site.as_deref())?;
         let trampoline = self.divert(rel, len, &code, tramp_at)?;
         if let Some(site) = stack_site {
@@ -382,6 +448,8 @@ impl<'a> Patcher<'a> {
 
     /// Builds and checks the whole group before changing any site.
     pub(crate) fn hook_group(&mut self, ranges: &[(u64, u64)], sites: &[GatedHook]) -> Result<(), (u64, String)> {
+        let Some(first) = sites.first() else { return Ok(()) };
+        self.prepare_hook_allocator().map_err(|e| (first.rva, e))?;
         let mut used = self.tramp_used;
         let mut prepared = Vec::with_capacity(sites.len());
         for (index, site) in sites.iter().enumerate() {
@@ -470,7 +538,10 @@ impl<'a> Patcher<'a> {
             a.pushfq()?;
             a.mov(rbx, rsp)?;
             // Both stack moves and the TEB updates are outside diversion timing.
-            hook_stack_enter(&mut a, frame + 17 * 8, stack_site)?;
+            if let Some(allocator) = self.hook_allocator {
+                hook_stack_enter(&mut a, frame + 17 * 8, allocator,
+                    matches!(gate, Some(HookGate::Word { .. })), stack_site)?;
+            }
             if arguments.is_some() {
                 a.mov(r12d, dword_ptr(rbx + 17 * 8))?;
             }
@@ -574,7 +645,9 @@ impl<'a> Patcher<'a> {
                 }
                 a.set_label(&mut inactive)?;
             }
-            hook_stack_leave(&mut a)?;
+            if self.hook_allocator.is_some() {
+                hook_stack_leave(&mut a)?;
+            }
             a.mov(rsp, rbx)?;
             a.popfq()?;
             for r in [rax, rcx, rdx, rbx] {
@@ -812,7 +885,7 @@ mod native_pass_diversion_tests {
         let mut trampoline = [0; 1024];
         let patcher = Patcher {
             image: &mut image, base: 0x1000, tls_slot_disp: 0, tramp_base: 0x2000,
-            tramp: &mut trampoline, tramp_used: 0,
+            tramp: &mut trampoline, tramp_used: 0, hook_allocator: Some(0x2800),
         };
         let code = patcher.hook_code(
             0, 6, 0x2000, 0x4000, 0,

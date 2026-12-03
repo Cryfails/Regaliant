@@ -13,7 +13,7 @@
 //! The title sizes fiber stacks for its own code (16 KiB for most job
 //! fibers), so HLE functions and the exception handler do not run on them:
 //! called on a fiber's own stack they move to a host stack owned by that
-//! fiber (`on_host_stack`, 1 MiB, allocated on first activation), and guest
+//! fiber (`on_host_stack`, 1 MiB, allocated on first use), and guest
 //! callbacks made from there return to the fiber's stack below the caller's
 //! frames (`guest_callback`). Both stacks belong to the fiber, so a fiber
 //! that switches away inside a callback can resume on any thread. The
@@ -197,6 +197,9 @@ pub fn on_fiber_stack() -> Option<u64> {
 /// fiber's own stack) on the fiber's host stack.
 pub unsafe fn on_host_stack<R, F: FnOnce() -> R>(fiber: u64, f: F) -> R {
     unsafe {
+        if *field(fiber, OBJ_ALT_BASE) == 0 {
+            allocate_host_stack(fiber);
+        }
         let base = *field(fiber, OBJ_ALT_BASE);
         let prev = *field(fiber, OBJ_GUEST_RSP);
         *field(fiber, OBJ_GUEST_RSP) = current_rsp();
@@ -207,7 +210,7 @@ pub unsafe fn on_host_stack<R, F: FnOnce() -> R>(fiber: u64, f: F) -> R {
 }
 
 #[cold]
-unsafe fn allocate_host_stack(fiber: u64) {
+pub(crate) unsafe extern "win64" fn allocate_host_stack(fiber: u64) {
     use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
     unsafe {
         let base = VirtualAlloc(std::ptr::null(), ALT_SIZE as usize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as u64;
@@ -220,7 +223,13 @@ unsafe fn allocate_host_stack(fiber: u64) {
 }
 
 #[cfg(test)]
-pub(crate) fn test_hook_stacks<R>(test: impl Fn(bool, (u64, u64)) -> R) -> (R, R) {
+pub(crate) fn test_hook_host_bounds() -> (usize, usize) {
+    let fiber = CURRENT.with(Cell::get);
+    unsafe { (*field(fiber, OBJ_ALT_BASE) as usize, *field(fiber, OBJ_ALT_TOP) as usize) }
+}
+
+#[cfg(test)]
+pub(crate) fn test_hook_stacks<R>(test: impl Fn(bool) -> R) -> (R, R) {
     use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
 
     const CONTEXT: usize = 16 * 1024;
@@ -234,8 +243,15 @@ pub(crate) fn test_hook_stacks<R>(test: impl Fn(bool, (u64, u64)) -> R) -> (R, R
     let mut object = [0_u64; 0x100 / 8];
     let fiber = object.as_mut_ptr() as u64;
     assert_eq!(CURRENT.with(Cell::get), 0);
-    unsafe { allocate_host_stack(fiber) };
-    let host_bounds = unsafe { (*field(fiber, OBJ_ALT_BASE), *field(fiber, OBJ_ALT_TOP)) };
+    // The real ds_fiber_switch frame has an FP word, StackLimit and StackBase.
+    // Give the first-hook allocator private backing below that frame.
+    let mut thread = vec![0_u64; 8192];
+    let limit = thread.as_mut_ptr() as u64;
+    let base = limit + (thread.len() * 8) as u64;
+    let fp = thread.len() - 3;
+    thread[fp + 1] = limit;
+    thread[fp + 2] = base;
+    let previous_rsp = RUN_RSP.with(|saved| saved.replace(thread[fp..].as_mut_ptr() as u64));
     CURRENT.with(|c| c.set(fiber));
     set_stack(low, high);
 
@@ -243,14 +259,14 @@ pub(crate) fn test_hook_stacks<R>(test: impl Fn(bool, (u64, u64)) -> R) -> (R, R
     let top = high - 7 * 1024;
     let results = unsafe { call_on_stack(top, low, || {
         assert_eq!(on_fiber_stack(), Some(fiber));
-        let guest = test(false, host_bounds);
+        let guest = test(false);
         assert_eq!(teb_bounds(), (top, low));
         assert_eq!(*field(fiber, OBJ_GUEST_RSP), 0);
         let nested = on_host_stack(fiber, || {
             let before = *field(fiber, OBJ_GUEST_RSP);
             let bounds = teb_bounds();
             assert!(in_fiber_stack(before));
-            let result = test(true, host_bounds);
+            let result = test(true);
             assert_eq!(teb_bounds(), bounds);
             assert_eq!(*field(fiber, OBJ_GUEST_RSP), before);
             result
@@ -259,6 +275,8 @@ pub(crate) fn test_hook_stacks<R>(test: impl Fn(bool, (u64, u64)) -> R) -> (R, R
     }) };
     CURRENT.with(|c| c.set(0));
     set_stack(0, 0);
+    RUN_RSP.with(|saved| saved.set(previous_rsp));
+    assert_eq!((thread[fp + 1], thread[fp + 2]), (limit, base));
     unsafe { VirtualFree(*field(fiber, OBJ_ALT_BASE) as *mut _, 0, MEM_RELEASE) };
 
     assert!(memory[guard].iter().all(|&word| word == GUARD_WORD));
@@ -324,14 +342,7 @@ fn claim(fiber: u64) -> u64 {
             crate::warn!("fiber {fiber:#x}: still waiting for its context ({spins} spins)");
         }
     }
-    unsafe {
-        // The first guest instruction may hit a hook. Set up the same stack
-        // HLE uses as soon as we own the fiber and before running that code.
-        if *field(fiber, OBJ_ALT_BASE) == 0 {
-            allocate_host_stack(fiber);
-        }
-        *field(fiber, OBJ_RSP)
-    }
+    unsafe { *field(fiber, OBJ_RSP) }
 }
 
 /// Pattern in the lowest bytes of each context (contexts of at least
@@ -404,6 +415,7 @@ thread_local! {
 pub(crate) struct HookStackTls {
     pub(crate) slot: i32,
     pub(crate) fiber: i32,
+    pub(crate) run_rsp: i32,
     pub(crate) low: i32,
     pub(crate) high: i32,
 }
@@ -425,6 +437,7 @@ pub(crate) fn hook_stack_tls() -> HookStackTls {
     HookStackTls {
         slot: i32::try_from(index * 8).unwrap(),
         fiber: CURRENT.with(offset),
+        run_rsp: RUN_RSP.with(offset),
         low: STACK_LO.with(offset),
         high: STACK_HI.with(offset),
     }
@@ -689,10 +702,10 @@ sysv! {
         let Some((lo, hi, generation, np_generation)) = ok else { return ERR_STATE };
         restore_np_fiber(np_generation);
         THREAD_BOUNDS.with(|c| c.set(teb_bounds()));
-        let rsp = claim(fiber);
         CURRENT.with(|c| c.set(fiber));
         set_stack(lo, hi);
         RUN_RESULT_PTR.with(|c| c.set(ret_out as u64));
+        let rsp = claim(fiber);
         if observe {
             observe_resume(fiber, generation);
         }
@@ -725,9 +738,9 @@ sysv! {
         if observe {
             observe_suspend(cur);
         }
-        let rsp = claim(fiber);
         CURRENT.with(|c| c.set(fiber));
         set_stack(lo, hi);
+        let rsp = claim(fiber);
         if observe {
             observe_resume(fiber, generation);
         }

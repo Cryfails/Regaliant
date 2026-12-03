@@ -443,7 +443,7 @@ pub fn finalize(m: &LoadedModule) -> Result<PatchStats, String> {
         tls_slot_disp: crate::patch::teb_tls_slot_offset(tls::slot()),
         tramp_base: m.base + m.image_size,
         tramp,
-        tramp_used: 0,
+        tramp_used: 0, hook_allocator: None,
     };
     p.patch_functions(&ranges, &mut stats);
     // A processor without SSE4A: the title's insertq instructions rewritten (`cpucheck`).

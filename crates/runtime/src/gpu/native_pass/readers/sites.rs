@@ -462,7 +462,7 @@ mod tests {
 
         type StackSample = (usize, usize, usize, (usize, usize), (usize, usize));
         thread_local! {
-            static TEST_STACK: Cell<(usize, (usize, usize))> = const { Cell::new((0, (0, 0))) };
+            static TEST_STACK: Cell<usize> = const { Cell::new(0) };
             static STACK_SAMPLES: Cell<[Option<StackSample>; 3]> = const { Cell::new([None; 3]) };
         }
 
@@ -487,7 +487,7 @@ mod tests {
         }
 
         extern "sysv64" fn check(regs: *const u64, _: u32, gate: u32, vectors: *const [u8; 16]) -> *const u64 {
-            let (stack, (low, high)) = TEST_STACK.with(Cell::get);
+            let stack = TEST_STACK.with(Cell::get);
             dispatch_enabled(gate, Some(0), |_| {
                 COUNTS.fetch_add(1, Ordering::Relaxed);
                 if !vectors.is_null() {
@@ -496,6 +496,7 @@ mod tests {
             }, |epoch| {
                 let mut wrong = 0;
                 if stack != 0 {
+                    let (low, high) = fiber::test_hook_host_bounds();
                     // GetCurrentThreadStackLimits uses the OS stack's reserve
                     // floor. The fixture owns a separate host allocation.
                     let (rsp, teb_low, teb_high): (usize, usize, usize);
@@ -555,7 +556,7 @@ mod tests {
         image[..guest.len()].copy_from_slice(&guest);
         let mut patcher = Patcher {
             image, base: code.0 as u64, tls_slot_disp: 0, tramp_base: code.0 as u64 + 64,
-            tramp, tramp_used: 0,
+            tramp, tramp_used: 0, hook_allocator: None,
         };
         patcher.hook_group(&[(0, guest.len() as u64)], &[GatedHook {
             rva: 8, len: 5, arg: 0,
@@ -582,14 +583,17 @@ mod tests {
         assert_eq!(TOTAL[0].load(Ordering::Relaxed), 1);
         assert_eq!(TOTAL[3].load(Ordering::Relaxed), 1);
 
-        let (guest, nested) = fiber::test_hook_stacks(|on_host, (low, high)| {
-            TEST_STACK.with(|stack| stack.set((if on_host { 2 } else { 1 }, (low as usize, high as usize))));
+        let (guest, nested) = fiber::test_hook_stacks(|on_host| {
+            TEST_STACK.with(|stack| stack.set(if on_host { 2 } else { 1 }));
             GATE.store(0, Ordering::Relaxed);
             assert_eq!(call(INPUT), expected);
+            if !on_host {
+                assert_eq!(fiber::test_hook_host_bounds(), (0, 0));
+            }
             GATE.store((7 << FLAGS) | CAPTURE, Ordering::Relaxed);
             call(INPUT)
         });
-        TEST_STACK.with(|stack| stack.set((0, (0, 0))));
+        TEST_STACK.with(|stack| stack.set(0));
         assert_eq!((guest, nested), (expected, expected));
         assert_eq!(READS.load(Ordering::Relaxed), 3);
         assert_views();

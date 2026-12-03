@@ -4535,7 +4535,7 @@ fn run_buffer(cp: &mut cp::Cp, queue: u32, observed: Option<&obs::lower::Submiss
     native: Option<&Arc<native_pass::span::Submitted>>, packet: &native_pass::packet::Batch,
     ordinal: usize, base: u64, size: u32, start: u64, replay: bool,
 ) {
-    let _packet = packet.buffer(ordinal);
+    let _packet = if native_pass::packet::active() { packet.buffer(ordinal) } else { None };
     let _native = native.and_then(|index| native_pass::span::OriginGuard::buffer(index, ordinal, start, replay));
     let _origin = if obs::enabled(obs::group::LOWER) {
         let origin = observed.and_then(|o| o.incoming(ordinal, base, size));

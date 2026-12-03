@@ -4085,7 +4085,9 @@ impl Cp {
 
     pub(super) fn run_observed_share(&mut self, from: u64, to: u64, run: &super::par::Run, chunk: usize, share: usize) -> Option<u64> {
         let _native = run.native_origin.as_ref().map(super::native_pass::span::OriginGuard::worker);
-        let _packet = run.packet_origin.as_ref().map(super::native_pass::packet::Origin::worker);
+        let _packet = run.packet_origin.as_ref()
+            .filter(|_| super::native_pass::packet::active())
+            .map(super::native_pass::packet::Origin::worker);
         let _origin = if obs::enabled(obs::group::LOWER) {
             run.observe_origin.map(|origin| origin.share(from, to, run.id, super::par::part_of(run, chunk, share)))
         } else {

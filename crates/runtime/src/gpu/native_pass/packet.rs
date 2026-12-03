@@ -412,6 +412,8 @@ pub(super) fn stop() {
 
 fn epoch() -> u64 { ACTIVE.load(Relaxed) & WINDOW_BITS }
 
+pub(in crate::gpu) fn active() -> bool { epoch() != 0 }
+
 pub(super) fn setup_wanted(rva: u64, epoch: u64) -> bool {
     let active = ACTIVE.load(Relaxed);
     epoch != 0 && active & WINDOW_BITS == epoch

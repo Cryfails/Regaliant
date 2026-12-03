@@ -226,6 +226,7 @@ struct Walk {
     count: usize,
     run_count: usize,
     trackers: Option<[u32; 2]>,
+    header_profile: HeaderProfile,
     values: OpenValues,
 }
 
@@ -342,7 +343,13 @@ static ACTIVE: AtomicU64 = AtomicU64::new(0);
 const PRESET_SWITCH: u64 = 1 << 63;
 const PACKET_ONLY: u64 = 1 << 62;
 const ARMED_RO_READS: u64 = 1 << 61;
-const WINDOW_BITS: u64 = !(PRESET_SWITCH | PACKET_ONLY | ARMED_RO_READS);
+const SITE_TIMERS: u64 = 1 << 60;
+const WINDOW_BITS: u64 = !(PRESET_SWITCH | PACKET_ONLY | ARMED_RO_READS | SITE_TIMERS);
+
+pub(super) fn site_timers(epoch: u64) -> bool {
+    let active = ACTIVE.load(Relaxed);
+    active & WINDOW_BITS == epoch && active & SITE_TIMERS != 0
+}
 
 fn armed_ro_reads(settings: u64, epoch: u64) -> bool {
     settings & WINDOW_BITS == epoch && settings & ARMED_RO_READS != 0
@@ -351,7 +358,7 @@ fn armed_ro_reads(settings: u64, epoch: u64) -> bool {
 pub(super) fn only() -> bool { ACTIVE.load(Relaxed) & PACKET_ONLY != 0 }
 pub(super) fn available() -> bool { POOL.get().is_some() }
 
-pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool) {
+pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, site_timers: bool) {
     let Some(pool) = POOL.get() else { return; };
     for cap in [&pool.producer_cap, &pool.pending_cap, &pool.member_cap, &pool.submission_cap, &pool.caller_cap, &pool.span_draw_cap, &pool.example_cap, &pool.read_failure_cap, &pool.read_sample_cap, &pool.faulted_pages_cap, &pool.pair_list_cap, &pool.settle_span_cap] {
         cap.reset();
@@ -361,6 +368,7 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool) {
     for caller in &pool.callers { caller.reset(); }
     for field in &pool.fields { field.reset(); }
     let totals = &pool.totals;
+    totals.profile.reset();
     for counter in [&totals.opened, &totals.sealed, &totals.empty, &totals.members, &totals.readable,
         &totals.unmatched, &totals.freed, &totals.matched, &totals.hash_equal, &totals.hash_different,
         &totals.handed_over, &totals.settled_equal, &totals.settled_different, &totals.pass_missing,
@@ -390,7 +398,8 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool) {
     ACTIVE.store(epoch
         | if only { PACKET_ONLY } else { 0 }
         | if preset { PRESET_SWITCH } else { 0 }
-        | if armed_ro_reads { ARMED_RO_READS } else { 0 }, Release);
+        | if armed_ro_reads { ARMED_RO_READS } else { 0 }
+        | if site_timers { SITE_TIMERS } else { 0 }, Release);
     super::span::GATE.fetch_or(super::span::PACKET_WALKS, Release);
 }
 
@@ -469,7 +478,7 @@ pub(super) fn capture_setup(
     site: u64, encoder: u64, second: u64, third: u64, rsp: Option<u64>, bias: Option<[u32; 2]>, tag: u64,
 ) {
     if !setup_wanted(site, tag) { return; }
-    let _cost = only().then(|| PacketTimer::start(Phase::PacketOpen, tag)).flatten();
+    let _cost = only().then(|| PacketTimer::start(Phase::PacketSetup, tag)).flatten();
     let Some(pool) = POOL.get() else { return; };
     let Some(producer) = super::span::producer() else {
         if site == BIND { pool.totals.setup_dropped.fetch_add(1, Relaxed); }
@@ -593,6 +602,8 @@ fn armed_protection_kind(protection: u32) -> &'static str {
     }
 }
 
+pub(super) const EXPLICIT_READ_SITES: usize = ReadSite::COUNT;
+
 struct ReadFailureRow {
     count: AtomicU64,
     first: ReportSample<ReadFailureSample>,
@@ -689,22 +700,32 @@ struct K2Totals {
     read_ok: AtomicU64,
     fault: AtomicU64,
     budget_skipped: AtomicU64,
+    profile: [AtomicU64; 5],
 }
 
 impl K2Totals {
     const FAULT_UNIT: u32 = 1 << 16;
 
     fn reset(&self, epoch: u64) {
+        for cell in &self.profile { cell.store(0, Relaxed); }
         for cell in [&self.budget, &self.read_ok, &self.fault, &self.budget_skipped] {
             cell.store(epoch << 32, Relaxed);
         }
     }
 
     fn update(cell: &AtomicU64, epoch: u64, change: impl Fn(u32) -> Option<u32>) -> bool {
-        cell.fetch_update(Relaxed, Relaxed, |old| {
-            if old >> 32 != epoch { return None; }
-            change(old as u32).map(|value| (epoch << 32) | u64::from(value))
-        }).is_ok()
+        let mut old = cell.load(Relaxed);
+        let mut retries = 0;
+        let changed = loop {
+            if old >> 32 != epoch { break false; }
+            let Some(value) = change(old as u32) else { break false; };
+            match cell.compare_exchange(old, (epoch << 32) | u64::from(value), Relaxed, Relaxed) {
+                Ok(_) => break true,
+                Err(next) => { old = next; retries += 1; }
+            }
+        };
+        if retries != 0 { reader::packet_k2_profile([retries, 0, 0, 0, 0]); }
+        changed
     }
 
     fn reserve(&self, epoch: u64) -> bool {
@@ -738,7 +759,8 @@ impl K2Totals {
         let budget_skipped = load(&self.budget_skipped);
         let armed_attempts = read_ok + fault + budget_skipped;
         let budget_hit = u8::from(self.budget_hit());
-        let _ = writeln!(out, "NPASS PACKET_K2 label={label} armed_attempts={armed_attempts} read_ok={read_ok} fault={fault} budget_skipped={budget_skipped} budget={FAULT_BUDGET} budget_hit={budget_hit} faulted_pages_high={faulted_pages_high}");
+        let [cas_retries, protect_ticks, policy_ticks, copy_ticks, samples] = self.profile.each_ref().map(|cell| cell.load(Relaxed));
+        let _ = writeln!(out, "NPASS PACKET_K2 label={label} armed_attempts={armed_attempts} read_ok={read_ok} fault={fault} budget_skipped={budget_skipped} budget={FAULT_BUDGET} budget_hit={budget_hit} faulted_pages_high={faulted_pages_high} cas_retries={cas_retries} protect_ticks={protect_ticks} policy_ticks={policy_ticks} copy_ticks={copy_ticks} samples={samples}");
     }
 }
 
@@ -884,17 +906,25 @@ impl<'a> Memory<'a> {
     fn read_copy(&self, address: u64, bytes: &mut [u8], observation: &mut WalkCopyObservation) -> Result<(), GuestCopyError> {
         #[cfg(test)]
         if let Some(copy) = self.fixture { return copy(address, bytes).ok_or(GuestCopyError::Fault); }
-        reader::packet_read(bytes.len());
-        if let Some(k2) = self.k2 {
-            crate::mem::copy_checked_walk_armed(address, bytes, self.mapping, &k2.attempt(), observation)
-        } else if self.tracking.is_some() {
-            let refused = std::cell::Cell::new(None);
-            let result = crate::mem::copy_checked_walk_observed(address, bytes, self.mapping, &refused);
-            observation.refusal = refused.get();
+        let sample = reader::PacketRead::start(self.tracking.map(|(_, site)| site as usize), bytes.len());
+        let result = if let Some(k2) = self.k2 {
+            observation.clock = reader::sample_k2_clock();
+            let result = crate::mem::copy_checked_walk_armed(address, bytes, self.mapping, &k2.attempt(), observation);
+            reader::packet_optional_pairs(observation.pairs);
+            if observation.armed && observation.pairs != 0 {
+                let [protect, policy, copy] = observation.timing;
+                reader::packet_k2_profile([0, protect, policy, copy, 1]);
+            }
             result
         } else {
-            crate::mem::copy_checked_walk(address, bytes, self.mapping)
-        }
+            let refused = Cell::new(None);
+            let result = crate::mem::copy_checked_walk_observed(address, bytes, self.mapping, &refused);
+            observation.refusal = refused.get();
+            observation.armed = observation.refusal.is_some();
+            result
+        };
+        if let Some(sample) = sample { sample.finish(observation.armed); }
+        result
     }
 
     fn copy(&self, address: u64, bytes: &mut [u8]) -> Result<(), CopyFailure> {
@@ -1170,7 +1200,13 @@ impl Pool {
             producer.next = (offset + 1) % PENDING;
             producer.serial = producer.serial.wrapping_add(1);
             walk.serial = producer.serial;
-            if walk.armed_ro_reads { slot.faulted_pages.clear(); }
+            if walk.armed_ro_reads {
+                let clock = reader::SiteClock::start(site_timers(walk.epoch));
+                slot.faulted_pages.clear();
+                if let Some(clock) = clock {
+                    self.totals.profile.faulted_init_ticks.fetch_add(clock.finish(), Relaxed);
+                }
+            }
             unsafe { (*slot.walk.get()).write(walk); }
             producer.open = Some(id);
             return Some(id);
@@ -1368,7 +1404,9 @@ fn root_guard(mode: u32, mask: u32, length: u16) -> Read<Guard> {
     Ok(Guard::Consumed)
 }
 
-fn read_root(pool: &Pool, memory: &Memory, walk: &Walk, material: Read<u64>, state: Read<[u8; 32]>, headers: [RootHint; 2]) -> Read<Root> {
+fn read_root(pool: &Pool, memory: &Memory, walk: &Walk, material: Read<u64>, state: Read<[u8; 32]>,
+    headers: [RootHint; 2], packed_armed: &Cell<u64>,
+) -> Read<Root> {
     let state = state?;
     let base = memory.word_reason(walk.section, 0x38, Gap::Read)?;
     let offset = u64::from((dword(&state, 0x18) << 2) & 0x03ff_fffc);
@@ -1403,7 +1441,10 @@ fn read_root(pool: &Pool, memory: &Memory, walk: &Walk, material: Read<u64>, sta
         let mask = selection.ok()?;
         if mask & (1 << bit) == 0 { return None; }
         let offset = (mask & ((1 << bit) - 1)).count_ones();
-        memory.u64(address, u64::from(offset) * 8)
+        let (_, before) = reader::packet_read_counts();
+        let value = memory.u64(address, u64::from(offset) * 8);
+        packed_armed.set(packed_armed.get() + reader::packet_read_counts().1 - before);
+        value
     };
     Ok(Root { address, words, guards, selection, destinations: [packed(1), packed(8)] })
 }
@@ -1432,7 +1473,50 @@ struct RunWords {
     cb: Option<[u8; 0x139]>,
 }
 
-fn read_run(pool: &Pool, memory: &Memory, walk: &Walk, rbp: u64, ord: u32, snapshot: Option<&FrameWords>, merge: bool) -> Run {
+#[derive(Clone, Copy, Debug, Default)]
+struct HeaderProfile {
+    counts: [u64; 12],
+    previous: [u64; 2],
+}
+
+#[derive(Default)]
+struct RunProfile {
+    addresses: [u64; 2],
+    reads: [u64; 2],
+    armed: bool,
+    pixel_list_armed: bool,
+    root_length_armed: u64,
+    packed_armed: u64,
+}
+
+impl HeaderProfile {
+    fn note(&mut self, trace: RunProfile, run: &Run) {
+        let pairs = run.stages[1].ok().flatten();
+        let (pair_count, matched) = pairs.map_or((0, 0), |header| {
+            (u64::from(header.pair_count), u64::from(header.pairs_matched))
+        });
+        let repeated = |stage: usize| u64::from(trace.addresses[stage] != 0 && trace.addresses[stage] == self.previous[stage]);
+        let values = [1, u64::from(trace.armed), trace.reads[0], trace.reads[1], pair_count,
+            pair_count, matched, if trace.pixel_list_armed { 0 } else { pair_count },
+            trace.root_length_armed, trace.packed_armed, repeated(0), repeated(1)];
+        for (i, value) in values.into_iter().enumerate() {
+            if i == 5 { self.counts[i] = self.counts[i].max(value); } else { self.counts[i] += value; }
+        }
+        self.previous = trace.addresses;
+    }
+
+    fn flush(&self, profile: &Profile) {
+        for (i, (total, count)) in profile.header.iter().zip(self.counts).enumerate() {
+            if count == 0 { continue; }
+            if i == 5 { total.fetch_max(count, Relaxed); } else { total.fetch_add(count, Relaxed); }
+        }
+    }
+}
+
+fn read_run(pool: &Pool, memory: &Memory, walk: &Walk, rbp: u64, ord: u32, snapshot: Option<&FrameWords>, merge: bool,
+    profile: &mut RunProfile,
+) -> Run {
+    let (_, armed_before) = reader::packet_read_counts();
     let material = (|| {
         let list = u64::from_le_bytes(frame_words(memory, rbp, snapshot, 0x70, Gap::Frame)?);
         let table = memory.word_reason(list, 0x10, Gap::Frame)?;
@@ -1453,8 +1537,16 @@ fn read_run(pool: &Pool, memory: &Memory, walk: &Walk, rbp: u64, ord: u32, snaps
     let words = if merge {
         RunWords { encoder: memory.read(walk.encoder, 0x1c8), cb: memory.read(walk.cb, 0xa8) }
     } else { RunWords::default() };
-    let (vs_check, vs_gap, vs, vs_root) = read_header_from(pool, memory, walk, 0x1d0, 0x118, 2, &words);
-    let (ps_check, ps_gap, ps, ps_root) = read_header_from(pool, memory, walk, 0x1c8, 0xa8, 1, &words);
+    let header_address = Cell::new(0);
+    let (before_vs, _) = reader::packet_read_counts();
+    let (vs_check, vs_gap, vs, vs_root) = read_header_from(pool, memory, walk, 0x1d0, 0x118, 2, &words, &header_address);
+    let (before_ps, armed_ps) = reader::packet_read_counts();
+    let vs_at = header_address.replace(0);
+    let (ps_check, ps_gap, ps, ps_root) = read_header_from(pool, memory, walk, 0x1c8, 0xa8, 1, &words, &header_address);
+    let (after_ps, armed_after_ps) = reader::packet_read_counts();
+    profile.addresses = [vs_at, header_address.get()];
+    profile.reads = [before_ps - before_vs, after_ps - before_ps];
+    profile.pixel_list_armed = armed_after_ps > armed_ps;
     let selector = words.cb.as_ref().map_or_else(
         || memory.read_reason::<1>(walk.cb, 0x1e0, Gap::Header),
         |data| Ok([data[0x1e0 - 0xa8]]),
@@ -1463,8 +1555,15 @@ fn read_run(pool: &Pool, memory: &Memory, walk: &Walk, rbp: u64, ord: u32, snaps
         if selector | 2 != 2 { return Err(Gap::Header.at(walk.cb + 0x1e0)); }
         vs.and_then(|header| header.and_then(|header| header.instance).ok_or(Gap::Header.at(vs_gap)))
     });
+    let root_length_site = ReadSite::RootLength as usize;
+    let length_before = reader::packet_site_armed(root_length_site);
+    let packed_armed = Cell::new(0);
+    let root = read_root(pool, memory, walk, material, state, [vs_root, ps_root], &packed_armed);
+    profile.root_length_armed = reader::packet_site_armed(root_length_site) - length_before;
+    profile.packed_armed = packed_armed.get();
+    profile.armed = reader::packet_read_counts().1 > armed_before;
     Run {
-        raster, index, root: read_root(pool, memory, walk, material, state, [vs_root, ps_root]), stages: [vs, ps],
+        raster, index, root, stages: [vs, ps],
         header_checks: [Some(vs_check), Some(ps_check)], header_gaps: [vs_gap, ps_gap], instance,
     }
 }
@@ -1569,6 +1668,8 @@ pub(super) fn walk_open(section: u64, draw: u64, context: u64, rsp: u64) {
     if active == 0 || super::report::scored_epoch() != Some(active) { return; }
     let _cost = PacketTimer::start(Phase::PacketOpen, active);
     let Some(pool) = POOL.get() else { return; };
+    pool.totals.profile.open_calls.fetch_add(1, Relaxed);
+    let mut profile = CallerTiming::new(active, true);
     let armed_ro_reads = armed_ro_reads(ACTIVE.load(Relaxed), active);
     let memory = Memory::current();
     let (producer, encoder, cb, bounds) = {
@@ -1606,7 +1707,11 @@ pub(super) fn walk_open(section: u64, draw: u64, context: u64, rsp: u64) {
             walk.values = values;
             pool.totals.opened.fetch_add(1, Relaxed);
             let caller_rva = if state.pass_epoch == active { state.pass.bind_rva } else { 0 };
-            if let Some(caller) = pool.caller(caller_rva) { caller.walks.fetch_add(1, Relaxed); }
+            pool.totals.profile.open_admitted.fetch_add(1, Relaxed);
+            if let Some(caller) = pool.caller(caller_rva) {
+                caller.walks.fetch_add(1, Relaxed);
+                profile.finish(caller);
+            }
             pool.checks[usize::from(values.preset.is_err())].fetch_add(1, Relaxed);
             pool.checks[2 + usize::from(!pass.is_ok_and(no_colour))].fetch_add(1, Relaxed);
             if pass.is_err() { pool.totals.pass_missing.fetch_add(1, Relaxed); }
@@ -1628,11 +1733,11 @@ type RootHint = Option<Option<u64>>;
 fn read_header(
     pool: &Pool, memory: &Memory, walk: &Walk, encoder: u64, cb: u64, stage: u8,
 ) -> (HeaderRead, u64, Read<Option<super::readers::PacketHeader>>, RootHint) {
-    read_header_from(pool, memory, walk, encoder, cb, stage, &RunWords::default())
+    read_header_from(pool, memory, walk, encoder, cb, stage, &RunWords::default(), &Cell::new(0))
 }
 
 fn read_header_from(
-    pool: &Pool, memory: &Memory, walk: &Walk, encoder: u64, cb: u64, stage: u8, words: &RunWords,
+    pool: &Pool, memory: &Memory, walk: &Walk, encoder: u64, cb: u64, stage: u8, words: &RunWords, header_address: &Cell<u64>,
 ) -> (HeaderRead, u64, Read<Option<super::readers::PacketHeader>>, RootHint) {
     use super::readers::PacketHeaderError;
 
@@ -1657,6 +1762,7 @@ fn read_header_from(
         return (HeaderRead::PointerMismatch, address, Err(Gap::Header.at(address)), None);
     }
     if stage == 1 && at == 0 { return (HeaderRead::Absent, 0, Ok(None), Some(None)); }
+    header_address.set(at);
     let failed = std::cell::Cell::new(None);
     let retain_failure = |failure: &CopyFailure| {
         if failed.get().is_none() { failed.set(Some(failure.address)); }
@@ -1709,7 +1815,10 @@ pub(super) fn member(cb: u64, draw: u64, bit: u64, frame: u64, offset: u32, modi
         let trackers = read_trackers(&memory, frame, snapshot.as_ref());
         if trackers.is_err() || trackers.ok() != walk.trackers || walk.run_count == 0 {
             let _cost = PacketTimer::start(Phase::PacketRun, active);
-            let run = trackers.map_or_else(Run::unread, |trackers| read_run(pool, &memory, walk, frame, trackers[0], snapshot.as_ref(), true));
+            let mut trace = RunProfile::default();
+            let run = trackers.map_or_else(Run::unread, |trackers|
+                read_run(pool, &memory, walk, frame, trackers[0], snapshot.as_ref(), true, &mut trace));
+            walk.header_profile.note(trace, &run);
             for check in run.header_checks.into_iter().flatten() {
                 pool.header_checks[check as usize].fetch_add(1, Relaxed);
             }
@@ -1736,10 +1845,35 @@ pub(super) fn member(cb: u64, draw: u64, bit: u64, frame: u64, offset: u32, modi
     });
 }
 
+struct CallerTiming {
+    clock: Option<reader::SiteClock>,
+    open: bool,
+}
+
+impl CallerTiming {
+    fn new(epoch: u64, open: bool) -> Self {
+        Self { clock: reader::SiteClock::start(site_timers(epoch)), open }
+    }
+
+    fn finish(&mut self, caller: &Caller) {
+        if let Some(clock) = self.clock.take() {
+            let ticks = if self.open { &caller.open_ticks } else { &caller.exit_ticks };
+            ticks.fetch_add(clock.finish(), Relaxed);
+        }
+    }
+}
+
+impl Drop for CallerTiming {
+    fn drop(&mut self) {
+        if let Some(clock) = self.clock.take() { let _ = clock.finish(); }
+    }
+}
+
 pub(super) fn walk_exit(frame: u64) {
     let active = epoch();
     if active == 0 { return; }
     let _cost = PacketTimer::start(Phase::PacketExit, active);
+    let mut profile = CallerTiming::new(active, false);
     let Some(pool) = POOL.get() else { return; };
     let Some(producer) = super::span::producer() else { return; };
     pool.producer(producer, false, |_, state| {
@@ -1753,7 +1887,10 @@ pub(super) fn walk_exit(frame: u64) {
             return;
         }
         let memory = slot.read_memory(pool, walk, Memory::current());
+        let caller = walk.caller_rva;
+        walk.header_profile.flush(&pool.totals.profile);
         finish_walk(pool, id, walk, &memory);
+        if profile.clock.is_some() && let Some(caller) = pool.caller(caller) { profile.finish(caller); }
     });
 }
 
@@ -1802,8 +1939,97 @@ pub(super) fn retire_producer(who: u64) {
 }
 
 #[derive(Default)]
+struct Profile {
+    sites: [[AtomicU64; 5]; reader::PACKET_SITE_COUNT],
+    open_calls: AtomicU64,
+    open_admitted: AtomicU64,
+    faulted_init_ticks: AtomicU64,
+    header: [AtomicU64; 12],
+    link_visits: AtomicU64,
+    link_visits_max: AtomicU64,
+    search_steps: AtomicU64,
+    search_steps_max: AtomicU64,
+    rehash: [AtomicU64; 4],
+    long_calls: [[AtomicU64; 2]; 4],
+}
+
+impl Profile {
+    fn reset(&self) {
+        for counter in self.sites.iter().flatten().chain(&self.header)
+            .chain(&self.rehash).chain(self.long_calls.iter().flatten())
+            .chain([&self.open_calls, &self.open_admitted, &self.faulted_init_ticks,
+                &self.link_visits, &self.link_visits_max, &self.search_steps, &self.search_steps_max])
+        {
+            counter.store(0, Relaxed);
+        }
+    }
+
+    fn render(&self, out: &mut String, label: &str) {
+        let load = |cell: &AtomicU64| cell.load(Relaxed);
+        let calls = load(&self.open_calls);
+        let early_return = calls.saturating_sub(load(&self.open_admitted));
+        let faulted_init_ticks = load(&self.faulted_init_ticks);
+        let _ = writeln!(out, "NPASS PACKET_OPEN label={label} calls={calls} early_return={early_return} faulted_init_ticks={faulted_init_ticks}");
+        let untagged = ["untagged_open", "untagged_member", "untagged_run", "untagged_exit",
+            "untagged_seal", "untagged_handover", "untagged_compare"];
+        for (site, row) in ReadSite::NAMES.into_iter().chain(untagged).zip(&self.sites) {
+            let [reads, armed, bytes, sampled, sampled_ticks] = row.each_ref().map(load);
+            let _ = writeln!(out, "NPASS PACKET_SITE label={label} site={site} reads={reads} armed={armed} bytes={bytes} sampled={sampled} sampled_ticks={sampled_ticks}");
+        }
+        let high_water = self.sites.iter().filter(|row| load(&row[0]) > 0).count();
+        let size = self.sites.len();
+        let _ = writeln!(out, "NPASS PACKET_CAP label={label} table=read_sites size={size} hits=0 high_water={high_water}");
+        let [runs, armed_runs, vs_reads, ps_reads, ps_pairs_sum, ps_pairs_max, ps_matched_sum, unarmed_pairs_sum,
+            root_length_armed, packed_armed, vs_same_prev, ps_same_prev] = self.header.each_ref().map(load);
+        let _ = writeln!(out, "NPASS PACKET_HDR label={label} runs={runs} armed_runs={armed_runs} vs_reads={vs_reads} ps_reads={ps_reads} ps_pairs_sum={ps_pairs_sum} ps_pairs_max={ps_pairs_max} ps_matched_sum={ps_matched_sum} unarmed_pairs_sum={unarmed_pairs_sum} root_length_armed={root_length_armed} packed_armed={packed_armed} vs_same_prev={vs_same_prev} ps_same_prev={ps_same_prev}");
+        let link_visits = load(&self.link_visits);
+        let link_visits_max = load(&self.link_visits_max);
+        let search_steps = load(&self.search_steps);
+        let search_steps_max = load(&self.search_steps_max);
+        let [rehash_first, rehash_first_ticks, rehash_replay, rehash_replay_ticks] = self.rehash.each_ref().map(load);
+        let _ = writeln!(out, "NPASS PACKET_LOOKUP label={label} link_visits={link_visits} link_visits_max={link_visits_max} search_steps={search_steps} search_steps_max={search_steps_max} rehash_first={rehash_first} rehash_first_ticks={rehash_first_ticks} rehash_replay={rehash_replay} rehash_replay_ticks={rehash_replay_ticks}");
+        for (phase, row) in ["packet_open", "packet_begin", "packet_bindings", "packet_claim"].into_iter().zip(&self.long_calls) {
+            let [calls_over_20us, calls_over_20us_ticks] = row.each_ref().map(load);
+            let _ = writeln!(out, "NPASS PACKET_LONG label={label} phase={phase} calls_over_20us={calls_over_20us} calls_over_20us_ticks={calls_over_20us_ticks}");
+        }
+    }
+}
+
+pub(super) fn note_read_site(site: usize, counts: reader::ReadSiteCounts) {
+    let Some(pool) = POOL.get() else { return; };
+    let values = [counts.reads, counts.armed, counts.bytes, counts.sampled, counts.ticks];
+    for (counter, value) in pool.totals.profile.sites[site].iter().zip(values) {
+        if value != 0 { counter.fetch_add(value, Relaxed); }
+    }
+}
+
+pub(super) fn note_k2_profile(values: [u64; 5]) {
+    if let Some(pool) = POOL.get() {
+        for (counter, value) in pool.totals.k2.profile.iter().zip(values) {
+            if value != 0 { counter.fetch_add(value, Relaxed); }
+        }
+    }
+}
+
+pub(super) fn note_long_phase(phase: Phase, raw: u64) {
+    let i = match phase {
+        Phase::PacketOpen => 0,
+        Phase::PacketBegin => 1,
+        Phase::PacketBindings => 2,
+        Phase::PacketClaim => 3,
+        _ => return,
+    };
+    if let Some(pool) = POOL.get() {
+        let [calls, ticks] = &pool.totals.profile.long_calls[i];
+        calls.fetch_add(1, Relaxed);
+        ticks.fetch_add(raw, Relaxed);
+    }
+}
+
+#[derive(Default)]
 struct Totals {
     reach: Reach,
+    profile: Profile,
     chunk: [AtomicU64; ChunkEvent::COUNT],
     k2: K2Totals,
     opened: AtomicU64,
@@ -2069,13 +2295,15 @@ struct Current {
     reach: [Cell<u64>; ReachEvent::DoubleClaims as usize + 1],
     chunk: [Cell<u64>; ChunkEvent::COUNT],
     last_replay_slot: Cell<Option<usize>>,
+    lookup: Cell<[u64; 8]>,
     epoch: u64,
 }
 
 impl Current {
     const fn empty() -> Self {
         Self { origin: None, reach: [const { Cell::new(0) }; ReachEvent::DoubleClaims as usize + 1],
-            chunk: [const { Cell::new(0) }; ChunkEvent::COUNT], last_replay_slot: Cell::new(None), epoch: 0 }
+            chunk: [const { Cell::new(0) }; ChunkEvent::COUNT], last_replay_slot: Cell::new(None),
+            lookup: Cell::new([0; 8]), epoch: 0 }
     }
 
     fn note(&self, event: ReachEvent) {
@@ -2085,6 +2313,23 @@ impl Current {
         } else if let Some(pool) = POOL.get() {
             pool.totals.reach.counters()[event as usize].fetch_add(1, Relaxed);
         }
+    }
+
+    fn note_lookup(&self, visits: u64, steps: u64) {
+        let mut row = self.lookup.get();
+        row[0] += visits;
+        row[1] = row[1].max(visits);
+        row[2] += steps;
+        row[3] = row[3].max(steps);
+        self.lookup.set(row);
+    }
+
+    fn note_rehash(&self, replay: bool, ticks: u64) {
+        let mut row = self.lookup.get();
+        let index = if replay { 6 } else { 4 };
+        row[index] += 1;
+        row[index + 1] += ticks;
+        self.lookup.set(row);
     }
 
     fn chunk_event(&self, event: ChunkEvent) {
@@ -2107,9 +2352,20 @@ impl Current {
     }
 
     fn flush(self) {
-        let Some(pool) = self.origin.as_ref().map(|origin| origin.batch.pool.as_ref()).or_else(|| POOL.get()) else { return; };
+        let Some(pool) = self.origin.as_ref().map(|origin| origin.batch.pool.as_ref()).or_else(|| POOL.get().map(Arc::as_ref)) else { return; };
         if epoch() != self.epoch { return; }
         pool.totals.reach.fold(&self.reach);
+        let [links, link_max, steps, step_max, first, first_ticks, replay, replay_ticks] = self.lookup.get();
+        let profile = &pool.totals.profile;
+        for (total, count) in [&profile.link_visits, &profile.search_steps].into_iter().zip([links, steps]) {
+            if count != 0 { total.fetch_add(count, Relaxed); }
+        }
+        for (total, count) in [&profile.link_visits_max, &profile.search_steps_max].into_iter().zip([link_max, step_max]) {
+            if count != 0 { total.fetch_max(count, Relaxed); }
+        }
+        for (total, count) in profile.rehash.iter().zip([first, first_ticks, replay, replay_ticks]) {
+            if count != 0 { total.fetch_add(count, Relaxed); }
+        }
         for (total, count) in pool.totals.chunk.iter().zip(self.chunk) {
             if count.get() != 0 { total.fetch_add(count.get(), Relaxed); }
         }
@@ -2410,6 +2666,20 @@ fn hinted_draw<'a>(origin: &'a Origin, at: u64, active: u64, hint: DrawHint) -> 
     (member.draw == at).then(|| draw_hit(pool, slot, sealed, walk, member, hint))
 }
 
+#[derive(Default)]
+struct LookupProbe {
+    visits: u64,
+    steps: u64,
+}
+
+impl Drop for LookupProbe {
+    fn drop(&mut self) {
+        if self.visits != 0 || self.steps != 0 {
+            CURRENT.with_borrow(|current| current.note_lookup(self.visits, self.steps));
+        }
+    }
+}
+
 fn find_draw<'a>(
     origin: &'a Origin, at: u64, active: u64, lookup: DrawLookup, hint: Option<DrawHint>,
     note_reach: impl Fn(ReachEvent),
@@ -2417,6 +2687,7 @@ fn find_draw<'a>(
 ) -> Option<DrawHit<'a>> {
     let pool = &origin.batch.pool;
     let begin = matches!(lookup, DrawLookup::Begin { .. });
+    let mut probe = LookupProbe::default();
     let hit = if let Some(hit) = hint.and_then(|hint| hinted_draw(origin, at, active, hint)) {
         hit
     } else {
@@ -2426,6 +2697,7 @@ fn find_draw<'a>(
                 if begin { note_reach(ReachEvent::SpanMiss); }
                 return None;
             };
+            probe.visits += 1;
             let id = reference.get() - 1;
             let slot = &pool.slots[id];
             let sealed = unsafe { (*slot.sealed.get()).assume_init_ref() };
@@ -2436,7 +2708,10 @@ fn find_draw<'a>(
             let walk = unsafe { (*slot.walk.get()).assume_init_ref() };
             if walk.epoch != active { return None; }
             let members = unsafe { &(&*slot.members.get())[..walk.count] };
-            let Ok(index) = members.binary_search_by_key(&at, |member| unsafe { member.assume_init_ref() }.draw) else {
+            let Ok(index) = members.binary_search_by_key(&at, |member| {
+                probe.steps += 1;
+                unsafe { member.assume_init_ref() }.draw
+            }) else {
                 if begin { note_reach(ReachEvent::KeyMiss); }
                 return None;
             };
@@ -2448,7 +2723,13 @@ fn find_draw<'a>(
     };
     let replay_claim = origin.replay && matches!(lookup, DrawLookup::Claim)
         && hit.member.consumed.load(Acquire) == 0;
-    if !verify_execution_hash(pool, hit.sealed, hit.walk, replay_claim, || hash_span(pool, hit.walk, hit.pages)) {
+    if !verify_execution_hash(pool, hit.sealed, hit.walk, replay_claim, || {
+        let clock = reader::SiteClock::start(site_timers(active));
+        let hash = hash_span(pool, hit.walk, hit.pages);
+        let ticks = clock.map_or(0, reader::SiteClock::finish);
+        CURRENT.with_borrow(|current| current.note_rehash(replay_claim, ticks));
+        hash
+    }) {
         return None;
     }
     if begin {
@@ -2543,7 +2824,7 @@ impl Drop for DrawScope {
 pub(in crate::gpu) fn begin_draw(at: u64, worker: bool) -> Option<DrawScope> {
     let active = epoch();
     if active == 0 { return None; }
-    let _cost = PacketTimer::start(Phase::PacketHandover, active);
+    let _cost = PacketTimer::start(Phase::PacketBegin, active);
     let draw_hint = with_draw(at, DrawLookup::Begin { worker }, None,
         |hit| (hit.member.consumed.load(Acquire) == 0).then_some(hit.hint)).flatten()?;
     let current = Lower { at, draw_hint: Some(draw_hint), compared: false, operands: None, initiator: None, decoded: None, bind: [Bind::Absent; 2] };
@@ -2812,7 +3093,7 @@ fn fields(pool: &Pool, walk: &Walk, member: &Member, run: &Run, lower: Lower, dr
 
 pub(in crate::gpu) fn compare_draw(draw: DrawEvidence) {
     let Some(lower) = LOWER.with(|lower| lower.get()) else { return; };
-    let _cost = PacketTimer::start(Phase::PacketHandover, epoch());
+    let _cost = PacketTimer::start(Phase::PacketClaim, epoch());
     with_draw(lower.at, DrawLookup::Claim, lower.draw_hint, |hit| {
         if compare_member(hit.pool, hit.walk, hit.member, hit.run, lower, draw, hit.pages) {
             LOWER.with(|local| local.set(Some(Lower { compared: true, ..lower })));
@@ -2869,6 +3150,8 @@ struct Caller {
     rva: AtomicU64,
     walks: AtomicU64,
     walks_empty: AtomicU64,
+    open_ticks: AtomicU64,
+    exit_ticks: AtomicU64,
     walks_cursor_moved: AtomicU64,
     span_draws: AtomicU64,
     span_draws_not_member: AtomicU64,
@@ -2881,7 +3164,7 @@ struct Caller {
 impl Caller {
     const fn new() -> Self {
         Self { rva: AtomicU64::new(0), walks: AtomicU64::new(0), walks_empty: AtomicU64::new(0),
-            walks_cursor_moved: AtomicU64::new(0), span_draws: AtomicU64::new(0),
+            open_ticks: AtomicU64::new(0), exit_ticks: AtomicU64::new(0), walks_cursor_moved: AtomicU64::new(0), span_draws: AtomicU64::new(0),
             span_draws_not_member: AtomicU64::new(0), members_outside_span: AtomicU64::new(0),
             members: AtomicU64::new(0),
             readable: AtomicU64::new(0), reasons: [const { AtomicU64::new(0) }; Gap::ALL.len()] }
@@ -2890,6 +3173,8 @@ impl Caller {
     fn reset(&self) {
         self.walks.store(0, Relaxed);
         self.walks_empty.store(0, Relaxed);
+        self.open_ticks.store(0, Relaxed);
+        self.exit_ticks.store(0, Relaxed);
         self.walks_cursor_moved.store(0, Relaxed);
         self.span_draws.store(0, Relaxed);
         self.span_draws_not_member.store(0, Relaxed);
@@ -3088,6 +3373,8 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, compariso
         let caller_rva = rva - 1;
         let walks = load(&caller.walks);
         let walks_empty = load(&caller.walks_empty);
+        let open_ticks = load(&caller.open_ticks);
+        let exit_ticks = load(&caller.exit_ticks);
         let walks_cursor_moved = load(&caller.walks_cursor_moved);
         let span_draws = load(&caller.span_draws);
         let span_draws_not_member = load(&caller.span_draws_not_member);
@@ -3097,7 +3384,7 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, compariso
         let readable_share = share(readable, members);
         let top_reason = Gap::ALL.into_iter().map(|reason| (load(&caller.reasons[reason.index()]), reason))
             .filter(|(n, _)| *n != 0).max_by_key(|(n, _)| *n).map_or("none", |(_, reason)| reason.name());
-        let _ = writeln!(out, "NPASS PACKET_CALLER label={label} caller_rva={caller_rva:#x} walks={walks} walks_empty={walks_empty} walks_cursor_moved={walks_cursor_moved} span_draws={span_draws} members={members} span_draws_not_member={span_draws_not_member} members_outside_span={members_outside_span} readable={readable} readable_share={readable_share:.6} top_reason={top_reason}");
+        let _ = writeln!(out, "NPASS PACKET_CALLER label={label} caller_rva={caller_rva:#x} walks={walks} walks_empty={walks_empty} walks_cursor_moved={walks_cursor_moved} span_draws={span_draws} members={members} span_draws_not_member={span_draws_not_member} members_outside_span={members_outside_span} readable={readable} readable_share={readable_share:.6} top_reason={top_reason} open_ticks={open_ticks} exit_ticks={exit_ticks}");
     }
     render_fields(out, label, &pool.fields, comparison, clean);
     render_loss(pool, label, out);
@@ -3115,6 +3402,7 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, compariso
     let chunk_steal = crate::gpu::tune::chunk_steal();
     let _ = writeln!(out, "NPASS PACKET_CHUNK label={label} walks_split={walks_split} members_split={members_split} worker_stops_in_walk={worker_stops_in_walk} replays_in_walk={replays_in_walk} chunk_steal={chunk_steal}");
     totals.k2.render(out, label, pool.faulted_pages_cap.peak.load(Relaxed));
+    totals.profile.render(out, label);
     render_bias_examples(pool, label, out);
     render_read_failures(pool, label, out);
     pool.caps(out, label);
@@ -3192,7 +3480,7 @@ pub(in crate::gpu) fn consume_bindings(
 ) {
     if !lower_active() { return; }
     let Some(mut lower) = LOWER.with(|value| value.get()) else { return; };
-    let _cost = PacketTimer::start(Phase::PacketHandover, epoch());
+    let _cost = PacketTimer::start(Phase::PacketBindings, epoch());
     with_draw(lower.at, DrawLookup::Bindings, lower.draw_hint, |hit| {
         let DrawHit { pool, walk, run, pages, .. } = hit;
         let Ok(root) = run.root else { return; };
@@ -3443,7 +3731,7 @@ mod tests {
         next_pages.flush_reads(&totals, FIXTURE_EPOCH);
         let mut out = String::new();
         totals.render(&mut out, "K2", cap.peak.load(Relaxed));
-        assert_eq!(out, "NPASS PACKET_K2 label=K2 armed_attempts=4 read_ok=2 fault=2 budget_skipped=0 budget=2000 budget_hit=0 faulted_pages_high=1\n");
+        assert_eq!(out, "NPASS PACKET_K2 label=K2 armed_attempts=4 read_ok=2 fault=2 budget_skipped=0 budget=2000 budget_hit=0 faulted_pages_high=1 cas_retries=0 protect_ticks=0 policy_ticks=0 copy_ticks=0 samples=0\n");
     }
 
     #[test]
@@ -3531,7 +3819,7 @@ mod tests {
         next_pages.flush_reads(&totals, FIXTURE_EPOCH);
         let mut out = String::new();
         totals.render(&mut out, "K2", cap.peak.load(Relaxed));
-        assert_eq!(out, "NPASS PACKET_K2 label=K2 armed_attempts=2003 read_ok=0 fault=2000 budget_skipped=3 budget=2000 budget_hit=1 faulted_pages_high=2000\n");
+        assert_eq!(out, "NPASS PACKET_K2 label=K2 armed_attempts=2003 read_ok=0 fault=2000 budget_skipped=3 budget=2000 budget_hit=1 faulted_pages_high=2000 cas_retries=0 protect_ticks=0 policy_ticks=0 copy_ticks=0 samples=0\n");
         out.clear();
         cap.render(&mut out, "K2", "faulted_pages", FAULTED_PAGES);
         assert_eq!(out, "NPASS PACKET_CAP label=K2 table=faulted_pages size=2000 hits=2 high_water=2000\n");
@@ -3543,7 +3831,7 @@ mod tests {
         in_flight.completed(true, Err(address));
         out.clear();
         totals.render(&mut out, "K", 0);
-        assert_eq!(out, "NPASS PACKET_K2 label=K armed_attempts=0 read_ok=0 fault=0 budget_skipped=0 budget=2000 budget_hit=0 faulted_pages_high=0\n");
+        assert_eq!(out, "NPASS PACKET_K2 label=K armed_attempts=0 read_ok=0 fault=0 budget_skipped=0 budget=2000 budget_hit=0 faulted_pages_high=0 cas_retries=0 protect_ticks=0 policy_ticks=0 copy_ticks=0 samples=0\n");
     }
 
     #[test]
@@ -3566,6 +3854,25 @@ mod tests {
         assert_eq!(lookup(0x1014), Some(()));
         drop(_replay);
         assert_eq!(pool.totals.chunk.each_ref().map(|counter| counter.load(Relaxed)), [1, 1, 1, 1]);
+    }
+
+    #[test]
+    fn packet_profile_reports_named_sites_and_header_repetition() {
+        let profile = Profile::default();
+        profile.sites[ReadSite::HeaderDecl as usize][0].store(2, Relaxed);
+        let mut observed = HeaderProfile::default();
+        for _ in 0..2 {
+            observed.note(RunProfile { addresses: [0x1234, 0x5678], reads: [2, 3], armed: true,
+                ..Default::default() }, &Run::default());
+        }
+        observed.flush(&profile);
+        let mut out = String::new();
+        profile.render(&mut out, "K");
+        assert!(out.contains("site=header_decl reads=2 armed=0 bytes=0 sampled=0 sampled_ticks=0"));
+        assert!(out.contains("table=read_sites size=18 hits=0 high_water=1"));
+        assert!(out.contains("runs=2 armed_runs=2 vs_reads=4 ps_reads=6"));
+        assert!(out.contains("vs_same_prev=1 ps_same_prev=1"));
+        assert_eq!(out.lines().filter(|line| line.starts_with("NPASS PACKET_SITE ")).count(), 18);
     }
 
     #[test]
@@ -4140,8 +4447,8 @@ mod tests {
             let base = argument_base_from(&memory, walk.section, frame, snapshot.as_ref());
             assert_eq!(base, argument_base(&memory, walk.section, frame));
             assert_eq!(argument_words(&memory, base, 20), argument_words(&memory, argument_base(&memory, walk.section, frame), 20));
-            assert_eq!(read_run(&pool, &memory, &walk, frame, 1, snapshot.as_ref(), true),
-                read_run(&pool, &memory, &walk, frame, 1, None, false));
+            assert_eq!(read_run(&pool, &memory, &walk, frame, 1, snapshot.as_ref(), true, &mut RunProfile::default()),
+                read_run(&pool, &memory, &walk, frame, 1, None, false, &mut RunProfile::default()));
         }
     }
 
@@ -4163,8 +4470,8 @@ mod tests {
             Some(())
         };
         let memory = Memory::fixture(&copy);
-        let old = read_root(&pool, &memory, &walk, Err(Gap::Read), Ok([0; 32]), [None; 2]);
-        let snap = read_root(&pool, &memory, &walk, Err(Gap::Read), Ok([0; 32]), [Some(Some(0x4000)), Some(None)]);
+        let old = read_root(&pool, &memory, &walk, Err(Gap::Read), Ok([0; 32]), [None; 2], &Cell::new(0));
+        let snap = read_root(&pool, &memory, &walk, Err(Gap::Read), Ok([0; 32]), [Some(Some(0x4000)), Some(None)], &Cell::new(0));
         assert_eq!(old, snap);
         assert_eq!(snap.unwrap().guards, [Guard::Consumed, Guard::NotConsumed]);
     }

@@ -14,7 +14,7 @@ static DIVERSION: [[AtomicU64; 4]; MAX_SITES] = [const { [const { AtomicU64::new
 // order captures, declines and losses.
 static HANDLER: [[AtomicU64; 9]; MAX_SITES] = [const { [const { AtomicU64::new(0) }; 9] }; MAX_SITES];
 const SITE_WORDS: usize = 12;
-const PHASE_WORDS: usize = 7;
+const PHASE_WORDS: usize = 8;
 const PHASE_BASE: usize = MAX_SITES * SITE_WORDS;
 const LOSS_BASE: usize = PHASE_BASE + Phase::ALL.len() * PHASE_WORDS;
 const THREADS: usize = 128;
@@ -24,7 +24,8 @@ const THREAD_LOSS: usize = THREAD_BASE + THREADS * THREAD_WORDS;
 const SEAL_DROPS: usize = THREAD_LOSS + 1;
 const WALK_BASE: usize = SEAL_DROPS + 1;
 const MOVED_COMPARE: usize = WALK_BASE + 3;
-const WORDS: usize = MOVED_COMPARE + 1;
+const B7_EXTRA_PAIRS: usize = MOVED_COMPARE + 1;
+const WORDS: usize = B7_EXTRA_PAIRS + 1;
 static THREAD_TOTALS: [[AtomicU64; THREAD_WORDS]; THREADS] =
     [const { [const { AtomicU64::new(0) }; THREAD_WORDS] }; THREADS];
 static THREAD_EPOCHS: [AtomicU64; THREADS] = [const { AtomicU64::new(0) }; THREADS];
@@ -98,18 +99,43 @@ pub(in crate::gpu::native_pass) enum Phase {
     PacketSeal,
     PacketHandover,
     PacketCompare,
+    PacketSetup,
+    PacketBegin,
+    PacketBindings,
+    PacketClaim,
 }
 
 impl Phase {
-    const ALL: [Self; 22] = [
+    const ALL: [Self; 26] = [
         Self::EntrySnapshot, Self::MemberVersion, Self::Projection, Self::Submission,
         Self::ShaderInsert, Self::ShaderBindMiss, Self::Retire, Self::Release, Self::CullSeal,
         Self::OrderInit, Self::OrderWalk, Self::OrderDraw, Self::SealOrder, Self::OrderWait, Self::OrderImport,
         Self::PacketOpen, Self::PacketMember, Self::PacketRun, Self::PacketExit, Self::PacketSeal,
-        Self::PacketHandover, Self::PacketCompare,
+        Self::PacketHandover, Self::PacketCompare, Self::PacketSetup,
+        Self::PacketBegin, Self::PacketBindings, Self::PacketClaim,
     ];
     fn is_order(self) -> bool { (Self::OrderInit as usize..Self::PacketOpen as usize).contains(&(self as usize)) }
     fn is_packet(self) -> bool { self as usize >= Self::PacketOpen as usize }
+
+    fn enabled(self, site_timers: bool) -> bool {
+        match self {
+            Self::PacketHandover => !site_timers,
+            Self::PacketSetup | Self::PacketBegin | Self::PacketBindings | Self::PacketClaim => site_timers,
+            _ => true,
+        }
+    }
+
+    fn read_site(self) -> usize {
+        super::super::packet::EXPLICIT_READ_SITES + match self {
+            Self::PacketSetup | Self::PacketOpen => 0,
+            Self::PacketMember => 1,
+            Self::PacketRun => 2,
+            Self::PacketExit => 3,
+            Self::PacketSeal => 4,
+            Self::PacketHandover | Self::PacketBegin | Self::PacketBindings | Self::PacketClaim => 5,
+            _ => 6,
+        }
+    }
 
     fn name(self) -> &'static str {
         match self {
@@ -135,6 +161,10 @@ impl Phase {
             Self::PacketSeal => "packet_seal",
             Self::PacketHandover => "packet_handover",
             Self::PacketCompare => "packet_compare",
+            Self::PacketSetup => "packet_setup",
+            Self::PacketBegin => "packet_begin",
+            Self::PacketBindings => "packet_bindings",
+            Self::PacketClaim => "packet_claim",
         }
     }
 }
@@ -168,6 +198,7 @@ pub(in crate::gpu::native_pass) fn prepare(epoch: u64, slots: usize, legacy: boo
         site.store(0, Relaxed);
     }
     MOVED_COMPARE_TICKS.store(0, Relaxed);
+    EXTRA_TIMER_PAIRS.store(0, Relaxed);
     CUT_EPOCH.store(epoch, Release);
 }
 
@@ -214,6 +245,7 @@ pub(in crate::gpu::native_pass) fn capture_cut(epoch: u64, sequence: u64, walks:
     fields[SEAL_DROPS] = super::super::order::seal_dropped(epoch);
     fields[WALK_BASE..MOVED_COMPARE].copy_from_slice(&walks());
     fields[MOVED_COMPARE] = MOVED_COMPARE_TICKS.load(Relaxed);
+    fields[B7_EXTRA_PAIRS] = EXTRA_TIMER_PAIRS.load(Relaxed);
     cuts[sequence as usize % cuts.len()].write(sequence, fields);
 }
 
@@ -357,24 +389,148 @@ impl Drop for HandlerTimer {
 
 static PACKET_CLOCK: AtomicU64 = AtomicU64::new(0);
 static PACKET_PAIR: AtomicU64 = AtomicU64::new(0);
+static EXTRA_TIMER_PAIRS: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Default)]
 struct PacketReads {
     reads: u64,
     bytes: u64,
     children: u64,
+    armed: u64,
+    extra_pairs: u64,
+    site_timers: bool,
+    site_base: usize,
 }
 
 thread_local! {
     static PACKET_READS: Cell<Option<PacketReads>> = const { Cell::new(None) };
 }
 
-pub(in crate::gpu::native_pass) fn packet_read(bytes: usize) {
+fn packet_counters(note: impl FnOnce(&mut PacketReads)) {
     PACKET_READS.with(|current| {
-        if let Some(mut counters) = current.get() {
-            counters.reads += 1;
-            counters.bytes += bytes as u64;
-            current.set(Some(counters));
+        if let Some(mut count) = current.get() {
+            note(&mut count);
+            current.set(Some(count));
+        }
+    });
+}
+
+pub(in crate::gpu::native_pass) fn packet_read_counts() -> (u64, u64) {
+    PACKET_READS.with(|current| current.get().map_or((0, 0), |count| (count.reads, count.armed)))
+}
+
+pub(in crate::gpu::native_pass) struct SiteClock(u64);
+
+impl SiteClock {
+    pub(in crate::gpu::native_pass) fn start(enabled: bool) -> Option<Self> {
+        enabled.then(|| Self(packet_tick()))
+    }
+
+    pub(in crate::gpu::native_pass) fn finish(self) -> u64 {
+        let ticks = packet_tick().saturating_sub(self.0);
+        packet_counters(|count| count.extra_pairs += 1);
+        ticks
+    }
+}
+
+// DIAG-NP11B section 4 C3 specifies 11 sites plus the seven base phases.
+pub(in crate::gpu::native_pass) const PACKET_SITE_COUNT: usize = super::super::packet::EXPLICIT_READ_SITES + 7;
+
+#[derive(Clone, Copy, Default)]
+pub(in crate::gpu::native_pass) struct ReadSiteCounts {
+    pub(in crate::gpu::native_pass) reads: u64,
+    pub(in crate::gpu::native_pass) armed: u64,
+    pub(in crate::gpu::native_pass) bytes: u64,
+    pub(in crate::gpu::native_pass) sampled: u64,
+    pub(in crate::gpu::native_pass) ticks: u64,
+}
+
+struct ReadSites {
+    used: u32,
+    rows: [ReadSiteCounts; PACKET_SITE_COUNT],
+    samples: u64,
+    k2_samples: u64,
+    k2: [u64; 5],
+}
+
+thread_local! {
+    static PACKET_SITES: std::cell::RefCell<ReadSites> = const {
+        const EMPTY: ReadSiteCounts = ReadSiteCounts { reads: 0, armed: 0, bytes: 0, sampled: 0, ticks: 0 };
+        std::cell::RefCell::new(ReadSites { used: 0, rows: [EMPTY; PACKET_SITE_COUNT], samples: 0, k2_samples: 0, k2: [0; 5] })
+    };
+}
+
+pub(in crate::gpu::native_pass) struct PacketRead {
+    site: usize,
+    timer: Option<SiteClock>,
+}
+
+impl PacketRead {
+    pub(in crate::gpu::native_pass) fn start(site: Option<usize>, bytes: usize) -> Option<Self> {
+        let count = PACKET_READS.with(Cell::get)?;
+        let site = site.unwrap_or(count.site_base);
+        packet_counters(|count| {
+            count.reads += 1;
+            count.bytes += bytes as u64;
+        });
+        let sample = PACKET_SITES.with_borrow_mut(|sites| {
+            sites.used |= 1 << site;
+            let row = &mut sites.rows[site];
+            row.reads += 1;
+            row.bytes += bytes as u64;
+            if !count.site_timers { return false; }
+            sites.samples += 1;
+            sites.samples % 64 == 0
+        });
+        Some(Self { site, timer: SiteClock::start(sample) })
+    }
+
+    pub(in crate::gpu::native_pass) fn finish(self, armed: bool) {
+        let ticks = self.timer.map(SiteClock::finish);
+        if armed { packet_counters(|count| count.armed += 1); }
+        if armed || ticks.is_some() {
+            PACKET_SITES.with_borrow_mut(|sites| {
+                let row = &mut sites.rows[self.site];
+                row.armed += u64::from(armed);
+                if let Some(ticks) = ticks { row.sampled += 1; row.ticks += ticks; }
+            });
+        }
+    }
+}
+
+pub(in crate::gpu::native_pass) fn sample_k2_clock() -> Option<fn() -> u64> {
+    if !PACKET_READS.with(Cell::get).is_some_and(|count| count.site_timers) { return None; }
+    PACKET_SITES.with_borrow_mut(|sites| {
+        sites.k2_samples += 1;
+        (sites.k2_samples % 256 == 0).then_some(packet_tick as fn() -> u64)
+    })
+}
+
+pub(in crate::gpu::native_pass) fn packet_optional_pairs(pairs: u64) {
+    if pairs != 0 { packet_counters(|count| count.extra_pairs += pairs); }
+}
+
+pub(in crate::gpu::native_pass) fn packet_k2_profile(values: [u64; 5]) {
+    PACKET_SITES.with_borrow_mut(|sites| {
+        for (counter, value) in sites.k2.iter_mut().zip(values) { *counter += value; }
+    });
+}
+
+pub(in crate::gpu::native_pass) fn packet_site_armed(site: usize) -> u64 {
+    PACKET_SITES.with_borrow(|sites| sites.rows[site].armed)
+}
+
+fn flush_sites(epoch: u64) {
+    let pool_active = active_epoch() == Some(epoch);
+    PACKET_SITES.with_borrow_mut(|sites| {
+        let k2 = std::mem::take(&mut sites.k2);
+        if pool_active && k2 != [0; 5] { super::super::packet::note_k2_profile(k2); }
+        let mut used = std::mem::take(&mut sites.used);
+        while used != 0 {
+            let site = used.trailing_zeros() as usize;
+            used &= used - 1;
+            let counts = std::mem::take(&mut sites.rows[site]);
+            if pool_active { super::super::packet::note_read_site(site, counts); }
         }
     });
 }
@@ -413,9 +569,17 @@ pub(in crate::gpu::native_pass) struct PacketTimer {
 impl PacketTimer {
     pub(in crate::gpu::native_pass) fn start(phase: Phase, epoch: u64) -> Option<Self> {
         if active_epoch() != Some(epoch) { return None; }
+        let site_timers = super::super::packet::site_timers(epoch);
+        let phase = if site_timers { phase } else {
+            match phase {
+                Phase::PacketSetup => Phase::PacketOpen,
+                Phase::PacketBegin | Phase::PacketBindings | Phase::PacketClaim => Phase::PacketHandover,
+                _ => phase,
+            }
+        };
         let (prior, enclosing_start) = PACKET_READS.with(|cell| {
             let outer = cell.get().is_some().then(packet_tick);
-            (cell.replace(Some(PacketReads::default())), outer)
+            (cell.replace(Some(PacketReads { site_timers, site_base: phase.read_site(), ..Default::default() })), outer)
         });
         PHASES[phase as usize].0[0].fetch_add(1, Relaxed);
         Some(Self { phase, epoch, start: packet_tick(), prior, enclosing_start })
@@ -426,7 +590,10 @@ impl Drop for PacketTimer {
     fn drop(&mut self) {
         let elapsed = packet_tick().saturating_sub(self.start);
         let reads = PACKET_READS.with(|cell| cell.replace(self.prior)).unwrap_or_default();
-        if active_epoch() != Some(self.epoch) { return; }
+        if active_epoch() != Some(self.epoch) {
+            if self.prior.is_none() { flush_sites(self.epoch); }
+            return;
+        }
         let raw = elapsed.saturating_sub(reads.children);
         let net = raw.saturating_sub(PACKET_PAIR.load(Relaxed));
         let ratio = f64::from_bits(PACKET_CLOCK.load(Relaxed));
@@ -442,6 +609,17 @@ impl Drop for PacketTimer {
         totals[4].fetch_add(raw, Relaxed);
         totals[5].fetch_add(reads.reads, Relaxed);
         totals[6].fetch_add(reads.bytes, Relaxed);
+        if reads.armed != 0 { totals[7].fetch_add(reads.armed, Relaxed); }
+        if reads.extra_pairs != 0 && !matches!(self.phase, Phase::PacketCompare) {
+            EXTRA_TIMER_PAIRS.fetch_add(reads.extra_pairs, Relaxed);
+        }
+        if reads.site_timers {
+            let hz = frequency_hz();
+            if hz != 0 && qpc as f64 * 1_000_000.0 > hz as f64 * 20.0 {
+                super::super::packet::note_long_phase(self.phase, raw);
+            }
+        }
+        if self.prior.is_none() { flush_sites(self.epoch); }
         let moved = self.enclosing_start.map_or(0, |start| {
             let (inclusive, moved) = packet_child_ticks(start, packet_tick(), elapsed);
             PACKET_READS.with(|cell| {
@@ -481,19 +659,21 @@ fn render_packet_cost(
 ) {
     let hz = frequency_hz();
     let tsc_hz = crate::hle::kernel::time::tsc_hz();
-    let walk = [Phase::PacketOpen, Phase::PacketMember, Phase::PacketRun, Phase::PacketExit, Phase::PacketSeal];
+    let walk = [Phase::PacketOpen, Phase::PacketMember, Phase::PacketRun, Phase::PacketExit, Phase::PacketSeal, Phase::PacketSetup];
+    let handover = [Phase::PacketHandover, Phase::PacketBegin, Phase::PacketBindings, Phase::PacketClaim];
+    let selected = |phase: &Phase| phase.enabled(window.site_timers);
     let complete = flips != 0 && window.complete && hz != 0 && tsc_hz != 0;
     let available = complete && delta(THREAD_LOSS) == Some(0)
-        && walk.into_iter().chain([Phase::PacketHandover])
+        && walk.into_iter().chain(handover).filter(selected)
             .all(|phase| phase_ticks[phase as usize].is_some());
     let hits = |phase: Phase| delta(PHASE_BASE + phase as usize * PHASE_WORDS + 1).unwrap_or(0);
     let ticks = |phase: Phase| phase_ticks[phase as usize].unwrap_or(0);
     let walk_ticks = walk.into_iter().map(ticks).sum::<u64>();
-    let handover_ticks = ticks(Phase::PacketHandover);
+    let handover_ticks = handover.into_iter().map(ticks).sum::<u64>();
     let compare_ticks = phase_ticks[Phase::PacketCompare as usize];
     let b7_ticks = walk_ticks + handover_ticks;
     let per_flip_us = |ticks: u64| ticks as f64 * 1_000_000.0 / hz as f64 / flips as f64;
-    let b7_window = available && hits(Phase::PacketMember) != 0 && window.packet_full_rate;
+    let b7_window = available && hits(Phase::PacketMember) != 0 && window.packet_full_rate && !window.site_timers;
     // The compare timer only completes after a member has been handed over.
     // Its hit count is evidence of work, while its time stays outside B7.
     let b7 = packet_b7(b7_window.then(|| per_flip_us(b7_ticks)), hits(Phase::PacketCompare));
@@ -506,13 +686,22 @@ fn render_packet_cost(
     let moved_us = display(delta(MOVED_COMPARE).unwrap_or(0));
     let largest = (0..THREADS).filter_map(|i| delta(THREAD_BASE + i * THREAD_WORDS + 3)).max().unwrap_or(0);
     let largest_thread_us = display(largest);
-    let _ = writeln!(out, "NPASS PACKET_COST label={label} walk_read_us={walk_read_us} handover_us={handover_us} b7_sum_us={b7_sum_us} compare_us={compare_us} moved_us={moved_us} largest_thread_us={largest_thread_us} b7={b7}");
+    let _ = write!(out, "NPASS PACKET_COST label={label} walk_read_us={walk_read_us} handover_us={handover_us} b7_sum_us={b7_sum_us} compare_us={compare_us} moved_us={moved_us} largest_thread_us={largest_thread_us} b7={b7}");
+    if window.site_timers {
+        let pair = PACKET_PAIR.load(Relaxed) as f64;
+        let timer_pair_ns = pair * 1_000_000_000.0 / tsc_hz.max(1) as f64;
+        let extra = delta(B7_EXTRA_PAIRS).unwrap_or(0) as f64 * pair * hz as f64 / tsc_hz.max(1) as f64;
+        let b7_sum_net_us = display(b7_ticks.saturating_sub(extra as u64));
+        let _ = write!(out, " timer_pair_ns={timer_pair_ns:.3} b7_sum_net_us={b7_sum_net_us}");
+    }
+    out.push('\n');
 }
 
 
 pub(in crate::gpu::native_pass) struct Window {
     pub(in crate::gpu::native_pass) packet: bool,
     pub(in crate::gpu::native_pass) packet_full_rate: bool,
+    pub(in crate::gpu::native_pass) site_timers: bool,
     pub(in crate::gpu::native_pass) legacy: bool,
     pub(in crate::gpu::native_pass) seal_order: bool,
     pub(in crate::gpu::native_pass) epoch: u64,
@@ -573,7 +762,7 @@ pub(super) fn render(
     let us = |ticks: u64, hz: u64| ticks as f64 * 1_000_000.0 / hz as f64;
     let mut phase_ticks = [None; Phase::ALL.len()];
     for phase in Phase::ALL {
-        if phase.is_packet() && !window.packet || !phase.is_packet() && !window.legacy { continue; }
+        if phase.is_packet() && (!window.packet || !phase.enabled(window.site_timers)) || !phase.is_packet() && !window.legacy { continue; }
         if phase.is_order() && !window.seal_order { continue; }
         if matches!(phase, Phase::CullSeal) && !window.cull_join { continue; }
         let i = phase as usize;
@@ -591,6 +780,10 @@ pub(super) fn render(
                 let ns_per_hit = if hits == 0 { "unavailable".into() }
                     else { format!("{:.3}", us(ticks, hz) * 1000.0 / hits as f64) };
                 let _ = write!(out, " hits_per_flip={hits_per_flip:.3} ns_per_hit={ns_per_hit}");
+            }
+            if phase.is_packet() {
+                let [reads, read_bytes, armed] = [5, 6, 7].map(|word| delta(base + word).unwrap_or(0));
+                let _ = write!(out, " reads={reads} read_bytes={read_bytes} armed={armed}");
             }
             out.push('\n');
         } else {
@@ -702,7 +895,7 @@ pub(super) fn render(
     // Insert/bind timing is already covered by the setter diversions.
     let phases_in_total = || Phase::ALL.into_iter().filter(|phase| {
         !matches!(phase, Phase::ShaderInsert | Phase::ShaderBindMiss | Phase::PacketCompare)
-            && (if phase.is_packet() { window.packet } else { window.legacy })
+            && (if phase.is_packet() { window.packet && phase.enabled(window.site_timers) } else { window.legacy })
             && (!phase.is_order() || window.seal_order)
             && (!matches!(phase, Phase::CullSeal) || window.cull_join)
     });
@@ -808,6 +1001,22 @@ fn unavailable(out: &mut String, label: &str, name: &str, status: &str, reason: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packet_site_timers_off_never_starts_a_probe() {
+        FIXTURE_TICK.with(|clock| clock.set(Some(10)));
+        PACKET_READS.with(|slot| slot.set(Some(PacketReads::default())));
+        assert!(SiteClock::start(false).is_none());
+        for _ in 0..512 {
+            PacketRead::start(Some(0), 20).unwrap().finish(true);
+            assert!(sample_k2_clock().is_none());
+        }
+        assert_eq!(packet_read_counts(), (512, 512));
+        assert_eq!(FIXTURE_TICK.with(Cell::get), Some(10));
+        PACKET_READS.with(|slot| slot.set(None));
+        FIXTURE_TICK.with(|clock| clock.set(None));
+        flush_sites(0);
+    }
 
     #[test]
     fn packet_nested_window_charges_bookkeeping_to_child() {

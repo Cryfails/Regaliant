@@ -2605,6 +2605,10 @@ pub(crate) trait WalkArmPolicy {
 pub(crate) struct WalkCopyObservation {
     pub(crate) refusal: Option<(u64, bool)>,
     pub(crate) fault: Option<u64>,
+    pub(crate) armed: bool,
+    pub(crate) clock: Option<fn() -> u64>,
+    pub(crate) timing: [u64; 3],
+    pub(crate) pairs: u64,
 }
 
 fn walk_protection(start: u64, end: u64) -> Option<(u64, bool)> {
@@ -2652,7 +2656,13 @@ pub(crate) fn checked_armed_walk_copy(
     let end = walk_copy_end(start, len)?;
     if !generation_matches() { return Err(GuestCopyError::Generation); }
     let readable = table(start, end);
+    let protect = observation.clock.map(|clock| clock());
     let before = if readable { protection(start, end) } else { None };
+    if let Some(stamp) = protect {
+        observation.timing[0] = observation.clock.unwrap()().saturating_sub(stamp);
+        observation.pairs += 1;
+    }
+    observation.armed = before.is_some();
     if !generation_matches() { return Err(GuestCopyError::Generation); }
     if !readable { return Err(GuestCopyError::Table); }
     if before.is_some_and(|(_, held)| held) {
@@ -2660,7 +2670,13 @@ pub(crate) fn checked_armed_walk_copy(
         return Err(GuestCopyError::Armed);
     }
     let armed = before.is_some();
-    match policy.choose(start, end, armed) {
+    let start_policy = observation.clock.map(|clock| clock());
+    let choice = policy.choose(start, end, armed);
+    if let Some(stamp) = start_policy {
+        observation.timing[1] = observation.clock.unwrap()().saturating_sub(stamp);
+        observation.pairs += 1;
+    }
+    match choice {
         WalkArmChoice::Copy => {}
         WalkArmChoice::Refuse => {
             observation.refusal = before;
@@ -2671,9 +2687,24 @@ pub(crate) fn checked_armed_walk_copy(
             return Err(GuestCopyError::Fault);
         }
     }
+    let start_copy = observation.clock.map(|clock| clock());
     let copied = copy();
+    if let Some(stamp) = start_copy {
+        observation.timing[2] = observation.clock.unwrap()().saturating_sub(stamp);
+        observation.pairs += 1;
+    }
+    let complete = observation.clock.map(|clock| clock());
     policy.completed(armed, copied);
+    if let Some(stamp) = complete {
+        observation.timing[1] += observation.clock.unwrap()().saturating_sub(stamp);
+        observation.pairs += 1;
+    }
+    let protect = observation.clock.map(|clock| clock());
     let after = if copied.is_ok() { held_after(start, end) } else { None };
+    if let Some(stamp) = protect {
+        observation.timing[0] += observation.clock.unwrap()().saturating_sub(stamp);
+        observation.pairs += 1;
+    }
     if !generation_matches() { return Err(GuestCopyError::Generation); }
     if let Err(address) = copied {
         observation.fault = Some(address);

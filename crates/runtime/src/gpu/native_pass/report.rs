@@ -227,6 +227,7 @@ struct ArmOptions {
     preset_hook: bool,
     armed_ro_reads: bool,
     refuse_armed: bool,
+    site_timers: bool,
     view: Option<u32>,
 }
 
@@ -249,6 +250,7 @@ impl ArmOptions {
                 "preset_hook" => options.preset_hook = true,
                 "armed_ro_reads" => options.armed_ro_reads = true,
                 "refuse_armed" => options.refuse_armed = true,
+                "site_timers" => options.site_timers = true,
                 word if word.starts_with("view=") => {
                     options.view = Some(word[5..].parse().map_err(|_| USAGE)?);
                 }
@@ -259,7 +261,7 @@ impl ArmOptions {
     }
 
     fn packet_options(mut self, label: &str) -> Result<Self, &'static str> {
-        if (self.preset_hook || self.armed_ro_reads) && !packet_label(label) { return Err(USAGE); }
+        if (self.preset_hook || self.armed_ro_reads || self.site_timers) && !packet_label(label) { return Err(USAGE); }
         if self.refuse_armed && (label != "K" || self.armed_ro_reads) { return Err(USAGE); }
         self.armed_ro_reads = packet_label(label) && !self.refuse_armed;
         Ok(self)
@@ -408,7 +410,7 @@ fn arm_window<'a>(
     if reader_proof { readers::proof::arm(epoch); }
     super::span::fam2::rows::arm(epoch, fam2_rows || cull_join);
     readers::cull::arm(epoch, cull_join);
-    if packet { super::packet::arm(epoch, packet_only, options.preset_hook, options.armed_ro_reads); }
+    if packet { super::packet::arm(epoch, packet_only, options.preset_hook, options.armed_ro_reads, options.site_timers); }
     readers::arm(epoch, reader_capture && level == 1, level == 1 && !packet_only, reader_disables);
     if draw_sites {
         draw_sites::arm(epoch);
@@ -452,7 +454,7 @@ pub(super) fn readers_off(finish: impl FnOnce()) {
 }
 
 pub(crate) const USAGE: &str =
-    "usage: npass reset | npass arm <X|A|H|E1|A2|K|K2|L|A3|P|A4|O1|O2|O3|S> <8|128> [seal_order=<0|1>] [cull_join=<0|1>] [lower_draw] [fam2_rows] [draw_sites=<0|1>] [reader_proof=<0|1>] [setters] [preset_hook] [armed_ro_reads|refuse_armed] [view=<n>] | npass report | npass switch stream_receipts <0|1> | npass fault_shadow <0|1>";
+    "usage: npass reset | npass arm <X|A|H|E1|A2|K|K2|L|A3|P|A4|O1|O2|O3|S> <8|128> [seal_order=<0|1>] [cull_join=<0|1>] [lower_draw] [fam2_rows] [draw_sites=<0|1>] [reader_proof=<0|1>] [setters] [preset_hook] [armed_ro_reads|refuse_armed] [site_timers] [view=<n>] | npass report | npass switch stream_receipts <0|1> | npass fault_shadow <0|1>";
 
 fn require_measurement() -> Result<(), &'static str> {
     if flightrec::measurement_owned_by(flightrec::MeasurementOwner::NativePass) {
@@ -896,6 +898,7 @@ impl Window {
             reader: (self.reader_capture || packet_only_label(self.label)).then_some(reader_cost::Window {
                 packet: packet_label(self.label),
                 packet_full_rate: true,
+                site_timers: self.options.site_timers,
                 legacy: self.reader_capture,
                 seal_order: self.seal_order,
                 epoch: self.epoch,

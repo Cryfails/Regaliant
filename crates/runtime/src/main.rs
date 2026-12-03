@@ -156,6 +156,8 @@ fn report_huge_alloc(size: usize) {
 
 unsafe impl std::alloc::GlobalAlloc for GuardedAlloc {
     unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
+        #[cfg(test)]
+        gpu::native_pass::direct::alloc_tick();
         if l.size() > HUGE_ALLOC {
             report_huge_alloc(l.size());
         }
@@ -166,6 +168,8 @@ unsafe impl std::alloc::GlobalAlloc for GuardedAlloc {
         p
     }
     unsafe fn alloc_zeroed(&self, l: std::alloc::Layout) -> *mut u8 {
+        #[cfg(test)]
+        gpu::native_pass::direct::alloc_tick();
         if l.size() > HUGE_ALLOC {
             report_huge_alloc(l.size());
         }
@@ -182,6 +186,8 @@ unsafe impl std::alloc::GlobalAlloc for GuardedAlloc {
         unsafe { heap::HostAlloc.dealloc(p, l) }
     }
     unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, new_size: usize) -> *mut u8 {
+        #[cfg(test)]
+        gpu::native_pass::direct::alloc_tick();
         if new_size > HUGE_ALLOC {
             report_huge_alloc(new_size);
         }

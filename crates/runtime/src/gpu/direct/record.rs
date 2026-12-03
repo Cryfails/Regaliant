@@ -121,6 +121,8 @@ pub struct WalkState {
     pub area: Field<vk::Rect2D>,
     pub samples: Field<vk::SampleCountFlags>,
     pub load_store: Field<LoadStore>,
+    pub layers: Field<u32>,
+    pub resolve: Field<bool>,
     pub color_count: Field<u8>,
     pub viewport: Field<[u32; 6]>,
     pub scissor: Field<vk::Rect2D>,
@@ -262,7 +264,13 @@ pub struct StateRun<'a> {
     pub index_descriptor: Field<[u32; 4]>,
     pub ordinary: Field<bool>,
     /// Native staging snapshots, in ROOT_SLOTS order, with their seal proofs.
-    pub slots: [Field<&'a [u8]>; ROOT_SLOTS.len()],
+    pub slots: [Field<RootSlot<'a>>; ROOT_SLOTS.len()],
+}
+
+#[derive(Clone, Copy)]
+pub struct RootSlot<'a> {
+    pub address: u64,
+    pub bytes: &'a [u8],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

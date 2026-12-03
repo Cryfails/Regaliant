@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use super::desc;
 mod compare;
 #[path = "../direct/mod.rs"]
-pub(super) mod direct;
+pub(crate) mod direct;
 pub(crate) mod cost;
 mod game;
 pub(crate) mod handover;

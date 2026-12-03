@@ -1,0 +1,105 @@
+//! Shader-object commands that the ordinary device shims do not intercept.
+
+use super::{Op, record};
+use ash::{ext::shader_object, vk};
+
+#[derive(Clone, Copy)]
+pub(in crate::gpu) enum ShaderState {
+    PolygonMode(vk::PolygonMode),
+    DepthClamp(vk::Bool32),
+    DepthClip(vk::Bool32),
+    RasterSamples(vk::SampleCountFlags),
+    SampleMask(vk::SampleCountFlags, [vk::SampleMask; 2]),
+    AlphaToCoverage(vk::Bool32),
+    AlphaToOne(vk::Bool32),
+    LogicOpEnable(vk::Bool32),
+    LogicOp(vk::LogicOp),
+    BlendEnable(u32, vk::Bool32),
+    BlendEquation(u32, vk::ColorBlendEquationEXT),
+    ColorWriteMask(u32, vk::ColorComponentFlags),
+}
+
+impl ShaderState {
+    pub(super) unsafe fn play(self, cb: vk::CommandBuffer, f: &shader_object::DeviceFn) {
+        unsafe {
+            match self {
+                Self::PolygonMode(mode) => (f.cmd_set_polygon_mode_ext)(cb, mode),
+                Self::DepthClamp(enable) => (f.cmd_set_depth_clamp_enable_ext)(cb, enable),
+                Self::DepthClip(enable) => (f.cmd_set_depth_clip_enable_ext)(cb, enable),
+                Self::RasterSamples(samples) => (f.cmd_set_rasterization_samples_ext)(cb, samples),
+                Self::SampleMask(samples, mask) => (f.cmd_set_sample_mask_ext)(cb, samples, mask.as_ptr()),
+                Self::AlphaToCoverage(enable) => (f.cmd_set_alpha_to_coverage_enable_ext)(cb, enable),
+                Self::AlphaToOne(enable) => (f.cmd_set_alpha_to_one_enable_ext)(cb, enable),
+                Self::LogicOpEnable(enable) => (f.cmd_set_logic_op_enable_ext)(cb, enable),
+                Self::LogicOp(op) => (f.cmd_set_logic_op_ext)(cb, op),
+                Self::BlendEnable(slot, enable) => (f.cmd_set_color_blend_enable_ext)(cb, slot, 1, &enable),
+                Self::BlendEquation(slot, equation) => (f.cmd_set_color_blend_equation_ext)(cb, slot, 1, &equation),
+                Self::ColorWriteMask(slot, mask) => (f.cmd_set_color_write_mask_ext)(cb, slot, 1, &mask),
+            }
+        }
+    }
+}
+
+/// Like the ordinary shims, the command buffer must be recorded from its
+/// owning thread. An unclaimed buffer is recorded through the loaded device.
+pub(in crate::gpu) unsafe fn bind_shaders(
+    cb: vk::CommandBuffer,
+    loader: &shader_object::DeviceFn,
+    stages: &[vk::ShaderStageFlags],
+    shaders: &[vk::ShaderEXT],
+) {
+    assert_eq!(stages.len(), shaders.len());
+    if !record(cb, |list| {
+        let stages = list.put(stages.as_ptr(), stages.len() as u32);
+        let shaders = list.put(shaders.as_ptr(), shaders.len() as u32);
+        list.ops.push(Op::BindShaders(stages, shaders));
+    }) {
+        super::direct(cb);
+        unsafe { (loader.cmd_bind_shaders_ext)(cb, stages.len() as u32, stages.as_ptr(), shaders.as_ptr()) };
+    }
+}
+
+pub(in crate::gpu) unsafe fn vertex_input(
+    cb: vk::CommandBuffer,
+    loader: &shader_object::DeviceFn,
+    bindings: &[vk::VertexInputBindingDescription2EXT<'_>],
+    attributes: &[vk::VertexInputAttributeDescription2EXT<'_>],
+) {
+    // The deferred arena owns the descriptions, including all their data.
+    assert!(bindings.iter().all(|b| b.p_next.is_null()) && attributes.iter().all(|a| a.p_next.is_null()));
+    if !record(cb, |list| {
+        let bindings = list.put(bindings.as_ptr(), bindings.len() as u32);
+        let attributes = list.put(attributes.as_ptr(), attributes.len() as u32);
+        list.ops.push(Op::VertexInput(bindings, attributes));
+    }) {
+        super::direct(cb);
+        unsafe { (loader.cmd_set_vertex_input_ext)(cb, bindings.len() as u32, bindings.as_ptr(), attributes.len() as u32, attributes.as_ptr()) };
+    }
+}
+
+pub(in crate::gpu) unsafe fn shader_state(cb: vk::CommandBuffer, loader: &shader_object::DeviceFn, state: ShaderState) {
+    if !record(cb, |list| list.ops.push(Op::ShaderState(state))) {
+        super::direct(cb);
+        unsafe { state.play(cb, loader) };
+    }
+}
+
+pub(in crate::gpu) unsafe fn viewports_with_count(cb: vk::CommandBuffer, device: &ash::Device, viewports: &[vk::Viewport]) {
+    if !record(cb, |list| {
+        let viewports = list.put(viewports.as_ptr(), viewports.len() as u32);
+        list.ops.push(Op::ViewportsWithCount(viewports));
+    }) {
+        super::direct(cb);
+        unsafe { device.cmd_set_viewport_with_count(cb, viewports) };
+    }
+}
+
+pub(in crate::gpu) unsafe fn scissors_with_count(cb: vk::CommandBuffer, device: &ash::Device, scissors: &[vk::Rect2D]) {
+    if !record(cb, |list| {
+        let scissors = list.put(scissors.as_ptr(), scissors.len() as u32);
+        list.ops.push(Op::ScissorsWithCount(scissors));
+    }) {
+        super::direct(cb);
+        unsafe { device.cmd_set_scissor_with_count(cb, scissors) };
+    }
+}

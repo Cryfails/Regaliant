@@ -519,6 +519,14 @@ fn witness_rank(
     State(state)
 }
 
+
+struct DepthUse {
+    z_write: bool,
+    s_write: bool,
+    clear_z: bool,
+    clear_s: bool,
+}
+
 pub(super) struct Rendering {
     pub colors: [Option<Target>; MAX_RT],
     pub depth: Option<Target>,
@@ -2802,6 +2810,136 @@ impl Exec {
         self.barrier();
     }
 
+    /// Use the old draw's rendering decision and account for this draw's
+    /// per-aspect accesses. The caller has already resolved attachment hazards,
+    /// including metadata clears and texture conflicts.
+    #[inline(always)]
+    fn ensure_rendering(
+        &mut self, colors: [Option<Target>; MAX_RT], depth: Option<Target>, area: (u32, u32),
+        bounds: &[super::Bound], vs_addr: u64, ps_addr: u64, ps: Option<&Prepared>, a: &DrawArgs,
+        depth_use: DepthUse, has_expectation: bool,
+    ) -> bool {
+        let DepthUse { z_write, s_write, clear_z, clear_s } = depth_use;
+        // Rendering instance: reuse it while the attachments stay the same
+        // and no attachment is both written and sampled in it (Vulkan's
+        // rule for an image that is an attachment and a descriptor at once;
+        // `tune feedback_exact`, else any sampled attachment ends it: ~266
+        // instances per gate frame, each with a full barrier).
+        let writes_ds = z_write || s_write || clear_z || clear_s;
+        // This draw's writes of the depth attachment's [depth, stencil].
+        let ds_writes = [z_write || clear_z, s_write || clear_s];
+        let draw_writes = |img: vk::Image| colors.iter().flatten().any(|t| t.image == img) || (writes_ds && depth.as_ref().is_some_and(|d| d.image == img));
+        let sampled_now = |img: vk::Image| bounds.iter().any(|b| b.images.contains(&img));
+        let stored_now = |img: vk::Image| bounds.iter().any(|b| b.stored.contains(&img));
+        // Its sampling of the depth attachment's [depth, stencil] (any view
+        // that is not R8_UINT reads depth).
+        let ds_sampled_now = |img: vk::Image| [bounds.iter().any(|b| b.images.contains(&img) && !b.stencil_views.contains(&img)), bounds.iter().any(|b| b.stencil_views.contains(&img))];
+        let exact = super::super::tune::feedback_exact();
+        let mut samples_attachment = false;
+        let feedback = self.rendering.as_ref().is_some_and(|r| {
+            let color = r.colors.iter().flatten().any(|t| {
+                let a = t.image;
+                let sampled = sampled_now(a);
+                samples_attachment |= sampled;
+                if !exact {
+                    return sampled;
+                }
+                stored_now(a) || (sampled && (draw_writes(a) || r.written.contains(&a))) || (draw_writes(a) && r.sampled.contains(&a))
+            });
+            let ds = r.depth.as_ref().is_some_and(|t| {
+                let a = t.image;
+                let sampled = sampled_now(a);
+                samples_attachment |= sampled;
+                if !exact {
+                    return sampled;
+                }
+                let now = ds_sampled_now(a);
+                stored_now(a) || (0..2).any(|k| (now[k] && (ds_writes[k] || r.ds_written[k])) || (ds_writes[k] && r.ds_sampled[k]))
+            });
+            color || ds
+        });
+        let same = self.rendering.as_ref().is_some_and(|r| r.colors == colors && r.depth == depth);
+        if draw_traces() {
+            trace_ps_targets(ps_addr, &colors, &depth);
+        }
+        if super::super::passmap::armed() {
+            super::super::passmap::draw(&self.name, vs_addr, ps, &colors, &depth, !same);
+        }
+        if (!same || feedback) && has_expectation {
+            delta_mismatch(3, vs_addr, ps_addr);
+        }
+        if samples_attachment && same {
+            super::FEEDBACK[feedback as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // What the sampled attachment is and how this draw uses it
+            // (statistics): [color written by the draw, color not written,
+            // depth with depth writes, with stencil writes only, with a
+            // clear only, depth not written, stored to].
+            let r = self.rendering.as_ref().unwrap();
+            let mut kinds = [false; 7];
+            for t in r.colors.iter().flatten() {
+                if sampled_now(t.image) {
+                    kinds[if draw_writes(t.image) { 0 } else { 1 }] = true;
+                }
+                if stored_now(t.image) {
+                    kinds[6] = true;
+                }
+            }
+            if r.depth.as_ref().is_some_and(|d| sampled_now(d.image)) {
+                kinds[if z_write { 2 } else if s_write { 3 } else if clear_z || clear_s { 4 } else { 5 }] = true;
+            }
+            for (k, &on) in kinds.iter().enumerate() {
+                if on {
+                    super::FEEDBACK_KINDS[k].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            if dsw!(self, profiling, super::profiling_on()) {
+                let ps_addr = ps.map_or(0, |p| p.addr);
+                *super::FEEDBACK_PS.lock().get_or_insert_with(std::collections::HashMap::new).entry(ps_addr).or_default() += 1;
+            }
+        }
+        if !same || feedback {
+            if feedback {
+                self.end_rendering();
+            } else {
+                self.end_rendering();
+            }
+            self.barrier_if_wanted(true);
+            // Menu & HUD Size: the interface layer's scaled copy before the composite.
+            if let Some(job) = self.ui_job.take() {
+                super::super::uiscale::record(self.cmd(), job);
+            }
+            self.begin_rendering(colors, depth, area);
+        } else if dsw!(self, race_checks, super::super::tune::race_checks()) && self.barrier_wanted {
+            super::UNORDERED[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if dsw!(self, race_checks, super::super::tune::race_checks()) {
+            self.note_unordered(bounds, &[vs_addr, ps_addr], true);
+        }
+        if super::unordered_diag() {
+            let ib = a.index.map(|(ad, sz)| (ad, a.count as u64 * sz as u64));
+            self.note_draw_reads(bounds, ib);
+        }
+        if let Some(r) = self.rendering.as_mut() {
+            for t in r.colors.iter().flatten() {
+                let a = t.image;
+                if draw_writes(a) && !r.written.contains(&a) {
+                    r.written.push(a);
+                }
+                if sampled_now(a) && !r.sampled.contains(&a) {
+                    r.sampled.push(a);
+                }
+            }
+            if let Some(a) = r.depth.as_ref().map(|t| t.image) {
+                let now = ds_sampled_now(a);
+                for k in 0..2 {
+                    r.ds_written[k] |= ds_writes[k];
+                    r.ds_sampled[k] |= now[k];
+                }
+            }
+        }
+        self.rendering.as_ref().is_none_or(|r| r.colors.iter().flatten().chain(r.depth.iter()).any(|t| sampled_now(t.image) || stored_now(t.image)))
+    }
+
     fn begin_rendering(&mut self, colors: [Option<Target>; MAX_RT], depth: Option<Target>, area: (u32, u32)) {
         self.since_draws = true;
         let n = colors.iter().rposition(Option::is_some).map(|i| i + 1).unwrap_or(0);
@@ -4284,129 +4422,11 @@ impl Exec {
             }
         }
         let t_bind = since(t0);
-        // (A buffer-delta draw keeps the instance: the draw before it
-        // neither sampled nor stored an attachment of it.)
-        let mut touches = true;
-        if delta.is_none() {
-            // Rendering instance: reuse it while the attachments stay the same
-            // and no attachment is both written and sampled in it (Vulkan's
-            // rule for an image that is an attachment and a descriptor at once;
-            // `tune feedback_exact`, else any sampled attachment ends it: ~266
-            // instances per gate frame, each with a full barrier).
-            let writes_ds = z_write || s_write || clear_z || clear_s;
-            // This draw's writes of the depth attachment's [depth, stencil].
-            let ds_writes = [z_write || clear_z, s_write || clear_s];
-            let draw_writes = |img: vk::Image| colors.iter().flatten().any(|t| t.image == img) || (writes_ds && depth.as_ref().is_some_and(|d| d.image == img));
-            let sampled_now = |img: vk::Image| bounds.iter().any(|b| b.images.contains(&img));
-            let stored_now = |img: vk::Image| bounds.iter().any(|b| b.stored.contains(&img));
-            // Its sampling of the depth attachment's [depth, stencil] (any view
-            // that is not R8_UINT reads depth).
-            let ds_sampled_now = |img: vk::Image| [bounds.iter().any(|b| b.images.contains(&img) && !b.stencil_views.contains(&img)), bounds.iter().any(|b| b.stencil_views.contains(&img))];
-            let exact = super::super::tune::feedback_exact();
-            let mut samples_attachment = false;
-            let feedback = self.rendering.as_ref().is_some_and(|r| {
-                let color = r.colors.iter().flatten().any(|t| {
-                    let a = t.image;
-                    let sampled = sampled_now(a);
-                    samples_attachment |= sampled;
-                    if !exact {
-                        return sampled;
-                    }
-                    stored_now(a) || (sampled && (draw_writes(a) || r.written.contains(&a))) || (draw_writes(a) && r.sampled.contains(&a))
-                });
-                let ds = r.depth.as_ref().is_some_and(|t| {
-                    let a = t.image;
-                    let sampled = sampled_now(a);
-                    samples_attachment |= sampled;
-                    if !exact {
-                        return sampled;
-                    }
-                    let now = ds_sampled_now(a);
-                    stored_now(a) || (0..2).any(|k| (now[k] && (ds_writes[k] || r.ds_written[k])) || (ds_writes[k] && r.ds_sampled[k]))
-                });
-                color || ds
-            });
-            let same = self.rendering.as_ref().is_some_and(|r| r.colors == colors && r.depth == depth);
-            if draw_traces() {
-                trace_ps_targets(ps_addr, &colors, &depth);
-            }
-            if super::super::passmap::armed() {
-                super::super::passmap::draw(&self.name, vs.addr, ps.as_ref(), &colors, &depth, !same);
-            }
-            if (!same || feedback) && expect.is_some() {
-                delta_mismatch(3, vs.addr, ps_addr);
-            }
-            if samples_attachment && same {
-                super::FEEDBACK[feedback as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                // What the sampled attachment is and how this draw uses it
-                // (statistics): [color written by the draw, color not written,
-                // depth with depth writes, with stencil writes only, with a
-                // clear only, depth not written, stored to].
-                let r = self.rendering.as_ref().unwrap();
-                let mut kinds = [false; 7];
-                for t in r.colors.iter().flatten() {
-                    if sampled_now(t.image) {
-                        kinds[if draw_writes(t.image) { 0 } else { 1 }] = true;
-                    }
-                    if stored_now(t.image) {
-                        kinds[6] = true;
-                    }
-                }
-                if r.depth.as_ref().is_some_and(|d| sampled_now(d.image)) {
-                    kinds[if z_write { 2 } else if s_write { 3 } else if clear_z || clear_s { 4 } else { 5 }] = true;
-                }
-                for (k, &on) in kinds.iter().enumerate() {
-                    if on {
-                        super::FEEDBACK_KINDS[k].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    }
-                }
-                if dsw!(self, profiling, super::profiling_on()) {
-                    let ps_addr = ps.as_ref().map_or(0, |p| p.addr);
-                    *super::FEEDBACK_PS.lock().get_or_insert_with(std::collections::HashMap::new).entry(ps_addr).or_default() += 1;
-                }
-            }
-            if !same || feedback {
-                if feedback {
-                    self.end_rendering();
-                } else {
-                    self.end_rendering();
-                }
-                self.barrier_if_wanted(true);
-                // Menu & HUD Size: the interface layer's scaled copy before the composite.
-                if let Some(job) = self.ui_job.take() {
-                    super::super::uiscale::record(self.cmd(), job);
-                }
-                self.begin_rendering(colors, depth, area);
-            } else if dsw!(self, race_checks, super::super::tune::race_checks()) && self.barrier_wanted {
-                super::UNORDERED[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-            if dsw!(self, race_checks, super::super::tune::race_checks()) {
-                self.note_unordered(&bounds, &[vs.addr, ps_addr], true);
-            }
-            if super::unordered_diag() {
-                let ib = a.index.map(|(ad, sz)| (ad, a.count as u64 * sz as u64));
-                self.note_draw_reads(&bounds, ib);
-            }
-            if let Some(r) = self.rendering.as_mut() {
-                for t in r.colors.iter().flatten() {
-                    let a = t.image;
-                    if draw_writes(a) && !r.written.contains(&a) {
-                        r.written.push(a);
-                    }
-                    if sampled_now(a) && !r.sampled.contains(&a) {
-                        r.sampled.push(a);
-                    }
-                }
-                if let Some(a) = r.depth.as_ref().map(|t| t.image) {
-                    let now = ds_sampled_now(a);
-                    for k in 0..2 {
-                        r.ds_written[k] |= ds_writes[k];
-                        r.ds_sampled[k] |= now[k];
-                    }
-                }
-            }
-            touches = self.rendering.as_ref().is_none_or(|r| r.colors.iter().flatten().chain(r.depth.iter()).any(|t| sampled_now(t.image) || stored_now(t.image)));
-        }
+        // A buffer-delta draw keeps its previously checked rendering instance.
+        let touches = if delta.is_none() {
+            self.ensure_rendering(colors, depth, area, &bounds, vs.addr, ps_addr, ps.as_ref(), a,
+                DepthUse { z_write, s_write, clear_z, clear_s }, expect.is_some())
+        } else { true };
         lap.mark(14);
         let c = ctx();
         let cmd = self.cmd();

@@ -586,6 +586,22 @@ pub(in crate::gpu::native_pass) fn np12_phase_fixture<T>(run: impl FnOnce() -> T
 }
 
 #[cfg(test)]
+pub(in crate::gpu::native_pass) fn fixture_clock_active() -> bool {
+    FIXTURE_TICK.with(|clock| clock.get().is_some())
+}
+
+#[cfg(test)]
+pub(in crate::gpu::native_pass) fn fixture_phase_rows(out: &mut String, label: &str) {
+    for phase in Phase::ALL {
+        let group = phase.name();
+        let [starts, hits, ticks, max_ticks, raw, reads, bytes, armed] =
+            PHASES[phase as usize].0.each_ref().map(|n| n.load(Relaxed));
+        writeln!(out, "NPASS FIXTURE_PHASE label={label} group={group} starts={starts} hits={hits} ticks={ticks} max_ticks={max_ticks} raw={raw} reads={reads} bytes={bytes} armed={armed}").unwrap();
+    }
+    writeln!(out, "NPASS FIXTURE_PAIRS label={label} extra={}", EXTRA_TIMER_PAIRS.load(Relaxed)).unwrap();
+}
+
+#[cfg(test)]
 pub(in crate::gpu::native_pass) fn packet_open_fixture(epoch: u64, run: impl FnOnce(fn() -> u64)) -> [u64; 5] {
     // The calling fixture runs in its own process.
     prepare(epoch, 1, false, None);

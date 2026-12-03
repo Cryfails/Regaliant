@@ -884,6 +884,9 @@ pub(super) fn finish_member(at: u64) {
 }
 
 pub(in crate::gpu) fn tick() -> u64 {
+    #[cfg(test)]
+    // Keep a nonzero start stamp and a repeatable elapsed time in the parity fixture.
+    if super::cost::reader::fixture_clock_active() { return 100; }
     unsafe {
         core::arch::x86_64::_mm_lfence();
         core::arch::x86_64::_rdtsc()

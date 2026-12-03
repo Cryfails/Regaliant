@@ -5404,6 +5404,8 @@ pub(super) fn install() -> usize { POOL.get_or_init(|| Arc::new(Pool::new())).by
 mod tests {
     use super::*;
 
+    include!("packet/under_512.rs");
+
     fn np12_price_unarmed(name: &str, mut copy: impl FnMut(u64, &mut [u8]) -> Result<(), GuestCopyError>, address: u64) {
         use std::hint::black_box;
         use std::time::Instant;

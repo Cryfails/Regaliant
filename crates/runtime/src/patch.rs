@@ -230,6 +230,7 @@ pub(crate) enum GatedHandler {
     Arguments {
         call: extern "sysv64" fn(*const u64, u32, u32, *const [u8; 16]) -> *const u64,
         xmm: u8,
+        xmm_gate: u32,
         timing_mask: u32,
     },
 }
@@ -538,7 +539,7 @@ impl<'a> Patcher<'a> {
             let code = self.hook_code(site.rva, site.len, tramp_at, site.handler.address(), site.arg, gate, true, site.timing,
                 match site.handler {
                     GatedHandler::Registers(_) => None,
-                    GatedHandler::Arguments { xmm, timing_mask, .. } => Some((xmm, timing_mask)),
+                    GatedHandler::Arguments { xmm, xmm_gate, timing_mask, .. } => Some((xmm, xmm_gate, timing_mask)),
                 }, stack_site.as_deref(), replay)
                 .map_err(fault)?;
             used = self.trampoline_end(used, code.len()).ok_or_else(|| fault(ARENA_FULL.into()))?;
@@ -556,7 +557,7 @@ impl<'a> Patcher<'a> {
         Ok(())
     }
 
-    fn hook_code(&self, rel: u64, len: usize, tramp_at: u64, handler: u64, arg: u32, gate: Option<HookGate>, observe: bool, timing: Option<(u64, u64)>, arguments: Option<(u8, u32)>, stack_site: Option<&hook_stack::Site>, replay_code: Replay) -> Result<Vec<u8>, String> {
+    fn hook_code(&self, rel: u64, len: usize, tramp_at: u64, handler: u64, arg: u32, gate: Option<HookGate>, observe: bool, timing: Option<(u64, u64)>, arguments: Option<(u8, u32, u32)>, stack_site: Option<&hook_stack::Site>, replay_code: Replay) -> Result<Vec<u8>, String> {
         use iced_x86::code_asm::*;
         let at = self.base + rel;
         let back = at + len as u64;
@@ -618,7 +619,7 @@ impl<'a> Patcher<'a> {
                 // Guest GPRs and flags are already saved. The handler
                 // preserves r13 and r14 under the System V ABI.
                 let mut inactive = a.create_label();
-                if let Some((_, mask)) = arguments {
+                if let Some((_, _, mask)) = arguments {
                     a.xor(r13d, r13d)?;
                     a.test(r12d, mask)?;
                     a.jz(inactive)?;
@@ -642,7 +643,7 @@ impl<'a> Patcher<'a> {
             crate::cullread::save_vector(&mut a, state)?;
             a.lea(rdi, ptr(rbx + 8))?;
             a.mov(esi, arg)?;
-            if let Some((mask, capture)) = arguments {
+            if let Some((mask, capture, _)) = arguments {
                 a.mov(edx, r12d)?;
                 a.xor(ecx, ecx)?;
                 if mask != 0 {
@@ -664,7 +665,7 @@ impl<'a> Patcher<'a> {
             if arguments.is_some() && timing.is_some() {
                 a.mov(r12, rax)?;
             }
-            if arguments.is_some_and(|(mask, _)| mask != 0) {
+            if arguments.is_some_and(|(mask, _, _)| mask != 0) {
                 a.add(rsp, 8 * 16)?;
             }
             crate::cullread::restore_vector(&mut a, state)?;

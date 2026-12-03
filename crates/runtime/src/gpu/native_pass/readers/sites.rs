@@ -209,7 +209,7 @@ impl HookArgs<'_> {
     }
 
     pub(super) fn xmm(&self, index: usize) -> Option<[u8; 16]> {
-        if index >= 8 || self.abi.xmm & (1 << index) == 0 {
+        if index >= 8 || self.abi.xmm & (1 << index) == 0 || self.vectors.is_null() {
             return None;
         }
         // The trampoline copied this lane into its frame for this callback.
@@ -433,7 +433,7 @@ fn hook(physical: &Physical, index: usize, timed: bool) -> GatedHook {
     GatedHook {
         rva: physical.code.rva,
         len: physical.code.len,
-        handler: GatedHandler::Arguments { call: dispatch, xmm: physical.abi.xmm, timing_mask: CAPTURE | ORDER },
+        handler: GatedHandler::Arguments { call: dispatch, xmm: physical.abi.xmm, xmm_gate: CAPTURE | ORDER | PACKET, timing_mask: CAPTURE | ORDER },
         arg: index as u32,
         gate: Some((physical.gate.as_ptr() as u64, ENABLES)),
         timing: (timed && physical.registration.is_none()).then(|| reader::diversion_addresses(index)),
@@ -732,7 +732,7 @@ mod tests {
         ) -> Self {
             Self::install_spec(GatedHook {
                 rva: 8, len: 5, arg: 0,
-                handler: GatedHandler::Arguments { call: check, xmm: 1, timing_mask: CAPTURE },
+                handler: GatedHandler::Arguments { call: check, xmm: 1, xmm_gate: CAPTURE, timing_mask: CAPTURE },
                 gate: Some((gate.as_ptr() as u64, ENABLES)),
                 timing,
             })
@@ -965,8 +965,8 @@ mod tests {
             };
             let mut spec = hook(&physical, index, false);
             spec.gate = Some((GATE.as_ptr() as u64, ENABLES));
-            if let GatedHandler::Arguments { xmm, timing_mask, .. } = spec.handler {
-                spec.handler = GatedHandler::Arguments { call: arguments, xmm, timing_mask };
+            if let GatedHandler::Arguments { xmm, xmm_gate, timing_mask, .. } = spec.handler {
+                spec.handler = GatedHandler::Arguments { call: arguments, xmm, xmm_gate, timing_mask };
             }
             spec
         };

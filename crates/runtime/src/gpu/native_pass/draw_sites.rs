@@ -159,7 +159,7 @@ pub(super) fn guard_hook(
     call: extern "sysv64" fn(*const u64, u32, u32, *const [u8; 16]) -> *const u64,
 ) -> GatedHook {
     GatedHook {
-        rva, len, handler: GatedHandler::Arguments { call, xmm: 0, timing_mask: 0 },
+        rva, len, handler: GatedHandler::Arguments { call, xmm: 0, xmm_gate: 0, timing_mask: 0 },
         arg: index, gate: Some((gate as *const AtomicU32 as u64, FLIP_MASK)), timing: None,
     }
 }

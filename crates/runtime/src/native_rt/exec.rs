@@ -2997,8 +2997,9 @@ pub(super) struct GuestOp {
     timestamp: bool,
     /// `agcdriver::raise_eop` with this context.
     interrupt: Option<u32>,
-    /// A flip: handle, display buffer index, argument and the walk's tag.
-    flip: Option<(i32, i32, i64, u64)>,
+    /// A flip: handle, display buffer index, argument, the walk's tag, and when the title handed
+    /// its submission over and the walk walked it (`shadow::hand_clock_ns`).
+    flip: Option<(i32, i32, i64, u64, (u64, u64))>,
     /// A small DMA copy's source and size: guest memory's bytes copied to `addr` (labels one queue
     /// sets for another, DMA_DATA).
     copy: Option<(u64, u64)>,
@@ -3011,7 +3012,9 @@ enum GuestDone {
     Write(u64, Vec<u32>),
     Clock(u64),
     Eop(u32),
-    Commit(u64),
+    /// A flip's ticket, and when the title handed its submission over, the walk walked it and the
+    /// executor reached it (`chain_note`).
+    Commit(u64, [u64; 3]),
     Copy(u64, u64, u64),
     /// GetLodStats: the title's buffer, the reset, and with measured statistics main's readback
     /// slot number and the host address of the executor's copy of them (`Exec::lod_stats_copy`).
@@ -3029,6 +3032,42 @@ enum GuestDone {
     /// Exact write-backs: the gather's ring and heads (their mapped addresses) and the gather's
     /// number: the records up to its head written to guest memory, then marked consumed.
     Gather(usize, usize, u64),
+}
+
+/// The flips' latency through the port, microseconds, each flip's [all, the walk's part, the
+/// executor's, the GPU's]: from the title's hand-over of a flip's submission to the walk's flip,
+/// the executor's flip point and the guest thread's commit once the GPU passed it (the stages'
+/// lags at the frame's end: the frame's chain but for its first group's own GPU work,
+/// NATIVE-DESIGN.md 8). Reported and emptied at each window mark.
+static CHAIN_US: parking_lot::Mutex<Vec<[u32; 4]>> = parking_lot::Mutex::new(Vec::new());
+
+fn chain_note(t: [u64; 3]) {
+    let [hand, walked, reached] = t;
+    if hand == 0 || walked < hand || reached < walked {
+        return;
+    }
+    let now = super::shadow::hand_clock_ns().max(reached);
+    let us = |a: u64, b: u64| ((b - a) / 1000).min(u32::MAX as u64) as u32;
+    let mut v = CHAIN_US.lock();
+    if v.len() < 1 << 16 {
+        v.push([us(hand, now), us(hand, walked), us(walked, reached), us(reached, now)]);
+    }
+}
+
+/// The window's line on the flips' latency (`CHAIN_US`), emptied.
+fn chain_report(window: &str) {
+    let v = std::mem::take(&mut *CHAIN_US.lock());
+    if v.is_empty() {
+        return;
+    }
+    let part = |k: usize| {
+        let mut p: Vec<u32> = v.iter().map(|e| e[k]).collect();
+        p.sort_unstable();
+        let at = |q: f64| p[((p.len() - 1) as f64 * q).round() as usize] as f64 / 1e3;
+        (at(0.5), at(0.9), at(0.1), at(1.0))
+    };
+    let (a, w, x, g) = (part(0), part(1), part(2), part(3));
+    crate::info!("native exec: window \"{window}\": the flips from the title's hand-over to the GPU's pass (the chain but for the first group's own GPU work) over {} flips: median {:.1} ms (90th percentile {:.1}, 10th {:.1}, most {:.1}); its parts' medians (90th): the walk {:.1} ({:.1}), the executor {:.1} ({:.1}), the GPU {:.1} ({:.1})", v.len(), a.0, a.1, a.2, a.3, w.0, w.1, x.0, x.1, g.0, g.1);
 }
 
 /// Alone mode's diagnosis: guest effects sent by the executor and made by the guest thread (the
@@ -3076,7 +3115,7 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                             GuestDone::Write(addr, d) => format!("write {addr:#x} {d:x?}"),
                             GuestDone::Clock(addr) => format!("timestamp {addr:#x}"),
                             GuestDone::Eop(c) => format!("interrupt {c:#x}"),
-                            GuestDone::Commit(t) => format!("flip commit {t}"),
+                            GuestDone::Commit(t, _) => format!("flip commit {t}"),
                             GuestDone::Copy(src, dst, n) => format!("copy {src:#x} to {dst:#x}+{n:#x}"),
                             GuestDone::Lod(buf, _, m) => format!("texture LOD statistics {buf:#x}{}", if m.is_some() { " (measured)" } else { "" }),
                             GuestDone::WriteBacks(_, l, _, _) => format!("{} write-backs ({} bytes)", l.len(), l.iter().map(|e| e.2).sum::<u64>()),
@@ -3091,7 +3130,8 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                             GuestDone::Write(addr, data) => crate::gpu::cp::native_guest_write(addr, &data),
                             GuestDone::Clock(addr) => crate::gpu::cp::native_timestamp(addr),
                             GuestDone::Eop(ctx) => crate::hle::libs::agcdriver::raise_eop(ctx),
-                            GuestDone::Commit(t) => {
+                            GuestDone::Commit(t, hand) => {
+                                chain_note(hand);
                                 static COMMIT_LOG: AtomicU64 = AtomicU64::new(0);
                                 if COMMIT_LOG.fetch_add(1, Ordering::Relaxed) < 60 {
                                     crate::info!("native exec: alone mode: flip ticket {t} committed (the GPU passed {v})");
@@ -7675,7 +7715,8 @@ impl Front {
             self.ops.push(Op::Flip(buffer, tag));
             if alone() {
                 if let Some((h, i, arg)) = args {
-                    self.ops.push(Op::Guest(Box::new(GuestOp { addr: 0, data: Vec::new(), timestamp: false, interrupt: None, flip: Some((h, i, arg, tag)), copy: None, lod: None })));
+                    let hand = (super::shadow::CUR_HAND_NS.load(Ordering::Acquire), super::shadow::hand_clock_ns());
+                    self.ops.push(Op::Guest(Box::new(GuestOp { addr: 0, data: Vec::new(), timestamp: false, interrupt: None, flip: Some((h, i, arg, tag, hand)), copy: None, lod: None })));
                 }
             }
             self.flips_sent += 1;
@@ -9677,7 +9718,7 @@ impl Run {
     fn guest_point(&mut self, g: GuestOp, extra: Option<GuestDone>, force: bool) -> Result<(), String> {
         let point = g.flip.is_some() || extra.is_some() || force;
         let mut acts = Vec::new();
-        if let Some((handle, index, arg, tag)) = g.flip {
+        if let Some((handle, index, arg, tag, hand)) = g.flip {
             use crate::hle::libs::videoout;
             let mut r = videoout::reserve_flip(handle, index, arg, tag);
             if r == Err(videoout::ERR_FLIP_QUEUE_FULL) {
@@ -9692,7 +9733,7 @@ impl Run {
                 crate::info!("native exec: alone mode: flip of buffer {index} reserved at the executor's flip {} ({:?})", self.flips, r);
             }
             match r {
-                Ok(t) => acts.push(GuestDone::Commit(t)),
+                Ok(t) => acts.push(GuestDone::Commit(t, [hand.0, hand.1, super::shadow::hand_clock_ns()])),
                 Err(e) => crate::warn!("native exec: alone mode: flip of buffer {index} (handle {handle:#x}) failed ({e:#x})"),
             }
             crate::gpu::FRAMES.fetch_add(1, Ordering::Relaxed);
@@ -11494,6 +11535,7 @@ impl Run {
                 if let Some(n) = mark {
                     crate::info!("native exec: window \"{n}\" at executor flip {}: the executor since the last mark in the next line", self.flips);
                     self.report_time();
+                    chain_report(&n);
                     crate::info!("native exec: compute pipelines so far: {} made on the executor's thread, {} taken built ahead of {} started (building {:.0} ms in all wherever it ran; the dispatches waiting {:.0} ms for the ones built ahead)", self.stats.pipes.saturating_sub(self.stats.prebuilt), self.stats.prebuilt, self.stats.prebuilds, self.stats.compile.as_secs_f64() * 1e3, self.stats.prebuild_wait.as_secs_f64() * 1e3);
                     crate::info!("native exec: graphics pipelines so far: {} made at their draw on the executor's thread ({:.0} ms), {} taken built ahead of {} started (the draws waiting {:.0} ms for the ones built ahead)", self.stats.gfx_pipes.saturating_sub(self.stats.gfx_prebuilt), self.stats.gfx_inline.as_secs_f64() * 1e3, self.stats.gfx_prebuilt, self.stats.gfx_prebuilds, self.stats.gfx_prebuild_wait.as_secs_f64() * 1e3);
                     if let Some(pb) = self.prebuild.as_ref().filter(|_| self.stats.prep_started > 0) {

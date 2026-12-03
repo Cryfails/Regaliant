@@ -1270,7 +1270,7 @@ fn install_native_pass(
                         Err((rva, reason)) => crate::warn!("NPASS READER_INSTALL label=boot group=seal_order rva={rva:#x} status=refused reason={reason:?}"),
                     }
                 } else {
-                    crate::warn!("NPASS READER_INSTALL label=boot group=seal_order rva={:#x} status=refused reason="site fingerprint mismatch"", spec.rva);
+                    crate::warn!(r#"NPASS READER_INSTALL label=boot group=seal_order rva={:#x} status=refused reason="site fingerprint mismatch""#, spec.rva);
                 }
             }
             np::install_ready(p.base.checked_add(0xad8f16));

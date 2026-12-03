@@ -511,7 +511,7 @@ pub(super) fn render(
     let phases_in_total = || Phase::ALL.into_iter().filter(|phase| {
         !matches!(phase, Phase::ShaderInsert | Phase::ShaderBindMiss)
             && (!phase.is_order() || window.seal_order)
-            && (phase != Phase::CullSeal || window.cull_join)
+            && (!matches!(phase, Phase::CullSeal) || window.cull_join)
     });
     let missing_phases = phases_in_total().filter(|&phase| phase_ticks[phase as usize].is_none()).count();
     let phase_qpc: u64 = phases_in_total().filter_map(|phase| phase_ticks[phase as usize]).sum();

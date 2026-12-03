@@ -9,7 +9,8 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-const TRAMPOLINE_SPACE: u64 = 0x40000;
+const TRAMPOLINE_SPACE: u64 = 0x10000;
+const NATIVE_TRAMPOLINE_SPACE: u64 = 0x40000;
 const PT_GNU_RELRO: u32 = 0x6474_E552;
 const PT_NOTE: u32 = 4;
 
@@ -127,7 +128,12 @@ pub fn load_bytes(bytes: Vec<u8>, path: &Path, is_main: bool) -> Result<Arc<Load
     let m = Module::parse(bytes).map_err(|e| format!("{}: {e}", path.display()))?;
     let dynamic = m.dynamic().map_err(|e| format!("{}: {e}", path.display()))?;
     let image_size = m.image_span(PAGE);
-    let size = image_size + TRAMPOLINE_SPACE;
+    let tramp_space = if is_main && crate::gpu::native_pass::requested_at_boot() {
+        NATIVE_TRAMPOLINE_SPACE
+    } else {
+        TRAMPOLINE_SPACE
+    };
+    let size = image_size + tramp_space;
     let base = {
         let mut st = MEM.lock();
         let base = if is_main {

@@ -106,6 +106,9 @@ pub struct Outcome {
     pub table_long: u32,
     /// That table's base (guest memory).
     pub table_long_base: u64,
+    /// Image tables' entries read whose words are no image's T# (their type below 8: other data),
+    /// left null.
+    pub not_images: u32,
 }
 
 /// A command's buffer ranges, load sources and image sources (`Writer::sources`), as
@@ -759,12 +762,19 @@ impl<'a> Writer<'a> {
                         }
                         b
                     };
-                    // (Main's 64 entries, read as main reads them; past them, with long tables,
-                    // as many as the V# or the known extent holds.)
+                    // (A V#'s table as many entries as its V# holds, up to main's 64 or, with long
+                    // tables, as many as the module indexes: the scalar unit reads zeros past a
+                    // buffer's records, so entries past them are no images. Read as main reads
+                    // them, 64 whatever the V# held, the entries past short tables were other data
+                    // read as T#s, views of images up to 15411x4707 at the level load, one of them
+                    // in guest memory (9836x14951, 0.56-2.6 GB) made in most boots: a 117-201 ms
+                    // hitch, and the memory it held tipped the boots into pressure, run -032025,
+                    // NATIVE-FINDINGS 2026-12-03. A pointer table of unknown length: main's 64,
+                    // its entries of no image type null, below.)
                     let limit = if long_tables() { TABLE_LEN } else { MAIN_TABLE_LEN };
                     let entries = match (pointer, r.extent) {
                         (true, Some(e)) => (e / 32).clamp(1, limit),
-                        (false, _) if v_entries > MAIN_TABLE_LEN => v_entries.min(limit),
+                        (false, _) => v_entries.min(limit),
                         _ => MAIN_TABLE_LEN,
                     } as usize;
                     // (The entries' LOD-statistics information: main's 64 a table, the translated
@@ -782,6 +792,13 @@ impl<'a> Writer<'a> {
                         }
                         // (An all-zero entry is no image: index 0, the heap's null view.)
                         if t.iter().any(|&w| w != 0) {
+                            // (Nor one whose type is no image's (8-15): other data read as an entry,
+                            // in a pointer table of unknown length what follows its last. Not cut
+                            // there: a stale slot may lie before entries the program reads.)
+                            if t[3] >> 28 < 8 {
+                                c.o.not_images += 1;
+                                continue;
+                            }
                             match reg.image(&t, View { dim, class, depth: false, storage: false, mips: false }) {
                                 Ok(i) => out[at + k] = i,
                                 // (A pointer table of unknown length: what follows its last entry is

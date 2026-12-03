@@ -183,6 +183,11 @@ impl Made {
 
 #[derive(Default)]
 pub struct Reg {
+    /// The program and handle `prepare` is at (kind: 0 sampled, 1 3D or 2D, 2 storage, 3 a
+    /// table's entry; the entry), for `ensure_view`'s log of giant images.
+    cur_writer: u64,
+    cur_handle: (u8, u16),
+    giants_logged: u32,
     /// `refresh_inner`'s parts this flip (diagnosis: a refresh over 50 ms logs them): the
     /// textures' asks handed over, main's changes taken, the shared images checked, the sequences
     /// read under main's lock, the refills.
@@ -1305,7 +1310,8 @@ impl Reg {
         if !in_guest {
             self.stats.outside_tsharps += 1;
         }
-        let Some(tformat) = Images::key_of(&t).map(|k| k.format).filter(|_| in_guest) else {
+        // (Nor one of no image type (8-15): other data read as a T#, given the null view.)
+        let Some(tformat) = Images::key_of(&t).map(|k| k.format).filter(|_| in_guest && t.ty >= 8) else {
             // (A T# of no format the executor knows: a null descriptor, its reads zeros, as a
             // view of nothing reads on the GPU. Failing it failed the whole draw: at the gate's load
             // the fog's vertex program (d0e2c01d5d45f0a9) was left out and the scene under the fog
@@ -1605,6 +1611,18 @@ impl Reg {
             self.stats.failed += 1;
             *self.why.entry(e.chars().take(60).collect()).or_insert(0) += 1;
         }
+        // (Diagnosis: a view of an image wider or taller than 8192, its T#, heap index, handle and
+        // program; a T# of floats made 0.56-2.6 GB images at the level load, NATIVE-FINDINGS
+        // 2026-12-03.)
+        if self.giants_logged < 24 {
+            let raw = if storage { self.storage.get(&i) } else { self.sampled.get(&i) }.map(|(r, _)| *r);
+            if let Some((raw, key)) = raw.and_then(|r| Images::key_of(&Tsharp::decode(&r)).map(|k| (r, k))) {
+                if (key.width > 8192 || key.height > 8192) && !self.dummy_at.contains(&(i, storage)) {
+                    self.giants_logged += 1;
+                    crate::info!("native exec: a giant view: index {i}{} of program {:016x} (handle kind {}, entry {}) at flip {}: {:#x} {}x{}x{} {:?}, T# {:08x?} ({})", if storage { " (storage)" } else { "" }, self.cur_writer, self.cur_handle.0, self.cur_handle.1, self.title_flip, key.base, key.width, key.height, key.layers, key.format, raw, if r.is_ok() { "made" } else { "not made" });
+                }
+            }
+        }
         // (A view left null for memory not readable then is made again at its next use: a
         // streamed texture's memory is mapped later, and its view made before stayed a null one
         // for good, a 128x128x64 BC7 array a material pass samples among them, run -005118.)
@@ -1798,11 +1816,13 @@ impl Reg {
                 }
             }
         }
+        self.cur_writer = writer;
         for h in &layout.handles {
             let at = h.at as usize;
             let get = |k: usize| rec.get(at + k).copied().unwrap_or(0);
             match h.kind {
                 HandleKind::Sampled { .. } => {
+                    self.cur_handle = (0, 0);
                     self.ensure_view(ex, get(0), false)?;
                     if alias_log() {
                         self.alias_check(get(0), writer);
@@ -1839,7 +1859,9 @@ impl Reg {
                     }
                 }
                 HandleKind::Sampled3dOr2d { .. } => {
+                    self.cur_handle = (1, 0);
                     self.ensure_view(ex, get(0), false)?;
+                    self.cur_handle = (1, 1);
                     self.ensure_view(ex, get(1), false)?;
                     if alias_log() {
                         self.alias_check(get(0), writer);
@@ -1848,6 +1870,7 @@ impl Reg {
                 }
                 HandleKind::Storage { .. } | HandleKind::StorageMips { .. } => {
                     let i = get(0);
+                    self.cur_handle = (2, 0);
                     self.ensure_view(ex, i, true)?;
                     if let Some(key) = self.dense_key.get(i as usize).copied().flatten().filter(|_| i != 0) {
                         // (A program storing an uncompressed view over memory a block-compressed
@@ -1879,6 +1902,7 @@ impl Reg {
                 }
                 HandleKind::Table { .. } => {
                     for k in 0..::native::record::TABLE_LEN as usize {
+                        self.cur_handle = (3, k as u16);
                         self.ensure_view(ex, get(k), false)?;
                         if alias_log() {
                             self.alias_check(get(k), writer);

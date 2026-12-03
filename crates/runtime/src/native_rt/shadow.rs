@@ -951,6 +951,7 @@ fn record(st: &mut State, regs: &Regs, kinds: &[u8], cmd: Option<&Command>) -> u
             f.unread += o.unread;
             f.unresolved += o.unresolved;
             f.unplaced += o.unplaced;
+            f.not_images += o.not_images;
             // (A table longer than its module indexes, said once per program: past entry
             // `TABLE_LEN - 1` every index reads that one.)
             if o.table_long > 0 {
@@ -1340,6 +1341,7 @@ fn list_stage(st: &mut State, stage: PreStage, disp: Option<(::native::exec::Gro
         f.unread += o.unread;
         f.unresolved += o.unresolved;
         f.unplaced += o.unplaced;
+        f.not_images += o.not_images;
     };
     match stage {
         PreStage::Done { kind, prog, w, addr, rec } => {
@@ -1455,7 +1457,7 @@ fn flip(st: &mut State) {
         let churn: Vec<String> = churn.iter().take(6).map(|((w, x), n)| format!("w{w}^{x:#x} {n}")).collect();
         crate::info!("native shadow: new T#s of known images differ in (word^bits count): {}", churn.join(", "));
         crate::info!(
-            "native shadow: flip {}: {} commands ({} draws, {} dispatches) in {} packets, {} calls, {} chains; records a command p50 {:.2} us, mean {:.2} us, {:.2} ms in all; the walk {:.2} us a command; {} words read, {} reads unread, {} unresolved, {} unplaced; {} programs new ({:.1} ms), {} stages without a program, {} buffers unread, {} bad packets; image views named {} this frame ({} of them the frame before too), {} in all, samplers {}; views given back {} in {} scans",
+            "native shadow: flip {}: {} commands ({} draws, {} dispatches) in {} packets, {} calls, {} chains; records a command p50 {:.2} us, mean {:.2} us, {:.2} ms in all; the walk {:.2} us a command; {} words read, {} reads unread, {} unresolved, {} unplaced, {} image tables' entries no image's (null); {} programs new ({:.1} ms), {} stages without a program, {} buffers unread, {} bad packets; image views named {} this frame ({} of them the frame before too), {} in all, samplers {}; views given back {} in {} scans",
             st.flips,
             f.commands,
             f.draws,
@@ -1471,6 +1473,7 @@ fn flip(st: &mut State) {
             f.out.unread,
             f.out.unresolved,
             f.out.unplaced,
+            f.out.not_images,
             f.new_progs,
             f.prep_ns as f64 / 1e6,
             f.failed_stages,

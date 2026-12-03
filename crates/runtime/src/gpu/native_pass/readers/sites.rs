@@ -219,6 +219,7 @@ impl HookArgs<'_> {
 
 #[derive(Clone, Copy)]
 pub(super) enum Handler {
+    Packet,
     Order(fn(&HookArgs<'_>) -> Result<bool, super::state::Loss>),
     Proof(usize),
     Lifetime(fn(&HookArgs<'_>) -> Result<(), super::state::Failure>),
@@ -242,7 +243,7 @@ pub(super) struct Site {
 }
 
 impl Handler {
-    fn regular(self) -> bool { !matches!(self, Self::Proof(_)) }
+    fn regular(self) -> bool { !matches!(self, Self::Proof(_) | Self::Packet) }
 }
 
 pub(super) struct Sites {
@@ -277,6 +278,7 @@ pub(in crate::gpu::native_pass) struct Registry {
     physical: Vec<Box<Physical>>,
     pub(in crate::gpu::native_pass) refused: Vec<Refusal>,
     pub(in crate::gpu::native_pass) instance: Result<(), (u64, String)>,
+    pub(in crate::gpu::native_pass) clip_image: Option<bool>,
 }
 
 static REGISTRY: OnceLock<Registry> = OnceLock::new();
@@ -288,6 +290,10 @@ pub(in crate::gpu::native_pass) fn registry() -> Option<&'static Registry> {
 }
 
 impl Registry {
+    pub(in crate::gpu::native_pass) fn viewport_image(&self) -> bool {
+        self.clip_image.is_some() && self.group_installed(super::viewport_bind::GROUP)
+    }
+
     pub(in crate::gpu::native_pass) fn sites(&self) -> impl Iterator<Item = (usize, u64, bool, bool)> + '_ {
         self.physical.iter().enumerate().filter(|(_, site)| site.registration.is_none() && (site.regular() || site.counter.is_some()))
             .map(|(i, site)| (i, site.code.rva, site.regular(), site.optional))
@@ -331,6 +337,7 @@ impl Registry {
 pub(crate) struct Plan {
     admitted: Vec<Sites>,
     refused: Vec<Refusal>,
+    clip_image: Option<bool>,
 }
 
 fn matches(image: &[u8], code: Fingerprint) -> bool {
@@ -385,7 +392,9 @@ fn conflict(site: &Site, code: Fingerprint, abi: Abi) -> Option<&'static str> {
 }
 
 pub(crate) fn plan_sites(image: &[u8], reserved: &[(u64, usize)]) -> Plan {
-    let mut plan = Plan { admitted: Vec::new(), refused: Vec::new() };
+    let lane_7b = std::env::var("DS_NPASS_7B").as_deref() == Ok("1");
+    let mut plan = Plan { admitted: Vec::new(), refused: Vec::new(),
+        clip_image: lane_7b.then(|| super::super::clip::image_matches(image)) };
     let mut optional = Vec::new();
     for mut group in super::site_groups() {
         let name = group.name;
@@ -414,6 +423,19 @@ pub(crate) fn plan_sites(image: &[u8], reserved: &[(u64, usize)]) -> Plan {
                     failed.rva = rva;
                 }
                 plan.refused.push(failed);
+            }
+        }
+    }
+    if lane_7b {
+        use super::viewport_bind;
+        let group = viewport_bind::sites();
+        if !viewport_bind::image_matches(image) {
+            plan.refused.push(Refusal { group: group.name, rva: viewport_bind::BOUND,
+                reason: viewport_bind::IMAGE_MISMATCH.into(), optional: false });
+        } else {
+            match validate(image, reserved, &group) {
+                Ok(()) => plan.admitted.push(group),
+                Err(failed) => plan.refused.push(failed),
             }
         }
     }
@@ -475,7 +497,8 @@ fn add_group(
         };
         subscriptions.push((index, site.handler));
     }
-    let hooks: Vec<_> = additions.iter().enumerate().map(|(i, site)| hook(site, start + i, group.name != super::proof::GROUP)).collect();
+    let timed = group.name != super::proof::GROUP && group.name != super::viewport_bind::GROUP;
+    let hooks: Vec<_> = additions.iter().enumerate().map(|(i, site)| hook(site, start + i, timed)).collect();
     p.hook_group_with_replay(ranges, &hooks, replay).map_err(|(rva, reason)| fail(rva, reason))?;
     registry.physical.extend(additions);
     for (index, handler) in subscriptions {
@@ -488,7 +511,7 @@ pub(crate) fn install_sites(
     p: &mut Patcher<'_>, ranges: &[(u64, u64)], plan: Plan, counters: bool,
     instance: Result<(), (u64, String)>,
 ) {
-    let mut registry = Registry { physical: Vec::new(), refused: plan.refused, instance };
+    let mut registry = Registry { physical: Vec::new(), refused: plan.refused, instance, clip_image: plan.clip_image };
     if counters {
         let physical: Vec<_> = statefn::OFFSETS.iter().enumerate().map(|(index, &rva)| {
             let code = Fingerprint { rva, len: 6, hash: 0x82d75a35aabe38aa };
@@ -612,14 +635,22 @@ extern "sysv64" fn dispatch(regs: *const u64, index: u32, gate: u32, vectors: *c
         }
     }
     if gate & PACKET != 0 {
+        use super::viewport_bind;
+        use super::super::packet;
         let regs = unsafe { &*regs.cast::<[u64; 16]>() };
         let args = HookArgs { regs, vectors, abi, epoch: tag, site: site.code.rva, registration: None };
-        let bias = args.xmm(0).zip(args.xmm(1)).map(|(a, b)| {
-            [u32::from_le_bytes(a[..4].try_into().unwrap()), u32::from_le_bytes(b[..4].try_into().unwrap())]
-        });
-        super::super::packet::capture_setup(
-            site.code.rva, args.gpr(7), args.gpr(6), args.gpr(2), args.entry_rsp(), bias, tag,
-        );
+        match site.code.rva {
+            viewport_bind::EMIT => packet::capture_viewport_emit(args.gpr(3), args.gpr(5), tag),
+            viewport_bind::BOUND => packet::capture_viewport_bound(args.gpr(14), tag),
+            _ => {
+                let bias = args.xmm(0).zip(args.xmm(1)).map(|(a, b)| {
+                    [u32::from_le_bytes(a[..4].try_into().unwrap()), u32::from_le_bytes(b[..4].try_into().unwrap())]
+                });
+                packet::capture_setup(
+                    site.code.rva, args.gpr(7), args.gpr(6), args.gpr(2), args.entry_rsp(), bias, tag,
+                );
+            }
+        }
     }
     let reader_tag = if site.registration.is_some() { REGISTRATION_GENERATION } else { tag };
     let read = gate & CAPTURE != 0 && capture_tag_matches(site.registration.is_some(), reader_tag, epoch);
@@ -656,7 +687,7 @@ extern "sysv64" fn dispatch(regs: *const u64, index: u32, gate: u32, vectors: *c
                     if result.is_err() { super::super::order::lose(tag); }
                     result.map(|_| ()).map_err(|why| (why, true))
                 }
-                Handler::Proof(_) => continue,
+                Handler::Proof(_) | Handler::Packet => continue,
                 _ if !read => continue,
                 Handler::Lifetime(call) => call(&args).map_err(|failure| (failure.why, failure.first)),
                 Handler::Group { index, call } => call(index, &args).map_err(|failure| {
@@ -1132,7 +1163,7 @@ mod tests {
             tramp_base: 0x2400_0000, tramp: &mut tramp, tramp_used: 0, hook_allocator: None, native_arena: None,
         };
         patcher.hook_group(&ranges, &extra).unwrap();
-        let mut registry = Registry { physical: Vec::new(), refused: Vec::new(), instance: Ok(()) };
+        let mut registry = Registry { physical: Vec::new(), refused: Vec::new(), instance: Ok(()), clip_image: None };
         for group in required.into_iter().chain(optional) {
             add_group(&mut patcher, &ranges, &mut registry, group).unwrap();
         }

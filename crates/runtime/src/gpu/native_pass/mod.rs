@@ -5,6 +5,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::desc;
+mod clip;
 mod compare;
 pub(in crate::gpu) mod setters;
 pub(crate) mod fault;

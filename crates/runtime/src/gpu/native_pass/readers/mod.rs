@@ -6,6 +6,8 @@ mod projection;
 pub(super) use projection::{Projection, projection_counts, prepare as prepare_projection};
 pub(super) mod cull;
 mod sites;
+#[path = "../viewport_bind.rs"]
+pub(super) mod viewport_bind;
 pub(super) use projection::memory_usage as projection_memory;
 pub(super) use shader::{PACKET_PAIR_LIMIT, PacketHeader, PacketHeaderError, packet_header, packet_header_snapshot};
 pub(super) use pass::packet_color_formats;

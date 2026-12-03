@@ -248,6 +248,8 @@ struct ArmOptions {
     site_timers: bool,
     legacy_reads: bool,
     witness_b: bool,
+    clip_check: bool,
+    viewport_hooks: bool,
     view: Option<u32>,
     oldcore_time: oldcore::Mode,
 }
@@ -274,6 +276,8 @@ impl ArmOptions {
                 "site_timers" => options.site_timers = true,
                 "legacy_reads" => options.legacy_reads = true,
                 "witness_b" => options.witness_b = true,
+                "clip_check" => options.clip_check = true,
+                "viewport_hooks" => options.viewport_hooks = true,
                 "oldcore_time=match" => options.oldcore_time = oldcore::Mode::Match,
                 "oldcore_time=timed" => options.oldcore_time = oldcore::Mode::Timed,
                 word if word.starts_with("view=") => {
@@ -286,7 +290,8 @@ impl ArmOptions {
     }
 
     fn packet_options(mut self, label: &str) -> Result<Self, &'static str> {
-        if (self.preset_hook || self.armed_ro_reads || self.site_timers || self.legacy_reads || self.witness_b) && !packet_label(label) { return Err(USAGE); }
+        if (self.preset_hook || self.armed_ro_reads || self.site_timers || self.legacy_reads
+            || self.witness_b || self.clip_check || self.viewport_hooks) && !packet_label(label) { return Err(USAGE); }
         if self.refuse_armed && (label != "K" || self.armed_ro_reads) { return Err(USAGE); }
         self.armed_ro_reads = packet_label(label) && !self.refuse_armed;
         let expected_mode = match label {
@@ -361,6 +366,11 @@ pub(crate) fn arm<'a>(
             return Err("reader capture requires DS_NATIVE_PASS_HOOKS=1 at startup");
         }
         if options.draw_sites { draw_sites::require_hooks()?; }
+        if (options.clip_check || options.viewport_hooks)
+            && readers::registry().and_then(|registry| registry.clip_image).is_none()
+        {
+            return Err("clip_check and viewport_hooks require DS_NPASS_7B=1 at startup");
+        }
         if options.fam2_rows && !super::span::fam2::rows::ready() {
             return Err("npass arm fam2_rows needs a level 1 label and the row marker hooks");
         }
@@ -499,8 +509,11 @@ fn arm_window<'a>(
             let (fe2, r2_check, late_place, img_once) = (config.fe2 as u8, config.r2_check as u8, config.late_place, config.img_once);
             crate::info!("NPASS RRES_HEADER label={label} fe2={fe2} r2_check={r2_check} late_place={late_place} img_once={img_once}");
         }
+        let clip_image = options.clip_check.then(|| readers::registry().and_then(|registry| registry.clip_image) == Some(true));
+        let viewport_image = options.viewport_hooks.then(|| readers::registry().is_some_and(|registry| registry.viewport_image()));
         super::packet::arm(epoch, packet_only, options.preset_hook, options.armed_ro_reads,
-            options.site_timers, options.legacy_reads, label == "K2T", options.witness_b, rres_w, label == "W2");
+            options.site_timers, options.legacy_reads, label == "K2T", options.witness_b, rres_w, label == "W2",
+            clip_image, viewport_image);
     }
     readers::arm(epoch, reader_capture && level == 1, level == 1 && !packet_only && !oldcore_only, reader_disables);
     if draw_sites {
@@ -547,7 +560,7 @@ pub(super) fn readers_off(finish: impl FnOnce()) {
 }
 
 pub(crate) const USAGE: &str =
-    "usage: npass reset | npass arm <X|A|H|E1|A2|K|K2|K2T|R|TM|T|W|W0|W2|L|A3|P|A4|O1|O2|O3|S> <8|128> [seal_order=<0|1>] [cull_join=<0|1>] [lower_draw] [fam2_rows] [draw_sites=<0|1>] [reader_proof=<0|1>] [setters] [preset_hook] [armed_ro_reads|refuse_armed] [site_timers] [legacy_reads] [witness_b] [oldcore_time=<match|timed>] [view=<n>] | npass report | npass switch stream_receipts <0|1> | npass fault_shadow <0|1>";
+    "usage: npass reset | npass arm <X|A|H|E1|A2|K|K2|K2T|R|TM|T|W|W0|W2|L|A3|P|A4|O1|O2|O3|S> <8|128> [seal_order=<0|1>] [cull_join=<0|1>] [lower_draw] [fam2_rows] [draw_sites=<0|1>] [reader_proof=<0|1>] [setters] [preset_hook] [armed_ro_reads|refuse_armed] [site_timers] [legacy_reads] [witness_b] [clip_check] [viewport_hooks] [oldcore_time=<match|timed>] [view=<n>] | npass report | npass switch stream_receipts <0|1> | npass fault_shadow <0|1>";
 
 fn require_measurement() -> Result<(), &'static str> {
     if flightrec::measurement_owned_by(flightrec::MeasurementOwner::NativePass) {

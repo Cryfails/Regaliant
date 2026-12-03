@@ -10207,7 +10207,8 @@ impl Cp {
         let gate = super::native_pass::GATE.load(Ordering::Relaxed);
         let _native = super::native_pass::witness::begin_packet(gate, opcode, at, n + 1);
         let _packet = if opcode == op::DRAW_INDEX_INDIRECT && n == 4 {
-            super::native_pass::packet::begin_draw(at, !self.main_gfx, || self.chunk_cmds as usize)
+            super::native_pass::packet::begin_draw(at, !self.main_gfx, || self.chunk_cmds as usize,
+                || self.reg(Space::Ctx, 0x204))
         } else { None };
         let a7 = Self::a7_indexed_draw::<A7>(opcode, super::native_pass::direct::capture::enabled);
         let _capture = if a7 && _packet.is_some() {

@@ -192,6 +192,7 @@ fn arm_settings(label: &str) -> Option<(&'static str, u64, u64, u64, bool, &'sta
         "A2" => ("A2", 0, 0, 8, false, readers::DEFAULT_OFF),
         "K" => ("K", 1, 0, 1, false, readers::DEFAULT_OFF),
         "K2" => ("K2", 1, 0, 1, false, readers::DEFAULT_OFF),
+        "W" => ("W", 1, 0, 1, false, readers::DEFAULT_OFF),
         "L" => ("L", 1, 0, 8, true, readers::DEFAULT_OFF),
         "A3" => ("A3", 0, 0, 8, false, readers::DEFAULT_OFF),
         "P" => ("P", 1, 2, 8, false, readers::DEFAULT_OFF),
@@ -203,7 +204,7 @@ fn arm_settings(label: &str) -> Option<(&'static str, u64, u64, u64, bool, &'sta
     })
 }
 
-fn packet_only_label(label: &str) -> bool { matches!(label, "K" | "K2") }
+fn packet_only_label(label: &str) -> bool { matches!(label, "K" | "K2" | "W") }
 
 fn packet_label(label: &str) -> bool { packet_only_label(label) || label == "L" }
 
@@ -258,7 +259,7 @@ impl ArmOptions {
 
     fn packet_options(mut self, label: &str) -> Result<Self, &'static str> {
         if (self.preset_hook || self.armed_ro_reads) && !packet_label(label) { return Err(USAGE); }
-        self.armed_ro_reads |= label == "K2";
+        self.armed_ro_reads |= matches!(label, "K2" | "W");
         Ok(self)
     }
 
@@ -405,7 +406,15 @@ fn arm_window<'a>(
     if reader_proof { readers::proof::arm(epoch); }
     super::span::fam2::rows::arm(epoch, fam2_rows || cull_join);
     readers::cull::arm(epoch, cull_join);
-    if packet { super::packet::arm(epoch, packet_only, options.preset_hook, options.armed_ro_reads); }
+    if packet {
+        let rres_w = label == "W";
+        if rres_w {
+            let config = crate::gpu::exec::rres::PlaceConfig::read();
+            let (fe2, r2_check, late_place, img_once) = (config.fe2 as u8, config.r2_check as u8, config.late_place, config.img_once);
+            crate::info!("NPASS RRES_HEADER label={label} fe2={fe2} r2_check={r2_check} late_place={late_place} img_once={img_once}");
+        }
+        super::packet::arm(epoch, packet_only, options.preset_hook, options.armed_ro_reads, rres_w);
+    }
     readers::arm(epoch, reader_capture && level == 1, level == 1 && !packet_only, reader_disables);
     if draw_sites {
         draw_sites::arm(epoch);
@@ -449,7 +458,7 @@ pub(super) fn readers_off(finish: impl FnOnce()) {
 }
 
 pub(crate) const USAGE: &str =
-    "usage: npass reset | npass arm <X|A|H|E1|A2|K|K2|L|A3|P|A4|O1|O2|O3|S> <8|128> [seal_order=<0|1>] [cull_join=<0|1>] [lower_draw] [fam2_rows] [draw_sites=<0|1>] [reader_proof=<0|1>] [setters] [preset_hook] [armed_ro_reads] [view=<n>] | npass report | npass switch stream_receipts <0|1> | npass fault_shadow <0|1>";
+    "usage: npass reset | npass arm <X|A|H|E1|A2|K|K2|W|L|A3|P|A4|O1|O2|O3|S> <8|128> [seal_order=<0|1>] [cull_join=<0|1>] [lower_draw] [fam2_rows] [draw_sites=<0|1>] [reader_proof=<0|1>] [setters] [preset_hook] [armed_ro_reads] [view=<n>] | npass report | npass switch stream_receipts <0|1> | npass fault_shadow <0|1>";
 
 fn require_measurement() -> Result<(), &'static str> {
     if flightrec::measurement_owned_by(flightrec::MeasurementOwner::NativePass) {
@@ -1112,6 +1121,14 @@ mod tests {
         let explicit = ArmOptions::parse(["armed_ro_reads"]).unwrap();
         assert!(explicit.packet_options("K").unwrap().armed_ro_reads);
         assert!(explicit.packet_options("A").is_err());
+    }
+
+    #[test]
+    fn rres_w_has_k2_packet_settings() {
+        let (_, level, rcs, sample, capture, disables) = arm_settings("K2").unwrap();
+        assert_eq!(arm_settings("W"), Some(("W", level, rcs, sample, capture, disables)));
+        assert!(packet_only_label("W"));
+        assert_eq!(ArmOptions::default().packet_options("W"), ArmOptions::default().packet_options("K2"));
     }
 
     #[test]

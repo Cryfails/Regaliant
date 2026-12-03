@@ -330,7 +330,8 @@ static ACTIVE: AtomicU64 = AtomicU64::new(0);
 const PRESET_SWITCH: u64 = 1 << 63;
 const PACKET_ONLY: u64 = 1 << 62;
 const ARMED_RO_READS: u64 = 1 << 61;
-const WINDOW_BITS: u64 = !(PRESET_SWITCH | PACKET_ONLY | ARMED_RO_READS);
+const RRES_W: u64 = 1 << 60;
+const WINDOW_BITS: u64 = !(PRESET_SWITCH | PACKET_ONLY | ARMED_RO_READS | RRES_W);
 
 fn armed_ro_reads(settings: u64, epoch: u64) -> bool {
     settings & WINDOW_BITS == epoch && settings & ARMED_RO_READS != 0
@@ -339,7 +340,7 @@ fn armed_ro_reads(settings: u64, epoch: u64) -> bool {
 pub(super) fn only() -> bool { ACTIVE.load(Relaxed) & PACKET_ONLY != 0 }
 pub(super) fn available() -> bool { POOL.get().is_some() }
 
-pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool) {
+pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, rres_w: bool) {
     let Some(pool) = POOL.get() else { return; };
     for cap in [&pool.producer_cap, &pool.pending_cap, &pool.member_cap, &pool.submission_cap, &pool.caller_cap, &pool.span_draw_cap, &pool.example_cap, &pool.read_failure_cap, &pool.read_sample_cap, &pool.faulted_pages_cap] {
         cap.reset();
@@ -357,6 +358,7 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool) {
         counter.store(0, Relaxed);
     }
     for counter in totals.reach.counters() { counter.store(0, Relaxed); }
+    if rres_w { totals.rres_owner.reset(); }
     totals.k2.reset(epoch);
     for (hits, rva) in &pool.loss { hits.store(0, Relaxed); rva.store(0, Relaxed); }
     for check in pool.checks.iter().chain(&pool.header_checks) { check.store(0, Relaxed); }
@@ -378,7 +380,8 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool) {
     ACTIVE.store(epoch
         | if only { PACKET_ONLY } else { 0 }
         | if preset { PRESET_SWITCH } else { 0 }
-        | if armed_ro_reads { ARMED_RO_READS } else { 0 }, Release);
+        | if armed_ro_reads { ARMED_RO_READS } else { 0 }
+        | if rres_w { RRES_W } else { 0 }, Release);
     super::span::GATE.fetch_or(super::span::PACKET_WALKS, Release);
 }
 
@@ -1629,6 +1632,7 @@ pub(super) fn retire_producer(who: u64) {
 #[derive(Default)]
 struct Totals {
     reach: Reach,
+    rres_owner: RresOwnerCounts,
     k2: K2Totals,
     opened: AtomicU64,
     sealed: AtomicU64,
@@ -1647,6 +1651,35 @@ struct Totals {
     fully_readable: AtomicU64,
     fully_verified: AtomicU64,
     setup_dropped: AtomicU64,
+}
+
+#[derive(Default)]
+struct RresOwnerCounts {
+    matched_members: AtomicU64,
+    main_walks: AtomicU64,
+    main_members: AtomicU64,
+}
+
+impl RresOwnerCounts {
+    fn reset(&self) {
+        self.matched_members.store(0, Relaxed);
+        self.main_walks.store(0, Relaxed);
+        self.main_members.store(0, Relaxed);
+    }
+
+    fn first_member(&self, first: &AtomicU8, worker: bool, count: usize) {
+        if first.compare_exchange(0, 1, Relaxed, Relaxed).is_ok() && !worker {
+            self.main_walks.fetch_add(1, Relaxed);
+            self.main_members.fetch_add(count as u64, Relaxed);
+        }
+    }
+
+    fn render(&self, out: &mut String, label: &str, view: &str) {
+        let walks = self.main_walks.load(Relaxed);
+        let members = self.main_members.load(Relaxed);
+        let share_of_matched_members = share(members, self.matched_members.load(Relaxed));
+        let _ = writeln!(out, "NPASS RRES main_cp_walk label={label} view={view} walks={walks} members={members} share_of_matched_members={share_of_matched_members:.6}");
+    }
 }
 
 #[derive(Default)]
@@ -1737,6 +1770,7 @@ struct BatchOwner {
 #[derive(Default)]
 struct PendingBatch {
     first: Option<std::num::NonZeroUsize>,
+    rres_w: bool,
 }
 
 fn link(id: usize) -> std::num::NonZeroUsize {
@@ -1747,6 +1781,7 @@ struct SealedLink {
     span: super::span::Sealed,
     overlap: bool,
     execution_hash: AtomicU8,
+    rres_first: Option<AtomicU8>,
     next: Option<std::num::NonZeroUsize>,
 }
 
@@ -1767,6 +1802,10 @@ impl PendingBatch {
                 sealed.next = kept;
                 kept = Some(reference);
                 pool.totals.matched.fetch_add(1, Relaxed);
+                if self.rres_w {
+                    let count = unsafe { (*slot.walk.get()).assume_init_ref() }.count;
+                    pool.totals.rres_owner.matched_members.fetch_add(count as u64, Relaxed);
+                }
             }
         }
         self.first = kept;
@@ -1776,7 +1815,10 @@ impl PendingBatch {
         let (ordinal, start, end) = accepted;
         let span = super::span::Sealed::from_packet(ordinal as u32, start..end,
             walk.bounds.cursor..walk.span_end, walk.epoch, walk.producer, walk.serial, walk.count);
-        unsafe { (*pool.slots[id].sealed.get()).write(SealedLink { span, overlap: false, execution_hash: AtomicU8::new(0), next: self.first }); }
+        unsafe { (*pool.slots[id].sealed.get()).write(SealedLink {
+            span, overlap: false, execution_hash: AtomicU8::new(0),
+            rres_first: self.rres_w.then(|| AtomicU8::new(0)), next: self.first,
+        }); }
         self.first = Some(link(id));
     }
 
@@ -1890,11 +1932,12 @@ impl Drop for BufferGuard {
 // A packet is taken only by its first whole accepted buffer. The queue's
 // buffers already carry accepted ordinals after AGC filters bad entries.
 pub(in crate::gpu) fn prepare_submission(queue: u32, buffers: &[(u64, u32)]) -> Batch {
-    let active = epoch();
+    let settings = ACTIVE.load(Relaxed);
+    let active = settings & WINDOW_BITS;
     if queue != crate::gpu::GFX || active == 0 { return Batch::default(); }
     let _cost = PacketTimer::start(Phase::PacketSeal, active);
     let Some(pool) = POOL.get() else { return Batch::default(); };
-    let mut batch = PendingBatch::default();
+    let mut batch = PendingBatch { rres_w: settings & RRES_W != 0, ..PendingBatch::default() };
     let memory = Memory::current();
     pool.submission_cap.see(buffers.len());
     let oversize = buffers.len() > SUBMISSION_ENTRIES;
@@ -2007,6 +2050,7 @@ fn verify_execution_hash(pool: &Pool, sealed: &SealedLink, walk: &Walk, replay: 
 #[derive(Clone, Copy)]
 enum DrawLookup {
     Begin { worker: bool },
+    Rres { worker: bool },
     Bindings,
     Claim,
 }
@@ -2044,6 +2088,11 @@ fn find_draw<T>(
             reach.hit.fetch_add(1, Relaxed);
             if i == 0 { reach.hit_index0.fetch_add(1, Relaxed); }
             if matches!(lookup, DrawLookup::Begin { worker: true }) { reach.hit_on_worker_cp.fetch_add(1, Relaxed); }
+        }
+        if let DrawLookup::Rres { worker } = lookup
+            && i == 0 && let Some(first) = &sealed.rres_first
+        {
+            pool.totals.rres_owner.first_member(first, worker, walk.count);
         }
         let run = unsafe { (&*slot.runs.get())[member.run].assume_init_ref() };
         return Some(use_draw(pool, walk, member, run, pages));
@@ -2141,6 +2190,15 @@ pub(in crate::gpu) fn begin_draw(at: u64, worker: bool) -> Option<DrawScope> {
     with_draw(at, DrawLookup::Begin { worker }, |_, _, member, _, _| member.consumed.load(Acquire) == 0).filter(|&fresh| fresh)?;
     let current = Lower { at, compared: false, operands: None, initiator: None, decoded: None, bind: [Bind::Absent; 2] };
     Some(DrawScope(LOWER.with(|lower| lower.replace(Some(current)))))
+}
+
+/// Census only. The W resource witness needs a proven packet depth base and
+/// bind provenance for the legacy repeat path.
+pub(in crate::gpu) fn rres_handover(at: u64, worker: bool) {
+    if ACTIVE.load(Relaxed) & RRES_W == 0 {
+        return;
+    }
+    with_draw(at, DrawLookup::Rres { worker }, |_, _, _, _, _| ());
 }
 
 pub(in crate::gpu) fn lower_active() -> bool {
@@ -2672,6 +2730,7 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, compariso
     let caller_rva_top = pool.callers.iter().filter(|caller| caller.rva.load(Relaxed) != 0)
         .max_by_key(|caller| load(&caller.members)).map_or(0, |caller| load(&caller.rva) - 1);
     let view = view.map_or_else(|| "unavailable".into(), |view| view.to_string());
+    if label == "W" { totals.rres_owner.render(out, label, &view); }
     let _ = writeln!(out, "NPASS PACKET label={label} view={view} walks_opened={walks_opened} walks_sealed={walks_sealed} walks_fully_readable={walks_fully_readable} walks_fully_verified={walks_fully_verified} handed_over_readable_share={handed_over_readable_share:.6} walks_empty={walks_empty} members={members} members_sampled={members_sampled} members_readable={members_readable} readable_share={share_total:.6} unmatched={walks_unmatched} freed_unconsumed={freed_unconsumed} settled_equal={settled_equal} settled_different={settled_different} pass_slot_missing={pass_slot_missing} setup_dropped={setup_dropped} caller_rva_top={caller_rva_top:#x}");
     for caller in &pool.callers {
         let rva = load(&caller.rva);
@@ -3031,6 +3090,36 @@ mod tests {
         }).join().unwrap();
         let member = unsafe { (&*pool.slots[id].members.get())[0].assume_init_ref() };
         assert_eq!(member.consumed.load(Acquire), MEMBER_CLAIMED);
+    }
+
+    #[test]
+    fn rres_main_cp_share_uses_member_zero_and_all_matched_members() {
+        let pool = Arc::new(Pool::new());
+        let mut pending = PendingBatch { rres_w: true, ..PendingBatch::default() };
+        add_worker_walk(&pool, &mut pending, 396, 0x1000, 2);
+        add_worker_walk(&pool, &mut pending, 397, 0x2000, 3);
+        pending.prune_overlaps(&pool);
+        let batch = pending.publish(&pool);
+        let origin = fixture_origin(&batch);
+        let visit = |at, worker| {
+            find_draw(&origin, at, FIXTURE_EPOCH, DrawLookup::Rres { worker },
+                |_, walk, _| Ok(walk.hash), |_, _, _, _, _| ()).unwrap();
+        };
+        let ((), allocations) = super::super::direct::count_allocations(|| {
+            visit(0x1000 + 20, false); // A later member cannot decide its walk.
+            visit(0x1000, true);
+            visit(0x1000, false); // A retake cannot change the first thread.
+            visit(0x2000, false);
+            visit(0x2000, false);
+        });
+        assert_eq!(allocations, 0);
+        let mut out = String::new();
+        pool.totals.rres_owner.render(&mut out, "W", "6");
+        assert_eq!(out, "NPASS RRES main_cp_walk label=W view=6 walks=1 members=3 share_of_matched_members=0.600000\n");
+        out.clear();
+        pool.totals.rres_owner.reset();
+        pool.totals.rres_owner.render(&mut out, "W", "1");
+        assert_eq!(out, "NPASS RRES main_cp_walk label=W view=1 walks=0 members=0 share_of_matched_members=0.000000\n");
     }
 
     #[test]

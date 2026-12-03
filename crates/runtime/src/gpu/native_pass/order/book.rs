@@ -29,8 +29,12 @@ fn slot_index(ticket: u64, size: usize) -> Option<usize> {
     (index < size).then_some(shard * size + index)
 }
 
+#[derive(Default)]
+#[repr(align(64))]
+struct TicketCounter(AtomicU64);
+
 struct Tickets {
-    next: [AtomicU64; SHARDS],
+    next: [TicketCounter; SHARDS],
     per_shard: usize,
 }
 
@@ -40,11 +44,11 @@ impl Tickets {
     }
 
     fn arm(&self, epoch: u64) {
-        for next in &self.next { next.store(epoch << 32, Release); }
+        for next in &self.next { next.0.store(epoch << 32, Release); }
     }
 
     fn reserve(&self, epoch: u64, shard: usize) -> Option<u64> {
-        let next = self.next[shard].fetch_add(1, Relaxed);
+        let next = self.next[shard].0.fetch_add(1, Relaxed);
         let index = u64::from(next as u32) + 1;
         (next >> 32 == epoch && index <= self.per_shard as u64)
             .then_some(next | ((shard as u64) << SHARD_SHIFT)).map(|ticket| ticket + 1)
@@ -52,7 +56,7 @@ impl Tickets {
 
     fn visit(&self, epoch: u64, mut visit: impl FnMut(u64)) {
         for (shard, next) in self.next.iter().enumerate() {
-            let next = next.load(Acquire);
+            let next = next.0.load(Acquire);
             if next >> 32 != epoch { continue; }
             let base = epoch << 32 | (shard as u64) << SHARD_SHIFT;
             for index in 1..=(next as u32 as usize).min(self.per_shard) {
@@ -113,7 +117,7 @@ struct Occurrence {
     joined: AtomicU64,
 }
 
-pub(super) struct Log {
+struct Log {
     tickets: Tickets,
     records: Box<[Occurrence]>,
 }
@@ -127,7 +131,7 @@ impl Log {
         self.records.get(slot_index(ticket, self.tickets.per_shard)?)
     }
 
-    pub(super) fn visit(&self, epoch: u64, visit: impl FnMut(u64)) {
+    fn visit(&self, epoch: u64, visit: impl FnMut(u64)) {
         self.tickets.visit(epoch, visit);
     }
 }
@@ -142,7 +146,7 @@ pub(super) struct Book {
     objects: Box<[Object]>,
     buffer_tickets: Tickets,
     buffers: Box<[Buffer]>,
-    pub(super) writers: Log,
+    writers: Log,
     draws: Log,
     pub(super) loss: AtomicU64,
     dropped: AtomicU64,
@@ -346,6 +350,11 @@ impl Book {
             epoch: ticket_epoch(ticket), event, object, generation,
             producer, frame, invocation, cursor, site: u64::from(site as u32), caller: (site >> 32) as u32, args: [a, b, c, d],
         }, width))
+    }
+
+    pub(super) fn visit(&self, epoch: u64, draws: bool, mut visit: impl FnMut(Token)) {
+        let (log, flag) = if draws { (&self.draws, DRAW) } else { (&self.writers, 0) };
+        log.visit(epoch, |ticket| visit(Token(ticket | flag)));
     }
 
     pub(super) fn recording(&self, token: Token) -> Option<Recording> {

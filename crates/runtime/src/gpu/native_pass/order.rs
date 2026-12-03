@@ -68,7 +68,10 @@ impl Route {
 pub(crate) struct Token(u64);
 
 /// Class 1 command-buffer identity and game arguments. The event position is a
-/// byte cursor. Argument layout depends on the event's title site.
+/// byte cursor. Copy and clear arguments are source address, destination
+/// address, source dwords, and destination dwords. Draw arguments are bit,
+/// constants pointer, context, and section. Fork uses context, encoder, slot
+/// pointer, and flags. Signal and wait use label, value, mask, and width.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Recording {
     pub epoch: u64,
@@ -150,10 +153,20 @@ pub(crate) fn receipt(token: Token) -> Option<Receipt> {
 /// Visits non-draw receipts for one capture. The caller can cache candidates
 /// at seal. Traversal order is storage order and carries no GPU ordering.
 pub(crate) fn visit_writers(epoch: u64, mut visit: impl FnMut(Receipt)) {
+    visit_recordings(epoch, false, |_, receipt| {
+        if let Some(receipt) = receipt { visit(receipt); }
+    });
+}
+
+/// Visits all draw recordings when `draws` is set, or copies and
+/// order markers otherwise. An absent receipt leaves the position unbound.
+pub(crate) fn visit_recordings(
+    epoch: u64, draws: bool, mut visit: impl FnMut(Recording, Option<Receipt>),
+) {
     if let Some(book) = BOOK.get() {
-        book.writers.visit(epoch, |id| {
-            if let Some(receipt) = book.receipt(Token(id)) {
-                visit(receipt);
+        book.visit(epoch, draws, |token| {
+            if let Some(recording) = book.recording(token) {
+                visit(recording, book.receipt(token));
             }
         });
     }
@@ -237,6 +250,7 @@ impl QueueEdge {
 /// Resolve each destination interval with the greatest strictly earlier
 /// covering writer. An unordered overlapping writer blocks the interval.
 /// The caller supplies the complete set of potentially overlapping writes.
+/// Use the returned prefix of output only on success.
 pub(crate) fn resolve_copies(
     draw: Key, destination: Range<u64>, copies: &[CopyRange], edges: &[QueueEdge],
     output: &mut [CopySlice],

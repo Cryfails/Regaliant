@@ -92,7 +92,7 @@ fn submit(args: &HookArgs<'_>) -> Result<bool, Loss> {
             let (route, encoder) = match (args.site, caller) {
                 (0x911ca9, 0xa18903) => (Route::OrdinaryDcb, args.gpr(7)),
                 (0x911daa, 0xa1896c) => (Route::FinalDcb, args.gpr(3)),
-                _ => return Ok(()),
+                _ => return Ok(false),
             };
             (route, order::word(encoder).ok_or(Loss::Mapping)?, rbp.checked_sub(0x60))
         }

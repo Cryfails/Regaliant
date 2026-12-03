@@ -1306,6 +1306,9 @@ pub(crate) fn indexed_issue(cb: u64, packet: u64, bit: u64) {
                 return false;
             }
             let within = packet >= open.cursor.up && packet < open.cursor.top;
+            if order_epoch != 0 && within && order.is_none() {
+                super::order::lose(order_epoch);
+            }
             if open.inputs.is_some() && within {
                 if open.issues.len() < open.issues.capacity() {
                     open.issues.push(Issue { bit, packet, order });

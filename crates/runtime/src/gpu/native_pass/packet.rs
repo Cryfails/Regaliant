@@ -11,6 +11,9 @@ use super::cost::reader::{self, PacketTimer, Phase};
 
 // NP10-REPORT.md:10749: peak 200 members, 512 slots (2.56x).
 const MEMBERS: usize = 512;
+// NP10-REPORT.md:10749: peak 200 member draws in a walk. Count at most
+// 512 span draws per walk (2.56x) and retain the uncapped high water.
+const SPAN_DRAWS: usize = MEMBERS;
 // WD-WALKPACKET.md section 5: 31 walks per flip in all, held at most two flips.
 // Bound 62 per producer, 256 slots (4.13x).
 const PENDING: usize = 256;
@@ -310,7 +313,7 @@ pub(super) fn available() -> bool { POOL.get().is_some() }
 
 pub(super) fn arm(epoch: u64, only: bool, preset: bool) {
     let Some(pool) = POOL.get() else { return; };
-    for cap in [&pool.producer_cap, &pool.pending_cap, &pool.member_cap, &pool.submission_cap, &pool.caller_cap] {
+    for cap in [&pool.producer_cap, &pool.pending_cap, &pool.member_cap, &pool.submission_cap, &pool.caller_cap, &pool.span_draw_cap] {
         cap.reset();
     }
     pool.producer_cap.see(pool.live_producers.load(Relaxed));
@@ -584,6 +587,7 @@ struct Pool {
     pending_cap: Cap,
     member_cap: Cap,
     submission_cap: Cap,
+    span_draw_cap: Cap,
     totals: Totals,
     fields: [FieldCounts; FIELD_NAMES.len()],
     callers: [Caller; CALLERS],
@@ -607,7 +611,7 @@ impl Pool {
             // The atomic state is zero (FREE), and both payloads are MaybeUninit.
             slots: unsafe { DemandZero::new(PRODUCERS * PENDING) },
             producer_cap: Cap::new(), pending_cap: Cap::new(), member_cap: Cap::new(),
-            submission_cap: Cap::new(), totals: Totals::default(), fields: [const { FieldCounts::new() }; FIELD_NAMES.len()],
+            submission_cap: Cap::new(), span_draw_cap: Cap::new(), totals: Totals::default(), fields: [const { FieldCounts::new() }; FIELD_NAMES.len()],
             callers: [const { Caller::new() }; CALLERS], caller_cap: Cap::new(), caller_live: AtomicUsize::new(0),
             loss: [const { (AtomicU64::new(0), AtomicU64::new(0)) }; Gap::ALL.len()],
             checks: [const { AtomicU64::new(0) }; 9],
@@ -731,6 +735,7 @@ impl Pool {
         self.pending_cap.render(out, label, "pending_per_producer", PENDING);
         self.member_cap.render(out, label, "members_per_walk", MEMBERS);
         self.submission_cap.render(out, label, "submission_entries", SUBMISSION_ENTRIES);
+        self.span_draw_cap.render(out, label, "span_draws_per_walk", SPAN_DRAWS);
         self.caller_cap.render(out, label, "callers", CALLERS);
     }
 }
@@ -930,6 +935,10 @@ fn argument_words(memory: &Memory, base: Read<u64>, offset: u32) -> Read<[u32; 5
 }
 
 fn span_hash(memory: &Memory, start: u64, end: u64) -> Read<u64> {
+    hash_span_words(memory, start, end, |_, _| {})
+}
+
+fn hash_span_words(memory: &Memory, start: u64, end: u64, mut visit: impl FnMut(u64, u32)) -> Read<u64> {
     let mut at = start;
     let mut hash = crate::gpu::BUFFER_HASH_SEED;
     if start >= end || (start | end) & 3 != 0 { return Err(Gap::Frame); }
@@ -937,13 +946,71 @@ fn span_hash(memory: &Memory, start: u64, end: u64) -> Read<u64> {
     let mut bytes = [0; 4096];
     while at < end {
         let n = (end - at).min(bytes.len() as u64) as usize;
-        memory.copy(at, &mut bytes[..n]).map_err(|_| Gap::Read)?;
-        for word in bytes[..n].chunks_exact(4) {
-            hash = crate::gpu::fold_buffer_hash(hash, dword(word, 0));
+        memory.copy(at, &mut bytes[..n]).map_err(|_| Gap::Read.at(at))?;
+        for (i, word) in bytes[..n].chunks_exact(4).enumerate() {
+            let word = dword(word, 0);
+            visit(at + i as u64 * 4, word);
+            hash = crate::gpu::fold_buffer_hash(hash, word);
         }
         at += n as u64;
     }
     Ok(hash)
+}
+
+struct SpanDraws<'a> {
+    next_header: u64,
+    end: u64,
+    valid: bool,
+    total: usize,
+    matched: usize,
+    members: &'a [MaybeUninit<Member>],
+    next_member: usize,
+}
+
+impl<'a> SpanDraws<'a> {
+    fn new(start: u64, end: u64, members: &'a [MaybeUninit<Member>]) -> Self {
+        Self { next_header: start, end, valid: true, total: 0, matched: 0, members, next_member: 0 }
+    }
+
+    fn visit(&mut self, at: u64, word: u32) {
+        if !self.valid || at != self.next_header { return; }
+        let count = u64::from((word >> 16) & 0x3fff);
+        let advance = match word >> 30 {
+            2 => 1,
+            3 if count == 0x3fff => 1,
+            0 | 3 => count + 2,
+            _ => { self.valid = false; return; }
+        };
+        let Some(next) = at.checked_add(advance * 4).filter(|&next| next <= self.end) else {
+            self.valid = false;
+            return;
+        };
+        self.next_header = next;
+        // Family 1's import emits a type-3 DRAW_INDEX_INDIRECT with four payload words.
+        if word >> 30 != 3 || (word >> 8) & 0xff != 0x25 || count != 3 { return; }
+        self.total += 1;
+        while let Some(member) = self.members.get(self.next_member) {
+            let member = unsafe { member.assume_init_ref() };
+            if member.draw > at { break; }
+            self.next_member += 1;
+            if member.draw == at {
+                self.matched += 1;
+                break;
+            }
+        }
+    }
+
+    fn record(self, pool: &Pool, rva: u32) -> bool {
+        if !self.valid || self.next_header != self.end { return false; }
+        pool.span_draw_cap.see(self.total);
+        if self.total > SPAN_DRAWS { pool.span_draw_cap.hit(); }
+        if let Some(caller) = pool.caller(rva) {
+            caller.span_draws.fetch_add(self.total.min(SPAN_DRAWS) as u64, Relaxed);
+            caller.span_draws_not_member.fetch_add((self.total - self.matched).min(SPAN_DRAWS) as u64, Relaxed);
+            caller.members_outside_span.fetch_add((self.members.len() - self.matched) as u64, Relaxed);
+        }
+        true
+    }
 }
 
 pub(super) fn walk_open(section: u64, draw: u64, context: u64, rsp: u64) {
@@ -1102,14 +1169,24 @@ pub(super) fn walk_exit(frame: u64) {
 }
 
 fn finish_walk(pool: &Pool, id: usize, walk: &mut Walk, memory: &Memory) {
+    let end = Bounds::read(memory, walk.cb).ok().filter(|end| end.same_backing(walk.bounds));
+    let moved = end.filter(|end| end.cursor != walk.bounds.cursor);
+    if moved.is_some() && let Some(caller) = pool.caller(walk.caller_rva) {
+        caller.walks_cursor_moved.fetch_add(1, Relaxed);
+    }
     if walk.count == 0 {
         pool.totals.empty.fetch_add(1, Relaxed);
         if let Some(caller) = pool.caller(walk.caller_rva) { caller.walks_empty.fetch_add(1, Relaxed); }
+        if let Some(end) = moved {
+            let mut draws = SpanDraws::new(walk.bounds.cursor, end.cursor, &[]);
+            if hash_span_words(memory, walk.bounds.cursor, end.cursor, |at, word| draws.visit(at, word)).is_ok() {
+                draws.record(pool, walk.caller_rva);
+            }
+        }
         pool.release(id);
         return;
     }
-    let end = (walk.count <= MEMBERS).then(|| Bounds::read(memory, walk.cb).ok()).flatten()
-        .filter(|end| end.same_backing(walk.bounds))
+    let end = moved.filter(|_| walk.count <= MEMBERS)
         .and_then(|end| span_hash(memory, walk.bounds.cursor, end.cursor).ok().map(|hash| (end.cursor, hash)));
     if let Some((end, hash)) = end {
         walk.span_end = end;
@@ -1372,12 +1449,6 @@ fn try_match(pool: &Pool, id: usize, walk: &Walk, batch: &mut Batch,
         Match::Take(ordinal, start, end) => (ordinal, start, end),
     };
     let members = unsafe { &mut (&mut *pool.slots[id].members.get())[..walk.count] };
-    if members.iter().any(|member| {
-        let draw = unsafe { member.assume_init_ref() }.draw;
-        draw < walk.bounds.cursor || draw.checked_add(20).is_none_or(|end| end > walk.span_end)
-    }) {
-        return rejected();
-    }
     let mut next = batch.first;
     let mut overlaps = false;
     while let Some(reference) = next {
@@ -1391,11 +1462,14 @@ fn try_match(pool: &Pool, id: usize, walk: &Walk, batch: &mut Batch,
         }
         next = other.next;
     }
-    let hash = span_hash(memory, walk.bounds.cursor, walk.span_end);
+    let mut draws = SpanDraws::new(walk.bounds.cursor, walk.span_end, members);
+    let hash = hash_span_words(memory, walk.bounds.cursor, walk.span_end, |at, word| draws.visit(at, word));
     if hash != Ok(walk.hash) {
         if hash.is_ok() { pool.totals.hash_different.fetch_add(1, Relaxed); }
         return rejected();
     }
+    let all_members_present = draws.matched == members.len();
+    if !draws.record(pool, walk.caller_rva) || !all_members_present { return rejected(); }
     pool.totals.hash_equal.fetch_add(1, Relaxed);
     for member in members {
         let member = unsafe { member.assume_init_mut() };
@@ -1803,6 +1877,10 @@ struct Caller {
     rva: AtomicU64,
     walks: AtomicU64,
     walks_empty: AtomicU64,
+    walks_cursor_moved: AtomicU64,
+    span_draws: AtomicU64,
+    span_draws_not_member: AtomicU64,
+    members_outside_span: AtomicU64,
     members: AtomicU64,
     readable: AtomicU64,
     reasons: [AtomicU64; Gap::ALL.len()],
@@ -1810,13 +1888,20 @@ struct Caller {
 
 impl Caller {
     const fn new() -> Self {
-        Self { rva: AtomicU64::new(0), walks: AtomicU64::new(0), walks_empty: AtomicU64::new(0), members: AtomicU64::new(0),
+        Self { rva: AtomicU64::new(0), walks: AtomicU64::new(0), walks_empty: AtomicU64::new(0),
+            walks_cursor_moved: AtomicU64::new(0), span_draws: AtomicU64::new(0),
+            span_draws_not_member: AtomicU64::new(0), members_outside_span: AtomicU64::new(0),
+            members: AtomicU64::new(0),
             readable: AtomicU64::new(0), reasons: [const { AtomicU64::new(0) }; Gap::ALL.len()] }
     }
 
     fn reset(&self) {
         self.walks.store(0, Relaxed);
         self.walks_empty.store(0, Relaxed);
+        self.walks_cursor_moved.store(0, Relaxed);
+        self.span_draws.store(0, Relaxed);
+        self.span_draws_not_member.store(0, Relaxed);
+        self.members_outside_span.store(0, Relaxed);
         self.members.store(0, Relaxed);
         self.readable.store(0, Relaxed);
         for reason in &self.reasons { reason.store(0, Relaxed); }
@@ -1922,12 +2007,16 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, compariso
         let caller_rva = rva - 1;
         let walks = load(&caller.walks);
         let walks_empty = load(&caller.walks_empty);
+        let walks_cursor_moved = load(&caller.walks_cursor_moved);
+        let span_draws = load(&caller.span_draws);
+        let span_draws_not_member = load(&caller.span_draws_not_member);
+        let members_outside_span = load(&caller.members_outside_span);
         let members = load(&caller.members);
         let readable = load(&caller.readable);
         let readable_share = share(readable, members);
         let top_reason = Gap::ALL.into_iter().map(|reason| (load(&caller.reasons[reason.index()]), reason))
             .filter(|(n, _)| *n != 0).max_by_key(|(n, _)| *n).map_or("none", |(_, reason)| reason.name());
-        let _ = writeln!(out, "NPASS PACKET_CALLER label={label} caller_rva={caller_rva:#x} walks={walks} walks_empty={walks_empty} members={members} readable={readable} readable_share={readable_share:.6} top_reason={top_reason}");
+        let _ = writeln!(out, "NPASS PACKET_CALLER label={label} caller_rva={caller_rva:#x} walks={walks} walks_empty={walks_empty} walks_cursor_moved={walks_cursor_moved} span_draws={span_draws} members={members} span_draws_not_member={span_draws_not_member} members_outside_span={members_outside_span} readable={readable} readable_share={readable_share:.6} top_reason={top_reason}");
     }
     render_fields(out, label, &pool.fields, comparison, clean);
     render_loss(pool, label, out);
@@ -2114,6 +2203,24 @@ pub(super) fn install() -> usize { POOL.get_or_init(Pool::new).bytes() }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn span_draws_parse_pm4_headers_and_report_the_cap() {
+        let pool = Pool::new();
+        let n = SPAN_DRAWS + 1;
+        let end = n as u64 * 20;
+        let mut draws = SpanDraws::new(0, end, &[]);
+        for address in (0..end).step_by(4) {
+            draws.visit(address, 0xc003_2500);
+        }
+        assert!(draws.record(&pool, SPOT));
+        let caller = pool.caller(SPOT).unwrap();
+        assert_eq!(caller.span_draws.load(Relaxed), SPAN_DRAWS as u64);
+        assert_eq!(caller.span_draws_not_member.load(Relaxed), SPAN_DRAWS as u64);
+        let mut out = String::new();
+        pool.caps(&mut out, "K");
+        assert!(out.contains("table=span_draws_per_walk size=512 hits=1 high_water=513"));
+    }
 
     #[test]
     fn empty_walk_is_a_distinct_ledger_outcome() {
@@ -2418,7 +2525,10 @@ mod tests {
                     bytes[..8].copy_from_slice(&0x1000_u64.to_le_bytes());
                     bytes[8..].copy_from_slice(&0x2000_u64.to_le_bytes());
                 }
-                (0x1100, 20) | (0x1200, 20) | (0x1300, 20) => bytes.fill(0),
+                (0x1100, 20) | (0x1200, 20) | (0x1300, 20) => {
+                    bytes.fill(0);
+                    bytes[..4].copy_from_slice(&0xc003_2500_u32.to_le_bytes());
+                }
                 (0x8000, 20) => bytes.fill(0),
                 _ => return None,
             }

@@ -540,7 +540,7 @@ mod tests {
             spec.rva = 8;
             let mut patcher = Patcher {
                 image, base: code.0 as u64, tls_slot_disp: 0, tramp_base: code.0 as u64 + 64,
-                tramp, tramp_used: 0, hook_allocator: None,
+                tramp, tramp_used: 0, hook_allocator: None, native_arena: None,
             };
             patcher.hook_group(&[(0, len)], &[spec]).unwrap();
             let mut protection = 0;
@@ -898,7 +898,7 @@ mod tests {
         let mut tramp = vec![0; 512 * 1024];
         let mut patcher = Patcher {
             image: &mut image, base: 0x2000_0000, tls_slot_disp: 0,
-            tramp_base: 0x2400_0000, tramp: &mut tramp, tramp_used: 0, hook_allocator: None,
+            tramp_base: 0x2400_0000, tramp: &mut tramp, tramp_used: 0, hook_allocator: None, native_arena: None,
         };
         patcher.hook_group(&ranges, &extra).unwrap();
         let mut registry = Registry { physical: Vec::new(), refused: Vec::new(), instance: Ok(()) };

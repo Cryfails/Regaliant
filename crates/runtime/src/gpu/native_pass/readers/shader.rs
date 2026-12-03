@@ -1261,7 +1261,7 @@ mod tests {
             let end = image.len() as u64;
             let patcher = crate::patch::Patcher {
                 image, base: 0x10000, tls_slot_disp: 0, tramp_base: 0x20000,
-                tramp: &mut [], tramp_used: 0, hook_allocator: None,
+                tramp: &mut [], tramp_used: 0, hook_allocator: None, native_arena: None,
             };
             patcher.preflight_hook_span(0, length, &[(0, end)])
         }

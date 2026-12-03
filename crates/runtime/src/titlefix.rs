@@ -6,7 +6,7 @@
 //! logged, and `DS_TITLEFIX=0` turns them all off (to investigate the
 //! underlying problem).
 
-use crate::gpu::native_observe::{self as obs, group};
+use crate::gpu::native_observe::{self as obs, group, visibility as vis};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 type HookHandler = extern "sysv64" fn(*const u64, u32);
@@ -976,6 +976,82 @@ mod observe_tests {
         assert_eq!(NATIVE.load(Ordering::Relaxed), 0);
         assert_eq!(LEGACY.load(Ordering::Relaxed), 1);
     }
+
+    #[test]
+    fn native_pass_title_fix_owns_the_last_arena_bytes() {
+        use crate::patch::{GatedHandler, GatedHook, Patcher};
+
+        extern "sysv64" fn handler(_: *const u64, _: u32) {}
+
+        let mut image = [0x90; 32];
+        let mut trampoline = [0; 256];
+        let mut patcher = Patcher {
+            image: &mut image, base: 0x1000, tls_slot_disp: 0, tramp_base: 0x2000,
+            tramp: &mut trampoline, tramp_used: 0, hook_allocator: Some(0x2800), native_arena: None,
+        };
+        let ranges = [(0, 32)];
+        let title = |p: &mut Patcher| {
+            // The insertion, five displaced bytes and its jump fill the arena.
+            p.insert(0, &ranges, &[0x90; 246]).unwrap();
+            assert_eq!(p.arena_usage(), (256, 0));
+            (1, 1)
+        };
+        let native = |p: &mut Patcher| {
+            assert_eq!(p.image[0], 0xe9);
+            let site = |rva| GatedHook {
+                rva, len: 5, handler: GatedHandler::Registers(handler), arg: 0, gate: None, timing: None,
+            };
+            let failed = p.hook_group(&ranges, &[site(8), site(16)]).unwrap_err();
+            assert_eq!(failed, (8, "trampoline space exhausted".into()));
+            assert_eq!(&p.image[8..21], &[0x90; 13]);
+            assert_eq!(p.arena_usage(), (256, 0));
+        };
+        install_title_then_native(&mut patcher, title, Some(native));
+    }
+
+
+    #[test]
+    fn native_pass_title_fix_failure_stops_only_prepared_boots() {
+        use crate::patch::Patcher;
+
+        const CHILD: &str = "NPASS_TITLE_FIX_FAILURE_TEST";
+        const TEST: &str = concat!(module_path!(), "::native_pass_title_fix_failure_stops_only_prepared_boots");
+        if std::env::var_os(CHILD).is_some() {
+            let mut image = [0x90; 32];
+            let mut trampoline = [0; 256];
+            let mut patcher = Patcher {
+                image: &mut image, base: 0x1000, tls_slot_disp: 0, tramp_base: 0x2000,
+                tramp: &mut trampoline, tramp_used: 0, hook_allocator: None, native_arena: None,
+            };
+            let prepared = crate::gpu::native_pass::requested_at_boot();
+            let (expected, installed) = apply_title_fixes(&mut patcher, &[], false, prepared);
+            assert!(expected > 0);
+            assert_eq!(installed, 0);
+            return;
+        }
+
+        // The libtest filter omits the binary crate's name.
+        let (_, test) = TEST.split_once("::").unwrap();
+        let exe = std::env::current_exe().unwrap();
+        for hooks in ["1", "0"] {
+            let result = std::process::Command::new(&exe)
+                .args(["--exact", test, "--nocapture"])
+                .env(CHILD, "1")
+                .env_remove("DS_NATIVE_PASS")
+                .env("DS_NATIVE_PASS_HOOKS", hooks)
+                .output().unwrap();
+            let stderr = String::from_utf8_lossy(&result.stderr);
+            let first = " E: title fix 'collision mesh unload keeps a slot index': unexpected bytes at eboot+0xd5372 (another title version?); not applied";
+            assert!(stderr.contains(first), "{stderr}");
+            if hooks == "1" {
+                assert_eq!(result.status.code(), Some(crate::EXIT_START as i32));
+                assert_eq!(stderr.lines().filter(|line| line.contains(" E: title fix ")).count(), 1, "{stderr}");
+            } else {
+                assert!(result.status.success(), "{stderr}");
+            }
+        }
+    }
+
 }
 
 const NATIVE_PASS_SITES: [(u64, usize, u64); 2] = [
@@ -992,18 +1068,23 @@ const NATIVE_PASS_ATTACHMENT_PATH: [(usize, usize, u64); 5] = [
     (0x912080, 0x40a, 0x8bf3edb9f74ec462),
 ];
 
-fn install_native_pass(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
-    use crate::gpu::native_pass as np;
-    use crate::patch::{GatedHandler, GatedHook};
+struct NativePassPlan {
+    attachments: bool,
+    counters: bool,
+    instance: bool,
+    fam2: [bool; 2],
+    readers: crate::gpu::native_pass::readers::Plan,
+}
 
-    if !np::requested_at_boot() {
-        return;
-    }
+// A caller fingerprint can cover a reserved fix's bytes. Read the image
+// before the title fixes divert it, then install the planned sites afterwards.
+fn prepare_native_pass(image: &[u8]) -> Result<NativePassPlan, (u64, &'static str)> {
+    use crate::gpu::native_pass as np;
+
     for &(rva, len, expected) in &NATIVE_PASS_SITES {
         let rel = rva as usize;
-        if p.image.get(rel..rel + len).map(fnv1a) != Some(expected) {
-            np::reject_site(rva, "fingerprint mismatch");
-            return;
+        if image.get(rel..rel + len).map(fnv1a) != Some(expected) {
+            return Err((rva, "fingerprint mismatch"));
         }
     }
 
@@ -1014,31 +1095,46 @@ fn install_native_pass(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
         (0x1d0b110, 15, 0x68ae6dee99bb4a1d),
         (0x1e77230, 6, 0xfa8585c1ff786c21),
     ] {
-        if p.image.get(rva..rva + len).map(fnv1a) != Some(expected) {
-            np::reject_site(rva as u64, "indexed issue fingerprint mismatch");
-            return;
+        if image.get(rva..rva + len).map(fnv1a) != Some(expected) {
+            return Err((rva as u64, "indexed issue fingerprint mismatch"));
         }
     }
 
-    let hooks = native_walk_hook_specs();
     let attachments = NATIVE_PASS_ATTACHMENT_PATH.iter().all(|&(rva, len, expected)| {
-        p.image.get(rva..rva + len).map(fnv1a) == Some(expected)
+        image.get(rva..rva + len).map(fnv1a) == Some(expected)
     });
-    let counters = native_state_functions_match(p.image_view());
-    let read_plan = np::readers::plan_sites(p.image_view(), &reader_reserved_sites());
+    let instance = [
+        (0xa84de0, 79, 0xc0ba30eccd8c0ff6),
+        (0x914200, 72, 0x9188b5248397f560),
+        (0x1d10b70, 43, 0x533e5cf584083f6e),
+        (0x1d0f040, 10, 0x89d79db05199e749),
+        (0x1d0ed70, 45, 0x3381c810cbe28555),
+        (0x1d0cbf0, 46, 0xbbb175b0e32d4c34),
+    ].into_iter().all(|(rva, len, expected)| {
+        image.get(rva..rva + len).map(fnv1a) == Some(expected)
+    });
+    let fam2 = np::fam2_admit(|rva, len| {
+        let at = rva as usize;
+        image.get(at..at + len).map(fnv1a)
+    });
+    Ok(NativePassPlan {
+        attachments,
+        counters: native_state_functions_match(image),
+        instance,
+        fam2,
+        readers: np::readers::plan_sites(image, &reader_reserved_sites()),
+    })
+}
+
+fn install_native_pass(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)], plan: NativePassPlan) {
+    use crate::gpu::native_pass as np;
+    use crate::patch::{GatedHandler, GatedHook};
+
+    let hooks = native_walk_hook_specs();
     match p.hook_group(ranges, &hooks) {
         Ok(()) => {
             // A reader-specific mismatch leaves the existing walk hooks usable.
-            let instance = if [
-                (0xa84de0, 79, 0xc0ba30eccd8c0ff6),
-                (0x914200, 72, 0x9188b5248397f560),
-                (0x1d10b70, 43, 0x533e5cf584083f6e),
-                (0x1d0f040, 10, 0x89d79db05199e749),
-                (0x1d0ed70, 45, 0x3381c810cbe28555),
-                (0x1d0cbf0, 46, 0xbbb175b0e32d4c34),
-            ].into_iter().all(|(rva, len, expected)| {
-                p.image.get(rva..rva + len).map(fnv1a) == Some(expected)
-            }) {
+            let instance = if plan.instance {
                 p.hook_group(ranges, &[GatedHook {
                     rva: 0xa84e1f, len: 5, handler: GatedHandler::Registers(np::instance_bind_hook), arg: 0,
                     gate: Some((np::instance_gate_address(), u32::MAX)),
@@ -1047,11 +1143,11 @@ fn install_native_pass(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
             } else {
                 Err((0xa84e1f, "instance input fingerprint mismatch".into()))
             };
-            np::readers::install_sites(p, ranges, read_plan, counters, instance);
-            if attachments {
+            np::readers::install_sites(p, ranges, plan.readers, plan.counters, instance);
+            if plan.attachments {
                 np::ATTACHMENT_TITLE_BASE.store(p.base, Ordering::Release);
             }
-            install_native_pass_fam2(p, ranges);
+            install_native_pass_fam2(p, ranges, plan.fam2);
             np::draw_sites::install(p, ranges);
             np::install_ready(p.base.checked_add(0xad8f16));
         }
@@ -1101,15 +1197,12 @@ fn native_state_functions_match(image: &[u8]) -> bool {
 
 // The CPU model consumers. A failed fingerprint or patch refuses only this
 // family. It never turns off the first family's hooks.
-fn install_native_pass_fam2(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
+fn install_native_pass_fam2(
+    p: &mut crate::patch::Patcher, ranges: &[(u64, u64)], admitted: [bool; 2],
+) {
     use crate::gpu::native_pass as np;
     use crate::patch::{GatedHandler, GatedHook};
 
-    let image: &[u8] = &*p.image;
-    let admitted = np::fam2_admit(|rva, len| {
-        let at = rva as usize;
-        image.get(at..at + len).map(fnv1a)
-    });
     let hooks: Vec<GatedHook> = np::FAM2_SITES.iter().filter(|site| admitted[site.consumer as usize]).map(|site| {
         let handler: HookHandler = if site.exit { np::fam2_exit_hook } else { np::fam2_entry_hook };
         let address = if site.exit { np::fam2_exit_gate() } else { np::fam2_entry_gate() };
@@ -1161,15 +1254,16 @@ fn install_native_pass_fam2_rows(p: &mut crate::patch::Patcher, ranges: &[(u64, 
 /// Applies the fixes to the main executable (`ranges`: its functions, for
 /// inserted code).
 pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
-    use crate::gpu::native_observe::visibility as vis;
-
     let observe_boot = crate::gpu::native_observe::boot_level() != 0;
+    let native_boot = crate::gpu::native_pass::requested_at_boot();
     if observe_boot {
         vis::set_title_image(p.base, p.image.len() as u64);
     }
     if std::env::var("DS_TITLEFIX").ok().as_deref() == Some("0") {
-        if crate::gpu::native_pass::requested_at_boot() {
-            crate::gpu::native_pass::reject_site(NATIVE_PASS_SITES[0].0, "DS_TITLEFIX=0");
+        if native_boot {
+            title_fix_failure(native_boot, format_args!(
+                "title fixes off (DS_TITLEFIX=0) reason=\"native pass requires title fixes\""
+            ));
         }
         if observe_boot {
             let sites = FIXES.iter().filter_map(|f| match &f.change {
@@ -1189,7 +1283,52 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
     if observe_boot {
         crate::gpu::native_observe::upper::prepare_callers(p.base, p.image, ranges);
     }
-    install_native_pass(p, ranges);
+    let native = native_boot.then(|| prepare_native_pass(p.image_view()));
+    install_title_then_native(p, |p| apply_title_fixes(p, ranges, observe_boot, native_boot),
+        native.map(|result| move |p: &mut crate::patch::Patcher| match result {
+            Ok(plan) => install_native_pass(p, ranges, plan),
+            Err((rva, reason)) => crate::gpu::native_pass::reject_site(rva, reason),
+        }));
+    crate::gpu::native_pass::finish_startup_handover();
+    // The idle job workers' sleep needs all three of its hooks.
+    if (1..=3).all(|i| APPLIED[i].load(Ordering::Relaxed)) {
+        crate::jobidle::enable();
+    }
+    // Raw mouse look needs both of its hooks.
+    if (4..=5).all(|i| APPLIED[i].load(Ordering::Relaxed)) {
+        crate::camhook::enable();
+    }
+}
+
+fn install_title_then_native(
+    p: &mut crate::patch::Patcher,
+    install_titles: impl FnOnce(&mut crate::patch::Patcher) -> (usize, usize),
+    install_native: Option<impl FnOnce(&mut crate::patch::Patcher)>,
+) {
+    let (expected, installed) = install_titles(p);
+    let (arena_used, arena_free) = p.arena_usage();
+    crate::info!("TITLEFIX expected={expected} installed={installed} arena_used={arena_used} arena_free={arena_free}");
+    if let Some(install_native) = install_native {
+        p.begin_native_arena();
+        install_native(p);
+        p.finish_native_arena();
+    }
+}
+
+fn title_fix_failure(native_boot: bool, message: std::fmt::Arguments<'_>) {
+    crate::error!("{message}");
+    if native_boot {
+        // The error logger flushes this line. Exit here, before any native
+        // site installs and before the loader can start the title.
+        std::process::exit(crate::EXIT_START as i32);
+    }
+}
+
+fn apply_title_fixes(
+    p: &mut crate::patch::Patcher, ranges: &[(u64, u64)], observe_boot: bool, native_boot: bool,
+) -> (usize, usize) {
+    let mut expected = 0;
+    let mut installed = 0;
     let mut sites = Vec::new();
     for (i, f) in FIXES.iter().enumerate() {
         let (observe, legacy, mut site) = match &f.change {
@@ -1210,17 +1349,20 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
             }
             _ => (false, selected(f.only_with), None),
         };
-        let handover_init = f.offset == 0x1d0a4fb && crate::gpu::native_pass::requested_at_boot();
+        let handover_init = f.offset == 0x1d0a4fb && native_boot;
         if !observe && !legacy && !handover_init {
             sites.extend(site);
             continue;
         }
+        expected += 1;
         let actual_hash = match site {
             Some(site) => site.actual_hash,
             None => p.image.get(f.offset..f.offset + f.from.0).map(fnv1a),
         };
         if actual_hash != Some(f.from.1) {
-            crate::warn!("title fix '{}': unexpected bytes at eboot+{:#x} (another title version?); not applied", f.name, f.offset);
+            title_fix_failure(native_boot, format_args!(
+                "title fix '{}': unexpected bytes at eboot+{:#x} (another title version?); not applied", f.name, f.offset
+            ));
             sites.extend(site);
             continue;
         }
@@ -1289,27 +1431,24 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
             site.installed = observe_applied && done.is_ok();
         }
         sites.extend(site);
+        if done.is_ok() {
+            installed += 1;
+        }
         match done {
             Ok(()) if legacy => {
                 APPLIED[i].store(true, Ordering::Relaxed);
                 crate::info!("title fix '{}' at eboot+{:#x} ({}): {}", f.name, f.offset, f.kind, f.why);
             }
             Ok(()) => {}
-            Err(e) => crate::warn!("title fix '{}' at eboot+{:#x}: {e}; not applied", f.name, f.offset),
+            Err(e) => title_fix_failure(native_boot, format_args!(
+                "title fix '{}' at eboot+{:#x}: {e}; not applied", f.name, f.offset
+            )),
         }
     }
-    crate::gpu::native_pass::finish_startup_handover();
     if observe_boot {
         let _ = NATIVE_SITES.set(sites);
     }
-    // The idle job workers' sleep needs all three of its hooks.
-    if (1..=3).all(|i| APPLIED[i].load(Ordering::Relaxed)) {
-        crate::jobidle::enable();
-    }
-    // Raw mouse look needs both of its hooks.
-    if (4..=5).all(|i| APPLIED[i].load(Ordering::Relaxed)) {
-        crate::camhook::enable();
-    }
+    (expected, installed)
 }
 
 /// For the status report: how often the applied fixes' code ran.

@@ -206,7 +206,16 @@ pub struct Patcher<'a> {
     pub tramp: &'a mut [u8],
     pub tramp_used: usize,
     pub(crate) hook_allocator: Option<u64>,
+    pub(crate) native_arena: Option<NativeArena>,
 }
+
+#[derive(Default)]
+pub(crate) struct NativeArena {
+    installed: usize,
+    refused: usize,
+}
+
+const ARENA_FULL: &str = "trampoline space exhausted";
 
 #[derive(Clone, Copy)]
 enum HookGate {
@@ -258,13 +267,30 @@ pub(crate) struct GatedHook {
 }
 
 impl<'a> Patcher<'a> {
+    pub(crate) fn arena_usage(&self) -> (usize, usize) {
+        (self.tramp_used, self.tramp.len() - self.tramp_used)
+    }
+
+    pub(crate) fn begin_native_arena(&mut self) {
+        self.native_arena = Some(NativeArena::default());
+    }
+
+    pub(crate) fn finish_native_arena(&mut self) {
+        let NativeArena { installed, refused } = self.native_arena.take().unwrap_or_default();
+        let (arena_used, arena_free) = self.arena_usage();
+        crate::info!("NPASS ARENA installed={installed} refused={refused} arena_used={arena_used} arena_free={arena_free}");
+    }
+
+    fn trampoline_end(&self, start: usize, len: usize) -> Option<usize> {
+        let aligned = start.checked_add(len)?.checked_add(15)? & !15;
+        (aligned <= self.tramp.len()).then_some(aligned)
+    }
+
     fn emit_trampoline(&mut self, code: &[u8]) -> Option<u64> {
-        if self.tramp_used + code.len() > self.tramp.len() {
-            return None;
-        }
+        let next = self.trampoline_end(self.tramp_used, code.len())?;
         let at = self.tramp_base + self.tramp_used as u64;
         self.tramp[self.tramp_used..self.tramp_used + code.len()].copy_from_slice(code);
-        self.tramp_used = (self.tramp_used + code.len() + 15) & !15;
+        self.tramp_used = next;
         Some(at)
     }
 
@@ -272,7 +298,7 @@ impl<'a> Patcher<'a> {
         if self.hook_allocator.is_none() {
             let at = self.tramp_base + self.tramp_used as u64;
             let code = hook_stack_allocator(at).map_err(|e| format!("assemble stack allocator: {e}"))?;
-            self.hook_allocator = Some(self.emit_trampoline(&code).ok_or("trampoline space exhausted")?);
+            self.hook_allocator = Some(self.emit_trampoline(&code).ok_or(ARENA_FULL)?);
         }
         Ok(())
     }
@@ -351,7 +377,7 @@ impl<'a> Patcher<'a> {
         list.push(e(Instruction::with_branch(Code::Jmp_rel32_64, ins.next_ip()))?);
         let at = self.tramp_base + self.tramp_used as u64;
         let enc = BlockEncoder::encode(64, InstructionBlock::new(&list, at), BlockEncoderOptions::NONE).map_err(|e| e.to_string())?;
-        let t = self.emit_trampoline(&enc.code_buffer).ok_or("trampoline space exhausted")?;
+        let t = self.emit_trampoline(&enc.code_buffer).ok_or(ARENA_FULL)?;
         debug_assert_eq!(t, at);
         let j = enc_jmp(ins.ip(), t).ok_or("trampoline out of rel32 range")?;
         let off = (ins.ip() - self.base) as usize;
@@ -469,6 +495,27 @@ impl<'a> Patcher<'a> {
     pub(crate) fn hook_group_with_replay(
         &mut self, ranges: &[(u64, u64)], sites: &[GatedHook], mode: impl Fn(u64) -> HookReplay,
     ) -> Result<(), (u64, String)> {
+        let result = self.install_hook_group(ranges, sites, mode);
+        if let Some(arena) = &mut self.native_arena {
+            match &result {
+                Ok(()) => arena.installed += sites.len(),
+                Err((_, reason)) => {
+                    // A hook group is all-or-nothing. Every physical site in
+                    // it was refused, even when only the last would not fit.
+                    arena.refused += sites.len();
+                    if reason == ARENA_FULL {
+                        for site in sites {
+                            let rva = site.rva;
+                            crate::warn!("NPASS READER_INSTALL label=boot group=arena rva={rva:#x} status=refused reason=\"arena full\"");
+                        }
+                    }
+                }
+            }
+        }
+        result
+    }
+
+    fn install_hook_group(&mut self, ranges: &[(u64, u64)], sites: &[GatedHook], mode: impl Fn(u64) -> HookReplay) -> Result<(), (u64, String)> {
         let Some(first) = sites.first() else { return Ok(()) };
         self.prepare_hook_allocator().map_err(|e| (first.rva, e))?;
         let mut used = self.tramp_used;
@@ -493,11 +540,7 @@ impl<'a> Patcher<'a> {
                     GatedHandler::Arguments { xmm, timing_mask, .. } => Some((xmm, timing_mask)),
                 }, stack_site.as_deref(), replay)
                 .map_err(fault)?;
-            let end = used.checked_add(code.len()).ok_or_else(|| fault("trampoline extent overflow".into()))?;
-            if end > self.tramp.len() {
-                return Err(fault("trampoline space exhausted".into()));
-            }
-            used = (end + 15) & !15;
+            used = self.trampoline_end(used, code.len()).ok_or_else(|| fault(ARENA_FULL.into()))?;
             let call = matches!(replay, Replay::Call(_));
             let patch_len = site.len - (patch - site.rva) as usize;
             prepared.push((site.rva, patch, patch_len, call, tramp_at, code, stack_site));
@@ -823,9 +866,9 @@ impl<'a> Patcher<'a> {
     /// trampoline address) and replaces the `len` bytes at `rel` with a jump
     /// to it, padded with nops.
     fn divert(&mut self, rel: u64, len: usize, bytes: &[u8], tramp_at: u64) -> Result<u64, String> {
-        let t = self.emit_trampoline(bytes).ok_or("trampoline space exhausted")?;
+        let j = enc_jmp(self.base + rel, tramp_at).ok_or("trampoline out of rel32 range")?;
+        let t = self.emit_trampoline(bytes).ok_or(ARENA_FULL)?;
         debug_assert_eq!(t, tramp_at);
-        let j = enc_jmp(self.base + rel, t).ok_or("trampoline out of rel32 range")?;
         let off = rel as usize;
         self.image[off..off + 5].copy_from_slice(&j);
         for b in &mut self.image[off + 5..off + len] {
@@ -995,7 +1038,7 @@ mod native_pass_diversion_tests {
         image[80..88].copy_from_slice(&0xa112feedu64.to_le_bytes());
         let mut patcher = Patcher {
             image, base, tls_slot_disp: 0, tramp_base: base + 128,
-            tramp, tramp_used: 0, hook_allocator: None,
+            tramp, tramp_used: 0, hook_allocator: None, native_arena: None,
         };
         let spec = |rva, len| GatedHook {
             rva, len, handler: GatedHandler::Registers(observe), arg: 0,
@@ -1021,7 +1064,7 @@ mod native_pass_diversion_tests {
         let mut trampoline = [0; 1024];
         let patcher = Patcher {
             image: &mut image, base: 0x1000, tls_slot_disp: 0, tramp_base: 0x2000,
-            tramp: &mut trampoline, tramp_used: 0, hook_allocator: Some(0x2800),
+            tramp: &mut trampoline, tramp_used: 0, hook_allocator: Some(0x2800), native_arena: None,
         };
         let code = patcher.hook_code(
             0, 6, 0x2000, 0x4000, 0,

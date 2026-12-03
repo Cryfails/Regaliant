@@ -3,7 +3,7 @@ pub(in crate::gpu::native_pass) mod proof;
 mod sites;
 mod state;
 
-pub(crate) use sites::{install_sites, plan_sites};
+pub(crate) use sites::{install_sites, plan_sites, Plan};
 pub(super) use sites::{arm, end, registry, stop, MAX_EPOCH, MAX_SITES, DEFAULT_OFF, ORDER_ON_DISABLES};
 pub(super) use state::Loss;
 use super::cost::reader::{self as metrics, Phase, PhaseTimer};

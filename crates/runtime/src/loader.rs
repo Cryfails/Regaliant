@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-const TRAMPOLINE_SPACE: u64 = 0x10000;
+const TRAMPOLINE_SPACE: u64 = 0x40000;
 const PT_GNU_RELRO: u32 = 0x6474_E552;
 const PT_NOTE: u32 = 4;
 
@@ -443,7 +443,7 @@ pub fn finalize(m: &LoadedModule) -> Result<PatchStats, String> {
         tls_slot_disp: crate::patch::teb_tls_slot_offset(tls::slot()),
         tramp_base: m.base + m.image_size,
         tramp,
-        tramp_used: 0, hook_allocator: None,
+        tramp_used: 0, hook_allocator: None, native_arena: None,
     };
     p.patch_functions(&ranges, &mut stats);
     // A processor without SSE4A: the title's insertq instructions rewritten (`cpucheck`).

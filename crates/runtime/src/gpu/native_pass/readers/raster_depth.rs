@@ -160,6 +160,20 @@ impl<T: Copy + Send + 'static> Table<T> {
         })
     }
 
+    fn remove(&self, key: u64, epoch: u64, removed: impl FnOnce()) {
+        let shard = self.shard(key);
+        if shard.entries.try_update(|ways| {
+            if let Some(slot) = ways.iter_mut().find(|slot| {
+                slot.is_some_and(|entry| entry.key == key && entry.epoch == epoch)
+            }) {
+                *slot = None;
+                removed();
+            }
+        }).is_none() {
+            shard.lost_epoch.fetch_max(epoch, Relaxed);
+        }
+    }
+
     fn lookup(&self, key: u64, epoch: u64, mut visit: impl FnMut(&T)) -> Result<(), Loss> {
         let shard = self.shard(key);
         shard.entries.try_update(|ways| {
@@ -372,16 +386,20 @@ fn raster_setter(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), Ca
 
 fn depth_constructor(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), CaptureFailure> {
     let window = sites::epoch();
-    let at = args.entry_rsp().and_then(|rsp| rsp.checked_add(8)).ok_or(Loss::Mapping)?;
-    let bytes = capture.read::<64>(at).ok_or(Loss::Mapping)?;
+    let output = args.gpr(7);
+    let depth = &tables().depth;
+    let Some(bytes) = args.entry_rsp().and_then(|rsp| rsp.checked_add(8))
+        .and_then(|at| capture.read::<64>(at))
+    else {
+        depth.remove(output, args.epoch, sites::remove_registration_entry);
+        return Err(Loss::Mapping.into());
+    };
     let mut stack: [u32; 8] = std::array::from_fn(|i| word(&bytes, 8 * i));
     // The seventh argument is a byte in the title (`movzx esi,byte`).
     stack[6] &= 0xff;
     let select = [args.gpr(2) as u32, args.gpr(1) as u32, args.gpr(8) as u32, args.gpr(9) as u32];
     let receipt = DepthReceipt { ctor: DepthCtor { select, stack }, mapping: capture.mapping(), window };
-    Ok(tables().depth.insert_with_stats(
-        args.gpr(7), args.epoch, receipt, |_, _| true, |added| args.registered(1, added),
-    )?)
+    Ok(depth.insert_with_stats(output, args.epoch, receipt, |_, _| true, |added| args.registered(1, added))?)
 }
 
 fn depth_setter(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), CaptureFailure> {

@@ -466,7 +466,6 @@ pub(in crate::gpu::native_pass) fn arm(epoch: u64, capture: bool, counters: bool
     let Some(registry) = registry() else { return };
     REGISTER_LOAD.get_or_init(load_census);
     if capture { super::indirect::arm_counts(epoch); }
-    EPOCH.store(if capture { epoch } else { 0 }, Ordering::Release);
     let mut disabled_mask = 0;
     for (index, site) in registry.physical.iter().enumerate() {
         if site.registration.is_some() {
@@ -481,6 +480,8 @@ pub(in crate::gpu::native_pass) fn arm(epoch: u64, capture: bool, counters: bool
         site.gate.store(if flags != 0 { (epoch as u32) << FLAGS | flags } else { 0 }, Ordering::Release);
     }
     DISABLED.store(disabled_mask, Ordering::Relaxed);
+    // A target stamped with this epoch must have its retire gate active.
+    EPOCH.store(if capture { epoch } else { 0 }, Ordering::Release);
 }
 
 pub(in crate::gpu::native_pass) fn end(epoch: u64) {

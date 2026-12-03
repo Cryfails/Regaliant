@@ -86,11 +86,11 @@ pub(super) fn capture(
         // They cannot change encoder state that a setter already copied.
         if matches!(failure.reason, Loss::Generation | Loss::Mapping | Loss::MissedObservation) {
             match args.site {
-                MATERIAL_LOAD | MATERIAL_UPDATE | LOAD_DONE | UPDATE_DONE => materials.invalidate(),
-                PRESETS_DONE => presets.invalidate(),
+                MATERIAL_LOAD | MATERIAL_UPDATE | LOAD_DONE | UPDATE_DONE => materials().invalidate(),
+                PRESETS_DONE => presets().invalidate(),
                 _ => {
-                    presets.invalidate();
-                    materials.invalidate();
+                    presets().invalidate();
+                    materials().invalidate();
                 }
             }
         }
@@ -515,7 +515,7 @@ fn construct(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), Captur
             _ => return Err(Loss::MissedObservation.into()),
         };
         let address = material.checked_add(MATERIAL_RECORD).ok_or(Loss::Mapping)?;
-        materials.pending(address, stamp, |entry| {
+        materials().pending(address, stamp, |entry| {
             let Phase::Material { separate_mask: Some(expected), .. } = entry.phase else {
                 return Err(Loss::Generation);
             };
@@ -534,7 +534,7 @@ fn construct(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), Captur
         } else {
             recipe
         };
-        presets.stage(address, stamp, recipe, Phase::Preset { renderer }, |added| args.registered(1, added))?;
+        presets().stage(address, stamp, recipe, Phase::Preset { renderer }, |added| args.registered(1, added))?;
     }
     Ok(())
 }
@@ -545,7 +545,7 @@ fn publish_presets(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), 
     let mut result = Ok(());
     for &(_, offset, _) in PRESET_RETURNS {
         let address = renderer.checked_add(offset).ok_or(Loss::Mapping)?;
-        let publish = presets.pending(address, stamp, |entry| {
+        let publish = presets().pending(address, stamp, |entry| {
             if matches!(entry.phase, Phase::Preset { renderer: owner } if owner == renderer) {
                 entry.phase = Phase::Published { selectors: None };
                 args.registered(1, false);
@@ -609,11 +609,11 @@ fn stage_material(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), C
         let renderer = read_at(capture, crate::jobidle::image_base(), RENDERER_PTR)
             .map(u64::from_le_bytes).filter(|&renderer| renderer != 0).ok_or(Gap::ConstructorDestination)?;
         let address = renderer.checked_add(offset).ok_or(Gap::ConstructorDestination)?;
-        let (generation, recipe) = presets.read(address, stamp, None)?;
+        let (generation, recipe) = presets().read(address, stamp, None)?;
         source = Some((address, generation));
         recipe
     })();
-    materials.stage(address, stamp, recipe, Phase::Material { frame, selectors, separate_mask, source },
+    materials().stage(address, stamp, recipe, Phase::Material { frame, selectors, separate_mask, source },
         |added| args.registered(1, added))?;
     Ok(())
 }
@@ -622,7 +622,7 @@ fn publish_material(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(),
     let stamp = Stamp::capture(args, capture.mapping());
     let material = args.gpr(if args.site == LOAD_DONE { 3 } else { 13 });
     let address = material.checked_add(MATERIAL_RECORD).ok_or(Loss::Mapping)?;
-    materials.pending(address, stamp, |entry| {
+    materials().pending(address, stamp, |entry| {
         let Phase::Material { frame, selectors, source, .. } = entry.phase else {
             return Err(Loss::Generation);
         };
@@ -630,7 +630,7 @@ fn publish_material(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(),
             return Err(Loss::Generation);
         }
         if let Some((source, generation)) = source
-            && !presets.read(source, stamp, None).is_ok_and(|(current, _)| current == generation)
+            && !presets().read(source, stamp, None).is_ok_and(|(current, _)| current == generation)
         {
             entry.recipe = Err(Gap::Publication);
         }
@@ -692,9 +692,9 @@ fn apply_setter(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), Cap
     let (mut selected, source) = selection(args, capture, address, five);
     let receipt = source.and_then(|()| {
         if selected.branch == Branch::Material {
-            materials.read(selected.address, stamp, selected.selectors)
+            materials().read(selected.address, stamp, selected.selectors)
         } else {
-            presets.read(selected.address, stamp, None)
+            presets().read(selected.address, stamp, None)
         }
     });
     let recipe = receipt.and_then(|(generation, recipe)| {

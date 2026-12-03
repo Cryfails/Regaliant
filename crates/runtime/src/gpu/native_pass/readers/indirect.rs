@@ -443,6 +443,17 @@ impl Publications {
         })
     }
 
+    fn invalidate_section(&self, section: u64, epoch: u64) {
+        if self.slot(section).try_update(|slot| {
+            if slot.current.is_some_and(|id| id.section == section && id.allocation.epoch == epoch) {
+                slot.current = None;
+                sites::remove_registration_entry();
+            }
+        }).is_none() {
+            self.lost_epoch.fetch_max(epoch, Ordering::Release);
+        }
+    }
+
     fn draw_range(&self, epoch: u64, mapping: u64, section: u64, base: u64, count: u16) -> DrawRange {
         let generation = sites::REGISTRATION_GENERATION;
         let result = (|| {
@@ -471,19 +482,17 @@ impl Publications {
             if slot.current.is_some_and(|p| p.allocation.epoch > epoch) {
                 return Err(Failure::Generation);
             }
-            let retired = slot.current.is_some_and(|p| {
-                p.section == section && p.allocation.epoch == epoch && p.allocation.base == base
-            });
-            if retired {
+            let retiring = slot.current.filter(|id| id.section == section && id.allocation.epoch == epoch);
+            if let Some(id) = retiring {
                 slot.current = None;
+                slot.retired = Some((epoch, section, id.allocation.base));
                 if count {
                     sites::remove_registration_entry();
                 }
-            }
-            if retired || slot.current.is_none_or(|p| p.allocation.epoch < epoch || p.section == section) {
+            } else if slot.current.is_none_or(|p| p.allocation.epoch < epoch || p.section == section) {
                 slot.retired = Some((epoch, section, base));
             }
-            Ok(retired)
+            Ok(retiring.is_some())
         }).unwrap_or_else(|| {
             self.lost_epoch.fetch_max(epoch, Ordering::Release);
             Err(Failure::Busy)
@@ -605,10 +614,12 @@ fn capture_publication(args: &HookArgs<'_>, reader: &Capture<State>) -> Result<(
         failed(&PUBLICATION_FAILURES, window, Failure::Read);
         return Ok(());
     }
+    let section = args.gpr(6);
     if image == 0 || caller.and_then(|at| at.checked_sub(image)) != Some(RETURN_RVA) {
+        // The section stores have already run at this site.
+        book.invalidate_section(section, epoch);
         return Ok(());
     }
-    let section = args.gpr(6);
     let publication = book.store(section, epoch, Some(args), |target| {
         let read = |address, offset| -> Result<u64, Failure> {
             checked_address(address, offset).and_then(|at| reader.read::<8>(at))
@@ -908,6 +919,9 @@ mod tests {
         assert_eq!(book.record(reaching, 70, 7), Err(Failure::Retired));
         book.store(publication.section, sites::REGISTRATION_GENERATION, None, |_| Ok(Publication { generation: 3, ..publication })).unwrap();
         assert_eq!(book.record(reaching, 70, 7), Err(Failure::Generation));
+        let replacement = book.draw_range(4, 7, publication.section, 0x4000, 71).unwrap();
+        assert_eq!(book.retire(sites::REGISTRATION_GENERATION, publication.section, 0x5000, false), Ok(true));
+        assert_eq!(book.record(replacement, 70, 7), Err(Failure::Retired));
         assert_eq!(frozen.words[3] as i32, -8);
     }
 

@@ -23,21 +23,31 @@ const THREAD_LOSS: usize = THREAD_BASE + THREADS * THREAD_WORDS;
 const WORDS: usize = THREAD_LOSS + 1;
 static THREAD_TOTALS: [[AtomicU64; THREAD_WORDS]; THREADS] =
     [const { [const { AtomicU64::new(0) }; THREAD_WORDS] }; THREADS];
-static THREAD_NEXT: AtomicU64 = AtomicU64::new(0);
+static THREAD_EPOCHS: [AtomicU64; THREADS] = [const { AtomicU64::new(0) }; THREADS];
+static THREAD_HIGH_WATER: AtomicU64 = AtomicU64::new(0);
 static THREAD_DROPS: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
-    static THREAD_SLOT: Cell<Option<usize>> = const { Cell::new(None) };
+    static THREAD_SLOT: Cell<(u64, Option<usize>)> = const { Cell::new((0, None)) };
 }
 
-fn thread() -> Option<&'static [AtomicU64; THREAD_WORDS]> {
+fn thread(epoch: u64) -> Option<&'static [AtomicU64; THREAD_WORDS]> {
     THREAD_SLOT.with(|cell| {
-        let index = cell.get().unwrap_or_else(|| {
-            let index = THREAD_NEXT.fetch_add(1, Relaxed) as usize;
-            cell.set(Some(index));
+        let (previous, cached) = cell.get();
+        let index = if previous == epoch {
+            cached
+        } else {
+            let index = THREAD_EPOCHS.iter().position(|owner| {
+                let old = owner.load(Relaxed);
+                old < epoch && owner.compare_exchange(old, epoch, Relaxed, Relaxed).is_ok()
+            });
+            if let Some(index) = index {
+                THREAD_HIGH_WATER.fetch_max(index as u64 + 1, Relaxed);
+            }
+            cell.set((epoch, index));
             index
-        });
-        THREAD_TOTALS.get(index)
+        };
+        index.map(|index| &THREAD_TOTALS[index])
     }).or_else(|| {
         THREAD_DROPS.fetch_add(1, Relaxed);
         None
@@ -46,8 +56,8 @@ fn thread() -> Option<&'static [AtomicU64; THREAD_WORDS]> {
 
 // Return the executing thread's TSC cell to the trampoline. It adds the
 // vector-save-through-restore delta after both timing reads.
-pub(in crate::gpu::native_pass) fn thread_diversion(counter_ticks: u64) -> *const u64 {
-    thread().map_or(std::ptr::null(), |totals| {
+pub(in crate::gpu::native_pass) fn thread_diversion(epoch: u64, counter_ticks: u64) -> *const u64 {
+    thread(epoch).map_or(std::ptr::null(), |totals| {
         if counter_ticks != 0 {
             totals[2].fetch_add(counter_ticks, Relaxed);
         }
@@ -140,7 +150,7 @@ pub(in crate::gpu::native_pass) fn capture_cut(epoch: u64, sequence: u64) {
         let word = value.load(Relaxed);
         *target = if word >> 32 == epoch { u64::from(word as u32) } else { 0 };
     }
-    for (i, totals) in THREAD_TOTALS.iter().take(THREAD_NEXT.load(Relaxed) as usize).enumerate() {
+    for (i, totals) in THREAD_TOTALS.iter().take(THREAD_HIGH_WATER.load(Relaxed) as usize).enumerate() {
         let start = THREAD_BASE + i * THREAD_WORDS;
         for (target, value) in fields[start..start + THREAD_WORDS].iter_mut().zip(totals) {
             *target = value.load(Relaxed);
@@ -187,7 +197,7 @@ impl Drop for PhaseTimer {
             return;
         }
         let totals = &PHASES[self.phase as usize];
-        if !matches!(self.phase, Phase::ShaderInsert | Phase::ShaderBindMiss) && let Some(thread) = thread() {
+        if !matches!(self.phase, Phase::ShaderInsert | Phase::ShaderBindMiss) && let Some(thread) = thread(self.epoch) {
             thread[1].fetch_add(ticks, Relaxed);
         }
         totals[2].fetch_add(ticks, Relaxed);

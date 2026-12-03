@@ -690,18 +690,31 @@ pub(super) fn project(field: &Field, _: Option<&State>, member: &FrozenMember<'_
     }
 }
 
+static COUNTER_WINDOW: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn arm_counts(epoch: u64) {
+    COUNTER_WINDOW.store(epoch << 1, Ordering::Relaxed);
+}
+
 struct Count(AtomicU64);
 
 impl Count {
     const fn new() -> Self { Self(AtomicU64::new(0)) }
 
     fn add(&self, epoch: u64, count: u64) {
-        let _ = self.0.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |word| {
+        let mut word = self.0.load(Ordering::Relaxed);
+        for _ in 0..4 {
             let prior = word >> 32;
-            if prior > epoch { return None; }
+            if prior > epoch { return; }
             let total = if prior == epoch { u64::from(word as u32) } else { 0 };
-            Some((epoch << 32) | total.saturating_add(count).min(u64::from(u32::MAX)))
-        });
+            let next = (epoch << 32) | total.saturating_add(count).min(u64::from(u32::MAX));
+            match self.0.compare_exchange(word, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => return,
+                Err(actual) => word = actual,
+            }
+        }
+        let tag = epoch << 1;
+        let _ = COUNTER_WINDOW.compare_exchange(tag, tag | 1, Ordering::Relaxed, Ordering::Relaxed);
     }
 
     fn get(&self, epoch: u64) -> u64 {
@@ -775,6 +788,12 @@ fn reasons(counters: &[Count; Failure::ALL.len()], epoch: u64, report: &[u64; Fa
 pub(in crate::gpu::native_pass) fn render(
     out: &mut String, label: &str, epoch: u64, flips: usize, complete: bool, comparison: Comparison,
 ) {
+    if COUNTER_WINDOW.load(Ordering::Relaxed) == (epoch << 1 | 1) {
+        let Comparison { members, equal, mismatch, .. } = comparison;
+        let _ = writeln!(out, "NPASS A10 label={label} copies=unavailable copies_per_flip=unavailable copy_bytes=unavailable copy_ns=unavailable members_compared={members} words_equal={equal} words_mismatch={mismatch} fail_publication=counter_contention fail_submission=counter_contention retired=unavailable retired_before_draw=unavailable");
+        let _ = writeln!(out, "NPASS A10_OVERLAP label={label} sections=unavailable cull_bases=unavailable intersections=unavailable");
+        return;
+    }
     let copies = COPY_HITS.get(epoch);
     let copy_bytes = COPY_BYTES.get(epoch);
     let ticks = COPY_TICKS.get(epoch);

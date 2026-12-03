@@ -331,6 +331,7 @@ pub(super) fn epoch() -> u64 {
 
 pub(in crate::gpu::native_pass) fn arm(epoch: u64, capture: bool, counters: bool, disabled: &[u64]) {
     let Some(registry) = registry() else { return };
+    if capture { super::indirect::arm_counts(epoch); }
     EPOCH.store(if capture { epoch } else { 0 }, Ordering::Release);
     let mut disabled_mask = 0;
     for (index, site) in registry.physical.iter().enumerate() {
@@ -382,7 +383,7 @@ extern "sysv64" fn dispatch(regs: *const u64, index: u32, gate: u32, vectors: *c
             return;
         }
         let _timer = timed.then(|| {
-            totals = reader::thread_diversion(counter_ticks.get());
+            totals = reader::thread_diversion(tag, counter_ticks.get());
             reader::HandlerTimer::start(tag, index as usize, counter_ticks.get())
         });
         // The trampoline keeps the bank and vector copies live until return.

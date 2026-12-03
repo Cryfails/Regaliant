@@ -176,6 +176,18 @@ impl Ready {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(in crate::gpu::native_pass) struct SavedStagePlan<'a> {
+    pub facts: StageResourceFacts<'a>,
+    pub rows: &'a [RecipeRow],
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::gpu::native_pass) struct SavedPlan<'a> {
+    pub vertex: SavedStagePlan<'a>,
+    pub pixel: Option<(SavedStagePlan<'a>, u32)>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum Poison {
     Annotation,
@@ -396,6 +408,22 @@ impl NativeStore {
             code_hash: stage.code_hash, write_bits: ready.ps_write_bits.as_deref(),
         });
         Some((vertex, pixel))
+    }
+
+    pub(in crate::gpu::native_pass) fn resource_plan(&self, handle: u16) -> Option<SavedPlan<'_>> {
+        let ready = self.programs.get(self.handles.get(usize::from(handle))?)?;
+        let vertex = SavedStagePlan {
+            facts: StageResourceFacts { code_hash: ready.vs_key.code_hash, write_bits: ready.vs_write_bits.as_deref() },
+            rows: ready.vs_recipe.rows(&self.recipes),
+        };
+        let pixel = match ready.ps_key {
+            Some(stage) => Some((SavedStagePlan {
+                facts: StageResourceFacts { code_hash: stage.code_hash, write_bits: ready.ps_write_bits.as_deref() },
+                rows: ready.ps_recipe?.rows(&self.recipes),
+            }, ready.ps_shader_control?)),
+            None => None,
+        };
+        Some(SavedPlan { vertex, pixel })
     }
 
     pub(in crate::gpu::native_pass::direct) fn cached(

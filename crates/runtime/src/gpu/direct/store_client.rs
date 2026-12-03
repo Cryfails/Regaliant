@@ -233,6 +233,15 @@ pub(in crate::gpu::native_pass) fn resource_facts(
     crate::gpu::vk::try_ctx()?.direct.as_ref()?.store.as_ref()?.resource_facts(handle)
 }
 
+/// The binding join borrows the startup arena and the recorded PS object word.
+pub(in crate::gpu::native_pass) mod plan {
+    use super::super::store::startup::SavedPlan;
+
+    pub(in crate::gpu::native_pass) fn resource_facts(handle: u16) -> Option<SavedPlan<'static>> {
+        crate::gpu::vk::try_ctx()?.direct.as_ref()?.store.as_ref()?.resource_plan(handle)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -11,13 +11,13 @@ fn explicit(clear: bool, color: bool) -> Option<Reason> {
     })
 }
 
-fn pending(shared: bool, held: bool, alias: bool, unproved: bool) -> Option<Reason> {
+fn pending(shared: bool, held: bool, alias: bool, overwrite: bool) -> Option<Reason> {
     if shared || held {
         Some(Reason::ClearPending)
     } else if alias {
         Some(Reason::ClearAliased)
     } else {
-        unproved.then_some(Reason::ClearUnknown)
+        overwrite.then_some(Reason::ClearOverwrite)
     }
 }
 
@@ -33,16 +33,17 @@ impl Exec {
             return Some(reason);
         }
         let Some(cache) = images::IMAGES.try_lock() else {
-            return Some(Reason::ClearUnknown);
+            return Some(Reason::ImageCacheBusy);
         };
         let Some(cache) = cache.as_ref() else {
             return Some(Reason::ClearUnknown);
         };
         let mut unknown = textures_unproved;
         for (key, meta) in targets {
+            let held_kind = self.held_run_keys.as_ref().and_then(|keys| keys.get(&key)).copied();
             let local = self.held_clears.contains_key(&key)
                 || self.rec2_adopted.iter().any(|(k, _)| *k == key)
-                || self.held_run_keys.as_ref().and_then(|keys| keys.get(&key)) == Some(&0);
+                || held_kind == Some(0);
             let alias = meta.filter(|&m| m != 0).is_some_and(|m| {
                 cache.meta_pending_elsewhere(key, m)
                     || self
@@ -60,7 +61,9 @@ impl Exec {
                     })
             });
             let (shared, reload, _) = cache.pending_info(key);
-            if let Some(reason) = pending(shared, local, alias, reload) {
+            let overwrite = reload || (self.held || self.rec2)
+                && (self.held_over.contains(&key) || held_kind.is_some_and(|kind| kind != 0));
+            if let Some(reason) = pending(shared, local, alias, overwrite) {
                 return Some(reason);
             }
             unknown |= !cache.rres_target_cached(key) || meta.is_none();
@@ -91,7 +94,7 @@ fn rres_w2_clear_refusals_preserve_explicit_and_pending_ownership() {
         (false, true, false, false, Some(Reason::ClearPending)),
         (true, true, true, false, Some(Reason::ClearPending)),
         (false, false, true, false, Some(Reason::ClearAliased)),
-        (false, false, false, true, Some(Reason::ClearUnknown)),
+        (false, false, false, true, Some(Reason::ClearOverwrite)),
         (false, false, false, false, None),
     ] {
         assert_eq!(pending(shared, held, alias, unproved), expected);

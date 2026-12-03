@@ -281,12 +281,14 @@ fn fold_in(cells: &[AtomicU64; J_FIELDS], epoch: u64, rows: u64, draws: u64) {
 }
 
 fn fold_span(cells: &[AtomicU64; J_FIELDS], epoch: u64, rows: u64, draws: u64, marked: Option<Join>) {
-    let marked = marked.filter(|join| {
-        join.rows_0 + join.rows_1 + join.rows_2 + join.unresolved == rows
-            && join.rows_1 + 2 * join.rows_2 + join.draws_no_row == draws
-    });
-    let join = marked.unwrap_or_else(|| join_counts(rows, draws));
-    let draws_by_row = marked.map_or(0, |join| join.rows_1 + 2 * join.rows_2);
+    let (join, draws_by_row) = match marked {
+        Some(join) if join.rows_0 + join.rows_1 + join.rows_2 + join.unresolved == rows
+            && join.rows_1 + 2 * join.rows_2 + join.draws_no_row == draws => {
+            (join, join.rows_1 + 2 * join.rows_2)
+        }
+        Some(_) => (Join { unresolved: rows, draws_no_row: draws, ..Join::default() }, 0),
+        None => (join_counts(rows, draws), 0),
+    };
     bump_in(cells, J_SPANS, epoch, 1);
     bump_in(cells, J_ROWS, epoch, rows);
     bump_in(cells, J_ROWS_0, epoch, join.rows_0);
@@ -859,6 +861,10 @@ mod tests {
         assert!(render(5).contains("join_complete=0 rows_proved=0 rows_unresolved=3 draws_by_row=0"));
         fold_span(&cells, 6, 3, 3, Some(marked));
         assert!(render(6).contains("join_complete=1 rows_proved=3 rows_unresolved=0 draws_by_row=3"));
+        // Six decoded draws could force a totals-only result. A conflicting
+        // marker result is a gap even on that otherwise conclusive total.
+        fold_span(&cells, 7, 3, 6, Some(marked));
+        assert!(render(7).contains("join_complete=0 rows_proved=0 rows_unresolved=3 draws_by_row=0"));
     }
 
     #[test]

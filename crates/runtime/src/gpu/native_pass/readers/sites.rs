@@ -447,13 +447,36 @@ mod tests {
         use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
         const INPUT: u32 = 0xa112feed;
+        const FAILURES: [&str; 6] = [
+            "counter received vectors", "handler on guest stack", "rsp outside limits",
+            "vectors outside limits", "register bank on wrong stack", "reader args differ",
+        ];
         static READS: AtomicU32 = AtomicU32::new(0);
         static COUNTS: AtomicU32 = AtomicU32::new(0);
-        static WRONG_VIEW: AtomicU32 = AtomicU32::new(0);
+        static WRONG_VIEW: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
         static TEST_STACK: AtomicU32 = AtomicU32::new(0);
         static GATE: AtomicU32 = AtomicU32::new(0);
         static TIMING: AtomicU64 = AtomicU64::new(7);
         static TOTAL: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+        type StackSample = (usize, usize, usize, (usize, usize), (usize, usize));
+        thread_local! {
+            static STACK_SAMPLES: std::cell::Cell<[Option<StackSample>; 3]> = const { std::cell::Cell::new([None; 3]) };
+        }
+
+        fn assert_views() {
+            let samples = STACK_SAMPLES.with(std::cell::Cell::get);
+            let failures: Vec<_> = ["OS", "guest entry", "nested HLE entry"].into_iter().enumerate()
+                .filter_map(|(stack, name)| {
+                    let bits = WRONG_VIEW[stack].load(Ordering::Relaxed);
+                    if bits == 0 { return None; }
+                    let names: Vec<_> = FAILURES.into_iter().enumerate()
+                        .filter_map(|(bit, reason)| (bits & (1 << bit) != 0).then_some(reason))
+                        .collect();
+                    Some((name, names, samples[stack]))
+                }).collect();
+            assert!(failures.is_empty(), "bad hook views (rsp, regs, vectors, API bounds, TEB bounds) {failures:x?}");
+        }
 
         #[inline(never)]
         fn touch_reader_frame() {
@@ -462,25 +485,33 @@ mod tests {
         }
 
         extern "sysv64" fn check(regs: *const u64, _: u32, gate: u32, vectors: *const [u8; 16]) -> *const u64 {
+            let stack = TEST_STACK.load(Ordering::Relaxed) as usize;
             dispatch_enabled(gate, Some(0), |_| {
                 COUNTS.fetch_add(1, Ordering::Relaxed);
                 if !vectors.is_null() {
-                    WRONG_VIEW.store(1, Ordering::Relaxed);
+                    WRONG_VIEW[stack].fetch_or(1, Ordering::Relaxed);
                 }
             }, |epoch| {
-                let stack = TEST_STACK.load(Ordering::Relaxed);
+                let mut wrong = 0;
                 if stack != 0 {
                     let mut low = 0;
                     let mut high = 0;
                     unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits(&mut low, &mut high) };
-                    let rsp: usize;
-                    unsafe { std::arch::asm!("mov {}, rsp", out(reg) rsp, options(nostack, nomem, preserves_flags)) };
-                    if fiber::on_fiber_stack().is_some() || !(low..high).contains(&rsp)
-                        || !(low..high).contains(&(vectors as usize))
-                        || fiber::in_fiber_stack(regs as u64) != (stack == 1)
-                    {
-                        WRONG_VIEW.store(1, Ordering::Relaxed);
+                    let (rsp, teb_low, teb_high): (usize, usize, usize);
+                    unsafe {
+                        std::arch::asm!("mov {rsp}, rsp", "mov {lo}, gs:[0x10]", "mov {hi}, gs:[8]",
+                            rsp = out(reg) rsp, lo = out(reg) teb_low, hi = out(reg) teb_high,
+                            options(nostack, readonly, preserves_flags));
                     }
+                    wrong |= u32::from(fiber::on_fiber_stack().is_some()) << 1;
+                    wrong |= u32::from(!(low..high).contains(&rsp)) << 2;
+                    wrong |= u32::from(!(low..high).contains(&(vectors as usize))) << 3;
+                    wrong |= u32::from(fiber::in_fiber_stack(regs as u64) != (stack == 1)) << 4;
+                    STACK_SAMPLES.with(|samples| {
+                        let mut values = samples.get();
+                        values[stack] = Some((rsp, regs as usize, vectors as usize, (low, high), (teb_low, teb_high)));
+                        samples.set(values);
+                    });
                     touch_reader_frame();
                 }
                 let args = HookArgs {
@@ -490,7 +521,10 @@ mod tests {
                 if args.entry_rsp() != Some(args.gpr(8)) || args.gpr(7) != u64::from(INPUT)
                     || args.xmm(0).map(|v| u32::from_le_bytes(v[..4].try_into().unwrap())) != Some(INPUT)
                 {
-                    WRONG_VIEW.store(1, Ordering::Relaxed);
+                    wrong |= 1 << 5;
+                }
+                if wrong != 0 {
+                    WRONG_VIEW[stack].fetch_or(wrong, Ordering::Relaxed);
                 }
                 READS.fetch_add(1, Ordering::Relaxed);
                 unsafe { std::arch::asm!("pxor xmm0, xmm0", out("xmm0") _); }
@@ -542,7 +576,7 @@ mod tests {
         assert_eq!(call(INPUT), expected);
         assert_eq!(COUNTS.load(Ordering::Relaxed), 1);
         assert_eq!(READS.load(Ordering::Relaxed), 1);
-        assert_eq!(WRONG_VIEW.load(Ordering::Relaxed), 0);
+        assert_views();
         assert_eq!(TOTAL[0].load(Ordering::Relaxed), 1);
         assert_eq!(TOTAL[3].load(Ordering::Relaxed), 1);
 
@@ -556,7 +590,7 @@ mod tests {
         TEST_STACK.store(0, Ordering::Relaxed);
         assert_eq!((guest, nested), (expected, expected));
         assert_eq!(READS.load(Ordering::Relaxed), 3);
-        assert_eq!(WRONG_VIEW.load(Ordering::Relaxed), 0);
+        assert_views();
         assert_eq!(TOTAL[0].load(Ordering::Relaxed), 3);
         assert_eq!(TOTAL[3].load(Ordering::Relaxed), 3);
     }

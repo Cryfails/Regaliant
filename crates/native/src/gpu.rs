@@ -129,6 +129,15 @@ impl Mirror {
         guest >= self.base && guest.saturating_add(len.max(1)) <= self.base + self.size
     }
 
+    /// Whether the page holding `guest` is bound now (a lost device's faulting address).
+    pub fn is_bound(&self, guest: u64) -> bool {
+        if !self.contains(guest, 1) {
+            return false;
+        }
+        let p = (guest - self.base) / self.page;
+        self.bound.get((p / 64) as usize).is_some_and(|w| w & (1 << (p % 64)) != 0)
+    }
+
     /// The device address of guest address `guest`.
     pub fn device_address(&self, guest: u64) -> u64 {
         self.address + (guest - self.base)

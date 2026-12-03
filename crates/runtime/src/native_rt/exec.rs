@@ -11640,9 +11640,37 @@ impl Run {
         }
     }
 
+    /// The executor's account of its lost device, once: the driver's report, the mirror's device
+    /// range, the checkpoints, video memory, and each faulting address against the mirror (the guest
+    /// address it stands for, its page bound now or not) and the imports (live, dropped or freed).
+    fn report_lost(&mut self, q: u32, e: &str) {
+        if self.lost.is_some() {
+            return;
+        }
+        self.lost = Some(self.flips);
+        crate::error!("native exec: the executor's device was lost at flip {} (queue {q:#x}: {e}); the driver's report: {}; the mirror at device addresses {:#x}..{:#x} (guest {:#x}..); checkpoints: {}; video memory: the system memory's heap {}, the device's {}; its work is dropped from here on", self.flips, self.ex.gpu.fault_report(), self.ex.mirror.address, self.ex.mirror.address + self.ex.mirror.size, self.ex.mirror.base, self.ex.checkpoint_report(), host_heap(), crate::gpu::vk::ctx().device_budget().map_or("unknown".to_string(), |(u, b)| format!("{} of budget {} MiB", u >> 20, b >> 20)));
+        let addrs: Vec<u64> = self.ex.gpu.fault_addresses().into_iter().filter(|&a| a != 0).collect();
+        let m = &self.ex.mirror;
+        let in_mirror: Vec<String> = addrs.iter().filter(|&&a| a >= m.address && a < m.address + m.size).map(|&a| {
+            let g = m.base + (a - m.address);
+            format!("{a:#x} at guest {g:#x} (its page bound now: {})", m.is_bound(g))
+        }).collect();
+        crate::error!("native exec: the faulting addresses in the mirror: {}", if in_mirror.is_empty() { "none".to_string() } else { in_mirror.join("; ") });
+        // (Alone mode: whether a faulting address lies in an import, live, dropped or freed: the
+        // losses at the title's remaps wrote past the mirror, NATIVE-FINDINGS.md.)
+        if let Some(im) = self.imports.as_ref() {
+            let w: Vec<String> = addrs.iter().map(|&a| im.which(a)).collect();
+            crate::error!("native exec: the faulting addresses against the imports: {}", if w.is_empty() { "none reported".to_string() } else { w.join("; ") });
+        }
+    }
+
     fn run_op(&mut self, q: u32, o: Op) {
         doing(OP_KINDS[op_kind(&o)]);
         self.op_n += 1;
+        // (Lost where main's code saw it first, an upload's submit: the account all the same.)
+        if self.lost.is_none() && crate::gpu::exec::DEVICE_LOST.load(Ordering::Relaxed) {
+            self.report_lost(q, "lost as main's code saw it");
+        }
         self.ex.gq = q;
         // (`DS_NATIVE_LANES=1`: the title's compute queues' ops recorded for the compute-family queue,
         // the graphics ring's for the graphics queue, NATIVE-DESIGN.md 7m; serial for now.)
@@ -12447,16 +12475,7 @@ impl Run {
                 *self.stats.errors_by.entry(e.chars().take(72).collect()).or_insert(0) += 1;
             }
             if e.contains("DEVICE_LOST") {
-                if self.lost.is_none() {
-                    self.lost = Some(self.flips);
-                    crate::error!("native exec: the executor's device was lost at flip {} (queue {q:#x}: {e}); the driver's report: {}; the mirror at device addresses {:#x}..{:#x} (guest {:#x}..); checkpoints: {}; video memory: the system memory's heap {}, the device's {}; its work is dropped from here on", self.flips, self.ex.gpu.fault_report(), self.ex.mirror.address, self.ex.mirror.address + self.ex.mirror.size, self.ex.mirror.base, self.ex.checkpoint_report(), host_heap(), crate::gpu::vk::ctx().device_budget().map_or("unknown".to_string(), |(u, b)| format!("{} of budget {} MiB", u >> 20, b >> 20)));
-                    // (Alone mode: whether a faulting address lies in an import, live, dropped or
-                    // freed: the losses at the title's remaps wrote past the mirror, NATIVE-FINDINGS.md.)
-                    if let Some(im) = self.imports.as_ref() {
-                        let w: Vec<String> = self.ex.gpu.fault_addresses().into_iter().filter(|&a| a != 0).map(|a| im.which(a)).collect();
-                        crate::error!("native exec: the faulting addresses against the imports: {}", if w.is_empty() { "none reported".to_string() } else { w.join("; ") });
-                    }
-                }
+                self.report_lost(q, &e);
             } else if e.contains("TIMEOUT") && self.ex.gpu.ckpt.is_some() && !std::mem::replace(&mut self.timed_out, true) {
                 crate::error!("native exec: the executor's work did not end in time at flip {} (queue {q:#x}: {e}); checkpoints: {}", self.flips, self.ex.checkpoint_report());
             } else if self.stats.errors <= 8 {

@@ -1,8 +1,9 @@
+mod order_sites;
 mod sites;
 mod state;
 
 pub(crate) use sites::{install_sites, plan_sites};
-pub(super) use sites::{arm, end, registry, stop, MAX_EPOCH, MAX_SITES, DEFAULT_OFF};
+pub(super) use sites::{arm, end, registry, stop, MAX_EPOCH, MAX_SITES, DEFAULT_OFF, ORDER_ON_DISABLES};
 pub(super) use state::Loss;
 use super::cost::reader::{self as metrics, Phase, PhaseTimer};
 
@@ -101,13 +102,13 @@ reader_groups! {
 }
 
 fn site_groups() -> impl Iterator<Item = Sites> {
-    std::iter::once(lifetime_sites()).chain(GROUPS.iter().map(|group| (group.sites)()))
+    [lifetime_sites(), order_sites::sites()].into_iter().chain(GROUPS.iter().map(|group| (group.sites)()))
 }
 
 fn optional_callers(rva: u64) -> &'static [Fingerprint] {
     match rva {
         0xa23f00 => indirect::diagnostic::CALLERS,
-        _ => &[],
+        _ => order_sites::callers(rva),
     }
 }
 

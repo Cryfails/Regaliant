@@ -304,11 +304,20 @@ fn marker(cb: u64, compute: bool, operation: u32, s: *const u8, color: u32) -> u
 fn wait_reg_mem(cb: u64, compute: bool, size: u32, func: u32, operation: u32, cache_policy: u32, addr: u64, reference: u64, mask: u64, poll: u32) -> u64 {
     let control = (func & 7) | (1 << 4) | ((operation & 3) << 6) | ((cache_policy & 3) << 25);
     let poll = poll.clamp(1, 0xFFFF);
-    if size & 0xFF == 1 {
+    let wide = size & 0xFF == 1;
+    let packet = if wide {
         emit(cb, &[hdr(op::WAIT_REG_MEM64, 8, compute), control, lo(addr) & !7, hi(addr), lo(reference), hi(reference), lo(mask), hi(mask), poll])
     } else {
         emit(cb, &[hdr(op::WAIT_REG_MEM, 6, compute), control, lo(addr) & !3, hi(addr), lo(reference), lo(mask), poll])
+    };
+    use crate::gpu::native_pass::order;
+    let epoch = order::epoch();
+    if epoch != 0 && packet != 0 && func == 3 && reference == 1
+        && addr != 0 && addr & if wide { 7 } else { 3 } == 0
+    {
+        order::wait(epoch, cb, packet, addr, reference, mask, wide);
     }
+    packet
 }
 
 fn wait_size_bytes(size: u32) -> u64 {

@@ -4750,7 +4750,9 @@ mod fe3_probe {
     }
 }
 
-pub(crate) fn submit(queue_id: u32, buffers: Vec<(u64, u32)>, observed: Option<obs::lower::SubmitInfo<'_>>, native: Option<Vec<native_pass::SubmitEntry>>) {
+pub(crate) fn submit(queue_id: u32, buffers: Vec<(u64, u32)>, observed: Option<obs::lower::SubmitInfo<'_>>, native: Option<Vec<native_pass::SubmitEntry>>,
+    order_attempt: Option<native_pass::order::Attempt>,
+) {
     crate::engine::on_submit();
     if buffers.is_empty() {
         if let Some((info, stamp)) = observed.and_then(|info| Some((info, obs::SubmitStamp::capture(obs::U)?))) {
@@ -4778,7 +4780,7 @@ pub(crate) fn submit(queue_id: u32, buffers: Vec<(u64, u32)>, observed: Option<o
     // (Core2, `tune core2_cplan`: a compute queue's submission goes to its plan, `core2::cplan`.)
     let cplan_bufs = (queue_id != GFX && tune::core2() != 0 && core2::cplan::wanted()).then(|| buffers.clone());
     let native = native.and_then(|entries| {
-        let spans = native_pass::span::seal_submission(queue_id, &buffers, &entries);
+        let spans = native_pass::span::prepare_submission(queue_id, &buffers, &entries);
         (!spans.is_empty()).then_some((entries, spans))
     });
     let mut g = q.pending.lock();
@@ -4841,10 +4843,11 @@ pub(crate) fn submit(queue_id: u32, buffers: Vec<(u64, u32)>, observed: Option<o
     }
     // In queue order (under the queue's lock): the replay keeps each queue's.
     replay::note_submitted(queue_id, &buffers);
+    let order = native_pass::span::seal_submission(q.id, index, &buffers, order_attempt);
     let native = native.and_then(|(entries, mut spans)| {
         native_pass::span::finalize_submission(&mut spans);
         (!spans.is_empty()).then(|| Arc::new(native_pass::span::Submitted {
-            queue: queue_id, sequence: index, entries: entries.into_boxed_slice(), spans: spans.into_boxed_slice(),
+            queue: queue_id, sequence: index, order, entries: entries.into_boxed_slice(), spans: spans.into_boxed_slice(),
         }))
     });
     if queue_id == GFX {

@@ -7,7 +7,11 @@ use crate::titlefix::fnv1a;
 use super::super::{cost::reader, statefn};
 
 pub(super) const CAPTURE: u32 = 1;
-pub(in crate::gpu::native_pass) const DEFAULT_OFF: &[u64] = &[0xab629c, 0xa23f00, 0x1d0cc32, 0x1d10b90];
+pub(in crate::gpu::native_pass) const DEFAULT_OFF: &[u64] = &[
+    0xab629c, 0xa23f00, 0x1d0cc32, 0x1d10b90,
+    0x911ca9, 0x911daa, 0x915540, 0xa04ed0, 0x913136, 0x91509e, 0xada5fa, 0xadaaa4, 0x1d18f4f, 0x1d18be8,
+];
+pub(in crate::gpu::native_pass) const ORDER_ON_DISABLES: &[u64] = &[0xab629c, 0xa23f00, 0x1d0cc32, 0x1d10b90];
 
 pub(super) fn optional(rva: u64) -> bool {
     DEFAULT_OFF.contains(&rva)
@@ -54,6 +58,7 @@ impl HookArgs<'_> {
 
 #[derive(Clone, Copy)]
 pub(super) enum Handler {
+    Order(fn(&HookArgs<'_>) -> Result<bool, super::state::Loss>),
     Lifetime(fn(&HookArgs<'_>) -> Result<(), super::state::Loss>),
     Group { index: usize, call: fn(usize, &HookArgs<'_>) -> Result<(), super::types::CaptureFailure> },
 }
@@ -316,6 +321,7 @@ pub(crate) fn install_sites(
         }
     }
     super::state::install();
+    super::super::order::install();
     super::install_groups();
     super::super::witness::install_shader_origins();
     let _ = REGISTRY.set(registry);
@@ -391,6 +397,13 @@ extern "sysv64" fn dispatch(regs: *const u64, index: u32, gate: u32, vectors: *c
         let args = HookArgs { regs, vectors, abi: site.abi, epoch: tag, site: site.code.rva };
         for (_, handler) in &site.subscribers {
             let result = match *handler {
+                Handler::Order(call) => {
+                    if super::super::order::epoch() != tag { continue; }
+                    let result = call(&args);
+                    if timed { reader::note_order_site(index as usize, result); }
+                    if result.is_err() { super::super::order::lose(tag); }
+                    result.map(|_| ())
+                }
                 Handler::Lifetime(call) => call(&args),
                 Handler::Group { index, call } => call(index, &args).map_err(|failure| {
                     if !failure.state_invalidated {

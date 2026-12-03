@@ -1127,6 +1127,11 @@ fn poll_control(path: &Path, state: &mut ControlPoll) {
                     (Some("arm"), Some(label), Some(intervals), None) => {
                         npass::arm(label, intervals).map_err(Into::into)
                     }
+                    (Some("arm"), Some(label), Some(intervals), Some(order @ ("seal_order=0" | "seal_order=1")))
+                        if parts.next().is_none() =>
+                    {
+                        npass::arm_with_order(label, intervals, order == "seal_order=1").map_err(Into::into)
+                    }
                     (Some("report"), None, None, None) => npass::report(true).map_err(Into::into),
                     _ => Err(npass::USAGE.into()),
                 }

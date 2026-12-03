@@ -68,7 +68,7 @@ pub fn resource_at(addr: u64) -> Option<Resource> {
     RESOURCES.lock().values().find(|r| addr >= r.addr && addr < r.addr + r.size.max(1)).cloned()
 }
 
-fn submit_one(queue: u32, api: u64, addr: u64, size: u32) {
+fn submit_one(queue: u32, api: u64, packet: u64, addr: u64, size: u32) {
     let entry;
     let observed = if obs::enabled(obs::group::LOWER) {
         entry = [obs::lower::SubmitEntry { base: addr, dw: size, accepted: 0 }];
@@ -81,7 +81,8 @@ fn submit_one(queue: u32, api: u64, addr: u64, size: u32) {
         let _cost = TickPair::start(Group::SubmitReceipt);
         vec![np::SubmitEntry { address: addr, words: size, original: 0, accepted: Some(0) }]
     });
-    crate::gpu::submit(queue, vec![(addr, size)], observed, native);
+    let order = np::order::take_attempt(queue, packet, addr, size);
+    crate::gpu::submit(queue, vec![(addr, size)], observed, native, order);
 }
 
 unsafe fn submit_many(queue: u32, api: u64, addrs: *const u64, sizes: *const u32, count: u32) -> i32 {
@@ -118,10 +119,10 @@ unsafe fn submit_many(queue: u32, api: u64, addrs: *const u64, sizes: *const u32
                 });
             }
         }
-        crate::gpu::submit(queue, accepted, observe.then(|| obs::lower::SubmitInfo { api, entries: observed.entries() }), native);
+        crate::gpu::submit(queue, accepted, observe.then(|| obs::lower::SubmitInfo { api, entries: observed.entries() }), native, None);
     } else {
         let accepted = entries.filter(|(a, s)| *a != 0 && *s != 0).collect();
-        crate::gpu::submit(queue, accepted, None, None);
+        crate::gpu::submit(queue, accepted, None, None, None);
     }
     0
 }
@@ -217,7 +218,7 @@ sysv! {
         }
         let addr = *packet;
         let size = *(packet as *const u32).add(2);
-        submit_one(crate::gpu::GFX, obs::code::submit::DCB, addr, size);
+        submit_one(crate::gpu::GFX, obs::code::submit::DCB, packet as u64, addr, size);
         0
     }
     fn sceAgcDriverSubmitMultiDcbs(addrs: *const u64, sizes: *const u32, count: u32) -> i32 {
@@ -230,7 +231,7 @@ sysv! {
         }
         let addr = *packet;
         let size = *(packet as *const u32).add(2);
-        submit_one(queue, obs::code::submit::ACB, addr, size);
+        submit_one(queue, obs::code::submit::ACB, packet as u64, addr, size);
         0
     }
     fn sceAgcDriverSubmitMultiAcbs(queue: u32, addrs: *const u64, sizes: *const u32, count: u32) -> i32 {

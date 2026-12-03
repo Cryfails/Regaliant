@@ -1,7 +1,7 @@
 //! Bounded capture of the input to ahead-of-time shader objects.
 
 use super::bindings::ResourceWriteBits;
-use super::store_id::{Fnv, StoreId, RegisteredStage, Unformed, alpha_to_mask_reset, content_hash, native_early_ok, recorded_shader_control};
+use super::store_id::{Fnv, PresetWrites, StoreId, RegisteredStage, Unformed, alpha_to_mask_reset, captured_early_ok, content_hash, native_early_ok, recorded_shader_control};
 use super::store::{
     Counts, Family, Manifest, NativeTag, NativeTags, PairRow, Program, StageRecord, MAX_CODE_WORDS, MAX_HEADER_BYTES,
     atomic_write, checksum, child, independent_path, normalize_header, words_hash,
@@ -1146,7 +1146,9 @@ fn code_words(insts: &[rdna::Inst], code_hash: u64) -> Option<Vec<u32>> {
     (hash_words(&words) == code_hash).then_some(words)
 }
 
-fn program(state: &Capture, key: &PairKey, sample: &Sample) -> Result<Program, DropReason> {
+fn program(
+    state: &Capture, key: &PairKey, sample: &Sample, preset_writes: Option<PresetWrites>,
+) -> Result<Program, DropReason> {
     let stage = |p: &StageSample| {
         let h = state.resolve_header(p.header)?;
         let code = code_words(&p.instructions, p.hash).ok_or(DropReason::Unreadable)?;
@@ -1181,10 +1183,21 @@ fn program(state: &Capture, key: &PairKey, sample: &Sample) -> Result<Program, D
         None => None,
     };
     let (flags, sgpr_pc, bindings) = crate::gpu::exec::draw::a7_layout(&stages.vs.tr, stages.ps.as_ref().map(|s| s.tr.as_ref()), key.push);
-    // The old-core snapshot below is a witness. Only the native preset
-    // reader may supply depth and stencil writes for a shader store id.
     let store_id = native_vs.and_then(|vs| {
-        StoreId::new(vs, ps.as_ref().map(|(_, native)| *native).transpose()?, key.color_count, None, Err(Unformed::EarlyOk))
+        let pixel = ps.as_ref().map(|(_, native)| *native).transpose()?;
+        let early_ok = match pixel.zip(ps.as_ref()).zip(stages.ps.as_ref()) {
+            Some(((registered, (saved, _)), shader)) => {
+                let dsc = registered.ps_shader_control.ok_or(Unformed::PixelHeader)?;
+                if recorded_shader_control(&saved.header) != Some(dsc) { return Err(Unformed::PixelHeader); }
+                let value = captured_early_ok(&shader.instructions, dsc, preset_writes, crate::gpu::tune::early_auto())?;
+                // The binary was selected by the old core. Its specialization
+                // can only refuse the independently formed shader store id.
+                if value != shader.tr.spec.early_ok { return Err(Unformed::EarlyOkWitnessDiffers); }
+                Ok(value)
+            }
+            None => Err(Unformed::EarlyOk),
+        };
+        StoreId::new(vs, pixel, key.color_count, None, early_ok)
     });
     let store_ids = NativeTags::from([NativeTag::from(store_id)]);
     Ok(Program { vs, ps: ps.map(|(record, _)| record), push: key.push, sgpr_pc, flags, bindings, store_ids })
@@ -1327,7 +1340,8 @@ fn drain(state: &Capture) -> Result<(), String> {
         shard_pairs_probe = shard_pairs_probe.max(shard.pairs_probe.max.load(Relaxed));
         shard_counts_probe = shard_counts_probe.max(shard.counts_probe.max.load(Relaxed));
         for (key, sample) in shard.pairs.iter().flatten() {
-            let program = match program(state, key, sample) {
+            // L7A step 2 supplies the selected preset's effective write flags.
+            let program = match program(state, key, sample, None) {
                 Ok(program) => program,
                 Err(reason) => {
                     let counts = manifest.counts.get_mut(&key.family).unwrap();
@@ -1356,6 +1370,11 @@ fn drain(state: &Capture) -> Result<(), String> {
     }
     std::fs::create_dir_all(&state.path).map_err(|e| e.to_string())?;
     for ((family, id), (program, draws, witness)) in output {
+        if program.ps.is_some() {
+            for tag in &program.store_ids {
+                crate::info!("A7 P6 prog={id:016x} store_id={tag}");
+            }
+        }
         let pair = PairRow {
             id, vs: program.vs.id(), ps: program.ps.as_ref().map(StageRecord::id), draws,
             store_ids: program.store_ids.clone(),
@@ -2091,7 +2110,7 @@ mod tests {
             let shard = unsafe { &*state.shards[0].get() };
             let (receipt, sample) = shard.pairs.iter().flatten().next().unwrap();
             let mut check = EarlyOkCheck::default();
-            check.observe(&program(state, receipt, sample).unwrap(), sample);
+            check.observe(&program(state, receipt, sample, None).unwrap(), sample);
             assert_eq!((check.programs, check.formed, check.failed), (1, 0, 1));
             drain(state).unwrap();
             let manifest = Manifest::read(&temp.0).unwrap();

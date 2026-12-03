@@ -97,6 +97,9 @@ pub(crate) enum Unformed {
     ColorCount,
     MrtClass,
     EarlyOk,
+    EarlyOkPresetWrites,
+    EarlyOkProgramExports,
+    EarlyOkWitnessDiffers,
     ShaderControlWitnessDiffers,
     CodeChanged,
     CodeCapacity,
@@ -233,6 +236,30 @@ pub(in crate::gpu::native_pass) fn native_early_ok(
 ) -> Result<bool, Unformed> {
     let may_kill = dsc & KILL_ENABLE != 0 || a2m;
     Ok(early_auto && dsc & EXPORT_CONTROL_MASK == 0 && (!may_kill || !(z_write || s_write)))
+}
+
+/// Decoded effective write flags for the selected +911ab0 preset.
+#[derive(Clone, Copy)]
+pub(in crate::gpu::native_pass) struct PresetWrites {
+    pub z_write: bool,
+    pub s_write: bool,
+}
+
+/// Class P supplies MRTZ export presence from the retained shader instructions
+/// (the same bytes are in the P003 record). The approved object word must
+/// agree on export presence. KILL_ENABLE is supplied by that word.
+pub(super) fn captured_early_ok(
+    code: &[rdna::Inst], dsc: u32, writes: Option<PresetWrites>, early_auto: bool,
+) -> Result<bool, Unformed> {
+    let exports = code.iter().any(|i| i.enc == rdna::Enc::Exp && i.exp_target() == 8 && i.exp_en() != 0);
+    if exports != (dsc & EXPORT_CONTROL_MASK != 0) {
+        return Err(Unformed::EarlyOkProgramExports);
+    }
+    if !early_auto || exports { return Ok(false); }
+    let may_kill = dsc & KILL_ENABLE != 0 || alpha_to_mask_reset()?;
+    if !may_kill { return Ok(true); }
+    let writes = writes.ok_or(Unformed::EarlyOkPresetWrites)?;
+    Ok(!(writes.z_write || writes.s_write))
 }
 
 pub(super) fn alpha_to_mask_reset() -> Result<bool, Unformed> {
@@ -452,6 +479,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn capture_forms_only_when_the_program_and_required_preset_inputs_are_available() {
+        let code = rdna::decode_program(&[0xbf810000]).unwrap();
+        assert_eq!(captured_early_ok(&code, 0x10, None, true), Ok(true));
+        assert_eq!(captured_early_ok(&code, 0x50, None, true), Err(Unformed::EarlyOkPresetWrites));
+        let no_writes = PresetWrites { z_write: false, s_write: false };
+        let stencil = PresetWrites { s_write: true, ..no_writes };
+        assert_eq!(captured_early_ok(&code, 0x50, Some(no_writes), true), Ok(true));
+        assert_eq!(captured_early_ok(&code, 0x50, Some(stencil), true), Ok(false));
+        assert_eq!(captured_early_ok(&code, 0x50, None, false), Ok(false));
+        assert_eq!(captured_early_ok(&code, 0x11, None, true), Err(Unformed::EarlyOkProgramExports));
+        let vertex = RegisteredStage { content: NonZeroU64::new(1).unwrap(), ps_shader_control: None,
+            inputs: HeaderInputs::Vertex(VertexInputs { wave64: false, instance_location: None }) };
+        let pixel = RegisteredStage { content: NonZeroU64::new(2).unwrap(), ps_shader_control: Some(0x50),
+            inputs: HeaderInputs::Pixel(PixelInputs { wave64: false, input_addr: 0,
+                export_formats: 0, early_tests: false, depth_export_format: 0, export_control: 0 }) };
+        let form = |writes| StoreId::new(vertex, Some(pixel), Some(0), None, captured_early_ok(&code, 0x50, writes, true));
+        assert_eq!(form(Some(stencil)).unwrap().spec.early_ok, Some(false));
+        assert_eq!(form(None), Err(Unformed::EarlyOkPresetWrites));
     }
 
     #[test]

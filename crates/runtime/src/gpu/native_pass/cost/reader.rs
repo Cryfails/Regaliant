@@ -681,14 +681,34 @@ fn packet_b7(b7_us_per_flip: Option<f64>, completed_handovers: u64) -> &'static 
     if us < 1000.0 { "pass" } else { "fail" }
 }
 
+const PACKET_WALK: [Phase; 6] = [Phase::PacketOpen, Phase::PacketMember, Phase::PacketRun,
+    Phase::PacketExit, Phase::PacketSeal, Phase::PacketSetup];
+const PACKET_HANDOVER: [Phase; 4] = [Phase::PacketHandover, Phase::PacketBegin, Phase::PacketBindings, Phase::PacketClaim];
+
+fn phase_word(phase: Phase, word: usize) -> usize {
+    PHASE_BASE + phase as usize * PHASE_WORDS + word
+}
+
+fn packet_raw(site_timers: bool, delta: impl Fn(usize) -> Option<u64>) -> Option<(u64, u64)> {
+    PACKET_WALK.into_iter().chain(PACKET_HANDOVER).filter(|&p| p.enabled(site_timers))
+        .try_fold((0, 0), |(raw, hits), phase| Some((
+            raw + delta(phase_word(phase, 4))?, hits + delta(phase_word(phase, 1))?,
+        )))
+}
+
+fn m0_us(raw: u64, hits: u64, pair: f64, tsc_hz: u64, flips: usize, complete: bool) -> Option<f64> {
+    (complete && pair > 0.0 && tsc_hz != 0 && flips != 0)
+        .then(|| (raw as f64 - hits as f64 * pair).max(0.0) * 1_000_000.0 / tsc_hz as f64 / flips as f64)
+}
+
 fn render_packet_cost(
     out: &mut String, label: &str, window: &Window, flips: usize,
     delta: impl Fn(usize) -> Option<u64>, phase_ticks: &[Option<u64>; Phase::ALL.len()],
 ) {
     let hz = frequency_hz();
     let tsc_hz = crate::hle::kernel::time::tsc_hz();
-    let walk = [Phase::PacketOpen, Phase::PacketMember, Phase::PacketRun, Phase::PacketExit, Phase::PacketSeal, Phase::PacketSetup];
-    let handover = [Phase::PacketHandover, Phase::PacketBegin, Phase::PacketBindings, Phase::PacketClaim];
+    let walk = PACKET_WALK;
+    let handover = PACKET_HANDOVER;
     let selected = |phase: &Phase| phase.enabled(window.site_timers);
     let complete = flips != 0 && window.complete && hz != 0 && tsc_hz != 0;
     let available = complete && delta(THREAD_LOSS) == Some(0)
@@ -704,7 +724,11 @@ fn render_packet_cost(
     let b7_window = available && hits(Phase::PacketMember) != 0 && window.packet_full_rate && !window.site_timers;
     // The compare timer only completes after a member has been handed over.
     // Its hit count is evidence of work, while its time stays outside B7.
-    let b7 = packet_b7(b7_window.then(|| per_flip_us(b7_ticks)), hits(Phase::PacketCompare));
+    let raw = packet_raw(window.site_timers, &delta);
+    let pair = window.tsc_pair_ticks;
+    let overhead = hits(Phase::PacketCompare);
+    let m0 = raw.and_then(|(ticks, hits)| m0_us(ticks, hits, pair, tsc_hz, flips, b7_window && overhead != 0));
+    let b7 = packet_b7(m0, overhead);
     let display = |ticks| if available { format!("{:.3}", per_flip_us(ticks)) } else { "unavailable".into() };
     let walk_read_us = display(walk_ticks);
     let handover_us = display(handover_ticks);
@@ -723,6 +747,13 @@ fn render_packet_cost(
         let _ = write!(out, " timer_pair_ns={timer_pair_ns:.3} b7_sum_net_us={b7_sum_net_us}");
     }
     out.push('\n');
+    let raw_ticks = raw.map_or_else(|| "unavailable".into(), |(ticks, _)| ticks.to_string());
+    let completed_hits = raw.map_or_else(|| "unavailable".into(), |(_, hits)| hits.to_string());
+    let b7_m0_us = m0.map_or_else(|| "unavailable".into(), |us| us.to_string());
+    let timer_pair_ns = if tsc_hz == 0 { "unavailable".into() }
+        else { (pair * 1_000_000_000.0 / tsc_hz as f64).to_string() };
+    let _ = writeln!(out, "NPASS PACKET_M0 label={label} raw_ticks={raw_ticks} completed_hits={completed_hits} pair_ticks={pair} tsc_hz={tsc_hz} flips={flips} b7_m0_us={b7_m0_us} b7_truncated_us={b7_sum_us} b7={b7}");
+    let _ = writeln!(out, "NPASS TIMER_PAIR label={label} samples=64 method=min_fenced_rdtsc pair_ticks={pair} tsc_hz={tsc_hz} timer_pair_ns={timer_pair_ns}");
 }
 
 
@@ -1037,6 +1068,25 @@ fn unavailable(out: &mut String, label: &str, name: &str, status: &str, reason: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn np12_m0_known_duration() {
+        let delta = |index| Some(match index {
+            i if i == phase_word(Phase::PacketMember, 4) => 1040,
+            i if i == phase_word(Phase::PacketMember, 1) => 10,
+            i if i == phase_word(Phase::PacketCompare, 4) => 40_000,
+            i if i == phase_word(Phase::PacketCompare, 1) => 100,
+            _ => 0,
+        });
+        let (raw, hits) = packet_raw(false, delta).unwrap();
+        assert_eq!((raw, hits), (1040, 10));
+        let truncated = (((104 - 44) as f64 * 10_000_000.0 / 1_000_000_000.0) as u64) * 10;
+        assert_eq!(truncated, 0);
+        assert_eq!(m0_us(raw, hits, 44.0, 1_000_000_000, 1, true), Some(0.6));
+        let incomplete = m0_us(raw, hits, 44.0, 1_000_000_000, 1, false);
+        assert_eq!(packet_b7(incomplete, 100), "unavailable");
+        assert_eq!(packet_b7(Some(1000.0), 100), "fail");
+    }
 
     #[test]
     fn packet_k2_samples_the_next_armed_read_after_255() {

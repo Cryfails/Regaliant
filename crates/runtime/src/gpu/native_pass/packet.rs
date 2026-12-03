@@ -240,6 +240,7 @@ struct Walk {
     producer: u64,
     caller_rva: u32,
     empty_caller: EmptyCaller,
+    observe_runs: bool,
     frame: u64,
     cb: u64,
     encoder: u64,
@@ -1584,6 +1585,7 @@ struct RunWords {
 struct HeaderProfile {
     counts: [u64; 12],
     previous: [u64; 2],
+    state_only: u64,
 }
 
 #[derive(Default)]
@@ -1596,6 +1598,14 @@ struct RunProfile {
 }
 
 impl HeaderProfile {
+    fn state_change(&mut self, previous: Option<[u32; 2]>, current: Option<[u32; 2]>) {
+        if let (Some([material, state]), Some([next_material, next_state])) = (previous, current)
+            && material == next_material && state != next_state
+        {
+            self.state_only += 1;
+        }
+    }
+
     fn note(&mut self, trace: RunProfile, run: &Run) {
         let pairs = run.stages[1].ok().flatten();
         let (pair_count, matched) = pairs.map_or((0, 0), |header| {
@@ -1837,7 +1847,7 @@ fn walk_open_from(
             read_values(&probe)
         });
         let opened = pool.reserve(index, state, Walk {
-            epoch: active, producer, caller_rva, empty_caller,
+            epoch: active, producer, caller_rva, empty_caller, observe_runs: settings & K2T_OBSERVE != 0,
             cb, encoder, context, section, frame, bounds,
             pass_serial: pass.map_or(0, |pass| pass.serial), armed_ro_reads, legacy_reads: memory.legacy, ..Default::default()
         });
@@ -1943,7 +1953,7 @@ fn read_header_from(
 pub(super) fn member(cb: u64, draw: u64, bit: u64, frame: u64, offset: u32, modifier: u64) {
     let active = epoch();
     if active == 0 { return; }
-    let _cost = PacketTimer::start(Phase::PacketMember, active);
+    let mut cost = PacketTimer::start(Phase::PacketMember, active);
     let Some(pool) = POOL.get() else { return; };
     let Some(producer) = super::span::producer() else { return; };
     pool.producer(producer, false, |_, state| {
@@ -1963,6 +1973,7 @@ pub(super) fn member(cb: u64, draw: u64, bit: u64, frame: u64, offset: u32, modi
         let memory = slot.read_memory(pool, walk, Memory::current());
         let snapshot = (!walk.legacy_reads).then(|| frame.checked_sub(0xa8).and_then(|at| memory.read::<0x58>(at, 0))).flatten();
         let trackers = read_trackers(&memory, frame, snapshot.as_ref());
+        let previous = if walk.observe_runs { walk.trackers } else { None };
         if snapshot.is_some() { pool.totals.profile.frame_snapshots[0].note_fixed_size(0x58); }
         if trackers.is_err() || trackers.ok() != walk.trackers || walk.run_count == 0 {
             let _cost = PacketTimer::start(Phase::PacketRun, active);
@@ -1993,6 +2004,11 @@ pub(super) fn member(cb: u64, draw: u64, bit: u64, frame: u64, offset: u32, modi
         let draw = Member { draw, offset, modifier, base, record, run: walk.run_count - 1,
             settled: Err(Gap::Unmatched), consumed: AtomicU8::new(0), handover: UnsafeCell::new(None) };
         pool.append(id, draw);
+        if previous.is_some() {
+            drop(cost.take());
+            let walk = unsafe { (*slot.walk.get()).assume_init_mut() };
+            walk.header_profile.state_change(previous, trackers.ok());
+        }
     });
 }
 
@@ -2023,7 +2039,8 @@ impl Drop for CallerTiming {
 pub(super) fn walk_exit(frame: u64) {
     let active = epoch();
     if active == 0 { return; }
-    let _cost = PacketTimer::start(Phase::PacketExit, active);
+    let cost = PacketTimer::start(Phase::PacketExit, active);
+    let mut state_only = 0;
     let mut profile = CallerTiming::new(active, false);
     let Some(pool) = POOL.get() else { return; };
     let Some(producer) = super::span::producer() else { return; };
@@ -2039,10 +2056,16 @@ pub(super) fn walk_exit(frame: u64) {
         }
         let memory = slot.read_memory(pool, walk, Memory::current());
         let caller = walk.caller_rva;
+        state_only = walk.header_profile.state_only;
         walk.header_profile.flush(&pool.totals.profile);
         finish_walk(pool, id, walk, &memory);
         if profile.clock.is_some() && let Some(caller) = pool.caller(caller) { profile.finish(caller); }
     });
+    drop(profile);
+    drop(cost);
+    if state_only != 0 && epoch() == active {
+        pool.totals.profile.runs_state_only.fetch_add(state_only, Relaxed);
+    }
 }
 
 fn finish_walk(pool: &Pool, id: usize, walk: &mut Walk, memory: &Memory) {
@@ -2104,6 +2127,7 @@ struct Profile {
     open_admitted: AtomicU64,
     faulted_init_ticks: AtomicU64,
     header: [AtomicU64; 12],
+    runs_state_only: AtomicU64,
     link_visits: AtomicU64,
     link_visits_max: AtomicU64,
     search_steps: AtomicU64,
@@ -2119,7 +2143,7 @@ impl Profile {
             .chain(&self.rehash).chain(self.long_calls.iter().flatten())
             .chain([&self.open_calls, &self.open_admitted, &self.faulted_init_ticks,
                 &self.link_visits, &self.link_visits_max, &self.search_steps, &self.search_steps_max,
-                &self.tally_calls, &self.tally_ticks])
+                &self.tally_calls, &self.tally_ticks, &self.runs_state_only])
         {
             counter.store(0, Relaxed);
         }
@@ -2153,6 +2177,8 @@ impl Profile {
         let [runs, armed_runs, vs_reads, ps_reads, ps_pairs_sum, ps_pairs_max, ps_matched_sum, unarmed_pairs_sum,
             root_length_armed, packed_armed, vs_same_prev, ps_same_prev] = self.header.each_ref().map(load);
         let _ = writeln!(out, "NPASS PACKET_HDR label={label} runs={runs} armed_runs={armed_runs} vs_reads={vs_reads} ps_reads={ps_reads} ps_pairs_sum={ps_pairs_sum} ps_pairs_max={ps_pairs_max} ps_matched_sum={ps_matched_sum} unarmed_pairs_sum={unarmed_pairs_sum} root_length_armed={root_length_armed} packed_armed={packed_armed} vs_same_prev={vs_same_prev} ps_same_prev={ps_same_prev}");
+        let runs_state_only = load(&self.runs_state_only);
+        let _ = writeln!(out, "NPASS PACKET_RUNS label={label} runs_state_only={runs_state_only}");
         let link_visits = load(&self.link_visits);
         let link_visits_max = load(&self.link_visits_max);
         let search_steps = load(&self.search_steps);
@@ -5113,6 +5139,46 @@ mod tests {
             assert_eq!(pages.pages[0].load(Relaxed), 7);
             pool.release(id);
         }).unwrap();
+    }
+
+    #[test]
+    fn np12_header_observation() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        let mut profile = HeaderProfile::default();
+        for (old, new) in [(None, Some([2, 7])), (Some([2, 7]), Some([2, 8])),
+            (Some([2, 8]), Some([3, 8])), (Some([3, 8]), None), (Some([3, 9]), Some([3, 9]))]
+        {
+            profile.state_change(old, new);
+        }
+        assert_eq!(profile.state_only, 1);
+
+        // Offline prices only. The live registration API lacks a read-only
+        // key/generation snapshot, so these bytes never feed a packet run.
+        let mut headers = std::collections::HashMap::new();
+        let baseline = [0x37u8; 96];
+        let mut changed = baseline;
+        changed[95] ^= 1;
+        headers.insert((0x4000u64, 1u64), baseline);
+        headers.insert((0x4000, 2), changed);
+        assert_ne!(headers[&(0x4000, 1)], changed);
+        assert_eq!(headers[&(0x4000, 2)], changed);
+        let reads = 24_000;
+        let price = |mut run: Box<dyn FnMut(usize) + '_>| {
+            let mut times = [0; 9];
+            for trial in 0..=times.len() {
+                let start = Instant::now();
+                for i in 0..reads { run(black_box(i)); }
+                if trial != 0 { times[trial - 1] = start.elapsed().as_nanos(); }
+            }
+            times.sort_unstable();
+            times[4] as f64 / reads as f64
+        };
+        let overhead = price(Box::new(|i| { black_box(i); }));
+        let capture = price(Box::new(|_| { black_box(*black_box(&baseline)); })) - overhead;
+        let lookup = price(Box::new(|_| { black_box(headers.get(black_box(&(0x4000, 1)))); })) - overhead;
+        let compare = price(Box::new(|_| { black_box(black_box(&baseline) == black_box(&changed)); })) - overhead;
+        println!("NP12 HEADER_PRICE reads={reads} capture_ns={capture:.3} lookup_ns={lookup:.3} compare_ns={compare:.3}");
     }
 
     #[test]

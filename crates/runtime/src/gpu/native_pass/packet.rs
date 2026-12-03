@@ -1489,7 +1489,7 @@ pub(in crate::gpu) struct Batch(Option<Arc<BatchOwner>>);
 
 struct BatchOwner {
     first: std::num::NonZeroUsize,
-    pool: &'static Pool,
+    pool: Arc<Pool>,
 }
 
 #[derive(Default)]
@@ -1538,9 +1538,9 @@ impl PendingBatch {
         self.first = Some(link(id));
     }
 
-    fn publish(self, pool: &'static Pool) -> Batch {
+    fn publish(self, pool: &Arc<Pool>) -> Batch {
         let Some(first) = self.first else { return Batch::default(); };
-        let owner = Arc::new(BatchOwner { first, pool });
+        let owner = Arc::new(BatchOwner { first, pool: Arc::clone(pool) });
         let live = pool.batches_live.fetch_add(1, AcqRel) + 1;
         pool.batches_live_high.fetch_max(live, Relaxed);
         Batch(Some(owner))
@@ -1556,7 +1556,7 @@ impl Batch {
 
 impl Drop for BatchOwner {
     fn drop(&mut self) {
-        let pool = self.pool;
+        let pool = &self.pool;
         let mut next = Some(self.first);
         while let Some(reference) = next {
             let id = reference.get() - 1;
@@ -1749,7 +1749,7 @@ fn find_draw<T>(
     hash_span: impl Fn(&Walk) -> Read<u64>,
     use_draw: impl FnOnce(&Pool, &Walk, &Member, &Run) -> T,
 ) -> Option<T> {
-    let pool = origin.batch.pool;
+    let pool = &origin.batch.pool;
     let reach = worker_probe.map(|_| &pool.totals.reach);
     let mut next = Some(origin.batch.first);
     while let Some(reference) = next {
@@ -1789,9 +1789,12 @@ fn with_current_draw<T>(
     use_draw: impl FnOnce(&Pool, &Walk, &Member, &Run) -> T,
 ) -> Option<T> {
     CURRENT.with_borrow(|current| {
-        if worker_probe.is_some() && let Some(pool) = POOL.get() {
-            pool.totals.reach.begin_calls.fetch_add(1, Relaxed);
-            if current.is_none() { pool.totals.reach.current_none.fetch_add(1, Relaxed); }
+        if worker_probe.is_some() {
+            let pool = current.as_ref().map(|origin| &origin.batch.pool).or_else(|| POOL.get());
+            if let Some(pool) = pool {
+                pool.totals.reach.begin_calls.fetch_add(1, Relaxed);
+                if current.is_none() { pool.totals.reach.current_none.fetch_add(1, Relaxed); }
+            }
         }
         find_draw(current.as_ref()?, at, active, worker_probe, hash_span, use_draw)
     })
@@ -2568,9 +2571,9 @@ fn render_bindings(pool: &Pool, label: &str, out: &mut String) {
     }
 }
 
-static POOL: OnceLock<Pool> = OnceLock::new();
+static POOL: OnceLock<Arc<Pool>> = OnceLock::new();
 
-pub(super) fn install() -> usize { POOL.get_or_init(Pool::new).bytes() }
+pub(super) fn install() -> usize { POOL.get_or_init(|| Arc::new(Pool::new())).bytes() }
 
 #[cfg(test)]
 mod tests {
@@ -2618,10 +2621,10 @@ mod tests {
 
     #[test]
     fn worker_packet_origin_reaches_compare() {
-        let pool = POOL.get_or_init(Pool::new);
+        let pool = Arc::new(Pool::new());
         let mut pending = PendingBatch::default();
-        let id = add_worker_walk(pool, &mut pending, 201, 0x1000, 1);
-        let batch = pending.publish(pool);
+        let id = add_worker_walk(&pool, &mut pending, 201, 0x1000, 1);
+        let batch = pending.publish(&pool);
         let origin = fixture_origin(&batch);
         std::thread::spawn(move || {
             assert!(!fixture_compare(0x1000, None, true));
@@ -2635,7 +2638,7 @@ mod tests {
     #[test]
     fn worker_packet_disjoint_members_handover_once_for_1000_rounds() {
         use std::sync::mpsc::{channel, sync_channel};
-        let pool = POOL.get_or_init(Pool::new);
+        let pool = Arc::new(Pool::new());
         let start = 0x2000;
         let (done, completed) = channel();
         let workers = (0..4).map(|worker| {
@@ -2656,8 +2659,8 @@ mod tests {
         }).collect::<Vec<_>>();
         for _ in 0..1000 {
             let mut pending = PendingBatch::default();
-            let id = add_worker_walk(pool, &mut pending, 202, start, 176);
-            let batch = pending.publish(pool);
+            let id = add_worker_walk(&pool, &mut pending, 202, start, 176);
+            let batch = pending.publish(&pool);
             for (send, _) in &workers { send.send(fixture_origin(&batch)).unwrap(); }
             assert_eq!((0..4).map(|_| completed.recv().unwrap()).sum::<usize>(), 176);
             let members = unsafe { &(&*pool.slots[id].members.get())[..176] };
@@ -2671,10 +2674,10 @@ mod tests {
 
     #[test]
     fn worker_packet_origin_keeps_slots_after_queue_drops() {
-        let pool = POOL.get_or_init(Pool::new);
+        let pool = Arc::new(Pool::new());
         let mut pending = PendingBatch::default();
-        let id = add_worker_walk(pool, &mut pending, 203, 0x3000, 1);
-        let batch = pending.publish(pool);
+        let id = add_worker_walk(&pool, &mut pending, 203, 0x3000, 1);
+        let batch = pending.publish(&pool);
         let origin = fixture_origin(&batch);
         let barrier = std::sync::Barrier::new(2);
         std::thread::scope(|scope| {
@@ -2696,10 +2699,10 @@ mod tests {
 
     #[test]
     fn worker_packet_replayed_draw_hands_over_once() {
-        let pool = POOL.get_or_init(Pool::new);
+        let pool = Arc::new(Pool::new());
         let mut pending = PendingBatch::default();
-        add_worker_walk(pool, &mut pending, 204, 0x4000, 1);
-        let batch = pending.publish(pool);
+        add_worker_walk(&pool, &mut pending, 204, 0x4000, 1);
+        let batch = pending.publish(&pool);
         let _buffer = batch.buffer(FIXTURE_ORDINAL).unwrap();
         assert!(fixture_compare(0x4000, None, false));
         assert!(!fixture_compare(0x4000, None, false));
@@ -2707,11 +2710,11 @@ mod tests {
 
     #[test]
     fn worker_packet_hash_failure_is_local_to_one_packet() {
-        let pool = POOL.get_or_init(Pool::new);
+        let pool = Arc::new(Pool::new());
         let mut pending = PendingBatch::default();
         let starts = [0x5000, 0x6000, 0x7000];
-        let ids = starts.map(|start| add_worker_walk(pool, &mut pending, 205, start, 12));
-        let batch = pending.publish(pool);
+        let ids = starts.map(|start| add_worker_walk(&pool, &mut pending, 205, start, 12));
+        let batch = pending.publish(&pool);
         let origin = fixture_origin(&batch);
         std::thread::scope(|scope| {
             for worker in 0..4 {

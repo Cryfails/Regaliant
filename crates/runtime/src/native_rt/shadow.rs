@@ -2006,7 +2006,56 @@ struct PreState {
 /// flips since, and which parts of a record differ (NATIVE-DESIGN.md 8 point 4).
 fn rec_census_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_NATIVE_REC_CENSUS").ok().as_deref() == Some("1"))
+    *ON.get_or_init(|| matches!(std::env::var("DS_NATIVE_REC_CENSUS").ok().as_deref(), Some("1" | "2")))
+}
+
+/// `DS_NATIVE_REC_CENSUS=2`: the census also by the records' guest reads (`RecCensus::src`): which
+/// read only pages armed against CPU writes (core system 2: such a record kept across frames is
+/// known unchanged while its pages stay armed), the unarmed reads' owners, the T#s' pages.
+fn rec_sources_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_REC_CENSUS").ok().as_deref() == Some("2"))
+}
+
+/// A written record's guest reads (`rec_sources_on`): whether it read any, whether all their pages
+/// were armed, the owners of the unarmed ones (each once), its T#s and how many of them on armed
+/// pages, and the owners of the T#s' unarmed pages.
+struct SrcClass {
+    any: bool,
+    armed: bool,
+    owners: Vec<u8>,
+    tsharps: u32,
+    tsharps_armed: u32,
+    t_owners: Vec<u8>,
+}
+
+fn src_class(log: &[(u64, u64)], images: &[(u32, u64, u8)]) -> SrcClass {
+    let mut c = SrcClass { any: !log.is_empty(), armed: true, owners: Vec::new(), tsharps: 0, tsharps_armed: 0, t_owners: Vec::new() };
+    let mut seen: Vec<u64> = Vec::new();
+    for &(a, n) in log {
+        for p in (a >> 12)..=((a + n.max(1) - 1) >> 12) {
+            if seen.contains(&p) {
+                continue;
+            }
+            seen.push(p);
+            if !crate::hosted::armed(p << 12) {
+                c.armed = false;
+                let o = crate::engine::owner(p << 12);
+                if !c.owners.contains(&o) {
+                    c.owners.push(o);
+                }
+            }
+        }
+    }
+    for &(_, a, _) in images {
+        c.tsharps += 1;
+        if crate::hosted::armed(a) {
+            c.tsharps_armed += 1;
+        } else {
+            c.t_owners.push(crate::engine::owner(a));
+        }
+    }
+    c
 }
 
 /// The records' census (`rec_census_on`).
@@ -2029,6 +2078,14 @@ struct RecCensus {
     diff: [[u64; 10]; 2],
     diff_dw: [[u64; 10]; 2],
     examples: u32,
+    /// `rec_sources_on`: by dispatches and draws' stages and by the record's class (a new key, the
+    /// same words as the key's last, other words): records written, those whose guest reads were
+    /// all on armed pages, those that read none; the records of the same words by the owners of
+    /// their unarmed reads; the T#s read and those on armed pages; the T#s' unarmed pages by owner.
+    src: [[[u64; 3]; 3]; 2],
+    src_owner: crate::gpu::fx::Map<(u8, u8), u64>,
+    tsharps: [u64; 2],
+    t_owner: crate::gpu::fx::Map<u8, u64>,
 }
 
 /// The parts of a record's words (`RecCensus::parts`).
@@ -2071,9 +2128,45 @@ fn census_parts(prog: &Prog) -> Vec<u8> {
 }
 
 impl RecCensus {
-    fn note(&mut self, prog: &Prog, flip: u64, addr: u64, kind: u8, user: &[u32], rec: &[u32]) {
+    fn note(&mut self, prog: &Prog, flip: u64, addr: u64, kind: u8, user: &[u32], rec: &[u32], src: Option<&SrcClass>) {
         use std::hash::Hasher;
         let c = (kind != 0) as usize;
+        let same_before = {
+            // (The class for `src` before `seen` moves on: 0 a new key, 1 the same words, 2 others.)
+            let mut h = crate::gpu::fx::FxHasher::default();
+            h.write_u64(addr);
+            h.write_u8(kind);
+            h.write_usize(user.len());
+            for &u in user {
+                h.write_u32(u);
+            }
+            let key = h.finish();
+            let mut h = crate::gpu::fx::FxHasher::default();
+            for &w in rec {
+                h.write_u32(w);
+            }
+            match self.seen.get(&key) {
+                None => 0usize,
+                Some(&(w, _)) if w == h.finish() => 1,
+                Some(_) => 2,
+            }
+        };
+        if let Some(sc) = src {
+            let e = &mut self.src[c][same_before];
+            e[0] += 1;
+            e[1] += (sc.any && sc.armed) as u64;
+            e[2] += (!sc.any) as u64;
+            if same_before == 1 {
+                for &o in &sc.owners {
+                    *self.src_owner.entry((c as u8, o)).or_insert(0) += 1;
+                }
+            }
+            self.tsharps[0] += sc.tsharps as u64;
+            self.tsharps[1] += sc.tsharps_armed as u64;
+            for &o in &sc.t_owners {
+                *self.t_owner.entry(o).or_insert(0) += 1;
+            }
+        }
         self.n[c][1] += 1;
         self.dwords[0] += rec.len() as u64;
         let mut h = crate::gpu::fx::FxHasher::default();
@@ -2136,6 +2229,26 @@ impl RecCensus {
         crate::info!("native shadow: record census at pre-walk flip {flip} (the last 100): dispatches {}; draws' stages {}; record dwords written {}, {} of them in records the same as before; {} keys kept", f(&self.n[0]), f(&self.n[1]), self.dwords[0], self.dwords[1], self.seen.len());
         let d = |c: usize| (0..10).filter(|&k| self.diff[c][k] > 0).map(|k| format!("{} {} ({} dwords)", CENSUS_PARTS[k], self.diff[c][k], self.diff_dw[c][k])).collect::<Vec<_>>().join(", ");
         crate::info!("native shadow: record census at pre-walk flip {flip}: the records unlike their key's last, by the parts that differed: dispatches [{}]; draws' stages [{}]", d(0), d(1));
+        if rec_sources_on() {
+            let names = crate::engine::names();
+            let name = |o: u8| names.get(&o).cloned().unwrap_or_else(|| if o == 0 { "none".to_string() } else { format!("owner {o}") });
+            let cls = |c: usize| {
+                ["new keys", "the same words", "other words"].iter().enumerate().map(|(k, w)| format!("{w} {} ({} all on armed pages, {} reading none)", self.src[c][k][0], self.src[c][k][1], self.src[c][k][2])).collect::<Vec<_>>().join(", ")
+            };
+            let own = |c: u8| {
+                let mut v: Vec<(u8, u64)> = self.src_owner.iter().filter(|((k, _), _)| *k == c).map(|((_, o), n)| (*o, *n)).collect();
+                v.sort_by_key(|x| std::cmp::Reverse(x.1));
+                v.iter().take(8).map(|(o, n)| format!("{} {n}", name(*o))).collect::<Vec<_>>().join(", ")
+            };
+            let mut t: Vec<(u8, u64)> = self.t_owner.iter().map(|(o, n)| (*o, *n)).collect();
+            t.sort_by_key(|x| std::cmp::Reverse(x.1));
+            let t = t.iter().take(8).map(|(o, n)| format!("{} {n}", name(*o))).collect::<Vec<_>>().join(", ");
+            crate::info!("native shadow: record census at pre-walk flip {flip}: the records written by their guest reads' arming: dispatches [{}]; draws' stages [{}]; the same words' records with unarmed reads, by owner: dispatches [{}], draws' stages [{}]; T#s read {}, {} on armed pages, the others by owner [{t}]", cls(0), cls(1), own(0), own(1), self.tsharps[0], self.tsharps[1]);
+            self.src = Default::default();
+            self.src_owner.clear();
+            self.tsharps = [0; 2];
+            self.t_owner.clear();
+        }
         self.n = Default::default();
         self.dwords = [0; 2];
         self.diff = Default::default();
@@ -2430,10 +2543,12 @@ fn pre_record_rec(ps: &mut PreState, prog: &'static Prog, w: &'static Writer<'st
     }
     let mut buf = vec![0u32; n];
     let mut srcs = ::native::record::Sources::default();
+    let mut log: Vec<(u64, u64)> = Vec::new();
+    let logged = ps.census.is_some() && rec_sources_on();
     let (r, owners) = {
         let mut g = reg();
         g.cmd_owners.clear();
-        let r = w.write_ex(&user, addr, &mut Guest, &mut *g, &mut buf, Some(&mut srcs));
+        let r = if logged { w.write_ex(&user, addr, &mut Logged(&mut log), &mut *g, &mut buf, Some(&mut srcs)) } else { w.write_ex(&user, addr, &mut Guest, &mut *g, &mut buf, Some(&mut srcs)) };
         (r, g.cmd_owners.clone())
     };
     let Ok(outcome) = r else {
@@ -2442,7 +2557,8 @@ fn pre_record_rec(ps: &mut PreState, prog: &'static Prog, w: &'static Writer<'st
     };
     let p = std::sync::Arc::new(PreRec { addr, user, rec: buf, srcs, outcome, owners });
     if let Some(c) = ps.census.as_mut() {
-        c.note(prog, ps.flips, addr, kind, &p.user, &p.rec);
+        let sc = logged.then(|| src_class(&log, &p.srcs.images));
+        c.note(prog, ps.flips, addr, kind, &p.user, &p.rec, sc.as_ref());
     }
     ps.last[k] = Some(p.clone());
     Ok(p)

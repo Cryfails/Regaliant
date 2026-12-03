@@ -1370,12 +1370,32 @@ static ALLOC_SO_FAR: parking_lot::Mutex<Vec<(String, u64, u64)>> = parking_lot::
 
 /// `ALLOC_SO_FAR` as "kind MiB (count)".
 pub fn alloc_census() -> String {
-    ALLOC_SO_FAR.lock().iter().map(|(k, b, n)| format!("{k} {} MiB ({n})", b >> 20)).collect::<Vec<_>>().join(", ")
+    let kinds = ALLOC_SO_FAR.lock().iter().map(|(k, b, n)| format!("{k} {} MiB ({n})", b >> 20)).collect::<Vec<_>>().join(", ");
+    let mut sites = ALLOC_SITES.lock().clone();
+    sites.sort_by_key(|e| std::cmp::Reverse(e.1));
+    let top = sites.iter().take(10).map(|(l, b, n)| format!("{}:{} {} MiB ({n})", l.file().rsplit(['/', '\\']).next().unwrap_or(""), l.line(), b >> 20)).collect::<Vec<_>>().join(", ");
+    format!("{kinds}; by call site: {top}")
 }
+
+/// Main's device allocations so far by the call site outside the allocators (`note_alloc`'s
+/// caller through `#[track_caller]`): bytes and count, frees not counted.
+static ALLOC_SITES: parking_lot::Mutex<Vec<(&'static std::panic::Location<'static>, u64, u64)>> = parking_lot::Mutex::new(Vec::new());
 
 /// `DS_IMPORT_LOG=1` (diagnosis): a memory allocation logged with its time, to line the
 /// driver's submission stalls up with the allocations beside them.
+#[track_caller]
 pub fn note_alloc(what: &str, size: u64, t0: std::time::Instant) {
+    {
+        let at = std::panic::Location::caller();
+        let mut g = ALLOC_SITES.lock();
+        match g.iter_mut().find(|e| std::ptr::eq(e.0, at)) {
+            Some(e) => {
+                e.1 += size;
+                e.2 += 1;
+            }
+            None => g.push((at, size, 1)),
+        }
+    }
     {
         let mut g = ALLOC_SO_FAR.lock();
         match g.iter_mut().find(|e| e.0 == what) {
@@ -2035,6 +2055,7 @@ impl Ctx {
         }
     }
 
+    #[track_caller]
     pub fn alloc(&self, req: vk::MemoryRequirements, want: vk::MemoryPropertyFlags) -> Result<vk::DeviceMemory, String> {
         let ty = self.memory_type(req.memory_type_bits, want).ok_or("no suitable memory type")?;
         if self.refuse_alloc(ty, req.size) {
@@ -2052,6 +2073,7 @@ impl Ctx {
 
     /// `alloc` for buffer memory: with bufferDeviceAddress the buffers bound
     /// to it may be addressed by shaders (`buffer_address`).
+    #[track_caller]
     pub fn alloc_buffer_mem(&self, req: vk::MemoryRequirements, want: vk::MemoryPropertyFlags) -> Result<vk::DeviceMemory, String> {
         if !self.device_addresses {
             return self.alloc(req, want);
@@ -2088,6 +2110,7 @@ impl Ctx {
 
     /// Device-local buffer with a GPU address (0 without bufferDeviceAddress):
     /// video-memory homes, named in device fault reports.
+    #[track_caller]
     pub fn device_buffer_addressed(&self, size: u64, usage: vk::BufferUsageFlags) -> Result<(vk::Buffer, vk::DeviceMemory, u64), String> {
         if !self.device_addresses {
             let (b, m) = self.device_buffer(size, usage)?;
@@ -2140,6 +2163,7 @@ impl Ctx {
     }
 
     /// Device-local buffer (not host-visible).
+    #[track_caller]
     pub fn device_buffer(&self, size: u64, usage: vk::BufferUsageFlags) -> Result<(vk::Buffer, vk::DeviceMemory), String> {
         unsafe {
             let bi = self.shared(vk::BufferCreateInfo::default().size(size).usage(self.addressable(usage)));
@@ -2218,6 +2242,7 @@ impl Ctx {
     /// Device-local buffer the CPU writes through its mapping (the PCIe BAR
     /// window; writes are write-combined, reads by the CPU are very slow).
     /// GPU reads stay in video memory, unlike `host_buffer`.
+    #[track_caller]
     pub fn bar_buffer(&self, size: u64, usage: vk::BufferUsageFlags) -> Result<(vk::Buffer, vk::DeviceMemory, *mut u8), String> {
         unsafe {
             let bi = self.shared(vk::BufferCreateInfo::default().size(size).usage(self.addressable(usage)));
@@ -2254,6 +2279,7 @@ impl Ctx {
     }
 
     /// Host-visible, coherent buffer (staging / per-draw data).
+    #[track_caller]
     pub fn host_buffer(&self, size: u64, usage: vk::BufferUsageFlags) -> Result<(vk::Buffer, vk::DeviceMemory, *mut u8), String> {
         unsafe {
             let bi = self.shared(vk::BufferCreateInfo::default().size(size).usage(self.addressable(usage)));
@@ -2276,6 +2302,7 @@ impl Ctx {
     /// Buffer in system memory (never the PCIe BAR window's video memory)
     /// that the CPU fills and the GPU reads across PCIe: write-combined
     /// where the driver offers it, else cached.
+    #[track_caller]
     pub fn upload_buffer(&self, size: u64, usage: vk::BufferUsageFlags) -> Result<(vk::Buffer, vk::DeviceMemory, *mut u8), String> {
         unsafe {
             let bi = self.shared(vk::BufferCreateInfo::default().size(size).usage(self.addressable(usage)));

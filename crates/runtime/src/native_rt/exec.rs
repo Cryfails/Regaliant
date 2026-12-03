@@ -2631,6 +2631,48 @@ fn walk_lists() -> bool {
 /// target, with whether the command writes it). It shows which commands of a frame the next
 /// frame's first group (handed over right after the flip, NATIVE-DESIGN.md 8, the frame's pace)
 /// must follow: those writing what it reads, or reading or writing what it writes.
+/// `DS_NATIVE_PROG_CENSUS=1` (diagnosis, NATIVE-DESIGN.md 8.3): the walk's dispatches and draws
+/// by program (a draw by its stages' pair), each counted with whether the op before it in the
+/// submission was the same program again, whether it is indirect, and draws joined to the one
+/// before (`join_draw`); the largest a flip since the last report in the executor's report.
+fn prog_census() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_PROG_CENSUS").ok().as_deref() == Some("1"))
+}
+
+/// `prog_census`'s counts by (0 dispatch or 1 draw, program or pair): ops, after the same
+/// program, indirect, joined.
+static PROG_CENSUS: parking_lot::Mutex<Option<HashMap<(u8, u64), [u64; 4]>>> = parking_lot::Mutex::new(None);
+
+fn prog_census_note(kind: u8, key: u64, after_same: bool, indirect: bool, joined: bool) {
+    let mut g = PROG_CENSUS.lock();
+    let e = g.get_or_insert_with(HashMap::new).entry((kind, key)).or_insert([0; 4]);
+    e[0] += 1;
+    e[1] += after_same as u64;
+    e[2] += indirect as u64;
+    e[3] += joined as u64;
+}
+
+/// `prog_census`'s line: a flip since the last one (`flips`: the executor's count), counts
+/// started again.
+fn prog_census_line(flips: u64) -> String {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let fl = flips.saturating_sub(LAST.swap(flips, Ordering::Relaxed)).max(1) as f64;
+    let m = PROG_CENSUS.lock().take().unwrap_or_default();
+    let mut out = Vec::new();
+    for (kind, name) in [(0u8, "dispatches"), (1, "draws")] {
+        let mut v: Vec<(&(u8, u64), &[u64; 4])> = m.iter().filter(|(k, _)| k.0 == kind).collect();
+        let total: u64 = v.iter().map(|x| x.1[0]).sum();
+        let same: u64 = v.iter().map(|x| x.1[1]).sum();
+        let joined: u64 = v.iter().map(|x| x.1[3]).sum();
+        v.sort_by_key(|x| std::cmp::Reverse(x.1[0]));
+        let pct = |a: u64, b: u64| 100.0 * a as f64 / b.max(1) as f64;
+        let top = v.iter().take(16).map(|(k, c)| format!("{:016x} {:.0} ({:.0}% after itself, {:.0}% indirect, {:.0}% joined)", k.1, c[0] as f64 / fl, pct(c[1], c[0]), pct(c[2], c[0]), pct(c[3], c[0]))).collect::<Vec<_>>().join(", ");
+        out.push(format!("{name} {:.0} a flip in {} programs ({:.0}% after the same program, {:.0}% joined): {top}", total as f64 / fl, v.len(), pct(same, total), pct(joined, total)));
+    }
+    format!("over {} flips: {}", fl as u64, out.join("; "))
+}
+
 fn group_census() -> u64 {
     group_census_at().0
 }
@@ -3910,6 +3952,8 @@ static EXEC_IMAGE_BYTES: AtomicU64 = AtomicU64::new(0);
 /// The executor's images over main's memory (`exec::shares_textures`), bytes.
 static EXEC_SHARED_BYTES: AtomicU64 = AtomicU64::new(0);
 static EXEC_MIRROR_BYTES: AtomicU64 = AtomicU64::new(0);
+/// The mirror's bound pages by their owner (`engine::owner`), bytes, counted every 300 flips.
+static EXEC_MIRROR_OWNERS: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
 /// The mirror's blocks of device memory (`Mirror::held_bytes`), bytes.
 static EXEC_MIRROR_HELD: AtomicU64 = AtomicU64::new(0);
 /// The executor's image blocks' bytes, its imports of main's memory (count, bytes) and the
@@ -3958,6 +4002,76 @@ static MIRROR_PROPOSED: parking_lot::Mutex<Vec<(u64, Vec<u64>)>> = parking_lot::
 fn mirror_trim_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| continuous() && std::env::var("DS_NATIVE_EXEC_MIRROR_TRIM").ok().as_deref() == Some("1"))
+}
+
+/// `DS_NATIVE_WS_CENSUS=1` (diagnosis): with each memory line, this process's working set by
+/// part: the guest's span (its shared pages apart), the modules' images, mapped files and the
+/// other private memory, with its largest allocations by resident MiB (`K32QueryWorkingSet`,
+/// then `VirtualQuery` a region at a time; ~35 MB of entries read at a 17 GB working set).
+fn ws_census_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_WS_CENSUS").ok().as_deref() == Some("1"))
+}
+
+fn ws_census() -> String {
+    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_IMAGE, MEM_MAPPED};
+    use windows_sys::Win32::System::ProcessStatus::K32QueryWorkingSet;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let t0 = Instant::now();
+    let mut buf: Vec<usize> = vec![0; 1 << 16];
+    let mut tries = 0;
+    let n = loop {
+        let ok = unsafe { K32QueryWorkingSet(GetCurrentProcess(), buf.as_mut_ptr() as *mut core::ffi::c_void, (buf.len() * std::mem::size_of::<usize>()).min(u32::MAX as usize) as u32) };
+        let n = buf[0];
+        if ok != 0 {
+            break n;
+        }
+        tries += 1;
+        if tries > 4 || n == 0 {
+            return "not read".to_string();
+        }
+        buf = vec![0; n + n / 8 + 4096];
+    };
+    let n = n.min(buf.len() - 1);
+    let mut pages: Vec<usize> = buf[1..=n].to_vec();
+    drop(buf);
+    pages.sort_unstable_by_key(|e| e & !0xfff);
+    let (gb, ge) = (crate::mem::GUEST_BASE as usize, crate::mem::GUEST_END as usize);
+    let mut guest = [0u64; 2];
+    let mut kinds = [0u64; 3];
+    let mut by_alloc: HashMap<usize, (u64, usize)> = HashMap::default();
+    let mut region = (0usize, 0usize, 0u32, 0usize);
+    for &e in &pages {
+        let a = e & !0xfff;
+        if a >= gb && a < ge {
+            guest[((e >> 8) & 1) as usize] += 1;
+            continue;
+        }
+        if !(a >= region.0 && a < region.1) {
+            let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            region = if unsafe { VirtualQuery(a as *const core::ffi::c_void, &mut m, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+                (a, a + 4096, 0, a)
+            } else {
+                (m.BaseAddress as usize, m.BaseAddress as usize + m.RegionSize, m.Type, m.AllocationBase as usize)
+            };
+        }
+        let k = if region.2 == MEM_IMAGE { 0 } else if region.2 == MEM_MAPPED { 1 } else { 2 };
+        kinds[k] += 1;
+        if k == 2 {
+            let x = by_alloc.entry(region.3).or_insert((0, 0));
+            x.0 += 1;
+            x.1 = x.1.max(region.1 - region.3);
+        }
+    }
+    let mib = |p: u64| p * 4096 >> 20;
+    let mut top: Vec<(usize, (u64, usize))> = by_alloc.into_iter().collect();
+    top.sort_by_key(|x| std::cmp::Reverse(x.1 .0));
+    let n_allocs = top.len();
+    let tops = top.iter().take(10).map(|(b, (p, span))| format!("{b:#x} {} MiB of {} MiB", mib(*p), span >> 20)).collect::<Vec<_>>().join(", ");
+    format!(
+        "{} MiB in {} pages: the guest's span {} MiB ({} MiB of it shared), the modules' images {} MiB, mapped files {} MiB, other private memory {} MiB in {} allocations (the largest by resident MiB, with the span reached: {}); read in {:.0} ms",
+        mib(n as u64), n, mib(guest[0] + guest[1]), mib(guest[1]), mib(kinds[0]), mib(kinds[1]), mib(kinds[2]), n_allocs, tops, t0.elapsed().as_secs_f64() * 1e3
+    )
 }
 
 /// This process's committed (private) and resident memory in MiB.
@@ -4039,7 +4153,7 @@ fn memory_line_own(phys: u64, commit: u64) -> String {
     let (bl, bn, bm, bmn) = ::native::gpu::buffer_census();
     let ic = |i: usize| EXEC_IMG_CENSUS[i].load(Ordering::Relaxed);
     format!(
-        "{phys} MiB of memory and {commit} MiB of commit available; this process {private} MiB committed, {resident} MiB resident; video memory (the process) {vram}; the executor's images {} MiB (and {} MiB over main's memory; its image blocks {} MiB, {} images in memory of their own, its imports of main's memory {} ({} MiB)), its mirror's pages {} MiB (in {} MiB of blocks), its buffers {} MiB in video memory ({}) and {} MiB mapped ({}; the largest, MiB: {}), snapshots held {} MiB, queued uploads {} MiB",
+        "{phys} MiB of memory and {commit} MiB of commit available; this process {private} MiB committed, {resident} MiB resident; video memory (the process) {vram}; the executor's images {} MiB (and {} MiB over main's memory; its image blocks {} MiB, {} images in memory of their own, its imports of main's memory {} ({} MiB)), its mirror's pages {} MiB (in {} MiB of blocks; by owner: {}; bound so far by the records' V#s {} MiB, their global pointers with an extent {} MiB, without one {} MiB), its buffers {} MiB in video memory ({}) and {} MiB mapped ({}; the largest, MiB: {}), snapshots held {} MiB, queued uploads {} MiB",
         EXEC_IMAGE_BYTES.load(Ordering::Relaxed) >> 20,
         EXEC_SHARED_BYTES.load(Ordering::Relaxed) >> 20,
         ic(0) >> 20,
@@ -4048,6 +4162,15 @@ fn memory_line_own(phys: u64, commit: u64) -> String {
         ic(2) >> 20,
         EXEC_MIRROR_BYTES.load(Ordering::Relaxed) >> 20,
         EXEC_MIRROR_HELD.load(Ordering::Relaxed) >> 20,
+        {
+            let names = crate::engine::names();
+            let mut v: Vec<(usize, u64)> = EXEC_MIRROR_OWNERS.iter().enumerate().map(|(k, b)| (k, b.load(Ordering::Relaxed))).filter(|x| x.1 >= 1 << 20).collect();
+            v.sort_by_key(|x| std::cmp::Reverse(x.1));
+            v.iter().take(8).map(|&(k, b)| format!("{} {} MiB", names.get(&(k as u8)).cloned().unwrap_or_else(|| if k == 0 { "none".to_string() } else { format!("owner {k}") }), b >> 20)).collect::<Vec<_>>().join(", ")
+        },
+        ::native::exec::MIRROR_GROWN[0].load(Ordering::Relaxed) >> 20,
+        ::native::exec::MIRROR_GROWN[1].load(Ordering::Relaxed) >> 20,
+        ::native::exec::MIRROR_GROWN[2].load(Ordering::Relaxed) >> 20,
         bl >> 20,
         bn,
         bm >> 20,
@@ -6675,6 +6798,10 @@ impl Front {
         }
         // (The record with its user words and sources into the op as it is, `RecRef`.)
         let gpu = if gpu_loads_check() > 0 { srcs.gpu.iter().map(|&(a, n)| (a, n, prog.hash)).collect() } else { Vec::new() };
+        if prog_census() {
+            let after = matches!(self.ops.last(), Some(Op::Dispatch(d)) if d.prog.hash == prog.hash);
+            prog_census_note(0, prog.hash, after, matches!(groups, Groups::Indirect(_)), false);
+        }
         self.ops.push(Op::Dispatch(Box::new(Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: RecRef::new(pre), groups, cond: self.cond, own_loads, snap, loads_done: false, note: (self.exact && super::images::traced(prog.hash)).then(|| wranges_note.clone()), wb: if alone() { alone_wb(&wranges, self.queue) } else { Vec::new() }, h: self.load_h, gpu })));
         self.stats.dispatches += 1;
         let t_f = Tick::now();
@@ -7074,6 +7201,10 @@ impl Front {
         // (The draw before it again but for its indirect record, one stride on: one more record of
         // that draw's op, `join_draw`.)
         if draw_runs() && self.join_draw(&stages, vs, ps, &plan) {
+            if prog_census() {
+                let key = vs.map_or(0, |i| stages[i].prog.hash) ^ ps.map_or(0, |i| stages[i].prog.hash).rotate_left(17);
+                prog_census_note(1, key, true, true, true);
+            }
             return;
         }
         let t = Tick::now();
@@ -7435,6 +7566,11 @@ impl Front {
         let rec_of = |i: usize| (stages[i].prog, stages[i].w, RecRef::new(stages[i].pre.clone()));
         let (vsr, psr) = (rec_of(vs.unwrap()), ps.map(rec_of));
         let op = DrawOp { vs: vsr, ps: psr, plan, cond: self.cond, vs_own_loads, ps_own_loads, snap, loads_done: false, h: self.load_h, xdump, args_writers, args_note, args_log_at: self.rule.log.len(), args_after: Vec::new(), wb: if alone() { alone_wb(&dwr, self.queue) } else { Vec::new() }, join, gpu: gl };
+        if prog_census() {
+            let ph = |p: &Option<(&'static Prog, &'static Writer<'static>, RecRef)>| p.as_ref().map_or(0, |x| x.0.hash);
+            let after = matches!(self.ops.last(), Some(Op::Draw(d)) if d.vs.0.hash == op.vs.0.hash && ph(&d.ps) == ph(&op.ps));
+            prog_census_note(1, op.vs.0.hash ^ ph(&op.ps).rotate_left(17), after, matches!(op.plan.args, ::native::exec::DrawArgs::Indirect { .. }), false);
+        }
         self.ops.push(Op::Draw(Box::new(op)));
         self.stats.draws += 1;
         self.stats.ns += t.elapsed().as_nanos() as u64;
@@ -9850,6 +9986,9 @@ impl Run {
             let s = &self.ex.stats;
             crate::info!("native exec: multi-draw census so far: {} draws, {} could join the one before them (same instance, pipeline, set, state); {} indirect, {} of them of the same shape too, {} with their records end to end", s.mdi_draws, s.mdi_joins, s.mdi_indirect, s.mdi_ind_joins, s.mdi_contig);
         }
+        if prog_census() {
+            crate::info!("native exec: the walk's commands by program (DS_NATIVE_PROG_CENSUS) {}", prog_census_line(self.flips));
+        }
         let st = &self.stats;
         let x = self.ex.stats;
         let ls = |i: usize| LOOK_STATS[i].load(Ordering::Relaxed);
@@ -12040,6 +12179,16 @@ impl Run {
                     EXEC_IMG_CENSUS[2].store(imp, Ordering::Relaxed);
                     EXEC_IMG_CENSUS[3].store(self.ex.images.dedicated.saturating_sub(self.ex.images.retired), Ordering::Relaxed);
                     EXEC_MIRROR_BYTES.store(self.ex.mirror.pages * self.ex.mirror.page, Ordering::Relaxed);
+                    if self.flips % 300 == 0 {
+                        let mut by = [0u64; 256];
+                        let (mb, mp) = (self.ex.mirror.base, self.ex.mirror.page);
+                        for p in self.ex.mirror.bound_pages() {
+                            by[crate::engine::owner(mb + p * mp) as usize] += mp;
+                        }
+                        for (k, b) in by.iter().enumerate() {
+                            EXEC_MIRROR_OWNERS[k].store(*b, Ordering::Relaxed);
+                        }
+                    }
                 }
                 let mark = WINDOW_MARK_EXEC.lock().take();
                 if let Some(n) = mark {
@@ -14217,6 +14366,9 @@ fn run(rx: Receiver<Msg>) {
                 }
                 if ticks % 20 == 0 {
                     crate::info!("native exec: memory: {}", memory_line(phys, commit));
+                    if ws_census_on() {
+                        crate::info!("native exec: the working set: {}", ws_census());
+                    }
                 }
                 {
                     let (what, since, n) = *EXEC_DOING.lock();

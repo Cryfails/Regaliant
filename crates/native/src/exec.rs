@@ -39,6 +39,25 @@ pub const RING_BYTES: u64 = 128 << 20;
 /// driver making the pipeline (left at 2 after it).
 pub static PIPE_PHASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// The mirror's pages bound by the records' buffer claims (`Exec::place`), bytes: 0 by V#s'
+/// ranges, 1 by global pointers with an extent the translator found, 2 by global pointers
+/// without one (the writer's default 256 MiB, clamped to the registry's extent).
+pub static MIRROR_GROWN: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// The most of the mirror a read-only global pointer without an extent the translator found
+/// claims (`Exec::place`): the pages the takes copy for it (the walk's `RANGE_CAP`, 64 MiB from
+/// its base) and a page of slack for its base's alignment. Past them nothing copies a page in
+/// for it, so a page no other claim binds reads zero either way: fresh device memory bound, or
+/// nothing bound where the device reads unbound pages as zero (`Gpu::sparse_strict`, else
+/// the whole extent is claimed as before). Written ones claim their whole extent (their
+/// stores must land). `DS_NATIVE_GLOBAL_CLAIM_CAP=0`: the whole extent always.
+pub const GLOBAL_CLAIM_CAP: u64 = (64 << 20) + 4096;
+
+fn global_claim_cap() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_GLOBAL_CLAIM_CAP").ok().as_deref() != Some("0"))
+}
+
 /// Exact write-backs: a marked module (`Spec::write_marks`) of more blocks than this is made
 /// unmarked instead, the runtime writing its stores back by range. (The NVIDIA driver took over
 /// 90 s on every marked form of a 299-instruction program, 16,000-37,000 blocks, against 1.8 s
@@ -1548,7 +1567,14 @@ impl Exec {
             let va = rec[e] as u64 | (rec[e + 1] as u64) << 32;
             let range = rec[e + 2] as u64;
             let dev = if va != 0 && self.mirror.contains(va, range.max(4)) {
-                self.mirror.claim(&self.gpu, va, range.max(4))?;
+                let before = self.mirror.pages;
+                let claim = if matches!(res.kind, ResKind::Global) && res.extent.is_none() && !res.written && self.gpu.sparse_strict && global_claim_cap() { range.min(GLOBAL_CLAIM_CAP) } else { range };
+                self.mirror.claim(&self.gpu, va, claim.max(4))?;
+                let grew = self.mirror.pages.saturating_sub(before);
+                if grew > 0 {
+                    let k = if matches!(res.kind, ResKind::Buffer) { 0 } else if res.extent.is_some() { 1 } else { 2 };
+                    MIRROR_GROWN[k].fetch_add(grew * self.mirror.page, std::sync::atomic::Ordering::Relaxed);
+                }
                 self.mirror.device_address(va)
             } else {
                 zero

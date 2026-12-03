@@ -14,11 +14,11 @@ static DIVERSION: [[AtomicU64; 4]; MAX_SITES] = [const { [const { AtomicU64::new
 // order captures, declines and losses.
 static HANDLER: [[AtomicU64; 9]; MAX_SITES] = [const { [const { AtomicU64::new(0) }; 9] }; MAX_SITES];
 const SITE_WORDS: usize = 12;
-const PHASE_WORDS: usize = 4;
+const PHASE_WORDS: usize = 7;
 const PHASE_BASE: usize = MAX_SITES * SITE_WORDS;
 const LOSS_BASE: usize = PHASE_BASE + Phase::ALL.len() * PHASE_WORDS;
 const THREADS: usize = 128;
-const THREAD_WORDS: usize = 3;
+const THREAD_WORDS: usize = 4;
 const THREAD_BASE: usize = LOSS_BASE + Loss::ALL.len();
 const THREAD_LOSS: usize = THREAD_BASE + THREADS * THREAD_WORDS;
 const SEAL_DROPS: usize = THREAD_LOSS + 1;
@@ -90,15 +90,22 @@ pub(in crate::gpu::native_pass) enum Phase {
     SealOrder,
     OrderWait,
     OrderImport,
+    PacketOpen,
+    PacketMember,
+    PacketRun,
+    PacketExit,
+    PacketSeal,
 }
 
 impl Phase {
-    const ALL: [Self; 15] = [
+    const ALL: [Self; 20] = [
         Self::EntrySnapshot, Self::MemberVersion, Self::Projection, Self::Submission,
         Self::ShaderInsert, Self::ShaderBindMiss, Self::Retire, Self::Release, Self::CullSeal,
         Self::OrderInit, Self::OrderWalk, Self::OrderDraw, Self::SealOrder, Self::OrderWait, Self::OrderImport,
+        Self::PacketOpen, Self::PacketMember, Self::PacketRun, Self::PacketExit, Self::PacketSeal,
     ];
-    fn is_order(self) -> bool { self as usize >= Self::OrderInit as usize }
+    fn is_order(self) -> bool { (Self::OrderInit as usize..Self::PacketOpen as usize).contains(&(self as usize)) }
+    fn is_packet(self) -> bool { self as usize >= Self::PacketOpen as usize }
 
     fn name(self) -> &'static str {
         match self {
@@ -117,6 +124,11 @@ impl Phase {
             Self::Retire => "reader_retire",
             Self::Release => "reader_release",
             Self::CullSeal => "reader_cull_seal",
+            Self::PacketOpen => "packet_open",
+            Self::PacketMember => "packet_member",
+            Self::PacketRun => "packet_run",
+            Self::PacketExit => "packet_exit",
+            Self::PacketSeal => "packet_seal",
         }
     }
 }
@@ -130,9 +142,14 @@ pub(in crate::gpu::native_pass) fn diversion_addresses(site: usize) -> (u64, u64
     (DIVERSION_EPOCH.as_ptr() as u64, DIVERSION[site][0].as_ptr() as u64)
 }
 
-pub(in crate::gpu::native_pass) fn prepare(epoch: u64, slots: usize) {
+pub(in crate::gpu::native_pass) fn prepare(epoch: u64, slots: usize, legacy: bool, packet_pair: Option<f64>) {
     CUTS.get_or_init(|| (0..slots).map(|_| MeasurementSlot::new()).collect());
-    readers::prepare_book(epoch);
+    if legacy { readers::prepare_book(epoch); }
+    if let Some(pair) = packet_pair {
+        let ratio = frequency_hz() as f64 / crate::hle::kernel::time::tsc_hz().max(1) as f64;
+        PACKET_CLOCK.store(ratio.to_bits(), Relaxed);
+        PACKET_PAIR.store(pair as u64, Relaxed);
+    }
     for cell in DIVERSION.iter().flatten().chain(HANDLER.iter().flatten()).chain(PHASES.iter().flatten()) {
         cell.store(0, Relaxed);
     }
@@ -326,7 +343,124 @@ impl Drop for HandlerTimer {
     }
 }
 
+static PACKET_CLOCK: AtomicU64 = AtomicU64::new(0);
+static PACKET_PAIR: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Default)]
+struct PacketReads {
+    reads: u64,
+    bytes: u64,
+    children: u64,
+}
+
+thread_local! {
+    static PACKET_READS: Cell<Option<PacketReads>> = const { Cell::new(None) };
+}
+
+pub(in crate::gpu::native_pass) fn packet_read(bytes: usize) {
+    PACKET_READS.with(|current| {
+        if let Some(mut counters) = current.get() {
+            counters.reads += 1;
+            counters.bytes += bytes as u64;
+            current.set(Some(counters));
+        }
+    });
+}
+
+fn packet_tick() -> u64 {
+    use std::arch::x86_64::{_mm_lfence, _rdtsc};
+    unsafe {
+        _mm_lfence();
+        let ticks = _rdtsc();
+        _mm_lfence();
+        ticks
+    }
+}
+
+pub(in crate::gpu::native_pass) struct PacketTimer {
+    phase: Phase,
+    epoch: u64,
+    start: u64,
+    prior: Option<PacketReads>,
+}
+
+impl PacketTimer {
+    pub(in crate::gpu::native_pass) fn start(phase: Phase, epoch: u64) -> Option<Self> {
+        if active_epoch() != Some(epoch) { return None; }
+        let prior = PACKET_READS.with(|cell| cell.replace(Some(PacketReads::default())));
+        PHASES[phase as usize][0].fetch_add(1, Relaxed);
+        Some(Self { phase, epoch, start: packet_tick(), prior })
+    }
+}
+
+impl Drop for PacketTimer {
+    fn drop(&mut self) {
+        let elapsed = packet_tick().saturating_sub(self.start);
+        let reads = PACKET_READS.with(|cell| cell.replace(self.prior.map(|mut parent| {
+            parent.children += elapsed;
+            parent
+        }))).unwrap_or_default();
+        if active_epoch() != Some(self.epoch) { return; }
+        let raw = elapsed.saturating_sub(reads.children);
+        let net = raw.saturating_sub(PACKET_PAIR.load(Relaxed));
+        let qpc = (net as f64 * f64::from_bits(PACKET_CLOCK.load(Relaxed))) as u64;
+        let totals = &PHASES[self.phase as usize];
+        if let Some(thread) = thread(self.epoch) {
+            thread[1].fetch_add(qpc, Relaxed);
+            thread[3].fetch_add(qpc, Relaxed);
+        }
+        totals[2].fetch_add(qpc, Relaxed);
+        totals[3].fetch_max(qpc, Relaxed);
+        totals[4].fetch_add(raw, Relaxed);
+        totals[5].fetch_add(reads.reads, Relaxed);
+        totals[6].fetch_add(reads.bytes, Relaxed);
+        totals[1].fetch_add(1, Relaxed);
+    }
+}
+
+fn render_packet_cost(
+    out: &mut String, label: &str, window: &Window, flips: usize,
+    delta: impl Fn(usize) -> Option<u64>, phase_ticks: &[Option<u64>; Phase::ALL.len()],
+) {
+    let hz = frequency_hz();
+    let tsc_hz = crate::hle::kernel::time::tsc_hz();
+    let phases = [Phase::PacketOpen, Phase::PacketMember, Phase::PacketRun, Phase::PacketExit, Phase::PacketSeal];
+    let mut all = [0; 5];
+    let available = flips != 0 && window.complete && hz != 0 && tsc_hz != 0
+        && phases.iter().all(|phase| phase_ticks[*phase as usize].is_some())
+        && delta(THREAD_LOSS) == Some(0);
+    let row = |phase: Phase| {
+        let base = PHASE_BASE + phase as usize * PHASE_WORDS;
+        [delta(base + 1).unwrap_or(0), delta(base + 4).unwrap_or(0),
+            phase_ticks[phase as usize].unwrap_or(0), delta(base + 5).unwrap_or(0), delta(base + 6).unwrap_or(0)]
+    };
+    for phase in phases {
+        for (sum, value) in all.iter_mut().zip(row(phase)) { *sum += value; }
+    }
+    let packet_member_count = row(Phase::PacketMember)[0];
+    let per_flip_us = |ticks: u64| ticks as f64 * 1_000_000.0 / hz as f64 / flips as f64;
+    let largest = (0..THREADS).filter_map(|i| delta(THREAD_BASE + i * THREAD_WORDS + 3)).max().unwrap_or(0);
+    let b7 = if !available || packet_member_count == 0 || !window.packet_full_rate { "unavailable" }
+        else if per_flip_us(all[2]) < 1000.0 { "pass" } else { "fail" };
+    let worker_us_per_flip = if available { format!("{:.3}", per_flip_us(all[2])) } else { "unavailable".into() };
+    let largest_thread_us = if available { format!("{:.3}", per_flip_us(largest)) } else { "unavailable".into() };
+    let pair_ns = if tsc_hz != 0 { window.tsc_pair_ticks * 1e9 / tsc_hz as f64 } else { 0.0 };
+    for (group, [hits, ticks, qpc, reads, read_bytes]) in phases.into_iter().map(|phase| (phase.name(), row(phase)))
+        .chain([("total", all)])
+    {
+        let per_flip_us = if available { format!("{:.3}", per_flip_us(qpc)) } else { "unavailable".into() };
+        let per_unit_ns = if available && hits != 0 {
+            format!("{:.3}", qpc as f64 * 1e9 / hz as f64 / hits as f64)
+        } else { "unavailable".into() };
+        let _ = writeln!(out, "NPASS PACKET_COST label={label} sample=1 group={group} hits={hits} ticks={ticks} per_flip_us={per_flip_us} per_unit_ns={per_unit_ns} pair_ns={pair_ns:.3} reads={reads} read_bytes={read_bytes} worker_us_per_flip={worker_us_per_flip} largest_thread_us={largest_thread_us} b7={b7}");
+    }
+}
+
+
 pub(in crate::gpu::native_pass) struct Window {
+    pub(in crate::gpu::native_pass) packet: bool,
+    pub(in crate::gpu::native_pass) packet_full_rate: bool,
+    pub(in crate::gpu::native_pass) legacy: bool,
     pub(in crate::gpu::native_pass) seal_order: bool,
     pub(in crate::gpu::native_pass) epoch: u64,
     pub(in crate::gpu::native_pass) cull_join: bool,
@@ -386,6 +520,7 @@ pub(super) fn render(
     let us = |ticks: u64, hz: u64| ticks as f64 * 1_000_000.0 / hz as f64;
     let mut phase_ticks = [None; Phase::ALL.len()];
     for phase in Phase::ALL {
+        if phase.is_packet() && !window.packet || !phase.is_packet() && !window.legacy { continue; }
         if phase.is_order() && !window.seal_order { continue; }
         if matches!(phase, Phase::CullSeal) && !window.cull_join { continue; }
         let i = phase as usize;
@@ -413,6 +548,7 @@ pub(super) fn render(
     let mut counter_qpc = 0;
     let mut measured_sites = 0;
     let mut missing_sites = 0;
+    if window.legacy {
     if let Some(registry) = readers::registry() {
         for refused in registry.refused.iter().filter(|site| site.group != readers::proof::GROUP) {
             if refused.optional {
@@ -489,6 +625,7 @@ pub(super) fn render(
     } else {
         missing_sites += 1;
     }
+    }
     let mut drops = false;
     for why in Loss::ALL {
         let i = why as usize;
@@ -499,16 +636,20 @@ pub(super) fn render(
             let _ = writeln!(out, "NPASS READER_LOSS label={label} reason={} count={count} first_rva={rva:#x}", why.name());
         }
     }
+    if window.legacy {
     let [live, capacity, retired, full_bucket, full_marks] = readers::book_counts(window.epoch);
     let [updates, noops, frozen_copies, high_water, exhausted] = readers::fixed_counts();
     let _ = writeln!(out, "NPASS READER_BOOK label={label} live_max={live} capacity={capacity} retired={retired} full_bucket={full_bucket} full_versions={exhausted} full_marks={full_marks}");
     let _ = writeln!(out, "NPASS FIXED label={label} updates={updates} noops={noops} frozen_copies={frozen_copies} allocations=0 high_water={high_water} exhausted={exhausted}");
     let [project_capacity, project_peak, project_drops, large_capacity, large_peak, issue_peak, issue_drops] = readers::projection_counts();
     let _ = writeln!(out, "NPASS READER_PROJECT label={label} capacity={project_capacity} high_water={project_peak} dropped={project_drops} structured_capacity={large_capacity} structured_high_water={large_peak} issue_high_water={issue_peak} issue_dropped={issue_drops}");
+    }
+    if window.packet { render_packet_cost(out, label, window, flips, delta, &phase_ticks); }
     let member = phase_ticks[Phase::MemberVersion as usize];
     // Insert/bind timing is already covered by the setter diversions.
     let phases_in_total = || Phase::ALL.into_iter().filter(|phase| {
         !matches!(phase, Phase::ShaderInsert | Phase::ShaderBindMiss)
+            && (if phase.is_packet() { window.packet } else { window.legacy })
             && (!phase.is_order() || window.seal_order)
             && (!matches!(phase, Phase::CullSeal) || window.cull_join)
     });
@@ -517,10 +658,10 @@ pub(super) fn render(
     let total_us = || us(setter_tsc, tsc_hz) + us(phase_qpc, hz) - us(counter_qpc, hz);
     let accounting = (|| {
         if !window.complete || !valid { return Err("incomplete_window"); }
-        if missing_sites != 0 || measured_sites == 0 { return Err("reader_site_unavailable"); }
+        if window.legacy && (missing_sites != 0 || measured_sites == 0) { return Err("reader_site_unavailable"); }
         if missing_phases != 0 { return Err("phase_unavailable"); }
         if delta(THREAD_LOSS) != Some(0) { return Err("thread_capacity"); }
-        let mut check = [0u64; THREAD_WORDS];
+        let mut check = [0u64; 3];
         let mut largest = 0.0f64;
         for i in 0..THREADS {
             let base = THREAD_BASE + i * THREAD_WORDS;
@@ -536,13 +677,17 @@ pub(super) fn render(
         if check != [setter_tsc, phase_qpc, counter_qpc] { return Err("thread_cut_mismatch"); }
         let sampled = [Phase::MemberVersion, Phase::Projection, Phase::Submission].into_iter()
             .chain(window.cull_join.then_some(Phase::CullSeal))
-            .map(|phase| phase_ticks[phase as usize].unwrap()).sum::<u64>();
+            .filter_map(|phase| phase_ticks[phase as usize]).sum::<u64>();
         let total = total_us();
         measured_rate(total, flips)?;
         Ok((total, us(sampled, hz), largest))
     })();
     let full = (|| {
         if !window.complete { return Err("incomplete_window"); }
+        if !window.legacy {
+            let (total, _, _) = accounting?;
+            return Ok((total / (1000.0 * flips as f64), "measured"));
+        }
         if !readers::all_groups_registered() { return Err("reader_groups_unregistered"); }
         if drops { return Err("reader_observation_lost"); }
         let (total, sampled, _) = accounting?;

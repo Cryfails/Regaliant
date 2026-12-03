@@ -4632,6 +4632,21 @@ impl Exec {
                     epoch: lower_epoch, batch: self.batch_count, handle: pipeline, evidence,
                 });
             }
+            if crate::gpu::native_pass::packet::lower_active() {
+                let roots = |p: &Prepared| p.user.words().get(..2).and_then(|words| words.try_into().ok());
+                let exports = reg(0x28714);
+                crate::gpu::native_pass::packet::decoded_draw(crate::gpu::native_pass::packet::DecodedDraw {
+                    raster: reg(0x28814), biases: [reg(0x28B80), reg(0x28B84), reg(0x28B88), reg(0x28B8C)],
+                    depth: dctl, stencil: sctl, stencil_reference: [refm as u8, refm_bf as u8],
+                    topology: prim, vertex_wave: if vs.tr.spec.wave64 { 64 } else { 32 },
+                    pixel_wave: ps.as_ref().map(|p| if p.tr.spec.wave64 { 64 } else { 32 }),
+                    pixel_inputs: ps.as_ref().map(|p| p.tr.spec.ps_input_addr),
+                    pixel_exports: ps.as_ref().map(|_| std::array::from_fn(|i| ((exports >> (i * 4)) & 15) as u8)),
+                    pixel_early: ps.as_ref().map(|p| p.tr.spec.early_tests),
+                    root: [roots(&vs), ps.as_ref().and_then(roots)],
+                    viewport: [vp.width.abs() as u32, vp.height.abs() as u32], scissor: dc.scissor,
+                });
+            }
             np::Batch::record(&mut self.native_batch, || {
                 use np::lower_draw::{Path, Stamp};
                 let path = if was_delta { Path::Delta } else if rebound { Path::FullBind } else { Path::FullUnchanged };

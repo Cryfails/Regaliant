@@ -344,9 +344,10 @@ fn arm_window<'a>(
     }
     WALK_ORDER.store((epoch << 32) | (sample << ORDINAL_BITS), Ordering::Relaxed);
     WALK_BALANCE.store(epoch << 32, Ordering::Relaxed);
-    let tsc_pair_ticks = if (reader_capture || reader_proof) && level == 1 {
-        reader_cost::prepare(epoch, CUT_SLOTS);
-        reader_cost::tsc_pair_ticks()
+    let tsc_pair_ticks = if (reader_capture || reader_proof || packet) && level == 1 {
+        let pair = reader_cost::tsc_pair_ticks();
+        reader_cost::prepare(epoch, CUT_SLOTS, reader_capture || reader_proof, packet.then_some(pair));
+        pair
     } else {
         0.0
     };
@@ -876,7 +877,10 @@ impl Window {
             sampled,
             pair_ticks: self.pair_ticks,
             report_ticks: if sampled == 0 { 0 } else { comparison_cost.ticks },
-            reader: self.reader_capture.then_some(reader_cost::Window {
+            reader: (self.reader_capture || self.label == "K").then_some(reader_cost::Window {
+                packet: matches!(self.label, "K" | "L"),
+                packet_full_rate: true,
+                legacy: self.reader_capture,
                 seal_order: self.seal_order,
                 epoch: self.epoch,
                 cull_join,

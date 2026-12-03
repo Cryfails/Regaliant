@@ -6,6 +6,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, AtomicUsize, AtomicU64, Ordering::*};
 
 use super::readers::pool::DemandZero;
+use super::cost::reader::{self, PacketTimer, Phase};
 
 // NP10-REPORT.md:10749: peak 200 members, 512 slots (2.56x).
 const MEMBERS: usize = 512;
@@ -365,6 +366,7 @@ pub(super) fn capture_setup(
     site: u64, encoder: u64, second: u64, third: u64, rsp: Option<u64>, bias: Option<[u32; 2]>, tag: u64,
 ) {
     if !setup_wanted(site, tag) { return; }
+    let _cost = only().then(|| PacketTimer::start(Phase::PacketOpen, tag)).flatten();
     let Some(pool) = POOL.get() else { return; };
     let Some(producer) = super::span::producer() else { return; };
     let memory = Memory::current();
@@ -420,6 +422,7 @@ impl<'a> Memory<'a> {
     fn copy(&self, address: u64, bytes: &mut [u8]) -> Option<()> {
         #[cfg(test)]
         if let Some(copy) = self.fixture { return copy(address, bytes); }
+        reader::packet_read(bytes.len());
         crate::mem::copy_checked_walk(address, bytes, self.mapping).ok()
     }
 
@@ -853,6 +856,7 @@ fn span_hash(memory: &Memory, start: u64, end: u64) -> Read<u64> {
 pub(super) fn walk_open(section: u64, draw: u64, context: u64, rsp: u64) {
     let active = epoch();
     if active == 0 || super::report::scored_epoch() != Some(active) { return; }
+    let _cost = PacketTimer::start(Phase::PacketOpen, active);
     let Some(pool) = POOL.get() else { return; };
     let memory = Memory::current();
     if !memory.read::<4>(draw, 0x20).is_some_and(|kind| dword(&kind, 0) == 0) { return; }
@@ -892,6 +896,7 @@ pub(super) fn walk_open(section: u64, draw: u64, context: u64, rsp: u64) {
 pub(super) fn member(cb: u64, draw: u64, bit: u64, frame: u64, offset: u32, modifier: u64) {
     let active = epoch();
     if active == 0 { return; }
+    let _cost = PacketTimer::start(Phase::PacketMember, active);
     let Some(pool) = POOL.get() else { return; };
     let Some(producer) = super::span::producer() else { return; };
     pool.producer(producer, false, |_, state| {
@@ -914,6 +919,7 @@ pub(super) fn member(cb: u64, draw: u64, bit: u64, frame: u64, offset: u32, modi
             Some([dword(&material, 0), dword(&state, 0)])
         })();
         if trackers.is_none() || trackers != walk.trackers || walk.run_count == 0 {
+            let _cost = PacketTimer::start(Phase::PacketRun, active);
             let run = trackers.map_or_else(Run::default, |trackers| read_run(&memory, walk, frame, trackers[0]));
             for header in run.stages {
                 pool.checks[4 + usize::from(!header.is_ok_and(|header| header.is_none_or(|header| header.hash != 0)))]
@@ -941,6 +947,7 @@ pub(super) fn member(cb: u64, draw: u64, bit: u64, frame: u64, offset: u32, modi
 pub(super) fn walk_exit(frame: u64) {
     let active = epoch();
     if active == 0 { return; }
+    let _cost = PacketTimer::start(Phase::PacketExit, active);
     let Some(pool) = POOL.get() else { return; };
     let Some(producer) = super::span::producer() else { return; };
     pool.producer(producer, false, |_, state| {
@@ -1050,6 +1057,7 @@ fn link(id: usize) -> std::num::NonZeroUsize {
 struct SealedLink {
     span: super::span::Sealed,
     overlap: bool,
+    execution_hash: Option<bool>,
     next: Option<std::num::NonZeroUsize>,
 }
 
@@ -1081,7 +1089,7 @@ impl Batch {
         let (ordinal, start, end) = accepted;
         let span = super::span::Sealed::from_packet(ordinal as u32, start..end,
             walk.bounds.cursor..walk.span_end, walk.epoch, walk.producer, walk.serial, walk.count);
-        unsafe { (*pool.slots[id].sealed.get()).write(SealedLink { span, overlap: false, next: self.first }); }
+        unsafe { (*pool.slots[id].sealed.get()).write(SealedLink { span, overlap: false, execution_hash: None, next: self.first }); }
         self.first = Some(link(id));
     }
 
@@ -1132,6 +1140,7 @@ pub(in crate::gpu) fn prepare_submission(queue: u32, buffers: &[(u64, u32)]) -> 
     let mut batch = Batch::default();
     let active = epoch();
     if queue != crate::gpu::GFX || active == 0 { return batch; }
+    let _cost = PacketTimer::start(Phase::PacketSeal, active);
     let Some(pool) = POOL.get() else { return batch; };
     let memory = Memory::current();
     pool.submission_cap.see(buffers.len());
@@ -1227,13 +1236,22 @@ fn with_draw<T>(at: u64, use_draw: impl FnOnce(&Pool, &Walk, &mut Member, &Run) 
         let pool = POOL.get()?;
         while let Some(reference) = next {
             let slot = &pool.slots[reference.get() - 1];
-            let sealed = unsafe { (*slot.sealed.get()).assume_init_ref() };
+            let sealed = unsafe { (*slot.sealed.get()).assume_init_mut() };
             next = sealed.next;
             if sealed.span.accepted_ordinal as usize != ordinal || !sealed.span.walk.bytes.contains(&at) {
                 continue;
             }
             let walk = unsafe { (*slot.walk.get()).assume_init_ref() };
             if epoch() != walk.epoch { return None; }
+            if !*sealed.execution_hash.get_or_insert_with(|| {
+                let _cost = PacketTimer::start(Phase::PacketSeal, walk.epoch);
+                let ok = span_hash(&Memory::current(), walk.bounds.cursor, walk.span_end) == Ok(walk.hash);
+                if !ok {
+                    pool.totals.hash_different.fetch_add(1, Relaxed);
+                    pool.totals.unmatched.fetch_add(1, Relaxed);
+                }
+                ok
+            }) { return None; }
             let members = unsafe { &mut (&mut *slot.members.get())[..walk.count] };
             let i = members.binary_search_by_key(&at, |member| unsafe { member.assume_init_ref() }.draw).ok()?;
             let member = unsafe { members[i].assume_init_mut() };
@@ -1252,6 +1270,34 @@ struct Lower {
     at: u64,
     operands: Option<IndirectOperands>,
     initiator: Option<u32>,
+    decoded: Option<DecodedDraw>,
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::gpu) struct DecodedDraw {
+    pub(in crate::gpu) raster: u32,
+    pub(in crate::gpu) biases: [u32; 4],
+    pub(in crate::gpu) depth: u32,
+    pub(in crate::gpu) stencil: u32,
+    pub(in crate::gpu) stencil_reference: [u8; 2],
+    pub(in crate::gpu) topology: u32,
+    pub(in crate::gpu) vertex_wave: u8,
+    pub(in crate::gpu) pixel_wave: Option<u8>,
+    pub(in crate::gpu) pixel_inputs: Option<u32>,
+    pub(in crate::gpu) pixel_exports: Option<[u8; 8]>,
+    pub(in crate::gpu) pixel_early: Option<bool>,
+    pub(in crate::gpu) root: [Option<[u32; 2]>; 2],
+    pub(in crate::gpu) viewport: [u32; 2],
+    pub(in crate::gpu) scissor: Option<[i32; 4]>,
+}
+
+pub(in crate::gpu) fn decoded_draw(value: DecodedDraw) {
+    LOWER.with(|lower| {
+        if let Some(mut current) = lower.get() {
+            current.decoded = Some(value);
+            lower.set(Some(current));
+        }
+    });
 }
 
 thread_local! {
@@ -1267,7 +1313,7 @@ impl Drop for DrawScope {
 pub(in crate::gpu) fn begin_draw(at: u64) -> Option<DrawScope> {
     if epoch() == 0 { return None; }
     with_draw(at, |_, _, member, _| !member.consumed).filter(|&fresh| fresh)?;
-    let current = Lower { at, operands: None, initiator: None };
+    let current = Lower { at, operands: None, initiator: None, decoded: None };
     Some(DrawScope(LOWER.with(|lower| lower.replace(Some(current)))))
 }
 
@@ -1299,6 +1345,7 @@ pub(in crate::gpu) fn raw_words(words: [u32; 5], instance_location: u32) {
 enum Value {
     Scalar(u64),
     Pair([u32; 2]),
+    Quad([i32; 4]),
     Formats([Option<i32>; 8]),
     Absent,
     NotConsumed,
@@ -1311,7 +1358,7 @@ impl Value {
     }
 }
 
-const FIELD_NAMES: [(&str, &str); 33] = [
+const FIELD_NAMES: [(&str, &str); 36] = [
     ("color.formats", "1"), ("depth.format", "1"),
     ("blend.record", "1"), ("write.masks", "1"),
     ("argument.index_count", "2"), ("argument.instance_count", "2"),
@@ -1326,6 +1373,7 @@ const FIELD_NAMES: [(&str, &str); 33] = [
     ("dynamic.state.depth_stencil", "1"), ("dynamic.state.stencil.reference", "1"),
     ("raster.polygon_mode", "2"), ("root", "1"), ("pipeline.topology", "1"),
     ("pass.attachments.depth.configured_format", "1"),
+    ("viewport.extent", "1"), ("scissor.rectangle", "1"), ("pass.clear.depth", "1"),
 ];
 
 struct FieldCounts {
@@ -1383,6 +1431,8 @@ fn fields(pool: &Pool, walk: &Walk, member: &Member, run: &Run, lower: Lower, dr
     let depth = draw.rendering.map(|render| render.depth_stencil);
     let pass = walk.values.pass;
     let missing = Err(Gap::Lower);
+    let decoded = lower.decoded;
+    let actual = |value: Option<Value>| value.ok_or(Gap::Lower);
     let lower_no_colour = colours.map(|colors| colors == [None; 8]);
     let unconsumed = pass.and_then(|pass| no_colour(pass).then_some(Value::NotConsumed).ok_or(Gap::Colour));
     let absent_colour = lower_no_colour.filter(|&none| none).map(|_| Value::NotConsumed).ok_or(Gap::Lower);
@@ -1418,29 +1468,68 @@ fn fields(pool: &Pool, walk: &Walk, member: &Member, run: &Run, lower: Lower, dr
     let stage = |index: usize, field: fn(super::readers::PacketHeader) -> Option<Value>| {
         run.stages[index].and_then(|header| header.map_or(Ok(Value::Absent), |header| field(header).ok_or(Gap::Header)))
     };
-    readable &= record_field(pool, 18, stage(0, |h| h.wave.map(|wave| Value::u32(u32::from(wave)))), missing, false);
-    readable &= record_field(pool, 19, stage(1, |h| h.wave.map(|wave| Value::u32(u32::from(wave)))), missing, false);
-    readable &= record_field(pool, 20, stage(1, |h| h.inputs.map(Value::u32)), missing, false);
-    readable &= record_field(pool, 21, stage(1, |h| h.colors.map(|c| Value::Scalar(u64::from_le_bytes(c)))), missing, false);
-    readable &= record_field(pool, 22, stage(1, |h| h.early.map(|early| Value::Scalar(u64::from(early)))), missing, false);
-    readable &= record_field(pool, 23, run.raster.map(|v| Value::u32(v.mode)), missing, false);
-    readable &= record_field(pool, 24, run.raster.map(|v| Value::u32(v.cull)), missing, false);
-    readable &= record_field(pool, 25, run.raster.map(|v| Value::u32(v.bias[0])), missing, false);
-    readable &= record_field(pool, 26, run.raster.map(|v| Value::u32(v.bias[1])), missing, false);
+    readable &= record_field(pool, 18, stage(0, |h| h.wave.map(|wave| Value::u32(u32::from(wave)))),
+        actual(decoded.map(|d| Value::u32(d.vertex_wave as u32))), false);
+    readable &= record_field(pool, 19, stage(1, |h| h.wave.map(|wave| Value::u32(u32::from(wave)))),
+        actual(decoded.map(|d| d.pixel_wave.map_or(Value::Absent, |wave| Value::u32(wave as u32)))), false);
+    readable &= record_field(pool, 20, stage(1, |h| h.inputs.map(Value::u32)),
+        actual(decoded.map(|d| d.pixel_inputs.map_or(Value::Absent, Value::u32))), false);
+    readable &= record_field(pool, 21, stage(1, |h| h.colors.map(|c| Value::Scalar(u64::from_le_bytes(c)))),
+        actual(decoded.map(|d| d.pixel_exports.map_or(Value::Absent, |c| Value::Scalar(u64::from_le_bytes(c))))), false);
+    readable &= record_field(pool, 22, stage(1, |h| h.early.map(|early| Value::Scalar(u64::from(early)))),
+        actual(decoded.map(|d| d.pixel_early.map_or(Value::Absent, |early| Value::Scalar(u64::from(early))))), false);
+    // +0x911900 emits the constructor control word and the two face bias
+    // pairs. The title scales the slope by 16 when writing each pair.
+    readable &= record_field(pool, 23, run.raster.map(|v| Value::u32(((v.mode << 3) | v.mode) & 0x360)),
+        actual(decoded.map(|d| Value::u32(d.raster & 0x360))), false);
+    readable &= record_field(pool, 24, run.raster.map(|v| Value::u32(v.cull)),
+        actual(decoded.map(|d| Value::u32(d.raster & 3))), false);
+    readable &= record_field(pool, 25, run.raster.map(|v| Value::Pair([v.bias[0]; 2])),
+        actual(decoded.map(|d| Value::Pair([d.biases[1], d.biases[3]]))), false);
+    readable &= record_field(pool, 26, run.raster.map(|v| {
+        Value::Pair([(f32::from_bits(v.bias[1]) * 16.0).to_bits(); 2])
+    }), actual(decoded.map(|d| Value::Pair([d.biases[0], d.biases[2]]))), false);
     // Selector constants come from the title's +0x904d57 constructor call.
-    readable &= record_field(pool, 27, walk.values.preset.map(|_| Value::Pair([0x700, 0])), missing, walk.values.witness_label);
+    readable &= record_field(pool, 27, walk.values.preset.map(|_| Value::Pair([0x0070_0780, 0])),
+        actual(decoded.map(|d| Value::Pair([d.depth & 0x0070_0780, d.stencil & 0x00ff_ffff]))),
+        walk.values.witness_label);
     readable &= record_field(pool, 28, walk.values.stencil.map(|v| v.map_or(Value::NotConsumed, |v|
-        Value::Pair(v.map(u32::from)))), missing, walk.values.witness_label);
-    readable &= record_field(pool, 29, walk.values.polygon.map(|v| Value::u32(u32::from(v))), missing, false);
+        Value::Pair(v.map(u32::from)))), actual(decoded.map(|d| {
+            if d.depth & 0x0070_0780 == 0x0070_0780 && d.stencil & 0x00ff_ffff == 0 {
+                Value::NotConsumed
+            } else { Value::Pair(d.stencil_reference.map(u32::from)) }
+        })), walk.values.witness_label);
+    readable &= record_field(pool, 29, walk.values.polygon.map(|v| Value::Scalar(u64::from(v != 0))),
+        actual(decoded.map(|d| Value::Scalar(u64::from(d.raster & 0x360 == 0x120)))), false);
     let root = run.root.and_then(|root| {
         if root.guards.contains(&Guard::Stale) { Err(Gap::RootStale) }
-        else if root.guards.contains(&Guard::Consumed) { Ok(Value::Scalar(root.address)) }
+        else if root.guards.contains(&Guard::Consumed) { Ok(Value::Pair(root.words)) }
         else { Ok(Value::NotConsumed) }
     });
-    readable &= record_field(pool, 30, root, missing, false);
-    readable &= record_field(pool, 31, Ok(Value::u32(3)),
-        draw.pipeline.and_then(|p| p.assembly.topology).map(|topology| Value::u32(topology.as_raw() as u32)).ok_or(Gap::Lower), false);
+    let observed_root = run.root.and_then(|root| {
+        if root.guards.contains(&Guard::Stale) { return Err(Gap::RootStale); }
+        let Some(d) = decoded else { return Err(Gap::Lower); };
+        let mut actual = None;
+        for (guard, words) in root.guards.into_iter().zip(d.root) {
+            if guard != Guard::Consumed { continue; }
+            let words = words.ok_or(Gap::Lower)?;
+            if actual.is_some_and(|prior| prior != words) { return Err(Gap::Lower); }
+            actual = Some(words);
+        }
+        Ok(actual.map_or(Value::NotConsumed, Value::Pair))
+    });
+    readable &= record_field(pool, 30, root, observed_root, false);
+    readable &= record_field(pool, 31, Ok(Value::u32(4)),
+        actual(decoded.map(|d| Value::u32(d.topology))), false);
     readable &= record_field(pool, 32, pass.and_then(depth_format), depth.map(Value::format).ok_or(Gap::Lower), false);
+    readable &= record_field(pool, 33, pass.map(|pass| Value::Pair(pass.extent)),
+        actual(decoded.map(|d| Value::Pair(d.viewport))), false);
+    readable &= record_field(pool, 34, pass.map(|pass| Value::Quad([0, 0, pass.extent[0] as i32, pass.extent[1] as i32])),
+        actual(decoded.and_then(|d| d.scissor).map(Value::Quad)), false);
+    // TRACE-PASS-SETUP: main cascade runs no clear. Spot and the alternate
+    // cascade that reaches the walk both clear depth to 1.0 and keep stencil.
+    readable &= record_field(pool, 35, pass.map(|pass| if pass.bind_rva == CASCADE { Value::Absent }
+        else { Value::Pair([1.0f32.to_bits(), 0]) }), missing, false);
     readable
 }
 
@@ -1786,6 +1875,39 @@ mod tests {
         ];
         assert_eq!(outcomes, [Bind::NeedsWait, Bind::Readable]);
         assert_eq!(word_matches(PacketWord::Uncovered, true, 42, 42), Bind::Readable);
+    }
+
+    #[test]
+    fn read_failure_does_not_taint_next_same_or_other_encoder_packet() {
+        let pool = Pool::new();
+        let attempt = |encoder, fail| {
+            let copy = |at, bytes: &mut [u8]| {
+                if fail && at == 0x8000 { return None; }
+                bytes.fill(0);
+                Some(())
+            };
+            let memory = Memory::fixture(&copy);
+            let (result, allocations) = crate::allocation_test::count(|| {
+                pool.producer(encoder, true, |index, state| {
+                    let id = pool.reserve(index, state, Walk { producer: encoder, encoder, ..Default::default() }).unwrap();
+                    let base = Ok(0x8000);
+                    let record = argument_words(&memory, base, 0);
+                    let settled = record.and_then(|words| {
+                        (argument_words(&memory, base, 0)? == words).then_some(()).ok_or(Gap::Settled)
+                    });
+                    assert!(pool.append(id, Member { draw: 0x1000, offset: 0, modifier: 0, base, record,
+                        run: 0, settled, consumed: false, bind: [Bind::Absent; 2] }));
+                    state.open = None;
+                    pool.release(id);
+                    settled
+                }).unwrap()
+            });
+            assert_eq!(allocations, 0);
+            result
+        };
+        assert_eq!(attempt(7, true), Err(Gap::Read));
+        assert_eq!(attempt(7, false), Ok(()));
+        assert_eq!(attempt(9, false), Ok(()));
     }
 
     #[test]

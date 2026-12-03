@@ -32,6 +32,8 @@ pub(in crate::gpu) const VERTEX: usize = 0;
 pub(in crate::gpu) const INDEX: usize = 1;
 
 names!(ExtraRefusal, EXTRA,
+    StoreMissing => "resolver_store_id_missing", StoreUnsealed => "resolver_store_id_unsealed",
+    PlanMissing => "resolver_resource_plan_missing", PlanUnsealed => "resolver_resource_plan_unsealed",
     ClearPending => "clear_pending", ClearSubstitution => "clear_substitution", ClearUnknown => "clear_unproven",
     Fallback => "resolver_fallback_unproven", UnimportableSnapshot => "resolver_buffer_snapshot_needed:unimportable_64k",
     Card => "index_card_path", Address => "resolver_address_path", Begin => "resolver_begin_unproven",
@@ -283,7 +285,9 @@ pub(in crate::gpu) fn begin_issue(
         return false;
     }
     LOCAL.with_borrow(|local| {
-        let Some(r) = local.as_ref().filter(|r| r.score.epoch == epoch) else { return false; };
+        let Some(r) = local.as_ref().filter(|r| r.score.epoch == epoch) else {
+            return false;
+        };
         let on_member = r.packet.2 && r.part.as_ref().is_some_and(|p| p.at == r.packet.0);
         if !on_member && (prologue || r.close.is_none()) {
             return false;

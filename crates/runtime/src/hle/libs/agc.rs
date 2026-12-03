@@ -274,10 +274,10 @@ pub(crate) fn shader_registration_for_program(addr: u64) -> Option<(u64, Option<
     Some((entry.number, stamp, entry.capture_stamp))
 }
 
-pub(crate) fn shader_store_registrations(
+pub(crate) fn shader_store_registrations_try(
     entries: [Option<u64>; 2],
 ) -> [Option<crate::gpu::native_pass::direct::store_client::StageStamp>; 2] {
-    let shaders = SHADERS.lock();
+    let Some(shaders) = SHADERS.try_lock() else { return [None; 2]; };
     entries.map(|entry| {
         let addr = entry?;
         let &(number, stamp) = shaders.store_stamps.get(&addr)?;

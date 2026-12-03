@@ -4,6 +4,7 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 mod coverage;
+pub(super) mod plan;
 pub(in crate::gpu) mod route;
 use std::sync::atomic::{
     AtomicU32, AtomicU64,
@@ -196,7 +197,8 @@ impl Score {
         first: &AtomicU32,
         recording: u64,
         worker: bool,
-        reason: super::rres_w::Reason,
+        reason: Refusal,
+        index_required: Option<bool>,
     ) {
         let Ok(number) = u32::try_from(recording) else {
             self.lost.fetch_add(1, Relaxed);
@@ -206,7 +208,11 @@ impl Score {
             Ok(_) => {
                 self.seen.fetch_add(1, Relaxed);
                 self.refused.fetch_add(1, Relaxed);
-                self.routes.refused(reason);
+                match reason {
+                    Refusal::Base(reason) => self.routes.refused(reason),
+                    Refusal::Extra(reason) => self.routes.extra(reason, true),
+                }
+                self.direct.observe_index(index_required);
                 if !worker {
                     self.main.fetch_add(1, Relaxed);
                 }
@@ -341,13 +347,20 @@ impl Drop for Chunk {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Refusal {
+    Base(super::rres_w::Reason),
+    Extra(route::ExtraRefusal),
+}
+
 pub(super) fn member(
     bank: &Score,
     id: MemberId,
     at: u64,
     next_at: Option<u64>,
     worker: bool,
-    reason: super::rres_w::Reason,
+    reason: Refusal,
+    index_required: Option<bool>,
 ) {
     bank.visits.fetch_add(1, Relaxed);
     let Some(first) = bank.member_cell(id) else {
@@ -381,7 +394,14 @@ pub(super) fn member(
             p.at = at;
             p.next_at = next_at;
         }
-        bank.visit(id, first, recording.incarnation, worker, reason);
+        bank.visit(
+            id,
+            first,
+            recording.incarnation,
+            worker,
+            reason,
+            index_required,
+        );
     });
 }
 
@@ -430,11 +450,17 @@ pub(in crate::gpu) fn batch_close(batch: u64, site: &'static str, reason: &'stat
         };
         let (at, opcode, inside) = r.packet;
         let on_member = inside && at == p.at;
-        let between = p.next_at.is_some_and(|next| next < r.end && p.at <= at && at < next);
+        let between = p
+            .next_at
+            .is_some_and(|next| next < r.end && p.at <= at && at < next);
         if !on_member && !between {
             return;
         }
-        let site = if site == "submit_for" && reason == "full" { "reserve" } else { site };
+        let site = if site == "submit_for" && reason == "full" {
+            "reserve"
+        } else {
+            site
+        };
         let operation = OPERATIONS
             .iter()
             .position(|&op| op == (site, reason))
@@ -589,6 +615,7 @@ pub(super) fn render(out: &mut String, view: Option<u32>, flips: usize, score: &
         out,
         &view,
         resolved,
+        matched,
         reconciled && flips != 0,
         load(&score.repeat_draws),
         load(&score.repeat_change) != 0,
@@ -713,14 +740,16 @@ mod tests {
             &first,
             4,
             true,
-            super::super::rres_w::Reason::NoPlan,
+            Refusal::Base(super::super::rres_w::Reason::NoPlan),
+            Some(true),
         );
         score.visit(
             member,
             &first,
             5,
             true,
-            super::super::rres_w::Reason::NoPlan,
+            Refusal::Base(super::super::rres_w::Reason::NoPlan),
+            Some(true),
         );
         assert_eq!(score.seen.load(Relaxed), 1);
         assert_eq!(score.refused.load(Relaxed), 1);

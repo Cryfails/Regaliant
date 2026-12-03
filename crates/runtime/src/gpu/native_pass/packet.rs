@@ -178,6 +178,7 @@ struct Run {
     header_checks: [Option<HeaderRead>; 2],
     header_gaps: [u64; 2],
     instance: Read<u32>,
+    w2_store: super::rres_w2::plan::Seal,
 }
 
 impl Run {
@@ -185,6 +186,7 @@ impl Run {
         Self {
             raster: Err(why), index: Err(why), root: Err(why),
             stages: [Err(why); 2], header_checks: [None; 2], header_gaps: [0; 2], instance: Err(why),
+            w2_store: Default::default(),
         }
     }
 }
@@ -2037,9 +2039,14 @@ fn read_run(pool: &Pool, memory: &Memory, walk: &Walk, rbp: u64, ord: u32, snaps
     profile.root_length_armed = reader::packet_site_armed(root_length_site) - length_before;
     profile.packed_armed = packed_armed.get();
     profile.armed = reader::packet_read_counts().1 > armed_before;
+    let settings = ACTIVE.load(Relaxed);
+    let w2_store = if settings & (WINDOW_BITS | RRES_W2) == (walk.epoch | RRES_W2) {
+        super::rres_w2::plan::seal(vs.ok().flatten(), ps_check == HeaderRead::Absent)
+    } else { Default::default() };
     Run {
         raster, index, root, stages: [vs, ps],
         header_checks: [Some(vs_check), Some(ps_check)], header_gaps: [vs_gap, ps_gap], instance,
+        w2_store,
     }
 }
 
@@ -3805,10 +3812,15 @@ fn find_draw<'a>(
         let slot = &pool.slots[hit.hint.slot];
         let members = unsafe { &(&*slot.members.get())[..hit.walk.count] };
         let index = super::rres_w::index_range(hit.run.index.ok(), hit.member.settled.and(hit.member.record).ok());
-        let reason = crate::gpu::exec::rres::w2_refuse_unsealed_plan(worker, index.map(|range| range.is_some()));
+        use super::rres_w2::{Refusal, plan};
+        let index = index.map(|range| range.is_some());
+        let reason = match crate::gpu::exec::rres::w2_refuse_unsealed_plan(worker, index) {
+            super::rres_w::Reason::NoPlan => Refusal::Extra(plan::refuse(hit.run.w2_store)),
+            reason => Refusal::Base(reason),
+        };
         super::rres_w2::member(score, super::rres_w2::MemberId {
             slot: hit.hint.slot, producer: hit.walk.producer, walk: hit.walk.serial, ordinal: hit.hint.member,
-        }, at, members.get(hit.hint.member + 1).map(|m| unsafe { m.assume_init_ref() }.draw), worker, reason);
+        }, at, members.get(hit.hint.member + 1).map(|m| unsafe { m.assume_init_ref() }.draw), worker, reason, index.ok());
     }
     if begin {
         note_reach(ReachEvent::Hit);

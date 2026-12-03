@@ -14,7 +14,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::
 use std::sync::{Arc, OnceLock};
 
 // Boot 3 admitted or refused 15,927 header events and 14,381 association events.
+// Boot 4 saw 16,246 events and 15,752 distinct headers. The larger index
+// keeps that workload near quarter load under the 16-probe limit.
 const HEADER_CAP: usize = 32_768;
+const HEADER_INDEX_CAP: usize = 2 * HEADER_CAP;
 const ASSOCIATION_CAP: usize = 32_768;
 // One captured handle per program and receipt outcome, with room for refused programs.
 const DECODE_CAP: usize = 4 * ASSOCIATION_CAP;
@@ -448,6 +451,66 @@ impl<K: Copy + Eq, V> Table<K, V> {
 type Translation = Arc<Translated>;
 // Program address and fingerprint of the registered header and code.
 type HeaderKey = (u64, u64);
+// Index cells publish row numbers only after their header is initialized.
+struct HeaderIndex {
+    index: Table<HeaderKey, u32>,
+    rows: Box<[UnsafeCell<MaybeUninit<Header>>]>,
+    claimed: AtomicUsize,
+}
+
+// Each index writer owns a unique row. Index publication makes the row
+// readable, and rows are never reused during capture.
+unsafe impl Sync for HeaderIndex {}
+
+impl HeaderIndex {
+    fn new(cells: usize, rows: usize) -> Self {
+        Self {
+            index: Table::new(cells),
+            rows: (0..rows).map(|_| UnsafeCell::new(MaybeUninit::uninit())).collect(),
+            claimed: AtomicUsize::new(0),
+        }
+    }
+
+    fn used(&self) -> usize {
+        self.claimed.load(Relaxed).min(self.rows.len())
+    }
+
+    fn row(&self, row: u32) -> &Header {
+        // The caller acquired the corresponding published index cell.
+        unsafe { (*self.rows[row as usize].get()).assume_init_ref() }
+    }
+
+    fn find(&self, key: HeaderKey, hash: usize) -> Result<&Header, DropReason> {
+        self.index.find(key, hash).map(|&row| self.row(row))
+    }
+
+    fn retain(
+        &self, key: HeaderKey, hash: usize, header: impl FnOnce() -> Header,
+        report_full: impl FnOnce(std::fmt::Arguments<'_>),
+    ) -> Result<&Header, DropReason> {
+        let mut row_full = false;
+        let found = self.index.try_retain(key, hash, || {
+            let row = self.claimed.fetch_add(1, Relaxed);
+            let Some(cell) = self.rows.get(row) else {
+                row_full = true;
+                return Err(DropReason::Cap);
+            };
+            // This row belongs to this writer until the index publishes it.
+            unsafe { (*cell.get()).write(header()) };
+            Ok(row as u32)
+        });
+        if matches!(found, Err(DropReason::Cap)) && !row_full {
+            let (addr, content) = key;
+            let probes = PROBE.min(self.index.cells.len());
+            report_full(format_args!(
+                "A7 HEADER_FULL addr={addr:#x} content={content:#x} probes={probes} fill={}/{}",
+                self.used(), self.rows.len(),
+            ));
+        }
+        found.map(|&row| self.row(row))
+    }
+}
+
 // The decode's code hash also distinguishes edited code at the same address.
 type AssociationKey = (HeaderKey, u64);
 
@@ -482,7 +545,7 @@ struct Capture {
     retain_code: AtomicU64,
     retained: Table<RetainedKey, RetainedPair>,
     header_events: AtomicU64,
-    headers: Table<HeaderKey, Header>,
+    headers: HeaderIndex,
     native_code: CodeArena,
     association_events: AtomicU64,
     associations: Table<AssociationKey, ()>,
@@ -666,7 +729,7 @@ impl Capture {
     }
 
     fn insert_header(&self, key: HeaderKey, header: impl FnOnce() -> Header) -> Result<&Header, DropReason> {
-        self.headers.retain(key, mix(header_seed(key)), header)
+        self.headers.retain(key, mix(header_seed(key)), header, |line| crate::warn!("{line}"))
     }
 
     fn retain(&'static self, vs: &Prepared, ps: Option<&Prepared>, push: bool) -> Result<DrawPair, DropReason> {
@@ -737,7 +800,7 @@ pub(crate) fn arm(existing: impl FnOnce() -> PathBuf, default_store: impl FnOnce
         retain_code: AtomicU64::new(0),
         retained: Table::new(RETAINED_PAIRS),
         header_events: AtomicU64::new(0),
-        headers: Table::new(HEADER_CAP),
+        headers: HeaderIndex::new(HEADER_INDEX_CAP, HEADER_CAP),
         native_code: CodeArena::new(NATIVE_CODE_CAP),
         association_events: AtomicU64::new(0),
         associations: Table::new(ASSOCIATION_CAP),
@@ -1084,20 +1147,20 @@ fn drain(state: &Capture) -> Result<(), String> {
     let header_distinct = state.headers.used();
     let association_distinct = state.associations.used();
     manifest.caps = Some(format!(
-        "caps retain_code={} retained_full={} shard_full={} association_full={} header_full={} | fill retained={}/{} associations={}/{} headers={}/{} arena={}/{} shard_pairs_max={} header_events={} header_distinct={} association_events={} association_distinct={}",
+        "caps retain_code={} retained_full={} shard_full={} association_full={} header_full={} | fill retained={}/{} associations={}/{} headers={}/{} header_index={}/{} arena={}/{} shard_pairs_max={} header_events={} header_distinct={} association_events={} association_distinct={}",
         state.retain_code.load(Relaxed), state.retained.full(), shard_full,
         state.associations.full() + state.decoded.full() + state.decode_stamps.finds.full.load(Relaxed),
-        state.headers.full(), state.retained.used(), state.retained.cells.len(), association_distinct,
-        state.associations.cells.len(), header_distinct, state.headers.cells.len(),
+        state.headers.index.full(), state.retained.used(), state.retained.cells.len(), association_distinct,
+        state.associations.cells.len(), header_distinct, state.headers.rows.len(), header_distinct, state.headers.index.cells.len(),
         state.native_code.used.load(Relaxed), state.native_code.bytes.len(), shard_pairs_max,
         state.header_events.load(Relaxed), header_distinct, state.association_events.load(Relaxed), association_distinct,
     ));
     // Lookups can hit the probe bound even when an earlier insertion did not.
     manifest.probes = Some(format!(
-        "probes retained={} associations={} headers={} shard_pairs={} shard_counts={} | fill shard_counts_max={}/{} | lookup_caps associations={} headers={}",
-        state.retained.max_probe(), state.associations.max_probe(), state.headers.max_probe(),
+        "probes retained={} associations={} headers={}/{PROBE} shard_pairs={} shard_counts={} | fill shard_counts_max={}/{} | lookup_caps associations={} headers={}",
+        state.retained.max_probe(), state.associations.max_probe(), state.headers.index.max_probe(),
         shard_pairs_probe, shard_counts_probe, shard_counts_max, FAMILIES, state.associations.finds.full.load(Relaxed),
-        state.headers.finds.full.load(Relaxed),
+        state.headers.index.finds.full.load(Relaxed),
     ));
     manifest.write(&state.path, state.misses_only)
 }
@@ -1159,7 +1222,7 @@ mod tests {
         Box::leak(Box::new(Capture {
             path: path.into(), boot_cache: path.join("portable cache"),
             shutdown_owner: AtomicBool::new(false), retain_code: AtomicU64::new(0), retained: Table::new(cells),
-            header_events: AtomicU64::new(0), headers: Table::new(cells),
+            header_events: AtomicU64::new(0), headers: HeaderIndex::new(cells, cells),
             native_code: CodeArena::new(16), association_events: AtomicU64::new(0),
             associations: Table::new(cells), decoded: Table::new((cells * 4).max(32)),
             decode_stamps: Table::new((cells * 4).max(32)),
@@ -1431,7 +1494,7 @@ mod tests {
                     assert_eq!(receipt.refused, Some(DropReason::Busy));
                     full_indexed_draw(state, &stage);
                     Header { len: 0, hash: 0, bytes: [0; MAX_HEADER_BYTES], native: NativeWitness::new(Unformed::RegisteredBytes) }
-                }).unwrap();
+                }, |line| panic!("{line}")).unwrap();
                 assert_eq!(state.find_header(key).err(), Some(DropReason::Missing));
                 if recover {
                     memory.register(addr, words.len(), 0);
@@ -1625,7 +1688,7 @@ mod tests {
         assert!(draw_stage(1, || ()).is_some());
         assert!(draw_stage(2, || ()).is_some());
         assert_eq!((state.headers.used(), state.associations.used()), (1, 1));
-        assert_eq!((state.headers.full(), state.associations.full()), (0, 0));
+        assert_eq!((state.headers.index.full(), state.associations.full()), (0, 0));
         full_indexed_draw(state, &stage);
         drain(state).unwrap();
         check_manifest(&temp.0, 1);

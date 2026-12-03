@@ -348,12 +348,10 @@ pub(crate) fn callers(expected_hle: Option<u64>) -> CallerWitness {
 #[inline(never)]
 fn collect_callers(image: &TitleCalls, expected_hle: Option<u64>, out: &mut CallerWitness) {
     use windows_sys::Win32::System::Diagnostics::Debug::{RtlCaptureContext, RtlVirtualUnwind};
-    use windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits;
 
     let mut c: AlignedContext = unsafe { std::mem::zeroed() };
-    let (mut lo, mut hi) = (0usize, 0usize);
-    unsafe { GetCurrentThreadStackLimits(&mut lo, &mut hi) };
-    let in_host_stack = |addr: u64| lo as u64 <= addr && addr.checked_add(8).is_some_and(|end| end <= hi as u64);
+    let (base, limit) = crate::hle::libs::fiber::teb_bounds();
+    let in_host_stack = |addr: u64| limit <= addr && addr.checked_add(8).is_some_and(|end| end <= base);
     let (host_base, host_end) = crate::exception::host_image();
     unsafe { RtlCaptureContext(&mut c.0) };
     while out.steps < HOST_LIMIT && (host_base..host_end).contains(&c.0.Rip) {
@@ -458,6 +456,26 @@ pub(crate) fn copy_origin(row: &Row, epoch: u64, begin: u64, end: u64) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_pass_upper_caller_walker_crosses_either_host_stack_placement() {
+        use crate::hle::libs::fiber;
+
+        let image = TitleCalls { base: 0, end: 0, calls: Vec::new() };
+        let (_, results) = fiber::test_hook_stacks(|on_host| {
+            if !on_host { return [0; 2]; }
+            let (low, high) = fiber::test_hook_host_bounds();
+            [high, low.saturating_sub(0x10000)].map(|floor| {
+                let mut witness = CallerWitness::unknown();
+                fiber::test_with_deallocation_stack(floor, || {
+                    collect_callers(&image, None, &mut witness);
+                });
+                witness.steps
+            })
+        });
+        assert!(results[0] > 0, "walker did not enter its host frames");
+        assert_eq!(results[0], results[1]);
+    }
 
     #[test]
     fn different_invocation_reusing_worker_and_slot_keeps_no_owner() {

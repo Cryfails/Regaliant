@@ -473,12 +473,35 @@ thread_local! {
     static THREAD_BOUNDS: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
 }
 
-fn teb_bounds() -> (u64, u64) {
+pub(crate) fn teb_bounds() -> (u64, u64) {
     let (base, limit): (u64, u64);
     unsafe {
-        std::arch::asm!("mov {}, qword ptr gs:[8]", "mov {}, qword ptr gs:[0x10]", out(reg) base, out(reg) limit, options(nostack, preserves_flags));
+        std::arch::asm!("mov {}, qword ptr gs:[8]", "mov {}, qword ptr gs:[0x10]", out(reg) base, out(reg) limit, options(nostack, readonly, preserves_flags));
     }
     (base, limit)
+}
+
+#[cfg(test)]
+pub(crate) fn test_with_deallocation_stack<R>(floor: usize, run: impl FnOnce() -> R) -> R {
+    struct Saved(usize);
+    impl Drop for Saved {
+        fn drop(&mut self) {
+            unsafe {
+                std::arch::asm!("mov gs:[0x1478], {}", in(reg) self.0, options(nostack, preserves_flags));
+            }
+        }
+    }
+    let saved: usize;
+    unsafe {
+        std::arch::asm!(
+            "mov {saved}, gs:[0x1478]",
+            "mov gs:[0x1478], {floor}",
+            saved = out(reg) saved, floor = in(reg) floor,
+            options(nostack, preserves_flags),
+        );
+    }
+    let _restore = Saved(saved);
+    run()
 }
 
 /// A guest thread leaves whatever fiber it runs (pthread_exit on a fiber):

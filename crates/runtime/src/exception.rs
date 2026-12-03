@@ -320,14 +320,16 @@ pub fn current_guest_frames(depth: usize) -> Vec<String> {
 /// holds). Host frames are unwound from their unwind tables (no system calls
 /// for frames that have them).
 pub fn current_guest_returns(depth: usize, readable: &dyn Fn(u64) -> bool) -> Vec<u64> {
+    current_returns(depth, readable, in_guest)
+}
+
+#[inline(never)]
+fn current_returns(depth: usize, readable: &dyn Fn(u64) -> bool, in_guest: impl Fn(u64) -> bool) -> Vec<u64> {
     use windows_sys::Win32::System::Diagnostics::Debug::{RtlCaptureContext, RtlLookupFunctionEntry, RtlVirtualUnwind};
     let mut c: AlignedContext = unsafe { std::mem::zeroed() };
     unsafe { RtlCaptureContext(&mut c.0) };
-    // This thread's own stack (host frames may live there, not in guest
-    // memory).
-    let (mut lo, mut hi) = (0usize, 0usize);
-    unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits(&mut lo, &mut hi) };
-    let on_stack = |a: u64| (lo as u64) <= a && a + 8 <= hi as u64;
+    let (base, limit) = crate::hle::libs::fiber::teb_bounds();
+    let on_stack = |a: u64| limit <= a && a.checked_add(8).is_some_and(|end| end <= base);
     let mut out = Vec::new();
     for _ in 0..64 {
         let pc = c.0.Rip;
@@ -1781,6 +1783,47 @@ unsafe fn veh_body(info: *mut EXCEPTION_POINTERS) -> i32 {
 mod tests {
     use windows_sys::Win32::System::Diagnostics::Debug::{AddVectoredExceptionHandler, RemoveVectoredExceptionHandler, EXCEPTION_POINTERS};
     use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, VirtualProtect, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READONLY, PAGE_READWRITE};
+
+    #[test]
+    fn native_pass_guest_return_walker_reads_leaf_stub_on_either_host_stack_placement() {
+        use crate::hle::libs::fiber;
+
+        const GUEST_RETURN: u64 = 0x1234_5678;
+
+        // This stub has no unwind metadata. Its synthetic return slot is
+        // read by the walker and is never used for control flow.
+        #[unsafe(naked)]
+        unsafe extern "sysv64" fn stub(
+            call: extern "sysv64" fn(&mut Vec<u64>), out: &mut Vec<u64>, return_address: u64,
+        ) {
+            core::arch::naked_asm!(
+                "sub rsp, 8",
+                "mov [rsp], rdx",
+                "mov rax, rdi",
+                "mov rdi, rsi",
+                "call rax",
+                "add rsp, 8",
+                "ret",
+            );
+        }
+
+        extern "sysv64" fn walk(out: &mut Vec<u64>) {
+            *out = super::current_returns(1, &|_| false, |pc| pc == GUEST_RETURN);
+        }
+
+        let (_, results) = fiber::test_hook_stacks(|on_host| {
+            if !on_host { return [Vec::new(), Vec::new()]; }
+            let (low, high) = fiber::test_hook_host_bounds();
+            [high, low.saturating_sub(0x10000)].map(|floor| {
+                let mut out = Vec::new();
+                fiber::test_with_deallocation_stack(floor, || {
+                    unsafe { stub(walk, &mut out, GUEST_RETURN) };
+                });
+                out
+            })
+        });
+        assert_eq!(results, [vec![GUEST_RETURN], vec![GUEST_RETURN]]);
+    }
 
     static PAGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     /// Held by each test that faults on `PAGE`: run side by side, one test's

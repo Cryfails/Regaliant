@@ -578,29 +578,41 @@ struct Tls {
 /// mipmapped surface samplers get (new samplers from the next bind; `pcsettings::apply`).
 pub static ANISO: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
+// A cold probe may inspect the empty slot without registering a TLS destructor.
+// Only the old draw creates the maps and registers their cleanup.
 thread_local! {
-    static TLS_READY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    static TLS: std::cell::RefCell<Tls> = {
-        let cap = tls_cap();
-        let memos = Tls { cap, keys: memo_map_of(cap), views: memo_map_of(cap), ..Tls::default() };
-        TLS_READY.set(true);
-        std::cell::RefCell::new(memos)
-    };
+    static TLS: std::mem::ManuallyDrop<std::cell::RefCell<Option<Tls>>> =
+        const { std::mem::ManuallyDrop::new(std::cell::RefCell::new(None)) };
+    static TLS_CLEANUP: MemoCleanup = const { MemoCleanup };
+}
+
+struct MemoCleanup;
+
+impl Drop for MemoCleanup {
+    fn drop(&mut self) {
+        drop(TLS.with(|slot| slot.borrow_mut().take()));
+    }
 }
 
 /// Read the old draw's memos only after it has initialized them on this thread.
 fn tls_if_ready<R>(f: impl FnOnce(&Tls) -> Option<R>) -> Option<R> {
-    if !TLS_READY.get() {
-        return None;
-    }
-    TLS.try_with(|m| m.try_borrow().ok().and_then(|m| f(&m))).ok().flatten()
+    TLS.with(|slot| {
+        let memos = slot.try_borrow().ok()?;
+        f(memos.as_ref()?)
+    })
 }
 
 /// `f` on this thread's memos, those valid for one LOOKUP_GEN emptied if
 /// it moved.
 fn tls<R>(f: impl FnOnce(&mut Tls) -> R) -> R {
-    TLS.with(|t| {
-        let mut t = t.borrow_mut();
+    TLS.with(|slot| {
+        let mut memos = slot.borrow_mut();
+        let t = memos.get_or_insert_with(|| {
+            let cap = tls_cap();
+            let memos = Tls { cap, keys: memo_map_of(cap), views: memo_map_of(cap), ..Tls::default() };
+            TLS_CLEANUP.with(|_| {});
+            memos
+        });
         let g = LOOKUP_GEN.load(std::sync::atomic::Ordering::Acquire);
         if t.lookup_gen != g {
             t.lookup_gen = g;
@@ -609,7 +621,7 @@ fn tls<R>(f: impl FnOnce(&mut Tls) -> R) -> R {
             t.gpu_base.clear();
             t.depth_feed.clear();
         }
-        f(&mut t)
+        f(t)
     })
 }
 
@@ -1124,7 +1136,7 @@ mod rres_try_tests {
         let worker = std::thread::spawn(move || {
             let (cold, allocations) = count_allocations(|| sampler_try(words, true));
             assert_eq!((cold, allocations), (Err(()), 0));
-            assert!(!TLS_READY.get());
+            assert!(TLS.with(|slot| slot.borrow().is_none()));
 
             let sampler = vk::Sampler::from_raw(1);
             tls(|m| m.samplers.insert((words, true, sampler_key_extra()), sampler));

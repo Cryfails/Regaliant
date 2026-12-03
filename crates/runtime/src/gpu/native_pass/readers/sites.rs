@@ -30,8 +30,9 @@ pub(super) fn optional(rva: u64) -> bool {
 const COUNTER: u32 = 2;
 const PROOF: u32 = 4;
 const ORDER: u32 = 8;
-const ENABLES: u32 = CAPTURE | COUNTER | PROOF | ORDER;
-const FLAGS: u32 = 4;
+const PACKET: u32 = 16;
+const ENABLES: u32 = CAPTURE | COUNTER | PROOF | ORDER | PACKET;
+const FLAGS: u32 = 5;
 // The top gate tag belongs to the one installation in this process.
 pub(super) const REGISTRATION_GENERATION: u64 = (u32::MAX >> FLAGS) as u64;
 pub(in crate::gpu::native_pass) const MAX_EPOCH: u64 = REGISTRATION_GENERATION - 1;
@@ -544,7 +545,8 @@ pub(in crate::gpu::native_pass) fn arm(epoch: u64, capture: bool, counters: bool
         let prove = proof && site.subscribers.iter().any(|(_, handler)| matches!(handler, Handler::Proof(_)));
         let count = counters && site.counter.is_some();
         let record = order && site.subscribers.iter().any(|(_, h)| matches!(h, Handler::Order(_)));
-        let flags = u32::from(read) * CAPTURE | u32::from(count) * COUNTER
+        let packet = super::super::packet::setup_wanted(site.code.rva, epoch);
+        let flags = u32::from(packet) * PACKET | u32::from(read) * CAPTURE | u32::from(count) * COUNTER
             | u32::from(prove) * PROOF | u32::from(record) * ORDER;
         if !read && capture && site.regular() {
             disabled_mask[index / 64] |= 1u64 << (index % 64);
@@ -608,6 +610,16 @@ extern "sysv64" fn dispatch(regs: *const u64, index: u32, gate: u32, vectors: *c
         for (_, handler) in &site.subscribers {
             if let Handler::Proof(index) = *handler { super::proof::capture(index, &args); }
         }
+    }
+    if gate & PACKET != 0 {
+        let regs = unsafe { &*regs.cast::<[u64; 16]>() };
+        let args = HookArgs { regs, vectors, abi, epoch: tag, site: site.code.rva, registration: None };
+        let bias = args.xmm(0).zip(args.xmm(1)).map(|(a, b)| {
+            [u32::from_le_bytes(a[..4].try_into().unwrap()), u32::from_le_bytes(b[..4].try_into().unwrap())]
+        });
+        super::super::packet::capture_setup(
+            site.code.rva, args.gpr(7), args.gpr(6), args.gpr(2), args.entry_rsp(), bias, tag,
+        );
     }
     let reader_tag = if site.registration.is_some() { REGISTRATION_GENERATION } else { tag };
     let read = gate & CAPTURE != 0 && capture_tag_matches(site.registration.is_some(), reader_tag, epoch);

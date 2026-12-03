@@ -87,8 +87,191 @@ impl Cap {
     }
 }
 
+// TRACE-PASS-SETUP.md section 3. These are title inputs, frozen on the producer.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+#[repr(C)]
+struct Owner {
+    format: u8,
+    kind: u8,
+    usage: u8,
+    aa: u8,
+    flags: u8,
+    stencil_present: u8,
+    pad: [u8; 2],
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+#[repr(C)]
+struct Raster {
+    mode: u32,
+    cull: u32,
+    bias0: u32,
+    bias1: u32,
+    ret_rva: u32,
+    serial_lo: u32,
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+#[repr(C)]
+struct PassSlot {
+    serial: u64,
+    encoder: u64,
+    bind_rva: u32,
+    valid: u32,
+    colours: [u64; 8],
+    depth: u64,
+    set_flags: u32,
+    pad0: u32,
+    owners: [Owner; 9],
+    extent: [u32; 2],
+    raster: [Raster; 3],
+    ds_preset: u64,
+    ds_reference: u8,
+    pad1: [u8; 3],
+    ds_ret_rva: u32,
+    ds_serial_lo: u32,
+    pad2: u32,
+}
+
+const _: () = {
+    assert!(size_of::<PassSlot>() == 0x118);
+    assert!(std::mem::offset_of!(PassSlot, colours) == 0x18);
+    assert!(std::mem::offset_of!(PassSlot, depth) == 0x58);
+    assert!(std::mem::offset_of!(PassSlot, set_flags) == 0x60);
+    assert!(std::mem::offset_of!(PassSlot, owners) == 0x68);
+    assert!(std::mem::offset_of!(PassSlot, extent) == 0xb0);
+    assert!(std::mem::offset_of!(PassSlot, raster) == 0xb8);
+    assert!(std::mem::offset_of!(PassSlot, ds_preset) == 0x100);
+    assert!(std::mem::offset_of!(PassSlot, ds_reference) == 0x108);
+    assert!(std::mem::offset_of!(PassSlot, ds_ret_rva) == 0x10c);
+    assert!(std::mem::offset_of!(PassSlot, ds_serial_lo) == 0x110);
+};
+
+const SPOT: u32 = 0xa12ed6;
+const CASCADE: u32 = 0xa136ed;
+const CASCADE_ALT: u32 = 0xa137fb;
+
+const BIND: u64 = 0x912080;
+const CONSTRUCT_RASTER: u64 = 0x902357;
+const PRESET: u64 = 0x911ab0;
+
+static ACTIVE: AtomicU64 = AtomicU64::new(0);
+const PRESET_SWITCH: u64 = 1 << 63;
+
+fn epoch() -> u64 { ACTIVE.load(Relaxed) & !PRESET_SWITCH }
+
+pub(super) fn setup_wanted(rva: u64, epoch: u64) -> bool {
+    let active = ACTIVE.load(Relaxed);
+    epoch != 0 && active & !PRESET_SWITCH == epoch
+        && (matches!(rva, BIND | CONSTRUCT_RASTER) || rva == PRESET && active & PRESET_SWITCH != 0)
+}
+
+fn title_rva(memory: &Memory, rsp: Option<u64>, image: u64) -> u32 {
+    rsp.and_then(|rsp| memory.u64(rsp, 0))
+        .and_then(|address| address.checked_sub(image))
+        .and_then(|rva| u32::try_from(rva).ok()).unwrap_or(0)
+}
+
+fn capture_bind(
+    pass: &mut PassSlot, memory: &Memory, encoder: u64, caller: u32, set: u64,
+) {
+    *pass = PassSlot { serial: pass.serial.wrapping_add(1), encoder, bind_rva: caller, ..Default::default() };
+    let Some(bytes) = memory.read::<80>(set, 0) else { return };
+    for (i, owner) in pass.colours.iter_mut().enumerate() { *owner = qword(&bytes, i * 8); }
+    pass.depth = qword(&bytes, 0x40);
+    pass.set_flags = dword(&bytes, 0x48);
+    for (i, address) in pass.colours.into_iter().chain([pass.depth]).enumerate() {
+        if address == 0 { continue; }
+        let Some([format, kind, usage, aa, flags]) = memory.read::<5>(address, 0x60) else { return; };
+        let stencil_present = if i == 8 {
+            let Some(stencil) = memory.u64(address, 0xa0) else { return; };
+            u8::from(stencil != 0)
+        } else { 0 };
+        pass.owners[i] = Owner { format, kind, usage, aa, flags, stencil_present, pad: [0; 2] };
+    }
+    let target = pass.colours.into_iter().zip(pass.owners)
+        .find_map(|(owner, info)| (owner != 0 && info.usage | 2 == 3).then_some(owner))
+        .unwrap_or(pass.depth);
+    if target != 0 {
+        let Some(extent) = memory.read::<8>(target, 0x264) else { return; };
+        pass.extent = [dword(&extent, 0), dword(&extent, 4)];
+    }
+    pass.valid = 1;
+}
+
+pub(super) fn capture_setup(
+    site: u64, encoder: u64, second: u64, third: u64, rsp: Option<u64>, bias: Option<[u32; 2]>, tag: u64,
+) {
+    if !setup_wanted(site, tag) { return; }
+    let Some(pool) = POOL.get() else { return; };
+    let Some(producer) = super::span::producer() else { return; };
+    let memory = Memory::current();
+    let image = crate::jobidle::image_base();
+    let caller = title_rva(&memory, rsp, image);
+    pool.producer(producer, site == BIND, |_, state| {
+        if state.pass_epoch != tag {
+            state.pass_epoch = tag;
+            state.pass.valid = 0;
+        }
+        let pass = &mut state.pass;
+        match site {
+            BIND => capture_bind(pass, &memory, encoder, caller, second),
+            CONSTRUCT_RASTER if (third as u32) < 3 => {
+                let Some([bias0, bias1]) = bias else { return; };
+                let k = (third & 3) as usize;
+                pass.raster[k] = Raster {
+                    mode: second as u32, cull: third as u32, bias0, bias1,
+                    ret_rva: caller, serial_lo: pass.serial as u32,
+                };
+                pass.valid |= 2 << k;
+            }
+            PRESET if matches!(caller, 0xa13001 | 0xa13f94) && encoder == pass.encoder => {
+                pass.ds_preset = second;
+                pass.ds_reference = third as u8;
+                pass.ds_ret_rva = caller;
+                pass.ds_serial_lo = pass.serial as u32;
+                pass.valid |= 16;
+            }
+            _ => {}
+        }
+    });
+}
+
+struct Memory {
+    mapping: u64,
+}
+
+impl Memory {
+    fn current() -> Self { Self { mapping: crate::mem::MAP_GEN.load(Acquire) } }
+
+    fn copy(&self, address: u64, bytes: &mut [u8]) -> Option<()> {
+        crate::mem::copy_checked_walk(address, bytes, self.mapping).ok()
+    }
+
+    fn read<const N: usize>(&self, base: u64, offset: u64) -> Option<[u8; N]> {
+        if base == 0 { return None; }
+        let mut bytes = [0; N];
+        self.copy(base.checked_add(offset)?, &mut bytes)?;
+        Some(bytes)
+    }
+
+    fn u64(&self, base: u64, offset: u64) -> Option<u64> {
+        self.read(base, offset).map(u64::from_le_bytes)
+    }
+}
+
+fn dword(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+}
+
+fn qword(bytes: &[u8], offset: usize) -> u64 {
+    u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
+}
+
 #[derive(Default)]
 struct ProducerState {
+    pass_epoch: u64,
+    pass: PassSlot,
     open: Option<usize>,
     next: usize,
     serial: u64,

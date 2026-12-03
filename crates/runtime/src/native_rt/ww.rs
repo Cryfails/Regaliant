@@ -17,8 +17,13 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 static ON: AtomicBool = AtomicBool::new(false);
-/// Main's takes under way, and those ended (`take_begin`, `take_end`).
+/// Takes under way (`take_begin`, `take_end`): main's (and every other caller's) a `FOREIGN` each,
+/// alone mode's own looks (`ALONE_WHO`, the executor's and the look thread's, each over windows
+/// it alone holds) a 1 each; and the takes ended.
 static IN_FLIGHT: AtomicU64 = AtomicU64::new(0);
+const FOREIGN: u64 = 1 << 32;
+/// `mem::take_written`'s caller id of alone mode's looks (`take`).
+const ALONE_WHO: usize = 7;
 static ENDED: AtomicU64 = AtomicU64::new(0);
 /// The pages main's takes reported since the walk last looked at them: a bit a page of
 /// [`BASE`, `END`).
@@ -135,23 +140,25 @@ pub fn peek_since(p0: u64, p1: u64, e0: u64, out: &mut Vec<u64>) -> bool {
     true
 }
 
-/// A take of main's begins (before it resets anything): true when counted.
-pub fn take_begin() -> bool {
+/// A take begins (before it resets anything), by caller `who` (`mem::WW_WHO_NAMES`): what it
+/// adds to `IN_FLIGHT` (0: not counted, the detector off).
+pub fn take_begin(who: usize) -> u64 {
     if !ON.load(Ordering::SeqCst) {
-        return false;
+        return 0;
     }
-    IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
-    true
+    let n = if who == ALONE_WHO && super::exec::alone() { 1 } else { FOREIGN };
+    IN_FLIGHT.fetch_add(n, Ordering::SeqCst);
+    n
 }
 
-/// A take of main's ended, reporting (and having reset) `pages` (page addresses).
-pub fn take_end(counted: bool, pages: &[u64]) {
-    if !counted {
+/// A take ended (`take_begin`'s count), reporting (and having reset) `pages` (page addresses).
+pub fn take_end(counted: u64, pages: &[u64]) {
+    if counted == 0 {
         return;
     }
     mark(pages.iter().map(|&a| a >> 12));
     ENDED.fetch_add(1, Ordering::SeqCst);
-    IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+    IN_FLIGHT.fetch_sub(counted, Ordering::SeqCst);
 }
 
 /// Guest [base, base + len) written outside the write watch's sight, or its mapping changed.
@@ -235,9 +242,11 @@ fn take(bits: &[AtomicU64], b: u64, p0: u64, p1: u64, out: &mut Vec<u64>) -> boo
     if crate::gpu::precache::take_written_for(p0 << 12, (p1 - p0) << 12, &mut os, None, 7).is_none() {
         return false;
     }
-    // (Another take under way may have reset marks of pages here that it marks only when it ends.)
+    // (Another take under way may have reset marks of pages here that it marks only when it ends:
+    // main's, any range. Alone mode's own looks are over windows each holds alone, `exec::Looks`:
+    // the executor and the look thread do not wait for each other's.)
     let t0 = Instant::now();
-    while IN_FLIGHT.load(Ordering::SeqCst) != 0 && t0.elapsed() < QUIET_WAIT {
+    while IN_FLIGHT.load(Ordering::SeqCst) >= FOREIGN && t0.elapsed() < QUIET_WAIT {
         std::hint::spin_loop();
     }
     let (w0, w1) = (((p0 - b) / 64) as usize, ((p1 - 1 - b) / 64) as usize);

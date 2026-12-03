@@ -1570,13 +1570,6 @@ fn look_runs() -> bool {
 }
 const LOOK_RUN_MAX: usize = 64;
 
-/// `DS_NATIVE_ALONE_LOOK_GAP=<windows>`: a take's due windows at most that many apart looked at in
-/// one query with those between them (0, by default: neighbours only).
-fn look_gap() -> u64 {
-    static V: OnceLock<u64> = OnceLock::new();
-    *V.get_or_init(|| std::env::var("DS_NATIVE_ALONE_LOOK_GAP").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
-}
-
 /// `DS_NATIVE_ALONE_MERGED_TAKES=0`: a take before every command, as before 2026-11-30. Otherwise
 /// one take a stretch of a submission (its start to a wait, a wait to the next or to its end), at
 /// the stretch's start: the walk lists a whole submission at once, so the title's writes its
@@ -2184,6 +2177,227 @@ static LOOK_CLOCK: AtomicU64 = AtomicU64::new(0);
 /// The takes' look clock now (`shadow::CUR_H`).
 pub(super) fn look_clock() -> u64 {
     LOOK_CLOCK.load(Ordering::SeqCst)
+}
+
+/// A take window's look under way on the look thread (`Looks::looked`), and one under way on the
+/// executor.
+const LOOKING: u64 = u64::MAX;
+const LOOKING_EXEC: u64 = u64::MAX - 1;
+
+/// The takes' state the executor and the look thread share (`look_thread_on`), over the map's
+/// window [`MARKS_BASE`, +`MARK_SPAN_BYTES`).
+struct Looks {
+    /// Each take window's last look (`look_shift` pages): `LOOK_CLOCK` when it was claimed, before
+    /// its write watch was reset (0: never looked at); `LOOKING` or `LOOKING_EXEC` while a look of
+    /// it is under way. A window is claimed by one taker at a time (a compare-exchange), and its
+    /// clock kept only once the pages its look found are in `wdirty`.
+    looked: Vec<AtomicU64>,
+    /// A bit a page: the write watch's looks found it written and no take has copied it since.
+    wdirty: Vec<AtomicU64>,
+    /// Armed windows (`arm_on`): each window's executor flip (+1) when a look last found it written
+    /// or first looked at it (0: never looked at), and the windows armed through the host by us (a
+    /// bit each).
+    quiet: Vec<AtomicU32>,
+    armed: Vec<AtomicU64>,
+}
+
+fn looks() -> &'static Looks {
+    static L: OnceLock<Looks> = OnceLock::new();
+    L.get_or_init(|| {
+        let pages = (rdna::kernels::MARK_SPAN_BYTES >> 12) as usize;
+        let nwin = pages >> look_shift();
+        Looks {
+            looked: (0..nwin).map(|_| AtomicU64::new(0)).collect(),
+            wdirty: (0..pages / 64).map(|_| AtomicU64::new(0)).collect(),
+            quiet: (0..nwin).map(|_| AtomicU32::new(0)).collect(),
+            armed: (0..nwin.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+        }
+    })
+}
+
+/// The pages of `pages` (sorted page numbers) within [w0, w1) marked written (`Looks::wdirty`), a
+/// word at a time.
+fn wdirty_mark(l: &Looks, pages: &[u64], w0: u64, w1: u64) {
+    let base = MARKS_BASE >> 12;
+    let (mut cur, mut m) = (usize::MAX, 0u64);
+    for &p in pages {
+        if p < w0 || p >= w1 {
+            continue;
+        }
+        let i = (p - base) as usize;
+        if i / 64 != cur {
+            if m != 0 {
+                l.wdirty[cur].fetch_or(m, Ordering::AcqRel);
+            }
+            (cur, m) = (i / 64, 0);
+        }
+        m |= 1 << (i % 64);
+    }
+    if m != 0 {
+        l.wdirty[cur].fetch_or(m, Ordering::AcqRel);
+    }
+}
+
+/// Every page of [p0, p1) (page numbers within the map's window) marked written: a look that could
+/// not tell.
+fn wdirty_all(l: &Looks, p0: u64, p1: u64) {
+    let base = MARKS_BASE >> 12;
+    let mut p = p0;
+    while p < p1 {
+        let i = (p - base) as usize;
+        let (wi, bit) = (i / 64, i % 64);
+        let n = (64 - bit as u64).min(p1 - p);
+        let m = if n == 64 { u64::MAX } else { ((1u64 << n) - 1) << bit };
+        l.wdirty[wi].fetch_or(m, Ordering::AcqRel);
+        p += n;
+    }
+}
+
+/// Whether page `p` is marked written (`Looks::wdirty`).
+fn wdirty_bit(p: u64) -> bool {
+    let i = p.wrapping_sub(MARKS_BASE >> 12) as usize;
+    looks().wdirty.get(i / 64).is_some_and(|w| w.load(Ordering::Acquire) >> (i % 64) & 1 != 0)
+}
+
+/// The executor's flips (`Run::flips`), for the look thread's quiet flips (`Looks::quiet`), and
+/// whether the armed windows were on at the executor's last flip (`Run::arm_was_on`).
+static EXEC_FLIPS: AtomicU64 = AtomicU64::new(0);
+static ARM_IS_ON: AtomicBool = AtomicBool::new(false);
+
+/// `DS_NATIVE_LOOK_THREAD=0` (alone mode): the takes' looks of the write watch made by the executor
+/// alone, as before 2026-12-03. Otherwise the walk hands each take's ranges and stamp to a thread
+/// of their own as it lists the take (`look_ahead`), which claims the windows not looked at since
+/// the stamp and looks at them by runs of neighbours ahead of the executor: when the executor gets
+/// to the take it finds them looked at after its stamp, their pages in `Looks::wdirty`, and looks
+/// only at those still due (a passed wait since raised the floor, `Run::look_floor`, or the look
+/// thread had not got to them). The looks were the executor's largest single item at the level
+/// load, ~5.3 ms a flip, ~13% of its thread (run -000859).
+fn look_thread_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| alone() && std::env::var("DS_NATIVE_LOOK_THREAD").ok().as_deref() != Some("0"))
+}
+
+/// The look thread's counts so far: takes handed over, windows looked at, looks (runs), the time
+/// it spent on the takes (ns), windows passed over as looked at after the stamp or under way,
+/// looks that could not tell, armed windows left to the executor, pages found written.
+static LOOK_STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+/// The look thread's host thread id (`guestprof`, `DS_PROFILE_EXEC=1`).
+pub static LOOK_TID: AtomicU32 = AtomicU32::new(0);
+
+/// How long the executor waits for a window's look under way on the look thread before it takes
+/// the window over.
+const LOOK_WAIT_MAX: Duration = Duration::from_millis(500);
+
+/// The walk hands a take's ranges and stamp to the look thread (`look_thread_on`), started at the
+/// first.
+fn look_ahead(ranges: &[(u64, u64)], stamp: u64) {
+    type Req = (Vec<(u64, u64)>, u64);
+    static TX: OnceLock<parking_lot::Mutex<std::sync::mpsc::Sender<Req>>> = OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<Req>();
+        let _ = std::thread::Builder::new().name("native-look".into()).spawn(move || look_thread(rx));
+        crate::info!("native exec: alone mode: the takes' looks of the write watch made ahead on a thread of their own as the walk lists each take (DS_NATIVE_LOOK_THREAD=0: by the executor alone)");
+        parking_lot::Mutex::new(tx)
+    });
+    let _ = tx.lock().send((ranges.to_vec(), stamp));
+}
+
+/// `look_thread_on`'s thread: each take handed over (its ranges and stamp), its windows not looked
+/// at since the stamp claimed in order and looked at by runs of neighbours (`look_run_ahead`).
+/// Windows armed (`arm_on`, the executor's), under way elsewhere or looked at after the stamp are
+/// passed over; it never waits for the executor.
+fn look_thread(rx: std::sync::mpsc::Receiver<(Vec<(u64, u64)>, u64)>) {
+    LOOK_TID.store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }, Ordering::Relaxed);
+    let l = looks();
+    let sh = look_shift();
+    let base = MARKS_BASE >> 12;
+    let end = base + (rdna::kernels::MARK_SPAN_BYTES >> 12);
+    let bw = base >> sh;
+    let run_max = if look_runs() { LOOK_RUN_MAX } else { 1 };
+    let mut wins: Vec<u64> = Vec::new();
+    let mut run: Vec<(u64, u64)> = Vec::new();
+    let mut found: Vec<u64> = Vec::new();
+    while let Ok((ranges, stamp)) = rx.recv() {
+        let t0 = Instant::now();
+        LOOK_STATS[0].fetch_add(1, Ordering::Relaxed);
+        wins.clear();
+        for &(p0, p1) in &ranges {
+            if p0 < base || p1 > end || p1 <= p0 {
+                continue;
+            }
+            wins.extend((p0 >> sh)..=((p1 - 1) >> sh));
+        }
+        wins.sort_unstable();
+        wins.dedup();
+        run.clear();
+        for k in 0..=wins.len() {
+            let mut claimed = None;
+            if let Some(&win) = wins.get(k) {
+                let i = (win - bw) as usize;
+                if l.armed[i / 64].load(Ordering::Relaxed) >> (i % 64) & 1 != 0 {
+                    LOOK_STATS[6].fetch_add(1, Ordering::Relaxed);
+                } else {
+                    loop {
+                        let v = l.looked[i].load(Ordering::Acquire);
+                        if v >= LOOKING_EXEC || v > stamp {
+                            LOOK_STATS[4].fetch_add(1, Ordering::Relaxed);
+                            break;
+                        }
+                        let c = LOOK_CLOCK.fetch_add(1, Ordering::SeqCst) + 1;
+                        if l.looked[i].compare_exchange(v, LOOKING, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                            claimed = Some((win, c));
+                            break;
+                        }
+                    }
+                }
+            }
+            let joins = claimed.is_some_and(|(win, _)| run.last().is_none_or(|&(lw, _)| lw + 1 == win) && run.len() < run_max);
+            if !joins && !run.is_empty() {
+                look_run_ahead(l, &run, &mut found);
+                run.clear();
+            }
+            if let Some(cw) = claimed {
+                run.push(cw);
+            }
+        }
+        LOOK_STATS[3].fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+}
+
+/// The look thread's look of a run of neighbouring windows it claimed ((window, clock) each): the
+/// pages found written marked in `Looks::wdirty` (all of them when the write watch cannot tell),
+/// the windows' quiet flips kept (`Run::note_look`'s), then their clocks.
+fn look_run_ahead(l: &Looks, run: &[(u64, u64)], found: &mut Vec<u64>) {
+    let sh = look_shift();
+    let bw = (MARKS_BASE >> 12) >> sh;
+    let (w0, w1) = (run[0].0 << sh, (run[run.len() - 1].0 + 1) << sh);
+    found.clear();
+    if super::ww::dirty(w0, w1, found) {
+        wdirty_mark(l, found, w0, w1);
+        LOOK_STATS[7].fetch_add(found.len() as u64, Ordering::Relaxed);
+        if ARM_IS_ON.load(Ordering::Relaxed) {
+            let now = EXEC_FLIPS.load(Ordering::Relaxed) as u32 + 1;
+            for &(win, _) in run {
+                let (q0, q1) = (win << sh, (win + 1) << sh);
+                let k = found.partition_point(|&p| p < q0);
+                let hit = k < found.len() && found[k] < q1;
+                let q = &l.quiet[(win - bw) as usize];
+                if hit || q.load(Ordering::Relaxed) == 0 {
+                    q.store(now, Ordering::Relaxed);
+                }
+            }
+        }
+    } else {
+        wdirty_all(l, w0, w1);
+        LOOK_STATS[5].fetch_add(1, Ordering::Relaxed);
+    }
+    for &(win, c) in run {
+        // (Kept only while still ours: the executor takes a window over after `LOOK_WAIT_MAX`.)
+        let _ = l.looked[(win - bw) as usize].compare_exchange(LOOKING, c, Ordering::AcqRel, Ordering::Acquire);
+    }
+    LOOK_STATS[1].fetch_add(run.len() as u64, Ordering::Relaxed);
+    LOOK_STATS[2].fetch_add(1, Ordering::Relaxed);
 }
 
 /// Pages a chunk of the takes' copy clocks holds (`Run::copied_at`): 16 MiB of the window.
@@ -3008,7 +3222,7 @@ struct TimeRep {
     /// write watch, takes, the title's reads of GPU results that waited and their microseconds, and
     /// the GPU's time in the executor's command buffers (ns), dispatches joined into runs and the
     /// runs, so far.
-    counts: [u64; 23],
+    counts: [u64; 34],
 }
 
 /// The flips among `ops`.
@@ -5308,6 +5522,9 @@ impl Front {
             }
             let at = self.stretch_start.min(self.ops.len());
             let stamp = if take_stamp_sub() { self.take_stamp } else { LOOK_CLOCK.load(Ordering::SeqCst) };
+            if look_thread_on() {
+                look_ahead(&t, stamp);
+            }
             self.ops.insert(at, Op::Take(t, stamp));
         }
         self.stretch_start = self.ops.len();
@@ -7770,8 +7987,13 @@ struct XStats {
     takes: u64,
     take_looks: u64,
     /// Passed waits that left the takes' floor (`LOOK_CLOCK`): met at the walk or by the executor's
-    /// own write of their label.
+    /// own write of their label; those that raised it.
     waits_quiet: u64,
+    waits_floor: u64,
+    /// The look thread (`look_thread_on`): windows a take found under way there and waited for,
+    /// and the time (ns).
+    look_waits: u64,
+    look_wait_ns: u64,
     /// Alone mode: waits on a label of the executor's own that passed only on the walk's value, or
     /// only on its own value held past 100 ms after its effect wrote guest memory (`passes`).
     waits_walk_only: u64,
@@ -8067,11 +8289,6 @@ struct Run {
     /// `exec_takes`: a bit a page of the map window, set once the page has been copied into the
     /// mirror by a take (before, every page a command names is copied once).
     known: Vec<u64>,
-    /// `exec_takes`: a bit a page of the window the write watch reported written and no take has
-    /// copied since; the stretch of ops (between waits and submission ends) the write watch was
-    /// last taken in for each 4 MiB window of it, and the stretch now.
-    wdirty: Vec<u64>,
-    taken: crate::gpu::fx::Map<u64, u64>,
     /// The takes' floor: `LOOK_CLOCK` at the last passed wait.
     look_floor: u64,
     /// Alone mode: each label dword the executor's CP writes set, and the timeline value of the
@@ -8093,16 +8310,13 @@ struct Run {
     win_copy: crate::gpu::fx::Map<u64, (u8, u64)>,
     /// The pages this flip's gathers wrote back (`gath_union`).
     gath_flip: Pages,
-    /// Armed windows (`arm_on`): each take window's flip (+1) when a look last found it written or
-    /// first looked at it (0: never looked at), its back-off level (`ARM_QUIET_FLIPS`), the windows
-    /// armed through the host by us (a bit each), the owners armed (refreshed every 8 rounds), the
-    /// rounds so far, whether it was on at the last flip.
-    win_quiet: Vec<u32>,
+    /// Armed windows (`arm_on`): each take window's back-off level (`ARM_QUIET_FLIPS`; its quiet
+    /// flip and its arming in `Looks`), the owners armed (refreshed every 8 rounds), the rounds so
+    /// far, whether it was on at the last flip.
     win_level: Vec<u8>,
     /// The host's answered faults at the last round, and the flip arming waits for after a brake.
     arm_faults_seen: u64,
     arm_pause_until: u64,
-    win_armed: Vec<u64>,
     arm_targets: [bool; 256],
     arm_rounds: u64,
     arm_was_on: bool,
@@ -9040,7 +9254,7 @@ impl Run {
             if (p0..p1).all(|p| p >= base && bit(&self.known, p)) {
                 state |= 1;
             }
-            if (p0..p1).any(|p| p >= base && bit(&self.wdirty, p)) {
+            if (p0..p1).any(|p| p >= base && wdirty_bit(p)) {
                 state |= 2;
             }
             let mut d = Vec::new();
@@ -9218,7 +9432,8 @@ impl Run {
         }
         let st = &self.stats;
         let x = self.ex.stats;
-        let cur = TimeRep { at: Instant::now(), flips: self.flips, queues: st.t_queues, queue_ids: st.t_queue_ids, draws: st.draws, dispatches: st.dispatches, busy: st.busy, idle: st.idle, blocked: st.blocked, wait_ns: x.wait_ns, flush_ns: x.flush_ns, sub_ns: x.submit_thread_ns, upload_bytes: x.upload_bytes, snap_bytes: st.snap_bytes, kinds: st.t_kinds, snap_apply: st.t_snap_apply, snap_marks: st.t_snap_marks, snap_wait: st.snap_wait, snaps_missed: st.snaps_missed, frame_wait: st.t_frame_wait, full_barriers: x.full_barriers, light_barriers: x.light_barriers, draw_parts: st.draw_parts, take_parts: st.take_parts, counts: [x.passes, x.indirect, x.guarded, st.take_looks, st.takes, ALONE_READ_WAITS[0].load(Ordering::Relaxed), ALONE_READ_WAITS[1].load(Ordering::Relaxed), x.gpu_busy_ns, x.run_dispatches, x.runs, x.run_breaks, st.waits_quiet, super::shadow::WALK_WAITS[0].load(Ordering::Relaxed), super::shadow::WALK_WAITS[1].load(Ordering::Relaxed), super::shadow::REUSED[0].load(Ordering::Relaxed), super::shadow::REUSED[1].load(Ordering::Relaxed), st.chunk_flushes, x.batch_why[0], x.batch_why[1], x.batch_why[2], x.batch_why[3], x.batch_why[4], x.ring_copied_bytes] };
+        let ls = |i: usize| LOOK_STATS[i].load(Ordering::Relaxed);
+        let cur = TimeRep { at: Instant::now(), flips: self.flips, queues: st.t_queues, queue_ids: st.t_queue_ids, draws: st.draws, dispatches: st.dispatches, busy: st.busy, idle: st.idle, blocked: st.blocked, wait_ns: x.wait_ns, flush_ns: x.flush_ns, sub_ns: x.submit_thread_ns, upload_bytes: x.upload_bytes, snap_bytes: st.snap_bytes, kinds: st.t_kinds, snap_apply: st.t_snap_apply, snap_marks: st.t_snap_marks, snap_wait: st.snap_wait, snaps_missed: st.snaps_missed, frame_wait: st.t_frame_wait, full_barriers: x.full_barriers, light_barriers: x.light_barriers, draw_parts: st.draw_parts, take_parts: st.take_parts, counts: [x.passes, x.indirect, x.guarded, st.take_looks, st.takes, ALONE_READ_WAITS[0].load(Ordering::Relaxed), ALONE_READ_WAITS[1].load(Ordering::Relaxed), x.gpu_busy_ns, x.run_dispatches, x.runs, x.run_breaks, st.waits_quiet, super::shadow::WALK_WAITS[0].load(Ordering::Relaxed), super::shadow::WALK_WAITS[1].load(Ordering::Relaxed), super::shadow::REUSED[0].load(Ordering::Relaxed), super::shadow::REUSED[1].load(Ordering::Relaxed), st.chunk_flushes, x.batch_why[0], x.batch_why[1], x.batch_why[2], x.batch_why[3], x.batch_why[4], x.ring_copied_bytes, st.look_waits, st.look_wait_ns, st.waits_floor, ls(0), ls(2), ls(1), ls(3), ls(7), ls(4), ls(6), ls(5)] };
         if let Some(p) = self.last_rep {
             let fl = cur.flips.saturating_sub(p.flips).max(1) as f64;
             let secs = (cur.at - p.at).as_secs_f64();
@@ -9294,6 +9509,7 @@ impl Run {
             );
             let per = |i: usize| cur.counts[i].saturating_sub(p.counts[i]) as f64 / fl;
             crate::info!("native exec: a flip's work in the last {} flips: {:.0} rendering instances begun, {:.0} indirect commands ({:.0} through the guard pass), {:.0} looks of the write watch for {:.0} takes ({:.0} passed waits left the looks as they were); the title's reads of GPU results waited {:.1} times for {:.1} ms, and for the walk {:.1} times for {:.1} ms; the GPU busy {:.1} ms in its command buffers; {:.0} dispatches joined into {:.0} runs ({:.1} begun anew for words an earlier dispatch of the run writes); the walk's records {:.0} reused, {:.0} written; command buffers handed to the GPU early {:.1}; batches of draws begun with none open {:.0}, in a new command buffer {:.0}, for a barrier {:.0}, for other targets {:.0}, after draws writing memory {:.0}; the records' ring copied to video memory {:.2} MiB", fl as u64, per(0), per(1), per(2), per(3), per(4), per(11), per(5), per(6) / 1e3, per(12), per(13) / 1e3, per(7) / 1e6, per(8), per(9), per(10), per(14), per(15), per(16), per(17), per(18), per(19), per(20), per(21), per(22) / 1048576.0);
+            crate::info!("native exec: the takes' looks, a flip in the last {} flips: {:.1} passed waits raised the takes' floor; the executor waited {:.1} times for looks under way on the look thread ({:.2} ms); the look thread{}: {:.0} takes handed over, {:.0} looks over {:.0} windows ({:.0} pages found written, {:.1} looks that could not tell), {:.0} windows passed over as looked at after the take's stamp or under way, {:.0} armed ones left to the executor, busy {:.2} ms", fl as u64, per(25), per(23), per(24) / 1e6, if look_thread_on() { "" } else { " (off)" }, per(26), per(27), per(28), per(30), per(33), per(31), per(32), per(29) / 1e6);
             {
                 let w = self.ex.stats.barrier_why;
                 let all = self.ex.stats.full_barriers.max(1) as f64;
@@ -9714,9 +9930,7 @@ impl Run {
             self.known = vec![0u64; words];
         }
         self.stats.takes += 1;
-        if self.wdirty.len() != words {
-            self.wdirty = vec![0u64; words];
-        }
+        let l = looks();
         let mut pages: Vec<u64> = Vec::new();
         // (The write watch taken once a 4 MiB window a stretch of ops, its pages kept in `wdirty`:
         // taken for every command's range, ~14,000 a flip, the takes cost ~480 ms a flip, run
@@ -9726,63 +9940,96 @@ impl Run {
         // look a window was ~9% of the executor's thread in heavy views, run -020852, most of it
         // each look's own cost, a lock, the query and its bookkeeping.)
         let sh = look_shift();
-        let mut due: Vec<u64> = Vec::new();
+        let bw = base >> sh;
+        let mut wins: Vec<u64> = Vec::new();
         for &(p0, p1) in &ranges {
             if p0 < base || p1 > base + 64 * words as u64 || p1 <= p0 {
                 continue;
             }
-            for win in (p0 >> sh)..=((p1 - 1) >> sh) {
-                if self.taken.get(&win).is_some_and(|&s| s > req) {
+            wins.extend((p0 >> sh)..=((p1 - 1) >> sh));
+        }
+        wins.sort_unstable();
+        wins.dedup();
+        // (Each window's last look, `Looks::looked`: one after `req` has its pages in `wdirty`
+        // already; one under way on the look thread is waited for, its pages coming with it;
+        // otherwise the window is claimed and looked at here, with the clock at its claim.)
+        let mut due: Vec<(u64, u64)> = Vec::new();
+        for &win in &wins {
+            let i = (win - bw) as usize;
+            let mut waited: Option<Instant> = None;
+            let mut spins = 0u32;
+            loop {
+                let v = l.looked[i].load(Ordering::Acquire);
+                if v == LOOKING {
+                    let t = *waited.get_or_insert_with(Instant::now);
+                    if t.elapsed() > LOOK_WAIT_MAX {
+                        let c = LOOK_CLOCK.fetch_add(1, Ordering::SeqCst) + 1;
+                        if l.looked[i].compare_exchange(LOOKING, LOOKING_EXEC, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                            static WARNED: AtomicBool = AtomicBool::new(false);
+                            if !WARNED.swap(true, Ordering::Relaxed) {
+                                crate::warn!("native exec: the look thread's look of window {:#x} still under way after {} ms: taken over by the executor", win << sh << 12, LOOK_WAIT_MAX.as_millis());
+                            }
+                            due.push((win, c));
+                            break;
+                        }
+                        continue;
+                    }
+                    spins += 1;
+                    if spins < 4096 {
+                        std::hint::spin_loop();
+                    } else {
+                        std::thread::yield_now();
+                    }
                     continue;
                 }
-                self.taken.insert(win, LOOK_CLOCK.fetch_add(1, Ordering::SeqCst) + 1);
-                due.push(win);
+                if v > req && v != LOOKING_EXEC {
+                    break;
+                }
+                let c = LOOK_CLOCK.fetch_add(1, Ordering::SeqCst) + 1;
+                if l.looked[i].compare_exchange(v, LOOKING_EXEC, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                    due.push((win, c));
+                    break;
+                }
+            }
+            if let Some(t) = waited {
+                self.stats.look_waits += 1;
+                self.stats.look_wait_ns += t.elapsed().as_nanos() as u64;
             }
         }
-        due.sort_unstable();
-        due.dedup();
         // (Armed windows: a window whose pages are all still armed was not written since it was
         // armed and looked at once more, `arm_on`.)
         if self.arm_was_on && !due.is_empty() {
             let mut kept = Vec::with_capacity(due.len());
-            for &win in &due {
+            for &(win, c) in &due {
                 if self.win_is_armed(win) {
                     if crate::hosted::all_armed(win << sh << 12, 1u64 << sh << 12) {
                         self.stats.looks_passed += 1;
+                        l.looked[(win - bw) as usize].store(c, Ordering::Release);
                         continue;
                     }
                     self.win_set_armed(win, false);
                     if let Some(i) = Self::arm_index(win) {
-                        self.win_quiet[i] = self.flips as u32 + 1;
+                        l.quiet[i].store(self.flips as u32 + 1, Ordering::Relaxed);
                         self.win_level[i] = (self.win_level[i] + 1).min(ARM_LEVEL_MAX);
                     }
                     self.stats.arms_lost += 1;
                 }
-                kept.push(win);
+                kept.push((win, c));
             }
             due = kept;
         }
         let tk1 = Tick::now();
         self.stats.take_parts[0] += tk1 - tk0;
         let run_max = if look_runs() { LOOK_RUN_MAX } else { 1 };
-        // (`look_gap`: windows due a few apart looked at in one query, those between them with them.)
-        let gap = if look_runs() { look_gap() } else { 0 };
-        let mut i = 0;
-        while i < due.len() {
-            let mut j = i + 1;
-            while j < due.len() && due[j] <= due[j - 1] + 1 + gap && ((due[j] - due[i]) as usize) < run_max {
+        let mut k = 0;
+        let mut w = Vec::new();
+        while k < due.len() {
+            let mut j = k + 1;
+            while j < due.len() && due[j].0 == due[j - 1].0 + 1 && j - k < run_max {
                 j += 1;
             }
-            let (w0, w1) = ((due[i] << sh).max(base), ((due[j - 1] + 1) << sh).min(base + 64 * words as u64));
-            if gap > 0 {
-                for k in i + 1..j {
-                    for win in due[k - 1] + 1..due[k] {
-                        self.taken.insert(win, LOOK_CLOCK.fetch_add(1, Ordering::SeqCst) + 1);
-                    }
-                }
-            }
-            i = j;
-            let mut w = Vec::new();
+            let (w0, w1) = ((due[k].0 << sh).max(base), ((due[j - 1].0 + 1) << sh).min(base + 64 * words as u64));
+            w.clear();
             if super::ww::dirty(w0, w1, &mut w) {
                 if self.arm_was_on {
                     self.note_look(w0, w1, &w);
@@ -9799,20 +10046,17 @@ impl Run {
                     e[5] += again as u64;
                     e[6] += (again && !w.is_empty()) as u64;
                 }
-                for p in w {
-                    if p >= w0 && p < w1 {
-                        let i = (p - base) as usize;
-                        self.wdirty[i / 64] |= 1 << (i % 64);
-                    }
-                }
+                wdirty_mark(l, &w, w0, w1);
             } else {
-                for p in w0..w1 {
-                    let i = (p - base) as usize;
-                    self.wdirty[i / 64] |= 1 << (i % 64);
-                }
+                wdirty_all(l, w0, w1);
                 self.stats.take_untold += 1;
             }
             self.stats.take_looks += 1;
+            // (The windows' clocks once their pages are in `wdirty`.)
+            for &(win, c) in &due[k..j] {
+                l.looked[(win - bw) as usize].store(c, Ordering::Release);
+            }
+            k = j;
         }
         let tk2 = Tick::now();
         self.stats.take_parts[1] += tk2 - tk1;
@@ -9827,7 +10071,7 @@ impl Run {
                 let (wi, bit) = (i / 64, i % 64);
                 let n = (64 - bit as u64).min(p1 - p);
                 let m = if n == 64 { u64::MAX } else { ((1u64 << n) - 1) << bit };
-                let mut want = (self.wdirty[wi] | !self.known[wi]) & m;
+                let mut want = (l.wdirty[wi].load(Ordering::Acquire) | !self.known[wi]) & m;
                 while want != 0 {
                     let b = want.trailing_zeros() as u64;
                     pages.push(base + (wi as u64) * 64 + b);
@@ -9854,7 +10098,7 @@ impl Run {
                     let i = (p - base) as usize;
                     let mut d = Vec::new();
                     let marked = super::ww::peek(p, p + 1, &mut d) && !d.is_empty();
-                    check.push((p, self.known[i / 64] & (1 << (i % 64)) != 0, self.wdirty[i / 64] & (1 << (i % 64)) != 0, marked));
+                    check.push((p, self.known[i / 64] & (1 << (i % 64)) != 0, wdirty_bit(p), marked));
                 }
             }
         }
@@ -9885,15 +10129,27 @@ impl Run {
             }
         }
         let c = LOOK_CLOCK.load(Ordering::SeqCst);
+        // (Their written marks cleared a word at a time: a look on the look thread marking one of
+        // them again meanwhile is fine, the copies read the page later, on the GPU or below.)
+        let (mut cw, mut cm) = (usize::MAX, 0u64);
         for &p in &pages {
             let i = (p - base) as usize;
             self.known[i / 64] |= 1 << (i % 64);
-            self.wdirty[i / 64] &= !(1 << (i % 64));
+            if i / 64 != cw {
+                if cm != 0 {
+                    l.wdirty[cw].fetch_and(!cm, Ordering::AcqRel);
+                }
+                (cw, cm) = (i / 64, 0);
+            }
+            cm |= 1 << (i % 64);
             let (ci, k) = (i / COPY_CHUNK, i % COPY_CHUNK);
             if self.copied_at.len() <= ci {
                 self.copied_at.resize_with(ci + 1, || None);
             }
             self.copied_at[ci].get_or_insert_with(|| vec![0u64; COPY_CHUNK].into_boxed_slice())[k] = c;
+        }
+        if cm != 0 {
+            l.wdirty[cw].fetch_and(!cm, Ordering::AcqRel);
         }
         let tk3 = Tick::now();
         self.stats.take_parts[2] += tk3 - tk2;
@@ -10205,17 +10461,16 @@ impl Run {
     }
 
     fn win_is_armed(&self, win: u64) -> bool {
-        Self::arm_index(win).is_some_and(|i| self.win_armed.get(i / 64).is_some_and(|w| w >> (i % 64) & 1 != 0))
+        Self::arm_index(win).is_some_and(|i| looks().armed[i / 64].load(Ordering::Relaxed) >> (i % 64) & 1 != 0)
     }
 
     fn win_set_armed(&mut self, win: u64, on: bool) {
         if let Some(i) = Self::arm_index(win) {
-            if let Some(w) = self.win_armed.get_mut(i / 64) {
-                if on {
-                    *w |= 1 << (i % 64);
-                } else {
-                    *w &= !(1 << (i % 64));
-                }
+            let w = &looks().armed[i / 64];
+            if on {
+                w.fetch_or(1 << (i % 64), Ordering::Relaxed);
+            } else {
+                w.fetch_and(!(1 << (i % 64)), Ordering::Relaxed);
             }
         }
     }
@@ -10227,8 +10482,8 @@ impl Run {
         let base_win = (MARKS_BASE >> 12) >> sh;
         let now = self.flips as u32 + 1;
         let mut runs: Vec<(u64, u64)> = Vec::new();
-        for (wi, w) in self.win_armed.iter_mut().enumerate() {
-            let mut m = std::mem::take(w);
+        for (wi, w) in looks().armed.iter().enumerate() {
+            let mut m = w.swap(0, Ordering::Relaxed);
             while m != 0 {
                 let b = m.trailing_zeros() as u64;
                 m &= m - 1;
@@ -10244,9 +10499,7 @@ impl Run {
             self.stats.disarms += w1 - w0;
             for win in w0..w1 {
                 if let Some(i) = Self::arm_index(win) {
-                    if let Some(q) = self.win_quiet.get_mut(i) {
-                        *q = now;
-                    }
+                    looks().quiet[i].store(now, Ordering::Relaxed);
                 }
             }
         }
@@ -10255,7 +10508,7 @@ impl Run {
     /// Armed windows: a look over pages [w0, w1) found `written` (sorted pages): each window's quiet
     /// count kept.
     fn note_look(&mut self, w0: u64, w1: u64, written: &[u64]) {
-        if self.win_quiet.is_empty() {
+        if !self.arm_was_on {
             return;
         }
         let sh = look_shift();
@@ -10265,10 +10518,9 @@ impl Run {
             let k = written.partition_point(|&p| p < p0);
             let hit = k < written.len() && written[k] < p1;
             let now = self.flips as u32 + 1;
-            if let Some(q) = self.win_quiet.get_mut(i) {
-                if hit || *q == 0 {
-                    *q = now;
-                }
+            let q = &looks().quiet[i];
+            if hit || q.load(Ordering::Relaxed) == 0 {
+                q.store(now, Ordering::Relaxed);
             }
         }
     }
@@ -10280,8 +10532,9 @@ impl Run {
         if !arm_on() {
             if self.arm_was_on {
                 self.arm_was_on = false;
+                ARM_IS_ON.store(false, Ordering::Relaxed);
                 self.disarm_all();
-                self.win_quiet.iter_mut().for_each(|q| *q = 0);
+                looks().quiet.iter().for_each(|q| q.store(0, Ordering::Relaxed));
                 self.win_level.iter_mut().for_each(|l| *l = 0);
                 crate::info!("native exec: armed windows off: {} disarmed", self.stats.disarms);
             }
@@ -10289,12 +10542,12 @@ impl Run {
         }
         let sh = look_shift();
         let nwin = ((rdna::kernels::MARK_SPAN_BYTES >> 12) >> sh) as usize;
+        let l = looks();
         if !self.arm_was_on {
             self.arm_was_on = true;
-            if self.win_quiet.len() != nwin {
-                self.win_quiet = vec![0u32; nwin];
+            ARM_IS_ON.store(true, Ordering::Relaxed);
+            if self.win_level.len() != nwin {
                 self.win_level = vec![0u8; nwin];
-                self.win_armed = vec![0u64; nwin.div_ceil(64)];
             }
             crate::info!("native exec: armed windows on");
         }
@@ -10303,7 +10556,7 @@ impl Run {
         if arm_cpu_on() != self.arm_cpu_was {
             self.arm_cpu_was = arm_cpu_on();
             self.disarm_all();
-            self.win_quiet.iter_mut().for_each(|q| *q = 0);
+            l.quiet.iter().for_each(|q| q.store(0, Ordering::Relaxed));
             self.win_level.iter_mut().for_each(|l| *l = 0);
             self.arm_rounds = 0;
         }
@@ -10330,7 +10583,7 @@ impl Run {
                 let mut r: Vec<(u64, u64)> = self.stats.arm_fault_rip.drain().collect();
                 r.sort_by_key(|e| std::cmp::Reverse(e.1));
                 let n: u64 = o.iter().map(|e| e.1).sum();
-                crate::info!("native exec: armed windows' faults in the last 640 flips: {n}, at most {} in a round of 16 ({}armed now {}); by owner: {}; by instruction: {}", std::mem::take(&mut self.stats.arm_fault_peak), if whole { "" } else { "the ring overflowed, " }, self.win_armed.iter().map(|w| w.count_ones()).sum::<u32>(), o.iter().take(10).map(|(k, c)| format!("{} {c}", names.get(k).cloned().unwrap_or_else(|| format!("owner {k}")))).collect::<Vec<_>>().join(", "), r.iter().take(16).map(|(k, c)| format!("{} {c}", if (crate::mem::GUEST_BASE..crate::mem::GUEST_END).contains(k) { crate::exception::describe_guest(*k) } else { crate::exception::host_symbol(*k) })).collect::<Vec<_>>().join(", "));
+                crate::info!("native exec: armed windows' faults in the last 640 flips: {n}, at most {} in a round of 16 ({}armed now {}); by owner: {}; by instruction: {}", std::mem::take(&mut self.stats.arm_fault_peak), if whole { "" } else { "the ring overflowed, " }, l.armed.iter().map(|w| w.load(Ordering::Relaxed).count_ones()).sum::<u32>(), o.iter().take(10).map(|(k, c)| format!("{} {c}", names.get(k).cloned().unwrap_or_else(|| format!("owner {k}")))).collect::<Vec<_>>().join(", "), r.iter().take(16).map(|(k, c)| format!("{} {c}", if (crate::mem::GUEST_BASE..crate::mem::GUEST_END).contains(k) { crate::exception::describe_guest(*k) } else { crate::exception::host_symbol(*k) })).collect::<Vec<_>>().join(", "));
             }
         }
         if df > arm_brake() {
@@ -10360,8 +10613,8 @@ impl Run {
         let mut runs: Vec<(u64, u64)> = Vec::new();
         let now = self.flips as u32 + 1;
         for i in 0..nwin {
-            let q = self.win_quiet[i];
-            if q == 0 || now.saturating_sub(q) < ARM_QUIET_FLIPS << self.win_level[i] || self.win_armed[i / 64] >> (i % 64) & 1 != 0 {
+            let q = l.quiet[i].load(Ordering::Relaxed);
+            if q == 0 || now.saturating_sub(q) < ARM_QUIET_FLIPS << self.win_level[i] || l.armed[i / 64].load(Ordering::Relaxed) >> (i % 64) & 1 != 0 {
                 continue;
             }
             let win = base_win + i as u64;
@@ -10378,7 +10631,7 @@ impl Run {
             if !readable(a, n) {
                 for win in w0..w1 {
                     if let Some(i) = Self::arm_index(win) {
-                        self.win_quiet[i] = now;
+                        l.quiet[i].store(now, Ordering::Relaxed);
                     }
                 }
                 continue;
@@ -10400,7 +10653,7 @@ impl Run {
                             let k = w.partition_point(|&p| p < q0);
                             if k < w.len() && w[k] < q1 {
                                 if let Some(i) = Self::arm_index(win) {
-                                    self.win_quiet[i] = now;
+                                    l.quiet[i].store(now, Ordering::Relaxed);
                                     self.win_level[i] = (self.win_level[i] + 1).min(ARM_LEVEL_MAX);
                                 }
                             }
@@ -10408,14 +10661,12 @@ impl Run {
                     }
                     let base = MARKS_BASE >> 12;
                     let words = ((rdna::kernels::MARK_SPAN_BYTES >> 12) / 64) as usize;
-                    if self.wdirty.len() == words {
-                        let list: Vec<u64> = if told { w } else { (p0..p1).collect() };
-                        for p in list {
-                            if p >= base && p < base + 64 * words as u64 {
-                                let i = (p - base) as usize;
-                                self.wdirty[i / 64] |= 1 << (i % 64);
-                                self.stats.arm_late_pages += 1;
-                            }
+                    let list: Vec<u64> = if told { w } else { (p0..p1).collect() };
+                    for p in list {
+                        if p >= base && p < base + 64 * words as u64 {
+                            let i = (p - base) as usize;
+                            l.wdirty[i / 64].fetch_or(1 << (i % 64), Ordering::AcqRel);
+                            self.stats.arm_late_pages += 1;
                         }
                     }
                 }
@@ -10423,7 +10674,7 @@ impl Run {
                     self.stats.arm_fails += 1;
                     for win in w0..w1 {
                         if let Some(i) = Self::arm_index(win) {
-                            self.win_quiet[i] = now;
+                            l.quiet[i].store(now, Ordering::Relaxed);
                         }
                     }
                     if self.stats.arm_fails <= 8 {
@@ -10847,6 +11098,7 @@ impl Run {
                 if quiet {
                     self.stats.waits_quiet += 1;
                 } else {
+                    self.stats.waits_floor += 1;
                     self.look_floor = LOOK_CLOCK.fetch_add(1, Ordering::SeqCst) + 1;
                 }
                 if super::shadow::TIMELINE_ON.load(Ordering::Relaxed) {
@@ -10902,6 +11154,7 @@ impl Run {
                 let mut tp = [Duration::ZERO; 8];
                 self.stats.subs_in_frame = 0;
                 self.flips += 1;
+                EXEC_FLIPS.store(self.flips, Ordering::Relaxed);
                 // (An A/B phase ended by a switch change: its flips, the GPU's busy time and the
                 // executor's a flip.)
                 let g = SWITCH_GEN.load(Ordering::Relaxed);
@@ -10915,7 +11168,7 @@ impl Run {
                 }
                 self.arm_flip();
                 if self.flips % 600 == 0 && self.stats.arms > 0 {
-                    let armed: u32 = self.win_armed.iter().map(|w| w.count_ones()).sum();
+                    let armed: u32 = looks().armed.iter().map(|w| w.load(Ordering::Relaxed).count_ones()).sum();
                     crate::info!("native exec: armed windows: {} armed now ({} MiB); so far {} looks passed over, {} windows armed, {} arms failed, {} armed windows looked at again (a CPU write or a disarm), {} disarmed (switch-offs and brakes), {} brakes, {} pages found written right after arming; {} labels put back over takes' copies", armed, (armed as u64) << (look_shift() + 12) >> 20, self.stats.looks_passed, self.stats.arms, self.stats.arm_fails, self.stats.arms_lost, self.stats.disarms, self.stats.arm_brakes, self.stats.arm_late_pages, self.stats.label_overlays);
                 }
                 self.stats.gath_union += self.gath_flip.len();
@@ -13308,7 +13561,7 @@ fn run(rx: Receiver<Msg>) {
             Err(e) => crate::warn!("native exec: alone mode: no written-bit map ({e}): ranges written back as before"),
         }
     }
-    let mut r = Run { wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), gath_lanes: VecDeque::new(), dma_dirty: Pages::default(), imports: None, known: Vec::new(), wdirty: Vec::new(), taken: Default::default(), look_floor: 0, label_due: Default::default(), pending_labels: BTreeMap::new(), label_rel: Default::default(), win_copy: Default::default(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), ab_phase: (0, 0, 0, Duration::ZERO), chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new(), win_quiet: Vec::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, win_armed: Vec::new(), arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false };
+    let mut r = Run { wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), gath_lanes: VecDeque::new(), dma_dirty: Pages::default(), imports: None, known: Vec::new(), look_floor: 0, label_due: Default::default(), pending_labels: BTreeMap::new(), label_rel: Default::default(), win_copy: Default::default(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), ab_phase: (0, 0, 0, Duration::ZERO), chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false };
     // (The pipelines kept from earlier runs started on the prebuild workers, NATIVE-DESIGN.md 8.1;
     // not with the translator's probe, whose spec they lack.)
     if alone() && prebuild_on() && super::prep::on() && probe_spec().is_none() {

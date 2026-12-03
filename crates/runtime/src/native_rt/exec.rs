@@ -4475,8 +4475,25 @@ impl RecRef {
     }
 
     /// The words to place and record: the changed copy, the record's own where nothing else holds
-    /// it, else copied into `buf` (a buffer the executor keeps, `Run::rec_bufs`).
-    fn into_vec_in(self, mut buf: Vec<u32>) -> Vec<u32> {
+    /// it, else copied into `buf` (a buffer the executor keeps, `Run::rec_bufs`). With a grave
+    /// (`Run::grave`): the changed copy, else the words copied into `buf`, and the shared record
+    /// left to the grave, so the executor's thread frees none of the walk's allocations. (Their
+    /// drops here, blocks of other threads', made `into_vec_in` and `place` ~15% of the
+    /// executor's busy time at the level load, mimalloc's frees 8.8%, run -144437; with the grave
+    /// ~8% and 1.4%, run -154850.)
+    fn into_vec_in(self, mut buf: Vec<u32>, grave: Option<&mut Vec<std::sync::Arc<super::shadow::PreRec>>>) -> Vec<u32> {
+        if let Some(g) = grave {
+            let v = match self.own {
+                Some(v) => v,
+                None => {
+                    buf.clear();
+                    buf.extend_from_slice(&self.pre.rec);
+                    buf
+                }
+            };
+            g.push(self.pre);
+            return v;
+        }
         match self.own {
             Some(v) => v,
             None => match std::sync::Arc::try_unwrap(self.pre) {
@@ -4489,6 +4506,16 @@ impl RecRef {
             },
         }
     }
+}
+
+/// Records gathered before they go to the grave's thread (`Run::grave_flush`; at every flip too).
+const GRAVE_BATCH: usize = 512;
+
+/// `DS_NATIVE_GRAVE=0`: the records the executor is done with dropped on its thread
+/// (`RecRef::into_vec_in`), as before 2026-12-03.
+fn grave_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_GRAVE").ok().as_deref() != Some("0"))
 }
 
 /// A dispatch as the executor runs it.
@@ -8760,6 +8787,10 @@ struct Run {
     prev_draw: bool,
     /// The buffers shared records are placed in (`RecRef::into_vec_in`): a draw's two stages.
     rec_bufs: [Vec<u32>; 2],
+    /// Records the executor is done with (`RecRef::into_vec_in`), sent to be dropped on a thread
+    /// of their own (`grave_flush`); `DS_NATIVE_GRAVE=0`: dropped here.
+    grave: Vec<std::sync::Arc<super::shadow::PreRec>>,
+    grave_tx: Option<std::sync::mpsc::Sender<Vec<std::sync::Arc<super::shadow::PreRec>>>>,
     blocked: HashMap<u32, Instant>,
     flips: u64,
     /// Flips received (in submissions, run or not).
@@ -11835,6 +11866,7 @@ impl Run {
                     // memory pressure at the load's ~1-3 flips a second every texture looked unused
                     // between two frames: ~20 GiB given back and filled again, run -173719.)
                     self.img.now = self.flips;
+                    self.grave_flush();
                     // (The title's flip this one is, the numbering the comparison and the traces'
                     // `_FROM` switches use: the executor's own count runs ~1,500 behind it.)
                     // (Alone mode, no comparison: the flips carry no tag, the executor's own count.)
@@ -12429,6 +12461,30 @@ impl Run {
         (vclasses, pclasses.unwrap_or_default())
     }
 
+    /// The records gathered (`grave`) sent to the grave's thread (made at the first), which drops
+    /// them there; where it cannot be made, here.
+    fn grave_flush(&mut self) {
+        if self.grave.is_empty() {
+            return;
+        }
+        let batch = std::mem::replace(&mut self.grave, Vec::with_capacity(GRAVE_BATCH));
+        if self.grave_tx.is_none() {
+            let (tx, rx) = std::sync::mpsc::channel::<Vec<std::sync::Arc<super::shadow::PreRec>>>();
+            let made = std::thread::Builder::new().name("native-grave".into()).spawn(move || {
+                while let Ok(b) = rx.recv() {
+                    drop(b);
+                }
+            });
+            if made.is_err() {
+                return;
+            }
+            self.grave_tx = Some(tx);
+        }
+        if let Some(tx) = &self.grave_tx {
+            let _ = tx.send(batch);
+        }
+    }
+
     fn image_classes(&self, layout: &rdna::translate::native::Layout, rec: &[u32]) -> Vec<(usize, rdna::translate::NumClass)> {
         use rdna::translate::native::HandleKind as H;
         layout
@@ -12991,7 +13047,7 @@ impl Run {
                 }
             }
         }
-        let mut rec = d.rec.into_vec_in(std::mem::take(&mut self.rec_bufs[0]));
+        let mut rec = d.rec.into_vec_in(std::mem::take(&mut self.rec_bufs[0]), grave_on().then_some(&mut self.grave));
         let t0 = Tick::now();
         self.ex.place(d.w, &d.prog.plan, &mut rec)?;
         let t1 = Tick::now();
@@ -13071,6 +13127,9 @@ impl Run {
         self.ex.when = None;
         self.ex.rec_loads[0].clear();
         self.rec_bufs[0] = rec;
+        if self.grave.len() >= GRAVE_BATCH {
+            self.grave_flush();
+        }
         r?;
         self.stats.t_record += t2.elapsed();
         self.stats.dispatches += 1;
@@ -13261,14 +13320,14 @@ impl Run {
         // (A draw whose stages store ends the batch of draws it joins, `Exec::draw_writes`.)
         let writes = d.vs.0.plan.resources.iter().any(|r| r.written) || d.ps.as_ref().is_some_and(|x| x.0.plan.resources.iter().any(|r| r.written));
         let t_key = Tick::now();
-        let mut vrec = d.vs.2.into_vec_in(std::mem::take(&mut self.rec_bufs[0]));
+        let mut vrec = d.vs.2.into_vec_in(std::mem::take(&mut self.rec_bufs[0]), grave_on().then_some(&mut self.grave));
         self.ex.place(d.vs.1, &d.vs.0.plan, &mut vrec)?;
         if !d.vs.0.layout.handles.is_empty() {
             self.img.prepare(&mut self.ex, &d.vs.0.layout, &vrec, d.vs.0.hash).map_err(|e| format!("vs {:016x}: its images: {e}", d.vs.0.hash))?;
         }
         let prec = match d.ps {
             Some((prog, w, rec)) => {
-                let mut rec = rec.into_vec_in(std::mem::take(&mut self.rec_bufs[1]));
+                let mut rec = rec.into_vec_in(std::mem::take(&mut self.rec_bufs[1]), grave_on().then_some(&mut self.grave));
                 self.ex.place(w, &prog.plan, &mut rec)?;
                 if !prog.layout.handles.is_empty() {
                     self.img.prepare(&mut self.ex, &prog.layout, &rec, prog.hash).map_err(|e| format!("ps {:016x}: its images: {e}", prog.hash))?;
@@ -13437,6 +13496,9 @@ impl Run {
         self.rec_bufs[0] = vrec;
         if let Some((rec, _)) = prec {
             self.rec_bufs[1] = rec;
+        }
+        if self.grave.len() >= GRAVE_BATCH {
+            self.grave_flush();
         }
         self.stats.draws += 1;
         self.stats.t_draws += t0.elapsed();
@@ -14110,7 +14172,7 @@ fn run(rx: Receiver<Msg>) {
             Err(e) => crate::warn!("native exec: alone mode: no written-bit map ({e}): ranges written back as before"),
         }
     }
-    let mut r = Run { wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), gath_lanes: VecDeque::new(), dma_dirty: Pages::default(), imports: None, known: Vec::new(), look_floor: 0, label_due: Default::default(), pending_labels: BTreeMap::new(), label_rel: Default::default(), win_copy: Default::default(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), ab_phase: (0, 0, 0, Duration::ZERO), chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new() };
+    let mut r = Run { wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), gath_lanes: VecDeque::new(), dma_dirty: Pages::default(), imports: None, known: Vec::new(), look_floor: 0, label_due: Default::default(), pending_labels: BTreeMap::new(), label_rel: Default::default(), win_copy: Default::default(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), ab_phase: (0, 0, 0, Duration::ZERO), chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), grave: Vec::new(), grave_tx: None, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new() };
     // (The pipelines kept from earlier runs started on the prebuild workers, NATIVE-DESIGN.md 8.1;
     // not with the translator's probe, whose spec they lack.)
     if alone() && prebuild_on() && super::prep::on() && probe_spec().is_none() {

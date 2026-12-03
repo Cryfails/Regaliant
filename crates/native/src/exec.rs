@@ -1328,6 +1328,10 @@ pub struct Exec {
     st_size: u64,
     l1_timeline: vk::Semaphore,
     l1_value: u64,
+    /// Each lane's timeline value last seen passed (`wait_ring`): a ring's mark at or below it
+    /// is not asked of the driver again. After a ring's wrap every record placed met its lap's
+    /// mark and asked (`wait_ring` ~2% of the executor's busy time, runs -144437 and -144610).
+    tl_done: [u64; 2],
     l1_in_flight: VecDeque<(u64, Vec<vk::CommandBuffer>, Vec<u64>)>,
     /// Each lane's next submission's wait on the other lane's timeline (`lane_wait`, and in the
     /// serial form every change of lane), and the lane-1 value lane 0's submissions have waited
@@ -1432,7 +1436,7 @@ impl Exec {
         let period = unsafe { gpu.instance.get_physical_device_properties(gpu.pdev) }.limits.timestamp_period as f64;
         let tq = unsafe { gpu.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2 * TQ_PAIRS), None) }.ok().map(|p| (p, period));
         let rc = defer::Recorder::new(gpu.device.clone(), gpu.cond.clone(), gpu.ckpt.clone(), gpu.marker.clone());
-        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, marks_open: Vec::new(), light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: RING_BYTES, st_base: 0, st_size: STAGING_BYTES, l1_timeline: vk::Semaphore::null(), l1_value: 0, l1_in_flight: VecDeque::new(), waits: [None, None], waited_l1: 0, waited_sub: [0, 0], marked_since: [false, false], mdi_last_sig: 0, ring_vram, ring_dev, ring_copied: 0, ring_pending: Vec::new(), wbc: None, wbc_on: false, sub: None, join, bind_waited: [0, 0], rc, defer: false })
+        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, marks_open: Vec::new(), light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: RING_BYTES, st_base: 0, st_size: STAGING_BYTES, l1_timeline: vk::Semaphore::null(), l1_value: 0, tl_done: [0; 2], l1_in_flight: VecDeque::new(), waits: [None, None], waited_l1: 0, waited_sub: [0, 0], marked_since: [false, false], mdi_last_sig: 0, ring_vram, ring_dev, ring_copied: 0, ring_pending: Vec::new(), wbc: None, wbc_on: false, sub: None, join, bind_waited: [0, 0], rc, defer: false })
     }
 
     /// The pipeline of a program for these group size, RSRC2 and wave size
@@ -1609,6 +1613,7 @@ impl Exec {
             let pool = vkr(unsafe { self.gpu.device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(cfam).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }, "lane 1's command pool")?;
             let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
             self.l1_timeline = vkr(unsafe { self.gpu.device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None) }, "lane 1's timeline")?;
+            self.tl_done[1] = 0;
             // (The rings split: lane 0 keeps their first halves, from a new lap if its head is past
             // them; lane 1 takes the second halves, with marks of its own timeline, once lane 0's
             // work that may still read them is done: once a run.)
@@ -3087,13 +3092,21 @@ impl Exec {
     fn wait_ring(&mut self, v: u64) -> Result<(), String> {
         // (A lane's ring regions hold its own timeline's values.)
         let tl = if self.lane == 1 { self.l1_timeline } else { self.timeline };
-        if unsafe { self.gpu.device.get_semaphore_counter_value(tl) }.is_ok_and(|d| d >= v) {
+        let l = (self.lane == 1) as usize;
+        if self.tl_done[l] >= v {
             return Ok(());
+        }
+        if let Ok(d) = unsafe { self.gpu.device.get_semaphore_counter_value(tl) } {
+            self.tl_done[l] = self.tl_done[l].max(d);
+            if d >= v {
+                return Ok(());
+            }
         }
         let t = Instant::now();
         let sems = [tl];
         let vals = [v];
         vkr(unsafe { self.gpu.device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&vals), 20_000_000_000) }, "wait for a ring's bytes")?;
+        self.tl_done[l] = self.tl_done[l].max(v);
         self.stats.wait_ns += t.elapsed().as_nanos() as u64;
         self.stats.ring_waits += 1;
         Ok(())

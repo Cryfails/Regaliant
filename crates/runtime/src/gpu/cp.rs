@@ -8905,13 +8905,15 @@ impl Cp {
             let census = super::exec::prog_census().then(|| (super::exec::pass_key(self), Instant::now()));
             // (L2W witness_b: the repeat has no DecodedDraw; the packet takes the depth format
             // the registers configure and the executor's viewport instead.)
-            let inherited = super::native_pass::packet::witness_b_active()
-                .then(|| super::exec::depth_surface(self).map(|surface| surface.format.as_raw()));
-            if let Some(e) = self.exec.as_mut() {
-                if let Some(depth) = inherited {
-                    super::native_pass::packet::configured_depth(depth);
-                    e.note_inherited_viewport();
+            {
+                // (witness_b only: the capture is timed in the compare group, off the B7 sum.)
+                let witness = super::native_pass::packet::witness_cost();
+                if witness.is_some() && self.exec.is_some() {
+                    super::native_pass::packet::configured_depth(super::exec::depth_surface(self).map(|surface| surface.format.as_raw()));
+                    if let Some(e) = self.exec.as_ref() { e.note_inherited_viewport(); }
                 }
+            }
+            if let Some(e) = self.exec.as_mut() {
                 if e.draw_repeat_cpu(index, w[0], w[1], w[3] as i32, w[4]) {
                     if let Some(((depth, key), t)) = census {
                         super::exec::pass_note(e.prog_class(), depth, key, 3, t.elapsed().as_nanos() as u64);
@@ -13189,13 +13191,15 @@ impl Cp {
                 // A repeat of the draw before: the same index binding, a new record offset.
                 if std::mem::take(&mut self.repeat_ok) && super::tune::draw_repeat() {
                     let (card, index) = (args.card, args.index);
-                    let inherited = super::native_pass::packet::witness_b_active()
-                        .then(|| super::exec::depth_surface(self).map(|surface| surface.format.as_raw()));
-                    if let (Some(c), Some(e)) = (card, self.exec.as_mut()) {
-                        if let Some(depth) = inherited {
-                            super::native_pass::packet::configured_depth(depth);
-                            e.note_inherited_viewport();
+                    {
+                        // (witness_b only: the capture is timed in the compare group, off the B7 sum.)
+                        let witness = super::native_pass::packet::witness_cost();
+                        if witness.is_some() && card.is_some() && self.exec.is_some() {
+                            super::native_pass::packet::configured_depth(super::exec::depth_surface(self).map(|surface| surface.format.as_raw()));
+                            if let Some(e) = self.exec.as_ref() { e.note_inherited_viewport(); }
                         }
+                    }
+                    if let (Some(c), Some(e)) = (card, self.exec.as_mut()) {
                         if e.draw_repeat_card(&c, index) {
                             let _ = self.take_ahead();
                             self.repeat_ok = true;

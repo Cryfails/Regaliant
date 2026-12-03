@@ -3266,9 +3266,12 @@ impl Exec {
             waited |= ps_waited;
         }
         if packet_b && !waited && !self.sw_hits.is_empty() {
-            packet_states = packet_states.map(|state| state.map(|_| packet::SyncState::Unproven));
-            packet_vs = None;
-            packet_ps = None;
+            // (Only the stage whose words were copied on the GPU proves nothing; the other
+            // stage keeps its own proof.)
+            let copied = [0u8, 1].map(|stage| self.sw_hits.iter().any(|hit| hit.stage == stage));
+            packet_states = packet::unprove_copied(packet_states, copied);
+            if copied[0] { packet_vs = None; }
+            if copied[1] { packet_ps = None; }
         }
         self.sw_set(None, 0, false, None);
         if waited && !self.sw_hits.is_empty() {
@@ -3551,8 +3554,11 @@ impl Exec {
             Some(f) => {
                 // (witness_b: "configured" is the registers' format, as on the full path; the
                 // delta's own target is the bound one, which the gating may have dropped.)
-                configured_depth_format = if crate::gpu::native_pass::packet::witness_b_active() {
-                    depth_surface(cp).map(|surface| surface.format.as_raw())
+                let witness = crate::gpu::native_pass::packet::witness_cost();
+                configured_depth_format = if witness.is_some() {
+                    let format = depth_surface(cp).map(|surface| surface.format.as_raw());
+                    drop(witness);
+                    format
                 } else {
                     f.depth.as_ref().map(|target| target.format.as_raw())
                 };
@@ -5444,9 +5450,13 @@ impl Exec {
             run_log_note(r.seq, a, first, base_vertex, r.n - 1);
         }
         self.batch_shaders.push(super::DRAW_KEY | ps_addr);
-        if crate::gpu::native_pass::packet::witness_b_active() {
-            crate::gpu::native_pass::packet::configured_depth(depth_surface(cp).map(|surface| surface.format.as_raw()));
-            self.note_inherited_viewport();
+        {
+            // (witness_b only: the capture is timed in the compare group, off the B7 sum.)
+            let witness = crate::gpu::native_pass::packet::witness_cost();
+            if witness.is_some() {
+                crate::gpu::native_pass::packet::configured_depth(depth_surface(cp).map(|surface| surface.format.as_raw()));
+                self.note_inherited_viewport();
+            }
         }
         self.record_inherited_draw(a.index, crate::gpu::native_pass::witness::lower_draw::Path::Append);
         if obs::history(obs::group::LOWER) {

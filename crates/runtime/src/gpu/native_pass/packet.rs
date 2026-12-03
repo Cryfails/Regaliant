@@ -2235,9 +2235,20 @@ enum Value {
     Scalar(u64),
     Pair([u32; 2]),
     Quad([i32; 4]),
+    /// Four viewport coordinates as f32 bit patterns, -0.0 taken as 0.0: equal exactly when the
+    /// f32 values are equal, with no rounding.
+    Floats([u32; 4]),
     Formats([Option<i32>; 8]),
     Absent,
     NotConsumed,
+}
+
+/// A viewport coordinate's f32 bits for an exact compare (-0.0 and 0.0 are the same value).
+fn float_bits(value: f32) -> u32 { if value == 0.0 { 0 } else { value.to_bits() } }
+
+/// The viewport's x, y, width and height words, compared as f32 values.
+fn viewport_value(words: [u32; 6]) -> Value {
+    Value::Floats([0, 1, 2, 3].map(|k| float_bits(f32::from_bits(words[k]))))
 }
 
 impl Value {
@@ -2562,9 +2573,10 @@ fn fields_with(pool: &Pool, walk: &Walk, member: &Member, run: &Run, lower: Lowe
             .map(|format| Value::format(Some(format)))), false);
     let viewport_words = decoded.map(|d| d.viewport).or(lower.viewport);
     if wb {
-        // x, y, width and height as signed pixels: a negative height is not the positive extent.
-        record(33, pass.map(|pass| Value::Quad([0, 0, pass.extent[0] as i32, pass.extent[1] as i32])),
-            actual(viewport_words.map(|v| Value::Quad([0, 1, 2, 3].map(|k| f32::from_bits(v[k]).round() as i32)))), false);
+        // x, y, width and height as f32 values, compared exactly: a negative height is not the positive
+        // extent, and an origin of 0.25 is not 0.
+        record(33, pass.map(|pass| Value::Floats([0, 0, float_bits(pass.extent[0] as f32), float_bits(pass.extent[1] as f32)])),
+            actual(viewport_words.map(|v| viewport_value(v))), false);
     } else {
         record(33, pass.map(|pass| Value::Pair(pass.extent)),
             actual(decoded.map(|d| Value::Pair([f32::from_bits(d.viewport[2]).abs() as u32, f32::from_bits(d.viewport[3]).abs() as u32]))), false);
@@ -3008,6 +3020,27 @@ impl SyncState {
     }
 }
 
+/// A draw whose neither stage waited, with words copied on the GPU: only the stage whose copy it
+/// is proves nothing (`copied[i]`, from the copy's stage index); the other keeps its state.
+pub(in crate::gpu) fn unprove_copied(states: [Option<SyncState>; 2], copied: [bool; 2]) -> [Option<SyncState>; 2] {
+    let mut out = states;
+    for (state, copied) in out.iter_mut().zip(copied) {
+        if copied && state.is_some() { *state = Some(SyncState::Unproven); }
+    }
+    out
+}
+
+/// Holds the compare-group timer of a witness_b capture on the calling thread (see `witness_cost`).
+pub(in crate::gpu) struct WitnessCost(#[allow(dead_code)] Option<PacketTimer>);
+
+/// witness_b only, for code that captures register state for the packet on a thread holding a
+/// draw scope: Some when `witness_b_active`, with the time until the guard drops charged to
+/// Phase::PacketCompare (taken out of an enclosing hand-over timer, outside the B7 sum). None, and
+/// no timer call at all, when witness_b is off.
+pub(in crate::gpu) fn witness_cost() -> Option<WitnessCost> {
+    witness_b_active().then(|| WitnessCost(PacketTimer::start(Phase::PacketCompare, epoch())))
+}
+
 pub(in crate::gpu) fn consume_bindings(
     vs: &crate::gpu::shaders::Prepared, ps: Option<&crate::gpu::shaders::Prepared>,
     waited_vs: Option<u64>, waited_ps: Option<u64>, forward_at_wait: u64,
@@ -3021,6 +3054,8 @@ pub(in crate::gpu) fn consume_bindings(
         let Ok(root) = run.root else { return; };
         if root.guards.contains(&Guard::Stale) || !root.guards.contains(&Guard::Consumed) { return; }
         if pool.witness_b.load(Relaxed) {
+            // (A main-thread call nests this in the hand-over timer: charged to compare instead.)
+            let _witness = (!worker).then(|| PacketTimer::start(Phase::PacketCompare, walk.epoch)).flatten();
             for state in states.into_iter().flatten() {
                 pool.sync_counts[state as usize].fetch_add(1, Relaxed);
             }
@@ -3969,6 +4004,28 @@ mod tests {
         assert_eq!(text.lines().count(), 8);
         assert!(text.contains("members=2 readable=0 not_readable=2 reason=absent"), "{text}");
         assert!(text.contains("members=2 readable=0 not_readable=2 reason=needs_wait"), "{text}");
+    }
+
+    #[test]
+    fn note4_viewport_origin_compares_f32_values_exactly() {
+        let words = |x: f32, y: f32| [x.to_bits(), y.to_bits(), 1280.0f32.to_bits(), 720.0f32.to_bits(), 0, 0];
+        let expected = Value::Floats([0, 0, float_bits(1280.0), float_bits(720.0)]);
+        let counts = FieldCounts::new();
+        assert_eq!(counts.compare(Ok(expected), Ok(viewport_value(words(0.0, 0.0))), false, false).all_equal_flag(), MEMBER_ALL_EQUAL);
+        assert_eq!(counts.compare(Ok(expected), Ok(viewport_value(words(-0.0, 0.0))), false, false).all_equal_flag(), MEMBER_ALL_EQUAL);
+        assert_ne!(viewport_value(words(0.25, 0.0)), expected);
+        assert_ne!(viewport_value(words(0.0, 0.25)), expected);
+        assert_eq!(counts.compare(Ok(expected), Ok(viewport_value(words(0.25, 0.0))), false, false).all_equal_flag(), 0);
+    }
+
+    #[test]
+    fn note3_one_copied_stage_leaves_the_other_stage_its_proof() {
+        use SyncState::{Clean, Unproven, Waited};
+        assert_eq!(unprove_copied([Some(Clean), Some(Waited)], [true, false]), [Some(Unproven), Some(Waited)]);
+        assert_eq!(unprove_copied([Some(Clean), Some(Clean)], [false, true]), [Some(Clean), Some(Unproven)]);
+        assert_eq!(unprove_copied([Some(Clean), Some(Clean)], [true, true]), [Some(Unproven), Some(Unproven)]);
+        assert_eq!(unprove_copied([Some(Clean), None], [false, true]), [Some(Clean), None]);
+        assert_eq!(unprove_copied([Some(Clean), Some(Waited)], [false, false]), [Some(Clean), Some(Waited)]);
     }
 
     #[test]

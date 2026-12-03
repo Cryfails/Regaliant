@@ -45,8 +45,7 @@ pub(in crate::gpu) fn note_pipeline() {
     }
 }
 const COST_CUT: usize = FIXED_CUT + super::span::COUNTERS;
-const WALK_CUT: usize = COST_CUT + cost::FIELDS;
-const CUT_FIELDS: usize = WALK_CUT + 3;
+const CUT_FIELDS: usize = COST_CUT + cost::FIELDS;
 
 static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
 const HANDOVER_WINDOW: u64 = 1 << 63;
@@ -200,17 +199,14 @@ fn arm_intervals(intervals: &str) -> Result<usize, &'static str> {
 pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
     let intervals = arm_intervals(intervals)?;
     require_measurement()?;
-    let (label, level, rcs, sample, reader_capture, reader_disables) = arm_settings(label).ok_or(USAGE)?;
+    let (label, level, rcs, default_sample, reader_capture, reader_disables) = arm_settings(label).ok_or(USAGE)?;
     if level == 3 && intervals != SHORT_INTERVALS {
         return Err(USAGE);
     }
     let mut control = CONTROL.lock();
-    if [
-        tune::native_pass(),
-        tune::core2_rcs(),
-        tune::core2(),
-        tune::native_pass_sample(),
-    ] != [level, rcs, 0, sample] {
+    let requested_sample = tune::native_pass_sample();
+    let sample = if reader_capture && requested_sample == 1 { 1 } else { default_sample };
+    if [tune::native_pass(), tune::core2_rcs(), tune::core2(), requested_sample] != [level, rcs, 0, sample] {
         return Err(
             "npass arm requires the label's native_pass, core2_rcs and native_pass_sample settings and core2=0",
         );
@@ -461,17 +457,14 @@ pub(in crate::gpu) fn capture_cut(sequence: u64) {
     let mut fields = [0; CUT_FIELDS];
     fields[..FIXED_CUT].copy_from_slice(&legacy);
     fields[FIXED_CUT..COST_CUT].copy_from_slice(&upper);
-    fields[COST_CUT..WALK_CUT].copy_from_slice(&cost::capture(fam2_enabled));
+    fields[COST_CUT..].copy_from_slice(&cost::capture(fam2_enabled));
+    cuts[sequence as usize % CUT_SLOTS].write(sequence, fields);
     if fam2_enabled {
-        fields[WALK_CUT..].copy_from_slice(&[
+        reader_cost::capture_cut(epoch & EPOCH_NUMBER, sequence, || [
             WALK_BALANCE.load(Ordering::Relaxed),
             WALK_ORDER.load(Ordering::Relaxed),
             WALK_CLOSE_EPOCH_MISMATCH.load(Ordering::Relaxed),
         ]);
-    }
-    cuts[sequence as usize % CUT_SLOTS].write(sequence, fields);
-    if fam2_enabled {
-        reader_cost::capture_cut(epoch & EPOCH_NUMBER, sequence);
     }
     if last != 0 && sequence == FIRST.load(Ordering::Relaxed) && legacy[4] == 1 && epoch & NO_LEGACY_TIMING == 0 {
         cost::start_diversions(epoch & EPOCH_NUMBER);
@@ -613,11 +606,9 @@ impl Window {
         let shown_count = shown[1..=self.intervals + 1].iter().flatten().count();
         let cuts = self.origin.and_then(|_| cut(first).zip(cut(last)));
         let walk_edges = self.reader_capture.then(|| {
-            let (first, last) = cuts.as_ref()?;
-            WalkEdges::read(
-                self.epoch, self.sample,
-                first[WALK_CUT..].try_into().ok()?, last[WALK_CUT..].try_into().ok()?,
-            )
+            cuts.as_ref()?;
+            let (start, end) = reader_cost::walk_cuts(first, last)?;
+            WalkEdges::read(self.epoch, self.sample, start, end)
         }).flatten();
         let (entered, closed) = walk_edges.as_ref().map_or((entered, closed), |edge| (edge.entered, edge.closed));
         let walk_complete = if self.reader_capture { walk_edges.is_some() } else { entered == closed };

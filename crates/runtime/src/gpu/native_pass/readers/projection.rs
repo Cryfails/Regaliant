@@ -8,11 +8,13 @@ use super::types::{FieldState, FrozenMember};
 use super::{A10Failure, FIELD_COUNT, Field, GROUPS, GroupStates, LowerLeaf, MemberState, Phase, PhaseTimer,
     ProjectedGroups, Value, WalkTitle, WalkVersions, field_gate, indirect, optional_site_disabled, sites, state};
 
-// The sampled round 9 peak was 15,609 members in a window. Two times that
-// count fits the existing witness member budget. Report the live peak.
-const MEMBERS: usize = super::super::witness::MAX_MEMBERS as usize;
+// At 1-1, round 9 projected 15,609 members at 1-in-8 sampling. Completed
+// projections can live until report, so allow the rounded-up full-rate
+// count. Issue rows live only until their walk closes.
+const MEMBERS: usize = (15_609usize * 8).next_power_of_two();
 const ISSUE_ROWS: usize = 8;
-const STRUCTURED: usize = MEMBERS * 8;
+const ISSUE_CAPACITY: usize = super::super::witness::MAX_MEMBERS as usize;
+const STRUCTURED: usize = MEMBERS * 12;
 static OUTPUTS: OnceLock<Pool<ProjectedValues>> = OnceLock::new();
 static LARGE_VALUES: OnceLock<Pool<Value>> = OnceLock::new();
 static ISSUES: OnceLock<Pool<IssueBlock>> = OnceLock::new();
@@ -31,14 +33,16 @@ static ISSUE_DROPS: AtomicU64 = AtomicU64::new(0);
 pub(super) fn install() {
     OUTPUTS.get_or_init(|| Pool::new(MEMBERS, &OUTPUT_LIVE, &OUTPUT_PEAK));
     LARGE_VALUES.get_or_init(|| Pool::new(STRUCTURED, &LARGE_LIVE, &LARGE_PEAK));
-    ISSUES.get_or_init(|| Pool::new(MEMBERS / ISSUE_ROWS, &ISSUE_LIVE, &ISSUE_PEAK));
-    DEFERRED.get_or_init(|| Pool::new(MEMBERS, &DEFERRED_LIVE, &DEFERRED_PEAK));
+    ISSUES.get_or_init(|| Pool::new(ISSUE_CAPACITY / ISSUE_ROWS, &ISSUE_LIVE, &ISSUE_PEAK));
+    if super::fields().any(|field| field.resolve.is_some()) {
+        DEFERRED.get_or_init(|| Pool::new(MEMBERS, &DEFERRED_LIVE, &DEFERRED_PEAK));
+    }
 }
 
 #[cfg(test)]
 fn reservation_bytes() -> usize {
     OUTPUTS.get().unwrap().bytes() + LARGE_VALUES.get().unwrap().bytes()
-        + ISSUES.get().unwrap().bytes() + DEFERRED.get().unwrap().bytes()
+        + ISSUES.get().unwrap().bytes() + DEFERRED.get().map_or(0, Pool::bytes)
 }
 
 pub(in crate::gpu::native_pass) fn prepare() {
@@ -145,7 +149,7 @@ enum Scalar {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum StoredField {
-    Unreadable(TraceId),
+    Unreadable { reason: &'static str, next_rva: u32 },
     Small(Scalar, u64),
     Large(Handle<Value>),
     Deferred(u32),
@@ -154,7 +158,7 @@ enum StoredField {
 impl StoredField {
     fn store(field: GameField<Value>) -> Option<Self> {
         let (kind, word) = match field {
-            GameField::Unreadable(trace) => return Some(Self::Unreadable(trace)),
+            GameField::Unreadable(trace) => return Some(Self::Unreadable { reason: trace.reason, next_rva: trace.next_rva }),
             GameField::Read(Value::Bool(v)) => (Scalar::Bool, u64::from(v)),
             GameField::Read(Value::U32(v)) => (Scalar::U32, u64::from(v)),
             GameField::Read(Value::U64(v)) => (Scalar::U64, v),
@@ -170,7 +174,7 @@ impl StoredField {
 
     fn value(&self) -> GameField<Value> {
         let (kind, word) = match self {
-            Self::Unreadable(trace) => return GameField::Unreadable(*trace),
+            Self::Unreadable { reason, next_rva } => return GameField::Unreadable(TraceId { reason, next_rva: *next_rva }),
             Self::Large(value) => return GameField::Read(**value),
             Self::Deferred(next_rva) => return GameField::Unreadable(TraceId {
                 reason: "reaching_submission_version", next_rva: *next_rva,
@@ -461,15 +465,24 @@ mod tests {
         let new_filled = measure(|| {
             black_box(project_with_gates(black_box(&filled), 7, Some(&reached), gates));
         });
-        let (_, issue_allocations) = crate::allocation_test::count(|| {
-            let mut issues = IssueRows::default();
-            for bit in 0..25 { assert!(issues.push(issue(bit, Err(TRACE)))); }
-            assert!(issues.iter().enumerate().all(|(i, issue)| i == usize::from(issue.bit)));
+        let old_issue = measure(|| {
+            let mut rows = Vec::new();
+            for bit in 0..25 { rows.push(issue(bit, Err(TRACE))); }
+            assert!(black_box(rows.iter()).enumerate().all(|(i, issue)| i == usize::from(issue.bit)));
         });
+        let new_issue = measure(|| {
+            let mut rows = IssueRows::default();
+            for bit in 0..25 { assert!(rows.push(issue(bit, Err(TRACE)))); }
+            assert!(black_box(rows.iter()).enumerate().all(|(i, issue)| i == usize::from(issue.bit)));
+        });
+        let large = Value::Formats([None, Some(1), None, Some(3), None, Some(5), None, Some(7)]);
+        assert_eq!(StoredField::store(GameField::Read(large)).unwrap().value(), GameField::Read(large));
         assert!(old.1 > 0 && old_filled.1 > 0);
-        assert_eq!((new.1, new_filled.1, issue_allocations), (0, 0, 0));
+        assert_eq!((new.1, new_filled.1, new_issue.1), (0, 0, 0));
         let (book, field) = state::reservation_bytes();
         println!("projection bench ns/member missing={:.1}->{:.1} readable={:.1}->{:.1} allocations={}->{} / {}->{} reserved_bytes book={book} fields={field} projection={}",
             old.0, new.0, old_filled.0, new_filled.0, old.1, new.1, old_filled.1, new_filled.1, reservation_bytes());
+        println!("issue bench ns/member append+visit+drop={:.1}->{:.1} allocations={}->{}",
+            old_issue.0 / 25.0, new_issue.0 / 25.0, old_issue.1, new_issue.1);
     }
 }

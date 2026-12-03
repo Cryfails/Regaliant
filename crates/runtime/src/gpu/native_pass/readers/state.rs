@@ -227,7 +227,7 @@ struct Encoder<T> {
     state: Snapshot<T>,
 }
 
-// An address keeps its mark cell until process exit. Publishing a key once
+// An address keeps its mark cell for the window. Publishing a key once
 // lets a failed bucket claim mark that exact encoder without taking a claim.
 #[derive(Default)]
 struct LossMark {
@@ -292,6 +292,15 @@ impl<T: Clone + Default> Book<T> {
             loss: AtomicU64::new(0),
             census: Census::default(),
         }
+    }
+
+    fn prepare(&self, epoch: u64) {
+        // The capture gate is closed while arming. Reclaim the keys, keeping
+        // the full epoch in the stamps so a late old write is harmless.
+        for mark in &self.marks {
+            mark.encoder.store(0, Relaxed);
+        }
+        self.census.prepare(epoch);
     }
 
     fn mark_index(&self, encoder: u64) -> Option<usize> {
@@ -485,7 +494,7 @@ pub(super) fn invalidate_on_missed_observation(epoch: u64, encoder: Option<u64>)
 
 pub(in crate::gpu::native_pass) fn prepare(epoch: u64) {
     if let Some(book) = BOOK.get() {
-        book.census.prepare(epoch);
+        book.prepare(epoch);
     }
     FIELD_HIGH_WATER.store(LIVE_FIELDS.load(Relaxed), Relaxed);
     for count in [&UPDATES, &NOOPS, &FROZEN_COPIES, &EXHAUSTED] {
@@ -829,6 +838,22 @@ mod lifetime_tests {
         assert!(!failure.first);
         book.begin_generation(peers[WAYS]).unwrap();
         assert!(capture(&book, peers[WAYS]).is_ok());
+    }
+
+    #[test]
+    fn mark_cells_can_be_reused_even_after_a_late_old_epoch_loss() {
+        let book = Book::new();
+        book.prepare(FIRST.epoch);
+        capture(&book, FIRST).unwrap();
+        book.invalidate(FIRST.epoch, Some(FIRST.encoder));
+        let next = Observation { epoch: FIRST.epoch + 1, ..FIRST };
+        book.prepare(next.epoch);
+        assert!(book.marks.iter().all(|mark| mark.encoder.load(Relaxed) == 0));
+        let ticket = capture(&book, next).unwrap();
+        book.invalidate(FIRST.epoch, Some(FIRST.encoder));
+        assert_eq!(capture(&book, next).unwrap(), ticket);
+        book.invalidate(next.epoch, Some(FIRST.encoder));
+        assert_eq!(capture(&book, next).unwrap_err().why, Loss::MissedObservation);
     }
 
     #[test]

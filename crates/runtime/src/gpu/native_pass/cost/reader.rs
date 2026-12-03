@@ -20,7 +20,8 @@ const THREADS: usize = 128;
 const THREAD_WORDS: usize = 3;
 const THREAD_BASE: usize = LOSS_BASE + Loss::ALL.len();
 const THREAD_LOSS: usize = THREAD_BASE + THREADS * THREAD_WORDS;
-const WORDS: usize = THREAD_LOSS + 1;
+const WALK_BASE: usize = THREAD_LOSS + 1;
+const WORDS: usize = WALK_BASE + 3;
 static THREAD_TOTALS: [[AtomicU64; THREAD_WORDS]; THREADS] =
     [const { [const { AtomicU64::new(0) }; THREAD_WORDS] }; THREADS];
 static THREAD_EPOCHS: [AtomicU64; THREADS] = [const { AtomicU64::new(0) }; THREADS];
@@ -128,7 +129,7 @@ pub(in crate::gpu::native_pass) fn stop() {
     CUT_EPOCH.store(0, Release);
 }
 
-pub(in crate::gpu::native_pass) fn capture_cut(epoch: u64, sequence: u64) {
+pub(in crate::gpu::native_pass) fn capture_cut(epoch: u64, sequence: u64, walks: impl FnOnce() -> [u64; 3]) {
     if CUT_EPOCH.load(Relaxed) != epoch {
         return;
     }
@@ -163,7 +164,18 @@ pub(in crate::gpu::native_pass) fn capture_cut(epoch: u64, sequence: u64) {
         }
     }
     fields[THREAD_LOSS] = THREAD_DROPS.load(Relaxed);
+    fields[WALK_BASE..].copy_from_slice(&walks());
     cuts[sequence as usize % cuts.len()].write(sequence, fields);
+}
+
+fn cut(sequence: u64) -> Option<[u64; WORDS]> {
+    let cuts = CUTS.get()?;
+    cuts[sequence as usize % cuts.len()].read(sequence)
+}
+
+pub(in crate::gpu::native_pass) fn walk_cuts(first: u64, last: u64) -> Option<([u64; 3], [u64; 3])> {
+    let (first, last) = cut(first).zip(cut(last))?;
+    Some((first[WALK_BASE..].try_into().ok()?, last[WALK_BASE..].try_into().ok()?))
 }
 
 pub(in crate::gpu::native_pass) fn note_loss(epoch: u64, why: Loss, site: u64) {
@@ -320,10 +332,7 @@ pub(super) struct CostResult {
 pub(super) fn render(
     out: &mut String, label: &str, window: &Window, flips: usize, pair_ticks: f64,
 ) -> CostResult {
-    let cuts = window.edges.and_then(|(first, last)| {
-        let cuts = CUTS.get()?;
-        cuts[first as usize % cuts.len()].read(first).zip(cuts[last as usize % cuts.len()].read(last))
-    });
+    let cuts = window.edges.and_then(|(first, last)| cut(first).zip(cut(last)));
     let delta = |i: usize| cuts.as_ref().and_then(|(a, b)| b[i].checked_sub(a[i]));
     let valid = flips != 0 && cuts.is_some();
     let balanced = |start, end| cuts.as_ref().is_some_and(|(a, b)| a[start] == a[end] && b[start] == b[end]);

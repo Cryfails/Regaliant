@@ -4177,7 +4177,7 @@ pub(super) fn render_c2w(out: &mut String, label: &str, view: Option<u32>) {
 }
 
 pub(super) fn render_c3(out: &mut String, label: &str, view: Option<u32>, flips: usize, score: &c3::Score) {
-    if let Some(pool) = POOL.get() { c3::render(out, label, view, flips, score, &pool.c2w); }
+    if let Some(pool) = POOL.get() { c3::render(out, label, view, flips, score, pool); }
 }
 
 /// The first-member mark of a walk, kept only under witness_b and timed as compare work. With
@@ -5837,7 +5837,7 @@ mod tests {
         }
         let report = |score: &c3::Score| {
             let mut out = String::new();
-            c3::render(&mut out, "N", Some(6), 32, score, &pool.c2w);
+            c3::render(&mut out, "N", Some(6), 32, score, &pool);
             out
         };
         assert!(report(&score).contains("receipts_pending=5"));

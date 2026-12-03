@@ -351,7 +351,7 @@ pub(super) fn prior_claim(origin: &Origin, at: u64) -> Option<u8> {
     None
 }
 
-pub(in crate::gpu::native_pass) fn render(out: &mut String, label: &str, view: Option<u32>, flips: usize, score: &Score, openings: &c2w::Totals) {
+pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, flips: usize, score: &Score, pool: &Pool) {
     let load = |value: &AtomicU64| value.load(Acquire);
     let [legacy, candidate] = score.accepted.each_ref().map(load);
     let accepted = legacy + candidate;
@@ -360,12 +360,17 @@ pub(in crate::gpu::native_pass) fn render(out: &mut String, label: &str, view: O
     let (replay, both, dup_old, discarded_old) = (load(&score.replay), load(&score.both), load(&score.old_draw_in_owned), load(&score.old_draw_after_discard));
     let attempts = load(&score.attempts);
     let (pending, lost) = (load(&score.pending) + attempts, load(&score.lost));
-    let refused = openings.c3_refusals(out, label);
+    let refused = pool.c2w.c3_refusals(out, label);
     let old_entries = load(&score.old_entries);
     let stops = load(&score.old_stops);
     let clears = load(&score.clears);
     let skipped = load(&score.skipped);
-    let _ = writeln!(out, "NPASS C3 label={label} view={view} accepted_walks={accepted} candidate_walks={candidate} legacy_walks={legacy} native_parts=0 refused_parts={refused} mixed_walks={mixed} members_native={native} members_old={old} owned_unexecuted={missed} replay_after_emit={replay} double_claims={both} old_draw_in_owned={dup_old} old_draw_after_discard={discarded_old} epoch_exempt=0 sh_restores=0 binds_invalidated=0 rendering_begun=0 rendering_reused=0 cp_packets_kept=1 old_arm_entries={old_entries} old_arm_stops={stops} old_clears_kept={clears} skipped={skipped} receipts_pending={pending} receipts_lost={lost}");
+    let matched = load(&pool.totals.reach.hit);
+    let worker = load(&pool.totals.reach.hit_on_worker_cp);
+    let main = matched.saturating_sub(worker);
+    let main_walk = load(&pool.totals.parts[12]);
+    let kept = native + old;
+    let _ = writeln!(out, "NPASS C3 label={label} view={view} accepted_walks={accepted} candidate_walks={candidate} legacy_walks={legacy} native_parts=0 refused_parts={refused} mixed_walks={mixed} members_native={native} members_old={old} members_kept={kept} matched_members={matched} worker_members={worker} main_cp_part_members={main} main_cp_walk_members={main_walk} owned_unexecuted={missed} replay_after_emit={replay} double_claims={both} old_draw_in_owned={dup_old} old_draw_after_discard={discarded_old} epoch_exempt=0 sh_restores=0 binds_invalidated=0 rendering_begun=0 rendering_reused=0 cp_packets_kept=1 old_arm_entries={old_entries} old_arm_stops={stops} old_clears_kept={clears} skipped={skipped} receipts_pending={pending} receipts_lost={lost}");
     for (index, row) in score.reasons.iter().enumerate() {
         let reason = match index {
             STORE => "store_unformed".into(),

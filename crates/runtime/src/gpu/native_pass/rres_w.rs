@@ -485,8 +485,8 @@ pub(in crate::gpu) fn batch(batch: u64, opened: bool) {
         if let Some(p) = &mut l.part && p.batch.is_some_and(|old| old != batch) && !p.moved {
             if p.closes.last() != Some(batch) {
                 let (at, opcode, _) = l.packet;
-                let movement = p.closes.reopen(batch).unwrap_or_else(|| details::Move::unattributed(p, at, opcode, batch));
-                details::movement(p.walk.0, movement);
+                p.closes.discard_pending();
+                details::movement(p.walk.0, details::Move::unattributed(p, at, opcode, batch));
             }
             p.moved = true;
             p.depth = None;
@@ -535,11 +535,12 @@ pub(super) fn batch_close(batch: u64, site: &'static str, reason: &'static str) 
 }
 
 pub(super) fn batch_open(batch: u64, ok: bool) {
-    if !ok { return; }
     LOCAL.with(|local| {
         let Ok(mut l) = local.try_borrow_mut() else { return; };
         let Some(p) = &mut l.part else { return; };
-        if let Some(movement) = p.closes.reopen(batch) {
+        if !ok {
+            p.closes.discard_pending();
+        } else if let Some(movement) = p.closes.reopen(batch) {
             details::movement(p.walk.0, movement);
         }
     });

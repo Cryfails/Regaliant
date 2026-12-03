@@ -52,6 +52,7 @@ impl Move {
 pub(super) struct Closes { pending: Option<Move>, last: Option<u64> }
 impl Closes {
     pub(super) fn last(&self) -> Option<u64> { self.last }
+    pub(super) fn discard_pending(&mut self) { self.pending = None; }
     pub(super) fn close(&mut self, close: Move) { self.pending = Some(close); }
     pub(super) fn reopen(&mut self, to: u64) -> Option<Move> {
         let mut close = self.pending.take().filter(|close| close.from != to)?;

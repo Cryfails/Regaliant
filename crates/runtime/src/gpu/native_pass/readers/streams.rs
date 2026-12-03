@@ -293,12 +293,12 @@ fn read_bit6(read: &mut Read<'_>, root: u64, mask: u32) -> Option<[u8; 20]> {
 
 /// Start of the cull's compacted output, from `[renderer+0xde8]`. An exclusion
 /// check only.
-fn compacted_start(read: &mut Read<'_>, global: u64) -> Option<u64> {
+pub(in crate::gpu::native_pass) fn compacted_start(read: &mut Read<'_>, global: u64) -> Option<u64> {
     let renderer = read_word(read, global).filter(|&renderer| renderer != 0)?;
     read_word(read, renderer.checked_add(COMPACTED_OFFSET)?).filter(|&start| start != 0)
 }
 
-fn in_compacted(start: u64, bytes: u64, compacted: u64) -> bool {
+pub(in crate::gpu::native_pass) fn in_compacted(start: u64, bytes: u64, compacted: u64) -> bool {
     bytes != 0 && start < compacted.saturating_add(COMPACTED_BYTES) && compacted < start.saturating_add(bytes)
 }
 

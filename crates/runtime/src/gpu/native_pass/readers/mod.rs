@@ -70,6 +70,7 @@ fn lifetime_sites() -> Sites {
 }
 
 mod streams;
+pub(super) use streams::{compacted_start, in_compacted, renderer_global as stream_renderer_global};
 mod types;
 pub(super) use streams::{render as render_streams, set_switch as set_stream_switch};
 pub(super) use indirect::{Comparison as A10Comparison, Failure as A10Failure, DrawRange, render as render_a10};

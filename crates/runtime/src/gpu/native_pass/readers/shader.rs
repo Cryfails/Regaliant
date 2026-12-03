@@ -298,6 +298,7 @@ impl Declaration {
 pub(in crate::gpu::native_pass) struct PacketHeader {
     pub(in crate::gpu::native_pass) entry: u64,
     pub(in crate::gpu::native_pass) hash: u64,
+    pub(in crate::gpu::native_pass) complete: bool,
     pub(in crate::gpu::native_pass) instance: Option<u32>,
     pub(in crate::gpu::native_pass) wave: Option<u8>,
     pub(in crate::gpu::native_pass) inputs: Option<u32>,
@@ -311,8 +312,12 @@ pub(in crate::gpu::native_pass) fn packet_header(header: u64, stage: u8, read: &
     if layout.stage != stage { return None; }
     let hash = Cell::new(data.chunks_exact(4).fold(crate::gpu::BUFFER_HASH_SEED,
         |hash, word| crate::gpu::fold_buffer_hash(hash, u32::from_le_bytes(word.try_into().unwrap()))));
+    let complete = Cell::new(true);
     let checked = |address, out: &mut [u8]| {
-        read(address, out)?;
+        if read(address, out).is_none() {
+            complete.set(false);
+            return None;
+        }
         hash.set(out.iter().fold(hash.get(), |hash, &byte| crate::gpu::fold_buffer_hash(hash, u32::from(byte))));
         Some(())
     };
@@ -327,9 +332,18 @@ pub(in crate::gpu::native_pass) fn packet_header(header: u64, stage: u8, read: &
             })
         } else { None }
     } else { None };
+    let pairs = declaration.pairs;
+    let required_fields = pairs.wave.is_some() && if stage == VERTEX {
+        instance.is_some()
+    } else {
+        pairs.input_address.is_some() && pairs.color_formats.is_some()
+            && pairs.early_tests.is_some() && pairs.exports.is_some()
+    };
+    let complete = complete.get() && declaration.user_range.is_some()
+        && declaration.semantics.is_some() && required_fields;
     Some(PacketHeader {
-        entry: layout.entry, hash: hash.get(), instance, wave: declaration.pairs.wave,
-        inputs: declaration.pairs.input_address, colors: declaration.pairs.color_formats, early: declaration.pairs.early_tests,
+        entry: layout.entry, hash: hash.get(), complete, instance, wave: pairs.wave,
+        inputs: pairs.input_address, colors: pairs.color_formats, early: pairs.early_tests,
     })
 }
 
@@ -1172,6 +1186,31 @@ mod tests {
                 Some(())
             }))
         }
+    }
+
+    #[test]
+    fn round_11_review_shader_content_requires_complete_reads() {
+        let fixture = Header::pixel(false, 0);
+        let decode = |unmapped| packet_header(H, PIXEL, &|at, out| {
+            let lo = usize::try_from(at.checked_sub(H)?).ok()?;
+            if Some(lo) == unmapped { return None; }
+            out.copy_from_slice(fixture.0.get(lo..lo.checked_add(out.len())?)?);
+            Some(())
+        }).unwrap();
+        let complete = decode(None);
+        let partial = decode(Some(CX + 4));
+        assert!(complete.complete);
+        assert!(!partial.complete);
+        assert_eq!(partial.wave, complete.wave);
+
+        let mut outside = fixture;
+        outside.ptr(0x28, SH);
+        let header = packet_header(H, PIXEL, &|at, out| {
+            let lo = usize::try_from(at.checked_sub(H)?).ok()?;
+            out.copy_from_slice(outside.0.get(lo..lo.checked_add(out.len())?)?);
+            Some(())
+        }).unwrap();
+        assert!(!header.complete);
     }
 
     #[test]

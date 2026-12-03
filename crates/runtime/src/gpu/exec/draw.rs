@@ -3517,8 +3517,10 @@ impl Exec {
         let want_pipeline_receipt = np::wants_operands() || crate::gpu::native_pass::packet::lower_active();
         let lower_epoch = np::lower_draw::epoch();
         let pipeline_receipt;
+        let configured_depth_format;
         let (fixed, t_pipe) = match delta {
             Some(f) => {
+                configured_depth_format = f.depth.as_ref().map(|target| target.format.as_raw());
                 // (The targets' use stamps, as their lookups make.)
                 let frame = crate::gpu::frame_now();
                 for t in f.colors.iter().flatten().chain(f.depth.iter()) {
@@ -3626,6 +3628,8 @@ impl Exec {
                 let dctl = reg(0x28800);
                 let db_render = reg(0x28000);
                 let dsurf = depth_surface(cp);
+                // Preserve the configured format before the draw's attachment gating.
+                configured_depth_format = dsurf.as_ref().map(|surface| surface.format.as_raw());
                 let (has_z, has_s) = match &dsurf {
                     Some(s) => (images::aspects(s.format).contains(vk::ImageAspectFlags::DEPTH) && reg(0x28040) & 3 != 0, images::has_stencil(s.format)),
                     None => (false, false),
@@ -4639,7 +4643,7 @@ impl Exec {
                 let exports = reg(0x28714);
                 crate::gpu::native_pass::packet::decoded_draw(crate::gpu::native_pass::packet::DecodedDraw {
                     raster: reg(0x28814), biases: [reg(0x28B80), reg(0x28B84), reg(0x28B88), reg(0x28B8C)],
-                    depth: dctl, stencil: sctl, stencil_reference: [refm as u8, refm_bf as u8],
+                    depth: dctl, configured_depth_format, stencil: sctl, stencil_reference: [refm as u8, refm_bf as u8],
                     topology: prim, vertex_wave: if vs.tr.spec.wave64 { 64 } else { 32 },
                     pixel_wave: ps.as_ref().map(|p| if p.tr.spec.wave64 { 64 } else { 32 }),
                     pixel_inputs: ps.as_ref().map(|p| p.tr.spec.ps_input_addr),

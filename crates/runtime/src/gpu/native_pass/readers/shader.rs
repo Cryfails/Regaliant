@@ -294,6 +294,45 @@ impl Declaration {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(in crate::gpu::native_pass) struct PacketHeader {
+    pub(in crate::gpu::native_pass) entry: u64,
+    pub(in crate::gpu::native_pass) hash: u64,
+    pub(in crate::gpu::native_pass) instance: Option<u32>,
+    pub(in crate::gpu::native_pass) wave: Option<u8>,
+    pub(in crate::gpu::native_pass) inputs: Option<u32>,
+    pub(in crate::gpu::native_pass) colors: Option<[u8; 8]>,
+    pub(in crate::gpu::native_pass) early: Option<bool>,
+}
+
+pub(in crate::gpu::native_pass) fn packet_header(header: u64, stage: u8, read: &Read<'_>) -> Option<PacketHeader> {
+    let data = bytes::<HEADER_BYTES>(read, header, 0)?;
+    let layout = Layout::decode(header, &data)?;
+    if layout.stage != stage { return None; }
+    let hash = Cell::new(data.chunks_exact(4).fold(crate::gpu::BUFFER_HASH_SEED,
+        |hash, word| crate::gpu::fold_buffer_hash(hash, u32::from_le_bytes(word.try_into().unwrap()))));
+    let checked = |address, out: &mut [u8]| {
+        read(address, out)?;
+        hash.set(out.iter().fold(hash.get(), |hash, &byte| crate::gpu::fold_buffer_hash(hash, u32::from(byte))));
+        Some(())
+    };
+    let declaration = Declaration::read(layout, &data, &checked);
+    let instance = if stage == VERTEX {
+        let specials = address(&data, 0x28);
+        if specials == 0 { Some(0) } else if layout.contains(specials, 0x30) {
+            bytes::<10>(&checked, specials, 0x16).map(|data| {
+                let end = half(&data, 0);
+                let modifier = address(&data, 2);
+                if modifier & (1 << 20) != 0 && (1..=32).contains(&end) { 0x8c + u32::from(end) - 1 } else { 0 }
+            })
+        } else { None }
+    } else { None };
+    Some(PacketHeader {
+        entry: layout.entry, hash: hash.get(), instance, wave: declaration.pairs.wave,
+        inputs: declaration.pairs.input_address, colors: declaration.pairs.color_formats, early: declaration.pairs.early_tests,
+    })
+}
+
 // The title's decoder at +1d0a820. A readable absence compares as zero.
 fn instance_location(modifier: u64) -> u32 {
     if modifier & 0x14 == 4 { 0x8c + ((modifier >> 19) & 0x1f) as u32 } else { 0 }

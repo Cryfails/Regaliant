@@ -810,7 +810,7 @@ sysv! {
     fn draw_index_indirect_identified(cb: u64, offset: u32, modifier: u64, bit: u64, guest_rbp: u64) -> u64 {
         let packet = draw_index_indirect(cb, offset, modifier);
         if packet != 0 {
-            crate::gpu::native_pass::indexed_issue(cb, packet, bit, guest_rbp);
+            crate::gpu::native_pass::indexed_issue(cb, packet, bit, guest_rbp, offset, modifier);
         }
         packet
     }

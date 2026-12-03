@@ -32,12 +32,98 @@ struct Bounds {
     ceiling: u64,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Member {
-    draw: u64,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Gap {
+    Read, PassSetup, PassEncoder, PassStale, Preset, RasterMismatch, RasterAmbiguous,
+    Base, Frame, Header, RootStale, RootLength, Colour, Lower, Unmatched, Settled,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+impl Gap {
+    const ALL: [Self; 16] = [
+        Self::Read, Self::PassSetup, Self::PassEncoder, Self::PassStale, Self::Preset,
+        Self::RasterMismatch, Self::RasterAmbiguous, Self::Base, Self::Frame, Self::Header,
+        Self::RootStale, Self::RootLength, Self::Colour, Self::Lower, Self::Unmatched, Self::Settled,
+    ];
+
+    fn name(self) -> &'static str {
+        ["checked_read", "pass_setup_unread", "pass_slot_encoder", "pass_slot_stale",
+         "preset_218", "raster_slot_mismatch", "raster_ambiguous", "argument_base_disagrees",
+         "walk_frame", "header_content", "root_stale_guard_off", "root_length",
+         "colour_owner_consumed", "old_core_unread", "unmatched", "settled_different"][self as usize]
+    }
+}
+
+type Read<T> = Result<T, Gap>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Guard { Consumed, NotConsumed, Stale }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Root {
+    address: u64,
+    words: [u32; 2],
+    guards: [Guard; 2],
+    selection: u32,
+    destinations: [Option<u64>; 2],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RasterValue {
+    mode: u32,
+    cull: u32,
+    bias: [u32; 2],
+}
+
+#[derive(Clone, Copy, Debug)]
+struct OpenValues {
+    pass: Read<PassSlot>,
+    raster: [Read<RasterValue>; 3],
+    polygon: Read<u8>,
+    preset: Read<()>,
+    stencil: Read<Option<[u8; 2]>>,
+    witness_label: bool,
+}
+
+impl Default for OpenValues {
+    fn default() -> Self {
+        Self {
+            pass: Err(Gap::PassSetup), raster: [Err(Gap::Read); 3], polygon: Err(Gap::Read),
+            preset: Err(Gap::Read), stencil: Err(Gap::Read), witness_label: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Run {
+    raster: Read<RasterValue>,
+    index: Read<(u64, u32, u32)>,
+    root: Read<Root>,
+    stages: [Read<Option<super::readers::PacketHeader>>; 2],
+    instance: Read<u32>,
+}
+
+impl Default for Run {
+    fn default() -> Self {
+        Self {
+            raster: Err(Gap::Frame), index: Err(Gap::Frame), root: Err(Gap::Frame),
+            stages: [Err(Gap::Frame); 2], instance: Err(Gap::Frame),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Member {
+    draw: u64,
+    offset: u32,
+    modifier: u64,
+    base: Read<u64>,
+    record: Read<[u32; 5]>,
+    run: usize,
+    settled: Read<()>,
+    consumed: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
 struct Walk {
     epoch: u64,
     serial: u64,
@@ -46,16 +132,23 @@ struct Walk {
     frame: u64,
     cb: u64,
     encoder: u64,
+    context: u64,
+    section: u64,
     bounds: Bounds,
     span_end: u64,
     hash: u64,
+    pass_serial: u64,
     count: usize,
+    run_count: usize,
+    trackers: Option<[u32; 2]>,
+    values: OpenValues,
 }
 
 struct Slot {
     state: AtomicU8,
     walk: UnsafeCell<MaybeUninit<Walk>>,
     members: UnsafeCell<[MaybeUninit<Member>; MEMBERS]>,
+    runs: UnsafeCell<[MaybeUninit<Run>; MEMBERS]>,
 }
 
 // OPEN has one producer, CLOSED is immutable until claimed with one CAS,
@@ -157,12 +250,15 @@ const PRESET: u64 = 0x911ab0;
 
 static ACTIVE: AtomicU64 = AtomicU64::new(0);
 const PRESET_SWITCH: u64 = 1 << 63;
+const PACKET_ONLY: u64 = 1 << 62;
+const WINDOW_BITS: u64 = !(PRESET_SWITCH | PACKET_ONLY);
 
-fn epoch() -> u64 { ACTIVE.load(Relaxed) & !PRESET_SWITCH }
+pub(super) fn only() -> bool { ACTIVE.load(Relaxed) & PACKET_ONLY != 0 }
+fn epoch() -> u64 { ACTIVE.load(Relaxed) & WINDOW_BITS }
 
 pub(super) fn setup_wanted(rva: u64, epoch: u64) -> bool {
     let active = ACTIVE.load(Relaxed);
-    epoch != 0 && active & !PRESET_SWITCH == epoch
+    epoch != 0 && active & WINDOW_BITS == epoch
         && (matches!(rva, BIND | CONSTRUCT_RASTER) || rva == PRESET && active & PRESET_SWITCH != 0)
 }
 
@@ -237,14 +333,27 @@ pub(super) fn capture_setup(
     });
 }
 
-struct Memory {
+struct Memory<'a> {
     mapping: u64,
+    _lifetime: std::marker::PhantomData<&'a ()>,
+    #[cfg(test)]
+    fixture: Option<&'a dyn Fn(u64, &mut [u8]) -> Option<()>>,
 }
 
-impl Memory {
-    fn current() -> Self { Self { mapping: crate::mem::MAP_GEN.load(Acquire) } }
+impl<'a> Memory<'a> {
+    fn current() -> Self {
+        Self { mapping: crate::mem::MAP_GEN.load(Acquire), _lifetime: std::marker::PhantomData,
+            #[cfg(test)] fixture: None }
+    }
+
+    #[cfg(test)]
+    fn fixture(copy: &'a dyn Fn(u64, &mut [u8]) -> Option<()>) -> Self {
+        Self { mapping: 0, _lifetime: std::marker::PhantomData, fixture: Some(copy) }
+    }
 
     fn copy(&self, address: u64, bytes: &mut [u8]) -> Option<()> {
+        #[cfg(test)]
+        if let Some(copy) = self.fixture { return copy(address, bytes); }
         crate::mem::copy_checked_walk(address, bytes, self.mapping).ok()
     }
 
@@ -441,6 +550,322 @@ impl Pool {
     }
 }
 
+impl Bounds {
+    fn read(memory: &Memory, cb: u64) -> Read<Self> {
+        let bytes = memory.read::<32>(cb, 0).ok_or(Gap::Read)?;
+        let [begin, end, cursor, ceiling] = std::array::from_fn(|i| qword(&bytes, i * 8));
+        if begin == 0 || (begin | end | cursor | ceiling) & 3 != 0
+            || !(begin <= cursor && cursor <= ceiling && ceiling <= end)
+        {
+            return Err(Gap::Frame);
+        }
+        Ok(Self { begin, end, cursor, ceiling })
+    }
+
+    fn same_backing(self, other: Self) -> bool { self.begin == other.begin && self.end == other.end }
+}
+
+fn reaching_pass(pass: PassSlot, expected: bool, encoder: u64) -> Read<PassSlot> {
+    if !expected || !matches!(pass.bind_rva, SPOT | CASCADE | CASCADE_ALT) {
+        return Err(Gap::PassSetup);
+    }
+    if pass.encoder != encoder { return Err(Gap::PassEncoder); }
+    if pass.valid & 1 == 0 { return Err(Gap::Read); }
+    Ok(pass)
+}
+
+fn raster_output(record: Raster, template: u64) -> [u8; 16] {
+    let bias = if f32::from_bits(record.bias0) != 0.0 || f32::from_bits(record.bias1) != 0.0 {
+        0x0100_1808
+    } else { 0x0100_0008 };
+    let high = ((template >> 32) as u32 & 0xfeff_fc90) | (record.mode << 3)
+        | (record.mode & 0xfeff_fcf7) | (record.cull & 0xfeff_fc97) | bias;
+    let mut result = [0; 16];
+    result[..4].copy_from_slice(&(template as u32).to_le_bytes());
+    result[4..8].copy_from_slice(&high.to_le_bytes());
+    result[8..12].copy_from_slice(&(record.bias0 ^ 0x8000_0000).to_le_bytes());
+    result[12..].copy_from_slice(&(record.bias1 ^ 0x8000_0000).to_le_bytes());
+    result
+}
+
+fn raster_value(record: Raster) -> RasterValue {
+    RasterValue { mode: record.mode, cull: record.cull,
+        bias: [record.bias0 ^ 0x8000_0000, record.bias1 ^ 0x8000_0000] }
+}
+
+fn match_raster(pass: PassSlot, slots: [[u8; 16]; 3], template: u64, polygon: u8,
+    fallback: Option<[u8; 16]>) -> [Read<RasterValue>; 3] {
+    if polygon != 0 {
+        let record = Raster { mode: 0x20, ..Default::default() };
+        let value = if slots.iter().all(|&bytes| Some(bytes) == fallback)
+            && fallback == Some(raster_output(record, template))
+        { Ok(raster_value(record)) } else { Err(Gap::RasterMismatch) };
+        return [value; 3];
+    }
+    let known = |i: usize| pass.valid & (2 << i) != 0 && pass.raster[i].serial_lo == pass.serial as u32;
+    let outputs = pass.raster.map(|record| raster_output(record, template));
+    std::array::from_fn(|i| {
+        if !known(i) { return Err(Gap::PassStale); }
+        if outputs[i] != slots[i] { return Err(Gap::RasterMismatch); }
+        let value = raster_value(pass.raster[i]);
+        if (0..3).any(|j| j != i && known(j) && outputs[j] == outputs[i]
+            && raster_value(pass.raster[j]) != value)
+        { return Err(Gap::RasterAmbiguous); }
+        Ok(value)
+    })
+}
+
+// S218, +0x904d57: both compares ALWAYS and all six operations KEEP.
+fn preset_content(bytes: &[u8; 32]) -> bool {
+    let control = dword(bytes, 4);
+    control & 0x80 != 0 && (control >> 8) & 7 == 7 && (control >> 20) & 7 == 7
+        && dword(bytes, 12) & 0x00ff_ffff == 0
+}
+
+fn read_open(memory: &Memory, image: u64, c: u64, e: u64, pass: Read<PassSlot>, switch: bool) -> OpenValues {
+    let renderer = memory.u64(image, 0x2f0a5f8);
+    let polygon = memory.u64(c, 0x68).and_then(|at| memory.read::<1>(at, 0xd86))
+        .map(|[byte]| byte).ok_or(Gap::Read);
+    let raster = (|| {
+        let pass = pass?;
+        let polygon = polygon?;
+        let slots = memory.read::<48>(e, 0x1d8).ok_or(Gap::Read)?;
+        let template = memory.u64(image, 0x27831a8).ok_or(Gap::Read)?;
+        let fallback = if polygon != 0 { renderer.and_then(|r| memory.read::<16>(r, 0x168)) } else { None };
+        Ok(match_raster(pass, std::array::from_fn(|i| slots[i * 16..i * 16 + 16].try_into().unwrap()),
+            template, polygon, fallback))
+    })().unwrap_or_else(|why| [Err(why); 3]);
+    let preset = (|| {
+        let pass = pass?;
+        let pointer = if switch {
+            if pass.valid & 16 == 0 || pass.ds_serial_lo != pass.serial as u32 {
+                return Err(Gap::PassStale);
+            }
+            pass.ds_preset
+        } else {
+            renderer.and_then(|r| r.checked_add(0x218)).ok_or(Gap::Read)?
+        };
+        let bytes = memory.read::<32>(pointer, 0).ok_or(Gap::Read)?;
+        if !switch {
+            let reaching = memory.read::<16>(e, 0xd8).ok_or(Gap::Read)?;
+            let dirty = memory.read::<4>(e, 0xc).ok_or(Gap::Read)?;
+            if reaching != bytes[..16] || dword(&dirty, 0) & 0x600 != 0 { return Err(Gap::Preset); }
+        }
+        preset_content(&bytes).then_some(()).ok_or(Gap::Preset)
+    })();
+    let stencil = if preset.is_ok() { Ok(None) } else if let Err(why) = pass { Err(why) } else {
+        (|| Some([memory.read::<1>(e, 0xec)?[0], memory.read::<1>(e, 0xf4)?[0]]))()
+            .map(Some).ok_or(Gap::Read)
+    };
+    OpenValues { pass, raster, polygon, preset, stencil, witness_label: !switch }
+}
+
+fn root_guard(mode: u32, mask: u32, length: u16) -> Read<Guard> {
+    if length == 0 { return Ok(Guard::NotConsumed); }
+    if mode & mask == 0 { return Ok(Guard::Stale); }
+    if length != 2 { return Err(Gap::RootLength); }
+    Ok(Guard::Consumed)
+}
+
+fn read_root(memory: &Memory, walk: &Walk, material: Read<u64>, state: Read<[u8; 32]>) -> Read<Root> {
+    let state = state?;
+    let base = memory.u64(walk.section, 0x38).ok_or(Gap::Read)?;
+    let offset = u64::from((dword(&state, 0x18) << 2) & 0x03ff_fffc);
+    let address = base.checked_add(offset).ok_or(Gap::Read)?;
+    let mode = memory.read::<4>(walk.encoder, 0x18).ok_or(Gap::Read)?;
+    let guard = |encoder, cb, mode_mask| {
+        let header = memory.u64(walk.encoder, encoder).ok_or(Gap::Header)?;
+        if memory.u64(walk.cb, cb) != Some(header) { return Err(Gap::Header); }
+        let length = if header == 0 { 0 } else {
+            let user = memory.u64(header, 8).ok_or(Gap::Read)?;
+            u16::from_le_bytes(memory.read(user, 0x2a).ok_or(Gap::Read)?)
+        };
+        root_guard(dword(&mode, 0), mode_mask, length)
+    };
+    let guards = [guard(0x1d0, 0x118, 0xf)?, guard(0x1c8, 0xa8, 0x10)?];
+    let bytes = memory.read::<8>(address, 0).ok_or(Gap::Read)?;
+    let selection = memory.read::<4>(material?, 0x3f4).ok_or(Gap::Read)?;
+    let selection = dword(&selection, 0);
+    let packed = |bit: u32| {
+        if selection & (1 << bit) == 0 { return None; }
+        let offset = (selection & ((1 << bit) - 1)).count_ones();
+        memory.u64(address, u64::from(offset) * 8)
+    };
+    Ok(Root { address, words: [dword(&bytes, 0), dword(&bytes, 4)], guards, selection,
+        destinations: [packed(1), packed(8)] })
+}
+
+fn read_run(memory: &Memory, walk: &Walk, rbp: u64, ord: u32) -> Run {
+    let material = (|| {
+        let list = memory.u64(rbp.checked_sub(0x70)?, 0)?;
+        let table = memory.u64(list, 0x10)?;
+        memory.u64(table, u64::from(ord.checked_sub(1)?) * 8)
+    })().ok_or(Gap::Frame);
+    let state = rbp.checked_sub(0x78).and_then(|at| memory.u64(at, 0))
+        .and_then(|at| memory.read::<32>(at, 0)).ok_or(Gap::Frame);
+    let raster = (|| {
+        let selector = memory.read::<4>(material?, 0x3e0).ok_or(Gap::Read)?;
+        walk.values.raster[match dword(&selector, 0) { 1 => 1, 2 => 2, _ => 0 }]
+    })();
+    let index = state.map(|state| {
+        let upper = dword(&state, 0xc);
+        let base = u64::from(dword(&state, 8)) | (u64::from(upper & 0xffff) << 32);
+        let width = if upper & 0x3fff_0000 == 0x4_0000 { 32 } else { 16 };
+        (base, dword(&state, 0x10), width)
+    });
+    let header = |encoder, cb, stage| {
+        let at = memory.u64(walk.encoder, encoder).ok_or(Gap::Header)?;
+        if memory.u64(walk.cb, cb) != Some(at) { return Err(Gap::Header); }
+        if stage == 1 && at == 0 { return Ok(None); }
+        super::readers::packet_header(at, stage, &|a, bytes| memory.copy(a, bytes))
+            .map(Some).ok_or(Gap::Header)
+    };
+    let stages = [header(0x1d0, 0x118, 2), header(0x1c8, 0xa8, 1)];
+    let instance = if memory.read::<1>(walk.cb, 0x1e0).is_some_and(|[selector]| selector | 2 == 2) {
+        stages[0].and_then(|header| header.and_then(|header| header.instance).ok_or(Gap::Header))
+    } else { Err(Gap::Header) };
+    Run { raster, index, root: read_root(memory, walk, material, state), stages, instance }
+}
+
+fn argument_base(memory: &Memory, section: u64, rbp: u64) -> Read<u64> {
+    let v = rbp.checked_sub(0x58).and_then(|at| memory.read::<8>(at, 0)).ok_or(Gap::Read)?;
+    let base = qword(&v, 0) & ((1 << 48) - 1);
+    let from_section = memory.u64(section, 0x40).ok_or(Gap::Read)? & ((1 << 48) - 1);
+    (base != 0 && base == from_section).then_some(base).ok_or(Gap::Base)
+}
+
+fn argument_words(memory: &Memory, base: Read<u64>, offset: u32) -> Read<[u32; 5]> {
+    let bytes = memory.read::<20>(base?, u64::from(offset)).ok_or(Gap::Read)?;
+    Ok(std::array::from_fn(|i| dword(&bytes, i * 4)))
+}
+
+fn span_hash(memory: &Memory, start: u64, end: u64) -> Read<u64> {
+    let mut at = start;
+    let mut hash = crate::gpu::BUFFER_HASH_SEED;
+    if start >= end || (start | end) & 3 != 0 { return Err(Gap::Frame); }
+    // Copy in the same 4 KiB chunks as handover::hash.
+    let mut bytes = [0; 4096];
+    while at < end {
+        let n = (end - at).min(bytes.len() as u64) as usize;
+        memory.copy(at, &mut bytes[..n]).ok_or(Gap::Read)?;
+        for word in bytes[..n].chunks_exact(4) {
+            hash = crate::gpu::fold_buffer_hash(hash, dword(word, 0));
+        }
+        at += n as u64;
+    }
+    Ok(hash)
+}
+
+pub(super) fn walk_open(section: u64, draw: u64, context: u64, rsp: u64) {
+    let active = epoch();
+    if active == 0 || super::report::scored_epoch() != Some(active) { return; }
+    let Some(pool) = POOL.get() else { return; };
+    let memory = Memory::current();
+    if !memory.read::<4>(draw, 0x20).is_some_and(|kind| dword(&kind, 0) == 0) { return; }
+    let Some(producer) = super::span::producer() else { return; };
+    let Some(encoder) = memory.u64(context, 0) else { return; };
+    let Some(cb) = memory.u64(encoder, 0) else { return; };
+    let Ok(bounds) = Bounds::read(&memory, cb) else { return; };
+    let Some(frame) = rsp.checked_sub(8) else { return; };
+    pool.producer(producer, true, |index, state| {
+        if let Some(id) = state.open {
+            let prior = unsafe { (*pool.slots[id].walk.get()).assume_init_ref() };
+            if prior.epoch == active && rsp < prior.frame { return; }
+            state.open = None;
+            pool.release(id);
+        }
+        let pass = reaching_pass(state.pass, state.pass_epoch == active, encoder);
+        let settings = ACTIVE.load(Relaxed);
+        if settings & WINDOW_BITS != active { return; }
+        let values = read_open(&memory, crate::jobidle::image_base(), context, encoder, pass,
+            settings & PRESET_SWITCH != 0);
+        pool.reserve(index, state, Walk {
+            epoch: active, producer, caller_rva: if state.pass_epoch == active { state.pass.bind_rva } else { 0 },
+            cb, encoder, context, section, frame, bounds,
+            pass_serial: pass.map_or(0, |pass| pass.serial), values, ..Default::default()
+        });
+    });
+}
+
+pub(super) fn member(cb: u64, draw: u64, bit: u64, frame: u64, offset: u32, modifier: u64) {
+    let active = epoch();
+    if active == 0 { return; }
+    let Some(pool) = POOL.get() else { return; };
+    let Some(producer) = super::span::producer() else { return; };
+    pool.producer(producer, false, |_, state| {
+        let Some(id) = state.open else { return; };
+        let slot = &pool.slots[id];
+        let walk = unsafe { (*slot.walk.get()).assume_init_mut() };
+        if walk.epoch != active || walk.frame != frame || walk.cb != cb { return; }
+        if walk.count >= MEMBERS {
+            if walk.count == MEMBERS { pool.member_cap.hit(); }
+            walk.count += 1;
+            pool.member_cap.see(walk.count);
+            return;
+        }
+        let memory = Memory::current();
+        let trackers = (|| {
+            let material = memory.read::<4>(frame.checked_sub(0x5c)?, 0)?;
+            let state = memory.read::<4>(frame.checked_sub(0x90)?, 0)?;
+            Some([dword(&material, 0), dword(&state, 0)])
+        })();
+        if trackers.is_none() || trackers != walk.trackers || walk.run_count == 0 {
+            let run = trackers.map_or_else(Run::default, |trackers| read_run(&memory, walk, frame, trackers[0]));
+            unsafe { (&mut *slot.runs.get())[walk.run_count].write(run); }
+            walk.run_count += 1;
+            walk.trackers = trackers;
+        }
+        let in_frame = frame.checked_sub(0xa8).and_then(|at| memory.read::<16>(at, 0))
+            .is_some_and(|bytes| qword(&bytes, 0) == walk.section && qword(&bytes, 8) == walk.context);
+        let base = if in_frame && bit.checked_mul(20) == Some(u64::from(offset)) {
+            argument_base(&memory, walk.section, frame)
+        } else { Err(Gap::Frame) };
+        let record = argument_words(&memory, base, offset);
+        let draw = Member { draw, offset, modifier, base, record, run: walk.run_count - 1,
+            settled: Err(Gap::Unmatched), consumed: false };
+        pool.append(id, draw);
+    });
+}
+
+pub(super) fn walk_exit(frame: u64) {
+    let active = epoch();
+    if active == 0 { return; }
+    let Some(pool) = POOL.get() else { return; };
+    let Some(producer) = super::span::producer() else { return; };
+    pool.producer(producer, false, |_, state| {
+        let Some(id) = state.open else { return; };
+        let walk = unsafe { (*pool.slots[id].walk.get()).assume_init_mut() };
+        if walk.frame != frame { return; }
+        state.open = None;
+        if walk.epoch != active || walk.count == 0 || walk.count > MEMBERS {
+            pool.release(id);
+            return;
+        }
+        let memory = Memory::current();
+        let end = Bounds::read(&memory, walk.cb).ok()
+            .filter(|end| end.same_backing(walk.bounds))
+            .and_then(|end| span_hash(&memory, walk.bounds.cursor, end.cursor).ok().map(|hash| (end.cursor, hash)));
+        if let Some((end, hash)) = end {
+            walk.span_end = end;
+            walk.hash = hash;
+            pool.close(id);
+        } else {
+            pool.release(id);
+        }
+    });
+}
+
+pub(super) fn retire_producer(who: u64) {
+    if let Some(pool) = POOL.get() && let Some(index) = pool.producer_index(who, false) {
+        let producer = &pool.producers[index];
+        producer.retired.store(1, Release);
+        if let Some(mut guard) = producer.claim() && let Some(id) = guard.state().open.take() {
+            pool.release(id);
+        }
+        pool.release_producer(index);
+    }
+}
+
 static POOL: OnceLock<Pool> = OnceLock::new();
 
 pub(super) fn install() -> usize { POOL.get_or_init(Pool::new).bytes() }
@@ -450,13 +875,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn packet_decodes_bounds_arguments_root_and_pass_checks() {
+        let copy = |address, out: &mut [u8]| {
+            match (address, out.len()) {
+                (0x3040, 8) | (0x4fa8, 8) => out.copy_from_slice(&0x0000_1234_4321_0010_u64.to_le_bytes()),
+                (0x2020, 8) => out.copy_from_slice(&0x1000_u64.to_le_bytes()),
+                _ => return None,
+            }
+            Some(())
+        };
+        assert_eq!(argument_base(&Memory::fixture(&copy), 0x3000, 0x5000), Ok(0x0000_1234_4321_0010));
+        assert_eq!(argument_base(&Memory::fixture(&copy), 0x3004, 0x5000), Err(Gap::Read));
+        assert_eq!(root_guard(0x11, 0xf, 2), Ok(Guard::Consumed));
+        assert_eq!(root_guard(0x11, 0x10, 0), Ok(Guard::NotConsumed));
+        assert_eq!(root_guard(0x20, 0xf, 2), Ok(Guard::Stale));
+
+        let mut preset = [0; 32];
+        preset[4..8].copy_from_slice(&0x0070_07e7_u32.to_le_bytes());
+        assert!(preset_content(&preset));
+        preset[12] = 0x10;
+        assert!(!preset_content(&preset));
+
+        let mut pass = PassSlot { serial: 17, encoder: 0x1000, bind_rva: SPOT, valid: 15, ..Default::default() };
+        pass.raster = std::array::from_fn(|i| Raster { mode: 0x40, cull: i as u32, serial_lo: 17, ..Default::default() });
+        let slots = pass.raster.map(|record| raster_output(record, 0));
+        assert_eq!(reaching_pass(pass, true, 0x1000).unwrap().serial, 17);
+        assert_eq!(reaching_pass(pass, true, 0x1004), Err(Gap::PassEncoder));
+        assert_eq!(reaching_pass(PassSlot { bind_rva: 0xabc, ..pass }, true, 0x1000), Err(Gap::PassSetup));
+        assert_eq!(match_raster(pass, slots, 0, 0, None)[1].unwrap().cull, 1);
+        pass.raster[1].serial_lo -= 1;
+        assert_eq!(match_raster(pass, slots, 0, 0, None)[1], Err(Gap::PassStale));
+        pass.raster[1] = Raster { cull: 8, ..pass.raster[0] };
+        let slots = pass.raster.map(|record| raster_output(record, 0));
+        assert_eq!(match_raster(pass, slots, 0, 0, None)[1], Err(Gap::RasterAmbiguous));
+    }
+
+    #[test]
     fn full_producer_ring_reports_cap_and_keeps_earlier_walks() {
         let pool = Pool::new();
         let who = 3;
         for draw in 1..=PENDING {
             pool.producer(who, true, |index, producer| {
                 let id = pool.reserve(index, producer, Walk { producer: who, ..Default::default() }).unwrap();
-                assert!(pool.append(id, Member { draw: draw as u64 }));
+                assert!(pool.append(id, Member { draw: draw as u64, offset: 0, modifier: 0, base: Ok(1), record: Ok([0; 5]),
+                    run: 0, settled: Ok(()), consumed: false }));
                 producer.open = None;
                 pool.close(id);
             }).unwrap();
@@ -465,7 +927,7 @@ mod tests {
             assert_eq!(pool.reserve(index, producer, Walk::default()), None);
             let first = index * PENDING;
             assert_eq!(pool.slots[first].state.load(Acquire), CLOSED);
-            assert_eq!(unsafe { (*pool.slots[first].members.get())[0].assume_init_ref().draw }, 1);
+            assert_eq!(unsafe { (&*pool.slots[first].members.get())[0].assume_init_ref().draw }, 1);
             pool.release(first);
             assert!(pool.reserve(index, producer, Walk::default()).is_some());
         }).unwrap();

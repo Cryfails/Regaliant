@@ -1132,6 +1132,7 @@ pub(super) fn sampled_walk_active(epoch: u64) -> bool {
 
 pub(crate) fn cancel_fiber(producer: u64) {
     if producer != 0 {
+        super::packet::retire_producer(producer);
         let order_epoch = super::order::epoch();
         if order_epoch != 0 { super::order::cancel_walks(order_epoch, producer); }
         if let Some(book) = BOOK.get() {
@@ -1299,7 +1300,12 @@ pub(super) fn note_indirect_range(epoch: u64, section: u64, draw: super::readers
 
 /// Called by the existing indexed-indirect import only for the selected
 /// child. The title's r12 identifies the bit without using the draw operand.
-pub(crate) fn indexed_issue(cb: u64, packet: u64, bit: u64, _guest_rbp: u64) {
+pub(crate) fn indexed_issue(cb: u64, packet: u64, bit: u64, guest_rbp: u64, offset: u32, modifier: u64) {
+    let gate = GATE.load(Relaxed);
+    if gate & PACKET_WALKS != 0 {
+        super::packet::member(cb, packet, bit, guest_rbp, offset, modifier);
+        if super::packet::only() { return; }
+    }
     let Some(book) = BOOK.get() else { return };
     let Ok(bit) = u16::try_from(bit) else { return };
     let Some(producer) = producer() else { return };
@@ -1343,6 +1349,12 @@ pub(crate) fn indexed_issue(cb: u64, packet: u64, bit: u64, _guest_rbp: u64) {
 }
 
 pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
+    if GATE.load(Relaxed) & PACKET_WALKS != 0 {
+        if let Some(rsp) = saved(regs, 4).checked_add(SAVED_RSP_BIAS) {
+            super::packet::walk_open(saved(regs, 7), saved(regs, 2), saved(regs, 1), rsp);
+        }
+        if super::packet::only() { return; }
+    }
     let proof_epoch = super::readers::proof::active();
     if proof_epoch != 0 && let Some(stack) = saved(regs, 4).checked_add(SAVED_RSP_BIAS) {
         super::readers::proof::walk_entry(proof_epoch, stack, saved(regs, 7), saved(regs, 2), saved(regs, 1));
@@ -1530,6 +1542,10 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
 }
 
 pub(crate) extern "sysv64" fn walk_exit_hook(regs: *const u64, _: u32) {
+    if GATE.load(Relaxed) & PACKET_WALKS != 0 {
+        super::packet::walk_exit(saved(regs, 5));
+        if super::packet::only() { return; }
+    }
     let order_epoch = super::order::epoch();
     if order_epoch != 0 {
         if let Some(rsp) = saved(regs, 4).checked_add(SAVED_RSP_BIAS + FRAME_BYTES) {

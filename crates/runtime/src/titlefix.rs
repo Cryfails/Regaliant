@@ -1310,7 +1310,7 @@ pub(crate) fn native_walk_hook_specs() -> [crate::patch::GatedHook; 2] {
     use crate::patch::{GatedHandler, GatedHook};
 
     let handlers: [HookHandler; 2] = [np::walk_entry_hook, np::walk_exit_hook];
-    let masks = [np::ADMISSION, np::ACTIVE_WALKS | np::ORDER_WALKS];
+    let masks = [np::ADMISSION, np::ACTIVE_WALKS | np::ORDER_WALKS | np::PACKET_WALKS];
     let address = np::gate_address();
     std::array::from_fn(|i| {
         let (rva, len, _) = NATIVE_PASS_SITES[i];

@@ -18,7 +18,8 @@ const PHASE_WORDS: usize = 8;
 const PHASE_BASE: usize = MAX_SITES * SITE_WORDS;
 const LOSS_BASE: usize = PHASE_BASE + Phase::ALL.len() * PHASE_WORDS;
 const THREADS: usize = 128;
-const THREAD_WORDS: usize = 4;
+// Extend each existing thread row by the walk and hand-over net TSC sums.
+const THREAD_WORDS: usize = 6;
 const THREAD_BASE: usize = LOSS_BASE + Loss::ALL.len();
 const THREAD_LOSS: usize = THREAD_BASE + THREADS * THREAD_WORDS;
 const SEAL_DROPS: usize = THREAD_LOSS + 1;
@@ -654,7 +655,8 @@ impl Drop for PacketTimer {
             return;
         }
         let raw = elapsed.saturating_sub(reads.children);
-        let net = raw.saturating_sub(PACKET_PAIR.load(Relaxed));
+        let pair = PACKET_PAIR.load(Relaxed);
+        let net = raw.saturating_sub(pair);
         let ratio = f64::from_bits(PACKET_CLOCK.load(Relaxed));
         let convert = |ticks| (ticks as f64 * ratio) as u64;
         let qpc = convert(net);
@@ -698,6 +700,16 @@ impl Drop for PacketTimer {
             }
             moved
         });
+        if let Some(thread) = worker {
+            let word = match self.phase {
+                Phase::PacketOpen | Phase::PacketSetup | Phase::PacketMember | Phase::PacketRun
+                | Phase::PacketExit | Phase::PacketSeal => 4,
+                _ => 5,
+            };
+            // Use signed net ticks so even a child shorter than the pair
+            // contributes the same amount as in the aggregate M0 sum.
+            thread[word].fetch_add((raw + moved).wrapping_sub(pair), Relaxed);
+        }
         totals[3].fetch_max(convert(net + moved), Relaxed);
         totals[1].fetch_add(1, Relaxed);
     }
@@ -732,9 +744,16 @@ fn m0_us(raw: u64, hits: u64, pair: f64, tsc_hz: u64, flips: usize, complete: bo
         .then(|| (raw as f64 - hits as f64 * pair).max(0.0) * 1_000_000.0 / tsc_hz as f64 / flips as f64)
 }
 
+fn packet_thread_maxima(delta: impl Fn(usize) -> Option<i64>) -> [u64; 2] {
+    [4, 5].map(|word| (0..THREADS)
+        .filter_map(|thread| delta(THREAD_BASE + thread * THREAD_WORDS + word))
+        .max().unwrap_or(0).max(0) as u64)
+}
+
 fn render_packet_cost(
     out: &mut String, label: &str, window: &Window, flips: usize,
-    delta: impl Fn(usize) -> Option<u64>, phase_ticks: &[Option<u64>; Phase::ALL.len()],
+    delta: impl Fn(usize) -> Option<u64>, thread_delta: impl Fn(usize) -> Option<i64>,
+    phase_ticks: &[Option<u64>; Phase::ALL.len()],
 ) {
     let hz = frequency_hz();
     let tsc_hz = crate::hle::kernel::time::tsc_hz();
@@ -785,6 +804,11 @@ fn render_packet_cost(
         else { (pair * 1_000_000_000.0 / tsc_hz as f64).to_string() };
     let _ = writeln!(out, "NPASS PACKET_M0 label={label} raw_ticks={raw_ticks} completed_hits={completed_hits} pair_ticks={pair} tsc_hz={tsc_hz} flips={flips} b7_m0_us={b7_m0_us} b7_truncated_us={b7_sum_us} b7={b7}");
     let _ = writeln!(out, "NPASS TIMER_PAIR label={label} samples=64 method=min_fenced_rdtsc pair_ticks={pair} tsc_hz={tsc_hz} timer_pair_ns={timer_pair_ns}");
+    let format_max = |ticks| if available {
+        (ticks as f64 * 1_000_000.0 / tsc_hz as f64 / flips as f64).to_string()
+    } else { "unavailable".into() };
+    let [largest_walk_us, largest_handover_us] = packet_thread_maxima(thread_delta).map(format_max);
+    let _ = writeln!(out, "NPASS PACKET_THREADS label={label} largest_walk_us={largest_walk_us} largest_handover_us={largest_handover_us}");
 }
 
 
@@ -983,7 +1007,8 @@ pub(super) fn render(
     let _ = writeln!(out, "NPASS READER_PROJECT label={label} capacity={project_capacity} high_water={project_peak} dropped={project_drops} structured_capacity={large_capacity} structured_high_water={large_peak} issue_high_water={issue_peak} issue_dropped={issue_drops}");
     }
     if window.packet {
-        render_packet_cost(out, label, window, flips, delta, &phase_ticks);
+        let thread_delta = |i: usize| cuts.as_ref().map(|(a, b)| b[i].wrapping_sub(a[i]) as i64);
+        render_packet_cost(out, label, window, flips, delta, thread_delta, &phase_ticks);
         // The schema bound is Phase::ALL, including four site_timers phases.
         let size = Phase::ALL.len();
         let high_water = PHASES.iter().filter(|row| row.0[0].load(Relaxed) != 0).count();
@@ -1099,6 +1124,20 @@ fn unavailable(out: &mut String, label: &str, name: &str, status: &str, reason: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn np12_thread_maxima() {
+        let counter = |index| match index {
+            i if i == THREAD_BASE + 4 => Some(90),
+            i if i == THREAD_BASE + 5 => Some(1),
+            i if i == THREAD_BASE + THREAD_WORDS + 4 => Some(-1),
+            i if i == THREAD_BASE + THREAD_WORDS + 5 => Some(60),
+            _ => None,
+        };
+        assert_eq!(packet_thread_maxima(counter), [90, 60]);
+        let raw = 150 + 4 * 44;
+        assert_eq!(m0_us(raw, 4, 44.0, 1_000_000_000, 1, true), Some(0.15));
+    }
 
     #[test]
     fn np12_m0_known_duration() {

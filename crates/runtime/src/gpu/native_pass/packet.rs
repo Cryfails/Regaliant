@@ -1794,14 +1794,17 @@ fn link(id: usize) -> std::num::NonZeroUsize {
     std::num::NonZeroUsize::new(id + 1).unwrap()
 }
 
-// Indexed by the retained packet slot. Only W touches these counters.
-static W_PARTS: [AtomicU64; PRODUCERS * PENDING] = [const { AtomicU64::new(0) }; PRODUCERS * PENDING];
+#[derive(Default)]
+struct RresWalk {
+    first: AtomicU8,
+    parts: AtomicU64,
+}
 
 struct SealedLink {
     span: super::span::Sealed,
     overlap: bool,
     execution_hash: AtomicU8,
-    rres_first: Option<AtomicU8>,
+    rres: Option<RresWalk>,
     next: Option<std::num::NonZeroUsize>,
 }
 
@@ -1823,7 +1826,6 @@ impl PendingBatch {
                 kept = Some(reference);
                 pool.totals.matched.fetch_add(1, Relaxed);
                 if self.rres_w {
-                    W_PARTS[id].store(0, Relaxed);
                     let count = unsafe { (*slot.walk.get()).assume_init_ref() }.count;
                     pool.totals.rres_owner.matched_members.fetch_add(count as u64, Relaxed);
                 }
@@ -1838,7 +1840,7 @@ impl PendingBatch {
             walk.bounds.cursor..walk.span_end, walk.epoch, walk.producer, walk.serial, walk.count);
         unsafe { (*pool.slots[id].sealed.get()).write(SealedLink {
             span, overlap: false, execution_hash: AtomicU8::new(0),
-            rres_first: self.rres_w.then(|| AtomicU8::new(0)), next: self.first,
+            rres: self.rres_w.then(RresWalk::default), next: self.first,
         }); }
         self.first = Some(link(id));
     }
@@ -2110,9 +2112,9 @@ fn find_draw<T>(
             if i == 0 { reach.hit_index0.fetch_add(1, Relaxed); }
             if matches!(lookup, DrawLookup::Begin { worker: true }) { reach.hit_on_worker_cp.fetch_add(1, Relaxed); }
         }
-        if let DrawLookup::Rres { worker } = lookup && let Some(first) = &sealed.rres_first {
-            if i == 0 { pool.totals.rres_owner.first_member(first, worker, walk.count); }
-            rres_member(slot, reference.get() - 1, walk, members, i, worker);
+        if let DrawLookup::Rres { worker } = lookup && let Some(rres) = &sealed.rres {
+            if i == 0 { pool.totals.rres_owner.first_member(&rres.first, worker, walk.count); }
+            rres_member(slot, &rres.parts, walk, members, i, worker);
         }
         let run = unsafe { (&*slot.runs.get())[member.run].assume_init_ref() };
         return Some(use_draw(pool, walk, member, run, pages));
@@ -2121,7 +2123,7 @@ fn find_draw<T>(
     None
 }
 
-fn rres_member(slot: &Slot, slot_id: usize, walk: &Walk, members: &[MaybeUninit<Member>], i: usize, worker: bool) {
+fn rres_member(slot: &Slot, parts: &AtomicU64, walk: &Walk, members: &[MaybeUninit<Member>], i: usize, worker: bool) {
     use super::rres_w as w;
     let key = (walk.epoch, walk.producer, walk.serial);
     let at = unsafe { members[i].assume_init_ref() }.draw;
@@ -2133,7 +2135,7 @@ fn rres_member(slot: &Slot, slot_id: usize, walk: &Walk, members: &[MaybeUninit<
                 let run = unsafe { runs[m.run].assume_init_ref() };
                 (m.run, w::index_range(run.index.ok(), m.settled.and(m.record).ok()))
             });
-        let parts = W_PARTS[slot_id].fetch_add(1, Relaxed) + 1;
+        let parts = parts.fetch_add(1, Relaxed) + 1;
         w::start_part(key, walk.bounds.cursor, i, worker, parts, part);
     }
     w::member(key, i, at);

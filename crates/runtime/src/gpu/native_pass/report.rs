@@ -129,6 +129,7 @@ static CUTS: OnceLock<Box<[flightrec::MeasurementSlot<CUT_FIELDS>]>> = OnceLock:
 struct Window {
     oldcore: Option<std::sync::Arc<oldcore::Counters>>,
     w2: Option<std::sync::Arc<super::rres_w2::Score>>,
+    c3: Option<std::sync::Arc<super::packet::c3::Score>>,
     meter_edges: bool,
     label: &'static str,
     epoch: u64,
@@ -200,6 +201,9 @@ fn arm_settings(label: &str) -> Option<(&'static str, u64, u64, u64, bool, &'sta
         "K" => ("K", 1, 0, 1, false, readers::DEFAULT_OFF),
         "K2" => ("K2", 1, 0, 1, false, readers::DEFAULT_OFF),
         "K2T" => ("K2T", 1, 0, 1, false, readers::DEFAULT_OFF),
+        "N" => ("N", 1, 0, 1, false, readers::DEFAULT_OFF),
+        "U" => ("U", 1, 0, 1, false, readers::DEFAULT_OFF),
+        "F" => ("F", 1, 0, 1, false, readers::DEFAULT_OFF),
         "R" => ("R", 1, 0, 1, false, readers::DEFAULT_OFF),
         "W" => ("W", 1, 0, 1, false, readers::DEFAULT_OFF),
         "W0" => ("W0", 1, 0, 1, false, readers::DEFAULT_OFF),
@@ -219,8 +223,10 @@ fn arm_settings(label: &str) -> Option<(&'static str, u64, u64, u64, bool, &'sta
 
 fn rres_label(label: &str) -> bool { matches!(label, "W" | "W0") }
 
+fn c3_label(label: &str) -> bool { matches!(label, "N" | "U" | "F") }
+
 pub(super) fn packet_only_label(label: &str) -> bool {
-    matches!(label, "K" | "K2" | "K2T" | "R" | "W2") || rres_label(label)
+    matches!(label, "K" | "K2" | "K2T" | "R" | "W2") || rres_label(label) || c3_label(label)
 }
 
 fn packet_label(label: &str) -> bool { packet_only_label(label) || label == "L" }
@@ -228,6 +234,7 @@ fn packet_label(label: &str) -> bool { packet_only_label(label) || label == "L" 
 fn arm_intervals(intervals: &str) -> Result<usize, &'static str> {
     match intervals {
         "8" => Ok(SHORT_INTERVALS),
+        "32" => Ok(32),
         "128" => Ok(LONG_INTERVALS),
         _ => Err(USAGE),
     }
@@ -249,6 +256,7 @@ struct ArmOptions {
     legacy_reads: bool,
     witness_b: bool,
     c2w: bool,
+    c2_fault: bool,
     view: Option<u32>,
     oldcore_time: oldcore::Mode,
 }
@@ -275,7 +283,11 @@ impl ArmOptions {
                 "site_timers" => options.site_timers = true,
                 "legacy_reads" => options.legacy_reads = true,
                 "witness_b" => options.witness_b = true,
-                "native_emit=2" => options.c2w = true,
+                "native_emit=2" | "native_emit=4" => {
+                    if options.c2w { return Err(USAGE); }
+                    options.c2w = true;
+                    options.c2_fault = word.ends_with('4');
+                }
                 "oldcore_time=match" => options.oldcore_time = oldcore::Mode::Match,
                 "oldcore_time=timed" => options.oldcore_time = oldcore::Mode::Timed,
                 word if word.starts_with("view=") => {
@@ -290,7 +302,9 @@ impl ArmOptions {
     fn packet_options(mut self, label: &str) -> Result<Self, &'static str> {
         if (self.preset_hook || self.armed_ro_reads || self.site_timers || self.legacy_reads || self.witness_b) && !packet_label(label) { return Err(USAGE); }
         if self.refuse_armed && (label != "K" || self.armed_ro_reads) { return Err(USAGE); }
-        if self.c2w && (label != "K2" || self.legacy_reads) { return Err(USAGE); }
+        if self.c2w && (!(label == "K2" || c3_label(label)) || self.legacy_reads) { return Err(USAGE); }
+        if self.c2_fault != (label == "F") { return Err(USAGE); }
+        if c3_label(label) && !(self.c2w && self.preset_hook) { return Err(USAGE); }
         self.armed_ro_reads = packet_label(label) && !self.refuse_armed;
         let expected_mode = match label {
             "TM" => oldcore::Mode::Match, "T" => oldcore::Mode::Timed, _ => oldcore::Mode::Off,
@@ -327,7 +341,9 @@ fn s2_c2_census_arm_defaults_off_and_rejects_fault_arm_outside_f() {
     assert!(!ArmOptions::parse([]).unwrap().c2w);
     assert!(ArmOptions::parse(["native_emit=2"]).unwrap().packet_options("K2").unwrap().c2w);
     assert!(ArmOptions::parse(["native_emit=2"]).unwrap().packet_options("K").is_err());
-    assert!(ArmOptions::parse(["native_emit=4"]).is_err());
+    assert!(ArmOptions::parse(["native_emit=4", "preset_hook"]).unwrap().packet_options("N").is_err());
+    assert!(ArmOptions::parse(["native_emit=4", "preset_hook"]).unwrap().packet_options("F").unwrap().c2_fault);
+    assert!(ArmOptions::parse(["native_emit=2", "preset_hook"]).unwrap().packet_options("U").is_ok());
 }
 
 fn plan_requests_oldcore(plan: &str) -> bool {
@@ -387,6 +403,7 @@ fn arm_window<'a>(
 ) -> Result<(), &'static str> {
     let intervals = arm_intervals(intervals)?;
     let (label, level, rcs, sample, reader_capture, reader_disables) = arm_settings(label).ok_or(USAGE)?;
+    if intervals == 32 && !c3_label(label) { return Err(USAGE); }
     let options = ArmOptions::parse(words)?.packet_options(label)?;
     options.validate(level, reader_capture, intervals)?;
     require_measurement()?;
@@ -452,9 +469,14 @@ fn arm_window<'a>(
     };
     let meter_edges = oldcore_only || label == "W2" || boot_requests_oldcore();
     let counters = oldcore_only.then(Default::default);
+    use super::packet::c3::{Mode, Score};
+    let c3 = options.c2w.then(|| std::sync::Arc::new(Score::new(epoch, match label {
+        "U" => Mode::ForcedOld, "F" => Mode::DepthWritesOff, _ => Mode::Native,
+    })));
     control.active = Some(Window {
         oldcore: counters.clone(),
         w2: (label == "W2").then(|| super::rres_w2::arm(epoch, super::packet::SLOT_COUNT)),
+        c3: c3.clone(),
         meter_edges,
         label,
         epoch,
@@ -512,7 +534,7 @@ fn arm_window<'a>(
             crate::info!("NPASS RRES_HEADER label={label} fe2={fe2} r2_check={r2_check} late_place={late_place} img_once={img_once}");
         }
         super::packet::arm(epoch, packet_only, options.preset_hook, options.armed_ro_reads,
-            options.site_timers, options.legacy_reads, label == "K2T", options.witness_b, rres_w, label == "W2", options.c2w);
+            options.site_timers, options.legacy_reads, label == "K2T", options.witness_b, rres_w, label == "W2", c3);
     }
     readers::arm(epoch, reader_capture && level == 1, level == 1 && !packet_only && !oldcore_only, reader_disables);
     if draw_sites {
@@ -559,7 +581,7 @@ pub(super) fn readers_off(finish: impl FnOnce()) {
 }
 
 pub(crate) const USAGE: &str =
-    "usage: npass reset | npass arm <X|A|H|E1|A2|K|K2|K2T|R|TM|T|W|W0|W2|L|A3|P|A4|O1|O2|O3|S> <8|128> [seal_order=<0|1>] [cull_join=<0|1>] [lower_draw] [fam2_rows] [draw_sites=<0|1>] [reader_proof=<0|1>] [setters] [preset_hook] [armed_ro_reads|refuse_armed] [site_timers] [legacy_reads] [witness_b] [native_emit=2] [oldcore_time=<match|timed>] [view=<n>] | npass report | npass switch stream_receipts <0|1> | npass fault_shadow <0|1>";
+    "usage: npass reset | npass arm <X|A|H|E1|A2|K|K2|K2T|N|U|F|R|TM|T|W|W0|W2|L|A3|P|A4|O1|O2|O3|S> <8|32|128> [seal_order=<0|1>] [cull_join=<0|1>] [lower_draw] [fam2_rows] [draw_sites=<0|1>] [reader_proof=<0|1>] [setters] [preset_hook] [armed_ro_reads|refuse_armed] [site_timers] [legacy_reads] [witness_b] [native_emit=2|4] [oldcore_time=<match|timed>] [view=<n>] | npass report | npass switch stream_receipts <0|1> | npass fault_shadow <0|1>";
 
 fn require_measurement() -> Result<(), &'static str> {
     if flightrec::measurement_owned_by(flightrec::MeasurementOwner::NativePass) {
@@ -1096,6 +1118,7 @@ impl Window {
                 && !out.lines().any(|line| line.starts_with("NPASS READER_LOSS "));
             super::packet::render(&mut out, self.label, self.options.view, &comparison, clean);
             if self.options.c2w { super::packet::render_c2w(&mut out, self.label, self.options.view); }
+            if let Some(c3) = &self.c3 { super::packet::render_c3(&mut out, self.label, self.options.view, intervals, c3); }
             if self.options.c2w || super::direct::store::startup::stamp_enabled() {
                 super::direct::store_client::render(&mut out, self.label);
             }

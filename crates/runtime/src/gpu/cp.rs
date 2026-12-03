@@ -2251,6 +2251,28 @@ pub(super) fn is_state(op: u32) -> bool {
     )
 }
 
+/// The old indirect DRAW path was proved during preflight. In particular the
+/// base-argument path is unknown until its need for a CPU fallback is known.
+#[derive(Clone, Copy)]
+enum DrawShPath { Card, Cpu, BaseInstance { fallback: bool } }
+
+#[derive(Clone, Copy)]
+struct SavedDrawSh([Option<(u32, u32)>; 2]);
+
+impl SavedDrawSh {
+    fn for_member(path: Option<DrawShPath>, encoded: u32, instance_fallback: u32, words: [u32; 5]) -> Option<Self> {
+        let vertex = encoded & 0xffff;
+        let instance = match encoded >> 16 { 0 => instance_fallback, location => location };
+        let vertex = (vertex != 0).then_some((vertex, words[3]));
+        let instance = (instance != 0).then_some((instance, words[4]));
+        Some(Self(match path? {
+            DrawShPath::Card | DrawShPath::BaseInstance { fallback: false } => [None, None],
+            DrawShPath::Cpu => [vertex, instance],
+            DrawShPath::BaseInstance { fallback: true } => [None, instance],
+        }))
+    }
+}
+
 /// A command the scan ahead saw: its packet address and the preparations
 /// handed to the workers.
 struct AheadCmd {
@@ -6784,6 +6806,9 @@ impl Cp {
         if self.main_gfx && super::flightrec::phases() != 0 {
             super::flightrec::phase(super::flightrec::PH_COLLECT);
         }
+        if let Some(origin) = self.par.as_ref().and_then(|p| p.run.packet_origin.as_ref()) {
+            origin.handoff_c3();
+        }
         if self.par.as_ref().is_some_and(|p| p.held) {
             return self.held_collect();
         }
@@ -8928,6 +8953,23 @@ impl Cp {
             && !super::shaders::cpu_args_program(super::shaders::ngg_addr(self))
     }
 
+    /// Restore CP draw state after a native prefix in this command buffer.
+    /// Its register writes have already been applied member by member.
+    fn close_c3_graphics(&mut self) {
+        self.repeat_ok = false;
+        self.ctx_dirty = true;
+        self.ps_dirty = true;
+        self.same_run = 0;
+        self.last_draw_progs = (0, 0, 0);
+        if let Some(exec) = &mut self.exec { exec.invalidate_c3_graphics(); }
+    }
+
+    fn apply_c3_sh(&mut self, writes: SavedDrawSh) {
+        for (register, value) in writes.0.into_iter().flatten() {
+            self.set_reg(Space::Sh, register, value);
+        }
+    }
+
     /// An indexed indirect draw whose arguments the CPU read (`w`): the
     /// start instance as Vulkan's first instance, the vertex stage taking
     /// its user-data word from gl_BaseInstance (`tune cpu_args_base`); a
@@ -10207,14 +10249,15 @@ impl Cp {
     fn packet<const A7: bool>(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32, to: u64) -> Flow {
         let gate = super::native_pass::GATE.load(Ordering::Relaxed);
         let _native = super::native_pass::witness::begin_packet(gate, opcode, at, n + 1);
-        let (_packet, c2_armed) = if opcode == op::DRAW_INDEX_INDIRECT && n == 4 {
+        use super::native_pass::packet::BeginRoute;
+        let (_packet, c2_route) = if opcode == op::DRAW_INDEX_INDIRECT && n == 4 {
             super::native_pass::packet::begin_draw(at, !self.main_gfx, || self.chunk_cmds as usize)
-        } else { (None, false) };
+        } else { (None, BeginRoute::Old) };
         let a7 = Self::a7_indexed_draw::<A7>(opcode, super::native_pass::direct::capture::enabled);
         let _capture = if a7 && _packet.is_some() {
             super::native_pass::direct::capture::CaptureScope::for_draw(at, self)
         } else { None };
-        let c2_end = if c2_armed { to } else { 0 };
+        let c2_end = match c2_route { BeginRoute::Old => 0, BeginRoute::Decide => to, BeginRoute::Replay => u64::MAX };
         if !obs::history(obs::group::LOWER) {
             return self.oldcore_packet_body(gate, opcode, h, at, n, p, a7, c2_end);
         }
@@ -10242,10 +10285,13 @@ impl Cp {
         let _w2_packet = if gate & super::native_pass::PACKET_WALKS != 0 {
             super::native_pass::rres_w2::packet(at, opcode)
         } else { None };
-        if gate & super::native_pass::OLDCORE_WALKS != 0 {
-            return super::native_pass::oldcore::packet(opcode, n, at, self.main_gfx, || self.packet_body(gate, opcode, h, at, n, p, a7, c2_end));
+        let flow = if gate & super::native_pass::OLDCORE_WALKS != 0 {
+            super::native_pass::oldcore::packet(opcode, n, at, self.main_gfx, || self.packet_body(gate, opcode, h, at, n, p, a7, c2_end))
+        } else { self.packet_body(gate, opcode, h, at, n, p, a7, c2_end) };
+        if c2_end != 0 && c2_end != u64::MAX && self.exec.as_ref().is_some_and(|exec| exec.stopped) {
+            super::native_pass::packet::old_attempt_stopped();
         }
-        self.packet_body(gate, opcode, h, at, n, p, a7, c2_end)
+        flow
     }
 
     fn packet_body(&mut self, gate: u32, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32, a7: bool, c2_end: u64) -> Flow {
@@ -10344,8 +10390,11 @@ impl Cp {
                 DRAWS.fetch_add(1, Ordering::Relaxed);
                 super::native_pass::span::count_decoded(at, n + 1, true);
                 if super::native_pass::span::fault_skip(at, n + 1) {
+                    if c2_end != 0 && c2_end != u64::MAX { super::native_pass::packet::c3_skipped(); }
                     return Flow::Next;
                 }
+                // A replay finder has already poisoned the original proof window.
+                if c2_end == u64::MAX { return Flow::Next; }
                 if c2_end != 0
                     && !matches!(super::native_pass::packet::issue_native(at, c2_end, !self.main_gfx, self.chunk_cmds == 0), super::native_pass::direct::part::RuntimeRoute::Old)
                 {
@@ -13642,6 +13691,38 @@ impl Cp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_pass_c3_sh_writes_survive_split_and_export_snapshots() {
+        let mut old = Cp::new("c3-old-fixture", false);
+        let mut native = Cp::new("c3-native-fixture", false);
+        let words = [3, 2, 9, -7i32 as u32, 0x23abb];
+        let mut check = |path, encoded, fallback, expected: [Option<(u32, u32)>; 2]| {
+            for (loc, value) in expected.into_iter().flatten() { old.set_reg(Space::Sh, loc, value); }
+            native.apply_c3_sh(SavedDrawSh::for_member(Some(path), encoded, fallback, words).unwrap());
+            let split = native.chunk_state();
+            assert!(chunk_states_equal(&split, &old.chunk_state(), &[]));
+            let mut adopted = Cp::new("c3-adopt-fixture", false);
+            adopted.set_chunk_state(&split);
+            assert!(chunk_states_equal(&adopted.chunk_state(), &old.chunk_state(), &[]));
+        };
+        check(DrawShPath::Cpu, (0x91 << 16) | 0x90, 0, [Some((0x90, words[3])), Some((0x91, words[4]))]);
+        check(DrawShPath::Cpu, 0, 0, [None, None]);
+        check(DrawShPath::Cpu, 0, 0x92, [None, Some((0x92, words[4]))]);
+        check(DrawShPath::Card, (0x93 << 16) | 0x94, 0, [None, None]);
+        check(DrawShPath::BaseInstance { fallback: false }, 0, 0x93, [None, None]);
+        check(DrawShPath::BaseInstance { fallback: true }, 0, 0x93, [None, Some((0x93, words[4]))]);
+        assert!(SavedDrawSh::for_member(None, 0, 0x97, words).is_none());
+        native.repeat_ok = true;
+        native.ctx_dirty = false;
+        native.ps_dirty = false;
+        native.same_run = 8;
+        native.last_draw_progs = (1, 2, 3);
+        native.close_c3_graphics();
+        assert!(!native.repeat_ok && native.ctx_dirty && native.ps_dirty);
+        assert_eq!((native.same_run, native.last_draw_progs), (0, (0, 0, 0)));
+        assert!(chunk_states_equal(&native.chunk_state(), &old.chunk_state(), &[]));
+    }
 
     #[test]
     fn a7_indexed_draw_checks_capture_only_on_the_armed_path() {

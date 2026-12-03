@@ -9,11 +9,11 @@ pub(super) struct Part<'a> {
     walk: &'a Walk,
     members: &'a [MaybeUninit<Member>],
     runs: &'a [MaybeUninit<Run>],
-    ordinals: Range<usize>,
+    pub(super) ordinals: Range<usize>,
 }
 
 impl<'a> Part<'a> {
-    fn from_hit(hit: &DrawHit<'a>, recording: u64, to: u64) -> Option<Self> {
+    pub(super) fn from_hit(hit: &DrawHit<'a>, recording: u64, to: u64) -> Option<Self> {
         let slot = &hit.pool.slots[hit.hint.slot];
         let members = unsafe { &(&*slot.members.get())[..hit.walk.count] };
         let runs = unsafe { &(&*slot.runs.get())[..hit.walk.run_count] };
@@ -48,22 +48,28 @@ struct Row {
 
 pub(super) struct Local {
     recording: u64,
-    decision: Option<(Tag, usize, Refusal, bool)>,
+    decision: Option<(Tag, usize, Option<Refusal>, bool)>,
     opening: [Row; Refusal::ALL.len()],
+    pub(super) c3: c3::Local,
 }
 
 impl Local {
-    fn new() -> Self {
-        Self { recording: RECORDINGS.fetch_add(1, Relaxed), decision: None, opening: [Row::default(); Refusal::ALL.len()] }
+    pub(super) fn new() -> Self {
+        Self { recording: RECORDINGS.fetch_add(1, Relaxed), decision: None, opening: [Row::default(); Refusal::ALL.len()], c3: Default::default() }
     }
+
+    #[cfg(test)]
+    pub(super) fn recording(&self) -> u64 { self.recording }
 
     fn note_existing(&mut self, hint: DrawHint) -> bool {
         let Some((tag, member, reason, start)) = self.decision else { return false; };
         if tag.slot != hint.slot || tag.serial != hint.serial { return false; }
         if hint.member > member {
-            let row = &mut self.opening[reason as usize];
-            row.members += 1;
-            row.start_members += u64::from(start);
+            if let Some(reason) = reason {
+                let row = &mut self.opening[reason as usize];
+                row.members += 1;
+                row.start_members += u64::from(start);
+            }
             self.decision = Some((tag, hint.member, reason, start));
         }
         true
@@ -76,11 +82,12 @@ impl Local {
         if row.first_rva == 0 { row.first_rva = part.walk.caller_rva; }
         row.members += 1;
         row.start_members += u64::from(start);
-        self.decision = Some((part.tag, part.ordinals.start, reason, start));
+        self.decision = Some((part.tag, part.ordinals.start, Some(reason), start));
     }
 
     pub(super) fn fold(&self, totals: &Totals) {
-        for (total, row) in totals.0.iter().zip(self.opening) {
+        totals.matched.fetch_add(self.c3.old_entries, Relaxed);
+        for (total, row) in totals.rows.iter().zip(self.opening) {
             if row.members == 0 { continue; }
             for (cell, count) in total[..4].iter().zip([row.parts, row.members, row.start_parts, row.start_members]) {
                 cell.fetch_add(count, Relaxed);
@@ -90,21 +97,43 @@ impl Local {
     }
 }
 
-pub(super) struct Totals([[AtomicU64; 5]; Refusal::ALL.len()]);
+pub(super) struct Totals {
+    rows: [[AtomicU64; 5]; Refusal::ALL.len()],
+    matched: AtomicU64,
+}
 
 impl Totals {
-    pub(super) const fn new() -> Self { Self([const { [const { AtomicU64::new(0) }; 5] }; Refusal::ALL.len()]) }
+    pub(super) const fn new() -> Self {
+        Self { rows: [const { [const { AtomicU64::new(0) }; 5] }; Refusal::ALL.len()], matched: AtomicU64::new(0) }
+    }
 
     pub(super) fn reset(&self) {
-        for cell in self.0.iter().flatten() { cell.store(0, Relaxed); }
+        for cell in self.rows.iter().flatten() { cell.store(0, Relaxed); }
+        self.matched.store(0, Relaxed);
+    }
+
+    pub(super) fn c3_refusals(&self, out: &mut String, label: &str) -> u64 {
+        let mut total = 0;
+        for &reason in Refusal::ALL {
+            let [parts, members, start_parts, start_members, first_rva] =
+                self.rows[reason as usize].each_ref().map(|cell| cell.load(Relaxed));
+            total += parts;
+            let name = reason.name();
+            let guard = matches!(reason, Refusal::Root | Refusal::DepthClip | Refusal::Viewport | Refusal::BiasClamp | Refusal::ShaderControl);
+            for (start, parts, members) in [(0, parts.saturating_sub(start_parts), members.saturating_sub(start_members)), (1, start_parts, start_members)] {
+                let fault = u8::from(guard && start == 1 && parts != 0);
+                let _ = writeln!(out, "NPASS C3_REFUSED label={label} phase=open reason={name} walks=0 parts={parts} members={members} at_recording_start={start} parts_at_recording_start={} first_rva={first_rva:#x} chunk_state_fault={fault}", parts * start);
+                let _ = writeln!(out, "NPASS C3 label={label} part_closed_early=0 reason={name} at_recording_start={start} parts=0 members_old=0");
+            }
+        }
+        total
     }
 
     pub(super) fn render(&self, out: &mut String, label: &str, view: Option<u32>) {
-        let mut matched = 0;
+        let matched = self.matched.load(Relaxed);
         for &reason in Refusal::ALL {
             let [parts, members, start_parts, start_members, first_rva] =
-                self.0[reason as usize].each_ref().map(|cell| cell.load(Relaxed));
-            matched += members;
+                self.rows[reason as usize].each_ref().map(|cell| cell.load(Relaxed));
             let name = reason.name();
             let _ = writeln!(out, "NPASS C2_REFUSE label={label} phase=open reason={name} parts={parts} members={members} start_parts={start_parts} start_members={start_members} first_rva={first_rva:#x}");
         }
@@ -139,17 +168,42 @@ pub(in crate::gpu) fn issue_native(at: u64, to: u64, worker: bool, first_command
     let Some(hint) = LOWER.with(|lower| lower.get().and_then(|draw| draw.draw_hint)) else { return RuntimeRoute::Old; };
     CURRENT.with_borrow_mut(|current| {
         if current.epoch != hint.epoch { return RuntimeRoute::Old; }
-        if current.c2w.as_mut().is_some_and(|local| local.note_existing(hint)) { return RuntimeRoute::Old; }
+        let start = crate::gpu::flightrec::now();
+        if let Some(local) = current.c2w.as_mut() && local.note_existing(hint) {
+            local.c3.old_entries += 1;
+            local.c3.time(2, start);
+            return RuntimeRoute::Old;
+        }
         let Some(origin) = &current.origin else { return RuntimeRoute::Old; };
         let Some(hit) = hinted_draw(origin, at, current.epoch, hint) else { return RuntimeRoute::Old; };
         let local = current.c2w.get_or_insert_with(|| Box::new(Local::new()));
         let Some(part) = Part::from_hit(&hit, local.recording, to) else { return RuntimeRoute::Old; };
+        if hit.sealed.acceptance == c3::Acceptance::Legacy {
+            local.decision = Some((part.tag, part.ordinals.start, None, worker && first_command));
+            local.c3.old_entries += 1;
+            local.c3.time(1, start);
+            return RuntimeRoute::Old;
+        }
         // P7 supplies the old rendering claim and member CAS. Until the
         // owner can prove protected room, even a readable worker part stays old.
         let reason = if !worker { Refusal::MainCp }
             else if part.member(part.ordinals.start).is_none() { Refusal::MemberUnsettled }
             else { Refusal::Capacity };
         local.refuse(&part, reason, worker && first_command);
+        local.c3.old_entries += 1;
+        local.c3.time(1, start);
         RuntimeRoute::Old
     })
+}
+
+pub(in crate::gpu) fn old_attempt_stopped() {
+    CURRENT.with_borrow_mut(|current| {
+        if let Some(local) = &mut current.c2w { local.c3.stops += 1; }
+    });
+}
+
+pub(in crate::gpu) fn skipped() {
+    CURRENT.with_borrow_mut(|current| {
+        current.c2w.get_or_insert_with(|| Box::new(Local::new())).c3.skipped += 1;
+    });
 }

@@ -788,12 +788,13 @@ pub(in crate::gpu) struct Batch {
     members: Vec<PendingMember>,
     terminal: AtomicBool,
     oldcore: super::oldcore::Batch,
+    c3: Vec<super::packet::c3::Receipt>,
 }
 
 impl Batch {
     fn empty() -> Self {
         UNSETTLED_BATCHES.fetch_add(1, Relaxed);
-        Self { members: Vec::new(), terminal: AtomicBool::new(false), oldcore: super::oldcore::Batch::default() }
+        Self { members: Vec::new(), terminal: AtomicBool::new(false), oldcore: super::oldcore::Batch::default(), c3: Vec::new() }
     }
 
     #[cfg(test)]
@@ -806,11 +807,15 @@ impl Batch {
         super::oldcore::recorded(path, |receipt| receipt.attach(&mut slot.get_or_insert_with(Self::empty).oldcore));
     }
 
+    pub(super) fn attach_c3(slot: &mut Option<Self>, receipt: super::packet::c3::Receipt) {
+        slot.get_or_insert_with(Self::empty).c3.push(receipt);
+    }
+
     pub(in crate::gpu) fn record(slot: &mut Option<Self>, value: impl FnOnce() -> DrawEvidence) {
         let mut value = Some(value);
         let packet_draw = super::packet::lower_active().then(|| {
             let draw = value.take().unwrap()();
-            super::packet::compare_draw(draw);
+            if let Some(receipt) = super::packet::compare_draw(draw) { Self::attach_c3(slot, receipt); }
             draw
         });
         if !recording_packets() {
@@ -869,6 +874,7 @@ impl Batch {
             return;
         }
         UNSETTLED_BATCHES.fetch_sub(1, Relaxed);
+        for receipt in &self.c3 { receipt.settle(result); }
         self.oldcore.settle(matches!(result, BatchDisposition::Submitted));
         let _cost = TickPair::start(Group::BatchReceipt);
         for pending in &self.members {

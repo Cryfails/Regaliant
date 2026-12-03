@@ -228,18 +228,22 @@ mod tests {
 
     #[test]
     fn t1_one_native_after_claim_or_one_old() {
+        use crate::gpu::native_pass::packet::claim_native;
+        use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
         let Preflight::Prepared(mut prepared) = preflight(TAG, 5..7, BATCH, CLEAR, || Ok((BATCH, Some(())))) else { panic!() };
         let draw = DrawWords([10, 4, 8, (-9i32) as u32, 0x4000_0320]);
         let issued = Cell::new(false);
-        let native = prepared.issue(TAG, 5, draw, || true, |_, draw| {
+        let consumed = AtomicU8::new(0);
+        let native = prepared.issue(TAG, 5, draw, || claim_native(&consumed), |_, draw| {
             assert!(!issued.replace(true));
+            assert_eq!(consumed.load(Relaxed), 0x11);
             assert_eq!(draw, Draw::Expanded(10, 4, 8, -9, 0x4000_0320));
         });
         assert!(issued.get());
         assert_eq!(native, RuntimeRoute::Issued);
         let old = preflight::<()>(TAG, 6..7, BATCH, CLEAR, || Ok((BATCH, None)));
         assert!(matches!(old, Preflight::Refused(Refusal::Capacity)));
-        assert_eq!(prepared.issue(TAG, 6, draw, || false, |_, _| panic!()), RuntimeRoute::ClaimLost);
+        assert_eq!(prepared.issue(TAG, 6, draw, || claim_native(&consumed), |_, _| panic!()), RuntimeRoute::ClaimLost);
         assert_eq!(prepared.issue(TAG, 5, draw, || panic!(), |_, _| panic!()), RuntimeRoute::ClaimLost);
         assert_eq!(prepared.issue(Tag { recording: 13, ..TAG }, 6, draw, || panic!(), |_, _| panic!()), RuntimeRoute::Old);
     }

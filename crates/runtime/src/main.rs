@@ -1122,20 +1122,23 @@ fn poll_control(path: &Path, state: &mut ControlPoll) {
             }
             "npass" => {
                 use gpu::native_pass::report as npass;
-                match (parts.next(), parts.next(), parts.next(), parts.next()) {
-                    (Some("reset"), None, None, None) => npass::reset().map_err(Into::into),
-                    (Some("arm"), Some(label), Some(intervals), None) => {
+                match (parts.next(), parts.next(), parts.next(), parts.next(), parts.next()) {
+                    (Some("reset"), None, None, None, None) => npass::reset().map_err(Into::into),
+                    (Some("arm"), Some(label), Some(intervals), None | Some("reader_proof=0"), None) => {
                         npass::arm(label, intervals).map_err(Into::into)
                     }
-                    (Some("arm"), Some(label), Some(intervals), Some(order @ ("seal_order=0" | "seal_order=1")))
-                        if parts.next().is_none() =>
+                    (Some("arm"), Some(label), Some(intervals), Some(order @ ("seal_order=0" | "seal_order=1")), None)
+                        =>
                     {
                         npass::arm_with_order(label, intervals, order == "seal_order=1").map_err(Into::into)
                     }
-                    (Some("arm"), Some(label), Some(intervals), Some("lower_draw")) if parts.next().is_none() => {
+                    (Some("arm"), Some(label), Some(intervals), Some("lower_draw"), None) => {
                         npass::arm_with_lower_draw(label, intervals, true).map_err(Into::into)
                     }
-                    (Some("report"), None, None, None) => npass::report(true).map_err(Into::into),
+                    (Some("arm"), Some(label), Some(intervals), Some("reader_proof=1"), None) => {
+                        npass::arm_with_reader_proof(label, intervals, true).map_err(Into::into)
+                    }
+                    (Some("report"), None, None, None, None) => npass::report(true).map_err(Into::into),
                     _ => Err(npass::USAGE.into()),
                 }
             }

@@ -1337,6 +1337,10 @@ pub(crate) fn indexed_issue(cb: u64, packet: u64, bit: u64) {
 }
 
 pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
+    let proof_epoch = super::readers::proof::active();
+    if proof_epoch != 0 && let Some(stack) = saved(regs, 4).checked_add(SAVED_RSP_BIAS) {
+        super::readers::proof::walk_entry(proof_epoch, stack, saved(regs, 7), saved(regs, 2), saved(regs, 1));
+    }
     let handover = handover_active();
     let _cost = (!handover).then(|| TickPair::start(Group::WalkEntry)).flatten();
     let Some(book) = BOOK.get() else { return };

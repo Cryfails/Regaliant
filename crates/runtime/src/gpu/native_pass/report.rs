@@ -133,6 +133,7 @@ struct Window {
     reader_capture: bool,
     seal_order: bool,
     lower_draw: bool,
+    reader_proof: bool,
     reader_disables: &'static [u64],
     tsc_pair_ticks: f64,
     intervals: usize,
@@ -204,19 +205,26 @@ pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
 }
 
 pub(crate) fn arm_with_order(label: &str, intervals: &str, seal_order: bool) -> Result<(), &'static str> {
-    arm_with_options(label, intervals, seal_order, false)
+    arm_with_options(label, intervals, seal_order, false, false)
 }
 
 pub(crate) fn arm_with_lower_draw(label: &str, intervals: &str, lower_draw: bool) -> Result<(), &'static str> {
-    arm_with_options(label, intervals, false, lower_draw)
+    arm_with_options(label, intervals, false, lower_draw, false)
 }
 
-fn arm_with_options(label: &str, intervals: &str, seal_order: bool, lower_draw: bool) -> Result<(), &'static str> {
+pub(crate) fn arm_with_reader_proof(label: &str, intervals: &str, reader_proof: bool) -> Result<(), &'static str> {
+    arm_with_options(label, intervals, false, false, reader_proof)
+}
+
+fn arm_with_options(label: &str, intervals: &str, seal_order: bool, lower_draw: bool, reader_proof: bool) -> Result<(), &'static str> {
     let intervals = arm_intervals(intervals)?;
     require_measurement()?;
     let (label, level, rcs, sample, reader_capture, reader_disables) = arm_settings(label).ok_or(USAGE)?;
     if seal_order && (!reader_capture || level != 1) {
         return Err("seal_order requires the level 1 reader arm");
+    }
+    if reader_proof && (level != 1 || reader_capture) {
+        return Err("reader_proof requires a level-1 diagnostic arm with regular reader capture off");
     }
     let reader_disables = if seal_order { readers::ORDER_ON_DISABLES } else { reader_disables };
     if (level == 3 && intervals != SHORT_INTERVALS) || (lower_draw && !reader_capture) {
@@ -267,6 +275,7 @@ fn arm_with_options(label: &str, intervals: &str, seal_order: bool, lower_draw: 
         reader_capture,
         seal_order,
         lower_draw,
+        reader_proof,
         reader_disables,
         tsc_pair_ticks,
         intervals,
@@ -292,6 +301,7 @@ fn arm_with_options(label: &str, intervals: &str, seal_order: bool, lower_draw: 
             super::order::lose(epoch);
         }
     }
+    if reader_proof { readers::proof::arm(epoch); }
     readers::arm(epoch, reader_capture && level == 1, level == 1, reader_disables);
     super::witness::lower_draw::arm(if lower_draw { epoch } else { 0 });
     Ok(())
@@ -422,6 +432,9 @@ pub(in crate::gpu) fn capture_cut(sequence: u64) {
         return;
     }
     let _cost = TickPair::start(Group::FlipCut);
+    if readers::proof::active() == epoch & EPOCH_NUMBER {
+        readers::proof::cut(epoch & EPOCH_NUMBER, sequence);
+    }
     if sequence == last {
         super::statefn::end(epoch & EPOCH_NUMBER);
         readers::end(epoch & EPOCH_NUMBER);
@@ -638,6 +651,12 @@ impl Window {
         if let Some(handover) = &self.handover {
             handover.render(&mut out, intervals, flightrec::frequency_hz());
             return out;
+        }
+        if self.reader_proof {
+            let edges = accepted[1].zip(accepted[self.intervals + 1]).filter(|_| complete)
+                .map(|(a, b)| (a.sequence, b.sequence, a.tick, b.tick));
+            readers::proof::render(&mut out, self.label, self.epoch, self.intervals, edges,
+                readers::proof::AcceptedInputs::default());
         }
         self.render_upper(first, last, entered, closed, &mut out);
         render_late(&mut out, self.label, self.epoch);

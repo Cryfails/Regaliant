@@ -1,4 +1,5 @@
 mod order_sites;
+pub(in crate::gpu::native_pass) mod proof;
 mod sites;
 mod state;
 
@@ -102,7 +103,7 @@ reader_groups! {
 }
 
 fn site_groups() -> impl Iterator<Item = Sites> {
-    [lifetime_sites(), order_sites::sites()].into_iter().chain(GROUPS.iter().map(|group| (group.sites)()))
+    [lifetime_sites(), order_sites::sites()].into_iter().chain(GROUPS.iter().map(|group| (group.sites)())).chain(proof::site_groups())
 }
 
 fn optional_callers(rva: u64) -> &'static [Fingerprint] {

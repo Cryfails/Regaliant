@@ -375,7 +375,7 @@ pub(super) fn render(
     }
     let mut setters = Some((0u64, 0u64));
     if let Some(registry) = readers::registry() {
-        for refused in &registry.refused {
+        for refused in registry.refused.iter().filter(|site| site.group != readers::proof::GROUP) {
             if refused.optional {
                 let status = if window.disables.contains(&refused.rva) { "disabled" } else { "unavailable" };
                 let reason = if status == "disabled" { "default_off" } else { "site_refused" };
@@ -392,7 +392,7 @@ pub(super) fn render(
             Ok(()) => { let _ = writeln!(out, "NPASS READER_INSTALL label={label} group=legacy_instance rva=0xa84e1f status=installed reason=none"); }
             Err((rva, reason)) => { let _ = writeln!(out, "NPASS READER_INSTALL label={label} group=legacy_instance rva={rva:#x} status=refused reason={reason:?}"); }
         }
-        if registry.refused.iter().any(|site| !site.optional || !window.disables.contains(&site.rva)) {
+        if registry.refused.iter().any(|site| site.group != readers::proof::GROUP && (!site.optional || !window.disables.contains(&site.rva))) {
             setters = None;
         }
         for (site, rva, has_reader, optional) in registry.sites() {

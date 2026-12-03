@@ -483,6 +483,7 @@ sysv! {
         }
         wr64(h + CODE, code);
         let stage = *((h + TYPE) as *const u8);
+        let proof_epoch = crate::gpu::native_pass::shader_proof_epoch();
         let mut programmed_addr = publish_obs::U;
         if let Some(lo_reg) = program_register(stage) {
             let regs = rd64(h + SH_REGS);
@@ -497,7 +498,7 @@ sysv! {
                     *((e + 4) as *mut u32) = (addr >> 8) as u32;
                     *((e + 12) as *mut u32) = (hi & !0xFF) | ((addr >> 40) as u32 & 0xFF);
                     patched = true;
-                    if observe { programmed_addr = addr; }
+                    if observe || proof_epoch != 0 { programmed_addr = addr; }
                     break;
                 }
             }
@@ -528,6 +529,9 @@ sysv! {
                     });
                     crate::gpu::native_pass::record_shader_origin(addr, h);
                     drop(shaders);
+                    if proof_epoch != 0 && addr == programmed_addr {
+                        crate::gpu::native_pass::record_programmed_shader(proof_epoch, out as u64, h, code, stage, addr, r);
+                    }
                     SHADERS_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                     if let Some((order, previous)) = commit {
                         // Registration scans for the low register alone. Require

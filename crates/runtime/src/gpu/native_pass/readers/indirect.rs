@@ -738,7 +738,20 @@ impl Count {
     }
 
     fn max(&self, epoch: u64, count: u16) {
-        self.0.fetch_max((epoch << 32) | u64::from(count), Ordering::Relaxed);
+        let next = (epoch << 32) | u64::from(count);
+        let mut prior = self.0.load(Ordering::Relaxed);
+        for _ in 0..4 {
+            if prior >= next { return; }
+            match self.0.compare_exchange_weak(prior, next, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => return,
+                Err(actual) => prior = actual,
+            }
+        }
+        // A missed maximum makes the window unusable for sizing.
+        if prior < next {
+            let tag = epoch << 1;
+            let _ = COUNTER_WINDOW.compare_exchange(tag, tag | 1, Ordering::Relaxed, Ordering::Relaxed);
+        }
     }
 
     fn get(&self, epoch: u64) -> u64 {

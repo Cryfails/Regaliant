@@ -1189,7 +1189,7 @@ pub fn apply(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
                 p.hook_native_shared(rva, ranges, cb_init_dispatch as *const () as u64, 1 | (u32::from(legacy) << 1))
                     .map(|_| ())
             } else if legacy {
-                p.hook(rva, ranges, cb_init_dispatch as *const () as u64, 2).map(|_| ())
+                p.hook_native_shared(rva, ranges, cb_init_dispatch as *const () as u64, 2).map(|_| ())
             } else {
                 p.hook_group(ranges, &[crate::patch::GatedHook {
                     rva, len: f.from.0,

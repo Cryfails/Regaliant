@@ -2988,12 +2988,25 @@ const CB_COLOR0_INFO: u32 = 0x28C70;
 /// tests as the draw sets them up: `exec::draw`).
 fn early_ok(ctx: &dyn Fn(u32) -> u32) -> bool {
     let dsc = ctx(DB_SHADER_CONTROL);
-    let dctl = ctx(DB_DEPTH_CONTROL);
-    let z_write = dctl & 6 == 6;
-    let s_write = dctl & 1 != 0 && (ctx(DB_STENCILREFMASK) | ctx(DB_STENCILREFMASK_BF)) & 0x00FF_0000 != 0 && ctx(DB_STENCIL_CONTROL) & 0xFF_FFFF != 0;
+    let (z_write, s_write) = depth_stencil_writes(ctx);
     let exports = dsc & (0x7 | 0x3 << 7) != 0;
     let may_kill = dsc & (1 << 6) != 0 || ctx(DB_ALPHA_TO_MASK) & 1 != 0;
     super::tune::early_auto() && !exports && (!may_kill || !(z_write || s_write))
+}
+
+fn depth_stencil_writes(ctx: &dyn Fn(u32) -> u32) -> (bool, bool) {
+    let dctl = ctx(DB_DEPTH_CONTROL);
+    let z_write = dctl & 6 == 6;
+    let s_write = dctl & 1 != 0 && (ctx(DB_STENCILREFMASK) | ctx(DB_STENCILREFMASK_BF)) & 0x00FF_0000 != 0 && ctx(DB_STENCIL_CONTROL) & 0xFF_FFFF != 0;
+    (z_write, s_write)
+}
+
+pub(in crate::gpu) fn early_ok_witness(regs: &impl RegRead) -> super::native_pass::direct::capture::EarlyOkWitness {
+    let (z_write, s_write) = depth_stencil_writes(&|addr| regs.ctx(addr));
+    super::native_pass::direct::capture::EarlyOkWitness {
+        shader_control: regs.ctx(DB_SHADER_CONTROL), z_write, s_write,
+        early_auto: super::tune::early_auto(),
+    }
 }
 
 /// Translations mark the dwords their stores write for front end 2's

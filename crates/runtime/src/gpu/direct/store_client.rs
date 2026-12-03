@@ -3,7 +3,7 @@
 use super::super::readers::{PacketHeader, packet_header};
 use super::bindings::StageResourceFacts;
 use super::store::PreparedObjects;
-use super::store_id::{MrtClasses, RegisteredStage, StoreId, Unformed};
+use super::store_id::{MrtClasses, RegisteredStage, StoreId, Unformed, alpha_to_mask_reset, native_early_ok};
 
 #[derive(Clone, Copy)]
 pub(crate) struct StageStamp {
@@ -36,17 +36,39 @@ pub(in crate::gpu::native_pass) enum Resolved {
     Unformed(Unformed),
 }
 
-/// Resolve once at first sight. The caller keeps the result in its walk slot.
+/// First-member inputs. Depth and stencil writes come from the game preset.
+pub(in crate::gpu::native_pass) struct EarlyOkDraw {
+    pub z_write: bool,
+    pub s_write: bool,
+    /// Old-core context 0x203, used only to refuse a mismatch.
+    pub shader_control_witness: u32,
+}
+
+fn checked_early_ok(ps: RegisteredStage, draw: EarlyOkDraw) -> Result<bool, Unformed> {
+    let dsc = ps.ps_shader_control.ok_or(Unformed::PixelHeader)?;
+    if draw.shader_control_witness != dsc {
+        return Err(Unformed::ShaderControlWitnessDiffers);
+    }
+    native_early_ok(dsc, alpha_to_mask_reset()?, draw.z_write, draw.s_write, crate::gpu::tune::early_auto())
+}
+
+/// Resolve once at first sight after the existing alpha-to-coverage setter gate.
+/// The caller keeps the result in its walk slot.
 pub(in crate::gpu::native_pass) fn resolve(
-    vs: PacketHeader, ps: Option<PacketHeader>, colour_count: Option<u8>, mrt: Option<MrtClasses>, early_ok: Option<bool>,
+    vs: PacketHeader, ps: Option<PacketHeader>, colour_count: Option<u8>, mrt: Option<MrtClasses>,
+    early_ok_draw: Option<EarlyOkDraw>,
 ) -> Resolved {
-    if ps.is_some() && early_ok.is_none() {
+    if ps.is_some() && early_ok_draw.is_none() {
         return Resolved::Unformed(Unformed::EarlyOk);
     }
     let [vertex, pixel] = crate::hle::libs::agc::shader_store_registrations([Some(vs.entry), ps.map(|header| header.entry)]);
     let id = (|| {
         let vs = checked_stage(vs, vertex, Unformed::VertexHeader)?;
         let ps = ps.map(|header| checked_stage(header, pixel, Unformed::PixelHeader)).transpose()?;
+        let early_ok = match ps.zip(early_ok_draw) {
+            Some((ps, draw)) => checked_early_ok(ps, draw),
+            None => Err(Unformed::EarlyOk),
+        };
         StoreId::new(vs, ps, colour_count, mrt, early_ok)
     })();
     let id = match id {
@@ -91,6 +113,7 @@ mod tests {
         let header = header();
         let registered = RegisteredStage {
             content: std::num::NonZeroU64::new(0x42).unwrap(),
+            ps_shader_control: None,
             inputs: HeaderInputs::Vertex(VertexInputs { wave64: false, instance_location: None }),
         };
         let stamp = Some(StageStamp { header_hash: header.hash, registered });
@@ -99,6 +122,25 @@ mod tests {
         assert_eq!(checked_stage(edited, stamp, Unformed::VertexHeader), Err(Unformed::VertexHeader));
         let partial = PacketHeader { complete: false, ..header };
         assert_eq!(checked_stage(partial, stamp, Unformed::VertexHeader), Err(Unformed::VertexHeader));
+    }
+
+    #[test]
+    fn shader_control_witness_can_only_refuse() {
+        use super::super::store_id::{HeaderInputs, PixelInputs};
+        let ps = RegisteredStage {
+            content: std::num::NonZeroU64::new(1).unwrap(),
+            ps_shader_control: Some(0x50),
+            inputs: HeaderInputs::Pixel(PixelInputs {
+                wave64: false, input_addr: 0, export_formats: 0, early_tests: false,
+                depth_export_format: 0, export_control: 0,
+            }),
+        };
+        let mismatch = EarlyOkDraw { z_write: true, s_write: false, shader_control_witness: 0x10 };
+        assert_eq!(checked_early_ok(ps, mismatch), Err(Unformed::ShaderControlWitnessDiffers));
+        let match_with_kill = EarlyOkDraw { z_write: true, s_write: false, shader_control_witness: 0x50 };
+        assert_eq!(checked_early_ok(ps, match_with_kill), Err(Unformed::EarlyOk));
+        let match_no_writes = EarlyOkDraw { z_write: false, s_write: false, shader_control_witness: 0x50 };
+        assert_eq!(checked_early_ok(ps, match_no_writes), Ok(crate::gpu::tune::early_auto()));
     }
 
     #[test]

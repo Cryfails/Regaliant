@@ -124,6 +124,63 @@ fn store_ids_round_trip_in_records_and_both_manifest_spellings() {
 }
 
 #[test]
+fn boot4_pixel_pairs_obey_the_native_early_ok_rule() {
+    use crate::gpu::native_pass::direct::store_id::{
+        HeaderInputs, PixelInputs, RegisteredStage, StoreId, Unformed, VertexInputs,
+        alpha_to_mask_reset, native_early_ok, recorded_shader_control,
+    };
+    use std::num::NonZeroU64;
+
+    let fixture_root = std::env::var_os("DS_C2S_BOOT4_CAPTURE").map(PathBuf::from);
+    let a2m = alpha_to_mask_reset().unwrap();
+    assert!(!a2m);
+    for (id, ps_id, dsc) in [
+        (0x202dbe71b44e08c0, 0x8c2b57f106fa2e67, 0x10u32),
+        (0xf222b5de25987fc3, 0x8c2b57f106fa2e67, 0x10u32),
+        (0xccc97f2063cb474c, 0xf09831a0c5199f70, 0x50u32),
+    ] {
+        let header = if let Some(root) = &fixture_root {
+            let ps = Program::read(root, id).unwrap().ps.unwrap();
+            assert_eq!(ps.id(), ps_id, "{id:016x}");
+            ps.header
+        } else {
+            let mut header = vec![0; 0x1e];
+            header[0x1b] = 1;
+            header.extend_from_slice(&0x203u32.to_le_bytes());
+            header.extend_from_slice(&dsc.to_le_bytes());
+            header
+        };
+        assert_eq!(recorded_shader_control(&header), Some(dsc), "{id:016x}");
+        let vs = RegisteredStage {
+            content: NonZeroU64::new(1).unwrap(),
+            ps_shader_control: None,
+            inputs: HeaderInputs::Vertex(VertexInputs { wave64: false, instance_location: None }),
+        };
+        let ps = RegisteredStage {
+            content: NonZeroU64::new(ps_id).unwrap(),
+            ps_shader_control: Some(dsc),
+            inputs: HeaderInputs::Pixel(PixelInputs {
+                wave64: false, input_addr: 0, export_formats: 0, early_tests: false,
+                depth_export_format: 0, export_control: 0,
+            }),
+        };
+        for z_write in [false, true] {
+            for s_write in [false, true] {
+                for early_auto in [false, true] {
+                    let early_ok = native_early_ok(dsc, a2m, z_write, s_write, early_auto);
+                    let result = StoreId::new(vs, Some(ps), Some(0), None, early_ok);
+                    if dsc == 0x50 && (z_write || s_write) {
+                        assert_eq!(result, Err(Unformed::EarlyOk));
+                    } else {
+                        assert_eq!(result.unwrap().spec.early_ok, Some(early_auto));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn recapture_adds_bits_without_changing_the_record_id_or_losing_them_on_rewrite() {
     let dir = Temp::new();
     let legacy = sample();

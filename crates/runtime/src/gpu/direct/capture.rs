@@ -1,7 +1,7 @@
 //! Bounded capture of the input to ahead-of-time shader objects.
 
 use super::bindings::ResourceWriteBits;
-use super::store_id::{Fnv, StoreId, RegisteredStage, Unformed, content_hash};
+use super::store_id::{Fnv, StoreId, RegisteredStage, Unformed, alpha_to_mask_reset, content_hash, native_early_ok, recorded_shader_control};
 use super::store::{
     Counts, Family, Manifest, NativeTag, NativeTags, PairRow, Program, StageRecord, MAX_CODE_WORDS, MAX_HEADER_BYTES,
     atomic_write, checksum, child, independent_path, normalize_header, words_hash,
@@ -715,6 +715,31 @@ pub(in crate::gpu) struct DrawPair(&'static RetainedPair);
 struct Sample {
     pair: DrawPair,
     draws: u64,
+    early_ok: EarlyOkObservations,
+}
+
+/// Old-core register snapshot, used only to check the native answer.
+#[derive(Clone, Copy)]
+pub(in crate::gpu) struct EarlyOkWitness {
+    pub shader_control: u32,
+    pub z_write: bool,
+    pub s_write: bool,
+    pub early_auto: bool,
+}
+
+#[derive(Default)]
+struct EarlyOkObservations {
+    first_control: Option<u32>,
+    control_changed: bool,
+    states: u8,
+}
+
+impl EarlyOkObservations {
+    fn see(&mut self, witness: EarlyOkWitness) {
+        self.control_changed |= *self.first_control.get_or_insert(witness.shader_control) != witness.shader_control;
+        let state = u8::from(witness.z_write) | (u8::from(witness.s_write) << 1) | (u8::from(witness.early_auto) << 2);
+        self.states |= 1 << state;
+    }
 }
 
 impl Capture {
@@ -805,6 +830,7 @@ struct CaptureState {
     shard: usize,
     color_count: Option<u8>,
     outcome: Result<(), DropReason>,
+    early_ok: Option<EarlyOkWitness>,
 }
 
 pub(crate) fn configure(existing: impl FnOnce() -> PathBuf, default_store: impl FnOnce() -> PathBuf, miss_input: Option<&Path>) -> Result<(), String> {
@@ -962,18 +988,21 @@ fn thread_shard(state: &Capture) -> Option<usize> {
 }
 
 impl CaptureScope {
-    pub(in crate::gpu) fn for_draw(at: u64) -> Option<Self> {
+    pub(in crate::gpu) fn for_draw(at: u64, regs: &impl crate::gpu::shaders::RegRead) -> Option<Self> {
         use crate::gpu::native_pass::packet;
         let origin = packet::current_origin()?;
         let ((section, draw_index), color_count) = packet::capture_origin(&origin, at)?;
         let flight = Capture::enter()?;
         if flight.0.misses_only { return None; }
         let shard = thread_shard(flight.0)?;
-        Some(Self::open(flight, shard, Family(section, draw_index), color_count))
+        let witness = crate::gpu::shaders::early_ok_witness(regs);
+        Some(Self::open(flight, shard, Family(section, draw_index), color_count, Some(witness)))
     }
 
-    fn open(flight: Flight, shard: usize, family: Family, color_count: Option<u8>) -> Self {
-        let packet = CaptureState { state: flight.0, family, shard, color_count, outcome: Err(DropReason::Unreadable) };
+    fn open(
+        flight: Flight, shard: usize, family: Family, color_count: Option<u8>, early_ok: Option<EarlyOkWitness>,
+    ) -> Self {
+        let packet = CaptureState { state: flight.0, family, shard, color_count, outcome: Err(DropReason::Unreadable), early_ok };
         Self { previous: CAPTURE_SCOPE.with(|slot| slot.replace(Some(packet))), flight }
     }
 }
@@ -991,12 +1020,17 @@ impl Drop for CaptureScope {
     }
 }
 
-fn record(shard: &mut Shard, family: Family, pair: DrawPair, color_count: Option<u8>) -> Result<(), DropReason> {
+fn record(
+    shard: &mut Shard, family: Family, pair: DrawPair, color_count: Option<u8>, early_ok: Option<EarlyOkWitness>,
+) -> Result<(), DropReason> {
     let stages = pair.0;
     let ps = stages.ps.as_ref();
     let key = PairKey { family, vs: stages.vs.key(), ps: ps.map(StageSample::key), push: stages.push, color_count: ps.and(color_count) };
     let at = slot(&shard.pairs, key, key.hash(), &shard.pairs_probe)?;
-    let (_, sample) = shard.pairs[at].get_or_insert((key, Sample { pair, draws: 0 }));
+    let (_, sample) = shard.pairs[at].get_or_insert((key, Sample { pair, draws: 0, early_ok: EarlyOkObservations::default() }));
+    if let Some(witness) = ps.and(early_ok) {
+        sample.early_ok.see(witness);
+    }
     sample.draws += 1;
     Ok(())
 }
@@ -1028,7 +1062,7 @@ fn accepted(pair: Result<DrawPair, DropReason>) {
         }
         let state = packet.state;
         let shard = unsafe { &mut *state.shards[packet.shard].get() };
-        packet.outcome = pair.and_then(|pair| record(shard, packet.family, pair, packet.color_count));
+        packet.outcome = pair.and_then(|pair| record(shard, packet.family, pair, packet.color_count, packet.early_ok));
         slot.set(Some(packet));
     });
 }
@@ -1050,7 +1084,7 @@ pub(super) fn miss(family: Family, vs: &Prepared, ps: Option<&Prepared>, push: b
     let Some(id) = thread_shard(flight.0) else { return };
     let shard = unsafe { &mut *flight.0.shards[id].get() };
     let outcome = flight.0.retain(vs, ps, push)
-        .and_then(|pair| record(shard, family, pair, None));
+        .and_then(|pair| record(shard, family, pair, None, None));
     if !shard.record_counts(family, outcome) {
         flight.0.overflow.store(true, Relaxed);
     }
@@ -1130,10 +1164,10 @@ fn program(state: &Capture, key: &PairKey, sample: &Sample) -> Result<Program, D
         None => None,
     };
     let (flags, sgpr_pc, bindings) = crate::gpu::exec::draw::a7_layout(&stages.vs.tr, stages.ps.as_ref().map(|s| s.tr.as_ref()), key.push);
-    // The pass and raster readers on this base do not supply MRT number
-    // class or early_ok. The key builder omits them for a null pixel stage.
+    // The old-core snapshot below is a witness. Only the native preset
+    // reader may supply depth and stencil writes for a shader store id.
     let store_id = native_vs.and_then(|vs| {
-        StoreId::new(vs, ps.as_ref().map(|(_, native)| *native).transpose()?, key.color_count, None, None)
+        StoreId::new(vs, ps.as_ref().map(|(_, native)| *native).transpose()?, key.color_count, None, Err(Unformed::EarlyOk))
     });
     let store_ids = NativeTags::from([NativeTag::from(store_id)]);
     Ok(Program { vs, ps: ps.map(|(record, _)| record), push: key.push, sgpr_pc, flags, bindings, store_ids })
@@ -1184,6 +1218,58 @@ impl ResourceWriteCheck {
     }
 }
 
+#[derive(Default)]
+struct EarlyOkCheck {
+    programs: usize,
+    formed: usize,
+    unformed_kill: usize,
+    equal: usize,
+    different: usize,
+    shader_control_witness_differs: usize,
+}
+
+impl EarlyOkCheck {
+    fn observe(&mut self, program: &Program, sample: &Sample) -> Result<(), String> {
+        let Some((saved, shader)) = program.ps.as_ref().zip(sample.pair.0.ps.as_ref()) else { return Ok(()) };
+        let observations = &sample.early_ok;
+        let Some(old_control) = observations.first_control else { return Ok(()) };
+        let dsc = recorded_shader_control(&saved.header).ok_or("captured pixel stage has no unique 0x203 pair")?;
+        let a2m = alpha_to_mask_reset().map_err(|_| "early_ok alpha-to-coverage reset unavailable")?;
+        if observations.control_changed || old_control != dsc {
+            self.shader_control_witness_differs += 1;
+        }
+
+        // One comparison for each distinct depth/stencil/early_auto state of this pixel program.
+        for bits in 0..8 {
+            if observations.states & (1 << bits) == 0 {
+                continue;
+            }
+            self.programs += 1;
+            match native_early_ok(dsc, a2m, bits & 1 != 0, bits & 2 != 0, bits & 4 != 0) {
+                Ok(value) => {
+                    self.formed += 1;
+                    let same = value == shader.tr.spec.early_ok;
+                    self.equal += usize::from(same);
+                    self.different += usize::from(!same);
+                }
+                Err(_) => self.unformed_kill += 1,
+            }
+        }
+        Ok(())
+    }
+
+    fn log(&self) {
+        crate::info!(
+            "A7 EARLY_OK label=early_ok,class_a_plus_field7_check programs={} formed={} unformed_kill={} equal={} different={}",
+            self.programs, self.formed, self.unformed_kill, self.equal, self.different,
+        );
+        crate::info!(
+            r#"A7 EARLY_OK_CHECK label="header field 7, KILL_ENABLE, awaiting his word" early_ok_kill_awaiting_word={} shader_control_witness_differs={}"#,
+            self.unformed_kill, self.shader_control_witness_differs,
+        );
+    }
+}
+
 fn drain(state: &Capture) -> Result<(), String> {
     let mut manifest = if state.misses_only {
         Manifest::read_misses(&state.path)?
@@ -1192,6 +1278,7 @@ fn drain(state: &Capture) -> Result<(), String> {
     };
     let mut output: BTreeMap<(Family, u64), (Program, u64, DrawPair)> = BTreeMap::new();
     let mut write_check = ResourceWriteCheck::default();
+    let mut early_ok_check = EarlyOkCheck::default();
     let mut shard_pairs_max = 0;
     let mut shard_full = 0;
     let mut shard_pairs_probe = 0;
@@ -1230,6 +1317,7 @@ fn drain(state: &Capture) -> Result<(), String> {
                     continue;
                 }
             };
+            early_ok_check.observe(&program, sample)?;
             match output.entry((key.family, program.id())) {
                 std::collections::btree_map::Entry::Vacant(entry) => {
                     entry.insert((program, sample.draws, sample.pair));
@@ -1289,6 +1377,7 @@ fn drain(state: &Capture) -> Result<(), String> {
         state.headers.index.finds.full.load(Relaxed),
     ));
     crate::info!("{}", write_check.line());
+    early_ok_check.log();
     manifest.write(&state.path, state.misses_only)
 }
 
@@ -1504,7 +1593,7 @@ mod tests {
             let missing = prepare_registered(unregistered);
             assert_eq!(state.retain(&missing, None, false).err(), Some(DropReason::Missing));
             assert!(state.associations.used() < state.associations.cells.len());
-            let _packet = CaptureScope::open(Capture::enter_state(state).unwrap(), 0, FAMILY, Some(0));
+            let _packet = CaptureScope::open(Capture::enter_state(state).unwrap(), 0, FAMILY, Some(0), None);
             assert!(accepted_full(&missing, None, false).is_none());
         });
         drain(state).unwrap();
@@ -1735,7 +1824,7 @@ mod tests {
     }
 
     fn full_indexed_draw(state: &'static Capture, stage: &Prepared) -> DrawPair {
-        let _packet = CaptureScope::open(Capture::enter_state(state).unwrap(), 0, FAMILY, Some(0));
+        let _packet = CaptureScope::open(Capture::enter_state(state).unwrap(), 0, FAMILY, Some(0), None);
         accepted_full(stage, None, false).expect("full indexed draw retained")
     }
 
@@ -1755,7 +1844,7 @@ mod tests {
         let pair = full_indexed_draw(state, &stage);
         let repeat = Repeat::new(Selection::UNKNOWN, 0, 2, vk::Buffer::null(), 0, Some(pair));
         {
-            let _packet = CaptureScope::open(Capture::enter_state(state).unwrap(), 0, FAMILY, Some(0));
+            let _packet = CaptureScope::open(Capture::enter_state(state).unwrap(), 0, FAMILY, Some(0), None);
             repeat.capture_emitted(true);
         }
         drain(state).unwrap();
@@ -1771,7 +1860,7 @@ mod tests {
         let card = CardArgs { record: 0x2000, indexed: true, count: 1, stride: 20, count_addr: 0, index_count: 9 };
         let args = DrawArgs::card_single(true, card, Some((0x3000, 2)), Some(2));
         {
-            let _packet = CaptureScope::open(Capture::enter_state(state).unwrap(), 0, FAMILY, Some(0));
+            let _packet = CaptureScope::open(Capture::enter_state(state).unwrap(), 0, FAMILY, Some(0), None);
             repeat.capture_emitted(args.a7);
         }
         drain(state).unwrap();
@@ -1784,7 +1873,7 @@ mod tests {
         let (state, stage) = fixture(&temp.0);
         let pair = full_indexed_draw(state, &stage);
         {
-            let _packet = CaptureScope::open(Capture::enter_state(state).unwrap(), 0, FAMILY, Some(0));
+            let _packet = CaptureScope::open(Capture::enter_state(state).unwrap(), 0, FAMILY, Some(0), None);
             DrawRun::append_fixture(pair);
         }
         drain(state).unwrap();
@@ -1839,7 +1928,7 @@ mod tests {
         assert_eq!(state.retain(&stage, None, true).err(), Some(DropReason::Cap));
         {
             let shard = unsafe { &mut *state.shards[0].get() };
-            assert_eq!(record(shard, Family(FAMILY.0, FAMILY.1 + 1), pair, None), Err(DropReason::Cap));
+            assert_eq!(record(shard, Family(FAMILY.0, FAMILY.1 + 1), pair, None, None), Err(DropReason::Cap));
         }
         let missing = (stage.addr + 0x100, 2);
         let insts = Arc::new(Local(stage.insts.0.clone()));
@@ -1912,7 +2001,7 @@ mod tests {
             let mut ps = prepared(ps_addr, vs.code_hash, insts, vs.tr.clone());
             ps.stage = rdna::translate::Stage::Fragment;
             state.insert_association(((ps_addr, registration), ps.code_hash)).unwrap();
-            let _packet = CaptureScope::open(Capture::enter_state(state).unwrap(), 0, FAMILY, Some(1));
+            let _packet = CaptureScope::open(Capture::enter_state(state).unwrap(), 0, FAMILY, Some(1), None);
             assert!(accepted_full(&vs, Some(&ps), false).is_some());
         }
         let shard = unsafe { &*state.shards[0].get() };

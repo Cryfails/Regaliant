@@ -10182,7 +10182,7 @@ impl Cp {
         } else { None };
         let a7 = Self::a7_indexed_draw::<A7>(opcode, super::native_pass::direct::capture::enabled);
         let _capture = if a7 && _packet.is_some() {
-            super::native_pass::direct::capture::CaptureScope::for_draw(at)
+            super::native_pass::direct::capture::CaptureScope::for_draw(at, self)
         } else { None };
         if !obs::history(obs::group::LOWER) {
             return self.packet_body(opcode, h, at, n, p, a7);

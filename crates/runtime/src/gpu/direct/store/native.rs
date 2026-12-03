@@ -64,6 +64,7 @@ fn reason_name(reason: Unformed) -> &'static str {
         Unformed::ColorCount => "color_count",
         Unformed::MrtClass => "mrt_class",
         Unformed::EarlyOk => "early_ok",
+        Unformed::ShaderControlWitnessDiffers => "shader_control_witness_differs",
         Unformed::CodeChanged => "code_changed",
         Unformed::CodeCapacity => "code_capacity",
     }
@@ -79,6 +80,7 @@ fn parse_reason(text: &str) -> Option<Unformed> {
         Unformed::ColorCount,
         Unformed::MrtClass,
         Unformed::EarlyOk,
+        Unformed::ShaderControlWitnessDiffers,
         Unformed::CodeChanged,
         Unformed::CodeCapacity,
     ]
@@ -158,6 +160,7 @@ impl NativeTag {
         };
         let vs = RegisteredStage {
             content: vs_hash,
+            ps_shader_control: None,
             inputs: HeaderInputs::Vertex(VertexInputs {
                 wave64,
                 instance_location,
@@ -182,6 +185,7 @@ impl NativeTag {
                 }
                 Some(RegisteredStage {
                     content,
+                    ps_shader_control: None,
                     inputs: HeaderInputs::Pixel(PixelInputs {
                         wave64,
                         input_addr,
@@ -215,7 +219,7 @@ impl NativeTag {
             "-" => None,
             value => Some(bit(value)?),
         };
-        let tag = Self::Id(StoreId::new(vs, ps, Some(color_count), mrt, early_ok).ok()?);
+        let tag = Self::Id(StoreId::new(vs, ps, Some(color_count), mrt, early_ok.ok_or(Unformed::EarlyOk)).ok()?);
         (fields.next().is_none() && tag.to_string() == text).then_some(tag)
     }
 }

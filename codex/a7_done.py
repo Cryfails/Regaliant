@@ -236,6 +236,32 @@ def run_checks(out, outp, log, logp, man, manp, tool, toolp, famtxt, misses=None
             except (ValueError, KeyError):
                 ok = False
             add(ok, check, f"{line.split('A7 RESOURCE_WRITE_BITS ', 1)[1]} [{ln(logp, i)}]")
+    # 14. Every formed native early_ok answer matched the old core's witness.
+    check = "capture early_ok"
+    if log is None:
+        nr(check, "no session log")
+    else:
+        reports = [(i, line) for i, line in enumerate(log.splitlines()) if "A7 EARLY_OK " in line]
+        guards = [(i, line) for i, line in enumerate(log.splitlines()) if "A7 EARLY_OK_CHECK " in line]
+        if len(reports) != 1 or len(guards) != 1:
+            add(False, check, f"expected one A7 EARLY_OK and one A7 EARLY_OK_CHECK line, found {len(reports)} and {len(guards)}")
+        else:
+            i, line = reports[0]
+            j, guard = guards[0]
+            fields, guard_fields = kv(line), kv(guard)
+            try:
+                programs, formed, unformed_kill, equal, different = (int(fields[name]) for name in (
+                    "programs", "formed", "unformed_kill", "equal", "different"))
+                ok = (fields.get("label") == "early_ok,class_a_plus_field7_check"
+                      and guard_fields.get("label") == "header field 7, KILL_ENABLE, awaiting his word"
+                      and min(programs, formed, unformed_kill, equal) >= 0 and different == 0
+                      and programs == formed + unformed_kill and formed == equal + different
+                      and int(guard_fields["early_ok_kill_awaiting_word"]) == unformed_kill
+                      and int(guard_fields["shader_control_witness_differs"]) == 0)
+            except (ValueError, KeyError):
+                ok = False
+            add(ok, check, f"{line.split('A7 EARLY_OK ', 1)[1]} [{ln(logp, i)}]"
+                           f" {guard.split('A7 EARLY_OK_CHECK ', 1)[1]} [{ln(logp, j)}]")
     return res
 
 
@@ -294,6 +320,13 @@ def fx(**f):
         different = int(bool(f.get("different_resource_bits")))
         log += (f"A7 RESOURCE_WRITE_BITS label=resource_write_bits,class_P programs={int(checked != 0)}"
                 f" resources={checked} checked={checked} equal={checked - different} different={different} absent=0\n")
+    formed = unformed_kill = int(not f.get("zero_early_ok"))
+    different = int(bool(f.get("different_early_ok")))
+    if not f.get("no_early_ok"):
+        log += (f"A7 EARLY_OK label=early_ok,class_a_plus_field7_check programs={formed + unformed_kill}"
+                f" formed={formed} unformed_kill={unformed_kill} equal={formed - different} different={different}\n")
+    log += ('A7 EARLY_OK_CHECK label="header field 7, KILL_ENABLE, awaiting his word"'
+            f" early_ok_kill_awaiting_word={unformed_kill} shader_control_witness_differs={int(bool(f.get('shader_control_differs')))}\n")
     if f.get("wrongfamily"):
         man = man.replace(BOOT4_FAMILY, "0x10:3")
     if f.get("badsum"):
@@ -324,7 +357,7 @@ def self_test():
         print(("self-test ok   " if cond else "self-test FAIL ") + label)
         ok &= cond
     base, r = run()
-    expect("good fixtures: zero fail, zero not run", all(s == "PASS" for s in base.values()) and len(base) == 13)
+    expect("good fixtures: zero fail, zero not run", all(s == "PASS" for s in base.values()) and len(base) == 14)
     expect("picked family matches boot 4", any(f"family={BOOT4_FAMILY} expected_family={BOOT4_FAMILY} draws=10" in t for _, n, t in r if n == "capture counts"))
     for k, name in {"short": "boot complete", "nodone": "boot complete", "nosmoke": "smoke count", "warn": "capture warnings",
                     "partial": "capture counts", "nullbad": "tool unformed", "badsum": "capture pair rows", "missing": "tool PROGRAMS",
@@ -334,9 +367,12 @@ def self_test():
                     "zeroids": "tool unformed", "zerounformed": "tool unformed",
                     "zerosame": "tool SPIRV", "shortreload": "tool RELOAD",
                     "zero_resource_bits": "capture resource write bits", "different_resource_bits": "capture resource write bits",
-                    "no_resource_bits": "capture resource write bits"}.items():
+                    "no_resource_bits": "capture resource write bits", "different_early_ok": "capture early_ok",
+                    "no_early_ok": "capture early_ok", "shader_control_differs": "capture early_ok"}.items():
         res, _ = run(**{k: True})
         expect(f"{k} -> FAIL {name}", res.get(name) == "FAIL")
+    res, _ = run(zero_early_ok=True)
+    expect("zero_early_ok -> PASS capture early_ok", res.get("capture early_ok") == "PASS")
     res, missing = run(noman=True, notool=True)
     expect("missing manifest and tool -> NOT RUN, no crash", res.get("capture counts") == "NOT RUN" and res.get("tool RESULT") == "NOT RUN")
     from contextlib import redirect_stdout

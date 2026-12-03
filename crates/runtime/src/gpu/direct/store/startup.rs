@@ -361,15 +361,16 @@ impl Device {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gpu::native_pass::direct::store_id::{HeaderInputs, RegisteredStage, VertexInputs};
+    use crate::gpu::native_pass::direct::store_id::{HeaderInputs, RegisteredStage, Unformed, VertexInputs};
     use std::num::NonZeroU64;
 
     fn id(location: u8) -> StoreId {
         let vs = RegisteredStage {
             content: NonZeroU64::new(11).unwrap(),
+            ps_shader_control: None,
             inputs: HeaderInputs::Vertex(VertexInputs { wave64: true, instance_location: Some(location) }),
         };
-        StoreId::new(vs, None, None, None, None).unwrap()
+        StoreId::new(vs, None, None, None, Err(Unformed::EarlyOk)).unwrap()
     }
 
     #[test]

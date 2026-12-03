@@ -1061,6 +1061,7 @@ fn install_native_pass(p: &mut crate::patch::Patcher, ranges: &[(u64, u64)]) {
                 np::ATTACHMENT_TITLE_BASE.store(p.base, Ordering::Release);
             }
             install_native_pass_fam2(p, ranges);
+            np::draw_sites::install(p, ranges);
             np::install_ready(p.base.checked_add(0xad8f16));
         }
         Err((rva, reason)) => np::reject_site(rva, &reason),
@@ -1074,6 +1075,7 @@ fn reader_reserved_sites() -> Vec<(u64, usize)> {
     NATIVE_PASS_SITES.iter().map(|&(rva, len, _)| (rva, len))
         .chain([(0xa84e1f, 5)])
         .chain(np::FAM2_SITES.iter().map(|site| (site.rva, site.len)))
+        .chain(np::draw_sites::guard_spans())
         .chain(FIXES.iter().map(|fix| (fix.offset as u64, fix.from.0)))
         .collect()
 }

@@ -1124,8 +1124,8 @@ fn poll_control(path: &Path, state: &mut ControlPoll) {
                 use gpu::native_pass::report as npass;
                 match (parts.next(), parts.next(), parts.next(), parts.next()) {
                     (Some("reset"), None, None, None) => npass::reset().map_err(Into::into),
-                    (Some("arm"), Some(label), Some(intervals), None) => {
-                        npass::arm(label, intervals).map_err(Into::into)
+                    (Some("arm"), Some(label), Some(intervals), option) if parts.next().is_none() => {
+                        npass::arm(label, intervals, option).map_err(Into::into)
                     }
                     (Some("report"), None, None, None) => npass::report(true).map_err(Into::into),
                     _ => Err(npass::USAGE.into()),

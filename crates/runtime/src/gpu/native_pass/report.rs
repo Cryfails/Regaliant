@@ -7,6 +7,7 @@ use parking_lot::Mutex;
 use crate::gpu::{cp, exec, flightrec, tune};
 
 use super::cost::{self, Group, TickPair, reader as reader_cost};
+use super::draw_sites;
 use super::members::{self, Sample};
 use super::{price, readers};
 use super::span::{Reject, WRITER_SITES, WRITER_SOURCES, WriterSite};
@@ -130,6 +131,7 @@ struct Window {
     rcs: u64,
     sample: u64,
     reader_capture: bool,
+    draw_sites: bool,
     reader_disables: &'static [u64],
     tsc_pair_ticks: f64,
     intervals: usize,
@@ -157,6 +159,7 @@ pub(crate) fn reset() -> Result<(), &'static str> {
     price::stop();
     cost::stop_diversions();
     super::statefn::stop();
+    draw_sites::stop();
     readers::stop();
     reader_cost::stop();
     EPOCH.store(0, Ordering::Release);
@@ -173,6 +176,7 @@ fn arm_settings(label: &str) -> Option<(&'static str, u64, u64, u64, bool, &'sta
         "S" => ("S", 3, 0, 0, false, readers::DEFAULT_OFF),
         "A" => ("A", 0, 0, 8, false, readers::DEFAULT_OFF),
         "H" => ("H", 1, 0, 0, false, readers::DEFAULT_OFF),
+        "E1" => ("E1", 1, 0, 0, false, readers::DEFAULT_OFF),
         "A2" => ("A2", 0, 0, 8, false, readers::DEFAULT_OFF),
         "L" => ("L", 1, 0, 8, true, readers::DEFAULT_OFF),
         "A3" => ("A3", 0, 0, 8, false, readers::DEFAULT_OFF),
@@ -193,10 +197,15 @@ fn arm_intervals(intervals: &str) -> Result<usize, &'static str> {
     }
 }
 
-pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
+pub(crate) fn arm(label: &str, intervals: &str, option: Option<&str>) -> Result<(), &'static str> {
     let intervals = arm_intervals(intervals)?;
     require_measurement()?;
     let (label, level, rcs, sample, reader_capture, reader_disables) = arm_settings(label).ok_or(USAGE)?;
+    let draw_sites = match option {
+        None | Some("draw_sites=0") => false,
+        Some("draw_sites=1") if level == 1 => true,
+        _ => return Err(USAGE),
+    };
     if level == 3 && intervals != SHORT_INTERVALS {
         return Err(USAGE);
     }
@@ -214,13 +223,16 @@ pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
     if control.active.is_some() {
         return Err("npass arm requires the previous window to be reported or reset");
     }
+    if draw_sites {
+        draw_sites::require_hooks()?;
+    }
     CUTS.get_or_init(|| (0..CUT_SLOTS).map(|_| flightrec::MeasurementSlot::new()).collect());
     if level == 1 && sample != 0 {
         members::prepare();
         super::compare::prepare();
     }
     let epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
-    if epoch > readers::MAX_EPOCH.min(EPOCH_NUMBER) {
+    if epoch > readers::MAX_EPOCH.min(EPOCH_NUMBER) || (draw_sites && epoch > draw_sites::MAX_EPOCH) {
         return Err("npass window epoch exhausted");
     }
     let handover = (level == 3).then(|| super::handover::Score::arm(epoch)).transpose()?;
@@ -243,6 +255,7 @@ pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
         rcs,
         sample,
         reader_capture,
+        draw_sites,
         reader_disables,
         tsc_pair_ticks,
         intervals,
@@ -257,6 +270,9 @@ pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
     EPOCH.store(epoch | mode, Ordering::Release);
     super::statefn::arm(epoch, level);
     readers::arm(epoch, reader_capture && level == 1, level == 1, reader_disables);
+    if draw_sites {
+        draw_sites::arm(epoch);
+    }
     Ok(())
 }
 
@@ -264,6 +280,7 @@ pub(crate) fn arm(label: &str, intervals: &str) -> Result<(), &'static str> {
 pub(super) fn readers_off(finish: impl FnOnce()) {
     let _control = CONTROL.lock();
     readers::stop();
+    draw_sites::stop();
     finish();
 }
 
@@ -381,6 +398,7 @@ pub(in crate::gpu) fn capture_cut(sequence: u64) {
     if last != 0 && sequence > last + 1 {
         return;
     }
+    draw_sites::cut(epoch & EPOCH_NUMBER, sequence, FIRST.load(Ordering::Relaxed), last);
     let _cost = TickPair::start(Group::FlipCut);
     if sequence == last {
         super::statefn::end(epoch & EPOCH_NUMBER);
@@ -428,6 +446,7 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
         price::stop();
         cost::stop_diversions();
         super::statefn::stop();
+        draw_sites::stop();
         readers::stop();
         EPOCH.store(0, Ordering::Release);
         let eligible = WALK_ORDER.swap(0, Ordering::Relaxed) & ORDINAL_MASK;
@@ -437,6 +456,11 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
         let result = window.render(eligible, entered, closed);
         reader_cost::stop();
         crate::info!("{result}");
+        if window.draw_sites {
+            let mut rows = String::new();
+            draw_sites::render(window.label, window.epoch, window.intervals, &mut rows);
+            crate::info!("{}", rows.trim_end());
+        }
         control.result = Some(if window.level == 3 { String::new() } else { result });
     } else if explicit {
         if let Some(result) = &control.result {
@@ -729,6 +753,7 @@ mod tests {
         assert_eq!(arm_settings("S"), Some(("S", 3, 0, 0, false, readers::DEFAULT_OFF)));
         assert_eq!(arm_settings("X"), Some(("X", 0, 0, 8, false, readers::DEFAULT_OFF)));
         assert_eq!(arm_settings("H"), Some(("H", 1, 0, 0, false, readers::DEFAULT_OFF)));
+        assert_eq!(arm_settings("E1"), Some(("E1", 1, 0, 0, false, readers::DEFAULT_OFF)));
         assert_eq!(arm_settings("A4"), Some(("A4", 0, 0, 8, false, readers::DEFAULT_OFF)));
         assert_eq!(arm_settings("L"), Some(("L", 1, 0, 8, true, readers::DEFAULT_OFF)));
         assert_eq!(arm_settings("P"), Some(("P", 1, 2, 8, false, readers::DEFAULT_OFF)));
@@ -745,11 +770,12 @@ mod tests {
 
         let owner = flightrec::MeasurementOwner::NativePass;
         flightrec::measurement_enable(owner, true);
-        arm("A", "128").unwrap();
+        arm("A", "128", None).unwrap();
         let mut window = CONTROL.lock().active.take().unwrap();
         reset().unwrap();
         flightrec::measurement_enable(owner, false);
         assert_eq!(window.intervals, 128);
+        assert!(!window.draw_sites);
 
         // Start near the ring end so the scored interval crosses a wrap.
         let after = CUT_SLOTS as u64 - 3;
@@ -786,7 +812,7 @@ mod tests {
         assert_eq!(arm_intervals("8"), Ok(8));
         assert_eq!(arm_intervals("128"), Ok(128));
         for invalid in ["", "0", "7", "9", "16", "127", "129", "0128", "eight"] {
-            assert_eq!(arm("A", invalid), Err(USAGE));
+            assert_eq!(arm("A", invalid, None), Err(USAGE));
         }
     }
 

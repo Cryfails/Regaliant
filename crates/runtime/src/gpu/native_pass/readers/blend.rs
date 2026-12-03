@@ -222,6 +222,12 @@ pub(super) struct State {
     selection: Option<Selection>,
 }
 
+super::state::version_fields!(
+    slots: [SlotControl; 8],
+    mask: Option<u32>,
+    selection: Option<Selection>,
+);
+
 impl Default for State {
     fn default() -> Self {
         Self { slots: [Err(Gap::MissingTail); 8], mask: None, selection: None }

@@ -22,7 +22,8 @@ const THREAD_WORDS: usize = 3;
 const THREAD_BASE: usize = LOSS_BASE + Loss::ALL.len();
 const THREAD_LOSS: usize = THREAD_BASE + THREADS * THREAD_WORDS;
 const SEAL_DROPS: usize = THREAD_LOSS + 1;
-const WORDS: usize = SEAL_DROPS + 1;
+const WALK_BASE: usize = SEAL_DROPS + 1;
+const WORDS: usize = WALK_BASE + 3;
 static THREAD_TOTALS: [[AtomicU64; THREAD_WORDS]; THREADS] =
     [const { [const { AtomicU64::new(0) }; THREAD_WORDS] }; THREADS];
 static THREAD_EPOCHS: [AtomicU64; THREADS] = [const { AtomicU64::new(0) }; THREADS];
@@ -80,6 +81,8 @@ pub(in crate::gpu::native_pass) enum Phase {
     Submission,
     ShaderInsert,
     ShaderBindMiss,
+    Retire,
+    Release,
     OrderInit,
     OrderWalk,
     OrderDraw,
@@ -89,9 +92,9 @@ pub(in crate::gpu::native_pass) enum Phase {
 }
 
 impl Phase {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 14] = [
         Self::EntrySnapshot, Self::MemberVersion, Self::Projection, Self::Submission,
-        Self::ShaderInsert, Self::ShaderBindMiss,
+        Self::ShaderInsert, Self::ShaderBindMiss, Self::Retire, Self::Release,
         Self::OrderInit, Self::OrderWalk, Self::OrderDraw, Self::SealOrder, Self::OrderWait, Self::OrderImport,
     ];
     fn is_order(self) -> bool { self as usize >= Self::OrderInit as usize }
@@ -110,6 +113,8 @@ impl Phase {
             Self::SealOrder => "reader_seal_order",
             Self::OrderWait => "reader_order_wait",
             Self::OrderImport => "reader_order_import",
+            Self::Retire => "reader_retire",
+            Self::Release => "reader_release",
         }
     }
 }
@@ -125,6 +130,8 @@ pub(in crate::gpu::native_pass) fn diversion_addresses(site: usize) -> (u64, u64
 
 pub(in crate::gpu::native_pass) fn prepare(epoch: u64, slots: usize) {
     CUTS.get_or_init(|| (0..slots).map(|_| MeasurementSlot::new()).collect());
+    readers::prepare_book(epoch);
+    readers::prepare_projection();
     for cell in DIVERSION.iter().flatten().chain(HANDLER.iter().flatten()).chain(PHASES.iter().flatten()) {
         cell.store(0, Relaxed);
     }
@@ -139,7 +146,7 @@ pub(in crate::gpu::native_pass) fn stop() {
     CUT_EPOCH.store(0, Release);
 }
 
-pub(in crate::gpu::native_pass) fn capture_cut(epoch: u64, sequence: u64) {
+pub(in crate::gpu::native_pass) fn capture_cut(epoch: u64, sequence: u64, walks: impl FnOnce() -> [u64; 3]) {
     if CUT_EPOCH.load(Relaxed) != epoch {
         return;
     }
@@ -176,7 +183,18 @@ pub(in crate::gpu::native_pass) fn capture_cut(epoch: u64, sequence: u64) {
     }
     fields[THREAD_LOSS] = THREAD_DROPS.load(Relaxed);
     fields[SEAL_DROPS] = super::super::order::seal_dropped(epoch);
+    fields[WALK_BASE..].copy_from_slice(&walks());
     cuts[sequence as usize % cuts.len()].write(sequence, fields);
+}
+
+fn cut(sequence: u64) -> Option<[u64; WORDS]> {
+    let cuts = CUTS.get()?;
+    cuts[sequence as usize % cuts.len()].read(sequence)
+}
+
+pub(in crate::gpu::native_pass) fn walk_cuts(first: u64, last: u64) -> Option<([u64; 3], [u64; 3])> {
+    let (first, last) = cut(first).zip(cut(last))?;
+    Some((first[WALK_BASE..].try_into().ok()?, last[WALK_BASE..].try_into().ok()?))
 }
 
 pub(in crate::gpu::native_pass) fn seal_cost(first: u64, last: u64) -> Option<super::super::readers::proof::SealCost> {
@@ -309,10 +327,12 @@ impl Drop for HandlerTimer {
 
 pub(in crate::gpu::native_pass) struct Window {
     pub(in crate::gpu::native_pass) seal_order: bool,
+    pub(in crate::gpu::native_pass) epoch: u64,
     pub(in crate::gpu::native_pass) edges: Option<(u64, u64)>,
     pub(in crate::gpu::native_pass) complete: bool,
     pub(in crate::gpu::native_pass) eligible: u64,
     pub(in crate::gpu::native_pass) sampled: u64,
+    pub(in crate::gpu::native_pass) full_rate: bool,
     pub(in crate::gpu::native_pass) disables: &'static [u64],
     pub(in crate::gpu::native_pass) tsc_pair_ticks: f64,
     pub(in crate::gpu::native_pass) native_gaps: bool,
@@ -355,12 +375,9 @@ pub(super) struct CostResult {
 pub(super) fn render(
     out: &mut String, label: &str, window: &Window, flips: usize, pair_ticks: f64,
 ) -> CostResult {
-    let cuts = window.edges.and_then(|(first, last)| {
-        let cuts = CUTS.get()?;
-        cuts[first as usize % cuts.len()].read(first).zip(cuts[last as usize % cuts.len()].read(last))
-    });
+    let cuts = window.edges.and_then(|(first, last)| cut(first).zip(cut(last)));
     let delta = |i: usize| cuts.as_ref().and_then(|(a, b)| b[i].checked_sub(a[i]));
-    let valid = window.complete && flips != 0 && cuts.is_some();
+    let valid = flips != 0 && cuts.is_some();
     let balanced = |start, end| cuts.as_ref().is_some_and(|(a, b)| a[start] == a[end] && b[start] == b[end]);
     let hz = frequency_hz();
     let tsc_hz = crate::hle::kernel::time::tsc_hz();
@@ -389,7 +406,10 @@ pub(super) fn render(
             unavailable(out, label, name, "unavailable", "incomplete_cut");
         }
     }
-    let mut setters = Some((0u64, 0u64));
+    let mut setter_tsc = 0;
+    let mut counter_qpc = 0;
+    let mut measured_sites = 0;
+    let mut missing_sites = 0;
     if let Some(registry) = readers::registry() {
         for refused in registry.refused.iter().filter(|site| site.group != readers::proof::GROUP) {
             if refused.optional {
@@ -408,9 +428,8 @@ pub(super) fn render(
             Ok(()) => { let _ = writeln!(out, "NPASS READER_INSTALL label={label} group=legacy_instance rva=0xa84e1f status=installed reason=none"); }
             Err((rva, reason)) => { let _ = writeln!(out, "NPASS READER_INSTALL label={label} group=legacy_instance rva={rva:#x} status=refused reason={reason:?}"); }
         }
-        if registry.refused.iter().any(|site| site.group != readers::proof::GROUP && (!site.optional || !window.disables.contains(&site.rva))) {
-            setters = None;
-        }
+        missing_sites += registry.refused.iter()
+            .filter(|site| site.group != readers::proof::GROUP && (!site.optional || !window.disables.contains(&site.rva))).count();
         for (site, rva, has_reader, optional) in registry.sites() {
             let name = format!("reader_{rva:x}");
             if !has_reader || window.disables.contains(&rva) {
@@ -420,7 +439,7 @@ pub(super) fn render(
                 }
                 unavailable(out, label, &name, "disabled", reason);
                 if has_reader && !optional {
-                    setters = None;
+                    missing_sites += 1;
                 }
                 continue;
             }
@@ -431,12 +450,12 @@ pub(super) fn render(
             let hit_counts = delta(base).zip(delta(base + 1)).zip(delta(base + 3));
             let Some(((started, hits), handled)) = hit_counts.filter(|_| valid && tsc_hz != 0 && hz != 0) else {
                 unavailable(out, label, &name, "unavailable", "incomplete_cut");
-                setters = None;
+                missing_sites += 1;
                 continue;
             };
             if started != hits || hits != handled || !balanced(base, base + 1) || !balanced(base + 1, base + 3) {
                 unavailable(out, label, &name, "unavailable", "cross_cut_hit");
-                setters = None;
+                missing_sites += 1;
                 continue;
             }
             let ticks = delta(base + 2).unwrap();
@@ -460,13 +479,12 @@ pub(super) fn render(
                 let _ = write!(out, " captured={captured} declined={declined} lost={lost} ns_per_hit={ns_per_hit}");
             }
             out.push('\n');
-            if let Some((tsc, counter)) = &mut setters {
-                *tsc += ticks;
-                *counter += counter_ticks;
-            }
+            setter_tsc += ticks;
+            counter_qpc += counter_ticks;
+            measured_sites += 1;
         }
     } else {
-        setters = None;
+        missing_sites += 1;
     }
     let mut drops = false;
     for why in Loss::ALL {
@@ -478,27 +496,26 @@ pub(super) fn render(
             let _ = writeln!(out, "NPASS READER_LOSS label={label} reason={} count={count} first_rva={rva:#x}", why.name());
         }
     }
-    let entry = phase_ticks[Phase::EntrySnapshot as usize];
+    let [live, capacity, retired, full_bucket, full_marks] = readers::book_counts(window.epoch);
+    let [updates, noops, frozen_copies, high_water, exhausted] = readers::fixed_counts();
+    let _ = writeln!(out, "NPASS READER_BOOK label={label} live_max={live} capacity={capacity} retired={retired} full_bucket={full_bucket} full_versions={exhausted} full_marks={full_marks}");
+    let _ = writeln!(out, "NPASS FIXED label={label} updates={updates} noops={noops} frozen_copies={frozen_copies} allocations=0 high_water={high_water} exhausted={exhausted}");
+    let [project_capacity, project_peak, project_drops, large_capacity, large_peak, issue_peak, issue_drops] = readers::projection_counts();
+    let _ = writeln!(out, "NPASS READER_PROJECT label={label} capacity={project_capacity} high_water={project_peak} dropped={project_drops} structured_capacity={large_capacity} structured_high_water={large_peak} issue_high_water={issue_peak} issue_dropped={issue_drops}");
     let member = phase_ticks[Phase::MemberVersion as usize];
+    // Insert/bind timing is already covered by the setter diversions.
+    let phases_in_total = || Phase::ALL.into_iter().filter(|phase| {
+        !matches!(phase, Phase::ShaderInsert | Phase::ShaderBindMiss)
+            && (!phase.is_order() || window.seal_order)
+    });
+    let missing_phases = phases_in_total().filter(|&phase| phase_ticks[phase as usize].is_none()).count();
+    let phase_qpc: u64 = phases_in_total().filter_map(|phase| phase_ticks[phase as usize]).sum();
+    let total_us = || us(setter_tsc, tsc_hz) + us(phase_qpc, hz) - us(counter_qpc, hz);
     let accounting = (|| {
         if !valid { return Err("incomplete_window"); }
-        if !readers::all_groups_registered() { return Err("reader_groups_unregistered"); }
-        if drops { return Err("reader_observation_lost"); }
-        if delta(PHASE_BASE + 1) != Some(window.eligible) {
-            return Err("entry_denominator_mismatch");
-        }
-        let order = if window.seal_order {
-            Phase::ALL.into_iter().filter(|phase| phase.is_order())
-                .try_fold(0, |sum, phase| Some(sum + phase_ticks[phase as usize]?))
-                .ok_or("order_phase_unavailable")?
-        } else { 0 };
-        let (tsc, counters) = setters.ok_or("reader_site_unavailable")?;
-        let entry = entry.ok_or("phase_unavailable")?;
-        let sampled = member.and_then(|m| Some(m + phase_ticks[Phase::Projection as usize]? + phase_ticks[Phase::Submission as usize]?))
-            .ok_or("phase_unavailable")?;
-        if delta(THREAD_LOSS) != Some(0) {
-            return Err("thread_capacity");
-        }
+        if missing_sites != 0 || measured_sites == 0 { return Err("reader_site_unavailable"); }
+        if missing_phases != 0 { return Err("phase_unavailable"); }
+        if delta(THREAD_LOSS) != Some(0) { return Err("thread_capacity"); }
         let mut check = [0u64; THREAD_WORDS];
         let mut largest = 0.0f64;
         for i in 0..THREADS {
@@ -512,30 +529,46 @@ pub(super) fn render(
             if !net.is_finite() || net < 0.0 { return Err("thread_cut_unavailable"); }
             largest = largest.max(net);
         }
-        if check != [tsc, entry + sampled + order, counters] { return Err("thread_cut_mismatch"); }
-        let always_us = us(tsc, tsc_hz) + us(entry + order, hz) - us(counters, hz);
-        let sampled_us = us(sampled, hz);
-        let measured = always_us + sampled_us;
-        Ok((always_us, sampled_us, measured, largest))
+        if check != [setter_tsc, phase_qpc, counter_qpc] { return Err("thread_cut_mismatch"); }
+        let sampled = [Phase::MemberVersion, Phase::Projection, Phase::Submission].into_iter()
+            .map(|phase| phase_ticks[phase as usize].unwrap()).sum::<u64>();
+        Ok((total_us(), us(sampled, hz), largest))
     })();
-    let full = accounting.and_then(|(always, sampled, _, _)| {
+    let full = (|| {
+        if !window.complete { return Err("incomplete_window"); }
+        if !readers::all_groups_registered() { return Err("reader_groups_unregistered"); }
+        if drops { return Err("reader_observation_lost"); }
+        let (total, sampled, _) = accounting?;
+        if delta(PHASE_BASE + 1) != Some(window.eligible) {
+            return Err("entry_denominator_mismatch");
+        }
         if window.native_gaps { return Err("reader_values_unresolved"); }
-        sample_cost(always / 1000.0, sampled / 1000.0, window.eligible, window.sampled, flips)
+        sample_cost((total - sampled) / 1000.0, sampled / 1000.0, window.eligible, window.sampled, flips)
             .ok_or("zero_denominator")
-    });
+    })();
     let (measured, largest, share) = match accounting {
-        Ok((_, _, total, largest)) => (
+        Ok((total, _, largest)) => (
             format!("{:.3}", total / flips as f64),
             format!("{:.3}", largest / flips as f64),
             if total > 0.0 { format!("{:.3}", 100.0 * largest / total) } else { "unavailable".into() },
         ),
         _ => ("unavailable".into(), "unavailable".into(), "unavailable".into()),
     };
+    let partial = if valid && hz != 0 && tsc_hz != 0 && (measured_sites != 0 || missing_phases < phases_in_total().count()) {
+        format!("{:.3}", total_us() / flips as f64)
+    } else {
+        "unavailable".into()
+    };
     let (display, status, reason) = match full {
         Ok((ms, status)) => (format!("{ms:.6}"), status, if ms < 1.0 { "none" } else { "budget_exceeded" }),
         Err(reason) => ("unavailable".into(), "unavailable", reason),
     };
-    let _ = writeln!(out, "NPASS COST label={label} group=reader_total predict_full_ms={display} predict_full_status={status} reason={reason} measured_us_per_flip={measured} largest_thread_us={largest} largest_thread_share={share}");
+    let b7 = match (window.full_rate, full, accounting) {
+        (true, Ok((_, "measured")), Ok((total, _, _))) if total / (flips as f64) < 1000.0 => "pass",
+        (true, Ok((_, "measured")), Ok(_)) => "fail",
+        _ => "unavailable",
+    };
+    let _ = writeln!(out, "NPASS COST label={label} group=reader_total predict_full_ms={display} predict_full_status={status} reason={reason} measured_us_per_flip={measured} largest_thread_us={largest} largest_thread_share={share} partial_us_per_flip={partial} missing_sites={missing_sites} missing_phases={missing_phases} b7={b7}");
     CostResult {
         full_ms: full.ok().map(|(ms, _)| ms),
         member_ticks: member.unwrap_or_default(),

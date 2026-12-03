@@ -530,7 +530,7 @@ fn registered(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), Captu
         // header stays unknown. Keep receipts for other headers in this arm.
         return match REGISTRY.discard(args.gpr(12), args.epoch, |_| true) {
             Ok(false) => Ok(()),
-            Ok(true) => Err(CaptureFailure { reason: Loss::MissedObservation, state_invalidated: true }),
+            Ok(true) => Err(CaptureFailure { state_invalidated: true, ..Loss::MissedObservation.into() }),
             Err(why) => {
                 REGISTRY.invalidate();
                 Err(why.into())
@@ -608,6 +608,14 @@ pub(super) struct State {
     selected: FieldState<()>,
     bind_at: u64,
 }
+
+super::state::version_fields!(
+    vertex: Binding,
+    pixel: Binding,
+    interpolation: Option<Interpolation>,
+    selected: FieldState<()>,
+    bind_at: u64,
+);
 
 const CB_STAGES: u64 = 0x38;
 const STRIDE: u64 = 0x70;

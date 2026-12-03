@@ -576,6 +576,7 @@ pub(in crate::gpu) struct Closed {
     pub(in crate::gpu) bytes: Range<u64>,
     pub(super) predicted: Option<ClosedPrediction>,
     pub(super) reader_capture: bool,
+    reader_lifetime: Option<super::readers::Lifetime>,
     pub(super) sample: Option<Sample>,
     pub(super) issues: Vec<Issue>,
     pub(super) issues_full: bool,
@@ -1604,7 +1605,7 @@ fn close_walk(book: &Book, open: &mut Open, meter: Option<ReadMeter>) -> Result<
             construction: Some(construction),
             bytes,
             predicted: None,
-            reader_capture: false,
+            reader_capture: false, reader_lifetime: None,
             sample: None,
             issues: Vec::new(),
             issues_full: false,
@@ -1710,6 +1711,7 @@ fn close_walk(book: &Book, open: &mut Open, meter: Option<ReadMeter>) -> Result<
         bytes,
         predicted: predicted.map(|walk| ClosedPrediction { walk, run_members }),
         reader_capture: open.reader_versions.is_some(),
+        reader_lifetime: open.reader_versions.as_ref().and_then(WalkVersions::lifetime),
         sample: open.sample,
         issues: std::mem::take(&mut open.issues),
         issues_full: open.issues_full,
@@ -1778,6 +1780,9 @@ pub(in crate::gpu) fn prepare_submission(
     let mut spans = Vec::new();
     let writer_end = book.writer_next.load(Acquire);
     let mut contention = false;
+    let reader_epoch = super::readers::capture_epoch();
+    let mut reader_lifetimes = (reader_epoch != 0).then(|| [None; MAX_SUBMIT_ENTRIES as usize]);
+    let mut ambiguous_lifetime = 0u64;
     for slot in book.occupied_slots() {
         let Some(mut walk) = book.take_closed(slot, |closed| {
             closed.reset < reset
@@ -1817,6 +1822,16 @@ pub(in crate::gpu) fn prepare_submission(
         if hits.next().is_some() || walk.bytes.start < range.start || walk.bytes.end > range.end {
             reject(Reject::Overlap);
             continue;
+        }
+        if let Some(lifetime) = walk.reader_lifetime
+            && lifetime.epoch == reader_epoch
+            && let Some(lifetimes) = &mut reader_lifetimes
+        {
+            let slot = &mut lifetimes[*i];
+            if slot.is_some_and(|current| current != lifetime) {
+                ambiguous_lifetime |= 1u64 << *i;
+            }
+            *slot = Some(lifetime);
         }
         if let Some((id, stamp)) = walk.construction {
             if !id.contains_submission(range) || !handover::unsubmitted(id, stamp) {
@@ -1867,6 +1882,12 @@ pub(in crate::gpu) fn prepare_submission(
             walk,
             digest: None,
         });
+    }
+    for (index, lifetime) in reader_lifetimes.into_iter().flatten().enumerate() {
+        if let Some(lifetime) = lifetime && ambiguous_lifetime & (1 << index) == 0 {
+            let _cost = cost::reader::PhaseTimer::start(cost::reader::Phase::Retire, lifetime.epoch);
+            super::readers::retire(lifetime);
+        }
     }
     // An occupied slot may have overlapped this submit while another thread
     // held it. Invalidate the generation before any address can be reused.
@@ -1951,7 +1972,7 @@ pub(super) fn fixture_marker(original: u32, ordinal: u32, accepted: Range<u64>, 
         digest: Some(digest),
         walk: Closed {
             id: WalkId { epoch: 0, producer: 2, activation: serial() }, attempt, bytes,
-            construction: None, predicted: None, reader_capture: false, sample: None, issues: Vec::new(),
+            construction: None, predicted: None, reader_capture: false, reader_lifetime: None, sample: None, issues: Vec::new(),
             issues_full: false, members: 0, edited: false, data: DataRanges::default(),
             writer_start: 0, mapping: 0, reset: 0, fam2: None,
         },
@@ -2126,7 +2147,7 @@ pub(super) fn edited_fixture_origin(predicted: PredictedWalk<Option<Projection>>
         id: WalkId { epoch: 0, producer: 2, activation: 3 },
         bytes: bytes.clone(),
         predicted: Some(ClosedPrediction { walk: predicted, run_members: None }),
-        reader_capture: false,
+        reader_capture: false, reader_lifetime: None,
         sample: None,
         issues: vec![Issue { bit: 0, packet: bytes.start, order: None }],
         issues_full: false,

@@ -74,6 +74,12 @@ pub(super) struct State {
     refs: Option<Refs>,
 }
 
+super::state::version_fields!(
+    raster: Option<Raster>,
+    depth: Option<Joined<DepthCtor>>,
+    refs: Option<Refs>,
+);
+
 fn raster_applied(state: &mut State, bias: [u32; 2], recipe: Joined<RasterCtor>) {
     state.raster = Some(Raster { bias, recipe });
 }
@@ -333,8 +339,8 @@ fn raster_constructor(args: &HookArgs<'_>, _: &Capture<State>) -> Result<(), Cap
 
 fn raster_setter(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), CaptureFailure> {
     let (encoder, preset) = (args.gpr(7), args.gpr(6));
-    let at = preset.checked_add(8).ok_or(Loss::Mapping)?;
-    let bytes = capture.read::<8>(at).ok_or(Loss::Mapping)?;
+    let at = preset.checked_add(8).ok_or_else(|| CaptureFailure::for_encoder(Loss::Mapping, encoder))?;
+    let bytes = capture.read::<8>(at).ok_or_else(|| CaptureFailure::for_encoder(Loss::Mapping, encoder))?;
     let bias = [word(&bytes, 0), word(&bytes, 4)];
     let recipe = raster_joined(&tables().raster, args.epoch, bias, preset_slot(encoder, preset));
     capture.apply(encoder, |state, _| raster_applied(state, bias, recipe))

@@ -52,6 +52,13 @@ pub(super) struct State {
     width: Option<u32>,
 }
 
+super::state::version_fields!(
+    topology: Option<u32>,
+    base: Option<u64>,
+    count: Option<u32>,
+    width: Option<u32>,
+);
+
 /// One index request: base, the word that carries width bits, and count.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct IndexRequest {
@@ -139,7 +146,7 @@ fn cache_of(capture: &Capture<State>, encoder: u64) -> Result<Cache, CaptureFail
             base: u64::from_le_bytes(cached[..8].try_into().unwrap()),
             width: cached[8],
         }),
-        _ => miss(Loss::Mapping),
+        _ => Err(CaptureFailure::for_encoder(Loss::Mapping, encoder)),
     }
 }
 
@@ -169,15 +176,16 @@ fn rectangle_topology(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(
 
 // +9142c0/6. RDI=E, RSI=descriptor (+0 base low, +4 high and width, +8 count).
 fn index_descriptor(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), CaptureFailure> {
-    let Some(words) = capture.read::<12>(args.gpr(6)) else { return miss(Loss::Mapping) };
-    index_update(capture, args.gpr(7), words)
+    let encoder = args.gpr(7);
+    let Some(words) = capture.read::<12>(args.gpr(6)) else { return Err(CaptureFailure::for_encoder(Loss::Mapping, encoder)) };
+    index_update(capture, encoder, words)
 }
 
 // +ad8e38/5. R14=C, E=[C], S=R15+RBX. Words at S+8, S+0xc and S+0x10.
 fn index_run(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), CaptureFailure> {
     let encoder = encoder_of(capture, args.gpr(14))?;
     let run = args.gpr(15).wrapping_add(args.gpr(3));
-    let Some(words) = capture.read::<12>(run.wrapping_add(8)) else { return miss(Loss::Mapping) };
+    let Some(words) = capture.read::<12>(run.wrapping_add(8)) else { return Err(CaptureFailure::for_encoder(Loss::Mapping, encoder)) };
     index_update(capture, encoder, words)
 }
 

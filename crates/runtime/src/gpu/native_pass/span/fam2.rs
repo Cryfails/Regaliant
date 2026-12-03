@@ -576,7 +576,7 @@ pub(crate) extern "sysv64" fn exit_hook(regs: *const u64, consumer: u32) {
         id: WalkId { epoch, producer, activation: serial() },
         bytes,
         predicted: None,
-        reader_capture: false,
+        reader_capture: false, reader_lifetime: None,
         sample: None,
         issues: Vec::new(),
         issues_full: false,

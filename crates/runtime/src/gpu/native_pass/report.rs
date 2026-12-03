@@ -65,6 +65,7 @@ static WALK_ORDER: AtomicU64 = AtomicU64::new(0);
 const WALK_COUNT_BITS: u32 = 16;
 const WALK_COUNT_MASK: u64 = (1 << WALK_COUNT_BITS) - 1;
 static WALK_BALANCE: AtomicU64 = AtomicU64::new(0);
+static WALK_CLOSE_EPOCH_MISMATCH: AtomicU64 = AtomicU64::new(0);
 // Keep late settlement on its entry epoch. Each cell counts affected
 // walk/site pairs, including a distinct source at that site only once.
 const LATE_STRIDE: usize = WRITER_SOURCES.len() + 3;
@@ -283,7 +284,9 @@ fn arm_window<'a>(
     let ArmOptions { seal_order, lower_draw, fam2_rows, draw_sites, reader_proof, .. } = options;
     let reader_disables = if seal_order { readers::ORDER_ON_DISABLES } else { reader_disables };
     let mut control = CONTROL.lock();
-    if current_tunes() != [level, rcs, 0, sample] {
+    let tunes = current_tunes();
+    let sample = if reader_capture && tunes[3] == 1 { 1 } else { sample };
+    if tunes != [level, rcs, 0, sample] {
         return Err(
             "npass arm requires the label's native_pass, core2_rcs and native_pass_sample settings and core2=0",
         );
@@ -471,16 +474,62 @@ fn next_walk(order: &AtomicU64, epoch: u64, eligible: bool) -> Option<u64> {
     sampled(ordinal, rate).then(|| ordinal / rate)
 }
 
-fn add_walk_balance(tally: &AtomicU64, epoch: u64, closed: bool) {
+fn add_walk_balance(tally: &AtomicU64, mismatches: &AtomicU64, epoch: u64, closed: bool) {
     let shift = if closed { WALK_COUNT_BITS } else { 0 };
-    let _ = tally.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |word| {
+    let result = tally.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |word| {
         let count = (word >> shift) & WALK_COUNT_MASK;
         (word >> 32 == epoch && count < WALK_COUNT_MASK).then(|| word + (1 << shift))
     });
+    if closed && result.is_err_and(|word| word >> 32 != epoch) {
+        mismatches.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 pub(super) fn note_walk(epoch: u64, closed: bool) {
-    add_walk_balance(&WALK_BALANCE, epoch, closed);
+    add_walk_balance(&WALK_BALANCE, &WALK_CLOSE_EPOCH_MISMATCH, epoch, closed);
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct WalkEdges {
+    entered: u64,
+    closed: u64,
+    open_first: u64,
+    open_last: u64,
+    eligible: u64,
+    sampled: u64,
+    refused: u64,
+}
+
+impl WalkEdges {
+    fn read(epoch: u64, rate: u64, first: [u64; 3], last: [u64; 3]) -> Option<Self> {
+        let read_tally = |word: u64| {
+            let entered = word & WALK_COUNT_MASK;
+            let closed = (word >> WALK_COUNT_BITS) & WALK_COUNT_MASK;
+            (word >> 32 == epoch && entered < WALK_COUNT_MASK && closed < WALK_COUNT_MASK)
+                .then(|| Some((entered, closed, entered.checked_sub(closed)?))).flatten()
+        };
+        let (start_entered, start_closed, open_first) = read_tally(first[0])?;
+        let (end_entered, end_closed, open_last) = read_tally(last[0])?;
+        if [first[1], last[1]].into_iter().any(|word| {
+            word >> 32 != epoch || (word >> ORDINAL_BITS) & RATE_MASK != rate
+        }) {
+            return None;
+        }
+        let start_eligible = first[1] & ORDINAL_MASK;
+        let end_eligible = last[1] & ORDINAL_MASK;
+        let entered = end_entered.checked_sub(start_entered)?;
+        let closed = end_closed.checked_sub(start_closed)?;
+        // Include both populations of in-flight walks when checking the cut.
+        // A close after the right edge is outside the measured window.
+        if open_first + entered != closed + open_last {
+            return None;
+        }
+        Some(Self {
+            entered, closed, open_first, open_last, eligible: end_eligible.checked_sub(start_eligible)?,
+            sampled: sampled_count(end_eligible, rate).checked_sub(sampled_count(start_eligible, rate))?,
+            refused: last[2].checked_sub(first[2])?,
+        })
+    }
 }
 
 pub(super) fn select_walk(epoch: u64, eligible: bool) -> (bool, Option<Sample>) {
@@ -549,7 +598,11 @@ pub(in crate::gpu) fn capture_cut(sequence: u64) {
     fields[COST_CUT..].copy_from_slice(&cost::capture(fam2_enabled, lower_draw));
     cuts[sequence as usize % CUT_SLOTS].write(sequence, fields);
     if fam2_enabled {
-        reader_cost::capture_cut(epoch & EPOCH_NUMBER, sequence);
+        reader_cost::capture_cut(epoch & EPOCH_NUMBER, sequence, || [
+            WALK_BALANCE.load(Ordering::Relaxed),
+            WALK_ORDER.load(Ordering::Relaxed),
+            WALK_CLOSE_EPOCH_MISMATCH.load(Ordering::Relaxed),
+        ]);
     }
     if last != 0 && sequence == FIRST.load(Ordering::Relaxed) && legacy[4] == 1 && epoch & NO_LEGACY_TIMING == 0 {
         cost::start_diversions(epoch & EPOCH_NUMBER);
@@ -700,6 +753,15 @@ impl Window {
         }
         let shown_count = shown[1..=self.intervals + 1].iter().flatten().count();
         let cuts = self.origin.and_then(|_| cut(first).zip(cut(last)));
+        let walk_edges = self.reader_capture.then(|| {
+            cuts.as_ref()?;
+            let (start, end) = reader_cost::walk_cuts(first, last)?;
+            WalkEdges::read(self.epoch, self.sample, start, end)
+        }).flatten();
+        let (entered, closed) = walk_edges.as_ref().map_or((entered, closed), |edge| (edge.entered, edge.closed));
+        let walk_complete = if self.reader_capture { walk_edges.is_some() } else { entered == closed };
+        let (scored_eligible, scored_sampled) = walk_edges.as_ref()
+            .map_or((eligible, sampled_count(eligible, self.sample)), |edge| (edge.eligible, edge.sampled));
         let per_flip = |i: usize| {
             cuts.and_then(|(a, b)| b[i].checked_sub(a[i]))
                 .map_or_else(|| "unavailable".to_owned(), |n| format!("{:.3}", n as f64 / self.intervals as f64))
@@ -717,13 +779,12 @@ impl Window {
             (per_flip(UPLOADS), per_flip(PIPELINES))
         };
         let mut out = format!(
-            "NPASS WINDOW label={} epoch={} level={} rcs={} sample={} sampled_walks={} walks={entered} sample_eligible={eligible} first={} last={} shown={shown_count} intervals={intervals} frame_ticks={frame_ticks} hz={} complete={} uploads={uploads} pipelines={pipelines} decoded_draws={decoded_draws} decoded_dispatches={decoded_dispatches} family_draws={family_draws} family_dispatches={family_dispatches}\n",
+            "NPASS WINDOW label={} epoch={} level={} rcs={} sample={} sampled_walks={scored_sampled} walks={entered} sample_eligible={scored_eligible} first={} last={} shown={shown_count} intervals={intervals} frame_ticks={frame_ticks} hz={} complete={} uploads={uploads} pipelines={pipelines} decoded_draws={decoded_draws} decoded_dispatches={decoded_dispatches} family_draws={family_draws} family_dispatches={family_dispatches}\n",
             self.label,
             self.epoch,
             self.level,
             self.rcs,
             self.sample,
-            sampled_count(eligible, self.sample),
             if self.origin.is_some() { first } else { 0 },
             if self.origin.is_some() { last } else { 0 },
             flightrec::frequency_hz(),
@@ -750,7 +811,7 @@ impl Window {
             readers::proof::render(&mut out, self.label, self.epoch, self.intervals, edges,
                 edges.and_then(|(a, b, _, _)| reader_cost::seal_cost(a, b)));
         }
-        self.render_upper(first, last, entered, closed, &mut out);
+        self.render_upper(first, last, entered, closed, walk_edges.as_ref(), &mut out);
         render_late(&mut out, self.label, self.epoch);
         if self.seal_order { super::order::render(self.epoch, self.label, &mut out); }
         super::statefn::render(self.label, self.epoch, self.intervals, self.level, &mut out);
@@ -760,7 +821,7 @@ impl Window {
         let mut comparison = String::new();
         let comparison_cost = super::compare::render(
             self.epoch, self.label, self.level != 0, self.reader_capture, self.lower_draw, self.intervals,
-            complete && entered == closed, setter_census, &mut comparison,
+            complete && walk_complete, setter_census, &mut comparison,
         );
         let reader_full_ms = cost::render(&mut out, self.label, cost::WindowCost {
             epoch: self.epoch,
@@ -772,10 +833,12 @@ impl Window {
             report_ticks: if sampled == 0 { 0 } else { comparison_cost.ticks },
             reader: self.reader_capture.then_some(reader_cost::Window {
                 seal_order: self.seal_order,
+                epoch: self.epoch,
                 edges: cuts.as_ref().map(|_| (first, last)),
-                complete: complete && entered == closed,
-                eligible,
-                sampled,
+                complete: complete && walk_complete,
+                eligible: walk_edges.as_ref().map_or(0, |edge| edge.eligible),
+                sampled: walk_edges.as_ref().map_or(0, |edge| edge.sampled),
+                full_rate: self.sample == 1,
                 disables: self.reader_disables,
                 tsc_pair_ticks: self.tsc_pair_ticks,
                 native_gaps: comparison_cost.reader_gaps,
@@ -783,7 +846,7 @@ impl Window {
         }, |i| cuts.and_then(|(a, b)| b[COST_CUT + i].checked_sub(a[COST_CUT + i])));
         let delta = |index: usize| cuts.and_then(|(a, b)| b[index].checked_sub(a[index]));
         let (predict_ticks, sample_members) = cost::prediction_totals(|field| delta(COST_CUT + field));
-        let scale = cuts.and_then(|_| scale_sample(eligible, sampled));
+        let scale = cuts.and_then(|_| scale_sample(scored_eligible, scored_sampled));
         let scored = self.intervals as f64;
         let visible = delta(FIXED_CUT + super::span::VISIBLE)
             .filter(|_| self.level != 0).map(|n| n as f64 / scored);
@@ -802,7 +865,7 @@ impl Window {
         let price_status = if self.rcs == 2 && self.price.is_none() { "bank_full" } else { price.status };
         let class = |i: u8| share_value((price_status == "ok").then_some(price.classes[i as usize]));
         use super::super::core2::rcsc::*;
-        let _ = writeln!(out, "NPASS SHARE label={} visible_walks_per_flip={} sampled_walks={sampled} eligible_walks={eligible} sampled_members={sample_members} members_per_flip={} decoded_draws_per_flip={decoded_draws} family_draws_per_flip={family_draws} draw_share={} predict_full_ms={} shader_ms={} desc_ms={} sync_ms={} indirect_ms={} loop_ms={} state_ms={} front_ms={} price_status={price_status}",
+        let _ = writeln!(out, "NPASS SHARE label={} visible_walks_per_flip={} sampled_walks={scored_sampled} eligible_walks={scored_eligible} sampled_members={sample_members} members_per_flip={} decoded_draws_per_flip={decoded_draws} family_draws_per_flip={family_draws} draw_share={} predict_full_ms={} shader_ms={} desc_ms={} sync_ms={} indirect_ms={} loop_ms={} state_ms={} front_ms={} price_status={price_status}",
             self.label, share_value(visible), share_value(full_members), share_value(share),
             share_value(predict_full_ms), class(C_SHADER), class(C_DESC), class(C_MEM), class(C_IND),
             class(C_LOOP), class(C_STATE), class(C_FRONT));
@@ -821,16 +884,29 @@ impl Window {
         out
     }
 
-    fn render_upper(&self, first: u64, last: u64, entered: u64, closed: u64, out: &mut String) {
+    fn render_upper(
+        &self, first: u64, last: u64, entered: u64, closed: u64, walk_edges: Option<&WalkEdges>, out: &mut String,
+    ) {
         use super::span as s;
         let cut = self.origin.and_then(|_| cut(first).zip(cut(last)));
         let delta = |i: usize| {
             cut.and_then(|(a, b)| b[FIXED_CUT + i].checked_sub(a[FIXED_CUT + i]))
                 .unwrap_or(0)
         };
+        let edge_counts = if self.reader_capture {
+            let close_epoch_mismatch_total = WALK_CLOSE_EPOCH_MISMATCH.load(Ordering::Relaxed);
+            let (open_first, open_last, refused) = if let Some(edge) = walk_edges {
+                (edge.open_first.to_string(), edge.open_last.to_string(), edge.refused.to_string())
+            } else {
+                ("unavailable".to_owned(), "unavailable".to_owned(), "unavailable".to_owned())
+            };
+            format!(" open_first={open_first} open_last={open_last} close_epoch_mismatch={refused} close_epoch_mismatch_total={close_epoch_mismatch_total}")
+        } else {
+            String::new()
+        };
         let _ = writeln!(
             out,
-            "NPASS UPPER hits={} exits={} rejected_kind={} entered={} closed={} empty={} candidates={} sealed={} edited_spans={} lifecycle={} eligibility_unreadable={} cut={}",
+            "NPASS UPPER hits={} exits={} rejected_kind={} entered={} closed={} empty={} candidates={} sealed={} edited_spans={} lifecycle={} eligibility_unreadable={} cut={}{edge_counts}",
             delta(s::HITS),
             delta(s::EXITS),
             delta(s::WRONG_KIND),
@@ -1003,11 +1079,28 @@ mod tests {
     #[test]
     fn walk_balance_follows_entry_epoch() {
         let tally = AtomicU64::new(9 << 32);
-        add_walk_balance(&tally, 9, false);
-        add_walk_balance(&tally, 8, true);
+        let refused = AtomicU64::new(0);
+        add_walk_balance(&tally, &refused, 9, false);
+        add_walk_balance(&tally, &refused, 8, true);
         assert_eq!(tally.load(Ordering::Relaxed), (9 << 32) | 1);
-        add_walk_balance(&tally, 9, true);
+        add_walk_balance(&tally, &refused, 9, true);
         assert_eq!(tally.load(Ordering::Relaxed), (9 << 32) | (1 << WALK_COUNT_BITS) | 1);
+        assert_eq!(refused.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn cut_balances_an_open_walk_before_a_late_close_hits_the_next_epoch() {
+        let tally = AtomicU64::new(9 << 32);
+        let refused = AtomicU64::new(0);
+        let order = (9 << 32) | (1 << ORDINAL_BITS);
+        let first = [tally.load(Ordering::Relaxed), order, 0];
+        add_walk_balance(&tally, &refused, 9, false);
+        let last = [tally.swap(10 << 32, Ordering::Relaxed), order + 1, 0];
+        add_walk_balance(&tally, &refused, 9, true);
+        let edge = WalkEdges::read(9, 1, first, last).unwrap();
+        assert_eq!(edge, WalkEdges { entered: 1, closed: 0, open_first: 0, open_last: 1, eligible: 1, sampled: 1, refused: 0 });
+        assert_eq!(refused.load(Ordering::Relaxed), 1);
+        assert_eq!(tally.load(Ordering::Relaxed), 10 << 32);
     }
 
     #[test]

@@ -131,6 +131,11 @@ pub(super) struct State {
     pass: Option<Pass>,
 }
 
+super::state::version_fields!(
+    binding: FieldState<Binding>,
+    pass: Option<Pass>,
+);
+
 impl State {
     fn bind(&mut self, binding: FieldState<Binding>) {
         self.binding = binding;

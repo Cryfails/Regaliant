@@ -102,8 +102,11 @@ impl Rows {
                 walk, generation: expected.reader.as_ref().and_then(|p| p.generation), bit: expected.bit(),
                 occurrence: actual.map(|member| member.occurrence),
             };
-            let game = expected.reader.as_ref().and_then(|projection| projection.values.get(i))
-                .map_or(Err(TraceId { reason: "no_reader_snapshot", next_rva }), GameField::get);
+            let value = expected.reader.as_ref().map_or(
+                GameField::Unreadable(TraceId { reason: "no_reader_snapshot", next_rva }),
+                |projection| projection.value(i, row.field),
+            );
+            let game = value.get();
             let game = qualified_value(row.field, game, self.setters);
             let game = game.as_ref().map_err(|trace| *trace);
             let lower = self.lower_draw.as_mut().and_then(|rows| rows.member(row.field, first, game, actual));

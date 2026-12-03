@@ -157,7 +157,10 @@ fn report_huge_alloc(size: usize) {
 unsafe impl std::alloc::GlobalAlloc for GuardedAlloc {
     unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
         #[cfg(test)]
-        gpu::native_pass::direct::alloc_tick();
+        {
+            gpu::native_pass::direct::alloc_tick();
+            allocation_test::note();
+        }
         if l.size() > HUGE_ALLOC {
             report_huge_alloc(l.size());
         }
@@ -169,7 +172,10 @@ unsafe impl std::alloc::GlobalAlloc for GuardedAlloc {
     }
     unsafe fn alloc_zeroed(&self, l: std::alloc::Layout) -> *mut u8 {
         #[cfg(test)]
-        gpu::native_pass::direct::alloc_tick();
+        {
+            gpu::native_pass::direct::alloc_tick();
+            allocation_test::note();
+        }
         if l.size() > HUGE_ALLOC {
             report_huge_alloc(l.size());
         }
@@ -187,7 +193,10 @@ unsafe impl std::alloc::GlobalAlloc for GuardedAlloc {
     }
     unsafe fn realloc(&self, p: *mut u8, l: std::alloc::Layout, new_size: usize) -> *mut u8 {
         #[cfg(test)]
-        gpu::native_pass::direct::alloc_tick();
+        {
+            gpu::native_pass::direct::alloc_tick();
+            allocation_test::note();
+        }
         if new_size > HUGE_ALLOC {
             report_huge_alloc(new_size);
         }
@@ -199,6 +208,29 @@ unsafe impl std::alloc::GlobalAlloc for GuardedAlloc {
             heapsites::note_alloc(q, new_size);
         }
         q
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod allocation_test {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COUNT: Cell<Option<usize>> = const { Cell::new(None) };
+    }
+
+    pub(crate) fn note() {
+        let _ = COUNT.try_with(|count| {
+            if let Some(n) = count.get() {
+                count.set(Some(n + 1));
+            }
+        });
+    }
+
+    pub(crate) fn count<T>(f: impl FnOnce() -> T) -> (T, usize) {
+        COUNT.set(Some(0));
+        let result = f();
+        (result, COUNT.replace(None).unwrap())
     }
 }
 

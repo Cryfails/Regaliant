@@ -64,7 +64,7 @@ impl HookArgs<'_> {
 pub(super) enum Handler {
     Order(fn(&HookArgs<'_>) -> Result<bool, super::state::Loss>),
     Proof(usize),
-    Lifetime(fn(&HookArgs<'_>) -> Result<(), super::state::Loss>),
+    Lifetime(fn(&HookArgs<'_>) -> Result<(), super::state::Failure>),
     Group { index: usize, call: fn(usize, &HookArgs<'_>) -> Result<(), super::types::CaptureFailure> },
 }
 
@@ -352,6 +352,7 @@ pub(crate) fn install_sites(
     }
     super::state::install();
     super::super::order::install();
+    super::projection::install();
     super::install_groups();
     super::super::witness::install_shader_origins();
     let _ = REGISTRY.set(registry);
@@ -455,19 +456,19 @@ extern "sysv64" fn dispatch(regs: *const u64, index: u32, gate: u32, vectors: *c
                     let result = call(&args);
                     if timed { reader::note_order_site(index as usize, result); }
                     if result.is_err() { super::super::order::lose(tag); }
-                    result.map(|_| ())
+                    result.map(|_| ()).map_err(|why| (why, true))
                 }
                 Handler::Proof(_) => continue,
                 _ if !read => continue,
-                Handler::Lifetime(call) => call(&args),
+                Handler::Lifetime(call) => call(&args).map_err(|failure| (failure.why, failure.first)),
                 Handler::Group { index, call } => call(index, &args).map_err(|failure| {
                     if !failure.state_invalidated {
-                        super::state::invalidate_on_missed_observation(tag);
+                        super::state::invalidate_on_missed_observation(tag, failure.encoder);
                     }
-                    failure.reason
+                    (failure.reason, failure.first)
                 }),
             };
-            if let Err(why) = result {
+            if let Err((why, true)) = result {
                 reader::note_loss(tag, why, site.code.rva);
             }
         }
@@ -929,7 +930,7 @@ mod tests {
 
     #[test]
     fn bad_fingerprint_refuses_the_entire_group_with_the_site() {
-        fn handler(_: &HookArgs<'_>) -> Result<(), super::super::state::Loss> { Ok(()) }
+        fn handler(_: &HookArgs<'_>) -> Result<(), super::super::state::Failure> { Ok(()) }
         static HOOKS: [Site; 2] = [
             Site { code: Fingerprint { rva: 0, len: 5, hash: 0xe4bc4fd9252be94f },
                 abi: Abi { xmm: 0, prologue_stack_bytes: 0 }, handler: Handler::Lifetime(handler), optional: false },

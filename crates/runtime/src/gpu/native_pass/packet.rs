@@ -177,6 +177,8 @@ struct Member {
     run: usize,
     settled: Read<()>,
     consumed: bool,
+    readable: bool,
+    verified: bool,
     bind: [Bind; 2],
 }
 
@@ -326,7 +328,8 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool) {
     let totals = &pool.totals;
     for counter in [&totals.opened, &totals.sealed, &totals.empty, &totals.members, &totals.readable,
         &totals.unmatched, &totals.freed, &totals.matched, &totals.hash_equal, &totals.hash_different,
-        &totals.handed_over, &totals.settled_equal, &totals.settled_different, &totals.pass_missing]
+        &totals.handed_over, &totals.settled_equal, &totals.settled_different, &totals.pass_missing,
+        &totals.fully_readable, &totals.fully_verified, &totals.setup_dropped]
     {
         counter.store(0, Relaxed);
     }
@@ -426,18 +429,24 @@ pub(super) fn capture_setup(
     if !setup_wanted(site, tag) { return; }
     let _cost = only().then(|| PacketTimer::start(Phase::PacketOpen, tag)).flatten();
     let Some(pool) = POOL.get() else { return; };
-    let Some(producer) = super::span::producer() else { return; };
+    let Some(producer) = super::span::producer() else {
+        if site == BIND { pool.totals.setup_dropped.fetch_add(1, Relaxed); }
+        return;
+    };
     let memory = Memory::current();
     let image = crate::jobidle::image_base();
     let caller = title_rva(&memory, rsp, image);
-    pool.producer(producer, site == BIND, |_, state| {
+    let result = pool.producer(producer, site == BIND, |_, state| {
         if state.pass_epoch != tag {
             state.pass_epoch = tag;
             state.pass.valid = 0;
         }
         let pass = &mut state.pass;
         match site {
-            BIND => capture_bind(pass, &memory, encoder, caller, second),
+            BIND => {
+                capture_bind(pass, &memory, encoder, caller, second);
+                if pass.valid == 0 { pool.totals.setup_dropped.fetch_add(1, Relaxed); }
+            }
             CONSTRUCT_RASTER if (third as u32) < 3 => {
                 let Some([bias0, bias1]) = bias else { return; };
                 let k = (third & 3) as usize;
@@ -457,6 +466,7 @@ pub(super) fn capture_setup(
             _ => {}
         }
     });
+    if site == BIND && result.is_none() { pool.totals.setup_dropped.fetch_add(1, Relaxed); }
 }
 
 #[derive(Clone, Copy)]
@@ -1270,7 +1280,7 @@ pub(super) fn member(cb: u64, draw: u64, bit: u64, frame: u64, offset: u32, modi
         } else { Err(Gap::Frame) };
         let record = argument_words(&memory.for_site(pool, ReadSite::Record), base, offset);
         let draw = Member { draw, offset, modifier, base, record, run: walk.run_count - 1,
-            settled: Err(Gap::Unmatched), consumed: false, bind: [Bind::Absent; 2] };
+            settled: Err(Gap::Unmatched), consumed: false, readable: false, verified: false, bind: [Bind::Absent; 2] };
         pool.append(id, draw);
     });
 }
@@ -1355,6 +1365,9 @@ struct Totals {
     settled_equal: AtomicU64,
     settled_different: AtomicU64,
     pass_missing: AtomicU64,
+    fully_readable: AtomicU64,
+    fully_verified: AtomicU64,
+    setup_dropped: AtomicU64,
 }
 
 #[derive(Default)]
@@ -1497,10 +1510,9 @@ impl Drop for Batch {
             let id = reference.get() - 1;
             let slot = &pool.slots[id];
             let walk = unsafe { (*slot.walk.get()).assume_init_ref() };
-            let remaining = unsafe { (&*slot.members.get())[..walk.count].iter() }
-                .filter(|member| !unsafe { member.assume_init_ref() }.consumed).count() as u64;
             if epoch() == walk.epoch {
-                pool.totals.freed.fetch_add(remaining, Relaxed);
+                let members = unsafe { &(&*slot.members.get())[..walk.count] };
+                note_completed_walk(&pool.totals, members);
             }
             let sealed = unsafe { (*slot.sealed.get()).assume_init_read() };
             next = sealed.next;
@@ -1508,6 +1520,21 @@ impl Drop for Batch {
             pool.release(id);
         }
     }
+}
+
+fn note_completed_walk(totals: &Totals, members: &[MaybeUninit<Member>]) {
+    let mut remaining = 0;
+    let mut readable = true;
+    let mut verified = true;
+    for member in members {
+        let member = unsafe { member.assume_init_ref() };
+        remaining += u64::from(!member.consumed);
+        readable &= member.consumed && member.readable;
+        verified &= member.verified;
+    }
+    totals.freed.fetch_add(remaining, Relaxed);
+    if readable { totals.fully_readable.fetch_add(1, Relaxed); }
+    if readable && verified { totals.fully_verified.fetch_add(1, Relaxed); }
 }
 
 thread_local! {
@@ -1844,7 +1871,12 @@ fn pass_colours(pass: PassSlot) -> Read<Value> {
 
 fn track_old_coverage(field: usize) -> bool { matches!(field, 1 | 32 | 35) }
 
-fn fields(pool: &Pool, walk: &Walk, member: &Member, run: &Run, lower: Lower, draw: DrawEvidence) -> Read<()> {
+struct FieldVerdict {
+    readable: Read<()>,
+    different: bool,
+}
+
+fn fields(pool: &Pool, walk: &Walk, member: &Member, run: &Run, lower: Lower, draw: DrawEvidence) -> FieldVerdict {
     let colours = draw.rendering.map(|render| render.colors);
     let pass = walk.values.pass;
     let missing = Err(Gap::Lower);
@@ -1854,7 +1886,9 @@ fn fields(pool: &Pool, walk: &Walk, member: &Member, run: &Run, lower: Lower, dr
     let unconsumed = pass.and_then(|pass| no_colour(pass).then_some(Value::NotConsumed).ok_or(Gap::Colour));
     let absent_colour = lower_no_colour.filter(|&none| none).map(|_| Value::NotConsumed).ok_or(Gap::Lower);
     let mut readable = Ok(());
+    let mut different = false;
     let mut record = |i: usize, expected, actual, witness| {
+        different |= matches!((expected, actual), (Ok(predicted), Ok(decoded)) if predicted != decoded);
         let result = pool.fields[i].compare(expected, actual, witness, track_old_coverage(i));
         readable = readable.and(result);
     };
@@ -1958,11 +1992,12 @@ fn fields(pool: &Pool, walk: &Walk, member: &Member, run: &Run, lower: Lower, dr
     // cascade that reaches the walk both clear depth to 1.0 and keep stencil.
     record(35, pass.map(|pass| if pass.bind_rva == CASCADE { Value::Absent }
         else { Value::Pair([1.0f32.to_bits(), 0]) }), missing, false);
-    readable.and_then(|()| {
+    let readable = readable.and_then(|()| {
         if let Some(index) = run.stages.iter().position(|header| matches!(header, Ok(Some(header)) if !header.complete)) {
             Err(Gap::Header.at(run.header_gaps[index]))
         } else { Ok(()) }
-    })
+    });
+    FieldVerdict { readable, different }
 }
 
 pub(in crate::gpu) fn compare_draw(draw: DrawEvidence) {
@@ -1979,7 +2014,10 @@ pub(in crate::gpu) fn compare_draw(draw: DrawEvidence) {
         let cull_loss = uses_compacted_indices(walk.values.compacted_indices, draw.index, words);
         note_bindings(pool, member, run, cull_loss);
         pool.totals.handed_over.fetch_add(1, Relaxed);
-        note_member_readability(pool, walk.caller_rva, fields(pool, walk, member, run, lower, draw));
+        let verdict = fields(pool, walk, member, run, lower, draw);
+        member.readable = verdict.readable.is_ok();
+        member.verified = member.readable && !verdict.different;
+        note_member_readability(pool, walk.caller_rva, verdict.readable);
     });
 }
 
@@ -2177,6 +2215,9 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, compariso
     let walks_opened = load(&totals.opened);
     let walks_sealed = load(&totals.sealed);
     let walks_empty = load(&totals.empty);
+    let walks_fully_readable = load(&totals.fully_readable);
+    let walks_fully_verified = load(&totals.fully_verified);
+    let setup_dropped = load(&totals.setup_dropped);
     let walks_unmatched = unmatched_walks(walks_opened, walks_sealed, walks_empty);
     let members = load(&totals.members);
     let members_sampled = members;
@@ -2190,11 +2231,12 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, compariso
     let hash_equal = load(&totals.hash_equal);
     let hash_different = load(&totals.hash_different);
     let handed_over = load(&totals.handed_over);
+    let handed_over_readable_share = share(members_readable, handed_over);
     let share_total = share(members_readable, members_sampled);
     let caller_rva_top = pool.callers.iter().filter(|caller| caller.rva.load(Relaxed) != 0)
         .max_by_key(|caller| load(&caller.members)).map_or(0, |caller| load(&caller.rva) - 1);
     let view = view.map_or_else(|| "unavailable".into(), |view| view.to_string());
-    let _ = writeln!(out, "NPASS PACKET label={label} view={view} walks_opened={walks_opened} walks_sealed={walks_sealed} walks_empty={walks_empty} members={members} members_sampled={members_sampled} members_readable={members_readable} readable_share={share_total:.6} unmatched={walks_unmatched} freed_unconsumed={freed_unconsumed} settled_equal={settled_equal} settled_different={settled_different} pass_slot_missing={pass_slot_missing} caller_rva_top={caller_rva_top:#x}");
+    let _ = writeln!(out, "NPASS PACKET label={label} view={view} walks_opened={walks_opened} walks_sealed={walks_sealed} walks_fully_readable={walks_fully_readable} walks_fully_verified={walks_fully_verified} handed_over_readable_share={handed_over_readable_share:.6} walks_empty={walks_empty} members={members} members_sampled={members_sampled} members_readable={members_readable} readable_share={share_total:.6} unmatched={walks_unmatched} freed_unconsumed={freed_unconsumed} settled_equal={settled_equal} settled_different={settled_different} pass_slot_missing={pass_slot_missing} setup_dropped={setup_dropped} caller_rva_top={caller_rva_top:#x}");
     for caller in &pool.callers {
         let rva = load(&caller.rva);
         if rva == 0 { continue; }
@@ -2401,6 +2443,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn walk_requires_every_member_to_be_readable_and_verified() {
+        let totals = Totals::default();
+        let good = Member {
+            draw: 1, offset: 0, modifier: 0, base: Ok(0), record: Ok([0; 5]), run: 0,
+            settled: Ok(()), consumed: true, readable: true, verified: true, bind: [Bind::Absent; 2],
+        };
+        let different = Member { verified: false, ..good };
+        let untouched = Member { consumed: false, readable: false, verified: false, ..good };
+        note_completed_walk(&totals, &[MaybeUninit::new(good), MaybeUninit::new(untouched)]);
+        note_completed_walk(&totals, &[MaybeUninit::new(good), MaybeUninit::new(different)]);
+        note_completed_walk(&totals, &[MaybeUninit::new(good)]);
+        assert_eq!(totals.freed.load(Relaxed), 1);
+        assert_eq!(totals.fully_readable.load(Relaxed), 2);
+        assert_eq!(totals.fully_verified.load(Relaxed), 1);
+    }
+
+    #[test]
     fn span_draws_parse_pm4_headers_and_report_the_cap() {
         let pool = Pool::new();
         let n = SPAN_DRAWS + 1;
@@ -2562,7 +2621,7 @@ mod tests {
             pass: Ok(pass), preset: Ok(()), stencil: Ok(None), polygon: Ok(0), ..Default::default()
         }, ..Default::default() };
         let member = Member { draw: 1, offset: 0, modifier: 0, base: Ok(1), record: Ok([0; 5]),
-            run: 0, settled: Ok(()), consumed: false, bind: [Bind::Absent; 2] };
+            run: 0, settled: Ok(()), consumed: false, readable: false, verified: false, bind: [Bind::Absent; 2] };
         let vertex = PacketHeader {
             entry: 1, hash: 1, complete: true, instance: Some(0), wave: Some(64),
             inputs: None, colors: None, early: None,
@@ -2584,7 +2643,7 @@ mod tests {
         };
         let lower = Lower { at: 1, compared: false, operands: None, initiator: None, decoded: Some(decoded) };
         let draw = DrawEvidence::cached(None);
-        let readable = fields(&pool, &walk, &member, &run, lower, draw);
+        let readable = fields(&pool, &walk, &member, &run, lower, draw).readable;
         assert_eq!(readable, Err(Gap::Header));
         note_member_readability(&pool, rva, readable);
         assert_eq!(pool.caller(rva).unwrap().reasons[Gap::Header.index()].load(Relaxed), 1);
@@ -2594,7 +2653,7 @@ mod tests {
         let full_pixel = PacketHeader { inputs: Some(0), complete: true, ..pixel };
         let readable_run = Run { stages: [Ok(Some(vertex)), Ok(Some(full_pixel))], ..run };
         let lower_without_format = Lower { decoded: None, ..lower };
-        let readable = fields(&pool, &walk, &member, &readable_run, lower_without_format, draw);
+        let readable = fields(&pool, &walk, &member, &readable_run, lower_without_format, draw).readable;
         assert_eq!(readable, Ok(()));
         note_member_readability(&pool, rva, readable);
         assert_eq!(pool.totals.readable.load(Relaxed), 1);
@@ -2611,7 +2670,7 @@ mod tests {
 
         let partially_read = PacketHeader { complete: false, ..full_pixel };
         let partial_run = Run { stages: [Ok(Some(vertex)), Ok(Some(partially_read))], ..run };
-        assert_eq!(fields(&pool, &walk, &member, &partial_run, lower, draw), Err(Gap::Header));
+        assert_eq!(fields(&pool, &walk, &member, &partial_run, lower, draw).readable, Err(Gap::Header));
     }
 
     #[test]
@@ -2621,7 +2680,7 @@ mod tests {
             selection: Ok(0), destinations: [None; 2] };
         let run = Run { root: Ok(root), ..Default::default() };
         let member = Member { draw: 1, offset: 0, modifier: 0, base: Ok(1), record: Ok([0; 5]),
-            run: 0, settled: Ok(()), consumed: false, bind: [Bind::Absent; 2] };
+            run: 0, settled: Ok(()), consumed: false, readable: false, verified: false, bind: [Bind::Absent; 2] };
         let compacted = Some(0x1000);
         let words = Some([2, 1, 0, 0, 0]);
         note_bindings(&pool, &member, &run, uses_compacted_indices(compacted, Some((0x800, 2)), words));
@@ -2706,7 +2765,7 @@ mod tests {
                         (argument_words(&memory, base, 0)? == words).then_some(()).ok_or(Gap::Settled)
                     });
                     assert!(pool.append(id, Member { draw: 0x1000, offset: 0, modifier: 0, base, record,
-                        run: 0, settled, consumed: false, bind: [Bind::Absent; 2] }));
+                        run: 0, settled, consumed: false, readable: false, verified: false, bind: [Bind::Absent; 2] }));
                     state.open = None;
                     pool.release(id);
                     settled
@@ -2748,7 +2807,7 @@ mod tests {
                 let id = pool.reserve(i, producer, Walk { producer: who, bounds, span_end: start + 20,
                     hash: if bad_hash { hash ^ 1 } else { hash }, cb: 0x5000, ..Default::default() }).unwrap();
                 assert!(pool.append(id, Member { draw: start, offset: 0, modifier: 0, base: Ok(0x8000),
-                    record: Ok([0; 5]), run: 0, settled: Err(Gap::Unmatched), consumed: false, bind: [Bind::Absent; 2] }));
+                    record: Ok([0; 5]), run: 0, settled: Err(Gap::Unmatched), consumed: false, readable: false, verified: false, bind: [Bind::Absent; 2] }));
                 producer.open = None;
                 pool.close(id);
                 let slot = &pool.slots[id];
@@ -2782,7 +2841,7 @@ mod tests {
             pool.producer(who, true, |index, producer| {
                 let id = pool.reserve(index, producer, Walk { producer: who, ..Default::default() }).unwrap();
                 assert!(pool.append(id, Member { draw: draw as u64, offset: 0, modifier: 0, base: Ok(1), record: Ok([0; 5]),
-                    run: 0, settled: Ok(()), consumed: false, bind: [Bind::Absent; 2] }));
+                    run: 0, settled: Ok(()), consumed: false, readable: false, verified: false, bind: [Bind::Absent; 2] }));
                 producer.open = None;
                 pool.close(id);
             }).unwrap();

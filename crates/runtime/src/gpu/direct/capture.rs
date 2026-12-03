@@ -1213,7 +1213,6 @@ impl ResourceWriteCheck {
 struct EarlyOkCheck {
     programs: usize,
     formed: usize,
-    unformed_kill: usize,
     failed: usize,
     equal: usize,
     different: usize,
@@ -1247,19 +1246,19 @@ impl EarlyOkCheck {
                     self.equal += usize::from(same);
                     self.different += usize::from(!same);
                 }
-                Err(_) => self.unformed_kill += 1,
+                Err(_) => self.failed += 1,
             }
         }
     }
 
     fn log(&self) {
         crate::info!(
-            "A7 EARLY_OK label=early_ok,class_a_plus_field7_check flags=old_core programs={} formed={} unformed_kill={} equal={} different={} failed={}",
-            self.programs, self.formed, self.unformed_kill, self.equal, self.different, self.failed,
+            "A7 EARLY_OK label=early_ok,class_a flags=old_core programs={} formed={} equal={} different={} failed={}",
+            self.programs, self.formed, self.equal, self.different, self.failed,
         );
         crate::info!(
-            r#"A7 EARLY_OK_CHECK label="header field 7, KILL_ENABLE, awaiting his word" early_ok_kill_awaiting_word={} shader_control_witness_differs={}"#,
-            self.unformed_kill, self.shader_control_witness_differs,
+            r#"A7 EARLY_OK_CHECK label="header field 7, KILL_ENABLE, approved (RPERF-G220, G223)" shader_control_witness_differs={}"#,
+            self.shader_control_witness_differs,
         );
     }
 }

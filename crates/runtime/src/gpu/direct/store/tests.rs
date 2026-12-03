@@ -126,7 +126,7 @@ fn store_ids_round_trip_in_records_and_both_manifest_spellings() {
 #[test]
 fn boot4_pixel_pairs_obey_the_native_early_ok_rule() {
     use crate::gpu::native_pass::direct::store_id::{
-        HeaderInputs, PixelInputs, RegisteredStage, StoreId, Unformed, VertexInputs,
+        HeaderInputs, PixelInputs, RegisteredStage, StoreId, VertexInputs,
         alpha_to_mask_reset, native_early_ok, recorded_shader_control,
     };
     use std::num::NonZeroU64;
@@ -168,12 +168,10 @@ fn boot4_pixel_pairs_obey_the_native_early_ok_rule() {
             for s_write in [false, true] {
                 for early_auto in [false, true] {
                     let early_ok = native_early_ok(dsc, a2m, z_write, s_write, early_auto);
-                    let result = StoreId::new(vs, Some(ps), Some(0), None, early_ok);
-                    if dsc == 0x50 && (z_write || s_write) {
-                        assert_eq!(result, Err(Unformed::EarlyOk));
-                    } else {
-                        assert_eq!(result.unwrap().spec.early_ok, Some(early_auto));
-                    }
+                    let expected = early_auto && !(dsc == 0x50 && (z_write || s_write));
+                    assert_eq!(early_ok, Ok(expected));
+                    let result = StoreId::new(vs, Some(ps), Some(0), None, early_ok).unwrap();
+                    assert_eq!(result.spec.early_ok, Some(expected));
                 }
             }
         }

@@ -138,7 +138,7 @@ mod tests {
         let mismatch = EarlyOkDraw { z_write: true, s_write: false, shader_control_witness: 0x10 };
         assert_eq!(checked_early_ok(ps, mismatch), Err(Unformed::ShaderControlWitnessDiffers));
         let match_with_kill = EarlyOkDraw { z_write: true, s_write: false, shader_control_witness: 0x50 };
-        assert_eq!(checked_early_ok(ps, match_with_kill), Err(Unformed::EarlyOk));
+        assert_eq!(checked_early_ok(ps, match_with_kill), Ok(false));
         let match_no_writes = EarlyOkDraw { z_write: false, s_write: false, shader_control_witness: 0x50 };
         assert_eq!(checked_early_ok(ps, match_no_writes), Ok(crate::gpu::tune::early_auto()));
     }

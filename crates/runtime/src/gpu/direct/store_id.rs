@@ -225,15 +225,12 @@ pub(super) fn recorded_shader_control(header: &[u8]) -> Option<u32> {
     unique_register(header.get(0x1e..0x1e + 8 * count)?, DB_SHADER_CONTROL_PAIR)
 }
 
-/// Field 7 may refuse a result. Its value never participates in the bool calculation.
+/// The pixel object's own 0x203 pair supplies exports and KILL_ENABLE (RPERF-G220, G223).
 pub(in crate::gpu::native_pass) fn native_early_ok(
     dsc: u32, a2m: bool, z_write: bool, s_write: bool, early_auto: bool,
 ) -> Result<bool, Unformed> {
-    let writes = z_write || s_write;
-    if dsc & KILL_ENABLE != 0 && writes {
-        return Err(Unformed::EarlyOk);
-    }
-    Ok(early_auto && dsc & EXPORT_CONTROL_MASK == 0 && (!a2m || !writes))
+    let may_kill = dsc & KILL_ENABLE != 0 || a2m;
+    Ok(early_auto && dsc & EXPORT_CONTROL_MASK == 0 && (!may_kill || !(z_write || s_write)))
 }
 
 pub(super) fn alpha_to_mask_reset() -> Result<bool, Unformed> {
@@ -415,7 +412,7 @@ mod tests {
     }
 
     #[test]
-    fn native_early_ok_matches_the_old_rule_except_when_field_seven_refuses() {
+    fn native_early_ok_matches_the_old_rule() {
         const DB_SHADER_CONTROL: u32 = 0x2880c;
         const DB_DEPTH_CONTROL: u32 = 0x28800;
         const DB_STENCILREFMASK: u32 = 0x28430;
@@ -449,11 +446,7 @@ mod tests {
                 };
                 for early_auto in [false, true] {
                     let actual = native_early_ok(dsc, a2m, z_write, s_write, early_auto);
-                    if flags & 1 != 0 && writes {
-                        assert_eq!(actual, Err(Unformed::EarlyOk));
-                    } else {
-                        assert_eq!(actual, Ok(old_rule(&ctx, early_auto)));
-                    }
+                    assert_eq!(actual, Ok(old_rule(&ctx, early_auto)));
                 }
             }
         }

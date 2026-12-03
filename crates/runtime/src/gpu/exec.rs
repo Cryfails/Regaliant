@@ -9658,10 +9658,48 @@ impl RangeLog {
         r
     }
 
+    /// A write-log lookup for try-only callers. Err means the log is busy.
+    fn latest_try(&self, reads: &[(u64, u64)]) -> Result<Option<u64>, ()> {
+        let done = done_seq();
+        if self.latest_seq.load(Ordering::SeqCst) <= done || !self.may_overlap(reads, done) {
+            return Ok(None);
+        }
+        let log = self.log.try_read().ok_or(())?;
+        Ok(log.latest_bounded(reads, done, None))
+    }
+
     fn stats_text(&self) -> String {
         let v: Vec<u64> = self.stats.iter().map(|c| c.load(Ordering::Relaxed)).collect();
         format!("{} lookups ({} with nothing unfinished, {} with no bucket overlapping, {} under the lock, {} of them finding a batch)", v[0], v[1], v[2], v[3], v[4])
     }
+}
+
+#[cfg(test)]
+#[test]
+fn rres_latest_try_distinguishes_clean_busy_and_written_ranges() {
+    use super::native_pass::direct::count_allocations;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    static MARKS: SpanMarks = SpanMarks::new();
+    static LOG: RangeLog = RangeLog::new(&MARKS);
+    let range = [(0x40000, 4)];
+    let unrelated = [(0x80000, 4)];
+    let seq = done_seq() + 1;
+    assert_eq!(LOG.latest_try(&range), Ok(None));
+    LOG.note(seq, range[0]);
+    assert_eq!(count_allocations(|| LOG.latest_try(&range)), (Ok(Some(seq)), 0));
+
+    let held = LOG.log.write();
+    let (send, receive) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let results = count_allocations(|| (LOG.latest_try(&range), LOG.latest_try(&unrelated)));
+        let _ = send.send(results);
+    });
+    let results = receive.recv_timeout(Duration::from_secs(2));
+    drop(held);
+    reader.join().unwrap();
+    assert_eq!(results.unwrap(), ((Err(()), Ok(None)), 0));
 }
 
 #[cfg(test)]

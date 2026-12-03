@@ -579,7 +579,21 @@ struct Tls {
 pub static ANISO: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
 thread_local! {
-    static TLS: std::cell::RefCell<Tls> = std::cell::RefCell::new(Tls { cap: tls_cap(), keys: memo_map_of(tls_cap()), views: memo_map_of(tls_cap()), ..Tls::default() });
+    static TLS_READY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static TLS: std::cell::RefCell<Tls> = {
+        let cap = tls_cap();
+        let memos = Tls { cap, keys: memo_map_of(cap), views: memo_map_of(cap), ..Tls::default() };
+        TLS_READY.set(true);
+        std::cell::RefCell::new(memos)
+    };
+}
+
+/// Read the old draw's memos only after it has initialized them on this thread.
+fn tls_if_ready<R>(f: impl FnOnce(&Tls) -> Option<R>) -> Option<R> {
+    if !TLS_READY.get() {
+        return None;
+    }
+    TLS.try_with(|m| m.try_borrow().ok().and_then(|m| f(&m))).ok().flatten()
 }
 
 /// `f` on this thread's memos, those valid for one LOOKUP_GEN emptied if
@@ -817,6 +831,17 @@ fn note_title_bias(bias: f32) {
 pub fn sampler_hit(s: [u32; 4], compare: bool) -> Option<vk::Sampler> {
     let extra = sampler_key_extra();
     tls(|m| m.samplers.get(&(s, compare, extra)).copied())
+}
+
+/// Resolve an existing sampler without growing either memo or waiting on the cache.
+/// An error means the shared cache is busy.
+pub(super) fn sampler_try(s: [u32; 4], compare: bool) -> Result<Option<vk::Sampler>, ()> {
+    let key = (s, compare, sampler_key_extra());
+    if let Some(sampler) = tls_if_ready(|m| m.samplers.get(&key).copied()) {
+        return Ok(Some(sampler));
+    }
+    let images = IMAGES.try_lock().ok_or(())?;
+    Ok(images.as_ref().and_then(|images| images.samplers.get(&key).copied()))
 }
 
 /// `Images::resolved_key` from this thread's memo (None: not memoized).
@@ -1068,6 +1093,80 @@ pub fn depth_to_grow(base: u64, width: u32, height: u32, format: vk::Format, lay
         }
     });
     r
+}
+
+/// True only when the current growth memo says this surface needs no growth.
+pub(super) fn depth_is_ready_try(surface: &Surface) -> bool {
+    let key = (surface.base, surface.width, surface.height, surface.format.as_raw(), surface.layers);
+    tls_if_ready(|m| {
+        let generation = LOOKUP_GEN.load(std::sync::atomic::Ordering::Acquire);
+        if m.lookup_gen != generation {
+            return None;
+        }
+        m.grows.get(&key).map(Option::is_none)
+    }).unwrap_or(false)
+}
+
+#[cfg(test)]
+mod rres_try_tests {
+    use super::*;
+    use crate::gpu::native_pass::direct::count_allocations;
+    use ash::vk::Handle;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn rres_sampler_try_is_prompt_and_allocation_free_while_images_is_held() {
+        let words = [1, 2, 3, 4];
+        let images = IMAGES.lock();
+        assert!(images.is_none());
+        let (send, receive) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let (cold, allocations) = count_allocations(|| sampler_try(words, true));
+            assert_eq!((cold, allocations), (Err(()), 0));
+            assert!(!TLS_READY.get());
+
+            let sampler = vk::Sampler::from_raw(1);
+            tls(|m| m.samplers.insert((words, true, sampler_key_extra()), sampler));
+            let (hit, allocations) = count_allocations(|| sampler_try(words, true));
+            assert_eq!((hit, allocations), (Ok(Some(sampler)), 0));
+            // Measure repeated attempts to allow for preemption by the test runner.
+            let mut fastest = Duration::MAX;
+            for _ in 0..16 {
+                let start = Instant::now();
+                let result = sampler_try(words, false);
+                fastest = fastest.min(start.elapsed());
+                assert_eq!(result, Err(()));
+            }
+            send.send(fastest).unwrap();
+        });
+        let fastest = receive.recv_timeout(Duration::from_secs(2));
+        drop(images);
+        worker.join().unwrap();
+        assert!(fastest.unwrap() < Duration::from_micros(10));
+        assert_eq!(sampler_try(words, false), Ok(None));
+    }
+
+    #[test]
+    fn rres_depth_growth_requires_a_current_no_growth_entry() {
+        let surface = Surface {
+            base: 0x4000, format: vk::Format::D32_SFLOAT, width: 64, height: 64,
+            layers: 1, levels: 1, ty3d: false, mip: 0, slice: 0, stencil_base: 0,
+            meta: 0, clear: [0; 2],
+        };
+        let old = ImageKey {
+            base: surface.base, format: surface.format, width: 32, height: 64,
+            layers: 1, levels: 1, ty3d: false, cube: false,
+        };
+        let key = (surface.base, surface.width, surface.height, surface.format.as_raw(), surface.layers);
+        assert_eq!(count_allocations(|| depth_is_ready_try(&surface)), (false, 0));
+        tls(|m| m.grows.insert(key, Some(old)));
+        assert!(!depth_is_ready_try(&surface));
+        tls(|m| m.grows.insert(key, None));
+        assert_eq!(count_allocations(|| depth_is_ready_try(&surface)), (true, 0));
+        tls(|m| m.lookup_gen = m.lookup_gen.wrapping_sub(1));
+        assert!(!depth_is_ready_try(&surface));
+    }
 }
 
 /// Whether block copies may be pending for `keys` (`block_copies_possible`

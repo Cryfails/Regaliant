@@ -902,6 +902,12 @@ fn repaged(addr: u64, size: u64) {
     REPAGED_PENDING.store(true, std::sync::atomic::Ordering::Release);
 }
 
+/// Whether page changes are queued for collection. The collector clears this
+/// signal when it starts draining the queue.
+pub(crate) fn repaged_pending() -> bool {
+    REPAGED_PENDING.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// Takes the ranges whose pages changed since the last call ([start, end)).
 pub fn take_repaged() -> Vec<(u64, u64)> {
     if !REPAGED_PENDING.swap(false, std::sync::atomic::Ordering::Acquire) {

@@ -20060,11 +20060,12 @@ impl Exec {
         if self.batch_lists {
             super::vk::defer::claim([self.slots[self.cur].cmd, self.slots[self.cur].pre]);
         }
+        let w2_begin_confirmed;
         unsafe {
             use ash::vk::Handle as _;
             let observed = w2_route::begin_issue(self.w2_requested_slot, self.cur, false, self.cmd().as_raw());
             let result = ctx().device.begin_command_buffer(self.cmd(), &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT));
-            if observed { w2_route::begin_result(result.is_ok()); }
+            w2_begin_confirmed = observed && w2_route::begin_result(result.is_ok());
             let qp = self.slots[self.cur].queries;
             if qp != vk::QueryPool::null() {
                 ctx().device.cmd_reset_query_pool(self.cmd(), qp, 0, STAMPS * MAX_TIMED);
@@ -20119,7 +20120,7 @@ impl Exec {
             unsafe { ctx().device.cmd_write_timestamp(self.cmd(), vk::PipelineStageFlags::BOTTOM_OF_PIPE, bq, BQ_BATCH) };
         }
         self.recording = true;
-        super::native_pass::rres_w2::batch_open(self.batch_count);
+        w2::batch_open(self.batch_count, w2_begin_confirmed);
         if !self.late.is_empty() {
             // (Cannot happen: a batch's close places or drops what it left.)
             late_add(self.c2_kind(), L_LEAK, 1);

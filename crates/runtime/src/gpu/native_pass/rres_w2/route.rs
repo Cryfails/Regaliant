@@ -291,9 +291,12 @@ pub(in crate::gpu) fn begin_issue(
     observed
 }
 
-pub(in crate::gpu) fn begin_result(ok: bool) {
+pub(in crate::gpu) fn begin_result(ok: bool) -> bool {
     if let Some(ticket) = BEGIN.replace(None) {
         ticket.played(Some(ok));
+        ok
+    } else {
+        false // A deferred recording, pending real replay evidence.
     }
 }
 

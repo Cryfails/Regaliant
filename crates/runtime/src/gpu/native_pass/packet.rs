@@ -1907,6 +1907,7 @@ impl Drop for BatchOwner {
             }
             let sealed = unsafe { (*slot.sealed.get()).assume_init_read() };
             next = sealed.next;
+            if let Some(w2) = &self.w2 { w2.release_slot(id, walk.producer, walk.serial, walk.count); }
             drop(sealed);
             pool.release(id);
         }

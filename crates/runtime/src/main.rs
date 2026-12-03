@@ -1128,6 +1128,7 @@ fn poll_control(path: &Path, state: &mut ControlPoll) {
                         npass::arm(label, intervals).map_err(Into::into)
                     }
                     (Some("report"), None, None, None) => npass::report(true).map_err(Into::into),
+                    (Some("fault_shadow"), Some(value), None, None) => gpu::native_pass::fault::set(value).map_err(Into::into),
                     _ => Err(npass::USAGE.into()),
                 }
             }

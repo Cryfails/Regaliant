@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::desc;
 mod compare;
+pub(crate) mod fault;
 pub(crate) mod cost;
 mod game;
 pub(crate) mod handover;

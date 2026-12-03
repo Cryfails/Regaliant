@@ -10241,6 +10241,9 @@ impl Cp {
             | op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDEX_MULTI_AUTO => {
                 DRAWS.fetch_add(1, Ordering::Relaxed);
                 super::native_pass::span::count_decoded(at, n + 1, true);
+                if super::native_pass::span::fault_skip(at, n + 1) {
+                    return Flow::Next;
+                }
                 match opcode {
                     op::DRAW_INDIRECT => ia(IA_PK),
                     op::DRAW_INDEX_INDIRECT => ia(IA_PK + 1),

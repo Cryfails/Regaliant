@@ -2151,6 +2151,27 @@ pub(in crate::gpu) fn count_decoded(at: u64, words: u64, draw: bool) {
     });
 }
 
+/// Test-only broken shadow (`npass fault_shadow 1`): true when this decoded
+/// draw lies in a first-family span of a scored window, and the old core must
+/// skip it. One relaxed load when the switch is 0.
+#[inline]
+pub(in crate::gpu) fn fault_skip(at: u64, words: u64) -> bool {
+    if !super::fault::armed() || !origins_active() {
+        return false;
+    }
+    INVOCATION.with(|slot| {
+        let current = slot.borrow();
+        let Some(invocation) = current.as_ref() else { return false };
+        let Some(index) = invocation.span_index(at, words) else { return false };
+        let walk = &invocation.submitted.spans[index].walk;
+        if walk.fam2.is_some() || report::scored_epoch() != Some(walk.id.epoch) {
+            return false;
+        }
+        super::fault::note_skipped();
+        true
+    })
+}
+
 pub(in crate::gpu) struct OriginGuard {
     prior: Option<Invocation>,
     counted: bool,

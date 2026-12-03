@@ -368,7 +368,7 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool) {
     {
         counter.store(0, Relaxed);
     }
-    for counter in totals.reach.counters() { counter.store(0, Relaxed); }
+    for counter in totals.reach.counters().into_iter().chain(&totals.chunk) { counter.store(0, Relaxed); }
     totals.k2.reset(epoch);
     for (hits, rva) in &pool.loss { hits.store(0, Relaxed); rva.store(0, Relaxed); }
     for check in pool.checks.iter().chain(&pool.header_checks) { check.store(0, Relaxed); }
@@ -1804,6 +1804,7 @@ pub(super) fn retire_producer(who: u64) {
 #[derive(Default)]
 struct Totals {
     reach: Reach,
+    chunk: [AtomicU64; ChunkEvent::COUNT],
     k2: K2Totals,
     opened: AtomicU64,
     sealed: AtomicU64,
@@ -1995,7 +1996,7 @@ impl Batch {
     }
 
     pub(in crate::gpu) fn buffer(&self, ordinal: usize, replay: bool) -> Option<BufferGuard> {
-        let origin = self.0.as_ref().map(|batch| Origin { batch: Arc::clone(batch), ordinal, replay });
+        let origin = self.0.as_ref().map(|batch| Origin { batch: Arc::clone(batch), ordinal, replay, chunk: None });
         (origin.is_some() || active()).then(|| enter_origin(origin))
     }
 }
@@ -2052,17 +2053,29 @@ pub(in crate::gpu) struct Origin {
     batch: Arc<BatchOwner>,
     ordinal: usize,
     replay: bool,
+    chunk: Option<(u64, u64)>,
+}
+
+#[derive(Clone, Copy)]
+#[repr(usize)]
+enum ChunkEvent { WalksSplit, MembersSplit, WorkerStops, Replays }
+
+impl ChunkEvent {
+    const COUNT: usize = Self::Replays as usize + 1;
 }
 
 struct Current {
     origin: Option<Origin>,
     reach: [Cell<u64>; ReachEvent::DoubleClaims as usize + 1],
+    chunk: [Cell<u64>; ChunkEvent::COUNT],
+    last_replay_slot: Cell<Option<usize>>,
     epoch: u64,
 }
 
 impl Current {
     const fn empty() -> Self {
-        Self { origin: None, reach: [const { Cell::new(0) }; ReachEvent::DoubleClaims as usize + 1], epoch: 0 }
+        Self { origin: None, reach: [const { Cell::new(0) }; ReachEvent::DoubleClaims as usize + 1],
+            chunk: [const { Cell::new(0) }; ChunkEvent::COUNT], last_replay_slot: Cell::new(None), epoch: 0 }
     }
 
     fn note(&self, event: ReachEvent) {
@@ -2074,9 +2087,32 @@ impl Current {
         }
     }
 
+    fn chunk_event(&self, event: ChunkEvent) {
+        let counter = &self.chunk[event as usize];
+        counter.set(counter.get() + 1);
+    }
+
+    fn note_chunk_draw(&self, hit: &DrawHit<'_>) {
+        let Some(origin) = &self.origin else { return; };
+        let bytes = &hit.sealed.span.walk.bytes;
+        if let Some((from, to)) = origin.chunk
+            && (bytes.start < from || bytes.end > to)
+        {
+            self.chunk_event(ChunkEvent::MembersSplit);
+            if hit.hint.member == 0 { self.chunk_event(ChunkEvent::WalksSplit); }
+        }
+        if origin.replay && self.last_replay_slot.replace(Some(hit.hint.slot)) != Some(hit.hint.slot) {
+            self.chunk_event(ChunkEvent::Replays);
+        }
+    }
+
     fn flush(self) {
         let Some(pool) = self.origin.as_ref().map(|origin| origin.batch.pool.as_ref()).or_else(|| POOL.get()) else { return; };
-        if epoch() == self.epoch { pool.totals.reach.fold(&self.reach); }
+        if epoch() != self.epoch { return; }
+        pool.totals.reach.fold(&self.reach);
+        for (total, count) in pool.totals.chunk.iter().zip(self.chunk) {
+            if count.get() != 0 { total.fetch_add(count.get(), Relaxed); }
+        }
     }
 }
 
@@ -2096,11 +2132,38 @@ pub(in crate::gpu) fn mark_replay() {
 fn mark_current_replay() {
     CURRENT.with_borrow_mut(|current| {
         if let Some(origin) = &mut current.origin { origin.replay = true; }
+        current.last_replay_slot.set(None);
     });
 }
 
 impl Origin {
-    pub(in crate::gpu) fn worker(&self) -> BufferGuard { enter_origin(Some(self.clone())) }
+    #[cfg(test)]
+    fn worker(&self) -> BufferGuard { enter_origin(Some(self.clone())) }
+}
+
+pub(in crate::gpu) fn enter_worker_chunk(origin: Option<&Origin>, from: u64, to: u64) -> Option<BufferGuard> {
+    if !active() { return None; }
+    let origin = origin.cloned().map(|mut origin| {
+        origin.chunk = Some((from, to));
+        origin
+    });
+    Some(enter_origin(origin))
+}
+
+pub(in crate::gpu) fn note_worker_stop(at: u64) {
+    CURRENT.with_borrow(|current| {
+        let Some(origin) = &current.origin else { return; };
+        let mut next = Some(origin.batch.first);
+        while let Some(reference) = next {
+            let slot = &origin.batch.pool.slots[reference.get() - 1];
+            let sealed = unsafe { (*slot.sealed.get()).assume_init_ref() };
+            if sealed.span.accepted_ordinal as usize == origin.ordinal && sealed.span.walk.bytes.contains(&at) {
+                current.chunk_event(ChunkEvent::WorkerStops);
+                return;
+            }
+            next = sealed.next;
+        }
+    });
 }
 
 fn enter_origin(origin: Option<Origin>) -> BufferGuard {
@@ -2414,7 +2477,9 @@ fn with_current_draw<T>(
             current.note(ReachEvent::BeginCalls);
             if current.origin.is_none() { current.note(ReachEvent::CurrentNone); }
         }
-        find_draw(current.origin.as_ref()?, at, active, lookup, hint, |event| current.note(event), hash_span).map(use_draw)
+        let hit = find_draw(current.origin.as_ref()?, at, active, lookup, hint, |event| current.note(event), hash_span)?;
+        if matches!(lookup, DrawLookup::Begin { .. }) { current.note_chunk_draw(&hit); }
+        Some(use_draw(hit))
     })
 }
 
@@ -3046,6 +3111,9 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, compariso
     let _ = writeln!(out, "NPASS PACKET_MATCH label={label} sealed={walks_sealed} matched={matched} unmatched={unmatched} hash_equal={hash_equal} hash_different={hash_different} handed_over={handed_over}");
     render_bindings(pool, label, out);
     totals.reach.render(label, out);
+    let [walks_split, members_split, worker_stops_in_walk, replays_in_walk] = totals.chunk.each_ref().map(load);
+    let chunk_steal = crate::gpu::tune::chunk_steal();
+    let _ = writeln!(out, "NPASS PACKET_CHUNK label={label} walks_split={walks_split} members_split={members_split} worker_stops_in_walk={worker_stops_in_walk} replays_in_walk={replays_in_walk} chunk_steal={chunk_steal}");
     totals.k2.render(out, label, pool.faulted_pages_cap.peak.load(Relaxed));
     render_bias_examples(pool, label, out);
     render_read_failures(pool, label, out);
@@ -3313,7 +3381,7 @@ mod tests {
     }
 
     fn fixture_origin(batch: &Batch) -> Origin {
-        Origin { batch: Arc::clone(batch.0.as_ref().unwrap()), ordinal: FIXTURE_ORDINAL, replay: false }
+        Origin { batch: Arc::clone(batch.0.as_ref().unwrap()), ordinal: FIXTURE_ORDINAL, replay: false, chunk: None }
     }
 
     fn fixture_compare(at: u64, fail_hash: Option<u64>, worker: bool) -> bool {
@@ -3476,6 +3544,28 @@ mod tests {
         out.clear();
         totals.render(&mut out, "K", 0);
         assert_eq!(out, "NPASS PACKET_K2 label=K armed_attempts=0 read_ok=0 fault=0 budget_skipped=0 budget=2000 budget_hit=0 faulted_pages_high=0\n");
+    }
+
+    #[test]
+    fn packet_chunk_counts_split_stop_and_replay_with_the_matching_ordinal() {
+        let pool = Arc::new(Pool::new());
+        let mut pending = PendingBatch::default();
+        add_worker_walk(&pool, &mut pending, 201, 0x1000, 2);
+        let batch = pending.publish(&pool);
+        let origin = Origin { chunk: Some((0x1000, 0x1014)), ..fixture_origin(&batch) };
+        let worker = origin.worker();
+        let lookup = |at| with_current_draw(at, FIXTURE_EPOCH, DrawLookup::Begin { worker: true }, None,
+            |_, walk, _| Ok(walk.hash), |_| ());
+        assert_eq!(lookup(0x1000), Some(()));
+        note_worker_stop(0x1014);
+        note_worker_stop(0x2000);
+        drop(worker);
+        let replay = Origin { chunk: None, replay: true, ..origin };
+        let _replay = replay.worker();
+        assert_eq!(lookup(0x1000), Some(()));
+        assert_eq!(lookup(0x1014), Some(()));
+        drop(_replay);
+        assert_eq!(pool.totals.chunk.each_ref().map(|counter| counter.load(Relaxed)), [1, 1, 1, 1]);
     }
 
     #[test]

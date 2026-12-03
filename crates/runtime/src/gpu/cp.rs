@@ -4085,19 +4085,21 @@ impl Cp {
 
     pub(super) fn run_observed_share(&mut self, from: u64, to: u64, run: &super::par::Run, chunk: usize, share: usize) -> Option<u64> {
         let _native = run.native_origin.as_ref().map(super::native_pass::span::OriginGuard::worker);
-        let _packet = run.packet_origin.as_ref()
-            .filter(|_| super::native_pass::packet::active())
-            .map(super::native_pass::packet::Origin::worker);
+        let packet = super::native_pass::packet::enter_worker_chunk(run.packet_origin.as_ref(), from, to);
         let _origin = if obs::enabled(obs::group::LOWER) {
             run.observe_origin.map(|origin| origin.share(from, to, run.id, super::par::part_of(run, chunk, share)))
         } else {
             None
         };
-        if run.handover_bounds {
+        let stopped = if run.handover_bounds {
             self.run_chunk_bounded::<true>(from, to)
         } else {
             self.run_chunk(from, to)
+        };
+        if packet.is_some() && let Some(at) = stopped {
+            super::native_pass::packet::note_worker_stop(at);
         }
+        stopped
     }
 
     fn run_chunk_in<const BOUNDED: bool>(&mut self, from: u64, to: u64, split: &mut Option<Box<super::par::Splitter>>) -> Option<u64> {

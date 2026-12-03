@@ -27,6 +27,7 @@ mod tests;
 pub(in crate::gpu) fn w2_refuse_unsealed_plan(
     worker: bool, index: Result<bool, w::Reason>,
 ) -> w::Reason {
+    if !fe2::on() { return w::Reason::Fe2; }
     if !worker { return w::Reason::Main; }
     match index {
         Err(reason) => reason,

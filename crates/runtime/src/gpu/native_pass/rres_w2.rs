@@ -564,6 +564,7 @@ pub(super) fn render(out: &mut String, view: Option<u32>, flips: usize, score: &
         out,
         &view,
         resolved,
+        reconciled && flips != 0,
         load(&score.repeat_draws),
         load(&score.repeat_change) != 0,
     );

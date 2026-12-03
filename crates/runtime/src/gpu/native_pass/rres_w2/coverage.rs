@@ -94,24 +94,25 @@ impl Coverage {
         out: &mut String,
         view: &str,
         resolved: u64,
+        reconciled: bool,
         repeat_draws: u64,
         repeat_changed: bool,
     ) {
-        let ratio = |n: u64, total: u64| {
-            if total == 0 {
-                0.0
+        let share = |n: u64, total: u64| {
+            if reconciled && total != 0 {
+                format!("{:.6}", n as f64 / total as f64)
             } else {
-                n as f64 / total as f64
+                "unavailable".into()
             }
         };
         for (i, kind) in KINDS.into_iter().enumerate() {
             let required = self.required[i].load(Relaxed);
             let direct = self.compared[i].load(Relaxed);
             let different = self.different[i].load(Relaxed);
-            let share = ratio(direct, required);
+            let share = share(direct, required);
             let _ = writeln!(
                 out,
-                "NPASS RRES_DIRECT label=W2 view={view} kind={kind} required_members={required} compared_direct={direct} share={share:.6}"
+                "NPASS RRES_DIRECT label=W2 view={view} kind={kind} required_members={required} compared_direct={direct} share={share}"
             );
             let _ = writeln!(
                 out,
@@ -124,7 +125,7 @@ impl Coverage {
         let share =
             if resolved == full + incomplete && !repeat_changed && repeat == 0 && repeat_draws == 0
             {
-                format!("{:.6}", ratio(full, resolved))
+                share(full, resolved)
             } else {
                 "unavailable".into()
             };

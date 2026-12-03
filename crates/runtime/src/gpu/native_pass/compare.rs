@@ -971,6 +971,27 @@ mod tests {
     }
 
     #[test]
+    fn armed_fault_skips_first_family_outside_scored_window() {
+        const CHILD: &str = "NPASS_FAULT_OUTSIDE_FIXTURE";
+        if std::env::var_os(CHILD).is_none() {
+            let (_, test) = concat!(module_path!(), "::armed_fault_skips_first_family_outside_scored_window")
+                .split_once("::").unwrap();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test, "--nocapture"]).env(CHILD, "1").output().unwrap();
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stdout));
+            return;
+        }
+        let origin = super::super::span::edited_fixture_origin(prediction(true));
+        let _guard = super::super::span::OriginGuard::worker(&origin);
+        assert_eq!(super::super::report::scored_epoch(), None);
+        assert!(!super::super::span::fault_skip(0x1000, 5));
+        super::super::fault::set("1").unwrap();
+        assert!(super::super::span::fault_skip(0x1000, 5));
+        assert!(!super::super::span::fault_skip(0x1014, 5));
+        assert_eq!(super::super::fault::skipped(), 0);
+    }
+
+    #[test]
     fn bounded_late_write_leaves_the_positional_member_comparable() {
         let predicted = prediction(true);
         let origin = super::super::span::edited_fixture_origin(predicted.clone());

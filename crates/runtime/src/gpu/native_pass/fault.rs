@@ -1,7 +1,7 @@
 //! Test-only broken-shadow control (`npass fault_shadow <0|1>`).
 //!
-//! While the switch is 1 and a scored window is open, the old core skips each
-//! draw the native pass places inside a first-family span (the static shadow
+//! While the switch is 1, the old core skips each draw the native pass places
+//! inside a first-family span (the static shadow
 //! walk at +0xad8bc0: single mask, draw kind 0). No other family is touched.
 //! The picture check of level 2 must fail in that stretch. With the switch at
 //! 0 the only cost is one relaxed load per decoded draw.

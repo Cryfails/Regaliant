@@ -1391,7 +1391,8 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
             book.reject(reason, 0, 0);
             return;
         }
-        if epoch == 0 {
+        // Keep identifying first-family spans for pictures taken after the score cut.
+        if epoch == 0 && !super::fault::armed() {
             return;
         }
         section
@@ -1430,7 +1431,7 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
         return;
     }
     let active = Active;
-    let eligible = if !handover && witnesses_active() {
+    let eligible = if !handover && epoch != 0 && witnesses_active() {
         let visible = visible_at_entry(&game, &memory, (section.counts >> 32) as u16);
         if visible.is_none() {
             book.count(ELIGIBILITY_UNREADABLE, 1);
@@ -1516,7 +1517,7 @@ pub(crate) extern "sysv64" fn walk_entry_hook(regs: *const u64, _: u32) {
     for slot in book.open_slots(producer) {
         match slot.put(opening) {
             Ok(()) => {
-                if !handover { report::note_walk(epoch, false); }
+                if !handover && epoch != 0 { report::note_walk(epoch, false); }
                 return;
             }
             Err(returned) => opening = returned,
@@ -1549,7 +1550,7 @@ pub(crate) extern "sysv64" fn walk_exit_hook(regs: *const u64, _: u32) {
         .find_map(|slot| slot.take_if(|scope| scope.id.producer == producer && scope.rsp == rsp));
     drop(matching);
     let Some(mut open) = open else { return };
-    if !open.handover { report::note_walk(open.id.epoch, true); }
+    if !open.handover && open.id.epoch != 0 { report::note_walk(open.id.epoch, true); }
     let meter = _cost.is_some().then(|| ReadMeter::new(Group::WalkExit));
     match close_walk(book, &mut open, meter) {
         Ok(None) => {
@@ -1850,8 +1851,8 @@ pub(in crate::gpu) fn prepare_submission(
         }
         let sampled = walk.predicted.is_some();
         let _witness_cost = sampled.then(|| TickPair::start(Group::WitnessSeal)).flatten();
-        let scan = if walk.fam2.is_some() {
-            // Decoded draws need only the byte range, not the writer history.
+        let scan = if walk.fam2.is_some() || walk.id.epoch == 0 {
+            // Family 2 draw counts and out-of-window faults only need the byte range.
             Ok(false)
         } else {
             book.scan_writers(
@@ -2220,8 +2221,8 @@ pub(in crate::gpu) fn count_decoded(at: u64, words: u64, draw: bool) {
 }
 
 /// Test-only broken shadow (`npass fault_shadow 1`): true when this decoded
-/// draw lies in a first-family span of a scored window, and the old core must
-/// skip it. One relaxed load when the switch is 0.
+/// draw lies in a first-family span. Only scored skips enter the counter.
+/// One relaxed load when the switch is 0.
 #[inline]
 pub(in crate::gpu) fn fault_skip(at: u64, words: u64) -> bool {
     if !super::fault::armed() || !origins_active() {
@@ -2232,10 +2233,12 @@ pub(in crate::gpu) fn fault_skip(at: u64, words: u64) -> bool {
         let Some(invocation) = current.as_ref() else { return false };
         let Some(index) = invocation.span_index(at, words) else { return false };
         let walk = &invocation.submitted.spans[index].walk;
-        if walk.fam2.is_some() || report::scored_epoch() != Some(walk.id.epoch) {
+        if walk.fam2.is_some() {
             return false;
         }
-        super::fault::note_skipped();
+        if report::scored_epoch() == Some(walk.id.epoch) {
+            super::fault::note_skipped();
+        }
         true
     })
 }

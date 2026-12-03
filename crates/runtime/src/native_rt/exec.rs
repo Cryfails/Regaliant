@@ -2642,11 +2642,11 @@ fn prog_census() -> bool {
 
 /// `prog_census`'s counts by (0 dispatch or 1 draw, program or pair): ops, after the same
 /// program, indirect, joined.
-static PROG_CENSUS: parking_lot::Mutex<Option<HashMap<(u8, u64), [u64; 4]>>> = parking_lot::Mutex::new(None);
+static PROG_CENSUS: parking_lot::Mutex<Option<HashMap<(u8, u64, u64), [u64; 4]>>> = parking_lot::Mutex::new(None);
 
-fn prog_census_note(kind: u8, key: u64, after_same: bool, indirect: bool, joined: bool) {
+fn prog_census_note(kind: u8, key: u64, ps: u64, after_same: bool, indirect: bool, joined: bool) {
     let mut g = PROG_CENSUS.lock();
-    let e = g.get_or_insert_with(HashMap::new).entry((kind, key)).or_insert([0; 4]);
+    let e = g.get_or_insert_with(HashMap::new).entry((kind, key, ps)).or_insert([0; 4]);
     e[0] += 1;
     e[1] += after_same as u64;
     e[2] += indirect as u64;
@@ -2661,13 +2661,13 @@ fn prog_census_line(flips: u64) -> String {
     let m = PROG_CENSUS.lock().take().unwrap_or_default();
     let mut out = Vec::new();
     for (kind, name) in [(0u8, "dispatches"), (1, "draws")] {
-        let mut v: Vec<(&(u8, u64), &[u64; 4])> = m.iter().filter(|(k, _)| k.0 == kind).collect();
+        let mut v: Vec<(&(u8, u64, u64), &[u64; 4])> = m.iter().filter(|(k, _)| k.0 == kind).collect();
         let total: u64 = v.iter().map(|x| x.1[0]).sum();
         let same: u64 = v.iter().map(|x| x.1[1]).sum();
         let joined: u64 = v.iter().map(|x| x.1[3]).sum();
         v.sort_by_key(|x| std::cmp::Reverse(x.1[0]));
         let pct = |a: u64, b: u64| 100.0 * a as f64 / b.max(1) as f64;
-        let top = v.iter().take(16).map(|(k, c)| format!("{:016x} {:.0} ({:.0}% after itself, {:.0}% indirect, {:.0}% joined)", k.1, c[0] as f64 / fl, pct(c[1], c[0]), pct(c[2], c[0]), pct(c[3], c[0]))).collect::<Vec<_>>().join(", ");
+        let top = v.iter().take(16).map(|(k, c)| format!("{:016x}{} {:.0} ({:.0}% after itself, {:.0}% indirect, {:.0}% joined)", k.1, if k.0 == 1 { format!(":{:016x}", k.2) } else { String::new() }, c[0] as f64 / fl, pct(c[1], c[0]), pct(c[2], c[0]), pct(c[3], c[0]))).collect::<Vec<_>>().join(", ");
         out.push(format!("{name} {:.0} a flip in {} programs ({:.0}% after the same program, {:.0}% joined): {top}", total as f64 / fl, v.len(), pct(same, total), pct(joined, total)));
     }
     format!("over {} flips: {}", fl as u64, out.join("; "))
@@ -6800,7 +6800,7 @@ impl Front {
         let gpu = if gpu_loads_check() > 0 { srcs.gpu.iter().map(|&(a, n)| (a, n, prog.hash)).collect() } else { Vec::new() };
         if prog_census() {
             let after = matches!(self.ops.last(), Some(Op::Dispatch(d)) if d.prog.hash == prog.hash);
-            prog_census_note(0, prog.hash, after, matches!(groups, Groups::Indirect(_)), false);
+            prog_census_note(0, prog.hash, 0, after, matches!(groups, Groups::Indirect(_)), false);
         }
         self.ops.push(Op::Dispatch(Box::new(Disp { prog, w, wave64: initiator & (1 << 15) == 0, local, rsrc2, rec: RecRef::new(pre), groups, cond: self.cond, own_loads, snap, loads_done: false, note: (self.exact && super::images::traced(prog.hash)).then(|| wranges_note.clone()), wb: if alone() { alone_wb(&wranges, self.queue) } else { Vec::new() }, h: self.load_h, gpu })));
         self.stats.dispatches += 1;
@@ -7202,8 +7202,7 @@ impl Front {
         // that draw's op, `join_draw`.)
         if draw_runs() && self.join_draw(&stages, vs, ps, &plan) {
             if prog_census() {
-                let key = vs.map_or(0, |i| stages[i].prog.hash) ^ ps.map_or(0, |i| stages[i].prog.hash).rotate_left(17);
-                prog_census_note(1, key, true, true, true);
+                prog_census_note(1, vs.map_or(0, |i| stages[i].prog.hash), ps.map_or(0, |i| stages[i].prog.hash), true, true, true);
             }
             return;
         }
@@ -7569,7 +7568,7 @@ impl Front {
         if prog_census() {
             let ph = |p: &Option<(&'static Prog, &'static Writer<'static>, RecRef)>| p.as_ref().map_or(0, |x| x.0.hash);
             let after = matches!(self.ops.last(), Some(Op::Draw(d)) if d.vs.0.hash == op.vs.0.hash && ph(&d.ps) == ph(&op.ps));
-            prog_census_note(1, op.vs.0.hash ^ ph(&op.ps).rotate_left(17), after, matches!(op.plan.args, ::native::exec::DrawArgs::Indirect { .. }), false);
+            prog_census_note(1, op.vs.0.hash, ph(&op.ps), after, matches!(op.plan.args, ::native::exec::DrawArgs::Indirect { .. }), false);
         }
         self.ops.push(Op::Draw(Box::new(op)));
         self.stats.draws += 1;
@@ -14265,7 +14264,15 @@ fn run(rx: Receiver<Msg>) {
         // (Its pipelines kept in a file in the checkout's local-data, never a player's folder: a
         // new area's first checked frame made ~125 of them in 136 s after a driver update.)
         if crate::paths().root.is_some() {
-            let n = g.load_pipeline_cache(crate::paths().cache.join("native-pipelines.bin"));
+            // (A file over `DS_NATIVE_PCACHE_MAX_MIB`, 512 by default, not read: the cache started
+            // empty and the file replaced by this run's pipelines at its first save. At 2.06 GB it was
+            // read whole at the start and held whole at every save, eight a boot, 2 GB each time at
+            // the level load's memory peak, NATIVE-FINDINGS.md 2026-12-03 evening.)
+            let cap = std::env::var("DS_NATIVE_PCACHE_MAX_MIB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(512) << 20;
+            let (n, over) = g.load_pipeline_cache_capped(crate::paths().cache.join("native-pipelines.bin"), cap);
+            if over {
+                crate::info!("native exec: the pipeline cache's file is over {} MiB: not read, the cache starts empty and its first save replaces the file", cap >> 20);
+            }
             // (Translated modules kept across runs, NATIVE-DESIGN.md 8.)
             ::native::exec::trcache::open(crate::paths().cache.join("native-translations"));
             // (Programs and pipeline variants kept for the preparation, NATIVE-DESIGN.md 8.1.)

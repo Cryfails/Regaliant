@@ -1106,6 +1106,25 @@ impl Gpu {
         data.len()
     }
 
+    /// `load_pipeline_cache`, but a file over `cap` bytes is not read: the cache starts empty and
+    /// its first save replaces the file with this run's pipelines only. The driver's cache never
+    /// lets go of a pipeline, so the file kept every pipeline any build had made (2.06 GB by
+    /// 2026-12-03: read whole at the start, and held whole in memory and written whole at every
+    /// save, eight a boot). Returns the bytes read and whether the file was over the cap.
+    pub fn load_pipeline_cache_capped(&mut self, path: std::path::PathBuf, cap: u64) -> (usize, bool) {
+        if !std::fs::metadata(&path).is_ok_and(|m| m.len() > cap) {
+            return (self.load_pipeline_cache(path), false);
+        }
+        let Ok(c) = (unsafe { self.device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None) }) else { return (0, true) };
+        if self.pcache != vk::PipelineCache::null() {
+            unsafe { self.device.destroy_pipeline_cache(self.pcache, None) };
+        }
+        self.pcache = c;
+        self.pcache_path = Some(path);
+        self.pcache_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+        (0, true)
+    }
+
     /// The pipeline cache written to its file when pipelines were made since
     /// (through a file beside it renamed over it): the bytes written.
     pub fn save_pipeline_cache(&self) -> Option<usize> {
@@ -1120,7 +1139,7 @@ impl Gpu {
         Some(data.len())
     }
 
-    /// `save_pipeline_cache` on a thread of its own (the cache's data, ~160 MB, read and written
+    /// `save_pipeline_cache` on a thread of its own (the cache's data, read and written
     /// there: on the executor's thread it would hold the frame), one at a time; `Drop` waits for
     /// it. False when nothing was made since the last save or one is under way.
     pub fn save_pipeline_cache_async(&self) -> bool {

@@ -118,6 +118,7 @@ pub(crate) struct Key {
 }
 
 impl Key {
+    pub(super) fn epoch(self) -> u64 { self.epoch }
     pub(crate) fn n(self) -> u64 { self.entry.sequence }
     pub(crate) fn s(self) -> u32 { self.position }
     pub(crate) fn entry(self) -> Entry { self.entry }
@@ -138,6 +139,13 @@ pub(crate) struct Receipt {
 
 impl Receipt {
     pub(crate) fn token(self) -> Token { self.token }
+
+    pub(super) fn cull_destination(self) -> Option<super::readers::cull::Destination> {
+        let [args, indices, mapping, root] = self.recording.args;
+        (self.recording.event == Event::Dispatch && root != 0).then_some(
+            super::readers::cull::Destination { args, indices, mapping },
+        )
+    }
 }
 
 pub(crate) fn note_joined(token: Token) {

@@ -595,17 +595,27 @@ impl Drop for Execution {
             };
             let bits = predicted.members().get().into_iter().flatten().map(|member| member.bit());
             let join = join_positions(bits, &span.walk.issues, packets, &members, span.accepted.start, failure);
-            if let Some(order) = self.order {
-                for &(_, lower) in &join.pairs {
+            let cull_epoch = span.walk.id.epoch;
+            let cull = super::readers::cull::armed(cull_epoch);
+            let mut cull_writers = super::readers::cull::Writers::default();
+            if self.order.is_some() || cull {
+                for &(upper, lower) in &join.pairs {
                     let offset = members[lower].occurrence.packet_offset;
                     let Some(packet) = span.accepted.start.checked_add(offset) else { continue; };
                     let index = span.walk.issues.partition_point(|issue| issue.packet < packet);
                     let token = span.walk.issues.get(index)
                         .filter(|issue| issue.packet == packet).and_then(|issue| issue.order);
-                    if let Some(receipt) = token.and_then(|token| order.receipt(token)) {
+                    let accepted = self.order.and_then(|order| order.receipt(token?));
+                    if let Some(receipt) = accepted {
                         super::order::note_joined(receipt.token());
                     }
+                    if cull && let Some(expected) = predicted.members().get().ok().and_then(|rows| rows.get(upper)) {
+                        cull_writers.compare(cull_epoch, expected.bit(), expected.reader.as_ref(), accepted, &members[lower]);
+                    }
                 }
+            }
+            if cull && join.pairs.is_empty() {
+                let _ = super::readers::cull::seal(cull_epoch, None);
             }
             if self.lower_epoch == span.walk.id.epoch && !join.pairs.is_empty() {
                 let _cost = TickPair::start(Group::WitnessPipelinePosition);

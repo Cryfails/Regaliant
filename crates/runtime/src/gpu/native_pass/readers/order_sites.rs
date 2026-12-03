@@ -153,6 +153,7 @@ struct CopyCall {
     origin: u64,
     caller: u32,
     invocation: u64,
+    mapping: u64,
     args: [u64; 4],
 }
 
@@ -189,6 +190,7 @@ fn begin_copy(args: &HookArgs<'_>, caller: u64, outer: u64) -> Option<()> {
     }
     COPY.set(Some(CopyCall {
         epoch: args.epoch, producer, bp, object, generation, frame, origin: direct, caller, invocation: caller_frame,
+        mapping: crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire),
         args: [source, destination, u64::from(source_words), u64::from(destination_words)],
     }));
     Some(())
@@ -209,7 +211,7 @@ fn finish_copy(args: &HookArgs<'_>) -> Result<bool, Loss> {
     let event = if copy.origin == 0xab6a36 { Event::Clear } else { Event::Copy };
     order::record(Recording {
         epoch: copy.epoch, object, generation: copy.generation, producer: copy.producer,
-        frame: copy.frame, invocation: copy.invocation, event, cursor, site: copy.origin, caller: copy.caller, args: copy.args,
+        frame: copy.frame, invocation: if event == Event::Clear { copy.mapping } else { copy.invocation }, event, cursor, site: copy.origin, caller: copy.caller, args: copy.args,
     }, 20).ok_or(Loss::Full)?;
     Ok(true)
 }
@@ -237,7 +239,17 @@ fn signal(args: &HookArgs<'_>) -> Result<bool, Loss> {
 
 fn cull(args: &HookArgs<'_>) -> Result<bool, Loss> {
     let object = if args.site == 0xada5fa { args.gpr(13) } else { args.gpr(12) };
-    record_site(args.epoch, Event::Dispatch, object, args.gpr(0), 20, args.site, [0; 4])
+    let stamp = if super::cull::armed(args.epoch) {
+        let root = args.gpr(5).checked_sub(0x38).and_then(order::word);
+        let producer = span::producer();
+        root.zip(producer).and_then(|(root, producer)| {
+            let destination = super::cull::take_dispatch(args.epoch, args.site, producer, args.gpr(5), root)?;
+            Some([destination.args, destination.indices, destination.mapping, root])
+        }).unwrap_or_default()
+    } else {
+        [0; 4]
+    };
+    record_site(args.epoch, Event::Dispatch, object, args.gpr(0), 20, args.site, stamp)
 }
 
 fn record_site(epoch: u64, event: Event, object: u64, cursor: u64, width: u32, site: u64, args: [u64; 4]) -> Result<bool, Loss> {

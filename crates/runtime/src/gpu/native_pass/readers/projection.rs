@@ -241,6 +241,7 @@ pub(in crate::gpu::native_pass) struct Projection {
     pub(in crate::gpu::native_pass) generation: Option<u64>,
     pub(in crate::gpu::native_pass) indirect: Option<indirect::RecordCopy>,
     deferred: Option<Handle<Deferred>>,
+    pub(super) cull_seal: Option<super::cull::PublicationSeal>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -269,6 +270,7 @@ impl Projection {
     }
 
     fn resolve(&mut self, memory: &GameMemory<'_>) -> bool {
+        self.cull_seal = self.indirect.and_then(super::cull::seal_publication);
         let Some(epoch) = self.deferred.as_ref().map(|deferred| deferred.epoch) else { return true };
         let _cost = PhaseTimer::start(Phase::Submission, epoch);
         let deferred = self.deferred.take().unwrap();
@@ -336,7 +338,7 @@ fn project_with_gates(walk: &WalkVersions, bit: u16, member: Option<&IssueVersio
     };
     let frozen = match frozen {
         Ok(member) => member,
-        Err(trace) => return Some(Projection { values: Values::Uniform { trace, gates }, generation: None, indirect: None, deferred: None }),
+        Err(trace) => return Some(Projection { values: Values::Uniform { trace, gates }, generation: None, indirect: None, deferred: None, cull_seal: None }),
     };
     let mut deferred = false;
     let mut indirect = None;
@@ -370,7 +372,7 @@ fn project_with_gates(walk: &WalkVersions, bit: u16, member: Option<&IssueVersio
     } else {
         None
     };
-    Some(Projection { values: Values::Fields(values), generation: Some(frozen.state.generation), indirect, deferred })
+    Some(Projection { values: Values::Fields(values), generation: Some(frozen.state.generation), indirect, deferred, cull_seal: None })
 }
 
 impl super::super::predict::SubmissionInput for Option<Projection> {

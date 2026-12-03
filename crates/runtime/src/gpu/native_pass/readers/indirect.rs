@@ -340,6 +340,12 @@ impl RecordCopy {
         }
     }
 
+    pub(super) fn cull_publication(self) -> (u64, u64, u64, u64, u64) {
+        let id = self.reaching;
+        (id.section, u64::from(id.count) * RECORD_BYTES as u64, id.allocation.mapping,
+            id.allocation.generation, id.generation)
+    }
+
     pub(super) fn publication_generation(self) -> u64 {
         self.reaching.generation
     }
@@ -555,6 +561,32 @@ impl Publications {
             Ok(RecordCopy { base: id.allocation.base, words, reaching: id })
         }).ok_or(Failure::Busy)?
     }
+}
+
+pub(super) fn cull_lifetime(copy: RecordCopy) -> super::cull::Lifetime {
+    use super::cull::Lifetime;
+    let id = copy.reaching;
+    let Some(book) = PUBLICATIONS.get() else { return Lifetime::Unknown; };
+    if book.lost_epoch.load(Ordering::Acquire) == id.allocation.epoch {
+        return Lifetime::Unknown;
+    }
+    book.slot(id.section).try_update(|slot| {
+        if let Some(current) = slot.current.filter(|current| current.section == id.section) {
+            if current.allocation.generation == id.allocation.generation && current.generation == id.generation {
+                Lifetime::Live(id.generation)
+            } else if current.generation != id.generation {
+                Lifetime::Live(current.generation)
+            } else {
+                Lifetime::Unknown
+            }
+        } else if slot.retired == Some((id.allocation.epoch, id.section, id.allocation.base)) {
+            // The retire hook brackets the call, but it has no accepted GPU position.
+            // A tombstone first seen after issue cannot prove retirement before issue.
+            Lifetime::RetirementOrderUnknown
+        } else {
+            Lifetime::Unknown
+        }
+    }).unwrap_or(Lifetime::Unknown)
 }
 
 fn note_registration_refusal(reason: Failure) {

@@ -7,6 +7,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use super::super::cost::reader::{Phase, PhaseTimer};
+use super::super::order::{self, Event, Key, Receipt};
 use super::super::span::Mailbox;
 use super::super::witness::Member;
 use super::indirect::RecordCopy;
@@ -70,7 +71,11 @@ thread_local! {
     static PENDING: Cell<Option<Pending>> = const { Cell::new(None) };
 }
 
-fn capture(args: &HookArgs<'_>) -> Result<(), Loss> {
+fn capture(args: &HookArgs<'_>) -> Result<(), super::state::Failure> {
+    capture_root(args).map_err(Into::into)
+}
+
+fn capture_root(args: &HookArgs<'_>) -> Result<(), Loss> {
     PENDING.set(None);
     let epoch = args.epoch;
     let reader = Capture::<super::indirect::State>::new(epoch);
@@ -111,7 +116,6 @@ fn describes(descriptor: Vsharp, base: u64, bytes: u64) -> bool {
 
 /// Lane 1 consumes this once at the dispatch return, before recording its
 /// token. The root is the checked value from [RBP-0x38] at dispatch.
-#[allow(dead_code)] // Order is supplied by the integration branch.
 pub(in crate::gpu::native_pass) fn take_dispatch(
     epoch: u64, site: u64, producer: u64, frame: u64, dispatch_root: u64,
 ) -> Option<Destination> {
@@ -134,6 +138,13 @@ pub(in crate::gpu::native_pass) struct Position {
     pub n: u64,
     pub ordinal: u32,
     pub s: u32,
+}
+
+impl From<Key> for Position {
+    fn from(key: Key) -> Self {
+        let entry = key.entry();
+        Self { epoch: key.epoch(), queue: entry.queue, n: key.n(), ordinal: entry.ordinal, s: key.s() }
+    }
 }
 
 impl Position {
@@ -194,9 +205,12 @@ pub(in crate::gpu::native_pass) struct Draw {
     pub bit: u16,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::gpu::native_pass) enum Lifetime {
     Unknown,
+    #[cfg(test)]
     Retired,
+    RetirementOrderUnknown,
     Live(u64),
 }
 
@@ -216,6 +230,7 @@ enum Gap {
     OrderLoss,
     Publication,
     Retired,
+    RetirementOrder,
     Reused,
     Physical,
     Remapped,
@@ -228,8 +243,8 @@ enum Gap {
 }
 
 impl Gap {
-    const ALL: [Self; 13] = [
-        Self::AcceptedOrder, Self::OrderLoss, Self::Publication, Self::Retired, Self::Reused,
+    const ALL: [Self; 14] = [
+        Self::AcceptedOrder, Self::OrderLoss, Self::Publication, Self::Retired, Self::RetirementOrder, Self::Reused,
         Self::Physical, Self::Remapped, Self::Destination, Self::UnorderedWrite, Self::Alias, Self::Coverage,
         Self::Capacity, Self::Witness,
     ];
@@ -239,6 +254,7 @@ impl Gap {
             Self::OrderLoss => "accepted_order_loss",
             Self::Publication => "publication_unobserved",
             Self::Retired => "retired_before_draw",
+            Self::RetirementOrder => "retirement_order_unproved",
             Self::Reused => "publication_generation_changed",
             Self::Physical => "physical_mapping_unavailable",
             Self::Remapped => "physical_generation_changed",
@@ -280,7 +296,9 @@ fn prove(draw: &Draw, writes: &[WriteRange], counts: &mut Matches) -> Result<(),
     }
     match draw.publication_at_seal {
         Lifetime::Unknown => return Err(bad(Gap::Publication, section_range(), None)),
+        #[cfg(test)]
         Lifetime::Retired => return Err(bad(Gap::Retired, section_range(), None)),
+        Lifetime::RetirementOrderUnknown => return Err(bad(Gap::RetirementOrder, section_range(), None)),
         Lifetime::Live(id) if id != draw.publication_at_draw => return Err(bad(Gap::Reused, section_range(), None)),
         _ => {}
     }
@@ -388,7 +406,6 @@ pub(in crate::gpu::native_pass) struct Covered {
 }
 
 impl Covered {
-    #[allow(dead_code)] // The accepted receipt must travel through settle first.
     pub(in crate::gpu::native_pass) fn compare(self, bit: u16, copy: RecordCopy, actual: &Member) -> bool {
         let position = self.position;
         let occurrence = actual.occurrence;
@@ -412,8 +429,7 @@ impl Covered {
     }
 }
 
-/// Seal evidence is scoped to the accepted draw and all applicable writes.
-/// Supply None on this base, which does not have lane 1's accepted receipt.
+/// Seal evidence is scoped to the accepted draw and its applicable writes.
 pub(in crate::gpu::native_pass) fn seal(
     epoch: u64, evidence: Option<(&Draw, &[WriteRange], bool)>,
 ) -> Option<Covered> {
@@ -442,6 +458,124 @@ pub(in crate::gpu::native_pass) fn seal(
     Some(Covered {
         position: draw.position, base: draw.section_base, bit: draw.bit, publication: draw.publication_at_draw,
     })
+}
+
+// The regular guest mapping is private. Section-backed guest mappings can
+// alias at different virtual addresses, so they require a physical offset
+// provider before they can take this proof path.
+fn backing(base: u64, bytes: u64, mapping: u64, generation: u64) -> Option<Backing> {
+    let end = base.checked_add(bytes)?;
+    if base == 0 || bytes == 0 || generation == 0 || crate::sections::on()
+        || crate::mem::rg_readable(base, bytes) != Some(true)
+    {
+        return None;
+    }
+    let unchanged = super::super::span::mapping_unchanged(mapping, base..end);
+    Some(Backing {
+        domain: 1, generation, seal_generation: if unchanged { generation } else { u64::MAX },
+        offset: base, bytes,
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PublicationSeal {
+    epoch: u64,
+    lifetime: Lifetime,
+    backing: Option<Backing>,
+}
+
+pub(super) fn seal_publication(copy: RecordCopy) -> Option<PublicationSeal> {
+    let epoch = EPOCH.load(Relaxed);
+    if epoch == 0 { return None; }
+    let (_, bytes, mapping, allocation, _) = copy.cull_publication();
+    Some(PublicationSeal {
+        epoch, lifetime: super::indirect::cull_lifetime(copy),
+        backing: backing(copy.base, bytes, mapping, allocation),
+    })
+}
+
+#[derive(Default)]
+pub(in crate::gpu::native_pass) struct Writers {
+    frame: Option<u32>,
+    ranges: Vec<WriteRange>,
+    loss: bool,
+    full: bool,
+}
+
+impl Writers {
+    fn for_frame(&mut self, epoch: u64, frame: u32) {
+        if self.frame == Some(frame) { return; }
+        self.frame = Some(frame);
+        self.loss = false;
+        self.full = false;
+        self.ranges.clear();
+        order::visit_recordings(epoch, false, |row, receipt| {
+            if row.frame != frame || !matches!(row.event, Event::Clear | Event::Dispatch) {
+                return;
+            }
+            let Some(receipt) = receipt else {
+                self.loss = true;
+                return;
+            };
+            if self.ranges.len() == MAX_WRITES {
+                self.full = true;
+                return;
+            }
+            let position = receipt.key.into();
+            let write = if row.event == Event::Clear {
+                let [_, base, _, words] = row.args;
+                let mapping = row.invocation;
+                WriteRange {
+                    kind: Writer::Clear, position,
+                    args: words.checked_mul(4).filter(|&bytes| bytes == ARG_BYTES)
+                        .and_then(|bytes| backing(base, bytes, mapping, mapping)),
+                    indices: None,
+                }
+            } else {
+                let destination = receipt.cull_destination();
+                WriteRange {
+                    kind: Writer::Dispatch, position,
+                    args: destination.and_then(|d| backing(d.args, ARG_BYTES, d.mapping, d.mapping)),
+                    indices: destination.and_then(|d| backing(d.indices, INDEX_BYTES, d.mapping, d.mapping)),
+                }
+            };
+            self.ranges.push(write);
+        });
+    }
+
+    pub(in crate::gpu::native_pass) fn compare(
+        &mut self, epoch: u64, bit: u16, projection: Option<&super::Projection>,
+        receipt: Option<Receipt>, actual: &Member,
+    ) {
+        let Some(receipt) = receipt.filter(|receipt| receipt.recording.event == Event::Draw) else {
+            let _ = seal(epoch, None);
+            return;
+        };
+        let position = Position::from(receipt.key);
+        let Some((copy, captured)) = projection.and_then(|p| p.indirect.zip(p.cull_seal)) else {
+            gap(epoch, Gap::Publication, None, None, Some(position));
+            return;
+        };
+        let (section, bytes, _, _, publication) = copy.cull_publication();
+        if section != receipt.recording.args[3] || captured.epoch != epoch {
+            gap(epoch, Gap::Publication, None, None, Some(position));
+            return;
+        }
+        self.for_frame(epoch, receipt.recording.frame);
+        let draw = Draw {
+            position, section_base: copy.base, section_bytes: bytes,
+            section_backing: captured.backing,
+            publication_at_draw: publication, publication_at_seal: captured.lifetime, bit,
+        };
+        if self.full {
+            gap(epoch, Gap::Capacity, draw.record(), None, Some(position));
+            return;
+        }
+        let loss = self.loss || order::capture_has_loss(epoch);
+        if let Some(covered) = seal(epoch, Some((&draw, &self.ranges, loss))) {
+            covered.compare(bit, copy, actual);
+        }
+    }
 }
 
 pub(in crate::gpu::native_pass) fn render(out: &mut String, label: &str, epoch: u64) {

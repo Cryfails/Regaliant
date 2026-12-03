@@ -211,7 +211,7 @@ fn arm_intervals(intervals: &str) -> Result<usize, &'static str> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct ArmOptions {
     seal_order: bool,
-    cull_join: bool,
+    cull_join: Option<bool>,
     lower_draw: bool,
     fam2_rows: bool,
     draw_sites: bool,
@@ -225,7 +225,7 @@ impl ArmOptions {
         for word in words {
             match word {
                 "seal_order=0" | "seal_order=1" => options.seal_order = word.ends_with('1'),
-                "cull_join=0" | "cull_join=1" => options.cull_join = word.ends_with('1'),
+                "cull_join=0" | "cull_join=1" => options.cull_join = Some(word.ends_with('1')),
                 "lower_draw" => options.lower_draw = true,
                 "fam2_rows" => options.fam2_rows = true,
                 "draw_sites=0" | "draw_sites=1" => options.draw_sites = word.ends_with('1'),
@@ -238,7 +238,7 @@ impl ArmOptions {
     }
 
     fn validate(self, level: u64, reader_capture: bool, intervals: usize) -> Result<(), &'static str> {
-        if (self.seal_order || self.cull_join) && (!reader_capture || level != 1) {
+        if (self.seal_order || self.cull_join == Some(true)) && (!reader_capture || level != 1) {
             return Err("seal_order requires the level 1 reader arm");
         }
         if self.reader_proof && (level != 1 || reader_capture) {
@@ -283,8 +283,9 @@ fn arm_window<'a>(
     let (label, level, rcs, sample, reader_capture, reader_disables) = arm_settings(label).ok_or(USAGE)?;
     options.validate(level, reader_capture, intervals)?;
     require_measurement()?;
-    let ArmOptions { seal_order, lower_draw, fam2_rows, draw_sites, reader_proof, .. } = options;
-    let cull_join = options.cull_join;
+    let ArmOptions { lower_draw, fam2_rows, draw_sites, reader_proof, .. } = options;
+    let seal_order = options.seal_order || options.cull_join == Some(true);
+    let cull_join = options.cull_join.unwrap_or(seal_order);
     let reader_disables = match (seal_order, cull_join) {
         (true, true) => readers::ORDER_ON_DISABLES,
         (true, false) => readers::ORDER_ON_CULL_OFF,
@@ -365,7 +366,7 @@ fn arm_window<'a>(
         }
     }
     if reader_proof { readers::proof::arm(epoch); }
-    super::span::fam2::rows::arm(epoch, fam2_rows);
+    super::span::fam2::rows::arm(epoch, fam2_rows || cull_join);
     readers::cull::arm(epoch, cull_join);
     readers::arm(epoch, reader_capture && level == 1, level == 1, reader_disables);
     if draw_sites {

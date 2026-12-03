@@ -904,6 +904,8 @@ mod tests {
             blend: [control; 8],
             write_masks: mask,
             fallback: PixelFallback::Fired,
+            assembly: Default::default(),
+            blend_constants: None,
         });
         let mut counts = Counts::new();
         compare(&predicted, &SettledWalk::fixture(true, vec![witness]), &mut counts);

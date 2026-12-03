@@ -384,7 +384,21 @@ impl DynCache {
         } else {
             Group::WitnessPipelineInherited
         });
-        let pipeline = self.inherited_pipeline(epoch, batch)?;
+        let mut pipeline = self.inherited_pipeline(epoch, batch)?;
+        // DynCache holds the values recorded by Vulkan's dynamic setters.
+        // Zero in this cache means unrecorded, including for boolean leaves.
+        let word = |slot: usize| self.words[slot].checked_sub(1);
+        let flag = |slot| match word(slot) {
+            Some(0) => Some(false),
+            Some(1) => Some(true),
+            _ => None,
+        };
+        pipeline.assembly = crate::gpu::native_pass::witness::InputAssemblyEvidence {
+            topology: word(2).map(|value| vk::PrimitiveTopology::from_raw(value as i32)),
+            restart: flag(3),
+            discard: flag(4),
+        };
+        pipeline.blend_constants = self.blend;
         Some(match path {
             Path::FullBind | Path::FullUnchanged => pipeline,
             _ => pipeline.inherited(),
@@ -445,7 +459,7 @@ fn witness_rank(
         let mut blend = Digest::new();
         for i in 0..MAX_RT {
             blend.add(u64::from(key.colors[i] != vk::Format::UNDEFINED.as_raw()));
-            let slot = resolved_blend(key, i);
+            let slot = pipeline.blend_slot(i).unwrap();
             blend.add(u64::from(slot.color_write_mask.as_raw()));
             blend.add(u64::from(slot.blend_enable));
             if slot.blend_enable != 0 {
@@ -609,7 +623,7 @@ fn f32r(v: u32) -> f32 {
     f32::from_bits(v)
 }
 
-fn resolved_blend(key: &GfxKey, i: usize) -> vk::PipelineColorBlendAttachmentState {
+pub(in crate::gpu) fn resolved_blend(key: &GfxKey, i: usize) -> vk::PipelineColorBlendAttachmentState {
     let b = key.blend[i];
     let enable = b & (1 << 30) != 0 && key.colors[i] != vk::Format::UNDEFINED.as_raw();
     let sep = b & (1 << 29) != 0;
@@ -3827,6 +3841,8 @@ impl Exec {
                         blend: std::array::from_fn(|target| reg(0x28780 + 4 * target as u32)),
                         write_masks: reg(0x28238),
                         fallback: if lod_fallback_fired { np::PixelFallback::Fired } else { np::PixelFallback::None },
+                        assembly: Default::default(),
+                        blend_constants: None,
                     }
                 });
                 super::super::pipeuse::note(hkey);
@@ -5944,6 +5960,8 @@ mod native_pass_lower_draw_tests {
             blend: [7; 8],
             write_masks: 0xf,
             fallback: PixelFallback::Fired,
+            assembly: Default::default(),
+            blend_constants: None,
         }
     }
 
@@ -5958,6 +5976,29 @@ mod native_pass_lower_draw_tests {
             assert_eq!(dc.draw_pipeline(7, 9, path), Some(fresh.inherited()));
         }
         assert_eq!(dc.draw_pipeline(7, 9, Path::FullUnchanged), Some(fresh));
+    }
+
+    #[test]
+    fn exact_topology_and_flags_follow_the_dynamic_setters() {
+        let handle = vk::Pipeline::from_raw(3);
+        let mut dc = DynCache { pipeline: handle, ..Default::default() };
+        dc.lower_pipeline = Some(BoundPipeline { epoch: 7, batch: 9, handle, evidence: evidence() });
+        assert_eq!(dc.draw_pipeline(7, 9, Path::FullBind).unwrap().assembly, Default::default());
+        let modes = [vk::PrimitiveTopology::TRIANGLE_LIST, vk::PrimitiveTopology::TRIANGLE_FAN,
+            vk::PrimitiveTopology::TRIANGLE_STRIP];
+        for (i, topology) in modes.into_iter().enumerate() {
+            dc.set(2, topology.as_raw() as u64);
+            dc.set(3, u64::from(i == 2));
+            dc.set(4, 0);
+            dc.blend = Some([i as u32; 4]);
+            let draw = dc.draw_pipeline(7, 9, Path::FullUnchanged).unwrap();
+            assert_eq!(draw.key.topology_class, 2);
+            assert_eq!(draw.assembly.topology, Some(topology));
+            assert_eq!(draw.assembly.restart, Some(i == 2));
+            assert_eq!(draw.assembly.discard, Some(false));
+            assert_eq!(draw.blend_constants, Some([i as u32; 4]));
+            assert_eq!(dc.draw_pipeline(7, 9, Path::RepeatCpu).unwrap().assembly, draw.assembly);
+        }
     }
 
     #[test]

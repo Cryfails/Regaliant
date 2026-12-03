@@ -259,15 +259,13 @@ const fn field(name: &'static str, next_rva: u32, lower: LowerLeaf) -> Field {
 }
 
 pub(super) const FIELDS: &[Field] = &[
-    // The old pipeline class groups list, fan and strip together, so the
-    // witness has no exact topology leaf to compare against.
-    field("pipeline.topology", TOPOLOGY_NEXT, LowerLeaf::Missing("old_pipeline_class_groups_list_fan_strip")),
+    field("pipeline.topology", TOPOLOGY_NEXT, LowerLeaf::Topology),
     field("index.base", 0xad8e38, LowerLeaf::IndexBase),
     field("index.count", 0xad8e75, LowerLeaf::IndexCount),
     field("index.width", 0xad8e91, LowerLeaf::IndexWidth),
-    // No title setter is proved for either. The old core fixes both off.
-    field("pipeline.primitive_restart", RESTART_DISCARD_NEXT, LowerLeaf::Missing("witness_restart_fixed_off")),
-    field("pipeline.rasterizer_discard", RESTART_DISCARD_NEXT, LowerLeaf::Missing("witness_discard_fixed_off")),
+    // The lower receipts are witness only. No title setter is proved for either.
+    field("pipeline.primitive_restart", RESTART_DISCARD_NEXT, LowerLeaf::PrimitiveRestart),
+    field("pipeline.rasterizer_discard", RESTART_DISCARD_NEXT, LowerLeaf::RasterizerDiscard),
 ];
 
 fn topology_value(selector: u32, next_rva: u32) -> FieldState<Value> {

@@ -80,15 +80,29 @@ pub(in crate::gpu) enum PixelFallback {
     Inherited,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::gpu) struct InputAssemblyEvidence {
+    pub(in crate::gpu) topology: Option<ash::vk::PrimitiveTopology>,
+    pub(in crate::gpu) restart: Option<bool>,
+    pub(in crate::gpu) discard: Option<bool>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::gpu) struct PipelineEvidence {
     pub(in crate::gpu) key: crate::gpu::gfx_key::GfxKey,
     pub(in crate::gpu) blend: [u32; 8],
     pub(in crate::gpu) write_masks: u32,
     pub(in crate::gpu) fallback: PixelFallback,
+    pub(in crate::gpu) assembly: InputAssemblyEvidence,
+    pub(in crate::gpu) blend_constants: Option<[u32; 4]>,
 }
 
 impl PipelineEvidence {
+    // Effectively bound blend state, including write masks and inactive slots.
+    pub(in crate::gpu) fn blend_slot(&self, slot: usize) -> Option<ash::vk::PipelineColorBlendAttachmentState> {
+        (slot < crate::gpu::gfx_key::MAX_RT).then(|| crate::gpu::exec::draw::resolved_blend(&self.key, slot))
+    }
+
     pub(in crate::gpu) fn inherited(mut self) -> Self {
         if self.fallback == PixelFallback::Fired {
             self.fallback = PixelFallback::Inherited;

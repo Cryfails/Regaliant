@@ -192,6 +192,7 @@ fn lower_value(leaf: LowerLeaf, member: Option<&Member>) -> Result<Value, &'stat
     let member = member.ok_or("no_joined_member")?;
     let render = || member.draw.rendering.ok_or("no_rendering_receipt");
     let operands = &member.operands;
+    let assembly = || member.draw.pipeline.as_ref().map(|p| &p.assembly).ok_or("no_pipeline_receipt");
     match leaf {
         LowerLeaf::Missing(reason) => Err(reason),
         LowerLeaf::ColorFormats => Ok(Value::Formats(render()?.colors)),
@@ -216,6 +217,11 @@ fn lower_value(leaf: LowerLeaf, member: Option<&Member>) -> Result<Value, &'stat
             .ok_or("no_instance_location_receipt"),
         LowerLeaf::WriteMasks => member.draw.pipeline.map(|p| Value::U32(p.write_masks))
             .ok_or("no_pipeline_receipt"),
+        LowerLeaf::Topology if member.draw.lower_draw.is_none() => Err("old_pipeline_class_groups_list_fan_strip"),
+        LowerLeaf::Topology => assembly()?.topology.map(|v| Value::U32(v.as_raw() as u32))
+            .ok_or("no_topology_receipt"),
+        LowerLeaf::PrimitiveRestart => assembly()?.restart.map(Value::Bool).ok_or("no_restart_receipt"),
+        LowerLeaf::RasterizerDiscard => assembly()?.discard.map(Value::Bool).ok_or("no_discard_receipt"),
     }
 }
 

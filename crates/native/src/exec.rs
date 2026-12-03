@@ -1049,13 +1049,25 @@ pub(crate) fn full_barrier_on<D: Cmds + ?Sized>(d: &D, cb: vk::CommandBuffer) {
 }
 
 /// A one-flip GPU profile (`gprof_begin`, `gmark`, `gprof_take`): a timestamp after every command
-/// recorded, each with its kind and program; the time from one to the next is the later's.
+/// recorded, each with its kind and program; the time from one to the next is the later's. With
+/// `DS_NATIVE_GPROF_SEGMENTS=1` (`gprof_segments`) only the marks that end a segment are
+/// timestamped: the command buffers' starts and ends, barriers, gathers, guard passes and
+/// uploads. A timestamp after every command keeps the GPU from running one command beside the
+/// next and gives a draw's time to whatever follows it (NATIVE-FINDINGS.md 2026-12-03); between
+/// barriers the work runs as it normally would, and each segment's time goes to the mark that
+/// ends it, the marks inside it 0.
 pub struct GProf {
     pool: vk::QueryPool,
     period: f64,
     /// (kind, program hash, groups of a direct dispatch (0: indirect or not one), the title's queue
     /// of the op being recorded, `Exec::gq`).
     marks: Vec<(u8, u64, u32, u32)>,
+    /// Each mark's timestamp query (`u32::MAX`: none, a mark inside a segment).
+    stamps: Vec<u32>,
+    /// The queries written so far.
+    used: u32,
+    /// `gprof_segments`.
+    segments: bool,
     /// The pool is reset in the command buffer being recorded (`gprof_begin`).
     reset: bool,
     /// The title's label releases and waits met while it runs (`Exec::gsync`): (the marks before
@@ -1065,6 +1077,15 @@ pub struct GProf {
 
 /// The profile's timestamps at most.
 pub const GPROF_QUERIES: u32 = 65536;
+/// The profile's marks at most (`gprof_segments`: more marks than timestamps).
+pub const GPROF_MARKS: usize = 1 << 20;
+
+/// `DS_NATIVE_GPROF_SEGMENTS=1` (diagnosis): the GPU profile's timestamps only where a segment
+/// ends (`GProf`).
+pub fn gprof_segments() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_GPROF_SEGMENTS").ok().as_deref() == Some("1"))
+}
 /// The profile's kinds of command (`GProf::marks`).
 pub const GK_DISPATCH: u8 = 0;
 pub const GK_DRAW: u8 = 1;
@@ -1074,7 +1095,8 @@ pub const GK_BARRIER: u8 = 4;
 pub const GK_GATHER: u8 = 5;
 pub const GK_UPLOAD: u8 = 6;
 pub const GK_START: u8 = 7;
-pub const GK_NAMES: [&str; 8] = ["dispatches", "draws", "guard passes", "records' copies", "barriers", "write-back gathers", "uploads and imports' copies", "command buffers' starts (the idle before them)"];
+pub const GK_END: u8 = 8;
+pub const GK_NAMES: [&str; 9] = ["dispatches", "draws", "guard passes", "records' copies", "barriers", "write-back gathers", "uploads and imports' copies", "command buffers' starts (the idle before them)", "command buffers' ends"];
 
 /// The graphics state a command buffer holds, as `draw` last set it (`Exec::gfx_state`): what a
 /// draw would set to the same values is left as it is. Reset for each command buffer begun.
@@ -2639,6 +2661,7 @@ impl Exec {
     fn flush_lane(&mut self) -> Result<(), String> {
         if let Some(cb) = self.cb {
             self.end_pass(cb);
+            self.gmark(cb, GK_END, 0);
         }
         // (A batch the worker took last: a command buffer after it for the end's timestamp.)
         if self.cb.is_none() && !self.segs.is_empty() {
@@ -2819,10 +2842,17 @@ impl Exec {
     /// GPU profile is under way (`gprof_begin`).
     pub(crate) fn gmark(&mut self, cb: vk::CommandBuffer, kind: u8, hash: u64) {
         let Some(g) = self.gprof.as_mut() else { return };
-        if !g.reset || g.marks.len() >= GPROF_QUERIES as usize {
+        // (Once the queries or the marks run out, no more marks: a segment's marks all or none.)
+        if !g.reset || g.used >= GPROF_QUERIES || g.marks.len() >= GPROF_MARKS {
             return;
         }
-        unsafe { self.rc.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, g.pool, g.marks.len() as u32) };
+        if !g.segments || matches!(kind, GK_START | GK_END | GK_BARRIER | GK_GATHER | GK_GUARD | GK_UPLOAD) {
+            unsafe { self.rc.cmd_write_timestamp(cb, vk::PipelineStageFlags::BOTTOM_OF_PIPE, g.pool, g.used) };
+            g.stamps.push(g.used);
+            g.used += 1;
+        } else {
+            g.stamps.push(u32::MAX);
+        }
         let groups = if kind == GK_DISPATCH { std::mem::take(&mut self.last_groups) } else { 0 };
         g.marks.push((kind, hash, groups, self.gq));
     }
@@ -2854,23 +2884,40 @@ impl Exec {
         let pool = vkr(unsafe { self.gpu.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(GPROF_QUERIES), None) }, "the GPU profile's queries")?;
         // (The work so far submitted first: the pool is reset at the next command buffer's start.)
         self.flush()?;
-        self.gprof = Some(GProf { pool, period, marks: Vec::new(), reset: false, syncs: Vec::new() });
+        self.gprof = Some(GProf { pool, period, marks: Vec::new(), stamps: Vec::new(), used: 0, segments: gprof_segments(), reset: false, syncs: Vec::new() });
         Ok(())
     }
 
     /// Ends the GPU profile: waits for its work, reads its timestamps and gives back each mark with
-    /// the time from the one before it: (kind, program hash, groups, ns, the title's queue), in order.
+    /// the time from the timestamp before it: (kind, program hash, groups, ns, the title's queue), in
+    /// order, from the second mark (`gprof_segments`: a mark without a timestamp 0).
     pub fn gprof_take(&mut self) -> Result<Vec<(u8, u64, u32, u64, u32)>, String> {
         let Some(g) = self.gprof.take() else { return Ok(Vec::new()) };
         let r = (|| {
             self.wait_idle()?;
-            let n = g.marks.len();
-            if n < 2 {
+            let n = g.used as usize;
+            if n < 2 || g.marks.len() < 2 {
                 return Ok(Vec::new());
             }
             let mut t = vec![0u64; n];
             vkr(unsafe { self.gpu.device.get_query_pool_results(g.pool, 0, &mut t, vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT) }, "the GPU profile's timestamps")?;
-            Ok((1..n).map(|i| (g.marks[i].0, g.marks[i].1, g.marks[i].2, (t[i].saturating_sub(t[i - 1]) as f64 * g.period) as u64, g.marks[i].3)).collect())
+            let mut last: Option<u64> = None;
+            let mut out = Vec::with_capacity(g.marks.len());
+            for (i, m) in g.marks.iter().enumerate() {
+                let ns = match g.stamps[i] {
+                    u32::MAX => 0,
+                    s => {
+                        let ts = t[s as usize];
+                        let d = last.map_or(0, |l| (ts.saturating_sub(l) as f64 * g.period) as u64);
+                        last = Some(ts);
+                        d
+                    }
+                };
+                if i > 0 {
+                    out.push((m.0, m.1, m.2, ns, m.3));
+                }
+            }
+            Ok(out)
         })();
         unsafe { self.gpu.device.destroy_query_pool(g.pool, None) };
         r

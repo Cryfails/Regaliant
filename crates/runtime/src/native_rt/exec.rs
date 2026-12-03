@@ -1067,7 +1067,9 @@ fn guard_read() -> bool {
 /// rendering instance's targets, and whether the draw writes memory: how the guard passes could
 /// be joined.
 /// `DS_NATIVE_EXEC_GPU_PROFILE=<executor flip>` (diagnosis): that flip's work timed on the GPU,
-/// a timestamp after every command (`Exec::gprof_begin`), reported by kind and program.
+/// a timestamp after every command (`Exec::gprof_begin`), reported by kind and program
+/// (`DS_NATIVE_GPROF_SEGMENTS=1`: only after the barriers and the like, each segment's time on
+/// the mark that ends it, `native::exec::GProf`).
 /// Small direct dispatches of a program in a row before it is made batched (main's `BATCH_STREAK`).
 const STREAK_BATCH: u32 = 4;
 
@@ -13242,7 +13244,7 @@ impl Run {
             }
         };
         let total: u64 = v.iter().map(|x| x.3).sum();
-        let mut kinds = [(0u64, 0u64); 8];
+        let mut kinds = [(0u64, 0u64); ::native::exec::GK_NAMES.len()];
         let mut progs: HashMap<(u8, u64), (u64, u64)> = HashMap::new();
         // (The title's queues' dispatches and draws, and everything of theirs: what work of the
         // title's async compute queues could run beside the graphics queue's.)

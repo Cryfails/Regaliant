@@ -26,7 +26,8 @@ const SEAL_DROPS: usize = THREAD_LOSS + 1;
 const WALK_BASE: usize = SEAL_DROPS + 1;
 const MOVED_COMPARE: usize = WALK_BASE + 3;
 const B7_EXTRA_PAIRS: usize = MOVED_COMPARE + 1;
-const WORDS: usize = B7_EXTRA_PAIRS + 1;
+const WARM_SLOTS: usize = B7_EXTRA_PAIRS + 1;
+const WORDS: usize = WARM_SLOTS + 2;
 static THREAD_TOTALS: [[AtomicU64; THREAD_WORDS]; THREADS] =
     [const { [const { AtomicU64::new(0) }; THREAD_WORDS] }; THREADS];
 static THREAD_EPOCHS: [AtomicU64; THREADS] = [const { AtomicU64::new(0) }; THREADS];
@@ -207,7 +208,7 @@ pub(in crate::gpu::native_pass) fn stop() {
     CUT_EPOCH.store(0, Release);
 }
 
-pub(in crate::gpu::native_pass) fn capture_cut(epoch: u64, sequence: u64, walks: impl FnOnce() -> [u64; 3]) {
+pub(in crate::gpu::native_pass) fn capture_cut(epoch: u64, sequence: u64, walks: impl FnOnce() -> [u64; 3], warm: impl FnOnce() -> [u64; 2]) {
     if CUT_EPOCH.load(Relaxed) != epoch {
         return;
     }
@@ -247,6 +248,7 @@ pub(in crate::gpu::native_pass) fn capture_cut(epoch: u64, sequence: u64, walks:
     fields[WALK_BASE..MOVED_COMPARE].copy_from_slice(&walks());
     fields[MOVED_COMPARE] = MOVED_COMPARE_TICKS.load(Relaxed);
     fields[B7_EXTRA_PAIRS] = EXTRA_TIMER_PAIRS.load(Relaxed);
+    fields[WARM_SLOTS..].copy_from_slice(&warm());
     cuts[sequence as usize % cuts.len()].write(sequence, fields);
 }
 
@@ -750,6 +752,44 @@ fn packet_thread_maxima(delta: impl Fn(usize) -> Option<i64>) -> [u64; 2] {
         .max().unwrap_or(0).max(0) as u64)
 }
 
+fn warm_cut(a: &[u64; WORDS], b: &[u64; WORDS], site_timers: bool) -> Option<(u64, u64, u64, [u64; 2])> {
+    let delta = |i: usize| b[i].checked_sub(a[i]);
+    let balanced = |phase| {
+        let start = phase_word(phase, 0);
+        a[start] == a[start + 1] && b[start] == b[start + 1]
+    };
+    if delta(THREAD_LOSS) != Some(0)
+        || !PACKET_WALK.into_iter().chain(PACKET_HANDOVER).filter(|&p| p.enabled(site_timers)).all(balanced)
+    {
+        return None;
+    }
+    let (raw, hits) = packet_raw(site_timers, delta)?;
+    let handovers = delta(phase_word(Phase::PacketCompare, 1))?;
+    Some((raw, hits, handovers, [delta(WARM_SLOTS)?, delta(WARM_SLOTS + 1)?]))
+}
+
+fn render_packet_warm(out: &mut String, label: &str, window: &Window) {
+    let tsc_hz = crate::hle::kernel::time::tsc_hz();
+    for (first_flip, flips) in [(1u64, 32usize), (33, 96)] {
+        let edges = window.edges.and_then(|(first, last)| {
+            (last.checked_sub(first) == Some(128)).then(|| {
+                let a = first + first_flip - 1;
+                (a, a + flips as u64)
+            })
+        }).and_then(|(a, b)| cut(a).zip(cut(b)));
+        let cut = edges.as_ref().and_then(|(a, b)| warm_cut(a, b, window.site_timers));
+        let [raw_ticks, completed_hits, b7_m0_us, slot_first_use, slot_first_ever] = cut.map_or_else(
+            || std::array::from_fn(|_| "unavailable".to_owned()),
+            |(raw, hits, handovers, [first, ever])| {
+                let valid = window.complete && window.packet_full_rate && !window.site_timers && handovers != 0;
+                let us = m0_us(raw, hits, window.tsc_pair_ticks, tsc_hz, flips, valid)
+                    .map_or_else(|| "unavailable".to_owned(), |value| value.to_string());
+                [raw.to_string(), hits.to_string(), us, first.to_string(), ever.to_string()]
+            });
+        let _ = writeln!(out, "NPASS PACKET_WARM label={label} first_flip={first_flip} flips={flips} raw_ticks={raw_ticks} completed_hits={completed_hits} b7_m0_us={b7_m0_us} slot_first_use={slot_first_use} slot_first_ever={slot_first_ever}");
+    }
+}
+
 fn render_packet_cost(
     out: &mut String, label: &str, window: &Window, flips: usize,
     delta: impl Fn(usize) -> Option<u64>, thread_delta: impl Fn(usize) -> Option<i64>,
@@ -1009,6 +1049,7 @@ pub(super) fn render(
     if window.packet {
         let thread_delta = |i: usize| cuts.as_ref().map(|(a, b)| b[i].wrapping_sub(a[i]) as i64);
         render_packet_cost(out, label, window, flips, delta, thread_delta, &phase_ticks);
+        render_packet_warm(out, label, window);
         // The schema bound is Phase::ALL, including four site_timers phases.
         let size = Phase::ALL.len();
         let high_water = PHASES.iter().filter(|row| row.0[0].load(Relaxed) != 0).count();
@@ -1124,6 +1165,28 @@ fn unavailable(out: &mut String, label: &str, name: &str, status: &str, reason: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn np12_warm_cuts() {
+        let a = [0; WORDS];
+        let cut = |flips: u64, first: u64, ever: u64| {
+            let mut b = [0; WORDS];
+            b[phase_word(Phase::PacketMember, 0)] = flips;
+            b[phase_word(Phase::PacketMember, 1)] = flips;
+            b[phase_word(Phase::PacketMember, 4)] = 104 * flips;
+            b[phase_word(Phase::PacketCompare, 1)] = flips;
+            b[WARM_SLOTS..].copy_from_slice(&[first, ever]);
+            b
+        };
+        let mid = cut(32, 100, 50);
+        let end = cut(128, 101, 50);
+        let first = warm_cut(&a, &mid, false).unwrap();
+        let last = warm_cut(&mid, &end, false).unwrap();
+        let all = warm_cut(&a, &end, false).unwrap();
+        assert_eq!((first.0 + last.0, first.1 + last.1, first.2 + last.2), (all.0, all.1, all.2));
+        assert_eq!((first.3, last.3), ([100, 50], [1, 0]));
+        assert_eq!(m0_us(all.0, all.1, 44.0, 1_000_000_000, 128, true), Some(0.06));
+    }
 
     #[test]
     fn np12_thread_maxima() {

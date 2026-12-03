@@ -662,7 +662,7 @@ pub(in crate::gpu) fn capture_cut(sequence: u64) {
             WALK_BALANCE.load(Ordering::Relaxed),
             WALK_ORDER.load(Ordering::Relaxed),
             WALK_CLOSE_EPOCH_MISMATCH.load(Ordering::Relaxed),
-        ]);
+        ], || super::packet::warm_slots(epoch & EPOCH_NUMBER));
     }
     if last != 0 && sequence == first && legacy[4] == 1 && epoch & NO_LEGACY_TIMING == 0 {
         cost::start_diversions(epoch & EPOCH_NUMBER);

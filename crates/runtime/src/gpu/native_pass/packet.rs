@@ -261,6 +261,7 @@ struct Walk {
 struct Slot {
     state: AtomicU8,
     batch_owner: AtomicUsize,
+    first_use_epoch: AtomicU64,
     walk: UnsafeCell<MaybeUninit<Walk>>,
     members: UnsafeCell<[MaybeUninit<Member>; MEMBERS]>,
     runs: UnsafeCell<[MaybeUninit<Run>; MEMBERS]>,
@@ -409,6 +410,7 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, si
     for field in &pool.fields { field.reset(); }
     let totals = &pool.totals;
     totals.profile.reset();
+    for cell in &totals.warm_slots { cell.store(0, Relaxed); }
     totals.tallied_walks.store(epoch << 32, Relaxed);
     for counter in [&totals.opened, &totals.sealed, &totals.empty, &totals.members, &totals.readable,
         &totals.unmatched, &totals.freed, &totals.matched, &totals.hash_equal, &totals.hash_different,
@@ -477,6 +479,11 @@ pub(super) fn stop() {
             }
         }
     }
+}
+
+pub(super) fn warm_slots(epoch: u64) -> [u64; 2] {
+    if self::epoch() != epoch { return [0; 2]; }
+    POOL.get().map_or([0; 2], |pool| pool.totals.warm_slots.each_ref().map(|count| count.load(Relaxed)))
 }
 
 pub(super) fn tallies_complete(epoch: u64) -> bool {
@@ -735,6 +742,14 @@ impl FaultedPages {
 }
 
 impl Slot {
+    fn note_first_use(&self, totals: &Totals, epoch: u64) {
+        let prior = self.first_use_epoch.load(Relaxed);
+        if epoch == 0 || prior == epoch { return; }
+        self.first_use_epoch.store(epoch, Relaxed);
+        totals.warm_slots[0].fetch_add(1, Relaxed);
+        if prior == 0 { totals.warm_slots[1].fetch_add(1, Relaxed); }
+    }
+
     fn faulted_pages(&self, walk: &Walk) -> Option<&FaultedPages> {
         walk.armed_ro_reads.then(|| self.pages())
     }
@@ -1291,6 +1306,7 @@ impl Pool {
             producer.next = (offset + 1) % PENDING;
             producer.serial = producer.serial.wrapping_add(1);
             walk.serial = producer.serial;
+            slot.note_first_use(&self.totals, walk.epoch);
             if walk.armed_ro_reads && !walk.legacy_reads {
                 let clock = reader::SiteClock::start(site_timers(walk.epoch));
                 slot.pages().clear();
@@ -2187,6 +2203,7 @@ struct Totals {
     profile: Profile,
     chunk: [AtomicU64; ChunkEvent::COUNT],
     next: [AtomicU64; 2],
+    warm_slots: [AtomicU64; 2],
     k2: K2Totals,
     opened: AtomicU64,
     sealed: AtomicU64,
@@ -5096,6 +5113,18 @@ mod tests {
             assert_eq!(pages.pages[0].load(Relaxed), 7);
             pool.release(id);
         }).unwrap();
+    }
+
+    #[test]
+    fn np12_warm_cuts() {
+        let pool = Pool::new();
+        let slot = &pool.slots[0];
+        slot.note_first_use(&pool.totals, FIXTURE_EPOCH);
+        slot.note_first_use(&pool.totals, FIXTURE_EPOCH);
+        assert_eq!(pool.totals.warm_slots.each_ref().map(|c| c.load(Relaxed)), [1, 1]);
+        for count in &pool.totals.warm_slots { count.store(0, Relaxed); }
+        slot.note_first_use(&pool.totals, FIXTURE_EPOCH + 1);
+        assert_eq!(pool.totals.warm_slots.each_ref().map(|c| c.load(Relaxed)), [1, 0]);
     }
 
     #[test]

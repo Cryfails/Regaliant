@@ -1546,6 +1546,8 @@ mod tests {
             use crate::mem::{MEM, VmaKind};
             static NEXT: AtomicU64 = AtomicU64::new(0x730_0700_0000);
             static SERIAL: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+            // Full-suite instrumentation can time shader registration.
+            crate::hle::kernel::time::init();
             let serial = SERIAL.lock();
             let addr = NEXT.fetch_add(Self::SIZE, Relaxed);
             MEM.lock().map(addr, Self::SIZE, VmaKind::Flexible, 3, 0, 0, "A7 test shaders").unwrap();

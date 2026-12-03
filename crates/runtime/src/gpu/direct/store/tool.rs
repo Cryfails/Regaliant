@@ -558,7 +558,7 @@ mod tests {
         let root = Temp::new();
         let folder = Folder::new(&root.0.join("native"), &identity()).unwrap();
         let mut program = super::super::tests::sample();
-        let mut ps = program.vs.clone();
+        let mut ps = super::super::tests::sample().vs;
         ps.spec = ps.spec.replacen("s1 v ", "s1 f ", 1);
         ps.header[0x1b] = 1;
         ps.header.extend_from_slice(&0x203u32.to_le_bytes());
@@ -566,7 +566,7 @@ mod tests {
         // Resolve a V# and a scalar through the same user pointer.
         program.vs.code = vec![0xf4080100, 0xfa000000, 0xf4000200, 0xfa000010, 0xbf8cc07f,
             0xe0301000, 0x80010100, 0x7e040208, 0xbf810000];
-        program.vs.code_hash = super::super::words_hash(&program.vs.code);
+        program.vs.code_hash = shaders::hash_words(&program.vs.code);
         let mut spec = program.vs.key_spec().unwrap();
         spec.user_sgprs = 2;
         spec.resources = vec![rdna::translate::ResSpec::Buffer { format: 0, dst_sel: 0 }];

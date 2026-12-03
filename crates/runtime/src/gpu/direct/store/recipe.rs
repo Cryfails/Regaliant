@@ -281,7 +281,7 @@ pub(super) fn validate(rows: &[RecipeRow], spec: &Spec, record: &StageRecord, la
     let mut expected = layout.iter().filter(|row| row.stages == stage);
     let ty = if sgpr.flags == 1 { vk::DescriptorType::UNIFORM_BUFFER } else { vk::DescriptorType::STORAGE_BUFFER };
     let mut bind = |slot, ty: vk::DescriptorType, count| {
-        (expected.next() == Some(&Binding { slot, kind: ty.as_raw() as u32, count, stages: stage }))
+        (expected.next() == Some(&super::Binding { slot, kind: ty.as_raw() as u32, count, stages: stage }))
             .then_some(()).ok_or(LAYOUT)
     };
     bind(sgpr.a, ty, 1)?;

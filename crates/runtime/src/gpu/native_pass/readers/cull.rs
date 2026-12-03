@@ -149,14 +149,22 @@ impl Position {
 pub(in crate::gpu::native_pass) struct Backing {
     pub domain: u64,
     pub generation: u64,
+    pub seal_generation: u64,
     pub offset: u64,
     pub bytes: u64,
 }
 
 impl Backing {
-    fn range(self) -> Option<Range<u64>> {
-        let end = self.offset.checked_add(self.bytes)?;
-        (self.generation != 0 && self.offset < end).then_some(self.offset..end)
+    fn range(self) -> Result<Range<u64>, Gap> {
+        if self.generation == 0 || self.seal_generation == 0 {
+            return Err(Gap::Physical);
+        }
+        if self.generation != self.seal_generation {
+            return Err(Gap::Remapped);
+        }
+        let end = self.offset.checked_add(self.bytes).filter(|end| *end > self.offset)
+            .ok_or(Gap::Physical)?;
+        Ok(self.offset..end)
     }
 }
 
@@ -210,6 +218,7 @@ enum Gap {
     Retired,
     Reused,
     Physical,
+    Remapped,
     Destination,
     UnorderedWrite,
     Alias,
@@ -219,9 +228,9 @@ enum Gap {
 }
 
 impl Gap {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 13] = [
         Self::AcceptedOrder, Self::OrderLoss, Self::Publication, Self::Retired, Self::Reused,
-        Self::Physical, Self::Destination, Self::UnorderedWrite, Self::Alias, Self::Coverage,
+        Self::Physical, Self::Remapped, Self::Destination, Self::UnorderedWrite, Self::Alias, Self::Coverage,
         Self::Capacity, Self::Witness,
     ];
     fn name(self) -> &'static str {
@@ -232,6 +241,7 @@ impl Gap {
             Self::Retired => "retired_before_draw",
             Self::Reused => "publication_generation_changed",
             Self::Physical => "physical_mapping_unavailable",
+            Self::Remapped => "physical_generation_changed",
             Self::Destination => "destination_range_invalid",
             Self::UnorderedWrite => "unordered_intersecting_write",
             Self::Alias => "live_alias",
@@ -276,7 +286,7 @@ fn prove(draw: &Draw, writes: &[WriteRange], counts: &mut Matches) -> Result<(),
     }
     let section = draw.section_backing.filter(|range| range.bytes == draw.section_bytes)
         .ok_or_else(|| bad(Gap::Physical, section_range(), None))?;
-    let section_range = section.range().ok_or_else(|| bad(Gap::Physical, section_range(), None))?;
+    let section_range = section.range().map_err(|reason| bad(reason, section_range(), None))?;
     if draw.record().is_none() {
         return Err(bad(Gap::Destination, Some(section_range), None));
     }
@@ -291,7 +301,7 @@ fn prove(draw: &Draw, writes: &[WriteRange], counts: &mut Matches) -> Result<(),
         let check = |backing: Option<Backing>, extent| {
             let backing = backing.filter(|range| range.bytes == extent)
                 .ok_or_else(|| bad(Gap::Physical, Some(section_range.clone()), Some(write.position)))?;
-            let range = backing.range().ok_or_else(|| bad(Gap::Physical, Some(section_range.clone()), Some(write.position)))?;
+            let range = backing.range().map_err(|reason| bad(reason, Some(section_range.clone()), Some(write.position)))?;
             Ok::<_, Example>((backing.domain == section.domain
                 && range.start < section_range.end && section_range.start < range.end).then_some(range))
         };
@@ -309,7 +319,8 @@ fn prove(draw: &Draw, writes: &[WriteRange], counts: &mut Matches) -> Result<(),
             } else {
                 Gap::UnorderedWrite
             };
-            first_intersection.get_or_insert_with(|| bad(reason, Some(range), Some(write.position)));
+            let overlap = range.start.max(section_range.start)..range.end.min(section_range.end);
+            first_intersection.get_or_insert_with(|| bad(reason, Some(overlap), Some(write.position)));
         }
         match write.kind {
             Writer::Clear => counts.clears += 1,
@@ -466,7 +477,7 @@ mod tests {
     }
 
     fn backing(offset: u64, bytes: u64) -> Backing {
-        Backing { domain: 6, generation: 4, offset, bytes }
+        Backing { domain: 6, generation: 4, seal_generation: 4, offset, bytes }
     }
 
     fn draw() -> Draw {
@@ -503,6 +514,30 @@ mod tests {
         assert_eq!(prove(&draw, &writes(), &mut Matches::default()).unwrap_err().reason, Gap::Reused);
         draw.publication_at_seal = Lifetime::Retired;
         assert_eq!(prove(&draw, &writes(), &mut Matches::default()).unwrap_err().reason, Gap::Retired);
+    }
+
+    #[test]
+    fn a_remapped_destination_refuses_the_same_virtual_range() {
+        let draw = draw();
+        let mut writes = writes();
+        let mut remapped = writes[1].args.unwrap();
+        remapped.seal_generation += 1;
+        writes[1].args = Some(remapped);
+        let gap = prove(&draw, &writes, &mut Matches::default()).unwrap_err();
+        assert_eq!(gap.reason, Gap::Remapped);
+        assert_eq!(gap.write, Some(writes[1].position));
+        assert_eq!(gap.draw, Some(draw.position));
+    }
+
+    #[test]
+    fn a_dispatch_consumes_only_its_matching_root() {
+        let destination = Destination { args: 0x2000, indices: 0x80000, mapping: 9 };
+        let pending = Pending { epoch: 5, site: ROOTS[0], producer: 7, frame: 12, root: 23, destination };
+        PENDING.set(Some(pending));
+        assert_eq!(take_dispatch(5, 0xada5fa, 7, 12, 24), None);
+        PENDING.set(Some(pending));
+        assert_eq!(take_dispatch(5, 0xada5fa, 7, 12, 23), Some(destination));
+        assert_eq!(take_dispatch(5, 0xada5fa, 7, 12, 23), None);
     }
 
     #[test]

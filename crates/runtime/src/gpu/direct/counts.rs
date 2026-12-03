@@ -1,9 +1,16 @@
 //! Recorder-local tallies. Reports read the drained counters off the frame.
 
 use std::fmt::Write;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-use super::derive::NativeKey;
+use super::derive::ProgramShape;
 use super::record::{DEFAULTS, DefaultRow, DefaultSource, Family, NotOwned};
+
+static STORE_LOOKUPS: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn note_store_lookup() {
+    STORE_LOOKUPS.fetch_add(1, Relaxed);
+}
 
 const REASON_SLOTS: usize = 128;
 const OWNED_SLOTS: usize = 32;
@@ -98,7 +105,7 @@ pub struct ThreadCounts {
     counts: WalkCounts,
     reasons: [Option<(&'static str, u64)>; REASON_SLOTS],
     owned: [Option<Owned>; OWNED_SLOTS],
-    misses: [Option<NativeKey>; MISS_SLOTS],
+    misses: [Option<ProgramShape>; MISS_SLOTS],
     dropped: u64,
     priced_draws: u64,
     ticks: [u64; PHASES],
@@ -144,7 +151,7 @@ impl ThreadCounts {
         }
     }
 
-    pub(super) fn returned(&mut self, reason: NotOwned, key: Option<NativeKey>) {
+    pub(super) fn returned(&mut self, reason: NotOwned, key: Option<ProgramShape>) {
         self.walks_seen += 1;
         self.walks_returned += 1;
         self.unheld += u64::from(reason.field == "unheld");
@@ -181,7 +188,7 @@ impl ThreadCounts {
         }
     }
 
-    fn add_miss(&mut self, key: NativeKey) {
+    fn add_miss(&mut self, key: ProgramShape) {
         let slot = self.misses.iter_mut().find(|slot| slot.is_none_or(|k| k == key));
         if let Some(slot) = slot {
             *slot = Some(key);
@@ -190,7 +197,7 @@ impl ThreadCounts {
         }
     }
 
-    pub fn missing_keys(&self) -> impl Iterator<Item = NativeKey> + '_ {
+    pub fn missing_program_shapes(&self) -> impl Iterator<Item = ProgramShape> + '_ {
         self.misses.iter().flatten().copied()
     }
 
@@ -215,7 +222,7 @@ impl ThreadCounts {
         for &own in other.owned.iter().flatten() {
             self.add_owned(own);
         }
-        for key in other.missing_keys() {
+        for key in other.missing_program_shapes() {
             self.add_miss(key);
         }
     }
@@ -231,6 +238,11 @@ impl ThreadCounts {
         if reasons.is_empty() {
             reasons.push('-');
         }
+        let store_lookups = if super::store::startup::enabled() && crate::gpu::tune::native_pass() != 0 {
+            format!(" store_lookups={}", STORE_LOOKUPS.load(Relaxed))
+        } else {
+            String::new()
+        };
         let c = self.counts;
         let copy = copy_name(arm);
         let mut host_constants = String::new();
@@ -247,7 +259,7 @@ impl ThreadCounts {
             host_constants.push('-');
         }
         format!(
-            "NPASS C2 label={label} epoch={epoch} arm={arm} copy={copy} walks_seen={} walks_owned={} walks_returned={} reasons={reasons} split_draws={} state_calls_walk={} state_calls_member={} binds={} push_desc={} sgpr_bytes={} index_binds={} uploads={} upload_bytes={} ring_bytes_walk_max={} ring_bytes_flip_max={} ring_full={} rendering_begun={} rendering_reused={} unheld={} foreign_shader={} store_miss={} host_constants={host_constants} copied_records={} draw_calls={} dropped={}",
+            "NPASS C2 label={label} epoch={epoch} arm={arm} copy={copy} walks_seen={} walks_owned={} walks_returned={} reasons={reasons} split_draws={} state_calls_walk={} state_calls_member={} binds={} push_desc={} sgpr_bytes={} index_binds={} uploads={} upload_bytes={} ring_bytes_walk_max={} ring_bytes_flip_max={} ring_full={} rendering_begun={} rendering_reused={} unheld={} foreign_shader={} store_miss={}{store_lookups} host_constants={host_constants} copied_records={} draw_calls={} dropped={}",
             self.walks_seen,
             self.walks_owned,
             self.walks_returned,

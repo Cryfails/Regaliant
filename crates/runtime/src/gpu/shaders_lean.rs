@@ -13,7 +13,7 @@
 //! `DS_LEAN_CHECK=1` prepares every stage both ways and compares the results.
 
 use super::super::desc::{Tsharp, Vsharp};
-use super::{pool, DataLoad, Found, Local, Prepared, Reader, Resolved, Translated, UserData};
+use super::{pool, DataLoad, Found, Instructions, Local, Prepared, Reader, Resolved, Translated, UserData};
 use rdna::analysis::{Plan, Prov, Ptr, ResKind};
 use rdna::translate::{self, ImageDim, ResSpec, Spec, Stage};
 use std::cell::{Cell, RefCell};
@@ -297,7 +297,7 @@ fn eval_word(w: Word, lp: &LeanPlan, nodes: &[(Ptr, Node)], vals: &mut Vals, rd:
 /// and its template's content key (`super::tmpl_key`): Some when this path made it, None for
 /// the full path.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn prepare(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: &[u32], stage: Stage, user_sgprs: u16, user_base: u16, tkey: u64) -> Option<Result<Prepared, String>> {
+pub(super) fn prepare(addr: u64, insts: &Instructions, code_hash: u64, user: &[u32], stage: Stage, user_sgprs: u16, user_base: u16, tkey: u64) -> Option<Result<Prepared, String>> {
     if tkey == 0 || super::fmt_census_on() || super::super::slotcensus::on() || super::armed_census_on() {
         STATS[4].fetch_add(1, Ordering::Relaxed);
         return None;
@@ -317,7 +317,7 @@ pub(super) fn prepare(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash:
 /// `prepare` with the stage repeat (`gpu::stagerep`): the last preparation of this stage kind on
 /// this thread is this one's when the key is equal and every word it read reads the same.
 #[allow(clippy::too_many_arguments)]
-fn prepare_rep(mode: u64, kind: usize, addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: &[u32], stage: Stage, user_sgprs: u16, user_base: u16, tkey: u64) -> Option<Result<Prepared, String>> {
+fn prepare_rep(mode: u64, kind: usize, addr: u64, insts: &Instructions, code_hash: u64, user: &[u32], stage: Stage, user_sgprs: u16, user_base: u16, tkey: u64) -> Option<Result<Prepared, String>> {
     use super::super::stagerep;
     let key = stagerep::Key {
         addr,
@@ -356,7 +356,7 @@ fn prepare_rep(mode: u64, kind: usize, addr: u64, insts: &Arc<Local<Vec<rdna::In
 }
 
 #[allow(clippy::too_many_arguments)]
-fn prepare_plain(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: &[u32], stage: Stage, user_sgprs: u16, user_base: u16, tkey: u64) -> Option<Result<Prepared, String>> {
+fn prepare_plain(addr: u64, insts: &Instructions, code_hash: u64, user: &[u32], stage: Stage, user_sgprs: u16, user_base: u16, tkey: u64) -> Option<Result<Prepared, String>> {
     let t0 = unsafe { core::arch::x86_64::_rdtsc() };
     let r = RES_SPECS.with(|r| {
         let mut specs = r.borrow_mut();
@@ -406,7 +406,7 @@ thread_local! {
 /// user data and the pointers read give, with the same decisions), except that the
 /// translation is the old stage's when this thread's table holds it for the resource
 /// specializations found now. Else why not (`RW_*`).
-pub(in crate::gpu) fn rewalk(tr: &Arc<Translated>, addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, stage: Stage, user: &[u32]) -> Result<Prepared, u8> {
+pub(in crate::gpu) fn rewalk(tr: &Arc<Translated>, addr: u64, insts: &Instructions, code_hash: u64, stage: Stage, user: &[u32]) -> Result<Prepared, u8> {
     if stage == Stage::Compute || super::fmt_census_on() || super::super::slotcensus::on() || super::armed_census_on() {
         return Err(RW_DIAG);
     }
@@ -486,7 +486,7 @@ pub fn reset_cycles() {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn prepare_with(addr: u64, insts: &Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: &[u32], stage: Stage, user_sgprs: u16, user_base: u16, tkey: u64, specs: &mut Vec<ResSpec>, reuse: Option<&Arc<Translated>>) -> Option<Result<Prepared, String>> {
+fn prepare_with(addr: u64, insts: &Instructions, code_hash: u64, user: &[u32], stage: Stage, user_sgprs: u16, user_base: u16, tkey: u64, specs: &mut Vec<ResSpec>, reuse: Option<&Arc<Translated>>) -> Option<Result<Prepared, String>> {
     // (`reuse`: `rewalk`'s preparation, which takes the translation `reuse` instead of the
     // template's and leaves the lane's counts alone.)
     let why = |w: u8| {

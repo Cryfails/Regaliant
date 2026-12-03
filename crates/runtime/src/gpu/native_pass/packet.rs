@@ -273,6 +273,7 @@ struct Walk {
     encoder: u64,
     context: u64,
     section: u64,
+    draw_index: i32,
     bounds: Bounds,
     span_end: u64,
     hash: u64,
@@ -410,7 +411,8 @@ const LEGACY_READS: u64 = 1 << 59;
 const K2T_OBSERVE: u64 = 1 << 58;
 // Lane L2W: the pass witness, compare-only rows and B0 binding measurement.
 const WITNESS_B: u64 = 1 << 57;
-const WINDOW_BITS: u64 = !(PRESET_SWITCH | PACKET_ONLY | ARMED_RO_READS | SITE_TIMERS | LEGACY_READS | K2T_OBSERVE | WITNESS_B);
+const CAPTURE_FAMILY: u64 = 1 << 56;
+const WINDOW_BITS: u64 = !(PRESET_SWITCH | PACKET_ONLY | ARMED_RO_READS | SITE_TIMERS | LEGACY_READS | K2T_OBSERVE | WITNESS_B | CAPTURE_FAMILY);
 
 fn k2t_observes(epoch: u64) -> bool {
     let settings = ACTIVE.load(Relaxed);
@@ -496,7 +498,8 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, si
         | if site_timers { SITE_TIMERS } else { 0 }
         | if legacy_reads { LEGACY_READS } else { 0 }
         | if k2t { K2T_OBSERVE } else { 0 }
-        | if witness_b { WITNESS_B } else { 0 }, Release);
+        | if witness_b { WITNESS_B } else { 0 }
+        | if super::direct::capture::enabled() { CAPTURE_FAMILY } else { 0 }, Release);
     super::span::GATE.fetch_or(super::span::PACKET_WALKS, Release);
 }
 
@@ -2192,10 +2195,17 @@ fn walk_open_from(
 ) {
     let settings = ACTIVE.load(Relaxed);
     let armed_ro_reads = armed_ro_reads(settings, active);
-    let (producer, encoder, cb, bounds, witness) = {
+    let (producer, encoder, cb, bounds, witness, draw_index) = {
         // Every refused precheck exits before a walk is admitted.
         let probe = if armed_ro_reads { memory.with_armed(pool, active, legacy_pages.as_deref()) } else { memory };
-        if !probe.read::<4>(draw, 0x20).is_some_and(|kind| dword(&kind, 0) == 0) { return; }
+        let draw_index = if settings & CAPTURE_FAMILY != 0 {
+            let Some(kind_and_index) = probe.read::<8>(draw, 0x20) else { return; };
+            if dword(&kind_and_index, 0) != 0 { return; }
+            dword(&kind_and_index, 4) as i32
+        } else {
+            if !probe.read::<4>(draw, 0x20).is_some_and(|kind| dword(&kind, 0) == 0) { return; }
+            0
+        };
         let witness = if settings & PACKET_ONLY != 0 && settings & WINDOW_BITS == active {
             timed_empty_probe(pool, &memory, active, section, mask, profile)
         } else { None };
@@ -2203,7 +2213,7 @@ fn walk_open_from(
         let Some(encoder) = probe.u64(context, 0) else { return; };
         let Some(cb) = probe.u64(encoder, 0) else { return; };
         let Ok(bounds) = Bounds::read(&probe, cb) else { return; };
-        (producer, encoder, cb, bounds, witness)
+        (producer, encoder, cb, bounds, witness, draw_index)
     };
     let Some(frame) = rsp.checked_sub(8) else { return; };
     pool.producer(producer, true, |index, state| {
@@ -2225,7 +2235,7 @@ fn walk_open_from(
             read_values(&probe)
         });
         let opened = pool.reserve(index, state, Walk {
-            epoch: active, producer, caller_rva, empty_caller, empty_witness,
+            epoch: active, producer, caller_rva, empty_caller, empty_witness, draw_index,
             observe_runs: settings & K2T_OBSERVE != 0,
             cb, encoder, context, section, frame, bounds,
             pass_serial: pass.map_or(0, |pass| pass.serial), armed_ro_reads, legacy_reads: memory.legacy, ..Default::default()
@@ -3198,6 +3208,31 @@ impl WorkerCapture {
 pub(in crate::gpu) fn current_origin() -> Option<WorkerCapture> {
     if epoch() == 0 { return None; }
     Some(WorkerCapture(CURRENT.with_borrow(|current| current.origin.clone())))
+}
+
+/// Read the current sealed walk after begin_draw has validated the indexed command.
+pub(in crate::gpu) fn current_capture_origin(at: u64) -> Option<((u64, i32), Option<u8>)> {
+    if epoch() == 0 { return None; }
+    CURRENT.with_borrow(|current| capture_origin(current.origin.as_ref()?, at))
+}
+
+fn capture_origin(origin: &Origin, at: u64) -> Option<((u64, i32), Option<u8>)> {
+    if origin.replay { return None; }
+    let mut next = Some(origin.batch.first);
+    while let Some(reference) = next {
+        let slot = &origin.batch.pool.slots[reference.get() - 1];
+        let sealed = unsafe { (*slot.sealed.get()).assume_init_ref() };
+        next = sealed.next;
+        if sealed.span.accepted_ordinal as usize == origin.ordinal && sealed.span.walk.bytes.contains(&at) {
+            let walk = unsafe { (*slot.walk.get()).assume_init_ref() };
+            let colors = match walk.values.pass.and_then(pass_colours) {
+                Ok(Value::Formats(slots)) => Some(slots.iter().flatten().count() as u8),
+                _ => None,
+            };
+            return Some(((walk.section, walk.draw_index), colors));
+        }
+    }
+    None
 }
 
 pub(in crate::gpu) fn mark_replay() {
@@ -5252,6 +5287,38 @@ mod tests {
 
     fn fixture_origin(batch: &Batch) -> Origin {
         Origin { batch: Arc::clone(batch.0.as_ref().unwrap()), ordinal: FIXTURE_ORDINAL, replay: false, chunk: None }
+    }
+
+    fn capture_origin_fixture() -> Origin {
+        let pool = Arc::new(Pool::new());
+        let mut pending = PendingBatch::default();
+        let id = add_worker_walk(&pool, &mut pending, 1, 0x1000, 1);
+        let mut pass = PassSlot::default();
+        pass.colours[0] = 0x2000;
+        pass.colours[3] = 0x3000;
+        pass.colours[6] = 0x4000;
+        pass.owners[0].usage = 1;
+        pass.owners[6].usage = 3;
+        // The pending batch has not published the claimed slot yet.
+        let walk = unsafe { (*pool.slots[id].walk.get()).assume_init_mut() };
+        walk.section = 0x122f28abf0;
+        walk.draw_index = 2;
+        walk.values.pass = Ok(pass);
+        fixture_origin(&pending.publish(&pool))
+    }
+
+    #[test]
+    fn packet_only_capture_origin_returns_the_sealed_family_and_colour_count() {
+        let origin = capture_origin_fixture();
+        assert_eq!(capture_origin(&origin, 0x1000), Some(((0x122f28abf0, 2), Some(2))));
+        assert_eq!(capture_origin(&origin, 0x2000), None);
+    }
+
+    #[test]
+    fn replayed_packet_cannot_open_a_capture_origin() {
+        let mut origin = capture_origin_fixture();
+        origin.replay = true;
+        assert_eq!(capture_origin(&origin, 0x1000), None);
     }
 
     fn fixture_compare(at: u64, fail_hash: Option<u64>, worker: bool) -> bool {

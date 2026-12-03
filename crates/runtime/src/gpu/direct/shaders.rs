@@ -79,28 +79,7 @@ impl ShaderCache {
         }
         // The byte view keeps the original u32 pointer alignment and exact words.
         let bytes = unsafe { std::slice::from_raw_parts(spirv.words.as_ptr().cast::<u8>(), std::mem::size_of_val(spirv.words)) };
-        let mut info = vk::ShaderCreateInfoEXT::default()
-            .stage(stage)
-            .next_stage(next_stage)
-            .code_type(vk::ShaderCodeTypeEXT::SPIRV)
-            .code(bytes)
-            .name(c"main")
-            .set_layouts(interface.set_layouts)
-            .push_constant_ranges(interface.push_ranges);
-        let mut subgroup = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default();
-        if let Some(size) = spirv.required_subgroup_size {
-            subgroup.required_subgroup_size = size;
-            info = info.push_next(&mut subgroup);
-        }
-        let shader = match unsafe { device.shaders.create_shaders(&[info], None) } {
-            Ok(shaders) => shaders[0],
-            Err((shaders, reason)) => {
-                for shader in shaders.into_iter().filter(|&h| h != vk::ShaderEXT::null()) {
-                    unsafe { device.shaders.destroy_shader(shader, None) };
-                }
-                return Err(reason);
-            }
-        };
+        let shader = unsafe { device.create_stage(interface, stage, next_stage, vk::ShaderCodeTypeEXT::SPIRV, bytes, spirv.required_subgroup_size)? };
         self.entries.entry(key).or_default().push(Cached { words: spirv.words.into(), shader });
         self.count += 1;
         Ok(shader)
@@ -108,6 +87,40 @@ impl ShaderCache {
 }
 
 impl Device {
+    /// Shared unlinked shader create info. The caller supplies aligned code.
+    pub(super) unsafe fn create_stage(
+        &self,
+        interface: &Interface<'_>,
+        stage: vk::ShaderStageFlags,
+        next_stage: vk::ShaderStageFlags,
+        code_type: vk::ShaderCodeTypeEXT,
+        bytes: &[u8],
+        required_subgroup_size: Option<u32>,
+    ) -> Result<vk::ShaderEXT, vk::Result> {
+        let mut info = vk::ShaderCreateInfoEXT::default()
+            .stage(stage)
+            .next_stage(next_stage)
+            .code_type(code_type)
+            .code(bytes)
+            .name(c"main")
+            .set_layouts(interface.set_layouts)
+            .push_constant_ranges(interface.push_ranges);
+        let mut subgroup = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default();
+        if let Some(size) = required_subgroup_size {
+            subgroup.required_subgroup_size = size;
+            info = info.push_next(&mut subgroup);
+        }
+        match unsafe { self.shaders.create_shaders(&[info], None) } {
+            Ok(shaders) => Ok(shaders[0]),
+            Err((shaders, reason)) => {
+                for shader in shaders.into_iter().filter(|&h| h != vk::ShaderEXT::null()) {
+                    unsafe { self.shaders.destroy_shader(shader, None) };
+                }
+                Err(reason)
+            }
+        }
+    }
+
     /// Prepare stages before entering a timed window. The caller supplies the
     /// final module words, live layouts and the same subgroup request used for
     /// the corresponding stage. These inputs must be valid for this device.
@@ -120,6 +133,9 @@ impl Device {
     ) -> Result<GraphicsShaders, vk::Result> {
         use vk::ShaderStageFlags as Stage;
 
+        if let Some(cached) = self.store.as_ref().and_then(|store| store.cached(interface, vertex, geometry, fragment)) {
+            return cached;
+        }
         if geometry.is_some() && !self.capabilities.geometry_shader {
             return Err(vk::Result::ERROR_FEATURE_NOT_PRESENT);
         }

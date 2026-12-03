@@ -323,12 +323,27 @@ fn delta_line_base() -> String {
 /// recorded, its index size and the home's buffer and offset bound last.
 #[derive(Clone, Copy)]
 pub(crate) struct Repeat {
+    a7: Option<super::super::native_pass::direct::capture::DrawPair>,
     observed: obs::signature::Selection,
     batch: u64,
     uses: u64,
     index: (u64, u32, u64),
     index_buf: vk::Buffer,
     index_off: u64,
+}
+
+impl Repeat {
+    pub(in crate::gpu) fn new(
+        observed: obs::signature::Selection, batch: u64, size: u32,
+        index_buf: vk::Buffer, index_off: u64, a7: Option<super::super::native_pass::direct::capture::DrawPair>,
+    ) -> Self {
+        Self { a7, observed, batch, uses: 0, index: (0, size, 0), index_buf, index_off }
+    }
+
+    #[inline]
+    pub(in crate::gpu) fn capture_emitted(&self, a7: bool) {
+        super::super::native_pass::direct::capture::accepted_reuse(a7, self.a7);
+    }
 }
 
 /// Active dynamic-rendering instance of an executor.
@@ -526,6 +541,8 @@ impl Rendering {
 
 /// Arguments of one draw packet.
 pub struct DrawArgs {
+    /// The CP has A7 armed and this draw has indexed arguments.
+    pub(in crate::gpu) a7: bool,
     /// Vertices (non-indexed) or indices.
     pub count: u32,
     pub instances: u32,
@@ -543,6 +560,15 @@ pub struct DrawArgs {
     pub base_inst: Option<u16>,
     /// Core2 (`tune core2_ind`): the card reads the record; None: the CPU read it.
     pub card: Option<CardArgs>,
+}
+
+impl DrawArgs {
+    #[inline]
+    pub(in crate::gpu) fn card_single(
+        a7: bool, card: CardArgs, index: Option<(u64, u32)>, base_inst: Option<u16>,
+    ) -> Self {
+        Self { a7, count: 1, instances: 1, index, base_vertex: None, first_instance: 0, base_inst, card: Some(card) }
+    }
 }
 
 /// Card-side indirect draws seen (mode 2 samples every 64th).
@@ -1814,6 +1840,30 @@ fn set_layout_bindings(stages: &[(&super::super::shaders::Translated, vk::Shader
     v
 }
 
+pub(in crate::gpu) fn a7_layout(
+    vs: &super::super::shaders::Translated,
+    ps: Option<&super::super::shaders::Translated>,
+    push: bool,
+) -> (u32, bool, Vec<super::super::native_pass::direct::store::Binding>) {
+    use super::super::native_pass::direct::store::Binding;
+    let mut stages = [(vs, vk::ShaderStageFlags::VERTEX); 2];
+    let count = if let Some(ps) = ps {
+        stages[1] = (ps, vk::ShaderStageFlags::FRAGMENT);
+        2
+    } else {
+        1
+    };
+    let bindings = set_layout_bindings(&stages[..count]).into_iter().map(|binding| Binding {
+        slot: binding.binding,
+        kind: binding.descriptor_type.as_raw() as u32,
+        count: binding.descriptor_count,
+        stages: binding.stage_flags.as_raw(),
+    }).collect();
+    let flags = if push { vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR.as_raw() } else { 0 };
+    let sgpr_pc = vs.out.sgpr_pc.is_some() || ps.is_some_and(|p| p.out.sgpr_pc.is_some());
+    (flags, sgpr_pc, bindings)
+}
+
 /// Creates a graphics pipeline for dynamic rendering (`push_mode`: a push
 /// descriptor layout if it fits, `push_layout`), through the pipeline cache
 /// file of `hkey`.
@@ -2479,7 +2529,7 @@ impl Exec {
     /// (`tune cpu_args_base`): `index` is its first index's address and the
     /// index size, the others its arguments. Its indices must lie in the
     /// home the draw before bound (bound again at their offset).
-    pub fn draw_repeat_cpu(&mut self, index: (u64, u32), count: u32, instances: u32, base_vertex: i32, first_instance: u32) -> bool {
+    pub fn draw_repeat_cpu(&mut self, index: (u64, u32), count: u32, instances: u32, base_vertex: i32, first_instance: u32, a7: bool) -> bool {
         let Some(mut r) = self.repeat.take() else { return false };
         if DEVICE_LOST.load(Ordering::Relaxed) || !self.recording || self.stopped || self.batch_count != r.batch || self.cmd_uses.get() != r.uses || self.rendering.is_none() || index.1 != r.index.1 || sync_mode() {
             return false;
@@ -2520,6 +2570,7 @@ impl Exec {
             }
             c.device.cmd_draw_indexed(cmd, count, instances, 0, base_vertex, first_instance);
         }
+        r.capture_emitted(a7);
         self.record_inherited_draw(Some(index), crate::gpu::native_pass::witness::lower_draw::Path::RepeatCpu);
         if obs::history(obs::group::LOWER) {
             let args = [count.into(), instances.into(), index.0, index.1.into(), u64::from(base_vertex as u32), first_instance.into()];
@@ -2640,7 +2691,7 @@ impl Exec {
 
     /// `draw_repeat_cpu` for a card-side indirect draw: the same index binding, a new record
     /// offset. False: recorded in full.
-    pub fn draw_repeat_card(&mut self, c: &CardArgs, index: Option<(u64, u32)>) -> bool {
+    pub fn draw_repeat_card(&mut self, c: &CardArgs, index: Option<(u64, u32)>, a7: bool) -> bool {
         let Some(mut r) = self.repeat.take() else { return false };
         if DEVICE_LOST.load(Ordering::Relaxed) || !self.recording || self.stopped || self.batch_count != r.batch || self.cmd_uses.get() != r.uses || self.rendering.is_none() || sync_mode() {
             return false;
@@ -2656,9 +2707,10 @@ impl Exec {
                 r.index_off = o;
             }
             self.card_emit(cmd, c, &p, Some(sz));
+            r.capture_emitted(a7);
             self.record_inherited_draw(index, crate::gpu::native_pass::witness::lower_draw::Path::RepeatCard);
             if obs::history(obs::group::LOWER) {
-                let args = DrawArgs { count: 0, instances: 0, index, base_vertex: None, first_instance: 0, base_inst: None, card: Some(*c) };
+                let args = DrawArgs { a7: false, count: 0, instances: 0, index, base_vertex: None, first_instance: 0, base_inst: None, card: Some(*c) };
                 let implementation = obs::code::implementation::INDIRECT;
                 let member = self.observe_draw(&args, 0, implementation, 1, r.observed.member);
                 if obs::signatures() {
@@ -3997,6 +4049,7 @@ impl Exec {
             }
         };
         let mut observed = obs::signature::Selection::UNKNOWN;
+        let mut a7_pair = None;
         let Fixed { colors, depth, area, scissor: (x0, y0, x1, y1), z_test, z_write, s_test, s_write, clear_z, clear_s, dctl, sctl, refm, refm_bf, pipe: Pipe { pipeline, layout, set_layout, push }, .. } = fixed;
         // Resources.
         match &ps {
@@ -4674,6 +4727,14 @@ impl Exec {
                 None => c.device.cmd_draw(cmd, a.count, a.instances, base_vertex as u32, a.first_instance),
             }
             }
+            if a.a7 && a.index.is_some() && !rect && (class != 2 || ps.as_ref().is_none_or(|p| p.tr.out.bary_gs.is_none())) {
+                a7_pair = super::super::native_pass::direct::capture::accepted_full(&vs, ps.as_ref(), fixed.pipe.push);
+                if run_index.is_some() {
+                    if let Some(run) = &mut self.draw_run {
+                        run.a7 = a7_pair;
+                    }
+                }
+            }
             if lower_epoch != 0 && !was_delta {
                 self.dyncache.lower_pipeline = pipeline_receipt.map(|evidence| BoundPipeline {
                     epoch: lower_epoch, batch: self.batch_count, handle: pipeline, evidence,
@@ -4798,10 +4859,10 @@ impl Exec {
             _ if batched || redone => None,
             (None, Some((_, size))) if a.card.is_some() && card_placed.as_ref().is_some_and(|p| p.idx.is_some()) && untimed && no_writes && self.recording && super::super::tune::draw_repeat() && !dsw!(self, sync_mode, sync_mode()) => {
                 let (ib, io) = card_placed.as_ref().and_then(|p| p.idx).unwrap();
-                Some(Repeat { observed, batch: self.batch_count, uses: 0, index: (0, size, 0), index_buf: ib, index_off: io })
+                Some(Repeat::new(observed, self.batch_count, size, ib, io, a7_pair))
             }
             (Some(ih), Some((_, size))) if a.base_inst.is_some() && untimed && no_writes && self.recording && super::super::tune::draw_repeat() && !dsw!(self, sync_mode, sync_mode()) => {
-                Some(Repeat { observed, batch: self.batch_count, uses: 0, index: (0, size, 0), index_buf: ih.0, index_off: ih.1 })
+                Some(Repeat::new(observed, self.batch_count, size, ih.0, ih.1, a7_pair))
             }
             _ => None,
         };
@@ -4948,6 +5009,7 @@ const DRAW_RUN_MAX: u32 = 64;
 /// from the SGPR data ring, which draws right after it with the same
 /// context state, translations, images and index buffer append to.
 pub(crate) struct DrawRun {
+    a7: Option<super::super::native_pass::direct::capture::DrawPair>,
     observe_first: obs::signature::Selection,
     batch: u64,
     /// `cmd_uses` right after it (or its last append) was recorded; `fresh`
@@ -4972,6 +5034,31 @@ pub(crate) struct DrawRun {
     gpu: Option<Box<GpuDrawRun>>,
     /// Its number in the run log (`DS_GPU_CHECKPOINTS=1`, `RUN_LOG`); 0: none.
     seq: u64,
+}
+
+impl DrawRun {
+    /// Commit the member whose arguments and table entry have been written.
+    #[inline]
+    unsafe fn accept_append(
+        n: &mut u32, count: *mut u32, a7: bool, pair: Option<super::super::native_pass::direct::capture::DrawPair>,
+    ) {
+        *n += 1;
+        unsafe { count.write(*n) };
+        super::super::native_pass::direct::capture::accepted_reuse(a7, pair);
+    }
+
+    #[cfg(test)]
+    pub(in crate::gpu) fn append_fixture(a7: super::super::native_pass::direct::capture::DrawPair) {
+        let mut count = 1;
+        let mut run = Self {
+            a7: Some(a7), observe_first: obs::signature::Selection::UNKNOWN, batch: 0, uses: 0,
+            fresh: false, ring: vk::Buffer::null(), ps_ring: vk::Buffer::null(), count: &mut count, args: std::ptr::null_mut(),
+            table: std::ptr::null_mut(), n: 1, max: 2, index: Some((vk::Buffer::null(), 2, 0)),
+            appendable: true, gpu: None, seq: 0,
+        };
+        unsafe { Self::accept_append(&mut run.n, run.count, true, run.a7) };
+        assert_eq!(count, 2);
+    }
 }
 
 /// `DS_GPU_CHECKPOINTS=1`: a GPU-resolved run as recorded (`RUN_LOG`): its draws' sizes and
@@ -5237,6 +5324,7 @@ impl Exec {
                 self.repeat = None;
             }
             self.draw_run = Some(DrawRun {
+                a7: None,
                 observe_first: obs::signature::Selection::UNKNOWN,
                 batch: self.batch_count,
                 uses: 0,
@@ -5451,8 +5539,7 @@ impl Exec {
             let t = r.table.add(rdna::translate::BATCH_DRAW_ENTRY_DWORDS as usize * n);
             t.write((items[0] / 4) as u32);
             t.add(1).write((items[1] / 4) as u32);
-            r.n += 1;
-            r.count.write(r.n);
+            DrawRun::accept_append(&mut r.n, r.count, a.a7, r.a7);
         }
         if r.seq != 0 {
             run_log_note(r.seq, a, first, base_vertex, r.n - 1);

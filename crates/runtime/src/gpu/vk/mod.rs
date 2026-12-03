@@ -7,6 +7,7 @@ pub mod present;
 pub mod sharpen;
 pub mod window;
 
+use super::native_pass::direct::device as direct;
 use ash::vk;
 use parking_lot::Mutex;
 use std::ffi::{CStr, c_char};
@@ -14,6 +15,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub struct Ctx {
+    pub(in crate::gpu) direct: Option<direct::Device>,
     pub entry: ash::Entry,
     pub instance: ash::Instance,
     pub pdev: vk::PhysicalDevice,
@@ -980,13 +982,19 @@ fn init_inner() -> Result<(), String> {
         // (The store's mode file may turn them off for this card and driver: its driver refused
         // binaries another process made, `pcache::binaries_off_for`.)
         let cache_id: String = props.pipeline_cache_uuid.iter().map(|b| format!("{b:02x}")).collect();
-        crate::gpu::pcache::set_identity(&device_name, &cache_id);
-        let store_off = crate::gpu::pcache::binaries_off_for(&device_name, &cache_id);
+        let tool = direct::tool_enabled();
+        let store_off = if tool {
+            None
+        } else {
+            crate::gpu::pcache::set_identity(&device_name, &cache_id);
+            crate::gpu::pcache::binaries_off_for(&device_name, &cache_id)
+        };
         if let Some(why) = &store_off {
             crate::info!("Vulkan pipeline binaries: off for this store's card and driver (binaries-mode.txt: {why}): the store keeps cache data, the driver's own cache on");
         }
-        let pbins = pipeline_binaries() && store_off.is_none() && has_m5 && pbin::supported(&instance, pdev);
-        if pipeline_binaries() && store_off.is_none() && !pbins {
+        let want_pbins = !tool && pipeline_binaries();
+        let pbins = want_pbins && store_off.is_none() && has_m5 && pbin::supported(&instance, pdev);
+        if want_pbins && store_off.is_none() && !pbins {
             crate::warn!("Vulkan: pipeline binaries asked for but not available (maintenance5 {has_m5}): the pipeline store keeps cache data only");
         }
         if pbins {
@@ -997,6 +1005,11 @@ fn init_inner() -> Result<(), String> {
         let mut pb_feat = pbin::Features { s_type: pbin::ST_FEATURES, p_next: std::ptr::null_mut(), pipeline_binaries: 1 };
         let mut pb_cache = pbin::CacheControl { s_type: pbin::ST_CACHE_CONTROL, p_next: std::ptr::null(), disable_internal_cache: 1 };
         crate::gpu::upscale::apply_features(&mut features, &mut f11, &mut f12, &mut f13, &up_dev);
+        let direct_boot = tool || (super::native_pass::direct::store::startup::enabled() && super::tune::native_pass() != 0);
+        let mut direct_features = direct_boot.then(|| direct::Enable::query(&instance, pdev, dev_has, &features, &props.limits)).flatten();
+        if let Some(enabled) = &direct_features {
+            enabled.add_extensions(&mut dexts);
+        }
         let mut mutable = vk::PhysicalDeviceMutableDescriptorTypeFeaturesEXT::default().mutable_descriptor_type(true);
         let mut dci = vk::DeviceCreateInfo::default()
             .queue_create_infos(&qci)
@@ -1040,6 +1053,9 @@ fn init_inner() -> Result<(), String> {
             } else {
                 crate::info!("Vulkan pipeline binaries: the driver's own cache on beside them (a refused binary's compile served from it when it holds the pipeline)");
             }
+        }
+        if let Some(enabled) = &mut direct_features {
+            dci = enabled.chain(dci);
         }
         init_stage(3);
         let device = instance.create_device(pdev, &dci, None).map_err(|e| format!("vkCreateDevice: {e}"))?;
@@ -1120,7 +1136,9 @@ fn init_inner() -> Result<(), String> {
                 None => crate::warn!("Vulkan pipeline binaries: the commands are missing (off)"),
             }
         }
-        let ctx = Ctx {
+        let direct = if direct_boot { direct::Enable::finish(direct_features, &instance, pdev, &device) } else { None };
+        let mut ctx = Ctx {
+            direct,
             pbin,
             batches,
             cpu_done,
@@ -1188,6 +1206,12 @@ fn init_inner() -> Result<(), String> {
                 ctx.max_push,
                 ctx.limits.max_memory_allocation_count
             );
+        }
+        if direct_boot && !tool {
+            let native = super::native_pass::direct::store::startup::NativeStore::load(&ctx);
+            if let Some(device) = &mut ctx.direct {
+                device.store = native;
+            }
         }
         CTX.set(ctx).ok();
         crate::info!("Vulkan memory heaps: {}", ctx_heaps());

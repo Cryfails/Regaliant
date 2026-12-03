@@ -213,7 +213,7 @@ thread_local! {
     /// preparation clones the handle, not the shared reference count the
     /// recording threads all touch (only a new preparation keeps a shared
     /// clone).
-    static LOCAL_PROGRAMS: std::cell::RefCell<super::fx::Map<u64, (u64, u64, Arc<Local<Vec<rdna::Inst>>>, u64)>> = std::cell::RefCell::new(super::fx::Map::default());
+    static LOCAL_PROGRAMS: std::cell::RefCell<super::fx::Map<u64, LocalProgram>> = std::cell::RefCell::new(super::fx::Map::default());
     static LOCAL_PLANS: std::cell::RefCell<super::fx::Map<u64, std::rc::Rc<Arc<Plan>>>> = std::cell::RefCell::new(super::fx::Map::default());
     /// The reader's sizes in the last full preparation of each plan (ranges
     /// read, words read, pointers loaded): its vectors start at that
@@ -261,6 +261,14 @@ impl<T> std::ops::Deref for Local<T> {
     fn deref(&self) -> &T {
         &self.0
     }
+}
+
+pub type Instructions = Arc<Local<Vec<rdna::Inst>>>;
+const _: () = assert!(std::mem::size_of::<Local<Vec<rdna::Inst>>>() == 8);
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static BEFORE_COLD_DECODE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
 #[derive(Clone)]
@@ -356,42 +364,100 @@ pub(crate) fn program(addr: u64) -> Result<(Arc<Vec<rdna::Inst>>, u64), String> 
     program_local(addr).map(|(p, h)| (Arc::clone(&p.0), h))
 }
 
+struct LocalProgram {
+    generation: u64,
+    registration: u64,
+    instructions: Instructions,
+    hash: u64,
+}
+
+impl LocalProgram {
+    // The low bit is set only while this decode is waiting for capture.
+    const PENDING: u64 = 1;
+
+    fn associate_capture(&mut self, addr: u64, stamp: &crate::hle::libs::agc::CaptureStamp, epoch: u64) {
+        use super::native_pass::direct::capture::{self, DecodeAssociation};
+        match capture::associate(addr, self.hash, stamp.program, &self.instructions) {
+            DecodeAssociation::Bound(instructions) => self.instructions = instructions,
+            DecodeAssociation::Refused => {}
+            DecodeAssociation::Retry => return,
+        }
+        self.generation = epoch;
+    }
+
+    fn refresh(&mut self, addr: u64, epoch: u64) -> Option<()> {
+        use crate::hle::libs::agc;
+        let pending = self.generation & Self::PENDING;
+        if pending != 0 && super::native_pass::direct::capture::enabled() {
+            let (number, stamp, eligible) = agc::shader_registration_for_program(addr)?;
+            if number != self.registration { return None; }
+            self.generation = epoch | Self::PENDING;
+            if let Some(stamp) = stamp {
+                if !stamp.is_current(number) { return None; }
+                self.associate_capture(addr, &stamp, epoch);
+            } else if !eligible {
+                self.generation = epoch;
+            }
+        } else {
+            if self.generation & !Self::PENDING != epoch && agc::shader_registration(addr) != Some(self.registration) {
+                return None;
+            }
+            self.generation = epoch | pending;
+        }
+        Some(())
+    }
+}
+
 /// `program` as this thread's handle on it.
-fn program_local(addr: u64) -> Result<(Arc<Local<Vec<rdna::Inst>>>, u64), String> {
+pub(super) fn program_local(addr: u64) -> Result<(Instructions, u64), String> {
     use crate::hle::libs::agc;
     // A program from a shader object stays as decoded until a shader object
     // is created again at its address (or anywhere: then it is checked).
-    let regs = agc::shader_registrations();
+    let epoch = agc::shader_registrations() << 1;
     let hit = LOCAL_PROGRAMS.with(|c| {
         let mut c = c.borrow_mut();
         let e = c.get_mut(&addr)?;
-        if e.0 != regs {
-            if agc::shader_registration(addr) != Some(e.1) {
-                return None;
-            }
-            e.0 = regs;
+        if e.generation != epoch {
+            e.refresh(addr, epoch)?;
         }
-        Some((e.2.clone(), e.3))
+        Some((e.instructions.clone(), e.hash))
     });
     if let Some(h) = hit {
         return Ok(h);
     }
-    let reg = agc::shader_registration(addr);
+    let reg = agc::shader_registration_for_program(addr);
+    #[cfg(test)]
+    if let Some(before_decode) = BEFORE_COLD_DECODE.with(|hook| hook.borrow_mut().take()) {
+        before_decode();
+    }
     let (insts, hash) = program_checked(addr)?;
     let insts = Arc::new(Local(insts));
-    if let Some(r) = reg {
-        LOCAL_PROGRAMS.with(|c| c.borrow_mut().insert(addr, (regs, r, insts.clone(), hash)));
+    let Some((r, stamp, eligible)) = reg else { return Ok((insts, hash)) };
+    let mut entry = LocalProgram {
+        generation: epoch | u64::from(eligible),
+        registration: r, instructions: insts, hash,
+    };
+    if let Some(stamp) = stamp {
+        // A decode that crossed a registration cannot be associated or cached for it.
+        if !stamp.is_current(r) {
+            return Ok((entry.instructions, hash));
+        }
+        if super::native_pass::direct::capture::enabled() {
+            entry.associate_capture(addr, &stamp, epoch);
+        }
     }
-    Ok((insts, hash))
+    let instructions = entry.instructions.clone();
+    LOCAL_PROGRAMS.with(|c| c.borrow_mut().insert(addr, entry));
+    Ok((instructions, hash))
 }
 
 /// Registration already checked by this thread for these selected instruction objects.
 pub(super) fn observed_registration(p: &Prepared) -> Option<u64> {
     LOCAL_PROGRAMS.with(|cache| {
         let cache = cache.try_borrow().ok()?;
-        let (generation, registration, insts, hash) = cache.get(&p.addr)?;
-        (Arc::ptr_eq(insts, &p.insts) && *hash == p.code_hash
-            && *generation == crate::hle::libs::agc::shader_registrations()).then_some(*registration)
+        let entry = cache.get(&p.addr)?;
+        (Arc::ptr_eq(&entry.instructions, &p.insts) && entry.hash == p.code_hash
+            && entry.generation & !LocalProgram::PENDING == crate::hle::libs::agc::shader_registrations() << 1).then_some(entry.registration)
     })
 }
 
@@ -929,7 +995,7 @@ pub enum Resolved {
 /// touches only this block's (contended clones cost up to ~100 ns each on
 /// the development machine's Ryzen 9 5900X).
 pub struct Found {
-    pub insts: Arc<Local<Vec<rdna::Inst>>>,
+    pub insts: Instructions,
     pub tr: Arc<Local<Translated>>,
     pub resources: Vec<Resolved>,
     /// Guest address of each descriptor's first dword when read from memory.
@@ -1806,7 +1872,7 @@ fn repeat_stats_on() -> bool {
 /// A stage's preparation through the lean lane when it is on (`tune lean`, `lean::prepare`),
 /// else (or for what it leaves) through `prepare`; `DS_LEAN_CHECK=1` makes both and compares.
 #[allow(clippy::too_many_arguments)]
-fn prepare_stage(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: &[u32], spec: &mut Spec, tmpl: u64, tkey: u64) -> Result<Prepared, String> {
+fn prepare_stage(addr: u64, insts: Instructions, code_hash: u64, user: &[u32], spec: &mut Spec, tmpl: u64, tkey: u64) -> Result<Prepared, String> {
     if tkey == 0 || !super::tune::lean() || repeat_stats_on() {
         let t0 = unsafe { core::arch::x86_64::_rdtsc() };
         let r = prepare(addr, insts, code_hash, user, spec, tmpl);
@@ -2411,7 +2477,7 @@ struct CsTmpl {
     tune_gen: u64,
     batch_gen: u64,
     regs: u64,
-    insts: Option<Arc<Local<Vec<rdna::Inst>>>>,
+    insts: Option<Instructions>,
     code_hash: u64,
     spec: Option<Box<Spec>>,
     /// `tmpl_tick` at its last use (`tmpl_way`).
@@ -2928,12 +2994,25 @@ const CB_COLOR0_INFO: u32 = 0x28C70;
 /// tests as the draw sets them up: `exec::draw`).
 fn early_ok(ctx: &dyn Fn(u32) -> u32) -> bool {
     let dsc = ctx(DB_SHADER_CONTROL);
-    let dctl = ctx(DB_DEPTH_CONTROL);
-    let z_write = dctl & 6 == 6;
-    let s_write = dctl & 1 != 0 && (ctx(DB_STENCILREFMASK) | ctx(DB_STENCILREFMASK_BF)) & 0x00FF_0000 != 0 && ctx(DB_STENCIL_CONTROL) & 0xFF_FFFF != 0;
+    let (z_write, s_write) = depth_stencil_writes(ctx);
     let exports = dsc & (0x7 | 0x3 << 7) != 0;
     let may_kill = dsc & (1 << 6) != 0 || ctx(DB_ALPHA_TO_MASK) & 1 != 0;
     super::tune::early_auto() && !exports && (!may_kill || !(z_write || s_write))
+}
+
+fn depth_stencil_writes(ctx: &dyn Fn(u32) -> u32) -> (bool, bool) {
+    let dctl = ctx(DB_DEPTH_CONTROL);
+    let z_write = dctl & 6 == 6;
+    let s_write = dctl & 1 != 0 && (ctx(DB_STENCILREFMASK) | ctx(DB_STENCILREFMASK_BF)) & 0x00FF_0000 != 0 && ctx(DB_STENCIL_CONTROL) & 0xFF_FFFF != 0;
+    (z_write, s_write)
+}
+
+pub(in crate::gpu) fn early_ok_witness(regs: &impl RegRead) -> super::native_pass::direct::capture::EarlyOkWitness {
+    let (z_write, s_write) = depth_stencil_writes(&|addr| regs.ctx(addr));
+    super::native_pass::direct::capture::EarlyOkWitness {
+        shader_control: regs.ctx(DB_SHADER_CONTROL), z_write, s_write,
+        early_auto: super::tune::early_auto(),
+    }
 }
 
 /// Translations mark the dwords their stores write for front end 2's
@@ -3090,7 +3169,7 @@ struct PsTmpl {
     key: [u32; PS_KEY_MAX],
     tune_gen: u64,
     regs: u64,
-    insts: Option<Arc<Local<Vec<rdna::Inst>>>>,
+    insts: Option<Instructions>,
     code_hash: u64,
     /// The spec's pixel inputs (the template spec's vectors stay empty).
     inputs: Vec<PsInput>,
@@ -3584,7 +3663,7 @@ struct NggTmpl {
     batched: bool,
     tune_gen: u64,
     regs: u64,
-    insts: Option<Arc<Local<Vec<rdna::Inst>>>>,
+    insts: Option<Instructions>,
     code_hash: u64,
     spec: Option<Box<Spec>>,
     /// `tmpl_tick` at its last use (`tmpl_way`).
@@ -4373,6 +4452,14 @@ pub(crate) fn translate_code_unkept(code: &[u32], code_hash: u64, key_spec: Spec
     Ok(translated(&insts, out, &plan, plan_key, spec_hash, key_spec))
 }
 
+/// The live translation key for a program captured with its canonical spec.
+pub(super) fn a7_translation_key(code_hash: u64, spec: &Spec) -> u64 {
+    let plan_key = code_hash ^ (spec.user_sgprs as u64) << 48 ^ (spec.user_base as u64) << 56;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    spec.hash(&mut h);
+    plan_key ^ h.finish().rotate_left(1)
+}
+
 /// The code hash of the program at `addr` (as `prepare` keys it).
 pub(crate) fn program_hash(addr: u64) -> Result<u64, String> {
     program_local(addr).map(|(_, h)| h)
@@ -4448,7 +4535,7 @@ pub(crate) fn program_hash_uncached(addr: u64) -> Result<u64, String> {
 /// The decoded program at `addr` and its plan for `user_sgprs` user-data
 /// dwords from SGPR `user_base` (as `prepare` makes them without GPU-side
 /// data loads).
-pub(crate) fn stage_plan(addr: u64, user_sgprs: u16, user_base: u16) -> Result<(Arc<Local<Vec<rdna::Inst>>>, Arc<Plan>, u64), String> {
+pub(crate) fn stage_plan(addr: u64, user_sgprs: u16, user_base: u16) -> Result<(Instructions, Arc<Plan>, u64), String> {
     let (insts, code_hash) = program_local(addr)?;
     let plan_key = code_hash ^ (user_sgprs as u64) << 48 ^ (user_base as u64) << 56;
     let cached = PLANS.lock().as_ref().and_then(|m| m.get(&plan_key).cloned());
@@ -5072,7 +5159,7 @@ impl Drop for PlanRecGuard {
 
 /// `tmpl`: R2's number of the stage template `spec` comes from (0: none),
 /// which the plan's latest translation is checked against (`PlanRec`).
-fn prepare(addr: u64, insts: Arc<Local<Vec<rdna::Inst>>>, code_hash: u64, user: &[u32], spec: &mut Spec, tmpl: u64) -> Result<Prepared, String> {
+fn prepare(addr: u64, insts: Instructions, code_hash: u64, user: &[u32], spec: &mut Spec, tmpl: u64) -> Result<Prepared, String> {
     // Diagnostics (DS_PROFILE_GPU with DS_PROFILE_REPEATS=1: hashing every
     // word read and a global set per preparation inflate the prepare times
     // the profile reports): the inputs that would key a cached preparation.

@@ -92,6 +92,8 @@ pub struct Config {
     pub compile_bench: Option<Vec<String>>,
     /// `--precompile-all [threads]` (`gpu::compbench::precompile_all`).
     pub precompile_all: Option<usize>,
+    /// `--native-objects build|reload <input> <store> <family>` is a no-game A7 run.
+    native_objects: Option<Result<gpu::native_pass::direct::store::tool::Request, String>>,
     /// `--pb-check write|read` (`gpu::pcache::pb_check`: the launcher's check that the store's
     /// pipelines reach from one process to the next on this PC).
     pub pb_check: Option<String>,
@@ -270,7 +272,7 @@ pub(crate) fn utc_stamp() -> String {
     format!("{:04}{:02}{:02}-{:02}{:02}{:02}", y, m, d, rem / 3600, (rem / 60) % 60, rem % 60)
 }
 
-fn parse_args() -> Config {
+fn parse_args(native_tool: bool) -> Config {
     let mut paths = dsconfig::paths::Paths::current();
     let mut seconds = None;
     let mut trace = false;
@@ -283,6 +285,7 @@ fn parse_args() -> Config {
     let mut pipeline_test = None;
     let mut compile_bench: Option<Vec<String>> = None;
     let mut precompile_all: Option<usize> = None;
+    let mut native_objects = None;
     let mut pb_check: Option<String> = None;
     let mut translation_fingerprint = false;
     let mut progress = None;
@@ -295,6 +298,16 @@ fn parse_args() -> Config {
     let mut prepare_deadline = None;
     let mut args = std::env::args().skip(1).peekable();
     while let Some(a) = args.next() {
+        if native_tool && !matches!(a.as_str(), "--native-objects" | "--headless" | "--no-host" | "--root" | "--cache") {
+            native_objects = Some(Err(format!("unexpected native-objects argument {a}")));
+            break;
+        }
+        if native_tool && matches!(a.as_str(), "--root" | "--cache")
+            && args.peek().is_none_or(|value| value.is_empty() || value.starts_with("--"))
+        {
+            native_objects = Some(Err(format!("{a} needs a directory")));
+            break;
+        }
         match a.as_str() {
             "--seconds" => seconds = args.next().and_then(|s| s.parse().ok()),
             "--trace" => trace = true,
@@ -347,6 +360,13 @@ fn parse_args() -> Config {
                 }
                 precompile_all = Some(n.unwrap_or(8));
             }
+            "--native-objects" => {
+                let request = gpu::native_pass::direct::store::tool::Request::parse(&mut args);
+                native_objects = Some(if native_objects.is_some() { Err("--native-objects was given twice".into()) } else { request });
+                if native_objects.as_ref().is_some_and(Result::is_err) {
+                    break;
+                }
+            }
             "--translation-fingerprint" => translation_fingerprint = true,
             "--record-bench" => {
                 let file = args.next().expect("--record-bench needs a capture file");
@@ -370,7 +390,9 @@ fn parse_args() -> Config {
     // The game: `--app`, else the folder chosen in the launcher (or the checkout's own copy),
     // checked as the launcher checks it (`dsconfig::game`).
     // (`DS_GAME=<folder or .zar>`: another copy for a development run, the archive A/Bs' arm.)
-    let chosen = app.or_else(|| std::env::var_os("DS_GAME").filter(|v| !v.is_empty()).map(PathBuf::from)).or_else(|| paths.chosen_game());
+    let chosen = if native_tool { None } else {
+        app.or_else(|| std::env::var_os("DS_GAME").filter(|v| !v.is_empty()).map(PathBuf::from)).or_else(|| paths.chosen_game())
+    };
     let (app, code, source, code_dir, game_problem) = match chosen.as_deref().map(dsconfig::game::check) {
         Some(Ok(g)) => (g.app, g.code, g.source, g.code_dir, None),
         Some(Err(e)) => {
@@ -398,13 +420,14 @@ fn parse_args() -> Config {
         debug,
         // The launcher's translation check and shader preparation (and the compile bench) run
         // no game: no window (each showed an empty one until 2026-11-14) and no message boxes.
-        headless: headless || translation_fingerprint || precompile_all.is_some() || compile_bench.is_some() || prepare_play.is_some() || pb_check.is_some(),
+        headless: headless || translation_fingerprint || precompile_all.is_some() || native_objects.is_some() || compile_bench.is_some() || prepare_play.is_some() || pb_check.is_some(),
         control,
         cache,
         pipeline_test,
         record_bench,
         compile_bench,
         precompile_all,
+        native_objects,
         pb_check,
         translation_fingerprint,
         progress,
@@ -2235,6 +2258,9 @@ fn system_line() -> String {
 /// One game session at a time for a data folder (two would share saves, settings and the
 /// shader store): a second start is told and ends. Modes that run no game are not counted.
 fn single_instance(cfg: &Config) {
+    if cfg.native_objects.is_some() {
+        return;
+    }
     // (The launcher's compute step and store check take no lock (a game started meanwhile asks
     // them to stop, `ask_preparation_to_stop`), but do not begin beside a game session: a game
     // started on its own during the store check (which writes no progress file) found nothing to
@@ -2408,12 +2434,18 @@ pub fn hung(why: &str, code: i32) -> ! {
 }
 
 pub fn shutdown(code: i32) -> ! {
+    if !gpu::native_pass::direct::capture::claim_shutdown() {
+        loop {
+            std::thread::park();
+        }
+    }
     // (A PlayStation controller keeps its last vibration after the game ends otherwise.)
     pspad::motors_off();
     display::restore_on_exit();
     session_ended();
     hle::libs::videoout::wait_shots();
     gpu::shutdown();
+    gpu::native_pass::direct::capture::finish();
     // (A clean end: faults the driver took itself were not crashes, `pcache::note_crash_suspect`;
     // nor did Streamline end the start, `upscale::streamline_settled`.)
     gpu::pcache::clear_crash_suspects();
@@ -2586,9 +2618,9 @@ fn main() {
     // of Windows' own error popups, which a hidden run would leave waiting for a click (the
     // review of 2026-11-20: the memory range's error came before the arguments were read).
     // The preparation's runs keep the PC from sleeping while they last.
-    {
+    let native_tool = {
         let args: Vec<String> = std::env::args().skip(1).collect();
-        if args.iter().any(|a| matches!(a.as_str(), "--headless" | "--prepare-play" | "--precompile-all" | "--pb-check" | "--translation-fingerprint" | "--compile-bench")) {
+        if args.iter().any(|a| matches!(a.as_str(), "--headless" | "--prepare-play" | "--precompile-all" | "--native-objects" | "--pb-check" | "--translation-fingerprint" | "--compile-bench")) {
             HEADLESS.store(true, std::sync::atomic::Ordering::Relaxed);
             unsafe {
                 use windows_sys::Win32::System::Diagnostics::Debug::{SetErrorMode, SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SEM_NOOPENFILEERRORBOX};
@@ -2596,7 +2628,7 @@ fn main() {
             }
         }
         // (The helper processes load no Streamline: `upscale::HELPER`.)
-        if args.iter().any(|a| matches!(a.as_str(), "--prepare-play" | "--precompile-all" | "--pb-check" | "--translation-fingerprint" | "--compile-bench")) {
+        if args.iter().any(|a| matches!(a.as_str(), "--prepare-play" | "--precompile-all" | "--native-objects" | "--pb-check" | "--translation-fingerprint" | "--compile-bench")) {
             gpu::upscale::HELPER.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         if args.iter().any(|a| matches!(a.as_str(), "--prepare-play" | "--precompile-all")) {
@@ -2605,6 +2637,14 @@ fn main() {
                 SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
             }
         }
+        args.iter().any(|arg| arg == "--native-objects")
+    };
+    if native_tool {
+        let mut cfg = parse_args(true);
+        let default_store = cfg.paths.shaders();
+        let existing = cfg.cache.as_deref().unwrap_or(&default_store);
+        let request = cfg.native_objects.take().unwrap_or_else(|| Err("missing --native-objects arguments".into()));
+        std::process::exit(gpu::native_pass::direct::store::tool::entry(request, existing, &default_store));
     }
     // The player's diagnostic switches, before anything reads one (the host's choice included;
     // the hosted game inherits them).
@@ -2637,7 +2677,7 @@ This happens when other software takes that range. Restart the PC and try again.
             std::process::exit(EXIT_EARLY as i32);
         }
     };
-    let mut cfg = parse_args();
+    let mut cfg = parse_args(false);
     // The shader preparation's self-play: its own folders, the player's shader store, no window,
     // sound or system input (before any thread starts).
     if let Some(stage) = cfg.prepare_play {
@@ -2652,6 +2692,20 @@ This happens when other software takes that range. Restart the PC and try again.
         std::process::exit(1);
     }
     let _ = gpu::tune::native_pass();
+    if gpu::native_pass::requested_at_boot() {
+        let existing_shaders = || cfg.cache.clone().unwrap_or_else(|| cfg.paths.shaders());
+        let default_shaders = || cfg.paths.shaders();
+        let native_input = match gpu::native_pass::direct::store::startup::configure(existing_shaders, default_shaders) {
+            Ok(input) => input,
+            Err(e) => {
+                crate::warn!("native shader object store: {e}");
+                None
+            }
+        };
+        if let Err(e) = gpu::native_pass::direct::capture::configure(existing_shaders, default_shaders, native_input) {
+            crate::warn!("A7 capture: {e}");
+        }
+    }
     RUN_DIR.set(cfg.run_dir.clone()).ok();
     log::set_thread_name("host");
     if !diagnostics.is_empty() {

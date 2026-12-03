@@ -5003,6 +5003,16 @@ fn keep_pipe(map: &Mutex<Option<HashMap<u64, PipeEntry>>>, key: u64, pipe: Pipe)
 /// to this session, so the driver's shader cache serves nothing it compiled
 /// in an earlier one.
 pub(super) fn module_code(spirv: &[u32]) -> std::borrow::Cow<'_, [u32]> {
+    let code = module_modes(spirv);
+    dump_module_code(&code);
+    apply_module_nonce(code, module_nonce())
+}
+
+pub(super) fn module_code_for_objects(spirv: &[u32]) -> std::borrow::Cow<'_, [u32]> {
+    apply_module_nonce(module_modes(spirv), module_nonce())
+}
+
+fn module_modes(spirv: &[u32]) -> std::borrow::Cow<'_, [u32]> {
     let mut code = match super::vk::max_reconvergence().then(|| declare_max_reconvergence(spirv)).flatten() {
         Some(v) => std::borrow::Cow::Owned(v),
         None => std::borrow::Cow::Borrowed(spirv),
@@ -5012,6 +5022,10 @@ pub(super) fn module_code(spirv: &[u32]) -> std::borrow::Cow<'_, [u32]> {
             code = std::borrow::Cow::Owned(v);
         }
     }
+    code
+}
+
+fn dump_module_code(code: &[u32]) {
     // (`DS_SPV_DUMP=<dir>`: every module written there as the driver gets
     // it (before the nonce), by its content's hash: a module that crashes
     // the driver's compiler is among the last written.)
@@ -5029,8 +5043,16 @@ pub(super) fn module_code(spirv: &[u32]) -> std::borrow::Cow<'_, [u32]> {
             let _ = std::fs::write(&path, bytes);
         }
     }
+}
+
+pub(super) fn fresh_module_nonce() -> u32 {
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
+    (t ^ (t >> 32)) as u32 | 1
+}
+
+fn module_nonce() -> Option<u32> {
     static NONCE: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
-    let nonce = *NONCE.get_or_init(|| {
+    *NONCE.get_or_init(|| {
         // (`DS_SPIRV_NONCE=<hex>`: that nonce, so two sessions share one no
         // earlier session used: `--precompile-all` and the run after it.)
         let set = std::env::var("DS_SPIRV_NONCE").ok();
@@ -5039,11 +5061,13 @@ pub(super) fn module_code(spirv: &[u32]) -> std::borrow::Cow<'_, [u32]> {
             return Some(n | 1);
         }
         (FORCE_NONCE.load(Ordering::Relaxed) || set.as_deref() == Some("1")).then(|| {
-            let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
             crate::warn!("gpu: DS_SPIRV_NONCE=1: shader modules carry a session nonce (the driver's shader cache misses)");
-            (t ^ (t >> 32)) as u32 | 1
+            fresh_module_nonce()
         })
-    });
+    })
+}
+
+fn apply_module_nonce(code: std::borrow::Cow<'_, [u32]>, nonce: Option<u32>) -> std::borrow::Cow<'_, [u32]> {
     match nonce {
         Some(n) if code.len() > 2 => {
             let mut v = code.into_owned();
@@ -7987,7 +8011,7 @@ impl Bound {
 /// The push constant range of a pipeline layout whose stages read their
 /// SGPR data offset from it (`Spec::sgpr_pc`): one dword per stage (a
 /// draw's vertex and pixel stages, `sgpr_pc_offset`).
-fn sgpr_pc_ranges(stages: vk::ShaderStageFlags, used: bool) -> &'static [vk::PushConstantRange] {
+pub(super) fn sgpr_pc_ranges(stages: vk::ShaderStageFlags, used: bool) -> &'static [vk::PushConstantRange] {
     const GFX: [vk::PushConstantRange; 1] = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::from_raw(vk::ShaderStageFlags::VERTEX.as_raw() | vk::ShaderStageFlags::FRAGMENT.as_raw()), offset: 0, size: 8 }];
     const CS: [vk::PushConstantRange; 1] = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 4 }];
     match (used, stages == vk::ShaderStageFlags::COMPUTE) {

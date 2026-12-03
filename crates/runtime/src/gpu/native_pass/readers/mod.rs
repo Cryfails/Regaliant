@@ -3,6 +3,7 @@ mod state;
 
 pub(crate) use sites::{install_sites, plan_sites};
 pub(super) use sites::{arm, end, registry, stop, MAX_EPOCH, MAX_SITES, DEFAULT_OFF};
+pub(super) use sites::{REGISTER_CUT_FIELDS, capture_registration, render_registration, render_registration_load};
 pub(super) use state::Loss;
 use super::cost::reader::{self as metrics, Phase, PhaseTimer};
 

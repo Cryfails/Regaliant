@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use super::super::game::{GameField, GameMemory, TraceId};
 use super::super::span::Mailbox;
-use super::sites::{Abi, Fingerprint, HookArgs, Sites};
+use super::sites::{self, Abi, Fingerprint, HookArgs, Sites};
 use super::state::{self, Loss, Snapshot};
 use super::GroupStates;
 
@@ -273,9 +273,25 @@ pub(in crate::gpu::native_pass) struct Publication {
     sequence: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ReceiptKey {
+    pub(super) generation: u64,
+    pub(super) mapping: u64,
+}
+
+impl ReceiptKey {
+    pub(super) fn reaches(self, epoch: u64) -> bool {
+        if self.generation == sites::REGISTRATION_GENERATION {
+            sites::registration_reaches(epoch)
+        } else {
+            self.generation == epoch
+        }
+    }
+}
+
 struct Receipt<T> {
     published: Publication,
-    epoch: u64,
+    key: ReceiptKey,
     loss: u64,
     value: T,
 }
@@ -310,25 +326,25 @@ impl<T: Clone, const N: usize> ObjectReceipts<T, N> {
         })
     }
 
-    pub(in crate::gpu::native_pass) fn create(&self, address: u64, epoch: u64, value: T) -> Result<Publication, Loss> {
+    pub(super) fn create(&self, address: u64, key: ReceiptKey, value: T) -> Result<Publication, Loss> {
         self.access(address, |slot| {
-            if slot.as_ref().is_some_and(|old| old.epoch > epoch) {
+            if slot.as_ref().is_some_and(|old| old.key.generation > key.generation || old.key.mapping > key.mapping) {
                 return Err(Loss::Generation);
             }
-            if slot.as_ref().is_some_and(|old| old.epoch == epoch && old.published.object.address != address) {
+            if slot.as_ref().is_some_and(|old| old.key == key && old.published.object.address != address) {
                 return Err(Loss::Full);
             }
             let generation = self.sequence.fetch_add(1, Relaxed);
             let published = Publication { object: ObjectLifetime { address, generation }, sequence: generation };
-            *slot = Some(Receipt { published, epoch, loss: self.loss.load(Relaxed), value });
+            *slot = Some(Receipt { published, key, loss: self.loss.load(Relaxed), value });
             Ok(published)
         })
     }
 
-    pub(in crate::gpu::native_pass) fn publish(&self, prior: Publication, epoch: u64, value: T) -> Result<Publication, Loss> {
+    pub(super) fn publish(&self, prior: Publication, key: ReceiptKey, value: T) -> Result<Publication, Loss> {
         self.access(prior.object.address, |slot| {
             let Some(entry) = slot.as_mut().filter(|e| {
-                e.epoch == epoch && e.published == prior && e.loss == self.loss.load(Relaxed)
+                e.key == key && e.published == prior && e.loss == self.loss.load(Relaxed)
             }) else { return Err(Loss::Generation) };
             entry.published.sequence = self.sequence.fetch_add(1, Relaxed);
             entry.value = value;
@@ -336,17 +352,17 @@ impl<T: Clone, const N: usize> ObjectReceipts<T, N> {
         })
     }
 
-    pub(in crate::gpu::native_pass) fn read(&self, proof: Publication, epoch: u64) -> Result<T, Loss> {
+    pub(super) fn read(&self, proof: Publication, epoch: u64, mapping: u64) -> Result<T, Loss> {
         self.access(proof.object.address, |slot| {
             slot.as_ref().filter(|entry| {
-                entry.epoch == epoch && entry.published == proof && entry.loss == self.loss.load(Relaxed)
+                entry.key.reaches(epoch) && entry.key.mapping == mapping && entry.published == proof && entry.loss == self.loss.load(Relaxed)
             }).map(|entry| entry.value.clone()).ok_or(Loss::Generation)
         })
     }
 
-    pub(in crate::gpu::native_pass) fn retire(&self, object: ObjectLifetime, epoch: u64) -> Result<(), Loss> {
+    pub(super) fn retire(&self, object: ObjectLifetime, key: ReceiptKey) -> Result<(), Loss> {
         self.access(object.address, |slot| {
-            if slot.as_ref().is_some_and(|entry| entry.epoch == epoch && entry.published.object == object) {
+            if slot.as_ref().is_some_and(|entry| entry.key == key && entry.published.object == object) {
                 *slot = None;
                 Ok(())
             } else {

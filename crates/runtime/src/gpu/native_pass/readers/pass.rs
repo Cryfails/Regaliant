@@ -4,11 +4,11 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::*};
 
 use super::super::{game::TraceId, span, tables};
-use super::sites::{Abi, Fingerprint, HookArgs};
+use super::sites::{self, Abi, Fingerprint, HookArgs, REGISTRATION_GENERATION};
 use super::state::{self, Loss};
 use super::types::{
     Capture, CaptureFailure, Field, FieldState, FrozenMember, LowerLeaf, ObjectReceipts,
-    Publication, ReaderSite, Source, Value,
+    Publication, ReceiptKey, ReaderSite, Source, Value,
 };
 
 const BIND: u32 = 0x912080;
@@ -312,6 +312,7 @@ struct ViewHead {
     mapping: u64,
     loss: u64,
     publication: Option<Publication>,
+    witnessed_epoch: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -329,6 +330,7 @@ struct PendingView {
 }
 
 const VIEW_SLOTS: usize = 1024;
+pub(super) const REGISTRATION_CAPACITY: usize = VIEW_SLOTS;
 const PENDING_SLOTS: usize = 128;
 
 struct ViewBook {
@@ -340,10 +342,14 @@ struct ViewBook {
 
 impl ViewBook {
     fn new() -> Self {
+        Self::with_pending(PENDING_SLOTS)
+    }
+
+    fn with_pending(pending: usize) -> Self {
         Self {
             records: ObjectReceipts::new(),
             heads: (0..VIEW_SLOTS).map(|_| state::occupied_slot(None)).collect(),
-            pending: (0..PENDING_SLOTS).map(|_| state::occupied_slot(None)).collect(),
+            pending: (0..pending).map(|_| state::occupied_slot(None)).collect(),
             loss: AtomicU64::new(0),
         }
     }
@@ -360,13 +366,25 @@ impl ViewBook {
     }
 
     fn publish(&self, address: u64, epoch: u64, mapping: u64, view: View) -> Result<(), Loss> {
+        self.publish_with_stats(address, epoch, mapping, view, None)
+    }
+
+    fn publish_with_stats(
+        &self, address: u64, epoch: u64, mapping: u64, view: View, registration: Option<(&HookArgs<'_>, u64)>,
+    ) -> Result<(), Loss> {
         self.edit_head(address, |head| {
             let loss = self.loss.load(Acquire);
             if head.is_some_and(|old| old.epoch > epoch) {
                 return Err(Loss::Generation);
             }
-            let publication = self.records.create(address, epoch, view)?;
-            *head = Some(ViewHead { address, epoch, mapping, loss, publication: Some(publication) });
+            let publication = self.records.create(address, ReceiptKey { generation: epoch, mapping }, view)?;
+            let witnessed_epoch = if let Some((args, window)) = registration {
+                args.registered(1, head.is_none_or(|old| old.publication.is_none()));
+                window
+            } else {
+                epoch
+            };
+            *head = Some(ViewHead { address, epoch, mapping, loss, publication: Some(publication), witnessed_epoch });
             Ok(())
         })
     }
@@ -375,11 +393,14 @@ impl ViewBook {
         self.edit_head(address, |slot| {
             if let Some(head) = slot.as_mut().filter(|head| head.address == address && head.epoch == epoch) {
                 if let Some(publication) = head.publication.take() {
-                    self.records.retire(publication.object, epoch)?;
+                    if epoch == REGISTRATION_GENERATION {
+                        sites::remove_registration_entry();
+                    }
+                    self.records.retire(publication.object, ReceiptKey { generation: epoch, mapping: head.mapping })?;
                 }
-            } else if slot.is_none_or(|head| head.epoch < epoch) {
+            } else if epoch != REGISTRATION_GENERATION && slot.is_none_or(|head| head.epoch < epoch) {
                 *slot = Some(ViewHead {
-                    address, epoch, mapping, loss: self.loss.load(Acquire), publication: None,
+                    address, epoch, mapping, loss: self.loss.load(Acquire), publication: None, witnessed_epoch: epoch,
                 });
             }
             Ok(())
@@ -387,30 +408,55 @@ impl ViewBook {
     }
 
     fn lookup(&self, address: u64, epoch: u64, mapping: u64) -> Result<Option<(Publication, View)>, TraceId> {
+        self.lookup_in(address, epoch, epoch, mapping)
+    }
+
+    fn lookup_in(
+        &self, address: u64, generation: u64, epoch: u64, mapping: u64,
+    ) -> Result<Option<(Publication, View)>, TraceId> {
         let head = &self.heads[(address >> 3) as usize % VIEW_SLOTS];
         head.try_update(|slot| {
-            let Some(head) = slot.filter(|head| head.epoch == epoch) else {
+            let Some(head) = slot.filter(|head| head.epoch == generation) else {
                 return Ok(None);
             };
             if head.address != address {
                 return Err(trace("attachment_view_slot_collision", DERIVE));
             }
+            let registered = generation == REGISTRATION_GENERATION;
             if head.mapping != mapping {
+                if registered { sites::registration_remap(); }
                 return Err(trace("attachment_view_mapping_lifetime", DERIVE));
             }
             let Some(publication) = head.publication else {
+                if registered { sites::registration_stale(); }
                 return Err(trace("attachment_view_retired", RETIRE));
             };
             if head.loss != self.loss.load(Acquire) {
+                if registered { sites::registration_stale(); }
                 return Err(trace("attachment_view_observation_lost", DERIVE));
             }
-            self.records.read(publication, epoch).map(|view| Some((publication, view)))
+            // +900bd0 destroys targets and derived views, and is window-gated.
+            // Its steady hits preclude adding it to registration. A target has
+            // continuous retire coverage only within its initialization window.
+            if registered && head.witnessed_epoch != epoch {
+                sites::registration_stale();
+                return Err(trace("attachment_target_retire_unobserved", RETIRE));
+            }
+            self.records.read(publication, epoch, mapping).map(|view| Some((publication, view)))
                 .map_err(|why| trace(why.name(), DERIVE))
         }).unwrap_or_else(|| Err(trace("attachment_view_observation_busy", DERIVE)))
     }
 
+    fn lookup_view(&self, address: u64, epoch: u64, mapping: u64) -> Result<Option<(Publication, View)>, TraceId> {
+        match self.lookup(address, epoch, mapping)? {
+            Some(entry) => Ok(Some(entry)),
+            None => TARGETS.get().map_or(Ok(None), |targets|
+                targets.lookup_in(address, REGISTRATION_GENERATION, epoch, mapping)),
+        }
+    }
+
     fn bound(&self, address: u64, epoch: u64, mapping: u64) -> ViewAtBind {
-        match self.lookup(address, epoch, mapping) {
+        match self.lookup_view(address, epoch, mapping) {
             Ok(Some((_, view))) => ViewAtBind::Read(view),
             Ok(None) => ViewAtBind::Unknown,
             Err(why) => ViewAtBind::Unreadable(why),
@@ -429,8 +475,10 @@ impl ViewBook {
 }
 
 static VIEWS: OnceLock<ViewBook> = OnceLock::new();
+static TARGETS: OnceLock<ViewBook> = OnceLock::new();
 pub(super) fn install() {
     VIEWS.get_or_init(ViewBook::new);
+    TARGETS.get_or_init(|| ViewBook::with_pending(0));
 }
 
 fn views() -> Result<&'static ViewBook, Loss> {
@@ -444,7 +492,11 @@ fn mapping() -> u64 {
 fn view_observation(args: &HookArgs<'_>, run: impl FnOnce() -> Result<(), Loss>) -> Result<(), CaptureFailure> {
     if let Err(why) = run() {
         // A view receipt cannot invalidate the independent configured bind.
-        super::metrics::note_loss(args.epoch, why, args.site);
+        if args.epoch == REGISTRATION_GENERATION {
+            if why == Loss::Full { sites::registration_full(); }
+        } else {
+            super::metrics::note_loss(args.epoch, why, args.site);
+        }
     }
     Ok(())
 }
@@ -467,7 +519,7 @@ fn start_view(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), Captu
             // this frame, so a reused stack cannot publish stale evidence.
             *slot = None;
             let bytes = capture.read(request).ok_or(Loss::Mapping)?;
-            let parent_version = book.lookup(parent, args.epoch, mapping).ok()
+            let parent_version = book.lookup_view(parent, args.epoch, mapping).ok()
                 .flatten().map(|(publication, _)| publication);
             *slot = Some(PendingView {
                 frame, epoch: args.epoch, mapping, producer,
@@ -502,7 +554,8 @@ fn normalize_view(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), C
 fn view_replacement(args: &HookArgs<'_>, run: impl FnOnce() -> Result<(), Loss>) -> Result<(), CaptureFailure> {
     view_observation(args, || {
         run().inspect_err(|_| {
-            if let Some(book) = VIEWS.get() {
+            let book = if args.epoch == REGISTRATION_GENERATION { TARGETS.get() } else { VIEWS.get() };
+            if let Some(book) = book {
                 // The title may already have replaced this object at the same address.
                 let _ = book.retire(args.gpr(3), args.epoch, mapping());
             }
@@ -536,7 +589,7 @@ fn return_view(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), Capt
             parent: pending.parent,
             words: std::array::from_fn(|i| word(&bytes, i * 4)),
         };
-        let parent_format = match book.lookup(pending.parent, args.epoch, map) {
+        let parent_format = match book.lookup_view(pending.parent, args.epoch, map) {
             Ok(Some((proof, parent))) if Some(proof) == pending.parent_version => parent.format,
             Err(why) => ViewFormat::Unreadable(why),
             _ => ViewFormat::Unreadable(trace("derived_view_parent_generation", DERIVE)),
@@ -548,8 +601,9 @@ fn return_view(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), Capt
 }
 
 fn publish_color(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), CaptureFailure> {
+    let window = sites::epoch();
     view_replacement(args, || {
-        let map = mapping();
+        let map = capture.mapping();
         if args.gpr(0) as u32 != 0 {
             return Ok(());
         }
@@ -560,13 +614,16 @@ fn publish_color(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), Ca
             Ok(inputs) => ViewFormat::Color(inputs),
             Err(why) => ViewFormat::Unreadable(why),
         };
-        views()?.publish(address, args.epoch, map, View { owner, format, derived: None })
+        TARGETS.get().ok_or(Loss::Generation)?.publish_with_stats(
+            address, args.epoch, map, View { owner, format, derived: None }, Some((args, window)),
+        )
     })
 }
 
 fn publish_depth(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), CaptureFailure> {
+    let window = sites::epoch();
     view_replacement(args, || {
-        let map = mapping();
+        let map = capture.mapping();
         if args.gpr(0) as u32 != 0 {
             return Ok(());
         }
@@ -581,13 +638,20 @@ fn publish_depth(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), Ca
         };
         let address = args.gpr(3);
         let owner = read_owner(capture, address)?;
-        views()?.publish(address, args.epoch, map, View { owner, format, derived: None })
+        TARGETS.get().ok_or(Loss::Generation)?.publish_with_stats(
+            address, args.epoch, map, View { owner, format, derived: None }, Some((args, window)),
+        )
     })
 }
 
 fn retire_view(args: &HookArgs<'_>, _: &Capture<State>) -> Result<(), CaptureFailure> {
     view_observation(args, || {
-        views()?.retire(args.gpr(7), args.epoch, mapping())
+        let address = args.gpr(7);
+        let mapping = mapping();
+        let retired = views()?.retire(address, args.epoch, mapping);
+        let target_retired = TARGETS.get().ok_or(Loss::Generation)?
+            .retire(address, REGISTRATION_GENERATION, mapping);
+        retired.and(target_retired)
     })
 }
 

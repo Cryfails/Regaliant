@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -15,8 +16,113 @@ pub(super) fn optional(rva: u64) -> bool {
 const COUNTER: u32 = 2;
 const ENABLES: u32 = CAPTURE | COUNTER;
 const FLAGS: u32 = 2;
-pub(in crate::gpu::native_pass) const MAX_EPOCH: u64 = (u32::MAX >> FLAGS) as u64;
+// The top gate tag belongs to the one installation in this process.
+pub(super) const REGISTRATION_GENERATION: u64 = (u32::MAX >> FLAGS) as u64;
+pub(in crate::gpu::native_pass) const MAX_EPOCH: u64 = REGISTRATION_GENERATION - 1;
 pub(in crate::gpu::native_pass) const MAX_SITES: usize = 64;
+
+const REGISTER_SITES: [u64; 18] = [
+    0xb8edfe, 0xb8ee0d, 0xb8ef00,                    // shader bundle load and free
+    0xa23ece, 0xa23ed9, 0xa237ee, 0xade6cf,         // A10 allocation, publication and retire
+    0x900568, 0x900788, 0x90245b,                    // target and depth preset setup
+    0x902000, 0x901f87, 0x902090, 0x904ac8,         // renderer blend presets
+    0xa83953, 0xa83971, 0xa86023, 0xa86044,         // material load and queued republication
+];
+
+pub(in crate::gpu::native_pass) const REGISTER_CUT_FIELDS: usize = REGISTER_SITES.len() + 4;
+type RegisterCut = [u64; REGISTER_CUT_FIELDS];
+type LoadCensus = [(u64, u64); REGISTER_SITES.len()];
+
+#[derive(Default)]
+struct RegisterSite {
+    hits: AtomicU64,
+    entries: AtomicU64,
+}
+
+static REGISTER_COUNTS: [RegisterSite; REGISTER_SITES.len()] = [const {
+    RegisterSite { hits: AtomicU64::new(0), entries: AtomicU64::new(0) }
+}; REGISTER_SITES.len()];
+static REGISTER_LOAD: OnceLock<LoadCensus> = OnceLock::new();
+static REGISTER_ENTRIES: AtomicU64 = AtomicU64::new(0);
+static REGISTER_FULL: AtomicU64 = AtomicU64::new(0);
+static REGISTER_STALE: AtomicU64 = AtomicU64::new(0);
+static REGISTER_REMAP: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn registration_full() {
+    REGISTER_FULL.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(super) fn registration_stale() {
+    REGISTER_STALE.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(super) fn registration_remap() {
+    REGISTER_REMAP.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(super) fn remove_registration_entry() {
+    REGISTER_ENTRIES.fetch_sub(1, Ordering::Relaxed);
+}
+
+pub(super) fn registration_reaches(epoch: u64) -> bool {
+    epoch == REGISTRATION_GENERATION || (1..=MAX_EPOCH).contains(&epoch)
+}
+
+fn load_census() -> LoadCensus {
+    REGISTER_COUNTS.each_ref().map(|site| (
+        site.hits.load(Ordering::Relaxed),
+        site.entries.load(Ordering::Relaxed),
+    ))
+}
+
+pub(in crate::gpu::native_pass) fn capture_registration() -> RegisterCut {
+    let mut cut = [0; REGISTER_CUT_FIELDS];
+    for (field, site) in cut.iter_mut().zip(&REGISTER_COUNTS) {
+        *field = site.hits.load(Ordering::Relaxed);
+    }
+    cut[REGISTER_SITES.len()..].copy_from_slice(&[
+        REGISTER_ENTRIES.load(Ordering::Relaxed),
+        REGISTER_FULL.load(Ordering::Relaxed),
+        REGISTER_STALE.load(Ordering::Relaxed),
+        REGISTER_REMAP.load(Ordering::Relaxed),
+    ]);
+    cut
+}
+
+pub(in crate::gpu::native_pass) fn render_registration_load(out: &mut String) {
+    static PRINTED: AtomicU32 = AtomicU32::new(0);
+    let Some(load) = REGISTER_LOAD.get() else { return };
+    if PRINTED.swap(1, Ordering::Relaxed) == 0 {
+        for (site, (hits, entries)) in REGISTER_SITES.into_iter().zip(load) {
+            let _ = writeln!(out, "NPASS REGISTER_LOAD site={site:#x} hits={hits} entries={entries}");
+        }
+    }
+}
+
+pub(in crate::gpu::native_pass) fn render_registration(
+    out: &mut String, label: &str, flips: usize, cuts: Option<(&[u64], &[u64])>,
+) {
+    if registry().is_none() {
+        return;
+    }
+    let delta = |i: usize| cuts.and_then(|(first, last)| last[i].checked_sub(first[i]));
+    let count = |n: Option<u64>| n.map_or_else(|| "unavailable".into(), |n| n.to_string());
+    for (i, site) in REGISTER_SITES.into_iter().enumerate() {
+        let hits = delta(i);
+        let hits_per_flip = hits.map_or_else(|| "unavailable".into(), |hits| format!("{:.3}", hits as f64 / flips as f64));
+        let hits = count(hits);
+        let _ = writeln!(out, "NPASS REGISTER label={label} site={site:#x} hits={hits} hits_per_flip={hits_per_flip}");
+    }
+    let sites = REGISTER_SITES.len();
+    let entries = count(cuts.map(|(_, last)| last[sites]));
+    let capacity = super::shader::REGISTRATION_CAPACITY + super::indirect::REGISTRATION_CAPACITY
+        + super::pass::REGISTRATION_CAPACITY + super::raster_depth::REGISTRATION_CAPACITY
+        + super::blend::REGISTRATION_CAPACITY;
+    let full = count(delta(sites + 1));
+    let stale_refused = count(delta(sites + 2));
+    let remap_refused = count(delta(sites + 3));
+    let _ = writeln!(out, "NPASS REGISTER_TOTAL label={label} sites={sites} entries={entries} capacity={capacity} full={full} stale_refused={stale_refused} remap_refused={remap_refused}");
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct Abi {
@@ -30,6 +136,17 @@ pub(super) struct HookArgs<'a> {
     abi: Abi,
     pub(super) epoch: u64,
     pub(super) site: u64,
+    registration: Option<usize>,
+}
+
+impl HookArgs<'_> {
+    pub(super) fn registered(&self, entries: u64, added: bool) {
+        let Some(index) = self.registration else { return };
+        REGISTER_COUNTS[index].entries.fetch_add(entries, Ordering::Relaxed);
+        if added {
+            REGISTER_ENTRIES.fetch_add(entries, Ordering::Relaxed);
+        }
+    }
 }
 
 impl HookArgs<'_> {
@@ -95,6 +212,7 @@ struct Physical {
     counter: Option<u32>,
     optional: bool,
     subscribers: Vec<(&'static str, Handler)>,
+    registration: Option<usize>,
 }
 
 pub(in crate::gpu::native_pass) struct Registry {
@@ -244,7 +362,7 @@ fn hook(physical: &Physical, index: usize, timed: bool) -> GatedHook {
         handler: GatedHandler::Arguments { call: dispatch, xmm: physical.abi.xmm, timing_mask: CAPTURE },
         arg: index as u32,
         gate: Some((physical.gate.as_ptr() as u64, ENABLES)),
-        timing: timed.then(|| reader::diversion_addresses(index)),
+        timing: (timed && physical.registration.is_none()).then(|| reader::diversion_addresses(index)),
     }
 }
 
@@ -277,6 +395,7 @@ fn add_group(
             }
             additions.push(Box::new(Physical {
                 code, abi: site.abi, gate: AtomicU32::new(0), counter: None, optional: site.optional, subscribers: Vec::new(),
+                registration: REGISTER_SITES.iter().position(|&rva| rva == code.rva),
             }));
             index
         };
@@ -302,7 +421,7 @@ pub(crate) fn install_sites(
             let abi = plan.admitted.iter().flat_map(|group| &group.hooks)
                 .find(|site| site.code.rva == rva && site.code.len == 6 && site.code.hash == code.hash)
                 .map_or(Abi::default(), |site| site.abi);
-            Box::new(Physical { code, abi, gate: AtomicU32::new(0), counter: Some(index as u32), optional: false, subscribers: Vec::new() })
+            Box::new(Physical { code, abi, gate: AtomicU32::new(0), counter: Some(index as u32), optional: false, subscribers: Vec::new(), registration: None })
         }).collect();
         let hooks: Vec<_> = physical.iter().enumerate().map(|(i, site)| hook(site, i, true)).collect();
         if p.hook_group(ranges, &hooks).is_ok() {
@@ -318,7 +437,13 @@ pub(crate) fn install_sites(
     super::state::install();
     super::install_groups();
     super::super::witness::install_shader_origins();
-    let _ = REGISTRY.set(registry);
+    if REGISTRY.set(registry).is_ok() {
+        for site in &REGISTRY.get().unwrap().physical {
+            if site.registration.is_some() {
+                site.gate.store((REGISTRATION_GENERATION as u32) << FLAGS | CAPTURE, Ordering::Release);
+            }
+        }
+    }
 }
 
 pub(super) fn epoch_relaxed() -> u64 {
@@ -331,10 +456,14 @@ pub(super) fn epoch() -> u64 {
 
 pub(in crate::gpu::native_pass) fn arm(epoch: u64, capture: bool, counters: bool, disabled: &[u64]) {
     let Some(registry) = registry() else { return };
+    REGISTER_LOAD.get_or_init(load_census);
     if capture { super::indirect::arm_counts(epoch); }
     EPOCH.store(if capture { epoch } else { 0 }, Ordering::Release);
     let mut disabled_mask = 0;
     for (index, site) in registry.physical.iter().enumerate() {
+        if site.registration.is_some() {
+            continue;
+        }
         let read = capture && !site.subscribers.is_empty() && !disabled.contains(&site.code.rva);
         let count = counters && site.counter.is_some();
         let flags = u32::from(read) * CAPTURE | u32::from(count) * COUNTER;
@@ -361,6 +490,9 @@ pub(in crate::gpu::native_pass) fn stop() {
     EPOCH.store(0, Ordering::Release);
     if let Some(registry) = registry() {
         for site in &registry.physical {
+            if site.registration.is_some() {
+                continue;
+            }
             site.gate.store(0, Ordering::Release);
         }
     }
@@ -369,7 +501,7 @@ pub(in crate::gpu::native_pass) fn stop() {
 extern "sysv64" fn dispatch(regs: *const u64, index: u32, gate: u32, vectors: *const [u8; 16]) -> *const u64 {
     let Some(site) = registry().and_then(|r| r.physical.get(index as usize)) else { return std::ptr::null() };
     let tag = u64::from(gate >> FLAGS);
-    let timed = gate & CAPTURE != 0 && reader::timed_site(tag);
+    let timed = site.registration.is_none() && gate & CAPTURE != 0 && reader::timed_site(tag);
     let counter_ticks = std::cell::Cell::new(0);
     let mut totals = std::ptr::null();
     dispatch_enabled(gate, site.counter, |counter| {
@@ -379,8 +511,11 @@ extern "sysv64" fn dispatch(regs: *const u64, index: u32, gate: u32, vectors: *c
             counter_ticks.set(crate::gpu::flightrec::now().saturating_sub(start));
         }
     }, |tag| {
-        if epoch() != tag {
+        if !capture_tag_matches(site.registration.is_some(), tag, epoch) {
             return;
+        }
+        if let Some(index) = site.registration {
+            REGISTER_COUNTS[index].hits.fetch_add(1, Ordering::Relaxed);
         }
         let _timer = timed.then(|| {
             totals = reader::thread_diversion(tag, counter_ticks.get());
@@ -388,23 +523,39 @@ extern "sysv64" fn dispatch(regs: *const u64, index: u32, gate: u32, vectors: *c
         });
         // The trampoline keeps the bank and vector copies live until return.
         let regs = unsafe { &*regs.cast::<[u64; 16]>() };
-        let args = HookArgs { regs, vectors, abi: site.abi, epoch: tag, site: site.code.rva };
+        let args = HookArgs {
+            regs, vectors, abi: site.abi, epoch: tag, site: site.code.rva, registration: site.registration,
+        };
         for (_, handler) in &site.subscribers {
             let result = match *handler {
                 Handler::Lifetime(call) => call(&args),
                 Handler::Group { index, call } => call(index, &args).map_err(|failure| {
-                    if !failure.state_invalidated {
+                    if site.registration.is_none() && !failure.state_invalidated {
                         super::state::invalidate_on_missed_observation(tag);
                     }
                     failure.reason
                 }),
             };
             if let Err(why) = result {
-                reader::note_loss(tag, why, site.code.rva);
+                if site.registration.is_some() {
+                    if why == super::state::Loss::Full {
+                        registration_full();
+                    }
+                } else {
+                    reader::note_loss(tag, why, site.code.rva);
+                }
             }
         }
     });
     totals
+}
+
+fn capture_tag_matches(registration: bool, tag: u64, live_epoch: impl FnOnce() -> u64) -> bool {
+    if registration {
+        tag == REGISTRATION_GENERATION
+    } else {
+        tag != 0 && tag != REGISTRATION_GENERATION && tag == live_epoch()
+    }
 }
 
 fn dispatch_enabled(gate: u32, counter: Option<u32>, count: impl FnOnce(u32), capture: impl FnOnce(u64)) {
@@ -481,6 +632,15 @@ mod tests {
                 unsafe { VirtualFree(self.0, 0, MEM_RELEASE); }
             }
         }
+    }
+
+    #[test]
+    fn pass_capture_requires_its_live_window() {
+        assert!(!capture_tag_matches(false, 7, || 0));
+        assert!(!capture_tag_matches(false, 7, || 8));
+        assert!(capture_tag_matches(false, 7, || 7));
+        assert!(capture_tag_matches(true, REGISTRATION_GENERATION, || panic!("registration does not read the window")));
+        assert!(!capture_tag_matches(false, REGISTRATION_GENERATION, || REGISTRATION_GENERATION));
     }
 
     #[test]
@@ -572,7 +732,7 @@ mod tests {
                 }
                 let args = HookArgs {
                     regs: unsafe { &*regs.cast::<[u64; 16]>() }, vectors,
-                    abi: Abi { xmm: 1, prologue_stack_bytes: 0 }, epoch, site: 8,
+                    abi: Abi { xmm: 1, prologue_stack_bytes: 0 }, epoch, site: 8, registration: None,
                 };
                 if args.entry_rsp() != Some(args.gpr(8)) || args.gpr(7) != u64::from(INPUT)
                     || args.xmm(0).map(|v| u32::from_le_bytes(v[..4].try_into().unwrap())) != Some(INPUT)

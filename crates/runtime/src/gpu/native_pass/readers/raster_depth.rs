@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 use super::super::game::TraceId;
 use super::super::span::Mailbox;
-use super::sites::{Abi, Fingerprint, HookArgs};
+use super::sites::{self, Abi, Fingerprint, HookArgs, REGISTRATION_GENERATION};
 use super::state::{self, Loss};
 use super::types::{
     Capture, CaptureFailure, Face, Field, FieldState, FrozenMember, LowerLeaf, ReaderSite, Source, Value,
@@ -93,6 +93,14 @@ fn reference_overridden(state: &mut State, reference: u8) {
 
 const SHARDS: usize = 64;
 const WAYS: usize = 4;
+pub(super) const REGISTRATION_CAPACITY: usize = SHARDS * WAYS;
+
+#[derive(Clone, Copy)]
+struct DepthReceipt {
+    ctor: DepthCtor,
+    mapping: u64,
+    window: u64,
+}
 
 #[derive(Clone, Copy)]
 struct Entry<T> {
@@ -126,6 +134,13 @@ impl<T: Copy + Send + 'static> Table<T> {
     }
 
     fn insert(&self, key: u64, epoch: u64, value: T, same: impl Fn(&T, &T) -> bool) -> Result<(), Loss> {
+        self.insert_with_stats(key, epoch, value, same, |_| {})
+    }
+
+    fn insert_with_stats(
+        &self, key: u64, epoch: u64, value: T, same: impl Fn(&T, &T) -> bool,
+        inserted: impl FnOnce(bool),
+    ) -> Result<(), Loss> {
         let shard = self.shard(key);
         shard.entries.try_update(|ways| {
             let slot = ways.iter()
@@ -136,6 +151,7 @@ impl<T: Copy + Send + 'static> Table<T> {
                 shard.lost_epoch.fetch_max(epoch, Relaxed);
                 return Err(Loss::Full);
             };
+            inserted(ways[slot].is_none());
             ways[slot] = Some(Entry { key, epoch, value });
             Ok(())
         }).unwrap_or_else(|| {
@@ -162,7 +178,7 @@ impl<T: Copy + Send + 'static> Table<T> {
 
 struct Tables {
     raster: Table<RasterCtor>,
-    depth: Table<DepthCtor>,
+    depth: Table<DepthReceipt>,
     scene: Table<()>,
 }
 
@@ -243,10 +259,23 @@ fn raster_joined(table: &Table<RasterCtor>, epoch: u64, bias: [u32; 2], slot: Op
 /// The constructor writes its result to `RDI`. A setter joins only a preset
 /// at that same address. The title copies the result before applying it, so a
 /// miss is the expected case until the copy is tapped.
-fn depth_joined(table: &Table<DepthCtor>, epoch: u64, preset: u64) -> Joined<DepthCtor> {
+fn depth_joined(table: &Table<DepthReceipt>, epoch: u64, mapping: u64, preset: u64) -> Joined<DepthCtor> {
     let mut found = None;
-    table.lookup(preset, epoch, |ctor| found = Some(*ctor)).map_err(Loss::name)?;
-    found.ok_or(OUTPUT_COPIED)
+    table.lookup(preset, REGISTRATION_GENERATION, |entry| found = Some(*entry))
+        .inspect_err(|&why| if why == Loss::MissedObservation { sites::registration_stale(); })
+        .map_err(Loss::name)?;
+    let receipt = found.ok_or(OUTPUT_COPIED)?;
+    if receipt.mapping != mapping {
+        sites::registration_remap();
+        return Err(Loss::Mapping.name());
+    }
+    // +904d8d and its neighbours construct at rbp-0xca0 and copy to
+    // renderer storage. A reused stack address cannot prove a later join.
+    if receipt.window != epoch {
+        sites::registration_stale();
+        return Err(OUTPUT_COPIED);
+    }
+    Ok(receipt.ctor)
 }
 
 fn word(bytes: &[u8], at: usize) -> u32 {
@@ -270,8 +299,9 @@ const NO_VECTORS: Abi = Abi { xmm: 0, prologue_stack_bytes: 0 };
 ///   encoder claim and ordered update. No allocation unless the version changes.
 /// - `+911ab0` (pass level, always on): one receipt shard claim and one update.
 /// - `+a579f0` (per material, technique 2 only): one update.
-/// - `+902357`, `+90245b`, `+a12e62`, `+a13e82` (constructors and scene
-///   floats, per pass): one or two shard claims, at most one 64 byte read.
+/// - `+902357`, `+a12e62`, `+a13e82` (raster and scene floats, per pass):
+///   one or two shard claims and at most one 8-byte read.
+/// - `+90245b` (depth setup): a 64-byte read and one receipt shard claim.
 pub(super) static SITES: [ReaderSite<State>; 7] = [
     site(0xa12e62, 8, 0x389a92022c0f284f, NO_VECTORS, scene_rbx),
     site(0xa13e82, 8, 0xea1670a055e503d7, NO_VECTORS, scene_rdi),
@@ -341,18 +371,22 @@ fn raster_setter(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), Ca
 }
 
 fn depth_constructor(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), CaptureFailure> {
+    let window = sites::epoch();
     let at = args.entry_rsp().and_then(|rsp| rsp.checked_add(8)).ok_or(Loss::Mapping)?;
     let bytes = capture.read::<64>(at).ok_or(Loss::Mapping)?;
     let mut stack: [u32; 8] = std::array::from_fn(|i| word(&bytes, 8 * i));
     // The seventh argument is a byte in the title (`movzx esi,byte`).
     stack[6] &= 0xff;
     let select = [args.gpr(2) as u32, args.gpr(1) as u32, args.gpr(8) as u32, args.gpr(9) as u32];
-    Ok(tables().depth.insert(args.gpr(7), args.epoch, DepthCtor { select, stack }, |_, _| true)?)
+    let receipt = DepthReceipt { ctor: DepthCtor { select, stack }, mapping: capture.mapping(), window };
+    Ok(tables().depth.insert_with_stats(
+        args.gpr(7), args.epoch, receipt, |_, _| true, |added| args.registered(1, added),
+    )?)
 }
 
 fn depth_setter(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), CaptureFailure> {
     let (encoder, preset) = (args.gpr(7), args.gpr(6));
-    let preset = depth_joined(&tables().depth, args.epoch, preset);
+    let preset = depth_joined(&tables().depth, args.epoch, capture.mapping(), preset);
     let reference = args.gpr(2) as u8;
     capture.apply(encoder, |state, _| depth_applied(state, preset, reference))
 }
@@ -563,9 +597,11 @@ mod tests {
     fn a_later_reference_override_keeps_the_preset_and_replaces_both_faces() {
         let t = tables();
         let ctor = DepthCtor { select: [4, 0x60, 0x700, 0], stack: [0, 0, 0x700, 0, 0, 0, 0xff, 0xff] };
-        t.depth.insert(0x7000, EPOCH, ctor, |_, _| true).unwrap();
+        t.depth.insert(0x7000, REGISTRATION_GENERATION, DepthReceipt {
+            ctor, mapping: 1, window: EPOCH,
+        }, |_, _| true).unwrap();
         let mut state = State::default();
-        depth_applied(&mut state, depth_joined(&t.depth, EPOCH, 0x7000), 0xff);
+        depth_applied(&mut state, depth_joined(&t.depth, EPOCH, 1, 0x7000), 0xff);
         let before = state.depth;
         reference_overridden(&mut state, 0x03);
         assert_eq!(state.depth, before);
@@ -575,7 +611,7 @@ mod tests {
         assert_eq!(read_of(STACK[2], None, Some(&state)), FieldState::Read(Value::U32(0x700)));
         assert_eq!(read_of(STACK[6], None, Some(&state)), FieldState::Read(Value::U32(0xff)));
         // A setter after the override wins again.
-        depth_applied(&mut state, depth_joined(&t.depth, EPOCH, 0x7000), 0x10);
+        depth_applied(&mut state, depth_joined(&t.depth, EPOCH, 1, 0x7000), 0x10);
         assert_eq!(state.refs, Some(Refs { front: 0x10, back: 0x10 }));
     }
 
@@ -583,9 +619,11 @@ mod tests {
     fn a_copied_depth_preset_is_unreadable_but_the_reference_still_reads() {
         let t = tables();
         let ctor = DepthCtor { select: [4, 0x60, 0x700, 0], stack: [0; 8] };
-        t.depth.insert(0x7000, EPOCH, ctor, |_, _| true).unwrap();
+        t.depth.insert(0x7000, REGISTRATION_GENERATION, DepthReceipt {
+            ctor, mapping: 1, window: EPOCH,
+        }, |_, _| true).unwrap();
         let mut state = State::default();
-        depth_applied(&mut state, depth_joined(&t.depth, EPOCH, 0x8000), 0xff);
+        depth_applied(&mut state, depth_joined(&t.depth, EPOCH, 1, 0x8000), 0xff);
         assert_eq!(read_of(SELECT[0], None, Some(&state)), FieldState::Unreadable(TraceId {
             reason: OUTPUT_COPIED, next_rva: 0x90245b,
         }));

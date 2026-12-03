@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::super::cost::reader::{Phase, PhaseTimer};
 use super::super::game::TraceId;
-use super::sites::{Abi, Fingerprint, HookArgs};
+use super::sites::{self, Abi, Fingerprint, HookArgs, REGISTRATION_GENERATION};
 use super::state::{Loss, UNKNOWN_SINCE_ENABLE};
 use super::types::{Capture, CaptureFailure, Field, FieldState, FrozenMember, HeaderInput, LowerLeaf, ProgramOrigin, ReaderSite, ShaderStage, Source, Value};
 
@@ -316,6 +316,8 @@ const HEADER_READ: TraceId = trace("shader_header_layout_unreadable", CREATED);
 const BIND_READ: TraceId = trace("shader_bind_read_failed", BIND);
 const SLOT_INHERITED: TraceId = trace("shader_slot_generation_unproved", SLOT_UPDATE);
 const GENERATION: TraceId = trace("shader_header_generation_changed", CREATE);
+const REMAPPED: TraceId = trace("shader_header_mapping_lifetime", CREATE);
+const RETIRED: TraceId = trace("shader_header_retired", FREE);
 const ISSUE_UNSEEN: TraceId = trace("shader_issue_selection_unobserved", ISSUE_SELECTION);
 const ALTERNATE_SLOT: TraceId = trace("shader_alternate_slot_generation_unproved", ISSUE_SELECTION);
 const SPECIALS_READ: TraceId = trace("shader_specials_unreadable", CREATED);
@@ -326,6 +328,7 @@ const WAYS: usize = 8;
 struct Ticket {
     header: u64,
     epoch: u64,
+    mapping: u64,
     generation: u64,
     loss: u64,
     way: u8,
@@ -339,6 +342,7 @@ struct Creation {
     bundle: u64,
     frame: u64,
     epoch: u64,
+    mapping: u64,
     start: u64,
 }
 
@@ -383,19 +387,25 @@ impl Bucket {
 }
 
 struct Registry<const N: usize> {
-    buckets: [Bucket; N],
+    buckets: Box<[Bucket]>,
     sequence: AtomicU64,
     loss: AtomicU64,
 }
 
 // Powers of two. Eight ways permit bounded collisions, even when a large
 // bundle registers many adjacent 256-byte-aligned headers.
-static REGISTRY: Registry<8192> = Registry::new();
+const BUCKETS: usize = 8192;
+pub(super) const REGISTRATION_CAPACITY: usize = BUCKETS * WAYS;
+static REGISTRY: std::sync::OnceLock<Registry<BUCKETS>> = std::sync::OnceLock::new();
+
+fn registry() -> &'static Registry<BUCKETS> {
+    REGISTRY.get().expect("shader registry installed")
+}
 
 impl<const N: usize> Registry<N> {
-    const fn new() -> Self {
+    fn new() -> Self {
         Self {
-            buckets: [const { Bucket::new() }; N],
+            buckets: (0..N).map(|_| Bucket::new()).collect(),
             sequence: AtomicU64::new(1),
             loss: AtomicU64::new(0),
         }
@@ -410,7 +420,7 @@ impl<const N: usize> Registry<N> {
         self.loss.fetch_add(1, Ordering::AcqRel);
     }
 
-    fn begin(&self, creation: Creation) -> Result<Ticket, Loss> {
+    fn begin(&self, creation: Creation, inserted: impl FnOnce(bool)) -> Result<Ticket, Loss> {
         let bucket = self.bucket(creation.header);
         bucket.update(|entries| {
             let prior = entries.iter().position(|entry| {
@@ -422,10 +432,15 @@ impl<const N: usize> Registry<N> {
             let loss = self.loss.load(Ordering::Acquire);
             let way = prior.or_else(|| entries.iter().position(|entry| {
                 entry.is_none_or(|entry| entry.ticket.epoch < creation.epoch
-                    || (entry.ticket.epoch == creation.epoch && entry.ticket.loss != loss))
+                    || (entry.ticket.epoch == creation.epoch
+                        && (entry.ticket.loss != loss || entry.ticket.mapping != creation.mapping)))
+            })).or_else(|| entries.iter().position(|entry| {
+                entry.is_some_and(|entry| entry.declaration == Some(Err(RETIRED)))
             })).ok_or(Loss::Full)?;
+            inserted(entries[way].is_none());
             let ticket = Ticket {
-                header: creation.header, epoch: creation.epoch, loss, way: way as u8,
+                header: creation.header, epoch: creation.epoch, mapping: creation.mapping,
+                loss, way: way as u8,
                 generation: self.sequence.fetch_add(1, Ordering::Relaxed),
             };
             bucket.live[way].store(0, Ordering::Release);
@@ -452,13 +467,26 @@ impl<const N: usize> Registry<N> {
     }
 
     fn lookup(
-        &self, header: u64, wrapper: Option<u64>, epoch: u64,
+        &self, header: u64, wrapper: Option<u64>, epoch: u64, mapping: u64,
     ) -> Result<(Ticket, Declaration, ProgramOrigin), TraceId> {
         self.bucket(header).update(|entries| {
             let entry = entries.iter().flatten().find(|entry| {
-                entry.ticket.header == header && entry.ticket.epoch == epoch
+                entry.ticket.header == header
             }).ok_or(TraceId { next_rva: CREATE, ..UNKNOWN_SINCE_ENABLE })?;
+            if entry.ticket.epoch != REGISTRATION_GENERATION || !sites::registration_reaches(epoch) {
+                sites::registration_stale();
+                return Err(GENERATION);
+            }
+            if entry.ticket.mapping != mapping {
+                sites::registration_remap();
+                return Err(REMAPPED);
+            }
+            if entry.declaration == Some(Err(RETIRED)) {
+                sites::registration_stale();
+                return Err(RETIRED);
+            }
             if entry.ticket.loss != self.loss.load(Ordering::Acquire) {
+                sites::registration_stale();
                 return Err(trace("shader_registry_observation_lost", CREATE));
             }
             if wrapper.is_some_and(|wrapper| entry.creation.wrapper != wrapper) {
@@ -469,9 +497,19 @@ impl<const N: usize> Registry<N> {
         }).unwrap_or(Err(trace("shader_registry_lookup_busy", BIND)))
     }
 
-    fn current(&self, ticket: Ticket) -> bool {
-        self.bucket(ticket.header).live[usize::from(ticket.way)].load(Ordering::Acquire)
-            == ticket.generation && self.loss.load(Ordering::Acquire) == ticket.loss
+    fn current(&self, ticket: Ticket, mapping: u64) -> Result<(), TraceId> {
+        if ticket.mapping != mapping {
+            sites::registration_remap();
+            return Err(REMAPPED);
+        }
+        if ticket.epoch != REGISTRATION_GENERATION
+            || self.bucket(ticket.header).live[usize::from(ticket.way)].load(Ordering::Acquire) != ticket.generation
+            || self.loss.load(Ordering::Acquire) != ticket.loss
+        {
+            sites::registration_stale();
+            return Err(GENERATION);
+        }
+        Ok(())
     }
 
     fn discard(
@@ -482,11 +520,11 @@ impl<const N: usize> Registry<N> {
             if let Some((way, entry)) = entries.iter_mut().enumerate().find(|(_, entry)| {
                 entry.is_some_and(|entry| {
                     entry.ticket.header == header && entry.ticket.epoch == epoch
-                        && matches_owner(entry.creation)
+                        && entry.declaration != Some(Err(RETIRED)) && matches_owner(entry.creation)
                 })
             }) {
                 bucket.live[way].store(0, Ordering::Release);
-                *entry = None;
+                entry.as_mut().unwrap().declaration = Some(Err(RETIRED));
                 true
             } else {
                 false
@@ -497,8 +535,8 @@ impl<const N: usize> Registry<N> {
 
 thread_local! {
     static PENDING: Cell<Option<(Creation, Ticket)>> = const { Cell::new(None) };
-    static SLOT_UPDATES: Cell<[Option<(u64, Ticket)>; 16]> = const { Cell::new([None; 16]) };
-    static SELECTION: Cell<Option<(u64, u64, Ticket, u64)>> = const { Cell::new(None) };
+    static SLOT_UPDATES: Cell<[Option<(u64, u64, Ticket)>; 16]> = const { Cell::new([None; 16]) };
+    static SELECTION: Cell<Option<(u64, u64, u64, Ticket, u64)>> = const { Cell::new(None) };
 }
 
 fn stamp(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), CaptureFailure> {
@@ -508,15 +546,16 @@ fn stamp(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), CaptureFai
         start: crate::gpu::flightrec::now(),
         // The displaced moves put R12 and R13 into RSI and RDX for +b8ee04.
         header: args.gpr(12), wrapper: args.gpr(7), code: args.gpr(13), frame, epoch: args.epoch,
+        mapping: capture.mapping(),
         // The loader saves its bundle object here at +b8ed88.
         bundle: frame.checked_sub(0x48).and_then(|at| capture.read(at))
             .map(u64::from_le_bytes).unwrap_or(0),
     };
     if creation.bundle == 0 || creation.header == 0 || creation.wrapper == 0 || creation.code == 0 {
-        REGISTRY.invalidate();
+        registry().invalidate();
         return Err(Loss::MissedObservation.into());
     }
-    let ticket = REGISTRY.begin(creation)?;
+    let ticket = registry().begin(creation, |added| args.registered(1, added))?;
     PENDING.set(Some((creation, ticket)));
     Ok(())
 }
@@ -524,15 +563,15 @@ fn stamp(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), CaptureFai
 fn registered(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), CaptureFailure> {
     let Some((creation, ticket)) = PENDING.take().filter(|(creation, _)| {
         creation.header == args.gpr(12) && creation.frame == args.gpr(5)
-            && creation.epoch == args.epoch
+            && creation.epoch == args.epoch && creation.mapping == capture.mapping()
     }) else {
         // Capture can start while the call is in progress. The unmatched
         // header stays unknown. Keep receipts for other headers in this arm.
-        return match REGISTRY.discard(args.gpr(12), args.epoch, |_| true) {
+        return match registry().discard(args.gpr(12), args.epoch, |_| true) {
             Ok(false) => Ok(()),
             Ok(true) => Err(CaptureFailure { reason: Loss::MissedObservation, state_invalidated: true }),
             Err(why) => {
-                REGISTRY.invalidate();
+                registry().invalidate();
                 Err(why.into())
             }
         };
@@ -555,7 +594,10 @@ fn registered(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), Captu
     };
     let decoded = checked().map(|declaration| (declaration, origin)).ok_or(HEADER_READ);
     let _insert = PhaseTimer::start(Phase::ShaderInsert, args.epoch);
-    REGISTRY.publish(ticket, decoded)?;
+    registry().publish(ticket, decoded)?;
+    if decoded.is_ok() {
+        args.registered(1, false);
+    }
     Ok(())
 }
 
@@ -572,7 +614,7 @@ fn retire_bundle(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), Ca
         while wrapper < end {
             let header = u64::from_le_bytes(capture.read(wrapper)?);
             if header != 0 {
-                REGISTRY.discard(header, args.epoch, |owner| {
+                registry().discard(header, args.epoch, |owner| {
                     owner.bundle == bundle && owner.wrapper == wrapper
                 }).ok()?;
             }
@@ -581,7 +623,7 @@ fn retire_bundle(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), Ca
         Some(())
     };
     if retire().is_none() {
-        REGISTRY.invalidate();
+        registry().invalidate();
         return Err(Loss::MissedObservation.into());
     }
     Ok(())
@@ -623,14 +665,15 @@ fn load_stage(capture: &Capture<State>, epoch: u64, wrapper: u64, stage: u8) -> 
         }
         let (ticket, declaration, origin) = {
             let _lookup = PhaseTimer::start(Phase::ShaderBindMiss, epoch);
-            REGISTRY.lookup(header, Some(wrapper), epoch)?
+            registry().lookup(header, Some(wrapper), epoch, capture.mapping())?
         };
         let data = capture.read(header).ok_or(HEADER_READ)?;
         let layout = Layout::decode(header, &data).ok_or(HEADER_READ)?;
         if layout.stage != stage {
             return Err(trace("shader_stage_kind_mismatch", BIND));
         }
-        if layout != declaration.layout || !REGISTRY.current(ticket) {
+        registry().current(ticket, crate::mem::MAP_GEN.load(Ordering::Acquire))?;
+        if layout != declaration.layout {
             return Err(GENERATION);
         }
         Ok(Some((Bound {
@@ -749,9 +792,9 @@ fn bind(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), CaptureFail
 }
 
 pub(super) fn take_modifier(epoch: u64, cb: u64, mapping: u64) -> Option<u64> {
-    SELECTION.take().and_then(|(selected_cb, selected_mapping, ticket, value)| {
-        (selected_cb == cb && selected_mapping == mapping && ticket.epoch == epoch
-            && REGISTRY.current(ticket)).then_some(value)
+    SELECTION.take().and_then(|(selected_epoch, selected_cb, selected_mapping, ticket, value)| {
+        (selected_cb == cb && selected_mapping == mapping && selected_epoch == epoch
+            && registry().current(ticket, mapping).is_ok()).then_some(value)
     })
 }
 
@@ -759,12 +802,12 @@ fn slot_index(slot: u64) -> usize {
     ((slot >> 4) as usize) % 16
 }
 
-fn slot_update(args: &HookArgs<'_>, _: &Capture<State>) -> Result<(), CaptureFailure> {
+fn slot_update(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), CaptureFailure> {
     let slot = args.gpr(3);
     let header = args.gpr(14);
-    let ticket = REGISTRY.lookup(header, None, args.epoch).ok().map(|(ticket, _, _)| ticket);
+    let ticket = registry().lookup(header, None, args.epoch, capture.mapping()).ok().map(|(ticket, _, _)| ticket);
     let mut slots = SLOT_UPDATES.get();
-    slots[slot_index(slot)] = ticket.map(|ticket| (slot, ticket));
+    slots[slot_index(slot)] = ticket.map(|ticket| (args.epoch, slot, ticket));
     SLOT_UPDATES.set(slots);
     Ok(())
 }
@@ -779,13 +822,15 @@ fn issue_selection(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), 
         let slot = args.gpr(0);
         let cb = args.gpr(3).checked_sub(CB_STAGES)?;
         let header = u64::from_le_bytes(capture.read(slot)?);
-        let (saved_slot, ticket) = SLOT_UPDATES.get()[slot_index(slot)]?;
-        if saved_slot != slot || ticket.header != header || ticket.epoch != args.epoch || !REGISTRY.current(ticket) {
+        let (saved_epoch, saved_slot, ticket) = SLOT_UPDATES.get()[slot_index(slot)]?;
+        if saved_epoch != args.epoch || saved_slot != slot || ticket.header != header
+            || registry().current(ticket, capture.mapping()).is_err()
+        {
             return None;
         }
         let specials = u64::from_le_bytes(capture.read(header.checked_add(0x28)?)?);
         let modifier = u64::from_le_bytes(capture.read(specials.checked_add(0x18)?)?);
-        Some((cb, capture.mapping(), ticket, modifier))
+        Some((args.epoch, cb, capture.mapping(), ticket, modifier))
     };
     SELECTION.set(selection());
     Ok(())
@@ -838,7 +883,9 @@ pub(super) const CALLERS: &[Fingerprint] = &[
 ];
 
 // The group uses statically initialized storage.
-pub(super) fn install() {}
+pub(super) fn install() {
+    REGISTRY.get_or_init(Registry::new);
+}
 
 pub(super) fn capture(
     site: &ReaderSite<State>, args: &HookArgs<'_>, capture: &Capture<State>,
@@ -919,8 +966,12 @@ pub(super) fn project(
     let stage = if pixel { ShaderStage::Pixel } else { ShaderStage::Vertex };
     let binding = if pixel { state.pixel } else { state.vertex };
     let bound = match binding {
-        FieldState::Read(Some(bound)) if REGISTRY.current(bound.ticket) => bound,
-        FieldState::Read(Some(_)) => return FieldState::Unreadable(GENERATION),
+        FieldState::Read(Some(bound)) => {
+            if let Err(why) = registry().current(bound.ticket, crate::mem::MAP_GEN.load(Ordering::Acquire)) {
+                return FieldState::Unreadable(why);
+            }
+            bound
+        }
         FieldState::Read(None) if name == "stage.pixel" => return FieldState::Read(Value::Stage(None)),
         FieldState::Read(None) => return unreadable("no_bound_shader_stage", field.next_rva),
         FieldState::Unreadable(why) => return optional_reason(why),
@@ -948,7 +999,7 @@ pub(super) fn project(
         "spec.pixel.interpolation" => {
             let proved_vertex = state.bind_at > member.entry.sequence
                 && matches!(state.selected, FieldState::Read(()))
-                && matches!(state.vertex, FieldState::Read(Some(v)) if REGISTRY.current(v.ticket));
+                && matches!(state.vertex, FieldState::Read(Some(v)) if registry().current(v.ticket, crate::mem::MAP_GEN.load(Ordering::Acquire)).is_ok());
             match state.interpolation.filter(|_| proved_vertex) {
                 Some(value) => FieldState::Read(Value::Interpolation(value)),
                 None => unreadable("shader_semantic_pair_unproved", BIND),
@@ -1175,7 +1226,7 @@ mod tests {
     const ORIGIN: ProgramOrigin = ProgramOrigin { header: H, from: 1, through: 2 };
 
     fn creation(epoch: u64) -> Creation {
-        Creation { header: H, wrapper: 0x8000, code: A, bundle: 0x9000, frame: 0xa000, epoch, start: 1 }
+        Creation { header: H, wrapper: 0x8000, code: A, bundle: 0x9000, frame: 0xa000, epoch, mapping: 7, start: 1 }
     }
 
     fn bound(ticket: Ticket, declaration: Declaration) -> Bound {
@@ -1188,37 +1239,39 @@ mod tests {
     #[test]
     fn recreation_retires_only_the_matching_generation() {
         let book = Registry::<4>::new();
-        let first = creation(1);
-        let old = book.begin(first).unwrap();
+        let first = creation(REGISTRATION_GENERATION);
+        let old = book.begin(first, |_| {}).unwrap();
         let original = Header::new(VERTEX).decode().unwrap();
-        assert_eq!(book.lookup(H, Some(first.wrapper), 1).unwrap_err().reason, "shader_create_incomplete");
+        assert_eq!(book.lookup(H, Some(first.wrapper), 1, 7).unwrap_err().reason, "shader_create_incomplete");
         book.publish(old, Ok((original, ORIGIN))).unwrap();
-        assert!(book.current(old));
-        assert_eq!(book.lookup(H, Some(first.wrapper), 1).unwrap(), (old, original, ORIGIN));
-        assert_eq!(book.lookup(H, Some(first.wrapper), 2).unwrap_err().reason, "unknown_since_enable");
-        let other = book.begin(Creation { header: H + 0x100, wrapper: first.wrapper + 16, ..first }).unwrap();
+        assert!(book.current(old, 7).is_ok());
+        assert_eq!(book.lookup(H, Some(first.wrapper), 1, 7).unwrap(), (old, original, ORIGIN));
+        assert_eq!(book.lookup(H, Some(first.wrapper), 2, 7).unwrap(), (old, original, ORIGIN));
+        assert_eq!(book.lookup(H, Some(first.wrapper), 2, 8).unwrap_err(), REMAPPED);
+        let other = book.begin(Creation { header: H + 0x100, wrapper: first.wrapper + 16, ..first }, |_| {}).unwrap();
         book.publish(other, Err(HEADER_READ)).unwrap();
-        assert!(!book.discard(H, 1, |owner| owner.bundle == first.bundle + 16).unwrap());
-        assert!(book.current(old));
-        assert!(book.discard(H, 1, |owner| owner.wrapper == first.wrapper && owner.bundle == first.bundle).unwrap());
-        assert!(!book.current(old));
-        assert!(book.current(other));
+        assert!(!book.discard(H, REGISTRATION_GENERATION, |owner| owner.bundle == first.bundle + 16).unwrap());
+        assert!(book.current(old, 7).is_ok());
+        assert!(book.discard(H, REGISTRATION_GENERATION, |owner| owner.wrapper == first.wrapper && owner.bundle == first.bundle).unwrap());
+        assert!(book.current(old, 7).is_err());
+        assert!(book.current(other, 7).is_ok());
+        assert_eq!(book.lookup(H, Some(first.wrapper), 2, 7).unwrap_err(), RETIRED);
 
-        let new = book.begin(first).unwrap();
+        let new = book.begin(first, |_| {}).unwrap();
         let mut header = Header::new(VERTEX);
         header.ptr(SPECIALS + 0x18, (7 << 19) | 4);
         let updated = header.decode().unwrap();
         assert_ne!(old.generation, new.generation);
         assert_eq!(book.publish(old, Ok((original, ORIGIN))), Err(Loss::Generation));
         book.publish(new, Ok((updated, ORIGIN))).unwrap();
-        assert_eq!(book.lookup(H, Some(first.wrapper), 1).unwrap(), (new, updated, ORIGIN));
+        assert_eq!(book.lookup(H, Some(first.wrapper), 1, 7).unwrap(), (new, updated, ORIGIN));
         assert_eq!(
             rebind(Some(H), FieldState::Read(Some(bound(old, original))), FieldState::Read(Some(bound(new, updated)))),
             FieldState::Unreadable(SLOT_INHERITED),
         );
-        assert!(book.current(new));
-        assert!(!book.current(old));
-        assert!(book.current(other));
+        assert!(book.current(new, 7).is_ok());
+        assert!(book.current(old, 7).is_err());
+        assert!(book.current(other, 7).is_ok());
     }
 
     #[test]

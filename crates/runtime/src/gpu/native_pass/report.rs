@@ -567,6 +567,9 @@ pub(in crate::gpu) fn capture_cut(sequence: u64) {
     if readers::proof::active() == epoch & EPOCH_NUMBER {
         readers::proof::cut(epoch & EPOCH_NUMBER, sequence);
     }
+    if last != 0 && (sequence == first || sequence == last) {
+        readers::capture_registration(epoch & EPOCH_NUMBER, sequence == last);
+    }
     if sequence == last {
         super::statefn::end(epoch & EPOCH_NUMBER);
         super::span::fam2::rows::end(epoch & EPOCH_NUMBER);
@@ -604,7 +607,7 @@ pub(in crate::gpu) fn capture_cut(sequence: u64) {
             WALK_CLOSE_EPOCH_MISMATCH.load(Ordering::Relaxed),
         ]);
     }
-    if last != 0 && sequence == FIRST.load(Ordering::Relaxed) && legacy[4] == 1 && epoch & NO_LEGACY_TIMING == 0 {
+    if last != 0 && sequence == first && legacy[4] == 1 && epoch & NO_LEGACY_TIMING == 0 {
         cost::start_diversions(epoch & EPOCH_NUMBER);
     }
 }
@@ -638,7 +641,10 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
         if window.level != 0 {
             hook_stack::render(&mut hook_rows, window.label, window.epoch as u32);
         }
-        crate::info!("{result}{hook_rows}");
+        let mut registration = String::new();
+        readers::render_registration_load(&mut registration);
+        readers::render_registration(&mut registration, window.label, window.epoch, window.intervals);
+        crate::info!("{result}{hook_rows}{registration}");
         if window.draw_sites {
             let mut rows = String::new();
             draw_sites::render(window.label, window.epoch, window.intervals, &mut rows);

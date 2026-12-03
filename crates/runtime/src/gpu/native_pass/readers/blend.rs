@@ -1,9 +1,10 @@
 //! Class 1 blend state from the title's semantic constructors and setters.
 use std::cell::UnsafeCell;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
 
 use super::super::{game::TraceId, span, tables};
-use super::sites::{Abi, Fingerprint, HookArgs};
+use super::sites::{self, Abi, Fingerprint, HookArgs, REGISTRATION_GENERATION};
 use super::types::{Capture, CaptureFailure, Field, FieldState, FrozenMember, LowerLeaf, ReaderSite, Source, Value};
 use super::Loss;
 
@@ -59,7 +60,7 @@ pub(super) static CALLERS: &[Fingerprint] = &[
     fingerprint(0xa83931, 72, 0x38c7abe8a2234553),
     fingerprint(0xa86010, 59, 0xf7a577ea518e541c),
     fingerprint(0xa843d0, 219, 0x944adaa98e7ce463),
-    fingerprint(0x25106e8, 32, 0xc8ba8a8a3677d75c),
+    fingerprint(0x25106e8, 32, 0x04764fafbdaec3cd),
     fingerprint(0xa84de0, 203, 0x887e173038f30c25),
     fingerprint(0x91165a, 4, 0xe115316e27202d97),
     fingerprint(0x911846, 4, 0xe115516e272063f7),
@@ -69,8 +70,10 @@ pub(super) static CALLERS: &[Fingerprint] = &[
     fingerprint(FIVE, 701, 0xc8e3cbba84181b77),
 ];
 
-// The group uses statically initialized storage.
-pub(super) fn install() {}
+pub(super) fn install() {
+    PRESETS.get_or_init(Receipts::new);
+    MATERIALS.get_or_init(Receipts::new);
+}
 
 pub(super) fn capture(
     site: &ReaderSite<State>, args: &HookArgs<'_>, capture: &Capture<State>,
@@ -83,11 +86,11 @@ pub(super) fn capture(
         // They cannot change encoder state that a setter already copied.
         if matches!(failure.reason, Loss::Generation | Loss::Mapping | Loss::MissedObservation) {
             match args.site {
-                MATERIAL_LOAD | MATERIAL_UPDATE | LOAD_DONE | UPDATE_DONE => MATERIALS.invalidate(),
-                PRESETS_DONE => PRESETS.invalidate(),
+                MATERIAL_LOAD | MATERIAL_UPDATE | LOAD_DONE | UPDATE_DONE => materials().invalidate(),
+                PRESETS_DONE => presets().invalidate(),
                 _ => {
-                    PRESETS.invalidate();
-                    MATERIALS.invalidate();
+                    presets().invalidate();
+                    materials().invalidate();
                 }
             }
         }
@@ -133,6 +136,7 @@ enum Gap {
     BeforeCapture,
     Publication,
     Invalidated,
+    Remapped,
     Publisher,
     SelectorRead,
     SelectorEncoding,
@@ -149,6 +153,7 @@ impl Gap {
             Self::BeforeCapture => "unknown_since_enable",
             Self::Publication => "blend_publication_incomplete",
             Self::Invalidated => "blend_receipt_lost",
+            Self::Remapped => "blend_receipt_mapping_lifetime",
             Self::Publisher => "blend_publisher_order_unproved",
             Self::SelectorRead => "material_blend_selectors_unreadable",
             Self::SelectorEncoding => "blend_constructor_selector_encoding",
@@ -263,10 +268,10 @@ struct Stamp {
 }
 
 impl Stamp {
-    fn capture(args: &HookArgs<'_>) -> Self {
+    fn capture(args: &HookArgs<'_>, mapping: u64) -> Self {
         Self {
             epoch: args.epoch,
-            mapping: crate::mem::MAP_GEN.load(Acquire),
+            mapping,
             producer: span::producer().unwrap_or_default(),
         }
     }
@@ -325,15 +330,15 @@ impl ReceiptSlot {
 }
 
 struct Receipts<const N: usize> {
-    slots: [ReceiptSlot; N],
+    slots: Box<[ReceiptSlot]>,
     generation: AtomicU64,
     loss: AtomicU64,
 }
 
 impl<const N: usize> Receipts<N> {
-    const fn new() -> Self {
+    fn new() -> Self {
         Self {
-            slots: [const { ReceiptSlot::new() }; N],
+            slots: (0..N).map(|_| ReceiptSlot::new()).collect(),
             generation: AtomicU64::new(1),
             loss: AtomicU64::new(0),
         }
@@ -356,7 +361,10 @@ impl<const N: usize> Receipts<N> {
         })
     }
 
-    fn stage(&self, address: u64, stamp: Stamp, recipe: Result<Recipe, Gap>, phase: Phase) -> Result<(), Loss> {
+    fn stage(
+        &self, address: u64, stamp: Stamp, recipe: Result<Recipe, Gap>, phase: Phase,
+        inserted: impl FnOnce(bool),
+    ) -> Result<(), Loss> {
         self.edit(address, |slot| {
             let loss = self.loss.load(Acquire);
             if let Some(old) = slot {
@@ -375,6 +383,7 @@ impl<const N: usize> Receipts<N> {
                     }
                 }
             }
+            inserted(slot.is_none());
             let generation = self.generation.fetch_add(1, Relaxed);
             *slot = Some(Receipt { stamp, address, generation, loss, recipe, phase });
             Ok(())
@@ -394,9 +403,23 @@ impl<const N: usize> Receipts<N> {
     fn read(&self, address: u64, stamp: Stamp, selectors: Option<Selectors>) -> Result<(u64, Result<Recipe, Gap>), Gap> {
         self.slot(address).access(|slot| {
             let entry = slot.as_ref().filter(|entry| {
-                entry.address == address && entry.stamp.epoch == stamp.epoch
+                entry.address == address
             }).ok_or(Gap::BeforeCapture)?;
-            if entry.loss != self.loss.load(Acquire) || entry.stamp.mapping != stamp.mapping {
+            let registered = entry.stamp.epoch == REGISTRATION_GENERATION;
+            let key = super::types::ReceiptKey { generation: entry.stamp.epoch, mapping: entry.stamp.mapping };
+            if !key.reaches(stamp.epoch) {
+                if registered { sites::registration_stale(); }
+                return Err(Gap::BeforeCapture);
+            }
+            if entry.stamp.mapping != stamp.mapping {
+                if registered {
+                    sites::registration_remap();
+                    return Err(Gap::Remapped);
+                }
+                return Err(Gap::Invalidated);
+            }
+            if entry.loss != self.loss.load(Acquire) {
+                if registered { sites::registration_stale(); }
                 return Err(Gap::Invalidated);
             }
             if entry.stamp.producer != stamp.producer || stamp.producer == 0 {
@@ -412,8 +435,19 @@ impl<const N: usize> Receipts<N> {
     }
 }
 
-static PRESETS: Receipts<128> = Receipts::new();
-static MATERIALS: Receipts<4096> = Receipts::new();
+const PRESET_SLOTS: usize = 128;
+const MATERIAL_SLOTS: usize = 4096;
+pub(super) const REGISTRATION_CAPACITY: usize = PRESET_SLOTS + MATERIAL_SLOTS;
+static PRESETS: OnceLock<Receipts<PRESET_SLOTS>> = OnceLock::new();
+static MATERIALS: OnceLock<Receipts<MATERIAL_SLOTS>> = OnceLock::new();
+
+fn presets() -> &'static Receipts<PRESET_SLOTS> {
+    PRESETS.get().expect("blend preset receipts installed")
+}
+
+fn materials() -> &'static Receipts<MATERIAL_SLOTS> {
+    MATERIALS.get().expect("blend material receipts installed")
+}
 
 fn dword(bytes: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
@@ -475,7 +509,7 @@ fn constructor_args(args: &HookArgs<'_>, capture: &Capture<State>, rsp: u64) -> 
 }
 
 fn construct(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), CaptureFailure> {
-    let stamp = Stamp::capture(args);
+    let stamp = Stamp::capture(args, capture.mapping());
     let rsp = args.entry_rsp().ok_or(Loss::Mapping)?;
     let caller = return_rva(capture, rsp, 0).ok_or(Loss::Mapping)?;
     let recipe = constructor_args(args, capture, rsp);
@@ -487,7 +521,7 @@ fn construct(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), Captur
             _ => return Err(Loss::MissedObservation.into()),
         };
         let address = material.checked_add(MATERIAL_RECORD).ok_or(Loss::Mapping)?;
-        MATERIALS.pending(address, stamp, |entry| {
+        materials().pending(address, stamp, |entry| {
             let Phase::Material { separate_mask: Some(expected), .. } = entry.phase else {
                 return Err(Loss::Generation);
             };
@@ -506,20 +540,21 @@ fn construct(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), Captur
         } else {
             recipe
         };
-        PRESETS.stage(address, stamp, recipe, Phase::Preset { renderer })?;
+        presets().stage(address, stamp, recipe, Phase::Preset { renderer }, |added| args.registered(1, added))?;
     }
     Ok(())
 }
 
-fn publish_presets(args: &HookArgs<'_>, _: &Capture<State>) -> Result<(), CaptureFailure> {
-    let stamp = Stamp::capture(args);
+fn publish_presets(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), CaptureFailure> {
+    let stamp = Stamp::capture(args, capture.mapping());
     let renderer = args.gpr(3);
     let mut result = Ok(());
     for &(_, offset, _) in PRESET_RETURNS {
         let address = renderer.checked_add(offset).ok_or(Loss::Mapping)?;
-        let publish = PRESETS.pending(address, stamp, |entry| {
+        let publish = presets().pending(address, stamp, |entry| {
             if matches!(entry.phase, Phase::Preset { renderer: owner } if owner == renderer) {
                 entry.phase = Phase::Published { selectors: None };
+                args.registered(1, false);
                 Ok(())
             } else {
                 Err(Loss::Generation)
@@ -549,7 +584,7 @@ fn preset(kind: Selectors, flags: u32) -> Option<u64> {
 }
 
 fn stage_material(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), CaptureFailure> {
-    let stamp = Stamp::capture(args);
+    let stamp = Stamp::capture(args, capture.mapping());
     let load = args.site == MATERIAL_LOAD;
     let material = args.gpr(if load { 3 } else { 13 });
     let frame = args.gpr(5);
@@ -580,19 +615,20 @@ fn stage_material(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), C
         let renderer = read_at(capture, crate::jobidle::image_base(), RENDERER_PTR)
             .map(u64::from_le_bytes).filter(|&renderer| renderer != 0).ok_or(Gap::ConstructorDestination)?;
         let address = renderer.checked_add(offset).ok_or(Gap::ConstructorDestination)?;
-        let (generation, recipe) = PRESETS.read(address, stamp, None)?;
+        let (generation, recipe) = presets().read(address, stamp, None)?;
         source = Some((address, generation));
         recipe
     })();
-    MATERIALS.stage(address, stamp, recipe, Phase::Material { frame, selectors, separate_mask, source })?;
+    materials().stage(address, stamp, recipe, Phase::Material { frame, selectors, separate_mask, source },
+        |added| args.registered(1, added))?;
     Ok(())
 }
 
-fn publish_material(args: &HookArgs<'_>, _: &Capture<State>) -> Result<(), CaptureFailure> {
-    let stamp = Stamp::capture(args);
+fn publish_material(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), CaptureFailure> {
+    let stamp = Stamp::capture(args, capture.mapping());
     let material = args.gpr(if args.site == LOAD_DONE { 3 } else { 13 });
     let address = material.checked_add(MATERIAL_RECORD).ok_or(Loss::Mapping)?;
-    MATERIALS.pending(address, stamp, |entry| {
+    materials().pending(address, stamp, |entry| {
         let Phase::Material { frame, selectors, source, .. } = entry.phase else {
             return Err(Loss::Generation);
         };
@@ -600,11 +636,12 @@ fn publish_material(args: &HookArgs<'_>, _: &Capture<State>) -> Result<(), Captu
             return Err(Loss::Generation);
         }
         if let Some((source, generation)) = source
-            && !PRESETS.read(source, stamp, None).is_ok_and(|(current, _)| current == generation)
+            && !presets().read(source, stamp, None).is_ok_and(|(current, _)| current == generation)
         {
             entry.recipe = Err(Gap::Publication);
         }
         entry.phase = Phase::Published { selectors };
+        args.registered(1, false);
         Ok(())
     })?;
     Ok(())
@@ -655,15 +692,15 @@ fn selection(
 
 fn apply_setter(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), CaptureFailure> {
     let five = args.site == FIVE_SET;
-    let stamp = Stamp::capture(args);
+    let stamp = Stamp::capture(args, capture.mapping());
     let address = args.gpr(6);
     let mask = read_at(capture, address, if five { 0x28 } else { 8 }).map(u32::from_le_bytes);
     let (mut selected, source) = selection(args, capture, address, five);
     let receipt = source.and_then(|()| {
         if selected.branch == Branch::Material {
-            MATERIALS.read(selected.address, stamp, selected.selectors)
+            materials().read(selected.address, stamp, selected.selectors)
         } else {
-            PRESETS.read(selected.address, stamp, None)
+            presets().read(selected.address, stamp, None)
         }
     });
     let recipe = receipt.and_then(|(generation, recipe)| {
@@ -753,6 +790,21 @@ fn project_state(field: &Field, state: Option<&State>) -> FieldState<Value> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn selector_jump_table_fingerprint_matches_the_title() {
+        // Eight little-endian rel32 entries from the read-only table.
+        let entries = [
+            0xfe573d13u32, 0xfe573da5, 0xfe573d7b, 0xfe573d01,
+            0xfe573d8d, 0xfe573d25, 0xfe573d3d, 0xfe573d01,
+        ];
+        let bytes: [u8; 32] = std::array::from_fn(|i| entries[i / 4].to_le_bytes()[i % 4]);
+        let fingerprint = CALLERS.iter().find(|item| item.rva == 0x25106e8).unwrap();
+        assert_eq!(fingerprint.len, bytes.len());
+        let measured = crate::titlefix::fnv1a(&bytes);
+        assert_eq!(fingerprint.hash, measured);
+        assert_ne!(measured, 0xc8ba8a8a3677d75c);
+    }
+
     fn selected(five: bool) -> Selection {
         Selection {
             address: 0x1000, material: None, technique: None, selectors: None,
@@ -815,7 +867,7 @@ mod tests {
         let publish = |selectors, recipe| {
             receipts.stage(address, stamp, Ok(recipe), Phase::Material {
                 frame: 10, selectors, separate_mask: None, source: None,
-            }).unwrap();
+            }, |_| {}).unwrap();
             assert_eq!(receipts.read(address, stamp, selectors).unwrap_err(), Gap::Publication);
             receipts.pending(address, stamp, |entry| {
                 entry.phase = Phase::Published { selectors };
@@ -867,12 +919,12 @@ mod tests {
         let address = 0x54b8;
         let phase = Phase::Published { selectors: None };
         let recipe = Ok(Recipe::broadcast(control([0, 1, 0], [0, 1, 0], false), 7));
-        receipts.stage(address, stamp, recipe, phase).unwrap();
+        receipts.stage(address, stamp, recipe, phase, |_| {}).unwrap();
         let other = Stamp { producer: 4, ..stamp };
         assert_eq!(receipts.read(address, other, None).unwrap_err(), Gap::Publisher);
-        assert_eq!(receipts.stage(address, other, recipe, phase), Err(Loss::Writer));
+        assert_eq!(receipts.stage(address, other, recipe, phase, |_| {}), Err(Loss::Writer));
         assert_eq!(receipts.read(address, stamp, None).unwrap_err(), Gap::Publisher);
-        assert_eq!(receipts.stage(address, stamp, recipe, phase), Err(Loss::Writer));
+        assert_eq!(receipts.stage(address, stamp, recipe, phase, |_| {}), Err(Loss::Writer));
     }
 
     #[test]
@@ -882,7 +934,7 @@ mod tests {
         let address = 0x54b8;
         let phase = Phase::Published { selectors: None };
         let row = control([0, 4, 5], [0, 4, 5], false);
-        receipts.stage(address, stamp, Ok(Recipe::broadcast(row, 7)), phase).unwrap();
+        receipts.stage(address, stamp, Ok(Recipe::broadcast(row, 7)), phase, |_| {}).unwrap();
         let mut state = State::default();
         state.apply(false, receipts.read(address, stamp, None).unwrap().1, Some(7), selected(false));
         receipts.invalidate();

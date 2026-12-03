@@ -25,6 +25,7 @@ const RETURN_RVA: u64 = 0xadbefa;
 const RECORD_BYTES: usize = INDEXED_INDIRECT_BYTES as usize;
 const ADDRESS_MASK: u64 = (1 << 48) - 1;
 const PUBLICATION_SLOTS: usize = 4096;
+pub(super) const REGISTRATION_CAPACITY: usize = 2 * PUBLICATION_SLOTS;
 // 16 MiB of payload, reserved at install. A section larger than one
 // slot is refused before its source is read.
 pub(in crate::gpu::native_pass) const COPY_CAPACITY: usize = 4096;
@@ -264,13 +265,14 @@ pub(in crate::gpu::native_pass) enum Failure {
     NoRange,
     NoWitness,
     OtherRange,
+    Remapped,
 }
 
 impl Failure {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::Read, Self::Bounds, Self::Generation, Self::Busy, Self::Capacity,
         Self::NoAllocation, Self::NoPublication, Self::Retired, Self::NoRange,
-        Self::NoWitness, Self::OtherRange,
+        Self::NoWitness, Self::OtherRange, Self::Remapped,
     ];
 
     pub(in crate::gpu::native_pass) fn name(self) -> &'static str {
@@ -286,6 +288,7 @@ impl Failure {
             Self::NoRange => "draw_range_unobserved",
             Self::NoWitness => "joined_raw_words_unavailable",
             Self::OtherRange => "joined_record_address_changed",
+            Self::Remapped => "publication_mapping_lifetime",
         }
     }
 
@@ -437,7 +440,7 @@ impl Publications {
     }
 
     fn store(
-        &self, section: u64, epoch: u64,
+        &self, section: u64, epoch: u64, stats: Option<&HookArgs<'_>>,
         capture: impl FnOnce(&mut [u8]) -> Result<Publication, Failure>,
     ) -> Result<Publication, Failure> {
         self.slot(section).try_update(|slot| {
@@ -448,10 +451,17 @@ impl Publications {
                 return Err(Failure::Capacity);
             }
             // A failed replacement cannot reuse the previous data.
-            slot.current = None;
-            let publication = capture(&mut slot.bytes)?;
+            let replaced = slot.current.take().is_some();
+            let publication = capture(&mut slot.bytes).inspect_err(|_| {
+                if replaced && stats.is_some() {
+                    sites::remove_registration_entry();
+                }
+            })?;
             slot.current = Some(publication);
             slot.retired = None;
+            if let Some(args) = stats {
+                args.registered(1, !replaced);
+            }
             Ok(publication)
         }).unwrap_or_else(|| {
             self.lost_epoch.fetch_max(epoch, Ordering::Release);
@@ -459,48 +469,69 @@ impl Publications {
         })
     }
 
-    fn draw_range(&self, epoch: u64, mapping: u64, section: u64, base: u64, count: u16) -> DrawRange {
-        if self.lost_epoch.load(Ordering::Acquire) == epoch {
-            return Err(Failure::Generation);
+    fn invalidate_section(&self, section: u64, epoch: u64) {
+        if self.slot(section).try_update(|slot| {
+            if slot.current.is_some_and(|id| id.section == section && id.allocation.epoch == epoch) {
+                slot.current = None;
+                sites::remove_registration_entry();
+            }
+        }).is_none() {
+            self.lost_epoch.fetch_max(epoch, Ordering::Release);
         }
-        self.slot(section).try_update(|slot| {
-            if slot.retired == Some((epoch, section, base)) {
-                return Err(Failure::Retired);
-            }
-            let id = slot.current.ok_or(Failure::NoPublication)?;
-            if id.section != section || id.allocation.epoch != epoch {
-                return Err(Failure::NoPublication);
-            }
-            if id.allocation.base != base || id.allocation.mapping != mapping || id.count != count {
-                return Err(Failure::Generation);
-            }
-            Ok(id)
-        }).ok_or(Failure::Busy)?
     }
 
-    fn retire(&self, epoch: u64, section: u64, base: u64) -> Result<bool, Failure> {
+    fn draw_range(&self, epoch: u64, mapping: u64, section: u64, base: u64, count: u16) -> DrawRange {
+        let generation = sites::REGISTRATION_GENERATION;
+        let result = (|| {
+            if !sites::registration_reaches(epoch) || self.lost_epoch.load(Ordering::Acquire) == generation {
+                return Err(Failure::Generation);
+            }
+            self.slot(section).try_update(|slot| {
+                if slot.retired == Some((generation, section, base)) {
+                    return Err(Failure::Retired);
+                }
+                let id = slot.current.filter(|id| id.section == section).ok_or(Failure::NoPublication)?;
+                if id.allocation.mapping != mapping {
+                    return Err(Failure::Remapped);
+                }
+                if id.allocation.epoch != generation || id.allocation.base != base || id.count != count {
+                    return Err(Failure::Generation);
+                }
+                Ok(id)
+            }).ok_or(Failure::Busy)?
+        })();
+        result.inspect_err(|&reason| note_registration_refusal(reason))
+    }
+
+    fn retire(&self, epoch: u64, section: u64, base: u64, count: bool) -> Result<bool, Failure> {
         self.slot(section).try_update(|slot| {
             if slot.current.is_some_and(|p| p.allocation.epoch > epoch) {
                 return Err(Failure::Generation);
             }
-            let retired = slot.current.is_some_and(|p| {
-                p.section == section && p.allocation.epoch == epoch && p.allocation.base == base
-            });
-            if retired {
+            let retiring = slot.current.filter(|id| id.section == section && id.allocation.epoch == epoch);
+            if let Some(id) = retiring {
                 slot.current = None;
-            }
-            if retired || slot.current.is_none_or(|p| p.allocation.epoch < epoch || p.section == section) {
+                slot.retired = Some((epoch, section, id.allocation.base));
+                if count {
+                    sites::remove_registration_entry();
+                }
+            } else if slot.current.is_none_or(|p| p.allocation.epoch < epoch || p.section == section) {
                 slot.retired = Some((epoch, section, base));
             }
-            Ok(retired)
+            Ok(retiring.is_some())
         }).unwrap_or_else(|| {
             self.lost_epoch.fetch_max(epoch, Ordering::Release);
             Err(Failure::Busy)
         })
     }
 
-    fn record(&self, id: Publication, bit: u16) -> Result<RecordCopy, Failure> {
-        if self.lost_epoch.load(Ordering::Acquire) == id.allocation.epoch {
+    fn record(&self, id: Publication, bit: u16, mapping: u64) -> Result<RecordCopy, Failure> {
+        if id.allocation.mapping != mapping {
+            return Err(Failure::Remapped);
+        }
+        if id.allocation.epoch != sites::REGISTRATION_GENERATION
+            || self.lost_epoch.load(Ordering::Acquire) == id.allocation.epoch
+        {
             return Err(Failure::Generation);
         }
         self.slot(id.section).try_update(|slot| {
@@ -518,6 +549,14 @@ impl Publications {
             let words = std::array::from_fn(|i| u32::from_le_bytes(bytes[4 * i..][..4].try_into().unwrap()));
             Ok(RecordCopy { base: id.allocation.base, words, reaching: id })
         }).ok_or(Failure::Busy)?
+    }
+}
+
+fn note_registration_refusal(reason: Failure) {
+    match reason {
+        Failure::Generation | Failure::Retired => sites::registration_stale(),
+        Failure::Remapped => sites::registration_remap(),
+        _ => {}
     }
 }
 
@@ -568,31 +607,46 @@ fn capture_allocation(args: &HookArgs<'_>, reader: &Capture<State>) -> Result<()
     let allocation = size.map(|size| Allocation {
         scratch, base, epoch, mapping: size.mapping, generation: book.generation(), count: size.count,
     });
-    if book.allocation(scratch).try_update(|slot| {
-        if slot.is_none_or(|previous| previous.epoch <= epoch) {
-            *slot = allocation;
+    book.allocation(scratch).try_update(|slot| {
+        if slot.is_some_and(|prior| prior.mapping > reader.mapping()) {
+            return Err(Loss::Mapping);
         }
-    }).is_none() {
+        if slot.is_some_and(|prior| prior.scratch != scratch && prior.mapping == reader.mapping()) {
+            return Err(Loss::Full);
+        }
+        match (slot.is_some(), allocation.is_some()) {
+            (false, true) => args.registered(1, true),
+            (true, false) => sites::remove_registration_entry(),
+            (true, true) => args.registered(1, false),
+            (false, false) => {}
+        }
+        *slot = allocation;
+        Ok(())
+    }).unwrap_or_else(|| {
         book.lost_epoch.fetch_max(epoch, Ordering::Release);
-    }
+        Err(Loss::Busy)
+    })?;
     Ok(())
 }
 
 fn capture_publication(args: &HookArgs<'_>, reader: &Capture<State>) -> Result<(), CaptureFailure> {
     let Some(book) = PUBLICATIONS.get() else { return Ok(()); };
     let epoch = args.epoch;
+    let window = sites::epoch_relaxed();
     let caller = args.entry_rsp().and_then(|at| reader.read(at)).map(u64::from_le_bytes);
     let image = crate::jobidle::image_base();
     if caller.is_none() {
         book.lost_epoch.fetch_max(epoch, Ordering::Release);
-        failed(&PUBLICATION_FAILURES, epoch, Failure::Read);
-        return Ok(());
-    }
-    if image == 0 || caller.and_then(|at| at.checked_sub(image)) != Some(RETURN_RVA) {
+        failed(&PUBLICATION_FAILURES, window, Failure::Read);
         return Ok(());
     }
     let section = args.gpr(6);
-    let publication = book.store(section, epoch, |target| {
+    if image == 0 || caller.and_then(|at| at.checked_sub(image)) != Some(RETURN_RVA) {
+        // The section stores have already run at this site.
+        book.invalidate_section(section, epoch);
+        return Ok(());
+    }
+    let publication = book.store(section, epoch, Some(args), |target| {
         let read = |address, offset| -> Result<u64, Failure> {
             checked_address(address, offset).and_then(|at| reader.read::<8>(at))
                 .map(u64::from_le_bytes).ok_or(Failure::Read)
@@ -605,37 +659,45 @@ fn capture_publication(args: &HookArgs<'_>, reader: &Capture<State>) -> Result<(
         let scratch = read(builder, 8)?;
         let base = read(section, 0x40)? & ADDRESS_MASK;
         let allocation = book.allocation(scratch).try_update(|slot| {
-            let allocation = slot.filter(|p| p.scratch == scratch && p.epoch == epoch
-                && p.base == base && p.mapping == reader.mapping())?;
+            let allocation = slot.filter(|p| p.scratch == scratch && p.epoch == epoch && p.base == base)
+                .ok_or(Failure::NoAllocation)?;
+            if allocation.mapping != reader.mapping() {
+                return Err(Failure::Remapped);
+            }
             *slot = None;
-            Some(allocation)
-        }).ok_or(Failure::Busy)?.ok_or(Failure::NoAllocation)?;
+            sites::remove_registration_entry();
+            Ok(allocation)
+        }).ok_or(Failure::Busy)??;
         let count_now = count(args.gpr(14), 0x50)?;
         let size = usize::from(count_now) * RECORD_BYTES;
         if count_now > allocation.count || Range::new(base, size as u64).is_none() {
             return Err(Failure::Bounds);
         }
-        let timed = cost::timed_site(epoch);
+        let timed = cost::timed_site(window);
         if timed {
             // Include valid sections too large to copy so the maximum can size the slot.
-            COPY_RECORDS_MAX.max(epoch, count_now);
+            COPY_RECORDS_MAX.max(window, count_now);
         }
         let target = target.get_mut(..size).ok_or(Failure::Capacity)?;
         let started = timed.then(flightrec::now);
         reader.copy(base, target).ok_or(Failure::Read)?;
         let ticks = started.map(|start| flightrec::now().saturating_sub(start));
-        if sites::epoch() != epoch || crate::mem::MAP_GEN.load(Ordering::Acquire) != reader.mapping() {
-            return Err(Failure::Generation);
+        if crate::mem::MAP_GEN.load(Ordering::Acquire) != reader.mapping() {
+            return Err(Failure::Remapped);
         }
         if let Some(ticks) = ticks {
-            COPY_HITS.add(epoch, 1);
-            COPY_BYTES.add(epoch, size as u64);
-            COPY_TICKS.add(epoch, ticks);
+            COPY_HITS.add(window, 1);
+            COPY_BYTES.add(window, size as u64);
+            COPY_TICKS.add(window, ticks);
         }
         Ok(Publication { section, allocation, generation: book.generation(), count: count_now })
     });
     if let Err(reason) = publication {
-        failed(&PUBLICATION_FAILURES, epoch, reason);
+        if reason == Failure::Capacity {
+            sites::registration_full();
+        }
+        note_registration_refusal(reason);
+        failed(&PUBLICATION_FAILURES, window, reason);
     }
     Ok(())
 }
@@ -669,8 +731,9 @@ fn capture_retirement(args: &HookArgs<'_>, reader: &Capture<State>) -> Result<()
     let section = args.gpr(3);
     let base = checked_address(section, 0x40).and_then(|at| reader.read(at))
         .map(u64::from_le_bytes).map(|address| address & ADDRESS_MASK);
-    match base.map(|base| book.retire(epoch, section, base)) {
-        Some(Ok(true)) if cost::timed_site(epoch) => RETIRED.add(epoch, 1),
+    let window = sites::epoch_relaxed();
+    match base.map(|base| book.retire(epoch, section, base, true)) {
+        Some(Ok(true)) if cost::timed_site(window) => RETIRED.add(window, 1),
         None | Some(Err(_)) => { book.lost_epoch.fetch_max(epoch, Ordering::Release); }
         _ => {}
     }
@@ -695,7 +758,12 @@ fn capture_cull(args: &HookArgs<'_>, _: &Capture<State>) -> Result<(), CaptureFa
 pub(super) fn freeze(epoch: u64, draw: Option<DrawRange>, bit: u16) -> Result<RecordCopy, Failure> {
     let value = draw.ok_or(Failure::NoRange).and_then(|range| {
         let id = range?;
-        PUBLICATIONS.get().ok_or(Failure::NoPublication)?.record(id, bit)
+        let mapping = crate::mem::MAP_GEN.load(Ordering::Acquire);
+        PUBLICATIONS.get().ok_or(Failure::NoPublication)?.record(id, bit, mapping)
+            .and_then(|copy| {
+                (crate::mem::MAP_GEN.load(Ordering::Acquire) == mapping).then_some(copy).ok_or(Failure::Remapped)
+            })
+            .inspect_err(|&reason| note_registration_refusal(reason))
     });
     if let Err(reason) = value {
         failed(&SUBMISSION_FAILURES, epoch, reason);
@@ -881,24 +949,29 @@ mod tests {
     #[test]
     fn copy_freezes_sparse_records_and_refuses_retirement_or_reuse() {
         let book = Publications::new();
-        let allocation = Allocation { scratch: 2, base: 0x4000, epoch: 1, mapping: 7, generation: 1, count: 71 };
+        let allocation = Allocation { scratch: 2, base: 0x4000, epoch: sites::REGISTRATION_GENERATION, mapping: 7, generation: 1, count: 71 };
         let publication = Publication { section: 0x1000, allocation, generation: 2, count: 71 };
-        book.store(publication.section, 1, |bytes| {
+        book.store(publication.section, sites::REGISTRATION_GENERATION, None, |bytes| {
             for (word, output) in [37u32, 1, 10, (-8i32) as u32, 55].into_iter()
                 .zip(bytes[70 * RECORD_BYTES..].chunks_exact_mut(4)) {
                 output.copy_from_slice(&word.to_le_bytes());
             }
             Ok(publication)
         }).unwrap();
-        let reaching = book.draw_range(1, 7, publication.section, 0x4000, 71).unwrap();
+        let reaching = book.draw_range(4, 7, publication.section, 0x4000, 71).unwrap();
         assert_eq!(reaching, publication);
-        let frozen = book.record(reaching, 70).unwrap();
+        assert_eq!(book.draw_range(4, 8, publication.section, 0x4000, 71), Err(Failure::Remapped));
+        assert_eq!(book.record(reaching, 70, 8), Err(Failure::Remapped));
+        let frozen = book.record(reaching, 70, 7).unwrap();
         assert_eq!(frozen.words, [37, 1, 10, (-8i32) as u32, 55]);
-        assert_eq!(book.record(reaching, 71), Err(Failure::Bounds));
-        assert_eq!(book.retire(1, publication.section, 0x4000), Ok(true));
-        assert_eq!(book.record(reaching, 70), Err(Failure::Retired));
-        book.store(publication.section, 1, |_| Ok(Publication { generation: 3, ..publication })).unwrap();
-        assert_eq!(book.record(reaching, 70), Err(Failure::Generation));
+        assert_eq!(book.record(reaching, 71, 7), Err(Failure::Bounds));
+        assert_eq!(book.retire(sites::REGISTRATION_GENERATION, publication.section, 0x4000, false), Ok(true));
+        assert_eq!(book.record(reaching, 70, 7), Err(Failure::Retired));
+        book.store(publication.section, sites::REGISTRATION_GENERATION, None, |_| Ok(Publication { generation: 3, ..publication })).unwrap();
+        assert_eq!(book.record(reaching, 70, 7), Err(Failure::Generation));
+        let replacement = book.draw_range(4, 7, publication.section, 0x4000, 71).unwrap();
+        assert_eq!(book.retire(sites::REGISTRATION_GENERATION, publication.section, 0x5000, false), Ok(true));
+        assert_eq!(book.record(replacement, 70, 7), Err(Failure::Retired));
         assert_eq!(frozen.words[3] as i32, -8);
     }
 

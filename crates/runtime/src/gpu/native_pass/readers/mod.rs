@@ -8,6 +8,7 @@ mod state;
 
 pub(crate) use sites::{install_sites, plan_sites, Plan};
 pub(super) use sites::{arm, end, registry, stop, MAX_EPOCH, MAX_SITES, DEFAULT_OFF, ORDER_ON_DISABLES};
+pub(super) use sites::{capture_registration, render_registration, render_registration_load};
 pub(super) use state::Loss;
 pub(super) use state::{book_counts, fixed_counts, prepare as prepare_book};
 pub(super) use state::{Lifetime, retire};

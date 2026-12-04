@@ -6820,14 +6820,14 @@ impl Cp {
                 "collect: other"
             });
         }
-        let (run, i, from, to, last) = {
+        let (run, i, to, last) = {
             let pr = self.par.as_mut().unwrap();
             let i = pr.next;
             pr.next += 1;
             if pr.sync {
                 self.fence_pending = true;
             }
-            (pr.run.clone(), i, pr.starts[i], if i + 1 < pr.starts.len() { pr.starts[i + 1] } else { pr.end }, pr.next == pr.starts.len())
+            (pr.run.clone(), i, if i + 1 < pr.starts.len() { pr.starts[i + 1] } else { pr.end }, pr.next == pr.starts.len())
         };
         if i == 0 && super::runcensus::on() {
             run.census_main_end();
@@ -6839,8 +6839,10 @@ impl Cp {
         // turn checks its reads.)
         if let Some(pr) = self.par.as_mut() {
             ev_publish(&mut self.exec, pr, i, !last);
+            if super::tune::native_pass() != 0 {
+                super::native_pass::rres_w2::handoff(|| (pr.starts[i], to));
+            }
         }
-        super::native_pass::rres_w2::handoff(from, to);
         self.submit_gpu("par");
         if run.commit_mode() == 2 {
             run.note_main_seq(i, self.last_seq_now());
@@ -6967,7 +6969,9 @@ impl Cp {
         }
         // Its own work before the chunk: closed, a segment of the stretch's commit (or, the
         // stretch settled, to the GPU).
-        super::native_pass::rres_w2::handoff(from, to);
+        if super::tune::native_pass() != 0 {
+            super::native_pass::rres_w2::handoff(|| (from, to));
+        }
         let marker = if unheld {
             self.submit_gpu("par");
             0
@@ -7557,7 +7561,9 @@ impl Cp {
         }
         // (`tune run_events`: its own part's writes known; what it records past the run comes later.)
         ev_publish(&mut self.exec, &mut pr, 0, false);
-        super::native_pass::rres_w2::handoff(pr.starts[0], pr.end);
+        if super::tune::native_pass() != 0 {
+            super::native_pass::rres_w2::handoff(|| (pr.starts[0], pr.end));
+        }
         self.submit_gpu("par");
         if pr.run.commit_mode() == 2 {
             pr.run.note_main_seq(0, self.last_seq_now());

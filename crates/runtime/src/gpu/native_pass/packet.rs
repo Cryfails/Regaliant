@@ -5723,7 +5723,7 @@ mod tests {
                     rres_w2::batch_close(29, "submit_for", "full");
                     rres_w2::batch_open(30, true, true);
                 }
-                rres_w2::handoff(start + 20, end);
+                rres_w2::handoff(|| (start + 20, end));
                 rres_w2::batch_close(30, "submit_for", "par");
             }
             std::thread::scope(|scope| {

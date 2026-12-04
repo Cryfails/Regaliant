@@ -522,11 +522,12 @@ pub(super) fn member(
 
 /// The main CP reaches a delegated range without necessarily reducing its
 /// byte bound. The part's next member belongs to the worker or a later replay.
-pub(in crate::gpu) fn handoff(from: u64, to: u64) {
-    match packet::rres_mode() {
-        None => {}
-        Some(RresMode::Shadow) => super::rres_w::handoff(from, to),
-        Some(RresMode::Preflight) => LOCAL.with_borrow_mut(|local| {
+pub(in crate::gpu) fn handoff(bounds: impl FnOnce() -> (u64, u64)) {
+    let Some(mode) = packet::rres_mode() else { return; };
+    let (from, to) = bounds();
+    match mode {
+        RresMode::Shadow => super::rres_w::handoff(from, to),
+        RresMode::Preflight => LOCAL.with_borrow_mut(|local| {
             if let Some(r) = local && r.part.as_ref().is_some_and(|p| {
                 p.at < from && p.next_at.is_some_and(|next| (from..to).contains(&next))
             }) {

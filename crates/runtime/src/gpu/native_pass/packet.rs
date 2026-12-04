@@ -463,7 +463,11 @@ const RRES_W: u64 = 1 << 55;
 const RRES_W2: u64 = 1 << 54;
 const K2_PRESET: u64 = 1 << 53;
 const C2W: u64 = 1 << 52;
-const C3_RETAINED: u64 = 1 << 51;
+// Report epochs fit in the low 32 bits. Each retained owner pins at least
+// one pool slot until its destructor starts, so the count cannot reach C2W.
+const C3_OWNER: u64 = 1 << 32;
+const C3_RETAINED: u64 = C2W - C3_OWNER;
+const _: () = assert!((SLOT_COUNT as u64) < C2W / C3_OWNER);
 const WINDOW_BITS: u64 = !(K2_PRESET | PRESET_SWITCH | PACKET_ONLY | ARMED_RO_READS | SITE_TIMERS
     | LEGACY_READS | K2T_OBSERVE | WITNESS_B | CAPTURE_FAMILY | RRES_W | RRES_W2 | C2W | C3_RETAINED);
 
@@ -534,7 +538,7 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, si
     }
     if rres_w2 { super::rres_w::reset(epoch); }
     if let Some(score) = c3 {
-        *c3::WINDOW.lock() = Some(score);
+        *c3::WINDOW.write() = Some(score);
     }
     totals.k2.reset(epoch);
     for (hits, rva) in &pool.loss { hits.store(0, Relaxed); rva.store(0, Relaxed); }
@@ -3197,6 +3201,10 @@ impl Batch {
 
 impl Drop for BatchOwner {
     fn drop(&mut self) {
+        // The last Arc is gone. No recorder can still look up this owner.
+        if self.candidate {
+            c3::release_owner();
+        }
         let pool = &self.pool;
         let mut next = Some(self.first);
         let mut released = 0;
@@ -3234,9 +3242,6 @@ impl Drop for BatchOwner {
         pool.totals.finish_tallies(tally_epoch, tallied);
         pool.untallied_walks.fetch_sub(released, Relaxed);
         pool.batches_live.fetch_sub(1, AcqRel);
-        if self.candidate {
-            c3::release_owner();
-        }
     }
 }
 
@@ -3659,7 +3664,9 @@ pub(in crate::gpu) fn prepare_submission(queue: u32, buffers: &[(u64, u32)]) -> 
     let Some(pool) = POOL.get() else { return Batch::default(); };
     let mut batch = PendingBatch::default();
     if settings & C2W != 0 {
-        batch.c3 = c3::WINDOW.lock().as_ref().filter(|score| score.epoch == active).cloned();
+        batch.c3 = c3::WINDOW.try_read().and_then(|window| {
+            window.as_ref().filter(|score| score.epoch == active).cloned()
+        });
     }
     if settings & RRES_W != 0 {
         let Some(parts) = pool.w_parts(active) else { return Batch::default(); };
@@ -7307,7 +7314,7 @@ mod tests {
             };
             assert_eq!(run(false), run(true));
             let mut c2 = String::new();
-            let score = c3::WINDOW.lock().as_ref().unwrap().clone();
+            let score = c3::WINDOW.read().as_ref().unwrap().clone();
             render_c2w(&mut c2, "K2", Some(6), &score);
             assert!(c2.contains("reason=part_small parts=0 members=0"));
             assert!(c2.contains("split_draws=0 sync_waited_parts=0"));
@@ -7325,7 +7332,7 @@ mod tests {
             f.emit(f.draw, 0);
             f.exit();
             let packet = prepare_submission(crate::gpu::GFX, &[(f.begin, 1024)]);
-            let score = c3::WINDOW.lock().as_ref().unwrap().clone();
+            let score = c3::WINDOW.read().as_ref().unwrap().clone();
             let report = || {
                 let mut out = String::new();
                 render_c3(&mut out, "U", Some(6), 32, 0.0, &score);

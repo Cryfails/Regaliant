@@ -1145,6 +1145,27 @@ fn stamp_release_mem_over_a_pair_table_refuses_and_without_data_writes_nothing()
 }
 
 #[test]
+fn stamp_release_mem_gds_store_over_a_pair_table_refuses() {
+    rig(|rig| {
+        // data_sel 5 stores GDS data to memory: it is a write, not "no data".
+        let target = rig.tables.get();
+        let writer = rig.cb(0);
+        writer.clear();
+        writer.set(0x204, CLOSED);
+        writer.raw(&release_mem(target + 4, 5));
+        writer.draw();
+        fold(1, &[writer.entry()]);
+        let reader = rig.cb(1);
+        reader.clear();
+        let block = reader.clip_block(CLOSED);
+        assert_eq!(block.table, target);
+        let draw = reader.draw();
+        let resolved = fold(2, &[reader.entry()]);
+        assert_eq!(named(whole(&reader, &resolved).at(draw)), Err("clip_stamp_memory_write"));
+    });
+}
+
+#[test]
 fn stamp_compute_entry_write_over_a_later_cb_word_or_table_refuses() {
     rig(|rig| {
         // A compute entry is never folded. Its write over a later graphics entry's SET word still counts.

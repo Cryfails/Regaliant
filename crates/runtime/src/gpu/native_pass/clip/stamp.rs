@@ -1291,11 +1291,15 @@ fn memory_target(form: &Form) -> Option<Range<u64>> {
         }
         code if code == op::COPY_DATA => ((word(4)?, word(5)?), 8),
         code if code == op::DMA_DATA => ((word(4)?, word(5)?), u64::from(word(6)? & 0x03ff_ffff)),
-        // data_sel (bits 29..31 of the control word): 0 none, 1..=4 a label, timestamp or counter, above that GDS.
-        code if code == op::RELEASE_MEM => {
-            if !(1..=4).contains(&(word(2)? >> 29)) { return Some(0..0); }
-            ((word(3)?, word(4)?), 8)
-        }
+        // data_sel (bits 29..31 of the control word): 0 none, 1..=4 a label, timestamp or counter, 5 GDS
+        // data to memory (the data low word's bits 16..31 are the dword count, as `release_mem` in
+        // agc_cmd.rs emits it). 6 and 7 are not named: the words do not say.
+        code if code == op::RELEASE_MEM => match word(2)? >> 29 {
+            0 => return Some(0..0),
+            1..=4 => ((word(3)?, word(4)?), 8),
+            5 => ((word(3)?, word(4)?), u64::from(word(5)? >> 16).max(1) * 4),
+            _ => return None,
+        },
         // Event words, then the address: the largest dump an event makes is 16 render backends of 16 bytes.
         code if code == op::EVENT_WRITE => ((word(2)?, word(3)?), 256),
         // Control, poll address (2), reference, mask, then the write address.

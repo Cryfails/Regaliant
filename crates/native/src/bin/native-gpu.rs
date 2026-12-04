@@ -20,6 +20,10 @@
 //!   this device (NATIVE-DESIGN.md 7m): a spin dispatch of a few workgroups timed alone, two one
 //!   after the other on one queue, and two at once on two queues of the graphics family and on the
 //!   graphics and the compute-only families.
+//! - `gpu-load <percent> <seconds> [groups]` (diagnosis): another process's work on the GPU, as
+//!   a desktop program's would be: spin dispatches of ~1 ms filling `percent` of each 16.7 ms,
+//!   for `seconds`, then it ends (the rainbow fault came in boots with the GPU ~25% busy from
+//!   the user's programs, NATIVE-FINDINGS.md 2026-12-04 evening).
 //! - `image-test`: the executor's images: several formats, levels, layers
 //!   and a 3D image written level by level and read back.
 //! - `mark-time --hash <h> [--limit <s>] [--forms a,b] [<game folder>]`: the compute program
@@ -50,6 +54,12 @@ fn main() {
         "translate-prog" => translate_prog(args.collect()),
         "cross-lane-census" => cross_lane_census(args.collect()),
         "queue-overlap" => queue_overlap(args.next().and_then(|v| v.parse().ok()).unwrap_or(16)),
+        "gpu-load" => {
+            let pct: f64 = args.next().and_then(|v| v.parse().ok()).unwrap_or(25.0);
+            let secs: f64 = args.next().and_then(|v| v.parse().ok()).unwrap_or(60.0);
+            let groups: u32 = args.next().and_then(|v| v.parse().ok()).unwrap_or(128);
+            gpu_load(pct, secs, groups)
+        }
         "mark-time" => mark_time(args.collect(), &cwd),
         _ => {
             eprintln!("native-gpu compile-time [--every N] [<game folder>]");
@@ -276,6 +286,98 @@ fn queue_overlap(groups: u32) {
         let both = best(&|| run(&[(qg0, cb_a), (qc, cb_c)]));
         println!("two at once on the graphics and the compute-only families: {both:.1} ms (overlap {:.0}% of one)", (seq - both) / alone * 100.0);
     }
+    unsafe { device.device_wait_idle() }.ok();
+}
+
+/// `gpu-load <percent> <seconds> [groups]`: see the module's notes.
+fn gpu_load(pct: f64, secs: f64, groups: u32) {
+    use ash::vk;
+    let entry = unsafe { ash::Entry::load() }.expect("Vulkan loader");
+    let app = vk::ApplicationInfo::default().application_name(c"regaliant-native-load").api_version(vk::API_VERSION_1_3);
+    let instance = unsafe { entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None) }.expect("instance");
+    let pdevs = unsafe { instance.enumerate_physical_devices() }.expect("devices");
+    let pick = pdevs.iter().copied().max_by_key(|&p| (unsafe { instance.get_physical_device_properties(p) }.device_type == vk::PhysicalDeviceType::DISCRETE_GPU) as u32).expect("a Vulkan device");
+    let fams = unsafe { instance.get_physical_device_queue_family_properties(pick) };
+    let gfam = fams.iter().position(|f| f.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)).expect("a graphics family") as u32;
+    let prio = [1.0f32];
+    let qinfo = [vk::DeviceQueueCreateInfo::default().queue_family_index(gfam).queue_priorities(&prio)];
+    let device = unsafe { instance.create_device(pick, &vk::DeviceCreateInfo::default().queue_create_infos(&qinfo), None) }.expect("device");
+    let q = unsafe { device.get_device_queue(gfam, 0) };
+    let bytes = 2 * groups as u64 * rdna::kernels::LATENCY_LOCAL_SIZE as u64 * 4;
+    let buf = unsafe { device.create_buffer(&vk::BufferCreateInfo::default().size(bytes).usage(vk::BufferUsageFlags::STORAGE_BUFFER), None) }.expect("buffer");
+    let req = unsafe { device.get_buffer_memory_requirements(buf) };
+    let mprops = unsafe { instance.get_physical_device_memory_properties(pick) };
+    let mt = (0..mprops.memory_type_count).find(|&i| req.memory_type_bits & (1 << i) != 0 && mprops.memory_types[i as usize].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)).expect("device-local memory");
+    let mem = unsafe { device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mt), None) }.expect("memory");
+    unsafe { device.bind_buffer_memory(buf, mem, 0) }.expect("bind");
+    let words = rdna::kernels::latency_test(0);
+    let module = unsafe { device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None) }.expect("module");
+    let binds = [vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE)];
+    let dsl = unsafe { device.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&binds), None) }.expect("set layout");
+    let pcr = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).offset(0).size(8)];
+    let dsls = [dsl];
+    let layout = unsafe { device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&dsls).push_constant_ranges(&pcr), None) }.expect("layout");
+    let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+    let pipe = unsafe { device.create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)], None) }.map_err(|e| e.1).expect("pipeline")[0];
+    let sizes = [vk::DescriptorPoolSize::default().ty(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1)];
+    let dpool = unsafe { device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None) }.expect("descriptor pool");
+    let set = unsafe { device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(dpool).set_layouts(&dsls)) }.expect("set")[0];
+    let bi = [vk::DescriptorBufferInfo::default().buffer(buf).offset(0).range(bytes)];
+    unsafe { device.update_descriptor_sets(&[vk::WriteDescriptorSet::default().dst_set(set).dst_binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&bi)], &[]) };
+    let pool = unsafe { device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(gfam).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }.expect("pool");
+    let fence = unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) }.expect("fence");
+    let cb = unsafe { device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)) }.expect("command buffer")[0];
+    // (A submission of `n` dispatches of `iters` steps, a barrier between them; its wall time.)
+    let run = |n: u32, iters: u32| -> f64 {
+        unsafe {
+            device.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty()).expect("reset");
+            device.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).expect("begin");
+            device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipe);
+            device.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, layout, 0, &[set], &[]);
+            for k in 0..n {
+                if k > 0 {
+                    let mb = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::SHADER_WRITE).dst_access_mask(vk::AccessFlags::SHADER_WRITE)];
+                    device.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(), &mb, &[], &[]);
+                }
+                let base = k % 2 * groups * rdna::kernels::LATENCY_LOCAL_SIZE;
+                let pc: Vec<u8> = [iters, base].iter().flat_map(|w| w.to_le_bytes()).collect();
+                device.cmd_push_constants(cb, layout, vk::ShaderStageFlags::COMPUTE, 0, &pc);
+                device.cmd_dispatch(cb, groups, 1, 1);
+            }
+            device.end_command_buffer(cb).expect("end");
+            device.reset_fences(&[fence]).expect("reset fence");
+            let t = std::time::Instant::now();
+            let cbs = [cb];
+            device.queue_submit(q, &[vk::SubmitInfo::default().command_buffers(&cbs)], fence).expect("submit");
+            device.wait_for_fences(&[fence], true, u64::MAX).expect("wait");
+            t.elapsed().as_secs_f64() * 1e3
+        }
+    };
+    // (Calibrated: one dispatch ~1 ms, the best of three.)
+    let mut iters = 1u32 << 12;
+    loop {
+        let t = (0..3).map(|_| run(1, iters)).fold(f64::MAX, f64::min);
+        if t >= 0.6 || iters >= 1 << 30 {
+            iters = ((iters as f64) / t.max(0.001)).clamp(1.0, u32::MAX as f64) as u32;
+            break;
+        }
+        iters = iters.saturating_mul(2);
+    }
+    let period = 1000.0 / 60.0;
+    let n = ((pct / 100.0 * period).round() as u32).max(1);
+    println!("gpu-load: {groups} workgroups of {}, {iters} steps a dispatch (~1 ms), {n} a period of {period:.1} ms ({pct}%), for {secs} s", rdna::kernels::LATENCY_LOCAL_SIZE);
+    let start = std::time::Instant::now();
+    let (mut busy, mut periods) = (0.0f64, 0u64);
+    while start.elapsed().as_secs_f64() < secs {
+        let t0 = std::time::Instant::now();
+        busy += run(n, iters);
+        periods += 1;
+        let left = period - t0.elapsed().as_secs_f64() * 1e3;
+        if left > 0.0 {
+            std::thread::sleep(std::time::Duration::from_secs_f64(left / 1e3));
+        }
+    }
+    println!("gpu-load: {periods} periods, busy {:.2} ms a period on average ({:.0}%)", busy / periods.max(1) as f64, busy / periods.max(1) as f64 / period * 100.0);
     unsafe { device.device_wait_idle() }.ok();
 }
 

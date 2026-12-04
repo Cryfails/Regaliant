@@ -841,6 +841,17 @@ fn poll_control(path: &Path, offset: &mut u64) {
                         native_rt::exec::request_watch_from();
                         Ok(())
                     }
+                    // (`native clearimage <hex base>+...`: the executor's images there cleared at its
+                    // next flip, diagnosis.)
+                    (Some("clearimage"), _) => {
+                        let bases: Vec<u64> = line.split_whitespace().nth(2).unwrap_or("").split(['+', ',']).filter_map(|a| u64::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()).collect();
+                        if bases.is_empty() {
+                            Err("usage: native clearimage <hex base>+...".into())
+                        } else {
+                            native_rt::exec::request_clear_images(bases);
+                            Ok(())
+                        }
+                    }
                     // (`native tracetarget <hex base>`: what touches that surface, from the next flip.)
                     (Some("tracetarget"), _) => match line.split_whitespace().nth(2).and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok()) {
                         Some(b) => {
@@ -849,7 +860,7 @@ fn poll_control(path: &Path, offset: &mut u64) {
                         }
                         None => Err("usage: native tracetarget <hex base>".into()),
                     },
-                    _ => Err("usage: native sync [flips] | native drift | native timeline [flips] | native fliplog | native dumpframe | native syncups | native coherent | native watchfrom | native tracetarget <hex base>".into()),
+                    _ => Err("usage: native sync [flips] | native drift | native timeline [flips] | native fliplog | native dumpframe | native syncups | native coherent | native watchfrom | native tracetarget <hex base> | native clearimage <hex base>+...".into()),
                 }
             }
             "stick" => {

@@ -4220,6 +4220,16 @@ fn nan_watch_r_only() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_NAN_WATCH_R").ok().as_deref() == Some("1"))
 }
 
+/// `DS_NATIVE_EXEC_NAN_WATCH_HOT=<exponent>` (diagnosis): the watch's huge halves are those of that
+/// biased exponent or more (27 by default: 4096 or more), the alpha channels left out below 27 (a
+/// history's alpha holds counts); the first flip with any of them dumps the next frame and starts
+/// the traced programs (`DS_NATIVE_EXEC_TRACE_AT_NAN=1`): the rainbow fault's onset in a temporal
+/// history, finite garbage (NATIVE-FINDINGS.md 2026-12-04 evening).
+fn nan_watch_hot() -> u16 {
+    static N: OnceLock<u16> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_NAN_WATCH_HOT").ok().and_then(|v| v.parse().ok()).unwrap_or(27))
+}
+static HOT_SEEN: AtomicBool = AtomicBool::new(false);
 /// The flip at which the NaN watch saw the rise (0: none yet), for the walk's drift check.
 static NAN_ONSET: AtomicU64 = AtomicU64::new(0);
 static NAN_ONSET_SENT: AtomicBool = AtomicBool::new(false);
@@ -4270,6 +4280,19 @@ static GPROF_AT: AtomicU64 = AtomicU64::new(0);
 
 /// `native dumpframe` (control): the next frame's images dumped (`Reg::frame_dump_tick`).
 static FRAME_DUMP_REQ: AtomicBool = AtomicBool::new(false);
+
+/// `native clearimage <hex base>+...` (control, diagnosis): every executor image at those bases
+/// cleared at the executor's next flip (`Reg::frame_dump_tick`): a temporal history's garbage
+/// gone for good or back at once tells a one-time entry from a source fed every frame.
+static CLEAR_IMAGES_REQ: parking_lot::Mutex<Vec<u64>> = parking_lot::Mutex::new(Vec::new());
+
+pub fn request_clear_images(bases: Vec<u64>) {
+    CLEAR_IMAGES_REQ.lock().extend(bases);
+}
+
+pub(super) fn take_clear_images_request() -> Vec<u64> {
+    std::mem::take(&mut *CLEAR_IMAGES_REQ.lock())
+}
 
 pub fn request_frame_dump() {
     FRAME_DUMP_REQ.store(true, Ordering::Relaxed);
@@ -10722,6 +10745,9 @@ impl Run {
                 crate::info!("native exec: its own images (not over main's memory): {}", self.img.private_report());
             }
             crate::info!("native exec: images made zeroed {} so far", self.ex.stats.images_zeroed);
+            if self.img.stats.private_zeroed > 0 {
+                crate::info!("native exec: images in GPU-private memory made zeroed {} so far (DS_NATIVE_PRIVATE_FRESH)", self.img.stats.private_zeroed);
+            }
             if own_ww() {
                 crate::info!("native exec: own pages the CPU wrote, taken by the submissions' snapshots so far: {} ({} as at their last copy, not taken again; {} looks put off); of those the submission's work writes again: {} taken, {} as at their last copy, {} looks that could not tell (all taken), {} handed to earlier snapshots; frame allocators' own pages taken for being unlike their last copy {}; pages this frame's work wrote applied but for its bytes {}", SNAP_OWN_PAGES.load(Ordering::Relaxed), SNAP_OWN_SAME.load(Ordering::Relaxed), SNAP_OWN_MISSED.load(Ordering::Relaxed), SNAP_FORCE_PAGES.load(Ordering::Relaxed), SNAP_FORCE_SAME.load(Ordering::Relaxed), FORCE_LOOKS_FAILED.load(Ordering::Relaxed), FORCE_EARLIER.load(Ordering::Relaxed), SNAP_FRAME_PAGES.load(Ordering::Relaxed), SNAP_MERGE_PAGES.load(Ordering::Relaxed));
             }
@@ -11875,6 +11901,7 @@ impl Run {
                 }
             }
             self.private_ids = ids;
+            self.img.private_ids = ids.to_vec();
             self.clear_gpu_ids = gpu;
             self.private_ids_at = self.flips.max(1);
         }
@@ -13138,7 +13165,7 @@ impl Run {
                                         let bad = if e == 0x1F {
                                             if v & 0x03FF != 0 { n += 1 } else { inf += 1 }
                                             true
-                                        } else if e >= 27 {
+                                        } else if e >= nan_watch_hot() && (nan_watch_hot() >= 27 || i % 4 != 3) {
                                             huge += 1;
                                             true
                                         } else {
@@ -13168,6 +13195,11 @@ impl Run {
                             // (`DS_NATIVE_EXEC_TRACE_AT_NAN=1`: the traced programs from the next flip.)
                             super::images::TRACE_ONSET.store(self.flips + 1, Ordering::Relaxed);
                             crate::info!("native exec: NaN watch: {partial_total} texels NaN in some channels at flip {}: the next frame's images dumped ({})", if alone() { self.flips } else { tag }, details.join("; "));
+                        }
+                        if nan_watch_hot() < 27 && total > 0 && !HOT_SEEN.swap(true, Ordering::Relaxed) {
+                            FRAME_DUMP_REQ.store(true, Ordering::Relaxed);
+                            super::images::TRACE_ONSET.store(self.flips + 1, Ordering::Relaxed);
+                            crate::info!("native exec: NaN watch: the first hot texels at flip {} (title flip {}): the next frame's images dumped, the traces from the next flip ({})", if alone() { self.flips } else { tag }, self.img.title_flip, details.join("; "));
                         }
                         self.stats.nan_hist.push_back(total);
                         while self.stats.nan_hist.len() > 30 {
@@ -14208,6 +14240,7 @@ impl Run {
         let r = self.ex.dispatch(pipe, &rec, d.groups);
         self.ex.disp_writes.clear();
         self.ex.checkpoint(d.prog.hash, false);
+        self.img.probe_after(&mut self.ex);
         if !d.prog.layout.handles.is_empty() {
             self.img.trace_after(&mut self.ex, &d.prog.layout, &rec, d.prog.hash);
         }
@@ -14524,6 +14557,7 @@ impl Run {
         let r = self.ex.dispatch(pipe, &rec, d.groups);
         self.ex.disp_writes.clear();
         self.ex.checkpoint(d.prog.hash, false);
+        self.img.probe_after(&mut self.ex);
         if !d.prog.layout.handles.is_empty() {
             self.img.trace_after(&mut self.ex, &d.prog.layout, &rec, d.prog.hash);
         }
@@ -14867,6 +14901,7 @@ impl Run {
         }
         let r = self.ex.draw(pipe, &vrec, prec.as_ref().map(|x| &x.0[..]), &targets, &p.dynamic, p.args);
         self.ex.checkpoint(prec.as_ref().map_or(d.vs.0.hash, |x| x.1), true);
+        self.img.probe_after(&mut self.ex);
         let t_rec = Tick::now();
         self.stats.draw_parts[0] += t_key - t0;
         self.stats.draw_parts[1] += t_prep - t_key;

@@ -42,6 +42,10 @@ pub struct NImage {
     /// Made over memory another device exported (`make_image_over`): its texels are that
     /// device's, never written here, its memory not this image's to free.
     pub shared: bool,
+    /// The exporter's hold on that memory's region (its memory id and offset), given back once
+    /// the image is destroyed, the GPU done with it (`Exec::take_released_pins`): not before,
+    /// or the exporter gives the region to another image while work in flight still reads it.
+    pub pin: Option<(u64, u64)>,
 }
 
 /// Images of this size or more get memory of their own, so that an image the executor no
@@ -223,7 +227,7 @@ impl Exec {
             self.stats.images_zeroed += 1;
         }
         self.need_full();
-        Ok(NImage { image, desc: *d, aspect, storage: usage.contains(vk::ImageUsageFlags::STORAGE), bytes: req.size, mem, shared: false })
+        Ok(NImage { image, desc: *d, aspect, storage: usage.contains(vk::ImageUsageFlags::STORAGE), bytes: req.size, mem, shared: false, pin: None })
     }
 
     /// Memory another device on this GPU exported (`handle`, a Windows handle the caller closes),
@@ -310,7 +314,7 @@ impl Exec {
         self.images.shared += 1;
         self.images.shared_bytes += req.size;
         let aspect = if is_depth(d.format) { vk::ImageAspectFlags::DEPTH } else { vk::ImageAspectFlags::COLOR };
-        Ok(NImage { image, desc: *d, aspect, storage: usage.contains(vk::ImageUsageFlags::STORAGE), bytes: req.size, mem: vk::DeviceMemory::null(), shared: true })
+        Ok(NImage { image, desc: *d, aspect, storage: usage.contains(vk::ImageUsageFlags::STORAGE), bytes: req.size, mem: vk::DeviceMemory::null(), shared: true, pin: None })
     }
 
     /// An image and views of it no longer used: destroyed (its own memory freed) once the GPU has
@@ -325,6 +329,11 @@ impl Exec {
         self.images.retired += 1;
         self.images.retired_bytes += img.bytes;
         self.retire_pending.push((img, views));
+    }
+
+    /// The pins (`NImage::pin`) of the images destroyed since the last call, to give back.
+    pub fn take_released_pins(&mut self) -> Vec<(u64, u64)> {
+        std::mem::take(&mut self.released_pins)
     }
 
     /// Destroys an image now (the GPU done with it), its own memory freed.
@@ -495,6 +504,71 @@ impl Exec {
         Ok(())
     }
 
+    /// Zeros over every level and layer of a block-compressed `img` (a clear cannot take those
+    /// formats), copied from the zero page (`ZERO_BYTES` a region, the page zeroed again first: a
+    /// stray store through a null buffer may land there). With `poison` (diagnosis) the record
+    /// ring's bytes instead: garbage blocks. The number of regions.
+    pub fn zero_image(&mut self, img: &NImage, poison: bool) -> Result<u32, String> {
+        let d = img.desc;
+        let Some((bw, bh, bb)) = block_of(d.format) else { return Err(format!("{:?} is not block-compressed", d.format)) };
+        let zb = super::ZERO_BYTES;
+        let region = |level: u32, layer: u32, layers: u32, x: u32, y: u32, z: u32, w: u32, h: u32| {
+            vk::BufferImageCopy::default()
+                .buffer_offset(0)
+                .image_subresource(vk::ImageSubresourceLayers { aspect_mask: img.aspect, mip_level: level, base_array_layer: layer, layer_count: layers })
+                .image_offset(vk::Offset3D { x: x as i32, y: y as i32, z: z as i32 })
+                .image_extent(vk::Extent3D { width: w, height: h, depth: 1 })
+        };
+        let mut regions: Vec<vk::BufferImageCopy> = Vec::new();
+        for level in 0..d.levels.max(1) {
+            let (w, h) = ((d.width >> level).max(1), (d.height >> level).max(1));
+            let (depth, layers) = if d.ty3d { ((d.layers >> level).max(1), 1) } else { (1, d.layers.max(1)) };
+            let (bx, by) = (w.div_ceil(bw), h.div_ceil(bh));
+            let row = bx as u64 * bb as u64;
+            if depth == 1 && row * by as u64 * layers as u64 <= zb {
+                regions.push(region(level, 0, layers, 0, 0, 0, w, h));
+                continue;
+            }
+            for z in 0..depth {
+                for layer in 0..layers {
+                    if row <= zb {
+                        let rows = ((zb / row) as u32).max(1);
+                        let mut y = 0;
+                        while y < by {
+                            let n = rows.min(by - y);
+                            regions.push(region(level, layer, 1, 0, y * bh, z, w, ((y + n) * bh).min(h) - y * bh));
+                            y += n;
+                        }
+                    } else {
+                        let cols = ((zb / bb as u64) as u32).max(1);
+                        for yb in 0..by {
+                            let mut x = 0;
+                            while x < bx {
+                                let n = cols.min(bx - x);
+                                regions.push(region(level, layer, 1, x * bw, yb * bh, z, ((x + n) * bw).min(w) - x * bw, ((yb + 1) * bh).min(h) - yb * bh));
+                                x += n;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.need_full();
+        let cb = self.cb()?;
+        let src = if poison { self.ring.buffer } else { self.zero.buffer };
+        unsafe {
+            if !poison {
+                self.rc.cmd_fill_buffer(cb, self.zero.buffer, 0, zb, 0);
+                let b = [vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::TRANSFER_READ)];
+                self.rc.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &b, &[], &[]);
+            }
+            self.rc.cmd_copy_buffer_to_image(cb, src, img.image, vk::ImageLayout::GENERAL, &regions);
+        }
+        self.need_full();
+        self.stats.clears += 1;
+        Ok(regions.len() as u32)
+    }
+
     /// The bytes of a level of `img` once the work recorded so far is done.
     pub fn read_level(&mut self, img: &NImage, level: u32, layer: u32, count: u32, len: u64) -> Result<Vec<u8>, String> {
         if len > self.st_size {
@@ -511,6 +585,49 @@ impl Exec {
         let mut out = vec![0u8; len as usize];
         unsafe { std::ptr::copy_nonoverlapping(self.staging.ptr.add(at as usize), out.as_mut_ptr(), len as usize) };
         self.stats.readback_bytes += len;
+        Ok(out)
+    }
+
+    /// Boxes of texels, each (image, level, layer, x, y, width, height, bytes a texel), once the
+    /// work recorded so far is done, rows packed (diagnosis: `DS_NATIVE_PROBE`).
+    pub fn read_boxes(&mut self, reqs: &[(&NImage, u32, u32, u32, u32, u32, u32, u32)]) -> Result<Vec<Vec<u8>>, String> {
+        if reqs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut at = Vec::with_capacity(reqs.len());
+        for r in reqs {
+            at.push(self.staging_alloc(r.5 as u64 * r.6 as u64 * r.7 as u64)?);
+        }
+        self.need_full();
+        let cb = self.cb()?;
+        for (r, &a) in reqs.iter().zip(&at) {
+            let &(img, level, layer, x, y, w, h, _) = r;
+            let d = &img.desc;
+            let (lw, lh) = ((d.width >> level).max(1), (d.height >> level).max(1));
+            let (x, y) = (x.min(lw - 1), y.min(lh - 1));
+            let (w, h) = (w.min(lw - x).max(1), h.min(lh - y).max(1));
+            let (z, base) = if d.ty3d { (layer.min((d.layers >> level).max(1) - 1), 0) } else { (0, layer) };
+            let region = [vk::BufferImageCopy::default()
+                .buffer_offset(a)
+                .image_subresource(vk::ImageSubresourceLayers { aspect_mask: img.aspect, mip_level: level, base_array_layer: base, layer_count: 1 })
+                .image_offset(vk::Offset3D { x: x as i32, y: y as i32, z: z as i32 })
+                .image_extent(vk::Extent3D { width: w, height: h, depth: 1 })];
+            unsafe { self.rc.cmd_copy_image_to_buffer(cb, img.image, vk::ImageLayout::GENERAL, self.staging.buffer, &region) };
+        }
+        self.need_full();
+        self.wait_idle()?;
+        let mut out = Vec::with_capacity(reqs.len());
+        for (r, &a) in reqs.iter().zip(&at) {
+            let &(img, level, _, x, y, w, h, t) = r;
+            let d = &img.desc;
+            let (lw, lh) = ((d.width >> level).max(1), (d.height >> level).max(1));
+            let (x, y) = (x.min(lw - 1), y.min(lh - 1));
+            let n = (w.min(lw - x).max(1) * h.min(lh - y).max(1) * t) as usize;
+            let mut v = vec![0u8; n];
+            unsafe { std::ptr::copy_nonoverlapping(self.staging.ptr.add(a as usize), v.as_mut_ptr(), n) };
+            self.stats.readback_bytes += n as u64;
+            out.push(v);
+        }
         Ok(out)
     }
 

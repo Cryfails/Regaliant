@@ -1573,6 +1573,7 @@ mod tests {
         const SIZE: u64 = 0x10000;
 
         fn new() -> Self {
+            crate::hle::kernel::time::init();
             use crate::mem::{MEM, VmaKind};
             static NEXT: AtomicU64 = AtomicU64::new(0x730_0700_0000);
             static SERIAL: parking_lot::Mutex<()> = parking_lot::Mutex::new(());

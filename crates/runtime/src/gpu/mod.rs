@@ -3580,6 +3580,16 @@ pub fn reset_profile() {
 
 /// The profile so far (`profile report` control command).
 pub fn profile_report() -> String {
+    // (Native on its own: main's renderer is not started, its parts have nothing to report and
+    // some would ask for its device. The title's threads, the CPU and memory's parts.)
+    if crate::native_rt::own() {
+        let mut s = crate::guestprof::report();
+        s.push_str(&threadcpu::window_line());
+        s.push_str(&crate::mem::host_calls_line());
+        s.push_str(&crate::hle::kernel::timeouts_line());
+        s.push_str(&crate::mem::ww_lines());
+        return s;
+    }
     let mut s = profile_summary();
     s.push_str(&exec::shader_profile());
     s.push_str(&drawcensus::lines(exec::profile_flips()));

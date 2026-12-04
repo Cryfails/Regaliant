@@ -408,6 +408,15 @@ pub fn keep_run(reason: &str) {
     }
 }
 
+/// The control commands that act on main's renderer alone (`poll_control`): refused while native
+/// runs on its own.
+const MAIN_RENDERER_COMMANDS: &[&str] = &[
+    "armbehind", "atlasprobe", "atprobe", "c4", "c4arm", "c5", "capture", "clearimg", "csdump", "devicelost", "dump", "emucheck",
+    "eqbias", "fillimg", "framewatch", "imgpng", "imgprobe", "imgstat", "itemcensus", "metadrop", "metamap", "passmap", "probe",
+    "ptaudit", "replay", "reupload", "skipcs", "skiprw", "skipvs", "taadump", "texcheck", "timeline", "tiny", "upjitter",
+    "upscaler", "watchwrites", "wbb", "wbs", "wshot",
+];
+
 /// Development control channel (`--control <file>`): executes complete lines
 /// appended to the file since the last poll.
 ///   press <buttons> [hold]   e.g. `press down`, `press cross 10`, `press ls_up+r1 30`; the hold
@@ -465,6 +474,12 @@ fn poll_control(path: &Path, offset: &mut u64) {
         let mut parts = line.split_whitespace();
         let cmd = parts.next().unwrap_or("");
         let flip = gpu::FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+        // (Native on its own, `native_rt::own`: main's renderer is not started, so its diagnosis
+        // commands have nothing to act on, and some would ask for its device.)
+        if native_rt::own() && MAIN_RENDERER_COMMANDS.contains(&cmd) {
+            warn!("control: {cmd}: main's renderer is not running (native runs on its own; DS_NATIVE_MAIN_TEX=1 starts it)");
+            continue;
+        }
         let result = match cmd {
             "press" => {
                 let names = parts.next().unwrap_or("");

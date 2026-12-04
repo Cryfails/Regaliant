@@ -463,8 +463,8 @@ const VIEWPORT_BAD_IMAGE: u64 = 1 << 51;
 const CLIP_CHECK: u64 = 1 << 50;
 const CLIP_BAD_IMAGE: u64 = 1 << 49;
 const CLIP_HOOKS: u64 = 1 << 48;
-const WALK_REASON_HOOKS: u64 = CLIP_HOOKS | VIEWPORT_BIND;
-const LANE_7B: u64 = VIEWPORT_BIND | VIEWPORT_BAD_IMAGE | CLIP_CHECK | CLIP_BAD_IMAGE | CLIP_HOOKS;
+const LANE_7B_HOOKS: u64 = CLIP_HOOKS | VIEWPORT_BIND;
+const LANE_7B: u64 = LANE_7B_HOOKS | VIEWPORT_BAD_IMAGE | CLIP_CHECK | CLIP_BAD_IMAGE;
 const WINDOW_BITS: u64 = !(K2_PRESET | PRESET_SWITCH | PACKET_ONLY | ARMED_RO_READS | SITE_TIMERS | LEGACY_READS
     | K2T_OBSERVE | WITNESS_B | CAPTURE_FAMILY | RRES_W | RRES_W2 | LANE_7B);
 
@@ -618,7 +618,7 @@ pub(super) fn stop() {
                 if !slot.claim_closed() { continue; }
                 let walk = unsafe { (*slot.walk.get()).assume_init_ref() };
                 if walk.epoch == active {
-                    if settings & WALK_REASON_HOOKS != 0 { slot.note_walk_reason(accounting::WalkReason::NotSubmitted); }
+                    if settings & LANE_7B_HOOKS != 0 { slot.note_walk_reason(accounting::WalkReason::NotSubmitted); }
                     pool.totals.unmatched.fetch_add(1, Relaxed);
                     pool.totals.freed.fetch_add(walk.count as u64, Relaxed);
                 }
@@ -3808,7 +3808,7 @@ fn try_match(pool: &Pool, id: usize, walk: &Walk, batch: &mut PendingBatch,
     buffers: &[(u64, u32)], oversize: bool, memory: &Memory<'_>, settings: u64) -> bool {
     use accounting::WalkReason;
     let rejected = |reason| {
-        if settings & WALK_REASON_HOOKS != 0 { pool.slots[id].note_walk_reason(reason); }
+        if settings & LANE_7B_HOOKS != 0 { pool.slots[id].note_walk_reason(reason); }
         pool.totals.unmatched.fetch_add(1, Relaxed);
         pool.release(id);
         false
@@ -4207,7 +4207,7 @@ struct Lower {
     scissor: Option<[i32; 4]>,
     // PA_CL_CLIP_CNTL (0x28810) of an inherited member, set by the witness_b setter.
     clip: Option<u32>,
-    clip_proven: bool,
+    compare_clip: bool,
     viewport_proven: bool,
     // The first member of its walk (the console words are checked there only).
     first: bool,
@@ -4305,7 +4305,9 @@ pub(in crate::gpu) fn begin_draw(at: u64, worker: bool, command: impl FnOnce() -
             decoded: None, preset_epoch: if settings & K2_PRESET != 0 { active } else { 0 }, preset_draw: None,
             bind: [Bind::Absent; 2], configured_depth: None, viewport: None,
             scissor: None, clip: None, first,
-            clip_proven: matches!(proof.clip, ClipProof::Off | ClipProof::Closed),
+            // The trunk's diagnostic comparison needs no hook proof with both groups off.
+            compare_clip: settings & LANE_7B_HOOKS == 0
+                || matches!(proof.clip, ClipProof::Off | ClipProof::Closed),
             viewport_proven: matches!(proof.viewport, ViewportProof::Off | ViewportProof::Emitted),
         };
         DrawScope(LOWER.with(|lower| lower.replace(Some(current))), settings & RRES_W != 0)
@@ -4845,9 +4847,9 @@ fn fields_with(pool: &Pool, walk: &Walk, member: &Member, run: &Run, lower: Lowe
         record(39, Ok(Value::u32(BIAS_CLAMP_RESET)), actual(decoded.and_then(|d| d.bias_clamp).map(Value::u32)), false);
         // WD-7B section 5: bits 26 and 27 of PA_CL_CLIP_CNTL are 0b01 in the guest's closed window.
         let clip = decoded.map(|d| d.clip).or(lower.clip);
-        let expected_clip = if lower.clip_proven { Ok(Value::u32(0b01)) } else { Err(Gap::NoExpected) };
+        let expected_clip = if lower.compare_clip { Ok(Value::u32(0b01)) } else { Err(Gap::NoExpected) };
         record(40, expected_clip, actual(clip.map(|clip| Value::u32((clip >> 26) & 3))), false);
-        if lower.clip_proven && let Some(clip) = clip { pool.view.note_host_mapping(clip); }
+        if lower.compare_clip && let Some(clip) = clip { pool.view.note_host_mapping(clip); }
         if viewport_proven {
             pool.view.note_z(decoded.and_then(|d| d.z_words));
         }
@@ -5294,7 +5296,7 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, compariso
     let _ = writeln!(out, "NPASS PACKET_CHECK label={label} check=header_read pass={header_ok} fail={header_bad} pointer_mismatch={pointer_mismatch} copy={copy} layout={layout} stage={stage} partial={partial} absent={absent}");
     let _ = writeln!(out, "NPASS PACKET_CHECK label={label} check=root_guard consumed={consumed} not_consumed={not_consumed} stale={stale}");
     let _ = writeln!(out, "NPASS PACKET_MATCH label={label} sealed={walks_sealed} matched={matched} unmatched={unmatched} hash_equal={hash_equal} hash_different={hash_different} handed_over={handed_over}");
-    if lane_7b & WALK_REASON_HOOKS != 0 && let Some(stats) = pool.arms.control() {
+    if lane_7b & LANE_7B_HOOKS != 0 && let Some(stats) = pool.arms.control() {
         stats.render_walk_reasons(out, label, &view, &totals.sealed);
     }
     render_bindings(pool, label, out);
@@ -5678,6 +5680,69 @@ mod tests {
     use super::*;
 
     include!("packet/under_512.rs");
+
+    // Same fixture and row order as the native_pass run on chunked trunk 8913afeb.
+    const CLIP_CHECK_TRUNK_ROWS: &str = include_str!("packet/clip_check_no_hooks_8913afeb.txt");
+
+    fn clip_check_report(f: &E1Fixture, clip_image: Option<bool>) -> String {
+        crate::gpu::tune::store_native_pass(1);
+        arm(FIXTURE_EPOCH, true, true, true, false, false, "K2", true, false, false, clip_image, None, false);
+        f.put(f.cb + 16, &f.draw.to_le_bytes());
+        let begin = |at| {
+            let scope = begin_draw(at, false, || 0, || 0x0400_0000).expect("comparison scope");
+            assert_eq!(current_capture_origin(at).is_none(), clip_image.is_some(), "native admission");
+            scope
+        };
+        f.bind(SPOT);
+        f.pool().producer(f.producer, false, |_, state| state.pass.extent = [256, 128]).unwrap();
+        f.visibility(2, 3);
+        f.open(Memory::fixture(&|at, bytes| f.copy(at, bytes)));
+        f.emit(f.draw, 0);
+        f.emit(f.draw + 20, 1);
+        f.exit();
+        {
+            let batch = prepare_submission(crate::gpu::GFX, &[(f.begin, 1024)]);
+            let _buffer = batch.buffer(0, false).unwrap();
+            {
+                let _scope = begin(f.draw);
+                decoded_draw(l2w_decoded(), || None);
+                compare_draw(l2w_rendering(None));
+            }
+            let _scope = begin(f.draw + 20);
+            clip(0);
+            compare_draw(l2w_rendering(None));
+        }
+        let report = f.report("K2");
+        stop();
+        report
+    }
+
+    #[test]
+    fn lane_7b_witness_only_depth_clip_matches_trunk() {
+        e1_test("lane_7b_witness_only_depth_clip_matches_trunk", |f| {
+            const ROW: &str = "NPASS PACKET_FIELD label=K2 field=raster.depth_clip ";
+            let report = clip_check_report(f, Some(true));
+            assert_eq!(e1_counts(&report, ROW, &["equal", "different", "old_not_readable"]), [1, 1, 0]);
+            assert_eq!(report.lines().find(|row| row.starts_with(ROW)).unwrap(),
+                CLIP_CHECK_TRUNK_ROWS.lines().find(|row| row.starts_with(ROW)).unwrap());
+        });
+    }
+
+    #[test]
+    fn lane_7b_hooks_off_packet_rows_match_trunk() {
+        e1_test("lane_7b_hooks_off_packet_rows_match_trunk", |f| {
+            let expected: Vec<_> = CLIP_CHECK_TRUNK_ROWS.lines().collect();
+            for clip_image in [Some(true), Some(false), None] {
+                let report = clip_check_report(f, clip_image);
+                let actual: Vec<_> = report.lines().filter(|row| row.starts_with("NPASS PACKET_FIELD ")
+                    || row.starts_with("NPASS PACKET_MATCH ")).collect();
+                assert_eq!(actual.len(), expected.len(), "clip image {clip_image:?}");
+                for (actual, expected) in actual.into_iter().zip(&expected) {
+                    assert_eq!(actual, *expected, "clip image {clip_image:?}");
+                }
+            }
+        });
+    }
 
     #[test]
     fn lane_7b_k2_hands_over_with_independent_clip_and_viewport_proof() {
@@ -8439,7 +8504,7 @@ mod tests {
     fn l2w_lower() -> Lower {
         Lower { at: 1, draw_hint: None, compared: false, operands: None, initiator: None, decoded: None, preset_epoch: 0, preset_draw: None,
             bind: [Bind::Absent; 2], configured_depth: None, viewport: None, scissor: None, clip: None, first: false,
-            clip_proven: true, viewport_proven: true }
+            compare_clip: true, viewport_proven: true }
     }
 
     fn l2w_rendering(depth: Option<ash::vk::Format>) -> DrawEvidence {

@@ -10,7 +10,7 @@ A native Vulkan renderer is in development to replace GPU emulation across the w
 
 Shader preparation will use the existing translator. First setup will compile the full shader set for the installed graphics card and driver. Only a change of card or driver will trigger fresh compilation. Later runs will load compatible shader binaries before play. The target is zero on-demand shader compilation or loading during gameplay.
 
-Reusable buffers and textures will stay in device-local memory on the graphics card. Only changed data will be staged for transfer. The renderer will track CPU and GPU ownership for each resource version and explicitly order reads and writes. It will read GPU results back only when the game consumes them and process large groups of draws in bounded chunks. Shadow quality and draw distance will have separate controls.
+Reusable buffers and textures will stay in device-local memory on the graphics card. Only changed data will be staged for transfer. The renderer will track CPU and GPU ownership for each resource version and explicitly order reads and writes. It will read GPU results back only when the game consumes them and process large groups of draws in bounded chunks. PC native graphical settings like shadow quality and draw distance will have their own controls within the game's settings menu.
 
 <p align="center"><img src="assets/regaliant-logo.png" alt="Regaliant" width="560"></p>
 

@@ -7,30 +7,27 @@ use std::ops::Range;
 pub(super) struct Part<'a> {
     pub(super) tag: Tag,
     walk: &'a Walk,
-    members: &'a [MaybeUninit<Member>],
-    runs: &'a [MaybeUninit<Run>],
+    view: MemberView<'a>,
     pub(super) ordinals: Range<usize>,
 }
 
 impl<'a> Part<'a> {
     pub(super) fn from_hit(hit: &DrawHit<'a>, recording: u64, to: u64) -> Option<Self> {
-        let slot = &hit.pool.slots[hit.hint.slot];
-        let members = unsafe { &(&*slot.members.get())[..hit.walk.count] };
-        let runs = unsafe { &(&*slot.runs.get())[..hit.walk.run_count] };
+        let view = hit.pool.view(hit.walk);
         let first = hit.hint.member;
         let to = to.min(hit.sealed.span.walk.bytes.end);
-        let count = members[first..].partition_point(|member| unsafe { member.assume_init_ref() }.draw < to);
-        (count != 0).then_some(Self {
+        let end = view.partition(|member| member.draw < to);
+        (first < end).then_some(Self {
             tag: Tag { slot: hit.hint.slot, serial: hit.walk.serial, recording },
-            walk: hit.walk, members, runs, ordinals: first..first + count,
+            walk: hit.walk, view, ordinals: first..end,
         })
     }
 
-    fn member(&self, index: usize) -> Option<(&Member, &Run, DrawWords)> {
+    pub(super) fn member(&self, index: usize) -> Option<(&Member, &Run, DrawWords)> {
         if !self.ordinals.contains(&index) { return None; }
-        let member = unsafe { self.members[index].assume_init_ref() };
+        let member = self.view.member(index)?;
         let words = member.settled.and(member.record).ok()?;
-        let run = unsafe { self.runs.get(member.run)?.assume_init_ref() };
+        let run = self.view.run_of(member)?;
         Some((member, run, DrawWords(words)))
     }
 }
@@ -105,11 +102,6 @@ pub(super) struct Totals {
 impl Totals {
     pub(super) const fn new() -> Self {
         Self { rows: [const { [const { AtomicU64::new(0) }; 5] }; Refusal::ALL.len()], matched: AtomicU64::new(0) }
-    }
-
-    pub(super) fn reset(&self) {
-        for cell in self.rows.iter().flatten() { cell.store(0, Relaxed); }
-        self.matched.store(0, Relaxed);
     }
 
     pub(super) fn c3_refusals(&self, out: &mut String, label: &str) -> u64 {

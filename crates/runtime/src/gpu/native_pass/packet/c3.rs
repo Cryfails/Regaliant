@@ -2,6 +2,7 @@
 //! ride the existing witness batch and keep their original packet owner.
 
 use super::*;
+use crate::gpu::native_pass::direct::part::Tag;
 use crate::hle::libs::agc_cmd::{op, DS_MAGIC};
 
 #[allow(dead_code)] // The price join awaits production native issue timings.
@@ -16,13 +17,13 @@ pub(super) enum Acceptance { #[default] Legacy, Candidate }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Reason {
-    Arm, Extent, Hash, Overlap, MemberCap, MembersMissing, Unreadable(Gap), Unsettled,
+    Arm, Extent, Hash, Overlap, MembersMissing, Unreadable(Gap), Unsettled,
     Copy, BatchEnd(u8), Foreign(u8), Pass(Gap), Colour, DepthAbsent, DepthEnum,
     Stencil, Opaque, Cull, ViewportImage, EarlyOk, DepthClip, Preset, Clamp, Viewport, Store,
 }
 
-const WALK_REASONS: [&str; 22] = [
-    "arm", "extent", "hash", "overlap", "member_cap", "members_missing", "settled_different",
+const WALK_REASONS: [&str; 21] = [
+    "arm", "extent", "hash", "overlap", "members_missing", "settled_different",
     "span_copy", "span_batch_end", "span_foreign", "colour_owner_consumed", "depth_absent",
     "depth_enum_unexpected", "stencil_consumed", "opaque_draw", "cull_output", "viewport_image_mismatch",
     "early_ok", "depth_clip", "depth_control_uncompared", "bias_clamp_unread", "viewport_uncompared",
@@ -37,12 +38,12 @@ impl Reason {
     fn index(self) -> usize {
         match self {
             Self::Arm => 0, Self::Extent => 1, Self::Hash => 2, Self::Overlap => 3,
-            Self::MemberCap => 4, Self::MembersMissing => 5, Self::Unsettled => 6,
-            Self::Copy => 7, Self::BatchEnd(_) => 8, Self::Foreign(_) => 9,
-            Self::Colour => 10, Self::DepthAbsent => 11, Self::DepthEnum => 12,
-            Self::Stencil => 13, Self::Opaque => 14, Self::Cull => 15, Self::ViewportImage => 16,
-            Self::EarlyOk => 17, Self::DepthClip => 18, Self::Preset => 19, Self::Clamp => 20,
-            Self::Viewport => 21, Self::Store => STORE,
+            Self::MembersMissing => 4, Self::Unsettled => 5,
+            Self::Copy => 6, Self::BatchEnd(_) => 7, Self::Foreign(_) => 8,
+            Self::Colour => 9, Self::DepthAbsent => 10, Self::DepthEnum => 11,
+            Self::Stencil => 12, Self::Opaque => 13, Self::Cull => 14, Self::ViewportImage => 15,
+            Self::EarlyOk => 16, Self::DepthClip => 17, Self::Preset => 18, Self::Clamp => 19,
+            Self::Viewport => 20, Self::Store => STORE,
             Self::Unreadable(gap) => UNREAD + gap.index(), Self::Pass(gap) => PASS + gap.index(),
         }
     }
@@ -70,7 +71,7 @@ pub(super) struct Census {
 }
 
 impl Census {
-    pub(super) fn visit(&mut self, draws: &mut SpanDraws<'_>, at: u64, word: u32) {
+    pub(super) fn visit(&mut self, draws: &mut SpanDraws<impl Iterator<Item = u64>>, at: u64, word: u32) {
         if self.first.is_none() && self.nop_payload == Some(at) {
             self.first = opcode(op::NOP as u8, Some(word)).err();
             self.nop_payload = None;
@@ -95,26 +96,24 @@ impl Census {
         };
     }
 
-    pub(super) fn finish(self, draws: &SpanDraws<'_>) -> Result<(), Reason> {
+    pub(super) fn finish(self, draws: &SpanDraws<impl Iterator<Item = u64>>) -> Result<(), Reason> {
         if let Some(reason) = self.first { return Err(reason); }
         if !draws.valid || draws.next_header != draws.end { return Err(Reason::Extent); }
-        if draws.total > SPAN_DRAWS { return Err(Reason::MemberCap); }
-        if draws.total != draws.members.len() || draws.matched != draws.members.len() {
+        if draws.total != draws.member_count || draws.matched != draws.member_count {
             return Err(Reason::MembersMissing);
         }
         Ok(())
     }
 }
 
-pub(super) fn check_walk(walk: &Walk, members: &[Member], runs: &[MaybeUninit<Run>]) -> Result<(), Reason> {
-    if members.is_empty() { return Err(Reason::MembersMissing); }
-    if members.len() > MEMBERS { return Err(Reason::MemberCap); }
-    for member in members {
+pub(super) fn check_walk(walk: &Walk, view: MemberView<'_>) -> Result<(), Reason> {
+    if view.len() == 0 { return Err(Reason::MembersMissing); }
+    for member in view.members() {
         member.settled.map_err(|_| Reason::Unsettled)?;
         member.base.map_err(Reason::Unreadable)?;
         let record = member.record.map_err(Reason::Unreadable)?;
         if member.modifier & (1 << 32) != 0 { return Err(Reason::Opaque); }
-        let run = unsafe { runs.get(member.run).ok_or(Reason::MembersMissing)?.assume_init_ref() };
+        let run = view.run_of(member).ok_or(Reason::MembersMissing)?;
         run.raster.map_err(Reason::Pass)?;
         let (base, _, width) = run.index.map_err(Reason::Unreadable)?;
         if uses_compacted_indices(walk.values.compacted_indices, Some((base, width)), Some(record)) {
@@ -175,6 +174,7 @@ impl Local {
 pub(in crate::gpu::native_pass) struct Score {
     pub(super) epoch: u64,
     pub(super) mode: Mode,
+    pub(super) opening: c2w::Totals,
     accepted: [AtomicU64; 2],
     reasons: [[AtomicU64; 3]; REASON_COUNT],
     opcodes: [AtomicU64; 256],
@@ -182,6 +182,7 @@ pub(in crate::gpu::native_pass) struct Score {
     old_entries: AtomicU64,
     old_stops: AtomicU64,
     skipped: AtomicU64,
+    native_parts: AtomicU64,
     members_native: AtomicU64,
     members_old: AtomicU64,
     clears: AtomicU64,
@@ -199,10 +200,10 @@ pub(in crate::gpu::native_pass) struct Score {
 
 impl Score {
     pub(in crate::gpu::native_pass) fn new(epoch: u64, mode: Mode) -> Self {
-        Self { epoch, mode, accepted: Default::default(),
+        Self { epoch, mode, opening: c2w::Totals::new(), accepted: Default::default(),
             reasons: [const { [const { AtomicU64::new(0) }; 3] }; REASON_COUNT],
             opcodes: [const { AtomicU64::new(0) }; 256], cost: Default::default(),
-            old_entries: 0.into(), old_stops: 0.into(), skipped: 0.into(),
+            old_entries: 0.into(), old_stops: 0.into(), skipped: 0.into(), native_parts: 0.into(),
             members_native: 0.into(), members_old: 0.into(), clears: 0.into(), mixed: 0.into(),
             owned_unexecuted: 0.into(), replay: 0.into(), both: 0.into(), old_draw_in_owned: 0.into(),
             old_draw_after_discard: 0.into(), pending: 0.into(), attempts: 0.into(), lost: 0.into(), pending_high: 0.into() }
@@ -240,7 +241,9 @@ impl Score {
         largest.fetch_max(ticks, Relaxed);
     }
 
-    pub(super) fn fold(&self, local: &Local) {
+    pub(super) fn fold(&self, recorder: &c2w::Local) {
+        recorder.fold(&self.opening);
+        let local = &recorder.c3;
         self.old_entries.fetch_add(local.old_entries, Relaxed);
         self.old_stops.fetch_add(local.stops, Relaxed);
         self.skipped.fetch_add(local.skipped, Relaxed);
@@ -260,12 +263,26 @@ pub(in crate::gpu::native_pass) struct Receipt {
     terminal: AtomicBool,
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum Execution { Old(bool), Native }
+pub(super) struct NativePartReceipt {
+    tag: Tag,
+    kept: AtomicBool,
+}
+
+impl NativePartReceipt {
+    pub(super) fn new(tag: Tag) -> Self { Self { tag, kept: AtomicBool::new(false) } }
+}
+
+pub(super) enum Execution { Old(bool), Native(Arc<NativePartReceipt>) }
 
 impl Receipt {
     pub(super) fn new(owner: &Arc<BatchOwner>, hint: DrawHint, kind: Execution) -> Option<Self> {
         let score = owner.c3.as_ref()?;
+        if let Execution::Native(part) = &kind
+            && (part.tag.slot != hint.slot || part.tag.serial != hint.serial)
+        {
+            score.lost_receipt();
+            return None;
+        }
         let pending = score.pending.fetch_update(AcqRel, Acquire, |count| (count < RECEIPT_CAP).then_some(count + 1));
         let Ok(pending) = pending else { score.lost_receipt(); return None; };
         score.pending_high.fetch_max(pending + 1, Relaxed);
@@ -276,24 +293,32 @@ impl Receipt {
         use super::super::witness::BatchDisposition::{Submitted, Discarded, Failed};
         if self.terminal.swap(true, AcqRel) { return; }
         let score = self.owner.c3.as_ref().unwrap();
-        let slot = &self.owner.pool.slots[self.hint.slot];
-        // The receipt's Arc pins this slot, generation and member.
-        let member = unsafe { (&*slot.members.get())[self.hint.member].assume_init_ref() };
-        match (self.kind, disposition) {
+        let pool = &self.owner.pool;
+        let slot = &pool.slots[self.hint.slot];
+        // The receipt's Arc pins the published slot and its initialized chain.
+        let walk = unsafe { (*slot.walk.get()).assume_init_ref() };
+        let member = pool.view(walk).member(self.hint.member);
+        let Some(member) = member.filter(|_| walk.serial == self.hint.serial && walk.epoch == self.hint.epoch) else {
+            score.lost_receipt();
+            score.pending.fetch_sub(1, Release);
+            return;
+        };
+        match (&self.kind, disposition) {
             (Execution::Old(clear), Submitted) => {
                 let prior = member.c3_outcome.fetch_or(OLD_KEPT, AcqRel);
                 if prior & OLD_KEPT != 0 { score.both.fetch_add(1, Relaxed); }
                 if prior & NATIVE_SUBMITTED != 0 { score.old_draw_in_owned.fetch_add(1, Relaxed); }
                 if prior & NATIVE_DISCARDED != 0 { score.old_draw_after_discard.fetch_add(1, Relaxed); }
                 score.members_old.fetch_add(1, Relaxed);
-                if clear { score.clears.fetch_add(1, Relaxed); }
+                if *clear { score.clears.fetch_add(1, Relaxed); }
             }
-            (Execution::Native, Submitted) => {
+            (Execution::Native(part), Submitted) => {
                 let prior = member.c3_outcome.fetch_or(NATIVE_SUBMITTED, AcqRel);
                 if prior & OLD_KEPT != 0 { score.old_draw_in_owned.fetch_add(1, Relaxed); }
+                if !part.kept.swap(true, AcqRel) { score.native_parts.fetch_add(1, Relaxed); }
                 score.members_native.fetch_add(1, Relaxed);
             }
-            (Execution::Native, Discarded) => {
+            (Execution::Native(_), Discarded) => {
                 let prior = member.c3_outcome.fetch_or(NATIVE_DISCARDED, AcqRel);
                 if prior & OLD_KEPT != 0 { score.old_draw_after_discard.fetch_add(1, Relaxed); }
             }
@@ -311,12 +336,11 @@ impl Drop for Receipt {
     }
 }
 
-pub(super) fn fold_walk(score: &Score, members: &[MaybeUninit<Member>], acceptance: Acceptance) {
+pub(super) fn fold_walk(score: &Score, view: MemberView<'_>, acceptance: Acceptance) {
     let mut has_native = false;
     let mut has_old = false;
     let mut missing = 0;
-    for member in members {
-        let member = unsafe { member.assume_init_ref() };
+    for member in view.members() {
         let outcome = member.c3_outcome.load(Acquire);
         has_native |= outcome & NATIVE_SUBMITTED != 0;
         has_old |= outcome & OLD_KEPT != 0;
@@ -337,9 +361,9 @@ pub(super) fn prior_claim(origin: &Origin, at: u64) -> Option<u8> {
         if link.acceptance != Acceptance::Candidate || link.span.accepted_ordinal as usize != origin.ordinal
             || !link.span.walk.bytes.contains(&at) { continue; }
         let walk = unsafe { (*slot.walk.get()).assume_init_ref() };
-        let members = unsafe { &(&*slot.members.get())[..walk.count] };
-        let index = members.binary_search_by_key(&at, |member| unsafe { member.assume_init_ref() }.draw).ok()?;
-        let member = unsafe { members[index].assume_init_ref() };
+        let view = owner.pool.view(walk);
+        let index = view.find_draw_by_key(at, || {}).ok()?;
+        let member = view.member(index)?;
         if member.consumed.load(Acquire) & MEMBER_NATIVE != 0 {
             if let Some(score) = &owner.c3 {
                 score.replay.fetch_add(1, Relaxed);
@@ -357,10 +381,11 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, flips: us
     let accepted = legacy + candidate;
     let view = view.map_or_else(|| "unavailable".to_owned(), |v| v.to_string());
     let (native, old, mixed, missed) = (load(&score.members_native), load(&score.members_old), load(&score.mixed), load(&score.owned_unexecuted));
+    let native_parts = load(&score.native_parts);
     let (replay, both, dup_old, discarded_old) = (load(&score.replay), load(&score.both), load(&score.old_draw_in_owned), load(&score.old_draw_after_discard));
     let attempts = load(&score.attempts);
     let (pending, lost) = (load(&score.pending) + attempts, load(&score.lost));
-    let refused = pool.c2w.c3_refusals(out, label);
+    let refused = score.opening.c3_refusals(out, label);
     let old_entries = load(&score.old_entries);
     let stops = load(&score.old_stops);
     let clears = load(&score.clears);
@@ -370,7 +395,7 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, flips: us
     let main = matched.saturating_sub(worker);
     let main_walk = load(&pool.totals.parts[12]);
     let kept = native + old;
-    let _ = writeln!(out, "NPASS C3 label={label} view={view} accepted_walks={accepted} candidate_walks={candidate} legacy_walks={legacy} native_parts=0 refused_parts={refused} mixed_walks={mixed} members_native={native} members_old={old} members_kept={kept} matched_members={matched} worker_members={worker} main_cp_part_members={main} main_cp_walk_members={main_walk} owned_unexecuted={missed} replay_after_emit={replay} double_claims={both} old_draw_in_owned={dup_old} old_draw_after_discard={discarded_old} epoch_exempt=0 sh_restores=0 binds_invalidated=0 rendering_begun=0 rendering_reused=0 cp_packets_kept=1 old_arm_entries={old_entries} old_arm_stops={stops} old_clears_kept={clears} skipped={skipped} receipts_pending={pending} receipts_lost={lost}");
+    let _ = writeln!(out, "NPASS C3 label={label} view={view} accepted_walks={accepted} candidate_walks={candidate} legacy_walks={legacy} native_parts={native_parts} refused_parts={refused} mixed_walks={mixed} members_native={native} members_old={old} members_kept={kept} matched_members={matched} worker_members={worker} main_cp_part_members={main} main_cp_walk_members={main_walk} owned_unexecuted={missed} replay_after_emit={replay} double_claims={both} old_draw_in_owned={dup_old} old_draw_after_discard={discarded_old} epoch_exempt=0 sh_restores=0 binds_invalidated=0 rendering_begun=0 rendering_reused=0 cp_packets_kept=1 old_arm_entries={old_entries} old_arm_stops={stops} old_clears_kept={clears} skipped={skipped} receipts_pending={pending} receipts_lost={lost}");
     for (index, row) in score.reasons.iter().enumerate() {
         let reason = match index {
             STORE => "store_unformed".into(),
@@ -406,5 +431,32 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, flips: us
         let _ = writeln!(out, "NPASS C3_COST label={label} group={group} hits={hits} ticks={ticks} timer_pair_ticks={pair:.3} per_unit_ns={per_unit} us_per_flip={per_flip} largest_thread_us=unavailable largest_recorder_us={largest}");
     }
     let verdict = if replay + both + dup_old + discarded_old + missed + pending + lost > 0 { "fail" } else { "unproved" };
-    let _ = writeln!(out, "NPASS C3_SMOKE label={label} flips={flips} native_parts=0 members_native={native} replay_after_emit={replay} double_claims={both} old_draw_in_owned={dup_old} old_draw_after_discard={discarded_old} owned_unexecuted={missed} receipts_pending={pending} receipts_lost={lost} verdict={verdict}");
+    let _ = writeln!(out, "NPASS C3_SMOKE label={label} flips={flips} native_parts={native_parts} members_native={native} replay_after_emit={replay} double_claims={both} old_draw_in_owned={dup_old} old_draw_after_discard={discarded_old} owned_unexecuted={missed} receipts_pending={pending} receipts_lost={lost} verdict={verdict}");
+}
+
+#[cfg(test)]
+#[test]
+fn c3_t10_reports_zero_refusals_caps_and_costs() {
+    use super::super::direct::part::Refusal;
+    let pool = Pool::new();
+    let score = Score::new(1, Mode::ForcedOld);
+    let mut out = String::new();
+    render(&mut out, "U", Some(6), 0, &score, &pool);
+
+    let walk_rows = out.lines().filter(|row| row.contains(" phase=walk ")).count();
+    assert_eq!(walk_rows, REASON_COUNT);
+    assert!(!out.contains("reason=member_cap"));
+    for &reason in Refusal::ALL {
+        for start in [0, 1] {
+            assert!(out.contains(&format!("phase=open reason={} walks=0 parts=0 members=0 at_recording_start={start}", reason.name())));
+            assert!(out.contains(&format!("part_closed_early=0 reason={} at_recording_start={start} parts=0 members_old=0", reason.name())));
+        }
+    }
+    assert!(out.contains("table=refusal_reasons size="));
+    assert!(out.contains("hits=0 high_water=0"));
+    assert!(out.contains("table=receipts size=131072 pending=0 attempts=0 lost=0 high_water=0"));
+    for phase in ["c3_accept", "c3_decide", "c3_member", "c3_close"] {
+        assert!(out.contains(&format!("group={phase} hits=0 ticks=0")));
+    }
+    assert!(out.contains("receipts_pending=0 receipts_lost=0 verdict=unproved"));
 }

@@ -25,7 +25,7 @@ fn packet_under_512_report() {
             let w = matches!(label, "W" | "W0");
             let w2 = (label == "W2").then(|| rres_w2::arm.fixture_arm(epoch));
             arm(epoch, label != "L", label == "K2", false, false, false, label,
-                matches!(label, "K" | "K2"), w, w2.is_some());
+                matches!(label, "K" | "K2"), w, w2.is_some(), None);
             window_report::score_fixture_entry(epoch);
             f.bind(SPOT);
             f.pool().producer(f.producer, false, |_, state| state.pass_epoch = epoch).unwrap();
@@ -81,7 +81,7 @@ fn under_512_walks(f: &E1Fixture) {
         let _recording = rres_w::chunk(w_epoch(), start + 65 * 20);
         for i in 0..65 {
             let draw = start + i * 20;
-            let _scope = begin_draw(draw, false, || 0).unwrap();
+            let _scope = begin_draw(draw, false, || 0).0.unwrap();
             begin_operands(draw, false, None);
             compare_draw(DrawEvidence::cached(None));
         }

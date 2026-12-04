@@ -464,6 +464,8 @@ const RRES_W2: u64 = 1 << 54;
 const K2_PRESET: u64 = 1 << 53;
 const C2W: u64 = 1 << 52;
 const C3_RETAINED: u64 = 1 << 51;
+static C3_WINDOW: parking_lot::Mutex<Option<Arc<c3::Score>>> = parking_lot::Mutex::new(None);
+static C3_RETAINED_OWNERS: parking_lot::Mutex<usize> = parking_lot::Mutex::new(0);
 const WINDOW_BITS: u64 = !(K2_PRESET | PRESET_SWITCH | PACKET_ONLY | ARMED_RO_READS | SITE_TIMERS
     | LEGACY_READS | K2T_OBSERVE | WITNESS_B | CAPTURE_FAMILY | RRES_W | RRES_W2 | C2W | C3_RETAINED);
 
@@ -534,8 +536,7 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, si
     }
     if rres_w2 { super::rres_w::reset(epoch); }
     if let Some(score) = c3 {
-        pool.c2w.reset();
-        *pool.c3_window.lock() = Some(score);
+        *C3_WINDOW.lock() = Some(score);
     }
     totals.k2.reset(epoch);
     for (hits, rva) in &pool.loss { hits.store(0, Relaxed); rva.store(0, Relaxed); }
@@ -1589,9 +1590,6 @@ struct Pool {
     examples: [ReportSample<BiasExample>; BIAS_EXAMPLES],
     e1_failure: ReportSample<E1Failure>,
     totals: Totals,
-    c2w: c2w::Totals,
-    c3_window: parking_lot::Mutex<Option<Arc<c3::Score>>>,
-    c3_retained: parking_lot::Mutex<usize>,
     fields: [FieldCounts; FIELD_NAMES.len()],
     callers: [Caller; CALLERS],
     caller_cap: Cap,
@@ -1640,8 +1638,7 @@ impl Pool {
             submission_cap: Cap::new(), span_draw_cap: Cap::new(), example_cap: Cap::new(),
             examples_used: AtomicUsize::new(0), examples: [const { ReportSample::new() }; BIAS_EXAMPLES],
             e1_failure: ReportSample::new(),
-            totals: Totals::default(), c2w: c2w::Totals::new(), c3_window: parking_lot::Mutex::new(None),
-            c3_retained: parking_lot::Mutex::new(0), fields: [const { FieldCounts::new() }; FIELD_NAMES.len()],
+            totals: Totals::default(), fields: [const { FieldCounts::new() }; FIELD_NAMES.len()],
             callers: [const { Caller::new() }; CALLERS], caller_cap: Cap::new(), caller_live: AtomicUsize::new(0),
             loss: [const { (AtomicU64::new(0), AtomicU64::new(0)) }; Gap::ALL.len()],
             checks: [const { AtomicU64::new(0) }; 9],
@@ -3168,7 +3165,7 @@ impl PendingBatch {
             }
         }
         if candidate {
-            let mut retained = pool.c3_retained.lock();
+            let mut retained = C3_RETAINED_OWNERS.lock();
             *retained += 1;
             ACTIVE.fetch_or(C3_RETAINED, Release);
         }
@@ -3242,7 +3239,7 @@ impl Drop for BatchOwner {
         pool.untallied_walks.fetch_sub(released, Relaxed);
         pool.batches_live.fetch_sub(1, AcqRel);
         if self.candidate {
-            let mut retained = pool.c3_retained.lock();
+            let mut retained = C3_RETAINED_OWNERS.lock();
             *retained -= 1;
             if *retained == 0 { ACTIVE.fetch_and(!C3_RETAINED, Release); }
         }
@@ -3480,10 +3477,9 @@ impl Current {
         if let Some(local) = &self.c2w
             && let Some(score) = self.origin.as_ref().and_then(|origin| origin.batch.c3.as_ref())
         {
-            score.fold(&local.c3);
+            score.fold(local);
         }
         if epoch() != self.epoch { return; }
-        if let Some(c2w) = &self.c2w { c2w.fold(&pool.c2w); }
         pool.totals.reach.fold(&self.reach);
         let [links, link_max, steps, step_max, first, first_ticks, replay, replay_ticks] = self.lookup.get();
         let profile = &pool.totals.profile;
@@ -3525,8 +3521,7 @@ impl WorkerCapture {
         let Some(score) = &origin.batch.c3 else { return; };
         CURRENT.with_borrow_mut(|current| {
             if let Some(local) = current.c2w.take() {
-                score.fold(&local.c3);
-                if current.epoch == epoch() { local.fold(&origin.batch.pool.c2w); }
+                score.fold(&local);
             }
         });
     }
@@ -3670,7 +3665,7 @@ pub(in crate::gpu) fn prepare_submission(queue: u32, buffers: &[(u64, u32)]) -> 
     let Some(pool) = POOL.get() else { return Batch::default(); };
     let mut batch = PendingBatch::default();
     if settings & C2W != 0 {
-        batch.c3 = pool.c3_window.lock().as_ref().filter(|score| score.epoch == active).cloned();
+        batch.c3 = C3_WINDOW.lock().as_ref().filter(|score| score.epoch == active).cloned();
     }
     if settings & RRES_W != 0 {
         let Some(parts) = pool.w_parts(active) else { return Batch::default(); };
@@ -4203,8 +4198,8 @@ pub(in crate::gpu) fn begin_draw(at: u64, worker: bool, command: impl FnOnce() -
     (scope, if c3_old { BeginRoute::Decide } else { BeginRoute::Old })
 }
 
-pub(super) fn render_c2w(out: &mut String, label: &str, view: Option<u32>) {
-    if let Some(pool) = POOL.get() { pool.c2w.render(out, label, view); }
+pub(super) fn render_c2w(out: &mut String, label: &str, view: Option<u32>, score: &c3::Score) {
+    score.opening.render(out, label, view);
 }
 
 pub(super) fn render_c3(out: &mut String, label: &str, view: Option<u32>, flips: usize, score: &c3::Score) {
@@ -5767,9 +5762,9 @@ mod tests {
         assert_eq!(flags, MEMBER_CLAIMED | MEMBER_READABLE | MEMBER_VERIFIED | 0x08);
         assert!(!claim_native(&legacy.consumed));
         let totals = Totals::default();
-        note_completed_walk(&totals, &[MaybeUninit::new(native)]);
+        fold_completed_walk(&totals, std::iter::once(&native), |_| {});
         assert_eq!(totals.all_equal.load(Relaxed), 0);
-        note_completed_walk(&totals, &[MaybeUninit::new(legacy)]);
+        fold_completed_walk(&totals, std::iter::once(&legacy), |_| {});
         assert_eq!(totals.all_equal.load(Relaxed), 1);
     }
 
@@ -5779,8 +5774,7 @@ mod tests {
         let check = |prefix: &[u32]| {
             let start = 0x1000;
             let at = start + 4 * prefix.len() as u64;
-            let members = [MaybeUninit::new(fixture_member(at, 0))];
-            let mut draws = SpanDraws::new(start, at + 20, &members);
+            let mut draws = SpanDraws::new(start, at + 20, std::iter::once(at), 1);
             let mut census = c3::Census::default();
             for (i, word) in prefix.iter().copied().chain([0xc003_2500, 0, 0, 0, 0]).enumerate() {
                 census.visit(&mut draws, start + 4 * i as u64, word);
@@ -5841,20 +5835,24 @@ mod tests {
         let origin = fixture_origin(&retained);
         let owner = &origin.batch;
         let slot = &pool.slots[id];
-        let members = unsafe { &*slot.members.get() };
+        let walk = unsafe { (*slot.walk.get()).assume_init_ref() };
+        let view = pool.view(walk);
         let hint = |member| DrawHint { owner: Arc::as_ptr(owner) as usize, slot: id,
-            member, serial: 0, epoch: FIXTURE_EPOCH };
+            member, serial: walk.serial, epoch: walk.epoch, handle: 0 };
         let mut submitted = None;
         let mut discarded = None;
         let mut old = None;
         for i in 0..2 {
-            let member = unsafe { members[i].assume_init_ref() };
+            let member = view.member(i).unwrap();
             assert!(claim_native(&member.consumed));
             assert!(c3::prior_claim(&origin, member.draw).is_some(), "unflagged retake");
             let batch = if i == 0 { &mut submitted } else { &mut discarded };
-            WitnessBatch::attach_c3(batch, c3::Receipt::new(owner, hint(i), c3::Execution::Native).unwrap());
+            let part = Arc::new(c3::NativePartReceipt::new(super::super::direct::part::Tag {
+                slot: id, serial: hint(i).serial, recording: i as u64 + 1,
+            }));
+            WitnessBatch::attach_c3(batch, c3::Receipt::new(owner, hint(i), c3::Execution::Native(part)).unwrap());
         }
-        let suffix = unsafe { members[2].assume_init_ref() };
+        let suffix = view.member(2).unwrap();
         assert!(c3::prior_claim(&origin, suffix.draw).is_none());
         let legacy_link = unsafe { (*pool.slots[legacy].sealed.get()).assume_init_ref() };
         assert_eq!(legacy_link.acceptance, c3::Acceptance::Legacy);
@@ -5885,6 +5883,7 @@ mod tests {
         drop((old, discarded, submitted, origin, retained, batch));
         let out = report(&score);
         assert!(out.contains("accepted_walks=2 candidate_walks=1 legacy_walks=1"));
+        assert!(out.contains("native_parts=1"));
         assert!(out.contains("mixed_walks=1 members_native=1 members_old=3"));
         assert!(out.contains("old_draw_in_owned=1 old_draw_after_discard=1"));
         assert!(out.contains("old_clears_kept=1"));
@@ -5893,14 +5892,57 @@ mod tests {
     }
 
     #[test]
+    fn c3_walk_over_512_members_completes_census_and_receipts() {
+        use crate::gpu::native_pass::witness::{Batch as WitnessBatch, BatchDisposition};
+        const COUNT: usize = 527;
+        let pool = Arc::new(Pool::new());
+        let score = Arc::new(c3::Score::new(FIXTURE_EPOCH, c3::Mode::Native));
+        let mut pending = PendingBatch { c3: Some(Arc::clone(&score)), ..Default::default() };
+        let start = 0x1000;
+        let end = start + COUNT as u64 * 20;
+        let id = add_worker_walk_with_admission(&pool, &mut pending, 1, start, COUNT, Some(Ok(())));
+        let batch = pending.publish(&pool);
+        let owner = batch.0.as_ref().unwrap();
+        let walk = unsafe { (*pool.slots[id].walk.get()).assume_init_ref() };
+        let view = pool.view(walk);
+        let mut draws = SpanDraws::new(start, end, view.members().map(|member| member.draw), view.len());
+        let mut census = c3::Census::default();
+        for member in view.members() {
+            for (word, value) in [0xc003_2500, 0, 0, 0, 0].into_iter().enumerate() {
+                census.visit(&mut draws, member.draw + word as u64 * 4, value);
+            }
+        }
+        assert_eq!(census.finish(&draws), Ok(()));
+
+        let part = Arc::new(c3::NativePartReceipt::new(super::super::direct::part::Tag {
+            slot: id, serial: walk.serial, recording: 1,
+        }));
+        let mut receipt_batch = None;
+        for (ordinal, member) in view.members().enumerate() {
+            assert!(claim_native(&member.consumed));
+            let hint = DrawHint { owner: Arc::as_ptr(owner) as usize, slot: id,
+                member: ordinal, serial: walk.serial, epoch: walk.epoch, handle: 0 };
+            let receipt = c3::Receipt::new(owner, hint, c3::Execution::Native(Arc::clone(&part))).unwrap();
+            WitnessBatch::attach_c3(&mut receipt_batch, receipt);
+        }
+        receipt_batch.as_ref().unwrap().settle(BatchDisposition::Submitted);
+        drop((receipt_batch, batch));
+        assert_eq!(pool.slots[id].state.load(Acquire), FREE);
+        let mut report = String::new();
+        c3::render(&mut report, "N", Some(6), 1, &score, &pool);
+        assert!(report.contains("candidate_walks=1 legacy_walks=0 native_parts=1"));
+        assert!(report.contains("members_native=527 members_old=0 members_kept=527"));
+        assert!(report.contains("owned_unexecuted=0"));
+        assert!(report.contains("receipts_pending=0 receipts_lost=0"));
+    }
+
+    #[test]
     fn c3_t3_post_split_end_and_recording_incarnation_follow_the_recorder() {
         let pool = Arc::new(Pool::new());
-        let mut pending = PendingBatch::default();
-        let id = add_worker_walk(&pool, &mut pending, 1, 0x1000, 5);
-        let slot = &pool.slots[id];
-        // A same-run cut must prepare from member 2, even if the later
-        // recorder wins the start race. Its trailing state belongs elsewhere.
-        unsafe { (*slot.walk.get()).assume_init_mut().run_count = 1; }
+        let score = Arc::new(c3::Score::new(FIXTURE_EPOCH, c3::Mode::Native));
+        let mut pending = PendingBatch { c3: Some(score), ..Default::default() };
+        let at = |ordinal: u64| 0x1000 + 20 * ordinal;
+        add_worker_walk_with_admission(&pool, &mut pending, 1, at(0), 40, Some(Ok(())));
         let batch = pending.publish(&pool);
         let origin = fixture_origin(&batch);
         let take = |from, to, first| {
@@ -5912,23 +5954,34 @@ mod tests {
             });
             let ordinals = with_current_draw(from, FIXTURE_EPOCH, DrawLookup::Begin { worker: true }, None,
                 |_, walk, _| Ok(walk.hash), |hit| {
+                    assert_eq!(hit.sealed.acceptance, c3::Acceptance::Candidate);
                     let part = c2w::Part::from_hit(&hit, recording, to).unwrap();
                     assert_eq!(part.ordinals.start, first);
+                    if first == 30 {
+                        let (last_in_chunk, first_run, _) = part.member(31).unwrap();
+                        let (first_in_chunk, next_run, _) = part.member(32).unwrap();
+                        assert_eq!((last_in_chunk.draw, first_in_chunk.draw), (at(31), at(32)));
+                        assert!(std::ptr::eq(first_run, next_run));
+                        assert!(part.member(29).is_none());
+                        assert!(part.member(34).is_none());
+                    }
                     part.ordinals.clone()
                 }).unwrap();
             (guard, recording, ordinals)
         };
-        let (later, late_tag, range) = take(0x1028, 0x1050, 2);
-        assert_eq!(range, 2..4);
-        extend_worker_chunk(0x1050, 0x1064, 20, 1);
+        // A same-run cut crosses the 31/32 chunk boundary even when the later
+        // recorder wins the start race. Its trailing state belongs elsewhere.
+        let (later, late_tag, range) = take(at(30), at(34), 30);
+        assert_eq!(range, 30..34);
+        extend_worker_chunk(at(34), at(40), 20, 1);
         assert_eq!(CURRENT.with_borrow(|current| current.c2w.as_ref().unwrap().recording()), late_tag);
         drop(later);
-        let (early, early_tag, range) = take(0x1000, 0x1028, 0);
-        assert_eq!(range, 0..2);
+        let (early, early_tag, range) = take(at(0), at(30), 0);
+        assert_eq!(range, 0..30);
         assert_ne!(early_tag, late_tag);
         drop(early);
-        let (_retake, retake_tag, range) = take(0x1050, 0x1064, 4);
-        assert_eq!(range, 4..5);
+        let (_retake, retake_tag, range) = take(at(34), at(40), 34);
+        assert_eq!(range, 34..40);
         assert_ne!(retake_tag, late_tag);
     }
 
@@ -7077,7 +7130,13 @@ mod tests {
                 .args(["--exact", &test, "--nocapture"]).env(CHILD, "1").output().unwrap();
             assert!(ran.status.success(), "{}\n{}", String::from_utf8_lossy(&ran.stdout),
                 String::from_utf8_lossy(&ran.stderr));
-            for line in String::from_utf8_lossy(&ran.stdout).lines().filter(|line|
+            let output = String::from_utf8_lossy(&ran.stdout);
+            if name == "packet_under_512_report" {
+                let (_, rows) = output.split_once("BEGIN UNDER512").unwrap();
+                let (rows, _) = rows.split_once("END UNDER512").unwrap();
+                println!("BEGIN UNDER512{rows}END UNDER512");
+            }
+            for line in output.lines().filter(|line|
                 line.starts_with("NPASS PACKET_POOL ") || line.starts_with("NPASS PACKET_BYTES "))
             {
                 println!("{line}");
@@ -7254,7 +7313,8 @@ mod tests {
             };
             assert_eq!(run(false), run(true));
             let mut c2 = String::new();
-            render_c2w(&mut c2, "K2", Some(6));
+            let score = C3_WINDOW.lock().as_ref().unwrap().clone();
+            render_c2w(&mut c2, "K2", Some(6), &score);
             assert!(c2.contains("reason=part_small parts=0 members=0"));
             assert!(c2.contains("split_draws=0 sync_waited_parts=0"));
         });
@@ -7271,7 +7331,7 @@ mod tests {
             f.emit(f.draw, 0);
             f.exit();
             let packet = prepare_submission(crate::gpu::GFX, &[(f.begin, 1024)]);
-            let score = f.pool().c3_window.lock().as_ref().unwrap().clone();
+            let score = C3_WINDOW.lock().as_ref().unwrap().clone();
             let report = || {
                 let mut out = String::new();
                 render_c3(&mut out, "U", Some(6), 32, &score);
@@ -7507,7 +7567,7 @@ mod tests {
                 assert_eq!((member.draw, member.record, member.settled), (draw, Ok(chunk_words(i)), Ok(())));
                 assert_eq!(view.run_ordinal(member), run);
                 assert!(std::ptr::eq(view.run_of(member).unwrap(), view.run(run).unwrap()));
-                let _scope = begin_draw(draw, false, || 0).unwrap();
+                let _scope = begin_draw(draw, false, || 0).0.unwrap();
                 compare_draw(DrawEvidence::cached(None));
             }
             assert_eq!(chunk_fixture_counts(f, &["chunks_not_returned"]), [count.div_ceil(32) as u64]);
@@ -7574,7 +7634,7 @@ mod tests {
             drop(batch);
             stop();
             assert_eq!(chunk_fixture_counts(f, &["chunks_not_returned"]), [3]);
-            arm(FIXTURE_EPOCH + 1, false, false, true, false, false, "L", false, false, false);
+            arm(FIXTURE_EPOCH + 1, false, false, true, false, false, "L", false, false, false, None);
             assert_eq!(chunk_fixture_counts(f, &["chunks_peak_in_use", "chunks_not_returned"]), [0, 0]);
             assert_eq!(f.pool().bank().available(), CHUNKS - 3);
             drop(replay);

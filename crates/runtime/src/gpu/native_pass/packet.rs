@@ -3113,6 +3113,7 @@ struct SealedLink {
     execution_hash: AtomicU8,
     start_seen: AtomicBool,
     rres_first: Option<AtomicU8>,
+    p3: c2w::SealNeed,
     next: Option<std::num::NonZeroUsize>,
 }
 
@@ -3165,6 +3166,7 @@ impl PendingBatch {
             span, overlap: false, execution_hash: AtomicU8::new(0), start_seen: AtomicBool::new(false),
             acceptance: if admission == Some(Ok(())) { c3::Acceptance::Candidate } else { c3::Acceptance::Legacy },
             refusal: admission.and_then(Result::err).map(c3::WalkRefusal::from),
+            p3: c2w::SealNeed::NONE,
             rres_first: self.w_parts.as_ref().map(|_| AtomicU8::new(0)), next: self.first,
         }); }
         self.first = Some(link(id));
@@ -3569,10 +3571,7 @@ fn capture_origin(origin: &Origin, at: u64) -> Option<((u64, i32), Option<u8>, O
         next = sealed.next;
         if sealed.span.accepted_ordinal as usize == origin.ordinal && sealed.span.walk.bytes.contains(&at) {
             let walk = unsafe { (*slot.walk.get()).assume_init_ref() };
-            let colors = match walk.values.pass.and_then(pass_colours) {
-                Ok(Value::Formats(slots)) => Some(slots.iter().flatten().count() as u8),
-                _ => None,
-            };
+            let colors = c2w::walk_colours(walk);
             return Some(((walk.section, walk.draw_index), colors, walk.values.preset.ok()));
         }
     }
@@ -3794,6 +3793,10 @@ fn try_match(pool: &Pool, id: usize, walk: &Walk, batch: &mut PendingBatch,
         next = other.next;
     }
     batch.push(pool, id, walk, selected, admission);
+    if admission == Some(Ok(())) {
+        let sealed = unsafe { (*pool.slots[id].sealed.get()).assume_init_mut() };
+        c2w::seal_need(&mut sealed.p3, walk, access.view());
+    }
     if overlaps {
         unsafe { (*pool.slots[id].sealed.get()).assume_init_mut().overlap = true; }
     }
@@ -8495,6 +8498,11 @@ mod tests {
                 f.exit();
                 {
                     let batch = prepare_submission(crate::gpu::GFX, &[(f.begin, 1024)]);
+                    let owner = batch.0.as_ref().unwrap();
+                    let slot = &owner.pool.slots[owner.first.get() - 1];
+                    let sealed = unsafe { (*slot.sealed.get()).assume_init_ref() };
+                    assert_eq!(sealed.acceptance, c3::Acceptance::Legacy);
+                    assert_eq!(sealed.p3, c2w::SealNeed::NONE);
                     let _buffer = batch.buffer(0, false).unwrap();
                     let capture = current_origin().unwrap();
                     let _worker = enter_worker_chunk(Some(&capture), f.draw, f.draw + 20, || 1).unwrap();
@@ -8515,9 +8523,26 @@ mod tests {
                 }).map(str::to_owned).collect::<Vec<_>>()
             };
             assert_eq!(run(false), run(true));
+
+            // The clip gate still refuses live candidates. Exercise the store-off seal on a candidate fixture.
+            assert!(!super::super::direct::store::startup::enabled());
+            let pool = Arc::new(Pool::new());
+            let mut pending = PendingBatch::default();
+            let id = add_worker_walk_with_admission(&pool, &mut pending, 1, 0x1000, 1, Some(Ok(())));
+            let slot = &pool.slots[id];
+            let walk = unsafe { (*slot.walk.get()).assume_init_ref() };
+            let sealed = unsafe { (*slot.sealed.get()).assume_init_mut() };
+            assert_eq!(sealed.acceptance, c3::Acceptance::Candidate);
+            c2w::seal_need(&mut sealed.p3, walk, pool.view(walk));
+            assert_eq!(sealed.p3, c2w::SealNeed::NONE);
+            drop(pending.publish(&pool));
+
             let mut c2 = String::new();
             let score = c3::WINDOW.read().as_ref().unwrap().clone();
             render_c2w(&mut c2, "K2", Some(6), 32, 0.0, Some(&score));
+            super::super::direct::store_client::render(&mut c2, "K2");
+            assert_eq!(e1_counts(&c2, "NPASS C2_STORE label=K2 ", &["store_lookups"]), [0]);
+            assert!(c2.contains("NPASS C2W_NEED label=K2 view=6 seal_walks=0 seal_ok=0 seal_ns=0 need_known=0 fits=0 need_refused=0 words_need_max=0 sgpr_need_max=0 seal_ns_per_walk=0\n"), "{c2}");
             assert!(c2.contains("reason=part_small parts=0 members=0"));
             assert!(c2.contains("split_draws=0 sync_waited_parts=0"));
         });

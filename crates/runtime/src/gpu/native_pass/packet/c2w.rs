@@ -152,11 +152,13 @@ pub(super) const SEAL_SEGMENTS: usize = 4;
 
 /// A pair the seal resolved, and the first run of the walk that has it.
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(test, derive(Eq, PartialEq))]
 #[allow(dead_code)] // Read by P3's plan from C2W.31 (`seal_facts`, `P3Plan`).
 pub(super) struct Segment { first_run: u32, pair: store_client::SealedPair }
 
 /// What the seal saved for P3. Fixed size, Copy, no heap. NONE: unarmed, a legacy walk or the store off.
 #[derive(Clone, Copy, Debug)]
+#[cfg_attr(test, derive(Eq, PartialEq))]
 pub(super) struct SealNeed {
     /// NONE: `room_unknown_p3`.
     status: Result<(), Refusal>,
@@ -181,18 +183,15 @@ static SEAL_WALKS: AtomicU64 = AtomicU64::new(0);
 static SEAL_OK: AtomicU64 = AtomicU64::new(0);
 static SEAL_TICKS: AtomicU64 = AtomicU64::new(0);
 
-/// The walk's colour count, the one rule capture (`capture_origin`, packet.rs: the same four lines) and the seal share.
-/// `walk_colours_equals_the_capture_rule` pins the copy to it.
-fn walk_colours(walk: &Walk) -> Option<u8> {
+/// The walk's colour count shared by capture and the seal.
+pub(super) fn walk_colours(walk: &Walk) -> Option<u8> {
     match walk.values.pass.and_then(pass_colours) {
         Ok(Value::Formats(slots)) => Some(slots.iter().flatten().count() as u8),
         _ => None,
     }
 }
 
-/// Production entry, called once for each Candidate walk at seal (C2W.33 calls it from `try_match`). Store off: returns with `out`
-/// as it was (NONE). It writes only `out`: no live register, no `Cp::reg`, no `Exec::cmd()`.
-#[allow(dead_code)] // The seal calls it from C2W.33.
+/// Called once for each candidate walk at seal. With the store off, `out` stays NONE.
 pub(super) fn seal_need(out: &mut SealNeed, walk: &Walk, view: MemberView<'_>) {
     if !crate::gpu::native_pass::direct::store::startup::enabled() { return; }
     let t0 = crate::gpu::flightrec::now();
@@ -281,8 +280,8 @@ fn need_with(seal: &SealNeed, head: &dyn Fn(StageReceipt) -> Option<u16>) -> Res
     Ok(Need { words, sgpr_dwords: seal.sgpr_dwords })
 }
 
-/// The seal's record of a walk. C2W.33 reads it from the sealed link (`hit.sealed.p3`); until then no walk has one.
-fn sealed_need(_hit: &DrawHit<'_>) -> SealNeed { SealNeed::NONE }
+/// The walk's saved seal record.
+fn sealed_need(hit: &DrawHit<'_>) -> SealNeed { hit.sealed.p3 }
 
 /// What P3 gives the open step besides a plan: its sizing of the part, and the facts of each member's programs that the SH step
 /// reads (`seal_facts`, or a test's).
@@ -3295,29 +3294,6 @@ mod tests {
             Totals::new().render_need(&mut out, label, Some(6), 10_000_000, [4, 3, 42]);
             assert_eq!(out, format!("NPASS C2W_NEED label={label} view=6 seal_walks=4 seal_ok=3 seal_ns=4200 need_known=0 fits=0 need_refused=0 words_need_max=0 sgpr_need_max=0 seal_ns_per_walk=1050\n"));
         }
-    }
-
-    #[test]
-    fn walk_colours_equals_the_capture_rule() {
-        // Slots 0 and 6 have a usage: two colours (the fixture of capture's own test).
-        let mut pass = PassSlot::default();
-        pass.colours[0] = 0x2000;
-        pass.colours[3] = 0x3000;
-        pass.colours[6] = 0x4000;
-        pass.owners[0].usage = 1;
-        pass.owners[6].usage = 3;
-        let walk = Walk { values: OpenValues { pass: Ok(pass), ..Default::default() }, ..Default::default() };
-        assert_eq!(walk_colours(&walk), Some(2));
-        // A pass that was not read has no count.
-        assert_eq!(walk_colours(&Walk::default()), None);
-        // The rule is capture's: the expression of `capture_origin` is, up to white space, the one `walk_colours` copies. A change
-        // of either fails here until both agree.
-        let rule: String = "match walk.values.pass.and_then(pass_colours) { Ok(Value::Formats(slots)) => Some(slots.iter().flatten().count() as u8), _ => None, }"
-            .split_whitespace().collect();
-        let packet = include_str!("../packet.rs").replace("\r\n", "\n");
-        let body = &packet[packet.find("fn capture_origin(").unwrap()..];
-        let body: String = body[..body.find("\n}\n").unwrap()].split_whitespace().collect();
-        assert!(body.contains(&format!("letcolors={rule};")), "capture_origin's colour rule changed: update `walk_colours`");
     }
 
     #[test]

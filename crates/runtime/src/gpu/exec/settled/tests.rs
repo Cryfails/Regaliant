@@ -68,9 +68,9 @@ fn t3(opcode: u32, payload: u32) -> u32 {
     (3 << 30) | (((payload - 1) & 0x3FFF) << 16) | (opcode << 8)
 }
 
-/// A plain type-3 packet at `at`, first payload dword 0.
+/// A plain type-3 packet at `at` with both payload dwords set to zero.
 fn pk(at: u64, opcode: u32) -> SpanPacket {
-    SpanPacket { at, header: t3(opcode, 2), first: 0 }
+    SpanPacket { at, header: t3(opcode, 2), first: 0, second: 0 }
 }
 
 fn bit(i: usize) -> u32 {
@@ -341,9 +341,9 @@ cause!(settle_refuses_after_epoch_run_writes, 29);
 fn settle_all_clean_is_proven_with_the_fixtures_fields() {
     let e = epoch();
     assert_eq!(ask(0), Settled::Proven(Proof { executor: 7, batch: 3, epoch_done: 10, done: 12, next_seq: 40, map_gen: e.map_gen, span_packets: 0 }));
-    let span = [pk(0x2000, op::SET_SH_REG), pk(0x2010, op::DRAW_INDEX_INDIRECT), pk(0x2024, op::NOP)];
+    let span = [context_control(0x1ff0, SHADOW_DISABLE), pk(0x2000, op::SET_SH_REG), pk(0x2010, op::DRAW_INDEX_INDIRECT), pk(0x2024, op::NOP)];
     let got = settle(&Fixture { dirty: 0 }, reads(), Span::Packets { packets: &span, members: &[0x2010] }, &e);
-    assert!(matches!(got, Settled::Proven(Proof { span_packets: 3, .. })), "{got:?}");
+    assert!(matches!(got, Settled::Proven(Proof { span_packets: 4, .. })), "{got:?}");
 }
 
 #[test]
@@ -417,17 +417,23 @@ fn settle_range_check_refuses_uncovered_words_outside_full() {
 #[test]
 fn span_class_clean_is_only_the_allowlist() {
     let clean = [op::SET_CONTEXT_REG, op::SET_SH_REG, op::SET_UCONFIG_REG, op::NOP, op::CONTEXT_CONTROL, op::DRAW_INDEX_INDIRECT];
+    let disable = context_control(0x10, 0x8000_0000);
+    let at = 0x20;
     for opcode in 0..=0xFFu32 {
-        // The packet sits at a listed member position, so a DRAW is allowed here.
-        let want = if clean.contains(&opcode) { SpanClass::Clean } else { SpanClass::Writer };
-        assert_eq!(span_class(&pk(0x10, opcode), &[0x10]), want, "opcode {opcode:#x}");
-        // With no member listed, a draw is a writer and nothing else changes.
-        let want = if clean.contains(&opcode) && opcode != op::DRAW_INDEX_INDIRECT { SpanClass::Clean } else { SpanClass::Writer };
-        assert_eq!(span_class(&pk(0x10, opcode), &[]), want, "opcode {opcode:#x} without a member");
+        let packets = [disable, pk(at, opcode)];
+        for members in [&[at][..], &[]] {
+            let proven = clean.contains(&opcode) && (opcode != op::DRAW_INDEX_INDIRECT || !members.is_empty());
+            let got = settle_span(&packets, members);
+            if proven {
+                assert!(matches!(got, Settled::Proven(_)), "opcode {opcode:#x}: {got:?}");
+            } else {
+                assert_eq!(got, Settled::Unknown(Unknown::InSpanWriter { at, opcode }), "opcode {opcode:#x}");
+            }
+        }
     }
-    // The compute bit (bit 1) is not a predicate.
-    let compute = SpanPacket { at: 0, header: t3(op::SET_SH_REG, 2) | 2, first: 0 };
-    assert_eq!(span_class(&compute, &[]), SpanClass::Clean);
+    // Bit 1 selects compute shaders without predicating the packet.
+    let compute = SpanPacket { header: t3(op::SET_SH_REG, 2) | 2, ..pk(at, op::SET_SH_REG) };
+    assert!(matches!(settle_span(&[disable, compute], &[]), Settled::Proven(_)));
 }
 
 #[test]
@@ -435,7 +441,7 @@ fn settle_refuses_a_span_writer_at_its_packet() {
     let e = epoch();
     let src = Fixture { dirty: 0 };
     for opcode in [op::WRITE_DATA, op::WAIT_REG_MEM, op::DISPATCH_DIRECT, op::INDIRECT_BUFFER, op::RELEASE_MEM, op::DMA_DATA, op::COND_EXEC, 0xFE] {
-        let span = [pk(0x3000, op::SET_SH_REG), pk(0x3010, op::DRAW_INDEX_INDIRECT), pk(0x3024, opcode), pk(0x3040, op::NOP)];
+        let span = [context_control(0x2ff0, SHADOW_DISABLE), pk(0x3000, op::SET_SH_REG), pk(0x3010, op::DRAW_INDEX_INDIRECT), pk(0x3024, opcode), pk(0x3040, op::NOP)];
         let got = settle(&src, reads(), Span::Packets { packets: &span, members: &[0x3010] }, &e);
         assert_eq!(got, Settled::Unknown(Unknown::InSpanWriter { at: 0x3024, opcode }), "{opcode:#x}");
     }
@@ -448,12 +454,94 @@ fn settle_refuses_a_span_writer_at_its_packet() {
     assert_eq!(settle(&Fixture { dirty: bit(8) }, reads(), Span::Unread, &e), Settled::Unknown(Unknown::SpanUnread));
 }
 
+const SHADOWING_REPORT: u32 = 0x800;
+const SET_OPCODES: [u32; 3] = [op::SET_CONTEXT_REG, op::SET_SH_REG, op::SET_UCONFIG_REG];
+
+fn context_control(at: u64, second: u32) -> SpanPacket {
+    SpanPacket { second, ..pk(at, op::CONTEXT_CONTROL) }
+}
+
+fn settle_span(packets: &[SpanPacket], members: &[u64]) -> Settled {
+    settle(&Fixture { dirty: 0 }, reads(), Span::Packets { packets, members }, &epoch())
+}
+
+#[test]
+fn rres293_shadowing_refuses_all_bare_sets() {
+    for opcode in SET_OPCODES {
+        let at = 0x3010;
+        assert_eq!(
+            settle_span(&[pk(at, opcode)], &[]),
+            Settled::Unknown(Unknown::InSpanWriter { at, opcode: SHADOWING_REPORT | opcode }),
+        );
+    }
+}
+
+#[test]
+fn rres293_shadowing_accepts_all_sets_after_disable() {
+    for opcode in SET_OPCODES {
+        let packets = [context_control(0x3000, 0x8000_0000), pk(0x3010, opcode)];
+        let got = settle_span(&packets, &[]);
+        assert!(matches!(got, Settled::Proven(Proof { span_packets: 2, .. })), "{got:?}");
+    }
+}
+
+#[test]
+fn rres293_shadowing_zero_control_preserves_state() {
+    let at = 0x3020;
+    let noop = context_control(0x3010, 0);
+    for opcode in SET_OPCODES {
+        let set = pk(at, opcode);
+        assert_eq!(
+            settle_span(&[noop, set], &[]),
+            Settled::Unknown(Unknown::InSpanWriter { at, opcode: SHADOWING_REPORT | opcode }),
+        );
+        let got = settle_span(&[context_control(0x3000, 0x8000_0000), noop, set], &[]);
+        assert!(matches!(got, Settled::Proven(Proof { span_packets: 3, .. })), "{got:?}");
+    }
+}
+
+#[test]
+fn rres293_shadowing_refuses_other_control_values() {
+    let at = 0x3010;
+    for second in [1 << 1, 0x8000_0002, 0x8000_0004] {
+        let packets = [context_control(0x3000, 0x8000_0000), context_control(at, second)];
+        assert_eq!(
+            settle_span(&packets, &[]),
+            Settled::Unknown(Unknown::InSpanWriter { at, opcode: SHADOWING_REPORT | op::CONTEXT_CONTROL }),
+        );
+    }
+}
+
+#[test]
+fn rres293_shadowing_refuses_short_context_control() {
+    let (at, opcode) = (0x3000, op::CONTEXT_CONTROL);
+    let short = SpanPacket { header: t3(opcode, 1), ..pk(at, opcode) };
+    assert_eq!(settle_span(&[short], &[]), Settled::Unknown(Unknown::InSpanWriter { at, opcode }));
+}
+
+#[test]
+fn rres293_shadowing_refuses_maximum_encoded_count() {
+    let (at, opcode) = (0x3000, op::NOP);
+    let malformed = SpanPacket { header: t3(opcode, 0x4000), ..pk(at, opcode) };
+    assert_eq!(settle_span(&[malformed], &[]), Settled::Unknown(Unknown::InSpanWriter { at, opcode }));
+}
+
+#[test]
+fn rres293_shadowing_refuses_unordered_or_duplicate_addresses() {
+    for at in [0x3000, 0x3010] {
+        let packets = [context_control(0x3010, 0x8000_0000), pk(at, op::SET_CONTEXT_REG)];
+        assert_eq!(settle_span(&packets, &[]), Settled::Unknown(Unknown::SpanUnread));
+    }
+    let packets = [pk(0x3010, op::WRITE_DATA), pk(0x3000, op::NOP)];
+    assert_eq!(settle_span(&packets, &[]), Settled::Unknown(Unknown::SpanUnread));
+}
+
 /// RRES.29.2 (1): a draw that is not a listed member is a writer, wherever it sits in the span.
 #[test]
 fn settle_refuses_a_draw_that_is_not_a_member() {
     let e = epoch();
     let src = Fixture { dirty: 0 };
-    let span = [pk(0x3000, op::SET_SH_REG), pk(0x3010, op::DRAW_INDEX_INDIRECT), pk(0x3030, op::DRAW_INDEX_INDIRECT), pk(0x3050, op::NOP)];
+    let span = [context_control(0x2ff0, SHADOW_DISABLE), pk(0x3000, op::SET_SH_REG), pk(0x3010, op::DRAW_INDEX_INDIRECT), pk(0x3030, op::DRAW_INDEX_INDIRECT), pk(0x3050, op::NOP)];
     let got = settle(&src, reads(), Span::Packets { packets: &span, members: &[0x3010] }, &e);
     assert_eq!(got, Settled::Unknown(Unknown::InSpanWriter { at: 0x3030, opcode: op::DRAW_INDEX_INDIRECT }));
     // The first draw is a non-member when the list names another position; with no members, any draw refuses.
@@ -463,8 +551,8 @@ fn settle_refuses_a_draw_that_is_not_a_member() {
     assert_eq!(got, Settled::Unknown(Unknown::InSpanWriter { at: 0x3010, opcode: op::DRAW_INDEX_INDIRECT }));
     // Every listed member: Proven. Another draw opcode is never a member.
     let got = settle(&src, reads(), Span::Packets { packets: &span, members: &[0x3010, 0x3030] }, &e);
-    assert!(matches!(got, Settled::Proven(Proof { span_packets: 4, .. })), "{got:?}");
-    let multi = [SpanPacket { at: 0x3010, header: t3(op::DRAW_INDEX_INDIRECT_MULTI, 9), first: 0 }];
+    assert!(matches!(got, Settled::Proven(Proof { span_packets: 5, .. })), "{got:?}");
+    let multi = [SpanPacket { at: 0x3010, header: t3(op::DRAW_INDEX_INDIRECT_MULTI, 9), first: 0, second: 0 }];
     let got = settle(&src, reads(), Span::Packets { packets: &multi, members: &[0x3010] }, &e);
     assert_eq!(got, Settled::Unknown(Unknown::InSpanWriter { at: 0x3010, opcode: op::DRAW_INDEX_INDIRECT_MULTI }));
 }
@@ -485,8 +573,8 @@ fn settle_refuses_an_empty_packet_list() {
 fn settle_refuses_a_ds_magic_nop_without_a_label() {
     let e = epoch();
     let src = Fixture { dirty: 0 };
-    let private = SpanPacket { at: 0x3024, header: t3(op::NOP, 3), first: DS_MAGIC };
-    let span = [pk(0x3000, op::SET_SH_REG), private, pk(0x3040, op::NOP)];
+    let private = SpanPacket { at: 0x3024, header: t3(op::NOP, 3), first: DS_MAGIC, second: 0 };
+    let span = [context_control(0x2ff0, SHADOW_DISABLE), pk(0x3000, op::SET_SH_REG), private, pk(0x3040, op::NOP)];
     let got = settle(&src, reads(), Span::Packets { packets: &span, members: &[] }, &e);
     assert_eq!(got, Settled::Unknown(Unknown::InSpanWriter { at: 0x3024, opcode: REPORT_PRIVATE_NOP }));
     // The same NOP with an ordinary first dword is a plain NOP.
@@ -502,13 +590,13 @@ fn settle_refuses_predicated_and_non_type3_packets() {
     let src = Fixture { dirty: 0 };
     let ask = |p: SpanPacket| settle(&src, reads(), Span::Packets { packets: &[p], members: &[0x3000] }, &e);
     for (opcode, name) in [(op::SET_SH_REG, "set"), (op::NOP, "nop"), (op::DRAW_INDEX_INDIRECT, "member draw")] {
-        let predicated = SpanPacket { at: 0x3000, header: t3(opcode, 2) | 1, first: 0 };
+        let predicated = SpanPacket { at: 0x3000, header: t3(opcode, 2) | 1, first: 0, second: 0 };
         assert_eq!(ask(predicated), Settled::Unknown(Unknown::InSpanWriter { at: 0x3000, opcode: REPORT_PREDICATED | opcode }), "predicated {name}");
     }
     for ty in [0u32, 1, 2] {
         // The opcode field of a non-type-3 header is not an opcode: a header shaped like a clean one is still refused.
         let header = (ty << 30) | (op::NOP << 8);
-        assert_eq!(ask(SpanPacket { at: 0x3000, header, first: 0 }), Settled::Unknown(Unknown::InSpanWriter { at: 0x3000, opcode: REPORT_NOT_TYPE3 | ty }), "type {ty}");
+        assert_eq!(ask(SpanPacket { at: 0x3000, header, first: 0, second: 0 }), Settled::Unknown(Unknown::InSpanWriter { at: 0x3000, opcode: REPORT_NOT_TYPE3 | ty }), "type {ty}");
     }
     assert!(matches!(ask(pk(0x3000, op::DRAW_INDEX_INDIRECT)), Settled::Proven(_)), "the unpredicated member draw is clean");
 }

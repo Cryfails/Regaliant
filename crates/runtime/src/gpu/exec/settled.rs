@@ -30,21 +30,21 @@ pub(in crate::gpu) struct Reads<'a> {
     pub uncovered: &'a [GuestRange],
 }
 
-/// One packet of the span as the caller read it from the command buffer: where it is, its raw header dword and its
-/// first payload dword (0 if the packet has none). `settle` itself classifies it; no caller label is trusted.
+/// A packet from the command buffer: its address, raw header and first two payload dwords.
+/// Each absent payload dword is zero. The settle rule classifies the packet from these values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::gpu) struct SpanPacket {
     pub at: u64,
     pub header: u32,
     pub first: u32,
+    pub second: u32,
 }
 
 /// The span between part open and the part's last member, or a point read (no later member).
 /// `Unread`: the caller could not list the span.
 ///
-/// `Packets`: every packet of the span (an empty list is refused as `SpanUnread`), and `members`, the positions (`SpanPacket::at`) of the part's own member
-/// draws. A draw that is not at a listed member position is a writer (a render target, storage or streamout
-/// writer), whatever its opcode.
+/// `Packets` lists every packet in strictly increasing address order and the addresses of its member draws.
+/// An empty or unordered list is refused as `SpanUnread`. Draws outside the member list are writers.
 #[derive(Clone, Copy, Debug)]
 pub(in crate::gpu) enum Span<'a> {
     Point,
@@ -59,6 +59,11 @@ pub(in crate::gpu) const REPORT_PRIVATE_NOP: u32 = 0x100 | crate::hle::libs::agc
 pub(in crate::gpu) const REPORT_PREDICATED: u32 = 0x200;
 /// Added to the header's type (`header >> 30`) for a packet that is not type 3.
 pub(in crate::gpu) const REPORT_NOT_TYPE3: u32 = 0x400;
+/// Added to the opcode when register shadowing could write guest memory.
+pub(in crate::gpu) const REPORT_SHADOWING: u32 = 0x800;
+
+// Bit 31 updates the shadow enables. All other bits are clear when shadowing is disabled.
+const SHADOW_DISABLE: u32 = 0x8000_0000;
 
 /// The facts of an epoch the pure rule copies into a proof, whatever the source's epoch holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -298,8 +303,20 @@ pub(in crate::gpu) fn settle<S: SettleSource>(src: &S, reads: Reads<'_>, span: S
         // (A part with a member has at least its own draw in the span: an empty list is a span not listed.)
         Span::Packets { packets: [], .. } => return no(U::SpanUnread),
         Span::Packets { packets, members } => {
-            if let Some(p) = packets.iter().find(|p| span_class(p, members) != SpanClass::Clean) {
-                return no(U::InSpanWriter { at: p.at, opcode: span_report_opcode(p) });
+            use crate::hle::libs::agc_cmd::op;
+
+            if packets.windows(2).any(|pair| pair[0].at >= pair[1].at) {
+                return no(U::SpanUnread);
+            }
+            // The shadow state at span open is unknown.
+            let mut shadow_off = false;
+            for p in packets {
+                if span_class(p, members, shadow_off) != SpanClass::Clean {
+                    return no(U::InSpanWriter { at: p.at, opcode: span_report_opcode(p, shadow_off) });
+                }
+                if (p.header >> 8) & 0xFF == op::CONTEXT_CONTROL && p.second == SHADOW_DISABLE {
+                    shadow_off = true;
+                }
             }
             u32::try_from(packets.len()).unwrap_or(u32::MAX)
         }
@@ -384,39 +401,45 @@ pub(super) enum SpanClass {
     Writer,
 }
 
-/// The allowlist of a span (spec section 4), decided from the packet's raw header and first payload dword only:
-/// register-set packets, a plain NOP, CONTEXT_CONTROL and a DRAW_INDEX_INDIRECT at a member position. Everything
-/// else is a writer or unknown: any packet that is not type 3, any predicated packet, a private NOP (first payload
-/// dword `DS_MAGIC`), a draw that is not a listed member, memory writes, DMA, RELEASE_MEM, EVENT_WRITE*, any wait,
-/// any dispatch, INDIRECT_BUFFER (not followed), COND_EXEC and any opcode not listed.
-pub(super) fn span_class(p: &SpanPacket, members: &[u64]) -> SpanClass {
+/// The allowlist of a span, decided from the raw packet and the shadow state proved so far.
+/// Plain NOPs and member DRAW_INDEX_INDIRECT packets are clean. Register SETs are clean only
+/// after CONTEXT_CONTROL disables shadowing. Other packets are refused unless allowed below.
+pub(super) fn span_class(p: &SpanPacket, members: &[u64], shadow_off: bool) -> SpanClass {
     use crate::hle::libs::agc_cmd::{op, DS_MAGIC};
-    // Not type 3, or predicated (bit 0; bit 1 is the compute shader type): not read as a packet at all.
-    if p.header >> 30 != 3 || p.header & 1 != 0 {
+    let count = (p.header >> 16) & 0x3fff;
+    let payload_dwords = count + 1;
+    // Bit 0 is the predicate. Bit 1 selects compute shaders.
+    if p.header >> 30 != 3 || p.header & 1 != 0 || count == 0x3fff {
         return SpanClass::Writer;
     }
     match (p.header >> 8) & 0xFF {
-        op::SET_CONTEXT_REG | op::SET_SH_REG | op::SET_UCONFIG_REG | op::CONTEXT_CONTROL => SpanClass::Clean,
+        op::CONTEXT_CONTROL if payload_dwords >= 2 && matches!(p.second, 0 | SHADOW_DISABLE) => SpanClass::Clean,
+        op::SET_CONTEXT_REG | op::SET_SH_REG | op::SET_UCONFIG_REG if shadow_off => SpanClass::Clean,
         op::NOP if p.first != DS_MAGIC => SpanClass::Clean,
         op::DRAW_INDEX_INDIRECT if members.contains(&p.at) => SpanClass::Clean,
         _ => SpanClass::Writer,
     }
 }
 
-/// The `opcode` an `InSpanWriter` names for a packet `span_class` refused: its opcode, tagged when its header or
-/// payload refused it (`REPORT_*`).
-pub(super) fn span_report_opcode(p: &SpanPacket) -> u32 {
+/// The opcode an InSpanWriter names, with a reporting label for the refusal where applicable.
+pub(super) fn span_report_opcode(p: &SpanPacket, shadow_off: bool) -> u32 {
     use crate::hle::libs::agc_cmd::{op, DS_MAGIC};
     if p.header >> 30 != 3 {
         return REPORT_NOT_TYPE3 | (p.header >> 30);
     }
     let opcode = (p.header >> 8) & 0xFF;
     if p.header & 1 != 0 {
-        REPORT_PREDICATED | opcode
-    } else if opcode == op::NOP && p.first == DS_MAGIC {
-        REPORT_PRIVATE_NOP
-    } else {
-        opcode
+        return REPORT_PREDICATED | opcode;
+    }
+    let count = (p.header >> 16) & 0x3fff;
+    if count == 0x3fff {
+        return opcode;
+    }
+    match opcode {
+        op::CONTEXT_CONTROL if count > 0 && !matches!(p.second, 0 | SHADOW_DISABLE) => REPORT_SHADOWING | opcode,
+        op::SET_CONTEXT_REG | op::SET_SH_REG | op::SET_UCONFIG_REG if !shadow_off => REPORT_SHADOWING | opcode,
+        op::NOP if p.first == DS_MAGIC => REPORT_PRIVATE_NOP,
+        _ => opcode,
     }
 }
 
@@ -682,7 +705,7 @@ impl SettleSource for ExecSource<'_> {
 /// Entries of the ring of `Proven` answers waiting for their writers to complete.
 pub(super) const RING: usize = 256;
 /// Most ranges one entry keeps (more: the answer is dropped, counted).
-pub(super) const MAX_RANGES: usize = 64;
+pub(in crate::gpu) const MAX_RANGES: usize = 64;
 
 #[derive(Clone, Copy)]
 struct Entry {

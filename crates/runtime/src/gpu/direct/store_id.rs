@@ -272,6 +272,19 @@ pub(super) fn captured_early_ok(
     Ok(!(writes.z_write || writes.s_write))
 }
 
+/// `captured_early_ok` for a seal: the registered 0x203 word and the preset's marks, without the
+/// code-export check (the content hash binds the code capture checked; an export is in the word).
+/// A word that can kill, or alpha to mask at reset, needs the marks: without them it is unformed.
+pub(super) fn sealed_early_ok(dsc: u32, writes: Option<PresetWrites>, early_auto: bool) -> Result<bool, Unformed> {
+    let a2m = alpha_to_mask_reset()?;
+    let (z_write, s_write) = match writes {
+        Some(writes) => (writes.z_write, writes.s_write),
+        None if dsc & KILL_ENABLE != 0 || a2m => return Err(Unformed::EarlyOkPresetWrites),
+        None => (false, false),
+    };
+    native_early_ok(dsc, a2m, z_write, s_write, early_auto)
+}
+
 pub(super) fn alpha_to_mask_reset() -> Result<bool, Unformed> {
     use super::record::{DEFAULTS, DefaultSource, DefaultState};
     match DEFAULTS[DefaultState::AlphaToCoverage as usize].source {

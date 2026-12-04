@@ -3058,10 +3058,12 @@ fn pre_record_rec(ps: &mut PreState, prog: &'static Prog, w: &'static Writer<'st
     }
     // (A member of the run at hand, `item_runs`; else this record begins a run.)
     let runs = item_runs() > 0 && kind == 0;
+    let tm = super::exec::Tick::now();
     let user = if runs {
         match member_rec(ps, prog, w, k, addr, user, n) {
             Ok(p) => {
                 ps.last[k] = Some(p.clone());
+                super::exec::member_cost(0, tm);
                 return Ok(p);
             }
             Err(u) => u,
@@ -3111,6 +3113,9 @@ fn pre_record_rec(ps: &mut PreState, prog: &'static Prog, w: &'static Writer<'st
         c.note(prog, ps.flips, addr, kind, &p.user, &p.rec, sc.as_ref());
     }
     ps.last[k] = Some(p.clone());
+    if kind == 0 {
+        super::exec::member_cost(1, tm);
+    }
     Ok(p)
 }
 

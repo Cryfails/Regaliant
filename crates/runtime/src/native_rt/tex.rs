@@ -383,6 +383,8 @@ pub fn first_fill(ex: &mut Exec, img: &NImage, base: u64, plan: &Plan, region: u
     let _ = super::watch::take_dirty(region);
     let n = plan.parts();
     let (mut i, mut bytes, mut zeroed) = (0usize, 0u64, Vec::new());
+    // (`DS_NATIVE_WATCH_INIT`: a watched base's bytes as filled, for their summary.)
+    let mut seen: Option<Vec<u8>> = super::images::watch_init(base).then(Vec::new);
     while i < n {
         let mut j = i + 1;
         let mut len = (plan.packed(i) as usize).next_multiple_of(16);
@@ -417,11 +419,19 @@ pub fn first_fill(ex: &mut Exec, img: &NImage, base: u64, plan: &Plan, region: u
                     zeroed.push(p as u32);
                 }
             }
+            if let Some(v) = seen.as_mut() {
+                for &(p, off) in &offs {
+                    v.extend_from_slice(&dst[off..off + plan.packed(p) as usize]);
+                }
+            }
         }
         let regions: Vec<vk::BufferImageCopy> = offs.iter().map(|&(p, off)| plan.region(p, at + off as u64)).collect();
         ex.upload_regions(img, &regions)?;
         bytes += len as u64;
         i = j;
+    }
+    if let Some(v) = seen {
+        crate::info!("native exec: watch init: {base:#x} {:?}: its first fill from guest memory ({} parts, {} of them not mapped, zeroed): {}", img.desc.format, n, zeroed.len(), super::images::watch_stats(img.desc.format, &v));
     }
     add(FILLS, 1);
     add(FILL_BYTES, bytes);

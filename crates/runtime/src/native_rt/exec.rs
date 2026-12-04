@@ -5107,6 +5107,19 @@ impl RecRef {
 /// members, the executor's over their run's first, those checked the same as the full path's and
 /// unlike it, and members the executor ran as any dispatch.
 static ITEM_RUNS_X: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// What the item runs' members cost against whole dispatches, by stage (nanoseconds and counts):
+/// the records' thread's member and whole dispatch records, the walk's members and whole
+/// dispatches, the executor's (an op from its start, its snapshot's part with it).
+static MEMBER_COST: [AtomicU64; 12] = [const { AtomicU64::new(0) }; 12];
+static MEMBER_COST_PREV: parking_lot::Mutex<[u64; 12]> = parking_lot::Mutex::new([0; 12]);
+
+/// One of `MEMBER_COST`'s six: 0 the records' members, 1 their whole dispatches, 2 the walk's
+/// members, 3 its whole dispatches, 4 the executor's members, 5 its whole dispatches.
+pub(super) fn member_cost(k: usize, t: Tick) {
+    MEMBER_COST[2 * k].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    MEMBER_COST[2 * k + 1].fetch_add(1, Ordering::Relaxed);
+}
 /// The records' thread's counts and these at the last report.
 static ITEM_RUNS_PREV: parking_lot::Mutex<[u64; 15]> = parking_lot::Mutex::new([0; 15]);
 /// The walk's members with a written buffer of their own (`shadow::item_runs_written`).
@@ -5132,6 +5145,16 @@ fn item_runs_report(fl: f64) {
         let n = ITEM_RUNS_WRITTEN.load(Ordering::Relaxed);
         let k = n.saturating_sub(ITEM_RUNS_WRITTEN_PREV.swap(n, Ordering::Relaxed)) as f64 / fl.max(1.0);
         crate::info!("native exec: item runs: the walk's members with a written buffer of their own {k:.1} a flip");
+    }
+    {
+        let now: [u64; 12] = std::array::from_fn(|i| MEMBER_COST[i].load(Ordering::Relaxed));
+        let mut pv = MEMBER_COST_PREV.lock();
+        let d: [u64; 12] = std::array::from_fn(|i| now[i].saturating_sub(pv[i]));
+        *pv = now;
+        let us = |k: usize| d[2 * k] as f64 / 1e3 / (d[2 * k + 1].max(1)) as f64;
+        let ms = |k: usize| d[2 * k] as f64 / 1e6 / fl.max(1.0);
+        let n = |k: usize| d[2 * k + 1] as f64 / fl.max(1.0);
+        crate::info!("native exec: item runs' cost, a flip in the last {fl:.0} flips: the records' thread {:.2} us a member ({:.0}, {:.2} ms) and {:.2} us a whole dispatch ({:.0}, {:.2} ms); the walk {:.2} us a member ({:.0}, {:.2} ms) and {:.2} a whole dispatch ({:.0}, {:.2} ms); the executor {:.2} us a member ({:.0}, {:.2} ms) and {:.2} a whole dispatch ({:.0}, {:.2} ms), each from its op's start (its snapshot's part with it)", us(0), n(0), ms(0), us(1), n(1), ms(1), us(2), n(2), ms(2), us(3), n(3), ms(3), us(4), n(4), ms(4), us(5), n(5), ms(5));
     }
     crate::info!("native exec: item runs, a flip in the last {fl:.0} flips: the records' thread {:.0} members, {:.0} runs begun; no member for the shape {:.1}, a failed read {:.1}, a written resource {:.1}, an image {:.1}, a format {:.1}, a buffer outside {:.1}; checked {:.0} as the whole writer's, {:.1} unlike it; the walk's members {:.0}; the executor's {:.0} over their run's first (checked {:.0} as the full path's, {:.1} unlike it), {:.1} run as any dispatch", d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11], d[12], d[13], d[14]);
 }
@@ -7144,10 +7167,18 @@ impl Front {
             return;
         }
         // (A run's member right after its run's dispatch: only what is its own, `dispatch_member`.)
+        let tm = Tick::now();
         if pre.member.is_some() && self.member_walk_ok(&pre, prog, local, rsrc2, initiator, groups) {
             self.dispatch_member(local, rsrc2, prog, w, pre, groups, initiator);
+            member_cost(1 + 1, tm);
             return;
         }
+        self.dispatch_whole(local, rsrc2, prog, w, pre, groups, initiator);
+        member_cost(3, tm);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_whole(&mut self, local: [u32; 3], rsrc2: u32, prog: &'static Prog, w: &'static Writer<'static>, pre: std::sync::Arc<super::shadow::PreRec>, groups: Groups, initiator: u32) {
         let out = &pre.outcome;
         let srcs = &pre.srcs;
         let (rec, user) = (&pre.rec, &pre.user);
@@ -10201,6 +10232,37 @@ impl Run {
         Ok(())
     }
 
+    /// A dispatch's record's load words made current before it runs (`snap_apply`'s).
+    fn snap_disp(&mut self, d: &mut Disp) {
+        if d.loads_done {
+        } else if let Some(si) = d.snap {
+            d.loads_done = true;
+            let pre = d.rec.pre.clone();
+            self.stats.snap_words += snap_patch_rec(&SNAPS.lock(), si, &mut d.rec, &pre.srcs.loads);
+        } else if exec_takes() && !d.rec.srcs().loads.is_empty() {
+            d.loads_done = true;
+            if loads_foot() && self.loads_clean(&d.rec.srcs().loads, d.h) {
+                self.stats.loads_clean += 1;
+                return;
+            }
+            let pre = d.rec.pre.clone();
+            let (gpu, cpu) = self.mirror_split(&pre.srcs.images, &pre.srcs.loads);
+            if late_words_on() {
+                self.late_words(d.rec.words(), cpu.as_deref().unwrap_or(&pre.srcs.loads), d.h, d.prog.hash);
+            }
+            let cpu = self.loads_changed(cpu.as_deref().unwrap_or(&pre.srcs.loads), d.h);
+            if gpu_loads_check() > 0 && !d.gpu.is_empty() {
+                self.gl_words(d.rec.words(), &cpu, d.prog.hash, &d.gpu);
+            }
+            self.stats.guest_words += patch_from_guest(&mut d.rec, &cpu, d.prog.hash);
+            if loads_watch() == d.prog.hash && self.flips != self.stats.loads_watch_flip {
+                self.stats.loads_watch_flip = self.flips;
+                self.loads_watch_log(d.rec.words(), &gpu, &cpu);
+            }
+            d.own_loads.extend(gpu);
+        }
+    }
+
     /// Every frame drawn: the wait snapshots (`Snap`) as a held frame's release applies them,
     /// here as the executor reaches them. At a wait's marker its copy (waited for up to
     /// `SNAP_WAIT`) is uploaded and becomes the queue's; the queue's uploads and records after
@@ -10386,35 +10448,7 @@ impl Run {
                     self.stats.snap_patched += snap_patch_items(s, v);
                 }
             }
-            Op::Dispatch(d) => {
-                if d.loads_done {
-                } else if let Some(si) = d.snap {
-                    d.loads_done = true;
-                    let pre = d.rec.pre.clone();
-                    self.stats.snap_words += snap_patch_rec(&SNAPS.lock(), si, &mut d.rec, &pre.srcs.loads);
-                } else if exec_takes() && !d.rec.srcs().loads.is_empty() {
-                    d.loads_done = true;
-                    if loads_foot() && self.loads_clean(&d.rec.srcs().loads, d.h) {
-                        self.stats.loads_clean += 1;
-                        return;
-                    }
-                    let pre = d.rec.pre.clone();
-                    let (gpu, cpu) = self.mirror_split(&pre.srcs.images, &pre.srcs.loads);
-                    if late_words_on() {
-                        self.late_words(d.rec.words(), cpu.as_deref().unwrap_or(&pre.srcs.loads), d.h, d.prog.hash);
-                    }
-                    let cpu = self.loads_changed(cpu.as_deref().unwrap_or(&pre.srcs.loads), d.h);
-                    if gpu_loads_check() > 0 && !d.gpu.is_empty() {
-                        self.gl_words(d.rec.words(), &cpu, d.prog.hash, &d.gpu);
-                    }
-                    self.stats.guest_words += patch_from_guest(&mut d.rec, &cpu, d.prog.hash);
-                    if loads_watch() == d.prog.hash && self.flips != self.stats.loads_watch_flip {
-                        self.stats.loads_watch_flip = self.flips;
-                        self.loads_watch_log(d.rec.words(), &gpu, &cpu);
-                    }
-                    d.own_loads.extend(gpu);
-                }
-            }
+            Op::Dispatch(d) => self.snap_disp(d),
             Op::Draw(d) => {
                 if d.loads_done {
                 } else if let Some(si) = d.snap {
@@ -12802,7 +12836,8 @@ impl Run {
                 if exact_wb() && d.prog.plan.resources.iter().any(|r| r.written) {
                     self.gather_due = true;
                 }
-                if d.gpu.is_empty() {
+                let m0 = ITEM_RUNS_X[1].load(Ordering::Relaxed);
+                let r = if d.gpu.is_empty() {
                     self.dispatch(*d)
                 } else {
                     let mut d = d;
@@ -12811,7 +12846,9 @@ impl Run {
                     let r = self.dispatch(*d);
                     self.gpu_loads_probe(chk);
                     r
-                }
+                };
+                member_cost(if ITEM_RUNS_X[1].load(Ordering::Relaxed) != m0 { 4 } else { 5 }, t0);
+                r
             }
             Op::Write { addr, data, wd } => {
                 self.ex.gsync(0, addr);

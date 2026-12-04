@@ -655,14 +655,14 @@ fn probe_cfg() -> Option<&'static (f32, f32, f32, f32, Vec<u64>)> {
 /// with main's bytes as they stand, or its own), filled from main's cache (each piece's largest
 /// value, texels over 30, NaN or infinite values, non-zero bytes), not filled (zeroed at a first
 /// miss), given up for its own, promoted over main's memory.
-fn watch_init(base: u64) -> bool {
+pub(super) fn watch_init(base: u64) -> bool {
     static V: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
     let v = V.get_or_init(|| std::env::var("DS_NATIVE_WATCH_INIT").ok().map(|s| s.split(['+', ':', ',']).filter_map(|b| u64::from_str_radix(b.trim().trim_start_matches("0x"), 16).ok()).collect()).unwrap_or_default());
     !v.is_empty() && v.contains(&base)
 }
 
 /// `watch_init`'s summary of bytes of `format`: `probe_stats` and the share of non-zero bytes.
-fn watch_stats(format: vk::Format, data: &[u8]) -> String {
+pub(super) fn watch_stats(format: vk::Format, data: &[u8]) -> String {
     let (max, hot, bad, mean) = probe_stats(format, data);
     let nz = data.iter().filter(|&&b| b != 0).count();
     format!("max {max:.3} hot {hot} nan/inf {bad} mean {mean:.4} non-zero bytes {:.1}%", 100.0 * nz as f64 / data.len().max(1) as f64)
@@ -1221,7 +1221,7 @@ impl Reg {
             } else {
                 "the executor's own".to_string()
             };
-            crate::info!("native exec: watch init: {:#x} {:?} {}x{}x{} ({} levels) made at title flip {} ({} superseded): {what}; main has at that address: {}", grown.base, grown.format, grown.width, grown.height, grown.layers, grown.levels, self.title_flip, others.len(), crate::gpu::images::with(|im| im.at_base_report(grown.base)));
+            crate::info!("native exec: watch init: {:#x} {:?} {}x{}x{} ({} levels) made at title flip {} ({} superseded): {what}; main has at that address: {}", grown.base, grown.format, grown.width, grown.height, grown.layers, grown.levels, self.title_flip, others.len(), if super::own() { "nothing (native on its own)".to_string() } else { crate::gpu::images::with(|im| im.at_base_report(grown.base)) });
         }
         if let Some(at) = share_at {
             self.shared_insert(grown, at);
@@ -1430,6 +1430,9 @@ impl Reg {
     pub fn writable(&mut self, ex: &mut Exec, key: &ImageKey) -> Result<ImageKey, String> {
         // (Native textures: the image the GPU's from now on, never filled from guest memory again.)
         if super::tex::on() {
+            if watch_init(key.base) && !self.gpu_made.contains(&(key.base, key.width, key.height)) {
+                crate::info!("native exec: watch init: {:#x} {:?} {}x{}x{} written by the GPU from title flip {} on ({})", key.base, key.format, key.width, key.height, key.layers, self.title_flip, if self.ntex.contains_key(key) { "filled from guest memory before" } else { "not filled from guest memory" });
+            }
             self.gpu_made.insert((key.base, key.width, key.height));
             self.tex_forget(key);
             return Ok(*key);
@@ -1469,6 +1472,9 @@ impl Reg {
             || self.gpu_made.contains(&(key.base, key.width, key.height))
             || self.storage_writes(key)
             || self.at_base.get(&key.base).is_some_and(|v| v.iter().any(|o| crate::gpu::images::is_depth(o.format)));
+        if gpu && watch_init(key.base) {
+            crate::info!("native exec: watch init: {:#x} {:?} {}x{}x{} made zeroed for the GPU's writes at title flip {} (to be written {}, depth {}, written before {}, a storage T# {})", key.base, key.format, key.width, key.height, key.layers, self.title_flip, self.for_write, crate::gpu::images::is_depth(key.format), self.gpu_made.contains(&(key.base, key.width, key.height)), self.storage_writes(key));
+        }
         let raw = if gpu { None } else { self.tex_raw(key) };
         let planned = raw.ok_or_else(|| "no T# of it".to_string()).and_then(|r| super::tex::Plan::of(key, &Tsharp::decode(&r)).map(|p| (r, std::sync::Arc::new(p))));
         let filled = planned.and_then(|(raw, plan)| {
@@ -1484,6 +1490,9 @@ impl Reg {
         });
         match filled {
             Ok((raw, plan, region, zeroed)) => {
+                if watch_init(key.base) {
+                    crate::info!("native exec: watch init: {:#x} {:?} {}x{}x{} ({} levels) filled from guest memory at title flip {} as a texture", key.base, key.format, key.width, key.height, key.layers, key.levels, self.title_flip);
+                }
                 if let Some(img) = self.images.get_mut(key) {
                     img.synced = true;
                 }
@@ -2360,7 +2369,7 @@ impl Reg {
                                             let nz = b.iter().filter(|&&x| x != 0).count();
                                             // (Beside main's level 0 of the same image, up to 64 MB: the
                                             // bytes that differ, and the layers holding them.)
-                                            let theirs = if len <= (64 << 20) { crate::gpu::images::with(|im| im.read_level_for(&rk, 0, 0, count)).ok() } else { None };
+                                            let theirs = if len <= (64 << 20) && !super::own() { crate::gpu::images::with(|im| im.read_level_for(&rk, 0, 0, count)).ok() } else { None };
                                             let cmp = match theirs {
                                                 Some((t, _)) if t.len() == b.len() => {
                                                     let per = (b.len() / count.max(1) as usize).max(1);
@@ -2412,7 +2421,7 @@ impl Reg {
                                         top.iter().take(8).map(|(v, n)| format!("{v:#x}: {n}")).collect::<Vec<_>>().join(", ")
                                     };
                                     let mine = self.images.get(&dk).and_then(|img| ex.read_stencil(&img.n, 0, 0).ok()).map_or("unread".to_string(), |b| hist(&b));
-                                    let theirs = crate::gpu::images::with(|im| im.read_level_for(&k, 0, 0, 1)).ok().map_or("unread".to_string(), |(b, _)| hist(&b));
+                                    let theirs = if super::own() { "none (native on its own)".to_string() } else { crate::gpu::images::with(|im| im.read_level_for(&k, 0, 0, 1)).ok().map_or("unread".to_string(), |(b, _)| hist(&b)) };
                                     now = format!("; the stencil of {:#x} now: {mine}; main's image at the plane: {theirs}", dk.base);
                                 }
                             }
@@ -3071,6 +3080,10 @@ impl Reg {
     /// The images the executor's dispatches wrote since the last sync, each
     /// level against main's (the frame just checked): a report line.
     pub fn compare_written(&mut self, ex: &mut Exec, tainted: &std::collections::HashSet<u64>) -> (String, Vec<u64>) {
+        // (Native on its own: main's renderer, the other side, not started.)
+        if super::own() {
+            return ("images not compared: native on its own, main's renderer not started".to_string(), Vec::new());
+        }
         let (mut equal, mut differ, mut tainted_n, mut failed) = (0u64, 0u64, 0u64, 0u64);
         let mut by_writer: HashMap<u64, (u64, u64, u64, String)> = HashMap::default();
         let mut lines: Vec<String> = Vec::new();

@@ -9,7 +9,7 @@ use crate::gpu::native_pass::direct::{
 };
 use crate::gpu::native_pass::direct::part::{DsRegs, EmitState, GameFixed, RasterRegs};
 use crate::gpu::native_pass::direct::record::{DEFAULTS, DefaultSource, DefaultState};
-use crate::gpu::native_pass::direct::{plan as lowering, ring, store_client::{self, StageReceipt}, store_id::PresetWrites};
+use crate::gpu::native_pass::direct::{bindings::PartWords, plan as lowering, ring, store_client::{self, RunInput, SpanKind, StageReceipt}, store_id::PresetWrites};
 use super::super::readers::PacketHeader;
 use crate::gpu::native_pass::witness::Batch as WitnessBatch;
 use crate::gpu::vk::defer;
@@ -117,10 +117,11 @@ pub(super) trait Plan {
     /// Arena words the last `members_left` members still need.
     fn words_left(&self, members_left: usize) -> usize;
     /// Opens the plan over the part's sealed run records and SH actions, before any claim. Every value it
-    /// builds a word from is a sealed one (`SealedRun::root_words`, `SealedRun::header`). `witness(space, index,
+    /// builds a word from is a sealed one (`SealedRun::root_words`, `SealedRun::header`). `starts[i]` is the start
+    /// instance (`DrawWords.0[4]`) of the part's member `i`, as `sh[i]` is its SH action. `witness(space, index,
     /// sealed)` reads the live register and answers only whether it equals `sealed`: it can refuse the part, and
     /// no live value can reach the block.
-    fn open(&mut self, runs: &[SealedRun], sh: &[ShAction],
+    fn open(&mut self, runs: &[SealedRun], sh: &[ShAction], starts: &[u32],
         witness: &mut dyn FnMut(crate::gpu::cp::Space, u32, u32) -> bool) -> Result<(), Refusal>;
     /// Records member `ordinal` through the executor's command buffer. `price` is the member's issue price.
     fn emit(&mut self, cb: ash::vk::CommandBuffer, ordinal: usize, draw: Draw, price: &mut C2Price);
@@ -128,8 +129,15 @@ pub(super) trait Plan {
     fn closed(&mut self);
 }
 
-/// P3's hook: the plan of a part, once its word need is known.
-fn plan_for(_part: &Part<'_>) -> Option<Box<dyn Plan>> { None }
+/// P3's hook: the plan of a part, once its word need is known (`need_for`). A plan opens native draws, so it gives one only when
+/// P7's emit exists (`with_emit`): in game none does yet, and a part whose need fits is refused `emit_missing`.
+fn plan_for(part: &Part<'_>, seal: &SealNeed, need: &Need) -> Option<Box<dyn Plan>> {
+    with_emit(|| P3Plan::new(part, seal, *need))
+}
+
+/// P7's seam: wraps P3's half of a plan with `uses`, `handles`, `emit` and `closed`. None until emit exists. `p3` is made only
+/// when there is an emit to wrap, so a part that gets no plan builds nothing.
+fn with_emit(_p3: impl FnOnce() -> P3Plan) -> Option<Box<dyn Plan>> { None }
 
 // ---------------------------------------------------------------------------------------------
 // C2W.30: P3's sizing of a part (DRAFT-C2W-P3B). The seal (`seal_need`, called once for each Candidate walk at queue submit) resolves
@@ -263,6 +271,167 @@ fn need_with(members: usize, seal: &SealNeed, head: &dyn Fn(StageReceipt) -> Opt
 
 /// The seal's record of a walk. C2W.33 reads it from the sealed link (`hit.sealed.p3`); until then no walk has one.
 fn sealed_need(_hit: &DrawHit<'_>) -> SealNeed { SealNeed::NONE }
+
+/// What P3 gives the open step besides a plan: its sizing of the part, and the facts of each member's programs that the SH step
+/// reads (`seal_facts`, or a test's).
+struct SealView<'a> {
+    need: Result<Need, Refusal>,
+    facts: &'a dyn Fn(usize) -> ProgramFacts,
+}
+
+/// Where P3 reads the store and the live flags from: the production accessors (`LIVE`), or a test's.
+#[derive(Clone, Copy)]
+struct Source {
+    lowered: fn(u16) -> Option<Result<&'static lowering::Lowered, Refusal>>,
+    head: fn(StageReceipt) -> Option<u16>,
+    cpu_args: fn() -> Option<bool>,
+}
+
+impl Source {
+    const LIVE: Self = Self { lowered: store_client::plan::lowered, head: store_client::receipt_head, cpu_args: lowering::cpu_args_now };
+}
+
+/// The segment of the sealed walk that holds run `run`: the last whose first run is not after it.
+fn segment_of(segments: &[Option<Segment>; SEAL_SEGMENTS], run: u32) -> Option<&Segment> {
+    segments.iter().flatten().take_while(|segment| segment.first_run <= run).last()
+}
+
+/// What P3 proves about the programs of run `run`, whose vertex stage's instance location is `inst_loc`, from the sealed pair only
+/// (`uses_base_word` from the lowering's user mask, which `plan::uses_base_word` proves equal to the old arm's; `cpu_args` the live flag
+/// of the program set). UNKNOWN when the seal has none: refused, no lowering, or no such run.
+fn facts_with(seal: &SealNeed, run: u32, inst_loc: Option<u32>, src: &Source) -> ProgramFacts {
+    if seal.status.is_err() { return ProgramFacts::UNKNOWN; }
+    let Some(segment) = segment_of(&seal.segments, run) else { return ProgramFacts::UNKNOWN };
+    let Some(Ok(lowered)) = (src.lowered)(segment.pair.handle) else { return ProgramFacts::UNKNOWN };
+    ProgramFacts {
+        cpu_args: (src.cpu_args)(),
+        uses_base_word: inst_loc.and_then(|location| lowering::uses_base_word(lowered.vertex.user_mask, location)),
+    }
+}
+
+/// `facts_with` for member `ordinal` of `part`: its run's ordinal and sealed instance location. A member or run the walk does not
+/// hold gives UNKNOWN. A refused seal costs one compare.
+fn seal_facts(part: &Part<'_>, seal: &SealNeed, ordinal: usize, src: &Source) -> ProgramFacts {
+    if seal.status.is_err() { return ProgramFacts::UNKNOWN; }
+    let Some(member) = part.view.member(ordinal) else { return ProgramFacts::UNKNOWN };
+    let Some(run) = part.view.run_of(member) else { return ProgramFacts::UNKNOWN };
+    facts_with(seal, part.view.run_ordinal(member) as u32, run.instance.ok(), src)
+}
+
+/// The mapping of the walk's private `Guard` to the lowering's `RootGuard`.
+fn root_guard(guard: Guard) -> lowering::RootGuard {
+    match guard {
+        Guard::Consumed => lowering::RootGuard::Consumed,
+        Guard::NotConsumed => lowering::RootGuard::NotConsumed,
+        Guard::Stale => lowering::RootGuard::Stale,
+    }
+}
+
+/// P3's half of a plan: what it proves about a part from the seal's record and the store, and the opening of its words
+/// (`open`: P3a's `evaluate_part` over the sealed runs). `with_emit` (P7) wraps it with `uses`, `handles`, `emit` and `closed`. The
+/// buffers are kept across opens: no allocation after warm-up.
+#[allow(dead_code)] // No emit exists to wrap it (`with_emit`).
+pub(super) struct P3Plan {
+    /// The part's first ordinal: makes each run's `first` relative to the part (`evaluate_part` wants the first run at 0).
+    start: usize,
+    members: usize,
+    need: Need,
+    descriptors: usize,
+    segments: [Option<Segment>; SEAL_SEGMENTS],
+    /// Any resource of the part's programs is written, or a lowering is missing (counted as writing).
+    writes: bool,
+    /// The facts of the programs of each run of the part, by the run's first ordinal.
+    facts: Vec<(usize, ProgramFacts)>,
+    inputs: Vec<RunInput<'static>>,
+    /// The opened block of words, for P7's emit.
+    words: PartWords,
+    src: Source,
+}
+
+#[allow(dead_code)] // No emit exists to wrap it (`with_emit`).
+impl P3Plan {
+    fn new(part: &Part<'_>, seal: &SealNeed, need: Need) -> Self {
+        let src = Source::LIVE;
+        let mut facts = Vec::new();
+        let mut last = None;
+        for ordinal in part.ordinals.clone() {
+            let at = part.view.member(ordinal).map(|member| part.view.run_ordinal(member));
+            // A member the walk does not hold has no run: its own entry, which says nothing.
+            if at.is_none() || at != last { facts.push((ordinal, seal_facts(part, seal, ordinal, &src))); }
+            last = at;
+        }
+        Self::from_parts(part.ordinals.start, part.ordinals.len(), seal, need, facts, src)
+    }
+
+    fn from_parts(start: usize, members: usize, seal: &SealNeed, need: Need, facts: Vec<(usize, ProgramFacts)>, src: Source) -> Self {
+        let writes = seal.segments.iter().flatten()
+            .any(|segment| !matches!((src.lowered)(segment.pair.handle), Some(Ok(lowered)) if !lowered.writes_resource));
+        Self {
+            start, members, need, descriptors: seal.descriptors as usize, segments: seal.segments, writes, facts,
+            inputs: Vec::new(), words: PartWords::default(), src,
+        }
+    }
+
+    fn words(&self) -> usize { self.need.words }
+
+    /// The part's known words for its last `left` members, plus a descriptor's words for each descriptor of the walk.
+    fn words_left(&self, left: usize) -> usize {
+        part::words_known(left).saturating_add(lowering::DESCRIPTOR_WORDS.saturating_mul(self.descriptors))
+    }
+
+    fn facts(&self, ordinal: usize) -> ProgramFacts {
+        let at = self.facts.partition_point(|&(first, _)| first <= ordinal).saturating_sub(1);
+        self.facts.get(at).map_or(ProgramFacts::UNKNOWN, |&(_, facts)| facts)
+    }
+
+    fn writes_resource(&self) -> bool { self.writes }
+
+    /// Opens the part's words before any claim. In order, for each run: its root by C2-W's guard rule (an unread root
+    /// `bind_unknown`, a stale guard `root_guard_disagrees`), its stage headers (unread, or no run ordinal: `bind_unknown`), its
+    /// first member made relative to the part (`program_interface` before the part's start), its pair's lowering. Then the first run's
+    /// pixel pair: its receipt head (`store_header_changed`) and the live 0x203 held to the registered word through `witness`
+    /// (`shader_control_witness_differs`), and every later run's word must be the first's (the live register shows only the first's).
+    /// Then P3a's evaluation, whose guard rule is the stricter one (`NotConsumed` on a stage that needs its root refuses): a part
+    /// passes only if both pass. No live value reaches a word.
+    fn open(&mut self, runs: &[SealedRun], sh: &[ShAction], starts: &[u32],
+        witness: &mut dyn FnMut(crate::gpu::cp::Space, u32, u32) -> bool,
+    ) -> Result<(), Refusal> {
+        self.inputs.clear();
+        for run in runs {
+            // A root nothing consumed gives no words (`Ok(None)`): it is not taken as safe, and the evaluation refuses a stage that needs it.
+            run.root_words()?;
+            let root = run.root.map_err(|_| Refusal::BindUnknown)?;
+            let stages = run.stages.map(lowering::StageHeader::from);
+            if stages.contains(&lowering::StageHeader::Unread) { return Err(Refusal::BindUnknown); }
+            let at = run.run.ok_or(Refusal::BindUnknown)?;
+            let first = run.first.checked_sub(self.start).ok_or(Refusal::ProgramInterface)?;
+            let segment = segment_of(&self.segments, at).ok_or(Refusal::StoreMiss)?;
+            let lowered = match (self.src.lowered)(segment.pair.handle) {
+                Some(Ok(lowered)) => lowered,
+                Some(Err(reason)) => return Err(reason),
+                None => return Err(Refusal::StoreMiss),
+            };
+            let root = lowering::RootRecord { words: root.words, guards: root.guards.map(root_guard) };
+            self.inputs.push(RunInput { first, lowered, root: Some(root), stages });
+        }
+        let mut first_pair: Option<store_client::SealedPair> = None;
+        for run in runs {
+            let segment = run.run.and_then(|at| segment_of(&self.segments, at)).ok_or(Refusal::BindUnknown)?;
+            match first_pair {
+                None => {
+                    first_pair = Some(segment.pair);
+                    if let Some(ps) = segment.pair.ps {
+                        if (self.src.head)(ps) != Some(ps.version_index.get()) { return Err(Refusal::HeaderChanged); }
+                        if !witness(crate::gpu::cp::Space::Ctx, 0x203, segment.pair.ps_word) { return Err(Refusal::ShaderControl); }
+                    }
+                }
+                Some(first) => if segment.pair.ps_word != first.ps_word { return Err(Refusal::ShaderControl); },
+            }
+        }
+        let span = if self.members == 1 { SpanKind::Point } else { SpanKind::Packets };
+        store_client::evaluate_part(&mut self.words, &self.inputs, sh, starts, span, witness)
+    }
+}
 
 // ---------------------------------------------------------------------------------------------
 // C2W.27: the native part's `emit::State` for each run, one decision with the old draw. The values come from the walk's
@@ -449,12 +618,14 @@ impl<'a> Part<'a> {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct SealedRun {
     pub(super) first: usize,
+    /// The run's ordinal in the walk (the seal's `Segment::first_run` counts in these), none for a run the walk does not hold.
+    pub(super) run: Option<u32>,
     pub(super) root: Read<Root>,
     pub(super) stages: [Read<Option<super::super::readers::PacketHeader>>; 2],
 }
 
 impl SealedRun {
-    fn new(first: usize, run: &Run) -> Self { Self { first, root: run.root, stages: run.stages } }
+    fn new(first: usize, run: &Run) -> Self { Self { first, run: None, root: run.root, stages: run.stages } }
 
     /// The root words a program that reads its root pair gets, by the guard rule of the packet reader
     /// (packet.rs, `Value::Pair`): a run that was not read is `bind_unknown`, a stale guard is
@@ -489,7 +660,7 @@ fn seal_runs<'a>(out: &mut Vec<SealedRun>, ordinals: Range<usize>, run_at: impl 
             continue;
         };
         if last != Some(at) {
-            out.push(SealedRun::new(ordinal, run));
+            out.push(SealedRun { run: u32::try_from(at).ok(), ..SealedRun::new(ordinal, run) });
             last = Some(at);
         }
     }
@@ -556,6 +727,9 @@ pub(super) struct Local {
     /// The SH action of each member of the part being opened or issued, from its first ordinal.
     /// Kept across parts: no allocation after warm-up.
     sh: Vec<[Option<(u32, u32)>; 2]>,
+    /// The start instance of each member of that part (its draw words' fifth word), filled with `sh`.
+    /// Kept across parts: no allocation after warm-up.
+    starts: Vec<u32>,
     /// The sealed runs of the part being opened or issued, filled only for a part that has a plan (`seal_runs`).
     /// Kept across parts: no allocation after warm-up.
     runs: Vec<SealedRun>,
@@ -575,20 +749,25 @@ impl Local {
     pub(super) fn new() -> Self {
         Self { recording: RECORDINGS.fetch_add(1, Relaxed), decision: None,
             opening: [Row::default(); Refusal::ALL.len()], room: [0; ROOM_SLOTS],
-            closing: [[0; CLOSE_CELLS]; Refusal::ALL.len()], price: C2Price::new(true), active: None, sh: Vec::new(), runs: Vec::new(), states: Vec::new(),
+            closing: [[0; CLOSE_CELLS]; Refusal::ALL.len()], price: C2Price::new(true), active: None, sh: Vec::new(), starts: Vec::new(), runs: Vec::new(), states: Vec::new(),
             span: SpanRecord::default(), spans: [0; SPAN_SLOTS], first_unowned: 0, c3: Default::default() }
     }
 
     /// The SH decision of every member of a part, before the room step: from sealed data and one
     /// snapshot of the old arm's globals (`part::sh_decide`), with no CP read and no program
-    /// lookup. The actions go to `self.sh`. A member it cannot decide refuses the part by name.
-    fn sh_stage(&mut self, g: &ShGlobals, plan: Option<&dyn Plan>, ordinals: Range<usize>,
+    /// lookup. The actions go to `self.sh`, and each member's start instance to `self.starts`. A member
+    /// it cannot decide refuses the part by name.
+    fn sh_stage(&mut self, g: &ShGlobals, plan: Option<&dyn Plan>, facts: &dyn Fn(usize) -> ProgramFacts, ordinals: Range<usize>,
         member: impl Fn(usize) -> Result<ShMember, Refusal>,
     ) -> Result<(), Refusal> {
         self.sh.clear();
+        self.starts.clear();
         for ordinal in ordinals {
-            let facts = plan.map_or(ProgramFacts::UNKNOWN, |plan| plan.facts(ordinal));
-            match part::sh_decide(g, facts, &member(ordinal)?) {
+            // A plan's facts first; with none, the seal's (`seal_facts`): one decision for both paths.
+            let facts = plan.map_or_else(|| facts(ordinal), |plan| plan.facts(ordinal));
+            let member = member(ordinal)?;
+            self.starts.push(member.record[4]);
+            match part::sh_decide(g, facts, &member) {
                 Ok(action) => self.sh.push(action),
                 Err(ShStop::Unknown) => return Err(Refusal::ShActionUnknown),
                 Err(ShStop::IndexBounds) => return Err(Refusal::IndexBounds),
@@ -601,11 +780,11 @@ impl Local {
     /// the SH step is refused at the room step by name.
     fn open_native(&mut self, port: &mut dyn C3Port, tag: Tag, family: Family, ordinals: Range<usize>,
         member: impl Fn(usize) -> Result<ShMember, Refusal>, span: Option<Stage<'_>>, plan: Option<Box<dyn Plan>>,
-        need: Result<Need, Refusal>, writes: [bool; 2], at_start: bool,
+        p3: SealView<'_>, writes: [bool; 2], at_start: bool,
     ) -> Open {
         let t0 = crate::gpu::flightrec::now();
         let globals = port.sh_globals();
-        if let Err(reason) = self.sh_stage(&globals, plan.as_deref(), ordinals.clone(), member) {
+        if let Err(reason) = self.sh_stage(&globals, plan.as_deref(), p3.facts, ordinals.clone(), member) {
             return Open::Refused(reason);
         }
         // The span step: the part's state writes are owned or the part is refused, before the room step and any claim.
@@ -619,7 +798,7 @@ impl Local {
         }
         let Some(plan) = plan else {
             self.span.clear();
-            return Open::Refused(self.room_decision(ordinals.len(), need));
+            return Open::Refused(self.room_decision(ordinals.len(), p3.need));
         };
         self.price.note(C2Phase::Preflight, crate::gpu::flightrec::now().saturating_sub(t0));
         let opened = self.claim_part(port, tag, family, ordinals, plan, globals, writes, at_start);
@@ -642,7 +821,7 @@ impl Local {
             stats[ROOM_WITNESS_DIFFERS] += u64::from(!same);
             same
         };
-        if let Err(reason) = plan.open(&self.runs, &self.sh, &mut witness) { return Open::Refused(reason); }
+        if let Err(reason) = plan.open(&self.runs, &self.sh, &self.starts, &mut witness) { return Open::Refused(reason); }
         // Each run's State was built from the sealed records before the plan opened (`build_states`): one it could not build
         // refuses the part by name, and each is held against the live registers by witnesses that only refuse (C2W.27).
         if let Err(reason) = self.hold_states(port) { return Open::Refused(reason); }
@@ -1290,14 +1469,18 @@ fn decide_native<'a>(at: u64, to: u64, worker: bool, command: impl Recorder<'a>)
                     Ok(ShMember { record: words.0, rec_addr: sealed(member.base)?, index: sealed(run.index)?, inst_loc: sealed(run.instance)? })
                 };
                 let mut stage = |port: &mut dyn C3Port, record: &mut SpanRecord, sh: &[ShAction]| span_stage(&part, port, record, sh);
-                // A part with no plan reads no run record: nothing is copied before there is a plan to open.
-                let plan = plan_for(&part);
+                // P3's sizing first: a refused need refuses by name, and only a known one asks for a plan. A part with no
+                // plan reads no run record: nothing is copied before there is a plan to open.
+                let seal = sealed_need(&hit);
+                let need = need_for(&part, &seal);
+                let plan = need.as_ref().ok().and_then(|need| plan_for(&part, &seal, need));
                 if plan.is_some() {
                     part.seal_runs(&mut local.runs);
                     part.build_states(&mut local.states, &StateGate::live());
                 }
+                let facts = |ordinal: usize| seal_facts(&part, &seal, ordinal, &Source::LIVE);
                 match local.open_native(port, part.tag, family, part.ordinals.clone(), member, Some(&mut stage), plan,
-                    need_for(&part, &sealed_need(&hit)), part_writes(hit.walk, mode), worker && first_command)
+                    SealView { need, facts: &facts }, part_writes(hit.walk, mode), worker && first_command)
                 {
                     Open::Opened => {
                         local.decision = None;
@@ -1788,7 +1971,7 @@ mod tests {
             let later = self.firsts.iter().filter(|&&first| first > at).count();
             self.pushes * (later + usize::from(self.bound != Some(run)))
         }
-        fn open(&mut self, runs: &[SealedRun], sh: &[ShAction],
+        fn open(&mut self, runs: &[SealedRun], sh: &[ShAction], _starts: &[u32],
             witness: &mut dyn FnMut(crate::gpu::cp::Space, u32, u32) -> bool) -> Result<(), Refusal> {
             self.firsts = runs.iter().map(|run| run.first).collect();
             self.members = sh.len();
@@ -2032,7 +2215,7 @@ mod tests {
         let sealed_member = ShMember { record: [10, 4, 0, 0, 0], rec_addr: 0x10_0000_1000, index: (0x10_0000_2000, 100, 16), inst_loc: 0x90 };
         let mut port = Rec::new();
         let mut local = Local::new();
-        let route = local.open_native(&mut port, TAG, FAMILY, 0..3, |_| Ok(sealed_member), None, None, NO_NEED, [true, false], true);
+        let route = local.open_native(&mut port, TAG, FAMILY, 0..3, |_| Ok(sealed_member), None, None, NO_P3, [true, false], true);
         assert!(matches!(route, Open::Refused(Refusal::Unheld)));
         assert_eq!(port.log, ["sh_globals"]);
         assert!(port.reg_reads.is_empty() && local.runs.is_empty() && local.runs.capacity() == 0);
@@ -2181,25 +2364,25 @@ mod tests {
         let sealed = ShMember { record: [10, 4, 0, 0, 0], rec_addr: 0x10_0000_1000, index: (0x10_0000_2000, 100, 16), inst_loc: 0x90 };
         let mut port = Rec::new();
         let mut local = Local::new();
-        let route = local.open_native(&mut port, TAG, FAMILY, 0..3, |_| Ok(sealed), None, None, NO_NEED, [true, false], true);
+        let route = local.open_native(&mut port, TAG, FAMILY, 0..3, |_| Ok(sealed), None, None, NO_P3, [true, false], true);
         assert!(matches!(route, Open::Refused(Refusal::Unheld)));
         assert_eq!(port.log, ["sh_globals"]);
         assert_eq!(local.sh, [[None, Some((0x90, 0))]; 3]);
         // An action that needs a program fact refuses by name.
         let mut port = Rec::new();
         port.globals = ShGlobals { card_path: true, core2_ind: true, fe2_on: true, exec_enabled: true, draw_parameters: true, ..Default::default() };
-        let route = local.open_native(&mut port, TAG, FAMILY, 0..3, |_| Ok(sealed), None, None, NO_NEED, [true, false], true);
+        let route = local.open_native(&mut port, TAG, FAMILY, 0..3, |_| Ok(sealed), None, None, NO_P3, [true, false], true);
         assert!(matches!(route, Open::Refused(Refusal::ShActionUnknown)));
         // A record past its index buffer, and an unread value of the walk.
         let past = ShMember { record: [60, 1, 50, 0, 0], ..sealed };
-        let route = local.open_native(&mut Rec::new(), TAG, FAMILY, 0..3, |_| Ok(past), None, None, NO_NEED, [true, false], true);
+        let route = local.open_native(&mut Rec::new(), TAG, FAMILY, 0..3, |_| Ok(past), None, None, NO_P3, [true, false], true);
         assert!(matches!(route, Open::Refused(Refusal::IndexBounds)));
-        let route = local.open_native(&mut Rec::new(), TAG, FAMILY, 0..3, |_| Err(Refusal::ShActionUnknown), None, None, NO_NEED, [true, false], true);
+        let route = local.open_native(&mut Rec::new(), TAG, FAMILY, 0..3, |_| Err(Refusal::ShActionUnknown), None, None, NO_P3, [true, false], true);
         assert!(matches!(route, Open::Refused(Refusal::ShActionUnknown)));
         // The SH step decides each member in turn and keeps its actions, with no allocation after the first part.
         let cap = local.sh.capacity();
         for _ in 0..4 {
-            let _ = local.open_native(&mut Rec::new(), TAG, FAMILY, 0..3, |_| Ok(sealed), None, None, NO_NEED, [true, false], true);
+            let _ = local.open_native(&mut Rec::new(), TAG, FAMILY, 0..3, |_| Ok(sealed), None, None, NO_P3, [true, false], true);
         }
         assert_eq!(local.sh.capacity(), cap);
     }
@@ -2235,7 +2418,7 @@ mod tests {
         let mut unowned = |_: &mut dyn C3Port, _: &mut SpanRecord, _: &[ShAction]| -> Result<(), Stop> {
             Err(Stop { reason: Refusal::SpanStateUnowned, what: Some((Kind::Ctx, 0x123)) })
         };
-        let route = local.open_native(&mut port, TAG, FAMILY, 0..3, |_| Ok(sealed), Some(&mut unowned), None, NO_NEED, [true, false], true);
+        let route = local.open_native(&mut port, TAG, FAMILY, 0..3, |_| Ok(sealed), Some(&mut unowned), None, NO_P3, [true, false], true);
         assert!(matches!(route, Open::Refused(Refusal::SpanStateUnowned)));
         // The SH step ran (its globals); then nothing: no room decision, no claim, no identity.
         assert_eq!(port.log, ["sh_globals"]);
@@ -2245,7 +2428,7 @@ mod tests {
         let mut other = |_: &mut dyn C3Port, _: &mut SpanRecord, _: &[ShAction]| -> Result<(), Stop> {
             Err(Stop { reason: Refusal::SpanStateUnowned, what: Some((Kind::Uc, 0x7)) })
         };
-        let _ = local.open_native(&mut Rec::new(), TAG, FAMILY, 0..3, |_| Ok(sealed), Some(&mut other), None, NO_NEED, [true, false], true);
+        let _ = local.open_native(&mut Rec::new(), TAG, FAMILY, 0..3, |_| Ok(sealed), Some(&mut other), None, NO_P3, [true, false], true);
         assert_eq!(local.first_unowned, 1 << 32 | 0x123);
         // A span that stages reaches the room step, which refuses before P3. The staged record is dropped.
         let mut ok = |_: &mut dyn C3Port, record: &mut SpanRecord, sh: &[ShAction]| -> Result<(), Stop> {
@@ -2253,12 +2436,12 @@ mod tests {
             *record = staged();
             Ok(())
         };
-        let route = local.open_native(&mut Rec::new(), TAG, FAMILY, 0..3, |_| Ok(sealed), Some(&mut ok), None, NO_NEED, [true, false], true);
+        let route = local.open_native(&mut Rec::new(), TAG, FAMILY, 0..3, |_| Ok(sealed), Some(&mut ok), None, NO_P3, [true, false], true);
         assert!(matches!(route, Open::Refused(Refusal::Unheld)));
         assert!(!local.span.staged());
         // The SH step refuses first: the span step does not run.
         let mut never = |_: &mut dyn C3Port, _: &mut SpanRecord, _: &[ShAction]| -> Result<(), Stop> { panic!("span step") };
-        let route = local.open_native(&mut Rec::new(), TAG, FAMILY, 0..3, |_| Err(Refusal::ShActionUnknown), Some(&mut never), None, NO_NEED, [true, false], true);
+        let route = local.open_native(&mut Rec::new(), TAG, FAMILY, 0..3, |_| Err(Refusal::ShActionUnknown), Some(&mut never), None, NO_P3, [true, false], true);
         assert!(matches!(route, Open::Refused(Refusal::ShActionUnknown)));
     }
 
@@ -3061,6 +3244,276 @@ mod tests {
         }
         // An unread preset counts as writing both.
         assert_eq!(part_writes(&Walk::default(), c3::Mode::Native), [true; 2]);
+    }
+
+    // ---- C2W.31: P3's plan from the seal's record --------------------------------------------------------------------------------
+
+    fn no_facts(_: usize) -> ProgramFacts { ProgramFacts::UNKNOWN }
+    /// P3 gives the open step nothing: the need is unknown and so are the programs' facts (every part in game until the seal saves a record).
+    const NO_P3: SealView<'static> = SealView { need: NO_NEED, facts: &no_facts };
+
+    /// Lowerings by handle: 0 a vertex stage whose only user word is the instance word, 1 one that also needs the root pair, 2 the first
+    /// with a pixel stage. User masks 0b011, 0b111, 0b011.
+    static LOWS: std::sync::OnceLock<[lowering::Lowered; 3]> = std::sync::OnceLock::new();
+
+    fn fixture_lowered(handle: u16) -> Option<Result<&'static lowering::Lowered, Refusal>> {
+        let vertex = |user_count: u8, user_mask: u32| {
+            let mut stage = stage(0, 4, user_mask);
+            stage.user_count = user_count;
+            stage
+        };
+        let lows = LOWS.get_or_init(|| [
+            lowering::Lowered { vertex: vertex(1, 0b011), pixel: None, writes_resource: false },
+            lowering::Lowered { vertex: vertex(2, 0b111), pixel: None, writes_resource: false },
+            lowering::Lowered { vertex: vertex(1, 0b011), pixel: Some((stage(0, 4, 0), 0x40)), writes_resource: false },
+        ]);
+        lows.get(usize::from(handle)).map(Ok)
+    }
+
+    fn heads_ok(receipt: StageReceipt) -> Option<u16> { Some(receipt.version_index.get()) }
+    fn heads_moved(_: StageReceipt) -> Option<u16> { None }
+    fn cpu_args_false() -> Option<bool> { Some(false) }
+
+    const OK: Source = Source { lowered: fixture_lowered, head: heads_ok, cpu_args: cpu_args_false };
+
+    /// A vertex stage header of `user_count` user words and its instance location. Its entry is 0x1007.
+    fn vs_header(user_count: u8, instance: u32) -> PacketHeader {
+        PacketHeader { instance: Some(instance), user_end_plus_one: std::num::NonZeroU8::new(user_count + 1), ..header(7) }
+    }
+
+    /// The seal's record of a walk: `(first run, handle, the pixel stage's registered word when there is one)` for each segment.
+    fn p3_seal(segments: &[(u32, u16, Option<u32>)]) -> SealNeed {
+        let mut seal = SealNeed { status: Ok(()), count: segments.len() as u8, ..SealNeed::NONE };
+        for (slot, &(first_run, handle, ps_word)) in seal.segments.iter_mut().zip(segments) {
+            let pair = store_client::SealedPair {
+                handle, vs: receipt(1, 1), ps: ps_word.map(|_| receipt(2, 2)), ps_word: ps_word.unwrap_or(0),
+                early_auto: crate::gpu::tune::early_auto(),
+            };
+            *slot = Some(Segment { first_run, pair });
+        }
+        seal
+    }
+
+    /// A sealed run: the run `at` of the walk, whose first member in the part is `first`.
+    fn p3_run(first: usize, at: u32, vs: PacketHeader, ps: Option<PacketHeader>, guards: [Guard; 2]) -> SealedRun {
+        let root = Root { address: 0x4200, words: ROOT_WORDS, guards, selection: Ok(1 << 1), destinations: [Some(1), Some(2)] };
+        SealedRun { run: Some(at), ..SealedRun::new(first, &Run { root: Ok(root), stages: [Ok(Some(vs)), Ok(ps)], ..Default::default() }) }
+    }
+
+    const CONSUMED: [Guard; 2] = [Guard::Consumed, Guard::NotConsumed];
+
+    fn p3_plan(start: usize, members: usize, seal: &SealNeed, words: usize, src: Source) -> P3Plan {
+        let facts = vec![(start, facts_with(seal, 0, Some(0x8C), &src))];
+        P3Plan::from_parts(start, members, seal, Need { words, sgpr_dwords: 0 }, facts, src)
+    }
+
+    #[test]
+    fn seal_facts_follow_the_lowering() {
+        use crate::gpu::cp::Space;
+        let _ = Space::Sh;
+        let seal = p3_seal(&[(0, 0, None), (2, 1, None)]);
+        // The instance location 0x8C + 2 with user word 2 not in the stage's mask: the program does not use its base word.
+        let facts = facts_with(&seal, 0, Some(0x8C + 2), &OK);
+        assert_eq!(facts, ProgramFacts { cpu_args: Some(false), uses_base_word: Some(false) });
+        // The segment holds the run: run 1 is still the first segment's, run 2 on is the second's (mask 0b111: word 2 used).
+        assert_eq!(facts_with(&seal, 1, Some(0x8C + 2), &OK).uses_base_word, Some(false));
+        assert_eq!(facts_with(&seal, 2, Some(0x8C + 2), &OK).uses_base_word, Some(true));
+        assert_eq!(facts_with(&seal, 9, Some(0x8C + 1), &OK).uses_base_word, Some(true));
+        // No location the stage names (none, 0, or past the 32 user words): the word is not decided, the flag still is.
+        for location in [None, Some(0), Some(0x8C + 32)] {
+            assert_eq!(facts_with(&seal, 0, location, &OK), ProgramFacts { cpu_args: Some(false), uses_base_word: None });
+        }
+        // The seal's own refusal, a walk with no record (NONE), a run before every segment and a handle with no lowering give nothing.
+        assert_eq!(facts_with(&SealNeed::NONE, 0, Some(0x8E), &OK), ProgramFacts::UNKNOWN);
+        let refused = SealNeed { status: Err(Refusal::StoreMiss), ..seal };
+        assert_eq!(facts_with(&refused, 0, Some(0x8E), &OK), ProgramFacts::UNKNOWN);
+        assert_eq!(facts_with(&p3_seal(&[(3, 0, None)]), 2, Some(0x8E), &OK), ProgramFacts::UNKNOWN);
+        assert_eq!(facts_with(&p3_seal(&[(0, 9, None)]), 0, Some(0x8E), &OK), ProgramFacts::UNKNOWN);
+        // The SH step then reaches the room step instead of `sh_action_unknown`, with the starts of its members.
+        let sealed = ShMember { record: [10, 4, 0, 0, 5], rec_addr: 0x10_0000_1000, index: (0x10_0000_2000, 100, 16), inst_loc: 0x90 };
+        let globals = ShGlobals { card_path: true, core2_ind: true, fe2_on: true, exec_enabled: true, draw_parameters: true, ..Default::default() };
+        let mut local = Local::new();
+        let mut port = Rec::new();
+        port.globals = globals;
+        let route = local.open_native(&mut port, TAG, FAMILY, 0..3, |_| Ok(sealed), None, None, NO_P3, [true, false], true);
+        assert!(matches!(route, Open::Refused(Refusal::ShActionUnknown)));
+        let from_seal = |_: usize| facts_with(&seal, 0, Some(0x90), &OK);
+        let mut port = Rec::new();
+        port.globals = globals;
+        let route = local.open_native(&mut port, TAG, FAMILY, 0..3, |_| Ok(sealed), None, None,
+            SealView { need: NO_NEED, facts: &from_seal }, [true, false], true);
+        assert!(matches!(route, Open::Refused(Refusal::Unheld)));
+        assert_eq!(local.starts, [5; 3]);
+        // A plan's facts come first.
+        let plan = p3_plan(0, 3, &seal, 6, OK);
+        assert_eq!(plan.facts(0), ProgramFacts { cpu_args: Some(false), uses_base_word: Some(true) });
+        let mut port = Rec::new();
+        port.globals = globals;
+        let route = local.open_native(&mut port, TAG, FAMILY, 0..3, |_| Ok(sealed), None, Some(Box::new(P3Fake::new(plan))),
+            NO_P3, [true, false], true);
+        assert!(!matches!(route, Open::Refused(Refusal::ShActionUnknown)));
+        let _ = defer::release();
+    }
+
+    /// P3's half of a plan with the fake's emit: the plan the in-game path will have once P7 exists.
+    struct P3Fake { p3: P3Plan, fake: Fake }
+
+    impl P3Fake {
+        fn new(p3: P3Plan) -> Self { Self { p3, fake: Fake::new(false, Default::default()) } }
+    }
+
+    impl Plan for P3Fake {
+        fn words(&self) -> usize { self.p3.words() }
+        fn facts(&self, ordinal: usize) -> ProgramFacts { self.p3.facts(ordinal) }
+        fn writes_resource(&self) -> bool { self.p3.writes_resource() }
+        fn uses(&self) -> NativeUses<'_> { self.fake.uses() }
+        fn handles(&self) -> u64 { self.fake.handles() }
+        fn words_left(&self, left: usize) -> usize { self.fake.words_left(left) }
+        fn open(&mut self, runs: &[SealedRun], sh: &[ShAction], starts: &[u32],
+            witness: &mut dyn FnMut(crate::gpu::cp::Space, u32, u32) -> bool) -> Result<(), Refusal> {
+            self.p3.open(runs, sh, starts, witness)?;
+            self.fake.firsts = runs.iter().map(|run| run.first).collect();
+            self.fake.members = sh.len();
+            Ok(())
+        }
+        fn emit(&mut self, cb: ash::vk::CommandBuffer, ordinal: usize, draw: Draw, price: &mut C2Price) { self.fake.emit(cb, ordinal, draw, price) }
+        fn closed(&mut self) { self.fake.closed() }
+    }
+
+    #[test]
+    fn p3_open_maps_runs() {
+        use crate::gpu::cp::Space;
+        let seal = p3_seal(&[(0, 0, None)]);
+        let vs = vs_header(1, 0x8C);
+        let run = p3_run(5, 0, vs, None, CONSUMED);
+        let sh = [[None, None]; 2];
+        let starts = [7, 7];
+        // A part that starts at member 5 opens: the run's first member is made relative to the part (0), and the words are P3a's.
+        let mut plan = p3_plan(5, 2, &seal, 6, OK);
+        let mut asked = Vec::new();
+        assert_eq!(plan.open(&[run], &sh, &starts, &mut |space, index, _| { asked.push((space, index)); true }), Ok(()));
+        assert_eq!(plan.inputs.len(), 1);
+        assert_eq!(plan.inputs[0].first, 0);
+        // Only the program address registers of the stage are asked about (the stage has no root and no pixel stage).
+        assert_eq!(asked, [(Space::Sh, 0xC8), (Space::Sh, 0xC9)]);
+        // The same run with the part's ordinal left absolute does not open: the evaluation wants the first run at 0.
+        let absolute = RunInput { first: 5, lowered: plan.inputs[0].lowered, root: plan.inputs[0].root, stages: plan.inputs[0].stages };
+        assert_eq!(store_client::evaluate_part(&mut PartWords::default(), &[absolute], &sh, &starts, SpanKind::Packets, &mut |_, _, _| true),
+            Err(Refusal::ProgramInterface));
+        // A run before the part's start cannot be made relative.
+        let mut plan = p3_plan(5, 2, &seal, 6, OK);
+        assert_eq!(plan.open(&[p3_run(3, 0, vs, None, CONSUMED)], &sh, &starts, &mut |_, _, _| panic!("witness read")),
+            Err(Refusal::ProgramInterface));
+        // Unread values refuse `bind_unknown`, before any witness read: the root, a stage header, the run's ordinal.
+        let never = &mut |_: Space, _: u32, _: u32| -> bool { panic!("witness read") };
+        let mut plan = p3_plan(5, 2, &seal, 6, OK);
+        for unread in [
+            SealedRun { root: Err(Gap::Read), ..run },
+            SealedRun { stages: [Err(Gap::Read), Ok(None)], ..run },
+            SealedRun { stages: [Ok(Some(vs)), Err(Gap::Read)], ..run },
+            SealedRun { run: None, ..run },
+        ] {
+            assert_eq!(plan.open(&[unread], &sh, &starts, never), Err(Refusal::BindUnknown));
+        }
+        // A stale guard on either stage refuses the run, though the pixel stage needs no root (C2-W's rule).
+        for guards in [[Guard::Consumed, Guard::Stale], [Guard::Stale, Guard::NotConsumed]] {
+            assert_eq!(plan.open(&[p3_run(5, 0, vs, None, guards)], &sh, &starts, never), Err(Refusal::Root));
+        }
+        // A root nothing consumed is not taken as safe: a vertex stage that reads the root refuses (P3a's rule), before any witness read.
+        let reads_root = p3_seal(&[(0, 1, None)]);
+        let mut plan = p3_plan(5, 2, &reads_root, 6, OK);
+        let both_off = p3_run(5, 0, vs_header(2, 0x8D), None, [Guard::NotConsumed; 2]);
+        assert_eq!(plan.open(&[both_off], &sh, &starts, never), Err(Refusal::Root));
+    }
+
+    #[test]
+    fn p3_open_holds_the_pixel_word_to_the_live_register() {
+        use crate::gpu::cp::Space;
+        let (vs, ps) = (vs_header(1, 0x8C), header(9));
+        let sh = [[None, None]; 2];
+        let starts = [7, 7];
+        let run = |first, at| p3_run(first, at, vs, Some(ps), CONSUMED);
+        let seal = p3_seal(&[(0, 2, Some(0x40))]);
+        // The live 0x203 differs from the registered word: refused by name, after one read of it.
+        let mut plan = p3_plan(0, 2, &seal, 6, OK);
+        let mut asked = Vec::new();
+        assert_eq!(plan.open(&[run(0, 0)], &sh, &starts, &mut |space, index, want| { asked.push((space, index, want)); false }),
+            Err(Refusal::ShaderControl));
+        assert_eq!(asked, [(Space::Ctx, 0x203, 0x40)]);
+        // A receipt head that moved: `store_header_changed`, before the register is read.
+        let mut plan = p3_plan(0, 2, &seal, 6, Source { head: heads_moved, ..OK });
+        assert_eq!(plan.open(&[run(0, 0)], &sh, &starts, &mut |_, _, _| panic!("witness read")), Err(Refusal::HeaderChanged));
+        // A later run whose registered word is not the first's: the live register shows only the first's.
+        let two = p3_seal(&[(0, 2, Some(0x40)), (1, 2, Some(0x41))]);
+        let mut plan = p3_plan(0, 2, &two, 6, OK);
+        assert_eq!(plan.open(&[run(0, 0), run(1, 1)], &sh, &starts, &mut |space, index, want| (space, index, want) == (Space::Ctx, 0x203, 0x40)),
+            Err(Refusal::ShaderControl));
+    }
+
+    /// A part of three members in two runs (first members 0 and 2) opened through `claim_part`, with a plan that needs `words`.
+    fn p3_claim(words: usize, pushes: usize) -> (Local, Rec, Open) {
+        defer::claim(CBS.map(ash::vk::CommandBuffer::from_raw));
+        let seal = p3_seal(&[(0, 0, None), (1, 0, None)]);
+        let vs = vs_header(1, 0x8C);
+        let mut port = Rec::new();
+        // The live registers of the stage's program address, as the witness reads them (the entry is 0x1007).
+        port.table = vec![(crate::gpu::cp::Space::Sh, 0xC8, 0x10), (crate::gpu::cp::Space::Sh, 0xC9, 0)];
+        let mut local = Local::new();
+        local.sh = vec![[None, None]; 3];
+        local.starts = vec![7; 3];
+        local.runs = vec![p3_run(0, 0, vs, None, CONSUMED), p3_run(2, 1, vs, None, CONSUMED)];
+        let mut plan = P3Fake::new(p3_plan(0, 3, &seal, words, OK));
+        plan.fake.pushes = pushes;
+        let globals = port.globals;
+        let opened = local.claim_part(&mut port, TAG, FAMILY, 0..3, Box::new(plan), globals, [true, false], true);
+        (local, port, opened)
+    }
+
+    #[test]
+    fn claim_part_opens_with_p3_need() {
+        const W: usize = 3;
+        // The part's words are the need: it opens, reserves exactly that, and the witness read the stage's program address twice.
+        let (local, port, opened) = p3_claim(2 * W, W);
+        assert!(matches!(opened, Open::Opened));
+        assert_eq!(port.count("claim_rendering"), 1);
+        assert_eq!((local.room[ROOM_RESERVED], local.room[ROOM_WORDS_RESERVED]), (1, 2 * W as u64));
+        assert_eq!((local.room[ROOM_WITNESS_READS], local.room[ROOM_WITNESS_DIFFERS]), (2, 0));
+        let _ = defer::release();
+        // A need past what the list may hold (the recycle cap, 1 << 24 words) is refused by name: nothing reserved, no part open.
+        let (local, _, opened) = p3_claim((1 << 24) + 1, W);
+        assert!(matches!(opened, Open::Refused(Refusal::DeferRoomShort)));
+        assert_eq!(local.room[ROOM_RESERVED], 0);
+        assert!(local.active.is_none());
+        let _ = defer::release();
+    }
+
+    #[test]
+    fn p3_no_growth_the_openers_stay_inside_the_need() {
+        use ash::vk::Handle as _;
+        const W: usize = 3;
+        let (mut local, mut port, opened) = p3_claim(2 * W, W);
+        assert!(matches!(opened, Open::Opened));
+        let reserved = defer::native_snapshot().unwrap();
+        let bytes = [AtomicU8::new(0), AtomicU8::new(0), AtomicU8::new(0)];
+        // Each opener pushes its words through the claimed list, and the list never grows: the capacities are the reserve's.
+        assert_eq!(step(&mut local, &mut port, 0, &bytes[0]), RuntimeRoute::Issued);
+        let now = defer::native_snapshot().unwrap();
+        assert_eq!((now.ops_cap, now.words_cap), (reserved.ops_cap, reserved.words_cap));
+        assert_eq!(now.words_len - reserved.words_len, W);
+        // One push past the reservation: spend the spare words, then one more word grows the list. The next member's hold
+        // refuses `room_grew`, before its claim, and the part closes early once.
+        let cb = ash::vk::CommandBuffer::from_raw(CBS[0]);
+        while defer::native_snapshot().unwrap().words_len < reserved.words_cap { assert!(defer::label_begin(cb, "a")); }
+        assert!(defer::label_begin(cb, "a"));
+        assert_eq!(step(&mut local, &mut port, 1, &bytes[1]), RuntimeRoute::Old);
+        assert_eq!(bytes[1].load(Relaxed), 0);
+        assert_eq!(local.closing[Refusal::RoomGrew as usize], [0, 0, 1, 2]);
+        let score = c3::Score::new(1, c3::Mode::Native);
+        score.fold(&local);
+        let mut out = String::new();
+        score.opening.c3_refusals(&mut out, "N");
+        assert!(out.contains("NPASS C3 label=N part_closed_early=1 reason=room_grew at_recording_start=1 parts=1 members_old=2"), "{out}");
+        let _ = defer::release();
     }
 
     #[test]

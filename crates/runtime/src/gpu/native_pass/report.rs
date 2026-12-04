@@ -250,7 +250,6 @@ struct ArmOptions {
     witness_b: bool,
     clip_check: bool,
     clip_hooks: bool,
-    clip_reach: bool,
     viewport_hooks: bool,
     view: Option<u32>,
     oldcore_time: oldcore::Mode,
@@ -280,7 +279,6 @@ impl ArmOptions {
                 "witness_b" => options.witness_b = true,
                 "clip_check" => options.clip_check = true,
                 "clip_hooks" => options.clip_hooks = true,
-                "clip_reach" => options.clip_reach = true,
                 "viewport_hooks" => options.viewport_hooks = true,
                 "oldcore_time=match" => options.oldcore_time = oldcore::Mode::Match,
                 "oldcore_time=timed" => options.oldcore_time = oldcore::Mode::Timed,
@@ -295,9 +293,8 @@ impl ArmOptions {
 
     fn packet_options(mut self, label: &str) -> Result<Self, &'static str> {
         if (self.preset_hook || self.armed_ro_reads || self.site_timers || self.legacy_reads
-            || self.witness_b || self.clip_check || self.clip_hooks || self.clip_reach || self.viewport_hooks)
+            || self.witness_b || self.clip_check || self.clip_hooks || self.viewport_hooks)
             && !packet_label(label) { return Err(USAGE); }
-        if self.clip_reach && !self.clip_hooks { return Err("clip_reach requires clip_hooks"); }
         if self.refuse_armed && (label != "K" || self.armed_ro_reads) { return Err(USAGE); }
         self.armed_ro_reads = packet_label(label) && !self.refuse_armed;
         let expected_mode = match label {
@@ -527,12 +524,6 @@ fn arm_window<'a>(
             options.clip_check.then(|| readers::registry().and_then(|registry| registry.clip_image) == Some(true))
         };
         let viewport_image = options.viewport_hooks.then(|| readers::registry().is_some_and(|registry| registry.viewport_image()));
-        if options.clip_reach {
-            let ready = super::CB_INIT_INSTALLED.load(Ordering::Acquire)
-                && readers::registry().is_some_and(|registry| registry.clip_reach_image());
-            super::clip::reach::arm(epoch, ready);
-            super::handover::set_clip_init(ready);
-        }
         super::packet::arm(epoch, packet_only, options.preset_hook, options.armed_ro_reads,
             options.site_timers, options.legacy_reads, label, options.witness_b, rres_w, label == "W2",
             clip_image, viewport_image, options.clip_hooks);
@@ -582,7 +573,7 @@ pub(super) fn readers_off(finish: impl FnOnce()) {
 }
 
 pub(crate) const USAGE: &str =
-    "usage: npass reset | npass arm <X|A|H|E1|A2|K|K2|K2T|R|TM|T|W|W0|W2|L|A3|P|A4|O1|O2|O3|S> <8|128> [seal_order=<0|1>] [cull_join=<0|1>] [lower_draw] [fam2_rows] [draw_sites=<0|1>] [reader_proof=<0|1>] [setters] [preset_hook] [armed_ro_reads|refuse_armed] [site_timers] [legacy_reads] [witness_b] [clip_check] [clip_hooks] [clip_reach] [viewport_hooks] [oldcore_time=<match|timed>] [view=<n>] | npass report | npass switch stream_receipts <0|1> | npass fault_shadow <0|1>";
+    "usage: npass reset | npass arm <X|A|H|E1|A2|K|K2|K2T|R|TM|T|W|W0|W2|L|A3|P|A4|O1|O2|O3|S> <8|128> [seal_order=<0|1>] [cull_join=<0|1>] [lower_draw] [fam2_rows] [draw_sites=<0|1>] [reader_proof=<0|1>] [setters] [preset_hook] [armed_ro_reads|refuse_armed] [site_timers] [legacy_reads] [witness_b] [clip_check] [clip_hooks] [viewport_hooks] [oldcore_time=<match|timed>] [view=<n>] | npass report | npass switch stream_receipts <0|1> | npass fault_shadow <0|1>";
 
 fn require_measurement() -> Result<(), &'static str> {
     if flightrec::measurement_owned_by(flightrec::MeasurementOwner::NativePass) {
@@ -1118,9 +1109,6 @@ impl Window {
             let clean = self.reader_capture && complete && walk_complete
                 && !out.lines().any(|line| line.starts_with("NPASS READER_LOSS "));
             super::packet::render(&mut out, self.label, self.options.view, &comparison, clean);
-            if self.options.clip_reach {
-                super::clip::reach::render(&mut out, self.label, self.options.view, self.epoch, intervals);
-            }
             if self.label == "K2T" {
                 super::packet::render_header_window(&mut out, self.epoch,
                     self.origin.map(|_| first + 1..last + 1), complete);

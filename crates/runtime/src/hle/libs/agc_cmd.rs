@@ -666,11 +666,7 @@ fn payload_query(addr: u64, size: u64) {
 sysv! {
     // ---- queue reset / pipeline sync
     fn sceAgcDcbResetQueue(cb: u64, operation: u32, state: u32) -> u64 {
-        let at = emit(cb, &[hdr(op::CLEAR_STATE, 1, DCB), state & 0xF]);
-        use crate::gpu::native_pass::packet;
-        let epoch = packet::clip_reach_epoch();
-        if epoch != 0 { packet::clip_reach_reset(epoch, cb, at); }
-        at
+        emit(cb, &[hdr(op::CLEAR_STATE, 1, DCB), state & 0xF])
     }
     fn sceAgcAcbResetQueue(cb: u64, operation: u32) -> u64 {
         private(cb, ACB, pop::ACB_RESET, &[operation])
@@ -689,11 +685,7 @@ sysv! {
         v[1] = DS_MAGIC;
         v[2] = pop::CONTEXT_STATE;
         v[3] = operation;
-        let at = emit(cb, &v);
-        use crate::gpu::native_pass::packet;
-        let epoch = packet::clip_reach_epoch();
-        if epoch != 0 && matches!(operation, 0 | 2 | 3) { packet::clip_reach_reset(epoch, cb, at); }
-        at
+        emit(cb, &v)
     }
 
     // ---- display synchronisation and workloads

@@ -280,7 +280,6 @@ pub(in crate::gpu::native_pass) struct Registry {
     pub(in crate::gpu::native_pass) instance: Result<(), (u64, String)>,
     pub(in crate::gpu::native_pass) clip_image: Option<bool>,
     clip_hooks_requested: bool,
-    clip_reach_image: bool,
 }
 
 static REGISTRY: OnceLock<Registry> = OnceLock::new();
@@ -294,10 +293,6 @@ pub(in crate::gpu::native_pass) fn registry() -> Option<&'static Registry> {
 impl Registry {
     pub(in crate::gpu::native_pass) fn clip_hook_image(&self) -> Option<bool> {
         self.clip_hooks_requested.then(|| self.group_installed(clip::GROUP))
-    }
-
-    pub(in crate::gpu::native_pass) fn clip_reach_image(&self) -> bool {
-        self.clip_reach_image && self.clip_hook_image() == Some(true)
     }
 
     pub(in crate::gpu::native_pass) fn viewport_image(&self) -> bool {
@@ -358,7 +353,6 @@ pub(crate) struct Plan {
     refused: Vec<Refusal>,
     clip_image: Option<bool>,
     clip_hooks_requested: bool,
-    clip_reach_image: bool,
 }
 
 fn clip_sites() -> Sites {
@@ -379,7 +373,6 @@ fn clip_sites() -> Sites {
 
 fn plan_clip(plan: &mut Plan, image: &[u8], reserved: &[(u64, usize)]) {
     if !plan.clip_hooks_requested { return; }
-    plan.clip_reach_image = clip::reach::image_matches(image);
     let group = clip_sites();
     let result = if clip::original_matches(image) && clip::image_matches(image) {
         validate(image, reserved, &group)
@@ -448,7 +441,7 @@ pub(crate) fn plan_sites(image: &[u8], reserved: &[(u64, usize)]) -> Plan {
     let lane_7b = std::env::var("DS_NPASS_7B").as_deref() == Ok("1");
     let mut plan = Plan { admitted: Vec::new(), refused: Vec::new(),
         clip_image: lane_7b.then(|| clip::image_matches(image)),
-        clip_hooks_requested: std::env::var("DS_NPASS_CLIP_HOOKS").as_deref() == Ok("1"), clip_reach_image: false };
+        clip_hooks_requested: std::env::var("DS_NPASS_CLIP_HOOKS").as_deref() == Ok("1") };
     let mut optional = Vec::new();
     for mut group in super::site_groups() {
         let name = group.name;
@@ -595,7 +588,7 @@ pub(crate) fn install_sites(
     instance: Result<(), (u64, String)>,
 ) {
     let mut registry = Registry { physical: Vec::new(), refused: plan.refused, instance,
-        clip_image: plan.clip_image, clip_hooks_requested: plan.clip_hooks_requested, clip_reach_image: plan.clip_reach_image };
+        clip_image: plan.clip_image, clip_hooks_requested: plan.clip_hooks_requested };
     if counters {
         let physical: Vec<_> = statefn::OFFSETS.iter().enumerate().map(|(index, &rva)| {
             let code = Fingerprint { rva, len: 6, hash: 0x82d75a35aabe38aa };
@@ -843,12 +836,12 @@ mod tests {
 
     fn clip_test_registry(p: &mut Patcher<'_>, enabled: bool) -> Registry {
         let mut plan = Plan {
-            admitted: Vec::new(), refused: Vec::new(), clip_image: None, clip_hooks_requested: enabled, clip_reach_image: false,
+            admitted: Vec::new(), refused: Vec::new(), clip_image: None, clip_hooks_requested: enabled,
         };
         plan_clip(&mut plan, p.image_view(), &[]);
         let mut registry = Registry {
             physical: Vec::new(), refused: plan.refused, instance: Ok(()),
-            clip_image: None, clip_hooks_requested: plan.clip_hooks_requested, clip_reach_image: plan.clip_reach_image,
+            clip_image: None, clip_hooks_requested: plan.clip_hooks_requested,
         };
         for group in plan.admitted {
             if let Err(failed) = add_group(p, &CLIP_RANGES, &mut registry, group) {
@@ -863,7 +856,7 @@ mod tests {
         crate::hle::kernel::time::init();
         let mut registry = Registry {
             physical: Vec::new(), refused: Vec::new(), instance: Ok(()),
-            clip_image: Some(true), clip_hooks_requested: true, clip_reach_image: true,
+            clip_image: Some(true), clip_hooks_requested: true,
         };
         let physical = |group, site: Site| Box::new(Physical {
             code: site.code, abi: site.abi, gate: AtomicU32::new(0), counter: None,
@@ -1487,7 +1480,7 @@ mod tests {
         };
         patcher.hook_group(&ranges, &extra).unwrap();
         let mut registry = Registry { physical: Vec::new(), refused: Vec::new(), instance: Ok(()),
-            clip_image: None, clip_hooks_requested: false, clip_reach_image: false };
+            clip_image: None, clip_hooks_requested: false };
         for group in required.into_iter().chain(optional) {
             add_group(&mut patcher, &ranges, &mut registry, group).unwrap();
         }

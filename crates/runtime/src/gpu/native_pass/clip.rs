@@ -1,8 +1,6 @@
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering::{AcqRel, Acquire, Relaxed}};
 
-pub(super) mod reach;
-
 pub(super) const GROUP: &str = "packet_depth_clip";
 pub(super) const RESET: u64 = 0x903871;
 pub(super) const OPEN: u64 = 0x994b22;

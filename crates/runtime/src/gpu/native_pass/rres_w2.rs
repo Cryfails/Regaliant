@@ -455,6 +455,24 @@ pub(in crate::gpu) fn clear_result(reason: Option<route::ExtraRefusal>) {
     });
 }
 
+pub(in crate::gpu) enum IndexSource {
+    /// Offset and bytes available in the chosen home or copy.
+    Bound(Option<(u64, u64)>),
+    /// Guest start and exclusive end of the chosen imported window.
+    Mapped(Option<(u64, u64)>),
+}
+
+pub(in crate::gpu) fn index_extent(base: u64, bytes: u64, source: IndexSource) {
+    if bytes == 0 { return; }
+    let span = match source {
+        IndexSource::Bound(span) => span,
+        IndexSource::Mapped(window) => window.and_then(|(start, end)| {
+            Some((base.checked_sub(start)?, end.checked_sub(base)?))
+        }),
+    };
+    range_extent(base, Some(bytes), 0, span);
+}
+
 pub(in crate::gpu) fn range_extent(base: u64, bytes: Option<u64>, bias: u64, span: Option<(u64, u64)>) {
     use crate::gpu::exec::rres::whole::Interval;
     if bytes.zip(span).is_some_and(|(bytes, (offset, available))|
@@ -804,6 +822,33 @@ pub(super) fn render(out: &mut String, view: Option<u32>, flips: usize, score: &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rres_w2_checks_the_selected_index_window_after_a_home_miss() {
+        let report = |source| {
+            let score = Arc::new(Score::default());
+            let at = 0x8000;
+            let recording = Recording {
+                score: score.clone(), incarnation: 1, end: at + 20, part: None,
+                packet: (at, 0x25, true), close: None,
+            };
+            let previous = LOCAL.replace(Some(recording));
+            let first = AtomicU32::new(0);
+            let id = MemberId { slot: 1, producer: 2, walk: 3, ordinal: 0 };
+            member(&score, id, &first, at, None, true,
+                Refusal::Base(super::super::rres_w::Reason::NoPlan), Some(true));
+            index_extent(0x1080, 0x80, source);
+            LOCAL.replace(previous);
+            let mut out = String::new();
+            score.routes.render(&mut out, "6", 1, true);
+            out.lines().find(|line| line.contains("reason=resolver_full_range_unproven count=any"))
+                .unwrap().to_owned()
+        };
+        let mapped = report(IndexSource::Mapped(Some((0x1000, 0x1100))));
+        assert!(mapped.contains("members=0"), "{mapped}");
+        assert!(report(IndexSource::Mapped(Some((0x1000, 0x10ff)))).contains("members=1"));
+        assert!(report(IndexSource::Mapped(None)).contains("members=1"));
+    }
 
     #[test]
     fn rres_w2_recording_cells_follow_physical_chunks() {

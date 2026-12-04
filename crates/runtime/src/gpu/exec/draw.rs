@@ -11,7 +11,7 @@ pub(crate) use crate::gpu::gfx_key::GfxState;
 use crate::gpu::gfx_key::{GfxKey, GfxStageKey, MAX_RT, rect_gs_mask, target_write_mask};
 use crate::gpu::images::{self, Surface, Target};
 use crate::gpu::native_pass::{packet as rres_packet, rres_w as w};
-use crate::gpu::native_pass::rres_w2::route as w2_route;
+use crate::gpu::native_pass::rres_w2::{self as w2, route as w2_route};
 use crate::gpu::native_pass::oldcore::{self as old, Path as OldPath, Segment as OldSegment};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::AtomicU32;
@@ -3637,9 +3637,6 @@ impl Exec {
                 let old = witness.then(w::tick);
                 let h = self.home_bind(addr, bytes, false, super::HomeUse::Index);
                 if let Some(old) = old { w::old_time(old); }
-                if crate::gpu::native_pass::rres_w2::armed() && bytes != 0 {
-                    crate::gpu::native_pass::rres_w2::range_extent(addr, Some(bytes), 0, h.as_ref().map(|h| (h.1, h.2)));
-                }
                 if h.is_none() {
                     self.sync_for(&[(addr, bytes)], SYNC_DRAW_INDICES);
                 }
@@ -4767,6 +4764,23 @@ impl Exec {
             let observed_index_route = match ix_how {
                 1 => Route::Home, 2 => Route::BatchCopy, 3 => Route::IndexSnapshot, _ => Route::Mapped,
             };
+            if let (Some((addr, size)), Some((_, offset, bias))) = (a.index, snap) && w2::armed() {
+                let bytes = index_bytes(size);
+                // A successful pre-copy or snapshot covers the request. A
+                // home reports the actual bytes available from its offset.
+                let extent = index_home.as_ref().map_or_else(
+                    || offset.checked_add(bias).map(|offset| (offset, bytes)),
+                    |home| Some((home.1, home.2)),
+                );
+                w2::index_extent(addr, bytes, w2::IndexSource::Bound(extent));
+            }
+            let mapped_index = |addr, bytes, span: Option<(vk::Buffer, u64, u64)>| {
+                let span = w2_route::attempt(INDEX, Route::Mapped, span);
+                if w2::armed() {
+                    w2::index_extent(addr, bytes, w2::IndexSource::Mapped(span.map(|(_, start, end)| (start, end))));
+                }
+                span
+            };
             if let Some(d) = self.dt.as_mut() {
                 d.vs = vs.code_hash;
                 d.ps = ps.as_ref().map_or(0, |p| p.code_hash);
@@ -4791,7 +4805,7 @@ impl Exec {
                     }
                     Some((addr, size)) => {
                         let bytes = a.count as u64 * size as u64;
-                        let Some((buffer, start, _)) = w2_route::attempt(INDEX, Route::Mapped, super::span(addr, bytes)) else {
+                        let Some((buffer, start, _)) = mapped_index(addr, bytes, super::span(addr, bytes)) else {
                             return Err(format!("index buffer {addr:#x}+{bytes:#x} is not mapped GPU memory (draw skipped)"));
                         };
                         if let Some(s) = super::CP_WRITES.latest(&[(addr, bytes)]) {
@@ -4835,7 +4849,7 @@ impl Exec {
                 }
                 Some((addr, size)) => {
                     let bytes = a.count as u64 * size as u64;
-                    let span = w2_route::attempt(INDEX, Route::Mapped, super::span(addr, bytes));
+                    let span = mapped_index(addr, bytes, super::span(addr, bytes));
                     let Some((buffer, start, _)) = span else {
                         return Err(format!("index buffer {addr:#x}+{bytes:#x} is not mapped GPU memory (draw skipped)"));
                     };

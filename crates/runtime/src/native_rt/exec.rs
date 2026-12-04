@@ -2376,6 +2376,27 @@ fn merged_takes() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_ALONE_MERGED_TAKES").ok().as_deref() != Some("0"))
 }
 
+/// `DS_NATIVE_TAKE_DEDUPE` (on; 0 off): a take range the walk met already in the stretch being
+/// listed (`Front::take_seen`) is not listed again. The stretch's ranges are sorted and joined at
+/// its end (`Front::flush_takes`), the sort ~10% of the walk's busy time at the level load (run
+/// -124805), and most ranges are the same buffers met by draw after draw.
+fn take_dedupe() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_TAKE_DEDUPE").ok().as_deref() != Some("0"))
+}
+
+/// `DS_NATIVE_TAKE_SKIP` (on; 0 off): a draw's stage whose record is the last draw's stage of its
+/// kind again (the records' thread gives the same record out again for 42-46% of the draws'
+/// stages at the level load), in the same stretch, takes nothing when that stage wrote no range:
+/// its ranges, loads and GPU loads are listed in the stretch already. (Its ranges outside the
+/// takes' window, which `take`'s rule path keeps by a sample of their bytes, would be sampled
+/// again only: the title writes no data it submitted before the GPU is done with it. Asked to be
+/// all in the window too, as first built, ~2% of the stages skipped, run -144449.)
+fn take_skip() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_TAKE_SKIP").ok().as_deref() != Some("0"))
+}
+
 /// The takes' clock: the walk stamps each `Op::Take` with its value as it lists the command (the
 /// title's writes for it are done by then), each look of a window advances it and keeps its new
 /// value, and a passed wait advances it too (what the wait's producer wrote is done by then). A
@@ -2715,33 +2736,7 @@ const DRAW_RUN_MAX: u32 = 4096;
 /// Two draws' plans alike but for their arguments and the bytes those read (`Front::join_draw`):
 /// the pipeline's state, the dynamic state bit for bit, the targets, the indices.
 fn plan_same_but_args(a: &super::draws::Plan, b: &super::draws::Plan) -> bool {
-    let (x, y) = (&a.dynamic, &b.dynamic);
-    let vp = |v: &ash::vk::Viewport| [v.x, v.y, v.width, v.height, v.min_depth, v.max_depth].map(f32::to_bits);
-    let sc = |r: &ash::vk::Rect2D| (r.offset.x, r.offset.y, r.extent.width, r.extent.height);
-    let bias = |v: Option<(f32, f32, f32)>| v.map(|b| (b.0.to_bits(), b.1.to_bits(), b.2.to_bits()));
-    let clear = |v: Option<(bool, bool, f32, u32)>| v.map(|c| (c.0, c.1, c.2.to_bits(), c.3));
-    a.desc == b.desc
-        && a.colors == b.colors
-        && a.depth == b.depth
-        && a.extent == b.extent
-        && a.ps == b.ps
-        && a.vs_wave64 == b.vs_wave64
-        && a.indices == b.indices
-        && a.base_instance == b.base_instance
-        && clear(a.ds_clear) == clear(b.ds_clear)
-        && vp(&x.viewport) == vp(&y.viewport)
-        && sc(&x.scissor) == sc(&y.scissor)
-        && x.cull == y.cull
-        && x.front == y.front
-        && x.topology == y.topology
-        && x.restart == y.restart
-        && x.z_test == y.z_test
-        && x.z_write == y.z_write
-        && x.z_op == y.z_op
-        && x.s_test == y.s_test
-        && x.stencil == y.stencil
-        && bias(x.bias) == bias(y.bias)
-        && x.blend_constants.map(f32::to_bits) == y.blend_constants.map(f32::to_bits)
+    a.indices == b.indices && a.base_instance == b.base_instance && (std::sync::Arc::ptr_eq(&a.st, &b.st) || super::draws::state_same(&a.st, &b.st))
 }
 
 /// `batch_census`: a draw as the next one is compared with it (vertex and pixel stage).
@@ -5646,6 +5641,10 @@ struct FStats {
     kept_ranges: u64,
     /// `exec_takes`: ranges listed for the executor's take.
     take_ranges: u64,
+    /// (`take_dedupe`: of them met again in their stretch, not listed again.)
+    take_ranges_again: u64,
+    /// (`take_skip`: draws' stages whose takes were listed in their stretch already.)
+    take_stages_skipped: u64,
     /// Every frame drawn: read ranges walked whole again for a changed sample.
     sample_walks: u64,
     unreadable: u64,
@@ -5772,6 +5771,14 @@ pub struct Front {
     sub_index: u64,
     /// `exec_takes`: the window's page ranges the command being walked reads or writes.
     take_pages: Vec<(u64, u64)>,
+    /// `take_dedupe`: the take ranges listed in the stretch so far, a table by the range (each
+    /// entry stamped with the stretch's number, `take_gen`, from 1): one met again in the same
+    /// stretch is not listed again.
+    take_seen: Box<[(u64, u64, u32)]>,
+    take_gen: u32,
+    /// `take_skip`: by stage kind the last draw's stage record that wrote no range, with the
+    /// stretch it was taken in (`take_gen`).
+    last_taken: [Option<(std::sync::Arc<super::shadow::PreRec>, u32)>; 3],
     /// `merged_takes`: the take ranges of the stretch of the submission since its start or its last
     /// wait, and where in `ops` the stretch began.
     stretch_takes: Vec<(u64, u64)>,
@@ -5810,7 +5817,7 @@ impl Front {
         if ww_wanted() {
             super::ww::enable(SPAN_BASE, SPAN_END);
         }
-        Front { take_pages: Vec::new(), stretch_takes: Vec::new(), stretch_start: 0, take_stamp: 0, load_h: 0, tx, rule: Rule::default(), queue: 0, ops: Vec::new(), ops_hint: HashMap::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, resync: false, resync_now: false, paused: false, pending: None, exact: false, dumps_done: false, target_dumped: false, depth_frames: 0, dumped: HashSet::new(), frame_ids: Vec::new(), last_unreadable: 0, flips_sent: 0, cmd_owners: Vec::new(), image_census: HashMap::new(), idx_base: HashMap::new(), stages: Vec::new(), cond: None, traced_ranges: Vec::new(), metas: BTreeMap::new(), meta_blocks: Default::default(), image_bases: BTreeSet::new(), conds: 0, cond_effects: 0, held: Vec::new(), frame_read: Pages::default(), release_due: false, rewritten: false, pending_views: (Vec::new(), Vec::new()), snap_of: HashMap::new(), sub_index: 0, sub_snap: None, own_memo: HashSet::new(), own_now_ver: 0, dead: false, stats: FStats::default() }
+        Front { take_pages: Vec::new(), take_seen: vec![(0, 0, 0); 1024].into_boxed_slice(), take_gen: 1, last_taken: [None, None, None], stretch_takes: Vec::new(), stretch_start: 0, take_stamp: 0, load_h: 0, tx, rule: Rule::default(), queue: 0, ops: Vec::new(), ops_hint: HashMap::new(), upload_bytes: 0, flips: 0, check_due: None, checks: 0, compare_next: false, resync: false, resync_now: false, paused: false, pending: None, exact: false, dumps_done: false, target_dumped: false, depth_frames: 0, dumped: HashSet::new(), frame_ids: Vec::new(), last_unreadable: 0, flips_sent: 0, cmd_owners: Vec::new(), image_census: HashMap::new(), idx_base: HashMap::new(), stages: Vec::new(), cond: None, traced_ranges: Vec::new(), metas: BTreeMap::new(), meta_blocks: Default::default(), image_bases: BTreeSet::new(), conds: 0, cond_effects: 0, held: Vec::new(), frame_read: Pages::default(), release_due: false, rewritten: false, pending_views: (Vec::new(), Vec::new()), snap_of: HashMap::new(), sub_index: 0, sub_snap: None, own_memo: HashSet::new(), own_now_ver: 0, dead: false, stats: FStats::default() }
     }
 
     /// Whether the checked frame's flip was walked and its held submissions
@@ -6482,6 +6489,7 @@ impl Front {
             self.ops.insert(at, Op::Take(t, stamp));
         }
         self.stretch_start = self.ops.len();
+        self.take_gen = self.take_gen.wrapping_add(1).max(1);
     }
 
     /// The look clock at the title's hand-over of the submission being walked (`shadow::CUR_H`).
@@ -6595,7 +6603,14 @@ impl Front {
                 self.rule.written_bytes.add(base, base + size);
                 self.rule.log.push((first, end, writer));
             }
-            self.take_pages.push((first, end));
+            // (`take_dedupe`: a range met already in this stretch is listed there.)
+            let h = ((first ^ end.rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) as usize;
+            if take_dedupe() && self.take_seen[h] == (first, end, self.take_gen) {
+                self.stats.take_ranges_again += 1;
+            } else {
+                self.take_seen[h] = (first, end, self.take_gen);
+                self.take_pages.push((first, end));
+            }
             self.stats.take_ranges += 1;
             return;
         }
@@ -6899,6 +6914,7 @@ impl Front {
                 // ~3% of the walk, run -003633.)
                 let t = std::mem::replace(&mut self.take_pages, Vec::with_capacity(8));
                 self.ops.push(Op::Take(t, LOOK_CLOCK.load(Ordering::SeqCst)));
+                self.take_gen = self.take_gen.wrapping_add(1).max(1);
             }
         }
         if ups.is_empty() {
@@ -7919,12 +7935,27 @@ impl Front {
         // (Alone mode: the buffers the draw's programs store to, written back like a dispatch's:
         // the engine's counters and statistics the CPU reads back may be a pixel program's.)
         let mut dwr: Vec<(u64, u64)> = Vec::new();
-        for (s, &ranges) in stages.iter().zip(&stage_ranges) {
+        // (`take_skip`: the stages whose takes are listed in this stretch already, and for the
+        // others whether a range is written.)
+        let gen_now = self.take_gen;
+        let mut skip = [false; 4];
+        let mut wrote = [false; 4];
+        if take_skip() && !first_here {
+            for (i, s) in stages.iter().enumerate().take(4) {
+                skip[i] = self.last_taken.get(s.kind as usize).and_then(|x| x.as_ref()).is_some_and(|(p, g)| *g == gen_now && std::sync::Arc::ptr_eq(p, &s.pre));
+            }
+        }
+        for (si, (s, &ranges)) in stages.iter().zip(&stage_ranges).enumerate() {
+            if skip[si.min(3)] {
+                self.stats.take_stages_skipped += 1;
+                continue;
+            }
             for &(r, base, size) in ranges {
                 let write = s.prog.plan.resources.get(r).is_some_and(|x| x.written);
                 if write && alone() {
                     dwr.push((base, size));
                 }
+                wrote[si.min(3)] |= write;
                 self.take(base, size, write, s.prog.hash, &mut ups);
                 if first_here && !write && in_span(base, size) {
                     ins.push((base, size.min(16 << 20)));
@@ -7976,6 +8007,9 @@ impl Front {
         // flip of the walk unaccounted at the main menu.)
         if exec_takes() {
             for i in [vs, ps].into_iter().flatten() {
+                if skip[i.min(3)] {
+                    continue;
+                }
                 for &(_, a, n) in &stages[i].sources().loads {
                     if n > 0 && in_window(a & !3, 4 * n as u64) {
                         self.take(a & !3, 4 * n as u64, false, 0, &mut ups);
@@ -7985,8 +8019,23 @@ impl Front {
         }
         // (The loads the programs read on the GPU, from the mirror: their pages taken alike.)
         for s in [vs, ps].into_iter().flatten() {
+            if skip[s.min(3)] {
+                continue;
+            }
             for &(a, n) in &stages[s].sources().gpu {
                 self.take_gpu_load(a, n, &mut ups);
+            }
+        }
+        // (`take_skip`: each stage taken here whole that wrote no range is the one the next draw's
+        // stage of its kind may skip; any other forgets its kind's.)
+        if take_skip() && !first_here {
+            for (i, s) in stages.iter().enumerate().take(4) {
+                if skip[i] {
+                    continue;
+                }
+                if let Some(e) = self.last_taken.get_mut(s.kind as usize) {
+                    *e = (exec_takes() && !wrote[i]).then(|| (s.pre.clone(), gen_now));
+                }
             }
         }
         let gl: Vec<(u64, u32, u64)> = if gpu_loads_check() > 0 {
@@ -8573,6 +8622,9 @@ impl Front {
         }
         self.flips += 1;
         WALK_FLIP.store(self.flips, Ordering::Relaxed);
+        if self.flips % 1000 == 0 && self.stats.take_ranges > 0 {
+            crate::info!("native exec: the walk's take ranges by walk flip {}: {} met, {} of them met again in their stretch and not listed again ({:.1}%, DS_NATIVE_TAKE_DEDUPE); {} draws' stages took nothing, their record the last draw's again in the stretch (DS_NATIVE_TAKE_SKIP)", self.flips, self.stats.take_ranges, self.stats.take_ranges_again, 100.0 * self.stats.take_ranges_again as f64 / self.stats.take_ranges as f64, self.stats.take_stages_skipped);
+        }
         let mark = WINDOW_MARK_WALK.lock().take();
         if let Some(n) = mark {
             use super::shadow::{SEND_BLOCKED_NS, SUBMIT_N, SUBMIT_NS};

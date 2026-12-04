@@ -20,7 +20,7 @@ use ::native::exec::{DrawArgs, DynState, GfxDesc};
 use ::native::pm4::{op, Command, DrawState, Regs, Space};
 use ash::vk;
 use rdna::translate::{MrtSpec, PsInput};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -86,7 +86,10 @@ impl PsState {
     }
 }
 
-pub struct Plan {
+/// A draw's state: what its context registers, its primitive type, its pixel stage's exports, a
+/// stage's memory writes and whether it reads indices decide (`plan_state`). The draws that follow
+/// share it while those stay the same (the pre-walk's `plan_keep`).
+pub struct PlanState {
     pub desc: GfxDesc,
     pub dynamic: DynState,
     pub colors: [Option<Surface>; 8],
@@ -94,6 +97,42 @@ pub struct Plan {
     pub extent: (u32, u32),
     pub ps: PsState,
     pub vs_wave64: bool,
+    /// A DB_RENDER_CONTROL clear: (depth, stencil, their values).
+    pub ds_clear: Option<(bool, bool, f32, u32)>,
+}
+
+/// Two draws' states alike bit for bit (the dynamic state's floats by their bits).
+pub fn state_same(a: &PlanState, b: &PlanState) -> bool {
+    let (x, y) = (&a.dynamic, &b.dynamic);
+    let vp = |v: &vk::Viewport| [v.x, v.y, v.width, v.height, v.min_depth, v.max_depth].map(f32::to_bits);
+    let sc = |r: &vk::Rect2D| (r.offset.x, r.offset.y, r.extent.width, r.extent.height);
+    let bias = |v: Option<(f32, f32, f32)>| v.map(|b| (b.0.to_bits(), b.1.to_bits(), b.2.to_bits()));
+    let clear = |v: Option<(bool, bool, f32, u32)>| v.map(|c| (c.0, c.1, c.2.to_bits(), c.3));
+    a.desc == b.desc
+        && a.colors == b.colors
+        && a.depth == b.depth
+        && a.extent == b.extent
+        && a.ps == b.ps
+        && a.vs_wave64 == b.vs_wave64
+        && clear(a.ds_clear) == clear(b.ds_clear)
+        && vp(&x.viewport) == vp(&y.viewport)
+        && sc(&x.scissor) == sc(&y.scissor)
+        && x.cull == y.cull
+        && x.front == y.front
+        && x.topology == y.topology
+        && x.restart == y.restart
+        && x.z_test == y.z_test
+        && x.z_write == y.z_write
+        && x.z_op == y.z_op
+        && x.s_test == y.s_test
+        && x.stencil == y.stencil
+        && bias(x.bias) == bias(y.bias)
+        && x.blend_constants.map(f32::to_bits) == y.blend_constants.map(f32::to_bits)
+}
+
+/// A draw's plan: its state (shared, read through `Deref`) and its own arguments.
+pub struct Plan {
+    pub st: Arc<PlanState>,
     pub args: DrawArgs,
     /// The index bytes the draw reads (guest address, bytes).
     pub indices: Option<(u64, u64)>,
@@ -102,8 +141,13 @@ pub struct Plan {
     /// The vertex stage's user SGPR that takes the start instance (an
     /// indirect draw's: from gl_BaseInstance).
     pub base_instance: Option<u16>,
-    /// A DB_RENDER_CONTROL clear: (depth, stencil, their values).
-    pub ds_clear: Option<(bool, bool, f32, u32)>,
+}
+
+impl std::ops::Deref for Plan {
+    type Target = PlanState;
+    fn deref(&self) -> &PlanState {
+        &self.st
+    }
 }
 
 fn f32r(v: u32) -> f32 {
@@ -145,12 +189,23 @@ pub fn mrt_mask(insts: &[rdna::Inst]) -> u32 {
 /// `writes_memory`: a stage writes buffers or storage images (a draw without
 /// targets then still runs, as main's attachless draws do).
 pub fn plan(regs: &Regs, ds: &DrawState, cmd: &Command, ps_exports: Option<u32>, writes_memory: bool) -> Result<Plan, &'static str> {
+    let indexed = draw_indexed(cmd).ok_or("other commands")?;
+    let st = plan_state(regs, ps_exports, writes_memory, indexed)?;
+    plan_args(regs, ds, cmd, Arc::new(st))
+}
+
+/// Whether a draw reads indices (None: not a draw).
+pub fn draw_indexed(cmd: &Command) -> Option<bool> {
+    match cmd {
+        Command::Draw { kind, .. } | Command::DrawIndirect { kind, .. } => Some(!matches!(*kind, op::DRAW_INDEX_AUTO | op::DRAW_INDIRECT | op::DRAW_INDIRECT_MULTI)),
+        _ => None,
+    }
+}
+
+/// `plan`'s state part: from the context registers, the primitive type (VGT_PRIMITIVE_TYPE), the
+/// pixel stage's exports, a stage's memory writes and whether the draw reads indices alone.
+pub fn plan_state(regs: &Regs, ps_exports: Option<u32>, writes_memory: bool, indexed: bool) -> Result<PlanState, &'static str> {
     let r = |byte: u32| regs.get(Space::Context, (byte - 0x28000) / 4);
-    let (kind, count, offset, payload): (u32, u32, u32, &[u32]) = match cmd {
-        Command::Draw { kind, count, offset, .. } => (*kind, *count, *offset, &[]),
-        Command::DrawIndirect { kind, payload, .. } => (*kind, 0, 0, &payload[..]),
-        _ => return Err("other commands"),
-    };
     let cb_color_control = r(0x28808);
     let cb_mode = (cb_color_control >> 4) & 7;
     let clip = r(0x28810);
@@ -287,7 +342,6 @@ pub fn plan(regs: &Regs, ds: &DrawState, cmd: &Command, ps_exports: Option<u32>,
         cull |= vk::CullModeFlags::BACK;
     }
     let front = if mode & 4 != 0 { vk::FrontFace::CLOCKWISE } else { vk::FrontFace::COUNTER_CLOCKWISE };
-    let indexed = !matches!(kind, op::DRAW_INDEX_AUTO | op::DRAW_INDIRECT | op::DRAW_INDIRECT_MULTI);
     let restart = r(0x28A94) & 1 != 0 && matches!(prim, 3 | 5 | 6) && indexed;
     let sctl = r(0x2842C);
     let (refm, refm_bf) = (r(0x28430), r(0x28434));
@@ -330,7 +384,18 @@ pub fn plan(regs: &Regs, ds: &DrawState, cmd: &Command, ps_exports: Option<u32>,
     }
     let ps = PsState { inputs, input_addr: r(0x286D0), mrt: mrt_spec, early: r(0x2880C) & (1 << 12) != 0, early_ok: early_ok(&r), wave64: (in_control >> 15) & 1 == 0 };
     let vs_wave64 = (r(0x28B54) >> 22) & 1 == 0;
-    // Arguments.
+    Ok(PlanState { desc, dynamic, colors, depth, extent: (extent.0.max(1), extent.1.max(1)), ps, vs_wave64, ds_clear })
+}
+
+/// `plan`'s part of the draw's own over its state: its arguments and the bytes they read.
+pub fn plan_args(regs: &Regs, ds: &DrawState, cmd: &Command, st: Arc<PlanState>) -> Result<Plan, &'static str> {
+    let r = |byte: u32| regs.get(Space::Context, (byte - 0x28000) / 4);
+    let (kind, count, offset, payload): (u32, u32, u32, &[u32]) = match cmd {
+        Command::Draw { kind, count, offset, .. } => (*kind, *count, *offset, &[]),
+        Command::DrawIndirect { kind, payload, .. } => (*kind, 0, 0, &payload[..]),
+        _ => return Err("other commands"),
+    };
+    let indexed = !matches!(kind, op::DRAW_INDEX_AUTO | op::DRAW_INDIRECT | op::DRAW_INDIRECT_MULTI);
     let instances = ds.instances.max(1);
     let base_vertex = r(0x28408) as i32;
     if matches!(kind, op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT | op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI) {
@@ -388,7 +453,7 @@ pub fn plan(regs: &Regs, ds: &DrawState, cmd: &Command, ps_exports: Option<u32>,
             (None, None)
         };
         let args = DrawArgs::Indirect { args: args_at, max, stride, count: count_at, index };
-        return Ok(Plan { desc, dynamic, colors, depth, extent: (extent.0.max(1), extent.1.max(1)), ps, vs_wave64, args, indices, reads, base_instance, ds_clear });
+        return Ok(Plan { st, args, indices, reads, base_instance });
     }
     let (args, indices) = if kind == op::DRAW_INDEX_AUTO {
         (DrawArgs::Direct { count, instances, first_vertex: base_vertex as u32, first_instance: 0 }, None)
@@ -404,5 +469,5 @@ pub fn plan(regs: &Regs, ds: &DrawState, cmd: &Command, ps_exports: Option<u32>,
         }
         (DrawArgs::Indexed { count, instances, index, ty, base_vertex, first_instance: 0 }, Some((index, count as u64 * bytes)))
     };
-    Ok(Plan { desc, dynamic, colors, depth, extent: (extent.0.max(1), extent.1.max(1)), ps, vs_wave64, args, indices, reads: Vec::new(), base_instance: None, ds_clear })
+    Ok(Plan { st, args, indices, reads: Vec::new(), base_instance: None })
 }

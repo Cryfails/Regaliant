@@ -230,7 +230,17 @@ impl Memory for Guest {
             ::native::exec::PRIVATE_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         super::exec::clear_watch_read(addr, n);
-        unsafe { std::ptr::copy_nonoverlapping(addr as *const u8, out.as_mut_ptr() as *mut u8, n as usize) };
+        // (The common sizes copied inline, a pointer's 2 dwords, a V#'s or S#'s 4, a T#'s 8: the
+        // library's copy of any size, with its call, was ~9% of the records' thread's busy time at
+        // the level load, run -124805.)
+        unsafe {
+            match out.len() {
+                2 => out.copy_from_slice(&std::ptr::read_unaligned(addr as *const [u32; 2])),
+                4 => out.copy_from_slice(&std::ptr::read_unaligned(addr as *const [u32; 4])),
+                8 => out.copy_from_slice(&std::ptr::read_unaligned(addr as *const [u32; 8])),
+                _ => std::ptr::copy_nonoverlapping(addr as *const u8, out.as_mut_ptr() as *mut u8, n as usize),
+            }
+        }
         true
     }
 }
@@ -407,22 +417,23 @@ impl IdRegistry {
         if self.census {
             self.frame_images.insert(*t);
         }
-        if !self.images.contains_key(&(*t, view)) {
-            let base = t[0] as u64 | ((t[1] as u64 & 0xFF) << 32);
-            if let Some(prev) = self.by_base.get(&base) {
-                for k in 0..8 {
-                    let x = prev[k] ^ t[k];
-                    if x != 0 {
-                        *self.churn.entry((k as u8, x)).or_insert(0) += 1;
-                    }
-                }
-            }
-            self.by_base.insert(base, *t);
-        }
+        // (A known view with one lookup: its key hashed twice, a test and a fetch, was ~3% of the
+        // records' thread's busy time at the level load, run -124805.)
+        let flip = self.flip;
         if let Some(e) = self.images.get_mut(&(*t, view)) {
-            e.1 = self.flip;
+            e.1 = flip;
             return Ok(e.0);
         }
+        let base = t[0] as u64 | ((t[1] as u64 & 0xFF) << 32);
+        if let Some(prev) = self.by_base.get(&base) {
+            for k in 0..8 {
+                let x = prev[k] ^ t[k];
+                if x != 0 {
+                    *self.churn.entry((k as u8, x)).or_insert(0) += 1;
+                }
+            }
+        }
+        self.by_base.insert(base, *t);
         let full = || format!("the {} view heap is full", if view.storage { "storage" } else { "sampled" });
         let i = match self.take_index(view) {
             Some(i) => i,
@@ -1730,6 +1741,7 @@ fn live_capture(st: &mut State, regs: &Regs, prog: &'static Prog, w: &'static Wr
 /// The context registers to their clear-state values: zero, and the driver's
 /// non-zero defaults (main's `context_defaults`, as its `clear_context`).
 fn clear_context(regs: &mut Regs) {
+    regs.ctx_changed();
     regs.ctx.fill(0);
     for &(i, v) in crate::gpu::cp::context_defaults() {
         if let Some(x) = regs.ctx.get_mut(i as usize) {
@@ -1842,7 +1854,10 @@ fn walk(st: &mut State, queue: u32, addr: u64, dwords: u32, depth: u32) {
                         Some(0) => clear_context(&mut regs),
                         Some(1) => stack.push(regs.ctx.clone()),
                         Some(2) => match stack.pop() {
-                            Some(c) => regs.ctx = c,
+                            Some(c) => {
+                                regs.ctx = c;
+                                regs.ctx_changed();
+                            }
                             None => st.frame.ctx_pops_unmatched += 1,
                         },
                         Some(3) => {
@@ -2294,6 +2309,74 @@ struct PreState {
     run: [Option<RunTpl>; 4],
     tpl_links: Vec<u64>,
     member_vary: Vec<bool>,
+    /// `plan_keep`: the last draw's state with what it was made from, and the draws' states kept,
+    /// made, and found unlike one made again (`check`).
+    plan_memo: Option<(PlanKey, Result<std::sync::Arc<super::draws::PlanState>, &'static str>)>,
+    plan_stats: [u64; 3],
+}
+
+/// What a draw's state is made from (`plan_keep`): the register file and its context's version,
+/// the primitive type, the pixel stage's exports, a stage's memory writes, the draw's indices.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PlanKey {
+    regs: u64,
+    ver: u64,
+    prim: u32,
+    mrt: Option<u32>,
+    writes: bool,
+    indexed: bool,
+}
+
+/// `DS_NATIVE_PLAN_KEEP` (on; 0 off; `check`: each kept state compared with one made again, and
+/// counted): the pre-walk keeps a draw's state (`draws::PlanState`) from the draw before while the
+/// context registers and the state's other inputs stay the same (`PlanKey`), instead of making it
+/// again from ~150 registers each draw (with their reads ~20% of the pre-walk's busy time at the
+/// level load, run -124805), and the draws share it (an `Arc`: ~1 KB less to move a draw through
+/// the lists and the ops).
+fn plan_keep() -> u8 {
+    static ON: OnceLock<u8> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("DS_NATIVE_PLAN_KEEP").ok().as_deref() {
+        Some("0") => 0,
+        Some("check") => 2,
+        _ => 1,
+    })
+}
+
+/// A pre-walked draw's plan, its state kept from the draw before where it can be (`plan_keep`).
+fn pre_plan(ps: &mut PreState, regs: &Regs, ds: &DrawState, c: &Command, mrt: Option<u32>, writes: bool) -> Result<super::draws::Plan, &'static str> {
+    let keep = plan_keep();
+    if keep == 0 {
+        return super::draws::plan(regs, ds, c, mrt, writes);
+    }
+    let indexed = super::draws::draw_indexed(c).ok_or("other commands")?;
+    let key = PlanKey { regs: regs.id, ver: regs.ctx_ver, prim: regs.get(Space::Uconfig, 0x242) & 0x3F, mrt, writes, indexed };
+    let st = match &ps.plan_memo {
+        Some((k, st)) if *k == key => {
+            ps.plan_stats[0] += 1;
+            if keep == 2 {
+                let again = super::draws::plan_state(regs, mrt, writes, indexed);
+                let same = match (st, &again) {
+                    (Ok(a), Ok(b)) => super::draws::state_same(a, b),
+                    (Err(a), Err(b)) => a == b,
+                    _ => false,
+                };
+                if !same {
+                    ps.plan_stats[2] += 1;
+                    if ps.plan_stats[2] <= 8 {
+                        crate::warn!("native shadow: a kept draw state unlike the one made again at pre-walk flip {} (DS_NATIVE_PLAN_KEEP=check)", ps.flips);
+                    }
+                }
+            }
+            st.clone()
+        }
+        _ => {
+            ps.plan_stats[1] += 1;
+            let st = super::draws::plan_state(regs, mrt, writes, indexed).map(std::sync::Arc::new);
+            ps.plan_memo = Some((key, st.clone()));
+            st
+        }
+    };
+    super::draws::plan_args(regs, ds, c, st?)
 }
 
 /// `DS_NATIVE_REC_CENSUS=1` (diagnosis): how often the records' pre-walk writes a record it wrote
@@ -2714,7 +2797,7 @@ fn pre_walk(ps: &mut PreState, queue: u32, addr: u64, dwords: u32, depth: u32, s
                     if ps.list_on {
                         let stages = vec![pre_stage_list(ps, &regs, 2), pre_stage_list(ps, &regs, 1)];
                         if stages.iter().any(|s| matches!(s, PreStage::Raw { .. })) {
-                            let copy = Box::new(Regs { sh: regs.sh.clone(), ctx: regs.ctx.clone(), uconfig: regs.uconfig.clone() });
+                            let copy = Box::new(Regs { sh: regs.sh.clone(), ctx: regs.ctx.clone(), uconfig: regs.uconfig.clone(), id: regs.id, ctx_ver: regs.ctx_ver });
                             ps.list.push(PreCmd::DrawRaw { stages, regs: copy, ds, cmd: c });
                         } else {
                             // (The plan as `exec::Front::draw_end` makes it: the pixel stage's exports and
@@ -2724,7 +2807,7 @@ fn pre_walk(ps: &mut PreState, queue: u32, addr: u64, dwords: u32, depth: u32, s
                                 _ => None,
                             });
                             let writes = stages.iter().any(|s| matches!(s, PreStage::Done { prog, .. } | PreStage::Todo { prog, .. } if prog.writes));
-                            let planned = if super::draws::on() { super::draws::plan(&regs, &ds, &c, ps_mrt, writes) } else { Err("draws off") };
+                            let planned = if super::draws::on() { pre_plan(ps, &regs, &ds, &c, ps_mrt, writes) } else { Err("draws off") };
                             ps.list.push(PreCmd::Draw { stages, planned });
                         if ps.list.len() >= PRE_CHUNK {
                             pre_send(ps, false);
@@ -2752,6 +2835,10 @@ fn pre_walk(ps: &mut PreState, queue: u32, addr: u64, dwords: u32, depth: u32, s
                             c.report(ps.flips);
                         }
                     }
+                    if ps.flips % 1000 == 0 && ps.plan_stats[0] + ps.plan_stats[1] > 0 {
+                        let [kept, made, unlike] = ps.plan_stats;
+                        crate::info!("native shadow: draw states at pre-walk flip {}: {kept} kept from the draw before, {made} made ({:.1}% kept){} (DS_NATIVE_PLAN_KEEP)", ps.flips, 100.0 * kept as f64 / (kept + made) as f64, if plan_keep() == 2 { format!(", {unlike} kept ones unlike one made again") } else { String::new() });
+                    }
                     if ps.list_on {
                         ps.list.push(PreCmd::Flip { args, at: addr + 4 * p.at as u64, stamps: [0; 2] });
                         ps.flip_listed = true;
@@ -2778,6 +2865,7 @@ fn pre_walk(ps: &mut PreState, queue: u32, addr: u64, dwords: u32, depth: u32, s
                         Some(2) => {
                             if let Some(c) = stack.pop() {
                                 regs.ctx = c;
+                                regs.ctx_changed();
                             }
                         }
                         Some(3) => {

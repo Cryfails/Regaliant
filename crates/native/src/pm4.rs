@@ -139,11 +139,19 @@ pub struct Regs {
     pub sh: Vec<u32>,
     pub ctx: Vec<u32>,
     pub uconfig: Vec<u32>,
+    /// The context registers' version: a number of this register file's own (`id`, a copy keeps
+    /// it) and the count of context values changed in it (`set` counts a write only where the
+    /// value changes; `ctx_changed` for writes past `set`). State made from the context registers
+    /// alone stays right while both stay the same.
+    pub id: u64,
+    pub ctx_ver: u64,
 }
+
+static REGS_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 impl Default for Regs {
     fn default() -> Regs {
-        Regs { sh: vec![0; 0x400], ctx: vec![0; 0x400], uconfig: vec![0; 0x1000] }
+        Regs { sh: vec![0; 0x400], ctx: vec![0; 0x400], uconfig: vec![0; 0x1000], id: REGS_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed), ctx_ver: 0 }
     }
 }
 
@@ -155,10 +163,25 @@ impl Regs {
             Space::Uconfig | Space::Config => self.uconfig.get(r as usize).copied().unwrap_or(0),
         }
     }
+    /// The context registers written past `set` (a clear, a copy put back).
+    pub fn ctx_changed(&mut self) {
+        self.ctx_ver += 1;
+    }
     fn set(&mut self, s: Space, r: u32, v: u32) -> bool {
         let f = match s {
             Space::Sh => &mut self.sh,
-            Space::Context => &mut self.ctx,
+            Space::Context => {
+                return match self.ctx.get_mut(r as usize) {
+                    Some(x) => {
+                        if *x != v {
+                            *x = v;
+                            self.ctx_ver += 1;
+                        }
+                        true
+                    }
+                    None => false,
+                };
+            }
             Space::Uconfig | Space::Config => &mut self.uconfig,
         };
         match f.get_mut(r as usize) {

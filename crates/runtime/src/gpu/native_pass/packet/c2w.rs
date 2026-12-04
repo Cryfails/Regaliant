@@ -311,7 +311,7 @@ mod tests {
         let price = row(&out, "NPASS C2_PRICE label=N ");
         for field in ["preflight_ns=38.000", "sync_ns=9.000", "bindings_ns=19.000",
             "resolve_ns=9.000", "state_ns=9.000", "issue_ns=28.000", "close_ns=9.000",
-            "timer_overhead_ns=9.000", "sync_wait_us=0.009", "largest_thread_us=0.121", "us_per_flip=0.004"]
+            "timer_overhead_ns=9.000", "sync_wait_us=0.009", "largest_thread_us=0.004", "us_per_flip=0.004"]
         {
             assert!(price.split_whitespace().any(|word| word == field), "{price}");
         }

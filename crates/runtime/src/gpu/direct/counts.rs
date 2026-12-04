@@ -527,8 +527,9 @@ impl C2Summary {
     pub(in crate::gpu::native_pass) fn render_price(&self, out: &mut String, label: &str, flips: u64, hz: u64, pair: f64) {
         let hits = self.hits.iter().sum::<u64>();
         let scale = |ticks, unit| if hz == 0 { 0.0 } else { ticks * unit / hz as f64 };
-        let rate = if flips == 0 { 0.0 } else { scale(self.net.iter().sum::<f64>(), 1e6) / flips as f64 };
-        let largest = if self.overflow { "unavailable".to_owned() } else { format!("{:.3}", scale(self.threads.largest_ticks, 1e6)) };
+        let per_flip_us = |ticks| if flips == 0 { 0.0 } else { scale(ticks, 1e6) / flips as f64 };
+        let rate = per_flip_us(self.net.iter().sum::<f64>());
+        let largest = if self.overflow { "unavailable".to_owned() } else { format!("{:.3}", per_flip_us(self.threads.largest_ticks)) };
         let pair = if hits == 0 { 0.0 } else { pair };
         let overhead = scale(self.overhead, 1e9);
         let wait = self.sync_wait_us(hz, pair);

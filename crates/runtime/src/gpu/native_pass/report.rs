@@ -186,6 +186,9 @@ pub(crate) fn reset() -> Result<(), &'static str> {
     EPOCH.store(0, Ordering::Release);
     WALK_ORDER.store(0, Ordering::Relaxed);
     WALK_BALANCE.store(0, Ordering::Relaxed);
+    if control.active.as_ref().is_some_and(|window| rres_label(window.label)) {
+        super::rres_w::discard_ranges();
+    }
     control.active = None;
     super::span::reset();
     Ok(())
@@ -256,6 +259,7 @@ struct ArmOptions {
     site_timers: bool,
     legacy_reads: bool,
     witness_b: bool,
+    w0_sync_cause: bool,
     c2w: bool,
     c2_fault: bool,
     c3_stop_trace: bool,
@@ -285,6 +289,7 @@ impl ArmOptions {
                 "site_timers" => options.site_timers = true,
                 "legacy_reads" => options.legacy_reads = true,
                 "witness_b" => options.witness_b = true,
+                "w0_sync_cause=1" => options.w0_sync_cause = true,
                 "c3_stop_trace" => options.c3_stop_trace = true,
                 "native_emit=2" | "native_emit=4" => {
                     if options.c2w { return Err(USAGE); }
@@ -303,6 +308,7 @@ impl ArmOptions {
     }
 
     fn packet_options(mut self, label: &str) -> Result<Self, &'static str> {
+        if self.w0_sync_cause && label != "W0" { return Err(USAGE); }
         if (self.preset_hook || self.armed_ro_reads || self.site_timers || self.legacy_reads || self.witness_b) && !packet_label(label) { return Err(USAGE); }
         if self.refuse_armed && (label != "K" || self.armed_ro_reads) { return Err(USAGE); }
         if self.c2w && (!c3_label(label) || self.legacy_reads) { return Err(USAGE); }
@@ -565,6 +571,7 @@ fn arm_window<'a>(
             let (fe2, r2_check, late_place, img_once) = (config.fe2 as u8, config.r2_check as u8, config.late_place, config.img_once);
             crate::info!("NPASS RRES_HEADER label={label} fe2={fe2} r2_check={r2_check} late_place={late_place} img_once={img_once}");
         }
+        if options.w0_sync_cause { super::rres_w::arm_sync_cause(epoch); }
         super::packet::arm(epoch, packet_only, options.preset_hook, options.armed_ro_reads,
             options.site_timers, options.legacy_reads, label, options.witness_b, rres_w, label == "W2", c3);
     }
@@ -613,7 +620,7 @@ pub(super) fn readers_off(finish: impl FnOnce()) {
 }
 
 pub(crate) const USAGE: &str =
-    "usage: npass reset | npass arm <X|A|H|E1|A2|K|K2|K2T|N|U|F|R|TM|T|W|W0|W2|L|A3|P|A4|O1|O2|O3|S> <8|32|128> [seal_order=<0|1>] [cull_join=<0|1>] [lower_draw] [fam2_rows] [draw_sites=<0|1>] [reader_proof=<0|1>] [setters] [preset_hook] [armed_ro_reads|refuse_armed] [site_timers] [legacy_reads] [witness_b] [native_emit=2|4] [c3_stop_trace] [oldcore_time=<match|timed>] [view=<n>] | npass report | npass switch stream_receipts <0|1> | npass fault_shadow <0|1>";
+    "usage: npass reset | npass arm <X|A|H|E1|A2|K|K2|K2T|N|U|F|R|TM|T|W|W0|W2|L|A3|P|A4|O1|O2|O3|S> <8|32|128> [seal_order=<0|1>] [cull_join=<0|1>] [lower_draw] [fam2_rows] [draw_sites=<0|1>] [reader_proof=<0|1>] [setters] [preset_hook] [armed_ro_reads|refuse_armed] [site_timers] [legacy_reads] [witness_b] [w0_sync_cause=1] [native_emit=2|4] [c3_stop_trace] [oldcore_time=<match|timed>] [view=<n>] | npass report | npass switch stream_receipts <0|1> | npass fault_shadow <0|1>";
 
 fn require_measurement() -> Result<(), &'static str> {
     if flightrec::measurement_owned_by(flightrec::MeasurementOwner::NativePass) {
@@ -860,6 +867,16 @@ fn cut(sequence: u64) -> Option<[u64; CUT_FIELDS]> {
     CUTS.get()?[sequence as usize % CUT_SLOTS].read(sequence)
 }
 
+pub(super) fn close_w2_window(
+    epoch: u64, score: &super::rres_w2::Score, timeout: std::time::Duration, wait: impl FnMut(),
+) -> super::rres_w2::Drain {
+    super::packet::close_rres_submissions(epoch);
+    super::rres_w2::drain(score, timeout, wait, || {
+        super::packet::stop();
+        super::rres_w2::stop();
+    })
+}
+
 pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
     require_measurement()?;
     let mut control = CONTROL.lock();
@@ -882,14 +899,28 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
         let closed = (tally >> WALK_COUNT_BITS) & WALK_COUNT_MASK;
         crate::hle::libs::fiber::report_reinit_address();
         let mem = super::memory::report(window.label, window.epoch);
-        super::packet::stop();
+        let w2_drain = window.w2.as_ref().map(|score| {
+            use std::time::Duration;
+            close_w2_window(window.epoch, score, Duration::from_millis(250),
+                || std::thread::sleep(Duration::from_millis(1)))
+        });
+        if w2_drain.is_none() {
+            super::packet::stop();
+            super::rres_w2::stop();
+        }
         super::direct::counts::arm_keys(false);
-        super::rres_w2::stop();
+        let submissions = if rres_label(window.label) || window.w2.is_some() {
+            super::packet::rres_submission_status(window.epoch)
+        } else {
+            Default::default()
+        };
         let packet_tallies_complete = !packet_label(window.label) || super::packet::tallies_complete(window.epoch);
-        let mut result = window.render(eligible, entered, closed, packet_tallies_complete);
+        let mut result = window.render(eligible, entered, closed, packet_tallies_complete, submissions);
         let scored = (LAST.load(Ordering::Relaxed) != 0 && flightrec::accepted_sequence() >= LAST.load(Ordering::Relaxed))
             .then_some(window.intervals).unwrap_or(0);
-        if let Some(score) = &window.w2 { super::rres_w2::render(&mut result, window.options.view, scored, score); }
+        if let Some((score, drain)) = window.w2.as_ref().zip(w2_drain) {
+            super::rres_w2::render(&mut result, window.options.view, scored, score, submissions, drain);
+        }
         if window.meter_edges && window.label == "A" { control.oldcore_price.base = oldcore::cpu_per_flip(scored); }
         if window.options.oldcore_time == oldcore::Mode::Match { control.oldcore_price.matched = oldcore::cpu_per_flip(scored); }
         oldcore::stop();
@@ -931,8 +962,8 @@ fn share_value(value: Option<f64>) -> String {
 }
 
 impl Window {
-    fn render(&self, eligible: u64, entered: u64, closed: u64, packet_tallies_complete: bool) -> String {
-        self.render_with_edges(eligible, entered, closed, packet_tallies_complete, flightrec::accepted, flightrec::presentation, cut)
+    fn render(&self, eligible: u64, entered: u64, closed: u64, packet_tallies_complete: bool, submissions: super::packet::SubmissionStatus) -> String {
+        self.render_with_edges(eligible, entered, closed, packet_tallies_complete, submissions, flightrec::accepted, flightrec::presentation, cut)
     }
 
     fn render_with_edges(
@@ -941,6 +972,7 @@ impl Window {
         entered: u64,
         closed: u64,
         packet_tallies_complete: bool,
+        submissions: super::packet::SubmissionStatus,
         accepted_flip: impl Fn(u64) -> Option<flightrec::AcceptedFlip>,
         presentation: impl Fn(u64) -> Option<flightrec::PresentedFlip>,
         cut: impl Fn(u64) -> Option<[u64; CUT_FIELDS]>,
@@ -975,7 +1007,7 @@ impl Window {
         // still has its own availability and coherence fields below.
         // Keep the level-0 short-window report's original completeness value.
         let mut complete = (self.level != 0 || self.intervals != SHORT_INTERVALS)
-            && left_guard && right_guard && packet_tallies_complete;
+            && left_guard && right_guard && packet_tallies_complete && submissions.in_flight == 0;
         for j in 1..=self.intervals {
             let accept = accepted[j + 1].map_or(0, |edge| edge.sequence);
             let display = shown[j + 1].map_or(0, |edge| edge.ordinal);
@@ -1162,7 +1194,7 @@ impl Window {
                     self.origin.map(|_| first + 1..last + 1), complete);
             }
             if rres_label(self.label) {
-                super::rres_w::render(&mut out, self.label, self.options.view, intervals);
+                super::rres_w::render(&mut out, self.label, self.options.view, intervals, submissions);
             }
         }
         super::packet::render_memory(&mut out, self.label, self.level);
@@ -1293,7 +1325,7 @@ mod tests {
                     fields[4..UPLOADS].copy_from_slice(&[level, rcs, 0, sample]);
                     Some(fields)
                 };
-                let report = window.render_with_edges(0, 0, 0, true, edges, shown, cut);
+                let report = window.render_with_edges(0, 0, 0, true, Default::default(), edges, shown, cut);
                 println!("BEGIN C2 WINDOW {label}\n{report}END C2 WINDOW {label}");
             }
             return;
@@ -1399,16 +1431,19 @@ mod tests {
             cuts[sequence as usize % CUT_SLOTS].write(sequence, fields);
         }
         let read = |sequence| cuts[sequence as usize % CUT_SLOTS].read(sequence);
-        let report = window.render_with_edges(0, 0, 0, true, edges, shown, read);
+        let report = window.render_with_edges(0, 0, 0, true, Default::default(), edges, shown, read);
         let header = report.lines().next().unwrap();
         assert!(header.contains("shown=129 intervals=128 frame_ticks=1280"));
         assert!(header.contains("complete=1"));
         assert_eq!(report.lines().filter(|line| line.starts_with("NPASS FLIP ")).count(), 128);
-        let unfinished = window.render_with_edges(0, 0, 0, false, edges, shown, read);
+        let unfinished = window.render_with_edges(0, 0, 0, false, Default::default(), edges, shown, read);
+        assert!(unfinished.lines().next().unwrap().contains("complete=0"));
+        let submissions = super::super::packet::SubmissionStatus { losses: 0, in_flight: 1 };
+        let unfinished = window.render_with_edges(0, 0, 0, true, submissions, edges, shown, read);
         assert!(unfinished.lines().next().unwrap().contains("complete=0"));
 
         let missing_guard = |ordinal| (ordinal != after + 131).then(|| shown(ordinal)).flatten();
-        let report = window.render_with_edges(0, 0, 0, true, edges, missing_guard, read);
+        let report = window.render_with_edges(0, 0, 0, true, Default::default(), edges, missing_guard, read);
         assert!(report.lines().next().unwrap().contains("complete=0"));
     }
 
@@ -1493,6 +1528,16 @@ mod tests {
             assert!(rres_label(label));
             assert_eq!(ArmOptions::default().packet_options(label), ArmOptions::default().packet_options("K2"));
         }
+    }
+
+    #[test]
+    fn rres_w0_sync_cause_is_explicit_and_w0_only() {
+        let options = ArmOptions::parse(["w0_sync_cause=1"]).unwrap();
+        assert!(options.packet_options("W0").unwrap().w0_sync_cause);
+        for label in ["A", "K2", "W", "W2"] {
+            assert!(options.packet_options(label).is_err());
+        }
+        assert!(!ArmOptions::default().packet_options("W0").unwrap().w0_sync_cause);
     }
 
     #[test]

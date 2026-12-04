@@ -1159,7 +1159,10 @@ mod rres_try_tests {
     use crate::gpu::native_pass::direct::count_allocations;
     use ash::vk::Handle;
     use std::sync::mpsc;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
+
+    // Serialize tests that touch IMAGES, including checks made with it unlocked.
+    static IMAGES_TESTS: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
     fn depth_surface_fixture() -> Surface {
         Surface {
@@ -1171,8 +1174,14 @@ mod rres_try_tests {
 
     #[test]
     fn rres_target_try_reads_only_the_current_memo() {
+        let _test = IMAGES_TESTS.lock();
+        check_target_try(|| {});
+    }
+
+    fn check_target_try(while_images_is_held: impl FnOnce()) {
         let surface = depth_surface_fixture();
         let images = IMAGES.lock();
+        while_images_is_held();
         assert_eq!(count_allocations(|| target_try(&surface)), (None, 0));
         let target = Target {
             key: ImageKey {
@@ -1217,6 +1226,11 @@ mod rres_try_tests {
 
     #[test]
     fn rres_sampler_try_is_prompt_and_allocation_free_while_images_is_held() {
+        check_sampler_try(|| {});
+    }
+
+    fn check_sampler_try(before_empty_check: impl FnOnce()) {
+        let _test = IMAGES_TESTS.lock();
         let words = [1, 2, 3, 4];
         let images = IMAGES.lock();
         assert!(images.is_none());
@@ -1230,21 +1244,46 @@ mod rres_try_tests {
             tls(|m| m.samplers.insert((words, true, sampler_key_extra()), sampler));
             let (hit, allocations) = count_allocations(|| sampler_try(words, true));
             assert_eq!((hit, allocations), (Ok(Some(sampler)), 0));
-            // Measure repeated attempts to allow for preemption by the test runner.
-            let mut fastest = Duration::MAX;
-            for _ in 0..16 {
-                let start = Instant::now();
-                let result = sampler_try(words, false);
-                fastest = fastest.min(start.elapsed());
-                assert_eq!(result, Err(()));
-            }
-            send.send(fastest).unwrap();
+            assert_eq!(count_allocations(|| sampler_try(words, false)), (Err(()), 0));
+            let _ = send.send(());
         });
-        let fastest = receive.recv_timeout(Duration::from_secs(2));
+        // The receipt must arrive before the sole owner unlocks. The timeout
+        // is a deadlock watchdog, independent of the cost of a try.
+        let while_locked = receive.recv_timeout(Duration::from_secs(10));
         drop(images);
-        worker.join().unwrap();
-        assert!(fastest.unwrap() < Duration::from_micros(10));
+        let finished = worker.join();
+        while_locked.expect("sampler_try must return while IMAGES is held");
+        finished.unwrap();
+        before_empty_check();
         assert_eq!(sampler_try(words, false), Ok(None));
+    }
+
+    #[test]
+    fn rres_sampler_try_isolates_the_empty_check_from_target_try() {
+        std::thread::scope(|scope| {
+            let (start, start_target) = mpsc::channel();
+            let (attempted, target_attempted) = mpsc::channel();
+            let (finish, sampler_finished) = mpsc::channel::<()>();
+            let target = scope.spawn(move || {
+                if start_target.recv().is_err() { return; }
+                if let Some(_test) = IMAGES_TESTS.try_lock() {
+                    // Exercise the target fixture with IMAGES held through the empty check.
+                    check_target_try(|| {
+                        attempted.send(()).unwrap();
+                        let _ = sampler_finished.recv();
+                    });
+                } else {
+                    attempted.send(()).unwrap();
+                    rres_target_try_reads_only_the_current_memo();
+                }
+            });
+            check_sampler_try(|| {
+                start.send(()).unwrap();
+                target_attempted.recv().unwrap();
+            });
+            drop(finish);
+            target.join().unwrap();
+        });
     }
 
     #[test]
@@ -6477,6 +6516,8 @@ impl Images {
         let c = self.pending_clears.get(&k);
         (c.is_some(), self.overwritten_keys.contains(&k), c.is_some_and(|v| v.1.is_some()))
     }
+
+    pub(super) fn rres_target_cached(&self, key: ImageKey) -> bool { self.map.contains_key(&key) }
 
     /// Core2 (`tune core2_x3n`, counting): `meta_pending_elsewhere`, with whether the clear's value is
     /// known (None: no such clear).

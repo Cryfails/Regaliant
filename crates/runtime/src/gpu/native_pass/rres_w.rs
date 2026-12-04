@@ -59,6 +59,7 @@ reasons! {
     IndexBounds = "index_bounds", IndexUnsettled = "index_unsettled", UnionSize = "index_union_size",
     IndexPart = "index_part_moved", ImageMiss = "resolver_image_miss", ImageShape = "resolver_image_shape",
     TargetSampled = "target_sampled", SamplerMiss = "resolver_sampler_miss", Full = "resolver_scratch_full",
+    IndexShortExtent = "index_extent_short",
 }
 const _: () = assert!(REASONS.len() <= 64);
 
@@ -98,7 +99,7 @@ impl Reason {
         match self {
             Self::Written | Self::Unsized | Self::Size | Self::Span | Self::Read | Self::Backed |
             Self::Cpw | Self::Map | Self::ExecState | Self::Memo | Self::SlotRep | Self::BufferCpw |
-            Self::LateRoom | Self::UnionSize | Self::IndexCpw => 0,
+            Self::LateRoom | Self::UnionSize | Self::IndexCpw | Self::IndexShortExtent => 0,
             Self::Attachment | Self::Grow | Self::GrowCold | Self::TargetDiffers => 1,
             Self::Views | Self::ImageMiss | Self::ImageShape | Self::TargetSampled | Self::Images | Self::SamplerMiss => 2,
             Self::NoPlan | Self::SnapWritten | Self::Pointer | Self::Copy | Self::Listed | Self::Switch | Self::NoPlacement => 3,
@@ -163,7 +164,17 @@ pub(super) fn index_range(index: Option<(u64, u32, u32)>, record: Option<[u32; 5
 }
 
 #[derive(Clone, Copy)]
-struct IndexProbe { range: IndexRange, answer: Option<Answer>, compared: bool, different: bool }
+struct IndexProbe { range: IndexRange, answer: Option<Answer>, reached: bool, compared: bool, different: bool }
+impl IndexProbe {
+    fn record_answer(&mut self, answer: Answer) -> Option<Reason> {
+        // The placement memo can hit by key while holding a clipped extent.
+        let answer = answer.and_then(|handle| {
+            if handle.0[2] < self.range.bytes { Err(Reason::IndexShortExtent) } else { Ok(handle) }
+        });
+        self.answer = Some(answer);
+        answer.err()
+    }
+}
 #[derive(Clone, Copy)]
 struct IndexMember { run: usize, range_slot: Result<Option<usize>, Reason> }
 struct SpillBlock {
@@ -255,31 +266,37 @@ impl Scratch {
     }
     fn fill(&mut self, index: impl Iterator<Item = (usize, Result<Option<IndexRange>, Reason>)>) -> bool {
         self.clear();
-        let mut full = false;
         for (run, range) in index {
-            if self.index_members.len() == INDEX_CAP + self.ids.len() * INDEX_SPILL {
-                let Some(id) = SPILL.get().and_then(|bank| bank.free.take(self.home)) else { full = true; break; };
-                self.ids.push(id);
-            }
-            let range_slot = range.map(|range| range.map(|range| {
-                let last = self.unions.len().saturating_sub(1);
-                if let Some((id, union)) = self.unions.get_mut(last, &self.ids).filter(|(id, _)| *id == run) {
-                    let _ = id;
+            if !self.push_index(run, range) { return true; }
+        }
+        false
+    }
+    fn push_index(&mut self, run: usize, range: Result<Option<IndexRange>, Reason>) -> bool {
+        if self.index_members.len() == INDEX_CAP + self.ids.len() * INDEX_SPILL {
+            let Some(id) = SPILL.get().and_then(|bank| bank.free.take(self.home)) else { return false; };
+            self.ids.push(id);
+        }
+        let range_slot = range.map(|range| range.map(|range| {
+            let last = self.unions.len().saturating_sub(1);
+            if let Some((_, union)) = self.unions.get_mut(last, &self.ids).filter(|(id, _)| *id == run) {
+                if range.base < union.range.base || range.end() > union.range.end() {
                     let end = union.range.end().max(range.end());
                     union.range.base = union.range.base.min(range.base);
                     union.range.bytes = end - union.range.base;
-                } else {
-                    self.unions.push((run, IndexProbe { range, answer: None, compared: false, different: false }), &self.ids);
+                    // Reprobe the larger range. Comparisons accumulate for the run.
+                    union.answer = None;
                 }
-                let existing = self.ranges.iter(&self.ids).position(|p| p.range == range);
-                existing.unwrap_or_else(|| {
-                    self.ranges.push(IndexProbe { range, answer: None, compared: false, different: false }, &self.ids);
-                    self.ranges.len() - 1
-                })
-            }));
-            self.index_members.push(IndexMember { run, range_slot }, &self.ids);
-        }
-        full
+            } else {
+                self.unions.push((run, IndexProbe { range, answer: None, reached: false, compared: false, different: false }), &self.ids);
+            }
+            let existing = self.ranges.iter(&self.ids).position(|p| p.range == range);
+            existing.unwrap_or_else(|| {
+                self.ranges.push(IndexProbe { range, answer: None, reached: false, compared: false, different: false }, &self.ids);
+                self.ranges.len() - 1
+            })
+        }));
+        self.index_members.push(IndexMember { run, range_slot }, &self.ids);
+        true
     }
     fn clear(&mut self) {
         self.units.fill(None);
@@ -290,6 +307,11 @@ impl Scratch {
             for id in self.ids.drain(..) { bank.free.put(id); }
         }
     }
+    fn reach_index(&mut self, member: usize) {
+        if let Some(IndexMember { range_slot: Ok(Some(slot)), .. }) = self.index_members.get(member, &self.ids) {
+            self.ranges.get_mut(*slot, &self.ids).unwrap().reached = true;
+        }
+    }
 }
 
 type Walk = (u64, u64, u64); // epoch, producer, serial
@@ -298,18 +320,24 @@ struct Part {
     address: u64,
     first: usize,
     last: usize,
+    last_at: u64,
+    next_at: Option<u64>,
     worker: bool,
     bound: u64,
+    shortened: bool,
     members: u64,
     reason: Option<Reason>,
     reasons: u64,
     batch: Option<u64>,
+    last_batch: Option<u64>,
     placement: Option<rres::PlacementWalk>,
     config: rres::PlaceConfig,
     depth: Option<Answer>,
     began: bool,
     used_begin: bool,
     moved: bool,
+    closes: details::Closes,
+    sync_follow: Option<details::SyncFollow>,
     unit_count: usize,
     old_ticks: u64,
     try_ticks: u64,
@@ -332,8 +360,10 @@ struct Part {
     repeat_source: Option<Walk>,
     union_refused: bool,
     member_refused: bool,
+    appended_index: bool,
     depth_unit: bool,
     depth_gen: u64,
+    handed: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -361,11 +391,12 @@ struct Local {
     at: u64,
     repeat_source: Option<Walk>,
     stage_start: u64,
+    packet: (u64, u32, bool),
 }
 thread_local! {
     static LOCAL: RefCell<Local> = const { RefCell::new(Local {
         epoch: 0, end: 0, scratch: None, part: None, at: 0,
-        repeat_source: None, stage_start: 0,
+        repeat_source: None, stage_start: 0, packet: (0, 0, false),
     }) };
 }
 
@@ -376,7 +407,10 @@ pub(in crate::gpu) fn chunk(epoch: u64, end: u64) -> Option<Chunk> {
         let previous = (local.epoch, local.end);
         local.epoch = epoch;
         local.end = end;
-        Chunk { previous, w2: super::rres_w2::chunk(epoch, end) }
+        // An unadmitted child must not write into the parent recording while
+        // the parent's epoch is draining.
+        let w2 = super::rres_w2::chunk(epoch, end).or_else(super::rres_w2::suspend_chunk);
+        Chunk { previous, w2 }
     }))
 }
 impl Chunk {
@@ -387,6 +421,7 @@ impl Chunk {
                 if end != local.end { local.flush(); }
             } else if let Some(part) = &mut local.part {
                 if part.bound > end {
+                    part.shortened = true;
                     part.refuse(Reason::IndexPart);
                     part.union_refused = true;
                 }
@@ -405,11 +440,58 @@ impl Drop for Chunk {
     }
 }
 
+pub(super) fn handoff(from: u64, to: u64) {
+    LOCAL.with_borrow_mut(|local| {
+        if local.part.as_ref().is_some_and(|p| {
+            p.last_at < from && p.next_at.is_some_and(|next| (from..to).contains(&next))
+        }) {
+            local.flush();
+        }
+    });
+}
+
 pub(super) fn part_first(walk: Walk, i: usize) -> Option<u64> {
     LOCAL.with_borrow(|l| {
         (l.epoch == walk.0 && l.part.as_ref().is_none_or(|p| p.walk != walk || p.last.checked_add(1) != Some(i)))
             .then_some(l.end)
     })
+}
+
+#[cfg(test)]
+pub(super) fn fixture_single_index_union() -> Option<IndexRange> {
+    LOCAL.with_borrow(|local| {
+        let scratch = local.scratch.as_ref()?;
+        (scratch.unions.len() == 1).then(|| scratch.unions.get(0, &scratch.ids).unwrap().1.range)
+    })
+}
+
+#[cfg(test)]
+pub(super) fn fixture_resolve_index() {
+    LOCAL.with_borrow_mut(|local| {
+        let scratch = &mut **local.scratch.as_mut().unwrap();
+        for i in 0..scratch.ranges.len() {
+            let probe = scratch.ranges.get_mut(i, &scratch.ids).unwrap();
+            if probe.answer.is_none() {
+                probe.record_answer(Ok(Handle([1, probe.range.base - 0x1000, probe.range.bytes])));
+            }
+        }
+    });
+}
+
+/// The handover without an executor: the batch the resolver would have answered in.
+#[cfg(test)]
+pub(super) fn fixture_handover(batch: Option<u64>) {
+    LOCAL.with_borrow_mut(|l| {
+        let p = l.part.as_mut().unwrap();
+        p.handed = true;
+        p.batch = batch;
+        p.last_batch = batch;
+    });
+}
+
+#[cfg(test)]
+pub(super) fn fixture_part_batch() -> Option<u64> {
+    LOCAL.with_borrow(|l| l.part.as_ref().and_then(|p| p.batch))
 }
 
 pub(super) fn start_part(walk: Walk, address: u64, first: usize, worker: bool, parts_for_walk: u64, index: impl Iterator<Item = (usize, Result<Option<IndexRange>, Reason>)>) {
@@ -430,9 +512,9 @@ pub(super) fn start_part(walk: Walk, address: u64, first: usize, worker: bool, p
         maximum(INDEX_HIGH, l.scratch.as_ref().map_or(0, |s| s.index_members.len()) as u64);
         if full { add(INDEX_FULL, 1); }
         let mut part = Part {
-            walk, address, first, last: first, worker, bound: l.end, members: 0,
-            reason: None, reasons: 0, batch: None, placement: None, config: rres::PlaceConfig::read(),
-            depth: None, began: false, used_begin: false, moved: false, unit_count: 0,
+            walk, address, first, last: first, last_at: address, next_at: None, worker, bound: l.end, shortened: false, members: 0,
+            reason: None, reasons: 0, batch: None, last_batch: None, placement: None, config: rres::PlaceConfig::read(),
+            depth: None, began: false, used_begin: false, moved: false, closes: details::Closes::default(), sync_follow: None, unit_count: 0,
             old_ticks: 0, try_ticks: 0, begin_ticks: 0, lookups: 0, hits: 0,
             evidence: [Evidence::default(); KINDS], member_units: [0; 4], drawn: false, stopped: false,
             repeat: false, member_index: None, member_union: None, vsharps: 0, large_vsharps: 0, scratch_full: full,
@@ -441,7 +523,8 @@ pub(super) fn start_part(walk: Walk, address: u64, first: usize, worker: bool, p
                 scrubbing: crate::gpu::images::scrubbing(), copy_snap: tune::copy_snap(), data_snapshots: tune::data_snapshots(),
             },
             config_valid: false, old_snapshot: [0; 2], repeat_source: None,
-            union_refused: false, member_refused: false, depth_unit: false, depth_gen: 0,
+            union_refused: false, member_refused: false, appended_index: false, depth_unit: false, depth_gen: 0,
+            handed: false,
         };
         if !worker { part.refuse(Reason::Main); }
         if full { part.refuse(Reason::Full); }
@@ -450,28 +533,67 @@ pub(super) fn start_part(walk: Walk, address: u64, first: usize, worker: bool, p
     });
 }
 
-pub(super) fn member(walk: Walk, i: usize, at: u64) {
+pub(super) fn member(walk: Walk, i: usize, at: u64, next_at: Option<u64>,
+    index: impl FnOnce() -> (usize, Result<Option<IndexRange>, Reason>),
+) {
     LOCAL.with_borrow_mut(|l| {
+        let l = &mut *l;
         if let Some(p) = l.part.as_mut().filter(|p| p.walk == walk) {
             p.last = i;
+            p.last_at = at;
+            p.next_at = next_at;
             p.members += 1;
             p.repeat_source = l.repeat_source;
+            if let Some(s) = &mut l.scratch {
+                let local = i - p.first;
+                if local == s.index_members.len() {
+                    let start = tick();
+                    let (run, range) = index();
+                    p.appended_index = s.push_index(run, range);
+                    if p.appended_index {
+                        maximum(INDEX_HIGH, s.index_members.len() as u64);
+                    } else {
+                        p.scratch_full = true;
+                        p.refuse(Reason::Full);
+                        add(INDEX_FULL, 1);
+                    }
+                    p.try_ticks += tick().wrapping_sub(start);
+                }
+                s.reach_index(local);
+            }
             l.at = if l.scratch.is_some() { at } else { 0 };
         }
     });
 }
 
+/// Per-member bookkeeping at the start of a draw. The first member's work is
+/// the handover: it waits until the draw has made its own read syncs.
 pub(super) fn prepare(exec: Option<&mut Exec>) {
     LOCAL.with_borrow_mut(|l| {
         if l.at == 0 { return; }
         let (Some(p), Some(s)) = (&mut l.part, &mut l.scratch) else { return; };
         let s = &mut **s;
-        if p.members > 1 { return; }
+        if p.members > 1 && !std::mem::take(&mut p.appended_index) { return; }
         let Some(exec) = exec else { p.refuse(Reason::Batch); return; };
-        p.config_valid = exec.w_config(p.config).is_ok();
-        let nonempty = !s.ranges.is_empty();
+        if p.members == 1 { return; }
         let start = tick();
-        if nonempty && p.worker && p.config_valid && !exec.w_batch_open() {
+        probe_member(p, s, exec, false);
+        p.try_ticks += tick().wrapping_sub(start);
+    });
+}
+
+/// The first member's batch, config, placement walk and index probes, taken
+/// after the draw's own read syncs (the old core may flush there). Taken once.
+pub(in crate::gpu) fn handover(exec: &mut Exec) {
+    LOCAL.with_borrow_mut(|l| {
+        if l.at == 0 { return; }
+        let (Some(p), Some(s)) = (&mut l.part, &mut l.scratch) else { return; };
+        let s = &mut **s;
+        if p.members != 1 || p.handed { return; }
+        p.handed = true;
+        p.config_valid = exec.w_config(p.config).is_ok();
+        let start = tick();
+        if !s.ranges.is_empty() && p.worker && p.config_valid && !exec.w_batch_open() {
             match exec.w_begin() {
                 Ok(began) => p.began = began,
                 Err(reason) => p.refuse(reason),
@@ -480,10 +602,18 @@ pub(super) fn prepare(exec: Option<&mut Exec>) {
         if p.began { p.begin_ticks = tick().wrapping_sub(start); }
         let start = tick();
         p.batch = exec.w_batch_open().then(|| exec.w_batch());
+        p.last_batch = p.batch;
         match exec.begin_place_try(p.config).map_err(Reason::place) {
             Ok(walk) => p.placement = Some(walk),
             Err(reason) => p.refuse(reason),
         }
+        probe_member(p, s, exec, true);
+        p.try_ticks += tick().wrapping_sub(start);
+    });
+}
+
+fn probe_member(p: &mut Part, s: &mut Scratch, exec: &Exec, first: bool) {
+    {
         let probe = |p: &mut Part, range: IndexRange, union: bool| -> Answer {
             if union && range.pages() > 16 { return Err(Reason::UnionSize); }
             let Some(walk) = &p.placement else { return Err(p.reason.unwrap_or(Reason::Batch)); };
@@ -492,32 +622,48 @@ pub(super) fn prepare(exec: Option<&mut Exec>) {
             exec.place_try(walk, PlacementKind::Index, range.base, range.bytes)
                 .map(|a| Handle([a.binding.0.as_raw(), a.binding.1, a.binding.2])).map_err(Reason::place)
         };
-        for i in 0..s.unions.len() {
-            let (_, union) = s.unions.get_mut(i, &s.ids).unwrap();
+        let check_union = |p: &mut Part, union: &mut IndexProbe| {
+            if union.answer.is_some() { return; }
             maximum(UNION_PAGES, union.range.pages());
-            union.answer = Some(probe(p, union.range, true));
-            if let Some(Err(reason)) = union.answer {
+            if let Some(reason) = union.record_answer(probe(p, union.range, true)) {
                 p.union_refused = true;
                 p.refuse(reason);
             }
-        }
-        for i in 0..s.ranges.len() {
-            let range = s.ranges.get_mut(i, &s.ids).unwrap();
-            range.answer = Some(probe(p, range.range, false));
-            if let Some(Err(reason)) = range.answer {
+        };
+        let check_range = |p: &mut Part, range: &mut IndexProbe| {
+            if range.answer.is_some() { return; }
+            if let Some(reason) = range.record_answer(probe(p, range.range, false)) {
                 p.member_refused = true;
                 p.refuse(reason);
             }
-        }
-        for member in s.index_members.iter(&s.ids) {
-            if let Err(reason) = member.range_slot {
+        };
+        let check_member = |p: &mut Part, slot: Result<Option<usize>, Reason>| {
+            if let Err(reason) = slot {
                 p.refuse(reason);
                 p.member_refused = true;
                 p.union_refused = true;
             }
+        };
+        if first {
+            for i in 0..s.unions.len() {
+                let (_, union) = s.unions.get_mut(i, &s.ids).unwrap();
+                check_union(p, union);
+            }
+            for i in 0..s.ranges.len() {
+                check_range(p, s.ranges.get_mut(i, &s.ids).unwrap());
+            }
+            for member in s.index_members.iter(&s.ids) {
+                check_member(p, member.range_slot);
+            }
+        } else if let Some(member) = s.index_members.get(p.last - p.first, &s.ids).copied() {
+            if let Ok(Some(slot)) = member.range_slot {
+                let last = s.unions.len() - 1;
+                check_union(p, &mut s.unions.get_mut(last, &s.ids).unwrap().1);
+                check_range(p, s.ranges.get_mut(slot, &s.ids).unwrap());
+            }
+            check_member(p, member.range_slot);
         }
-        p.try_ticks += tick().wrapping_sub(start);
-    });
+    }
 }
 
 pub(in crate::gpu) fn active() -> bool { LOCAL.with_borrow(|l| l.at != 0) }
@@ -550,17 +696,132 @@ pub(in crate::gpu) fn try_place(exec: &Exec, kind: PlacementKind, base: u64, siz
 pub(in crate::gpu) fn batch(batch: u64, opened: bool) {
     LOCAL.with_borrow_mut(|l| {
         if l.at == 0 { return; }
-        if let Some(p) = &mut l.part && p.batch.is_some_and(|old| old != batch) && !p.moved {
-            p.moved = true;
-            p.depth = None;
-            p.placement = None;
-            p.member_units = [0; 4];
-            p.refuse(Reason::Batch);
-            if let Some(s) = &mut l.scratch { s.units.fill(None); }
-        } else if let Some(p) = &mut l.part && p.batch.is_none() && opened {
-            p.batch = Some(batch);
+        let Some(p) = &mut l.part else { return; };
+        if opened { p.batch.get_or_insert(batch); }
+        if (opened || p.last_batch.is_some())
+            && let Some(from) = p.last_batch.replace(batch)
+            && from != batch
+        {
+            let (at, opcode, _) = l.packet;
+            p.closes.discard_pending();
+            details::movement(p.walk.0, details::Move::unattributed(p, at, opcode, from, batch), false);
+            l.mark_moved();
         }
     });
+}
+
+pub(super) struct Packet((u64, u32, bool));
+pub(super) fn packet(at: u64, opcode: u32) -> Packet {
+    LOCAL.with_borrow_mut(|l| {
+        Packet(std::mem::replace(&mut l.packet, (at, opcode, true)))
+    })
+}
+impl Drop for Packet {
+    fn drop(&mut self) {
+        LOCAL.with_borrow_mut(|l| {
+            if self.0.2 {
+                l.packet = self.0;
+            } else {
+                l.packet.2 = false;
+            }
+        });
+    }
+}
+
+pub(super) fn batch_close(batch: u64, site: &'static str, reason: &'static str) {
+    // w_begin can be entered while W itself holds the thread-local scratch.
+    // This case opens the first batch and cannot close a measured old batch.
+    LOCAL.with(|local| {
+        let Ok(mut l) = local.try_borrow_mut() else { return; };
+        let (at, opcode, active) = l.packet;
+        let end = l.end;
+        let Some(p) = &mut l.part else { return; };
+        let between = p.next_at.is_some_and(|next| p.last_at <= at && at < next && next < end);
+        let on_member = active && at == p.last_at;
+        // The first member's own read sync before its handover is counted, not a move.
+        if on_member && !p.handed && p.last == p.first && site == "submit_for" && reason == "sync"
+            && super::rres_w2::cause_read_site().is_some()
+        {
+            add(SETTLED, 1);
+            return;
+        }
+        if on_member || between {
+            let close = details::Move::closed(p, at, opcode, batch, site, reason);
+            p.closes.close(close);
+        }
+    });
+}
+
+pub(super) fn batch_open(batch: u64, ok: bool, executor: u64) {
+    LOCAL.with(|local| {
+        let Ok(mut l) = local.try_borrow_mut() else { return; };
+        let Some(p) = &mut l.part else { return; };
+        if !ok {
+            p.closes.discard_pending();
+        } else if let Some(movement) = p.closes.reopen(batch) {
+            let sync_follow = if let Some(follow) = &p.sync_follow {
+                let matched = follow.matches(executor, &movement);
+                p.sync_follow = None;
+                matched
+            } else { false };
+            p.last_batch = Some(batch);
+            details::movement(p.walk.0, movement, sync_follow);
+            l.mark_moved();
+        }
+    });
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::gpu) enum SyncBranch { HomeWriteback, OwnWrites }
+
+#[derive(Clone, Copy)]
+enum SyncOutcome { Submit(u64), GiveBack }
+
+pub(in crate::gpu) struct SyncBefore {
+    pub epoch: u64,
+    pub executor: u64,
+    pub batch: u64,
+    pub seq: u64,
+    pub deferred: bool,
+    pub stopped: bool,
+}
+
+impl SyncBefore {
+    pub(in crate::gpu) fn finish(self, branch: SyncBranch, why: usize, seq: u64, stopped: bool,
+        rd_cp_ind: impl FnOnce() -> bool,
+    ) {
+        let outcome = if self.deferred {
+            if self.stopped || !stopped { return; }
+            SyncOutcome::GiveBack
+        } else {
+            if seq <= self.seq { return; }
+            SyncOutcome::Submit(seq)
+        };
+        if super::packet::w_epoch() != self.epoch { return; }
+        LOCAL.with(|local| {
+            let Ok(mut l) = local.try_borrow_mut() else { return; };
+            let (packet, opcode, active) = l.packet;
+            let scope_end = l.end;
+            let Some(p) = l.part.as_mut().filter(|p|
+                active && packet == p.last_at && packet < scope_end && p.walk.0 == self.epoch
+                && p.members == 1 && p.first == p.last && !p.drawn)
+            else { return; };
+            if matches!(outcome, SyncOutcome::Submit(_)) && !p.closes.sync_closed(self.batch, packet) { return; }
+            if let Some(follow) = details::capture(self.epoch, || details::SyncCause {
+                walk: p.walk, first: p.first, member: p.last, draw: p.last_at, packet, opcode,
+                scope_end, worker: p.worker, executor: self.executor, batch: self.batch,
+                why, rd_cp_ind: why == crate::gpu::exec::SYNC_CP && rd_cp_ind(), branch, outcome,
+            }) {
+                p.sync_follow = Some(follow);
+            }
+        });
+    }
+}
+
+#[inline]
+pub(in crate::gpu) fn sync_cause_epoch() -> u64 {
+    let epoch = details::sync_cause_epoch();
+    if epoch != 0 && super::packet::w_epoch() == epoch { epoch } else { 0 }
 }
 
 pub(in crate::gpu) fn depth_try(probe: impl FnOnce() -> Answer) {
@@ -795,6 +1056,7 @@ pub(in crate::gpu) fn recorded(batch: u64, repeat: bool) {
         p.drawn = true;
         p.repeat = repeat;
         if p.batch.is_none() { p.batch = Some(batch); }
+        p.last_batch.get_or_insert(batch);
         p.used_begin |= p.batch == Some(batch);
     });
 }
@@ -930,8 +1192,10 @@ const UNION_REFUSED_PARTS: usize = 32;
 const RANGE_REFUSED_PARTS: usize = 33;
 const UNION_COMPARED: usize = 34;
 const UNION_DIFFERENT: usize = 35;
+const SETTLED: usize = 36;
+const UNHANDED: usize = 37;
 static EPOCH: AtomicU64 = AtomicU64::new(0);
-static TOTAL: [AtomicU64; 36] = [const { AtomicU64::new(0) }; 36];
+static TOTAL: [AtomicU64; 38] = [const { AtomicU64::new(0) }; 38];
 static REFUSE: [[[AtomicU64; 3]; REASONS.len()]; 2] =
     [const { [const { [const { AtomicU64::new(0) }; 3] }; REASONS.len()] }; 2];
 const UNIT_N: usize = 0;
@@ -1005,10 +1269,29 @@ fn rres_w2_probe_width_uses_the_same_table_and_bounded_checks() {
 }
 
 impl Local {
+    fn mark_moved(&mut self) {
+        let part = self.part.as_mut().unwrap();
+        if part.moved { return; }
+        part.moved = true;
+        part.depth = None;
+        part.placement = None;
+        part.member_units = [0; 4];
+        part.refuse(Reason::Batch);
+        if let Some(scratch) = &mut self.scratch { scratch.units.fill(None); }
+    }
+
     fn flush(&mut self) {
         self.at = 0;
-        let Some(p) = self.part.take() else { return; };
+        let Some(mut p) = self.part.take() else { return; };
         if p.walk.0 != EPOCH.load(Relaxed) { return; }
+        // The first member never reached the handover: nothing was answered for it.
+        if !p.handed { p.refuse(Reason::Batch); add(UNHANDED, 1); }
+        if self.scratch.as_ref().is_some_and(|s| s.index_members.len() as u64 > p.members) {
+            p.shortened = true;
+            p.refuse(Reason::IndexPart);
+            p.union_refused = true;
+        }
+        details::ranges(&p, self.scratch.as_deref());
         add(MEMBERS, p.members);
         maximum(MEMBERS_MAX, p.members);
         if !p.worker { add(MEMBERS_MAIN, p.members); }
@@ -1020,7 +1303,7 @@ impl Local {
                 .filter(|_| p.reasons & (1 << Reason::IndexPart as u8) == 0);
             add(UNION_COMPARED, unions.clone().filter(|probe| probe.compared).count() as u64);
             add(UNION_DIFFERENT, unions.filter(|probe| probe.different).count() as u64);
-            CHECK[INDEX][UNIT_N].fetch_add(s.ranges.iter(&s.ids).filter(|p| matches!(p.answer, Some(Ok(_)))).count() as u64, Relaxed);
+            CHECK[INDEX][UNIT_N].fetch_add(s.ranges.iter(&s.ids).filter(|p| p.reached && matches!(p.answer, Some(Ok(_)))).count() as u64, Relaxed);
             CHECK[INDEX][UNIT_OK].fetch_add(s.ranges.iter(&s.ids).filter(|p| p.compared).count() as u64, Relaxed);
         }
         add(TRY_TICKS, p.try_ticks);
@@ -1059,6 +1342,8 @@ impl Local {
 
 mod report;
 pub(super) use report::render;
+mod details;
+pub(super) use details::{arm as arm_ranges, arm_sync_cause, discard as discard_ranges};
 
 #[cfg(test)]
 mod tests;

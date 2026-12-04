@@ -17,7 +17,6 @@ mod game;
 pub(crate) mod handover;
 mod members;
 pub(crate) mod packet;
-pub(crate) mod pair_trace;
 pub(in crate::gpu) mod oldcore;
 pub(in crate::gpu) mod rres_w;
 pub(in crate::gpu) mod rres_w2;

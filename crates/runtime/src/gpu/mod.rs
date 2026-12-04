@@ -3707,7 +3707,6 @@ struct Submission {
     observed: Option<obs::lower::SubmissionLease>,
     native: Option<Arc<native_pass::span::Submitted>>,
     packet: native_pass::packet::Batch,
-    pair_trace: Option<Arc<native_pass::pair_trace::Lease>>,
     /// `tune sub_snap`: the pages as of the title's submit (graphics queue; None when off).
     snap: Option<Arc<subsnap::Img>>,
 }
@@ -3743,7 +3742,7 @@ pub(crate) fn enqueue(queue_id: u32, bufs: Vec<(u64, u32)>, ctl: Option<Ctl>) {
         q.id, index, observe_graphics_sequence,
         Some(obs::lower::SubmitInfo { api: obs::code::submit::REPLAY, entries: entries.entries() }), bufs.len(),
     ));
-    g.push_back(Submission { bufs, hashes: Vec::new(), copies: Vec::new(), at: std::time::Instant::now(), ctl, index, observed: origin, native: None, packet: Default::default(), pair_trace: None, snap: None });
+    g.push_back(Submission { bufs, hashes: Vec::new(), copies: Vec::new(), at: std::time::Instant::now(), ctl, index, observed: origin, native: None, packet: Default::default(), snap: None });
     drop(g);
     q.cv.notify_one();
     if let (Some(entries), Some(stamp)) = (observed, stamp) {
@@ -4379,7 +4378,7 @@ fn worker(q: &'static Queue, name: &str) {
         // kept until it settles, to run again from the wait if what was
         // recorded past it is dropped (`Cp::take_rewind_sub`).
         if cp.holds_across() {
-            kept.push(Kept::retain(&batch));
+            kept.push(Kept { index: batch.index, observed: batch.observed.clone(), native: batch.native.clone(), packet: batch.packet.retain_for_replay(native_pass::packet::active), bufs: batch.bufs.clone(), at: batch.at });
         }
         // (Timelines: how long the submission waited in the queue, how many
         // more wait behind it, and its run: what a planner ahead of the
@@ -4466,7 +4465,7 @@ fn worker(q: &'static Queue, name: &str) {
         }
         if cp.holds_across() {
             if !kept.iter().any(|x| x.index == batch.index) {
-                kept.push(Kept::retain(&batch));
+                kept.push(Kept { index: batch.index, observed: batch.observed.clone(), native: batch.native.clone(), packet: batch.packet.retain_for_replay(native_pass::packet::active), bufs: batch.bufs.clone(), at: batch.at });
             }
         } else {
             kept.clear();
@@ -4475,7 +4474,6 @@ fn worker(q: &'static Queue, name: &str) {
             cp.finish();
         }
         drop(batch.packet);
-        drop(batch.pair_trace);
         let _g = q.pending.lock();
         let d = q.done.fetch_add(1, Ordering::SeqCst) + 1;
         q.done_cv.notify_all();
@@ -4492,19 +4490,8 @@ struct Kept {
     observed: Option<obs::lower::SubmissionLease>,
     native: Option<Arc<native_pass::span::Submitted>>,
     packet: native_pass::packet::Batch,
-    pair_trace: Option<Arc<native_pass::pair_trace::Lease>>,
     bufs: Vec<(u64, u32)>,
     at: std::time::Instant,
-}
-
-impl Kept {
-    fn retain(batch: &Submission) -> Self {
-        Self {
-            index: batch.index, observed: batch.observed.clone(), native: batch.native.clone(),
-            packet: batch.packet.retain_for_replay(native_pass::packet::active),
-            pair_trace: batch.pair_trace.clone(), bufs: batch.bufs.clone(), at: batch.at,
-        }
-    }
 }
 
 /// Runs a kept submission again, from buffer `from.0` at address `from.1`
@@ -4526,12 +4513,12 @@ fn run_kept(cp: &mut cp::Cp, k: &Kept, from: Option<(usize, u64)>, queue: u32, n
             // (Its end too: a run gone past that ended there, nothing left
             // of the buffer to run; taken for outside, the buffer ran again
             // from its start.)
-            Some(a) if a >= addr && a <= addr + 4 * size as u64 => run_buffer(cp, queue, k.observed.as_ref(), k.native.as_ref(), &k.packet, k.pair_trace.as_ref(), i, addr, size, a, true),
+            Some(a) if a >= addr && a <= addr + 4 * size as u64 => run_buffer(cp, queue, k.observed.as_ref(), k.native.as_ref(), &k.packet, i, addr, size, a, true),
             Some(a) => {
                 crate::error!("gpu[{name}]: rewind to {a:#x} outside its command buffer {addr:#x}");
-                run_buffer(cp, queue, k.observed.as_ref(), k.native.as_ref(), &k.packet, k.pair_trace.as_ref(), i, addr, size, addr, true)
+                run_buffer(cp, queue, k.observed.as_ref(), k.native.as_ref(), &k.packet, i, addr, size, addr, true)
             }
-            None => run_buffer(cp, queue, k.observed.as_ref(), k.native.as_ref(), &k.packet, k.pair_trace.as_ref(), i, addr, size, addr, true),
+            None => run_buffer(cp, queue, k.observed.as_ref(), k.native.as_ref(), &k.packet, i, addr, size, addr, true),
         }
         if cp.rewind_sub_pending() {
             return;
@@ -4547,11 +4534,9 @@ fn run_kept(cp: &mut cp::Cp, k: &Kept, from: Option<(usize, u64)>, queue: u32, n
 
 fn run_buffer(cp: &mut cp::Cp, queue: u32, observed: Option<&obs::lower::SubmissionLease>,
     native: Option<&Arc<native_pass::span::Submitted>>, packet: &native_pass::packet::Batch,
-    pair_trace: Option<&Arc<native_pass::pair_trace::Lease>>,
     ordinal: usize, base: u64, size: u32, start: u64, replay: bool,
 ) {
     let _packet = if native_pass::packet::active() { packet.buffer(ordinal, replay) } else { None };
-    let _pair_trace = pair_trace.and_then(|trace| native_pass::pair_trace::Lease::enter(trace, ordinal, replay));
     let _native = native.and_then(|index| native_pass::span::OriginGuard::buffer(index, ordinal, start, replay));
     let _origin = if obs::enabled(obs::group::LOWER) {
         let origin = observed.and_then(|o| o.incoming(ordinal, base, size));
@@ -4599,7 +4584,7 @@ fn run_submission(cp: &mut cp::Cp, batch: &Submission, queue: u32, name: &str) {
                     crate::warn!("gpu[{name}]: command buffer {addr:#x} ({size} dwords) changed between its submission and its execution ({} ms later)", batch.at.elapsed().as_millis());
                 }
             }
-            run_buffer(cp, queue, batch.observed.as_ref(), batch.native.as_ref(), &batch.packet, batch.pair_trace.as_ref(), i, addr, size, from.take().unwrap_or(addr), replay);
+            run_buffer(cp, queue, batch.observed.as_ref(), batch.native.as_ref(), &batch.packet, i, addr, size, from.take().unwrap_or(addr), replay);
             if cp.rewind_sub_pending() {
                 return;
             }
@@ -4801,7 +4786,6 @@ pub(crate) fn submit(queue_id: u32, buffers: Vec<(u64, u32)>, observed: Option<o
     // (Core2, `tune core2_cplan`: a compute queue's submission goes to its plan, `core2::cplan`.)
     let cplan_bufs = (queue_id != GFX && tune::core2() != 0 && core2::cplan::wanted()).then(|| buffers.clone());
     let packet = native_pass::packet::prepare_submission(queue_id, &buffers);
-    let mut pair_trace = native_pass::pair_trace::prepare(queue_id, &buffers);
     let native = native.and_then(|entries| {
         let spans = native_pass::span::prepare_submission(queue_id, &buffers, &entries);
         (!spans.is_empty()).then_some((entries, spans))
@@ -4866,9 +4850,6 @@ pub(crate) fn submit(queue_id: u32, buffers: Vec<(u64, u32)>, observed: Option<o
     }
     // In queue order (under the queue's lock): the replay keeps each queue's.
     replay::note_submitted(queue_id, &buffers);
-    if let Some(trace) = &mut pair_trace {
-        native_pass::pair_trace::Lease::accept(trace, index, replay::retaining_submissions());
-    }
     if queue_id == GFX {
         let epoch = native_pass::packet::clip_reach_epoch();
         if epoch != 0 { native_pass::packet::accept_clip_reach(epoch, queue_id, index, &buffers, &packet); }
@@ -4884,7 +4865,7 @@ pub(crate) fn submit(queue_id: u32, buffers: Vec<(u64, u32)>, observed: Option<o
         native_pass::handover::note_acceptance(&buffers, index);
     }
     let scout_native = scout_bufs.as_ref().and(native.as_ref()).cloned();
-    g.push_back(Submission { bufs: buffers, hashes, copies, at: std::time::Instant::now(), ctl: None, index, observed: origin, native, packet, pair_trace, snap });
+    g.push_back(Submission { bufs: buffers, hashes, copies, at: std::time::Instant::now(), ctl: None, index, observed: origin, native, packet, snap });
     q.cv.notify_one();
     // DS_SUBMIT_SYNC=small (up to SMALL_SUBMIT dwords) or =1 (all),
     // diagnostic: the submit returns once its work completed (no CPU/GPU

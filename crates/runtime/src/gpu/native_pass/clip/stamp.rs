@@ -941,6 +941,8 @@ pub(in crate::gpu) struct Region {
     blocks: Box<[Arc<PairBlock>]>,
     children: Box<[(u64, Arc<Region>)]>,
     chunks_done: AtomicU32,
+    /// The furthest draw the frontier was moved for: the chunk that holds it is read again only by a later one.
+    through_done: AtomicU64,
     blocks_done: AtomicU32,
     children_done: AtomicU32,
 }
@@ -951,7 +953,7 @@ impl Region {
         parts.children.sort_by_key(|child| child.0);
         Self {
             base, end, first: sums.first, sums: sums.sums.into(), blocks: parts.blocks.into(), children: parts.children.into(),
-            chunks_done: AtomicU32::new(0), blocks_done: AtomicU32::new(0), children_done: AtomicU32::new(0),
+            chunks_done: AtomicU32::new(0), through_done: AtomicU64::new(0), blocks_done: AtomicU32::new(0), children_done: AtomicU32::new(0),
         }
     }
 
@@ -964,13 +966,21 @@ impl Region {
         let whole = through == u64::MAX;
         let need = if whole { self.sums.len() } else if through < self.base { 0 } else { (self.chunk(through) + 1).min(self.sums.len()) };
         let from = match mode {
+            // A draw at or before the furthest one checked was read up to itself then.
+            Reread::Advance if through <= self.through_done.load(Acquire) => need,
             Reread::Advance => self.chunks_done.load(Acquire) as usize,
             Reread::Fresh => 0,
             Reread::From(floor) => (self.chunks_done.load(Acquire) as usize).min(self.chunk(floor)),
         };
+        // The chunk that holds the draw also holds words after it that are not consumed yet: the frontier
+        // stops before that chunk, so the next draw reads it again.
+        let passed = if whole || through < self.base || self.chunk(through) >= self.sums.len() { need } else { self.chunk(through) };
         if from < need {
             self.read_chunks(from, need, reads)?;
-            if mode == Reread::Advance { self.chunks_done.fetch_max(need as u32, Release); }
+            if mode == Reread::Advance {
+                self.chunks_done.fetch_max(passed as u32, Release);
+                self.through_done.fetch_max(through, Release);
+            }
         }
         let need = if whole { self.blocks.len() } else { self.blocks.partition_point(|block| block.packet < through) };
         let from = match mode {
@@ -1067,6 +1077,16 @@ impl Stream {
             node = entry.prev.as_ref();
         }
         Err(StampRefusal::StretchLost)
+    }
+}
+
+impl Drop for Stream {
+    /// Unlinks the trail one entry at a time: a recursive drop of up to `TRAIL` links overflows the stack.
+    fn drop(&mut self) {
+        let mut next = self.prev.take();
+        while let Some(link) = next {
+            next = Arc::into_inner(link).and_then(|mut entry| entry.prev.take());
+        }
     }
 }
 

@@ -1708,3 +1708,46 @@ fn stamp_draw_recheck_and_chain_follow_cost() {
         assert!(chain_us / (followed as f64) < 2_000.0);
     });
 }
+
+#[test]
+fn stamp_trail_drop_is_not_recursive() {
+    // A full trail of linked entries, dropped on a thread with a small stack: the unlink must be iterative.
+    let handle = std::thread::Builder::new().stack_size(256 << 10).spawn(|| {
+        let mut tail: Option<Arc<Stream>> = None;
+        for ordinal in 1..=u64::from(TRAIL) {
+            let region = Arc::new(Region::new(0x1000, 0x1004, Sums::new(0x1000, 0x1004), Parts::default()));
+            tail = Some(Arc::new(Stream::new(region, ordinal, tail.take())));
+        }
+        assert_eq!(tail.as_ref().map(|stream| stream.depth), Some(TRAIL - 1));
+        drop(tail);
+    }).unwrap();
+    assert!(handle.join().is_ok());
+}
+
+#[test]
+fn stamp_rewrite_after_a_draw_in_its_own_chunk_refuses_the_next_draw() {
+    rig(|rig| {
+        let cb = rig.cb(0);
+        cb.clear();
+        cb.set(0x204, CLOSED);
+        // Pad so the first draw opens a chunk and the packet after it and the second draw share that chunk.
+        let mut pad = ((CHUNK_BYTES - (cb.cursor() & (CHUNK_BYTES - 1))) / 4) as u32 % (CHUNK_BYTES as u32 / 4);
+        if pad == 1 { pad += CHUNK_BYTES as u32 / 4; }
+        if pad != 0 {
+            let mut words = vec![0u32; pad as usize];
+            words[0] = pm4_hdr(cmd::op::NOP, pad - 1, false);
+            cb.raw(&words);
+        }
+        let first = cb.draw();
+        let other = cb.raw_set(0x205, 7);
+        let second = cb.draw();
+        assert_eq!(first >> CHUNK_SHIFT, second >> CHUNK_SHIFT);
+        let resolved = fold(1, &[cb.entry()]);
+        let cell = whole(&cb, &resolved);
+        assert_eq!(named(cell.at(first)), Ok(1));
+        // Ordered after draw 1 and before draw 2: the other register's SET becomes a clip write.
+        put32(other + 4, 0x204);
+        put32(other + 8, 0);
+        assert_eq!(named(cell.at(second)), Err("clip_stream_changed_at_use"));
+    });
+}

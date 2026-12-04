@@ -3053,28 +3053,101 @@ mod native_pass_walk_copy_tests {
     }
 }
 
-/// Copies a bounded diagnostic range without directly dereferencing guest memory.
-/// The caller supplies the mapping generation for its whole snapshot.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(usize)]
+pub(crate) enum CopyRefusalCause {
+    Bounds,
+    GenEntry,
+    Query,
+    Protect,
+    GenMid,
+    ArmedPlain,
+    ArmedHeld,
+    RpmFail,
+    RpmShort,
+    GenPost,
+    ArmedPost,
+}
+
+impl CopyRefusalCause {
+    pub(crate) const NAMES: [&str; 11] = [
+        "bounds", "gen_entry", "query", "protect", "gen_mid", "armed_plain",
+        "armed_held", "rpm_fail", "rpm_short", "gen_post", "armed_post",
+    ];
+}
+
+#[derive(Debug)]
+pub(crate) struct CopyRefusal {
+    pub(crate) cause: CopyRefusalCause,
+    pub(crate) gen_now: u64,
+    pub(crate) err: u32,
+    region: Option<(u32, u32)>,
+    armed_page: Option<(u64, bool)>,
+}
+
+impl CopyRefusal {
+    fn new(cause: CopyRefusalCause, gen_now: u64) -> Self {
+        Self { cause, gen_now, err: 0, region: None, armed_page: None }
+    }
+
+    #[cold]
+    fn observed(cause: CopyRefusalCause) -> Self {
+        Self::new(cause, MAP_GEN.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    #[cold]
+    fn armed(page: u64, held: bool, gen_now: u64, post: bool) -> Self {
+        use CopyRefusalCause::*;
+        let cause = if post { ArmedPost } else if held { ArmedHeld } else { ArmedPlain };
+        Self { armed_page: Some((page, held)), ..Self::new(cause, gen_now) }
+    }
+
+    /// Sample any missing fields only when capture logs this refusal.
+    pub(crate) fn log_details(&self, start: u64, size: usize) -> (u32, u32, bool, bool) {
+        if self.cause == CopyRefusalCause::Bounds {
+            return (0, 0, false, false);
+        }
+        let armed = self.armed_page.or_else(|| {
+            crate::hosted::first_armed_page(start.max(GUEST_BASE), (start + size as u64).min(GUEST_END))
+        });
+        let (state, protect) = self.region.unwrap_or_else(|| {
+            let addr = armed.map_or(start, |(page, _)| page);
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            let queried = unsafe { VirtualQuery(addr as *const _, &mut info, std::mem::size_of_val(&info)) };
+            if queried == 0 { (0, 0) } else { (info.State, info.Protect) }
+        });
+        (state, protect, armed.is_some(), armed.is_some_and(|(_, held)| held))
+    }
+}
+
 pub(crate) fn copy_checked_diagnostic(
     start: u64, bytes: &mut [u8], expected_mapping: u64,
 ) -> Option<()> {
+    copy_checked_reason(start, bytes, expected_mapping).ok()
+}
+
+/// Copies a bounded diagnostic range without directly dereferencing guest memory.
+/// The caller supplies the mapping generation for its whole snapshot.
+pub(crate) fn copy_checked_reason(
+    start: u64, bytes: &mut [u8], expected_mapping: u64,
+) -> Result<(), CopyRefusal> {
+    use CopyRefusalCause::*;
     use std::sync::atomic::Ordering::Acquire;
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
     const MAX_BYTES: usize = 2 * 1024 * 1024;
-    const HOST_PAGE: u64 = 4096;
     let size = bytes.len();
-    let end = start.checked_add(size as u64)?;
-    if start < 0x10000 || size == 0 || size > MAX_BYTES
-        || MAP_GEN.load(Acquire) != expected_mapping
-    {
-        return None;
+    let end = start.checked_add(size as u64).ok_or_else(|| CopyRefusal::observed(Bounds))?;
+    if start < 0x10000 || size == 0 || size > MAX_BYTES {
+        return Err(CopyRefusal::observed(Bounds));
     }
-    let armed = || {
-        (start & !(HOST_PAGE - 1)..end)
-            .step_by(HOST_PAGE as usize)
-            .any(crate::hosted::armed)
+    let gen_now = MAP_GEN.load(Acquire);
+    if gen_now != expected_mapping {
+        return Err(CopyRefusal::new(GenEntry, gen_now));
+    }
+    let armed_page = || {
+        crate::hosted::first_armed_page(start.max(GUEST_BASE), end.min(GUEST_END))
     };
     let mut region = start;
     while region < end {
@@ -3082,21 +3155,33 @@ pub(crate) fn copy_checked_diagnostic(
         let queried = unsafe {
             VirtualQuery(region as *const _, &mut info, std::mem::size_of_val(&info))
         };
-        if queried == 0 || info.State != MEM_COMMIT
-            || !matches!(info.Protect, PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY
-                | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)
+        let refusal = |cause, err| CopyRefusal {
+            region: Some((info.State, info.Protect)), err, ..CopyRefusal::observed(cause)
+        };
+        if queried == 0 {
+            return Err(refusal(Query, last_error()));
+        }
+        if info.State != MEM_COMMIT {
+            return Err(refusal(Query, 0));
+        }
+        if !matches!(info.Protect, PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY
+            | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)
         {
-            return None;
+            return Err(refusal(Protect, 0));
         }
         let base = info.BaseAddress as u64;
-        let region_end = base.checked_add(info.RegionSize as u64)?;
+        let region_end = base.checked_add(info.RegionSize as u64).ok_or_else(|| refusal(Query, 0))?;
         if base > region || region_end <= region {
-            return None;
+            return Err(refusal(Query, 0));
         }
         region = region_end;
     }
-    if MAP_GEN.load(Acquire) != expected_mapping || armed() {
-        return None;
+    let gen_now = MAP_GEN.load(Acquire);
+    if gen_now != expected_mapping {
+        return Err(CopyRefusal::new(GenMid, gen_now));
+    }
+    if let Some((page, held)) = armed_page() {
+        return Err(CopyRefusal::armed(page, held, gen_now, false));
     }
     let mut copied = 0;
     let ok = unsafe {
@@ -3104,7 +3189,20 @@ pub(crate) fn copy_checked_diagnostic(
             GetCurrentProcess(), start as *const _, bytes.as_mut_ptr().cast(), size, &mut copied,
         )
     };
-    (ok != 0 && copied == size && MAP_GEN.load(Acquire) == expected_mapping && !armed()).then_some(())
+    if ok == 0 {
+        return Err(CopyRefusal { err: last_error(), ..CopyRefusal::observed(RpmFail) });
+    }
+    if copied != size {
+        return Err(CopyRefusal::observed(RpmShort));
+    }
+    let gen_now = MAP_GEN.load(Acquire);
+    if gen_now != expected_mapping {
+        return Err(CopyRefusal::new(GenPost, gen_now));
+    }
+    if let Some((page, held)) = armed_page() {
+        return Err(CopyRefusal::armed(page, held, gen_now, true));
+    }
+    Ok(())
 }
 
 /// Whether every page of [a, a+len) is committed and readable now (operating
@@ -4051,6 +4149,26 @@ pub fn arena_cstr(s: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostic_copy_agrees_with_reason_on_success_and_refusal() {
+        let _mapping_lock = MEM.lock();
+        let source = [0x52, 0x45, 0x41, 0x44u8];
+        let mut diagnostic = [0; 4];
+        let mut reason = [0; 4];
+        let map = MAP_GEN.load(std::sync::atomic::Ordering::Acquire);
+        let addr = source.as_ptr() as u64;
+
+        let checked = copy_checked_reason(addr, &mut reason, map);
+        assert!(checked.is_ok(), "{checked:?}");
+        assert_eq!(copy_checked_diagnostic(addr, &mut diagnostic, map), checked.ok());
+        assert_eq!((diagnostic, reason), (source, source));
+
+        let checked = copy_checked_reason(0, &mut reason, map);
+        assert!(matches!(checked.as_ref(), Err(r) if r.cause == CopyRefusalCause::Bounds));
+        assert_eq!(copy_checked_diagnostic(0, &mut diagnostic, map), checked.ok());
+        assert_eq!((diagnostic, reason), (source, source));
+    }
 
     /// Cached readable runs survive mapping changes that do not touch them.
     #[test]

@@ -463,7 +463,11 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, flips: us
         let largest = scaled(largest as f64, 1e6, u64::from(hits != 0));
         let _ = writeln!(out, "NPASS C3_COST label={label} group={group} hits={hits} ticks={ticks} timer_pair_ticks={pair:.3} per_unit_ns={per_unit} us_per_flip={per_flip} largest_thread_us=unavailable largest_recorder_us={largest}");
     }
-    let verdict = if replay + both + dup_old + discarded_old + missed + pending + lost > 0 { "fail" } else { "unproved" };
+    let empty = flips == 0 || (kept == 0 && refused == 0 && high == 0);
+    let native_missing = matches!(label, "N" | "F") && (native_parts == 0 || native == 0);
+    let verdict = if empty || native_missing || replay + both + dup_old + discarded_old + missed + pending + lost > 0 {
+        "fail"
+    } else { "unproved" };
     let _ = writeln!(out, "NPASS C3_SMOKE label={label} flips={flips} native_parts={native_parts} members_native={native} replay_after_emit={replay} double_claims={both} old_draw_in_owned={dup_old} old_draw_after_discard={discarded_old} owned_unexecuted={missed} receipts_pending={pending} receipts_lost={lost} verdict={verdict}");
 }
 
@@ -491,12 +495,22 @@ fn c3_t10_reports_zero_refusals_caps_and_costs() {
     for phase in ["c3_accept", "c3_decide", "c3_member", "c3_close"] {
         assert!(out.contains(&format!("group={phase} hits=0 ticks=0")));
     }
-    assert!(out.contains("receipts_pending=0 receipts_lost=0 verdict=unproved"));
+    assert!(out.contains("receipts_pending=0 receipts_lost=0 verdict=fail"));
+    out.clear();
+    render(&mut out, "U", Some(6), 32, 0.0, &score, &pool);
+    assert!(out.contains("receipts_pending=0 receipts_lost=0 verdict=fail"));
 
     score.refusal(WalkRefusal::from(Reason::Foreign(0x25)), 2, 0x1000);
     score.refusal(WalkRefusal::from(Reason::Unreadable(Gap::Read.at(0x2000))), 3, 0x2000);
     out.clear();
     render(&mut out, "U", Some(6), 0, 0.0, &score, &pool);
+    assert!(out.contains("receipts_pending=0 receipts_lost=0 verdict=fail"));
+    out.clear();
+    render(&mut out, "U", Some(6), 32, 0.0, &score, &pool);
+    assert!(out.contains("receipts_pending=0 receipts_lost=0 verdict=unproved"));
+    out.clear();
+    render(&mut out, "N", Some(6), 32, 0.0, &score, &pool);
+    assert!(out.contains("receipts_pending=0 receipts_lost=0 verdict=fail"));
     assert!(out.contains("reason=span_foreign:0x25 walks=1"));
     assert!(out.contains("reason=member_unreadable:checked_read walks=1 parts=0 members=3"));
 }

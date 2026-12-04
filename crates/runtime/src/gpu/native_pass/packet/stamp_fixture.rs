@@ -185,3 +185,27 @@ fn stamp_armed_k2_rows_equal_off() {
         assert!(reports[0].iter().any(|line| line.starts_with("NPASS PACKET_MATCH ")));
     });
 }
+
+// The packet rows of the clip check fixture as trunk 5f086ee1 wrote them, which the stamp must not change
+// when it is off (rows with a clock in them are cut).
+const SF_TRUNK_ROWS: &str = include_str!("stamp_off_trunk_rows_5f086ee1.txt");
+
+#[test]
+fn stamp_off_rows_match_base_trunk() {
+    e1_test("stamp_off_rows_match_base_trunk", |f| {
+        let mut actual = Vec::new();
+        for clip_image in [None, Some(true)] {
+            let report = clip_check_report(f, clip_image);
+            for line in report.lines().filter(|line| ["NPASS PACKET ", "NPASS PACKET_POOL ", "NPASS PACKET_CLIP ",
+                "NPASS PACKET_VIEWPORT ", "NPASS PACKET_CHECK "].iter().any(|prefix| line.starts_with(prefix)))
+            {
+                actual.push(format!("{clip_image:?} {line}"));
+            }
+        }
+        assert_eq!(stamp::epoch(), 0, "the stamp is off");
+        let cut = |row: &str| row.split(' ').filter(|word| !word.contains("ticks")).collect::<Vec<_>>().join(" ");
+        let expected: Vec<String> = SF_TRUNK_ROWS.lines().map(cut).collect();
+        let actual: Vec<String> = actual.iter().map(|row| cut(row)).collect();
+        assert_eq!(actual, expected);
+    });
+}

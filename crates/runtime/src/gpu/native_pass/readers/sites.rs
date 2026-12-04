@@ -304,6 +304,15 @@ impl Registry {
             .map(|(i, site)| (i, site.code.rva, site.regular(), site.optional))
     }
 
+    /// Install census only. Packet subscribers do not enter the reader timing set.
+    pub(in crate::gpu::native_pass) fn packet_installs(&self) -> impl Iterator<Item = (&'static str, u64)> + '_ {
+        self.physical.iter().flat_map(|site| {
+            site.subscribers.iter().filter_map(move |&(group, handler)| {
+                matches!(handler, Handler::Packet).then_some((group, site.code.rva))
+            })
+        })
+    }
+
     pub(super) fn group_installed(&self, group: &str) -> bool {
         !self.refused.iter().any(|failed| failed.group == group && !failed.optional)
     }
@@ -840,6 +849,59 @@ mod tests {
             }
         }
         registry
+    }
+
+    #[test]
+    fn packet_install_report_lists_all_five_sites_without_reader_timing() {
+        crate::hle::kernel::time::init();
+        let mut registry = Registry {
+            physical: Vec::new(), refused: Vec::new(), instance: Ok(()),
+            clip_image: Some(true), clip_hooks_requested: true,
+        };
+        let physical = |group, site: Site| Box::new(Physical {
+            code: site.code, abi: site.abi, gate: AtomicU32::new(0), counter: None,
+            optional: site.optional, subscribers: vec![(group, site.handler)], registration: None,
+        });
+        let lifetime = super::super::lifetime_sites();
+        registry.physical.extend(lifetime.hooks.into_iter().map(|site| physical(lifetime.name, site)));
+        let window = reader::Window {
+            packet: false, packet_full_rate: false, site_timers: false, legacy: true,
+            seal_order: false, epoch: u64::MAX, cull_join: false, edges: None, complete: false,
+            eligible: 0, sampled: 0, full_rate: false, disables: &[], tsc_pair_ticks: 0.0, native_gaps: false,
+        };
+        let report = |registry: &Registry| {
+            let mut out = String::new();
+            reader::render(&mut out, "L", &window, 8, 0.0, Some(registry));
+            out
+        };
+        let before = report(&registry);
+        let timed_sites = registry.sites().collect::<Vec<_>>();
+        for group in [clip_sites(), super::super::viewport_bind::sites()] {
+            registry.physical.extend(group.hooks.into_iter().map(|site| physical(group.name, site)));
+        }
+
+        let after = report(&registry);
+        let is_packet_install = |row: &str| row.starts_with("NPASS READER_INSTALL ")
+            && (row.contains(" group=packet_depth_clip ") || row.contains(" group=packet_viewport_bind "));
+        assert_eq!(after.lines().filter(|row| is_packet_install(row)).collect::<Vec<_>>(), [
+            "NPASS READER_INSTALL label=L group=packet_depth_clip rva=0x903871 status=installed reason=none",
+            "NPASS READER_INSTALL label=L group=packet_depth_clip rva=0x994b22 status=installed reason=none",
+            "NPASS READER_INSTALL label=L group=packet_depth_clip rva=0x994f35 status=installed reason=none",
+            "NPASS READER_INSTALL label=L group=packet_viewport_bind rva=0x911f44 status=installed reason=none",
+            "NPASS READER_INSTALL label=L group=packet_viewport_bind rva=0x912486 status=installed reason=none",
+        ]);
+        assert_eq!(registry.sites().collect::<Vec<_>>(), timed_sites);
+        let reports_install_or_cost = |row: &str| row.starts_with("NPASS READER_INSTALL ") || row.starts_with("NPASS COST ");
+        assert!(before.lines().filter(|row| reports_install_or_cost(row))
+            .eq(after.lines().filter(|row| reports_install_or_cost(row) && !is_packet_install(row))));
+        assert!(registry.physical.iter().all(|site| site.gate.load(Ordering::Relaxed) == 0));
+
+        registry.physical.retain(|site| !clip::SITES.contains(&site.code.rva));
+        registry.refused.push(Refusal { group: clip::GROUP, rva: clip::OPEN,
+            reason: clip::IMAGE_MISMATCH.into(), optional: false });
+        let failed = report(&registry);
+        assert!(failed.contains("NPASS READER_INSTALL label=L group=packet_depth_clip rva=0x994b22 status=refused reason=\"depth_clip_image_mismatch\""));
+        assert_eq!(failed.lines().filter(|row| is_packet_install(row) && row.contains(" status=installed ")).count(), 2);
     }
 
     #[test]

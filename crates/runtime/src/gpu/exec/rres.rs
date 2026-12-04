@@ -135,10 +135,36 @@ impl PlaceConfig {
     }
 }
 
+/// The guarded placement token: one executor, one batch, one map generation; every answer is bound to it.
+/// Not Clone, not Send. native: not yet checked.
 pub(in crate::gpu) struct PlacementWalk {
     config: PlaceConfig,
     batch: u64,
     map_gen: u64,
+    /// The executor that made it (`Exec::race_id`).
+    executor: u64,
+    /// This walk's serial: every `Placement` it makes carries it.
+    serial: u64,
+    _thread: std::marker::PhantomData<*const ()>,
+}
+
+/// Walk serials, unique across executors (0 is never handed out).
+static PLACE_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// The walk belongs to this executor.
+fn check_walk_executor(walk_executor: u64, executor: u64) -> Result<(), Refusal> {
+    if walk_executor != executor {
+        return Err(Refusal::Batch);
+    }
+    Ok(())
+}
+
+/// Every answer was made by this walk.
+fn check_answers(serial: u64, answers: &[Placement]) -> Result<(), Refusal> {
+    if answers.iter().any(|a| a.walk != serial) {
+        return Err(Refusal::Batch);
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -162,6 +188,8 @@ pub(in crate::gpu) struct Placement {
     pub binding: Binding,
     want: u32,
     update: Update,
+    /// The serial of the walk that made it.
+    walk: u64,
 }
 
 pub(in crate::gpu) fn warm_w_options() {
@@ -317,7 +345,14 @@ impl Exec {
         if mem::repaged_pending() {
             return Err(Refusal::Busy("repaged"));
         }
-        Ok(PlacementWalk { config, batch: self.batch_count, map_gen: mem::MAP_GEN.load(Acquire) })
+        Ok(PlacementWalk {
+            config,
+            batch: self.batch_count,
+            map_gen: mem::MAP_GEN.load(Acquire),
+            executor: self.race_id,
+            serial: PLACE_SERIAL.fetch_add(1, Relaxed).max(1),
+            _thread: std::marker::PhantomData,
+        })
     }
 
     /// The owner calls this for each distinct placement. All answers are dry.
@@ -325,6 +360,7 @@ impl Exec {
         if self.batch_count != walk.batch || !self.placement_batch_open() {
             return Err(Refusal::Batch);
         }
+        check_walk_executor(walk.executor, self.race_id)?;
         if mem::MAP_GEN.load(Acquire) != walk.map_gen {
             return Err(Refusal::MapMoved);
         }
@@ -366,7 +402,7 @@ impl Exec {
                     base >= e.lo && base + size <= e.end.min(e.hi) && e.gens.is_some()
                         && config.lane && e.stamp == stamp && e.gens == memo_gens(e.lo, e.end - e.lo)
                 }) {
-                    return Ok(Placement { binding: (e.buf, base - MIRROR_BASE, e.hi - base), want, update: Update::Memo });
+                    return Ok(Placement { binding: (e.buf, base - MIRROR_BASE, e.hi - base), want, update: Update::Memo, walk: walk.serial });
                 }
             } else if !self.slot_rep_tab.is_empty() {
                 let PlacementKind::Vertex { slot: Some(key), .. } = kind else {
@@ -377,7 +413,7 @@ impl Exec {
                 if e.kind != 0 && e.key == key && e.base == base && e.size == size && !e.written
                     && e.stamp == stamp && e.gens == memo_gens(base, size)
                 {
-                    return Ok(Placement { binding: e.result, want, update: Update::Memo });
+                    return Ok(Placement { binding: e.result, want, update: Update::Memo, walk: walk.serial });
                 }
             }
         }
@@ -399,7 +435,7 @@ impl Exec {
             if m.batch == walk.batch && m.ep == ep && m.want == want && m.map_gen == walk.map_gen
                 && (m.gens.is_none() || m.gens == memo_gens(base, size))
             {
-                return Ok(Placement { binding: m.result, want, update: Update::Memo });
+                return Ok(Placement { binding: m.result, want, update: Update::Memo, walk: walk.serial });
             }
         }
         if config.page_allowed && let Ok((lo, hi)) = pages(base, size) {
@@ -408,12 +444,12 @@ impl Exec {
                 let entry = self.page_memo[(p / PAGE) as usize & (PAGE_MEMO_SLOTS - 1)];
                 entry.stamp == self.pm_gen && entry.page & !1 == p && entry.wgen == fe2::word_gen(p)
             }) && let Some((buffer, _)) = resident::mirror_buffer() {
-                return Ok(Placement { binding: (buffer, base - MIRROR_BASE, hi - base), want, update: Update::Memo });
+                return Ok(Placement { binding: (buffer, base - MIRROR_BASE, hi - base), want, update: Update::Memo, walk: walk.serial });
             }
             if let Ok((range, binding)) = readable_backing(config.r2, base, size)
                 && fe2::quick_fine(lo, hi, want)
             {
-                return Ok(Placement { binding, want, update: Update::Lean(range) });
+                return Ok(Placement { binding, want, update: Update::Lean(range), walk: walk.serial });
             }
         }
         Err(Refusal::BufferPlace(late_miss))
@@ -427,7 +463,7 @@ impl Exec {
         if !self.late.is_empty() && self.late_map_gen != walk.map_gen {
             return Err("map");
         }
-        Ok(Placement { binding, want, update: Update::Late(range) })
+        Ok(Placement { binding, want, update: Update::Late(range), walk: walk.serial })
     }
 
     pub(in crate::gpu) fn check_late_room(&self, answers: &[Placement]) -> Result<(), Refusal> {
@@ -442,6 +478,8 @@ impl Exec {
         if self.batch_count != walk.batch || !self.placement_batch_open() {
             return Err(Refusal::Batch);
         }
+        check_walk_executor(walk.executor, self.race_id)?;
+        check_answers(walk.serial, answers)?;
         self.check_late_room(answers)?;
         let _mapping = mem::MEM.try_lock().ok_or(Refusal::Busy("mapping"))?;
         check_commit_map(walk.map_gen, mem::MAP_GEN.load(Acquire), self.late.first().map(|_| self.late_map_gen))?;

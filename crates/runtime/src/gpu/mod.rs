@@ -41,7 +41,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 315] = [
+    static ALL: [Tunable; 316] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -357,6 +357,7 @@ pub mod tune {
     Tunable { name: "native_observe_mask", env: "DS_NATIVE_OBSERVE_MASK", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "native_pass", env: "DS_NATIVE_PASS", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "native_pass_sample", env: "DS_NATIVE_PASS_SAMPLE", default: 8, value: AtomicU64::new(UNSET) },
+    Tunable { name: "settle_check", env: "DS_SETTLE_CHECK", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -788,6 +789,14 @@ pub mod tune {
     #[inline]
     pub fn native_pass_sample() -> u64 {
         get(314)
+    }
+
+    /// `settle_check` (RRES.29, off by default): the settled query keeps each `Proven` answer with a hash of its words
+    /// and hashes them again once everything ordered before the part completed (`exec::settled`, row
+    /// `NPASS SETTLE_CHECK`); a change nothing explains is `missed`, which must read 0 on the scored boots. Live.
+    #[inline]
+    pub fn settle_check() -> u64 {
+        get(315)
     }
 
     pub(super) fn store_native_pass(value: u64) {

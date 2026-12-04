@@ -49,6 +49,8 @@ pub(super) mod rres;
 pub(super) mod rres_submit_tests;
 // P3 frame overlap (`tune overlap`, design-p3.md).
 pub(super) mod overlap;
+// RRES.29: the settled-range query (transitional: old-core source, removed with the old core).
+pub(super) mod settled;
 pub(crate) use draw::{color_surface, depth_surface, pass_key, set_equal_bias, toggle_skip_vs};
 
 /// Dispatches of compute shaders on this list are skipped (`skipcs` control
@@ -13067,6 +13069,10 @@ fn completion_thread() {
             *d = b.seq;
             DONE_ATOMIC.store(b.seq, Ordering::SeqCst);
         }
+        // (`tune settle_check`: the answers of the settled query whose earlier batches are all done, checked.)
+        if super::tune::settle_check() != 0 {
+            settled::completed();
+        }
         if crate::jobidle::classify() {
             crate::jobidle::seq_stamp(b.seq, crate::jobidle::SQ_DONE);
         }
@@ -21247,7 +21253,8 @@ impl Exec {
             self.slots[self.cur].homes.push(hb);
         }
         self.barrier();
-        super::homes::WRITE_BACKS.fetch_add(1, Ordering::Relaxed);
+        // (Release: RRES.29's epoch reads it with Acquire; the copies above are recorded before it moves.)
+        super::homes::WRITE_BACKS.fetch_add(1, Ordering::Release);
         self.barrier_wanted = false;
         self.dispatched = false;
     }

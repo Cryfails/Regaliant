@@ -869,6 +869,42 @@ pub fn any_stale(reads: &[(u64, u64)]) -> bool {
         && super::lockstat::HOMES.lock(&HOMES).iter().any(|h| reads.iter().any(|&(a, n)| h.stale.overlaps(a, n)))
 }
 
+/// RRES.29 settled query (transitional: old-core source, removed with the old core): whether a home's snapshot of
+/// this thread, current as of `generation`, has a home over `reads`. Never refreshes the snapshot (that locks and
+/// allocates): an older one is `Err("homes_snap")`.
+pub(crate) fn overlaps_try_in(any: bool, generation: u64, snap: &std::cell::RefCell<Snap>, reads: &[(u64, u64)]) -> Result<bool, &'static str> {
+    if !any {
+        return Ok(false);
+    }
+    let c = snap.try_borrow().map_err(|_| "homes_snap")?;
+    if c.0 != generation {
+        return Err("homes_snap");
+    }
+    Ok(reads.iter().any(|&(a, n)| c.1.iter().any(|&(b, m)| b < a + n && a < b + m)))
+}
+
+/// `any_stale` without waiting, refreshing or allocating: the `any()` filter, the snapshot (`overlaps_try_in`), then
+/// a `try_lock` of the homes. A lock held elsewhere is `Err("homes")`.
+pub(crate) fn stale_try_in<T>(any: bool, generation: u64, snap: &std::cell::RefCell<Snap>, homes: &Mutex<T>, reads: &[(u64, u64)], hit: impl FnOnce(&T) -> bool) -> Result<bool, &'static str> {
+    if !overlaps_try_in(any, generation, snap, reads)? {
+        return Ok(false);
+    }
+    let g = homes.try_lock().ok_or("homes")?;
+    Ok(hit(&g))
+}
+
+/// `any_stale`, answering busy instead of waiting (RRES.29; transitional: old-core source, removed with the old core).
+pub fn any_stale_try(reads: &[(u64, u64)]) -> Result<bool, &'static str> {
+    RANGES
+        .try_with(|c| stale_try_in(any(), GEN.load(Ordering::Acquire), c, &HOMES, reads, |homes: &Vec<Home>| reads.iter().any(|&(a, n)| homes.iter().any(|h| h.stale.overlaps(a, n)))))
+        .unwrap_or(Err("homes_snap"))
+}
+
+/// `overlaps` over this thread's snapshot, answering busy instead of refreshing it (RRES.29).
+pub fn overlaps_try(reads: &[(u64, u64)]) -> Result<bool, &'static str> {
+    RANGES.try_with(|c| overlaps_try_in(any(), GEN.load(Ordering::Acquire), c, reads)).unwrap_or(Err("homes_snap"))
+}
+
 /// GPU work wrote guest memory in place over part of a home (a binding that
 /// only partly overlaps it): as for a write from the CPU side, the home
 /// copies that part in before its next GPU use.

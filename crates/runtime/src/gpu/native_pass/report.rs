@@ -921,6 +921,8 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
         if let Some((score, drain)) = window.w2.as_ref().zip(w2_drain) {
             super::rres_w2::render(&mut result, window.options.view, scored, score, submissions, drain);
         }
+        // (RRES.29: rows only when the settled query was asked or its check mode is on.)
+        crate::gpu::exec::settled::render_rows(&mut result);
         if window.meter_edges && window.label == "A" { control.oldcore_price.base = oldcore::cpu_per_flip(scored); }
         if window.options.oldcore_time == oldcore::Mode::Match { control.oldcore_price.matched = oldcore::cpu_per_flip(scored); }
         oldcore::stop();

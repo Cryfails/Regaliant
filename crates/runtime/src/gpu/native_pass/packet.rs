@@ -463,6 +463,7 @@ const VIEWPORT_BAD_IMAGE: u64 = 1 << 51;
 const CLIP_CHECK: u64 = 1 << 50;
 const CLIP_BAD_IMAGE: u64 = 1 << 49;
 const CLIP_HOOKS: u64 = 1 << 48;
+const WALK_REASON_HOOKS: u64 = CLIP_HOOKS | VIEWPORT_BIND;
 const LANE_7B: u64 = VIEWPORT_BIND | VIEWPORT_BAD_IMAGE | CLIP_CHECK | CLIP_BAD_IMAGE | CLIP_HOOKS;
 const WINDOW_BITS: u64 = !(K2_PRESET | PRESET_SWITCH | PACKET_ONLY | ARMED_RO_READS | SITE_TIMERS | LEGACY_READS
     | K2T_OBSERVE | WITNESS_B | CAPTURE_FAMILY | RRES_W | RRES_W2 | LANE_7B);
@@ -506,7 +507,7 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, si
     let Some(pool) = POOL.get() else { return; };
     #[cfg(test)]
     pool.prepare_bank().unwrap();
-    pool.arms.arm(epoch, clip_image.is_some() || viewport_image.is_some());
+    pool.arms.arm(epoch, (clip_hooks && clip_image.is_some()) || viewport_image.is_some());
     pool.span_draw_budget.store(SPAN_DRAWS, Relaxed);
     for cap in [&pool.producer_cap, &pool.pending_cap, &pool.submission_cap, &pool.caller_cap, &pool.span_draw_cap, &pool.example_cap, &pool.read_failure_cap, &pool.read_sample_cap, &pool.faulted_pages_cap, &pool.pair_list_cap, &pool.settle_span_cap] {
         cap.reset();
@@ -617,7 +618,7 @@ pub(super) fn stop() {
                 if !slot.claim_closed() { continue; }
                 let walk = unsafe { (*slot.walk.get()).assume_init_ref() };
                 if walk.epoch == active {
-                    if settings & LANE_7B != 0 { slot.note_walk_reason(accounting::WalkReason::NotSubmitted); }
+                    if settings & WALK_REASON_HOOKS != 0 { slot.note_walk_reason(accounting::WalkReason::NotSubmitted); }
                     pool.totals.unmatched.fetch_add(1, Relaxed);
                     pool.totals.freed.fetch_add(walk.count as u64, Relaxed);
                 }
@@ -3807,7 +3808,7 @@ fn try_match(pool: &Pool, id: usize, walk: &Walk, batch: &mut PendingBatch,
     buffers: &[(u64, u32)], oversize: bool, memory: &Memory<'_>, settings: u64) -> bool {
     use accounting::WalkReason;
     let rejected = |reason| {
-        if settings & LANE_7B != 0 { pool.slots[id].note_walk_reason(reason); }
+        if settings & WALK_REASON_HOOKS != 0 { pool.slots[id].note_walk_reason(reason); }
         pool.totals.unmatched.fetch_add(1, Relaxed);
         pool.release(id);
         false
@@ -5293,7 +5294,7 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, compariso
     let _ = writeln!(out, "NPASS PACKET_CHECK label={label} check=header_read pass={header_ok} fail={header_bad} pointer_mismatch={pointer_mismatch} copy={copy} layout={layout} stage={stage} partial={partial} absent={absent}");
     let _ = writeln!(out, "NPASS PACKET_CHECK label={label} check=root_guard consumed={consumed} not_consumed={not_consumed} stale={stale}");
     let _ = writeln!(out, "NPASS PACKET_MATCH label={label} sealed={walks_sealed} matched={matched} unmatched={unmatched} hash_equal={hash_equal} hash_different={hash_different} handed_over={handed_over}");
-    if lane_7b != 0 && let Some(stats) = pool.arms.control() {
+    if lane_7b & WALK_REASON_HOOKS != 0 && let Some(stats) = pool.arms.control() {
         stats.render_walk_reasons(out, label, &view, &totals.sealed);
     }
     render_bindings(pool, label, out);

@@ -10247,6 +10247,7 @@ impl Cp {
                     if self.stretch_open() {
                         match self.settle_held() {
                             Some(c) => {
+                                if self.main_gfx && c == cur { super::native_pass::oldcore::arm_same_packet_retry(cur); }
                                 cur = c;
                                 continue;
                             }

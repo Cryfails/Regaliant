@@ -4,7 +4,7 @@ use std::cell::{Cell, RefCell, UnsafeCell};
 use std::fmt::Write;
 use std::sync::Arc;
 use std::sync::atomic::{
-    AtomicBool, AtomicU64,
+    AtomicBool, AtomicU8, AtomicU64,
     Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 
@@ -45,6 +45,10 @@ const THREADS: [&str; 2] = ["worker", "main"];
 pub(super) const ISSUE_CAP: usize = 512;
 const LINKS: usize = 2;
 const PATH_THREAD: usize = PATHS.len() * THREADS.len();
+const PROVISIONAL_ROW: usize = Path::Unknown as usize * 2 + 1;
+const SUBMITTED: u8 = 1;
+const RETRY_WON: u8 = 2;
+const RETRY_CREDIT: u8 = 0x80;
 
 static ACTIVE: AtomicU64 = AtomicU64::new(0);
 // Only the control thread publishes. Title producers can share the pointer
@@ -98,6 +102,7 @@ struct Rows {
     in_stretch: AtomicU64,
     members: AtomicU64,
     discarded: AtomicU64,
+    retry_pairs: AtomicU64,
     reached: [AtomicU64; SEGMENTS],
     samples: [AtomicU64; SEGMENTS],
     sample_ticks: [AtomicU64; SEGMENTS],
@@ -186,8 +191,20 @@ impl Link {
 struct Issue {
     at: u64,
     attempted: AtomicBool,
-    done: AtomicBool,
+    done: AtomicU8,
+    retry: AtomicU8,
     links: [Link; LINKS],
+}
+impl Issue {
+    fn advance_retry(&self, counters: &Counters, step: u8) {
+        let state = self.retry.fetch_or(step, AcqRel) | step;
+        let row = state & !RETRY_CREDIT;
+        if state & RETRY_CREDIT != 0 && row != 0 {
+            counters.rows[usize::from(row - 1)]
+                .retry_pairs
+                .fetch_add(1, Relaxed);
+        }
+    }
 }
 pub(super) struct Issues {
     counters: Arc<Counters>,
@@ -209,7 +226,8 @@ impl Issues {
             .map(|at| Issue {
                 at,
                 attempted: AtomicBool::new(false),
-                done: AtomicBool::new(false),
+                done: AtomicU8::new(0),
+                retry: AtomicU8::new(0),
                 links: std::array::from_fn(|_| Link::new()),
             })
             .collect();
@@ -229,7 +247,8 @@ struct Receipt {
     issues: Arc<Issues>,
     index: usize,
     link: usize,
-    row: usize,
+    row: u8,
+    retry: bool,
 }
 impl Receipt {
     fn node(&self) -> &Link {
@@ -259,12 +278,24 @@ impl Batch {
         while let Some(receipt) = head.take() {
             *head = unsafe { (*receipt.node().next.get()).take() };
             let counters = &receipt.issues.counters;
+            let row = &counters.rows[usize::from(receipt.row)];
             if submitted {
-                if !receipt.issues.issues[receipt.index].done.swap(true, AcqRel) {
-                    counters.rows[receipt.row].members.fetch_add(1, Relaxed);
+                let issue = &receipt.issues.issues[receipt.index];
+                let done = if receipt.retry { RETRY_WON } else { SUBMITTED };
+                match issue.done.compare_exchange(0, done, AcqRel, Acquire) {
+                    Ok(_) => {
+                        row.members.fetch_add(1, Relaxed);
+                        if receipt.retry {
+                            issue.advance_retry(counters, RETRY_CREDIT);
+                        }
+                    }
+                    Err(RETRY_WON) => {
+                        row.failed.fetch_add(1, Relaxed);
+                    }
+                    Err(_) => {}
                 }
             } else {
-                counters.rows[receipt.row].discarded.fetch_add(1, Relaxed);
+                row.discarded.fetch_add(1, Relaxed);
             }
             counters.pending_links.fetch_sub(1, Release);
             receipt.node().used.store(false, Release);
@@ -277,9 +308,22 @@ impl Drop for Batch {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Retry {
+    // The unique invocation and epoch bind this address to a live accepted Issues object.
+    issues: *const Issues,
+    index: usize,
+    at: u64,
+    epoch: u64,
+    invocation: u64,
+    armed: bool,
+}
+
 struct Attempt {
     issues: Arc<Issues>,
     index: usize,
+    invocation: u64,
+    retry: bool,
     timed: bool,
     thread: usize,
     replay: bool,
@@ -299,6 +343,7 @@ struct Totals {
 }
 thread_local! {
     static ATTEMPT: RefCell<Option<Attempt>> = const { RefCell::new(None) };
+    static RETRY: Cell<Option<Retry>> = const { Cell::new(None) };
     static LOCAL_DIRTY: Cell<bool> = const { Cell::new(false) };
     static LOCAL: RefCell<Totals> = const { RefCell::new(Totals { counters: None, rows: [Measure {
         attempts: 0, ticks: 0, replays: 0, failed: 0, stops: [0; STOPS], in_stretch: 0, reached: [0; SEGMENTS],
@@ -316,7 +361,7 @@ fn clock() -> u64 {
         tick
     }
 }
-fn find(at: u64, main: bool, flags: u64) -> Option<Attempt> {
+fn find(at: u64, main: bool, flags: u64, retry: Option<&Retry>) -> Option<Attempt> {
     super::span::with_pricing_origin(|origin| {
         let (issues, index) = origin.oldcore_issue(at, flags >> 2)?;
         let item = &issues.issues[index];
@@ -327,6 +372,15 @@ fn find(at: u64, main: bool, flags: u64) -> Option<Attempt> {
         Some(Attempt {
             issues: Arc::clone(issues),
             index,
+            invocation: origin.number,
+            retry: main
+                && retry.is_some_and(|retry| {
+                    retry.armed
+                        && retry.epoch == flags >> 2
+                        && retry.invocation == origin.number
+                        && retry.index == index
+                        && retry.issues == Arc::as_ptr(issues)
+                }),
             timed: flags & 3 == Mode::Timed as u64,
             thread: usize::from(main),
             replay: prior || origin.replay != 0,
@@ -355,8 +409,9 @@ pub(in crate::gpu) fn packet<T>(
     if flags == 0 {
         return body();
     }
+    let retry = RETRY.take();
     let attempt = (opcode == crate::hle::libs::agc_cmd::op::DRAW_INDEX_INDIRECT && n == 4)
-        .then(|| find(at, main, flags))
+        .then(|| find(at, main, flags, retry.as_ref()))
         .flatten();
     if attempt.is_none() && !IN_BODY.get() {
         return body();
@@ -390,9 +445,10 @@ fn measured<T>(attempt: Option<Attempt>, body: impl FnOnce() -> T) -> T {
         if timed {
             a.reached |= 1 << Segment::Decode as usize;
         }
+        let row_index = a.path as usize * 2 + a.thread;
         LOCAL.with_borrow_mut(|tally| {
             tally.claim(&a.issues.counters);
-            let row = &mut tally.rows[a.path as usize * 2 + a.thread];
+            let row = &mut tally.rows[row_index];
             row.attempts += 1;
             row.ticks += end.saturating_sub(start);
             row.replays += u64::from(a.replay);
@@ -411,6 +467,26 @@ fn measured<T>(attempt: Option<Attempt>, body: impl FnOnce() -> T) -> T {
                 }
             }
         });
+        if a.retry && a.emitted && a.stop == STOP_NONE {
+            // Submission can happen inside the packet body. The second transition counts the pair.
+            let issue = &a.issues.issues[a.index];
+            issue.advance_retry(&a.issues.counters, row_index as u8 + 1);
+        }
+        if !a.replay
+            && !a.emitted
+            && row_index == PROVISIONAL_ROW
+            && a.stop == STOP_OWN_WRITES
+            && a.stretch
+        {
+            RETRY.replace(Some(Retry {
+                issues: Arc::as_ptr(&a.issues),
+                index: a.index,
+                at: a.issues.issues[a.index].at,
+                epoch: a.issues.epoch,
+                invocation: a.invocation,
+                armed: false,
+            }));
+        }
     }
     result
 }
@@ -444,6 +520,7 @@ pub(super) fn flush() {
     if LOCAL_DIRTY.get() {
         LOCAL.with_borrow_mut(Totals::publish);
         LOCAL_DIRTY.set(false);
+        RETRY.take();
     }
 }
 
@@ -477,31 +554,42 @@ pub(in crate::gpu) fn boundary(segment: Segment) {
     });
 }
 
-/// OLDCORE_FAIL. Called by the CP after an old-core packet body returns. `what` gives the stop
-/// reason of the CP's executor (None: not stopped) and whether a stretch is open. Off: one Relaxed
-/// load, and `what` is not run.
+/// Called after settle_held returns the same packet on main.
 #[inline]
-pub(in crate::gpu) fn note_stop(what: impl FnOnce() -> (Option<&'static str>, bool)) {
-    if FAIL.load(Relaxed) {
-        note_stop_armed(what());
+pub(in crate::gpu) fn arm_same_packet_retry(at: u64) {
+    let epoch = ACTIVE.load(Relaxed) >> 2;
+    if epoch == 0 {
+        return;
+    }
+    if let Some(mut retry) = RETRY.take()
+        && retry.epoch == epoch
+        && retry.at == at
+        && super::span::with_pricing_origin(|origin| Some(origin.number)) == Some(retry.invocation)
+    {
+        retry.armed = true;
+        RETRY.replace(Some(retry));
     }
 }
 
-#[cold]
-fn note_stop_armed((why, stretch): (Option<&'static str>, bool)) {
-    if !IN_BODY.get() {
+/// Called after the packet body. The executor state is read only for a measured attempt.
+#[inline]
+pub(in crate::gpu) fn note_stop(what: impl FnOnce() -> (Option<&'static str>, bool)) {
+    if ACTIVE.load(Relaxed) == 0 || !IN_BODY.get() {
         return;
     }
-    let stop = match why {
-        None => STOP_NONE,
-        Some("buffer end") => STOP_BUFFER_END,
-        Some("reads own writes") => STOP_OWN_WRITES,
-        Some(why) if why.starts_with("storage image") => STOP_STORAGE_IMAGE,
-        Some(_) => STOP_OTHER,
-    };
     ATTEMPT.with_borrow_mut(|slot| {
-        if let Some(a) = slot {
-            a.stop = stop;
+        let Some(a) = slot.as_mut().filter(|a| !a.emitted || a.retry) else {
+            return;
+        };
+        let (why, stretch) = what();
+        if a.retry || why == Some("reads own writes") || FAIL.load(Relaxed) {
+            a.stop = match why {
+                None => STOP_NONE,
+                Some("buffer end") => STOP_BUFFER_END,
+                Some("reads own writes") => STOP_OWN_WRITES,
+                Some(why) if why.starts_with("storage image") => STOP_STORAGE_IMAGE,
+                Some(_) => STOP_OTHER,
+            };
             a.stretch = stretch;
         }
     });
@@ -546,7 +634,8 @@ pub(in crate::gpu) fn recorded(path: Path, push: impl FnOnce(ReceiptHandle)) {
             issues: Arc::clone(&a.issues),
             index: a.index,
             link,
-            row: path as usize * 2 + a.thread,
+            row: (path as usize * 2 + a.thread) as u8,
+            retry: a.retry,
         }));
     });
 }
@@ -624,14 +713,28 @@ pub(super) fn render(
     let us = |ticks: f64| ticks * 1e6 / hz / flips.max(1) as f64;
     let corrected =
         |ticks: u64, n: u64| ticks.saturating_sub(n.saturating_mul(correction_ticks)) as f64;
-    let at = |p, t| &counters.rows[p * 2 + t];
+    let at = |p: usize, t: usize| &counters.rows[p * 2 + t];
     let load = |a: &AtomicU64| a.load(Relaxed);
     let unpublished_origins = counters.unpublished_origins.load(Acquire);
     let pending_links = counters.pending_links.load(Acquire);
-    let unmatched = counters
-        .captured
-        .load(Relaxed)
-        .saturating_sub(counters.matched.load(Relaxed));
+    let captured = load(&counters.captured);
+    let matched = load(&counters.matched);
+    let unmatched = captured.saturating_sub(matched);
+    let issue_drops = load(&counters.issue_drops);
+    let link_drops = load(&counters.link_drops);
+    let credited = counters.rows.each_ref().map(|row| load(&row.members));
+    let pairs = if captured == matched
+        && matched == credited.iter().sum::<u64>()
+        && issue_drops == 0
+        && link_drops == 0
+        && unpublished_origins == 0
+        && pending_links == 0
+    {
+        counters.rows.each_ref().map(|row| load(&row.retry_pairs))
+    } else {
+        [0; PATH_THREAD]
+    };
+    let provisional = pairs.iter().sum::<u64>();
     let mut paths = [0.0; PATHS.len()];
     let mut total_members = 0;
     for (path, name) in std::iter::once((None, "all")).chain(
@@ -641,10 +744,10 @@ pub(super) fn render(
             .map(|(i, name)| (Some(i), name)),
     ) {
         let selected = |p| path.is_none_or(|i| i == p);
-        let sum = |t, f: &dyn Fn(&Rows) -> u64| {
+        let sum = |t, f: &dyn Fn(usize) -> u64| {
             (0..PATHS.len())
                 .filter(|&p| selected(p))
-                .map(|p| f(at(p, t)))
+                .map(|p| f(p * 2 + t))
                 .sum::<u64>()
         };
         let ticks = |t| {
@@ -652,13 +755,13 @@ pub(super) fn render(
                 .filter(|&p| selected(p))
                 .map(|p| {
                     let row = at(p, t);
+                    // Timer overhead is incurred on both visits of a corrected pair.
                     corrected(load(&row.ticks), load(&row.attempts))
                 })
                 .sum::<f64>()
         };
         let (work, main) = (ticks(0), ticks(1));
-        let (members_worker, members_main) =
-            (sum(0, &|r| load(&r.members)), sum(1, &|r| load(&r.members)));
+        let (members_worker, members_main) = (sum(0, &|i| credited[i]), sum(1, &|i| credited[i]));
         let members = members_worker + members_main;
         let (worker_us_per_flip, main_us_per_flip) = (us(work), us(main));
         let total_us_per_flip = worker_us_per_flip + main_us_per_flip;
@@ -667,9 +770,18 @@ pub(super) fn render(
         } else {
             (work + main) * 1e9 / hz / members as f64
         };
-        let replays = sum(0, &|r| load(&r.replays)) + sum(1, &|r| load(&r.replays));
-        let failed_attempts = sum(0, &|r| load(&r.failed) + load(&r.discarded))
-            + sum(1, &|r| load(&r.failed) + load(&r.discarded));
+        let replays = |i: usize| load(&counters.rows[i].replays).saturating_sub(pairs[i]);
+        let failures = |i: usize| {
+            let row = &counters.rows[i];
+            let failed = load(&row.failed) + load(&row.discarded);
+            if i == PROVISIONAL_ROW {
+                failed.saturating_sub(provisional)
+            } else {
+                failed
+            }
+        };
+        let replays = sum(0, &replays) + sum(1, &replays);
+        let failed_attempts = sum(0, &failures) + sum(1, &failures);
         let unmatched = if path.is_none() { unmatched } else { 0 };
         let _ = writeln!(
             out,
@@ -708,7 +820,7 @@ pub(super) fn render(
         (
             "oldcore_issue_addresses",
             ISSUE_CAP,
-            counters.issue_drops.load(Relaxed),
+            issue_drops,
             counters.address_peak.load(Relaxed),
             std::mem::size_of::<u64>(),
         ),
@@ -722,7 +834,7 @@ pub(super) fn render(
         (
             "oldcore_issue_links",
             LINKS,
-            counters.link_drops.load(Relaxed),
+            link_drops,
             counters.link_peak.load(Relaxed),
             std::mem::size_of::<Link>(),
         ),
@@ -751,7 +863,7 @@ pub(super) fn render(
         );
     }
     if fail {
-        // Main thread only (t = 1). The counts add up to its failed attempts, not its discarded ones.
+        // Raw stop counts on main, including provisional failures later paired with a retry.
         let main = |f: &dyn Fn(&Rows) -> u64| (0..PATHS.len()).map(|p| f(at(p, 1))).sum::<u64>();
         let stop = |code: u8| main(&|r| load(&r.stops[code as usize]));
         let (not_stopped, buffer_end, reads_own_writes, storage_image, other) = (
@@ -1024,6 +1136,241 @@ mod tests {
         (counters, out)
     }
 
+    fn render_hash(text: &str) -> u64 {
+        text.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        })
+    }
+
+    fn retry_fixture_report(counters: &Counters, fail: bool) -> String {
+        let mut out = String::new();
+        render(
+            &mut out,
+            "T",
+            Some(1),
+            Mode::Timed,
+            1,
+            20,
+            &Price::default(),
+            counters,
+            fail,
+        );
+        out
+    }
+
+    fn time_row<'a>(report: &'a str, path: &str) -> &'a str {
+        report
+            .lines()
+            .find(|line| {
+                line.starts_with("NPASS OLDCORE_TIME ")
+                    && line
+                        .split_whitespace()
+                        .any(|s| s.strip_prefix("path=") == Some(path))
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn oldcore_own_writes_retry_settles_through_submit() {
+        if !in_isolated_process(concat!(
+            module_path!(),
+            "::oldcore_own_writes_retry_settles_through_submit"
+        )) {
+            return;
+        }
+        crate::gpu::native_pass::install_ready(None);
+        crate::hle::kernel::time::init();
+
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        enum Case {
+            Pair,
+            PairWithDiag,
+            Missing,
+            MissingArm,
+            WrongIssue,
+            WrongInvocation,
+            SecondStop,
+            StopAfterReceipt,
+            DisarmedRetry,
+            DroppedReceipt,
+            OtherReason,
+            NotInStretch,
+            DuplicateSubmit,
+            RetryLosesCredit,
+        }
+        for (i, (case, replays, failed)) in [
+            (Case::Pair, 0, 0),
+            (Case::PairWithDiag, 0, 0),
+            (Case::Missing, 0, 1),
+            (Case::MissingArm, 1, 1),
+            (Case::WrongIssue, 1, 1),
+            (Case::WrongInvocation, 1, 1),
+            (Case::SecondStop, 2, 2),
+            (Case::StopAfterReceipt, 1, 1),
+            (Case::DisarmedRetry, 1, 1),
+            (Case::DroppedReceipt, 2, 2),
+            (Case::OtherReason, 1, 1),
+            (Case::NotInStretch, 1, 1),
+            (Case::DuplicateSubmit, 1, 1),
+            (Case::RetryLosesCredit, 2, 1),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let epoch = 610 + i as u64;
+            let at = 0x1000;
+            let fail = case == Case::PairWithDiag;
+            let counters = Arc::new(Counters::default());
+            arm_fail(fail);
+            arm(epoch, Mode::Timed, false, Some(&counters));
+            counters.issued();
+            let origin = span::oldcore_fixture_origin(epoch, at, 0, counters.clone());
+            let guard = span::OriginGuard::worker(&origin);
+            packet(DRAW_INDEX_INDIRECT, 4, at, true, || {
+                let reason = if case == Case::OtherReason {
+                    "buffer end"
+                } else {
+                    "reads own writes"
+                };
+                note_stop(|| (Some(reason), case != Case::NotInStretch));
+            });
+            if case != Case::MissingArm {
+                arm_same_packet_retry(at);
+            }
+
+            let record = |stop_reason| {
+                let mut batch = None;
+                packet(DRAW_INDEX_INDIRECT, 4, at, true, || {
+                    witness::Batch::record_old(&mut batch, Path::Repeat);
+                    note_stop(|| (stop_reason, false));
+                });
+                batch.unwrap()
+            };
+            let submit = |batch, ok| assert_eq!(submit_meter_batches([batch], ok), [true]);
+            match case {
+                Case::Missing => {}
+                Case::WrongIssue => {
+                    counters.issued();
+                    let mut other = span::oldcore_fixture_origin(epoch, at, 0, counters.clone());
+                    other.number = origin.number;
+                    {
+                        let _other = span::OriginGuard::worker(&other);
+                        submit(record(None), true);
+                    }
+                    submit(record(None), true);
+                }
+                Case::WrongInvocation => {
+                    let mut other = origin.clone();
+                    other.number += 1;
+                    let _other = span::OriginGuard::worker(&other);
+                    submit(record(None), true);
+                }
+                Case::SecondStop => {
+                    packet(DRAW_INDEX_INDIRECT, 4, at, true, || {
+                        note_stop(|| (Some("reads own writes"), true));
+                    });
+                    arm_same_packet_retry(at);
+                    submit(record(None), true);
+                }
+                Case::StopAfterReceipt => submit(record(Some("reads own writes")), true),
+                Case::DisarmedRetry => {
+                    let mut batch = None;
+                    packet(DRAW_INDEX_INDIRECT, 4, at, true, || {
+                        witness::Batch::record_old(&mut batch, Path::Repeat);
+                        stop();
+                        note_stop(|| (Some("reads own writes"), false));
+                    });
+                    submit(batch.unwrap(), true);
+                }
+                Case::DroppedReceipt => {
+                    submit(record(None), false);
+                    submit(record(None), true);
+                }
+                Case::DuplicateSubmit => {
+                    submit(record(None), true);
+                    submit(record(None), true);
+                }
+                Case::RetryLosesCredit => {
+                    let retry = record(None);
+                    submit(record(None), true);
+                    submit(retry, true);
+                }
+                Case::Pair => {
+                    // Exercise a submit callback inside the body as well as the usual later submit.
+                    let (_, allocations) = count_allocations(|| {
+                        packet(DRAW_INDEX_INDIRECT, 4, at, true, || {
+                            let mut batch = None;
+                            witness::Batch::record_old(&mut batch, Path::Repeat);
+                            submit(batch.unwrap(), true);
+                            note_stop(|| (None, false));
+                        });
+                    });
+                    assert_eq!(allocations, 0);
+                }
+                _ => submit(record(None), true),
+            }
+            drop(guard);
+            stop();
+
+            let report = retry_fixture_report(&counters, fail);
+            let all = time_row(&report, "all");
+            assert!(
+                all.contains(&format!(" replays={replays} failed_attempts={failed} ")),
+                "{case:?}: {all}"
+            );
+            if fail {
+                assert!(report.contains("not_stopped=0 buffer_end=0 reads_own_writes=1 storage_image=0 other=0 in_stretch=1"));
+            }
+            if case != Case::Pair {
+                continue;
+            }
+            assert!(all.contains(" members=1 members_worker=0 members_main=1 unmatched=0 "));
+            let replay_row = &counters.rows[Path::Repeat as usize * 2 + 1];
+            let provisional = &counters.rows[PROVISIONAL_ROW];
+            for row in [provisional, replay_row] {
+                assert_eq!(row.attempts.load(Relaxed), 1);
+                assert!(row.ticks.load(Relaxed) > 0);
+                assert_eq!(row.samples[Segment::Decode as usize].load(Relaxed), 1);
+            }
+            assert!(time_row(&report, "unknown").contains(" replays=0 failed_attempts=0 "));
+            assert!(time_row(&report, "repeat").contains(" replays=0 failed_attempts=0 "));
+            for (name, counter, value) in [
+                ("unmatched", &counters.captured, 859),
+                ("issue drops", &counters.issue_drops, 1),
+                ("link drops", &counters.link_drops, 1),
+                ("unpublished origins", &counters.unpublished_origins, 1),
+                ("pending links", &counters.pending_links, 1),
+                ("missing credit", &replay_row.members, 0),
+            ] {
+                let previous = counter.swap(value, Relaxed);
+                let red = retry_fixture_report(&counters, false);
+                let red_all = time_row(&red, "all");
+                assert!(
+                    red_all.contains(" replays=1 failed_attempts=1 "),
+                    "{name}: {red_all}"
+                );
+                assert!(time_row(&red, "unknown").contains(" replays=0 failed_attempts=1 "));
+                assert!(time_row(&red, "repeat").contains(" replays=1 failed_attempts=0 "));
+                if name == "unmatched" {
+                    assert!(red_all.contains(" unmatched=858 "));
+                    assert_eq!(
+                        all.split_once(" total_us_per_flip=").unwrap().1,
+                        red_all.split_once(" total_us_per_flip=").unwrap().1
+                    );
+                    assert!(
+                        report
+                            .lines()
+                            .filter(|line| line.starts_with("NPASS OLDCORE_PHASE "))
+                            .eq(red
+                                .lines()
+                                .filter(|line| line.starts_with("NPASS OLDCORE_PHASE ")))
+                    );
+                }
+                counter.store(previous, Relaxed);
+            }
+        }
+    }
+
     #[test]
     fn oldcore_render_rows_are_unchanged_by_the_fail_diag() {
         if !in_isolated_process(concat!(
@@ -1036,11 +1383,6 @@ mod tests {
         crate::hle::kernel::time::init();
         // The rows the meter printed before OLDCORE_FAIL existed, for this fixture, as a length and
         // an FNV-1a hash (captured from the tree at 11b24699).
-        let hash = |text: &str| {
-            text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
-                (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-            })
-        };
         let before: [Planned; 5] = [
             (true, None, Some((Some("buffer end"), true))),
             (true, None, Some((Some("reads own writes"), false))),
@@ -1050,7 +1392,25 @@ mod tests {
         ];
         let (_, out) = render_fixture(600, &before, false);
         assert!(!out.contains("OLDCORE_FAIL"));
-        assert_eq!((out.len(), hash(&out)), (7420, 0x9b7a_e13a_5505_cfc7), "{out}");
+        assert_eq!(
+            (out.len(), render_hash(&out)),
+            (7420, 0x9b7a_e13a_5505_cfc7),
+            "{out}"
+        );
+
+        let clean = [(false, Some(Path::Full), Some((None, false)))];
+        let (_, clean_off) = render_fixture(603, &clean, false);
+        let (_, clean_on) = render_fixture(604, &clean, true);
+        let (rows, _) = clean_on.split_once("NPASS OLDCORE_FAIL ").unwrap();
+        assert_eq!(rows, clean_off);
+        // Captured from the same no-stop fixture at 9b78bbde.
+        assert_eq!(
+            (clean_off.len(), render_hash(&clean_off)),
+            (7420, 0x69ea_b6b3_7011_82f3)
+        );
+        assert!(time_row(rows, "all").contains(
+            " members=1 members_worker=1 members_main=0 unmatched=0 replays=0 failed_attempts=0 "
+        ));
 
         // Armed, only the extra row appears. Every other row stays byte-equal.
         let attempts: [Planned; 8] = [

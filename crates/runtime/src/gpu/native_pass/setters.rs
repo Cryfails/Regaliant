@@ -53,7 +53,7 @@ impl Field {
             Self::LogicOp => (0, "CB_COLOR_CONTROL 0x202, agc_defaults.rs:73; corroborated: the five title writers +0x1d21dea, +0x1d2250d, +0x1d229ca, +0x1d22e2f, +0x1d232f5 all write 0xCC"),
             Self::Discard => (0, "PA_CL_CLIP_CNTL bit 22, agc_defaults.rs:94 (public research table); corroborated: the old core skips a draw with the bit set and the frame draws"),
             Self::BiasClamp => (0, "PA_SU_POLY_OFFSET_CLAMP context 0x2df, agc_defaults.rs:136 (public research table, float +0.0)"),
-            Self::LineWidth => (line_width_bits(0x0000_0008) as u64, "PA_SU_LINE_CNTL context 0x282 (0x28A08), agc_defaults.rs:129 reset 0x00000008. INFERRED width in pixels from Mesa radeonsi si_state.c: WIDTH[15:0] = si_pack_float_12p4(line_width / 2)"),
+            Self::LineWidth => (line_width_bits(LINE_WIDTH_RESET) as u64, "PA_SU_LINE_CNTL context 0x282 (0x28A08), agc_defaults.rs:129 reset 0x00000008. INFERRED width in pixels from Mesa radeonsi si_state.c: WIDTH[15:0] = si_pack_float_12p4(line_width / 2)"),
         }
     }
 }
@@ -61,6 +61,19 @@ impl Field {
 const fn line_width_bits(word: u32) -> u32 {
     ((word & 0xffff) as f32 / 8.0).to_bits()
 }
+
+// Full context reset words, with both the register and value from agc_defaults.rs.
+// A write of any value invalidates this evidence, including a write of the reset.
+const RAW_RESETS: [(u32, u32); 6] = [
+    (0x000, 0),          // DB_RENDER_CONTROL
+    (0x201, 0),          // DB_EQAA
+    (0x206, 0x43f),      // PA_CL_VTE_CNTL
+    (0x292, 2),          // PA_SC_MODE_CNTL_0
+    (0x293, 0x0602_0000), // PA_SC_MODE_CNTL_1
+    (0x2f8, 0),          // PA_SC_AA_CONFIG
+];
+
+pub(super) const LINE_WIDTH_RESET: u32 = 8;
 
 const FIELDS: usize = Field::ALL.len();
 const VALUE_FIELDS: usize = Field::BiasClamp as usize;
@@ -74,6 +87,7 @@ struct Counts {
     clip_pairs: [AtomicU64; 4],
     bias_clamp: AtomicU64,
     line_width: AtomicU64,
+    raw_writes: [AtomicU64; RAW_RESETS.len()],
 }
 
 impl Counts {
@@ -84,6 +98,7 @@ impl Counts {
             clip_pairs: [const { AtomicU64::new(0) }; 4],
             bias_clamp: AtomicU64::new(0),
             line_width: AtomicU64::new(0),
+            raw_writes: [const { AtomicU64::new(0) }; RAW_RESETS.len()],
         }
     }
 
@@ -111,6 +126,12 @@ impl Counts {
                 self.clip_pairs[pair as usize].fetch_add(1, Relaxed);
                 (Field::Discard, 0, value & (1 << 22) != 0)
             }
+            (Space::Ctx, register) => {
+                if let Some(index) = RAW_RESETS.iter().position(|&(raw, _)| raw == register) {
+                    self.raw_writes[index].fetch_add(1, Relaxed);
+                }
+                return;
+            }
             _ => return,
         };
         self.writes[field as usize][index].fetch_add(1, Relaxed);
@@ -130,7 +151,8 @@ impl Counts {
         violating[Field::BiasClamp as usize] = bias_clamp;
         writes[Field::LineWidth as usize][0] = line_width;
         violating[Field::LineWidth as usize] = line_width;
-        Totals { writes, violating, clip_pairs: self.clip_pairs.each_ref().map(|word| word.load(Relaxed)) }
+        Totals { writes, violating, clip_pairs: self.clip_pairs.each_ref().map(|word| word.load(Relaxed)),
+            raw_writes: self.raw_writes.each_ref().map(|word| word.load(Relaxed)) }
     }
 }
 
@@ -139,6 +161,7 @@ struct Totals {
     writes: [[u64; 2]; FIELDS],
     violating: [u64; FIELDS],
     clip_pairs: [u64; 4],
+    raw_writes: [u64; RAW_RESETS.len()],
 }
 
 #[derive(Clone, Copy, Default)]
@@ -167,6 +190,15 @@ impl Summary {
             (true, Some(totals)) if totals.violating[field as usize] != 0 => Err("console_reset_setter_seen"),
             (true, Some(_)) => Ok(()),
         }
+    }
+
+    pub(super) fn raw_reset(self, register: u32) -> Option<u32> {
+        let totals = self.totals.filter(|_| self.armed)?;
+        if register == 0x282 {
+            return (totals.writes[Field::LineWidth as usize][0] == 0).then_some(LINE_WIDTH_RESET);
+        }
+        RAW_RESETS.iter().zip(totals.raw_writes)
+            .find_map(|(&(index, reset), writes)| (index == register && writes == 0).then_some(reset))
     }
 
     pub(super) fn render(self, out: &mut String, label: &str) {
@@ -224,7 +256,7 @@ pub(super) fn cut(epoch: u64, sequence: u64, first: u64, last: u64) {
         // No old writers can be admitted between the reset and publication.
         if settled {
             for cell in COUNTS.writes.iter().flatten().chain(&COUNTS.violating).chain(&COUNTS.clip_pairs)
-                .chain([&COUNTS.bias_clamp, &COUNTS.line_width])
+                .chain([&COUNTS.bias_clamp, &COUNTS.line_width]).chain(&COUNTS.raw_writes)
             {
                 cell.store(0, Relaxed);
             }
@@ -325,6 +357,18 @@ mod tests {
             }
             stop();
         });
+    }
+
+    #[test]
+    fn raw_state_reset_needs_a_complete_census_without_a_write() {
+        let counts = Counts::new();
+        for (register, reset) in RAW_RESETS.into_iter().chain([(0x282, LINE_WIDTH_RESET)]) {
+            assert_eq!(Summary::default().raw_reset(register), None);
+            assert_eq!(Summary { armed: true, totals: None }.raw_reset(register), None);
+            assert_eq!(Summary { armed: true, totals: Some(counts.read()) }.raw_reset(register), Some(reset));
+            counts.write(Space::Ctx, register, reset);
+            assert_eq!(Summary { armed: true, totals: Some(counts.read()) }.raw_reset(register), None);
+        }
     }
 
     #[test]

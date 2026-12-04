@@ -102,6 +102,7 @@ sysv! {
         if packet.is_null() { return ERR_EINVAL; }
         let addr = *packet;
         let size = *(packet as *const u32).add(2);
+        crate::guestprof::note_frame_thread();
         crate::gpu::submit(crate::gpu::GFX, vec![(addr, size)]);
         0
     }
@@ -109,6 +110,7 @@ sysv! {
         if count == 0 { return 0; }
         if addrs.is_null() || sizes.is_null() { return ERR_EINVAL; }
         let v: Vec<(u64, u32)> = (0..count as usize).map(|i| (*addrs.add(i), *sizes.add(i))).filter(|(a, s)| *a != 0 && *s != 0).collect();
+        crate::guestprof::note_frame_thread();
         crate::gpu::submit(crate::gpu::GFX, v);
         0
     }

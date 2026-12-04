@@ -3324,6 +3324,11 @@ static WB_APPLIED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// executor's stall reports.
 static READS_WAITING: AtomicU64 = AtomicU64::new(0);
 
+/// The title's reads of GPU results waiting now (`alone_wait_writes`; the hitch recorder).
+pub fn reads_waiting() -> u64 {
+    READS_WAITING.load(Ordering::Relaxed)
+}
+
 pub fn alone_wait_writes(ranges: &[(u64, u64)], limit: Duration) -> Option<bool> {
     // (`DS_NATIVE_ALONE_WAIT_LOG=<n>`, diagnosis: the first n waits and every 50th after, each
     // with its range, the submissions it needs, how far the walk and the guest thread were then,

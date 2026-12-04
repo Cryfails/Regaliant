@@ -253,6 +253,7 @@ struct ArmOptions {
     clip_check: bool,
     clip_hooks: bool,
     clip_stamp: bool,
+    clip_stamp_audit: bool,
     viewport_hooks: bool,
     view: Option<u32>,
     oldcore_time: oldcore::Mode,
@@ -283,6 +284,7 @@ impl ArmOptions {
                 "clip_check" => options.clip_check = true,
                 "clip_hooks" => options.clip_hooks = true,
                 "clip_stamp" => options.clip_stamp = true,
+                "clip_stamp_audit" => options.clip_stamp_audit = true,
                 "viewport_hooks" => options.viewport_hooks = true,
                 "oldcore_time=match" => options.oldcore_time = oldcore::Mode::Match,
                 "oldcore_time=timed" => options.oldcore_time = oldcore::Mode::Timed,
@@ -297,9 +299,10 @@ impl ArmOptions {
 
     fn packet_options(mut self, label: &str) -> Result<Self, &'static str> {
         if (self.preset_hook || self.armed_ro_reads || self.site_timers || self.legacy_reads
-            || self.witness_b || self.clip_check || self.clip_hooks || self.clip_stamp || self.viewport_hooks)
+            || self.witness_b || self.clip_check || self.clip_hooks || self.clip_stamp || self.clip_stamp_audit || self.viewport_hooks)
             && !packet_label(label) { return Err(USAGE); }
         if self.clip_stamp && !self.clip_hooks { return Err("clip_stamp requires clip_hooks"); }
+        if self.clip_stamp_audit && !self.clip_stamp { return Err("clip_stamp_audit requires clip_stamp"); }
         if self.refuse_armed && (label != "K" || self.armed_ro_reads) { return Err(USAGE); }
         self.armed_ro_reads = packet_label(label) && !self.refuse_armed;
         let expected_mode = match label {
@@ -534,6 +537,7 @@ fn arm_window<'a>(
             let ready = super::CB_INIT_INSTALLED.load(Ordering::Acquire)
                 && readers::registry().is_some_and(|registry| registry.clip_stamp_image());
             super::clip::stamp::arm(epoch, ready);
+            super::clip::stamp::arm_audit(options.clip_stamp_audit);
             super::handover::set_clip_init(ready);
         }
         super::packet::arm(epoch, packet_only, options.preset_hook, options.armed_ro_reads,
@@ -585,7 +589,7 @@ pub(super) fn readers_off(finish: impl FnOnce()) {
 }
 
 pub(crate) const USAGE: &str =
-    "usage: npass reset | npass arm <X|A|H|E1|A2|K|K2|K2T|R|TM|T|W|W0|W2|L|A3|P|A4|O1|O2|O3|S> <8|128> [seal_order=<0|1>] [cull_join=<0|1>] [lower_draw] [fam2_rows] [draw_sites=<0|1>] [reader_proof=<0|1>] [setters] [preset_hook] [armed_ro_reads|refuse_armed] [site_timers] [legacy_reads] [witness_b] [clip_check] [clip_hooks] [clip_stamp] [viewport_hooks] [oldcore_time=<match|timed>] [view=<n>] | npass report | npass switch stream_receipts <0|1> | npass fault_shadow <0|1>";
+    "usage: npass reset | npass arm <X|A|H|E1|A2|K|K2|K2T|R|TM|T|W|W0|W2|L|A3|P|A4|O1|O2|O3|S> <8|128> [seal_order=<0|1>] [cull_join=<0|1>] [lower_draw] [fam2_rows] [draw_sites=<0|1>] [reader_proof=<0|1>] [setters] [preset_hook] [armed_ro_reads|refuse_armed] [site_timers] [legacy_reads] [witness_b] [clip_check] [clip_hooks] [clip_stamp] [clip_stamp_audit] [viewport_hooks] [oldcore_time=<match|timed>] [view=<n>] | npass report | npass switch stream_receipts <0|1> | npass fault_shadow <0|1>";
 
 fn require_measurement() -> Result<(), &'static str> {
     if flightrec::measurement_owned_by(flightrec::MeasurementOwner::NativePass) {

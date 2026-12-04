@@ -544,3 +544,53 @@ fn indirect_unknown_register_refused_by_name() {
         assert_eq!(census_block(rig.base + 0x4000, block_words(table, 1), span, &[]).map(|block| block.count), Ok(1));
     });
 }
+
+#[test]
+fn stamp_audit_counts_an_in_place_edit_the_receipts_miss() {
+    rig(|rig| {
+        arm_audit(true);
+        let cb = rig.cb(0);
+        cb.clear();
+        cb.set(0x204, CLOSED);
+        let mut block = cb.block();
+        cb.pair(&mut block, 0x204, CLOSED);
+        cb.raw_set(0x204, CLOSED);
+        cb.draw();
+        fold(1, &[cb.entry()]);
+        assert_eq!((COUNT[AUDIT_ENTRIES].load(Relaxed), COUNT[AUDIT_MISMATCH].load(Relaxed)), (1, 0), "walking every header agrees");
+        // The title edits an HLE packet in place into a clip write: only the full walk sees it.
+        let cb = rig.cb(1);
+        cb.clear();
+        let other = cb.set(0x300, 0);
+        cb.draw();
+        put32(other + 4, 0x204);
+        fold(2, &[cb.entry()]);
+        assert_eq!((COUNT[AUDIT_ENTRIES].load(Relaxed), COUNT[AUDIT_MISMATCH].load(Relaxed)), (2, 1));
+        let mut out = String::new();
+        render(&mut out, "K2", Some(6), E, 1);
+        assert!(out.contains(" clip_audit_mismatch=1 ") && out.contains(" audit_entries=2 "), "{out}");
+    });
+}
+
+#[test]
+fn stamp_second_writer_thread_and_receipt_overflow_refuse() {
+    rig(|rig| {
+        let cb = rig.cb(0);
+        cb.clear();
+        let (cb_addr, at) = (cb.cb, cb.cursor());
+        // Another thread writes into the same buffer.
+        std::thread::spawn(move || emit(E, cb_addr, at, &[0xc003_2500, 0, 0, 0, 0])).join().unwrap();
+        let draw = cb.draw();
+        let resolved = fold(1, &[cb.entry()]);
+        assert_eq!(whole(&cb, &resolved).at(draw), Err(StampRefusal::SharedWriter));
+        let cb = rig.cb(1);
+        cb.clear();
+        // One more receipt than the cap.
+        for i in 0..=RECEIPTS as u64 {
+            emit(E, cb.cb, cb.begin + 0x100 + i * 8, &[pm4_hdr(cmd::op::CLEAR_STATE, 1, false), 0]);
+        }
+        let draw = cb.draw();
+        let resolved = fold(2, &[cb.entry()]);
+        assert_eq!(whole(&cb, &resolved).at(draw), Err(StampRefusal::ReceiptOverflow));
+    });
+}

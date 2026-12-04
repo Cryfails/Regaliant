@@ -345,6 +345,7 @@ impl Table {
 
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 static READY: AtomicBool = AtomicBool::new(false);
+static AUDIT: AtomicBool = AtomicBool::new(false);
 static LOST: AtomicBool = AtomicBool::new(false);
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 static THREADS: AtomicU64 = AtomicU64::new(0);
@@ -390,7 +391,10 @@ const APPLY_TICKS: usize = 12;
 const RECHECK_TICKS: usize = 13;
 const LOCK_TICKS: usize = 14;
 const TABLE_FULL: usize = 15;
-const COUNTERS: usize = 16;
+const AUDIT_ENTRIES: usize = 16;
+const AUDIT_MISMATCH: usize = 17;
+const AUDIT_TICKS: usize = 18;
+const COUNTERS: usize = 19;
 
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 static UNSTAMPED: [AtomicU64; StampRefusal::ALL.len()] = [const { AtomicU64::new(0) }; StampRefusal::ALL.len()];
@@ -423,9 +427,16 @@ pub(in crate::gpu::native_pass) fn arm(epoch: u64, ready: bool) {
     for counter in COUNT.iter().chain(UNSTAMPED.iter()) { counter.store(0, Relaxed); }
     *FOLD.lock() = Fold::new();
     LOST.store(false, Relaxed);
+    AUDIT.store(false, Relaxed);
     READY.store(ready, Relaxed);
     REPORT_EPOCH.store(epoch, Relaxed);
     EPOCH.store(epoch, Release);
+}
+
+/// `clip_stamp_audit`: every entry is also walked header by header (option A), counted against
+/// the receipt-and-gap result (C) and timed. Off unless asked for.
+pub(in crate::gpu::native_pass) fn arm_audit(on: bool) {
+    AUDIT.store(on, Relaxed);
 }
 
 pub(in crate::gpu::native_pass) fn stop() {
@@ -728,9 +739,12 @@ fn prepare_entry(table: &'static Table, base: u64, words: u32, scratch: &mut Scr
     }
     for attempt in 0..RETRIES {
         let map_gen = MAP_GEN.load(Acquire);
-        match fold_entry(slot, generation, base, end, map_gen, scratch) {
+        match fold_entry(slot, generation, base, end, map_gen, scratch, false) {
             Err(StampRefusal::Mapping) if attempt + 1 != RETRIES => continue,
-            outcome => return EntryResult { map_gen, outcome },
+            outcome => {
+                if AUDIT.load(Relaxed) && outcome.is_ok() { audit_entry(slot, generation, base, end, map_gen, scratch, &outcome); }
+                return EntryResult { map_gen, outcome };
+            }
         }
     }
     unreachable!("the last attempt returns")
@@ -759,9 +773,33 @@ fn load_runs(slot: &Slot, base: u64, end: u64, runs: &mut Vec<(u64, u64)>) {
     *runs = merged;
 }
 
+type Folded = Result<Vec<(u64, Effect)>, StampRefusal>;
+
+fn signature(folded: &Folded) -> Result<Vec<(u64, u8, u32)>, StampRefusal> {
+    folded.as_ref().map(|effects| effects.iter().map(|(at, effect)| match effect {
+        Effect::Set(word, _) => (*at, 0, *word),
+        Effect::Clear => (*at, 1, 0),
+        Effect::Push => (*at, 2, 0),
+        Effect::Pop => (*at, 3, 0),
+        Effect::PushClear => (*at, 4, 0),
+        Effect::Unknown(reason) => (*at, 5, *reason as u32),
+        Effect::Lost(reason) => (*at, 6, *reason as u32),
+    }).collect()).map_err(|reason| *reason)
+}
+
+fn audit_entry(slot: &Slot, generation: u64, base: u64, end: u64, map_gen: u64, scratch: &mut Scratch, found: &Folded) {
+    let start = flightrec::now();
+    let audited = fold_entry(slot, generation, base, end, map_gen, scratch, true);
+    bump(AUDIT_TICKS, flightrec::now().saturating_sub(start));
+    bump(AUDIT_ENTRIES, 1);
+    // A read that raced a mapping change says nothing about the packets.
+    if !matches!(audited, Err(StampRefusal::Mapping)) && signature(&audited) != signature(found) { bump(AUDIT_MISMATCH, 1); }
+}
+
+/// With `audit` every word is raw: the whole entry is one gap and no receipt is used.
 fn fold_entry(
-    slot: &Slot, generation: u64, base: u64, end: u64, map_gen: u64, scratch: &mut Scratch,
-) -> Result<Vec<(u64, Effect)>, StampRefusal> {
+    slot: &Slot, generation: u64, base: u64, end: u64, map_gen: u64, scratch: &mut Scratch, audit: bool,
+) -> Folded {
     if end > slot.end.load(Relaxed) { return Err(StampRefusal::Grown); }
     let cb = slot.cb.load(Relaxed);
     let header = checked::<24>(cb, map_gen).ok_or_else(|| {
@@ -771,10 +809,10 @@ fn fold_entry(
         return Err(StampRefusal::Grown);
     }
     let mut runs = Vec::new();
-    load_runs(slot, base, end, &mut runs);
+    if !audit { load_runs(slot, base, end, &mut runs); }
     let mut forms: Vec<Form> = Vec::new();
     let mut receipts: Vec<(u64, u64)> = Vec::new();
-    for i in 0..slot.receipt_count.load(Acquire) as usize {
+    for i in 0..if audit { 0 } else { slot.receipt_count.load(Acquire) as usize } {
         let packet = slot.receipts[i][0].load(Relaxed);
         if packet >= base && packet + 4 <= end { receipts.push((packet, slot.receipts[i][1].load(Relaxed))); }
     }
@@ -790,7 +828,7 @@ fn fold_entry(
     std::sync::atomic::fence(Acquire);
     if slot.generation.load(Acquire) != generation { return Err(StampRefusal::Grown); }
     if let Some(reason) = StampRefusal::from_code(slot.failed.load(Relaxed)) { return Err(reason); }
-    bump(HLE_RUNS, runs.len() as u64);
+    if !audit { bump(HLE_RUNS, runs.len() as u64); }
     // The latest receipt of an address stands.
     receipts.sort_by_key(|&(packet, _)| packet);
     let mut kept: Vec<(u64, u64)> = Vec::with_capacity(receipts.len());
@@ -830,7 +868,7 @@ fn fold_entry(
         }
         forms.push(Form { addr: packet, kind, aux, head, len, value });
     }
-    bump(RECEIPT_FORMS, forms.len() as u64);
+    if !audit { bump(RECEIPT_FORMS, forms.len() as u64); }
     // Words outside the runs are raw.
     let mut gap_words = 0u64;
     let mut gap_packets = 0u64;
@@ -853,11 +891,13 @@ fn fold_entry(
         gap_words += words as u64;
         walk_gap(gap.start, &scratch.words, &mut forms, &mut gap_packets)?;
     }
-    bump(GAP_WORDS, gap_words);
-    bump(GAP_PACKETS, gap_packets);
+    if !audit {
+        bump(GAP_WORDS, gap_words);
+        bump(GAP_PACKETS, gap_packets);
+    }
     forms.sort_by_key(|form| form.addr);
     let span = slot.start.load(Relaxed)..slot.end.load(Relaxed);
-    let effects = effects_of(&forms, &mut hooks, base..end, span, map_gen, &mut scratch.pairs)?;
+    let effects = effects_of(&forms, &mut hooks, base..end, span, map_gen, &mut scratch.pairs, !audit)?;
     if MAP_GEN.load(Acquire) != map_gen { return Err(StampRefusal::Mapping); }
     Ok(effects)
 }
@@ -900,7 +940,7 @@ fn walk_gap(start: u64, words: &[u32], forms: &mut Vec<Form>, packets: &mut u64)
 
 fn effects_of(
     forms: &[Form], hooks: &mut [HookReceipt], entry: Range<u64>, span: Range<u64>, map_gen: u64,
-    pairs: &mut Vec<(u16, u32)>,
+    pairs: &mut Vec<(u16, u32)>, count: bool,
 ) -> Result<Vec<(u64, Effect)>, StampRefusal> {
     let mut effects: Vec<(u64, Effect)> = Vec::new();
     let mut conds: Vec<&Form> = Vec::new();
@@ -913,7 +953,7 @@ fn effects_of(
                 for hook in hooks.iter_mut().filter(|hook| hook.block == form.addr) { hook.used = true; }
                 Some(Effect::Unknown(StampRefusal::Predicated))
             }
-            Kind::Load => load_effect(form, hooks, &span, map_gen, pairs),
+            Kind::Load => load_effect(form, hooks, &span, map_gen, pairs, count),
             Kind::Clear if predicated => Some(Effect::Lost(StampRefusal::Predicated)),
             Kind::Clear => Some(Effect::Clear),
             Kind::Op if predicated => Some(Effect::Lost(StampRefusal::Predicated)),
@@ -957,6 +997,7 @@ fn effects_of(
 
 fn load_effect(
     form: &Form, hooks: &mut [HookReceipt], span: &Range<u64>, map_gen: u64, pairs: &mut Vec<(u16, u32)>,
+    count: bool,
 ) -> Option<Effect> {
     let mine: Vec<usize> = (0..hooks.len()).filter(|&i| hooks[i].block == form.addr).collect();
     for &i in &mine { hooks[i].used = true; }
@@ -985,7 +1026,7 @@ fn load_effect(
         if register != CLIP_REGISTER { continue; }
         match mine.iter().find(|&&i| hooks[i].pair as usize == index) {
             Some(&i) if hooks[i].word == value => {
-                bump(MATCHED, 1);
+                if count { bump(MATCHED, 1); }
                 last = Some(value);
             }
             Some(_) => failure = failure.or(Some(StampRefusal::CachedWordDiffers)),
@@ -1162,6 +1203,7 @@ impl StampCell {
 }
 
 /// The bits every draw of a walk shares, or the reason it has none.
+#[allow(dead_code)] // The C3 clip proof takes it once the stamp is credited.
 pub(in crate::gpu::native_pass) fn walk_clip(cell: &StampCell, draws: impl Iterator<Item = u64>) -> Result<u8, StampRefusal> {
     let mut shared = None;
     for draw in draws {
@@ -1187,12 +1229,12 @@ pub(in crate::gpu::native_pass) fn render(out: &mut String, label: &str, view: O
             let _ = write!(out, " unstamped_{}={draws}", reason.label());
         }
     }
-    let _ = write!(out, " receipts={} matched={} hle_runs={} gap_words={} gap_packets={} entries={} entries_refused={} applied={} hooks={} constructs={}",
+    let _ = write!(out, " receipts={} matched={} hle_runs={} gap_words={} gap_packets={} entries={} entries_refused={} applied={} hooks={} constructs={} audit_entries={} clip_audit_mismatch={}",
         count(RECEIPT_FORMS), count(MATCHED), count(HLE_RUNS), count(GAP_WORDS), count(GAP_PACKETS), count(ENTRIES),
-        count(ENTRIES_REFUSED), count(APPLIED), count(HOOKS_SEEN), count(CONSTRUCTS));
+        count(ENTRIES_REFUSED), count(APPLIED), count(HOOKS_SEEN), count(CONSTRUCTS), count(AUDIT_ENTRIES), count(AUDIT_MISMATCH));
     let hz = flightrec::frequency_hz().max(1) as f64;
     let micros = |index: usize| count(index) as f64 * 1e6 / hz;
-    for (name, index) in [("prepare", PREPARE_TICKS), ("apply", APPLY_TICKS), ("recheck", RECHECK_TICKS), ("lock_hold", LOCK_TICKS)] {
+    for (name, index) in [("prepare", PREPARE_TICKS), ("apply", APPLY_TICKS), ("recheck", RECHECK_TICKS), ("lock_hold", LOCK_TICKS), ("audit", AUDIT_TICKS)] {
         let _ = write!(out, " {name}_us={:.1}", micros(index));
         if flips != 0 { let _ = write!(out, " {name}_us_per_flip={:.3}", micros(index) / flips as f64); }
     }

@@ -661,32 +661,6 @@ fn watch_init(base: u64) -> bool {
     !v.is_empty() && v.contains(&base)
 }
 
-/// `DS_NATIVE_BLOCK_MISS`: what a block-compressed image whose first fill found nothing in main's
-/// cache holds until main's cache has it: `zero` (the default: zero blocks, black), `leave` (what
-/// its memory held: other images' bytes read as blocks, the rainbow fault's suspect, NATIVE-
-/// FINDINGS.md 2026-12-04 evening) or `poison` (diagnosis: the record ring's bytes, garbage blocks).
-/// `DS_NATIVE_PIN_EARLY=1` (a test): an image over main's memory gives its region back at its
-/// retirement, as before 2026-12-04 evening, not once the executor destroyed it.
-fn pin_early() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("DS_NATIVE_PIN_EARLY").is_ok_and(|v| v == "1");
-        if on {
-            crate::info!("native exec: DS_NATIVE_PIN_EARLY=1: the images over main's memory give their regions back at their retirement (the old way, a test)");
-        }
-        on
-    })
-}
-
-fn block_miss() -> u8 {
-    static M: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *M.get_or_init(|| match std::env::var("DS_NATIVE_BLOCK_MISS").ok().as_deref() {
-        Some("leave") => 1,
-        Some("poison") => 2,
-        _ => 0,
-    })
-}
-
 /// `watch_init`'s summary of bytes of `format`: `probe_stats` and the share of non-zero bytes.
 fn watch_stats(format: vk::Format, data: &[u8]) -> String {
     let (max, hot, bad, mean) = probe_stats(format, data);
@@ -1426,11 +1400,7 @@ impl Reg {
     /// Main's regions held by images the executor destroyed since (`NImage::pin`) given back.
     fn release_pins(&mut self, ex: &mut Exec) {
         for p in ex.take_released_pins() {
-            if pin_early() {
-                crate::gpu::images::native_region_gone(p.0, p.1);
-            } else {
-                self.unpin(p, true);
-            }
+            self.unpin(p, true);
         }
     }
 
@@ -1628,18 +1598,11 @@ impl Reg {
         self.shared_remove(&k);
         self.tex_forget(&k);
         if let Some(p) = img.n.pin {
-            // (`DS_NATIVE_PIN_EARLY=1`: the old way, for a test, the region given back now, its
-            // import free to go while the image stands.)
-            if pin_early() {
-                crate::gpu::images::native_unpin_early(p.0, p.1);
-                self.import_unheld(p.0);
-            } else {
-                crate::gpu::images::native_pin_retired(p.0, p.1);
-            }
+            crate::gpu::images::native_pin_retired(p.0, p.1);
             self.stats.share_retired += 1;
             let n = self.stats.share_retired;
             if n <= 60 || n % 500 == 0 {
-                crate::info!("native exec: image {:#x} {}x{}x{} {:?} over main's memory (region {:#x}+{:#x}) retired at title flip {} ({why}; {n} so far{})", k.base, k.width, k.height, k.layers, k.format, p.0, p.1, self.title_flip, if pin_early() { "; its region given back now, DS_NATIVE_PIN_EARLY" } else { "" });
+                crate::info!("native exec: image {:#x} {}x{}x{} {:?} over main's memory (region {:#x}+{:#x}) retired at title flip {} ({why}; {n} so far)", k.base, k.width, k.height, k.layers, k.format, p.0, p.1, self.title_flip);
             }
         }
         let mut views = Vec::new();
@@ -2741,17 +2704,16 @@ impl Reg {
                 // (A block-compressed one cannot be cleared: its memory held other images' bytes,
                 // read as blocks until main's cache had it. Zero blocks copied over it instead.)
                 if first_miss && block_format(key.format) {
-                    let mode = block_miss();
-                    let r = match (mode, self.images.get(key)) {
-                        (0 | 2, Some(img)) => ex.zero_image(&img.n, mode == 2).map(Some),
-                        _ => Ok(None),
+                    let r = match self.images.get(key) {
+                        Some(img) => ex.zero_image(&img.n, false).map(Some),
+                        None => Ok(None),
                     };
                     self.block_missed.insert(*key, self.title_flip);
                     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                     if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 60 {
                         crate::info!("native exec: block image {:#x} {}x{}x{} {:?} ({} levels{}) not in main's cache at its first fill (title flip {}): {}", key.base, key.width, key.height, key.layers, key.format, key.levels, if key.cube { ", cube" } else { "" }, self.title_flip, match r {
-                            Ok(Some(n)) => format!("{} ({n} regions)", if mode == 2 { "poisoned" } else { "zeroed" }),
-                            Ok(None) => "left as its memory was".to_string(),
+                            Ok(Some(n)) => format!("zeroed ({n} regions)"),
+                            Ok(None) => "not found".to_string(),
                             Err(e) => format!("not zeroed: {e}"),
                         });
                     }

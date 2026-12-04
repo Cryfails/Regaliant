@@ -11,8 +11,6 @@ use super::store_id::Fnv;
 use crate::gpu::shaders::hash_words;
 use rdna::translate::{Spec, Stage};
 
-// Used by the recipe projection from the next commit on.
-#[allow(dead_code)]
 pub(in crate::gpu::native_pass) mod kinds;
 mod native;
 pub(in crate::gpu::native_pass) mod recipe;
@@ -30,7 +28,8 @@ pub(super) mod tests;
 const PROGRAM_MAGIC: &[u8; 8] = b"DSA7P003";
 const PROGRAM_MAGIC_V2: &[u8; 8] = b"DSA7P002";
 const PROGRAM_MAGIC_V1: &[u8; 8] = b"DSA7P001";
-const BINARY_MAGIC: &[u8; 8] = b"DSA7B003";
+const BINARY_MAGIC: &[u8; 8] = b"DSA7B004";
+const BINARY_MAGIC_V3: &[u8; 8] = b"DSA7B003";
 const BINARY_MAGIC_V2: &[u8; 8] = b"DSA7B002";
 pub(super) const MAX_CODE_WORDS: usize = 65_536;
 pub(super) const MAX_HEADER_BYTES: usize = 0x1e + 2 * 255 * 8;
@@ -420,7 +419,7 @@ pub(super) fn read_binary(
     path: &Path, identity: &str, expected: BinaryHeader, program: u64,
 ) -> Result<(Vec<recipe::RecipeRow>, Vec<u8>), BinaryReadError> {
     let bytes = read_limited(path, MAX_BINARY_BYTES + 8 * 1024 + 76 + 16 * recipe::MAX_ROWS).map_err(|e| e.to_string())?;
-    if bytes.starts_with(BINARY_MAGIC_V2) {
+    if bytes.starts_with(BINARY_MAGIC_V2) || bytes.starts_with(BINARY_MAGIC_V3) {
         return Err(BinaryReadError::Version);
     }
     let mut input = Bytes::checked(&bytes, BINARY_MAGIC)?;
@@ -444,6 +443,23 @@ pub(super) fn read_binary(
         return Err("shader binary header differs or payload is empty".into());
     }
     Ok((rows, binary.into()))
+}
+
+/// The name of the older envelope a file `read_binary` refused as `Version` was written in, from its
+/// first eight bytes. "unknown" for a file that is not one of them (or unreadable).
+pub(super) fn older_magic(path: &Path) -> &'static str {
+    let mut head = [0u8; 8];
+    let read = fs::File::open(path).and_then(|mut file| file.read_exact(&mut head));
+    match read {
+        Ok(()) if &head == BINARY_MAGIC_V2 => "DSA7B002",
+        Ok(()) if &head == BINARY_MAGIC_V3 => "DSA7B003",
+        _ => "unknown",
+    }
+}
+
+/// The envelope this build writes and reads, for the version warnings.
+pub(super) fn binary_magic_name() -> &'static str {
+    std::str::from_utf8(BINARY_MAGIC).unwrap_or("unknown")
 }
 
 /// A manifest keeps counts separate from records so an incomplete capture is

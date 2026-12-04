@@ -349,7 +349,7 @@ impl NativeStore {
                     Err(ReloadError::Version) => {
                         *incompatible += 1;
                         refusals.insert(row.id, Poison::BinaryVersion);
-                        crate::warn!("A7 STORE_VERSION prog={:016x} found=DSA7B002 expected=DSA7B003", row.id);
+                        crate::warn!("{}", version_warning(row.id, folder.older_version(row.id, program.ps.is_some())));
                     }
                     Err(ReloadError::Incompatible) => *incompatible += 1,
                     Err(error) => {
@@ -470,6 +470,11 @@ impl NativeStore {
             Err(vk::Result::ERROR_INITIALIZATION_FAILED)
         })
     }
+}
+
+/// The warning for a pair whose binary was refused by version: names the envelope found.
+fn version_warning(id: u64, found: &str) -> String {
+    format!("A7 STORE_VERSION prog={id:016x} found={found} expected={}", super::binary_magic_name())
 }
 
 /// One stage's saved facts, as the loader holds them.
@@ -656,6 +661,23 @@ mod tests {
                 assert!(store.lookup_store_id(&store_id).is_none());
             }
         }
+    }
+
+    #[test]
+    fn the_version_warning_names_the_envelope_found() {
+        assert_eq!(version_warning(7, "DSA7B002"), "A7 STORE_VERSION prog=0000000000000007 found=DSA7B002 expected=DSA7B004");
+        assert_eq!(version_warning(7, "DSA7B003"), "A7 STORE_VERSION prog=0000000000000007 found=DSA7B003 expected=DSA7B004");
+        assert_eq!(super::super::binary_magic_name(), "DSA7B004");
+        // The name comes from the file itself.
+        let dir = super::super::tests::Temp::new();
+        for (magic, name) in [(b"DSA7B002", "DSA7B002"), (b"DSA7B003", "DSA7B003"), (b"DSA7B004", "unknown"), (b"garbage!", "unknown")] {
+            let path = dir.0.join("file.bin");
+            std::fs::write(&path, [&magic[..], &[0u8; 8]].concat()).unwrap();
+            assert_eq!(super::super::older_magic(&path), name);
+        }
+        assert_eq!(super::super::older_magic(&dir.0.join("missing.bin")), "unknown");
+        std::fs::write(dir.0.join("short.bin"), b"DSA7").unwrap();
+        assert_eq!(super::super::older_magic(&dir.0.join("short.bin")), "unknown");
     }
 
     /// A real translation of `code` as a vertex stage with a push constant offset, its recipe

@@ -7,7 +7,8 @@
 use super::bindings::{MAX_PTRS, MAX_READS, ResourceKind, ResourceWriteBits, SgprWord, Word, read_count};
 use super::super::readers::PacketHeader;
 use super::part::{GS_USER_DATA, Refusal};
-use super::store::recipe::{RecipeOp, RecipeRow};
+use super::store::kinds::StoreKinds;
+use super::store::recipe::{self, RecipeOp, RecipeRow};
 use rdna::translate::{self as tr, Spec};
 
 const NONE: u32 = u32::MAX;
@@ -131,6 +132,9 @@ pub(in crate::gpu::native_pass) struct LoweredStage {
     /// The user word the translation overwrites with the draw's start instance (`gl_BaseInstance`,
     /// `Spec::base_instance_sgpr`), when it is one of the stage's user words.
     pub base_instance: Option<u8>,
+    /// What the stage's program stores to, from its closing Stores row. None: no such row, or one
+    /// made by another classifier version. Unknown is never safe.
+    pub stores: Option<StoreKinds>,
     /// `words` as the evaluator's sources, without the resolver's `Info` words.
     pub sgpr_words: Box<[SgprWord]>,
     /// Guest reads one evaluation makes: the pointer chain and the grouped loads.
@@ -213,6 +217,11 @@ pub(in crate::gpu::native_pass) fn lower_stage(
     // The shader shifts its user words by a value read at run time.
     if spec.dep_loads { return refuse(); }
     let [head, sgpr, rest @ ..] = rows else { return refuse() };
+    // The closing Stores row is not a body row. A stage without one lowers with unknown stores.
+    let (rest, stores) = match rest.split_last() {
+        Some((tail, body)) if tail.op == Stores => (body, recipe::stores(std::slice::from_ref(tail)).map(|(kinds, _)| kinds)),
+        _ => (rest, None),
+    };
     let write_bits = write_bits.ok_or(Refusal::ProgramInterface)?;
     let user_count = head.a >> 16;
     if head.op != Stage || sgpr.op != Sgpr
@@ -338,7 +347,7 @@ pub(in crate::gpu::native_pass) fn lower_stage(
         user_count: user_count as u8, user_mask: head.b, words: words.into(), pointers: pointers.into(),
         descriptors: u16::try_from(1 + outputs.len()).map_err(|_| Refusal::ProgramInterface)?,
         resources: outputs.into(),
-        write_slots, base_instance, sgpr_words, reads: reads as u16,
+        write_slots, base_instance, stores, sgpr_words, reads: reads as u16,
     })
 }
 
@@ -492,6 +501,7 @@ pub(in crate::gpu::native_pass) const fn run_ops(_d_run: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::store::kinds;
 
     fn spec(stage: char, user: u16) -> Spec {
         let mut spec = super::super::store::tests::sample().vs.key_spec().unwrap();
@@ -524,6 +534,7 @@ mod tests {
             row(Constant, 0, 1, 0, 0), row(Constant, 0, 2, 0, 0), row(Constant, 0, 3, 0, 0), row(Constant, 0, 4, 0, 0),
             row(Constant, 0, 5, 0, 0), row(Constant, 0, 6, 0, 0), row(Constant, 0, 7, 0, 0), row(PointerHigh, 0, 2, 8, 0),
             row(Binding, 0, 9, 0, 1), row(Binding, SAMPLED_IMAGE, 3, 1, 1),
+            row(Stores, 0, 0, 1, kinds::VERSION),
         ]
     }
 
@@ -717,6 +728,39 @@ mod tests {
     }
 
     #[test]
+    fn the_stores_row_lowers_to_the_stages_kinds_and_nothing_else_moves() {
+        let spec = spec('v', 4);
+        let lower = |rows: &[RecipeRow]| lower_stage(rows, &spec, Some(&bits()), 0);
+        let with = lower(&rows()).unwrap();
+        assert_eq!(with.stores, Some(StoreKinds(0)));
+        // A kinds mask is read as saved.
+        let mut flat = rows();
+        flat.last_mut().unwrap().a = kinds::FLAT | kinds::LDS;
+        assert_eq!(lower(&flat).unwrap().stores, Some(StoreKinds(kinds::FLAT | kinds::LDS)));
+        // No Stores row (a recipe of the previous build), another classifier version, an unnamed
+        // bit and a malformed row all lower with unknown stores, and every other field as before.
+        let mut without = rows();
+        without.pop();
+        let mut version = rows();
+        version.last_mut().unwrap().c += 1;
+        let mut unnamed = rows();
+        unnamed.last_mut().unwrap().a = 1 << 20;
+        let mut flagged = rows();
+        flagged.last_mut().unwrap().flags = 1;
+        let mut empty = rows();
+        empty.last_mut().unwrap().b = 0;
+        for (label, other) in [("no row", without), ("another version", version), ("unnamed bit", unnamed), ("flags", flagged), ("no count", empty)] {
+            let lowered = lower(&other).unwrap();
+            assert_eq!(lowered.stores, None, "{label}");
+            assert_eq!(LoweredStage { stores: with.stores, ..lowered }, with, "{label}");
+        }
+        // A Stores row before the end is not a body row.
+        let mut middle = rows();
+        middle.insert(2, row(RecipeOp::Stores, 0, 0, 1, kinds::VERSION));
+        assert_eq!(lower(&middle).err(), Some(Refusal::ProgramInterface));
+    }
+
+    #[test]
     fn the_cpu_args_fact_follows_the_live_flag() {
         let any = crate::gpu::shaders::cpu_args_any();
         assert_eq!(cpu_args_fact(any), if any { None } else { Some(false) });
@@ -755,6 +799,7 @@ mod tests {
 #[cfg(test)]
 pub(in crate::gpu::native_pass::direct) mod family {
     use super::*;
+    use super::super::store::kinds;
 
     pub const DWORDS: u32 = 31;
     pub const CODE_BASE: u32 = 29;
@@ -792,6 +837,7 @@ pub(in crate::gpu::native_pass::direct) mod family {
             row(MemoryWord, 0, 5, 0x10, 0), row(MemoryWord, 0, 5, 0x14, 0),
             row(MemoryWord, 0, 5, 0x18, 0), row(MemoryWord, 0, 5, 0x1c, 0),
             row(Binding, 0, 9, 0, 1), row(Binding, 0, 2, 1, 1),
+            row(Stores, 0, 0, 1, kinds::VERSION),
         ]
     }
 

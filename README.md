@@ -1,3 +1,13 @@
+# Demon's Souls on Windows with Regaliant
+
+<a name="what-this-fork-is-for"></a>
+
+Regaliant lets you play the PlayStation 5 version of Demon's Souls on Windows using your own copy of the game. Current releases still use the original renderer, which turns the game's PlayStation graphics commands into ones your graphics card understands. Translating those commands and keeping copies of game data in sync can cause brief pauses during play.
+
+This fork is building a renderer for Windows that reads what the game wants to draw. The first step is to get one type of drawing working and use automated tests to check the picture and performance. Then more of the game will move over in stages. Reusable graphics data will stay on the graphics card to cut down on copying during play.
+
+The plan also calls for a full set of individual graphics settings, including shadow quality, so you can choose how the game looks and runs. We plan to prepare the small programs that draw lighting and other effects before you start playing.
+
 <p align="center"><img src="assets/regaliant-logo.png" alt="Regaliant" width="560"></p>
 
 <p align="center">
@@ -15,16 +25,6 @@ Regaliant is an unofficial PC port of Demon's Souls (PS5) for Windows. It runs t
 Not affiliated with, endorsed or sponsored by Sony Interactive Entertainment, Bluepoint Games, FromSoftware or any other rights holder. Demon's Souls is a trademark of Sony Interactive Entertainment.
 
 The upstream release is an early version.
-
-## What this fork is for
-
-This fork targets a steady 60 fps at ultra settings, even in the busiest areas, with fewer hitches and graphics faults. It builds on the Windows and Vulkan port and runs the game's native CPU code. The renderer redesign is in progress.
-
-The first step is to prove one small family of draws. The new path will take the render state, resource bindings and draw inputs the game emits and pass them to the port's Vulkan renderer. The old renderer still supplies render targets, buffers and placement for this pass. Scripted checks at 4-2 and 1-1 will compare the picture and timing and show which renderer handled each draw. The first native draw still needs to pass a live check. Other draw families move over as they pass their checks.
-
-Later stages will move resource handling over by family. The plan keeps GPU resources in device-local memory, uploads each resource version once where possible and reads back only results the game CPU uses. The fork will replace the old renderer and its tools once the new path covers their work.
-
-The fork keeps the RDNA shader translator. The goal is to prepare all compatible shader variants and driver binaries before play and reuse them until the graphics driver changes. Whole-game coverage and zero compilation during play still need verification. The translator's output needs its own correctness checks.
 
 ## Features
 

@@ -387,14 +387,9 @@ fn unheld(what: &str) {
     flush();
 }
 
-/// The device to record with: `device` with its command functions replaced
-/// by the ones here (`DS_RECORD_SHIMS=0`: `device` as loaded).
-pub fn install(device: ash::Device) -> ash::Device {
-    if std::env::var("DS_RECORD_SHIMS").is_ok_and(|v| v.trim() == "0") {
-        return device;
-    }
-    CHECK.store(std::env::var("DS_RECORD_CHECK").is_ok_and(|v| v.trim() == "1"), Ordering::Relaxed);
-    let (mut f0, mut f1, mut f2, mut f3) = (device.fp_v1_0().clone(), device.fp_v1_1().clone(), device.fp_v1_2().clone(), device.fp_v1_3().clone());
+/// Replaces every command of the device's tables that the lists hold by its shim: the table `install` builds (and
+/// the one `test_device` builds from nothing).
+fn shim_table(f0: &mut ash::DeviceFnV1_0, f1: &mut ash::DeviceFnV1_1, f2: &mut ash::DeviceFnV1_2, f3: &mut ash::DeviceFnV1_3) {
     f0.begin_command_buffer = begin_command_buffer;
     f0.end_command_buffer = end_command_buffer;
     f0.cmd_bind_pipeline = bind_pipeline;
@@ -450,6 +445,17 @@ pub fn install(device: ash::Device) -> ash::Device {
     f3.cmd_set_rasterizer_discard_enable = set_rasterizer_discard_enable;
     f3.cmd_set_depth_bias_enable = set_depth_bias_enable;
     f3.cmd_set_primitive_restart_enable = set_primitive_restart_enable;
+}
+
+/// The device to record with: `device` with its command functions replaced
+/// by the ones here (`DS_RECORD_SHIMS=0`: `device` as loaded).
+pub fn install(device: ash::Device) -> ash::Device {
+    if std::env::var("DS_RECORD_SHIMS").is_ok_and(|v| v.trim() == "0") {
+        return device;
+    }
+    CHECK.store(std::env::var("DS_RECORD_CHECK").is_ok_and(|v| v.trim() == "1"), Ordering::Relaxed);
+    let (mut f0, mut f1, mut f2, mut f3) = (device.fp_v1_0().clone(), device.fp_v1_1().clone(), device.fp_v1_2().clone(), device.fp_v1_3().clone());
+    shim_table(&mut f0, &mut f1, &mut f2, &mut f3);
     let shimmed = ash::Device::from_parts_1_3(device.handle(), f0, f1, f2, f3);
     REAL.set(device).ok();
     INSTALLED.store(true, Ordering::Relaxed);
@@ -1298,6 +1304,26 @@ pub fn status() -> String {
     )
 }
 
+/// A device whose command table is the shims and nothing else (no Vulkan). Every other entry is ash's stub for an
+/// entry point that was not found, which panics; so does a shim that passes a command for an unclaimed buffer on to
+/// the driver, because `REAL` is never set. A command recorded through it on a claimed buffer is therefore recorded
+/// into the list, or the process stops: no driver call can go by unseen.
+#[cfg(test)]
+pub(in crate::gpu) fn test_device() -> ash::Device {
+    let missing = |_: &std::ffi::CStr| std::ptr::null();
+    let (mut f0, mut f1, mut f2, mut f3) =
+        (ash::DeviceFnV1_0::load(missing), ash::DeviceFnV1_1::load(missing), ash::DeviceFnV1_2::load(missing), ash::DeviceFnV1_3::load(missing));
+    shim_table(&mut f0, &mut f1, &mut f2, &mut f3);
+    ash::Device::from_parts_1_3(vk::Device::from_raw(0xD0), f0, f1, f2, f3)
+}
+
+/// Commands of a form the lists do not hold, and commands another thread sent to the driver for a claimed buffer
+/// (`S_UNHELD`, `S_FOREIGN`): neither moves while a part records only what the lists hold.
+#[cfg(test)]
+pub(in crate::gpu) fn test_stats() -> [u64; 2] {
+    [STATS[S_UNHELD].load(Ordering::Relaxed), STATS[S_FOREIGN].load(Ordering::Relaxed)]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1372,6 +1398,25 @@ mod tests {
         assert_ne!(grown.ops_cap, snap.ops_cap);
         let _ = release();
         assert_eq!(native_snapshot(), None);
+    }
+
+    #[test]
+    fn test_device_records_claimed_commands_and_reaches_no_driver() {
+        let device = test_device();
+        claim_test();
+        let cb = vk::CommandBuffer::from_raw(CBS[0]);
+        let stats = test_stats();
+        // Value commands and an array command (push constants) on the claimed buffer: each is one op in the list.
+        unsafe {
+            device.cmd_set_cull_mode(cb, vk::CullModeFlags::BACK);
+            device.cmd_draw_indexed(cb, 3, 1, 0, 0, 0);
+            device.cmd_bind_index_buffer(cb, vk::Buffer::from_raw(1), 0, vk::IndexType::UINT16);
+            device.cmd_push_constants(cb, vk::PipelineLayout::from_raw(2), vk::ShaderStageFlags::VERTEX, 0, &[0u8; 8]);
+        }
+        let snap = native_snapshot().unwrap();
+        assert_eq!((snap.ops_len, snap.words_len), (4, 1));
+        assert_eq!(test_stats(), stats);
+        let _ = release();
     }
 
     #[test]

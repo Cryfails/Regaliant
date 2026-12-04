@@ -277,6 +277,16 @@ pub(super) struct PreparedRun {
     index: IndexBinding,
 }
 
+impl PreparedRun {
+    /// A run's bindings: its shader objects and pipeline layout, its push descriptors, the SGPR block offsets
+    /// (in words, from the part's block base) of its two stages, and its index binding.
+    pub(super) fn new(shaders: GraphicsShaders, layout: vk::PipelineLayout, descriptors: Descriptors,
+        relative_bases: [u32; 2], index: IndexBinding,
+    ) -> Self {
+        Self { shaders, layout, descriptors, relative_bases, index }
+    }
+}
+
 /// Recorder-local state for a prepared part. A cut starts with no inherited
 /// shader-object state, even when the first member is in the middle of a run.
 pub(super) struct PartEmitter {
@@ -316,6 +326,62 @@ impl PartEmitter {
             });
         }
     }
+
+    /// The executor reset its binds (the part's prefix was closed by the owner): the next member binds again.
+    pub(super) fn reset(&mut self) {
+        self.run = None;
+        self.state = None;
+    }
+}
+
+/// One run of a part as the emitter binds it: its graphics state and its prepared bindings.
+struct PartRun {
+    state: State,
+    run: PreparedRun,
+}
+
+/// The emission of one native part, owned by the recorder: the emitter, the part's runs in order and the SGPR
+/// block they share. It builds the sink over the executor's command buffer for each member and records nothing
+/// but what `PartEmitter::issue` records: a run's first member binds (shaders, state, descriptors, push
+/// constants, index), every other member of the run only draws.
+pub(super) struct PartRecorder {
+    emitter: PartEmitter,
+    runs: Vec<PartRun>,
+    uploaded: Uploaded,
+}
+
+impl PartRecorder {
+    pub(super) fn new(caps: Capabilities) -> Self {
+        Self { emitter: PartEmitter::new(caps), runs: Vec::new(), uploaded: Uploaded::default() }
+    }
+
+    /// A new part over the SGPR block `uploaded`: no runs, nothing bound. The run list keeps its capacity.
+    pub(super) fn start(&mut self, uploaded: Uploaded) {
+        self.runs.clear();
+        self.uploaded = uploaded;
+        self.emitter.reset();
+    }
+
+    /// The next run of the part, with the graphics state its first member binds.
+    pub(super) fn push(&mut self, state: State, run: PreparedRun) { self.runs.push(PartRun { state, run }); }
+
+    /// Records member `draw` of run `run` into `cb`: false, and nothing recorded, for a run the part does not have.
+    ///
+    /// # Safety
+    /// `device` is the shimmed device for `cb`, and this thread has claimed `cb` (`defer::claim`) with room
+    /// reserved for the part, as `DeferSink::new` requires.
+    pub(super) unsafe fn issue(&mut self, cb: vk::CommandBuffer, device: &ash::Device, direct: &Device, run: usize,
+        draw: Draw, price: &mut C2Price,
+    ) -> bool {
+        let Some(part) = self.runs.get(run) else { return false };
+        let mut open = None;
+        let mut sink = unsafe { DeferSink::new(cb, device, direct, &mut open, || {}) };
+        self.emitter.issue(&mut sink, run, &part.state, &part.run, self.uploaded, draw, price);
+        true
+    }
+
+    /// The owner closed the part's prefix: the next member binds again.
+    pub(super) fn closed(&mut self) { self.emitter.reset(); }
 }
 
 /// Construct once per recorder, before any measured work.
@@ -551,13 +617,7 @@ fn prepare_run(
         )?;
         relative_bases[i] = start as u32;
     }
-    Ok(PreparedRun {
-        shaders: program.shaders,
-        layout: program.pipeline_layout,
-        descriptors,
-        relative_bases,
-        index,
-    })
+    Ok(PreparedRun::new(program.shaders, program.pipeline_layout, descriptors, relative_bases, index))
 }
 
 #[cfg(test)]
@@ -668,5 +728,339 @@ impl<'a, S: Sink> WalkEmitter<'a, S> {
         }
         self.sink.invalidate_graphics_binds();
         counts
+    }
+}
+
+/// C2W.26: the part's emission over a real `DeferSink` on a claimed list, through a device whose command table is the
+/// shims alone (`defer::test_device`): no Vulkan, and a command that went to the driver would stop the test.
+#[cfg(test)]
+mod part_tests {
+    use std::cell::Cell;
+
+    use ash::{ext, vk::{self, Handle}};
+
+    use super::super::derive::{DerivedMember, Index, ProgramShape};
+    use super::super::emit::Viewport;
+    use super::super::part::{self, ClearState, Identity, Live, Preflight, Refusal, Room, RuntimeRoute, Tag};
+    use super::super::record_tests::{Fixture, resolved_defaults, title};
+    use super::*;
+    use crate::gpu::vk::defer::ShaderState;
+
+    const CAPS: Capabilities = Capabilities {
+        geometry_shader: true,
+        depth_bounds: true,
+        depth_clamp: true,
+        depth_bias_clamp: true,
+        depth_clip: true,
+        alpha_to_one: true,
+        logic_op: true,
+        max_indirect_count: 64,
+        draw_indirect_first_instance: true,
+        fill_mode_non_solid: true,
+        wide_lines: true,
+    };
+    const WINDOW: Window = Window { flip: 25, priced: false, max_push: 32 };
+    const CBS: [u64; 2] = [0x71, 0x72];
+    const ID: Identity = Identity { batch: 1, command_buffer: 0x71, rendering: 3, target: 4 };
+    const TAG: Tag = Tag { slot: 2, serial: 9, recording: 12 };
+    const HANDLES: u64 = 9;
+    const MEMBERS: usize = 4;
+    /// The part: members 0 and 1 are in run 0, members 2 and 3 in run 1.
+    const RUN_OF: [usize; MEMBERS] = [0, 0, 1, 1];
+    const WORDS: DrawWords = DrawWords([6, 2, 0, (-5i32) as u32, 0x20011]);
+
+    struct Store;
+
+    impl ProgramSource for Store {
+        fn lookup(&self, key: ProgramShape) -> Option<Program<'_>> {
+            let vertex = StagePlan {
+                code_hash: 0x1000,
+                dwords: 40,
+                sgpr_pc: 0,
+                sgpr_binding: 0,
+                words: &[SgprWord { dst: 0, src: Word::Slot { bit: 1, byte: 0 } }],
+                resources: &[ResourceRead {
+                    kind: ResourceKind::Buffer,
+                    location: ResourceLocation::Stream { entry: 0 },
+                    binding: 1,
+                    info_dst: Some(32),
+                    written: Some(false),
+                    global: Some(false),
+                }],
+            };
+            Some(Program {
+                shaders: GraphicsShaders {
+                    vertex: vk::ShaderEXT::from_raw(key.vs_hash),
+                    geometry: vk::ShaderEXT::null(),
+                    fragment: vk::ShaderEXT::from_raw(key.ps_hash),
+                },
+                set_layout: vk::DescriptorSetLayout::from_raw(100),
+                pipeline_layout: vk::PipelineLayout::from_raw(101),
+                plan: ProgramPlan { vertex, pixel: None, empty_vertex_input: true, reads_draw_index: false },
+            })
+        }
+    }
+
+    struct Resources;
+
+    impl ResourceResolver for Resources {
+        fn buffer(&self, _: [u32; 4]) -> Option<Resolved<vk::DescriptorBufferInfo>> {
+            Some(Resolved {
+                descriptor: vk::DescriptorBufferInfo { buffer: vk::Buffer::from_raw(99), offset: 0, range: 512 },
+                info: [10, 20, 30, 40],
+            })
+        }
+        fn index(&self, _: Index) -> Option<vk::DescriptorBufferInfo> {
+            Some(vk::DescriptorBufferInfo { buffer: vk::Buffer::from_raw(12), offset: 32, range: 512 })
+        }
+        fn attachment(&self, view: View) -> Option<ResolvedView> {
+            Some(ResolvedView { handle: vk::ImageView::from_raw(view.view), layout: vk::ImageLayout::DEPTH_STENCIL_ATTACHMENT_OPTIMAL })
+        }
+    }
+
+    struct Staged;
+
+    impl Upload for Staged {
+        fn stage(&mut self, _: u64, _: &[u32], _: Option<&[DerivedMember]>, _: &mut Price) -> Result<Uploaded, NotOwned> {
+            Ok(Uploaded { sgpr: vk::Buffer::from_raw(3), sgpr_base: 128, sgpr_range: 65536, ..Uploaded::default() })
+        }
+    }
+
+    /// The part's own commands are the only ones recorded: nothing here opens or closes a rendering instance.
+    struct NoSink;
+
+    impl Sink for NoSink {
+        fn open_rendering(&self) -> Option<Rendering> { None }
+        fn room(&self, _: usize, _: usize) -> Result<(), NotOwned> { Ok(()) }
+        fn begin_rendering(&mut self, _: Rendering) { unreachable!() }
+        fn bind(&mut self, _: GraphicsShaders) { unreachable!() }
+        fn state(&mut self, _: Command) { unreachable!() }
+        fn descriptors(&mut self, _: vk::PipelineLayout, _: &[Descriptor], _: Uploaded) { unreachable!() }
+        fn push_bases(&mut self, _: vk::PipelineLayout, _: [u32; 2]) { unreachable!() }
+        fn index(&mut self, _: IndexBinding) { unreachable!() }
+        fn draw(&mut self, _: Draw) { unreachable!() }
+        fn invalidate_graphics_binds(&mut self) { unreachable!() }
+    }
+
+    /// The test `direct::Device`: the shader-object table is ash's, loaded with every entry missing, so a call
+    /// through it (a command for an unclaimed buffer) panics. Claimed buffers never reach it.
+    fn direct_device(device: &ash::Device) -> Device {
+        unsafe extern "system" fn no_proc(_: vk::Device, _: *const std::ffi::c_char) -> vk::PFN_vkVoidFunction { None }
+        let proc: vk::PFN_vkGetDeviceProcAddr = no_proc;
+        let instance = unsafe {
+            ash::Instance::load_with(
+                |name| if name == c"vkGetDeviceProcAddr" { proc as *const std::ffi::c_void } else { std::ptr::null() },
+                vk::Instance::null(),
+            )
+        };
+        Device { shaders: ext::shader_object::Device::new(&instance, device), capabilities: CAPS, cache: Default::default(), store: None }
+    }
+
+    /// Four members in two runs of the same material, as W's own lowering prepares them.
+    fn recorder() -> PartRecorder {
+        let mut f = Fixture::new(MEMBERS);
+        let mut next = Fixture::new(1);
+        let mut run = next.runs.pop().unwrap();
+        run.state_address = title(0x1020u64);
+        run.material = f.runs[0].material;
+        for member in &mut f.members[2..] { member.run = 1; }
+        f.runs.push(run);
+        let mut scratch = Scratch::new();
+        let ready = prepare(&f.walk(), &resolved_defaults(), WINDOW, Mode::Expanded, CAPS, &Store, &Resources, &NoSink,
+            &mut scratch, &mut Staged, &mut Price::new(false), &mut None).unwrap();
+        let mut later = ready.state.clone();
+        later.depth_bias_enable = true;
+        later.depth_bias = [2.0f32.to_bits(), 0, (-8.0f32).to_bits()];
+        let mut recorder = PartRecorder::new(CAPS);
+        recorder.start(ready.uploaded);
+        let mut prepared = scratch.prepared.drain(..);
+        recorder.push(ready.state.clone(), prepared.next().unwrap());
+        recorder.push(later, prepared.next().unwrap());
+        assert!(prepared.next().is_none());
+        recorder
+    }
+
+    fn claim() -> vk::CommandBuffer {
+        defer::claim(CBS.map(vk::CommandBuffer::from_raw));
+        vk::CommandBuffer::from_raw(CBS[0])
+    }
+
+    fn fill() -> defer::RoomSnap { defer::native_snapshot().unwrap() }
+
+    /// Plays the four members into the claimed list, returning what each moved: arena words and ops.
+    fn play(rec: &mut PartRecorder, device: &ash::Device, direct: &Device, cb: vk::CommandBuffer) -> [(usize, usize); MEMBERS] {
+        let mut price = C2Price::new(false);
+        RUN_OF.map(|run| {
+            let before = fill();
+            assert!(unsafe { rec.issue(cb, device, direct, run, Draw::Expanded(6, 2, 0, -5, 0x20011), &mut price) });
+            let after = fill();
+            (after.words_len - before.words_len, after.ops_len - before.ops_len)
+        })
+    }
+
+    #[test]
+    fn p7_run_openers_push_arena_words_and_later_members_one_op_and_no_driver_call() {
+        let device = defer::test_device();
+        let direct = direct_device(&device);
+        let stats = defer::test_stats();
+        let mut rec = recorder();
+        let cb = claim();
+        // Only a run's first member binds. Its words are measured here, not computed: the walk's SGPR block,
+        // the state arrays and the push descriptors all go through the arena. The next member of the run adds
+        // exactly the draw: no words, one op.
+        let moved = play(&mut rec, &device, &direct, cb);
+        assert!(moved[0].0 > 0 && moved[0].1 > 1, "{moved:?}");
+        assert!(moved[2].0 > 0 && moved[2].1 > 1, "{moved:?}");
+        assert_eq!((moved[1], moved[3]), ((0, 1), (0, 1)), "{moved:?}");
+        assert_eq!(defer::test_stats(), stats, "a form the lists do not hold, or a command that left the thread");
+        // A cut rebinds, even in the middle of a run: the first member after `closed` moves the list as an opener,
+        // and the same sequence on a fresh claim moves it by the same words again.
+        rec.closed();
+        let before = fill();
+        assert!(unsafe { rec.issue(cb, &device, &direct, 1, Draw::Expanded(6, 2, 0, -5, 0x20011), &mut C2Price::new(false)) });
+        let rebound = fill();
+        assert!(rebound.words_len - before.words_len > 0);
+        let _ = defer::release();
+        let cb = claim();
+        let mut again = recorder();
+        assert_eq!(play(&mut again, &device, &direct, cb), moved, "the words are a property of the run, not of the list");
+        // A run the part does not have records nothing.
+        let before = fill();
+        assert!(!unsafe { again.issue(cb, &device, &direct, 2, Draw::Expanded(1, 1, 0, 0, 0), &mut C2Price::new(false)) });
+        assert_eq!(fill(), before);
+        assert_eq!(defer::test_stats(), stats);
+        let _ = defer::release();
+    }
+
+    /// Whether a state command writes arena words, written as an exhaustive match: a new `Command` is a compile
+    /// error here until its words are classified, and the test below measures the classification.
+    fn pushes_words(command: &Command) -> bool {
+        match command {
+            Command::Viewports(_) | Command::Scissors(_) => true,
+            Command::Topology(_) | Command::PrimitiveRestart(_) | Command::RasterizerDiscard(_) | Command::Cull(_)
+            | Command::Front(_) | Command::LineWidth(_) | Command::DepthBiasEnable(_) | Command::DepthBias(_)
+            | Command::DepthTest(_) | Command::DepthWrite(_) | Command::DepthCompare(_) | Command::DepthBoundsTest(_)
+            | Command::DepthBounds(_) | Command::StencilTest(_) | Command::StencilOps(..) | Command::StencilCompareMask(..)
+            | Command::StencilWriteMask(..) | Command::StencilReference(..) | Command::BlendConstants(_) => false,
+            // Empty vertex input: two zero-length arrays.
+            Command::VertexInput => false,
+            Command::Extension(state) => match state {
+                ShaderState::PolygonMode(_) | ShaderState::DepthClamp(_) | ShaderState::DepthClip(_)
+                | ShaderState::RasterSamples(_) | ShaderState::SampleMask(..) | ShaderState::AlphaToCoverage(_)
+                | ShaderState::AlphaToOne(_) | ShaderState::LogicOpEnable(_) | ShaderState::LogicOp(_)
+                | ShaderState::BlendEnable(..) | ShaderState::BlendEquation(..) | ShaderState::ColorWriteMask(..) => false,
+            },
+        }
+    }
+
+    #[test]
+    fn p7_only_the_viewport_and_scissor_arrays_of_the_state_commands_push_arena_words() {
+        let device = defer::test_device();
+        let direct = direct_device(&device);
+        let face = vk::StencilFaceFlags::FRONT;
+        let ops = (vk::StencilOp::KEEP, vk::StencilOp::REPLACE, vk::StencilOp::ZERO, vk::CompareOp::ALWAYS);
+        let samples = vk::SampleCountFlags::TYPE_1;
+        let commands = [
+            Command::Viewports(Viewport::default()), Command::Scissors(vk::Rect2D::default()),
+            Command::Topology(vk::PrimitiveTopology::TRIANGLE_LIST), Command::PrimitiveRestart(false),
+            Command::RasterizerDiscard(false), Command::Cull(vk::CullModeFlags::BACK), Command::Front(vk::FrontFace::CLOCKWISE),
+            Command::LineWidth(1f32.to_bits()), Command::DepthBiasEnable(true), Command::DepthBias([1, 2, 3]),
+            Command::DepthTest(true), Command::DepthWrite(true), Command::DepthCompare(vk::CompareOp::LESS),
+            Command::DepthBoundsTest(false), Command::DepthBounds([0, 1]), Command::StencilTest(true),
+            Command::StencilOps(face, ops), Command::StencilCompareMask(face, 0xFF), Command::StencilWriteMask(face, 0xFF),
+            Command::StencilReference(face, 1), Command::BlendConstants([0; 4]), Command::VertexInput,
+            Command::Extension(ShaderState::PolygonMode(vk::PolygonMode::FILL)), Command::Extension(ShaderState::DepthClamp(0)),
+            Command::Extension(ShaderState::DepthClip(1)), Command::Extension(ShaderState::RasterSamples(samples)),
+            Command::Extension(ShaderState::SampleMask(samples, [!0; 2])), Command::Extension(ShaderState::AlphaToCoverage(0)),
+            Command::Extension(ShaderState::AlphaToOne(0)), Command::Extension(ShaderState::LogicOpEnable(0)),
+            Command::Extension(ShaderState::LogicOp(vk::LogicOp::COPY)), Command::Extension(ShaderState::BlendEnable(0, 0)),
+            Command::Extension(ShaderState::BlendEquation(0, vk::ColorBlendEquationEXT::default())),
+            Command::Extension(ShaderState::ColorWriteMask(0, vk::ColorComponentFlags::RGBA)),
+        ];
+        let cb = claim();
+        let stats = defer::test_stats();
+        for command in commands {
+            let (expected, before) = (pushes_words(&command), fill());
+            unsafe { command.record(cb, &device, direct.shaders.fp()) };
+            let after = fill();
+            assert_eq!(after.words_len > before.words_len, expected);
+            assert_eq!(after.ops_len - before.ops_len, 1);
+        }
+        assert_eq!(defer::test_stats(), stats);
+        let _ = defer::release();
+    }
+
+    #[test]
+    fn p7_a_reserve_of_exactly_the_measured_words_never_grows_and_one_extra_label_closes_the_part() {
+        let device = defer::test_device();
+        let direct = direct_device(&device);
+        let stats = defer::test_stats();
+        // Measure the part's words once, on a list of its own.
+        let cb = claim();
+        let moved = play(&mut recorder(), &device, &direct, cb);
+        let _ = defer::release();
+        let total: usize = moved.iter().map(|(words, _)| words).sum();
+        let left = |member: usize| moved[member..].iter().map(|(words, _)| words).sum::<usize>();
+
+        let run = |extra: Option<usize>| {
+            let cb = claim();
+            let mut rec = recorder();
+            let mut price = C2Price::new(false);
+            let family = Family { rva: SHADOW_WALK, kind: 0, mask: 1, single_mask: true, draw_index: 0 };
+            let Preflight::Prepared(mut prepared) = part::preflight(TAG, family, 0..MEMBERS, ID, ClearState { substitutes_draw: false, pending: false },
+                &mut price, |_| Ok((ID, Some(Room::reserve(ID, HANDLES, MEMBERS, total).map_err(part::Stopped::Refused)?))))
+            else { panic!("not prepared") };
+            let reserved = fill();
+            let start = fill();
+            let held = Cell::new(0);
+            let mut routes = Vec::new();
+            for member in 0..MEMBERS {
+                // Old traffic spends every spare word of the reservation (a label of 8k - 1 bytes is k words), then one
+                // more label is past it and the arena grows.
+                if extra == Some(member) {
+                    loop {
+                        let snap = fill();
+                        let spare = snap.words_cap - snap.words_len;
+                        if spare == 0 { break; }
+                        assert!(defer::label_begin(cb, &"x".repeat(8 * spare.min(1 << 20) - 1)));
+                    }
+                    assert_eq!((fill().ops_cap, fill().words_cap), (reserved.ops_cap, reserved.words_cap), "the filler outgrew the list");
+                    assert!(defer::label_begin(cb, "one more"));
+                }
+                let words = DrawWords([6, 2, member as u32, (-5i32) as u32, 0x20011]);
+                let route = prepared.issue(TAG, member, words, &mut price, |room| {
+                    let now = Live { identity: ID, handles: HANDLES, snap: defer::native_snapshot(), words_left: left(member) };
+                    room.hold(&now, MEMBERS, member)?;
+                    held.set(held.get() + 1);
+                    Ok(())
+                }, || {
+                    assert!(extra.is_none() || member < 2, "a member claimed after the list grew");
+                    true
+                }, |_, draw, price| {
+                    assert!(unsafe { rec.issue(cb, &device, &direct, RUN_OF[member], draw, price) });
+                });
+                routes.push(route);
+                if route == RuntimeRoute::Issued && extra.is_none() {
+                    let now = fill();
+                    assert_eq!((now.ops_cap, now.words_cap), (reserved.ops_cap, reserved.words_cap), "member {member} grew the list");
+                }
+            }
+            let end = fill();
+            let close = prepared.early_close();
+            let _ = defer::release();
+            (routes, held.get(), end.words_len - start.words_len, close)
+        };
+        // Reserved exactly: every member issues, the capacities stay the reserve's at each hold, and the list's
+        // words moved by exactly what was measured.
+        let (routes, held, moved_words, close) = run(None);
+        assert_eq!(routes, [RuntimeRoute::Issued; MEMBERS]);
+        assert_eq!((held, moved_words, close), (MEMBERS, total, None));
+        // One extra label after member 1 spends the spare room and grows the list: the next hold gives `room_grew`,
+        // the part closes early by that name, and the claim closure (which now would take a member) is never called.
+        let (routes, held, _, close) = run(Some(2));
+        assert_eq!(routes[..2], [RuntimeRoute::Issued; 2]);
+        assert_eq!(routes[2..], [RuntimeRoute::Old; 2]);
+        assert_eq!((held, close), (2, Some(Refusal::RoomGrew)));
+        assert_eq!(defer::test_stats(), stats);
     }
 }

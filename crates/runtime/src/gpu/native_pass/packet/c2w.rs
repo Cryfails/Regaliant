@@ -35,6 +35,14 @@ impl<'a> Part<'a> {
         })
     }
 
+    /// The part's sealed runs (`seal_runs`).
+    fn seal_runs(&self, out: &mut Vec<SealedRun>) {
+        seal_runs(out, self.ordinals.clone(), |index| {
+            let member = self.view.member(index)?;
+            Some((self.view.run_ordinal(member), self.view.run_of(member)?))
+        });
+    }
+
     pub(super) fn member(&self, index: usize) -> Option<(&Member, &Run, DrawWords)> {
         if !self.ordinals.contains(&index) { return None; }
         let member = self.view.member(index)?;
@@ -55,10 +63,18 @@ const ROOM_UNKNOWN: usize = 4;
 const ROOM_OPS_SUM: usize = 5;
 const ROOM_RESERVED: usize = 6;
 const ROOM_HELD: usize = 7;
-const ROOM_OPS_MAX: usize = 8;
-const ROOM_WORDS_MAX: usize = 9;
+/// Arena words reserved for parts, words their run openers pushed through the plan, and the part of those past the
+/// reserve (must be 0). Only parts with a plan count: in game no part has one.
+const ROOM_WORDS_RESERVED: usize = 8;
+const ROOM_WORDS_EMITTED: usize = 9;
+const ROOM_WORDS_OVER: usize = 10;
+/// Reads of the live registers the plan's witness made, and the ones that differed from the sealed value.
+const ROOM_WITNESS_READS: usize = 11;
+const ROOM_WITNESS_DIFFERS: usize = 12;
+const ROOM_OPS_MAX: usize = 13;
+const ROOM_WORDS_MAX: usize = 14;
 const ROOM_SUMS: usize = ROOM_OPS_MAX;
-const ROOM_SLOTS: usize = 10;
+const ROOM_SLOTS: usize = 15;
 
 /// Early closes of a part by reason: parts and old members, at and after the recording start.
 const CLOSE_CELLS: usize = 4;
@@ -88,12 +104,71 @@ pub(super) trait Plan {
     fn handles(&self) -> u64;
     /// Arena words the last `members_left` members still need.
     fn words_left(&self, members_left: usize) -> usize;
-    /// Records one member through the executor's command buffer.
-    fn emit(&mut self, cb: ash::vk::CommandBuffer, draw: Draw);
+    /// Opens the plan over the part's sealed run records and SH actions, before any claim. Every value it
+    /// builds a word from is a sealed one (`SealedRun::root_words`, `SealedRun::header`). `witness(space, index,
+    /// sealed)` reads the live register and answers only whether it equals `sealed`: it can refuse the part, and
+    /// no live value can reach the block.
+    fn open(&mut self, runs: &[SealedRun], sh: &[ShAction],
+        witness: &mut dyn FnMut(crate::gpu::cp::Space, u32, u32) -> bool) -> Result<(), Refusal>;
+    /// Records member `ordinal` through the executor's command buffer. `price` is the member's issue price.
+    fn emit(&mut self, cb: ash::vk::CommandBuffer, ordinal: usize, draw: Draw, price: &mut C2Price);
+    /// The part's prefix was closed: the next member binds again.
+    fn closed(&mut self);
 }
 
 /// P3's hook: the plan of a part, once its word need is known.
 fn plan_for(_part: &Part<'_>) -> Option<Box<dyn Plan>> { None }
+
+/// What the sealed walk holds of one run of a part, copied out of its `Run`: the first member of the part in it
+/// and the sealed root words and stage headers. Nothing here is read from the CP's register file.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SealedRun {
+    pub(super) first: usize,
+    pub(super) root: Read<Root>,
+    pub(super) stages: [Read<Option<super::super::readers::PacketHeader>>; 2],
+}
+
+impl SealedRun {
+    fn new(first: usize, run: &Run) -> Self { Self { first, root: run.root, stages: run.stages } }
+
+    /// The root words a program that reads its root pair gets, by the guard rule of the packet reader
+    /// (packet.rs, `Value::Pair`): a run that was not read is `bind_unknown`, a stale guard is
+    /// `root_guard_disagrees`, a consumed one is the sealed pair, and a root nothing consumed is `None`.
+    #[allow(dead_code)]
+    pub(super) fn root_words(&self) -> Result<Option<[u32; 2]>, Refusal> {
+        let root = self.root.map_err(|_| Refusal::BindUnknown)?;
+        if root.guards.contains(&Guard::Stale) { Err(Refusal::Root) }
+        else if root.guards.contains(&Guard::Consumed) { Ok(Some(root.words)) }
+        else { Ok(None) }
+    }
+
+    /// The sealed header of stage `stage` (0 vertex, 1 pixel): `None` when the walk saw no program in it, which the
+    /// plan refuses (`foreign_shader`) for a stage it has. Its `entry` is carried, not used: it is inferred to be in
+    /// the old arm's PGM units and nothing may depend on its value yet.
+    #[allow(dead_code)]
+    pub(super) fn header(&self, stage: usize) -> Result<Option<super::super::readers::PacketHeader>, Refusal> {
+        self.stages[stage].map_err(|_| Refusal::BindUnknown)
+    }
+}
+
+/// The runs of the part `ordinals`, in order, into `out` (kept across parts: no allocation after warm-up). `run_at`
+/// gives a member's run ordinal and sealed record, or none for a member or run the walk does not hold: that member
+/// gets its own unread entry, which the plan refuses by name.
+fn seal_runs<'a>(out: &mut Vec<SealedRun>, ordinals: Range<usize>, run_at: impl Fn(usize) -> Option<(usize, &'a Run)>) {
+    out.clear();
+    let mut last = None;
+    for ordinal in ordinals {
+        let Some((at, run)) = run_at(ordinal) else {
+            out.push(SealedRun::new(ordinal, &Run::default()));
+            last = None;
+            continue;
+        };
+        if last != Some(at) {
+            out.push(SealedRun::new(ordinal, run));
+            last = Some(at);
+        }
+    }
+}
 
 /// A native part that passed its preflight: the claimed prefix is closed once, by the first trigger.
 struct Active {
@@ -116,6 +191,11 @@ struct Active {
     span_open: bool,
     /// The recording end the part's `end` was last bounded by (`Local::rebound`): `u64::MAX` before the first member.
     to: u64,
+    /// Arena words reserved for the part, and the ones its run openers have pushed so far.
+    words: usize,
+    spent: usize,
+    /// The run the plan's last issued member bound (none at the part's start and after each close).
+    bound: Option<usize>,
 }
 
 /// What the part's span stage reads and decides before the room step (`Local::open_native`).
@@ -151,6 +231,9 @@ pub(super) struct Local {
     /// The SH action of each member of the part being opened or issued, from its first ordinal.
     /// Kept across parts: no allocation after warm-up.
     sh: Vec<[Option<(u32, u32)>; 2]>,
+    /// The sealed runs of the part being opened or issued, filled only for a part that has a plan (`seal_runs`).
+    /// Kept across parts: no allocation after warm-up.
+    runs: Vec<SealedRun>,
     /// The span of the part being opened: staged here, the CP's from the part's first issued member until it ends.
     /// Kept across parts: no allocation after warm-up.
     span: SpanRecord,
@@ -164,7 +247,7 @@ impl Local {
     pub(super) fn new() -> Self {
         Self { recording: RECORDINGS.fetch_add(1, Relaxed), decision: None,
             opening: [Row::default(); Refusal::ALL.len()], room: [0; ROOM_SLOTS],
-            closing: [[0; CLOSE_CELLS]; Refusal::ALL.len()], price: C2Price::new(true), active: None, sh: Vec::new(),
+            closing: [[0; CLOSE_CELLS]; Refusal::ALL.len()], price: C2Price::new(true), active: None, sh: Vec::new(), runs: Vec::new(),
             span: SpanRecord::default(), spans: [0; SPAN_SLOTS], first_unowned: 0, c3: Default::default() }
     }
 
@@ -219,9 +302,19 @@ impl Local {
     /// The steps that need P3's plan, in order: no written resource, the rendering claim, then the
     /// room reservation after the last step that can stop.
     fn claim_part(&mut self, port: &mut dyn C3Port, tag: Tag, family: Family, ordinals: Range<usize>,
-        plan: Box<dyn Plan>, globals: ShGlobals, writes: [bool; 2], at_start: bool,
+        mut plan: Box<dyn Plan>, globals: ShGlobals, writes: [bool; 2], at_start: bool,
     ) -> Open {
         if plan.writes_resource() { return Open::Refused(Refusal::StageWrites); }
+        // The plan opens over the sealed run records before any claim or reservation. The port is only a witness:
+        // it answers whether a live register equals the sealed value, and each read and each difference is counted.
+        let stats = &mut self.room;
+        let mut witness = |space: crate::gpu::cp::Space, index: u32, sealed: u32| {
+            stats[ROOM_WITNESS_READS] += 1;
+            let same = port.live_reg(space, index) == sealed;
+            stats[ROOM_WITNESS_DIFFERS] += u64::from(!same);
+            same
+        };
+        if let Err(reason) = plan.open(&self.runs, &self.sh, &mut witness) { return Open::Refused(reason); }
         let claimed = match port.claim_rendering(&plan.uses(), writes) {
             Ok(claimed) => claimed,
             Err(Stopped::Refused(reason)) => return Open::Refused(reason),
@@ -230,17 +323,19 @@ impl Local {
         if claimed.begun { self.c3.rendering_begun += 1 } else { self.c3.rendering_reused += 1 }
         let (start, end, members) = (ordinals.start, ordinals.end, ordinals.len());
         let (words, handles) = (plan.words(), plan.handles());
-        let reserved = &mut self.room[ROOM_RESERVED];
+        let stats = &mut self.room;
         let result = part::preflight(tag, family, ordinals, claimed.identity,
             ClearState { substitutes_draw: false, pending: false }, &mut self.price, |_| {
                 let room = Room::reserve(claimed.identity, handles, members, words).map_err(Stopped::Refused)?;
-                *reserved += 1;
+                stats[ROOM_RESERVED] += 1;
+                stats[ROOM_WORDS_RESERVED] += words as u64;
                 Ok((port.identity(), Some(room)))
             });
         match result {
             Preflight::Prepared(prepared) => {
                 self.active = Some(Active { tag, prepared, plan, globals, writes, receipt: Arc::new(c3::NativePartReceipt::new(tag)),
-                    start, end, next: start, at_start, dirty: false, span_open: false, to: u64::MAX });
+                    start, end, next: start, at_start, dirty: false, span_open: false, to: u64::MAX,
+                    words, spent: 0, bound: None });
                 Open::Opened
             }
             Preflight::Refused(reason) => Open::Refused(reason),
@@ -258,6 +353,9 @@ impl Local {
     /// for each prefix. It records nothing, so it is safe after an executor stop.
     fn close_prefix(&mut self, port: &mut dyn C3Port, active: &mut Active) {
         if !std::mem::take(&mut active.dirty) { return; }
+        // The executor's binds are reset: the plan binds again at its next member.
+        active.bound = None;
+        active.plan.closed();
         self.price.phase(C2Phase::Close, |_| port.close_graphics());
         self.c3.binds_invalidated += 1;
     }
@@ -338,7 +436,11 @@ impl Local {
         let sh = self.sh.get(ordinal.wrapping_sub(active.start)).copied().unwrap_or([None; 2]);
         let (handles, words_left) = (active.plan.handles(), active.plan.words_left(end.saturating_sub(ordinal)));
         let cell = std::cell::RefCell::new(&mut *port);
-        let Active { prepared, plan, globals, writes, receipt: part_receipt, span_open, .. } = &mut active;
+        let Active { prepared, plan, globals, writes, receipt: part_receipt, span_open, bound, .. } = &mut active;
+        // The run this member is in (the plan's runs are the part's: the first one holds the first member).
+        let run = self.runs.partition_point(|run| run.first <= ordinal).saturating_sub(1);
+        // The arena words the plan's run opener pushed (only an opener is measured: a member of the bound run pushes none).
+        let mut measured = None;
         let span = &mut self.span;
         let span_parts = &mut self.spans[SPAN_PARTS];
         let route = prepared.issue(tag, ordinal, words, &mut self.price,
@@ -353,7 +455,7 @@ impl Local {
                 Ok(())
             },
             || claim_native(consumed),
-            |_, draw, _| {
+            |_, draw, price| {
                 let mut port = cell.borrow_mut();
                 if sh != [None; 2] { self.c3.sh_restores += 1; }
                 // The part's first issued member: the old core now skips its state packets, and the SH actions go through the record.
@@ -366,10 +468,17 @@ impl Local {
                 }
                 port.apply_sh(sh);
                 let mut made = receipt(part_receipt);
-                port.issue(*writes, &mut |cb| plan.emit(cb, draw),
+                port.issue(*writes, &mut |cb| {
+                    let opener = *bound != Some(run);
+                    let before = if opener { defer::native_snapshot().map(|snap| snap.words_len) } else { None };
+                    plan.emit(cb, ordinal, draw, price);
+                    *bound = Some(run);
+                    if let (Some(before), Some(now)) = (before, defer::native_snapshot()) { measured = Some(now.words_len.saturating_sub(before)); }
+                },
                     &mut |slot| if let Some(made) = made.take() { WitnessBatch::attach_c3(slot, made) });
             });
         drop(cell);
+        if let Some(words) = measured { self.note_words(&mut active, words); }
         match route {
             RuntimeRoute::Issued => {
                 active.next = ordinal + 1;
@@ -389,6 +498,14 @@ impl Local {
         }
         self.active = Some(active);
         route
+    }
+
+    /// A run opener pushed `words` arena words through the plan: counted, with the part of them past the reserve.
+    fn note_words(&mut self, active: &mut Active, words: usize) {
+        active.spent += words;
+        let over = active.spent.saturating_sub(active.words).min(words);
+        self.room[ROOM_WORDS_EMITTED] += words as u64;
+        self.room[ROOM_WORDS_OVER] += over as u64;
     }
 
     /// The decision for a part to be given back is forgotten, so the retaking recorder decides afresh.
@@ -571,11 +688,11 @@ impl Totals {
 
     /// The room decision census. Every part that reached it is refused by name before P3.
     fn render_room(&self, out: &mut String, label: &str, view: Option<u32>) {
-        let [parts, members, unheld, short, unknown, ops_sum, reserved, held, ops_max, words_max] =
+        let [parts, members, unheld, short, unknown, ops_sum, reserved, held, words_reserved, words_emitted, words_over, witness_reads, witness_differs, ops_max, words_max] =
             self.room.each_ref().map(|cell| cell.load(Relaxed));
         let closed: u64 = self.closing.iter().map(|row| row[0].load(Relaxed) + row[2].load(Relaxed)).sum();
         let view = view.map_or_else(|| "unavailable".to_owned(), |view| view.to_string());
-        let _ = writeln!(out, "NPASS C2W_ROOM label={label} view={view} parts={parts} members={members} unheld={unheld} room_short={short} room_unknown_p3={unknown} ops_need_max={ops_max} ops_need_sum={ops_sum} words_known_max={words_max} words_need=unavailable:p3_plan gap_allowance=0 reserved_parts={reserved} held_claims={held} closed_early={closed}");
+        let _ = writeln!(out, "NPASS C2W_ROOM label={label} view={view} parts={parts} members={members} unheld={unheld} room_short={short} room_unknown_p3={unknown} ops_need_max={ops_max} ops_need_sum={ops_sum} words_known_max={words_max} words_need=unavailable:p3_plan gap_allowance=0 reserved_parts={reserved} held_claims={held} closed_early={closed} words_reserved={words_reserved} words_emitted={words_emitted} words_over={words_over} witness_reads={witness_reads} witness_differs={witness_differs}");
     }
 
     /// The span census: parts whose state the old core skipped, and what it skipped and gave back.
@@ -759,7 +876,10 @@ fn decide_native<'a>(at: u64, to: u64, worker: bool, command: impl Recorder<'a>)
                     Ok(ShMember { record: words.0, rec_addr: sealed(member.base)?, index: sealed(run.index)?, inst_loc: sealed(run.instance)? })
                 };
                 let mut stage = |port: &mut dyn C3Port, record: &mut SpanRecord, sh: &[ShAction]| span_stage(&part, port, record, sh);
-                match local.open_native(port, part.tag, family, part.ordinals.clone(), member, Some(&mut stage), plan_for(&part),
+                // A part with no plan reads no run record: nothing is copied before there is a plan to open.
+                let plan = plan_for(&part);
+                if plan.is_some() { part.seal_runs(&mut local.runs); }
+                match local.open_native(port, part.tag, family, part.ordinals.clone(), member, Some(&mut stage), plan,
                     part_writes(hit.walk, mode), worker && first_command)
                 {
                     Open::Opened => {
@@ -886,7 +1006,8 @@ mod tests {
     };
 
     const TAG: Tag = Tag { slot: 7, serial: 4, recording: 3 };
-    const ID: Identity = Identity { batch: 1, command_buffer: 2, rendering: 3, target: 4 };
+    /// The command buffer is the one `CBS[0]` claims: the reserve holds the identity to the list it reserved in.
+    const ID: Identity = Identity { batch: 1, command_buffer: 0x61, rendering: 3, target: 4 };
     const CLEAR: ClearState = ClearState { substitutes_draw: false, pending: false };
     const FAMILY: Family = Family { rva: SHADOW_WALK, kind: 0, mask: 1, single_mask: true, draw_index: 0 };
 
@@ -1075,7 +1196,7 @@ mod tests {
         local.note_reserved();
         local.note_held();
         // A part that issues member 0, then finds its batch changed before member 1's claim.
-        defer::claim([vk::CommandBuffer::from_raw(0x81), vk::CommandBuffer::from_raw(0x82)]);
+        defer::claim(CBS.map(vk::CommandBuffer::from_raw));
         let room = part::Room::reserve(ID, 5, 3, 32).unwrap();
         let Preflight::Prepared(mut ready) =
             part::preflight(TAG, FAMILY, 0..3, ID, CLEAR, &mut local.price, |_| Ok((ID, Some(room))))
@@ -1099,7 +1220,7 @@ mod tests {
         out.clear();
         render(&mut out, "N", Some(6), 32, 1.0, Some(&score));
         let words = part::words_known(7);
-        assert_eq!(row(&out, "NPASS C2W_ROOM "), format!("NPASS C2W_ROOM label=N view=6 parts=4 members=19 unheld=2 room_short=1 room_unknown_p3=1 ops_need_max=121 ops_need_sum={} words_known_max={words} words_need=unavailable:p3_plan gap_allowance=0 reserved_parts=1 held_claims=1 closed_early=1",
+        assert_eq!(row(&out, "NPASS C2W_ROOM "), format!("NPASS C2W_ROOM label=N view=6 parts=4 members=19 unheld=2 room_short=1 room_unknown_p3=1 ops_need_max=121 ops_need_sum={} words_known_max={words} words_need=unavailable:p3_plan gap_allowance=0 reserved_parts=1 held_claims=1 closed_early=1 words_reserved=0 words_emitted=0 words_over=0 witness_reads=0 witness_differs=0",
             part::ops_need(3) + part::ops_need(5) + part::ops_need(7) + part::ops_need(4)));
         // Seven room reasons and three P7 reasons joined the 81 rows, then three depth decision reasons and six span reasons: one row for each reason, and the resolver names.
         assert_eq!(out.lines().filter(|line| line.starts_with("NPASS C2_REFUSE ")).count(), 100);
@@ -1132,13 +1253,22 @@ mod tests {
         closed: bool,
         /// The ends `bound_span` was given.
         bounds: Vec<u64>,
+        /// The live root pair registers (`ROOT_REGS`) as the CP holds them, and every register `live_reg` was asked for.
+        live: [u32; 2],
+        reg_reads: Vec<u32>,
     }
+
+    /// The registers of the root pair the fixture's plan witnesses, and what the live register holds for any other.
+    const ROOT_REGS: [u32; 2] = [0x90, 0x91];
+    const POISON: u32 = 0xDEAD_BEEF;
+    const ROOT_WORDS: [u32; 2] = [0x4200, 0x77];
 
     impl Rec {
         fn new() -> Self {
             Self { log: Vec::new(), globals: ShGlobals::default(), location: 0, identity: ID,
                 claim: Ok(part::Claimed { identity: ID, begun: true }), issued: Vec::new(), applied: Vec::new(),
-                spans: Vec::new(), broken: false, back: None, hand_backs: Vec::new(), closed: false, bounds: Vec::new() }
+                spans: Vec::new(), broken: false, back: None, hand_backs: Vec::new(), closed: false, bounds: Vec::new(),
+                live: ROOT_WORDS, reg_reads: Vec::new() }
         }
 
         fn count(&self, call: &str) -> usize { self.log.iter().filter(|&&entry| entry == call).count() }
@@ -1163,7 +1293,10 @@ mod tests {
         }
         fn close_graphics(&mut self) { self.log.push("close"); }
         fn open_span(&mut self, record: SpanRecord, at: u64) { self.log.push("open_span"); self.spans.push((record, at)); }
-        fn live_reg(&mut self, _: crate::gpu::cp::Space, _: u32) -> u32 { 0 }
+        fn live_reg(&mut self, _: crate::gpu::cp::Space, index: u32) -> u32 {
+            self.reg_reads.push(index);
+            ROOT_REGS.iter().position(|&reg| reg == index).map_or(POISON, |i| self.live[i])
+        }
         fn span_broken(&mut self) -> bool { self.broken }
         fn bound_span(&mut self, hi: u64) { self.log.push("bound_span"); self.bounds.push(hi); }
         fn hand_back(&mut self, end: bool) -> part::HandBack {
@@ -1193,19 +1326,78 @@ mod tests {
         fn hand_back(&mut self, _: bool) -> part::HandBack { panic!("hand_back") }
     }
 
+    type Shared<T> = std::rc::Rc<std::cell::RefCell<T>>;
+
+    /// A plan with no program. It opens over the sealed runs as the real one must (the root words by the guard
+    /// rule, each checked against the live register through the witness only) and, when `pushes` is not 0, pushes
+    /// that many arena words into the claimed list at each run opener, as `PartEmitter` does.
     struct Fake {
         writes: bool,
-        emitted: std::rc::Rc<std::cell::RefCell<Vec<Draw>>>,
+        emitted: Shared<Vec<Draw>>,
+        words: usize,
+        pushes: usize,
+        /// The words `open` built from the sealed values, and the first member of each run it saw.
+        built: Shared<Vec<u32>>,
+        firsts: Vec<usize>,
+        members: usize,
+        bound: Option<usize>,
+        /// Arena words pushed in all, and the closes it saw.
+        pushed: std::rc::Rc<Cell<usize>>,
+        closes: std::rc::Rc<Cell<usize>>,
+    }
+
+    impl Fake {
+        fn new(writes: bool, emitted: Shared<Vec<Draw>>) -> Self {
+            Self { writes, emitted, words: 96, pushes: 0, built: Default::default(), firsts: Vec::new(), members: 0, bound: None,
+                pushed: Default::default(), closes: Default::default() }
+        }
     }
 
     impl Plan for Fake {
-        fn words(&self) -> usize { 96 }
+        fn words(&self) -> usize { self.words }
         fn facts(&self, _: usize) -> ProgramFacts { ProgramFacts::UNKNOWN }
         fn writes_resource(&self) -> bool { self.writes }
         fn uses(&self) -> NativeUses<'_> { NativeUses::default() }
         fn handles(&self) -> u64 { 9 }
-        fn words_left(&self, left: usize) -> usize { 8 * left }
-        fn emit(&mut self, _: ash::vk::CommandBuffer, draw: Draw) { self.emitted.borrow_mut().push(draw); }
+        /// With pushes: the words of the openers still to come (the next member's too when it is one).
+        fn words_left(&self, left: usize) -> usize {
+            if self.pushes == 0 { return 8 * left; }
+            let at = self.firsts.first().map_or(0, |first| first + self.members).saturating_sub(left);
+            let run = self.firsts.partition_point(|&first| first <= at).saturating_sub(1);
+            let later = self.firsts.iter().filter(|&&first| first > at).count();
+            self.pushes * (later + usize::from(self.bound != Some(run)))
+        }
+        fn open(&mut self, runs: &[SealedRun], sh: &[ShAction],
+            witness: &mut dyn FnMut(crate::gpu::cp::Space, u32, u32) -> bool) -> Result<(), Refusal> {
+            self.firsts = runs.iter().map(|run| run.first).collect();
+            self.members = sh.len();
+            for run in runs {
+                if let Some(words) = run.root_words()? {
+                    for (reg, word) in ROOT_REGS.into_iter().zip(words) {
+                        if !witness(crate::gpu::cp::Space::Sh, reg, word) { return Err(Refusal::Root); }
+                        self.built.borrow_mut().push(word);
+                    }
+                }
+            }
+            Ok(())
+        }
+        fn emit(&mut self, _: ash::vk::CommandBuffer, ordinal: usize, draw: Draw, _: &mut C2Price) {
+            self.emitted.borrow_mut().push(draw);
+            let run = self.firsts.partition_point(|&first| first <= ordinal).saturating_sub(1);
+            if self.bound.replace(run) != Some(run) && self.pushes != 0 {
+                // A label of `8 * pushes - 1` bytes and its NUL fill exactly `pushes` arena words.
+                assert!(defer::label_begin(ash::vk::CommandBuffer::from_raw(CBS[0]), &"x".repeat(8 * self.pushes - 1)));
+                self.pushed.set(self.pushed.get() + self.pushes);
+            }
+        }
+        fn closed(&mut self) { self.bound = None; self.closes.set(self.closes.get() + 1); }
+    }
+
+    /// A consumed root fixture for the run starting at `first`.
+    fn sealed(first: usize) -> SealedRun {
+        let root = Root { address: 0x4200, words: ROOT_WORDS, guards: [Guard::Consumed, Guard::NotConsumed],
+            selection: Ok(1 << 1), destinations: [Some(1), Some(2)] };
+        SealedRun::new(first, &Run { root: Ok(root), ..Default::default() })
     }
 
     const CBS: [u64; 2] = [0x61, 0x62];
@@ -1217,7 +1409,9 @@ mod tests {
         let emitted = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let mut local = Local::new();
         local.sh = vec![[None, Some((0x91, 3))]; members];
-        let plan = Box::new(Fake { writes, emitted: emitted.clone() });
+        // Two runs when the part has two members or more: the second starts at its last member.
+        local.runs = [0, members.saturating_sub(1)].into_iter().take(members.min(2)).map(sealed).collect();
+        let plan = Box::new(Fake::new(writes, emitted.clone()));
         let globals = port.globals;
         let opened = local.claim_part(port, TAG, FAMILY, 0..members, plan, globals, [true, false], true);
         if writes { assert!(matches!(opened, Open::Refused(Refusal::StageWrites))); } else { assert!(matches!(opened, Open::Opened)); }
@@ -1263,6 +1457,201 @@ mod tests {
         let (local, _) = open(2, &mut port, true);
         assert!(local.active.is_none());
         assert_eq!(port.log, Vec::<&str>::new(), "a writing part claims nothing");
+        let _ = defer::release();
+    }
+
+    /// A two-member part over `runs`, the live root registers holding `live`: how `claim_part` ends, the port, the
+    /// local, and the words the plan built from the sealed values.
+    fn try_open(runs: Vec<SealedRun>, live: [u32; 2]) -> (Open, Rec, Local, Shared<Vec<u32>>) {
+        defer::claim(CBS.map(ash::vk::CommandBuffer::from_raw));
+        let mut port = Rec::new();
+        port.live = live;
+        let mut local = Local::new();
+        local.sh = vec![[None, None]; 2];
+        local.runs = runs;
+        let plan = Fake::new(false, Default::default());
+        let built = plan.built.clone();
+        let globals = port.globals;
+        let opened = local.claim_part(&mut port, TAG, FAMILY, 0..2, Box::new(plan), globals, [true, false], true);
+        let _ = defer::release();
+        (opened, port, local, built)
+    }
+
+    #[test]
+    fn c3_p7_open_refuses_by_name_before_the_claim_and_the_witness_never_supplies() {
+        let with_guards = |first, guards| {
+            let mut run = sealed(first);
+            run.root = run.root.map(|root| Root { guards, ..root });
+            run
+        };
+        // Sealed values that the live registers equal: the part opens, the plan built the sealed pair for each run and
+        // not one of the port's other answers (a poison word), and every witness read was counted, none different.
+        let (opened, port, local, built) = try_open(vec![sealed(0), sealed(1)], ROOT_WORDS);
+        assert!(matches!(opened, Open::Opened));
+        assert_eq!(*built.borrow(), [ROOT_WORDS, ROOT_WORDS].concat());
+        assert!(!built.borrow().contains(&POISON));
+        assert_eq!(port.reg_reads, [0x90, 0x91, 0x90, 0x91]);
+        assert_eq!((local.room[ROOM_WITNESS_READS], local.room[ROOM_WITNESS_DIFFERS]), (4, 0));
+        assert_eq!(port.count("claim_rendering"), 1);
+        // A live register that differs: the part is refused by the plan's name at the first difference, the witness
+        // counted two reads and one difference, the sealed word before it was built, and no claim was made.
+        let (opened, port, mismatch, built) = try_open(vec![sealed(0), sealed(1)], [ROOT_WORDS[0], POISON]);
+        assert!(matches!(opened, Open::Refused(Refusal::Root)));
+        let local = &mismatch;
+        assert_eq!(*built.borrow(), [ROOT_WORDS[0]]);
+        assert_eq!((local.room[ROOM_WITNESS_READS], local.room[ROOM_WITNESS_DIFFERS]), (2, 1));
+        assert_eq!(port.log, Vec::<&str>::new(), "no claim, no identity, no read of the port but the witness");
+        assert!(mismatch.active.is_none());
+        // The guard rule: a stale guard is `root_guard_disagrees` and an unread run `bind_unknown`, each before any
+        // witness read; a root nothing consumed gives the program no pair, so nothing is built or read.
+        let stale = [Guard::Stale, Guard::NotConsumed];
+        let (opened, port, local, _) = try_open(vec![sealed(0), with_guards(1, stale)], ROOT_WORDS);
+        assert!(matches!(opened, Open::Refused(Refusal::Root)));
+        assert_eq!((local.room[ROOM_WITNESS_READS], port.log.len()), (2, 0));
+        let (opened, port, local, _) = try_open(vec![SealedRun::new(0, &Run::default())], ROOT_WORDS);
+        assert!(matches!(opened, Open::Refused(Refusal::BindUnknown)));
+        assert_eq!((local.room[ROOM_WITNESS_READS], port.reg_reads.len(), port.log.len()), (0, 0, 0));
+        let (opened, port, local, built) = try_open(vec![with_guards(0, [Guard::NotConsumed; 2])], [POISON; 2]);
+        assert!(matches!(opened, Open::Opened));
+        assert!(built.borrow().is_empty());
+        assert_eq!((local.room[ROOM_WITNESS_READS], port.reg_reads.len()), (0, 0));
+        // The stage headers are carried as they were sealed: an unread one is `bind_unknown`, none is the plan's to refuse.
+        let unread = SealedRun::new(0, &Run::default());
+        assert_eq!(unread.header(0), Err(Refusal::BindUnknown));
+        assert_eq!(sealed(0).header(1), Err(Refusal::BindUnknown));
+        let seen = SealedRun { stages: [Ok(None); 2], ..sealed(0) };
+        assert_eq!((seen.header(0), seen.header(1)), (Ok(None), Ok(None)));
+        // The witness counters print in the room row.
+        let score = c3::Score::new(1, c3::Mode::Native);
+        score.fold(&mismatch);
+        let mut out = String::new();
+        render(&mut out, "N", Some(6), 32, 1.0, Some(&score));
+        assert!(row(&out, "NPASS C2W_ROOM ").ends_with("witness_reads=2 witness_differs=1"));
+    }
+
+    #[test]
+    fn c2w_room_counts_words_reserved_emitted_and_over_at_run_openers() {
+        const W: usize = 3;
+        let new = |n: usize| (0..n).map(|_| AtomicU8::new(0)).collect::<Vec<_>>();
+        defer::claim(CBS.map(ash::vk::CommandBuffer::from_raw));
+        let mut port = Rec::new();
+        let mut local = Local::new();
+        local.sh = vec![[None, None]; 3];
+        local.runs = vec![sealed(0), sealed(2)];
+        let mut plan = Fake::new(false, Default::default());
+        (plan.pushes, plan.words) = (W, 2 * W);
+        let (pushed, closes) = (plan.pushed.clone(), plan.closes.clone());
+        let globals = port.globals;
+        assert!(matches!(local.claim_part(&mut port, TAG, FAMILY, 0..3, Box::new(plan), globals, [true, false], true), Open::Opened));
+        let reserved = defer::native_snapshot().unwrap();
+        let bytes = new(3);
+        for member in 0..3 {
+            assert_eq!(step(&mut local, &mut port, member, &bytes[member]), RuntimeRoute::Issued);
+            // The list never grew: the capacities are the reserve's at each member.
+            let now = defer::native_snapshot().unwrap();
+            assert_eq!((now.ops_cap, now.words_cap), (reserved.ops_cap, reserved.words_cap), "member {member}");
+        }
+        assert!(bytes.iter().all(|byte| byte.load(Relaxed) == 0x11));
+        // Two openers (members 0 and 2) pushed `W` words each, the middle member none: reserved, emitted and the
+        // list's own growth agree, and nothing went past the reserve.
+        let room = local.room;
+        assert_eq!((room[ROOM_RESERVED], room[ROOM_HELD]), (1, 3));
+        assert_eq!((room[ROOM_WORDS_RESERVED], room[ROOM_WORDS_EMITTED], room[ROOM_WORDS_OVER]), (2 * W as u64, 2 * W as u64, 0));
+        assert_eq!(pushed.get(), 2 * W);
+        assert_eq!(defer::native_snapshot().unwrap().words_len - reserved.words_len, 2 * W);
+        assert_eq!(closes.get(), 1, "the part's close told the plan");
+        assert!(local.active.is_none());
+        // A part that has not been opened counts nothing: the row's words stay 0 for a no-plan part.
+        let _ = defer::release();
+
+        // Over: emitted words past the reserve count, the first `reserved` of them do not.
+        defer::claim(CBS.map(ash::vk::CommandBuffer::from_raw));
+        let mut port = Rec::new();
+        let mut local = Local::new();
+        local.sh = vec![[None, None]; 3];
+        let mut plan = Fake::new(false, Default::default());
+        plan.words = 5;
+        let globals = port.globals;
+        assert!(matches!(local.claim_part(&mut port, TAG, FAMILY, 0..3, Box::new(plan), globals, [true, false], true), Open::Opened));
+        let mut active = local.active.take().unwrap();
+        for (words, over) in [(2, 0), (3, 0), (1, 1), (4, 4)] {
+            let before = local.room[ROOM_WORDS_OVER];
+            local.note_words(&mut active, words);
+            assert_eq!(local.room[ROOM_WORDS_OVER] - before, over, "{words}");
+        }
+        assert_eq!((local.room[ROOM_WORDS_RESERVED], local.room[ROOM_WORDS_EMITTED], local.room[ROOM_WORDS_OVER]), (5, 10, 5));
+        let _ = defer::release();
+    }
+
+    #[test]
+    fn c3_p7_seal_runs_copies_one_entry_for_each_run_and_keeps_its_vec() {
+        let roots = [sealed(0).root, SealedRun::new(0, &Run { root: Err(Gap::Read), ..Default::default() }).root];
+        let (a, b) = (Run { root: roots[0], ..Default::default() }, Run { root: roots[1], ..Default::default() });
+        // Members 4..9 are in runs 7, 7, 8, 8, 9: three runs, each starting at its first member.
+        let at = |ordinal: usize| Some(match ordinal { 4 | 5 => (7, &a), 6 | 7 => (8, &b), _ => (9, &a) });
+        let mut out = Vec::new();
+        seal_runs(&mut out, 4..9, at);
+        assert_eq!(out.iter().map(|run| run.first).collect::<Vec<_>>(), [4, 6, 8]);
+        assert_eq!(out.iter().map(|run| run.root).collect::<Vec<_>>(), [roots[0], roots[1], roots[0]]);
+        // A member the walk does not hold has its own unread entry, which splits the run it was in.
+        seal_runs(&mut out, 4..8, |ordinal| (ordinal != 5).then(|| (7, &a)));
+        assert_eq!(out.iter().map(|run| (run.first, run.root.is_ok())).collect::<Vec<_>>(), [(4, true), (5, false), (6, true)]);
+        // The vec is reused: refilling it allocates nothing.
+        let cap = out.capacity();
+        for _ in 0..4 { seal_runs(&mut out, 4..9, at); }
+        assert_eq!(out.capacity(), cap);
+        // No members: no runs.
+        seal_runs(&mut out, 3..3, at);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn c3_p7_no_plan_reads_no_run_and_changes_no_row() {
+        // `plan_for` still gives none: the room step refuses by name, and nothing of P7 runs or counts.
+        let sealed_member = ShMember { record: [10, 4, 0, 0, 0], rec_addr: 0x10_0000_1000, index: (0x10_0000_2000, 100, 16), inst_loc: 0x90 };
+        let mut port = Rec::new();
+        let mut local = Local::new();
+        let route = local.open_native(&mut port, TAG, FAMILY, 0..3, |_| Ok(sealed_member), None, None, [true, false], true);
+        assert!(matches!(route, Open::Refused(Refusal::Unheld)));
+        assert_eq!(port.log, ["sh_globals"]);
+        assert!(port.reg_reads.is_empty() && local.runs.is_empty() && local.runs.capacity() == 0);
+        // Of the room slots only the room decision's own moved (parts, members, the ops sum and maximum, the words
+        // maximum): none of the new ones.
+        assert_eq!(local.room[ROOM_WORDS_RESERVED..=ROOM_WITNESS_DIFFERS], [0; 5]);
+        let score = c3::Score::new(1, c3::Mode::Native);
+        score.fold(&local);
+        let mut out = String::new();
+        render(&mut out, "N", Some(6), 32, 1.0, Some(&score));
+        let words = part::words_known(3);
+        assert_eq!(row(&out, "NPASS C2W_ROOM "), format!("NPASS C2W_ROOM label=N view=6 parts=1 members=3 unheld=1 room_short=0 room_unknown_p3=0 ops_need_max={} ops_need_sum={} words_known_max={words} words_need=unavailable:p3_plan gap_allowance=0 reserved_parts=0 held_claims=0 closed_early=0 words_reserved=0 words_emitted=0 words_over=0 witness_reads=0 witness_differs=0",
+            part::ops_need(3), part::ops_need(3)));
+        // One C2_REFUSE row for each refusal and the resolver names, as before: the cb check reuses `room_cb_changed`.
+        assert_eq!(out.lines().filter(|line| line.starts_with("NPASS C2_REFUSE ")).count(), 100);
+        let (_, port, local, _) = try_open(vec![sealed(0), sealed(1)], ROOT_WORDS);
+        assert_eq!(port.count("claim_rendering"), 1);
+        assert_eq!(local.room[ROOM_WITNESS_DIFFERS], 0);
+    }
+
+    #[test]
+    fn c3_p7_a_claimed_part_in_another_command_buffer_is_refused_by_the_reserve_before_any_member() {
+        // The claim the port made names a command buffer the thread's list is not for: `room_cb_changed`, no member
+        // claimed, nothing emitted, no span or SH write.
+        defer::claim(CBS.map(ash::vk::CommandBuffer::from_raw));
+        let mut port = Rec::new();
+        port.claim = Ok(part::Claimed { identity: Identity { command_buffer: 0x99, ..ID }, begun: true });
+        let mut local = Local::new();
+        local.sh = vec![[None, None]; 2];
+        local.runs = vec![sealed(0)];
+        let emitted: Shared<Vec<Draw>> = Default::default();
+        let globals = port.globals;
+        let opened = local.claim_part(&mut port, TAG, FAMILY, 0..2, Box::new(Fake::new(false, emitted.clone())), globals, [true, false], true);
+        assert!(matches!(opened, Open::Refused(Refusal::RoomCbChanged)));
+        assert!(local.active.is_none() && emitted.borrow().is_empty());
+        assert_eq!(local.room[ROOM_RESERVED], 0);
+        assert!(!port.log.contains(&"apply_sh") && !port.log.contains(&"issue"));
+        let consumed = AtomicU8::new(0);
+        assert_eq!(step(&mut local, &mut port, 0, &consumed), RuntimeRoute::Old);
+        assert_eq!(consumed.load(Relaxed), 0, "no member of a refused part is claimed");
         let _ = defer::release();
     }
 
@@ -1345,7 +1734,7 @@ mod tests {
         port.claim = Err(Stopped::GiveBack);
         defer::claim(CBS.map(ash::vk::CommandBuffer::from_raw));
         let mut local = Local::new();
-        let plan = Box::new(Fake { writes: false, emitted: Default::default() });
+        let plan = Box::new(Fake::new(false, Default::default()));
         let globals = port.globals;
         assert!(matches!(local.claim_part(&mut port, TAG, FAMILY, 0..2, plan, globals, [true, false], false), Open::GiveBack));
         local.retire(&mut port, Refusal::PartMoved);

@@ -485,6 +485,8 @@ macro_rules! tally {
             $(pub $name: u64,)+
             /// Guest reads of the part, the largest value is kept.
             pub reads_max: u64,
+            /// The cause the settled source gave when it refused this part (`order_gate`).
+            pub gate_cause: Option<&'static str>,
             pub open: Hist,
             pub read: Hist,
             pub by_refusal: ByRefusal,
@@ -511,6 +513,8 @@ macro_rules! tally {
             pub fn flush(&self) {
                 $(if self.$name != 0 { TOTALS.$name.fetch_add(self.$name, Relaxed); })+
                 TOTALS.reads_max.fetch_max(self.reads_max, Relaxed);
+                // One uncontended lock, and only for a part the settled source refused.
+                if let Some(cause) = self.gate_cause { *LAST_GATE_CAUSE.lock() = Some(cause); }
                 TOTALS.open.add(&self.open);
                 TOTALS.read.add(&self.read);
                 for (total, &count) in TOTALS.by_refusal.iter().zip(&self.by_refusal.0) {
@@ -530,6 +534,9 @@ tally!(
     forwarded, overlay_unknown, witness_reads, witness_refused, later_runs_refused, user_unsourced,
     instance_varies, armed_pages, order_moved, order_reread, order_gate, refused,
 );
+
+/// The cause of the last part the settled source refused, for the `order_gate_cause=` field of the row.
+static LAST_GATE_CAUSE: parking_lot::Mutex<Option<&'static str>> = parking_lot::Mutex::new(None);
 
 const REFUSALS: usize = Refusal::ALL.len();
 const BUCKETS: usize = 40;
@@ -612,6 +619,7 @@ pub(in crate::gpu::native_pass) fn render(out: &mut String, label: &str, armed: 
         let _ = write!(out, " {name}={value}");
     }
     let _ = write!(out, " settle_source={}", super::store_client::SETTLE_SOURCE);
+    let _ = write!(out, " order_gate_cause={}", LAST_GATE_CAUSE.lock().unwrap_or("-"));
     let _ = write!(out, " reads_per_part_max={}", TOTALS.reads_max.load(Relaxed));
     for (name, hist) in [("open", &TOTALS.open), ("read", &TOTALS.read)] {
         let (median, max) = hist.median_max();

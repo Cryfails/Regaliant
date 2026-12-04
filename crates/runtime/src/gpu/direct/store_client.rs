@@ -451,7 +451,33 @@ const PIXEL_USER_DATA: u32 = 0x0C;
 /// The settled check of a part's reads (`Exec::settled` once R-RES merges it): called once, after
 /// the last read.
 pub(in crate::gpu::native_pass) trait Settle {
+    /// Called once per part, before the first guest read (`evaluate`). Nothing is read here.
+    fn begin(&mut self) {}
     fn settled(&mut self, mem: &mut dyn GuestWords, log: &ReadLog, tally: &mut Tally) -> Result<(), Refusal>;
+}
+
+/// What a part's span is: one point, or a run of packets. Passed to the settled query unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_pass) enum SpanKind {
+    Point,
+    Packets,
+}
+
+/// The opaque epoch a settled source hands out before a part's first guest read, and takes back after
+/// its last. A stand-in for R-RES's `settle_epoch()` value: Copy, and `!Send` (it is only good on the
+/// thread that took it). The stamp means whatever the source says; nothing here reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_pass) struct SettleEpoch {
+    /// Read only by a source (tests, and R-RES's once it plugs in).
+    #[allow(dead_code)]
+    stamp: u64,
+    thread: std::marker::PhantomData<*const ()>,
+}
+
+impl SettleEpoch {
+    pub(in crate::gpu::native_pass) fn new(stamp: u64) -> Self {
+        Self { stamp, thread: std::marker::PhantomData }
+    }
 }
 
 /// What a settled source answers about a part's logged ranges.
@@ -459,18 +485,22 @@ pub(in crate::gpu::native_pass) trait Settle {
 pub(in crate::gpu::native_pass) enum Settled {
     /// No GPU-ordered write to these ranges is pending: the values read are the ones the PS5 would see.
     Proven,
-    /// Not proven. The part refuses `bind_unknown`, counted `order_gate`.
-    Unknown,
+    /// Not proven, for the named cause (a stable short name). The part refuses `bind_unknown`, counted
+    /// `order_gate`; the last cause is on the `C2_WORDS` row as `order_gate_cause=`.
+    Unknown(&'static str),
 }
 
 /// Transitional settle source: R-RES settled query.
 ///
-/// The one seam through which a part's guest reads become values. Ranges in (every range the part read,
-/// with the bytes seen), `Proven` or `Unknown` out. R-RES's settled query (with its pre-read epoch) plugs
-/// in here; until it exists the only implementation, `NoSettleSource`, answers `Unknown`, so every part
-/// that needs a guest read refuses and no value from a guest read leaves `evaluate_part`.
+/// The one seam through which a part's guest reads become values. `settle_epoch` is taken once, before
+/// the part's first guest read; `settled` is asked once, after its last, with every range the part read
+/// (with the bytes seen), the span kind and that epoch: `Proven` or `Unknown(cause)` out. R-RES's
+/// settled query plugs in here; until it exists the only implementation, `NoSettleSource`, answers
+/// `Unknown("none")`, so every part that needs a guest read refuses and no value from a guest read
+/// leaves `evaluate_part`.
 pub(in crate::gpu::native_pass) trait SettleSource {
-    fn settled(&mut self, log: &ReadLog) -> Settled;
+    fn settle_epoch(&mut self) -> SettleEpoch;
+    fn settled(&mut self, log: &ReadLog, span: SpanKind, epoch: &SettleEpoch) -> Settled;
 }
 
 /// The only production settle source today: nothing can prove a range settled.
@@ -480,20 +510,45 @@ struct NoSettleSource;
 pub(in crate::gpu::native_pass) const SETTLE_SOURCE: &str = "none";
 
 impl SettleSource for NoSettleSource {
-    fn settled(&mut self, _log: &ReadLog) -> Settled { Settled::Unknown }
+    fn settle_epoch(&mut self) -> SettleEpoch { SettleEpoch::new(0) }
+
+    fn settled(&mut self, _log: &ReadLog, _span: SpanKind, _epoch: &SettleEpoch) -> Settled { Settled::Unknown("none") }
 }
 
-/// The settle step: asks the settled source first. `Unknown` refuses `bind_unknown`, counted
-/// `order_gate`. Only after `Proven` does `ReRead` run. A part that logged no read has nothing to settle.
-struct Gate<'a>(&'a mut dyn SettleSource);
+/// The cause named when a part reached the settle step with no epoch (a bug in the caller): it refuses.
+const NO_EPOCH: &str = "no_epoch";
+
+/// The settle step: takes the source's epoch at `begin`, and asks it first at the end. `Unknown`
+/// refuses `bind_unknown`, counted `order_gate`, with the cause kept for the row. Only after `Proven`
+/// does `ReRead` run. A part that logged no read has nothing to settle.
+struct Gate<'a> {
+    source: &'a mut dyn SettleSource,
+    span: SpanKind,
+    epoch: Option<SettleEpoch>,
+}
+
+impl<'a> Gate<'a> {
+    fn new(source: &'a mut dyn SettleSource, span: SpanKind) -> Self {
+        Self { source, span, epoch: None }
+    }
+}
 
 impl Settle for Gate<'_> {
+    fn begin(&mut self) {
+        self.epoch = Some(self.source.settle_epoch());
+    }
+
     fn settled(&mut self, mem: &mut dyn GuestWords, log: &ReadLog, tally: &mut Tally) -> Result<(), Refusal> {
         if log.len() == 0 { return Ok(()); }
-        match self.0.settled(log) {
+        let answer = match self.epoch.take() {
+            Some(epoch) => self.source.settled(log, self.span, &epoch),
+            None => Settled::Unknown(NO_EPOCH),
+        };
+        match answer {
             Settled::Proven => ReRead.settled(mem, log, tally),
-            Settled::Unknown => {
+            Settled::Unknown(cause) => {
                 tally.order_gate += 1;
+                tally.gate_cause = Some(cause);
                 Err(Refusal::BindUnknown)
             }
         }
@@ -534,12 +589,12 @@ impl Settle for ReRead {
 /// member's SH action from the part's first member: it must agree with the draw words, and gives no
 /// value. Any refusal leaves `out` empty.
 pub(in crate::gpu::native_pass) fn evaluate_part(
-    out: &mut PartWords, runs: &[RunInput<'_>], sh: &[ShAction], starts: &[u32],
+    out: &mut PartWords, runs: &[RunInput<'_>], sh: &[ShAction], starts: &[u32], span: SpanKind,
     witness: &mut dyn FnMut(Space, u32, u32) -> bool,
 ) -> Result<(), Refusal> {
     let begin = crate::gpu::flightrec::now();
     let mut tally = Tally::default();
-    let result = evaluate(out, runs, sh, starts, witness, &mut Guest::new(), &mut Gate(&mut NoSettleSource), &mut tally);
+    let result = evaluate(out, runs, sh, starts, witness, &mut Guest::new(), &mut Gate::new(&mut NoSettleSource, span), &mut tally);
     tally.parts = 1;
     tally.runs = runs.len() as u64;
     tally.reads_max = tally.guest_reads + tally.slot_reads;
@@ -554,6 +609,8 @@ fn evaluate(
     tally: &mut Tally,
 ) -> Result<(), Refusal> {
     out.clear();
+    // The settled source's epoch is taken here, before the first guest read of the part.
+    settle.begin();
     let result = open_words(out, runs, sh, starts, witness, mem, settle, tally);
     if let Err(reason) = result {
         out.clear();
@@ -1110,16 +1167,18 @@ mod word_tests {
     struct Proven;
 
     impl SettleSource for Proven {
-        fn settled(&mut self, _log: &ReadLog) -> Settled { Settled::Proven }
+        fn settle_epoch(&mut self) -> SettleEpoch { SettleEpoch::new(0) }
+        fn settled(&mut self, _log: &ReadLog, _span: SpanKind, _epoch: &SettleEpoch) -> Settled { Settled::Proven }
     }
 
     /// A settled source that records what it was asked and answers `Unknown`.
     struct Asked(usize);
 
     impl SettleSource for Asked {
-        fn settled(&mut self, log: &ReadLog) -> Settled {
+        fn settle_epoch(&mut self) -> SettleEpoch { SettleEpoch::new(0) }
+        fn settled(&mut self, log: &ReadLog, _span: SpanKind, _epoch: &SettleEpoch) -> Settled {
             self.0 += log.len();
-            Settled::Unknown
+            Settled::Unknown("asked")
         }
     }
 
@@ -1127,7 +1186,7 @@ mod word_tests {
         let mut words = PartWords::default();
         let mut tally = Tally::default();
         let result = evaluate(&mut words, runs, sh, starts, &mut |space, index, want| regs.equals(space, index, want),
-            &mut memory, &mut Gate(&mut Proven), &mut tally);
+            &mut memory, &mut Gate::new(&mut Proven, SpanKind::Packets), &mut tally);
         Opened { result, words, tally, memory, asked: regs.asked.get() }
     }
 
@@ -1238,7 +1297,7 @@ mod word_tests {
         let mut words = PartWords::default();
         let mut tally = Tally::default();
         let result = evaluate(&mut words, &[vertex_only(&lowered)], &[NO_SH], &[START], &mut |_, _, _| true,
-            &mut Gone(memory(), 0), &mut Gate(&mut Proven), &mut tally);
+            &mut Gone(memory(), 0), &mut Gate::new(&mut Proven, SpanKind::Packets), &mut tally);
         assert_eq!((result, tally.order_reread, tally.order_moved), (Err(Refusal::BindUnknown), 1, 0));
     }
 
@@ -1251,7 +1310,7 @@ mod word_tests {
             let mut memory = memory();
             let regs = Regs::new(registers());
             let result = evaluate(&mut words, &[vertex_only(&lowered)], &[NO_SH], &[START],
-                &mut |space, index, want| regs.equals(space, index, want), &mut memory, &mut Gate(source), &mut tally);
+                &mut |space, index, want| regs.equals(space, index, want), &mut memory, &mut Gate::new(source, SpanKind::Packets), &mut tally);
             (result, words, tally, memory.copies)
         };
         // The production source answers Unknown: the part refuses, no value leaves, nothing is read again.
@@ -1259,7 +1318,7 @@ mod word_tests {
         assert_eq!(result, Err(Refusal::BindUnknown));
         assert_eq!((words.stage_count(), words.reads.len()), (0, 0));
         assert_eq!((tally.order_gate, tally.order_moved, tally.order_reread, tally.settle_calls, tally.refused), (1, 0, 0, 0, 1));
-        assert_eq!(copies, 2 + 7);
+        assert_eq!((tally.gate_cause, copies), (Some("none"), 2 + 7));
         // Asked once, with every range the part read.
         let mut asked = Asked(0);
         assert_eq!(part(&mut asked).0, Err(Refusal::BindUnknown));
@@ -1281,8 +1340,104 @@ mod word_tests {
         let mut empty = Asked(0);
         let mut tally = Tally::default();
         let log = ReadLog::default();
-        assert_eq!(Gate(&mut empty).settled(&mut memory(), &log, &mut tally), Ok(()));
-        assert_eq!((empty.0, tally.order_gate, tally.settle_calls, tally.refused), (0, 0, 0, 0));
+        assert_eq!(Gate::new(&mut empty, SpanKind::Point).settled(&mut memory(), &log, &mut tally), Ok(()));
+        assert_eq!((empty.0, tally.order_gate, tally.settle_calls, tally.refused, tally.gate_cause), (0, 0, 0, 0, None));
+    }
+
+    /// One shared event list: the source and the memory both write to it, in the order things happen.
+    type Events = std::rc::Rc<std::cell::RefCell<Vec<&'static str>>>;
+
+    /// Records the guest reads (and re-reads) made through it.
+    struct Reading(Memory, Events);
+
+    impl GuestWords for Reading {
+        fn copy(&mut self, address: u64, out: &mut [u8]) -> Result<(), GuestCopyError> {
+            self.1.borrow_mut().push("read");
+            self.0.copy(address, out)
+        }
+        fn forwarded(&mut self, address: u64, guest: u32) -> PacketWord { self.0.forwarded(address, guest) }
+    }
+
+    /// A recording source: the epoch it hands out, what `settled` was given, and the order of events.
+    struct Recording {
+        events: Events,
+        span: Option<SpanKind>,
+        ranges: Option<usize>,
+        epoch: Option<SettleEpoch>,
+        answer: Settled,
+    }
+
+    impl SettleSource for Recording {
+        fn settle_epoch(&mut self) -> SettleEpoch {
+            self.events.borrow_mut().push("epoch");
+            SettleEpoch::new(77)
+        }
+        fn settled(&mut self, log: &ReadLog, span: SpanKind, epoch: &SettleEpoch) -> Settled {
+            self.events.borrow_mut().push("settled");
+            (self.span, self.ranges, self.epoch) = (Some(span), Some(log.len()), Some(*epoch));
+            self.answer
+        }
+    }
+
+    #[test]
+    fn the_epoch_is_taken_before_the_first_read_and_settled_is_asked_after_the_last() {
+        let lowered = family::lowered();
+        let events = Events::default();
+        let mut source = Recording { events: events.clone(), span: None, ranges: None, epoch: None, answer: Settled::Proven };
+        let mut words = PartWords::default();
+        let mut tally = Tally::default();
+        let regs = Regs::new(registers());
+        let mut reading = Reading(memory(), events.clone());
+        let result = evaluate(&mut words, &[vertex_only(&lowered)], &[NO_SH], &[START],
+            &mut |space, index, want| regs.equals(space, index, want), &mut reading,
+            &mut Gate::new(&mut source, SpanKind::Packets), &mut tally);
+        assert_eq!(result, Ok(()));
+        // The epoch first, then the part's 9 reads (2 slot reads and 7), then one settled call, and only
+        // then the re-read of the 9 ranges that Proven lets run.
+        let mut want = vec!["epoch"];
+        want.extend(std::iter::repeat("read").take(9));
+        want.push("settled");
+        want.extend(std::iter::repeat("read").take(9));
+        assert_eq!(*events.borrow(), want);
+        // It was given the whole log, the span kind of the part and the very epoch it handed out.
+        assert_eq!((source.span, source.ranges, source.epoch), (Some(SpanKind::Packets), Some(9), Some(SettleEpoch::new(77))));
+        assert_eq!(tally.gate_cause, None);
+        // A part that refuses before its last read never asks: the epoch is taken, `settled` is not.
+        let refused = Events::default();
+        let mut source = Recording { events: refused.clone(), span: None, ranges: None, epoch: None, answer: Settled::Proven };
+        let mut tally = Tally::default();
+        let mut reading = Reading(memory(), refused.clone());
+        let result = evaluate(&mut words, &[vertex_only(&lowered)], &[NO_SH], &[START], &mut |_, _, _| false, &mut reading,
+            &mut Gate::new(&mut source, SpanKind::Point), &mut tally);
+        assert!(result.is_err());
+        assert_eq!(refused.borrow().first(), Some(&"epoch"));
+        assert!(!refused.borrow().contains(&"settled"));
+    }
+
+    #[test]
+    fn the_cause_of_an_unknown_answer_is_kept_by_name() {
+        let lowered = family::lowered();
+        let events = Events::default();
+        let mut source = Recording { events: events.clone(), span: None, ranges: None, epoch: None, answer: Settled::Unknown("pending_write") };
+        let mut words = PartWords::default();
+        let mut tally = Tally::default();
+        let regs = Regs::new(registers());
+        let mut reading = Reading(memory(), events.clone());
+        let result = evaluate(&mut words, &[vertex_only(&lowered)], &[NO_SH], &[START],
+            &mut |space, index, want| regs.equals(space, index, want), &mut reading,
+            &mut Gate::new(&mut source, SpanKind::Point), &mut tally);
+        // Refused with the cause; no re-read ran (the 9 reads are all there were).
+        assert_eq!((result, tally.order_gate, tally.gate_cause), (Err(Refusal::BindUnknown), 1, Some("pending_write")));
+        assert_eq!(events.borrow().iter().filter(|&&event| event == "read").count(), 9);
+        assert_eq!(source.span, Some(SpanKind::Point));
+        // A gate that never had its epoch taken refuses by its own name rather than ask.
+        // (`open_words` skips `begin`, which `evaluate` calls.)
+        let mut words = PartWords::default();
+        let mut tally = Tally::default();
+        let result = open_words(&mut words, &[vertex_only(&lowered)], &[NO_SH], &[START],
+            &mut |space, index, want| regs.equals(space, index, want), &mut reading,
+            &mut Gate::new(&mut source, SpanKind::Point), &mut tally);
+        assert_eq!((result, tally.order_gate, tally.gate_cause), (Err(Refusal::BindUnknown), 1, Some("no_epoch")));
     }
 
     #[test]
@@ -1465,12 +1620,21 @@ mod word_tests {
         assert!(before.contains(" refused=0 ") && before.contains(" bind_read=0") && before.trim_end().ends_with("refused_other=0"), "{before}");
         // The gate and its source are on the row: the count is zero, the source is the production one.
         assert!(before.contains(" order_gate=0 ") && before.contains(" settle_source=none "), "{before}");
+        assert!(before.contains(" order_gate_cause=- "), "{before}");
         // One open that refuses (no runs) is one part and one refusal, counted by name.
         let mut words = PartWords::default();
-        assert_eq!(evaluate_part(&mut words, &[], &[], &[], &mut |_, _, _| panic!("no register is asked")), Err(Refusal::ProgramInterface));
+        assert_eq!(evaluate_part(&mut words, &[], &[], &[], SpanKind::Packets, &mut |_, _, _| panic!("no register is asked")), Err(Refusal::ProgramInterface));
         let after = row();
         assert!(after.contains(" parts=1 runs=0 ") && after.contains(" refused=1 ") && after.contains(" program_interface=1 "), "{after}");
         assert!(after.contains(" witness_reads=0 ") && after.contains(" settle_calls=0 "), "{after}");
+        // A part the settled source refused puts its cause name on the row, and the last one wins. Only
+        // this test reads the totals, so it is the one place a tally is flushed by hand.
+        let gated = Tally { order_gate: 1, gate_cause: Some("pending_write"), ..Tally::default() };
+        gated.flush();
+        let gated = row();
+        assert!(gated.contains(" order_gate=1 ") && gated.contains(" order_gate_cause=pending_write "), "{gated}");
+        Tally { gate_cause: Some("none"), ..Tally::default() }.flush();
+        assert!(row().contains(" order_gate_cause=none "));
     }
 
 }

@@ -759,7 +759,24 @@ fn span_stage(part: &Part<'_>, port: &mut dyn C3Port, record: &mut SpanRecord, s
     };
     let memory = Memory::current().with_legacy(part.walk.legacy_reads);
     span::stage(record, watched, part.ordinals.len(), &member, sh, &mut |space, index| port.live_reg(space, index),
-        &mut |start, end, visit| hash_span_words(&memory, start, end, |at, word| visit(at, word)).is_ok())
+        &mut |start, end, visit| read_span_words(&memory, start, end, visit))
+}
+
+/// The span's words `[start, end)` in order, in 4 KiB copies, until `visit` answers false (the refusal is set:
+/// no more is copied). No hash: staging never read it. False: the bounds are not whole words or a copy failed.
+fn read_span_words(memory: &Memory, start: u64, end: u64, visit: &mut dyn FnMut(u64, u32) -> bool) -> bool {
+    if start >= end || (start | end) & 3 != 0 { return false; }
+    let mut bytes = [0; 4096];
+    let mut at = start;
+    while at < end {
+        let n = (end - at).min(bytes.len() as u64) as usize;
+        if memory.copy(at, &mut bytes[..n]).is_err() { return false; }
+        for (i, word) in bytes[..n].chunks_exact(4).enumerate() {
+            if !visit(at + i as u64 * 4, u32::from_le_bytes([word[0], word[1], word[2], word[3]])) { return true; }
+        }
+        at += n as u64;
+    }
+    true
 }
 
 /// A sealed value the SH decision needs: unread, the part's SH action is not decided.
@@ -1451,6 +1468,7 @@ mod tests {
     #[test]
     fn d1_keys_count_in_scope_legacy_only_when_armed_and_fold_into_the_row() {
         use counts::{key, arm_keys, legacy_key, note_key, take_keys};
+        let _arm = counts::ARM_TEST.lock();
         let _ = take_keys();
         arm_keys(false);
         // Out of scope, armed or not: nothing.
@@ -1480,6 +1498,7 @@ mod tests {
     #[test]
     fn d1_keys_row_prints_the_cells_and_the_scopes() {
         use counts::{key, note_key};
+        let _arm = counts::ARM_TEST.lock();
         let _ = counts::take_keys();
         let score = c3::Score::new(1, c3::Mode::Native);
         let mut out = String::new();

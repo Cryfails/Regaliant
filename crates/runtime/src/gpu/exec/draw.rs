@@ -1213,6 +1213,7 @@ thread_local! {
 /// The pipeline key, its map key (the state hash) and push mode of stages' translations with
 /// `state` (what the draws look up).
 fn gfx_key_of(vs: StageTr, ps: Option<StageTr>, state: &GfxState) -> (GfxKey, u64, bool) {
+    crate::gpu::native_pass::direct::counts::legacy_key();
     let key = GfxKey::from_state(
         GfxStageKey { translation: vs.0.key, io_mask: vs.0.out.param_mask },
         ps.map(|p| GfxStageKey { translation: p.0.key, io_mask: p.0.out.in_mask }),
@@ -1306,6 +1307,7 @@ pub static GFX_FLIGHT_WAITS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 pub static GFX_FIRST_USES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 fn gfx_known(hkey: u64) -> bool {
+    crate::gpu::native_pass::direct::counts::legacy_key();
     gfx_pipe(hkey).is_some() || GFX_FLIGHTS.lock().as_ref().is_some_and(|m| m.contains_key(&hkey))
 }
 
@@ -1781,6 +1783,7 @@ fn async_gfx_worker() {
 }
 
 fn gfx_pipe_with(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, push_mode: bool, created: &std::cell::Cell<bool>) -> Result<Pipe, String> {
+    crate::gpu::native_pass::direct::counts::legacy_key();
     if let Some(x) = gfx_pipe(hkey) {
         return Ok(x);
     }
@@ -2841,6 +2844,7 @@ impl Exec {
         bounds: &[super::Bound], vs_addr: u64, ps_addr: u64, ps: Option<&Prepared>, a: &DrawArgs,
         depth_use: DepthUse, has_expectation: bool,
     ) -> bool {
+        crate::gpu::native_pass::direct::counts::legacy_key();
         let DepthUse { z_write, s_write, clear_z, clear_s } = depth_use;
         // Rendering instance: reuse it while the attachments stay the same
         // and no attachment is both written and sampled in it (Vulkan's
@@ -3010,6 +3014,7 @@ impl Exec {
     /// own refusals. A target the image cache cannot give is the last refusal, and only then is it
     /// reported. Then the old `ensure_rendering` takes the instance.
     pub(in crate::gpu) fn claim_native_rendering(&mut self, cp: &Cp, uses: &NativeUses<'_>, writes: [bool; 2]) -> Result<Claimed, Stopped> {
+        crate::gpu::native_pass::direct::counts::legacy_key();
         let refuse = |why| Err(Stopped::Refused(why));
         let reg = |r: u32| ctx_reg(cp, r);
         // No colour target: the live colour registers of the old body give none.
@@ -6439,5 +6444,35 @@ mod native_pass_lower_draw_tests {
         dc = DynCache::default();
         dc.pipeline = handle;
         assert_eq!(dc.inherited_pipeline(7, 9), None);
+    }
+}
+
+/// D1_KEYS: the old core's lookup entries (`pipe_lookup`, `gfx_known`) reach `legacy_key`: counted in a native
+/// scope of an armed window, nothing unarmed or outside a scope. Their hooks are the same line.
+#[cfg(test)]
+mod legacy_key_entry_tests {
+    use super::*;
+    use crate::gpu::native_pass::direct::counts::{self, KeyScope, key};
+
+    #[test]
+    fn old_core_lookup_entries_count_in_the_legacy_cell_only_when_armed_in_a_scope() {
+        static EMPTY: Mutex<Option<HashMap<u64, PipeEntry>>> = Mutex::new(None);
+        let _arm = counts::ARM_TEST.lock();
+        let _ = counts::take_keys();
+        let entries = || {
+            assert!(!gfx_known(0xD1_0001));
+            assert!(super::super::pipe_lookup(&EMPTY, true, 0xD1_0002, |_| {}).is_none());
+        };
+        // Unarmed, in a scope: 0. Armed, out of scope: 0.
+        counts::arm_keys(false);
+        { let _scope = KeyScope::enter(); entries(); }
+        counts::arm_keys(true);
+        entries();
+        assert_eq!(counts::take_keys(), ([0; key::GROUPS], 0));
+        // Armed, in a scope: one for each entry call, in no other cell.
+        { let _scope = KeyScope::enter(); entries(); }
+        counts::arm_keys(false);
+        let (cells, scopes) = counts::take_keys();
+        assert_eq!((cells[key::LEGACY], cells.iter().sum::<u64>(), scopes), (2, 2, 0));
     }
 }

@@ -1662,6 +1662,7 @@ thread_local! {
 /// takes it from the map (`pipeuse::note`).
 #[inline]
 fn pipe_lookup(map: &Mutex<Option<HashMap<u64, PipeEntry>>>, gfx: bool, key: u64, noted: fn(u64)) -> Option<Pipe> {
+    crate::gpu::native_pass::direct::counts::legacy_key();
     let pgen = PIPES_GEN.load(Ordering::Acquire);
     let now = flip_now();
     let slot = ((key ^ gfx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - PIPE_TL_SLOTS.trailing_zeros())) as usize;

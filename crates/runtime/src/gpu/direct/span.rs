@@ -351,12 +351,14 @@ impl Parse<'_> {
         None
     }
 
-    fn visit(&mut self, at: u64, word: u32) {
-        if self.err.is_some() { return; }
+    /// One word of the span. False once a refusal is set: the reader stops there and reads nothing more.
+    fn visit(&mut self, at: u64, word: u32) -> bool {
+        if self.err.is_some() { return false; }
         match self.pkt {
             None => self.header(at, word),
             Some(_) => self.payload(word),
         }
+        self.err.is_none()
     }
 
     fn header(&mut self, at: u64, word: u32) {
@@ -481,12 +483,13 @@ impl Parse<'_> {
 
 /// Builds `record` for a part of `members` members whose first DRAW starts the span. `member`
 /// gives each member's address and sealed values, `sh` its SH action, `reg` reads the live
-/// context, and `words` reads the span's bytes `[start, end)` word by word (false: a read failed).
+/// context, and `words` reads the span's bytes `[start, end)` word by word (false: a read failed). The
+/// reader stops at the first word its `visit` answers false to (a refusal is set) and reads no more.
 /// Nothing is read before `watched` (the packet walks gate): a skip the observers cannot see is
 /// refused. On any refusal the record is empty again.
 pub(in crate::gpu) fn stage(
     record: &mut SpanRecord, watched: bool, members: usize, member: &dyn Fn(usize) -> StageMember, sh: &[ShAction],
-    reg: &mut dyn FnMut(Space, u32) -> u32, words: &mut dyn FnMut(u64, u64, &mut dyn FnMut(u64, u32)) -> bool,
+    reg: &mut dyn FnMut(Space, u32) -> u32, words: &mut dyn FnMut(u64, u64, &mut dyn FnMut(u64, u32) -> bool) -> bool,
 ) -> Result<(), Stop> {
     record.clear();
     if !watched { return Err(Stop { reason: Refusal::SpanUnwatched, what: None }); }
@@ -667,6 +670,32 @@ mod tests {
             &mut |_, _, _| panic!("read"));
         assert!(one.is_ok());
         assert_eq!((record.lo, record.hi, record.ops().len()), (0x2014, 0x2000, 1));
+    }
+
+    #[test]
+    fn span_stage_stops_reading_at_the_first_refusal_and_names_the_same_one() {
+        // A refusal on the first packet, then a long tail: the reader that honours `visit` ends there.
+        let tail: Vec<Vec<u32>> = (0..64).map(|i| set(op::SET_CONTEXT_REG, 0x200 + i, &[0])).collect();
+        let mut packets = vec![set(op::SET_CONTEXT_REG, 0x123, &[1])];
+        packets.extend(tail);
+        let bad = layout(&packets, &[]);
+        let mut record = SpanRecord::default();
+        let mut stopping = 0usize;
+        let stop = stage(&mut record, true, 3, &members(bad.draws), &SH, &mut |_, _| 0, &mut |start, end, visit| {
+            for &(at, word) in bad.words.iter().filter(|(at, _)| (start..end).contains(at)) { stopping += 1; if !visit(at, word) { break; } }
+            true
+        }).unwrap_err();
+        let mut reading_all = 0usize;
+        let all = stage(&mut record, true, 3, &members(bad.draws), &SH, &mut |_, _| 0, &mut |start, end, visit| {
+            for &(at, word) in bad.words.iter().filter(|(at, _)| (start..end).contains(at)) { reading_all += 1; visit(at, word); }
+            true
+        }).unwrap_err();
+        // The same refusal either way; the stopping reader saw only the packet that refused (its header and 2 words), not the tail.
+        assert_eq!((stop.reason, stop.what), (all.reason, all.what));
+        assert_eq!(stop.reason, Refusal::SpanStateUnowned);
+        assert!(stopping <= 3, "read {stopping} words past the refusal");
+        assert!(reading_all > 64 && stopping < reading_all);
+        assert!(!record.staged());
     }
 
     #[test]

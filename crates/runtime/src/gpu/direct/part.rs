@@ -11,14 +11,16 @@ use crate::gpu::vk::defer::{self, RoomError, RoomSnap};
 pub(in crate::gpu::native_pass) use super::draw::Draw;
 
 macro_rules! refusals {
-    ($($variant:ident => $name:literal),+ $(,)?) => {
+    ($($variant:ident => $name:literal),+; $c2:ident => $c2_name:literal $(,)?) => {
         #[derive(Clone, Copy, Debug, Eq, PartialEq)]
         #[repr(usize)]
-        pub(in crate::gpu) enum Refusal { $($variant),+ }
+        pub(in crate::gpu) enum Refusal { $($variant),+, $c2 }
         impl Refusal {
+            /// The shared refusal rows. C2-W also has its seal witness.
             pub(in crate::gpu::native_pass) const ALL: &[Self] = &[$(Self::$variant),+];
+            pub(in crate::gpu::native_pass) const C2_ALL: &[Self] = &[$(Self::$variant),+, Self::$c2];
             pub(in crate::gpu::native_pass) const fn name(self) -> &'static str {
-                match self { $(Self::$variant => $name),+ }
+                match self { $(Self::$variant => $name),+, Self::$c2 => $c2_name }
             }
         }
     };
@@ -48,7 +50,8 @@ refusals! {
     ShActionUnknown => "sh_action_unknown", ShActionDiffers => "sh_action_differs", PartExtended => "part_extended",
     SpanUnwatched => "span_unwatched", SpanStateUnread => "span_state_unread", SpanStateUnowned => "span_state_unowned",
     SpanStateDiffers => "span_state_differs", SpanTargetChanged => "span_target_changed", SpanPairsUnproven => "span_pairs_unproven",
-    EmitMissing => "emit_missing", SgprRoomShort => "sgpr_room_short",
+    EmitMissing => "emit_missing", SgprRoomShort => "sgpr_room_short";
+    CpuArgsUnproven => "cpu_args_unproven",
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1171,7 +1174,7 @@ mod tests {
 
     #[test]
     fn t2_refusals_stale_flush_and_give_back_precede_claim() {
-        for &reason in Refusal::ALL {
+        for &reason in Refusal::C2_ALL {
             let result = preflight::<()>(TAG, 0..3, BATCH, CLEAR, || Err(Stopped::Refused(reason)));
             assert!(matches!(result, Preflight::Refused(found) if found == reason));
         }

@@ -404,14 +404,13 @@ pub(in crate::gpu::native_pass) fn uses_base_word(user_mask: u32, inst_loc: u32)
     Some(user_mask >> slot & 1 != 0)
 }
 
-/// `cpu_args_fact` of the live flag: one Acquire load.
+/// The old arm's refusal-only CPU-args witness: one Acquire load.
 pub(in crate::gpu::native_pass) fn cpu_args_now() -> Option<bool> {
     cpu_args_fact(crate::gpu::shaders::cpu_args_any())
 }
 
-/// `Some(false)` only when no program has ever resolved inputs from its start-instance word on
-/// the CPU (`gpu::shaders::cpu_args_any`). Otherwise the set, keyed by address, is not a program
-/// fact: `None`.
+/// A clear witness returns `Some(false)`. A set flag returns `None` and the caller refuses.
+/// The flag is process-wide. The sealed program must supply the actual fact.
 pub(in crate::gpu::native_pass) fn cpu_args_fact(cpu_args_any: bool) -> Option<bool> {
     (!cpu_args_any).then_some(false)
 }
@@ -672,16 +671,44 @@ mod tests {
             assert_eq!((after.0 - before.0, after.1 - before.1), (DESCRIPTOR_WORDS * items, 1), "{items} descriptors");
         }
 
-        // A run opener: bind, descriptors, then the push constants (an `ash::Device` call, so
-        // counted from the shim's 8 bytes) and the index binding (no words).
+        // A run opener's word-carrying commands, with a geometry slot and no earlier state.
+        use super::super::{
+            derive::{DerivedMember, DerivedRun, derive}, device::Capabilities, emit::State,
+            record_tests::{Fixture, resolved_defaults},
+        };
+        let fixture = Fixture::new(1);
+        let mut runs = [DerivedRun::default()];
+        let mut members = [DerivedMember::default()];
+        let derived = derive(&fixture.walk(), &resolved_defaults(), &mut runs, &mut members).unwrap();
+        let mut state = State::from_derived(&derived, runs[0]);
+        state.color_count = 8;
+        state.blend_constants = Some([0; 4]);
+        state.logic_op = Some(vk::LogicOp::COPY);
+        let caps = Capabilities {
+            depth_bounds: true, depth_clamp: true, depth_clip: true, alpha_to_one: true, logic_op: true,
+            ..Default::default()
+        };
+        let device = defer::test_device();
         let before = fill();
-        unsafe { defer::bind_shaders(cbs[0], &loader, &stages[..2], &handles[..2]) };
+        unsafe { defer::bind_shaders(cbs[0], &loader, &stages, &handles) };
+        let before_state = fill();
+        state.visit(None, caps, |command| unsafe { command.record(cbs[0], &device, &loader) });
+        let after_state = fill();
+        assert_eq!(STATE_WORDS_MAX, 5);
+        assert_eq!(after_state.0 - before_state.0, STATE_WORDS_MAX);
         let writes = [vk::WriteDescriptorSet::default().descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&buffers[..1]); 4];
         assert!(defer::push_descriptors(cbs[0], vk::PipelineBindPoint::GRAPHICS, vk::PipelineLayout::null(), 0, &writes));
+        let before_push = fill();
+        let bind_and_descriptors = (before_state.1 - before.1) + (before_push.1 - after_state.1);
+        assert_eq!(bind_and_descriptors, run_ops(4) - 2);
+        unsafe {
+            device.cmd_push_constants(cbs[0], vk::PipelineLayout::null(),
+                vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, 0, &[0; 8]);
+        }
         let after = fill();
-        assert_eq!(after.0 - before.0, run_words(2, 4) - PUSH_WORDS);
-        assert_eq!(after.1 - before.1, run_ops(4) - 2, "bind and descriptors are two of the opener's ops");
-        assert_eq!((PUSH_WORDS, STATE_WORDS_MAX), (1, 5));
+        assert_eq!(PUSH_WORDS, 1);
+        assert_eq!(after.0 - before_push.0, PUSH_WORDS);
+        assert_eq!(after.0 - before.0, run_words(3, 4) + STATE_WORDS_MAX);
         assert_eq!((array_words(0, 3), array_words(1, 0), array_words(1, 1), array_words(8, 1), array_words(9, 1)), (0, 0, 1, 1, 2));
         defer::abandon();
     }

@@ -9071,6 +9071,10 @@ impl Cp {
         false
     }
 
+    /// C3: a chunk ends. What an open span still holds goes back to the CP (T8 red: not written yet).
+    #[allow(dead_code)]
+    fn span_chunk_end(&mut self) {}
+
     /// D1: the old core runs this packet inside the range. `private` is a NOP the old core runs as a private packet.
     fn native_span_old(&mut self, at: u64, h: u32, private: bool) { self.native_span.classify(at, h, private); }
 
@@ -13834,6 +13838,214 @@ mod tests {
         assert!(!native.repeat_ok && native.ctx_dirty && native.ps_dirty);
         assert_eq!((native.same_run, native.last_draw_progs), (0, (0, 0, 0)));
         assert!(chunk_states_equal(&native.chunk_state(), &old.chunk_state(), &[]));
+    }
+
+    // T8 (SPEC-C3-T8): the state a native span owns goes back to the CP, in packet order, at a split, at part end
+    // and at a chunk edge. The old Cp `o` runs every packet and member action itself (gate 0); the native Cp `n`
+    // watches packets (`PACKET_WALKS`) with a span open. One walk: A 0x1000, S 0x1014 (SET_SH_REG: register 9 gets 77),
+    // B 0x1020, C 0x1034.
+    const T8_A: u64 = 0x1000;
+    const T8_S: u64 = 0x1014;
+    const T8_B: u64 = 0x1020;
+    const T8_C: u64 = 0x1034;
+    const T8_SET_SH: u32 = 0xC001_7600;
+
+    fn t8_pair() -> (Cp, Cp) {
+        let (mut old, mut native) = (Cp::new("c3-t8-old", false), Cp::new("c3-t8-native", false));
+        for cp in [&mut old, &mut native] { for (r, v) in [(7, 101), (8, 102), (9, 103)] { cp.set_reg(Space::Sh, r, v); } }
+        (old, native)
+    }
+
+    fn t8_feed(cp: &mut Cp, gate: u32, at: u64, header: u32, payload: &[u32]) {
+        let p = |i: u64| payload[i as usize];
+        let flow = cp.oldcore_packet_body(gate, (header >> 8) & 0xff, header, at, payload.len() as u64, &p, false, 0, None);
+        assert!(matches!(flow, Flow::Next));
+    }
+
+    fn t8_old(cp: &mut Cp, action: [Option<(u32, u32)>; 2]) {
+        for (r, v) in action.into_iter().flatten() { cp.set_reg(Space::Sh, r, v); }
+    }
+
+    fn t8_issue(cp: &mut Cp, at: u64, action: [Option<(u32, u32)>; 2]) { cp.cur_packet = at; C3Port::apply_sh(cp, action); }
+
+    fn t8_sh(cp: &Cp) -> [u32; 3] { [cp.regs.sh[7], cp.regs.sh[8], cp.regs.sh[9]] }
+
+    fn t8_same(native: &Cp, old: &Cp) {
+        let split = native.chunk_state();
+        assert!(chunk_states_equal(&split, &old.chunk_state(), &[]));
+        let mut adopted = Cp::new("c3-t8-adopt", false);
+        adopted.set_chunk_state(&split);
+        assert!(chunk_states_equal(&adopted.chunk_state(), &old.chunk_state(), &[]));
+    }
+
+    fn t8_sh_a() -> [Option<(u32, u32)>; 2] { sh_writes(DrawShPath::Cpu, (8 << 16) | 7, 0, [3, 1, 0, 11, 22]) }
+    fn t8_sh_b(fallback: bool) -> [Option<(u32, u32)>; 2] { sh_writes(DrawShPath::BaseInstance { fallback }, 0, 9, [3, 1, 0, 33, 44]) }
+    fn t8_sh_c() -> [Option<(u32, u32)>; 2] { sh_writes(DrawShPath::Cpu, (8 << 16) | 7, 0, [3, 1, 0, 55, 66]) }
+
+    /// The record of one walk: the members at `draws`, with the state packet S after the first.
+    fn t8_record(draws: &[u64], hi: u64) -> crate::gpu::native_pass::direct::span::SpanRecord {
+        use crate::gpu::native_pass::direct::span::{Op, SpanRecord};
+        let draw = |at| Op::Draw { at, sh: [None; 2], issued: false };
+        let mut ops = vec![draw(draws[0]), Op::Packet { at: T8_S, header: T8_SET_SH, len: 1 }, Op::Reg { space: Space::Sh, index: 9, value: 77 }];
+        ops.extend(draws[1..].iter().map(|&at| draw(at)));
+        SpanRecord::fixture(0, hi, ops)
+    }
+
+    /// The span opens at A on `n`; A issues on both Cps, S arrives on both. A's action and S are held on `n`.
+    fn t8_through_s(o: &mut Cp, n: &mut Cp, record: crate::gpu::native_pass::direct::span::SpanRecord) {
+        use crate::gpu::native_pass::PACKET_WALKS as WALKS;
+        n.cur_packet = T8_A;
+        C3Port::open_span(n, record, T8_A);
+        t8_old(o, t8_sh_a());
+        t8_issue(n, T8_A, t8_sh_a());
+        t8_feed(o, 0, T8_S, T8_SET_SH, &[9, 77]);
+        t8_feed(n, WALKS, T8_S, T8_SET_SH, &[9, 77]);
+    }
+
+    /// The part ends: hand-back, then the close. The CP's draw flags are as the close leaves them.
+    fn t8_end(n: &mut Cp) -> crate::gpu::native_pass::direct::part::HandBack {
+        n.repeat_ok = true;
+        n.ctx_dirty = false;
+        n.ps_dirty = false;
+        n.same_run = 8;
+        n.last_draw_progs = (1, 2, 3);
+        let back = C3Port::hand_back(n, true);
+        C3Port::close_graphics(n);
+        assert!(!n.repeat_ok && n.ctx_dirty && n.ps_dirty);
+        assert_eq!((n.same_run, n.last_draw_progs), (0, (0, 0, 0)));
+        back
+    }
+
+    #[test]
+    #[ignore = "T8 red until hand_back lands"]
+    fn native_pass_c3_t8_owned_state_hands_back_in_order() {
+        // (`fallback: false` is the variant: B's action writes nothing.)
+        for fallback in [true, false] {
+            let (mut o, mut n) = t8_pair();
+            n.cur_packet = T8_A;
+            C3Port::open_span(&mut n, t8_record(&[T8_A, T8_B], T8_B), T8_A);
+            assert_eq!((n.native_span.lo, n.native_span.hi), (0x1014, 0x1020));
+            t8_old(&mut o, t8_sh_a());
+            t8_issue(&mut n, T8_A, t8_sh_a());
+            assert_eq!(t8_sh(&n), [101, 102, 103], "A is held");
+            assert_eq!(t8_sh(&o), [11, 22, 103]);
+            t8_feed(&mut o, 0, T8_S, T8_SET_SH, &[9, 77]);
+            t8_feed(&mut n, crate::gpu::native_pass::PACKET_WALKS, T8_S, T8_SET_SH, &[9, 77]);
+            assert_eq!(t8_sh(&o), [11, 22, 77]);
+            assert_eq!(t8_sh(&n), [101, 102, 103], "S is skipped and kept");
+            assert_eq!(n.native_span.cursor(), 3);
+            // The split at B: what the record holds goes back, the span stays open.
+            let back = C3Port::hand_back(&mut n, false);
+            assert_eq!((back.writes, back.packets), (3, 1), "fallback {fallback}: split hand-back");
+            assert!(back.record.is_none());
+            assert_eq!(n.native_span.hi, 0x1020);
+            t8_same(&n, &o);
+            // B issues; its action is held again.
+            t8_old(&mut o, t8_sh_b(fallback));
+            t8_issue(&mut n, T8_B, t8_sh_b(fallback));
+            assert_eq!(t8_sh(&n), [11, 22, 77]);
+            // The part ends.
+            let back = t8_end(&mut n);
+            assert_eq!((back.writes, back.packets), (u64::from(fallback), 0), "fallback {fallback}: end hand-back");
+            let counts = back.record.expect("the record returns at the end").take_counts();
+            assert_eq!((counts.packets_owned, counts.writes_owned, counts.sh_slots), (1, 1, 2));
+            assert_eq!((counts.old_state_in_covered, counts.old_core_in_covered, counts.differs_at_skip), (0, 0, 0));
+            assert_eq!(n.native_span.hi, 0);
+            let want = if fallback { [11, 22, 44] } else { [11, 22, 77] };
+            assert_eq!((t8_sh(&n), t8_sh(&o)), (want, want));
+            t8_same(&n, &o);
+            // Nothing is left to give back.
+            let back = C3Port::hand_back(&mut n, true);
+            assert_eq!((back.writes, back.packets), (0, 0));
+            assert!(back.record.is_none());
+            // C is fault-skipped: no call, and the states still agree.
+            t8_same(&n, &o);
+        }
+    }
+
+    #[test]
+    #[ignore = "T8 red until hand_back lands"]
+    fn native_pass_c3_t8_differs_hands_back_first() {
+        use crate::gpu::native_pass::PACKET_WALKS as WALKS;
+        // X (SET_SH_REG [8, 55]) is not in the record: it sits where B would be, and B moves to 0x102C.
+        const X: u64 = 0x1020;
+        let (mut o, mut n) = t8_pair();
+        t8_through_s(&mut o, &mut n, t8_record(&[T8_A, 0x102C], 0x102C));
+        t8_feed(&mut o, 0, X, T8_SET_SH, &[8, 55]);
+        t8_feed(&mut n, WALKS, X, T8_SET_SH, &[8, 55]);
+        assert!(n.native_span.broken);
+        assert_eq!(n.native_span.hi, 0x102C, "the classifier saw X: the range stays open");
+        // The held writes went back before X ran: X's 55 wins register 8.
+        assert_eq!((t8_sh(&n), t8_sh(&o)), ([11, 55, 77], [11, 55, 77]));
+        // The part ends at its next member.
+        let back = t8_end(&mut n);
+        let counts = back.record.expect("the record returns at the end").take_counts();
+        assert_eq!((counts.packets_owned, counts.old_state_in_covered, counts.old_core_in_covered, counts.differs_at_skip), (1, 1, 0, 1));
+        assert_eq!(counts.first_old, Some((op::SET_SH_REG, X)));
+        // B is old on both.
+        t8_old(&mut o, t8_sh_b(true));
+        t8_old(&mut n, t8_sh_b(true));
+        assert_eq!((t8_sh(&n), t8_sh(&o)), ([11, 55, 44], [11, 55, 44]));
+        t8_same(&n, &o);
+    }
+
+    #[test]
+    #[ignore = "T8 red until hand_back lands"]
+    fn native_pass_c3_t8_early_close_hands_back_before_old_member() {
+        // The walk holds C as well; B has issued. (A: held, S: owned, B: held.)
+        let issue_b = |o: &mut Cp, n: &mut Cp| {
+            t8_old(o, t8_sh_b(true));
+            t8_issue(n, T8_B, t8_sh_b(true));
+        };
+        let (mut o, mut n) = t8_pair();
+        t8_through_s(&mut o, &mut n, t8_record(&[T8_A, T8_B, T8_C], T8_C));
+        issue_b(&mut o, &mut n);
+        // C's recheck fails, so the part ends before it: everything issued goes back, C's slot does not.
+        let back = t8_end(&mut n);
+        assert_eq!((back.writes, back.packets), (4, 1));
+        assert_eq!(back.record.expect("the record returns at the end").take_counts().sh_slots, 2);
+        assert_eq!((t8_sh(&n), t8_sh(&o)), ([11, 22, 44], [11, 22, 44]));
+        // C is old on both.
+        t8_old(&mut o, t8_sh_c());
+        t8_old(&mut n, t8_sh_c());
+        assert_eq!((t8_sh(&n), t8_sh(&o)), ([55, 66, 44], [55, 66, 44]));
+        t8_same(&n, &o);
+
+        // A fault-skipped C: the skip hands back what is held and leaves the span open.
+        let (mut o, mut n) = t8_pair();
+        t8_through_s(&mut o, &mut n, t8_record(&[T8_A, T8_B, T8_C], T8_C));
+        issue_b(&mut o, &mut n);
+        let back = C3Port::hand_back(&mut n, false);
+        assert_eq!((back.writes, back.packets), (4, 1));
+        assert!(back.record.is_none());
+        assert_eq!(t8_sh(&n), [11, 22, 44]);
+        t8_same(&n, &o);
+        let back = t8_end(&mut n);
+        assert_eq!((back.writes, back.packets), (0, 0));
+        assert!(back.record.is_some());
+    }
+
+    #[test]
+    #[ignore = "T8 red until hand_back lands"]
+    fn native_pass_c3_t8_chunk_edges_hand_back() {
+        // (a) A chunk ends with the span open: what it holds goes back.
+        let (mut o, mut n) = t8_pair();
+        t8_through_s(&mut o, &mut n, t8_record(&[T8_A, T8_B], T8_B));
+        assert_eq!(t8_sh(&n), [101, 102, 103]);
+        n.span_chunk_end();
+        assert_eq!(n.native_span.hi, 0);
+        assert_eq!((t8_sh(&n), t8_sh(&o)), ([11, 22, 77], [11, 22, 77]));
+        t8_same(&n, &o);
+
+        // (b) A state is adopted over an open span: the span's writes are given back first, then the copy wins.
+        let (mut o, mut n) = t8_pair();
+        n.cur_packet = T8_A;
+        C3Port::open_span(&mut n, t8_record(&[T8_A, T8_B], T8_B), T8_A);
+        t8_old(&mut o, t8_sh_a());
+        t8_issue(&mut n, T8_A, t8_sh_a());
+        n.set_chunk_state(&o.chunk_state());
+        assert_eq!(n.native_span.hi, 0);
+        t8_same(&n, &o);
     }
 
     /// A packet through the old core's body, as the packet loop hands it over.

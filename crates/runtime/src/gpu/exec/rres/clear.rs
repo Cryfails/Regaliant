@@ -2,12 +2,14 @@
 use super::Exec;
 use crate::gpu::images::{self, ImageKey};
 use crate::gpu::native_pass::rres_w2::route::ExtraRefusal as Reason;
+use crate::gpu::native_pass::rres_w2::{ClearCause, ClearCauses, ClearProof};
 
-fn explicit(clear: bool, color: bool) -> Option<Reason> {
-    clear.then_some(if color {
-        Reason::ClearUnknown
+fn explicit(clear: bool, color: bool, mut causes: ClearCauses) -> Option<ClearProof> {
+    clear.then(|| if color {
+        causes.insert(ClearCause::DepthStencilClearWithColor);
+        ClearProof::Unproved(causes)
     } else {
-        Reason::ClearSubstitution
+        ClearProof::Refused(Reason::ClearSubstitution)
     })
 }
 
@@ -28,17 +30,21 @@ impl Exec {
         clear: bool,
         color: bool,
         textures_unproved: bool,
-    ) -> Option<Reason> {
-        if let Some(reason) = explicit(clear, color) {
-            return Some(reason);
+    ) -> ClearProof {
+        let mut causes = ClearCauses::default();
+        if textures_unproved {
+            causes.insert(ClearCause::SampledImageOrTable);
+        }
+        if let Some(proof) = explicit(clear, color, causes) {
+            return proof;
         }
         let Some(cache) = images::IMAGES.try_lock() else {
-            return Some(Reason::ImageCacheBusy);
+            return ClearProof::Refused(Reason::ImageCacheBusy);
         };
         let Some(cache) = cache.as_ref() else {
-            return Some(Reason::ClearUnknown);
+            causes.insert(ClearCause::MissingCachedTarget);
+            return ClearProof::Unproved(causes);
         };
-        let mut unknown = textures_unproved;
         for (key, meta) in targets {
             let held_kind = self.held_run_keys.as_ref().and_then(|keys| keys.get(&key)).copied();
             let local = self.held_clears.contains_key(&key)
@@ -64,16 +70,21 @@ impl Exec {
             let overwrite = reload || (self.held || self.rec2)
                 && (self.held_over.contains(&key) || held_kind.is_some_and(|kind| kind != 0));
             if let Some(reason) = pending(shared, local, alias, overwrite) {
-                return Some(reason);
+                return ClearProof::Refused(reason);
             }
-            unknown |= !cache.rres_target_cached(key) || meta.is_none();
-            unknown |= meta.is_some_and(|m| m != 0)
+            if !cache.rres_target_cached(key) {
+                causes.insert(ClearCause::MissingCachedTarget);
+            }
+            if meta.is_none() || meta.is_some_and(|m| m != 0)
                 && self.held_run_keys.as_ref().is_some_and(|keys| {
                     keys.iter()
                         .any(|(other, &kind)| kind == 0 && cache.meta_bound(*other).is_none())
-                });
+                })
+            {
+                causes.insert(ClearCause::UncertainMetadata);
+            }
         }
-        unknown.then_some(Reason::ClearUnknown)
+        if causes.is_empty() { ClearProof::Safe } else { ClearProof::Unproved(causes) }
     }
 }
 
@@ -81,9 +92,10 @@ impl Exec {
 #[test]
 fn rres_w2_clear_refusals_preserve_explicit_and_pending_ownership() {
     use std::cell::Cell;
-    assert_eq!(explicit(true, false), Some(Reason::ClearSubstitution));
-    assert_eq!(explicit(true, true), Some(Reason::ClearUnknown));
-    assert_eq!(explicit(false, true), None);
+    let causes = ClearCauses::default();
+    assert!(matches!(explicit(true, false, causes), Some(ClearProof::Refused(Reason::ClearSubstitution))));
+    assert!(matches!(explicit(true, true, causes), Some(ClearProof::Unproved(_))));
+    assert!(explicit(false, true, causes).is_none());
     let metadata = Cell::new(None);
     let peek = || pending(false, false, metadata.get().is_some(), false);
     assert_eq!(peek(), None);

@@ -800,6 +800,16 @@ fn cut(sequence: u64) -> Option<[u64; CUT_FIELDS]> {
     CUTS.get()?[sequence as usize % CUT_SLOTS].read(sequence)
 }
 
+pub(super) fn close_w2_window(
+    epoch: u64, score: &super::rres_w2::Score, timeout: std::time::Duration, wait: impl FnMut(),
+) -> super::rres_w2::Drain {
+    super::packet::close_rres_submissions(epoch);
+    let result = super::rres_w2::drain(score, timeout, wait);
+    super::packet::stop();
+    super::rres_w2::stop();
+    result
+}
+
 pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
     require_measurement()?;
     let mut control = CONTROL.lock();
@@ -822,8 +832,15 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
         let closed = (tally >> WALK_COUNT_BITS) & WALK_COUNT_MASK;
         crate::hle::libs::fiber::report_reinit_address();
         let mem = super::memory::report(window.label, window.epoch);
-        super::packet::stop();
-        super::rres_w2::stop();
+        let w2_drain = window.w2.as_ref().map(|score| {
+            use std::time::Duration;
+            close_w2_window(window.epoch, score, Duration::from_millis(250),
+                || std::thread::sleep(Duration::from_millis(1)))
+        });
+        if w2_drain.is_none() {
+            super::packet::stop();
+            super::rres_w2::stop();
+        }
         let submissions = if rres_label(window.label) || window.w2.is_some() {
             super::packet::rres_submission_status(window.epoch)
         } else {
@@ -833,7 +850,9 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
         let mut result = window.render(eligible, entered, closed, packet_tallies_complete, submissions);
         let scored = (LAST.load(Ordering::Relaxed) != 0 && flightrec::accepted_sequence() >= LAST.load(Ordering::Relaxed))
             .then_some(window.intervals).unwrap_or(0);
-        if let Some(score) = &window.w2 { super::rres_w2::render(&mut result, window.options.view, scored, score, submissions); }
+        if let Some((score, drain)) = window.w2.as_ref().zip(w2_drain) {
+            super::rres_w2::render(&mut result, window.options.view, scored, score, submissions, drain);
+        }
         if window.meter_edges && window.label == "A" { control.oldcore_price.base = oldcore::cpu_per_flip(scored); }
         if window.options.oldcore_time == oldcore::Mode::Match { control.oldcore_price.matched = oldcore::cpu_per_flip(scored); }
         oldcore::stop();

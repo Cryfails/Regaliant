@@ -2,13 +2,14 @@
 use std::cell::RefCell;
 use std::fmt::Write as _;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use super::packet::{self, RresMode};
 
 mod coverage;
 pub(super) mod plan;
 pub(in crate::gpu) mod route;
 use std::sync::atomic::{
-    AtomicU32, AtomicU64,
+    AtomicBool, AtomicU32, AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
 };
 
@@ -50,13 +51,30 @@ struct Close {
     closing: (&'static str, &'static str),
     from: u64,
     to: Option<u64>,
-    confirmed: bool,
+    disposition: Disposition,
     claims: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Disposition {
+    Reopen,
+    End,
+    Unresolved,
+}
+
+impl Disposition {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Reopen => "confirmed_reopen",
+            Self::End => "part_end",
+            Self::Unresolved => "unresolved_continuation",
+        }
+    }
 }
 
 impl Close {
     fn attributed(&self) -> bool {
-        self.confirmed && self.operation != UNKNOWN && self.to.is_some_and(|to| to != self.from)
+        self.disposition == Disposition::Reopen && self.operation != UNKNOWN
     }
 }
 
@@ -116,6 +134,7 @@ const UNKNOWN: usize = OPERATIONS.len() - 1;
 #[derive(Default)]
 pub(super) struct Score {
     epoch: u64,
+    admitting: AtomicBool,
     first_recordings: Option<super::readers::pool::DemandZero<AtomicU32>>,
     matched: AtomicU64,
     visits: AtomicU64,
@@ -132,6 +151,8 @@ pub(super) struct Score {
     active_recordings: AtomicU64,
     parts: AtomicU64,
     moved_parts: AtomicU64,
+    closes: AtomicU64,
+    terminal_closes: AtomicU64,
     events: AtomicU64,
     after_first: AtomicU64,
     proved_before_first: AtomicU64,
@@ -146,6 +167,7 @@ pub(super) struct Score {
     open_checks: AtomicU64,
     pairs: AtomicU64,
     routes: route::Counts,
+    clear_causes: [AtomicU64; 4],
     direct: coverage::Coverage,
     probe_lookups: AtomicU64,
     probe_checks: AtomicU64,
@@ -224,6 +246,12 @@ impl Score {
     }
 
     fn record_close(&self, n: u64, close: Close) {
+        let terminal = close.disposition == Disposition::End;
+        if terminal {
+            self.terminal_closes.fetch_add(1, Relaxed);
+        } else {
+            self.events.fetch_add(1, Relaxed);
+        }
         let slot = if n < DETAILS as u64 {
             self.details.get(n as usize)
         } else {
@@ -231,10 +259,11 @@ impl Score {
         };
         if let Some(detail) = slot {
             detail.save(close);
-            if close.claims == 0 && close.attributed() {
-                self.proved_before_first.fetch_add(1, Relaxed);
+            if close.attributed() {
+                if close.claims == 0 { self.proved_before_first.fetch_add(1, Relaxed); }
+                else { self.after_first.fetch_add(1, Relaxed); }
             }
-        } else {
+        } else if !terminal {
             self.overflow[usize::from(close.claims != 0)][close.operation].fetch_add(1, Relaxed);
         }
     }
@@ -245,6 +274,7 @@ pub(super) fn arm(epoch: u64) -> Result<Arc<Score>, &'static str> {
         .ok_or("npass W2 chunk sidecar allocation failed")?;
     let score = Arc::new(Score {
         epoch,
+        admitting: true.into(),
         first_recordings: Some(cells),
         extra_moves: (DETAILS..MOVE_DETAILS).map(|_| Detail::default()).collect(),
         ..Score::default()
@@ -256,8 +286,41 @@ pub(super) fn arm(epoch: u64) -> Result<Arc<Score>, &'static str> {
 
 pub(super) fn stop() {
     if armed() {
+        let mut window = WINDOW.write();
         EPOCH.store(0, Release);
-        *WINDOW.write() = None;
+        if let Some(score) = window.take() {
+            score.admitting.store(false, Release);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Drain {
+    Complete,
+    Timeout { pending: u64, in_flight: u64 },
+}
+
+/// Only the report thread waits. Existing scopes retain their score and can
+/// finish recording while the packet hooks are still installed for this epoch.
+pub(super) fn drain(score: &Score, timeout: Duration, mut wait: impl FnMut()) -> Drain {
+    let deadline = Instant::now() + timeout;
+    let mut scopes_closed = false;
+    loop {
+        let in_flight = packet::rres_submission_status(score.epoch).in_flight;
+        // Submissions that made it through the gate can still look up this
+        // score and publish their batch. Leave the admission lock free until
+        // those lookups have finished.
+        if !scopes_closed && in_flight == 0 {
+            let window = WINDOW.write();
+            if window.as_deref().is_some_and(|active| std::ptr::eq(active, score)) {
+                score.admitting.store(false, Release);
+            }
+            scopes_closed = true;
+        }
+        let pending = score.active_recordings.load(Acquire);
+        if scopes_closed && pending == 0 { return Drain::Complete; }
+        if Instant::now() >= deadline { return Drain::Timeout { pending, in_flight }; }
+        wait();
     }
 }
 
@@ -302,6 +365,7 @@ struct Part {
     first: usize,
     at: u64,
     next_at: Option<u64>,
+    ended: bool,
     moved: bool,
     claims: u64,
     first_visit: bool,
@@ -310,14 +374,26 @@ struct Part {
 }
 
 impl Recording {
-    fn flush_close(&mut self, to: Option<u64>, confirmed: bool) {
+    fn flush_close(&mut self, disposition: Disposition, to: Option<u64>) {
         if let Some((n, mut close)) = self.close.take() {
-            if to.is_some() {
+            if disposition == Disposition::Reopen {
                 self.score.pairs.fetch_add(1, Relaxed);
+                let part = self.part.as_mut().unwrap();
+                if !part.moved {
+                    part.moved = true;
+                    self.score.moved_parts.fetch_add(1, Relaxed);
+                }
             }
             close.to = to;
-            close.confirmed = confirmed;
+            close.disposition = disposition;
             self.score.record_close(n, close);
+        }
+    }
+
+    fn end_part(&mut self) {
+        if let Some(part) = &mut self.part {
+            part.ended = true;
+            self.flush_close(Disposition::End, None);
         }
     }
 }
@@ -326,9 +402,14 @@ thread_local! { static LOCAL: RefCell<Option<Recording>> = const { RefCell::new(
 
 pub(super) struct Chunk(Option<Recording>);
 pub(super) fn chunk(epoch: u64, end: u64) -> Option<Chunk> {
-    let score = score(epoch)?;
+    if epoch == 0 || EPOCH.load(Relaxed) != epoch { return None; }
+    let score = {
+        let window = WINDOW.try_read()?;
+        let score = window.as_ref().filter(|score| score.epoch == epoch && score.admitting.load(Relaxed))?;
+        score.active_recordings.fetch_add(1, Relaxed);
+        score.clone()
+    };
     let incarnation = 1 + score.next_recording.fetch_add(1, Relaxed);
-    score.active_recordings.fetch_add(1, Relaxed);
     Some(Chunk(LOCAL.replace(Some(Recording {
         score,
         incarnation,
@@ -339,13 +420,19 @@ pub(super) fn chunk(epoch: u64, end: u64) -> Option<Chunk> {
     }))))
 }
 
+pub(super) fn suspend_chunk() -> Option<Chunk> {
+    LOCAL.with_borrow_mut(|local| local.take().map(|previous| Chunk(Some(previous))))
+}
+
 impl Chunk {
     pub(super) fn bound(&self, end: u64) {
         LOCAL.with_borrow_mut(|local| {
             if let Some(r) = local {
                 if end > r.end {
-                    r.flush_close(None, false);
+                    r.end_part();
                     r.part = None;
+                } else if r.part.as_ref().is_some_and(|p| p.next_at.is_some_and(|next| next >= end)) {
+                    r.end_part();
                 }
                 r.end = end;
             }
@@ -356,7 +443,7 @@ impl Chunk {
 impl Drop for Chunk {
     fn drop(&mut self) {
         if let Some(mut recording) = LOCAL.replace(self.0.take()) {
-            recording.flush_close(None, false);
+            recording.end_part();
             recording.score.active_recordings.fetch_sub(1, Release);
         }
     }
@@ -378,25 +465,34 @@ pub(super) fn member(
     reason: Refusal,
     index_required: Option<bool>,
 ) {
-    bank.visits.fetch_add(1, Relaxed);
     LOCAL.with_borrow_mut(|local| {
         let Some(recording) = local.as_mut().filter(|r| r.score.epoch == bank.epoch) else {
-            bank.foreign.fetch_add(1, Relaxed);
-            bank.gap(id, "foreign_recording");
+            // A foreign visit has no scope to drain. Account for it only
+            // while the admission read guard keeps publication out.
+            if let Some(window) = WINDOW.try_read()
+                && window.as_deref().is_some_and(|score| std::ptr::eq(score, bank))
+                && bank.admitting.load(Relaxed)
+            {
+                bank.visits.fetch_add(1, Relaxed);
+                bank.foreign.fetch_add(1, Relaxed);
+                bank.gap(id, "foreign_recording");
+            }
             return;
         };
+        bank.visits.fetch_add(1, Relaxed);
         if recording.part.as_ref().is_none_or(|p| {
-            p.member.slot != id.slot
+            p.ended || p.member.slot != id.slot
                 || p.member.walk != id.walk
                 || p.member.ordinal.checked_add(1) != Some(id.ordinal)
         }) {
-            recording.flush_close(None, false);
+            recording.end_part();
             recording.score.parts.fetch_add(1, Relaxed);
             recording.part = Some(Part {
                 member: id,
                 first: id.ordinal,
                 at,
                 next_at,
+                ended: false,
                 moved: false,
                 claims: 0,
                 first_visit: false,
@@ -424,6 +520,22 @@ pub(super) fn member(
     });
 }
 
+/// The main CP reaches a delegated range without necessarily reducing its
+/// byte bound. The part's next member belongs to the worker or a later replay.
+pub(in crate::gpu) fn handoff(from: u64, to: u64) {
+    match packet::rres_mode() {
+        None => {}
+        Some(RresMode::Shadow) => super::rres_w::handoff(from, to),
+        Some(RresMode::Preflight) => LOCAL.with_borrow_mut(|local| {
+            if let Some(r) = local && r.part.as_ref().is_some_and(|p| {
+                p.at < from && p.next_at.is_some_and(|next| (from..to).contains(&next))
+            }) {
+                r.end_part();
+            }
+        }),
+    }
+}
+
 #[cfg(test)]
 pub(super) fn fixture_member_and_next() -> Option<(MemberId, Option<u64>)> {
     LOCAL.with_borrow(|local| local.as_ref()?.part.as_ref().map(|p| (p.member, p.next_at)))
@@ -441,15 +553,55 @@ pub(in crate::gpu) fn clear_candidate() -> bool {
         })
 }
 
-pub(in crate::gpu) fn clear_result(reason: Option<route::ExtraRefusal>) {
+#[derive(Clone, Copy)]
+pub(in crate::gpu) enum ClearCause {
+    SampledImageOrTable,
+    DepthStencilClearWithColor,
+    MissingCachedTarget,
+    UncertainMetadata,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(in crate::gpu) struct ClearCauses(u8);
+
+impl ClearCauses {
+    pub(in crate::gpu) fn insert(&mut self, cause: ClearCause) {
+        self.0 |= 1 << cause as usize;
+    }
+
+    pub(in crate::gpu) fn is_empty(&self) -> bool { self.0 == 0 }
+}
+
+pub(in crate::gpu) enum ClearProof {
+    Safe,
+    Refused(route::ExtraRefusal),
+    Unproved(ClearCauses),
+}
+
+impl ClearProof {
+    pub(in crate::gpu) fn unproved(cause: ClearCause) -> Self {
+        let mut causes = ClearCauses::default();
+        causes.insert(cause);
+        Self::Unproved(causes)
+    }
+}
+
+pub(in crate::gpu) fn clear_result(proof: ClearProof) {
     LOCAL.with_borrow_mut(|local| {
         if let Some(r) = local
             && let Some(part) = &mut r.part
             && !part.clear_seen
         {
             part.clear_seen = true;
-            if let Some(reason) = reason {
-                r.score.routes.extra(reason, false);
+            match proof {
+                ClearProof::Safe => {}
+                ClearProof::Refused(reason) => r.score.routes.extra(reason, false),
+                ClearProof::Unproved(causes) => {
+                    r.score.routes.extra(route::ExtraRefusal::ClearUnknown, false);
+                    for (i, count) in r.score.clear_causes.iter().enumerate() {
+                        if causes.0 & (1 << i) != 0 { count.fetch_add(1, Relaxed); }
+                    }
+                }
             }
         }
     });
@@ -534,7 +686,6 @@ pub(in crate::gpu) fn batch_close(batch: u64, site: &'static str, reason: &'stat
             return;
         };
         r.score.close_checks.fetch_add(1, Relaxed);
-        r.flush_close(None, false);
         let Some(p) = &mut r.part else {
             return;
         };
@@ -546,6 +697,7 @@ pub(in crate::gpu) fn batch_close(batch: u64, site: &'static str, reason: &'stat
         if !on_member && !between {
             return;
         }
+        let terminal = p.ended;
         let site = if site == "submit_for" && reason == "full" {
             "reserve"
         } else {
@@ -555,17 +707,7 @@ pub(in crate::gpu) fn batch_close(batch: u64, site: &'static str, reason: &'stat
             .iter()
             .position(|&op| op == (site, reason))
             .unwrap_or(UNKNOWN);
-        if !p.moved {
-            p.moved = true;
-            r.score.moved_parts.fetch_add(1, Relaxed);
-        }
-        let n = r.score.events.fetch_add(1, Relaxed);
-        if p.claims != 0 {
-            r.score.after_first.fetch_add(1, Relaxed);
-        }
-        r.close = Some((
-            n,
-            Close {
+        let close = Close {
                 id: p.member,
                 incarnation: r.incarnation,
                 first: p.first,
@@ -576,10 +718,13 @@ pub(in crate::gpu) fn batch_close(batch: u64, site: &'static str, reason: &'stat
                 closing: (site, reason),
                 from: batch,
                 to: None,
-                confirmed: false,
+                disposition: Disposition::Unresolved,
                 claims: p.claims,
-            },
-        ));
+        };
+        r.flush_close(Disposition::Unresolved, None);
+        let n = r.score.closes.fetch_add(1, Relaxed);
+        r.close = Some((n, close));
+        if terminal { r.flush_close(Disposition::End, None); }
     });
 }
 
@@ -593,7 +738,14 @@ pub(in crate::gpu) fn batch_open(batch: u64, recorded: bool, confirmed: bool) {
     LOCAL.with_borrow_mut(|local| {
         if let Some(r) = local {
             r.score.open_checks.fetch_add(1, Relaxed);
-            r.flush_close(recorded.then_some(batch), confirmed);
+            if recorded && let Some((_, close)) = &r.close {
+                let disposition = if confirmed && batch != close.from {
+                    Disposition::Reopen
+                } else {
+                    Disposition::Unresolved
+                };
+                r.flush_close(disposition, Some(batch));
+            }
         }
     });
 }
@@ -641,7 +793,7 @@ pub(super) fn unit_high(high: usize) {
     });
 }
 
-pub(super) fn render_account(out: &mut String, view: &str, score: &Score, submissions: packet::SubmissionStatus) -> (u64, u64, u64, bool) {
+pub(super) fn render_account(out: &mut String, view: &str, score: &Score, submissions: packet::SubmissionStatus, drain: Drain) -> (u64, u64, u64, bool) {
     let load = |value: &AtomicU64| value.load(Acquire);
     let matched = load(&score.matched);
     let unique = load(&score.seen);
@@ -650,6 +802,11 @@ pub(super) fn render_account(out: &mut String, view: &str, score: &Score, submis
     let missing = matched.saturating_sub(unique);
     let pending = load(&score.active_recordings);
     let packet::SubmissionStatus { losses: batches_lost, in_flight } = submissions;
+    let (drain_status, pending, in_flight) = match drain {
+        Drain::Complete => ("complete", pending, in_flight),
+        Drain::Timeout { pending: recorded, in_flight: submitted } =>
+            ("timeout", pending.max(recorded), in_flight.max(submitted)),
+    };
     let lost = load(&score.lost) + unique.saturating_sub(matched) + batches_lost;
     let refused = load(&score.refused);
     let resolved = load(&score.resolved);
@@ -657,20 +814,21 @@ pub(super) fn render_account(out: &mut String, view: &str, score: &Score, submis
     let _ = writeln!(out, "NPASS RRES_BATCH_LOSS label=W2 view={view} batches={batches_lost} in_flight={in_flight}");
     let _ = writeln!(
         out,
-        "NPASS RRES_ACCOUNT label=W2 view={view} matched={matched} part_members={members} unique_seen={unique} repeat_attempts={repeats} foreign={foreign} missing={missing} pending={pending} lost={lost} in_flight={in_flight} first_refused={refused} resolved={resolved}"
+        "NPASS RRES_ACCOUNT label=W2 view={view} matched={matched} part_members={members} unique_seen={unique} repeat_attempts={repeats} foreign={foreign} missing={missing} pending={pending} lost={lost} in_flight={in_flight} first_refused={refused} resolved={resolved} drain={drain_status}"
     );
     let reconciled = matched > 0
         && matched == unique
         && unique == refused + resolved
         && members == unique + repeats + foreign
-        && foreign + missing + pending + lost + in_flight == 0;
+        && foreign + missing + pending + lost + in_flight == 0
+        && matches!(drain, Drain::Complete);
     (matched, members, resolved, reconciled)
 }
 
-pub(super) fn render(out: &mut String, view: Option<u32>, flips: usize, score: &Score, submissions: packet::SubmissionStatus) {
+pub(super) fn render(out: &mut String, view: Option<u32>, flips: usize, score: &Score, submissions: packet::SubmissionStatus, drain: Drain) {
     let view = view.map_or_else(|| "unavailable".into(), |n| n.to_string());
     let load = |value: &AtomicU64| value.load(Acquire);
-    let (matched, members, resolved, reconciled) = render_account(out, &view, score, submissions);
+    let (matched, members, resolved, reconciled) = render_account(out, &view, score, submissions, drain);
     for d in score.duplicates.iter().filter_map(Detail::read) {
         let MemberId {
             producer,
@@ -703,12 +861,19 @@ pub(super) fn render(out: &mut String, view: Option<u32>, flips: usize, score: &
         );
     }
     score.routes.render(out, &view, matched, reconciled);
+    let [sampled, clear_color, missing, metadata] = score.clear_causes.each_ref().map(load);
+    let _ = writeln!(out,
+        "NPASS RRES_CLEAR label=W2 view={view} sampled_image_or_table={sampled} depth_stencil_clear_with_color={clear_color} missing_cached_target={missing} uncertain_metadata={metadata}"
+    );
+    let closes = load(&score.closes);
+    let detail_capacity = (score.details.len() + score.extra_moves.len()) as u64;
     score.direct.render(
         out,
         &view,
         resolved,
         matched,
-        reconciled && flips != 0 && load(&score.events) == load(&score.proved_before_first),
+        reconciled && flips != 0 && closes <= detail_capacity
+            && load(&score.events) == load(&score.proved_before_first),
         load(&score.repeat_draws),
         load(&score.repeat_change) != 0,
     );
@@ -719,17 +884,17 @@ pub(super) fn render(out: &mut String, view: Option<u32>, flips: usize, score: &
     );
     let format_start = super::rres_w::tick();
     let mut detailed = 0;
+    let mut closes_detailed = 0;
     let mut attributed = 0;
     for (i, close) in score
         .details
         .iter()
         .chain(&score.extra_moves)
-        .take(load(&score.events) as usize)
+        .take(closes as usize)
         .enumerate()
         .filter_map(|(i, d)| Some((i, d.read()?)))
     {
-        detailed += 1;
-        attributed += u64::from(close.attributed());
+        closes_detailed += 1;
         let Close {
             id,
             incarnation,
@@ -740,7 +905,7 @@ pub(super) fn render(out: &mut String, view: Option<u32>, flips: usize, score: &
             closing: (site, reason),
             from,
             to,
-            confirmed,
+            disposition,
             claims,
             ..
         } = close;
@@ -749,6 +914,15 @@ pub(super) fn render(out: &mut String, view: Option<u32>, flips: usize, score: &
             |i| format!("between({i},{})", i + 1),
         );
         let to = to.map_or_else(|| "none".into(), |n| n.to_string());
+        let close_kind = disposition.name();
+        let _ = writeln!(
+            out,
+            "NPASS RRES_CLOSE label=W2 view={view} event={} part={}/{}/{incarnation}/{first} member={member} at={at:#x} opcode={opcode:#x} operation={site}/{reason} from_batch={from} to_batch={to} claims={claims} disposition={close_kind}",
+            i + 1, id.slot, id.walk
+        );
+        if disposition == Disposition::End { continue; }
+        detailed += 1;
+        attributed += u64::from(close.attributed());
         let _ = writeln!(
             out,
             "NPASS RRES_MOVE label=W2 view={view} event={} part={}/{}/{incarnation}/{first} member={member} at={at:#x} opcode={opcode:#x} operation={site}/{reason} from_batch={from} to_batch={to} phase={} claims={claims} begin_confirmed={}",
@@ -756,7 +930,7 @@ pub(super) fn render(out: &mut String, view: Option<u32>, flips: usize, score: &
             id.slot,
             id.walk,
             phase(claims, close.attributed()),
-            u8::from(confirmed)
+            u8::from(disposition == Disposition::Reopen)
         );
     }
     let mut overflow = 0;
@@ -774,6 +948,14 @@ pub(super) fn render(out: &mut String, view: Option<u32>, flips: usize, score: &
         }
     }
     let parts = load(&score.moved_parts);
+    let ended = load(&score.terminal_closes);
+    let reopens = load(&score.pairs);
+    let continuation = closes.saturating_sub(ended + reopens);
+    let lost = closes.saturating_sub(closes_detailed);
+    let _ = writeln!(
+        out,
+        "NPASS RRES_CLOSE_TOTAL label=W2 view={view} closes={closes} confirmed_reopen={reopens} part_end={ended} unresolved_continuation={continuation} detailed={closes_detailed} lost={lost}"
+    );
     let events = load(&score.events);
     let after = load(&score.after_first);
     let before = load(&score.proved_before_first);
@@ -805,7 +987,7 @@ pub(super) fn render(out: &mut String, view: Option<u32>, flips: usize, score: &
     );
     let _ = writeln!(
         out,
-        "NPASS RRES_MOVE_COST label=W2 view={view} packets={packets} members={members} close_checks={checks} closes={events} open_checks={opens} pairs={pairs} detailed={detailed} overflow={overflow} on_us_per_flip=0.000 off_us_per_flip=0.000 delta_us_per_flip=0.000 format_us={format:.3} paired=0"
+        "NPASS RRES_MOVE_COST label=W2 view={view} packets={packets} members={members} close_checks={checks} closes={closes} open_checks={opens} pairs={pairs} detailed={closes_detailed} overflow={lost} on_us_per_flip=0.000 off_us_per_flip=0.000 delta_us_per_flip=0.000 format_us={format:.3} paired=0"
     );
     let us = load(&score.probe_ticks) as f64 * 1e6 / hz / flips.max(1) as f64;
     let _ = writeln!(
@@ -930,7 +1112,7 @@ mod tests {
                     closing: ("reserve", "full"),
                     from: n,
                     to: Some(n + 1),
-                    confirmed: true,
+                    disposition: Disposition::Reopen,
                     claims: u64::from(n == 17),
                 },
             );

@@ -45,7 +45,7 @@ fn packet_under_512_report() {
                 if label == "K2T" { render_header_window(&mut report, epoch, Some(1..2), true); }
                 let submissions = rres_submission_status(epoch);
                 if w { rres_w::render(&mut report, label, None, 1, submissions); }
-                if let Some(score) = &w2 { rres_w2::render(&mut report, None, 1, score, submissions); }
+                if let Some(score) = &w2 { rres_w2::render(&mut report, None, 1, score, submissions, rres_w2::Drain::Complete); }
             });
         }
         println!("BEGIN UNDER512\n{report}END UNDER512");

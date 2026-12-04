@@ -266,31 +266,38 @@ impl Scratch {
     }
     fn fill(&mut self, index: impl Iterator<Item = (usize, Result<Option<IndexRange>, Reason>)>) -> bool {
         self.clear();
-        let mut full = false;
         for (run, range) in index {
-            if self.index_members.len() == INDEX_CAP + self.ids.len() * INDEX_SPILL {
-                let Some(id) = SPILL.get().and_then(|bank| bank.free.take(self.home)) else { full = true; break; };
-                self.ids.push(id);
-            }
-            let range_slot = range.map(|range| range.map(|range| {
-                let last = self.unions.len().saturating_sub(1);
-                if let Some((id, union)) = self.unions.get_mut(last, &self.ids).filter(|(id, _)| *id == run) {
-                    let _ = id;
+            if !self.push_index(run, range) { return true; }
+        }
+        false
+    }
+    fn push_index(&mut self, run: usize, range: Result<Option<IndexRange>, Reason>) -> bool {
+        if self.index_members.len() == INDEX_CAP + self.ids.len() * INDEX_SPILL {
+            let Some(id) = SPILL.get().and_then(|bank| bank.free.take(self.home)) else { return false; };
+            self.ids.push(id);
+        }
+        let range_slot = range.map(|range| range.map(|range| {
+            let last = self.unions.len().saturating_sub(1);
+            if let Some((_, union)) = self.unions.get_mut(last, &self.ids).filter(|(id, _)| *id == run) {
+                if range.base < union.range.base || range.end() > union.range.end() {
                     let end = union.range.end().max(range.end());
                     union.range.base = union.range.base.min(range.base);
                     union.range.bytes = end - union.range.base;
-                } else {
-                    self.unions.push((run, IndexProbe { range, answer: None, reached: false, compared: false, different: false }), &self.ids);
+                    union.answer = None;
+                    union.compared = false;
+                    union.different = false;
                 }
-                let existing = self.ranges.iter(&self.ids).position(|p| p.range == range);
-                existing.unwrap_or_else(|| {
-                    self.ranges.push(IndexProbe { range, answer: None, reached: false, compared: false, different: false }, &self.ids);
-                    self.ranges.len() - 1
-                })
-            }));
-            self.index_members.push(IndexMember { run, range_slot }, &self.ids);
-        }
-        full
+            } else {
+                self.unions.push((run, IndexProbe { range, answer: None, reached: false, compared: false, different: false }), &self.ids);
+            }
+            let existing = self.ranges.iter(&self.ids).position(|p| p.range == range);
+            existing.unwrap_or_else(|| {
+                self.ranges.push(IndexProbe { range, answer: None, reached: false, compared: false, different: false }, &self.ids);
+                self.ranges.len() - 1
+            })
+        }));
+        self.index_members.push(IndexMember { run, range_slot }, &self.ids);
+        true
     }
     fn clear(&mut self) {
         self.units.fill(None);
@@ -353,6 +360,7 @@ struct Part {
     repeat_source: Option<Walk>,
     union_refused: bool,
     member_refused: bool,
+    appended_index: bool,
     depth_unit: bool,
     depth_gen: u64,
 }
@@ -398,7 +406,10 @@ pub(in crate::gpu) fn chunk(epoch: u64, end: u64) -> Option<Chunk> {
         let previous = (local.epoch, local.end);
         local.epoch = epoch;
         local.end = end;
-        Chunk { previous, w2: super::rres_w2::chunk(epoch, end) }
+        // An unadmitted child must not write into the parent recording while
+        // the parent's epoch is draining.
+        let w2 = super::rres_w2::chunk(epoch, end).or_else(super::rres_w2::suspend_chunk);
+        Chunk { previous, w2 }
     }))
 }
 impl Chunk {
@@ -428,6 +439,16 @@ impl Drop for Chunk {
     }
 }
 
+pub(super) fn handoff(from: u64, to: u64) {
+    LOCAL.with_borrow_mut(|local| {
+        if local.part.as_ref().is_some_and(|p| {
+            p.last_at < from && p.next_at.is_some_and(|next| (from..to).contains(&next))
+        }) {
+            local.flush();
+        }
+    });
+}
+
 pub(super) fn part_first(walk: Walk, i: usize) -> Option<u64> {
     LOCAL.with_borrow(|l| {
         (l.epoch == walk.0 && l.part.as_ref().is_none_or(|p| p.walk != walk || p.last.checked_add(1) != Some(i)))
@@ -441,6 +462,19 @@ pub(super) fn fixture_single_index_union() -> Option<IndexRange> {
         let scratch = local.scratch.as_ref()?;
         (scratch.unions.len() == 1).then(|| scratch.unions.get(0, &scratch.ids).unwrap().1.range)
     })
+}
+
+#[cfg(test)]
+pub(super) fn fixture_resolve_index() {
+    LOCAL.with_borrow_mut(|local| {
+        let scratch = &mut **local.scratch.as_mut().unwrap();
+        for i in 0..scratch.ranges.len() {
+            let probe = scratch.ranges.get_mut(i, &scratch.ids).unwrap();
+            if probe.answer.is_none() {
+                probe.record_answer(Ok(Handle([1, probe.range.base - 0x1000, probe.range.bytes])));
+            }
+        }
+    });
 }
 
 pub(super) fn start_part(walk: Walk, address: u64, first: usize, worker: bool, parts_for_walk: u64, index: impl Iterator<Item = (usize, Result<Option<IndexRange>, Reason>)>) {
@@ -472,7 +506,7 @@ pub(super) fn start_part(walk: Walk, address: u64, first: usize, worker: bool, p
                 scrubbing: crate::gpu::images::scrubbing(), copy_snap: tune::copy_snap(), data_snapshots: tune::data_snapshots(),
             },
             config_valid: false, old_snapshot: [0; 2], repeat_source: None,
-            union_refused: false, member_refused: false, depth_unit: false, depth_gen: 0,
+            union_refused: false, member_refused: false, appended_index: false, depth_unit: false, depth_gen: 0,
         };
         if !worker { part.refuse(Reason::Main); }
         if full { part.refuse(Reason::Full); }
@@ -481,15 +515,34 @@ pub(super) fn start_part(walk: Walk, address: u64, first: usize, worker: bool, p
     });
 }
 
-pub(super) fn member(walk: Walk, i: usize, at: u64, next_at: Option<u64>) {
+pub(super) fn member(walk: Walk, i: usize, at: u64, next_at: Option<u64>,
+    index: impl FnOnce() -> (usize, Result<Option<IndexRange>, Reason>),
+) {
     LOCAL.with_borrow_mut(|l| {
+        let l = &mut *l;
         if let Some(p) = l.part.as_mut().filter(|p| p.walk == walk) {
             p.last = i;
             p.last_at = at;
             p.next_at = next_at;
             p.members += 1;
             p.repeat_source = l.repeat_source;
-            if let Some(s) = &mut l.scratch { s.reach_index(i - p.first); }
+            if let Some(s) = &mut l.scratch {
+                let local = i - p.first;
+                if local == s.index_members.len() {
+                    let start = tick();
+                    let (run, range) = index();
+                    p.appended_index = s.push_index(run, range);
+                    if p.appended_index {
+                        maximum(INDEX_HIGH, s.index_members.len() as u64);
+                    } else {
+                        p.scratch_full = true;
+                        p.refuse(Reason::Full);
+                        add(INDEX_FULL, 1);
+                    }
+                    p.try_ticks += tick().wrapping_sub(start);
+                }
+                s.reach_index(local);
+            }
             l.at = if l.scratch.is_some() { at } else { 0 };
         }
     });
@@ -500,24 +553,28 @@ pub(super) fn prepare(exec: Option<&mut Exec>) {
         if l.at == 0 { return; }
         let (Some(p), Some(s)) = (&mut l.part, &mut l.scratch) else { return; };
         let s = &mut **s;
-        if p.members > 1 { return; }
+        if p.members > 1 && !std::mem::take(&mut p.appended_index) { return; }
         let Some(exec) = exec else { p.refuse(Reason::Batch); return; };
-        p.config_valid = exec.w_config(p.config).is_ok();
-        let nonempty = !s.ranges.is_empty();
+        let first = p.members == 1;
+        if first {
+            p.config_valid = exec.w_config(p.config).is_ok();
+            let start = tick();
+            if !s.ranges.is_empty() && p.worker && p.config_valid && !exec.w_batch_open() {
+                match exec.w_begin() {
+                    Ok(began) => p.began = began,
+                    Err(reason) => p.refuse(reason),
+                }
+            }
+            if p.began { p.begin_ticks = tick().wrapping_sub(start); }
+        }
         let start = tick();
-        if nonempty && p.worker && p.config_valid && !exec.w_batch_open() {
-            match exec.w_begin() {
-                Ok(began) => p.began = began,
+        if first {
+            p.batch = exec.w_batch_open().then(|| exec.w_batch());
+            p.last_batch = p.batch;
+            match exec.begin_place_try(p.config).map_err(Reason::place) {
+                Ok(walk) => p.placement = Some(walk),
                 Err(reason) => p.refuse(reason),
             }
-        }
-        if p.began { p.begin_ticks = tick().wrapping_sub(start); }
-        let start = tick();
-        p.batch = exec.w_batch_open().then(|| exec.w_batch());
-        p.last_batch = p.batch;
-        match exec.begin_place_try(p.config).map_err(Reason::place) {
-            Ok(walk) => p.placement = Some(walk),
-            Err(reason) => p.refuse(reason),
         }
         let probe = |p: &mut Part, range: IndexRange, union: bool| -> Answer {
             if union && range.pages() > 16 { return Err(Reason::UnionSize); }
@@ -527,27 +584,46 @@ pub(super) fn prepare(exec: Option<&mut Exec>) {
             exec.place_try(walk, PlacementKind::Index, range.base, range.bytes)
                 .map(|a| Handle([a.binding.0.as_raw(), a.binding.1, a.binding.2])).map_err(Reason::place)
         };
-        for i in 0..s.unions.len() {
-            let (_, union) = s.unions.get_mut(i, &s.ids).unwrap();
+        let check_union = |p: &mut Part, union: &mut IndexProbe| {
+            if union.answer.is_some() { return; }
             maximum(UNION_PAGES, union.range.pages());
             if let Some(reason) = union.record_answer(probe(p, union.range, true)) {
                 p.union_refused = true;
                 p.refuse(reason);
             }
-        }
-        for i in 0..s.ranges.len() {
-            let range = s.ranges.get_mut(i, &s.ids).unwrap();
+        };
+        let check_range = |p: &mut Part, range: &mut IndexProbe| {
+            if range.answer.is_some() { return; }
             if let Some(reason) = range.record_answer(probe(p, range.range, false)) {
                 p.member_refused = true;
                 p.refuse(reason);
             }
-        }
-        for member in s.index_members.iter(&s.ids) {
-            if let Err(reason) = member.range_slot {
+        };
+        let check_member = |p: &mut Part, slot: Result<Option<usize>, Reason>| {
+            if let Err(reason) = slot {
                 p.refuse(reason);
                 p.member_refused = true;
                 p.union_refused = true;
             }
+        };
+        if first {
+            for i in 0..s.unions.len() {
+                let (_, union) = s.unions.get_mut(i, &s.ids).unwrap();
+                check_union(p, union);
+            }
+            for i in 0..s.ranges.len() {
+                check_range(p, s.ranges.get_mut(i, &s.ids).unwrap());
+            }
+            for member in s.index_members.iter(&s.ids) {
+                check_member(p, member.range_slot);
+            }
+        } else if let Some(member) = s.index_members.get(p.last - p.first, &s.ids).copied() {
+            if let Ok(Some(slot)) = member.range_slot {
+                let last = s.unions.len() - 1;
+                check_union(p, &mut s.unions.get_mut(last, &s.ids).unwrap().1);
+                check_range(p, s.ranges.get_mut(slot, &s.ids).unwrap());
+            }
+            check_member(p, member.range_slot);
         }
         p.try_ticks += tick().wrapping_sub(start);
     });
@@ -1101,8 +1177,13 @@ impl Local {
 
     fn flush(&mut self) {
         self.at = 0;
-        let Some(p) = self.part.take() else { return; };
+        let Some(mut p) = self.part.take() else { return; };
         if p.walk.0 != EPOCH.load(Relaxed) { return; }
+        if self.scratch.as_ref().is_some_and(|s| s.index_members.len() as u64 > p.members) {
+            p.shortened = true;
+            p.refuse(Reason::IndexPart);
+            p.union_refused = true;
+        }
         details::ranges(&p, self.scratch.as_deref());
         add(MEMBERS, p.members);
         maximum(MEMBERS_MAX, p.members);
@@ -1115,7 +1196,7 @@ impl Local {
                 .filter(|_| p.reasons & (1 << Reason::IndexPart as u8) == 0);
             add(UNION_COMPARED, unions.clone().filter(|probe| probe.compared).count() as u64);
             add(UNION_DIFFERENT, unions.filter(|probe| probe.different).count() as u64);
-            CHECK[INDEX][UNIT_N].fetch_add(s.ranges.iter(&s.ids).filter(|p| matches!(p.answer, Some(Ok(_)))).count() as u64, Relaxed);
+            CHECK[INDEX][UNIT_N].fetch_add(s.ranges.iter(&s.ids).filter(|p| p.reached && matches!(p.answer, Some(Ok(_)))).count() as u64, Relaxed);
             CHECK[INDEX][UNIT_OK].fetch_add(s.ranges.iter(&s.ids).filter(|p| p.compared).count() as u64, Relaxed);
         }
         add(TRY_TICKS, p.try_ticks);

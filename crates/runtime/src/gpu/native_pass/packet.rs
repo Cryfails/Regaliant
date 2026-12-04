@@ -3927,25 +3927,31 @@ fn find_draw<'a>(
     {
         if hit.hint.member == 0 { pool.totals.rres_owner.first_member(first, worker, hit.walk.count); }
         let members = pool.view(hit.walk);
-        rres_member(&parts[hit.hint.slot], hit.walk, members, hit.hint.member, worker);
+        rres_member(&parts[hit.hint.slot], hit.walk, members, hit.hint.member, worker,
+            origin.chunk.map(|chunk| chunk.to));
     }
     Some(hit)
 }
 
-fn rres_member(parts: &AtomicU64, walk: &Walk, members: MemberView<'_>, i: usize, worker: bool) {
+fn rres_member(parts: &AtomicU64, walk: &Walk, members: MemberView<'_>, i: usize, worker: bool, owner_end: Option<u64>) {
     use super::rres_w as w;
     let key = (walk.epoch, walk.producer, walk.serial);
-    let at = members.member(i).unwrap().draw;
+    let member = members.member(i).unwrap();
+    let at = member.draw;
+    let range = |m: &Member| {
+        let run = members.run_of(m).unwrap();
+        (members.run_ordinal(m), w::index_range(run.index.ok(), m.settled.and(m.record).ok()))
+    };
     if let Some(end) = w::part_first(key, i) {
-        let part = members.members_from(i).take_while(|m| m.draw < end).map(|m| {
-            let run = members.run_of(m).unwrap();
-            (members.run_ordinal(m), w::index_range(run.index.ok(), m.settled.and(m.record).ok()))
-        });
+        // Only worker chunks give an explicit ownership bound. A main CP byte
+        // ceiling can still contain a suffix delegated to workers.
+        let owned = owner_end.map_or(at, |owner| owner.min(end));
+        let part = members.members_from(i).take_while(|m| m.draw == at || m.draw < owned).map(range);
         let parts = parts.fetch_add(1, Relaxed) + 1;
         w::start_part(key, walk.bounds.cursor, i, worker, parts, part);
     }
     let next = members.member(i + 1).map(|m| m.draw);
-    w::member(key, i, at, next);
+    w::member(key, i, at, next, || range(member));
 }
 
 fn with_draw<T>(at: u64, lookup: DrawLookup, hint: Option<DrawHint>, use_draw: impl FnOnce(DrawHit<'_>) -> T) -> Option<T> {
@@ -4133,6 +4139,10 @@ pub(in crate::gpu) fn begin_operands(at: u64, worker: bool, exec: Option<&mut cr
 
 pub(super) fn rres_submission_status(epoch: u64) -> SubmissionStatus {
     submissions::RRES.status(epoch)
+}
+
+pub(super) fn close_rres_submissions(epoch: u64) {
+    submissions::RRES.close(epoch);
 }
 
 pub(super) fn rres_matched_members() -> u64 {
@@ -5653,7 +5663,10 @@ mod tests {
     }
 
     fn add_indexed_boundary_walk(pool: &Pool, batch: &mut PendingBatch, start: u64) -> usize {
-        let count = storage::WIDTH + 1;
+        add_indexed_walk(pool, batch, start, storage::WIDTH + 1, rres_w2::plan::Seal::RegistryBusy)
+    }
+
+    fn add_indexed_walk(pool: &Pool, batch: &mut PendingBatch, start: u64, count: usize, w2_store: rres_w2::plan::Seal) -> usize {
         let end = start + count as u64 * 20;
         let bounds = Bounds { begin: start, cursor: start, ceiling: end, end };
         pool.producer(1, true, |producer, state| {
@@ -5667,7 +5680,7 @@ mod tests {
                 if i == 0 {
                     pool.push_run(id, walk, Run {
                         index: Ok((0x1000, 256, 32)),
-                        w2_store: rres_w2::plan::Seal::RegistryBusy,
+                        w2_store,
                         ..Default::default()
                     });
                 }
@@ -5681,6 +5694,204 @@ mod tests {
             batch.push(pool, id, walk, (FIXTURE_ORDINAL, start, end));
             id
         }).unwrap()
+    }
+
+    #[test]
+    fn rres_w2_window_drains_the_admitted_recording() {
+        e1_test("rres_w2_window_drains_the_admitted_recording", |_| {
+            use std::sync::mpsc::channel;
+            crate::hle::kernel::time::init();
+            crate::gpu::fe2::rres_fixture_enable();
+            let score = rres_w2::arm(FIXTURE_EPOCH).unwrap();
+            ACTIVE.store(FIXTURE_EPOCH | RRES_W2, Release);
+            let pool = Arc::new(Pool::new());
+            let mut pending = PendingBatch { w2: Some(score.clone()), ..PendingBatch::default() };
+            let start = 0x8000;
+            let end = start + 40;
+            add_indexed_walk(&pool, &mut pending, start, 2, rres_w2::plan::Seal::Unsealed);
+            pending.prune_overlaps(&pool);
+            let batch = pending.publish(&pool);
+            let origin = fixture_origin(&batch);
+            {
+                let _chunk = rres_w2::chunk(FIXTURE_EPOCH, end).unwrap();
+                find_draw(&origin, start, FIXTURE_EPOCH, DrawLookup::Begin { worker: true },
+                    None, |_| {}, |_, walk, _| Ok(walk.hash)).unwrap();
+                {
+                    let _packet = rres_w2::packet(start, 0x25).unwrap();
+                    assert!(rres_w2::clear_candidate());
+                    rres_w2::clear_result(rres_w2::ClearProof::unproved(rres_w2::ClearCause::DepthStencilClearWithColor));
+                    rres_w2::batch_close(29, "submit_for", "full");
+                    rres_w2::batch_open(30, true, true);
+                }
+                rres_w2::handoff(start + 20, end);
+                rres_w2::batch_close(30, "submit_for", "par");
+            }
+            std::thread::scope(|scope| {
+                let (entered, wait_entered) = channel();
+                let (release, wait_release) = channel();
+                let (exited, wait_exited) = channel();
+                scope.spawn(move || {
+                    let chunk = rres_w2::chunk(FIXTURE_EPOCH, end).unwrap();
+                    entered.send(()).unwrap();
+                    let _ = wait_release.recv();
+                    find_draw(&origin, start + 20, epoch(), DrawLookup::Begin { worker: true },
+                        None, |_| {}, |_, walk, _| Ok(walk.hash)).unwrap();
+                    {
+                        let _packet = rres_w2::packet(start + 20, 0x25).unwrap();
+                        assert!(rres_w2::clear_candidate());
+                        let mut causes = rres_w2::ClearCauses::default();
+                        for cause in [rres_w2::ClearCause::SampledImageOrTable, rres_w2::ClearCause::MissingCachedTarget,
+                            rres_w2::ClearCause::UncertainMetadata] { causes.insert(cause); }
+                        rres_w2::clear_result(rres_w2::ClearProof::Unproved(causes));
+                        assert!(!rres_w2::clear_candidate());
+                    }
+                    drop(chunk);
+                    exited.send(()).unwrap();
+                });
+                wait_entered.recv().unwrap();
+                let mut release = Some(release);
+                let drain = super::super::report::close_w2_window(FIXTURE_EPOCH, &score, std::time::Duration::from_secs(2), || {
+                    assert!(rres_w2::chunk(FIXTURE_EPOCH, start + 20).is_none());
+                    release.take().unwrap().send(()).unwrap();
+                    wait_exited.recv().unwrap();
+                });
+                let mut report = String::new();
+                rres_w2::render(&mut report, Some(6), 1, &score, Default::default(), drain);
+                drop(release);
+                assert_eq!(e1_counts(&report, "NPASS RRES_ACCOUNT ", &["matched", "pending", "resolved"]), [2, 0, 0]);
+                assert_eq!(e1_counts(&report, "NPASS RRES_CLOSE_TOTAL ",
+                    &["closes", "confirmed_reopen", "part_end", "unresolved_continuation", "lost"]), [2, 1, 1, 0, 0]);
+                assert!(report.lines().any(|l| l.contains("reason=resolver_store_id_unsealed count=first members=2")));
+                assert!(report.lines().any(|l| l.contains("reason=clear_unproven count=any members=2")));
+                assert_eq!(e1_counts(&report, "NPASS RRES_CLEAR ", &["sampled_image_or_table",
+                    "depth_stencil_clear_with_color", "missing_cached_target", "uncertain_metadata"]), [1, 1, 1, 1]);
+                assert_eq!(report.lines().filter(|l| l.starts_with("NPASS RRES_DIRECT ")
+                    && l.ends_with("share_of_matched=0.000000")).count(), 5);
+            });
+            let score = rres_w2::arm(FIXTURE_EPOCH + 1).unwrap();
+            let recording = rres_w2::chunk(FIXTURE_EPOCH + 1, start + 20).unwrap();
+            let drain = super::super::report::close_w2_window(FIXTURE_EPOCH + 1, &score, std::time::Duration::ZERO,
+                || panic!("expired drain must return"));
+            drop(recording);
+            let mut report = String::new();
+            rres_w2::render(&mut report, Some(6), 1, &score, Default::default(), drain);
+            assert_eq!(e1_counts(&report, "NPASS RRES_ACCOUNT ", &["pending"]), [1]);
+            assert!(report.lines().any(|l| l.starts_with("NPASS RRES_ACCOUNT ") && l.ends_with("drain=timeout")));
+
+            let epoch = FIXTURE_EPOCH + 2;
+            let score = rres_w2::arm(epoch).unwrap();
+            submissions::RRES.arm(epoch);
+            let mut submission = Some(submissions::RRES.measure(epoch, || Some(())).unwrap().0);
+            let mut recording = None;
+            let drain = super::super::report::close_w2_window(epoch, &score, std::time::Duration::from_secs(2), || {
+                assert!(submissions::RRES.measure(epoch, || Some(())).is_none());
+                if let Some(in_flight) = submission.take() {
+                    assert!(rres_w2::score(epoch).is_some());
+                    recording = Some(rres_w2::chunk(epoch, end).unwrap());
+                    drop(in_flight);
+                } else {
+                    assert!(rres_w2::chunk(epoch, end).is_none());
+                    drop(recording.take().unwrap());
+                }
+            });
+            assert!(matches!(drain, rres_w2::Drain::Complete));
+        });
+    }
+
+    #[test]
+    fn rres_w2_terminal_close_is_not_a_move() {
+        e1_test("rres_w2_terminal_close_is_not_a_move", |_| {
+            crate::hle::kernel::time::init();
+            let score = rres_w2::arm(FIXTURE_EPOCH).unwrap();
+            ACTIVE.store(FIXTURE_EPOCH | RRES_W2, Release);
+            let pool = Arc::new(Pool::new());
+            let mut pending = PendingBatch { w2: Some(score.clone()), ..PendingBatch::default() };
+            let start = 0x8000;
+            add_indexed_walk(&pool, &mut pending, start, 2, rres_w2::plan::Seal::Unsealed);
+            pending.prune_overlaps(&pool);
+            let batch = pending.publish(&pool);
+            let origin = fixture_origin(&batch);
+            for i in 0..2 {
+                let at = start + i * 20;
+                let _chunk = rres_w2::chunk(FIXTURE_EPOCH, start + 40).unwrap();
+                find_draw(&origin, at, FIXTURE_EPOCH, DrawLookup::Begin { worker: true },
+                    None, |_| {}, |_, walk, _| Ok(walk.hash)).unwrap();
+                let _packet = rres_w2::packet(at, 0x25).unwrap();
+                rres_w2::batch_close(29 + i, "submit_for", "par");
+                if i == 0 { rres_w2::batch_open(30, true, true); }
+            }
+            let mut report = String::new();
+            rres_w2::render(&mut report, Some(6), 1, &score, Default::default(), rres_w2::Drain::Complete);
+            assert_eq!(e1_counts(&report, "NPASS RRES_MOVE_TOTAL ", &["parts", "events", "before_first", "unproved"]),
+                [1, 1, 1, 0]);
+            {
+                let _chunk = rres_w2::chunk(FIXTURE_EPOCH, start + 40).unwrap();
+                find_draw(&origin, start, FIXTURE_EPOCH, DrawLookup::Begin { worker: true },
+                    None, |_| {}, |_, walk, _| Ok(walk.hash)).unwrap();
+                let _packet = rres_w2::packet(start, 0x25).unwrap();
+                rres_w2::batch_close(41, "submit_for", "par");
+                rres_w2::batch_open(42, true, false);
+            }
+            let mut report = String::new();
+            rres_w2::render(&mut report, Some(6), 1, &score, Default::default(), rres_w2::Drain::Complete);
+            assert_eq!(e1_counts(&report, "NPASS RRES_MOVE_TOTAL ", &["parts", "events", "before_first", "unproved"]),
+                [1, 2, 1, 1]);
+            assert!(report.lines().any(|l| l.starts_with("NPASS RRES_CLOSE ") && l.ends_with("disposition=unresolved_continuation")));
+        });
+    }
+
+    #[test]
+    fn rres_w0_coverage_charges_only_the_recorded_prefix() {
+        e1_test("rres_w0_coverage_charges_only_the_recorded_prefix", |_| {
+            crate::hle::kernel::time::init();
+            let pool = Arc::new(Pool::new());
+            let start = 0x8000;
+            let end = start + 60;
+            for (hand_off, omit_witness) in [(true, false), (false, false), (true, true)] {
+                rres_w::reset(FIXTURE_EPOCH);
+                rres_w::arm_ranges(FIXTURE_EPOCH);
+                pool.arm_w_parts(FIXTURE_EPOCH);
+                let mut pending = PendingBatch { w_parts: pool.w_parts(FIXTURE_EPOCH), ..PendingBatch::default() };
+                add_indexed_walk(&pool, &mut pending, start, 3, rres_w2::plan::Seal::Unsealed);
+                let batch = pending.publish(&pool);
+                let mut origin = fixture_origin(&batch);
+                let record = |origin: &Origin, i: u64, worker| {
+                    let at = start + i * 20;
+                    find_draw(origin, at, FIXTURE_EPOCH, DrawLookup::Rres { worker },
+                        None, |_| {}, |_, walk, _| Ok(walk.hash)).unwrap();
+                    rres_w::fixture_resolve_index();
+                    if !omit_witness || i != 0 {
+                        rres_w::index_bound(0x1000 + 16 * i, 12, 1, 16 * i);
+                    }
+                    rres_w::recorded(29, false);
+                    rres_w::finish_member(at);
+                };
+                {
+                    let _chunk = rres_w::chunk(FIXTURE_EPOCH, end).unwrap();
+                    record(&origin, 0, false);
+                    if hand_off {
+                        rres_w::handoff(start + 20, end);
+                    } else {
+                        record(&origin, 1, false);
+                        record(&origin, 2, false);
+                    }
+                }
+                if hand_off {
+                    origin.chunk = Some(WorkerChunk { from: start + 20, to: end, first_command: 0, commands: 2 });
+                    let _chunk = rres_w::chunk(FIXTURE_EPOCH, end).unwrap();
+                    record(&origin, 1, true);
+                    record(&origin, 2, true);
+                }
+                let mut report = String::new();
+                rres_w::render(&mut report, "W0", Some(6), 1, Default::default());
+                let counts = e1_counts(&report, "NPASS RRES_CHECK label=W0 view=6 kind=index ",
+                    &["units", "units_compared_direct", "resolved"]);
+                assert_eq!(counts, [3, if omit_witness { 2 } else { 3 }, 3]);
+                assert_eq!(counts[1] * 100 >= counts[0] * 99, !omit_witness);
+                let prefix = e1_counts(&report, "NPASS RRES_PART_RANGES ", &["prepared", "reached"]);
+                assert_eq!(prefix, if hand_off { [1, 1] } else { [3, 3] });
+            }
+        });
     }
 
     #[test]
@@ -6102,7 +6313,7 @@ mod tests {
         let report = || {
             let status = submissions.status(FIXTURE_EPOCH);
             let mut out = String::new();
-            super::super::rres_w2::render_account(&mut out, "6", &score, status);
+            super::super::rres_w2::render_account(&mut out, "6", &score, status, rres_w2::Drain::Complete);
             let row = out.lines().find(|line| line.starts_with("NPASS RRES_ACCOUNT ")).unwrap();
             (status.in_flight, row.to_owned())
         };

@@ -103,6 +103,8 @@ pub const WB_RING_RECORDS: u32 = 32768;
 
 /// The ring's records as made (`enable_marks`; a power of two): the guest thread's apply reads it.
 pub static WB_RING_N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(WB_RING_RECORDS);
+/// Whether the gather's ring is in cached host memory (`Gpu::buffer_cached`; logged by the runtime).
+pub static WB_RING_CACHED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Exact write-backs: the gather's pipeline and its ring (host-visible: the header's head,
 /// consumed, dropped and list count, then the records).
@@ -2183,7 +2185,8 @@ impl Exec {
         self.need_full();
         // The gather: its ring, layout, set and pipeline.
         let ring_bytes = (rdna::kernels::WB_GATHER_HEADER_DWORDS as u64 + records as u64 * rdna::kernels::WB_GATHER_RECORD_DWORDS as u64 + rdna::kernels::WB_LANDED_N as u64) * 4;
-        let ring = self.gpu.buffer(ring_bytes, true)?;
+        let (ring, cached) = self.gpu.buffer_cached(ring_bytes)?;
+        WB_RING_CACHED.store(cached, std::sync::atomic::Ordering::Relaxed);
         unsafe { std::ptr::write_bytes(ring.ptr, 0, 4 * rdna::kernels::WB_GATHER_HEADER_DWORDS as usize) };
         let wanted_bytes = rdna::kernels::MARK_SPAN_BYTES / 4096 / 8;
         let wanted = self.gpu.buffer(wanted_bytes, true)?;
@@ -2229,7 +2232,8 @@ impl Exec {
         self.need_full();
         let records = WB_RING_N.load(std::sync::atomic::Ordering::Relaxed).max(1024) as u64;
         let ring_bytes = (rdna::kernels::WB_GATHER_HEADER_DWORDS as u64 + records * rdna::kernels::WB_GATHER_RECORD_DWORDS as u64 + rdna::kernels::WB_LANDED_N as u64) * 4;
-        let ring = self.gpu.buffer(ring_bytes, true)?;
+        let (ring, cached) = self.gpu.buffer_cached(ring_bytes)?;
+        WB_RING_CACHED.store(cached, std::sync::atomic::Ordering::Relaxed);
         unsafe { std::ptr::write_bytes(ring.ptr, 0, 4 * rdna::kernels::WB_GATHER_HEADER_DWORDS as usize) };
         let (_pool, set) = self.gpu.buffer_set(set_layout, &[(0, vk::DescriptorType::STORAGE_BUFFER, b.buffer, b.size), (1, vk::DescriptorType::STORAGE_BUFFER, ring.buffer, ring.size), (2, vk::DescriptorType::STORAGE_BUFFER, wanted.buffer, wanted.size), (3, vk::DescriptorType::STORAGE_BUFFER, table.buffer, table.size)])?;
         let heads = self.gpu.buffer(WB_HEADS * 8, true)?;

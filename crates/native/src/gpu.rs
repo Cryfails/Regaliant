@@ -723,6 +723,19 @@ impl Gpu {
         self.buffer_in(size, want, host, extra)
     }
 
+    /// A buffer as `buffer(_, true)` makes it, in cached host memory where there is such a type
+    /// (whether it is): for what the CPU reads back. `buffer`'s first host-visible coherent type
+    /// is the write-combined one here, read one uncached access at a time (~110 ns a dword: the
+    /// write-backs' gather ring cost the guest thread 1-3.6 s a gather, NATIVE-FINDINGS.md
+    /// 2026-12-04 morning).
+    pub fn buffer_cached(&self, size: u64) -> Result<(Buffer, bool), String> {
+        let want = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT | vk::MemoryPropertyFlags::HOST_CACHED;
+        match self.buffer_in(size, want, true, vk::BufferUsageFlags::empty()) {
+            Ok(b) => Ok((b, true)),
+            Err(_) => Ok((self.buffer(size, true)?, false)),
+        }
+    }
+
     /// A mapped buffer in video memory that the CPU writes across the bus (without a resizable
     /// BAR, a small heap of its own), when there is such a memory type with room. The shaders
     /// then read it at video memory's speed: in system memory every read crosses the bus. For

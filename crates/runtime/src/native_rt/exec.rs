@@ -3174,20 +3174,35 @@ fn wb_apply(ptr: usize, heads: usize, k: u64, v: u64) {
         }
         // (Not imported, or it would not have come through the ring: its window wanted.)
         super::imports::ask(base);
+        // (Stored straight from the ring, in cached memory (`Gpu::buffer_cached`: read uncached
+        // it took 1-3.6 s a gather at the boot's and the level's start, NATIVE-FINDINGS.md
+        // 2026-12-04 morning), main's caches invalidated once for the page's written span after
+        // its stores.)
+        let ok = crate::gpu::cp::valid(base, 4096);
+        let (mut lo, mut hi) = (usize::MAX, 0usize);
         for w in 0..32usize {
             let mut m = unsafe { std::ptr::read_volatile(rec.add(1 + w)) };
             while m != 0 {
                 let b = m.trailing_zeros();
                 let run = (!(m >> b)).trailing_zeros().min(32 - b);
                 let d0 = w * 32 + b as usize;
-                let vals: Vec<u32> = (0..run as usize).map(|k| unsafe { std::ptr::read_volatile(rec.add(33 + d0 + k)) }).collect();
                 if wb_turn_on() {
+                    let vals: Vec<u32> = (0..run as usize).map(|k| unsafe { std::ptr::read_volatile(rec.add(33 + d0 + k)) }).collect();
                     wb_turn_count(1, base + 4 * d0 as u64, &vals);
                 }
-                crate::gpu::cp::native_guest_write(base + 4 * d0 as u64, &vals);
+                if ok {
+                    for k in d0..d0 + run as usize {
+                        unsafe { std::ptr::write_volatile((base + 4 * k as u64) as *mut u32, std::ptr::read_volatile(rec.add(33 + k))) };
+                    }
+                    lo = lo.min(d0);
+                    hi = hi.max(d0 + run as usize);
+                }
                 dwords += run as u64;
                 m = if b + run >= 32 { 0 } else { m & !(((1u32 << run) - 1) << b) };
             }
+        }
+        if hi > lo {
+            crate::gpu::cp::native_guest_invalidate(base + 4 * lo as u64, 4 * (hi - lo) as u64);
         }
         pages += 1;
         slot = slot.wrapping_add(1);
@@ -3521,6 +3536,25 @@ static GUEST_SENT: AtomicU64 = AtomicU64::new(0);
 /// Labels read back from the mirror for a wait (alone mode).
 static MIRROR_LABELS: AtomicU64 = AtomicU64::new(0);
 static GUEST_MADE: AtomicU64 = AtomicU64::new(0);
+/// The guest thread's time applying effects (ns, all run): a drain's line tells it apart from its
+/// wait for the GPU.
+static GUEST_APPLY_NS: AtomicU64 = AtomicU64::new(0);
+
+/// A guest effect's kind, for the guest thread's slow batches' lines.
+fn guest_kind(a: &GuestDone) -> usize {
+    match a {
+        GuestDone::Write(..) => 0,
+        GuestDone::Clock(..) => 1,
+        GuestDone::Eop(..) => 2,
+        GuestDone::Commit(..) => 3,
+        GuestDone::Copy(..) => 4,
+        GuestDone::Lod(..) => 5,
+        GuestDone::WriteBacks(..) => 6,
+        GuestDone::SubEnd(..) => 7,
+        GuestDone::Written(..) => 8,
+        GuestDone::Gather(..) => 9,
+    }
+}
 static ALONE_BLOCK_LOG: parking_lot::Mutex<Option<Instant>> = parking_lot::Mutex::new(None);
 
 /// Alone mode's diagnosis: the first 40 small DMA fills and copies the walk sends for guest memory.
@@ -3544,6 +3578,7 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                 crate::thread::pin_native();
                 while let Ok((v, acts)) = rx.recv() {
                     let (sems, vals) = ([sem], [v]);
+                    let tw = Instant::now();
                     loop {
                         match unsafe { dev.wait_semaphores(&ash::vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&vals), 100_000_000) } {
                             Ok(()) => break,
@@ -3554,6 +3589,9 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                             }
                         }
                     }
+                    let waited = tw.elapsed();
+                    let ta = Instant::now();
+                    let mut by_kind = [0u64; 10];
                     let n = GUEST_MADE.fetch_add(1, Ordering::Relaxed);
                     if n < 30 || super::shadow::TIMELINE_ON.load(Ordering::Relaxed) {
                         let what: Vec<String> = acts.iter().map(|a| match a {
@@ -3571,6 +3609,7 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                         crate::info!("native exec: alone mode: the GPU passed {v}: {}", what.join(", "));
                     }
                     for a in acts {
+                        let (k, t1) = (guest_kind(&a), Instant::now());
                         match a {
                             GuestDone::Write(addr, data) => {
                                 if wb_turn_on() {
@@ -3648,6 +3687,20 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                                     crate::gpu::cp::native_guest_write(dst, &words);
                                 }
                             }
+                        }
+                        by_kind[k] += t1.elapsed().as_nanos() as u64;
+                    }
+                    // (Effects of 20 ms or more logged by kind, the first 40.)
+                    let applied = ta.elapsed();
+                    GUEST_APPLY_NS.fetch_add(applied.as_nanos() as u64, Ordering::Relaxed);
+                    if applied >= Duration::from_millis(20) {
+                        static SLOW: AtomicU64 = AtomicU64::new(0);
+                        if SLOW.fetch_add(1, Ordering::Relaxed) < 40 {
+                            let names = ["writes", "timestamps", "interrupts", "flip commits", "copies", "LOD statistics", "write-backs", "submissions done", "written ranges told to main", "gathered dwords"];
+                            let mut parts: Vec<(u64, &str)> = by_kind.iter().zip(names).filter(|p| *p.0 > 0).map(|(t, n)| (*t, n)).collect();
+                            parts.sort_by(|a, b| b.0.cmp(&a.0));
+                            let what: Vec<String> = parts.iter().map(|(t, n)| format!("{n} {:.1}", *t as f64 / 1e6)).collect();
+                            crate::info!("native exec: alone mode: the guest thread took {:.1} ms over the effects of timeline value {v} (ms: {}), after {:.1} ms waiting for the GPU to pass it", applied.as_secs_f64() * 1e3, what.join(", "), waited.as_secs_f64() * 1e3);
                         }
                     }
                     GUEST_V_DONE.fetch_max(v, Ordering::Release);
@@ -12052,8 +12105,17 @@ impl Run {
         let _ = self.ex.flush();
         let want = LAST_SENT_V.load(Ordering::Acquire);
         let done0 = GUEST_V_DONE.load(Ordering::Acquire);
+        // (When the GPU passed the last value, and the guest thread's time over effects meanwhile:
+        // which of the two a long drain waits for.)
+        let (dev, sem, _) = self.ex.timeline_info();
+        let gpu_now = || unsafe { dev.get_semaphore_counter_value(sem) }.unwrap_or(0);
+        let a0 = GUEST_APPLY_NS.load(Ordering::Relaxed);
+        let mut gpu_at: Option<Duration> = None;
         let tw = Instant::now();
         while GUEST_V_DONE.load(Ordering::Acquire) < want && t.elapsed() < Duration::from_secs(2) && !crate::gpu::shutting_down() {
+            if gpu_at.is_none() && gpu_now() >= want {
+                gpu_at = Some(tw.elapsed());
+            }
             std::thread::sleep(Duration::from_micros(100));
         }
         // (One of 20 ms or more logged with its cause, the first 60: at the level's first frame a
@@ -12062,7 +12124,13 @@ impl Run {
             static LOGGED: AtomicU64 = AtomicU64::new(0);
             if t.elapsed() >= Duration::from_millis(20) && LOGGED.fetch_add(1, Ordering::Relaxed) < 60 {
                 let site = ["?", "a take's pages", "a snapshot's spans", "an upload"][n[0].min(3) as usize];
-                crate::info!("native exec: alone mode: a drain of {:.1} ms at flip {} ({:.1} ms waiting for {} timeline values to be done): {site}, {} pages, {} GPU-written since the last drain ({} of them with GPU results not yet in guest memory), {} DMA-written; the first GPU-written one's allocator {}", t.elapsed().as_secs_f64() * 1e3, self.flips, tw.elapsed().as_secs_f64() * 1e3, want.saturating_sub(done0), n[1], n[2], n[3], n[4], n[5]);
+                let c = gpu_now();
+                let gpu = match gpu_at {
+                    Some(d) => format!("after {:.1} ms", d.as_secs_f64() * 1e3),
+                    None if c >= want => "at its first look".to_string(),
+                    None => format!("not yet ({} values short)", want - c),
+                };
+                crate::info!("native exec: alone mode: a drain of {:.1} ms at flip {} ({:.1} ms waiting for {} timeline values to be done; the GPU passed the last {gpu}, the guest thread's effects took {:.1} ms meanwhile): {site}, {} pages, {} GPU-written since the last drain ({} of them with GPU results not yet in guest memory), {} DMA-written; the first GPU-written one's allocator {}", t.elapsed().as_secs_f64() * 1e3, self.flips, tw.elapsed().as_secs_f64() * 1e3, want.saturating_sub(done0), (GUEST_APPLY_NS.load(Ordering::Relaxed) - a0) as f64 / 1e6, n[1], n[2], n[3], n[4], n[5]);
             }
         }
         if GUEST_V_DONE.load(Ordering::Acquire) < want {
@@ -15115,6 +15183,7 @@ fn run(rx: Receiver<Msg>) {
                     WANTED.store(g.wanted.ptr as usize, Ordering::Relaxed);
                 }
                 EXACT_ON.store(true, Ordering::Relaxed);
+                crate::info!("native exec: alone mode: the write-backs' gather ring in {} host memory", if ::native::exec::WB_RING_CACHED.load(Ordering::Relaxed) { "cached" } else { "uncached (write-combined)" });
                 if exact_all() {
                     if let Some(g) = ex.wbg.as_ref() {
                         let bytes = (rdna::kernels::MARK_SPAN_BYTES / 4096 / 8) as usize;

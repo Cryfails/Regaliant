@@ -1131,8 +1131,21 @@ pub fn native_guest_write(a: u64, data: &[u32]) {
     if !valid(a, 4 * data.len() as u64) {
         return;
     }
+    // (The caches' invalidation once for the slice, after its stores: a copy made meanwhile goes
+    // with it. It was once a dword before each store (`wr32`), ~27 million times in a boot's first
+    // 10 s; once a slice made no clear change to the gathers' 1-3.6 s, whose cause was their ring
+    // read uncached, NATIVE-FINDINGS.md 2026-12-04 morning.)
     for (k, &v) in data.iter().enumerate() {
-        unsafe { wr32(a + 4 * k as u64, v) };
+        unsafe { std::ptr::write_volatile((a + 4 * k as u64) as *mut u32, v) };
+    }
+    super::precache::invalidate(a, 4 * data.len() as u64);
+}
+
+/// Main's caches over guest [a, a+len) invalidated after the native guest thread stored there
+/// itself (`wb_apply`: once a page, not once a run of dwords).
+pub fn native_guest_invalidate(a: u64, len: u64) {
+    if valid(a, len) {
+        super::precache::invalidate(a, len);
     }
 }
 

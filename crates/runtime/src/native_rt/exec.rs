@@ -10745,8 +10745,9 @@ impl Run {
                 crate::info!("native exec: its own images (not over main's memory): {}", self.img.private_report());
             }
             crate::info!("native exec: images made zeroed {} so far", self.ex.stats.images_zeroed);
-            if self.img.stats.private_zeroed > 0 {
-                crate::info!("native exec: images in GPU-private memory made zeroed {} so far (DS_NATIVE_PRIVATE_FRESH)", self.img.stats.private_zeroed);
+            if shares_textures() {
+                let st = &self.img.stats;
+                crate::info!("native exec: images over main's memory so far: {} made ({} of them promoted), {} given up ({} for the executor's writes, {} main dropped or moved), {} images superseded", st.shared, st.promoted, st.share_retired, st.unshared, st.share_dropped, st.superseded);
             }
             if own_ww() {
                 crate::info!("native exec: own pages the CPU wrote, taken by the submissions' snapshots so far: {} ({} as at their last copy, not taken again; {} looks put off); of those the submission's work writes again: {} taken, {} as at their last copy, {} looks that could not tell (all taken), {} handed to earlier snapshots; frame allocators' own pages taken for being unlike their last copy {}; pages this frame's work wrote applied but for its bytes {}", SNAP_OWN_PAGES.load(Ordering::Relaxed), SNAP_OWN_SAME.load(Ordering::Relaxed), SNAP_OWN_MISSED.load(Ordering::Relaxed), SNAP_FORCE_PAGES.load(Ordering::Relaxed), SNAP_FORCE_SAME.load(Ordering::Relaxed), FORCE_LOOKS_FAILED.load(Ordering::Relaxed), FORCE_EARLIER.load(Ordering::Relaxed), SNAP_FRAME_PAGES.load(Ordering::Relaxed), SNAP_MERGE_PAGES.load(Ordering::Relaxed));
@@ -11901,7 +11902,6 @@ impl Run {
                 }
             }
             self.private_ids = ids;
-            self.img.private_ids = ids.to_vec();
             self.clear_gpu_ids = gpu;
             self.private_ids_at = self.flips.max(1);
         }

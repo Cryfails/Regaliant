@@ -20,10 +20,12 @@
 //!   this device (NATIVE-DESIGN.md 7m): a spin dispatch of a few workgroups timed alone, two one
 //!   after the other on one queue, and two at once on two queues of the graphics family and on the
 //!   graphics and the compute-only families.
-//! - `gpu-load <percent> <seconds> [groups]` (diagnosis): another process's work on the GPU, as
-//!   a desktop program's would be: spin dispatches of ~1 ms filling `percent` of each 16.7 ms,
-//!   for `seconds`, then it ends (the rainbow fault came in boots with the GPU ~25% busy from
-//!   the user's programs, NATIVE-FINDINGS.md 2026-12-04 evening).
+//! - `gpu-load <percent> <seconds> [groups] [period ms] [dispatch ms] [MiB held]` (diagnosis):
+//!   another process's work on the GPU, as a desktop program's would be: spin dispatches of ~1 ms
+//!   (or `dispatch ms`) filling `percent` of each 16.7 ms (or `period ms`), for `seconds`, then
+//!   it ends; with `MiB held`, that much video memory held and written once (the rainbow fault
+//!   came in boots with the GPU ~25% busy from the user's programs, ~1.1 GB of video memory
+//!   theirs, NATIVE-FINDINGS.md 2026-12-04 evening).
 //! - `image-test`: the executor's images: several formats, levels, layers
 //!   and a 3D image written level by level and read back.
 //! - `mark-time --hash <h> [--limit <s>] [--forms a,b] [<game folder>]`: the compute program
@@ -58,7 +60,10 @@ fn main() {
             let pct: f64 = args.next().and_then(|v| v.parse().ok()).unwrap_or(25.0);
             let secs: f64 = args.next().and_then(|v| v.parse().ok()).unwrap_or(60.0);
             let groups: u32 = args.next().and_then(|v| v.parse().ok()).unwrap_or(128);
-            gpu_load(pct, secs, groups)
+            let period: f64 = args.next().and_then(|v| v.parse().ok()).unwrap_or(1000.0 / 60.0);
+            let each: f64 = args.next().and_then(|v| v.parse().ok()).unwrap_or(1.0);
+            let hold: u64 = args.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            gpu_load(pct, secs, groups, period, each, hold)
         }
         "mark-time" => mark_time(args.collect(), &cwd),
         _ => {
@@ -289,8 +294,9 @@ fn queue_overlap(groups: u32) {
     unsafe { device.device_wait_idle() }.ok();
 }
 
-/// `gpu-load <percent> <seconds> [groups]`: see the module's notes.
-fn gpu_load(pct: f64, secs: f64, groups: u32) {
+/// `gpu-load <percent> <seconds> [groups] [period ms] [dispatch ms] [MiB held]`: see the module's
+/// notes. (A desktop program drawing at the display's rate: a short period, short dispatches.)
+fn gpu_load(pct: f64, secs: f64, groups: u32, period: f64, each: f64, hold: u64) {
     use ash::vk;
     let entry = unsafe { ash::Entry::load() }.expect("Vulkan loader");
     let app = vk::ApplicationInfo::default().application_name(c"regaliant-native-load").api_version(vk::API_VERSION_1_3);
@@ -353,19 +359,49 @@ fn gpu_load(pct: f64, secs: f64, groups: u32) {
             t.elapsed().as_secs_f64() * 1e3
         }
     };
-    // (Calibrated: one dispatch ~1 ms, the best of three.)
+    // (The video memory held: buffers of up to 256 MiB, each filled once so that it is resident.)
+    let mut held: Vec<(vk::Buffer, vk::DeviceMemory)> = Vec::new();
+    let (mut left, mut held_bytes) = (hold << 20, 0u64);
+    while left > 0 {
+        let size = left.min(256 << 20);
+        left -= size;
+        let b = unsafe { device.create_buffer(&vk::BufferCreateInfo::default().size(size).usage(vk::BufferUsageFlags::TRANSFER_DST), None) }.expect("held buffer");
+        let r = unsafe { device.get_buffer_memory_requirements(b) };
+        let Some(t) = (0..mprops.memory_type_count).find(|&i| r.memory_type_bits & (1 << i) != 0 && mprops.memory_types[i as usize].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)) else { break };
+        let Ok(m) = (unsafe { device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(r.size).memory_type_index(t), None) }) else {
+            println!("gpu-load: video memory held stopped at {} MiB (allocation refused)", held_bytes >> 20);
+            unsafe { device.destroy_buffer(b, None) };
+            break;
+        };
+        unsafe {
+            device.bind_buffer_memory(b, m, 0).expect("bind held");
+            device.reset_command_buffer(cb, vk::CommandBufferResetFlags::empty()).expect("reset");
+            device.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).expect("begin");
+            device.cmd_fill_buffer(cb, b, 0, vk::WHOLE_SIZE, 0x5a5a_5a5a);
+            device.end_command_buffer(cb).expect("end");
+            device.reset_fences(&[fence]).expect("reset fence");
+            let cbs = [cb];
+            device.queue_submit(q, &[vk::SubmitInfo::default().command_buffers(&cbs)], fence).expect("submit");
+            device.wait_for_fences(&[fence], true, u64::MAX).expect("wait");
+        }
+        held.push((b, m));
+        held_bytes += size;
+    }
+    if hold > 0 {
+        println!("gpu-load: {} MiB of video memory held", held_bytes >> 20);
+    }
+    // (Calibrated: one dispatch ~`each` ms, the best of three.)
     let mut iters = 1u32 << 12;
     loop {
         let t = (0..3).map(|_| run(1, iters)).fold(f64::MAX, f64::min);
-        if t >= 0.6 || iters >= 1 << 30 {
-            iters = ((iters as f64) / t.max(0.001)).clamp(1.0, u32::MAX as f64) as u32;
+        if t >= 0.6 * each || iters >= 1 << 30 {
+            iters = ((iters as f64) * each / t.max(0.001)).clamp(1.0, u32::MAX as f64) as u32;
             break;
         }
         iters = iters.saturating_mul(2);
     }
-    let period = 1000.0 / 60.0;
-    let n = ((pct / 100.0 * period).round() as u32).max(1);
-    println!("gpu-load: {groups} workgroups of {}, {iters} steps a dispatch (~1 ms), {n} a period of {period:.1} ms ({pct}%), for {secs} s", rdna::kernels::LATENCY_LOCAL_SIZE);
+    let n = ((pct / 100.0 * period / each).round() as u32).max(1);
+    println!("gpu-load: {groups} workgroups of {}, {iters} steps a dispatch (~{each} ms), {n} a period of {period:.1} ms ({pct}%), for {secs} s", rdna::kernels::LATENCY_LOCAL_SIZE);
     let start = std::time::Instant::now();
     let (mut busy, mut periods) = (0.0f64, 0u64);
     while start.elapsed().as_secs_f64() < secs {
@@ -378,7 +414,13 @@ fn gpu_load(pct: f64, secs: f64, groups: u32) {
         }
     }
     println!("gpu-load: {periods} periods, busy {:.2} ms a period on average ({:.0}%)", busy / periods.max(1) as f64, busy / periods.max(1) as f64 / period * 100.0);
-    unsafe { device.device_wait_idle() }.ok();
+    unsafe {
+        device.device_wait_idle().ok();
+        for (b, m) in held {
+            device.destroy_buffer(b, None);
+            device.free_memory(m, None);
+        }
+    }
 }
 
 fn mirror_test() {

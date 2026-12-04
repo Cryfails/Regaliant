@@ -104,8 +104,6 @@ pub struct IStats {
     pub views_recycled: u64,
     /// New images main's cache did not hold yet, cleared to zeros meanwhile (`fill_now`).
     pub unfilled_zeroed: u64,
-    /// New images in GPU-private memory cleared to zeros (`private_fresh`).
-    pub private_zeroed: u64,
     /// Sampled views of T#s with a MIN_LOD clamp (diagnosis, `make_view`).
     pub min_lod_views: u64,
     /// Alone mode: streamed chunks' texture bases noted (`note_streamed`), the asks they added
@@ -123,6 +121,8 @@ pub struct IStats {
     pub unshared: u64,
     pub share_dropped: u64,
     pub imports_released: u64,
+    /// Images over main's memory given up (`retire_one`).
+    pub share_retired: u64,
     pub evicted_bytes: u64,
 }
 
@@ -311,9 +311,6 @@ pub struct Reg {
     /// lines (`probe_after`), written beside a dumped frame's images as `probe.txt`.
     probe_last: HashMap<ImageKey, Vec<u8>>,
     probe_lines: Vec<String>,
-    /// The engine allocators whose MiBs are GPU-private memory, by ID (`Run::private_ids`; empty
-    /// until known): `private_fresh`.
-    pub private_ids: Vec<bool>,
     import_release: Vec<(u64, u64)>,
     /// Images of the executor's own made when main had no image of theirs to share yet (or one
     /// in memory not exported), tried again at the flips (`promote`), with the tries so far.
@@ -630,15 +627,6 @@ fn probe_cfg() -> Option<&'static (f32, f32, f32, f32, Vec<u64>)> {
     .as_ref()
 }
 
-/// `DS_NATIVE_PRIVATE_FRESH=1`: the executor's images in GPU-private memory (`DS_NATIVE_GPU_PRIVATE`,
-/// the GPU-type render targets' allocator: guest memory there holds none of the GPU's work, main's
-/// cache only its stale bytes) made its own and zeroed, every level and layer, never made over
-/// main's memory nor filled from main's cache.
-fn private_fresh() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_NATIVE_PRIVATE_FRESH").ok().as_deref() == Some("1"))
-}
-
 /// `DS_NATIVE_WATCH_INIT=<base>+<base>...` (diagnosis): how the executor's images at those bases
 /// get contents other than the GPU's work, each with the title's flip: made (over main's memory,
 /// with main's bytes as they stand, or its own), filled from main's cache (each piece's largest
@@ -654,6 +642,19 @@ fn watch_init(base: u64) -> bool {
 /// cache holds until main's cache has it: `zero` (the default: zero blocks, black), `leave` (what
 /// its memory held: other images' bytes read as blocks, the rainbow fault's suspect, NATIVE-
 /// FINDINGS.md 2026-12-04 evening) or `poison` (diagnosis: the record ring's bytes, garbage blocks).
+/// `DS_NATIVE_PIN_EARLY=1` (a test): an image over main's memory gives its region back at its
+/// retirement, as before 2026-12-04 evening, not once the executor destroyed it.
+fn pin_early() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("DS_NATIVE_PIN_EARLY").is_ok_and(|v| v == "1");
+        if on {
+            crate::info!("native exec: DS_NATIVE_PIN_EARLY=1: the images over main's memory give their regions back at their retirement (the old way, a test)");
+        }
+        on
+    })
+}
+
 fn block_miss() -> u8 {
     static M: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *M.get_or_init(|| match std::env::var("DS_NATIVE_BLOCK_MISS").ok().as_deref() {
@@ -912,11 +913,6 @@ impl Reg {
         }
     }
 
-    /// Whether `base` lies in GPU-private memory and such images start zeroed (`private_fresh`).
-    fn fresh_private(&self, base: u64) -> bool {
-        private_fresh() && !self.private_ids.is_empty() && self.private_ids.get(crate::engine::owner(base) as usize).copied().unwrap_or(false)
-    }
-
     /// After a draw or dispatch of the frame being dumped (`DS_NATIVE_PROBE`): the probed boxes
     /// read, each change noted with the op (the last one `note_frame_op` took).
     pub fn probe_after(&mut self, ex: &mut Exec) {
@@ -982,7 +978,7 @@ impl Reg {
             pins.extend(img.n.pin);
         }
         for p in pins {
-            self.unpin(p);
+            self.unpin(p, false);
         }
         self.view_users.clear();
         ex.images.free(&ex.gpu.device);
@@ -1148,8 +1144,7 @@ impl Reg {
         // (Alone mode: main's cache makes no image on its own, nothing drawing through it: asked
         // for this texture from a T# of it the title registered, its uploads submitted and waited
         // for, so that it can be shared. Not for images the executor writes.)
-        let fresh = self.fresh_private(grown.base);
-        if !fresh && super::exec::alone() && super::exec::shares_textures() && !self.no_share.contains(&grown) && !self.written.contains_key(&grown) {
+        if super::exec::alone() && super::exec::shares_textures() && !self.no_share.contains(&grown) && !self.written.contains_key(&grown) {
             let raw = self.sampled.values().map(|(r, _)| r.clone()).find(|r| {
                 let t = Tsharp::decode(r);
                 t.base == key.base && Images::key_of(&t).is_some_and(|k| k.width == key.width && k.height == key.height && k.format == key.format)
@@ -1169,7 +1164,7 @@ impl Reg {
                 }
             }
         }
-        let shared_from = if !fresh && super::exec::shares_textures() && !self.no_share.contains(&grown) { Some(self.share(ex, &grown, &d, false)) } else { None };
+        let shared_from = if super::exec::shares_textures() && !self.no_share.contains(&grown) { Some(self.share(ex, &grown, &d, false)) } else { None };
         let (n, share_at) = match shared_from {
             Some(Ok((n, at))) => (n, Some(at)),
             Some(Err(later)) => {
@@ -1231,25 +1226,6 @@ impl Reg {
             self.stats.shared += 1;
             if self.stats.shared <= 4 {
                 crate::info!("native exec: image {:#x} {}x{}x{} {:?} ({} levels) made over main's memory of it (shared, no fill)", grown.base, grown.width, grown.height, grown.layers, grown.format, grown.levels);
-            }
-            return Ok(grown);
-        }
-        if fresh {
-            // (`private_fresh`: zeros, as fresh memory gives; block-compressed images cannot be
-            // cleared, GPU work feeds them their blocks, `feed_blocks`.)
-            if !block_format(grown.format) {
-                let img = &self.images[&grown];
-                let r = if crate::gpu::images::is_depth(grown.format) {
-                    ex.clear_image(&img.n, Some((0.0, 0)), None, 0, vk::REMAINING_ARRAY_LAYERS)
-                } else {
-                    ex.clear_image(&img.n, None, Some(vk::ClearColorValue { uint32: [0; 4] }), 0, vk::REMAINING_ARRAY_LAYERS)
-                };
-                if r.is_ok() {
-                    self.stats.private_zeroed += 1;
-                }
-            }
-            if let Some(img) = self.images.get_mut(&grown) {
-                img.synced = true;
             }
             return Ok(grown);
         }
@@ -1336,7 +1312,7 @@ impl Reg {
             let d = self.images[&k].n.desc;
             match self.share(ex, &k, &d, true) {
                 Ok((n, at)) => {
-                    self.retire_one(ex, k);
+                    self.retire_one(ex, k, "its own copy made over main's");
                     self.images.insert(k, Img { n, synced: true, last: self.title_flip, first: self.title_flip });
                     self.layout_gen += 1;
                     self.at_base.entry(k.base).or_default().push(k);
@@ -1418,16 +1394,25 @@ impl Reg {
     /// Main's regions held by images the executor destroyed since (`NImage::pin`) given back.
     fn release_pins(&mut self, ex: &mut Exec) {
         for p in ex.take_released_pins() {
-            self.unpin(p);
+            if pin_early() {
+                crate::gpu::images::native_region_gone(p.0, p.1);
+            } else {
+                self.unpin(p, true);
+            }
         }
     }
 
-    fn unpin(&mut self, p: (u64, u64)) {
-        crate::gpu::images::native_unpin(p.0, p.1);
-        if let Some(n) = self.pins_by_import.get_mut(&p.0) {
+    /// (`retired`: an image `retire_one` gave up, `gpu::images::native_pin_retired`.)
+    fn unpin(&mut self, p: (u64, u64), retired: bool) {
+        crate::gpu::images::native_unpin(p.0, p.1, retired);
+        self.import_unheld(p.0);
+    }
+
+    fn import_unheld(&mut self, id: u64) {
+        if let Some(n) = self.pins_by_import.get_mut(&id) {
             *n -= 1;
             if *n == 0 {
-                self.pins_by_import.remove(&p.0);
+                self.pins_by_import.remove(&id);
             }
         }
     }
@@ -1447,21 +1432,37 @@ impl Reg {
         if watch_init(key.base) {
             crate::info!("native exec: watch init: {:#x} {:?} {}x{}x{} over main's memory is written by the executor at title flip {}: made its own", key.base, key.format, key.width, key.height, key.layers, self.title_flip);
         }
-        self.retire_one(ex, *key);
+        self.retire_one(ex, *key, "written by the executor");
         self.no_share.insert(*key);
         self.stats.unshared += 1;
-        if self.stats.unshared <= 8 {
-            crate::info!("native exec: image {:#x} {}x{}x{} {:?} made over main's memory is written by the executor: made its own", key.base, key.width, key.height, key.layers, key.format);
+        if self.stats.unshared <= 200 {
+            crate::info!("native exec: image {:#x} {}x{}x{} {:?} made over main's memory is written by the executor at title flip {}: made its own ({} so far)", key.base, key.width, key.height, key.layers, key.format, self.title_flip, self.stats.unshared);
         }
         self.resolve(ex, key)
     }
 
     /// Image `k` given up: retired once the GPU is past the work recorded so far, the heap
     /// indices and attachment views over it made again at their next use. Its bytes, if any.
-    fn retire_one(&mut self, ex: &mut Exec, k: ImageKey) -> Option<u64> {
+    /// (`why`: logged for an image over main's memory.)
+    fn retire_one(&mut self, ex: &mut Exec, k: ImageKey, why: &str) -> Option<u64> {
         let img = self.images.remove(&k)?;
         self.layout_gen += 1;
         self.shared_remove(&k);
+        if let Some(p) = img.n.pin {
+            // (`DS_NATIVE_PIN_EARLY=1`: the old way, for a test, the region given back now, its
+            // import free to go while the image stands.)
+            if pin_early() {
+                crate::gpu::images::native_unpin_early(p.0, p.1);
+                self.import_unheld(p.0);
+            } else {
+                crate::gpu::images::native_pin_retired(p.0, p.1);
+            }
+            self.stats.share_retired += 1;
+            let n = self.stats.share_retired;
+            if n <= 60 || n % 500 == 0 {
+                crate::info!("native exec: image {:#x} {}x{}x{} {:?} over main's memory (region {:#x}+{:#x}) retired at title flip {} ({why}; {n} so far{})", k.base, k.width, k.height, k.layers, k.format, p.0, p.1, self.title_flip, if pin_early() { "; its region given back now, DS_NATIVE_PIN_EARLY" } else { "" });
+            }
+        }
         let mut views = Vec::new();
         for (i, st, vs) in self.view_users.remove(&k).unwrap_or_default() {
             self.made.remove(&(i, st as u32));
@@ -1504,7 +1505,7 @@ impl Reg {
             let now: Vec<Option<(u64, u64)>> = crate::gpu::images::with(|im| keys.iter().map(|k| im.share_source(k).ok().map(|s| (vk::Handle::as_raw(s.memory), s.offset))).collect());
             for (k, n) in keys.iter().zip(now) {
                 if n.is_none() || n != self.shared.get(k).copied() {
-                    self.retire_one(ex, *k);
+                    self.retire_one(ex, *k, if n.is_none() { "main dropped it" } else { "main moved it" });
                     self.stats.share_dropped += 1;
                     // (The first 40 and every 200th: main's region stays held until the executor
                     // destroyed the image, `NImage::pin`.)
@@ -1779,7 +1780,7 @@ impl Reg {
         }
         let (mut n, mut bytes) = (0u64, 0u64);
         for k in victims {
-            if let Some(b) = self.retire_one(ex, k) {
+            if let Some(b) = self.retire_one(ex, k, "unused") {
                 self.written.remove(&k);
                 self.drawn.remove(&k);
                 self.fed.remove(&k);
@@ -2410,9 +2411,8 @@ impl Reg {
     /// and the (level, layer) to go on from, or None when the image is whole (its sequence taken
     /// then only).
     fn sync_range(&mut self, ex: &mut Exec, key: &ImageKey, read: impl Fn(&ImageKey, u32, u32, u32) -> Result<(Vec<u8>, ImageKey, u64), String>, from: (u32, u32), budget: u64) -> Result<(u64, Option<(u32, u32)>), String> {
-        // (Over main's memory: main's texels already. In GPU-private memory, `private_fresh`: main's
-        // bytes are stale, the image keeps its own.)
-        if self.shared.contains_key(key) || self.fresh_private(key.base) {
+        // (Over main's memory: main's texels already.)
+        if self.shared.contains_key(key) {
             return Ok((0, None));
         }
         let mut seq = None;
@@ -2522,8 +2522,12 @@ impl Reg {
                 if slow {
                     read_parts_note(&p0, &format!("the slow fill of {:#x} {}x{}x{}", key.base, key.width, key.height, key.layers));
                 }
-                if self.stats.now_fills <= 8 || slow {
-                    crate::info!("native exec: new image {:#x} {}x{}x{} {:?} ({} levels) filled from main's cache at its first use ({} KiB, {:.2} ms)", key.base, key.width, key.height, key.layers, key.format, key.levels, b >> 10, t0.elapsed().as_secs_f64() * 1e3);
+                // (And the first 300 of a render target's size, with the title flip: the rainbow fault's
+                // loop may take one from main's copy of memory the GPU wrote.)
+                static BIG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let big = key.width as u64 * key.height as u64 >= 512 * 512 && !block_format(key.format) && BIG.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 300;
+                if self.stats.now_fills <= 8 || slow || big {
+                    crate::info!("native exec: new image {:#x} {}x{}x{} {:?} ({} levels) filled from main's cache at its first use at title flip {} ({} KiB, {:.2} ms)", key.base, key.width, key.height, key.layers, key.format, key.levels, self.title_flip, b >> 10, t0.elapsed().as_secs_f64() * 1e3);
                 }
                 true
             }

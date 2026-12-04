@@ -1003,7 +1003,7 @@ fn reap_dead_images() {
             if d.seq.is_none() && oldest_open >= d.generation {
                 d.seq = Some(next - 1);
             }
-            if matches!(d.seq, Some(s) if done >= s) && !lost && bytes < REAP_IMAGE_BYTES && !super::images::native_pinned(&d.img.mem) {
+            if matches!(d.seq, Some(s) if done >= s) && !lost && bytes < REAP_IMAGE_BYTES && !super::images::native_pinned_at(&d.img.mem, "freed") {
                 let d = g.swap_remove(i);
                 bytes += d.img.mem.bytes();
                 out.push(d.img);

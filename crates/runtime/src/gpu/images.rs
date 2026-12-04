@@ -3479,18 +3479,57 @@ fn push_zero_regions(lay: &tiling::Layout, block: bool, off: u64, zeroed: &[(usi
 /// eviction, its moves back to video memory and the freeing of its dead images never give them to
 /// another image while the native one stands. Main's reaper runs in alone mode only since
 /// 2026-11-30 (`exec::alone_reap_tick`): before, nothing was ever evicted or freed there.
-static NATIVE_PINS: parking_lot::Mutex<Option<std::collections::HashMap<(u64, u64), u32>>> = parking_lot::Mutex::new(None);
+/// (Per region: the pins, how many of them images the executor retired hold (`native_pin_retired`),
+/// and the retired images standing on it whose pins were given back at their retirement, the old
+/// way (`native_unpin_early`).)
+static NATIVE_PINS: parking_lot::Mutex<Option<std::collections::HashMap<(u64, u64), [u32; 3]>>> = parking_lot::Mutex::new(None);
 
 pub fn native_pin(memory: u64, offset: u64) {
-    *NATIVE_PINS.lock().get_or_insert_with(std::collections::HashMap::new).entry((memory, offset)).or_insert(0) += 1;
+    NATIVE_PINS.lock().get_or_insert_with(std::collections::HashMap::new).entry((memory, offset)).or_insert([0, 0, 0])[0] += 1;
 }
 
-pub fn native_unpin(memory: u64, offset: u64) {
+/// The old way (`DS_NATIVE_PIN_EARLY=1`, for a test): a retired image's pin given back at its
+/// retirement, the image standing until the executor destroys it (`native_region_gone`).
+pub fn native_unpin_early(memory: u64, offset: u64) {
+    if let Some(n) = NATIVE_PINS.lock().as_mut().and_then(|m| m.get_mut(&(memory, offset))) {
+        n[0] = n[0].saturating_sub(1);
+        n[1] = n[1].min(n[0]);
+        n[2] += 1;
+    }
+}
+
+/// A retired image whose pin `native_unpin_early` gave back destroyed.
+pub fn native_region_gone(memory: u64, offset: u64) {
     let mut g = NATIVE_PINS.lock();
     if let Some(m) = g.as_mut() {
         if let Some(n) = m.get_mut(&(memory, offset)) {
-            *n -= 1;
-            if *n == 0 {
+            n[2] = n[2].saturating_sub(1);
+            if *n == [0, 0, 0] {
+                m.remove(&(memory, offset));
+            }
+        }
+    }
+}
+
+/// One of the region's pins now held by an image the executor retired: the GPU may still read it
+/// until the executor destroys it (`native_pinned_at` counts this cache's uses held back by those).
+pub fn native_pin_retired(memory: u64, offset: u64) {
+    if let Some(n) = NATIVE_PINS.lock().as_mut().and_then(|m| m.get_mut(&(memory, offset))) {
+        n[1] = (n[1] + 1).min(n[0]);
+    }
+}
+
+/// (`retired`: the pin was a retired image's, `native_pin_retired`.)
+pub fn native_unpin(memory: u64, offset: u64, retired: bool) {
+    let mut g = NATIVE_PINS.lock();
+    if let Some(m) = g.as_mut() {
+        if let Some(n) = m.get_mut(&(memory, offset)) {
+            n[0] = n[0].saturating_sub(1);
+            if retired {
+                n[1] = n[1].saturating_sub(1);
+            }
+            n[1] = n[1].min(n[0]);
+            if *n == [0, 0, 0] {
                 m.remove(&(memory, offset));
             }
         }
@@ -3501,7 +3540,40 @@ pub fn native_unpin(memory: u64, offset: u64) {
 pub fn native_pinned(m: &super::slab::Mem) -> bool {
     let g = NATIVE_PINS.lock();
     let Some(p) = g.as_ref().filter(|p| !p.is_empty()) else { return false };
-    super::slab::block_of(m).is_some_and(|(mem, _, _)| p.contains_key(&(vk::Handle::as_raw(mem), m.offset)))
+    super::slab::block_of(m).is_some_and(|(mem, _, _)| p.get(&(vk::Handle::as_raw(mem), m.offset)).is_some_and(|n| n[0] > 0))
+}
+
+/// `native_pinned` where this cache would free or move the region (`site`): a region held only by
+/// images the executor retired, which its work in flight may still read, counted and logged once
+/// a region and site. Before 2026-12-04 evening those regions were given back at the images'
+/// retirement (the rainbow fault's suspect): these are the moments that could have struck. The
+/// old way (`native_unpin_early`) counts the same moments let through.
+pub fn native_pinned_at(m: &super::slab::Mem, site: &'static str) -> bool {
+    let g = NATIVE_PINS.lock();
+    let Some(p) = g.as_ref().filter(|p| !p.is_empty()) else { return false };
+    let Some((mem, _, _)) = super::slab::block_of(m) else { return false };
+    let key = (vk::Handle::as_raw(mem), m.offset);
+    let Some(n) = p.get(&key).copied() else { return false };
+    drop(g);
+    let pinned = n[0] > 0;
+    let held = pinned && n[1] >= n[0];
+    let struck = !pinned && n[2] > 0;
+    if held || struck {
+        static SEEN: parking_lot::Mutex<Option<std::collections::HashSet<(u64, u64, &'static str)>>> = parking_lot::Mutex::new(None);
+        static N: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+        let new = SEEN.lock().get_or_insert_with(std::collections::HashSet::new).insert((key.0, key.1, site));
+        if new {
+            let c = N[struck as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if c <= 40 || c.is_power_of_two() {
+                if held {
+                    crate::info!("gpu: main's region {:#x}+{:#x} ({} KiB) not {site}: held only by {} retired native image(s), its GPU work may be in flight ({c} regions so far)", key.0, key.1, m.bytes() >> 10, n[0]);
+                } else {
+                    crate::info!("gpu: main's region {:#x}+{:#x} ({} KiB) {site} under {} retired native image(s) whose GPU work may be in flight (their pins given back early, DS_NATIVE_PIN_EARLY; {c} regions so far)", key.0, key.1, m.bytes() >> 10, n[2]);
+                }
+            }
+        }
+    }
+    pinned
 }
 
 /// The native line's memory line (alone mode, where main's cache is the native renderer's texture
@@ -6199,7 +6271,7 @@ impl Images {
         let mut cands: Vec<(u64, ImageKey, u64)> = self
             .map
             .iter()
-            .filter(|(k, i)| i.mem.in_system() && !i.gpu_written && i.gpu_parts.is_empty() && !self.refreshing.contains_key(*k) && frame.saturating_sub(i.used.get()) >= PROMOTE_AGE && !big_on_small_card(k) && !native_pinned(&i.mem))
+            .filter(|(k, i)| i.mem.in_system() && !i.gpu_written && i.gpu_parts.is_empty() && !self.refreshing.contains_key(*k) && frame.saturating_sub(i.used.get()) >= PROMOTE_AGE && !big_on_small_card(k) && !native_pinned_at(&i.mem, "moved to video memory"))
             .map(|(k, i)| (i.used.get(), *k, i.bytes))
             .collect();
         cands.sort_unstable_by_key(|c| std::cmp::Reverse(c.0));
@@ -6225,7 +6297,7 @@ impl Images {
         let mut cands: Vec<(u64, ImageKey)> = self
             .map
             .iter()
-            .filter(|(_, i)| !i.gpu_written && i.gpu_parts.is_empty() && frame.saturating_sub(i.used.get()) >= if !i.mem.in_system() && demote { EVICT_AGE_PRESSURE } else { EVICT_AGE } && !native_pinned(&i.mem))
+            .filter(|(_, i)| !i.gpu_written && i.gpu_parts.is_empty() && frame.saturating_sub(i.used.get()) >= if !i.mem.in_system() && demote { EVICT_AGE_PRESSURE } else { EVICT_AGE } && !native_pinned_at(&i.mem, "evicted"))
             .map(|(k, i)| (i.used.get(), *k))
             .collect();
         cands.sort_unstable_by_key(|c| c.0);

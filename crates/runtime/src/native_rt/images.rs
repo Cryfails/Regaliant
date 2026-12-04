@@ -361,12 +361,26 @@ static MAIN_TEX: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 /// texels), its uploads then waited for.
 fn retex_ask(list: &[[u32; 8]], frame: u64) {
     let _order = MAIN_TEX.lock();
-    crate::gpu::images::with(|im| {
-        for raw in list {
-            let _ = im.view_as(&Tsharp::decode(raw), false, frame, None);
-        }
-    });
+    // (In batches, main's image lock taken for each: held for the whole list (hundreds of
+    // textures, each hashed in part), it kept the executor's flip waiting in `check_shared`
+    // ~0.6-0.9 ms a flip at the level load, on the chain before the next frame's first group
+    // (the profile -081213: 93% of the refresh's samples in that wait).)
+    for batch in list.chunks(retex_batch()) {
+        crate::gpu::images::with(|im| {
+            for raw in batch {
+                let _ = im.view_as(&Tsharp::decode(raw), false, frame, None);
+            }
+        });
+    }
     crate::gpu::images::flush_uploads_wait();
+}
+
+/// The textures `retex_ask` asks of main's cache under one hold of its lock
+/// (`DS_NATIVE_RETEX_BATCH=<n>`, 0: the whole list at once, as before 2026-12-04).
+fn retex_batch() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let n = *N.get_or_init(|| std::env::var("DS_NATIVE_RETEX_BATCH").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8));
+    if n == 0 { usize::MAX } else { n }
 }
 
 /// `DS_NATIVE_EXEC_ALIAS_LOG=1` (diagnosis): a program sampling an image while another image of

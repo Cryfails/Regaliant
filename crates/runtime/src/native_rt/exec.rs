@@ -1559,6 +1559,90 @@ fn take_owners() -> bool {
     *ON.get_or_init(|| matches!(std::env::var("DS_NATIVE_TAKE_OWNERS").ok().as_deref(), Some("1" | "2")))
 }
 
+/// `DS_NATIVE_GATHER_OWNERS=1` (diagnosis): the pages the work before each gather may have
+/// written (`dirty_gather`, its written ranges' pages; the GPU's own touched-page lists are
+/// `DS_NATIVE_WB_OWNERS`') by the engine allocator owning them, a flip over each window
+/// (`window`'s report). At the level load ~224,000 a flip summed over the gathers, ~96% the
+/// GPU-type `PageAllocator`'s (NATIVE-FINDINGS.md 2026-12-04 morning).
+/// The gathers' census (`DS_NATIVE_WB_OWNERS=1`) at a window's mark: the last complete census
+/// flip's gathers in the executor's order, each with its point, queue, touched pages and their
+/// largest owners (diagnosis, 2026-12-04).
+fn gather_seq_report(window: &str, seq: &mut Vec<(u64, u32, u32, Vec<(u8, u32)>, Vec<(u64, u32)>)>) {
+    let mut flips: Vec<u64> = seq.iter().map(|e| e.0 >> 32).collect();
+    flips.dedup();
+    let Some(&f) = flips.iter().rev().nth(1) else { return };
+    let names = crate::engine::names();
+    let nm = |o: u8| names.get(&o).cloned().unwrap_or_else(|| format!("owner {o}"));
+    let all: Vec<&(u64, u32, u32, Vec<(u8, u32)>, Vec<(u64, u32)>)> = seq.iter().filter(|e| e.0 >> 32 == f).collect();
+    let total: u64 = all.iter().map(|e| e.1 as u64).sum();
+    crate::info!("native exec: window \"{window}\": the gathers of census flip {f} in order (DS_NATIVE_WB_OWNERS): {} gathers, {total} touched pages", all.len());
+    for (i, (tag, count, read, top, wtop)) in all.iter().enumerate() {
+        let kind = match (tag >> 24) & 0xff {
+            1 => "the flip",
+            2 => "a submission's end",
+            3 => "forced",
+            _ => "other",
+        };
+        let q = (tag >> 8) & 0xffff;
+        let read = (*read).max(1) as f64;
+        let s: Vec<String> = top.iter().map(|(o, c)| format!("{} {:.0}%", nm(*o), *c as f64 * 100.0 / read)).collect();
+        let w: Vec<String> = wtop.iter().map(|(h, c)| format!("{h:016x} {:.0}%", *c as f64 * 100.0 / read)).collect();
+        crate::info!("native exec:   gather {i}: {kind} of queue {q:#x}: {count} pages ({}); in the written ranges of {}", s.join(", "), if w.is_empty() { "none noted".to_string() } else { w.join(", ") });
+    }
+    seq.clear();
+}
+
+/// The gathers' census: a dispatch's or draw's written ranges noted for the census flip's next
+/// gather (`XStats::wbc_writers`).
+fn wbc_note(st: &mut XStats, on: bool, flip: u64, prog: u64, wb: &[(u64, u64)]) {
+    if !on || !::native::exec::wb_owners_on() {
+        return;
+    }
+    if st.wbc_idx.0 != flip {
+        st.wbc_idx = (flip, 0);
+    }
+    let v = st.wbc_writers.entry((flip << 8) | (st.wbc_idx.1 & 0xff)).or_default();
+    for &(a, n) in wb {
+        v.push((prog, a >> 12, (a + n + PAGE - 1) >> 12));
+    }
+}
+
+/// The gathers' census: the four programs whose written ranges (merged by program) hold the most
+/// of a gather's pages read (indices from `window`), with their counts.
+fn wbc_match(window: u64, pages: &[u32], writers: Vec<(u64, u64, u64)>) -> Vec<(u64, u32)> {
+    let mut sorted: Vec<u64> = pages.iter().map(|&p| (window >> 12) + p as u64).collect();
+    sorted.sort_unstable();
+    let mut by: HashMap<u64, Vec<(u64, u64)>> = HashMap::new();
+    for (h, p0, p1) in writers {
+        by.entry(h).or_default().push((p0, p1));
+    }
+    let mut out: Vec<(u64, u32)> = Vec::new();
+    for (h, mut r) in by {
+        r.sort_unstable();
+        let mut n = 0usize;
+        let mut end = 0u64;
+        for (p0, p1) in r {
+            let p0 = p0.max(end);
+            if p1 <= p0 {
+                continue;
+            }
+            n += sorted.partition_point(|&x| x < p1) - sorted.partition_point(|&x| x < p0);
+            end = p1;
+        }
+        if n > 0 {
+            out.push((h, n as u32));
+        }
+    }
+    out.sort_by(|a, b| b.1.cmp(&a.1));
+    out.truncate(4);
+    out
+}
+
+fn gather_owners() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_GATHER_OWNERS").ok().as_deref() == Some("1"))
+}
+
 /// `DS_NATIVE_TAKE_OWNERS=1` counts too the pages a take with no look would copy (a map entry a
 /// page read: the run slows to 6-9 flips a second); `=2` leaves that count out.
 fn take_owners_blind() -> bool {
@@ -2636,6 +2720,9 @@ fn take_check() -> u64 {
 /// Long flip ops logged (at most 200 a run).
 static FLIP_PARTS: AtomicU64 = AtomicU64::new(0);
 
+/// A flip op's timed parts (`Op::Flip`), and the rest after them.
+const FLIP_PART_NAMES: [&str; 9] = ["the frames' wait", "images given back", "the mirror's trim", "images filled", "main's changed images", "compressed blocks", "the picture", "the pipeline cache's save", "the rest"];
+
 /// `DS_NATIVE_WALK_LISTS=0`: the walk's old way, every command's image bases looked up and its
 /// pages and bases listed for the taint even when nothing is tainted, and each submission's op list
 /// grown from empty. On (the default): those lists made only while something is tainted or a
@@ -3112,6 +3199,9 @@ fn loads_why_on() -> bool {
 
 static LOAD_CLEAN_WHY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+/// The page ranges `Run::loads_clean` gathers a record's loads into at most.
+const LOAD_RANGES: usize = 3;
+
 /// `DS_NATIVE_LANDED_EXACT=0` (A/B; core system 2): the write-backs' landings stamped from the
 /// pages of the ranges the work wrote, a 64 KiB block at a time (`Run::stamp_landed`), as before
 /// 2026-12-04. Otherwise from what landed in guest memory: the pages the gathers wrote dwords into,
@@ -3495,9 +3585,13 @@ enum GuestDone {
 /// The walk's part split by the front's stages: [the pre-walk's (the hand-over to its hand-on of
 /// the flip's chunk), the records' thread's (from there to its hand-on), the walk's own (from
 /// there to the walk's flip)], 0 where a stage gave no stamp.
-static CHAIN_US: parking_lot::Mutex<Vec<[u32; 7]>> = parking_lot::Mutex::new(Vec::new());
+/// The GPU's part split (diagnosis, 2026-12-04): [to the submission signalling the flip's timeline
+/// value (the recording worker and the submission thread), from there to the guest thread's sight
+/// of the GPU's pass, the guest thread's actions before the commit (in order: the gathers' dwords
+/// first)], and whether the guest thread waited for the GPU there (1) or found it past (0).
+static CHAIN_US: parking_lot::Mutex<Vec<[u32; 11]>> = parking_lot::Mutex::new(Vec::new());
 
-fn chain_note(t: [u64; 5]) {
+fn chain_note(t: [u64; 5], value: u64, seen: u64, waited: bool) {
     let [hand, pre, rec, walked, reached] = t;
     if hand == 0 || walked < hand || reached < walked {
         return;
@@ -3507,9 +3601,11 @@ fn chain_note(t: [u64; 5]) {
     // (In order between the hand-over and the walk's flip; a missing stamp counts as no time.)
     let pre = pre.clamp(hand, walked);
     let rec = rec.clamp(pre, walked);
+    let seen = seen.clamp(reached, now);
+    let sub = ::native::exec::submitted_at(value).unwrap_or(reached).clamp(reached, seen);
     let mut v = CHAIN_US.lock();
     if v.len() < 1 << 16 {
-        v.push([us(hand, now), us(hand, walked), us(walked, reached), us(reached, now), us(hand, pre), us(pre, rec), us(rec, walked)]);
+        v.push([us(hand, now), us(hand, walked), us(walked, reached), us(reached, now), us(hand, pre), us(pre, rec), us(rec, walked), us(reached, sub), us(sub, seen), us(seen, now), waited as u32]);
     }
 }
 
@@ -3527,8 +3623,11 @@ fn chain_report(window: &str) {
     };
     let (a, w, x, g) = (part(0), part(1), part(2), part(3));
     let (pw, rt, ow) = (part(4), part(5), part(6));
+    let (su, gp, gt) = (part(7), part(8), part(9));
+    let waited = v.iter().filter(|e| e[10] != 0).count();
     crate::info!("native exec: window \"{window}\": the flips from the title's hand-over to the GPU's pass (the chain but for the first group's own GPU work) over {} flips: median {:.1} ms (90th percentile {:.1}, 10th {:.1}, most {:.1}); its parts' medians (90th): the walk {:.1} ({:.1}), the executor {:.1} ({:.1}), the GPU {:.1} ({:.1})", v.len(), a.0, a.1, a.2, a.3, w.0, w.1, x.0, x.1, g.0, g.1);
     crate::info!("native exec: window \"{window}\": the chain's walk part by the front's stages, medians (90th): the pre-walk {:.1} ({:.1}), the records' thread {:.1} ({:.1}), the walk itself {:.1} ({:.1})", pw.0, pw.1, rt.0, rt.1, ow.0, ow.1);
+    crate::info!("native exec: window \"{window}\": the chain's GPU part, medians (90th): to the flip's submission {:.1} ({:.1}) (the recording worker and the submission thread), the GPU to the guest thread's sight of its pass {:.1} ({:.1}), the guest thread's actions before the commit {:.1} ({:.1}); the guest thread waited for the GPU at {} of {} flips (else it found the GPU past)", su.0, su.1, gp.0, gp.1, gt.0, gt.1, waited, v.len());
 }
 
 /// Alone mode's diagnosis: guest effects sent by the executor and made by the guest thread (the
@@ -3591,6 +3690,7 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                         }
                     }
                     let waited = tw.elapsed();
+                    let seen = super::shadow::hand_clock_ns();
                     let ta = Instant::now();
                     let mut by_kind = [0u64; 10];
                     let n = GUEST_MADE.fetch_add(1, Ordering::Relaxed);
@@ -3621,7 +3721,7 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                             GuestDone::Clock(addr) => crate::gpu::cp::native_timestamp(addr),
                             GuestDone::Eop(ctx) => crate::hle::libs::agcdriver::raise_eop(ctx),
                             GuestDone::Commit(t, hand) => {
-                                chain_note(hand);
+                                chain_note(hand, v, seen, waited >= Duration::from_micros(20));
                                 static COMMIT_LOG: AtomicU64 = AtomicU64::new(0);
                                 if COMMIT_LOG.fetch_add(1, Ordering::Relaxed) < 60 {
                                     crate::info!("native exec: alone mode: flip ticket {t} committed (the GPU passed {v})");
@@ -8968,6 +9068,13 @@ struct XStats {
     /// distinct ones summed.
     gath_sum: u64,
     gath_union: u64,
+    /// `gather_owners`: the gathers' pages by owner since the window's last report, and the flip
+    /// of that report.
+    gath_owners: HashMap<u8, u64>,
+    gath_owners_flip: u64,
+    /// The flips' parts summed since the window's last report (`FLIP_PART_NAMES`), and the flips.
+    flip_parts: [Duration; 9],
+    flip_parts_n: u64,
     /// Armed windows (`arm_on`): looks passed over, windows armed, arms that failed, armed windows
     /// found no longer all armed (a CPU write or a disarm), windows disarmed at a switch-off, pages
     /// a look right after arming found written.
@@ -8985,6 +9092,16 @@ struct XStats {
     /// gather's (pages, the owner of most of them), the census flips and gathers.
     wbc_owner: HashMap<u8, f64>,
     wbc_sizes: Vec<(u32, u8)>,
+    /// The census's gathers in order (its tag, the list's count, the pages read, the three
+    /// largest owners among them, the four programs whose written ranges hold most of them), for
+    /// `gather_seq_report` at a window's mark.
+    wbc_seq: Vec<(u64, u32, u32, Vec<(u8, u32)>, Vec<(u64, u32)>)>,
+    /// The census flip's writers by gather (`(flip << 8) | the gather's index in its flip` ->
+    /// (program, first page, end page) of each dispatch's or draw's written range), matched with
+    /// the gather's pages at its drain.
+    wbc_writers: HashMap<u64, Vec<(u64, u64, u64)>>,
+    /// The flip and its next gather's index, for `wbc_writers`.
+    wbc_idx: (u64, u64),
     wbc_flips: u64,
     /// `arm_census`: the most faults in one round (16 flips) since the last report.
     arm_fault_peak: u64,
@@ -10576,6 +10693,7 @@ impl Run {
     /// held the boot to ~1 flip in 1.4 s, run -150849.)
     fn guest_point(&mut self, g: GuestOp, extra: Option<GuestDone>, force: bool) -> Result<(), String> {
         let point = g.flip.is_some() || extra.is_some() || force;
+        let point_kind: u64 = if g.flip.is_some() { 1 } else if extra.is_some() { 2 } else if force { 3 } else { 0 };
         let mut acts = Vec::new();
         if let Some((handle, index, arg, tag, hand)) = g.flip {
             use crate::hle::libs::videoout;
@@ -10728,9 +10846,27 @@ impl Run {
             for (&a, &b) in &d.0 {
                 self.gath_flip.add(a, b);
             }
+            if gather_owners() {
+                for (&a, &b) in &d.0 {
+                    let mut p = a;
+                    while p < b {
+                        let e = b.min(((p >> 8) + 1) << 8);
+                        *self.stats.gath_owners.entry(crate::engine::owner(p << 12)).or_default() += e - p;
+                        p = e;
+                    }
+                }
+            }
             gathered_pages = Some(d);
         }
         // (Each lane's map gathered on its lane, NATIVE-DESIGN.md 7m step c.)
+        if gathered {
+            // (The gathers' census in order, `DS_NATIVE_WB_OWNERS=1`: the flip, the point, the queue.)
+            if self.stats.wbc_idx.0 != self.flips {
+                self.stats.wbc_idx = (self.flips, 0);
+            }
+            self.ex.wbc_tag = (self.flips << 32) | (point_kind << 24) | ((self.cur_queue as u64 & 0xffff) << 8) | (self.stats.wbc_idx.1 & 0xff);
+            self.stats.wbc_idx.1 += 1;
+        }
         let gathers = if gathered { self.ex.gather_lanes(MARKS_BASE)? } else { Vec::new() };
         if acts.is_empty() && wbs.is_empty() && !gathered {
             return Ok(());
@@ -11892,8 +12028,11 @@ impl Run {
     /// Whether a record's load words need nothing at its command (`loads_foot`): none outside the
     /// marks window, none on a page GPU work wrote that guest memory does not hold yet (the sets
     /// `mirror_split` reads) and none on a page a write-back landed on after `h` (the clocks
-    /// `loads_changed` reads). Its loads' pages gathered into up to three ranges in one pass, each
-    /// range checked once; false where they need more ranges (checked load by load then).
+    /// `loads_changed` reads). Its loads' pages gathered into up to `LOAD_RANGES` ranges in one
+    /// pass, each range checked once; false where they need more (checked load by load then).
+    /// ~4,800 records a flip at the level load need more than three, none with a load outside
+    /// the window (`DS_NATIVE_LOADS_WHY`); sixteen ranges for them saved ~0.1 ms of the
+    /// executor's ~3.2 a flip of these checks, the rate the same (NATIVE-TRIED.md 2026-12-04).
     fn loads_clean(&mut self, loads: &[(u32, u64, u32)], h: u64) -> bool {
         let why = self.loads_clean_why(loads, h);
         if loads_why_on() {
@@ -11902,10 +12041,11 @@ impl Run {
         why == 0
     }
 
-    /// `loads_clean`'s answer with its reason: 0 clean, 1 outside the window or past three ranges,
-    /// 2 GPU writes not yet landed on their pages, 3 a landing stamped after the hand-over.
+    /// `loads_clean`'s answer with its reason: 0 clean, 1 outside the window or past
+    /// `LOAD_RANGES` ranges, 2 GPU writes not yet landed on their pages, 3 a landing stamped
+    /// after the hand-over.
     fn loads_clean_why(&mut self, loads: &[(u32, u64, u32)], h: u64) -> usize {
-        let mut r = [(0u64, 0u64); 3];
+        let mut r = [(0u64, 0u64); LOAD_RANGES];
         let mut n = 0usize;
         for &(_, a, k) in loads {
             if k == 0 {
@@ -11919,7 +12059,7 @@ impl Run {
             let (p0, p1) = (a >> 12, ((a + len - 1) >> 12) + 1);
             match r[..n].iter_mut().find(|x| p0 <= x.1 && x.0 <= p1) {
                 Some(x) => *x = (x.0.min(p0), x.1.max(p1)),
-                None if n < 3 => {
+                None if n < LOAD_RANGES => {
                     r[n] = (p0, p1);
                     n += 1;
                 }
@@ -12580,11 +12720,23 @@ impl Run {
                     }
                     self.ex.wbc_on = census;
                     let st = &mut self.stats;
-                    self.ex.wbc_drain(&mut |window, count, pages| {
+                    self.ex.wbc_drain(&mut |window, count, pages, tag| {
                         let mut here: HashMap<u8, u64> = HashMap::new();
                         for &p in pages {
                             *here.entry(crate::engine::owner(window + 4096 * p as u64)).or_insert(0) += 1;
                         }
+                        let mut top: Vec<(u8, u32)> = here.iter().map(|(&o, &c)| (o, c as u32)).collect();
+                        top.sort_by(|a, b| b.1.cmp(&a.1));
+                        top.truncate(3);
+                        let writers = st.wbc_writers.remove(&(((tag >> 32) << 8) | (tag & 0xff))).unwrap_or_default();
+                        let wtop = wbc_match(window, pages, writers);
+                        if st.wbc_writers.len() > 512 {
+                            st.wbc_writers.clear();
+                        }
+                        if st.wbc_seq.len() >= 4096 {
+                            st.wbc_seq.drain(..2048);
+                        }
+                        st.wbc_seq.push((tag, count, pages.len() as u32, top, wtop));
                         let scale = if pages.is_empty() { 0.0 } else { count as f64 / pages.len() as f64 };
                         for (&o, &c) in &here {
                             *st.wbc_owner.entry(o).or_insert(0.0) += c as f64 * scale;
@@ -12624,7 +12776,7 @@ impl Run {
                     self.stats.loads_skipped = 0;
                     if loads_why_on() {
                         let w: Vec<u64> = LOAD_CLEAN_WHY.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
-                        crate::info!("native exec: records' loads checked by range over the last 600 flips (DS_NATIVE_LOADS_WHY): {} clean, {} outside the window or past three ranges, {} on GPU writes not yet landed, {} on landings stamped after their hand-over", w[0], w[1], w[2], w[3]);
+                        crate::info!("native exec: records' loads checked by range over the last 600 flips (DS_NATIVE_LOADS_WHY): {} clean, {} outside the window or past the ranges, {} on GPU writes not yet landed, {} on landings stamped after their hand-over", w[0], w[1], w[2], w[3]);
                     }
                 }
                 if self.flips % 600 == 0 && self.stats.gath_sum > 0 {
@@ -12877,6 +13029,26 @@ impl Run {
                     crate::info!("native exec: window \"{n}\" at executor flip {}: the executor since the last mark in the next line", self.flips);
                     self.report_time();
                     chain_report(&n);
+                    if ::native::exec::wb_owners_on() {
+                        gather_seq_report(&n, &mut self.stats.wbc_seq);
+                    }
+                    if gather_owners() {
+                        let flips = self.flips.saturating_sub(self.stats.gath_owners_flip).max(1) as f64;
+                        let names: HashMap<u8, String> = crate::engine::allocators().into_iter().map(|a| (a.id, a.name)).collect();
+                        let mut v: Vec<(u8, u64)> = self.stats.gath_owners.drain().collect();
+                        v.sort_by(|a, b| b.1.cmp(&a.1));
+                        let s: Vec<String> = v.iter().take(12).map(|(o, k)| format!("{} {:.0}", names.get(o).cloned().unwrap_or_else(|| format!("owner {o}")), *k as f64 / flips)).collect();
+                        crate::info!("native exec: window \"{n}\": the gathers' pages a flip by allocator over {flips:.0} flips: {}", s.join(", "));
+                    }
+                    self.stats.gath_owners_flip = self.flips;
+                    if self.stats.flip_parts_n > 0 {
+                        let k = self.stats.flip_parts_n as f64;
+                        let all: Duration = self.stats.flip_parts.iter().sum();
+                        let s: Vec<String> = FLIP_PART_NAMES.iter().zip(self.stats.flip_parts.iter()).map(|(n, d)| format!("{n} {:.2}", d.as_secs_f64() * 1e3 / k)).collect();
+                        crate::info!("native exec: window \"{n}\": a flip op's time over {k:.0} flips: {:.2} ms ({})", all.as_secs_f64() * 1e3 / k, s.join(", "));
+                        self.stats.flip_parts = [Duration::ZERO; 9];
+                        self.stats.flip_parts_n = 0;
+                    }
                     crate::info!("native exec: compute pipelines so far: {} made on the executor's thread, {} taken built ahead of {} started (building {:.0} ms in all wherever it ran; the dispatches waiting {:.0} ms for the ones built ahead)", self.stats.pipes.saturating_sub(self.stats.prebuilt), self.stats.prebuilt, self.stats.prebuilds, self.stats.compile.as_secs_f64() * 1e3, self.stats.prebuild_wait.as_secs_f64() * 1e3);
                     crate::info!("native exec: graphics pipelines so far: {} made at their draw on the executor's thread ({:.0} ms), {} taken built ahead of {} started (the draws waiting {:.0} ms for the ones built ahead)", self.stats.gfx_pipes.saturating_sub(self.stats.gfx_prebuilt), self.stats.gfx_inline.as_secs_f64() * 1e3, self.stats.gfx_prebuilt, self.stats.gfx_prebuilds, self.stats.gfx_prebuild_wait.as_secs_f64() * 1e3);
                     if let Some(pb) = self.prebuild.as_ref().filter(|_| self.stats.prep_started > 0) {
@@ -12940,10 +13112,14 @@ impl Run {
                     }
                 }
                 let all = tf0.elapsed();
+                let rest = all.saturating_sub(tp.iter().sum::<Duration>());
+                for (i, d) in tp.iter().enumerate() {
+                    self.stats.flip_parts[i] += *d;
+                }
+                self.stats.flip_parts[8] += rest;
+                self.stats.flip_parts_n += 1;
                 if all >= Duration::from_millis(50) && FLIP_PARTS.fetch_add(1, Ordering::Relaxed) < 200 {
-                    const NAMES: [&str; 8] = ["the frames' wait", "images given back", "the mirror's trim", "images filled", "main's changed images", "compressed blocks", "the picture", "the pipeline cache's save"];
-                    let named: Vec<String> = NAMES.iter().zip(tp.iter()).filter(|(_, d)| **d >= Duration::from_millis(1)).map(|(n, d)| format!("{n} {:.1}", d.as_secs_f64() * 1e3)).collect();
-                    let rest = all.saturating_sub(tp.iter().sum::<Duration>());
+                    let named: Vec<String> = FLIP_PART_NAMES.iter().zip(tp.iter()).filter(|(_, d)| **d >= Duration::from_millis(1)).map(|(n, d)| format!("{n} {:.1}", d.as_secs_f64() * 1e3)).collect();
                     crate::info!("native exec: a long flip at flip {}: {:.1} ms: {} ms; the rest {:.1} ms", self.flips, all.as_secs_f64() * 1e3, named.join(", "), rest.as_secs_f64() * 1e3);
                 }
                 Ok(())
@@ -13765,6 +13941,7 @@ impl Run {
         // (Its own written ranges, `shadow::item_runs_written`: noted as the full path notes a
         // dispatch's, then its run's with them.)
         if alone() && !d.wb.is_empty() {
+            wbc_note(&mut self.stats, self.ex.wbc_on, self.flips, d.prog.hash, &d.wb);
             self.img.note_buffer_stores(&d.wb, d.prog.hash);
             let r = exact_split(&d.wb, pipe.marked);
             self.wb_pending.extend_from_slice(&r);
@@ -14000,6 +14177,7 @@ impl Run {
         };
         // (Alone mode: the ranges it writes, for the next effect's write-backs.)
         if alone() && !d.wb.is_empty() {
+            wbc_note(&mut self.stats, self.ex.wbc_on, self.flips, d.prog.hash, &d.wb);
             self.img.note_buffer_stores(&d.wb, d.prog.hash);
             let r = exact_split(&d.wb, pipe.marked);
             self.wb_pending.extend_from_slice(&r);
@@ -14293,6 +14471,7 @@ impl Run {
         }
         // (Alone mode: the ranges it writes, for the next effect's write-backs.)
         if alone() && !d.wb.is_empty() {
+            wbc_note(&mut self.stats, self.ex.wbc_on, self.flips, d.vs.0.hash, &d.wb);
             let marked = self.gfx.get(&key).and_then(|x| x.as_ref()).is_some_and(|g| g.marked);
             let r = exact_split(&d.wb, marked);
             self.wb_pending.extend_from_slice(&r);

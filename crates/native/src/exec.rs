@@ -27,6 +27,27 @@ pub use guard::{GUARD_DISPATCH, GUARD_DRAW};
 /// Called first on the executor's own threads (the submission thread, the recording worker): its
 /// user's placement of them (the runtime's `thread::pin_native`, `DS_NATIVE_AFFINITY`).
 pub static THREAD_START: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Nanoseconds since the first call, one clock for every thread of the port's (the chain's stamps,
+/// `native_rt::shadow::hand_clock_ns`).
+pub fn clock_ns() -> u64 {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    EPOCH.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64 + 1
+}
+
+/// When the submission thread handed the GPU the submission signalling each timeline value
+/// (`clock_ns`), by the value's slot: the chain's GPU part split (`submitted_at`).
+static SUB_VALUE: [std::sync::atomic::AtomicU64; 4096] = [const { std::sync::atomic::AtomicU64::new(0) }; 4096];
+static SUB_NS: [std::sync::atomic::AtomicU64; 4096] = [const { std::sync::atomic::AtomicU64::new(0) }; 4096];
+
+/// When the submission signalling timeline value `value` was handed to the GPU (`clock_ns`), if
+/// it was and its slot holds it still.
+pub fn submitted_at(value: u64) -> Option<u64> {
+    use std::sync::atomic::Ordering;
+    let i = (value % 4096) as usize;
+    let t = SUB_NS[i].load(Ordering::Acquire);
+    (SUB_VALUE[i].load(Ordering::Acquire) == value && t != 0).then_some(t)
+}
 pub use share::{share_usage, SlotHandle, SHARE_SLOTS};
 pub use gfx::{build_gfx, BuiltGfx, DrawArgs, DynState, GfxDesc, GfxPipe, Targets, JOIN_EXAMPLE, JOIN_WHY};
 pub use images::{block_of, ImageArena, ImageDesc, NImage};
@@ -561,7 +582,12 @@ impl Submitter {
                                 si0 = si0.wait_semaphores(&ws).wait_dst_stage_mask(&stages);
                             }
                             let si = [si0.push_next(&mut ts)];
-                            unsafe { device.queue_submit(queue, &si, vk::Fence::null()) }.map_err(|e| format!("submit: {e:?}"))
+                            let r = unsafe { device.queue_submit(queue, &si, vk::Fence::null()) }.map_err(|e| format!("submit: {e:?}"));
+                            let i = (value % 4096) as usize;
+                            SUB_VALUE[i].store(0, Ordering::Release);
+                            SUB_NS[i].store(clock_ns(), Ordering::Release);
+                            SUB_VALUE[i].store(value, Ordering::Release);
+                            r
                         })(),
                     };
                     if let Err(e) = r {
@@ -670,11 +696,12 @@ pub fn private_hit(a: u64, n: u64) -> bool {
 const WBC_SLOTS: u64 = 128;
 
 /// `wb_owners_on`'s copies: a host-visible slot each (the list's 4 header words and its first
-/// `WBC_PAGES` pages), the next slot, and those in flight (slot, timeline value, window).
+/// `WBC_PAGES` pages), the next slot, and those in flight (slot, timeline value, window, the
+/// runtime's tag, `Exec::wbc_tag`).
 struct WbCensus {
     buf: Buffer,
     next: u64,
-    pending: VecDeque<(u64, u64, u64)>,
+    pending: VecDeque<(u64, u64, u64, u64)>,
 }
 
 /// The records' ring copied to video memory by the GPU (`Exec::ring_dev`; on, `DS_NATIVE_RING_COPY=0`
@@ -1392,6 +1419,8 @@ pub struct Exec {
     /// (set by the runtime at each flip).
     wbc: Option<WbCensus>,
     pub wbc_on: bool,
+    /// The census's tag for the next gather (the runtime's: its flip, point and queue).
+    pub wbc_tag: u64,
     /// The submission thread (`submit_thread_on`), started at the first submission.
     sub: Option<Submitter>,
     /// The lanes' join (`join_on`).
@@ -1470,7 +1499,7 @@ impl Exec {
         let period = unsafe { gpu.instance.get_physical_device_properties(gpu.pdev) }.limits.timestamp_period as f64;
         let tq = unsafe { gpu.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2 * TQ_PAIRS), None) }.ok().map(|p| (p, period));
         let rc = defer::Recorder::new(gpu.device.clone(), gpu.cond.clone(), gpu.ckpt.clone(), gpu.marker.clone());
-        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, marks_open: Vec::new(), light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: RING_BYTES, st_base: 0, st_size: STAGING_BYTES, l1_timeline: vk::Semaphore::null(), l1_value: 0, tl_done: [0; 2], l1_in_flight: VecDeque::new(), waits: [None, None], waited_l1: 0, waited_sub: [0, 0], marked_since: [false, false], mdi_last_sig: 0, ring_vram, ring_dev, ring_copied: 0, ring_pending: Vec::new(), wbc: None, wbc_on: false, sub: None, join, bind_waited: [0, 0], rc, defer: false })
+        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, marks_open: Vec::new(), light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: RING_BYTES, st_base: 0, st_size: STAGING_BYTES, l1_timeline: vk::Semaphore::null(), l1_value: 0, tl_done: [0; 2], l1_in_flight: VecDeque::new(), waits: [None, None], waited_l1: 0, waited_sub: [0, 0], marked_since: [false, false], mdi_last_sig: 0, ring_vram, ring_dev, ring_copied: 0, ring_pending: Vec::new(), wbc: None, wbc_on: false, wbc_tag: 0, sub: None, join, bind_waited: [0, 0], rc, defer: false })
     }
 
     /// The pipeline of a program for these group size, RSRC2 and wave size
@@ -2367,6 +2396,7 @@ impl Exec {
             self.wbc = Some(WbCensus { buf, next: 0, pending: VecDeque::new() });
         }
         let v = self.guest_sem().1 + 1;
+        let tag = self.wbc_tag;
         let w = self.wbc.as_mut().unwrap();
         if w.pending.len() as u64 >= WBC_SLOTS {
             return Ok(());
@@ -2375,22 +2405,22 @@ impl Exec {
         w.next += 1;
         let size = (4 + WBC_PAGES) * 4;
         unsafe { self.rc.cmd_copy_buffer(cb, marks, w.buf.buffer, &[vk::BufferCopy { src_offset: list, dst_offset: slot * size, size }]) };
-        w.pending.push_back((slot, v, window));
+        w.pending.push_back((slot, v, window, tag));
         Ok(())
     }
 
     /// The census's gathers whose copies the GPU has done, oldest first: `f(window, the list's
-    /// count, its first pages as indices from the window)`.
-    pub fn wbc_drain(&mut self, f: &mut dyn FnMut(u64, u32, &[u32])) {
+    /// count, its first pages as indices from the window, its tag)`.
+    pub fn wbc_drain(&mut self, f: &mut dyn FnMut(u64, u32, &[u32], u64)) {
         let done = unsafe { self.gpu.device.get_semaphore_counter_value(self.guest_sem().0) }.unwrap_or(0);
         let Some(w) = self.wbc.as_mut() else { return };
         while w.pending.front().is_some_and(|p| p.1 <= done) {
-            let (slot, _, window) = w.pending.pop_front().unwrap();
+            let (slot, _, window, tag) = w.pending.pop_front().unwrap();
             let size = (4 + WBC_PAGES) as usize;
             let words = unsafe { std::slice::from_raw_parts((w.buf.ptr as *const u32).add(slot as usize * size), size) };
             let count = words[0];
             let n = (count as usize).min(WBC_PAGES as usize);
-            f(window, count, &words[4..4 + n]);
+            f(window, count, &words[4..4 + n], tag);
         }
     }
 

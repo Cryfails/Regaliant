@@ -3044,8 +3044,8 @@ pub(crate) static CUR_HAND_NS: std::sync::atomic::AtomicU64 = std::sync::atomic:
 
 /// Nanoseconds since the first call (the hand-overs' clock).
 pub(crate) fn hand_clock_ns() -> u64 {
-    static EPOCH: OnceLock<Instant> = OnceLock::new();
-    EPOCH.get_or_init(Instant::now).elapsed().as_nanos() as u64 + 1
+    // (The native crate's clock: its submission thread's stamps are on it, `exec::chain_note`.)
+    ::native::exec::clock_ns()
 }
 
 /// The takes' look clock when the title handed over the submission being walked (`exec::look_clock`):

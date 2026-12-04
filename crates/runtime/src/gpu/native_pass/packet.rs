@@ -13,9 +13,11 @@ use super::viewport::{BIAS_CLAMP_RESET, PASS_VIEWPORT, ViewRows, console_words, 
 mod accounting;
 mod settle;
 mod storage;
+mod submissions;
 use settle::settle_members_profiled;
 use storage::{Bank, Chain, MemberView, RunRef};
 pub(super) use storage::{CHUNKS, FreeChunks};
+pub(super) use submissions::SubmissionStatus;
 
 // Stack settlement and W's ordinary inline scratch keep their old bounds.
 const SETTLE_STACK: usize = 512;
@@ -523,7 +525,7 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, si
         super::rres_w::arm_ranges(epoch);
     }
     if rres_w2 { super::rres_w::reset(epoch); }
-    if rres_w || rres_w2 { pool.arm_submissions(epoch); }
+    if rres_w || rres_w2 { submissions::RRES.arm(epoch); }
     totals.k2.reset(epoch);
     for (hits, rva) in &pool.loss { hits.store(0, Relaxed); rva.store(0, Relaxed); }
     for check in pool.checks.iter().chain(&pool.header_checks) { check.store(0, Relaxed); }
@@ -579,7 +581,7 @@ pub(super) fn stop() {
     // count even though it can no longer write its tallies into this window.
     pool.totals.close_tallies(active);
     if ACTIVE.compare_exchange(settings, 0, AcqRel, Acquire).is_err() { return; }
-    if settings & (RRES_W | RRES_W2) != 0 { pool.close_submissions(active); }
+    if settings & (RRES_W | RRES_W2) != 0 { submissions::RRES.close(active); }
     super::span::GATE.fetch_and(!super::span::PACKET_WALKS, Release);
     if settings & RRES_W != 0 { pool.stop_w_parts(active); }
     for (index, producer) in pool.producers.iter().enumerate() {
@@ -1561,8 +1563,6 @@ struct Pool {
     header_observations: OnceLock<HeaderObservations>,
     slots: DemandZero<Slot>,
     w_parts: parking_lot::RwLock<Option<(u64, Arc<[AtomicU64]>)>>,
-    w_batch_losses: AtomicU64,
-    w_submissions: AtomicU64,
     producer_cap: Cap,
     pending_cap: Cap,
     bank: OnceLock<Bank>,
@@ -1617,8 +1617,6 @@ impl Pool {
             // The atomic state is zero (FREE), and both payloads are MaybeUninit.
             slots: unsafe { DemandZero::new(SLOT_COUNT) },
             w_parts: parking_lot::RwLock::new(None),
-            w_batch_losses: AtomicU64::new(0),
-            w_submissions: AtomicU64::new(0),
             producer_cap: Cap::new(), pending_cap: Cap::new(),
             bank: OnceLock::new(), arms: accounting::Arms::new(),
             span_draw_budget: AtomicUsize::new(SPAN_DRAWS),
@@ -1681,43 +1679,6 @@ impl Pool {
         let active = self.w_parts.try_read()?;
         let (armed, parts) = active.as_ref()?;
         (*armed == epoch).then(|| Arc::clone(parts))
-    }
-
-    fn arm_submissions(&self, epoch: u64) {
-        self.w_batch_losses.store(epoch << 32, Relaxed);
-        self.w_submissions.store(epoch << 32, Release);
-    }
-
-    fn close_submissions(&self, epoch: u64) {
-        let _ = self.w_submissions.fetch_update(AcqRel, Acquire, |value| {
-            (value >> 32 == epoch).then_some(value | SUBMISSIONS_CLOSED)
-        });
-    }
-
-    fn submission_measurement<T>(&self, epoch: u64, get: impl FnOnce() -> Option<T>) -> Option<(Submission<'_>, T)> {
-        self.w_submissions.fetch_update(AcqRel, Acquire, |value| {
-            (value >> 32 == epoch && value & SUBMISSIONS_CLOSED == 0
-                && value & SUBMISSIONS_COUNT != SUBMISSIONS_COUNT).then(|| value + 1)
-        }).ok()?;
-        let submission = Submission { state: &self.w_submissions, epoch };
-        let measurement = get();
-        if measurement.is_none() {
-            let _ = self.w_batch_losses.fetch_update(Relaxed, Relaxed, |value| {
-                (value >> 32 == epoch && (value as u32) < u32::MAX).then(|| value + 1)
-            });
-        }
-        measurement.map(|measurement| (submission, measurement))
-    }
-
-    fn submission_status(&self, epoch: u64) -> SubmissionStatus {
-        // Admission is closed before reporting. A zero count acquired here
-        // observes the losses published before each guard left this epoch.
-        let active = self.w_submissions.load(Acquire);
-        let value = self.w_batch_losses.load(Acquire);
-        SubmissionStatus {
-            losses: if value >> 32 == epoch { u64::from(value as u32) } else { 0 },
-            in_flight: if active >> 32 == epoch { active & SUBMISSIONS_COUNT } else { 0 },
-        }
     }
 
     fn stop_w_parts(&self, epoch: u64) {
@@ -2488,7 +2449,8 @@ fn walk_open_from(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(usize)]
+// Leave room for the W2 store seal without widening the chunk's run cell.
+#[repr(u32)]
 enum HeaderRead { Pass, PointerMismatch, Copy, Layout, Stage, Partial, Absent }
 
 impl HeaderRead {
@@ -3632,7 +3594,7 @@ pub(in crate::gpu) fn prepare_submission(queue: u32, buffers: &[(u64, u32)]) -> 
     let Some(pool) = POOL.get() else { return Batch::default(); };
     let mut batch = PendingBatch::default();
     let _submission = if settings & (RRES_W | RRES_W2) != 0 {
-        let Some((submission, (parts, score))) = pool.submission_measurement(active, || {
+        let Some((submission, (parts, score))) = submissions::RRES.measure(active, || {
             let parts = if settings & RRES_W != 0 { Some(pool.w_parts(active)?) } else { None };
             let score = if settings & RRES_W2 != 0 { Some(super::rres_w2::score(active)?) } else { None };
             Some((parts, score))
@@ -4169,30 +4131,8 @@ pub(in crate::gpu) fn begin_operands(at: u64, worker: bool, exec: Option<&mut cr
     true
 }
 
-#[derive(Clone, Copy, Default)]
-pub(super) struct SubmissionStatus {
-    pub losses: u64,
-    pub in_flight: u64,
-}
-
-const SUBMISSIONS_CLOSED: u64 = 1 << 31;
-const SUBMISSIONS_COUNT: u64 = SUBMISSIONS_CLOSED - 1;
-
-struct Submission<'a> {
-    state: &'a AtomicU64,
-    epoch: u64,
-}
-
-impl Drop for Submission<'_> {
-    fn drop(&mut self) {
-        let _ = self.state.fetch_update(AcqRel, Acquire, |value| {
-            (value >> 32 == self.epoch).then(|| value - 1)
-        });
-    }
-}
-
 pub(super) fn rres_submission_status(epoch: u64) -> SubmissionStatus {
-    POOL.get().map_or_else(SubmissionStatus::default, |pool| pool.submission_status(epoch))
+    submissions::RRES.status(epoch)
 }
 
 pub(super) fn rres_matched_members() -> u64 {
@@ -5712,6 +5652,95 @@ mod tests {
         Origin { batch: Arc::clone(batch.0.as_ref().unwrap()), ordinal: FIXTURE_ORDINAL, replay: false, chunk: None }
     }
 
+    fn add_indexed_boundary_walk(pool: &Pool, batch: &mut PendingBatch, start: u64) -> usize {
+        let count = storage::WIDTH + 1;
+        let end = start + count as u64 * 20;
+        let bounds = Bounds { begin: start, cursor: start, ceiling: end, end };
+        pool.producer(1, true, |producer, state| {
+            let id = pool.reserve(producer, state, Walk {
+                epoch: FIXTURE_EPOCH, bounds, span_end: end, hash: start, ..Default::default()
+            }).unwrap();
+            let slot = &pool.slots[id];
+            let walk = unsafe { (*slot.walk.get()).assume_init_mut() };
+            for i in 0..count {
+                assert!(pool.ensure_room(id, walk));
+                if i == 0 {
+                    pool.push_run(id, walk, Run {
+                        index: Ok((0x1000, 256, 32)),
+                        w2_store: rres_w2::plan::Seal::RegistryBusy,
+                        ..Default::default()
+                    });
+                }
+                let mut member = fixture_member(start + i as u64 * 20, 0);
+                member.run = walk.run;
+                member.record = Ok([3, 1, i as u32 * 4, 0, 0]);
+                pool.push_member(id, walk, member);
+            }
+            state.open = None;
+            slot.state.store(CLAIMED, Release);
+            batch.push(pool, id, walk, (FIXTURE_ORDINAL, start, end));
+            id
+        }).unwrap()
+    }
+
+    #[test]
+    fn rres_w2_next_member_crosses_the_chunk_boundary() {
+        e1_test("rres_w2_next_member_crosses_the_chunk_boundary", |_| {
+            let pool = Arc::new(Pool::new());
+            let score = rres_w2::arm(FIXTURE_EPOCH).unwrap();
+            let mut pending = PendingBatch { w2: Some(score.clone()), ..PendingBatch::default() };
+            let id = add_indexed_boundary_walk(&pool, &mut pending, 0x8000);
+            let batch = pending.publish(&pool);
+            let origin = fixture_origin(&batch);
+            let walk = unsafe { (*pool.slots[id].walk.get()).assume_init_ref() };
+            let view = pool.view(walk);
+            let first = view.handle(31).unwrap();
+            let next = view.handle(32).unwrap();
+            assert_ne!(first as usize / storage::WIDTH, next as usize / storage::WIDTH);
+            let _recording = rres_w2::chunk(FIXTURE_EPOCH, 0x8000 + 33 * 20).unwrap();
+            for (ordinal, successor) in [(31, Some(0x8000 + 32 * 20)), (32, None)] {
+                let draw = 0x8000 + ordinal as u64 * 20;
+                let hit = find_draw(&origin, draw, FIXTURE_EPOCH, DrawLookup::Begin { worker: true },
+                    None, |_| {}, |_, walk, _| Ok(walk.hash)).unwrap();
+                assert_eq!(hit.run.w2_store, rres_w2::plan::Seal::RegistryBusy);
+                let member = rres_w2::MemberId {
+                    slot: id, producer: walk.producer, walk: walk.serial, ordinal,
+                };
+                assert_eq!(rres_w2::fixture_member_and_next(), Some((member, successor)));
+                assert_ne!(score.cell(view.handle(ordinal).unwrap()).load(Acquire), 0);
+            }
+        });
+    }
+
+    #[test]
+    fn rres_w_index_union_spans_a_packet_chunk_boundary() {
+        e1_test("rres_w_index_union_spans_a_packet_chunk_boundary", |_| {
+            crate::hle::kernel::time::init();
+            rres_w::reset(FIXTURE_EPOCH);
+            rres_w::arm_ranges(FIXTURE_EPOCH);
+            let pool = Arc::new(Pool::new());
+            pool.arm_w_parts(FIXTURE_EPOCH);
+            let mut pending = PendingBatch { w_parts: pool.w_parts(FIXTURE_EPOCH), ..PendingBatch::default() };
+            let id = add_indexed_boundary_walk(&pool, &mut pending, 0x8000);
+            let batch = pending.publish(&pool);
+            let origin = fixture_origin(&batch);
+            {
+                let _recording = rres_w::chunk(FIXTURE_EPOCH, 0x8000 + 33 * 20).unwrap();
+                for ordinal in [31, 32] {
+                    let draw = 0x8000 + ordinal * 20;
+                    let hit = find_draw(&origin, draw, FIXTURE_EPOCH, DrawLookup::Rres { worker: true },
+                        None, |_| {}, |_, walk, _| Ok(walk.hash)).unwrap();
+                    assert_eq!(hit.hint.slot, id);
+                    rres_w::finish_member(draw);
+                }
+                assert_eq!(rres_w::fixture_single_index_union(), Some(rres_w::IndexRange { base: 0x11f0, bytes: 28 }));
+            }
+            let mut report = String::new();
+            rres_w::render(&mut report, "W0", Some(6), 1, Default::default());
+            assert_eq!(e1_counts(&report, "NPASS RRES_PART_RANGES ", &["first", "prepared", "reached"]), [31, 2, 2]);
+        });
+    }
+
     fn capture_origin_fixture() -> Origin {
         let pool = Arc::new(Pool::new());
         let mut pending = PendingBatch::default();
@@ -6065,12 +6094,13 @@ mod tests {
     #[test]
     fn rres_review_pending_submission_keeps_account_incomplete_until_loss_lands() {
         let pool = Pool::new();
-        pool.arm_submissions(FIXTURE_EPOCH);
+        let submissions = submissions::Submissions::new();
+        submissions.arm(FIXTURE_EPOCH);
         pool.arm_w_parts(FIXTURE_EPOCH);
         let w_lock = pool.w_parts.write();
         let score = super::super::rres_w2::Score::for_epoch(FIXTURE_EPOCH);
         let report = || {
-            let status = pool.submission_status(FIXTURE_EPOCH);
+            let status = submissions.status(FIXTURE_EPOCH);
             let mut out = String::new();
             super::super::rres_w2::render_account(&mut out, "6", &score, status);
             let row = out.lines().find(|line| line.starts_with("NPASS RRES_ACCOUNT ")).unwrap();
@@ -6079,14 +6109,14 @@ mod tests {
         let (idle, before) = report();
         assert_eq!(idle, 0);
         assert!(before.contains("pending=0 lost=0 in_flight=0"));
-        let result = pool.submission_measurement(FIXTURE_EPOCH, || {
+        let result = submissions.measure(FIXTURE_EPOCH, || {
             let failed = pool.w_parts(FIXTURE_EPOCH);
             assert!(failed.is_none());
-            pool.close_submissions(FIXTURE_EPOCH);
+            submissions.close(FIXTURE_EPOCH);
             let (in_flight, pending) = report();
             assert_eq!(in_flight, 1, "a failed lookup is still in flight until its loss lands");
             assert!(pending.contains("pending=0 lost=0 in_flight=1"));
-            assert!(pool.submission_measurement::<()>(FIXTURE_EPOCH, || panic!("admission already closed")).is_none());
+            assert!(submissions.measure::<()>(FIXTURE_EPOCH, || panic!("admission already closed")).is_none());
             failed
         });
         assert!(result.is_none());
@@ -6100,24 +6130,25 @@ mod tests {
     fn rres_submission_counts_held_w_and_w2_metadata_locks() {
         let pool = Pool::new();
         let w2 = parking_lot::RwLock::new(Some(super::super::rres_w2::Score::for_epoch(FIXTURE_EPOCH)));
-        pool.arm_submissions(FIXTURE_EPOCH);
+        let submissions = submissions::Submissions::new();
+        submissions.arm(FIXTURE_EPOCH);
         pool.arm_w_parts(FIXTURE_EPOCH);
         let w_lock = pool.w_parts.write();
         let w2_lock = w2.write();
         let ((), allocations) = super::super::direct::count_allocations(|| {
-            assert!(pool.submission_measurement(FIXTURE_EPOCH, || pool.w_parts(FIXTURE_EPOCH)).is_none());
-            assert!(pool.submission_measurement(FIXTURE_EPOCH, || super::super::rres_w2::try_score(&w2, FIXTURE_EPOCH)).is_none());
+            assert!(submissions.measure(FIXTURE_EPOCH, || pool.w_parts(FIXTURE_EPOCH)).is_none());
+            assert!(submissions.measure(FIXTURE_EPOCH, || super::super::rres_w2::try_score(&w2, FIXTURE_EPOCH)).is_none());
         });
         assert_eq!(allocations, 0);
         drop((w_lock, w2_lock));
-        assert!(pool.submission_measurement(FIXTURE_EPOCH, || pool.w_parts(FIXTURE_EPOCH)).is_some());
-        assert!(pool.submission_measurement(FIXTURE_EPOCH, || super::super::rres_w2::try_score(&w2, FIXTURE_EPOCH)).is_some());
-        assert_eq!(pool.w_batch_losses.load(Relaxed), (FIXTURE_EPOCH << 32) | 2);
-        let (stale, ()) = pool.submission_measurement(FIXTURE_EPOCH, || Some(())).unwrap();
-        pool.close_submissions(FIXTURE_EPOCH);
-        pool.arm_submissions(FIXTURE_EPOCH + 1);
+        assert!(submissions.measure(FIXTURE_EPOCH, || pool.w_parts(FIXTURE_EPOCH)).is_some());
+        assert!(submissions.measure(FIXTURE_EPOCH, || super::super::rres_w2::try_score(&w2, FIXTURE_EPOCH)).is_some());
+        assert_eq!(submissions.status(FIXTURE_EPOCH).losses, 2);
+        let (stale, ()) = submissions.measure(FIXTURE_EPOCH, || Some(())).unwrap();
+        submissions.close(FIXTURE_EPOCH);
+        submissions.arm(FIXTURE_EPOCH + 1);
         drop(stale);
-        let status = pool.submission_status(FIXTURE_EPOCH + 1);
+        let status = submissions.status(FIXTURE_EPOCH + 1);
         assert_eq!((status.losses, status.in_flight), (0, 0));
     }
 

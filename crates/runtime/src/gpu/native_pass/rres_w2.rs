@@ -424,6 +424,11 @@ pub(super) fn member(
     });
 }
 
+#[cfg(test)]
+pub(super) fn fixture_member_and_next() -> Option<(MemberId, Option<u64>)> {
+    LOCAL.with_borrow(|local| local.as_ref()?.part.as_ref().map(|p| (p.member, p.next_at)))
+}
+
 pub(in crate::gpu) fn clear_candidate() -> bool {
     armed()
         && LOCAL.with_borrow(|local| {

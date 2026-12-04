@@ -434,6 +434,14 @@ pub(super) fn part_first(walk: Walk, i: usize) -> Option<u64> {
     })
 }
 
+#[cfg(test)]
+pub(super) fn fixture_single_index_union() -> Option<IndexRange> {
+    LOCAL.with_borrow(|local| {
+        let scratch = local.scratch.as_ref()?;
+        (scratch.unions.len() == 1).then(|| scratch.unions.get(0, &scratch.ids).unwrap().1.range)
+    })
+}
+
 pub(super) fn start_part(walk: Walk, address: u64, first: usize, worker: bool, parts_for_walk: u64, index: impl Iterator<Item = (usize, Result<Option<IndexRange>, Reason>)>) {
     LOCAL.with_borrow_mut(|l| {
         l.flush();

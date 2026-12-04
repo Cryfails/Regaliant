@@ -4228,10 +4228,11 @@ pub(in crate::gpu) fn begin_draw(at: u64, worker: bool, command: impl FnOnce() -
 pub(in crate::gpu) fn trace_old_stop(before: StopBefore, why: &'static str, worker: bool, deferred: bool) {
     let active = epoch();
     CURRENT.with_borrow(|current| {
+        // The early returns (no origin, no C3 score) are also the cases where flush folds no stops.
         let Some(origin) = &current.origin else { return; };
         let Some(score) = &origin.batch.c3 else { return; };
-        if score.epoch != active || current.epoch != active { return; }
         let Some(trace) = &score.stop_trace else { return; };
+        if score.epoch != active || current.epoch != active { trace.stale_stop(); return; }
         let draw = LOWER.with(|lower| lower.get());
         if let Some(draw) = draw
             && let Some(hint) = draw.draw_hint
@@ -4241,7 +4242,7 @@ pub(in crate::gpu) fn trace_old_stop(before: StopBefore, why: &'static str, work
         {
             trace.stop(hint, draw.at, local.recording(), origin.replay, worker, deferred, before, why);
         } else {
-            trace.discard();
+            trace.lose_stop();
         }
     });
 }
@@ -7575,7 +7576,7 @@ mod tests {
     fn c3_stop_trace_census_fixture() {
         use crate::gpu::native_pass::witness::{Batch as WitnessBatch, BatchDisposition};
         e1_test("c3_stop_trace_census_fixture", |f| {
-            let run = |c3_armed, trace, stopped| {
+            let run = |c3_armed, trace, stopped, stale| {
                 let score = bool::then(c3_armed, || c3::Score::new(FIXTURE_EPOCH, c3::Mode::Native).with_stop_trace(trace));
                 f.arm_with_score(true, false, score);
                 f.bind(CASCADE);
@@ -7599,7 +7600,9 @@ mod tests {
                         // Use the real Begin, witness and settlement paths on both arms.
                         if stop_visit {
                             if c3_armed { old_attempt_stopped(); }
+                            if stale { CURRENT.with_borrow_mut(|current| current.epoch += 1); }
                             if trace { trace_old_stop(StopBefore::Clear, "fixture stop", false, true); }
+                            if stale { CURRENT.with_borrow_mut(|current| current.epoch -= 1); }
                         } else {
                             old_draws.push(f.draw);
                             let mut draw = None;
@@ -7617,10 +7620,11 @@ mod tests {
                 assert_eq!(e1_counts(&report, "NPASS PACKET_MATCH label=N ", &["handed_over"]), [1]);
                 (old_draws, report)
             };
-            let (off, off_report) = run(false, false, true);
-            let (untraced, untraced_report) = run(true, false, true);
-            let (traced, traced_report) = run(true, true, true);
-            let (_, clean_report) = run(true, true, false);
+            let (off, off_report) = run(false, false, true, false);
+            let (untraced, untraced_report) = run(true, false, true, false);
+            let (traced, traced_report) = run(true, true, true, false);
+            let (_, stale_report) = run(true, true, true, true);
+            let (_, clean_report) = run(true, true, false, false);
             assert_eq!(off, untraced);
             assert_eq!(untraced, traced);
             assert!(!off_report.contains("NPASS C3_STOP"));
@@ -7639,8 +7643,13 @@ mod tests {
             let ids = e1_counts(&traced_report, "NPASS C3_STOP ", &["recording", "retry_recording"]);
             assert_ne!(ids[0], ids[1]);
             assert!(row.ends_with("settlement=submitted"));
-            assert_eq!(e1_counts(&traced_report, "NPASS C3_STOP_TRACE ", &["captured", "discarded"]), [1, 0]);
-            assert_eq!(e1_counts(&clean_report, "NPASS C3_STOP_TRACE ", &["captured", "discarded"]), [0, 0]);
+            let keys = ["captured", "discarded", "stops_lost", "stale_epoch", "retry_discarded"];
+            assert_eq!(e1_counts(&traced_report, "NPASS C3_STOP_TRACE ", &keys), [1, 0, 0, 0, 0]);
+            assert_eq!(e1_counts(&clean_report, "NPASS C3_STOP_TRACE ", &keys), [0, 0, 0, 0, 0]);
+            // A stop seen in a stale epoch is counted by the C3 row but must show as lost, not captured.
+            assert_eq!(e1_counts(&stale_report, prefix, &["old_arm_stops"]), [1]);
+            assert_eq!(e1_counts(&stale_report, "NPASS C3_STOP_TRACE ", &keys), [0, 1, 1, 1, 0]);
+            assert!(!stale_report.contains("NPASS C3_STOP label"));
             for (name, report) in [("STOPPED", traced_report), ("CLEAN", clean_report)] {
                 println!("BEGIN {name}");
                 for row in report.lines().filter(|row| row.starts_with(prefix)

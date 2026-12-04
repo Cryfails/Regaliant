@@ -2238,6 +2238,10 @@ impl Reg {
     /// none yet.
     fn fill_now(&mut self, ex: &mut Exec, key: &ImageKey) -> bool {
         let t0 = std::time::Instant::now();
+        let p0 = read_parts_now();
+        for w in &READ_WAITS {
+            w.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
         match self.sync_with(ex, key, read_main_unlocked) {
             Ok(b) => {
                 self.stats.now_fills += 1;
@@ -2248,6 +2252,9 @@ impl Reg {
                 // 120-337 ms, runs -053005 and -053136.)
                 static SLOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 let slow = t0.elapsed() >= std::time::Duration::from_millis(50) && SLOW.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40;
+                if slow {
+                    read_parts_note(&p0, &format!("the slow fill of {:#x} {}x{}x{}", key.base, key.width, key.height, key.layers));
+                }
                 if self.stats.now_fills <= 8 || slow {
                     crate::info!("native exec: new image {:#x} {}x{}x{} {:?} ({} levels) filled from main's cache at its first use ({} KiB, {:.2} ms)", key.base, key.width, key.height, key.layers, key.format, key.levels, b >> 10, t0.elapsed().as_secs_f64() * 1e3);
                 }
@@ -2844,13 +2851,43 @@ fn ex_bytes(r: &Reg) -> u64 {
 /// locked only to find them (`level_source`): the copy, on main's queue, and its wait outside the
 /// lock. (`sync_one`'s readback holds the cache and main's queue through the wait: filled so at
 /// first use, a draw cost 213 us instead of 4.2, 298cc403.)
+/// `read_main_unlocked`'s time by part (ns, all run; diagnosis, read around a slow fill by
+/// `read_parts_note`): the order lock (`MAIN_TEX`), main's cache's lock with the level's source,
+/// the host buffer, the copy on main's queue with its wait, the readback; and its calls.
+static READ_PARTS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+/// A fill's first and longest single copy wait (ns; reset by `read_parts_now`'s caller at a fill).
+static READ_WAITS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+fn read_part(i: usize, d: std::time::Duration) {
+    READ_PARTS[i].fetch_add(d.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn read_parts_now() -> [u64; 6] {
+    std::array::from_fn(|i| READ_PARTS[i].load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// A slow fill's parts since `from` (`read_parts_now`), logged.
+fn read_parts_note(from: &[u64; 6], what: &str) {
+    let now = read_parts_now();
+    let ms = |i: usize| now[i].saturating_sub(from[i]) as f64 / 1e6;
+    let w = |i: usize| READ_WAITS[i].load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6;
+    crate::info!("native exec: {what}: its reads of main's cache by part (ms): the order lock {:.1}, main's cache's lock and the level's source {:.1}, a host buffer {:.1}, the copy on main's queue and its wait {:.1} (the first {:.1}, the longest {:.1}), the readback {:.1}; {} reads", ms(0), ms(1), ms(2), ms(3), w(0), w(1), ms(4), now[5].saturating_sub(from[5]));
+}
+
 fn read_main_unlocked(key: &ImageKey, level: u32, layer: u32, count: u32) -> Result<(Vec<u8>, ImageKey, u64), String> {
     use parking_lot::Mutex;
     struct Reader(vk::CommandBuffer, vk::Fence);
     unsafe impl Send for Reader {}
     static READER: Mutex<Option<Reader>> = Mutex::new(None);
+    READ_PARTS[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let t0 = std::time::Instant::now();
     let _order = MAIN_TEX.lock();
-    let src = crate::gpu::images::with(|im| im.level_source(key, level, layer, count))?;
+    let t1 = std::time::Instant::now();
+    read_part(0, t1 - t0);
+    let src = crate::gpu::images::with(|im| im.level_source(key, level, layer, count));
+    let t2 = std::time::Instant::now();
+    read_part(1, t2 - t1);
+    let src = src?;
     let c = crate::gpu::vk::ctx();
     let mut g = READER.lock();
     if g.is_none() {
@@ -2863,6 +2900,8 @@ fn read_main_unlocked(key: &ImageKey, level: u32, layer: u32, count: u32) -> Res
     }
     let Reader(cmd, fence) = *g.as_ref().unwrap();
     let (buf, mem, ptr) = c.host_buffer(src.size, vk::BufferUsageFlags::TRANSFER_DST)?;
+    let t3 = std::time::Instant::now();
+    read_part(2, t3 - t2);
     let free = || unsafe {
         c.device.destroy_buffer(buf, None);
         c.device.unmap_memory(mem);
@@ -2893,8 +2932,14 @@ fn read_main_unlocked(key: &ImageKey, level: u32, layer: u32, count: u32) -> Res
         }
         let _ = c.device.reset_fences(&[fence]);
     }
+    let t4 = std::time::Instant::now();
+    read_part(3, t4 - t3);
+    let d = (t4 - t3).as_nanos() as u64;
+    let _ = READ_WAITS[0].compare_exchange(0, d, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed);
+    READ_WAITS[1].fetch_max(d, std::sync::atomic::Ordering::Relaxed);
     let out = unsafe { std::slice::from_raw_parts(ptr, src.size as usize).to_vec() };
     free();
+    read_part(4, t4.elapsed());
     Ok((out, src.key, src.content_seq))
 }
 

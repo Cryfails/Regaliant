@@ -664,6 +664,9 @@ fn evaluate_run(
             && instance.is_none_or(|(register, value)| register == location && value == starts[member]);
         if !agrees { return Err(Refusal::ShActionDiffers); }
     }
+    // C2-W's rule (`SealedRun::root_words`): a stale guard on either stage refuses the run, even when that stage
+    // needs no root. A root nothing consumed (`NotConsumed`) refuses only a stage that needs the root (below).
+    if run.root.is_some_and(|record| record.guards.contains(&RootGuard::Stale)) { return Err(Refusal::Root); }
     let mut placed = Placed { root: None, slots: [None; 2] };
     for (pixel, stage, header) in stages.into_iter().flatten() {
         let inst = if pixel { None } else { word };
@@ -1408,6 +1411,45 @@ mod word_tests {
         let vertex_only_pair = Lowered { pixel: None, ..lowered.clone() };
         let runs = [run(&vertex_only_pair, 0, Some(root()), [StageHeader::Header(vertex_header()), StageHeader::Header(ps)])];
         assert_eq!(open(&runs, &[NO_SH], &[START], memory(), Regs::new(registers())).result, Err(Refusal::ProgramInterface));
+    }
+
+    #[test]
+    fn a_stale_guard_on_either_stage_refuses_the_run_and_a_not_consumed_one_only_where_the_root_is_needed() {
+        let guards = |guards: [RootGuard; 2]| Some(RootRecord { guards, ..root() });
+        // A vertex-only run: the pixel guard belongs to a stage the run does not have, and a stale one still refuses.
+        let lowered = family::lowered();
+        let vs = StageHeader::Header(vertex_header());
+        let vertex = |guards: Option<RootRecord>| open(&[run(&lowered, 0, guards, [vs, StageHeader::Absent])], &[NO_SH], &[START], memory(), Regs::new(registers())).result;
+        assert_eq!(vertex(guards([RootGuard::Consumed, RootGuard::NotConsumed])), Ok(()));
+        assert_eq!(vertex(guards([RootGuard::Consumed, RootGuard::Stale])), Err(Refusal::Root));
+        assert_eq!(vertex(guards([RootGuard::Stale, RootGuard::Consumed])), Err(Refusal::Root));
+        // NotConsumed on the stage that needs its root refuses, whatever the other guard says.
+        assert_eq!(vertex(guards([RootGuard::NotConsumed, RootGuard::Consumed])), Err(Refusal::Root));
+        assert_eq!(vertex(guards([RootGuard::NotConsumed, RootGuard::NotConsumed])), Err(Refusal::Root));
+        // A pixel stage with no user data needs no root: its guard is free to be NotConsumed but never Stale.
+        let mut spec = family::spec(0);
+        spec.stage = rdna::translate::Stage::Fragment;
+        spec.base_instance_sgpr = None;
+        let rows = [family::row(RecipeOp::Stage, 16, 0, 0, 6), family::row(RecipeOp::Sgpr, 0, 0, 4, 4)];
+        let pixel = StageInput { rows: &rows, spec: &spec, write_bits: Some(&[]), code_hash: 2 };
+        let vertex_spec = family::spec(3);
+        let vertex_rows = family::rows();
+        let vertex_bits = family::bits();
+        let stage = StageInput { rows: &vertex_rows, spec: &vertex_spec, write_bits: Some(&vertex_bits), code_hash: 1 };
+        let both = lower(stage, Some((pixel, 0x50))).unwrap();
+        let ps = header(0x7100_0000, 0, None);
+        let pair = |guards: Option<RootRecord>| {
+            let mut file = registers();
+            file.extend([(0x08, 0x71_0000), (0x09, 0)]);
+            let mut regs = Regs::new(file);
+            regs.allowed.extend([0x08, 0x09]);
+            open(&[run(&both, 0, guards, [vs, StageHeader::Header(ps)])], &[NO_SH], &[START], memory(), regs).result
+        };
+        assert_eq!(pair(guards([RootGuard::Consumed, RootGuard::NotConsumed])), Ok(()));
+        assert_eq!(pair(guards([RootGuard::Consumed, RootGuard::Consumed])), Ok(()));
+        assert_eq!(pair(guards([RootGuard::Consumed, RootGuard::Stale])), Err(Refusal::Root));
+        assert_eq!(pair(guards([RootGuard::Stale, RootGuard::Stale])), Err(Refusal::Root));
+        assert_eq!(pair(guards([RootGuard::NotConsumed, RootGuard::Stale])), Err(Refusal::Root));
     }
 
     #[test]

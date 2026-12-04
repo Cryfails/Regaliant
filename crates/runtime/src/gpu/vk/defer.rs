@@ -750,9 +750,9 @@ unsafe fn play_list_cut(cb: vk::CommandBuffer, l: &mut List, skip: u8, cuts: &[(
                     let ticket = l.w2_begin.take();
                     if skip & SKIP_BEGIN == 0 {
                         let result = (f0.begin_command_buffer)(cb, &vk::CommandBufferBeginInfo::default().flags(flags));
-                        if let Some(ticket) = ticket { ticket.played(Some(result == vk::Result::SUCCESS)); }
+                        if let Some(ticket) = ticket { ticket.played(cb.as_raw(), Some(result == vk::Result::SUCCESS)); }
                     } else if let Some(ticket) = ticket {
-                        ticket.played(None);
+                        ticket.played(cb.as_raw(), None);
                     }
                 }
                 Op::End => {
@@ -1019,6 +1019,70 @@ unsafe extern "system" fn end_command_buffer(cb: vk::CommandBuffer) -> vk::Resul
     }
     direct(cb);
     unsafe { (real().fp_v1_0().end_command_buffer)(cb) }
+}
+
+#[cfg(test)]
+pub(in crate::gpu) mod w2_begin_fixture {
+    use super::*;
+    use std::ffi::{CStr, c_char};
+
+    thread_local! {
+        static RESULT: Cell<vk::Result> = const { Cell::new(vk::Result::SUCCESS) };
+        static CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+    unsafe extern "system" fn no_instance_proc(_: vk::Instance, _: *const c_char) -> vk::PFN_vkVoidFunction { None }
+    unsafe extern "system" fn no_device_proc(_: vk::Device, _: *const c_char) -> vk::PFN_vkVoidFunction { None }
+    unsafe extern "system" fn driver_begin(_: vk::CommandBuffer, _: *const vk::CommandBufferBeginInfo<'_>) -> vk::Result {
+        CALLS.with(|n| n.set(n.get() + 1));
+        RESULT.with(Cell::get)
+    }
+
+    fn install_stub() {
+        super::super::CTX.get_or_init(|| unsafe {
+            let entry = ash::Entry::from_static_fn(ash::StaticFn { get_instance_proc_addr: no_instance_proc });
+            let instance = ash::Instance::load_with(
+                |name| if name == c"vkGetDeviceProcAddr" { no_device_proc as *const () as _ } else { null() },
+                vk::Instance::null(),
+            );
+            let device = ash::Device::load_with(
+                |name: &CStr| if name == c"vkBeginCommandBuffer" { driver_begin as *const () as _ } else { null() },
+                vk::Device::null(),
+            );
+            assert!(REAL.set(device.clone()).is_ok());
+            super::super::Ctx {
+                direct: None, pdev: vk::PhysicalDevice::null(), queue: Mutex::new(vk::Queue::null()),
+                queue_family: 0, present_queue: None, mem_props: Default::default(), limits: Default::default(),
+                surface_i: ash::khr::surface::Instance::new(&entry, &instance),
+                win32_i: ash::khr::win32_surface::Instance::new(&entry, &instance),
+                swapchain_d: ash::khr::swapchain::Device::new(&instance, &device),
+                push_desc: ash::khr::push_descriptor::Device::new(&instance, &device),
+                entry, instance, device, max_push: 0, ext_host: None, checkpoints: None,
+                exec_props: None, device_name: String::new(), validation: false, host_query_reset: false,
+                labels: None, names: None, barycentric: false, bary_gs: false, partitioned: false,
+                memory_budget: false, subgroup_size: 0, subgroup32: vk::ShaderStageFlags::empty(),
+                calibrated: None, fault: None, fse: None, colorspaces: false, hdr_metadata: None,
+                device_addresses: false, robust2_null: false, draw_indirect_count: false,
+                sparse_buffers: false, draw_parameters: false, copy: None, compute: None,
+                g_progress: vk::Semaphore::null(), g_count: Default::default(), families: Vec::new(),
+                batches: vk::Semaphore::null(), cpu_done: vk::Semaphore::null(), pbin: None,
+            }
+        });
+    }
+
+    pub(in crate::gpu) fn record(raw: u64) -> (bool, Lists) {
+        let cb = vk::CommandBuffer::from_raw(raw);
+        claim([cb, vk::CommandBuffer::null()]);
+        let result = unsafe { begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default()) };
+        (result == vk::Result::SUCCESS, release())
+    }
+
+    pub(in crate::gpu) fn replay(mut lists: Lists, outcome: Option<bool>, into: Option<u64>) {
+        install_stub();
+        CALLS.with(|n| n.set(0));
+        RESULT.with(|result| result.set(if outcome == Some(false) { vk::Result::ERROR_DEVICE_LOST } else { vk::Result::SUCCESS }));
+        lists.play_part(0, into.map(vk::CommandBuffer::from_raw), if outcome.is_some() { 0 } else { SKIP_BEGIN }, &[]);
+        assert_eq!(CALLS.with(Cell::get), usize::from(outcome.is_some()));
+    }
 }
 
 unsafe extern "system" fn set_viewport(cb: vk::CommandBuffer, first: u32, n: u32, p: *const vk::Viewport) {

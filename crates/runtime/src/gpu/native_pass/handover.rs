@@ -1051,8 +1051,8 @@ mod tests {
         out.lines().find(|row| row.starts_with("NPASS HANDOVER label=S ")).unwrap().to_owned()
     }
 
-    // The same row as trunk bd0d4d3b wrote it. The stamp is process-wide state, so the test runs in a child of its own.
-    const HANDOVER_S_TRUNK_ROW: &str = include_str!("packet/stamp_off_trunk_handover_row_bd0d4d3b.txt");
+    // The same row as trunk d5b3c830 wrote it. The stamp is process-wide state, so the test runs in a child of its own.
+    const HANDOVER_S_TRUNK_ROW: &str = include_str!("packet/stamp_off_trunk_handover_row_d5b3c830.txt");
 
     #[test]
     fn stamp_off_and_armed_handover_s_row_match_base_trunk() {

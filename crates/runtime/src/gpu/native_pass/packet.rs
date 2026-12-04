@@ -19,9 +19,11 @@ pub(in crate::gpu) use c2w::{given_up as c2_given_up, issue_native, old_attempt_
 mod accounting;
 mod settle;
 mod storage;
+mod submissions;
 use settle::settle_members_profiled;
 use storage::{Bank, Chain, MemberView, RunRef};
 pub(super) use storage::{CHUNKS, FreeChunks};
+pub(super) use submissions::SubmissionStatus;
 
 // Stack settlement and W's ordinary inline scratch keep their old bounds.
 const SETTLE_STACK: usize = 512;
@@ -199,6 +201,7 @@ struct Run {
     header_checks: [Option<HeaderRead>; 2],
     header_gaps: [u64; 2],
     instance: Read<u32>,
+    w2_store: super::rres_w2::plan::Seal,
 }
 
 impl Run {
@@ -206,6 +209,7 @@ impl Run {
         Self {
             raster: Err(why), index: Err(why), root: Err(why),
             stages: [Err(why); 2], header_checks: [None; 2], header_gaps: [0; 2], instance: Err(why),
+            w2_store: Default::default(),
         }
     }
 }
@@ -558,8 +562,10 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, si
         pool.arm_w_parts(epoch);
         totals.rres_owner.reset();
         super::rres_w::reset(epoch);
+        super::rres_w::arm_ranges(epoch);
     }
     if rres_w2 { super::rres_w::reset(epoch); }
+    if rres_w || rres_w2 { submissions::RRES.arm(epoch); }
     if let Some(score) = c3 {
         *c3::WINDOW.write() = Some(score);
     }
@@ -638,6 +644,7 @@ pub(super) fn stop() {
     if ACTIVE.fetch_update(AcqRel, Acquire, |old| {
         (old & !C3_RETAINED == settings & !C3_RETAINED).then_some(old & C3_RETAINED)
     }).is_err() { return; }
+    if settings & (RRES_W | RRES_W2) != 0 { submissions::RRES.close(active); }
     super::span::GATE.fetch_and(!super::span::PACKET_WALKS, Release);
     if settings & RRES_W != 0 { pool.stop_w_parts(active); }
     for (index, producer) in pool.producers.iter().enumerate() {
@@ -2307,9 +2314,14 @@ fn read_run(pool: &Pool, memory: &Memory, walk: &Walk, rbp: u64, ord: u32, snaps
     profile.root_length_armed = reader::packet_site_armed(root_length_site) - length_before;
     profile.packed_armed = packed_armed.get();
     profile.armed = reader::packet_read_counts().1 > armed_before;
+    let settings = ACTIVE.load(Relaxed);
+    let w2_store = if settings & (WINDOW_BITS | RRES_W2) == (walk.epoch | RRES_W2) {
+        super::rres_w2::plan::seal(vs.ok().flatten(), ps_check == HeaderRead::Absent)
+    } else { Default::default() };
     Run {
         raster, index, root, stages: [vs, ps],
         header_checks: [Some(vs_check), Some(ps_check)], header_gaps: [vs_gap, ps_gap], instance,
+        w2_store,
     }
 }
 
@@ -2581,7 +2593,8 @@ fn walk_open_from(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(usize)]
+// Leave room for the W2 store seal without widening the chunk's run cell.
+#[repr(u32)]
 enum HeaderRead { Pass, PointerMismatch, Copy, Layout, Stage, Partial, Absent }
 
 impl HeaderRead {
@@ -3879,14 +3892,16 @@ pub(in crate::gpu) fn prepare_submission(queue: u32, buffers: &[(u64, u32)]) -> 
             window.as_ref().filter(|score| score.epoch == active).cloned()
         });
     }
-    if settings & RRES_W != 0 {
-        let Some(parts) = pool.w_parts(active) else { return Batch::default(); };
-        batch.w_parts = Some(parts);
-    }
-    if settings & RRES_W2 != 0 {
-        let Some(score) = super::rres_w2::score(active) else { return Batch::default(); };
-        batch.w2 = Some(score);
-    }
+    let _submission = if settings & (RRES_W | RRES_W2) != 0 {
+        let Some((submission, (parts, score))) = submissions::RRES.measure(active, || {
+            let parts = if settings & RRES_W != 0 { Some(pool.w_parts(active)?) } else { None };
+            let score = if settings & RRES_W2 != 0 { Some(super::rres_w2::score(active)?) } else { None };
+            Some((parts, score))
+        }) else { return Batch::default(); };
+        batch.w_parts = parts;
+        batch.w2 = score;
+        Some(submission)
+    } else { None };
     let memory = Memory::current();
     pool.submission_cap.see(buffers.len());
     let oversize = buffers.len() > SUBMISSION_ENTRIES;
@@ -4260,11 +4275,16 @@ fn find_draw<'a>(
     if let DrawLookup::Begin { worker } = lookup && let Some(score) = &origin.batch.w2 {
         let members = pool.view(hit.walk);
         let index = super::rres_w::index_range(hit.run.index.ok(), hit.member.settled.and(hit.member.record).ok());
-        let reason = crate::gpu::exec::rres::w2_refuse_unsealed_plan(worker, index.map(|range| range.is_some()));
+        use super::rres_w2::{Refusal, plan};
+        let index = index.map(|range| range.is_some());
+        let reason = match crate::gpu::exec::rres::w2_refuse_unsealed_plan(worker, index) {
+            super::rres_w::Reason::NoPlan => Refusal::Extra(plan::refuse(hit.run.w2_store)),
+            reason => Refusal::Base(reason),
+        };
         super::rres_w2::member(score, super::rres_w2::MemberId {
             slot: hit.hint.slot, producer: hit.walk.producer, walk: hit.walk.serial, ordinal: hit.hint.member,
         }, score.cell(hit.hint.handle - 1), at,
-            members.member(hit.hint.member + 1).map(|m| m.draw), worker, reason);
+            members.member(hit.hint.member + 1).map(|m| m.draw), worker, reason, index.ok());
     }
     if begin {
         note_reach(ReachEvent::Hit);
@@ -4276,24 +4296,31 @@ fn find_draw<'a>(
     {
         if hit.hint.member == 0 { pool.totals.rres_owner.first_member(first, worker, hit.walk.count); }
         let members = pool.view(hit.walk);
-        rres_member(&parts[hit.hint.slot], hit.walk, members, hit.hint.member, worker);
+        rres_member(&parts[hit.hint.slot], hit.walk, members, hit.hint.member, worker,
+            origin.chunk.map(|chunk| chunk.to));
     }
     Some(hit)
 }
 
-fn rres_member(parts: &AtomicU64, walk: &Walk, members: MemberView<'_>, i: usize, worker: bool) {
+fn rres_member(parts: &AtomicU64, walk: &Walk, members: MemberView<'_>, i: usize, worker: bool, owner_end: Option<u64>) {
     use super::rres_w as w;
     let key = (walk.epoch, walk.producer, walk.serial);
-    let at = members.member(i).unwrap().draw;
+    let member = members.member(i).unwrap();
+    let at = member.draw;
+    let range = |m: &Member| {
+        let run = members.run_of(m).unwrap();
+        (members.run_ordinal(m), w::index_range(run.index.ok(), m.settled.and(m.record).ok()))
+    };
     if let Some(end) = w::part_first(key, i) {
-        let part = members.members_from(i).take_while(|m| m.draw < end).map(|m| {
-            let run = members.run_of(m).unwrap();
-            (members.run_ordinal(m), w::index_range(run.index.ok(), m.settled.and(m.record).ok()))
-        });
+        // Only worker chunks give an explicit ownership bound. A main CP byte
+        // ceiling can still contain a suffix delegated to workers.
+        let owned = owner_end.map_or(at, |owner| owner.min(end));
+        let part = members.members_from(i).take_while(|m| m.draw == at || m.draw < owned).map(range);
         let parts = parts.fetch_add(1, Relaxed) + 1;
         w::start_part(key, walk.bounds.cursor, i, worker, parts, part);
     }
-    w::member(key, i, at);
+    let next = members.member(i + 1).map(|m| m.draw);
+    w::member(key, i, at, next, || range(member));
 }
 
 fn with_draw<T>(at: u64, lookup: DrawLookup, hint: Option<DrawHint>, use_draw: impl FnOnce(DrawHit<'_>) -> T) -> Option<T> {
@@ -4550,6 +4577,17 @@ pub(in crate::gpu) fn w_epoch() -> u64 {
     if flags & (RRES_W | RRES_W2) != 0 { flags & WINDOW_BITS } else { 0 }
 }
 
+pub(super) enum RresMode { Shadow, Preflight }
+
+#[inline]
+pub(super) fn rres_mode() -> Option<RresMode> {
+    match ACTIVE.load(Relaxed) & (RRES_W | RRES_W2) {
+        RRES_W => Some(RresMode::Shadow),
+        RRES_W2 => Some(RresMode::Preflight),
+        _ => None,
+    }
+}
+
 pub(in crate::gpu) fn begin_operands(at: u64, worker: bool, exec: Option<&mut crate::gpu::exec::Exec>) -> bool {
     let settings = ACTIVE.load(Relaxed);
     if settings & WINDOW_BITS == 0 || !LOWER.with(|lower| lower.get().is_some()) {
@@ -4560,6 +4598,14 @@ pub(in crate::gpu) fn begin_operands(at: u64, worker: bool, exec: Option<&mut cr
         super::rres_w::prepare(exec);
     }
     true
+}
+
+pub(super) fn rres_submission_status(epoch: u64) -> SubmissionStatus {
+    submissions::RRES.status(epoch)
+}
+
+pub(super) fn close_rres_submissions(epoch: u64) {
+    submissions::RRES.close(epoch);
 }
 
 pub(super) fn rres_matched_members() -> u64 {
@@ -6678,6 +6724,827 @@ mod tests {
         Origin { batch: Arc::clone(batch.0.as_ref().unwrap()), ordinal: FIXTURE_ORDINAL, replay: false, chunk: None }
     }
 
+    fn add_indexed_boundary_walk(pool: &Pool, batch: &mut PendingBatch, start: u64) -> usize {
+        add_indexed_walk(pool, batch, start, storage::WIDTH + 1, rres_w2::plan::Seal::WaysFull)
+    }
+
+    fn add_indexed_walk(pool: &Pool, batch: &mut PendingBatch, start: u64, count: usize, w2_store: rres_w2::plan::Seal) -> usize {
+        let end = start + count as u64 * 20;
+        let bounds = Bounds { begin: start, cursor: start, ceiling: end, end };
+        pool.producer(1, true, |producer, state| {
+            let id = pool.reserve(producer, state, Walk {
+                epoch: FIXTURE_EPOCH, bounds, span_end: end, hash: start, ..Default::default()
+            }).unwrap();
+            let slot = &pool.slots[id];
+            let walk = unsafe { (*slot.walk.get()).assume_init_mut() };
+            for i in 0..count {
+                assert!(pool.ensure_room(id, walk));
+                if i == 0 {
+                    pool.push_run(id, walk, Run {
+                        index: Ok((0x1000, 256, 32)),
+                        w2_store,
+                        ..Default::default()
+                    });
+                }
+                let mut member = fixture_member(start + i as u64 * 20, 0);
+                member.run = walk.run;
+                member.record = Ok([3, 1, i as u32 * 4, 0, 0]);
+                pool.push_member(id, walk, member);
+            }
+            state.open = None;
+            slot.state.store(CLAIMED, Release);
+            batch.push(pool, id, walk, (FIXTURE_ORDINAL, start, end), None, LaneProof::default());
+            id
+        }).unwrap()
+    }
+
+    #[test]
+    fn rres_w2_window_drains_the_admitted_recording() {
+        e1_test("rres_w2_window_drains_the_admitted_recording", |_| {
+            use std::sync::mpsc::channel;
+            crate::hle::kernel::time::init();
+            crate::gpu::fe2::rres_fixture_enable();
+            let score = rres_w2::arm(FIXTURE_EPOCH).unwrap();
+            ACTIVE.store(FIXTURE_EPOCH | RRES_W2, Release);
+            let pool = Arc::new(Pool::new());
+            let mut pending = PendingBatch { w2: Some(score.clone()), ..PendingBatch::default() };
+            let start = 0x8000;
+            let end = start + 40;
+            add_indexed_walk(&pool, &mut pending, start, 2, rres_w2::plan::Seal::Unsealed);
+            pending.prune_overlaps(&pool);
+            let batch = pending.publish(&pool);
+            let origin = fixture_origin(&batch);
+            {
+                let _chunk = rres_w2::chunk(FIXTURE_EPOCH, end).unwrap();
+                find_draw(&origin, start, FIXTURE_EPOCH, DrawLookup::Begin { worker: true },
+                    None, |_| {}, |_, walk, _| Ok(walk.hash)).unwrap();
+                {
+                    let _packet = rres_w2::packet(start, 0x25).unwrap();
+                    assert!(rres_w2::clear_candidate());
+                    rres_w2::clear_result(rres_w2::ClearProof::unproved(rres_w2::ClearCause::DepthStencilClearWithColor));
+                    rres_w2::batch_close(29, "submit_for", "full");
+                    rres_w2::batch_open(30, true, rres_w2::route::BeginObservation::Direct, 0);
+                }
+                rres_w2::handoff(|| (start + 20, end));
+                rres_w2::batch_close(30, "submit_for", "par");
+            }
+            std::thread::scope(|scope| {
+                let (entered, wait_entered) = channel();
+                let (release, wait_release) = channel();
+                let (exited, wait_exited) = channel();
+                scope.spawn(move || {
+                    let chunk = rres_w2::chunk(FIXTURE_EPOCH, end).unwrap();
+                    entered.send(()).unwrap();
+                    let _ = wait_release.recv();
+                    find_draw(&origin, start + 20, epoch(), DrawLookup::Begin { worker: true },
+                        None, |_| {}, |_, walk, _| Ok(walk.hash)).unwrap();
+                    {
+                        let _packet = rres_w2::packet(start + 20, 0x25).unwrap();
+                        assert!(rres_w2::clear_candidate());
+                        let mut causes = rres_w2::ClearCauses::default();
+                        for cause in [rres_w2::ClearCause::SampledImageOrTable, rres_w2::ClearCause::MissingCachedTarget,
+                            rres_w2::ClearCause::UncertainMetadata] { causes.insert(cause); }
+                        rres_w2::clear_result(rres_w2::ClearProof::Unproved(causes));
+                        assert!(!rres_w2::clear_candidate());
+                    }
+                    drop(chunk);
+                    exited.send(()).unwrap();
+                });
+                wait_entered.recv().unwrap();
+                let mut release = Some(release);
+                let drain = super::super::report::close_w2_window(FIXTURE_EPOCH, &score, std::time::Duration::from_secs(2), || {
+                    assert!(rres_w2::chunk(FIXTURE_EPOCH, start + 20).is_none());
+                    release.take().unwrap().send(()).unwrap();
+                    wait_exited.recv().unwrap();
+                });
+                let mut report = String::new();
+                rres_w2::render(&mut report, Some(6), 1, &score, Default::default(), drain);
+                drop(release);
+                assert_eq!(e1_counts(&report, "NPASS RRES_ACCOUNT ", &["matched", "pending", "resolved"]), [2, 0, 0]);
+                assert_eq!(e1_counts(&report, "NPASS RRES_CLOSE_TOTAL ",
+                    &["closes", "confirmed_reopen", "part_end", "unresolved_continuation", "lost"]), [2, 1, 1, 0, 0]);
+                assert!(report.lines().any(|l| l.contains("reason=resolver_store_id_unsealed count=first members=2")));
+                assert!(report.lines().any(|l| l.contains("reason=clear_unproven count=any members=2")));
+                assert_eq!(e1_counts(&report, "NPASS RRES_CLEAR ", &["sampled_image_or_table",
+                    "depth_stencil_clear_with_color", "missing_cached_target", "uncertain_metadata"]), [1, 1, 1, 1]);
+                assert_eq!(report.lines().filter(|l| l.starts_with("NPASS RRES_DIRECT ")
+                    && l.ends_with("share_of_matched=0.000000")).count(), 5);
+            });
+            let score = rres_w2::arm(FIXTURE_EPOCH + 1).unwrap();
+            let recording = rres_w2::chunk(FIXTURE_EPOCH + 1, start + 20).unwrap();
+            let drain = super::super::report::close_w2_window(FIXTURE_EPOCH + 1, &score, std::time::Duration::ZERO,
+                || panic!("expired drain must return"));
+            drop(recording);
+            let mut report = String::new();
+            rres_w2::render(&mut report, Some(6), 1, &score, Default::default(), drain);
+            assert_eq!(e1_counts(&report, "NPASS RRES_ACCOUNT ", &["pending"]), [1]);
+            assert!(report.lines().any(|l| l.starts_with("NPASS RRES_ACCOUNT ") && l.ends_with("drain=timeout")));
+
+            let epoch = FIXTURE_EPOCH + 2;
+            let score = rres_w2::arm(epoch).unwrap();
+            submissions::RRES.arm(epoch);
+            let mut submission = Some(submissions::RRES.measure(epoch, || Some(())).unwrap().0);
+            let mut recording = None;
+            let drain = super::super::report::close_w2_window(epoch, &score, std::time::Duration::from_secs(2), || {
+                assert!(submissions::RRES.measure(epoch, || Some(())).is_none());
+                if let Some(in_flight) = submission.take() {
+                    assert!(rres_w2::score(epoch).is_some());
+                    recording = Some(rres_w2::chunk(epoch, end).unwrap());
+                    drop(in_flight);
+                } else {
+                    assert!(rres_w2::chunk(epoch, end).is_none());
+                    drop(recording.take().unwrap());
+                }
+            });
+            assert!(matches!(drain, rres_w2::Drain::Complete));
+        });
+    }
+
+    #[test]
+    fn rres_w2_accounts_for_a_rejected_child_replay_during_drain() {
+        e1_test("rres_w2_accounts_for_a_rejected_child_replay_during_drain", |fixture| {
+            crate::hle::kernel::time::init();
+            let score = rres_w2::arm(FIXTURE_EPOCH).unwrap();
+            ACTIVE.store(FIXTURE_EPOCH | RRES_W2, Release);
+            let pool = Arc::new(Pool::new());
+            let mut pending = PendingBatch { w2: Some(score.clone()), ..PendingBatch::default() };
+            let start = fixture.draw;
+            let end = start + 20;
+            add_indexed_walk(&pool, &mut pending, start, 1, rres_w2::plan::Seal::Unsealed);
+            pending.prune_overlaps(&pool);
+            let batch = pending.publish(&pool);
+            let origin = fixture_origin(&batch);
+            let mut parent = rres_w::chunk(w_epoch(), end);
+            find_draw(&origin, start, epoch(), DrawLookup::Begin { worker: true },
+                None, |_| {}, |_, walk, _| Ok(walk.hash)).unwrap();
+            assert!(rres_w2::fixture_member_and_next().is_some());
+
+            let drain = super::super::report::close_w2_window(FIXTURE_EPOCH, &score, std::time::Duration::from_secs(2), || {
+                {
+                    let _child = rres_w::chunk(w_epoch(), end).unwrap();
+                    assert!(rres_w2::fixture_member_and_next().is_none());
+                    let _replay = batch.buffer(FIXTURE_ORDINAL, true).unwrap();
+                    let _draw = begin_draw(start, true, || 0, || panic!("clip check is off")).0.unwrap();
+                    assert!(rres_w2::fixture_member_and_next().is_none());
+                }
+                assert!(rres_w2::fixture_member_and_next().is_some());
+                drop(parent.take().unwrap());
+            });
+            assert!(matches!(drain, rres_w2::Drain::Complete));
+
+            let _replay = batch.buffer(FIXTURE_ORDINAL, true).unwrap();
+            assert!(rres_w::chunk(w_epoch(), end).is_none());
+            assert!(begin_draw(start, true, || panic!("disabled packet lookup"), || panic!("clip check is off")).0.is_none());
+            let newer = rres_w2::arm(FIXTURE_EPOCH + 1).unwrap();
+            ACTIVE.store((FIXTURE_EPOCH + 1) | RRES_W2, Release);
+            assert!(begin_draw(start, true, || panic!("wrong epoch packet lookup"), || panic!("clip check is off")).0.is_none());
+            let mut newer_account = String::new();
+            rres_w2::render_account(&mut newer_account, "6", &newer, Default::default(), rres_w2::Drain::Complete);
+            assert_eq!(e1_counts(&newer_account, "NPASS RRES_ACCOUNT ", &["part_members", "foreign"]), [0, 0]);
+
+            let mut report = String::new();
+            rres_w2::render(&mut report, Some(6), 1, &score, Default::default(), drain);
+            assert_eq!(e1_counts(&report, "NPASS RRES_ACCOUNT ", &["matched", "part_members",
+                "unique_seen", "repeat_attempts", "foreign", "missing", "pending", "lost", "in_flight"]),
+                [1, 2, 1, 0, 1, 0, 0, 0, 0], "{report}");
+            assert!(report.lines().any(|line| line.starts_with("NPASS RRES_ACCOUNT_DETAIL ")
+                && line.contains("member=0") && line.ends_with("cause=foreign_recording attempts=1")));
+            assert_eq!(report.lines().filter(|line| line.starts_with("NPASS RRES_DIRECT ")
+                && line.ends_with("share_of_matched=unavailable")).count(), 5);
+        });
+    }
+
+    #[test]
+    fn rres_w2_deferred_replay_confirms_its_preclaim_close() {
+        e1_test("rres_w2_deferred_replay_confirms_its_preclaim_close", |_| {
+            use crate::gpu::vk::defer::w2_begin_fixture;
+            use rres_w2::route;
+            crate::hle::kernel::time::init();
+            crate::gpu::fe2::rres_fixture_enable();
+            let run = |view, next_serial: Option<u64>, outcome: Option<bool>, into: Option<u64>, late: bool| {
+                let score = rres_w2::arm(FIXTURE_EPOCH).unwrap();
+                ACTIVE.store(FIXTURE_EPOCH | RRES_W2, Release);
+                let pool = Arc::new(Pool::new());
+                let mut pending = PendingBatch { w2: Some(score.clone()), ..PendingBatch::default() };
+                let start = 0x8000;
+                let end = start + 20;
+                add_indexed_walk(&pool, &mut pending, start, 1, rres_w2::plan::Seal::Unsealed);
+                pending.prune_overlaps(&pool);
+                let batch = pending.publish(&pool);
+                let origin = fixture_origin(&batch);
+                let replay = {
+                    let _chunk = rres_w2::chunk(FIXTURE_EPOCH, end).unwrap();
+                    for _ in 0..if next_serial.is_some() { 2 } else { 1 } {
+                        find_draw(&origin, start, epoch(), DrawLookup::Begin { worker: true },
+                            None, |_| {}, |_, walk, _| Ok(walk.hash)).unwrap();
+                    }
+                    let _packet = rres_w2::packet(start, 0x25).unwrap();
+                    rres_w2::fixture_handover();
+                    rres_w2::batch_close(171761, "submit_for", "sync");
+                    next_serial.map(|serial| {
+                        assert!(route::begin_issue(4, 4, false, 0x100, serial));
+                        let (recorded, lists) = w2_begin_fixture::record(0x100);
+                        assert!(recorded);
+                        let observed = route::begin_result(recorded);
+                        assert!(observed != route::BeginObservation::Direct, "ticket is recorded, awaiting replay");
+                        rres_w2::batch_open(serial, recorded, observed, 0);
+                        lists
+                    })
+                };
+                let mut replay = replay;
+                let during_drain = next_serial == Some(171762) && outcome == Some(true) && into.is_none() && !late;
+                if !late && !during_drain && let Some(lists) = replay.take() {
+                    w2_begin_fixture::replay(lists, outcome, into);
+                }
+                let timeout = if during_drain { std::time::Duration::from_secs(2) } else { std::time::Duration::ZERO };
+                let drain = super::super::report::close_w2_window(FIXTURE_EPOCH, &score, timeout, || {
+                    assert!(during_drain);
+                    assert_eq!(epoch(), 0, "receipt replay starts after packet accounting closes");
+                    w2_begin_fixture::replay(replay.take().unwrap(), outcome, into);
+                });
+                if late {
+                    assert!(matches!(drain, rres_w2::Drain::Timeout { pending: 0, in_flight: 0, begin_pending: 1 }));
+                    w2_begin_fixture::replay(replay.unwrap(), outcome, into);
+                } else {
+                    assert!(matches!(drain, rres_w2::Drain::Complete));
+                }
+                let mut report = String::new();
+                rres_w2::render(&mut report, Some(view), 1, &score, Default::default(), drain);
+                let retry = u64::from(next_serial.is_some());
+                assert_eq!(e1_counts(&report, "NPASS RRES_ACCOUNT ", &["matched", "part_members", "unique_seen",
+                    "repeat_attempts", "foreign", "missing", "pending", "lost", "in_flight", "resolved", "begin_pending"]),
+                    [1, 1 + retry, 1, retry, 0, 0, 0, 0, 0, 0, u64::from(late)]);
+                assert!(report.lines().any(|line| line.contains("reason=resolver_store_id_unsealed count=first members=1")));
+                let numeric = report.lines().filter(|l| l.starts_with("NPASS RRES_DIRECT ")
+                    && l.ends_with("share_of_matched=0.000000")).count();
+                let moves = e1_counts(&report, "NPASS RRES_MOVE_TOTAL ", &["parts", "events", "before_first", "unproved"]);
+                if next_serial.is_none() {
+                    assert_eq!(e1_counts(&report, "NPASS RRES_CLOSE_TOTAL ", &["part_end"]), [1]);
+                    assert_eq!((moves, numeric), (vec![0, 0, 0, 0], 5));
+                    return;
+                }
+                let result = match outcome { Some(true) => "driver_ok", Some(false) => "driver_error", None => "unobserved" };
+                assert!(report.lines().any(|l| l.starts_with("NPASS RRES_BEGIN ")
+                    && l.ends_with(&format!("mode=deferred result={result} count=1"))));
+                assert!(report.lines().any(|l| l.contains("cause=repeat_identity attempts=2")));
+                let proved = outcome == Some(true) && next_serial != Some(171761) && into.is_none() && !late;
+                assert_eq!((moves, numeric), if proved { (vec![1, 1, 1, 0], 5) }
+                    else { (vec![0, 1, 0, 1], 0) }, "deferred replay result {result}");
+                assert!(report.lines().any(|line| line.starts_with("NPASS RRES_MOVE ") && if proved {
+                    line.ends_with("phase=before_first claims=0 begin_confirmed=1")
+                } else {
+                    line.ends_with("phase=unproved claims=0 begin_confirmed=0")
+                }));
+            };
+            run(6, None, None, None, false);
+            run(1, Some(171762), Some(false), None, false);
+            run(1, Some(171762), None, None, false);
+            run(1, Some(171761), Some(true), None, false);
+            run(1, Some(171762), Some(true), Some(0x200), false);
+            run(1, Some(171762), Some(true), None, true);
+            run(1, Some(171762), Some(true), None, false);
+        });
+    }
+
+    #[test]
+    fn rres_w2_terminal_close_is_not_a_move() {
+        e1_test("rres_w2_terminal_close_is_not_a_move", |_| {
+            crate::hle::kernel::time::init();
+            let score = rres_w2::arm(FIXTURE_EPOCH).unwrap();
+            ACTIVE.store(FIXTURE_EPOCH | RRES_W2, Release);
+            let pool = Arc::new(Pool::new());
+            let mut pending = PendingBatch { w2: Some(score.clone()), ..PendingBatch::default() };
+            let start = 0x8000;
+            add_indexed_walk(&pool, &mut pending, start, 2, rres_w2::plan::Seal::Unsealed);
+            pending.prune_overlaps(&pool);
+            let batch = pending.publish(&pool);
+            let origin = fixture_origin(&batch);
+            for i in 0..2 {
+                let at = start + i * 20;
+                let _chunk = rres_w2::chunk(FIXTURE_EPOCH, start + 40).unwrap();
+                find_draw(&origin, at, FIXTURE_EPOCH, DrawLookup::Begin { worker: true },
+                    None, |_| {}, |_, walk, _| Ok(walk.hash)).unwrap();
+                let _packet = rres_w2::packet(at, 0x25).unwrap();
+                rres_w2::batch_close(29 + i, "submit_for", "par");
+                if i == 0 { rres_w2::batch_open(30, true, rres_w2::route::BeginObservation::Direct, 0); }
+            }
+            let mut report = String::new();
+            rres_w2::render(&mut report, Some(6), 1, &score, Default::default(), rres_w2::Drain::Complete);
+            assert_eq!(e1_counts(&report, "NPASS RRES_MOVE_TOTAL ", &["parts", "events", "before_first", "unproved"]),
+                [1, 1, 1, 0]);
+            for (serial, recorded) in [(41, true), (43, false)] {
+                let _chunk = rres_w2::chunk(FIXTURE_EPOCH, start + 40).unwrap();
+                find_draw(&origin, start, FIXTURE_EPOCH, DrawLookup::Begin { worker: true },
+                    None, |_| {}, |_, walk, _| Ok(walk.hash)).unwrap();
+                let _packet = rres_w2::packet(start, 0x25).unwrap();
+                rres_w2::batch_close(serial, "submit_for", "par");
+                rres_w2::batch_open(serial + 1, recorded, rres_w2::route::BeginObservation::Unconfirmed, 0);
+            }
+            let mut report = String::new();
+            rres_w2::render(&mut report, Some(6), 1, &score, Default::default(), rres_w2::Drain::Complete);
+            assert_eq!(e1_counts(&report, "NPASS RRES_MOVE_TOTAL ", &["parts", "events", "before_first", "unproved"]),
+                [1, 3, 1, 2]);
+            assert_eq!(e1_counts(&report, "NPASS RRES_CLOSE_TOTAL ", &["closes", "confirmed_reopen",
+                "part_end", "unresolved_continuation", "lost"]), [4, 1, 1, 2, 0]);
+            let failed = |prefix| report.lines().filter(move |line| line.starts_with(prefix)
+                && line.contains("from_batch=43 to_batch=none"));
+            assert_eq!(failed("NPASS RRES_CLOSE ").filter(|line| line.ends_with("disposition=unresolved_continuation")).count(), 1);
+            assert_eq!(failed("NPASS RRES_MOVE ").filter(|line| line.contains("phase=unproved")
+                && line.ends_with("begin_confirmed=0")).count(), 1);
+        });
+    }
+
+    #[test]
+    fn rres_w0_coverage_charges_only_the_recorded_prefix() {
+        e1_test("rres_w0_coverage_charges_only_the_recorded_prefix", |_| {
+            crate::hle::kernel::time::init();
+            let pool = Arc::new(Pool::new());
+            let start = 0x8000;
+            let end = start + 60;
+            for (hand_off, omit_witness) in [(true, false), (false, false), (true, true)] {
+                rres_w::reset(FIXTURE_EPOCH);
+                rres_w::arm_ranges(FIXTURE_EPOCH);
+                pool.arm_w_parts(FIXTURE_EPOCH);
+                let mut pending = PendingBatch { w_parts: pool.w_parts(FIXTURE_EPOCH), ..PendingBatch::default() };
+                add_indexed_walk(&pool, &mut pending, start, 3, rres_w2::plan::Seal::Unsealed);
+                let batch = pending.publish(&pool);
+                let mut origin = fixture_origin(&batch);
+                let record = |origin: &Origin, i: u64, worker| {
+                    let at = start + i * 20;
+                    find_draw(origin, at, FIXTURE_EPOCH, DrawLookup::Rres { worker },
+                        None, |_| {}, |_, walk, _| Ok(walk.hash)).unwrap();
+                    rres_w::fixture_resolve_index();
+                    if !omit_witness || i != 0 {
+                        rres_w::index_bound(0x1000 + 16 * i, 12, 1, 16 * i);
+                    }
+                    rres_w::recorded(29, false);
+                    rres_w::finish_member(at);
+                };
+                {
+                    let _chunk = rres_w::chunk(FIXTURE_EPOCH, end).unwrap();
+                    record(&origin, 0, false);
+                    if hand_off {
+                        rres_w::handoff(start + 20, end);
+                    } else {
+                        record(&origin, 1, false);
+                        record(&origin, 2, false);
+                    }
+                }
+                if hand_off {
+                    origin.chunk = Some(WorkerChunk { from: start + 20, to: end, first_command: 0, commands: 2 });
+                    let _chunk = rres_w::chunk(FIXTURE_EPOCH, end).unwrap();
+                    record(&origin, 1, true);
+                    record(&origin, 2, true);
+                }
+                let mut report = String::new();
+                rres_w::render(&mut report, "W0", Some(6), 1, Default::default());
+                let counts = e1_counts(&report, "NPASS RRES_CHECK label=W0 view=6 kind=index ",
+                    &["units", "units_compared_direct", "resolved"]);
+                assert_eq!(counts, [3, if omit_witness { 2 } else { 3 }, 3]);
+                assert_eq!(counts[1] * 100 >= counts[0] * 99, !omit_witness);
+                let prefix = e1_counts(&report, "NPASS RRES_PART_RANGES ", &["prepared", "reached"]);
+                assert_eq!(prefix, if hand_off { [1, 1] } else { [3, 3] });
+            }
+        });
+    }
+
+    #[test]
+    fn rres_w0_sync_cause_preserves_the_matching_move() {
+        e1_test("rres_w0_sync_cause_preserves_the_matching_move", |_| {
+            use crate::gpu::exec::{SYNC_CP, SYNC_DRAW_TEXTURES};
+            use rres_w::{SyncBefore, SyncBranch};
+            use rres_w2::route::BeginObservation;
+
+            crate::hle::kernel::time::init();
+            let epoch = FIXTURE_EPOCH;
+            let (start, end) = (0x8000, 0x8000 + 40);
+            let at = start + 20;
+            let (executor, serial, seq) = (42, 159538, 10);
+            let run = |armed, worker, exercise: &dyn Fn(&dyn Fn() -> SyncBefore)| {
+                let pool = Arc::new(Pool::new());
+                rres_w::reset(epoch);
+                if armed { rres_w::arm_sync_cause(epoch); }
+                rres_w::arm_ranges(epoch);
+                pool.arm_w_parts(epoch);
+                ACTIVE.store(epoch | RRES_W, Release);
+                let mut pending = PendingBatch { w_parts: pool.w_parts(epoch), ..PendingBatch::default() };
+                add_indexed_walk(&pool, &mut pending, start, 2, rres_w2::plan::Seal::Unsealed);
+                let batch = pending.publish(&pool);
+                let origin = fixture_origin(&batch);
+                let make_before = || SyncBefore { epoch, executor, batch: serial, seq, deferred: worker, stopped: false };
+                {
+                    let _chunk = rres_w::chunk(epoch, end).unwrap();
+                    let _packet = rres_w2::packet(at, 0x25).unwrap();
+                    let hit = find_draw(&origin, at, epoch, DrawLookup::Rres { worker },
+                        None, |_| {}, |_, walk, _| Ok(walk.hash)).unwrap();
+                    assert_eq!(hit.hint.member, 1);
+                    rres_w::fixture_handover(Some(serial));
+                    exercise(&make_before);
+                }
+                let mut report = String::new();
+                rres_w::render(&mut report, "W0", Some(1), 1, Default::default());
+                ACTIVE.store(0, Release);
+                report
+            };
+
+            // Stub the old submit result at the same boundary as flush_read_sync.
+            // This models an indirect CP read hitting the open batch's own writes.
+            let main = |before: &dyn Fn() -> SyncBefore| {
+                if rres_w::sync_cause_epoch() != 0 {
+                    before().finish(SyncBranch::OwnWrites, SYNC_CP, seq, false, || panic!("wait without submit"));
+                    before().finish(SyncBranch::OwnWrites, SYNC_CP, seq + 1, false, || panic!("submit without matching close"));
+                }
+                rres_w2::batch_close(serial, "submit_for", "sync");
+                if rres_w::sync_cause_epoch() != 0 {
+                    before().finish(SyncBranch::OwnWrites, SYNC_CP, seq + 1, false, || true);
+                    assert_eq!(rres_w::sync_cause_epoch(), 0);
+                    before().finish(SyncBranch::HomeWriteback, SYNC_CP, seq + 2, false, || panic!("second claim"));
+                }
+                rres_w2::batch_open(serial + 1, true, BeginObservation::Direct, executor);
+            };
+            let report = run(true, false, &main);
+            let cause = report.lines().find(|line| line.starts_with("NPASS RRES_SYNC_CAUSE ")).unwrap();
+            let movement = report.lines().find(|line| line.starts_with("NPASS RRES_MOVE ")).unwrap();
+            let part = movement.split_whitespace().find(|field| field.starts_with("part=")).unwrap();
+            assert!(cause.contains(&format!("{part} member=1 draw=0x8014 packet=0x8014 opcode=0x25 scope_end=0x8028")), "{cause}");
+            assert!(cause.contains("recorder=main recording=42/159538 from_batch=159538 to_batch=159539 phase=before_first claims=0 sync_why=0 rd_cp_ind=1 branch=own_writes outcome=main_submit submit_seq=11"), "{cause}");
+            assert!(movement.contains("operation=submit_for/sync from_batch=159538 to_batch=159539 phase=before_first claims=0"));
+            assert!(report.contains("parts=1 events=1 detailed=1 unknown=0 lost=0"));
+            let off = run(false, false, &main);
+            assert!(!off.contains("RRES_SYNC_CAUSE"));
+            assert!(off.lines().any(|line| line == movement));
+            assert!(off.contains("parts=1 events=1 detailed=1 unknown=0 lost=0"));
+
+            let worker = run(true, true, &|before| {
+                // A stale home can stop a worker in home_write_back, before flush.
+                before().finish(SyncBranch::HomeWriteback, SYNC_DRAW_TEXTURES, seq, true, || panic!("not a CP read"));
+            });
+            assert!(worker.contains("recorder=worker recording=42/159538 from_batch=159538 to_batch=none phase=before_first claims=0 sync_why=4 rd_cp_ind=0 branch=home_writeback outcome=deferred_giveback submit_seq=0"), "{worker}");
+            assert!(worker.contains("parts=0 events=0 detailed=0 unknown=0 lost=0"));
+
+            let empty = run(true, true, &|before| {
+                before().finish(SyncBranch::OwnWrites, SYNC_CP, seq, false, || panic!("worker did not stop"));
+                ACTIVE.store((epoch + 1) | RRES_W, Release);
+                assert_eq!(rres_w::sync_cause_epoch(), 0);
+                before().finish(SyncBranch::HomeWriteback, SYNC_CP, seq, true, || panic!("stale epoch"));
+                ACTIVE.store(epoch | RRES_W, Release);
+                {
+                    let _unrelated = rres_w2::packet(start, 0x25).unwrap();
+                    before().finish(SyncBranch::OwnWrites, SYNC_CP, seq, true, || panic!("unrelated packet"));
+                }
+                assert_eq!(rres_w::sync_cause_epoch(), epoch);
+            });
+            assert!(empty.contains("capacity=1 status=empty lost=0 reason=no_match"));
+        });
+    }
+
+    // RRES.28 fixtures: one part over `members` draws. `visit(i)` is the draw's start
+    // (packet guard, then the member lookup); the scenario drives closes and handovers.
+    fn rres28_w2(members: usize, scenario: impl FnOnce(&dyn Fn(u64) -> rres_w2::Packet)) -> String {
+        crate::hle::kernel::time::init();
+        crate::gpu::fe2::rres_fixture_enable();
+        let score = rres_w2::arm(FIXTURE_EPOCH).unwrap();
+        ACTIVE.store(FIXTURE_EPOCH | RRES_W2, Release);
+        let pool = Arc::new(Pool::new());
+        let mut pending = PendingBatch { w2: Some(score.clone()), ..PendingBatch::default() };
+        let start = 0x8000;
+        add_indexed_walk(&pool, &mut pending, start, members, rres_w2::plan::Seal::Unsealed);
+        pending.prune_overlaps(&pool);
+        let batch = pending.publish(&pool);
+        let origin = fixture_origin(&batch);
+        {
+            let _chunk = rres_w2::chunk(FIXTURE_EPOCH, start + 20 * members as u64).unwrap();
+            scenario(&|i| {
+                let at = start + i * 20;
+                find_draw(&origin, at, FIXTURE_EPOCH, DrawLookup::Begin { worker: true },
+                    None, |_| {}, |_, walk, _| Ok(walk.hash)).unwrap();
+                rres_w2::packet(at, 0x25).unwrap()
+            });
+        }
+        let drain = super::super::report::close_w2_window(FIXTURE_EPOCH, &score,
+            std::time::Duration::ZERO, || unreachable!("no receipt replay"));
+        assert!(matches!(drain, rres_w2::Drain::Complete));
+        let mut report = String::new();
+        rres_w2::render(&mut report, Some(1), 1, &score, Default::default(), drain);
+        ACTIVE.store(0, Release);
+        report
+    }
+
+    fn rres28_w0(members: usize, scenario: impl FnOnce(&dyn Fn(u64) -> rres_w2::Packet)) -> String {
+        crate::hle::kernel::time::init();
+        let pool = Arc::new(Pool::new());
+        rres_w::reset(FIXTURE_EPOCH);
+        rres_w::arm_ranges(FIXTURE_EPOCH);
+        pool.arm_w_parts(FIXTURE_EPOCH);
+        ACTIVE.store(FIXTURE_EPOCH | RRES_W, Release);
+        let mut pending = PendingBatch { w_parts: pool.w_parts(FIXTURE_EPOCH), ..PendingBatch::default() };
+        let start = 0x8000;
+        add_indexed_walk(&pool, &mut pending, start, members, rres_w2::plan::Seal::Unsealed);
+        let batch = pending.publish(&pool);
+        let origin = fixture_origin(&batch);
+        {
+            let _chunk = rres_w::chunk(FIXTURE_EPOCH, start + 20 * members as u64).unwrap();
+            scenario(&|i| {
+                let at = start + i * 20;
+                let packet = rres_w2::packet(at, 0x25).unwrap();
+                find_draw(&origin, at, FIXTURE_EPOCH, DrawLookup::Rres { worker: false },
+                    None, |_| {}, |_, walk, _| Ok(walk.hash)).unwrap();
+                packet
+            });
+        }
+        let mut report = String::new();
+        rres_w::render(&mut report, "W0", Some(1), 1, Default::default());
+        ACTIVE.store(0, Release);
+        report
+    }
+
+    // Timing fields change from run to run; everything else must match byte for byte.
+    fn rres28_stable(report: &str) -> String {
+        report.lines().filter(|line| !line.contains("_us")).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn rres_own_read_sync_settles_before_handover() {
+        e1_test("rres_own_read_sync_settles_before_handover", |_| {
+            use rres_w2::{Branch, Site, route::BeginObservation::Direct};
+            let s = 171761;
+            let moves = |report: &str, prefix: &str| e1_counts(report, prefix, &["parts", "events"]);
+            let w0_moves = |report: &str| moves(report, "NPASS RRES_MOVE_DETAIL_TOTAL ");
+            let w2_moves = |report: &str| moves(report, "NPASS RRES_MOVE_TOTAL ");
+
+            // W0 half: the first member's own stage sync, then its handover.
+            let seen = std::cell::Cell::new(None);
+            let w0 = rres28_w0(2, |visit| {
+                let _p = visit(0);
+                let _c = rres_w2::fixture_cause(Site::Stage, Branch::OwnWrites);
+                rres_w2::batch_close(s, "submit_for", "sync");
+                rres_w2::batch_open(s + 1, true, Direct, 0);
+                rres_w::fixture_handover(Some(s + 1));
+                rres_w::fixture_resolve_index();
+                rres_w::batch(s + 1, true);
+                rres_w::index_bound(0x1000, 12, 1, 0);
+                rres_w::recorded(s + 1, false);
+                seen.set(rres_w::fixture_part_batch());
+                rres_w::finish_member(0x8000);
+            });
+            // W2 half: a main CP re-run of the packet flushes its own writes before the handover.
+            let w2 = rres28_w2(1, |visit| {
+                let _p = visit(0);
+                let _c = rres_w2::fixture_cause(Site::CpIndirect, Branch::OwnWrites);
+                rres_w2::batch_close(s, "submit_for", "sync");
+                rres_w2::batch_open(s + 1, true, Direct, 0);
+                rres_w2::fixture_handover();
+            });
+            let key = |report: &str, prefix: &str| report.lines().filter(|l| l.starts_with(prefix)).map(str::to_owned).collect::<Vec<_>>();
+            eprintln!("W0 {:?} {:?}\nW2 {:?} {:?}", key(&w0, "NPASS RRES_MOVE_DETAIL_TOTAL"), key(&w0, "NPASS RRES_HANDOVER"),
+                key(&w2, "NPASS RRES_MOVE_TOTAL"), key(&w2, "NPASS RRES_HANDOVER"));
+            assert_eq!(w0_moves(&w0), [0, 0], "{w0}");
+            assert_eq!(e1_counts(&w0, "NPASS RRES rres_batch_moved ", &["parts"]), [0]);
+            assert_eq!(e1_counts(&w0, "NPASS RRES_HANDOVER ", &["settled_closes", "unhanded_parts"]), [1, 0]);
+            assert_eq!(e1_counts(&w0, "NPASS RRES_CHECK label=W0 view=1 kind=index ", &["compared_direct", "equal"]), [1, 1]);
+            assert_eq!(seen.get(), Some(s + 1));
+            assert_eq!(w2_moves(&w2), [0, 0], "{w2}");
+            assert_eq!(e1_counts(&w2, "NPASS RRES_HANDOVER ", &["settled_closes", "unhanded_parts"]), [1, 0]);
+            let direct = w2.lines().filter(|l| l.starts_with("NPASS RRES_DIRECT ") && l.ends_with("share_of_matched=0.000000")).count();
+            assert_eq!(direct, 5, "{w2}");
+
+            // Controls: each of these stays a move.
+            // 1. The handover came first, so the sync is after it.
+            let before = rres28_w0(1, |visit| {
+                let _p = visit(0);
+                rres_w::fixture_handover(Some(s));
+                let _c = rres_w2::fixture_cause(Site::Stage, Branch::OwnWrites);
+                rres_w2::batch_close(s, "submit_for", "sync");
+                rres_w2::batch_open(s + 1, true, Direct, 0);
+            });
+            assert_eq!(w0_moves(&before), [1, 1], "{before}");
+            assert!(before.lines().any(|l| l.starts_with("NPASS RRES_MOVE ") && l.contains("operation=submit_for/sync")), "{before}");
+            let before = rres28_w2(1, |visit| {
+                let _p = visit(0);
+                rres_w2::fixture_handover();
+                let _c = rres_w2::fixture_cause(Site::Stage, Branch::OwnWrites);
+                rres_w2::batch_close(s, "submit_for", "sync");
+                rres_w2::batch_open(s + 1, true, Direct, 0);
+            });
+            assert_eq!(w2_moves(&before), [1, 1], "{before}");
+            assert!(before.lines().any(|l| l.starts_with("NPASS RRES_MOVE ") && l.contains("operation=submit_for/sync")), "{before}");
+            // 2. A later member's own sync, after a handed first member.
+            let later = rres28_w0(2, |visit| {
+                {
+                    let _p = visit(0);
+                    rres_w::fixture_handover(Some(s));
+                    rres_w::fixture_resolve_index();
+                    rres_w::index_bound(0x1000, 12, 1, 0);
+                    rres_w::recorded(s, false);
+                    rres_w::finish_member(0x8000);
+                }
+                let _p = visit(1);
+                let _c = rres_w2::fixture_cause(Site::Stage, Branch::OwnWrites);
+                rres_w2::batch_close(s, "submit_for", "sync");
+                rres_w2::batch_open(s + 1, true, Direct, 0);
+            });
+            assert_eq!(w0_moves(&later), [1, 1], "{later}");
+            let later = rres28_w2(2, |visit| {
+                {
+                    let _p = visit(0);
+                    rres_w2::fixture_handover();
+                }
+                let _p = visit(1);
+                let _c = rres_w2::fixture_cause(Site::Stage, Branch::OwnWrites);
+                rres_w2::batch_close(s, "submit_for", "sync");
+                rres_w2::batch_open(s + 1, true, Direct, 0);
+            });
+            assert_eq!(w2_moves(&later), [1, 1], "{later}");
+            // 3. A full close before the handover.
+            let full = rres28_w0(1, |visit| {
+                let _p = visit(0);
+                let _c = rres_w2::fixture_cause(Site::Stage, Branch::OwnWrites);
+                rres_w2::batch_close(s, "submit_for", "full");
+                rres_w2::batch_open(s + 1, true, Direct, 0);
+            });
+            assert_eq!(w0_moves(&full), [1, 1], "{full}");
+            let full = rres28_w2(1, |visit| {
+                let _p = visit(0);
+                let _c = rres_w2::fixture_cause(Site::Stage, Branch::OwnWrites);
+                rres_w2::batch_close(s, "submit_for", "full");
+                rres_w2::batch_open(s + 1, true, Direct, 0);
+            });
+            assert_eq!(w2_moves(&full), [1, 1], "{full}");
+
+            // Changes nothing: with no sync, the handover before or after the sync point
+            // gives the same report.
+            let run_w0 = |after: bool| rres28_w0(1, |visit| {
+                let _p = visit(0);
+                if !after { rres_w::fixture_handover(Some(s)); }
+                drop(rres_w2::fixture_cause(Site::Stage, Branch::OwnWrites));
+                if after { rres_w::fixture_handover(Some(s)); }
+                rres_w::fixture_resolve_index();
+                rres_w::index_bound(0x1000, 12, 1, 0);
+                rres_w::recorded(s, false);
+                rres_w::finish_member(0x8000);
+            });
+            assert_eq!(rres28_stable(&run_w0(false)), rres28_stable(&run_w0(true)));
+            let run_w2 = |after: bool| rres28_w2(1, |visit| {
+                let _p = visit(0);
+                if !after { rres_w2::fixture_handover(); }
+                drop(rres_w2::fixture_cause(Site::Stage, Branch::OwnWrites));
+                if after { rres_w2::fixture_handover(); }
+            });
+            assert_eq!(rres28_stable(&run_w2(false)), rres28_stable(&run_w2(true)));
+        });
+    }
+
+    #[test]
+    fn rres_w2_close_receipt_names_the_flush() {
+        e1_test("rres_w2_close_receipt_names_the_flush", |_| {
+            use rres_w2::{Branch, Site, route::BeginObservation::Direct};
+            let (from, to) = (171761, 171762);
+            let total = |report: &str| e1_counts(report, "NPASS RRES_CLOSE_SITE_TOTAL ",
+                &["receipts", "closes", "settled_closes", "pre_hook", "post_hook", "unknown", "detailed"]);
+            let row = |report: &str, prefix: &str, needle: &str| report.lines()
+                .any(|l| l.starts_with(prefix) && l.contains(needle));
+            let invariant = |report: &str| {
+                let [receipts, closes, settled, ..] = total(report)[..] else { unreachable!() };
+                assert_eq!(receipts, closes + settled, "{report}");
+                assert_eq!(e1_counts(report, "NPASS RRES_CLOSE_TOTAL ", &["closes"]), [closes], "{report}");
+            };
+            let moves = |report: &str| e1_counts(report, "NPASS RRES_MOVE_TOTAL ", &["parts", "events"]);
+
+            // 1. The stage sync before the handover is settled and named.
+            let report = rres28_w2(1, |visit| {
+                let _p = visit(0);
+                let _c = rres_w2::fixture_cause(Site::Stage, Branch::OwnWrites);
+                rres_w2::batch_close(from, "submit_for", "sync");
+                rres_w2::batch_open(to, true, Direct, 0);
+                rres_w2::fixture_handover();
+            });
+            assert!(row(&report, "NPASS RRES_CLOSE_SITE ", "site=stage hook=pre receipts=1 settled=1"), "{report}");
+            assert!(row(&report, "NPASS RRES_CLOSE_RECEIPT ", "receipt=1 site=stage branch=own_writes hook=pre settled=1 member=0 at=0x8000 opcode=0x25 operation=submit_for/sync from_batch=171761 to_batch=171762"), "{report}");
+            assert_eq!(moves(&report), [0, 0], "{report}");
+            assert_eq!(total(&report), [1, 0, 1, 1, 0, 0, 1], "{report}");
+            invariant(&report);
+
+            // 2. A flush after the handover stays a move, named.
+            let report = rres28_w2(1, |visit| {
+                let _p = visit(0);
+                rres_w2::fixture_handover();
+                let _c = rres_w2::fixture_cause(Site::DepthGrowth, Branch::Named);
+                rres_w2::batch_close(from, "submit_for", "sync");
+                rres_w2::batch_open(to, true, Direct, 0);
+            });
+            assert!(row(&report, "NPASS RRES_CLOSE_SITE ", "site=depth_growth hook=post receipts=1 settled=0"), "{report}");
+            assert!(row(&report, "NPASS RRES_CLOSE_RECEIPT ", "site=depth_growth branch=named hook=post settled=0 member=0"), "{report}");
+            assert_eq!(moves(&report), [1, 1], "{report}");
+            assert_eq!(total(&report), [1, 1, 0, 0, 1, 0, 1], "{report}");
+            invariant(&report);
+
+            // 3. A pre-hook flush that is not one of the draw's own reads stays a move.
+            let report = rres28_w2(1, |visit| {
+                let _p = visit(0);
+                let _c = rres_w2::fixture_cause(Site::FastClear, Branch::Named);
+                rres_w2::batch_close(from, "submit_for", "sync");
+                rres_w2::batch_open(to, true, Direct, 0);
+                rres_w2::fixture_handover();
+            });
+            assert!(row(&report, "NPASS RRES_CLOSE_SITE ", "site=fast_clear hook=pre receipts=1 settled=0"), "{report}");
+            assert_eq!(moves(&report), [1, 1], "{report}");
+            invariant(&report);
+
+            // 4. A bare sync close names no flush: unknown, and a move.
+            let report = rres28_w2(1, |visit| {
+                let _p = visit(0);
+                rres_w2::batch_close(from, "submit_for", "sync");
+                rres_w2::batch_open(to, true, Direct, 0);
+                rres_w2::fixture_handover();
+            });
+            assert!(row(&report, "NPASS RRES_CLOSE_SITE ", "site=unknown hook=pre receipts=1 settled=0"), "{report}");
+            assert!(row(&report, "NPASS RRES_CLOSE_SITE_TOTAL ", "unknown=1"), "{report}");
+            assert_eq!(moves(&report), [1, 1], "{report}");
+            invariant(&report);
+        });
+    }
+
+    #[test]
+    fn rres_w2_cause_site_map() {
+        use crate::gpu::exec::{SYNC_CP, SYNC_CS_READS, SYNC_DRAW_INDICES, SYNC_DRAW_READS, SYNC_DRAW_TEXTURES};
+        use rres_w2::{Branch, Site, named_cause_site, site_for};
+        for (branch, why, ind, fwd, site) in [
+            (Branch::OwnWrites, SYNC_CP, true, false, Site::CpIndirect),
+            (Branch::OwnWrites, SYNC_CP, false, false, Site::Other),
+            (Branch::HomeWriteback, SYNC_CP, false, false, Site::HomeWriteback),
+            (Branch::OwnWrites, SYNC_DRAW_READS, false, false, Site::Stage),
+            (Branch::HomeWriteback, SYNC_DRAW_READS, false, false, Site::Stage),
+            (Branch::OwnWrites, SYNC_DRAW_READS, false, true, Site::FwdOrder),
+            (Branch::OwnWrites, SYNC_DRAW_TEXTURES, false, false, Site::Texture),
+            (Branch::OwnWrites, SYNC_DRAW_INDICES, false, false, Site::Index),
+            (Branch::OwnWrites, SYNC_CS_READS, false, false, Site::Other),
+        ] {
+            assert_eq!(site_for(branch, why, ind, fwd), site, "{branch:?} {why} {ind} {fwd}");
+        }
+        for (why, site) in [("depth growth", Site::DepthGrowth), ("fast clear", Site::FastClear),
+            ("overwritten image", Site::FastClear), ("image probe", Site::Other)] {
+            assert_eq!(named_cause_site(why), site, "{why}");
+        }
+    }
+
+    #[test]
+    fn rres_w2_next_member_crosses_the_chunk_boundary() {
+        e1_test("rres_w2_next_member_crosses_the_chunk_boundary", |_| {
+            let pool = Arc::new(Pool::new());
+            let score = rres_w2::arm(FIXTURE_EPOCH).unwrap();
+            let mut pending = PendingBatch { w2: Some(score.clone()), ..PendingBatch::default() };
+            let id = add_indexed_boundary_walk(&pool, &mut pending, 0x8000);
+            let batch = pending.publish(&pool);
+            let origin = fixture_origin(&batch);
+            let walk = unsafe { (*pool.slots[id].walk.get()).assume_init_ref() };
+            let view = pool.view(walk);
+            let first = view.handle(31).unwrap();
+            let next = view.handle(32).unwrap();
+            assert_ne!(first as usize / storage::WIDTH, next as usize / storage::WIDTH);
+            let _recording = rres_w2::chunk(FIXTURE_EPOCH, 0x8000 + 33 * 20).unwrap();
+            for (ordinal, successor) in [(31, Some(0x8000 + 32 * 20)), (32, None)] {
+                let draw = 0x8000 + ordinal as u64 * 20;
+                let hit = find_draw(&origin, draw, FIXTURE_EPOCH, DrawLookup::Begin { worker: true },
+                    None, |_| {}, |_, walk, _| Ok(walk.hash)).unwrap();
+                assert_eq!(hit.run.w2_store, rres_w2::plan::Seal::WaysFull);
+                let member = rres_w2::MemberId {
+                    slot: id, producer: walk.producer, walk: walk.serial, ordinal,
+                };
+                assert_eq!(rres_w2::fixture_member_and_next(), Some((member, successor)));
+                assert_ne!(score.cell(view.handle(ordinal).unwrap()).load(Acquire), 0);
+            }
+        });
+    }
+
+    #[test]
+    fn rres_w_index_union_spans_a_packet_chunk_boundary() {
+        e1_test("rres_w_index_union_spans_a_packet_chunk_boundary", |_| {
+            crate::hle::kernel::time::init();
+            rres_w::reset(FIXTURE_EPOCH);
+            rres_w::arm_ranges(FIXTURE_EPOCH);
+            let pool = Arc::new(Pool::new());
+            pool.arm_w_parts(FIXTURE_EPOCH);
+            let mut pending = PendingBatch { w_parts: pool.w_parts(FIXTURE_EPOCH), ..PendingBatch::default() };
+            let id = add_indexed_boundary_walk(&pool, &mut pending, 0x8000);
+            let batch = pending.publish(&pool);
+            let origin = fixture_origin(&batch);
+            {
+                let _recording = rres_w::chunk(FIXTURE_EPOCH, 0x8000 + 33 * 20).unwrap();
+                for ordinal in [31, 32] {
+                    let draw = 0x8000 + ordinal * 20;
+                    let hit = find_draw(&origin, draw, FIXTURE_EPOCH, DrawLookup::Rres { worker: true },
+                        None, |_| {}, |_, walk, _| Ok(walk.hash)).unwrap();
+                    assert_eq!(hit.hint.slot, id);
+                    rres_w::finish_member(draw);
+                }
+                assert_eq!(rres_w::fixture_single_index_union(), Some(rres_w::IndexRange { base: 0x11f0, bytes: 28 }));
+            }
+            let mut report = String::new();
+            rres_w::render(&mut report, "W0", Some(6), 1, Default::default());
+            assert_eq!(e1_counts(&report, "NPASS RRES_PART_RANGES ", &["first", "prepared", "reached"]), [31, 2, 2]);
+        });
+    }
+
     #[test]
     fn c3_t9_retained_claims_and_old_clear_settle_on_original_window() {
         use crate::gpu::native_pass::witness::{Batch as WitnessBatch, BatchDisposition};
@@ -7308,6 +8175,67 @@ mod tests {
         }).join().unwrap();
         let member = fixture_view(&pool, id).member(0).unwrap();
         assert_eq!(member.consumed.load(Acquire), MEMBER_CLAIMED);
+    }
+
+    #[test]
+    fn rres_review_pending_submission_keeps_account_incomplete_until_loss_lands() {
+        let pool = Pool::new();
+        let submissions = submissions::Submissions::new();
+        submissions.arm(FIXTURE_EPOCH);
+        pool.arm_w_parts(FIXTURE_EPOCH);
+        let w_lock = pool.w_parts.write();
+        let score = super::super::rres_w2::Score::for_epoch(FIXTURE_EPOCH);
+        let report = || {
+            let status = submissions.status(FIXTURE_EPOCH);
+            let mut out = String::new();
+            super::super::rres_w2::render_account(&mut out, "6", &score, status, rres_w2::Drain::Complete);
+            let row = out.lines().find(|line| line.starts_with("NPASS RRES_ACCOUNT ")).unwrap();
+            (status.in_flight, row.to_owned())
+        };
+        let (idle, before) = report();
+        assert_eq!(idle, 0);
+        assert!(before.contains("pending=0 lost=0 in_flight=0"));
+        let result = submissions.measure(FIXTURE_EPOCH, || {
+            let failed = pool.w_parts(FIXTURE_EPOCH);
+            assert!(failed.is_none());
+            submissions.close(FIXTURE_EPOCH);
+            let (in_flight, pending) = report();
+            assert_eq!(in_flight, 1, "a failed lookup is still in flight until its loss lands");
+            assert!(pending.contains("pending=0 lost=0 in_flight=1"));
+            assert!(submissions.measure::<()>(FIXTURE_EPOCH, || panic!("admission already closed")).is_none());
+            failed
+        });
+        assert!(result.is_none());
+        drop(w_lock);
+        let (in_flight, settled) = report();
+        assert_eq!(in_flight, 0);
+        assert_eq!(settled, before.replace("lost=0", "lost=1"));
+    }
+
+    #[test]
+    fn rres_submission_counts_held_w_and_w2_metadata_locks() {
+        let pool = Pool::new();
+        let w2 = parking_lot::RwLock::new(Some(super::super::rres_w2::Score::for_epoch(FIXTURE_EPOCH)));
+        let submissions = submissions::Submissions::new();
+        submissions.arm(FIXTURE_EPOCH);
+        pool.arm_w_parts(FIXTURE_EPOCH);
+        let w_lock = pool.w_parts.write();
+        let w2_lock = w2.write();
+        let ((), allocations) = super::super::direct::count_allocations(|| {
+            assert!(submissions.measure(FIXTURE_EPOCH, || pool.w_parts(FIXTURE_EPOCH)).is_none());
+            assert!(submissions.measure(FIXTURE_EPOCH, || super::super::rres_w2::try_score(&w2, FIXTURE_EPOCH)).is_none());
+        });
+        assert_eq!(allocations, 0);
+        drop((w_lock, w2_lock));
+        assert!(submissions.measure(FIXTURE_EPOCH, || pool.w_parts(FIXTURE_EPOCH)).is_some());
+        assert!(submissions.measure(FIXTURE_EPOCH, || super::super::rres_w2::try_score(&w2, FIXTURE_EPOCH)).is_some());
+        assert_eq!(submissions.status(FIXTURE_EPOCH).losses, 2);
+        let (stale, ()) = submissions.measure(FIXTURE_EPOCH, || Some(())).unwrap();
+        submissions.close(FIXTURE_EPOCH);
+        submissions.arm(FIXTURE_EPOCH + 1);
+        drop(stale);
+        let status = submissions.status(FIXTURE_EPOCH + 1);
+        assert_eq!((status.losses, status.in_flight), (0, 0));
     }
 
     #[test]

@@ -2,6 +2,10 @@ use std::cell::Cell;
 use std::sync::Barrier;
 
 use ash::vk::{self, Handle};
+use crate::gpu::exec::rres::whole::dry::{Capacity, Ledger, Owner};
+
+type TestHold = std::rc::Rc<std::cell::RefCell<Ledger>>;
+const OWNER: Owner = Owner { thread: 1, batch: 2, slot: 3, command: 4, generation: 5 };
 
 use super::bindings::*;
 use super::counts::{C2Price, Price, ThreadCounts, UPLOAD, default_line, price_line};
@@ -134,6 +138,8 @@ struct TestUpload {
     card_base: u64,
     card: [u8; 4096],
     refusal: Option<NotOwned>,
+    hold: Option<TestHold>,
+    needed: Capacity,
 }
 
 impl TestUpload {
@@ -143,6 +149,8 @@ impl TestUpload {
             card_base,
             card: [0; 4096],
             refusal: None,
+            hold: None,
+            needed: Capacity([0; 5]),
         }
     }
 }
@@ -158,13 +166,21 @@ impl Upload for TestUpload {
         if let Some(reason) = self.refusal {
             return Err(reason);
         }
+        self.needed = Capacity([0, 0, 0, std::mem::size_of_val(sgpr), card.map_or(0, card_bytes)]);
+        let (sgpr_base, indirect_base) = if let Some(hold) = &self.hold {
+            let [sgpr, indirect] = hold.borrow_mut().upload(OWNER, [self.needed.0[3], self.needed.0[4]])
+                .map_err(|_| NotOwned::reason("defer_capacity"))?;
+            (sgpr as u64, indirect as u64)
+        } else {
+            (128, self.card_base)
+        };
         assert_eq!(flip, WINDOW.flip);
         assert_eq!(sgpr[0], 0x04030201);
         assert_eq!(&sgpr[32..36], &[10, 20, 30, 40]);
         self.stage_calls += 1;
         let mut out = Uploaded {
             sgpr: vk::Buffer::from_raw(3),
-            sgpr_base: 128,
+            sgpr_base,
             sgpr_range: 65536,
             ..Uploaded::default()
         };
@@ -172,7 +188,7 @@ impl Upload for TestUpload {
             let bytes = card_bytes(members);
             price.phase(UPLOAD, || pack_records(members, &mut self.card[..bytes]));
             out.indirect = vk::Buffer::from_raw(9);
-            out.indirect_base = self.card_base;
+            out.indirect_base = indirect_base;
             out.copied_records = members.len() as u64;
             out.copy_bytes = bytes as u64;
             out.flip_bytes = bytes as u64;
@@ -199,6 +215,9 @@ struct VecSink {
     ops: Vec<Op>,
     rendering: Option<Rendering>,
     refusal: Option<NotOwned>,
+    hold: Option<TestHold>,
+    room_seen: Cell<(usize, usize)>,
+    descriptors: usize,
     bias: Option<[u32; 3]>,
     bias_enabled: bool,
 }
@@ -209,9 +228,18 @@ impl VecSink {
             ops: Vec::with_capacity(256),
             rendering: None,
             refusal: None,
+            hold: None,
+            room_seen: Cell::new((0, 0)),
+            descriptors: 0,
             bias: None,
             bias_enabled: false,
         }
+    }
+    fn push(&mut self, op: Op) {
+        if let Some(hold) = &self.hold {
+            hold.borrow_mut().issue(OWNER, Capacity([1, 0, 0, 0, 0])).unwrap();
+        }
+        self.ops.push(op);
     }
 }
 
@@ -221,31 +249,41 @@ impl Sink for VecSink {
     }
     fn room(&self, ops: usize, words: usize) -> Result<(), NotOwned> {
         assert!(ops >= 72 && words >= 16);
+        self.room_seen.set((ops, words));
+        if let Some(hold) = &self.hold {
+            hold.borrow_mut().issue(OWNER, Capacity([0, words, 0, 0, 0]))
+                .map_err(|_| NotOwned::reason("defer_capacity"))?;
+        }
         self.refusal.map_or(Ok(()), Err)
     }
     fn begin_rendering(&mut self, r: Rendering) {
         self.rendering = Some(r);
-        self.ops.push(Op::Begin);
+        self.push(Op::Begin);
     }
     fn bind(&mut self, s: GraphicsShaders) {
-        self.ops.push(Op::Bind(s.vertex.as_raw()));
+        self.push(Op::Bind(s.vertex.as_raw()));
     }
     fn state(&mut self, c: Command) {
-        self.ops.push(match c {
+        let op = match c {
             Command::Cull(_) => Op::Cull,
             Command::DepthBias(words) => { self.bias = Some(words); Op::Bias }
             Command::DepthBiasEnable(enabled) => { self.bias_enabled = enabled; Op::Bias }
             _ => Op::State,
-        });
+        };
+        self.push(op);
     }
     fn descriptors(&mut self, layout: vk::PipelineLayout, descriptors: &[Descriptor], uploaded: Uploaded) {
         assert_eq!(layout.as_raw(), 101);
         assert_eq!(uploaded.sgpr.as_raw(), 3);
         assert!(matches!(descriptors, [Descriptor::Sgpr(0), Descriptor::Buffer(1, _)]));
-        self.ops.push(Op::Descriptors);
+        self.descriptors += descriptors.len();
+        if let Some(hold) = &self.hold {
+            hold.borrow_mut().issue(OWNER, Capacity([0, 0, descriptors.len(), 0, 0])).unwrap();
+        }
+        self.push(Op::Descriptors);
     }
     fn push_bases(&mut self, _: vk::PipelineLayout, bases: [u32; 2]) {
-        self.ops.push(Op::Push(bases));
+        self.push(Op::Push(bases));
     }
     fn index(&mut self, index: IndexBinding) {
         assert_eq!(
@@ -256,14 +294,52 @@ impl Sink for VecSink {
                 format: vk::IndexType::UINT16
             }
         );
-        self.ops.push(Op::Index);
+        self.push(Op::Index);
     }
     fn draw(&mut self, draw: Draw) {
-        self.ops.push(Op::Draw(draw));
+        self.push(Op::Draw(draw));
     }
     fn invalidate_graphics_binds(&mut self) {
-        self.ops.push(Op::Invalidate);
+        self.push(Op::Invalidate);
     }
+}
+
+#[test]
+fn rres_w2_prefix_capacity_excludes_other_writers_through_real_fixture_issue() {
+    use crate::gpu::native_pass::rres_w2::route::ExtraRefusal::Capacity as Refused;
+    let f = Fixture::new(3);
+    let mut control = Recorder::new(200);
+    assert_eq!(control.emit(&f, Mode::CardRead), Outcome::Owned);
+    let (ops, arena) = control.sink.room_seen.get();
+    let [_, _, _, sgpr, indirect] = control.upload.needed.0;
+    let budget = Capacity([ops, arena, control.sink.descriptors, sgpr + 1, indirect + 1]);
+    let next = Owner { batch: OWNER.batch + 1, generation: OWNER.generation + 1, ..OWNER };
+    let command = Capacity([1, 0, 0, 0, 0]);
+    let hold = std::rc::Rc::new(std::cell::RefCell::new(Ledger::new(OWNER, budget, [127, 199])));
+    hold.borrow_mut().hold(OWNER, budget).unwrap();
+    assert_eq!(hold.borrow_mut().old(OWNER, command), Err(Refused));
+    let foreign = Owner { thread: 2, ..OWNER };
+    assert_eq!(hold.borrow_mut().issue(foreign, command), Err(Refused));
+    assert_eq!(hold.borrow_mut().close(foreign, next), Err(Refused));
+    let mut actual = Recorder::new(200);
+    actual.sink.hold = Some(hold.clone());
+    actual.upload.hold = Some(hold.clone());
+    let (outcome, allocs) = count_allocations(|| actual.emit(&f, Mode::CardRead));
+    assert_eq!((outcome, allocs), (Outcome::Owned, 0));
+    assert_eq!(actual.sink.ops, control.sink.ops);
+    assert_eq!(actual.upload.card, control.upload.card);
+    assert_eq!(actual.upload.stage_calls, 1);
+    assert_eq!(hold.borrow_mut().close(OWNER, next), Ok(Capacity([ops - actual.sink.ops.len(), 0, 0, 0, 0])));
+    assert_eq!(hold.borrow_mut().issue(OWNER, command), Err(Refused));
+
+    let mut early = Ledger::new(OWNER, budget, [127, 199]);
+    early.hold(OWNER, budget).unwrap();
+    early.issue(OWNER, command).unwrap();
+    assert_eq!(early.upload(OWNER, [4, 4]), Ok([128, 200]));
+    assert_eq!(early.close(OWNER, next), Ok(Capacity([ops - 1, arena, control.sink.descriptors, sgpr - 4, indirect - 4])));
+    assert_eq!(early.issue(OWNER, command), Err(Refused));
+    early.hold(next, Capacity([0, 0, 0, 4, 4])).unwrap();
+    assert_eq!(early.upload(next, [4, 4]), Ok([132, 204]));
 }
 
 struct Recorder {

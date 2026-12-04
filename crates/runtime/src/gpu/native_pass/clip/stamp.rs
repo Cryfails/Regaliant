@@ -17,6 +17,16 @@
 //! dependency between words, so it pipelines), it extends as a run grows without
 //! knowing the run's length, and one changed word always changes the sum.
 //!
+//! Every packet that writes memory is kept as a write target, in submission order: the graphics
+//! entries that were folded, the graphics entries that were refused (their words are walked once for the
+//! targets only), and the compute queues' entries (walked the same way). A word the stamp reads later that
+//! an earlier packet wrote is refused. An entry whose words cannot be read or walked, or that runs words
+//! the fold never read (an indirect buffer, a branch, a rewind), makes the write set unknown and every
+//! later entry is refused (`clip_stamp_writes_unknown`) until the next arm. At first use the guest words
+//! a walk's values rest on (each SET's value word, each 0x9F block) are read again, so a write by
+//! anything that ran in between, the title's CPU included, shows as `clip_governing_changed_at_use`.
+//! Shader stores are not in the stream and not tracked: no per-draw writable binding record exists.
+//!
 //! No lock is taken on the emit or hook paths, and none from a mapping change.
 //! The fold state is only touched from `apply`, under the graphics queue lock.
 
@@ -107,6 +117,8 @@ refusals! {
     MemoryWrite = "clip_stamp_memory_write",
     Type0 = "clip_stamp_type0",
     RunUnwalkable = "clip_stamp_run_unwalkable",
+    WritesUnknown = "clip_stamp_writes_unknown",
+    GoverningChanged = "clip_governing_changed_at_use",
 }
 
 impl StampRefusal {
@@ -139,7 +151,11 @@ impl From<BlockRefusal> for StampRefusal {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
-enum Class { Other, Ctx, Load, RegLoad, Clear, Nop, WriteData, CopyData, DmaData, Cond, Indirect, Rewind }
+enum Class { Other, Ctx, Load, RegLoad, Clear, Nop, WriteData, CopyData, DmaData, Cond, Indirect, Rewind, ReleaseMem, EventWrite, CondWrite, AtomicMem }
+
+/// The PM4 opcode of ATOMIC_MEM (a GPU atomic on memory). `agc_cmd::op` does not name it and cp.rs does not
+/// execute it (it logs the opcode as unhandled), but hardware does: its target is kept like any other write.
+const ATOMIC_MEM: u32 = 0x1e;
 
 const CLASS: [Class; 256] = {
     let mut table = [Class::Other; 256];
@@ -156,6 +172,12 @@ const CLASS: [Class; 256] = {
     table[op::COND_EXEC as usize] = Class::Cond;
     table[op::INDIRECT_BUFFER as usize] = Class::Indirect;
     table[op::REWIND as usize] = Class::Rewind;
+    // The packets that write memory without being a copy: a label or timestamp, an event with an address,
+    // a conditional write and an atomic.
+    table[op::RELEASE_MEM as usize] = Class::ReleaseMem;
+    table[op::EVENT_WRITE as usize] = Class::EventWrite;
+    table[op::COND_WRITE as usize] = Class::CondWrite;
+    table[ATOMIC_MEM as usize] = Class::AtomicMem;
     table
 };
 
@@ -197,6 +219,8 @@ fn classify(header: u32, payload: &[u32]) -> Option<(Kind, u32)> {
         Class::Nop => match payload {
             [DS_MAGIC, pop::CONTEXT_STATE, operation, ..] => Some((Kind::Op, *operation & AUX_MASK)),
             [DS_MAGIC, pop::BRANCH, ..] => Some((Kind::Branch, 0)),
+            // The title's LOD statistics: the command processor writes the counter buffer.
+            [DS_MAGIC, pop::LOD_STATS, ..] => Some((Kind::MemWrite, 0)),
             _ => None,
         },
         // Memory destinations are 1, 2 and 5: the write is kept and checked against what the fold read.
@@ -204,6 +228,16 @@ fn classify(header: u32, payload: &[u32]) -> Option<(Kind, u32)> {
         Class::WriteData | Class::CopyData => match (*payload.first()? >> 8) & 0xf {
             1 | 2 | 5 => Some((Kind::MemWrite, 0)),
             _ => Some((Kind::RegWrite, 0)),
+        },
+        // RELEASE_MEM, ATOMIC_MEM: memory, whatever the payload; the target (or that none is written) is read
+        // from the packet's words when its writes are collected.
+        Class::ReleaseMem | Class::AtomicMem => Some((Kind::MemWrite, 0)),
+        // An EVENT_WRITE with only its event word carries no address and writes nothing.
+        Class::EventWrite => (n != 1).then_some((Kind::MemWrite, 0)),
+        // COND_WRITE: bit 8 of the control word is the write space (1 memory, else a register).
+        Class::CondWrite => match payload.first() {
+            Some(control) if (control >> 8) & 1 == 0 => Some((Kind::RegWrite, 0)),
+            _ => Some((Kind::MemWrite, 0)),
         },
         Class::DmaData => match payload {
             [control, _, _, _, _, last, ..] if (control >> 20) & 3 != 1 && (last >> 27) & 1 == 0 => Some((Kind::MemWrite, 0)),
@@ -422,7 +456,12 @@ const VERIFY_TICKS: usize = 19;
 const VERIFY_WORDS: usize = 20;
 const RUNS_REWRITTEN: usize = 21;
 const MEM_WRITES: usize = 22;
-const COUNTERS: usize = 23;
+const BLIND_ENTRIES: usize = 23;
+const BLIND_UNKNOWN: usize = 24;
+const BLIND_TICKS: usize = 25;
+const COMPUTE_ENTRIES: usize = 26;
+const GOVERNING_WORDS: usize = 27;
+const COUNTERS: usize = 28;
 
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 static UNSTAMPED: [AtomicU64; StampRefusal::ALL.len()] = [const { AtomicU64::new(0) }; StampRefusal::ALL.len()];
@@ -669,9 +708,18 @@ pub(in crate::gpu::native_pass) fn hook(epoch: u64, _site: u64, encoder: u64) {
 // ---------------------------------------------------------------------------
 // Effects and the carried state
 
+/// Where a clip word came from, so that the word can be read again at first use: the SET packet's own
+/// value word, or the 0x9F block (header and every pair) it was read from. A value that travels through a
+/// context push and pop keeps its origin.
+#[derive(Clone)]
+enum Origin {
+    Packet(u64),
+    Block(Arc<PairBlock>),
+}
+
 #[derive(Clone)]
 enum Val {
-    Word(u32, Option<Arc<PairBlock>>),
+    Word(u32, Origin),
     Default,
     Unknown(StampRefusal),
 }
@@ -680,7 +728,7 @@ enum Val {
 /// unknown; `Lost` also makes the context stack unknown.
 #[derive(Clone)]
 enum Effect {
-    Set(u32, Option<Arc<PairBlock>>),
+    Set(u32, Origin),
     Clear,
     Push,
     Pop,
@@ -689,7 +737,7 @@ enum Effect {
     Lost(StampRefusal),
 }
 
-/// The memory the accepted entries write, as disjoint ranges in address order. Memory that was
+/// The memory the entries write (accepted, refused and compute ones), as disjoint ranges in address order. Memory that was
 /// written is not a table or a buffer a later read can be proven against: the write may not have run
 /// when the later entry was read. Kept for the arm's lifetime, bounded; past the bound nothing is provable.
 struct Writes {
@@ -727,11 +775,19 @@ struct Fold {
     below: Option<StampRefusal>,
     last: Option<u64>,
     writes: Writes,
+    /// Set when an entry or submission that ran (or will run) wrote memory that cannot be named: a refused
+    /// entry whose words could not be read or walked, a compute entry that could not be walked, an indirect
+    /// buffer or a branch. From then on no later read is provable, so every later entry is refused
+    /// (`clip_stamp_writes_unknown`). Kept until the next arm. A release on the queue's `done` count would
+    /// need it to mean the GPU finished, and it does not: the count moves when the command processor is
+    /// through a submission, which can be before the GPU work and its deferred writes are (gpu/mod.rs, `done`
+    /// is bumped unless `throttle()` or `waits_for_completion`).
+    unknown: bool,
 }
 
 impl Fold {
     const fn new() -> Self {
-        Self { val: Val::Unknown(StampRefusal::Unseeded), stack: Vec::new(), below: None, last: None, writes: Writes::new() }
+        Self { val: Val::Unknown(StampRefusal::Unseeded), stack: Vec::new(), below: None, last: None, writes: Writes::new(), unknown: false }
     }
 
     fn lose(&mut self, reason: StampRefusal) {
@@ -750,7 +806,7 @@ impl Fold {
 
     fn apply(&mut self, effect: &Effect) {
         match effect {
-            Effect::Set(word, block) => self.val = Val::Word(*word, block.clone()),
+            Effect::Set(word, origin) => self.val = Val::Word(*word, origin.clone()),
             Effect::Clear => self.val = Val::Default,
             Effect::Push => self.push(),
             Effect::Pop => {
@@ -775,11 +831,23 @@ impl Fold {
 pub(in crate::gpu) struct Prepared {
     epoch: u64,
     entries: Vec<EntryResult>,
+    /// A compute queue's submission: its packets are never folded, only their memory writes are kept.
+    compute: bool,
 }
 
 struct EntryResult {
     map_gen: u64,
     outcome: Folded,
+    /// The memory writes of an entry that was refused (or never folded, a compute entry). Taken by a raw
+    /// walk of its headers, for the write targets only.
+    shadow: Option<Shadow>,
+}
+
+/// What the packets of an entry that was not folded write.
+enum Shadow {
+    Known(Vec<Range<u64>>),
+    /// The words could not be read or walked: the entry may have written anywhere.
+    Unknown,
 }
 
 /// What one entry's packets do: effects on the clip register, the 0x9F blocks that were read and
@@ -790,6 +858,9 @@ struct Done {
     seen: Vec<(u64, Arc<PairBlock>)>,
     writes: Vec<Range<u64>>,
     reads: Vec<Range<u64>>,
+    /// The entry holds a packet that runs words this fold did not read (an indirect buffer, a branch, a
+    /// rewind) or whose header changed since the emit: what it writes is unknown.
+    blind: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -817,21 +888,88 @@ struct HookReceipt {
 
 pub(in crate::gpu) fn prepare(queue: u32, buffers: &[(u64, u32)]) -> Prepared {
     let epoch = EPOCH.load(Relaxed);
-    if epoch == 0 || queue != crate::gpu::GFX { return Prepared { epoch: 0, entries: Vec::new() }; }
-    let Some(table) = TABLE.get() else { return Prepared { epoch: 0, entries: Vec::new() }; };
+    let none = Prepared { epoch: 0, entries: Vec::new(), compute: false };
+    if epoch == 0 { return none; }
+    let Some(table) = TABLE.get() else { return none; };
     let start = flightrec::now();
+    if queue != crate::gpu::GFX {
+        // A compute queue's packets are never folded. They still write memory, and a later graphics entry
+        // may have read what they write: the headers are walked for the write targets only.
+        let entries = SCRATCH.with(|scratch| {
+            let mut scratch = scratch.borrow_mut();
+            buffers.iter().map(|&(base, words)| EntryResult {
+                map_gen: 0, outcome: Err(StampRefusal::Unapplied), shadow: Some(entry_writes(base, words, &mut scratch)),
+            }).collect::<Vec<_>>()
+        });
+        bump(COMPUTE_ENTRIES, buffers.len() as u64);
+        bump(BLIND_TICKS, flightrec::now().saturating_sub(start));
+        return Prepared { epoch, entries, compute: true };
+    }
     let entries = SCRATCH.with(|scratch| {
         let mut scratch = scratch.borrow_mut();
-        buffers.iter().map(|&(base, words)| prepare_entry(table, base, words, &mut scratch)).collect::<Vec<_>>()
+        buffers.iter().map(|&(base, words)| {
+            let mut result = prepare_entry(table, base, words, &mut scratch);
+            // A refused entry still runs. Whatever it writes is kept from its words, or the writes become unknown.
+            // (Without the image or after a lost hook every entry of the window is refused whatever it holds,
+            // so nothing is credited that a write could undo.)
+            if matches!(result.outcome, Err(reason) if !matches!(reason, StampRefusal::Image | StampRefusal::HookLost)) {
+                let walked = flightrec::now();
+                result.shadow = Some(entry_writes(base, words, &mut scratch));
+                bump(BLIND_TICKS, flightrec::now().saturating_sub(walked));
+            }
+            result
+        }).collect::<Vec<_>>()
     });
     bump(ENTRIES, buffers.len() as u64);
     bump(ENTRIES_REFUSED, entries.iter().filter(|entry| entry.outcome.is_err()).count() as u64);
     bump(PREPARE_TICKS, flightrec::now().saturating_sub(start));
-    Prepared { epoch, entries }
+    Prepared { epoch, entries, compute: false }
 }
 
 fn refuse(map_gen: u64, reason: StampRefusal) -> EntryResult {
-    EntryResult { map_gen, outcome: Err(reason) }
+    EntryResult { map_gen, outcome: Err(reason), shadow: None }
+}
+
+/// The memory the packets of the entry at `base` (`words` dwords) write, from a raw walk of its headers
+/// that collects the write targets only. The words are read at one mapping generation; any entry whose
+/// words cannot be read, or whose headers cannot be walked to the end, or that runs words this walk did
+/// not read (an indirect buffer, a branch, a rewind), may have written anywhere: `Unknown`.
+fn entry_writes(base: u64, words: u32, scratch: &mut Scratch) -> Shadow {
+    let blind = |_: bool| { bump(BLIND_UNKNOWN, 1); Shadow::Unknown };
+    bump(BLIND_ENTRIES, 1);
+    if words == 0 { return Shadow::Known(Vec::new()); }
+    let bytes = u64::from(words) * 4;
+    if base & 3 != 0 || base.checked_add(bytes).is_none() || bytes > GAP_LIMIT_BYTES { return blind(true); }
+    for attempt in 0..RETRIES {
+        let map_gen = MAP_GEN.load(Acquire);
+        scratch.words.clear();
+        scratch.words.resize(words as usize, 0);
+        let mut read = Ok(());
+        for (i, chunk) in scratch.words.chunks_mut(GAP_CHUNK_WORDS).enumerate() {
+            read = read_words(base + (i * GAP_CHUNK_WORDS) as u64 * 4, chunk, map_gen);
+            if read.is_err() { break; }
+        }
+        match read {
+            Err(StampRefusal::Mapping) if attempt + 1 != RETRIES => continue,
+            Err(_) => return blind(true),
+            Ok(()) => {}
+        }
+        let (mut forms, mut packets) = (Vec::new(), 0u64);
+        if walk_gap(base, &scratch.words, &mut forms, &mut packets).is_err() { return blind(true); }
+        let mut writes = Vec::new();
+        for form in &forms {
+            match form.kind {
+                Kind::MemWrite => match memory_target(form) {
+                    Some(target) => writes.push(target),
+                    None => return blind(true),
+                },
+                Kind::Indirect | Kind::Branch | Kind::Rewind | Kind::Changed => return blind(true),
+                _ => {}
+            }
+        }
+        return Shadow::Known(writes);
+    }
+    unreachable!("the last attempt returns")
 }
 
 fn prepare_entry(table: &'static Table, base: u64, words: u32, scratch: &mut Scratch) -> EntryResult {
@@ -855,7 +993,7 @@ fn prepare_entry(table: &'static Table, base: u64, words: u32, scratch: &mut Scr
             Err(StampRefusal::Mapping) if attempt + 1 != RETRIES => continue,
             outcome => {
                 if AUDIT.load(Relaxed) && !full && outcome.is_ok() { audit_entry(slot, generation, base, end, map_gen, scratch, &outcome); }
-                return EntryResult { map_gen, outcome };
+                return EntryResult { map_gen, outcome, shadow: None };
             }
         }
     }
@@ -1092,7 +1230,7 @@ fn fold_entry(
     // The memory the fold read: the entry's own words (runs and gaps) and every pair table.
     let mut reads = vec![base..end];
     let blocks = done.effects.iter().filter_map(|(_, effect)| match effect {
-        Effect::Set(_, Some(block)) => Some(block),
+        Effect::Set(_, Origin::Block(block)) => Some(block),
         _ => None,
     }).chain(done.seen.iter().map(|(_, block)| block));
     reads.extend(blocks.filter(|block| block.count != 0).map(|block| block.table..block.table.saturating_add(u64::from(block.count) * 8)));
@@ -1140,17 +1278,34 @@ fn walk_gap(start: u64, words: &[u32], forms: &mut Vec<Form>, packets: &mut u64)
     Ok(())
 }
 
-/// The memory a WRITE_DATA, COPY_DATA or DMA_DATA writes, as wide as the packet can make it.
+/// The memory a packet writes, as wide as the packet can make it. An empty range: the packet writes none
+/// (a RELEASE_MEM without data). None: the words do not say (the packet is cut short).
 fn memory_target(form: &Form) -> Option<Range<u64>> {
     let word = |index: usize| (index < form.len).then(|| form.head[index]);
     let payload = ((form.head[0] >> 16) & 0x3fff) as u64 + 1;
-    let ((low, high), bytes) = match (form.head[0] >> 8) & 0xff {
+    let code = (form.head[0] >> 8) & 0xff;
+    let ((low, high), bytes) = match code {
         code if code == op::WRITE_DATA => {
             if payload < 3 { return None; }
             ((word(2)?, word(3)?), (payload - 3).max(1) * 4)
         }
         code if code == op::COPY_DATA => ((word(4)?, word(5)?), 8),
         code if code == op::DMA_DATA => ((word(4)?, word(5)?), u64::from(word(6)? & 0x03ff_ffff)),
+        // data_sel (bits 29..31 of the control word): 0 none, 1..=4 a label, timestamp or counter, above that GDS.
+        code if code == op::RELEASE_MEM => {
+            if !(1..=4).contains(&(word(2)? >> 29)) { return Some(0..0); }
+            ((word(3)?, word(4)?), 8)
+        }
+        // Event words, then the address: the largest dump an event makes is 16 render backends of 16 bytes.
+        code if code == op::EVENT_WRITE => ((word(2)?, word(3)?), 256),
+        // Control, poll address (2), reference, mask, then the write address.
+        code if code == op::COND_WRITE => ((word(6)?, word(7)?), 8),
+        ATOMIC_MEM => ((word(2)?, word(3)?), 8),
+        code if code == op::NOP && form.head[1] == DS_MAGIC && form.head[2] == pop::LOD_STATS => {
+            let (low, high) = (word(3)?, word(4)?);
+            if low | high == 0 { return Some(0..0); }
+            ((low, high), crate::gpu::lodstats::BUFFER_BYTES)
+        }
         _ => return None,
     };
     let start = u64::from(low & !3) | u64::from(high) << 32;
@@ -1169,7 +1324,11 @@ fn effects_of(
         let predicated = form.head[0] & 1 != 0;
         let effect = match form.kind {
             Kind::Set if predicated => Some(Effect::Unknown(StampRefusal::Predicated)),
-            Kind::Set => Some(Effect::Set(form.value, None)),
+            Kind::Set => {
+                // The packet's value word of the clip register: header, register offset, then the values from `aux`.
+                let word = form.addr + (u64::from(CLIP_REGISTER) - u64::from(form.aux) + 2) * 4;
+                Some(Effect::Set(form.value, Origin::Packet(word)))
+            }
             Kind::Load if predicated => {
                 for hook in hooks.iter_mut().filter(|hook| hook.block == form.addr) { hook.used = true; }
                 Some(Effect::Unknown(StampRefusal::Predicated))
@@ -1219,7 +1378,13 @@ fn effects_of(
     }
     effects.extend(covered);
     effects.sort_by_key(|&(at, _)| at);
-    Ok(Done { effects, seen, writes, reads: Vec::new() })
+    // Words after a packet that runs words this fold did not read may have been rewritten by it.
+    let blind_at = forms.iter().filter(|form| matches!(form.kind, Kind::Indirect | Kind::Branch | Kind::Rewind | Kind::Changed))
+        .map(|form| form.addr).min();
+    if let Some(blind_at) = blind_at {
+        for entry in effects.iter_mut().filter(|entry| entry.0 > blind_at) { entry.1 = Effect::Lost(StampRefusal::WritesUnknown); }
+    }
+    Ok(Done { effects, seen, writes, reads: Vec::new(), blind: blind_at.is_some() })
 }
 
 /// `seen` takes a block that was read and holds no clip pair: it changes nothing now and is rechecked
@@ -1269,7 +1434,7 @@ fn load_effect(
     if unfolded { failure = failure.or(Some(StampRefusal::ReceiptUnfolded)); }
     match (failure, last) {
         (Some(reason), _) => Some(Effect::Unknown(reason)),
-        (None, Some(word)) => Some(Effect::Set(word, Some(Arc::new(block)))),
+        (None, Some(word)) => Some(Effect::Set(word, Origin::Block(Arc::new(block)))),
         (None, None) => {
             seen.push((form.addr, Arc::new(block)));
             None
@@ -1287,6 +1452,21 @@ struct Resolved {
     seen: Vec<(u64, Arc<PairBlock>)>,
 }
 
+/// The writes of an entry that was not folded join the write set, or the set becomes unknown.
+fn keep_shadow(fold: &mut Fold, shadow: Option<&Shadow>) {
+    match shadow {
+        Some(Shadow::Known(writes)) => for write in writes { fold.writes.add(write); },
+        Some(Shadow::Unknown) => fold.unknown = true,
+        None => {}
+    }
+}
+
+/// A compute queue's submission: its writes, in the order its queue's lock gave. It touches neither the
+/// clip state nor the sequence the graphics queue's submissions follow.
+fn fold_compute(fold: &mut Fold, prepared: &Prepared) {
+    for entry in &prepared.entries { keep_shadow(fold, entry.shadow.as_ref()); }
+}
+
 fn fold_entries(fold: &mut Fold, sequence: u64, prepared: &Prepared) -> Vec<Resolved> {
     if let Some(last) = fold.last && last.checked_add(1) != Some(sequence) {
         fold.lose(StampRefusal::SequenceGap);
@@ -1298,8 +1478,14 @@ fn fold_entries(fold: &mut Fold, sequence: u64, prepared: &Prepared) -> Vec<Reso
             Ok(done) => {
                 // The entry's packets run whatever was proven about it: its writes count from here, its own reads included.
                 for write in &done.writes { fold.writes.add(write); }
+                // Read before an earlier writer of unknown reach ran, or not: no later read is provable.
+                let unknown_before = fold.unknown;
+                if done.blind { fold.unknown = true; }
                 if entry.map_gen != map_now {
                     fold.lose(StampRefusal::Mapping);
+                    None
+                } else if unknown_before {
+                    fold.lose(StampRefusal::WritesUnknown);
                     None
                 } else if done.reads.iter().any(|read| fold.writes.hits(read)) {
                     // A write (this entry, this or an earlier submission) into what this entry read: the entry may
@@ -1311,7 +1497,12 @@ fn fold_entries(fold: &mut Fold, sequence: u64, prepared: &Prepared) -> Vec<Reso
                     Some(done)
                 }
             }
-            Err(reason) => { fold.lose(*reason); None }
+            Err(reason) => {
+                // The refused entry still runs: its writes count from here, or are unknown.
+                keep_shadow(fold, entry.shadow.as_ref());
+                fold.lose(*reason);
+                None
+            }
         };
         let start = fold.val.clone();
         let Some(done) = done else { return Resolved { start, effects: Vec::new(), seen: Vec::new() }; };
@@ -1326,11 +1517,23 @@ fn fold_entries(fold: &mut Fold, sequence: u64, prepared: &Prepared) -> Vec<Reso
 fn blocks_of<'a>(values: impl Iterator<Item = &'a Val>) -> Vec<Arc<PairBlock>> {
     let mut blocks: Vec<Arc<PairBlock>> = Vec::new();
     for value in values {
-        if let Val::Word(_, Some(block)) = value && !blocks.iter().any(|known| Arc::ptr_eq(known, block)) {
+        if let Val::Word(_, Origin::Block(block)) = value && !blocks.iter().any(|known| Arc::ptr_eq(known, block)) {
             blocks.push(Arc::clone(block));
         }
     }
     blocks
+}
+
+/// The guest words the values of a walk rest on: each SET packet's value word that a value of the
+/// walk (the one it starts with included, a popped one too) came from, with the word it held.
+fn governing_words<'a>(values: impl Iterator<Item = &'a Val>) -> Box<[(u64, u32)]> {
+    let mut words: Vec<(u64, u32)> = values.filter_map(|value| match value {
+        Val::Word(word, Origin::Packet(at)) => Some((*at, *word)),
+        _ => None,
+    }).collect();
+    words.sort_unstable();
+    words.dedup();
+    words.into_boxed_slice()
 }
 
 fn walk_stamp(resolved: &Resolved, span: &Range<u64>) -> WalkStamp {
@@ -1341,7 +1544,8 @@ fn walk_stamp(resolved: &Resolved, span: &Range<u64>) -> WalkStamp {
     let mut blocks = blocks_of(std::iter::once(&start).chain(effects.iter().map(|(_, value)| value)));
     // Every block the fold read inside the walk is rechecked, clip pair or not.
     blocks.extend(resolved.seen.iter().filter(|(at, _)| span.contains(at)).map(|(_, block)| Arc::clone(block)));
-    WalkStamp { start, effects: effects.into_boxed_slice(), blocks: blocks.into_boxed_slice() }
+    let words = governing_words(std::iter::once(&start).chain(effects.iter().map(|(_, value)| value)));
+    WalkStamp { start, effects: effects.into_boxed_slice(), blocks: blocks.into_boxed_slice(), words }
 }
 
 /// Folds one accepted submission and hands each sealed walk its stamp.
@@ -1349,6 +1553,10 @@ pub(in crate::gpu) fn apply(sequence: u64, prepared: &Prepared, batch: &crate::g
     if prepared.epoch == 0 || prepared.epoch != EPOCH.load(Relaxed) { return; }
     let lock_start = flightrec::now();
     let mut fold = FOLD.lock();
+    if prepared.compute {
+        fold_compute(&mut fold, prepared);
+        return;
+    }
     let fold_start = flightrec::now();
     let resolved = fold_entries(&mut fold, sequence, prepared);
     drop(fold);
@@ -1362,7 +1570,12 @@ pub(in crate::gpu) fn apply(sequence: u64, prepared: &Prepared, batch: &crate::g
 
 #[cfg(test)]
 fn apply_entries(sequence: u64, prepared: &Prepared) -> Vec<Resolved> {
-    fold_entries(&mut FOLD.lock(), sequence, prepared)
+    let mut fold = FOLD.lock();
+    if prepared.compute {
+        fold_compute(&mut fold, prepared);
+        return Vec::new();
+    }
+    fold_entries(&mut fold, sequence, prepared)
 }
 
 // ---------------------------------------------------------------------------
@@ -1372,6 +1585,8 @@ pub(in crate::gpu) struct WalkStamp {
     start: Val,
     effects: Box<[(u64, Val)]>,
     blocks: Box<[Arc<PairBlock>]>,
+    /// The SET words the values rest on, with what they held (a 0x9F pair is in `blocks`).
+    words: Box<[(u64, u32)]>,
 }
 
 impl WalkStamp {
@@ -1384,6 +1599,31 @@ impl WalkStamp {
 const UNCHECKED: u8 = 0;
 const CHECKED_OK: u8 = 1;
 const CHECKED_CHANGED: u8 = 2;
+const CHECKED_GOVERNING: u8 = 3;
+
+/// A guest dword now, at the current mapping generation (read again if the mapping moved).
+fn read_now(at: u64) -> Option<u32> {
+    for attempt in 0..RETRIES {
+        let mut bytes = [0u8; 4];
+        match copy_checked_walk(at, &mut bytes, MAP_GEN.load(Acquire)) {
+            Ok(()) => return Some(u32::from_le_bytes(bytes)),
+            Err(GuestCopyError::Generation) if attempt + 1 != RETRIES => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+impl WalkStamp {
+    /// Reads again everything the walk's values rest on: every pair block (clip pair or not) and every
+    /// SET word a value came from. Whatever wrote them since prepare (a refused entry, a compute
+    /// entry, a packet this fold could not name, a title store) shows here.
+    fn verify(&self) -> Result<(), StampRefusal> {
+        if !self.blocks.iter().all(|block| indirect::recheck(block).is_ok()) { return Err(StampRefusal::PairChangedAtUse); }
+        bump(GOVERNING_WORDS, self.words.len() as u64);
+        if self.words.iter().all(|&(at, word)| read_now(at) == Some(word)) { Ok(()) } else { Err(StampRefusal::GoverningChanged) }
+    }
+}
 
 /// A sealed walk's stamp. Empty until `apply` fills it.
 #[derive(Default)]
@@ -1397,49 +1637,69 @@ impl StampCell {
         let _ = self.walk.set(Box::new(stamp));
     }
 
+    fn verdict(&self, state: u8) -> Result<(), StampRefusal> {
+        match state {
+            CHECKED_CHANGED => Err(StampRefusal::PairChangedAtUse),
+            CHECKED_GOVERNING => Err(StampRefusal::GoverningChanged),
+            _ => Ok(()),
+        }
+    }
+
     /// The first-use recheck of every pair block this walk's stamp rests on or read inside the walk
-    /// (clip pair or not). A changed block refuses the whole walk. Runs once; safe to call often.
+    /// (clip pair or not) and of every SET word its values came from. A changed one refuses the whole
+    /// walk. Runs once; safe to call often. This is the one check that sees a write by anything that ran
+    /// between prepare and the first use: a refused or compute entry, a packet whose target the fold
+    /// could not name, a late packet or the title itself.
     ///
     /// After first use the answer is cached. What can still change a table or a word of the walk after
     /// that, and why it does not go unseen: (1) a GPU write by a packet of the walk or of an earlier
     /// submission into a table or the buffer is refused up front (`clip_stamp_memory_write`, prepare and
-    /// apply); (2) a write by the title after the submit is outside the console's contract (the GPU may be
-    /// reading the same memory), and the stamp is compared against the old core's own word for the same
-    /// draw, so a divergence counts as different rather than passing; (3) the one use that would take the
-    /// stamp as proof, `walk_clip`, calls `recheck_now` and never takes the cached answer.
+    /// apply), refused entries and compute entries included; (2) a write by the title after the submit is
+    /// outside the console's contract (the GPU may be reading the same memory), and the stamp is compared
+    /// against the old core's own word for the same draw, so a divergence counts as different rather than
+    /// passing; (3) the one use that would take the stamp as proof, `walk_clip`, calls `recheck_now` and
+    /// never takes the cached answer.
     pub(in crate::gpu) fn recheck(&self) -> bool {
+        self.checked_once().is_ok()
+    }
+
+    fn checked_once(&self) -> Result<(), StampRefusal> {
         match self.checked.load(Acquire) {
-            CHECKED_OK => return true,
-            CHECKED_CHANGED => return false,
+            CHECKED_OK => return Ok(()),
+            state @ (CHECKED_CHANGED | CHECKED_GOVERNING) => return self.verdict(state),
             _ => {}
         }
-        let Some(walk) = self.walk.get() else { return true; };
+        let Some(walk) = self.walk.get() else { return Ok(()); };
         let start = flightrec::now();
-        let ok = walk.blocks.iter().all(|block| indirect::recheck(block).is_ok());
+        let result = walk.verify();
         bump(RECHECK_TICKS, flightrec::now().saturating_sub(start));
-        if ok {
-            let _ = self.checked.compare_exchange(UNCHECKED, CHECKED_OK, Release, Acquire);
-        } else {
-            self.checked.store(CHECKED_CHANGED, Release);
+        match result {
+            Ok(()) => { let _ = self.checked.compare_exchange(UNCHECKED, CHECKED_OK, Release, Acquire); }
+            Err(StampRefusal::GoverningChanged) => self.checked.store(CHECKED_GOVERNING, Release),
+            Err(_) => self.checked.store(CHECKED_CHANGED, Release),
         }
-        self.checked.load(Acquire) == CHECKED_OK
+        self.verdict(self.checked.load(Acquire))
     }
 
     /// The recheck again, whatever was cached: for a use that credits (the native path takes the
     /// answer as proof, so a table that changed after first use must show). A change sticks.
-    pub(in crate::gpu) fn recheck_now(&self) -> bool {
-        let Some(walk) = self.walk.get() else { return true; };
+    pub(in crate::gpu) fn recheck_now(&self) -> Result<(), StampRefusal> {
+        let Some(walk) = self.walk.get() else { return Ok(()); };
         let start = flightrec::now();
-        let ok = walk.blocks.iter().all(|block| indirect::recheck(block).is_ok());
+        let result = walk.verify();
         bump(RECHECK_TICKS, flightrec::now().saturating_sub(start));
-        if !ok { self.checked.store(CHECKED_CHANGED, Release); }
-        ok && self.checked.load(Acquire) != CHECKED_CHANGED
+        match result {
+            Err(StampRefusal::GoverningChanged) => self.checked.store(CHECKED_GOVERNING, Release),
+            Err(_) => self.checked.store(CHECKED_CHANGED, Release),
+            Ok(()) => {}
+        }
+        result.and_then(|()| self.verdict(self.checked.load(Acquire)))
     }
 
     /// Bits 26..27 of PA_CL_CLIP_CNTL at the draw whose packet is at `draw`.
     pub(in crate::gpu) fn at(&self, draw: u64) -> Result<u8, StampRefusal> {
         let Some(walk) = self.walk.get() else { return Err(StampRefusal::Unapplied); };
-        if !self.recheck() { return Err(StampRefusal::PairChangedAtUse); }
+        self.checked_once()?;
         match walk.value_at(draw) {
             Val::Word(word, _) if word & BIT22 != 0 => Err(StampRefusal::Bit22),
             Val::Word(word, _) => Ok(((word >> 26) & 3) as u8),
@@ -1474,7 +1734,7 @@ impl StampCell {
 /// The bits every draw of a walk shares, or the reason it has none.
 #[allow(dead_code)] // The C3 clip proof takes it once the stamp is credited.
 pub(in crate::gpu::native_pass) fn walk_clip(cell: &StampCell, draws: impl Iterator<Item = u64>) -> Result<u8, StampRefusal> {
-    if !cell.recheck_now() { return Err(StampRefusal::PairChangedAtUse); }
+    cell.recheck_now()?;
     let mut shared = None;
     for draw in draws {
         let bits = cell.at(draw)?;
@@ -1500,14 +1760,16 @@ pub(in crate::gpu::native_pass) fn render(out: &mut String, label: &str, view: O
             let _ = write!(out, " unstamped_{}={draws}", reason.label());
         }
     }
-    let _ = write!(out, " receipts={} matched={} hle_runs={} clip_stamp_run_rewritten={} verify_words={} memory_writes={} gap_words={} gap_packets={} entries={} entries_refused={} applied={} hooks={} constructs={} audit_entries={} clip_audit_mismatch={}",
+    let _ = write!(out, " receipts={} matched={} hle_runs={} clip_stamp_run_rewritten={} verify_words={} memory_writes={} gap_words={} gap_packets={} entries={} entries_refused={} applied={} hooks={} constructs={} audit_entries={} clip_audit_mismatch={} compute_entries={} blind_walked={} blind_unknown={} governing_words={}",
         count(RECEIPT_FORMS), count(MATCHED), count(HLE_RUNS), count(RUNS_REWRITTEN), count(VERIFY_WORDS), count(MEM_WRITES),
         count(GAP_WORDS), count(GAP_PACKETS), count(ENTRIES),
-        count(ENTRIES_REFUSED), count(APPLIED), count(HOOKS_SEEN), count(CONSTRUCTS), count(AUDIT_ENTRIES), count(AUDIT_MISMATCH));
+        count(ENTRIES_REFUSED), count(APPLIED), count(HOOKS_SEEN), count(CONSTRUCTS), count(AUDIT_ENTRIES), count(AUDIT_MISMATCH),
+        count(COMPUTE_ENTRIES), count(BLIND_ENTRIES), count(BLIND_UNKNOWN), count(GOVERNING_WORDS));
     let hz = flightrec::frequency_hz().max(1) as f64;
     let micros = |index: usize| count(index) as f64 * 1e6 / hz;
-    // verify is the run-hash re-read on the submitting thread; it is inside prepare.
-    for (name, index) in [("prepare", PREPARE_TICKS), ("verify", VERIFY_TICKS), ("apply", APPLY_TICKS), ("recheck", RECHECK_TICKS), ("lock_hold", LOCK_TICKS), ("audit", AUDIT_TICKS)] {
+    // verify is the run-hash re-read on the submitting thread; it is inside prepare. blind is the raw
+    // header walk of the refused graphics entries and the compute entries (the refused ones' part is inside prepare).
+    for (name, index) in [("prepare", PREPARE_TICKS), ("verify", VERIFY_TICKS), ("apply", APPLY_TICKS), ("recheck", RECHECK_TICKS), ("lock_hold", LOCK_TICKS), ("audit", AUDIT_TICKS), ("blind", BLIND_TICKS)] {
         let _ = write!(out, " {name}_us={:.1}", micros(index));
         if flips != 0 { let _ = write!(out, " {name}_us_per_flip={:.3}", micros(index) / flips as f64); }
     }

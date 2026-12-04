@@ -965,3 +965,356 @@ fn stamp_writes_of_an_entry_refused_for_its_own_write_still_count() {
         assert_eq!(whole(&b, &resolved).at(draw_b), Err(StampRefusal::MemoryWrite));
     });
 }
+
+// ---------------------------------------------------------------------------
+// 7B.14: the writes of refused and compute entries, the other packet writers, the recheck of the governing words.
+
+/// The refusal by name, so the check reads the same against a build that does not know a refusal yet.
+fn named(result: Result<u8, StampRefusal>) -> Result<u8, &'static str> { result.map_err(StampRefusal::name) }
+
+fn fold_on(queue: u32, sequence: u64, entries: &[(u64, u32)]) -> Vec<Resolved> {
+    apply_entries(sequence, &prepare(queue, entries))
+}
+
+const COMPUTE: u32 = GFX - 1;
+
+fn release_mem(dst: u64, data_sel: u32) -> Vec<u32> {
+    vec![pm4_hdr(cmd::op::RELEASE_MEM, 7, false), 0, data_sel << 29, dst as u32, (dst >> 32) as u32, 0, 0, 0]
+}
+
+fn event_write(dst: u64) -> Vec<u32> {
+    vec![pm4_hdr(cmd::op::EVENT_WRITE, 3, false), 0x1e, dst as u32, (dst >> 32) as u32]
+}
+
+fn cond_write(dst: u64) -> Vec<u32> {
+    vec![pm4_hdr(cmd::op::COND_WRITE, 8, false), 1 << 8, 0, 0, 0, 0, dst as u32, (dst >> 32) as u32, 0]
+}
+
+fn atomic_mem(dst: u64) -> Vec<u32> {
+    vec![pm4_hdr(0x1e, 8, false), 0, dst as u32, (dst >> 32) as u32, 0, 0, 0, 0, 0]
+}
+
+fn lod_stats(dst: u64) -> Vec<u32> {
+    vec![pm4_hdr(cmd::op::NOP, 6, false), cmd::DS_MAGIC, cmd::pop::LOD_STATS, dst as u32, (dst >> 32) as u32, 0x1000, 0]
+}
+
+#[test]
+fn stamp_refused_entry_write_over_a_later_raw_set_is_kept() {
+    rig(|rig| {
+        // The later entry holds a raw SET of the clip register. It is built first so its address is known.
+        let (first, later) = (rig.cb(0), rig.cb(1));
+        later.clear();
+        let set = later.raw_set(0x204, 0);
+        let draw = later.draw();
+        // The earlier entry writes over the SET's value word and is refused (its storage grew).
+        first.clear();
+        first.set(0x204, CLOSED);
+        first.raw(&write_data(set + 8));
+        let first_draw = first.draw();
+        invalidate(E, first.cb);
+        let resolved = fold(1, &[first.entry()]);
+        assert_eq!(named(whole(&first, &resolved).at(first_draw)), Err("clip_stamp_grown"));
+        let resolved = fold(2, &[later.entry()]);
+        assert_eq!(named(whole(&later, &resolved).at(draw)), Err("clip_stamp_memory_write"));
+        assert_eq!(row("blind_walked"), Some(1));
+        assert_eq!(row("blind_unknown"), Some(0));
+    });
+}
+
+#[test]
+fn stamp_refused_entry_write_elsewhere_blocks_nothing() {
+    rig(|rig| {
+        let first = rig.cb(0);
+        first.clear();
+        first.raw(&write_data(rig.base + 0xe000));
+        first.draw();
+        invalidate(E, first.cb);
+        fold(1, &[first.entry()]);
+        // The refused entry's words were read and its one write is elsewhere: a later entry stands.
+        let later = rig.cb(1);
+        later.clear();
+        later.set(0x204, CLOSED);
+        let draw = later.draw();
+        let resolved = fold(2, &[later.entry()]);
+        assert_eq!(whole(&later, &resolved).at(draw), Ok(1));
+        assert_eq!(row("blind_unknown"), Some(0));
+    });
+}
+
+#[test]
+fn stamp_unreadable_refused_entry_leaves_the_writes_unknown_until_the_next_arm() {
+    rig(|rig| {
+        let seed = rig.cb(0);
+        seed.clear();
+        seed.set(0x204, CLOSED);
+        let draw = seed.draw();
+        let resolved = fold(1, &[seed.entry()]);
+        assert_eq!(whole(&seed, &resolved).at(draw), Ok(1));
+        // An entry nothing was constructed for, in memory nothing maps: refused, and its words cannot be read.
+        fold(2, &[(0x2000, 8)]);
+        for (k, sequence) in [(1u64, 3u64), (2, 4)] {
+            let later = rig.cb(k);
+            later.clear();
+            later.set(0x204, CLOSED);
+            let draw = later.draw();
+            let resolved = fold(sequence, &[later.entry()]);
+            assert_eq!(named(whole(&later, &resolved).at(draw)), Err("clip_stamp_writes_unknown"), "entry {k}");
+        }
+        assert_eq!(row("blind_unknown"), Some(1));
+        // Nothing in the tree proves the unknown writes finished, so only a new arm clears it.
+        arm(E, true);
+        let fresh = rig.cb(3);
+        fresh.clear();
+        fresh.set(0x204, CLOSED);
+        let draw = fresh.draw();
+        let resolved = fold(1, &[fresh.entry()]);
+        assert_eq!(whole(&fresh, &resolved).at(draw), Ok(1));
+    });
+}
+
+#[test]
+fn stamp_packet_writers_over_a_pair_table_refuse() {
+    rig(|rig| {
+        let forms: [(&str, fn(u64) -> Vec<u32>); 5] = [
+            ("release_mem", |dst| release_mem(dst, 2)),
+            ("event_write", event_write),
+            ("cond_write", cond_write),
+            ("atomic_mem", atomic_mem),
+            ("lod_stats", lod_stats),
+        ];
+        for (form, build) in forms {
+            for hle in [false, true] {
+                // Every case starts a new arm: the rig has room for a dozen buffers.
+                arm(E, true);
+                let target = rig.tables.get();
+                let writer = rig.cb(0);
+                writer.clear();
+                writer.set(0x204, CLOSED);
+                // The packet's target lies inside the next table (one dword in; LOD stats start there).
+                let words = build(target + 4);
+                if hle { writer.hle(&words); } else { writer.raw(&words); }
+                let draw = writer.draw();
+                let resolved = fold(1, &[writer.entry()]);
+                assert_eq!(whole(&writer, &resolved).at(draw), Ok(1), "{form} hle={hle}: the write alone reads nothing it hits");
+                let reader = rig.cb(1);
+                reader.clear();
+                let block = reader.clip_block(CLOSED);
+                assert_eq!(block.table, target);
+                let draw = reader.draw();
+                let resolved = fold(2, &[reader.entry()]);
+                assert_eq!(named(whole(&reader, &resolved).at(draw)), Err("clip_stamp_memory_write"), "{form} hle={hle}");
+            }
+        }
+    });
+}
+
+#[test]
+fn stamp_release_mem_over_a_pair_table_refuses_and_without_data_writes_nothing() {
+    rig(|rig| {
+        let target = rig.tables.get();
+        let writer = rig.cb(0);
+        writer.clear();
+        writer.set(0x204, CLOSED);
+        writer.raw(&release_mem(target + 4, 1));
+        writer.draw();
+        fold(1, &[writer.entry()]);
+        let reader = rig.cb(1);
+        reader.clear();
+        let block = reader.clip_block(CLOSED);
+        assert_eq!(block.table, target);
+        let draw = reader.draw();
+        let resolved = fold(2, &[reader.entry()]);
+        assert_eq!(named(whole(&reader, &resolved).at(draw)), Err("clip_stamp_memory_write"));
+        // The controls: a RELEASE_MEM with data_sel 0 and an event with only its event word write nothing.
+        let target = rig.tables.get();
+        let quiet = rig.cb(2);
+        quiet.clear();
+        quiet.set(0x204, CLOSED);
+        quiet.raw(&release_mem(target + 4, 0));
+        quiet.raw(&[pm4_hdr(cmd::op::EVENT_WRITE, 1, false), 0x1e]);
+        quiet.draw();
+        fold(3, &[quiet.entry()]);
+        let reader = rig.cb(3);
+        reader.clear();
+        let block = reader.clip_block(CLOSED);
+        assert_eq!(block.table, target);
+        let draw = reader.draw();
+        let resolved = fold(4, &[reader.entry()]);
+        assert_eq!(whole(&reader, &resolved).at(draw), Ok(1));
+    });
+}
+
+#[test]
+fn stamp_compute_entry_write_over_a_later_cb_word_or_table_refuses() {
+    rig(|rig| {
+        // A compute entry is never folded. Its write over a later graphics entry's SET word still counts.
+        let (compute, later) = (rig.cb(0), rig.cb(1));
+        later.clear();
+        let set = later.raw_set(0x204, CLOSED);
+        let draw = later.draw();
+        compute.raw(&write_data(set + 8));
+        fold_on(COMPUTE, 0, &[compute.entry()]);
+        let resolved = fold(1, &[later.entry()]);
+        assert_eq!(named(whole(&later, &resolved).at(draw)), Err("clip_stamp_memory_write"));
+        assert_eq!(row("compute_entries"), Some(1));
+        // The same over a table, with a RELEASE_MEM.
+        let target = rig.tables.get();
+        let compute = rig.cb(2);
+        compute.raw(&release_mem(target + 4, 2));
+        fold_on(COMPUTE, 0, &[compute.entry()]);
+        let reader = rig.cb(3);
+        reader.clear();
+        let block = reader.clip_block(CLOSED);
+        assert_eq!(block.table, target);
+        let draw = reader.draw();
+        let resolved = fold(2, &[reader.entry()]);
+        assert_eq!(named(whole(&reader, &resolved).at(draw)), Err("clip_stamp_memory_write"));
+    });
+}
+
+#[test]
+fn stamp_compute_entry_that_cannot_be_walked_leaves_the_writes_unknown() {
+    rig(|rig| {
+        let seed = rig.cb(0);
+        seed.clear();
+        seed.set(0x204, CLOSED);
+        seed.draw();
+        fold(1, &[seed.entry()]);
+        // A compute entry with a type-1 header: its packets cannot be told apart from the rest.
+        let compute = rig.cb(1);
+        compute.raw(&[0x4000_0001]);
+        fold_on(COMPUTE, 0, &[compute.entry()]);
+        let later = rig.cb(2);
+        later.clear();
+        later.set(0x204, CLOSED);
+        let draw = later.draw();
+        let resolved = fold(2, &[later.entry()]);
+        assert_eq!(named(whole(&later, &resolved).at(draw)), Err("clip_stamp_writes_unknown"));
+        assert_eq!(row("blind_unknown"), Some(1));
+    });
+}
+
+#[test]
+fn stamp_compute_entry_without_writes_blocks_nothing() {
+    rig(|rig| {
+        let compute = rig.cb(0);
+        compute.raw(&[pm4_hdr(cmd::op::DISPATCH_DIRECT, 4, true), 1, 1, 1, 0]);
+        compute.raw(&write_data(rig.base + 0xe000));
+        fold_on(COMPUTE, 0, &[compute.entry()]);
+        let later = rig.cb(1);
+        later.clear();
+        later.set(0x204, CLOSED);
+        let draw = later.draw();
+        let resolved = fold(1, &[later.entry()]);
+        assert_eq!(whole(&later, &resolved).at(draw), Ok(1));
+    });
+}
+
+#[test]
+fn stamp_indirect_buffer_in_an_entry_leaves_the_writes_unknown() {
+    rig(|rig| {
+        let first = rig.cb(0);
+        first.clear();
+        first.set(0x204, CLOSED);
+        first.raw(&[pm4_hdr(cmd::op::INDIRECT_BUFFER, 3, false), 0x1000, 0, 4]);
+        first.draw();
+        fold(1, &[first.entry()]);
+        let later = rig.cb(1);
+        later.clear();
+        later.set(0x204, CLOSED);
+        let draw = later.draw();
+        let resolved = fold(2, &[later.entry()]);
+        assert_eq!(named(whole(&later, &resolved).at(draw)), Err("clip_stamp_writes_unknown"));
+        // The words after the indirect buffer, in its own entry, were not read before it ran either.
+        arm(E, true);
+        let own = rig.cb(2);
+        own.clear();
+        own.set(0x204, CLOSED);
+        let before = own.draw();
+        own.raw(&[pm4_hdr(cmd::op::INDIRECT_BUFFER, 3, false), 0x1000, 0, 4]);
+        own.set(0x204, 0);
+        let after = own.draw();
+        let resolved = fold(1, &[own.entry()]);
+        let cell = whole(&own, &resolved);
+        assert_eq!((cell.at(before), named(cell.at(after))), (Ok(1), Err("clip_stamp_writes_unknown")));
+    });
+}
+
+#[test]
+fn stamp_governing_word_changed_before_use_refuses() {
+    rig(|rig| {
+        // An HLE SET, rewritten by the CPU after prepare and before the walk's first use.
+        let cb = rig.cb(0);
+        cb.clear();
+        let set = cb.set(0x204, CLOSED);
+        let draw = cb.draw();
+        let resolved = fold(1, &[cb.entry()]);
+        let cell = whole(&cb, &resolved);
+        put32(set + 8, 0);
+        assert_eq!(named(cell.at(draw)), Err("clip_governing_changed_at_use"));
+        assert!(!cell.native_ok());
+        assert_eq!(named(walk_clip(&cell, [draw].into_iter())), Err("clip_governing_changed_at_use"));
+        // A raw SET covering the register inside a longer range. (A new arm: the walk's start value is the
+        // earlier buffer's word, which was just rewritten.)
+        arm(E, true);
+        let cb = rig.cb(1);
+        cb.clear();
+        let range = cb.raw(&[pm4_hdr(cmd::op::SET_CONTEXT_REG, 4, false), 0x203, 7, CLOSED, 9]);
+        let draw = cb.draw();
+        let resolved = fold(1, &[cb.entry()]);
+        let cell = whole(&cb, &resolved);
+        assert_eq!(cell.at(draw), Ok(1), "unchanged words pass");
+        let fresh = whole(&cb, &resolved);
+        put32(range + 12, 0);
+        assert_eq!(named(fresh.at(draw)), Err("clip_governing_changed_at_use"));
+        // A neighbour of the governing word is not the word.
+        arm(E, true);
+        let cb = rig.cb(2);
+        cb.clear();
+        let range = cb.raw(&[pm4_hdr(cmd::op::SET_CONTEXT_REG, 4, false), 0x203, 7, CLOSED, 9]);
+        let draw = cb.draw();
+        let resolved = fold(1, &[cb.entry()]);
+        let cell = whole(&cb, &resolved);
+        put32(range + 8, 1);
+        put32(range + 16, 1);
+        assert_eq!(cell.at(draw), Ok(1));
+    });
+}
+
+#[test]
+fn stamp_popped_and_inherited_values_keep_their_governing_word() {
+    rig(|rig| {
+        // The value a pop restores is the word its SET wrote: that word is read again at use.
+        let cb = rig.cb(0);
+        cb.clear();
+        let pushed = cb.set(0x204, CLOSED);
+        cb.op(1);
+        cb.set(0x204, 0);
+        cb.op(2);
+        let draw = cb.draw();
+        let resolved = fold(1, &[cb.entry()]);
+        let cell = whole(&cb, &resolved);
+        put32(pushed + 8, 0);
+        assert_eq!(named(cell.at(draw)), Err("clip_governing_changed_at_use"));
+        // A walk that starts from an earlier submission's value depends on that submission's word.
+        let (first, second) = (rig.cb(1), rig.cb(2));
+        first.clear();
+        let word = first.set(0x204, CLOSED);
+        first.draw();
+        let inherits = second.draw();
+        fold(2, &[first.entry()]);
+        let resolved = fold(3, &[second.entry()]);
+        let cell = whole(&second, &resolved);
+        put32(word + 8, 0);
+        assert_eq!(named(cell.at(inherits)), Err("clip_governing_changed_at_use"));
+        // Untouched, the same inherited value passes.
+        let (first, second) = (rig.cb(3), rig.cb(4));
+        first.clear();
+        first.set(0x204, CLOSED);
+        first.draw();
+        let inherits = second.draw();
+        fold(4, &[first.entry()]);
+        let resolved = fold(5, &[second.entry()]);
+        assert_eq!(whole(&second, &resolved).at(inherits), Ok(1));
+    });
+}

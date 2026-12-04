@@ -193,9 +193,10 @@ fn stamp_armed_k2_rows_equal_off() {
     });
 }
 
-// The packet rows of the clip check fixture as trunk 5f086ee1 wrote them, which the stamp must not change
-// when it is off (rows with a clock in them are cut).
-const SF_TRUNK_ROWS: &str = include_str!("stamp_off_trunk_rows_5f086ee1.txt");
+// The packet rows of the clip check fixture and the C3 rows of a walk with a foreign packet, as trunk bd0d4d3b
+// wrote them, which the stamp must not change when it is off (rows with a clock in them are cut).
+const SF_TRUNK_ROWS: &str = include_str!("stamp_off_trunk_rows_bd0d4d3b.txt");
+const SF_CLIP_ROW: &str = "NPASS PACKET_CLIP label=K2 view=unavailable reset_emits=0 opens=0 closes=0 close_unmatched=0 window_nested=0 window_open_at_walk=0 changed_in_walk=0 witness_differs=0 image_mismatch=0 walks=1 candidate_route_covered=0 words_01=0 words_00=0 words_other=0 bit22=0";
 
 #[test]
 fn stamp_off_rows_match_base_trunk() {
@@ -205,7 +206,10 @@ fn stamp_off_rows_match_base_trunk() {
             let report = clip_check_report(f, clip_image);
             // PACKET_POOL carries the peak chunks, the refusals and the largest walk; the PACKET_CHUNK, _CHUNK_START
             // and _PART rows the worker chunking. The rows with a clock in them (PACKET_CALLER) are left out.
-            for line in report.lines().filter(|line| ["NPASS PACKET ", "NPASS PACKET_POOL ", "NPASS PACKET_CLIP ",
+            // Trunk has no PACKET_CLIP row. The row of the hook-free clip check is 7B's own and is the one 7B.8 wrote.
+            let clip_rows: Vec<&str> = report.lines().filter(|line| line.starts_with("NPASS PACKET_CLIP ")).collect();
+            assert_eq!(clip_rows, if clip_image.is_some() { vec![SF_CLIP_ROW] } else { Vec::new() });
+            for line in report.lines().filter(|line| ["NPASS PACKET ", "NPASS PACKET_POOL ",
                 "NPASS PACKET_VIEWPORT ", "NPASS PACKET_CHECK ", "NPASS PACKET_EMPTY ", "NPASS PACKET_MATCH ",
                 "NPASS PACKET_CHUNK ", "NPASS PACKET_CHUNK_START ", "NPASS PACKET_PART ", "NPASS PACKET_NEXT ",
                 "NPASS PACKET_SETTLE "].iter().any(|prefix| line.starts_with(prefix)))
@@ -213,10 +217,85 @@ fn stamp_off_rows_match_base_trunk() {
                 actual.push(format!("{clip_image:?} {line}"));
             }
         }
+        let [nine_f, other] = c3_between(f);
+        for (tag, between) in [("C3_9F", nine_f), ("C3_OTHER", other)] {
+            for row in c3_rows(f, &between, |f| f.arm_with_c2(true, false, true)) { actual.push(format!("{tag} {row}")); }
+        }
         assert_eq!(stamp::epoch(), 0, "the stamp is off");
         let cut = |row: &str| row.split(' ').filter(|word| !word.contains("ticks")).collect::<Vec<_>>().join(" ");
         let expected: Vec<String> = SF_TRUNK_ROWS.lines().map(cut).collect();
         let actual: Vec<String> = actual.iter().map(|row| cut(row)).collect();
         assert_eq!(actual, expected);
+    });
+}
+
+// C3 rows of a walk with a foreign packet in its span (shared text: the 7B fixture and the trunk capture).
+
+/// One C3 window over a walk of two draws with `between` (a foreign packet) in the span between them. Returns the
+/// C3 line and the walk refusals that counted, as `render_c3` printed them.
+fn c3_rows(f: &E1Fixture, between: &[u32], arm: impl FnOnce(&E1Fixture)) -> Vec<String> {
+    arm(f);
+    f.bind(CASCADE);
+    f.visibility(2, 3);
+    let first = f.draw;
+    let second = first + 20 + 4 * between.len() as u64;
+    for (i, word) in between.iter().enumerate() { f.put(first + 20 + 4 * i as u64, &word.to_le_bytes()); }
+    f.open(Memory::fixture(&|at, bytes| f.copy(at, bytes)));
+    f.emit(first, 0);
+    f.emit(second, 1);
+    f.exit();
+    drop(prepare_submission(crate::gpu::GFX, &[(f.begin, 1024)]));
+    let score = c3::WINDOW.read().clone().expect("a C3 window");
+    let mut out = String::new();
+    render_c3(&mut out, "N", Some(6), 32, 0.0, &score);
+    let rows = out.lines().filter(|row| row.starts_with("NPASS C3 label=N view=6 ")
+        || (row.starts_with("NPASS C3_REFUSED ") && row.contains(" phase=walk ") && !row.contains(" walks=0 ")))
+        .map(str::to_owned).collect();
+    stop();
+    rows
+}
+
+/// A 0x9F packet whose table holds the clip register alone, and a foreign packet that is not 0x9F.
+fn c3_between(f: &E1Fixture) -> [Vec<u32>; 2] {
+    use crate::hle::libs::agc::pm4_hdr;
+    let table = f.base + 0xc100;
+    f.put(table, &0x204u32.to_le_bytes());
+    f.put(table + 4, &0x0400_0000u32.to_le_bytes());
+    [vec![pm4_hdr(cmd::op::LOAD_CONTEXT_REG_INDEX, 3, false), table as u32, (table >> 32) as u32, 1],
+        vec![pm4_hdr(0x25, 2, false), 0, 0]]
+}
+
+/// A C3 window with the stamp armed: the clip hooks are live and the stamp reads 0x9F blocks in the census.
+fn sf_arm_c3(f: &E1Fixture) {
+    stop();
+    stamp::stop();
+    crate::gpu::tune::store_native_pass(1);
+    stamp::reach::install_all_zero();
+    stamp::arm(FIXTURE_EPOCH, true);
+    stamp::construct(FIXTURE_EPOCH, f.cb, f.begin, sf_qword(f, f.cb + 8));
+    arm(FIXTURE_EPOCH, true, false, true, false, false, "N", false, false, false,
+        Some(Arc::new(c3::Score::new(FIXTURE_EPOCH, c3::Mode::Native))), Some(true), None, true);
+    f.reads.set(0);
+    f.put(f.cb + 16, &f.draw.to_le_bytes());
+}
+
+#[test]
+fn stamp_armed_c3_rows_equal_off_except_the_0x9f_census() {
+    e1_test("stamp_armed_c3_rows_equal_off_except_the_0x9f_census", |f| {
+        let [nine_f, other] = c3_between(f);
+        let off = |between: &[u32]| c3_rows(f, between, |f| f.arm_with_c2(true, false, true));
+        let armed = |between: &[u32]| c3_rows(f, between, sf_arm_c3);
+        // A foreign packet that is not 0x9F: every C3 row is the same, the stamp armed or not.
+        assert_eq!(armed(&other), off(&other));
+        // A 0x9F block that holds the clip register alone: the armed census reads it and no longer refuses the
+        // opcode as foreign, so the two span_foreign rows (the walk row and span_foreign:0x9f) leave. The walk goes
+        // on to the checks after the census; check_walk refuses it there as store_unformed (its stage shaders are
+        // not formed in this fixture), a row C3 would have printed for this walk had the opcode not stopped it
+        // first. The C3 line is the same: the walk is counted as a legacy walk either way.
+        let (off, armed) = (off(&nine_f), armed(&nine_f));
+        assert_eq!(off.len(), 3, "{off:#?}");
+        assert!(off[0].starts_with("NPASS C3 ") && off[1].contains("reason=span_foreign ") && off[2].contains("reason=span_foreign:0x9f "));
+        let store = off[1].replace("reason=span_foreign ", "reason=store_unformed ");
+        assert_eq!(armed, [off[0].clone(), store], "{armed:#?}");
     });
 }

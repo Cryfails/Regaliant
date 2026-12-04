@@ -37,7 +37,7 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering::{AcqRel, Acquire, Relaxed, Release}};
 use std::sync::{Arc, OnceLock};
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 
 use super::indirect::{self, BlockRefusal, CLIP_REGISTER, PairBlock};
 use crate::gpu::flightrec;
@@ -501,6 +501,10 @@ static GENERATION: AtomicU64 = AtomicU64::new(0);
 static THREADS: AtomicU64 = AtomicU64::new(0);
 static TABLE: OnceLock<Table> = OnceLock::new();
 static FOLD: Mutex<Fold> = Mutex::new(Fold::new());
+/// The fold's `unlisted` as it is now. A stream keeps the list as it was when the stream was made, so a submission
+/// applied after it (a compute submission a label wait orders before one of the stream's draws) is only here. Every
+/// lookup reads this list, not just the stream's, and refuses while one of its submissions is not proven complete.
+static LIVE_UNLISTED: RwLock<Option<Arc<[(u32, u64)]>>> = RwLock::new(None);
 static REPORT_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 thread_local! {
@@ -595,6 +599,7 @@ pub(in crate::gpu::native_pass) fn arm(epoch: u64, ready: bool) {
     table.clear();
     for counter in COUNT.iter().chain(UNSTAMPED.iter()) { counter.store(0, Relaxed); }
     *FOLD.lock() = Fold::new();
+    *LIVE_UNLISTED.write() = None;
     LOST.store(false, Relaxed);
     AUDIT.store(false, Relaxed);
     READY.store(ready, Relaxed);
@@ -1159,6 +1164,12 @@ impl Stream {
                 if sequence > reach::complete_through(queue) { f(None); return; }
             }
         }
+        // Submissions applied since this stream was made: the lookup, not the stream, decides what is proven complete.
+        // The graphics queue applies in order, so its later entries run after every draw here and add nothing.
+        let live = LIVE_UNLISTED.read().clone();
+        for &(queue, sequence) in live.iter().flat_map(|live| live.iter()) {
+            if queue != crate::gpu::GFX && sequence > reach::complete_through(queue) { f(None); return; }
+        }
         let Some(first) = self.prev.as_ref().filter(|prev| prev.draws_any) else { return; };
         let complete = reach::complete_through(crate::gpu::GFX);
         let (mut node, mut hops) = (Some(first), 0u32);
@@ -1236,6 +1247,7 @@ impl Fold {
             None => list.push((queue, sequence)),
         }
         self.unlisted = Some(list.into());
+        *LIVE_UNLISTED.write() = self.unlisted.clone();
     }
 
     fn lose(&mut self, reason: StampRefusal) {

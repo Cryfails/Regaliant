@@ -2008,4 +2008,45 @@ fn stamp_dispatches_and_older_draws_block_until_the_source_proves_them_complete(
     });
 }
 
+/// A compute submission applied after a graphics entry was folded can still be ordered before that entry's draw
+/// (a label wait the fold does not see). The check looks at every submission not yet proven complete when the
+/// draw is looked up, not at the ones the entry's stream knew when it was made.
+#[test]
+fn stamp_a_compute_submission_applied_after_the_entry_blocks_its_draw_until_proven_complete() {
+    rig(|rig| {
+        let cb = rig.cb(0);
+        cb.clear();
+        cb.set(0x204, CLOSED);
+        let draw = cb.draw();
+        let resolved = fold(1, &[cb.entry()]);
+        let cell = whole(&cb, &resolved);
+        install(Facts { others_zero: true, complete: 0, ..Facts::default() });
+        assert_eq!(named(cell.at(draw)), Ok(1), "nothing else has run yet, and the draw is the first");
+        // The dispatch is applied after the entry's stream was made. It has no facts and is not complete.
+        let compute = rig.cb(1);
+        compute.raw(&[pm4_hdr(cmd::op::DISPATCH_DIRECT, 4, false), 1, 1, 1, 0]);
+        fold_on(COMPUTE, 1, &[compute.entry()]);
+        assert_eq!(named(cell.at(draw)), Err("shader_write_unknown"), "the dispatch may be ordered before the draw");
+        // A source that proves nothing about the compute queue's submission keeps it blocked, and one that proves it complete frees the draw.
+        install(Facts { others_zero: true, complete: 1, ..Facts::default() });
+        assert_eq!(named(cell.at(draw)), Ok(1), "the compute submission is proven complete");
+        // A newer submission of the same queue blocks again until it is proven complete.
+        let newer = rig.cb(2);
+        newer.raw(&[pm4_hdr(cmd::op::DISPATCH_DIRECT, 4, false), 1, 1, 1, 0]);
+        fold_on(COMPUTE, 2, &[newer.entry()]);
+        assert_eq!(named(cell.at(draw)), Err("shader_write_unknown"));
+        install(Facts { others_zero: true, complete: 2, ..Facts::default() });
+        assert_eq!(named(cell.at(draw)), Ok(1));
+        // Nothing carries into the next window: a new arm drops what the last one listed.
+        arm(E, true);
+        let fresh = rig.cb(3);
+        fresh.clear();
+        fresh.set(0x204, CLOSED);
+        let again = fresh.draw();
+        let resolved = fold(1, &[fresh.entry()]);
+        install(Facts { others_zero: true, complete: 0, ..Facts::default() });
+        assert_eq!(named(whole(&fresh, &resolved).at(again)), Ok(1));
+    });
+}
+
 fn cell_of(resolved: &[Resolved], span: Range<u64>) -> StampCell { cell(resolved, 0, span) }

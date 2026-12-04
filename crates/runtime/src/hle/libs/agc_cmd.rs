@@ -504,7 +504,12 @@ fn set_reg(cb: u64, compute: bool, opcode: u32, r: u64) -> u64 {
 }
 
 fn set_regs_indirect(cb: u64, compute: bool, opcode: u32, regs: u64, n: u32) -> u64 {
-    emit(cb, &[hdr(opcode, 3, compute), lo(regs), hi(regs), n])
+    let packet = emit(cb, &[hdr(opcode, 3, compute), lo(regs), hi(regs), n]);
+    if opcode == op::LOAD_CONTEXT_REG_INDEX && !compute {
+        use crate::gpu::native_pass::pair_trace::{self, Edit};
+        pair_trace::edited(packet, Edit::Open { owner: cb, address: regs, count: n });
+    }
+    packet
 }
 
 /// One SET_*_REG packet per register (ShaderRegister array).
@@ -604,6 +609,7 @@ unsafe fn patch_reg_addr(cmd: u64, regs: u64) -> i32 {
         *dw(cmd, 2) = high;
     }
     if let Some(write) = write { write.complete(); }
+    crate::gpu::native_pass::pair_trace::edited(cmd, crate::gpu::native_pass::pair_trace::Edit::Address(regs));
     if observe {
         packet_edit(cmd, 4, code::patch::REG_ADDRESS, &[before.0, before.1], &[u64::from(low), u64::from(high)]);
     }
@@ -630,6 +636,8 @@ unsafe fn patch_reg_count(cmd: u64, n: u32, add: bool) -> i32 {
         let after = before + n;
         unsafe { *p = after };
         if let Some(write) = write { write.complete(); }
+        crate::gpu::native_pass::pair_trace::edited(cmd,
+            crate::gpu::native_pass::pair_trace::Edit::Count { before: Some(before), after });
         if observe {
             packet_edit(cmd, 12, code::patch::REG_ADD, &[u64::from(before)], &[u64::from(after)]);
         }
@@ -637,6 +645,8 @@ unsafe fn patch_reg_count(cmd: u64, n: u32, add: bool) -> i32 {
         let before = if observe { upper::read32(cmd, 12) } else { U };
         unsafe { *dw(cmd, 3) = n };
         if let Some(write) = write { write.complete(); }
+        crate::gpu::native_pass::pair_trace::edited(cmd,
+            crate::gpu::native_pass::pair_trace::Edit::Count { before: None, after: n });
         if observe {
             packet_edit(cmd, 12, code::patch::REG_COUNT, &[before], &[u64::from(n)]);
         }

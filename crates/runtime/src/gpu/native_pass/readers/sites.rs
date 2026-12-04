@@ -652,7 +652,8 @@ pub(in crate::gpu::native_pass) fn arm(epoch: u64, capture: bool, counters: bool
         let prove = proof && site.subscribers.iter().any(|(_, handler)| matches!(handler, Handler::Proof(_)));
         let count = counters && site.counter.is_some();
         let record = order && site.subscribers.iter().any(|(_, h)| matches!(h, Handler::Order(_)));
-        let packet = super::super::packet::setup_wanted(site.code.rva, epoch);
+        let packet = super::super::packet::setup_wanted(site.code.rva, epoch)
+            || site.code.rva == clip::RESET && super::super::pair_trace::epoch() == epoch;
         let flags = u32::from(packet) * PACKET | u32::from(read) * CAPTURE | u32::from(count) * COUNTER
             | u32::from(prove) * PROOF | u32::from(record) * ORDER;
         if !read && capture && site.regular() {
@@ -724,7 +725,12 @@ extern "sysv64" fn dispatch(regs: *const u64, index: u32, gate: u32, vectors: *c
         let regs = unsafe { &*regs.cast::<[u64; 16]>() };
         let args = HookArgs { regs, vectors, abi, epoch: tag, site: site.code.rva, registration: None };
         match site.code.rva {
-            clip::RESET | clip::OPEN | clip::CLOSE => packet::capture_clip(site.code.rva, args.gpr(14), tag),
+            clip::RESET | clip::OPEN | clip::CLOSE => {
+                if site.code.rva == clip::RESET && super::super::pair_trace::epoch() == tag {
+                    super::super::pair_trace::reset_setter(tag, args.gpr(14));
+                }
+                packet::capture_clip(site.code.rva, args.gpr(14), tag);
+            }
             viewport_bind::EMIT => packet::capture_viewport_emit(args.gpr(3), args.gpr(5), tag),
             viewport_bind::BOUND => packet::capture_viewport_bound(args.gpr(14), tag),
             _ => {

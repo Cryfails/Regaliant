@@ -175,6 +175,7 @@ pub(crate) fn reset() -> Result<(), &'static str> {
     draw_sites::stop();
     super::span::fam2::rows::stop();
     readers::stop();
+    super::pair_trace::stop();
     super::order::stop();
     super::setters::stop();
     reader_cost::stop();
@@ -251,6 +252,7 @@ struct ArmOptions {
     clip_check: bool,
     clip_hooks: bool,
     clip_reach: bool,
+    pair_lifetime: bool,
     viewport_hooks: bool,
     view: Option<u32>,
     oldcore_time: oldcore::Mode,
@@ -281,6 +283,7 @@ impl ArmOptions {
                 "clip_check" => options.clip_check = true,
                 "clip_hooks" => options.clip_hooks = true,
                 "clip_reach" => options.clip_reach = true,
+                "pair_lifetime" => options.pair_lifetime = true,
                 "viewport_hooks" => options.viewport_hooks = true,
                 "oldcore_time=match" => options.oldcore_time = oldcore::Mode::Match,
                 "oldcore_time=timed" => options.oldcore_time = oldcore::Mode::Timed,
@@ -295,7 +298,7 @@ impl ArmOptions {
 
     fn packet_options(mut self, label: &str) -> Result<Self, &'static str> {
         if (self.preset_hook || self.armed_ro_reads || self.site_timers || self.legacy_reads
-            || self.witness_b || self.clip_check || self.clip_hooks || self.clip_reach || self.viewport_hooks)
+            || self.witness_b || self.clip_check || self.clip_hooks || self.clip_reach || self.pair_lifetime || self.viewport_hooks)
             && !packet_label(label) { return Err(USAGE); }
         if self.clip_reach && !self.clip_hooks { return Err("clip_reach requires clip_hooks"); }
         if self.refuse_armed && (label != "K" || self.armed_ro_reads) { return Err(USAGE); }
@@ -374,6 +377,11 @@ pub(crate) fn arm<'a>(
         if options.draw_sites { draw_sites::require_hooks()?; }
         if options.clip_hooks && readers::registry().and_then(|registry| registry.clip_hook_image()).is_none() {
             return Err("clip_hooks requires DS_NPASS_CLIP_HOOKS=1 at startup");
+        }
+        if options.pair_lifetime && !(super::CB_INIT_INSTALLED.load(Ordering::Acquire)
+            && readers::registry().is_some_and(|registry| registry.clip_reach_image()))
+        {
+            return Err("pair_lifetime requires DS_NPASS_CLIP_HOOKS=1 and the checked setter, helper and CB-init sites");
         }
         if (options.clip_check && !options.clip_hooks || options.viewport_hooks)
             && readers::registry().and_then(|registry| registry.clip_image).is_none()
@@ -512,6 +520,7 @@ fn arm_window<'a>(
         }
     }
     if reader_proof { readers::proof::arm(epoch); }
+    if options.pair_lifetime { super::pair_trace::arm(epoch); }
     super::span::fam2::rows::arm(epoch, fam2_rows || cull_join);
     readers::cull::arm(epoch, cull_join);
     if packet {
@@ -582,7 +591,7 @@ pub(super) fn readers_off(finish: impl FnOnce()) {
 }
 
 pub(crate) const USAGE: &str =
-    "usage: npass reset | npass arm <X|A|H|E1|A2|K|K2|K2T|R|TM|T|W|W0|W2|L|A3|P|A4|O1|O2|O3|S> <8|128> [seal_order=<0|1>] [cull_join=<0|1>] [lower_draw] [fam2_rows] [draw_sites=<0|1>] [reader_proof=<0|1>] [setters] [preset_hook] [armed_ro_reads|refuse_armed] [site_timers] [legacy_reads] [witness_b] [clip_check] [clip_hooks] [clip_reach] [viewport_hooks] [oldcore_time=<match|timed>] [view=<n>] | npass report | npass switch stream_receipts <0|1> | npass fault_shadow <0|1>";
+    "usage: npass reset | npass arm <X|A|H|E1|A2|K|K2|K2T|R|TM|T|W|W0|W2|L|A3|P|A4|O1|O2|O3|S> <8|128> [seal_order=<0|1>] [cull_join=<0|1>] [lower_draw] [fam2_rows] [draw_sites=<0|1>] [reader_proof=<0|1>] [setters] [preset_hook] [armed_ro_reads|refuse_armed] [site_timers] [legacy_reads] [witness_b] [clip_check] [clip_hooks] [clip_reach] [pair_lifetime] [viewport_hooks] [oldcore_time=<match|timed>] [view=<n>] | npass report | npass switch stream_receipts <0|1> | npass fault_shadow <0|1>";
 
 fn require_measurement() -> Result<(), &'static str> {
     if flightrec::measurement_owned_by(flightrec::MeasurementOwner::NativePass) {
@@ -841,6 +850,7 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
         draw_sites::stop();
         super::span::fam2::rows::stop();
         readers::stop();
+        super::pair_trace::stop();
         super::order::stop();
         super::setters::stop();
         super::witness::lower_draw::arm(0);
@@ -1120,6 +1130,9 @@ impl Window {
             super::packet::render(&mut out, self.label, self.options.view, &comparison, clean);
             if self.options.clip_reach {
                 super::clip::reach::render(&mut out, self.label, self.options.view, self.epoch, intervals);
+            }
+            if self.options.pair_lifetime {
+                super::pair_trace::render(&mut out, self.label, self.options.view, self.epoch);
             }
             if self.label == "K2T" {
                 super::packet::render_header_window(&mut out, self.epoch,

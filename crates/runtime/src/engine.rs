@@ -1836,11 +1836,12 @@ pub(crate) extern "sysv64" fn observe_cb_init(regs: *const u64, _arg: u32) {
 
 pub(crate) extern "sysv64" fn handover_cb_init(regs: *const u64, _arg: u32) {
     let (cb, begin, end) = unsafe { (*regs, *regs.add(6), *regs.add(2)) };
-    use crate::gpu::native_pass::{handover, order, packet};
+    use crate::gpu::native_pass::{handover, order, packet, pair_trace};
     let epoch = order::epoch();
     if epoch != 0 { order::construct(epoch, cb, begin, end); }
     let clip_epoch = packet::clip_reach_epoch();
     if clip_epoch != 0 { packet::clip_reach_construct(clip_epoch, cb, begin, end); }
+    pair_trace::construct(cb, begin, end);
     if handover::tracking() { handover::init_intent(cb, begin, end); }
 }
 

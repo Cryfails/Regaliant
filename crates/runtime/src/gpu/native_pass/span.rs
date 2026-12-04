@@ -963,6 +963,7 @@ impl Book {
 /// The existing memory-map writer publishes this alongside its generation.
 #[inline]
 pub(crate) fn mapping_changed(generation: u64, start: u64, end: u64) {
+    super::pair_trace::mapping(start, end);
     if !lifetimes_active() {
         return;
     }

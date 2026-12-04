@@ -4111,6 +4111,7 @@ impl Cp {
 
     pub(super) fn run_observed_share(&mut self, from: u64, to: u64, run: &super::par::Run, chunk: usize, share: usize) -> Option<u64> {
         let _native = run.native_origin.as_ref().map(super::native_pass::span::OriginGuard::worker);
+        let _pair_trace = run.pair_trace.as_ref().and_then(super::native_pass::pair_trace::Origin::helper);
         let packet = super::native_pass::packet::enter_worker_chunk(
             run.packet_origin.as_ref(), from, to, || run.chunk_commands(chunk, share),
         );
@@ -6600,6 +6601,7 @@ impl Cp {
         run.native_origin = super::native_pass::span::current_origin();
         // par_plan bounds every chunk by this fetch's command buffer end.
         run.packet_origin = super::native_pass::packet::current_origin();
+        run.pair_trace = super::native_pass::pair_trace::Origin::current();
         run.firsts = firsts;
         run.n = n;
         run.timed = true;
@@ -9492,6 +9494,7 @@ impl Cp {
         let mut chain = None;
         let mut native_chain = None;
         let mut packet_chain = None;
+        let mut pair_chain = None;
         if self.shape() {
             crate::info!("cb shape: enter {addr:#x} ({size} dwords), depth {}, next in submission {}{}", self.depth, self.next_in_submission, self.held_tag());
         }
@@ -10108,6 +10111,9 @@ impl Cp {
                     if native_chain.is_none() {
                         native_chain = super::native_pass::span::OriginGuard::unproved_child();
                     }
+                    if pair_chain.is_none() {
+                        pair_chain = super::native_pass::pair_trace::Scope::nested();
+                    }
                     if obs::history(obs::group::LOWER) {
                         let origin = obs::lower::Origin::current();
                         drop(chain.take());
@@ -10189,6 +10195,7 @@ impl Cp {
     fn run_indirect(&mut self, base: u64, size: u32) {
         let _packet = super::native_pass::packet::suspend_origin();
         let _native = super::native_pass::span::OriginGuard::unproved_child();
+        let _pair_trace = super::native_pass::pair_trace::Scope::nested();
         let _root = if obs::enabled(obs::group::LOWER) {
             obs::lower::Origin::current().map(|o| o.indirect(base, size, obs::current()))
         } else {
@@ -10296,9 +10303,9 @@ impl Cp {
             op::SET_UCONFIG_REG | op::SET_UCONFIG_REG_INDEX => self.set_range(Space::Uc, p(0) & 0xFFFF, n, p),
             op::SET_CONFIG_REG => self.note("SET_CONFIG_REG ignored"),
             op::SET_SH_REG_OFFSET => self.note("SET_SH_REG_OFFSET ignored"),
-            op::LOAD_CONTEXT_REG_INDEX => self.load_pairs(Space::Ctx, addr64(p(0), p(1)), p(2)),
-            op::LOAD_SH_REG_INDEX => self.load_pairs(Space::Sh, addr64(p(0), p(1)), p(2)),
-            op::LOAD_UCONFIG_REG => self.load_pairs(Space::Uc, addr64(p(0), p(1)), p(2)),
+            op::LOAD_CONTEXT_REG_INDEX => self.load_pairs(Space::Ctx, addr64(p(0), p(1)), p(2), Some((at, h))),
+            op::LOAD_SH_REG_INDEX => self.load_pairs(Space::Sh, addr64(p(0), p(1)), p(2), None),
+            op::LOAD_UCONFIG_REG => self.load_pairs(Space::Uc, addr64(p(0), p(1)), p(2), None),
             op::CLEAR_STATE => self.clear_context(),
             op::CONTEXT_CONTROL => {}
             op::PFP_SYNC_ME => obs::execution::note_disposition(obs::code::kind::SIDE_EFFECT, obs::code::disposition::NO_OP),
@@ -10863,11 +10870,14 @@ impl Cp {
     }
 
     /// Our indirect register packets: memory holds `n` {offset, value} pairs.
-    fn load_pairs(&mut self, space: Space, a: u64, n: u32) {
+    fn load_pairs(&mut self, space: Space, a: u64, n: u32, packet: Option<(u64, u32)>) {
+        let mut trace = packet.and_then(|(at, header)|
+            super::native_pass::pair_trace::Read::begin(at, header, a, n, self.compute));
         if n == 0 {
             return;
         }
         if !valid(a, 8 * n as u64) {
+            if let Some(trace) = trace { trace.unreadable(); }
             crate::error!("gpu[{}]: register pairs at {a:#x} ({n}) outside guest memory", self.name);
             return;
         }
@@ -10877,24 +10887,34 @@ impl Cp {
         if super::flipw::on() {
             super::flipw::read(super::flipw::K_REGS, a, 8 * n as u64, false, None);
         }
-        let Some(census) = self.setter_packet(space) else {
+        let census = self.setter_packet(space);
+        if let Some(trace) = &mut trace {
+            for i in 0..n as u64 {
+                let (o, v) = unsafe { (rd32(a + 8 * i), rd32(a + 8 * i + 4)) };
+                trace.pair(i as usize, o, v);
+                let register = o & 0xFFFF;
+                if let Some(census) = &census { census.write(space, register, v); }
+                self.set_reg(space, register, v);
+            }
+        } else if let Some(census) = census {
+            for i in 0..n as u64 {
+                let (o, v) = unsafe { (rd32(a + 8 * i), rd32(a + 8 * i + 4)) };
+                let register = o & 0xFFFF;
+                census.write(space, register, v);
+                self.set_reg(space, register, v);
+            }
+        } else {
             for i in 0..n as u64 {
                 let (o, v) = unsafe { (rd32(a + 8 * i), rd32(a + 8 * i + 4)) };
                 self.set_reg(space, o & 0xFFFF, v);
             }
-            return;
-        };
-        for i in 0..n as u64 {
-            let (o, v) = unsafe { (rd32(a + 8 * i), rd32(a + 8 * i + 4)) };
-            let register = o & 0xFFFF;
-            census.write(space, register, v);
-            self.set_reg(space, register, v);
         }
+        if let Some(trace) = trace { trace.finish(); }
     }
 
     #[cfg(test)]
     pub(in crate::gpu) fn load_context_pairs_fixture(&mut self, address: u64) {
-        self.load_pairs(Space::Ctx, address, 1);
+        self.load_pairs(Space::Ctx, address, 1, None);
     }
 
     fn write_data(&mut self, n: u64, p: &dyn Fn(u64) -> u32) {

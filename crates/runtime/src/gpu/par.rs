@@ -158,6 +158,7 @@ pub struct Run {
     pub(super) handover_bounds: bool,
     pub(super) native_origin: Option<super::native_pass::span::Invocation>,
     pub(super) packet_origin: Option<super::native_pass::packet::WorkerCapture>,
+    pub(super) pair_trace: Option<super::native_pass::pair_trace::Origin>,
     /// The planner's existing command indices, also used by main to fold recording costs.
     pub(super) firsts: Vec<usize>,
     pub(super) n: usize,
@@ -616,6 +617,7 @@ impl Run {
             handover_bounds: false,
             native_origin: None,
             packet_origin: None,
+            pair_trace: None,
             firsts: Vec::new(),
             n: 0,
             chunks: chunks.into_iter().map(|(s, a, b)| (Mutex::new(Some(s)), a, b)).collect(),

@@ -109,6 +109,8 @@ pub fn replaying() -> bool {
     REPLAYING.load(Ordering::Relaxed)
 }
 
+pub(super) fn retaining_submissions() -> bool { ACTIVE.load(Ordering::Relaxed) }
+
 /// The title's submission path: waits while the replay holds the title.
 pub fn hold() {
     if !ACTIVE.load(Ordering::Relaxed) {

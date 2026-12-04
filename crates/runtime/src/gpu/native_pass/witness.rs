@@ -812,12 +812,21 @@ impl Batch {
     }
 
     pub(in crate::gpu) fn record(slot: &mut Option<Self>, value: impl FnOnce() -> DrawEvidence) {
+        use super::packet::DrawRecord;
         let mut value = Some(value);
-        let packet_draw = super::packet::lower_active().then(|| {
-            let draw = value.take().unwrap()();
-            if let Some(receipt) = super::packet::compare_draw(draw) { Self::attach_c3(slot, receipt); }
-            draw
-        });
+        let packet_draw = match super::packet::draw_record() {
+            DrawRecord::None => None,
+            DrawRecord::Compare => {
+                let draw = value.take().unwrap()();
+                if let Some(receipt) = super::packet::compare_draw(draw) { Self::attach_c3(slot, receipt); }
+                Some(draw)
+            }
+            DrawRecord::Retry(receipt) => {
+                let draw = value.take().unwrap()();
+                Self::attach_c3(slot, receipt.with_retry_clear(draw.clear_substitution));
+                Some(draw)
+            }
+        };
         if !recording_packets() {
             return;
         }

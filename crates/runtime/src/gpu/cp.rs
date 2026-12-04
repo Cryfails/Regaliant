@@ -10255,10 +10255,14 @@ impl Cp {
             super::native_pass::packet::begin_draw(at, !self.main_gfx, || self.chunk_cmds as usize)
         } else { (None, BeginRoute::Old) };
         let a7 = Self::a7_indexed_draw::<A7>(opcode, super::native_pass::direct::capture::enabled);
-        let _capture = if a7 && _packet.is_some() {
+        let _capture = if a7 && _packet.is_some() && c2_route != BeginRoute::RetryOld {
             super::native_pass::direct::capture::CaptureScope::for_draw(at, self)
         } else { None };
-        let c2_end = match c2_route { BeginRoute::Old => 0, BeginRoute::Decide => to, BeginRoute::Replay => u64::MAX };
+        let c2_end = match c2_route {
+            BeginRoute::Old | BeginRoute::RetryOld => 0,
+            BeginRoute::Decide => to,
+            BeginRoute::Replay => u64::MAX,
+        };
         if !obs::history(obs::group::LOWER) {
             return self.oldcore_packet_body(gate, opcode, h, at, n, p, a7, c2_end);
         }

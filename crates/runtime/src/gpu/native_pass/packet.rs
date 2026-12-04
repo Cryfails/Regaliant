@@ -4151,13 +4151,18 @@ thread_local! {
     static LOWER: std::cell::Cell<Option<Lower>> = const { std::cell::Cell::new(None) };
 }
 
-pub(in crate::gpu) struct DrawScope(Option<Lower>, bool, Option<Arc<c3::Score>>);
+pub(in crate::gpu) struct DrawScope {
+    previous: Option<Lower>,
+    rres: bool,
+    attempt: Option<Arc<c3::Score>>,
+    _retry: Option<c3::RetryScope>,
+}
 
 impl Drop for DrawScope {
     fn drop(&mut self) {
-        let lower = LOWER.with(|lower| lower.replace(self.0));
-        if self.1 && let Some(lower) = lower { super::rres_w::finish_member(lower.at); }
-        if let Some(score) = &self.2 { score.end_attempt(lower.is_some_and(|lower| lower.c3_recorded), epoch()); }
+        let lower = LOWER.with(|lower| lower.replace(self.previous));
+        if self.rres && let Some(lower) = lower { super::rres_w::finish_member(lower.at); }
+        if let Some(score) = &self.attempt { score.end_attempt(lower.is_some_and(|lower| lower.c3_recorded), epoch()); }
         if lower.is_some_and(|lower| !lower.compared) && epoch() != 0 {
             CURRENT.with_borrow(|current| current.note(ReachEvent::ScopeUnconsumed));
         }
@@ -4165,14 +4170,19 @@ impl Drop for DrawScope {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::gpu) enum BeginRoute { Old, Decide, Replay }
+pub(in crate::gpu) enum BeginRoute { Old, Decide, Replay, RetryOld }
 
 pub(in crate::gpu) fn begin_draw(at: u64, worker: bool, command: impl FnOnce() -> usize) -> (Option<DrawScope>, BeginRoute) {
     let settings = ACTIVE.load(Relaxed);
     let active = settings & WINDOW_BITS;
-    if settings & C3_RETAINED != 0 && CURRENT.with_borrow(|current| {
-        current.origin.as_ref().is_some_and(|origin| c3::prior_claim(origin, at).is_some())
+    if settings & C3_RETAINED != 0 && let Some(retry) = CURRENT.with_borrow(|current| {
+        Some(c3::prior_claim(current.origin.as_ref()?, at)?.begin_retry())
     }) {
+        if let Some(retry) = retry {
+            let previous = LOWER.with(|lower| lower.replace(None));
+            return (Some(DrawScope { previous, rres: false, attempt: None, _retry: Some(retry) }),
+                BeginRoute::RetryOld);
+        }
         return (None, BeginRoute::Replay);
     }
     if active == 0 { return (None, BeginRoute::Old); }
@@ -4193,7 +4203,8 @@ pub(in crate::gpu) fn begin_draw(at: u64, worker: bool, command: impl FnOnce() -
             decoded: None,
             preset_epoch: if unconsumed && settings & K2_PRESET != 0 { active } else { 0 }, preset_draw: None, bind: [Bind::Absent; 2], configured_depth: None, viewport: None,
             scissor: None, clip: None, first, c3: c3_old, c3_recorded: false };
-        DrawScope(LOWER.with(|lower| lower.replace(Some(current))), settings & RRES_W != 0, attempt)
+        DrawScope { previous: LOWER.with(|lower| lower.replace(Some(current))),
+            rres: settings & RRES_W != 0, attempt, _retry: None }
     });
     drop(cost);
 
@@ -4244,6 +4255,19 @@ pub(super) fn rres_matched_members() -> u64 {
 
 pub(in crate::gpu) fn lower_active() -> bool {
     epoch() != 0 && LOWER.with(|lower| lower.get().is_some())
+}
+
+pub(super) enum DrawRecord { None, Compare, Retry(c3::Receipt) }
+
+pub(super) fn draw_record() -> DrawRecord {
+    let settings = ACTIVE.load(Relaxed);
+    if settings & WINDOW_BITS != 0 && LOWER.with(|lower| lower.get().is_some()) {
+        return DrawRecord::Compare;
+    }
+    if settings & C3_RETAINED != 0 && let Some(retry) = c3::take_retry() {
+        return DrawRecord::Retry(retry);
+    }
+    DrawRecord::None
 }
 
 pub(in crate::gpu) fn operands(value: IndirectOperands, initiator: u32) {
@@ -5896,6 +5920,56 @@ mod tests {
         assert!(out.contains("old_clears_kept=1"));
         assert!(out.contains("receipts_pending=0 receipts_lost=0 verdict=fail"));
         assert!(report(&newer).contains("members_native=0 members_old=0"));
+    }
+
+    #[test]
+    fn c3_discarded_native_draw_retries_once_through_the_old_core() {
+        use crate::gpu::native_pass::witness::{Batch as WitnessBatch, BatchDisposition};
+        let pool = Arc::new(Pool::new());
+        let score = Arc::new(c3::Score::new(FIXTURE_EPOCH, c3::Mode::Native));
+        let mut pending = PendingBatch { c3: Some(Arc::clone(&score)), ..Default::default() };
+        let at = 0x1000;
+        let id = add_worker_walk_with_admission(&pool, &mut pending, 1, at, 1, Some(Ok(())));
+        let batch = pending.publish(&pool);
+        let mut origin = fixture_origin(&batch);
+        origin.replay = true;
+        let owner = &origin.batch;
+        let walk = unsafe { (*pool.slots[id].walk.get()).assume_init_ref() };
+        let hint = DrawHint { owner: Arc::as_ptr(owner) as usize, slot: id, member: 0,
+            serial: walk.serial, epoch: walk.epoch, handle: 0 };
+        assert!(claim_native(&pool.view(walk).member(0).unwrap().consumed));
+        let part = Arc::new(c3::NativePartReceipt::new(super::super::direct::part::Tag {
+            slot: id, serial: walk.serial, recording: 1,
+        }));
+        let mut native = None;
+        WitnessBatch::attach_c3(&mut native, c3::Receipt::new(owner, hint, c3::Execution::Native(part)).unwrap());
+        let origin_guard = enter_origin(Some(origin));
+        assert_eq!(begin_draw(at, false, || 0).1, BeginRoute::Replay, "pending native receipt");
+        native.as_ref().unwrap().settle(BatchDisposition::Discarded);
+
+        // A stopped old recorder never reached the witness for this DRAW.
+        let (stopped, route) = begin_draw(at, true, || 0);
+        assert_eq!(route, BeginRoute::RetryOld, "confirmed native discard must use the old core");
+        drop(stopped);
+
+        let mut calls = 0;
+        let mut old = None;
+        for submit in [false, true, false] {
+            let (_scope, route) = begin_draw(at, false, || 0);
+            if route == BeginRoute::RetryOld {
+                calls += 1;
+                WitnessBatch::record(&mut old, || DrawEvidence::cached(None));
+            }
+            if submit { old.as_ref().expect("old draw receipt").settle(BatchDisposition::Submitted); }
+        }
+        assert_eq!(calls, 1);
+        drop((origin_guard, old, native, batch));
+        let mut out = String::new();
+        c3::render(&mut out, "N", Some(6), 1, 0.0, &score, &pool);
+        assert!(out.contains("members_native=0 members_old=1 members_kept=1"));
+        assert!(out.contains("owned_unexecuted=0"));
+        assert!(out.contains("double_claims=0 old_draw_in_owned=0 old_draw_after_discard=1"));
+        assert!(out.contains("receipts_pending=0 receipts_lost=0"));
     }
 
     #[test]

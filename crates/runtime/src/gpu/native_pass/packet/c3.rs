@@ -288,6 +288,7 @@ impl Score {
 const OLD_KEPT: u8 = 1;
 const NATIVE_SUBMITTED: u8 = 2;
 const NATIVE_DISCARDED: u8 = 4;
+const OLD_RETRY_PENDING: u8 = 8;
 const RECEIPT_CAP: u64 = 131_072;
 
 pub(in crate::gpu::native_pass) struct Receipt {
@@ -306,7 +307,7 @@ impl NativePartReceipt {
     pub(super) fn new(tag: Tag) -> Self { Self { tag, kept: AtomicBool::new(false) } }
 }
 
-pub(super) enum Execution { Old(bool), Native(Arc<NativePartReceipt>) }
+pub(super) enum Execution { Old(bool), Native(Arc<NativePartReceipt>), DiscardedRetry(bool) }
 
 impl Receipt {
     pub(super) fn new(owner: &Arc<BatchOwner>, hint: DrawHint, kind: Execution) -> Option<Self> {
@@ -323,10 +324,17 @@ impl Receipt {
         Some(Self { owner: Arc::clone(owner), hint, kind, terminal: AtomicBool::new(false) })
     }
 
+    pub(in crate::gpu::native_pass) fn with_retry_clear(mut self, clear: bool) -> Self {
+        self.kind = Execution::DiscardedRetry(clear);
+        self
+    }
+
     pub(in crate::gpu::native_pass) fn settle(&self, disposition: super::super::witness::BatchDisposition) {
         use super::super::witness::BatchDisposition::{Submitted, Discarded, Failed};
         if self.terminal.swap(true, AcqRel) { return; }
         let score = self.owner.c3.as_ref().unwrap();
+        let retry = matches!(self.kind, Execution::DiscardedRetry(_));
+        let outstanding = if retry { &score.attempts } else { &score.pending };
         let pool = &self.owner.pool;
         let slot = &pool.slots[self.hint.slot];
         // The receipt's Arc pins the published slot and its initialized chain.
@@ -334,12 +342,18 @@ impl Receipt {
         let member = pool.view(walk).member(self.hint.member);
         let Some(member) = member.filter(|_| walk.serial == self.hint.serial && walk.epoch == self.hint.epoch) else {
             score.lost_receipt();
-            score.pending.fetch_sub(1, Release);
+            outstanding.fetch_sub(1, Release);
             return;
         };
         match (&self.kind, disposition) {
-            (Execution::Old(clear), Submitted) => {
-                let prior = member.c3_outcome.fetch_or(OLD_KEPT, AcqRel);
+            (Execution::Old(clear) | Execution::DiscardedRetry(clear), Submitted) => {
+                let prior = if retry {
+                    member.c3_outcome.fetch_update(AcqRel, Acquire, |state| {
+                        Some((state | OLD_KEPT) & !OLD_RETRY_PENDING)
+                    }).unwrap()
+                } else {
+                    member.c3_outcome.fetch_or(OLD_KEPT, AcqRel)
+                };
                 if prior & OLD_KEPT != 0 { score.both.fetch_add(1, Relaxed); }
                 if prior & NATIVE_SUBMITTED != 0 { score.old_draw_in_owned.fetch_add(1, Relaxed); }
                 if prior & NATIVE_DISCARDED != 0 { score.old_draw_after_discard.fetch_add(1, Relaxed); }
@@ -357,9 +371,12 @@ impl Receipt {
                 if prior & OLD_KEPT != 0 { score.old_draw_after_discard.fetch_add(1, Relaxed); }
             }
             (_, Failed) => { score.lost.fetch_add(1, Relaxed); }
+            (Execution::DiscardedRetry(_), Discarded) => {
+                member.c3_outcome.fetch_and(!OLD_RETRY_PENDING, AcqRel);
+            }
             (Execution::Old(_), Discarded) => {}
         }
-        score.pending.fetch_sub(1, Release);
+        outstanding.fetch_sub(1, Release);
     }
 }
 
@@ -386,7 +403,47 @@ pub(super) fn fold_walk(score: &Score, view: MemberView<'_>, acceptance: Accepta
     }
 }
 
-pub(super) fn prior_claim(origin: &Origin, at: u64) -> Option<u8> {
+pub(super) struct PriorClaim<'a> {
+    owner: &'a Arc<BatchOwner>,
+    member: &'a Member,
+    hint: DrawHint,
+}
+
+thread_local! {
+    static RETRY: Cell<Option<Receipt>> = const { Cell::new(None) };
+}
+
+pub(super) struct RetryScope(Option<Receipt>);
+
+impl Drop for RetryScope {
+    fn drop(&mut self) {
+        if let Some(unrecorded) = RETRY.with(|slot| slot.replace(self.0.take())) {
+            // A stopped or skipped old DRAW left no command in its recording.
+            unrecorded.settle(super::super::witness::BatchDisposition::Discarded);
+        }
+    }
+}
+
+pub(super) fn take_retry() -> Option<Receipt> { RETRY.with(Cell::take) }
+
+impl PriorClaim<'_> {
+    pub(super) fn begin_retry(self) -> Option<RetryScope> {
+        let score = self.owner.c3.as_ref()?;
+        self.member.c3_outcome.fetch_update(AcqRel, Acquire, |state| {
+            let blocked = NATIVE_SUBMITTED | OLD_RETRY_PENDING | OLD_KEPT;
+            (state & (NATIVE_DISCARDED | blocked) == NATIVE_DISCARDED)
+                .then_some(state | OLD_RETRY_PENDING)
+        }).ok()?;
+        // This claim already belongs to the original window. Its outstanding
+        // attempt follows the receipt through submission or discard.
+        score.attempts.fetch_add(1, AcqRel);
+        let receipt = Receipt { owner: Arc::clone(self.owner), hint: self.hint,
+            kind: Execution::DiscardedRetry(false), terminal: AtomicBool::new(false) };
+        Some(RetryScope(RETRY.with(|slot| slot.replace(Some(receipt)))))
+    }
+}
+
+pub(super) fn prior_claim(origin: &Origin, at: u64) -> Option<PriorClaim<'_>> {
     let owner = &origin.batch;
     if !owner.candidate { return None; }
     let mut next = Some(owner.first);
@@ -399,13 +456,16 @@ pub(super) fn prior_claim(origin: &Origin, at: u64) -> Option<u8> {
         let walk = unsafe { (*slot.walk.get()).assume_init_ref() };
         let view = owner.pool.view(walk);
         let index = view.find_draw_by_key(at, || {}).ok()?;
-        let member = view.member(index)?;
+        let handle = view.handle(index)?;
+        let member = unsafe { view.physical(handle) };
         if member.consumed.load(Acquire) & MEMBER_NATIVE != 0 {
             if let Some(score) = &owner.c3 {
                 score.replay.fetch_add(1, Relaxed);
                 if !origin.replay { score.both.fetch_add(1, Relaxed); }
             }
-            return Some(member.c3_outcome.load(Acquire));
+            let hint = DrawHint { owner: Arc::as_ptr(owner) as usize, slot: reference.get() - 1,
+                member: index, serial: walk.serial, epoch: walk.epoch, handle: handle + 1 };
+            return Some(PriorClaim { owner, member, hint });
         }
     }
     None

@@ -681,6 +681,15 @@ pub(super) fn tallies_complete(epoch: u64) -> bool {
     POOL.get().is_none_or(|pool| pool.totals.tallies_complete(epoch))
 }
 
+pub(super) fn capture_viewport_cut(epoch: u64, last: bool) {
+    let active = ACTIVE.load(Acquire);
+    if active & WINDOW_BITS == epoch && active & VIEWPORT_BIND != 0
+        && let Some(pool) = POOL.get()
+    {
+        pool.viewport_binds.capture_cut(epoch, last);
+    }
+}
+
 fn epoch() -> u64 { ACTIVE.load(Relaxed) & WINDOW_BITS }
 
 pub(in crate::gpu) fn active() -> bool { epoch() != 0 }
@@ -5523,7 +5532,7 @@ fn render_e1(pool: &Pool, label: &str, out: &mut String) {
     out.push('\n');
 }
 
-pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, comparison: &str, clean: bool) {
+pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, comparison: &str, clean: bool, epoch: u64) {
     let Some(pool) = POOL.get() else { return; };
     let totals = &pool.totals;
     let load = |a: &AtomicU64| a.load(Relaxed);
@@ -5566,7 +5575,8 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, compariso
     if lane_7b & CLIP_CHECK != 0 { pool.clip_checks.render(out, label, &view, lane_7b & CLIP_HOOKS != 0); }
     if lane_7b & CLIP_HOOKS != 0 { pool.clip_checks.render_hooks(out, label); }
     if lane_7b & VIEWPORT_BIND != 0 {
-        pool.viewport_binds.render(out, label, &view, witness_b.then(|| pool.view.viewport_counts()));
+        pool.viewport_binds.render(out, label, &view, witness_b.then(|| pool.view.viewport_counts()),
+            viewport_bind::window_events(epoch));
     }
     if matches!(label, "W" | "W0") { totals.rres_owner.render(out, label, &view); }
     let _ = write!(out, "NPASS PACKET label={label} view={view} walks_opened={walks_opened} walks_sealed={walks_sealed} walks_fully_readable={walks_fully_readable} walks_fully_verified={walks_fully_verified} handed_over_readable_share={handed_over_readable_share:.6} walks_empty={walks_empty} members={members} members_sampled={members_sampled} members_readable={members_readable} readable_share={share_total:.6} unmatched={walks_unmatched} freed_unconsumed={freed_unconsumed} settled_equal={settled_equal} settled_different={settled_different} pass_slot_missing={pass_slot_missing} setup_dropped={setup_dropped} caller_rva_top={caller_rva_top:#x}");
@@ -6164,7 +6174,7 @@ mod tests {
         assert_eq!(check(reaching_pass(PassSlot { valid: 0, ..pass }, true, pass.encoder)).viewport, ViewportProof::Refused);
         assert_eq!(check(reaching_pass(PassSlot { bind_rva: 0xa112d9, ..pass }, true, pass.encoder)).viewport, ViewportProof::OutsideFamily);
         let mut out = String::new();
-        pool.viewport_binds.render(&mut out, "K2", "6", None);
+        pool.viewport_binds.render(&mut out, "K2", "6", None, Default::default());
         assert!(out.contains(" reason=viewport_pass_encoder_mismatch count=1 "), "{out}");
         assert!(out.contains(" reason=viewport_pass_unread count=1 "), "{out}");
     }
@@ -6183,6 +6193,107 @@ mod tests {
             assert!(armed.contains(" z_half=unavailable\n"), "{armed}");
             assert!(armed.contains(" reason=viewport_witness_differs count=unavailable "), "{armed}");
         });
+    }
+
+    #[test]
+    fn lane_7b_vpwin_counts_only_between_first_and_last() {
+        e1_test("lane_7b_vpwin_counts_only_between_first_and_last", |f| {
+            let (first, last) = viewport_test_window(false);
+            let events = || {
+                for caller in [SPOT, CASCADE, 0xa112d9, 0x1234] {
+                    for emitted in [true, false] {
+                        viewport_test_bind(f, caller, emitted);
+                    }
+                }
+                viewport_test_emit(f, viewport_bind::BOUND, f.encoder + 8);
+                viewport_test_emit(f, 0x91207a, f.encoder);
+            };
+            events();
+            super::super::report::capture_cut(first - 1);
+            events();
+            super::super::report::capture_cut(first);
+            events();
+            viewport_test_emit(f, viewport_bind::BOUND, f.encoder + 8);
+            super::super::report::capture_cut(last - 1);
+            viewport_test_bind(f, SPOT, true);
+            super::super::report::capture_cut(last);
+            events();
+            super::super::report::capture_cut(last + 1);
+            events();
+            assert_eq!(e1_counts(&f.report("K2"), "NPASS PACKET_VIEWPORT ", &[
+                "binds", "emitted", "skipped", "unseen", "spot_emitted", "spot_skipped",
+                "cascade_emitted", "cascade_skipped", "prologue_emitted", "prologue_skipped",
+                "other_emitted", "other_skipped", "emit_hits", "emit_other_caller", "emit_unmatched",
+            ]), [9, 5, 4, 0, 2, 1, 1, 1, 1, 1, 1, 1, 8, 1, 2]);
+        });
+    }
+
+    #[test]
+    fn lane_7b_vpwin_warmup_bind_reaches_first_scored_draw() {
+        e1_test("lane_7b_vpwin_warmup_bind_reaches_first_scored_draw", |f| {
+            let (first, last) = viewport_test_window(false);
+            viewport_test_bind(f, CASCADE, true);
+            super::super::report::capture_cut(first);
+
+            f.visibility(1, 1);
+            let copy = |at, bytes: &mut [u8]| f.copy(at, bytes);
+            f.open(Memory::fixture(&copy));
+            let walk = f.open_walk();
+            assert_eq!(walk.values.pass.unwrap().bind_rva, CASCADE);
+            assert_eq!(walk.values.viewport, Some(ViewportOutcome::Emitted));
+            f.emit(f.draw, 0);
+            f.exit();
+            f.submit(f.draw);
+
+            super::super::report::capture_cut(last);
+            assert_eq!(e1_counts(&f.report("K2"), "NPASS PACKET_VIEWPORT ", &[
+                "binds", "emitted", "walks", "members", "bind_skipped", "bind_unseen",
+            ]), [0, 0, 1, 1, 0, 0]);
+        });
+    }
+
+    #[test]
+    fn lane_7b_vpwin_keeps_other_packet_rows_byte_equal() {
+        e1_test("lane_7b_vpwin_keeps_other_packet_rows_byte_equal", |f| {
+            let (first, last) = viewport_test_window(true);
+            viewport_test_bind(f, CASCADE, true);
+            viewport_test_emit(f, viewport_bind::BOUND, f.encoder + 8);
+            super::super::report::capture_cut(first);
+            viewport_test_bind(f, SPOT, false);
+            let before_last = f.report("K2");
+            super::super::report::capture_cut(last);
+            let after_last = f.report("K2");
+
+            let other_rows = |report: &str| report.split_inclusive('\n')
+                .filter(|line| !line.starts_with("NPASS PACKET_VIEWPORT label=K2 view="))
+                .collect::<String>();
+            assert_eq!(other_rows(&before_last), other_rows(&after_last));
+            assert_eq!(e1_counts(&after_last, "NPASS PACKET_LOSS label=K2 reason=viewport_emit_unmatched ", &[
+                "count",
+            ]), [1]);
+        });
+    }
+
+    fn viewport_test_window(clip_hooks: bool) -> (u64, u64) {
+        arm(FIXTURE_EPOCH, false, false, true, false, false, "K2", true, false, false,
+            None, clip_hooks.then_some(true), Some(true), clip_hooks);
+        let first = 3;
+        super::super::report::viewport_fixture_window(FIXTURE_EPOCH, first);
+        (first, first + super::super::report::LONG_INTERVALS as u64)
+    }
+
+    fn viewport_test_bind(f: &E1Fixture, caller: u32, emitted: bool) {
+        let stack = f.base + 0xa000;
+        f.put(stack, &(f.base + u64::from(caller)).to_le_bytes());
+        capture_setup(BIND, f.encoder, f.base + 0xa100, 0, Some(stack), None, FIXTURE_EPOCH);
+        if emitted { viewport_test_emit(f, viewport_bind::BOUND, f.encoder); }
+        capture_viewport_bound(f.encoder, FIXTURE_EPOCH);
+    }
+
+    fn viewport_test_emit(f: &E1Fixture, caller: u64, encoder: u64) {
+        let frame = f.base + 0xa200;
+        f.put(frame + 8, &(f.base + caller).to_le_bytes());
+        capture_viewport_emit(encoder, frame, FIXTURE_EPOCH);
     }
 
     #[test]
@@ -6232,7 +6343,7 @@ mod tests {
         emit(viewport_bind::BOUND, encoder, tag - 1);
         assert_eq!(outcome(), ViewportOutcome::Unseen);
         let mut out = String::new();
-        counts.render(&mut out, "K2", "6", Some((0, 0)));
+        counts.render(&mut out, "K2", "6", Some((0, 0)), counts.event_counts());
         assert!(out.contains("binds=5 emitted=1 skipped=3 unseen=1 spot_emitted=1 spot_skipped=0 cascade_emitted=0 cascade_skipped=1 prologue_emitted=0 prologue_skipped=1 other_emitted=0 other_skipped=1 emit_hits=4 emit_other_caller=1 emit_unmatched=2"), "{out}");
     }
 
@@ -6414,7 +6525,7 @@ mod tests {
         assert!(matches!(reaching_pass(prologue, true, pass.encoder), Err(Gap::PassSetup)));
         assert_eq!(lane_7b_match_proof(&pool, VIEWPORT_BIND, prologue).viewport, ViewportProof::OutsideFamily);
         let mut out = String::new();
-        pool.viewport_binds.render(&mut out, "K2", "6", Some((0, 0)));
+        pool.viewport_binds.render(&mut out, "K2", "6", Some((0, 0)), Default::default());
         assert_eq!(out.lines().next().unwrap(), "NPASS PACKET_VIEWPORT label=K2 view=6 binds=0 emitted=0 skipped=0 unseen=0 spot_emitted=0 spot_skipped=0 cascade_emitted=0 cascade_skipped=0 prologue_emitted=0 prologue_skipped=0 other_emitted=0 other_skipped=0 emit_hits=0 emit_other_caller=0 emit_unmatched=0 walks=4 walks_skipped=1 members=4 members_skipped=1 skipped_share=0.250000 bind_skipped=1 bind_unseen=1 witness_differs=0 image_mismatch=0 z_half=0");
         for (reason, count) in [(viewport_bind::BIND_SKIPPED, 1), (viewport_bind::BIND_UNSEEN, 1),
             ("viewport_witness_differs", 0), (viewport_bind::IMAGE_MISMATCH, 0), ("viewport_emit_unmatched", 0)]
@@ -6464,7 +6575,7 @@ mod tests {
         assert!(out.contains("NPASS PACKET_LOSS label=K2 reason=depth_clip_witness_differs count=0 first_address=0x0"), "{out}");
         assert!(out.contains("NPASS PACKET_LOSS label=K2 reason=depth_clip_image_mismatch count=2 first_address=0x0"), "{out}");
         out.clear();
-        pool.viewport_binds.render(&mut out, "K2", "6", Some((0, 0)));
+        pool.viewport_binds.render(&mut out, "K2", "6", Some((0, 0)), Default::default());
         assert!(out.contains("NPASS PACKET_LOSS label=K2 reason=viewport_image_mismatch count=2 first_address=0x0"), "{out}");
     }
 
@@ -9197,7 +9308,7 @@ mod tests {
 
         fn report(&self, label: &str) -> String {
             let mut report = String::new();
-            render(&mut report, label, None, "", true);
+            render(&mut report, label, None, "", true, FIXTURE_EPOCH);
             report
         }
     }
@@ -9651,7 +9762,7 @@ mod tests {
             assert_eq!(chunk_fixture_counts(f, &["chunks_not_returned"]), [count.div_ceil(32) as u64]);
         }
         let mut report = String::new();
-        render(&mut report, "L", Some(6), "", true);
+        render(&mut report, "L", Some(6), "", true, FIXTURE_EPOCH);
         let n = count as u64;
         assert_eq!(e1_counts(&report, "NPASS PACKET ", &["members", "members_readable", "unmatched", "settled_equal"]), [n, n, 0, n]);
         assert_eq!(e1_counts(&report, "NPASS PACKET_MATCH ", &["matched", "handed_over"]), [1, n]);

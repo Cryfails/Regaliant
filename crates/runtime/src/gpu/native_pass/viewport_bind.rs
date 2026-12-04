@@ -1,5 +1,8 @@
 use std::fmt::Write as _;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+use crate::gpu::flightrec::MeasurementSlot;
 
 use super::sites::{Abi, Fingerprint, Handler, Site, Sites};
 
@@ -61,6 +64,19 @@ pub(in crate::gpu::native_pass) enum WalkBind {
     PassUnread,
 }
 
+const EVENT_FIELDS: usize = 12;
+type EventCounts = [u64; EVENT_FIELDS];
+// Key both acceptance cuts by arm epoch so a partial window cannot reuse an old edge.
+static EVENT_CUTS: OnceLock<[MeasurementSlot<EVENT_FIELDS>; 2]> = OnceLock::new();
+
+pub(in crate::gpu::native_pass) fn window_events(epoch: u64) -> EventCounts {
+    EVENT_CUTS.get()
+        .and_then(|[first, last]| first.read(epoch).zip(last.read(epoch)))
+        .map_or_else(EventCounts::default, |(first, last)| {
+            std::array::from_fn(|i| last[i].saturating_sub(first[i]))
+        })
+}
+
 #[derive(Default)]
 pub(in crate::gpu::native_pass) struct Counts {
     pub(in crate::gpu::native_pass) binds: AtomicU64,
@@ -81,6 +97,7 @@ pub(in crate::gpu::native_pass) struct Counts {
 
 impl Counts {
     pub(in crate::gpu::native_pass) fn reset(&self) {
+        EVENT_CUTS.get_or_init(|| std::array::from_fn(|_| MeasurementSlot::new()));
         for count in self.outcomes.iter().flatten().chain([
             &self.binds, &self.emit_hits, &self.emit_other_caller, &self.emit_unmatched,
             &self.walks, &self.walks_skipped, &self.members, &self.members_skipped,
@@ -88,6 +105,24 @@ impl Counts {
         ]) {
             count.store(0, Relaxed);
         }
+    }
+
+    pub(in crate::gpu::native_pass) fn capture_cut(&self, epoch: u64, last: bool) {
+        if let Some(cuts) = EVENT_CUTS.get() {
+            cuts[usize::from(last)].write(epoch, self.event_counts());
+        }
+    }
+
+    pub(in crate::gpu::native_pass) fn event_counts(&self) -> EventCounts {
+        let mut counts = [0; EVENT_FIELDS];
+        counts[..4].copy_from_slice(&[
+            self.binds.load(Relaxed), self.emit_hits.load(Relaxed),
+            self.emit_other_caller.load(Relaxed), self.emit_unmatched.load(Relaxed),
+        ]);
+        for (sample, count) in counts[4..].iter_mut().zip(self.outcomes.iter().flatten()) {
+            *sample = count.load(Relaxed);
+        }
+        counts
     }
 
     pub(in crate::gpu::native_pass) fn from_bind(&self, caller: Option<u64>) -> bool {
@@ -148,19 +183,15 @@ impl Counts {
     }
 
     pub(in crate::gpu::native_pass) fn render(
-        &self, out: &mut String, label: &str, view: &str, witness: Option<(u64, u64)>,
+        &self, out: &mut String, label: &str, view: &str, witness: Option<(u64, u64)>, events: EventCounts,
     ) {
         let load = |count: &AtomicU64| count.load(Relaxed);
-        let binds = load(&self.binds);
-        let [[spot_emitted, spot_skipped], [cascade_emitted, cascade_skipped],
-            [prologue_emitted, prologue_skipped], [other_emitted, other_skipped]] =
-            self.outcomes.each_ref().map(|group| group.each_ref().map(load));
+        let [binds, emit_hits, emit_other_caller, emit_unmatched, spot_emitted, spot_skipped,
+            cascade_emitted, cascade_skipped, prologue_emitted, prologue_skipped, other_emitted,
+            other_skipped] = events;
         let emitted = spot_emitted + cascade_emitted + prologue_emitted + other_emitted;
         let skipped = spot_skipped + cascade_skipped + prologue_skipped + other_skipped;
         let unseen = binds.saturating_sub(emitted + skipped);
-        let emit_hits = load(&self.emit_hits);
-        let emit_other_caller = load(&self.emit_other_caller);
-        let emit_unmatched = load(&self.emit_unmatched);
         let walks = load(&self.walks);
         let walks_skipped = load(&self.walks_skipped);
         let members = load(&self.members);
@@ -179,7 +210,7 @@ impl Counts {
             (BIND_SKIPPED, walks_skipped), (BIND_UNSEEN, bind_unseen),
             (PASS_ENCODER_MISMATCH, load(&self.pass_encoder_mismatch)),
             (PASS_UNREAD, load(&self.pass_unread)), (IMAGE_MISMATCH, image_mismatch),
-            ("viewport_emit_unmatched", emit_unmatched),
+            ("viewport_emit_unmatched", load(&self.emit_unmatched)),
         ] {
             render_refusal(out, label, reason, count);
         }

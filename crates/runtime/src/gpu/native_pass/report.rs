@@ -720,6 +720,14 @@ pub(super) fn score_fixture_entry(epoch: u64) {
     EPOCH.store(epoch, Ordering::Release);
 }
 
+#[cfg(test)]
+pub(super) fn viewport_fixture_window(epoch: u64, first: u64) {
+    CUTS.get_or_init(|| (0..CUT_SLOTS).map(|_| flightrec::MeasurementSlot::new()).collect());
+    FIRST.store(first, Ordering::Relaxed);
+    LAST.store(first + LONG_INTERVALS as u64, Ordering::Relaxed);
+    EPOCH.store(epoch, Ordering::Release);
+}
+
 pub(super) fn oldcore_sample(epoch: u64) -> Option<(usize, std::sync::Arc<oldcore::Counters>)> {
     if !oldcore::armed(epoch) { return None; }
     let flip = flightrec::accepted_sequence().checked_sub(FIRST.load(Ordering::Relaxed))?;
@@ -875,6 +883,7 @@ pub(in crate::gpu) fn capture_cut(sequence: u64) {
         readers::proof::cut(epoch & EPOCH_NUMBER, sequence);
     }
     if last != 0 && (sequence == first || sequence == last) {
+        super::packet::capture_viewport_cut(epoch & EPOCH_NUMBER, sequence == last);
         readers::capture_registration(epoch & EPOCH_NUMBER, sequence == last);
     }
     if sequence == last {
@@ -1240,7 +1249,7 @@ impl Window {
         if packet_label(self.label) {
             let clean = self.reader_capture && complete && walk_complete
                 && !out.lines().any(|line| line.starts_with("NPASS READER_LOSS "));
-            super::packet::render(&mut out, self.label, self.options.view, &comparison, clean);
+            super::packet::render(&mut out, self.label, self.options.view, &comparison, clean, self.epoch);
             if let Some(c3) = &self.c3 {
                 super::packet::render_c2w(&mut out, self.label, self.options.view, intervals, self.pair_ticks, Some(c3));
                 super::packet::render_c3(&mut out, self.label, self.options.view, intervals, self.pair_ticks, c3);

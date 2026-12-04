@@ -53,6 +53,15 @@ static PUBLISHED: parking_lot::RwLock<Option<(u64, Arc<Counters>)>> =
     parking_lot::RwLock::new(None);
 static CUT_CPU: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static CUT_ARMED: AtomicBool = AtomicBool::new(false);
+// OLDCORE_FAIL (`npass arm T ... oldcore_fail=1`): why each unemitted attempt stopped.
+static FAIL: AtomicBool = AtomicBool::new(false);
+// Stop classes, indexed by `Attempt::stop`. 0 is "never noted" and is not printed.
+const STOPS: usize = 6;
+const STOP_NONE: u8 = 1;
+const STOP_BUFFER_END: u8 = 2;
+const STOP_OWN_WRITES: u8 = 3;
+const STOP_STORAGE_IMAGE: u8 = 4;
+const STOP_OTHER: u8 = 5;
 #[derive(Default)]
 pub(super) struct Counters {
     captured: AtomicU64,
@@ -73,6 +82,8 @@ struct Measure {
     ticks: u64,
     replays: u64,
     failed: u64,
+    stops: [u64; STOPS],
+    in_stretch: u64,
     reached: [u64; SEGMENTS],
     samples: [u64; SEGMENTS],
     sample_ticks: [u64; SEGMENTS],
@@ -83,6 +94,8 @@ struct Rows {
     ticks: AtomicU64,
     replays: AtomicU64,
     failed: AtomicU64,
+    stops: [AtomicU64; STOPS],
+    in_stretch: AtomicU64,
     members: AtomicU64,
     discarded: AtomicU64,
     reached: [AtomicU64; SEGMENTS],
@@ -96,8 +109,10 @@ impl Rows {
             (&self.ticks, m.ticks),
             (&self.replays, m.replays),
             (&self.failed, m.failed),
+            (&self.in_stretch, m.in_stretch),
         ]
         .into_iter()
+        .chain(self.stops.iter().zip(m.stops))
         .chain(self.reached.iter().zip(m.reached))
         .chain(self.samples.iter().zip(m.samples))
         .chain(self.sample_ticks.iter().zip(m.sample_ticks))
@@ -120,7 +135,11 @@ pub(super) fn arm(epoch: u64, mode: Mode, meter_price: bool, counters: Option<&A
         super::span::GATE.fetch_or(super::span::OLDCORE_WALKS, Release);
     }
 }
+pub(super) fn arm_fail(on: bool) {
+    FAIL.store(on, Release);
+}
 pub(super) fn stop() {
+    FAIL.store(false, Release);
     if ACTIVE.swap(0, AcqRel) != 0 {
         *PUBLISHED.write() = None;
     }
@@ -266,6 +285,8 @@ struct Attempt {
     replay: bool,
     path: Path,
     emitted: bool,
+    stop: u8,
+    stretch: bool,
     sample: usize,
     reached: u8,
     started: u64,
@@ -280,7 +301,7 @@ thread_local! {
     static ATTEMPT: RefCell<Option<Attempt>> = const { RefCell::new(None) };
     static LOCAL_DIRTY: Cell<bool> = const { Cell::new(false) };
     static LOCAL: RefCell<Totals> = const { RefCell::new(Totals { counters: None, rows: [Measure {
-        attempts: 0, ticks: 0, replays: 0, failed: 0, reached: [0; SEGMENTS],
+        attempts: 0, ticks: 0, replays: 0, failed: 0, stops: [0; STOPS], in_stretch: 0, reached: [0; SEGMENTS],
         samples: [0; SEGMENTS], sample_ticks: [0; SEGMENTS],
     }; PATH_THREAD] }) };
     static IN_BODY: Cell<bool> = const { Cell::new(false) };
@@ -311,6 +332,8 @@ fn find(at: u64, main: bool, flags: u64) -> Option<Attempt> {
             replay: prior || origin.replay != 0,
             path: Path::Unknown,
             emitted: false,
+            stop: 0,
+            stretch: false,
             sample: issues.sample,
             reached: 0,
             started: 0,
@@ -374,6 +397,10 @@ fn measured<T>(attempt: Option<Attempt>, body: impl FnOnce() -> T) -> T {
             row.ticks += end.saturating_sub(start);
             row.replays += u64::from(a.replay);
             row.failed += u64::from(!a.emitted);
+            if !a.emitted && a.stop != 0 {
+                row.stops[a.stop as usize] += 1;
+                row.in_stretch += u64::from(a.stretch);
+            }
             if timed {
                 for segment in 0..SEGMENTS {
                     row.reached[segment] += u64::from(a.reached & (1 << segment) != 0);
@@ -447,6 +474,36 @@ pub(in crate::gpu) fn boundary(segment: Segment) {
             }
         }
         a.reached |= bit | 1 << Segment::Decode as usize;
+    });
+}
+
+/// OLDCORE_FAIL. Called by the CP after an old-core packet body returns. `what` gives the stop
+/// reason of the CP's executor (None: not stopped) and whether a stretch is open. Off: one Relaxed
+/// load, and `what` is not run.
+#[inline]
+pub(in crate::gpu) fn note_stop(what: impl FnOnce() -> (Option<&'static str>, bool)) {
+    if FAIL.load(Relaxed) {
+        note_stop_armed(what());
+    }
+}
+
+#[cold]
+fn note_stop_armed((why, stretch): (Option<&'static str>, bool)) {
+    if !IN_BODY.get() {
+        return;
+    }
+    let stop = match why {
+        None => STOP_NONE,
+        Some("buffer end") => STOP_BUFFER_END,
+        Some("reads own writes") => STOP_OWN_WRITES,
+        Some(why) if why.starts_with("storage image") => STOP_STORAGE_IMAGE,
+        Some(_) => STOP_OTHER,
+    };
+    ATTEMPT.with_borrow_mut(|slot| {
+        if let Some(a) = slot {
+            a.stop = stop;
+            a.stretch = stretch;
+        }
     });
 }
 
@@ -555,6 +612,7 @@ pub(super) fn render(
     correction_ticks: u64,
     price: &Price,
     counters: &Counters,
+    fail: bool,
 ) {
     let view = view.map_or_else(|| "unavailable".into(), |view| view.to_string());
     let mode_name = if mode == Mode::Timed {
@@ -692,6 +750,23 @@ pub(super) fn render(
             "NPASS OLDCORE_SUMMARY view={view} flips={flips} total_us_per_flip={total:.3} full_us_per_flip={full:.3} repeat_us_per_flip={repeat:.3} append_us_per_flip={append:.3} unknown_us_per_flip={unknown:.3} members_per_flip={per_flip:.3} meter_price_us_per_flip={estimate} meter_basis=INFERRED base_cpu_us_per_flip={base} match_cpu_us_per_flip={matched} timed_cpu_us_per_flip={timed}"
         );
     }
+    if fail {
+        // Main thread only (t = 1). The counts add up to its failed attempts, not its discarded ones.
+        let main = |f: &dyn Fn(&Rows) -> u64| (0..PATHS.len()).map(|p| f(at(p, 1))).sum::<u64>();
+        let stop = |code: u8| main(&|r| load(&r.stops[code as usize]));
+        let (not_stopped, buffer_end, reads_own_writes, storage_image, other) = (
+            stop(STOP_NONE),
+            stop(STOP_BUFFER_END),
+            stop(STOP_OWN_WRITES),
+            stop(STOP_STORAGE_IMAGE),
+            stop(STOP_OTHER),
+        );
+        let in_stretch = main(&|r| load(&r.in_stretch));
+        let _ = writeln!(
+            out,
+            "NPASS OLDCORE_FAIL label={label} view={view} thread=main not_stopped={not_stopped} buffer_end={buffer_end} reads_own_writes={reads_own_writes} storage_image={storage_image} other={other} in_stretch={in_stretch}"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -738,6 +813,7 @@ mod tests {
                 0,
                 &Price::default(),
                 counters,
+                false,
             );
             out
         };
@@ -913,5 +989,102 @@ mod tests {
         }
         assert_eq!(read(&next.rows[0].members), 0);
         assert_eq!(read(&next.rows[0].attempts), 0);
+    }
+
+    type Planned = (bool, Option<Path>, Option<(Option<&'static str>, bool)>);
+
+    /// Runs `attempts` (main thread, recorded path, what the CP reports after the body) in a
+    /// fresh window. Recorded main attempts are dropped unsubmitted, recorded worker attempts are
+    /// submitted.
+    fn render_fixture(epoch: u64, attempts: &[Planned], fail: bool) -> (Arc<Counters>, String) {
+        let counters = Arc::new(Counters::default());
+        arm_fail(fail);
+        arm(epoch, Mode::Match, false, Some(&counters));
+        for (i, &(main, path, stop)) in attempts.iter().enumerate() {
+            let at = 0x1000 + 0x100 * i as u64;
+            counters.issued();
+            let origin = span::oldcore_fixture_origin(epoch, at, 0, counters.clone());
+            let _guard = span::OriginGuard::worker(&origin);
+            let mut batch = None;
+            packet(DRAW_INDEX_INDIRECT, 4, at, main, || {
+                if let Some(path) = path {
+                    witness::Batch::record_old(&mut batch, path);
+                }
+                if let Some(stop) = stop {
+                    note_stop(|| stop);
+                }
+            });
+            if let (Some(batch), false) = (batch, main) {
+                batch.settle(witness::BatchDisposition::Submitted);
+            }
+        }
+        stop();
+        let mut out = String::new();
+        render(&mut out, "TM", Some(1), Mode::Match, 1, 0, &Price::default(), &counters, fail);
+        (counters, out)
+    }
+
+    #[test]
+    fn oldcore_render_rows_are_unchanged_by_the_fail_diag() {
+        if !in_isolated_process(concat!(
+            module_path!(),
+            "::oldcore_render_rows_are_unchanged_by_the_fail_diag"
+        )) {
+            return;
+        }
+        crate::gpu::native_pass::install_ready(None);
+        crate::hle::kernel::time::init();
+        // The rows the meter printed before OLDCORE_FAIL existed, for this fixture, as a length and
+        // an FNV-1a hash (captured from the tree at 11b24699).
+        let hash = |text: &str| {
+            text.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| {
+                (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+            })
+        };
+        let before: [Planned; 5] = [
+            (true, None, Some((Some("buffer end"), true))),
+            (true, None, Some((Some("reads own writes"), false))),
+            (false, None, Some((Some("storage image (first write)"), false))),
+            (false, Some(Path::Full), None),
+            (true, Some(Path::Repeat), None),
+        ];
+        let (_, out) = render_fixture(600, &before, false);
+        assert!(!out.contains("OLDCORE_FAIL"));
+        assert_eq!((out.len(), hash(&out)), (7420, 0x9b7a_e13a_5505_cfc7), "{out}");
+
+        // Armed, only the extra row appears. Every other row stays byte-equal.
+        let attempts: [Planned; 8] = [
+            (true, None, Some((Some("buffer end"), true))),
+            (true, None, Some((Some("reads own writes"), false))),
+            (true, None, Some((None, false))),
+            (true, None, Some((Some("storage image (first write)"), false))),
+            (true, None, Some((Some("held page"), true))),
+            (false, None, Some((Some("buffer end"), false))),
+            (false, Some(Path::Full), None),
+            (true, Some(Path::Repeat), None),
+        ];
+        let (_, off) = render_fixture(601, &attempts, false);
+        let (counters, on) = render_fixture(602, &attempts, true);
+        assert!(!off.contains("OLDCORE_FAIL"));
+        let (rest, row): (Vec<_>, Vec<_>) = on.lines().partition(|l| !l.contains("OLDCORE_FAIL"));
+        let rest = rest.into_iter().map(|l| format!("{l}
+")).collect::<String>();
+        assert_eq!(rest.replace("label=TM", ""), off.replace("label=TM", ""));
+        assert_eq!(
+            row,
+            ["NPASS OLDCORE_FAIL label=TM view=1 thread=main not_stopped=1 buffer_end=1 reads_own_writes=1 storage_image=1 other=1 in_stretch=2"]
+        );
+
+        // The counts add up to the main thread's failed attempts, not its discarded one.
+        let failed = |t: usize| -> u64 {
+            (0..PATHS.len()).map(|p| counters.rows[p * 2 + t].failed.load(Relaxed)).sum()
+        };
+        let noted: u64 = (0..PATHS.len())
+            .flat_map(|p| counters.rows[p * 2 + 1].stops[1..].iter())
+            .map(|n| n.load(Relaxed))
+            .sum();
+        assert_eq!((failed(1), noted), (5, 5));
+        let all = on.lines().find(|l| l.contains("OLDCORE_TIME") && l.contains(" path=all ")).unwrap();
+        assert!(all.contains(" failed_attempts=7 "), "5 main + 1 worker + 1 discarded: {all}");
     }
 }

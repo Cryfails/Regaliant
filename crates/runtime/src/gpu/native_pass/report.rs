@@ -307,7 +307,7 @@ impl ArmOptions {
         if self.c2w && (!c3_label(label) || self.legacy_reads) { return Err(USAGE); }
         if self.c2_fault != (label == "F") { return Err(USAGE); }
         if c3_label(label) && !(self.c2w && self.preset_hook) { return Err(USAGE); }
-        if self.c3_stop_trace && (label != "N" || self.site_timers) { return Err(USAGE); }
+        if self.c3_stop_trace && (!c3_label(label) || self.site_timers) { return Err(USAGE); }
         self.armed_ro_reads = packet_label(label) && !self.refuse_armed;
         let expected_mode = match label {
             "TM" => oldcore::Mode::Match, "T" => oldcore::Mode::Timed, _ => oldcore::Mode::Off,
@@ -331,7 +331,7 @@ impl ArmOptions {
         }
         if (level == 3 && intervals != SHORT_INTERVALS)
             || (self.lower_draw && !reader_capture) || (self.draw_sites && level != 1)
-            || (self.c3_stop_trace && intervals != 32)
+            || (self.c3_stop_trace && intervals != 32 && intervals != LONG_INTERVALS)
         {
             return Err(USAGE);
         }
@@ -354,15 +354,21 @@ fn s2_c2_census_arm_defaults_off_and_rejects_fault_arm_outside_f() {
 
 #[cfg(test)]
 #[test]
-fn c3_stop_trace_only_arms_for_n_32_without_site_timers() {
+fn c3_stop_trace_arms_for_n_u_f_at_32_or_128_without_site_timers() {
     let options = ArmOptions::parse(["native_emit=2", "preset_hook", "c3_stop_trace"]).unwrap();
+    let fault = ArmOptions::parse(["native_emit=4", "preset_hook", "c3_stop_trace"]).unwrap();
     assert!(!ArmOptions::default().c3_stop_trace);
-    let n = options.packet_options("N").unwrap();
-    assert!(n.validate(1, false, 32).is_ok());
-    assert!(n.validate(1, false, 128).is_err());
-    assert!(ArmOptions { site_timers: true, ..options }.packet_options("N").is_err());
-    for label in ["K", "K2", "U", "F"] {
-        assert!(options.packet_options(label).is_err());
+    for (label, options) in [("N", options), ("U", options), ("F", fault)] {
+        let armed = options.packet_options(label).unwrap();
+        assert!(armed.c3_stop_trace);
+        for intervals in [32, LONG_INTERVALS] {
+            assert!(armed.validate(1, false, intervals).is_ok(), "{label} {intervals}");
+        }
+        assert!(armed.validate(1, false, SHORT_INTERVALS).is_err(), "{label} 8");
+        assert!(ArmOptions { site_timers: true, ..options }.packet_options(label).is_err(), "{label} site_timers");
+    }
+    for label in ["K", "K2", "A", "T", "TM", "L"] {
+        assert!(options.packet_options(label).is_err(), "{label}");
     }
 }
 

@@ -3800,6 +3800,11 @@ pub(crate) fn queue_ids() -> Vec<u32> {
     QUEUES.lock().iter().map(|q| q.id).collect()
 }
 
+/// Each queue's newest submission sequence (its `submitted` count), for the clip stamp's arm.
+pub(crate) fn submitted_counts() -> Vec<(u32, u64)> {
+    QUEUES.lock().iter().map(|q| (q.id, q.submitted.load(Ordering::SeqCst))).collect()
+}
+
 /// Whether every queue has completed all the work queued to it.
 pub(crate) fn queues_idle() -> bool {
     QUEUES.lock().iter().all(|q| q.done.load(Ordering::SeqCst) >= q.submitted.load(Ordering::SeqCst))

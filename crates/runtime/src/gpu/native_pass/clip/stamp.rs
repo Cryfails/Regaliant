@@ -27,6 +27,9 @@
 //! Shader stores are not in the stream. Every draw and dispatch ordered before a lookup (in its entry, in the entries
 //! before it, in submissions not proven complete) is asked what it can write (`reach.rs`); unless every one is
 //! proven to write nothing the stamp can reread, the lookup refuses (`shader_write_unknown`).
+//! The list covers submissions made before the arm (each queue's count at arm, and any prepared before it and
+//! applied after it), and compute entries that write memory with or without a dispatch. A lookup made while the
+//! command processor is past a label wait or held refuses (`clip_stamp_past_wait`).
 //!
 //! No lock is taken on the emit or hook paths, and none from a mapping change.
 //! The fold state is only touched from `apply`, under the graphics queue lock.
@@ -68,6 +71,8 @@ const CHUNK_BYTES: u64 = 1 << CHUNK_SHIFT;
 /// Indirect buffers, branches and jumps are followed to this depth, and for this many words in all per entry.
 const MAX_DEPTH: u32 = 8;
 const MAX_CHAIN_WORDS: u64 = 1 << 18;
+// A key carries the whole call path the buffers are followed through.
+const _: () = assert!(reach::PATH as u32 >= MAX_DEPTH);
 /// Entries kept linked behind the newest one (the reach of a value's origin); past it the origin is lost.
 const TRAIL: u32 = 8192;
 /// Memory writes kept from accepted entries (disjoint ranges); past it no table can be proven.
@@ -141,6 +146,9 @@ refusals! {
     StretchLost = "clip_stamp_stretch_lost",
     WaitWrite = "clip_stamp_wait_write",
     ShaderWriteUnknown = "shader_write_unknown",
+    PastWait = "clip_stamp_past_wait",
+    ContextOp = "clip_stamp_context_op",
+    BlockOffset = "clip_stamp_block_offset",
 }
 
 impl StampRefusal {
@@ -164,6 +172,7 @@ impl From<BlockRefusal> for StampRefusal {
             BlockRefusal::TableInSpan => Self::BlockTable,
             BlockRefusal::Mapping => Self::Mapping,
             BlockRefusal::Changed => Self::PairChangedAtUse,
+            BlockRefusal::Offset => Self::BlockOffset,
         }
     }
 }
@@ -179,48 +188,54 @@ enum Class { Unknown, Free, Shader, Ctx, Load, RegLoad, Clear, Nop, WriteData, C
 /// execute it (it logs the opcode as unhandled), but hardware does: its target is kept like any other write.
 const ATOMIC_MEM: u32 = 0x1e;
 
-/// The opcodes proven write-free (no guest memory write by the command processor, no effect on context
-/// register 0x204), each with where the old core executes it. WAIT_REG_MEM and WAIT_REG_MEM64 are not here:
-/// they are write-free only for one operation (`Class::Wait`). Anything not named here, in `SHADER_WORK`
-/// or handled below by its own class is `Class::Unknown`: it refuses (`clip_stamp_unknown_opcode`) and
-/// leaves the write set unknown, never taken as write-free.
+/// The opcodes proven write-free: no guest memory write by the command processor and no effect on context
+/// register 0x204, each by the public PM4 type-3 packet definition (the IT_* packets of the GCN/RDNA PM4 set, as in
+/// the open AMD GPU driver headers `sid.h`, `cikd.h`, `soc15d.h`; the opcode values here are `agc_cmd::op`, which
+/// match them). The register-setting packets write registers in the SH, UCONFIG and CONFIG spaces, never the
+/// context space (offset 0x204 is context). WAIT_REG_MEM and WAIT_REG_MEM64 are not here: they are write-free only
+/// for one operation (`Class::Wait`). Anything not named here, in `SHADER_WORK` or handled below by its own class
+/// is `Class::Unknown`: it refuses (`clip_stamp_unknown_opcode`) and leaves the write set unknown, never taken as
+/// write-free.
 const WRITE_FREE: &[(u32, &str)] = &[
-    (op::SET_BASE, "cp.rs:10326 stores a base address"),
-    (op::INDEX_BUFFER_SIZE, "cp.rs:10324 stores a count"),
-    (op::SET_PREDICATION, "cp.rs:10330 records the predicate, 'recorded but not applied'"),
-    (op::INDEX_BASE, "cp.rs:10323 stores a base address"),
-    (op::CONTEXT_CONTROL, "cp.rs:10303 empty arm"),
-    (op::INDEX_TYPE, "cp.rs:10322 sets uconfig VGT_INDEX_TYPE"),
-    (op::NUM_INSTANCES, "cp.rs:10325 stores a count"),
-    (op::PFP_SYNC_ME, "cp.rs:10304 no-op disposition (agc_cmd.rs:53)"),
-    (op::ACQUIRE_MEM, "cp.rs:10308 a cache action, sets the fence (agc_cmd.rs:58)"),
-    (op::LOAD_UCONFIG_REG, "cp.rs:10301 loads uconfig registers from memory"),
-    (op::LOAD_SH_REG_INDEX, "cp.rs:10300 loads SH registers from memory"),
-    (op::SET_CONFIG_REG, "cp.rs:10297 ignored"),
-    (op::SET_SH_REG_OFFSET, "cp.rs:10298 ignored"),
-    (op::SET_SH_REG, "cp.rs:10295 SH register range"),
-    (op::SET_SH_REG_INDEX, "cp.rs:10295 SH register range"),
-    (op::SET_UCONFIG_REG, "cp.rs:10296 uconfig register range"),
-    (op::SET_UCONFIG_REG_INDEX, "cp.rs:10296 uconfig register range"),
+    (op::SET_BASE, "IT_SET_BASE: stores a base address for later indirect packets"),
+    (op::INDEX_BUFFER_SIZE, "IT_INDEX_BUFFER_SIZE: stores the index count"),
+    (op::SET_PREDICATION, "IT_SET_PREDICATION: sets the predicate from memory it reads"),
+    (op::INDEX_BASE, "IT_INDEX_BASE: stores the index buffer address"),
+    (op::CONTEXT_CONTROL, "IT_CONTEXT_CONTROL: load and shadow enable bits only"),
+    (op::INDEX_TYPE, "IT_INDEX_TYPE: sets the VGT_INDEX_TYPE register"),
+    (op::NUM_INSTANCES, "IT_NUM_INSTANCES: sets the VGT_NUM_INSTANCES register"),
+    (op::PFP_SYNC_ME, "IT_PFP_SYNC_ME: the prefetch parser waits for the micro engine, a sync"),
+    (op::ACQUIRE_MEM, "IT_ACQUIRE_MEM: a cache flush or invalidate over a range, no data stored"),
+    (op::LOAD_UCONFIG_REG, "IT_LOAD_UCONFIG_REG: reads memory into UCONFIG registers"),
+    (op::LOAD_SH_REG_INDEX, "IT_LOAD_SH_REG_INDEX: reads memory into SH registers"),
+    (op::SET_CONFIG_REG, "IT_SET_CONFIG_REG: writes CONFIG registers"),
+    (op::SET_SH_REG_OFFSET, "IT_SET_SH_REG_OFFSET: writes SH registers"),
+    (op::SET_SH_REG, "IT_SET_SH_REG: writes SH registers"),
+    (op::SET_SH_REG_INDEX, "IT_SET_SH_REG_INDEX: writes SH registers"),
+    (op::SET_UCONFIG_REG, "IT_SET_UCONFIG_REG: writes UCONFIG registers"),
+    (op::SET_UCONFIG_REG_INDEX, "IT_SET_UCONFIG_REG_INDEX: writes UCONFIG registers"),
 ];
 
-/// Draws and dispatches: the command processor writes no guest memory for them, the shaders they start
-/// may (UAV stores, counters). Those stores are not in the stream, and the recheck reads guest memory before this
-/// engine has run the GPU work the console orders ahead of a draw, so it cannot see them. Every draw ordered before
-/// a lookup is listed and asked (`reach.rs`); one that is not proven to write nothing the lookup rereads refuses it.
+/// Draws and dispatches (the IT_DRAW_* and IT_DISPATCH_* packets): the command processor writes no guest memory for
+/// them, the shaders they start may (UAV stores, counters), and the fixed-function part writes the render targets.
+/// Those writes are not in the stream, and the recheck reads guest memory before this engine has run the GPU work the
+/// console orders ahead of a draw, so it cannot see them. Every draw ordered before a lookup is listed and asked
+/// (`reach.rs`); one that is not proven to write nothing the lookup rereads refuses it.
 const SHADER_WORK: &[(u32, &str)] = &[
-    (op::DRAW_INDEX_2, "cp.rs:10342"), (op::DRAW_INDEX_AUTO, "cp.rs:10342"), (op::DRAW_INDEX_OFFSET_2, "cp.rs:10342"),
-    (op::DRAW_INDIRECT, "cp.rs:10342"), (op::DRAW_INDEX_INDIRECT, "cp.rs:10342"), (op::DRAW_INDIRECT_MULTI, "cp.rs:10343"),
-    (op::DRAW_INDEX_INDIRECT_MULTI, "cp.rs:10343"), (op::DRAW_INDEX_MULTI_AUTO, "cp.rs:10343"),
-    (op::DISPATCH_DIRECT, "cp.rs:10599"), (op::DISPATCH_INDIRECT, "cp.rs:10599"),
+    (op::DRAW_INDEX_2, "IT_DRAW_INDEX_2"), (op::DRAW_INDEX_AUTO, "IT_DRAW_INDEX_AUTO"), (op::DRAW_INDEX_OFFSET_2, "IT_DRAW_INDEX_OFFSET_2"),
+    (op::DRAW_INDIRECT, "IT_DRAW_INDIRECT"), (op::DRAW_INDEX_INDIRECT, "IT_DRAW_INDEX_INDIRECT"), (op::DRAW_INDIRECT_MULTI, "IT_DRAW_INDIRECT_MULTI"),
+    (op::DRAW_INDEX_INDIRECT_MULTI, "IT_DRAW_INDEX_INDIRECT_MULTI"), (op::DRAW_INDEX_MULTI_AUTO, "IT_DRAW_INDEX_MULTI_AUTO"),
+    (op::DISPATCH_DIRECT, "IT_DISPATCH_DIRECT"), (op::DISPATCH_INDIRECT, "IT_DISPATCH_INDIRECT"),
 ];
 
-/// The private NOP operations (`[DS_MAGIC, op, ...]`) that write no memory and change no clip state:
-/// cp.rs:11840 (flip bookkeeping), 11884 (wait), 11948 (workloads), 11965 (SH reset), 11968-11982 (markers),
-/// 12006 (unsupported draw, only noted). The handled ones (context state, branch, LOD stats) have their own kinds.
+/// The private NOP operations (`[DS_MAGIC, op, ...]`) that are bookkeeping: flip, wait-safe, workloads, SH reset and
+/// markers. The packet is a PM4 IT_NOP, which by its public definition has no effect (the command processor skips
+/// its payload words), so the packet writes no memory and touches no register whatever the payload says. The
+/// operations this engine acts on have their own kinds (context state, branch, LOD statistics) and the private
+/// draw (DRAW_INDEX_MULTI_INSTANCED) is a draw: `classify` names each before this list is asked.
 fn private_free(operation: u32) -> bool {
     matches!(operation, pop::FLIP | pop::WAIT_SAFE_FOR_RENDERING | pop::WORKLOADS_ACTIVE | pop::WORKLOAD_COMPLETE
-        | pop::PUSH_MARKER | pop::SET_MARKER | pop::POP_MARKER | pop::DRAW_INDEX_MULTI_INSTANCED | pop::ACB_RESET)
+        | pop::PUSH_MARKER | pop::SET_MARKER | pop::POP_MARKER | pop::ACB_RESET)
 }
 
 const CLASS: [Class; 256] = {
@@ -302,10 +317,13 @@ fn classify(header: u32, payload: &[u32]) -> Option<(Kind, u32)> {
         Class::RegLoad => Some((Kind::RegWrite, 0)),
         Class::Clear => Some((Kind::Clear, 0)),
         Class::Nop => match payload {
-            [DS_MAGIC, pop::CONTEXT_STATE, operation, ..] => Some((Kind::Op, *operation & AUX_MASK)),
+            // An operation too wide for the aux field stays above 3 (`min`), so it is never read as a small one.
+            [DS_MAGIC, pop::CONTEXT_STATE, operation, ..] => Some((Kind::Op, (*operation).min(AUX_MASK))),
             [DS_MAGIC, pop::BRANCH, ..] => Some((Kind::Branch, 0)),
             // The title's LOD statistics: the command processor writes the counter buffer.
             [DS_MAGIC, pop::LOD_STATS, ..] => Some((Kind::MemWrite, 0)),
+            // A draw on the console (agc_cmd.rs): its shaders may store, so it is listed like any draw.
+            [DS_MAGIC, pop::DRAW_INDEX_MULTI_INSTANCED, ..] => Some((Kind::Draw, 0)),
             [DS_MAGIC, operation, ..] if !private_free(*operation) => Some((Kind::Unknown, 0)),
             _ => None,
         },
@@ -598,14 +616,30 @@ pub(in crate::gpu::native_pass) fn arm(epoch: u64, ready: bool) {
     let table = TABLE.get_or_init(Table::new);
     table.clear();
     for counter in COUNT.iter().chain(UNSTAMPED.iter()) { counter.store(0, Relaxed); }
-    *FOLD.lock() = Fold::new();
+    // Every apply takes this lock after it saw the epoch, so none runs between the new epoch and the seeds below.
+    let mut fold = FOLD.lock();
+    *fold = Fold::new();
     *LIVE_UNLISTED.write() = None;
     LOST.store(false, Relaxed);
     AUDIT.store(false, Relaxed);
     READY.store(ready, Relaxed);
     REPORT_EPOCH.store(epoch, Relaxed);
     EPOCH.store(epoch, Release);
+    // Work submitted before this arm was never listed (its submissions were not applied, or were prepared with the
+    // stamp off): each queue's submitted count at this point is a submission that may still be running, so it is
+    // unlisted until the source proves it complete. Read after the epoch is stored: a submission numbered later
+    // is applied, and listed there (`admit`). Cost: one read of each queue per arm.
+    for (queue, submitted) in queue_counts() {
+        if submitted != 0 { fold.note_unlisted(queue, submitted); }
+    }
 }
+
+/// Each queue's newest submission sequence at this moment.
+#[cfg(not(test))]
+fn queue_counts() -> Vec<(u32, u64)> { crate::gpu::submitted_counts() }
+
+#[cfg(test)]
+fn queue_counts() -> Vec<(u32, u64)> { TEST_SEEDS.lock().clone() }
 
 /// `clip_stamp_audit`: every entry is also walked header by header (option A), counted against
 /// the receipt-and-gap result (C) and timed. Off unless asked for.
@@ -616,6 +650,13 @@ pub(in crate::gpu::native_pass) fn arm_audit(on: bool) {
 pub(in crate::gpu::native_pass) fn stop() {
     EPOCH.store(0, Release);
 }
+
+/// What `arm` takes as each queue's submitted count (tests; production reads the queues).
+#[cfg(test)]
+static TEST_SEEDS: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn set_test_seeds(seeds: &[(u32, u64)]) { *TEST_SEEDS.lock() = seeds.to_vec(); }
 
 #[cfg(test)]
 fn slots_in_use() -> usize {
@@ -739,7 +780,8 @@ pub(crate) fn emit(epoch: u64, cb: u64, p: u64, dw: &[u32]) {
         slot.fail(StampRefusal::RunOverflow);
         return;
     }
-    if class == Class::Shader {
+    let private_draw = class == Class::Nop && matches!(dw, [_, DS_MAGIC, pop::DRAW_INDEX_MULTI_INSTANCED, ..]);
+    if class == Class::Shader || private_draw {
         // The packet's address is kept: the shaders it starts may store (reach.rs).
         let offset = p.wrapping_sub(slot.start.load(Relaxed));
         let at = slot.draw_count.load(Relaxed) as usize;
@@ -1012,16 +1054,23 @@ impl Region {
         }
     }
 
-    /// The draws of the region in front of `before` and of the buffers it ran there, by packet address.
-    /// Returns false when the visitor stopped.
-    fn visit_draws(&self, before: u64, f: &mut dyn FnMut(Option<u64>) -> bool) -> bool {
+    /// The draws of the region in front of `before` and of the buffers it ran there, each with the key of its
+    /// execution (`site` names the entry and the call path the region itself ran under). Returns false when the
+    /// visitor stopped.
+    fn visit_draws(&self, before: u64, site: &reach::DrawKey, f: &mut dyn FnMut(Option<reach::DrawKey>) -> bool) -> bool {
         if !self.any_draws { return true; }
         if self.draws_lost.is_some_and(|from| from < before) && !f(None) { return false; }
-        for &at in self.draws.iter().take_while(|&&at| at < before) {
-            if !f(Some(at)) { return false; }
+        for (ordinal, &at) in self.draws.iter().take_while(|&&at| at < before).enumerate() {
+            if !f(Some(reach::DrawKey { packet: at, ordinal: ordinal as u32, ..*site })) { return false; }
         }
-        for (_, child) in self.children.iter().take_while(|child| child.0 < before) {
-            if !child.visit_draws(u64::MAX, f) { return false; }
+        for (anchor, child) in self.children.iter().take_while(|child| child.0 < before) {
+            // The call path is as deep as the buffers are followed (`MAX_DEPTH`): one that is not is not named.
+            let depth = usize::from(site.depth);
+            if depth >= reach::PATH { f(None); return false; }
+            let mut inner = *site;
+            inner.callers[depth] = *anchor;
+            inner.depth += 1;
+            if !child.visit_draws(u64::MAX, &inner, f) { return false; }
         }
         true
     }
@@ -1130,6 +1179,8 @@ pub(in crate::gpu) struct Stream {
     depth: u32,
     /// The submission (its sequence on the graphics queue) the entry came in.
     sequence: u64,
+    /// The entry's index in that submission.
+    index: u32,
     /// The entry, or one folded before it and still linked, holds a draw or a dispatch.
     draws_any: bool,
     /// Draws that ran before this entry and are not in the trail: per queue, the newest submission that holds some
@@ -1142,23 +1193,29 @@ pub(in crate::gpu) struct Stream {
 
 impl Stream {
     fn new(
-        region: Arc<Region>, ordinal: u64, prev: Option<Arc<Stream>>, sequence: u64, unlisted: Option<Arc<[(u32, u64)]>>,
+        region: Arc<Region>, ordinal: u64, prev: Option<Arc<Stream>>, sequence: u64, index: u32,
+        unlisted: Option<Arc<[(u32, u64)]>>,
     ) -> Self {
         let (prev, depth) = match prev {
             Some(prev) if prev.depth + 1 < TRAIL => { let depth = prev.depth + 1; (Some(prev), depth) }
             _ => (None, 0),
         };
         let draws_any = region.any_draws || prev.as_ref().is_some_and(|prev| prev.draws_any);
-        Self { region, ordinal, prev, depth, sequence, draws_any, unlisted, failed: AtomicU64::new(u64::MAX) }
+        Self { region, ordinal, prev, depth, sequence, index, draws_any, unlisted, failed: AtomicU64::new(u64::MAX) }
+    }
+
+    /// The key prefix of this entry's own words: its submission and its place in it.
+    fn site(&self) -> reach::DrawKey {
+        reach::DrawKey { sequence: self.sequence, entry: self.index, ..reach::DrawKey::default() }
     }
 
     /// Names every draw and dispatch ordered before the draw at `draw`: those of this entry in front of it, and
     /// those of every entry linked before it, down to the first whose submission is proven complete. `None`: one
     /// that cannot be named (a list that was lost, a submission with draws that are not linked, too many entries).
     /// Stops when `f` returns false.
-    fn visit_earlier(&self, draw: u64, f: &mut dyn FnMut(Option<u64>) -> bool) {
+    fn visit_earlier(&self, draw: u64, f: &mut dyn FnMut(Option<reach::DrawKey>) -> bool) {
         let before = if (self.region.base..self.region.end).contains(&draw) { draw } else { u64::MAX };
-        if !self.region.visit_draws(before, f) { return; }
+        if !self.region.visit_draws(before, &self.site(), f) { return; }
         if let Some(unlisted) = &self.unlisted {
             for &(queue, sequence) in unlisted.iter() {
                 if sequence > reach::complete_through(queue) { f(None); return; }
@@ -1178,7 +1235,7 @@ impl Stream {
             if !entry.draws_any || entry.sequence <= complete { return; }
             hops += 1;
             if hops > REACH_HOPS { f(None); return; }
-            if !entry.region.visit_draws(u64::MAX, f) { return; }
+            if !entry.region.visit_draws(u64::MAX, &entry.site(), f) { return; }
             node = entry.prev.as_ref();
         }
     }
@@ -1948,7 +2005,8 @@ impl Folder<'_> {
                     1 => Some(Effect::Push),
                     2 => Some(Effect::Pop),
                     3 => Some(Effect::PushClear),
-                    _ => None,
+                    // Not an operation the stamp knows: the value and the stack are lost, by name.
+                    _ => Some(Effect::Lost(StampRefusal::ContextOp)),
                 },
                 Kind::RegWrite => Some(Effect::Lost(StampRefusal::RegisterWrite)),
                 // The destination is memory: no effect on the register, but the range is kept for the overlap checks.
@@ -2142,8 +2200,28 @@ fn keep_shadow(fold: &mut Fold, shadow: Option<&Shadow>) -> bool {
 /// trail: they block every lookup until the queue's submission is proven complete.
 fn fold_compute(fold: &mut Fold, prepared: &Prepared, sequence: u64) {
     for entry in &prepared.entries {
-        if keep_shadow(fold, entry.shadow.as_ref()) { fold.note_unlisted(prepared.queue, sequence); }
+        // An entry that writes memory without a dispatch is listed too: the label wait that orders the compute
+        // queue before a graphics draw orders its command-processor writes as well.
+        let writes = matches!(&entry.shadow, Some(Shadow::Known(writes, _)) if writes.iter().any(|write| write.start < write.end));
+        if keep_shadow(fold, entry.shadow.as_ref()) || writes { fold.note_unlisted(prepared.queue, sequence); }
     }
+}
+
+/// Whether `prepared` is a graphics submission of the live window, for `fold_entries`. Any other is handled here:
+/// one prepared before the arm (stamp off, or an earlier arm) and applied after it ran work this window never saw,
+/// so it is listed as unlisted; a compute submission keeps its writes.
+fn admit(fold: &mut Fold, sequence: u64, prepared: &Prepared) -> bool {
+    let now = EPOCH.load(Relaxed);
+    if now == 0 { return false; }
+    if prepared.epoch != now {
+        fold.note_unlisted(prepared.queue, sequence);
+        return false;
+    }
+    if prepared.compute {
+        fold_compute(fold, prepared, sequence);
+        return false;
+    }
+    true
 }
 
 fn fold_entries(fold: &mut Fold, sequence: u64, prepared: &Prepared) -> Vec<Resolved> {
@@ -2152,7 +2230,7 @@ fn fold_entries(fold: &mut Fold, sequence: u64, prepared: &Prepared) -> Vec<Reso
     }
     fold.last = Some(sequence);
     let map_now = MAP_GEN.load(Acquire);
-    prepared.entries.iter().map(|entry| {
+    prepared.entries.iter().enumerate().map(|(index, entry)| {
         fold.ordinal += 1;
         let ordinal = fold.ordinal;
         let done = match &entry.outcome {
@@ -2196,7 +2274,7 @@ fn fold_entries(fold: &mut Fold, sequence: u64, prepared: &Prepared) -> Vec<Reso
         let prev = fold.tail.take();
         // The trail is bounded: an entry past it is no longer linked.
         if let Some(prev) = &prev && prev.depth + 1 >= TRAIL && prev.draws_any { fold.note_unlisted(crate::gpu::GFX, prev.sequence); }
-        let stream = Arc::new(Stream::new(Arc::clone(&done.region), ordinal, prev, sequence, fold.unlisted.clone()));
+        let stream = Arc::new(Stream::new(Arc::clone(&done.region), ordinal, prev, sequence, index as u32, fold.unlisted.clone()));
         fold.tail = Some(Arc::clone(&stream));
         let effects = done.effects.iter().map(|(at, effect)| {
             fold.apply(effect, ordinal);
@@ -2252,13 +2330,11 @@ fn walk_stamp(resolved: &Resolved, span: &Range<u64>) -> WalkStamp {
 
 /// Folds one accepted submission and hands each sealed walk its stamp.
 pub(in crate::gpu) fn apply(sequence: u64, prepared: &Prepared, batch: &crate::gpu::native_pass::packet::Batch) {
-    if prepared.epoch == 0 || prepared.epoch != EPOCH.load(Relaxed) { return; }
+    // Stamp off: one relaxed load. (A submission prepared with it off but applied with it on is `admit`'s.)
+    if EPOCH.load(Relaxed) == 0 { return; }
     let lock_start = flightrec::now();
     let mut fold = FOLD.lock();
-    if prepared.compute {
-        fold_compute(&mut fold, prepared, sequence);
-        return;
-    }
+    if !admit(&mut fold, sequence, prepared) { return; }
     let fold_start = flightrec::now();
     let resolved = fold_entries(&mut fold, sequence, prepared);
     drop(fold);
@@ -2273,10 +2349,7 @@ pub(in crate::gpu) fn apply(sequence: u64, prepared: &Prepared, batch: &crate::g
 #[cfg(test)]
 fn apply_entries(sequence: u64, prepared: &Prepared) -> Vec<Resolved> {
     let mut fold = FOLD.lock();
-    if prepared.compute {
-        fold_compute(&mut fold, prepared, sequence);
-        return Vec::new();
-    }
+    if !admit(&mut fold, sequence, prepared) { return Vec::new(); }
     fold_entries(&mut fold, sequence, prepared)
 }
 
@@ -2490,11 +2563,15 @@ impl StampCell {
 
     /// Bits 26..27 of PA_CL_CLIP_CNTL at the draw whose packet is at `draw`.
     pub(in crate::gpu) fn at(&self, draw: u64) -> Result<u8, StampRefusal> {
-        self.lookup(draw, false)
+        self.lookup(draw, false, false)
     }
 
-    fn lookup(&self, draw: u64, worker: bool) -> Result<u8, StampRefusal> {
+    fn lookup(&self, draw: u64, worker: bool, past: bool) -> Result<u8, StampRefusal> {
         let Some(walk) = self.walk.get() else { return Err(StampRefusal::Unapplied); };
+        // The command processor is past a label wait (or held): the console may not have run, or even been
+        // handed, the compute work its label orders before this draw, so neither the stream nor the lists name
+        // everything that ran before. Not sticky: the same draw looked up in order stamps.
+        if past { return Err(StampRefusal::PastWait); }
         self.verdict(self.checked.load(Acquire))?;
         let value = walk.value_at(draw);
         if let Val::Word(_, _, ordinal) = value { walk.reread(*ordinal, draw, worker)?; }
@@ -2532,8 +2609,8 @@ impl StampCell {
     }
 
     /// `at`, counted once for the row. `worker`: the lookup runs on a command processor that is not the main one.
-    pub(in crate::gpu) fn at_counted(&self, draw: u64, worker: bool) -> Result<u8, StampRefusal> {
-        let result = self.lookup(draw, worker);
+    pub(in crate::gpu) fn at_counted(&self, draw: u64, worker: bool, past: bool) -> Result<u8, StampRefusal> {
+        let result = self.lookup(draw, worker, past);
         count_draw(result);
         result
     }

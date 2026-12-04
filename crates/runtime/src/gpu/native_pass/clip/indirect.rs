@@ -18,16 +18,18 @@ const RETRIES: usize = 3;
 
 /// The `BlockRefusal::code` of a refused register, the one code whose refusal carries a register.
 pub(in crate::gpu::native_pass) const REGISTER_CODE: u8 = 8;
+/// The `BlockRefusal::code` of a pair whose offset word has bits above the register index.
+const OFFSET_CODE: u8 = 9;
 
 /// The `BlockRefusal::name` of a `code`.
 pub(in crate::gpu::native_pass) fn code_name(code: u8) -> &'static str {
-    const NAMES: [&str; 8] = ["unreadable", "header", "predicated", "count", "table_in_span", "mapping", "changed", "register"];
+    const NAMES: [&str; 9] = ["unreadable", "header", "predicated", "count", "table_in_span", "mapping", "changed", "register", "offset"];
     usize::from(code).checked_sub(1).and_then(|index| NAMES.get(index)).copied().unwrap_or("unknown")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::gpu::native_pass) enum BlockRefusal {
-    Unreadable, Header, Predicated, Count, TableInSpan, Mapping, Changed, Register(u16),
+    Unreadable, Header, Predicated, Count, TableInSpan, Mapping, Changed, Register(u16), Offset,
 }
 
 impl BlockRefusal {
@@ -41,6 +43,7 @@ impl BlockRefusal {
             Self::Mapping => "mapping",
             Self::Changed => "changed",
             Self::Register(_) => "register",
+            Self::Offset => "offset",
         }
     }
 
@@ -54,6 +57,7 @@ impl BlockRefusal {
             Self::Mapping => 6,
             Self::Changed => 7,
             Self::Register(_) => REGISTER_CODE,
+            Self::Offset => OFFSET_CODE,
         }
     }
 
@@ -110,7 +114,11 @@ fn walk_pairs(
         for pair in bytes.chunks_exact(8) {
             let offset = u32::from_le_bytes(pair[..4].try_into().unwrap());
             let value = u32::from_le_bytes(pair[4..].try_into().unwrap());
-            sink((offset & 0xffff) as u16, value)?;
+            // The 16-bit mask the old core applies to a pair's offset word (cp.rs) is not given by the public PM4
+            // definition of IT_LOAD_CONTEXT_REG_INDEX, so it is not trusted here: a word with a bit set above the
+            // 16-bit register offset is refused rather than masked to a register it may not name.
+            if offset >> 16 != 0 { return Err(BlockRefusal::Offset); }
+            sink(offset as u16, value)?;
         }
         done += n as u32;
     }

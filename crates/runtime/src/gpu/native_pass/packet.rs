@@ -4434,7 +4434,16 @@ pub(in crate::gpu) enum BeginRoute { Old, Decide, TraceStop, Replay, RetryOld }
 #[derive(Clone, Copy)]
 pub(in crate::gpu) enum StopBefore { NoExec, Clear, Stopped(&'static str) }
 
+#[cfg(test)]
 pub(in crate::gpu) fn begin_draw(at: u64, worker: bool, command: impl FnOnce() -> usize,
+    clip_word: impl FnOnce() -> u32,
+) -> (Option<DrawScope>, BeginRoute) {
+    begin_draw_in(at, worker, || false, command, clip_word)
+}
+
+/// `begin_draw`; `past` says whether the command processor is past a label wait or held (asked only when the
+/// clip stamp looks the draw up: the stamp refuses then).
+pub(in crate::gpu) fn begin_draw_in(at: u64, worker: bool, past: impl FnOnce() -> bool, command: impl FnOnce() -> usize,
     clip_word: impl FnOnce() -> u32,
 ) -> (Option<DrawScope>, BeginRoute) {
     let settings = ACTIVE.load(Relaxed);
@@ -4458,7 +4467,7 @@ pub(in crate::gpu) fn begin_draw(at: u64, worker: bool, command: impl FnOnce() -
             if hit.hint.member == 0 && unconsumed && settings & CLIP_CHECK != 0 {
                 hit.sealed.read_clip_witness(&hit.pool.clip_checks, clip_word);
             }
-            let stamp = (unconsumed && settings & CLIP_STAMP != 0).then(|| hit.sealed.clip_stamp.at_counted(at, worker));
+            let stamp = (unconsumed && settings & CLIP_STAMP != 0).then(|| hit.sealed.clip_stamp.at_counted(at, worker, past()));
             (hit.hint, hit.walk.legacy_reads, consumed, hit.sealed.lane_proof, stamp)
         }) else { return (None, BeginRoute::Old); };
     let unconsumed = consumed == 0;

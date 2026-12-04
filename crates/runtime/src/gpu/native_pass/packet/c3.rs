@@ -371,17 +371,19 @@ impl Drop for Receipt {
 }
 
 pub(super) fn fold_walk(score: &Score, view: MemberView<'_>, acceptance: Acceptance) {
-    let mut has_native = false;
-    let mut has_old = false;
+    let mut outcomes = 0;
     let mut missing = 0;
     for member in view.members() {
         let outcome = member.c3_outcome.load(Acquire);
-        has_native |= outcome & NATIVE_SUBMITTED != 0;
-        has_old |= outcome & OLD_KEPT != 0;
+        outcomes |= outcome;
         missing += u64::from(outcome & (NATIVE_SUBMITTED | OLD_KEPT) == 0);
     }
-    if has_native && has_old { score.mixed.fetch_add(1, Relaxed); }
-    if acceptance == Acceptance::Candidate && has_native { score.owned_unexecuted.fetch_add(missing, Relaxed); }
+    if outcomes & NATIVE_SUBMITTED != 0 && outcomes & OLD_KEPT != 0 {
+        score.mixed.fetch_add(1, Relaxed);
+    }
+    if acceptance == Acceptance::Candidate && outcomes & (NATIVE_SUBMITTED | NATIVE_DISCARDED) != 0 {
+        score.owned_unexecuted.fetch_add(missing, Relaxed);
+    }
 }
 
 pub(super) fn prior_claim(origin: &Origin, at: u64) -> Option<u8> {

@@ -967,6 +967,55 @@ fn fold_on(queue: u32, sequence: u64, entries: &[(u64, u32)]) -> Vec<Resolved> {
 
 const COMPUTE: u32 = GFX - 1;
 
+#[test]
+fn stamp_disjoint_submit_timers() {
+    rig(|rig| {
+        let timings = || {
+            let mut out = String::new();
+            render(&mut out, "K2", Some(6), E, 1);
+            let keys = ["prepare", "blind", "apply", "lock_hold", "compute_blind", "gfx_shadow", "submit_total", "compute_apply"];
+            keys.map(|key| {
+                let prefix = format!("{key}_us_per_flip=");
+                out.split_whitespace().find_map(|word| word.strip_prefix(&prefix))
+                    .unwrap_or_else(|| panic!("missing {prefix} in {out}")).parse::<f64>().unwrap()
+            })
+        };
+        let cb = rig.cb(0);
+        cb.raw(&[0x4000_0001]);
+        let entries = [cb.entry(); 32];
+        let batch = crate::gpu::native_pass::packet::Batch::default();
+
+        let gfx = prepare(GFX, &entries);
+        assert_eq!(row("entries_refused"), Some(32));
+        let [prepare_us, blind, _, _, compute_blind, gfx_shadow, total, compute_apply] = timings();
+        assert!(gfx_shadow > 0.0 && prepare_us >= gfx_shadow);
+        assert_eq!((blind, compute_blind, total, compute_apply), (gfx_shadow, 0.0, prepare_us, 0.0));
+
+        let compute = prepare(COMPUTE, &entries);
+        let [prepare_after, blind, gfx_apply, gfx_lock, compute_blind, shadow_after, total, compute_apply] = timings();
+        assert!(compute_blind > 0.0);
+        assert_eq!((prepare_after, shadow_after, compute_apply), (prepare_us, gfx_shadow, 0.0));
+        // The row rounds each time independently to three decimal places.
+        assert!((blind - gfx_shadow - compute_blind).abs() < 0.002);
+        assert!((total - prepare_us - compute_blind).abs() < 0.002);
+
+        apply(1, &compute, &batch);
+        let after = timings();
+        assert_eq!((after[2], after[3], after[6]), (gfx_apply, gfx_lock, total));
+        assert!(after[7] > 0.0);
+        apply(1, &gfx, &batch);
+        assert_eq!(timings()[7], after[7]);
+
+        arm(E, true);
+        let old = prepare(COMPUTE, &entries);
+        arm(E + 1, true);
+        apply(2, &old, &batch);
+        let mut out = String::new();
+        render(&mut out, "K2", Some(6), E + 1, 1);
+        assert!(out.ends_with(" compute_apply_us=0.0 compute_apply_us_per_flip=0.000\n"), "{out}");
+    });
+}
+
 fn release_mem(dst: u64, data_sel: u32) -> Vec<u32> {
     vec![pm4_hdr(cmd::op::RELEASE_MEM, 7, false), 0, data_sel << 29, dst as u32, (dst >> 32) as u32, 0, 0, 0]
 }

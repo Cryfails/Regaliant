@@ -622,7 +622,7 @@ const RUNS_REWRITTEN: usize = 21;
 const MEM_WRITES: usize = 22;
 const BLIND_ENTRIES: usize = 23;
 const BLIND_UNKNOWN: usize = 24;
-const BLIND_TICKS: usize = 25;
+const GFX_SHADOW_TICKS: usize = 25;
 const COMPUTE_ENTRIES: usize = 26;
 const GOVERNING_WORDS: usize = 27;
 const CHAIN_FOLLOWED: usize = 28;
@@ -637,7 +637,9 @@ const REACH_LOOKUPS: usize = 36;
 const REACH_TICKS: usize = 37;
 const DIAG_EQUAL: usize = 38;
 const DIAG_DIFFER: usize = 39;
-const COUNTERS: usize = 40;
+const COMPUTE_BLIND_TICKS: usize = 40;
+const COMPUTE_APPLY_TICKS: usize = 41;
+const COUNTERS: usize = 42;
 
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 static UNSTAMPED: [AtomicU64; StampRefusal::ALL.len()] = [const { AtomicU64::new(0) }; StampRefusal::ALL.len()];
@@ -1493,7 +1495,7 @@ pub(in crate::gpu) fn prepare(queue: u32, buffers: &[(u64, u32)]) -> Prepared {
             }).collect::<Vec<_>>()
         });
         bump(COMPUTE_ENTRIES, buffers.len() as u64);
-        bump(BLIND_TICKS, flightrec::now().saturating_sub(start));
+        bump(COMPUTE_BLIND_TICKS, flightrec::now().saturating_sub(start));
         return Prepared { epoch, entries, compute: true, queue };
     }
     let entries = SCRATCH.with(|scratch| {
@@ -1506,7 +1508,7 @@ pub(in crate::gpu) fn prepare(queue: u32, buffers: &[(u64, u32)]) -> Prepared {
             if matches!(result.outcome, Err(reason) if !matches!(reason, StampRefusal::Image | StampRefusal::HookLost)) {
                 let walked = flightrec::now();
                 result.shadow = Some(entry_writes(base, words, &mut scratch));
-                bump(BLIND_TICKS, flightrec::now().saturating_sub(walked));
+                bump(GFX_SHADOW_TICKS, flightrec::now().saturating_sub(walked));
             }
             result
         }).collect::<Vec<_>>()
@@ -2280,21 +2282,22 @@ fn fold_compute(fold: &mut Fold, prepared: &Prepared, sequence: u64) {
     }
 }
 
-/// Whether `prepared` is a graphics submission of the live window, for `fold_entries`. Any other is handled here:
-/// one prepared before the arm (stamp off, or an earlier arm) and applied after it ran work this window never saw,
-/// so it is listed as unlisted; a compute submission keeps its writes.
-fn admit(fold: &mut Fold, sequence: u64, prepared: &Prepared) -> bool {
+enum Admission { Skipped, Compute, Graphics }
+
+/// Classifies a submission for `apply`. Compute submissions in the live window keep their writes here.
+/// A submission prepared before the arm ran work this window never saw, so it is listed as unlisted.
+fn admit(fold: &mut Fold, sequence: u64, prepared: &Prepared) -> Admission {
     let now = EPOCH.load(Relaxed);
-    if now == 0 { return false; }
+    if now == 0 { return Admission::Skipped; }
     if prepared.epoch != now {
         fold.note_unlisted(prepared.queue, sequence);
-        return false;
+        return Admission::Skipped;
     }
     if prepared.compute {
         fold_compute(fold, prepared, sequence);
-        return false;
+        return Admission::Compute;
     }
-    true
+    Admission::Graphics
 }
 
 fn fold_entries(fold: &mut Fold, sequence: u64, prepared: &Prepared) -> Vec<Resolved> {
@@ -2410,7 +2413,15 @@ pub(in crate::gpu) fn apply(sequence: u64, prepared: &Prepared, batch: &crate::g
     if EPOCH.load(Relaxed) == 0 { return; }
     let lock_start = flightrec::now();
     let mut fold = FOLD.lock();
-    if !admit(&mut fold, sequence, prepared) { return; }
+    match admit(&mut fold, sequence, prepared) {
+        Admission::Skipped => return,
+        Admission::Compute => {
+            drop(fold);
+            bump(COMPUTE_APPLY_TICKS, flightrec::now().saturating_sub(lock_start));
+            return;
+        }
+        Admission::Graphics => {}
+    }
     let fold_start = flightrec::now();
     let resolved = fold_entries(&mut fold, sequence, prepared);
     drop(fold);
@@ -2425,7 +2436,7 @@ pub(in crate::gpu) fn apply(sequence: u64, prepared: &Prepared, batch: &crate::g
 #[cfg(test)]
 fn apply_entries(sequence: u64, prepared: &Prepared) -> Vec<Resolved> {
     let mut fold = FOLD.lock();
-    if !admit(&mut fold, sequence, prepared) { return Vec::new(); }
+    if !matches!(admit(&mut fold, sequence, prepared), Admission::Graphics) { return Vec::new(); }
     fold_entries(&mut fold, sequence, prepared)
 }
 
@@ -2752,14 +2763,25 @@ pub(in crate::gpu::native_pass) fn render(out: &mut String, label: &str, view: O
         count(CHAIN_FOLLOWED), count(CHAIN_WORDS), count(DRAW_LOOKUPS), count(DRAW_CHECKS), count(DRAW_WORDS), count(DRAW_BLOCKS),
         count(REACH_LOOKUPS));
     let hz = flightrec::frequency_hz().max(1) as f64;
-    let micros = |index: usize| count(index) as f64 * 1e6 / hz;
+    let prepare = count(PREPARE_TICKS);
+    let compute_blind = count(COMPUTE_BLIND_TICKS);
+    let gfx_shadow = count(GFX_SHADOW_TICKS);
     // verify is the run-hash re-read on the submitting thread; it is inside prepare. blind is the raw
     // header walk of the refused graphics entries and the compute entries (the refused ones' part is inside prepare).
     // chain is the time to follow indirect buffers and branches inside prepare. draw_recheck is the time of every
     // draw's lookup (all of it on the command processors' threads, none on the submitting thread).
-    for (name, index) in [("prepare", PREPARE_TICKS), ("verify", VERIFY_TICKS), ("apply", APPLY_TICKS), ("recheck", RECHECK_TICKS), ("lock_hold", LOCK_TICKS), ("audit", AUDIT_TICKS), ("blind", BLIND_TICKS), ("chain", CHAIN_TICKS), ("draw_recheck", DRAW_TICKS), ("shader_reach", REACH_TICKS)] {
-        let _ = write!(out, " {name}_us={:.1}", micros(index));
-        if flips != 0 { let _ = write!(out, " {name}_us_per_flip={:.3}", micros(index) / flips as f64); }
+    // The graphics and compute preparation branches are disjoint. Compute apply is timed separately.
+    for (name, ticks) in [
+        ("prepare", prepare), ("verify", count(VERIFY_TICKS)), ("apply", count(APPLY_TICKS)),
+        ("recheck", count(RECHECK_TICKS)), ("lock_hold", count(LOCK_TICKS)), ("audit", count(AUDIT_TICKS)),
+        ("blind", gfx_shadow.saturating_add(compute_blind)), ("chain", count(CHAIN_TICKS)),
+        ("draw_recheck", count(DRAW_TICKS)), ("shader_reach", count(REACH_TICKS)),
+        ("compute_blind", compute_blind), ("gfx_shadow", gfx_shadow),
+        ("submit_total", prepare.saturating_add(compute_blind)), ("compute_apply", count(COMPUTE_APPLY_TICKS)),
+    ] {
+        let micros = ticks as f64 * 1e6 / hz;
+        let _ = write!(out, " {name}_us={micros:.1}");
+        if flips != 0 { let _ = write!(out, " {name}_us_per_flip={:.3}", micros / flips as f64); }
     }
     out.push('\n');
     if DIAG.load(Relaxed) {

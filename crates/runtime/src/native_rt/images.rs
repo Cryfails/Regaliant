@@ -1506,6 +1506,11 @@ impl Reg {
                 if n.is_none() || n != self.shared.get(k).copied() {
                     self.retire_one(ex, *k);
                     self.stats.share_dropped += 1;
+                    // (The first 40 and every 200th: main's region stays held until the executor
+                    // destroyed the image, `NImage::pin`.)
+                    if self.stats.share_dropped <= 40 || self.stats.share_dropped % 200 == 0 {
+                        crate::info!("native exec: image {:#x} {}x{}x{} {:?} ({} levels{}) over main's memory given up at title flip {} (main {} it; {} so far)", k.base, k.width, k.height, k.layers, k.format, k.levels, if k.cube { ", cube" } else { "" }, self.title_flip, if n.is_none() { "dropped" } else { "moved" }, self.stats.share_dropped);
+                    }
                 }
             }
         }

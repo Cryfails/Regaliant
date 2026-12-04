@@ -846,8 +846,10 @@ mod tests {
                         Ok(_) => lowered += 1,
                         Err(_) => refused += 1,
                     }
-                    println!("A7 P3A_STAGE family={family} prog={:016x} stage={name} rows={} lowering={}", row.id, expected.len(),
-                        result.as_ref().map_or_else(|refusal| refusal.name().to_owned(), |stage| format!("ok dwords={} descriptors={} write_slots={:?}", stage.dwords, stage.descriptors, stage.write_slots)));
+                    // The saved Stores row, read from the rows themselves (a refused lowering has none).
+                    let stores = recipe::stores(expected).map_or_else(|| "?".to_owned(), |(kinds, _)| format!("{:x}", kinds.0));
+                    println!("A7 P3A_STAGE family={family} prog={:016x} stage={name} rows={} stores={stores} lowering={}", row.id, expected.len(),
+                        result.as_ref().map_or_else(|refusal| refusal.name().to_owned(), |stage| format!("ok dwords={} descriptors={} write_slots={:?} bound_slots={:?}", stage.dwords, stage.descriptors, stage.write_slots, stage.bound_slots)));
                     for binding in expected.iter().filter(|row| row.op == recipe::RecipeOp::Binding) {
                         println!("A7 P3A_BINDING prog={:016x} stage={name} kind={} slot={} resource={} count={}", row.id, binding.flags, binding.a, binding.b, binding.c);
                     }

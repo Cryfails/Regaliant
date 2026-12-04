@@ -16,6 +16,15 @@ const HEADER_BYTES: usize = 16;
 const CHUNK_PAIRS: usize = 256;
 const RETRIES: usize = 3;
 
+/// The `BlockRefusal::code` of a refused register, the one code whose refusal carries a register.
+pub(in crate::gpu::native_pass) const REGISTER_CODE: u8 = 8;
+
+/// The `BlockRefusal::name` of a `code`.
+pub(in crate::gpu::native_pass) fn code_name(code: u8) -> &'static str {
+    const NAMES: [&str; 8] = ["unreadable", "header", "predicated", "count", "table_in_span", "mapping", "changed", "register"];
+    usize::from(code).checked_sub(1).and_then(|index| NAMES.get(index)).copied().unwrap_or("unknown")
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::gpu::native_pass) enum BlockRefusal {
     Unreadable, Header, Predicated, Count, TableInSpan, Mapping, Changed, Register(u16),
@@ -44,7 +53,7 @@ impl BlockRefusal {
             Self::TableInSpan => 5,
             Self::Mapping => 6,
             Self::Changed => 7,
-            Self::Register(_) => 8,
+            Self::Register(_) => REGISTER_CODE,
         }
     }
 

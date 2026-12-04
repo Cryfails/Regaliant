@@ -3943,7 +3943,8 @@ fn try_match(pool: &Pool, id: usize, walk: &Walk, batch: &mut PendingBatch,
     let lane_proof = if settings & LANE_7B == 0 { LaneProof::default() } else { check_lane_7b(pool, walk, settings) };
     let view = pool.view(walk);
     let mut draws = SpanDraws::new(walk.bounds.cursor, walk.span_end, view.members().map(|m| m.draw), view.len());
-    let mut census = c3::Census::default();
+    // The checked 0x9F read in the census belongs to the armed clip stamp; with it off the opcode stays foreign.
+    let mut census = c3::Census::new(settings & CLIP_STAMP == 0);
     let hash = if score.is_some() {
         hash_span_words(memory, walk.bounds.cursor, walk.span_end, |at, word| census.visit(&mut draws, at, word))
     } else {

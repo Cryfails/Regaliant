@@ -283,9 +283,8 @@ impl Scratch {
                     let end = union.range.end().max(range.end());
                     union.range.base = union.range.base.min(range.base);
                     union.range.bytes = end - union.range.base;
+                    // Reprobe the larger range. Comparisons accumulate for the run.
                     union.answer = None;
-                    union.compared = false;
-                    union.different = false;
                 }
             } else {
                 self.unions.push((run, IndexProbe { range, answer: None, reached: false, compared: false, different: false }), &self.ids);

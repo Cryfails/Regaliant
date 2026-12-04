@@ -7674,6 +7674,47 @@ mod tests {
     }
 
     #[test]
+    fn lane_7b_clip_witness_is_identical_across_a_member_chunk_boundary() {
+        e1_test("lane_7b_clip_witness_is_identical_across_a_member_chunk_boundary", |f| {
+            crate::gpu::tune::store_native_pass(1);
+            for (i, count) in [1u32, 33].into_iter().enumerate() {
+                let tag = FIXTURE_EPOCH + i as u64;
+                arm(tag, false, false, true, false, false, "K2", true, false, false, Some(true), None, true);
+                let word = clip::CLOSED_WORD | 0x0008_0000;
+                f.put(f.encoder + 0xfc, &word.to_le_bytes());
+                capture_clip(clip::RESET, f.encoder, tag);
+                let entry = emit_chunk_fixture(f, count as usize);
+                let mut witness_reads = 0;
+                {
+                    let batch = prepare_submission(crate::gpu::GFX, &[(entry, count * 5)]);
+                    let _buffer = batch.buffer(0, false).unwrap();
+                    for ordinal in 0..count {
+                        let draw = entry + u64::from(ordinal) * 20;
+                        let _scope = begin_draw(draw, false, || 0, || {
+                            witness_reads += 1;
+                            word
+                        }).expect("each draw has a comparison scope");
+                        clip(word);
+                        compare_draw(DrawEvidence::cached(None));
+                    }
+                }
+                assert_eq!(witness_reads, 1, "one live clip read per walk");
+                let report = f.report("K2");
+                assert_eq!(e1_counts(&report, "NPASS PACKET_CLIP ", &[
+                    "reset_emits", "walks", "candidate_route_covered", "words_01", "witness_differs",
+                ]), [1, 1, 1, 1, 0]);
+                assert_eq!(e1_counts(&report, "NPASS PACKET_FIELD label=K2 field=raster.depth_clip ", &[
+                    "equal", "different", "old_not_readable",
+                ]), [u64::from(count), 0, 0]);
+                assert_eq!(e1_counts(&report, "NPASS PACKET_POOL ", &[
+                    "members_peak_per_walk", "chunks_peak_in_use", "chunks_not_returned",
+                ]), [u64::from(count), u64::from(count.div_ceil(32)), 0]);
+                stop();
+            }
+        });
+    }
+
+    #[test]
     fn chunk_packet_reads_all_527_members() {
         e1_test("chunk_packet_reads_all_527_members", |f| assert_large_chunk_walk(f, 527));
     }

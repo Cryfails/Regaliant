@@ -29,7 +29,12 @@
 //! proven to write nothing the stamp can reread, the lookup refuses (`shader_write_unknown`).
 //! The list covers submissions made before the arm (each queue's count at arm, and any prepared before it and
 //! applied after it), and compute entries that write memory with or without a dispatch. A lookup made while the
-//! command processor is past a label wait or held refuses (`clip_stamp_past_wait`).
+//! command processor is past a label wait or held refuses (`clip_stamp_past_wait`), and so does one made while a
+//! worker command processor records a chunk of a held or gated run (`clip_stamp_held_run`). A gap in the graphics
+//! sequence lists the missing submissions as unlisted (replay enqueues without applying, and starting a replay
+//! stops the stamp). A CONTEXT_CONTROL that enables shadowing refuses (`clip_stamp_shadowing`).
+//! `clip_stamp_diag` (off) counts the stamp's value against the old core's for the draws `shader_write_unknown`
+//! alone refused: not proven, it credits nothing and feeds no row but its own line.
 //!
 //! No lock is taken on the emit or hook paths, and none from a mapping change.
 //! The fold state is only touched from `apply`, under the graphics queue lock.
@@ -149,6 +154,8 @@ refusals! {
     PastWait = "clip_stamp_past_wait",
     ContextOp = "clip_stamp_context_op",
     BlockOffset = "clip_stamp_block_offset",
+    HeldRun = "clip_stamp_held_run",
+    Shadowing = "clip_stamp_shadowing",
 }
 
 impl StampRefusal {
@@ -160,6 +167,32 @@ impl StampRefusal {
         let name = self.name();
         name.strip_prefix("clip_stamp_").or_else(|| name.strip_prefix("clip_")).unwrap_or(name)
     }
+}
+
+/// Why a lookup is made from a command processor that is not in order. Not sticky: the same draw looked up in
+/// order stamps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu) enum Past {
+    No,
+    /// Past a label wait, held, or settling a stretch (`clip_stamp_past_wait`).
+    Wait,
+    /// A chunk of a held or gated run, recorded on a worker command processor (`clip_stamp_held_run`).
+    HeldRun,
+}
+
+impl Past {
+    /// The refusal a lookup made so gives, if any.
+    fn refusal(self) -> Option<StampRefusal> {
+        match self {
+            Self::No => None,
+            Self::Wait => Some(StampRefusal::PastWait),
+            Self::HeldRun => Some(StampRefusal::HeldRun),
+        }
+    }
+}
+
+impl From<bool> for Past {
+    fn from(past: bool) -> Self { if past { Self::Wait } else { Self::No } }
 }
 
 impl From<BlockRefusal> for StampRefusal {
@@ -182,7 +215,7 @@ impl From<BlockRefusal> for StampRefusal {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
-enum Class { Unknown, Free, Shader, Ctx, Load, RegLoad, Clear, Nop, WriteData, CopyData, DmaData, Cond, Indirect, Rewind, ReleaseMem, EventWrite, CondWrite, AtomicMem, Wait }
+enum Class { Unknown, Free, ContextControl, Shader, Ctx, Load, RegLoad, Clear, Nop, WriteData, CopyData, DmaData, Cond, Indirect, Rewind, ReleaseMem, EventWrite, CondWrite, AtomicMem, Wait }
 
 /// The PM4 opcode of ATOMIC_MEM (a GPU atomic on memory). `agc_cmd::op` does not name it and cp.rs does not
 /// execute it (it logs the opcode as unhandled), but hardware does: its target is kept like any other write.
@@ -201,7 +234,6 @@ const WRITE_FREE: &[(u32, &str)] = &[
     (op::INDEX_BUFFER_SIZE, "IT_INDEX_BUFFER_SIZE: stores the index count"),
     (op::SET_PREDICATION, "IT_SET_PREDICATION: sets the predicate from memory it reads"),
     (op::INDEX_BASE, "IT_INDEX_BASE: stores the index buffer address"),
-    (op::CONTEXT_CONTROL, "IT_CONTEXT_CONTROL: load and shadow enable bits only"),
     (op::INDEX_TYPE, "IT_INDEX_TYPE: sets the VGT_INDEX_TYPE register"),
     (op::NUM_INSTANCES, "IT_NUM_INSTANCES: sets the VGT_NUM_INSTANCES register"),
     (op::PFP_SYNC_ME, "IT_PFP_SYNC_ME: the prefetch parser waits for the micro engine, a sync"),
@@ -244,6 +276,8 @@ const CLASS: [Class; 256] = {
     while i < WRITE_FREE.len() { table[WRITE_FREE[i].0 as usize] = Class::Free; i += 1; }
     i = 0;
     while i < SHADER_WORK.len() { table[SHADER_WORK[i].0 as usize] = Class::Shader; i += 1; }
+    // CONTEXT_CONTROL is write-free unless it turns shadowing on (`classify`).
+    table[op::CONTEXT_CONTROL as usize] = Class::ContextControl;
     table[op::SET_CONTEXT_REG as usize] = Class::Ctx;
     table[op::SET_CONTEXT_REG_INDEX as usize] = Class::Ctx;
     table[op::LOAD_CONTEXT_REG_INDEX as usize] = Class::Load;
@@ -296,6 +330,17 @@ fn classify(header: u32, payload: &[u32]) -> Option<(Kind, u32)> {
     let n = count + 1;
     match CLASS[((header >> 8) & 0xff) as usize] {
         Class::Free => None,
+        // PM4 IT_CONTEXT_CONTROL (0x28, as in the open AMD GPU driver headers `sid.h`, `cikd.h`: CC0_* and CC1_*):
+        // payload dword 0 is the load control (CC0: bit 0 global config, 1 per-context state, 15 global uconfig,
+        // 16 graphics SH, 24 compute SH, 28 CE RAM, 31 update load enables); payload dword 1 is the shadow control
+        // (CC1: the same bits 0, 1, 15, 16, 24 for what is shadowed, bit 31 update shadow enables). With any shadow bit
+        // set, the command processor also writes each later SET packet's registers to the shadow memory, a
+        // guest write no packet names. A packet with no shadow dword cannot be told from one that sets them.
+        // Load bits alone (dword 1 zero) write nothing and touch no register: write-free.
+        Class::ContextControl => match payload.get(1) {
+            Some(0) => None,
+            _ => Some((Kind::Unknown, 0)),
+        },
         // A draw or dispatch: no effect on the register, but the shaders it starts may store (reach.rs). Never
         // receipted at emit; the raw walk names it so that its address is listed.
         Class::Shader => Some((Kind::Draw, 0)),
@@ -514,6 +559,11 @@ impl Table {
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 static READY: AtomicBool = AtomicBool::new(false);
 static AUDIT: AtomicBool = AtomicBool::new(false);
+static DIAG: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    /// The stamp's bits of this thread's last lookup, when only `shader_write_unknown` refused it (`diag_note`).
+    static DIAG_STAMP: Cell<Option<u8>> = const { Cell::new(None) };
+}
 static LOST: AtomicBool = AtomicBool::new(false);
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 static THREADS: AtomicU64 = AtomicU64::new(0);
@@ -585,7 +635,9 @@ const DRAW_TICKS: usize = 34;
 const DRAW_LOOKUPS: usize = 35;
 const REACH_LOOKUPS: usize = 36;
 const REACH_TICKS: usize = 37;
-const COUNTERS: usize = 38;
+const DIAG_EQUAL: usize = 38;
+const DIAG_DIFFER: usize = 39;
+const COUNTERS: usize = 40;
 
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 static UNSTAMPED: [AtomicU64; StampRefusal::ALL.len()] = [const { AtomicU64::new(0) }; StampRefusal::ALL.len()];
@@ -622,6 +674,7 @@ pub(in crate::gpu::native_pass) fn arm(epoch: u64, ready: bool) {
     *LIVE_UNLISTED.write() = None;
     LOST.store(false, Relaxed);
     AUDIT.store(false, Relaxed);
+    DIAG.store(false, Relaxed);
     READY.store(ready, Relaxed);
     REPORT_EPOCH.store(epoch, Relaxed);
     EPOCH.store(epoch, Release);
@@ -647,7 +700,22 @@ pub(in crate::gpu::native_pass) fn arm_audit(on: bool) {
     AUDIT.store(on, Relaxed);
 }
 
-pub(in crate::gpu::native_pass) fn stop() {
+/// `clip_stamp_diag` (needs `clip_stamp`): counts the stamp's value against the old core's for the draws that
+/// `shader_write_unknown` alone refused. Unscored: it feeds no field, no admission and no other row, and is
+/// counted after the lookup and its timers (`at_counted`, `diag_note`).
+pub(in crate::gpu::native_pass) fn arm_diag(on: bool) {
+    DIAG.store(on, Relaxed);
+}
+
+/// The diagnostic's comparison for the lookup this thread made last, when `shader_write_unknown` alone refused
+/// it. `old` reads the old core's 0x204 word, and only then.
+pub(in crate::gpu) fn diag_note(old: impl FnOnce() -> u32) {
+    if !DIAG.load(Relaxed) { return; }
+    let Some(stamp) = DIAG_STAMP.take() else { return; };
+    bump(if stamp == ((old() >> 26) & 3) as u8 { DIAG_EQUAL } else { DIAG_DIFFER }, 1);
+}
+
+pub(in crate::gpu) fn stop() {
     EPOCH.store(0, Release);
 }
 
@@ -2016,7 +2084,12 @@ impl Folder<'_> {
                     None
                 }
                 // An opcode that was not proven write-free may have written anywhere.
-                Kind::Unknown => { blind = true; Some(Effect::Lost(StampRefusal::UnknownOpcode)) }
+                Kind::Unknown => {
+                    blind = true;
+                    // A CONTEXT_CONTROL that shadows is named for what it does, any other unproven opcode by the opcode.
+                    let shadowing = (form.head[0] >> 8) & 0xff == op::CONTEXT_CONTROL;
+                    Some(Effect::Lost(if shadowing { StampRefusal::Shadowing } else { StampRefusal::UnknownOpcode }))
+                }
                 Kind::Rewind => { blind = true; Some(Effect::Lost(StampRefusal::Rewind)) }
                 // A register write of unknown target (or a memory one): the words after it are unknown too.
                 Kind::WaitWrite => { blind = true; Some(Effect::Lost(StampRefusal::WaitWrite)) }
@@ -2227,6 +2300,9 @@ fn admit(fold: &mut Fold, sequence: u64, prepared: &Prepared) -> bool {
 fn fold_entries(fold: &mut Fold, sequence: u64, prepared: &Prepared) -> Vec<Resolved> {
     if let Some(last) = fold.last && last.checked_add(1) != Some(sequence) {
         fold.lose(StampRefusal::SequenceGap);
+        // The submissions in between were enqueued and never applied (replay's `enqueue` does that): their draws
+        // are listed nowhere, so the newest of them is unlisted until the source proves it complete.
+        fold.note_unlisted(crate::gpu::GFX, sequence.saturating_sub(1));
     }
     fold.last = Some(sequence);
     let map_now = MAP_GEN.load(Acquire);
@@ -2563,15 +2639,15 @@ impl StampCell {
 
     /// Bits 26..27 of PA_CL_CLIP_CNTL at the draw whose packet is at `draw`.
     pub(in crate::gpu) fn at(&self, draw: u64) -> Result<u8, StampRefusal> {
-        self.lookup(draw, false, false)
+        self.lookup(draw, false, Past::No)
     }
 
-    fn lookup(&self, draw: u64, worker: bool, past: bool) -> Result<u8, StampRefusal> {
+    fn lookup(&self, draw: u64, worker: bool, past: Past) -> Result<u8, StampRefusal> {
         let Some(walk) = self.walk.get() else { return Err(StampRefusal::Unapplied); };
         // The command processor is past a label wait (or held): the console may not have run, or even been
         // handed, the compute work its label orders before this draw, so neither the stream nor the lists name
         // everything that ran before. Not sticky: the same draw looked up in order stamps.
-        if past { return Err(StampRefusal::PastWait); }
+        if let Some(reason) = past.refusal() { return Err(reason); }
         self.verdict(self.checked.load(Acquire))?;
         let value = walk.value_at(draw);
         if let Val::Word(_, _, ordinal) = value { walk.reread(*ordinal, draw, worker)?; }
@@ -2609,9 +2685,16 @@ impl StampCell {
     }
 
     /// `at`, counted once for the row. `worker`: the lookup runs on a command processor that is not the main one.
-    pub(in crate::gpu) fn at_counted(&self, draw: u64, worker: bool, past: bool) -> Result<u8, StampRefusal> {
-        let result = self.lookup(draw, worker, past);
+    pub(in crate::gpu) fn at_counted(&self, draw: u64, worker: bool, past: impl Into<Past>) -> Result<u8, StampRefusal> {
+        let result = self.lookup(draw, worker, past.into());
         count_draw(result);
+        if DIAG.load(Relaxed) {
+            let stamp = match (result, self.walk.get().map(|walk| walk.value_at(draw))) {
+                (Err(StampRefusal::ShaderWriteUnknown), Some(Val::Word(word, _, _))) => Some(((word >> 26) & 3) as u8),
+                _ => None,
+            };
+            DIAG_STAMP.set(stamp);
+        }
         result
     }
 
@@ -2634,7 +2717,8 @@ impl StampCell {
 
 /// The bits every draw of a walk shares, or the reason it has none.
 #[allow(dead_code)] // The C3 clip proof takes it once the stamp is credited.
-pub(in crate::gpu::native_pass) fn walk_clip(cell: &StampCell, draws: impl Iterator<Item = u64>) -> Result<u8, StampRefusal> {
+pub(in crate::gpu::native_pass) fn walk_clip(cell: &StampCell, draws: impl Iterator<Item = u64>, past: Past) -> Result<u8, StampRefusal> {
+    if let Some(reason) = past.refusal() { return Err(reason); }
     cell.recheck_now()?;
     let mut shared = None;
     for draw in draws {
@@ -2678,6 +2762,10 @@ pub(in crate::gpu::native_pass) fn render(out: &mut String, label: &str, view: O
         if flips != 0 { let _ = write!(out, " {name}_us_per_flip={:.3}", micros(index) / flips as f64); }
     }
     out.push('\n');
+    if DIAG.load(Relaxed) {
+        let _ = writeln!(out, "NPASS CLIP_STAMP_DIAG label={label} not proven, credits nothing; refused_only_by=shader_write_unknown equal={} differ={}",
+            count(DIAG_EQUAL), count(DIAG_DIFFER));
+    }
 }
 
 #[cfg(test)]

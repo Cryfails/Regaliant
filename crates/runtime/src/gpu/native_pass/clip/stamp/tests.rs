@@ -789,11 +789,11 @@ fn stamp_walk_clip_rechecks_the_tables_at_each_credit() {
         let resolved = fold(1, &[cb.entry()]);
         let cell = whole(&cb, &resolved);
         assert_eq!(cell.at(draw), Ok(1), "the compare path checks once, at first use");
-        assert_eq!(walk_clip(&cell, [draw].into_iter()), Ok(1));
+        assert_eq!(walk_clip(&cell, [draw].into_iter(), Past::No), Ok(1));
         // A table that changes after first use: the compare against the old core's own word would show it,
         // and the native credit path never takes the cached answer.
         put32(block.table + 4, 0);
-        assert_eq!(walk_clip(&cell, [draw].into_iter()), Err(StampRefusal::PairChangedAtUse));
+        assert_eq!(walk_clip(&cell, [draw].into_iter(), Past::No), Err(StampRefusal::PairChangedAtUse));
         assert_eq!(cell.at(draw), Err(StampRefusal::PairChangedAtUse), "a failed recheck sticks");
     });
 }
@@ -1265,7 +1265,7 @@ fn stamp_governing_word_changed_before_use_refuses() {
         put32(set + 8, 0);
         assert_eq!(named(cell.at(draw)), Err("clip_governing_changed_at_use"));
         assert!(!cell.native_ok());
-        assert_eq!(named(walk_clip(&cell, [draw].into_iter())), Err("clip_governing_changed_at_use"));
+        assert_eq!(named(walk_clip(&cell, [draw].into_iter(), Past::No)), Err("clip_governing_changed_at_use"));
         // A raw SET covering the register inside a longer range. (A new arm: the walk's start value is the
         // earlier buffer's word, which was just rewritten.)
         arm(E, true);
@@ -1809,7 +1809,7 @@ fn stamp_walk_clip_moves_no_cursor() {
         let draw = cb.draw();
         let resolved = fold(1, &[cb.entry()]);
         let cell = whole(&cb, &resolved);
-        assert_eq!(walk_clip(&cell, [draw].into_iter()), Ok(1));
+        assert_eq!(walk_clip(&cell, [draw].into_iter(), Past::No), Ok(1));
         let walk = cell.walk.get().unwrap();
         let stream = walk.stream.as_ref().unwrap();
         let region = &stream.region;
@@ -1821,7 +1821,7 @@ fn stamp_walk_clip_moves_no_cursor() {
         );
         // The failed mark is honored: a draw at or after a refused one is refused by name.
         stream.failed.store(draw << 8 | (StampRefusal::StreamChanged as u64 + 1), Release);
-        assert_eq!(walk_clip(&cell, [draw].into_iter()), Err(StampRefusal::StreamChanged));
+        assert_eq!(walk_clip(&cell, [draw].into_iter(), Past::No), Err(StampRefusal::StreamChanged));
     });
 }
 
@@ -2388,4 +2388,185 @@ fn stamp_a_0x9f_pair_with_high_offset_bits_is_refused() {
         let resolved = fold(1, &[cb.entry()]);
         assert_eq!(named(whole(&cb, &resolved).at(draw)), Err("clip_stamp_block_offset"));
     });
+}
+
+/// N2 (held runs): a lookup made on a worker command processor that records a chunk of a held or gated run
+/// refuses by its own name, on the compare path and on the credit path, and it is not sticky.
+#[test]
+fn stamp_a_lookup_in_a_held_or_gated_run_refuses_by_name() {
+    rig(|rig| {
+        let cb = rig.cb(0);
+        cb.clear();
+        cb.clip_block(CLOSED);
+        let draw = cb.draw();
+        let resolved = fold(1, &[cb.entry()]);
+        let cell = whole(&cb, &resolved);
+        assert_eq!(StampRefusal::HeldRun.name(), "clip_stamp_held_run");
+        assert_eq!(named(cell.at_counted(draw, true, Past::HeldRun)), Err("clip_stamp_held_run"));
+        assert_eq!(row("unstamped_held_run"), Some(1));
+        assert_eq!(row("unstamped_past_wait"), Some(0), "its own row, not the main processor's");
+        assert_eq!(walk_clip(&cell, [draw].into_iter(), Past::HeldRun), Err(StampRefusal::HeldRun));
+        assert_eq!(walk_clip(&cell, [draw].into_iter(), Past::Wait), Err(StampRefusal::PastWait));
+        assert_eq!(named(cell.at_counted(draw, true, Past::No)), Ok(1), "not sticky");
+        assert_eq!(walk_clip(&cell, [draw].into_iter(), Past::No), Ok(1));
+        assert_eq!(row("stamped"), Some(1));
+    });
+}
+
+/// N2 (replay): a graphics submission that was enqueued and never applied (replay's `enqueue`) is listed as
+/// unlisted until the source proves it complete.
+#[test]
+fn stamp_a_graphics_sequence_gap_lists_the_missing_submissions() {
+    rig(|rig| {
+        install(Facts { others_zero: true, complete: 1, ..Facts::default() });
+        let first = rig.cb(0);
+        first.clear();
+        first.set(0x204, CLOSED);
+        first.draw();
+        fold(1, &[first.entry()]);
+        // Submission 2 never reached `apply`.
+        let next = rig.cb(1);
+        next.clear();
+        next.set(0x204, CLOSED);
+        let draw = next.draw();
+        let resolved = fold(3, &[next.entry()]);
+        let cell = whole(&next, &resolved);
+        assert_eq!(named(cell.at(draw)), Err("shader_write_unknown"), "submission 2 is not complete");
+        install(Facts { others_zero: true, complete: 2, ..Facts::default() });
+        assert_eq!(named(cell.at(draw)), Ok(1));
+    });
+}
+
+/// N2 (replay): starting a replay stops the stamp, whose submitted counts replay's `enqueue` moves without an apply.
+#[test]
+fn stamp_replay_start_stops_the_stamp() {
+    let source = include_str!("../../../replay.rs");
+    let (_, body) = source.split_once("pub fn start(").expect("replay::start");
+    let body = body.split("\npub fn ").next().unwrap().replace("\r\n", "\n");
+    assert!(body.contains("clip::stamp::stop()"), "replay::start must stop the stamp");
+}
+
+/// CONTEXT_CONTROL (PM4 IT_CONTEXT_CONTROL 0x28): payload dword 0 is the load control (enable bits), dword 1 the
+/// shadow control. With shadowing on (any shadow bit), later SET packets also write the shadow memory.
+#[test]
+fn stamp_context_control_with_a_shadow_bit_refuses_by_name() {
+    let context_control = |load: u32, shadow: Option<u32>| {
+        let mut words = vec![pm4_hdr(cmd::op::CONTEXT_CONTROL, if shadow.is_some() { 2 } else { 1 }, false), load];
+        words.extend(shadow);
+        words
+    };
+    // Load bits alone, or a shadow word with no bit set: nothing is shadowed.
+    for (load, shadow) in [(0x8000_0001, Some(0)), (0, Some(0)), (0x8001_8003, Some(0))] {
+        for hle in [true, false] {
+            rig(|rig| {
+                let cb = rig.cb(0);
+                cb.clear();
+                cb.set(0x204, CLOSED);
+                let words = context_control(load, shadow);
+                if hle { cb.hle(&words); } else { cb.raw(&words); }
+                let draw = cb.draw();
+                let resolved = fold(1, &[cb.entry()]);
+                assert_eq!(named(whole(&cb, &resolved).at(draw)), Ok(1), "load {load:#x} shadow {shadow:?} hle {hle}");
+            });
+        }
+    }
+    // Any shadow bit (per-context state, global config, global uconfig, graphics SH, compute SH, update enable), or
+    // a packet too short to say.
+    for shadow in [Some(1), Some(1 << 1), Some(1 << 15), Some(1 << 16), Some(1 << 24), Some(1 << 31), Some(0xffff_ffff), None] {
+        for hle in [true, false] {
+            rig(|rig| {
+                let cb = rig.cb(0);
+                cb.clear();
+                cb.set(0x204, CLOSED);
+                let words = context_control(0x8000_0001, shadow);
+                if hle { cb.hle(&words); } else { cb.raw(&words); }
+                let draw = cb.draw();
+                let resolved = fold(1, &[cb.entry()]);
+                assert_eq!(named(whole(&cb, &resolved).at_counted(draw, false, false)), Err("clip_stamp_shadowing"), "shadow {shadow:?} hle {hle}");
+                assert_eq!(row("unstamped_shadowing"), Some(1));
+                assert_eq!(StampRefusal::Shadowing.name(), "clip_stamp_shadowing");
+            });
+        }
+    }
+}
+
+/// The diagnostic's line, whole, if the row printed one.
+fn diag_line() -> Option<String> {
+    let mut out = String::new();
+    render(&mut out, "K2", Some(6), E, 1);
+    out.lines().find(|line| line.starts_with("NPASS CLIP_STAMP_DIAG")).map(str::to_string)
+}
+
+/// The CLIP_STAMP row with its timers dropped (they differ run to run).
+fn counts_row() -> String {
+    let mut out = String::new();
+    render(&mut out, "K2", Some(6), E, 1);
+    out.lines().filter(|line| line.starts_with("NPASS CLIP_STAMP ")).flat_map(|line| line.split(' '))
+        .filter(|word| !word.contains("_us")).collect::<Vec<_>>().join(" ")
+}
+
+/// The diagnostic counts the stamp's value against the old core's only for a draw that shader_write_unknown alone
+/// refused; it reads the old core's word only then, prints on a line of its own and credits nothing.
+#[test]
+fn stamp_diag_counts_stamp_against_old_core_for_shader_write_unknown_only() {
+    rig(|rig| {
+        arm_diag(true);
+        reach::install(None);
+        let cb = rig.cb(0);
+        cb.clear();
+        cb.set(0x204, CLOSED);
+        let first = cb.draw();
+        let second = cb.draw();
+        let third = cb.draw();
+        let fourth = cb.draw();
+        let resolved = fold(1, &[cb.entry()]);
+        let cell = whole(&cb, &resolved);
+        // Stamped: nothing to compare, the old core's word is not read.
+        assert_eq!(named(cell.at_counted(first, false, false)), Ok(1));
+        diag_note(|| panic!("a stamped draw is not compared"));
+        assert_eq!(named(cell.at_counted(second, false, false)), Err("shader_write_unknown"));
+        diag_note(|| CLOSED);
+        assert_eq!(named(cell.at_counted(third, false, false)), Err("shader_write_unknown"));
+        diag_note(|| 0);
+        // Another refusal is not compared either, and a note with no lookup before it is not.
+        assert_eq!(named(cell.at_counted(fourth, false, true)), Err("clip_stamp_past_wait"));
+        diag_note(|| panic!("a past-wait refusal is not compared"));
+        diag_note(|| panic!("no lookup before it"));
+        let line = diag_line().expect("armed: its own line");
+        assert!(line.contains("not proven, credits nothing"), "{line}");
+        assert!(line.contains(" equal=1 ") || line.ends_with(" equal=1"), "{line}");
+        assert!(line.contains(" differ=1"), "{line}");
+        assert_eq!(row("stamped"), Some(1), "credits nothing");
+        assert_eq!(row("unstamped_shader_write_unknown"), Some(2));
+    });
+}
+
+/// Arming the diagnostic changes no other row, and it prints nothing when it is not armed.
+#[test]
+fn stamp_diag_changes_no_other_row() {
+    let scenario = |diag: bool| {
+        let mut seen = None;
+        rig(|rig| {
+            arm_diag(diag);
+            reach::install(None);
+            let cb = rig.cb(0);
+            cb.clear();
+            cb.set(0x204, CLOSED);
+            let draws = [cb.draw(), cb.draw(), cb.draw()];
+            let resolved = fold(1, &[cb.entry()]);
+            let cell = whole(&cb, &resolved);
+            for draw in draws {
+                let result = cell.at_counted(draw, false, false);
+                if result == Err(StampRefusal::ShaderWriteUnknown) { diag_note(|| 0); }
+            }
+            seen = Some((counts_row(), diag_line()));
+        });
+        seen.unwrap()
+    };
+    let (off_row, off_line) = scenario(false);
+    let (on_row, on_line) = scenario(true);
+    assert_eq!(off_line, None, "off: no line");
+    assert!(on_line.is_some_and(|line| line.contains("differ=2")));
+    assert_eq!(off_row, on_row);
+    assert!(off_row.contains("stamped=1") && off_row.contains("unstamped_shader_write_unknown=2"), "{off_row}");
 }

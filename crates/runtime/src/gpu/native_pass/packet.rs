@@ -4470,7 +4470,7 @@ pub(in crate::gpu) fn begin_draw(at: u64, worker: bool, command: impl FnOnce() -
 
 /// `begin_draw`; `past` says whether the command processor is past a label wait or held (asked only when the
 /// clip stamp looks the draw up: the stamp refuses then).
-pub(in crate::gpu) fn begin_draw_in(at: u64, worker: bool, past: impl FnOnce() -> bool, command: impl FnOnce() -> usize,
+pub(in crate::gpu) fn begin_draw_in<P: Into<clip::stamp::Past>>(at: u64, worker: bool, past: impl FnOnce() -> P, command: impl FnOnce() -> usize,
     clip_word: impl FnOnce() -> u32,
 ) -> (Option<DrawScope>, BeginRoute) {
     let settings = ACTIVE.load(Relaxed);
@@ -4486,15 +4486,18 @@ pub(in crate::gpu) fn begin_draw_in(at: u64, worker: bool, past: impl FnOnce() -
         return (None, BeginRoute::Replay);
     }
     if active == 0 { return (None, BeginRoute::Old); }
+    // The old core's word is read at most once, by the clip witness or by `clip_stamp_diag`, whichever asks first.
+    let (source, word) = (std::cell::Cell::new(Some(clip_word)), std::cell::OnceCell::new());
+    let clip_word = || *word.get_or_init(|| source.take().expect("read at most once")());
     let cost = PacketTimer::start(Phase::PacketBegin, active);
     let Some((hint, legacy, consumed, proof, stamp)) = with_draw(at, DrawLookup::Begin { worker }, None,
         |hit| {
             let consumed = hit.member.consumed.load(Acquire);
             let unconsumed = consumed == 0;
             if hit.hint.member == 0 && unconsumed && settings & CLIP_CHECK != 0 {
-                hit.sealed.read_clip_witness(&hit.pool.clip_checks, clip_word);
+                hit.sealed.read_clip_witness(&hit.pool.clip_checks, &clip_word);
             }
-            let stamp = (unconsumed && settings & CLIP_STAMP != 0).then(|| hit.sealed.clip_stamp.at_counted(at, worker, past()));
+            let stamp = (unconsumed && settings & CLIP_STAMP != 0).then(|| hit.sealed.clip_stamp.at_counted(at, worker, past().into()));
             (hit.hint, hit.walk.legacy_reads, consumed, hit.sealed.lane_proof, stamp)
         }) else { return (None, BeginRoute::Old); };
     let unconsumed = consumed == 0;
@@ -4521,6 +4524,8 @@ pub(in crate::gpu) fn begin_draw_in(at: u64, worker: bool, past: impl FnOnce() -
             rres: settings & RRES_W != 0, attempt, _retry: None }
     });
     drop(cost);
+    // `clip_stamp_diag`: unscored, after the lookup and its timers; the old core's word is read only on this refusal.
+    if stamp == Some(Err(clip::stamp::StampRefusal::ShaderWriteUnknown)) { clip::stamp::diag_note(&clip_word); }
 
     let command_index = if worker { command() } else { 0 };
     CURRENT.with_borrow(|current| {

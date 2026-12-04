@@ -269,6 +269,7 @@ struct ArmOptions {
     clip_hooks: bool,
     clip_stamp: bool,
     clip_stamp_audit: bool,
+    clip_stamp_diag: bool,
     viewport_hooks: bool,
     view: Option<u32>,
     oldcore_time: oldcore::Mode,
@@ -307,6 +308,7 @@ impl ArmOptions {
                 "clip_hooks" => options.clip_hooks = true,
                 "clip_stamp" => options.clip_stamp = true,
                 "clip_stamp_audit" => options.clip_stamp_audit = true,
+                "clip_stamp_diag" => options.clip_stamp_diag = true,
                 "viewport_hooks" => options.viewport_hooks = true,
                 "oldcore_time=match" => options.oldcore_time = oldcore::Mode::Match,
                 "oldcore_time=timed" => options.oldcore_time = oldcore::Mode::Timed,
@@ -322,10 +324,11 @@ impl ArmOptions {
     fn packet_options(mut self, label: &str) -> Result<Self, &'static str> {
         if self.w0_sync_cause && label != "W0" { return Err(USAGE); }
         if (self.preset_hook || self.armed_ro_reads || self.site_timers || self.legacy_reads
-            || self.witness_b || self.clip_check || self.clip_hooks || self.clip_stamp || self.clip_stamp_audit || self.viewport_hooks)
+            || self.witness_b || self.clip_check || self.clip_hooks || self.clip_stamp || self.clip_stamp_audit || self.clip_stamp_diag || self.viewport_hooks)
             && !packet_label(label) { return Err(USAGE); }
         if self.clip_stamp && !self.clip_hooks { return Err("clip_stamp requires clip_hooks"); }
         if self.clip_stamp_audit && !self.clip_stamp { return Err("clip_stamp_audit requires clip_stamp"); }
+        if self.clip_stamp_diag && !self.clip_stamp { return Err("clip_stamp_diag requires clip_stamp"); }
         if self.refuse_armed && (label != "K" || self.armed_ro_reads) { return Err(USAGE); }
         if self.c2w && (!c3_label(label) || self.legacy_reads) { return Err(USAGE); }
         if self.c2_fault != (label == "F") { return Err(USAGE); }
@@ -607,6 +610,7 @@ fn arm_window<'a>(
                 && readers::registry().is_some_and(|registry| registry.clip_stamp_image());
             super::clip::stamp::arm(epoch, ready);
             super::clip::stamp::arm_audit(options.clip_stamp_audit);
+            super::clip::stamp::arm_diag(options.clip_stamp_diag);
             super::handover::set_clip_init(ready);
         }
         if options.w0_sync_cause { super::rres_w::arm_sync_cause(epoch); }
@@ -659,7 +663,7 @@ pub(super) fn readers_off(finish: impl FnOnce()) {
 }
 
 pub(crate) const USAGE: &str =
-    "usage: npass reset | npass arm <X|A|H|E1|A2|K|K2|K2T|N|U|F|R|TM|T|W|W0|W2|L|A3|P|A4|O1|O2|O3|S> <8|32|128> [seal_order=<0|1>] [cull_join=<0|1>] [lower_draw] [fam2_rows] [draw_sites=<0|1>] [reader_proof=<0|1>] [setters] [preset_hook] [armed_ro_reads|refuse_armed] [site_timers] [legacy_reads] [witness_b] [w0_sync_cause=1] [clip_check] [clip_hooks] [clip_stamp] [clip_stamp_audit] [viewport_hooks] [native_emit=2|4] [c3_stop_trace] [oldcore_time=<match|timed>] [view=<n>] | npass report | npass switch stream_receipts <0|1> | npass fault_shadow <0|1>";
+    "usage: npass reset | npass arm <X|A|H|E1|A2|K|K2|K2T|N|U|F|R|TM|T|W|W0|W2|L|A3|P|A4|O1|O2|O3|S> <8|32|128> [seal_order=<0|1>] [cull_join=<0|1>] [lower_draw] [fam2_rows] [draw_sites=<0|1>] [reader_proof=<0|1>] [setters] [preset_hook] [armed_ro_reads|refuse_armed] [site_timers] [legacy_reads] [witness_b] [w0_sync_cause=1] [clip_check] [clip_hooks] [clip_stamp] [clip_stamp_audit] [clip_stamp_diag] [viewport_hooks] [native_emit=2|4] [c3_stop_trace] [oldcore_time=<match|timed>] [view=<n>] | npass report | npass switch stream_receipts <0|1> | npass fault_shadow <0|1>";
 
 fn require_measurement() -> Result<(), &'static str> {
     if flightrec::measurement_owned_by(flightrec::MeasurementOwner::NativePass) {
@@ -1499,6 +1503,13 @@ mod tests {
             assert!(armed.site_timers && armed.legacy_reads && armed.armed_ro_reads);
         }
         assert!(options.packet_options("A").is_err());
+    }
+
+    #[test]
+    fn clip_stamp_diag_needs_clip_stamp_and_is_off_by_default() {
+        assert!(!ArmOptions::parse(["clip_hooks", "clip_stamp"]).unwrap().clip_stamp_diag);
+        assert!(ArmOptions::parse(["clip_hooks", "clip_stamp", "clip_stamp_diag"]).unwrap().packet_options("K2").unwrap().clip_stamp_diag);
+        assert!(ArmOptions::parse(["clip_hooks", "clip_stamp_diag"]).unwrap().packet_options("K2").is_err());
     }
 
     #[test]

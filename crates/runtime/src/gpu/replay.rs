@@ -359,6 +359,8 @@ pub fn start(iterations: u32, ab: Option<(String, u64, u64)>, timeline: u32) -> 
         g.phase = Phase::Armed;
         g.frame.clear();
     }
+    // Replay's `enqueue` counts submissions that never reach `apply`: the stamp's lists would miss them.
+    super::native_pass::clip::stamp::stop();
     ACTIVE.store(true, Ordering::SeqCst);
     let r = crate::thread::spawn_host(
         "gpu-replay",

@@ -1,18 +1,16 @@
 # Demon's Souls on Windows with Regaliant
 
-Regaliant handles graphics like an emulator. It makes the game think it's talking to a PS5 graphics chip. I call that the old core. For each draw the game sends, it reads back settings, looks up resources and builds commands for your graphics card. Those extra reads, copies and handoffs take time. If the card has to wait for a copy to arrive, the frame can hitch. The game's CPU code already runs directly on Windows.
+The game's CPU instructions run directly on the PC. Its graphics code sees a PS5-style GPU command interface. The old core, Regaliant's current graphics engine, reads the game's stream of GPU commands and state changes. It reads game memory to resolve the render settings and identify the buffers and textures bound to each draw. It then issues the work again as Vulkan commands.
+
+These steps can cause spikes in frame time. The CPU spends time reading draw state and checking whether earlier writes are visible to the GPU. A draw can wait for a buffer transfer or for another thread to hand off a job. When the CPU needs a result from the GPU, it can also stall until the GPU finishes the work and transfers the result back.
 
 ## What this fork is for
 
-I'm building a native PC engine for steadier frames across the whole game. It'll draw directly on your graphics card using the game's draw data, settings and resources. Each draw will arrive with its prepared shader already picked and attached, skipping the lookup.
+A native Vulkan renderer is in development to replace GPU emulation across the whole game. When the game marks a draw ready, the renderer will read its arguments, render state and resource versions directly from the game's data structures. It will build the Vulkan draw with its shader objects and resource bindings ready before command recording. Recording each draw will bypass console command decoding and shader or pipeline lookups.
 
-I'll keep the existing shader translator. It'll build the full set on first setup and again only when you change your graphics card or driver. Later sessions will reuse those shaders and load what they need before play. I want every effect to appear without pausing gameplay to compile or load a shader.
+Shader preparation will use the existing translator. First setup will compile the full shader set for the installed graphics card and driver. Only a change of card or driver will trigger fresh compilation. Later runs will load compatible shader binaries before play. The target is zero on-demand shader compilation or loading during gameplay.
 
-Graphics data the game uses again will stay ready on the card. The engine will send only what changes, read results back only when the game needs them and handle large sets of draw data in chunks. You'll have separate controls for settings like shadow quality and draw distance.
-
-I'll reuse the parts of the old renderer I can make native and remove the old core and its tools as the new engine takes over their jobs.
-
-I'll start with a few draws and use picture and timing checks to guide each replacement.
+Reusable buffers and textures will stay in device-local memory on the graphics card. Only changed data will be staged for transfer. The renderer will track CPU and GPU ownership for each resource version and explicitly order reads and writes. It will read GPU results back only when the game consumes them and process large groups of draws in bounded chunks. Shadow quality and draw distance will have separate controls.
 
 <p align="center"><img src="assets/regaliant-logo.png" alt="Regaliant" width="560"></p>
 

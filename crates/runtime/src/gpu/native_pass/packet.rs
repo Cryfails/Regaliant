@@ -3691,14 +3691,6 @@ pub(in crate::gpu) fn prepare_submission(queue: u32, buffers: &[(u64, u32)]) -> 
             window.as_ref().filter(|score| score.epoch == active).cloned()
         });
     }
-    if settings & RRES_W != 0 {
-        let Some(parts) = pool.w_parts(active) else { return Batch::default(); };
-        batch.w_parts = Some(parts);
-    }
-    if settings & RRES_W2 != 0 {
-        let Some(score) = super::rres_w2::score(active) else { return Batch::default(); };
-        batch.w2 = Some(score);
-    }
     let _submission = if settings & (RRES_W | RRES_W2) != 0 {
         let Some((submission, (parts, score))) = submissions::RRES.measure(active, || {
             let parts = if settings & RRES_W != 0 { Some(pool.w_parts(active)?) } else { None };

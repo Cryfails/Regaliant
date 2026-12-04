@@ -318,6 +318,28 @@ fn seal_facts(part: &Part<'_>, seal: &SealNeed, ordinal: usize, src: &Source) ->
     facts_with(seal, part.view.run_ordinal(member) as u32, run.instance.ok(), src)
 }
 
+/// The write slots of the pair that sealed run `run` of the walk, as `[vertex, pixel]` bit sets (bit n: a written resource is bound at
+/// descriptor slot n); a pair with no pixel stage gives 0 for it. None: unknown (the seal refused, no segment holds the run, no lowering,
+/// or a stage's `write_slots` is None: it has a slot past 63, or no Binding row). Read from the lowering's `write_slots` until P3a's
+/// `pair_writes` accessor lands (DIAG-P3A-7B-ADAPTER A5): then the body is that one call.
+#[allow(dead_code)] // 7B's `WriteFacts` answers from it (step W).
+pub(super) fn pair_write_bits(seal: &SealNeed, run: u32) -> Option<[u64; 2]> { pair_write_bits_with(seal, run, &Source::LIVE) }
+
+fn pair_write_bits_with(seal: &SealNeed, run: u32, src: &Source) -> Option<[u64; 2]> {
+    seal.status.ok()?;
+    let segment = segment_of(&seal.segments, run)?;
+    let Some(Ok(lowered)) = (src.lowered)(segment.pair.handle) else { return None };
+    let pixel = match &lowered.pixel {
+        Some((stage, _)) => stage.write_slots?,
+        None => 0,
+    };
+    Some([lowered.vertex.write_slots?, pixel])
+}
+
+/// 7B's keys P3b answers at all: depth 0 only. A compute dispatch is never a sealed member, so it never matches.
+#[allow(dead_code)] // 7B's `WriteFacts` asks it (step W).
+pub(super) fn key_answerable(depth: u8) -> bool { depth == 0 }
+
 /// The mapping of the walk's private `Guard` to the lowering's `RootGuard`.
 fn root_guard(guard: Guard) -> lowering::RootGuard {
     match guard {
@@ -3253,8 +3275,8 @@ mod tests {
     const NO_P3: SealView<'static> = SealView { need: NO_NEED, facts: &no_facts };
 
     /// Lowerings by handle: 0 a vertex stage whose only user word is the instance word, 1 one that also needs the root pair, 2 the first
-    /// with a pixel stage. User masks 0b011, 0b111, 0b011.
-    static LOWS: std::sync::OnceLock<[lowering::Lowered; 3]> = std::sync::OnceLock::new();
+    /// with a pixel stage, 3 and 4 with write slots. User masks 0b011, 0b111, 0b011.
+    static LOWS: std::sync::OnceLock<[lowering::Lowered; 5]> = std::sync::OnceLock::new();
 
     fn fixture_lowered(handle: u16) -> Option<Result<&'static lowering::Lowered, Refusal>> {
         let vertex = |user_count: u8, user_mask: u32| {
@@ -3266,6 +3288,12 @@ mod tests {
             lowering::Lowered { vertex: vertex(1, 0b011), pixel: None, writes_resource: false },
             lowering::Lowered { vertex: vertex(2, 0b111), pixel: None, writes_resource: false },
             lowering::Lowered { vertex: vertex(1, 0b011), pixel: Some((stage(0, 4, 0), 0x40)), writes_resource: false },
+            // 3 writes slots 0 and 2 in the vertex stage and slot 1 in the pixel stage; 4 has a vertex stage with unknown write slots.
+            lowering::Lowered {
+                vertex: lowering::LoweredStage { write_slots: Some(0b101), ..vertex(1, 0b011) },
+                pixel: Some((lowering::LoweredStage { write_slots: Some(0b10), ..stage(0, 4, 0) }, 0x40)), writes_resource: true,
+            },
+            lowering::Lowered { vertex: lowering::LoweredStage { write_slots: None, ..vertex(1, 0b011) }, pixel: None, writes_resource: true },
         ]);
         lows.get(usize::from(handle)).map(Ok)
     }
@@ -3514,6 +3542,30 @@ mod tests {
         score.opening.c3_refusals(&mut out, "N");
         assert!(out.contains("NPASS C3 label=N part_closed_early=1 reason=room_grew at_recording_start=1 parts=1 members_old=2"), "{out}");
         let _ = defer::release();
+    }
+
+    #[test]
+    fn pair_write_bits_read_the_sealed_lowering_and_key_answerable_is_depth_zero() {
+        // A read-only pair writes nothing, with or without a pixel stage.
+        assert_eq!(pair_write_bits_with(&p3_seal(&[(0, 0, None)]), 0, &OK), Some([0, 0]));
+        assert_eq!(pair_write_bits_with(&p3_seal(&[(0, 2, Some(0x40))]), 0, &OK), Some([0, 0]));
+        // Written slots, vertex then pixel.
+        let seal = p3_seal(&[(0, 0, None), (2, 3, Some(0x40))]);
+        assert_eq!(pair_write_bits_with(&seal, 1, &OK), Some([0, 0]));
+        assert_eq!(pair_write_bits_with(&seal, 2, &OK), Some([0b101, 0b10]));
+        // A stage whose write slots are unknown, a handle with no lowering, a refused seal, NONE and a run before every segment: unknown.
+        assert_eq!(pair_write_bits_with(&p3_seal(&[(0, 4, None)]), 0, &OK), None);
+        assert_eq!(pair_write_bits_with(&p3_seal(&[(0, 9, None)]), 0, &OK), None);
+        assert_eq!(pair_write_bits_with(&SealNeed { status: Err(Refusal::StoreMiss), ..seal }, 2, &OK), None);
+        assert_eq!(pair_write_bits_with(&SealNeed::NONE, 0, &OK), None);
+        assert_eq!(pair_write_bits_with(&p3_seal(&[(3, 0, None)]), 2, &OK), None);
+        // The plan's writes flag follows the same lowerings: a written resource, or a missing lowering, counts as writing.
+        assert!(p3_plan(0, 1, &p3_seal(&[(0, 3, None)]), 6, OK).writes_resource());
+        assert!(p3_plan(0, 1, &p3_seal(&[(0, 9, None)]), 6, OK).writes_resource());
+        assert!(!p3_plan(0, 1, &p3_seal(&[(0, 0, None)]), 6, OK).writes_resource());
+        // 7B's depth-0 keys only: a deeper key is not answered.
+        assert!(key_answerable(0));
+        assert!(!key_answerable(1) && !key_answerable(u8::MAX));
     }
 
     #[test]

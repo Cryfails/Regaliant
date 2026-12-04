@@ -121,6 +121,10 @@ pub(in crate::gpu::native_pass) struct LoweredStage {
     pub resources: Box<[LoweredResource]>,
     /// The SGPR descriptor and one per Binding row.
     pub descriptors: u16,
+    /// Bit n: some written resource is bound at descriptor slot n (the SGPR block's binding is
+    /// engine memory and adds none). None when a written resource has a slot of 64 or more, or
+    /// no Binding row: the caller must treat what it may write as unknown.
+    pub write_slots: Option<u64>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -279,12 +283,31 @@ pub(in crate::gpu::native_pass) fn lower_stage(
     put(sgpr.c, Src::CodeBase { high: false })?;
     put(sgpr.c.saturating_add(1), Src::CodeBase { high: true })?;
     words.sort_by_key(|word| word.dst);
+    let write_slots = write_slots(&outputs, write_bits);
     Ok(LoweredStage {
         code_hash, dwords: head.c as u16, sgpr_pc: sgpr.b as u8, sgpr_binding: sgpr.a,
         user_count: user_count as u8, user_mask: head.b, words: words.into(), pointers: pointers.into(),
         descriptors: u16::try_from(1 + outputs.len()).map_err(|_| Refusal::ProgramInterface)?,
         resources: outputs.into(),
+        write_slots,
     })
+}
+
+/// The descriptor slots through which the stage may write: for each written resource, the slot of
+/// each Binding row that names it.
+fn write_slots(outputs: &[LoweredResource], write_bits: &[ResourceWriteBits]) -> Option<u64> {
+    let mut slots = 0u64;
+    for (index, bits) in write_bits.iter().enumerate() {
+        if !bits.written { continue; }
+        let mut bound = false;
+        for output in outputs.iter().filter(|output| usize::from(output.resource) == index) {
+            if output.binding >= 64 { return None; }
+            slots |= 1 << output.binding;
+            bound = true;
+        }
+        if !bound { return None; }
+    }
+    Some(slots)
 }
 
 /// Lower a pair. A refusal of either stage refuses the pair.
@@ -306,6 +329,11 @@ pub(in crate::gpu::native_pass) fn lower(
 pub(in crate::gpu::native_pass) fn uses_base_word(user_mask: u32, inst_loc: u32) -> Option<bool> {
     let slot = inst_loc.checked_sub(GS_USER_DATA).filter(|&slot| slot < 32)?;
     Some(user_mask >> slot & 1 != 0)
+}
+
+/// `cpu_args_fact` of the live flag: one Acquire load.
+pub(in crate::gpu::native_pass) fn cpu_args_now() -> Option<bool> {
+    cpu_args_fact(crate::gpu::shaders::cpu_args_any())
 }
 
 /// `Some(false)` only when no program has ever resolved inputs from its start-instance word on
@@ -583,6 +611,44 @@ mod tests {
         assert_eq!((PUSH_WORDS, STATE_WORDS_MAX), (1, 5));
         assert_eq!((array_words(0, 3), array_words(1, 0), array_words(1, 1), array_words(8, 1), array_words(9, 1)), (0, 0, 1, 1, 2));
         defer::abandon();
+    }
+
+    #[test]
+    fn write_slots_name_the_descriptor_slots_of_written_resources() {
+        let spec = spec('v', 4);
+        let slots = |rows: &[RecipeRow], bits: &[ResourceWriteBits]| lower_stage(rows, &spec, Some(bits), 0).unwrap().write_slots;
+        assert_eq!(slots(&rows(), &bits()), Some(0), "read only");
+        // The buffer written, bound at slot 5; the image's slot 3 adds nothing.
+        let mut written = rows();
+        written[4].flags |= WRITTEN;
+        written[18].a = 5;
+        let mut bits = bits();
+        bits[0].written = true;
+        assert_eq!(slots(&written, &bits), Some(1 << 5));
+        // Both resources written: the image is bound at slot 3.
+        written[9].flags |= WRITTEN;
+        bits[1].written = true;
+        assert_eq!(slots(&written, &bits), Some(1 << 5 | 1 << 3));
+        written[18].a = 63;
+        assert_eq!(slots(&written, &bits), Some(1 << 63 | 1 << 3));
+        written[18].a = 64;
+        assert_eq!(slots(&written, &bits), None, "a slot past the 64 bits");
+        // A written buffer with no Binding row cannot be placed.
+        let mut unbound = written.clone();
+        unbound.remove(18);
+        assert_eq!(slots(&unbound, &bits), None, "a written resource that has no slot");
+        // The SGPR block's binding is never a bit.
+        let mut sgpr = rows();
+        sgpr[1].a = 2;
+        assert_eq!(slots(&sgpr, &self::bits()), Some(0));
+    }
+
+    #[test]
+    fn the_cpu_args_fact_follows_the_live_flag() {
+        let any = crate::gpu::shaders::cpu_args_any();
+        assert_eq!(cpu_args_fact(any), if any { None } else { Some(false) });
+        // The flag only goes up: a later read is never lower.
+        assert!(crate::gpu::shaders::cpu_args_any() || !any);
     }
 
     #[test]

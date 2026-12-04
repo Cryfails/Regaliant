@@ -239,10 +239,20 @@ pub(in crate::gpu::native_pass) fn native_early_ok(
 }
 
 /// Decoded effective write flags for the selected +911ab0 preset.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(in crate::gpu::native_pass) struct PresetWrites {
     pub z_write: bool,
     pub s_write: bool,
+}
+
+impl PresetWrites {
+    /// The marks of the 32 preset bytes, by the one rule capture, seal and claim share (the
+    /// claim's `part_writes`): `z_write = z_enable && z_write_bit`, `s_write = stencil_enable`.
+    /// A selector with no mapping gives `None`; the stencil mask dwords are not read.
+    pub(in crate::gpu::native_pass) fn from_preset(bytes: &[u8; 32]) -> Option<Self> {
+        let preset = super::preset::decode_depth_stencil(bytes).ok()?;
+        Some(Self { z_write: preset.z_enable && preset.z_write_bit, s_write: preset.stencil_enable })
+    }
 }
 
 /// Class P supplies MRTZ export presence from the retained shader instructions
@@ -500,6 +510,37 @@ mod tests {
         let form = |writes| StoreId::new(vertex, Some(pixel), Some(0), None, captured_early_ok(&code, 0x50, writes, true));
         assert_eq!(form(Some(stencil)).unwrap().spec.early_ok, Some(false));
         assert_eq!(form(None), Err(Unformed::EarlyOkPresetWrites));
+    }
+
+    fn preset_bytes(depth_control: u32, stencil_control: u32) -> [u8; 32] {
+        let mut bytes = [0; 32];
+        bytes[4..8].copy_from_slice(&depth_control.to_le_bytes());
+        bytes[0xc..0x10].copy_from_slice(&stencil_control.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn preset_writes_follow_the_claims_rule_over_a_depth_control_grid() {
+        // The marks the claim holds against the live registers: packet/c2w.rs part_writes
+        // (lines 803-808): [z_enable && z_write_bit, stencil_enable], that is
+        // depth_control & 6 == 6 and depth_control & 1.
+        for dctl in 0..0x400u32 {
+            let expected = PresetWrites { z_write: dctl & 6 == 6, s_write: dctl & 1 != 0 };
+            assert_eq!(PresetWrites::from_preset(&preset_bytes(dctl, 0)), Some(expected), "dctl {dctl:#x}");
+        }
+        // The stencil mask dwords play no part.
+        let mut bytes = preset_bytes(0x7, 0);
+        bytes[0x10..0x20].fill(0xff);
+        assert_eq!(PresetWrites::from_preset(&bytes), Some(PresetWrites { z_write: true, s_write: true }));
+    }
+
+    #[test]
+    fn preset_writes_refuse_an_unmapped_selector() {
+        // Stencil op 2 (ONES) has no mapping: the front fail op always, the back one only when
+        // the back face bit is set.
+        assert_eq!(PresetWrites::from_preset(&preset_bytes(0x7, 2)), None);
+        assert_eq!(PresetWrites::from_preset(&preset_bytes(0x7, 2 << 12)).map(|w| w.z_write), Some(true));
+        assert_eq!(PresetWrites::from_preset(&preset_bytes(0x87, 2 << 12)), None);
     }
 
     #[test]

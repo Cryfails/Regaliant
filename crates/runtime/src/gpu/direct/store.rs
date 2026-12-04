@@ -11,6 +11,9 @@ use super::store_id::Fnv;
 use crate::gpu::shaders::hash_words;
 use rdna::translate::{Spec, Stage};
 
+// Used by the recipe projection from the next commit on.
+#[allow(dead_code)]
+pub(in crate::gpu::native_pass) mod kinds;
 mod native;
 pub(in crate::gpu::native_pass) mod recipe;
 pub(crate) mod startup;

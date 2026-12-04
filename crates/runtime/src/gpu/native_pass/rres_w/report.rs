@@ -84,4 +84,5 @@ pub(in crate::gpu::native_pass) fn render(out: &mut String, label: &str, view: O
     }
     let rres_batch_moved = t[MOVED];
     let _ = writeln!(out, "NPASS RRES rres_batch_moved label={label} view={view} parts={rres_batch_moved}");
+    let _ = writeln!(out, "NPASS RRES_HANDOVER label={label} view={view} settled_closes={} unhanded_parts={}", t[SETTLED], t[UNHANDED]);
 }

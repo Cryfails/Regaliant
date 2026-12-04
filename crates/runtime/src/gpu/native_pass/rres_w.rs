@@ -363,6 +363,7 @@ struct Part {
     appended_index: bool,
     depth_unit: bool,
     depth_gen: u64,
+    handed: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -477,6 +478,22 @@ pub(super) fn fixture_resolve_index() {
     });
 }
 
+/// The handover without an executor: the batch the resolver would have answered in.
+#[cfg(test)]
+pub(super) fn fixture_handover(batch: Option<u64>) {
+    LOCAL.with_borrow_mut(|l| {
+        let p = l.part.as_mut().unwrap();
+        p.handed = true;
+        p.batch = batch;
+        p.last_batch = batch;
+    });
+}
+
+#[cfg(test)]
+pub(super) fn fixture_part_batch() -> Option<u64> {
+    LOCAL.with_borrow(|l| l.part.as_ref().and_then(|p| p.batch))
+}
+
 pub(super) fn start_part(walk: Walk, address: u64, first: usize, worker: bool, parts_for_walk: u64, index: impl Iterator<Item = (usize, Result<Option<IndexRange>, Reason>)>) {
     LOCAL.with_borrow_mut(|l| {
         l.flush();
@@ -507,6 +524,7 @@ pub(super) fn start_part(walk: Walk, address: u64, first: usize, worker: bool, p
             },
             config_valid: false, old_snapshot: [0; 2], repeat_source: None,
             union_refused: false, member_refused: false, appended_index: false, depth_unit: false, depth_gen: 0,
+            handed: false,
         };
         if !worker { part.refuse(Reason::Main); }
         if full { part.refuse(Reason::Full); }
@@ -548,6 +566,8 @@ pub(super) fn member(walk: Walk, i: usize, at: u64, next_at: Option<u64>,
     });
 }
 
+/// Per-member bookkeeping at the start of a draw. The first member's work is
+/// the handover: it waits until the draw has made its own read syncs.
 pub(super) fn prepare(exec: Option<&mut Exec>) {
     LOCAL.with_borrow_mut(|l| {
         if l.at == 0 { return; }
@@ -555,27 +575,45 @@ pub(super) fn prepare(exec: Option<&mut Exec>) {
         let s = &mut **s;
         if p.members > 1 && !std::mem::take(&mut p.appended_index) { return; }
         let Some(exec) = exec else { p.refuse(Reason::Batch); return; };
-        let first = p.members == 1;
-        if first {
-            p.config_valid = exec.w_config(p.config).is_ok();
-            let start = tick();
-            if !s.ranges.is_empty() && p.worker && p.config_valid && !exec.w_batch_open() {
-                match exec.w_begin() {
-                    Ok(began) => p.began = began,
-                    Err(reason) => p.refuse(reason),
-                }
-            }
-            if p.began { p.begin_ticks = tick().wrapping_sub(start); }
-        }
+        if p.members == 1 { return; }
         let start = tick();
-        if first {
-            p.batch = exec.w_batch_open().then(|| exec.w_batch());
-            p.last_batch = p.batch;
-            match exec.begin_place_try(p.config).map_err(Reason::place) {
-                Ok(walk) => p.placement = Some(walk),
+        probe_member(p, s, exec, false);
+        p.try_ticks += tick().wrapping_sub(start);
+    });
+}
+
+/// The first member's batch, config, placement walk and index probes, taken
+/// after the draw's own read syncs (the old core may flush there). Taken once.
+pub(in crate::gpu) fn handover(exec: &mut Exec) {
+    LOCAL.with_borrow_mut(|l| {
+        if l.at == 0 { return; }
+        let (Some(p), Some(s)) = (&mut l.part, &mut l.scratch) else { return; };
+        let s = &mut **s;
+        if p.members != 1 || p.handed { return; }
+        p.handed = true;
+        p.config_valid = exec.w_config(p.config).is_ok();
+        let start = tick();
+        if !s.ranges.is_empty() && p.worker && p.config_valid && !exec.w_batch_open() {
+            match exec.w_begin() {
+                Ok(began) => p.began = began,
                 Err(reason) => p.refuse(reason),
             }
         }
+        if p.began { p.begin_ticks = tick().wrapping_sub(start); }
+        let start = tick();
+        p.batch = exec.w_batch_open().then(|| exec.w_batch());
+        p.last_batch = p.batch;
+        match exec.begin_place_try(p.config).map_err(Reason::place) {
+            Ok(walk) => p.placement = Some(walk),
+            Err(reason) => p.refuse(reason),
+        }
+        probe_member(p, s, exec, true);
+        p.try_ticks += tick().wrapping_sub(start);
+    });
+}
+
+fn probe_member(p: &mut Part, s: &mut Scratch, exec: &Exec, first: bool) {
+    {
         let probe = |p: &mut Part, range: IndexRange, union: bool| -> Answer {
             if union && range.pages() > 16 { return Err(Reason::UnionSize); }
             let Some(walk) = &p.placement else { return Err(p.reason.unwrap_or(Reason::Batch)); };
@@ -625,8 +663,7 @@ pub(super) fn prepare(exec: Option<&mut Exec>) {
             }
             check_member(p, member.range_slot);
         }
-        p.try_ticks += tick().wrapping_sub(start);
-    });
+    }
 }
 
 pub(in crate::gpu) fn active() -> bool { LOCAL.with_borrow(|l| l.at != 0) }
@@ -700,7 +737,15 @@ pub(super) fn batch_close(batch: u64, site: &'static str, reason: &'static str) 
         let end = l.end;
         let Some(p) = &mut l.part else { return; };
         let between = p.next_at.is_some_and(|next| p.last_at <= at && at < next && next < end);
-        if (active && at == p.last_at) || between {
+        let on_member = active && at == p.last_at;
+        // The first member's own read sync before its handover is counted, not a move.
+        if on_member && !p.handed && p.last == p.first && site == "submit_for" && reason == "sync"
+            && super::rres_w2::cause_read_site().is_some()
+        {
+            add(SETTLED, 1);
+            return;
+        }
+        if on_member || between {
             let close = details::Move::closed(p, at, opcode, batch, site, reason);
             p.closes.close(close);
         }
@@ -1147,8 +1192,10 @@ const UNION_REFUSED_PARTS: usize = 32;
 const RANGE_REFUSED_PARTS: usize = 33;
 const UNION_COMPARED: usize = 34;
 const UNION_DIFFERENT: usize = 35;
+const SETTLED: usize = 36;
+const UNHANDED: usize = 37;
 static EPOCH: AtomicU64 = AtomicU64::new(0);
-static TOTAL: [AtomicU64; 36] = [const { AtomicU64::new(0) }; 36];
+static TOTAL: [AtomicU64; 38] = [const { AtomicU64::new(0) }; 38];
 static REFUSE: [[[AtomicU64; 3]; REASONS.len()]; 2] =
     [const { [const { [const { AtomicU64::new(0) }; 3] }; REASONS.len()] }; 2];
 const UNIT_N: usize = 0;
@@ -1237,6 +1284,8 @@ impl Local {
         self.at = 0;
         let Some(mut p) = self.part.take() else { return; };
         if p.walk.0 != EPOCH.load(Relaxed) { return; }
+        // The first member never reached the handover: nothing was answered for it.
+        if !p.handed { p.refuse(Reason::Batch); add(UNHANDED, 1); }
         if self.scratch.as_ref().is_some_and(|s| s.index_members.len() as u64 > p.members) {
             p.shortened = true;
             p.refuse(Reason::IndexPart);

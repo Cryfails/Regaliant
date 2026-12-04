@@ -1,5 +1,5 @@
 //! W2 collects evidence without claiming or emitting a draw.
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -56,6 +56,8 @@ struct Close {
     disposition: Disposition,
     deferred: bool,
     claims: u64,
+    cause: Cause,
+    pre: bool,
 }
 
 // The first close number is unique to this part within the score's epoch.
@@ -162,6 +164,163 @@ const OPERATIONS: &[(&str, &str)] = &[
 ];
 const UNKNOWN: usize = OPERATIONS.len() - 1;
 
+/// The flush that closed a batch (RRES.28 receipt). Token order is the row order.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub(super) enum Site {
+    CpIndirect, Stage, FwdOrder, Texture, Index, DepthGrowth, FastClear, ReserveFull, PartEnd,
+    HomeWriteback, Other, Unknown,
+}
+const SITES: usize = 12;
+const SITE_ALL: [Site; SITES] = [
+    Site::CpIndirect, Site::Stage, Site::FwdOrder, Site::Texture, Site::Index, Site::DepthGrowth,
+    Site::FastClear, Site::ReserveFull, Site::PartEnd, Site::HomeWriteback, Site::Other, Site::Unknown,
+];
+
+impl Site {
+    fn name(self) -> &'static str {
+        match self {
+            Self::CpIndirect => "cp_indirect", Self::Stage => "stage", Self::FwdOrder => "fwd_order",
+            Self::Texture => "texture", Self::Index => "index", Self::DepthGrowth => "depth_growth",
+            Self::FastClear => "fast_clear", Self::ReserveFull => "reserve_full", Self::PartEnd => "part_end",
+            Self::HomeWriteback => "home_writeback", Self::Other => "other", Self::Unknown => "unknown",
+        }
+    }
+
+    /// The five reads a draw makes of its own operands before the handover.
+    pub(super) fn is_read(self) -> bool {
+        matches!(self, Self::CpIndirect | Self::Stage | Self::FwdOrder | Self::Texture | Self::Index)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub(super) enum Branch { HomeWriteback, OwnWrites, Named, None }
+
+impl Branch {
+    fn name(self) -> &'static str {
+        match self {
+            Self::HomeWriteback => "home_writeback", Self::OwnWrites => "own_writes",
+            Self::Named => "named", Self::None => "none",
+        }
+    }
+}
+
+impl From<super::rres_w::SyncBranch> for Branch {
+    fn from(branch: super::rres_w::SyncBranch) -> Self {
+        match branch {
+            super::rres_w::SyncBranch::HomeWriteback => Self::HomeWriteback,
+            super::rres_w::SyncBranch::OwnWrites => Self::OwnWrites,
+        }
+    }
+}
+
+/// Site in the low four bits, branch in the next two.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct Cause(u8);
+
+impl Cause {
+    fn new(site: Site, branch: Branch) -> Self { Self(site as u8 | (branch as u8) << 4) }
+    fn site(self) -> Site { SITE_ALL[usize::from(self.0 & 15)] }
+    fn branch(self) -> Branch {
+        match (self.0 >> 4) & 3 { 0 => Branch::HomeWriteback, 1 => Branch::OwnWrites, 2 => Branch::Named, _ => Branch::None }
+    }
+}
+
+// The flush in progress on this thread: a cause (SET) and whether the stage
+// reads are the fwd_order retry (FWD). Guards restore the previous value.
+const CAUSE_SET: u8 = 0x80;
+const CAUSE_FWD: u8 = 0x40;
+thread_local! { static CAUSE: Cell<u8> = const { Cell::new(0) }; }
+
+pub(in crate::gpu) struct CauseGuard(u8);
+impl Drop for CauseGuard {
+    fn drop(&mut self) { CAUSE.with(|cause| cause.set(self.0)); }
+}
+
+fn cause_now() -> Option<Cause> {
+    let raw = CAUSE.with(Cell::get);
+    (raw & CAUSE_SET != 0).then_some(Cause(raw & 0x3f))
+}
+
+fn replace_cause(cause: Cause) -> CauseGuard {
+    let previous = CAUSE.with(Cell::get);
+    CAUSE.with(|raw| raw.set(cause.0 | CAUSE_SET | (previous & CAUSE_FWD)));
+    CauseGuard(previous)
+}
+
+pub(super) fn site_for(branch: Branch, why: usize, cp_ind: bool, fwd: bool) -> Site {
+    use crate::gpu::exec::{SYNC_CP, SYNC_DRAW_INDICES, SYNC_DRAW_READS, SYNC_DRAW_TEXTURES};
+    match why {
+        SYNC_CP if cp_ind => Site::CpIndirect,
+        SYNC_DRAW_READS if fwd => Site::FwdOrder,
+        SYNC_DRAW_READS => Site::Stage,
+        SYNC_DRAW_TEXTURES => Site::Texture,
+        SYNC_DRAW_INDICES => Site::Index,
+        _ if branch == Branch::HomeWriteback => Site::HomeWriteback,
+        _ => Site::Other,
+    }
+}
+
+/// Names the read sync that flushes in `Exec::flush_read_sync`. Only armed windows pay.
+#[inline]
+pub(in crate::gpu) fn read_sync_cause(
+    branch: super::rres_w::SyncBranch, why: usize, cp_ind: impl FnOnce() -> bool,
+) -> Option<CauseGuard> {
+    if packet::w_epoch() == 0 { return None; }
+    let branch = Branch::from(branch);
+    let fwd = CAUSE.with(Cell::get) & CAUSE_FWD != 0;
+    let cp_ind = why == crate::gpu::exec::SYNC_CP && cp_ind();
+    Some(replace_cause(Cause::new(site_for(branch, why, cp_ind, fwd), branch)))
+}
+
+/// Names a flush made for a stated reason. A cause already set (the own-writes
+/// flush inside a read sync) is never replaced.
+#[inline]
+pub(in crate::gpu) fn named_cause(why: &'static str) -> Option<CauseGuard> {
+    if packet::w_epoch() == 0 || CAUSE.with(Cell::get) & CAUSE_SET != 0 { return None; }
+    Some(replace_cause(Cause::new(named_cause_site(why), Branch::Named)))
+}
+
+pub(super) fn named_cause_site(why: &str) -> Site {
+    match why {
+        "depth growth" => Site::DepthGrowth,
+        "fast clear" | "overwritten image" => Site::FastClear,
+        _ => Site::Other,
+    }
+}
+
+/// Marks the fwd_order retry's stage reads.
+#[inline]
+pub(in crate::gpu) fn fwd_scope() -> Option<CauseGuard> {
+    if packet::w_epoch() == 0 { return None; }
+    let previous = CAUSE.with(Cell::get);
+    CAUSE.with(|raw| raw.set(previous | CAUSE_FWD));
+    Some(CauseGuard(previous))
+}
+
+#[cfg(test)]
+pub(super) fn fixture_cause(site: Site, branch: Branch) -> CauseGuard {
+    replace_cause(Cause::new(site, branch))
+}
+
+/// A close the receipt names, whether or not it counts as a move.
+#[derive(Clone, Copy)]
+struct Receipt {
+    close: Close,
+    settled: bool,
+}
+
+/// RRES.28 settle rule: the draw's own read sync, before its handover.
+fn settles(pre: bool, closing: (&'static str, &'static str), site: Site) -> bool {
+    pre && closing == ("submit_for", "sync") && site.is_read()
+}
+
+/// The read site now flushing on this thread, if one is named (RRES.28, W0 half).
+pub(super) fn cause_read_site() -> Option<Site> {
+    cause_now().map(Cause::site).filter(|site| site.is_read())
+}
+
 #[derive(Default)]
 pub(super) struct Score {
     epoch: u64,
@@ -205,9 +364,24 @@ pub(super) struct Score {
     probe_exhausted: AtomicU64,
     probe_high: AtomicU64,
     probe_ticks: AtomicU64,
+    settled_closes: AtomicU64,
+    unhanded_parts: AtomicU64,
+    receipts: [[AtomicU64; 2]; SITES],
+    settled_by: [AtomicU64; SITES],
+    receipt_n: AtomicU64,
+    receipt_details: [Detail<Receipt>; DETAILS],
 }
 
 impl Score {
+    /// Counted at close time; the detail is saved once the close has its `to`.
+    fn save_receipt(&self, receipt: Receipt) {
+        let close = receipt.close;
+        if receipt.settled || close.cause.site() == Site::Unknown || close.disposition != Disposition::End {
+            let n = self.receipt_n.fetch_add(1, Relaxed);
+            if let Some(detail) = self.receipt_details.get(n as usize) { detail.save(receipt); }
+        }
+    }
+
     fn pending_recordings(&self) -> u64 {
         self.recordings.load(Acquire) & !RECORDINGS_CLOSED
     }
@@ -411,6 +585,7 @@ struct Recording {
     part: Option<Part>,
     packet: (u64, u32, bool),
     close: Option<(u64, Close)>,
+    settled: Option<Receipt>,
 }
 
 struct Part {
@@ -425,9 +600,17 @@ struct Part {
     first_visit: bool,
     clear_seen: bool,
     full_range_seen: bool,
+    handed: bool,
 }
 
 impl Recording {
+    fn finish_settled(&mut self, to: Option<u64>) {
+        if let Some(mut receipt) = self.settled.take() {
+            receipt.close.to = to;
+            self.score.save_receipt(receipt);
+        }
+    }
+
     fn pending_reopen(&self, to: u64) -> Option<Reopen> {
         let (n, close) = self.close.as_ref()?;
         (close.from != to).then(|| close.reopen(self.score.epoch, *n, to))
@@ -449,13 +632,16 @@ impl Recording {
             close.to = to;
             close.disposition = disposition;
             close.deferred = deferred;
+            self.score.save_receipt(Receipt { close, settled: false });
             self.score.record_close(n, close);
         }
     }
 
     fn end_part(&mut self) {
         if let Some(part) = &mut self.part {
+            if !part.ended && !part.handed { self.score.unhanded_parts.fetch_add(1, Relaxed); }
             part.ended = true;
+            self.finish_settled(None);
             self.flush_close(Disposition::End, None, false);
         }
     }
@@ -482,6 +668,7 @@ pub(super) fn chunk(epoch: u64, end: u64) -> Option<Chunk> {
         part: None,
         packet: (0, 0, false),
         close: None,
+        settled: None,
     }))))
 }
 
@@ -563,6 +750,7 @@ pub(super) fn member(
                 first_visit: false,
                 clear_seen: false,
                 full_range_seen: false,
+                handed: false,
             });
         } else if let Some(p) = &mut recording.part {
             p.member = id;
@@ -601,6 +789,31 @@ pub(in crate::gpu) fn handoff(bounds: impl FnOnce() -> (u64, u64)) {
         }),
     }
 }
+
+/// The draw has made its own read syncs and is about to bind or record. One
+/// hook with two halves: W0 (the resolver's batch) and W2 (the member's part).
+#[inline]
+pub(in crate::gpu) fn handover(exec: &mut crate::gpu::exec::Exec) {
+    match packet::rres_mode() {
+        None => {}
+        Some(RresMode::Shadow) => super::rres_w::handover(exec),
+        Some(RresMode::Preflight) => handover_preflight(),
+    }
+}
+
+fn handover_preflight() {
+    LOCAL.with_borrow_mut(|local| {
+        if let Some(r) = local
+            && let Some(p) = &mut r.part
+            && r.packet.2 && r.packet.0 == p.at && p.member.ordinal == p.first
+        {
+            p.handed = true;
+        }
+    });
+}
+
+#[cfg(test)]
+pub(super) fn fixture_handover() { handover_preflight(); }
 
 #[cfg(test)]
 pub(super) fn fixture_member_and_next() -> Option<(MemberId, Option<u64>)> {
@@ -773,23 +986,47 @@ pub(in crate::gpu) fn batch_close(batch: u64, site: &'static str, reason: &'stat
             .iter()
             .position(|&op| op == (site, reason))
             .unwrap_or(UNKNOWN);
-        let n = r.score.closes.fetch_add(1, Relaxed);
-        let close = Close {
-                id: p.member,
+        // Only the member's own packet, on the part's first member, before its handover.
+        let pre = on_member && p.member.ordinal == p.first && !p.handed && !terminal;
+        let (id, first, claims) = (p.member, p.first, p.claims);
+        let cause = cause_now().unwrap_or_else(|| Cause::new(
+            if (site, reason) == ("reserve", "full") { Site::ReserveFull }
+            else if terminal { Site::PartEnd }
+            else if (site, reason) != ("submit_for", "sync") { Site::Other }
+            else { Site::Unknown },
+            Branch::None,
+        ));
+        r.finish_settled(None);
+        r.score.receipts[cause.site() as usize][usize::from(!pre)].fetch_add(1, Relaxed);
+        let settled = settles(pre, (site, reason), cause.site());
+        let mut close = Close {
+                id,
                 incarnation: r.incarnation,
-                first: p.first,
+                first,
                 at,
                 opcode,
                 between: !on_member,
-                part_close: *p.first_close.get_or_insert(n),
+                part_close: 0,
                 operation,
                 closing: (site, reason),
                 from: batch,
                 to: None,
                 disposition: Disposition::Unresolved,
                 deferred: false,
-                claims: p.claims,
+                claims,
+                cause,
+                pre,
         };
+        if settled {
+            // A read the draw made of its own operands: counted, not a move.
+            r.flush_close(Disposition::Unresolved, None, false);
+            r.score.settled_closes.fetch_add(1, Relaxed);
+            r.score.settled_by[cause.site() as usize].fetch_add(1, Relaxed);
+            r.settled = Some(Receipt { close, settled: true });
+            return;
+        }
+        let n = r.score.closes.fetch_add(1, Relaxed);
+        close.part_close = *r.part.as_mut().unwrap().first_close.get_or_insert(n);
         r.flush_close(Disposition::Unresolved, None, false);
         r.close = Some((n, close));
         if terminal { r.flush_close(Disposition::End, None, false); }
@@ -806,6 +1043,7 @@ pub(in crate::gpu) fn batch_open(batch: u64, recorded: bool, observation: route:
     LOCAL.with_borrow_mut(|local| {
         if let Some(r) = local {
             r.score.open_checks.fetch_add(1, Relaxed);
+            r.finish_settled(recorded.then_some(batch));
             if let Some((_, close)) = &r.close {
                 let disposition = if recorded && observation == route::BeginObservation::Direct && batch != close.from {
                     Disposition::Reopen
@@ -930,6 +1168,44 @@ impl Score {
         }
         totals
     }
+}
+
+fn render_receipts(out: &mut String, view: &str, score: &Score, closes: u64) {
+    let load = |value: &AtomicU64| value.load(Acquire);
+    let hooks = ["pre", "post"];
+    let (mut receipts, mut pre_hook, mut post_hook) = (0, 0, 0);
+    for site in SITE_ALL {
+        for (hook, name) in hooks.into_iter().enumerate() {
+            let count = load(&score.receipts[site as usize][hook]);
+            receipts += count;
+            if hook == 0 { pre_hook += count; } else { post_hook += count; }
+            if count == 0 { continue; }
+            let settled = if hook == 0 { load(&score.settled_by[site as usize]) } else { 0 };
+            let _ = writeln!(
+                out,
+                "NPASS RRES_CLOSE_SITE label=W2 view={view} site={} hook={name} receipts={count} settled={settled}",
+                site.name()
+            );
+        }
+    }
+    let mut detailed = 0;
+    for Receipt { close, settled } in score.receipt_details.iter().filter_map(Detail::read) {
+        detailed += 1;
+        let Close { id, at, opcode, between, closing: (operation, reason), from, to, cause, pre, .. } = close;
+        let member = if between { format!("between({},{})", id.ordinal, id.ordinal + 1) } else { id.ordinal.to_string() };
+        let to = to.map_or_else(|| "none".into(), |n| n.to_string());
+        let _ = writeln!(
+            out,
+            "NPASS RRES_CLOSE_RECEIPT label=W2 view={view} receipt={detailed} site={} branch={} hook={} settled={} member={member} at={at:#x} opcode={opcode:#x} operation={operation}/{reason} from_batch={from} to_batch={to}",
+            cause.site().name(), cause.branch().name(), hooks[usize::from(!pre)], u8::from(settled)
+        );
+    }
+    let settled_closes = load(&score.settled_closes);
+    let unknown = load(&score.receipts[Site::Unknown as usize][0]) + load(&score.receipts[Site::Unknown as usize][1]);
+    let _ = writeln!(
+        out,
+        "NPASS RRES_CLOSE_SITE_TOTAL label=W2 view={view} receipts={receipts} closes={closes} settled_closes={settled_closes} pre_hook={pre_hook} post_hook={post_hook} unknown={unknown} detailed={detailed}"
+    );
 }
 
 pub(super) fn render(out: &mut String, view: Option<u32>, flips: usize, score: &Score, submissions: packet::SubmissionStatus, drain: Drain) {
@@ -1071,6 +1347,7 @@ pub(super) fn render(out: &mut String, view: Option<u32>, flips: usize, score: &
         out,
         "NPASS RRES_CLOSE_TOTAL label=W2 view={view} closes={closes} confirmed_reopen={reopens} part_end={ended} unresolved_continuation={continuation} detailed={closes_detailed} lost={lost}"
     );
+    render_receipts(out, &view, score, closes);
     let events = load(&score.events);
     let after = load(&score.after_first) + replay.after;
     let unproved = events.saturating_sub(before + after);
@@ -1082,6 +1359,11 @@ pub(super) fn render(out: &mut String, view: Option<u32>, flips: usize, score: &
     let _ = writeln!(
         out,
         "NPASS RRES rres_batch_moved label=W2 view={view} parts={parts}"
+    );
+    let _ = writeln!(
+        out,
+        "NPASS RRES_HANDOVER label=W2 view={view} settled_closes={} unhanded_parts={}",
+        load(&score.settled_closes), load(&score.unhanded_parts)
     );
     let slots = super::rres_w::UNIT_CAP;
     let limit = super::rres_w::W2_PROBES;
@@ -1126,7 +1408,7 @@ mod tests {
             let at = 0x8000;
             let recording = Recording {
                 score: score.clone(), incarnation: 1, end: at + 20, part: None,
-                packet: (at, 0x25, true), close: None,
+                packet: (at, 0x25, true), close: None, settled: None,
             };
             let previous = LOCAL.replace(Some(recording));
             let first = AtomicU32::new(0);
@@ -1212,6 +1494,7 @@ mod tests {
             incarnation: 4, first: 0, at: 0x1000, opcode: 0x25, between: false, part_close: 0,
             operation: 2, closing: ("submit_for", "sync"), from: 10, to: Some(11),
             disposition: Disposition::Unresolved, deferred: true, claims: 0,
+            cause: Cause::new(Site::Unknown, Branch::None), pre: false,
         };
         let first = close.reopen(7, 0, 11);
         assert!(score.admit_begin(first));
@@ -1261,6 +1544,8 @@ mod tests {
                     disposition: Disposition::Reopen,
                     deferred: false,
                     claims: u64::from(n == 17),
+                    cause: Cause::new(Site::Unknown, Branch::None),
+                    pre: false,
                 },
             );
         }

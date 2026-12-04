@@ -2602,6 +2602,7 @@ impl Exec {
         if self.stopped || self.batch_count != r.batch || self.cmd_uses.get() != r.uses || ih.0 != r.index_buf {
             return false;
         }
+        if rres_packet::w_epoch() != 0 { w2::handover(self); }
         let cmd = self.slots[self.cur].cmd;
         let c = ctx();
         old::boundary(OldSegment::Emit);
@@ -3443,6 +3444,7 @@ impl Exec {
                         tries += 1;
                         FWD_ORDER[3].fetch_add(1, Ordering::Relaxed);
                         g = super::super::forward::generation();
+                        let _fwd = w2::fwd_scope();
                         self.sync_for_stage(&vs.reads, SYNC_DRAW_READS);
                         if let Some(p) = ps.as_ref() {
                             self.sync_for_stage(&p.reads, SYNC_DRAW_READS);
@@ -3624,7 +3626,8 @@ impl Exec {
         // them.
         let index_bytes = |size: u32| a.count as u64 * size as u64;
         old::boundary(OldSegment::Index);
-        let witness = rres_packet::w_epoch() != 0 && w::active();
+        let w_on = rres_packet::w_epoch() != 0;
+        let witness = w_on && w::active();
         // (Core2, `tune core2_ind`: the card reads the record; it and the whole index buffer are
         // placed through the mirror, never given a home.)
         let card_placed = match (&a.card, a.index) {
@@ -3647,6 +3650,8 @@ impl Exec {
             }
             _ => None,
         };
+        // The draw's own reads are settled. The first member's batch is taken here.
+        if w_on { w2::handover(self); }
         old::boundary(OldSegment::Pipeline);
         lap.mark(4);
         // A buffer-delta draw takes the last full draw's targets, pipeline

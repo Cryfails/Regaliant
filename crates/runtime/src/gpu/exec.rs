@@ -29361,6 +29361,7 @@ impl Exec {
     #[track_caller]
     fn flush_read_sync(&mut self, branch: super::native_pass::rres_w::SyncBranch, reads: &[(u64, u64)]) {
         use super::native_pass::rres_w as w;
+        let _cause = super::native_pass::rres_w2::read_sync_cause(branch, self.sync_why, || RD_CP_IND.with(|c| c.get()));
         let epoch = w::sync_cause_epoch();
         let stopped_before = (epoch != 0).then(|| self.stopped);
         // A deferred executor may stop at the home copy. A main executor may
@@ -29382,6 +29383,7 @@ impl Exec {
     /// The reason the next flush has (a deferred executor's stop statistics).
     #[track_caller]
     fn flush_for(&mut self, why: &'static str) {
+        let _cause = super::native_pass::rres_w2::named_cause(why);
         self.flush_why = why;
         self.flush();
         self.flush_why = "";

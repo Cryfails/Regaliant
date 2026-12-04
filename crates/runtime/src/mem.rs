@@ -3126,6 +3126,38 @@ pub(crate) fn copy_checked_diagnostic(
     copy_checked_reason(start, bytes, expected_mapping).ok()
 }
 
+#[cfg(test)]
+thread_local! {
+    static DIAGNOSTIC_PAGE_ARMED: std::cell::RefCell<Option<Box<dyn FnMut(u64) -> bool>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[test]
+fn diagnostic_copy_refuses_a_page_armed_after_the_first_page_check() {
+    np12_unarmed_fixture(|base, mapping| {
+        let mut bytes = [0; 2];
+        assert_eq!(copy_checked_diagnostic(base + 4095, &mut bytes, mapping), Some(()));
+        assert_eq!(bytes, [0x37; 2]);
+
+        let mut second_armed = false;
+        DIAGNOSTIC_PAGE_ARMED.with(|check| {
+            *check.borrow_mut() = Some(Box::new(move |page| {
+                if page == base {
+                    second_armed = true;
+                    return false;
+                }
+                assert_eq!(page, base + 4096);
+                second_armed
+            }));
+        });
+        bytes.fill(0);
+        let result = copy_checked_diagnostic(base + 4095, &mut bytes, mapping);
+        DIAGNOSTIC_PAGE_ARMED.with(|check| check.borrow_mut().take());
+        assert_eq!(result, None);
+        assert_eq!(bytes, [0; 2], "the play path must refuse before reading");
+    });
+}
+
 /// Copies a bounded diagnostic range without directly dereferencing guest memory.
 /// The caller supplies the mapping generation for its whole snapshot.
 pub(crate) fn copy_checked_reason(
@@ -3137,6 +3169,7 @@ pub(crate) fn copy_checked_reason(
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
     const MAX_BYTES: usize = 2 * 1024 * 1024;
+    const HOST_PAGE: u64 = 4096;
     let size = bytes.len();
     let end = start.checked_add(size as u64).ok_or_else(|| CopyRefusal::observed(Bounds))?;
     if start < 0x10000 || size == 0 || size > MAX_BYTES {
@@ -3147,7 +3180,18 @@ pub(crate) fn copy_checked_reason(
         return Err(CopyRefusal::new(GenEntry, gen_now));
     }
     let armed_page = || {
-        crate::hosted::first_armed_page(start.max(GUEST_BASE), end.min(GUEST_END))
+        (start & !(HOST_PAGE - 1)..end)
+            .step_by(HOST_PAGE as usize)
+            .find(|&page| {
+                #[cfg(test)]
+                if let Some(armed) = DIAGNOSTIC_PAGE_ARMED.with(|check| {
+                    check.borrow_mut().as_mut().map(|check| check(page))
+                }) {
+                    return armed;
+                }
+                crate::hosted::armed(page)
+            })
+            .map(|page| (page, crate::hosted::page_held(page)))
     };
     let mut region = start;
     while region < end {

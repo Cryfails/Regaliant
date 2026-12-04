@@ -170,6 +170,7 @@ thread_local! {
     static TEST_CAPTURE: Cell<Option<&'static Capture>> = const { Cell::new(None) };
     static TEST_CAPTURE_PAUSED: Cell<bool> = const { Cell::new(false) };
     static BEFORE_NATIVE_COPY: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    static BEFORE_SHADOW_COPY: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Select the capture-capable loops even when capture will activate later.
@@ -260,6 +261,12 @@ struct CodeArena {
     used: AtomicUsize,
 }
 
+enum NativeCopyError {
+    Capacity,
+    Changed,
+    Read { addr: u64, len: usize, map: u64, refusal: CopyRefusal },
+}
+
 impl CodeArena {
     fn new(size: usize) -> Self {
         Self {
@@ -290,7 +297,7 @@ impl CodeArena {
         Some(())
     }
 
-    fn capture(&self, addr: u64, source: NativeSource, span: CodeSpan) -> Result<NativeRegistration, Unformed> {
+    fn capture(&self, addr: u64, source: NativeSource, span: CodeSpan) -> Result<NativeRegistration, NativeCopyError> {
         #[cfg(test)]
         if let Some(before_copy) = BEFORE_NATIVE_COPY.with(|hook| hook.borrow_mut().take()) {
             before_copy();
@@ -303,16 +310,14 @@ impl CodeArena {
             let bytes = &mut block[..(source.len - offset).min(4096)];
             let at = addr + offset as u64;
             if let Err(refusal) = copy_checked_reason(at, bytes, map) {
-                CopySite::NativeCopy.refused(at, bytes.len(), map, refusal);
-                count_shadow_copy(addr, source, &mut block);
-                return Err(Unformed::RegisteredBytes);
+                return Err(NativeCopyError::Read { addr: at, len: bytes.len(), map, refusal });
             }
-            self.copy(span, offset, bytes).ok_or(Unformed::CodeCapacity)?;
+            self.copy(span, offset, bytes).ok_or(NativeCopyError::Capacity)?;
             digest.bytes(bytes);
             offset += bytes.len();
         }
         if digest.finish() != source.code_hash {
-            return Err(Unformed::CodeChanged);
+            return Err(NativeCopyError::Changed);
         }
         // A retry can reuse a larger reservation. Publish only the bytes copied.
         Ok(NativeRegistration { stage: source.stage, code: CodeSpan { len: offset, ..span } })
@@ -330,8 +335,13 @@ impl CodeArena {
 }
 
 #[cold]
-fn count_shadow_copy(addr: u64, source: NativeSource, block: &mut [u8; 4096]) {
+fn count_shadow_copy(addr: u64, source: NativeSource) {
+    #[cfg(test)]
+    if let Some(before_copy) = BEFORE_SHADOW_COPY.with(|hook| hook.borrow_mut().take()) {
+        before_copy();
+    }
     // Restart the digest at the beginning of the source using only scratch space.
+    let mut block = [0u8; 4096];
     let matches = 'shadow: {
         let map = crate::mem::MAP_GEN.load(Acquire);
         let mut digest = Fnv::new();
@@ -441,17 +451,22 @@ impl NativeWitness {
         if span.is_none() {
             *span = arena.reserve(source.len);
         }
-        let result = span.ok_or(Unformed::CodeCapacity).and_then(|span| arena.capture(addr, source, span));
-        let state = match result {
+        let result = span.ok_or(NativeCopyError::Capacity).and_then(|span| arena.capture(addr, source, span));
+        let state = match &result {
             Ok(verified) => {
-                unsafe { (*self.verified.get()).write(verified) };
+                unsafe { (*self.verified.get()).write(*verified) };
                 Self::VERIFIED
             }
-            Err(Unformed::CodeCapacity) => Self::FULL,
-            Err(Unformed::CodeChanged) => Self::CODE_CHANGED,
-            Err(_) => Self::READ_FAILED,
+            Err(NativeCopyError::Capacity) => Self::FULL,
+            Err(NativeCopyError::Changed) => Self::CODE_CHANGED,
+            Err(NativeCopyError::Read { .. }) => Self::READ_FAILED,
         };
         self.state.store(state, Release);
+        // A registration can retry as soon as READ_FAILED is published.
+        if let Err(NativeCopyError::Read { addr: at, len, map, refusal }) = result {
+            CopySite::NativeCopy.refused(at, len, map, refusal);
+            count_shadow_copy(addr, source);
+        }
     }
 
     fn get(&self) -> Result<NativeRegistration, Unformed> {
@@ -2138,6 +2153,32 @@ mod tests {
                 check_manifest(&temp.0, 1);
             }
         }
+    }
+
+    #[test]
+    fn native_read_failure_is_published_before_the_shadow_copy() {
+        use super::super::store_id::{HeaderInputs, VertexInputs};
+
+        let witness = Arc::new(NativeWitness::new(Unformed::RegisteredLayout));
+        let arena = CodeArena::new(4);
+        let source = NativeSource {
+            stage: RegisteredStage {
+                content: std::num::NonZeroU64::new(1).unwrap(),
+                inputs: HeaderInputs::Vertex(VertexInputs { wave64: false, instance_location: None }),
+                ps_shader_control: None,
+            },
+            len: 4,
+            code_hash: 0,
+        };
+        let observed = witness.clone();
+        BEFORE_SHADOW_COPY.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                assert_eq!(observed.state.load(Acquire), NativeWitness::READ_FAILED);
+            }));
+        });
+        witness.offer(&arena, 1, source);
+        assert!(BEFORE_SHADOW_COPY.with(|hook| hook.borrow().is_none()));
+        assert_eq!(witness.get().err(), Some(Unformed::RegisteredBytes));
     }
 
     #[test]

@@ -6,7 +6,8 @@
 
 use crate::gpu::cp::Space;
 use crate::hle::libs::agc_cmd::{DS_MAGIC, REG_VGT_INDEX_TYPE, op};
-use super::part::Refusal;
+use std::cell::Cell;
+use super::part::{HandBack, Refusal};
 
 /// One member's SH action: what the old arm would have left in two SH registers.
 pub(in crate::gpu) type ShAction = [Option<(u32, u32)>; 2];
@@ -53,6 +54,52 @@ pub(in crate::gpu) struct Counts {
     /// The opcode and address of the first old-core packet counted above.
     pub first_old: Option<(u32, u64)>,
 }
+
+impl Counts {
+    /// Adds another record's counts (the first old-core packet stays the first).
+    fn add(&mut self, other: Self) {
+        self.packets_owned += other.packets_owned;
+        self.writes_owned += other.writes_owned;
+        self.sh_slots += other.sh_slots;
+        self.old_state_in_covered += other.old_state_in_covered;
+        self.old_core_in_covered += other.old_core_in_covered;
+        self.helper_in_covered += other.helper_in_covered;
+        self.differs_at_skip += other.differs_at_skip;
+        if self.first_old.is_none() { self.first_old = other.first_old; }
+    }
+}
+
+/// Hand-backs that no part's close made (C3): a chunk ended with a span open (`late`), or a chunk state was
+/// adopted over one (`dropped`). `writes` is what they gave the CP, `counts` the sum of their records' counts.
+/// A recorder's own tally: the fold of its window drains it (`take_stray`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::gpu) struct Stray {
+    pub late: u64,
+    pub dropped: u64,
+    pub writes: u64,
+    pub counts: Counts,
+}
+
+thread_local! {
+    static STRAY: Cell<Stray> = Cell::new(Stray::default());
+}
+
+fn note_stray(back: HandBack, count: impl FnOnce(&mut Stray)) {
+    let mut stray = STRAY.take();
+    count(&mut stray);
+    stray.writes += back.writes;
+    if let Some(mut record) = back.record { stray.counts.add(record.take_counts()); }
+    STRAY.set(stray);
+}
+
+/// A chunk ended with its span open: the CP gave the held writes back.
+pub(in crate::gpu) fn note_late(back: HandBack) { note_stray(back, |stray| stray.late += 1); }
+
+/// A chunk state was adopted over an open span: the CP gave the held writes back, then the copy replaced them.
+pub(in crate::gpu) fn note_dropped(back: HandBack) { note_stray(back, |stray| stray.dropped += 1); }
+
+/// This thread's stray hand-backs, drained.
+pub(in crate::gpu) fn take_stray() -> Stray { STRAY.take() }
 
 /// The span of one native part: the address range it covers and the writes it holds. `hi == 0`
 /// means no span. Only the CP thread that runs the part reads or writes it.

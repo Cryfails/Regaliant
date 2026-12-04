@@ -350,7 +350,15 @@ impl Score {
         {
             if count != 0 { total.fetch_add(count, Relaxed); }
         }
-        if let Some((code, at)) = local.first_old {
+        // (C3: hand-backs no part's close made, from this recorder's thread.)
+        let stray = super::super::direct::span::take_stray();
+        self.opening.stray(&stray);
+        for (total, count) in [&self.old_state_in_covered, &self.old_core_in_covered, &self.helper_in_covered]
+            .into_iter().zip([stray.counts.old_state_in_covered, stray.counts.old_core_in_covered, stray.counts.helper_in_covered])
+        {
+            if count != 0 { total.fetch_add(count, Relaxed); }
+        }
+        for (code, at) in local.first_old.into_iter().chain(stray.counts.first_old) {
             let _ = self.first_old.compare_exchange(0, 1 << 63 | u64::from(code & 0xFF) << 48 | at & 0xFFFF_FFFF_FFFF, Relaxed, Relaxed);
         }
         for (phase, [hits, ticks]) in local.costs.into_iter().enumerate() { self.cost(phase, hits, ticks); }

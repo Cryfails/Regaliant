@@ -122,8 +122,8 @@ struct Active {
 type Stage<'a> = &'a mut dyn FnMut(&mut dyn C3Port, &mut SpanRecord, &[ShAction]) -> Result<(), Stop>;
 
 /// C2W_SPAN counters, by slot. Parts, packets and writes owned, SH slots routed through the record, hand-backs and
-/// the writes they gave, records that differed at the skip, then the two C3 counts (late hand-backs, dropped records:
-/// nothing writes them before C3's half).
+/// the writes they gave, records that differed at the skip, then the two C3 counts (late hand-backs at a chunk end,
+/// records dropped by an adopted chunk state), which `Totals::stray` takes from the recorder's `span::take_stray`.
 const SPAN_PARTS: usize = 0;
 const SPAN_PACKETS: usize = 1;
 const SPAN_WRITES: usize = 2;
@@ -131,9 +131,7 @@ const SPAN_SH: usize = 3;
 const SPAN_HANDBACKS: usize = 4;
 const SPAN_HANDBACK_WRITES: usize = 5;
 const SPAN_DIFFERS: usize = 6;
-#[allow(dead_code)]
 const SPAN_LATE: usize = 7;
-#[allow(dead_code)]
 const SPAN_DROPPED: usize = 8;
 const SPAN_SLOTS: usize = 9;
 
@@ -531,6 +529,16 @@ impl Totals {
             span: [const { AtomicU64::new(0) }; SPAN_SLOTS], first_unowned: AtomicU64::new(0),
             keys: [const { AtomicU64::new(0) }; KEY_CELLS],
             matched: AtomicU64::new(0), price: C2Prices::new() }
+    }
+
+    /// C3's hand-backs outside a part's close (a chunk end, an adopted chunk state): their writes and record counts.
+    pub(super) fn stray(&self, stray: &span::Stray) {
+        let counts = &stray.counts;
+        for (slot, count) in [(SPAN_PACKETS, counts.packets_owned), (SPAN_WRITES, counts.writes_owned), (SPAN_SH, counts.sh_slots),
+            (SPAN_HANDBACK_WRITES, stray.writes), (SPAN_DIFFERS, counts.differs_at_skip), (SPAN_LATE, stray.late), (SPAN_DROPPED, stray.dropped)]
+        {
+            if count != 0 { self.span[slot].fetch_add(count, Relaxed); }
+        }
     }
 
     pub(super) fn c3_refusals(&self, out: &mut String, label: &str) -> u64 {

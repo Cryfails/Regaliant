@@ -2345,8 +2345,33 @@ impl C3Port for Cp {
 
     fn bound_span(&mut self, hi: u64) { self.native_span.shrink(hi); }
 
-    // C3's half is not written: a span opened before it exists would lose its writes. None opens (P3 has no plan).
-    fn hand_back(&mut self, _end: bool) -> super::native_pass::direct::part::HandBack { Default::default() }
+    /// C3's half (D140): what the open span holds goes to the CP in packet order, through `set_reg` (ctx_dirty, ps_dirty,
+    /// note_high) and the index, instance and base fields. `end` closes the span and returns its record, counts kept.
+    fn hand_back(&mut self, end: bool) -> super::native_pass::direct::part::HandBack {
+        use super::native_pass::direct::{part::HandBack, span::Op};
+        let mut span = std::mem::take(&mut self.native_span);
+        let (mut writes, mut packets) = (0, 0);
+        for op in span.unapplied() {
+            match *op {
+                Op::Packet { .. } => packets += 1,
+                Op::Reg { space, index, value } => { self.set_reg(space, index, value); writes += 1 }
+                Op::IndexBase(value) => { self.index_base = value; writes += 1 }
+                Op::IndexCount(value) => { self.index_count = value; writes += 1 }
+                Op::Instances(value) => { self.num_instances = value; writes += 1 }
+                Op::DrawBase(value) => { self.draw_indirect_base = value; writes += 1 }
+                Op::DispatchBase(value) => { self.dispatch_indirect_base = value; writes += 1 }
+                Op::Draw { sh, issued: true, .. } => for (register, value) in sh.into_iter().flatten() { self.set_reg(Space::Sh, register, value); writes += 1 },
+                Op::Draw { .. } => {}
+            }
+        }
+        span.mark_applied();
+        if !end || span.hi == 0 {
+            self.native_span = span;
+            return HandBack { writes, packets, record: None };
+        }
+        span.disarm();
+        HandBack { writes, packets, record: Some(span) }
+    }
 
     fn issue(&mut self, writes: [bool; 2], record: &mut dyn FnMut(ash::vk::CommandBuffer),
         attach: &mut dyn FnMut(&mut Option<super::native_pass::witness::Batch>),
@@ -3989,6 +4014,7 @@ impl Cp {
     }
 
     pub fn set_chunk_state(&mut self, s: &ChunkState) {
+        if self.native_span.hi != 0 { let back = C3Port::hand_back(self, true); super::native_pass::direct::span::note_dropped(back); }
         self.repeat_ok = false;
         self.ctx_dirty = true;
         self.ps_dirty = true;
@@ -4213,6 +4239,7 @@ impl Cp {
             }
         };
         self.chunk_split = split;
+        self.span_chunk_end();
         r
     }
 
@@ -4394,6 +4421,7 @@ impl Cp {
             if command && commands >= 2 {
                 if let Some(s) = split.as_mut() {
                     if s.want(commands) {
+                        let _ = C3Port::hand_back(self, false);
                         if let Some(mid) = s.split(self.chunk_state(), cur, to, commands, self.compute) {
                             to = mid;
                             self.native_span.note_split(mid);
@@ -9071,9 +9099,12 @@ impl Cp {
         false
     }
 
-    /// C3: a chunk ends. What an open span still holds goes back to the CP (T8 red: not written yet).
-    #[allow(dead_code)]
-    fn span_chunk_end(&mut self) {}
+    /// C3: a chunk ends with a span open (a late hand-back): what it holds goes to the CP before the chunk's state is read.
+    fn span_chunk_end(&mut self) {
+        if self.native_span.hi == 0 { return; }
+        let back = C3Port::hand_back(self, true);
+        super::native_pass::direct::span::note_late(back);
+    }
 
     /// D1: the old core runs this packet inside the range. `private` is a NOP the old core runs as a private packet.
     fn native_span_old(&mut self, at: u64, h: u32, private: bool) { self.native_span.classify(at, h, private); }
@@ -13917,7 +13948,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "T8 red until hand_back lands"]
     fn native_pass_c3_t8_owned_state_hands_back_in_order() {
         // (`fallback: false` is the variant: B's action writes nothing.)
         for fallback in [true, false] {
@@ -13964,7 +13994,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "T8 red until hand_back lands"]
     fn native_pass_c3_t8_differs_hands_back_first() {
         use crate::gpu::native_pass::PACKET_WALKS as WALKS;
         // X (SET_SH_REG [8, 55]) is not in the record: it sits where B would be, and B moves to 0x102C.
@@ -13990,7 +14019,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "T8 red until hand_back lands"]
     fn native_pass_c3_t8_early_close_hands_back_before_old_member() {
         // The walk holds C as well; B has issued. (A: held, S: owned, B: held.)
         let issue_b = |o: &mut Cp, n: &mut Cp| {
@@ -14026,8 +14054,9 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "T8 red until hand_back lands"]
     fn native_pass_c3_t8_chunk_edges_hand_back() {
+        use crate::gpu::native_pass::direct::span::take_stray;
+        let _ = take_stray();
         // (a) A chunk ends with the span open: what it holds goes back.
         let (mut o, mut n) = t8_pair();
         t8_through_s(&mut o, &mut n, t8_record(&[T8_A, T8_B], T8_B));
@@ -14036,6 +14065,9 @@ mod tests {
         assert_eq!(n.native_span.hi, 0);
         assert_eq!((t8_sh(&n), t8_sh(&o)), ([11, 22, 77], [11, 22, 77]));
         t8_same(&n, &o);
+        // (It is counted as a late hand-back: A's two writes and S's one, from one owned packet.)
+        let stray = take_stray();
+        assert_eq!((stray.late, stray.dropped, stray.writes, stray.counts.packets_owned, stray.counts.sh_slots), (1, 0, 3, 1, 1));
 
         // (b) A state is adopted over an open span: the span's writes are given back first, then the copy wins.
         let (mut o, mut n) = t8_pair();
@@ -14046,6 +14078,12 @@ mod tests {
         n.set_chunk_state(&o.chunk_state());
         assert_eq!(n.native_span.hi, 0);
         t8_same(&n, &o);
+        let stray = take_stray();
+        assert_eq!((stray.late, stray.dropped, stray.writes, stray.counts.sh_slots), (0, 1, 2, 1));
+        // With no span open, a chunk end and an adopted state count nothing.
+        n.span_chunk_end();
+        n.set_chunk_state(&o.chunk_state());
+        assert_eq!(take_stray(), Default::default());
     }
 
     /// A packet through the old core's body, as the packet loop hands it over.

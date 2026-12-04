@@ -475,8 +475,14 @@ pub const WB_GATHER_RECORD_DWORDS: u32 = 1 + 32 + 1024;
 /// counting up), the records the host consumed (it writes it), the pages dropped (the ring full),
 /// the touched-page list's count at the last gather, the pages skipped (not wanted), the pages
 /// stored straight into guest memory, the ring's peak occupancy (records taken and not consumed,
-/// at most), one unused.
+/// at most), the pages stored straight into guest memory listed so far (the landed list's head,
+/// counting up, `WB_LANDED_N`).
 pub const WB_GATHER_HEADER_DWORDS: u32 = 8;
+/// Entries of `native_wb_gather`'s landed list, after its ring of records (from dword
+/// WB_GATHER_HEADER_DWORDS + (mask + 1) * WB_GATHER_RECORD_DWORDS): the index of each page whose
+/// marked dwords it stored straight into guest memory, at its head (header dword 7) & (N - 1). The
+/// host's landed stamps read them (2026-12-04): those pages take no record.
+pub const WB_LANDED_N: u32 = 1 << 21;
 
 /// The native executor's exact write-back gather (its alone mode, NATIVE-DESIGN.md 7k):
 /// workgroup g takes the g-th page of the touched-page list (MARK_LIST_AT; past its count or
@@ -496,7 +502,8 @@ pub const WB_GATHER_HEADER_DWORDS: u32 = 8;
 /// Binding 3 a u64 (two u32) a 16 KiB block of the window: the device address of the block's
 /// guest memory imported (0 none, NATIVE-DESIGN.md 7k's fast form): a page with marked dwords
 /// whose block has one, wanted or not, has them stored straight into guest memory, in the GPU's
-/// order, and takes no record (counted in output dword 5).
+/// order, and takes no record (counted in output dword 5, its index listed after the ring,
+/// `WB_LANDED_N`, output dword 7 the list's head).
 /// Push constants `{mask, mirror (low, high), unused}`.
 pub fn native_wb_gather() -> Vec<u32> {
     build_wb_gather().expect("native write-back gather kernel")
@@ -701,6 +708,18 @@ fn build_wb_gather() -> Result<Vec<u32>, rspirv::dr::Error> {
         let c5_32 = c(&mut b, 5);
         let pdir = b.access_chain(p_u, None, out, [c0, c5_32])?;
         b.atomic_i_add(u32t, None, pdir, scope_dev, sem_none, c1)?;
+        // (The page listed after the ring for the host's landed stamps, `WB_LANDED_N`.)
+        let c7_32 = c(&mut b, 7);
+        let pland = b.access_chain(p_u, None, out, [c0, c7_32])?;
+        let ln = b.atomic_i_add(u32t, None, pland, scope_dev, sem_none, c1)?;
+        let lmask = c(&mut b, WB_LANDED_N - 1);
+        let lslot = b.bitwise_and(u32t, None, ln, lmask)?;
+        let rn = b.i_add(u32t, None, mask, c1)?;
+        let rdw = b.i_mul(u32t, None, rn, rec_dw)?;
+        let lbase = b.i_add(u32t, None, hdr, rdw)?;
+        let lat = b.i_add(u32t, None, lbase, lslot)?;
+        let ple = b.access_chain(p_u, None, out, [c0, lat])?;
+        b.store(ple, page, None, [])?;
         b.branch(l_dcd)?;
         b.begin_block(Some(l_dcd))?;
     }

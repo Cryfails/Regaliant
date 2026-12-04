@@ -117,7 +117,8 @@ pub struct WbGather {
     pub wanted: Buffer,
     /// The ring's head right after each gather (`WB_HEADS` of them, by the gather's number): the
     /// records a gather's act may write to guest memory. (The head read when the act was made
-    /// counted the slots of later gathers the GPU was running, not yet written.)
+    /// counted the slots of later gathers the GPU was running, not yet written.) Then as many of
+    /// the landed list's head (the ring's header dword 7, `rdna::kernels::WB_LANDED_N`).
     pub heads: Buffer,
     /// Gathers recorded.
     pub n: u64,
@@ -2181,7 +2182,7 @@ impl Exec {
         unsafe { self.rc.cmd_fill_buffer(cb, b.buffer, (rdna::kernels::MARK_LIST_AT as u64 + 1) * 4, 8, 1) };
         self.need_full();
         // The gather: its ring, layout, set and pipeline.
-        let ring_bytes = (rdna::kernels::WB_GATHER_HEADER_DWORDS as u64 + records as u64 * rdna::kernels::WB_GATHER_RECORD_DWORDS as u64) * 4;
+        let ring_bytes = (rdna::kernels::WB_GATHER_HEADER_DWORDS as u64 + records as u64 * rdna::kernels::WB_GATHER_RECORD_DWORDS as u64 + rdna::kernels::WB_LANDED_N as u64) * 4;
         let ring = self.gpu.buffer(ring_bytes, true)?;
         unsafe { std::ptr::write_bytes(ring.ptr, 0, 4 * rdna::kernels::WB_GATHER_HEADER_DWORDS as usize) };
         let wanted_bytes = rdna::kernels::MARK_SPAN_BYTES / 4096 / 8;
@@ -2200,8 +2201,8 @@ impl Exec {
         let (_pool, set) = self.gpu.buffer_set(set_layout, &[(0, vk::DescriptorType::STORAGE_BUFFER, b.buffer, b.size), (1, vk::DescriptorType::STORAGE_BUFFER, ring.buffer, ring.size), (2, vk::DescriptorType::STORAGE_BUFFER, wanted.buffer, wanted.size), (3, vk::DescriptorType::STORAGE_BUFFER, table.buffer, table.size)])?;
         let set_layout_kept = set_layout;
         let (pipeline, _) = self.gpu.compute_pipeline(&rdna::kernels::native_wb_gather(), layout)?;
-        let heads = self.gpu.buffer(WB_HEADS * 4, true)?;
-        unsafe { std::ptr::write_bytes(heads.ptr, 0, (WB_HEADS * 4) as usize) };
+        let heads = self.gpu.buffer(WB_HEADS * 8, true)?;
+        unsafe { std::ptr::write_bytes(heads.ptr, 0, (WB_HEADS * 8) as usize) };
         self.wmarks = Some(b);
         self.wbg = Some(WbGather { pipeline, layout, set_layout: set_layout_kept, set, ring, wanted, heads, n: 0, table });
         Ok(())
@@ -2227,12 +2228,12 @@ impl Exec {
         unsafe { self.rc.cmd_fill_buffer(cb, b.buffer, (rdna::kernels::MARK_LIST_AT as u64 + 1) * 4, 8, 1) };
         self.need_full();
         let records = WB_RING_N.load(std::sync::atomic::Ordering::Relaxed).max(1024) as u64;
-        let ring_bytes = (rdna::kernels::WB_GATHER_HEADER_DWORDS as u64 + records * rdna::kernels::WB_GATHER_RECORD_DWORDS as u64) * 4;
+        let ring_bytes = (rdna::kernels::WB_GATHER_HEADER_DWORDS as u64 + records * rdna::kernels::WB_GATHER_RECORD_DWORDS as u64 + rdna::kernels::WB_LANDED_N as u64) * 4;
         let ring = self.gpu.buffer(ring_bytes, true)?;
         unsafe { std::ptr::write_bytes(ring.ptr, 0, 4 * rdna::kernels::WB_GATHER_HEADER_DWORDS as usize) };
         let (_pool, set) = self.gpu.buffer_set(set_layout, &[(0, vk::DescriptorType::STORAGE_BUFFER, b.buffer, b.size), (1, vk::DescriptorType::STORAGE_BUFFER, ring.buffer, ring.size), (2, vk::DescriptorType::STORAGE_BUFFER, wanted.buffer, wanted.size), (3, vk::DescriptorType::STORAGE_BUFFER, table.buffer, table.size)])?;
-        let heads = self.gpu.buffer(WB_HEADS * 4, true)?;
-        unsafe { std::ptr::write_bytes(heads.ptr, 0, (WB_HEADS * 4) as usize) };
+        let heads = self.gpu.buffer(WB_HEADS * 8, true)?;
+        unsafe { std::ptr::write_bytes(heads.ptr, 0, (WB_HEADS * 8) as usize) };
         Ok((b, WbGather { pipeline, layout, set_layout, set, ring, wanted, heads, n: 0, table }))
     }
 
@@ -2318,7 +2319,7 @@ impl Exec {
         unsafe {
             self.rc.cmd_fill_buffer(cb, marks, list, 4, 0);
             // (The head after this gather, for its act.)
-            self.rc.cmd_copy_buffer(cb, ring, heads, &[vk::BufferCopy { src_offset: 0, dst_offset: (k % WB_HEADS) * 4, size: 4 }]);
+            self.rc.cmd_copy_buffer(cb, ring, heads, &[vk::BufferCopy { src_offset: 0, dst_offset: (k % WB_HEADS) * 4, size: 4 }, vk::BufferCopy { src_offset: 7 * 4, dst_offset: (WB_HEADS + k % WB_HEADS) * 4, size: 4 }]);
         }
         self.need_full();
         if let Some(g) = self.wbg.as_mut() {

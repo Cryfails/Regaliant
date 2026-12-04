@@ -20105,13 +20105,15 @@ impl Exec {
         if self.batch_lists {
             super::vk::defer::claim([self.slots[self.cur].cmd, self.slots[self.cur].pre]);
         }
-        let w2_begin_confirmed;
+        let begin_recorded;
+        let w2_begin;
         unsafe {
             use ash::vk::Handle as _;
             let cmd = self.cmd();
-            let observed = w2_route::begin_issue(self.w2_requested_slot, self.cur, false, cmd.as_raw());
+            let observed = w2_route::begin_issue(self.w2_requested_slot, self.cur, false, cmd.as_raw(), self.batch_count);
             let result = ctx().device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT));
-            w2_begin_confirmed = observed && w2_route::begin_result(result.is_ok());
+            begin_recorded = result.is_ok();
+            w2_begin = if observed { w2_route::begin_result(begin_recorded) } else { w2_route::BeginObservation::Unconfirmed };
             let qp = self.slots[self.cur].queries;
             if qp != vk::QueryPool::null() {
                 ctx().device.cmd_reset_query_pool(self.cmd(), qp, 0, STAMPS * MAX_TIMED);
@@ -20166,7 +20168,7 @@ impl Exec {
             unsafe { ctx().device.cmd_write_timestamp(self.cmd(), vk::PipelineStageFlags::BOTTOM_OF_PIPE, bq, BQ_BATCH) };
         }
         self.recording = true;
-        w2::batch_open(self.batch_count, w2_begin_confirmed);
+        w2::batch_open(self.batch_count, begin_recorded, w2_begin, self.race_id);
         if !self.late.is_empty() {
             // (Cannot happen: a batch's close places or drops what it left.)
             late_add(self.c2_kind(), L_LEAK, 1);
@@ -25959,7 +25961,7 @@ impl Exec {
         if !self.pre_open {
             unsafe {
                 use ash::vk::Handle as _;
-                let observed = w2_route::begin_issue(self.w2_requested_slot, self.cur, true, pre.as_raw());
+                let observed = w2_route::begin_issue(self.w2_requested_slot, self.cur, true, pre.as_raw(), self.batch_count);
                 let result = c.device.begin_command_buffer(pre, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT));
                 if observed { w2_route::begin_result(result.is_ok()); }
                 if bq != vk::QueryPool::null() && gpu_qresets() {
@@ -26228,8 +26230,8 @@ impl Exec {
             waited.get_or_insert_with(std::time::Instant::now);
             self.c2_wait(0, 0);
             let observed = obs::sync::WaitClock::start();
-            self.home_write_back(reads);
-            self.flush();
+            // Treat the write-back and flush as one read-sync branch.
+            self.flush_read_sync(super::native_pass::rres_w::SyncBranch::HomeWriteback, reads);
             if let Some(wait) = observed {
                 wait.finish(reads, self.last_seq, obs::code::sync::HOME, self.sync_why as u64, obs::U);
             }
@@ -26343,7 +26345,7 @@ impl Exec {
                     crate::info!("gpu[{}]: held work reads its own held writes: {} (stages {:#x} {:#x})", self.name, hits.join(", "), self.sync_readers[0], self.sync_readers[1]);
                 }
                 let observed = obs::sync::WaitClock::start();
-                self.flush_for("reads own writes");
+                self.flush_read_sync(super::native_pass::rres_w::SyncBranch::OwnWrites, &[]);
                 if let Some(wait) = observed {
                     wait.finish(reads, self.last_seq, obs::code::sync::OPEN_BATCH, self.sync_why as u64, obs::U);
                 }
@@ -29375,9 +29377,34 @@ impl Exec {
         }
     }
 
+    /// Observe only the two read-sync branches that can close work or give it back.
+    #[inline]
+    #[track_caller]
+    fn flush_read_sync(&mut self, branch: super::native_pass::rres_w::SyncBranch, reads: &[(u64, u64)]) {
+        use super::native_pass::rres_w as w;
+        let _cause = super::native_pass::rres_w2::read_sync_cause(branch, self.sync_why, || RD_CP_IND.with(|c| c.get()));
+        let epoch = w::sync_cause_epoch();
+        let stopped_before = (epoch != 0).then(|| self.stopped);
+        // A deferred executor may stop at the home copy. A main executor may
+        // open a batch there, so take the source serial just before the flush.
+        if matches!(branch, w::SyncBranch::HomeWriteback) { self.home_write_back(reads); }
+        let before = stopped_before.map(|stopped| w::SyncBefore {
+            epoch, executor: self.race_id, batch: self.batch_count, seq: self.last_seq,
+            deferred: self.deferred, stopped,
+        });
+        match branch {
+            w::SyncBranch::HomeWriteback => self.flush(),
+            w::SyncBranch::OwnWrites => self.flush_for("reads own writes"),
+        }
+        if let Some(before) = before {
+            before.finish(branch, self.sync_why, self.last_seq, self.stopped, || RD_CP_IND.with(|ind| ind.get()));
+        }
+    }
+
     /// The reason the next flush has (a deferred executor's stop statistics).
     #[track_caller]
     fn flush_for(&mut self, why: &'static str) {
+        let _cause = super::native_pass::rres_w2::named_cause(why);
         self.flush_why = why;
         self.flush();
         self.flush_why = "";
@@ -30483,6 +30510,10 @@ impl Exec {
                                 _ => Route::Unknown,
                             };
                             w2_route::selected(VERTEX, route);
+                            if let Resolved::Buffer(v) = res_i {
+                                let span = bound_size.checked_add(bias).map(|size| (info.offset, size.min(info.range)));
+                                w2::range_extent(v.base, v.byte_size(), bias, span);
+                            }
                         }
                         if matches!(placement, Placement::Snapshot | Placement::PreCopy) {
                             Self::w_old_copy(p, i, b.kind, res_i);

@@ -11,7 +11,7 @@ pub(crate) use crate::gpu::gfx_key::GfxState;
 use crate::gpu::gfx_key::{GfxKey, GfxStageKey, MAX_RT, rect_gs_mask, target_write_mask};
 use crate::gpu::images::{self, Surface, Target};
 use crate::gpu::native_pass::{packet as rres_packet, rres_w as w};
-use crate::gpu::native_pass::rres_w2::route as w2_route;
+use crate::gpu::native_pass::rres_w2::{self as w2, route as w2_route};
 use crate::gpu::native_pass::oldcore::{self as old, Path as OldPath, Segment as OldSegment};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::AtomicU32;
@@ -2583,7 +2583,8 @@ impl Exec {
         let laps = (!self.compute_cp && super::super::tune::cp_classes()).then(std::time::Instant::now);
         obs::timing::unattributed();
         old::boundary(OldSegment::Index);
-        let witness = rres_packet::w_epoch() != 0 && w::active();
+        let w_on = rres_packet::w_epoch() != 0;
+        let witness = w_on && w::active();
         let old = witness.then(w::tick);
         let ih = self.home_bind(index.0, bytes, false, HomeUse::Index);
         if let Some(old) = old { w::old_time(old); }
@@ -2593,6 +2594,7 @@ impl Exec {
         if self.stopped || self.batch_count != r.batch || self.cmd_uses.get() != r.uses || ih.0 != r.index_buf {
             return false;
         }
+        if w_on { w2::handover(self); }
         let cmd = self.slots[self.cur].cmd;
         let c = ctx();
         old::boundary(OldSegment::Emit);
@@ -3668,6 +3670,7 @@ impl Exec {
                         tries += 1;
                         FWD_ORDER[3].fetch_add(1, Ordering::Relaxed);
                         g = super::super::forward::generation();
+                        let _fwd = w2::fwd_scope();
                         self.sync_for_stage(&vs.reads, SYNC_DRAW_READS);
                         if let Some(p) = ps.as_ref() {
                             self.sync_for_stage(&p.reads, SYNC_DRAW_READS);
@@ -3822,6 +3825,10 @@ impl Exec {
             }
         }
         let expect = if delta_mode == 2 { delta.take() } else { None };
+        if delta.is_some() && w2::clear_candidate() {
+            // The old delta continues to own the cached target and clear state.
+            w2::clear_result(w2::ClearProof::unproved(w2::ClearCause::UncertainMetadata));
+        }
         if delta.is_none() {
             let mut textures = std::mem::take(&mut self.tex_scratch);
             textures.clear();
@@ -3845,7 +3852,8 @@ impl Exec {
         // them.
         let index_bytes = |size: u32| a.count as u64 * size as u64;
         old::boundary(OldSegment::Index);
-        let witness = rres_packet::w_epoch() != 0 && w::active();
+        let w_on = rres_packet::w_epoch() != 0;
+        let witness = w_on && w::active();
         // (Core2, `tune core2_ind`: the card reads the record; it and the whole index buffer are
         // placed through the mirror, never given a home.)
         let card_placed = match (&a.card, a.index) {
@@ -3868,6 +3876,8 @@ impl Exec {
             }
             _ => None,
         };
+        // The draw's own reads are settled. The first member's batch is taken here.
+        if w_on { w2::handover(self); }
         old::boundary(OldSegment::Pipeline);
         lap.mark(4);
         // A buffer-delta draw takes the last full draw's targets, pipeline
@@ -4254,6 +4264,17 @@ impl Exec {
                 // Profile: the step's parts by draw kind ([draws, grow ns, check
                 // ns, pending, resolve ns]).
                 let hz_t = dsw!(self, profiling, profiling()).then(std::time::Instant::now);
+                if w2::clear_candidate() {
+                    let targets = colors.iter().enumerate().filter_map(|(i, c)| {
+                        c.as_ref().map(|t| (t.key, Some(color_metas[i].0)))
+                    }).chain(depth.iter().map(|t| (t.key, dsurf.as_ref().map(|s| s.meta))));
+                    let textures_unproved = std::iter::once(&vs).chain(ps.iter()).any(|stage| {
+                        stage.found.resources.iter().any(|r| matches!(r, Resolved::Image(_) | Resolved::ImageTable(_)))
+                    });
+                    let proof = self.w2_clear_targets(targets, clear_z || clear_s,
+                        colors.iter().any(Option::is_some), textures_unproved);
+                    w2::clear_result(proof);
+                }
                 // Depth arrays sampled with more layers than rendered so far.
                 match &ps {
                     Some(p) => self.grow_sampled_depth(&[&vs, p]),
@@ -4820,6 +4841,23 @@ impl Exec {
             let observed_index_route = match ix_how {
                 1 => Route::Home, 2 => Route::BatchCopy, 3 => Route::IndexSnapshot, _ => Route::Mapped,
             };
+            if let (Some((addr, size)), Some((_, offset, bias))) = (a.index, snap) && w2::armed() {
+                let bytes = index_bytes(size);
+                // A successful pre-copy or snapshot covers the request. A
+                // home reports the actual bytes available from its offset.
+                let extent = index_home.as_ref().map_or_else(
+                    || offset.checked_add(bias).map(|offset| (offset, bytes)),
+                    |home| Some((home.1, home.2)),
+                );
+                w2::index_extent(addr, bytes, w2::IndexSource::Bound(extent));
+            }
+            let mapped_index = |addr, bytes, span: Option<(vk::Buffer, u64, u64)>| {
+                let span = w2_route::attempt(INDEX, Route::Mapped, span);
+                if w2::armed() {
+                    w2::index_extent(addr, bytes, w2::IndexSource::Mapped(span.map(|(_, start, end)| (start, end))));
+                }
+                span
+            };
             if let Some(d) = self.dt.as_mut() {
                 d.vs = vs.code_hash;
                 d.ps = ps.as_ref().map_or(0, |p| p.code_hash);
@@ -4844,7 +4882,7 @@ impl Exec {
                     }
                     Some((addr, size)) => {
                         let bytes = a.count as u64 * size as u64;
-                        let Some((buffer, start, _)) = w2_route::attempt(INDEX, Route::Mapped, super::span(addr, bytes)) else {
+                        let Some((buffer, start, _)) = mapped_index(addr, bytes, super::span(addr, bytes)) else {
                             return Err(format!("index buffer {addr:#x}+{bytes:#x} is not mapped GPU memory (draw skipped)"));
                         };
                         if let Some(s) = super::CP_WRITES.latest(&[(addr, bytes)]) {
@@ -4888,7 +4926,7 @@ impl Exec {
                 }
                 Some((addr, size)) => {
                     let bytes = a.count as u64 * size as u64;
-                    let span = w2_route::attempt(INDEX, Route::Mapped, super::span(addr, bytes));
+                    let span = mapped_index(addr, bytes, super::span(addr, bytes));
                     let Some((buffer, start, _)) = span else {
                         return Err(format!("index buffer {addr:#x}+{bytes:#x} is not mapped GPU memory (draw skipped)"));
                     };

@@ -1527,6 +1527,11 @@ pub fn on() -> bool {
     ON.load(Ordering::Acquire)
 }
 
+#[cfg(test)]
+pub(super) fn rres_fixture_enable() {
+    ON.store(true, Ordering::Release);
+}
+
 /// Whether guest [base, base+size) lies in the mirror's span.
 #[inline]
 pub fn in_span(base: u64, size: u64) -> bool {

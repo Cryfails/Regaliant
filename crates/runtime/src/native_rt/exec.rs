@@ -3119,39 +3119,6 @@ static LOAD_CLEAN_WHY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// (`Run::ranges_pending`), each page stamped beside its block (`Run::landed_pg`). The written
 /// ranges are whole buffers: ~74% of the records' loads read again at the level load lay on pages
 /// no gather ever wrote back (`DS_NATIVE_LOAD_DWORDS=1`, NATIVE-FINDINGS.md 2026-12-04).
-/// `DS_NATIVE_DRAIN_PENDING=0` (A/B): the guest thread drained before a take's CPU pages, a
-/// snapshot's spans or an upload are read from guest memory for any page GPU work wrote since the
-/// last drain, its write-back landed or not, as before 2026-12-04. Otherwise only where GPU results
-/// are not yet there (`Run::needs_drain`): GPU work wrote them since the last drain and their
-/// write-back has not landed (written since the last gather point, or gathered by a gather the
-/// guest thread has not passed), or a fill or copy of the GPU's wrote them since the last drain.
-/// ~51-68 drains a boot became 1-5, and the level start's drains of ~1 s (5 of ~20 boots, the
-/// title's reads of GPU results running out of time meanwhile) none in 3 (runs -020618 to -021606).
-fn drain_pending() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_NATIVE_DRAIN_PENDING").ok().as_deref() != Some("0"))
-}
-
-/// `DS_NATIVE_DRAIN_GATHERS=0` (A/B): with `drain_pending`, every drain forces a gather point and
-/// waits for all work sent (`Run::drain_guest`), as before 2026-12-04. Otherwise a drain whose pages
-/// were written by gathered work alone (none since the last gather point, no fill or copy) waits
-/// only until the gathers that carry them are done (`Run::drain_for`): a take's drain of 753 ms at
-/// the level's start had waited on 10 timeline values for one pending page (run -023148).
-fn drain_gathers() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_NATIVE_DRAIN_GATHERS").ok().as_deref() != Some("0"))
-}
-
-/// Whether the pages GPU work wrote since the last drain are kept (`Run::gpu_dirty`): for the whole
-/// drains (`DS_NATIVE_DRAIN_PENDING=0`) and the diagnoses that read them. The narrower drains need
-/// only their own sets, and the set, emptied only at drains (rare with them), grew all boot with an
-/// add at every GPU write: the executor ~0.9 ms a flip busier at the level load (runs -020618 to
-/// -024502).
-fn gpu_dirty_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !drain_pending() || late_words_on() || gpu_loads_check() > 0 || take_check() > 0)
-}
-
 fn landed_exact() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_LANDED_EXACT").ok().as_deref() != Some("0"))
@@ -9038,9 +9005,6 @@ struct XStats {
     lane_gath_waits: u64,
     sync_late: u64,
     t_sync: Duration,
-    /// `drain_gathers`: drains that waited for their pages' gathers alone, and their time.
-    gather_waits: u64,
-    t_gather_waits: Duration,
     sync_rereads: u64,
     /// Every frame drawn: the draws' time by part (the pipeline's key and lookup, the programs'
     /// records placed and their images made ready, the targets' views, the recording), and when
@@ -9823,25 +9787,16 @@ impl Run {
                     // last one: no drain for it. The copy taken here then serves the records' load
                     // words alone, the CPU's words, GPU words still on their way left as they are.)
                     let imported = |r: &Run, p0: u64, p1: u64| COHERENT.load(Ordering::Relaxed) && r.imports.as_ref().is_some_and(|im| im.covering(p0 << 12, (p1 - p0) << 12).is_some()) && !r.dma_dirty.overlaps(p0, p1);
-                    if drain_pending() {
-                        self.settle_gathers();
-                    }
-                    let need: Vec<(u64, u64)> = spans.iter().copied().filter(|&(p0, p1)| self.needs_drain(p0, p1) && !imported(self, p0, p1)).collect();
-                    // (A wait for the gathers alone forces no gather point: the imported spans'
-                    // GPU writes since the last one gathered as without a drain.)
-                    let whole = !need.is_empty() && {
+                    if spans.iter().any(|&(p0, p1)| self.needs_drain(p0, p1) && !imported(self, p0, p1)) {
                         self.drain_cause(2, &spans);
-                        self.drain_for(&need)
-                    };
-                    if !whole {
+                        self.drain_guest();
+                    } else {
                         if spans.iter().any(|&(p0, p1)| self.dirty_gather.overlaps(p0, p1)) {
                             let empty = GuestOp { addr: 0, data: Vec::new(), timestamp: false, interrupt: None, flip: None, copy: None, lod: None };
                             let _ = self.guest_point(empty, None, true);
                             self.stats.import_gathers += 1;
                         }
-                        if need.is_empty() {
-                            self.stats.sync_skipped += 1;
-                        }
+                        self.stats.sync_skipped += 1;
                     }
                 }
                 let t0 = Instant::now();
@@ -11168,14 +11123,10 @@ impl Run {
             }
         }
         if !cpu.is_empty() {
-            if drain_pending() {
-                self.settle_gathers();
-            }
             if cpu.iter().any(|&p| self.needs_drain(p, p + 1)) {
                 let r: Vec<(u64, u64)> = cpu.iter().map(|&p| (p, p + 1)).collect();
                 self.drain_cause(1, &r);
-                let need: Vec<(u64, u64)> = r.into_iter().filter(|&(p0, p1)| self.needs_drain(p0, p1)).collect();
-                self.drain_for(&need);
+                self.drain_guest();
             }
             let mut items: Vec<(u64, Vec<u8>)> = Vec::new();
             for &p in &cpu {
@@ -12050,16 +12001,12 @@ impl Run {
     }
 
     /// Pages `p0..p1` that need the guest thread drained before they are read from guest memory:
-    /// GPU work wrote them since the last drain (`gpu_dirty`, a fill or copy of the GPU's included),
-    /// and with `drain_pending` only where their GPU results are not yet in guest memory (written
-    /// since the last gather point or by a gather not passed; `settle_gathers` first) or a fill or
-    /// copy wrote them.
+    /// GPU work wrote them since the last drain (`gpu_dirty`, a fill or copy of the GPU's included).
+    /// (Drains only where their GPU results were not yet in guest memory, and only as long as their
+    /// gathers took, cost ~2% of the rate and left the level's first frame as long, 2026-12-04,
+    /// NATIVE-TRIED.md.)
     fn needs_drain(&self, p0: u64, p1: u64) -> bool {
-        if !drain_pending() {
-            return self.gpu_dirty.overlaps(p0, p1);
-        }
-        // (`gpu_dirty` is not kept then, `gpu_dirty_on`.)
-        self.dirty_gather.overlaps(p0, p1) || self.pending_union.overlaps(p0, p1) || self.dma_dirty.overlaps(p0, p1)
+        self.gpu_dirty.overlaps(p0, p1)
     }
 
     /// `drain_guest`'s cause, for its log: of `ranges` (pages; the first 65,536 counted) those
@@ -12089,41 +12036,6 @@ impl Run {
         }
         let owner = first.map_or(255, |p| crate::engine::owner(p << 12) as u64);
         self.drain_note = Some([site, n, gd, pend, dma, owner]);
-    }
-
-    /// The guest thread drained for `need` (pages `needs_drain` asks for): with `drain_pending` and
-    /// `drain_gathers`, where none of them was written since the last gather point and no fill or
-    /// copy wrote one, only until the gathers that carry them are done (no gather point forced,
-    /// later work not waited for, the sets of GPU-written pages kept); otherwise `drain_guest`.
-    /// True for a whole drain.
-    fn drain_for(&mut self, need: &[(u64, u64)]) -> bool {
-        if !drain_pending() || !drain_gathers() || need.iter().any(|&(p0, p1)| self.dirty_gather.overlaps(p0, p1) || self.dma_dirty.overlaps(p0, p1)) {
-            self.drain_guest();
-            return true;
-        }
-        let note = self.drain_note.take();
-        let Some(v) = self.gather_pending.iter().filter(|(_, p)| need.iter().any(|&(p0, p1)| p.overlaps(p0, p1))).map(|e| e.0).max() else {
-            return false;
-        };
-        let t = Instant::now();
-        let (done0, last) = (GUEST_V_DONE.load(Ordering::Acquire), LAST_SENT_V.load(Ordering::Acquire));
-        while GUEST_V_DONE.load(Ordering::Acquire) < v && t.elapsed() < Duration::from_secs(2) && !crate::gpu::shutting_down() {
-            std::thread::sleep(Duration::from_micros(100));
-        }
-        if GUEST_V_DONE.load(Ordering::Acquire) < v {
-            self.stats.sync_late += 1;
-        }
-        self.settle_gathers();
-        self.stats.gather_waits += 1;
-        self.stats.t_gather_waits += t.elapsed();
-        if let Some(n) = note {
-            static LOGGED: AtomicU64 = AtomicU64::new(0);
-            if t.elapsed() >= Duration::from_millis(20) && LOGGED.fetch_add(1, Ordering::Relaxed) < 60 {
-                let site = ["?", "a take's pages", "a snapshot's spans", "an upload"][n[0].min(3) as usize];
-                crate::info!("native exec: alone mode: a wait of {:.1} ms at flip {} for the gathers alone, up to timeline value {v} ({} values to be done, {} sent after it not waited for): {site}, {} pages, {} GPU-written since the last drain ({} of them with GPU results not yet in guest memory); the first GPU-written one's allocator {}", t.elapsed().as_secs_f64() * 1e3, self.flips, v.saturating_sub(done0), last.saturating_sub(v), n[1], n[2], n[3], n[5]);
-            }
-        }
-        false
     }
 
     /// `native syncups` (diagnosis): a gather point forced, the work so far submitted, and the
@@ -12286,14 +12198,10 @@ impl Run {
                     }
                 }
                 if !v.is_empty() && alone() && SYNC_UPS.load(Ordering::Relaxed) {
-                    if drain_pending() {
-                        self.settle_gathers();
-                    }
                     if v.iter().any(|(a, b)| self.needs_drain(*a >> 12, (*a + b.len() as u64 + PAGE - 1) >> 12)) {
                         let r: Vec<(u64, u64)> = v.iter().map(|(a, b)| (*a >> 12, (*a + b.len() as u64 + PAGE - 1) >> 12)).collect();
                         self.drain_cause(3, &r);
-                        let need: Vec<(u64, u64)> = r.into_iter().filter(|&(p0, p1)| self.needs_drain(p0, p1)).collect();
-                        self.drain_for(&need);
+                        self.drain_guest();
                     } else {
                         self.stats.sync_skipped += 1;
                     }
@@ -12397,9 +12305,7 @@ impl Run {
             Op::Fill { addr, bytes, value } => {
                 self.ex.order_why(1);
                 if alone() && SYNC_UPS.load(Ordering::Relaxed) && bytes > 0 {
-                    if gpu_dirty_on() {
-                        self.gpu_dirty.add(addr >> 12, (addr + bytes + PAGE - 1) >> 12);
-                    }
+                    self.gpu_dirty.add(addr >> 12, (addr + bytes + PAGE - 1) >> 12);
                     self.dma_dirty.add(addr >> 12, (addr + bytes + PAGE - 1) >> 12);
                 }
                 self.ex.fill(addr, bytes, value)
@@ -12410,9 +12316,7 @@ impl Run {
                     self.wb_pending.push((dst, bytes));
                 }
                 if alone() && SYNC_UPS.load(Ordering::Relaxed) && bytes > 0 {
-                    if gpu_dirty_on() {
-                        self.gpu_dirty.add(dst >> 12, (dst + bytes + PAGE - 1) >> 12);
-                    }
+                    self.gpu_dirty.add(dst >> 12, (dst + bytes + PAGE - 1) >> 12);
                     self.dma_dirty.add(dst >> 12, (dst + bytes + PAGE - 1) >> 12);
                 }
                 self.ex.copy(src, dst, bytes)
@@ -12638,7 +12542,7 @@ impl Run {
                 }
                 if self.flips % 600 == 0 && self.stats.loads_kept + self.stats.loads_skipped + self.stats.loads_clean > 0 {
                     crate::info!("native exec: records' loads read again from guest memory over the last 600 flips: {:.0} a flip, {:.0} passed over (their pages not copied since their submission's hand-over); records whose loads needed nothing, their pages checked by range, {:.0} a flip; chunks of copy clocks {}", self.stats.loads_kept as f64 / 600.0, self.stats.loads_skipped as f64 / 600.0, self.stats.loads_clean as f64 / 600.0, self.copied_at.iter().filter(|c| c.is_some()).count());
-                    crate::info!("native exec: pages stamped as landed over the last 600 flips: {:.0} a flip from the gathers (their records and landed lists; {} pages listed so far), {:.0} by range ({}); since the last drain GPU work wrote {} pages, fills and copies {} (spanning {} pages); so far {} drains ({:.0} ms), {} waits for the gathers alone ({:.0} ms)", self.stats.landed_pages[0] as f64 / 600.0, WB_LANDED_LISTED.load(Ordering::Relaxed), self.stats.landed_pages[1] as f64 / 600.0, if landed_exact() { "what landed, DS_NATIVE_LANDED_EXACT" } else { "the written ranges' pages, DS_NATIVE_LANDED_EXACT=0" }, self.gpu_dirty.len(), self.dma_dirty.len(), self.dma_dirty.span().map_or(0, |(a, b)| b - a), self.stats.sync_drains, self.stats.t_sync.as_secs_f64() * 1e3, self.stats.gather_waits, self.stats.t_gather_waits.as_secs_f64() * 1e3);
+                    crate::info!("native exec: pages stamped as landed over the last 600 flips: {:.0} a flip from the gathers (their records and landed lists; {} pages listed so far), {:.0} by range ({}); since the last drain GPU work wrote {} pages, fills and copies {} (spanning {} pages); so far {} drains ({:.0} ms)", self.stats.landed_pages[0] as f64 / 600.0, WB_LANDED_LISTED.load(Ordering::Relaxed), self.stats.landed_pages[1] as f64 / 600.0, if landed_exact() { "what landed, DS_NATIVE_LANDED_EXACT" } else { "the written ranges' pages, DS_NATIVE_LANDED_EXACT=0" }, self.gpu_dirty.len(), self.dma_dirty.len(), self.dma_dirty.span().map_or(0, |(a, b)| b - a), self.stats.sync_drains, self.stats.t_sync.as_secs_f64() * 1e3);
                     self.stats.landed_pages = [0; 2];
                     self.stats.loads_clean = 0;
                     self.stats.loads_kept = 0;
@@ -13790,9 +13694,7 @@ impl Run {
             self.wb_pending.extend_from_slice(&r);
             if SYNC_UPS.load(Ordering::Relaxed) {
                 for &(a, n) in &d.wb {
-                    if gpu_dirty_on() {
-                        self.gpu_dirty.add(a >> 12, (a + n + PAGE - 1) >> 12);
-                    }
+                    self.gpu_dirty.add(a >> 12, (a + n + PAGE - 1) >> 12);
                     self.dirty_gather.add(a >> 12, (a + n + PAGE - 1) >> 12);
                     if self.ex.lanes_active() {
                         self.dirty_by_lane[self.ex.cur_lane()].add(a >> 12, (a + n + PAGE - 1) >> 12);
@@ -14027,9 +13929,7 @@ impl Run {
             self.wb_pending.extend_from_slice(&r);
             if SYNC_UPS.load(Ordering::Relaxed) {
                 for &(a, n) in &d.wb {
-                    if gpu_dirty_on() {
-                        self.gpu_dirty.add(a >> 12, (a + n + PAGE - 1) >> 12);
-                    }
+                    self.gpu_dirty.add(a >> 12, (a + n + PAGE - 1) >> 12);
                     self.dirty_gather.add(a >> 12, (a + n + PAGE - 1) >> 12);
                     if self.ex.lanes_active() {
                         self.dirty_by_lane[self.ex.cur_lane()].add(a >> 12, (a + n + PAGE - 1) >> 12);
@@ -14322,9 +14222,7 @@ impl Run {
             self.wb_pending.extend_from_slice(&r);
             if SYNC_UPS.load(Ordering::Relaxed) {
                 for &(a, n) in &d.wb {
-                    if gpu_dirty_on() {
-                        self.gpu_dirty.add(a >> 12, (a + n + PAGE - 1) >> 12);
-                    }
+                    self.gpu_dirty.add(a >> 12, (a + n + PAGE - 1) >> 12);
                     self.dirty_gather.add(a >> 12, (a + n + PAGE - 1) >> 12);
                     if self.ex.lanes_active() {
                         self.dirty_by_lane[self.ex.cur_lane()].add(a >> 12, (a + n + PAGE - 1) >> 12);

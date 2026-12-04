@@ -237,10 +237,18 @@ pub(in crate::gpu::native_pass) fn resource_facts(
 
 /// The binding join borrows the startup arena and the recorded PS object word.
 pub(in crate::gpu::native_pass) mod plan {
+    use super::super::part::Refusal;
+    use super::super::plan::Lowered;
     use super::super::store::startup::SavedPlan;
 
     pub(in crate::gpu::native_pass) fn resource_facts(handle: u16) -> Option<SavedPlan<'static>> {
         crate::gpu::vk::try_ctx()?.direct.as_ref()?.store.as_ref()?.resource_plan(handle)
+    }
+
+    /// The pure lowering of a handle's recipes, made once at store load. None without a store
+    /// or for no such handle; Err names why the pair cannot be lowered. No lock, no lookup.
+    pub(in crate::gpu::native_pass) fn lowered(handle: u16) -> Option<Result<&'static Lowered, Refusal>> {
+        crate::gpu::vk::try_ctx()?.direct.as_ref()?.store.as_ref()?.lowered(handle)
     }
 }
 

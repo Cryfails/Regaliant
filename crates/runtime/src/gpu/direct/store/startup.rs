@@ -1,6 +1,8 @@
 //! The immutable shader-object cache handed to C2 at device startup.
 
 use super::super::bindings::{ResourceWriteBits, StageResourceFacts};
+use super::super::part::Refusal;
+use super::super::plan::{self, Lowered, StageInput};
 use super::recipe::{self, RecipeRow};
 use super::tool::{self, Folder, ReloadError};
 use super::vulkan::{self, Headers, Identity};
@@ -244,6 +246,8 @@ pub(in crate::gpu) struct NativeStore {
     by_layout: BTreeMap<vk::DescriptorSetLayout, u64>,
     by_store_id: BTreeMap<StoreId, Result<u64, Poison>>,
     recipes: Vec<RecipeRow>,
+    /// The pure lowering of each handle's recipes, by handle. A refusal keeps its name.
+    lowered: Vec<Result<Lowered, Refusal>>,
     misses: AtomicU64,
 }
 
@@ -269,6 +273,8 @@ impl NativeStore {
             store.programs.len(), elapsed.as_micros(), elapsed.as_secs_f64());
         let stage_rows = store.programs.values().map(|pair| pair.vs_recipe.count.max(pair.ps_recipe.map_or(0, |r| r.count))).max().unwrap_or(0);
         crate::info!("A7 STORE_PLAN_CAP rows={}/{MAX_ARENA_ROWS} stage_rows={stage_rows}/{}", store.recipes.len(), recipe::MAX_ROWS);
+        let lowered = store.lowered.iter().filter(|result| result.is_ok()).count();
+        crate::info!("A7 STORE_LOWERED ok={lowered} refused={}", store.lowered.len() - lowered);
         Some(store)
     }
 
@@ -326,7 +332,13 @@ impl NativeStore {
                         let handle = self.handles.len() as u16;
                         let vs_recipe = RecipeRange::append(&mut self.recipes, recipes.vs);
                         let ps_recipe = recipes.fs.map(|rows| RecipeRange::append(&mut self.recipes, rows));
+                        let lowered = lower_loaded(&self.recipes, StageSource {
+                            range: Some(vs_recipe), spec: &vs_spec, write_bits: program.vs.write_bits.as_deref(), code_hash: vs_key.code_hash,
+                        }, program.ps.as_ref().zip(ps_spec.as_ref()).zip(ps_key).zip(ps_shader_control).map(|(((record, spec), key), word)| {
+                            (StageSource { range: ps_recipe, spec, write_bits: record.write_bits.as_deref(), code_hash: key.code_hash }, word)
+                        }), program.ps.is_some());
                         self.handles.push(row.id);
+                        self.lowered.push(lowered);
                         self.programs.insert(row.id, Ready {
                             handle, prepared, headers, vs_id: row.vs, ps_id: row.ps, vs_key, ps_key, vs_spec, ps_spec,
                             bindings: program.bindings, store_ids: program.store_ids,
@@ -410,6 +422,11 @@ impl NativeStore {
         Some((vertex, pixel))
     }
 
+    /// The lowered recipes of a loaded handle: its refusal by name, or None for no such handle.
+    pub(in crate::gpu::native_pass) fn lowered(&self, handle: u16) -> Option<Result<&Lowered, Refusal>> {
+        self.lowered.get(usize::from(handle)).map(|result| result.as_ref().map_err(|refusal| *refusal))
+    }
+
     pub(in crate::gpu::native_pass) fn resource_plan(&self, handle: u16) -> Option<SavedPlan<'_>> {
         let ready = self.programs.get(self.handles.get(usize::from(handle))?)?;
         let vertex = SavedStagePlan {
@@ -453,6 +470,31 @@ impl NativeStore {
             Err(vk::Result::ERROR_INITIALIZATION_FAILED)
         })
     }
+}
+
+/// One stage's saved facts, as the loader holds them.
+struct StageSource<'a> {
+    range: Option<RecipeRange>,
+    spec: &'a Spec,
+    write_bits: Option<&'a [ResourceWriteBits]>,
+    code_hash: u64,
+}
+
+/// Lower a loaded pair once. A pair whose pixel recipe or saved 0x203 word is missing refuses
+/// by name; nothing is guessed.
+fn lower_loaded(
+    arena: &[RecipeRow], vertex: StageSource<'_>, pixel: Option<(StageSource<'_>, u32)>, has_pixel: bool,
+) -> Result<Lowered, Refusal> {
+    fn input<'a>(arena: &'a [RecipeRow], source: StageSource<'a>) -> Result<StageInput<'a>, Refusal> {
+        let range = source.range.ok_or(Refusal::ProgramInterface)?;
+        Ok(StageInput { rows: range.rows(arena), spec: source.spec, write_bits: source.write_bits, code_hash: source.code_hash })
+    }
+    let pixel = match (pixel, has_pixel) {
+        (Some((source, word)), _) => Some((input(arena, source)?, word)),
+        (None, true) => return Err(Refusal::ProgramInterface),
+        (None, false) => None,
+    };
+    plan::lower(input(arena, vertex)?, pixel)
 }
 
 fn equivalent(a: &Ready, b: &Ready, arena: &[RecipeRow]) -> Result<(), Poison> {
@@ -614,5 +656,116 @@ mod tests {
                 assert!(store.lookup_store_id(&store_id).is_none());
             }
         }
+    }
+
+    /// A real translation of `code` as a vertex stage with a push constant offset, its recipe
+    /// from the store's own projection, and the saved write bits. Shared by the lowering tests.
+    fn projected(code: &[u32], user: u16) -> (shaders::Prepared, Vec<RecipeRow>, Vec<ResourceWriteBits>) {
+        use crate::gpu::{exec, shaders::{Found, Local, UserData}};
+        use std::sync::Arc;
+        let mut program = super::super::tests::sample();
+        program.vs.code = code.to_vec();
+        program.vs.code_hash = shaders::hash_words(code);
+        let mut spec = program.vs.key_spec().unwrap();
+        spec.user_sgprs = user;
+        spec.sgpr_pc = Some(0);
+        spec.resources = vec![rdna::translate::ResSpec::Buffer { format: 0, dst_sel: 0 }];
+        program.vs.spec = spec.to_words();
+        let mut ps = super::super::tests::sample().vs;
+        ps.spec = ps.spec.replacen("s1 v ", "s1 f ", 1);
+        ps.spec = {
+            let mut spec = ps.key_spec().unwrap();
+            spec.sgpr_pc = Some(4);
+            spec.to_words()
+        };
+        let translate = |p: &StageRecord| shaders::translate_code_unkept(&p.code, p.code_hash, p.key_spec().unwrap()).unwrap();
+        let vs = translate(&program.vs);
+        let fs = translate(&ps);
+        let (_, _, bindings) = exec::draw::a7_layout(&vs, Some(&fs), true);
+        let bits: Vec<_> = vs.plan.resources.iter().map(|r| ResourceWriteBits { written: r.written, global: Some(false) }).collect();
+        program.vs.write_bits = Some(bits.clone());
+        let rows = recipe::project(&vs, &program.vs, &bindings).unwrap();
+        let insts = Arc::new(Local(Arc::new(rdna::decode_program(code).unwrap())));
+        let found = Arc::new(Found {
+            insts, tr: Arc::new(Local(Arc::new(vs))), resources: Vec::new(), res_addrs: Vec::new(), reads: Vec::new(),
+            words: Vec::new(), unread: Vec::new(), data_loads: Vec::new(),
+        });
+        let prepared = shaders::Prepared {
+            stage: rdna::translate::Stage::Vertex, addr: 0x1000, found: found.into(), sgpr_data: Vec::new(),
+            user: UserData::new(&[]), map_gen: 0, images_gen: 0, cmp_images: 0, cmp_depth: 0,
+            code_hash: program.vs.code_hash, ahead: 0,
+        };
+        (prepared, rows, bits)
+    }
+
+    /// A V# and a scalar load through user pointer 0, and a V# built from user words 4 to 7.
+    const VIA_POINTER: (&[u32], u16) = (&[0xf4080100, 0xfa000000, 0xf4000200, 0xfa000010, 0xbf8cc07f,
+        0xe0301000, 0x80010100, 0x7e040208, 0xbf810000], 2);
+    const VIA_USER_WORDS: (&[u32], u16) = (&[0xe0301000, 0x80010100, 0xbf810000], 8);
+
+    #[test]
+    fn lowered_layout_equals_the_translators() {
+        use plan::{PtrRef, Src};
+        use rdna::translate as tr;
+        for (code, user) in [VIA_POINTER, VIA_USER_WORDS] {
+            let (p, rows, bits) = projected(code, user);
+            let t = &p.tr;
+            let lowered = plan::lower_stage(&rows, &t.spec, Some(&bits), p.code_hash).unwrap();
+            assert_eq!(u32::from(lowered.dwords), tr::sgpr_data_dwords(&t.plan));
+            let at = |dst: u32| lowered.words.iter().find(|word| u32::from(word.dst) == dst).map(|word| word.src);
+            for (load, start) in t.plan.loads.iter().zip(tr::load_offsets(&t.plan)) {
+                for d in 0..load.dwords {
+                    assert_eq!(at(start + d), Some(Src::Load { ptr: PtrRef::UserPtr(0), byte: load.offset + 4 * d }));
+                }
+            }
+            let info = tr::res_info_offset(&t.plan);
+            assert_eq!(lowered.resources.len(), t.plan.resources.len());
+            for (r, resource) in lowered.resources.iter().enumerate() {
+                assert_eq!(u32::from(resource.info_dst), info + tr::RES_INFO_DWORDS * r as u32);
+                for d in 0..tr::RES_INFO_DWORDS {
+                    assert_eq!(at(info + tr::RES_INFO_DWORDS * r as u32 + d), Some(Src::Info { resource: r as u16, dword: d as u8 }));
+                }
+                assert_eq!(resource.words.len(), t.plan.resources[r].dwords.len());
+            }
+            let base = tr::code_base_offset(&t.plan);
+            assert_eq!((at(base), at(base + 1)), (Some(Src::CodeBase { high: false }), Some(Src::CodeBase { high: true })));
+            assert_eq!((lowered.sgpr_pc, lowered.user_count, lowered.descriptors), (0, user as u8, 2));
+            assert_eq!(lowered.sgpr_binding, t.out.bindings[0].binding);
+            assert_eq!(lowered.resources[0].binding, t.out.bindings[1].binding);
+            assert!(lowered.words.len() as u32 <= lowered.dwords as u32);
+        }
+    }
+
+    #[test]
+    fn base_word_facts_equal_the_old_arms_predicate_on_the_same_translation() {
+        use crate::gpu::native_pass::direct::part::GS_USER_DATA;
+        let mut masks = Vec::new();
+        for (code, user) in [VIA_POINTER, VIA_USER_WORDS] {
+            let (p, rows, bits) = projected(code, user);
+            let lowered = plan::lower_stage(&rows, &p.tr.spec, Some(&bits), p.code_hash).unwrap();
+            masks.push(lowered.user_mask);
+            for inst_loc in 0..GS_USER_DATA + 40 {
+                let expected = (GS_USER_DATA..GS_USER_DATA + 32).contains(&inst_loc)
+                    .then(|| shaders::uses_user_word(&p, (inst_loc - GS_USER_DATA) as u16));
+                assert_eq!(plan::uses_base_word(lowered.user_mask, inst_loc), expected, "{code:x?} inst_loc {inst_loc:#x}");
+            }
+        }
+        assert_eq!(masks[0], 0b11, "a pointer in user words 0 and 1");
+        assert_eq!(masks[1], 0xf0, "a V# in user words 4 to 7");
+    }
+
+    #[test]
+    fn a_loaded_pair_lowers_once_and_a_missing_recipe_refuses_by_name() {
+        let (p, rows, bits) = projected(VIA_POINTER.0, VIA_POINTER.1);
+        let mut arena = vec![rows[0]];
+        let range = RecipeRange::append(&mut arena, rows.clone());
+        let source = |range| StageSource { range, spec: &p.tr.spec, write_bits: Some(&bits), code_hash: 5 };
+        assert_eq!(lower_loaded(&arena, source(Some(range)), None, false).unwrap().vertex.code_hash, 5);
+        assert_eq!(lower_loaded(&arena, source(None), None, false).err(), Some(Refusal::ProgramInterface));
+        assert_eq!(lower_loaded(&arena, source(Some(range)), None, true).err(), Some(Refusal::ProgramInterface));
+        let pixel = lower_loaded(&arena, source(Some(range)), Some((source(Some(range)), 0x50)), true).unwrap();
+        assert_eq!(pixel.pixel.map(|(_, word)| word), Some(0x50));
+        let store = NativeStore::default();
+        assert!(store.lowered(0).is_none());
     }
 }

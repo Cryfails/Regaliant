@@ -649,6 +649,25 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, flips: u6
     totals.render_span(out, label, view);
     totals.render_covered(out, label, view, flips, score.covered());
     totals.render_keys(out, label, view, flips);
+    // A native route is armed unless the window forces the old core (U). The row only re-renders the C2 sums above.
+    if score.mode != c3::Mode::ForcedOld { render_native_cost(out, label, view, flips, hz, pair, &price); }
+}
+
+/// NATIVE_COST: the native path's own timing, re-rendered from the window's C2 price sums. Phase fields are window
+/// totals in us net of timer pairs; per-member and per-flip fields divide them. A zero divisor prints 0.
+fn render_native_cost(out: &mut String, label: &str, view: Option<u32>, flips: u64, hz: u64, pair: f64, price: &C2Summary) {
+    let view = view.map_or_else(|| "unavailable".to_owned(), |view| view.to_string());
+    let (net, overhead, largest) = price.cost_ticks();
+    let us = |ticks: f64| if hz == 0 { 0.0 } else { ticks * 1e6 / hz as f64 };
+    let div = |value: f64, by: u64| if by == 0 { 0.0 } else { value / by as f64 };
+    let work = price.work;
+    let members = work.emitted;
+    let total = us(net.iter().sum());
+    let [preflight, sync, bindings, resolve, state, issue, close] = net.map(us);
+    let wait = price.sync_wait_us(hz, pair);
+    let largest = largest.map_or_else(|| "unavailable".to_owned(), |ticks| format!("{:.3}", div(us(ticks), flips)));
+    let _ = writeln!(out, "NPASS NATIVE_COST label={label} view={view} flips={flips} owned_parts={} owned_members={members} c2_us_per_member={:.3} c2_us_per_flip={:.3} preflight_us={preflight:.3} sync_us={sync:.3} bindings_us={bindings:.3} resolve_us={resolve:.3} state_us={state:.3} issue_us={issue:.3} close_us={close:.3} sync_waited_parts={} sync_wait_us={wait:.3} sync_wait_us_per_member={:.3} largest_thread_us={largest} timer_pair_overhead_us={:.3}",
+        work.owned, div(total, members), div(total, flips), work.sync_waited, div(wait, members), us(overhead));
 }
 
 fn report_price_and_smoke(out: &mut String, label: &str, flips: u64, hz: u64, pair: f64, price: &C2Summary,
@@ -932,6 +951,85 @@ mod tests {
         {
             assert!(price.split_whitespace().any(|word| word == field), "{price}");
         }
+    }
+
+    /// Two prepared parts of two members each, on a clock that moves 10 ticks per read, folded into one Local.
+    fn two_part_local() -> Local {
+        fn clock() -> u64 {
+            thread_local! { static TICKS: Cell<u64> = const { Cell::new(0) }; }
+            TICKS.with(|ticks| { let start = ticks.get(); ticks.set(start + 10); start })
+        }
+        let mut local = Local::new();
+        local.price = C2Price::with_clock(true, clock);
+        for _ in 0..2 {
+            let refused = part::preflight::<()>(TAG, FAMILY, 0..1, ID,
+                ClearState { pending: true, ..CLEAR }, &mut local.price, |_| panic!("pending clear"));
+            assert!(matches!(refused, Preflight::Refused(Refusal::ClearPending)));
+            let Preflight::Prepared(mut ready) =
+                part::preflight(TAG, FAMILY, 0..2, ID, CLEAR, &mut local.price, |price| {
+                    price.sync(|| ((), true));
+                    price.phase(C2Phase::Resolve, |_| ());
+                    Ok((ID, Some(())))
+                })
+            else { panic!("expected prepared part") };
+            for member in 0..2 {
+                assert_eq!(ready.issue(TAG, member, DrawWords([1, 1, 0, 0, 0]), &mut local.price, |_| Ok(()), || true,
+                    |_, _, price| {
+                        if member == 0 {
+                            price.phase(C2Phase::Bindings, |price| price.phase(C2Phase::State, |_| ()));
+                        }
+                    }), RuntimeRoute::Issued);
+                local.price.given_up();
+            }
+            local.price.phase(C2Phase::Close, |_| drop(ready));
+        }
+        local
+    }
+
+    #[test]
+    fn native_cost_row_divides_the_window_sums_by_members_and_flips() {
+        let score = c3::Score::new(1, c3::Mode::Native);
+        score.fold(&two_part_local());
+        let mut out = String::new();
+        // One tick is one us at 1 MHz. Two parts of the one-part fixture above: net 76 + 18 + 38 + 18 + 18 + 56 + 18 = 242
+        // ticks, 18 timer pairs of 1 tick, 2 waited syncs, 4 members, 8 flips.
+        // `render` reads the real clock rate, so the exact values go through the row function at 1 MHz.
+        render(&mut out, "N", Some(6), 8, 1.0, Some(&score));
+        assert_eq!(out.lines().filter(|line| line.starts_with("NPASS NATIVE_COST label=N view=6 flips=8 owned_parts=2 owned_members=4 ")).count(), 1);
+        let summary = C2Summary::collect(Some(&score.opening.price), 1.0);
+        let mut direct = String::new();
+        render_native_cost(&mut direct, "N", Some(6), 8, 1_000_000, 1.0, &summary);
+        assert_eq!(direct.trim_end(),
+            "NPASS NATIVE_COST label=N view=6 flips=8 owned_parts=2 owned_members=4 c2_us_per_member=60.500 c2_us_per_flip=30.250 preflight_us=76.000 sync_us=18.000 bindings_us=38.000 resolve_us=18.000 state_us=18.000 issue_us=56.000 close_us=18.000 sync_waited_parts=2 sync_wait_us=18.000 sync_wait_us_per_member=4.500 largest_thread_us=30.250 timer_pair_overhead_us=18.000");
+        // The row re-renders the C2_PRICE sums: same total and same waiting time.
+        let mut price_out = String::new();
+        report_price_and_smoke(&mut price_out, "N", 8, 1_000_000, 1.0, &summary, 0, 0);
+        assert!(row(&price_out, "NPASS C2_PRICE label=N ").contains("sync_waited_parts=2 sync_wait_us=18.000"));
+        // No members: zeros, owned_parts=0, no division error.
+        let empty = c3::Score::new(1, c3::Mode::Native);
+        let mut zero = String::new();
+        render(&mut zero, "N", Some(6), 0, 1.0, Some(&empty));
+        assert_eq!(row(&zero, "NPASS NATIVE_COST "),
+            "NPASS NATIVE_COST label=N view=6 flips=0 owned_parts=0 owned_members=0 c2_us_per_member=0.000 c2_us_per_flip=0.000 preflight_us=0.000 sync_us=0.000 bindings_us=0.000 resolve_us=0.000 state_us=0.000 issue_us=0.000 close_us=0.000 sync_waited_parts=0 sync_wait_us=0.000 sync_wait_us_per_member=0.000 largest_thread_us=0.000 timer_pair_overhead_us=0.000");
+    }
+
+    #[test]
+    fn native_cost_row_is_absent_when_no_native_route_is_armed() {
+        let render_as = |mode| {
+            let score = c3::Score::new(1, mode);
+            score.fold(&two_part_local());
+            let mut out = String::new();
+            render(&mut out, "N", Some(6), 8, 1.0, Some(&score));
+            out
+        };
+        let (native, forced_old) = (render_as(c3::Mode::Native), render_as(c3::Mode::ForcedOld));
+        assert!(!forced_old.contains("NATIVE_COST"));
+        assert_eq!(native.lines().filter(|line| line.starts_with("NPASS NATIVE_COST ")).count(), 1);
+        let others: Vec<_> = native.lines().filter(|line| !line.starts_with("NPASS NATIVE_COST ")).collect();
+        assert_eq!(others, forced_old.lines().collect::<Vec<_>>());
+        let mut none = String::new();
+        render(&mut none, "A", Some(6), 8, 1.0, None);
+        assert!(none.is_empty());
     }
 
     #[test]

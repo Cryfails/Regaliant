@@ -613,6 +613,13 @@ impl C2Summary {
         out.push('\n');
     }
 
+    /// Read-only, for the NATIVE_COST row: the window's net ticks per phase (timer pairs removed, `C2_PHASES`
+    /// order), the timer overhead in ticks, and the busiest thread's net ticks (None when thread slots overflowed).
+    /// These are the sums `render_price` prints; nothing is measured here.
+    pub(in crate::gpu::native_pass) fn cost_ticks(&self) -> ([f64; C2_PHASES.len()], f64, Option<f64>) {
+        (self.net, self.overhead, (!self.overflow).then_some(self.threads.largest_ticks))
+    }
+
     pub(in crate::gpu::native_pass) fn sync_wait_us(&self, hz: u64, pair: f64) -> f64 {
         if hz == 0 { return 0.0; }
         (self.work.sync_wait_ticks as f64 - pair * self.work.sync_waited as f64).max(0.0) * 1e6 / hz as f64

@@ -105,7 +105,7 @@ const UNKNOWN: usize = OPERATIONS.len() - 1;
 #[derive(Default)]
 pub(super) struct Score {
     epoch: u64,
-    first_recordings: Option<Box<[AtomicU32]>>,
+    first_recordings: Option<super::readers::pool::DemandZero<AtomicU32>>,
     matched: AtomicU64,
     visits: AtomicU64,
     seen: AtomicU64,
@@ -143,10 +143,8 @@ pub(super) struct Score {
 }
 
 impl Score {
-    fn member_cell(&self, id: MemberId) -> Option<&AtomicU32> {
-        self.first_recordings
-            .as_deref()?
-            .get(id.slot * super::packet::MEMBERS + id.ordinal)
+    pub(super) fn cell(&self, physical: u32) -> &AtomicU32 {
+        &self.first_recordings.as_ref().unwrap()[physical as usize]
     }
 
     fn gap(&self, id: MemberId, cause: &'static str) {
@@ -156,34 +154,16 @@ impl Score {
         }
     }
 
-    pub(super) fn release_slot(&self, slot: usize, producer: u64, walk: u64, count: usize) {
-        for ordinal in 0..count {
-            let id = MemberId {
-                slot,
-                producer,
-                walk,
-                ordinal,
-            };
-            if self
-                .member_cell(id)
-                .is_some_and(|cell| cell.load(Relaxed) == 0)
-            {
-                self.gap(id, "missing");
+    pub(super) fn release_slot(&self, slot: usize, producer: u64, walk: u64, cells: impl Iterator<Item = u32>) {
+        for (ordinal, physical) in cells.enumerate() {
+            if self.cell(physical).load(Relaxed) == 0 {
+                self.gap(MemberId { slot, producer, walk, ordinal }, "missing");
             }
         }
     }
 
-    pub(super) fn reset_slot(&self, slot: usize, members: usize) {
-        let first = slot * super::packet::MEMBERS;
-        if let Some(cells) = self
-            .first_recordings
-            .as_deref()
-            .and_then(|table| table.get(first..first + members))
-        {
-            for cell in cells {
-                cell.store(0, Relaxed);
-            }
-        }
+    pub(super) fn reset(&self, cells: impl Iterator<Item = u32>) {
+        for physical in cells { self.cell(physical).store(0, Relaxed); }
     }
 
     pub(super) fn admit(&self, members: usize) {
@@ -233,19 +213,13 @@ impl Score {
     }
 }
 
-pub(super) fn arm(epoch: u64, slots: usize) -> Arc<Score> {
-    let score = Arc::new(Score {
-        epoch,
-        first_recordings: Some(
-            (0..slots * super::packet::MEMBERS)
-                .map(|_| AtomicU32::new(0))
-                .collect(),
-        ),
-        ..Score::default()
-    });
+pub(super) fn arm(epoch: u64) -> Result<Arc<Score>, &'static str> {
+    let cells = unsafe { super::readers::pool::DemandZero::try_new(super::packet::CHUNKS * 32) }
+        .ok_or("npass W2 chunk sidecar allocation failed")?;
+    let score = Arc::new(Score { epoch, first_recordings: Some(cells), ..Score::default() });
     *WINDOW.write() = Some(score.clone());
     EPOCH.store(epoch, Release);
-    score
+    Ok(score)
 }
 
 pub(super) fn stop() {
@@ -344,17 +318,13 @@ impl Drop for Chunk {
 pub(super) fn member(
     bank: &Score,
     id: MemberId,
+    first: &AtomicU32,
     at: u64,
     next_at: Option<u64>,
     worker: bool,
     reason: super::rres_w::Reason,
 ) {
     bank.visits.fetch_add(1, Relaxed);
-    let Some(first) = bank.member_cell(id) else {
-        bank.lost.fetch_add(1, Relaxed);
-        bank.gap(id, "lost_slot");
-        return;
-    };
     LOCAL.with_borrow_mut(|local| {
         let Some(recording) = local.as_mut().filter(|r| r.score.epoch == bank.epoch) else {
             bank.foreign.fetch_add(1, Relaxed);
@@ -696,6 +666,27 @@ pub(super) fn render(out: &mut String, view: Option<u32>, flips: usize, score: &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rres_w2_recording_cells_follow_physical_chunks() {
+        let cells = unsafe { super::super::readers::pool::DemandZero::try_new(64) }.unwrap();
+        let score = Score { first_recordings: Some(cells), ..Score::default() };
+        let a = MemberId { slot: 1, producer: 2, walk: 3, ordinal: 31 };
+        let b = MemberId { slot: 2, producer: 2, walk: 4, ordinal: 0 };
+        let reason = super::super::rres_w::Reason::NoPlan;
+        score.visit(a, score.cell(31), 4, true, reason);
+        score.visit(a, score.cell(31), 5, true, reason);
+        score.visit(b, score.cell(32), 6, true, reason);
+        assert_eq!(score.repeats.load(Relaxed), 1);
+        score.release_slot(b.slot, b.producer, b.walk, [32].into_iter());
+        assert_eq!(score.gap_count.load(Relaxed), 0);
+        score.reset([31].into_iter());
+        assert_eq!(score.cell(31).load(Relaxed), 0);
+        assert_eq!(score.cell(32).load(Relaxed), 6);
+        score.visit(b, score.cell(31), 7, true, reason);
+        assert_eq!(score.repeats.load(Relaxed), 1);
+        assert_eq!(score.seen.load(Relaxed), 3);
+    }
 
     #[test]
     fn rres_w2_counts_repeat_identity_once_across_recordings() {

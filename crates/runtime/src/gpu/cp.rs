@@ -8945,7 +8945,8 @@ impl Cp {
             // the registers configure and the executor's viewport instead.)
             {
                 // (witness_b only: the capture is timed in the compare group, off the B7 sum.)
-                let witness = super::native_pass::packet::witness_cost();
+                let witness = super::native_pass::packet::inherited_witness_cost(||
+                    self.exec.as_ref().map(|exec| exec.inherited_raster_depth(self)));
                 if witness.is_some() && self.exec.is_some() {
                     super::native_pass::packet::configured_depth(super::exec::depth_surface(self).map(|surface| surface.format.as_raw()));
                     super::native_pass::packet::clip(self.reg(Space::Ctx, 0x204));
@@ -13265,7 +13266,8 @@ impl Cp {
                     let (card, index) = (args.card, args.index);
                     {
                         // (witness_b only: the capture is timed in the compare group, off the B7 sum.)
-                        let witness = super::native_pass::packet::witness_cost();
+                        let witness = super::native_pass::packet::inherited_witness_cost(||
+                            self.exec.as_ref().filter(|_| card.is_some()).map(|exec| exec.inherited_raster_depth(self)));
                         if witness.is_some() && card.is_some() && self.exec.is_some() {
                             super::native_pass::packet::configured_depth(super::exec::depth_surface(self).map(|surface| surface.format.as_raw()));
                             super::native_pass::packet::clip(self.reg(Space::Ctx, 0x204));

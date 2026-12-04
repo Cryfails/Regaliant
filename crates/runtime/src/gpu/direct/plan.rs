@@ -125,10 +125,17 @@ pub(in crate::gpu::native_pass) struct LoweredStage {
     pub resources: Box<[LoweredResource]>,
     /// The SGPR descriptor and one per Binding row.
     pub descriptors: u16,
-    /// Bit n: some written resource is bound at descriptor slot n (the SGPR block's binding is
-    /// engine memory and adds none). None when a written resource has a slot of 64 or more, or
-    /// no Binding row: the caller must treat what it may write as unknown.
+    /// Bit n: the stage may write through descriptor slot n (the SGPR block's binding is engine
+    /// memory and adds none). None when what it may write is unknown: a written resource with a
+    /// slot of 64 or more or no Binding row, or a store that goes through no binding whose written
+    /// bit is set (a VGPR-address global, flat, scratch, SMEM or GDS store), or a store record that
+    /// is missing, of another classifier version or not proven. The caller must treat None as
+    /// unknown, never as "writes nothing".
     pub write_slots: Option<u64>,
+    /// `write_slots` for the bound resources alone: bit n for each written resource bound at slot n,
+    /// whatever else the stage stores to. 7B's write bits (`PairWrites`), which carry the address
+    /// store flag beside them. None as `write_slots` is for an unplaceable resource.
+    pub bound_slots: Option<u64>,
     /// The user word the translation overwrites with the draw's start instance (`gl_BaseInstance`,
     /// `Spec::base_instance_sgpr`), when it is one of the stage's user words.
     pub base_instance: Option<u8>,
@@ -169,9 +176,9 @@ impl PairWrites {
 fn pair_writes(vertex: &LoweredStage, pixel: Option<&LoweredStage>) -> Option<PairWrites> {
     let proven = |stage: &LoweredStage| stage.stores.is_some_and(StoreKinds::no_address_stores);
     let mut writes = PairWrites { write_bits: [0; WRITE_STAGES], no_address_stores: [proven(vertex), true] };
-    writes.write_bits[WRITE_STAGE_VERTEX] = vertex.write_slots?;
+    writes.write_bits[WRITE_STAGE_VERTEX] = vertex.bound_slots?;
     if let Some(pixel) = pixel {
-        writes.write_bits[WRITE_STAGE_PIXEL] = pixel.write_slots?;
+        writes.write_bits[WRITE_STAGE_PIXEL] = pixel.bound_slots?;
         writes.no_address_stores[WRITE_STAGE_PIXEL] = proven(pixel);
     }
     Some(writes)
@@ -182,9 +189,10 @@ pub(in crate::gpu::native_pass) struct Lowered {
     pub vertex: LoweredStage,
     /// With the pair's saved PS 0x203 word.
     pub pixel: Option<(LoweredStage, u32)>,
-    /// Any resource of either stage is written.
+    /// Any resource of either stage is written, or either stage may store through no binding or
+    /// has no store record that proves it does not (`c2:stage_writes`).
     pub writes_resource: bool,
-    /// The pair's write facts for 7B. None: a stage's write slots are unknown.
+    /// The pair's write facts for 7B. None: a stage's bound write slots are unknown.
     pub writes: Option<PairWrites>,
 }
 
@@ -368,7 +376,9 @@ pub(in crate::gpu::native_pass) fn lower_stage(
     put(sgpr.c, Src::CodeBase { high: false })?;
     put(sgpr.c.saturating_add(1), Src::CodeBase { high: true })?;
     words.sort_by_key(|word| word.dst);
-    let write_slots = write_slots(&outputs, write_bits);
+    let bound_slots = write_slots(&outputs, write_bits);
+    // Only a stage whose record proves every store goes through a binding may name its slots.
+    let write_slots = bound_slots.filter(|_| stores.is_some_and(StoreKinds::no_address_stores));
     // The evaluator's form of the block: the resolver's `Info` words are not its.
     let sgpr_words = words.iter()
         .filter(|word| !matches!(word.src, Src::Info { .. }))
@@ -385,7 +395,7 @@ pub(in crate::gpu::native_pass) fn lower_stage(
         user_count: user_count as u8, user_mask: head.b, words: words.into(), pointers: pointers.into(),
         descriptors: u16::try_from(1 + outputs.len()).map_err(|_| Refusal::ProgramInterface)?,
         resources: outputs.into(),
-        write_slots, base_instance, stores, sgpr_words, reads: reads as u16,
+        write_slots, bound_slots, base_instance, stores, sgpr_words, reads: reads as u16,
     })
 }
 
@@ -436,9 +446,12 @@ pub(in crate::gpu::native_pass) fn lower(
 ) -> Result<Lowered, Refusal> {
     let stage = |input: StageInput<'_>| lower_stage(input.rows, input.spec, input.write_bits, input.code_hash);
     let written = |input: StageInput<'_>| input.write_bits.is_some_and(|bits| bits.iter().any(|bit| bit.written));
-    let writes_resource = written(vertex) || pixel.is_some_and(|(input, _)| written(input));
+    let written_resource = written(vertex) || pixel.is_some_and(|(input, _)| written(input));
     let vertex = stage(vertex)?;
     let pixel = pixel.map(|(input, word)| stage(input).map(|stage| (stage, word))).transpose()?;
+    // A store the recipe cannot place counts like a written resource: unknown is never "no write".
+    let unproven = |stage: &LoweredStage| !stage.stores.is_some_and(StoreKinds::no_address_stores);
+    let writes_resource = written_resource || unproven(&vertex) || pixel.as_ref().is_some_and(|(stage, _)| unproven(stage));
     let writes = pair_writes(&vertex, pixel.as_ref().map(|(stage, _)| stage));
     Ok(Lowered { vertex, pixel, writes_resource, writes })
 }
@@ -614,9 +627,9 @@ mod tests {
     #[test]
     fn a_pixel_stage_pushes_at_four_and_a_pair_keeps_its_saved_word() {
         use RecipeOp::*;
-        let rows = vec![row(Stage, 16, 0, 0, 6), row(Sgpr, 0, 0, 4, 0)];
+        let rows = vec![row(Stage, 16, 0, 0, 6), row(Sgpr, 0, 0, 4, 0), row(Stores, 0, 0, 1, kinds::VERSION)];
         let pixel = spec('f', 0);
-        let vertex = vec![row(Stage, VERTEX, 0, 0, 6), row(Sgpr, 0, 0, 0, 0)];
+        let vertex = vec![row(Stage, VERTEX, 0, 0, 6), row(Sgpr, 0, 0, 0, 0), row(Stores, 0, 0, 1, kinds::VERSION)];
         let vs_spec = spec('v', 0);
         let vs = StageInput { rows: &vertex, spec: &vs_spec, write_bits: Some(&[]), code_hash: 1 };
         let ps = StageInput { rows: &rows, spec: &pixel, write_bits: Some(&[]), code_hash: 2 };
@@ -789,7 +802,9 @@ mod tests {
         for (label, other) in [("no row", without), ("another version", version), ("unnamed bit", unnamed), ("flags", flagged), ("no count", empty)] {
             let lowered = lower(&other).unwrap();
             assert_eq!(lowered.stores, None, "{label}");
-            assert_eq!(LoweredStage { stores: with.stores, ..lowered }, with, "{label}");
+            // Unproven stores leave no write slots to name; everything else is as with a row.
+            assert_eq!(lowered.write_slots, None, "{label}");
+            assert_eq!(LoweredStage { stores: with.stores, write_slots: with.write_slots, ..lowered }, with, "{label}");
         }
         // A Stores row before the end is not a body row.
         let mut middle = rows();
@@ -898,13 +913,66 @@ mod tests {
         before.pop();
         let new = lower_stage(&with, &spec, Some(&b), 7).unwrap();
         let old = lower_stage(&before, &spec, Some(&b), 7).unwrap();
-        assert_eq!(old.stores, None);
-        assert_eq!(new, LoweredStage { stores: Some(StoreKinds(0)), ..old });
+        assert_eq!((old.stores, old.write_slots, old.bound_slots), (None, None, Some(0)));
+        assert_eq!(new, LoweredStage { stores: Some(StoreKinds(0)), write_slots: Some(0), ..old });
         let (v, p) = (stage_rows('v', 0), stage_rows('f', 0));
         let lowered = pair((&v, &b), Some((&p, &b)));
         assert!(!lowered.writes_resource);
         assert_eq!(lowered.vertex.write_slots, Some(0));
         assert_eq!(lowered.pixel.as_ref().unwrap().0.write_slots, Some(0));
+    }
+
+    #[test]
+    fn a_store_through_no_binding_closes_write_slots_and_writes_resource() {
+        let b = bits();
+        let clean = stage_rows('v', 0);
+        // Each store the bound-resource analysis cannot see, in either stage, in the vertex or the pixel
+        // position: the stage's slots are unknown and C2-W's `c2:stage_writes` gate sees a write.
+        for mask in [kinds::GLOBAL_VADDR, kinds::GLOBAL_SADDR, kinds::FLAT, kinds::SCRATCH, kinds::SMEM_ADDRESS,
+            kinds::SMEM_SCRATCH, kinds::SMEM_BUFFER, kinds::GDS, kinds::UNKNOWN, kinds::FLAT | kinds::ATOMIC | kinds::LDS]
+        {
+            let (v, p) = (stage_rows('v', mask), stage_rows('f', mask));
+            let vertex_only = pair((&v, &b), None);
+            assert_eq!((vertex_only.vertex.write_slots, vertex_only.vertex.bound_slots), (None, Some(0)), "{mask:#x}");
+            assert!(vertex_only.writes_resource, "vertex {mask:#x}");
+            let pixel = pair((&clean, &b), Some((&p, &b)));
+            assert_eq!((pixel.vertex.write_slots, pixel.pixel.as_ref().unwrap().0.write_slots), (Some(0), None), "{mask:#x}");
+            assert!(pixel.writes_resource, "pixel {mask:#x}");
+            // The 7B facts keep the bound slots and say the address stores are not proven.
+            let writes = pixel.writes.unwrap();
+            assert_eq!((writes.write_bits, writes.no_address_stores), ([0; WRITE_STAGES], [true, false]), "{mask:#x}");
+        }
+        // A record that cannot be read as proven closes them the same way.
+        let mut version = stage_rows('v', 0);
+        version.last_mut().unwrap().c += 1;
+        let mut none = stage_rows('v', 0);
+        none.pop();
+        for (label, rows) in [("another version", version), ("no row", none)] {
+            let lowered = pair((&rows, &b), None);
+            assert_eq!(lowered.vertex.write_slots, None, "{label}");
+            assert!(lowered.writes_resource, "{label}");
+        }
+        // What it must not close: stores through bindings, LDS, exports and atomics of those.
+        for mask in [0, kinds::BUFFER_STORE, kinds::IMAGE_STORE | kinds::ATOMIC, kinds::LDS | kinds::EXPORT | kinds::ATOMIC] {
+            let rows = stage_rows('v', mask);
+            let lowered = pair((&rows, &b), None);
+            assert_eq!(lowered.vertex.write_slots, Some(0), "{mask:#x}");
+            assert!(!lowered.writes_resource, "{mask:#x}");
+        }
+        // A written bound resource still names its slot, and still marks the pair.
+        let mut rows = stage_rows('v', kinds::BUFFER_STORE);
+        rows[4].flags |= WRITTEN;
+        rows[18].a = 5;
+        let mut written = bits();
+        written[0].written = true;
+        let lowered = pair((&rows, &written), None);
+        assert_eq!((lowered.vertex.write_slots, lowered.vertex.bound_slots), (Some(1 << 5), Some(1 << 5)));
+        assert!(lowered.writes_resource);
+        // And with an address store beside it: no slots to name, one to carry for 7B.
+        rows.last_mut().unwrap().a = kinds::BUFFER_STORE | kinds::SMEM_ADDRESS;
+        let lowered = pair((&rows, &written), None);
+        assert_eq!((lowered.vertex.write_slots, lowered.vertex.bound_slots), (None, Some(1 << 5)));
+        assert_eq!(lowered.writes.unwrap().write_bits[0], 1 << 5);
     }
 
     #[test]

@@ -15,7 +15,7 @@ use crate::gpu::native_pass::rres_w2::route as w2_route;
 use crate::gpu::native_pass::oldcore::{self as old, Path as OldPath, Segment as OldSegment};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::AtomicU32;
-use crate::gpu::native_pass::direct::part::{Claimed, DsRegs, Identity, NativeUses, Refusal, Stopped, ds_decision};
+use crate::gpu::native_pass::direct::part::{Claimed, DsFacts, DsRegs, Identity, NativeUses, Refusal, Stopped, ds_decision};
 
 pub static DRAWN: AtomicU64 = AtomicU64::new(0);
 
@@ -4017,26 +4017,19 @@ impl Exec {
                 let dsurf = depth_surface(cp);
                 // Preserve the configured format before the draw's attachment gating.
                 configured_depth_format = dsurf.as_ref().map(|surface| surface.format.as_raw());
-                let (has_z, has_s) = match &dsurf {
-                    Some(s) => (images::aspects(s.format).contains(vk::ImageAspectFlags::DEPTH) && reg(0x28040) & 3 != 0, images::has_stencil(s.format)),
-                    None => (false, false),
-                };
-                let z_test = has_z && dctl & 2 != 0;
-                let z_write = z_test && dctl & 4 != 0;
-                let s_test = has_s && dctl & 1 != 0;
                 let sctl = reg(0x2842C);
-                let refm = reg(0x28430);
-                let refm_bf = reg(0x28434);
-                // Diagnosis (`tune stencil_export 1`): draws whose pixel shader exports
-                // the stencil test value (not translated: no stencil export on the
-                // device) replace with 0 instead of the register's test value.
-                let (refm, refm_bf) = if super::super::tune::stencil_export() == 1 && reg(0x2880C) & 2 != 0 { (refm & !0xFF, refm_bf & !0xFF) } else { (refm, refm_bf) };
-                let s_write = s_test && (refm | refm_bf) & 0x00FF_0000 != 0 && sctl & 0xFF_FFFF != 0;
+                // The depth decision (C2W.23: `DsRegs::facts`, the one the native part's claim uses too). Diagnosis
+                // (`tune stencil_export 1`): draws whose pixel shader exports the stencil test value (not translated:
+                // no stencil export on the device) replace with 0 instead of the register's test value.
+                let DsFacts { z_test, z_write, s_test, s_write, clear_z, clear_s, refm, refm_bf, .. } = DsRegs {
+                    depth_aspect: dsurf.as_ref().is_some_and(|s| images::aspects(s.format).contains(vk::ImageAspectFlags::DEPTH)),
+                    stencil_aspect: dsurf.as_ref().is_some_and(|s| images::has_stencil(s.format)),
+                    zinfo: reg(0x28040), dctl, db_render, sctl, refm: reg(0x28430), refm_bf: reg(0x28434), shader_control: reg(0x2880C),
+                    export_tune: super::super::tune::stencil_export() == 1,
+                }.facts();
                 if s_test {
                     note_stencil_gaps(ps.as_ref().map_or(0, |p| p.addr), dctl, sctl, refm, refm_bf, reg(0x2880C));
                 }
-                let clear_z = has_z && db_render & 1 != 0;
-                let clear_s = has_s && db_render & 2 != 0;
                 if z_test || s_test || clear_z || clear_s {
                     // A view of a later slice than the depth image has: grow it
                     // (after the work that used it) instead of a separate image.

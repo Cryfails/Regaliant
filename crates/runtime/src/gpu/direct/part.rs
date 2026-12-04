@@ -608,32 +608,52 @@ pub(in crate::gpu) struct DsRegs {
     pub export_tune: bool,
 }
 
-impl DsRegs {
-    /// The old body's `has_z` and `has_s`.
-    pub(in crate::gpu) fn aspects(&self) -> (bool, bool) {
-        (self.depth_aspect && self.zinfo & 3 != 0, self.stencil_aspect)
-    }
+/// What the old body's depth/stencil block works out from `DsRegs` (C2W.23: the one decision, `DsRegs::facts`, that
+/// `draw_inner_body` and the native part both use): the aspects the draw has, which of them it tests, writes or
+/// clears, and the stencil reference words after the `stencil_export` tune.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::gpu) struct DsFacts {
+    pub has_z: bool,
+    pub has_s: bool,
+    pub z_test: bool,
+    pub z_write: bool,
+    pub s_test: bool,
+    pub s_write: bool,
+    pub clear_z: bool,
+    pub clear_s: bool,
+    pub refm: u32,
+    pub refm_bf: u32,
+}
 
-    /// The stencil reference words as the old body reads them: `tune stencil_export 1` with a pixel
-    /// shader that exports the stencil test value (DB_SHADER_CONTROL bit 1) replaces the low byte
-    /// (the reference value) of both with 0. The write mask (bits 16 to 23) is never touched.
-    fn words(&self) -> (u32, u32) {
-        if self.export_tune && self.shader_control & 2 != 0 { (self.refm & !0xFF, self.refm_bf & !0xFF) } else { (self.refm, self.refm_bf) }
+impl DsRegs {
+    /// The old body's depth/stencil block: `has_z`, `has_s`, the tests, the write marks, the clears, and the stencil
+    /// words as the old body reads them: `tune stencil_export 1` with a pixel shader that exports the stencil test
+    /// value (DB_SHADER_CONTROL bit 1) replaces the low byte (the reference value) of both with 0. The write mask
+    /// (bits 16 to 23) is never touched. Pure; no allocation, no lock.
+    #[inline(always)]
+    pub(in crate::gpu) fn facts(&self) -> DsFacts {
+        let has_z = self.depth_aspect && self.zinfo & 3 != 0;
+        let has_s = self.stencil_aspect;
+        let z_test = has_z && self.dctl & 2 != 0;
+        let z_write = z_test && self.dctl & 4 != 0;
+        let s_test = has_s && self.dctl & 1 != 0;
+        let (refm, refm_bf) = if self.export_tune && self.shader_control & 2 != 0 { (self.refm & !0xFF, self.refm_bf & !0xFF) } else { (self.refm, self.refm_bf) };
+        let s_write = s_test && (refm | refm_bf) & 0x00FF_0000 != 0 && self.sctl & 0xFF_FFFF != 0;
+        let clear_z = has_z && self.db_render & 1 != 0;
+        let clear_s = has_s && self.db_render & 2 != 0;
+        DsFacts { has_z, has_s, z_test, z_write, s_test, s_write, clear_z, clear_s, refm, refm_bf }
     }
 
     /// The old body's `z_write` and `s_write`.
     pub(in crate::gpu) fn writes(&self) -> [bool; 2] {
-        let (has_z, has_s) = self.aspects();
-        let z_test = has_z && self.dctl & 2 != 0;
-        let s_test = has_s && self.dctl & 1 != 0;
-        let (refm, refm_bf) = self.words();
-        [z_test && self.dctl & 4 != 0, s_test && (refm | refm_bf) & 0x00FF_0000 != 0 && self.sctl & 0xFF_FFFF != 0]
+        let facts = self.facts();
+        [facts.z_write, facts.s_write]
     }
 
     /// The `stencil_export` tune would change a stencil reference word a tested stencil uses.
     fn export_changes_words(&self) -> bool {
-        let (_, has_s) = self.aspects();
-        has_s && self.dctl & 1 != 0 && self.words() != (self.refm, self.refm_bf)
+        let facts = self.facts();
+        facts.s_test && (facts.refm, facts.refm_bf) != (self.refm, self.refm_bf)
     }
 }
 
@@ -644,10 +664,10 @@ impl DsRegs {
 /// reference word the `stencil_export` tune would change is the old body's to draw
 /// (`stencil_export_words`: the native words are the walk's, not the tuned ones).
 pub(in crate::gpu) fn ds_decision(regs: &DsRegs, preset: [bool; 2]) -> Result<(), Refusal> {
-    let (has_z, has_s) = regs.aspects();
-    if (has_z && regs.db_render & 1 != 0) || (has_s && regs.db_render & 2 != 0) { return Err(Refusal::ClearSubstitution); }
-    if !((has_z && regs.dctl & 2 != 0) || (has_s && regs.dctl & 1 != 0)) { return Err(Refusal::Target); }
-    let live = regs.writes();
+    let facts = regs.facts();
+    if facts.clear_z || facts.clear_s { return Err(Refusal::ClearSubstitution); }
+    if !(facts.z_test || facts.s_test) { return Err(Refusal::Target); }
+    let live = [facts.z_write, facts.s_write];
     if live == [false; 2] { return Err(Refusal::NoDsEffect); }
     if live != preset { return Err(Refusal::DsWritesDiffer); }
     if regs.export_changes_words() { return Err(Refusal::StencilExportWords); }
@@ -1009,24 +1029,9 @@ mod tests {
         defer::abandon();
     }
 
-    /// The old body's depth branch, restated from `draw_inner_body` (no colour target, no memory write):
-    /// z_write, s_write, and whether the draw records anything.
-    fn old_depth_branch(r: &DsRegs) -> ([bool; 2], bool) {
-        let (has_z, has_s) = (r.depth_aspect && r.zinfo & 3 != 0, r.stencil_aspect);
-        let z_test = has_z && r.dctl & 2 != 0;
-        let z_write = z_test && r.dctl & 4 != 0;
-        let s_test = has_s && r.dctl & 1 != 0;
-        let (refm, refm_bf) = if r.export_tune && r.shader_control & 2 != 0 { (r.refm & !0xFF, r.refm_bf & !0xFF) } else { (r.refm, r.refm_bf) };
-        let s_write = s_test && (refm | refm_bf) & 0x00FF_0000 != 0 && r.sctl & 0xFF_FFFF != 0;
-        let clear_z = has_z && r.db_render & 1 != 0;
-        let clear_s = has_s && r.db_render & 2 != 0;
-        ([z_write, s_write], z_write || s_write || clear_z || clear_s)
-    }
-
-    #[test]
-    fn c2w_20_1_native_depth_decision_agrees_with_the_old_one_or_refuses() {
-        let mut agreed = 0;
-        let mut refused = [0usize; 5];
+    /// Every register combination of the depth decision's grid: aspects, DB_DEPTH_CONTROL modes, clears, stencil
+    /// masks and words, the exporting shader and the `stencil_export` tune. 2304 of them, in a fixed order.
+    fn ds_grid(mut each: impl FnMut(DsRegs)) {
         for (depth_aspect, stencil_aspect, zinfo) in [(true, false, 3), (true, true, 3), (true, false, 0), (false, true, 0)] {
             for dctl in [0, 1, 2, 3, 6, 7, 5, 4] {
                 for db_render in [0, 1, 2] {
@@ -1034,31 +1039,123 @@ mod tests {
                         (0xFF_FFFF, 0x00FF_00FF, 0), (0xFF_FFFF, 0, 0x00FF_0000), (0, 0x00FF_0000, 0)]
                     {
                         for (shader_control, export_tune) in [(0, false), (2, false), (0, true), (2, true)] {
-                            let regs = DsRegs { depth_aspect, stencil_aspect, zinfo, dctl, db_render, sctl, refm, refm_bf, shader_control, export_tune };
-                            let (old, records) = old_depth_branch(&regs);
-                            assert_eq!(regs.writes(), old, "{regs:?}");
-                            for preset in [[false; 2], [true, false], [false, true], [true; 2]] {
-                                match ds_decision(&regs, preset) {
-                                    Ok(()) => {
-                                        // Native claims only a draw the old body records, with the same marks and words.
-                                        assert!(records && old == preset && !regs.export_changes_words(), "{regs:?} {preset:?}");
-                                        agreed += 1;
-                                    }
-                                    Err(Refusal::StencilExportWords) => { assert!(records && old == preset && regs.export_changes_words(), "{regs:?}"); refused[4] += 1; }
-                                    Err(Refusal::NoDsEffect) => { assert!(!records, "{regs:?}"); refused[0] += 1; }
-                                    Err(Refusal::DsWritesDiffer) => { assert!(records && old != preset, "{regs:?} {preset:?}"); refused[1] += 1; }
-                                    Err(Refusal::ClearSubstitution) => refused[2] += 1,
-                                    Err(Refusal::Target) => { assert!(!records || db_render != 0, "{regs:?}"); refused[3] += 1; }
-                                    Err(other) => panic!("{other:?}"),
-                                }
-                                // The old body records nothing: native never claims.
-                                if !records { assert!(ds_decision(&regs, preset).is_err(), "{regs:?}"); }
-                            }
+                            each(DsRegs { depth_aspect, stencil_aspect, zinfo, dctl, db_render, sctl, refm, refm_bf, shader_control, export_tune });
                         }
                     }
                 }
             }
         }
+    }
+
+    /// The decision's outputs for the golden table: its booleans in one byte (z_write, s_write, clear_z, clear_s, z_test,
+    /// s_test, has_z, has_s from bit 0 up) and the stencil words it used.
+    fn outputs(r: &DsRegs) -> (u8, u32, u32) {
+        let f = r.facts();
+        let bits = [f.z_write, f.s_write, f.clear_z, f.clear_s, f.z_test, f.s_test, f.has_z, f.has_s];
+        (bits.iter().enumerate().fold(0u8, |byte, (i, &bit)| byte | (bit as u8) << i), f.refm, f.refm_bf)
+    }
+
+    /// C2W.23: the old body's depth block over the whole grid (2304 combinations, one byte each: z_write, s_write, clear_z,
+    /// clear_s, z_test, s_test, has_z, has_s from bit 0 up), recorded from the old block in `draw_inner_body` as it stood before the extraction (the restated copies this file held before), and an
+    /// FNV-1a hash of the stencil words it used (the tuned pair, little-endian, for every combination in turn). `outputs` is
+    /// the only thing that changed when the block became `DsRegs::facts`: this table and its hash did not.
+    const GOLDEN: &str = concat!(
+        "404040404040404040404040404040404040404040404040444444444444444444444444444444444444444444444444",
+        "404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040",
+        "444444444444444444444444444444444444444444444444404040404040404040404040404040404040404040404040",
+        "505050505050505050505050505050505050505050505050545454545454545454545454545454545454545454545454",
+        "505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050505050",
+        "545454545454545454545454545454545454545454545454505050505050505050505050505050505050505050505050",
+        "515151515151515151515151515151515151515151515151555555555555555555555555555555555555555555555555",
+        "515151515151515151515151515151515151515151515151515151515151515151515151515151515151515151515151",
+        "555555555555555555555555555555555555555555555555515151515151515151515151515151515151515151515151",
+        "404040404040404040404040404040404040404040404040444444444444444444444444444444444444444444444444",
+        "404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040404040",
+        "444444444444444444444444444444444444444444444444404040404040404040404040404040404040404040404040",
+        "c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4",
+        "c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8e0e0e0e0e2e2e2e2e0e0e0e0e2e2e2e2e2e2e2e2e0e0e0e0",
+        "e4e4e4e4e6e6e6e6e4e4e4e4e6e6e6e6e6e6e6e6e4e4e4e4e8e8e8e8eaeaeaeae8e8e8e8eaeaeaeaeaeaeaeae8e8e8e8",
+        "d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4",
+        "d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8d8f0f0f0f0f2f2f2f2f0f0f0f0f2f2f2f2f2f2f2f2f0f0f0f0",
+        "f4f4f4f4f6f6f6f6f4f4f4f4f6f6f6f6f6f6f6f6f4f4f4f4f8f8f8f8fafafafaf8f8f8f8fafafafafafafafaf8f8f8f8",
+        "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5",
+        "d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9d9f1f1f1f1f3f3f3f3f1f1f1f1f3f3f3f3f3f3f3f3f1f1f1f1",
+        "f5f5f5f5f7f7f7f7f5f5f5f5f7f7f7f7f7f7f7f7f5f5f5f5f9f9f9f9fbfbfbfbf9f9f9f9fbfbfbfbfbfbfbfbf9f9f9f9",
+        "e0e0e0e0e2e2e2e2e0e0e0e0e2e2e2e2e2e2e2e2e0e0e0e0e4e4e4e4e6e6e6e6e4e4e4e4e6e6e6e6e6e6e6e6e4e4e4e4",
+        "e8e8e8e8eaeaeaeae8e8e8e8eaeaeaeaeaeaeaeae8e8e8e8c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0",
+        "c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8c8",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "808080808080808080808080808080808080808080808080808080808080808080808080808080808080808080808080",
+        "888888888888888888888888888888888888888888888888a0a0a0a0a2a2a2a2a0a0a0a0a2a2a2a2a2a2a2a2a0a0a0a0",
+        "a0a0a0a0a2a2a2a2a0a0a0a0a2a2a2a2a2a2a2a2a0a0a0a0a8a8a8a8aaaaaaaaa8a8a8a8aaaaaaaaaaaaaaaaa8a8a8a8",
+        "808080808080808080808080808080808080808080808080808080808080808080808080808080808080808080808080",
+        "888888888888888888888888888888888888888888888888a0a0a0a0a2a2a2a2a0a0a0a0a2a2a2a2a2a2a2a2a0a0a0a0",
+        "a0a0a0a0a2a2a2a2a0a0a0a0a2a2a2a2a2a2a2a2a0a0a0a0a8a8a8a8aaaaaaaaa8a8a8a8aaaaaaaaaaaaaaaaa8a8a8a8",
+        "808080808080808080808080808080808080808080808080808080808080808080808080808080808080808080808080",
+        "888888888888888888888888888888888888888888888888a0a0a0a0a2a2a2a2a0a0a0a0a2a2a2a2a2a2a2a2a0a0a0a0",
+        "a0a0a0a0a2a2a2a2a0a0a0a0a2a2a2a2a2a2a2a2a0a0a0a0a8a8a8a8aaaaaaaaa8a8a8a8aaaaaaaaaaaaaaaaa8a8a8a8",
+        "a0a0a0a0a2a2a2a2a0a0a0a0a2a2a2a2a2a2a2a2a0a0a0a0a0a0a0a0a2a2a2a2a0a0a0a0a2a2a2a2a2a2a2a2a0a0a0a0",
+        "a8a8a8a8aaaaaaaaa8a8a8a8aaaaaaaaaaaaaaaaa8a8a8a8808080808080808080808080808080808080808080808080",
+        "808080808080808080808080808080808080808080808080888888888888888888888888888888888888888888888888",
+    );
+    const GOLDEN_WORDS: u64 = 0x97472aa960945d25;
+
+    #[test]
+    fn c2w_23_depth_block_outputs_are_the_recorded_old_ones() {
+        let (mut table, mut hash, mut n) = (String::new(), 0xcbf2_9ce4_8422_2325u64, 0);
+        ds_grid(|regs| {
+            let (byte, refm, refm_bf) = outputs(&regs);
+            table.push_str(&format!("{byte:02x}"));
+            for word in [refm, refm_bf] { for b in word.to_le_bytes() { hash = (hash ^ u64::from(b)).wrapping_mul(0x100_0000_01b3); } }
+            n += 1;
+        });
+        assert_eq!(n, 2304);
+        assert_eq!(GOLDEN.len(), 2 * n);
+        // (Compared in rows of 48 combinations, so a failure names the first row that changed.)
+        for (row, (got, want)) in table.as_bytes().chunks(96).zip(GOLDEN.as_bytes().chunks(96)).enumerate() {
+            assert_eq!(std::str::from_utf8(got), std::str::from_utf8(want), "row {row}");
+        }
+        assert_eq!(hash, GOLDEN_WORDS);
+    }
+
+    #[test]
+    fn c2w_20_1_native_depth_decision_agrees_with_the_old_one_or_refuses() {
+        let mut agreed = 0;
+        let mut refused = [0usize; 5];
+        ds_grid(|regs| {
+            let facts = regs.facts();
+            let old = [facts.z_write, facts.s_write];
+            let records = facts.z_write || facts.s_write || facts.clear_z || facts.clear_s;
+            assert_eq!(regs.writes(), old, "{regs:?}");
+            for preset in [[false; 2], [true, false], [false, true], [true; 2]] {
+                match ds_decision(&regs, preset) {
+                    Ok(()) => {
+                        // Native claims only a draw the old body records, with the same marks and words.
+                        assert!(records && old == preset && !regs.export_changes_words(), "{regs:?} {preset:?}");
+                        agreed += 1;
+                    }
+                    Err(Refusal::StencilExportWords) => { assert!(records && old == preset && regs.export_changes_words(), "{regs:?}"); refused[4] += 1; }
+                    Err(Refusal::NoDsEffect) => { assert!(!records, "{regs:?}"); refused[0] += 1; }
+                    Err(Refusal::DsWritesDiffer) => { assert!(records && old != preset, "{regs:?} {preset:?}"); refused[1] += 1; }
+                    Err(Refusal::ClearSubstitution) => refused[2] += 1,
+                    Err(Refusal::Target) => { assert!(!records || regs.db_render != 0, "{regs:?}"); refused[3] += 1; }
+                    Err(other) => panic!("{other:?}"),
+                }
+                // The old body records nothing: native never claims.
+                if !records { assert!(ds_decision(&regs, preset).is_err(), "{regs:?}"); }
+            }
+        });
         assert!(agreed > 0 && refused.iter().all(|&n| n > 0), "{agreed} {refused:?}");
     }
 
@@ -1067,7 +1164,7 @@ mod tests {
         let base = DsRegs { depth_aspect: true, stencil_aspect: true, zinfo: 3, dctl: 3, sctl: 0xFF_FFFF, refm: 0x00FF_00FF, ..Default::default() };
         // Test on, no write (mode F, or a preset with no z write and no stencil write): records nothing.
         let none = DsRegs { dctl: 2, refm: 0, ..base };
-        assert_eq!(old_depth_branch(&none), ([false; 2], false));
+        assert_eq!((none.writes(), none.facts().z_test), ([false; 2], true));
         assert_eq!(ds_decision(&none, [false; 2]), Err(Refusal::NoDsEffect));
         assert_eq!(ds_decision(&none, [true, false]), Err(Refusal::NoDsEffect));
         let z_only = DsRegs { dctl: 6, refm: 0, ..base };
@@ -1082,7 +1179,7 @@ mod tests {
         assert_eq!(exports.writes(), [false, true]);
         assert_eq!(ds_decision(&exports, [false, true]), Ok(()));
         assert_eq!(ds_decision(&DsRegs { export_tune: true, ..exports }, [false, true]), Err(Refusal::StencilExportWords));
-        assert_eq!(old_depth_branch(&DsRegs { export_tune: true, ..exports }).0, [false, true]);
+        assert_eq!(DsRegs { export_tune: true, ..exports }.writes(), [false, true]);
         // Tune on, no exporting shader, or a word with a zero low byte: nothing changes.
         assert_eq!(ds_decision(&DsRegs { export_tune: true, shader_control: 0, ..exports }, [false, true]), Ok(()));
         assert_eq!(ds_decision(&DsRegs { export_tune: true, refm: 0x00FF_0000, ..exports }, [false, true]), Ok(()));

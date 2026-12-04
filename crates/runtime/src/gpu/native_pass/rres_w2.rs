@@ -9,12 +9,13 @@ mod coverage;
 pub(super) mod plan;
 pub(in crate::gpu) mod route;
 use std::sync::atomic::{
-    AtomicBool, AtomicU32, AtomicU64,
-    Ordering::{Acquire, Relaxed, Release},
+    AtomicU32, AtomicU64,
+    Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 
 const DETAILS: usize = 16;
 const MOVE_DETAILS: usize = 8192;
+const RECORDINGS_CLOSED: u64 = 1 << 63;
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 static WINDOW: parking_lot::RwLock<Option<Arc<Score>>> = parking_lot::RwLock::new(None);
 
@@ -134,7 +135,6 @@ const UNKNOWN: usize = OPERATIONS.len() - 1;
 #[derive(Default)]
 pub(super) struct Score {
     epoch: u64,
-    admitting: AtomicBool,
     first_recordings: Option<super::readers::pool::DemandZero<AtomicU32>>,
     matched: AtomicU64,
     visits: AtomicU64,
@@ -148,7 +148,7 @@ pub(super) struct Score {
     repeat_draws: AtomicU64,
     repeat_change: AtomicU64,
     next_recording: AtomicU64,
-    active_recordings: AtomicU64,
+    recordings: AtomicU64, // Admission bit and live scope count.
     parts: AtomicU64,
     moved_parts: AtomicU64,
     closes: AtomicU64,
@@ -177,6 +177,10 @@ pub(super) struct Score {
 }
 
 impl Score {
+    fn pending_recordings(&self) -> u64 {
+        self.recordings.load(Acquire) & !RECORDINGS_CLOSED
+    }
+
     pub(super) fn cell(&self, physical: u32) -> &AtomicU32 {
         &self.first_recordings.as_ref().unwrap()[physical as usize]
     }
@@ -274,7 +278,6 @@ pub(super) fn arm(epoch: u64) -> Result<Arc<Score>, &'static str> {
         .ok_or("npass W2 chunk sidecar allocation failed")?;
     let score = Arc::new(Score {
         epoch,
-        admitting: true.into(),
         first_recordings: Some(cells),
         extra_moves: (DETAILS..MOVE_DETAILS).map(|_| Detail::default()).collect(),
         ..Score::default()
@@ -288,9 +291,7 @@ pub(super) fn stop() {
     if armed() {
         let mut window = WINDOW.write();
         EPOCH.store(0, Release);
-        if let Some(score) = window.take() {
-            score.admitting.store(false, Release);
-        }
+        *window = None;
     }
 }
 
@@ -307,17 +308,14 @@ pub(super) fn drain(score: &Score, timeout: Duration, mut wait: impl FnMut()) ->
     let mut scopes_closed = false;
     loop {
         let in_flight = packet::rres_submission_status(score.epoch).in_flight;
-        // Submissions that made it through the gate can still look up this
-        // score and publish their batch. Leave the admission lock free until
-        // those lookups have finished.
+        // Let earlier submissions publish before closing scope admission.
+        // Keep WINDOW readable during the drain so rejected visits can still
+        // be recorded until stop() takes the score out of the window.
         if !scopes_closed && in_flight == 0 {
-            let window = WINDOW.write();
-            if window.as_deref().is_some_and(|active| std::ptr::eq(active, score)) {
-                score.admitting.store(false, Release);
-            }
+            score.recordings.fetch_or(RECORDINGS_CLOSED, AcqRel);
             scopes_closed = true;
         }
-        let pending = score.active_recordings.load(Acquire);
+        let pending = score.pending_recordings();
         if scopes_closed && pending == 0 { return Drain::Complete; }
         if Instant::now() >= deadline { return Drain::Timeout { pending, in_flight }; }
         wait();
@@ -405,8 +403,10 @@ pub(super) fn chunk(epoch: u64, end: u64) -> Option<Chunk> {
     if epoch == 0 || EPOCH.load(Relaxed) != epoch { return None; }
     let score = {
         let window = WINDOW.try_read()?;
-        let score = window.as_ref().filter(|score| score.epoch == epoch && score.admitting.load(Relaxed))?;
-        score.active_recordings.fetch_add(1, Relaxed);
+        let score = window.as_ref().filter(|score| score.epoch == epoch)?;
+        score.recordings.fetch_update(AcqRel, Acquire, |state| {
+            (state & RECORDINGS_CLOSED == 0).then(|| state + 1)
+        }).ok()?;
         score.clone()
     };
     let incarnation = 1 + score.next_recording.fetch_add(1, Relaxed);
@@ -444,7 +444,7 @@ impl Drop for Chunk {
     fn drop(&mut self) {
         if let Some(mut recording) = LOCAL.replace(self.0.take()) {
             recording.end_part();
-            recording.score.active_recordings.fetch_sub(1, Release);
+            recording.score.recordings.fetch_sub(1, Release);
         }
     }
 }
@@ -467,11 +467,10 @@ pub(super) fn member(
 ) {
     LOCAL.with_borrow_mut(|local| {
         let Some(recording) = local.as_mut().filter(|r| r.score.epoch == bank.epoch) else {
-            // A foreign visit has no scope to drain. Account for it only
-            // while the admission read guard keeps publication out.
+            // Keep final publication behind this receipt. A rejected child
+            // can still visit the epoch while its admitted parent drains.
             if let Some(window) = WINDOW.try_read()
                 && window.as_deref().is_some_and(|score| std::ptr::eq(score, bank))
-                && bank.admitting.load(Relaxed)
             {
                 bank.visits.fetch_add(1, Relaxed);
                 bank.foreign.fetch_add(1, Relaxed);
@@ -739,13 +738,13 @@ pub(in crate::gpu) fn batch_open(batch: u64, recorded: bool, confirmed: bool) {
     LOCAL.with_borrow_mut(|local| {
         if let Some(r) = local {
             r.score.open_checks.fetch_add(1, Relaxed);
-            if recorded && let Some((_, close)) = &r.close {
-                let disposition = if confirmed && batch != close.from {
+            if let Some((_, close)) = &r.close {
+                let disposition = if recorded && confirmed && batch != close.from {
                     Disposition::Reopen
                 } else {
                     Disposition::Unresolved
                 };
-                r.flush_close(disposition, Some(batch));
+                r.flush_close(disposition, recorded.then_some(batch));
             }
         }
     });
@@ -801,7 +800,7 @@ pub(super) fn render_account(out: &mut String, view: &str, score: &Score, submis
     let repeats = load(&score.repeats);
     let foreign = load(&score.foreign);
     let missing = matched.saturating_sub(unique);
-    let pending = load(&score.active_recordings);
+    let pending = score.pending_recordings();
     let packet::SubmissionStatus { losses: batches_lost, in_flight } = submissions;
     let (drain_status, pending, in_flight) = match drain {
         Drain::Complete => ("complete", pending, in_flight),

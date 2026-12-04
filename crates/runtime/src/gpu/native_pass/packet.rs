@@ -5799,6 +5799,60 @@ mod tests {
     }
 
     #[test]
+    fn rres_w2_accounts_for_a_rejected_child_replay_during_drain() {
+        e1_test("rres_w2_accounts_for_a_rejected_child_replay_during_drain", |fixture| {
+            crate::hle::kernel::time::init();
+            let score = rres_w2::arm(FIXTURE_EPOCH).unwrap();
+            ACTIVE.store(FIXTURE_EPOCH | RRES_W2, Release);
+            let pool = Arc::new(Pool::new());
+            let mut pending = PendingBatch { w2: Some(score.clone()), ..PendingBatch::default() };
+            let start = fixture.draw;
+            let end = start + 20;
+            add_indexed_walk(&pool, &mut pending, start, 1, rres_w2::plan::Seal::Unsealed);
+            pending.prune_overlaps(&pool);
+            let batch = pending.publish(&pool);
+            let origin = fixture_origin(&batch);
+            let mut parent = rres_w::chunk(w_epoch(), end);
+            find_draw(&origin, start, epoch(), DrawLookup::Begin { worker: true },
+                None, |_| {}, |_, walk, _| Ok(walk.hash)).unwrap();
+            assert!(rres_w2::fixture_member_and_next().is_some());
+
+            let drain = super::super::report::close_w2_window(FIXTURE_EPOCH, &score, std::time::Duration::from_secs(2), || {
+                {
+                    let _child = rres_w::chunk(w_epoch(), end).unwrap();
+                    assert!(rres_w2::fixture_member_and_next().is_none());
+                    let _replay = batch.buffer(FIXTURE_ORDINAL, true).unwrap();
+                    let _draw = begin_draw(start, true, || 0).unwrap();
+                    assert!(rres_w2::fixture_member_and_next().is_none());
+                }
+                assert!(rres_w2::fixture_member_and_next().is_some());
+                drop(parent.take().unwrap());
+            });
+            assert!(matches!(drain, rres_w2::Drain::Complete));
+
+            let _replay = batch.buffer(FIXTURE_ORDINAL, true).unwrap();
+            assert!(rres_w::chunk(w_epoch(), end).is_none());
+            assert!(begin_draw(start, true, || panic!("disabled packet lookup")).is_none());
+            let newer = rres_w2::arm(FIXTURE_EPOCH + 1).unwrap();
+            ACTIVE.store((FIXTURE_EPOCH + 1) | RRES_W2, Release);
+            assert!(begin_draw(start, true, || panic!("wrong epoch packet lookup")).is_none());
+            let mut newer_account = String::new();
+            rres_w2::render_account(&mut newer_account, "6", &newer, Default::default(), rres_w2::Drain::Complete);
+            assert_eq!(e1_counts(&newer_account, "NPASS RRES_ACCOUNT ", &["part_members", "foreign"]), [0, 0]);
+
+            let mut report = String::new();
+            rres_w2::render(&mut report, Some(6), 1, &score, Default::default(), drain);
+            assert_eq!(e1_counts(&report, "NPASS RRES_ACCOUNT ", &["matched", "part_members",
+                "unique_seen", "repeat_attempts", "foreign", "missing", "pending", "lost", "in_flight"]),
+                [1, 2, 1, 0, 1, 0, 0, 0, 0], "{report}");
+            assert!(report.lines().any(|line| line.starts_with("NPASS RRES_ACCOUNT_DETAIL ")
+                && line.contains("member=0") && line.ends_with("cause=foreign_recording attempts=1")));
+            assert_eq!(report.lines().filter(|line| line.starts_with("NPASS RRES_DIRECT ")
+                && line.ends_with("share_of_matched=unavailable")).count(), 5);
+        });
+    }
+
+    #[test]
     fn rres_w2_terminal_close_is_not_a_move() {
         e1_test("rres_w2_terminal_close_is_not_a_move", |_| {
             crate::hle::kernel::time::init();
@@ -5824,19 +5878,25 @@ mod tests {
             rres_w2::render(&mut report, Some(6), 1, &score, Default::default(), rres_w2::Drain::Complete);
             assert_eq!(e1_counts(&report, "NPASS RRES_MOVE_TOTAL ", &["parts", "events", "before_first", "unproved"]),
                 [1, 1, 1, 0]);
-            {
+            for (serial, recorded) in [(41, true), (43, false)] {
                 let _chunk = rres_w2::chunk(FIXTURE_EPOCH, start + 40).unwrap();
                 find_draw(&origin, start, FIXTURE_EPOCH, DrawLookup::Begin { worker: true },
                     None, |_| {}, |_, walk, _| Ok(walk.hash)).unwrap();
                 let _packet = rres_w2::packet(start, 0x25).unwrap();
-                rres_w2::batch_close(41, "submit_for", "par");
-                rres_w2::batch_open(42, true, false);
+                rres_w2::batch_close(serial, "submit_for", "par");
+                rres_w2::batch_open(serial + 1, recorded, false);
             }
             let mut report = String::new();
             rres_w2::render(&mut report, Some(6), 1, &score, Default::default(), rres_w2::Drain::Complete);
             assert_eq!(e1_counts(&report, "NPASS RRES_MOVE_TOTAL ", &["parts", "events", "before_first", "unproved"]),
-                [1, 2, 1, 1]);
-            assert!(report.lines().any(|l| l.starts_with("NPASS RRES_CLOSE ") && l.ends_with("disposition=unresolved_continuation")));
+                [1, 3, 1, 2]);
+            assert_eq!(e1_counts(&report, "NPASS RRES_CLOSE_TOTAL ", &["closes", "confirmed_reopen",
+                "part_end", "unresolved_continuation", "lost"]), [4, 1, 1, 2, 0]);
+            let failed = |prefix| report.lines().filter(move |line| line.starts_with(prefix)
+                && line.contains("from_batch=43 to_batch=none"));
+            assert_eq!(failed("NPASS RRES_CLOSE ").filter(|line| line.ends_with("disposition=unresolved_continuation")).count(), 1);
+            assert_eq!(failed("NPASS RRES_MOVE ").filter(|line| line.contains("phase=unproved")
+                && line.ends_with("begin_confirmed=0")).count(), 1);
         });
     }
 

@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use super::record::DrawWords;
+use super::{counts::{C2Phase, C2Price}, record::{DrawWords, Family}};
 
 macro_rules! refusals {
     ($($variant:ident => $name:literal),+ $(,)?) => {
@@ -74,7 +74,7 @@ const _: () = {
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Identity {
+pub(in crate::gpu::native_pass) struct Identity {
     pub batch: u64,
     pub command_buffer: u64,
     pub rendering: u64,
@@ -82,7 +82,7 @@ pub(super) struct Identity {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct ClearState {
+pub(in crate::gpu::native_pass) struct ClearState {
     pub substitutes_draw: bool,
     /// Pending on any used depth/stencil attachment, including layered views.
     pub pending: bool,
@@ -96,44 +96,50 @@ impl ClearState {
     }
 }
 
-pub(super) enum Preflight<R> {
+pub(in crate::gpu::native_pass) enum Preflight<R> {
     Prepared(Prepared<R>),
     Refused(Refusal),
     GiveBack,
 }
 
-pub(super) enum Stopped { Refused(Refusal), GiveBack }
+pub(in crate::gpu::native_pass) enum Stopped { Refused(Refusal), GiveBack }
 
 /// Successful preparation carries the owner's reservation. Its drop releases
 /// the unused portion only. The owner retains the issued prefix in the batch.
-pub(super) struct Prepared<R> {
+pub(in crate::gpu::native_pass) struct Prepared<R> {
     tag: Tag,
+    family: Family,
     members: Range<usize>,
     last: Option<usize>,
     reservation: R,
 }
 
-pub(super) fn preflight<R>(
-    tag: Tag, members: Range<usize>, identity: Identity, clear: ClearState,
-    prepare: impl FnOnce() -> Result<(Identity, Option<R>), Stopped>,
+pub(in crate::gpu::native_pass) fn preflight<R>(
+    tag: Tag, family: Family, members: Range<usize>, identity: Identity, clear: ClearState, price: &mut C2Price,
+    prepare: impl FnOnce(&mut C2Price) -> Result<(Identity, Option<R>), Stopped>,
 ) -> Preflight<R> {
-    if members.is_empty() { return Preflight::Refused(Refusal::PartMoved); }
-    if let Err(reason) = clear.check() { return Preflight::Refused(reason); }
-    match prepare() {
-        Err(Stopped::Refused(reason)) => Preflight::Refused(reason),
-        Err(Stopped::GiveBack) => Preflight::GiveBack,
-        Ok((after, _)) if after != identity => Preflight::Refused(Refusal::Target),
-        Ok((_, None)) => Preflight::Refused(Refusal::Capacity),
-        Ok((_, Some(reservation))) => Preflight::Prepared(Prepared { tag, members, last: None, reservation }),
-    }
+    price.phase(C2Phase::Preflight, |price| {
+        if members.is_empty() { return Preflight::Refused(Refusal::PartMoved); }
+        if let Err(reason) = clear.check() { return Preflight::Refused(reason); }
+        match prepare(price) {
+            Err(Stopped::Refused(reason)) => Preflight::Refused(reason),
+            Err(Stopped::GiveBack) => Preflight::GiveBack,
+            Ok((after, _)) if after != identity => Preflight::Refused(Refusal::Target),
+            Ok((_, None)) => Preflight::Refused(Refusal::Capacity),
+            Ok((_, Some(reservation))) => {
+                price.prepared();
+                Preflight::Prepared(Prepared { tag, family, members, last: None, reservation })
+            }
+        }
+    })
 }
 
 impl<R> Prepared<R> {
     /// C3 supplies the member claim. A failed claim has no emission. Expand
     /// the five settled words only on the successful side of the claim.
-    pub(super) fn issue(
-        &mut self, tag: Tag, member: usize, words: DrawWords, claim: impl FnOnce() -> bool,
-        emit: impl FnOnce(&mut R, super::draw::Draw),
+    pub(in crate::gpu::native_pass) fn issue(
+        &mut self, tag: Tag, member: usize, words: DrawWords, price: &mut C2Price, claim: impl FnOnce() -> bool,
+        emit: impl FnOnce(&mut R, super::draw::Draw, &mut C2Price),
     ) -> RuntimeRoute {
         if tag != self.tag || !self.members.contains(&member) {
             return RuntimeRoute::Old;
@@ -144,11 +150,15 @@ impl<R> Prepared<R> {
             // recording owner for its prior-claim check before any old entry.
             if member < last { return RuntimeRoute::GiveBack; }
         }
-        if !claim() { return RuntimeRoute::ClaimLost; }
-        self.last = Some(member);
-        let (count, instances, first, vertex, instance) = words.expanded();
-        emit(&mut self.reservation, super::draw::Draw::Expanded(count, instances, first, vertex, instance));
-        RuntimeRoute::Issued
+        price.phase(C2Phase::Issue, |price| {
+            if !claim() { return RuntimeRoute::ClaimLost; }
+            let first_member = self.last.is_none();
+            self.last = Some(member);
+            let (count, instances, first, vertex, instance) = words.expanded();
+            emit(&mut self.reservation, super::draw::Draw::Expanded(count, instances, first, vertex, instance), price);
+            price.emitted(first_member, self.family);
+            RuntimeRoute::Issued
+        })
     }
 }
 
@@ -226,6 +236,13 @@ mod tests {
     const BATCH: Identity = Identity { batch: 1, command_buffer: 2, rendering: 3, target: 4 };
     const CLEAR: ClearState = ClearState { substitutes_draw: false, pending: false };
 
+    fn preflight<R>(tag: Tag, members: Range<usize>, identity: Identity, clear: ClearState,
+        prepare: impl FnOnce() -> Result<(Identity, Option<R>), Stopped>,
+    ) -> Preflight<R> {
+        let family = Family { rva: super::super::record::SHADOW_WALK, kind: 0, mask: 1, single_mask: true, draw_index: 0 };
+        super::preflight(tag, family, members, identity, clear, &mut C2Price::new(false), |_| prepare())
+    }
+
     #[test]
     fn t1_one_native_after_claim_or_one_old() {
         use crate::gpu::native_pass::packet::claim_native;
@@ -234,7 +251,8 @@ mod tests {
         let draw = DrawWords([10, 4, 8, (-9i32) as u32, 0x4000_0320]);
         let issued = Cell::new(false);
         let consumed = AtomicU8::new(0);
-        let native = prepared.issue(TAG, 5, draw, || claim_native(&consumed), |_, draw| {
+        let mut price = C2Price::new(false);
+        let native = prepared.issue(TAG, 5, draw, &mut price, || claim_native(&consumed), |_, draw, _| {
             assert!(!issued.replace(true));
             assert_eq!(consumed.load(Relaxed), 0x11);
             assert_eq!(draw, Draw::Expanded(10, 4, 8, -9, 0x4000_0320));
@@ -243,9 +261,9 @@ mod tests {
         assert_eq!(native, RuntimeRoute::Issued);
         let old = preflight::<()>(TAG, 6..7, BATCH, CLEAR, || Ok((BATCH, None)));
         assert!(matches!(old, Preflight::Refused(Refusal::Capacity)));
-        assert_eq!(prepared.issue(TAG, 6, draw, || claim_native(&consumed), |_, _| panic!()), RuntimeRoute::ClaimLost);
-        assert_eq!(prepared.issue(TAG, 5, draw, || panic!(), |_, _| panic!()), RuntimeRoute::ClaimLost);
-        assert_eq!(prepared.issue(Tag { recording: 13, ..TAG }, 6, draw, || panic!(), |_, _| panic!()), RuntimeRoute::Old);
+        assert_eq!(prepared.issue(TAG, 6, draw, &mut price, || claim_native(&consumed), |_, _, _| panic!()), RuntimeRoute::ClaimLost);
+        assert_eq!(prepared.issue(TAG, 5, draw, &mut price, || panic!(), |_, _, _| panic!()), RuntimeRoute::ClaimLost);
+        assert_eq!(prepared.issue(Tag { recording: 13, ..TAG }, 6, draw, &mut price, || panic!(), |_, _, _| panic!()), RuntimeRoute::Old);
     }
 
     #[test]

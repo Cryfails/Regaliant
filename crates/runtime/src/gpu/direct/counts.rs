@@ -1,7 +1,7 @@
 //! Recorder-local tallies. Reports read the drained counters off the frame.
 
 use std::fmt::Write;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use super::derive::ProgramShape;
 use super::record::{DEFAULTS, DefaultRow, DefaultSource, Family, NotOwned};
@@ -302,18 +302,29 @@ fn copy_name(arm: u8) -> &'static str {
     if matches!(arm, 1 | 3) { "ring" } else { "none" }
 }
 
+#[derive(Default)]
+struct PriceThreads {
+    largest_ticks: f64,
+    count: u64,
+}
+
+impl PriceThreads {
+    fn note(&mut self, ticks: f64) {
+        self.largest_ticks = self.largest_ticks.max(ticks);
+        self.count += 1;
+    }
+}
+
 pub fn price_line(label: &str, arm: u8, recorders: &[ThreadCounts], flips: u64, hz: u64) -> String {
     let mut ticks = [0; PHASES];
     let mut draws = 0;
-    let mut largest = 0;
-    let mut threads = 0;
+    let mut thread_price = PriceThreads::default();
     for c in recorders.iter().filter(|c| c.priced_draws > 0) {
         for (sum, &t) in ticks.iter_mut().zip(&c.ticks) {
             *sum += t;
         }
         draws += c.priced_draws;
-        largest = largest.max(c.ticks.iter().sum::<u64>());
-        threads += 1;
+        thread_price.note(c.ticks.iter().sum::<u64>() as f64);
     }
     let total = ticks.iter().sum::<u64>();
     let price = |ticks, scale, denominator| {
@@ -326,11 +337,215 @@ pub fn price_line(label: &str, arm: u8, recorders: &[ThreadCounts], flips: u64, 
     let [derive, state, binds, bindings, draw, upload] = ticks.map(|t| price(t, 1e9, draws));
     let ns = price(total, 1e9, draws);
     let us = price(total, 1e6, flips);
-    let thread_us = price(largest, 1e6, flips);
+    let thread_us = if draws == 0 || flips == 0 || hz == 0 { "unavailable".to_owned() }
+        else { format!("{:.3}", thread_price.largest_ticks * 1e6 / hz as f64 / flips as f64) };
+    let threads = thread_price.count;
     let copy = copy_name(arm);
     format!(
         "NPASS C2_PRICE label={label} arm={arm} copy={copy} draws={draws} derive_ns={derive} upload_ns={upload} state_ns={state} binds_ns={binds} bindings_ns={bindings} draw_ns={draw} ns_per_draw={ns} us_per_flip={us} largest_thread_us={thread_us} threads={threads}"
     )
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::gpu::native_pass) enum C2Phase {
+    Preflight, Sync, Bindings, Resolve, State, Issue, Close,
+}
+
+const C2_PHASES: [&str; 7] = ["preflight", "sync", "bindings", "resolve", "state", "issue", "close"];
+const C2_THREADS: usize = 64;
+
+#[derive(Clone, Copy, Default)]
+pub(in crate::gpu::native_pass) struct C2Work {
+    pub prepared: u64,
+    pub owned: u64,
+    pub given_up: u64,
+    pub emitted: u64,
+    pub other: u64,
+    pub sync_waited: u64,
+    pub sync_wait_ticks: u64,
+}
+
+impl C2Work {
+    fn fields(self) -> [u64; 7] {
+        [self.prepared, self.owned, self.given_up, self.emitted, self.other, self.sync_waited, self.sync_wait_ticks]
+    }
+
+    fn read([prepared, owned, given_up, emitted, other, sync_waited, sync_wait_ticks]: [u64; 7]) -> Self {
+        Self { prepared, owned, given_up, emitted, other, sync_waited, sync_wait_ticks }
+    }
+}
+
+pub(in crate::gpu::native_pass) struct C2Price {
+    clock: Option<fn() -> u64>,
+    ticks: [u64; C2_PHASES.len()],
+    hits: [u64; C2_PHASES.len()],
+    total_ticks: u64,
+    work: C2Work,
+}
+
+impl C2Price {
+    pub(in crate::gpu::native_pass) fn new(armed: bool) -> Self {
+        Self::with_clock(armed, crate::gpu::flightrec::now)
+    }
+
+    pub(in crate::gpu::native_pass) fn with_clock(armed: bool, clock: fn() -> u64) -> Self {
+        Self { clock: armed.then_some(clock), ticks: [0; C2_PHASES.len()],
+            hits: [0; C2_PHASES.len()], total_ticks: 0, work: C2Work::default() }
+    }
+
+    pub(in crate::gpu::native_pass) fn note(&mut self, phase: C2Phase, ticks: u64) {
+        if self.clock.is_none() { return; }
+        self.hits[phase as usize] += 1;
+        self.ticks[phase as usize] += ticks;
+        self.total_ticks += ticks;
+    }
+
+    pub(in crate::gpu::native_pass) fn phase<T>(&mut self, phase: C2Phase, action: impl FnOnce(&mut Self) -> T) -> T {
+        let Some(clock) = self.clock else { return action(self); };
+        let nested = self.total_ticks;
+        let start = clock();
+        let result = action(self);
+        let elapsed = clock().saturating_sub(start);
+        self.note(phase, elapsed.saturating_sub(self.total_ticks - nested));
+        result
+    }
+
+    /// The waiter supplies whether its existing read sync actually waited.
+    pub(in crate::gpu::native_pass) fn sync<T>(&mut self, action: impl FnOnce() -> (T, bool)) -> T {
+        if self.clock.is_none() { return action().0; }
+        let before = self.ticks[C2Phase::Sync as usize];
+        let (result, waited) = self.phase(C2Phase::Sync, |_| action());
+        if waited {
+            self.work.sync_waited += 1;
+            self.work.sync_wait_ticks += self.ticks[C2Phase::Sync as usize] - before;
+        }
+        result
+    }
+
+    pub(super) fn prepared(&mut self) {
+        if self.clock.is_some() { self.work.prepared += 1; }
+    }
+
+    pub(super) fn emitted(&mut self, first: bool, family: Family) {
+        if self.clock.is_none() { return; }
+        self.work.owned += u64::from(first);
+        self.work.emitted += 1;
+        self.work.other += u64::from(!family.fits() || family.draw_index != 0);
+    }
+
+    pub(in crate::gpu::native_pass) fn given_up(&mut self) {
+        if self.clock.is_some() { self.work.given_up += 1; }
+    }
+}
+
+struct C2Thread {
+    id: AtomicU32,
+    ticks: [AtomicU64; C2_PHASES.len()],
+    hits: [AtomicU64; C2_PHASES.len()],
+    work: [AtomicU64; 7],
+}
+
+impl C2Thread {
+    const fn new() -> Self {
+        Self { id: AtomicU32::new(0), ticks: [const { AtomicU64::new(0) }; C2_PHASES.len()],
+            hits: [const { AtomicU64::new(0) }; C2_PHASES.len()], work: [const { AtomicU64::new(0) }; 7] }
+    }
+
+    fn fold(&self, price: &C2Price) {
+        for (cell, value) in self.ticks.iter().chain(&self.hits).chain(&self.work)
+            .zip(price.ticks.into_iter().chain(price.hits).chain(price.work.fields()))
+        {
+            if value != 0 { cell.fetch_add(value, Relaxed); }
+        }
+    }
+}
+
+pub(in crate::gpu::native_pass) struct C2Prices {
+    threads: [C2Thread; C2_THREADS],
+    overflow: C2Thread,
+}
+
+impl C2Prices {
+    pub(in crate::gpu::native_pass) const fn new() -> Self {
+        Self { threads: [const { C2Thread::new() }; C2_THREADS], overflow: C2Thread::new() }
+    }
+
+    pub(in crate::gpu::native_pass) fn fold(&self, price: &C2Price) {
+        if price.hits.iter().all(|&hits| hits == 0) && price.work.fields().iter().all(|&v| v == 0) { return; }
+        let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+        // The window owns these slots. Recorders never wait at flush.
+        let thread = self.threads.iter().find(|thread| {
+            let id = thread.id.load(Relaxed);
+            id == tid || id == 0 && match thread.id.compare_exchange(0, tid, Relaxed, Relaxed) {
+                Ok(_) => true,
+                Err(id) => id == tid,
+            }
+        }).unwrap_or(&self.overflow);
+        thread.fold(price);
+    }
+}
+
+#[derive(Default)]
+pub(in crate::gpu::native_pass) struct C2Summary {
+    pub work: C2Work,
+    hits: [u64; C2_PHASES.len()],
+    net: [f64; C2_PHASES.len()],
+    overhead: f64,
+    threads: PriceThreads,
+    overflow: bool,
+}
+
+impl C2Summary {
+    pub(in crate::gpu::native_pass) fn collect(prices: Option<&C2Prices>, pair: f64) -> Self {
+        let Some(prices) = prices else { return Self::default(); };
+        let mut summary = Self::default();
+        let mut work = [0; 7];
+        for thread in prices.threads.iter().chain(std::iter::once(&prices.overflow)) {
+            let mut thread_ticks = 0.0;
+            for i in 0..C2_PHASES.len() {
+                let hits = thread.hits[i].load(Relaxed);
+                let ticks = thread.ticks[i].load(Relaxed) as f64;
+                let overhead = (pair * hits as f64).min(ticks);
+                let net = ticks - overhead;
+                summary.hits[i] += hits;
+                summary.overhead += overhead;
+                summary.net[i] += net;
+                thread_ticks += net;
+            }
+            for (total, field) in work.iter_mut().zip(&thread.work) { *total += field.load(Relaxed); }
+            // Each slot accumulates every recording on the same thread.
+            if thread.id.load(Relaxed) != 0 {
+                summary.threads.note(thread_ticks);
+            } else if thread.hits.iter().chain(&thread.work).any(|cell| cell.load(Relaxed) != 0) {
+                summary.overflow = true;
+            }
+        }
+        summary.work = C2Work::read(work);
+        summary
+    }
+
+    pub(in crate::gpu::native_pass) fn render_price(&self, out: &mut String, label: &str, flips: u64, hz: u64, pair: f64) {
+        let hits = self.hits.iter().sum::<u64>();
+        let scale = |ticks, unit| if hz == 0 { 0.0 } else { ticks * unit / hz as f64 };
+        let rate = if flips == 0 { 0.0 } else { scale(self.net.iter().sum::<f64>(), 1e6) / flips as f64 };
+        let largest = if self.overflow { "unavailable".to_owned() } else { format!("{:.3}", scale(self.threads.largest_ticks, 1e6)) };
+        let pair = if hits == 0 { 0.0 } else { pair };
+        let overhead = scale(self.overhead, 1e9);
+        let wait = self.sync_wait_us(hz, pair);
+        let (draws, waited, threads) = (self.work.emitted, self.work.sync_waited, self.threads.count);
+        let _ = write!(out, "NPASS C2_PRICE label={label} draws={draws} hits={hits} us_per_flip={rate:.3} largest_thread_us={largest} threads={threads} timer_pair_ticks={pair:.3} timer_overhead_ns={overhead:.3} sync_waited_parts={waited} sync_wait_us={wait:.3}");
+        for (i, name) in C2_PHASES.iter().enumerate() {
+            let ns = scale(self.net[i], 1e9);
+            let hits = self.hits[i];
+            let _ = write!(out, " {name}_ns={ns:.3} {name}_hits={hits}");
+        }
+        out.push('\n');
+    }
+
+    pub(in crate::gpu::native_pass) fn sync_wait_us(&self, hz: u64, pair: f64) -> f64 {
+        if hz == 0 { return 0.0; }
+        (self.work.sync_wait_ticks as f64 - pair * self.work.sync_waited as f64).max(0.0) * 1e6 / hz as f64
+    }
 }
 
 pub fn default_line(row: DefaultRow) -> String {

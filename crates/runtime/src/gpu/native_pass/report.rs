@@ -1041,6 +1041,7 @@ impl Window {
         out.push_str(&rows);
         if let Some(handover) = &self.handover {
             handover.render(&mut out, intervals, flightrec::frequency_hz());
+            super::packet::render_c2w(&mut out, self.label, self.options.view, intervals, 0.0, None);
             return out;
         }
         if self.reader_proof {
@@ -1120,8 +1121,8 @@ impl Window {
             let clean = self.reader_capture && complete && walk_complete
                 && !out.lines().any(|line| line.starts_with("NPASS READER_LOSS "));
             super::packet::render(&mut out, self.label, self.options.view, &comparison, clean);
+            super::packet::render_c2w(&mut out, self.label, self.options.view, intervals, self.pair_ticks, self.c3.as_deref());
             if let Some(c3) = &self.c3 {
-                super::packet::render_c2w(&mut out, self.label, self.options.view, c3);
                 super::packet::render_c3(&mut out, self.label, self.options.view, intervals, self.pair_ticks, c3);
             }
             if self.options.c2w || super::direct::store::startup::stamp_enabled() {
@@ -1134,6 +1135,8 @@ impl Window {
             if rres_label(self.label) {
                 super::rres_w::render(&mut out, self.label, self.options.view, intervals);
             }
+        } else {
+            super::packet::render_c2w(&mut out, self.label, self.options.view, intervals, 0.0, None);
         }
         super::packet::render_memory(&mut out, self.label, self.level);
         super::fault::render(&mut out, self.label, self.intervals as u64);

@@ -11,7 +11,7 @@ use super::ring::Uploaded;
 use super::walk::Mode;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Draw {
+pub(in crate::gpu::native_pass) enum Draw {
     Expanded(u32, u32, u32, i32, u32),
     Indirect {
         buffer: vk::Buffer,

@@ -12,7 +12,7 @@ use super::viewport::{BIAS_CLAMP_RESET, PASS_VIEWPORT, ViewRows, console_words, 
 
 mod c2w;
 pub(super) mod c3;
-pub(in crate::gpu) use c2w::{issue_native, old_attempt_stopped, skipped as c3_skipped};
+pub(in crate::gpu) use c2w::{given_up as c2_given_up, issue_native, old_attempt_stopped, skipped as c3_skipped};
 
 mod accounting;
 mod settle;
@@ -4216,8 +4216,10 @@ pub(in crate::gpu) fn begin_draw(at: u64, worker: bool, command: impl FnOnce() -
     (scope, if c3_old { BeginRoute::Decide } else { BeginRoute::Old })
 }
 
-pub(super) fn render_c2w(out: &mut String, label: &str, view: Option<u32>, score: &c3::Score) {
-    score.opening.render(out, label, view);
+pub(super) fn render_c2w(out: &mut String, label: &str, view: Option<u32>, flips: usize, pair: f64,
+    score: Option<&c3::Score>,
+) {
+    c2w::render(out, label, view, flips as u64, pair, score);
 }
 
 pub(super) fn render_c3(out: &mut String, label: &str, view: Option<u32>, flips: usize, pair: f64, score: &c3::Score) {
@@ -7395,7 +7397,7 @@ mod tests {
             assert_eq!(run(false), run(true));
             let mut c2 = String::new();
             let score = c3::WINDOW.read().as_ref().unwrap().clone();
-            render_c2w(&mut c2, "K2", Some(6), &score);
+            render_c2w(&mut c2, "K2", Some(6), 32, 0.0, Some(&score));
             assert!(c2.contains("reason=part_small parts=0 members=0"));
             assert!(c2.contains("split_draws=0 sync_waited_parts=0"));
         });

@@ -4,7 +4,7 @@ use std::sync::Barrier;
 use ash::vk::{self, Handle};
 
 use super::bindings::*;
-use super::counts::{Price, ThreadCounts, UPLOAD, default_line, price_line};
+use super::counts::{C2Price, Price, ThreadCounts, UPLOAD, default_line, price_line};
 use super::derive::{DerivedMember, Index, ProgramShape};
 use super::device::Capabilities;
 use super::draw::Draw;
@@ -387,19 +387,20 @@ fn t5_same_material_run_bias_matches_fresh_mid_run_binding() {
     let draw = Draw::Expanded(6, 2, 0, -5, 0x20011);
     let mut continued = VecSink::new();
     let mut emitter = PartEmitter::new(CAPS);
-    emitter.issue(&mut continued, 0, &a, first, ready.uploaded, draw);
+    let mut price = C2Price::new(false);
+    emitter.issue(&mut continued, 0, &a, first, ready.uploaded, draw, &mut price);
     continued.ops.clear();
-    emitter.issue(&mut continued, 1, &b, later, ready.uploaded, draw);
+    emitter.issue(&mut continued, 1, &b, later, ready.uploaded, draw, &mut price);
     let mut fresh = VecSink::new();
-    PartEmitter::new(CAPS).issue(&mut fresh, 1, &b, later, ready.uploaded, draw);
+    PartEmitter::new(CAPS).issue(&mut fresh, 1, &b, later, ready.uploaded, draw, &mut price);
     assert_eq!((continued.bias, continued.bias_enabled), (fresh.bias, fresh.bias_enabled));
     assert_eq!(continued.ops, [Op::Bind(5), Op::Bias, Op::Bias, Op::Descriptors, Op::Push([72, 0]), Op::Index, Op::Draw(draw)]);
     let (_, allocations) = count_allocations(|| {
-        for _ in 0..64 { emitter.issue(&mut continued, 1, &b, later, ready.uploaded, draw); }
+        for _ in 0..64 { emitter.issue(&mut continued, 1, &b, later, ready.uploaded, draw, &mut price); }
     });
     assert_eq!(allocations, 0);
-    emitter.close(&mut continued);
-    emitter.close(&mut continued);
+    emitter.close(&mut continued, &mut price);
+    emitter.close(&mut continued, &mut price);
     assert_eq!(continued.ops.iter().filter(|op| **op == Op::Invalidate).count(), 1);
 }
 

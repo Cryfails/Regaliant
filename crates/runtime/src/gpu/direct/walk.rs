@@ -3,6 +3,7 @@
 use ash::vk;
 
 use super::bindings::*;
+use super::counts::{C2Phase, C2Price};
 #[cfg(test)]
 use super::counts::*;
 #[cfg(test)]
@@ -288,26 +289,32 @@ impl PartEmitter {
     pub(super) fn new(caps: Capabilities) -> Self { Self { state: None, run: None, caps } }
 
     pub(super) fn issue(&mut self, sink: &mut impl Sink, ordinal: usize, state: &State, run: &PreparedRun,
-        sgpr: Uploaded, draw: Draw,
+        sgpr: Uploaded, draw: Draw, price: &mut C2Price,
     ) {
         if self.run != Some(ordinal) {
-            sink.bind(run.shaders);
-            state.visit(self.state.as_ref(), self.caps, |command| sink.state(command));
-            let base = (sgpr.sgpr_base / 4) as u32;
-            let mut push = run.relative_bases.map(|relative| base + relative);
-            if run.shaders.fragment == vk::ShaderEXT::null() { push[1] = 0; }
-            sink.descriptors(run.layout, run.descriptors.items(), sgpr);
-            sink.push_bases(run.layout, push);
-            sink.index(run.index);
+            price.phase(C2Phase::Bindings, |price| {
+                sink.bind(run.shaders);
+                price.phase(C2Phase::State, |_| state.visit(self.state.as_ref(), self.caps, |command| sink.state(command)));
+                let base = (sgpr.sgpr_base / 4) as u32;
+                let mut push = run.relative_bases.map(|relative| base + relative);
+                if run.shaders.fragment == vk::ShaderEXT::null() { push[1] = 0; }
+                sink.descriptors(run.layout, run.descriptors.items(), sgpr);
+                sink.push_bases(run.layout, push);
+                sink.index(run.index);
+            });
             self.state = Some(state.clone());
             self.run = Some(ordinal);
         }
         sink.draw(draw);
     }
 
-    pub(super) fn close(&mut self, sink: &mut impl Sink) {
-        if self.run.take().is_some() { sink.invalidate_graphics_binds(); }
-        self.state = None;
+    pub(super) fn close(&mut self, sink: &mut impl Sink, price: &mut C2Price) {
+        if self.run.take().is_some() {
+            price.phase(C2Phase::Close, |_| {
+                sink.invalidate_graphics_binds();
+                self.state = None;
+            });
+        }
     }
 }
 

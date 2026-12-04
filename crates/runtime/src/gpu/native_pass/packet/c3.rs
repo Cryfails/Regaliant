@@ -197,9 +197,11 @@ impl Drop for AcceptTimer<'_> {
 }
 
 impl Local {
-    pub(super) fn time(&mut self, phase: usize, start: u64) {
+    pub(super) fn time(&mut self, phase: usize, start: u64) -> u64 {
         self.costs[phase][0] += 1;
-        self.costs[phase][1] += crate::gpu::flightrec::now().saturating_sub(start);
+        let elapsed = crate::gpu::flightrec::now().saturating_sub(start);
+        self.costs[phase][1] += elapsed;
+        elapsed
     }
 }
 
@@ -282,6 +284,10 @@ impl Score {
         self.old_stops.fetch_add(local.stops, Relaxed);
         self.skipped.fetch_add(local.skipped, Relaxed);
         for (phase, [hits, ticks]) in local.costs.into_iter().enumerate() { self.cost(phase, hits, ticks); }
+    }
+
+    pub(super) fn redraw_counts(&self) -> (u64, u64) {
+        (self.old_draw_in_owned.load(Acquire), self.replay.load(Acquire))
     }
 }
 

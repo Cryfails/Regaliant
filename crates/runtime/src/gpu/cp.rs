@@ -10400,10 +10400,16 @@ impl Cp {
                 }
                 // A replay finder has already poisoned the original proof window.
                 if c2_end == u64::MAX { return Flow::Next; }
-                if c2_end != 0
-                    && !matches!(super::native_pass::packet::issue_native(at, c2_end, !self.main_gfx, self.chunk_cmds == 0), super::native_pass::direct::part::RuntimeRoute::Old)
-                {
-                    return Flow::Next;
+                if c2_end != 0 {
+                    use super::native_pass::direct::part::RuntimeRoute;
+                    match super::native_pass::packet::issue_native(at, c2_end, !self.main_gfx, self.chunk_cmds == 0) {
+                        RuntimeRoute::Old => {}
+                        RuntimeRoute::Issued => {
+                            super::native_pass::packet::c2_given_up();
+                            return Flow::Next;
+                        }
+                        _ => return Flow::Next,
+                    }
                 }
                 match opcode {
                     op::DRAW_INDIRECT => ia(IA_PK),

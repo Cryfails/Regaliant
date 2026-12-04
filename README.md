@@ -1,14 +1,18 @@
 # Demon's Souls on Windows with Regaliant
 
-Regaliant already runs the PS5 game's own CPU code directly on your Windows PC. For graphics, it gives the game the PS5 graphics interface it expects. The game sends a stream of PlayStation commands. Regaliant reads them and builds new commands for your graphics card. That can mean extra reads to work out what settings a draw used, and extra work to move data and keep copies in sync. Each handoff can leave part of your PC waiting and delay the next frame. I call this graphics path the old core.
+Regaliant handles graphics like an emulator. It makes the game think it's talking to a PS5 graphics chip. I call that the old core. For each draw the game sends, it reads back settings, looks up resources and builds commands for your graphics card. Those extra reads, copies and handoffs take time. If the card has to wait for a copy to arrive, the frame can hitch. The game's CPU code already runs directly on Windows.
 
 ## What this fork is for
 
-I'm building a native PC graphics engine that reads the draw data, settings and choice of resources directly from the game. The game decides what to draw. The PC builds the draw from that information, without going through the PlayStation command stream.
+I'm building a native PC engine for steadier frames across the whole game. It'll draw directly on your graphics card using the game's draw data, settings and resources. Each draw will arrive with its prepared shader already picked and attached, skipping the lookup.
 
-A shader is a small program your graphics card runs. During setup, the existing shader translator will convert the game's shaders into a form your graphics card can use. The new engine will attach the shader the game picked before asking the card to draw. My plan is to prepare the full set on first setup and repeat that work only when you change your graphics card or driver. Later sessions will reuse the compiled shaders and load what they need before play. I want effects to appear without pausing play to compile or load a shader. That should help keep frame times steady.
+I'll keep the existing shader translator. It'll build the full set on first setup and again only when you change your graphics card or driver. Later sessions will reuse those shaders and load what they need before play. I want every effect to appear without pausing gameplay to compile or load a shader.
 
-I'm proving this with a small group of draws first. I'll move more over as scripted checks confirm the picture and timing. The plan is to handle larger groups in pieces, use memory as needed and give you individual controls for settings like shadow quality and draw distance.
+Graphics data the game uses again will stay ready on the card. The engine will send only what changes, read results back only when the game needs them and handle large sets of draw data in chunks. You'll have separate controls for settings like shadow quality and draw distance.
+
+I'll reuse the parts of the old renderer I can make native and remove the old core and its tools as the new engine takes over their jobs.
+
+I'll start with a few draws and use picture and timing checks to guide each replacement.
 
 <p align="center"><img src="assets/regaliant-logo.png" alt="Regaliant" width="560"></p>
 

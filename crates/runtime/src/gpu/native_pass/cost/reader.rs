@@ -18,8 +18,8 @@ const PHASE_WORDS: usize = 8;
 const PHASE_BASE: usize = MAX_SITES * SITE_WORDS;
 const LOSS_BASE: usize = PHASE_BASE + Phase::ALL.len() * PHASE_WORDS;
 const THREADS: usize = 128;
-// Extend each existing thread row by the walk and hand-over net TSC sums.
-const THREAD_WORDS: usize = 6;
+// Include the walk, handover and final chain return net TSC sums.
+const THREAD_WORDS: usize = 7;
 const THREAD_BASE: usize = LOSS_BASE + Loss::ALL.len();
 const THREAD_LOSS: usize = THREAD_BASE + THREADS * THREAD_WORDS;
 const SEAL_DROPS: usize = THREAD_LOSS + 1;
@@ -106,16 +106,17 @@ pub(in crate::gpu::native_pass) enum Phase {
     PacketBegin,
     PacketBindings,
     PacketClaim,
+    PacketRelease,
 }
 
 impl Phase {
-    const ALL: [Self; 26] = [
+    const ALL: [Self; 27] = [
         Self::EntrySnapshot, Self::MemberVersion, Self::Projection, Self::Submission,
         Self::ShaderInsert, Self::ShaderBindMiss, Self::Retire, Self::Release, Self::CullSeal,
         Self::OrderInit, Self::OrderWalk, Self::OrderDraw, Self::SealOrder, Self::OrderWait, Self::OrderImport,
         Self::PacketOpen, Self::PacketMember, Self::PacketRun, Self::PacketExit, Self::PacketSeal,
         Self::PacketHandover, Self::PacketCompare, Self::PacketSetup,
-        Self::PacketBegin, Self::PacketBindings, Self::PacketClaim,
+        Self::PacketBegin, Self::PacketBindings, Self::PacketClaim, Self::PacketRelease,
     ];
     fn is_order(self) -> bool { (Self::OrderInit as usize..Self::PacketOpen as usize).contains(&(self as usize)) }
     fn is_packet(self) -> bool { self as usize >= Self::PacketOpen as usize }
@@ -168,6 +169,7 @@ impl Phase {
             Self::PacketBegin => "packet_begin",
             Self::PacketBindings => "packet_bindings",
             Self::PacketClaim => "packet_claim",
+            Self::PacketRelease => "packet_release",
         }
     }
 }
@@ -586,6 +588,22 @@ pub(in crate::gpu::native_pass) fn np12_phase_fixture<T>(run: impl FnOnce() -> T
 }
 
 #[cfg(test)]
+pub(in crate::gpu::native_pass) fn fixture_clock_active() -> bool {
+    FIXTURE_TICK.with(|clock| clock.get().is_some())
+}
+
+#[cfg(test)]
+pub(in crate::gpu::native_pass) fn fixture_phase_rows(out: &mut String, label: &str) {
+    for phase in Phase::ALL {
+        let group = phase.name();
+        let [starts, hits, ticks, max_ticks, raw, reads, bytes, armed] =
+            PHASES[phase as usize].0.each_ref().map(|n| n.load(Relaxed));
+        writeln!(out, "NPASS FIXTURE_PHASE label={label} group={group} starts={starts} hits={hits} ticks={ticks} max_ticks={max_ticks} raw={raw} reads={reads} bytes={bytes} armed={armed}").unwrap();
+    }
+    writeln!(out, "NPASS FIXTURE_PAIRS label={label} extra={}", EXTRA_TIMER_PAIRS.load(Relaxed)).unwrap();
+}
+
+#[cfg(test)]
 pub(in crate::gpu::native_pass) fn packet_open_fixture(epoch: u64, run: impl FnOnce(fn() -> u64)) -> [u64; 5] {
     // The calling fixture runs in its own process.
     prepare(epoch, 1, false, None);
@@ -752,6 +770,7 @@ impl Drop for PacketTimer {
             let word = match self.phase {
                 Phase::PacketOpen | Phase::PacketSetup | Phase::PacketMember | Phase::PacketRun
                 | Phase::PacketExit | Phase::PacketSeal => 4,
+                Phase::PacketRelease => 6,
                 _ => 5,
             };
             // Use signed net ticks so even a child shorter than the pair
@@ -780,11 +799,36 @@ fn phase_word(phase: Phase, word: usize) -> usize {
     PHASE_BASE + phase as usize * PHASE_WORDS + word
 }
 
-fn packet_raw(site_timers: bool, delta: impl Fn(usize) -> Option<u64>) -> Option<(u64, u64)> {
-    PACKET_WALK.into_iter().chain(PACKET_HANDOVER).filter(|&p| p.enabled(site_timers))
+fn packet_b7_phases(site_timers: bool) -> impl Iterator<Item = Phase> {
+    PACKET_WALK.into_iter().chain(PACKET_HANDOVER).chain([Phase::PacketRelease])
+        .filter(move |&phase| phase.enabled(site_timers))
+}
+
+#[derive(Clone, Copy)]
+struct PacketRaw {
+    ticks: u64,
+    hits: u64,
+    release_ticks: u64,
+    release_hits: u64,
+}
+
+impl PacketRaw {
+    fn b7_us(self, pair: f64, tsc_hz: u64, flips: usize, complete: bool) -> Option<f64> {
+        m0_us(self.ticks + self.release_ticks, self.hits + self.release_hits, pair, tsc_hz, flips, complete)
+    }
+}
+
+fn packet_raw(site_timers: bool, delta: impl Fn(usize) -> Option<u64>) -> Option<PacketRaw> {
+    // The legacy M0 columns must stay comparable with the pre-pool meter.
+    let (ticks, hits) = PACKET_WALK.into_iter().chain(PACKET_HANDOVER).filter(|&p| p.enabled(site_timers))
         .try_fold((0, 0), |(raw, hits), phase| Some((
             raw + delta(phase_word(phase, 4))?, hits + delta(phase_word(phase, 1))?,
-        )))
+        )))?;
+    Some(PacketRaw {
+        ticks, hits,
+        release_ticks: delta(phase_word(Phase::PacketRelease, 4))?,
+        release_hits: delta(phase_word(Phase::PacketRelease, 1))?,
+    })
 }
 
 fn m0_us(raw: u64, hits: u64, pair: f64, tsc_hz: u64, flips: usize, complete: bool) -> Option<f64> {
@@ -792,26 +836,26 @@ fn m0_us(raw: u64, hits: u64, pair: f64, tsc_hz: u64, flips: usize, complete: bo
         .then(|| (raw as f64 - hits as f64 * pair).max(0.0) * 1_000_000.0 / tsc_hz as f64 / flips as f64)
 }
 
-fn packet_thread_maxima(delta: impl Fn(usize) -> Option<i64>) -> [u64; 2] {
-    [4, 5].map(|word| (0..THREADS)
+fn packet_thread_maxima(delta: impl Fn(usize) -> Option<i64>) -> [u64; 3] {
+    [4, 5, 6].map(|word| (0..THREADS)
         .filter_map(|thread| delta(THREAD_BASE + thread * THREAD_WORDS + word))
         .max().unwrap_or(0).max(0) as u64)
 }
 
-fn warm_cut(a: &[u64; WORDS], b: &[u64; WORDS], site_timers: bool) -> Option<(u64, u64, u64, [u64; 2])> {
+fn warm_cut(a: &[u64; WORDS], b: &[u64; WORDS], site_timers: bool) -> Option<(PacketRaw, u64, [u64; 2])> {
     let delta = |i: usize| b[i].checked_sub(a[i]);
     let balanced = |phase| {
         let start = phase_word(phase, 0);
         a[start] == a[start + 1] && b[start] == b[start + 1]
     };
     if delta(THREAD_LOSS) != Some(0)
-        || !PACKET_WALK.into_iter().chain(PACKET_HANDOVER).filter(|&p| p.enabled(site_timers)).all(balanced)
+        || !packet_b7_phases(site_timers).all(balanced)
     {
         return None;
     }
-    let (raw, hits) = packet_raw(site_timers, delta)?;
+    let raw = packet_raw(site_timers, delta)?;
     let handovers = delta(phase_word(Phase::PacketCompare, 1))?;
-    Some((raw, hits, handovers, [delta(WARM_SLOTS)?, delta(WARM_SLOTS + 1)?]))
+    Some((raw, handovers, [delta(WARM_SLOTS)?, delta(WARM_SLOTS + 1)?]))
 }
 
 fn render_packet_warm(out: &mut String, label: &str, window: &Window) {
@@ -824,15 +868,17 @@ fn render_packet_warm(out: &mut String, label: &str, window: &Window) {
             })
         }).and_then(|(a, b)| cut(a).zip(cut(b)));
         let cut = edges.as_ref().and_then(|(a, b)| warm_cut(a, b, window.site_timers));
-        let [raw_ticks, completed_hits, b7_m0_us, slot_first_use, slot_first_ever] = cut.map_or_else(
+        let [raw_ticks, completed_hits, b7_m0_us, slot_first_use, slot_first_ever, release_raw_ticks,
+            release_completed_hits] = cut.map_or_else(
             || std::array::from_fn(|_| "unavailable".to_owned()),
-            |(raw, hits, handovers, [first, ever])| {
+            |(raw, handovers, [first, ever])| {
                 let valid = window.complete && window.packet_full_rate && !window.site_timers && handovers != 0;
-                let us = m0_us(raw, hits, window.tsc_pair_ticks, tsc_hz, flips, valid)
+                let us = raw.b7_us(window.tsc_pair_ticks, tsc_hz, flips, valid)
                     .map_or_else(|| "unavailable".to_owned(), |value| value.to_string());
-                [raw.to_string(), hits.to_string(), us, first.to_string(), ever.to_string()]
+                [raw.ticks.to_string(), raw.hits.to_string(), us, first.to_string(), ever.to_string(),
+                    raw.release_ticks.to_string(), raw.release_hits.to_string()]
             });
-        let _ = writeln!(out, "NPASS PACKET_WARM label={label} first_flip={first_flip} flips={flips} raw_ticks={raw_ticks} completed_hits={completed_hits} b7_m0_us={b7_m0_us} slot_first_use={slot_first_use} slot_first_ever={slot_first_ever}");
+        let _ = writeln!(out, "NPASS PACKET_WARM label={label} first_flip={first_flip} flips={flips} raw_ticks={raw_ticks} completed_hits={completed_hits} b7_m0_us={b7_m0_us} slot_first_use={slot_first_use} slot_first_ever={slot_first_ever} release_raw_ticks={release_raw_ticks} release_completed_hits={release_completed_hits}");
     }
 }
 
@@ -843,19 +889,17 @@ fn render_packet_cost(
 ) {
     let hz = frequency_hz();
     let tsc_hz = crate::hle::kernel::time::tsc_hz();
-    let walk = PACKET_WALK;
-    let handover = PACKET_HANDOVER;
-    let selected = |phase: &Phase| phase.enabled(window.site_timers);
     let complete = flips != 0 && window.complete && hz != 0 && tsc_hz != 0;
     let available = complete && delta(THREAD_LOSS) == Some(0)
-        && walk.into_iter().chain(handover).filter(selected)
+        && packet_b7_phases(window.site_timers)
             .all(|phase| phase_ticks[phase as usize].is_some());
     let hits = |phase: Phase| delta(PHASE_BASE + phase as usize * PHASE_WORDS + 1).unwrap_or(0);
     let ticks = |phase: Phase| phase_ticks[phase as usize].unwrap_or(0);
-    let walk_ticks = walk.into_iter().map(ticks).sum::<u64>();
-    let handover_ticks = handover.into_iter().map(ticks).sum::<u64>();
+    let walk_ticks = PACKET_WALK.into_iter().map(ticks).sum::<u64>();
+    let handover_ticks = PACKET_HANDOVER.into_iter().map(ticks).sum::<u64>();
+    let release_ticks = ticks(Phase::PacketRelease);
     let compare_ticks = phase_ticks[Phase::PacketCompare as usize];
-    let b7_ticks = walk_ticks + handover_ticks;
+    let b7_ticks = walk_ticks + handover_ticks + release_ticks;
     let per_flip_us = |ticks: u64| ticks as f64 * 1_000_000.0 / hz as f64 / flips as f64;
     let b7_window = available && hits(Phase::PacketMember) != 0 && window.packet_full_rate && !window.site_timers;
     // The compare timer only completes after a member has been handed over.
@@ -863,7 +907,7 @@ fn render_packet_cost(
     let raw = packet_raw(window.site_timers, &delta);
     let pair = window.tsc_pair_ticks;
     let overhead = hits(Phase::PacketCompare);
-    let m0 = raw.and_then(|(ticks, hits)| m0_us(ticks, hits, pair, tsc_hz, flips, b7_window && overhead != 0));
+    let m0 = raw.and_then(|raw| raw.b7_us(pair, tsc_hz, flips, b7_window && overhead != 0));
     let b7 = packet_b7(m0, overhead);
     let display = |ticks| if available { format!("{:.3}", per_flip_us(ticks)) } else { "unavailable".into() };
     let walk_read_us = display(walk_ticks);
@@ -882,19 +926,24 @@ fn render_packet_cost(
         let b7_sum_net_us = display(b7_ticks.saturating_sub(extra as u64));
         let _ = write!(out, " timer_pair_ns={timer_pair_ns:.3} b7_sum_net_us={b7_sum_net_us}");
     }
-    out.push('\n');
-    let raw_ticks = raw.map_or_else(|| "unavailable".into(), |(ticks, _)| ticks.to_string());
-    let completed_hits = raw.map_or_else(|| "unavailable".into(), |(_, hits)| hits.to_string());
+    let _ = writeln!(out, " release_us={}", display(release_ticks));
+    let raw_field = |field: fn(PacketRaw) -> u64| {
+        raw.map_or_else(|| "unavailable".into(), |raw| field(raw).to_string())
+    };
+    let raw_ticks = raw_field(|raw| raw.ticks);
+    let completed_hits = raw_field(|raw| raw.hits);
+    let release_raw_ticks = raw_field(|raw| raw.release_ticks);
+    let release_completed_hits = raw_field(|raw| raw.release_hits);
     let b7_m0_us = m0.map_or_else(|| "unavailable".into(), |us| us.to_string());
     let timer_pair_ns = if tsc_hz == 0 { "unavailable".into() }
         else { (pair * 1_000_000_000.0 / tsc_hz as f64).to_string() };
-    let _ = writeln!(out, "NPASS PACKET_M0 label={label} raw_ticks={raw_ticks} completed_hits={completed_hits} pair_ticks={pair} tsc_hz={tsc_hz} flips={flips} b7_m0_us={b7_m0_us} b7_truncated_us={b7_sum_us} b7={b7}");
+    let _ = writeln!(out, "NPASS PACKET_M0 label={label} raw_ticks={raw_ticks} completed_hits={completed_hits} pair_ticks={pair} tsc_hz={tsc_hz} flips={flips} b7_m0_us={b7_m0_us} b7_truncated_us={b7_sum_us} b7={b7} release_raw_ticks={release_raw_ticks} release_completed_hits={release_completed_hits}");
     let _ = writeln!(out, "NPASS TIMER_PAIR label={label} samples=64 method=min_fenced_rdtsc pair_ticks={pair} tsc_hz={tsc_hz} timer_pair_ns={timer_pair_ns}");
     let format_max = |ticks| if available {
         (ticks as f64 * 1_000_000.0 / tsc_hz as f64 / flips as f64).to_string()
     } else { "unavailable".into() };
-    let [largest_walk_us, largest_handover_us] = packet_thread_maxima(thread_delta).map(format_max);
-    let _ = writeln!(out, "NPASS PACKET_THREADS label={label} largest_walk_us={largest_walk_us} largest_handover_us={largest_handover_us}");
+    let [largest_walk_us, largest_handover_us, largest_release_us] = packet_thread_maxima(thread_delta).map(format_max);
+    let _ = writeln!(out, "NPASS PACKET_THREADS label={label} largest_walk_us={largest_walk_us} largest_handover_us={largest_handover_us} largest_release_us={largest_release_us}");
     if super::super::report::packet_only_label(label) {
         let price = e1_balanced.then(|| {
             let probes = delta(E1_PROBE + 1)?;
@@ -1237,12 +1286,13 @@ mod tests {
         };
         let mid = cut(32, 100, 50);
         let end = cut(128, 101, 50);
-        let first = warm_cut(&a, &mid, false).unwrap();
-        let last = warm_cut(&mid, &end, false).unwrap();
-        let all = warm_cut(&a, &end, false).unwrap();
-        assert_eq!((first.0 + last.0, first.1 + last.1, first.2 + last.2), (all.0, all.1, all.2));
-        assert_eq!((first.3, last.3), ([100, 50], [1, 0]));
-        assert_eq!(m0_us(all.0, all.1, 44.0, 1_000_000_000, 128, true), Some(0.06));
+        let (first, first_handovers, first_slots) = warm_cut(&a, &mid, false).unwrap();
+        let (last, last_handovers, last_slots) = warm_cut(&mid, &end, false).unwrap();
+        let (all, handovers, _) = warm_cut(&a, &end, false).unwrap();
+        assert_eq!((first.ticks + last.ticks, first.hits + last.hits, first_handovers + last_handovers),
+            (all.ticks, all.hits, handovers));
+        assert_eq!((first_slots, last_slots), ([100, 50], [1, 0]));
+        assert_eq!(all.b7_us(44.0, 1_000_000_000, 128, true), Some(0.06));
     }
 
     #[test]
@@ -1250,11 +1300,12 @@ mod tests {
         let counter = |index| match index {
             i if i == THREAD_BASE + 4 => Some(90),
             i if i == THREAD_BASE + 5 => Some(1),
+            i if i == THREAD_BASE + 6 => Some(3),
             i if i == THREAD_BASE + THREAD_WORDS + 4 => Some(-1),
             i if i == THREAD_BASE + THREAD_WORDS + 5 => Some(60),
             _ => None,
         };
-        assert_eq!(packet_thread_maxima(counter), [90, 60]);
+        assert_eq!(packet_thread_maxima(counter), [90, 60, 3]);
         let raw = 150 + 4 * 44;
         assert_eq!(m0_us(raw, 4, 44.0, 1_000_000_000, 1, true), Some(0.15));
     }
@@ -1268,14 +1319,32 @@ mod tests {
             i if i == phase_word(Phase::PacketCompare, 1) => 100,
             _ => 0,
         });
-        let (raw, hits) = packet_raw(false, delta).unwrap();
-        assert_eq!((raw, hits), (1040, 10));
+        let raw = packet_raw(false, delta).unwrap();
+        assert_eq!((raw.ticks, raw.hits), (1040, 10));
         let truncated = (((104 - 44) as f64 * 10_000_000.0 / 1_000_000_000.0) as u64) * 10;
         assert_eq!(truncated, 0);
-        assert_eq!(m0_us(raw, hits, 44.0, 1_000_000_000, 1, true), Some(0.6));
-        let incomplete = m0_us(raw, hits, 44.0, 1_000_000_000, 1, false);
+        assert_eq!(raw.b7_us(44.0, 1_000_000_000, 1, true), Some(0.6));
+        let incomplete = raw.b7_us(44.0, 1_000_000_000, 1, false);
         assert_eq!(packet_b7(incomplete, 100), "unavailable");
         assert_eq!(packet_b7(Some(1000.0), 100), "fail");
+    }
+
+    #[test]
+    fn packet_release_counts_in_b7_and_requires_a_complete_cut() {
+        let before = [0; WORDS];
+        let mut after = before;
+        let member = phase_word(Phase::PacketMember, 0);
+        let seal = phase_word(Phase::PacketSeal, 0);
+        let release = phase_word(Phase::PacketRelease, 0);
+        after[member..member + 5].copy_from_slice(&[1, 1, 0, 0, 104]);
+        after[seal..seal + 5].copy_from_slice(&[1, 1, 0, 0, 144]);
+        after[release..release + 5].copy_from_slice(&[1, 1, 0, 0, 244]);
+        let (raw, _, _) = warm_cut(&before, &after, false).unwrap();
+        assert_eq!((raw.ticks, raw.hits), (248, 2));
+        assert_eq!((raw.release_ticks, raw.release_hits), (244, 1));
+        assert_eq!(raw.b7_us(44.0, 1_000_000_000, 1, true), Some(0.36));
+        after[release + 1] = 0;
+        assert!(warm_cut(&before, &after, false).is_none());
     }
 
     #[test]

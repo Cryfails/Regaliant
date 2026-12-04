@@ -194,6 +194,9 @@ const fn console_reset(field: &'static str, register: setters::Field) -> Default
     DefaultRow { field, source: DefaultSource::ConsoleReset { value, source } }
 }
 
+pub(super) const LINE_WIDTH_DEFAULT: DefaultRow =
+    console_reset("dynamic.state.raster.line_width", setters::Field::LineWidth);
+
 pub const DEFAULTS: [DefaultRow; 10] = [
     console_reset("pipeline.primitive_restart", setters::Field::Restart),
     console_reset("pipeline.rasterizer_discard", setters::Field::Discard),

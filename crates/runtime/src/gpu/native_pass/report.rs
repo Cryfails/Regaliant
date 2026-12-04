@@ -438,6 +438,9 @@ fn arm_window<'a>(
         return Err("npass window epoch exhausted");
     }
     let handover = (level == 3).then(|| super::handover::Score::arm(epoch)).transpose()?;
+    if packet { super::packet::prepare()?; }
+    if rres_label(label) { super::rres_w::prepare_spill()?; }
+    let w2 = (label == "W2").then(|| super::rres_w2::arm(epoch)).transpose()?;
     cost::arm(epoch, level == 1 && !oldcore_only);
     if !oldcore_only { readers::prepare_projection(); }
     for cell in &LATE {
@@ -458,7 +461,7 @@ fn arm_window<'a>(
     let counters = oldcore_only.then(Default::default);
     control.active = Some(Window {
         oldcore: counters.clone(),
-        w2: (label == "W2").then(|| super::rres_w2::arm(epoch, super::packet::SLOT_COUNT)),
+        w2,
         meter_edges,
         label,
         epoch,
@@ -522,7 +525,7 @@ fn arm_window<'a>(
         };
         let viewport_image = options.viewport_hooks.then(|| readers::registry().is_some_and(|registry| registry.viewport_image()));
         super::packet::arm(epoch, packet_only, options.preset_hook, options.armed_ro_reads,
-            options.site_timers, options.legacy_reads, label == "K2T", options.witness_b, rres_w, label == "W2",
+            options.site_timers, options.legacy_reads, label, options.witness_b, rres_w, label == "W2",
             clip_image, viewport_image, options.clip_hooks);
     }
     readers::arm(epoch, reader_capture && level == 1, level == 1 && !packet_only && !oldcore_only, reader_disables);

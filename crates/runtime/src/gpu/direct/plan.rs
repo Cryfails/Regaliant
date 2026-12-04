@@ -1,0 +1,499 @@
+//! Pure lowering of a saved stage recipe to the facts the C2-W consumer reads.
+//!
+//! No lock, no lookup, no game state. It runs once per handle at store load. Every value comes
+//! from the recipe rows, the stage's `Spec` and the saved write bits; nothing is inferred. A
+//! recipe this module cannot represent exactly refuses as `program_interface`.
+
+use super::bindings::{ResourceKind, ResourceWriteBits, SgprWord, Word};
+use super::part::{GS_USER_DATA, Refusal};
+use super::store::recipe::{RecipeOp, RecipeRow};
+use rdna::translate::{self as tr, Spec};
+
+const NONE: u32 = u32::MAX;
+
+// The recipe's own constants (store/recipe.rs, private there): resource kinds, the written bit
+// and the output binding kinds.
+const BUFFER: u16 = 0;
+const IMAGE: u16 = 1;
+const SAMPLER: u16 = 2;
+const GLOBAL: u16 = 3;
+const WRITTEN: u16 = 1 << 4;
+const STORAGE_BUFFER: u16 = 0;
+const SAMPLED_IMAGE: u16 = 1;
+const IMAGE_ALT: u16 = 2;
+const SAMPLE: u16 = 5;
+const COMPARE_SAMPLE: u16 = 6;
+
+fn word_count(kind: u16) -> u32 {
+    match kind {
+        BUFFER | SAMPLER => 4,
+        IMAGE => 8,
+        GLOBAL => 2,
+        _ => 0,
+    }
+}
+
+fn refuse<T>() -> Result<T, Refusal> {
+    Err(Refusal::ProgramInterface)
+}
+
+/// A 64-bit pointer the recipe reads through.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::gpu::native_pass) enum PtrRef {
+    /// User words k and k + 1.
+    UserPtr(u8),
+    /// The program's code base plus this byte offset (`Ptr::Pc`).
+    Pc(u64),
+    /// A 64-bit read `byte` bytes past the pointer `parent`, an index into `LoweredStage::pointers`.
+    Mem(u32, u32),
+}
+
+/// Where one dword of the SGPR block, or of a descriptor, comes from.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::gpu::native_pass) enum Src {
+    /// User data word k.
+    User(u8),
+    /// The dword at `byte` bytes past the pointer.
+    Load { ptr: PtrRef, byte: u32 },
+    /// The program's code address, low or high dword.
+    CodeBase { high: bool },
+    /// Dword of the resource's info block, filled by the resolver.
+    Info { resource: u16, dword: u8 },
+    Const(u32),
+    /// Low or high dword of the pointer plus the bias.
+    PtrLo(PtrRef, u32),
+    PtrHi(PtrRef, u32),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::gpu::native_pass) struct SrcWord {
+    pub dst: u16,
+    pub src: Src,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::gpu::native_pass) enum Kind {
+    Buffer,
+    Image,
+    Sampler { compare: bool },
+}
+
+impl Kind {
+    pub(in crate::gpu::native_pass) fn read_kind(self) -> ResourceKind {
+        match self {
+            Self::Buffer => ResourceKind::Buffer,
+            Self::Image => ResourceKind::Image,
+            Self::Sampler { compare } => ResourceKind::Sampler { compare },
+        }
+    }
+}
+
+/// One Binding row: a descriptor of the stage.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(in crate::gpu::native_pass) struct LoweredResource {
+    pub kind: Kind,
+    /// The recipe's resource index (the translator's plan order).
+    pub resource: u16,
+    /// The descriptor slot.
+    pub binding: u32,
+    pub info_dst: u16,
+    pub written: bool,
+    /// Some(false) is Buffer, Some(true) is Global.
+    pub global: Option<bool>,
+    /// The descriptor words of the resource (4, 8 or 2).
+    pub words: Box<[Src]>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(in crate::gpu::native_pass) struct LoweredStage {
+    pub code_hash: u64,
+    pub dwords: u16,
+    /// Byte offset in the push constant range: 0 for the vertex stage, 4 for the pixel stage.
+    pub sgpr_pc: u8,
+    pub sgpr_binding: u32,
+    pub user_count: u8,
+    /// User words that descriptors and scalar loads depend on (Stage row `b`).
+    pub user_mask: u32,
+    /// Every SGPR dword the block fills, by dst, ascending. Others are zero.
+    pub words: Box<[SrcWord]>,
+    /// The pointers the words and resources read through, in recipe order.
+    pub pointers: Box<[PtrRef]>,
+    pub resources: Box<[LoweredResource]>,
+    /// The SGPR descriptor and one per Binding row.
+    pub descriptors: u16,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(in crate::gpu::native_pass) struct Lowered {
+    pub vertex: LoweredStage,
+    /// With the pair's saved PS 0x203 word.
+    pub pixel: Option<(LoweredStage, u32)>,
+    /// Any resource of either stage is written.
+    pub writes_resource: bool,
+}
+
+/// The saved facts of one stage.
+#[derive(Clone, Copy)]
+pub(in crate::gpu::native_pass) struct StageInput<'a> {
+    pub rows: &'a [RecipeRow],
+    pub spec: &'a Spec,
+    pub write_bits: Option<&'a [ResourceWriteBits]>,
+    pub code_hash: u64,
+}
+
+struct Pending {
+    kind: u16,
+    info_dst: u32,
+    words: Vec<Src>,
+}
+
+fn kind_of(flags: u16, resource: u16) -> Option<Kind> {
+    Some(match (flags, resource) {
+        (STORAGE_BUFFER, BUFFER | GLOBAL) => Kind::Buffer,
+        (SAMPLED_IMAGE | IMAGE_ALT, IMAGE) => Kind::Image,
+        (SAMPLE, SAMPLER) => Kind::Sampler { compare: false },
+        (COMPARE_SAMPLE, SAMPLER) => Kind::Sampler { compare: true },
+        // Storage images and per-mip views have no `ResourceKind`.
+        _ => return None,
+    })
+}
+
+/// Lower one stage's rows. Everything the draw's descriptor and SGPR layout needs that the
+/// recipe cannot give exactly refuses as `program_interface`:
+/// a `dep_loads` translation, a uniform SGPR block, no push constant offset, a storage image or
+/// per-mip binding, a descriptor count other than one, and a recipe that disagrees with its spec
+/// or write bits.
+pub(in crate::gpu::native_pass) fn lower_stage(
+    rows: &[RecipeRow], spec: &Spec, write_bits: Option<&[ResourceWriteBits]>, code_hash: u64,
+) -> Result<LoweredStage, Refusal> {
+    use RecipeOp::*;
+    // The shader shifts its user words by a value read at run time.
+    if spec.dep_loads { return refuse(); }
+    let [head, sgpr, rest @ ..] = rows else { return refuse() };
+    let write_bits = write_bits.ok_or(Refusal::ProgramInterface)?;
+    let user_count = head.a >> 16;
+    if head.op != Stage || sgpr.op != Sgpr
+        || user_count != u32::from(spec.user_sgprs) || user_count > tr::SGPR_DATA_USER
+        || head.c > u32::from(u16::MAX)
+        // A uniform block is written as a storage buffer by the draw's sink.
+        || sgpr.flags != 0
+        // `prepare_run` needs the stage's own push constant offset.
+        || sgpr.b == NONE || sgpr.b != tr::sgpr_pc_offset(spec.stage)
+    {
+        return refuse();
+    }
+    let dwords = head.c as usize;
+    let mut taken = vec![false; dwords];
+    let mut words: Vec<SrcWord> = Vec::new();
+    let mut put = |dst: u32, src: Src| -> Result<(), Refusal> {
+        let at = usize::try_from(dst).ok().filter(|&at| at < dwords && !taken[at]).ok_or(Refusal::ProgramInterface)?;
+        taken[at] = true;
+        words.push(SrcWord { dst: dst as u16, src });
+        Ok(())
+    };
+    for k in 0..user_count {
+        put(k, Src::User(k as u8))?;
+    }
+
+    let mut pointers: Vec<PtrRef> = Vec::new();
+    // The pointer ordinal of each pointer row.
+    let mut ordinal: Vec<Option<u32>> = vec![None; rows.len()];
+    let mut resources: Vec<Pending> = Vec::new();
+    let mut outputs: Vec<LoweredResource> = Vec::new();
+    let mut remaining = 0;
+    let mut bindings_started = false;
+    for (i, row) in rest.iter().enumerate() {
+        let index = i + 2;
+        let RecipeRow { op, flags, a, b, c } = *row;
+        let pointer = |row: u32| ordinal.get(row as usize).copied().flatten().ok_or(Refusal::ProgramInterface);
+        if bindings_started && op != Binding { return refuse(); }
+        match op {
+            UserPointer if flags == 0 && b == 0 && c == 0 => {
+                if a.checked_add(2).is_none_or(|end| end > user_count) { return refuse(); }
+                ordinal[index] = Some(pointers.len() as u32);
+                pointers.push(PtrRef::UserPtr(a as u8));
+            }
+            PcPointer if flags == 0 && c == 0 => {
+                ordinal[index] = Some(pointers.len() as u32);
+                pointers.push(PtrRef::Pc(u64::from(a) | u64::from(b) << 32));
+            }
+            MemoryPointer if flags == 0 && c == 0 => {
+                let parent = pointer(a)?;
+                ordinal[index] = Some(pointers.len() as u32);
+                pointers.push(PtrRef::Mem(parent, b));
+            }
+            Load if resources.is_empty() && flags <= 1 => {
+                let ptr = pointers[pointer(a)? as usize];
+                let (dst, width) = (c & 0xffff, c >> 16);
+                if !matches!(width, 1 | 2 | 4 | 8 | 16) { return refuse(); }
+                for dword in 0..width {
+                    let byte = dword.checked_mul(4).and_then(|add| b.checked_add(add)).ok_or(Refusal::ProgramInterface)?;
+                    put(dst.saturating_add(dword), Src::Load { ptr, byte })?;
+                }
+            }
+            Resource if remaining == 0 && flags & !0x3f3 == 0 && a as usize == resources.len() => {
+                let kind = flags & 3;
+                let bits = write_bits.get(resources.len()).ok_or(Refusal::ProgramInterface)?;
+                let global = match kind { BUFFER => Some(false), GLOBAL => Some(true), _ => None };
+                if (bits.written, bits.global) != (flags & WRITTEN != 0, global) { return refuse(); }
+                if u16::try_from(resources.len()).is_err() { return refuse(); }
+                remaining = word_count(kind);
+                resources.push(Pending { kind, info_dst: b, words: Vec::new() });
+            }
+            UserWord | Constant | MemoryWord | PointerLow | PointerHigh
+                if flags == 0 && c == 0 && remaining != 0 =>
+            {
+                let src = match op {
+                    UserWord if b == 0 && a < user_count => Src::User(a as u8),
+                    Constant if b == 0 => Src::Const(a),
+                    MemoryWord => Src::Load { ptr: pointers[pointer(a)? as usize], byte: b },
+                    PointerLow => Src::PtrLo(pointers[pointer(a)? as usize], b),
+                    PointerHigh => Src::PtrHi(pointers[pointer(a)? as usize], b),
+                    _ => return refuse(),
+                };
+                resources.last_mut().ok_or(Refusal::ProgramInterface)?.words.push(src);
+                remaining -= 1;
+            }
+            Binding if remaining == 0 => {
+                bindings_started = true;
+                let resource = resources.get(b as usize).ok_or(Refusal::ProgramInterface)?;
+                let kind = kind_of(flags, resource.kind).ok_or(Refusal::ProgramInterface)?;
+                // The draw's sink writes one descriptor per item.
+                if c != 1 { return refuse(); }
+                let bits = write_bits[b as usize];
+                outputs.push(LoweredResource {
+                    kind, resource: b as u16, binding: a,
+                    info_dst: u16::try_from(resource.info_dst).map_err(|_| Refusal::ProgramInterface)?,
+                    written: bits.written, global: bits.global, words: resource.words.clone().into(),
+                });
+            }
+            _ => return refuse(),
+        }
+    }
+    if remaining != 0 || resources.len() != write_bits.len() { return refuse(); }
+    for (r, resource) in resources.iter().enumerate() {
+        for dword in 0..tr::RES_INFO_DWORDS {
+            put(resource.info_dst.saturating_add(dword), Src::Info { resource: r as u16, dword: dword as u8 })?;
+        }
+    }
+    put(sgpr.c, Src::CodeBase { high: false })?;
+    put(sgpr.c.saturating_add(1), Src::CodeBase { high: true })?;
+    words.sort_by_key(|word| word.dst);
+    Ok(LoweredStage {
+        code_hash, dwords: head.c as u16, sgpr_pc: sgpr.b as u8, sgpr_binding: sgpr.a,
+        user_count: user_count as u8, user_mask: head.b, words: words.into(), pointers: pointers.into(),
+        descriptors: u16::try_from(1 + outputs.len()).map_err(|_| Refusal::ProgramInterface)?,
+        resources: outputs.into(),
+    })
+}
+
+/// Lower a pair. A refusal of either stage refuses the pair.
+pub(in crate::gpu::native_pass) fn lower(
+    vertex: StageInput<'_>, pixel: Option<(StageInput<'_>, u32)>,
+) -> Result<Lowered, Refusal> {
+    let stage = |input: StageInput<'_>| lower_stage(input.rows, input.spec, input.write_bits, input.code_hash);
+    let written = |input: StageInput<'_>| input.write_bits.is_some_and(|bits| bits.iter().any(|bit| bit.written));
+    let writes_resource = written(vertex) || pixel.is_some_and(|(input, _)| written(input));
+    Ok(Lowered {
+        vertex: stage(vertex)?,
+        pixel: pixel.map(|(input, word)| stage(input).map(|stage| (stage, word))).transpose()?,
+        writes_resource,
+    })
+}
+
+/// Whether the stage reads user word `inst_loc - GS_USER_DATA`, as the old arm's
+/// `uses_user_word` does. `None` outside the 32 user words: the caller refuses.
+pub(in crate::gpu::native_pass) fn uses_base_word(user_mask: u32, inst_loc: u32) -> Option<bool> {
+    let slot = inst_loc.checked_sub(GS_USER_DATA).filter(|&slot| slot < 32)?;
+    Some(user_mask >> slot & 1 != 0)
+}
+
+/// `Some(false)` only when no program has ever resolved inputs from its start-instance word on
+/// the CPU (`gpu::shaders::cpu_args_any`). Otherwise the set, keyed by address, is not a program
+/// fact: `None`.
+pub(in crate::gpu::native_pass) fn cpu_args_fact(cpu_args_any: bool) -> Option<bool> {
+    (!cpu_args_any).then_some(false)
+}
+
+/// The recipe's sources are user words, pointer chains and the code address. None is proven
+/// equal to a root slot or the stream of `bindings::Word`, so none maps.
+pub(in crate::gpu::native_pass) fn to_word(_src: Src) -> Option<Word> {
+    None
+}
+
+/// The stage's SGPR words in `bindings` form. Any word without a proven `Word` refuses, so a
+/// stage always refuses while `to_word` maps nothing (the code address is always a word).
+pub(in crate::gpu::native_pass) fn program_interface(stage: &LoweredStage) -> Result<Vec<SgprWord>, Refusal> {
+    stage.words.iter()
+        .map(|word| to_word(word.src).map(|src| SgprWord { dst: word.dst, src }).ok_or(Refusal::ProgramInterface))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(stage: char, user: u16) -> Spec {
+        let mut spec = super::super::store::tests::sample().vs.key_spec().unwrap();
+        if stage == 'f' {
+            spec.stage = rdna::translate::Stage::Fragment;
+        }
+        spec.user_sgprs = user;
+        spec
+    }
+
+    fn row(op: RecipeOp, flags: u16, a: u32, b: u32, c: u32) -> RecipeRow {
+        RecipeRow { op, flags, a, b, c }
+    }
+
+    const VERTEX: u16 = 1;
+
+    /// A vertex stage with 4 user words: one pointer (user 0), a 4 dword load at 32, one buffer
+    /// resource at info dst 36 and one image at 40, each with a binding. The block ends at 54.
+    fn rows() -> Vec<RecipeRow> {
+        use RecipeOp::*;
+        vec![
+            row(Stage, VERTEX, 4 << 16, 0b0011, 54),
+            row(Sgpr, 0, 7, 0, 44),
+            row(UserPointer, 0, 0, 0, 0),
+            row(Load, 0, 2, 16, 32 | 4 << 16),
+            row(Resource, 0x20, 0, 36, 0),
+            row(MemoryWord, 0, 2, 0, 0), row(MemoryWord, 0, 2, 4, 0),
+            row(Constant, 0, 0xdead, 0, 0), row(UserWord, 0, 3, 0, 0),
+            row(Resource, IMAGE | 0x20, 1, 40, 0),
+            row(Constant, 0, 1, 0, 0), row(Constant, 0, 2, 0, 0), row(Constant, 0, 3, 0, 0), row(Constant, 0, 4, 0, 0),
+            row(Constant, 0, 5, 0, 0), row(Constant, 0, 6, 0, 0), row(Constant, 0, 7, 0, 0), row(PointerHigh, 0, 2, 8, 0),
+            row(Binding, 0, 9, 0, 1), row(Binding, SAMPLED_IMAGE, 3, 1, 1),
+        ]
+    }
+
+    fn bits() -> Vec<ResourceWriteBits> {
+        vec![
+            ResourceWriteBits { written: false, global: Some(false) },
+            ResourceWriteBits { written: false, global: None },
+        ]
+    }
+
+    #[test]
+    fn a_recipe_lowers_to_its_exact_layout() {
+        let lowered = lower_stage(&rows(), &spec('v', 4), Some(&bits()), 0x77).unwrap();
+        assert_eq!((lowered.code_hash, lowered.dwords, lowered.sgpr_pc, lowered.sgpr_binding), (0x77, 54, 0, 7));
+        assert_eq!((lowered.user_count, lowered.user_mask, lowered.descriptors), (4, 0b0011, 3));
+        assert_eq!(&*lowered.pointers, [PtrRef::UserPtr(0)]);
+        let word = |dst| lowered.words.iter().find(|word| word.dst == dst).map(|word| word.src);
+        for k in 0..4 {
+            assert_eq!(word(k), Some(Src::User(k as u8)));
+        }
+        assert_eq!(word(4), None, "words past the user count are zero");
+        for d in 0..4 {
+            assert_eq!(word(32 + d), Some(Src::Load { ptr: PtrRef::UserPtr(0), byte: 16 + 4 * d as u32 }));
+            assert_eq!(word(36 + d), Some(Src::Info { resource: 0, dword: d as u8 }));
+            assert_eq!(word(40 + d), Some(Src::Info { resource: 1, dword: d as u8 }));
+        }
+        assert_eq!((word(44), word(45)), (Some(Src::CodeBase { high: false }), Some(Src::CodeBase { high: true })));
+        assert!(lowered.words.windows(2).all(|pair| pair[0].dst < pair[1].dst));
+        let [buffer, image] = &*lowered.resources else { panic!() };
+        assert_eq!((buffer.kind, buffer.resource, buffer.binding, buffer.info_dst, buffer.global), (Kind::Buffer, 0, 9, 36, Some(false)));
+        let ptr = PtrRef::UserPtr(0);
+        assert_eq!(&*buffer.words, [
+            Src::Load { ptr, byte: 0 }, Src::Load { ptr, byte: 4 }, Src::Const(0xdead), Src::User(3),
+        ]);
+        assert_eq!((image.kind, image.binding, image.info_dst, image.words.len()), (Kind::Image, 3, 40, 8));
+        assert_eq!(image.words[7], Src::PtrHi(ptr, 8));
+        assert!(!buffer.written && !image.written);
+    }
+
+    #[test]
+    fn a_pixel_stage_pushes_at_four_and_a_pair_keeps_its_saved_word() {
+        use RecipeOp::*;
+        let rows = vec![row(Stage, 16, 0, 0, 6), row(Sgpr, 0, 0, 4, 0)];
+        let pixel = spec('f', 0);
+        let vertex = vec![row(Stage, VERTEX, 0, 0, 6), row(Sgpr, 0, 0, 0, 0)];
+        let vs_spec = spec('v', 0);
+        let vs = StageInput { rows: &vertex, spec: &vs_spec, write_bits: Some(&[]), code_hash: 1 };
+        let ps = StageInput { rows: &rows, spec: &pixel, write_bits: Some(&[]), code_hash: 2 };
+        let lowered = lower(vs, Some((ps, 0x50))).unwrap();
+        assert_eq!(lowered.vertex.sgpr_pc, 0);
+        let (stage, word) = lowered.pixel.unwrap();
+        assert_eq!((stage.sgpr_pc, word, stage.descriptors, lowered.writes_resource), (4, 0x50, 1, false));
+        // The vertex stage's offset on a pixel stage refuses.
+        let wrong = StageInput { rows: &vertex, spec: &pixel, write_bits: Some(&[]), code_hash: 2 };
+        assert_eq!(lower(vs, Some((wrong, 0))), Err(Refusal::ProgramInterface));
+    }
+
+    #[test]
+    fn what_the_draw_cannot_write_refuses_as_program_interface() {
+        let base = rows();
+        let good = spec('v', 4);
+        let bits = bits();
+        let lower = |rows: &[RecipeRow], spec: &Spec, bits: Option<&[ResourceWriteBits]>| lower_stage(rows, spec, bits, 0);
+        assert!(lower(&base, &good, Some(&bits)).is_ok());
+        let refused = |rows: &[RecipeRow], spec: &Spec, bits: Option<&[ResourceWriteBits]>, why: &str| {
+            assert_eq!(lower(rows, spec, bits), Err(Refusal::ProgramInterface), "{why}");
+        };
+        let mut dep = good.clone();
+        dep.dep_loads = true;
+        refused(&base, &dep, Some(&bits), "dep_loads shifts the user words at run time");
+        let edit = |at: usize, change: &dyn Fn(&mut RecipeRow)| {
+            let mut rows = base.clone();
+            change(&mut rows[at]);
+            rows
+        };
+        refused(&edit(1, &|r| r.flags = 1), &good, Some(&bits), "a uniform SGPR block");
+        refused(&edit(1, &|r| r.b = u32::MAX), &good, Some(&bits), "no push constant offset");
+        refused(&edit(1, &|r| r.b = 4), &good, Some(&bits), "a vertex stage at the pixel offset");
+        refused(&edit(19, &|r| r.flags = 3), &good, Some(&bits), "a storage image has no ResourceKind");
+        refused(&edit(19, &|r| r.flags = 4), &good, Some(&bits), "per-mip views have no ResourceKind");
+        refused(&edit(18, &|r| r.c = 2), &good, Some(&bits), "one descriptor per item");
+        refused(&edit(19, &|r| r.flags = 1 + 4), &good, Some(&bits), "an unknown binding kind");
+        refused(&base, &good, None, "no write bits");
+        refused(&base, &good, Some(&bits[..1]), "write bits of another resource count");
+        let mut written = bits.clone();
+        written[0].written = true;
+        refused(&base, &good, Some(&written), "write bits that disagree with the recipe flags");
+        refused(&base, &spec('v', 3), Some(&bits), "a user count that differs from the spec");
+        refused(&edit(3, &|r| r.c = 32 | 3 << 16), &good, Some(&bits), "a load width the layout has no word for");
+        refused(&edit(3, &|r| r.c = 36 | 4 << 16), &good, Some(&bits), "two writers of one dword");
+        refused(&edit(2, &|r| r.a = 3), &good, Some(&bits), "a pointer past the user words");
+        refused(&base[..3], &good, Some(&bits), "a truncated recipe");
+    }
+
+    #[test]
+    fn a_written_resource_marks_the_pair() {
+        let mut rows = rows();
+        rows[4].flags |= WRITTEN;
+        let mut bits = bits();
+        bits[0].written = true;
+        let vs_spec = spec('v', 4);
+        let vs = StageInput { rows: &rows, spec: &vs_spec, write_bits: Some(&bits), code_hash: 1 };
+        let lowered = lower(vs, None).unwrap();
+        assert!(lowered.writes_resource);
+        assert!(lowered.vertex.resources[0].written && !lowered.vertex.resources[1].written);
+        let other = StageInput { rows: &self::rows(), spec: &vs_spec, write_bits: Some(&self::bits()), code_hash: 1 };
+        assert!(!lower(other, None).unwrap().writes_resource);
+    }
+
+    #[test]
+    fn base_word_facts_follow_the_user_mask() {
+        let mask = 0b1010_0101u32 | 1 << 31;
+        for inst_loc in 0..0x100u32 {
+            let expected = (GS_USER_DATA..GS_USER_DATA + 32).contains(&inst_loc)
+                .then(|| mask >> (inst_loc - GS_USER_DATA) & 1 != 0);
+            assert_eq!(uses_base_word(mask, inst_loc), expected, "inst_loc {inst_loc:#x}");
+        }
+        assert_eq!(uses_base_word(0, 0), None);
+        assert_eq!(cpu_args_fact(false), Some(false));
+        assert_eq!(cpu_args_fact(true), None);
+    }
+
+    #[test]
+    fn nothing_maps_to_a_bindings_word_so_a_stage_refuses_its_interface() {
+        for src in [Src::User(0), Src::CodeBase { high: true }, Src::Const(1),
+            Src::Load { ptr: PtrRef::Pc(0), byte: 0 }, Src::Info { resource: 0, dword: 0 }] {
+            assert!(to_word(src).is_none());
+        }
+        let lowered = lower_stage(&rows(), &spec('v', 4), Some(&bits()), 0).unwrap();
+        assert_eq!(program_interface(&lowered).err(), Some(Refusal::ProgramInterface));
+        assert!(matches!(Kind::Sampler { compare: true }.read_kind(), ResourceKind::Sampler { compare: true }));
+    }
+}

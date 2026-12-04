@@ -7,8 +7,7 @@
 //! register 0x204. At `prepare` the words of every run are read again and checked
 //! against the run's hash; a run that differs (the title edited a packet in place)
 //! is decoded header by header like the raw words outside the runs (the title
-//! writes PM4 inline). `clip_stamp_mode=walk` decodes every header and trusts no
-//! emit. A packet form that cannot be proven is refused by name, never guessed.
+//! writes PM4 inline). A packet form that cannot be proven is refused by name, never guessed.
 //!
 //! The run hash is a wrapping sum over the words of `term(address, word)`, where
 //! `term` is one multiply and one xor-shift of the word keyed by its address. It
@@ -25,7 +24,9 @@
 //! later entry is refused (`clip_stamp_writes_unknown`) until the next arm. At first use the guest words
 //! a walk's values rest on (each SET's value word, each 0x9F block) are read again, so a write by
 //! anything that ran in between, the title's CPU included, shows as `clip_governing_changed_at_use`.
-//! Shader stores are not in the stream and not tracked: no per-draw writable binding record exists.
+//! Shader stores are not in the stream. Every draw and dispatch ordered before a lookup (in its entry, in the entries
+//! before it, in submissions not proven complete) is asked what it can write (`reach.rs`); unless every one is
+//! proven to write nothing the stamp can reread, the lookup refuses (`shader_write_unknown`).
 //!
 //! No lock is taken on the emit or hook paths, and none from a mapping change.
 //! The fold state is only touched from `apply`, under the graphics queue lock.
@@ -43,15 +44,21 @@ use crate::gpu::flightrec;
 use crate::hle::libs::agc_cmd::{DS_MAGIC, op, pop};
 use crate::mem::{GuestCopyError, MAP_GEN, copy_checked_walk};
 
+pub(in crate::gpu) mod reach;
+
 const SLOTS: usize = 1024;
 const BY_BASE: usize = 2048;
 const PROBES: usize = 16;
 const RUNS: usize = 64;
 const RECEIPTS: usize = 512;
 const HOOKS: usize = 32;
+/// Draws and dispatches kept per command buffer at emit; past it the buffer's draws cannot be listed.
+const DRAWS: usize = if cfg!(test) { 8 } else { 512 };
 const STACK: usize = 16;
 const HEAD_WORDS: usize = 16;
 const RETRIES: usize = 3;
+/// Earlier entries one lookup visits for their draws; past it the lookup refuses.
+const REACH_HOPS: u32 = 4096;
 const BIT22: u32 = 1 << 22;
 const GAP_CHUNK_WORDS: usize = 1 << 18;
 const GAP_LIMIT_BYTES: u64 = 64 << 20;
@@ -132,6 +139,8 @@ refusals! {
     ChainWords = "clip_stamp_chain_words",
     StreamChanged = "clip_stream_changed_at_use",
     StretchLost = "clip_stamp_stretch_lost",
+    WaitWrite = "clip_stamp_wait_write",
+    ShaderWriteUnknown = "shader_write_unknown",
 }
 
 impl StampRefusal {
@@ -164,14 +173,15 @@ impl From<BlockRefusal> for StampRefusal {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
-enum Class { Unknown, Free, Shader, Ctx, Load, RegLoad, Clear, Nop, WriteData, CopyData, DmaData, Cond, Indirect, Rewind, ReleaseMem, EventWrite, CondWrite, AtomicMem }
+enum Class { Unknown, Free, Shader, Ctx, Load, RegLoad, Clear, Nop, WriteData, CopyData, DmaData, Cond, Indirect, Rewind, ReleaseMem, EventWrite, CondWrite, AtomicMem, Wait }
 
 /// The PM4 opcode of ATOMIC_MEM (a GPU atomic on memory). `agc_cmd::op` does not name it and cp.rs does not
 /// execute it (it logs the opcode as unhandled), but hardware does: its target is kept like any other write.
 const ATOMIC_MEM: u32 = 0x1e;
 
 /// The opcodes proven write-free (no guest memory write by the command processor, no effect on context
-/// register 0x204), each with where the old core executes it. Anything not named here, in `SHADER_WORK`
+/// register 0x204), each with where the old core executes it. WAIT_REG_MEM and WAIT_REG_MEM64 are not here:
+/// they are write-free only for one operation (`Class::Wait`). Anything not named here, in `SHADER_WORK`
 /// or handled below by its own class is `Class::Unknown`: it refuses (`clip_stamp_unknown_opcode`) and
 /// leaves the write set unknown, never taken as write-free.
 const WRITE_FREE: &[(u32, &str)] = &[
@@ -182,7 +192,6 @@ const WRITE_FREE: &[(u32, &str)] = &[
     (op::CONTEXT_CONTROL, "cp.rs:10303 empty arm"),
     (op::INDEX_TYPE, "cp.rs:10322 sets uconfig VGT_INDEX_TYPE"),
     (op::NUM_INSTANCES, "cp.rs:10325 stores a count"),
-    (op::WAIT_REG_MEM, "cp.rs:10769 polls a word (agc_cmd.rs:50)"),
     (op::PFP_SYNC_ME, "cp.rs:10304 no-op disposition (agc_cmd.rs:53)"),
     (op::ACQUIRE_MEM, "cp.rs:10308 a cache action, sets the fence (agc_cmd.rs:58)"),
     (op::LOAD_UCONFIG_REG, "cp.rs:10301 loads uconfig registers from memory"),
@@ -193,12 +202,12 @@ const WRITE_FREE: &[(u32, &str)] = &[
     (op::SET_SH_REG_INDEX, "cp.rs:10295 SH register range"),
     (op::SET_UCONFIG_REG, "cp.rs:10296 uconfig register range"),
     (op::SET_UCONFIG_REG_INDEX, "cp.rs:10296 uconfig register range"),
-    (op::WAIT_REG_MEM64, "cp.rs:10779 polls a qword"),
 ];
 
 /// Draws and dispatches: the command processor writes no guest memory for them, the shaders they start
-/// may (UAV stores, counters). Those stores are not in the stream: the per-draw recheck sees what they
-/// change in any word or table the walk's values rest on, at the next draw after them.
+/// may (UAV stores, counters). Those stores are not in the stream, and the recheck reads guest memory before this
+/// engine has run the GPU work the console orders ahead of a draw, so it cannot see them. Every draw ordered before
+/// a lookup is listed and asked (`reach.rs`); one that is not proven to write nothing the lookup rereads refuses it.
 const SHADER_WORK: &[(u32, &str)] = &[
     (op::DRAW_INDEX_2, "cp.rs:10342"), (op::DRAW_INDEX_AUTO, "cp.rs:10342"), (op::DRAW_INDEX_OFFSET_2, "cp.rs:10342"),
     (op::DRAW_INDIRECT, "cp.rs:10342"), (op::DRAW_INDEX_INDIRECT, "cp.rs:10342"), (op::DRAW_INDIRECT_MULTI, "cp.rs:10343"),
@@ -239,6 +248,8 @@ const CLASS: [Class; 256] = {
     table[op::EVENT_WRITE as usize] = Class::EventWrite;
     table[op::COND_WRITE as usize] = Class::CondWrite;
     table[ATOMIC_MEM as usize] = Class::AtomicMem;
+    table[op::WAIT_REG_MEM as usize] = Class::Wait;
+    table[op::WAIT_REG_MEM64 as usize] = Class::Wait;
     table
 };
 
@@ -246,14 +257,14 @@ const CLASS: [Class; 256] = {
 /// operation of a private context op, the skipped dwords of a COND_EXEC.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
-enum Kind { Set = 1, Load, Clear, Op, RegWrite, Cond, Branch, Indirect, Rewind, Changed, MemWrite, Unknown }
+enum Kind { Set = 1, Load, Clear, Op, RegWrite, Cond, Branch, Indirect, Rewind, Changed, MemWrite, Unknown, Draw, WaitWrite }
 
 impl Kind {
     fn from_u8(kind: u8) -> Option<Self> {
         Some(match kind {
             1 => Self::Set, 2 => Self::Load, 3 => Self::Clear, 4 => Self::Op, 5 => Self::RegWrite,
             6 => Self::Cond, 7 => Self::Branch, 8 => Self::Indirect, 9 => Self::Rewind, 11 => Self::MemWrite,
-            12 => Self::Unknown,
+            12 => Self::Unknown, 14 => Self::WaitWrite,
             _ => return None,
         })
     }
@@ -269,7 +280,18 @@ fn classify(header: u32, payload: &[u32]) -> Option<(Kind, u32)> {
     if count == 0x3fff { return None; }
     let n = count + 1;
     match CLASS[((header >> 8) & 0xff) as usize] {
-        Class::Free | Class::Shader => None,
+        Class::Free => None,
+        // A draw or dispatch: no effect on the register, but the shaders it starts may store (reach.rs). Never
+        // receipted at emit; the raw walk names it so that its address is listed.
+        Class::Shader => Some((Kind::Draw, 0)),
+        // PM4 WAIT_REG_MEM (0x3c) and WAIT_REG_MEM64 (0x93), first payload dword: bits 2:0 function, bits 5:4
+        // memory space, bits 7:6 operation, bit 8 engine. Operation 0 only waits. Operation 1 (write, wait,
+        // write a register) writes a register, so any other operation, or a packet with no control word, may
+        // have written register 0x204 or memory: refused by name.
+        Class::Wait => match payload.first() {
+            Some(control) if (control >> 6) & 3 == 0 => None,
+            _ => Some((Kind::WaitWrite, 0)),
+        },
         Class::Unknown => Some((Kind::Unknown, 0)),
         Class::Ctx => {
             let start = payload.first()? & 0xffff;
@@ -331,6 +353,10 @@ struct Slot {
     receipts: [[AtomicU64; 2]; RECEIPTS],
     hook_count: AtomicU32,
     hooks: [[AtomicU64; 6]; HOOKS],
+    // The byte offset from `start` of each draw or dispatch packet emitted, and the lowest one that did not fit.
+    draw_count: AtomicU32,
+    draw_lost: AtomicU64,
+    draws: [AtomicU32; DRAWS],
 }
 
 impl Slot {
@@ -344,6 +370,8 @@ impl Slot {
             receipts: [const { [const { AtomicU64::new(0) }; 2] }; RECEIPTS],
             hook_count: AtomicU32::new(0),
             hooks: [const { [const { AtomicU64::new(0) }; 6] }; HOOKS],
+            draw_count: AtomicU32::new(0), draw_lost: AtomicU64::new(0),
+            draws: [const { AtomicU32::new(0) }; DRAWS],
         }
     }
 
@@ -371,6 +399,8 @@ impl Slot {
         self.run_count.store(0, Relaxed);
         self.receipt_count.store(0, Relaxed);
         self.hook_count.store(0, Relaxed);
+        self.draw_count.store(0, Relaxed);
+        self.draw_lost.store(0, Relaxed);
         self.start.store(start, Relaxed);
         self.end.store(end, Relaxed);
     }
@@ -467,8 +497,6 @@ static EPOCH: AtomicU64 = AtomicU64::new(0);
 static READY: AtomicBool = AtomicBool::new(false);
 static AUDIT: AtomicBool = AtomicBool::new(false);
 static LOST: AtomicBool = AtomicBool::new(false);
-/// `clip_stamp_mode=walk`: every header is decoded at prepare and no run or receipt is kept at emit.
-static WALK: AtomicBool = AtomicBool::new(false);
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 static THREADS: AtomicU64 = AtomicU64::new(0);
 static TABLE: OnceLock<Table> = OnceLock::new();
@@ -533,7 +561,9 @@ const DRAW_WORDS: usize = 32;
 const DRAW_BLOCKS: usize = 33;
 const DRAW_TICKS: usize = 34;
 const DRAW_LOOKUPS: usize = 35;
-const COUNTERS: usize = 36;
+const REACH_LOOKUPS: usize = 36;
+const REACH_TICKS: usize = 37;
+const COUNTERS: usize = 38;
 
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 static UNSTAMPED: [AtomicU64; StampRefusal::ALL.len()] = [const { AtomicU64::new(0) }; StampRefusal::ALL.len()];
@@ -567,7 +597,6 @@ pub(in crate::gpu::native_pass) fn arm(epoch: u64, ready: bool) {
     *FOLD.lock() = Fold::new();
     LOST.store(false, Relaxed);
     AUDIT.store(false, Relaxed);
-    WALK.store(false, Relaxed);
     READY.store(ready, Relaxed);
     REPORT_EPOCH.store(epoch, Relaxed);
     EPOCH.store(epoch, Release);
@@ -577,12 +606,6 @@ pub(in crate::gpu::native_pass) fn arm(epoch: u64, ready: bool) {
 /// the receipt-and-gap result (C) and timed. Off unless asked for.
 pub(in crate::gpu::native_pass) fn arm_audit(on: bool) {
     AUDIT.store(on, Relaxed);
-}
-
-/// `clip_stamp_mode=walk` (`true`): the fallback that decodes every header of every entry.
-/// The default (`false`) verifies the emit-time run hashes and decodes only what they do not vouch for.
-pub(in crate::gpu::native_pass) fn arm_mode(walk: bool) {
-    WALK.store(walk, Relaxed);
 }
 
 pub(in crate::gpu::native_pass) fn stop() {
@@ -681,8 +704,6 @@ fn words_hash(address: u64, words: &[u32]) -> u64 {
 /// and keeps a receipt when the packet can touch the clip register.
 pub(crate) fn emit(epoch: u64, cb: u64, p: u64, dw: &[u32]) {
     if epoch != EPOCH.load(Relaxed) || dw.is_empty() { return; }
-    // Walk mode decodes every header at prepare: nothing is kept here.
-    if WALK.load(Relaxed) { return; }
     let Some(table) = TABLE.get() else { return; };
     let Some(slot) = find(table, cb) else { return; };
     if slot.failed.load(Relaxed) != 0 { return; }
@@ -713,7 +734,22 @@ pub(crate) fn emit(epoch: u64, cb: u64, p: u64, dw: &[u32]) {
         slot.fail(StampRefusal::RunOverflow);
         return;
     }
-    if matches!(class, Class::Free | Class::Shader) { return; }
+    if class == Class::Shader {
+        // The packet's address is kept: the shaders it starts may store (reach.rs).
+        let offset = p.wrapping_sub(slot.start.load(Relaxed));
+        let at = slot.draw_count.load(Relaxed) as usize;
+        if offset >= 1 << 30 || at == DRAWS {
+            // The lowest draw that was not kept (offset + 1; 0 none): from there on the buffer's draws are not listed.
+            let mark = if offset >= 1 << 30 { 1 } else { offset + 1 };
+            let kept = slot.draw_lost.load(Relaxed);
+            if kept == 0 || mark < kept { slot.draw_lost.store(mark, Relaxed); }
+        } else {
+            slot.draws[at].store(offset as u32, Relaxed);
+            slot.draw_count.store(at as u32 + 1, Release);
+        }
+        return;
+    }
+    if class == Class::Free { return; }
     if let Some((kind, aux)) = classify(header, &dw[1..dw.len().min(7)]) {
         push_receipt(slot, p, header, kind, aux);
     }
@@ -925,6 +961,11 @@ impl From<Fail> for StampRefusal {
 #[derive(Default)]
 struct Parts {
     blocks: Vec<Arc<PairBlock>>,
+    /// The draw and dispatch packets of the region (sorted when the region is made), and whether some could not be listed.
+    draws: Vec<u64>,
+    /// The lowest address from which the region's draws are not listed (an unreadable buffer ran there, or more
+    /// draws were emitted than were kept).
+    draws_lost: Option<u64>,
     /// The indirect buffer (or branch target) reached from the packet at the address, as a region of its own.
     children: Vec<(u64, Arc<Region>)>,
 }
@@ -940,6 +981,11 @@ pub(in crate::gpu) struct Region {
     sums: Box<[u64]>,
     blocks: Box<[Arc<PairBlock>]>,
     children: Box<[(u64, Arc<Region>)]>,
+    /// The draw and dispatch packets of the region, in address order, and whether more ran that are not listed.
+    draws: Box<[u64]>,
+    draws_lost: Option<u64>,
+    /// The region, or an indirect buffer it ran, holds a draw or has draws that are not listed.
+    any_draws: bool,
     chunks_done: AtomicU32,
     /// The furthest draw the frontier was moved for: the chunk that holds it is read again only by a later one.
     through_done: AtomicU64,
@@ -951,10 +997,36 @@ impl Region {
     fn new(base: u64, end: u64, sums: Sums, mut parts: Parts) -> Self {
         parts.blocks.sort_by_key(|block| block.packet);
         parts.children.sort_by_key(|child| child.0);
+        parts.draws.sort_unstable();
+        parts.draws.dedup();
+        let any_draws = parts.draws_lost.is_some() || !parts.draws.is_empty() || parts.children.iter().any(|(_, child)| child.any_draws);
         Self {
             base, end, first: sums.first, sums: sums.sums.into(), blocks: parts.blocks.into(), children: parts.children.into(),
+            draws: parts.draws.into(), draws_lost: parts.draws_lost, any_draws,
             chunks_done: AtomicU32::new(0), through_done: AtomicU64::new(0), blocks_done: AtomicU32::new(0), children_done: AtomicU32::new(0),
         }
+    }
+
+    /// The draws of the region in front of `before` and of the buffers it ran there, by packet address.
+    /// Returns false when the visitor stopped.
+    fn visit_draws(&self, before: u64, f: &mut dyn FnMut(Option<u64>) -> bool) -> bool {
+        if !self.any_draws { return true; }
+        if self.draws_lost.is_some_and(|from| from < before) && !f(None) { return false; }
+        for &at in self.draws.iter().take_while(|&&at| at < before) {
+            if !f(Some(at)) { return false; }
+        }
+        for (_, child) in self.children.iter().take_while(|child| child.0 < before) {
+            if !child.visit_draws(u64::MAX, f) { return false; }
+        }
+        true
+    }
+
+    /// Every range of guest memory a recheck of the region reads: its words, its 0x9F tables and its buffers'.
+    fn collect_ranges(&self, out: &mut Vec<Range<u64>>) {
+        out.push(self.base..self.end);
+        out.extend(self.blocks.iter().filter(|block| block.count != 0)
+            .map(|block| block.table..block.table.saturating_add(u64::from(block.count) * 8)));
+        for (_, child) in self.children.iter() { child.collect_ranges(out); }
     }
 
     fn chunk(&self, address: u64) -> usize {
@@ -1051,18 +1123,53 @@ pub(in crate::gpu) struct Stream {
     ordinal: u64,
     prev: Option<Arc<Stream>>,
     depth: u32,
+    /// The submission (its sequence on the graphics queue) the entry came in.
+    sequence: u64,
+    /// The entry, or one folded before it and still linked, holds a draw or a dispatch.
+    draws_any: bool,
+    /// Draws that ran before this entry and are not in the trail: per queue, the newest submission that holds some
+    /// (refused entries, compute entries, entries dropped from the trail). They block until proven complete.
+    unlisted: Option<Arc<[(u32, u64)]>>,
     /// The first draw (address << 8 | refusal code) at which a recheck of this entry failed; every draw
     /// from there on is refused by that name.
     failed: AtomicU64,
 }
 
 impl Stream {
-    fn new(region: Arc<Region>, ordinal: u64, prev: Option<Arc<Stream>>) -> Self {
+    fn new(
+        region: Arc<Region>, ordinal: u64, prev: Option<Arc<Stream>>, sequence: u64, unlisted: Option<Arc<[(u32, u64)]>>,
+    ) -> Self {
         let (prev, depth) = match prev {
             Some(prev) if prev.depth + 1 < TRAIL => { let depth = prev.depth + 1; (Some(prev), depth) }
             _ => (None, 0),
         };
-        Self { region, ordinal, prev, depth, failed: AtomicU64::new(u64::MAX) }
+        let draws_any = region.any_draws || prev.as_ref().is_some_and(|prev| prev.draws_any);
+        Self { region, ordinal, prev, depth, sequence, draws_any, unlisted, failed: AtomicU64::new(u64::MAX) }
+    }
+
+    /// Names every draw and dispatch ordered before the draw at `draw`: those of this entry in front of it, and
+    /// those of every entry linked before it, down to the first whose submission is proven complete. `None`: one
+    /// that cannot be named (a list that was lost, a submission with draws that are not linked, too many entries).
+    /// Stops when `f` returns false.
+    fn visit_earlier(&self, draw: u64, f: &mut dyn FnMut(Option<u64>) -> bool) {
+        let before = if (self.region.base..self.region.end).contains(&draw) { draw } else { u64::MAX };
+        if !self.region.visit_draws(before, f) { return; }
+        if let Some(unlisted) = &self.unlisted {
+            for &(queue, sequence) in unlisted.iter() {
+                if sequence > reach::complete_through(queue) { f(None); return; }
+            }
+        }
+        let Some(first) = self.prev.as_ref().filter(|prev| prev.draws_any) else { return; };
+        let complete = reach::complete_through(crate::gpu::GFX);
+        let (mut node, mut hops) = (Some(first), 0u32);
+        while let Some(entry) = node {
+            // Nothing at or before an entry that holds no draw lists one.
+            if !entry.draws_any || entry.sequence <= complete { return; }
+            hops += 1;
+            if hops > REACH_HOPS { f(None); return; }
+            if !entry.region.visit_draws(u64::MAX, f) { return; }
+            node = entry.prev.as_ref();
+        }
     }
 
     /// Reads again the entries from the one that wrote a value (`origin`) up to this one, whole: they ran
@@ -1108,14 +1215,27 @@ struct Fold {
     /// which a value's stretch (the words between its origin and a walk) links back.
     ordinal: u64,
     tail: Option<Arc<Stream>>,
+    /// Per queue, the newest submission with a draw or dispatch that no later stream lists.
+    unlisted: Option<Arc<[(u32, u64)]>>,
 }
 
 impl Fold {
     const fn new() -> Self {
         Self {
             val: Val::Unknown(StampRefusal::Unseeded), stack: Vec::new(), below: None, last: None, writes: Writes::new(),
-            unknown: false, ordinal: 0, tail: None,
+            unknown: false, ordinal: 0, tail: None, unlisted: None,
         }
+    }
+
+    /// A submission of `queue` holds draws that the trail does not list.
+    fn note_unlisted(&mut self, queue: u32, sequence: u64) {
+        let mut list: Vec<(u32, u64)> = self.unlisted.as_deref().map(<[_]>::to_vec).unwrap_or_default();
+        match list.iter_mut().find(|entry| entry.0 == queue) {
+            Some(entry) if entry.1 >= sequence => return,
+            Some(entry) => entry.1 = sequence,
+            None => list.push((queue, sequence)),
+        }
+        self.unlisted = Some(list.into());
     }
 
     fn lose(&mut self, reason: StampRefusal) {
@@ -1161,6 +1281,7 @@ pub(in crate::gpu) struct Prepared {
     entries: Vec<EntryResult>,
     /// A compute queue's submission: its packets are never folded, only their memory writes are kept.
     compute: bool,
+    queue: u32,
 }
 
 struct EntryResult {
@@ -1173,7 +1294,8 @@ struct EntryResult {
 
 /// What the packets of an entry that was not folded write.
 enum Shadow {
-    Known(Vec<Range<u64>>),
+    /// The writes, and whether the words hold a draw or a dispatch (whose shaders may store).
+    Known(Vec<Range<u64>>, bool),
     /// The words could not be read or walked: the entry may have written anywhere.
     Unknown,
 }
@@ -1220,7 +1342,7 @@ struct HookReceipt {
 
 pub(in crate::gpu) fn prepare(queue: u32, buffers: &[(u64, u32)]) -> Prepared {
     let epoch = EPOCH.load(Relaxed);
-    let none = Prepared { epoch: 0, entries: Vec::new(), compute: false };
+    let none = Prepared { epoch: 0, entries: Vec::new(), compute: false, queue };
     if epoch == 0 { return none; }
     let Some(table) = TABLE.get() else { return none; };
     let start = flightrec::now();
@@ -1235,7 +1357,7 @@ pub(in crate::gpu) fn prepare(queue: u32, buffers: &[(u64, u32)]) -> Prepared {
         });
         bump(COMPUTE_ENTRIES, buffers.len() as u64);
         bump(BLIND_TICKS, flightrec::now().saturating_sub(start));
-        return Prepared { epoch, entries, compute: true };
+        return Prepared { epoch, entries, compute: true, queue };
     }
     let entries = SCRATCH.with(|scratch| {
         let mut scratch = scratch.borrow_mut();
@@ -1255,7 +1377,7 @@ pub(in crate::gpu) fn prepare(queue: u32, buffers: &[(u64, u32)]) -> Prepared {
     bump(ENTRIES, buffers.len() as u64);
     bump(ENTRIES_REFUSED, entries.iter().filter(|entry| entry.outcome.is_err()).count() as u64);
     bump(PREPARE_TICKS, flightrec::now().saturating_sub(start));
-    Prepared { epoch, entries, compute: false }
+    Prepared { epoch, entries, compute: false, queue }
 }
 
 fn refuse(map_gen: u64, reason: StampRefusal) -> EntryResult {
@@ -1271,7 +1393,7 @@ fn refuse(map_gen: u64, reason: StampRefusal) -> EntryResult {
 fn entry_writes(base: u64, words: u32, scratch: &mut Scratch) -> Shadow {
     let blind = |_: bool| { bump(BLIND_UNKNOWN, 1); Shadow::Unknown };
     bump(BLIND_ENTRIES, 1);
-    if words == 0 { return Shadow::Known(Vec::new()); }
+    if words == 0 { return Shadow::Known(Vec::new(), false); }
     let bytes = u64::from(words) * 4;
     if base & 3 != 0 || base.checked_add(bytes).is_none() || bytes > GAP_LIMIT_BYTES { return blind(true); }
     for attempt in 0..RETRIES {
@@ -1290,9 +1412,9 @@ fn entry_writes(base: u64, words: u32, scratch: &mut Scratch) -> Shadow {
         }
         let (mut forms, mut packets) = (Vec::new(), 0u64);
         if walk_gap(base, &scratch.words, &mut forms, &mut packets).is_err() { return blind(true); }
-        let (mut writes, mut budget) = (Vec::new(), MAX_CHAIN_WORDS);
-        if collect_writes(&forms, map_gen, 0, &mut budget, &mut writes).is_err() { return blind(true); }
-        return Shadow::Known(writes);
+        let (mut writes, mut budget, mut draws) = (Vec::new(), MAX_CHAIN_WORDS, false);
+        if collect_writes(&forms, map_gen, 0, &mut budget, &mut writes, &mut draws).is_err() { return blind(true); }
+        return Shadow::Known(writes, draws);
     }
     unreachable!("the last attempt returns")
 }
@@ -1301,10 +1423,10 @@ fn entry_writes(base: u64, words: u32, scratch: &mut Scratch) -> Shadow {
 /// `Ok(Some((target, size in dwords, chain)))` otherwise. `Err` when the packet's words do not say. A
 /// chained buffer (`chain`) is continued in and the words after the packet never run; a called one
 /// returns. The target and size are game words: an INDIRECT_BUFFER's own (cp.rs:10814-10821), or the
-/// private BRANCH's (cp.rs:11985-12004), which compares a word of guest memory the title or the GPU can
-/// still write at prepare. Only a comparison that does not depend on that word is provable: with a zero mask
-/// both sides are zero, and the function alone decides (`compare`, cp.rs:2431).
-fn jump_of(form: &Form, map_gen: u64) -> Result<Option<(u64, u32, bool)>, StampRefusal> {
+/// private BRANCH is never followed: its mode field has no proven PS5 meaning (the old core's reading of it,
+/// cp.rs:11985-12004, is not evidence of what the console does), so it refuses by name, mask or not.
+fn jump_of(form: &Form) -> Result<Option<(u64, u32, bool)>, StampRefusal> {
+    if form.kind == Kind::Branch { return Err(StampRefusal::Branch); }
     if form.head[0] & 1 != 0 { return Err(StampRefusal::Predicated); }
     match form.kind {
         Kind::Indirect => {
@@ -1313,19 +1435,6 @@ fn jump_of(form: &Form, map_gen: u64) -> Result<Option<(u64, u32, bool)>, StampR
             let target = u64::from(form.head[1] & !3) | u64::from(form.head[2]) << 32;
             Ok(Some((target, control & 0xf_ffff, control & (1 << 20) != 0)))
         }
-        Kind::Branch => {
-            // [header, DS_MAGIC, BRANCH, control, cmp lo, hi, mask lo, hi, ref lo, hi, b1 lo, hi, size1, b2 lo, hi, size2]
-            if form.len < 16 { return Err(StampRefusal::Branch); }
-            let h = &form.head;
-            let mask = u64::from(h[6]) | u64::from(h[7]) << 32;
-            let cmp = u64::from(h[4]) | u64::from(h[5]) << 32;
-            // The old core takes the second branch when the word is unreadable: only a readable one is proven here.
-            if mask != 0 || checked::<8>(cmp, map_gen).is_none() { return Err(StampRefusal::Branch); }
-            let (lo, hi, size) = if matches!((h[3] >> 8) & 7, 0 | 2 | 3 | 5) { (h[10], h[11], h[12]) } else { (h[13], h[14], h[15]) };
-            let target = u64::from(lo) | u64::from(hi) << 32;
-            let size = size & 0xf_ffff;
-            Ok((target != 0 && size != 0).then_some((target, size, false)))
-        }
         _ => Err(StampRefusal::Indirect),
     }
 }
@@ -1333,23 +1442,28 @@ fn jump_of(form: &Form, map_gen: u64) -> Result<Option<(u64, u32, bool)>, StampR
 /// The memory the packets in `forms` write, with every indirect buffer and provable branch followed. `Err`:
 /// something ran that cannot be named (it may have written anywhere). The words after a chained buffer are
 /// kept as writes all the same: more writes only refuse more.
-fn collect_writes(forms: &[Form], map_gen: u64, depth: u32, budget: &mut u64, writes: &mut Vec<Range<u64>>) -> Result<(), ()> {
+fn collect_writes(
+    forms: &[Form], map_gen: u64, depth: u32, budget: &mut u64, writes: &mut Vec<Range<u64>>, draws: &mut bool,
+) -> Result<(), ()> {
     for form in forms {
         match form.kind {
+            Kind::Draw => *draws = true,
             Kind::MemWrite => writes.push(memory_target(form).ok_or(())?),
-            Kind::Indirect | Kind::Branch => match jump_of(form, map_gen) {
+            Kind::Indirect | Kind::Branch => match jump_of(form) {
                 Err(_) => return Err(()),
                 Ok(None) => {}
-                Ok(Some((target, size, _))) => follow_writes(target, size, map_gen, depth, budget, writes)?,
+                Ok(Some((target, size, _))) => follow_writes(target, size, map_gen, depth, budget, writes, draws)?,
             },
-            Kind::Rewind | Kind::Changed | Kind::Unknown => return Err(()),
+            Kind::Rewind | Kind::Changed | Kind::Unknown | Kind::WaitWrite => return Err(()),
             _ => {}
         }
     }
     Ok(())
 }
 
-fn follow_writes(target: u64, size: u32, map_gen: u64, depth: u32, budget: &mut u64, writes: &mut Vec<Range<u64>>) -> Result<(), ()> {
+fn follow_writes(
+    target: u64, size: u32, map_gen: u64, depth: u32, budget: &mut u64, writes: &mut Vec<Range<u64>>, draws: &mut bool,
+) -> Result<(), ()> {
     if size == 0 { return Ok(()); }
     let bytes = u64::from(size) * 4;
     if depth >= MAX_DEPTH || target == 0 || target & 3 != 0 || target.checked_add(bytes).is_none() || bytes > GAP_LIMIT_BYTES
@@ -1364,7 +1478,7 @@ fn follow_writes(target: u64, size: u32, map_gen: u64, depth: u32, budget: &mut 
     }
     let (mut forms, mut packets) = (Vec::new(), 0u64);
     walk_gap(target, &words, &mut forms, &mut packets).map_err(|_| ())?;
-    collect_writes(&forms, map_gen, depth + 1, budget, writes)
+    collect_writes(&forms, map_gen, depth + 1, budget, writes, draws)
 }
 
 fn prepare_entry(table: &'static Table, base: u64, words: u32, scratch: &mut Scratch) -> EntryResult {
@@ -1381,13 +1495,12 @@ fn prepare_entry(table: &'static Table, base: u64, words: u32, scratch: &mut Scr
     if slot.submitted.compare_exchange(0, generation, Relaxed, Relaxed).is_err() {
         return refuse(first_gen, StampRefusal::Resubmitted);
     }
-    let full = WALK.load(Relaxed);
     for attempt in 0..RETRIES {
         let map_gen = MAP_GEN.load(Acquire);
-        match fold_entry(slot, generation, base, end, map_gen, scratch, full, true) {
+        match fold_entry(slot, generation, base, end, map_gen, scratch, false, true) {
             Err(StampRefusal::Mapping) if attempt + 1 != RETRIES => continue,
             outcome => {
-                if AUDIT.load(Relaxed) && !full && outcome.is_ok() { audit_entry(slot, generation, base, end, map_gen, scratch, &outcome); }
+                if AUDIT.load(Relaxed) && outcome.is_ok() { audit_entry(slot, generation, base, end, map_gen, scratch, &outcome); }
                 return EntryResult { map_gen, outcome, shadow: None };
             }
         }
@@ -1641,7 +1754,18 @@ fn fold_entry(
     let span = slot.start.load(Relaxed)..slot.end.load(Relaxed);
     let mut folder = Folder { map_gen, pairs: &mut scratch.pairs, count, span, words_left: MAX_CHAIN_WORDS, writes: Vec::new(), reads: Vec::new() };
     let mut parts = Parts::default();
+    if !full {
+        // The draws and dispatches the HLE emitted: the verified runs are not decoded, so these are their packets.
+        let start = slot.start.load(Relaxed);
+        parts.draws_lost = Some(slot.draw_lost.load(Relaxed)).filter(|&mark| mark != 0).map(|mark| start + mark - 1);
+        for i in 0..slot.draw_count.load(Acquire) as usize {
+            let at = start + u64::from(slot.draws[i].load(Relaxed));
+            if (base..end).contains(&at) { parts.draws.push(at); }
+        }
+    }
     let local = folder.region(&forms, &mut hooks, base..end, 0, &mut parts)?;
+    // Something it ran could not be read: draws in it are not listed.
+    parts.draws_lost = [parts.draws_lost, local.blind_at].into_iter().flatten().min();
     let (writes, followed) = (folder.writes, folder.reads);
     let mut done = Done {
         effects: local.effects, seen: local.seen, writes, reads: Vec::new(), blind: local.blind,
@@ -1744,6 +1868,8 @@ struct Local {
     seen: Vec<(u64, Arc<PairBlock>)>,
     /// Something in it ran words that could not be read: what it writes is unknown.
     blind: bool,
+    /// The lowest address of a packet that ran words that could not be read.
+    blind_at: Option<u64>,
 }
 
 /// What running one indirect buffer or branch target did: the effects, in order, of the words it ran.
@@ -1822,6 +1948,9 @@ impl Folder<'_> {
                 // An opcode that was not proven write-free may have written anywhere.
                 Kind::Unknown => { blind = true; Some(Effect::Lost(StampRefusal::UnknownOpcode)) }
                 Kind::Rewind => { blind = true; Some(Effect::Lost(StampRefusal::Rewind)) }
+                // A register write of unknown target (or a memory one): the words after it are unknown too.
+                Kind::WaitWrite => { blind = true; Some(Effect::Lost(StampRefusal::WaitWrite)) }
+                Kind::Draw => { parts.draws.push(form.addr); None }
                 Kind::Changed => { blind = true; Some(Effect::Lost(StampRefusal::HeaderChanged)) }
                 Kind::Branch | Kind::Indirect => match self.jump(form, depth, parts)? {
                     Ok(step) => {
@@ -1864,7 +1993,7 @@ impl Folder<'_> {
         if let Some(blind_at) = blind_at {
             for entry in effects.iter_mut().filter(|entry| entry.0 > blind_at) { entry.1 = Effect::Lost(StampRefusal::WritesUnknown); }
         }
-        Ok(Local { effects, seen, blind: blind_at.is_some() })
+        Ok(Local { effects, seen, blind: blind_at.is_some(), blind_at })
     }
 
     /// Runs the buffer or branch target a packet names: its words are read, walked and folded in order, as
@@ -1877,7 +2006,7 @@ impl Folder<'_> {
     }
 
     fn jump_inner(&mut self, form: &Form, depth: u32, parts: &mut Parts) -> Result<Result<Step, StampRefusal>, StampRefusal> {
-        let (target, size, chain) = match jump_of(form, self.map_gen) {
+        let (target, size, chain) = match jump_of(form) {
             Err(reason) => return Ok(Err(reason)),
             Ok(None) => return Ok(Ok(Step::default())),
             Ok(Some(jump)) => jump,
@@ -1909,6 +2038,7 @@ impl Folder<'_> {
         let mut hooks = TABLE.get().and_then(|table| table.by_base(target)).map(load_hooks).unwrap_or_default();
         let mut child = Parts::default();
         let local = self.region(&forms, &mut hooks, target..target + bytes, depth + 1, &mut child)?;
+        child.draws_lost = [child.draws_lost, local.blind_at].into_iter().flatten().min();
         parts.children.push((form.addr, Arc::new(Region::new(target, target + bytes, sums, child))));
         self.reads.push(target..target + bytes);
         Ok(Ok(Step { effects: local.effects.into_iter().map(|(_, effect)| effect).collect(), seen: local.seen, blind: local.blind, chain }))
@@ -1982,19 +2112,26 @@ struct Resolved {
     stream: Option<Arc<Stream>>,
 }
 
-/// The writes of an entry that was not folded join the write set, or the set becomes unknown.
-fn keep_shadow(fold: &mut Fold, shadow: Option<&Shadow>) {
+/// The writes of an entry that was not folded join the write set, or the set becomes unknown. Whether the
+/// entry may have started draws or dispatches (its shaders may store) is returned.
+fn keep_shadow(fold: &mut Fold, shadow: Option<&Shadow>) -> bool {
     match shadow {
-        Some(Shadow::Known(writes)) => for write in writes { fold.writes.add(write); },
-        Some(Shadow::Unknown) => fold.unknown = true,
-        None => {}
+        Some(Shadow::Known(writes, draws)) => {
+            for write in writes { fold.writes.add(write); }
+            *draws
+        }
+        Some(Shadow::Unknown) => { fold.unknown = true; true }
+        None => true,
     }
 }
 
 /// A compute queue's submission: its writes, in the order its queue's lock gave. It touches neither the
-/// clip state nor the sequence the graphics queue's submissions follow.
-fn fold_compute(fold: &mut Fold, prepared: &Prepared) {
-    for entry in &prepared.entries { keep_shadow(fold, entry.shadow.as_ref()); }
+/// clip state nor the sequence the graphics queue's submissions follow. Its dispatches are not listed in any
+/// trail: they block every lookup until the queue's submission is proven complete.
+fn fold_compute(fold: &mut Fold, prepared: &Prepared, sequence: u64) {
+    for entry in &prepared.entries {
+        if keep_shadow(fold, entry.shadow.as_ref()) { fold.note_unlisted(prepared.queue, sequence); }
+    }
 }
 
 fn fold_entries(fold: &mut Fold, sequence: u64, prepared: &Prepared) -> Vec<Resolved> {
@@ -2031,18 +2168,23 @@ fn fold_entries(fold: &mut Fold, sequence: u64, prepared: &Prepared) -> Vec<Reso
             }
             Err(reason) => {
                 // The refused entry still runs: its writes count from here, or are unknown.
-                keep_shadow(fold, entry.shadow.as_ref());
+                if keep_shadow(fold, entry.shadow.as_ref()) { fold.note_unlisted(crate::gpu::GFX, sequence); }
                 fold.lose(*reason);
                 None
             }
         };
         let start = fold.val.clone();
         let Some(done) = done else {
-            // A value lost here has no origin to reach back to.
-            fold.tail = None;
+            // A value lost here has no origin to reach back to, and the entries before it are no longer linked:
+            // their draws, and this entry's own, are listed nowhere.
+            if let Ok(dropped) = &entry.outcome && dropped.region.any_draws { fold.note_unlisted(crate::gpu::GFX, sequence); }
+            if let Some(tail) = fold.tail.take() && tail.draws_any { fold.note_unlisted(crate::gpu::GFX, tail.sequence); }
             return Resolved { start, effects: Vec::new(), seen: Vec::new(), stream: None };
         };
-        let stream = Arc::new(Stream::new(Arc::clone(&done.region), ordinal, fold.tail.take()));
+        let prev = fold.tail.take();
+        // The trail is bounded: an entry past it is no longer linked.
+        if let Some(prev) = &prev && prev.depth + 1 >= TRAIL && prev.draws_any { fold.note_unlisted(crate::gpu::GFX, prev.sequence); }
+        let stream = Arc::new(Stream::new(Arc::clone(&done.region), ordinal, prev, sequence, fold.unlisted.clone()));
         fold.tail = Some(Arc::clone(&stream));
         let effects = done.effects.iter().map(|(at, effect)| {
             fold.apply(effect, ordinal);
@@ -2102,7 +2244,7 @@ pub(in crate::gpu) fn apply(sequence: u64, prepared: &Prepared, batch: &crate::g
     let lock_start = flightrec::now();
     let mut fold = FOLD.lock();
     if prepared.compute {
-        fold_compute(&mut fold, prepared);
+        fold_compute(&mut fold, prepared, sequence);
         return;
     }
     let fold_start = flightrec::now();
@@ -2120,7 +2262,7 @@ pub(in crate::gpu) fn apply(sequence: u64, prepared: &Prepared, batch: &crate::g
 fn apply_entries(sequence: u64, prepared: &Prepared) -> Vec<Resolved> {
     let mut fold = FOLD.lock();
     if prepared.compute {
-        fold_compute(&mut fold, prepared);
+        fold_compute(&mut fold, prepared, sequence);
         return Vec::new();
     }
     fold_entries(&mut fold, sequence, prepared)
@@ -2172,6 +2314,36 @@ fn read_now(at: u64) -> Option<u32> {
 }
 
 impl WalkStamp {
+    /// Whether the draws and dispatches ordered before the draw at `draw` are proven not to write anything this
+    /// walk's recheck reads (reach.rs). A walk with no stream has no draw list: refused.
+    fn reach(&self, draw: u64) -> Result<(), StampRefusal> {
+        let Some(stream) = &self.stream else { return Err(StampRefusal::ShaderWriteUnknown); };
+        let start = flightrec::now();
+        let reach = reach::shader_writes_reach(&|visit| stream.visit_earlier(draw, visit), &|| self.reach_ranges(stream));
+        bump(REACH_TICKS, flightrec::now().saturating_sub(start));
+        match reach {
+            reach::Reach::ProvenNone => Ok(()),
+            reach::Reach::Unknown => Err(StampRefusal::ShaderWriteUnknown),
+        }
+    }
+
+    /// Every range of guest memory the recheck of a lookup reads: the SET words the values rest on, the 0x9F
+    /// blocks (tables), the entry's words and buffers and those of the entries from the oldest origin on.
+    fn reach_ranges(&self, stream: &Stream) -> Vec<Range<u64>> {
+        let mut ranges: Vec<Range<u64>> = self.early.iter().chain(self.inside.iter()).map(|&(at, _)| at..at + 4).collect();
+        ranges.extend(self.blocks.iter().filter(|block| block.count != 0)
+            .map(|block| block.table..block.table.saturating_add(u64::from(block.count) * 8)));
+        stream.region.collect_ranges(&mut ranges);
+        if let Some(oldest) = self.oldest {
+            let mut node = stream.prev.as_ref();
+            while let Some(entry) = node.filter(|entry| entry.ordinal >= oldest) {
+                entry.region.collect_ranges(&mut ranges);
+                node = entry.prev.as_ref();
+            }
+        }
+        ranges
+    }
+
     /// Reads again everything the walk's values rest on: every pair block (clip pair or not) and every
     /// SET word a value came from, whole walk at once. A use that does not follow the stream (the first-use
     /// call of the packet module, `native_ok`) takes this; the draws take `reread`.
@@ -2316,7 +2488,32 @@ impl StampCell {
         if let Val::Word(_, _, ordinal) = value { walk.reread(*ordinal, draw, worker)?; }
         match value {
             Val::Word(word, _, _) if word & BIT22 != 0 => Err(StampRefusal::Bit22),
-            Val::Word(word, _, _) => Ok(((word >> 26) & 3) as u8),
+            Val::Word(word, _, _) => {
+                walk.reach(draw)?;
+                Ok(((word >> 26) & 3) as u8)
+            }
+            Val::Default => Err(StampRefusal::Default),
+            Val::Unknown(reason) => Err(*reason),
+        }
+    }
+
+    /// `at` for a use that credits, after `recheck_now` read everything fresh: it reads only. The cursors the
+    /// draws of the main command processor depend on do not move.
+    fn credit_at(&self, draw: u64) -> Result<u8, StampRefusal> {
+        let Some(walk) = self.walk.get() else { return Err(StampRefusal::Unapplied); };
+        self.verdict(self.checked.load(Acquire))?;
+        if let Some(stream) = &walk.stream {
+            let failed = stream.failed.load(Acquire);
+            if failed != u64::MAX && failed >> 8 <= draw {
+                return Err(StampRefusal::from_code((failed & 0xff) as u32).unwrap_or(StampRefusal::StreamChanged));
+            }
+        }
+        match walk.value_at(draw) {
+            Val::Word(word, _, _) if word & BIT22 != 0 => Err(StampRefusal::Bit22),
+            Val::Word(word, _, _) => {
+                walk.reach(draw)?;
+                Ok(((word >> 26) & 3) as u8)
+            }
             Val::Default => Err(StampRefusal::Default),
             Val::Unknown(reason) => Err(*reason),
         }
@@ -2352,7 +2549,7 @@ pub(in crate::gpu::native_pass) fn walk_clip(cell: &StampCell, draws: impl Itera
     cell.recheck_now()?;
     let mut shared = None;
     for draw in draws {
-        let bits = cell.at(draw)?;
+        let bits = cell.credit_at(draw)?;
         if *shared.get_or_insert(bits) != bits { return Err(StampRefusal::Mixed); }
     }
     shared.ok_or(StampRefusal::Unapplied)
@@ -2365,8 +2562,7 @@ pub(in crate::gpu::native_pass) fn render(out: &mut String, label: &str, view: O
     if REPORT_EPOCH.load(Relaxed) != epoch { return; }
     let count = |index: usize| COUNT[index].load(Relaxed);
     let view = view.map_or_else(|| "unavailable".into(), |view| view.to_string());
-    let mode = if WALK.load(Relaxed) { "walk" } else { "hash" };
-    let _ = write!(out, "NPASS CLIP_STAMP label={label} view={view} mode={mode} stamped={}", count(STAMPED));
+    let _ = write!(out, "NPASS CLIP_STAMP label={label} view={view} mode=hash stamped={}", count(STAMPED));
     for &reason in StampRefusal::ALL {
         let draws = UNSTAMPED[reason as usize].load(Relaxed);
         if reason == StampRefusal::Default {
@@ -2375,19 +2571,20 @@ pub(in crate::gpu::native_pass) fn render(out: &mut String, label: &str, view: O
             let _ = write!(out, " unstamped_{}={draws}", reason.label());
         }
     }
-    let _ = write!(out, " receipts={} matched={} hle_runs={} clip_stamp_run_rewritten={} verify_words={} memory_writes={} gap_words={} gap_packets={} entries={} entries_refused={} applied={} hooks={} constructs={} audit_entries={} clip_audit_mismatch={} compute_entries={} blind_walked={} blind_unknown={} governing_words={} chains_followed={} chain_words={} draw_lookups={} draw_rechecks={} draw_recheck_words={} draw_recheck_blocks={}",
+    let _ = write!(out, " receipts={} matched={} hle_runs={} clip_stamp_run_rewritten={} verify_words={} memory_writes={} gap_words={} gap_packets={} entries={} entries_refused={} applied={} hooks={} constructs={} audit_entries={} clip_audit_mismatch={} compute_entries={} blind_walked={} blind_unknown={} governing_words={} chains_followed={} chain_words={} draw_lookups={} draw_rechecks={} draw_recheck_words={} draw_recheck_blocks={} shader_reach_lookups={}",
         count(RECEIPT_FORMS), count(MATCHED), count(HLE_RUNS), count(RUNS_REWRITTEN), count(VERIFY_WORDS), count(MEM_WRITES),
         count(GAP_WORDS), count(GAP_PACKETS), count(ENTRIES),
         count(ENTRIES_REFUSED), count(APPLIED), count(HOOKS_SEEN), count(CONSTRUCTS), count(AUDIT_ENTRIES), count(AUDIT_MISMATCH),
         count(COMPUTE_ENTRIES), count(BLIND_ENTRIES), count(BLIND_UNKNOWN), count(GOVERNING_WORDS),
-        count(CHAIN_FOLLOWED), count(CHAIN_WORDS), count(DRAW_LOOKUPS), count(DRAW_CHECKS), count(DRAW_WORDS), count(DRAW_BLOCKS));
+        count(CHAIN_FOLLOWED), count(CHAIN_WORDS), count(DRAW_LOOKUPS), count(DRAW_CHECKS), count(DRAW_WORDS), count(DRAW_BLOCKS),
+        count(REACH_LOOKUPS));
     let hz = flightrec::frequency_hz().max(1) as f64;
     let micros = |index: usize| count(index) as f64 * 1e6 / hz;
     // verify is the run-hash re-read on the submitting thread; it is inside prepare. blind is the raw
     // header walk of the refused graphics entries and the compute entries (the refused ones' part is inside prepare).
     // chain is the time to follow indirect buffers and branches inside prepare. draw_recheck is the time of every
     // draw's lookup (all of it on the command processors' threads, none on the submitting thread).
-    for (name, index) in [("prepare", PREPARE_TICKS), ("verify", VERIFY_TICKS), ("apply", APPLY_TICKS), ("recheck", RECHECK_TICKS), ("lock_hold", LOCK_TICKS), ("audit", AUDIT_TICKS), ("blind", BLIND_TICKS), ("chain", CHAIN_TICKS), ("draw_recheck", DRAW_TICKS)] {
+    for (name, index) in [("prepare", PREPARE_TICKS), ("verify", VERIFY_TICKS), ("apply", APPLY_TICKS), ("recheck", RECHECK_TICKS), ("lock_hold", LOCK_TICKS), ("audit", AUDIT_TICKS), ("blind", BLIND_TICKS), ("chain", CHAIN_TICKS), ("draw_recheck", DRAW_TICKS), ("shader_reach", REACH_TICKS)] {
         let _ = write!(out, " {name}_us={:.1}", micros(index));
         if flips != 0 { let _ = write!(out, " {name}_us_per_flip={:.3}", micros(index) / flips as f64); }
     }

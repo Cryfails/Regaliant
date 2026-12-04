@@ -1,4 +1,5 @@
 use super::*;
+use super::reach::{self, DrawWrites, WritableBinding};
 use crate::hle::libs::agc::pm4_hdr;
 use crate::hle::libs::agc_cmd as cmd;
 use std::cell::Cell;
@@ -26,7 +27,10 @@ fn rig(test: impl FnOnce(&Rig)) {
         put64(data + 8, base + 0xcf00);
         put64(data + 24, base + 0xc100);
         arm(E, true);
+        // The write facts a later P3a fills: here every draw is proven to write nothing, unless a test installs another.
+        reach::install_all_zero();
         test(&Rig { base, tables: Cell::new(base + 0xc100) });
+        reach::install(None);
         stop();
     });
 }
@@ -385,6 +389,7 @@ fn stamp_raw_gap_walked_and_misaligned_refused() {
 #[test]
 fn stamp_unmapped_entry_and_sequence_gap() {
     rig(|rig| {
+        all_complete();
         // An entry no construction was seen for.
         let draw = rig.base + 0x4800;
         put32(draw, 0xc003_2500);
@@ -500,15 +505,12 @@ fn stamp_emit_hook_ns() {
             std::hint::black_box(sum);
             start.elapsed().as_nanos() as f64 / EMITS as f64
         };
-        // Armed with the run hash, armed in walk mode (nothing kept at emit), and off.
+        // Armed with the run hash, and off.
         let armed = run();
         assert!(receipts_in_use() != 0, "the armed emits kept a run");
-        arm_mode(true);
-        let walk = run();
-        arm_mode(false);
         stop();
         let off = run();
-        println!("stamp_emit_hook_ns armed_hash={armed:.1} armed_walk={walk:.1} off={off:.1} hash_only={hash_only:.1}             armed_minus_off={:.1} (dev profile opt-level 1, per 5-word emit)", armed - off);
+        println!("stamp_emit_hook_ns armed_hash={armed:.1} off={off:.1} hash_only={hash_only:.1}             armed_minus_off={:.1} (dev profile opt-level 1, per 5-word emit)", armed - off);
         assert!(armed < 1000.0, "an emit costs {armed} ns");
     });
 }
@@ -717,48 +719,29 @@ fn stamp_rewritten_run_that_cannot_be_walked_refuses_by_name() {
 }
 
 #[test]
-fn stamp_walk_mode_equals_hash_mode_on_clean_input() {
+fn stamp_hash_mode_stamps_clean_input() {
     rig(|rig| {
-        let build = |cb: &Cb<'_>| {
-            cb.clear();
-            cb.set(0x204, CLOSED);
-            let mut block = cb.block();
-            cb.pair(&mut block, 0x204, 0);
-            cb.pair_with(&mut block, 0x205, 7, None);
-            let d0 = cb.draw();
-            cb.raw_set(0x204, CLOSED);
-            let d1 = cb.draw();
-            cb.op(1);
-            cb.set(0x204, 0);
-            let d2 = cb.draw();
-            cb.op(2);
-            let d3 = cb.draw();
-            [d0, d1, d2, d3]
-        };
-        let stamps = |cb: &Cb<'_>, draws: [u64; 4], sequence: u64| {
-            let resolved = fold(sequence, &[cb.entry()]);
-            let cell = whole(cb, &resolved);
-            draws.map(|draw| cell.at(draw))
-        };
-        let hash_cb = rig.cb(0);
-        let hashed = stamps(&hash_cb, build(&hash_cb), 1);
-        assert_eq!(hashed, [Ok(0), Ok(1), Ok(0), Ok(1)]);
+        let cb = rig.cb(0);
+        cb.clear();
+        cb.set(0x204, CLOSED);
+        let mut block = cb.block();
+        cb.pair(&mut block, 0x204, 0);
+        cb.pair_with(&mut block, 0x205, 7, None);
+        let d0 = cb.draw();
+        cb.raw_set(0x204, CLOSED);
+        let d1 = cb.draw();
+        cb.op(1);
+        cb.set(0x204, 0);
+        let d2 = cb.draw();
+        cb.op(2);
+        let d3 = cb.draw();
+        let resolved = fold(1, &[cb.entry()]);
+        let cell = whole(&cb, &resolved);
+        assert_eq!([d0, d1, d2, d3].map(|draw| cell.at(draw)), [Ok(0), Ok(1), Ok(0), Ok(1)]);
         assert_eq!((row("clip_stamp_run_rewritten"), row("hle_runs").is_some_and(|runs| runs != 0)), (Some(0), true));
-        let runs_hash_mode = row("hle_runs");
-        let words_hash_mode = row("gap_words").unwrap();
-        // The fallback: every header of the entry is decoded, nothing is trusted from the emit.
-        arm_mode(true);
-        let walk_cb = rig.cb(1);
-        let walked = stamps(&walk_cb, build(&walk_cb), 2);
-        assert_eq!(walked, hashed, "the full walk gives the stamp the hash mode gives on clean input");
-        assert_eq!(row("hle_runs"), runs_hash_mode, "walk mode keeps no runs");
-        assert!(row("gap_words").unwrap() > words_hash_mode + 20, "the whole entry is walked");
         let mut out = String::new();
         render(&mut out, "K2", Some(6), E, 1);
-        assert!(out.contains(" mode=walk "), "{out}");
-        arm_mode(false);
-        let again = rig.cb(2);
-        assert_eq!(stamps(&again, build(&again), 3), hashed);
+        assert!(out.contains(" mode=hash "), "{out}");
     });
 }
 
@@ -866,6 +849,7 @@ fn stamp_memory_write_elsewhere_is_allowed_and_counted() {
 #[test]
 fn stamp_memory_write_of_an_earlier_submission_over_a_later_table_refuses() {
     rig(|rig| {
+        all_complete();
         let target = rig.tables.get();
         let a = rig.cb(0);
         a.clear();
@@ -1024,6 +1008,7 @@ fn stamp_refused_entry_write_over_a_later_raw_set_is_kept() {
 #[test]
 fn stamp_refused_entry_write_elsewhere_blocks_nothing() {
     rig(|rig| {
+        all_complete();
         let first = rig.cb(0);
         first.clear();
         first.raw(&write_data(rig.base + 0xe000));
@@ -1111,6 +1096,7 @@ fn stamp_packet_writers_over_a_pair_table_refuse() {
 #[test]
 fn stamp_release_mem_over_a_pair_table_refuses_and_without_data_writes_nothing() {
     rig(|rig| {
+        all_complete();
         let target = rig.tables.get();
         let writer = rig.cb(0);
         writer.clear();
@@ -1579,33 +1565,41 @@ fn stamp_chain_depth_and_words_fail_closed_by_name() {
 }
 
 #[test]
-fn stamp_branch_with_a_proven_condition_is_followed_and_a_conditional_one_is_refused() {
+fn stamp_branch_is_refused_whatever_its_mask() {
     rig(|rig| {
         let target = rig.cb(1);
         target.set(0x204, CLOSED);
         let size = words_of(&target);
         let cmp = rig.base + 0xe000;
-        // A zero mask: the comparison is decided by its function alone (always), so the first target runs.
+        // A zero mask and an always function: the old core takes the first target. The PS5 meaning of the mode
+        // field is not proven, so the stamp does not follow it and the value after it is lost by name.
         let cb = rig.cb(0);
         cb.clear();
         cb.set(0x204, 0);
         unsafe { cmd::sceAgcCbBranch(cb.cb, 0, 0, cmp, 0, 0, 0, target.begin, size, 0, 0, 0); }
         let draw = cb.draw();
         let resolved = fold(1, &[cb.entry()]);
-        assert_eq!(named(whole(&cb, &resolved).at(draw)), Ok(1));
-        // A comparison of a word the GPU may still write: refused, and what it runs is unknown.
+        assert_eq!(named(whole(&cb, &resolved).at(draw)), Err("clip_stamp_branch"));
+        let later = rig.cb(4);
+        later.clear();
+        later.set(0x204, CLOSED);
+        let draw = later.draw();
+        let resolved = fold(2, &[later.entry()]);
+        assert_eq!(named(whole(&later, &resolved).at(draw)), Err("clip_stamp_writes_unknown"), "what it ran is unknown");
+        // A comparison of a word the GPU may still write: the same refusal.
+        arm(E, true);
         let cb = rig.cb(2);
         cb.clear();
         cb.set(0x204, 0);
         unsafe { cmd::sceAgcCbBranch(cb.cb, 0, 3, cmp, u64::MAX, 1, 0, target.begin, size, 0, 0, 0); }
         let draw = cb.draw();
-        let resolved = fold(2, &[cb.entry()]);
+        let resolved = fold(1, &[cb.entry()]);
         assert_eq!(named(whole(&cb, &resolved).at(draw)), Err("clip_stamp_branch"));
         let later = rig.cb(3);
         later.clear();
         later.set(0x204, CLOSED);
         let draw = later.draw();
-        let resolved = fold(3, &[later.entry()]);
+        let resolved = fold(2, &[later.entry()]);
         assert_eq!(named(whole(&later, &resolved).at(draw)), Err("clip_stamp_writes_unknown"));
     });
 }
@@ -1716,7 +1710,7 @@ fn stamp_trail_drop_is_not_recursive() {
         let mut tail: Option<Arc<Stream>> = None;
         for ordinal in 1..=u64::from(TRAIL) {
             let region = Arc::new(Region::new(0x1000, 0x1004, Sums::new(0x1000, 0x1004), Parts::default()));
-            tail = Some(Arc::new(Stream::new(region, ordinal, tail.take())));
+            tail = Some(Arc::new(Stream::new(region, ordinal, tail.take(), 1, None)));
         }
         assert_eq!(tail.as_ref().map(|stream| stream.depth), Some(TRAIL - 1));
         drop(tail);
@@ -1751,3 +1745,267 @@ fn stamp_rewrite_after_a_draw_in_its_own_chunk_refuses_the_next_draw() {
         assert_eq!(named(cell.at(second)), Err("clip_stream_changed_at_use"));
     });
 }
+
+// 7B.16: refusals for the four holes of the fourth check.
+
+fn wait_reg_mem(opcode: u32, control: u32) -> Vec<u32> {
+    vec![pm4_hdr(opcode, 6, false), control, 0, 0, 0, 0, 0]
+}
+
+#[test]
+fn stamp_wait_reg_mem_with_a_write_operation_is_refused() {
+    rig(|rig| {
+        // PM4 WAIT_REG_MEM control word: bits 7:6 are the operation, 0 wait only, 1 write, wait, write a register.
+        let cb = rig.cb(0);
+        cb.clear();
+        cb.set(0x204, CLOSED);
+        cb.raw(&wait_reg_mem(cmd::op::WAIT_REG_MEM, 0x3));
+        let waits = cb.draw();
+        cb.raw(&wait_reg_mem(cmd::op::WAIT_REG_MEM64, 0x13));
+        let waits64 = cb.draw();
+        let resolved = fold(1, &[cb.entry()]);
+        let cell = whole(&cb, &resolved);
+        assert_eq!((named(cell.at(waits)), named(cell.at(waits64))), (Ok(1), Ok(1)), "operation 0, both widths");
+        let writes = rig.cb(1);
+        writes.clear();
+        writes.set(0x204, CLOSED);
+        writes.raw(&wait_reg_mem(cmd::op::WAIT_REG_MEM, 1 << 6 | 0x3));
+        let after = writes.draw();
+        let resolved = fold(2, &[writes.entry()]);
+        assert_eq!(named(whole(&writes, &resolved).at(after)), Err("clip_stamp_wait_write"));
+        arm(E, true);
+        let later = rig.cb(2);
+        later.clear();
+        later.set(0x204, CLOSED);
+        later.raw(&wait_reg_mem(cmd::op::WAIT_REG_MEM64, 1 << 6));
+        let after = later.draw();
+        let resolved = fold(3, &[later.entry()]);
+        assert_eq!(named(whole(&later, &resolved).at(after)), Err("clip_stamp_wait_write"), "the 64-bit wait too");
+        // An HLE-emitted one is a receipt and refuses the same way.
+        arm(E, true);
+        let hle = rig.cb(3);
+        hle.clear();
+        hle.set(0x204, CLOSED);
+        hle.hle(&wait_reg_mem(cmd::op::WAIT_REG_MEM, 2 << 6));
+        let after = hle.draw();
+        let resolved = fold(4, &[hle.entry()]);
+        assert_eq!(named(whole(&hle, &resolved).at(after)), Err("clip_stamp_wait_write"));
+    });
+}
+
+#[test]
+fn stamp_walk_clip_moves_no_cursor() {
+    rig(|rig| {
+        let cb = rig.cb(0);
+        cb.clear();
+        cb.set(0x204, 0);
+        for _ in 0..3 { cb.raw(&[pm4_hdr(cmd::op::NOP, 31, false)]); cb.raw(&[0; 31]); }
+        cb.clip_block(CLOSED);
+        let draw = cb.draw();
+        let resolved = fold(1, &[cb.entry()]);
+        let cell = whole(&cb, &resolved);
+        assert_eq!(walk_clip(&cell, [draw].into_iter()), Ok(1));
+        let walk = cell.walk.get().unwrap();
+        let stream = walk.stream.as_ref().unwrap();
+        let region = &stream.region;
+        assert_eq!(
+            (region.chunks_done.load(Acquire), region.through_done.load(Acquire), region.blocks_done.load(Acquire),
+                region.children_done.load(Acquire), walk.early_done.load(Acquire), walk.inside_done.load(Acquire)),
+            (0, 0, 0, 0, false, 0),
+            "the credit path reads and moves nothing the draws of the main command processor depend on"
+        );
+        // The failed mark is honored: a draw at or after a refused one is refused by name.
+        stream.failed.store(draw << 8 | (StampRefusal::StreamChanged as u64 + 1), Release);
+        assert_eq!(walk_clip(&cell, [draw].into_iter()), Err(StampRefusal::StreamChanged));
+    });
+}
+
+/// Fake write facts: per draw packet, with a default for the others.
+#[derive(Default)]
+struct Facts {
+    draws: std::collections::HashMap<u64, DrawWrites>,
+    others_zero: bool,
+    complete: u64,
+}
+
+impl reach::WriteFacts for Facts {
+    fn fill(&self, packet: u64, out: &mut DrawWrites) -> bool {
+        match self.draws.get(&packet) {
+            Some(writes) => { *out = writes.clone(); true }
+            None if self.others_zero => { *out = DrawWrites::default(); true }
+            None => false,
+        }
+    }
+    fn complete_through(&self, _queue: u32) -> u64 { self.complete }
+}
+
+fn install(facts: Facts) { reach::install(Some(Arc::new(facts))); }
+
+/// Every draw writes nothing and every earlier submission is proven complete: the draws of refused, dropped and
+/// compute entries (listed in no trail) block nothing, so a test about something else sees only its own refusal.
+fn all_complete() { install(Facts { others_zero: true, complete: u64::MAX, ..Facts::default() }); }
+
+fn writes_through(slot: u8, range: Range<u64>) -> DrawWrites {
+    let mut writes = DrawWrites::default();
+    writes.write_bits[1] = 1 << slot;
+    writes.bindings.push(WritableBinding { stage: 1, slot, range });
+    writes
+}
+
+#[test]
+fn stamp_an_earlier_draw_with_a_shader_is_shader_write_unknown_until_facts_exist() {
+    rig(|rig| {
+        reach::install(None);
+        let cb = rig.cb(0);
+        cb.clear();
+        cb.set(0x204, CLOSED);
+        let first = cb.draw();
+        let second = cb.draw();
+        let resolved = fold(1, &[cb.entry()]);
+        let cell = whole(&cb, &resolved);
+        assert_eq!(named(cell.at_counted(first, false)), Ok(1), "no draw is ordered before the first one");
+        assert_eq!(named(cell.at_counted(second, false)), Err("shader_write_unknown"));
+        assert_eq!(row("unstamped_shader_write_unknown"), Some(1));
+        assert_eq!(StampRefusal::ShaderWriteUnknown.name(), "shader_write_unknown");
+        // The source knows the draw but not the one before it: still unknown, and it says which it asked for.
+        install(Facts { draws: [(second, DrawWrites::default())].into(), ..Facts::default() });
+        assert_eq!(named(cell.at(second)), Err("shader_write_unknown"));
+        // A dispatch counts as a draw.
+        arm(E, true);
+        let dispatch = rig.cb(1);
+        dispatch.clear();
+        dispatch.set(0x204, CLOSED);
+        dispatch.raw(&[pm4_hdr(cmd::op::DISPATCH_DIRECT, 4, false), 1, 1, 1, 1]);
+        let after = dispatch.draw();
+        let resolved = fold(2, &[dispatch.entry()]);
+        reach::install(None);
+        assert_eq!(named(whole(&dispatch, &resolved).at(after)), Err("shader_write_unknown"));
+    });
+}
+
+#[test]
+fn stamp_filled_facts_with_zero_write_bits_are_proven_none_and_stamp() {
+    rig(|rig| {
+        install(Facts { others_zero: true, ..Facts::default() });
+        let cb = rig.cb(0);
+        cb.clear();
+        cb.clip_block(CLOSED);
+        let first = cb.draw();
+        let second = cb.draw();
+        let third = cb.draw();
+        let resolved = fold(1, &[cb.entry()]);
+        let first_cell = whole(&cb, &resolved);
+        assert_eq!([first, second, third].map(|draw| named(first_cell.at_counted(draw, false))), [Ok(1), Ok(1), Ok(1)]);
+        assert_eq!(row("stamped"), Some(3));
+        assert_eq!(row("unstamped_shader_write_unknown"), Some(0));
+        assert_eq!(row("shader_reach_lookups"), Some(3), "none, one and two earlier draws");
+        assert!(row_f("shader_reach_us").is_some());
+        // A later entry's draw has the earlier entry's draws ordered before it.
+        let later = rig.cb(1);
+        let inherits = later.draw();
+        let resolved = fold(2, &[later.entry()]);
+        assert_eq!(named(cell(&resolved, 0, later.begin..later.cursor()).at(inherits)), Ok(1));
+        assert_eq!(row("shader_reach_lookups"), Some(6), "and three more");
+    });
+}
+
+#[test]
+fn stamp_a_writable_binding_over_what_is_reread_is_unknown_and_a_disjoint_one_is_proven_none() {
+    rig(|rig| {
+        let cb = rig.cb(0);
+        cb.clear();
+        let block = cb.clip_block(CLOSED);
+        let first = cb.draw();
+        let second = cb.draw();
+        let resolved = fold(1, &[cb.entry()]);
+        let cell = whole(&cb, &resolved);
+        let elsewhere = rig.base + 0xe000..rig.base + 0xe100;
+        // Disjoint from the entry's words and the pair table.
+        install(Facts { draws: [(first, writes_through(2, elsewhere.clone()))].into(), others_zero: true, ..Facts::default() });
+        assert_eq!(named(cell.at_counted(second, false)), Ok(1));
+        assert_eq!(row("shader_reach_lookups"), Some(1));
+        // Over the pair table the walk's value came from.
+        install(Facts { draws: [(first, writes_through(2, block.table + 4..block.table + 8))].into(), others_zero: true, ..Facts::default() });
+        assert_eq!(named(cell.at_counted(second, false)), Err("shader_write_unknown"));
+        // Over the command buffer's own words.
+        install(Facts { draws: [(first, writes_through(0, cb.begin + 8..cb.begin + 12))].into(), others_zero: true, ..Facts::default() });
+        assert_eq!(named(cell.at(second)), Err("shader_write_unknown"));
+        // A write bit with no recorded binding: the range is not known.
+        let mut unbound = DrawWrites::default();
+        unbound.write_bits[0] = 1;
+        install(Facts { draws: [(first, unbound)].into(), others_zero: true, ..Facts::default() });
+        assert_eq!(named(cell.at(second)), Err("shader_write_unknown"));
+        // A recorded binding with no write bit writes nothing.
+        let mut idle = writes_through(2, block.table..block.table + 8);
+        idle.write_bits = [0; reach::STAGES];
+        install(Facts { draws: [(first, idle)].into(), others_zero: true, ..Facts::default() });
+        assert_eq!(named(cell.at(second)), Ok(1));
+        assert_eq!(row("unstamped_shader_write_unknown"), Some(1));
+    });
+}
+
+#[test]
+fn stamp_draws_emitted_through_the_hle_are_listed_too() {
+    rig(|rig| {
+        reach::install(None);
+        let cb = rig.cb(0);
+        cb.clear();
+        cb.set(0x204, CLOSED);
+        let first = cb.hle(&[0xc003_2500, 0, 0, 0, 0]);
+        let second = cb.hle(&[0xc003_2500, 0, 0, 0, 0]);
+        let resolved = fold(1, &[cb.entry()]);
+        assert_eq!(row("hle_runs").is_some_and(|runs| runs != 0), true);
+        let cell = whole(&cb, &resolved);
+        assert_eq!((named(cell.at(first)), named(cell.at(second))), (Ok(1), Err("shader_write_unknown")));
+        // Too many for the list: the list is lost and the lookup refuses even with a source that knows every draw.
+        reach::install_all_zero();
+        arm(E, true);
+        let many = rig.cb(1);
+        many.clear();
+        many.set(0x204, CLOSED);
+        for _ in 0..DRAWS + 1 { many.hle(&[0xc003_2500, 0, 0, 0, 0]); }
+        let last = many.draw();
+        let resolved = fold(1, &[many.entry()]);
+        assert_eq!(named(whole(&many, &resolved).at(last)), Err("shader_write_unknown"));
+    });
+}
+
+#[test]
+fn stamp_dispatches_and_older_draws_block_until_the_source_proves_them_complete() {
+    rig(|rig| {
+        // A compute queue's dispatch is listed in no trail.
+        let compute = rig.cb(0);
+        compute.raw(&[pm4_hdr(cmd::op::DISPATCH_DIRECT, 4, false), 1, 1, 1, 0]);
+        fold_on(COMPUTE, 1, &[compute.entry()]);
+        let cb = rig.cb(1);
+        cb.clear();
+        cb.set(0x204, CLOSED);
+        let draw = cb.draw();
+        let resolved = fold(1, &[cb.entry()]);
+        let cell = whole(&cb, &resolved);
+        assert_eq!(named(cell.at(draw)), Err("shader_write_unknown"), "every draw is zero-bit, the dispatch has no facts");
+        install(Facts { others_zero: true, complete: 1, ..Facts::default() });
+        assert_eq!(named(cell.at(draw)), Ok(1), "the compute submission is proven complete");
+        // Earlier entries of the graphics queue are skipped once their submission is complete.
+        arm(E, true);
+        let (older, newer) = (rig.cb(2), rig.cb(3));
+        older.clear();
+        older.set(0x204, CLOSED);
+        older.draw();
+        let inherits = newer.draw();
+        let resolved = fold(1, &[older.entry()]);
+        let second = fold(2, &[newer.entry()]);
+        drop(resolved);
+        let cell = cell_of(&second, newer.begin..newer.cursor());
+        install(Facts { others_zero: true, complete: 0, ..Facts::default() });
+        let before = row("shader_reach_lookups").unwrap();
+        assert_eq!(named(cell.at(inherits)), Ok(1));
+        assert_eq!(row("shader_reach_lookups"), Some(before + 1), "the older submission's draw is asked about");
+        install(Facts { others_zero: true, complete: 1, ..Facts::default() });
+        let before = row("shader_reach_lookups").unwrap();
+        assert_eq!(named(cell.at(inherits)), Ok(1));
+        assert_eq!(row("shader_reach_lookups"), Some(before), "and not once it is complete");
+    });
+}
+
+fn cell_of(resolved: &[Resolved], span: Range<u64>) -> StampCell { cell(resolved, 0, span) }

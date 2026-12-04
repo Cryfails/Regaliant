@@ -29,6 +29,8 @@ fn sf_arm(f: &E1Fixture, on: bool) {
     stamp::stop();
     crate::gpu::tune::store_native_pass(1);
     if on {
+        // Every draw writes nothing: the walks below are about the clip register, not shader stores.
+        stamp::reach::install_all_zero();
         stamp::arm(FIXTURE_EPOCH, true);
         stamp::construct(FIXTURE_EPOCH, f.cb, f.begin, sf_qword(f, f.cb + 8));
     }

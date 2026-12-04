@@ -51,6 +51,7 @@ pub(super) mod rres_submit_tests;
 pub(super) mod overlap;
 // RRES.29: the settled-range query (transitional: old-core source, removed with the old core).
 pub(super) mod settled;
+pub(super) mod submission_prefix;
 pub(crate) use draw::{color_surface, depth_surface, pass_key, set_equal_bias, toggle_skip_vs};
 
 /// Dispatches of compute shaders on this list are skipped (`skipcs` control
@@ -9876,6 +9877,8 @@ static INFLIGHT_SPAN: SpanMarks = SpanMarks::new();
 /// range is submitted only after that.
 static CP_WRITES: RangeLog = RangeLog::new(&CP_WRITES_SPAN);
 static CP_WRITES_SPAN: SpanMarks = SpanMarks::new();
+// Batches with host actions that the completion thread has yet to finish.
+static PENDING_ACTION_BATCHES: AtomicU64 = AtomicU64::new(0);
 // ---- Core2: the write history (draft 1c) ---------------------------------------------------------
 // While recorders record ahead (`core2::recording_ahead`), every write noted in `INFLIGHT` and
 // `CP_WRITES` (a batch pushed, a CP write deferred to the GPU) is also kept here with its sequence
@@ -12460,6 +12463,9 @@ fn push_batch(fence: vk::Fence, queries: vk::QueryPool, bq: vk::QueryPool, actio
         crate::thread::spawn_host("gpu-release-c", 1 << 20, Box::new(|| releaser_thread(1))).expect("gpu release thread");
     });
     let mut q = BATCHES.lock();
+    if !actions.is_empty() {
+        PENDING_ACTION_BATCHES.fetch_add(1, Ordering::AcqRel);
+    }
     let seq = NEXT_SEQ.fetch_add(1, Ordering::SeqCst);
     obs::execution::BatchEvidence::note(observed, seq, obs::code::disposition::KEPT, obs::U);
     if super::flightrec::on() {
@@ -13052,6 +13058,9 @@ fn completion_thread() {
         super::cp::set_after_batch(b.seq);
         for a in b.actions {
             a();
+        }
+        if n != 0 {
+            PENDING_ACTION_BATCHES.fetch_sub(1, Ordering::AcqRel);
         }
         super::cp::set_after_batch(0);
         track_completed(b.seq);
@@ -29593,10 +29602,15 @@ impl Exec {
             self.held_promises.clear();
         }
         // (Closed batches left, a held run's: their imports are still to be kept.)
-        if !self.recording && self.closed.is_empty() && self.parked == 0 {
+        if self.quiet() {
             self.open_gen.store(u64::MAX, Ordering::SeqCst);
         }
         last
+    }
+
+    /// All work that could still get a batch sequence has left this executor.
+    pub(in crate::gpu) fn quiet(&self) -> bool {
+        !self.recording && self.closed.is_empty() && self.parked == 0
     }
 
     /// A worker's chunk is recorded (`tune turn_commit`): its closed batches packed for another

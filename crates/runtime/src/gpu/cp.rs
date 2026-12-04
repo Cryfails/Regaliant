@@ -3992,6 +3992,10 @@ impl Cp {
         self.exec.as_ref().map_or(0, |e| e.last_pushed_seq())
     }
 
+    pub(in crate::gpu) fn exec_quiet(&self) -> bool {
+        self.exec.as_deref().is_none_or(super::exec::Exec::quiet)
+    }
+
     /// Whether what this command processor records now may be recorded
     /// again from an earlier title submission (a stretch past a label
     /// wait, or past a run with `tune past_subs`): the queue's worker keeps

@@ -329,6 +329,65 @@ pub(in crate::gpu::native_pass) fn program_interface(stage: &LoweredStage) -> Re
         .collect()
 }
 
+// Arena words a native run records through `PartEmitter::issue` over `DeferSink`. The command
+// list (`vk::defer::List::put`) copies an array of `n` items of `T` as `ceil(n * size_of::<T>() / 8)`
+// 8-byte words, and a null or empty array as none. Every count below is that rule applied to the
+// arrays `issue` hands it (walk.rs: `bind`, `descriptors`, `push_bases`; emit.rs: the state
+// commands), not a measurement. The command list's own test pins them to the real calls.
+
+const WORD_BYTES: usize = 8;
+
+/// Words of an array of `items` items of `item_bytes` bytes.
+pub(in crate::gpu::native_pass) const fn array_words(item_bytes: usize, items: usize) -> usize {
+    (item_bytes * items).div_ceil(WORD_BYTES)
+}
+
+const WRITE_BYTES: usize = std::mem::size_of::<ash::vk::WriteDescriptorSet<'static>>();
+const BUFFER_INFO_BYTES: usize = std::mem::size_of::<ash::vk::DescriptorBufferInfo>();
+const IMAGE_INFO_BYTES: usize = std::mem::size_of::<ash::vk::DescriptorImageInfo>();
+const VIEWPORT_BYTES: usize = std::mem::size_of::<ash::vk::Viewport>();
+const RECT_BYTES: usize = std::mem::size_of::<ash::vk::Rect2D>();
+const STAGE_BYTES: usize = std::mem::size_of::<ash::vk::ShaderStageFlags>();
+const SHADER_BYTES: usize = std::mem::size_of::<ash::vk::ShaderEXT>();
+
+const _: () = assert!(WRITE_BYTES == 64 && BUFFER_INFO_BYTES == 24 && IMAGE_INFO_BYTES == 24);
+const _: () = assert!(VIEWPORT_BYTES == 24 && RECT_BYTES == 16 && STAGE_BYTES == 4 && SHADER_BYTES == 8);
+
+/// Words of one pushed descriptor: its write and its buffer or image info (one item each).
+pub(in crate::gpu::native_pass) const DESCRIPTOR_WORDS: usize =
+    array_words(WRITE_BYTES, 1) + array_words(if BUFFER_INFO_BYTES > IMAGE_INFO_BYTES { BUFFER_INFO_BYTES } else { IMAGE_INFO_BYTES }, 1);
+
+/// Words of `bind` with `stage_count` stages (2, or 3 with a geometry stage): the stage flags and
+/// the shader handles.
+pub(in crate::gpu::native_pass) const fn bind_words(stage_count: usize) -> usize {
+    array_words(STAGE_BYTES, stage_count) + array_words(SHADER_BYTES, stage_count)
+}
+
+/// Words of `push_bases`: two u32 push constants.
+pub(in crate::gpu::native_pass) const PUSH_WORDS: usize = array_words(2 * 4, 1);
+
+/// The most words the state commands record from no earlier state: one viewport and one scissor.
+/// Every other state command, and the empty vertex input, records no words.
+pub(in crate::gpu::native_pass) const STATE_WORDS_MAX: usize = array_words(VIEWPORT_BYTES, 1) + array_words(RECT_BYTES, 1);
+
+/// Words a run opener records besides its state: the bind, `d_run` descriptors (the SGPR block's
+/// and each resource's) and the push constants. The members after it in the run record none.
+pub(in crate::gpu::native_pass) const fn run_words(stage_count: usize, d_run: usize) -> usize {
+    bind_words(stage_count) + DESCRIPTOR_WORDS * d_run + PUSH_WORDS
+}
+
+/// Ops a run opener records besides its state commands and draws: bind, push descriptors, push
+/// constants and the index binding.
+pub(in crate::gpu::native_pass) const OPENER_OPS: usize = 4;
+/// Ops of each member's draw.
+pub(in crate::gpu::native_pass) const DRAW_OPS: usize = 1;
+
+/// Ops of a run opener without its state commands. One push-descriptors op carries all the
+/// descriptors, so the count does not depend on `d_run`.
+pub(in crate::gpu::native_pass) const fn run_ops(_d_run: usize) -> usize {
+    OPENER_OPS
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -471,6 +530,59 @@ mod tests {
         assert!(lowered.vertex.resources[0].written && !lowered.vertex.resources[1].written);
         let other = StageInput { rows: &self::rows(), spec: &vs_spec, write_bits: Some(&self::bits()), code_hash: 1 };
         assert!(!lower(other, None).unwrap().writes_resource);
+    }
+
+    #[test]
+    fn word_counts_equal_what_the_defer_list_records() {
+        use crate::gpu::vk::defer;
+        use ash::vk::{self, Handle};
+        let cbs = [0x6101u64, 0x6102].map(vk::CommandBuffer::from_raw);
+        // A claimed list records without touching the device: the loader is never called.
+        let loader = ash::ext::shader_object::DeviceFn::load(|_| std::ptr::null());
+        defer::claim(cbs);
+        let fill = || defer::native_snapshot().map(|snap| (snap.words_len, snap.ops_len)).unwrap();
+
+        let stages = [vk::ShaderStageFlags::VERTEX, vk::ShaderStageFlags::FRAGMENT, vk::ShaderStageFlags::GEOMETRY];
+        let handles = [1, 2, 3].map(vk::ShaderEXT::from_raw);
+        assert_eq!((bind_words(2), bind_words(3)), (3, 5));
+        for count in [2, 3] {
+            let before = fill();
+            unsafe { defer::bind_shaders(cbs[0], &loader, &stages[..count], &handles[..count]) };
+            let after = fill();
+            assert_eq!((after.0 - before.0, after.1 - before.1), (bind_words(count), 1), "{count} stages");
+        }
+
+        assert_eq!(DESCRIPTOR_WORDS, 11);
+        let buffers = [vk::DescriptorBufferInfo { buffer: vk::Buffer::from_raw(1), offset: 0, range: 8 }; 12];
+        let images = [vk::DescriptorImageInfo::default(); 12];
+        for items in [1usize, 2, 5, 12] {
+            let writes: Vec<_> = (0..items).map(|i| {
+                let write = vk::WriteDescriptorSet::default().dst_binding(i as u32);
+                // The three descriptor kinds the walk writes: buffers, images and samplers.
+                match i % 3 {
+                    0 => write.descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&buffers[i..i + 1]),
+                    1 => write.descriptor_type(vk::DescriptorType::SAMPLED_IMAGE).image_info(&images[i..i + 1]),
+                    _ => write.descriptor_type(vk::DescriptorType::SAMPLER).image_info(&images[i..i + 1]),
+                }
+            }).collect();
+            let before = fill();
+            assert!(defer::push_descriptors(cbs[0], vk::PipelineBindPoint::GRAPHICS, vk::PipelineLayout::null(), 0, &writes));
+            let after = fill();
+            assert_eq!((after.0 - before.0, after.1 - before.1), (DESCRIPTOR_WORDS * items, 1), "{items} descriptors");
+        }
+
+        // A run opener: bind, descriptors, then the push constants (an `ash::Device` call, so
+        // counted from the shim's 8 bytes) and the index binding (no words).
+        let before = fill();
+        unsafe { defer::bind_shaders(cbs[0], &loader, &stages[..2], &handles[..2]) };
+        let writes = [vk::WriteDescriptorSet::default().descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&buffers[..1]); 4];
+        assert!(defer::push_descriptors(cbs[0], vk::PipelineBindPoint::GRAPHICS, vk::PipelineLayout::null(), 0, &writes));
+        let after = fill();
+        assert_eq!(after.0 - before.0, run_words(2, 4) - PUSH_WORDS);
+        assert_eq!(after.1 - before.1, run_ops(4) - 2, "bind and descriptors are two of the opener's ops");
+        assert_eq!((PUSH_WORDS, STATE_WORDS_MAX), (1, 5));
+        assert_eq!((array_words(0, 3), array_words(1, 0), array_words(1, 1), array_words(8, 1), array_words(9, 1)), (0, 0, 1, 1, 2));
+        defer::abandon();
     }
 
     #[test]

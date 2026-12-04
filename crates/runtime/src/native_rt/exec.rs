@@ -1629,7 +1629,7 @@ fn clear_mark(wb: &[(u64, u64)]) {
 
 /// The title's buffer clears held (core system 2, 2026-12-04; on by default in alone mode,
 /// `DS_NATIVE_CLEAR_HOLD=0` off, `=<n>` the flips of steady play before the holds, 64 by
-/// default; the level load +3.6% and the turn +5.4%, NATIVE-FINDINGS.md): the MiBs the title's
+/// default; the level load +2.5% and the turn +4.3%, NATIVE-FINDINGS.md): the MiBs the title's
 /// buffer clears (`cs_memset32`) write whole, flip after flip, that the front never reads are
 /// held as the GPU-private memory is (`Run::private_flip`): their GPU stores set no marks, so the
 /// gathers never store them into guest memory. On the census of 2026-12-04

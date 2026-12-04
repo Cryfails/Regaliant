@@ -926,9 +926,15 @@ fn verify_runs(
     runs: &[Run], exempt: &[u64], entry: Range<u64>, map_gen: u64, scratch: &mut Scratch,
 ) -> Result<(Vec<(u64, u64)>, Vec<(u64, u64)>, u64), StampRefusal> {
     let (mut good, mut bad, mut total) = (Vec::new(), Vec::new(), 0u64);
-    for run in runs {
+    // The furthest stop of the runs before (`runs` is sorted by start).
+    let mut reach = 0u64;
+    for (i, run) in runs.iter().enumerate() {
         let bytes = run.stop - run.start;
-        if run.start < entry.start || run.stop > entry.end || (run.start | run.stop) & 3 != 0 || bytes > GAP_LIMIT_BYTES {
+        // A run that overlaps another (the title moved its cursor back) cannot vouch for its words alone:
+        // a matching run would hide the receipts of the run it overlaps. Both are decoded raw.
+        let overlaps = reach > run.start || runs.get(i + 1).is_some_and(|next| next.start < run.stop);
+        reach = reach.max(run.stop);
+        if overlaps || run.start < entry.start || run.stop > entry.end || (run.start | run.stop) & 3 != 0 || bytes > GAP_LIMIT_BYTES {
             bad.push((run.start, run.stop));
             continue;
         }
@@ -1090,10 +1096,8 @@ fn fold_entry(
         _ => None,
     }).chain(done.seen.iter().map(|(_, block)| block));
     reads.extend(blocks.filter(|block| block.count != 0).map(|block| block.table..block.table.saturating_add(u64::from(block.count) * 8)));
-    // A write of this entry into anything it read: the words it read may not be the words that run.
-    if done.writes.iter().any(|write| reads.iter().any(|read| write.start < read.end && read.start < write.end)) {
-        return Err(StampRefusal::MemoryWrite);
-    }
+    // A write of this entry into anything it read is refused at apply, after its writes are kept (a refusal
+    // here would drop them, and a later entry could read what this one writes).
     done.reads = reads;
     if MAP_GEN.load(Acquire) != map_gen { return Err(StampRefusal::Mapping); }
     Ok(done)
@@ -1291,10 +1295,15 @@ fn fold_entries(fold: &mut Fold, sequence: u64, prepared: &Prepared) -> Vec<Reso
     let map_now = MAP_GEN.load(Acquire);
     prepared.entries.iter().map(|entry| {
         let done = match &entry.outcome {
-            // An earlier write (this or an earlier submission) into what this entry read: the entry may have been
-            // read before that write ran.
-            Ok(done) if entry.map_gen == map_now => {
-                if done.reads.iter().any(|read| fold.writes.hits(read)) {
+            Ok(done) => {
+                // The entry's packets run whatever was proven about it: its writes count from here, its own reads included.
+                for write in &done.writes { fold.writes.add(write); }
+                if entry.map_gen != map_now {
+                    fold.lose(StampRefusal::Mapping);
+                    None
+                } else if done.reads.iter().any(|read| fold.writes.hits(read)) {
+                    // A write (this entry, this or an earlier submission) into what this entry read: the entry may
+                    // have been read before that write ran.
                     fold.lose(StampRefusal::MemoryWrite);
                     None
                 } else {
@@ -1302,13 +1311,8 @@ fn fold_entries(fold: &mut Fold, sequence: u64, prepared: &Prepared) -> Vec<Reso
                     Some(done)
                 }
             }
-            Ok(_) => { fold.lose(StampRefusal::Mapping); None }
             Err(reason) => { fold.lose(*reason); None }
         };
-        // The entry's packets run whatever was proven about it.
-        if let Ok(written) = &entry.outcome {
-            for write in &written.writes { fold.writes.add(write); }
-        }
         let start = fold.val.clone();
         let Some(done) = done else { return Resolved { start, effects: Vec::new(), seen: Vec::new() }; };
         let effects = done.effects.iter().map(|(at, effect)| {

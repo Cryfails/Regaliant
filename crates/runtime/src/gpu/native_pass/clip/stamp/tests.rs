@@ -919,3 +919,49 @@ fn stamp_write_ranges_merge_hit_and_fail_closed_at_the_cap() {
     for i in 0..=WRITE_RANGES as u64 { writes.add(&(i * 16..i * 16 + 4)); }
     assert!(writes.full && writes.hits(&(1 << 40..(1 << 40) + 4)));
 }
+
+// 7B.review.5: a rewound HLE run over an older one, and the writes of an entry refused for its own write.
+
+#[test]
+fn stamp_rewound_hle_run_over_an_older_run_is_seen() {
+    rig(|rig| {
+        let cb = rig.cb(0);
+        cb.clear();
+        cb.set(0x204, CLOSED);
+        let mark = cb.cursor();
+        cb.set(0x300, 0);
+        cb.set(0x301, 0);
+        // The title moves its cursor back and the HLE writes a clip write over the older run.
+        put64(cb.cb + 16, mark);
+        assert_eq!(cb.set(0x204, 0), mark);
+        let draw = cb.draw();
+        let resolved = fold(1, &[cb.entry()]);
+        assert_eq!(whole(&cb, &resolved).at(draw), Ok(0), "the newer clip write is the one that counts");
+    });
+}
+
+#[test]
+fn stamp_writes_of_an_entry_refused_for_its_own_write_still_count() {
+    rig(|rig| {
+        let target = rig.tables.get();
+        let a = rig.cb(0);
+        a.clear();
+        a.set(0x204, CLOSED);
+        a.raw(&write_data(target + 4));
+        // A write over a later packet of its own buffer refuses this entry.
+        let over = a.cursor() + write_data(0).len() as u64 * 4;
+        a.raw(&write_data(over));
+        let draw_a = a.draw();
+        assert_eq!(draw_a, over);
+        let resolved = fold(1, &[a.entry()]);
+        assert_eq!(whole(&a, &resolved).at(draw_a), Err(StampRefusal::MemoryWrite));
+        // The next submission reads the table the refused entry writes.
+        let b = rig.cb(1);
+        b.clear();
+        let block = b.clip_block(CLOSED);
+        assert_eq!(block.table, target);
+        let draw_b = b.draw();
+        let resolved = fold(2, &[b.entry()]);
+        assert_eq!(whole(&b, &resolved).at(draw_b), Err(StampRefusal::MemoryWrite));
+    });
+}

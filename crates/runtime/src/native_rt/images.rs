@@ -939,7 +939,18 @@ impl Reg {
                 }
             }
         }
-        let cube = key.cube || (!key.ty3d && key.width == key.height && layers >= 6);
+        // (A square array is keyed cube, so that a cube T# of its memory finds it, only where it can
+        // be one (6n layers: made cube-compatible then) and main does not hold it as an array. Keyed
+        // cube whatever its layers, main's arrays of 64-256 layers (the level's material arrays, the
+        // shadow atlas) matched no image of main's to be made over: each was the executor's own
+        // copy, refilled whole through host memory at every chunk the title streamed into it, ~1.6
+        // s of the executor's thread from the arrival to the level load and ~1 GB of video memory
+        // twice, run -010536. `DS_NATIVE_CUBE_GUESS=1`: that old keying.)
+        let square = !key.ty3d && key.width == key.height && layers >= 6;
+        let cube = key.cube
+            || (square
+                && (cube_guess()
+                    || (layers % 6 == 0 && !crate::gpu::images::with(|im| im.keys_at(key.base)).contains(&ImageKey { layers, levels, cube: false, ..*key }))));
         let grown = ImageKey { layers, levels, cube, ..*key };
         let d = ImageDesc { format: grown.format, width: grown.width, height: grown.height, layers, levels, ty3d: grown.ty3d, cube };
         // (Every frame drawn, `exec::shares_textures`: a texture main uploaded is an image over
@@ -2893,6 +2904,13 @@ fn read_main_unlocked(key: &ImageKey, level: u32, layer: u32, count: u32) -> Res
 fn refill_log() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_REFILL_LOG").ok().as_deref() == Some("1"))
+}
+
+/// `DS_NATIVE_CUBE_GUESS=1`: every square array of 6 or more layers keyed cube, as before
+/// 2026-12-04 (`Reg::new_image`), for an A/B.
+fn cube_guess() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_CUBE_GUESS").ok().as_deref() == Some("1"))
 }
 
 fn refill_flip_bytes() -> u64 {

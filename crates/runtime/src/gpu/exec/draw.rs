@@ -1377,6 +1377,19 @@ impl GfxRegs {
     }
 }
 
+/// The depth decision of a draw with these registers and the format `gfx_key_ahead` inferred for them (C2W.24: the
+/// one decision, `DsRegs::facts`, that `draw_inner_body` and the native part use). `GfxRegs` holds no DB_SHADER_CONTROL,
+/// so it passes 0 and no tune: the outputs the prediction uses (tests, write marks, clears) do not read them
+/// (`s_write` reads the write mask bits 16 to 23, which the tune never touches). Pure.
+fn ahead_depth_facts(g: &GfxRegs, dformat: Option<vk::Format>) -> DsFacts {
+    DsRegs {
+        depth_aspect: dformat.is_some_and(|f| images::aspects(f).contains(vk::ImageAspectFlags::DEPTH)),
+        stencil_aspect: dformat.is_some_and(images::has_stencil),
+        zinfo: g.zinfo, dctl: g.dctl, db_render: g.db_render, sctl: g.sctl, refm: g.refm, refm_bf: g.refm_bf,
+        shader_control: 0, export_tune: false,
+    }.facts()
+}
+
 /// The pipeline key, its cache hash (with the push-descriptor mode) and the mode of a draw with
 /// these registers and stages as `draw_inner` makes them, and whether such a draw waits for
 /// its pipeline whatever its targets (memory writes, a depth or stencil clear); None when such
@@ -1423,16 +1436,7 @@ fn gfx_key_ahead(g: &GfxRegs, vs: &Prepared, ps: Option<&Prepared>) -> Option<(G
         (_, 1) => Some(vk::Format::D32_SFLOAT_S8_UINT),
         _ => None,
     };
-    let (has_z, has_s) = match dformat {
-        Some(f) => (images::aspects(f).contains(vk::ImageAspectFlags::DEPTH) && g.zinfo & 3 != 0, images::has_stencil(f)),
-        None => (false, false),
-    };
-    let z_test = has_z && g.dctl & 2 != 0;
-    let z_write = z_test && g.dctl & 4 != 0;
-    let s_test = has_s && g.dctl & 1 != 0;
-    let s_write = s_test && (g.refm | g.refm_bf) & 0x00FF_0000 != 0 && g.sctl & 0xFF_FFFF != 0;
-    let clear_z = has_z && g.db_render & 1 != 0;
-    let clear_s = has_s && g.db_render & 2 != 0;
+    let DsFacts { z_test, z_write, s_test, s_write, clear_z, clear_s, .. } = ahead_depth_facts(g, dformat);
     let depth = if z_test || s_test || clear_z || clear_s { dformat } else { None };
     let mem_writes = vs.tr.plan.resources.iter().any(|r| r.written) || ps.is_some_and(|p| p.tr.plan.resources.iter().any(|r| r.written));
     if !any_color && !z_write && !s_write && !clear_z && !clear_s && !mem_writes {
@@ -6467,5 +6471,123 @@ mod legacy_key_entry_tests {
         counts::arm_keys(false);
         let (cells, scopes) = counts::take_keys();
         assert_eq!((cells[key::LEGACY], cells.iter().sum::<u64>(), scopes), (2, 2, 0));
+    }
+}
+
+/// C2W.24: `gfx_key_ahead`'s depth block (through `ahead_depth_facts`, the helper it calls) over a grid of its inputs
+/// against the OLD inline lines' outputs. Generator: `temp/perf-runs/codex/c2w24_golden.py` (python -I), which restates the
+/// old lines and prints this table.
+#[cfg(test)]
+mod gfx_key_ahead_depth_tests {
+    use super::*;
+
+    /// One byte per combination (z_write, s_write, clear_z, clear_s, z_test, s_test, has_z, has_s from bit 0 up), in the
+    /// grid's order: DB_Z_INFO 0..3, DB_STENCIL_INFO 0..1, dctl 0..7, db_render 0..3, sctl {0, 0xFF000000, 0x80}, and the
+    /// stencil word pairs {(0,0), (0xFF00FFFF,0xFF00FFFF), (0x10000,0), (0,0x800000)}; 48 combinations in a row.
+    const GOLDEN: &str = concat!(
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "808080808080808080808080808080808080808080808080888888888888888888888888888888888888888888888888",
+        "a0a0a0a0a0a0a0a0a0a0a2a2a0a0a0a0a0a0a0a0a0a0a2a2a8a8a8a8a8a8a8a8a8a8aaaaa8a8a8a8a8a8a8a8a8a8aaaa",
+        "808080808080808080808080808080808080808080808080888888888888888888888888888888888888888888888888",
+        "a0a0a0a0a0a0a0a0a0a0a2a2a0a0a0a0a0a0a0a0a0a0a2a2a8a8a8a8a8a8a8a8a8a8aaaaa8a8a8a8a8a8a8a8a8a8aaaa",
+        "808080808080808080808080808080808080808080808080888888888888888888888888888888888888888888888888",
+        "a0a0a0a0a0a0a0a0a0a0a2a2a0a0a0a0a0a0a0a0a0a0a2a2a8a8a8a8a8a8a8a8a8a8aaaaa8a8a8a8a8a8a8a8a8a8aaaa",
+        "808080808080808080808080808080808080808080808080888888888888888888888888888888888888888888888888",
+        "a0a0a0a0a0a0a0a0a0a0a2a2a0a0a0a0a0a0a0a0a0a0a2a2a8a8a8a8a8a8a8a8a8a8aaaaa8a8a8a8a8a8a8a8a8a8aaaa",
+        "404040404040404040404040444444444444444444444444404040404040404040404040444444444444444444444444",
+        "404040404040404040404040444444444444444444444444404040404040404040404040444444444444444444444444",
+        "505050505050505050505050545454545454545454545454505050505050505050505050545454545454545454545454",
+        "505050505050505050505050545454545454545454545454505050505050505050505050545454545454545454545454",
+        "404040404040404040404040444444444444444444444444404040404040404040404040444444444444444444444444",
+        "404040404040404040404040444444444444444444444444404040404040404040404040444444444444444444444444",
+        "515151515151515151515151555555555555555555555555515151515151515151515151555555555555555555555555",
+        "515151515151515151515151555555555555555555555555515151515151515151515151555555555555555555555555",
+        "c0c0c0c0c0c0c0c0c0c0c0c0c4c4c4c4c4c4c4c4c4c4c4c4c8c8c8c8c8c8c8c8c8c8c8c8cccccccccccccccccccccccc",
+        "e0e0e0e0e0e0e0e0e0e0e2e2e4e4e4e4e4e4e4e4e4e4e6e6e8e8e8e8e8e8e8e8e8e8eaeaececececececececececeeee",
+        "d0d0d0d0d0d0d0d0d0d0d0d0d4d4d4d4d4d4d4d4d4d4d4d4d8d8d8d8d8d8d8d8d8d8d8d8dcdcdcdcdcdcdcdcdcdcdcdc",
+        "f0f0f0f0f0f0f0f0f0f0f2f2f4f4f4f4f4f4f4f4f4f4f6f6f8f8f8f8f8f8f8f8f8f8fafafcfcfcfcfcfcfcfcfcfcfefe",
+        "c0c0c0c0c0c0c0c0c0c0c0c0c4c4c4c4c4c4c4c4c4c4c4c4c8c8c8c8c8c8c8c8c8c8c8c8cccccccccccccccccccccccc",
+        "e0e0e0e0e0e0e0e0e0e0e2e2e4e4e4e4e4e4e4e4e4e4e6e6e8e8e8e8e8e8e8e8e8e8eaeaececececececececececeeee",
+        "d1d1d1d1d1d1d1d1d1d1d1d1d5d5d5d5d5d5d5d5d5d5d5d5d9d9d9d9d9d9d9d9d9d9d9d9dddddddddddddddddddddddd",
+        "f1f1f1f1f1f1f1f1f1f1f3f3f5f5f5f5f5f5f5f5f5f5f7f7f9f9f9f9f9f9f9f9f9f9fbfbfdfdfdfdfdfdfdfdfdfdffff",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "c0c0c0c0c0c0c0c0c0c0c0c0c4c4c4c4c4c4c4c4c4c4c4c4c8c8c8c8c8c8c8c8c8c8c8c8cccccccccccccccccccccccc",
+        "e0e0e0e0e0e0e0e0e0e0e2e2e4e4e4e4e4e4e4e4e4e4e6e6e8e8e8e8e8e8e8e8e8e8eaeaececececececececececeeee",
+        "d0d0d0d0d0d0d0d0d0d0d0d0d4d4d4d4d4d4d4d4d4d4d4d4d8d8d8d8d8d8d8d8d8d8d8d8dcdcdcdcdcdcdcdcdcdcdcdc",
+        "f0f0f0f0f0f0f0f0f0f0f2f2f4f4f4f4f4f4f4f4f4f4f6f6f8f8f8f8f8f8f8f8f8f8fafafcfcfcfcfcfcfcfcfcfcfefe",
+        "c0c0c0c0c0c0c0c0c0c0c0c0c4c4c4c4c4c4c4c4c4c4c4c4c8c8c8c8c8c8c8c8c8c8c8c8cccccccccccccccccccccccc",
+        "e0e0e0e0e0e0e0e0e0e0e2e2e4e4e4e4e4e4e4e4e4e4e6e6e8e8e8e8e8e8e8e8e8e8eaeaececececececececececeeee",
+        "d1d1d1d1d1d1d1d1d1d1d1d1d5d5d5d5d5d5d5d5d5d5d5d5d9d9d9d9d9d9d9d9d9d9d9d9dddddddddddddddddddddddd",
+        "f1f1f1f1f1f1f1f1f1f1f3f3f5f5f5f5f5f5f5f5f5f5f7f7f9f9f9f9f9f9f9f9f9f9fbfbfdfdfdfdfdfdfdfdfdfdffff",
+        "404040404040404040404040444444444444444444444444404040404040404040404040444444444444444444444444",
+        "404040404040404040404040444444444444444444444444404040404040404040404040444444444444444444444444",
+        "505050505050505050505050545454545454545454545454505050505050505050505050545454545454545454545454",
+        "505050505050505050505050545454545454545454545454505050505050505050505050545454545454545454545454",
+        "404040404040404040404040444444444444444444444444404040404040404040404040444444444444444444444444",
+        "404040404040404040404040444444444444444444444444404040404040404040404040444444444444444444444444",
+        "515151515151515151515151555555555555555555555555515151515151515151515151555555555555555555555555",
+        "515151515151515151515151555555555555555555555555515151515151515151515151555555555555555555555555",
+        "c0c0c0c0c0c0c0c0c0c0c0c0c4c4c4c4c4c4c4c4c4c4c4c4c8c8c8c8c8c8c8c8c8c8c8c8cccccccccccccccccccccccc",
+        "e0e0e0e0e0e0e0e0e0e0e2e2e4e4e4e4e4e4e4e4e4e4e6e6e8e8e8e8e8e8e8e8e8e8eaeaececececececececececeeee",
+        "d0d0d0d0d0d0d0d0d0d0d0d0d4d4d4d4d4d4d4d4d4d4d4d4d8d8d8d8d8d8d8d8d8d8d8d8dcdcdcdcdcdcdcdcdcdcdcdc",
+        "f0f0f0f0f0f0f0f0f0f0f2f2f4f4f4f4f4f4f4f4f4f4f6f6f8f8f8f8f8f8f8f8f8f8fafafcfcfcfcfcfcfcfcfcfcfefe",
+        "c0c0c0c0c0c0c0c0c0c0c0c0c4c4c4c4c4c4c4c4c4c4c4c4c8c8c8c8c8c8c8c8c8c8c8c8cccccccccccccccccccccccc",
+        "e0e0e0e0e0e0e0e0e0e0e2e2e4e4e4e4e4e4e4e4e4e4e6e6e8e8e8e8e8e8e8e8e8e8eaeaececececececececececeeee",
+        "d1d1d1d1d1d1d1d1d1d1d1d1d5d5d5d5d5d5d5d5d5d5d5d5d9d9d9d9d9d9d9d9d9d9d9d9dddddddddddddddddddddddd",
+        "f1f1f1f1f1f1f1f1f1f1f3f3f5f5f5f5f5f5f5f5f5f5f7f7f9f9f9f9f9f9f9f9f9f9fbfbfdfdfdfdfdfdfdfdfdfdffff",
+    );
+
+    #[test]
+    fn c2w_24_gfx_key_ahead_depth_outputs_are_the_recorded_old_ones() {
+        let mut table = String::new();
+        for zinfo in [0u32, 1, 2, 3] {
+            for sinfo in [0u32, 1] {
+                for dctl in 0..8u32 {
+                    for db_render in 0..4u32 {
+                        for sctl in [0u32, 0xFF00_0000, 0x80] {
+                            for (refm, refm_bf) in [(0u32, 0u32), (0xFF00_FFFF, 0xFF00_FFFF), (0x0001_0000, 0), (0, 0x0080_0000)] {
+                                let ctx = |r: u32| match r {
+                                    0x28040 => zinfo, 0x28044 => sinfo, 0x28800 => dctl, 0x28000 => db_render,
+                                    0x2842C => sctl, 0x28430 => refm, 0x28434 => refm_bf, _ => 0,
+                                };
+                                let g = GfxRegs::capture(&ctx, 1);
+                                // (The prediction's own format inference, as `gfx_key_ahead` reads it.)
+                                let dformat = match (g.zinfo & 3, g.sinfo & 1) {
+                                    (0, 0) => None,
+                                    (1, 0) => Some(vk::Format::D16_UNORM),
+                                    (3, 0) => Some(vk::Format::D32_SFLOAT),
+                                    (_, 1) => Some(vk::Format::D32_SFLOAT_S8_UINT),
+                                    _ => None,
+                                };
+                                let f = ahead_depth_facts(&g, dformat);
+                                let bits = [f.z_write, f.s_write, f.clear_z, f.clear_s, f.z_test, f.s_test, f.has_z, f.has_s];
+                                let byte = bits.iter().enumerate().fold(0u8, |byte, (i, &bit)| byte | (bit as u8) << i);
+                                table.push_str(&format!("{byte:02x}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(table.len(), 2 * 3072);
+        assert_eq!(GOLDEN.len(), table.len());
+        // (Compared in rows of 48 combinations, so a failure names the first row that changed.)
+        for (row, (got, want)) in table.as_bytes().chunks(96).zip(GOLDEN.as_bytes().chunks(96)).enumerate() {
+            assert_eq!(std::str::from_utf8(got), std::str::from_utf8(want), "row {row}");
+        }
     }
 }

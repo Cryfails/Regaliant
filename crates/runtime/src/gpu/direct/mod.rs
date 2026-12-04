@@ -7,6 +7,8 @@ pub(crate) mod store;
 pub(crate) mod store_client;
 pub(in crate::gpu::native_pass) mod derive;
 pub(in crate::gpu::native_pass) mod record;
+pub(in crate::gpu) mod part;
+pub(in crate::gpu) mod span;
 pub(in crate::gpu::native_pass) mod preset;
 pub(in crate::gpu) mod device;
 pub(in crate::gpu) mod shaders;
@@ -16,7 +18,6 @@ pub(in crate::gpu) mod ring;
 pub(in crate::gpu) mod counts;
 mod draw;
 mod emit;
-mod runs;
 #[cfg(test)]
 mod record_tests;
 #[cfg(test)]

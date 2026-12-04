@@ -32,7 +32,7 @@ pub(in crate::gpu) const VERTEX: usize = 0;
 pub(in crate::gpu) const INDEX: usize = 1;
 
 names!(ExtraRefusal, EXTRA,
-    RegistryBusy => "resolver_busy:shader_registry",
+    PairWaysFull => "resolver_busy:store_pair_ways",
     StoreMissing => "resolver_store_id_missing", StoreUnsealed => "resolver_store_id_unsealed",
     PlanMissing => "resolver_resource_plan_missing", PlanUnsealed => "resolver_resource_plan_unsealed",
     ImageCacheBusy => "resolver_busy:clear_images", ClearOverwrite => "clear_overwrite_pending",

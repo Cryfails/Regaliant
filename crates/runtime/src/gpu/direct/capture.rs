@@ -82,7 +82,7 @@ pub(crate) fn enabled() -> bool {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum DropReason {
+pub(super) enum DropReason {
     Busy = 0,
     Cap = 1,
     Unreadable = 2,
@@ -385,14 +385,14 @@ impl ProbeStats {
     }
 }
 
-struct Table<K, V> {
+pub(super) struct Table<K, V> {
     cells: Box<[Publish<K, V>]>,
     inserts: ProbeStats,
     finds: ProbeStats,
 }
 
 impl<K: Copy + Eq, V> Table<K, V> {
-    fn new(size: usize) -> Self {
+    pub(super) fn new(size: usize) -> Self {
         Self {
             cells: (0..size).map(|_| Publish {
                 status: AtomicU8::new(0),
@@ -403,19 +403,27 @@ impl<K: Copy + Eq, V> Table<K, V> {
         }
     }
 
-    fn used(&self) -> usize {
+    pub(super) fn used(&self) -> usize {
         self.cells.iter().filter(|cell| cell.status.load(Relaxed) == 2).count()
     }
 
-    fn full(&self) -> u64 {
+    pub(super) fn full(&self) -> u64 {
         self.inserts.full.load(Relaxed) + self.finds.full.load(Relaxed)
     }
 
-    fn max_probe(&self) -> usize {
+    pub(super) fn max_probe(&self) -> usize {
         self.inserts.max.load(Relaxed).max(self.finds.max.load(Relaxed))
     }
 
     fn find(&self, key: K, hash: usize) -> Result<&V, DropReason> {
+        self.find_with(key, hash, |probes, result| self.finds.finish(probes, result))
+    }
+
+    pub(super) fn find_unmetered(&self, key: K, hash: usize) -> Result<&V, DropReason> {
+        self.find_with(key, hash, |_, result| result)
+    }
+
+    fn find_with(&self, key: K, hash: usize, finish: impl FnOnce(usize, Result<&V, DropReason>) -> Result<&V, DropReason>) -> Result<&V, DropReason> {
         let limit = PROBE.min(self.cells.len());
         for step in 0..limit {
             let cell = &self.cells[hash.wrapping_add(step) & (self.cells.len() - 1)];
@@ -430,16 +438,16 @@ impl<K: Copy + Eq, V> Table<K, V> {
                     Ok(data)
                 }
             };
-            return self.finds.finish(step + 1, result);
+            return finish(step + 1, result);
         }
-        self.finds.finish(limit, Err(DropReason::Cap))
+        finish(limit, Err(DropReason::Cap))
     }
 
     fn insert(&self, key: K, hash: usize, value: V) -> Result<(), DropReason> {
         self.retain(key, hash, || value).map(|_| ())
     }
 
-    fn retain(&self, key: K, hash: usize, value: impl FnOnce() -> V) -> Result<&V, DropReason> {
+    pub(super) fn retain(&self, key: K, hash: usize, value: impl FnOnce() -> V) -> Result<&V, DropReason> {
         self.try_retain(key, hash, || Ok(value()))
     }
 
@@ -644,7 +652,7 @@ fn slot<K: Eq, V>(
     stats.finish(limit, Err(DropReason::Cap))
 }
 
-fn mix(n: u64) -> usize {
+pub(super) fn mix(n: u64) -> usize {
     let n = (n ^ (n >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
     let n = (n ^ (n >> 27)).wrapping_mul(0x94d049bb133111eb);
     (n ^ (n >> 31)) as usize
@@ -896,21 +904,21 @@ fn arm(request: &Request) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn registered_stage(kind: u8, header: u64, code: u64) -> Option<Registration> {
-    draw_stage(kind, || Registration(read_registration(header, code)))
+pub(crate) fn registered_stage(kind: u8, header: u64, code: u64, stamp_store: bool) -> Option<Registration> {
+    draw_stage(kind, || Registration(read_registration(header, code, stamp_store)))
 }
 
-fn read_registration(header: u64, code: u64) -> Result<RegisteredSource, DropReason> {
+fn read_registration(header: u64, code: u64, stamp_store: bool) -> Result<RegisteredSource, DropReason> {
     let _flight = Capture::enter().ok_or(DropReason::Busy)?;
     let map = crate::mem::MAP_GEN.load(Acquire);
     let read = |addr, dst: &mut [u8]| crate::mem::copy_checked_diagnostic(addr, dst, map);
     let mut digest = Fnv::new();
     let mut len = 0;
-    let native = RegisteredStage::read_with_code(header, code, read, |size, _, bytes| {
+    let native = super::store::startup::measure_registration(stamp_store, |hashed| RegisteredStage::read_with_code(header, code, read, hashed, |size, _, bytes| {
         len = size;
         digest.bytes(bytes);
         Some(())
-    }).map(|stage| NativeSource { stage, len, code_hash: digest.finish() });
+    })).map(|stage| NativeSource { stage, len, code_hash: digest.finish() });
 
     let content = match native {
         Ok(source) => source.stage.content,
@@ -1998,7 +2006,7 @@ mod tests {
         let compute_addr = stage.addr + 0x100;
         for generation in 2..=7458 {
             // Match the failed boot's 7,457 compute registration notifications.
-            assert!(registered_stage(0, 0, compute_addr).is_none());
+            assert!(registered_stage(0, 0, compute_addr, false).is_none());
             assert!(draw_stage(0, || state.insert_association(((compute_addr, generation), stage.code_hash))).is_none());
         }
         assert!(draw_stage(1, || ()).is_some());

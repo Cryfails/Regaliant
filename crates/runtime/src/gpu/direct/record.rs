@@ -3,7 +3,7 @@
 use ash::vk;
 
 use super::super::{game::TraceId, setters};
-use super::super::readers::{A10_COPY_CAPACITY, FrozenMember, IndirectPublication, ProgramOrigin, WalkTitle};
+use super::super::readers::{A10_COPY_CAPACITY, IndirectPublication, ProgramOrigin, WalkTitle};
 
 pub const SHADOW_WALK: u32 = 0xad8bc0;
 pub const RECORD_BYTES: usize = 20;
@@ -194,7 +194,7 @@ const fn console_reset(field: &'static str, register: setters::Field) -> Default
     DefaultRow { field, source: DefaultSource::ConsoleReset { value, source } }
 }
 
-pub(super) const LINE_WIDTH_DEFAULT: DefaultRow =
+pub(in crate::gpu::native_pass) const LINE_WIDTH_DEFAULT: DefaultRow =
     console_reset("dynamic.state.raster.line_width", setters::Field::LineWidth);
 
 pub const DEFAULTS: [DefaultRow; 10] = [
@@ -328,20 +328,4 @@ pub struct NativeMember {
     pub draw: Field<MemberDraw>,
     pub modifier: Field<u64>,
     pub instance_location: Field<u32>,
-}
-
-impl NativeMember {
-    /// Takes the already-frozen A10 payload and its proof. No reader is called.
-    pub fn from_frozen(frozen: &FrozenMember<'_>, run: u16, offset: Field<u32>,
-                       modifier: Field<u64>, instance_location: Field<u32>) -> Self {
-        let draw = match frozen.indirect {
-            Ok(copy) => Field::Read {
-                value: MemberDraw { base: copy.base, words: DrawWords(copy.words) },
-                class: Class::CardData,
-                version: Version::A10(copy.reaching()),
-            },
-            Err(reason) => Field::unreadable("argument.words", reason.name(), 0xad8f00),
-        };
-        Self { walk: frozen.walk, bit: frozen.bit, run, offset, draw, modifier, instance_location }
-    }
 }

@@ -153,7 +153,7 @@ fn line_width_uses_the_censused_console_reset() {
 }
 
 #[test]
-fn r1_consumed_fields_fail_closed_without_readers_or_census() {
+fn r6_defaults_require_their_declared_evidence() {
     let fixture = Fixture::new(2);
     let walk = NativeWalk { setter_census: Default::default(), ..fixture.walk() };
     for (i, row) in DEFAULTS.iter().enumerate() {
@@ -168,51 +168,6 @@ fn r1_consumed_fields_fail_closed_without_readers_or_census() {
         };
         assert_eq!(result.err(), Some(NotOwned::at(row.field, expected, 0)));
     }
-    macro_rules! missing {
-        ($($($field:ident).+ => $name:literal),+ $(,)?) => {$({
-            let mut f = Fixture::new(2);
-            f.$($field).+ = unreadable($name);
-            assert_refused(&f, $name);
-        })+}
-    }
-    missing!(
-        identity => "walk.identity", technique => "walk.technique",
-        state.configured => "pass.attachments.configured",
-        state.attachments => "pass.attachments", state.area => "pass.attachments.area",
-        state.samples => "pass.attachments.samples", state.color_count => "pass.attachments.color_count",
-        state.load_store => "pass.attachments.load_store", state.viewport => "dynamic.state.viewport",
-        state.layers => "pass.attachments.layers", state.resolve => "pass.attachments.resolve",
-        state.scissor => "dynamic.state.scissor", state.topology => "pipeline.topology",
-        state.depth_test => "dynamic.state.depth.test", state.depth_write => "dynamic.state.depth.write",
-        state.depth_compare => "dynamic.state.depth.compare", state.stencil_test => "dynamic.state.stencil.test",
-        state.depth_bias_enable => "dynamic.state.raster.depth_bias_enable",
-    );
-    macro_rules! missing_run_field {
-        ($($group:ident[$i:literal].$field:ident => $name:literal),+ $(,)?) => {$({
-            let mut f = Fixture::new(2);
-            f.$group[$i].$field = unreadable($name);
-            assert_refused(&f, $name);
-        })+}
-    }
-    missing_run_field!(
-        runs[0].state_address => "state.address", runs[0].root => "bindings.root",
-        runs[0].stream => "stream.selection", runs[0].index_descriptor => "index.descriptor",
-        runs[0].ordinary => "stream.ordinary",
-        materials[0].material => "material.identity", materials[0].vertex => "stage.vertex",
-        materials[0].pixel => "stage.pixel", materials[0].vs_wave_size => "spec.vertex.wave_size",
-        materials[0].cull => "dynamic.state.raster.cull", materials[0].front => "dynamic.state.raster.mode",
-        members[1].offset => "argument.offset", members[1].draw => "argument.words",
-        members[1].modifier => "argument.modifier", members[1].instance_location => "argument.instance_location",
-    );
-    let mut f = Fixture::new(2);
-    f.state.depth_bias_enable = title(true);
-    assert_refused(&f, "depth.bias");
-    f.state.depth_bias_enable = title(false);
-    f.state.stencil_test = title(true);
-    assert_refused(&f, "stencil.front");
-    f.state.stencil_test = title(false);
-    f.members[1].walk.cb += 1;
-    assert_refused(&f, "member.walk_identity");
 }
 
 #[test]

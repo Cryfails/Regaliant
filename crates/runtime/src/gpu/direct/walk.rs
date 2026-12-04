@@ -1,53 +1,36 @@
-//! Prepare and record the entire static-shadow walk at C3's entry point.
-
-use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+//! Recorder-owned command sink and per-member native draw emission.
 
 use ash::vk;
 
 use super::bindings::*;
+use super::counts::{C2Phase, C2Price};
+#[cfg(test)]
 use super::counts::*;
+#[cfg(test)]
 use super::derive::{DerivedMember, DerivedRun, DerivedState, derive};
 use super::device::{Capabilities, Device};
-use super::draw::{Draw, draws};
+use super::draw::Draw;
+#[cfg(test)]
+use super::draw::draws;
 use super::emit::{Command, State};
 use super::record::*;
-use super::ring::{RING_BYTES, RecorderUpload, Upload, Uploaded};
+use super::ring::Uploaded;
+#[cfg(test)]
+use super::ring::{RING_BYTES, Upload};
 use super::shaders::GraphicsShaders;
 use crate::gpu::vk::defer;
 
-static NATIVE_EMIT: AtomicU8 = AtomicU8::new(0);
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
+#[cfg(test)]
 pub enum Mode {
     CardRead = 1,
     Expanded = 2,
-    Runs = 3,
-}
-
-impl Mode {
-    fn from_arm(value: u8) -> Option<Self> {
-        match value {
-            1 => Some(Self::CardRead),
-            2 => Some(Self::Expanded),
-            3 => Some(Self::Runs),
-            _ => None,
-        }
-    }
-}
-
-/// C2-S sets this through the npass arm controls and resets it at window end.
-pub fn arm_native_emit(value: u8) -> Result<(), &'static str> {
-    if value > Mode::Runs as u8 {
-        return Err("native_emit expects 0, 1, 2 or 3");
-    }
-    NATIVE_EMIT.store(value, Relaxed);
-    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(test)]
 pub enum Outcome {
-    Off,
     OtherFamily,
     NotOwned(NotOwned),
     Owned,
@@ -70,6 +53,7 @@ pub struct Rendering {
     pub layers: u32,
 }
 
+#[cfg(test)]
 fn rendering(state: &DerivedState, resolver: &impl ResourceResolver) -> Result<Rendering, NotOwned> {
     if state.resolve
         || state.layers == 0
@@ -285,23 +269,65 @@ impl<F: FnOnce()> Sink for DeferSink<'_, F> {
     }
 }
 
-struct PreparedRun {
+pub(super) struct PreparedRun {
     shaders: GraphicsShaders,
     layout: vk::PipelineLayout,
     descriptors: Descriptors,
     relative_bases: [u32; 2],
     index: IndexBinding,
-    reads_draw_index: bool,
+}
+
+/// Recorder-local state for a prepared part. A cut starts with no inherited
+/// shader-object state, even when the first member is in the middle of a run.
+pub(super) struct PartEmitter {
+    state: Option<State>,
+    run: Option<usize>,
+    caps: Capabilities,
+}
+
+impl PartEmitter {
+    pub(super) fn new(caps: Capabilities) -> Self { Self { state: None, run: None, caps } }
+
+    pub(super) fn issue(&mut self, sink: &mut impl Sink, ordinal: usize, state: &State, run: &PreparedRun,
+        sgpr: Uploaded, draw: Draw, price: &mut C2Price,
+    ) {
+        if self.run != Some(ordinal) {
+            price.phase(C2Phase::Bindings, |price| {
+                sink.bind(run.shaders);
+                price.phase(C2Phase::State, |_| state.visit(self.state.as_ref(), self.caps, |command| sink.state(command)));
+                let base = (sgpr.sgpr_base / 4) as u32;
+                let mut push = run.relative_bases.map(|relative| base + relative);
+                if run.shaders.fragment == vk::ShaderEXT::null() { push[1] = 0; }
+                sink.descriptors(run.layout, run.descriptors.items(), sgpr);
+                sink.push_bases(run.layout, push);
+                sink.index(run.index);
+            });
+            self.state = Some(state.clone());
+            self.run = Some(ordinal);
+        }
+        sink.draw(draw);
+    }
+
+    pub(super) fn close(&mut self, sink: &mut impl Sink, price: &mut C2Price) {
+        if self.run.take().is_some() {
+            price.phase(C2Phase::Close, |_| {
+                sink.invalidate_graphics_binds();
+                self.state = None;
+            });
+        }
+    }
 }
 
 /// Construct once per recorder, before any measured work.
+#[cfg(test)]
 pub struct Scratch {
     runs: Box<[DerivedRun]>,
     members: Box<[DerivedMember]>,
-    prepared: Vec<PreparedRun>,
+    pub(super) prepared: Vec<PreparedRun>,
     sgpr: Vec<u32>,
 }
 
+#[cfg(test)]
 impl Scratch {
     pub fn new() -> Self {
         Self {
@@ -314,44 +340,14 @@ impl Scratch {
 }
 
 #[derive(Clone, Copy)]
+#[cfg(test)]
 pub struct Window {
     pub flip: u64,
     pub priced: bool,
     pub max_push: usize,
 }
 
-/// Returns before the store, resolver, recorder slots, or counters on an off
-/// arm or a foreign family. C3 owns the call and the legacy hand-over.
-pub fn record_walk(
-    native_pass: u64,
-    walk: &NativeWalk<'_>,
-    window: Window,
-    store: &impl ProgramSource,
-    resolver: &impl ResourceResolver,
-    sink: &mut DeferSink<'_, impl FnOnce()>,
-    scratch: &mut Scratch,
-    upload: &mut RecorderUpload<'_>,
-    counts: &mut ThreadCounts,
-) -> Outcome {
-    let mode = Mode::from_arm(NATIVE_EMIT.load(Relaxed));
-    let Some(mode) = mode.filter(|_| native_pass != 0) else {
-        return Outcome::Off;
-    };
-    record_selected(
-        walk,
-        &DEFAULTS,
-        window,
-        mode,
-        sink.direct.capabilities,
-        store,
-        resolver,
-        sink,
-        scratch,
-        upload,
-        counts,
-    )
-}
-
+#[cfg(test)]
 pub(super) fn record_selected(
     walk: &NativeWalk<'_>,
     table: &[DefaultRow; 10],
@@ -397,13 +393,15 @@ pub(super) fn record_selected(
     }
 }
 
-struct Ready {
-    state: State,
+#[cfg(test)]
+pub(super) struct Ready {
+    pub(super) state: State,
     begin: Option<Rendering>,
-    uploaded: Uploaded,
+    pub(super) uploaded: Uploaded,
 }
 
-fn prepare(
+#[cfg(test)]
+pub(super) fn prepare(
     walk: &NativeWalk<'_>,
     table: &[DefaultRow; 10],
     window: Window,
@@ -443,6 +441,7 @@ fn prepare(
         let program = if let Some((_, program)) = found.filter(|(id, _)| *id == input.material) {
             program
         } else {
+            super::counts::note_key(super::counts::key::PROGRAM_SHAPE);
             let Some(program) = price.phase(DERIVE, || store.lookup(run.key)) else {
                 *missed = Some(run.key);
                 return Err(NotOwned::reason("store_miss"));
@@ -484,6 +483,7 @@ fn prepare(
     Ok(Ready { state, begin, uploaded })
 }
 
+#[cfg(test)]
 fn validate_program(program: Program<'_>, has_pixel: bool) -> Result<(), NotOwned> {
     if program.shaders.vertex == vk::ShaderEXT::null()
         || program.shaders.geometry != vk::ShaderEXT::null()
@@ -501,6 +501,7 @@ fn validate_program(program: Program<'_>, has_pixel: bool) -> Result<(), NotOwne
     Ok(())
 }
 
+#[cfg(test)]
 fn prepare_run(
     input: &StateRun<'_>,
     run: DerivedRun,
@@ -556,10 +557,10 @@ fn prepare_run(
         descriptors,
         relative_bases,
         index,
-        reads_draw_index: program.plan.reads_draw_index,
     })
 }
 
+#[cfg(test)]
 struct WalkEmitter<'a, S> {
     sink: &'a mut S,
     caps: Capabilities,
@@ -569,6 +570,7 @@ struct WalkEmitter<'a, S> {
     index: Option<IndexBinding>,
 }
 
+#[cfg(test)]
 impl<'a, S: Sink> WalkEmitter<'a, S> {
     fn new(sink: &'a mut S, caps: Capabilities) -> Self {
         Self {
@@ -660,13 +662,8 @@ impl<'a, S: Sink> WalkEmitter<'a, S> {
             }
             price.phase(BINDINGS, || self.bind_run(i, run, ready.uploaded, &mut counts));
             let members = &scratch.members[usize::from(derived.start)..usize::from(derived.end)];
-            let limit = if run.reads_draw_index {
-                1
-            } else {
-                self.caps.max_indirect_count.max(1)
-            };
             counts.draw_calls += price.phase(DRAW, || {
-                draws(members, mode, limit, ready.uploaded, |draw| self.sink.draw(draw))
+                draws(members, mode, ready.uploaded, |draw| self.sink.draw(draw))
             });
         }
         self.sink.invalidate_graphics_binds();

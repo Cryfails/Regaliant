@@ -7,7 +7,7 @@ pub(in crate::gpu::native_pass) enum Seal {
     #[default]
     Unsealed,
     Missing,
-    RegistryBusy,
+    WaysFull,
     Handle(u16),
 }
 
@@ -23,7 +23,10 @@ pub(in crate::gpu::native_pass) fn seal(vs: Option<PacketHeader>, pixel_absent: 
     match store_client::resolve(vs, None, None, None, None) {
         store_client::Resolved::Handle(handle) => Seal::Handle(handle),
         store_client::Resolved::Miss => Seal::Missing,
-        store_client::Resolved::RegistryBusy => Seal::RegistryBusy,
+        // A header that no longer matches its registration is an unsealed id,
+        // as it was before the store side named it.
+        store_client::Resolved::HeaderChanged => Seal::Unsealed,
+        store_client::Resolved::WaysFull => Seal::WaysFull,
         store_client::Resolved::Unformed(_) => Seal::Unsealed,
     }
 }
@@ -31,7 +34,7 @@ pub(in crate::gpu::native_pass) fn seal(vs: Option<PacketHeader>, pixel_absent: 
 pub(in crate::gpu::native_pass) fn refuse(seal: Seal) -> ExtraRefusal {
     match seal {
         Seal::Missing => ExtraRefusal::StoreMissing,
-        Seal::RegistryBusy => ExtraRefusal::RegistryBusy,
+        Seal::WaysFull => ExtraRefusal::PairWaysFull,
         Seal::Unsealed => ExtraRefusal::StoreUnsealed,
         Seal::Handle(handle) => plan_refusal(store_client::resource_facts(handle).is_some()),
     }
@@ -52,6 +55,7 @@ fn plan_refusal(facts_present: bool) -> ExtraRefusal {
 fn rres_w2_missing_or_unsealed_ids_and_plans_refuse() {
     assert_eq!(refuse(seal(None, true)), ExtraRefusal::StoreMissing);
     assert_eq!(refuse(Seal::Unsealed), ExtraRefusal::StoreUnsealed);
+    assert_eq!(refuse(Seal::WaysFull), ExtraRefusal::PairWaysFull);
     assert_eq!(plan_refusal(false), ExtraRefusal::PlanMissing);
     assert_eq!(plan_refusal(true), ExtraRefusal::PlanUnsealed);
 }

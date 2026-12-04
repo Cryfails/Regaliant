@@ -184,6 +184,9 @@ pub(crate) fn reset() -> Result<(), &'static str> {
     EPOCH.store(0, Ordering::Release);
     WALK_ORDER.store(0, Ordering::Relaxed);
     WALK_BALANCE.store(0, Ordering::Relaxed);
+    if control.active.as_ref().is_some_and(|window| rres_label(window.label)) {
+        super::rres_w::discard_ranges();
+    }
     control.active = None;
     super::span::reset();
     Ok(())

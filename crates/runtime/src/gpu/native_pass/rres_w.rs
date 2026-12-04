@@ -1143,7 +1143,7 @@ impl Local {
 mod report;
 pub(super) use report::render;
 mod details;
-pub(super) use details::arm as arm_ranges;
+pub(super) use details::{arm as arm_ranges, discard as discard_ranges};
 
 #[cfg(test)]
 mod tests;

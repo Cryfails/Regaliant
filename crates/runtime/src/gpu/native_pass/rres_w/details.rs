@@ -105,6 +105,10 @@ pub(in crate::gpu::native_pass) fn arm(epoch: u64) {
     });
 }
 
+pub(in crate::gpu::native_pass) fn discard() {
+    drop(WINDOW.write().take());
+}
+
 pub(super) fn movement(epoch: u64, movement: Move) {
     let Some(window) = WINDOW.try_read() else { return; };
     let Some(log) = window.as_ref().filter(|log| log.epoch == epoch) else { return; };

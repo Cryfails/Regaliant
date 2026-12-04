@@ -2,6 +2,7 @@
 
 use super::vulkan::{self, Binaries, Headers, Identity, Sources};
 use super::{BinaryReadError, Family, Manifest, PairRow, Program, atomic_write, child, checksum, independent_path, read_binary, read_limited, reparse, write_binary};
+use super::kinds::{self, StoreKinds};
 use super::recipe::{self, Recipes};
 use crate::gpu::native_pass::direct::device::Device;
 use crate::gpu::{exec, trcache, vk as runtime_vk};
@@ -41,6 +42,16 @@ pub(super) struct Folder {
 impl Folder {
     pub fn new(root: &Path, identity: &Identity) -> Result<Self, String> {
         Ok(Self { dir: child(root, identity.folder_name())?, identity: identity.text() })
+    }
+
+    /// The envelope a pair's binary was refused in, by version: its vertex file, else its pixel file.
+    pub(super) fn older_version(&self, id: u64, ps: bool) -> &'static str {
+        let stages = if ps { &["vs", "fs"][..] } else { &["vs"][..] };
+        stages.iter()
+            .filter_map(|stage| self.binary_path(id, stage).ok())
+            .map(|path| super::older_magic(&path))
+            .find(|&name| name != "unknown")
+            .unwrap_or("unknown")
     }
 
     fn binary_path(&self, id: u64, stage: &str) -> Result<PathBuf, String> {
@@ -104,7 +115,7 @@ impl Folder {
     fn repair_marker(&self, pair: u64) -> Result<PathBuf, String> {
         let driver = checksum(self.identity.as_bytes());
         // A repair marker from the previous binary envelope cannot satisfy this load.
-        child(&self.dir, format!("repair-b003-{driver:016x}-{pair:016x}.txt"))
+        child(&self.dir, format!("repair-b004-{driver:016x}-{pair:016x}.txt"))
     }
 }
 
@@ -264,6 +275,7 @@ fn check_sources(
                 let fs_bytes = source.recipes.fs.as_deref().map_or(0, size);
                 max_rows = max_rows.max(source.recipes.vs.len()).max(source.recipes.fs.as_ref().map_or(0, Vec::len));
                 report(&format!("A7 STORE_RECIPE prog={:016x} vs_bytes={vs_bytes} fs_bytes={fs_bytes}", row.id));
+                report(&kinds_line(row.id, &source.recipes));
                 sources.push(source);
             }
             Err(reason) => {
@@ -287,6 +299,47 @@ fn check_sources(
         return Err(reason);
     }
     Ok(sources)
+}
+
+/// The record row of a pair: each stage's mask and instruction count, and whether every stage proves
+/// it makes no address store. A stage with no row of this classifier version reads as "no".
+fn kinds_line(id: u64, recipes: &Recipes) -> String {
+    let show = |stage: Option<Option<(StoreKinds, u32)>>| match stage {
+        Some(Some((kinds, count))) => (format!("{:x}", kinds.0), count.to_string()),
+        Some(None) => ("?".to_owned(), "?".to_owned()),
+        None => ("-".to_owned(), "-".to_owned()),
+    };
+    let vs = recipe::stores(&recipes.vs);
+    let fs = recipes.fs.as_deref().map(recipe::stores);
+    let safe = vs.is_some_and(|(kinds, _)| kinds.no_address_stores())
+        && fs.is_none_or(|stage| stage.is_some_and(|(kinds, _)| kinds.no_address_stores()));
+    let ((vs_kinds, vs_count), (fs_kinds, fs_count)) = (show(Some(vs)), show(fs));
+    format!("A7 STORE_KINDS prog={id:016x} vs={vs_kinds} vs_insts={vs_count} fs={fs_kinds} fs_insts={fs_count} no_address_stores={}",
+        if safe { "yes" } else { "no" })
+}
+
+/// The reload's rescan: a stage's saved Stores row must equal what its program scans to now.
+fn rescan_same(stage: &super::StageRecord, rows: &[recipe::RecipeRow]) -> bool {
+    kinds::scan(&stage.code).is_ok_and(|(found, count)| recipe::stores(rows) == Some((found, count)))
+}
+
+/// The reload's validation of a read pair: the recipe checks, then the rescan of each stage. `tally`
+/// counts pairs that match and pairs that differ. A pair that differs fails, and is not repaired.
+fn reload_check(program: &Program, binaries: &Binaries, tally: &std::cell::Cell<(u32, u32)>) -> Result<(), String> {
+    binaries.validate(program)?;
+    let same = rescan_same(&program.vs, &binaries.recipes.vs)
+        && match (&program.ps, &binaries.recipes.fs) {
+            (Some(ps), Some(rows)) => rescan_same(ps, rows),
+            (None, None) => true,
+            _ => false,
+        };
+    let (ok, differ) = tally.get();
+    tally.set(if same { (ok + 1, differ) } else { (ok, differ + 1) });
+    same.then_some(()).ok_or_else(|| "recipe_store_kinds_differ".into())
+}
+
+fn kinds_check_line(tally: (u32, u32)) -> String {
+    format!("A7 STORE_KINDS_CHECK same={} differ={}", tally.0, tally.1)
 }
 
 fn compile(
@@ -366,9 +419,10 @@ fn reload(c: &runtime_vk::Ctx, d: &Device, folder: &Folder, programs: Programs) 
     let (mut ok, mut incompatible, mut failed, mut read_total, mut create_total) = (0, 0, 0, 0, 0);
     let mut first_failure = None;
     let mut repair_programs = Vec::new();
+    let tally = std::cell::Cell::new((0, 0));
     for (row, program) in programs {
         let headers = Headers::new(c, &program);
-        let Attempt { result, read_us, create_us } = attempt(folder, row.id, headers, |b| b.validate(&program), |binaries| {
+        let Attempt { result, read_us, create_us } = attempt(folder, row.id, headers, |b| reload_check(&program, b, &tally), |binaries| {
             vulkan::load(c, d, &program, headers, &binaries.vs, binaries.fs.as_deref())
         });
         read_total += read_us;
@@ -400,6 +454,7 @@ fn reload(c: &runtime_vk::Ctx, d: &Device, folder: &Folder, programs: Programs) 
         }
     }
     println!("A7 RELOAD total ok={ok} incompatible={incompatible} failed={failed} read_us={read_total} create_us={create_total}");
+    println!("{}", kinds_check_line(tally.get()));
     if let Err(error) = repair(folder, repair_programs, |(row, _)| row.id, |work| compile(c, d, folder, work, false)) {
         eprintln!("{error}");
     }
@@ -578,9 +633,10 @@ mod tests {
         assert!(ok);
         assert!(refusals.is_empty());
         assert_eq!(reports, [
-            "A7 STORE_RECIPE prog=0000000000000007 vs_bytes=44 fs_bytes=0".to_owned(),
+            "A7 STORE_RECIPE prog=0000000000000007 vs_bytes=60 fs_bytes=0".to_owned(),
+            "A7 STORE_KINDS prog=0000000000000007 vs=0 vs_insts=1 fs=- fs_insts=- no_address_stores=yes".to_owned(),
             "A7 SPIRV same=1 differ=0".to_owned(),
-            format!("A7 STORE_RECIPE_CAP rows=2/{}", recipe::MAX_ROWS),
+            format!("A7 STORE_RECIPE_CAP rows=3/{}", recipe::MAX_ROWS),
         ]);
     }
 
@@ -592,6 +648,7 @@ mod tests {
                 vs: vec![
                     RecipeRow { op: RecipeOp::Stage, flags: 1, a: 0, b: 0, c: 38 },
                     RecipeRow { op: RecipeOp::Sgpr, flags: 0, a: 0, b: u32::MAX, c: 32 },
+                    RecipeRow { op: RecipeOp::Stores, flags: 0, a: 0, b: 1, c: kinds::VERSION },
                 ],
                 fs: None,
             },
@@ -695,8 +752,13 @@ mod tests {
         }).result.unwrap().1;
         assert_eq!(loaded.vs, source.recipes.vs);
         assert_eq!(loaded.fs, source.recipes.fs);
-        for (rows, t) in [(&loaded.vs, vs), (&loaded.fs.unwrap(), fs)] {
+        let codes = [program.vs.code.clone(), program.ps.as_ref().unwrap().code.clone()];
+        for ((rows, t), code) in [(&loaded.vs, vs), (&loaded.fs.unwrap(), fs)].into_iter().zip(codes) {
             use recipe::{RecipeOp, RecipeRow};
+            // Every stage closes with its Stores row: what its own code scans to.
+            let (tail, rows) = rows.split_last().unwrap();
+            let (found, count) = kinds::scan(&code).unwrap();
+            assert_eq!(*tail, RecipeRow { op: RecipeOp::Stores, flags: 0, a: found.0, b: count, c: kinds::VERSION });
             use rdna::analysis::{Prov, Ptr};
             let vertex = t.spec.stage == rdna::translate::Stage::Vertex;
             let mut expected = vec![
@@ -732,6 +794,143 @@ mod tests {
             }
             assert_eq!(rows, &expected);
         }
+    }
+
+    /// A program of `code` as the sample vertex stage with the saved SPIR-V hash `spirv_hash`.
+    fn program_of(code: Vec<u32>, spirv_hash: Option<u64>) -> Program {
+        let mut program = super::super::tests::sample();
+        let stage = &mut program.vs;
+        stage.code_hash = crate::gpu::shaders::hash_words(&code);
+        stage.code = code;
+        let translation = crate::gpu::shaders::translate_code_unkept(&stage.code, stage.code_hash, stage.key_spec().unwrap()).unwrap();
+        let module = exec::module_code_for_objects(&translation.out.spirv);
+        stage.spirv_hash = spirv_hash.unwrap_or_else(|| super::super::words_hash(&module));
+        stage.write_bits = Some(Vec::new());
+        (program.flags, program.sgpr_pc, program.bindings) = exec::draw::a7_layout(&translation, None, program.push);
+        program
+    }
+
+    /// FLAT `flat_store_dword`, then SMEM `s_store_dword`, then the end: stores the translator drops.
+    fn storing_code() -> Vec<u32> {
+        let op = |table: rdna::tables::Table, name: &str| table.iter().find(|(_, n)| *n == name).unwrap().0 as u32;
+        vec![0x37 << 26 | op(rdna::tables::FLAT, "flat_store_dword") << 18, 1 << 8,
+            0x3d << 26 | op(rdna::tables::SMEM, "s_store_dword") << 18, 0, 0xbf810000]
+    }
+
+    #[test]
+    fn the_stores_record_leaves_the_translators_spirv_byte_equal() {
+        // `GOLDEN` is `words_hash` of the module `exec::module_code_for_objects` makes for these
+        // programs, taken at d3b4c918 (before the store record existed). The sample is a lone
+        // `s_endpgm`; the stores are dropped by the translator, so both modules are the same.
+        const GOLDEN: u64 = 0xdf8844a491b31817;
+        let cases = [
+            (vec![0xbf810000u32], kinds::StoreKinds(0), 1),
+            (storing_code(), kinds::StoreKinds(kinds::FLAT | kinds::SMEM_ADDRESS), 3),
+        ];
+        for (code, expected, count) in cases {
+            let program = program_of(code.clone(), Some(GOLDEN));
+            let direct = crate::gpu::shaders::translate_code_unkept(&code, program.vs.code_hash, program.vs.key_spec().unwrap()).unwrap();
+            let module = exec::module_code_for_objects(&direct.out.spirv).into_owned();
+            assert_eq!(super::super::words_hash(&module), GOLDEN, "the translation changed");
+            let checked = Sources::check(&program).unwrap();
+            assert!(checked.hashes_match, "the saved hash is the one from before the change");
+            let source = checked.sources.unwrap();
+            assert_eq!(source.vs, module, "byte for byte");
+            let bytes = |words: &[u32]| words.iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<u8>>();
+            assert_eq!(bytes(&source.vs), bytes(&module));
+            assert_eq!(recipe::stores(&source.recipes.vs), Some((expected, count)));
+        }
+    }
+
+    #[test]
+    fn the_kinds_row_names_each_stage_and_the_pair_flag() {
+        let program = program_of(storing_code(), None);
+        let source = Sources::check(&program).unwrap().sources.unwrap();
+        assert_eq!(kinds_line(9, &source.recipes),
+            format!("A7 STORE_KINDS prog=0000000000000009 vs={:x} vs_insts=3 fs=- fs_insts=- no_address_stores=no", kinds::FLAT | kinds::SMEM_ADDRESS));
+        // A row of another version reads as unknown.
+        let mut other = source.recipes.clone();
+        other.vs.last_mut().unwrap().c += 1;
+        assert!(kinds_line(9, &other).contains("vs=? vs_insts=? fs=- fs_insts=- no_address_stores=no"));
+        assert_eq!(kinds_check_line((3, 0)), "A7 STORE_KINDS_CHECK same=3 differ=0");
+    }
+
+    #[test]
+    fn a_tampered_mask_differs_on_reload_and_fails_without_repair() {
+        let root = Temp::new();
+        let folder = Folder::new(&root.0, &identity()).unwrap();
+        let program = program_of(storing_code(), None);
+        let source = Sources::check(&program).unwrap().sources.unwrap();
+        let head = BinaryHeader { stage: 1, next_stage: 0, spirv_hash: program.vs.spirv_hash,
+            bindings_hash: super::super::bindings_hash(program.flags, &program.bindings), subgroup_size: 0 };
+        let headers = Headers { vs: head, fs: None };
+        let tally = std::cell::Cell::new((0, 0));
+        let reload = |id: u64| attempt::<()>(&folder, id, headers, |b| reload_check(&program, b, &tally),
+            |_| Ok(((), 0)));
+        // The saved row as the build made it: same.
+        folder.write_pair(1, headers, Binaries { vs: vec![1], fs: None, recipes: source.recipes.clone() }).unwrap();
+        assert!(reload(1).result.is_ok());
+        assert_eq!(tally.get(), (1, 0));
+        // The mask changed to a value that still validates (one more LDS bit): differs.
+        let mut tampered = source.recipes.clone();
+        tampered.vs.last_mut().unwrap().a ^= kinds::LDS;
+        folder.write_pair(2, headers, Binaries { vs: vec![1], fs: None, recipes: tampered }).unwrap();
+        let error = reload(2).result.err().unwrap();
+        assert!(matches!(&error, ReloadError::Failed(reason) if reason == "recipe_store_kinds_differ"), "{error:?}");
+        assert!(!error.needs_repair());
+        assert_eq!(error.result(), "failed:record");
+        assert_eq!(tally.get(), (1, 1));
+        assert_eq!(kinds_check_line((0, 1)), "A7 STORE_KINDS_CHECK same=0 differ=1");
+        // A changed instruction count differs too, and a missing row fails validation first.
+        let mut count = source.recipes.clone();
+        count.vs.last_mut().unwrap().b += 1;
+        folder.write_pair(3, headers, Binaries { vs: vec![1], fs: None, recipes: count }).unwrap();
+        assert!(reload(3).result.is_err());
+        assert_eq!(tally.get(), (1, 2));
+    }
+
+    #[test]
+    fn intact_b003_is_refused_by_version_before_validation_and_the_loader() {
+        use super::super::{BINARY_MAGIC, BINARY_MAGIC_V3, Bytes, put_bytes, put_u32, put_u64, seal};
+        let root = Temp::new();
+        let folder = Folder::new(&root.0, &identity()).unwrap();
+        let id = 7;
+        let head = BinaryHeader { stage: 1, next_stage: 0, spirv_hash: 8, bindings_hash: 9, subgroup_size: 32 };
+        let headers = Headers { vs: head, fs: None };
+        let path = folder.binary_path(id, "vs").unwrap();
+        fs::create_dir_all(&folder.dir).unwrap();
+        // A B003 file as the previous build wrote it: the same layout, the recipe without its Stores row.
+        let mut old = BINARY_MAGIC_V3.to_vec();
+        put_bytes(&mut old, folder.identity.as_bytes());
+        put_u32(&mut old, head.stage);
+        put_u32(&mut old, head.next_stage);
+        put_u64(&mut old, head.spirv_hash);
+        put_u64(&mut old, head.bindings_hash);
+        put_u32(&mut old, head.subgroup_size);
+        put_u64(&mut old, id);
+        let rows = binary(1).recipes.vs;
+        recipe::write(&mut old, &rows[..2]).unwrap();
+        put_bytes(&mut old, &[42]);
+        seal(&mut old);
+        assert_eq!(Bytes::checked(&old, BINARY_MAGIC_V3).unwrap().bytes(8192).unwrap(), folder.identity.as_bytes());
+        fs::write(&path, &old).unwrap();
+        let result: Attempt<()> = attempt(&folder, id, headers,
+            |_| panic!("B003 reached recipe validation"), |_| panic!("B003 reached the Vulkan callback"));
+        let error = result.result.err().unwrap();
+        assert!(matches!(error, ReloadError::Version));
+        assert_eq!(error.result(), "failed:binary_version");
+        assert!(!error.needs_repair());
+        assert_eq!(result.create_us, 0);
+        assert_eq!(fs::read(&path).unwrap(), old, "the old file is left as it was");
+        assert_eq!(folder.older_version(id, false), "DSA7B003");
+        assert_eq!(folder.older_version(id, true), "DSA7B003");
+
+        // A file this build writes starts with B004; the previous build checks for B003 and refuses it by magic.
+        folder.write_pair(id, headers, binary(42)).unwrap();
+        let new = fs::read(&path).unwrap();
+        assert!(new.starts_with(b"DSA7B004") && new.starts_with(BINARY_MAGIC));
+        assert_eq!(Bytes::checked(&new, BINARY_MAGIC_V3).err().as_deref(), Some("wrong file magic"));
+        assert_eq!(folder.older_version(id, false), "unknown");
     }
 
     fn identity() -> Identity {

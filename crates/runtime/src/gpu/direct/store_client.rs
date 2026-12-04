@@ -245,7 +245,7 @@ pub(in crate::gpu::native_pass) fn resource_facts(
 /// The binding join borrows the startup arena and the recorded PS object word.
 pub(in crate::gpu::native_pass) mod plan {
     use super::super::part::Refusal;
-    use super::super::plan::Lowered;
+    use super::super::plan::{Lowered, PairWrites};
     use super::super::store::startup::SavedPlan;
 
     pub(in crate::gpu::native_pass) fn resource_facts(handle: u16) -> Option<SavedPlan<'static>> {
@@ -256,6 +256,15 @@ pub(in crate::gpu::native_pass) mod plan {
     /// or for no such handle; Err names why the pair cannot be lowered. No lock, no lookup.
     pub(in crate::gpu::native_pass) fn lowered(handle: u16) -> Option<Result<&'static Lowered, Refusal>> {
         crate::gpu::vk::try_ctx()?.direct.as_ref()?.store.as_ref()?.lowered(handle)
+    }
+
+    /// The pair's write facts for 7B, made at store load. None: no store, no handle, a refused
+    /// lowering, or a stage whose write slots are unknown. No lock, no lookup. The `fill` that
+    /// reads it (P3b) also needs the draw's targets and the DrawKey to handle map; until they exist
+    /// it must return false, and an empty targets list never means "writes none".
+    #[allow(dead_code)]
+    pub(in crate::gpu::native_pass) fn pair_writes(handle: u16) -> Option<PairWrites> {
+        lowered(handle)?.ok()?.writes
     }
 }
 
@@ -1068,6 +1077,16 @@ mod tests {
             assert!(plan::lowered(0).is_none());
             assert!(plan::resource_facts(0).is_none());
             assert!(objects(0).is_none());
+        }
+
+        #[test]
+        fn an_unset_store_gives_no_pair_writes_and_makes_no_lookup() {
+            assert!(!super::super::super::store::startup::enabled());
+            let before = super::super::super::counts::store_lookups();
+            for handle in [0, 1, u16::MAX] {
+                assert!(plan::pair_writes(handle).is_none());
+            }
+            assert_eq!(super::super::super::counts::store_lookups(), before, "no lookup counted");
         }
 
         #[test]

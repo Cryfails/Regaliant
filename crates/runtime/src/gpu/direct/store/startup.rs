@@ -349,7 +349,7 @@ impl NativeStore {
                     Err(ReloadError::Version) => {
                         *incompatible += 1;
                         refusals.insert(row.id, Poison::BinaryVersion);
-                        crate::warn!("A7 STORE_VERSION prog={:016x} found=DSA7B002 expected=DSA7B003", row.id);
+                        crate::warn!("{}", version_warning(row.id, folder.older_version(row.id, program.ps.is_some())));
                     }
                     Err(ReloadError::Incompatible) => *incompatible += 1,
                     Err(error) => {
@@ -470,6 +470,11 @@ impl NativeStore {
             Err(vk::Result::ERROR_INITIALIZATION_FAILED)
         })
     }
+}
+
+/// The warning for a pair whose binary was refused by version: names the envelope found.
+fn version_warning(id: u64, found: &str) -> String {
+    format!("A7 STORE_VERSION prog={id:016x} found={found} expected={}", super::binary_magic_name())
 }
 
 /// One stage's saved facts, as the loader holds them.
@@ -658,6 +663,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_version_warning_names_the_envelope_found() {
+        assert_eq!(version_warning(7, "DSA7B002"), "A7 STORE_VERSION prog=0000000000000007 found=DSA7B002 expected=DSA7B004");
+        assert_eq!(version_warning(7, "DSA7B003"), "A7 STORE_VERSION prog=0000000000000007 found=DSA7B003 expected=DSA7B004");
+        assert_eq!(super::super::binary_magic_name(), "DSA7B004");
+        // The name comes from the file itself.
+        let dir = super::super::tests::Temp::new();
+        for (magic, name) in [(b"DSA7B002", "DSA7B002"), (b"DSA7B003", "DSA7B003"), (b"DSA7B004", "unknown"), (b"garbage!", "unknown")] {
+            let path = dir.0.join("file.bin");
+            std::fs::write(&path, [&magic[..], &[0u8; 8]].concat()).unwrap();
+            assert_eq!(super::super::older_magic(&path), name);
+        }
+        assert_eq!(super::super::older_magic(&dir.0.join("missing.bin")), "unknown");
+        std::fs::write(dir.0.join("short.bin"), b"DSA7").unwrap();
+        assert_eq!(super::super::older_magic(&dir.0.join("short.bin")), "unknown");
+    }
+
     /// A real translation of `code` as a vertex stage with a push constant offset, its recipe
     /// from the store's own projection, and the saved write bits. Shared by the lowering tests.
     fn projected(code: &[u32], user: u16) -> (shaders::Prepared, Vec<RecipeRow>, Vec<ResourceWriteBits>) {
@@ -824,8 +846,10 @@ mod tests {
                         Ok(_) => lowered += 1,
                         Err(_) => refused += 1,
                     }
-                    println!("A7 P3A_STAGE family={family} prog={:016x} stage={name} rows={} lowering={}", row.id, expected.len(),
-                        result.as_ref().map_or_else(|refusal| refusal.name().to_owned(), |stage| format!("ok dwords={} descriptors={} write_slots={:?}", stage.dwords, stage.descriptors, stage.write_slots)));
+                    // The saved Stores row, read from the rows themselves (a refused lowering has none).
+                    let stores = recipe::stores(expected).map_or_else(|| "?".to_owned(), |(kinds, _)| format!("{:x}", kinds.0));
+                    println!("A7 P3A_STAGE family={family} prog={:016x} stage={name} rows={} stores={stores} lowering={}", row.id, expected.len(),
+                        result.as_ref().map_or_else(|refusal| refusal.name().to_owned(), |stage| format!("ok dwords={} descriptors={} write_slots={:?} bound_slots={:?}", stage.dwords, stage.descriptors, stage.write_slots, stage.bound_slots)));
                     for binding in expected.iter().filter(|row| row.op == recipe::RecipeOp::Binding) {
                         println!("A7 P3A_BINDING prog={:016x} stage={name} kind={} slot={} resource={} count={}", row.id, binding.flags, binding.a, binding.b, binding.c);
                     }

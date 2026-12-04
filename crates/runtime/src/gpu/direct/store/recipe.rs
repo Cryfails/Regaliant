@@ -1,5 +1,6 @@
 //! The symbolic CPU inputs carried by a native driver stage.
 
+use super::kinds::{self, StoreKinds};
 use super::{Binding, Bytes, MAX_CODE_WORDS, StageRecord, put_u32};
 use crate::gpu::shaders::Translated;
 use ash::vk;
@@ -35,13 +36,14 @@ pub enum RecipeOp {
     PointerLow,
     PointerHigh,
     Binding,
+    Stores,
 }
 
 impl RecipeOp {
     fn read(tag: u16) -> Option<Self> {
         use RecipeOp::*;
         [Stage, Sgpr, UserPointer, PcPointer, MemoryPointer, Load, Resource, UserWord,
-            Constant, MemoryWord, PointerLow, PointerHigh, Binding]
+            Constant, MemoryWord, PointerLow, PointerHigh, Binding, Stores]
             .get(usize::from(tag.checked_sub(1)?)).copied()
     }
 
@@ -62,6 +64,8 @@ impl RecipeOp {
 /// Resource words follow in descriptor order, with pointer row/value in a and
 /// offset/bias in b. Binding: flags = kind (including compare sampler),
 /// a = slot, b = original resource index, c = descriptor count.
+/// Stores (always the last row of a stage, one per stage): flags = 0, a = the store kinds mask
+/// (`kinds`), b = instructions scanned (at least one), c = the classifier version (`kinds::VERSION`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RecipeRow {
@@ -253,6 +257,9 @@ pub(super) fn project(t: &Translated, record: &StageRecord, layout: &[Binding]) 
         if index >= plan.resources.len() { return Err(INVALID); }
         p.add(RecipeOp::Binding, kind, output.binding, index as u32, count)?;
     }
+    // The same words the translator decoded (`Sources::check` translates `record.code`).
+    let (stores, scanned) = kinds::scan(&record.code)?;
+    p.add(RecipeOp::Stores, 0, stores.0, scanned, kinds::VERSION)?;
     let dwords = tr::sgpr_data_dwords(plan);
     if dwords > u32::from(u16::MAX) { return Err(CAP); }
     p.rows[0].b = p.users;
@@ -267,7 +274,7 @@ pub(super) fn project(t: &Translated, record: &StageRecord, layout: &[Binding]) 
 pub(super) fn validate(rows: &[RecipeRow], spec: &Spec, record: &StageRecord, layout: &[Binding]) -> Result<(), &'static str> {
     use RecipeOp::*;
     if !supported(spec) { return Err(MODE); }
-    let [head, sgpr, rest @ ..] = rows else { return Err(INVALID) };
+    let [head, sgpr, rest @ .., tail] = rows else { return Err(INVALID) };
     let stage = stage_flag(spec.stage)?;
     let user_count = u32::from(spec.user_sgprs);
     if head.op != Stage || head.flags != stage as u16 | u16::from(spec.sgpr_ubo) << 8
@@ -276,6 +283,12 @@ pub(super) fn validate(rows: &[RecipeRow], spec: &Spec, record: &StageRecord, la
         || sgpr.op != Sgpr || sgpr.flags > 1 || sgpr.b != spec.sgpr_pc.unwrap_or(NONE)
         || (sgpr.flags == 1 && (!matches!(spec.sgpr_ubo, 1 | 3) || sgpr.b != NONE))
     {
+        return Err(INVALID);
+    }
+    // The Stores row closes every stage: no other flags, only bits this build names, one or more
+    // instructions. Its version (`c`) is not checked here: a record of another classifier version
+    // lowers as unknown (`plan::lower_stage`).
+    if tail.op != Stores || tail.flags != 0 || tail.a & !kinds::KNOWN != 0 || tail.b == 0 {
         return Err(INVALID);
     }
     let mut expected = layout.iter().filter(|row| row.stages == stage);
@@ -341,6 +354,14 @@ pub(super) fn validate(rows: &[RecipeRow], spec: &Spec, record: &StageRecord, la
     Ok(())
 }
 
+/// The store kinds and instruction count a stage's closing Stores row saves, when the row is there
+/// and made by this classifier version. None: no such row, or another version: unknown.
+pub(in crate::gpu::native_pass) fn stores(rows: &[RecipeRow]) -> Option<(StoreKinds, u32)> {
+    let tail = rows.last()?;
+    (tail.op == RecipeOp::Stores && tail.flags == 0 && tail.a & !kinds::KNOWN == 0 && tail.b != 0
+        && tail.c == kinds::VERSION).then_some((StoreKinds(tail.a), tail.b))
+}
+
 pub(super) fn write(out: &mut Vec<u8>, rows: &[RecipeRow]) -> Result<(), &'static str> {
     if !(2..=MAX_ROWS).contains(&rows.len()) { return Err(CAP); }
     put_u32(out, rows.len() as u32);
@@ -363,4 +384,65 @@ pub(super) fn read(input: &mut Bytes<'_>) -> Result<Vec<RecipeRow>, String> {
         rows.push(RecipeRow { op, flags: (tag >> 16) as u16, a: bytes.u32()?, b: bytes.u32()?, c: bytes.u32()? });
     }
     Ok(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu::{exec, shaders};
+
+    /// The sample stage (a lone `s_endpgm`), its projected rows and what validation needs.
+    fn fixture() -> (Vec<RecipeRow>, Spec, StageRecord, Vec<Binding>) {
+        let mut program = super::super::tests::sample();
+        program.vs.write_bits = Some(Vec::new());
+        let spec = program.vs.key_spec().unwrap();
+        let t = shaders::translate_code_unkept(&program.vs.code, program.vs.code_hash, spec.clone()).unwrap();
+        let (_, _, bindings) = exec::draw::a7_layout(&t, None, program.push);
+        let rows = project(&t, &program.vs, &bindings).unwrap();
+        (rows, spec, program.vs, bindings)
+    }
+
+    #[test]
+    fn every_stage_closes_with_one_stores_row() {
+        let (rows, spec, record, bindings) = fixture();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[2], RecipeRow { op: RecipeOp::Stores, flags: 0, a: 0, b: 1, c: kinds::VERSION });
+        assert_eq!(stores(&rows), Some((StoreKinds(0), 1)));
+        assert_eq!(validate(&rows, &spec, &record, &bindings), Ok(()));
+        // The row survives the file form.
+        let mut bytes = Vec::new();
+        write(&mut bytes, &rows).unwrap();
+        assert_eq!(read(&mut Bytes(&bytes)).unwrap(), rows);
+    }
+
+    #[test]
+    fn a_bad_or_missing_stores_row_is_recipe_invalid() {
+        let (rows, spec, record, bindings) = fixture();
+        let check = |rows: &[RecipeRow]| validate(rows, &spec, &record, &bindings);
+        assert_eq!(check(&rows[..2]), Err(INVALID), "a missing tail");
+        assert_eq!(check(&rows[..1]), Err(INVALID));
+        let edit = |change: &dyn Fn(&mut RecipeRow)| {
+            let mut edited = rows.clone();
+            change(edited.last_mut().unwrap());
+            edited
+        };
+        assert_eq!(check(&edit(&|row| row.op = RecipeOp::Constant)), Err(INVALID), "a wrong tail op");
+        assert_eq!(check(&edit(&|row| row.op = RecipeOp::Binding)), Err(INVALID), "a binding row as the tail");
+        for bit in [11, 12, 15, 19, 31] {
+            assert_eq!(check(&edit(&|row| row.a |= 1 << bit)), Err(INVALID), "an unknown bit {bit}");
+        }
+        assert_eq!(check(&edit(&|row| row.flags = 1)), Err(INVALID), "flags on the tail");
+        assert_eq!(check(&edit(&|row| row.b = 0)), Err(INVALID), "no instructions scanned");
+        // A Stores row anywhere but last is not a body row.
+        let mut middle = rows.clone();
+        middle.insert(2, rows[2]);
+        assert_eq!(check(&middle), Err(INVALID));
+        // Every named bit, and another classifier version, still validate.
+        assert_eq!(check(&edit(&|row| row.a = kinds::KNOWN)), Ok(()));
+        let other = edit(&|row| row.c = kinds::VERSION + 1);
+        assert_eq!(check(&other), Ok(()));
+        assert_eq!(stores(&other), None, "another version reads as unknown");
+        assert_eq!(stores(&edit(&|row| row.a = 1 << 11)), None);
+        assert_eq!(stores(&[]), None);
+    }
 }

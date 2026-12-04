@@ -182,7 +182,12 @@ fn stamp_armed_k2_rows_equal_off() {
             stop();
         }
         assert_eq!(reports[0], reports[1], "arming the stamp changes only the clip rows");
-        assert!(reports[0].iter().any(|line| line.starts_with("NPASS PACKET_MATCH ")));
+        // The chunk rows are in this comparison too (only largest_serial and ticks are cut from it).
+        for row in ["NPASS PACKET_MATCH ", "NPASS PACKET_POOL ", "NPASS PACKET_CHUNK ", "NPASS PACKET_CHUNK_START ",
+            "NPASS PACKET_PART ", "NPASS PACKET_NEXT ", "NPASS PACKET_SETTLE ", "NPASS PACKET_EMPTY "]
+        {
+            assert!(reports[0].iter().any(|line| line.starts_with(row)), "{row}");
+        }
     });
 }
 
@@ -196,8 +201,12 @@ fn stamp_off_rows_match_base_trunk() {
         let mut actual = Vec::new();
         for clip_image in [None, Some(true)] {
             let report = clip_check_report(f, clip_image);
+            // PACKET_POOL carries the peak chunks, the refusals and the largest walk; the PACKET_CHUNK, _CHUNK_START
+            // and _PART rows the worker chunking. The rows with a clock in them (PACKET_CALLER) are left out.
             for line in report.lines().filter(|line| ["NPASS PACKET ", "NPASS PACKET_POOL ", "NPASS PACKET_CLIP ",
-                "NPASS PACKET_VIEWPORT ", "NPASS PACKET_CHECK "].iter().any(|prefix| line.starts_with(prefix)))
+                "NPASS PACKET_VIEWPORT ", "NPASS PACKET_CHECK ", "NPASS PACKET_EMPTY ", "NPASS PACKET_MATCH ",
+                "NPASS PACKET_CHUNK ", "NPASS PACKET_CHUNK_START ", "NPASS PACKET_PART ", "NPASS PACKET_NEXT ",
+                "NPASS PACKET_SETTLE "].iter().any(|prefix| line.starts_with(prefix)))
             {
                 actual.push(format!("{clip_image:?} {line}"));
             }

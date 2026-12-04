@@ -1,0 +1,1 @@
+NPASS HANDOVER label=S epoch=1 owner=LEGACY sealed=3 hash_equal=2 handed_over=2 refused_preseal=0 refused_after_seal=1 no_seal=0 overlapping_helper=1 late_fill=0 nesting=0 unknown_replay=0 changed_after_seal=0 unsettled_legacy=0 pending=0 score_lookup_lost=0

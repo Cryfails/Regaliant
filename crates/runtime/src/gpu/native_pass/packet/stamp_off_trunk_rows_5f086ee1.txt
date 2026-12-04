@@ -1,3 +1,4 @@
+None NPASS PACKET_EMPTY label=K2 empty_caller_member=0
 None NPASS PACKET label=K2 view=unavailable walks_opened=1 walks_sealed=1 walks_fully_readable=0 walks_fully_verified=0 handed_over_readable_share=0.000000 walks_empty=0 members=2 members_sampled=2 members_readable=0 readable_share=0.000000 unmatched=0 freed_unconsumed=0 settled_equal=2 settled_different=0 pass_slot_missing=0 setup_dropped=0 caller_rva_top=0xa12ed6 walks_all_compared_equal=0 compared_set=witness_b uncompared=pass.clear.depth
 None NPASS PACKET_VIEWPORT label=K2 viewport_z_half=0 z_pair_1_0=1 z_pair_half_half=0 z_pair_other=0 z_unread=1 viewport_console_differs=0 console_walks=0 console_unread=1 first_differs_xs=0 first_differs_xo=0 first_differs_ys=0 first_differs_yo=0 first_differs_zs=0 first_differs_zo=0 label_note=command_word_check_awaiting_his_word expectation_note=viewport_from_pass_witness_expectation_only
 None NPASS PACKET_CHECK label=K2 check=preset_218 pass=0 fail=1
@@ -5,7 +6,14 @@ None NPASS PACKET_CHECK label=K2 check=raster_bytes pass=1 fail=0
 None NPASS PACKET_CHECK label=K2 check=null_colour_owners pass=1 fail=0
 None NPASS PACKET_CHECK label=K2 check=header_read pass=1 fail=0 pointer_mismatch=0 copy=0 layout=0 stage=0 partial=0 absent=1
 None NPASS PACKET_CHECK label=K2 check=root_guard consumed=0 not_consumed=2 stale=0
+None NPASS PACKET_MATCH label=K2 sealed=1 matched=1 unmatched=0 hash_equal=1 hash_different=0 handed_over=2
+None NPASS PACKET_CHUNK label=K2 walks_split=0 members_split=0 worker_stops_in_walk=0 replays_in_walk=0 chunk_steal=20 splits_in_walk=0
+None NPASS PACKET_CHUNK_START label=K2 at_start=0 q0=0 q1=0 q2=0 q3=0 split_at_start=0 split_q0=0 split_q1=0 split_q2=0 split_q3=0 main_cp=1
+None NPASS PACKET_PART label=K2 parts=1 parts_worker=0 parts_main_cp=1 members_worker=0 members_main_cp=2 m1=0 m2_4=1 m5_16=0 m17_64=0 m65_up=0 parts_at_recording_start=0 runs_cut=0 main_cp_walk_members=2
+None NPASS PACKET_NEXT label=K2 next_index_hits=1 fallbacks=0
+None NPASS PACKET_SETTLE label=K2 clusters=1 cluster_bytes=40 cluster_members=2 members_per_cluster=2
 None NPASS PACKET_POOL label=K2 view=unavailable chunks_committed=10240 chunks_peak_in_use=1 members_peak_per_walk=2 pool_refusals=0 chunks_not_returned=0 bank_bytes=134103040 largest_caller_rva=0xa12ed6 largest_serial=1 largest_attempted=2 largest_readable=0 largest_handed_over=2
+Some(true) NPASS PACKET_EMPTY label=K2 empty_caller_member=0
 Some(true) NPASS PACKET_CLIP label=K2 view=unavailable reset_emits=0 opens=0 closes=0 close_unmatched=0 window_nested=0 window_open_at_walk=0 changed_in_walk=0 witness_differs=0 image_mismatch=0 walks=1 candidate_route_covered=0 words_01=0 words_00=0 words_other=0 bit22=0
 Some(true) NPASS PACKET label=K2 view=unavailable walks_opened=1 walks_sealed=1 walks_fully_readable=0 walks_fully_verified=0 handed_over_readable_share=0.000000 walks_empty=0 members=2 members_sampled=2 members_readable=0 readable_share=0.000000 unmatched=0 freed_unconsumed=0 settled_equal=2 settled_different=0 pass_slot_missing=0 setup_dropped=0 caller_rva_top=0xa12ed6 walks_all_compared_equal=0 compared_set=witness_b uncompared=pass.clear.depth
 Some(true) NPASS PACKET_VIEWPORT label=K2 viewport_z_half=0 z_pair_1_0=1 z_pair_half_half=0 z_pair_other=0 z_unread=1 viewport_console_differs=0 console_walks=0 console_unread=1 first_differs_xs=0 first_differs_xo=0 first_differs_ys=0 first_differs_yo=0 first_differs_zs=0 first_differs_zo=0 label_note=command_word_check_awaiting_his_word expectation_note=viewport_from_pass_witness_expectation_only
@@ -14,4 +22,10 @@ Some(true) NPASS PACKET_CHECK label=K2 check=raster_bytes pass=1 fail=0
 Some(true) NPASS PACKET_CHECK label=K2 check=null_colour_owners pass=1 fail=0
 Some(true) NPASS PACKET_CHECK label=K2 check=header_read pass=1 fail=0 pointer_mismatch=0 copy=0 layout=0 stage=0 partial=0 absent=1
 Some(true) NPASS PACKET_CHECK label=K2 check=root_guard consumed=0 not_consumed=2 stale=0
+Some(true) NPASS PACKET_MATCH label=K2 sealed=1 matched=1 unmatched=0 hash_equal=1 hash_different=0 handed_over=2
+Some(true) NPASS PACKET_CHUNK label=K2 walks_split=0 members_split=0 worker_stops_in_walk=0 replays_in_walk=0 chunk_steal=20 splits_in_walk=0
+Some(true) NPASS PACKET_CHUNK_START label=K2 at_start=0 q0=0 q1=0 q2=0 q3=0 split_at_start=0 split_q0=0 split_q1=0 split_q2=0 split_q3=0 main_cp=1
+Some(true) NPASS PACKET_PART label=K2 parts=1 parts_worker=0 parts_main_cp=1 members_worker=0 members_main_cp=2 m1=0 m2_4=1 m5_16=0 m17_64=0 m65_up=0 parts_at_recording_start=0 runs_cut=0 main_cp_walk_members=2
+Some(true) NPASS PACKET_NEXT label=K2 next_index_hits=1 fallbacks=0
+Some(true) NPASS PACKET_SETTLE label=K2 clusters=1 cluster_bytes=40 cluster_members=2 members_per_cluster=2
 Some(true) NPASS PACKET_POOL label=K2 view=unavailable chunks_committed=10240 chunks_peak_in_use=1 members_peak_per_walk=2 pool_refusals=0 chunks_not_returned=0 bank_bytes=134103040 largest_caller_rva=0xa12ed6 largest_serial=2 largest_attempted=2 largest_readable=0 largest_handed_over=2

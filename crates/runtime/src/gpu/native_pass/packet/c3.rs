@@ -8,6 +8,21 @@ use crate::hle::libs::agc_cmd::{op, DS_MAGIC};
 #[allow(dead_code)] // The price join awaits production native issue timings.
 mod price;
 
+pub(super) static WINDOW: parking_lot::Mutex<Option<Arc<Score>>> = parking_lot::Mutex::new(None);
+static RETAINED_OWNERS: parking_lot::Mutex<usize> = parking_lot::Mutex::new(0);
+
+pub(super) fn retain_owner() {
+    let mut owners = RETAINED_OWNERS.lock();
+    *owners += 1;
+    ACTIVE.fetch_or(C3_RETAINED, Release);
+}
+
+pub(super) fn release_owner() {
+    let mut owners = RETAINED_OWNERS.lock();
+    *owners -= 1;
+    if *owners == 0 { ACTIVE.fetch_and(!C3_RETAINED, Release); }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::gpu::native_pass) enum Mode { Native, ForcedOld, DepthWritesOff }
 

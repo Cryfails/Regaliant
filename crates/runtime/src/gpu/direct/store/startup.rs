@@ -430,6 +430,7 @@ impl NativeStore {
         &self, interface: &Interface<'_>, vertex: Spirv<'_>,
         geometry: Option<Spirv<'_>>, fragment: Option<Spirv<'_>>,
     ) -> Option<Result<GraphicsShaders, vk::Result>> {
+        crate::gpu::native_pass::direct::counts::note_key(crate::gpu::native_pass::direct::counts::key::STORE_CACHED);
         let [layout] = interface.set_layouts else { return None };
         let ready = self.programs.get(self.by_layout.get(layout)?)?;
         let expected = ready.prepared.interface();
@@ -469,6 +470,7 @@ impl Device {
     /// hand a walk back whole before emitting any commands.
     pub(crate) fn prepared_objects_by_store_id(&self, id: &StoreId) -> Result<(u16, PreparedObjects), StoreRefusal> {
         let store = self.store.as_ref().ok_or(StoreRefusal::Disabled)?;
+        crate::gpu::native_pass::direct::counts::note_key(crate::gpu::native_pass::direct::counts::key::STORE_ID);
         store.lookup_store_id(id).map(|ready| (ready.handle, ready.prepared)).ok_or_else(|| {
             store.misses.fetch_add(1, Relaxed);
             StoreRefusal::StoreMiss

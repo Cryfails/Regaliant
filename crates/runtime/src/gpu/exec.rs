@@ -1662,6 +1662,7 @@ thread_local! {
 /// takes it from the map (`pipeuse::note`).
 #[inline]
 fn pipe_lookup(map: &Mutex<Option<HashMap<u64, PipeEntry>>>, gfx: bool, key: u64, noted: fn(u64)) -> Option<Pipe> {
+    crate::gpu::native_pass::direct::counts::legacy_key();
     let pgen = PIPES_GEN.load(Ordering::Acquire);
     let now = flip_now();
     let slot = ((key ^ gfx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - PIPE_TL_SLOTS.trailing_zeros())) as usize;
@@ -19626,6 +19627,26 @@ impl Exec {
         self.cmd_uses.set(self.cmd_uses.get().wrapping_add(1));
         self.last_cmd_line.set(std::panic::Location::caller().line());
         self.slots[self.cur].cmd
+    }
+
+    /// Native issue has already proved the same batch, rendering and
+    /// protected command capacity. Keep last_draw_end as the old draw left it.
+    pub(super) fn issue_c3_indexed(&mut self, writes: [bool; 2], record: impl FnOnce(vk::CommandBuffer)) {
+        record(self.cmd());
+        if let Some(rendering) = &mut self.rendering {
+            rendering.ds_written[0] |= writes[0];
+            rendering.ds_written[1] |= writes[1];
+        }
+    }
+
+    pub(super) fn invalidate_c3_graphics(&mut self) {
+        self.dyncache = Default::default();
+        self.delta = Default::default();
+        self.bind_reuse = None;
+        self.bind_only = None;
+        self.repeat = None;
+        self.draw_same = false;
+        self.draw_same_ctx = false;
     }
 
     /// The recording slot's shadow buffer.

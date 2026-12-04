@@ -13,6 +13,9 @@
 //! decoded and counted but not rendered yet.
 
 use crate::gpu::native_observe as obs;
+use crate::gpu::native_pass::direct::part::{
+    C3Port, Claimed, DrawShPath, Identity, NativeUses, Refusal, ShGlobals, ShSource, Stopped, base_ok, card_check, sh_writes,
+};
 use crate::hle::libs::agc_cmd::{DS_MAGIC, op, pop};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -343,6 +346,7 @@ pub struct Cp {
     num_instances: u32,
     draw_indirect_base: u64,
     dispatch_indirect_base: u64,
+    native_span: super::native_pass::direct::span::SpanRecord,
     markers: Vec<String>,
     ctx_stack: Vec<Vec<u32>>,
     /// A worker whose chunk began with a context stack (`ChunkState::stack`): its state at the
@@ -840,6 +844,7 @@ struct ParRun {
     end: u64,
     next: usize,
     run: Arc<super::par::Run>,
+    c3_handoff: Option<super::native_pass::packet::C3Handoff>,
     /// How long the main command processor waited for the workers so far.
     waited_ns: u64,
     /// The run holds flushes or cache actions (`par_event`): later CP
@@ -2249,6 +2254,132 @@ pub(super) fn is_state(op: u32) -> bool {
             | op::CONTEXT_CONTROL
             | op::SET_BASE
     )
+}
+
+/// The old indirect DRAW path was proved during preflight (`part::sh_decide`). In particular the
+/// base-argument path is unknown until its need for a CPU fallback is known.
+#[derive(Clone, Copy)]
+struct SavedDrawSh([Option<(u32, u32)>; 2]);
+
+impl SavedDrawSh {
+    fn for_member(path: Option<DrawShPath>, encoded: u32, instance_fallback: u32, words: [u32; 5]) -> Option<Self> {
+        Some(Self(sh_writes(path?, encoded, instance_fallback, words)))
+    }
+}
+
+/// The old arm's path predicates read live, in the order they test them.
+struct LiveSh<'a>(&'a Cp);
+
+impl ShSource for LiveSh<'_> {
+    #[inline(always)]
+    fn card_path(&self) -> bool { self.0.core2 || self.0.core2_rec }
+    #[inline(always)]
+    fn core2_rec(&self) -> bool { self.0.core2_rec }
+    #[inline(always)]
+    fn core2_ind(&self) -> bool { super::tune::core2_ind() != 0 }
+    #[inline(always)]
+    fn cpu_args_tune(&self) -> bool { super::tune::cpu_args_base() }
+    #[inline(always)]
+    fn capturing(&self) -> bool { super::capture::capturing() }
+    #[inline(always)]
+    fn args_check_on(&self) -> bool { super::verify::args_check_on() }
+    #[inline(always)]
+    fn drawring(&self) -> bool { super::drawring::on() }
+    #[inline(always)]
+    fn trace_args(&self) -> bool { super::exec::draw::trace_args_addr() != 0 }
+    #[inline(always)]
+    fn exec_failed(&self) -> bool { self.0.exec_failed }
+    #[inline(always)]
+    fn fe2_on(&self) -> bool { super::fe2::on() }
+    #[inline(always)]
+    fn exec_enabled(&self) -> bool { super::exec::enabled() }
+    #[inline(always)]
+    fn draw_parameters(&self) -> bool { super::vk::try_ctx().is_some_and(|c| c.draw_parameters) }
+    #[inline(always)]
+    fn cpu_args_program(&self) -> bool { super::shaders::cpu_args_program(super::shaders::ngg_addr(self.0)) }
+    #[inline(always)]
+    fn index(&self) -> (Option<u32>, u32, u64) { (self.0.index_size(), self.0.index_count, self.0.index_base) }
+}
+
+/// The native part's side of the claim: this recorder's executor and draw state.
+impl C3Port for Cp {
+    fn sh_globals(&mut self) -> ShGlobals {
+        let live = LiveSh(self);
+        ShGlobals {
+            card_path: live.card_path(), core2_rec: live.core2_rec(), core2_ind: live.core2_ind(),
+            cpu_args_tune: live.cpu_args_tune(), capturing: live.capturing(), args_check_on: live.args_check_on(),
+            drawring: live.drawring(), trace_args: live.trace_args(), exec_failed: live.exec_failed(),
+            fe2_on: live.fe2_on(), exec_enabled: live.exec_enabled(), draw_parameters: live.draw_parameters(),
+        }
+    }
+
+    fn live_location(&mut self, at: u64) -> u32 {
+        // The DRAW packet's second payload word: BASE_VTX_LOC [15:0], START_INST_LOC [31:16].
+        if valid(at + 8, 4) { unsafe { rd32(at + 8) } } else { u32::MAX }
+    }
+
+    fn claim_rendering(&mut self, uses: &NativeUses<'_>, writes: [bool; 2]) -> Result<Claimed, Stopped> {
+        let Some(mut exec) = self.exec.take() else { return Err(Stopped::Refused(Refusal::Target)) };
+        let claimed = exec.claim_native_rendering(self, uses, writes);
+        self.exec = Some(exec);
+        claimed
+    }
+
+    fn identity(&mut self) -> Identity {
+        self.exec.as_ref().map_or(Identity { batch: 0, command_buffer: 0, rendering: 0, target: 0 }, |exec| exec.native_identity())
+    }
+
+    fn apply_sh(&mut self, writes: [Option<(u32, u32)>; 2]) {
+        if self.native_span.staged() && self.native_span.issue_sh(self.cur_packet, writes) { return; }
+        self.apply_c3_sh(SavedDrawSh(writes));
+    }
+
+    fn open_span(&mut self, record: super::native_pass::direct::span::SpanRecord, at: u64) {
+        self.native_span = record;
+        self.native_span.open(at);
+    }
+
+    fn live_reg(&mut self, space: Space, index: u32) -> u32 { Cp::reg(self, space, index) }
+
+    fn span_broken(&mut self) -> bool { self.native_span.broken }
+
+    fn bound_span(&mut self, hi: u64) { self.native_span.shrink(hi); }
+
+    /// C3's half (D140): what the open span holds goes to the CP in packet order, through `set_reg` (ctx_dirty, ps_dirty,
+    /// note_high) and the index, instance and base fields. `end` closes the span and returns its record, counts kept.
+    fn hand_back(&mut self, end: bool) -> super::native_pass::direct::part::HandBack {
+        use super::native_pass::direct::{part::HandBack, span::Op};
+        let mut span = std::mem::take(&mut self.native_span);
+        let (mut writes, mut packets) = (0, 0);
+        for op in span.unapplied() {
+            match *op {
+                Op::Packet { .. } => packets += 1,
+                Op::Reg { space, index, value } => { self.set_reg(space, index, value); writes += 1 }
+                Op::IndexBase(value) => { self.index_base = value; writes += 1 }
+                Op::IndexCount(value) => { self.index_count = value; writes += 1 }
+                Op::Instances(value) => { self.num_instances = value; writes += 1 }
+                Op::DrawBase(value) => { self.draw_indirect_base = value; writes += 1 }
+                Op::DispatchBase(value) => { self.dispatch_indirect_base = value; writes += 1 }
+                Op::Draw { sh, issued: true, .. } => for (register, value) in sh.into_iter().flatten() { self.set_reg(Space::Sh, register, value); writes += 1 },
+                Op::Draw { .. } => {}
+            }
+        }
+        span.mark_applied();
+        if !end || span.hi == 0 {
+            self.native_span = span;
+            return HandBack { writes, packets, record: None };
+        }
+        span.disarm();
+        HandBack { writes, packets, record: Some(span) }
+    }
+
+    fn issue(&mut self, writes: [bool; 2], record: &mut dyn FnMut(ash::vk::CommandBuffer),
+        attach: &mut dyn FnMut(&mut Option<super::native_pass::witness::Batch>),
+    ) {
+        if let Some(exec) = self.exec.as_mut() { exec.issue_native_member(writes, record, attach); }
+    }
+
+    fn close_graphics(&mut self) { self.close_c3_graphics(); }
 }
 
 /// A command the scan ahead saw: its packet address and the preparations
@@ -3739,6 +3870,7 @@ impl Cp {
             num_instances: 1,
             draw_indirect_base: 0,
             dispatch_indirect_base: 0,
+            native_span: Default::default(),
             markers: Vec::new(),
             ctx_stack: Vec::new(),
             stack_run: false,
@@ -3882,6 +4014,7 @@ impl Cp {
     }
 
     pub fn set_chunk_state(&mut self, s: &ChunkState) {
+        if self.native_span.hi != 0 { let back = C3Port::hand_back(self, true); super::native_pass::direct::span::note_dropped(back); }
         self.repeat_ok = false;
         self.ctx_dirty = true;
         self.ps_dirty = true;
@@ -4106,6 +4239,7 @@ impl Cp {
             }
         };
         self.chunk_split = split;
+        self.span_chunk_end();
         r
     }
 
@@ -4287,8 +4421,10 @@ impl Cp {
             if command && commands >= 2 {
                 if let Some(s) = split.as_mut() {
                     if s.want(commands) {
+                        let _ = C3Port::hand_back(self, false);
                         if let Some(mid) = s.split(self.chunk_state(), cur, to, commands, self.compute) {
                             to = mid;
+                            self.native_span.note_split(mid);
                             if let Some(chunk) = &w_chunk { chunk.bound(to); }
                         }
                     }
@@ -4310,7 +4446,7 @@ impl Cp {
             if command && ((matches!(opcode, op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT) && super::compile::at_first_uses()) || (matches!(opcode, op::DRAW_INDEX_2 | op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI) && super::compile::gfx_ahead())) {
                 self.compile_ctx.set(Some((f.base, next, to, f.checked, None)));
             }
-            let flow = self.packet::<A7>(opcode, h, cur, n, &p);
+            let flow = self.packet::<A7>(opcode, h, cur, n, &p, to);
             if self.rcs_cls {
                 super::native_pass::price::packet_end(opcode, command);
                 super::core2::rcsc::pkt_post(opcode, command, super::core2::rcsc::is_draw(opcode));
@@ -6600,6 +6736,7 @@ impl Cp {
         run.native_origin = super::native_pass::span::current_origin();
         // par_plan bounds every chunk by this fetch's command buffer end.
         run.packet_origin = super::native_pass::packet::current_origin();
+        let c3_handoff = run.packet_origin.as_ref().and_then(super::native_pass::packet::WorkerCapture::c3_handoff);
         run.firsts = firsts;
         run.n = n;
         run.timed = true;
@@ -6766,7 +6903,7 @@ impl Cp {
         } else {
             None
         };
-        self.par = Some(ParRun { starts, end: run_end, next: 0, run, waited_ns: 0, sync, sig, writes: Default::default(), end_state, end_unknown, buf, sub: self.sub_index, held: held_run, unheld: None, gated: gating != 0, ev_prefix: None, cen, guard_stopped: false, guard_counted: false });
+        self.par = Some(ParRun { starts, end: run_end, next: 0, run, c3_handoff, waited_ns: 0, sync, sig, writes: Default::default(), end_state, end_unknown, buf, sub: self.sub_index, held: held_run, unheld: None, gated: gating != 0, ev_prefix: None, cen, guard_stopped: false, guard_counted: false });
         if ph {
             super::flightrec::count(super::flightrec::C_SPLIT);
         }
@@ -6784,8 +6921,9 @@ impl Cp {
         if self.main_gfx && super::flightrec::phases() != 0 {
             super::flightrec::phase(super::flightrec::PH_COLLECT);
         }
-        if self.par.as_ref().is_some_and(|p| p.held) {
-            return self.held_collect();
+        if let Some(par) = &self.par {
+            if let Some(handoff) = &par.c3_handoff { handoff.fold(); }
+            if par.held { return self.held_collect(); }
         }
         // (Its own part of the run ends here.)
         self.fe2_set_run(0, 0);
@@ -8916,16 +9054,65 @@ impl Cp {
     /// cpu_args_base`): no base-vertex word, a start-instance word among the
     /// vertex stage's user data, draw parameters, a vertex program not known
     /// to need the word on the CPU; not while a frame is captured.
+    #[inline]
     fn cpu_args_base_ok(&self, vtx_loc: u32, inst_loc: u32) -> bool {
-        const GS_USER_DATA: u32 = 0x8C;
-        super::tune::cpu_args_base()
-            && vtx_loc == 0
-            && (GS_USER_DATA..GS_USER_DATA + 32).contains(&inst_loc)
-            && !self.exec_failed
-            && !super::capture::capturing()
-            && super::exec::enabled()
-            && super::vk::try_ctx().is_some_and(|c| c.draw_parameters)
-            && !super::shaders::cpu_args_program(super::shaders::ngg_addr(self))
+        // (The predicate is `part::base_ok`, shared with the native preflight.)
+        base_ok(&LiveSh(self), vtx_loc, inst_loc)
+    }
+
+    /// Restore CP draw state after a native prefix in this command buffer.
+    /// Its register writes have already been applied member by member.
+    fn close_c3_graphics(&mut self) {
+        self.repeat_ok = false;
+        self.ctx_dirty = true;
+        self.ps_dirty = true;
+        self.same_run = 0;
+        self.last_draw_progs = (0, 0, 0);
+        if let Some(exec) = &mut self.exec { exec.invalidate_c3_graphics(); }
+    }
+
+    /// C2-W: a state packet the open native span owns is skipped here and held in the span's record.
+    /// One it does not expect hands back what the span holds, in order, and runs old with the rest.
+    /// What the old core then runs inside the range is D1's (`native_span_old`): a skipped packet never gets there.
+    fn native_span_skip(&mut self, at: u64, h: u32, private: bool) -> bool {
+        use super::native_pass::direct::span::{Op, Own, census_space};
+        if at >= self.native_span.lo && !self.native_span.broken {
+            match self.native_span.own(at, h) {
+                Own::No => {}
+                Own::Yes(index) => {
+                    // (The setters census still sees the writes: it reads the record, no guest memory, no CP state.)
+                    if let Some(census) = census_space(h).and_then(|space| self.setter_packet(space)) {
+                        for write in self.native_span.writes_of(index) {
+                            if let Op::Reg { space, index, value } = *write { census.write(space, index, value); }
+                        }
+                    }
+                    return true;
+                }
+                // The range stays open (the part ends at its next member), so the classifier sees this packet too.
+                Own::Differs => {
+                    self.native_span.break_here();
+                    let _ = C3Port::hand_back(self, false);
+                }
+            }
+        }
+        self.native_span_old(at, h, private);
+        false
+    }
+
+    /// C3: a chunk ends with a span open (a late hand-back): what it holds goes to the CP before the chunk's state is read.
+    fn span_chunk_end(&mut self) {
+        if self.native_span.hi == 0 { return; }
+        let back = C3Port::hand_back(self, true);
+        super::native_pass::direct::span::note_late(back);
+    }
+
+    /// D1: the old core runs this packet inside the range. `private` is a NOP the old core runs as a private packet.
+    fn native_span_old(&mut self, at: u64, h: u32, private: bool) { self.native_span.classify(at, h, private); }
+
+    fn apply_c3_sh(&mut self, writes: SavedDrawSh) {
+        for (register, value) in writes.0.into_iter().flatten() {
+            self.set_reg(Space::Sh, register, value);
+        }
     }
 
     /// An indexed indirect draw whose arguments the CPU read (`w`): the
@@ -10023,7 +10210,7 @@ impl Cp {
                 super::core2::rcsc::pkt_pre_serial();
                 super::native_pass::price::packet_begin(cur, n + 1, opcode, h);
             }
-            let flow = self.packet::<A7>(opcode, h, cur, n, &p);
+            let flow = self.packet::<A7>(opcode, h, cur, n, &p, limit);
             if rcs_pkt {
                 let command = command || matches!(opcode, op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI);
                 super::native_pass::price::packet_end(opcode, command);
@@ -10204,29 +10391,41 @@ impl Cp {
             && enabled()
     }
 
-    fn packet<const A7: bool>(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32) -> Flow {
+    #[inline]
+    fn packet<const A7: bool>(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32, to: u64) -> Flow {
         let gate = super::native_pass::GATE.load(Ordering::Relaxed);
         let _native = super::native_pass::witness::begin_packet(gate, opcode, at, n + 1);
-        let _packet = if opcode == op::DRAW_INDEX_INDIRECT && n == 4 {
+        use super::native_pass::packet::{BeginRoute, StopBefore};
+        let (_packet, c2_route) = if opcode == op::DRAW_INDEX_INDIRECT && n == 4 {
             super::native_pass::packet::begin_draw(at, !self.main_gfx, || self.chunk_cmds as usize)
-        } else { None };
+        } else { (None, BeginRoute::Old) };
         let a7 = Self::a7_indexed_draw::<A7>(opcode, super::native_pass::direct::capture::enabled);
-        let _capture = if a7 && _packet.is_some() {
+        let _capture = if a7 && _packet.is_some() && c2_route != BeginRoute::RetryOld {
             super::native_pass::direct::capture::CaptureScope::for_draw(at, self)
         } else { None };
+        let (c2_end, stop_before) = match c2_route {
+            BeginRoute::Old | BeginRoute::RetryOld => (0, None),
+            BeginRoute::Decide => (to, None),
+            BeginRoute::TraceStop => (to, Some(match &self.exec {
+                Some(exec) if exec.stopped => StopBefore::Stopped(exec.stop_why),
+                Some(_) => StopBefore::Clear,
+                None => StopBefore::NoExec,
+            })),
+            BeginRoute::Replay => (u64::MAX, None),
+        };
         if !obs::history(obs::group::LOWER) {
-            return self.oldcore_packet_body(gate, opcode, h, at, n, p, a7);
+            return self.oldcore_packet_body(gate, opcode, h, at, n, p, a7, c2_end, stop_before);
         }
         let kind = Self::observe_kind(opcode);
         let packet = obs::lower::packet(at, n + 1, h.into(), kind);
         if packet == 0 {
-            return self.oldcore_packet_body(gate, opcode, h, at, n, p, a7);
+            return self.oldcore_packet_body(gate, opcode, h, at, n, p, a7, c2_end, stop_before);
         }
         let _scope = obs::scope(packet);
         let shared = matches!(opcode, op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI);
         let _timing = obs::timing::Timer::begin(packet, kind, if shared { obs::U } else { 0 }, shared);
         let operands = obs::lower::Operands::new(packet);
-        let flow = self.oldcore_packet_body(gate, opcode, h, at, n, &|i| operands.read(i, p(i)), a7);
+        let flow = self.oldcore_packet_body(gate, opcode, h, at, n, &|i| operands.read(i, p(i)), a7, c2_end, stop_before);
         match flow {
             Flow::Skip(_) => obs::lower::packet_disposition(packet, kind, obs::code::disposition::CONDITIONAL),
             Flow::Chain(base, size, _) => return Flow::Chain(base, size, packet),
@@ -10237,17 +10436,26 @@ impl Cp {
     }
 
     #[inline]
-    fn oldcore_packet_body(&mut self, gate: u32, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32, a7: bool) -> Flow {
+    fn oldcore_packet_body(&mut self, gate: u32, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32,
+        a7: bool, c2_end: u64, stop_before: Option<super::native_pass::packet::StopBefore>) -> Flow
+    {
         let _w2_packet = if gate & super::native_pass::PACKET_WALKS != 0 {
             super::native_pass::rres_w2::packet(at, opcode)
         } else { None };
-        if gate & super::native_pass::OLDCORE_WALKS != 0 {
-            return super::native_pass::oldcore::packet(opcode, n, at, self.main_gfx, || self.packet_body(gate, opcode, h, at, n, p, a7));
+        if gate & super::native_pass::PACKET_WALKS != 0 && at < self.native_span.hi && self.native_span_skip(at, h, opcode == op::NOP && n >= 2 && p(0) == DS_MAGIC) { return Flow::Next; }
+        let flow = if gate & super::native_pass::OLDCORE_WALKS != 0 {
+            super::native_pass::oldcore::packet(opcode, n, at, self.main_gfx, || self.packet_body(gate, opcode, h, at, n, p, a7, c2_end))
+        } else { self.packet_body(gate, opcode, h, at, n, p, a7, c2_end) };
+        if c2_end != 0 && c2_end != u64::MAX && let Some(exec) = &self.exec && exec.stopped {
+            super::native_pass::packet::old_attempt_stopped();
+            if let Some(before) = stop_before {
+                super::native_pass::packet::trace_old_stop(before, exec.stop_why, !self.main_gfx, exec.is_deferred());
+            }
         }
-        self.packet_body(gate, opcode, h, at, n, p, a7)
+        flow
     }
 
-    fn packet_body(&mut self, gate: u32, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32, a7: bool) -> Flow {
+    fn packet_body(&mut self, gate: u32, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32, a7: bool, c2_end: u64) -> Flow {
         if super::flipw::on() {
             super::flipw::set_packet(at);
         }
@@ -10343,7 +10551,22 @@ impl Cp {
                 DRAWS.fetch_add(1, Ordering::Relaxed);
                 super::native_pass::span::count_decoded(at, n + 1, true);
                 if super::native_pass::span::fault_skip(at, n + 1) {
+                    if c2_end != 0 && c2_end != u64::MAX { super::native_pass::packet::c3_skipped(self); }
                     return Flow::Next;
+                }
+                // A replay finder has already poisoned the original proof window.
+                if c2_end == u64::MAX { return Flow::Next; }
+                if c2_end != 0 {
+                    use super::native_pass::direct::part::RuntimeRoute;
+                    match super::native_pass::packet::issue_native(at, c2_end, !self.main_gfx, (self.chunk_cmds == 0, self as &mut dyn C3Port)) {
+                        RuntimeRoute::Old => self.native_span.note_old_draw(at),
+                        RuntimeRoute::Issued => {
+                            super::native_pass::packet::c2_given_up();
+                            self.split_if_due();
+                            return Flow::Next;
+                        }
+                        _ => return Flow::Next,
+                    }
                 }
                 match opcode {
                     op::DRAW_INDIRECT => ia(IA_PK),
@@ -13189,39 +13412,10 @@ impl Cp {
     /// draw's records (`bytes` from `rec`, in the mirror) and its index buffer. Ok: the index
     /// size (0 for a non-indexed draw). Err: the sub-reason of an IndCpu give-back, nothing
     /// read; `usize::MAX`: the card path is not on.
+    #[inline]
     fn ind_card_check(&self, indexed: bool, vtx_loc: u32, inst_loc: u32, rec: u64, bytes: u64) -> Result<u32, usize> {
-        use super::core2::ind::{S_8BIT, S_DIAG, S_INDEX0, S_SGPR, S_SPAN, S_UNSUPPORTED};
-        const GS_USER_DATA: u32 = 0x8C;
-        // (A recorder takes the card path under the rule the committer does: the walk plans these
-        // draws as read on the card, so a recorder's register state must agree.)
-        if !(self.core2 || self.core2_rec) || super::tune::core2_ind() == 0 {
-            return Err(usize::MAX);
-        }
-        let inside = |a: u64, n: u64| a >= super::resident::MIRROR_BASE && a.saturating_add(n) <= super::resident::MIRROR_END;
-        if super::capture::capturing() || super::verify::args_check_on() || super::drawring::on() || super::exec::draw::trace_args_addr() != 0 {
-            return Err(S_DIAG);
-        }
-        let mut sz = 0;
-        if indexed {
-            let Some(s) = self.index_size() else { return Err(S_8BIT) };
-            if self.index_count == 0 {
-                return Err(S_INDEX0);
-            }
-            if !inside(self.index_base, self.index_count as u64 * s as u64) {
-                return Err(S_SPAN);
-            }
-            sz = s;
-        }
-        if !inside(rec, bytes) {
-            return Err(S_SPAN);
-        }
-        if !(vtx_loc == 0 && (inst_loc == 0 || (GS_USER_DATA..GS_USER_DATA + 32).contains(&inst_loc))) {
-            return Err(S_SGPR);
-        }
-        if self.exec_failed || !super::fe2::on() || !super::exec::enabled() || !super::vk::try_ctx().is_some_and(|c| c.draw_parameters) || super::shaders::cpu_args_program(super::shaders::ngg_addr(self)) {
-            return Err(S_UNSUPPORTED);
-        }
-        Ok(sz)
+        // (The predicate is `part::card_check`, shared with the native preflight.)
+        card_check(&LiveSh(self), indexed, vtx_loc, inst_loc, rec, bytes)
     }
 
     /// A recorder's indirect draw the card path refused (any reason): the piece is given back at it.
@@ -13637,6 +13831,497 @@ impl Cp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_pass_c3_collect_does_not_look_up_the_packet_origin() {
+        let (_, collect) = include_str!("cp.rs").split_once("    fn par_collect(&mut self) -> u64 {").unwrap();
+        assert!(!collect.lines().take_while(|line| *line != "    }").any(|line| line.contains("packet_origin")),
+            "an ordinary collect must use the handoff selected at run dispatch");
+    }
+
+    #[test]
+    fn native_pass_c3_sh_writes_survive_split_and_export_snapshots() {
+        let mut old = Cp::new("c3-old-fixture", false);
+        let mut native = Cp::new("c3-native-fixture", false);
+        let words = [3, 2, 9, -7i32 as u32, 0x23abb];
+        let mut check = |path, encoded, fallback, expected: [Option<(u32, u32)>; 2]| {
+            for (loc, value) in expected.into_iter().flatten() { old.set_reg(Space::Sh, loc, value); }
+            native.apply_c3_sh(SavedDrawSh::for_member(Some(path), encoded, fallback, words).unwrap());
+            let split = native.chunk_state();
+            assert!(chunk_states_equal(&split, &old.chunk_state(), &[]));
+            let mut adopted = Cp::new("c3-adopt-fixture", false);
+            adopted.set_chunk_state(&split);
+            assert!(chunk_states_equal(&adopted.chunk_state(), &old.chunk_state(), &[]));
+        };
+        check(DrawShPath::Cpu, (0x91 << 16) | 0x90, 0, [Some((0x90, words[3])), Some((0x91, words[4]))]);
+        check(DrawShPath::Cpu, 0, 0, [None, None]);
+        check(DrawShPath::Cpu, 0, 0x92, [None, Some((0x92, words[4]))]);
+        check(DrawShPath::Card, (0x93 << 16) | 0x94, 0, [None, None]);
+        check(DrawShPath::BaseInstance { fallback: false }, 0, 0x93, [None, None]);
+        check(DrawShPath::BaseInstance { fallback: true }, 0, 0x93, [None, Some((0x93, words[4]))]);
+        assert!(SavedDrawSh::for_member(None, 0, 0x97, words).is_none());
+        native.repeat_ok = true;
+        native.ctx_dirty = false;
+        native.ps_dirty = false;
+        native.same_run = 8;
+        native.last_draw_progs = (1, 2, 3);
+        native.close_c3_graphics();
+        assert!(!native.repeat_ok && native.ctx_dirty && native.ps_dirty);
+        assert_eq!((native.same_run, native.last_draw_progs), (0, (0, 0, 0)));
+        assert!(chunk_states_equal(&native.chunk_state(), &old.chunk_state(), &[]));
+    }
+
+    // T8 (SPEC-C3-T8): the state a native span owns goes back to the CP, in packet order, at a split, at part end
+    // and at a chunk edge. The old Cp `o` runs every packet and member action itself (gate 0); the native Cp `n`
+    // watches packets (`PACKET_WALKS`) with a span open. One walk: A 0x1000, S 0x1014 (SET_SH_REG: register 9 gets 77),
+    // B 0x1020, C 0x1034.
+    const T8_A: u64 = 0x1000;
+    const T8_S: u64 = 0x1014;
+    const T8_B: u64 = 0x1020;
+    const T8_C: u64 = 0x1034;
+    const T8_SET_SH: u32 = 0xC001_7600;
+
+    fn t8_pair() -> (Cp, Cp) {
+        let (mut old, mut native) = (Cp::new("c3-t8-old", false), Cp::new("c3-t8-native", false));
+        for cp in [&mut old, &mut native] { for (r, v) in [(7, 101), (8, 102), (9, 103)] { cp.set_reg(Space::Sh, r, v); } }
+        (old, native)
+    }
+
+    fn t8_feed(cp: &mut Cp, gate: u32, at: u64, header: u32, payload: &[u32]) {
+        let p = |i: u64| payload[i as usize];
+        let flow = cp.oldcore_packet_body(gate, (header >> 8) & 0xff, header, at, payload.len() as u64, &p, false, 0, None);
+        assert!(matches!(flow, Flow::Next));
+    }
+
+    fn t8_old(cp: &mut Cp, action: [Option<(u32, u32)>; 2]) {
+        for (r, v) in action.into_iter().flatten() { cp.set_reg(Space::Sh, r, v); }
+    }
+
+    fn t8_issue(cp: &mut Cp, at: u64, action: [Option<(u32, u32)>; 2]) { cp.cur_packet = at; C3Port::apply_sh(cp, action); }
+
+    fn t8_sh(cp: &Cp) -> [u32; 3] { [cp.regs.sh[7], cp.regs.sh[8], cp.regs.sh[9]] }
+
+    fn t8_same(native: &Cp, old: &Cp) {
+        let split = native.chunk_state();
+        assert!(chunk_states_equal(&split, &old.chunk_state(), &[]));
+        let mut adopted = Cp::new("c3-t8-adopt", false);
+        adopted.set_chunk_state(&split);
+        assert!(chunk_states_equal(&adopted.chunk_state(), &old.chunk_state(), &[]));
+    }
+
+    fn t8_sh_a() -> [Option<(u32, u32)>; 2] { sh_writes(DrawShPath::Cpu, (8 << 16) | 7, 0, [3, 1, 0, 11, 22]) }
+    fn t8_sh_b(fallback: bool) -> [Option<(u32, u32)>; 2] { sh_writes(DrawShPath::BaseInstance { fallback }, 0, 9, [3, 1, 0, 33, 44]) }
+    fn t8_sh_c() -> [Option<(u32, u32)>; 2] { sh_writes(DrawShPath::Cpu, (8 << 16) | 7, 0, [3, 1, 0, 55, 66]) }
+
+    /// The record of one walk: the members at `draws`, with the state packet S after the first.
+    fn t8_record(draws: &[u64], hi: u64) -> crate::gpu::native_pass::direct::span::SpanRecord {
+        use crate::gpu::native_pass::direct::span::{Op, SpanRecord};
+        let draw = |at| Op::Draw { at, sh: [None; 2], issued: false };
+        let mut ops = vec![draw(draws[0]), Op::Packet { at: T8_S, header: T8_SET_SH, len: 1 }, Op::Reg { space: Space::Sh, index: 9, value: 77 }];
+        ops.extend(draws[1..].iter().map(|&at| draw(at)));
+        SpanRecord::fixture(0, hi, ops)
+    }
+
+    /// The span opens at A on `n`; A issues on both Cps, S arrives on both. A's action and S are held on `n`.
+    fn t8_through_s(o: &mut Cp, n: &mut Cp, record: crate::gpu::native_pass::direct::span::SpanRecord) {
+        use crate::gpu::native_pass::PACKET_WALKS as WALKS;
+        n.cur_packet = T8_A;
+        C3Port::open_span(n, record, T8_A);
+        t8_old(o, t8_sh_a());
+        t8_issue(n, T8_A, t8_sh_a());
+        t8_feed(o, 0, T8_S, T8_SET_SH, &[9, 77]);
+        t8_feed(n, WALKS, T8_S, T8_SET_SH, &[9, 77]);
+    }
+
+    /// The part ends: hand-back, then the close. The CP's draw flags are as the close leaves them.
+    fn t8_end(n: &mut Cp) -> crate::gpu::native_pass::direct::part::HandBack {
+        n.repeat_ok = true;
+        n.ctx_dirty = false;
+        n.ps_dirty = false;
+        n.same_run = 8;
+        n.last_draw_progs = (1, 2, 3);
+        let back = C3Port::hand_back(n, true);
+        C3Port::close_graphics(n);
+        assert!(!n.repeat_ok && n.ctx_dirty && n.ps_dirty);
+        assert_eq!((n.same_run, n.last_draw_progs), (0, (0, 0, 0)));
+        back
+    }
+
+    #[test]
+    fn native_pass_c3_t8_owned_state_hands_back_in_order() {
+        // (`fallback: false` is the variant: B's action writes nothing.)
+        for fallback in [true, false] {
+            let (mut o, mut n) = t8_pair();
+            n.cur_packet = T8_A;
+            C3Port::open_span(&mut n, t8_record(&[T8_A, T8_B], T8_B), T8_A);
+            assert_eq!((n.native_span.lo, n.native_span.hi), (0x1014, 0x1020));
+            t8_old(&mut o, t8_sh_a());
+            t8_issue(&mut n, T8_A, t8_sh_a());
+            assert_eq!(t8_sh(&n), [101, 102, 103], "A is held");
+            assert_eq!(t8_sh(&o), [11, 22, 103]);
+            t8_feed(&mut o, 0, T8_S, T8_SET_SH, &[9, 77]);
+            t8_feed(&mut n, crate::gpu::native_pass::PACKET_WALKS, T8_S, T8_SET_SH, &[9, 77]);
+            assert_eq!(t8_sh(&o), [11, 22, 77]);
+            assert_eq!(t8_sh(&n), [101, 102, 103], "S is skipped and kept");
+            assert_eq!(n.native_span.cursor(), 3);
+            // The split at B: what the record holds goes back, the span stays open.
+            let back = C3Port::hand_back(&mut n, false);
+            assert_eq!((back.writes, back.packets), (3, 1), "fallback {fallback}: split hand-back");
+            assert!(back.record.is_none());
+            assert_eq!(n.native_span.hi, 0x1020);
+            t8_same(&n, &o);
+            // B issues; its action is held again.
+            t8_old(&mut o, t8_sh_b(fallback));
+            t8_issue(&mut n, T8_B, t8_sh_b(fallback));
+            assert_eq!(t8_sh(&n), [11, 22, 77]);
+            // The part ends.
+            let back = t8_end(&mut n);
+            assert_eq!((back.writes, back.packets), (u64::from(fallback), 0), "fallback {fallback}: end hand-back");
+            let counts = back.record.expect("the record returns at the end").take_counts();
+            assert_eq!((counts.packets_owned, counts.writes_owned, counts.sh_slots), (1, 1, 2));
+            assert_eq!((counts.old_state_in_covered, counts.old_core_in_covered, counts.differs_at_skip), (0, 0, 0));
+            assert_eq!(n.native_span.hi, 0);
+            let want = if fallback { [11, 22, 44] } else { [11, 22, 77] };
+            assert_eq!((t8_sh(&n), t8_sh(&o)), (want, want));
+            t8_same(&n, &o);
+            // Nothing is left to give back.
+            let back = C3Port::hand_back(&mut n, true);
+            assert_eq!((back.writes, back.packets), (0, 0));
+            assert!(back.record.is_none());
+            // C is fault-skipped: no call, and the states still agree.
+            t8_same(&n, &o);
+        }
+    }
+
+    #[test]
+    fn native_pass_c3_t8_differs_hands_back_first() {
+        use crate::gpu::native_pass::PACKET_WALKS as WALKS;
+        // X (SET_SH_REG [8, 55]) is not in the record: it sits where B would be, and B moves to 0x102C.
+        const X: u64 = 0x1020;
+        let (mut o, mut n) = t8_pair();
+        t8_through_s(&mut o, &mut n, t8_record(&[T8_A, 0x102C], 0x102C));
+        t8_feed(&mut o, 0, X, T8_SET_SH, &[8, 55]);
+        t8_feed(&mut n, WALKS, X, T8_SET_SH, &[8, 55]);
+        assert!(n.native_span.broken);
+        assert_eq!(n.native_span.hi, 0x102C, "the classifier saw X: the range stays open");
+        // The held writes went back before X ran: X's 55 wins register 8.
+        assert_eq!((t8_sh(&n), t8_sh(&o)), ([11, 55, 77], [11, 55, 77]));
+        // The part ends at its next member.
+        let back = t8_end(&mut n);
+        let counts = back.record.expect("the record returns at the end").take_counts();
+        assert_eq!((counts.packets_owned, counts.old_state_in_covered, counts.old_core_in_covered, counts.differs_at_skip), (1, 1, 0, 1));
+        assert_eq!(counts.first_old, Some((op::SET_SH_REG, X)));
+        // B is old on both.
+        t8_old(&mut o, t8_sh_b(true));
+        t8_old(&mut n, t8_sh_b(true));
+        assert_eq!((t8_sh(&n), t8_sh(&o)), ([11, 55, 44], [11, 55, 44]));
+        t8_same(&n, &o);
+    }
+
+    #[test]
+    fn native_pass_c3_t8_early_close_hands_back_before_old_member() {
+        // The walk holds C as well; B has issued. (A: held, S: owned, B: held.)
+        let issue_b = |o: &mut Cp, n: &mut Cp| {
+            t8_old(o, t8_sh_b(true));
+            t8_issue(n, T8_B, t8_sh_b(true));
+        };
+        let (mut o, mut n) = t8_pair();
+        t8_through_s(&mut o, &mut n, t8_record(&[T8_A, T8_B, T8_C], T8_C));
+        issue_b(&mut o, &mut n);
+        // C's recheck fails, so the part ends before it: everything issued goes back, C's slot does not.
+        let back = t8_end(&mut n);
+        assert_eq!((back.writes, back.packets), (4, 1));
+        assert_eq!(back.record.expect("the record returns at the end").take_counts().sh_slots, 2);
+        assert_eq!((t8_sh(&n), t8_sh(&o)), ([11, 22, 44], [11, 22, 44]));
+        // C is old on both.
+        t8_old(&mut o, t8_sh_c());
+        t8_old(&mut n, t8_sh_c());
+        assert_eq!((t8_sh(&n), t8_sh(&o)), ([55, 66, 44], [55, 66, 44]));
+        t8_same(&n, &o);
+
+        // A fault-skipped C: the skip hands back what is held and leaves the span open.
+        let (mut o, mut n) = t8_pair();
+        t8_through_s(&mut o, &mut n, t8_record(&[T8_A, T8_B, T8_C], T8_C));
+        issue_b(&mut o, &mut n);
+        let back = C3Port::hand_back(&mut n, false);
+        assert_eq!((back.writes, back.packets), (4, 1));
+        assert!(back.record.is_none());
+        assert_eq!(t8_sh(&n), [11, 22, 44]);
+        t8_same(&n, &o);
+        let back = t8_end(&mut n);
+        assert_eq!((back.writes, back.packets), (0, 0));
+        assert!(back.record.is_some());
+    }
+
+    #[test]
+    fn native_pass_c3_t8_chunk_edges_hand_back() {
+        use crate::gpu::native_pass::direct::span::{take_spare, take_stray};
+        let _ = take_stray();
+        let _ = take_spare();
+        // (a) A chunk ends with the span open: what it holds goes back.
+        let (mut o, mut n) = t8_pair();
+        t8_through_s(&mut o, &mut n, t8_record(&[T8_A, T8_B], T8_B));
+        assert_eq!(t8_sh(&n), [101, 102, 103]);
+        n.span_chunk_end();
+        assert_eq!(n.native_span.hi, 0);
+        assert_eq!((t8_sh(&n), t8_sh(&o)), ([11, 22, 77], [11, 22, 77]));
+        t8_same(&n, &o);
+        // (It is counted as a late hand-back: A's two writes and S's one, from one owned packet.)
+        let stray = take_stray();
+        assert_eq!((stray.late, stray.dropped, stray.writes, stray.counts.packets_owned, stray.counts.sh_slots), (1, 0, 3, 1, 1));
+        // (Its record is kept, cleared, for the recorder's next part: the late close does not drop the Vec.)
+        assert!(take_spare().is_some_and(|record| record.room() >= 3 && !record.staged()));
+
+        // (b) A state is adopted over an open span: the span's writes are given back first, then the copy wins.
+        let (mut o, mut n) = t8_pair();
+        n.cur_packet = T8_A;
+        C3Port::open_span(&mut n, t8_record(&[T8_A, T8_B], T8_B), T8_A);
+        t8_old(&mut o, t8_sh_a());
+        t8_issue(&mut n, T8_A, t8_sh_a());
+        n.set_chunk_state(&o.chunk_state());
+        assert_eq!(n.native_span.hi, 0);
+        t8_same(&n, &o);
+        let stray = take_stray();
+        assert_eq!((stray.late, stray.dropped, stray.writes, stray.counts.sh_slots), (0, 1, 2, 1));
+        assert!(take_spare().is_some_and(|record| record.room() >= 3 && !record.staged()));
+        // With no span open, a chunk end and an adopted state count nothing.
+        n.span_chunk_end();
+        n.set_chunk_state(&o.chunk_state());
+        assert_eq!(take_stray(), Default::default());
+    }
+
+    /// A packet through the old core's body, as the packet loop hands it over.
+    fn feed(cp: &mut Cp, gate: u32, at: u64, code: u32, payload: &[u32]) -> Flow {
+        let h = 3 << 30 | (payload.len() as u32 - 1) << 16 | code << 8;
+        cp.oldcore_packet_body(gate, code, h, at, payload.len() as u64, &|i| payload[i as usize], false, 0, None)
+    }
+
+    /// The state packets of a part's span, one after another from 0x1014: SH 0x90, INDEX_BASE, context 0x205.
+    const SPAN_STATE: [(u64, u32, &[u32]); 3] = [
+        (0x1014, op::SET_SH_REG, &[0x90, 7]), (0x1020, op::INDEX_BASE, &[0x2000, 0x10]), (0x102C, op::SET_CONTEXT_REG, &[0x205, 4]),
+    ];
+
+    fn span_record() -> crate::gpu::native_pass::direct::span::SpanRecord {
+        use crate::gpu::native_pass::direct::span::{Op, SpanRecord};
+        let header = |code: u32| 3 << 30 | 1 << 16 | code << 8;
+        let mut record = SpanRecord::fixture(0x1014, 0x1038, vec![
+            Op::Draw { at: 0x1000, sh: [None; 2], issued: false },
+            Op::Packet { at: 0x1014, header: header(op::SET_SH_REG), len: 1 }, Op::Reg { space: Space::Sh, index: 0x90, value: 7 },
+            Op::Packet { at: 0x1020, header: header(op::INDEX_BASE), len: 1 }, Op::IndexBase(0x10_0000_2000),
+            Op::Packet { at: 0x102C, header: header(op::SET_CONTEXT_REG), len: 1 }, Op::Reg { space: Space::Ctx, index: 0x205, value: 4 },
+            Op::Draw { at: 0x1038, sh: [None; 2], issued: false },
+        ]);
+        assert!(record.open(0x1000));
+        record
+    }
+
+    /// With C2-W unarmed (no PACKET_WALKS), and armed with no span open, no packet is skipped: the old core
+    /// executes every state packet exactly as an old-only core does.
+    #[test]
+    fn c3_span_unarmed_and_legacy_never_skip() {
+        let stream: [(u64, u32, &[u32]); 5] = [SPAN_STATE[0], SPAN_STATE[1], SPAN_STATE[2],
+            (0x1038, op::NUM_INSTANCES, &[3]), (0x103C, op::SET_BASE, &[0, 0x5000, 0])];
+        let mut old = Cp::new("span-old-fixture", false);
+        for &(at, code, payload) in &stream { feed(&mut old, 0, at, code, payload); }
+        assert_eq!(old.reg(Space::Sh, 0x90), 7);
+        for (gate, open) in [(0, true), (crate::gpu::native_pass::PACKET_WALKS, false)] {
+            let mut cp = Cp::new("span-fixture", false);
+            // (Unwatched, a record in the field is still never asked.)
+            if open { cp.native_span = span_record(); }
+            for &(at, code, payload) in &stream { assert!(matches!(feed(&mut cp, gate, at, code, payload), Flow::Next)); }
+            assert!(chunk_states_equal(&cp.chunk_state(), &old.chunk_state(), &[]), "gate {gate:#x}");
+            let counts = cp.native_span.take_counts();
+            assert_eq!((counts.packets_owned, counts.old_state_in_covered, counts.old_core_in_covered), (0, 0, 0), "nothing is counted");
+        }
+        // Armed with a span open, a packet outside its range runs old: before `lo` and from `hi` on.
+        let mut cp = Cp::new("span-range-fixture", false);
+        cp.native_span = span_record();
+        for &(at, code, payload) in &[(0x1008u64, op::SET_SH_REG, &[0x90u32, 7][..]), (0x1038, op::SET_SH_REG, &[0x91, 8][..]), (0x2000, op::NUM_INSTANCES, &[3][..])] {
+            feed(&mut cp, crate::gpu::native_pass::PACKET_WALKS, at, code, payload);
+        }
+        assert_eq!((cp.reg(Space::Sh, 0x90), cp.reg(Space::Sh, 0x91), cp.num_instances()), (7, 8, 3));
+        assert_eq!(cp.native_span.take_counts().packets_owned, 0);
+    }
+
+    /// Inside an open span the old core skips the part's state packets and holds their writes, in order,
+    /// with the SH slots of issued members; the registers wait for hand-back. A packet the record does not
+    /// expect, and everything after it, runs old, counted as old-core state.
+    #[test]
+    fn c3_span_skip_holds_old_state_until_hand_back() {
+        use crate::gpu::native_pass::PACKET_WALKS as WALKS;
+        use crate::gpu::native_pass::direct::span::Op;
+        let mut cp = Cp::new("span-skip-fixture", false);
+        cp.native_span = span_record();
+        // The first member issues: its SH action is the record's, not the CP's.
+        cp.cur_packet = 0x1000;
+        C3Port::apply_sh(&mut cp, [Some((0x91, 5)), None]);
+        assert_eq!(cp.reg(Space::Sh, 0x91), 0);
+        for &(at, code, payload) in &SPAN_STATE { assert!(matches!(feed(&mut cp, WALKS, at, code, payload), Flow::Next)); }
+        // Nothing reached the CP.
+        let untouched = Cp::new("span-untouched", false);
+        assert!(chunk_states_equal(&cp.chunk_state(), &untouched.chunk_state(), &[]));
+        assert_eq!((cp.reg(Space::Sh, 0x90), cp.reg(Space::Ctx, 0x205), cp.index_base), (0, 0, 0));
+        // What hand-back gives the CP, in order: the issued SH action and the three packets' writes.
+        let given: Vec<_> = cp.native_span.unapplied().iter().filter_map(|op| match *op {
+            Op::Draw { sh, issued: true, .. } => Some(format!("sh {sh:?}")),
+            Op::Reg { space, index, value } => Some(format!("{space:?} {index:#x}={value}")),
+            Op::IndexBase(base) => Some(format!("index_base {base:#x}")),
+            _ => None,
+        }).collect();
+        assert_eq!(given, ["sh [Some((145, 5)), None]", "Sh 0x90=7", "index_base 0x1000002000", "Ctx 0x205=4"]);
+        // A packet that is not state is the old core's: counted as an old-core command, never skipped.
+        feed(&mut cp, WALKS, 0x1030, op::PFP_SYNC_ME, &[0]);
+        feed(&mut cp, WALKS, 0x1034, op::NOP, &[1]);
+        let counts = cp.native_span.take_counts();
+        assert_eq!((counts.packets_owned, counts.writes_owned, counts.sh_slots, counts.old_state_in_covered, counts.old_core_in_covered), (3, 3, 1, 0, 1));
+        assert_eq!(counts.first_old, Some((op::PFP_SYNC_ME, 0x1030)));
+        assert!(!C3Port::span_broken(&mut cp));
+
+        // A packet that is not the one expected: it runs old, in order, and so does every state packet after it.
+        let mut cp = Cp::new("span-differs-fixture", false);
+        cp.native_span = span_record();
+        feed(&mut cp, WALKS, 0x1014, op::SET_SH_REG, &[0x90, 7, 8]);
+        assert!(C3Port::span_broken(&mut cp));
+        assert_eq!((cp.reg(Space::Sh, 0x90), cp.reg(Space::Sh, 0x91)), (7, 8));
+        feed(&mut cp, WALKS, 0x1020, op::INDEX_BASE, &[0x2000, 0x10]);
+        assert_eq!(cp.index_base, 0x10_0000_2000);
+        let counts = cp.native_span.take_counts();
+        assert_eq!((counts.packets_owned, counts.old_state_in_covered, counts.differs_at_skip), (0, 2, 1));
+        assert_eq!(counts.first_old, Some((op::SET_SH_REG, 0x1014)));
+        // A broken span takes no SH action from the part.
+        cp.cur_packet = 0x1038;
+        C3Port::apply_sh(&mut cp, [Some((0x92, 9)), None]);
+        assert_eq!(cp.reg(Space::Sh, 0x92), 9);
+    }
+
+    /// D1: what the old core runs inside the open range is counted by class, and the first one is named. The
+    /// classifier runs on the skip's false path, in the same line that skips; a packet outside `[lo, hi)` is not asked.
+    #[test]
+    fn c3_span_classifier_counts_what_the_old_core_runs_inside_the_range() {
+        use crate::gpu::native_pass::PACKET_WALKS as WALKS;
+        let mut cp = Cp::new("span-classify-fixture", false);
+        cp.native_span = span_record();
+        // A plain NOP and a member's DRAW are not counted; an unowned state packet, a clear and a pair load are state.
+        feed(&mut cp, WALKS, 0x1030, op::NOP, &[1]);
+        feed(&mut cp, WALKS, 0x1031, op::LOAD_SH_REG_INDEX, &[0, 0, 0]);
+        let counts = cp.native_span.take_counts();
+        assert_eq!((counts.old_state_in_covered, counts.old_core_in_covered, counts.first_old), (1, 0, Some((op::LOAD_SH_REG_INDEX, 0x1031))));
+        feed(&mut cp, WALKS, 0x1032, op::CLEAR_STATE, &[0]);
+        feed(&mut cp, WALKS, 0x1033, op::PFP_SYNC_ME, &[0]);
+        // A private NOP is the old core's command: the call sees it through the skip line's `private` flag.
+        let private = 3 << 30 | 2 << 16 | op::NOP << 8;
+        cp.native_span_old(0x1034, private, true);
+        cp.native_span_old(0x1035, private, false);
+        let counts = cp.native_span.take_counts();
+        assert_eq!((counts.old_state_in_covered, counts.old_core_in_covered, counts.first_old), (1, 2, Some((op::CLEAR_STATE, 0x1032))));
+        // From `hi` on, and before `lo`, the line never asks.
+        feed(&mut cp, WALKS, 0x1038, op::CLEAR_STATE, &[0]);
+        feed(&mut cp, WALKS, 0x1008, op::PFP_SYNC_ME, &[0]);
+        // A DRAW in range that took the old route counts; a split whose helper starts inside the range counts.
+        cp.native_span.note_old_draw(0x1020);
+        cp.native_span.note_split(0x1030);
+        let counts = cp.native_span.take_counts();
+        assert_eq!((counts.old_state_in_covered, counts.old_core_in_covered, counts.helper_in_covered), (0, 1, 1));
+        // Unwatched: the line is not taken, so nothing is counted.
+        feed(&mut cp, 0, 0x1030, op::PFP_SYNC_ME, &[0]);
+        assert_eq!(cp.native_span.take_counts(), Default::default());
+        // A shrink ends the range at the last member that stays.
+        C3Port::bound_span(&mut cp, 0x1020);
+        feed(&mut cp, WALKS, 0x1030, op::PFP_SYNC_ME, &[0]);
+        assert_eq!(cp.native_span.take_counts().old_core_in_covered, 0);
+    }
+
+    /// Each path of the old indirect DRAW arm's SH decision, from sealed data: the action it saves,
+    /// applied to a Cp, leaves the SH registers, split snapshot and export snapshot the old arm leaves.
+    #[test]
+    fn native_pass_c3_sh_action_matches_old_arm() {
+        use crate::gpu::native_pass::direct::part::{ProgramFacts, ShMember, ShStop, sh_decide};
+        use crate::gpu::resident::MIRROR_BASE;
+        let words = [4, 2, 3, -7i32 as u32, 0x23abb];
+        let on = ShGlobals { card_path: true, core2_ind: true, cpu_args_tune: true, fe2_on: true, exec_enabled: true, draw_parameters: true, ..Default::default() };
+        let off = ShGlobals { card_path: false, ..on };
+        let facts = |cpu_args, uses_base_word| ProgramFacts { cpu_args, uses_base_word };
+        let member = |inst_loc, bits, count, index_base| ShMember { record: words, rec_addr: MIRROR_BASE + 0x1000, index: (index_base, count, bits), inst_loc };
+        let (mirror, outside) = (MIRROR_BASE + 0x2000, 0x1000);
+        type Decided = Result<[Option<(u32, u32)>; 2], ShStop>;
+        let cases: Vec<(&str, ShGlobals, ProgramFacts, ShMember, Decided)> = vec![
+            ("card", on, facts(Some(false), None), member(0x90, 16, 100, mirror), Ok([None, None])),
+            ("card, program unknown", on, ProgramFacts::UNKNOWN, member(0x90, 16, 100, mirror), Err(ShStop::Unknown)),
+            ("card refused by a cpu-args program: the CPU writes", on, facts(Some(true), None), member(0x90, 16, 100, mirror), Ok([None, Some((0x90, words[4]))])),
+            ("a recorder stops on a refused card draw", ShGlobals { core2_rec: true, ..on }, facts(Some(true), None), member(0x90, 16, 100, mirror), Err(ShStop::Unknown)),
+            ("base instance, no fallback", off, facts(Some(false), Some(false)), member(0x90, 16, 100, mirror), Ok([None, None])),
+            ("base instance, fallback", off, facts(Some(false), Some(true)), member(0x90, 16, 100, mirror), Err(ShStop::Unknown)),
+            ("base instance, word use unknown", off, facts(Some(false), None), member(0x90, 16, 100, mirror), Err(ShStop::Unknown)),
+            ("cpu, base tune off", ShGlobals { cpu_args_tune: false, ..off }, ProgramFacts::UNKNOWN, member(0x91, 16, 100, mirror), Ok([None, Some((0x91, words[4]))])),
+            ("cpu, no instance location", ShGlobals { cpu_args_tune: false, ..off }, ProgramFacts::UNKNOWN, member(0, 16, 100, mirror), Ok([None, None])),
+            ("cpu, location out of range", off, ProgramFacts::UNKNOWN, member(0xb0, 16, 100, mirror), Ok([None, Some((0xb0, words[4]))])),
+            ("cpu, capturing", ShGlobals { capturing: true, ..on }, ProgramFacts::UNKNOWN, member(0x90, 16, 100, mirror), Ok([None, Some((0x90, words[4]))])),
+            ("cpu, index outside the mirror", on, facts(Some(false), Some(false)), member(0x90, 16, 100, outside), Ok([None, None])),
+            ("8-bit index", off, ProgramFacts::UNKNOWN, member(0x90, 8, 100, mirror), Err(ShStop::IndexBounds)),
+            ("past the buffer", off, ProgramFacts::UNKNOWN, member(0x90, 16, 6, mirror), Err(ShStop::IndexBounds)),
+        ];
+        let mut old = Cp::new("c3-old-arm-fixture", false);
+        let mut native = Cp::new("c3-native-arm-fixture", false);
+        for (name, globals, facts, member, expected) in cases {
+            let decided = sh_decide(&globals, facts, &member);
+            assert_eq!(decided, expected, "{name}");
+            let Ok(action) = decided else { continue };
+            // The old arm writes the location registers its CPU path names, nothing else.
+            for (location, value) in action.into_iter().flatten() { old.set_reg(Space::Sh, location, value); }
+            native.apply_c3_sh(SavedDrawSh(action));
+            let split = native.chunk_state();
+            assert!(chunk_states_equal(&split, &old.chunk_state(), &[]), "{name}");
+            let mut adopted = Cp::new("c3-adopt-arm-fixture", false);
+            adopted.set_chunk_state(&split);
+            assert!(chunk_states_equal(&adopted.chunk_state(), &old.chunk_state(), &[]), "{name}");
+        }
+    }
+
+    /// The native decision and the old arm's live predicates are one source: on a Cp, for every
+    /// location and index state, the decision from sealed data equals what the old arm's own
+    /// predicates give when read live.
+    #[test]
+    fn native_pass_c3_sh_decision_agrees_with_the_live_predicates() {
+        use crate::gpu::native_pass::direct::part::{ProgramFacts, ShMember, ShStop, sh_decide, sh_writes};
+        use crate::gpu::resident::MIRROR_BASE;
+        let words = [4, 2, 3, -7i32 as u32, 0x23abb];
+        let mut cp = Cp::new("c3-live-predicates-fixture", false);
+        cp.index_base = MIRROR_BASE + 0x2000;
+        for (index_type, index_count) in [(0, 100), (1, 100), (2, 100), (0, 6), (1, 0)] {
+            cp.set_reg(Space::Uc, crate::hle::libs::agc_cmd::REG_VGT_INDEX_TYPE, index_type);
+            cp.index_count = index_count;
+            for inst_loc in [0, 0x8c, 0x90, 0xab, 0xac] {
+                let member = ShMember { record: words, rec_addr: MIRROR_BASE + 0x1000,
+                    index: (cp.index_base, index_count, 8 * cp.index_size().unwrap_or(1)), inst_loc };
+                let program = crate::gpu::shaders::cpu_args_program(crate::gpu::shaders::ngg_addr(&cp));
+                let globals = C3Port::sh_globals(&mut cp);
+                let decided = sh_decide(&globals, ProgramFacts { cpu_args: Some(program), uses_base_word: Some(false) }, &member);
+                let live = if cp.ind_card_check(true, 0, inst_loc, member.rec_addr, 20).is_ok() {
+                    Ok([None, None])
+                } else if cp.core2_rec && globals.core2_ind {
+                    Err(ShStop::Unknown)
+                } else if cp.index_args_past(&words) || cp.index_size().is_none() {
+                    Err(ShStop::IndexBounds)
+                } else if cp.cpu_args_base_ok(0, inst_loc) {
+                    Ok([None, None])
+                } else {
+                    Ok(sh_writes(DrawShPath::Cpu, 0, inst_loc, words))
+                };
+                assert_eq!(decided, live, "index type {index_type} count {index_count} location {inst_loc:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn native_pass_c3_issue_records_through_cmd_and_keeps_last_draw_end() {
+        let (_, rest) = include_str!("exec.rs").split_once("    pub(super) fn issue_c3_indexed(").unwrap();
+        let body = rest.lines().take_while(|line| *line != "    }").collect::<Vec<_>>().join("\n");
+        assert!(body.contains("record(self.cmd())"), "the native issue must take its command buffer through cmd()");
+        assert!(!body.contains("last_draw_end"), "the native issue must leave last_draw_end as the old draw left it");
+        let (_, rest) = include_str!("exec.rs").split_once("    pub(super) fn invalidate_c3_graphics(").unwrap();
+        let body = rest.lines().take_while(|line| *line != "    }").collect::<Vec<_>>().join("\n");
+        assert!(!body.contains("self.cmd()") && !body.contains("cmd_uses"), "the close records no command");
+    }
 
     #[test]
     fn a7_indexed_draw_checks_capture_only_on_the_armed_path() {

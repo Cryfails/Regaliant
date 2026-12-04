@@ -58,6 +58,7 @@ impl Registrations {
     }
 
     fn get(&self, address: u64) -> Option<(u64, StageStamp)> {
+        super::counts::note_key(super::counts::key::SHADER_ADDRESS);
         let result = self.addresses.find_unmetered(address, mix(address)).ok()
             .and_then(|head| head.load(Acquire).checked_sub(1))
             .and_then(|index| self.versions[index].get().copied());
@@ -121,6 +122,7 @@ impl Pairs {
     fn new(size: usize) -> Self { Self { entries: Table::new(size), misses: AtomicU64::new(0) } }
 
     fn resolve(&self, pair: Pair, lookup: impl FnOnce() -> Resolved) -> Resolved {
+        super::counts::note_key(super::counts::key::STORE_PAIR);
         let [vertex, pixel] = pair.generations;
         let hash = mix(vertex ^ pixel.rotate_left(17));
         if let Ok(result) = self.entries.find_unmetered(pair, hash) { return *result; }

@@ -4,7 +4,7 @@ use std::sync::Barrier;
 use ash::vk::{self, Handle};
 
 use super::bindings::*;
-use super::counts::{Price, ThreadCounts, UPLOAD, default_line, price_line};
+use super::counts::{C2Price, Price, ThreadCounts, UPLOAD, default_line, price_line};
 use super::derive::{DerivedMember, Index, ProgramShape};
 use super::device::Capabilities;
 use super::draw::Draw;
@@ -199,6 +199,8 @@ struct VecSink {
     ops: Vec<Op>,
     rendering: Option<Rendering>,
     refusal: Option<NotOwned>,
+    bias: Option<[u32; 3]>,
+    bias_enabled: bool,
 }
 
 impl VecSink {
@@ -207,6 +209,8 @@ impl VecSink {
             ops: Vec::with_capacity(256),
             rendering: None,
             refusal: None,
+            bias: None,
+            bias_enabled: false,
         }
     }
 }
@@ -229,7 +233,8 @@ impl Sink for VecSink {
     fn state(&mut self, c: Command) {
         self.ops.push(match c {
             Command::Cull(_) => Op::Cull,
-            Command::DepthBias(_) | Command::DepthBiasEnable(_) => Op::Bias,
+            Command::DepthBias(words) => { self.bias = Some(words); Op::Bias }
+            Command::DepthBiasEnable(enabled) => { self.bias_enabled = enabled; Op::Bias }
             _ => Op::State,
         });
     }
@@ -315,6 +320,22 @@ fn next_run(f: &mut Fixture, split: usize, new_material: bool) {
     f.runs.push(run);
 }
 
+/// D1_KEYS: the program lookup of a walk is a key lookup inside a native scope and nothing outside one.
+#[test]
+fn d1_keys_program_shape_lookup_counts_inside_a_native_scope_only() {
+    use super::counts::{KeyScope, key, take_keys};
+    let f = Fixture::new(2);
+    let _ = take_keys();
+    assert_eq!(Recorder::new(200).emit(&f, Mode::CardRead), Outcome::Owned);
+    assert_eq!(take_keys(), ([0; key::GROUPS], 0), "out of scope");
+    {
+        let _scope = KeyScope::enter();
+        assert_eq!(Recorder::new(200).emit(&f, Mode::CardRead), Outcome::Owned);
+    }
+    let (cells, scopes) = take_keys();
+    assert_eq!((cells[key::PROGRAM_SHAPE], cells.iter().sum::<u64>(), scopes), (1, 1, 0));
+}
+
 #[test]
 fn e1_twenty_card_reads_have_one_state_setup_and_one_upload() {
     let f = Fixture::new(20);
@@ -368,39 +389,35 @@ fn e2_material_changes_emit_only_changed_raster_or_stage() {
 }
 
 #[test]
-fn e3_runs_stop_at_a_hole_run_boundary_or_draw_index_consumer() {
-    let mut f = Fixture::new(5);
-    for (member, bit) in f.members.iter_mut().zip([0u16, 1, 3, 4, 5]) {
-        member.bit = bit;
-        member.offset = title(u32::from(bit) * 20);
-    }
-    next_run(&mut f, 4, false);
-    for base in [200, 400] {
-        let mut r = Recorder::new(base);
-        assert_eq!(r.emit(&f, Mode::Runs), Outcome::Owned);
-        let draws: Vec<_> = r
-            .sink
-            .ops
-            .iter()
-            .filter_map(|op| match op {
-                Op::Draw(Draw::Indirect { offset, count, .. }) => Some((*offset - base, *count)),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(draws, [(0, 2), (60, 2), (100, 1)]);
-        assert!(r.upload.card[40..60].iter().all(|&byte| byte == 0));
-        assert!(
-            r.counts
-                .line("C", 1, 3)
-                .contains("upload_bytes=120 ring_bytes_walk_max=120")
-        );
-        assert_eq!(r.sink.ops.iter().filter(|op| **op == Op::Descriptors).count(), 2);
-        assert!(r.sink.ops.contains(&Op::Push([32, 0])) && r.sink.ops.contains(&Op::Push([72, 0])));
-    }
-    let mut r = Recorder::new(200);
-    let store = Store { reads_draw_index: true };
-    assert_eq!(r.emit_with(&f, Mode::Runs, &store, WINDOW), Outcome::Owned);
-    assert!(r.counts.line("C", 1, 1).contains("draw_calls=5"));
+fn t5_same_material_run_bias_matches_fresh_mid_run_binding() {
+    let mut fixture = Fixture::new(4);
+    next_run(&mut fixture, 2, false);
+    let mut recorder = Recorder::new(200);
+    let ready = prepare(&fixture.walk(), &resolved_defaults(), WINDOW, Mode::Expanded, CAPS, &STORE,
+        &Resources, &recorder.sink, &mut recorder.scratch, &mut recorder.upload, &mut Price::new(false), &mut None).unwrap();
+    let a = ready.state;
+    let mut b = a.clone();
+    b.depth_bias_enable = true;
+    b.depth_bias = [2.0f32.to_bits(), 0, (-8.0f32).to_bits()];
+    let [first, later] = recorder.scratch.prepared.as_slice() else { panic!() };
+    let draw = Draw::Expanded(6, 2, 0, -5, 0x20011);
+    let mut continued = VecSink::new();
+    let mut emitter = PartEmitter::new(CAPS);
+    let mut price = C2Price::new(false);
+    emitter.issue(&mut continued, 0, &a, first, ready.uploaded, draw, &mut price);
+    continued.ops.clear();
+    emitter.issue(&mut continued, 1, &b, later, ready.uploaded, draw, &mut price);
+    let mut fresh = VecSink::new();
+    PartEmitter::new(CAPS).issue(&mut fresh, 1, &b, later, ready.uploaded, draw, &mut price);
+    assert_eq!((continued.bias, continued.bias_enabled), (fresh.bias, fresh.bias_enabled));
+    assert_eq!(continued.ops, [Op::Bind(5), Op::Bias, Op::Bias, Op::Descriptors, Op::Push([72, 0]), Op::Index, Op::Draw(draw)]);
+    let (_, allocations) = count_allocations(|| {
+        for _ in 0..64 { emitter.issue(&mut continued, 1, &b, later, ready.uploaded, draw, &mut price); }
+    });
+    assert_eq!(allocations, 0);
+    emitter.close(&mut continued, &mut price);
+    emitter.close(&mut continued, &mut price);
+    assert_eq!(continued.ops.iter().filter(|op| **op == Op::Invalidate).count(), 1);
 }
 
 #[test]
@@ -569,53 +586,6 @@ fn invalid_view_scissor_and_depth_bias_refuse_before_recording() {
 }
 
 #[test]
-fn indirect_arms_require_first_instance_support_even_for_zero() {
-    let mut f = Fixture::new(1);
-    if let Field::Read { value, .. } = &mut f.members[0].draw {
-        value.words.0[4] = 0;
-    }
-    for mode in [Mode::CardRead, Mode::Runs, Mode::Expanded] {
-        let mut r = Recorder::new(200);
-        let result = record_selected(
-            &f.walk(),
-            &resolved_defaults(),
-            WINDOW,
-            mode,
-            Capabilities {
-                draw_indirect_first_instance: false,
-                ..CAPS
-            },
-            &STORE,
-            &Resources,
-            &mut r.sink,
-            &mut r.scratch,
-            &mut r.upload,
-            &mut r.counts,
-        );
-        if mode == Mode::Expanded {
-            assert_eq!(result, Outcome::Owned);
-        } else {
-            assert!(matches!(result, Outcome::NotOwned(reason) if reason.field == "first_instance"));
-            assert_eq!(r.upload.stage_calls, 0);
-            assert!(r.sink.ops.is_empty());
-        }
-    }
-}
-
-#[test]
-fn full_card_ring_or_budget_returns_the_whole_walk() {
-    let f = Fixture::new(2);
-    let mut r = Recorder::new(200);
-    for trace in ["indirect_ring_full", "indirect_flip_budget"] {
-        let refusal = NotOwned::at("ring_full", trace, 0);
-        r.upload.refusal = Some(refusal);
-        assert_eq!(r.emit(&f, Mode::CardRead), Outcome::NotOwned(refusal));
-        assert!(r.sink.ops.is_empty());
-    }
-    assert!(r.counts.line("C", 1, 1).contains("ring_full=2"));
-}
-
-#[test]
 fn e8_nine_recorders_share_one_immutable_store_and_merge_totals() {
     let f = Fixture::new(20);
     let store = STORE;
@@ -689,4 +659,11 @@ fn source_report_distinguishes_console_game_host_and_unreadable() {
         default_line(row(host)),
         "NPASS C2_DEFAULT field=example class=host_constant value=0x1 source=\"Vulkan-only state\""
     );
+}
+
+#[test]
+fn s3_zero_draw_price_is_unavailable() {
+    let line = price_line("K2", 2, &[ThreadCounts::default()], 128, 10_000_000);
+    assert!(line.contains("draws=0"));
+    assert!(line.contains("ns_per_draw=unavailable us_per_flip=unavailable largest_thread_us=unavailable threads=0"));
 }

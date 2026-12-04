@@ -784,16 +784,22 @@ pub(in crate::gpu) enum BatchDisposition {
     Discarded,
 }
 
+enum C3Settlement {
+    Receipt(super::packet::c3::Receipt),
+    Retry(super::packet::c3::Retry),
+}
+
 pub(in crate::gpu) struct Batch {
     members: Vec<PendingMember>,
     terminal: AtomicBool,
     oldcore: super::oldcore::Batch,
+    c3: Vec<C3Settlement>,
 }
 
 impl Batch {
     fn empty() -> Self {
         UNSETTLED_BATCHES.fetch_add(1, Relaxed);
-        Self { members: Vec::new(), terminal: AtomicBool::new(false), oldcore: super::oldcore::Batch::default() }
+        Self { members: Vec::new(), terminal: AtomicBool::new(false), oldcore: super::oldcore::Batch::default(), c3: Vec::new() }
     }
 
     #[cfg(test)]
@@ -806,13 +812,26 @@ impl Batch {
         super::oldcore::recorded(path, |receipt| receipt.attach(&mut slot.get_or_insert_with(Self::empty).oldcore));
     }
 
+    pub(super) fn attach_c3(slot: &mut Option<Self>, receipt: super::packet::c3::Receipt) {
+        slot.get_or_insert_with(Self::empty).c3.push(C3Settlement::Receipt(receipt));
+    }
+
     pub(in crate::gpu) fn record(slot: &mut Option<Self>, value: impl FnOnce() -> DrawEvidence) {
+        use super::packet::DrawRecord;
         let mut value = Some(value);
-        let packet_draw = super::packet::lower_active().then(|| {
-            let draw = value.take().unwrap()();
-            super::packet::compare_draw(draw);
-            draw
-        });
+        let packet_draw = match super::packet::draw_record() {
+            DrawRecord::None => None,
+            DrawRecord::Compare => {
+                let draw = value.take().unwrap()();
+                if let Some(receipt) = super::packet::compare_draw(draw) { Self::attach_c3(slot, receipt); }
+                Some(draw)
+            }
+            DrawRecord::Retry(retry) => {
+                let draw = value.take().unwrap()();
+                slot.get_or_insert_with(Self::empty).c3.push(C3Settlement::Retry(retry.with_clear(draw.clear_substitution)));
+                Some(draw)
+            }
+        };
         if !recording_packets() {
             return;
         }
@@ -869,6 +888,12 @@ impl Batch {
             return;
         }
         UNSETTLED_BATCHES.fetch_sub(1, Relaxed);
+        for entry in &self.c3 {
+            match entry {
+                C3Settlement::Receipt(receipt) => receipt.settle(result),
+                C3Settlement::Retry(retry) => retry.settle(result),
+            }
+        }
         self.oldcore.settle(matches!(result, BatchDisposition::Submitted));
         let _cost = TickPair::start(Group::BatchReceipt);
         for pending in &self.members {

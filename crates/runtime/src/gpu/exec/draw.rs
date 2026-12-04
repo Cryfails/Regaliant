@@ -15,6 +15,7 @@ use crate::gpu::native_pass::rres_w2::route as w2_route;
 use crate::gpu::native_pass::oldcore::{self as old, Path as OldPath, Segment as OldSegment};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::AtomicU32;
+use crate::gpu::native_pass::direct::part::{Claimed, DsFacts, DsRegs, Identity, NativeUses, Refusal, Stopped, ds_decision};
 
 pub static DRAWN: AtomicU64 = AtomicU64::new(0);
 
@@ -519,6 +520,14 @@ fn witness_rank(
     State(state)
 }
 
+
+struct DepthUse {
+    z_write: bool,
+    s_write: bool,
+    clear_z: bool,
+    clear_s: bool,
+}
+
 pub(super) struct Rendering {
     pub colors: [Option<Target>; MAX_RT],
     pub depth: Option<Target>,
@@ -531,6 +540,13 @@ pub(super) struct Rendering {
     pub sampled: Vec<vk::Image>,
     pub ds_written: [bool; 2],
     pub ds_sampled: [bool; 2],
+    /// Made by `begin_rendering`, one more than the instance before it on this thread (a native
+    /// part's room holds its instance by it).
+    pub serial: u64,
+}
+
+thread_local! {
+    static RENDERING_SERIAL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 impl Rendering {
@@ -1197,6 +1213,7 @@ thread_local! {
 /// The pipeline key, its map key (the state hash) and push mode of stages' translations with
 /// `state` (what the draws look up).
 fn gfx_key_of(vs: StageTr, ps: Option<StageTr>, state: &GfxState) -> (GfxKey, u64, bool) {
+    crate::gpu::native_pass::direct::counts::legacy_key();
     let key = GfxKey::from_state(
         GfxStageKey { translation: vs.0.key, io_mask: vs.0.out.param_mask },
         ps.map(|p| GfxStageKey { translation: p.0.key, io_mask: p.0.out.in_mask }),
@@ -1290,6 +1307,7 @@ pub static GFX_FLIGHT_WAITS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 pub static GFX_FIRST_USES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 fn gfx_known(hkey: u64) -> bool {
+    crate::gpu::native_pass::direct::counts::legacy_key();
     gfx_pipe(hkey).is_some() || GFX_FLIGHTS.lock().as_ref().is_some_and(|m| m.contains_key(&hkey))
 }
 
@@ -1359,6 +1377,19 @@ impl GfxRegs {
     }
 }
 
+/// The depth decision of a draw with these registers and the format `gfx_key_ahead` inferred for them (C2W.24: the
+/// one decision, `DsRegs::facts`, that `draw_inner_body` and the native part use). `GfxRegs` holds no DB_SHADER_CONTROL,
+/// so it passes 0 and no tune: the outputs the prediction uses (tests, write marks, clears) do not read them
+/// (`s_write` reads the write mask bits 16 to 23, which the tune never touches). Pure.
+fn ahead_depth_facts(g: &GfxRegs, dformat: Option<vk::Format>) -> DsFacts {
+    DsRegs {
+        depth_aspect: dformat.is_some_and(|f| images::aspects(f).contains(vk::ImageAspectFlags::DEPTH)),
+        stencil_aspect: dformat.is_some_and(images::has_stencil),
+        zinfo: g.zinfo, dctl: g.dctl, db_render: g.db_render, sctl: g.sctl, refm: g.refm, refm_bf: g.refm_bf,
+        shader_control: 0, export_tune: false,
+    }.facts()
+}
+
 /// The pipeline key, its cache hash (with the push-descriptor mode) and the mode of a draw with
 /// these registers and stages as `draw_inner` makes them, and whether such a draw waits for
 /// its pipeline whatever its targets (memory writes, a depth or stencil clear); None when such
@@ -1405,16 +1436,7 @@ fn gfx_key_ahead(g: &GfxRegs, vs: &Prepared, ps: Option<&Prepared>) -> Option<(G
         (_, 1) => Some(vk::Format::D32_SFLOAT_S8_UINT),
         _ => None,
     };
-    let (has_z, has_s) = match dformat {
-        Some(f) => (images::aspects(f).contains(vk::ImageAspectFlags::DEPTH) && g.zinfo & 3 != 0, images::has_stencil(f)),
-        None => (false, false),
-    };
-    let z_test = has_z && g.dctl & 2 != 0;
-    let z_write = z_test && g.dctl & 4 != 0;
-    let s_test = has_s && g.dctl & 1 != 0;
-    let s_write = s_test && (g.refm | g.refm_bf) & 0x00FF_0000 != 0 && g.sctl & 0xFF_FFFF != 0;
-    let clear_z = has_z && g.db_render & 1 != 0;
-    let clear_s = has_s && g.db_render & 2 != 0;
+    let DsFacts { z_test, z_write, s_test, s_write, clear_z, clear_s, .. } = ahead_depth_facts(g, dformat);
     let depth = if z_test || s_test || clear_z || clear_s { dformat } else { None };
     let mem_writes = vs.tr.plan.resources.iter().any(|r| r.written) || ps.is_some_and(|p| p.tr.plan.resources.iter().any(|r| r.written));
     if !any_color && !z_write && !s_write && !clear_z && !clear_s && !mem_writes {
@@ -1765,6 +1787,7 @@ fn async_gfx_worker() {
 }
 
 fn gfx_pipe_with(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, push_mode: bool, created: &std::cell::Cell<bool>) -> Result<Pipe, String> {
+    crate::gpu::native_pass::direct::counts::legacy_key();
     if let Some(x) = gfx_pipe(hkey) {
         return Ok(x);
     }
@@ -2816,6 +2839,137 @@ impl Exec {
         self.barrier();
     }
 
+    /// Use the old draw's rendering decision and account for this draw's
+    /// per-aspect accesses. The caller has already resolved attachment hazards,
+    /// including metadata clears and texture conflicts.
+    #[inline(always)]
+    fn ensure_rendering(
+        &mut self, colors: [Option<Target>; MAX_RT], depth: Option<Target>, area: (u32, u32),
+        bounds: &[super::Bound], vs_addr: u64, ps_addr: u64, ps: Option<&Prepared>, a: &DrawArgs,
+        depth_use: DepthUse, has_expectation: bool,
+    ) -> bool {
+        crate::gpu::native_pass::direct::counts::legacy_key();
+        let DepthUse { z_write, s_write, clear_z, clear_s } = depth_use;
+        // Rendering instance: reuse it while the attachments stay the same
+        // and no attachment is both written and sampled in it (Vulkan's
+        // rule for an image that is an attachment and a descriptor at once;
+        // `tune feedback_exact`, else any sampled attachment ends it: ~266
+        // instances per gate frame, each with a full barrier).
+        let writes_ds = z_write || s_write || clear_z || clear_s;
+        // This draw's writes of the depth attachment's [depth, stencil].
+        let ds_writes = [z_write || clear_z, s_write || clear_s];
+        let draw_writes = |img: vk::Image| colors.iter().flatten().any(|t| t.image == img) || (writes_ds && depth.as_ref().is_some_and(|d| d.image == img));
+        let sampled_now = |img: vk::Image| bounds.iter().any(|b| b.images.contains(&img));
+        let stored_now = |img: vk::Image| bounds.iter().any(|b| b.stored.contains(&img));
+        // Its sampling of the depth attachment's [depth, stencil] (any view
+        // that is not R8_UINT reads depth).
+        let ds_sampled_now = |img: vk::Image| [bounds.iter().any(|b| b.images.contains(&img) && !b.stencil_views.contains(&img)), bounds.iter().any(|b| b.stencil_views.contains(&img))];
+        let exact = super::super::tune::feedback_exact();
+        let mut samples_attachment = false;
+        let feedback = self.rendering.as_ref().is_some_and(|r| {
+            let color = r.colors.iter().flatten().any(|t| {
+                let a = t.image;
+                let sampled = sampled_now(a);
+                samples_attachment |= sampled;
+                if !exact {
+                    return sampled;
+                }
+                stored_now(a) || (sampled && (draw_writes(a) || r.written.contains(&a))) || (draw_writes(a) && r.sampled.contains(&a))
+            });
+            let ds = r.depth.as_ref().is_some_and(|t| {
+                let a = t.image;
+                let sampled = sampled_now(a);
+                samples_attachment |= sampled;
+                if !exact {
+                    return sampled;
+                }
+                let now = ds_sampled_now(a);
+                stored_now(a) || (0..2).any(|k| (now[k] && (ds_writes[k] || r.ds_written[k])) || (ds_writes[k] && r.ds_sampled[k]))
+            });
+            color || ds
+        });
+        let same = self.rendering.as_ref().is_some_and(|r| r.colors == colors && r.depth == depth);
+        if draw_traces() {
+            trace_ps_targets(ps_addr, &colors, &depth);
+        }
+        if super::super::passmap::armed() {
+            super::super::passmap::draw(&self.name, vs_addr, ps, &colors, &depth, !same);
+        }
+        if (!same || feedback) && has_expectation {
+            delta_mismatch(3, vs_addr, ps_addr);
+        }
+        if samples_attachment && same {
+            super::FEEDBACK[feedback as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // What the sampled attachment is and how this draw uses it
+            // (statistics): [color written by the draw, color not written,
+            // depth with depth writes, with stencil writes only, with a
+            // clear only, depth not written, stored to].
+            let r = self.rendering.as_ref().unwrap();
+            let mut kinds = [false; 7];
+            for t in r.colors.iter().flatten() {
+                if sampled_now(t.image) {
+                    kinds[if draw_writes(t.image) { 0 } else { 1 }] = true;
+                }
+                if stored_now(t.image) {
+                    kinds[6] = true;
+                }
+            }
+            if r.depth.as_ref().is_some_and(|d| sampled_now(d.image)) {
+                kinds[if z_write { 2 } else if s_write { 3 } else if clear_z || clear_s { 4 } else { 5 }] = true;
+            }
+            for (k, &on) in kinds.iter().enumerate() {
+                if on {
+                    super::FEEDBACK_KINDS[k].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            if dsw!(self, profiling, super::profiling_on()) {
+                let ps_addr = ps.map_or(0, |p| p.addr);
+                *super::FEEDBACK_PS.lock().get_or_insert_with(std::collections::HashMap::new).entry(ps_addr).or_default() += 1;
+            }
+        }
+        if !same || feedback {
+            if feedback {
+                self.end_rendering();
+            } else {
+                self.end_rendering();
+            }
+            self.barrier_if_wanted(true);
+            // Menu & HUD Size: the interface layer's scaled copy before the composite.
+            if let Some(job) = self.ui_job.take() {
+                super::super::uiscale::record(self.cmd(), job);
+            }
+            self.begin_rendering(colors, depth, area);
+        } else if dsw!(self, race_checks, super::super::tune::race_checks()) && self.barrier_wanted {
+            super::UNORDERED[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if dsw!(self, race_checks, super::super::tune::race_checks()) {
+            self.note_unordered(bounds, &[vs_addr, ps_addr], true);
+        }
+        if super::unordered_diag() {
+            let ib = a.index.map(|(ad, sz)| (ad, a.count as u64 * sz as u64));
+            self.note_draw_reads(bounds, ib);
+        }
+        if let Some(r) = self.rendering.as_mut() {
+            for t in r.colors.iter().flatten() {
+                let a = t.image;
+                if draw_writes(a) && !r.written.contains(&a) {
+                    r.written.push(a);
+                }
+                if sampled_now(a) && !r.sampled.contains(&a) {
+                    r.sampled.push(a);
+                }
+            }
+            if let Some(a) = r.depth.as_ref().map(|t| t.image) {
+                let now = ds_sampled_now(a);
+                for k in 0..2 {
+                    r.ds_written[k] |= ds_writes[k];
+                    r.ds_sampled[k] |= now[k];
+                }
+            }
+        }
+        self.rendering.as_ref().is_none_or(|r| r.colors.iter().flatten().chain(r.depth.iter()).any(|t| sampled_now(t.image) || stored_now(t.image)))
+    }
+
     fn begin_rendering(&mut self, colors: [Option<Target>; MAX_RT], depth: Option<Target>, area: (u32, u32)) {
         self.since_draws = true;
         let n = colors.iter().rposition(Option::is_some).map(|i| i + 1).unwrap_or(0);
@@ -2841,7 +2995,95 @@ impl Exec {
         }
         super::note_vk(super::VK_RENDER_PASSES);
         unsafe { ctx().device.cmd_begin_rendering(self.cmd(), &ri) };
-        self.rendering = Some(Rendering { colors, depth, area, written: Vec::new(), sampled: Vec::new(), ds_written: [false; 2], ds_sampled: [false; 2] });
+        let serial = RENDERING_SERIAL.with(|serial| { serial.set(serial.get().wrapping_add(1)); serial.get() });
+        self.rendering = Some(Rendering { colors, depth, area, written: Vec::new(), sampled: Vec::new(), ds_written: [false; 2], ds_sampled: [false; 2], serial });
+    }
+
+    /// Batch, command buffer, rendering instance and target as a native part's room holds them.
+    pub(in crate::gpu) fn native_identity(&self) -> Identity {
+        Identity {
+            batch: self.batch_count,
+            command_buffer: self.slots[self.cur].cmd.as_raw(),
+            rendering: self.rendering.as_ref().map_or(0, |r| r.serial),
+            target: self.rendering.as_ref().and_then(|r| r.depth.as_ref()).map_or(0, |t| t.image.as_raw()),
+        }
+    }
+
+    /// The native part's claim of the rendering instance (C2-W P7): a depth-only draw. Nothing is
+    /// recorded or reported before every refusal has passed: the register refusals come first (the
+    /// depth decision is `ds_decision`, the old `draw_inner_body` depth block's z_test, s_test, clear
+    /// tests, write marks, stencil_export words and "no effect" exit, for a draw with no colour
+    /// target; `writes` are the walk's per-aspect write enables, which must be the live marks), a
+    /// depth image that needs growth stays the old path's (no flush here), and then the target's
+    /// own refusals. A target the image cache cannot give is the last refusal, and only then is it
+    /// reported. Then the old `ensure_rendering` takes the instance.
+    pub(in crate::gpu) fn claim_native_rendering(&mut self, cp: &Cp, uses: &NativeUses<'_>, writes: [bool; 2]) -> Result<Claimed, Stopped> {
+        crate::gpu::native_pass::direct::counts::legacy_key();
+        let refuse = |why| Err(Stopped::Refused(why));
+        let reg = |r: u32| ctx_reg(cp, r);
+        // No colour target: the live colour registers of the old body give none.
+        let cb_mode = (reg(0x28808) >> 4) & 7;
+        if cb_mode > 1 || (cb_mode == 1 && reg(0x28238) & reg(0x2823C) != 0 && reg(0x28714) != 0) {
+            return refuse(Refusal::Target);
+        }
+        let Some(dsurf) = depth_surface(cp) else { return refuse(Refusal::Target) };
+        let regs = DsRegs {
+            depth_aspect: images::aspects(dsurf.format).contains(vk::ImageAspectFlags::DEPTH),
+            stencil_aspect: images::has_stencil(dsurf.format),
+            zinfo: reg(0x28040), dctl: reg(0x28800), db_render: reg(0x28000), sctl: reg(0x2842C),
+            refm: reg(0x28430), refm_bf: reg(0x28434), shader_control: reg(0x2880C),
+            export_tune: super::super::tune::stencil_export() == 1,
+        };
+        // A clear is a substitute draw, no test is no target, no write is the old body's "no effect",
+        // marks that differ from the part's are not its draw, and a tuned stencil word is the old body's.
+        if let Err(why) = ds_decision(&regs, writes) { return refuse(why); }
+        // The old path grows a depth image (it flushes the batch first); a native draw leaves that to it.
+        if images::depth_to_grow(dsurf.base, dsurf.width, dsurf.height, dsurf.format, dsurf.layers).is_some() {
+            return refuse(Refusal::Target);
+        }
+        let depth = match images::target(&dsurf) {
+            Ok(target) => target,
+            Err(e) => {
+                let _ = self.images_err(e);
+                return if self.stopped { Err(Stopped::GiveBack) } else { refuse(Refusal::Target) };
+            }
+        };
+        if uses.sampled.contains(&depth.image) { return refuse(Refusal::TargetSampled); }
+        let area = (depth.width, depth.height);
+        let (x0, y0, x1, y1) = scissor(cp, area);
+        if x1 <= x0 || y1 <= y0 { return refuse(Refusal::Target); }
+        // A fast clear, reload or block copy pending on the attachment: the old body resolves it,
+        // a native draw leaves the part old (its textures' share is P3's, by `ClearState`).
+        let mut used = std::mem::take(&mut self.keys_scratch);
+        used.clear();
+        used.push(depth.key);
+        let pending = super::super::tune::skip_steps() & 2 == 0 && super::image_hazards(&[], &mut used);
+        self.rec2_resolving = true;
+        let held = self.held_hit(&used);
+        self.rec2_resolving = false;
+        self.keys_scratch = used;
+        if self.stopped { return Err(Stopped::GiveBack); }
+        if pending || held { return refuse(Refusal::ClearPending); }
+        // A CP write left open (`tune cpw_lazy`) that the draw's indices touch: its barrier first.
+        if !self.cpw_open.is_empty() && super::cpw_lazy_here() && self.cpw_hazard(uses.reads.iter()) {
+            if self.rendering.is_some() { self.end_rendering(); } else { self.barrier(); }
+        }
+        let bound = super::Bound { images: uses.sampled.to_vec(), stencil_views: uses.stencil_views.to_vec(), ..Default::default() };
+        let args = DrawArgs { a7: false, count: 0, instances: 0, index: None, base_vertex: None, first_instance: 0, base_inst: None, card: None };
+        let before = self.rendering.as_ref().map(|r| r.serial);
+        self.ensure_rendering([None; MAX_RT], Some(depth), area, std::slice::from_ref(&bound), 0, 0, None, &args,
+            DepthUse { z_write: writes[0], s_write: writes[1], clear_z: false, clear_s: false }, false);
+        let begun = self.rendering.as_ref().map(|r| r.serial) != before;
+        Ok(Claimed { identity: self.native_identity(), begun })
+    }
+
+    /// One native member through the recording slot's command buffer, then its settlement receipt
+    /// to the witness batch. `last_draw_end` stays as the old draw left it.
+    pub(in crate::gpu) fn issue_native_member(&mut self, writes: [bool; 2], record: &mut dyn FnMut(vk::CommandBuffer),
+        attach: &mut dyn FnMut(&mut Option<crate::gpu::native_pass::witness::Batch>),
+    ) {
+        self.issue_c3_indexed(writes, |cmd| record(cmd));
+        attach(&mut self.native_batch);
     }
 
     /// The last full draw's results when this draw can take them over (a
@@ -3779,26 +4021,19 @@ impl Exec {
                 let dsurf = depth_surface(cp);
                 // Preserve the configured format before the draw's attachment gating.
                 configured_depth_format = dsurf.as_ref().map(|surface| surface.format.as_raw());
-                let (has_z, has_s) = match &dsurf {
-                    Some(s) => (images::aspects(s.format).contains(vk::ImageAspectFlags::DEPTH) && reg(0x28040) & 3 != 0, images::has_stencil(s.format)),
-                    None => (false, false),
-                };
-                let z_test = has_z && dctl & 2 != 0;
-                let z_write = z_test && dctl & 4 != 0;
-                let s_test = has_s && dctl & 1 != 0;
                 let sctl = reg(0x2842C);
-                let refm = reg(0x28430);
-                let refm_bf = reg(0x28434);
-                // Diagnosis (`tune stencil_export 1`): draws whose pixel shader exports
-                // the stencil test value (not translated: no stencil export on the
-                // device) replace with 0 instead of the register's test value.
-                let (refm, refm_bf) = if super::super::tune::stencil_export() == 1 && reg(0x2880C) & 2 != 0 { (refm & !0xFF, refm_bf & !0xFF) } else { (refm, refm_bf) };
-                let s_write = s_test && (refm | refm_bf) & 0x00FF_0000 != 0 && sctl & 0xFF_FFFF != 0;
+                // The depth decision (C2W.23: `DsRegs::facts`, the one the native part's claim uses too). Diagnosis
+                // (`tune stencil_export 1`): draws whose pixel shader exports the stencil test value (not translated:
+                // no stencil export on the device) replace with 0 instead of the register's test value.
+                let DsFacts { z_test, z_write, s_test, s_write, clear_z, clear_s, refm, refm_bf, .. } = DsRegs {
+                    depth_aspect: dsurf.as_ref().is_some_and(|s| images::aspects(s.format).contains(vk::ImageAspectFlags::DEPTH)),
+                    stencil_aspect: dsurf.as_ref().is_some_and(|s| images::has_stencil(s.format)),
+                    zinfo: reg(0x28040), dctl, db_render, sctl, refm: reg(0x28430), refm_bf: reg(0x28434), shader_control: reg(0x2880C),
+                    export_tune: super::super::tune::stencil_export() == 1,
+                }.facts();
                 if s_test {
                     note_stencil_gaps(ps.as_ref().map_or(0, |p| p.addr), dctl, sctl, refm, refm_bf, reg(0x2880C));
                 }
-                let clear_z = has_z && db_render & 1 != 0;
-                let clear_s = has_s && db_render & 2 != 0;
                 if z_test || s_test || clear_z || clear_s {
                     // A view of a later slice than the depth image has: grow it
                     // (after the work that used it) instead of a separate image.
@@ -4298,129 +4533,11 @@ impl Exec {
             }
         }
         let t_bind = since(t0);
-        // (A buffer-delta draw keeps the instance: the draw before it
-        // neither sampled nor stored an attachment of it.)
-        let mut touches = true;
-        if delta.is_none() {
-            // Rendering instance: reuse it while the attachments stay the same
-            // and no attachment is both written and sampled in it (Vulkan's
-            // rule for an image that is an attachment and a descriptor at once;
-            // `tune feedback_exact`, else any sampled attachment ends it: ~266
-            // instances per gate frame, each with a full barrier).
-            let writes_ds = z_write || s_write || clear_z || clear_s;
-            // This draw's writes of the depth attachment's [depth, stencil].
-            let ds_writes = [z_write || clear_z, s_write || clear_s];
-            let draw_writes = |img: vk::Image| colors.iter().flatten().any(|t| t.image == img) || (writes_ds && depth.as_ref().is_some_and(|d| d.image == img));
-            let sampled_now = |img: vk::Image| bounds.iter().any(|b| b.images.contains(&img));
-            let stored_now = |img: vk::Image| bounds.iter().any(|b| b.stored.contains(&img));
-            // Its sampling of the depth attachment's [depth, stencil] (any view
-            // that is not R8_UINT reads depth).
-            let ds_sampled_now = |img: vk::Image| [bounds.iter().any(|b| b.images.contains(&img) && !b.stencil_views.contains(&img)), bounds.iter().any(|b| b.stencil_views.contains(&img))];
-            let exact = super::super::tune::feedback_exact();
-            let mut samples_attachment = false;
-            let feedback = self.rendering.as_ref().is_some_and(|r| {
-                let color = r.colors.iter().flatten().any(|t| {
-                    let a = t.image;
-                    let sampled = sampled_now(a);
-                    samples_attachment |= sampled;
-                    if !exact {
-                        return sampled;
-                    }
-                    stored_now(a) || (sampled && (draw_writes(a) || r.written.contains(&a))) || (draw_writes(a) && r.sampled.contains(&a))
-                });
-                let ds = r.depth.as_ref().is_some_and(|t| {
-                    let a = t.image;
-                    let sampled = sampled_now(a);
-                    samples_attachment |= sampled;
-                    if !exact {
-                        return sampled;
-                    }
-                    let now = ds_sampled_now(a);
-                    stored_now(a) || (0..2).any(|k| (now[k] && (ds_writes[k] || r.ds_written[k])) || (ds_writes[k] && r.ds_sampled[k]))
-                });
-                color || ds
-            });
-            let same = self.rendering.as_ref().is_some_and(|r| r.colors == colors && r.depth == depth);
-            if draw_traces() {
-                trace_ps_targets(ps_addr, &colors, &depth);
-            }
-            if super::super::passmap::armed() {
-                super::super::passmap::draw(&self.name, vs.addr, ps.as_ref(), &colors, &depth, !same);
-            }
-            if (!same || feedback) && expect.is_some() {
-                delta_mismatch(3, vs.addr, ps_addr);
-            }
-            if samples_attachment && same {
-                super::FEEDBACK[feedback as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                // What the sampled attachment is and how this draw uses it
-                // (statistics): [color written by the draw, color not written,
-                // depth with depth writes, with stencil writes only, with a
-                // clear only, depth not written, stored to].
-                let r = self.rendering.as_ref().unwrap();
-                let mut kinds = [false; 7];
-                for t in r.colors.iter().flatten() {
-                    if sampled_now(t.image) {
-                        kinds[if draw_writes(t.image) { 0 } else { 1 }] = true;
-                    }
-                    if stored_now(t.image) {
-                        kinds[6] = true;
-                    }
-                }
-                if r.depth.as_ref().is_some_and(|d| sampled_now(d.image)) {
-                    kinds[if z_write { 2 } else if s_write { 3 } else if clear_z || clear_s { 4 } else { 5 }] = true;
-                }
-                for (k, &on) in kinds.iter().enumerate() {
-                    if on {
-                        super::FEEDBACK_KINDS[k].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    }
-                }
-                if dsw!(self, profiling, super::profiling_on()) {
-                    let ps_addr = ps.as_ref().map_or(0, |p| p.addr);
-                    *super::FEEDBACK_PS.lock().get_or_insert_with(std::collections::HashMap::new).entry(ps_addr).or_default() += 1;
-                }
-            }
-            if !same || feedback {
-                if feedback {
-                    self.end_rendering();
-                } else {
-                    self.end_rendering();
-                }
-                self.barrier_if_wanted(true);
-                // Menu & HUD Size: the interface layer's scaled copy before the composite.
-                if let Some(job) = self.ui_job.take() {
-                    super::super::uiscale::record(self.cmd(), job);
-                }
-                self.begin_rendering(colors, depth, area);
-            } else if dsw!(self, race_checks, super::super::tune::race_checks()) && self.barrier_wanted {
-                super::UNORDERED[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-            if dsw!(self, race_checks, super::super::tune::race_checks()) {
-                self.note_unordered(&bounds, &[vs.addr, ps_addr], true);
-            }
-            if super::unordered_diag() {
-                let ib = a.index.map(|(ad, sz)| (ad, a.count as u64 * sz as u64));
-                self.note_draw_reads(&bounds, ib);
-            }
-            if let Some(r) = self.rendering.as_mut() {
-                for t in r.colors.iter().flatten() {
-                    let a = t.image;
-                    if draw_writes(a) && !r.written.contains(&a) {
-                        r.written.push(a);
-                    }
-                    if sampled_now(a) && !r.sampled.contains(&a) {
-                        r.sampled.push(a);
-                    }
-                }
-                if let Some(a) = r.depth.as_ref().map(|t| t.image) {
-                    let now = ds_sampled_now(a);
-                    for k in 0..2 {
-                        r.ds_written[k] |= ds_writes[k];
-                        r.ds_sampled[k] |= now[k];
-                    }
-                }
-            }
-            touches = self.rendering.as_ref().is_none_or(|r| r.colors.iter().flatten().chain(r.depth.iter()).any(|t| sampled_now(t.image) || stored_now(t.image)));
-        }
+        // A buffer-delta draw keeps its previously checked rendering instance.
+        let touches = if delta.is_none() {
+            self.ensure_rendering(colors, depth, area, &bounds, vs.addr, ps_addr, ps.as_ref(), a,
+                DepthUse { z_write, s_write, clear_z, clear_s }, expect.is_some())
+        } else { true };
         lap.mark(14);
         let c = ctx();
         let cmd = self.cmd();
@@ -6324,5 +6441,153 @@ mod native_pass_lower_draw_tests {
         dc = DynCache::default();
         dc.pipeline = handle;
         assert_eq!(dc.inherited_pipeline(7, 9), None);
+    }
+}
+
+/// D1_KEYS: the old core's lookup entries (`pipe_lookup`, `gfx_known`) reach `legacy_key`: counted in a native
+/// scope of an armed window, nothing unarmed or outside a scope. Their hooks are the same line.
+#[cfg(test)]
+mod legacy_key_entry_tests {
+    use super::*;
+    use crate::gpu::native_pass::direct::counts::{self, KeyScope, key};
+
+    #[test]
+    fn old_core_lookup_entries_count_in_the_legacy_cell_only_when_armed_in_a_scope() {
+        static EMPTY: Mutex<Option<HashMap<u64, PipeEntry>>> = Mutex::new(None);
+        let _arm = counts::ARM_TEST.lock();
+        let _ = counts::take_keys();
+        let entries = || {
+            assert!(!gfx_known(0xD1_0001));
+            assert!(super::super::pipe_lookup(&EMPTY, true, 0xD1_0002, |_| {}).is_none());
+        };
+        // Unarmed, in a scope: 0. Armed, out of scope: 0.
+        counts::arm_keys(false);
+        { let _scope = KeyScope::enter(); entries(); }
+        counts::arm_keys(true);
+        entries();
+        assert_eq!(counts::take_keys(), ([0; key::GROUPS], 0));
+        // Armed, in a scope: one for each entry call, in no other cell.
+        { let _scope = KeyScope::enter(); entries(); }
+        counts::arm_keys(false);
+        let (cells, scopes) = counts::take_keys();
+        assert_eq!((cells[key::LEGACY], cells.iter().sum::<u64>(), scopes), (2, 2, 0));
+    }
+}
+
+/// C2W.24: `gfx_key_ahead`'s depth block (through `ahead_depth_facts`, the helper it calls) over a grid of its inputs
+/// against the OLD inline lines' outputs. Generator: `temp/perf-runs/codex/c2w24_golden.py` (python -I), which restates the
+/// old lines and prints this table.
+#[cfg(test)]
+mod gfx_key_ahead_depth_tests {
+    use super::*;
+
+    /// One byte per combination (z_write, s_write, clear_z, clear_s, z_test, s_test, has_z, has_s from bit 0 up), in the
+    /// grid's order: DB_Z_INFO 0..3, DB_STENCIL_INFO 0..1, dctl 0..7, db_render 0..3, sctl {0, 0xFF000000, 0x80}, and the
+    /// stencil word pairs {(0,0), (0xFF00FFFF,0xFF00FFFF), (0x10000,0), (0,0x800000)}; 48 combinations in a row.
+    const GOLDEN: &str = concat!(
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "808080808080808080808080808080808080808080808080888888888888888888888888888888888888888888888888",
+        "a0a0a0a0a0a0a0a0a0a0a2a2a0a0a0a0a0a0a0a0a0a0a2a2a8a8a8a8a8a8a8a8a8a8aaaaa8a8a8a8a8a8a8a8a8a8aaaa",
+        "808080808080808080808080808080808080808080808080888888888888888888888888888888888888888888888888",
+        "a0a0a0a0a0a0a0a0a0a0a2a2a0a0a0a0a0a0a0a0a0a0a2a2a8a8a8a8a8a8a8a8a8a8aaaaa8a8a8a8a8a8a8a8a8a8aaaa",
+        "808080808080808080808080808080808080808080808080888888888888888888888888888888888888888888888888",
+        "a0a0a0a0a0a0a0a0a0a0a2a2a0a0a0a0a0a0a0a0a0a0a2a2a8a8a8a8a8a8a8a8a8a8aaaaa8a8a8a8a8a8a8a8a8a8aaaa",
+        "808080808080808080808080808080808080808080808080888888888888888888888888888888888888888888888888",
+        "a0a0a0a0a0a0a0a0a0a0a2a2a0a0a0a0a0a0a0a0a0a0a2a2a8a8a8a8a8a8a8a8a8a8aaaaa8a8a8a8a8a8a8a8a8a8aaaa",
+        "404040404040404040404040444444444444444444444444404040404040404040404040444444444444444444444444",
+        "404040404040404040404040444444444444444444444444404040404040404040404040444444444444444444444444",
+        "505050505050505050505050545454545454545454545454505050505050505050505050545454545454545454545454",
+        "505050505050505050505050545454545454545454545454505050505050505050505050545454545454545454545454",
+        "404040404040404040404040444444444444444444444444404040404040404040404040444444444444444444444444",
+        "404040404040404040404040444444444444444444444444404040404040404040404040444444444444444444444444",
+        "515151515151515151515151555555555555555555555555515151515151515151515151555555555555555555555555",
+        "515151515151515151515151555555555555555555555555515151515151515151515151555555555555555555555555",
+        "c0c0c0c0c0c0c0c0c0c0c0c0c4c4c4c4c4c4c4c4c4c4c4c4c8c8c8c8c8c8c8c8c8c8c8c8cccccccccccccccccccccccc",
+        "e0e0e0e0e0e0e0e0e0e0e2e2e4e4e4e4e4e4e4e4e4e4e6e6e8e8e8e8e8e8e8e8e8e8eaeaececececececececececeeee",
+        "d0d0d0d0d0d0d0d0d0d0d0d0d4d4d4d4d4d4d4d4d4d4d4d4d8d8d8d8d8d8d8d8d8d8d8d8dcdcdcdcdcdcdcdcdcdcdcdc",
+        "f0f0f0f0f0f0f0f0f0f0f2f2f4f4f4f4f4f4f4f4f4f4f6f6f8f8f8f8f8f8f8f8f8f8fafafcfcfcfcfcfcfcfcfcfcfefe",
+        "c0c0c0c0c0c0c0c0c0c0c0c0c4c4c4c4c4c4c4c4c4c4c4c4c8c8c8c8c8c8c8c8c8c8c8c8cccccccccccccccccccccccc",
+        "e0e0e0e0e0e0e0e0e0e0e2e2e4e4e4e4e4e4e4e4e4e4e6e6e8e8e8e8e8e8e8e8e8e8eaeaececececececececececeeee",
+        "d1d1d1d1d1d1d1d1d1d1d1d1d5d5d5d5d5d5d5d5d5d5d5d5d9d9d9d9d9d9d9d9d9d9d9d9dddddddddddddddddddddddd",
+        "f1f1f1f1f1f1f1f1f1f1f3f3f5f5f5f5f5f5f5f5f5f5f7f7f9f9f9f9f9f9f9f9f9f9fbfbfdfdfdfdfdfdfdfdfdfdffff",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "c0c0c0c0c0c0c0c0c0c0c0c0c4c4c4c4c4c4c4c4c4c4c4c4c8c8c8c8c8c8c8c8c8c8c8c8cccccccccccccccccccccccc",
+        "e0e0e0e0e0e0e0e0e0e0e2e2e4e4e4e4e4e4e4e4e4e4e6e6e8e8e8e8e8e8e8e8e8e8eaeaececececececececececeeee",
+        "d0d0d0d0d0d0d0d0d0d0d0d0d4d4d4d4d4d4d4d4d4d4d4d4d8d8d8d8d8d8d8d8d8d8d8d8dcdcdcdcdcdcdcdcdcdcdcdc",
+        "f0f0f0f0f0f0f0f0f0f0f2f2f4f4f4f4f4f4f4f4f4f4f6f6f8f8f8f8f8f8f8f8f8f8fafafcfcfcfcfcfcfcfcfcfcfefe",
+        "c0c0c0c0c0c0c0c0c0c0c0c0c4c4c4c4c4c4c4c4c4c4c4c4c8c8c8c8c8c8c8c8c8c8c8c8cccccccccccccccccccccccc",
+        "e0e0e0e0e0e0e0e0e0e0e2e2e4e4e4e4e4e4e4e4e4e4e6e6e8e8e8e8e8e8e8e8e8e8eaeaececececececececececeeee",
+        "d1d1d1d1d1d1d1d1d1d1d1d1d5d5d5d5d5d5d5d5d5d5d5d5d9d9d9d9d9d9d9d9d9d9d9d9dddddddddddddddddddddddd",
+        "f1f1f1f1f1f1f1f1f1f1f3f3f5f5f5f5f5f5f5f5f5f5f7f7f9f9f9f9f9f9f9f9f9f9fbfbfdfdfdfdfdfdfdfdfdfdffff",
+        "404040404040404040404040444444444444444444444444404040404040404040404040444444444444444444444444",
+        "404040404040404040404040444444444444444444444444404040404040404040404040444444444444444444444444",
+        "505050505050505050505050545454545454545454545454505050505050505050505050545454545454545454545454",
+        "505050505050505050505050545454545454545454545454505050505050505050505050545454545454545454545454",
+        "404040404040404040404040444444444444444444444444404040404040404040404040444444444444444444444444",
+        "404040404040404040404040444444444444444444444444404040404040404040404040444444444444444444444444",
+        "515151515151515151515151555555555555555555555555515151515151515151515151555555555555555555555555",
+        "515151515151515151515151555555555555555555555555515151515151515151515151555555555555555555555555",
+        "c0c0c0c0c0c0c0c0c0c0c0c0c4c4c4c4c4c4c4c4c4c4c4c4c8c8c8c8c8c8c8c8c8c8c8c8cccccccccccccccccccccccc",
+        "e0e0e0e0e0e0e0e0e0e0e2e2e4e4e4e4e4e4e4e4e4e4e6e6e8e8e8e8e8e8e8e8e8e8eaeaececececececececececeeee",
+        "d0d0d0d0d0d0d0d0d0d0d0d0d4d4d4d4d4d4d4d4d4d4d4d4d8d8d8d8d8d8d8d8d8d8d8d8dcdcdcdcdcdcdcdcdcdcdcdc",
+        "f0f0f0f0f0f0f0f0f0f0f2f2f4f4f4f4f4f4f4f4f4f4f6f6f8f8f8f8f8f8f8f8f8f8fafafcfcfcfcfcfcfcfcfcfcfefe",
+        "c0c0c0c0c0c0c0c0c0c0c0c0c4c4c4c4c4c4c4c4c4c4c4c4c8c8c8c8c8c8c8c8c8c8c8c8cccccccccccccccccccccccc",
+        "e0e0e0e0e0e0e0e0e0e0e2e2e4e4e4e4e4e4e4e4e4e4e6e6e8e8e8e8e8e8e8e8e8e8eaeaececececececececececeeee",
+        "d1d1d1d1d1d1d1d1d1d1d1d1d5d5d5d5d5d5d5d5d5d5d5d5d9d9d9d9d9d9d9d9d9d9d9d9dddddddddddddddddddddddd",
+        "f1f1f1f1f1f1f1f1f1f1f3f3f5f5f5f5f5f5f5f5f5f5f7f7f9f9f9f9f9f9f9f9f9f9fbfbfdfdfdfdfdfdfdfdfdfdffff",
+    );
+
+    #[test]
+    fn c2w_24_gfx_key_ahead_depth_outputs_are_the_recorded_old_ones() {
+        let mut table = String::new();
+        for zinfo in [0u32, 1, 2, 3] {
+            for sinfo in [0u32, 1] {
+                for dctl in 0..8u32 {
+                    for db_render in 0..4u32 {
+                        for sctl in [0u32, 0xFF00_0000, 0x80] {
+                            for (refm, refm_bf) in [(0u32, 0u32), (0xFF00_FFFF, 0xFF00_FFFF), (0x0001_0000, 0), (0, 0x0080_0000)] {
+                                let ctx = |r: u32| match r {
+                                    0x28040 => zinfo, 0x28044 => sinfo, 0x28800 => dctl, 0x28000 => db_render,
+                                    0x2842C => sctl, 0x28430 => refm, 0x28434 => refm_bf, _ => 0,
+                                };
+                                let g = GfxRegs::capture(&ctx, 1);
+                                // (The prediction's own format inference, as `gfx_key_ahead` reads it.)
+                                let dformat = match (g.zinfo & 3, g.sinfo & 1) {
+                                    (0, 0) => None,
+                                    (1, 0) => Some(vk::Format::D16_UNORM),
+                                    (3, 0) => Some(vk::Format::D32_SFLOAT),
+                                    (_, 1) => Some(vk::Format::D32_SFLOAT_S8_UINT),
+                                    _ => None,
+                                };
+                                let f = ahead_depth_facts(&g, dformat);
+                                let bits = [f.z_write, f.s_write, f.clear_z, f.clear_s, f.z_test, f.s_test, f.has_z, f.has_s];
+                                let byte = bits.iter().enumerate().fold(0u8, |byte, (i, &bit)| byte | (bit as u8) << i);
+                                table.push_str(&format!("{byte:02x}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(table.len(), 2 * 3072);
+        assert_eq!(GOLDEN.len(), table.len());
+        // (Compared in rows of 48 combinations, so a failure names the first row that changed.)
+        for (row, (got, want)) in table.as_bytes().chunks(96).zip(GOLDEN.as_bytes().chunks(96)).enumerate() {
+            assert_eq!(std::str::from_utf8(got), std::str::from_utf8(want), "row {row}");
+        }
     }
 }

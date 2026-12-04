@@ -12,7 +12,7 @@ use super::viewport::{BIAS_CLAMP_RESET, PASS_VIEWPORT, ViewRows, console_words, 
 
 mod c2w;
 pub(super) mod c3;
-pub(in crate::gpu) use c2w::{given_up as c2_given_up, issue_native, old_attempt_stopped, skipped as c3_skipped};
+pub(in crate::gpu) use c2w::{given_up as c2_given_up, issue_native, old_attempt_stopped, skipped as c3_skipped, words_cmp_on, words_cmp_record};
 
 mod accounting;
 mod settle;
@@ -4288,6 +4288,11 @@ pub(super) fn rres_matched_members() -> u64 {
 
 pub(in crate::gpu) fn lower_active() -> bool {
     epoch() != 0 && LOWER.with(|lower| lower.get().is_some())
+}
+
+/// C2_WORDS_CMP: the member in scope as (slot, serial, member, epoch), read only. None outside a draw scope and for a legacy walk.
+fn draw_key() -> Option<(usize, u64, usize, u64)> {
+    LOWER.with(|lower| lower.get().and_then(|draw| draw.draw_hint).map(|hint| (hint.slot, hint.serial, hint.member, hint.epoch)))
 }
 
 pub(super) enum DrawRecord { None, Compare, Retry(c3::Retry) }

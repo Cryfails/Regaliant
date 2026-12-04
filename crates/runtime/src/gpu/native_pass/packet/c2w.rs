@@ -1045,6 +1045,15 @@ pub(in crate::gpu) fn issue_native<'a>(at: u64, to: u64, worker: bool, command: 
     route
 }
 
+/// C2_WORDS_CMP, old side: whether the draw hook records. Off until the hook lands (C2W.28).
+#[inline]
+pub(in crate::gpu) fn words_cmp_on() -> bool { false }
+
+/// C2_WORDS_CMP, old side: the draw hook's record of the member's two stages (C2W.28 fills it).
+pub(in crate::gpu) fn words_cmp_record(_vs: &crate::gpu::shaders::Prepared, _ps: Option<&crate::gpu::shaders::Prepared>, _gpu_words: [bool; 2]) {
+    let _ = draw_key();
+}
+
 fn decide_native<'a>(at: u64, to: u64, worker: bool, command: impl Recorder<'a>) -> RuntimeRoute {
     let (first_command, mut port) = command.parts();
     let Some(hint) = LOWER.with(|lower| lower.get().and_then(|draw| draw.draw_hint)) else { return RuntimeRoute::Old; };

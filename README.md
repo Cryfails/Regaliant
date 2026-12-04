@@ -1,12 +1,14 @@
 # Demon's Souls on Windows with Regaliant
 
-<a name="what-this-fork-is-for"></a>
+Regaliant already runs the PS5 game's own CPU code directly on your Windows PC. For graphics, it gives the game the PS5 graphics interface it expects. The game sends a stream of PlayStation commands. Regaliant reads them and builds new commands for your graphics card. That can mean extra reads to work out what settings a draw used, and extra work to move data and keep copies in sync. Each handoff can leave part of your PC waiting and delay the next frame. I call this graphics path the old core.
 
-Regaliant lets you play the PlayStation 5 version of Demon's Souls on Windows using your own copy of the game. Current releases still use the original renderer, which turns the game's PlayStation graphics commands into ones your graphics card understands. Translating those commands and keeping copies of game data in sync can cause brief pauses during play.
+## What this fork is for
 
-This fork is building a renderer for Windows that reads what the game wants to draw. The first step is to get one type of drawing working and use automated tests to check the picture and performance. Then more of the game will move over in stages. Reusable graphics data will stay on the graphics card to cut down on copying during play.
+I'm building a native PC graphics engine that reads the draw data, settings and choice of resources directly from the game. The game decides what to draw. The PC builds the draw from that information, without going through the PlayStation command stream.
 
-The plan also calls for a full set of individual graphics settings, including shadow quality, so you can choose how the game looks and runs. We plan to prepare the small programs that draw lighting and other effects before you start playing.
+A shader is a small program your graphics card runs. During setup, the existing shader translator will convert the game's shaders into a form your graphics card can use. The new engine will attach the shader the game picked before asking the card to draw. My plan is to prepare the full set on first setup and repeat that work only when you change your graphics card or driver. Later sessions will reuse the compiled shaders and load what they need before play. I want effects to appear without pausing play to compile or load a shader. That should help keep frame times steady.
+
+I'm proving this with a small group of draws first. I'll move more over as scripted checks confirm the picture and timing. The plan is to handle larger groups in pieces, use memory as needed and give you individual controls for settings like shadow quality and draw distance.
 
 <p align="center"><img src="assets/regaliant-logo.png" alt="Regaliant" width="560"></p>
 

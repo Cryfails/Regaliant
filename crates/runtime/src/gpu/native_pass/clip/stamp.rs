@@ -122,13 +122,15 @@ impl From<BlockRefusal> for StampRefusal {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
-enum Class { Other, Ctx, Load, Clear, Nop, WriteData, CopyData, DmaData, Cond, Indirect, Rewind }
+enum Class { Other, Ctx, Load, RegLoad, Clear, Nop, WriteData, CopyData, DmaData, Cond, Indirect, Rewind }
 
 const CLASS: [Class; 256] = {
     let mut table = [Class::Other; 256];
     table[op::SET_CONTEXT_REG as usize] = Class::Ctx;
     table[op::SET_CONTEXT_REG_INDEX as usize] = Class::Ctx;
     table[op::LOAD_CONTEXT_REG_INDEX as usize] = Class::Load;
+    // LOAD_CONTEXT_REG (0x61) loads a context register range from memory: refused, never skipped.
+    table[op::LOAD_CONTEXT_REG as usize] = Class::RegLoad;
     table[op::CLEAR_STATE as usize] = Class::Clear;
     table[op::NOP as usize] = Class::Nop;
     table[op::WRITE_DATA as usize] = Class::WriteData;
@@ -173,6 +175,7 @@ fn classify(header: u32, payload: &[u32]) -> Option<(Kind, u32)> {
                 .then_some((Kind::Set, start))
         }
         Class::Load => Some((Kind::Load, 0)),
+        Class::RegLoad => Some((Kind::RegWrite, 0)),
         Class::Clear => Some((Kind::Clear, 0)),
         Class::Nop => match payload {
             [DS_MAGIC, pop::CONTEXT_STATE, operation, ..] => Some((Kind::Op, *operation & AUX_MASK)),

@@ -308,10 +308,11 @@ fn stamp_conditional_region_refuses() {
 #[test]
 fn stamp_register_address_forms_refuse() {
     rig(|rig| {
-        let forms: [(&str, &[u32]); 3] = [
+        let forms: [(&str, &[u32]); 4] = [
             ("write_data", &[pm4_hdr(cmd::op::WRITE_DATA, 4, false), 0, 0xa204, 0, 0]),
             ("write_data_byte_address", &[pm4_hdr(cmd::op::WRITE_DATA, 4, false), 0, 0x28810, 0, 0]),
             ("copy_data", &[pm4_hdr(cmd::op::COPY_DATA, 5, false), 0, 0, 0, 0xa204, 0]),
+            ("load_context_reg", &[pm4_hdr(cmd::op::LOAD_CONTEXT_REG, 4, false), 0, 0, 0x204, 1]),
         ];
         for (k, (form, words)) in forms.into_iter().enumerate() {
             let cb = rig.cb(k as u64);
@@ -323,12 +324,12 @@ fn stamp_register_address_forms_refuse() {
             assert_eq!(whole(&cb, &resolved).at(draw), Err(StampRefusal::RegisterWrite), "{form}");
         }
         // A memory destination is not a register write.
-        let cb = rig.cb(3);
+        let cb = rig.cb(4);
         cb.clear();
         cb.set(0x204, CLOSED);
         cb.raw(&[pm4_hdr(cmd::op::WRITE_DATA, 4, false), 5 << 8, 0x1000, 0, 0]);
         let draw = cb.draw();
-        let resolved = fold(4, &[cb.entry()]);
+        let resolved = fold(5, &[cb.entry()]);
         assert_eq!(whole(&cb, &resolved).at(draw), Ok(1));
     });
 }

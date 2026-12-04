@@ -52,14 +52,42 @@ impl CopySite {
     const ALL: [Self; 4] = [Self::NativeCopy, Self::Registration, Self::RegistrationFallback, Self::HeaderSnapshot];
     const NAMES: [&str; 4] = ["native_copy", "registration", "registration_fallback", "header_snapshot"];
 
-    fn read(self, addr: u64, bytes: &mut [u8], map: u64) -> Option<()> {
-        match copy_checked_reason(addr, bytes, map) {
-            Ok(()) => Some(()),
-            Err(refusal) => {
-                self.refused(addr, bytes.len(), map, refusal);
-                None
-            }
+    fn read_with_retry<T, E>(self, mut read: impl FnMut(&mut CaptureReader) -> Result<T, E>) -> Result<T, CaptureReadError<E>> {
+        let first = self.attempt(&mut read);
+        if matches!(&first, Err(CaptureReadError::Refused { cause, .. }) if generation_refusal(*cause)) {
+            return self.retry(read);
         }
+        first
+    }
+
+    fn attempt<T, E>(self, read: impl FnOnce(&mut CaptureReader) -> Result<T, E>) -> Result<T, CaptureReadError<E>> {
+        let mut reader = CaptureReader { site: self, map: crate::mem::MAP_GEN.load(Acquire), cause: None };
+        read(&mut reader).map_err(|err| match reader.cause {
+            Some(cause) => CaptureReadError::Refused { cause, retried: false },
+            None => CaptureReadError::Invalid(err),
+        })
+    }
+
+    #[cold]
+    fn retry<T, E>(self, mut read: impl FnMut(&mut CaptureReader) -> Result<T, E>) -> Result<T, CaptureReadError<E>> {
+        let second = self.attempt(&mut read);
+        // The first retry also supplies the old native shadow digest verdict.
+        if matches!(self, Self::NativeCopy) {
+            record_shadow(second.is_ok());
+        }
+        let mut result = if matches!(&second, Err(CaptureReadError::Refused { cause, .. }) if generation_refusal(*cause)) {
+            self.attempt(read)
+        } else {
+            second
+        };
+        with_diagnostics(|d| {
+            let counters = if result.is_ok() { &d.retry_ok } else { &d.retry_fail };
+            counters[self as usize].fetch_add(1, Relaxed);
+        });
+        if let Err(CaptureReadError::Refused { retried, .. }) = &mut result {
+            *retried = true;
+        }
+        result
     }
 
     #[cold]
@@ -79,6 +107,40 @@ impl CopySite {
     }
 }
 
+fn generation_refusal(cause: CopyRefusalCause) -> bool {
+    matches!(cause, CopyRefusalCause::GenEntry | CopyRefusalCause::GenMid | CopyRefusalCause::GenPost)
+}
+
+enum CaptureReadError<E> {
+    Refused { cause: CopyRefusalCause, retried: bool },
+    Invalid(E),
+}
+
+struct CaptureReader {
+    site: CopySite,
+    map: u64,
+    cause: Option<CopyRefusalCause>,
+}
+
+impl CaptureReader {
+    fn read(&mut self, addr: u64, bytes: &mut [u8]) -> Option<()> {
+        #[cfg(test)]
+        let (addr, map) = BEFORE_CAPTURE_READ.with(|hook| {
+            hook.borrow_mut().as_mut().map_or((addr, self.map), |read| read(self.site, addr, self.map))
+        });
+        #[cfg(not(test))]
+        let map = self.map;
+        match copy_checked_reason(addr, bytes, map) {
+            Ok(()) => Some(()),
+            Err(refusal) => {
+                self.cause = Some(refusal.cause);
+                self.site.refused(addr, bytes.len(), map, refusal);
+                None
+            }
+        }
+    }
+}
+
 const NOT_ACCEPTED: u8 = 0;
 const RETAIN: u8 = 1;
 const REUSE_NONE: u8 = 2;
@@ -88,6 +150,8 @@ const DRAIN_BASE: u8 = 4;
 struct Diagnostics {
     copy_refusals: [[AtomicU64; 11]; 4],
     refusal_lines: [AtomicU64; 4],
+    retry_ok: [AtomicU64; 4],
+    retry_fail: [AtomicU64; 4],
     shadow_ok: AtomicU64,
     shadow_fail: AtomicU64,
     stamp_registration: AtomicU64,
@@ -100,6 +164,8 @@ impl Diagnostics {
         Self {
             copy_refusals: [const { [const { AtomicU64::new(0) }; 11] }; 4],
             refusal_lines: [const { AtomicU64::new(0) }; 4],
+            retry_ok: [const { AtomicU64::new(0) }; 4],
+            retry_fail: [const { AtomicU64::new(0) }; 4],
             shadow_ok: AtomicU64::new(0),
             shadow_fail: AtomicU64::new(0),
             stamp_registration: AtomicU64::new(0),
@@ -122,6 +188,8 @@ impl Diagnostics {
         if matches!(site, CopySite::NativeCopy) {
             write!(&mut row, " shadow_ok={} shadow_fail={}", self.shadow_ok.load(Relaxed), self.shadow_fail.load(Relaxed)).unwrap();
         }
+        write!(&mut row, " retry_ok={} retry_fail={}",
+            self.retry_ok[site as usize].load(Relaxed), self.retry_fail[site as usize].load(Relaxed)).unwrap();
         row
     }
 
@@ -171,6 +239,8 @@ thread_local! {
     static TEST_CAPTURE_PAUSED: Cell<bool> = const { Cell::new(false) };
     static BEFORE_NATIVE_COPY: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
     static BEFORE_SHADOW_COPY: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    static BEFORE_CAPTURE_READ: std::cell::RefCell<Option<Box<dyn FnMut(CopySite, u64, u64) -> (u64, u64)>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Select the capture-capable loops even when capture will activate later.
@@ -264,7 +334,7 @@ struct CodeArena {
 enum NativeCopyError {
     Capacity,
     Changed,
-    Read { addr: u64, len: usize, map: u64, refusal: CopyRefusal },
+    Read,
 }
 
 impl CodeArena {
@@ -297,21 +367,21 @@ impl CodeArena {
         Some(())
     }
 
-    fn capture(&self, addr: u64, source: NativeSource, span: CodeSpan) -> Result<NativeRegistration, NativeCopyError> {
+    fn capture(&self, addr: u64, source: NativeSource, span: CodeSpan) -> Result<NativeRegistration, CaptureReadError<NativeCopyError>> {
         #[cfg(test)]
         if let Some(before_copy) = BEFORE_NATIVE_COPY.with(|hook| hook.borrow_mut().take()) {
             before_copy();
         }
-        let map = crate::mem::MAP_GEN.load(Acquire);
+        CopySite::NativeCopy.read_with_retry(|reader| self.copy_source(addr, source, span, reader))
+    }
+
+    fn copy_source(&self, addr: u64, source: NativeSource, span: CodeSpan, reader: &mut CaptureReader) -> Result<NativeRegistration, NativeCopyError> {
         let mut block = [0u8; 4096];
         let mut digest = Fnv::new();
         let mut offset = 0;
         while offset < source.len {
             let bytes = &mut block[..(source.len - offset).min(4096)];
-            let at = addr + offset as u64;
-            if let Err(refusal) = copy_checked_reason(at, bytes, map) {
-                return Err(NativeCopyError::Read { addr: at, len: bytes.len(), map, refusal });
-            }
+            reader.read(addr + offset as u64, bytes).ok_or(NativeCopyError::Read)?;
             self.copy(span, offset, bytes).ok_or(NativeCopyError::Capacity)?;
             digest.bytes(bytes);
             offset += bytes.len();
@@ -355,6 +425,10 @@ fn count_shadow_copy(addr: u64, source: NativeSource) {
         }
         digest.finish() == source.code_hash
     };
+    record_shadow(matches);
+}
+
+fn record_shadow(matches: bool) {
     with_diagnostics(|d| {
         let count = if matches { &d.shadow_ok } else { &d.shadow_fail };
         count.fetch_add(1, Relaxed);
@@ -451,20 +525,20 @@ impl NativeWitness {
         if span.is_none() {
             *span = arena.reserve(source.len);
         }
-        let result = span.ok_or(NativeCopyError::Capacity).and_then(|span| arena.capture(addr, source, span));
+        let result = span.ok_or(CaptureReadError::Invalid(NativeCopyError::Capacity))
+            .and_then(|span| arena.capture(addr, source, span));
         let state = match &result {
             Ok(verified) => {
                 unsafe { (*self.verified.get()).write(*verified) };
                 Self::VERIFIED
             }
-            Err(NativeCopyError::Capacity) => Self::FULL,
-            Err(NativeCopyError::Changed) => Self::CODE_CHANGED,
-            Err(NativeCopyError::Read { .. }) => Self::READ_FAILED,
+            Err(CaptureReadError::Invalid(NativeCopyError::Capacity)) => Self::FULL,
+            Err(CaptureReadError::Invalid(NativeCopyError::Changed)) => Self::CODE_CHANGED,
+            Err(CaptureReadError::Invalid(NativeCopyError::Read) | CaptureReadError::Refused { .. }) => Self::READ_FAILED,
         };
         self.state.store(state, Release);
-        // A registration can retry as soon as READ_FAILED is published.
-        if let Err(NativeCopyError::Read { addr: at, len, map, refusal }) = result {
-            CopySite::NativeCopy.refused(at, len, map, refusal);
+        // Keep the original shadow probe after publication for other refusals.
+        if let Err(CaptureReadError::Refused { retried: false, .. }) = result {
             count_shadow_copy(addr, source);
         }
     }
@@ -489,27 +563,29 @@ struct Header {
 
 impl Header {
     fn snapshot(h: u64, program_lo: u32) -> Option<Self> {
+        CopySite::HeaderSnapshot.read_with_retry(|reader| Self::read(h, program_lo, reader)).ok()
+    }
+
+    fn read(h: u64, program_lo: u32, reader: &mut CaptureReader) -> Result<Self, ()> {
         use crate::hle::libs::agc::shader::{CX_REGS, NUM_CX, NUM_SH, SH_REGS};
-        let map = crate::mem::MAP_GEN.load(Acquire);
-        let copy = |addr, dst: &mut [u8]| CopySite::HeaderSnapshot.read(addr, dst, map);
         let mut data = Self {
             len: 0x1e, hash: 0, bytes: [0; MAX_HEADER_BYTES], native: NativeWitness::new(Unformed::RegisteredBytes),
         };
-        copy(h + 0x40, &mut data.bytes[..data.len])?;
+        reader.read(h + 0x40, &mut data.bytes[..data.len]).ok_or(())?;
         let cx = usize::from(data.bytes[(NUM_CX - 0x40) as usize]);
         let sh = usize::from(data.bytes[(NUM_SH - 0x40) as usize]);
         for (field, count) in [(CX_REGS, cx), (SH_REGS, sh)] {
             if count != 0 {
                 let mut ptr = [0; 8];
-                copy(h + field, &mut ptr)?;
+                reader.read(h + field, &mut ptr).ok_or(())?;
                 let end = data.len + count * 8;
-                copy(u64::from_le_bytes(ptr), &mut data.bytes[data.len..end])?;
+                reader.read(u64::from_le_bytes(ptr), &mut data.bytes[data.len..end]).ok_or(())?;
                 data.len = end;
             }
         }
-        normalize_header(&mut data.bytes[..data.len], cx, program_lo)?;
+        normalize_header(&mut data.bytes[..data.len], cx, program_lo).ok_or(())?;
         data.hash = checksum(&data.bytes[..data.len]);
-        Some(data)
+        Ok(data)
     }
 }
 
@@ -1095,32 +1171,39 @@ pub(crate) fn registered_stage(kind: u8, header: u64, code: u64, stamp_store: bo
 
 fn read_registration(header: u64, code: u64, stamp_store: bool) -> Result<RegisteredSource, DropReason> {
     let _flight = Capture::enter().ok_or(DropReason::Busy)?;
-    let map = crate::mem::MAP_GEN.load(Acquire);
-    let read = |addr, dst: &mut [u8]| CopySite::Registration.read(addr, dst, map);
-    let mut digest = Fnv::new();
-    let mut len = 0;
-    let native = super::store::startup::measure_registration(stamp_store, |hashed| RegisteredStage::read_with_code(header, code, read, hashed, |size, _, bytes| {
-        len = size;
-        digest.bytes(bytes);
-        Some(())
-    })).map(|stage| NativeSource { stage, len, code_hash: digest.finish() });
+    let native = super::store::startup::measure_registration(stamp_store, |mut hashed| {
+        CopySite::Registration.read_with_retry(|reader| {
+            let mut digest = Fnv::new();
+            let mut len = 0;
+            let stage = RegisteredStage::read_with_code(header, code,
+                |addr, dst| reader.read(addr, dst), hashed.as_deref_mut(), |size, _, bytes| {
+                    len = size;
+                    digest.bytes(bytes);
+                    Some(())
+                })?;
+            Ok(NativeSource { stage, len, code_hash: digest.finish() })
+        })
+    });
 
-    let content = match native {
-        Ok(source) => source.stage.content,
+    let (native, content) = match native {
+        Ok(source) => (Ok(source), source.stage.content),
+        Err(CaptureReadError::Refused { .. }) => return Err(DropReason::Unreadable),
         // A native layout or input rejection still has its own program identity.
-        Err(_) => {
-            let read = |addr, dst: &mut [u8]| CopySite::RegistrationFallback.read(addr, dst, map);
-            let mut sizes = [0; 8];
-            read(header + 0x40, &mut sizes).ok_or(DropReason::Unreadable)?;
-            let header_len = u64::from(u32::from_le_bytes(sizes[..4].try_into().unwrap()));
-            let code_len = u64::from(u32::from_le_bytes(sizes[4..].try_into().unwrap()));
-            let header_len = if (0x60..=0x10000).contains(&header_len) { header_len } else { 0x60 };
-            if !(4..=0x100000).contains(&code_len) {
-                return Err(DropReason::Unreadable);
-            }
-            let h_end = header.checked_add(header_len).ok_or(DropReason::Unreadable)?;
-            let c_end = code.checked_add(code_len).ok_or(DropReason::Unreadable)?;
-            content_hash(header..h_end, code..c_end, read).ok_or(DropReason::Unreadable)?
+        Err(CaptureReadError::Invalid(reason)) => {
+            let content = CopySite::RegistrationFallback.read_with_retry(|reader| {
+                let mut sizes = [0; 8];
+                reader.read(header + 0x40, &mut sizes).ok_or(())?;
+                let header_len = u64::from(u32::from_le_bytes(sizes[..4].try_into().unwrap()));
+                let code_len = u64::from(u32::from_le_bytes(sizes[4..].try_into().unwrap()));
+                let header_len = if (0x60..=0x10000).contains(&header_len) { header_len } else { 0x60 };
+                if !(4..=0x100000).contains(&code_len) {
+                    return Err(());
+                }
+                let h_end = header.checked_add(header_len).ok_or(())?;
+                let c_end = code.checked_add(code_len).ok_or(())?;
+                content_hash(header..h_end, code..c_end, |addr, dst| reader.read(addr, dst)).ok_or(())
+            }).map_err(|_| DropReason::Unreadable)?;
+            (Err(reason), content)
         }
     };
     Ok(RegisteredSource { code, content: content.get(), native })
@@ -1729,10 +1812,10 @@ mod tests {
             slot.store(draws, Relaxed);
         }
         assert_eq!(counts.rows(), [
-            "A7 COPY_REFUSALS site=native_copy bounds=1 gen_entry=2 query=3 protect=4 gen_mid=5 armed_plain=6 armed_held=7 rpm_fail=8 rpm_short=9 gen_post=10 armed_post=11 shadow_ok=12 shadow_fail=13",
-            "A7 COPY_REFUSALS site=registration bounds=0 gen_entry=0 query=0 protect=0 gen_mid=0 armed_plain=0 armed_held=0 rpm_fail=0 rpm_short=0 gen_post=0 armed_post=0",
-            "A7 COPY_REFUSALS site=registration_fallback bounds=0 gen_entry=0 query=0 protect=0 gen_mid=0 armed_plain=0 armed_held=0 rpm_fail=0 rpm_short=0 gen_post=0 armed_post=0",
-            "A7 COPY_REFUSALS site=header_snapshot bounds=0 gen_entry=0 query=0 protect=0 gen_mid=0 armed_plain=0 armed_held=0 rpm_fail=0 rpm_short=0 gen_post=0 armed_post=0",
+            "A7 COPY_REFUSALS site=native_copy bounds=1 gen_entry=2 query=3 protect=4 gen_mid=5 armed_plain=6 armed_held=7 rpm_fail=8 rpm_short=9 gen_post=10 armed_post=11 shadow_ok=12 shadow_fail=13 retry_ok=0 retry_fail=0",
+            "A7 COPY_REFUSALS site=registration bounds=0 gen_entry=0 query=0 protect=0 gen_mid=0 armed_plain=0 armed_held=0 rpm_fail=0 rpm_short=0 gen_post=0 armed_post=0 retry_ok=0 retry_fail=0",
+            "A7 COPY_REFUSALS site=registration_fallback bounds=0 gen_entry=0 query=0 protect=0 gen_mid=0 armed_plain=0 armed_held=0 rpm_fail=0 rpm_short=0 gen_post=0 armed_post=0 retry_ok=0 retry_fail=0",
+            "A7 COPY_REFUSALS site=header_snapshot bounds=0 gen_entry=0 query=0 protect=0 gen_mid=0 armed_plain=0 armed_held=0 rpm_fail=0 rpm_short=0 gen_post=0 armed_post=0 retry_ok=0 retry_fail=0",
             "A7 STAMP_UNREADABLE registration=14 snapshot=15",
             "A7 UNREADABLE_DRAWS not_accepted=2 retain=3 reuse_none=5 drain_code=7 drain_base=11 total=28",
         ]);
@@ -1849,11 +1932,18 @@ mod tests {
         }
 
         fn register(&self, addr: u64, words: usize, header_marker: u32) {
-            use crate::hle::libs::agc::{sceAgcCreateShader, shader::*};
             let h = addr + 0x100;
+            self.write_header(h, words * 4, header_marker);
+            let mut out = 0;
+            assert_eq!(unsafe { crate::hle::libs::agc::sceAgcCreateShader(&mut out, h, addr) }, 0);
+            assert_eq!(out, h);
+        }
+
+        fn write_header(&self, h: u64, code_len: usize, header_marker: u32) {
+            use crate::hle::libs::agc::shader::*;
             let header = unsafe { std::slice::from_raw_parts_mut(h as *mut u8, 0xa0) };
             header.fill(0);
-            for (offset, word) in [(0, MAGIC), (4, VERSION), (0x40, 0xa0), (0x44, (words * 4) as u32),
+            for (offset, word) in [(0, MAGIC), (4, VERSION), (0x40, 0xa0), (0x44, code_len as u32),
                 (0x9c, header_marker), (0x58, 0x00020030), (0x60, 0x0c8), (0x68, 0x0c9), (0x78, 0x2d5)]
             {
                 header[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
@@ -1861,9 +1951,6 @@ mod tests {
             header[NUM_SH as usize] = 2;
             header[SH_REGS as usize] = 0x40;
             header[SPECIALS as usize] = 0x48;
-            let mut out = 0;
-            assert_eq!(unsafe { sceAgcCreateShader(&mut out, h, addr) }, 0);
-            assert_eq!(out, h);
         }
     }
 
@@ -2179,6 +2266,152 @@ mod tests {
         witness.offer(&arena, 1, source);
         assert!(BEFORE_SHADOW_COPY.with(|hook| hook.borrow().is_none()));
         assert_eq!(witness.get().err(), Some(Unformed::RegisteredBytes));
+    }
+
+    fn with_read_hook<T>(hook: impl FnMut(CopySite, u64, u64) -> (u64, u64) + 'static, body: impl FnOnce() -> T) -> T {
+        BEFORE_CAPTURE_READ.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+        let result = body();
+        BEFORE_CAPTURE_READ.with(|slot| *slot.borrow_mut() = None);
+        result
+    }
+
+    fn retry_counts(site: CopySite) -> (u64, u64) {
+        with_diagnostics(|d| (d.retry_ok[site as usize].load(Relaxed), d.retry_fail[site as usize].load(Relaxed)))
+    }
+
+    // Exercise the real entry check with a stale snapshot without racing other tests.
+    fn stale(map: u64) -> u64 { map ^ (1 << 63) }
+
+    #[test]
+    fn native_generation_retry_restarts_at_zero_and_is_bounded() {
+        use super::super::store_id::{HeaderInputs, VertexInputs};
+        use std::rc::Rc;
+
+        let memory = GuestShaders::new();
+        let addr = memory.code(0, &[0xbf810000]);
+        let len = 4100;
+        let bytes = unsafe { std::slice::from_raw_parts(addr as *const u8, len) };
+        let mut digest = Fnv::new();
+        digest.bytes(bytes);
+        let source = NativeSource {
+            stage: RegisteredStage {
+                content: std::num::NonZeroU64::new(1).unwrap(),
+                inputs: HeaderInputs::Vertex(VertexInputs { wave64: false, instance_location: None }),
+                ps_shader_control: None,
+            },
+            len, code_hash: digest.finish(),
+        };
+        let cases = [
+            (1, false, 2, (1, 0), None),
+            (3, false, 3, (1, 1), Some(Unformed::RegisteredBytes)),
+            (0, true, 1, (1, 1), Some(Unformed::RegisteredBytes)),
+        ];
+        for (generations, bounds, expected, retries, error) in cases {
+            let attempts = Rc::new(Cell::new(0));
+            let count = attempts.clone();
+            let arena = CodeArena::new(len);
+            let witness = NativeWitness::new(Unformed::RegisteredLayout);
+            with_read_hook(move |_, at, map| {
+                if at == addr {
+                    count.set(count.get() + 1);
+                } else if bounds {
+                    return (1, map);
+                } else if count.get() <= generations {
+                    return (at, stale(map));
+                }
+                (at, map)
+            }, || witness.offer(&arena, addr, source));
+            assert_eq!(attempts.get(), expected);
+            assert_eq!(arena.used.load(Relaxed), len);
+            assert_eq!(retry_counts(CopySite::NativeCopy), retries);
+            let result = witness.get();
+            assert_eq!(result.as_ref().err().copied(), error);
+            if let Ok(registered) = result {
+                assert!(arena.matches(registered.code, &[0xbf810000]));
+            }
+        }
+        with_diagnostics(|d| {
+            let row = &d.copy_refusals[CopySite::NativeCopy as usize];
+            assert_eq!(row[CopyRefusalCause::GenEntry as usize].load(Relaxed), 4);
+            assert_eq!(row[CopyRefusalCause::Bounds as usize].load(Relaxed), 1);
+        });
+    }
+
+    #[test]
+    fn changed_bytes_after_generation_refusal_form_no_native_id() {
+        let temp = super::super::store::tests::Temp::new();
+        let memory = GuestShaders::new();
+        let state = test_state(&temp.0, 64, PAIRS);
+        let original = [0xbf810000];
+        let addr = memory.code(0, &original);
+        let mut first = true;
+        with_capture(state, || {
+            with_read_hook(move |site, at, map| {
+                if matches!(site, CopySite::NativeCopy) && std::mem::take(&mut first) {
+                    unsafe { (addr as *mut u32).write(0xbf800000) };
+                    return (at, stale(map));
+                }
+                (at, map)
+            }, || memory.register(addr, original.len(), 0));
+            memory.code(0, &original);
+            let stage = prepare_registered(addr);
+            let header = state.resolve_header(state.find_association(&stage).unwrap()).unwrap();
+            assert_eq!(header.native.get().err(), Some(Unformed::CodeChanged));
+            assert_eq!(retry_counts(CopySite::NativeCopy), (0, 1));
+            full_indexed_draw(state, &stage);
+        });
+        drain(state).unwrap();
+        let manifest = Manifest::read(&temp.0).unwrap();
+        let row = &manifest.complete(FAMILY).unwrap()[0];
+        assert_eq!(row.store_ids, [NativeTag::Unformed(Unformed::CodeChanged)].into());
+    }
+
+    #[test]
+    fn registration_restarts_the_digest_and_fallback_restarts_its_read() {
+        let temp = super::super::store::tests::Temp::new();
+        let memory = GuestShaders::new();
+        let state = test_state(&temp.0, 64, PAIRS);
+        let code = memory.code(0, &[0xbf810000]);
+        let header = code + 0x1100;
+        memory.write_header(header, 4100, 0);
+        with_capture(state, || {
+            for site in [CopySite::Registration, CopySite::RegistrationFallback] {
+                let clean = read_registration(header, code, false).unwrap();
+                let mut first = true;
+                let recovered = with_read_hook(move |current, addr, map| {
+                    if current as usize == site as usize && addr == code + 4096 && std::mem::take(&mut first) {
+                        return (addr, stale(map));
+                    }
+                    (addr, map)
+                }, || read_registration(header, code, false).unwrap());
+                assert_eq!(recovered.content, clean.content);
+                assert_eq!(recovered.native.map(|source| (source.len, source.code_hash)),
+                    clean.native.map(|source| (source.len, source.code_hash)));
+                assert_eq!(retry_counts(site), (1, 0));
+                // Use a non-native header for the fallback iteration.
+                unsafe { (header as *mut u32).write(0) };
+            }
+        });
+    }
+
+    #[test]
+    fn header_snapshot_restarts_after_a_late_generation_refusal() {
+        const PROGRAM_LO: u32 = 0xc8;
+        let memory = GuestShaders::new();
+        let code = memory.code(0, &[0xbf810000]);
+        memory.register(code, 1, 0);
+        let h = code + 0x100;
+        let clean = Header::snapshot(h, PROGRAM_LO).unwrap();
+        let mut first = true;
+        let recovered = with_read_hook(move |_, addr, map| {
+            if addr != h + 0x40 && std::mem::take(&mut first) {
+                return (addr, stale(map));
+            }
+            (addr, map)
+        }, || Header::snapshot(h, PROGRAM_LO).unwrap());
+        assert_eq!(recovered.hash, clean.hash);
+        assert_eq!(recovered.bytes[..recovered.len], clean.bytes[..clean.len]);
+        assert_eq!(retry_counts(CopySite::HeaderSnapshot), (1, 0));
     }
 
     #[test]

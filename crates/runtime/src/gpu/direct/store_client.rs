@@ -440,7 +440,7 @@ mod tests {
     fn header() -> PacketHeader {
         PacketHeader {
             entry: 0x100, root_user: 0, pair_count: 0, pairs_matched: 0, hash: 0x99, complete: true,
-            instance: Some(0), wave: Some(32), inputs: None, colors: None, early: None,
+            instance: Some(0), wave: Some(32), inputs: None, colors: None, early: None, user_end_plus_one: std::num::NonZeroU8::new(1),
         }
     }
 

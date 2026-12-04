@@ -8447,7 +8447,7 @@ mod tests {
             run: RunRef::default(), settled: Ok(()), consumed: AtomicU8::new(0), c3_outcome: AtomicU8::new(0), handover: UnsafeCell::new(None) };
         let vertex = PacketHeader {
             entry: 1, root_user: 0, pair_count: 0, pairs_matched: 0, hash: 1, complete: true, instance: Some(0), wave: Some(64),
-            inputs: None, colors: None, early: None,
+            inputs: None, colors: None, early: None, user_end_plus_one: None,
         };
         let pixel = PacketHeader { entry: 2, complete: false, instance: None, colors: Some([0; 8]),
             early: Some(false), ..vertex };
@@ -8511,7 +8511,7 @@ mod tests {
         let vertex = PacketHeader {
             entry: 1, root_user: 0, pair_count: 0, pairs_matched: 0,
             hash: 1, complete: true, instance: Some(0), wave: Some(64),
-            inputs: None, colors: None, early: None,
+            inputs: None, colors: None, early: None, user_end_plus_one: None,
         };
         let pixel = PacketHeader { entry: 2, complete: true, instance: None, colors: Some([0; 8]),
             early: Some(false), inputs: Some(0), ..vertex };

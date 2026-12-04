@@ -4,7 +4,8 @@
 //! from the recipe rows, the stage's `Spec` and the saved write bits; nothing is inferred. A
 //! recipe this module cannot represent exactly refuses as `program_interface`.
 
-use super::bindings::{ResourceKind, ResourceWriteBits, SgprWord, Word};
+use super::bindings::{MAX_PTRS, MAX_READS, ResourceKind, ResourceWriteBits, SgprWord, Word, read_count};
+use super::super::readers::PacketHeader;
 use super::part::{GS_USER_DATA, Refusal};
 use super::store::recipe::{RecipeOp, RecipeRow};
 use rdna::translate::{self as tr, Spec};
@@ -102,6 +103,8 @@ pub(in crate::gpu::native_pass) struct LoweredResource {
     pub global: Option<bool>,
     /// The descriptor words of the resource (4, 8 or 2).
     pub words: Box<[Src]>,
+    /// The same words as the evaluator's sources.
+    pub descriptor: Box<[Word]>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -125,6 +128,13 @@ pub(in crate::gpu::native_pass) struct LoweredStage {
     /// engine memory and adds none). None when a written resource has a slot of 64 or more, or
     /// no Binding row: the caller must treat what it may write as unknown.
     pub write_slots: Option<u64>,
+    /// The user word the translation overwrites with the draw's start instance (`gl_BaseInstance`,
+    /// `Spec::base_instance_sgpr`), when it is one of the stage's user words.
+    pub base_instance: Option<u8>,
+    /// `words` as the evaluator's sources, without the resolver's `Info` words.
+    pub sgpr_words: Box<[SgprWord]>,
+    /// Guest reads one evaluation makes: the pointer chain and the grouped loads.
+    pub reads: u16,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -134,6 +144,35 @@ pub(in crate::gpu::native_pass) struct Lowered {
     pub pixel: Option<(LoweredStage, u32)>,
     /// Any resource of either stage is written.
     pub writes_resource: bool,
+}
+
+/// What the seal's walk keeps of a stage's root guard (`packet.rs` `Guard`): `Consumed` only when
+/// the stage is enabled and its user data holds the root pair.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::gpu::native_pass) enum RootGuard { Consumed, NotConsumed, Stale }
+
+/// The sealed walk's root (`packet.rs` `Root`): the two address words the root setter copied, and the
+/// guard of each stage, `[vertex, pixel]`. C2-W builds it from `Read<Root>`; None for a root that
+/// was not read.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::gpu::native_pass) struct RootRecord {
+    pub words: [u32; 2],
+    pub guards: [RootGuard; 2],
+}
+
+/// A stage's header as the seal read it (`Read<Option<PacketHeader>>`): a failed read, no stage, or
+/// the header. A `Result<Option<PacketHeader>, E>` converts with `into`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::gpu::native_pass) enum StageHeader { Unread, Absent, Header(PacketHeader) }
+
+impl<E> From<Result<Option<PacketHeader>, E>> for StageHeader {
+    fn from(read: Result<Option<PacketHeader>, E>) -> Self {
+        match read {
+            Ok(Some(header)) => Self::Header(header),
+            Ok(None) => Self::Absent,
+            Err(_) => Self::Unread,
+        }
+    }
 }
 
 /// The saved facts of one stage.
@@ -214,17 +253,14 @@ pub(in crate::gpu::native_pass) fn lower_stage(
         match op {
             UserPointer if flags == 0 && b == 0 && c == 0 => {
                 if a.checked_add(2).is_none_or(|end| end > user_count) { return refuse(); }
-                ordinal[index] = Some(pointers.len() as u32);
-                pointers.push(PtrRef::UserPtr(a as u8));
+                ordinal[index] = Some(intern(&mut pointers, PtrRef::UserPtr(a as u8)));
             }
             PcPointer if flags == 0 && c == 0 => {
-                ordinal[index] = Some(pointers.len() as u32);
-                pointers.push(PtrRef::Pc(u64::from(a) | u64::from(b) << 32));
+                ordinal[index] = Some(intern(&mut pointers, PtrRef::Pc(u64::from(a) | u64::from(b) << 32)));
             }
             MemoryPointer if flags == 0 && c == 0 => {
                 let parent = pointer(a)?;
-                ordinal[index] = Some(pointers.len() as u32);
-                pointers.push(PtrRef::Mem(parent, b));
+                ordinal[index] = Some(intern(&mut pointers, PtrRef::Mem(parent, b)));
             }
             Load if resources.is_empty() && flags <= 1 => {
                 let ptr = pointers[pointer(a)? as usize];
@@ -265,10 +301,12 @@ pub(in crate::gpu::native_pass) fn lower_stage(
                 // The draw's sink writes one descriptor per item.
                 if c != 1 { return refuse(); }
                 let bits = write_bits[b as usize];
+                let descriptor = resource.words.iter().map(|&src| extended_word(src, &pointers)).collect::<Option<Box<[Word]>>>()
+                    .ok_or(Refusal::ProgramInterface)?;
                 outputs.push(LoweredResource {
                     kind, resource: b as u16, binding: a,
                     info_dst: u16::try_from(resource.info_dst).map_err(|_| Refusal::ProgramInterface)?,
-                    written: bits.written, global: bits.global, words: resource.words.clone().into(),
+                    written: bits.written, global: bits.global, words: resource.words.clone().into(), descriptor,
                 });
             }
             _ => return refuse(),
@@ -284,12 +322,47 @@ pub(in crate::gpu::native_pass) fn lower_stage(
     put(sgpr.c.saturating_add(1), Src::CodeBase { high: true })?;
     words.sort_by_key(|word| word.dst);
     let write_slots = write_slots(&outputs, write_bits);
+    // The evaluator's form of the block: the resolver's `Info` words are not its.
+    let sgpr_words = words.iter()
+        .filter(|word| !matches!(word.src, Src::Info { .. }))
+        .map(|word| extended_word(word.src, &pointers).map(|src| SgprWord { dst: word.dst, src }))
+        .collect::<Option<Box<[SgprWord]>>>().ok_or(Refusal::ProgramInterface)?;
+    let reads = read_count(&pointers, &sgpr_words, outputs.iter().map(|output| &*output.descriptor));
+    if pointers.len() > MAX_PTRS || reads > MAX_READS { return refuse(); }
+    let base_instance = spec.base_instance_sgpr
+        .and_then(|sgpr| sgpr.checked_sub(spec.user_base))
+        .filter(|&word| u32::from(word) < user_count)
+        .map(|word| word as u8);
     Ok(LoweredStage {
         code_hash, dwords: head.c as u16, sgpr_pc: sgpr.b as u8, sgpr_binding: sgpr.a,
         user_count: user_count as u8, user_mask: head.b, words: words.into(), pointers: pointers.into(),
         descriptors: u16::try_from(1 + outputs.len()).map_err(|_| Refusal::ProgramInterface)?,
         resources: outputs.into(),
-        write_slots,
+        write_slots, base_instance, sgpr_words, reads: reads as u16,
+    })
+}
+
+/// The ordinal of `ptr` among the stage's pointers, adding it when it is new: one entry for each
+/// distinct pointer, so an ordinal names exactly one chain.
+fn intern(pointers: &mut Vec<PtrRef>, ptr: PtrRef) -> u32 {
+    let at = pointers.iter().position(|&known| known == ptr).unwrap_or_else(|| {
+        pointers.push(ptr);
+        pointers.len() - 1
+    });
+    at as u32
+}
+
+/// A recipe source as the evaluator's source. `Info` is the resolver's and has none.
+pub(in crate::gpu::native_pass) fn extended_word(src: Src, pointers: &[PtrRef]) -> Option<Word> {
+    let ordinal = |ptr: PtrRef| pointers.iter().position(|&known| known == ptr).and_then(|at| u16::try_from(at).ok());
+    Some(match src {
+        Src::User(k) => Word::User(k),
+        Src::Load { ptr, byte } => Word::Load { ptr: ordinal(ptr)?, byte },
+        Src::CodeBase { high } => Word::CodeBase { high },
+        Src::Const(value) => Word::Const(value),
+        Src::PtrLo(ptr, bias) => Word::PtrLo { ptr: ordinal(ptr)?, bias },
+        Src::PtrHi(ptr, bias) => Word::PtrHi { ptr: ordinal(ptr)?, bias },
+        Src::Info { .. } => return None,
     })
 }
 
@@ -673,5 +746,154 @@ mod tests {
         let lowered = lower_stage(&rows(), &spec('v', 4), Some(&bits()), 0).unwrap();
         assert_eq!(program_interface(&lowered).err(), Some(Refusal::ProgramInterface));
         assert!(matches!(Kind::Sampler { compare: true }.read_kind(), ResourceKind::Sampler { compare: true }));
+    }
+}
+
+/// A recipe shaped like family 1's vertex stage (DRAFT-P3A-WORDS section 3): the root pair at user
+/// words 0 and 1, the start instance at word 2 (overwritten by `gl_BaseInstance` at SGPR 10), a
+/// pointer chain off the root, two groups of loads and two buffers.
+#[cfg(test)]
+pub(in crate::gpu::native_pass::direct) mod family {
+    use super::*;
+
+    pub const DWORDS: u32 = 31;
+    pub const CODE_BASE: u32 = 29;
+
+    pub fn spec(user: u16) -> Spec {
+        let mut spec = super::super::store::tests::sample().vs.key_spec().unwrap();
+        spec.user_sgprs = user;
+        spec.user_base = 8;
+        spec.base_instance_sgpr = Some(10);
+        spec
+    }
+
+    pub fn row(op: RecipeOp, flags: u16, a: u32, b: u32, c: u32) -> RecipeRow {
+        RecipeRow { op, flags, a, b, c }
+    }
+
+    /// Pointers: 0 user pair; 1 `[R]`; 2 `[R + 8]`; 3 `[R + 0x10]`.
+    pub fn rows() -> Vec<RecipeRow> {
+        use RecipeOp::*;
+        vec![
+            row(Stage, 1, 3 << 16, 0b011, DWORDS),
+            row(Sgpr, 0, 7, 0, CODE_BASE),
+            row(UserPointer, 0, 0, 0, 0),
+            row(MemoryPointer, 0, 2, 0, 0),
+            row(MemoryPointer, 0, 2, 8, 0),
+            row(MemoryPointer, 0, 2, 0x10, 0),
+            // 16 dwords at `[R + 8] + 0xc0` into block words 3 to 18; 2 at `+ 0x1c0` into 19 and 20.
+            row(Load, 0, 4, 0xc0, 3 | 16 << 16),
+            row(Load, 0, 4, 0x1c0, 19 | 2 << 16),
+            // A V# at `[R] + 0x10`, and another at `[R + 0x10] + 0x10`. Info blocks at 21 and 25.
+            row(Resource, 0x20, 0, 21, 0),
+            row(MemoryWord, 0, 3, 0x10, 0), row(MemoryWord, 0, 3, 0x14, 0),
+            row(MemoryWord, 0, 3, 0x18, 0), row(MemoryWord, 0, 3, 0x1c, 0),
+            row(Resource, 0x20, 1, 25, 0),
+            row(MemoryWord, 0, 5, 0x10, 0), row(MemoryWord, 0, 5, 0x14, 0),
+            row(MemoryWord, 0, 5, 0x18, 0), row(MemoryWord, 0, 5, 0x1c, 0),
+            row(Binding, 0, 9, 0, 1), row(Binding, 0, 2, 1, 1),
+        ]
+    }
+
+    pub fn bits() -> Vec<ResourceWriteBits> {
+        vec![ResourceWriteBits { written: false, global: Some(false) }; 2]
+    }
+
+    pub fn stage() -> LoweredStage {
+        lower_stage(&rows(), &spec(3), Some(&bits()), 0xfa11).unwrap()
+    }
+
+    pub fn lowered() -> Lowered {
+        Lowered { vertex: stage(), pixel: None, writes_resource: false }
+    }
+}
+
+#[cfg(test)]
+mod word_tests {
+    use super::family::{self, row};
+    use super::*;
+
+    #[test]
+    fn the_family_recipe_lowers_to_its_evaluator_words() {
+        let stage = family::stage();
+        assert_eq!(&*stage.pointers, [PtrRef::UserPtr(0), PtrRef::Mem(0, 0), PtrRef::Mem(0, 8), PtrRef::Mem(0, 0x10)]);
+        assert_eq!((stage.user_count, stage.user_mask, stage.base_instance, stage.dwords), (3, 0b011, Some(2), 31));
+        // Three memory pointers, the two groups of loads, and one group of descriptor words each.
+        assert_eq!(stage.reads, 3 + 2 + 2);
+        let words = &*stage.sgpr_words;
+        // The resolver's info words (21 to 28) are not the evaluator's.
+        assert!(words.iter().all(|word| !(21..29).contains(&word.dst)));
+        let at = |dst: u16| words.iter().find(|word| word.dst == dst).map(|word| word.src);
+        assert_eq!((at(0), at(2)), (Some(Word::User(0)), Some(Word::User(2))));
+        assert_eq!(at(3), Some(Word::Load { ptr: 2, byte: 0xc0 }));
+        assert_eq!(at(18), Some(Word::Load { ptr: 2, byte: 0xc0 + 60 }));
+        assert_eq!(at(20), Some(Word::Load { ptr: 2, byte: 0x1c4 }));
+        assert_eq!((at(29), at(30)), (Some(Word::CodeBase { high: false }), Some(Word::CodeBase { high: true })));
+        assert_eq!(&*stage.resources[0].descriptor, [0x10, 0x14, 0x18, 0x1c].map(|byte| Word::Load { ptr: 1, byte }));
+        assert_eq!(&*stage.resources[1].descriptor, [0x10, 0x14, 0x18, 0x1c].map(|byte| Word::Load { ptr: 3, byte }));
+    }
+
+    #[test]
+    fn every_source_but_the_resolvers_has_an_evaluator_word() {
+        let pointers = [PtrRef::UserPtr(0), PtrRef::Pc(0x40), PtrRef::Mem(1, 8)];
+        assert_eq!(extended_word(Src::User(3), &pointers), Some(Word::User(3)));
+        assert_eq!(extended_word(Src::Load { ptr: pointers[2], byte: 12 }, &pointers), Some(Word::Load { ptr: 2, byte: 12 }));
+        assert_eq!(extended_word(Src::CodeBase { high: true }, &pointers), Some(Word::CodeBase { high: true }));
+        assert_eq!(extended_word(Src::Const(7), &pointers), Some(Word::Const(7)));
+        assert_eq!(extended_word(Src::PtrLo(pointers[1], 4), &pointers), Some(Word::PtrLo { ptr: 1, bias: 4 }));
+        assert_eq!(extended_word(Src::PtrHi(pointers[0], 4), &pointers), Some(Word::PtrHi { ptr: 0, bias: 4 }));
+        assert_eq!(extended_word(Src::Info { resource: 0, dword: 1 }, &pointers), None);
+        // A pointer the stage does not hold has no ordinal.
+        assert_eq!(extended_word(Src::Load { ptr: PtrRef::Pc(8), byte: 0 }, &pointers), None);
+    }
+
+    #[test]
+    fn equal_pointers_share_one_ordinal_and_the_bounds_refuse() {
+        use RecipeOp::*;
+        let stage = |rows: &[RecipeRow], dwords: u32| {
+            let mut all = vec![row(Stage, 1, 3 << 16, 0b011, dwords), row(Sgpr, 0, 7, 0, dwords - 2), row(UserPointer, 0, 0, 0, 0)];
+            all.extend_from_slice(rows);
+            lower_stage(&all, &family::spec(3), Some(&[]), 0)
+        };
+        // Two rows for `[R + 8]`: the loads through either use the one pointer.
+        let shared = stage(&[
+            row(MemoryPointer, 0, 2, 8, 0), row(MemoryPointer, 0, 2, 8, 0),
+            row(Load, 0, 3, 0, 3 | 1 << 16), row(Load, 0, 4, 4, 4 | 1 << 16),
+        ], 40).unwrap();
+        assert_eq!(&*shared.pointers, [PtrRef::UserPtr(0), PtrRef::Mem(0, 8)]);
+        assert_eq!(shared.sgpr_words.iter().filter(|word| matches!(word.src, Word::Load { ptr: 1, .. })).count(), 2);
+        // 63 further distinct pointers make 64; one more is too many.
+        let pointers = |n: u32| (0..n).map(|i| row(MemoryPointer, 0, 2, 8 * i, 0)).collect::<Vec<_>>();
+        assert_eq!(stage(&pointers(63), 40).unwrap().pointers.len(), 64);
+        assert_eq!(stage(&pointers(64), 40).err(), Some(Refusal::ProgramInterface));
+        // One memory pointer and 63 one-dword loads that cannot share a copy are 64 reads; 64 loads are 65.
+        let loads = |n: u32| {
+            let mut rows = vec![row(MemoryPointer, 0, 2, 0, 0)];
+            rows.extend((0..n).map(|i| row(Load, 0, 3, 8 * i, (10 + i) | 1 << 16)));
+            rows
+        };
+        assert_eq!(stage(&loads(63), 400).unwrap().reads, 64);
+        assert_eq!(stage(&loads(64), 400).err(), Some(Refusal::ProgramInterface));
+    }
+    #[test]
+    fn the_base_instance_word_is_the_spec_sgpr_less_the_user_base() {
+        for (sgpr, user, expected) in [(Some(10), 3, Some(2)), (Some(8), 3, Some(0)), (Some(11), 3, None), (Some(7), 3, None), (None, 3, None)] {
+            let mut spec = family::spec(user);
+            spec.base_instance_sgpr = sgpr;
+            let stage = lower_stage(&family::rows(), &spec, Some(&family::bits()), 0).unwrap();
+            assert_eq!(stage.base_instance, expected, "{sgpr:?}");
+        }
+    }
+
+    #[test]
+    fn the_sealed_record_types_convert_the_walks_reads() {
+        let header = PacketHeader {
+            entry: 0x100, root_user: 0, pair_count: 0, pairs_matched: 0, hash: 1, complete: true, instance: Some(0),
+            wave: Some(32), inputs: None, colors: None, early: None, user_end_plus_one: std::num::NonZeroU8::new(4),
+        };
+        assert_eq!(header.user_end(), Some(3));
+        assert_eq!(StageHeader::from(Ok::<_, ()>(Some(header))), StageHeader::Header(header));
+        assert_eq!(StageHeader::from(Ok::<_, ()>(None)), StageHeader::Absent);
+        assert_eq!(StageHeader::from(Err::<Option<PacketHeader>, _>("gap")), StageHeader::Unread);
     }
 }

@@ -3,10 +3,10 @@
 <p align="center">
   <a href="https://discord.gg/rSr5JhxxtZ"><img src="https://img.shields.io/badge/Discord-Join%20the%20server-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Join the Discord" height="48"></a>
   &nbsp;&nbsp;
-  <a href="https://github.com/SulphurS16/Regaliant/releases/latest"><img src="https://img.shields.io/badge/Download-Latest%20release-2EA043?style=for-the-badge&logo=github&logoColor=white" alt="Download the latest release" height="48"></a>
+  <a href="https://github.com/SulphurS16/Regaliant/releases/latest"><img src="https://img.shields.io/badge/Download-Latest%20upstream%20release-2EA043?style=for-the-badge&logo=github&logoColor=white" alt="Download the latest upstream release" height="48"></a>
 </p>
 
-<p align="center"><b><a href="https://discord.gg/rSr5JhxxtZ">Join the Discord</a></b> for news, help and more ports. <b><a href="https://github.com/SulphurS16/Regaliant/releases/latest">Download the latest release</a></b> to play.</p>
+<p align="center"><b><a href="https://discord.gg/rSr5JhxxtZ">Join the Discord</a></b> for news, help and more ports. <b><a href="https://github.com/SulphurS16/Regaliant/releases/latest">Download the latest upstream release</a></b> to play.</p>
 
 Regaliant is an unofficial PC port of Demon's Souls (PS5) for Windows. It runs the game's own PS5 program from your copy of the game, with no CPU emulation. The PS5's system libraries are reimplemented for Windows, and the game's graphics run on Vulkan.
 
@@ -14,7 +14,17 @@ Regaliant is an unofficial PC port of Demon's Souls (PS5) for Windows. It runs t
 
 Not affiliated with, endorsed or sponsored by Sony Interactive Entertainment, Bluepoint Games, FromSoftware or any other rights holder. Demon's Souls is a trademark of Sony Interactive Entertainment.
 
-This is an early version.
+The upstream release is an early version.
+
+## What this fork is for
+
+This fork targets a steady 60 fps at ultra settings, even in the busiest areas, with fewer hitches and graphics faults. It builds on the Windows and Vulkan port and runs the game's native CPU code. The renderer redesign is in progress.
+
+The first step is to prove one small family of draws. The new path will take the render state, resource bindings and draw inputs the game emits and pass them to the port's Vulkan renderer. The old renderer still supplies render targets, buffers and placement for this pass. Scripted checks at 4-2 and 1-1 will compare the picture and timing and show which renderer handled each draw. The first native draw still needs to pass a live check. Other draw families move over as they pass their checks.
+
+Later stages will move resource handling over by family. The plan keeps GPU resources in device-local memory, uploads each resource version once where possible and reads back only results the game CPU uses. The fork will replace the old renderer and its tools once the new path covers their work.
+
+The fork keeps the RDNA shader translator. The goal is to prepare all compatible shader variants and driver binaries before play and reuse them until the graphics driver changes. Whole-game coverage and zero compilation during play still need verification. The translator's output needs its own correctness checks.
 
 ## Features
 
@@ -37,7 +47,7 @@ This is an early version.
 
 ## Performance
 
-The game runs at 60 fps or close to it in many places, and lower in the busiest ones: about 40 to 55 fps there on the main test PC (Ryzen 9 5900X, RTX 4090). The processor's single-core speed matters most.
+On the upstream base, the game runs at 60 fps or close to it in many places, and lower in the busiest ones: about 40 to 55 fps there on the main test PC (Ryzen 9 5900X, RTX 4090). The processor's single-core speed matters most.
 
 Shader preparation happens once. The first time you press Play, the game plays itself in the background, hidden and silent, to prepare its shaders: about an hour on a fast PC, longer on others. After that the game starts right away. After a graphics driver or port update, the launcher only compiles them again, without the self-play.
 
@@ -53,7 +63,7 @@ See [all known issues](docs/known-issues.md). Found a bug? Here is [how to repor
 
 ## Roadmap
 
-Goals, roughly in order. They are aims, not promises or dates.
+Upstream's goals, roughly in order. This list gives no promises or dates.
 
 - A steady 60 fps everywhere, the busiest places included, then higher frame rates for high-refresh screens.
 - Shorter shader preparation, then none. Shaders get compiled in the background while you play, without stutter.

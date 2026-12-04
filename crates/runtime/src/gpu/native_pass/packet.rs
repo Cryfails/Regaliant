@@ -14,15 +14,22 @@ mod c2w;
 pub(super) mod c3;
 pub(in crate::gpu) use c2w::{issue_native, old_attempt_stopped, skipped as c3_skipped};
 
-// NP10-REPORT.md:10749: peak 200 members, 512 slots (2.56x).
-pub(super) const MEMBERS: usize = 512;
+mod accounting;
+mod settle;
+mod storage;
+use settle::settle_members_profiled;
+use storage::{Bank, Chain, MemberView, RunRef};
+pub(super) use storage::{CHUNKS, FreeChunks};
+
+// Stack settlement and W's ordinary inline scratch keep their old bounds.
+const SETTLE_STACK: usize = 512;
 pub(super) const SLOT_COUNT: usize = PRODUCERS * PENDING;
 // NP10-REPORT.md:10749: 200 members at 20 bytes each (4,000 B).
 // 10,240 B is 2.56x that peak and fits all 512 contiguous slots.
-const SETTLE_SPAN_BYTES: usize = MEMBERS * 20;
+const SETTLE_SPAN_BYTES: usize = 512 * 20;
 // NP10-REPORT.md:10749: peak 200 member draws in a walk. Count at most
 // 512 span draws per walk (2.56x) and retain the uncapped high water.
-const SPAN_DRAWS: usize = MEMBERS;
+const SPAN_DRAWS: usize = 512;
 // DIAG-NP11 section 5 C3 bounds output to the first three mismatches.
 // One slot per requested row, with no spare rows.
 const BIAS_EXAMPLES: usize = 3;
@@ -222,7 +229,7 @@ struct Member {
     modifier: u64,
     base: Read<u64>,
     record: Read<[u32; 5]>,
-    run: usize,
+    run: RunRef,
     settled: Read<()>,
     consumed: AtomicU8,
     c3_outcome: AtomicU8,
@@ -300,6 +307,10 @@ struct Walk {
     legacy_reads: bool,
     count: usize,
     run_count: usize,
+    attempted: usize,
+    chain: Chain,
+    run: RunRef,
+    refused: bool,
     trackers: Option<[u32; 2]>,
     header_profile: HeaderProfile,
     values: OpenValues,
@@ -310,8 +321,7 @@ struct Slot {
     batch_owner: AtomicUsize,
     first_use_epoch: AtomicU64,
     walk: UnsafeCell<MaybeUninit<Walk>>,
-    members: UnsafeCell<[MaybeUninit<Member>; MEMBERS]>,
-    runs: UnsafeCell<[MaybeUninit<Run>; MEMBERS]>,
+    accounting: UnsafeCell<MaybeUninit<Option<Arc<accounting::Stats>>>>,
     sealed: UnsafeCell<MaybeUninit<SealedLink>>,
     faulted_pages: UnsafeCell<FaultedPages>,
 }
@@ -485,12 +495,20 @@ fn armed_ro_reads(settings: u64, epoch: u64) -> bool {
 pub(super) fn only() -> bool { ACTIVE.load(Relaxed) & PACKET_ONLY != 0 }
 pub(super) fn available() -> bool { POOL.get().is_some() }
 
+pub(super) fn prepare() -> Result<(), &'static str> {
+    POOL.get().map_or(Ok(()), |pool| pool.prepare_bank())
+}
+
 pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, site_timers: bool,
     legacy_reads: bool, label: &str, witness_b: bool, rres_w: bool, rres_w2: bool, c3: Option<Arc<c3::Score>>,
 ) {
     let Some(pool) = POOL.get() else { return; };
     let c2w = c3.is_some();
-    for cap in [&pool.producer_cap, &pool.pending_cap, &pool.member_cap, &pool.submission_cap, &pool.caller_cap, &pool.span_draw_cap, &pool.example_cap, &pool.read_failure_cap, &pool.read_sample_cap, &pool.faulted_pages_cap, &pool.pair_list_cap, &pool.settle_span_cap] {
+    #[cfg(test)]
+    pool.prepare_bank().unwrap();
+    pool.arms.arm(epoch);
+    pool.span_draw_budget.store(SPAN_DRAWS, Relaxed);
+    for cap in [&pool.producer_cap, &pool.pending_cap, &pool.submission_cap, &pool.caller_cap, &pool.span_draw_cap, &pool.example_cap, &pool.read_failure_cap, &pool.read_sample_cap, &pool.faulted_pages_cap, &pool.pair_list_cap, &pool.settle_span_cap] {
         cap.reset();
     }
     pool.producer_cap.see(pool.live_producers.load(Relaxed));
@@ -601,6 +619,7 @@ pub(super) fn stop() {
             }
         }
     }
+    if let Some(stats) = pool.arms.control() { stats.freeze(); }
 }
 
 pub(super) fn warm_slots(epoch: u64) -> [u64; 2] {
@@ -1321,7 +1340,8 @@ struct BiasExample {
 // At most 64 * 511 slots are lost to tails, leaving 229,440 runs (2.61x).
 // A run can name one pair and two headers, which bounds the report tables.
 const HEADER_OBSERVATION_BLOCKS: usize = 512;
-const HEADER_OBSERVATIONS: usize = HEADER_OBSERVATION_BLOCKS * MEMBERS;
+const OBS_PER_BLOCK: usize = 512;
+const HEADER_OBSERVATIONS: usize = HEADER_OBSERVATION_BLOCKS * OBS_PER_BLOCK;
 const HEADER_OBSERVATION_BYTES: usize = 96;
 const HEADER_OBSERVATION_FLIPS: usize = super::report::LONG_INTERVALS;
 
@@ -1340,7 +1360,7 @@ struct ObservedRun {
 
 struct HeaderObservationBlock {
     previous: UnsafeCell<usize>,
-    runs: UnsafeCell<[MaybeUninit<ObservedRun>; MEMBERS]>,
+    runs: UnsafeCell<[MaybeUninit<ObservedRun>; OBS_PER_BLOCK]>,
 }
 
 struct HeaderObservationDrops {
@@ -1418,7 +1438,7 @@ impl HeaderObservations {
     unsafe fn append(&self, producer: usize, epoch: u64, run: ObservedRun) {
         let cursor = unsafe { &mut *self.cursors[producer].get() };
         if !cursor.select_epoch(epoch) { return; }
-        if cursor.tail == 0 || cursor.used == MEMBERS {
+        if cursor.tail == 0 || cursor.used == OBS_PER_BLOCK {
             let index = self.next.load(Relaxed);
             let index = if index < self.blocks.len() {
                 self.next.fetch_add(1, Relaxed)
@@ -1457,7 +1477,7 @@ impl HeaderObservations {
             let rows = unsafe { &*block.runs.get() };
             runs.extend(rows[..used].iter().map(|run| unsafe { run.assume_init_ref() }));
             link = unsafe { *block.previous.get() };
-            used = MEMBERS;
+            used = OBS_PER_BLOCK;
         }
     }
 }
@@ -1559,7 +1579,9 @@ struct Pool {
     w_parts: parking_lot::RwLock<Option<(u64, Arc<[AtomicU64]>)>>,
     producer_cap: Cap,
     pending_cap: Cap,
-    member_cap: Cap,
+    bank: OnceLock<Bank>,
+    arms: accounting::Arms,
+    span_draw_budget: AtomicUsize,
     submission_cap: Cap,
     span_draw_cap: Cap,
     example_cap: Cap,
@@ -1610,9 +1632,11 @@ impl Pool {
             producers: (0..PRODUCERS).map(|_| Producer::new()).collect(),
             header_observations: OnceLock::new(),
             // The atomic state is zero (FREE), and both payloads are MaybeUninit.
-            slots: unsafe { DemandZero::new(PRODUCERS * PENDING) },
+            slots: unsafe { DemandZero::new(SLOT_COUNT) },
             w_parts: parking_lot::RwLock::new(None),
-            producer_cap: Cap::new(), pending_cap: Cap::new(), member_cap: Cap::new(),
+            producer_cap: Cap::new(), pending_cap: Cap::new(),
+            bank: OnceLock::new(), arms: accounting::Arms::new(),
+            span_draw_budget: AtomicUsize::new(SPAN_DRAWS),
             submission_cap: Cap::new(), span_draw_cap: Cap::new(), example_cap: Cap::new(),
             examples_used: AtomicUsize::new(0), examples: [const { ReportSample::new() }; BIAS_EXAMPLES],
             e1_failure: ReportSample::new(),
@@ -1641,6 +1665,27 @@ impl Pool {
     fn bytes(&self) -> usize {
         self.producers.len() * size_of::<Producer>() + self.slots.len() * size_of::<Slot>() + size_of::<Self>()
             + self.header_observations.get().map_or(0, HeaderObservations::bytes)
+            + self.bank.get().map_or(0, Bank::bytes)
+    }
+
+    fn prepare_bank(&self) -> Result<(), &'static str> {
+        if self.bank.get().is_none() {
+            let bank = Bank::new(CHUNKS)?;
+            let _ = self.bank.set(bank);
+        }
+        Ok(())
+    }
+
+    fn bank(&self) -> &Bank {
+        #[cfg(test)]
+        return self.bank.get_or_init(|| Bank::new(1024).unwrap());
+        #[cfg(not(test))]
+        self.bank.get().unwrap()
+    }
+
+    fn view<'a>(&'a self, walk: &'a Walk) -> MemberView<'a> {
+        // The walk is borrowed under a producer, acceptor, or batch owner.
+        unsafe { self.bank().view(walk.chain, walk.count, walk.run_count) }
     }
 
     fn arm_w_parts(&self, epoch: u64) {
@@ -1694,6 +1739,9 @@ impl Pool {
 
     fn reserve(&self, index: usize, producer: &mut ProducerState, mut walk: Walk) -> Option<usize> {
         if producer.open.is_some() { return None; }
+        let accounting = self.arms.pin(index, walk.epoch);
+        #[cfg(not(test))]
+        if accounting.is_none() { return None; }
         for step in 0..PENDING {
             let offset = (producer.next + step) % PENDING;
             let id = index * PENDING + offset;
@@ -1715,7 +1763,10 @@ impl Pool {
                     self.totals.profile.faulted_init_ticks.fetch_add(clock.finish(), Relaxed);
                 }
             }
-            unsafe { (*slot.walk.get()).write(walk); }
+            unsafe {
+                (*slot.walk.get()).write(walk);
+                (*slot.accounting.get()).write(accounting);
+            }
             producer.open = Some(id);
             return Some(id);
         }
@@ -1723,20 +1774,51 @@ impl Pool {
         None
     }
 
-    fn append(&self, id: usize, member: Member) -> bool {
+    fn ensure_room(&self, id: usize, walk: &mut Walk) -> bool {
+        walk.attempted += 1;
+        if walk.refused { return false; }
         let slot = &self.slots[id];
-        // Called only with the producer claim and its current open slot.
-        let walk = unsafe { (*slot.walk.get()).assume_init_mut() };
-        if walk.count >= MEMBERS {
-            if walk.count == MEMBERS { self.member_cap.hit(); }
-            walk.count += 1;
-            self.member_cap.see(walk.count);
-            return false;
-        }
-        unsafe { (&mut *slot.members.get())[walk.count].write(member); }
+        let mut writer = unsafe { self.bank().writer(&mut walk.chain, id / PENDING) };
+        if writer.ensure_room(walk.count, || {
+            if let Some(stats) = slot.stats() { stats.acquire(); }
+        }) { return true; }
+        walk.refused = true;
+        if let Some(stats) = slot.stats() { stats.refusals.fetch_add(1, Relaxed); }
+        self.return_chain(slot, walk);
+        false
+    }
+
+    fn push_run(&self, id: usize, walk: &mut Walk, run: Run) {
+        let mut writer = unsafe { self.bank().writer(&mut walk.chain, id / PENDING) };
+        walk.run = writer.push_run(walk.run_count, run);
+        walk.run_count += 1;
+    }
+
+    fn push_member(&self, id: usize, walk: &mut Walk, member: Member) {
+        let mut writer = unsafe { self.bank().writer(&mut walk.chain, id / PENDING) };
+        writer.push_member(walk.count, member);
         walk.count += 1;
-        self.member_cap.see(walk.count);
+    }
+
+    #[cfg(test)]
+    fn append(&self, id: usize, mut member: Member) -> bool {
+        let walk = unsafe { (*self.slots[id].walk.get()).assume_init_mut() };
+        if !self.ensure_room(id, walk) { return false; }
+        if walk.run_count == 0 { self.push_run(id, walk, Run::default()); }
+        member.run = walk.run;
+        self.push_member(id, walk, member);
         true
+    }
+
+    fn return_chain(&self, slot: &Slot, walk: &mut Walk) {
+        let stats = slot.stats();
+        unsafe {
+            self.bank().release(&mut walk.chain, walk.count, walk.run_count, || {
+                if let Some(stats) = stats { stats.give_back(1); }
+            });
+        }
+        walk.count = 0;
+        walk.run_count = 0;
     }
 
     fn close(&self, id: usize) {
@@ -1754,10 +1836,16 @@ impl Pool {
         let producer = &self.producers[index];
         let was_last = producer.pending.fetch_sub(1, AcqRel) == 1;
         let slot = &self.slots[id];
-        let walk = unsafe { (*slot.walk.get()).assume_init_ref() };
+        let walk = unsafe { (*slot.walk.get()).assume_init_mut() };
         if let Some(pages) = slot.faulted_pages(walk) {
             pages.flush_reads(&self.totals.k2, walk.epoch);
         }
+        if let Some(stats) = slot.stats() {
+            if walk.refused && self.arms.is_current(stats) { self.totals.unmatched.fetch_add(1, Relaxed); }
+            stats.terminal(walk.attempted);
+        }
+        self.return_chain(slot, walk);
+        drop(unsafe { (*slot.accounting.get()).assume_init_read() });
         slot.batch_owner.store(0, Relaxed);
         slot.state.store(FREE, Release);
         if was_last && producer.retired.load(Acquire) != 0 {
@@ -1778,9 +1866,8 @@ impl Pool {
     fn caps(&self, out: &mut String, label: &str) {
         self.producer_cap.render(out, label, "producers", PRODUCERS);
         self.pending_cap.render(out, label, "pending_per_producer", PENDING);
-        self.member_cap.render(out, label, "members_per_walk", MEMBERS);
         self.submission_cap.render(out, label, "submission_entries", SUBMISSION_ENTRIES);
-        self.span_draw_cap.render(out, label, "span_draws_per_walk", SPAN_DRAWS);
+        self.span_draw_cap.render(out, label, "span_draws_per_walk", self.span_draw_budget.load(Relaxed));
         self.example_cap.render(out, label, "examples", BIAS_EXAMPLES);
         self.read_failure_cap.render(out, label, "readfail", READ_FAILURE_ROWS);
         self.read_sample_cap.render(out, label, "readfail_first", READ_FAILURE_SAMPLES);
@@ -2153,19 +2240,19 @@ fn hash_span_words(memory: &Memory, start: u64, end: u64, mut visit: impl FnMut(
     Ok(hash)
 }
 
-struct SpanDraws<'a> {
+struct SpanDraws<I: Iterator<Item = u64>> {
     next_header: u64,
     end: u64,
     valid: bool,
     total: usize,
     matched: usize,
-    members: &'a [MaybeUninit<Member>],
-    next_member: usize,
+    members: std::iter::Peekable<I>,
+    member_count: usize,
 }
 
-impl<'a> SpanDraws<'a> {
-    fn new(start: u64, end: u64, members: &'a [MaybeUninit<Member>]) -> Self {
-        Self { next_header: start, end, valid: true, total: 0, matched: 0, members, next_member: 0 }
+impl<I: Iterator<Item = u64>> SpanDraws<I> {
+    fn new(start: u64, end: u64, members: I, member_count: usize) -> Self {
+        Self { next_header: start, end, valid: true, total: 0, matched: 0, members: members.peekable(), member_count }
     }
 
     fn visit(&mut self, at: u64, word: u32) {
@@ -2185,11 +2272,10 @@ impl<'a> SpanDraws<'a> {
         // Family 1's import emits a type-3 DRAW_INDEX_INDIRECT with four payload words.
         if word >> 30 != 3 || (word >> 8) & 0xff != 0x25 || count != 3 { return; }
         self.total += 1;
-        while let Some(member) = self.members.get(self.next_member) {
-            let member = unsafe { member.assume_init_ref() };
-            if member.draw > at { break; }
-            self.next_member += 1;
-            if member.draw == at {
+        while let Some(&draw) = self.members.peek() {
+            if draw > at { break; }
+            self.members.next();
+            if draw == at {
                 self.matched += 1;
                 break;
             }
@@ -2199,11 +2285,13 @@ impl<'a> SpanDraws<'a> {
     fn record(self, pool: &Pool, rva: u32) -> bool {
         if !self.valid || self.next_header != self.end { return false; }
         pool.span_draw_cap.see(self.total);
-        if self.total > SPAN_DRAWS { pool.span_draw_cap.hit(); }
+        let budget = SPAN_DRAWS.max(self.member_count);
+        if budget > SPAN_DRAWS { pool.span_draw_budget.fetch_max(budget, Relaxed); }
+        if self.total > budget { pool.span_draw_cap.hit(); }
         if let Some(caller) = pool.caller(rva) {
-            caller.span_draws.fetch_add(self.total.min(SPAN_DRAWS) as u64, Relaxed);
-            caller.span_draws_not_member.fetch_add((self.total - self.matched).min(SPAN_DRAWS) as u64, Relaxed);
-            caller.members_outside_span.fetch_add((self.members.len() - self.matched) as u64, Relaxed);
+            caller.span_draws.fetch_add(self.total.min(budget) as u64, Relaxed);
+            caller.span_draws_not_member.fetch_add((self.total - self.matched).min(budget) as u64, Relaxed);
+            caller.members_outside_span.fetch_add((self.member_count - self.matched) as u64, Relaxed);
         }
         true
     }
@@ -2498,12 +2586,7 @@ pub(super) fn member(cb: u64, draw: u64, bit: u64, frame: u64, offset: u32, modi
             }
             return;
         }
-        if walk.count >= MEMBERS {
-            if walk.count == MEMBERS { pool.member_cap.hit(); }
-            walk.count += 1;
-            pool.member_cap.see(walk.count);
-            return;
-        }
+        if !pool.ensure_room(id, walk) { return; }
         pool.totals.members.fetch_add(1, Relaxed);
         if let Some(caller) = pool.caller(walk.caller_rva) { caller.members.fetch_add(1, Relaxed); }
         let memory = slot.read_memory(pool, walk, Memory::current());
@@ -2526,8 +2609,7 @@ pub(super) fn member(cb: u64, draw: u64, bit: u64, frame: u64, offset: u32, modi
             if let Ok(root) = run.root {
                 for guard in root.guards { pool.checks[6 + guard as usize].fetch_add(1, Relaxed); }
             }
-            unsafe { (&mut *slot.runs.get())[walk.run_count].write(run); }
-            walk.run_count += 1;
+            pool.push_run(id, walk, run);
             walk.trackers = trackers.ok();
         }
         let base = (|| {
@@ -2540,9 +2622,9 @@ pub(super) fn member(cb: u64, draw: u64, bit: u64, frame: u64, offset: u32, modi
             argument_base_from(&memory, walk.section, frame, snapshot.as_ref())
         })();
         let record = argument_words(&memory.for_site(pool, ReadSite::Record), base, offset);
-        let draw = Member { draw, offset, modifier, base, record, run: walk.run_count - 1,
+        let draw = Member { draw, offset, modifier, base, record, run: walk.run,
             settled: Err(Gap::Unmatched), consumed: AtomicU8::new(0), c3_outcome: AtomicU8::new(0), handover: UnsafeCell::new(None) };
-        pool.append(id, draw);
+        pool.push_member(id, walk, draw);
         if previous.is_some() || observation.is_some() {
             drop(cost.take());
             let walk = unsafe { (*slot.walk.get()).assume_init_mut() };
@@ -2627,6 +2709,10 @@ fn finish_walk(pool: &Pool, id: usize, walk: &mut Walk, memory: &Memory) {
         pool.release(id);
         return;
     }
+    if walk.refused {
+        pool.release(id);
+        return;
+    }
     if walk.count == 0 {
         if walk.empty_caller == EmptyCaller::Ordinary && ACTIVE.load(Relaxed) & PACKET_ONLY != 0 {
             pool.totals.e1_empty_captured.fetch_add(1, Relaxed);
@@ -2634,7 +2720,7 @@ fn finish_walk(pool: &Pool, id: usize, walk: &mut Walk, memory: &Memory) {
         pool.totals.empty.fetch_add(1, Relaxed);
         if let Some(caller) = pool.caller(walk.caller_rva) { caller.walks_empty.fetch_add(1, Relaxed); }
         if let Some(end) = moved {
-            let mut draws = SpanDraws::new(walk.bounds.cursor, end.cursor, &[]);
+            let mut draws = SpanDraws::new(walk.bounds.cursor, end.cursor, std::iter::empty(), 0);
             if hash_span_words(memory, walk.bounds.cursor, end.cursor, |at, word| draws.visit(at, word)).is_ok() {
                 draws.record(pool, walk.caller_rva);
             }
@@ -2642,8 +2728,7 @@ fn finish_walk(pool: &Pool, id: usize, walk: &mut Walk, memory: &Memory) {
         pool.release(id);
         return;
     }
-    let end = moved.filter(|_| walk.count <= MEMBERS)
-        .and_then(|end| span_hash(memory, walk.bounds.cursor, end.cursor).ok().map(|hash| (end.cursor, hash)));
+    let end = moved.and_then(|end| span_hash(memory, walk.bounds.cursor, end.cursor).ok().map(|hash| (end.cursor, hash)));
     if let Some((end, hash)) = end {
         walk.span_end = end;
         walk.hash = hash;
@@ -2966,6 +3051,11 @@ fn match_extent(walk: &Walk, buffers: &[(u64, u32)], oversize: bool, backing_ok:
 }
 
 impl Slot {
+    fn stats(&self) -> Option<&accounting::Stats> {
+        // The descriptor's exclusive owner or a pinned batch retains this Arc.
+        unsafe { (*self.accounting.get()).assume_init_ref().as_deref() }
+    }
+
     fn claim_closed(&self) -> bool {
         self.state.load(Relaxed) == CLOSED
             && self.state.compare_exchange(CLOSED, CLAIMED, Acquire, Relaxed).is_ok()
@@ -3054,7 +3144,7 @@ impl PendingBatch {
         let span = super::span::Sealed::from_packet(ordinal as u32, start..end,
             walk.bounds.cursor..walk.span_end, walk.epoch, walk.producer, walk.serial, walk.count);
         if let Some(parts) = &self.w_parts { parts[id].store(0, Relaxed); }
-        if let Some(w2) = &self.w2 { w2.reset_slot(id, walk.count); }
+        if let Some(w2) = &self.w2 { w2.reset(pool.view(walk).handles()); }
         unsafe { (*pool.slots[id].sealed.get()).write(SealedLink {
             span, overlap: false, execution_hash: AtomicU8::new(0), start_seen: AtomicBool::new(false),
             acceptance: if admission == Some(Ok(())) { c3::Acceptance::Candidate } else { c3::Acceptance::Legacy },
@@ -3125,25 +3215,26 @@ impl Drop for BatchOwner {
             let walk = unsafe { (*slot.walk.get()).assume_init_ref() };
             if epoch() == walk.epoch {
                 tally_epoch = walk.epoch;
-                let members = unsafe { &(&*slot.members.get())[..walk.count] };
-                let runs = unsafe { &(&*slot.runs.get())[..] };
-                if walk.legacy_reads {
-                    fold_completed_walk(&pool.totals, members, |_| {});
+                let view = pool.view(walk);
+                let (readable, handed_over) = if walk.legacy_reads {
+                    fold_completed_walk(&pool.totals, view.members(), |_| {})
                 } else {
                     let clock = reader::SiteClock::start(site_timers(walk.epoch));
-                    tally_completed_walk(pool, walk.caller_rva, members, runs);
+                    let result = tally_completed_walk(pool, walk.caller_rva, view);
                     pool.totals.profile.note_tally(clock);
-                }
+                    result
+                };
+                if let Some(stats) = slot.stats() { stats.largest(walk, readable, handed_over); }
                 tallied += 1;
             }
             let sealed = unsafe { (*slot.sealed.get()).assume_init_read() };
             next = sealed.next;
             if let Some(score) = &self.c3 {
-                let members = unsafe { &(&*slot.members.get())[..walk.count] };
-                c3::fold_walk(score, members, sealed.acceptance);
+                c3::fold_walk(score, pool.view(walk), sealed.acceptance);
             }
-            if let Some(w2) = &self.w2 { w2.release_slot(id, walk.producer, walk.serial, walk.count); }
+            if let Some(w2) = &self.w2 { w2.release_slot(id, walk.producer, walk.serial, pool.view(walk).handles()); }
             drop(sealed);
+            let _return_cost = (epoch() == walk.epoch).then(|| PacketTimer::start(Phase::PacketRelease, walk.epoch));
             pool.release(id);
             released += 1;
         }
@@ -3160,17 +3251,20 @@ impl Drop for BatchOwner {
 
 #[cfg(test)]
 fn note_completed_walk(totals: &Totals, members: &[MaybeUninit<Member>]) {
-    fold_completed_walk(totals, members, |_| {});
+    fold_completed_walk(totals, members.iter().map(|member| unsafe { member.assume_init_ref() }), |_| {});
 }
 
-fn fold_completed_walk(totals: &Totals, members: &[MaybeUninit<Member>], mut note: impl FnMut(&Member)) {
+fn fold_completed_walk<'a>(totals: &Totals, members: impl Iterator<Item = &'a Member>, mut note: impl FnMut(&Member)) -> (u32, u32) {
     let mut remaining = 0;
+    let mut readable_members = 0;
+    let mut handed_over = 0;
     let mut readable = true;
     let mut verified = true;
     let mut all_equal = true;
     for member in members {
-        let member = unsafe { member.assume_init_ref() };
         let flags = member.consumed.load(Acquire);
+        readable_members += u32::from(flags & MEMBER_READABLE != 0);
+        handed_over += u32::from(flags & MEMBER_CLAIMED != 0);
         remaining += u64::from(flags & MEMBER_CLAIMED == 0);
         readable &= flags & MEMBER_READABLE != 0;
         verified &= flags & MEMBER_VERIFIED != 0;
@@ -3181,6 +3275,7 @@ fn fold_completed_walk(totals: &Totals, members: &[MaybeUninit<Member>], mut not
     if readable { totals.fully_readable.fetch_add(1, Relaxed); }
     if readable && verified { totals.fully_verified.fetch_add(1, Relaxed); }
     if readable && all_equal { totals.all_equal.fetch_add(1, Relaxed); }
+    (readable_members, handed_over)
 }
 
 #[derive(Clone)]
@@ -3371,11 +3466,11 @@ impl Current {
         if hint.owner != Arc::as_ptr(&origin.batch) as usize { return; }
         let mut parts = self.parts.borrow_mut();
         let cut = if hint.member != 0 && !parts.same_walk(hint) {
-            let slot = &origin.batch.pool.slots[hint.slot];
-            let members = unsafe { &*slot.members.get() };
-            let before = unsafe { members[hint.member - 1].assume_init_ref() };
-            let after = unsafe { members[hint.member].assume_init_ref() };
-            before.run == after.run
+            let pool = &origin.batch.pool;
+            let members = pool.view(unsafe { (*pool.slots[hint.slot].walk.get()).assume_init_ref() });
+            let before = members.member(hint.member - 1).unwrap();
+            let after = members.member(hint.member).unwrap();
+            members.run_ordinal(before) == members.run_ordinal(after)
         } else { false };
         parts.record(hint, worker, worker && command_index == 0, cut);
     }
@@ -3636,8 +3731,8 @@ fn try_match(pool: &Pool, id: usize, walk: &Walk, batch: &mut PendingBatch,
         Match::Unmatched => { note(c3::Reason::Extent); return rejected(); }
         Match::Take(ordinal, start, end) => (ordinal, start, end),
     };
-    let members = unsafe { &mut (&mut *pool.slots[id].members.get())[..walk.count] };
-    let mut draws = SpanDraws::new(walk.bounds.cursor, walk.span_end, members);
+    let view = pool.view(walk);
+    let mut draws = SpanDraws::new(walk.bounds.cursor, walk.span_end, view.members().map(|m| m.draw), view.len());
     let mut census = c3::Census::default();
     let hash = if score.is_some() {
         hash_span_words(memory, walk.bounds.cursor, walk.span_end, |at, word| census.visit(&mut draws, at, word))
@@ -3650,19 +3745,18 @@ fn try_match(pool: &Pool, id: usize, walk: &Walk, batch: &mut PendingBatch,
         return rejected();
     }
     let span = if score.is_some() { census.finish(&draws) } else { Ok(()) };
-    let all_members_present = draws.matched == members.len();
+    let all_members_present = draws.matched == view.len();
     if !draws.record(pool, walk.caller_rva) || !all_members_present {
         note(span.err().unwrap_or(c3::Reason::MembersMissing));
         return rejected();
     }
     pool.totals.hash_equal.fetch_add(1, Relaxed);
-    // Acceptance holds the entire initialized slice exclusively until publication.
-    let members = unsafe { std::slice::from_raw_parts_mut(members.as_mut_ptr().cast::<Member>(), members.len()) };
-    settle_members_profiled(pool, members, memory, !walk.legacy_reads, k2t_observes(walk.epoch));
+    // Acceptance exclusively owns the initialized chain until publication.
+    let mut access = unsafe { pool.bank().accept(walk.chain, walk.count, walk.run_count) };
+    settle_members_profiled(pool, &mut access, memory, !walk.legacy_reads, k2t_observes(walk.epoch));
     let admission = score.as_ref().map(|score| {
         if score.mode == c3::Mode::ForcedOld || walk.legacy_reads { return Err(c3::Reason::Arm); }
-        let runs = unsafe { &(&*pool.slots[id].runs.get())[..walk.run_count] };
-        span.and_then(|()| c3::check_walk(walk, members, runs))
+        span.and_then(|()| c3::check_walk(walk, access.view()))
     });
     // Only a verified span can make another verified span ambiguous.
     let mut next = batch.first;
@@ -3699,92 +3793,27 @@ fn settle_member(pool: &Pool, member: &mut Member, after: impl FnOnce() -> Read<
 
 #[cfg(test)]
 fn settle_members(pool: &Pool, members: &mut [Member], memory: &Memory<'_>, bulk: bool) {
-    settle_members_profiled(pool, members, memory, bulk, false);
+    settle_fixture(pool, members, memory, bulk, false);
 }
 
-fn settle_members_profiled(pool: &Pool, members: &mut [Member], memory: &Memory<'_>, bulk: bool, histogram: bool) {
-    let settle = memory.for_site(pool, ReadSite::Settle);
-    if !bulk {
-        for member in members {
-            let (base, offset) = (member.base, member.offset);
-            settle_member(pool, member, || argument_words(&settle, base, offset));
-        }
-        return;
-    }
-
-    // One u16 index per existing member slot (1,024 B). The sealed
-    // member slice keeps its draw order. The 4,096 B start radius is D32.3.
-    let mut scratch = [0u16; MEMBERS];
-    let mut count = 0;
-    for (index, member) in members.iter_mut().enumerate() {
-        if member.record.is_err() || member.base.is_err() {
-            let base = member.base;
-            settle_member(pool, member, || base.map(|_| unreachable!()));
-        } else {
-            scratch[count] = index as u16;
-            count += 1;
-        }
-    }
-    let indices = &mut scratch[..count];
-    let key = |index: u16| {
-        let member = &members[index as usize];
-        (member.base.unwrap(), member.offset)
-    };
-    indices.sort_unstable_by_key(|&index| key(index));
-
-    let mut gaps = [0; 5];
-    if histogram {
-        for adjacent in indices.windows(2) {
-            let (base, first) = key(adjacent[0]);
-            let (next_base, next) = key(adjacent[1]);
-            if base != next_base { continue; }
-            let bin = match next - first {
-                0..=1024 => 0, 1025..=4096 => 1, 4097..=8192 => 2, 8193..=16384 => 3, _ => 4,
-            };
-            gaps[bin] += 1;
-        }
-    }
-    let mut bytes = [0u8; SETTLE_SPAN_BYTES];
-    let mut stats = [0; 3];
-    let mut high = 0;
-    let mut rest = &indices[..];
-    while let Some((&first, _)) = rest.split_first() {
-        let start = &members[first as usize];
-        let (base, min) = (start.base.unwrap(), start.offset);
-        let cluster_len = rest.iter().take_while(|&&index| {
-            let member = &members[index as usize];
-            member.base == Ok(base) && member.offset - min <= 4096
-        }).count();
-        let (cluster, tail) = rest.split_at(cluster_len);
-        rest = tail;
-        let last = members[*cluster.last().unwrap() as usize].offset;
-        let len = (last - min) as usize + 20;
-        high = high.max(len);
-        stats[0] += 1;
-        stats[1] += len as u64;
-        stats[2] += cluster_len as u64;
-        let snapshot = if len <= bytes.len() {
-            base.checked_add(u64::from(min)).and_then(|at| settle.probe(at, &mut bytes[..len]))
-                .map(|()| &bytes[..len])
-        } else {
-            pool.settle_span_cap.hit();
-            None
-        };
-        for &index in cluster {
-            let member = &mut members[index as usize];
-            let offset = member.offset;
-            settle_member(pool, member, || {
-                if let Some(data) = snapshot {
-                    let at = (offset - min) as usize;
-                    Ok(std::array::from_fn(|word| dword(data, at + word * 4)))
-                } else { argument_words(&settle, Ok(base), offset) }
+#[cfg(test)]
+fn settle_fixture(pool: &Pool, members: &mut [Member], memory: &Memory<'_>, bulk: bool, histogram: bool) {
+    let mut chain = Chain::default();
+    {
+        let mut writer = unsafe { pool.bank().writer(&mut chain, 0) };
+        for (ordinal, member) in members.iter().enumerate() {
+            assert!(writer.ensure_room(ordinal, || {}));
+            writer.push_member(ordinal, Member {
+                draw: member.draw, offset: member.offset, base: member.base, record: member.record,
+                modifier: member.modifier, run: RunRef::default(), settled: member.settled,
+                consumed: AtomicU8::new(0), c3_outcome: AtomicU8::new(0), handover: UnsafeCell::new(None),
             });
         }
     }
-    if high > pool.settle_span_cap.peak.load(Relaxed) { pool.settle_span_cap.see(high); }
-    for (counter, value) in pool.totals.settle.iter().zip(stats).chain(pool.totals.gaps.iter().zip(gaps)) {
-        if value != 0 { counter.fetch_add(value, Relaxed); }
-    }
+    let mut access = unsafe { pool.bank().accept(chain, members.len(), 0) };
+    settle_members_profiled(pool, &mut access, memory, bulk, histogram);
+    for (out, actual) in members.iter_mut().zip(access.view().members()) { out.settled = actual.settled; }
+    unsafe { pool.bank().release(&mut chain, members.len(), 0, || {}); }
 }
 
 fn verify_execution_hash(pool: &Pool, sealed: &SealedLink, walk: &Walk, replay: bool, hash_span: impl FnOnce() -> Read<u64>) -> bool {
@@ -3824,6 +3853,7 @@ struct DrawHint {
     member: usize,
     serial: u64,
     epoch: u64,
+    handle: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -3836,7 +3866,9 @@ struct NextPart {
 
 impl NextPart {
     fn next(self) -> DrawHint {
-        DrawHint { member: self.previous.member + 1, ..self.previous }
+        let member = self.previous.member + 1;
+        let handle = if self.previous.handle != 0 && member % storage::WIDTH != 0 { self.previous.handle + 1 } else { 0 };
+        DrawHint { member, handle, ..self.previous }
     }
 
     fn matches(self, hint: DrawHint) -> bool {
@@ -3859,7 +3891,7 @@ fn draw_hit<'a>(
     pool: &'a Pool, slot: &'a Slot, sealed: &'a SealedLink, walk: &'a Walk,
     member: &'a Member, hint: DrawHint,
 ) -> DrawHit<'a> {
-    let run = unsafe { (&*slot.runs.get())[member.run].assume_init_ref() };
+    let run = pool.view(walk).run_of(member).unwrap();
     DrawHit { pool, walk, member, run, pages: slot.faulted_pages(walk), sealed, hint }
 }
 
@@ -3877,7 +3909,12 @@ fn hinted_draw<'a>(origin: &'a Origin, at: u64, active: u64, hint: DrawHint) -> 
     {
         return None;
     }
-    let member = unsafe { (&*slot.members.get())[hint.member].assume_init_ref() };
+    let view = pool.view(walk);
+    let handle = hint.handle.checked_sub(1).or_else(|| view.handle(hint.member))?;
+    // A cached handle came from this same slot, serial and member ordinal,
+    // or from advancing within the same chunk in NextPart.
+    let member = unsafe { view.physical(handle) };
+    let hint = DrawHint { handle: handle + 1, ..hint };
     (member.draw == at).then(|| draw_hit(pool, slot, sealed, walk, member, hint))
 }
 
@@ -3928,17 +3965,15 @@ fn find_draw<'a>(
             }
             let walk = unsafe { (*slot.walk.get()).assume_init_ref() };
             if walk.epoch != active { return None; }
-            let members = unsafe { &(&*slot.members.get())[..walk.count] };
-            let Ok(index) = members.binary_search_by_key(&at, |member| {
-                probe.steps += 1;
-                unsafe { member.assume_init_ref() }.draw
-            }) else {
+            let members = pool.view(walk);
+            let Ok(index) = members.find_draw_by_key(at, || probe.steps += 1) else {
                 if begin { note_reach(ReachEvent::KeyMiss); }
                 return None;
             };
-            let member = unsafe { members[index].assume_init_ref() };
+            let handle = members.handle(index).unwrap();
+            let member = unsafe { members.physical(handle) };
             let hint = DrawHint { owner: Arc::as_ptr(&origin.batch) as usize, slot: id,
-                member: index, serial: walk.serial, epoch: active };
+                member: index, serial: walk.serial, epoch: active, handle: handle + 1 };
             break draw_hit(pool, slot, sealed, walk, member, hint);
         }
     };
@@ -3965,13 +4000,13 @@ fn find_draw<'a>(
     }
     if !accepted { return None; }
     if let DrawLookup::Begin { worker } = lookup && let Some(score) = &origin.batch.w2 {
-        let slot = &pool.slots[hit.hint.slot];
-        let members = unsafe { &(&*slot.members.get())[..hit.walk.count] };
+        let members = pool.view(hit.walk);
         let index = super::rres_w::index_range(hit.run.index.ok(), hit.member.settled.and(hit.member.record).ok());
         let reason = crate::gpu::exec::rres::w2_refuse_unsealed_plan(worker, index.map(|range| range.is_some()));
         super::rres_w2::member(score, super::rres_w2::MemberId {
             slot: hit.hint.slot, producer: hit.walk.producer, walk: hit.walk.serial, ordinal: hit.hint.member,
-        }, at, members.get(hit.hint.member + 1).map(|m| unsafe { m.assume_init_ref() }.draw), worker, reason);
+        }, score.cell(hit.hint.handle - 1), at,
+            members.member(hit.hint.member + 1).map(|m| m.draw), worker, reason);
     }
     if begin {
         note_reach(ReachEvent::Hit);
@@ -3982,25 +4017,21 @@ fn find_draw<'a>(
         && let (Some(first), Some(parts)) = (&hit.sealed.rres_first, &origin.batch.w_parts)
     {
         if hit.hint.member == 0 { pool.totals.rres_owner.first_member(first, worker, hit.walk.count); }
-        let slot = &pool.slots[hit.hint.slot];
-        let members = unsafe { &(&*slot.members.get())[..hit.walk.count] };
-        rres_member(slot, &parts[hit.hint.slot], hit.walk, members, hit.hint.member, worker);
+        let members = pool.view(hit.walk);
+        rres_member(&parts[hit.hint.slot], hit.walk, members, hit.hint.member, worker);
     }
     Some(hit)
 }
 
-fn rres_member(slot: &Slot, parts: &AtomicU64, walk: &Walk, members: &[MaybeUninit<Member>], i: usize, worker: bool) {
+fn rres_member(parts: &AtomicU64, walk: &Walk, members: MemberView<'_>, i: usize, worker: bool) {
     use super::rres_w as w;
     let key = (walk.epoch, walk.producer, walk.serial);
-    let at = unsafe { members[i].assume_init_ref() }.draw;
+    let at = members.member(i).unwrap().draw;
     if let Some(end) = w::part_first(key, i) {
-        let runs = unsafe { &*slot.runs.get() };
-        let part = members[i..].iter().map(|m| unsafe { m.assume_init_ref() })
-            .take_while(|m| m.draw < end)
-            .map(|m| {
-                let run = unsafe { runs[m.run].assume_init_ref() };
-                (m.run, w::index_range(run.index.ok(), m.settled.and(m.record).ok()))
-            });
+        let part = members.members_from(i).take_while(|m| m.draw < end).map(|m| {
+            let run = members.run_of(m).unwrap();
+            (members.run_ordinal(m), w::index_range(run.index.ok(), m.settled.and(m.record).ok()))
+        });
         let parts = parts.fetch_add(1, Relaxed) + 1;
         w::start_part(key, walk.bounds.cursor, i, worker, parts, part);
     }
@@ -5179,6 +5210,9 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, compariso
     render_bias_examples(pool, label, out);
     render_read_failures(pool, label, out);
     pool.caps(out, label);
+    if let (Some(stats), Some(bank)) = (pool.arms.control(), pool.bank.get()) {
+        stats.render(out, label, &view, bank.count(), bank.bytes());
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -5461,13 +5495,13 @@ fn note_bindings(pool: &Pool, bindings: [Bind; 2], run: &Run, cull_loss: bool) {
     }
 }
 
-fn tally_completed_walk(pool: &Pool, rva: u32, members: &[MaybeUninit<Member>], runs: &[MaybeUninit<Run>]) {
+fn tally_completed_walk(pool: &Pool, rva: u32, members: MemberView<'_>) -> (u32, u32) {
     let mut tally = WalkTallies::default();
     let witness_b = pool.witness_b.load(Relaxed);
-    fold_completed_walk(&pool.totals, members, |member| {
+    let counts = fold_completed_walk(&pool.totals, members.members(), |member| {
         // The final batch owner runs this when no worker can access the slot.
         let Some(effect) = (unsafe { *member.handover.get() }) else { return; };
-        tally.bindings(effect.bindings, unsafe { runs[member.run].assume_init_ref() }, effect.cull_loss, witness_b);
+        tally.bindings(effect.bindings, members.run_of(member).unwrap(), effect.cull_loss, witness_b);
         tally.handed_over += 1;
         match effect.readable {
             Ok(()) => tally.readable += 1,
@@ -5478,7 +5512,7 @@ fn tally_completed_walk(pool: &Pool, rva: u32, members: &[MaybeUninit<Member>], 
             }
         }
     });
-    if tally.handed_over == 0 { return; }
+    if tally.handed_over == 0 { return counts; }
     tally.flush_bindings(pool);
     pool.totals.handed_over.fetch_add(tally.handed_over, Relaxed);
     let caller = pool.caller(rva);
@@ -5493,6 +5527,7 @@ fn tally_completed_walk(pool: &Pool, rva: u32, members: &[MaybeUninit<Member>], 
         hits.fetch_add(count, Relaxed);
         if address != 0 { let _ = first.compare_exchange(0, address, Relaxed, Relaxed); }
     }
+    counts
 }
 
 fn render_bindings(pool: &Pool, label: &str, out: &mut String) {
@@ -5526,6 +5561,8 @@ pub(super) fn install() -> usize { POOL.get_or_init(|| Arc::new(Pool::new())).by
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    include!("packet/under_512.rs");
 
     fn np12_price_unarmed(name: &str, mut copy: impl FnMut(u64, &mut [u8]) -> Result<(), GuestCopyError>, address: u64) {
         use std::hint::black_box;
@@ -5626,9 +5663,7 @@ mod tests {
             for trial in 0..=elapsed.len() {
                 for &which in &accepted {
                     let slot = &pool.slots[walks[which]];
-                    for member in unsafe { &(&*slot.members.get())[..SPAN_MEMBERS] } {
-                        unsafe { member.assume_init_ref() }.consumed.store(0, Relaxed);
-                    }
+                    for member in fixture_view(&pool, walks[which]).members() { member.consumed.store(0, Relaxed); }
                     unsafe { (*slot.sealed.get()).assume_init_ref() }.execution_hash.store(0, Relaxed);
                 }
                 CURRENT.with_borrow(|c| c.next_part.set(None));
@@ -5706,9 +5741,13 @@ mod tests {
         });
     }
 
+    fn fixture_view(pool: &Pool, id: usize) -> MemberView<'_> {
+        pool.view(unsafe { (*pool.slots[id].walk.get()).assume_init_ref() })
+    }
+
     fn fixture_member(draw: u64, flags: u8) -> Member {
         Member { draw, offset: 0, modifier: 0, base: Ok(0), record: Ok([0; 5]),
-            run: 0, settled: Ok(()), consumed: AtomicU8::new(flags), c3_outcome: AtomicU8::new(0), handover: UnsafeCell::new(None) }
+            run: RunRef::default(), settled: Ok(()), consumed: AtomicU8::new(flags), c3_outcome: AtomicU8::new(0), handover: UnsafeCell::new(None) }
     }
 
     #[test]
@@ -5774,7 +5813,6 @@ mod tests {
             let id = pool.reserve(index, state, Walk { epoch: FIXTURE_EPOCH, bounds, span_end: end,
                 hash: start, caller_rva: SPOT, ..Default::default() }).unwrap();
             let slot = &pool.slots[id];
-            unsafe { (&mut *slot.runs.get())[0].write(Run::default()); }
             for j in 0..count { assert!(pool.append(id, fixture_member(start + j as u64 * 20, 0))); }
             state.open = None;
             slot.state.store(CLAIMED, Release);
@@ -5996,8 +6034,9 @@ mod tests {
         pool.producer(who, true, |index, producer| {
             for count in [0, 1] {
                 let id = pool.reserve(index, producer, Walk {
-                    producer: who, epoch: FIXTURE_EPOCH, armed_ro_reads: true, count, ..Default::default()
+                    producer: who, epoch: FIXTURE_EPOCH, armed_ro_reads: true, ..Default::default()
                 }).unwrap();
+                for i in 0..count { assert!(pool.append(id, fixture_member(i, 0))); }
                 let read = pool.slots[id].read_memory(&pool, unsafe {
                     (*pool.slots[id].walk.get()).assume_init_ref()
                 }, Memory::current());
@@ -6239,7 +6278,7 @@ mod tests {
             let _buffer = origin.worker();
             assert!(fixture_compare(0x1000, None, true));
         }).join().unwrap();
-        let member = unsafe { (&*pool.slots[id].members.get())[0].assume_init_ref() };
+        let member = fixture_view(&pool, id).member(0).unwrap();
         assert_eq!(member.consumed.load(Acquire), MEMBER_CLAIMED);
     }
 
@@ -6315,10 +6354,7 @@ mod tests {
             let batch = pending.publish(&pool);
             for (send, _) in &workers { send.send(fixture_origin(&batch)).unwrap(); }
             assert_eq!((0..4).map(|_| completed.recv().unwrap()).sum::<usize>(), 176);
-            let members = unsafe { &(&*pool.slots[id].members.get())[..176] };
-            assert!(members.iter().all(|member| {
-                unsafe { member.assume_init_ref() }.consumed.load(Acquire) == MEMBER_CLAIMED
-            }));
+            assert!(fixture_view(&pool, id).members().all(|member| member.consumed.load(Acquire) == MEMBER_CLAIMED));
         }
         for (send, task) in workers { drop(send); task.join().unwrap(); }
         assert_eq!(pool.totals.reach.double_claims.load(Relaxed), 0);
@@ -6408,8 +6444,7 @@ mod tests {
                 assert!(fixture_compare(adjacent, None, true));
             }).join().unwrap();
 
-            let members = unsafe { &(&*pool.slots[id].members.get())[..2] };
-            assert_eq!(unsafe { members[1].assume_init_ref() }.consumed.load(Acquire), 0);
+            assert_eq!(fixture_view(&pool, id).member(1).unwrap().consumed.load(Acquire), 0);
             assert_eq!(pool.totals.hash_different.load(Relaxed), 1);
             drop(buffer);
         }
@@ -6475,9 +6510,8 @@ mod tests {
             }
         });
         for (i, id) in ids.into_iter().enumerate() {
-            let members = unsafe { &(&*pool.slots[id].members.get())[..12] };
-            for member in members {
-                let flags = unsafe { member.assume_init_ref() }.consumed.load(Acquire);
+            for member in fixture_view(&pool, id).members() {
+                let flags = member.consumed.load(Acquire);
                 assert_eq!(flags, if i == 0 { 0 } else { MEMBER_CLAIMED });
             }
         }
@@ -6522,9 +6556,21 @@ mod tests {
             let flags = MEMBER_CLAIMED | if effect.readable.is_ok() { MEMBER_READABLE } else { 0 };
             let member = fixture_member(1, flags);
             unsafe { *member.handover.get() = Some(effect); }
-            MaybeUninit::new(member)
+            member
         });
-        tally_completed_walk(&pool, SPOT, &members, &[MaybeUninit::new(run)]);
+        pool.producer(1, true, |index, state| {
+            let id = pool.reserve(index, state, Walk::default()).unwrap();
+            let walk = unsafe { (*pool.slots[id].walk.get()).assume_init_mut() };
+            for (i, mut member) in members.into_iter().enumerate() {
+                assert!(pool.ensure_room(id, walk));
+                if i == 0 { pool.push_run(id, walk, run); }
+                member.run = walk.run;
+                pool.push_member(id, walk, member);
+            }
+            tally_completed_walk(&pool, SPOT, pool.view(walk));
+            state.open = None;
+            pool.release(id);
+        }).unwrap();
         let report = |pool: &Pool| {
             let mut text = String::new();
             render_bindings(pool, "K", &mut text);
@@ -6554,7 +6600,7 @@ mod tests {
         let pool = Pool::new();
         let n = SPAN_DRAWS + 1;
         let end = n as u64 * 20;
-        let mut draws = SpanDraws::new(0, end, &[]);
+        let mut draws = SpanDraws::new(0, end, std::iter::empty(), 0);
         for address in (0..end).step_by(4) {
             draws.visit(address, 0xc003_2500);
         }
@@ -6771,7 +6817,7 @@ mod tests {
         let mut census = PartCensus::new();
         for (serial, size) in [1, 2, 4, 5, 16, 17, 64, 65].into_iter().enumerate() {
             for member in 0..size {
-                let hint = DrawHint { owner: 1, slot: 1, serial: serial as u64, epoch: 2, member };
+                let hint = DrawHint { owner: 1, slot: 1, serial: serial as u64, epoch: 2, member, handle: 0 };
                 census.record(hint, serial < 7, member == 0 && serial < 7, member == 0 && serial == 6);
             }
         }
@@ -7031,6 +7077,11 @@ mod tests {
                 .args(["--exact", &test, "--nocapture"]).env(CHILD, "1").output().unwrap();
             assert!(ran.status.success(), "{}\n{}", String::from_utf8_lossy(&ran.stdout),
                 String::from_utf8_lossy(&ran.stderr));
+            for line in String::from_utf8_lossy(&ran.stdout).lines().filter(|line|
+                line.starts_with("NPASS PACKET_POOL ") || line.starts_with("NPASS PACKET_BYTES "))
+            {
+                println!("{line}");
+            }
             return;
         }
 
@@ -7395,6 +7446,195 @@ mod tests {
         });
     }
 
+    fn chunk_words(index: usize) -> [u32; 5] {
+        [0xc003_2500, index as u32, 2, 3, !index as u32]
+    }
+
+    fn emit_chunk_fixture(f: &E1Fixture, count: usize) -> u64 {
+        let entry = f.base + 0x6300;
+        let end = entry + count as u64 * 20;
+        // Keep the header and its read-time data below the command span.
+        let mut header = [0; 0x500];
+        f.copy(f.base + 0x7000, &mut header).unwrap();
+        f.put(f.base + 0x1000, &header);
+        for (at, word) in [
+            (f.base + 0x1008, f.base + 0x1400), (f.base + 0x1010, f.base + 0x0f00),
+            (f.base + 0x1028, f.base + 0x1060),
+            (f.encoder + 0x1d0, f.base + 0x1000), (f.cb + 0x118, f.base + 0x1000),
+            (f.base + 0x5300, f.base + 0x1800), (f.section + 0x38, f.base + 0x1600),
+            (f.section + 0x40, entry), (f.frame - 0x58, entry),
+            (f.cb, entry), (f.cb + 8, end), (f.cb + 16, entry), (f.cb + 24, end),
+        ] { f.put(at, &word.to_le_bytes()); }
+        f.bind(SPOT);
+        f.pool().producer(f.producer, false, |_, state| { state.pass_epoch = epoch(); }).unwrap();
+        f.put(f.frame - 0x90, &0u32.to_le_bytes());
+        let copy = |at, bytes: &mut [u8]| f.copy(at, bytes);
+        f.open(Memory::fixture(&copy));
+        for i in 0..count {
+            if (64..96).contains(&i) { f.put(f.frame - 0x90, &(i as u32).to_le_bytes()); }
+            let draw = entry + i as u64 * 20;
+            for (word, value) in chunk_words(i).into_iter().enumerate() {
+                f.put(draw + word as u64 * 4, &value.to_le_bytes());
+            }
+            f.emit(draw, i as u64);
+        }
+        f.exit();
+        entry
+    }
+
+    fn chunk_fixture_counts(f: &E1Fixture, keys: &[&str]) -> Vec<u64> {
+        e1_counts(&f.report("L"), "NPASS PACKET_POOL ", keys)
+    }
+
+    fn assert_large_chunk_walk(f: &E1Fixture, count: usize) {
+        member(f.cb, f.draw, 0, f.frame, 0, 0);
+        assert!(f.pool().bank.get().is_none(), "unarmed member allocated the bank");
+        f.arm(false, false);
+        let entry = emit_chunk_fixture(f, count);
+        {
+            let batch = prepare_submission(crate::gpu::GFX, &[(entry, count as u32 * 5)]);
+            let owner = batch.0.as_ref().expect("whole chunked walk sealed");
+            let view = fixture_view(f.pool(), owner.first.get() - 1);
+            assert_eq!(view.len(), count);
+            assert_eq!(view.runs().count(), 33);
+            assert_eq!(view.run_ordinal(view.member(31).unwrap()), view.run_ordinal(view.member(32).unwrap()));
+            assert_eq!(view.run_ordinal(view.member(64).unwrap()), 1);
+            assert_eq!(view.partition(|member| member.draw < entry + 64 * 20), 64);
+            let _buffer = batch.buffer(0, false).unwrap();
+            for (i, member) in view.members().enumerate() {
+                let draw = entry + i as u64 * 20;
+                let run = if i < 64 { 0 } else { (i - 63).min(32) };
+                assert_eq!((member.draw, member.record, member.settled), (draw, Ok(chunk_words(i)), Ok(())));
+                assert_eq!(view.run_ordinal(member), run);
+                assert!(std::ptr::eq(view.run_of(member).unwrap(), view.run(run).unwrap()));
+                let _scope = begin_draw(draw, false, || 0).unwrap();
+                compare_draw(DrawEvidence::cached(None));
+            }
+            assert_eq!(chunk_fixture_counts(f, &["chunks_not_returned"]), [count.div_ceil(32) as u64]);
+        }
+        let mut report = String::new();
+        render(&mut report, "L", Some(6), "", true);
+        let n = count as u64;
+        assert_eq!(e1_counts(&report, "NPASS PACKET ", &["members", "members_readable", "unmatched", "settled_equal"]), [n, n, 0, n]);
+        assert_eq!(e1_counts(&report, "NPASS PACKET_MATCH ", &["matched", "handed_over"]), [1, n]);
+        assert_eq!(e1_counts(&report, "NPASS PACKET_POOL ", &[
+            "chunks_committed", "chunks_peak_in_use", "members_peak_per_walk", "pool_refusals", "chunks_not_returned",
+            "bank_bytes", "largest_serial", "largest_attempted", "largest_readable", "largest_handed_over",
+        ]), [10240, n.div_ceil(32), n, 0, 0, 134103040, 1, n, n, n]);
+        assert_eq!(e1_counts(&report, "NPASS PACKET_CAP label=L table=span_draws_per_walk ", &["size", "hits", "high_water"]), [n, 0, n]);
+        println!("{}", report.lines().find(|line| line.starts_with("NPASS PACKET_POOL ")).unwrap());
+        println!("NPASS PACKET_BYTES reserved={}", f.pool().bytes());
+        stop();
+    }
+
+    #[test]
+    fn chunk_packet_reads_all_527_members() {
+        e1_test("chunk_packet_reads_all_527_members", |f| assert_large_chunk_walk(f, 527));
+    }
+
+    #[test]
+    fn chunk_packet_reads_all_2000_members() {
+        e1_test("chunk_packet_reads_all_2000_members", |f| assert_large_chunk_walk(f, 2000));
+    }
+
+    #[test]
+    fn chunk_packet_exhaustion_refuses_once_and_drains() {
+        e1_test("chunk_packet_exhaustion_refuses_once_and_drains", |f| {
+            assert!(f.pool().bank.set(Bank::new(1).unwrap()).is_ok());
+            f.arm(false, false);
+            let entry = emit_chunk_fixture(f, 70);
+            assert!(prepare_submission(crate::gpu::GFX, &[(entry, 350)]).0.is_none());
+            assert_eq!(chunk_fixture_counts(f, &["chunks_peak_in_use", "members_peak_per_walk", "pool_refusals", "chunks_not_returned"]), [1, 70, 1, 0]);
+            assert_eq!(e1_counts(&f.report("L"), "NPASS PACKET_MATCH ", &["sealed", "unmatched", "handed_over"]), [0, 1, 0]);
+            stop();
+        });
+    }
+
+    #[test]
+    fn chunk_packet_rejected_seal_returns_the_chain() {
+        e1_test("chunk_packet_rejected_seal_returns_the_chain", |f| {
+            f.arm(false, false);
+            let entry = emit_chunk_fixture(f, 65);
+            f.put(entry + 4, &16u32.to_le_bytes());
+            assert!(prepare_submission(crate::gpu::GFX, &[(entry, 325)]).0.is_none());
+            assert_eq!(chunk_fixture_counts(f, &["chunks_peak_in_use", "members_peak_per_walk", "chunks_not_returned"]), [3, 65, 0]);
+            assert_eq!(e1_counts(&f.report("L"), "NPASS PACKET_MATCH ", &["unmatched", "hash_different", "handed_over"]), [1, 1, 0]);
+            stop();
+        });
+    }
+
+    #[test]
+    fn chunk_packet_replay_owner_survives_stop_and_rearm() {
+        e1_test("chunk_packet_replay_owner_survives_stop_and_rearm", |f| {
+            f.arm(false, false);
+            let entry = emit_chunk_fixture(f, 65);
+            let batch = prepare_submission(crate::gpu::GFX, &[(entry, 325)]);
+            let replay = batch.retain_for_replay(|| true);
+            assert!(replay.0.is_some());
+            drop(batch);
+            stop();
+            assert_eq!(chunk_fixture_counts(f, &["chunks_not_returned"]), [3]);
+            arm(FIXTURE_EPOCH + 1, false, false, true, false, false, "L", false, false, false);
+            assert_eq!(chunk_fixture_counts(f, &["chunks_peak_in_use", "chunks_not_returned"]), [0, 0]);
+            assert_eq!(f.pool().bank().available(), CHUNKS - 3);
+            drop(replay);
+            assert_eq!(f.pool().bank().available(), CHUNKS);
+            assert_eq!(chunk_fixture_counts(f, &["chunks_peak_in_use", "chunks_not_returned"]), [0, 0]);
+            stop();
+        });
+    }
+
+    #[test]
+    fn chunk_packet_settlement_sorts_across_boundaries() {
+        let bulk = Pool::new();
+        let scalar = Pool::new();
+        let copy = |_: u64, bytes: &mut [u8]| { bytes.fill(0); Some(()) };
+        let memory = Memory::fixture(&copy);
+        let make = || (0..560).map(|i| Member {
+            base: Ok(0x8000), offset: (i * 17 % 560 * 20) as u32,
+            record: Ok([u32::from(i == 33); 5]), ..fixture_member(i as u64, 0)
+        }).collect::<Vec<_>>();
+        let mut clustered = make();
+        let mut individual = make();
+        settle_fixture(&bulk, &mut clustered, &memory, true, true);
+        settle_fixture(&scalar, &mut individual, &memory, false, false);
+        for (i, (a, b)) in clustered.iter().zip(individual.iter()).enumerate() {
+            assert_eq!((a.draw, a.settled), (i as u64, b.settled));
+        }
+        assert_eq!(bulk.totals.settle.each_ref().map(|c| c.load(Relaxed)), [3, 11200, 560]);
+        assert_eq!(bulk.totals.gaps.each_ref().map(|c| c.load(Relaxed)), [559, 0, 0, 0, 0]);
+        assert_eq!(bulk.totals.settled_different.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn chunk_packet_two_producers_take_disjoint_chunks_and_reuse_all() {
+        use std::sync::Barrier;
+        let pool = Pool::new();
+        assert!(pool.bank.set(Bank::new(2).unwrap()).is_ok());
+        let gate = Barrier::new(2);
+        let addresses = std::thread::scope(|scope| {
+            [1, 2].map(|who| {
+                let (pool, gate) = (&pool, &gate);
+                scope.spawn(move || pool.producer(who, true, |index, state| {
+                    let id = pool.reserve(index, state, Walk { producer: who, ..Default::default() }).unwrap();
+                    assert!(pool.append(id, fixture_member(who, 0)));
+                    gate.wait();
+                    let view = fixture_view(pool, id);
+                    assert_eq!(view.member(0).unwrap().draw, who);
+                    let physical = view.handle(0).unwrap();
+                    gate.wait();
+                    state.open = None;
+                    pool.release(id);
+                    physical
+                }).unwrap())
+            }).map(|thread| thread.join().unwrap())
+        });
+        assert_ne!(addresses[0], addresses[1]);
+        let bank = pool.bank();
+        assert_eq!(bank.available(), 2);
+        assert_eq!(bank.reuse_pair(), [1, 2]);
+    }
+
     #[test]
     fn deferred_equals_open() {
         e1_test("deferred_equals_open", |f| {
@@ -7557,7 +7797,7 @@ mod tests {
             assert!(walk.empty_caller.accept_member(&pool.totals));
             assert_eq!(walk.values.preset, Ok([0; 32]));
             assert!(pool.append(id, fixture_member(0x4020, 0)));
-            assert_eq!(unsafe { (&*pool.slots[id].members.get())[0].assume_init_ref() }.draw, 0x4020);
+            assert_eq!(fixture_view(&pool, id).member(0).unwrap().draw, 0x4020);
             state.open = None;
             pool.release(id);
         }).unwrap();
@@ -7585,7 +7825,7 @@ mod tests {
             let reference = Pool::new();
             let mut clustered = make();
             let mut scalar = make();
-            settle_members_profiled(&pool, &mut clustered, &memory, true, true);
+            settle_fixture(&pool, &mut clustered, &memory, true, true);
             settle_members(&reference, &mut scalar, &memory, false);
             assert_eq!(clustered.each_ref().map(|m| (m.base.unwrap(), m.offset)), order);
             assert_eq!(clustered.map(|m| m.settled), scalar.map(|m| m.settled));
@@ -7784,7 +8024,7 @@ mod tests {
             pass: Ok(pass), preset: Ok([0; 32]), stencil: Ok(None), polygon: Ok(0), ..Default::default()
         }, ..Default::default() };
         let member = Member { draw: 1, offset: 0, modifier: 0, base: Ok(1), record: Ok([0; 5]),
-            run: 0, settled: Ok(()), consumed: AtomicU8::new(0), c3_outcome: AtomicU8::new(0), handover: UnsafeCell::new(None) };
+            run: RunRef::default(), settled: Ok(()), consumed: AtomicU8::new(0), c3_outcome: AtomicU8::new(0), handover: UnsafeCell::new(None) };
         let vertex = PacketHeader {
             entry: 1, root_user: 0, pair_count: 0, pairs_matched: 0, hash: 1, complete: true, instance: Some(0), wave: Some(64),
             inputs: None, colors: None, early: None,
@@ -8372,7 +8612,7 @@ mod tests {
             selection: Ok(0), destinations: [None; 2] };
         let run = Run { root: Ok(root), ..Default::default() };
         let member = Member { draw: 1, offset: 0, modifier: 0, base: Ok(1), record: Ok([0; 5]),
-            run: 0, settled: Ok(()), consumed: AtomicU8::new(0), c3_outcome: AtomicU8::new(0), handover: UnsafeCell::new(None) };
+            run: RunRef::default(), settled: Ok(()), consumed: AtomicU8::new(0), c3_outcome: AtomicU8::new(0), handover: UnsafeCell::new(None) };
         let compacted = Some(0x1000);
         let words = Some([2, 1, 0, 0, 0]);
         note_bindings(&pool, [Bind::Absent; 2], &run, uses_compacted_indices(compacted, Some((0x800, 2)), words));
@@ -8457,7 +8697,7 @@ mod tests {
                         (argument_words(&memory, base, 0)? == words).then_some(()).ok_or(Gap::Settled)
                     });
                     assert!(pool.append(id, Member { draw: 0x1000, offset: 0, modifier: 0, base, record,
-                        run: 0, settled, consumed: AtomicU8::new(0), c3_outcome: AtomicU8::new(0), handover: UnsafeCell::new(None) }));
+                        run: RunRef::default(), settled, consumed: AtomicU8::new(0), c3_outcome: AtomicU8::new(0), handover: UnsafeCell::new(None) }));
                     state.open = None;
                     pool.release(id);
                     settled
@@ -8499,7 +8739,7 @@ mod tests {
                 let id = pool.reserve(i, producer, Walk { producer: who, bounds, span_end: start + 20,
                     hash: if bad_hash { hash ^ 1 } else { hash }, cb: 0x5000, ..Default::default() }).unwrap();
                 assert!(pool.append(id, Member { draw: start, offset: 0, modifier: 0, base: Ok(0x8000),
-                    record: Ok([0; 5]), run: 0, settled: Err(Gap::Unmatched), consumed: AtomicU8::new(0), c3_outcome: AtomicU8::new(0), handover: UnsafeCell::new(None) }));
+                    record: Ok([0; 5]), run: RunRef::default(), settled: Err(Gap::Unmatched), consumed: AtomicU8::new(0), c3_outcome: AtomicU8::new(0), handover: UnsafeCell::new(None) }));
                 producer.open = None;
                 pool.close(id);
                 let slot = &pool.slots[id];
@@ -8510,7 +8750,7 @@ mod tests {
                 let matched = try_match(&pool, id, walk, &mut batch, &buffers, oversize, &memory);
                 if matched {
                     assert_eq!(unsafe { (*slot.sealed.get()).assume_init_ref().span.accepted_ordinal }, 0);
-                    assert_eq!(unsafe { (&*slot.members.get())[0].assume_init_ref().settled }, Ok(()));
+                    assert_eq!(pool.view(walk).member(0).unwrap().settled, Ok(()));
                     batch.first = None;
                     unsafe { (*slot.sealed.get()).assume_init_drop(); }
                     pool.release(id);
@@ -8556,7 +8796,7 @@ mod tests {
             pool.producer(who, true, |index, producer| {
                 let id = pool.reserve(index, producer, Walk { producer: who, ..Default::default() }).unwrap();
                 assert!(pool.append(id, Member { draw: draw as u64, offset: 0, modifier: 0, base: Ok(1), record: Ok([0; 5]),
-                    run: 0, settled: Ok(()), consumed: AtomicU8::new(0), c3_outcome: AtomicU8::new(0), handover: UnsafeCell::new(None) }));
+                    run: RunRef::default(), settled: Ok(()), consumed: AtomicU8::new(0), c3_outcome: AtomicU8::new(0), handover: UnsafeCell::new(None) }));
                 producer.open = None;
                 pool.close(id);
             }).unwrap();
@@ -8565,7 +8805,7 @@ mod tests {
             assert_eq!(pool.reserve(index, producer, Walk::default()), None);
             let first = index * PENDING;
             assert_eq!(pool.slots[first].state.load(Acquire), CLOSED);
-            assert_eq!(unsafe { (&*pool.slots[first].members.get())[0].assume_init_ref().draw }, 1);
+            assert_eq!(fixture_view(&pool, first).member(0).unwrap().draw, 1);
             pool.release(first);
             assert!(pool.reserve(index, producer, Walk::default()).is_some());
         }).unwrap();

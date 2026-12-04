@@ -62,11 +62,12 @@ pub(in crate::gpu::native_pass) fn render(out: &mut String, label: &str, view: O
         let old_bind_us = us(ticks);
         let _ = writeln!(out, "NPASS RRES_PRICE label={label} view={view} group={group} walks={walks} members={members} old_bind_us={old_bind_us:.3}");
     }
+    let index_capacity = INDEX_CAP + (t[INDEX_HIGH] as usize).saturating_sub(INDEX_CAP).div_ceil(INDEX_SPILL) * INDEX_SPILL;
     for (table, size, hits, high_water) in [
         ("w_units", UNIT_CAP, t[UNIT_FULL], t[UNIT_HIGH]),
-        ("w_index_members", INDEX_CAP, t[INDEX_FULL], t[INDEX_HIGH]),
-        ("w_index_unions", INDEX_CAP, 0, t[UNIONS_HIGH]),
-        ("w_index_ranges", INDEX_CAP, 0, t[RANGES_HIGH]),
+        ("w_index_members", index_capacity, t[INDEX_FULL], t[INDEX_HIGH]),
+        ("w_index_unions", index_capacity, 0, t[UNIONS_HIGH]),
+        ("w_index_ranges", index_capacity, 0, t[RANGES_HIGH]),
     ] {
         let _ = writeln!(out, "NPASS RRES_CAP label={label} table={table} size={size} hits={hits} high_water={high_water}");
     }

@@ -22,14 +22,21 @@ unsafe impl<T: Sync> Sync for DemandZero<T> {}
 impl<T> DemandZero<T> {
     /// The caller guarantees that an all-zero bit pattern is a valid T.
     pub(in crate::gpu::native_pass) unsafe fn new(len: usize) -> Self {
-        let layout = std::alloc::Layout::array::<T>(len).expect("diagnostic slot size");
+        unsafe { Self::try_new(len) }.unwrap_or_else(|| {
+            let layout = std::alloc::Layout::array::<T>(len).expect("diagnostic slot size");
+            std::alloc::handle_alloc_error(layout)
+        })
+    }
+
+    /// The caller guarantees that an all-zero bit pattern is a valid T.
+    pub(in crate::gpu::native_pass) unsafe fn try_new(len: usize) -> Option<Self> {
+        let layout = std::alloc::Layout::array::<T>(len).ok()?;
         if layout.size() == 0 {
-            return Self { ptr: NonNull::dangling(), len };
+            return Some(Self { ptr: NonNull::dangling(), len });
         }
         assert!(layout.align() <= 4096);
         let ptr = unsafe { VirtualAlloc(std::ptr::null(), layout.size(), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
-        let ptr = NonNull::new(ptr.cast()).unwrap_or_else(|| std::alloc::handle_alloc_error(layout));
-        Self { ptr, len }
+        Some(Self { ptr: NonNull::new(ptr.cast())?, len })
     }
 }
 

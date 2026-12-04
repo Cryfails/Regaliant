@@ -302,7 +302,7 @@ impl ArmOptions {
     fn packet_options(mut self, label: &str) -> Result<Self, &'static str> {
         if (self.preset_hook || self.armed_ro_reads || self.site_timers || self.legacy_reads || self.witness_b) && !packet_label(label) { return Err(USAGE); }
         if self.refuse_armed && (label != "K" || self.armed_ro_reads) { return Err(USAGE); }
-        if self.c2w && (!(label == "K2" || c3_label(label)) || self.legacy_reads) { return Err(USAGE); }
+        if self.c2w && (!c3_label(label) || self.legacy_reads) { return Err(USAGE); }
         if self.c2_fault != (label == "F") { return Err(USAGE); }
         if c3_label(label) && !(self.c2w && self.preset_hook) { return Err(USAGE); }
         self.armed_ro_reads = packet_label(label) && !self.refuse_armed;
@@ -339,8 +339,10 @@ impl ArmOptions {
 #[test]
 fn s2_c2_census_arm_defaults_off_and_rejects_fault_arm_outside_f() {
     assert!(!ArmOptions::parse([]).unwrap().c2w);
-    assert!(ArmOptions::parse(["native_emit=2"]).unwrap().packet_options("K2").unwrap().c2w);
-    assert!(ArmOptions::parse(["native_emit=2"]).unwrap().packet_options("K").is_err());
+    for label in ["K", "K2"] {
+        assert!(ArmOptions::parse(["native_emit=2", "preset_hook"]).unwrap().packet_options(label).is_err());
+    }
+    assert!(ArmOptions::parse(["native_emit=2", "preset_hook"]).unwrap().packet_options("N").is_ok());
     assert!(ArmOptions::parse(["native_emit=4", "preset_hook"]).unwrap().packet_options("N").is_err());
     assert!(ArmOptions::parse(["native_emit=4", "preset_hook"]).unwrap().packet_options("F").unwrap().c2_fault);
     assert!(ArmOptions::parse(["native_emit=2", "preset_hook"]).unwrap().packet_options("U").is_ok());

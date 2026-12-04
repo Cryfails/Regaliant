@@ -784,11 +784,16 @@ pub(in crate::gpu) enum BatchDisposition {
     Discarded,
 }
 
+enum C3Settlement {
+    Receipt(super::packet::c3::Receipt),
+    Retry(super::packet::c3::Retry),
+}
+
 pub(in crate::gpu) struct Batch {
     members: Vec<PendingMember>,
     terminal: AtomicBool,
     oldcore: super::oldcore::Batch,
-    c3: Vec<super::packet::c3::Receipt>,
+    c3: Vec<C3Settlement>,
 }
 
 impl Batch {
@@ -808,7 +813,7 @@ impl Batch {
     }
 
     pub(super) fn attach_c3(slot: &mut Option<Self>, receipt: super::packet::c3::Receipt) {
-        slot.get_or_insert_with(Self::empty).c3.push(receipt);
+        slot.get_or_insert_with(Self::empty).c3.push(C3Settlement::Receipt(receipt));
     }
 
     pub(in crate::gpu) fn record(slot: &mut Option<Self>, value: impl FnOnce() -> DrawEvidence) {
@@ -821,9 +826,9 @@ impl Batch {
                 if let Some(receipt) = super::packet::compare_draw(draw) { Self::attach_c3(slot, receipt); }
                 Some(draw)
             }
-            DrawRecord::Retry(receipt) => {
+            DrawRecord::Retry(retry) => {
                 let draw = value.take().unwrap()();
-                Self::attach_c3(slot, receipt.with_retry_clear(draw.clear_substitution));
+                slot.get_or_insert_with(Self::empty).c3.push(C3Settlement::Retry(retry.with_clear(draw.clear_substitution)));
                 Some(draw)
             }
         };
@@ -883,7 +888,12 @@ impl Batch {
             return;
         }
         UNSETTLED_BATCHES.fetch_sub(1, Relaxed);
-        for receipt in &self.c3 { receipt.settle(result); }
+        for entry in &self.c3 {
+            match entry {
+                C3Settlement::Receipt(receipt) => receipt.settle(result),
+                C3Settlement::Retry(retry) => retry.settle(result),
+            }
+        }
         self.oldcore.settle(matches!(result, BatchDisposition::Submitted));
         let _cost = TickPair::start(Group::BatchReceipt);
         for pending in &self.members {

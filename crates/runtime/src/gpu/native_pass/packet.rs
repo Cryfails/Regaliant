@@ -4259,7 +4259,7 @@ pub(in crate::gpu) fn lower_active() -> bool {
     epoch() != 0 && LOWER.with(|lower| lower.get().is_some())
 }
 
-pub(super) enum DrawRecord { None, Compare, Retry(c3::Receipt) }
+pub(super) enum DrawRecord { None, Compare, Retry(c3::Retry) }
 
 pub(super) fn draw_record() -> DrawRecord {
     let settings = ACTIVE.load(Relaxed);
@@ -5975,6 +5975,73 @@ mod tests {
     }
 
     #[test]
+    fn c3_retry_respects_receipt_cap_without_losing_the_old_draw() {
+        use crate::gpu::native_pass::witness::{Batch as WitnessBatch, BatchDisposition};
+        let pool = Arc::new(Pool::new());
+        let score = Arc::new(c3::Score::new(FIXTURE_EPOCH, c3::Mode::Native));
+        let mut pending = PendingBatch { c3: Some(Arc::clone(&score)), ..Default::default() };
+        let at = 0x1000;
+        let id = add_worker_walk_with_admission(&pool, &mut pending, 1, at, 1, Some(Ok(())));
+        let filler = add_worker_walk(&pool, &mut pending, 2, 0x2000, 1);
+        let batch = pending.publish(&pool);
+        let owner = batch.0.as_ref().unwrap();
+        let hint = |id: usize| {
+            let walk = unsafe { (*pool.slots[id].walk.get()).assume_init_ref() };
+            DrawHint { owner: Arc::as_ptr(owner) as usize, slot: id, member: 0,
+                serial: walk.serial, epoch: walk.epoch, handle: 0 }
+        };
+        assert!(claim_native(&fixture_view(&pool, id).member(0).unwrap().consumed));
+        let part = Arc::new(c3::NativePartReceipt::new(super::super::direct::part::Tag {
+            slot: id, serial: hint(id).serial, recording: 1,
+        }));
+        let mut native = None;
+        WitnessBatch::attach_c3(&mut native, c3::Receipt::new(owner, hint(id), c3::Execution::Native(part)).unwrap());
+        native.as_ref().unwrap().settle(BatchDisposition::Discarded);
+        let mut origin = fixture_origin(&batch);
+        origin.replay = true;
+        let origin_guard = enter_origin(Some(origin));
+
+        let caps = || {
+            let mut out = String::new();
+            c3::render(&mut out, "N", Some(6), 1, 0.0, &score, &pool);
+            e1_counts(&out, "NPASS C3_CAP label=N table=receipts ", &["size", "pending", "attempts", "lost", "high_water"])
+        };
+        let limit = caps()[0];
+        let ordinary = || c3::Receipt::new(owner, hint(filler), c3::Execution::Old(false)).unwrap();
+        let mut held: Vec<_> = (0..limit - 1).map(|_| ordinary()).collect();
+        let (scope, route) = begin_draw(at, true, || 0);
+        assert_eq!(route, BeginRoute::RetryOld);
+        let available = caps();
+        drop(scope); // Old recording stopped before this draw.
+        held.push(ordinary());
+
+        let mut submitted_draws = 0;
+        let mut full = Vec::new();
+        for disposition in [BatchDisposition::Discarded, BatchDisposition::Submitted] {
+            let (scope, route) = begin_draw(at, false, || 0);
+            assert_eq!(route, BeginRoute::RetryOld);
+            let mut old = None;
+            WitnessBatch::record(&mut old, || DrawEvidence::cached(None));
+            drop(scope);
+            assert_eq!(begin_draw(at, false, || 0).1, BeginRoute::Replay, "recorded old retry awaits disposition");
+            full.push(caps());
+            old.unwrap().settle(disposition);
+            submitted_draws += usize::from(matches!(disposition, BatchDisposition::Submitted));
+        }
+        assert_eq!(submitted_draws, 1);
+        assert_eq!(begin_draw(at, false, || 0).1, BeginRoute::Replay, "submitted retry must not draw twice");
+        for receipt in held { receipt.settle(BatchDisposition::Discarded); }
+        drop((origin_guard, native, batch));
+        let settled = caps();
+        assert_eq!([available, full.remove(0), full.remove(0), settled], [
+            vec![limit, limit, 0, 0, limit],
+            vec![limit, limit, 0, 1, limit],
+            vec![limit, limit, 0, 2, limit],
+            vec![limit, 0, 0, 2, limit],
+        ]);
+    }
+
+    #[test]
     fn c3_walk_over_512_members_completes_census_and_receipts() {
         use crate::gpu::native_pass::witness::{Batch as WitnessBatch, BatchDisposition};
         const COUNT: usize = 527;
@@ -7302,7 +7369,8 @@ mod tests {
             stop();
             crate::gpu::tune::store_native_pass(1);
             let score = c2.then(|| Arc::new(c3::Score::new(FIXTURE_EPOCH, c3::Mode::Native)));
-            arm(FIXTURE_EPOCH, only, false, true, false, legacy, "K2", false, false, false, score);
+            let label = if c2 { "N" } else { "K2" };
+            arm(FIXTURE_EPOCH, only, false, true, false, legacy, label, false, false, false, score);
             self.reads.set(0);
             self.put(self.cb + 16, &self.draw.to_le_bytes());
         }
@@ -7366,6 +7434,63 @@ mod tests {
             let (field, value) = word.split_once('=')?;
             (field == *key).then(|| value.parse().unwrap())
         }).unwrap()).collect()
+    }
+
+    #[test]
+    fn c3_stays_out_of_the_timed_repeat_k2_seal() {
+        use crate::gpu::{flightrec, native_pass::report as window};
+        e1_test("c3_stays_out_of_the_timed_repeat_k2_seal", |f| {
+            crate::hle::kernel::time::init_fixture(4_000_000_000);
+            crate::gpu::tune::store_native_pass(1);
+            assert!(crate::gpu::tune::set("draw_repeat", 1));
+            assert!(crate::gpu::tune::draw_repeat());
+            flightrec::measurement_enable(flightrec::MeasurementOwner::NativePass, true);
+            let seal_one_walk = |label| {
+                let active = epoch();
+                f.bind(CASCADE);
+                f.pool().producer(f.producer, false, |_, state| state.pass_epoch = active).unwrap();
+                f.visibility(1, 1);
+                f.put(f.cb + 16, &f.draw.to_le_bytes());
+                let mut report = String::new();
+                reader::packet_open_fixture(active, |_| {
+                    f.open(Memory::fixture(&|at, bytes| f.copy(at, bytes)));
+                    f.emit(f.draw, 0);
+                    f.exit();
+                    let batch = prepare_submission(crate::gpu::GFX, &[(f.begin, 1024)]);
+                    assert!(batch.0.is_some(), "expected a sealed fixture walk");
+                    reader::fixture_phase_rows(&mut report, label);
+                    if let Some(score) = c3::WINDOW.read().as_ref().filter(|score| score.epoch == active) {
+                        c3::render(&mut report, label, Some(6), 128, 0.0, score, f.pool());
+                    }
+                });
+                report
+            };
+            let leaked = window::arm("K2", "128", ["preset_hook", "native_emit=2"]);
+            if leaked.is_ok() {
+                let report = seal_one_walk("K2");
+                let seal = e1_counts(&report, "NPASS FIXTURE_PHASE label=K2 group=packet_seal ", &["hits"]);
+                let accept = e1_counts(&report, "NPASS C3_COST label=K2 group=c3_accept ", &["hits"]);
+                panic!("timed REPEAT K2 accepted native_emit=2: packet_seal={seal:?}, c3_accept={accept:?}");
+            }
+            assert_eq!(leaked, Err(window::USAGE));
+            for label in ["K", "K2"] {
+                let options: &[&str] = if label == "K2" { &["preset_hook"] } else { &[] };
+                window::arm(label, "128", options.iter().copied()).unwrap();
+                let report = seal_one_walk(label);
+                let prefix = format!("NPASS FIXTURE_PHASE label={label} group=packet_seal ");
+                assert_eq!(e1_counts(&report, &prefix, &["hits", "raw"]), [1, 1]);
+                assert!(!report.contains("NPASS C3"), "{report}");
+                window::reset().unwrap();
+            }
+            for (label, emit) in [("N", "native_emit=2"), ("U", "native_emit=2"), ("F", "native_emit=4")] {
+                window::arm(label, "32", ["preset_hook", emit]).unwrap();
+                let report = seal_one_walk(label);
+                let prefix = format!("NPASS C3_COST label={label} group=c3_accept ");
+                assert_eq!(e1_counts(&report, &prefix, &["hits"]), [1]);
+                window::reset().unwrap();
+            }
+            flightrec::measurement_enable(flightrec::MeasurementOwner::NativePass, false);
+        });
     }
 
     #[test]

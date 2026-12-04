@@ -247,6 +247,16 @@ impl Score {
 
     pub(super) fn lost_receipt(&self) { self.lost.fetch_add(1, Relaxed); }
 
+    fn reserve_receipt(&self) -> bool {
+        let pending = self.pending.fetch_update(AcqRel, Acquire, |count| (count < RECEIPT_CAP).then_some(count + 1));
+        let Ok(pending) = pending else {
+            self.lost_receipt();
+            return false;
+        };
+        self.pending_high.fetch_max(pending + 1, Relaxed);
+        true
+    }
+
     pub(super) fn begin_attempt(self: &Arc<Self>) -> Arc<Self> {
         self.attempts.fetch_add(1, AcqRel);
         Arc::clone(self)
@@ -289,13 +299,30 @@ impl Score {
     pub(super) fn redraw_counts(&self) -> (u64, u64) {
         (self.old_draw_in_owned.load(Acquire), self.replay.load(Acquire))
     }
+
+    fn submitted_old(&self, prior: u8, clear: bool) {
+        if prior & OLD_KEPT != 0 { self.both.fetch_add(1, Relaxed); }
+        if prior & NATIVE_SUBMITTED != 0 { self.old_draw_in_owned.fetch_add(1, Relaxed); }
+        if prior & NATIVE_DISCARDED != 0 { self.old_draw_after_discard.fetch_add(1, Relaxed); }
+        self.members_old.fetch_add(1, Relaxed);
+        if clear { self.clears.fetch_add(1, Relaxed); }
+    }
 }
 
 const OLD_KEPT: u8 = 1;
 const NATIVE_SUBMITTED: u8 = 2;
 const NATIVE_DISCARDED: u8 = 4;
 const OLD_RETRY_PENDING: u8 = 8;
+const OLD_RETRY_FAILED: u8 = 16;
 const RECEIPT_CAP: u64 = 131_072;
+
+fn receipt_member(owner: &BatchOwner, hint: DrawHint) -> Option<&Member> {
+    let slot = &owner.pool.slots[hint.slot];
+    // The owner pins the published slot and its initialized chain.
+    let walk = unsafe { (*slot.walk.get()).assume_init_ref() };
+    if walk.serial != hint.serial || walk.epoch != hint.epoch { return None; }
+    owner.pool.view(walk).member(hint.member)
+}
 
 pub(in crate::gpu::native_pass) struct Receipt {
     owner: Arc<BatchOwner>,
@@ -313,7 +340,7 @@ impl NativePartReceipt {
     pub(super) fn new(tag: Tag) -> Self { Self { tag, kept: AtomicBool::new(false) } }
 }
 
-pub(super) enum Execution { Old(bool), Native(Arc<NativePartReceipt>), DiscardedRetry(bool) }
+pub(super) enum Execution { Old(bool), Native(Arc<NativePartReceipt>) }
 
 impl Receipt {
     pub(super) fn new(owner: &Arc<BatchOwner>, hint: DrawHint, kind: Execution) -> Option<Self> {
@@ -324,47 +351,23 @@ impl Receipt {
             score.lost_receipt();
             return None;
         }
-        let pending = score.pending.fetch_update(AcqRel, Acquire, |count| (count < RECEIPT_CAP).then_some(count + 1));
-        let Ok(pending) = pending else { score.lost_receipt(); return None; };
-        score.pending_high.fetch_max(pending + 1, Relaxed);
+        if !score.reserve_receipt() { return None; }
         Some(Self { owner: Arc::clone(owner), hint, kind, terminal: AtomicBool::new(false) })
-    }
-
-    pub(in crate::gpu::native_pass) fn with_retry_clear(mut self, clear: bool) -> Self {
-        self.kind = Execution::DiscardedRetry(clear);
-        self
     }
 
     pub(in crate::gpu::native_pass) fn settle(&self, disposition: super::super::witness::BatchDisposition) {
         use super::super::witness::BatchDisposition::{Submitted, Discarded, Failed};
         if self.terminal.swap(true, AcqRel) { return; }
         let score = self.owner.c3.as_ref().unwrap();
-        let retry = matches!(self.kind, Execution::DiscardedRetry(_));
-        let outstanding = if retry { &score.attempts } else { &score.pending };
-        let pool = &self.owner.pool;
-        let slot = &pool.slots[self.hint.slot];
-        // The receipt's Arc pins the published slot and its initialized chain.
-        let walk = unsafe { (*slot.walk.get()).assume_init_ref() };
-        let member = pool.view(walk).member(self.hint.member);
-        let Some(member) = member.filter(|_| walk.serial == self.hint.serial && walk.epoch == self.hint.epoch) else {
+        let Some(member) = receipt_member(&self.owner, self.hint) else {
             score.lost_receipt();
-            outstanding.fetch_sub(1, Release);
+            score.pending.fetch_sub(1, Release);
             return;
         };
         match (&self.kind, disposition) {
-            (Execution::Old(clear) | Execution::DiscardedRetry(clear), Submitted) => {
-                let prior = if retry {
-                    member.c3_outcome.fetch_update(AcqRel, Acquire, |state| {
-                        Some((state | OLD_KEPT) & !OLD_RETRY_PENDING)
-                    }).unwrap()
-                } else {
-                    member.c3_outcome.fetch_or(OLD_KEPT, AcqRel)
-                };
-                if prior & OLD_KEPT != 0 { score.both.fetch_add(1, Relaxed); }
-                if prior & NATIVE_SUBMITTED != 0 { score.old_draw_in_owned.fetch_add(1, Relaxed); }
-                if prior & NATIVE_DISCARDED != 0 { score.old_draw_after_discard.fetch_add(1, Relaxed); }
-                score.members_old.fetch_add(1, Relaxed);
-                if *clear { score.clears.fetch_add(1, Relaxed); }
+            (Execution::Old(clear), Submitted) => {
+                let prior = member.c3_outcome.fetch_or(OLD_KEPT, AcqRel);
+                score.submitted_old(prior, *clear);
             }
             (Execution::Native(part), Submitted) => {
                 let prior = member.c3_outcome.fetch_or(NATIVE_SUBMITTED, AcqRel);
@@ -377,12 +380,9 @@ impl Receipt {
                 if prior & OLD_KEPT != 0 { score.old_draw_after_discard.fetch_add(1, Relaxed); }
             }
             (_, Failed) => { score.lost.fetch_add(1, Relaxed); }
-            (Execution::DiscardedRetry(_), Discarded) => {
-                member.c3_outcome.fetch_and(!OLD_RETRY_PENDING, AcqRel);
-            }
             (Execution::Old(_), Discarded) => {}
         }
-        outstanding.fetch_sub(1, Release);
+        score.pending.fetch_sub(1, Release);
     }
 }
 
@@ -415,11 +415,60 @@ pub(super) struct PriorClaim<'a> {
     hint: DrawHint,
 }
 
-thread_local! {
-    static RETRY: Cell<Option<Receipt>> = const { Cell::new(None) };
+/// Keeps one old retry exclusive until its batch settles, even when the
+/// diagnostic receipt cap has no room to track it.
+pub(in crate::gpu::native_pass) struct Retry {
+    owner: Arc<BatchOwner>,
+    hint: DrawHint,
+    terminal: AtomicBool,
+    counted: bool,
+    clear: bool,
 }
 
-pub(super) struct RetryScope(Option<Receipt>);
+impl Retry {
+    pub(in crate::gpu::native_pass) fn with_clear(mut self, clear: bool) -> Self {
+        self.clear = clear;
+        self
+    }
+
+    pub(in crate::gpu::native_pass) fn settle(&self, disposition: super::super::witness::BatchDisposition) {
+        use super::super::witness::BatchDisposition::{Submitted, Discarded, Failed};
+        if self.terminal.swap(true, AcqRel) { return; }
+        let prior = receipt_member(&self.owner, self.hint).map(|member| {
+            let terminal = match disposition {
+                Submitted => OLD_KEPT,
+                Discarded => 0,
+                // The queue failed. Retire the in-flight bit without
+                // authorizing another draw with an uncertain outcome.
+                Failed => OLD_RETRY_FAILED,
+            };
+            member.c3_outcome.fetch_update(AcqRel, Acquire, |state| {
+                Some((state & !OLD_RETRY_PENDING) | terminal)
+            }).unwrap()
+        });
+        if self.counted {
+            let score = self.owner.c3.as_ref().unwrap();
+            match (prior, disposition) {
+                (Some(prior), Submitted) => score.submitted_old(prior, self.clear),
+                (Some(_), Discarded) => {}
+                _ => score.lost_receipt(),
+            }
+            score.pending.fetch_sub(1, Release);
+        }
+    }
+}
+
+impl Drop for Retry {
+    fn drop(&mut self) {
+        self.settle(super::super::witness::BatchDisposition::Failed);
+    }
+}
+
+thread_local! {
+    static RETRY: Cell<Option<Retry>> = const { Cell::new(None) };
+}
+
+pub(super) struct RetryScope(Option<Retry>);
 
 impl Drop for RetryScope {
     fn drop(&mut self) {
@@ -430,22 +479,19 @@ impl Drop for RetryScope {
     }
 }
 
-pub(super) fn take_retry() -> Option<Receipt> { RETRY.with(Cell::take) }
+pub(super) fn take_retry() -> Option<Retry> { RETRY.with(Cell::take) }
 
 impl PriorClaim<'_> {
     pub(super) fn begin_retry(self) -> Option<RetryScope> {
         let score = self.owner.c3.as_ref()?;
         self.member.c3_outcome.fetch_update(AcqRel, Acquire, |state| {
-            let blocked = NATIVE_SUBMITTED | OLD_RETRY_PENDING | OLD_KEPT;
+            let blocked = NATIVE_SUBMITTED | OLD_RETRY_PENDING | OLD_RETRY_FAILED | OLD_KEPT;
             (state & (NATIVE_DISCARDED | blocked) == NATIVE_DISCARDED)
                 .then_some(state | OLD_RETRY_PENDING)
         }).ok()?;
-        // This claim already belongs to the original window. Its outstanding
-        // attempt follows the receipt through submission or discard.
-        score.attempts.fetch_add(1, AcqRel);
-        let receipt = Receipt { owner: Arc::clone(self.owner), hint: self.hint,
-            kind: Execution::DiscardedRetry(false), terminal: AtomicBool::new(false) };
-        Some(RetryScope(RETRY.with(|slot| slot.replace(Some(receipt)))))
+        let retry = Retry { owner: Arc::clone(self.owner), hint: self.hint,
+            terminal: AtomicBool::new(false), counted: score.reserve_receipt(), clear: false };
+        Some(RetryScope(RETRY.with(|slot| slot.replace(Some(retry)))))
     }
 }
 
@@ -486,7 +532,8 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, flips: us
     let native_parts = load(&score.native_parts);
     let (replay, both, dup_old, discarded_old) = (load(&score.replay), load(&score.both), load(&score.old_draw_in_owned), load(&score.old_draw_after_discard));
     let attempts = load(&score.attempts);
-    let (pending, lost) = (load(&score.pending) + attempts, load(&score.lost));
+    let receipts = load(&score.pending);
+    let (pending, lost) = (receipts + attempts, load(&score.lost));
     let refused = score.opening.c3_refusals(out, label);
     let old_entries = load(&score.old_entries);
     let stops = load(&score.old_stops);
@@ -517,7 +564,8 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, flips: us
     }
     let high = score.reasons.iter().filter(|row| load(&row[0]) != 0).count();
     let _ = writeln!(out, "NPASS C3_CAP label={label} table=refusal_reasons size={REASON_COUNT} hits=0 high_water={high}");
-    let _ = writeln!(out, "NPASS C3_CAP label={label} table=receipts size={RECEIPT_CAP} pending={pending} attempts={attempts} lost={lost} high_water={}", load(&score.pending_high));
+    let high_water = load(&score.pending_high).max(receipts);
+    let _ = writeln!(out, "NPASS C3_CAP label={label} table=receipts size={RECEIPT_CAP} pending={receipts} attempts={attempts} lost={lost} high_water={high_water}");
     let hz = crate::gpu::flightrec::frequency_hz() as f64;
     let scaled = |ticks: f64, numerator: f64, units: u64| {
         if hz == 0.0 || units == 0 { "unavailable".to_owned() }

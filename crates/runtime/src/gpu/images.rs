@@ -1159,7 +1159,7 @@ mod rres_try_tests {
     use crate::gpu::native_pass::direct::count_allocations;
     use ash::vk::Handle;
     use std::sync::mpsc;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     // Serialize tests that touch IMAGES, including checks made with it unlocked.
     static IMAGES_TESTS: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
@@ -1244,20 +1244,16 @@ mod rres_try_tests {
             tls(|m| m.samplers.insert((words, true, sampler_key_extra()), sampler));
             let (hit, allocations) = count_allocations(|| sampler_try(words, true));
             assert_eq!((hit, allocations), (Ok(Some(sampler)), 0));
-            // Measure repeated attempts to allow for preemption by the test runner.
-            let mut fastest = Duration::MAX;
-            for _ in 0..16 {
-                let start = Instant::now();
-                let result = sampler_try(words, false);
-                fastest = fastest.min(start.elapsed());
-                assert_eq!(result, Err(()));
-            }
-            send.send(fastest).unwrap();
+            assert_eq!(count_allocations(|| sampler_try(words, false)), (Err(()), 0));
+            let _ = send.send(());
         });
-        let fastest = receive.recv_timeout(Duration::from_secs(2));
+        // The receipt must arrive before the sole owner unlocks. The timeout
+        // is a deadlock watchdog, independent of the cost of a try.
+        let while_locked = receive.recv_timeout(Duration::from_secs(10));
         drop(images);
-        worker.join().unwrap();
-        assert!(fastest.unwrap() < Duration::from_micros(10));
+        let finished = worker.join();
+        while_locked.expect("sampler_try must return while IMAGES is held");
+        finished.unwrap();
         before_empty_check();
         assert_eq!(sampler_try(words, false), Ok(None));
     }

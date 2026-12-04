@@ -44,6 +44,8 @@ refusals! {
     RoomCbChanged => "room_cb_changed", RoomRenderingChanged => "room_rendering_changed",
     RoomHandlesChanged => "room_handles_changed", RoomGrew => "room_grew",
     ShActionUnknown => "sh_action_unknown", ShActionDiffers => "sh_action_differs", PartExtended => "part_extended",
+    SpanUnwatched => "span_unwatched", SpanStateUnread => "span_state_unread", SpanStateUnowned => "span_state_unowned",
+    SpanStateDiffers => "span_state_differs", SpanTargetChanged => "span_target_changed", SpanPairsUnproven => "span_pairs_unproven",
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -547,6 +549,14 @@ pub(in crate::gpu) struct Claimed {
     pub begun: bool,
 }
 
+/// What a span's end gives back: the record of a part that ended (`end`), and how many writes this
+/// call gave to the CP.
+#[derive(Debug, Default)]
+pub(in crate::gpu) struct HandBack {
+    pub applied: u64,
+    pub record: Option<super::span::SpanRecord>,
+}
+
 pub(in crate::gpu) trait C3Port {
     /// The globals of the old arm's path predicates, read now.
     fn sh_globals(&mut self) -> ShGlobals;
@@ -558,6 +568,15 @@ pub(in crate::gpu) trait C3Port {
     fn identity(&mut self) -> Identity;
     /// The SH writes the old arm would have left, after the member's claim.
     fn apply_sh(&mut self, writes: [Option<(u32, u32)>; 2]);
+    /// The part's first member, whose DRAW is at `at`, issues: the old core now skips the state packets of
+    /// `record` and holds their writes until `hand_back`. The SH actions that follow go through the record.
+    fn open_span(&mut self, record: super::span::SpanRecord, at: u64);
+    /// A live context, SH or uconfig register of the CP.
+    fn live_reg(&mut self, space: crate::gpu::cp::Space, index: u32) -> u32;
+    /// The span met a state packet it did not expect: the part must end at its next member.
+    fn span_broken(&mut self) -> bool;
+    /// Gives the CP what the span holds, in order (C3's half). `end` closes the span and returns its record.
+    fn hand_back(&mut self, end: bool) -> HandBack;
     /// Records one member through the executor's command buffer, with its depth and stencil
     /// writes, then lets `attach` hand its settlement receipt to the witness batch.
     fn issue(&mut self, writes: [bool; 2], record: &mut dyn FnMut(vk::CommandBuffer),

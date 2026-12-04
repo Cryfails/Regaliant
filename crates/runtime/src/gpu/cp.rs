@@ -346,6 +346,7 @@ pub struct Cp {
     num_instances: u32,
     draw_indirect_base: u64,
     dispatch_indirect_base: u64,
+    native_span: super::native_pass::direct::span::SpanRecord,
     markers: Vec<String>,
     ctx_stack: Vec<Vec<u32>>,
     /// A worker whose chunk began with a context stack (`ChunkState::stack`): its state at the
@@ -2328,7 +2329,22 @@ impl C3Port for Cp {
         self.exec.as_ref().map_or(Identity { batch: 0, command_buffer: 0, rendering: 0, target: 0 }, |exec| exec.native_identity())
     }
 
-    fn apply_sh(&mut self, writes: [Option<(u32, u32)>; 2]) { self.apply_c3_sh(SavedDrawSh(writes)); }
+    fn apply_sh(&mut self, writes: [Option<(u32, u32)>; 2]) {
+        if self.native_span.staged() && self.native_span.issue_sh(self.cur_packet, writes) { return; }
+        self.apply_c3_sh(SavedDrawSh(writes));
+    }
+
+    fn open_span(&mut self, record: super::native_pass::direct::span::SpanRecord, at: u64) {
+        self.native_span = record;
+        self.native_span.open(at);
+    }
+
+    fn live_reg(&mut self, space: Space, index: u32) -> u32 { Cp::reg(self, space, index) }
+
+    fn span_broken(&mut self) -> bool { self.native_span.broken }
+
+    // C3's half is not written: a span opened before it exists would lose its writes. None opens (P3 has no plan).
+    fn hand_back(&mut self, _end: bool) -> super::native_pass::direct::part::HandBack { Default::default() }
 
     fn issue(&mut self, writes: [bool; 2], record: &mut dyn FnMut(ash::vk::CommandBuffer),
         attach: &mut dyn FnMut(&mut Option<super::native_pass::witness::Batch>),
@@ -3827,6 +3843,7 @@ impl Cp {
             num_instances: 1,
             draw_indirect_base: 0,
             dispatch_indirect_base: 0,
+            native_span: Default::default(),
             markers: Vec::new(),
             ctx_stack: Vec::new(),
             stack_run: false,
@@ -9023,6 +9040,38 @@ impl Cp {
         if let Some(exec) = &mut self.exec { exec.invalidate_c3_graphics(); }
     }
 
+    /// C2-W: a state packet the open native span owns is skipped here and held in the span's record.
+    /// One it does not expect hands back what the span holds, in order, and runs old with the rest.
+    fn native_span_skip(&mut self, at: u64, h: u32) -> bool {
+        use super::native_pass::direct::span::{Op, Own, census_space};
+        if at < self.native_span.lo || self.native_span.broken { return false; }
+        match self.native_span.own(at, h) {
+            Own::No => false,
+            Own::Yes(index) => {
+                // (The setters census still sees the writes: it reads the record, no guest memory, no CP state.)
+                if let Some(census) = census_space(h).and_then(|space| self.setter_packet(space)) {
+                    for write in self.native_span.writes_of(index) {
+                        if let Op::Reg { space, index, value } = *write { census.write(space, index, value); }
+                    }
+                }
+                true
+            }
+            Own::Differs => {
+                self.native_span.broken = true;
+                let _ = C3Port::hand_back(self, false);
+                false
+            }
+        }
+    }
+
+    /// D1: what the old core still runs inside the open span. A state packet that was not skipped is an
+    /// old-core state write, a command or foreign packet an old-core command; member DRAWs and NOPs are not counted.
+    fn native_span_old(&mut self, at: u64, h: u32) {
+        use super::native_pass::direct::span::{is_member_or_nop, is_state};
+        if at < self.native_span.lo { return; }
+        if is_state(h) { self.native_span.note_old_state() } else if !is_member_or_nop(h) { self.native_span.note_old_core() }
+    }
+
     fn apply_c3_sh(&mut self, writes: SavedDrawSh) {
         for (register, value) in writes.0.into_iter().flatten() {
             self.set_reg(Space::Sh, register, value);
@@ -10356,6 +10405,8 @@ impl Cp {
         let _w2_packet = if gate & super::native_pass::PACKET_WALKS != 0 {
             super::native_pass::rres_w2::packet(at, opcode)
         } else { None };
+        if gate & super::native_pass::PACKET_WALKS != 0 && at < self.native_span.hi && self.native_span_skip(at, h) { return Flow::Next; }
+        if gate & super::native_pass::PACKET_WALKS != 0 && at < self.native_span.hi { self.native_span_old(at, h); }
         let flow = if gate & super::native_pass::OLDCORE_WALKS != 0 {
             super::native_pass::oldcore::packet(opcode, n, at, self.main_gfx, || self.packet_body(gate, opcode, h, at, n, p, a7, c2_end))
         } else { self.packet_body(gate, opcode, h, at, n, p, a7, c2_end) };
@@ -13782,6 +13833,108 @@ mod tests {
         assert!(!native.repeat_ok && native.ctx_dirty && native.ps_dirty);
         assert_eq!((native.same_run, native.last_draw_progs), (0, (0, 0, 0)));
         assert!(chunk_states_equal(&native.chunk_state(), &old.chunk_state(), &[]));
+    }
+
+    /// A packet through the old core's body, as the packet loop hands it over.
+    fn feed(cp: &mut Cp, gate: u32, at: u64, code: u32, payload: &[u32]) -> Flow {
+        let h = 3 << 30 | (payload.len() as u32 - 1) << 16 | code << 8;
+        cp.oldcore_packet_body(gate, code, h, at, payload.len() as u64, &|i| payload[i as usize], false, 0, None)
+    }
+
+    /// The state packets of a part's span, one after another from 0x1014: SH 0x90, INDEX_BASE, context 0x205.
+    const SPAN_STATE: [(u64, u32, &[u32]); 3] = [
+        (0x1014, op::SET_SH_REG, &[0x90, 7]), (0x1020, op::INDEX_BASE, &[0x2000, 0x10]), (0x102C, op::SET_CONTEXT_REG, &[0x205, 4]),
+    ];
+
+    fn span_record() -> crate::gpu::native_pass::direct::span::SpanRecord {
+        use crate::gpu::native_pass::direct::span::{Op, SpanRecord};
+        let header = |code: u32| 3 << 30 | 1 << 16 | code << 8;
+        let mut record = SpanRecord::fixture(0x1014, 0x1038, vec![
+            Op::Draw { at: 0x1000, sh: [None; 2], issued: false },
+            Op::Packet { at: 0x1014, header: header(op::SET_SH_REG), len: 1 }, Op::Reg { space: Space::Sh, index: 0x90, value: 7 },
+            Op::Packet { at: 0x1020, header: header(op::INDEX_BASE), len: 1 }, Op::IndexBase(0x10_0000_2000),
+            Op::Packet { at: 0x102C, header: header(op::SET_CONTEXT_REG), len: 1 }, Op::Reg { space: Space::Ctx, index: 0x205, value: 4 },
+            Op::Draw { at: 0x1038, sh: [None; 2], issued: false },
+        ]);
+        assert!(record.open(0x1000));
+        record
+    }
+
+    /// With C2-W unarmed (no PACKET_WALKS), and armed with no span open, no packet is skipped: the old core
+    /// executes every state packet exactly as an old-only core does.
+    #[test]
+    fn c3_span_unarmed_and_legacy_never_skip() {
+        let stream: [(u64, u32, &[u32]); 5] = [SPAN_STATE[0], SPAN_STATE[1], SPAN_STATE[2],
+            (0x1038, op::NUM_INSTANCES, &[3]), (0x103C, op::SET_BASE, &[0, 0x5000, 0])];
+        let mut old = Cp::new("span-old-fixture", false);
+        for &(at, code, payload) in &stream { feed(&mut old, 0, at, code, payload); }
+        assert_eq!(old.reg(Space::Sh, 0x90), 7);
+        for (gate, open) in [(0, true), (crate::gpu::native_pass::PACKET_WALKS, false)] {
+            let mut cp = Cp::new("span-fixture", false);
+            // (Unwatched, a record in the field is still never asked.)
+            if open { cp.native_span = span_record(); }
+            for &(at, code, payload) in &stream { assert!(matches!(feed(&mut cp, gate, at, code, payload), Flow::Next)); }
+            assert!(chunk_states_equal(&cp.chunk_state(), &old.chunk_state(), &[]), "gate {gate:#x}");
+            let counts = cp.native_span.take_counts();
+            assert_eq!((counts.packets, counts.old_state, counts.old_core), (0, 0, 0), "nothing is counted");
+        }
+        // Armed with a span open, a packet outside its range runs old: before `lo` and from `hi` on.
+        let mut cp = Cp::new("span-range-fixture", false);
+        cp.native_span = span_record();
+        for &(at, code, payload) in &[(0x1008u64, op::SET_SH_REG, &[0x90u32, 7][..]), (0x1038, op::SET_SH_REG, &[0x91, 8][..]), (0x2000, op::NUM_INSTANCES, &[3][..])] {
+            feed(&mut cp, crate::gpu::native_pass::PACKET_WALKS, at, code, payload);
+        }
+        assert_eq!((cp.reg(Space::Sh, 0x90), cp.reg(Space::Sh, 0x91), cp.num_instances()), (7, 8, 3));
+        assert_eq!(cp.native_span.take_counts().packets, 0);
+    }
+
+    /// Inside an open span the old core skips the part's state packets and holds their writes, in order,
+    /// with the SH slots of issued members; the registers wait for hand-back. A packet the record does not
+    /// expect, and everything after it, runs old, counted as old-core state.
+    #[test]
+    fn c3_span_skip_holds_old_state_until_hand_back() {
+        use crate::gpu::native_pass::PACKET_WALKS as WALKS;
+        use crate::gpu::native_pass::direct::span::Op;
+        let mut cp = Cp::new("span-skip-fixture", false);
+        cp.native_span = span_record();
+        // The first member issues: its SH action is the record's, not the CP's.
+        cp.cur_packet = 0x1000;
+        C3Port::apply_sh(&mut cp, [Some((0x91, 5)), None]);
+        assert_eq!(cp.reg(Space::Sh, 0x91), 0);
+        for &(at, code, payload) in &SPAN_STATE { assert!(matches!(feed(&mut cp, WALKS, at, code, payload), Flow::Next)); }
+        // Nothing reached the CP.
+        let untouched = Cp::new("span-untouched", false);
+        assert!(chunk_states_equal(&cp.chunk_state(), &untouched.chunk_state(), &[]));
+        assert_eq!((cp.reg(Space::Sh, 0x90), cp.reg(Space::Ctx, 0x205), cp.index_base), (0, 0, 0));
+        // What hand-back gives the CP, in order: the issued SH action and the three packets' writes.
+        let given: Vec<_> = cp.native_span.unapplied().iter().filter_map(|op| match *op {
+            Op::Draw { sh, issued: true, .. } => Some(format!("sh {sh:?}")),
+            Op::Reg { space, index, value } => Some(format!("{space:?} {index:#x}={value}")),
+            Op::IndexBase(base) => Some(format!("index_base {base:#x}")),
+            _ => None,
+        }).collect();
+        assert_eq!(given, ["sh [Some((145, 5)), None]", "Sh 0x90=7", "index_base 0x1000002000", "Ctx 0x205=4"]);
+        // A packet that is not state is the old core's: counted as an old-core command, never skipped.
+        feed(&mut cp, WALKS, 0x1030, op::PFP_SYNC_ME, &[0]);
+        feed(&mut cp, WALKS, 0x1034, op::NOP, &[1]);
+        let counts = cp.native_span.take_counts();
+        assert_eq!((counts.packets, counts.writes, counts.sh_slots, counts.old_state, counts.old_core), (3, 3, 1, 0, 1));
+        assert!(!C3Port::span_broken(&mut cp));
+
+        // A packet that is not the one expected: it runs old, in order, and so does every state packet after it.
+        let mut cp = Cp::new("span-differs-fixture", false);
+        cp.native_span = span_record();
+        feed(&mut cp, WALKS, 0x1014, op::SET_SH_REG, &[0x90, 7, 8]);
+        assert!(C3Port::span_broken(&mut cp));
+        assert_eq!((cp.reg(Space::Sh, 0x90), cp.reg(Space::Sh, 0x91)), (7, 8));
+        feed(&mut cp, WALKS, 0x1020, op::INDEX_BASE, &[0x2000, 0x10]);
+        assert_eq!(cp.index_base, 0x10_0000_2000);
+        let counts = cp.native_span.take_counts();
+        assert_eq!((counts.packets, counts.old_state, counts.differs), (0, 2, 1));
+        // A broken span takes no SH action from the part.
+        cp.cur_packet = 0x1038;
+        C3Port::apply_sh(&mut cp, [Some((0x92, 9)), None]);
+        assert_eq!(cp.reg(Space::Sh, 0x92), 9);
     }
 
     /// Each path of the old indirect DRAW arm's SH decision, from sealed data: the action it saves,

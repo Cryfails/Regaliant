@@ -5,6 +5,7 @@ use crate::gpu::native_pass::direct::counts::{C2Phase, C2Price, C2Prices, C2Summ
 use crate::gpu::native_pass::direct::{
     part::{self, C3Port, Draw, ClearState, NativeUses, Preflight, Prepared, ProgramFacts, Refusal, Room, RuntimeRoute, ShGlobals, ShMember, ShStop, Stopped, Tag},
     record::{DrawWords, Family},
+    span::{self, Kind, ShAction, SpanRecord, StageMember, Stop},
 };
 use crate::gpu::native_pass::witness::Batch as WitnessBatch;
 use crate::gpu::vk::defer;
@@ -106,7 +107,28 @@ struct Active {
     at_start: bool,
     /// Members were issued since the last close.
     dirty: bool,
+    /// The span's record is the CP's: the old core skips the part's state packets until the part ends.
+    span_open: bool,
 }
+
+/// What the part's span stage reads and decides before the room step (`Local::open_native`).
+type Stage<'a> = &'a mut dyn FnMut(&mut dyn C3Port, &mut SpanRecord, &[ShAction]) -> Result<(), Stop>;
+
+/// C2W_SPAN counters, by slot. Parts, packets and writes owned, SH slots routed through the record, hand-backs and
+/// the writes they gave, records that differed at the skip, then the two C3 counts (late hand-backs, dropped records:
+/// nothing writes them before C3's half).
+const SPAN_PARTS: usize = 0;
+const SPAN_PACKETS: usize = 1;
+const SPAN_WRITES: usize = 2;
+const SPAN_SH: usize = 3;
+const SPAN_HANDBACKS: usize = 4;
+const SPAN_HANDBACK_WRITES: usize = 5;
+const SPAN_DIFFERS: usize = 6;
+#[allow(dead_code)]
+const SPAN_LATE: usize = 7;
+#[allow(dead_code)]
+const SPAN_DROPPED: usize = 8;
+const SPAN_SLOTS: usize = 9;
 
 enum Open { Opened, Refused(Refusal), GiveBack }
 
@@ -121,6 +143,12 @@ pub(super) struct Local {
     /// The SH action of each member of the part being opened or issued, from its first ordinal.
     /// Kept across parts: no allocation after warm-up.
     sh: Vec<[Option<(u32, u32)>; 2]>,
+    /// The span of the part being opened: staged here, the CP's from the part's first issued member until it ends.
+    /// Kept across parts: no allocation after warm-up.
+    span: SpanRecord,
+    spans: [u64; SPAN_SLOTS],
+    /// The first write no part could own, packed (`Kind` + 1, register), or 0.
+    first_unowned: u64,
     pub(super) c3: c3::Local,
 }
 
@@ -129,7 +157,7 @@ impl Local {
         Self { recording: RECORDINGS.fetch_add(1, Relaxed), decision: None,
             opening: [Row::default(); Refusal::ALL.len()], room: [0; ROOM_SLOTS],
             closing: [[0; CLOSE_CELLS]; Refusal::ALL.len()], price: C2Price::new(true), active: None, sh: Vec::new(),
-            c3: Default::default() }
+            span: SpanRecord::default(), spans: [0; SPAN_SLOTS], first_unowned: 0, c3: Default::default() }
     }
 
     /// The SH decision of every member of a part, before the room step: from sealed data and one
@@ -153,16 +181,31 @@ impl Local {
     /// Opens a part: the SH step, then the room step. Before P3 (`plan` none) every part that passes
     /// the SH step is refused at the room step by name.
     fn open_native(&mut self, port: &mut dyn C3Port, tag: Tag, family: Family, ordinals: Range<usize>,
-        member: impl Fn(usize) -> Result<ShMember, Refusal>, plan: Option<Box<dyn Plan>>, writes: [bool; 2], at_start: bool,
+        member: impl Fn(usize) -> Result<ShMember, Refusal>, span: Option<Stage<'_>>, plan: Option<Box<dyn Plan>>,
+        writes: [bool; 2], at_start: bool,
     ) -> Open {
         let t0 = crate::gpu::flightrec::now();
         let globals = port.sh_globals();
         if let Err(reason) = self.sh_stage(&globals, plan.as_deref(), ordinals.clone(), member) {
             return Open::Refused(reason);
         }
-        let Some(plan) = plan else { return Open::Refused(self.room_decision(ordinals.len())) };
+        // The span step: the part's state writes are owned or the part is refused, before the room step and any claim.
+        if let Some(stage) = span {
+            if let Err(stop) = stage(&mut *port, &mut self.span, &self.sh) {
+                if let (Refusal::SpanStateUnowned, Some((kind, index)), 0) = (stop.reason, stop.what, self.first_unowned) {
+                    self.first_unowned = (kind as u64 + 1) << 32 | u64::from(index);
+                }
+                return Open::Refused(stop.reason);
+            }
+        }
+        let Some(plan) = plan else {
+            self.span.clear();
+            return Open::Refused(self.room_decision(ordinals.len()));
+        };
         self.price.note(C2Phase::Preflight, crate::gpu::flightrec::now().saturating_sub(t0));
-        self.claim_part(port, tag, family, ordinals, plan, globals, writes, at_start)
+        let opened = self.claim_part(port, tag, family, ordinals, plan, globals, writes, at_start);
+        if !matches!(opened, Open::Opened) { self.span.clear(); }
+        opened
     }
 
     /// The steps that need P3's plan, in order: no written resource, the rendering claim, then the
@@ -189,7 +232,7 @@ impl Local {
         match result {
             Preflight::Prepared(prepared) => {
                 self.active = Some(Active { tag, prepared, plan, globals, writes, receipt: Arc::new(c3::NativePartReceipt::new(tag)),
-                    start, end, next: start, at_start, dirty: false });
+                    start, end, next: start, at_start, dirty: false, span_open: false });
                 Open::Opened
             }
             Preflight::Refused(reason) => Open::Refused(reason),
@@ -197,12 +240,35 @@ impl Local {
         }
     }
 
+    /// The part ends: its span goes back to the CP first (every held write, in order), then the draw state is restored.
+    fn close(&mut self, port: &mut dyn C3Port, active: &mut Active) {
+        self.end_span(port, active);
+        self.close_prefix(port, active);
+    }
+
     /// Restores the CP's and the executor's draw state after the active part's issued prefix, once
     /// for each prefix. It records nothing, so it is safe after an executor stop.
-    fn close(&mut self, port: &mut dyn C3Port, active: &mut Active) {
+    fn close_prefix(&mut self, port: &mut dyn C3Port, active: &mut Active) {
         if !std::mem::take(&mut active.dirty) { return; }
         self.price.phase(C2Phase::Close, |_| port.close_graphics());
         self.c3.binds_invalidated += 1;
+    }
+
+    /// The span's end: the CP gives back what it holds and returns the record. Its counts fold here.
+    fn end_span(&mut self, port: &mut dyn C3Port, active: &mut Active) {
+        if !std::mem::take(&mut active.span_open) { return; }
+        let back = port.hand_back(true);
+        self.spans[SPAN_HANDBACKS] += 1;
+        self.spans[SPAN_HANDBACK_WRITES] += back.applied;
+        let Some(mut record) = back.record else { return };
+        let counts = record.take_counts();
+        for (slot, count) in [(SPAN_PACKETS, counts.packets), (SPAN_WRITES, counts.writes), (SPAN_SH, counts.sh_slots), (SPAN_DIFFERS, counts.differs)] {
+            self.spans[slot] += count;
+        }
+        self.c3.old_state_in_covered += counts.old_state;
+        self.c3.old_core_in_covered += counts.old_core;
+        record.clear();
+        self.span = record;
     }
 
     /// The active part ends early by `reason`: counted once, its prefix closed, the rest old.
@@ -223,7 +289,12 @@ impl Local {
     /// closed, since the part may end here.
     fn skip_close(&mut self, port: &mut dyn C3Port) {
         if let Some(mut active) = self.active.take() {
-            self.close(port, &mut active);
+            if active.span_open {
+                // (The span stays open: the part goes on after the skipped draw. Its writes so far are the CP's now.)
+                self.spans[SPAN_HANDBACKS] += 1;
+                self.spans[SPAN_HANDBACK_WRITES] += port.hand_back(false).applied;
+            }
+            self.close_prefix(port, &mut active);
             self.active = Some(active);
         }
     }
@@ -250,13 +321,17 @@ impl Local {
         let sh = self.sh.get(ordinal.wrapping_sub(active.start)).copied().unwrap_or([None; 2]);
         let (handles, words_left) = (active.plan.handles(), active.plan.words_left(end.saturating_sub(ordinal)));
         let cell = std::cell::RefCell::new(&mut *port);
-        let Active { prepared, plan, globals, writes, receipt: part_receipt, .. } = &mut active;
+        let Active { prepared, plan, globals, writes, receipt: part_receipt, span_open, .. } = &mut active;
+        let span = &mut self.span;
+        let span_parts = &mut self.spans[SPAN_PARTS];
         let route = prepared.issue(tag, ordinal, words, &mut self.price,
             |room| {
                 let mut port = cell.borrow_mut();
                 let live = part::Live { identity: port.identity(), handles, snap: defer::native_snapshot(), words_left };
                 room.hold(&live, end, ordinal)?;
                 if port.sh_globals() != *globals || port.live_location(at) != 0 { return Err(Refusal::ShActionDiffers); }
+                // A state packet the span did not expect ran old: the part ends here, by name.
+                if port.span_broken() { return Err(Refusal::SpanStateDiffers); }
                 self.room[ROOM_HELD] += 1;
                 Ok(())
             },
@@ -264,6 +339,12 @@ impl Local {
             |_, draw, _| {
                 let mut port = cell.borrow_mut();
                 if sh != [None; 2] { self.c3.sh_restores += 1; }
+                // The part's first issued member: the old core now skips its state packets, and the SH actions go through the record.
+                if !*span_open && span.staged() {
+                    port.open_span(std::mem::take(span), at);
+                    *span_open = true;
+                    *span_parts += 1;
+                }
                 port.apply_sh(sh);
                 let mut made = receipt(part_receipt);
                 port.issue(*writes, &mut |cb| plan.emit(cb, draw),
@@ -374,6 +455,10 @@ impl Local {
                 if count != 0 { cell.fetch_add(count, Relaxed); }
             }
         }
+        for (total, count) in totals.span.iter().zip(self.spans) {
+            if count != 0 { total.fetch_add(count, Relaxed); }
+        }
+        if self.first_unowned != 0 { let _ = totals.first_unowned.compare_exchange(0, self.first_unowned, Relaxed, Relaxed); }
         for (total, row) in totals.rows.iter().zip(self.opening) {
             if row.members == 0 { continue; }
             for (cell, count) in total[..4].iter().zip([row.parts, row.members, row.start_parts, row.start_members]) {
@@ -388,6 +473,8 @@ pub(super) struct Totals {
     rows: [[AtomicU64; 5]; Refusal::ALL.len()],
     room: [AtomicU64; ROOM_SLOTS],
     closing: [[AtomicU64; CLOSE_CELLS]; Refusal::ALL.len()],
+    span: [AtomicU64; SPAN_SLOTS],
+    first_unowned: AtomicU64,
     matched: AtomicU64,
     price: C2Prices,
 }
@@ -397,6 +484,7 @@ impl Totals {
         Self { rows: [const { [const { AtomicU64::new(0) }; 5] }; Refusal::ALL.len()],
             room: [const { AtomicU64::new(0) }; ROOM_SLOTS],
             closing: [const { [const { AtomicU64::new(0) }; CLOSE_CELLS] }; Refusal::ALL.len()],
+            span: [const { AtomicU64::new(0) }; SPAN_SLOTS], first_unowned: AtomicU64::new(0),
             matched: AtomicU64::new(0), price: C2Prices::new() }
     }
 
@@ -429,6 +517,21 @@ impl Totals {
         let closed: u64 = self.closing.iter().map(|row| row[0].load(Relaxed) + row[2].load(Relaxed)).sum();
         let view = view.map_or_else(|| "unavailable".to_owned(), |view| view.to_string());
         let _ = writeln!(out, "NPASS C2W_ROOM label={label} view={view} parts={parts} members={members} unheld={unheld} room_short={short} room_unknown_p3={unknown} ops_need_max={ops_max} ops_need_sum={ops_sum} words_known_max={words_max} words_need=unavailable:p3_plan gap_allowance=0 reserved_parts={reserved} held_claims={held} closed_early={closed}");
+    }
+
+    /// The span census: parts whose state the old core skipped, and what it skipped and gave back.
+    fn render_span(&self, out: &mut String, label: &str, view: Option<u32>) {
+        let [parts, packets, writes, sh_slots, handbacks, handback_writes, differs, late, dropped] =
+            self.span.each_ref().map(|cell| cell.load(Relaxed));
+        let first = match self.first_unowned.load(Relaxed) {
+            0 => "none".to_owned(),
+            packed => {
+                let kind = [Kind::Ctx, Kind::Sh, Kind::Uc, Kind::Op][(packed >> 32) as usize - 1];
+                format!("{}:{:#x}", kind.name(), packed & 0xFFFF_FFFF)
+            }
+        };
+        let view = view.map_or_else(|| "unavailable".to_owned(), |view| view.to_string());
+        let _ = writeln!(out, "NPASS C2W_SPAN label={label} view={view} parts={parts} packets_owned={packets} writes_owned={writes} sh_slots={sh_slots} handbacks={handbacks} handback_writes={handback_writes} differs_at_skip={differs} late_handbacks={late} dropped={dropped} first_unowned={first}");
     }
 
     fn render_c2(&self, out: &mut String, label: &str, price: &C2Summary, hz: u64, pair: f64) {
@@ -465,6 +568,7 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, flips: u6
     let _ = writeln!(out, "{}", default_line(LINE_WIDTH_DEFAULT));
     render_inputs(out, label, view, totals.matched.load(Relaxed));
     totals.render_room(out, label, view);
+    totals.render_span(out, label, view);
 }
 
 fn report_price_and_smoke(out: &mut String, label: &str, flips: u64, hz: u64, pair: f64, price: &C2Summary,
@@ -547,7 +651,8 @@ pub(in crate::gpu) fn issue_native<'a>(at: u64, to: u64, worker: bool, command: 
                     let (member, run, words) = part.member(ordinal).ok_or(Refusal::MemberUnsettled)?;
                     Ok(ShMember { record: words.0, rec_addr: sealed(member.base)?, index: sealed(run.index)?, inst_loc: sealed(run.instance)? })
                 };
-                match local.open_native(port, part.tag, family, part.ordinals.clone(), member, plan_for(&part),
+                let mut stage = |port: &mut dyn C3Port, record: &mut SpanRecord, sh: &[ShAction]| span_stage(&part, port, record, sh);
+                match local.open_native(port, part.tag, family, part.ordinals.clone(), member, Some(&mut stage), plan_for(&part),
                     part_writes(hit.walk, mode), worker && first_command)
                 {
                     Open::Opened => {
@@ -567,6 +672,20 @@ pub(in crate::gpu) fn issue_native<'a>(at: u64, to: u64, worker: bool, command: 
         local.price.note(C2Phase::Preflight, local.c3.time(1, start));
         RuntimeRoute::Old
     })
+}
+
+/// The span step of a part: its state writes from the walk's own bytes against the sealed values and the live context.
+fn span_stage(part: &Part<'_>, port: &mut dyn C3Port, record: &mut SpanRecord, sh: &[ShAction]) -> Result<(), Stop> {
+    use crate::gpu::native_pass::{GATE, PACKET_WALKS};
+    let watched = GATE.load(Relaxed) & PACKET_WALKS != 0;
+    let first = part.ordinals.start;
+    let member = |index: usize| match part.member(first + index) {
+        Some((member, run, _)) => StageMember { draw: member.draw, base: member.base.ok(), index: run.index.ok() },
+        None => StageMember { draw: 0, base: None, index: None },
+    };
+    let memory = Memory::current().with_legacy(part.walk.legacy_reads);
+    span::stage(record, watched, part.ordinals.len(), &member, sh, &mut |space, index| port.live_reg(space, index),
+        &mut |start, end, visit| hash_span_words(&memory, start, end, |at, word| visit(at, word)).is_ok())
 }
 
 /// A sealed value the SH decision needs: unread, the part's SH action is not decided.
@@ -777,11 +896,12 @@ mod tests {
         let words = part::words_known(7);
         assert_eq!(row(&out, "NPASS C2W_ROOM "), format!("NPASS C2W_ROOM label=N view=6 parts=4 members=19 unheld=2 room_short=1 room_unknown_p3=1 ops_need_max=121 ops_need_sum={} words_known_max={words} words_need=unavailable:p3_plan gap_allowance=0 reserved_parts=1 held_claims=1 closed_early=1",
             part::ops_need(3) + part::ops_need(5) + part::ops_need(7) + part::ops_need(4)));
-        // Seven room reasons and three P7 reasons joined the 81 rows, then three depth decision reasons: one row for each reason, and the resolver names.
-        assert_eq!(out.lines().filter(|line| line.starts_with("NPASS C2_REFUSE ")).count(), 94);
+        // Seven room reasons and three P7 reasons joined the 81 rows, then three depth decision reasons and six span reasons: one row for each reason, and the resolver names.
+        assert_eq!(out.lines().filter(|line| line.starts_with("NPASS C2_REFUSE ")).count(), 100);
         for name in ["defer_room_short", "room_unknown_p3", "room_batch_changed", "room_cb_changed",
             "room_rendering_changed", "room_handles_changed", "room_grew", "sh_action_unknown", "sh_action_differs", "part_extended",
-            "no_ds_effect", "ds_writes_differ", "stencil_export_words"]
+            "no_ds_effect", "ds_writes_differ", "stencil_export_words", "span_unwatched", "span_state_unread",
+            "span_state_unowned", "span_state_differs", "span_target_changed", "span_pairs_unproven"]
         {
             assert!(out.contains(&format!("NPASS C2_REFUSE label=N phase=open reason={name} parts=0")), "{name}");
         }
@@ -797,12 +917,19 @@ mod tests {
         claim: Result<part::Claimed, Stopped>,
         issued: Vec<[bool; 2]>,
         applied: Vec<[Option<(u32, u32)>; 2]>,
+        /// The records `open_span` took, with the address of the member that opened each.
+        spans: Vec<(SpanRecord, u64)>,
+        broken: bool,
+        /// What `hand_back` gives for an ending span, and the writes of a call that keeps it open.
+        back: Option<SpanRecord>,
+        hand_backs: Vec<bool>,
     }
 
     impl Rec {
         fn new() -> Self {
             Self { log: Vec::new(), globals: ShGlobals::default(), location: 0, identity: ID,
-                claim: Ok(part::Claimed { identity: ID, begun: true }), issued: Vec::new(), applied: Vec::new() }
+                claim: Ok(part::Claimed { identity: ID, begun: true }), issued: Vec::new(), applied: Vec::new(),
+                spans: Vec::new(), broken: false, back: None, hand_backs: Vec::new() }
         }
 
         fn count(&self, call: &str) -> usize { self.log.iter().filter(|&&entry| entry == call).count() }
@@ -826,6 +953,14 @@ mod tests {
             attach(&mut None);
         }
         fn close_graphics(&mut self) { self.log.push("close"); }
+        fn open_span(&mut self, record: SpanRecord, at: u64) { self.log.push("open_span"); self.spans.push((record, at)); }
+        fn live_reg(&mut self, _: crate::gpu::cp::Space, _: u32) -> u32 { 0 }
+        fn span_broken(&mut self) -> bool { self.broken }
+        fn hand_back(&mut self, end: bool) -> part::HandBack {
+            self.log.push("hand_back");
+            self.hand_backs.push(end);
+            part::HandBack { applied: 2, record: if end { self.back.take() } else { None } }
+        }
     }
 
     /// A port that must never be called.
@@ -840,6 +975,10 @@ mod tests {
         fn issue(&mut self, _: [bool; 2], _: &mut dyn FnMut(ash::vk::CommandBuffer),
             _: &mut dyn FnMut(&mut Option<WitnessBatch>)) { panic!("issue") }
         fn close_graphics(&mut self) { panic!("close_graphics") }
+        fn open_span(&mut self, _: SpanRecord, _: u64) { panic!("open_span") }
+        fn live_reg(&mut self, _: crate::gpu::cp::Space, _: u32) -> u32 { panic!("live_reg") }
+        fn span_broken(&mut self) -> bool { panic!("span_broken") }
+        fn hand_back(&mut self, _: bool) -> part::HandBack { panic!("hand_back") }
     }
 
     struct Fake {
@@ -1020,25 +1159,25 @@ mod tests {
         let sealed = ShMember { record: [10, 4, 0, 0, 0], rec_addr: 0x10_0000_1000, index: (0x10_0000_2000, 100, 16), inst_loc: 0x90 };
         let mut port = Rec::new();
         let mut local = Local::new();
-        let route = local.open_native(&mut port, TAG, FAMILY, 0..3, |_| Ok(sealed), None, [true, false], true);
+        let route = local.open_native(&mut port, TAG, FAMILY, 0..3, |_| Ok(sealed), None, None, [true, false], true);
         assert!(matches!(route, Open::Refused(Refusal::Unheld)));
         assert_eq!(port.log, ["sh_globals"]);
         assert_eq!(local.sh, [[None, Some((0x90, 0))]; 3]);
         // An action that needs a program fact refuses by name.
         let mut port = Rec::new();
         port.globals = ShGlobals { card_path: true, core2_ind: true, fe2_on: true, exec_enabled: true, draw_parameters: true, ..Default::default() };
-        let route = local.open_native(&mut port, TAG, FAMILY, 0..3, |_| Ok(sealed), None, [true, false], true);
+        let route = local.open_native(&mut port, TAG, FAMILY, 0..3, |_| Ok(sealed), None, None, [true, false], true);
         assert!(matches!(route, Open::Refused(Refusal::ShActionUnknown)));
         // A record past its index buffer, and an unread value of the walk.
         let past = ShMember { record: [60, 1, 50, 0, 0], ..sealed };
-        let route = local.open_native(&mut Rec::new(), TAG, FAMILY, 0..3, |_| Ok(past), None, [true, false], true);
+        let route = local.open_native(&mut Rec::new(), TAG, FAMILY, 0..3, |_| Ok(past), None, None, [true, false], true);
         assert!(matches!(route, Open::Refused(Refusal::IndexBounds)));
-        let route = local.open_native(&mut Rec::new(), TAG, FAMILY, 0..3, |_| Err(Refusal::ShActionUnknown), None, [true, false], true);
+        let route = local.open_native(&mut Rec::new(), TAG, FAMILY, 0..3, |_| Err(Refusal::ShActionUnknown), None, None, [true, false], true);
         assert!(matches!(route, Open::Refused(Refusal::ShActionUnknown)));
         // The SH step decides each member in turn and keeps its actions, with no allocation after the first part.
         let cap = local.sh.capacity();
         for _ in 0..4 {
-            let _ = local.open_native(&mut Rec::new(), TAG, FAMILY, 0..3, |_| Ok(sealed), None, [true, false], true);
+            let _ = local.open_native(&mut Rec::new(), TAG, FAMILY, 0..3, |_| Ok(sealed), None, None, [true, false], true);
         }
         assert_eq!(local.sh.capacity(), cap);
     }
@@ -1052,6 +1191,162 @@ mod tests {
         skipped(&mut Never);
     }
 
+    /// A staged record for a part of three members whose DRAWs are at 0x1000, 0x1020 and 0x1040: one state packet before
+    /// the second member and one before the third.
+    fn staged() -> SpanRecord {
+        use span::Op;
+        let hdr = |code: u32| 3 << 30 | code << 8;
+        SpanRecord::fixture(0x1014, 0x1040, vec![
+            Op::Draw { at: 0x1000, sh: [None; 2], issued: false },
+            Op::Packet { at: 0x1014, header: hdr(0x13), len: 1 }, Op::IndexCount(8),
+            Op::Draw { at: 0x1020, sh: [None; 2], issued: false },
+            Op::Packet { at: 0x1034, header: hdr(0x2F), len: 1 }, Op::Instances(2),
+            Op::Draw { at: 0x1040, sh: [None; 2], issued: false },
+        ])
+    }
+
+    #[test]
+    fn c3_span_refuses_by_name_before_the_room_step_and_any_claim() {
+        let sealed = ShMember { record: [10, 4, 0, 0, 0], rec_addr: 0x10_0000_1000, index: (0x10_0000_2000, 100, 16), inst_loc: 0x90 };
+        let mut port = Rec::new();
+        let mut local = Local::new();
+        let mut unowned = |_: &mut dyn C3Port, _: &mut SpanRecord, _: &[ShAction]| -> Result<(), Stop> {
+            Err(Stop { reason: Refusal::SpanStateUnowned, what: Some((Kind::Ctx, 0x123)) })
+        };
+        let route = local.open_native(&mut port, TAG, FAMILY, 0..3, |_| Ok(sealed), Some(&mut unowned), None, [true, false], true);
+        assert!(matches!(route, Open::Refused(Refusal::SpanStateUnowned)));
+        // The SH step ran (its globals); then nothing: no room decision, no claim, no identity.
+        assert_eq!(port.log, ["sh_globals"]);
+        assert_eq!(local.room, [0; ROOM_SLOTS]);
+        assert_eq!(local.first_unowned, 1 << 32 | 0x123);
+        // The first one stays the first.
+        let mut other = |_: &mut dyn C3Port, _: &mut SpanRecord, _: &[ShAction]| -> Result<(), Stop> {
+            Err(Stop { reason: Refusal::SpanStateUnowned, what: Some((Kind::Uc, 0x7)) })
+        };
+        let _ = local.open_native(&mut Rec::new(), TAG, FAMILY, 0..3, |_| Ok(sealed), Some(&mut other), None, [true, false], true);
+        assert_eq!(local.first_unowned, 1 << 32 | 0x123);
+        // A span that stages reaches the room step, which refuses before P3. The staged record is dropped.
+        let mut ok = |_: &mut dyn C3Port, record: &mut SpanRecord, sh: &[ShAction]| -> Result<(), Stop> {
+            assert_eq!(sh.len(), 3);
+            *record = staged();
+            Ok(())
+        };
+        let route = local.open_native(&mut Rec::new(), TAG, FAMILY, 0..3, |_| Ok(sealed), Some(&mut ok), None, [true, false], true);
+        assert!(matches!(route, Open::Refused(Refusal::Unheld)));
+        assert!(!local.span.staged());
+        // The SH step refuses first: the span step does not run.
+        let mut never = |_: &mut dyn C3Port, _: &mut SpanRecord, _: &[ShAction]| -> Result<(), Stop> { panic!("span step") };
+        let route = local.open_native(&mut Rec::new(), TAG, FAMILY, 0..3, |_| Err(Refusal::ShActionUnknown), Some(&mut never), None, [true, false], true);
+        assert!(matches!(route, Open::Refused(Refusal::ShActionUnknown)));
+    }
+
+    #[test]
+    fn c3_span_opens_at_the_first_issue_and_returns_with_the_part() {
+        let new = |n: usize| (0..n).map(|_| AtomicU8::new(0)).collect::<Vec<_>>();
+        let mut port = Rec::new();
+        let (mut local, _) = open(3, &mut port, false);
+        local.span = staged();
+        let bytes = new(3);
+        port.log.clear();
+        assert_eq!(step(&mut local, &mut port, 0, &bytes[0]), RuntimeRoute::Issued);
+        // After the claim, before the SH action: the record is the CP's, opened at this member's DRAW.
+        assert_eq!(port.log, ["identity", "sh_globals", "live_location", "open_span", "apply_sh", "issue"]);
+        assert_eq!(port.spans.len(), 1);
+        assert_eq!(port.spans[0].1, 0x1000);
+        assert!(!local.span.staged());
+        assert_eq!(local.spans[SPAN_PARTS], 1);
+        assert_eq!(step(&mut local, &mut port, 1, &bytes[1]), RuntimeRoute::Issued);
+        assert_eq!(port.count("open_span"), 1, "once for the part");
+        // The part's last member: the span returns first, then the draw state closes. Its counts fold.
+        let mut record = staged();
+        assert_eq!(record.own(0x1014, 3 << 30 | 0x13 << 8), span::Own::Yes(1));
+        record.note_old_core();
+        port.back = Some(record);
+        port.log.clear();
+        assert_eq!(step(&mut local, &mut port, 2, &bytes[2]), RuntimeRoute::Issued);
+        assert_eq!(&port.log[port.log.len() - 2..], ["hand_back", "close"]);
+        assert_eq!(port.hand_backs, [true]);
+        assert_eq!((local.spans[SPAN_HANDBACKS], local.spans[SPAN_HANDBACK_WRITES]), (1, 2));
+        assert_eq!((local.spans[SPAN_PACKETS], local.spans[SPAN_WRITES]), (1, 1));
+        assert_eq!((local.c3.old_state_in_covered, local.c3.old_core_in_covered), (0, 1));
+        assert!(local.active.is_none());
+        // The record is back for the next part, empty.
+        assert!(!local.span.staged());
+        let _ = defer::release();
+
+        // A part with no staged span never touches the span calls.
+        let mut port = Rec::new();
+        let (mut local, _) = open(2, &mut port, false);
+        let bytes = new(2);
+        assert_eq!(step(&mut local, &mut port, 0, &bytes[0]), RuntimeRoute::Issued);
+        assert_eq!(step(&mut local, &mut port, 1, &bytes[1]), RuntimeRoute::Issued);
+        assert_eq!((port.count("open_span"), port.count("hand_back")), (0, 0));
+        let _ = defer::release();
+    }
+
+    #[test]
+    fn c3_span_that_differed_ends_the_part_at_its_next_member() {
+        let new = |n: usize| (0..n).map(|_| AtomicU8::new(0)).collect::<Vec<_>>();
+        let mut port = Rec::new();
+        let (mut local, _) = open(3, &mut port, false);
+        local.span = staged();
+        let bytes = new(3);
+        assert_eq!(step(&mut local, &mut port, 0, &bytes[0]), RuntimeRoute::Issued);
+        // The CP met a state packet the span did not expect: the next member stays old, by name, and the span returns.
+        port.broken = true;
+        let mut record = staged();
+        record.broken = true;
+        port.back = Some(record);
+        let before = port.log.len();
+        assert_eq!(step(&mut local, &mut port, 1, &bytes[1]), RuntimeRoute::Old);
+        assert!(!port.log[before..].contains(&"issue") && !port.log[before..].contains(&"apply_sh"));
+        assert_eq!(&port.log[port.log.len() - 2..], ["hand_back", "close"]);
+        assert_eq!(local.closing[Refusal::SpanStateDiffers as usize], [0, 0, 1, 2]);
+        assert_eq!(local.spans[SPAN_DIFFERS], 1);
+        assert_eq!(bytes[1].load(Relaxed), 0);
+        let _ = defer::release();
+    }
+
+    #[test]
+    fn c3_span_keeps_open_across_a_skipped_draw_and_returns_at_retire() {
+        let new = |n: usize| (0..n).map(|_| AtomicU8::new(0)).collect::<Vec<_>>();
+        let mut port = Rec::new();
+        let (mut local, _) = open(3, &mut port, false);
+        local.span = staged();
+        assert_eq!(step(&mut local, &mut port, 0, &new(1)[0]), RuntimeRoute::Issued);
+        // A fault-skipped draw: what the span holds goes to the CP, the span stays, the prefix closes.
+        local.skip_close(&mut port);
+        assert_eq!(port.hand_backs, [false]);
+        assert_eq!(&port.log[port.log.len() - 2..], ["hand_back", "close"]);
+        assert!(local.active.as_ref().is_some_and(|active| active.span_open));
+        // The recording leaves the walk: the span ends once, by name.
+        local.retire(&mut port, Refusal::PartMoved);
+        assert_eq!(port.hand_backs, [false, true]);
+        assert!(local.active.is_none());
+        local.retire(&mut port, Refusal::PartMoved);
+        assert_eq!(port.hand_backs.len(), 2);
+        let _ = defer::release();
+    }
+
+    #[test]
+    fn c2w_span_row_prints_the_counts_and_the_first_unowned() {
+        let score = c3::Score::new(1, c3::Mode::Native);
+        let mut out = String::new();
+        render(&mut out, "N", Some(6), 32, 1.0, Some(&score));
+        assert_eq!(row(&out, "NPASS C2W_SPAN "), "NPASS C2W_SPAN label=N view=6 parts=0 packets_owned=0 writes_owned=0 sh_slots=0 handbacks=0 handback_writes=0 differs_at_skip=0 late_handbacks=0 dropped=0 first_unowned=none");
+        let mut local = Local::new();
+        local.spans = [2, 7, 9, 5, 2, 4, 1, 0, 0];
+        local.first_unowned = 3 << 32 | 0x10;
+        score.fold(&local);
+        out.clear();
+        render(&mut out, "N", Some(6), 32, 1.0, Some(&score));
+        assert_eq!(row(&out, "NPASS C2W_SPAN "), "NPASS C2W_SPAN label=N view=6 parts=2 packets_owned=7 writes_owned=9 sh_slots=5 handbacks=2 handback_writes=4 differs_at_skip=1 late_handbacks=0 dropped=0 first_unowned=uc:0x10");
+        // Unarmed: no score, no row.
+        out.clear();
+        render(&mut out, "A", Some(6), 32, 1.0, None);
+        assert!(!out.contains("C2W_SPAN"));
+    }
+
     #[test]
     fn c3_p7_counters_fold_into_the_c3_row() {
         let score = c3::Score::new(1, c3::Mode::Native);
@@ -1062,12 +1357,15 @@ mod tests {
             c3::render(&mut out, "N", Some(6), 32, 0.0, score, &pool);
             row(&out, "NPASS C3 label=N view=6 ").to_owned()
         };
-        assert!(line(&score).contains("sh_restores=0 binds_invalidated=0 rendering_begun=0 rendering_reused=0 cp_packets_kept=1"));
+        assert!(line(&score).contains("sh_restores=0 binds_invalidated=0 rendering_begun=0 rendering_reused=0 old_state_in_covered=0 old_core_in_covered=0"));
         local.c3.sh_restores = 5;
         local.c3.binds_invalidated = 2;
         local.c3.rendering_begun = 1;
         local.c3.rendering_reused = 3;
+        local.c3.old_state_in_covered = 4;
+        local.c3.old_core_in_covered = 1;
         score.fold(&local);
-        assert!(line(&score).contains("sh_restores=5 binds_invalidated=2 rendering_begun=1 rendering_reused=3 cp_packets_kept=1"));
+        assert!(line(&score).contains("sh_restores=5 binds_invalidated=2 rendering_begun=1 rendering_reused=3 old_state_in_covered=4 old_core_in_covered=1"));
+        assert!(!line(&score).contains("cp_packets_kept"));
     }
 }

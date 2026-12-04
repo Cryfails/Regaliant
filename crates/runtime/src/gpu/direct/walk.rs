@@ -441,6 +441,7 @@ pub(super) fn prepare(
         let program = if let Some((_, program)) = found.filter(|(id, _)| *id == input.material) {
             program
         } else {
+            super::counts::note_key(super::counts::key::PROGRAM_SHAPE);
             let Some(program) = price.phase(DERIVE, || store.lookup(run.key)) else {
                 *missed = Some(run.key);
                 return Err(NotOwned::reason("store_miss"));

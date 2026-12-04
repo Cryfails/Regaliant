@@ -549,11 +549,12 @@ pub(in crate::gpu) struct Claimed {
     pub begun: bool,
 }
 
-/// What a span's end gives back: the record of a part that ended (`end`), and how many writes this
-/// call gave to the CP.
+/// What a hand-back gave: the register and state writes it applied to the CP, the state packets they
+/// came from, and the record of a part that ended (`end`).
 #[derive(Debug, Default)]
 pub(in crate::gpu) struct HandBack {
-    pub applied: u64,
+    pub writes: u64,
+    pub packets: u64,
     pub record: Option<super::span::SpanRecord>,
 }
 
@@ -575,6 +576,9 @@ pub(in crate::gpu) trait C3Port {
     fn live_reg(&mut self, space: crate::gpu::cp::Space, index: u32) -> u32;
     /// The span met a state packet it did not expect: the part must end at its next member.
     fn span_broken(&mut self) -> bool;
+    /// The recording ends before the part's last member: the span's range ends at `hi`, the DRAW of the
+    /// last member that stays. A range already shorter is kept.
+    fn bound_span(&mut self, hi: u64);
     /// Gives the CP what the span holds, in order (C3's half). `end` closes the span and returns its record.
     fn hand_back(&mut self, end: bool) -> HandBack;
     /// Records one member through the executor's command buffer, with its depth and stencil

@@ -320,6 +320,22 @@ fn next_run(f: &mut Fixture, split: usize, new_material: bool) {
     f.runs.push(run);
 }
 
+/// D1_KEYS: the program lookup of a walk is a key lookup inside a native scope and nothing outside one.
+#[test]
+fn d1_keys_program_shape_lookup_counts_inside_a_native_scope_only() {
+    use super::counts::{KeyScope, key, take_keys};
+    let f = Fixture::new(2);
+    let _ = take_keys();
+    assert_eq!(Recorder::new(200).emit(&f, Mode::CardRead), Outcome::Owned);
+    assert_eq!(take_keys(), ([0; key::GROUPS], 0), "out of scope");
+    {
+        let _scope = KeyScope::enter();
+        assert_eq!(Recorder::new(200).emit(&f, Mode::CardRead), Outcome::Owned);
+    }
+    let (cells, scopes) = take_keys();
+    assert_eq!((cells[key::PROGRAM_SHAPE], cells.iter().sum::<u64>(), scopes), (1, 1, 0));
+}
+
 #[test]
 fn e1_twenty_card_reads_have_one_state_setup_and_one_upload() {
     let f = Fixture::new(20);

@@ -188,7 +188,24 @@ pub(super) struct Local {
     /// D1: state packets and other packets the old core ran inside a native span (zero is the pass line).
     pub(super) old_state_in_covered: u64,
     pub(super) old_core_in_covered: u64,
+    /// D1: splits whose helper starts inside a span, spans opened over more than one member, GiveBack or
+    /// ClaimLost with a span open, and the opcode and address of the first old-core packet counted.
+    pub(super) helper_in_covered: u64,
+    pub(super) covered_parts: u64,
+    pub(super) given_back_in_covered: u64,
+    pub(super) first_old: Option<(u32, u64)>,
     pub(super) costs: [[u64; 2]; 4],
+}
+
+/// The D1_COVERED counts of a window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Covered {
+    pub(super) parts: u64,
+    pub(super) old_core: u64,
+    pub(super) old_state: u64,
+    pub(super) helper: u64,
+    pub(super) given_back: u64,
+    pub(super) first_old: Option<(u32, u64)>,
 }
 
 pub(super) struct AcceptTimer<'a>(Option<(&'a Score, u64)>);
@@ -234,6 +251,11 @@ pub(in crate::gpu::native_pass) struct Score {
     rendering_reused: AtomicU64,
     old_state_in_covered: AtomicU64,
     old_core_in_covered: AtomicU64,
+    helper_in_covered: AtomicU64,
+    covered_parts: AtomicU64,
+    given_back_in_covered: AtomicU64,
+    /// Opcode and address of the first old-core packet counted: 1 << 63 | opcode << 48 | address, or 0.
+    first_old: AtomicU64,
     native_parts: AtomicU64,
     members_native: AtomicU64,
     members_old: AtomicU64,
@@ -257,6 +279,7 @@ impl Score {
             opcodes: [const { AtomicU64::new(0) }; 256], cost: Default::default(),
             old_entries: 0.into(), old_stops: 0.into(), skipped: 0.into(), sh_restores: 0.into(), binds_invalidated: 0.into(),
             rendering_begun: 0.into(), rendering_reused: 0.into(), old_state_in_covered: 0.into(), old_core_in_covered: 0.into(),
+            helper_in_covered: 0.into(), covered_parts: 0.into(), given_back_in_covered: 0.into(), first_old: 0.into(),
             native_parts: 0.into(),
             members_native: 0.into(), members_old: 0.into(), clears: 0.into(), mixed: 0.into(),
             owned_unexecuted: 0.into(), replay: 0.into(), both: 0.into(), old_draw_in_owned: 0.into(),
@@ -319,17 +342,33 @@ impl Score {
         self.old_stops.fetch_add(local.stops, Relaxed);
         self.skipped.fetch_add(local.skipped, Relaxed);
         for (total, count) in [&self.sh_restores, &self.binds_invalidated, &self.rendering_begun, &self.rendering_reused,
-            &self.old_state_in_covered, &self.old_core_in_covered]
+            &self.old_state_in_covered, &self.old_core_in_covered, &self.helper_in_covered, &self.covered_parts,
+            &self.given_back_in_covered]
             .into_iter().zip([local.sh_restores, local.binds_invalidated, local.rendering_begun, local.rendering_reused,
-                local.old_state_in_covered, local.old_core_in_covered])
+                local.old_state_in_covered, local.old_core_in_covered, local.helper_in_covered, local.covered_parts,
+                local.given_back_in_covered])
         {
             if count != 0 { total.fetch_add(count, Relaxed); }
+        }
+        if let Some((code, at)) = local.first_old {
+            let _ = self.first_old.compare_exchange(0, 1 << 63 | u64::from(code & 0xFF) << 48 | at & 0xFFFF_FFFF_FFFF, Relaxed, Relaxed);
         }
         for (phase, [hits, ticks]) in local.costs.into_iter().enumerate() { self.cost(phase, hits, ticks); }
     }
 
     pub(super) fn redraw_counts(&self) -> (u64, u64) {
         (self.old_draw_in_owned.load(Acquire), self.replay.load(Acquire))
+    }
+
+    /// D1: what the old core ran inside covered spans, for the D1_COVERED row.
+    pub(super) fn covered(&self) -> Covered {
+        let packed = self.first_old.load(Relaxed);
+        Covered {
+            parts: self.covered_parts.load(Relaxed), old_core: self.old_core_in_covered.load(Relaxed),
+            old_state: self.old_state_in_covered.load(Relaxed), helper: self.helper_in_covered.load(Relaxed),
+            given_back: self.given_back_in_covered.load(Relaxed),
+            first_old: (packed != 0).then(|| ((packed >> 48 & 0xFF) as u32, packed & 0xFFFF_FFFF_FFFF)),
+        }
     }
 
     fn submitted_old(&self, prior: u8, clear: bool) {

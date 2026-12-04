@@ -2343,6 +2343,8 @@ impl C3Port for Cp {
 
     fn span_broken(&mut self) -> bool { self.native_span.broken }
 
+    fn bound_span(&mut self, hi: u64) { self.native_span.shrink(hi); }
+
     // C3's half is not written: a span opened before it exists would lose its writes. None opens (P3 has no plan).
     fn hand_back(&mut self, _end: bool) -> super::native_pass::direct::part::HandBack { Default::default() }
 
@@ -4394,6 +4396,7 @@ impl Cp {
                     if s.want(commands) {
                         if let Some(mid) = s.split(self.chunk_state(), cur, to, commands, self.compute) {
                             to = mid;
+                            self.native_span.note_split(mid);
                             if let Some(chunk) = &w_chunk { chunk.bound(to); }
                         }
                     }
@@ -9042,35 +9045,34 @@ impl Cp {
 
     /// C2-W: a state packet the open native span owns is skipped here and held in the span's record.
     /// One it does not expect hands back what the span holds, in order, and runs old with the rest.
-    fn native_span_skip(&mut self, at: u64, h: u32) -> bool {
+    /// What the old core then runs inside the range is D1's (`native_span_old`): a skipped packet never gets there.
+    fn native_span_skip(&mut self, at: u64, h: u32, private: bool) -> bool {
         use super::native_pass::direct::span::{Op, Own, census_space};
-        if at < self.native_span.lo || self.native_span.broken { return false; }
-        match self.native_span.own(at, h) {
-            Own::No => false,
-            Own::Yes(index) => {
-                // (The setters census still sees the writes: it reads the record, no guest memory, no CP state.)
-                if let Some(census) = census_space(h).and_then(|space| self.setter_packet(space)) {
-                    for write in self.native_span.writes_of(index) {
-                        if let Op::Reg { space, index, value } = *write { census.write(space, index, value); }
+        if at >= self.native_span.lo && !self.native_span.broken {
+            match self.native_span.own(at, h) {
+                Own::No => {}
+                Own::Yes(index) => {
+                    // (The setters census still sees the writes: it reads the record, no guest memory, no CP state.)
+                    if let Some(census) = census_space(h).and_then(|space| self.setter_packet(space)) {
+                        for write in self.native_span.writes_of(index) {
+                            if let Op::Reg { space, index, value } = *write { census.write(space, index, value); }
+                        }
                     }
+                    return true;
                 }
-                true
-            }
-            Own::Differs => {
-                self.native_span.broken = true;
-                let _ = C3Port::hand_back(self, false);
-                false
+                // The range stays open (the part ends at its next member), so the classifier sees this packet too.
+                Own::Differs => {
+                    self.native_span.break_here();
+                    let _ = C3Port::hand_back(self, false);
+                }
             }
         }
+        self.native_span_old(at, h, private);
+        false
     }
 
-    /// D1: what the old core still runs inside the open span. A state packet that was not skipped is an
-    /// old-core state write, a command or foreign packet an old-core command; member DRAWs and NOPs are not counted.
-    fn native_span_old(&mut self, at: u64, h: u32) {
-        use super::native_pass::direct::span::{is_member_or_nop, is_state};
-        if at < self.native_span.lo { return; }
-        if is_state(h) { self.native_span.note_old_state() } else if !is_member_or_nop(h) { self.native_span.note_old_core() }
-    }
+    /// D1: the old core runs this packet inside the range. `private` is a NOP the old core runs as a private packet.
+    fn native_span_old(&mut self, at: u64, h: u32, private: bool) { self.native_span.classify(at, h, private); }
 
     fn apply_c3_sh(&mut self, writes: SavedDrawSh) {
         for (register, value) in writes.0.into_iter().flatten() {
@@ -10405,8 +10407,7 @@ impl Cp {
         let _w2_packet = if gate & super::native_pass::PACKET_WALKS != 0 {
             super::native_pass::rres_w2::packet(at, opcode)
         } else { None };
-        if gate & super::native_pass::PACKET_WALKS != 0 && at < self.native_span.hi && self.native_span_skip(at, h) { return Flow::Next; }
-        if gate & super::native_pass::PACKET_WALKS != 0 && at < self.native_span.hi { self.native_span_old(at, h); }
+        if gate & super::native_pass::PACKET_WALKS != 0 && at < self.native_span.hi && self.native_span_skip(at, h, opcode == op::NOP && n >= 2 && p(0) == DS_MAGIC) { return Flow::Next; }
         let flow = if gate & super::native_pass::OLDCORE_WALKS != 0 {
             super::native_pass::oldcore::packet(opcode, n, at, self.main_gfx, || self.packet_body(gate, opcode, h, at, n, p, a7, c2_end))
         } else { self.packet_body(gate, opcode, h, at, n, p, a7, c2_end) };
@@ -10523,7 +10524,7 @@ impl Cp {
                 if c2_end != 0 {
                     use super::native_pass::direct::part::RuntimeRoute;
                     match super::native_pass::packet::issue_native(at, c2_end, !self.main_gfx, (self.chunk_cmds == 0, self as &mut dyn C3Port)) {
-                        RuntimeRoute::Old => {}
+                        RuntimeRoute::Old => self.native_span.note_old_draw(at),
                         RuntimeRoute::Issued => {
                             super::native_pass::packet::c2_given_up();
                             self.split_if_due();
@@ -13876,7 +13877,7 @@ mod tests {
             for &(at, code, payload) in &stream { assert!(matches!(feed(&mut cp, gate, at, code, payload), Flow::Next)); }
             assert!(chunk_states_equal(&cp.chunk_state(), &old.chunk_state(), &[]), "gate {gate:#x}");
             let counts = cp.native_span.take_counts();
-            assert_eq!((counts.packets, counts.old_state, counts.old_core), (0, 0, 0), "nothing is counted");
+            assert_eq!((counts.packets_owned, counts.old_state_in_covered, counts.old_core_in_covered), (0, 0, 0), "nothing is counted");
         }
         // Armed with a span open, a packet outside its range runs old: before `lo` and from `hi` on.
         let mut cp = Cp::new("span-range-fixture", false);
@@ -13885,7 +13886,7 @@ mod tests {
             feed(&mut cp, crate::gpu::native_pass::PACKET_WALKS, at, code, payload);
         }
         assert_eq!((cp.reg(Space::Sh, 0x90), cp.reg(Space::Sh, 0x91), cp.num_instances()), (7, 8, 3));
-        assert_eq!(cp.native_span.take_counts().packets, 0);
+        assert_eq!(cp.native_span.take_counts().packets_owned, 0);
     }
 
     /// Inside an open span the old core skips the part's state packets and holds their writes, in order,
@@ -13918,7 +13919,8 @@ mod tests {
         feed(&mut cp, WALKS, 0x1030, op::PFP_SYNC_ME, &[0]);
         feed(&mut cp, WALKS, 0x1034, op::NOP, &[1]);
         let counts = cp.native_span.take_counts();
-        assert_eq!((counts.packets, counts.writes, counts.sh_slots, counts.old_state, counts.old_core), (3, 3, 1, 0, 1));
+        assert_eq!((counts.packets_owned, counts.writes_owned, counts.sh_slots, counts.old_state_in_covered, counts.old_core_in_covered), (3, 3, 1, 0, 1));
+        assert_eq!(counts.first_old, Some((op::PFP_SYNC_ME, 0x1030)));
         assert!(!C3Port::span_broken(&mut cp));
 
         // A packet that is not the one expected: it runs old, in order, and so does every state packet after it.
@@ -13930,11 +13932,49 @@ mod tests {
         feed(&mut cp, WALKS, 0x1020, op::INDEX_BASE, &[0x2000, 0x10]);
         assert_eq!(cp.index_base, 0x10_0000_2000);
         let counts = cp.native_span.take_counts();
-        assert_eq!((counts.packets, counts.old_state, counts.differs), (0, 2, 1));
+        assert_eq!((counts.packets_owned, counts.old_state_in_covered, counts.differs_at_skip), (0, 2, 1));
+        assert_eq!(counts.first_old, Some((op::SET_SH_REG, 0x1014)));
         // A broken span takes no SH action from the part.
         cp.cur_packet = 0x1038;
         C3Port::apply_sh(&mut cp, [Some((0x92, 9)), None]);
         assert_eq!(cp.reg(Space::Sh, 0x92), 9);
+    }
+
+    /// D1: what the old core runs inside the open range is counted by class, and the first one is named. The
+    /// classifier runs on the skip's false path, in the same line that skips; a packet outside `[lo, hi)` is not asked.
+    #[test]
+    fn c3_span_classifier_counts_what_the_old_core_runs_inside_the_range() {
+        use crate::gpu::native_pass::PACKET_WALKS as WALKS;
+        let mut cp = Cp::new("span-classify-fixture", false);
+        cp.native_span = span_record();
+        // A plain NOP and a member's DRAW are not counted; an unowned state packet, a clear and a pair load are state.
+        feed(&mut cp, WALKS, 0x1030, op::NOP, &[1]);
+        feed(&mut cp, WALKS, 0x1031, op::LOAD_SH_REG_INDEX, &[0, 0, 0]);
+        let counts = cp.native_span.take_counts();
+        assert_eq!((counts.old_state_in_covered, counts.old_core_in_covered, counts.first_old), (1, 0, Some((op::LOAD_SH_REG_INDEX, 0x1031))));
+        feed(&mut cp, WALKS, 0x1032, op::CLEAR_STATE, &[0]);
+        feed(&mut cp, WALKS, 0x1033, op::PFP_SYNC_ME, &[0]);
+        // A private NOP is the old core's command: the call sees it through the skip line's `private` flag.
+        let private = 3 << 30 | 2 << 16 | op::NOP << 8;
+        cp.native_span_old(0x1034, private, true);
+        cp.native_span_old(0x1035, private, false);
+        let counts = cp.native_span.take_counts();
+        assert_eq!((counts.old_state_in_covered, counts.old_core_in_covered, counts.first_old), (1, 2, Some((op::CLEAR_STATE, 0x1032))));
+        // From `hi` on, and before `lo`, the line never asks.
+        feed(&mut cp, WALKS, 0x1038, op::CLEAR_STATE, &[0]);
+        feed(&mut cp, WALKS, 0x1008, op::PFP_SYNC_ME, &[0]);
+        // A DRAW in range that took the old route counts; a split whose helper starts inside the range counts.
+        cp.native_span.note_old_draw(0x1020);
+        cp.native_span.note_split(0x1030);
+        let counts = cp.native_span.take_counts();
+        assert_eq!((counts.old_state_in_covered, counts.old_core_in_covered, counts.helper_in_covered), (0, 1, 1));
+        // Unwatched: the line is not taken, so nothing is counted.
+        feed(&mut cp, 0, 0x1030, op::PFP_SYNC_ME, &[0]);
+        assert_eq!(cp.native_span.take_counts(), Default::default());
+        // A shrink ends the range at the last member that stays.
+        C3Port::bound_span(&mut cp, 0x1020);
+        feed(&mut cp, WALKS, 0x1030, op::PFP_SYNC_ME, &[0]);
+        assert_eq!(cp.native_span.take_counts().old_core_in_covered, 0);
     }
 
     /// Each path of the old indirect DRAW arm's SH decision, from sealed data: the action it saves,

@@ -37,17 +37,21 @@ pub(in crate::gpu) enum Own {
     Differs,
 }
 
-/// Counts a record keeps until its part ends (`SpanRecord::take_counts`).
+/// Counts a record keeps until its part ends (`SpanRecord::take_counts`). The names are the D1 row's.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::gpu) struct Counts {
-    pub packets: u64,
-    pub writes: u64,
+    pub packets_owned: u64,
+    pub writes_owned: u64,
     pub sh_slots: u64,
     /// State packets the old core applied inside the span (D1 `old_state_in_covered`).
-    pub old_state: u64,
+    pub old_state_in_covered: u64,
     /// Other packets the old core ran inside the span (D1 `old_core_in_covered`).
-    pub old_core: u64,
-    pub differs: u64,
+    pub old_core_in_covered: u64,
+    /// A split whose helper starts inside the span (D1 `helper_in_covered`).
+    pub helper_in_covered: u64,
+    pub differs_at_skip: u64,
+    /// The opcode and address of the first old-core packet counted above.
+    pub first_old: Option<(u32, u64)>,
 }
 
 /// The span of one native part: the address range it covers and the writes it holds. `hi == 0`
@@ -85,14 +89,23 @@ pub(in crate::gpu) fn census_space(header: u32) -> Option<Space> {
     }
 }
 
+/// What the old core applies as state inside a span: the owned set, and the state packets the census
+/// keeps out of a span (pair loads, CLEAR_STATE, CONTEXT_CONTROL). D1 counts these as state, not commands.
+pub(in crate::gpu) fn is_old_state(header: u32) -> bool {
+    is_state(header) || header >> 30 == 3 && matches!((header >> 8) & 0xFF,
+        op::LOAD_CONTEXT_REG_INDEX | op::LOAD_SH_REG_INDEX | op::LOAD_UCONFIG_REG | op::CLEAR_STATE | op::CONTEXT_CONTROL)
+}
+
 /// Packets the span lets the old core run without counting them as old-core commands: member
 /// DRAWs (counted by the part's own route) and plain NOPs.
 pub(in crate::gpu) fn is_member_or_nop(header: u32) -> bool {
-    matches!((header >> 8) & 0xFF, op::DRAW_INDEX_INDIRECT | op::NOP)
+    header >> 30 == 3 && matches!((header >> 8) & 0xFF, op::DRAW_INDEX_INDIRECT | op::NOP)
 }
 
 impl SpanRecord {
     pub(in crate::gpu) fn clear(&mut self) {
+        // (The counts stay for the caller; a break is one of them.)
+        if self.broken { self.counts.differs_at_skip = 1; }
         self.ops.clear();
         self.lo = 0;
         self.hi = 0;
@@ -131,8 +144,8 @@ impl SpanRecord {
             Some(&Op::Packet { at: expected, header: seen, len }) if expected == at && seen == header => {
                 let index = self.cursor;
                 self.cursor += 1 + len as usize;
-                self.counts.packets += 1;
-                self.counts.writes += u64::from(len);
+                self.counts.packets_owned += 1;
+                self.counts.writes_owned += u64::from(len);
                 Own::Yes(index)
             }
             _ => Own::Differs,
@@ -177,13 +190,48 @@ impl SpanRecord {
         self.clear();
     }
 
-    pub(in crate::gpu) fn note_old_state(&mut self) { self.counts.old_state += 1; }
+    /// A state packet the record did not expect: the rest of the span runs old until the part ends.
+    pub(in crate::gpu) fn break_here(&mut self) {
+        self.broken = true;
+        self.counts.differs_at_skip = 1;
+    }
 
-    pub(in crate::gpu) fn note_old_core(&mut self) { self.counts.old_core += 1; }
+    /// D1: the old core is about to run the packet at `at` inside the range (the skip did not take it).
+    /// A state packet it applies counts as old-core state. Any other packet counts as an old-core command,
+    /// except a member's DRAW (counted by the part's own route) and a plain NOP; a private NOP counts.
+    pub(in crate::gpu) fn classify(&mut self, at: u64, header: u32, private: bool) {
+        if at < self.lo || at >= self.hi { return; }
+        if is_old_state(header) {
+            self.counts.old_state_in_covered += 1;
+        } else if private || !is_member_or_nop(header) {
+            self.counts.old_core_in_covered += 1;
+        } else {
+            return;
+        }
+        self.counts.first_old.get_or_insert(((header >> 8) & 0xFF, at));
+    }
+
+    /// D1: a DRAW inside the range took the old route (the member closes the part first, so this stays 0).
+    pub(in crate::gpu) fn note_old_draw(&mut self, at: u64) {
+        if at < self.lo || at >= self.hi { return; }
+        self.counts.old_core_in_covered += 1;
+        self.counts.first_old.get_or_insert((op::DRAW_INDEX_INDIRECT, at));
+    }
+
+    /// D1: a split gives the chunk from `mid` on to a helper. One that starts inside the range is counted.
+    pub(in crate::gpu) fn note_split(&mut self, mid: u64) {
+        if self.hi != 0 && mid < self.hi { self.counts.helper_in_covered += 1; }
+    }
+
+    /// The recording now ends before the part's last member: the range ends at the DRAW of the last
+    /// member that stays. A range already shorter is kept.
+    pub(in crate::gpu) fn shrink(&mut self, hi: u64) {
+        if self.hi != 0 && hi < self.hi { self.hi = hi; }
+    }
 
     pub(in crate::gpu) fn take_counts(&mut self) -> Counts {
         let mut counts = std::mem::take(&mut self.counts);
-        counts.differs = u64::from(self.broken);
+        if self.broken { counts.differs_at_skip = 1; }
         counts
     }
 
@@ -660,23 +708,85 @@ mod tests {
         assert!(record.unapplied().is_empty());
         // Counts: four owned packets and their four writes, two SH slots; the D1 counters start at zero.
         let counts = record.take_counts();
-        assert_eq!((counts.packets, counts.writes, counts.sh_slots, counts.old_state, counts.old_core, counts.differs), (4, 4, 2, 0, 0, 0));
+        assert_eq!((counts.packets_owned, counts.writes_owned, counts.sh_slots, counts.old_state_in_covered, counts.old_core_in_covered, counts.differs_at_skip), (4, 4, 2, 0, 0, 0));
+        assert_eq!((counts.helper_in_covered, counts.first_old), (0, None));
         assert_eq!(record.take_counts(), Counts::default());
         // The SH slot of a member the record does not expect is the caller's to apply.
         assert!(!record.issue_sh(d2 + 0x100, SH[0]));
         // A broken record owns nothing more and reports it once.
-        record.broken = true;
+        record.break_here();
         assert!(!record.issue_sh(d2, SH[0]));
-        record.note_old_state();
-        record.note_old_core();
+        // The range is [lo, hi): a state packet the old core applies, then a command, are counted, the first one named.
+        let state = hdr(op::SET_SH_REG, 2);
+        record.classify(d0 + 20, state, false);
+        record.classify(d0 + 24, hdr(op::PFP_SYNC_ME, 1), false);
         let counts = record.take_counts();
-        assert_eq!((counts.old_state, counts.old_core, counts.differs), (1, 1, 1));
+        assert_eq!((counts.old_state_in_covered, counts.old_core_in_covered, counts.differs_at_skip), (1, 1, 1));
+        assert_eq!(counts.first_old, Some((op::SET_SH_REG, d0 + 20)));
+        // A disarm keeps the break for the caller: the counts stay, the range goes.
+        record.disarm();
+        assert!(!record.staged() && !record.broken);
+        assert_eq!(record.take_counts().differs_at_skip, 1);
         // A member that never matches closes the span at open; the part's first issued member may be a later one.
         let mut later = SpanRecord::default();
         run(&ok, &members(ok.draws), 0, &mut later).unwrap();
         assert!(later.open(d1));
         assert_eq!((later.lo, later.cursor()), (d1 + 20, 5));
         assert!(!later.open(0x9999) && !later.staged());
+    }
+
+    /// D1 classes (SPEC-D1-ITEMS item 2): what the old core runs inside `[lo, hi)` and how it is counted.
+    #[test]
+    fn span_classifier_counts_old_state_and_old_core_by_the_final_rule() {
+        let new = || SpanRecord::fixture(0x1014, 0x1040, vec![]);
+        let count = |record: &mut SpanRecord| { let counts = record.take_counts(); (counts.old_state_in_covered, counts.old_core_in_covered, counts.first_old) };
+        // State the old core applies: the owned set, pair loads, CLEAR_STATE, CONTEXT_CONTROL.
+        for code in [op::SET_CONTEXT_REG, op::SET_SH_REG_INDEX, op::SET_UCONFIG_REG, op::INDEX_BASE, op::INDEX_TYPE, op::INDEX_BUFFER_SIZE,
+            op::NUM_INSTANCES, op::SET_BASE, op::LOAD_CONTEXT_REG_INDEX, op::LOAD_SH_REG_INDEX, op::LOAD_UCONFIG_REG, op::CLEAR_STATE, op::CONTEXT_CONTROL]
+        {
+            let mut record = new();
+            record.classify(0x1020, hdr(code, 2), false);
+            assert_eq!(count(&mut record), (1, 0, Some((code, 0x1020))), "{code:#x}");
+        }
+        // Any other packet is an old-core command, except a member DRAW and a plain NOP; a private NOP counts.
+        for (code, private, want) in [(op::PFP_SYNC_ME, false, 1), (op::COPY_DATA, false, 1), (op::DRAW_INDEX_2, false, 1),
+            (op::DRAW_INDEX_INDIRECT, false, 0), (op::NOP, false, 0), (op::NOP, true, 1)]
+        {
+            let mut record = new();
+            record.classify(0x1020, hdr(code, 2), private);
+            let (state, core, first) = count(&mut record);
+            assert_eq!((state, core, first.is_some()), (0, want, want == 1), "{code:#x} private={private}");
+        }
+        // The range is [lo, hi): the first member's own DRAW (below lo) and the last member's DRAW (hi) are outside.
+        let mut record = new();
+        record.classify(0x1000, hdr(op::PFP_SYNC_ME, 1), false);
+        record.classify(0x1040, hdr(op::SET_SH_REG, 2), false);
+        record.classify(0x1013, hdr(op::SET_SH_REG, 2), false);
+        assert_eq!(count(&mut record), (0, 0, None));
+        // The first one stays the first; an old DRAW and a split count as D1 says.
+        record.classify(0x1020, hdr(op::COPY_DATA, 4), false);
+        record.classify(0x1024, hdr(op::SET_SH_REG, 2), false);
+        record.note_old_draw(0x1030);
+        record.note_old_draw(0x1040);
+        record.note_split(0x1040);
+        record.note_split(0x103C);
+        let counts = record.take_counts();
+        assert_eq!((counts.old_state_in_covered, counts.old_core_in_covered, counts.helper_in_covered, counts.first_old),
+            (1, 2, 1, Some((op::COPY_DATA, 0x1020))));
+        // A span that is not open (hi 0) counts nothing, and a shrink only ever lowers the range.
+        let mut closed = SpanRecord::default();
+        closed.classify(0x1020, hdr(op::COPY_DATA, 4), false);
+        closed.note_old_draw(0x1020);
+        closed.note_split(0x10);
+        closed.shrink(0x2000);
+        assert_eq!((closed.hi, closed.take_counts()), (0, Counts::default()));
+        let mut record = new();
+        record.shrink(0x2000);
+        assert_eq!(record.hi, 0x1040);
+        record.shrink(0x1030);
+        assert_eq!(record.hi, 0x1030);
+        record.classify(0x1030, hdr(op::SET_SH_REG, 2), false);
+        assert_eq!(record.take_counts().old_state_in_covered, 0);
     }
 
     #[test]

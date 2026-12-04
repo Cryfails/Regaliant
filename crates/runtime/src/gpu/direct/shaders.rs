@@ -70,6 +70,7 @@ impl ShaderCache {
             push_ranges: interface.push_ranges.iter().map(|r| (r.stage_flags, r.offset, r.size)).collect(),
             layout_generation: interface.layout_generation,
         };
+        super::counts::note_key(super::counts::key::SHADER_CACHE);
         if let Some(cached) = self.entries.get(&key).and_then(|bucket| bucket.iter().find(|e| &*e.words == spirv.words)) {
             return Ok(cached.shader);
         }

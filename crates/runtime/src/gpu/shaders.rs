@@ -2278,6 +2278,7 @@ pub fn prep_memo_key<R: RegRead + ?Sized>(kind: StageKind, packet: u64, r: &R, e
 /// The memoized preparation of `key` (a copy), else `f`'s, kept.
 pub fn prep_memo(key: u64, f: impl FnOnce() -> Result<Prepared, String>) -> Result<Prepared, String> {
     use std::sync::atomic::Ordering;
+    super::native_pass::direct::counts::legacy_key();
     let shard = &PREP_MEMO[((key ^ (key >> 32)) & 63) as usize];
     if let Some(p) = shard.lock().as_ref().and_then(|m| m.get(&key).cloned()) {
         PREP_MEMO_STATS[0].fetch_add(1, Ordering::Relaxed);
@@ -3055,6 +3056,7 @@ fn mrtz_census() -> bool {
 
 /// `prepare_ps` timed for `DS_REUSE_CENSUS` (one OnceLock read when off).
 pub fn prepare_ps<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
+    super::native_pass::direct::counts::legacy_key();
     if super::tune::stage_reuse() != 0 {
         return super::stagereuse::prepare(StageKind::Pixel, cp, || prepare_ps_timed(cp));
     }
@@ -3519,6 +3521,7 @@ const VGT_SHADER_STAGES_EN: u32 = 0x28B54;
 /// Resolves and translates the NGG (vertex) shader bound on `cp`.
 /// `prepare_ngg` timed for `DS_REUSE_CENSUS` (one OnceLock read when off).
 pub fn prepare_ngg<R: RegRead + ?Sized>(cp: &R) -> Result<Prepared, String> {
+    super::native_pass::direct::counts::legacy_key();
     if super::tune::stage_reuse() != 0 {
         return super::stagereuse::prepare(StageKind::Vertex, cp, || prepare_ngg_timed(cp));
     }

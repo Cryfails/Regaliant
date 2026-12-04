@@ -1,7 +1,7 @@
 //! The C2 consumer borrows the same sealed payload that Begin validated.
 
 use super::*;
-use crate::gpu::native_pass::direct::counts::{C2Phase, C2Price, C2Prices, C2Summary};
+use crate::gpu::native_pass::direct::counts::{self, C2Phase, C2Price, C2Prices, C2Summary, KeyScope};
 use crate::gpu::native_pass::direct::{
     part::{self, C3Port, Draw, ClearState, NativeUses, Preflight, Prepared, ProgramFacts, Refusal, Room, RuntimeRoute, ShGlobals, ShMember, ShStop, Stopped, Tag},
     record::{DrawWords, Family},
@@ -19,11 +19,16 @@ pub(super) struct Part<'a> {
 }
 
 impl<'a> Part<'a> {
+    /// The first ordinal past the members whose DRAW is before `to`, the recording's end, and inside the walk.
+    fn bound(hit: &DrawHit<'a>, to: u64) -> usize {
+        let to = to.min(hit.sealed.span.walk.bytes.end);
+        hit.pool.view(hit.walk).partition(|member| member.draw < to)
+    }
+
     pub(super) fn from_hit(hit: &DrawHit<'a>, recording: u64, to: u64) -> Option<Self> {
         let view = hit.pool.view(hit.walk);
         let first = hit.hint.member;
-        let to = to.min(hit.sealed.span.walk.bytes.end);
-        let end = view.partition(|member| member.draw < to);
+        let end = Self::bound(hit, to);
         (first < end).then_some(Self {
             tag: Tag { slot: hit.hint.slot, serial: hit.walk.serial, recording },
             walk: hit.walk, view, ordinals: first..end,
@@ -109,6 +114,8 @@ struct Active {
     dirty: bool,
     /// The span's record is the CP's: the old core skips the part's state packets until the part ends.
     span_open: bool,
+    /// The recording end the part's `end` was last bounded by (`Local::rebound`): `u64::MAX` before the first member.
+    to: u64,
 }
 
 /// What the part's span stage reads and decides before the room step (`Local::open_native`).
@@ -129,6 +136,9 @@ const SPAN_LATE: usize = 7;
 #[allow(dead_code)]
 const SPAN_DROPPED: usize = 8;
 const SPAN_SLOTS: usize = 9;
+
+/// D1_KEYS cells: one for each key group, then the native scopes that issued.
+const KEY_CELLS: usize = counts::key::GROUPS + 1;
 
 enum Open { Opened, Refused(Refusal), GiveBack }
 
@@ -232,7 +242,7 @@ impl Local {
         match result {
             Preflight::Prepared(prepared) => {
                 self.active = Some(Active { tag, prepared, plan, globals, writes, receipt: Arc::new(c3::NativePartReceipt::new(tag)),
-                    start, end, next: start, at_start, dirty: false, span_open: false });
+                    start, end, next: start, at_start, dirty: false, span_open: false, to: u64::MAX });
                 Open::Opened
             }
             Preflight::Refused(reason) => Open::Refused(reason),
@@ -259,14 +269,17 @@ impl Local {
         if !std::mem::take(&mut active.span_open) { return; }
         let back = port.hand_back(true);
         self.spans[SPAN_HANDBACKS] += 1;
-        self.spans[SPAN_HANDBACK_WRITES] += back.applied;
+        self.spans[SPAN_HANDBACK_WRITES] += back.writes;
         let Some(mut record) = back.record else { return };
         let counts = record.take_counts();
-        for (slot, count) in [(SPAN_PACKETS, counts.packets), (SPAN_WRITES, counts.writes), (SPAN_SH, counts.sh_slots), (SPAN_DIFFERS, counts.differs)] {
+        for (slot, count) in [(SPAN_PACKETS, counts.packets_owned), (SPAN_WRITES, counts.writes_owned), (SPAN_SH, counts.sh_slots), (SPAN_DIFFERS, counts.differs_at_skip)] {
             self.spans[slot] += count;
         }
-        self.c3.old_state_in_covered += counts.old_state;
-        self.c3.old_core_in_covered += counts.old_core;
+        let local = &mut self.c3;
+        local.old_state_in_covered += counts.old_state_in_covered;
+        local.old_core_in_covered += counts.old_core_in_covered;
+        local.helper_in_covered += counts.helper_in_covered;
+        if local.first_old.is_none() { local.first_old = counts.first_old; }
         record.clear();
         self.span = record;
     }
@@ -292,7 +305,7 @@ impl Local {
             if active.span_open {
                 // (The span stays open: the part goes on after the skipped draw. Its writes so far are the CP's now.)
                 self.spans[SPAN_HANDBACKS] += 1;
-                self.spans[SPAN_HANDBACK_WRITES] += port.hand_back(false).applied;
+                self.spans[SPAN_HANDBACK_WRITES] += port.hand_back(false).writes;
             }
             self.close_prefix(port, &mut active);
             self.active = Some(active);
@@ -341,6 +354,8 @@ impl Local {
                 if sh != [None; 2] { self.c3.sh_restores += 1; }
                 // The part's first issued member: the old core now skips its state packets, and the SH actions go through the record.
                 if !*span_open && span.staged() {
+                    // A one-member part has an empty range: it opens, but nothing in it is covered.
+                    if span.hi > span.lo { self.c3.covered_parts += 1; }
                     port.open_span(std::mem::take(span), at);
                     *span_open = true;
                     *span_parts += 1;
@@ -365,7 +380,8 @@ impl Local {
                     self.end_early(port, &mut active, reason, end.saturating_sub(ordinal));
                 }
             }
-            RuntimeRoute::GiveBack | RuntimeRoute::ClaimLost => {}
+            // (D1: the span is open while the member is given back or lost: information, not a count against zero.)
+            RuntimeRoute::GiveBack | RuntimeRoute::ClaimLost => if active.span_open { self.c3.given_back_in_covered += 1; },
         }
         self.active = Some(active);
         route
@@ -374,6 +390,27 @@ impl Local {
     /// The decision for a part to be given back is forgotten, so the retaking recorder decides afresh.
     fn forget_decision(&mut self, tag: Tag) {
         if self.decision.is_some_and(|(held, ..)| held.slot == tag.slot && held.serial == tag.serial) { self.decision = None; }
+    }
+
+    /// The recording ends at `to`, which a split can move in: members whose DRAW is past it are a helper's. The part
+    /// ends at the last member before it, and the span's range with it, so no state the helper runs is held here.
+    fn rebound(&mut self, port: &mut dyn C3Port, hit: &DrawHit<'_>, to: u64) {
+        if self.active.as_ref().is_none_or(|active| to >= active.to) { return; }
+        let end = Part::bound(hit, to);
+        let last = end.checked_sub(1).and_then(|last| hit.pool.view(hit.walk).member(last)).map(|member| member.draw);
+        self.bound_to(port, to, hit.hint.member, end, last);
+    }
+
+    /// `rebound`'s decision: the part's `end` becomes `end` (members before it are the recorder's, the last at DRAW
+    /// `last`) when that is shorter and still holds the member `ordinal` that is issuing.
+    fn bound_to(&mut self, port: &mut dyn C3Port, to: u64, ordinal: usize, end: usize, last: Option<u64>) {
+        let Some(active) = self.active.as_mut() else { return };
+        active.to = to;
+        if end <= ordinal || end >= active.end { return; }
+        active.end = end;
+        let span_open = active.span_open;
+        let Some(last) = last else { return };
+        if span_open { port.bound_span(last) } else { self.span.shrink(last) }
     }
 
     fn active_walk(&self, hint: DrawHint) -> bool {
@@ -455,6 +492,11 @@ impl Local {
                 if count != 0 { cell.fetch_add(count, Relaxed); }
             }
         }
+        // (D1_KEYS: this thread's cells, drained; a fold runs on the recorder's own thread.)
+        let (lookups, scopes) = counts::take_keys();
+        for (total, count) in totals.keys.iter().zip(lookups.into_iter().chain([scopes])) {
+            if count != 0 { total.fetch_add(count, Relaxed); }
+        }
         for (total, count) in totals.span.iter().zip(self.spans) {
             if count != 0 { total.fetch_add(count, Relaxed); }
         }
@@ -475,6 +517,8 @@ pub(super) struct Totals {
     closing: [[AtomicU64; CLOSE_CELLS]; Refusal::ALL.len()],
     span: [AtomicU64; SPAN_SLOTS],
     first_unowned: AtomicU64,
+    /// D1_KEYS: the key lookups by group (`counts::key`), then the native scopes that issued.
+    keys: [AtomicU64; KEY_CELLS],
     matched: AtomicU64,
     price: C2Prices,
 }
@@ -485,6 +529,7 @@ impl Totals {
             room: [const { AtomicU64::new(0) }; ROOM_SLOTS],
             closing: [const { [const { AtomicU64::new(0) }; CLOSE_CELLS] }; Refusal::ALL.len()],
             span: [const { AtomicU64::new(0) }; SPAN_SLOTS], first_unowned: AtomicU64::new(0),
+            keys: [const { AtomicU64::new(0) }; KEY_CELLS],
             matched: AtomicU64::new(0), price: C2Prices::new() }
     }
 
@@ -534,6 +579,25 @@ impl Totals {
         let _ = writeln!(out, "NPASS C2W_SPAN label={label} view={view} parts={parts} packets_owned={packets} writes_owned={writes} sh_slots={sh_slots} handbacks={handbacks} handback_writes={handback_writes} differs_at_skip={differs} late_handbacks={late} dropped={dropped} first_unowned={first}");
     }
 
+    /// D1: what the old core ran inside covered spans. Zero parts is NOT RUN, never a pass.
+    fn render_covered(&self, out: &mut String, label: &str, view: Option<u32>, flips: u64, covered: c3::Covered) {
+        let view = view.map_or_else(|| "unavailable".to_owned(), |view| view.to_string());
+        let owned = self.span[SPAN_PACKETS].load(Relaxed);
+        let (op, at) = covered.first_old.map_or(("none".to_owned(), "none".to_owned()), |(op, at)| (format!("{op:#x}"), format!("{at:#x}")));
+        let c3::Covered { parts, old_core, old_state, helper, given_back, .. } = covered;
+        let _ = writeln!(out, "NPASS D1_COVERED label={label} view={view} flips={flips} covered_parts={parts} old_core_in_covered={old_core} old_state_in_covered={old_state} helper_in_covered={helper} given_back_in_covered={given_back} native_state_owned={owned} first_old_op={op} first_old_at={at}");
+    }
+
+    /// D1_KEYS: lookups keyed by a shader, pipeline, program shape or store id inside a native scope. No scope is NOT RUN.
+    fn render_keys(&self, out: &mut String, label: &str, view: Option<u32>, flips: u64) {
+        let view = view.map_or_else(|| "unavailable".to_owned(), |view| view.to_string());
+        let cells = self.keys.each_ref().map(|cell| cell.load(Relaxed));
+        let (lookups, scopes) = (&cells[..counts::key::GROUPS], cells[counts::key::GROUPS]);
+        let mut groups = String::new();
+        for (name, count) in counts::key::NAMES.iter().zip(lookups) { let _ = write!(groups, " {name}={count}"); }
+        let _ = writeln!(out, "NPASS D1_KEYS label={label} view={view} flips={flips} native_scopes={scopes} key_lookups={}{groups}", lookups.iter().sum::<u64>());
+    }
+
     fn render_c2(&self, out: &mut String, label: &str, price: &C2Summary, hz: u64, pair: f64) {
         let matched = self.matched.load(Relaxed);
         for &reason in Refusal::ALL {
@@ -569,6 +633,8 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, flips: u6
     render_inputs(out, label, view, totals.matched.load(Relaxed));
     totals.render_room(out, label, view);
     totals.render_span(out, label, view);
+    totals.render_covered(out, label, view, flips, score.covered());
+    totals.render_keys(out, label, view, flips);
 }
 
 fn report_price_and_smoke(out: &mut String, label: &str, flips: u64, hz: u64, pair: f64, price: &C2Summary,
@@ -612,6 +678,14 @@ impl<'a> Recorder<'a> for (bool, &'a mut dyn C3Port) {
 }
 
 pub(in crate::gpu) fn issue_native<'a>(at: u64, to: u64, worker: bool, command: impl Recorder<'a>) -> RuntimeRoute {
+    // D1_KEYS: a lookup made while a native part decides or issues is counted; one that issues is a native scope.
+    let _scope = KeyScope::enter();
+    let route = decide_native(at, to, worker, command);
+    if route == RuntimeRoute::Issued { counts::note_native_scope(); }
+    route
+}
+
+fn decide_native<'a>(at: u64, to: u64, worker: bool, command: impl Recorder<'a>) -> RuntimeRoute {
     let (first_command, mut port) = command.parts();
     let Some(hint) = LOWER.with(|lower| lower.get().and_then(|draw| draw.draw_hint)) else { return RuntimeRoute::Old; };
     CURRENT.with_borrow_mut(|current| {
@@ -627,7 +701,7 @@ pub(in crate::gpu) fn issue_native<'a>(at: u64, to: u64, worker: bool, command: 
         let local = current.c2w.get_or_insert_with(|| Box::new(Local::new()));
         if local.active.is_some() && let Some(port) = port.as_deref_mut() {
             // A member of the open native part, or the recording has moved on and the prefix closes.
-            if local.active_walk(hint) { return local.issue_step(port, origin, &hit, hint, at, start); }
+            if local.active_walk(hint) { return local.issue_step(port, origin, &hit, hint, at, start, to); }
             local.retire(port, Refusal::PartMoved);
         }
         let Some(part) = Part::from_hit(&hit, local.recording, to) else {
@@ -657,7 +731,7 @@ pub(in crate::gpu) fn issue_native<'a>(at: u64, to: u64, worker: bool, command: 
                 {
                     Open::Opened => {
                         local.decision = None;
-                        return local.issue_step(port, origin, &hit, hint, at, start);
+                        return local.issue_step(port, origin, &hit, hint, at, start, to);
                     }
                     Open::GiveBack => {
                         local.forget_decision(part.tag);
@@ -705,7 +779,8 @@ fn part_writes(walk: &Walk, mode: c3::Mode) -> [bool; 2] {
 impl Local {
     /// A member of the active part, from the sealed walk: its settled words, its consumed byte and
     /// its receipt. A member that issues marks the draw's scope consumed and recorded.
-    fn issue_step(&mut self, port: &mut dyn C3Port, origin: &Origin, hit: &DrawHit<'_>, hint: DrawHint, at: u64, start: u64) -> RuntimeRoute {
+    fn issue_step(&mut self, port: &mut dyn C3Port, origin: &Origin, hit: &DrawHit<'_>, hint: DrawHint, at: u64, start: u64, to: u64) -> RuntimeRoute {
+        self.rebound(port, hit, to);
         let owner = &origin.batch;
         let recorded = Cell::new(false);
         let words = hit.member.settled.and(hit.member.record).ok().map(DrawWords);
@@ -743,6 +818,7 @@ pub(in crate::gpu) fn old_attempt_stopped() {
 }
 
 pub(in crate::gpu) fn skipped(port: &mut dyn C3Port) {
+    let _scope = KeyScope::enter();
     CURRENT.with_borrow_mut(|current| {
         let local = current.c2w.get_or_insert_with(|| Box::new(Local::new()));
         local.c3.skipped += 1;
@@ -923,13 +999,15 @@ mod tests {
         /// What `hand_back` gives for an ending span, and the writes of a call that keeps it open.
         back: Option<SpanRecord>,
         hand_backs: Vec<bool>,
+        /// The ends `bound_span` was given.
+        bounds: Vec<u64>,
     }
 
     impl Rec {
         fn new() -> Self {
             Self { log: Vec::new(), globals: ShGlobals::default(), location: 0, identity: ID,
                 claim: Ok(part::Claimed { identity: ID, begun: true }), issued: Vec::new(), applied: Vec::new(),
-                spans: Vec::new(), broken: false, back: None, hand_backs: Vec::new() }
+                spans: Vec::new(), broken: false, back: None, hand_backs: Vec::new(), bounds: Vec::new() }
         }
 
         fn count(&self, call: &str) -> usize { self.log.iter().filter(|&&entry| entry == call).count() }
@@ -956,10 +1034,11 @@ mod tests {
         fn open_span(&mut self, record: SpanRecord, at: u64) { self.log.push("open_span"); self.spans.push((record, at)); }
         fn live_reg(&mut self, _: crate::gpu::cp::Space, _: u32) -> u32 { 0 }
         fn span_broken(&mut self) -> bool { self.broken }
+        fn bound_span(&mut self, hi: u64) { self.log.push("bound_span"); self.bounds.push(hi); }
         fn hand_back(&mut self, end: bool) -> part::HandBack {
             self.log.push("hand_back");
             self.hand_backs.push(end);
-            part::HandBack { applied: 2, record: if end { self.back.take() } else { None } }
+            part::HandBack { writes: 2, packets: 1, record: if end { self.back.take() } else { None } }
         }
     }
 
@@ -978,6 +1057,7 @@ mod tests {
         fn open_span(&mut self, _: SpanRecord, _: u64) { panic!("open_span") }
         fn live_reg(&mut self, _: crate::gpu::cp::Space, _: u32) -> u32 { panic!("live_reg") }
         fn span_broken(&mut self) -> bool { panic!("span_broken") }
+        fn bound_span(&mut self, _: u64) { panic!("bound_span") }
         fn hand_back(&mut self, _: bool) -> part::HandBack { panic!("hand_back") }
     }
 
@@ -1260,7 +1340,7 @@ mod tests {
         // The part's last member: the span returns first, then the draw state closes. Its counts fold.
         let mut record = staged();
         assert_eq!(record.own(0x1014, 3 << 30 | 0x13 << 8), span::Own::Yes(1));
-        record.note_old_core();
+        record.classify(0x1020, 3 << 30 | 0x42 << 8, false);
         port.back = Some(record);
         port.log.clear();
         assert_eq!(step(&mut local, &mut port, 2, &bytes[2]), RuntimeRoute::Issued);
@@ -1325,6 +1405,169 @@ mod tests {
         assert!(local.active.is_none());
         local.retire(&mut port, Refusal::PartMoved);
         assert_eq!(port.hand_backs.len(), 2);
+        let _ = defer::release();
+    }
+
+    /// D1: a span over more than one member is a covered part; one over a single member opens but covers nothing.
+    /// A member given back or lost while the span is open is counted, as information.
+    #[test]
+    fn d1_covered_counts_parts_and_given_back() {
+        let new = |n: usize| (0..n).map(|_| AtomicU8::new(0)).collect::<Vec<_>>();
+        let mut port = Rec::new();
+        let (mut local, _) = open(3, &mut port, false);
+        local.span = staged();
+        let bytes = new(3);
+        assert_eq!(step(&mut local, &mut port, 0, &bytes[0]), RuntimeRoute::Issued);
+        assert_eq!((local.c3.covered_parts, local.spans[SPAN_PARTS], local.c3.given_back_in_covered), (1, 1, 0));
+        // Lost at the claim with the span open.
+        assert_eq!(step(&mut local, &mut port, 0, &bytes[0]), RuntimeRoute::ClaimLost);
+        assert_eq!(local.c3.given_back_in_covered, 1);
+        // An earlier ordinal after a later one: given back, span open.
+        assert_eq!(step(&mut local, &mut port, 1, &bytes[1]), RuntimeRoute::Issued);
+        assert_eq!(step(&mut local, &mut port, 0, &new(1)[0]), RuntimeRoute::GiveBack);
+        assert_eq!(local.c3.given_back_in_covered, 2);
+        let _ = defer::release();
+
+        // One member: the range is empty (`hi` before `lo`), so the part is opened but not covered.
+        let mut port = Rec::new();
+        let (mut local, _) = open(1, &mut port, false);
+        local.span = SpanRecord::fixture(0x1014, 0x1000, vec![span::Op::Draw { at: 0x1000, sh: [None; 2], issued: false }]);
+        assert_eq!(step(&mut local, &mut port, 0, &new(1)[0]), RuntimeRoute::Issued);
+        assert_eq!((local.c3.covered_parts, local.spans[SPAN_PARTS]), (0, 1));
+        let _ = defer::release();
+
+        // A part with no span: given back or lost counts nothing.
+        let mut port = Rec::new();
+        let (mut local, _) = open(3, &mut port, false);
+        let bytes = new(3);
+        assert_eq!(step(&mut local, &mut port, 0, &bytes[0]), RuntimeRoute::Issued);
+        assert_eq!(step(&mut local, &mut port, 0, &bytes[0]), RuntimeRoute::ClaimLost);
+        assert_eq!(local.c3.given_back_in_covered, 0);
+        let _ = defer::release();
+    }
+
+    /// D1_KEYS: a lookup counts inside a native scope only; the old core's entries only in an armed window; the
+    /// cells drain into the window's row, one fold at a time.
+    #[test]
+    fn d1_keys_count_in_scope_legacy_only_when_armed_and_fold_into_the_row() {
+        use counts::{key, arm_keys, legacy_key, note_key, take_keys};
+        let _ = take_keys();
+        arm_keys(false);
+        // Out of scope, armed or not: nothing.
+        note_key(key::STORE_ID);
+        legacy_key();
+        arm_keys(true);
+        legacy_key();
+        assert_eq!(take_keys(), ([0; key::GROUPS], 0));
+        // In scope: the six cells count; the legacy cell only while armed. Scopes nest.
+        arm_keys(false);
+        {
+            let _scope = KeyScope::enter();
+            for group in [key::SHADER_CACHE, key::STORE_CACHED, key::STORE_ID, key::STORE_PAIR, key::SHADER_ADDRESS, key::PROGRAM_SHAPE] { note_key(group); }
+            legacy_key();
+            arm_keys(true);
+            legacy_key();
+            { let _inner = KeyScope::enter(); legacy_key(); }
+            legacy_key();
+            counts::note_native_scope();
+        }
+        arm_keys(false);
+        legacy_key();
+        assert_eq!(take_keys(), ([1, 1, 1, 1, 1, 1, 3], 1));
+        assert_eq!(take_keys(), ([0; key::GROUPS], 0), "drained");
+    }
+
+    #[test]
+    fn d1_keys_row_prints_the_cells_and_the_scopes() {
+        use counts::{key, note_key};
+        let _ = counts::take_keys();
+        let score = c3::Score::new(1, c3::Mode::Native);
+        let mut out = String::new();
+        render(&mut out, "N", Some(6), 32, 1.0, Some(&score));
+        assert_eq!(row(&out, "NPASS D1_KEYS "), "NPASS D1_KEYS label=N view=6 flips=32 native_scopes=0 key_lookups=0 shader_cache=0 store_cached=0 store_id=0 store_pair=0 shader_address=0 program_shape=0 legacy=0");
+        {
+            let _scope = KeyScope::enter();
+            note_key(key::PROGRAM_SHAPE);
+            note_key(key::STORE_ID);
+            note_key(key::STORE_ID);
+            counts::arm_keys(true);
+            counts::legacy_key();
+            counts::arm_keys(false);
+            counts::note_native_scope();
+        }
+        score.fold(&Local::new());
+        out.clear();
+        render(&mut out, "N", Some(6), 32, 1.0, Some(&score));
+        assert_eq!(row(&out, "NPASS D1_KEYS "), "NPASS D1_KEYS label=N view=6 flips=32 native_scopes=1 key_lookups=4 shader_cache=0 store_cached=0 store_id=2 store_pair=0 shader_address=0 program_shape=1 legacy=1");
+        // The fold drained the cells: a second fold adds nothing.
+        score.fold(&Local::new());
+        out.clear();
+        render(&mut out, "N", Some(6), 32, 1.0, Some(&score));
+        assert!(row(&out, "NPASS D1_KEYS ").contains("native_scopes=1 key_lookups=4 "));
+    }
+
+    #[test]
+    fn d1_covered_row_prints_the_counts_and_the_first_old_packet() {
+        let score = c3::Score::new(1, c3::Mode::Native);
+        let mut out = String::new();
+        render(&mut out, "N", Some(6), 32, 1.0, Some(&score));
+        assert_eq!(row(&out, "NPASS D1_COVERED "), "NPASS D1_COVERED label=N view=6 flips=32 covered_parts=0 old_core_in_covered=0 old_state_in_covered=0 helper_in_covered=0 given_back_in_covered=0 native_state_owned=0 first_old_op=none first_old_at=none");
+        let mut local = Local::new();
+        local.spans = [2, 7, 9, 5, 2, 4, 1, 0, 0];
+        local.c3.covered_parts = 2;
+        local.c3.old_state_in_covered = 1;
+        local.c3.old_core_in_covered = 3;
+        local.c3.helper_in_covered = 1;
+        local.c3.given_back_in_covered = 4;
+        local.c3.first_old = Some((0x76, 0x1020));
+        score.fold(&local);
+        // A later recorder's first old packet does not replace the first.
+        let mut later = Local::new();
+        later.c3.first_old = Some((0x42, 0x2000));
+        score.fold(&later);
+        out.clear();
+        render(&mut out, "N", Some(6), 32, 1.0, Some(&score));
+        assert_eq!(row(&out, "NPASS D1_COVERED "), "NPASS D1_COVERED label=N view=6 flips=32 covered_parts=2 old_core_in_covered=3 old_state_in_covered=1 helper_in_covered=1 given_back_in_covered=4 native_state_owned=7 first_old_op=0x76 first_old_at=0x1020");
+        // Unarmed: no score, no row.
+        out.clear();
+        render(&mut out, "A", Some(6), 32, 1.0, None);
+        assert!(!out.contains("D1_COVERED"));
+    }
+
+    /// The recording's end moves in (a split): the part ends at the last member before it and the span's range
+    /// ends at that member's DRAW, so no state past the recording is held. It never grows back.
+    #[test]
+    fn c3_span_range_shrinks_with_the_recording_end() {
+        let new = |n: usize| (0..n).map(|_| AtomicU8::new(0)).collect::<Vec<_>>();
+        // Open: the first member issues and the span is the CP's.
+        let mut port = Rec::new();
+        let (mut local, _) = open(3, &mut port, false);
+        local.span = staged();
+        let bytes = new(3);
+        assert_eq!(step(&mut local, &mut port, 0, &bytes[0]), RuntimeRoute::Issued);
+        assert!(local.active.as_ref().is_some_and(|active| active.span_open && active.to == u64::MAX));
+        // A larger or equal end changes nothing. A split puts it before the third member: the part ends after
+        // the second, and the CP's range ends at the second member's DRAW.
+        local.bound_to(&mut port, 0x1030, 0, 3, Some(0x1040));
+        assert_eq!((local.active.as_ref().map(|active| (active.end, active.to)), port.bounds.len()), (Some((3, 0x1030)), 0));
+        local.bound_to(&mut port, 0x1030, 1, 2, Some(0x1020));
+        assert_eq!((local.active.as_ref().map(|active| active.end), port.bounds.as_slice()), (Some(2), &[0x1020][..]));
+        // Never grows back, and never below the member that is issuing.
+        local.bound_to(&mut port, 0x1030, 1, 3, Some(0x1040));
+        local.bound_to(&mut port, 0x1010, 1, 1, Some(0x1000));
+        assert_eq!((local.active.as_ref().map(|active| active.end), port.bounds.len()), (Some(2), 1));
+        // The last member that stays closes the part: the span goes back first, then the draw state closes.
+        assert_eq!(step(&mut local, &mut port, 1, &bytes[1]), RuntimeRoute::Issued);
+        assert!(local.active.is_none());
+        assert_eq!(&port.log[port.log.len() - 2..], ["hand_back", "close"]);
+        let _ = defer::release();
+
+        // Not opened yet (the first member has not issued): the staged range shrinks in the lane's own record.
+        let mut port = Rec::new();
+        let (mut local, _) = open(3, &mut port, false);
+        local.span = staged();
+        local.bound_to(&mut port, 0x1030, 0, 2, Some(0x1020));
+        assert_eq!((local.span.hi, port.bounds.len()), (0x1020, 0));
         let _ = defer::release();
     }
 

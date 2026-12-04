@@ -180,6 +180,7 @@ pub(crate) fn reset() -> Result<(), &'static str> {
     super::setters::stop();
     reader_cost::stop();
     super::packet::stop();
+    super::direct::counts::arm_keys(false);
     super::rres_w2::stop();
     super::witness::lower_draw::arm(0);
     EPOCH.store(0, Ordering::Release);
@@ -526,6 +527,8 @@ fn arm_window<'a>(
         handover,
         origin: None,
     });
+    // D1_KEYS: the old core's lookup entries count only in this window (N, U, F).
+    super::direct::counts::arm_keys(c3.is_some());
     FIRST.store(0, Ordering::Relaxed);
     LAST.store(0, Ordering::Relaxed);
     if meter_edges {
@@ -880,6 +883,7 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
         crate::hle::libs::fiber::report_reinit_address();
         let mem = super::memory::report(window.label, window.epoch);
         super::packet::stop();
+        super::direct::counts::arm_keys(false);
         super::rres_w2::stop();
         let packet_tallies_complete = !packet_label(window.label) || super::packet::tallies_complete(window.epoch);
         let mut result = window.render(eligible, entered, closed, packet_tallies_complete);

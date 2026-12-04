@@ -1,7 +1,8 @@
 //! Recorder-local tallies. Reports read the drained counters off the frame.
 
+use std::cell::Cell;
 use std::fmt::Write;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use super::derive::ProgramShape;
 use super::record::{DEFAULTS, DefaultRow, DefaultSource, Family, NotOwned};
@@ -13,6 +14,71 @@ pub(super) fn note_store_lookup() {
 }
 
 pub(super) fn store_lookups() -> u64 { STORE_LOOKUPS.load(Relaxed) }
+
+// D1_KEYS (SPEC-D1-ITEMS item 1): lookups keyed by a shader, pipeline, program shape or store id, made while a
+// native part is open. The scope is the recorder thread's own, so no atomic is written on the lookup path.
+pub(in crate::gpu) mod key {
+    pub const SHADER_CACHE: usize = 0;
+    pub const STORE_CACHED: usize = 1;
+    pub const STORE_ID: usize = 2;
+    pub const STORE_PAIR: usize = 3;
+    pub const SHADER_ADDRESS: usize = 4;
+    pub const PROGRAM_SHAPE: usize = 5;
+    /// The old core's lookup entries (counted only while `D1_KEYS_ARMED`).
+    pub const LEGACY: usize = 6;
+    pub const GROUPS: usize = 7;
+    pub const NAMES: [&str; GROUPS] = ["shader_cache", "store_cached", "store_id", "store_pair", "shader_address", "program_shape", "legacy"];
+}
+
+/// Set by `arm_window` for a D1 window (N, U, F) and cleared when the window ends: the one flag the old
+/// core's lookup entries read.
+pub(in crate::gpu) static D1_KEYS_ARMED: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static KEY_SCOPE: Cell<u32> = const { Cell::new(0) };
+    static KEY_LOOKUPS: Cell<[u64; key::GROUPS]> = const { Cell::new([0; key::GROUPS]) };
+    static NATIVE_SCOPES: Cell<u64> = const { Cell::new(0) };
+}
+
+/// A native scope: `issue_native` and the skipped-draw close. Lookups made inside it are counted.
+pub(in crate::gpu) struct KeyScope;
+
+impl KeyScope {
+    #[inline]
+    pub(in crate::gpu) fn enter() -> Self {
+        KEY_SCOPE.set(KEY_SCOPE.get() + 1);
+        Self
+    }
+}
+
+impl Drop for KeyScope {
+    #[inline]
+    fn drop(&mut self) { KEY_SCOPE.set(KEY_SCOPE.get() - 1); }
+}
+
+/// One lookup of `group`, counted only inside a native scope.
+#[inline]
+pub(in crate::gpu) fn note_key(group: usize) {
+    if KEY_SCOPE.get() == 0 { return; }
+    let mut cells = KEY_LOOKUPS.get();
+    cells[group] += 1;
+    KEY_LOOKUPS.set(cells);
+}
+
+/// The old core's lookup entry: counted only in a D1 window and only inside a native scope. Off, this is one
+/// Relaxed load and a branch that is not taken.
+#[inline]
+pub(in crate::gpu) fn legacy_key() {
+    if D1_KEYS_ARMED.load(Relaxed) && KEY_SCOPE.get() != 0 { note_key(key::LEGACY); }
+}
+
+/// A native scope ended with the member issued.
+pub(in crate::gpu) fn note_native_scope() { NATIVE_SCOPES.set(NATIVE_SCOPES.get() + 1); }
+
+/// This thread's key lookups and issued native scopes, drained.
+pub(in crate::gpu) fn take_keys() -> ([u64; key::GROUPS], u64) { (KEY_LOOKUPS.take(), NATIVE_SCOPES.take()) }
+
+pub(in crate::gpu) fn arm_keys(armed: bool) { D1_KEYS_ARMED.store(armed, Relaxed); }
 
 const REASON_SLOTS: usize = 128;
 const OWNED_SLOTS: usize = 32;

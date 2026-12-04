@@ -13,6 +13,9 @@
 //! decoded and counted but not rendered yet.
 
 use crate::gpu::native_observe as obs;
+use crate::gpu::native_pass::direct::part::{
+    C3Port, Claimed, DrawShPath, Identity, NativeUses, Refusal, ShGlobals, ShSource, Stopped, base_ok, card_check, sh_writes,
+};
 use crate::hle::libs::agc_cmd::{DS_MAGIC, op, pop};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -2252,26 +2255,88 @@ pub(super) fn is_state(op: u32) -> bool {
     )
 }
 
-/// The old indirect DRAW path was proved during preflight. In particular the
+/// The old indirect DRAW path was proved during preflight (`part::sh_decide`). In particular the
 /// base-argument path is unknown until its need for a CPU fallback is known.
-#[derive(Clone, Copy)]
-enum DrawShPath { Card, Cpu, BaseInstance { fallback: bool } }
-
 #[derive(Clone, Copy)]
 struct SavedDrawSh([Option<(u32, u32)>; 2]);
 
 impl SavedDrawSh {
     fn for_member(path: Option<DrawShPath>, encoded: u32, instance_fallback: u32, words: [u32; 5]) -> Option<Self> {
-        let vertex = encoded & 0xffff;
-        let instance = match encoded >> 16 { 0 => instance_fallback, location => location };
-        let vertex = (vertex != 0).then_some((vertex, words[3]));
-        let instance = (instance != 0).then_some((instance, words[4]));
-        Some(Self(match path? {
-            DrawShPath::Card | DrawShPath::BaseInstance { fallback: false } => [None, None],
-            DrawShPath::Cpu => [vertex, instance],
-            DrawShPath::BaseInstance { fallback: true } => [None, instance],
-        }))
+        Some(Self(sh_writes(path?, encoded, instance_fallback, words)))
     }
+}
+
+/// The old arm's path predicates read live, in the order they test them.
+struct LiveSh<'a>(&'a Cp);
+
+impl ShSource for LiveSh<'_> {
+    #[inline(always)]
+    fn card_path(&self) -> bool { self.0.core2 || self.0.core2_rec }
+    #[inline(always)]
+    fn core2_rec(&self) -> bool { self.0.core2_rec }
+    #[inline(always)]
+    fn core2_ind(&self) -> bool { super::tune::core2_ind() != 0 }
+    #[inline(always)]
+    fn cpu_args_tune(&self) -> bool { super::tune::cpu_args_base() }
+    #[inline(always)]
+    fn capturing(&self) -> bool { super::capture::capturing() }
+    #[inline(always)]
+    fn args_check_on(&self) -> bool { super::verify::args_check_on() }
+    #[inline(always)]
+    fn drawring(&self) -> bool { super::drawring::on() }
+    #[inline(always)]
+    fn trace_args(&self) -> bool { super::exec::draw::trace_args_addr() != 0 }
+    #[inline(always)]
+    fn exec_failed(&self) -> bool { self.0.exec_failed }
+    #[inline(always)]
+    fn fe2_on(&self) -> bool { super::fe2::on() }
+    #[inline(always)]
+    fn exec_enabled(&self) -> bool { super::exec::enabled() }
+    #[inline(always)]
+    fn draw_parameters(&self) -> bool { super::vk::try_ctx().is_some_and(|c| c.draw_parameters) }
+    #[inline(always)]
+    fn cpu_args_program(&self) -> bool { super::shaders::cpu_args_program(super::shaders::ngg_addr(self.0)) }
+    #[inline(always)]
+    fn index(&self) -> (Option<u32>, u32, u64) { (self.0.index_size(), self.0.index_count, self.0.index_base) }
+}
+
+/// The native part's side of the claim: this recorder's executor and draw state.
+impl C3Port for Cp {
+    fn sh_globals(&mut self) -> ShGlobals {
+        let live = LiveSh(self);
+        ShGlobals {
+            card_path: live.card_path(), core2_rec: live.core2_rec(), core2_ind: live.core2_ind(),
+            cpu_args_tune: live.cpu_args_tune(), capturing: live.capturing(), args_check_on: live.args_check_on(),
+            drawring: live.drawring(), trace_args: live.trace_args(), exec_failed: live.exec_failed(),
+            fe2_on: live.fe2_on(), exec_enabled: live.exec_enabled(), draw_parameters: live.draw_parameters(),
+        }
+    }
+
+    fn live_location(&mut self, at: u64) -> u32 {
+        // The DRAW packet's second payload word: BASE_VTX_LOC [15:0], START_INST_LOC [31:16].
+        if valid(at + 8, 4) { unsafe { rd32(at + 8) } } else { u32::MAX }
+    }
+
+    fn claim_rendering(&mut self, uses: &NativeUses<'_>, writes: [bool; 2]) -> Result<Claimed, Stopped> {
+        let Some(mut exec) = self.exec.take() else { return Err(Stopped::Refused(Refusal::Target)) };
+        let claimed = exec.claim_native_rendering(self, uses, writes);
+        self.exec = Some(exec);
+        claimed
+    }
+
+    fn identity(&mut self) -> Identity {
+        self.exec.as_ref().map_or(Identity { batch: 0, command_buffer: 0, rendering: 0, target: 0 }, |exec| exec.native_identity())
+    }
+
+    fn apply_sh(&mut self, writes: [Option<(u32, u32)>; 2]) { self.apply_c3_sh(SavedDrawSh(writes)); }
+
+    fn issue(&mut self, writes: [bool; 2], record: &mut dyn FnMut(ash::vk::CommandBuffer),
+        attach: &mut dyn FnMut(&mut Option<super::native_pass::witness::Batch>),
+    ) {
+        if let Some(exec) = self.exec.as_mut() { exec.issue_native_member(writes, record, attach); }
+    }
+
+    fn close_graphics(&mut self) { self.close_c3_graphics(); }
 }
 
 /// A command the scan ahead saw: its packet address and the preparations
@@ -8941,16 +9006,10 @@ impl Cp {
     /// cpu_args_base`): no base-vertex word, a start-instance word among the
     /// vertex stage's user data, draw parameters, a vertex program not known
     /// to need the word on the CPU; not while a frame is captured.
+    #[inline]
     fn cpu_args_base_ok(&self, vtx_loc: u32, inst_loc: u32) -> bool {
-        const GS_USER_DATA: u32 = 0x8C;
-        super::tune::cpu_args_base()
-            && vtx_loc == 0
-            && (GS_USER_DATA..GS_USER_DATA + 32).contains(&inst_loc)
-            && !self.exec_failed
-            && !super::capture::capturing()
-            && super::exec::enabled()
-            && super::vk::try_ctx().is_some_and(|c| c.draw_parameters)
-            && !super::shaders::cpu_args_program(super::shaders::ngg_addr(self))
+        // (The predicate is `part::base_ok`, shared with the native preflight.)
+        base_ok(&LiveSh(self), vtx_loc, inst_loc)
     }
 
     /// Restore CP draw state after a native prefix in this command buffer.
@@ -10405,17 +10464,18 @@ impl Cp {
                 DRAWS.fetch_add(1, Ordering::Relaxed);
                 super::native_pass::span::count_decoded(at, n + 1, true);
                 if super::native_pass::span::fault_skip(at, n + 1) {
-                    if c2_end != 0 && c2_end != u64::MAX { super::native_pass::packet::c3_skipped(); }
+                    if c2_end != 0 && c2_end != u64::MAX { super::native_pass::packet::c3_skipped(self); }
                     return Flow::Next;
                 }
                 // A replay finder has already poisoned the original proof window.
                 if c2_end == u64::MAX { return Flow::Next; }
                 if c2_end != 0 {
                     use super::native_pass::direct::part::RuntimeRoute;
-                    match super::native_pass::packet::issue_native(at, c2_end, !self.main_gfx, self.chunk_cmds == 0) {
+                    match super::native_pass::packet::issue_native(at, c2_end, !self.main_gfx, (self.chunk_cmds == 0, self as &mut dyn C3Port)) {
                         RuntimeRoute::Old => {}
                         RuntimeRoute::Issued => {
                             super::native_pass::packet::c2_given_up();
+                            self.split_if_due();
                             return Flow::Next;
                         }
                         _ => return Flow::Next,
@@ -13265,39 +13325,10 @@ impl Cp {
     /// draw's records (`bytes` from `rec`, in the mirror) and its index buffer. Ok: the index
     /// size (0 for a non-indexed draw). Err: the sub-reason of an IndCpu give-back, nothing
     /// read; `usize::MAX`: the card path is not on.
+    #[inline]
     fn ind_card_check(&self, indexed: bool, vtx_loc: u32, inst_loc: u32, rec: u64, bytes: u64) -> Result<u32, usize> {
-        use super::core2::ind::{S_8BIT, S_DIAG, S_INDEX0, S_SGPR, S_SPAN, S_UNSUPPORTED};
-        const GS_USER_DATA: u32 = 0x8C;
-        // (A recorder takes the card path under the rule the committer does: the walk plans these
-        // draws as read on the card, so a recorder's register state must agree.)
-        if !(self.core2 || self.core2_rec) || super::tune::core2_ind() == 0 {
-            return Err(usize::MAX);
-        }
-        let inside = |a: u64, n: u64| a >= super::resident::MIRROR_BASE && a.saturating_add(n) <= super::resident::MIRROR_END;
-        if super::capture::capturing() || super::verify::args_check_on() || super::drawring::on() || super::exec::draw::trace_args_addr() != 0 {
-            return Err(S_DIAG);
-        }
-        let mut sz = 0;
-        if indexed {
-            let Some(s) = self.index_size() else { return Err(S_8BIT) };
-            if self.index_count == 0 {
-                return Err(S_INDEX0);
-            }
-            if !inside(self.index_base, self.index_count as u64 * s as u64) {
-                return Err(S_SPAN);
-            }
-            sz = s;
-        }
-        if !inside(rec, bytes) {
-            return Err(S_SPAN);
-        }
-        if !(vtx_loc == 0 && (inst_loc == 0 || (GS_USER_DATA..GS_USER_DATA + 32).contains(&inst_loc))) {
-            return Err(S_SGPR);
-        }
-        if self.exec_failed || !super::fe2::on() || !super::exec::enabled() || !super::vk::try_ctx().is_some_and(|c| c.draw_parameters) || super::shaders::cpu_args_program(super::shaders::ngg_addr(self)) {
-            return Err(S_UNSUPPORTED);
-        }
-        Ok(sz)
+        // (The predicate is `part::card_check`, shared with the native preflight.)
+        card_check(&LiveSh(self), indexed, vtx_loc, inst_loc, rec, bytes)
     }
 
     /// A recorder's indirect draw the card path refused (any reason): the piece is given back at it.
@@ -13751,6 +13782,98 @@ mod tests {
         assert!(!native.repeat_ok && native.ctx_dirty && native.ps_dirty);
         assert_eq!((native.same_run, native.last_draw_progs), (0, (0, 0, 0)));
         assert!(chunk_states_equal(&native.chunk_state(), &old.chunk_state(), &[]));
+    }
+
+    /// Each path of the old indirect DRAW arm's SH decision, from sealed data: the action it saves,
+    /// applied to a Cp, leaves the SH registers, split snapshot and export snapshot the old arm leaves.
+    #[test]
+    fn native_pass_c3_sh_action_matches_old_arm() {
+        use crate::gpu::native_pass::direct::part::{ProgramFacts, ShMember, ShStop, sh_decide};
+        use crate::gpu::resident::MIRROR_BASE;
+        let words = [4, 2, 3, -7i32 as u32, 0x23abb];
+        let on = ShGlobals { card_path: true, core2_ind: true, cpu_args_tune: true, fe2_on: true, exec_enabled: true, draw_parameters: true, ..Default::default() };
+        let off = ShGlobals { card_path: false, ..on };
+        let facts = |cpu_args, uses_base_word| ProgramFacts { cpu_args, uses_base_word };
+        let member = |inst_loc, bits, count, index_base| ShMember { record: words, rec_addr: MIRROR_BASE + 0x1000, index: (index_base, count, bits), inst_loc };
+        let (mirror, outside) = (MIRROR_BASE + 0x2000, 0x1000);
+        type Decided = Result<[Option<(u32, u32)>; 2], ShStop>;
+        let cases: Vec<(&str, ShGlobals, ProgramFacts, ShMember, Decided)> = vec![
+            ("card", on, facts(Some(false), None), member(0x90, 16, 100, mirror), Ok([None, None])),
+            ("card, program unknown", on, ProgramFacts::UNKNOWN, member(0x90, 16, 100, mirror), Err(ShStop::Unknown)),
+            ("card refused by a cpu-args program: the CPU writes", on, facts(Some(true), None), member(0x90, 16, 100, mirror), Ok([None, Some((0x90, words[4]))])),
+            ("a recorder stops on a refused card draw", ShGlobals { core2_rec: true, ..on }, facts(Some(true), None), member(0x90, 16, 100, mirror), Err(ShStop::Unknown)),
+            ("base instance, no fallback", off, facts(Some(false), Some(false)), member(0x90, 16, 100, mirror), Ok([None, None])),
+            ("base instance, fallback", off, facts(Some(false), Some(true)), member(0x90, 16, 100, mirror), Err(ShStop::Unknown)),
+            ("base instance, word use unknown", off, facts(Some(false), None), member(0x90, 16, 100, mirror), Err(ShStop::Unknown)),
+            ("cpu, base tune off", ShGlobals { cpu_args_tune: false, ..off }, ProgramFacts::UNKNOWN, member(0x91, 16, 100, mirror), Ok([None, Some((0x91, words[4]))])),
+            ("cpu, no instance location", ShGlobals { cpu_args_tune: false, ..off }, ProgramFacts::UNKNOWN, member(0, 16, 100, mirror), Ok([None, None])),
+            ("cpu, location out of range", off, ProgramFacts::UNKNOWN, member(0xb0, 16, 100, mirror), Ok([None, Some((0xb0, words[4]))])),
+            ("cpu, capturing", ShGlobals { capturing: true, ..on }, ProgramFacts::UNKNOWN, member(0x90, 16, 100, mirror), Ok([None, Some((0x90, words[4]))])),
+            ("cpu, index outside the mirror", on, facts(Some(false), Some(false)), member(0x90, 16, 100, outside), Ok([None, None])),
+            ("8-bit index", off, ProgramFacts::UNKNOWN, member(0x90, 8, 100, mirror), Err(ShStop::IndexBounds)),
+            ("past the buffer", off, ProgramFacts::UNKNOWN, member(0x90, 16, 6, mirror), Err(ShStop::IndexBounds)),
+        ];
+        let mut old = Cp::new("c3-old-arm-fixture", false);
+        let mut native = Cp::new("c3-native-arm-fixture", false);
+        for (name, globals, facts, member, expected) in cases {
+            let decided = sh_decide(&globals, facts, &member);
+            assert_eq!(decided, expected, "{name}");
+            let Ok(action) = decided else { continue };
+            // The old arm writes the location registers its CPU path names, nothing else.
+            for (location, value) in action.into_iter().flatten() { old.set_reg(Space::Sh, location, value); }
+            native.apply_c3_sh(SavedDrawSh(action));
+            let split = native.chunk_state();
+            assert!(chunk_states_equal(&split, &old.chunk_state(), &[]), "{name}");
+            let mut adopted = Cp::new("c3-adopt-arm-fixture", false);
+            adopted.set_chunk_state(&split);
+            assert!(chunk_states_equal(&adopted.chunk_state(), &old.chunk_state(), &[]), "{name}");
+        }
+    }
+
+    /// The native decision and the old arm's live predicates are one source: on a Cp, for every
+    /// location and index state, the decision from sealed data equals what the old arm's own
+    /// predicates give when read live.
+    #[test]
+    fn native_pass_c3_sh_decision_agrees_with_the_live_predicates() {
+        use crate::gpu::native_pass::direct::part::{ProgramFacts, ShMember, ShStop, sh_decide, sh_writes};
+        use crate::gpu::resident::MIRROR_BASE;
+        let words = [4, 2, 3, -7i32 as u32, 0x23abb];
+        let mut cp = Cp::new("c3-live-predicates-fixture", false);
+        cp.index_base = MIRROR_BASE + 0x2000;
+        for (index_type, index_count) in [(0, 100), (1, 100), (2, 100), (0, 6), (1, 0)] {
+            cp.set_reg(Space::Uc, crate::hle::libs::agc_cmd::REG_VGT_INDEX_TYPE, index_type);
+            cp.index_count = index_count;
+            for inst_loc in [0, 0x8c, 0x90, 0xab, 0xac] {
+                let member = ShMember { record: words, rec_addr: MIRROR_BASE + 0x1000,
+                    index: (cp.index_base, index_count, 8 * cp.index_size().unwrap_or(1)), inst_loc };
+                let program = crate::gpu::shaders::cpu_args_program(crate::gpu::shaders::ngg_addr(&cp));
+                let globals = C3Port::sh_globals(&mut cp);
+                let decided = sh_decide(&globals, ProgramFacts { cpu_args: Some(program), uses_base_word: Some(false) }, &member);
+                let live = if cp.ind_card_check(true, 0, inst_loc, member.rec_addr, 20).is_ok() {
+                    Ok([None, None])
+                } else if cp.core2_rec && globals.core2_ind {
+                    Err(ShStop::Unknown)
+                } else if cp.index_args_past(&words) || cp.index_size().is_none() {
+                    Err(ShStop::IndexBounds)
+                } else if cp.cpu_args_base_ok(0, inst_loc) {
+                    Ok([None, None])
+                } else {
+                    Ok(sh_writes(DrawShPath::Cpu, 0, inst_loc, words))
+                };
+                assert_eq!(decided, live, "index type {index_type} count {index_count} location {inst_loc:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn native_pass_c3_issue_records_through_cmd_and_keeps_last_draw_end() {
+        let (_, rest) = include_str!("exec.rs").split_once("    pub(super) fn issue_c3_indexed(").unwrap();
+        let body = rest.lines().take_while(|line| *line != "    }").collect::<Vec<_>>().join("\n");
+        assert!(body.contains("record(self.cmd())"), "the native issue must take its command buffer through cmd()");
+        assert!(!body.contains("last_draw_end"), "the native issue must leave last_draw_end as the old draw left it");
+        let (_, rest) = include_str!("exec.rs").split_once("    pub(super) fn invalidate_c3_graphics(").unwrap();
+        let body = rest.lines().take_while(|line| *line != "    }").collect::<Vec<_>>().join("\n");
+        assert!(!body.contains("self.cmd()") && !body.contains("cmd_uses"), "the close records no command");
     }
 
     #[test]

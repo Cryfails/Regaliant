@@ -8,11 +8,13 @@ use ash::vk;
 use super::{counts::{C2Phase, C2Price}, record::{COLOR_SLOTS, DrawWords, Family}};
 use crate::gpu::vk::defer::{self, RoomError, RoomSnap};
 
+pub(in crate::gpu::native_pass) use super::draw::Draw;
+
 macro_rules! refusals {
     ($($variant:ident => $name:literal),+ $(,)?) => {
         #[derive(Clone, Copy, Debug, Eq, PartialEq)]
         #[repr(usize)]
-        pub(in crate::gpu::native_pass) enum Refusal { $($variant),+ }
+        pub(in crate::gpu) enum Refusal { $($variant),+ }
         impl Refusal {
             pub(in crate::gpu::native_pass) const ALL: &[Self] = &[$(Self::$variant),+];
             pub(in crate::gpu::native_pass) const fn name(self) -> &'static str {
@@ -40,6 +42,7 @@ refusals! {
     DeferRoomShort => "defer_room_short", RoomUnknownP3 => "room_unknown_p3", RoomBatchChanged => "room_batch_changed",
     RoomCbChanged => "room_cb_changed", RoomRenderingChanged => "room_rendering_changed",
     RoomHandlesChanged => "room_handles_changed", RoomGrew => "room_grew",
+    ShActionUnknown => "sh_action_unknown", ShActionDiffers => "sh_action_differs", PartExtended => "part_extended",
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -80,7 +83,7 @@ const _: () = {
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::gpu::native_pass) struct Identity {
+pub(in crate::gpu) struct Identity {
     pub batch: u64,
     pub command_buffer: u64,
     pub rendering: u64,
@@ -108,7 +111,8 @@ pub(in crate::gpu::native_pass) enum Preflight<R> {
     GiveBack,
 }
 
-pub(in crate::gpu::native_pass) enum Stopped { Refused(Refusal), GiveBack }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::gpu) enum Stopped { Refused(Refusal), GiveBack }
 
 /// Successful preparation carries the owner's reservation. Its drop releases
 /// the unused portion only. The owner retains the issued prefix in the batch.
@@ -163,7 +167,11 @@ impl<R: Held> Prepared<R> {
         recheck: impl FnOnce(&R) -> Result<(), Refusal>, claim: impl FnOnce() -> bool,
         emit: impl FnOnce(&mut R, super::draw::Draw, &mut C2Price),
     ) -> RuntimeRoute {
-        if tag != self.tag || !self.members.contains(&member) {
+        if tag != self.tag { return RuntimeRoute::Old; }
+        if !self.members.contains(&member) {
+            // A member past the part's end, after the recorder was extended: the part closes by
+            // name, once, and the member is old.
+            if member >= self.members.end && self.closed.is_none() { self.closed = Some(Refusal::PartExtended); }
             return RuntimeRoute::Old;
         }
         if let Some(last) = self.last {
@@ -196,6 +204,230 @@ impl<R: Held> Prepared<R> {
         self.reported = self.closed.is_some();
         self.closed
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// P7: the old indirect DRAW arm's SH decision, written once for both paths. The old arm (cp.rs)
+// reads these inputs live and in order; the native preflight reads a snapshot of them and the
+// sealed walk's own words, and must reach the same answer without touching the CP.
+
+/// How the old DRAW_INDEX_INDIRECT arm hands the base vertex and start instance to the shader.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::gpu) enum DrawShPath { Card, Cpu, BaseInstance { fallback: bool } }
+
+/// The first user-data SH register of the geometry stage.
+pub(in crate::gpu) const GS_USER_DATA: u32 = 0x8C;
+
+/// What `path` leaves in the CP's SH registers, as `[vertex, instance]` (register, value). The
+/// packet's location word `encoded` is BASE_VTX_LOC [15:0] and START_INST_LOC [31:16].
+pub(in crate::gpu) fn sh_writes(
+    path: DrawShPath, encoded: u32, instance_fallback: u32, words: [u32; 5],
+) -> [Option<(u32, u32)>; 2] {
+    let vertex = encoded & 0xffff;
+    let instance = match encoded >> 16 { 0 => instance_fallback, location => location };
+    let vertex = (vertex != 0).then_some((vertex, words[3]));
+    let instance = (instance != 0).then_some((instance, words[4]));
+    match path {
+        DrawShPath::Card | DrawShPath::BaseInstance { fallback: false } => [None, None],
+        DrawShPath::Cpu => [vertex, instance],
+        DrawShPath::BaseInstance { fallback: true } => [None, instance],
+    }
+}
+
+/// The inputs of the old arm's two path predicates. Each is one read, taken in the order the
+/// predicates test it, so the live source costs what the old code cost.
+pub(in crate::gpu) trait ShSource {
+    /// A core2 committer or recorder (`tune core2_ind` aside).
+    fn card_path(&self) -> bool;
+    fn core2_rec(&self) -> bool;
+    /// `tune core2_ind` is not 0.
+    fn core2_ind(&self) -> bool;
+    /// `tune cpu_args_base`.
+    fn cpu_args_tune(&self) -> bool;
+    fn capturing(&self) -> bool;
+    fn args_check_on(&self) -> bool;
+    fn drawring(&self) -> bool;
+    fn trace_args(&self) -> bool;
+    fn exec_failed(&self) -> bool;
+    fn fe2_on(&self) -> bool;
+    fn exec_enabled(&self) -> bool;
+    fn draw_parameters(&self) -> bool;
+    /// The bound vertex program is known to need the CPU's argument words (a program lookup).
+    fn cpu_args_program(&self) -> bool;
+    /// The bound index buffer: (element size, INDEX_BUFFER_SIZE in indices, base address).
+    fn index(&self) -> (Option<u32>, u32, u64);
+}
+
+/// Whether the core2 card can read an indirect draw's records (`bytes` from `rec`) and its index
+/// buffer. Ok: the index size (0 for a non-indexed draw). Err: the sub-reason of an IndCpu
+/// give-back, nothing read; `usize::MAX`: the card path is not on.
+#[inline(always)]
+pub(in crate::gpu) fn card_check(
+    s: &impl ShSource, indexed: bool, vtx_loc: u32, inst_loc: u32, rec: u64, bytes: u64,
+) -> Result<u32, usize> {
+    use crate::gpu::core2::ind::{S_8BIT, S_DIAG, S_INDEX0, S_SGPR, S_SPAN, S_UNSUPPORTED};
+    use crate::gpu::resident::{MIRROR_BASE, MIRROR_END};
+    // (A recorder takes the card path under the rule the committer does: the walk plans these
+    // draws as read on the card, so a recorder's register state must agree.)
+    if !s.card_path() || !s.core2_ind() {
+        return Err(usize::MAX);
+    }
+    let inside = |a: u64, n: u64| a >= MIRROR_BASE && a.saturating_add(n) <= MIRROR_END;
+    if s.capturing() || s.args_check_on() || s.drawring() || s.trace_args() {
+        return Err(S_DIAG);
+    }
+    let mut sz = 0;
+    if indexed {
+        let (size, count, base) = s.index();
+        let Some(width) = size else { return Err(S_8BIT) };
+        if count == 0 {
+            return Err(S_INDEX0);
+        }
+        if !inside(base, count as u64 * width as u64) {
+            return Err(S_SPAN);
+        }
+        sz = width;
+    }
+    if !inside(rec, bytes) {
+        return Err(S_SPAN);
+    }
+    if !(vtx_loc == 0 && (inst_loc == 0 || (GS_USER_DATA..GS_USER_DATA + 32).contains(&inst_loc))) {
+        return Err(S_SGPR);
+    }
+    if s.exec_failed() || !s.fe2_on() || !s.exec_enabled() || !s.draw_parameters() || s.cpu_args_program() {
+        return Err(S_UNSUPPORTED);
+    }
+    Ok(sz)
+}
+
+/// Whether an indexed indirect draw whose arguments the CPU reads hands the start instance over
+/// as Vulkan's first instance (`tune cpu_args_base`).
+#[inline(always)]
+pub(in crate::gpu) fn base_ok(s: &impl ShSource, vtx_loc: u32, inst_loc: u32) -> bool {
+    s.cpu_args_tune()
+        && vtx_loc == 0
+        && (GS_USER_DATA..GS_USER_DATA + 32).contains(&inst_loc)
+        && !s.exec_failed()
+        && !s.capturing()
+        && s.exec_enabled()
+        && s.draw_parameters()
+        && !s.cpu_args_program()
+}
+
+/// One read of every global the two predicates test, taken once for a part.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(in crate::gpu) struct ShGlobals {
+    pub card_path: bool,
+    pub core2_rec: bool,
+    pub core2_ind: bool,
+    pub cpu_args_tune: bool,
+    pub capturing: bool,
+    pub args_check_on: bool,
+    pub drawring: bool,
+    pub trace_args: bool,
+    pub exec_failed: bool,
+    pub fe2_on: bool,
+    pub exec_enabled: bool,
+    pub draw_parameters: bool,
+}
+
+/// What P3's program interface proves about a run's programs. `None`: not proved.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(in crate::gpu) struct ProgramFacts {
+    /// `shaders::cpu_args_program` of the vertex program.
+    pub cpu_args: Option<bool>,
+    /// The vertex program uses its base-instance user word (the draw returns `NEEDS_CPU_ARGS`).
+    pub uses_base_word: Option<bool>,
+}
+
+impl ProgramFacts {
+    pub(in crate::gpu) const UNKNOWN: Self = Self { cpu_args: None, uses_base_word: None };
+}
+
+/// A member as the sealed walk holds it. The packet's location word is assumed 0 (Agc names no
+/// locations); the live word is compared at the claim.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::gpu) struct ShMember {
+    pub record: [u32; 5],
+    pub rec_addr: u64,
+    /// (index base, INDEX_BUFFER_SIZE, bits per index)
+    pub index: (u64, u32, u32),
+    /// The vertex stage's instance-offset location, as the old arm resolves it.
+    pub inst_loc: u32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::gpu) enum ShStop {
+    /// The path is not proved: a program fact is missing, the path is a fallback, or a core2
+    /// recorder would stop on a refused card check.
+    Unknown,
+    /// The record runs past its index buffer, or there is no index size: the old arm drops it.
+    IndexBounds,
+}
+
+struct Frozen<'a> {
+    g: &'a ShGlobals,
+    facts: ProgramFacts,
+    index: (Option<u32>, u32, u64),
+    unknown: std::cell::Cell<bool>,
+}
+
+impl ShSource for Frozen<'_> {
+    fn card_path(&self) -> bool { self.g.card_path }
+    fn core2_rec(&self) -> bool { self.g.core2_rec }
+    fn core2_ind(&self) -> bool { self.g.core2_ind }
+    fn cpu_args_tune(&self) -> bool { self.g.cpu_args_tune }
+    fn capturing(&self) -> bool { self.g.capturing }
+    fn args_check_on(&self) -> bool { self.g.args_check_on }
+    fn drawring(&self) -> bool { self.g.drawring }
+    fn trace_args(&self) -> bool { self.g.trace_args }
+    fn exec_failed(&self) -> bool { self.g.exec_failed }
+    fn fe2_on(&self) -> bool { self.g.fe2_on }
+    fn exec_enabled(&self) -> bool { self.g.exec_enabled }
+    fn draw_parameters(&self) -> bool { self.g.draw_parameters }
+    fn cpu_args_program(&self) -> bool {
+        self.facts.cpu_args.unwrap_or_else(|| {
+            self.unknown.set(true);
+            false
+        })
+    }
+    fn index(&self) -> (Option<u32>, u32, u64) { self.index }
+}
+
+/// The SH writes the old arm would leave for `m`, decided from sealed data alone (no program
+/// lookup, no CP read), in the old arm's order:
+/// card, else CPU with the base-instance variant. Stops by name when the answer is not proved.
+pub(in crate::gpu) fn sh_decide(
+    g: &ShGlobals, facts: ProgramFacts, m: &ShMember,
+) -> Result<[Option<(u32, u32)>; 2], ShStop> {
+    let (base, count, bits) = m.index;
+    let size = match bits / 8 { 2 => Some(2), 4 => Some(4), _ => None };
+    let s = Frozen { g, facts, index: (size, count, base), unknown: std::cell::Cell::new(false) };
+    let card = card_check(&s, true, 0, m.inst_loc, m.rec_addr, 20);
+    if s.unknown.get() { return Err(ShStop::Unknown); }
+    let path = match card {
+        Ok(_) => DrawShPath::Card,
+        // A core2 recorder gives a refused card draw back by stopping its executor.
+        Err(_) if g.core2_rec && g.core2_ind => return Err(ShStop::Unknown),
+        Err(_) => {
+            let w = m.record;
+            if (count != 0 && w[2] as u64 + w[0] as u64 > count as u64) || size.is_none() {
+                return Err(ShStop::IndexBounds);
+            }
+            let ok = base_ok(&s, 0, m.inst_loc);
+            if s.unknown.get() { return Err(ShStop::Unknown); }
+            if !ok {
+                DrawShPath::Cpu
+            } else {
+                match facts.uses_base_word {
+                    Some(false) => DrawShPath::BaseInstance { fallback: false },
+                    // A draw that needs the CPU's word writes the location late: not decided here.
+                    _ => return Err(ShStop::Unknown),
+                }
+            }
+        }
+    };
+    Ok(sh_writes(path, 0, m.inst_loc, m.record))
 }
 
 /// Commands a native part of `members` members can record: the 72 of the
@@ -290,6 +522,47 @@ impl Room {
         }
         Ok(())
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// P7: the recorder's side of the native claim. cp.rs implements it over its executor.
+
+/// What the native draw samples: images of its programs, read as the rendering decision reads a
+/// draw's bound stages. A depth attachment it samples refuses the claim (`target_sampled`).
+#[derive(Clone, Copy, Debug, Default)]
+pub(in crate::gpu) struct NativeUses<'a> {
+    pub sampled: &'a [vk::Image],
+    /// Sampled through an R8_UINT view (the stencil aspect of a depth image).
+    pub stencil_views: &'a [vk::Image],
+    /// Guest ranges (address, bytes) its draws read through the CP, as the index buffers: an open
+    /// CP write that touches one ends the rendering instance first.
+    pub reads: &'a [(u64, u64)],
+}
+
+/// The rendering instance a part claimed: its identity, and whether the claim began it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::gpu) struct Claimed {
+    pub identity: Identity,
+    pub begun: bool,
+}
+
+pub(in crate::gpu) trait C3Port {
+    /// The globals of the old arm's path predicates, read now.
+    fn sh_globals(&mut self) -> ShGlobals;
+    /// The location word (BASE_VTX_LOC, START_INST_LOC) of the DRAW packet at `at`.
+    fn live_location(&mut self, at: u64) -> u32;
+    /// Takes the rendering instance for a depth-only native draw with these per-aspect writes.
+    fn claim_rendering(&mut self, uses: &NativeUses<'_>, writes: [bool; 2]) -> Result<Claimed, Stopped>;
+    /// Batch, command buffer, rendering instance and target as they stand now.
+    fn identity(&mut self) -> Identity;
+    /// The SH writes the old arm would have left, after the member's claim.
+    fn apply_sh(&mut self, writes: [Option<(u32, u32)>; 2]);
+    /// Records one member through the executor's command buffer, with its depth and stencil
+    /// writes, then lets `attach` hand its settlement receipt to the witness batch.
+    fn issue(&mut self, writes: [bool; 2], record: &mut dyn FnMut(vk::CommandBuffer),
+        attach: &mut dyn FnMut(&mut Option<crate::gpu::native_pass::witness::Batch>));
+    /// Restores the CP's and the executor's draw state after an issued prefix. Records nothing.
+    fn close_graphics(&mut self);
 }
 
 /// Header field 6 and live SH registers are refusal witnesses. The selected
@@ -471,6 +744,24 @@ mod tests {
         assert_eq!(witnessed_slot_bytes(1, 0x2ac, 8), Err(Refusal::BindUnwitnessed));
         assert_eq!(witnessed_slot_bytes(8, 0x2cc, 4), Ok(()));
         assert_eq!(witnessed_slot_bytes(8, 0x2d0, 4), Err(Refusal::BindUnwitnessed));
+    }
+
+    #[test]
+    fn p7_a_member_past_the_end_closes_the_part_by_name_once() {
+        let Preflight::Prepared(mut prepared) = preflight(TAG, 5..7, BATCH, CLEAR, || Ok((BATCH, Some(())))) else { panic!() };
+        let mut price = C2Price::new(false);
+        assert_eq!(prepared.issue(TAG, 5, DRAW, &mut price, |_| Ok(()), || true, |_, _, _| ()), RuntimeRoute::Issued);
+        assert_eq!(prepared.early_close(), None);
+        // The recorder was extended: member 7 is past the part. It is old, and nothing is claimed or rechecked.
+        assert_eq!(prepared.issue(TAG, 7, DRAW, &mut price, |_| panic!("rechecked"), || panic!("claimed"), |_, _, _| panic!("emitted")),
+            RuntimeRoute::Old);
+        assert_eq!(prepared.early_close(), Some(Refusal::PartExtended));
+        assert_eq!(prepared.early_close(), None, "close is reported once");
+        // A member before the part, or of another recording, closes nothing.
+        let Preflight::Prepared(mut other) = preflight(TAG, 5..7, BATCH, CLEAR, || Ok((BATCH, Some(())))) else { panic!() };
+        assert_eq!(other.issue(TAG, 4, DRAW, &mut price, |_| panic!(), || panic!(), |_, _, _| panic!()), RuntimeRoute::Old);
+        assert_eq!(other.issue(Tag { recording: 13, ..TAG }, 8, DRAW, &mut price, |_| panic!(), || panic!(), |_, _, _| panic!()), RuntimeRoute::Old);
+        assert_eq!(other.early_close(), None);
     }
 
     const CBS: [u64; 2] = [0x61, 0x62];

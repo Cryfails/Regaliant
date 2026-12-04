@@ -179,6 +179,12 @@ pub(super) struct Local {
     pub(super) old_entries: u64,
     pub(super) stops: u64,
     pub(super) skipped: u64,
+    /// Native members whose SH action wrote a register, parts' issued prefixes closed, and rendering
+    /// instances a native part began or reused (P7).
+    pub(super) sh_restores: u64,
+    pub(super) binds_invalidated: u64,
+    pub(super) rendering_begun: u64,
+    pub(super) rendering_reused: u64,
     pub(super) costs: [[u64; 2]; 4],
 }
 
@@ -219,6 +225,10 @@ pub(in crate::gpu::native_pass) struct Score {
     old_entries: AtomicU64,
     old_stops: AtomicU64,
     skipped: AtomicU64,
+    sh_restores: AtomicU64,
+    binds_invalidated: AtomicU64,
+    rendering_begun: AtomicU64,
+    rendering_reused: AtomicU64,
     native_parts: AtomicU64,
     members_native: AtomicU64,
     members_old: AtomicU64,
@@ -240,7 +250,8 @@ impl Score {
         Self { epoch, mode, stop_trace: None, opening: c2w::Totals::new(), accepted: Default::default(),
             reasons: [const { [const { AtomicU64::new(0) }; 3] }; REASON_COUNT],
             opcodes: [const { AtomicU64::new(0) }; 256], cost: Default::default(),
-            old_entries: 0.into(), old_stops: 0.into(), skipped: 0.into(), native_parts: 0.into(),
+            old_entries: 0.into(), old_stops: 0.into(), skipped: 0.into(), sh_restores: 0.into(), binds_invalidated: 0.into(),
+            rendering_begun: 0.into(), rendering_reused: 0.into(), native_parts: 0.into(),
             members_native: 0.into(), members_old: 0.into(), clears: 0.into(), mixed: 0.into(),
             owned_unexecuted: 0.into(), replay: 0.into(), both: 0.into(), old_draw_in_owned: 0.into(),
             old_draw_after_discard: 0.into(), pending: 0.into(), attempts: 0.into(), lost: 0.into(), pending_high: 0.into() }
@@ -301,6 +312,11 @@ impl Score {
         self.old_entries.fetch_add(local.old_entries, Relaxed);
         self.old_stops.fetch_add(local.stops, Relaxed);
         self.skipped.fetch_add(local.skipped, Relaxed);
+        for (total, count) in [&self.sh_restores, &self.binds_invalidated, &self.rendering_begun, &self.rendering_reused]
+            .into_iter().zip([local.sh_restores, local.binds_invalidated, local.rendering_begun, local.rendering_reused])
+        {
+            if count != 0 { total.fetch_add(count, Relaxed); }
+        }
         for (phase, [hits, ticks]) in local.costs.into_iter().enumerate() { self.cost(phase, hits, ticks); }
     }
 
@@ -556,12 +572,14 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, flips: us
     let stops = load(&score.old_stops);
     let clears = load(&score.clears);
     let skipped = load(&score.skipped);
+    let [sh_restores, binds_invalidated, rendering_begun, rendering_reused] =
+        [&score.sh_restores, &score.binds_invalidated, &score.rendering_begun, &score.rendering_reused].map(load);
     let matched = load(&pool.totals.reach.hit);
     let worker = load(&pool.totals.reach.hit_on_worker_cp);
     let main = matched.saturating_sub(worker);
     let main_walk = load(&pool.totals.parts[12]);
     let kept = native + old;
-    let _ = writeln!(out, "NPASS C3 label={label} view={view} accepted_walks={accepted} candidate_walks={candidate} legacy_walks={legacy} native_parts={native_parts} refused_parts={refused} mixed_walks={mixed} members_native={native} members_old={old} members_kept={kept} matched_members={matched} worker_members={worker} main_cp_part_members={main} main_cp_walk_members={main_walk} owned_unexecuted={missed} replay_after_emit={replay} double_claims={both} old_draw_in_owned={dup_old} old_draw_after_discard={discarded_old} epoch_exempt=0 sh_restores=0 binds_invalidated=0 rendering_begun=0 rendering_reused=0 cp_packets_kept=1 old_arm_entries={old_entries} old_arm_stops={stops} old_clears_kept={clears} skipped={skipped} receipts_pending={pending} receipts_lost={lost}");
+    let _ = writeln!(out, "NPASS C3 label={label} view={view} accepted_walks={accepted} candidate_walks={candidate} legacy_walks={legacy} native_parts={native_parts} refused_parts={refused} mixed_walks={mixed} members_native={native} members_old={old} members_kept={kept} matched_members={matched} worker_members={worker} main_cp_part_members={main} main_cp_walk_members={main_walk} owned_unexecuted={missed} replay_after_emit={replay} double_claims={both} old_draw_in_owned={dup_old} old_draw_after_discard={discarded_old} epoch_exempt=0 sh_restores={sh_restores} binds_invalidated={binds_invalidated} rendering_begun={rendering_begun} rendering_reused={rendering_reused} cp_packets_kept=1 old_arm_entries={old_entries} old_arm_stops={stops} old_clears_kept={clears} skipped={skipped} receipts_pending={pending} receipts_lost={lost}");
     for (index, row) in score.reasons.iter().enumerate() {
         let reason = match index {
             STORE => "store_unformed".into(),

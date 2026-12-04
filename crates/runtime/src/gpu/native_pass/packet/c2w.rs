@@ -2,7 +2,11 @@
 
 use super::*;
 use crate::gpu::native_pass::direct::counts::{C2Phase, C2Price, C2Prices, C2Summary};
-use crate::gpu::native_pass::direct::{part::{self, Refusal, RuntimeRoute, Tag}, record::DrawWords};
+use crate::gpu::native_pass::direct::{
+    part::{self, C3Port, Draw, ClearState, NativeUses, Preflight, Prepared, ProgramFacts, Refusal, Room, RuntimeRoute, ShGlobals, ShMember, ShStop, Stopped, Tag},
+    record::{DrawWords, Family},
+};
+use crate::gpu::native_pass::witness::Batch as WitnessBatch;
 use crate::gpu::vk::defer;
 use std::ops::Range;
 
@@ -62,6 +66,50 @@ struct Row {
     first_rva: u32,
 }
 
+/// What P3 supplies for a part: its word need and the facts of its program interface that the P7
+/// steps read. No implementation exists before P3 (`plan_for` gives none), so in game a part that
+/// passes the SH step stops at the room step by name.
+pub(super) trait Plan {
+    /// Arena words the whole part needs.
+    fn words(&self) -> usize;
+    /// What P3 proves about the programs of member `ordinal`.
+    fn facts(&self, ordinal: usize) -> ProgramFacts;
+    /// Any resource of the part's programs is written (`c2:stage_writes`).
+    fn writes_resource(&self) -> bool;
+    /// What the part's draws sample and read, as the rendering decision asks about them.
+    fn uses(&self) -> NativeUses<'_>;
+    /// The batch's retained handles now.
+    fn handles(&self) -> u64;
+    /// Arena words the last `members_left` members still need.
+    fn words_left(&self, members_left: usize) -> usize;
+    /// Records one member through the executor's command buffer.
+    fn emit(&mut self, cb: ash::vk::CommandBuffer, draw: Draw);
+}
+
+/// P3's hook: the plan of a part, once its word need is known.
+fn plan_for(_part: &Part<'_>) -> Option<Box<dyn Plan>> { None }
+
+/// A native part that passed its preflight: the claimed prefix is closed once, by the first trigger.
+struct Active {
+    tag: Tag,
+    prepared: Prepared<Room>,
+    plan: Box<dyn Plan>,
+    globals: ShGlobals,
+    /// The depth and stencil writes of every member: the walk's preset (none in mode F).
+    writes: [bool; 2],
+    receipt: Arc<c3::NativePartReceipt>,
+    /// The part's ordinals and the next one to issue.
+    start: usize,
+    end: usize,
+    next: usize,
+    /// Opened at a worker recording's first command.
+    at_start: bool,
+    /// Members were issued since the last close.
+    dirty: bool,
+}
+
+enum Open { Opened, Refused(Refusal), GiveBack }
+
 pub(super) struct Local {
     recording: u64,
     decision: Option<(Tag, usize, Option<Refusal>, bool)>,
@@ -69,6 +117,10 @@ pub(super) struct Local {
     room: [u64; ROOM_SLOTS],
     closing: [[u64; CLOSE_CELLS]; Refusal::ALL.len()],
     price: C2Price,
+    active: Option<Active>,
+    /// The SH action of each member of the part being opened or issued, from its first ordinal.
+    /// Kept across parts: no allocation after warm-up.
+    sh: Vec<[Option<(u32, u32)>; 2]>,
     pub(super) c3: c3::Local,
 }
 
@@ -76,7 +128,175 @@ impl Local {
     pub(super) fn new() -> Self {
         Self { recording: RECORDINGS.fetch_add(1, Relaxed), decision: None,
             opening: [Row::default(); Refusal::ALL.len()], room: [0; ROOM_SLOTS],
-            closing: [[0; CLOSE_CELLS]; Refusal::ALL.len()], price: C2Price::new(true), c3: Default::default() }
+            closing: [[0; CLOSE_CELLS]; Refusal::ALL.len()], price: C2Price::new(true), active: None, sh: Vec::new(),
+            c3: Default::default() }
+    }
+
+    /// The SH decision of every member of a part, before the room step: from sealed data and one
+    /// snapshot of the old arm's globals (`part::sh_decide`), with no CP read and no program
+    /// lookup. The actions go to `self.sh`. A member it cannot decide refuses the part by name.
+    fn sh_stage(&mut self, g: &ShGlobals, plan: Option<&dyn Plan>, ordinals: Range<usize>,
+        member: impl Fn(usize) -> Result<ShMember, Refusal>,
+    ) -> Result<(), Refusal> {
+        self.sh.clear();
+        for ordinal in ordinals {
+            let facts = plan.map_or(ProgramFacts::UNKNOWN, |plan| plan.facts(ordinal));
+            match part::sh_decide(g, facts, &member(ordinal)?) {
+                Ok(action) => self.sh.push(action),
+                Err(ShStop::Unknown) => return Err(Refusal::ShActionUnknown),
+                Err(ShStop::IndexBounds) => return Err(Refusal::IndexBounds),
+            }
+        }
+        Ok(())
+    }
+
+    /// Opens a part: the SH step, then the room step. Before P3 (`plan` none) every part that passes
+    /// the SH step is refused at the room step by name.
+    fn open_native(&mut self, port: &mut dyn C3Port, tag: Tag, family: Family, ordinals: Range<usize>,
+        member: impl Fn(usize) -> Result<ShMember, Refusal>, plan: Option<Box<dyn Plan>>, writes: [bool; 2], at_start: bool,
+    ) -> Open {
+        let t0 = crate::gpu::flightrec::now();
+        let globals = port.sh_globals();
+        if let Err(reason) = self.sh_stage(&globals, plan.as_deref(), ordinals.clone(), member) {
+            return Open::Refused(reason);
+        }
+        let Some(plan) = plan else { return Open::Refused(self.room_decision(ordinals.len())) };
+        self.price.note(C2Phase::Preflight, crate::gpu::flightrec::now().saturating_sub(t0));
+        self.claim_part(port, tag, family, ordinals, plan, globals, writes, at_start)
+    }
+
+    /// The steps that need P3's plan, in order: no written resource, the rendering claim, then the
+    /// room reservation after the last step that can stop.
+    fn claim_part(&mut self, port: &mut dyn C3Port, tag: Tag, family: Family, ordinals: Range<usize>,
+        plan: Box<dyn Plan>, globals: ShGlobals, writes: [bool; 2], at_start: bool,
+    ) -> Open {
+        if plan.writes_resource() { return Open::Refused(Refusal::StageWrites); }
+        let claimed = match port.claim_rendering(&plan.uses(), writes) {
+            Ok(claimed) => claimed,
+            Err(Stopped::Refused(reason)) => return Open::Refused(reason),
+            Err(Stopped::GiveBack) => return Open::GiveBack,
+        };
+        if claimed.begun { self.c3.rendering_begun += 1 } else { self.c3.rendering_reused += 1 }
+        let (start, end, members) = (ordinals.start, ordinals.end, ordinals.len());
+        let (words, handles) = (plan.words(), plan.handles());
+        let reserved = &mut self.room[ROOM_RESERVED];
+        let result = part::preflight(tag, family, ordinals, claimed.identity,
+            ClearState { substitutes_draw: false, pending: false }, &mut self.price, |_| {
+                let room = Room::reserve(claimed.identity, handles, members, words).map_err(Stopped::Refused)?;
+                *reserved += 1;
+                Ok((port.identity(), Some(room)))
+            });
+        match result {
+            Preflight::Prepared(prepared) => {
+                self.active = Some(Active { tag, prepared, plan, globals, writes, receipt: Arc::new(c3::NativePartReceipt::new(tag)),
+                    start, end, next: start, at_start, dirty: false });
+                Open::Opened
+            }
+            Preflight::Refused(reason) => Open::Refused(reason),
+            Preflight::GiveBack => Open::GiveBack,
+        }
+    }
+
+    /// Restores the CP's and the executor's draw state after the active part's issued prefix, once
+    /// for each prefix. It records nothing, so it is safe after an executor stop.
+    fn close(&mut self, port: &mut dyn C3Port, active: &mut Active) {
+        if !std::mem::take(&mut active.dirty) { return; }
+        self.price.phase(C2Phase::Close, |_| port.close_graphics());
+        self.c3.binds_invalidated += 1;
+    }
+
+    /// The active part ends early by `reason`: counted once, its prefix closed, the rest old.
+    fn end_early(&mut self, port: &mut dyn C3Port, active: &mut Active, reason: Refusal, old: usize) {
+        if active.dirty { self.close_early(reason, active.at_start, old.max(1) as u64); }
+        self.close(port, active);
+    }
+
+    /// The recording left the active part's walk before its end: closes the prefix, drops the part.
+    fn retire(&mut self, port: &mut dyn C3Port, reason: Refusal) {
+        if let Some(mut active) = self.active.take() {
+            let old = active.end.saturating_sub(active.next);
+            self.end_early(port, &mut active, reason, old);
+        }
+    }
+
+    /// A draw of the active part's walk was skipped (a fault-skipped packet): the issued prefix is
+    /// closed, since the part may end here.
+    fn skip_close(&mut self, port: &mut dyn C3Port) {
+        if let Some(mut active) = self.active.take() {
+            self.close(port, &mut active);
+            self.active = Some(active);
+        }
+    }
+
+    /// One member of the active part. The order is the recheck (room, then the SH snapshot and the
+    /// live location word), the claim, the SH writes, the issue; then a close when the part is done
+    /// or this member ended it. `receipt` makes the member's settlement receipt after the claim.
+    fn issue_member(&mut self, port: &mut dyn C3Port, ordinal: usize, at: u64, words: Option<DrawWords>,
+        consumed: &AtomicU8, receipt: &mut dyn FnMut(&Arc<c3::NativePartReceipt>) -> Option<c3::Receipt>,
+    ) -> RuntimeRoute {
+        let Some(mut active) = self.active.take() else { return RuntimeRoute::Old };
+        let (tag, end) = (active.tag, active.end);
+        let words = match words {
+            Some(words) => words,
+            // A member of the part that cannot be settled: the part ends here, by name.
+            None if ordinal < end => {
+                self.end_early(port, &mut active, Refusal::MemberUnsettled, end.saturating_sub(ordinal));
+                self.active = Some(active);
+                return RuntimeRoute::Old;
+            }
+            // Past the part's end: the issue closes the part by name before it looks at the words.
+            None => DrawWords([0; 5]),
+        };
+        let sh = self.sh.get(ordinal.wrapping_sub(active.start)).copied().unwrap_or([None; 2]);
+        let (handles, words_left) = (active.plan.handles(), active.plan.words_left(end.saturating_sub(ordinal)));
+        let cell = std::cell::RefCell::new(&mut *port);
+        let Active { prepared, plan, globals, writes, receipt: part_receipt, .. } = &mut active;
+        let route = prepared.issue(tag, ordinal, words, &mut self.price,
+            |room| {
+                let mut port = cell.borrow_mut();
+                let live = part::Live { identity: port.identity(), handles, snap: defer::native_snapshot(), words_left };
+                room.hold(&live, end, ordinal)?;
+                if port.sh_globals() != *globals || port.live_location(at) != 0 { return Err(Refusal::ShActionDiffers); }
+                self.room[ROOM_HELD] += 1;
+                Ok(())
+            },
+            || claim_native(consumed),
+            |_, draw, _| {
+                let mut port = cell.borrow_mut();
+                if sh != [None; 2] { self.c3.sh_restores += 1; }
+                port.apply_sh(sh);
+                let mut made = receipt(part_receipt);
+                port.issue(*writes, &mut |cb| plan.emit(cb, draw),
+                    &mut |slot| if let Some(made) = made.take() { WitnessBatch::attach_c3(slot, made) });
+            });
+        drop(cell);
+        match route {
+            RuntimeRoute::Issued => {
+                active.next = ordinal + 1;
+                active.dirty = true;
+                if active.next >= end {
+                    self.close(port, &mut active);
+                    return route;
+                }
+            }
+            RuntimeRoute::Old => {
+                if let Some(reason) = active.prepared.early_close() {
+                    self.end_early(port, &mut active, reason, end.saturating_sub(ordinal));
+                }
+            }
+            RuntimeRoute::GiveBack | RuntimeRoute::ClaimLost => {}
+        }
+        self.active = Some(active);
+        route
+    }
+
+    /// The decision for a part to be given back is forgotten, so the retaking recorder decides afresh.
+    fn forget_decision(&mut self, tag: Tag) {
+        if self.decision.is_some_and(|(held, ..)| held.slot == tag.slot && held.serial == tag.serial) { self.decision = None; }
+    }
+
+    fn active_walk(&self, hint: DrawHint) -> bool {
+        self.active.as_ref().is_some_and(|active| active.tag.slot == hint.slot && active.tag.serial == hint.serial)
     }
 
     /// The room decision of a part that reached it: refused by name before P3, with the counts that size it.
@@ -273,7 +493,22 @@ fn render_inputs(out: &mut String, label: &str, view: Option<u32>, matched: u64)
     }
 }
 
-pub(in crate::gpu) fn issue_native(at: u64, to: u64, worker: bool, first_command: bool) -> RuntimeRoute {
+/// The fourth argument of `issue_native`: whether the draw is a worker recording's first command and
+/// the recorder's port. A bare flag has no port, so no part opens (the old-route fixtures use it).
+pub(in crate::gpu) trait Recorder<'a> {
+    fn parts(self) -> (bool, Option<&'a mut dyn C3Port>);
+}
+
+impl<'a> Recorder<'a> for bool {
+    fn parts(self) -> (bool, Option<&'a mut dyn C3Port>) { (self, None) }
+}
+
+impl<'a> Recorder<'a> for (bool, &'a mut dyn C3Port) {
+    fn parts(self) -> (bool, Option<&'a mut dyn C3Port>) { (self.0, Some(self.1)) }
+}
+
+pub(in crate::gpu) fn issue_native<'a>(at: u64, to: u64, worker: bool, command: impl Recorder<'a>) -> RuntimeRoute {
+    let (first_command, mut port) = command.parts();
     let Some(hint) = LOWER.with(|lower| lower.get().and_then(|draw| draw.draw_hint)) else { return RuntimeRoute::Old; };
     CURRENT.with_borrow_mut(|current| {
         if current.epoch != hint.epoch { return RuntimeRoute::Old; }
@@ -286,6 +521,11 @@ pub(in crate::gpu) fn issue_native(at: u64, to: u64, worker: bool, first_command
         let Some(origin) = &current.origin else { return RuntimeRoute::Old; };
         let Some(hit) = hinted_draw(origin, at, current.epoch, hint) else { return RuntimeRoute::Old; };
         let local = current.c2w.get_or_insert_with(|| Box::new(Local::new()));
+        if local.active.is_some() && let Some(port) = port.as_deref_mut() {
+            // A member of the open native part, or the recording has moved on and the prefix closes.
+            if local.active_walk(hint) { return local.issue_step(port, origin, &hit, hint, at, start); }
+            local.retire(port, Refusal::PartMoved);
+        }
         let Some(part) = Part::from_hit(&hit, local.recording, to) else {
             local.price.note(C2Phase::Preflight, crate::gpu::flightrec::now().saturating_sub(start));
             return RuntimeRoute::Old;
@@ -300,12 +540,73 @@ pub(in crate::gpu) fn issue_native(at: u64, to: u64, worker: bool, first_command
         // Until both, a readable worker part stays old by name.
         let reason = if !worker { Refusal::MainCp }
             else if part.member(part.ordinals.start).is_none() { Refusal::MemberUnsettled }
-            else { local.room_decision(part.ordinals.len()) };
+            else if let Some(port) = port.as_deref_mut() {
+                let mode = origin.batch.c3.as_ref().map_or(c3::Mode::Native, |score| score.mode);
+                let family = Family { rva: hit.walk.caller_rva, kind: 0, mask: 1, single_mask: true, draw_index: hit.walk.draw_index };
+                let member = |ordinal: usize| {
+                    let (member, run, words) = part.member(ordinal).ok_or(Refusal::MemberUnsettled)?;
+                    Ok(ShMember { record: words.0, rec_addr: sealed(member.base)?, index: sealed(run.index)?, inst_loc: sealed(run.instance)? })
+                };
+                match local.open_native(port, part.tag, family, part.ordinals.clone(), member, plan_for(&part),
+                    part_writes(hit.walk, mode), worker && first_command)
+                {
+                    Open::Opened => {
+                        local.decision = None;
+                        return local.issue_step(port, origin, &hit, hint, at, start);
+                    }
+                    Open::GiveBack => {
+                        local.forget_decision(part.tag);
+                        local.price.note(C2Phase::Preflight, local.c3.time(1, start));
+                        return RuntimeRoute::GiveBack;
+                    }
+                    Open::Refused(reason) => reason,
+                }
+            } else { local.room_decision(part.ordinals.len()) };
         local.refuse(&part, reason, worker && first_command);
         local.c3.old_entries += 1;
         local.price.note(C2Phase::Preflight, local.c3.time(1, start));
         RuntimeRoute::Old
     })
+}
+
+/// A sealed value the SH decision needs: unread, the part's SH action is not decided.
+fn sealed<T>(value: Read<T>) -> Result<T, Refusal> { value.map_err(|_| Refusal::ShActionUnknown) }
+
+/// The depth and stencil writes of a part's draws: the walk's preset (an unreadable one counts as
+/// writing both), none in mode F.
+fn part_writes(walk: &Walk, mode: c3::Mode) -> [bool; 2] {
+    if mode == c3::Mode::DepthWritesOff { return [false; 2]; }
+    walk.values.preset.ok()
+        .and_then(|preset| super::super::direct::preset::decode_depth_stencil(&preset).ok())
+        .map_or([true; 2], |preset| [preset.z_enable && preset.z_write_bit, preset.stencil_enable])
+}
+
+impl Local {
+    /// A member of the active part, from the sealed walk: its settled words, its consumed byte and
+    /// its receipt. A member that issues marks the draw's scope consumed and recorded.
+    fn issue_step(&mut self, port: &mut dyn C3Port, origin: &Origin, hit: &DrawHit<'_>, hint: DrawHint, at: u64, start: u64) -> RuntimeRoute {
+        let owner = &origin.batch;
+        let recorded = Cell::new(false);
+        let words = hit.member.settled.and(hit.member.record).ok().map(DrawWords);
+        let route = self.issue_member(port, hint.member, at, words, &hit.member.consumed, &mut |part| {
+            let made = c3::Receipt::new(owner, hint, c3::Execution::Native(Arc::clone(part)));
+            recorded.set(made.is_some());
+            made
+        });
+        match route {
+            RuntimeRoute::Issued => LOWER.with(|lower| {
+                // The draw is consumed here, so its scope counts no lost member; the receipt, when one was made.
+                if let Some(draw) = lower.get() {
+                    lower.set(Some(Lower { compared: true, c3_recorded: draw.c3_recorded || recorded.get(), ..draw }));
+                }
+            }),
+            RuntimeRoute::Old => self.c3.old_entries += 1,
+            RuntimeRoute::GiveBack => self.forget_decision(Tag { slot: hint.slot, serial: hint.serial, recording: self.recording }),
+            RuntimeRoute::ClaimLost => {}
+        }
+        self.c3.time(2, start);
+        route
+    }
 }
 
 pub(in crate::gpu) fn given_up() {
@@ -320,15 +621,18 @@ pub(in crate::gpu) fn old_attempt_stopped() {
     });
 }
 
-pub(in crate::gpu) fn skipped() {
+pub(in crate::gpu) fn skipped(port: &mut dyn C3Port) {
     CURRENT.with_borrow_mut(|current| {
-        current.c2w.get_or_insert_with(|| Box::new(Local::new())).c3.skipped += 1;
+        let local = current.c2w.get_or_insert_with(|| Box::new(Local::new()));
+        local.c3.skipped += 1;
+        local.skip_close(port);
     });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ash::vk::Handle as _;
     use crate::gpu::native_pass::direct::{
         part::{self, ClearState, Identity, Preflight},
         record::{Family, SHADOW_WALK},
@@ -471,13 +775,296 @@ mod tests {
         let words = part::words_known(7);
         assert_eq!(row(&out, "NPASS C2W_ROOM "), format!("NPASS C2W_ROOM label=N view=6 parts=4 members=19 unheld=2 room_short=1 room_unknown_p3=1 ops_need_max=121 ops_need_sum={} words_known_max={words} words_need=unavailable:p3_plan gap_allowance=0 reserved_parts=1 held_claims=1 closed_early=1",
             part::ops_need(3) + part::ops_need(5) + part::ops_need(7) + part::ops_need(4)));
-        // Seven room reasons joined the 81 rows: one row for each reason, and the resolver names.
-        assert_eq!(out.lines().filter(|line| line.starts_with("NPASS C2_REFUSE ")).count(), 88);
+        // Seven room reasons and three P7 reasons joined the 81 rows: one row for each reason, and the resolver names.
+        assert_eq!(out.lines().filter(|line| line.starts_with("NPASS C2_REFUSE ")).count(), 91);
         for name in ["defer_room_short", "room_unknown_p3", "room_batch_changed", "room_cb_changed",
-            "room_rendering_changed", "room_handles_changed", "room_grew"]
+            "room_rendering_changed", "room_handles_changed", "room_grew", "sh_action_unknown", "sh_action_differs", "part_extended"]
         {
             assert!(out.contains(&format!("NPASS C2_REFUSE label=N phase=open reason={name} parts=0")), "{name}");
         }
         assert!(row(&out, "NPASS C2_REFUSE label=N phase=open reason=defer_capacity ").contains("parts=0 members=0"));
+    }
+
+    /// A port that records every call, answers from fields the test sets, and issues nothing real.
+    struct Rec {
+        log: Vec<&'static str>,
+        globals: ShGlobals,
+        location: u32,
+        identity: Identity,
+        claim: Result<part::Claimed, Stopped>,
+        issued: Vec<[bool; 2]>,
+        applied: Vec<[Option<(u32, u32)>; 2]>,
+    }
+
+    impl Rec {
+        fn new() -> Self {
+            Self { log: Vec::new(), globals: ShGlobals::default(), location: 0, identity: ID,
+                claim: Ok(part::Claimed { identity: ID, begun: true }), issued: Vec::new(), applied: Vec::new() }
+        }
+
+        fn count(&self, call: &str) -> usize { self.log.iter().filter(|&&entry| entry == call).count() }
+    }
+
+    impl C3Port for Rec {
+        fn sh_globals(&mut self) -> ShGlobals { self.log.push("sh_globals"); self.globals }
+        fn live_location(&mut self, _: u64) -> u32 { self.log.push("live_location"); self.location }
+        fn claim_rendering(&mut self, _: &NativeUses<'_>, _: [bool; 2]) -> Result<part::Claimed, Stopped> {
+            self.log.push("claim_rendering");
+            self.claim
+        }
+        fn identity(&mut self) -> Identity { self.log.push("identity"); self.identity }
+        fn apply_sh(&mut self, writes: [Option<(u32, u32)>; 2]) { self.log.push("apply_sh"); self.applied.push(writes); }
+        fn issue(&mut self, writes: [bool; 2], record: &mut dyn FnMut(ash::vk::CommandBuffer),
+            attach: &mut dyn FnMut(&mut Option<WitnessBatch>),
+        ) {
+            self.log.push("issue");
+            self.issued.push(writes);
+            record(ash::vk::CommandBuffer::null());
+            attach(&mut None);
+        }
+        fn close_graphics(&mut self) { self.log.push("close"); }
+    }
+
+    /// A port that must never be called.
+    struct Never;
+
+    impl C3Port for Never {
+        fn sh_globals(&mut self) -> ShGlobals { panic!("sh_globals") }
+        fn live_location(&mut self, _: u64) -> u32 { panic!("live_location") }
+        fn claim_rendering(&mut self, _: &NativeUses<'_>, _: [bool; 2]) -> Result<part::Claimed, Stopped> { panic!("claim_rendering") }
+        fn identity(&mut self) -> Identity { panic!("identity") }
+        fn apply_sh(&mut self, _: [Option<(u32, u32)>; 2]) { panic!("apply_sh") }
+        fn issue(&mut self, _: [bool; 2], _: &mut dyn FnMut(ash::vk::CommandBuffer),
+            _: &mut dyn FnMut(&mut Option<WitnessBatch>)) { panic!("issue") }
+        fn close_graphics(&mut self) { panic!("close_graphics") }
+    }
+
+    struct Fake {
+        writes: bool,
+        emitted: std::rc::Rc<std::cell::RefCell<Vec<Draw>>>,
+    }
+
+    impl Plan for Fake {
+        fn words(&self) -> usize { 96 }
+        fn facts(&self, _: usize) -> ProgramFacts { ProgramFacts::UNKNOWN }
+        fn writes_resource(&self) -> bool { self.writes }
+        fn uses(&self) -> NativeUses<'_> { NativeUses::default() }
+        fn handles(&self) -> u64 { 9 }
+        fn words_left(&self, left: usize) -> usize { 8 * left }
+        fn emit(&mut self, _: ash::vk::CommandBuffer, draw: Draw) { self.emitted.borrow_mut().push(draw); }
+    }
+
+    const CBS: [u64; 2] = [0x61, 0x62];
+    const DRAW: DrawWords = DrawWords([10, 4, 8, 3, 0x91]);
+
+    /// A recorder holding the command lists, with a part of `members` ordinals open, `sh` their actions.
+    fn open(members: usize, port: &mut Rec, writes: bool) -> (Local, std::rc::Rc<std::cell::RefCell<Vec<Draw>>>) {
+        defer::claim(CBS.map(ash::vk::CommandBuffer::from_raw));
+        let emitted = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let mut local = Local::new();
+        local.sh = vec![[None, Some((0x91, 3))]; members];
+        let plan = Box::new(Fake { writes, emitted: emitted.clone() });
+        let globals = port.globals;
+        let opened = local.claim_part(port, TAG, FAMILY, 0..members, plan, globals, [true, false], true);
+        if writes { assert!(matches!(opened, Open::Refused(Refusal::StageWrites))); } else { assert!(matches!(opened, Open::Opened)); }
+        (local, emitted)
+    }
+
+    fn step(local: &mut Local, port: &mut Rec, ordinal: usize, consumed: &AtomicU8) -> RuntimeRoute {
+        local.issue_member(port, ordinal, 0x1000, Some(DRAW), consumed, &mut |_| None)
+    }
+
+    #[test]
+    fn c3_p7_claim_byte_at_issue() {
+        let mut port = Rec::new();
+        let (mut local, emitted) = open(3, &mut port, false);
+        assert_eq!(port.count("claim_rendering"), 1);
+        let consumed = [AtomicU8::new(0), AtomicU8::new(0x01)];
+        port.log.clear();
+        assert_eq!(step(&mut local, &mut port, 0, &consumed[0]), RuntimeRoute::Issued);
+        // The recheck, the claim (the byte), the SH writes, the issue.
+        assert_eq!(port.log, ["identity", "sh_globals", "live_location", "apply_sh", "issue"]);
+        assert_eq!(consumed[0].load(Relaxed), 0x11);
+        assert_eq!(port.applied, [[None, Some((0x91, 3))]]);
+        assert_eq!(port.issued, [[true, false]]);
+        assert_eq!(*emitted.borrow(), [Draw::Expanded(10, 4, 8, 3, 0x91)]);
+        // The same member again: lost, nothing emitted. A legacy compare now counts a double claim.
+        assert_eq!(step(&mut local, &mut port, 0, &consumed[0]), RuntimeRoute::ClaimLost);
+        assert!(!claim_legacy(&consumed[0]));
+        assert_eq!(consumed[0].load(Relaxed), 0x11);
+        // A member a legacy comparison already claimed: the recheck passes, the claim fails, no emission.
+        let before = port.log.len();
+        assert_eq!(step(&mut local, &mut port, 1, &consumed[1]), RuntimeRoute::ClaimLost);
+        assert!(!port.log[before..].contains(&"apply_sh") && !port.log[before..].contains(&"issue"));
+        assert_eq!(consumed[1].load(Relaxed), 0x01);
+        assert_eq!(emitted.borrow().len(), 1);
+        // The scope marks follow from the issue: a native byte never carries the legacy comparison flags.
+        assert_eq!(0x11 & (MEMBER_READABLE | MEMBER_VERIFIED | MEMBER_ALL_EQUAL), 0);
+        let _ = defer::release();
+    }
+
+    #[test]
+    fn c3_p7_stage_writes_before_claim() {
+        let mut port = Rec::new();
+        let (local, _) = open(2, &mut port, true);
+        assert!(local.active.is_none());
+        assert_eq!(port.log, Vec::<&str>::new(), "a writing part claims nothing");
+        let _ = defer::release();
+    }
+
+    #[test]
+    fn c3_p7_close_once_per_trigger() {
+        let new = |n: usize| (0..n).map(|_| AtomicU8::new(0)).collect::<Vec<_>>();
+        // Walk end: the last member issues and closes once.
+        let mut port = Rec::new();
+        let (mut local, _) = open(2, &mut port, false);
+        let bytes = new(3);
+        port.log.clear();
+        assert_eq!(step(&mut local, &mut port, 0, &bytes[0]), RuntimeRoute::Issued);
+        assert_eq!(port.count("close"), 0);
+        assert_eq!(step(&mut local, &mut port, 1, &bytes[1]), RuntimeRoute::Issued);
+        assert_eq!(port.count("close"), 1);
+        assert_eq!(port.log.last(), Some(&"close"));
+        assert!(local.active.is_none());
+        assert_eq!(local.c3.binds_invalidated, 1);
+        assert_eq!(local.c3.sh_restores, 2);
+        let _ = defer::release();
+
+        // Early close: the SH snapshot changes before member 1. It stays old, unclaimed, and closes once.
+        let mut port = Rec::new();
+        let (mut local, _) = open(3, &mut port, false);
+        let bytes = new(3);
+        assert_eq!(step(&mut local, &mut port, 0, &bytes[0]), RuntimeRoute::Issued);
+        port.globals.exec_failed = true;
+        let before = port.log.len();
+        assert_eq!(step(&mut local, &mut port, 1, &bytes[1]), RuntimeRoute::Old);
+        assert_eq!(bytes[1].load(Relaxed), 0);
+        assert!(!port.log[before..].contains(&"issue"));
+        assert_eq!(port.log.last(), Some(&"close"));
+        assert_eq!(step(&mut local, &mut port, 2, &bytes[2]), RuntimeRoute::Old);
+        assert_eq!(port.count("close"), 1);
+        assert_eq!(local.closing[Refusal::ShActionDiffers as usize], [0, 0, 1, 2]);
+        let _ = defer::release();
+
+        // The live location word differs from the one the prediction assumed.
+        let mut port = Rec::new();
+        let (mut local, _) = open(2, &mut port, false);
+        port.location = 0x0091_0090;
+        assert_eq!(step(&mut local, &mut port, 0, &new(1)[0]), RuntimeRoute::Old);
+        assert_eq!(port.count("close"), 0, "no prefix, nothing to close");
+        assert_eq!(local.closing[Refusal::ShActionDiffers as usize], [0; 4]);
+        let _ = defer::release();
+
+        // Extension: a member past the part's end meets the same tag. The part closes `part_extended`, then old.
+        let mut port = Rec::new();
+        let (mut local, _) = open(2, &mut port, false);
+        let bytes = new(3);
+        assert_eq!(step(&mut local, &mut port, 0, &bytes[0]), RuntimeRoute::Issued);
+        assert_eq!(step(&mut local, &mut port, 2, &bytes[2]), RuntimeRoute::Old);
+        assert_eq!(bytes[2].load(Relaxed), 0);
+        assert_eq!(port.count("close"), 1);
+        assert_eq!(local.closing[Refusal::PartExtended as usize], [0, 0, 1, 1]);
+        let _ = defer::release();
+
+        // A skipped final member closes the prefix; the next walk finds nothing left to close.
+        let mut port = Rec::new();
+        let (mut local, _) = open(2, &mut port, false);
+        assert_eq!(step(&mut local, &mut port, 0, &new(1)[0]), RuntimeRoute::Issued);
+        local.skip_close(&mut port);
+        assert_eq!(port.count("close"), 1);
+        local.retire(&mut port, Refusal::PartMoved);
+        assert_eq!(port.count("close"), 1);
+        assert_eq!(local.closing[Refusal::PartMoved as usize], [0; 4]);
+        let _ = defer::release();
+
+        // The recording moves to another walk with an issued prefix still open: closed once, by name.
+        let mut port = Rec::new();
+        let (mut local, _) = open(3, &mut port, false);
+        assert_eq!(step(&mut local, &mut port, 0, &new(1)[0]), RuntimeRoute::Issued);
+        local.retire(&mut port, Refusal::PartMoved);
+        assert_eq!(port.count("close"), 1);
+        assert_eq!(local.closing[Refusal::PartMoved as usize], [0, 0, 1, 2]);
+        let _ = defer::release();
+
+        // A give-back with no prefix closes nothing: not at the claim, not at a retake.
+        let mut port = Rec::new();
+        port.claim = Err(Stopped::GiveBack);
+        defer::claim(CBS.map(ash::vk::CommandBuffer::from_raw));
+        let mut local = Local::new();
+        let plan = Box::new(Fake { writes: false, emitted: Default::default() });
+        let globals = port.globals;
+        assert!(matches!(local.claim_part(&mut port, TAG, FAMILY, 0..2, plan, globals, [true, false], false), Open::GiveBack));
+        local.retire(&mut port, Refusal::PartMoved);
+        assert_eq!(port.count("close"), 0);
+        let _ = defer::release();
+        // An earlier ordinal after a later one: given back, nothing closed twice.
+        let mut port = Rec::new();
+        let (mut local, _) = open(3, &mut port, false);
+        let bytes = new(3);
+        assert_eq!(step(&mut local, &mut port, 1, &bytes[1]), RuntimeRoute::Issued);
+        assert_eq!(step(&mut local, &mut port, 0, &bytes[0]), RuntimeRoute::GiveBack);
+        assert_eq!(port.count("close"), 0);
+        let _ = defer::release();
+    }
+
+    #[test]
+    fn c3_p7_in_game_route_stays_old_by_name() {
+        // 7B still refuses the walks themselves: the 0x9f span is foreign, and every walk that passes the rest ends in
+        // `depth_clip`. A legacy walk returns old at the first test of `issue_native`, before any P7 code.
+        assert_eq!(c3::opcode(0x9f, None), Err(c3::Reason::Foreign(0x9f)));
+        // Before P3 no plan exists. A part whose SH actions are decided stops at the room step by name, and the
+        // port is read once for its globals: no rendering claim, no room, no claim of a member.
+        let sealed = ShMember { record: [10, 4, 0, 0, 0], rec_addr: 0x10_0000_1000, index: (0x10_0000_2000, 100, 16), inst_loc: 0x90 };
+        let mut port = Rec::new();
+        let mut local = Local::new();
+        let route = local.open_native(&mut port, TAG, FAMILY, 0..3, |_| Ok(sealed), None, [true, false], true);
+        assert!(matches!(route, Open::Refused(Refusal::Unheld)));
+        assert_eq!(port.log, ["sh_globals"]);
+        assert_eq!(local.sh, [[None, Some((0x90, 0))]; 3]);
+        // An action that needs a program fact refuses by name.
+        let mut port = Rec::new();
+        port.globals = ShGlobals { card_path: true, core2_ind: true, fe2_on: true, exec_enabled: true, draw_parameters: true, ..Default::default() };
+        let route = local.open_native(&mut port, TAG, FAMILY, 0..3, |_| Ok(sealed), None, [true, false], true);
+        assert!(matches!(route, Open::Refused(Refusal::ShActionUnknown)));
+        // A record past its index buffer, and an unread value of the walk.
+        let past = ShMember { record: [60, 1, 50, 0, 0], ..sealed };
+        let route = local.open_native(&mut Rec::new(), TAG, FAMILY, 0..3, |_| Ok(past), None, [true, false], true);
+        assert!(matches!(route, Open::Refused(Refusal::IndexBounds)));
+        let route = local.open_native(&mut Rec::new(), TAG, FAMILY, 0..3, |_| Err(Refusal::ShActionUnknown), None, [true, false], true);
+        assert!(matches!(route, Open::Refused(Refusal::ShActionUnknown)));
+        // The SH step decides each member in turn and keeps its actions, with no allocation after the first part.
+        let cap = local.sh.capacity();
+        for _ in 0..4 {
+            let _ = local.open_native(&mut Rec::new(), TAG, FAMILY, 0..3, |_| Ok(sealed), None, [true, false], true);
+        }
+        assert_eq!(local.sh.capacity(), cap);
+    }
+
+    #[test]
+    fn c3_p7_unarmed_and_legacy_never_touch_the_port() {
+        // No draw hint is in scope (C2-W unarmed, or a draw outside every walk): old, and the port is not read.
+        assert_eq!(issue_native(0x1000, 0x1020, true, (true, &mut Never as &mut dyn C3Port)), RuntimeRoute::Old);
+        assert_eq!(issue_native(0x1000, 0x1020, true, true), RuntimeRoute::Old);
+        // A skipped draw with no part open closes nothing.
+        skipped(&mut Never);
+    }
+
+    #[test]
+    fn c3_p7_counters_fold_into_the_c3_row() {
+        let score = c3::Score::new(1, c3::Mode::Native);
+        let mut local = Local::new();
+        let pool = Pool::new();
+        let line = |score: &c3::Score| {
+            let mut out = String::new();
+            c3::render(&mut out, "N", Some(6), 32, 0.0, score, &pool);
+            row(&out, "NPASS C3 label=N view=6 ").to_owned()
+        };
+        assert!(line(&score).contains("sh_restores=0 binds_invalidated=0 rendering_begun=0 rendering_reused=0 cp_packets_kept=1"));
+        local.c3.sh_restores = 5;
+        local.c3.binds_invalidated = 2;
+        local.c3.rendering_begun = 1;
+        local.c3.rendering_reused = 3;
+        score.fold(&local);
+        assert!(line(&score).contains("sh_restores=5 binds_invalidated=2 rendering_begun=1 rendering_reused=3 cp_packets_kept=1"));
     }
 }

@@ -15,6 +15,7 @@ use crate::gpu::native_pass::rres_w2::route as w2_route;
 use crate::gpu::native_pass::oldcore::{self as old, Path as OldPath, Segment as OldSegment};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::AtomicU32;
+use crate::gpu::native_pass::direct::part::{Claimed, Identity, NativeUses, Refusal, Stopped};
 
 pub static DRAWN: AtomicU64 = AtomicU64::new(0);
 
@@ -539,6 +540,13 @@ pub(super) struct Rendering {
     pub sampled: Vec<vk::Image>,
     pub ds_written: [bool; 2],
     pub ds_sampled: [bool; 2],
+    /// Made by `begin_rendering`, one more than the instance before it on this thread (a native
+    /// part's room holds its instance by it).
+    pub serial: u64,
+}
+
+thread_local! {
+    static RENDERING_SERIAL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 impl Rendering {
@@ -2979,7 +2987,94 @@ impl Exec {
         }
         super::note_vk(super::VK_RENDER_PASSES);
         unsafe { ctx().device.cmd_begin_rendering(self.cmd(), &ri) };
-        self.rendering = Some(Rendering { colors, depth, area, written: Vec::new(), sampled: Vec::new(), ds_written: [false; 2], ds_sampled: [false; 2] });
+        let serial = RENDERING_SERIAL.with(|serial| { serial.set(serial.get().wrapping_add(1)); serial.get() });
+        self.rendering = Some(Rendering { colors, depth, area, written: Vec::new(), sampled: Vec::new(), ds_written: [false; 2], ds_sampled: [false; 2], serial });
+    }
+
+    /// Batch, command buffer, rendering instance and target as a native part's room holds them.
+    pub(in crate::gpu) fn native_identity(&self) -> Identity {
+        Identity {
+            batch: self.batch_count,
+            command_buffer: self.slots[self.cur].cmd.as_raw(),
+            rendering: self.rendering.as_ref().map_or(0, |r| r.serial),
+            target: self.rendering.as_ref().and_then(|r| r.depth.as_ref()).map_or(0, |t| t.image.as_raw()),
+        }
+    }
+
+    /// The native part's claim of the rendering instance (C2-W P7): a depth-only draw. Nothing is
+    /// recorded before every refusal has passed. The depth decision restates the one in
+    /// `draw_inner_body` (the depth/stencil block, its z_test, s_test and clear tests and the
+    /// attachment's growth and target) for a draw with no colour target; `writes` are the walk's
+    /// decoded per-aspect write enables. Then the old `ensure_rendering` takes the instance.
+    pub(in crate::gpu) fn claim_native_rendering(&mut self, cp: &Cp, uses: &NativeUses<'_>, writes: [bool; 2]) -> Result<Claimed, Stopped> {
+        let refuse = |why| Err(Stopped::Refused(why));
+        let reg = |r: u32| ctx_reg(cp, r);
+        // No colour target: the live colour registers of the old body give none.
+        let cb_mode = (reg(0x28808) >> 4) & 7;
+        if cb_mode > 1 || (cb_mode == 1 && reg(0x28238) & reg(0x2823C) != 0 && reg(0x28714) != 0) {
+            return refuse(Refusal::Target);
+        }
+        let dctl = reg(0x28800);
+        let db_render = reg(0x28000);
+        let Some(dsurf) = depth_surface(cp) else { return refuse(Refusal::Target) };
+        let has_z = images::aspects(dsurf.format).contains(vk::ImageAspectFlags::DEPTH) && reg(0x28040) & 3 != 0;
+        let has_s = images::has_stencil(dsurf.format);
+        // A depth or stencil clear is a substitute draw, not a native one.
+        if (has_z && db_render & 1 != 0) || (has_s && db_render & 2 != 0) {
+            return refuse(Refusal::ClearSubstitution);
+        }
+        if !((has_z && dctl & 2 != 0) || (has_s && dctl & 1 != 0)) {
+            return refuse(Refusal::Target);
+        }
+        if let Some(old) = images::depth_to_grow(dsurf.base, dsurf.width, dsurf.height, dsurf.format, dsurf.layers) {
+            self.end_rendering();
+            self.flush_for("depth growth");
+            if self.stopped { return Err(Stopped::GiveBack); }
+            if images::with(|im| im.grow_depth(old, dsurf.layers)).is_err() { return refuse(Refusal::Target); }
+        }
+        let depth = match images::target(&dsurf) {
+            Ok(target) => target,
+            Err(e) => {
+                let _ = self.images_err(e);
+                return if self.stopped { Err(Stopped::GiveBack) } else { refuse(Refusal::Target) };
+            }
+        };
+        if uses.sampled.contains(&depth.image) { return refuse(Refusal::TargetSampled); }
+        let area = (depth.width, depth.height);
+        let (x0, y0, x1, y1) = scissor(cp, area);
+        if x1 <= x0 || y1 <= y0 { return refuse(Refusal::Target); }
+        // A fast clear, reload or block copy pending on the attachment: the old body resolves it,
+        // a native draw leaves the part old (its textures' share is P3's, by `ClearState`).
+        let mut used = std::mem::take(&mut self.keys_scratch);
+        used.clear();
+        used.push(depth.key);
+        let pending = super::super::tune::skip_steps() & 2 == 0 && super::image_hazards(&[], &mut used);
+        self.rec2_resolving = true;
+        let held = self.held_hit(&used);
+        self.rec2_resolving = false;
+        self.keys_scratch = used;
+        if self.stopped { return Err(Stopped::GiveBack); }
+        if pending || held { return refuse(Refusal::ClearPending); }
+        // A CP write left open (`tune cpw_lazy`) that the draw's indices touch: its barrier first.
+        if !self.cpw_open.is_empty() && super::cpw_lazy_here() && self.cpw_hazard(uses.reads.iter()) {
+            if self.rendering.is_some() { self.end_rendering(); } else { self.barrier(); }
+        }
+        let bound = super::Bound { images: uses.sampled.to_vec(), stencil_views: uses.stencil_views.to_vec(), ..Default::default() };
+        let args = DrawArgs { a7: false, count: 0, instances: 0, index: None, base_vertex: None, first_instance: 0, base_inst: None, card: None };
+        let before = self.rendering.as_ref().map(|r| r.serial);
+        self.ensure_rendering([None; MAX_RT], Some(depth), area, std::slice::from_ref(&bound), 0, 0, None, &args,
+            DepthUse { z_write: writes[0], s_write: writes[1], clear_z: false, clear_s: false }, false);
+        let begun = self.rendering.as_ref().map(|r| r.serial) != before;
+        Ok(Claimed { identity: self.native_identity(), begun })
+    }
+
+    /// One native member through the recording slot's command buffer, then its settlement receipt
+    /// to the witness batch. `last_draw_end` stays as the old draw left it.
+    pub(in crate::gpu) fn issue_native_member(&mut self, writes: [bool; 2], record: &mut dyn FnMut(vk::CommandBuffer),
+        attach: &mut dyn FnMut(&mut Option<crate::gpu::native_pass::witness::Batch>),
+    ) {
+        self.issue_c3_indexed(writes, |cmd| record(cmd));
+        attach(&mut self.native_batch);
     }
 
     /// The last full draw's results when this draw can take them over (a

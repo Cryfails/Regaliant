@@ -2706,6 +2706,19 @@ pub(super) fn item_runs() -> u8 {
     })
 }
 
+/// Item runs' dispatch members with a written buffer of their own (on; `DS_NATIVE_ITEM_RUNS_WRITTEN=0`
+/// off): the culls whose dispatches each write a buffer of their own (~900 a flip at the level load
+/// were no members for it, NATIVE-FINDINGS.md 2026-12-03 night). The records' thread reads the
+/// written buffer's descriptor again as a read-only one's; the walk takes its range as written and
+/// notes its write-backs, clears and fills, the executor its stores, as for any dispatch. (Taken out
+/// on 2026-12-03 for the fault family it brought in 3 of 6 boots; on by default since 2026-12-04,
+/// once that family's cause, the write-backs' ring dropping pages, was fixed: the level load +6%,
+/// the turn +1%, 10 of 10 boots right, NATIVE-FINDINGS.md 2026-12-04 early.)
+pub(super) fn item_runs_written() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_ITEM_RUNS_WRITTEN").ok().as_deref() != Some("0"))
+}
+
 /// The records' thread's item runs (`item_runs`): members made, runs begun (firsts), records no
 /// member by `NotMember` (shape, read, written, image, format, unplaced), checked members the same
 /// as the whole writer's and unlike it.
@@ -2769,7 +2782,7 @@ fn member_rec(ps: &mut PreState, prog: &'static Prog, w: &'static Writer<'static
     let mut buf = vec![0u32; n];
     let mut srcs = ::native::record::Sources::default();
     let mut parts = ::native::record::MemberParts::default();
-    let r = w.member(&user, addr, &mut Guest, &mut AddrReg, (&first.user, &t.links, &first.rec, &first.srcs), &mut buf, &mut srcs, &mut parts, &mut ps.member_vary);
+    let r = w.member(&user, addr, &mut Guest, &mut AddrReg, (&first.user, &t.links, &first.rec, &first.srcs), &mut buf, &mut srcs, &mut parts, &mut ps.member_vary, k == 0 && item_runs_written());
     let read = match r {
         Ok(read) => read,
         Err(why) => {

@@ -662,9 +662,10 @@ impl<'a> Writer<'a> {
     /// whole writer writes them). Its words into `out`, its sources into `srcs`, the words,
     /// resources and loads that are its own into `parts`; `vary` a scratch list. The dwords it
     /// read, or why it is no member: an image, sampler, table or written resource whose descriptor
-    /// differs, a typed buffer of another format, a read that failed.
+    /// differs (a written buffer or global base read again with `written`), a typed buffer of
+    /// another format, a read that failed.
     #[allow(clippy::too_many_arguments)]
-    pub fn member(&self, user: &[u32], code_base: u64, mem: &mut dyn Memory, reg: &mut dyn Registry, first: (&[u32], &[u64], &[u32], &Sources), out: &mut [u32], srcs: &mut Sources, parts: &mut MemberParts, vary: &mut Vec<bool>) -> Result<u32, NotMember> {
+    pub fn member(&self, user: &[u32], code_base: u64, mem: &mut dyn Memory, reg: &mut dyn Registry, first: (&[u32], &[u64], &[u32], &Sources), out: &mut [u32], srcs: &mut Sources, parts: &mut MemberParts, vary: &mut Vec<bool>, written: bool) -> Result<u32, NotMember> {
         let (f_user, f_links, f_rec, f_srcs) = first;
         let n = self.dwords();
         if user.len() != f_user.len() || f_links.len() != self.links.len() || out.len() < n || f_rec.len() < n {
@@ -718,7 +719,9 @@ impl<'a> Writer<'a> {
             if !differs {
                 continue;
             }
-            if r.written {
+            // (A written buffer's or global base's read again as a read-only one's with `written`:
+            // the walk and the executor take its ranges as the member's own.)
+            if r.written && !(written && matches!(r.kind, ResKind::Buffer | ResKind::Global)) {
                 return Err(NotMember::Written);
             }
             let range = match r.kind {
@@ -1222,7 +1225,7 @@ mod tests {
             let mut out = vec![0xFFFF_FFFF; w.dwords()];
             let mut srcs = Sources::default();
             let mut parts = MemberParts::default();
-            w.member(&ub, code, &mut mem, &mut reg, (&ua, &links, &first, &fsrcs), &mut out, &mut srcs, &mut parts, &mut vary).unwrap();
+            w.member(&ub, code, &mut mem, &mut reg, (&ua, &links, &first, &fsrcs), &mut out, &mut srcs, &mut parts, &mut vary, false).unwrap();
             assert_eq!(out, whole, "item {k}");
             assert_eq!((&srcs.ranges, &srcs.loads, &srcs.gpu, &srcs.images, &srcs.formats), (&wsrcs.ranges, &wsrcs.loads, &wsrcs.gpu, &wsrcs.images, &wsrcs.formats), "item {k}");
             assert_eq!(parts.res.len(), own_res, "item {k}");
@@ -1237,6 +1240,14 @@ mod tests {
         let mut out = vec![0; w.dwords()];
         let mut srcs = Sources::default();
         let mut parts = MemberParts::default();
-        assert_eq!(w.member(&user(3), code, &mut mem, &mut reg, (&ua, &links, &first, &fsrcs), &mut out, &mut srcs, &mut parts, &mut vary), Err(NotMember::Written));
+        assert_eq!(w.member(&user(3), code, &mut mem, &mut reg, (&ua, &links, &first, &fsrcs), &mut out, &mut srcs, &mut parts, &mut vary, false), Err(NotMember::Written));
+        // (With `written` it is a member, its written buffer its own.)
+        let mut whole = vec![0; w.dwords()];
+        let mut wsrcs = Sources::default();
+        w.write_ex(&user(3), code, &mut mem, &mut reg, &mut whole, Some(&mut wsrcs)).unwrap();
+        w.member(&user(3), code, &mut mem, &mut reg, (&ua, &links, &first, &fsrcs), &mut out, &mut srcs, &mut parts, &mut vary, true).unwrap();
+        assert_eq!(out, whole);
+        assert_eq!(srcs.ranges, wsrcs.ranges);
+        assert_eq!(parts.res, vec![1]);
     }
 }

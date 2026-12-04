@@ -473,16 +473,18 @@ fn build_gather() -> Result<Vec<u32>, rspirv::dr::Error> {
 pub const WB_GATHER_RECORD_DWORDS: u32 = 1 + 32 + 1024;
 /// Dwords before `native_wb_gather`'s ring of records: the records taken so far (the ring's head,
 /// counting up), the records the host consumed (it writes it), the pages dropped (the ring full),
-/// the touched-page list's count at the last gather, the pages skipped (not wanted), three unused.
+/// the touched-page list's count at the last gather, the pages skipped (not wanted), the pages
+/// stored straight into guest memory, the ring's peak occupancy (records taken and not consumed,
+/// at most), one unused.
 pub const WB_GATHER_HEADER_DWORDS: u32 = 8;
 
 /// The native executor's exact write-back gather (its alone mode, NATIVE-DESIGN.md 7k):
 /// workgroup g takes the g-th page of the touched-page list (MARK_LIST_AT; past its count or
 /// MARK_LIST_CAP it does nothing; workgroup 0 copies the count to output dword 3). A page with
 /// marked dwords takes the ring's next record (output dword 0, counting up; record slot & `mask`)
-/// unless the ring holds more than half its `mask` + 1 records unconsumed by the host (output
-/// dword 1; the room checked before a slot is taken, so every slot taken is written, half the ring
-/// kept for the workgroups checking at once): its index,
+/// while the ring holds fewer than its `mask` + 1 records unconsumed by the host (output dword 1;
+/// the slot taken by compare and swap against the head read with the room, so the whole ring is
+/// usable and every slot taken is written; the peak occupancy kept in output dword 6): its index,
 /// its 32 mask words and its 1,024 dwords read from the mirror at `mirror` + page * 4096 (the
 /// device address of the map window's first byte in the mirror); else it is counted dropped
 /// (output dword 2). Its mask words and touched bit are cleared either way. Workgroups of
@@ -711,24 +713,48 @@ fn build_wb_gather() -> Result<Vec<u32>, rspirv::dr::Error> {
     b.begin_block(Some(l_t))?;
     let pcnt = b.access_chain(p_u, None, out, [c0, c0])?;
     let pcons = b.access_chain(p_u, None, out, [c0, c1])?;
+    let none = b.constant_bit32(u32t, u32::MAX);
+    // (The slot taken by compare and swap while the ring has room: a slot is taken only where it
+    // lies within a ring's length of the consumed, so the whole ring is usable. An add after a
+    // check kept half the ring for the workgroups checking at once: 8,192 of 16,384 records, and
+    // the title's first gathers and the level's start dropped pages, the fault family's marker,
+    // NATIVE-FINDINGS.md 2026-12-04.)
+    let (l_head, l_body, l_cas, l_cont, l_taken) = (b.id(), b.id(), b.id(), b.id(), b.id());
+    b.branch(l_head)?;
+    b.begin_block(Some(l_head))?;
+    b.loop_merge(l_taken, l_cont, spirv::LoopControl::NONE, [])?;
+    b.branch(l_body)?;
+    b.begin_block(Some(l_body))?;
     let head = b.atomic_load(u32t, None, pcnt, scope_dev, sem_none)?;
     let consumed = b.atomic_load(u32t, None, pcons, scope_dev, sem_none)?;
     let inflight = b.i_sub(u32t, None, head, consumed)?;
-    let half = b.shift_right_logical(u32t, None, mask, c1)?;
-    let ok = b.u_less_than_equal(bool_, None, inflight, half)?;
+    let ok = b.u_less_than_equal(bool_, None, inflight, mask)?;
     let ok = b.logical_and(bool_, None, ok, want)?;
-    let (l_take, l_taken) = (b.id(), b.id());
-    b.selection_merge(l_taken, SelectionControl::NONE)?;
-    b.branch_conditional(ok, l_take, l_taken, [])?;
-    b.begin_block(Some(l_take))?;
-    let s_taken = b.atomic_i_add(u32t, None, pcnt, scope_dev, sem_none, c1)?;
-    b.branch(l_taken)?;
+    b.branch_conditional(ok, l_cas, l_taken, [])?;
+    b.begin_block(Some(l_cas))?;
+    let next = b.i_add(u32t, None, head, c1)?;
+    let old = b.atomic_compare_exchange(u32t, None, pcnt, scope_dev, sem_none, sem_none, next, head)?;
+    let got = b.i_equal(bool_, None, old, head)?;
+    b.branch_conditional(got, l_taken, l_cont, [])?;
+    b.begin_block(Some(l_cont))?;
+    b.branch(l_head)?;
     b.begin_block(Some(l_taken))?;
-    let none = b.constant_bit32(u32t, u32::MAX);
-    let s_lane0 = b.phi(u32t, None, [(s_taken, l_take), (none, l_t)])?;
+    let s_lane0 = b.phi(u32t, None, [(none, l_body), (head, l_cas)])?;
+    // (The peak occupancy: the records taken and not consumed with this one.)
+    let (l_pk, l_pkd) = (b.id(), b.id());
+    let took = b.i_not_equal(bool_, None, s_lane0, none)?;
+    b.selection_merge(l_pkd, SelectionControl::NONE)?;
+    b.branch_conditional(took, l_pk, l_pkd, [])?;
+    b.begin_block(Some(l_pk))?;
+    let occ = b.i_add(u32t, None, inflight, c1)?;
+    let c6 = c(&mut b, 6);
+    let ppeak = b.access_chain(p_u, None, out, [c0, c6])?;
+    b.atomic_u_max(u32t, None, ppeak, scope_dev, sem_none, occ)?;
+    b.branch(l_pkd)?;
+    b.begin_block(Some(l_pkd))?;
     b.branch(l_td)?;
     b.begin_block(Some(l_td))?;
-    let s_phi = b.phi(u32t, None, [(s_lane0, l_taken), (c0, l_ring)])?;
+    let s_phi = b.phi(u32t, None, [(s_lane0, l_pkd), (c0, l_ring)])?;
     let slot = b.group_non_uniform_broadcast_first(u32t, None, scope_sg, s_phi)?;
     let room = b.i_not_equal(bool_, None, slot, none)?;
     let (l_r, l_drop, l_rd2) = (b.id(), b.id(), b.id());

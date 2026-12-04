@@ -2497,7 +2497,19 @@ impl Reg {
                 Some(&(target, level, layer)) if target == seq => (level, layer),
                 _ => (0, 0),
             };
-            match self.sync_range(ex, k, read_main_unlocked, from, refill_flip_bytes().saturating_sub(flip_bytes)) {
+            let refill = self.sync_range(ex, k, read_main_unlocked, from, refill_flip_bytes().saturating_sub(flip_bytes));
+            if refill_log() {
+                if let Ok((b, _)) = &refill {
+                    if *b >= 1 << 20 {
+                        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                        if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 400 {
+                            let src = crate::gpu::images::with(|im| im.share_source(k).map(|s| format!("main's memory {:#x}+{:#x}", vk::Handle::as_raw(s.memory), s.offset)).unwrap_or_else(|e| format!("not shareable: {e}")));
+                            crate::info!("native exec: refill at flip {}: {:#x} {}x{}x{} {:?} ({} levels{}) {} KiB in {:.2} ms (its sequence {:?} -> {seq}); given up sharing: {}; written by the executor: {}; {src}", self.title_flip, k.base, k.width, k.height, k.layers, k.format, k.levels, if k.ty3d { ", 3D" } else { "" }, b >> 10, t0.elapsed().as_secs_f64() * 1e3, before, self.no_share.contains(k), self.write_gen.contains_key(k));
+                        }
+                    }
+                }
+            }
+            match refill {
                 Ok((b, Some((level, layer)))) => {
                     flip_bytes += b;
                     self.refilling.insert(*k, (seq, level, layer));
@@ -2876,6 +2888,13 @@ fn read_main_unlocked(key: &ImageKey, level: u32, layer: u32, count: u32) -> Res
 /// refill's last piece the refill starts again at layer 0 (`refilling`), so a large array main
 /// keeps writing may never be whole; to be fixed (a pass always finished, its sequence the one at
 /// its start) and seen right before it is on again.
+/// `DS_NATIVE_REFILL_LOG=1` (diagnosis): refills of main's changed images of 1 MiB or more logged
+/// (`Reg::refresh_inner`), the first 400.
+fn refill_log() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_REFILL_LOG").ok().as_deref() == Some("1"))
+}
+
 fn refill_flip_bytes() -> u64 {
     static B: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *B.get_or_init(|| if std::env::var("DS_NATIVE_REFILL_PIECES").ok().as_deref() == Some("1") { 64 << 20 } else { u64::MAX })

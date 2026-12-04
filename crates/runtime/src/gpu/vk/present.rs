@@ -414,6 +414,10 @@ unsafe fn create_swapchain(p: &mut Presenter) -> Result<(), String> {
             vk::FullScreenExclusiveEXT::DISALLOWED
         });
         let mut fse_win = vk::SurfaceFullScreenExclusiveWin32InfoEXT::default().hmonitor(exclusive.unwrap_or(0) as vk::HMONITOR);
+        // (`DS_PRESENT_MODE`, a diagnosis: FIFO unless the surface offers the mode asked for.)
+        let mode = present_mode_diag()
+            .filter(|m| c.surface_i.get_physical_device_surface_present_modes(c.pdev, p.surface).unwrap_or_default().contains(m))
+            .unwrap_or(vk::PresentModeKHR::FIFO);
         let mut sci = vk::SwapchainCreateInfoKHR::default()
             .surface(p.surface)
             .min_image_count(count)
@@ -425,7 +429,7 @@ unsafe fn create_swapchain(p: &mut Presenter) -> Result<(), String> {
             .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
             .pre_transform(caps.current_transform)
             .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
-            .present_mode(vk::PresentModeKHR::FIFO)
+            .present_mode(mode)
             .clipped(true)
             .old_swapchain(old);
         if c.fse.is_some() {
@@ -496,6 +500,24 @@ unsafe fn create_swapchain(p: &mut Presenter) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+/// `DS_PRESENT_MODE=mailbox|immediate` (a diagnosis for measurements): the window's swapchain
+/// presented without waiting for the display's refresh, where the surface offers the mode. With
+/// the screen off, the window's FIFO presents blocked, the vblank thread fell behind them and the
+/// flips waited at the native executor (~3.7-5.7 ms a flip of its turn, 2026-12-04 early): the
+/// frame rates measured then were the present's, not the work's.
+fn present_mode_diag() -> Option<vk::PresentModeKHR> {
+    static M: std::sync::OnceLock<Option<vk::PresentModeKHR>> = std::sync::OnceLock::new();
+    *M.get_or_init(|| {
+        let m = match std::env::var("DS_PRESENT_MODE").ok()?.trim() {
+            "mailbox" => vk::PresentModeKHR::MAILBOX,
+            "immediate" => vk::PresentModeKHR::IMMEDIATE,
+            _ => return None,
+        };
+        crate::info!("present: the window's swapchain asks for {m:?} (DS_PRESENT_MODE, a diagnosis)");
+        Some(m)
+    })
 }
 
 /// Runs without a window (`--headless`: the drivers' measurement runs) present too: one

@@ -96,8 +96,10 @@ pub static PIPE_MODULES: std::sync::Mutex<Vec<Vec<u32>>> = std::sync::Mutex::new
 /// Alone mode's write-back ring (`wb_copy_many`).
 const WB_BYTES: u64 = 32 << 20;
 /// Exact write-backs: the gather's ring of records (`rdna::kernels::native_wb_gather`), a power of
-/// two (~69 MB of host memory).
-pub const WB_RING_RECORDS: u32 = 16384;
+/// two (~138 MB of host memory), all of it usable. The title's first gathers left ~23,000 records
+/// unconsumed at once (a backlog of ~7,000 and a gather of ~16,000), the level's start fewer; 8,192
+/// usable dropped pages there, the fault family's marker (NATIVE-FINDINGS.md 2026-12-04).
+pub const WB_RING_RECORDS: u32 = 32768;
 
 /// The ring's records as made (`enable_marks`; a power of two): the guest thread's apply reads it.
 pub static WB_RING_N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(WB_RING_RECORDS);

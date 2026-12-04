@@ -716,6 +716,19 @@ mod tests {
         }
 
         #[test]
+        fn an_unset_store_changes_nothing() {
+            // This process has no DS_NATIVE_STORE: no store, no device, no registration table walk.
+            PROBES.with(|probes| probes.set(0));
+            assert!(!super::super::super::store::startup::enabled());
+            assert_eq!(resolve_at_seal(header(), Some(ps_header()), Some(1), None, Some(KILL)), Err(Refusal::StoreMiss));
+            assert_eq!(resolve_at_seal(header(), None, Some(0), None, None), Err(Refusal::StoreMiss));
+            assert_eq!(PROBES.with(Cell::get), 0, "no address probe");
+            assert!(plan::lowered(0).is_none());
+            assert!(plan::resource_facts(0).is_none());
+            assert!(objects(0).is_none());
+        }
+
+        #[test]
         fn unarmed_the_seal_returns_before_any_probe() {
             PROBES.with(|probes| probes.set(0));
             assert!(!super::super::super::store::startup::enabled());

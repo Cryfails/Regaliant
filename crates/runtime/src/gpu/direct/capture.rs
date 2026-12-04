@@ -2172,6 +2172,18 @@ mod tests {
     }
 
     #[test]
+    fn without_a_capture_scope_no_pair_key_is_built() {
+        let temp = super::super::store::tests::Temp::new();
+        let (state, stage) = fixture(&temp.0);
+        // The capture exists but this thread entered none (DS_A7_CAPTURE is unset in a game
+        // that does not capture): the draw hooks find no scope and record nothing.
+        assert!(accepted_full(&stage, None, false).is_none());
+        accepted_reuse(true, None);
+        let shard = unsafe { &*state.shards[0].get() };
+        assert_eq!((shard.pairs.iter().flatten().count(), shard.counts.iter().flatten().count()), (0, 0));
+    }
+
+    #[test]
     fn the_scope_marks_come_from_the_preset_bytes_by_one_rule() {
         assert_eq!(scope_writes(None), None);
         let mut bytes = [0u8; 32];

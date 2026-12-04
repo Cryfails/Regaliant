@@ -768,4 +768,71 @@ mod tests {
         let store = NativeStore::default();
         assert!(store.lowered(0).is_none());
     }
+
+    /// Needs private data, so it is ignored. `DS_P3A_FIXTURE` names a folder with `capture/` (a
+    /// capture session folder: manifest.txt and programs/) and `store/` (what the offline tool
+    /// built from it). It reads only those two folders. Every pair of the manifest: its
+    /// saved binaries' recipe rows must equal the rows the store's own projection makes from the
+    /// capture's program, fit `MAX_ROWS` and validate; each stage's lowering is printed with its
+    /// Binding rows, so a family's image bindings can be read off the output.
+    #[test]
+    #[ignore = "reads a private capture and store named by DS_P3A_FIXTURE"]
+    fn real_pairs_read_back_equal_and_lower() {
+        use super::super::{BINARY_MAGIC, Bytes, vulkan::Sources};
+        let root = PathBuf::from(std::env::var_os("DS_P3A_FIXTURE").expect("DS_P3A_FIXTURE names a folder with capture/ and store/"));
+        let (capture, store) = (root.join("capture"), root.join("store"));
+        let manifest = Manifest::read(&capture).unwrap();
+        // The binaries of every driver folder under the store, by file name.
+        let mut binaries: Vec<(String, PathBuf)> = Vec::new();
+        for folder in std::fs::read_dir(&store).unwrap().flatten().filter(|entry| entry.path().is_dir()) {
+            for file in std::fs::read_dir(folder.path()).unwrap().flatten() {
+                binaries.push((file.file_name().to_string_lossy().into_owned(), file.path()));
+            }
+        }
+        let saved_rows = |path: &Path, program: u64| {
+            let bytes = std::fs::read(path).unwrap();
+            let mut input = Bytes::checked(&bytes, BINARY_MAGIC).unwrap();
+            input.bytes(8 * 1024).unwrap();
+            let (_stage, _next, _spirv, _bindings, _subgroup) =
+                (input.u32().unwrap(), input.u32().unwrap(), input.u64().unwrap(), input.u64().unwrap(), input.u32().unwrap());
+            assert_eq!(input.u64().unwrap(), program);
+            recipe::read(&mut input).unwrap()
+        };
+        let mut seen = BTreeSet::new();
+        let (mut stages, mut lowered, mut refused) = (0, 0, 0);
+        for (family, rows) in manifest.pairs.iter() {
+            for row in rows.iter().filter(|row| seen.insert(row.id)) {
+                let program = tool::read_program(&capture, row).unwrap();
+                let checked = Sources::check(&program).unwrap();
+                assert!(checked.hashes_match, "{:016x}: the SPIR-V differs from the capture", row.id);
+                let projected = checked.sources.unwrap().recipes;
+                let stages_of = [(&program.vs, "vs", Some(&projected.vs)), (program.ps.as_ref().unwrap_or(&program.vs), "fs", projected.fs.as_ref())];
+                for (record, name, expected) in stages_of {
+                    let Some(expected) = expected else { continue };
+                    let prefix = format!("{:016x}-{name}-", row.id);
+                    let found: Vec<_> = binaries.iter().filter(|(file, _)| file.starts_with(&prefix) && file.ends_with(".bin")).collect();
+                    assert!(!found.is_empty(), "{prefix}: no saved binary under store/");
+                    for (_, path) in found {
+                        assert_eq!(&saved_rows(path, row.id), expected, "{prefix}: saved rows differ from the projection");
+                    }
+                    assert!(expected.len() <= recipe::MAX_ROWS);
+                    let spec = record.key_spec().unwrap();
+                    recipe::validate(expected, &spec, record, &program.bindings).unwrap();
+                    stages += 1;
+                    let result = plan::lower_stage(expected, &spec, record.write_bits.as_deref(), record.code_hash);
+                    match &result {
+                        Ok(_) => lowered += 1,
+                        Err(_) => refused += 1,
+                    }
+                    println!("A7 P3A_STAGE family={family} prog={:016x} stage={name} rows={} lowering={}", row.id, expected.len(),
+                        result.as_ref().map_or_else(|refusal| refusal.name().to_owned(), |stage| format!("ok dwords={} descriptors={} write_slots={:?}", stage.dwords, stage.descriptors, stage.write_slots)));
+                    for binding in expected.iter().filter(|row| row.op == recipe::RecipeOp::Binding) {
+                        println!("A7 P3A_BINDING prog={:016x} stage={name} kind={} slot={} resource={} count={}", row.id, binding.flags, binding.a, binding.b, binding.c);
+                    }
+                }
+            }
+        }
+        println!("A7 P3A_FIXTURE pairs={} stages={stages} lowered={lowered} refused={refused}", seen.len());
+        assert!(stages > 0);
+    }
 }

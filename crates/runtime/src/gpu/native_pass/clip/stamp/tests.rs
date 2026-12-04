@@ -2443,7 +2443,11 @@ fn stamp_replay_start_stops_the_stamp() {
     let source = include_str!("../../../replay.rs");
     let (_, body) = source.split_once("pub fn start(").expect("replay::start");
     let body = body.split("\npub fn ").next().unwrap().replace("\r\n", "\n");
-    assert!(body.contains("clip::stamp::stop()"), "replay::start must stop the stamp");
+    assert!(body.contains("report::stop_stamp_for_replay()"), "replay::start must stop the stamp");
+    rig(|_| {
+        crate::gpu::native_pass::report::stop_stamp_for_replay();
+        assert_eq!(epoch(), 0);
+    });
 }
 
 /// CONTEXT_CONTROL (PM4 IT_CONTEXT_CONTROL 0x28): payload dword 0 is the load control (enable bits), dword 1 the

@@ -156,13 +156,22 @@ struct Control {
     active: Option<Window>,
     result: Option<String>,
     oldcore_price: oldcore::Price,
+    clip_stamp_replay: u64,
 }
 
 static CONTROL: Mutex<Control> = Mutex::new(Control {
     active: None,
     result: None,
     oldcore_price: oldcore::Price { base: None, matched: None },
+    clip_stamp_replay: 0,
 });
+
+/// Replay publishes its active flag before taking this lock. An arm that already passed
+/// the replay check finishes here before replay stops its stamp and enqueues any work.
+pub(in crate::gpu) fn stop_stamp_for_replay() {
+    let _control = CONTROL.lock();
+    super::clip::stamp::stop();
+}
 
 // The runner's control commands run outside the CP and display threads.
 pub(crate) fn reset() -> Result<(), &'static str> {
@@ -489,6 +498,11 @@ fn arm_window<'a>(
     }
     if control.active.is_some() {
         return Err("npass arm requires the previous window to be reported or reset");
+    }
+    if options.clip_stamp && crate::gpu::replay::active() {
+        control.clip_stamp_replay += 1;
+        crate::info!("NPASS CLIP_STAMP_ARM label={label} clip_stamp_replay={}", control.clip_stamp_replay);
+        return Err("clip_stamp_replay");
     }
     require_hooks(options)?;
     if label == "W2" && tune::draw_repeat() { return Err("npass arm W2 requires draw_repeat=0"); }
@@ -1503,6 +1517,27 @@ mod tests {
             assert!(armed.site_timers && armed.legacy_reads && armed.armed_ro_reads);
         }
         assert!(options.packet_options("A").is_err());
+    }
+
+    #[test]
+    fn clip_stamp_replay_refuses_an_arm_during_replay() {
+        let _serial = ARM_TEST.lock();
+        let owner = flightrec::MeasurementOwner::NativePass;
+        flightrec::measurement_enable(owner, true);
+        let attempt = |words: &[&str]| arm_window("K2", "8", words.iter().copied(),
+            || [1, 0, 0, 1], |_| Err("reached hook checks"));
+        let before = CONTROL.lock().clip_stamp_replay;
+        crate::gpu::replay::set_active_for_test(true);
+        let refused = arm_window("K2", "8", ["clip_hooks", "clip_stamp"], || [1, 0, 0, 1], |_| Ok(()));
+        if refused.is_ok() { reset().unwrap(); }
+        let hooks_only = attempt(&["clip_hooks"]);
+        crate::gpu::replay::set_active_for_test(false);
+        let after = attempt(&["clip_hooks", "clip_stamp"]);
+        flightrec::measurement_enable(owner, false);
+        assert_eq!(refused, Err("clip_stamp_replay"));
+        assert_eq!(hooks_only, Err("reached hook checks"));
+        assert_eq!(after, Err("reached hook checks"));
+        assert_eq!(CONTROL.lock().clip_stamp_replay, before + 1);
     }
 
     #[test]

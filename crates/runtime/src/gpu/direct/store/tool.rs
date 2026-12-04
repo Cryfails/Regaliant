@@ -1,7 +1,8 @@
 //! The no-game native shader object tool.
 
 use super::vulkan::{self, Binaries, Headers, Identity, Sources};
-use super::{Family, Manifest, PairRow, Program, atomic_write, child, checksum, independent_path, read_binary, read_limited, reparse, write_binary};
+use super::{BinaryReadError, Family, Manifest, PairRow, Program, atomic_write, child, checksum, independent_path, read_binary, read_limited, reparse, write_binary};
+use super::recipe::{self, Recipes};
 use crate::gpu::native_pass::direct::device::Device;
 use crate::gpu::{exec, trcache, vk as runtime_vk};
 use ash::vk;
@@ -53,19 +54,27 @@ impl Folder {
             match fs::symlink_metadata(&path) {
                 Err(err) if err.kind() == io::ErrorKind::NotFound => Err(ReloadError::Missing),
                 Err(err) => Err(ReloadError::Failed(err.to_string())),
-                Ok(_) => read_binary(&path, &self.identity, header).map_err(ReloadError::Failed),
+                Ok(_) => read_binary(&path, &self.identity, header, id).map_err(|error| match error {
+                    BinaryReadError::Version => ReloadError::Version,
+                    BinaryReadError::Record(reason) => ReloadError::Failed(reason),
+                }),
             }
         };
-        let vs = read("vs", headers.vs)?;
-        let fs = headers.fs.map(|header| read("fs", header)).transpose()?;
-        Ok(Binaries { vs, fs })
+        let (vs_rows, vs) = read("vs", headers.vs)?;
+        let (fs_rows, fs) = headers.fs.map(|header| read("fs", header)).transpose()?.unzip();
+        Ok(Binaries { vs, fs, recipes: Recipes { vs: vs_rows, fs: fs_rows } })
     }
 
     fn write_pair(&self, id: u64, headers: Headers, binaries: Binaries) -> Result<(), String> {
         fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
-        write_binary(&self.binary_path(id, "vs")?, &self.identity, headers.vs, &binaries.vs)?;
-        if let Some((header, fs)) = headers.fs.zip(binaries.fs) {
-            write_binary(&self.binary_path(id, "fs")?, &self.identity, header, &fs)?;
+        let pixel = match (headers.fs, binaries.fs.as_deref(), binaries.recipes.fs.as_deref()) {
+            (Some(header), Some(fs), Some(rows)) => Some((header, fs, rows)),
+            (None, None, None) => None,
+            _ => return Err("recipe_missing".into()),
+        };
+        write_binary(&self.binary_path(id, "vs")?, &self.identity, headers.vs, id, &binaries.recipes.vs, &binaries.vs)?;
+        if let Some((header, fs, rows)) = pixel {
+            write_binary(&self.binary_path(id, "fs")?, &self.identity, header, id, rows, fs)?;
         }
         Ok(())
     }
@@ -95,13 +104,14 @@ impl Folder {
     fn repair_marker(&self, pair: u64) -> Result<PathBuf, String> {
         let driver = checksum(self.identity.as_bytes());
         // A repair marker from the previous binary envelope cannot satisfy this load.
-        child(&self.dir, format!("repair-b002-{driver:016x}-{pair:016x}.txt"))
+        child(&self.dir, format!("repair-b003-{driver:016x}-{pair:016x}.txt"))
     }
 }
 
 #[derive(Debug)]
 pub(super) enum ReloadError {
     Missing,
+    Version,
     Incompatible,
     Vulkan(vk::Result),
     Failed(String),
@@ -111,6 +121,7 @@ impl ReloadError {
     fn result(&self) -> String {
         match self {
             Self::Missing => "failed:missing".into(),
+            Self::Version => "failed:binary_version".into(),
             Self::Incompatible => "incompatible".into(),
             Self::Vulkan(rc) => format!("failed:{}", rc.as_raw()),
             Self::Failed(_) => "failed:record".into(),
@@ -131,24 +142,28 @@ fn shader_error(error: vk::Result) -> ReloadError {
 }
 
 pub(super) struct Attempt<T> {
-    pub result: Result<T, ReloadError>,
+    pub result: Result<(T, Recipes), ReloadError>,
     pub read_us: u128,
     pub create_us: u128,
 }
 
 pub(super) fn attempt<T>(
     folder: &Folder, id: u64, headers: Headers,
+    validate: impl FnOnce(&Binaries) -> Result<(), String>,
     load: impl FnOnce(&Binaries) -> Result<(T, u128), (vk::Result, u128)>,
 ) -> Attempt<T> {
     let read = Instant::now();
-    let binaries = folder.read(id, headers);
+    let binaries = folder.read(id, headers).and_then(|binaries| {
+        validate(&binaries).map_err(ReloadError::Failed)?;
+        Ok(binaries)
+    });
     let read_us = read.elapsed().as_micros();
     let mut create_us = 0;
     let result = binaries.and_then(|binaries| {
         match load(&binaries) {
             Ok((objects, us)) => {
                 create_us = us;
-                Ok(objects)
+                Ok((objects, binaries.recipes))
             }
             Err((error, us)) => {
                 create_us = us;
@@ -223,29 +238,62 @@ fn translator_gate(switch: Option<&str>) -> Result<(), String> {
     }
 }
 
+fn check_sources(
+    programs: &[(PairRow, Program)], mut report: impl FnMut(&str), mut refuse: impl FnMut(&str),
+) -> Result<Vec<Sources>, String> {
+    let mut same = 0;
+    let mut differ = 0;
+    let mut recipe_refused = 0;
+    let mut translation_error = None;
+    let mut sources = Vec::with_capacity(programs.len());
+    let mut max_rows = 0;
+    for (row, program) in programs {
+        let checked = match Sources::check(program) {
+            Ok(checked) => checked,
+            Err(reason) => {
+                refuse(&format!("A7 SOURCE_REFUSED prog={:016x} reason={reason}", row.id));
+                translation_error.get_or_insert(reason);
+                continue;
+            }
+        };
+        if checked.hashes_match { same += 1; } else { differ += 1; }
+        match checked.sources {
+            Ok(source) => {
+                let size = |rows: &[recipe::RecipeRow]| 12 + 16 * rows.len();
+                let vs_bytes = size(&source.recipes.vs);
+                let fs_bytes = source.recipes.fs.as_deref().map_or(0, size);
+                max_rows = max_rows.max(source.recipes.vs.len()).max(source.recipes.fs.as_ref().map_or(0, Vec::len));
+                report(&format!("A7 STORE_RECIPE prog={:016x} vs_bytes={vs_bytes} fs_bytes={fs_bytes}", row.id));
+                sources.push(source);
+            }
+            Err(reason) => {
+                recipe_refused += 1;
+                refuse(&format!("A7 STORE_RECIPE_REFUSED prog={:016x} reason={reason}", row.id));
+            }
+        }
+    }
+    let line = format!("A7 SPIRV same={same} differ={differ}");
+    report(&line);
+    report(&format!("A7 STORE_RECIPE_CAP rows={max_rows}/{}", recipe::MAX_ROWS));
+    if recipe_refused != 0 {
+        let line = format!("A7 RECIPE_REFUSALS total={recipe_refused}");
+        report(&line);
+        return Err(line);
+    }
+    if differ != 0 {
+        return Err(line);
+    }
+    if let Some(reason) = translation_error {
+        return Err(reason);
+    }
+    Ok(sources)
+}
+
 fn compile(
     c: &runtime_vk::Ctx, d: &Device, folder: &Folder,
     programs: &[(PairRow, Program)], measure: bool,
 ) -> Result<(), String> {
-    let mut same = 0;
-    let mut differ = 0;
-    let mut sources = Vec::with_capacity(programs.len());
-    for (_, program) in programs {
-        let result = Sources::new(program);
-        let hash_matches = result.as_ref().is_ok_and(|source| source.hashes_match(program));
-        if hash_matches {
-            same += 1;
-        } else {
-            differ += 1;
-        }
-        sources.push(result);
-    }
-    let line = format!("A7 SPIRV same={same} differ={differ}");
-    println!("{line}");
-    if differ != 0 {
-        return Err(line);
-    }
-    let sources = sources.into_iter().collect::<Result<Vec<_>, _>>()?;
+    let sources = check_sources(programs, |line| println!("{line}"), |line| eprintln!("{line}"))?;
     let nonce = measure.then(exec::fresh_module_nonce);
     let mut translate_total = 0;
     let mut create_total = 0;
@@ -255,15 +303,15 @@ fn compile(
         let id = row.id;
         let headers = Headers::new(c, program);
         let (objects, create_us) = source.create(c, d, program, headers).map_err(|e| format!("shader create {id:016x}: {e}"))?;
-        let Binaries { vs, fs } = objects.binaries().map_err(|e| format!("shader binary {id:016x}: {e}"))?;
+        let binaries = objects.binaries(&source.recipes).map_err(|e| format!("shader binary {id:016x}: {e}"))?;
         translate_total += source.translate_us;
         create_total += create_us;
         let (vs_words, ps_words) = (source.vs.len(), source.fs.as_ref().map_or(0, Vec::len));
         if measure {
             println!("A7 COLD prog={id:016x} vs_words={vs_words} ps_words={ps_words} translate_us={} create_us={create_us}", source.translate_us);
         }
-        sizes.push((id, vs.len(), fs.as_ref().map_or(0, Vec::len)));
-        folder.write_pair(id, headers, Binaries { vs, fs })?;
+        sizes.push((id, binaries.vs.len(), binaries.fs.as_ref().map_or(0, Vec::len)));
+        folder.write_pair(id, headers, binaries)?;
     }
     folder.publish_identity()?;
     if let Some(nonce) = nonce {
@@ -320,7 +368,7 @@ fn reload(c: &runtime_vk::Ctx, d: &Device, folder: &Folder, programs: Programs) 
     let mut repair_programs = Vec::new();
     for (row, program) in programs {
         let headers = Headers::new(c, &program);
-        let Attempt { result, read_us, create_us } = attempt(folder, row.id, headers, |binaries| {
+        let Attempt { result, read_us, create_us } = attempt(folder, row.id, headers, |b| b.validate(&program), |binaries| {
             vulkan::load(c, d, &program, headers, &binaries.vs, binaries.fs.as_deref())
         });
         read_total += read_us;
@@ -478,6 +526,214 @@ mod tests {
     use super::super::BinaryHeader;
     use super::super::tests::Temp;
 
+    fn source_report(bad_recipe: bool, different_hash: bool) -> (bool, Vec<String>, Vec<String>) {
+        let mut program = super::super::tests::sample();
+        let stage = &mut program.vs;
+        let translation = crate::gpu::shaders::translate_code_unkept(
+            &stage.code, stage.code_hash, stage.key_spec().unwrap(),
+        ).unwrap();
+        let module = exec::module_code_for_objects(&translation.out.spirv);
+        stage.spirv_hash = super::super::words_hash(&module) ^ u64::from(different_hash);
+        stage.write_bits = (!bad_recipe).then(Vec::new);
+        (program.flags, program.sgpr_pc, program.bindings) = exec::draw::a7_layout(&translation, None, program.push);
+        let row = PairRow {
+            id: 7, vs: program.vs.id(), ps: None, draws: 1, store_ids: program.store_ids.clone(),
+        };
+        let mut reports = Vec::new();
+        let mut refusals = Vec::new();
+        let result = check_sources(&[(row, program)], |s| reports.push(s.to_owned()), |s| refusals.push(s.to_owned()));
+        (result.is_ok(), reports, refusals)
+    }
+
+    #[test]
+    fn recipe_refusal_preserves_the_equal_spirv_count() {
+        let (ok, reports, refusals) = source_report(true, false);
+        assert!(!ok);
+        assert!(reports.iter().any(|line| line == "A7 SPIRV same=1 differ=0"), "{reports:?}");
+        assert!(reports.iter().any(|line| line == "A7 RECIPE_REFUSALS total=1"), "{reports:?}");
+        assert_eq!(refusals, ["A7 STORE_RECIPE_REFUSED prog=0000000000000007 reason=recipe_write_bits_absent"]);
+    }
+
+    #[test]
+    fn spirv_difference_does_not_refuse_a_valid_recipe() {
+        let (ok, reports, refusals) = source_report(false, true);
+        assert!(!ok);
+        assert!(reports.iter().any(|line| line == "A7 SPIRV same=0 differ=1"), "{reports:?}");
+        assert!(refusals.is_empty(), "{refusals:?}");
+        assert!(!reports.iter().any(|line| line.starts_with("A7 RECIPE_REFUSALS ")), "{reports:?}");
+    }
+
+    #[test]
+    fn recipe_refusal_and_spirv_difference_are_both_reported() {
+        let (ok, reports, refusals) = source_report(true, true);
+        assert!(!ok);
+        assert!(reports.iter().any(|line| line == "A7 SPIRV same=0 differ=1"), "{reports:?}");
+        assert!(reports.iter().any(|line| line == "A7 RECIPE_REFUSALS total=1"), "{reports:?}");
+        assert_eq!(refusals, ["A7 STORE_RECIPE_REFUSED prog=0000000000000007 reason=recipe_write_bits_absent"]);
+    }
+
+    #[test]
+    fn valid_recipe_and_equal_spirv_keep_the_build_rows() {
+        let (ok, reports, refusals) = source_report(false, false);
+        assert!(ok);
+        assert!(refusals.is_empty());
+        assert_eq!(reports, [
+            "A7 STORE_RECIPE prog=0000000000000007 vs_bytes=44 fs_bytes=0".to_owned(),
+            "A7 SPIRV same=1 differ=0".to_owned(),
+            format!("A7 STORE_RECIPE_CAP rows=2/{}", recipe::MAX_ROWS),
+        ]);
+    }
+
+    fn binary(value: u8) -> Binaries {
+        use recipe::{RecipeOp, RecipeRow};
+        Binaries {
+            vs: vec![value], fs: None,
+            recipes: Recipes {
+                vs: vec![
+                    RecipeRow { op: RecipeOp::Stage, flags: 1, a: 0, b: 0, c: 38 },
+                    RecipeRow { op: RecipeOp::Sgpr, flags: 0, a: 0, b: u32::MAX, c: 32 },
+                ],
+                fs: None,
+            },
+        }
+    }
+
+    #[test]
+    fn intact_b002_is_refused_before_validation_and_the_loader() {
+        use super::super::{BINARY_MAGIC_V2, Bytes, put_bytes, put_u32, put_u64, seal};
+        let root = Temp::new();
+        let folder = Folder::new(&root.0, &identity()).unwrap();
+        let id = 7;
+        let head = BinaryHeader { stage: 1, next_stage: 0, spirv_hash: 8, bindings_hash: 9, subgroup_size: 32 };
+        let headers = Headers { vs: head, fs: None };
+        let path = folder.binary_path(id, "vs").unwrap();
+        fs::create_dir_all(&folder.dir).unwrap();
+        let mut old = BINARY_MAGIC_V2.to_vec();
+        put_bytes(&mut old, folder.identity.as_bytes());
+        put_u32(&mut old, head.stage);
+        put_u32(&mut old, head.next_stage);
+        put_u64(&mut old, head.spirv_hash);
+        put_u64(&mut old, head.bindings_hash);
+        put_u32(&mut old, head.subgroup_size);
+        put_bytes(&mut old, &[42]);
+        seal(&mut old);
+        assert_eq!(Bytes::checked(&old, BINARY_MAGIC_V2).unwrap().bytes(8192).unwrap(), folder.identity.as_bytes());
+        fs::write(&path, &old).unwrap();
+        let result: Attempt<()> = attempt(&folder, id, headers,
+            |_| panic!("B002 reached recipe validation"), |_| panic!("B002 reached the Vulkan callback"));
+        let error = result.result.err().unwrap();
+        assert!(matches!(error, ReloadError::Version));
+        assert!(!error.needs_repair());
+        assert_eq!(result.create_us, 0);
+        assert_eq!(fs::read(&path).unwrap(), old);
+        folder.write_pair(id, headers, binary(42)).unwrap();
+        assert!(attempt(&folder, id, headers, |_| Ok(()), |b| {
+            assert_eq!(b.vs, [42]);
+            Ok(((), 1))
+        }).result.is_ok());
+    }
+
+    #[test]
+    fn offline_stage_recipes_reload_with_the_pair_and_each_field_intact() {
+        use crate::gpu::{exec, shaders};
+        use crate::gpu::native_pass::direct::store_id::{HeaderInputs, PixelInputs, RegisteredStage, StoreId, VertexInputs};
+        use std::num::NonZeroU64;
+
+        let root = Temp::new();
+        let folder = Folder::new(&root.0.join("native"), &identity()).unwrap();
+        let mut program = super::super::tests::sample();
+        let mut ps = super::super::tests::sample().vs;
+        ps.spec = ps.spec.replacen("s1 v ", "s1 f ", 1);
+        ps.header[0x1b] = 1;
+        ps.header.extend_from_slice(&0x203u32.to_le_bytes());
+        ps.header.extend_from_slice(&0x10u32.to_le_bytes());
+        // Resolve a V# and a scalar through the same user pointer.
+        program.vs.code = vec![0xf4080100, 0xfa000000, 0xf4000200, 0xfa000010, 0xbf8cc07f,
+            0xe0301000, 0x80010100, 0x7e040208, 0xbf810000];
+        program.vs.code_hash = shaders::hash_words(&program.vs.code);
+        let mut spec = program.vs.key_spec().unwrap();
+        spec.user_sgprs = 2;
+        spec.resources = vec![rdna::translate::ResSpec::Buffer { format: 0, dst_sel: 0 }];
+        program.vs.spec = spec.to_words();
+        let translate = |p: &super::super::StageRecord| shaders::translate_code_unkept(&p.code, p.code_hash, p.key_spec().unwrap()).unwrap();
+        let vs = translate(&program.vs);
+        let fs = translate(&ps);
+        (program.flags, program.sgpr_pc, program.bindings) = exec::draw::a7_layout(&vs, Some(&fs), true);
+        program.push = true;
+        for (stage, t) in [(&mut program.vs, &vs), (&mut ps, &fs)] {
+            stage.spirv_hash = super::super::words_hash(&exec::module_code_for_objects(&t.out.spirv));
+            stage.write_bits = Some(t.plan.resources.iter().map(|r| {
+                assert_eq!(r.kind, rdna::analysis::ResKind::Buffer);
+                super::super::ResourceWriteBits { written: r.written, global: Some(false) }
+            }).collect());
+        }
+        let vertex = RegisteredStage { content: NonZeroU64::new(1).unwrap(), ps_shader_control: None,
+            inputs: HeaderInputs::Vertex(VertexInputs { wave64: false, instance_location: None }) };
+        let pixel = RegisteredStage { content: NonZeroU64::new(2).unwrap(), ps_shader_control: Some(0x10),
+            inputs: HeaderInputs::Pixel(PixelInputs { wave64: false, input_addr: 0, export_formats: 0,
+                early_tests: false, depth_export_format: 0, export_control: 0 }) };
+        let id = StoreId::new(vertex, Some(pixel), Some(0), None, Ok(false)).unwrap();
+        program.store_ids = super::super::NativeTags::from([super::super::NativeTag::Id(id)]);
+        program.ps = Some(ps);
+        let pair = program.id();
+        program.write(&root.0).unwrap();
+        let program = Program::read(&root.0, pair).unwrap();
+        let checked = Sources::check(&program).unwrap();
+        assert!(checked.hashes_match);
+        let source = checked.sources.unwrap();
+        let make_header = |stage, next_stage, spirv_hash| BinaryHeader { stage, next_stage, spirv_hash,
+            bindings_hash: super::super::bindings_hash(program.flags, &program.bindings), subgroup_size: 0 };
+        let headers = Headers {
+            vs: make_header(1, 16, program.vs.spirv_hash),
+            fs: Some(make_header(16, 0, program.ps.as_ref().unwrap().spirv_hash)),
+        };
+        let binaries = Binaries { vs: vec![1], fs: Some(vec![2]), recipes: source.recipes.clone() };
+        folder.write_pair(pair, headers, binaries).unwrap();
+        let loaded = attempt(&folder, pair, headers, |b| b.validate(&program), |b| {
+            assert_eq!((&b.vs[..], b.fs.as_deref()), (&[1][..], Some(&[2][..])));
+            Ok(((), 0))
+        }).result.unwrap().1;
+        assert_eq!(loaded.vs, source.recipes.vs);
+        assert_eq!(loaded.fs, source.recipes.fs);
+        for (rows, t) in [(&loaded.vs, vs), (&loaded.fs.unwrap(), fs)] {
+            use recipe::{RecipeOp, RecipeRow};
+            use rdna::analysis::{Prov, Ptr};
+            let vertex = t.spec.stage == rdna::translate::Stage::Vertex;
+            let mut expected = vec![
+                RecipeRow { op: RecipeOp::Stage, flags: if t.spec.stage == rdna::translate::Stage::Vertex { 1 } else { 16 },
+                    a: u32::from(t.spec.user_sgprs) << 16, b: if vertex { 3 } else { 0 },
+                    c: rdna::translate::sgpr_data_dwords(&t.plan) },
+                RecipeRow { op: RecipeOp::Sgpr, flags: 0, a: t.out.bindings[0].binding,
+                    b: t.out.sgpr_pc.unwrap_or(u32::MAX), c: rdna::translate::code_base_offset(&t.plan) },
+            ];
+            let offsets = rdna::translate::load_offsets(&t.plan);
+            let root = |expected: &mut Vec<RecipeRow>| {
+                let index = expected.len() as u32;
+                expected.push(RecipeRow { op: RecipeOp::UserPointer, flags: 0, a: 0, b: 0, c: 0 });
+                index
+            };
+            for (i, load) in t.plan.loads.iter().enumerate() {
+                assert_eq!(load.ptr, Ptr::User(0));
+                let pointer = root(&mut expected);
+                expected.push(RecipeRow { op: RecipeOp::Load, flags: u16::from(t.plan.load_data[i]),
+                    a: pointer, b: load.offset, c: offsets[i] | load.dwords << 16 });
+            }
+            if vertex {
+                let resource = &t.plan.resources[0];
+                let flags = (u16::from(resource.read) << 5) | (u16::from(t.plan.blocks[0]) << 8);
+                expected.push(RecipeRow { op: RecipeOp::Resource, flags, a: 0, b: rdna::translate::res_info_offset(&t.plan), c: 0 });
+                for prov in &resource.dwords {
+                    let Prov::Mem(Ptr::User(0), offset) = *prov else { panic!("unexpected source {prov:?}") };
+                    let pointer = root(&mut expected);
+                    expected.push(RecipeRow { op: RecipeOp::MemoryWord, flags: 0, a: pointer, b: offset, c: 0 });
+                }
+                assert_eq!(t.out.bindings[1].kind, rdna::translate::BindingKind::Buffer(0));
+                expected.push(RecipeRow { op: RecipeOp::Binding, flags: 0, a: t.out.bindings[1].binding, b: 0, c: 1 });
+            }
+            assert_eq!(rows, &expected);
+        }
+    }
+
     fn identity() -> Identity {
         Identity {
             uuid: [0x1a; 16], binary_version: 11, vendor: 2, device: 3,
@@ -512,15 +768,14 @@ mod tests {
         let other = Folder::new(&root.0, &past).unwrap();
         let head = BinaryHeader { stage: 1, next_stage: 0, spirv_hash: 8, bindings_hash: 9, subgroup_size: 32 };
         let headers = Headers { vs: head, fs: None };
-        let binary = |bytes| Binaries { vs: vec![bytes], fs: None };
         other.write_pair(7, headers, binary(55)).unwrap();
         other.publish_identity().unwrap();
         folder.write_pair(8, headers, binary(3)).unwrap();
         folder.publish_identity().unwrap();
-        let missing: Attempt<()> = attempt(&folder, 7, headers, |_| panic!("missing files cannot reach the loader"));
+        let missing: Attempt<()> = attempt(&folder, 7, headers, |_| Ok(()), |_| panic!("missing files cannot reach the loader"));
         assert!(matches!(missing.result, Err(ReloadError::Missing)));
         let fake = |b: &Binaries| if b.vs == [42] { Ok(((), 12)) } else { Err((vk::Result::INCOMPATIBLE_SHADER_BINARY_EXT, 7)) };
-        let mismatch = attempt(&folder, 8, headers, fake);
+        let mismatch = attempt(&folder, 8, headers, |_| Ok(()), fake);
         assert!(matches!(mismatch.result, Err(ReloadError::Incompatible)));
         assert_eq!(mismatch.create_us, 7);
         assert!(repair(&folder, vec![7], |id| *id, |_| Err("transient write failure".into())).is_err());
@@ -535,8 +790,8 @@ mod tests {
             folder.publish_identity()
         }).unwrap());
         assert!(!repair(&folder, vec![7, 8], |id| *id, |_| panic!("must not compile twice")).unwrap());
-        assert!(attempt(&folder, 7, headers, fake).result.is_ok());
-        assert!(attempt(&folder, 8, headers, fake).result.is_ok());
+        assert!(attempt(&folder, 7, headers, |_| Ok(()), fake).result.is_ok());
+        assert!(attempt(&folder, 8, headers, |_| Ok(()), fake).result.is_ok());
         assert_eq!(other.read(7, headers).unwrap().vs, [55]);
         assert!(matches!(other.read(8, headers), Err(ReloadError::Missing)));
     }
@@ -552,7 +807,6 @@ mod tests {
         assert_eq!(old.dir, new.dir);
         let head = BinaryHeader { stage: 1, next_stage: 0, spirv_hash: 8, bindings_hash: 9, subgroup_size: 32 };
         let headers = Headers { vs: head, fs: None };
-        let binary = |value| Binaries { vs: vec![value], fs: None };
         old.write_pair(1, headers, binary(31)).unwrap();
         old.write_pair(2, headers, binary(32)).unwrap();
         old.publish_identity().unwrap();

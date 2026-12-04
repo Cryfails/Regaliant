@@ -120,6 +120,12 @@ pub fn note_cpu_args_program(addr: u64) {
     CPU_ARGS_ANY.store(true, std::sync::atomic::Ordering::Release);
 }
 
+/// Whether any program has resolved inputs from its start-instance word on the CPU: one Acquire load.
+/// While false, `cpu_args_program` is false for every address.
+pub(crate) fn cpu_args_any() -> bool {
+    CPU_ARGS_ANY.load(std::sync::atomic::Ordering::Acquire)
+}
+
 pub fn cpu_args_program(addr: u64) -> bool {
     CPU_ARGS_ANY.load(std::sync::atomic::Ordering::Acquire) && CPU_ARGS_PROGRAMS.lock().as_ref().is_some_and(|s| s.contains(&addr))
 }

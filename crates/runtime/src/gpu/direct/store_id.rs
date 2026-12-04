@@ -97,6 +97,9 @@ pub(crate) enum Unformed {
     ColorCount,
     MrtClass,
     EarlyOk,
+    EarlyOkPresetWrites,
+    EarlyOkProgramExports,
+    EarlyOkWitnessDiffers,
     ShaderControlWitnessDiffers,
     CodeChanged,
     CodeCapacity,
@@ -233,6 +236,53 @@ pub(in crate::gpu::native_pass) fn native_early_ok(
 ) -> Result<bool, Unformed> {
     let may_kill = dsc & KILL_ENABLE != 0 || a2m;
     Ok(early_auto && dsc & EXPORT_CONTROL_MASK == 0 && (!may_kill || !(z_write || s_write)))
+}
+
+/// Decoded effective write flags for the selected +911ab0 preset.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(in crate::gpu::native_pass) struct PresetWrites {
+    pub z_write: bool,
+    pub s_write: bool,
+}
+
+impl PresetWrites {
+    /// The marks of the 32 preset bytes, by the one rule capture, seal and claim share (the
+    /// claim's `part_writes`): `z_write = z_enable && z_write_bit`, `s_write = stencil_enable`.
+    /// A selector with no mapping gives `None`; the stencil mask dwords are not read.
+    pub(in crate::gpu::native_pass) fn from_preset(bytes: &[u8; 32]) -> Option<Self> {
+        let preset = super::preset::decode_depth_stencil(bytes).ok()?;
+        Some(Self { z_write: preset.z_enable && preset.z_write_bit, s_write: preset.stencil_enable })
+    }
+}
+
+/// Class P supplies MRTZ export presence from the retained shader instructions
+/// (the same bytes are in the P003 record). The approved object word must
+/// agree on export presence. KILL_ENABLE is supplied by that word.
+pub(super) fn captured_early_ok(
+    code: &[rdna::Inst], dsc: u32, writes: Option<PresetWrites>, early_auto: bool,
+) -> Result<bool, Unformed> {
+    let exports = code.iter().any(|i| i.enc == rdna::Enc::Exp && i.exp_target() == 8 && i.exp_en() != 0);
+    if exports != (dsc & EXPORT_CONTROL_MASK != 0) {
+        return Err(Unformed::EarlyOkProgramExports);
+    }
+    if !early_auto || exports { return Ok(false); }
+    let may_kill = dsc & KILL_ENABLE != 0 || alpha_to_mask_reset()?;
+    if !may_kill { return Ok(true); }
+    let writes = writes.ok_or(Unformed::EarlyOkPresetWrites)?;
+    Ok(!(writes.z_write || writes.s_write))
+}
+
+/// `captured_early_ok` for a seal: the registered 0x203 word and the preset's marks, without the
+/// code-export check (the content hash binds the code capture checked; an export is in the word).
+/// A word that can kill, or alpha to mask at reset, needs the marks: without them it is unformed.
+pub(super) fn sealed_early_ok(dsc: u32, writes: Option<PresetWrites>, early_auto: bool) -> Result<bool, Unformed> {
+    let a2m = alpha_to_mask_reset()?;
+    let (z_write, s_write) = match writes {
+        Some(writes) => (writes.z_write, writes.s_write),
+        None if dsc & KILL_ENABLE != 0 || a2m => return Err(Unformed::EarlyOkPresetWrites),
+        None => (false, false),
+    };
+    native_early_ok(dsc, a2m, z_write, s_write, early_auto)
 }
 
 pub(super) fn alpha_to_mask_reset() -> Result<bool, Unformed> {
@@ -452,6 +502,75 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn capture_forms_only_when_the_program_and_required_preset_inputs_are_available() {
+        let code = rdna::decode_program(&[0xbf810000]).unwrap();
+        assert_eq!(captured_early_ok(&code, 0x10, None, true), Ok(true));
+        assert_eq!(captured_early_ok(&code, 0x50, None, true), Err(Unformed::EarlyOkPresetWrites));
+        let no_writes = PresetWrites { z_write: false, s_write: false };
+        let stencil = PresetWrites { s_write: true, ..no_writes };
+        assert_eq!(captured_early_ok(&code, 0x50, Some(no_writes), true), Ok(true));
+        assert_eq!(captured_early_ok(&code, 0x50, Some(stencil), true), Ok(false));
+        assert_eq!(captured_early_ok(&code, 0x50, None, false), Ok(false));
+        assert_eq!(captured_early_ok(&code, 0x11, None, true), Err(Unformed::EarlyOkProgramExports));
+        let vertex = RegisteredStage { content: NonZeroU64::new(1).unwrap(), ps_shader_control: None,
+            inputs: HeaderInputs::Vertex(VertexInputs { wave64: false, instance_location: None }) };
+        let pixel = RegisteredStage { content: NonZeroU64::new(2).unwrap(), ps_shader_control: Some(0x50),
+            inputs: HeaderInputs::Pixel(PixelInputs { wave64: false, input_addr: 0,
+                export_formats: 0, early_tests: false, depth_export_format: 0, export_control: 0 }) };
+        let form = |writes| StoreId::new(vertex, Some(pixel), Some(0), None, captured_early_ok(&code, 0x50, writes, true));
+        assert_eq!(form(Some(stencil)).unwrap().spec.early_ok, Some(false));
+        assert_eq!(form(None), Err(Unformed::EarlyOkPresetWrites));
+    }
+
+    fn preset_bytes(depth_control: u32, stencil_control: u32) -> [u8; 32] {
+        let mut bytes = [0; 32];
+        bytes[4..8].copy_from_slice(&depth_control.to_le_bytes());
+        bytes[0xc..0x10].copy_from_slice(&stencil_control.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn preset_writes_follow_the_claims_rule_over_a_depth_control_grid() {
+        // The marks the claim holds against the live registers: packet/c2w.rs part_writes
+        // (lines 803-808): [z_enable && z_write_bit, stencil_enable], that is
+        // depth_control & 6 == 6 and depth_control & 1.
+        for dctl in 0..0x400u32 {
+            let expected = PresetWrites { z_write: dctl & 6 == 6, s_write: dctl & 1 != 0 };
+            assert_eq!(PresetWrites::from_preset(&preset_bytes(dctl, 0)), Some(expected), "dctl {dctl:#x}");
+        }
+        // The stencil mask dwords play no part.
+        let mut bytes = preset_bytes(0x7, 0);
+        bytes[0x10..0x20].fill(0xff);
+        assert_eq!(PresetWrites::from_preset(&bytes), Some(PresetWrites { z_write: true, s_write: true }));
+    }
+
+    #[test]
+    fn preset_writes_refuse_an_unmapped_selector() {
+        // Stencil op 2 (ONES) has no mapping: the front fail op always, the back one only when
+        // the back face bit is set.
+        assert_eq!(PresetWrites::from_preset(&preset_bytes(0x7, 2)), None);
+        assert_eq!(PresetWrites::from_preset(&preset_bytes(0x7, 2 << 12)).map(|w| w.z_write), Some(true));
+        assert_eq!(PresetWrites::from_preset(&preset_bytes(0x87, 2 << 12)), None);
+    }
+
+    #[test]
+    fn a_kill_pixel_stage_forms_an_id_per_preset_and_refuses_without_one() {
+        let code = rdna::decode_program(&[0xbf810000]).unwrap();
+        let vertex = RegisteredStage { content: NonZeroU64::new(1).unwrap(), ps_shader_control: None,
+            inputs: HeaderInputs::Vertex(VertexInputs { wave64: false, instance_location: None }) };
+        let pixel = RegisteredStage { content: NonZeroU64::new(2).unwrap(), ps_shader_control: Some(0x50),
+            inputs: HeaderInputs::Pixel(PixelInputs { wave64: false, input_addr: 0,
+                export_formats: 0, early_tests: false, depth_export_format: 0, export_control: 0 }) };
+        let form = |writes| StoreId::new(vertex, Some(pixel), Some(0), None, captured_early_ok(&code, 0x50, writes, true));
+        let read_only = PresetWrites::from_preset(&preset_bytes(0, 0));
+        let depth_write = PresetWrites::from_preset(&preset_bytes(6, 0));
+        let (a, b) = (form(read_only).unwrap(), form(depth_write).unwrap());
+        assert_eq!((a.spec.early_ok, b.spec.early_ok), (Some(true), Some(false)));
+        assert_ne!(a, b, "two presets for one pair are two ids");
+        assert_eq!(form(None), Err(Unformed::EarlyOkPresetWrites));
     }
 
     #[test]

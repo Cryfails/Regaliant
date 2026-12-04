@@ -309,6 +309,17 @@ pub(in crate::gpu::native_pass) struct PacketHeader {
     pub(in crate::gpu::native_pass) inputs: Option<u32>,
     pub(in crate::gpu::native_pass) colors: Option<[u8; 8]>,
     pub(in crate::gpu::native_pass) early: Option<bool>,
+    /// The end of the header's declared user range (the stage's user data dword count, served as
+    /// `spec.*.user_sgprs`), already in the header hash, plus one so the field takes no more room
+    /// than a byte (`Run` is size-checked): read it with `user_end()`. None when the range was not read.
+    pub(in crate::gpu::native_pass) user_end_plus_one: Option<std::num::NonZeroU8>,
+}
+
+impl PacketHeader {
+    /// The declared user range end: the stage's user data dword count.
+    pub(in crate::gpu::native_pass) fn user_end(&self) -> Option<u8> {
+        self.user_end_plus_one.map(|end| end.get() - 1)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -404,6 +415,7 @@ fn decode_packet_header(layout: Layout, data: &[u8; HEADER_BYTES], read: &Read<'
         pair_count: if stage == PIXEL { data[0x5b] } else { 0 }, pairs_matched: pairs_matched.get(),
         hash: hash.get(), complete, instance, wave: pairs.wave,
         inputs: pairs.input_address, colors: pairs.color_formats, early: pairs.early_tests,
+        user_end_plus_one: declaration.user_range.and_then(|range| std::num::NonZeroU8::new(range.end as u8 + 1)),
     }
 }
 
@@ -1309,6 +1321,24 @@ mod tests {
         assert_eq!(packet_header(H, VERTEX, &read, &read).unwrap_err(), PacketHeaderError::Stage);
         let bad_layout = |_: u64, out: &mut [u8]| { out.fill(0); Some(()) };
         assert_eq!(packet_header(H, PIXEL, &bad_layout, &read).unwrap_err(), PacketHeaderError::Layout);
+    }
+
+    #[test]
+    fn the_packet_header_carries_the_declared_user_end() {
+        let decode = |fixture: &Header, stage, unmapped: Option<usize>| {
+            let read = |at: u64, out: &mut [u8]| {
+                let lo = usize::try_from(at.checked_sub(H)?).ok()?;
+                if unmapped.is_some_and(|bad| (lo..lo + out.len()).contains(&bad)) { return None; }
+                out.copy_from_slice(fixture.0.get(lo..lo.checked_add(out.len())?)?);
+                Some(())
+            };
+            packet_header(H, stage, &read, &read).unwrap()
+        };
+        assert_eq!(decode(&Header::new(VERTEX), VERTEX, None).user_end(), Some(3));
+        assert_eq!(decode(&Header::pixel(false, 0), PIXEL, None).user_end(), Some(2));
+        // The range is read with the specials: unreadable, it is absent and the header incomplete.
+        let unread = decode(&Header::new(VERTEX), VERTEX, Some(SPECIALS + 0x16));
+        assert_eq!((unread.user_end(), unread.complete), (None, false));
     }
 
     #[test]

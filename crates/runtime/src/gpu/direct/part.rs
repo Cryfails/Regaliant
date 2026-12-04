@@ -491,6 +491,9 @@ impl Room {
         identity: Identity, handles: u64, members: usize, words: usize,
     ) -> Result<Self, Refusal> {
         match defer::native_reserve(ops_need(members), words) {
+            // The list reserved into is the claimed identity's command buffer: a part pushes through `cb` into
+            // the list of the same buffer, so a different one would let `push_descriptors` fall through unrecorded.
+            Ok(snap) if snap.cb != identity.command_buffer => Err(Refusal::RoomCbChanged),
             Ok(snap) => Ok(Self { snap, identity, handles, issued: false }),
             Err(RoomError::Unheld) => Err(Refusal::Unheld),
             Err(RoomError::Short) => Err(Refusal::DeferRoomShort),
@@ -746,7 +749,8 @@ mod tests {
     use ash::vk::Handle;
 
     const TAG: Tag = Tag { slot: 2, serial: 9, recording: 12 };
-    const BATCH: Identity = Identity { batch: 1, command_buffer: 2, rendering: 3, target: 4 };
+    /// The command buffer is the one `CBS[0]` claims: `Room::reserve` holds the identity to the list it reserved in.
+    const BATCH: Identity = Identity { batch: 1, command_buffer: 0x61, rendering: 3, target: 4 };
     const CLEAR: ClearState = ClearState { substitutes_draw: false, pending: false };
 
     fn preflight<R>(tag: Tag, members: Range<usize>, identity: Identity, clear: ClearState,
@@ -1027,6 +1031,30 @@ mod tests {
         assert_eq!(Room::reserve(BATCH, HANDLES, 1 << 20, WORDS), Err(Refusal::DeferRoomShort));
         assert!(Room::reserve(BATCH, HANDLES, 3, WORDS).is_ok());
         defer::abandon();
+    }
+
+    #[test]
+    fn room_reserve_refuses_a_command_buffer_that_is_not_the_claimed_one() {
+        defer::claim(CBS.map(vk::CommandBuffer::from_raw));
+        let room = Room::reserve(BATCH, HANDLES, 3, WORDS).unwrap();
+        assert_eq!(room.snap.cb, BATCH.command_buffer);
+        let before = defer::native_snapshot().unwrap();
+        // The prologue's buffer (the second claim), another buffer, and none: refused by name, nothing written.
+        for cb in [CBS[1], 0x99, 0] {
+            let other = Identity { command_buffer: cb, ..BATCH };
+            assert_eq!(Room::reserve(other, HANDLES, 3, WORDS), Err(Refusal::RoomCbChanged), "{cb:#x}");
+            // Through the preflight the refusal is the part's, and no `Prepared` exists to claim a member.
+            let part = preflight(TAG, 0..3, other, CLEAR, || {
+                let room = Room::reserve(other, HANDLES, 3, WORDS).map_err(Stopped::Refused)?;
+                Ok((other, Some(room)))
+            });
+            assert!(matches!(part, Preflight::Refused(Refusal::RoomCbChanged)));
+        }
+        let after = defer::native_snapshot().unwrap();
+        assert_eq!((after.ops_len, after.words_len), (before.ops_len, before.words_len));
+        // The same identity with the unclaimed (unreserved) order of the checks: an unclaimed list is still `unheld` first.
+        defer::abandon();
+        assert_eq!(Room::reserve(Identity { command_buffer: 0x99, ..BATCH }, HANDLES, 3, WORDS), Err(Refusal::Unheld));
     }
 
     /// Every register combination of the depth decision's grid: aspects, DB_DEPTH_CONTROL modes, clears, stencil

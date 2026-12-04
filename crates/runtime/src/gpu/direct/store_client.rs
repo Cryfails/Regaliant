@@ -5,9 +5,12 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
 
 use super::super::readers::{PacketHeader, packet_header};
-use super::bindings::StageResourceFacts;
+use super::bindings::{Cx, Guest, GuestWords, PartWords, ReadLog, StageEval, StageResourceFacts, Tally, UserWords, Values, copy_refusal, evaluate_stage};
 use super::capture::{DropReason, Table, mix};
-use super::part::Refusal;
+use super::part::{GS_USER_DATA, Refusal};
+use super::plan::{Lowered, RootGuard, RootRecord, StageHeader};
+use super::span::ShAction;
+use crate::gpu::cp::Space;
 use super::store::PreparedObjects;
 use super::store_id::{MrtClasses, PresetWrites, RegisteredStage, StoreId, Unformed, alpha_to_mask_reset, native_early_ok, sealed_early_ok};
 
@@ -156,6 +159,7 @@ pub(in crate::gpu::native_pass) fn render(out: &mut String, label: &str) {
         rows.entries.used(), rows.misses.load(Relaxed), rows.entries.full(), rows.entries.max_probe(),
     ));
     let _ = writeln!(out, "NPASS C2_CAP label={label} table=pair_ways size={PAIR_CAP} peak={peak} misses={misses} full={full} probes={probes}");
+    super::bindings::render(out, label, super::store::startup::enabled());
 }
 
 /// First-member inputs. Depth and stencil writes come from the game preset.
@@ -416,6 +420,238 @@ fn recorder_check(
     }
     if live_shader_control != ps_word { return Err(Refusal::ShaderControl); }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// P3a: the words of a part, valued once at part open from the sealed record and checked guest reads.
+
+/// A run of the part as the seal holds it. C2-W's `SealedRun` is `{ first, root, stages }`: this
+/// adds the run's lowered pair (from its `SealedPair`).
+pub(in crate::gpu::native_pass) struct RunInput<'a> {
+    /// The run's opener: an index into `sh` and `starts`, from the part's first member.
+    pub first: usize,
+    pub lowered: &'a Lowered,
+    /// The sealed walk's root, None when it was unread.
+    pub root: Option<RootRecord>,
+    /// `[vertex, pixel]` as the seal read them.
+    pub stages: [StageHeader; 2],
+}
+
+/// The direct-slot table of a stage's user data block: at `U + 0`, one u16 per semantic, 0xffff
+/// when absent. The root is semantic 1.
+const UD_DIRECT: u64 = 0;
+const ROOT_SEMANTIC: u64 = 1;
+
+// The old core's SH registers a stage's words are compared with, as dword indices from 0xB000
+// (shaders.rs: GS_USER_DATA, ES_PGM_LO, PS_USER_DATA, PS_PGM_LO). Refusal witnesses only.
+const VERTEX_PGM_LO: u32 = 0xC8;
+const PIXEL_PGM_LO: u32 = 0x08;
+const PIXEL_USER_DATA: u32 = 0x0C;
+
+/// The settled check of a part's reads (`Exec::settled` once R-RES merges it): called once, after
+/// the last read.
+pub(in crate::gpu::native_pass) trait Settle {
+    fn settled(&mut self, mem: &mut dyn GuestWords, log: &ReadLog, tally: &mut Tally) -> Result<(), Refusal>;
+}
+
+/// The fallback until R-RES's settled query and its pre-read epoch exist: every range read again and
+/// compared with what the first read saw. A difference refuses `bind_unknown`, counted
+/// `order_moved`. It sees a write that lands between the two reads. It cannot see a GPU write that is
+/// still pending at both: that is the query's to prove, so credit stays gated on it.
+struct ReRead;
+
+impl Settle for ReRead {
+    fn settled(&mut self, mem: &mut dyn GuestWords, log: &ReadLog, tally: &mut Tally) -> Result<(), Refusal> {
+        tally.settle_calls += 1;
+        tally.settle_ranges += log.len() as u64;
+        // The largest read is one group of loads.
+        let mut again = [0u8; 64];
+        for (address, first) in log.ranges() {
+            let again = again.get_mut(..first.len()).ok_or(Refusal::ProgramInterface)?;
+            if let Err(error) = mem.copy(address, again) {
+                tally.order_reread += 1;
+                return Err(copy_refusal(tally, error));
+            }
+            if again != first {
+                tally.order_moved += 1;
+                return Err(Refusal::BindUnknown);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Evaluates every SGPR and descriptor word of a part in one pass, at part open. Values come from the
+/// sealed record (`runs`), the draw words (`starts`, each member's start instance from the part's
+/// first member) and checked guest reads. `witness` only compares the old core's live registers with
+/// them: it returns whether `(space, index)` holds `want`, and a mismatch refuses. `sh` is each
+/// member's SH action from the part's first member: it must agree with the draw words, and gives no
+/// value. Any refusal leaves `out` empty.
+pub(in crate::gpu::native_pass) fn evaluate_part(
+    out: &mut PartWords, runs: &[RunInput<'_>], sh: &[ShAction], starts: &[u32],
+    witness: &mut dyn FnMut(Space, u32, u32) -> bool,
+) -> Result<(), Refusal> {
+    let begin = crate::gpu::flightrec::now();
+    let mut tally = Tally::default();
+    let result = evaluate(out, runs, sh, starts, witness, &mut Guest::new(), &mut ReRead, &mut tally);
+    tally.parts = 1;
+    tally.runs = runs.len() as u64;
+    tally.reads_max = tally.guest_reads + tally.slot_reads;
+    tally.open.add(crate::gpu::flightrec::now().saturating_sub(begin));
+    tally.flush();
+    result
+}
+
+fn evaluate(
+    out: &mut PartWords, runs: &[RunInput<'_>], sh: &[ShAction], starts: &[u32],
+    witness: &mut dyn FnMut(Space, u32, u32) -> bool, mem: &mut dyn GuestWords, settle: &mut dyn Settle,
+    tally: &mut Tally,
+) -> Result<(), Refusal> {
+    out.clear();
+    let result = open_words(out, runs, sh, starts, witness, mem, settle, tally);
+    if let Err(reason) = result {
+        out.clear();
+        tally.refusal(reason);
+    }
+    result
+}
+
+fn open_words(
+    out: &mut PartWords, runs: &[RunInput<'_>], sh: &[ShAction], starts: &[u32],
+    witness: &mut dyn FnMut(Space, u32, u32) -> bool, mem: &mut dyn GuestWords, settle: &mut dyn Settle,
+    tally: &mut Tally,
+) -> Result<(), Refusal> {
+    // The runs cover the part's members, in order, from the first.
+    let sound = !runs.is_empty() && runs[0].first == 0 && sh.len() == starts.len()
+        && runs.windows(2).all(|pair| pair[0].first < pair[1].first)
+        && runs.last().is_some_and(|run| run.first < starts.len());
+    if !sound { return Err(Refusal::ProgramInterface); }
+    let PartWords { values, reads } = out;
+    let mut first: Option<Placed> = None;
+    for (index, run) in runs.iter().enumerate() {
+        let end = runs.get(index + 1).map_or(starts.len(), |next| next.first);
+        let mut cx = Cx { mem: &mut *mem, log: &mut *reads, tally: &mut *tally };
+        let placed = evaluate_run(&mut cx, values, index, run, run.first..end, sh, starts,
+            (index == 0).then_some(&mut *witness), first.as_ref());
+        match placed {
+            Ok(placed) => if index == 0 { first = Some(placed) },
+            Err(reason) => {
+                if index > 0 { tally.later_runs_refused += 1; }
+                return Err(reason);
+            }
+        }
+    }
+    settle.settled(mem, reads, tally)
+}
+
+/// Where the first run put its stages' roots: later runs must agree.
+struct Placed {
+    root: Option<[u32; 2]>,
+    slots: [Option<u8>; 2],
+}
+
+/// One compare of a live register with a record value. Counted apart; never a value.
+fn witnessed(
+    cx: &mut Cx<'_>, witness: &mut dyn FnMut(Space, u32, u32) -> bool, index: u32, want: u32, reason: Refusal,
+) -> Result<(), Refusal> {
+    cx.tally.witness_reads += 1;
+    if witness(Space::Sh, index, want) { return Ok(()); }
+    cx.tally.witness_refused += 1;
+    Err(reason)
+}
+
+/// The user word that holds the root pair: the stage's direct-slot table entry for semantic 1. Two
+/// checked reads, counted as slot reads.
+fn root_slot(cx: &mut Cx<'_>, user_data: u64, count: u8) -> Result<u8, Refusal> {
+    if user_data == 0 { return Err(Refusal::Root); }
+    let mut table = [0u8; 8];
+    cx.copy(user_data.checked_add(UD_DIRECT).ok_or(Refusal::BindRead)?, &mut table, true)?;
+    let entry = u64::from_le_bytes(table).checked_add(2 * ROOT_SEMANTIC).ok_or(Refusal::BindRead)?;
+    let mut slot = [0u8; 2];
+    cx.copy(entry, &mut slot, true)?;
+    let slot = u16::from_le_bytes(slot);
+    // 0xffff: the stage has no root semantic.
+    if slot == 0xffff { return Err(Refusal::Root); }
+    u8::try_from(slot).ok().filter(|&slot| u16::from(slot) + 2 <= u16::from(count)).ok_or(Refusal::ProgramInterface)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_run(
+    cx: &mut Cx<'_>, values: &mut Values, index: usize, run: &RunInput<'_>, members: std::ops::Range<usize>,
+    sh: &[ShAction], starts: &[u32], mut witness: Option<&mut dyn FnMut(Space, u32, u32) -> bool>,
+    earlier: Option<&Placed>,
+) -> Result<Placed, Refusal> {
+    let lowered = run.lowered;
+    let StageHeader::Header(vs) = run.stages[0] else { return Err(Refusal::ProgramInterface); };
+    let ps = match (run.stages[1], &lowered.pixel) {
+        (StageHeader::Absent, None) => None,
+        (StageHeader::Header(header), Some((stage, _))) => Some((stage, header)),
+        _ => return Err(Refusal::ProgramInterface),
+    };
+    let stages = [Some((false, &lowered.vertex, vs)), ps.map(|(stage, header)| (true, stage, header))];
+    for (_, stage, header) in stages.iter().flatten() {
+        if !header.complete { return Err(Refusal::HeaderChanged); }
+        // The sealed header's declared user range is the stage's user count.
+        if header.user_end() != Some(stage.user_count) { return Err(Refusal::ProgramInterface); }
+    }
+    // The start instance: the user word the header names, the opener's draw word.
+    let location = vs.instance.ok_or(Refusal::ProgramInterface)?;
+    let word = match location {
+        0 => None,
+        location => Some(location.checked_sub(GS_USER_DATA).filter(|&k| k < 32).ok_or(Refusal::ProgramInterface)? as u8),
+    };
+    let vertex = &lowered.vertex;
+    // The translation overwrites the user word it takes as the base instance: it must be the header's.
+    if vertex.base_instance.is_some() && vertex.base_instance != word { return Err(Refusal::ProgramInterface); }
+    let start = *starts.get(run.first).ok_or(Refusal::ProgramInterface)?;
+    // A block word the translation overwrites and the recipe never reads on the CPU may differ between
+    // the run's members: each draws with its own first instance. Any other must not.
+    let covered = word.is_some_and(|k| vertex.base_instance == Some(k) && vertex.user_mask >> k & 1 == 0);
+    if word.is_some() && !covered && starts[members.clone()].iter().any(|&value| value != start) {
+        cx.tally.instance_varies += 1;
+        return Err(Refusal::ProgramInterface);
+    }
+    // The old arm's SH action for each member is a witness of the draw words, never a value.
+    for member in members {
+        let [base_vertex, instance] = sh.get(member).ok_or(Refusal::ProgramInterface)?;
+        let agrees = base_vertex.is_none()
+            && instance.is_none_or(|(register, value)| register == location && value == starts[member]);
+        if !agrees { return Err(Refusal::ShActionDiffers); }
+    }
+    let mut placed = Placed { root: None, slots: [None; 2] };
+    for (pixel, stage, header) in stages.into_iter().flatten() {
+        let inst = if pixel { None } else { word };
+        let root = if (0..stage.user_count).any(|k| Some(k) != inst) {
+            let record = run.root.ok_or(Refusal::Root)?;
+            if record.guards[usize::from(pixel)] != RootGuard::Consumed { return Err(Refusal::Root); }
+            let slot = root_slot(cx, header.root_user, stage.user_count)?;
+            if inst.is_some_and(|k| k == slot || k == slot + 1) { return Err(Refusal::ProgramInterface); }
+            // Between the members of a part no SH write happens, so a later run's root is the first's.
+            if let Some(earlier) = earlier {
+                if earlier.root != Some(record.words) || earlier.slots[usize::from(pixel)] != Some(slot) {
+                    return Err(Refusal::Root);
+                }
+            }
+            placed.root = Some(record.words);
+            placed.slots[usize::from(pixel)] = Some(slot);
+            if let Some(witness) = witness.as_deref_mut() {
+                let base = if pixel { PIXEL_USER_DATA } else { GS_USER_DATA } + u32::from(slot);
+                witnessed(cx, witness, base, record.words[0], Refusal::Root)?;
+                witnessed(cx, witness, base + 1, record.words[1], Refusal::Root)?;
+            }
+            Some((slot, record.words))
+        } else {
+            None
+        };
+        if let Some(witness) = witness.as_deref_mut() {
+            let pgm = if pixel { PIXEL_PGM_LO } else { VERTEX_PGM_LO };
+            witnessed(cx, witness, pgm, (header.entry >> 8) as u32, Refusal::ForeignShader)?;
+            witnessed(cx, witness, pgm + 1, (header.entry >> 40 & 0xff) as u32, Refusal::ForeignShader)?;
+        }
+        let user = UserWords { count: stage.user_count, root, instance: inst.map(|k| (k, start)) };
+        evaluate_stage(cx, StageEval { stage, entry: header.entry, user }, values, index as u16, pixel)?;
+    }
+    Ok(placed)
 }
 
 /// Producer lookup with the same post-relocation header check as first sight.
@@ -736,4 +972,355 @@ mod tests {
             assert_eq!(PROBES.with(Cell::get), 0);
         }
     }
+}
+
+#[cfg(test)]
+mod word_tests {
+    use super::*;
+    use super::super::bindings::tests::{ENTRY, Memory, ROOT, START, family_memory};
+    use super::super::plan::{family, lower, lower_stage, StageInput};
+    use super::super::store::recipe::RecipeOp;
+    use crate::gpu::forward::PacketWord;
+    use crate::mem::GuestCopyError;
+    use std::cell::Cell;
+    use std::num::NonZeroU8;
+
+    /// The stage's user data block `U` and its direct-slot table, as the shader object lays them out.
+    const USER: u64 = 0x1000;
+    const TABLE: u64 = 0x2000;
+    /// The registers a witness is asked about: the root pair at the slot (0), the vertex program
+    /// address, and for a pixel stage its own.
+    const VERTEX_REGISTERS: [u32; 4] = [0x8c, 0x8d, 0xc8, 0xc9];
+
+    fn header(entry: u64, user_end: u8, instance: Option<u32>) -> PacketHeader {
+        PacketHeader {
+            entry, root_user: USER, pair_count: 0, pairs_matched: 0, hash: 1, complete: true, instance,
+            wave: Some(64), inputs: None, colors: None, early: None, user_end_plus_one: NonZeroU8::new(user_end + 1),
+        }
+    }
+
+    fn vertex_header() -> PacketHeader {
+        header(ENTRY, 3, Some(0x8e))
+    }
+
+    fn root() -> RootRecord {
+        RootRecord { words: [ROOT as u32, (ROOT >> 32) as u32], guards: [RootGuard::Consumed, RootGuard::NotConsumed] }
+    }
+
+    fn memory() -> Memory {
+        let mut memory = family_memory();
+        memory.put64(USER, TABLE);
+        memory.put16(TABLE + 2, 0);
+        memory
+    }
+
+    /// The registers the family fixture's record implies.
+    fn registers() -> Vec<(u32, u32)> {
+        vec![(0x8c, ROOT as u32), (0x8d, (ROOT >> 32) as u32), (0xc8, (ENTRY >> 8) as u32), (0xc9, (ENTRY >> 40 & 0xff) as u32)]
+    }
+
+    /// A witness over a register file. It asks nothing outside `allowed` (it panics) and counts asks.
+    struct Regs {
+        file: Vec<(u32, u32)>,
+        allowed: Vec<u32>,
+        asked: Cell<usize>,
+    }
+
+    impl Regs {
+        fn new(file: Vec<(u32, u32)>) -> Self {
+            Self { file, allowed: VERTEX_REGISTERS.to_vec(), asked: Cell::new(0) }
+        }
+
+        fn equals(&self, space: Space, index: u32, want: u32) -> bool {
+            assert_eq!(space, Space::Sh);
+            assert!(self.allowed.contains(&index), "the witness was asked about register {index:#x}");
+            self.asked.set(self.asked.get() + 1);
+            self.file.iter().any(|&(register, value)| register == index && value == want)
+        }
+    }
+
+    fn run<'a>(lowered: &'a Lowered, first: usize, root: Option<RootRecord>, stages: [StageHeader; 2]) -> RunInput<'a> {
+        RunInput { first, lowered, root, stages }
+    }
+
+    fn vertex_only(lowered: &Lowered) -> RunInput<'_> {
+        run(lowered, 0, Some(root()), [StageHeader::Header(vertex_header()), StageHeader::Absent])
+    }
+
+    const NO_SH: ShAction = [None, None];
+
+    struct Opened {
+        result: Result<(), Refusal>,
+        words: PartWords,
+        tally: Tally,
+        memory: Memory,
+        asked: usize,
+    }
+
+    fn open(runs: &[RunInput<'_>], sh: &[ShAction], starts: &[u32], mut memory: Memory, regs: Regs) -> Opened {
+        let mut words = PartWords::default();
+        let mut tally = Tally::default();
+        let result = evaluate(&mut words, runs, sh, starts, &mut |space, index, want| regs.equals(space, index, want),
+            &mut memory, &mut ReRead, &mut tally);
+        Opened { result, words, tally, memory, asked: regs.asked.get() }
+    }
+
+    fn family_part(lowered: &Lowered) -> Opened {
+        open(&[vertex_only(lowered)], &[NO_SH], &[START], memory(), Regs::new(registers()))
+    }
+
+    fn expected_block() -> Vec<u32> {
+        let mut block = vec![0u32; 31];
+        block[..3].copy_from_slice(&[ROOT as u32, (ROOT >> 32) as u32, START]);
+        for i in 0..16 { block[3 + i] = 0xb000 + i as u32; }
+        block[19] = 0xc000;
+        block[20] = 0xc001;
+        block[29] = ENTRY as u32;
+        block[30] = (ENTRY >> 32) as u32;
+        block
+    }
+
+    #[test]
+    fn a_family_part_opens_from_the_record_and_a_matching_witness() {
+        let lowered = family::lowered();
+        let opened = family_part(&lowered);
+        assert_eq!(opened.result, Ok(()));
+        assert_eq!(opened.words.sgpr(0, false), Some(&expected_block()[..]));
+        assert_eq!(opened.words.descriptor(0, false, 1), Some((1, &[0xe0, 0xe1, 0xe2, 0xe3][..])));
+        let tally = &opened.tally;
+        // The slot table (two reads), seven for the chain and loads, and every one read again once.
+        assert_eq!((tally.slot_reads, tally.guest_reads), (2, 7));
+        assert_eq!((tally.settle_calls, tally.settle_ranges, opened.memory.copies), (1, 9, 2 + 7 + 9));
+        // Four compares of the record's values with the live registers; none refused.
+        assert_eq!((opened.asked, tally.witness_reads, tally.witness_refused, tally.refused), (4, 4, 0, 0));
+    }
+
+    #[test]
+    fn a_witness_can_only_refuse_and_a_value_never_comes_from_it() {
+        let lowered = family::lowered();
+        // Each compared register differing refuses by its own name, and nothing is written.
+        for (at, reason) in [(0, Refusal::Root), (1, Refusal::Root), (2, Refusal::ForeignShader), (3, Refusal::ForeignShader)] {
+            let mut file = registers();
+            file[at].1 ^= 1;
+            let opened = open(&[vertex_only(&lowered)], &[NO_SH], &[START], memory(), Regs::new(file));
+            assert_eq!(opened.result, Err(reason), "register {at}");
+            assert_eq!((opened.words.stage_count(), opened.words.reads.len()), (0, 0));
+            assert_eq!((opened.tally.witness_refused, opened.tally.refused), (1, 1));
+        }
+        // A register file that agrees on the compared words and differs everywhere else gives the
+        // same block: the witness is asked only the four, and has no way to hand back a value.
+        let mut other = registers();
+        other.extend((0..0x40).map(|i| (0x100 + i, 0xdead_0000 + i)));
+        let opened = open(&[vertex_only(&lowered)], &[NO_SH], &[START], memory(), Regs::new(other));
+        assert_eq!(opened.words.sgpr(0, false), family_part(&lowered).words.sgpr(0, false));
+        assert_eq!(opened.words.sgpr(0, false), Some(&expected_block()[..]));
+    }
+
+    #[test]
+    fn a_later_run_that_cannot_be_valued_at_open_refuses_the_part_and_is_counted() {
+        let lowered = family::lowered();
+        let good = || run(&lowered, 1, Some(root()), [StageHeader::Header(vertex_header()), StageHeader::Absent]);
+        let two = |second: RunInput<'_>| open(&[vertex_only(&lowered), second], &[NO_SH, NO_SH], &[START, START], memory(), Regs::new(registers()));
+        let opened = two(good());
+        assert_eq!(opened.result, Ok(()));
+        assert_eq!((opened.words.stage_count(), opened.words.sgpr(1, false)), (2, opened.words.sgpr(0, false)));
+        // Two runs are read in one pass and one settled call: the witness is asked once.
+        assert_eq!((opened.asked, opened.tally.settle_calls, opened.tally.slot_reads, opened.tally.later_runs_refused), (4, 1, 4, 0));
+        let reads = opened.memory.copies;
+        // The second run's root unread; stale; a different root from the first run's.
+        for (second, reason) in [
+            (run(&lowered, 1, None, [StageHeader::Header(vertex_header()), StageHeader::Absent]), Refusal::Root),
+            (run(&lowered, 1, Some(RootRecord { guards: [RootGuard::Stale; 2], ..root() }), [StageHeader::Header(vertex_header()), StageHeader::Absent]), Refusal::Root),
+            (run(&lowered, 1, Some(RootRecord { words: [ROOT as u32 + 8, 0], ..root() }), [StageHeader::Header(vertex_header()), StageHeader::Absent]), Refusal::Root),
+            (run(&lowered, 1, Some(root()), [StageHeader::Unread, StageHeader::Absent]), Refusal::ProgramInterface),
+        ] {
+            let opened = two(second);
+            assert_eq!(opened.result, Err(reason));
+            assert_eq!((opened.tally.later_runs_refused, opened.tally.refused, opened.words.stage_count()), (1, 1, 0));
+        }
+        // A refusal at the first run is not a later run's.
+        let first_bad = open(&[run(&lowered, 0, None, [StageHeader::Header(vertex_header()), StageHeader::Absent]), good()],
+            &[NO_SH, NO_SH], &[START, START], memory(), Regs::new(registers()));
+        assert_eq!((first_bad.result, first_bad.tally.later_runs_refused), (Err(Refusal::Root), 0));
+        // No guest read is made after the open: reads happen only inside it (the counter holds).
+        assert!(reads > 0);
+    }
+
+    #[test]
+    fn the_settled_fallback_reads_every_range_again_and_a_moved_word_refuses() {
+        let lowered = family::lowered();
+        // A byte of the first range written between the two reads: the ninth copy is the last of the pass.
+        let mut moved = memory();
+        moved.flip = Some((9, USER));
+        let opened = open(&[vertex_only(&lowered)], &[NO_SH], &[START], moved, Regs::new(registers()));
+        assert_eq!(opened.result, Err(Refusal::BindUnknown));
+        assert_eq!((opened.tally.order_moved, opened.tally.order_reread, opened.words.stage_count()), (1, 0, 0));
+        // The same write after the pass does nothing: nothing is read again later.
+        let mut late = memory();
+        late.flip = Some((10, USER));
+        assert_eq!(open(&[vertex_only(&lowered)], &[NO_SH], &[START], late, Regs::new(registers())).result, Ok(()));
+        // A range that can no longer be read refuses as a read does.
+        struct Gone(Memory, usize);
+        impl GuestWords for Gone {
+            fn copy(&mut self, address: u64, out: &mut [u8]) -> Result<(), GuestCopyError> {
+                self.1 += 1;
+                if self.1 > 9 { return Err(GuestCopyError::Generation); }
+                self.0.copy(address, out)
+            }
+            fn forwarded(&mut self, address: u64, guest: u32) -> PacketWord { self.0.forwarded(address, guest) }
+        }
+        let mut words = PartWords::default();
+        let mut tally = Tally::default();
+        let result = evaluate(&mut words, &[vertex_only(&lowered)], &[NO_SH], &[START], &mut |_, _, _| true,
+            &mut Gone(memory(), 0), &mut ReRead, &mut tally);
+        assert_eq!((result, tally.order_reread, tally.order_moved), (Err(Refusal::BindUnknown), 1, 0));
+    }
+
+    #[test]
+    fn the_start_instance_is_each_members_own_only_where_the_translation_overwrites_it() {
+        let lowered = family::lowered();
+        let members = |lowered: &Lowered, starts: &[u32], location: Option<u32>| {
+            let header = PacketHeader { instance: location, ..vertex_header() };
+            let runs = [run(lowered, 0, Some(root()), [StageHeader::Header(header), StageHeader::Absent])];
+            open(&runs, &vec![NO_SH; starts.len()], starts, memory(), Regs::new(registers()))
+        };
+        // Covered: the base-instance word is not read on the CPU (mask 0b011), so members differ and the
+        // block carries the opener's.
+        let opened = members(&lowered, &[5, 9, 5], Some(0x8e));
+        assert_eq!(opened.result, Ok(()));
+        assert_eq!(opened.words.sgpr(0, false).map(|block| block[2]), Some(5));
+        // A recipe that reads word 2 on the CPU, or one with no base-instance word, needs one value.
+        let mut rows = family::rows();
+        rows[0].b = 0b111;
+        let read = Lowered { vertex: lower_stage(&rows, &family::spec(3), Some(&family::bits()), 0).unwrap(), ..family::lowered() };
+        let mut spec = family::spec(3);
+        spec.base_instance_sgpr = None;
+        let plain = Lowered { vertex: lower_stage(&family::rows(), &spec, Some(&family::bits()), 0).unwrap(), ..family::lowered() };
+        for other in [&read, &plain] {
+            let opened = members(other, &[5, 9], Some(0x8e));
+            assert_eq!((opened.result, opened.tally.instance_varies), (Err(Refusal::ProgramInterface), 1));
+            let same = members(other, &[5, 5, 5], Some(0x8e));
+            assert_eq!((same.result, same.words.sgpr(0, false).map(|block| block[2])), (Ok(()), Some(5)));
+        }
+        // The header's instance word must be the one the translation overwrites.
+        assert_eq!(members(&lowered, &[5], Some(0x8d)).result, Err(Refusal::ProgramInterface));
+        assert_eq!(members(&lowered, &[5], Some(0)).result, Err(Refusal::ProgramInterface));
+        assert_eq!(members(&lowered, &[5], None).result, Err(Refusal::ProgramInterface));
+        // A location past the user words has no word.
+        assert_eq!(members(&lowered, &[5], Some(0x8c + 32)).result, Err(Refusal::ProgramInterface));
+    }
+
+    #[test]
+    fn the_old_arms_sh_action_is_a_witness_of_the_draw_words_and_never_a_value() {
+        let lowered = family::lowered();
+        let with = |sh: ShAction, start: u32| open(&[vertex_only(&lowered)], &[sh], &[start], memory(), Regs::new(registers()));
+        assert_eq!(with(NO_SH, START).result, Ok(()));
+        // The CPU path wrote the start instance at the header's location.
+        assert_eq!(with([None, Some((0x8e, START))], START).result, Ok(()));
+        for wrong in [[None, Some((0x8d, START))], [None, Some((0x8e, START + 1))], [Some((0x90, 3)), None]] {
+            assert_eq!(with(wrong, START).result, Err(Refusal::ShActionDiffers), "{wrong:?}");
+        }
+        // Its value is never the block's: the block holds the draw word.
+        let opened = with([None, Some((0x8e, START))], START);
+        assert_eq!(opened.words.sgpr(0, false).map(|block| block[2]), Some(START));
+    }
+
+    #[test]
+    fn a_record_that_does_not_fit_the_program_refuses_by_name() {
+        let lowered = family::lowered();
+        let vs = StageHeader::Header(vertex_header());
+        let part = |runs: &[RunInput<'_>], sh: &[ShAction], starts: &[u32], memory: Memory| {
+            open(runs, sh, starts, memory, Regs::new(registers())).result
+        };
+        let ok = |input: RunInput<'_>| part(&[input], &[NO_SH], &[START], memory());
+        assert_eq!(ok(vertex_only(&lowered)), Ok(()));
+        // The shape of the part.
+        assert_eq!(part(&[], &[NO_SH], &[START], memory()), Err(Refusal::ProgramInterface));
+        assert_eq!(part(&[run(&lowered, 1, Some(root()), [vs, StageHeader::Absent])], &[NO_SH, NO_SH], &[START, START], memory()), Err(Refusal::ProgramInterface));
+        assert_eq!(part(&[vertex_only(&lowered)], &[NO_SH, NO_SH], &[START], memory()), Err(Refusal::ProgramInterface));
+        assert_eq!(part(&[vertex_only(&lowered), vertex_only(&lowered)], &[NO_SH], &[START], memory()), Err(Refusal::ProgramInterface));
+        // The headers.
+        assert_eq!(ok(run(&lowered, 0, Some(root()), [StageHeader::Unread, StageHeader::Absent])), Err(Refusal::ProgramInterface));
+        assert_eq!(ok(run(&lowered, 0, Some(root()), [StageHeader::Absent, StageHeader::Absent])), Err(Refusal::ProgramInterface));
+        assert_eq!(ok(run(&lowered, 0, Some(root()), [vs, StageHeader::Header(vertex_header())])), Err(Refusal::ProgramInterface));
+        assert_eq!(ok(run(&lowered, 0, Some(root()), [vs, StageHeader::Unread])), Err(Refusal::ProgramInterface));
+        let partial = PacketHeader { complete: false, ..vertex_header() };
+        assert_eq!(ok(run(&lowered, 0, Some(root()), [StageHeader::Header(partial), StageHeader::Absent])), Err(Refusal::HeaderChanged));
+        // The user count of the header against the lowered stage's.
+        for user_end in [None, Some(2), Some(4)] {
+            let header = PacketHeader { user_end_plus_one: user_end.and_then(|end: u8| NonZeroU8::new(end + 1)), ..vertex_header() };
+            assert_eq!(ok(run(&lowered, 0, Some(root()), [StageHeader::Header(header), StageHeader::Absent])), Err(Refusal::ProgramInterface));
+        }
+        // The root: unread, not consumed, stale; no user data block; no root semantic; a slot that
+        // leaves no room for the pair.
+        for record in [None, Some(RootRecord { guards: [RootGuard::NotConsumed; 2], ..root() }), Some(RootRecord { guards: [RootGuard::Stale; 2], ..root() })] {
+            assert_eq!(ok(run(&lowered, 0, record, [vs, StageHeader::Absent])), Err(Refusal::Root));
+        }
+        let no_block = PacketHeader { root_user: 0, ..vertex_header() };
+        assert_eq!(ok(run(&lowered, 0, Some(root()), [StageHeader::Header(no_block), StageHeader::Absent])), Err(Refusal::Root));
+        for (slot, reason) in [(0xffff, Refusal::Root), (2, Refusal::ProgramInterface), (1, Refusal::ProgramInterface), /* the pair would hold the instance word */ (0x100, Refusal::ProgramInterface)] {
+            let mut memory = memory();
+            memory.put16(TABLE + 2, slot);
+            assert_eq!(part(&[vertex_only(&lowered)], &[NO_SH], &[START], memory), Err(reason), "slot {slot:#x}");
+        }
+    }
+
+    #[test]
+    fn a_pixel_stage_with_no_user_data_needs_no_root_and_is_witnessed_by_its_own_program_address() {
+        let mut spec = family::spec(0);
+        spec.stage = rdna::translate::Stage::Fragment;
+        spec.base_instance_sgpr = None;
+        let rows = [family::row(RecipeOp::Stage, 16, 0, 0, 6), family::row(RecipeOp::Sgpr, 0, 0, 4, 4)];
+        let pixel = StageInput { rows: &rows, spec: &spec, write_bits: Some(&[]), code_hash: 2 };
+        let vertex_spec = family::spec(3);
+        let vertex_rows = family::rows();
+        let vertex_bits = family::bits();
+        let vertex = StageInput { rows: &vertex_rows, spec: &vertex_spec, write_bits: Some(&vertex_bits), code_hash: 1 };
+        let lowered = lower(vertex, Some((pixel, 0x50))).unwrap();
+        let ps = header(0x7100_0000, 0, None);
+        let runs = [run(&lowered, 0, Some(root()), [StageHeader::Header(vertex_header()), StageHeader::Header(ps)])];
+        let mut file = registers();
+        file.extend([(0x08, 0x71_0000), (0x09, 0)]);
+        let mut regs = Regs::new(file.clone());
+        regs.allowed.extend([0x08, 0x09]);
+        let opened = open(&runs, &[NO_SH], &[START], memory(), regs);
+        assert_eq!(opened.result, Ok(()));
+        let code = 0x7100_0000u64;
+        assert_eq!(opened.words.sgpr(0, true), Some(&[0, 0, 0, 0, code as u32, (code >> 32) as u32][..]));
+        // Six compares: the vertex root pair and program address, the pixel program address. The
+        // pixel stage reads no slot table of its own.
+        assert_eq!((opened.asked, opened.tally.slot_reads), (6, 2));
+        // A pixel program address that differs refuses as a foreign shader.
+        file.last_mut().unwrap().1 = 1;
+        let mut regs = Regs::new(file);
+        regs.allowed.extend([0x08, 0x09]);
+        assert_eq!(open(&runs, &[NO_SH], &[START], memory(), regs).result, Err(Refusal::ForeignShader));
+        // A pixel header with a user range its lowered stage does not have.
+        let wrong = [run(&lowered, 0, Some(root()), [StageHeader::Header(vertex_header()), StageHeader::Header(header(0x7100_0000, 2, None))])];
+        assert_eq!(open(&wrong, &[NO_SH], &[START], memory(), Regs::new(registers())).result, Err(Refusal::ProgramInterface));
+        // Pixel stage present in the record and absent from the recipe's pair, and the other way.
+        let vertex_only_pair = Lowered { pixel: None, ..lowered.clone() };
+        let runs = [run(&vertex_only_pair, 0, Some(root()), [StageHeader::Header(vertex_header()), StageHeader::Header(ps)])];
+        assert_eq!(open(&runs, &[NO_SH], &[START], memory(), Regs::new(registers())).result, Err(Refusal::ProgramInterface));
+    }
+
+    #[test]
+    fn the_row_is_zero_until_a_part_opens_and_counts_one_part_after() {
+        let row = || {
+            let mut out = String::new();
+            super::super::bindings::render(&mut out, "T", super::super::store::startup::enabled());
+            out
+        };
+        // No part has opened in this process: the store is unset, the row is all zeros.
+        let before = row();
+        assert!(before.starts_with("NPASS C2_WORDS label=T armed=0 parts=0 runs=0 record_words=0 slot_reads=0 guest_reads=0"), "{before}");
+        assert!(before.contains(" refused=0 ") && before.contains(" bind_read=0") && before.trim_end().ends_with("refused_other=0"), "{before}");
+        // One open that refuses (no runs) is one part and one refusal, counted by name.
+        let mut words = PartWords::default();
+        assert_eq!(evaluate_part(&mut words, &[], &[], &[], &mut |_, _, _| panic!("no register is asked")), Err(Refusal::ProgramInterface));
+        let after = row();
+        assert!(after.contains(" parts=1 runs=0 ") && after.contains(" refused=1 ") && after.contains(" program_interface=1 "), "{after}");
+        assert!(after.contains(" witness_reads=0 ") && after.contains(" settle_calls=0 "), "{after}");
+    }
+
 }

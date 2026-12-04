@@ -959,7 +959,17 @@ impl SnapMem<'_> {
 }
 
 impl ::native::record::Memory for SnapMem<'_> {
+    fn read_site(&mut self, addr: u64, out: &mut [u32], site: u8) -> bool {
+        if ::native::exec::clear_reads_on() {
+            if let Some(p) = ::native::exec::clear_hit(addr, 4 * out.len() as u64) {
+                super::shadow::clear_read_note(addr, out.len(), site | 16, p);
+            }
+        }
+        self.read(addr, out)
+    }
+
     fn read(&mut self, addr: u64, out: &mut [u32]) -> bool {
+        clear_watch_read(addr, 4 * out.len() as u64);
         if let Some(s) = self.snap {
             let o = (addr & (PAGE - 1)) as usize;
             let n = 4 * out.len();
@@ -1590,6 +1600,121 @@ fn gather_seq_report(window: &str, seq: &mut Vec<(u64, u32, u32, Vec<(u8, u32)>,
         crate::info!("native exec:   gather {i}: {kind} of queue {q:#x}: {count} pages ({}); in the written ranges of {}", s.join(", "), if w.is_empty() { "none noted".to_string() } else { w.join(", ") });
     }
     seq.clear();
+}
+
+/// The title's buffer clear (`cs_memset32`: dst[i] = src[i mod n] for i < count).
+const CS_MEMSET32: u64 = 0x9bd4e2b821404a17;
+
+/// `DS_NATIVE_CLEAR_READS`: a clear's written ranges' pages marked (`native::exec::CLEAR_PAGES`)
+/// and its ranges counted.
+fn clear_mark(wb: &[(u64, u64)]) {
+    use ::native::exec::{CLEAR_BASE, CLEAR_PAGES};
+    CLEAR_BASE.store(MARKS_BASE, Ordering::Relaxed);
+    let end = MARKS_BASE + rdna::kernels::MARK_SPAN_BYTES;
+    let mut r = super::shadow::CLEAR_RANGES.lock();
+    let r = r.get_or_insert_with(std::collections::BTreeMap::new);
+    for &(a, n) in wb {
+        let e = r.entry(a).or_insert((n, 0));
+        e.0 = e.0.max(n);
+        e.1 += 1;
+        let (p0, p1) = (a.max(MARKS_BASE), (a + n).min(end));
+        let mut p = p0 & !(PAGE - 1);
+        while p < p1 {
+            let i = (p - MARKS_BASE) >> 12;
+            CLEAR_PAGES[(i / 64) as usize].fetch_or(1 << (i % 64), Ordering::Relaxed);
+            p += PAGE;
+        }
+    }
+}
+
+/// The title's buffer clears held (core system 2, 2026-12-04; on by default in alone mode,
+/// `DS_NATIVE_CLEAR_HOLD=0` off, `=<n>` the flips of steady play before the holds, 64 by
+/// default; the level load +3.6% and the turn +5.4%, NATIVE-FINDINGS.md): the MiBs the title's
+/// buffer clears (`cs_memset32`) write whole, flip after flip, that the front never reads are
+/// held as the GPU-private memory is (`Run::private_flip`): their GPU stores set no marks, so the
+/// gathers never store them into guest memory. On the census of 2026-12-04
+/// (`DS_NATIVE_CLEAR_READS`, runs -105232 to -110308) the title's 8 MiB buffer cleared every flip
+/// was ~2,048 of the ~4,960 pages the first group's gathers stored at the title's first wait, and
+/// no thread of ours read it since the boot. Learned by range and held only in steady play: a
+/// clear's range (its whole MiBs) once it was cleared at 64 flips or more and at one of the last
+/// 32 and the front never read any of it, after `clear_hold()` flips in a row of 500 draws or
+/// more, all released at 8 flips in a row with fewer (a loading screen, the menus). A range the
+/// front reads in part (`clear_watch_read`) is never held again: released at the next flip if it was,
+/// and logged (that first read was stale). Held from the menus on, the GPU-built descriptor
+/// tables' range was read stale in the loading (-111542 per MiB after 16 flips, -112257 by range
+/// once the front had read a small range in the menus: at flip 1201 both, and 2678 in the first).
+/// The held memory's words stay in the mirror: a release leaves guest memory as it was at the
+/// hold until the GPU writes those words again (the title clears these every flip).
+fn clear_hold() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| match std::env::var("DS_NATIVE_CLEAR_HOLD").ok().and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(0) => 0,
+        Some(1) | None => 64,
+        Some(n) => n,
+    })
+}
+
+/// `clear_hold`: the MiBs of the written-bit map's span (from `MARKS_BASE`, a bit each) a clear
+/// wrote whole with no read of the front's seen since (`CLEAR_WATCH`), those the front read
+/// (`CLEAR_READ_MIBS`: never held), and those `Run::private_flip` holds (`CLEAR_HELD`), with the
+/// front's reads of a held one (`CLEAR_HELD_READS`: stale words read).
+static CLEAR_WATCH: [AtomicU64; 512] = [const { AtomicU64::new(0) }; 512];
+static CLEAR_READ_MIBS: [AtomicU64; 512] = [const { AtomicU64::new(0) }; 512];
+static CLEAR_HELD: [AtomicU64; 512] = [const { AtomicU64::new(0) }; 512];
+static CLEAR_WATCHING: AtomicBool = AtomicBool::new(false);
+static CLEAR_HELD_READS: AtomicU64 = AtomicU64::new(0);
+/// `gpu_private_watch`: the held clears' pages the CPU touched (any thread, ours too).
+static CLEAR_TOUCHED: AtomicU64 = AtomicU64::new(0);
+
+/// `clear_hold`: guest [a, a + n) read by the front (`shadow::Guest`, `SnapMem`). A watched MiB's
+/// first read marks it read: never held again, and released at the next flip if held.
+#[inline]
+pub(super) fn clear_watch_read(a: u64, n: u64) {
+    if !CLEAR_WATCHING.load(Ordering::Relaxed) || n == 0 || a.saturating_add(n) <= MARKS_BASE {
+        return;
+    }
+    let (m0, m1) = ((a.max(MARKS_BASE) - MARKS_BASE) >> 20, ((a + n - 1 - MARKS_BASE) >> 20).min(32767));
+    for m in m0..=m1 {
+        let (w, b) = ((m / 64) as usize, 1u64 << (m % 64));
+        if CLEAR_WATCH[w].load(Ordering::Relaxed) & b == 0 {
+            continue;
+        }
+        CLEAR_WATCH[w].fetch_and(!b, Ordering::Relaxed);
+        CLEAR_READ_MIBS[w].fetch_or(b, Ordering::Relaxed);
+        if CLEAR_HELD[w].load(Ordering::Relaxed) & b != 0 && CLEAR_HELD_READS.fetch_add(1, Ordering::Relaxed) < 16 {
+            crate::warn!("native exec: the title's buffer clears (DS_NATIVE_CLEAR_HOLD): the front read held MiB {:#x} ({a:#x}+{n:#x}), its words there stale; released at the next flip", MARKS_BASE + (m << 20));
+        }
+    }
+}
+
+/// `clear_hold`: a clear's written ranges noted by their first byte (the largest size, the flips
+/// they were cleared at, the last, their engine owner) and every MiB they touch watched for the
+/// front's reads.
+fn clear_learn(ranges: &mut HashMap<u64, (u64, u32, u64, u8)>, flips: u64, wb: &[(u64, u64)]) {
+    let end = MARKS_BASE + rdna::kernels::MARK_SPAN_BYTES;
+    for &(a, n) in wb {
+        let (a0, a1) = (a.max(MARKS_BASE), a.saturating_add(n).min(end));
+        if a1 <= a0 {
+            continue;
+        }
+        let owner = crate::engine::owner(a0);
+        let e = ranges.entry(a0).or_insert((a1 - a0, 0, u64::MAX, owner));
+        if e.3 != owner {
+            *e = (a1 - a0, 0, u64::MAX, owner);
+        }
+        e.0 = e.0.max(a1 - a0);
+        if e.2 != flips {
+            e.1 += 1;
+            e.2 = flips;
+        }
+        for m in ((a0 - MARKS_BASE) >> 20)..=((a1 - 1 - MARKS_BASE) >> 20) {
+            let (w, b) = ((m / 64) as usize, 1u64 << (m % 64));
+            if CLEAR_READ_MIBS[w].load(Ordering::Relaxed) & b == 0 && CLEAR_WATCH[w].load(Ordering::Relaxed) & b == 0 {
+                CLEAR_WATCH[w].fetch_or(b, Ordering::Relaxed);
+                CLEAR_WATCHING.store(true, Ordering::Relaxed);
+            }
+        }
+    }
 }
 
 /// The gathers' census: a dispatch's or draw's written ranges noted for the census flip's next
@@ -9102,6 +9227,8 @@ struct XStats {
     wbc_writers: HashMap<u64, Vec<(u64, u64, u64)>>,
     /// The flip and its next gather's index, for `wbc_writers`.
     wbc_idx: (u64, u64),
+    /// `DS_NATIVE_CLEAR_READS`: the flip of the last report.
+    clear_reads_flip: u64,
     wbc_flips: u64,
     /// `arm_census`: the most faults in one round (16 flips) since the last report.
     arm_fault_peak: u64,
@@ -9300,6 +9427,18 @@ struct Run {
     private_mibs: Vec<u64>,
     /// `gpu_private_watch`: the MiBs armed against any access through the host.
     private_armed: Vec<u64>,
+    /// `clear_hold`: the clears' ranges (`clear_learn`: by their first byte, the largest size, the
+    /// flips they were cleared at, the last, their engine owner), the GPU-type allocators (by ID,
+    /// read with `private_ids`), `CLEAR_HELD_READS` at the last `private_flip`, the executor's
+    /// draws at the last flip, the flips of steady play (500 draws or more, light ones in it
+    /// counted apart) and whether the holds were on at the last flip.
+    clear_ranges: HashMap<u64, (u64, u32, u64, u8)>,
+    clear_gpu_ids: [bool; 256],
+    clear_reads_seen: u64,
+    clear_draws_at: u64,
+    clear_play: u64,
+    clear_light: u64,
+    clear_open: bool,
     arm_was_on: bool,
     /// `arm_cpu_on` at the last arming round.
     arm_cpu_was: bool,
@@ -11694,19 +11833,47 @@ impl Run {
     /// held region's words of those that changed written in the GPU's order (`Exec::held_fill`):
     /// set, the MiB's stores set no marks from the work after it; cleared, they mark again (the
     /// MiB left those allocators: its unmarked words were theirs). A census line every 608 flips.
+    /// `clear_hold`: the clears' MiBs held with them, and at the flip after a read of a held one or
+    /// a change of steady play.
     fn private_flip(&mut self) {
-        if !gpu_private_on() || !exact_wb() || self.flips % 16 != 0 {
+        let clears = clear_hold() > 0 && exact_wb();
+        let mut turned = false;
+        if clears {
+            let d = self.stats.draws.saturating_sub(self.clear_draws_at);
+            self.clear_draws_at = self.stats.draws;
+            // (Steady play ends at 8 flips in a row of fewer: one light flip, as at the level
+            // load's flip 2593 in -112951, is no loading screen.)
+            if d >= 500 {
+                self.clear_play += 1;
+                self.clear_light = 0;
+            } else {
+                self.clear_light += 1;
+                if self.clear_light >= 8 {
+                    self.clear_play = 0;
+                }
+            }
+            let open = self.clear_play >= clear_hold();
+            turned = open != self.clear_open;
+            self.clear_open = open;
+        }
+        let reads = CLEAR_HELD_READS.load(Ordering::Relaxed);
+        if !(gpu_private_on() || clears) || !exact_wb() || (self.flips % 16 != 0 && reads == self.clear_reads_seen && !turned) {
             return;
         }
+        self.clear_reads_seen = reads;
         if self.private_ids_at == 0 || self.flips >= self.private_ids_at + 256 {
             let names = gpu_private_names();
-            let mut ids = [false; 256];
+            let (mut ids, mut gpu) = ([false; 256], [false; 256]);
             for a in crate::engine::allocators() {
-                if a.mtype == 2 && a.id != 0 && names.iter().any(|n| a.name.starts_with(n.as_str())) {
-                    ids[a.id as usize] = true;
+                if a.mtype == 2 && a.id != 0 {
+                    gpu[a.id as usize] = true;
+                    if names.iter().any(|n| a.name.starts_with(n.as_str())) {
+                        ids[a.id as usize] = true;
+                    }
                 }
             }
             self.private_ids = ids;
+            self.clear_gpu_ids = gpu;
             self.private_ids_at = self.flips.max(1);
         }
         let n = (rdna::kernels::MARK_SPAN_BYTES >> 20) as usize;
@@ -11717,6 +11884,61 @@ impl Run {
         for m in 0..n {
             if self.private_ids[crate::engine::owner(MARKS_BASE + ((m as u64) << 20)) as usize] {
                 now[m / 64] |= 1 << (m % 64);
+            }
+        }
+        // (`clear_hold`: in steady play, the whole MiBs of the clears' ranges cleared at 64 flips
+        // or more and at one of the last 32, a GPU-type allocator's still and as when cleared, not
+        // the cull counts' array's, none of the range read by the front.)
+        let mut clear_held = 0u32;
+        if clears {
+            let f = self.flips;
+            self.clear_ranges.retain(|_, e| f.saturating_sub(e.2) <= 256);
+            let read = |m: u64| CLEAR_READ_MIBS[(m / 64) as usize].load(Ordering::Relaxed) >> (m % 64) & 1 != 0;
+            if turned {
+                static N: AtomicU64 = AtomicU64::new(0);
+                if N.fetch_add(1, Ordering::Relaxed) < 40 {
+                    crate::info!("native exec: the title's buffer clears (DS_NATIVE_CLEAR_HOLD): steady play {} at flip {f}", if self.clear_open { "begun, their holds on" } else { "ended, their holds off" });
+                }
+            }
+            // (A range read in part: every MiB it touches taken as read, overlapping ranges so too.)
+            loop {
+                let mut more = false;
+                for (&a, e) in &self.clear_ranges {
+                    let (m0, m1) = ((a - MARKS_BASE) >> 20, (a + e.0 - 1 - MARKS_BASE) >> 20);
+                    if (m0..=m1).any(read) && !(m0..=m1).all(read) {
+                        for m in m0..=m1 {
+                            let (w, b) = ((m / 64) as usize, 1u64 << (m % 64));
+                            CLEAR_READ_MIBS[w].fetch_or(b, Ordering::Relaxed);
+                            CLEAR_WATCH[w].fetch_and(!b, Ordering::Relaxed);
+                        }
+                        more = true;
+                    }
+                }
+                if !more {
+                    break;
+                }
+            }
+            let (ca, cn) = crate::cullread::array_range();
+            let mut held = vec![0u64; 512];
+            if self.clear_open {
+                for (&a, e) in &self.clear_ranges {
+                    if e.1 < 64 || f.saturating_sub(e.2) > 32 || !self.clear_gpu_ids[e.3 as usize] {
+                        continue;
+                    }
+                    let (m0, m1) = ((a - MARKS_BASE + (1 << 20) - 1) >> 20, (a + e.0 - MARKS_BASE) >> 20);
+                    for m in m0..m1.min(n as u64) {
+                        let ma = MARKS_BASE + (m << 20);
+                        let cull = ca != 0 && ma < ca + cn && ca < ma + (1 << 20);
+                        if !read(m) && !cull && crate::engine::owner(ma) == e.3 {
+                            held[(m / 64) as usize] |= 1 << (m % 64);
+                            now[(m / 64) as usize] |= 1 << (m % 64);
+                        }
+                    }
+                }
+            }
+            for (i, w) in held.iter().enumerate() {
+                CLEAR_HELD[i].store(*w, Ordering::Relaxed);
+                clear_held += w.count_ones();
             }
         }
         // (Runs of MiBs that changed the same way.)
@@ -11758,7 +11980,7 @@ impl Run {
             static N: AtomicU64 = AtomicU64::new(0);
             if N.fetch_add(1, Ordering::Relaxed) < 40 {
                 let held: u32 = self.private_mibs.iter().map(|w| w.count_ones()).sum();
-                crate::info!("native exec: GPU-private memory (DS_NATIVE_GPU_PRIVATE {:?}) at flip {}: {set} MiB held, {cleared} released in {} runs; {held} MiB held now", gpu_private_names(), self.flips, runs.len());
+                crate::info!("native exec: GPU-private memory (DS_NATIVE_GPU_PRIVATE {:?}) at flip {}: {set} MiB held, {cleared} released in {} runs; {held} MiB held now, {clear_held} of them for the title's buffer clears (DS_NATIVE_CLEAR_HOLD)", gpu_private_names(), self.flips, runs.len());
             }
         }
         if gpu_private_watch() && self.flips % 256 == 0 {
@@ -11776,6 +11998,9 @@ impl Run {
                     // (64 pages a word of armed bits.)
                     let t: u32 = (0..4u64).map(|k| (!crate::hosted::armed_word(a + (k << 18))).count_ones()).sum();
                     touched += t as u64;
+                    if CLEAR_HELD[m / 64].load(Ordering::Relaxed) >> (m % 64) & 1 != 0 {
+                        CLEAR_TOUCHED.fetch_add(t as u64, Ordering::Relaxed);
+                    }
                     if !held {
                         crate::hosted::disarm(a, 1 << 20);
                         self.private_armed[m / 64] &= !(1 << (m % 64));
@@ -11813,6 +12038,15 @@ impl Run {
         }
         if self.flips % 608 == 0 {
             let held: u32 = self.private_mibs.iter().map(|w| w.count_ones()).sum();
+            if clears {
+                let count = |v: &[AtomicU64; 512]| v.iter().map(|w| w.load(Ordering::Relaxed).count_ones()).sum::<u32>();
+                crate::info!("native exec: the title's buffer clears (DS_NATIVE_CLEAR_HOLD) at flip {}: {clear_held} MiB held, {} ranges known, {} MiB watched for the front's reads, {} taken as read by the front (never held); {} reads of held MiBs by the front so far{}", self.flips, self.clear_ranges.len(), count(&CLEAR_WATCH), count(&CLEAR_READ_MIBS), CLEAR_HELD_READS.load(Ordering::Relaxed), if gpu_private_watch() { format!(", {} of their pages touched by the CPU (the watch)", CLEAR_TOUCHED.load(Ordering::Relaxed)) } else { String::new() });
+                if self.flips % 1216 == 0 {
+                    let mut v: Vec<(u64, u64, bool)> = self.clear_ranges.iter().filter(|(_, e)| e.0 >= 1 << 20).map(|(&a, e)| (a, e.0, (((a - MARKS_BASE) >> 20)..=((a + e.0 - 1 - MARKS_BASE) >> 20)).any(|m| CLEAR_HELD[(m / 64) as usize].load(Ordering::Relaxed) >> (m % 64) & 1 != 0))).collect();
+                    v.sort_by_key(|x| std::cmp::Reverse(x.1));
+                    crate::info!("native exec: the title's buffer clears: their ranges of a MiB or more: {}", v.iter().take(12).map(|(a, n, h)| format!("{a:#x}+{n:#x}{}", if *h { " held" } else { "" })).collect::<Vec<_>>().join(", "));
+                }
+            }
             crate::info!("native exec: GPU-private memory at flip {}: {held} MiB held; so far {} pages uploaded into them from guest memory, {} reads of guest memory there by the walk and the records (DS_NATIVE_GPU_PRIVATE){}", self.flips, ::native::exec::PRIVATE_UPLOADS.load(Ordering::Relaxed), ::native::exec::PRIVATE_READS.load(Ordering::Relaxed), if gpu_private_watch() { format!("; the watch: {} held pages touched by the CPU, {} MiB armings, {} failed", PRIVATE_TOUCHED[0].load(Ordering::Relaxed), PRIVATE_TOUCHED[1].load(Ordering::Relaxed), PRIVATE_TOUCHED[2].load(Ordering::Relaxed)) } else { String::new() });
             let sites = ::native::exec::private_sites();
             if !sites.is_empty() {
@@ -13032,6 +13266,10 @@ impl Run {
                     if ::native::exec::wb_owners_on() {
                         gather_seq_report(&n, &mut self.stats.wbc_seq);
                     }
+                    if ::native::exec::clear_reads_on() {
+                        super::shadow::clear_reads_report(&n, self.flips.saturating_sub(self.stats.clear_reads_flip));
+                        self.stats.clear_reads_flip = self.flips;
+                    }
                     if gather_owners() {
                         let flips = self.flips.saturating_sub(self.stats.gath_owners_flip).max(1) as f64;
                         let names: HashMap<u8, String> = crate::engine::allocators().into_iter().map(|a| (a.id, a.name)).collect();
@@ -13942,6 +14180,12 @@ impl Run {
         // dispatch's, then its run's with them.)
         if alone() && !d.wb.is_empty() {
             wbc_note(&mut self.stats, self.ex.wbc_on, self.flips, d.prog.hash, &d.wb);
+            if d.prog.hash == CS_MEMSET32 && ::native::exec::clear_reads_on() {
+                clear_mark(&d.wb);
+            }
+            if d.prog.hash == CS_MEMSET32 && clear_hold() > 0 && exact_wb() {
+                clear_learn(&mut self.clear_ranges, self.flips, &d.wb);
+            }
             self.img.note_buffer_stores(&d.wb, d.prog.hash);
             let r = exact_split(&d.wb, pipe.marked);
             self.wb_pending.extend_from_slice(&r);
@@ -14178,6 +14422,12 @@ impl Run {
         // (Alone mode: the ranges it writes, for the next effect's write-backs.)
         if alone() && !d.wb.is_empty() {
             wbc_note(&mut self.stats, self.ex.wbc_on, self.flips, d.prog.hash, &d.wb);
+            if d.prog.hash == CS_MEMSET32 && ::native::exec::clear_reads_on() {
+                clear_mark(&d.wb);
+            }
+            if d.prog.hash == CS_MEMSET32 && clear_hold() > 0 && exact_wb() {
+                clear_learn(&mut self.clear_ranges, self.flips, &d.wb);
+            }
             self.img.note_buffer_stores(&d.wb, d.prog.hash);
             let r = exact_split(&d.wb, pipe.marked);
             self.wb_pending.extend_from_slice(&r);
@@ -15378,7 +15628,7 @@ fn run(rx: Receiver<Msg>) {
             Err(e) => crate::warn!("native exec: alone mode: no written-bit map ({e}): ranges written back as before"),
         }
     }
-    let mut r = Run { wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), gath_lanes: VecDeque::new(), dma_dirty: Pages::default(), imports: None, known: Vec::new(), look_floor: 0, label_due: Default::default(), pending_labels: BTreeMap::new(), label_rel: Default::default(), win_copy: Default::default(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), landed_pg: Vec::new(), ranges_pending: VecDeque::new(), ab_phase: (0, 0, 0, Duration::ZERO), chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), op_n: 0, member_tpl: None, grave: Vec::new(), grave_tx: None, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), drain_note: None, share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new() };
+    let mut r = Run { wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), gath_lanes: VecDeque::new(), dma_dirty: Pages::default(), imports: None, known: Vec::new(), look_floor: 0, label_due: Default::default(), pending_labels: BTreeMap::new(), label_rel: Default::default(), win_copy: Default::default(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), landed_pg: Vec::new(), ranges_pending: VecDeque::new(), ab_phase: (0, 0, 0, Duration::ZERO), chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), op_n: 0, member_tpl: None, grave: Vec::new(), grave_tx: None, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), drain_note: None, share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new(), clear_ranges: HashMap::new(), clear_gpu_ids: [false; 256], clear_reads_seen: 0, clear_draws_at: 0, clear_play: 0, clear_light: 0, clear_open: false };
     // (The pipelines kept from earlier runs started on the prebuild workers, NATIVE-DESIGN.md 8.1;
     // not with the translator's probe, whose spec they lack.)
     if alone() && prebuild_on() && super::prep::on() && probe_spec().is_none() {

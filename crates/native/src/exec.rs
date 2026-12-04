@@ -682,6 +682,32 @@ pub fn private_sites() -> Vec<(String, u64, u64, u64)> {
     PRIVATE_SITES.lock().map(|v| v.iter().map(|e| (format!("{}:{}", e.0.file().rsplit(['/', '\\']).next().unwrap_or(""), e.0.line()), e.1, e.2, e.3)).collect()).unwrap_or_default()
 }
 
+/// `DS_NATIVE_CLEAR_READS=1` (diagnosis, 2026-12-04): the pages the title's buffer clears
+/// (`cs_memset32`) wrote, a bit a page from `CLEAR_BASE` (kept: the same buffers every frame), and
+/// those of them the record writer read since the last report (`CLEAR_READ`).
+pub static CLEAR_PAGES: [std::sync::atomic::AtomicU64; 131072] = [const { std::sync::atomic::AtomicU64::new(0) }; 131072];
+pub static CLEAR_READ: [std::sync::atomic::AtomicU64; 131072] = [const { std::sync::atomic::AtomicU64::new(0) }; 131072];
+/// `CLEAR_READ` since the boot (not cleared at the reports).
+pub static CLEAR_READ_EVER: [std::sync::atomic::AtomicU64; 131072] = [const { std::sync::atomic::AtomicU64::new(0) }; 131072];
+pub static CLEAR_BASE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn clear_reads_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_CLEAR_READS").ok().as_deref() == Some("1"))
+}
+
+/// The first page of guest [a, a + n) in `CLEAR_PAGES` (its index from `CLEAR_BASE`), if any.
+#[inline]
+pub fn clear_hit(a: u64, n: u64) -> Option<u64> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let base = CLEAR_BASE.load(Relaxed);
+    if base == 0 || n == 0 || a.saturating_add(n) <= base {
+        return None;
+    }
+    let (p0, p1) = ((a.max(base) - base) >> 12, ((a + n - 1 - base) >> 12).min(8_388_607));
+    (p0..=p1).find(|&p| CLEAR_PAGES[(p / 64) as usize].load(Relaxed) >> (p % 64) & 1 != 0)
+}
+
 /// Whether guest [a, a + n) touches a MiB of `PRIVATE_MIBS`.
 #[inline]
 pub fn private_hit(a: u64, n: u64) -> bool {

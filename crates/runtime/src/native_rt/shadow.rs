@@ -88,7 +88,138 @@ fn guest_known(addr: u64, n: u64) -> bool {
     true
 }
 
+thread_local! {
+    /// `DS_NATIVE_CLEAR_READS`: the program whose record this thread writes now.
+    static CLEAR_PROG: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// This thread's kind for the census: 1 the records' thread, 2 the pre-walk, 3 the walk, 4
+    /// the executor, 0 another.
+    static CLEAR_THREAD: std::cell::Cell<u8> = const { std::cell::Cell::new(255) };
+}
+
+/// `DS_NATIVE_CLEAR_READS`: (site, dwords, program, thread) -> (reads, a few addresses read).
+static CLEAR_READS: Mutex<Option<HashMap<(u8, u32, u64, u8), (u64, Vec<u64>)>>> = Mutex::new(None);
+
+/// `DS_NATIVE_CLEAR_READS`: the clears' written ranges seen (start -> length) and their count.
+pub(crate) static CLEAR_RANGES: Mutex<Option<std::collections::BTreeMap<u64, (u64, u64)>>> = Mutex::new(None);
+
+/// A read of the clears' pages noted (`DS_NATIVE_CLEAR_READS`), its first page `page`.
+pub(crate) fn clear_read_note(addr: u64, dwords: usize, site: u8, page: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    ::native::exec::CLEAR_READ[(page / 64) as usize].fetch_or(1 << (page % 64), Relaxed);
+    ::native::exec::CLEAR_READ_EVER[(page / 64) as usize].fetch_or(1 << (page % 64), Relaxed);
+    let th = CLEAR_THREAD.with(|c| {
+        if c.get() == 255 {
+            let k = match std::thread::current().name() {
+                Some("native-records") => 1,
+                Some("native-prewalk") => 2,
+                Some("native-walk") => 3,
+                Some("native-exec") => 4,
+                _ => 0,
+            };
+            c.set(k);
+        }
+        c.get()
+    });
+    let prog = CLEAR_PROG.with(|c| c.get());
+    let mut g = CLEAR_READS.lock();
+    let e = g.get_or_insert_with(HashMap::new).entry((site, dwords as u32, prog, th)).or_insert((0, Vec::new()));
+    e.0 += 1;
+    if e.1.len() < 6 {
+        e.1.push(addr);
+    }
+}
+
+/// `DS_NATIVE_CLEAR_READS`: the program whose record this thread writes next.
+pub(crate) fn clear_prog(hash: u64) {
+    CLEAR_PROG.with(|c| c.set(hash));
+}
+
+/// `DS_NATIVE_CLEAR_READS` at a window's mark: the reads of the clears' pages since the last
+/// report, by site, size, program and thread, the pages read, and the clears' ranges.
+pub(crate) fn clear_reads_report(window: &str, flips: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let f = flips.max(1) as f64;
+    let mut pages = 0u64;
+    for w in ::native::exec::CLEAR_READ.iter() {
+        pages += w.swap(0, Relaxed).count_ones() as u64;
+    }
+    let held: u64 = ::native::exec::CLEAR_PAGES.iter().map(|w| w.load(Relaxed).count_ones() as u64).sum();
+    // (The clears' pages in guest memory now: all zero, or their nonzero dwords; and of the pages
+    // the record writer read, the same.)
+    let base = ::native::exec::CLEAR_BASE.load(Relaxed);
+    let (mut zero_pages, mut nz_pages, mut nz_dwords, mut unknown) = (0u64, 0u64, 0u64, 0u64);
+    if base != 0 {
+        for (wi, w) in ::native::exec::CLEAR_PAGES.iter().enumerate() {
+            let mut bits = w.load(Relaxed);
+            while bits != 0 {
+                let b = bits.trailing_zeros() as u64;
+                bits &= bits - 1;
+                let a = base + ((wi as u64 * 64 + b) << 12);
+                if !guest_known(a, 4096) {
+                    unknown += 1;
+                    continue;
+                }
+                let pg = unsafe { std::slice::from_raw_parts(a as *const u32, 1024) };
+                let nz = pg.iter().filter(|&&v| v != 0).count() as u64;
+                if nz == 0 {
+                    zero_pages += 1;
+                } else {
+                    nz_pages += 1;
+                    nz_dwords += nz;
+                }
+            }
+        }
+    }
+    crate::info!("native exec: window \"{window}\": the clears' pages in guest memory now: {zero_pages} all zero, {nz_pages} with {nz_dwords} nonzero dwords, {unknown} not readable");
+    let mut v: Vec<((u8, u32, u64, u8), (u64, Vec<u64>))> = CLEAR_READS.lock().take().unwrap_or_default().into_iter().collect();
+    let total: u64 = v.iter().map(|e| e.1 .0).sum();
+    v.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
+    crate::info!("native exec: window \"{window}\": the record writer's reads of the clears' pages (DS_NATIVE_CLEAR_READS) over {flips} flips: {:.0} a flip, {pages} distinct pages read of the {held} the clears wrote so far", total as f64 / f);
+    const SITES: [&str; 7] = ["?", "a chain's pointer", "a descriptor's dword", "a descriptor's block", "a member's load", "a record's load", "an image table's entry"];
+    const THREADS: [&str; 5] = ["another thread", "the records' thread", "the pre-walk", "the walk", "the executor"];
+    for ((site, dw, prog, th), (n, addrs)) in v.iter().take(24) {
+        let a: Vec<String> = addrs.iter().map(|a| format!("{a:#x}")).collect();
+        crate::info!("native exec:   {:.1} a flip: {} of {dw} dwords, program {prog:016x}, {}; at {}", *n as f64 / f, SITES.get(*site as usize & 15).unwrap_or(&"?"), THREADS.get(*th as usize).unwrap_or(&"?"), a.join(" "));
+    }
+    if let Some(r) = CLEAR_RANGES.lock().as_ref() {
+        // (Each range's whole pages and those of them read since the boot; the largest first.)
+        let mut v: Vec<(u64, u64, u64, u64, u64)> = Vec::new();
+        for (&a, &(n, k)) in r.iter() {
+            let (p0, p1) = ((a + 4095) & !4095, (a + n) & !4095);
+            if p1 <= p0 || base == 0 || p0 < base {
+                continue;
+            }
+            let mut read = 0u64;
+            let mut p = p0;
+            while p < p1 {
+                let i = (p - base) >> 12;
+                if ::native::exec::CLEAR_READ_EVER[(i / 64) as usize].load(Relaxed) >> (i % 64) & 1 != 0 {
+                    read += 1;
+                }
+                p += 4096;
+            }
+            v.push((a, n, k, (p1 - p0) >> 12, read));
+        }
+        v.sort_by(|x, y| y.3.cmp(&x.3));
+        let whole: u64 = v.iter().map(|e| e.3).sum();
+        let in_read: u64 = v.iter().filter(|e| e.4 > 0).map(|e| e.3).sum();
+        crate::info!("native exec:   the clears' ranges so far: {}, {whole} whole pages in {} of them; the ranges with a page read since the boot hold {in_read} whole pages", r.len(), v.len());
+        for (a, n, k, pages, read) in v.iter().take(24) {
+            crate::info!("native exec:     {a:#x}+{n:#x}: cleared {k} times, {pages} whole pages, {read} read since the boot");
+        }
+    }
+}
+
 impl Memory for Guest {
+    fn read_site(&mut self, addr: u64, out: &mut [u32], site: u8) -> bool {
+        if ::native::exec::clear_reads_on() {
+            if let Some(p) = ::native::exec::clear_hit(addr, 4 * out.len() as u64) {
+                clear_read_note(addr, out.len(), site, p);
+            }
+        }
+        self.read(addr, out)
+    }
+
     fn read(&mut self, addr: u64, out: &mut [u32]) -> bool {
         let n = 4 * out.len() as u64;
         if !guest_known(addr, n) {
@@ -98,6 +229,7 @@ impl Memory for Guest {
         if ::native::exec::private_hit(addr, n) {
             ::native::exec::PRIVATE_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
+        super::exec::clear_watch_read(addr, n);
         unsafe { std::ptr::copy_nonoverlapping(addr as *const u8, out.as_mut_ptr() as *mut u8, n as usize) };
         true
     }
@@ -1526,6 +1658,14 @@ fn item_census_note(hash: u64, kind: u8, flips: u64, user: &[u32], log: &[(u64, 
 /// A logging view of guest memory: the ranges read.
 struct Logged<'a>(&'a mut Vec<(u64, u64)>);
 impl Memory for Logged<'_> {
+    fn read_site(&mut self, addr: u64, out: &mut [u32], site: u8) -> bool {
+        let ok = Guest.read_site(addr, out, site);
+        if ok {
+            self.0.push((addr, 4 * out.len() as u64));
+        }
+        ok
+    }
+
     fn read(&mut self, addr: u64, out: &mut [u32]) -> bool {
         let ok = Guest.read(addr, out);
         if ok {
@@ -2817,6 +2957,9 @@ fn member_rec(ps: &mut PreState, prog: &'static Prog, w: &'static Writer<'static
 }
 
 fn pre_record_rec(ps: &mut PreState, prog: &'static Prog, w: &'static Writer<'static>, kind: u8, addr: u64, user: Vec<u32>) -> Result<std::sync::Arc<PreRec>, Vec<u32>> {
+    if ::native::exec::clear_reads_on() {
+        clear_prog(prog.hash);
+    }
     let n = w.dwords();
     let k = (kind as usize).min(3);
     if let Some(l) = ps.last[k].as_ref().filter(|l| l.addr == addr && l.user == user && l.rec.len() == n) {

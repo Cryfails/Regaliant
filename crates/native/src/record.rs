@@ -46,6 +46,14 @@ pub trait Memory {
     /// Reads `out.len()` dwords at the 4-aligned `addr`; false when any is
     /// not readable (nothing read then).
     fn read(&mut self, addr: u64, out: &mut [u32]) -> bool;
+
+    /// `read` from the writer's site `site` (1 a chain's pointer, 2 a descriptor's dword, 3 a
+    /// descriptor's block, 4 a member's load, 5 a record's load, 6 an image table's entry), for
+    /// the censuses of what reads where (`DS_NATIVE_CLEAR_READS`).
+    fn read_site(&mut self, addr: u64, out: &mut [u32], site: u8) -> bool {
+        let _ = site;
+        self.read(addr, out)
+    }
 }
 
 /// The view of an image a handle needs.
@@ -373,7 +381,7 @@ impl<'a> Writer<'a> {
                 let v = (|| {
                     let base = self.chain(inner, c)?.checked_add(off as u64)?;
                     let mut w = [0u32; 2];
-                    if !c.mem.read(base, &mut w) {
+                    if !c.mem.read_site(base, &mut w, 1) {
                         c.o.unread += 1;
                         return None;
                     }
@@ -393,7 +401,7 @@ impl<'a> Writer<'a> {
             Dw::Mem(ch, off) => {
                 let a = self.chain(ch, c)?.checked_add(off as u64)?;
                 let mut w = [0u32];
-                if !c.mem.read(a, &mut w) {
+                if !c.mem.read_site(a, &mut w, 2) {
                     c.o.unread += 1;
                     return None;
                 }
@@ -421,7 +429,7 @@ impl<'a> Writer<'a> {
                     c.o.unresolved += 1;
                     return None;
                 };
-                if !c.mem.read(base + o0 as u64, &mut w) {
+                if !c.mem.read_site(base + o0 as u64, &mut w, 3) {
                     c.o.unread += 1;
                     c.o.unresolved += 1;
                     return None;
@@ -768,7 +776,7 @@ impl<'a> Writer<'a> {
             srcs.loads.push((at, a, l.dwords));
             if own {
                 let dst = &mut out[at as usize..(at + l.dwords) as usize];
-                if !c.mem.read(a, dst) {
+                if !c.mem.read_site(a, dst, 4) {
                     return Err(NotMember::Read);
                 }
                 c.o.read += l.dwords;
@@ -873,7 +881,7 @@ impl<'a> Writer<'a> {
             if let (Some(s), Some(a)) = (srcs.as_deref_mut(), base.checked_add(l.offset as u64)) {
                 s.loads.push((self.load_offsets[i], a, l.dwords));
             }
-            if base.checked_add(l.offset as u64).is_some_and(|a| c.mem.read(a, dst)) {
+            if base.checked_add(l.offset as u64).is_some_and(|a| c.mem.read_site(a, dst, 5)) {
                 c.o.read += l.dwords;
             } else {
                 dst.fill(0);
@@ -986,7 +994,7 @@ impl<'a> Writer<'a> {
                     let lod_at = (self.spec.lod_stats && self.plan.resources[h.resource].kind == ResKind::ImageTable).then(|| (tl::lod_info_offset(self.plan) + tl::IMAGE_TABLE_LEN * tl::table_slot(self.plan, h.resource)) as usize);
                     for k in 0..entries {
                         let mut t = [0u32; 8];
-                        if !c.mem.read(base + 32 * k as u64, &mut t) {
+                        if !c.mem.read_site(base + 32 * k as u64, &mut t, 6) {
                             c.o.unread += 1;
                             break;
                         }

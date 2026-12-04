@@ -20085,14 +20085,14 @@ impl Exec {
             super::vk::defer::claim([self.slots[self.cur].cmd, self.slots[self.cur].pre]);
         }
         let begin_recorded;
-        let w2_begin_confirmed;
+        let w2_begin;
         unsafe {
             use ash::vk::Handle as _;
             let cmd = self.cmd();
-            let observed = w2_route::begin_issue(self.w2_requested_slot, self.cur, false, cmd.as_raw());
+            let observed = w2_route::begin_issue(self.w2_requested_slot, self.cur, false, cmd.as_raw(), self.batch_count);
             let result = ctx().device.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT));
             begin_recorded = result.is_ok();
-            w2_begin_confirmed = observed && w2_route::begin_result(begin_recorded);
+            w2_begin = if observed { w2_route::begin_result(begin_recorded) } else { w2_route::BeginObservation::Unconfirmed };
             let qp = self.slots[self.cur].queries;
             if qp != vk::QueryPool::null() {
                 ctx().device.cmd_reset_query_pool(self.cmd(), qp, 0, STAMPS * MAX_TIMED);
@@ -20147,7 +20147,7 @@ impl Exec {
             unsafe { ctx().device.cmd_write_timestamp(self.cmd(), vk::PipelineStageFlags::BOTTOM_OF_PIPE, bq, BQ_BATCH) };
         }
         self.recording = true;
-        w2::batch_open(self.batch_count, begin_recorded, w2_begin_confirmed);
+        w2::batch_open(self.batch_count, begin_recorded, w2_begin);
         if !self.late.is_empty() {
             // (Cannot happen: a batch's close places or drops what it left.)
             late_add(self.c2_kind(), L_LEAK, 1);
@@ -25940,7 +25940,7 @@ impl Exec {
         if !self.pre_open {
             unsafe {
                 use ash::vk::Handle as _;
-                let observed = w2_route::begin_issue(self.w2_requested_slot, self.cur, true, pre.as_raw());
+                let observed = w2_route::begin_issue(self.w2_requested_slot, self.cur, true, pre.as_raw(), self.batch_count);
                 let result = c.device.begin_command_buffer(pre, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT));
                 if observed { w2_route::begin_result(result.is_ok()); }
                 if bq != vk::QueryPool::null() && gpu_qresets() {

@@ -5721,7 +5721,7 @@ mod tests {
                     assert!(rres_w2::clear_candidate());
                     rres_w2::clear_result(rres_w2::ClearProof::unproved(rres_w2::ClearCause::DepthStencilClearWithColor));
                     rres_w2::batch_close(29, "submit_for", "full");
-                    rres_w2::batch_open(30, true, true);
+                    rres_w2::batch_open(30, true, rres_w2::route::BeginObservation::Direct);
                 }
                 rres_w2::handoff(|| (start + 20, end));
                 rres_w2::batch_close(30, "submit_for", "par");
@@ -5853,6 +5853,97 @@ mod tests {
     }
 
     #[test]
+    fn rres_w2_deferred_replay_confirms_its_preclaim_close() {
+        e1_test("rres_w2_deferred_replay_confirms_its_preclaim_close", |_| {
+            use crate::gpu::vk::defer::w2_begin_fixture;
+            use rres_w2::route;
+            crate::hle::kernel::time::init();
+            crate::gpu::fe2::rres_fixture_enable();
+            let run = |view, next_serial: Option<u64>, outcome: Option<bool>, into: Option<u64>, late: bool| {
+                let score = rres_w2::arm(FIXTURE_EPOCH).unwrap();
+                ACTIVE.store(FIXTURE_EPOCH | RRES_W2, Release);
+                let pool = Arc::new(Pool::new());
+                let mut pending = PendingBatch { w2: Some(score.clone()), ..PendingBatch::default() };
+                let start = 0x8000;
+                let end = start + 20;
+                add_indexed_walk(&pool, &mut pending, start, 1, rres_w2::plan::Seal::Unsealed);
+                pending.prune_overlaps(&pool);
+                let batch = pending.publish(&pool);
+                let origin = fixture_origin(&batch);
+                let replay = {
+                    let _chunk = rres_w2::chunk(FIXTURE_EPOCH, end).unwrap();
+                    for _ in 0..if next_serial.is_some() { 2 } else { 1 } {
+                        find_draw(&origin, start, epoch(), DrawLookup::Begin { worker: true },
+                            None, |_| {}, |_, walk, _| Ok(walk.hash)).unwrap();
+                    }
+                    let _packet = rres_w2::packet(start, 0x25).unwrap();
+                    rres_w2::batch_close(171761, "submit_for", "sync");
+                    next_serial.map(|serial| {
+                        assert!(route::begin_issue(4, 4, false, 0x100, serial));
+                        let (recorded, lists) = w2_begin_fixture::record(0x100);
+                        assert!(recorded);
+                        let observed = route::begin_result(recorded);
+                        assert!(observed != route::BeginObservation::Direct, "ticket is recorded, awaiting replay");
+                        rres_w2::batch_open(serial, recorded, observed);
+                        lists
+                    })
+                };
+                let mut replay = replay;
+                let during_drain = next_serial == Some(171762) && outcome == Some(true) && into.is_none() && !late;
+                if !late && !during_drain && let Some(lists) = replay.take() {
+                    w2_begin_fixture::replay(lists, outcome, into);
+                }
+                let timeout = if during_drain { std::time::Duration::from_secs(2) } else { std::time::Duration::ZERO };
+                let drain = super::super::report::close_w2_window(FIXTURE_EPOCH, &score, timeout, || {
+                    assert!(during_drain);
+                    assert_eq!(epoch(), 0, "receipt replay starts after packet accounting closes");
+                    w2_begin_fixture::replay(replay.take().unwrap(), outcome, into);
+                });
+                if late {
+                    assert!(matches!(drain, rres_w2::Drain::Timeout { pending: 0, in_flight: 0, begin_pending: 1 }));
+                    w2_begin_fixture::replay(replay.unwrap(), outcome, into);
+                } else {
+                    assert!(matches!(drain, rres_w2::Drain::Complete));
+                }
+                let mut report = String::new();
+                rres_w2::render(&mut report, Some(view), 1, &score, Default::default(), drain);
+                let retry = u64::from(next_serial.is_some());
+                assert_eq!(e1_counts(&report, "NPASS RRES_ACCOUNT ", &["matched", "part_members", "unique_seen",
+                    "repeat_attempts", "foreign", "missing", "pending", "lost", "in_flight", "resolved", "begin_pending"]),
+                    [1, 1 + retry, 1, retry, 0, 0, 0, 0, 0, 0, u64::from(late)]);
+                assert!(report.lines().any(|line| line.contains("reason=resolver_store_id_unsealed count=first members=1")));
+                let numeric = report.lines().filter(|l| l.starts_with("NPASS RRES_DIRECT ")
+                    && l.ends_with("share_of_matched=0.000000")).count();
+                let moves = e1_counts(&report, "NPASS RRES_MOVE_TOTAL ", &["parts", "events", "before_first", "unproved"]);
+                if next_serial.is_none() {
+                    assert_eq!(e1_counts(&report, "NPASS RRES_CLOSE_TOTAL ", &["part_end"]), [1]);
+                    assert_eq!((moves, numeric), (vec![0, 0, 0, 0], 5));
+                    return;
+                }
+                let result = match outcome { Some(true) => "driver_ok", Some(false) => "driver_error", None => "unobserved" };
+                assert!(report.lines().any(|l| l.starts_with("NPASS RRES_BEGIN ")
+                    && l.ends_with(&format!("mode=deferred result={result} count=1"))));
+                assert!(report.lines().any(|l| l.contains("cause=repeat_identity attempts=2")));
+                let proved = outcome == Some(true) && next_serial != Some(171761) && into.is_none() && !late;
+                assert_eq!((moves, numeric), if proved { (vec![1, 1, 1, 0], 5) }
+                    else { (vec![0, 1, 0, 1], 0) }, "deferred replay result {result}");
+                assert!(report.lines().any(|line| line.starts_with("NPASS RRES_MOVE ") && if proved {
+                    line.ends_with("phase=before_first claims=0 begin_confirmed=1")
+                } else {
+                    line.ends_with("phase=unproved claims=0 begin_confirmed=0")
+                }));
+            };
+            run(6, None, None, None, false);
+            run(1, Some(171762), Some(false), None, false);
+            run(1, Some(171762), None, None, false);
+            run(1, Some(171761), Some(true), None, false);
+            run(1, Some(171762), Some(true), Some(0x200), false);
+            run(1, Some(171762), Some(true), None, true);
+            run(1, Some(171762), Some(true), None, false);
+        });
+    }
+
+    #[test]
     fn rres_w2_terminal_close_is_not_a_move() {
         e1_test("rres_w2_terminal_close_is_not_a_move", |_| {
             crate::hle::kernel::time::init();
@@ -5872,7 +5963,7 @@ mod tests {
                     None, |_| {}, |_, walk, _| Ok(walk.hash)).unwrap();
                 let _packet = rres_w2::packet(at, 0x25).unwrap();
                 rres_w2::batch_close(29 + i, "submit_for", "par");
-                if i == 0 { rres_w2::batch_open(30, true, true); }
+                if i == 0 { rres_w2::batch_open(30, true, rres_w2::route::BeginObservation::Direct); }
             }
             let mut report = String::new();
             rres_w2::render(&mut report, Some(6), 1, &score, Default::default(), rres_w2::Drain::Complete);
@@ -5884,7 +5975,7 @@ mod tests {
                     None, |_| {}, |_, walk, _| Ok(walk.hash)).unwrap();
                 let _packet = rres_w2::packet(start, 0x25).unwrap();
                 rres_w2::batch_close(serial, "submit_for", "par");
-                rres_w2::batch_open(serial + 1, recorded, false);
+                rres_w2::batch_open(serial + 1, recorded, rres_w2::route::BeginObservation::Unconfirmed);
             }
             let mut report = String::new();
             rres_w2::render(&mut report, Some(6), 1, &score, Default::default(), rres_w2::Drain::Complete);

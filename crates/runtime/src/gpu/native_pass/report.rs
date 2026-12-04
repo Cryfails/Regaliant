@@ -804,10 +804,10 @@ pub(super) fn close_w2_window(
     epoch: u64, score: &super::rres_w2::Score, timeout: std::time::Duration, wait: impl FnMut(),
 ) -> super::rres_w2::Drain {
     super::packet::close_rres_submissions(epoch);
-    let result = super::rres_w2::drain(score, timeout, wait);
-    super::packet::stop();
-    super::rres_w2::stop();
-    result
+    super::rres_w2::drain(score, timeout, wait, || {
+        super::packet::stop();
+        super::rres_w2::stop();
+    })
 }
 
 pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {

@@ -3,7 +3,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::{Acquire, Relaxed};
 use std::{cell::RefCell, sync::Arc};
 
-use super::{EPOCH, LOCAL, Score};
+use super::{EPOCH, LOCAL, Reopen, Score};
 
 macro_rules! names {
     ($name:ident, $all:ident, $($id:ident => $text:literal),+ $(,)?) => {
@@ -273,14 +273,35 @@ pub(in crate::gpu) struct BeginTicket {
     score: Arc<Score>,
     key: u64,
     cb: u64,
+    reopen: Option<Reopen>,
 }
-thread_local! { static BEGIN: RefCell<Option<BeginTicket>> = const { RefCell::new(None) }; }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::gpu) enum BeginObservation {
+    Unconfirmed,
+    Direct,
+    Deferred(Reopen),
+}
+
+struct BeginState {
+    ticket: Option<BeginTicket>,
+    // Once the shim takes the ticket, this identifies its admitted receipt
+    // for the recording-side acknowledgement in begin_result.
+    reopen: Option<Reopen>,
+}
+
+impl BeginState {
+    const EMPTY: Self = Self { ticket: None, reopen: None };
+}
+
+thread_local! { static BEGIN: RefCell<BeginState> = const { RefCell::new(BeginState::EMPTY) }; }
 
 pub(in crate::gpu) fn begin_issue(
     requested: usize,
     selected: usize,
     prologue: bool,
     cb: u64,
+    batch: u64,
 ) -> bool {
     let epoch = EPOCH.load(Relaxed);
     if epoch == 0 {
@@ -295,32 +316,38 @@ pub(in crate::gpu) fn begin_issue(
             return false;
         }
         let key = 1 + ((selected as u64) << 18 | (requested as u64) << 2 | u64::from(prologue));
-        BEGIN.replace(Some(BeginTicket {
-            score: r.score.clone(),
-            key,
-            cb,
-        }));
+        BEGIN.replace(BeginState {
+            ticket: Some(BeginTicket { score: r.score.clone(), key, cb, reopen: None }),
+            reopen: if prologue { None } else { r.pending_reopen(batch) },
+        });
         true
     })
 }
 
-pub(in crate::gpu) fn begin_result(ok: bool) -> bool {
-    if let Some(ticket) = BEGIN.replace(None)
+pub(in crate::gpu) fn begin_result(ok: bool) -> BeginObservation {
+    let BeginState { ticket, reopen } = BEGIN.replace(BeginState::EMPTY);
+    if let Some(ticket) = ticket
         && ticket.score.epoch == EPOCH.load(Relaxed)
     {
-        ticket.played(Some(ok));
-        ok
+        let cb = ticket.cb;
+        ticket.played(cb, Some(ok));
+        if ok { BeginObservation::Direct } else { BeginObservation::Unconfirmed }
+    } else if ok && let Some(reopen) = reopen.filter(|r| r.epoch == EPOCH.load(Relaxed)) {
+        BeginObservation::Deferred(reopen)
     } else {
-        false // A deferred recording, pending real replay evidence.
+        BeginObservation::Unconfirmed
     }
 }
 
 pub(in crate::gpu) fn deferred_begin(cb: u64) -> Option<BeginTicket> {
-    if EPOCH.load(Relaxed) == 0 {
+    let epoch = EPOCH.load(Relaxed);
+    if epoch == 0 {
         return None;
     }
     BEGIN.with_borrow_mut(|current| {
-        let mut ticket = current.take_if(|ticket| ticket.cb == cb)?;
+        let mut ticket = current.ticket.take_if(|ticket| ticket.cb == cb && ticket.score.epoch == epoch)?;
+        current.reopen = current.reopen.filter(|reopen| ticket.score.admit_begin(*reopen));
+        ticket.reopen = current.reopen;
         ticket.key += 2;
         ticket.score.routes.begin_result(ticket.key, 0);
         Some(ticket)
@@ -328,13 +355,24 @@ pub(in crate::gpu) fn deferred_begin(cb: u64) -> Option<BeginTicket> {
 }
 
 impl BeginTicket {
-    pub(in crate::gpu) fn played(&self, ok: Option<bool>) {
+    pub(in crate::gpu) fn played(mut self, cb: u64, ok: Option<bool>) {
         let outcome = match ok {
             Some(true) => 1,
             Some(false) => 2,
             None => 4,
         };
         self.score.routes.begin_result(self.key, outcome);
+        if let Some(reopen) = self.reopen.take() {
+            self.score.settle_begin(reopen, if cb == self.cb { ok } else { None });
+        }
+    }
+}
+
+impl Drop for BeginTicket {
+    fn drop(&mut self) {
+        if let Some(reopen) = self.reopen.take() {
+            self.score.settle_begin(reopen, None);
+        }
     }
 }
 
@@ -359,9 +397,10 @@ mod tests {
             score: score.clone(),
             key,
             cb: 1,
+            reopen: None,
         };
         score.routes.begin_result(key, 0);
-        ticket.played(Some(false));
+        ticket.played(1, Some(false));
         let mut out = String::new();
         score.routes.render(&mut out, "6", 0, false);
         assert!(

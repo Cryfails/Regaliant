@@ -9,7 +9,7 @@ mod coverage;
 pub(super) mod plan;
 pub(in crate::gpu) mod route;
 use std::sync::atomic::{
-    AtomicU32, AtomicU64,
+    AtomicU8, AtomicU32, AtomicU64,
     Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
 
@@ -47,13 +47,26 @@ struct Close {
     first: usize,
     at: u64,
     opcode: u32,
-    previous: Option<usize>,
+    between: bool,
+    part_close: u64,
     operation: usize,
     closing: (&'static str, &'static str),
     from: u64,
     to: Option<u64>,
     disposition: Disposition,
+    deferred: bool,
     claims: u64,
+}
+
+// The first close number is unique to this part within the score's epoch.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::gpu) struct Reopen {
+    epoch: u64,
+    recording: u64,
+    part_close: u64,
+    close: u64,
+    from: u64,
+    to: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -77,7 +90,24 @@ impl Close {
     fn attributed(&self) -> bool {
         self.disposition == Disposition::Reopen && self.operation != UNKNOWN
     }
+
+    fn reopen(&self, epoch: u64, close: u64, to: u64) -> Reopen {
+        Reopen { epoch, recording: self.incarnation, part_close: self.part_close, close, from: self.from, to }
+    }
 }
+
+// The original close has one recording-side writer. Playback publishes only
+// the result bit, so replay may finish even before batch_open saves the close.
+#[derive(Default)]
+struct CloseDetail {
+    close: Detail<Close>,
+    flags: AtomicU8,
+}
+const REPLAY_ARMED: u8 = 1;
+const REPLAY_OK: u8 = 2;
+const REPLAY_ERROR: u8 = 4;
+const REPLAY_SKIPPED: u8 = 8;
+const DIRECT_PART_MOVE: u8 = 16;
 
 // One writer per sequence number. Reporting may skip a detail whose writer is still in flight.
 pub(super) struct Detail<T>(
@@ -156,8 +186,9 @@ pub(super) struct Score {
     events: AtomicU64,
     after_first: AtomicU64,
     proved_before_first: AtomicU64,
-    details: [Detail<Close>; DETAILS],
-    extra_moves: Box<[Detail<Close>]>,
+    details: [CloseDetail; DETAILS],
+    extra_moves: Box<[CloseDetail]>,
+    pending_begins: AtomicU64,
     duplicates: [Detail<Duplicate>; DETAILS],
     gaps: [Detail<AccountGap>; DETAILS],
     gap_count: AtomicU64,
@@ -179,6 +210,25 @@ pub(super) struct Score {
 impl Score {
     fn pending_recordings(&self) -> u64 {
         self.recordings.load(Acquire) & !RECORDINGS_CLOSED
+    }
+
+    fn close_detail(&self, n: u64) -> Option<&CloseDetail> {
+        let n = n as usize;
+        if n < DETAILS { self.details.get(n) } else { self.extra_moves.get(n - DETAILS) }
+    }
+
+    fn admit_begin(&self, reopen: Reopen) -> bool {
+        if reopen.epoch != self.epoch { return false; }
+        let Some(detail) = self.close_detail(reopen.close) else { return false; };
+        if detail.flags.fetch_or(REPLAY_ARMED, Relaxed) & REPLAY_ARMED != 0 { return false; }
+        self.pending_begins.fetch_add(1, Relaxed);
+        true
+    }
+
+    fn settle_begin(&self, reopen: Reopen, result: Option<bool>) {
+        let flag = match result { Some(true) => REPLAY_OK, Some(false) => REPLAY_ERROR, None => REPLAY_SKIPPED };
+        self.close_detail(reopen.close).unwrap().flags.fetch_or(flag, Release);
+        self.pending_begins.fetch_sub(1, Release);
     }
 
     pub(super) fn cell(&self, physical: u32) -> &AtomicU32 {
@@ -256,13 +306,8 @@ impl Score {
         } else {
             self.events.fetch_add(1, Relaxed);
         }
-        let slot = if n < DETAILS as u64 {
-            self.details.get(n as usize)
-        } else {
-            self.extra_moves.get(n as usize - DETAILS)
-        };
-        if let Some(detail) = slot {
-            detail.save(close);
+        if let Some(detail) = self.close_detail(n) {
+            detail.close.save(close);
             if close.attributed() {
                 if close.claims == 0 { self.proved_before_first.fetch_add(1, Relaxed); }
                 else { self.after_first.fetch_add(1, Relaxed); }
@@ -279,7 +324,7 @@ pub(super) fn arm(epoch: u64) -> Result<Arc<Score>, &'static str> {
     let score = Arc::new(Score {
         epoch,
         first_recordings: Some(cells),
-        extra_moves: (DETAILS..MOVE_DETAILS).map(|_| Detail::default()).collect(),
+        extra_moves: (DETAILS..MOVE_DETAILS).map(|_| CloseDetail::default()).collect(),
         ..Score::default()
     });
     *WINDOW.write() = Some(score.clone());
@@ -298,15 +343,15 @@ pub(super) fn stop() {
 #[derive(Clone, Copy)]
 pub(super) enum Drain {
     Complete,
-    Timeout { pending: u64, in_flight: u64 },
+    Timeout { pending: u64, in_flight: u64, begin_pending: u64 },
 }
 
 /// Only the report thread waits. Existing scopes retain their score and can
 /// finish recording while the packet hooks are still installed for this epoch.
-pub(super) fn drain(score: &Score, timeout: Duration, mut wait: impl FnMut()) -> Drain {
+pub(super) fn drain(score: &Score, timeout: Duration, mut wait: impl FnMut(), seal: impl FnOnce()) -> Drain {
     let deadline = Instant::now() + timeout;
     let mut scopes_closed = false;
-    loop {
+    let (pending, in_flight) = loop {
         let in_flight = packet::rres_submission_status(score.epoch).in_flight;
         // Let earlier submissions publish before closing scope admission.
         // Keep WINDOW readable during the drain so rejected visits can still
@@ -316,8 +361,18 @@ pub(super) fn drain(score: &Score, timeout: Duration, mut wait: impl FnMut()) ->
             scopes_closed = true;
         }
         let pending = score.pending_recordings();
-        if scopes_closed && pending == 0 { return Drain::Complete; }
-        if Instant::now() >= deadline { return Drain::Timeout { pending, in_flight }; }
+        if scopes_closed && pending == 0 || Instant::now() >= deadline {
+            break (pending, in_flight);
+        }
+        wait();
+    };
+    // Seal packet accounting at its original cutoff. The tape owns its
+    // epoch's score and can still settle after the packet hooks are off.
+    seal();
+    loop {
+        let begin_pending = score.pending_begins.load(Acquire);
+        if pending == 0 && in_flight == 0 && begin_pending == 0 { return Drain::Complete; }
+        if Instant::now() >= deadline { return Drain::Timeout { pending, in_flight, begin_pending }; }
         wait();
     }
 }
@@ -366,24 +421,34 @@ struct Part {
     ended: bool,
     moved: bool,
     claims: u64,
+    first_close: Option<u64>,
     first_visit: bool,
     clear_seen: bool,
     full_range_seen: bool,
 }
 
 impl Recording {
-    fn flush_close(&mut self, disposition: Disposition, to: Option<u64>) {
+    fn pending_reopen(&self, to: u64) -> Option<Reopen> {
+        let (n, close) = self.close.as_ref()?;
+        (close.from != to).then(|| close.reopen(self.score.epoch, *n, to))
+    }
+
+    fn flush_close(&mut self, disposition: Disposition, to: Option<u64>, deferred: bool) {
         if let Some((n, mut close)) = self.close.take() {
             if disposition == Disposition::Reopen {
                 self.score.pairs.fetch_add(1, Relaxed);
                 let part = self.part.as_mut().unwrap();
                 if !part.moved {
                     part.moved = true;
+                    if let Some(anchor) = self.score.close_detail(close.part_close) {
+                        anchor.flags.fetch_or(DIRECT_PART_MOVE, Relaxed);
+                    }
                     self.score.moved_parts.fetch_add(1, Relaxed);
                 }
             }
             close.to = to;
             close.disposition = disposition;
+            close.deferred = deferred;
             self.score.record_close(n, close);
         }
     }
@@ -391,7 +456,7 @@ impl Recording {
     fn end_part(&mut self) {
         if let Some(part) = &mut self.part {
             part.ended = true;
-            self.flush_close(Disposition::End, None);
+            self.flush_close(Disposition::End, None, false);
         }
     }
 }
@@ -494,6 +559,7 @@ pub(super) fn member(
                 ended: false,
                 moved: false,
                 claims: 0,
+                first_close: None,
                 first_visit: false,
                 clear_seen: false,
                 full_range_seen: false,
@@ -707,29 +773,31 @@ pub(in crate::gpu) fn batch_close(batch: u64, site: &'static str, reason: &'stat
             .iter()
             .position(|&op| op == (site, reason))
             .unwrap_or(UNKNOWN);
+        let n = r.score.closes.fetch_add(1, Relaxed);
         let close = Close {
                 id: p.member,
                 incarnation: r.incarnation,
                 first: p.first,
                 at,
                 opcode,
-                previous: (!on_member).then_some(p.member.ordinal),
+                between: !on_member,
+                part_close: *p.first_close.get_or_insert(n),
                 operation,
                 closing: (site, reason),
                 from: batch,
                 to: None,
                 disposition: Disposition::Unresolved,
+                deferred: false,
                 claims: p.claims,
         };
-        r.flush_close(Disposition::Unresolved, None);
-        let n = r.score.closes.fetch_add(1, Relaxed);
+        r.flush_close(Disposition::Unresolved, None, false);
         r.close = Some((n, close));
-        if terminal { r.flush_close(Disposition::End, None); }
+        if terminal { r.flush_close(Disposition::End, None, false); }
     });
 }
 
 #[inline]
-pub(in crate::gpu) fn batch_open(batch: u64, recorded: bool, confirmed: bool) {
+pub(in crate::gpu) fn batch_open(batch: u64, recorded: bool, observation: route::BeginObservation) {
     match packet::rres_mode() {
         None => return,
         Some(RresMode::Shadow) => return super::rres_w::batch_open(batch, recorded),
@@ -739,12 +807,14 @@ pub(in crate::gpu) fn batch_open(batch: u64, recorded: bool, confirmed: bool) {
         if let Some(r) = local {
             r.score.open_checks.fetch_add(1, Relaxed);
             if let Some((_, close)) = &r.close {
-                let disposition = if recorded && confirmed && batch != close.from {
+                let disposition = if recorded && observation == route::BeginObservation::Direct && batch != close.from {
                     Disposition::Reopen
                 } else {
                     Disposition::Unresolved
                 };
-                r.flush_close(disposition, recorded.then_some(batch));
+                let deferred = recorded && r.pending_reopen(batch)
+                    .is_some_and(|reopen| observation == route::BeginObservation::Deferred(reopen));
+                r.flush_close(disposition, recorded.then_some(batch), deferred);
             }
         }
     });
@@ -801,11 +871,12 @@ pub(super) fn render_account(out: &mut String, view: &str, score: &Score, submis
     let foreign = load(&score.foreign);
     let missing = matched.saturating_sub(unique);
     let pending = score.pending_recordings();
+    let begin_pending = load(&score.pending_begins);
     let packet::SubmissionStatus { losses: batches_lost, in_flight } = submissions;
-    let (drain_status, pending, in_flight) = match drain {
-        Drain::Complete => ("complete", pending, in_flight),
-        Drain::Timeout { pending: recorded, in_flight: submitted } =>
-            ("timeout", pending.max(recorded), in_flight.max(submitted)),
+    let (drain_status, pending, in_flight, begin_pending) = match drain {
+        Drain::Complete => ("complete", pending, in_flight, begin_pending),
+        Drain::Timeout { pending: recorded, in_flight: submitted, begin_pending: replaying } =>
+            ("timeout", pending.max(recorded), in_flight.max(submitted), begin_pending.max(replaying)),
     };
     let lost = load(&score.lost) + unique.saturating_sub(matched) + batches_lost;
     let refused = load(&score.refused);
@@ -814,7 +885,7 @@ pub(super) fn render_account(out: &mut String, view: &str, score: &Score, submis
     let _ = writeln!(out, "NPASS RRES_BATCH_LOSS label=W2 view={view} batches={batches_lost} in_flight={in_flight}");
     let _ = writeln!(
         out,
-        "NPASS RRES_ACCOUNT label=W2 view={view} matched={matched} part_members={members} unique_seen={unique} repeat_attempts={repeats} foreign={foreign} missing={missing} pending={pending} lost={lost} in_flight={in_flight} first_refused={refused} resolved={resolved} drain={drain_status}"
+        "NPASS RRES_ACCOUNT label=W2 view={view} matched={matched} part_members={members} unique_seen={unique} repeat_attempts={repeats} foreign={foreign} missing={missing} pending={pending} lost={lost} in_flight={in_flight} first_refused={refused} resolved={resolved} begin_pending={begin_pending} drain={drain_status}"
     );
     let reconciled = matched > 0
         && matched == unique
@@ -823,6 +894,42 @@ pub(super) fn render_account(out: &mut String, view: &str, score: &Score, submis
         && foreign + missing + pending + lost + in_flight == 0
         && matches!(drain, Drain::Complete);
     (matched, members, resolved, reconciled)
+}
+
+#[derive(Default)]
+struct ReplayMoves {
+    before: u64,
+    after: u64,
+    parts: u64,
+    reopens: u64,
+}
+
+impl Score {
+    fn replay_moves(&self, closes: u64) -> ReplayMoves {
+        let mut totals = ReplayMoves::default();
+        let mut parts = [0u64; MOVE_DETAILS.div_ceil(64)];
+        for detail in self.details.iter().chain(&self.extra_moves).take(closes as usize) {
+            if detail.flags.load(Acquire) & REPLAY_OK == 0 { continue; }
+            let Some(mut close) = detail.close.read().filter(|close| close.deferred) else { continue; };
+            close.disposition = Disposition::Reopen;
+            totals.reopens += 1;
+            if close.attributed() {
+                if close.claims == 0 { totals.before += 1; } else { totals.after += 1; }
+            }
+            // A direct reopen may also have moved this part, even if that
+            // particular close ran out of detail space.
+            let anchor = self.close_detail(close.part_close).unwrap();
+            if anchor.flags.load(Relaxed) & DIRECT_PART_MOVE == 0 {
+                let part = close.part_close as usize;
+                let bit = 1u64 << (part % 64);
+                if parts[part / 64] & bit == 0 {
+                    parts[part / 64] |= bit;
+                    totals.parts += 1;
+                }
+            }
+        }
+        totals
+    }
 }
 
 pub(super) fn render(out: &mut String, view: Option<u32>, flips: usize, score: &Score, submissions: packet::SubmissionStatus, drain: Drain) {
@@ -867,13 +974,18 @@ pub(super) fn render(out: &mut String, view: Option<u32>, flips: usize, score: &
     );
     let closes = load(&score.closes);
     let detail_capacity = (score.details.len() + score.extra_moves.len()) as u64;
+    // The complete drain holds no outstanding tape receipts. A late success
+    // cannot upgrade any close in a timed-out report.
+    let allow_replay = matches!(drain, Drain::Complete);
+    let replay = if allow_replay { score.replay_moves(closes) } else { ReplayMoves::default() };
+    let before = load(&score.proved_before_first) + replay.before;
     score.direct.render(
         out,
         &view,
         resolved,
         matched,
         reconciled && flips != 0 && closes <= detail_capacity
-            && load(&score.events) == load(&score.proved_before_first),
+            && load(&score.events) == before,
         load(&score.repeat_draws),
         load(&score.repeat_change) != 0,
     );
@@ -892,7 +1004,13 @@ pub(super) fn render(out: &mut String, view: Option<u32>, flips: usize, score: &
         .chain(&score.extra_moves)
         .take(closes as usize)
         .enumerate()
-        .filter_map(|(i, d)| Some((i, d.read()?)))
+        .filter_map(|(i, detail)| {
+            let mut close = detail.close.read()?;
+            if allow_replay && close.deferred && detail.flags.load(Acquire) & REPLAY_OK != 0 {
+                close.disposition = Disposition::Reopen;
+            }
+            Some((i, close))
+        })
     {
         closes_detailed += 1;
         let Close {
@@ -901,7 +1019,7 @@ pub(super) fn render(out: &mut String, view: Option<u32>, flips: usize, score: &
             first,
             at,
             opcode,
-            previous,
+            between,
             closing: (site, reason),
             from,
             to,
@@ -909,10 +1027,7 @@ pub(super) fn render(out: &mut String, view: Option<u32>, flips: usize, score: &
             claims,
             ..
         } = close;
-        let member = previous.map_or_else(
-            || id.ordinal.to_string(),
-            |i| format!("between({i},{})", i + 1),
-        );
+        let member = if between { format!("between({},{})", id.ordinal, id.ordinal + 1) } else { id.ordinal.to_string() };
         let to = to.map_or_else(|| "none".into(), |n| n.to_string());
         let close_kind = disposition.name();
         let _ = writeln!(
@@ -947,9 +1062,9 @@ pub(super) fn render(out: &mut String, view: Option<u32>, flips: usize, score: &
             }
         }
     }
-    let parts = load(&score.moved_parts);
+    let parts = load(&score.moved_parts) + replay.parts;
     let ended = load(&score.terminal_closes);
-    let reopens = load(&score.pairs);
+    let reopens = load(&score.pairs) + replay.reopens;
     let continuation = closes.saturating_sub(ended + reopens);
     let lost = closes.saturating_sub(closes_detailed);
     let _ = writeln!(
@@ -957,8 +1072,7 @@ pub(super) fn render(out: &mut String, view: Option<u32>, flips: usize, score: &
         "NPASS RRES_CLOSE_TOTAL label=W2 view={view} closes={closes} confirmed_reopen={reopens} part_end={ended} unresolved_continuation={continuation} detailed={closes_detailed} lost={lost}"
     );
     let events = load(&score.events);
-    let after = load(&score.after_first);
-    let before = load(&score.proved_before_first);
+    let after = load(&score.after_first) + replay.after;
     let unproved = events.saturating_sub(before + after);
     let unknown = events.saturating_sub(attributed);
     let _ = writeln!(
@@ -983,7 +1097,7 @@ pub(super) fn render(out: &mut String, view: Option<u32>, flips: usize, score: &
         load(&score.packets),
         load(&score.close_checks),
         load(&score.open_checks),
-        load(&score.pairs),
+        reopens,
     );
     let _ = writeln!(
         out,
@@ -1091,6 +1205,37 @@ mod tests {
     }
 
     #[test]
+    fn rres_w2_replay_proof_keeps_one_part_and_the_original_claim_phase() {
+        let score = Score::for_epoch(7);
+        let mut close = Close {
+            id: MemberId { slot: 1, producer: 2, walk: 3, ordinal: 0 },
+            incarnation: 4, first: 0, at: 0x1000, opcode: 0x25, between: false, part_close: 0,
+            operation: 2, closing: ("submit_for", "sync"), from: 10, to: Some(11),
+            disposition: Disposition::Unresolved, deferred: true, claims: 0,
+        };
+        let first = close.reopen(7, 0, 11);
+        assert!(score.admit_begin(first));
+        assert!(!score.admit_begin(first));
+        assert!(!score.admit_begin(close.reopen(8, 1, 12)));
+        assert!(!score.admit_begin(close.reopen(7, DETAILS as u64, 11)));
+        assert_eq!(score.pending_begins.load(Relaxed), 1);
+        score.settle_begin(first, Some(true));
+        score.record_close(0, close); // Playback can beat the recording-side acknowledgement.
+        close.from = 11;
+        close.to = Some(12);
+        close.claims = 1;
+        let second = close.reopen(7, 1, 12);
+        assert!(score.admit_begin(second));
+        score.record_close(1, close);
+        score.settle_begin(second, Some(true));
+        assert_eq!(score.pending_begins.load(Relaxed), 0);
+        let ReplayMoves { before, after, parts, reopens } = score.replay_moves(2);
+        assert_eq!((before, after, parts, reopens), (1, 1, 1, 2));
+        score.details[0].flags.fetch_or(DIRECT_PART_MOVE, Relaxed);
+        assert_eq!(score.replay_moves(2).parts, 0);
+    }
+
+    #[test]
     fn rres_w2_keeps_exact_overflow_after_sixteen_closes() {
         let score = Score::default();
         for n in 0..18 {
@@ -1107,17 +1252,19 @@ mod tests {
                     first: 0,
                     at: n,
                     opcode: 0,
-                    previous: None,
+                    between: false,
+                    part_close: n,
                     operation: 1,
                     closing: ("reserve", "full"),
                     from: n,
                     to: Some(n + 1),
                     disposition: Disposition::Reopen,
+                    deferred: false,
                     claims: u64::from(n == 17),
                 },
             );
         }
-        assert_eq!(score.details.iter().filter_map(Detail::read).count(), 16);
+        assert_eq!(score.details.iter().filter_map(|detail| detail.close.read()).count(), 16);
         assert_eq!(score.overflow[0][1].load(Relaxed), 1);
         assert_eq!(score.overflow[1][1].load(Relaxed), 1);
         assert_eq!(score.proved_before_first.load(Relaxed), 16);

@@ -1122,7 +1122,7 @@ impl Window {
             super::packet::render(&mut out, self.label, self.options.view, &comparison, clean);
             if let Some(c3) = &self.c3 {
                 super::packet::render_c2w(&mut out, self.label, self.options.view, c3);
-                super::packet::render_c3(&mut out, self.label, self.options.view, intervals, c3);
+                super::packet::render_c3(&mut out, self.label, self.options.view, intervals, self.pair_ticks, c3);
             }
             if self.options.c2w || super::direct::store::startup::stamp_enabled() {
                 super::direct::store_client::render(&mut out, self.label);

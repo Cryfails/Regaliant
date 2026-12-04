@@ -414,7 +414,7 @@ pub(super) fn prior_claim(origin: &Origin, at: u64) -> Option<u8> {
     None
 }
 
-pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, flips: usize, score: &Score, pool: &Pool) {
+pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, flips: usize, pair: f64, score: &Score, pool: &Pool) {
     let load = |value: &AtomicU64| value.load(Acquire);
     let [legacy, candidate] = score.accepted.each_ref().map(load);
     let accepted = legacy + candidate;
@@ -456,7 +456,6 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, flips: us
     let _ = writeln!(out, "NPASS C3_CAP label={label} table=refusal_reasons size={REASON_COUNT} hits=0 high_water={high}");
     let _ = writeln!(out, "NPASS C3_CAP label={label} table=receipts size={RECEIPT_CAP} pending={pending} attempts={attempts} lost={lost} high_water={}", load(&score.pending_high));
     let hz = crate::gpu::flightrec::frequency_hz() as f64;
-    let pair = super::super::cost::reader::tsc_pair_ticks();
     let scaled = |ticks: f64, numerator: f64, units: u64| {
         if hz == 0.0 || units == 0 { "unavailable".to_owned() }
         else { format!("{:.3}", ticks * numerator / hz / units as f64) }
@@ -480,7 +479,7 @@ fn c3_t10_reports_zero_refusals_caps_and_costs() {
     let pool = Pool::new();
     let score = Score::new(1, Mode::ForcedOld);
     let mut out = String::new();
-    render(&mut out, "U", Some(6), 0, &score, &pool);
+    render(&mut out, "U", Some(6), 0, 0.0, &score, &pool);
 
     let walk_rows = out.lines().filter(|row| row.contains(" phase=walk ")).count();
     assert_eq!(walk_rows, REASON_COUNT);
@@ -502,7 +501,7 @@ fn c3_t10_reports_zero_refusals_caps_and_costs() {
     score.refusal(WalkRefusal::from(Reason::Foreign(0x25)), 2, 0x1000);
     score.refusal(WalkRefusal::from(Reason::Unreadable(Gap::Read.at(0x2000))), 3, 0x2000);
     out.clear();
-    render(&mut out, "U", Some(6), 0, &score, &pool);
+    render(&mut out, "U", Some(6), 0, 0.0, &score, &pool);
     assert!(out.contains("reason=span_foreign:0x25 walks=1"));
     assert!(out.contains("reason=member_unreadable:checked_read walks=1 parts=0 members=3"));
 }

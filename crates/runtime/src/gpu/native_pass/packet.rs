@@ -4196,8 +4196,8 @@ pub(super) fn render_c2w(out: &mut String, label: &str, view: Option<u32>, score
     score.opening.render(out, label, view);
 }
 
-pub(super) fn render_c3(out: &mut String, label: &str, view: Option<u32>, flips: usize, score: &c3::Score) {
-    if let Some(pool) = POOL.get() { c3::render(out, label, view, flips, score, pool); }
+pub(super) fn render_c3(out: &mut String, label: &str, view: Option<u32>, flips: usize, pair: f64, score: &c3::Score) {
+    if let Some(pool) = POOL.get() { c3::render(out, label, view, flips, pair, score, pool); }
 }
 
 /// The first-member mark of a walk, kept only under witness_b and timed as compare work. With
@@ -5867,7 +5867,7 @@ mod tests {
         }
         let report = |score: &c3::Score| {
             let mut out = String::new();
-            c3::render(&mut out, "N", Some(6), 32, score, &pool);
+            c3::render(&mut out, "N", Some(6), 32, 0.0, score, &pool);
             out
         };
         assert!(report(&score).contains("receipts_pending=5"));
@@ -5923,7 +5923,7 @@ mod tests {
         drop((receipt_batch, batch));
         assert_eq!(pool.slots[id].state.load(Acquire), FREE);
         let mut report = String::new();
-        c3::render(&mut report, "N", Some(6), 1, &score, &pool);
+        c3::render(&mut report, "N", Some(6), 1, 0.0, &score, &pool);
         assert!(report.contains("candidate_walks=1 legacy_walks=0 native_parts=1"));
         assert!(report.contains("members_native=527 members_old=0 members_kept=527"));
         assert!(report.contains("owned_unexecuted=0"));
@@ -7328,7 +7328,7 @@ mod tests {
             let score = c3::WINDOW.lock().as_ref().unwrap().clone();
             let report = || {
                 let mut out = String::new();
-                render_c3(&mut out, "U", Some(6), 32, &score);
+                render_c3(&mut out, "U", Some(6), 32, 0.0, &score);
                 out
             };
             for (replay, disposition) in [(false, BatchDisposition::Discarded), (true, BatchDisposition::Submitted)] {

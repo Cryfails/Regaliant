@@ -131,14 +131,14 @@ pub(super) trait Plan {
 
 /// P3's hook: the plan of a part, once its word need is known (`need_for`). A plan opens native draws, so it gives one only when
 /// P7's emit exists (`with_emit`): in game none does yet, and a part whose need fits is refused `emit_missing`.
-/// P3A-19: stays None until P3a's C2S.p3a.19 (B004 store format) is merged in.
+/// P3A-19 is met by B004 on this branch. This hook still returns None until the P7 issue step.
 fn plan_for(part: &Part<'_>, seal: &SealNeed, need: &Need) -> Option<Box<dyn Plan>> {
     with_emit(|| P3Plan::new(part, seal, *need))
 }
 
 /// P7's seam: wraps P3's half of a plan with `uses`, `handles`, `emit` and `closed`. None until emit exists. `p3` is made only
 /// when there is an emit to wrap, so a part that gets no plan builds nothing.
-/// P3A-19: stays None until P3a's C2S.p3a.19 (B004 store format) is merged in.
+/// P3A-19 is met by B004 on this branch. This seam still returns None until the P7 issue step.
 fn with_emit(_p3: impl FnOnce() -> P3Plan) -> Option<Box<dyn Plan>> { None }
 
 // ---------------------------------------------------------------------------------------------
@@ -329,22 +329,20 @@ fn seal_facts(part: &Part<'_>, seal: &SealNeed, ordinal: usize, src: &Source) ->
     facts_with(seal, part.view.run_ordinal(member) as u32, run.instance.ok(), src)
 }
 
-/// The write slots of the pair that sealed run `run` of the walk, as `[vertex, pixel]` bit sets (bit n: a written resource is bound at
-/// descriptor slot n); a pair with no pixel stage gives 0 for it. None: unknown (the seal refused, no segment holds the run, no lowering,
-/// or a stage's `write_slots` is None: it has a slot past 63, or no Binding row). Read from the lowering's `write_slots` until P3a's
-/// `pair_writes` accessor lands (DIAG-P3A-7B-ADAPTER A5): then the body is that one call.
+/// The sealed run's B004 write bits in vertex and pixel order. Both stages must prove no address stores.
+/// An absent pixel stage is already accounted for in the pair's write facts. If this returns None, 7B's fill must return false.
 #[allow(dead_code)] // 7B's `WriteFacts` answers from it (step W).
-pub(super) fn pair_write_bits(seal: &SealNeed, run: u32) -> Option<[u64; 2]> { pair_write_bits_with(seal, run, &Source::LIVE) }
+pub(super) fn pair_write_bits(seal: &SealNeed, run: u32) -> Option<[u64; 2]> {
+    pair_write_bits_with(seal, run, store_client::plan::pair_writes)
+}
 
-fn pair_write_bits_with(seal: &SealNeed, run: u32, src: &Source) -> Option<[u64; 2]> {
+fn pair_write_bits_with(seal: &SealNeed, run: u32, pair_writes: impl FnOnce(u16) -> Option<lowering::PairWrites>) -> Option<[u64; 2]> {
     seal.status.ok()?;
+    if run >= seal.runs { return None; }
     let segment = segment_of(&seal.segments, run)?;
-    let Some(Ok(lowered)) = (src.lowered)(segment.pair.handle) else { return None };
-    let pixel = match &lowered.pixel {
-        Some((stage, _)) => stage.write_slots?,
-        None => 0,
-    };
-    Some([lowered.vertex.write_slots?, pixel])
+    let writes = pair_writes(segment.pair.handle)?;
+    if !writes.draw_no_address_stores() { return None; }
+    Some([writes.write_bits[lowering::WRITE_STAGE_VERTEX], writes.write_bits[lowering::WRITE_STAGE_PIXEL]])
 }
 
 /// 7B's keys P3b answers at all: depth 0 only. A compute dispatch is never a sealed member, so it never matches.
@@ -3640,20 +3638,28 @@ mod tests {
     }
 
     #[test]
-    fn pair_write_bits_read_the_sealed_lowering_and_key_answerable_is_depth_zero() {
+    fn pair_write_bits_read_b004_write_facts_and_key_answerable_is_depth_zero() {
+        let writes = |handle| fixture_lowered(handle)?.ok()?.writes;
+        let one_run = |handle, ps_word| SealNeed { runs: 1, ..p3_seal(&[(0, handle, ps_word)]) };
         // A read-only pair writes nothing, with or without a pixel stage.
-        assert_eq!(pair_write_bits_with(&p3_seal(&[(0, 0, None)]), 0, &OK), Some([0, 0]));
-        assert_eq!(pair_write_bits_with(&p3_seal(&[(0, 2, Some(0x40))]), 0, &OK), Some([0, 0]));
+        assert_eq!(pair_write_bits_with(&one_run(0, None), 0, writes), Some([0, 0]));
+        assert_eq!(pair_write_bits_with(&one_run(2, Some(0x40)), 0, writes), Some([0, 0]));
         // Written slots, vertex then pixel.
-        let seal = p3_seal(&[(0, 0, None), (2, 3, Some(0x40))]);
-        assert_eq!(pair_write_bits_with(&seal, 1, &OK), Some([0, 0]));
-        assert_eq!(pair_write_bits_with(&seal, 2, &OK), Some([0b101, 0b10]));
-        // A stage whose write slots are unknown, a handle with no lowering, a refused seal, NONE and a run before every segment: unknown.
-        assert_eq!(pair_write_bits_with(&p3_seal(&[(0, 4, None)]), 0, &OK), None);
-        assert_eq!(pair_write_bits_with(&p3_seal(&[(0, 9, None)]), 0, &OK), None);
-        assert_eq!(pair_write_bits_with(&SealNeed { status: Err(Refusal::StoreMiss), ..seal }, 2, &OK), None);
-        assert_eq!(pair_write_bits_with(&SealNeed::NONE, 0, &OK), None);
-        assert_eq!(pair_write_bits_with(&p3_seal(&[(3, 0, None)]), 2, &OK), None);
+        let seal = SealNeed { runs: 3, ..p3_seal(&[(0, 0, None), (2, 3, Some(0x40))]) };
+        assert_eq!(pair_write_bits_with(&seal, 1, writes), Some([0, 0]));
+        assert_eq!(pair_write_bits_with(&seal, 2, writes), Some([0b101, 0b10]));
+        // Known binding bits alone are insufficient if either stage lacks proof about address stores.
+        for no_address_stores in [[false, true], [true, false]] {
+            let unproven = |_| Some(lowering::PairWrites { no_address_stores, ..fixture_writes(0b101, 0b10) });
+            assert_eq!(pair_write_bits_with(&seal, 2, unproven), None);
+        }
+        assert_eq!(pair_write_bits_with(&one_run(4, None), 0, writes), None);
+        assert_eq!(pair_write_bits_with(&one_run(9, None), 0, writes), None);
+        let no_read = |_| panic!("write facts read without a sealed run");
+        assert_eq!(pair_write_bits_with(&SealNeed { status: Err(Refusal::StoreMiss), ..seal }, 2, no_read), None);
+        assert_eq!(pair_write_bits_with(&SealNeed::NONE, 0, no_read), None);
+        assert_eq!(pair_write_bits_with(&SealNeed { runs: 4, ..p3_seal(&[(3, 0, None)]) }, 2, no_read), None);
+        assert_eq!(pair_write_bits_with(&seal, 3, no_read), None);
         // The plan's writes flag follows the same lowerings: a written resource, or a missing lowering, counts as writing.
         assert!(p3_plan(0, 1, &p3_seal(&[(0, 3, None)]), 6, OK).writes_resource());
         assert!(p3_plan(0, 1, &p3_seal(&[(0, 9, None)]), 6, OK).writes_resource());

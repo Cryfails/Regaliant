@@ -10,15 +10,22 @@ use crate::mem::{GuestCopyError, WalkArmChoice, WalkArmPolicy, WalkCopyObservati
 use super::cost::reader::{self, PacketTimer, Phase};
 use super::viewport::{BIAS_CLAMP_RESET, PASS_VIEWPORT, ViewRows, console_words, extent_in_range, viewport_from_pass};
 
-// NP10-REPORT.md:10749: peak 200 members, 512 slots (2.56x).
-pub(super) const MEMBERS: usize = 512;
+mod accounting;
+mod settle;
+mod storage;
+use settle::settle_members_profiled;
+use storage::{Bank, Chain, MemberView, RunRef};
+pub(super) use storage::{CHUNKS, FreeChunks};
+
+// Stack settlement and W's ordinary inline scratch keep their old bounds.
+const SETTLE_STACK: usize = 512;
 pub(super) const SLOT_COUNT: usize = PRODUCERS * PENDING;
 // NP10-REPORT.md:10749: 200 members at 20 bytes each (4,000 B).
 // 10,240 B is 2.56x that peak and fits all 512 contiguous slots.
-const SETTLE_SPAN_BYTES: usize = MEMBERS * 20;
+const SETTLE_SPAN_BYTES: usize = 512 * 20;
 // NP10-REPORT.md:10749: peak 200 member draws in a walk. Count at most
 // 512 span draws per walk (2.56x) and retain the uncapped high water.
-const SPAN_DRAWS: usize = MEMBERS;
+const SPAN_DRAWS: usize = 512;
 // DIAG-NP11 section 5 C3 bounds output to the first three mismatches.
 // One slot per requested row, with no spare rows.
 const BIAS_EXAMPLES: usize = 3;
@@ -59,7 +66,7 @@ struct Bounds {
 enum GapKind {
     Read, PassSetup, PassEncoder, PassStale, Preset, RasterMismatch, RasterAmbiguous,
     Base, Frame, Header, RootStale, RootLength, Colour, Lower, Unmatched, Settled,
-    ViewportUntraced, NoExpected, ExtentOutOfRange,
+    ViewportUntraced, NoExpected, ExtentOutOfRange, RasterOrder,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,16 +98,17 @@ impl Gap {
     #[allow(dead_code)]
     const NoExpected: Self = Self::new(GapKind::NoExpected);
     const ExtentOutOfRange: Self = Self::new(GapKind::ExtentOutOfRange);
+    const RasterOrder: Self = Self::new(GapKind::RasterOrder);
 
     const fn new(kind: GapKind) -> Self { Self { kind, address: 0 } }
     fn at(self, address: u64) -> Self { Self { address, ..self } }
     fn index(self) -> usize { self.kind as usize }
 
-    const ALL: [Self; 19] = [
+    const ALL: [Self; 20] = [
         Self::Read, Self::PassSetup, Self::PassEncoder, Self::PassStale, Self::Preset,
         Self::RasterMismatch, Self::RasterAmbiguous, Self::Base, Self::Frame, Self::Header,
         Self::RootStale, Self::RootLength, Self::Colour, Self::Lower, Self::Unmatched, Self::Settled,
-        Self::ViewportUntraced, Self::NoExpected, Self::ExtentOutOfRange,
+        Self::ViewportUntraced, Self::NoExpected, Self::ExtentOutOfRange, Self::RasterOrder,
     ];
 
     fn name(self) -> &'static str {
@@ -108,7 +116,7 @@ impl Gap {
          "preset_218", "raster_slot_mismatch", "raster_ambiguous", "argument_base_disagrees",
          "walk_frame", "header_read", "root_stale_guard_off", "root_length",
          "colour_owner_consumed", "old_core_unread", "unmatched", "settled_different",
-         "viewport_untraced", "no_expected_value", "extent_out_of_range"][self.index()]
+         "viewport_untraced", "no_expected_value", "extent_out_of_range", "raster_order"][self.index()]
     }
 }
 
@@ -143,6 +151,10 @@ pub(super) struct RasterValue {
 }
 
 impl RasterValue {
+    fn winding(self) -> bool { (self.mode | self.cull) & 4 != 0 }
+
+    fn bias_enabled(self) -> bool { self.bias.into_iter().any(|bits| f32::from_bits(bits) != 0.0) }
+
     fn scales(self) -> [u32; 2] {
         // +0x9119a9 shuffles -b1 into the first pair. +0x911a39 uses -b0.
         [self.bias[1], self.bias[0]].map(|bits| (f32::from_bits(bits) * 16.0).to_bits())
@@ -154,9 +166,10 @@ struct OpenValues {
     pass: Read<PassSlot>,
     raster: [Read<RasterValue>; 3],
     polygon: Read<u8>,
-    preset: Read<()>,
+    preset: Read<[u8; 32]>,
     stencil: Read<Option<[u8; 2]>>,
     witness_label: bool,
+    raster_check: Option<bool>,
     compacted_indices: Option<u64>,
 }
 
@@ -164,7 +177,8 @@ impl Default for OpenValues {
     fn default() -> Self {
         Self {
             pass: Err(Gap::PassSetup), raster: [Err(Gap::Read); 3], polygon: Err(Gap::Read),
-            preset: Err(Gap::Read), stencil: Err(Gap::Read), witness_label: true, compacted_indices: None,
+            preset: Err(Gap::Read), stencil: Err(Gap::Read), witness_label: true, raster_check: None,
+            compacted_indices: None,
         }
     }
 }
@@ -208,7 +222,7 @@ struct Member {
     modifier: u64,
     base: Read<u64>,
     record: Read<[u32; 5]>,
-    run: usize,
+    run: RunRef,
     settled: Read<()>,
     consumed: AtomicU8,
     handover: UnsafeCell<Option<HandoverOutcome>>,
@@ -285,6 +299,10 @@ struct Walk {
     legacy_reads: bool,
     count: usize,
     run_count: usize,
+    attempted: usize,
+    chain: Chain,
+    run: RunRef,
+    refused: bool,
     trackers: Option<[u32; 2]>,
     header_profile: HeaderProfile,
     values: OpenValues,
@@ -295,8 +313,7 @@ struct Slot {
     batch_owner: AtomicUsize,
     first_use_epoch: AtomicU64,
     walk: UnsafeCell<MaybeUninit<Walk>>,
-    members: UnsafeCell<[MaybeUninit<Member>; MEMBERS]>,
-    runs: UnsafeCell<[MaybeUninit<Run>; MEMBERS]>,
+    accounting: UnsafeCell<MaybeUninit<Option<Arc<accounting::Stats>>>>,
     sealed: UnsafeCell<MaybeUninit<SealedLink>>,
     faulted_pages: UnsafeCell<FaultedPages>,
 }
@@ -383,6 +400,25 @@ pub(super) struct PassSlot {
     pad2: u32,
 }
 
+impl PassSlot {
+    // Bits 1 through 3 mark the records. The corresponding high bits mark repeats
+    // within this bind, so overwriting a record cannot hide a duplicate call.
+    const RASTER_REPEAT_SHIFT: u32 = 24;
+
+    fn capture_raster(&mut self, slot: usize, record: Raster, check_order: bool) {
+        let valid = 2 << slot;
+        if check_order && self.valid & valid != 0 {
+            self.valid |= valid << Self::RASTER_REPEAT_SHIFT;
+        }
+        self.raster[slot] = record;
+        self.valid |= valid;
+    }
+
+    pub(super) fn raster_repeated(&self, slot: usize) -> bool {
+        self.valid & ((2 << slot) << Self::RASTER_REPEAT_SHIFT) != 0
+    }
+}
+
 const _: () = {
     assert!(size_of::<PassSlot>() == 0x118);
     assert!(std::mem::offset_of!(PassSlot, colours) == 0x18);
@@ -417,7 +453,8 @@ const WITNESS_B: u64 = 1 << 57;
 const CAPTURE_FAMILY: u64 = 1 << 56;
 const RRES_W: u64 = 1 << 55;
 const RRES_W2: u64 = 1 << 54;
-const WINDOW_BITS: u64 = !(PRESET_SWITCH | PACKET_ONLY | ARMED_RO_READS | SITE_TIMERS | LEGACY_READS
+const K2_PRESET: u64 = 1 << 53;
+const WINDOW_BITS: u64 = !(K2_PRESET | PRESET_SWITCH | PACKET_ONLY | ARMED_RO_READS | SITE_TIMERS | LEGACY_READS
     | K2T_OBSERVE | WITNESS_B | CAPTURE_FAMILY | RRES_W | RRES_W2);
 
 fn k2t_observes(epoch: u64) -> bool {
@@ -448,11 +485,19 @@ fn armed_ro_reads(settings: u64, epoch: u64) -> bool {
 pub(super) fn only() -> bool { ACTIVE.load(Relaxed) & PACKET_ONLY != 0 }
 pub(super) fn available() -> bool { POOL.get().is_some() }
 
+pub(super) fn prepare() -> Result<(), &'static str> {
+    POOL.get().map_or(Ok(()), |pool| pool.prepare_bank())
+}
+
 pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, site_timers: bool,
-    legacy_reads: bool, k2t: bool, witness_b: bool, rres_w: bool, rres_w2: bool,
+    legacy_reads: bool, label: &str, witness_b: bool, rres_w: bool, rres_w2: bool,
 ) {
     let Some(pool) = POOL.get() else { return; };
-    for cap in [&pool.producer_cap, &pool.pending_cap, &pool.member_cap, &pool.submission_cap, &pool.caller_cap, &pool.span_draw_cap, &pool.example_cap, &pool.read_failure_cap, &pool.read_sample_cap, &pool.faulted_pages_cap, &pool.pair_list_cap, &pool.settle_span_cap] {
+    #[cfg(test)]
+    pool.prepare_bank().unwrap();
+    pool.arms.arm(epoch);
+    pool.span_draw_budget.store(SPAN_DRAWS, Relaxed);
+    for cap in [&pool.producer_cap, &pool.pending_cap, &pool.submission_cap, &pool.caller_cap, &pool.span_draw_cap, &pool.example_cap, &pool.read_failure_cap, &pool.read_sample_cap, &pool.faulted_pages_cap, &pool.pair_list_cap, &pool.settle_span_cap] {
         cap.reset();
     }
     pool.producer_cap.see(pool.live_producers.load(Relaxed));
@@ -501,14 +546,18 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, si
     pool.batches_live_high.store(pool.batches_live.load(Acquire), Relaxed);
     pool.root_address.store(0, Relaxed);
     pool.root_words.store(0, Relaxed);
+    let k2t = label == "K2T";
+    let k2_preset = label == "K2" && preset;
     if k2t { pool.header_observations.get_or_init(HeaderObservations::new).arm(epoch, &pool.producers); }
     pool.witness_b.store(witness_b, Relaxed);
+    pool.preset_hook.store(k2_preset, Relaxed);
     if witness_b {
         for count in &pool.sync_counts { count.store(0, Relaxed); }
         pool.view.reset();
     }
     ACTIVE.store(epoch
         | if only { PACKET_ONLY } else { 0 }
+        | if k2_preset { K2_PRESET } else { 0 }
         | if preset { PRESET_SWITCH } else { 0 }
         | if armed_ro_reads { ARMED_RO_READS } else { 0 }
         | if site_timers { SITE_TIMERS } else { 0 }
@@ -554,6 +603,7 @@ pub(super) fn stop() {
             }
         }
     }
+    if let Some(stats) = pool.arms.control() { stats.freeze(); }
 }
 
 pub(super) fn warm_slots(epoch: u64) -> [u64; 2] {
@@ -642,11 +692,10 @@ pub(super) fn capture_setup(
             CONSTRUCT_RASTER if (third as u32) < 3 => {
                 let Some([bias0, bias1]) = bias else { return; };
                 let k = (third & 3) as usize;
-                pass.raster[k] = Raster {
+                pass.capture_raster(k, Raster {
                     mode: second as u32, cull: third as u32, bias0, bias1,
                     ret_rva: caller, serial_lo: pass.serial as u32,
-                };
-                pass.valid |= 2 << k;
+                }, settings & K2_PRESET != 0);
             }
             PRESET if matches!(caller, 0xa13001 | 0xa13f94) && encoder == pass.encoder => {
                 pass.ds_preset = second;
@@ -1275,7 +1324,8 @@ struct BiasExample {
 // At most 64 * 511 slots are lost to tails, leaving 229,440 runs (2.61x).
 // A run can name one pair and two headers, which bounds the report tables.
 const HEADER_OBSERVATION_BLOCKS: usize = 512;
-const HEADER_OBSERVATIONS: usize = HEADER_OBSERVATION_BLOCKS * MEMBERS;
+const OBS_PER_BLOCK: usize = 512;
+const HEADER_OBSERVATIONS: usize = HEADER_OBSERVATION_BLOCKS * OBS_PER_BLOCK;
 const HEADER_OBSERVATION_BYTES: usize = 96;
 const HEADER_OBSERVATION_FLIPS: usize = super::report::LONG_INTERVALS;
 
@@ -1294,7 +1344,7 @@ struct ObservedRun {
 
 struct HeaderObservationBlock {
     previous: UnsafeCell<usize>,
-    runs: UnsafeCell<[MaybeUninit<ObservedRun>; MEMBERS]>,
+    runs: UnsafeCell<[MaybeUninit<ObservedRun>; OBS_PER_BLOCK]>,
 }
 
 struct HeaderObservationDrops {
@@ -1372,7 +1422,7 @@ impl HeaderObservations {
     unsafe fn append(&self, producer: usize, epoch: u64, run: ObservedRun) {
         let cursor = unsafe { &mut *self.cursors[producer].get() };
         if !cursor.select_epoch(epoch) { return; }
-        if cursor.tail == 0 || cursor.used == MEMBERS {
+        if cursor.tail == 0 || cursor.used == OBS_PER_BLOCK {
             let index = self.next.load(Relaxed);
             let index = if index < self.blocks.len() {
                 self.next.fetch_add(1, Relaxed)
@@ -1411,7 +1461,7 @@ impl HeaderObservations {
             let rows = unsafe { &*block.runs.get() };
             runs.extend(rows[..used].iter().map(|run| unsafe { run.assume_init_ref() }));
             link = unsafe { *block.previous.get() };
-            used = MEMBERS;
+            used = OBS_PER_BLOCK;
         }
     }
 }
@@ -1515,7 +1565,9 @@ struct Pool {
     w_submissions: AtomicU64,
     producer_cap: Cap,
     pending_cap: Cap,
-    member_cap: Cap,
+    bank: OnceLock<Bank>,
+    arms: accounting::Arms,
+    span_draw_budget: AtomicUsize,
     submission_cap: Cap,
     span_draw_cap: Cap,
     example_cap: Cap,
@@ -1546,6 +1598,7 @@ struct Pool {
     root_words: AtomicU64,
     // The window of the last arm was a witness_b window (kept for the report, after the stop).
     witness_b: AtomicBool,
+    preset_hook: AtomicBool,
     // B0: the stage sync states of the stages bound at the draw (waited, clean, unproven).
     sync_counts: [AtomicU64; 3],
     // L2W turn 2: the viewport witness rows' own counters (witness_b only).
@@ -1562,11 +1615,13 @@ impl Pool {
             producers: (0..PRODUCERS).map(|_| Producer::new()).collect(),
             header_observations: OnceLock::new(),
             // The atomic state is zero (FREE), and both payloads are MaybeUninit.
-            slots: unsafe { DemandZero::new(PRODUCERS * PENDING) },
+            slots: unsafe { DemandZero::new(SLOT_COUNT) },
             w_parts: parking_lot::RwLock::new(None),
             w_batch_losses: AtomicU64::new(0),
             w_submissions: AtomicU64::new(0),
-            producer_cap: Cap::new(), pending_cap: Cap::new(), member_cap: Cap::new(),
+            producer_cap: Cap::new(), pending_cap: Cap::new(),
+            bank: OnceLock::new(), arms: accounting::Arms::new(),
+            span_draw_budget: AtomicUsize::new(SPAN_DRAWS),
             submission_cap: Cap::new(), span_draw_cap: Cap::new(), example_cap: Cap::new(),
             examples_used: AtomicUsize::new(0), examples: [const { ReportSample::new() }; BIAS_EXAMPLES],
             e1_failure: ReportSample::new(),
@@ -1583,7 +1638,8 @@ impl Pool {
             read_failure_live: AtomicUsize::new(0), read_sample_live: AtomicUsize::new(0),
             read_failure_cap: Cap::new(), read_sample_cap: Cap::new(), faulted_pages_cap: Cap::new(), pair_list_cap: Cap::new(), settle_span_cap: Cap::new(),
             root_address: AtomicU64::new(0), root_words: AtomicU64::new(0),
-            witness_b: AtomicBool::new(false), sync_counts: [const { AtomicU64::new(0) }; 3], view: ViewRows::new(),
+            witness_b: AtomicBool::new(false), preset_hook: AtomicBool::new(false),
+            sync_counts: [const { AtomicU64::new(0) }; 3], view: ViewRows::new(),
             live_producers: AtomicUsize::new(0),
             batches_live: AtomicUsize::new(0), batches_live_high: AtomicUsize::new(0),
             untallied_walks: AtomicUsize::new(0),
@@ -1593,6 +1649,27 @@ impl Pool {
     fn bytes(&self) -> usize {
         self.producers.len() * size_of::<Producer>() + self.slots.len() * size_of::<Slot>() + size_of::<Self>()
             + self.header_observations.get().map_or(0, HeaderObservations::bytes)
+            + self.bank.get().map_or(0, Bank::bytes)
+    }
+
+    fn prepare_bank(&self) -> Result<(), &'static str> {
+        if self.bank.get().is_none() {
+            let bank = Bank::new(CHUNKS)?;
+            let _ = self.bank.set(bank);
+        }
+        Ok(())
+    }
+
+    fn bank(&self) -> &Bank {
+        #[cfg(test)]
+        return self.bank.get_or_init(|| Bank::new(1024).unwrap());
+        #[cfg(not(test))]
+        self.bank.get().unwrap()
+    }
+
+    fn view<'a>(&'a self, walk: &'a Walk) -> MemberView<'a> {
+        // The walk is borrowed under a producer, acceptor, or batch owner.
+        unsafe { self.bank().view(walk.chain, walk.count, walk.run_count) }
     }
 
     fn arm_w_parts(&self, epoch: u64) {
@@ -1683,6 +1760,9 @@ impl Pool {
 
     fn reserve(&self, index: usize, producer: &mut ProducerState, mut walk: Walk) -> Option<usize> {
         if producer.open.is_some() { return None; }
+        let accounting = self.arms.pin(index, walk.epoch);
+        #[cfg(not(test))]
+        if accounting.is_none() { return None; }
         for step in 0..PENDING {
             let offset = (producer.next + step) % PENDING;
             let id = index * PENDING + offset;
@@ -1704,7 +1784,10 @@ impl Pool {
                     self.totals.profile.faulted_init_ticks.fetch_add(clock.finish(), Relaxed);
                 }
             }
-            unsafe { (*slot.walk.get()).write(walk); }
+            unsafe {
+                (*slot.walk.get()).write(walk);
+                (*slot.accounting.get()).write(accounting);
+            }
             producer.open = Some(id);
             return Some(id);
         }
@@ -1712,20 +1795,51 @@ impl Pool {
         None
     }
 
-    fn append(&self, id: usize, member: Member) -> bool {
+    fn ensure_room(&self, id: usize, walk: &mut Walk) -> bool {
+        walk.attempted += 1;
+        if walk.refused { return false; }
         let slot = &self.slots[id];
-        // Called only with the producer claim and its current open slot.
-        let walk = unsafe { (*slot.walk.get()).assume_init_mut() };
-        if walk.count >= MEMBERS {
-            if walk.count == MEMBERS { self.member_cap.hit(); }
-            walk.count += 1;
-            self.member_cap.see(walk.count);
-            return false;
-        }
-        unsafe { (&mut *slot.members.get())[walk.count].write(member); }
+        let mut writer = unsafe { self.bank().writer(&mut walk.chain, id / PENDING) };
+        if writer.ensure_room(walk.count, || {
+            if let Some(stats) = slot.stats() { stats.acquire(); }
+        }) { return true; }
+        walk.refused = true;
+        if let Some(stats) = slot.stats() { stats.refusals.fetch_add(1, Relaxed); }
+        self.return_chain(slot, walk);
+        false
+    }
+
+    fn push_run(&self, id: usize, walk: &mut Walk, run: Run) {
+        let mut writer = unsafe { self.bank().writer(&mut walk.chain, id / PENDING) };
+        walk.run = writer.push_run(walk.run_count, run);
+        walk.run_count += 1;
+    }
+
+    fn push_member(&self, id: usize, walk: &mut Walk, member: Member) {
+        let mut writer = unsafe { self.bank().writer(&mut walk.chain, id / PENDING) };
+        writer.push_member(walk.count, member);
         walk.count += 1;
-        self.member_cap.see(walk.count);
+    }
+
+    #[cfg(test)]
+    fn append(&self, id: usize, mut member: Member) -> bool {
+        let walk = unsafe { (*self.slots[id].walk.get()).assume_init_mut() };
+        if !self.ensure_room(id, walk) { return false; }
+        if walk.run_count == 0 { self.push_run(id, walk, Run::default()); }
+        member.run = walk.run;
+        self.push_member(id, walk, member);
         true
+    }
+
+    fn return_chain(&self, slot: &Slot, walk: &mut Walk) {
+        let stats = slot.stats();
+        unsafe {
+            self.bank().release(&mut walk.chain, walk.count, walk.run_count, || {
+                if let Some(stats) = stats { stats.give_back(1); }
+            });
+        }
+        walk.count = 0;
+        walk.run_count = 0;
     }
 
     fn close(&self, id: usize) {
@@ -1743,10 +1857,16 @@ impl Pool {
         let producer = &self.producers[index];
         let was_last = producer.pending.fetch_sub(1, AcqRel) == 1;
         let slot = &self.slots[id];
-        let walk = unsafe { (*slot.walk.get()).assume_init_ref() };
+        let walk = unsafe { (*slot.walk.get()).assume_init_mut() };
         if let Some(pages) = slot.faulted_pages(walk) {
             pages.flush_reads(&self.totals.k2, walk.epoch);
         }
+        if let Some(stats) = slot.stats() {
+            if walk.refused && self.arms.is_current(stats) { self.totals.unmatched.fetch_add(1, Relaxed); }
+            stats.terminal(walk.attempted);
+        }
+        self.return_chain(slot, walk);
+        drop(unsafe { (*slot.accounting.get()).assume_init_read() });
         slot.batch_owner.store(0, Relaxed);
         slot.state.store(FREE, Release);
         if was_last && producer.retired.load(Acquire) != 0 {
@@ -1767,9 +1887,8 @@ impl Pool {
     fn caps(&self, out: &mut String, label: &str) {
         self.producer_cap.render(out, label, "producers", PRODUCERS);
         self.pending_cap.render(out, label, "pending_per_producer", PENDING);
-        self.member_cap.render(out, label, "members_per_walk", MEMBERS);
         self.submission_cap.render(out, label, "submission_entries", SUBMISSION_ENTRIES);
-        self.span_draw_cap.render(out, label, "span_draws_per_walk", SPAN_DRAWS);
+        self.span_draw_cap.render(out, label, "span_draws_per_walk", self.span_draw_budget.load(Relaxed));
         self.example_cap.render(out, label, "examples", BIAS_EXAMPLES);
         self.read_failure_cap.render(out, label, "readfail", READ_FAILURE_ROWS);
         self.read_sample_cap.render(out, label, "readfail_first", READ_FAILURE_SAMPLES);
@@ -1859,12 +1978,14 @@ fn preset_content(bytes: &[u8; 32]) -> bool {
         && dword(bytes, 12) & 0x00ff_ffff == 0
 }
 
-fn read_open(pool: &Pool, memory: &Memory, image: u64, c: u64, e: u64, pass: Read<PassSlot>, switch: bool) -> OpenValues {
+fn read_open(pool: &Pool, memory: &Memory, image: u64, c: u64, e: u64, pass: Read<PassSlot>, settings: u64) -> OpenValues {
+    let switch = settings & PRESET_SWITCH != 0;
+    let k2_preset = settings & K2_PRESET != 0;
     let raster_memory = memory.for_site(pool, ReadSite::RasterOpen);
     let renderer = raster_memory.word_reason(image, 0x2f0a5f8, Gap::Read);
     let polygon = raster_memory.word_reason(c, 0x68, Gap::Read)
         .and_then(|at| raster_memory.read_reason(at, 0xd86, Gap::Read)).map(|[byte]| byte);
-    let raster = (|| {
+    let byte_match = (|| {
         let pass = pass?;
         let polygon = polygon?;
         let slots = raster_memory.read_reason::<48>(e, 0x1d8, Gap::Read)?;
@@ -1873,6 +1994,16 @@ fn read_open(pool: &Pool, memory: &Memory, image: u64, c: u64, e: u64, pass: Rea
         Ok(match_raster(pass, std::array::from_fn(|i| slots[i * 16..i * 16 + 16].try_into().unwrap()),
             template, polygon, fallback))
     })().unwrap_or_else(|why| [Err(why); 3]);
+    let (raster, raster_check) = if k2_preset {
+        let ordered = pass.and_then(|pass| polygon.map(|polygon|
+            super::direct::preset::raster_by_order(&pass, pass.bind_rva, polygon)
+                .map(|result| result.map_err(|_| Gap::RasterOrder))))
+            .unwrap_or_else(|why| [Err(why); 3]);
+        let matches = ordered.iter().zip(byte_match).all(|(source, check)| source.is_ok() && check.is_ok());
+        (ordered, Some(matches))
+    } else {
+        (byte_match, None)
+    };
     let preset = (|| {
         let pass = pass?;
         let pointer = if switch {
@@ -1889,16 +2020,18 @@ fn read_open(pool: &Pool, memory: &Memory, image: u64, c: u64, e: u64, pass: Rea
             let dirty = memory.read_reason::<4>(e, 0xc, Gap::Read)?;
             if reaching != bytes[..16] || dword(&dirty, 0) & 0x600 != 0 { return Err(Gap::Preset); }
         }
-        preset_content(&bytes).then_some(()).ok_or(Gap::Preset)
+        (k2_preset || preset_content(&bytes)).then_some(bytes).ok_or(Gap::Preset)
     })();
-    let stencil = if preset.is_ok() { Ok(None) } else if let Err(why) = pass { Err(why) } else {
+    let stencil = if k2_preset {
+        preset.and_then(|bytes| preset_content(&bytes).then_some(None).ok_or(Gap::Preset))
+    } else if preset.is_ok() { Ok(None) } else if let Err(why) = pass { Err(why) } else {
         (|| Ok(Some([memory.read_reason::<1>(e, 0xec, Gap::Read)?[0],
             memory.read_reason::<1>(e, 0xf4, Gap::Read)?[0]])))()
     };
     let compacted_indices = super::readers::compacted_start(
         &mut |address, bytes| memory.copy(address, bytes).ok(), super::readers::stream_renderer_global(),
     );
-    OpenValues { pass, raster, polygon, preset, stencil, witness_label: !switch, compacted_indices }
+    OpenValues { pass, raster, polygon, preset, stencil, witness_label: !switch, raster_check, compacted_indices }
 }
 
 fn root_guard(mode: u32, mask: u32, length: u16) -> Read<Guard> {
@@ -2133,19 +2266,19 @@ fn hash_span_words(memory: &Memory, start: u64, end: u64, mut visit: impl FnMut(
     Ok(hash)
 }
 
-struct SpanDraws<'a> {
+struct SpanDraws<I: Iterator<Item = u64>> {
     next_header: u64,
     end: u64,
     valid: bool,
     total: usize,
     matched: usize,
-    members: &'a [MaybeUninit<Member>],
-    next_member: usize,
+    members: std::iter::Peekable<I>,
+    member_count: usize,
 }
 
-impl<'a> SpanDraws<'a> {
-    fn new(start: u64, end: u64, members: &'a [MaybeUninit<Member>]) -> Self {
-        Self { next_header: start, end, valid: true, total: 0, matched: 0, members, next_member: 0 }
+impl<I: Iterator<Item = u64>> SpanDraws<I> {
+    fn new(start: u64, end: u64, members: I, member_count: usize) -> Self {
+        Self { next_header: start, end, valid: true, total: 0, matched: 0, members: members.peekable(), member_count }
     }
 
     fn visit(&mut self, at: u64, word: u32) {
@@ -2165,11 +2298,10 @@ impl<'a> SpanDraws<'a> {
         // Family 1's import emits a type-3 DRAW_INDEX_INDIRECT with four payload words.
         if word >> 30 != 3 || (word >> 8) & 0xff != 0x25 || count != 3 { return; }
         self.total += 1;
-        while let Some(member) = self.members.get(self.next_member) {
-            let member = unsafe { member.assume_init_ref() };
-            if member.draw > at { break; }
-            self.next_member += 1;
-            if member.draw == at {
+        while let Some(&draw) = self.members.peek() {
+            if draw > at { break; }
+            self.members.next();
+            if draw == at {
                 self.matched += 1;
                 break;
             }
@@ -2179,11 +2311,13 @@ impl<'a> SpanDraws<'a> {
     fn record(self, pool: &Pool, rva: u32) -> bool {
         if !self.valid || self.next_header != self.end { return false; }
         pool.span_draw_cap.see(self.total);
-        if self.total > SPAN_DRAWS { pool.span_draw_cap.hit(); }
+        let budget = SPAN_DRAWS.max(self.member_count);
+        if budget > SPAN_DRAWS { pool.span_draw_budget.fetch_max(budget, Relaxed); }
+        if self.total > budget { pool.span_draw_cap.hit(); }
         if let Some(caller) = pool.caller(rva) {
-            caller.span_draws.fetch_add(self.total.min(SPAN_DRAWS) as u64, Relaxed);
-            caller.span_draws_not_member.fetch_add((self.total - self.matched).min(SPAN_DRAWS) as u64, Relaxed);
-            caller.members_outside_span.fetch_add((self.members.len() - self.matched) as u64, Relaxed);
+            caller.span_draws.fetch_add(self.total.min(budget) as u64, Relaxed);
+            caller.span_draws_not_member.fetch_add((self.total - self.matched).min(budget) as u64, Relaxed);
+            caller.members_outside_span.fetch_add((self.member_count - self.matched) as u64, Relaxed);
         }
         true
     }
@@ -2313,7 +2447,7 @@ fn walk_open_from(
         let settings = ACTIVE.load(Relaxed);
         if settings & WINDOW_BITS != active { return; }
         let read_values = |probe: &Memory| read_open(pool, probe, crate::jobidle::image_base(), context,
-            encoder, pass, settings & PRESET_SWITCH != 0);
+            encoder, pass, settings);
         let before_reserve = (memory.legacy && empty_caller == EmptyCaller::Ordinary).then(|| {
             let probe = if armed_ro_reads { memory.with_armed(pool, active, legacy_pages.as_deref()) } else { memory };
             read_values(&probe)
@@ -2335,8 +2469,12 @@ fn walk_open_from(
             if empty_caller == EmptyCaller::Ordinary {
                 let values = before_reserve.unwrap_or_else(|| read_values(&slot.read_memory(pool, walk, memory)));
                 walk.values = values;
-                pool.checks[usize::from(values.preset.is_err())].fetch_add(1, Relaxed);
+                let preset_218 = if values.raster_check.is_some() { values.stencil.is_ok() } else { values.preset.is_ok() };
+                pool.checks[usize::from(!preset_218)].fetch_add(1, Relaxed);
                 pool.checks[2 + usize::from(!pass.is_ok_and(no_colour))].fetch_add(1, Relaxed);
+                if let Some(passed) = values.raster_check {
+                    pool.checks[4 + usize::from(!passed)].fetch_add(1, Relaxed);
+                }
                 if pass.is_err() { pool.totals.pass_missing.fetch_add(1, Relaxed); }
             }
             pool.totals.opened.fetch_add(1, Relaxed);
@@ -2474,12 +2612,7 @@ pub(super) fn member(cb: u64, draw: u64, bit: u64, frame: u64, offset: u32, modi
             }
             return;
         }
-        if walk.count >= MEMBERS {
-            if walk.count == MEMBERS { pool.member_cap.hit(); }
-            walk.count += 1;
-            pool.member_cap.see(walk.count);
-            return;
-        }
+        if !pool.ensure_room(id, walk) { return; }
         pool.totals.members.fetch_add(1, Relaxed);
         if let Some(caller) = pool.caller(walk.caller_rva) { caller.members.fetch_add(1, Relaxed); }
         let memory = slot.read_memory(pool, walk, Memory::current());
@@ -2502,8 +2635,7 @@ pub(super) fn member(cb: u64, draw: u64, bit: u64, frame: u64, offset: u32, modi
             if let Ok(root) = run.root {
                 for guard in root.guards { pool.checks[6 + guard as usize].fetch_add(1, Relaxed); }
             }
-            unsafe { (&mut *slot.runs.get())[walk.run_count].write(run); }
-            walk.run_count += 1;
+            pool.push_run(id, walk, run);
             walk.trackers = trackers.ok();
         }
         let base = (|| {
@@ -2516,9 +2648,9 @@ pub(super) fn member(cb: u64, draw: u64, bit: u64, frame: u64, offset: u32, modi
             argument_base_from(&memory, walk.section, frame, snapshot.as_ref())
         })();
         let record = argument_words(&memory.for_site(pool, ReadSite::Record), base, offset);
-        let draw = Member { draw, offset, modifier, base, record, run: walk.run_count - 1,
+        let draw = Member { draw, offset, modifier, base, record, run: walk.run,
             settled: Err(Gap::Unmatched), consumed: AtomicU8::new(0), handover: UnsafeCell::new(None) };
-        pool.append(id, draw);
+        pool.push_member(id, walk, draw);
         if previous.is_some() || observation.is_some() {
             drop(cost.take());
             let walk = unsafe { (*slot.walk.get()).assume_init_mut() };
@@ -2603,6 +2735,10 @@ fn finish_walk(pool: &Pool, id: usize, walk: &mut Walk, memory: &Memory) {
         pool.release(id);
         return;
     }
+    if walk.refused {
+        pool.release(id);
+        return;
+    }
     if walk.count == 0 {
         if walk.empty_caller == EmptyCaller::Ordinary && ACTIVE.load(Relaxed) & PACKET_ONLY != 0 {
             pool.totals.e1_empty_captured.fetch_add(1, Relaxed);
@@ -2610,7 +2746,7 @@ fn finish_walk(pool: &Pool, id: usize, walk: &mut Walk, memory: &Memory) {
         pool.totals.empty.fetch_add(1, Relaxed);
         if let Some(caller) = pool.caller(walk.caller_rva) { caller.walks_empty.fetch_add(1, Relaxed); }
         if let Some(end) = moved {
-            let mut draws = SpanDraws::new(walk.bounds.cursor, end.cursor, &[]);
+            let mut draws = SpanDraws::new(walk.bounds.cursor, end.cursor, std::iter::empty(), 0);
             if hash_span_words(memory, walk.bounds.cursor, end.cursor, |at, word| draws.visit(at, word)).is_ok() {
                 draws.record(pool, walk.caller_rva);
             }
@@ -2618,8 +2754,7 @@ fn finish_walk(pool: &Pool, id: usize, walk: &mut Walk, memory: &Memory) {
         pool.release(id);
         return;
     }
-    let end = moved.filter(|_| walk.count <= MEMBERS)
-        .and_then(|end| span_hash(memory, walk.bounds.cursor, end.cursor).ok().map(|hash| (end.cursor, hash)));
+    let end = moved.and_then(|end| span_hash(memory, walk.bounds.cursor, end.cursor).ok().map(|hash| (end.cursor, hash)));
     if let Some((end, hash)) = end {
         walk.span_end = end;
         walk.hash = hash;
@@ -2942,6 +3077,11 @@ fn match_extent(walk: &Walk, buffers: &[(u64, u32)], oversize: bool, backing_ok:
 }
 
 impl Slot {
+    fn stats(&self) -> Option<&accounting::Stats> {
+        // The descriptor's exclusive owner or a pinned batch retains this Arc.
+        unsafe { (*self.accounting.get()).assume_init_ref().as_deref() }
+    }
+
     fn claim_closed(&self) -> bool {
         self.state.load(Relaxed) == CLOSED
             && self.state.compare_exchange(CLOSED, CLAIMED, Acquire, Relaxed).is_ok()
@@ -3015,7 +3155,7 @@ impl PendingBatch {
         let span = super::span::Sealed::from_packet(ordinal as u32, start..end,
             walk.bounds.cursor..walk.span_end, walk.epoch, walk.producer, walk.serial, walk.count);
         if let Some(parts) = &self.w_parts { parts[id].store(0, Relaxed); }
-        if let Some(w2) = &self.w2 { w2.reset_slot(id, walk.count); }
+        if let Some(w2) = &self.w2 { w2.reset(pool.view(walk).handles()); }
         unsafe { (*pool.slots[id].sealed.get()).write(SealedLink {
             span, overlap: false, execution_hash: AtomicU8::new(0), start_seen: AtomicBool::new(false),
             rres_first: self.w_parts.as_ref().map(|_| AtomicU8::new(0)), next: self.first,
@@ -3067,21 +3207,23 @@ impl Drop for BatchOwner {
             let walk = unsafe { (*slot.walk.get()).assume_init_ref() };
             if epoch() == walk.epoch {
                 tally_epoch = walk.epoch;
-                let members = unsafe { &(&*slot.members.get())[..walk.count] };
-                let runs = unsafe { &(&*slot.runs.get())[..] };
-                if walk.legacy_reads {
-                    fold_completed_walk(&pool.totals, members, |_| {});
+                let view = pool.view(walk);
+                let (readable, handed_over) = if walk.legacy_reads {
+                    fold_completed_walk(&pool.totals, view.members(), |_| {})
                 } else {
                     let clock = reader::SiteClock::start(site_timers(walk.epoch));
-                    tally_completed_walk(pool, walk.caller_rva, members, runs);
+                    let result = tally_completed_walk(pool, walk.caller_rva, view);
                     pool.totals.profile.note_tally(clock);
-                }
+                    result
+                };
+                if let Some(stats) = slot.stats() { stats.largest(walk, readable, handed_over); }
                 tallied += 1;
             }
             let sealed = unsafe { (*slot.sealed.get()).assume_init_read() };
             next = sealed.next;
-            if let Some(w2) = &self.w2 { w2.release_slot(id, walk.producer, walk.serial, walk.count); }
+            if let Some(w2) = &self.w2 { w2.release_slot(id, walk.producer, walk.serial, pool.view(walk).handles()); }
             drop(sealed);
+            let _return_cost = (epoch() == walk.epoch).then(|| PacketTimer::start(Phase::PacketRelease, walk.epoch));
             pool.release(id);
             released += 1;
         }
@@ -3093,17 +3235,20 @@ impl Drop for BatchOwner {
 
 #[cfg(test)]
 fn note_completed_walk(totals: &Totals, members: &[MaybeUninit<Member>]) {
-    fold_completed_walk(totals, members, |_| {});
+    fold_completed_walk(totals, members.iter().map(|member| unsafe { member.assume_init_ref() }), |_| {});
 }
 
-fn fold_completed_walk(totals: &Totals, members: &[MaybeUninit<Member>], mut note: impl FnMut(&Member)) {
+fn fold_completed_walk<'a>(totals: &Totals, members: impl Iterator<Item = &'a Member>, mut note: impl FnMut(&Member)) -> (u32, u32) {
     let mut remaining = 0;
+    let mut readable_members = 0;
+    let mut handed_over = 0;
     let mut readable = true;
     let mut verified = true;
     let mut all_equal = true;
     for member in members {
-        let member = unsafe { member.assume_init_ref() };
         let flags = member.consumed.load(Acquire);
+        readable_members += u32::from(flags & MEMBER_READABLE != 0);
+        handed_over += u32::from(flags & MEMBER_CLAIMED != 0);
         remaining += u64::from(flags & MEMBER_CLAIMED == 0);
         readable &= flags & MEMBER_READABLE != 0;
         verified &= flags & MEMBER_VERIFIED != 0;
@@ -3114,6 +3259,7 @@ fn fold_completed_walk(totals: &Totals, members: &[MaybeUninit<Member>], mut not
     if readable { totals.fully_readable.fetch_add(1, Relaxed); }
     if readable && verified { totals.fully_verified.fetch_add(1, Relaxed); }
     if readable && all_equal { totals.all_equal.fetch_add(1, Relaxed); }
+    (readable_members, handed_over)
 }
 
 #[derive(Clone)]
@@ -3303,11 +3449,11 @@ impl Current {
         if hint.owner != Arc::as_ptr(&origin.batch) as usize { return; }
         let mut parts = self.parts.borrow_mut();
         let cut = if hint.member != 0 && !parts.same_walk(hint) {
-            let slot = &origin.batch.pool.slots[hint.slot];
-            let members = unsafe { &*slot.members.get() };
-            let before = unsafe { members[hint.member - 1].assume_init_ref() };
-            let after = unsafe { members[hint.member].assume_init_ref() };
-            before.run == after.run
+            let pool = &origin.batch.pool;
+            let members = pool.view(unsafe { (*pool.slots[hint.slot].walk.get()).assume_init_ref() });
+            let before = members.member(hint.member - 1).unwrap();
+            let after = members.member(hint.member).unwrap();
+            members.run_ordinal(before) == members.run_ordinal(after)
         } else { false };
         parts.record(hint, worker, worker && command_index == 0, cut);
     }
@@ -3541,19 +3687,19 @@ fn try_match(pool: &Pool, id: usize, walk: &Walk, batch: &mut PendingBatch,
         Match::Unmatched => return rejected(),
         Match::Take(ordinal, start, end) => (ordinal, start, end),
     };
-    let members = unsafe { &mut (&mut *pool.slots[id].members.get())[..walk.count] };
-    let mut draws = SpanDraws::new(walk.bounds.cursor, walk.span_end, members);
+    let view = pool.view(walk);
+    let mut draws = SpanDraws::new(walk.bounds.cursor, walk.span_end, view.members().map(|m| m.draw), view.len());
     let hash = hash_span_words(memory, walk.bounds.cursor, walk.span_end, |at, word| draws.visit(at, word));
     if hash != Ok(walk.hash) {
         if hash.is_ok() { pool.totals.hash_different.fetch_add(1, Relaxed); }
         return rejected();
     }
-    let all_members_present = draws.matched == members.len();
+    let all_members_present = draws.matched == view.len();
     if !draws.record(pool, walk.caller_rva) || !all_members_present { return rejected(); }
     pool.totals.hash_equal.fetch_add(1, Relaxed);
-    // Acceptance holds the entire initialized slice exclusively until publication.
-    let members = unsafe { std::slice::from_raw_parts_mut(members.as_mut_ptr().cast::<Member>(), members.len()) };
-    settle_members_profiled(pool, members, memory, !walk.legacy_reads, k2t_observes(walk.epoch));
+    // Acceptance exclusively owns the initialized chain until publication.
+    let mut access = unsafe { pool.bank().accept(walk.chain, walk.count, walk.run_count) };
+    settle_members_profiled(pool, &mut access, memory, !walk.legacy_reads, k2t_observes(walk.epoch));
     // Only a verified span can make another verified span ambiguous.
     let mut next = batch.first;
     let mut overlaps = false;
@@ -3589,92 +3735,27 @@ fn settle_member(pool: &Pool, member: &mut Member, after: impl FnOnce() -> Read<
 
 #[cfg(test)]
 fn settle_members(pool: &Pool, members: &mut [Member], memory: &Memory<'_>, bulk: bool) {
-    settle_members_profiled(pool, members, memory, bulk, false);
+    settle_fixture(pool, members, memory, bulk, false);
 }
 
-fn settle_members_profiled(pool: &Pool, members: &mut [Member], memory: &Memory<'_>, bulk: bool, histogram: bool) {
-    let settle = memory.for_site(pool, ReadSite::Settle);
-    if !bulk {
-        for member in members {
-            let (base, offset) = (member.base, member.offset);
-            settle_member(pool, member, || argument_words(&settle, base, offset));
-        }
-        return;
-    }
-
-    // One u16 index per existing member slot (1,024 B). The sealed
-    // member slice keeps its draw order. The 4,096 B start radius is D32.3.
-    let mut scratch = [0u16; MEMBERS];
-    let mut count = 0;
-    for (index, member) in members.iter_mut().enumerate() {
-        if member.record.is_err() || member.base.is_err() {
-            let base = member.base;
-            settle_member(pool, member, || base.map(|_| unreachable!()));
-        } else {
-            scratch[count] = index as u16;
-            count += 1;
-        }
-    }
-    let indices = &mut scratch[..count];
-    let key = |index: u16| {
-        let member = &members[index as usize];
-        (member.base.unwrap(), member.offset)
-    };
-    indices.sort_unstable_by_key(|&index| key(index));
-
-    let mut gaps = [0; 5];
-    if histogram {
-        for adjacent in indices.windows(2) {
-            let (base, first) = key(adjacent[0]);
-            let (next_base, next) = key(adjacent[1]);
-            if base != next_base { continue; }
-            let bin = match next - first {
-                0..=1024 => 0, 1025..=4096 => 1, 4097..=8192 => 2, 8193..=16384 => 3, _ => 4,
-            };
-            gaps[bin] += 1;
-        }
-    }
-    let mut bytes = [0u8; SETTLE_SPAN_BYTES];
-    let mut stats = [0; 3];
-    let mut high = 0;
-    let mut rest = &indices[..];
-    while let Some((&first, _)) = rest.split_first() {
-        let start = &members[first as usize];
-        let (base, min) = (start.base.unwrap(), start.offset);
-        let cluster_len = rest.iter().take_while(|&&index| {
-            let member = &members[index as usize];
-            member.base == Ok(base) && member.offset - min <= 4096
-        }).count();
-        let (cluster, tail) = rest.split_at(cluster_len);
-        rest = tail;
-        let last = members[*cluster.last().unwrap() as usize].offset;
-        let len = (last - min) as usize + 20;
-        high = high.max(len);
-        stats[0] += 1;
-        stats[1] += len as u64;
-        stats[2] += cluster_len as u64;
-        let snapshot = if len <= bytes.len() {
-            base.checked_add(u64::from(min)).and_then(|at| settle.probe(at, &mut bytes[..len]))
-                .map(|()| &bytes[..len])
-        } else {
-            pool.settle_span_cap.hit();
-            None
-        };
-        for &index in cluster {
-            let member = &mut members[index as usize];
-            let offset = member.offset;
-            settle_member(pool, member, || {
-                if let Some(data) = snapshot {
-                    let at = (offset - min) as usize;
-                    Ok(std::array::from_fn(|word| dword(data, at + word * 4)))
-                } else { argument_words(&settle, Ok(base), offset) }
+#[cfg(test)]
+fn settle_fixture(pool: &Pool, members: &mut [Member], memory: &Memory<'_>, bulk: bool, histogram: bool) {
+    let mut chain = Chain::default();
+    {
+        let mut writer = unsafe { pool.bank().writer(&mut chain, 0) };
+        for (ordinal, member) in members.iter().enumerate() {
+            assert!(writer.ensure_room(ordinal, || {}));
+            writer.push_member(ordinal, Member {
+                draw: member.draw, offset: member.offset, base: member.base, record: member.record,
+                modifier: member.modifier, run: RunRef::default(), settled: member.settled,
+                consumed: AtomicU8::new(0), handover: UnsafeCell::new(None),
             });
         }
     }
-    if high > pool.settle_span_cap.peak.load(Relaxed) { pool.settle_span_cap.see(high); }
-    for (counter, value) in pool.totals.settle.iter().zip(stats).chain(pool.totals.gaps.iter().zip(gaps)) {
-        if value != 0 { counter.fetch_add(value, Relaxed); }
-    }
+    let mut access = unsafe { pool.bank().accept(chain, members.len(), 0) };
+    settle_members_profiled(pool, &mut access, memory, bulk, histogram);
+    for (out, actual) in members.iter_mut().zip(access.view().members()) { out.settled = actual.settled; }
+    unsafe { pool.bank().release(&mut chain, members.len(), 0, || {}); }
 }
 
 fn verify_execution_hash(pool: &Pool, sealed: &SealedLink, walk: &Walk, replay: bool, hash_span: impl FnOnce() -> Read<u64>) -> bool {
@@ -3714,6 +3795,7 @@ struct DrawHint {
     member: usize,
     serial: u64,
     epoch: u64,
+    handle: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -3726,7 +3808,9 @@ struct NextPart {
 
 impl NextPart {
     fn next(self) -> DrawHint {
-        DrawHint { member: self.previous.member + 1, ..self.previous }
+        let member = self.previous.member + 1;
+        let handle = if self.previous.handle != 0 && member % storage::WIDTH != 0 { self.previous.handle + 1 } else { 0 };
+        DrawHint { member, handle, ..self.previous }
     }
 
     fn matches(self, hint: DrawHint) -> bool {
@@ -3749,7 +3833,7 @@ fn draw_hit<'a>(
     pool: &'a Pool, slot: &'a Slot, sealed: &'a SealedLink, walk: &'a Walk,
     member: &'a Member, hint: DrawHint,
 ) -> DrawHit<'a> {
-    let run = unsafe { (&*slot.runs.get())[member.run].assume_init_ref() };
+    let run = pool.view(walk).run_of(member).unwrap();
     DrawHit { pool, walk, member, run, pages: slot.faulted_pages(walk), sealed, hint }
 }
 
@@ -3767,7 +3851,12 @@ fn hinted_draw<'a>(origin: &'a Origin, at: u64, active: u64, hint: DrawHint) -> 
     {
         return None;
     }
-    let member = unsafe { (&*slot.members.get())[hint.member].assume_init_ref() };
+    let view = pool.view(walk);
+    let handle = hint.handle.checked_sub(1).or_else(|| view.handle(hint.member))?;
+    // A cached handle came from this same slot, serial and member ordinal,
+    // or from advancing within the same chunk in NextPart.
+    let member = unsafe { view.physical(handle) };
+    let hint = DrawHint { handle: handle + 1, ..hint };
     (member.draw == at).then(|| draw_hit(pool, slot, sealed, walk, member, hint))
 }
 
@@ -3818,17 +3907,15 @@ fn find_draw<'a>(
             }
             let walk = unsafe { (*slot.walk.get()).assume_init_ref() };
             if walk.epoch != active { return None; }
-            let members = unsafe { &(&*slot.members.get())[..walk.count] };
-            let Ok(index) = members.binary_search_by_key(&at, |member| {
-                probe.steps += 1;
-                unsafe { member.assume_init_ref() }.draw
-            }) else {
+            let members = pool.view(walk);
+            let Ok(index) = members.find_draw_by_key(at, || probe.steps += 1) else {
                 if begin { note_reach(ReachEvent::KeyMiss); }
                 return None;
             };
-            let member = unsafe { members[index].assume_init_ref() };
+            let handle = members.handle(index).unwrap();
+            let member = unsafe { members.physical(handle) };
             let hint = DrawHint { owner: Arc::as_ptr(&origin.batch) as usize, slot: id,
-                member: index, serial: walk.serial, epoch: active };
+                member: index, serial: walk.serial, epoch: active, handle: handle + 1 };
             break draw_hit(pool, slot, sealed, walk, member, hint);
         }
     };
@@ -3855,8 +3942,7 @@ fn find_draw<'a>(
     }
     if !accepted { return None; }
     if let DrawLookup::Begin { worker } = lookup && let Some(score) = &origin.batch.w2 {
-        let slot = &pool.slots[hit.hint.slot];
-        let members = unsafe { &(&*slot.members.get())[..hit.walk.count] };
+        let members = pool.view(hit.walk);
         let index = super::rres_w::index_range(hit.run.index.ok(), hit.member.settled.and(hit.member.record).ok());
         use super::rres_w2::{Refusal, plan};
         let index = index.map(|range| range.is_some());
@@ -3866,7 +3952,8 @@ fn find_draw<'a>(
         };
         super::rres_w2::member(score, super::rres_w2::MemberId {
             slot: hit.hint.slot, producer: hit.walk.producer, walk: hit.walk.serial, ordinal: hit.hint.member,
-        }, at, members.get(hit.hint.member + 1).map(|m| unsafe { m.assume_init_ref() }.draw), worker, reason, index.ok());
+        }, score.cell(hit.hint.handle - 1), at,
+            members.member(hit.hint.member + 1).map(|m| m.draw), worker, reason, index.ok());
     }
     if begin {
         note_reach(ReachEvent::Hit);
@@ -3877,29 +3964,25 @@ fn find_draw<'a>(
         && let (Some(first), Some(parts)) = (&hit.sealed.rres_first, &origin.batch.w_parts)
     {
         if hit.hint.member == 0 { pool.totals.rres_owner.first_member(first, worker, hit.walk.count); }
-        let slot = &pool.slots[hit.hint.slot];
-        let members = unsafe { &(&*slot.members.get())[..hit.walk.count] };
-        rres_member(slot, &parts[hit.hint.slot], hit.walk, members, hit.hint.member, worker);
+        let members = pool.view(hit.walk);
+        rres_member(&parts[hit.hint.slot], hit.walk, members, hit.hint.member, worker);
     }
     Some(hit)
 }
 
-fn rres_member(slot: &Slot, parts: &AtomicU64, walk: &Walk, members: &[MaybeUninit<Member>], i: usize, worker: bool) {
+fn rres_member(parts: &AtomicU64, walk: &Walk, members: MemberView<'_>, i: usize, worker: bool) {
     use super::rres_w as w;
     let key = (walk.epoch, walk.producer, walk.serial);
-    let at = unsafe { members[i].assume_init_ref() }.draw;
+    let at = members.member(i).unwrap().draw;
     if let Some(end) = w::part_first(key, i) {
-        let runs = unsafe { &*slot.runs.get() };
-        let part = members[i..].iter().map(|m| unsafe { m.assume_init_ref() })
-            .take_while(|m| m.draw < end)
-            .map(|m| {
-                let run = unsafe { runs[m.run].assume_init_ref() };
-                (m.run, w::index_range(run.index.ok(), m.settled.and(m.record).ok()))
-            });
+        let part = members.members_from(i).take_while(|m| m.draw < end).map(|m| {
+            let run = members.run_of(m).unwrap();
+            (members.run_ordinal(m), w::index_range(run.index.ok(), m.settled.and(m.record).ok()))
+        });
         let parts = parts.fetch_add(1, Relaxed) + 1;
         w::start_part(key, walk.bounds.cursor, i, worker, parts, part);
     }
-    let next = members.get(i + 1).map(|m| unsafe { m.assume_init_ref() }.draw);
+    let next = members.member(i + 1).map(|m| m.draw);
     w::member(key, i, at, next);
 }
 
@@ -3941,6 +4024,8 @@ struct Lower {
     operands: Option<IndirectOperands>,
     initiator: Option<u32>,
     decoded: Option<DecodedDraw>,
+    preset_epoch: u64,
+    preset_draw: Option<PresetDraw>,
     bind: [Bind; 2],
     // Inherited members (repeat, append) have no DecodedDraw: the witness_b setters fill these.
     configured_depth: Option<Option<i32>>,
@@ -3980,10 +4065,27 @@ pub(in crate::gpu) struct DecodedDraw {
     pub(in crate::gpu) console: Option<[u32; 6]>,
 }
 
-pub(in crate::gpu) fn decoded_draw(value: DecodedDraw) {
+#[derive(Clone, Copy)]
+pub(in crate::gpu) struct PresetDraw {
+    pub(in crate::gpu) raster: u32,
+    pub(in crate::gpu) biases: [u32; 4],
+    pub(in crate::gpu) depth: u32,
+    pub(in crate::gpu) stencil: u32,
+    pub(in crate::gpu) bias_enabled: Option<bool>,
+}
+
+pub(in crate::gpu) fn decoded_draw(value: DecodedDraw, bias_enabled: impl FnOnce() -> Option<bool>) {
     LOWER.with(|lower| {
         if let Some(mut current) = lower.get() {
             current.decoded = Some(value);
+            if current.preset_epoch != 0 && crate::gpu::tune::native_pass() == 1
+                && preset_witness_active(current.preset_epoch, ACTIVE.load(Relaxed))
+            {
+                current.preset_draw = Some(PresetDraw {
+                    raster: value.raster, biases: value.biases, depth: value.depth, stencil: value.stencil,
+                    bias_enabled: bias_enabled(),
+                });
+            }
             lower.set(Some(current));
         }
     });
@@ -4016,7 +4118,8 @@ pub(in crate::gpu) fn begin_draw(at: u64, worker: bool, command: impl FnOnce() -
         let draw_hint = (!legacy).then_some(hint);
         let first = first_if_witnessed(hint.member == 0, settings & WITNESS_B != 0, active);
         let current = Lower { at, draw_hint, compared: false, operands: None, initiator: None,
-            decoded: None, bind: [Bind::Absent; 2], configured_depth: None, viewport: None,
+            decoded: None, preset_epoch: if settings & K2_PRESET != 0 { active } else { 0 }, preset_draw: None,
+            bind: [Bind::Absent; 2], configured_depth: None, viewport: None,
             scissor: None, clip: None, first };
         DrawScope(LOWER.with(|lower| lower.replace(Some(current))), settings & RRES_W != 0)
     });
@@ -4187,11 +4290,13 @@ impl Value {
     }
 }
 
-// Rows 36.. exist only in a witness_b window; the first 36 are build 2's rows. Rows 33, 37 and 38
+// Rows 36 through 40 exist only in a witness_b window; the first 36 are build 2's rows. Rows 33, 37 and 38
 // compare against `viewport_from_pass` (a witness expectation only); 39 against the AGC defaults
 // table; 40 against the closed window the guest emits (WD-7B section 5).
 const BUILD2_FIELDS: usize = 36;
-const FIELD_NAMES: [(&str, &str); 41] = [
+const RASTER_WINDING: usize = 41;
+const RASTER_BIAS_ENABLE: usize = 42;
+const FIELD_NAMES: [(&str, &str); 43] = [
     ("color.formats", "1"), ("depth.format", "1"),
     ("blend.record", "1"), ("write.masks", "1"),
     ("argument.index_count", "2"), ("argument.instance_count", "2"),
@@ -4209,6 +4314,7 @@ const FIELD_NAMES: [(&str, &str); 41] = [
     ("viewport.extent", "1"), ("scissor.rectangle", "1"), ("pass.clear.depth", "1"),
     ("pass.render_area", "1"), ("viewport.y_sign", "witness"), ("viewport.depth_range", "witness"),
     ("dynamic.state.raster.bias_clamp", "witness"), ("raster.depth_clip", "1"),
+    ("dynamic.state.raster.front_face", "1"), ("dynamic.state.raster.depth_bias_enable", "1"),
 ];
 
 // Fields the packet reads but never compares: no old-core witness exists at the draw.
@@ -4406,7 +4512,7 @@ fn fields_with(pool: &Pool, walk: &Walk, member: &Member, run: &Run, lower: Lowe
     let unconsumed = pass.and_then(|pass| no_colour(pass).then_some(Value::NotConsumed).ok_or(Gap::Colour));
     let absent_colour = lower_no_colour.filter(|&none| none).map(|_| Value::NotConsumed).ok_or(Gap::Lower);
     let mut readable = Ok(());
-    let mut different = false;
+    let mut different = walk.values.raster_check == Some(false);
     let mut comparison_missing = false;
     let mut other_missing = false;
     let mut record = |i: usize, expected: Read<Value>, actual: Read<Value>, witness| {
@@ -4483,32 +4589,52 @@ fn fields_with(pool: &Pool, walk: &Walk, member: &Member, run: &Run, lower: Lowe
         actual(decoded.map(|d| d.pixel_early.map_or(Value::Absent, |early| Value::Scalar(u64::from(early))))), false);
     // +0x911900 emits the control word, the two face scales, and -b0
     // as the offset for both faces.
+    let k2_preset = walk.values.raster_check.is_some();
+    let raster = lower.preset_draw.map(|d| d.raster).or_else(|| decoded.map(|d| d.raster));
+    let biases = lower.preset_draw.map(|d| d.biases).or_else(|| decoded.map(|d| d.biases));
     record(23, run.raster.map(|v| Value::u32(((v.mode << 3) | v.mode) & 0x360)),
-        actual(decoded.map(|d| Value::u32(d.raster & 0x360))), false);
+        actual(raster.map(|word| Value::u32(word & 0x360))), false);
     record(24, run.raster.map(|v| Value::u32(v.cull)),
-        actual(decoded.map(|d| Value::u32(d.raster & 3))), false);
+        actual(raster.map(|word| Value::u32(word & 3))), false);
     record(25, run.raster.map(|v| Value::Pair([v.bias[0]; 2])),
-        actual(decoded.map(|d| Value::Pair([d.biases[1], d.biases[3]]))), false);
+        actual(biases.map(|words| Value::Pair([words[1], words[3]]))), false);
     let scales = run.raster.map(RasterValue::scales);
-    if let (Ok(raster), Ok(expected), Some(decoded)) = (run.raster, scales, decoded)
-        && expected != [decoded.biases[0], decoded.biases[2]]
+    if let (Ok(raster), Ok(expected), Some(biases)) = (run.raster, scales, biases)
+        && expected != [biases[0], biases[2]]
     {
-        pool.note_bias_example(raster, expected, decoded.biases, walk, pages);
+        pool.note_bias_example(raster, expected, biases, walk, pages);
     }
     record(26, scales.map(Value::Pair),
-        actual(decoded.map(|d| Value::Pair([d.biases[0], d.biases[2]]))), false);
-    // Selector constants come from the title's +0x904d57 constructor call.
-    record(27, walk.values.preset.map(|_| Value::Pair([0x0070_0780, 0])),
-        actual(decoded.map(|d| Value::Pair([d.depth & 0x0070_0780, d.stencil & 0x00ff_ffff]))),
-        walk.values.witness_label);
-    record(28, walk.values.stencil.map(|v| v.map_or(Value::NotConsumed, |v|
-        Value::Pair(v.map(u32::from)))), actual(decoded.map(|d| {
-            if d.depth & 0x0070_0780 == 0x0070_0780 && d.stencil & 0x00ff_ffff == 0 {
-                Value::NotConsumed
-            } else { Value::Pair(d.stencil_reference.map(u32::from)) }
-        })), walk.values.witness_label);
+        actual(biases.map(|words| Value::Pair([words[0], words[2]]))), false);
+    if k2_preset {
+        record(27, walk.values.preset.map(|bytes| Value::Pair([dword(&bytes, 4), dword(&bytes, 12)])),
+            actual(lower.preset_draw.map(|d| Value::Pair([d.depth, d.stencil]))), false);
+        // S218 has ALWAYS compares and all KEEP ops. Compare masks cannot affect the test,
+        // and shaders.rs's stencil write predicate is false for any write masks.
+        record(28, walk.values.stencil.map(|_| Value::NotConsumed),
+            actual(lower.preset_draw.map(|d| {
+                if d.depth & 1 == 0 || d.depth & 0x0070_0780 == 0x0070_0780 && d.stencil & 0x00ff_ffff == 0 {
+                    Value::NotConsumed
+                } else { Value::Pair([d.depth, d.stencil]) }
+            })), false);
+        let boolean = |value| Value::Scalar(u64::from(value));
+        record(RASTER_WINDING, run.raster.map(|v| boolean(v.winding())),
+            actual(raster.map(|word| boolean(word & 4 != 0))), false);
+        record(RASTER_BIAS_ENABLE, run.raster.map(|v| boolean(v.bias_enabled())),
+            actual(lower.preset_draw.and_then(|d| d.bias_enabled).map(boolean)), false);
+    } else {
+        // Build 2's selector constants come from the title's +0x904d57 constructor call.
+        record(27, walk.values.preset.map(|_| Value::Pair([0x0070_0780, 0])),
+            actual(decoded.map(|d| Value::Pair([d.depth & 0x0070_0780, d.stencil & 0x00ff_ffff]))), walk.values.witness_label);
+        record(28, walk.values.stencil.map(|v| v.map_or(Value::NotConsumed, |v|
+            Value::Pair(v.map(u32::from)))), actual(decoded.map(|d| {
+                if d.depth & 0x0070_0780 == 0x0070_0780 && d.stencil & 0x00ff_ffff == 0 {
+                    Value::NotConsumed
+                } else { Value::Pair(d.stencil_reference.map(u32::from)) }
+            })), walk.values.witness_label);
+    }
     record(29, walk.values.polygon.map(|v| Value::Scalar(u64::from(v != 0))),
-        actual(decoded.map(|d| Value::Scalar(u64::from(d.raster & 0x360 == 0x120)))), false);
+        actual(raster.map(|word| Value::Scalar(u64::from(word & 0x360 == 0x120)))), false);
     let root = run.root.and_then(|root| {
         if root.guards.contains(&Guard::Stale) { Err(Gap::RootStale) }
         else if root.guards.contains(&Guard::Consumed) { Ok(Value::Pair(root.words)) }
@@ -4816,16 +4942,20 @@ fn render_loss(pool: &Pool, label: &str, out: &mut String) {
     }
 }
 
-fn render_fields(out: &mut String, label: &str, fields: &[FieldCounts; FIELD_NAMES.len()], comparison: &str, clean: bool, witness_b: bool) {
+fn render_fields(out: &mut String, label: &str, fields: &[FieldCounts; FIELD_NAMES.len()], comparison: &str, clean: bool,
+    witness_b: bool, preset_hook: bool,
+) {
     let load = |a: &AtomicU64| a.load(Relaxed);
-    let shown = if witness_b { FIELD_NAMES.len() } else { BUILD2_FIELDS };
-    for (i, ((field, class), counts)) in FIELD_NAMES.iter().zip(fields).enumerate().take(shown) {
+    for (i, ((field, class), counts)) in FIELD_NAMES.iter().zip(fields).enumerate() {
+        if (BUILD2_FIELDS..RASTER_WINDING).contains(&i) && !witness_b { continue; }
+        if i >= RASTER_WINDING && !preset_hook { continue; }
         let equal = load(&counts.equal);
         let different = load(&counts.different);
         let not_readable: u64 = counts.missing.iter().map(load).sum();
         let reason = Gap::ALL.into_iter().map(|reason| (load(&counts.missing[reason.index()]), reason))
             .filter(|(n, _)| *n != 0).max_by_key(|(n, _)| *n).map_or("none", |(_, reason)| reason.name());
-        let label_note = if i == 30 { HEADER_NOTE }
+        let label_note = if preset_hook && matches!(i, 23..=29 | RASTER_WINDING | RASTER_BIAS_ENABLE) { "none" }
+            else if i == 30 { HEADER_NOTE }
             else if let Some(note) = row_note(i, witness_b) { note }
             else if matches!(i, 23..=26 | 29) || counts.witness.load(Relaxed) != 0 { PRESET_NOTE } else { "none" };
         let [old_equal, old_different, old_not_readable] = label_old(field, comparison, clean);
@@ -4843,9 +4973,10 @@ fn render_fields(out: &mut String, label: &str, fields: &[FieldCounts; FIELD_NAM
 }
 
 // witness_b: per field, members compared and members not compared with the top reason.
-fn render_coverage(out: &mut String, label: &str, fields: &[FieldCounts; FIELD_NAMES.len()]) {
+fn render_coverage(out: &mut String, label: &str, fields: &[FieldCounts; FIELD_NAMES.len()], preset_hook: bool) {
     let load = |a: &AtomicU64| a.load(Relaxed);
     for (i, ((field, _), counts)) in FIELD_NAMES.iter().zip(fields).enumerate() {
+        if i >= RASTER_WINDING && !preset_hook { continue; }
         let compared = load(&counts.equal) + load(&counts.different);
         let not_compared: u64 = counts.not_compared.iter().map(load).sum();
         let (top, top_n) = NotCompared::ALL.into_iter().map(|why| (why, load(&counts.not_compared[why as usize])))
@@ -4931,6 +5062,7 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, compariso
     let walks_fully_verified = load(&totals.fully_verified);
     let walks_all_compared_equal = load(&totals.all_equal);
     let witness_b = pool.witness_b.load(Relaxed);
+    let preset_hook = pool.preset_hook.load(Relaxed);
     let setup_dropped = load(&totals.setup_dropped);
     let walks_unmatched = unmatched_walks(walks_opened, walks_sealed, walks_empty);
     let members = load(&totals.members);
@@ -4977,13 +5109,16 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, compariso
             .filter(|(n, _)| *n != 0).max_by_key(|(n, _)| *n).map_or("none", |(_, reason)| reason.name());
         let _ = writeln!(out, "NPASS PACKET_CALLER label={label} caller_rva={caller_rva:#x} walks={walks} walks_empty={walks_empty} walks_cursor_moved={walks_cursor_moved} span_draws={span_draws} members={members} span_draws_not_member={span_draws_not_member} members_outside_span={members_outside_span} readable={readable} readable_share={readable_share:.6} top_reason={top_reason} open_ticks={open_ticks} exit_ticks={exit_ticks}");
     }
-    render_fields(out, label, &pool.fields, comparison, clean, witness_b);
-    if witness_b { render_coverage(out, label, &pool.fields); pool.view.render(out, label); }
+    render_fields(out, label, &pool.fields, comparison, clean, witness_b, preset_hook);
+    if witness_b { render_coverage(out, label, &pool.fields, preset_hook); pool.view.render(out, label); }
     render_loss(pool, label, out);
-    let [preset_ok, preset_bad, colour_ok, colour_bad, _, _, consumed, not_consumed, stale] = pool.checks.each_ref().map(load);
+    let [preset_ok, preset_bad, colour_ok, colour_bad, raster_ok, raster_bad, consumed, not_consumed, stale] = pool.checks.each_ref().map(load);
     let [header_ok, pointer_mismatch, copy, layout, stage, partial, absent] = pool.header_checks.each_ref().map(load);
     let header_bad = pointer_mismatch + copy + layout + stage + partial;
     let _ = writeln!(out, "NPASS PACKET_CHECK label={label} check=preset_218 pass={preset_ok} fail={preset_bad}");
+    if preset_hook {
+        let _ = writeln!(out, "NPASS PACKET_CHECK label={label} check=raster_bytes pass={raster_ok} fail={raster_bad}");
+    }
     let _ = writeln!(out, "NPASS PACKET_CHECK label={label} check=null_colour_owners pass={colour_ok} fail={colour_bad}");
     let _ = writeln!(out, "NPASS PACKET_CHECK label={label} check=header_read pass={header_ok} fail={header_bad} pointer_mismatch={pointer_mismatch} copy={copy} layout={layout} stage={stage} partial={partial} absent={absent}");
     let _ = writeln!(out, "NPASS PACKET_CHECK label={label} check=root_guard consumed={consumed} not_consumed={not_consumed} stale={stale}");
@@ -5013,6 +5148,9 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, compariso
     render_bias_examples(pool, label, out);
     render_read_failures(pool, label, out);
     pool.caps(out, label);
+    if let (Some(stats), Some(bank)) = (pool.arms.control(), pool.bank.get()) {
+        stats.render(out, label, &view, bank.count(), bank.bytes());
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -5118,6 +5256,28 @@ pub(in crate::gpu) struct WitnessCost(#[allow(dead_code)] Option<PacketTimer>);
 /// no timer call at all, when witness_b is off.
 pub(in crate::gpu) fn witness_cost() -> Option<WitnessCost> {
     witness_b_active().then(|| WitnessCost(PacketTimer::start(Phase::PacketCompare, epoch())))
+}
+
+fn preset_witness_active(epoch: u64, settings: u64) -> bool {
+    epoch != 0 && settings & (K2_PRESET | WINDOW_BITS) == (K2_PRESET | epoch)
+}
+
+/// Capture inherited raster/depth state under the preset switch, then start the usual
+/// witness_b timer when requested. The disabled paths share the original settings load.
+pub(in crate::gpu) fn inherited_witness_cost(read: impl FnOnce() -> Option<PresetDraw>) -> Option<WitnessCost> {
+    if crate::gpu::tune::native_pass() != 1 { return None; }
+    let settings = ACTIVE.load(Relaxed);
+    if settings & K2_PRESET != 0 {
+        LOWER.with(|lower| {
+            if let Some(mut current) = lower.get().filter(|current| preset_witness_active(current.preset_epoch, settings)) {
+                let _cost = PacketTimer::start(Phase::PacketCompare, settings & WINDOW_BITS);
+                current.preset_draw = read();
+                lower.set(Some(current));
+            }
+        });
+    }
+    (settings & WINDOW_BITS != 0 && settings & WITNESS_B != 0 && LOWER.with(|lower| lower.get().is_some()))
+        .then(|| WitnessCost(PacketTimer::start(Phase::PacketCompare, epoch())))
 }
 
 pub(in crate::gpu) fn consume_bindings(
@@ -5273,13 +5433,13 @@ fn note_bindings(pool: &Pool, bindings: [Bind; 2], run: &Run, cull_loss: bool) {
     }
 }
 
-fn tally_completed_walk(pool: &Pool, rva: u32, members: &[MaybeUninit<Member>], runs: &[MaybeUninit<Run>]) {
+fn tally_completed_walk(pool: &Pool, rva: u32, members: MemberView<'_>) -> (u32, u32) {
     let mut tally = WalkTallies::default();
     let witness_b = pool.witness_b.load(Relaxed);
-    fold_completed_walk(&pool.totals, members, |member| {
+    let counts = fold_completed_walk(&pool.totals, members.members(), |member| {
         // The final batch owner runs this when no worker can access the slot.
         let Some(effect) = (unsafe { *member.handover.get() }) else { return; };
-        tally.bindings(effect.bindings, unsafe { runs[member.run].assume_init_ref() }, effect.cull_loss, witness_b);
+        tally.bindings(effect.bindings, members.run_of(member).unwrap(), effect.cull_loss, witness_b);
         tally.handed_over += 1;
         match effect.readable {
             Ok(()) => tally.readable += 1,
@@ -5290,7 +5450,7 @@ fn tally_completed_walk(pool: &Pool, rva: u32, members: &[MaybeUninit<Member>], 
             }
         }
     });
-    if tally.handed_over == 0 { return; }
+    if tally.handed_over == 0 { return counts; }
     tally.flush_bindings(pool);
     pool.totals.handed_over.fetch_add(tally.handed_over, Relaxed);
     let caller = pool.caller(rva);
@@ -5305,6 +5465,7 @@ fn tally_completed_walk(pool: &Pool, rva: u32, members: &[MaybeUninit<Member>], 
         hits.fetch_add(count, Relaxed);
         if address != 0 { let _ = first.compare_exchange(0, address, Relaxed, Relaxed); }
     }
+    counts
 }
 
 fn render_bindings(pool: &Pool, label: &str, out: &mut String) {
@@ -5338,6 +5499,8 @@ pub(super) fn install() -> usize { POOL.get_or_init(|| Arc::new(Pool::new())).by
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    include!("packet/under_512.rs");
 
     fn np12_price_unarmed(name: &str, mut copy: impl FnMut(u64, &mut [u8]) -> Result<(), GuestCopyError>, address: u64) {
         use std::hint::black_box;
@@ -5438,9 +5601,7 @@ mod tests {
             for trial in 0..=elapsed.len() {
                 for &which in &accepted {
                     let slot = &pool.slots[walks[which]];
-                    for member in unsafe { &(&*slot.members.get())[..SPAN_MEMBERS] } {
-                        unsafe { member.assume_init_ref() }.consumed.store(0, Relaxed);
-                    }
+                    for member in fixture_view(&pool, walks[which]).members() { member.consumed.store(0, Relaxed); }
                     unsafe { (*slot.sealed.get()).assume_init_ref() }.execution_hash.store(0, Relaxed);
                 }
                 CURRENT.with_borrow(|c| c.next_part.set(None));
@@ -5518,9 +5679,13 @@ mod tests {
         });
     }
 
+    fn fixture_view(pool: &Pool, id: usize) -> MemberView<'_> {
+        pool.view(unsafe { (*pool.slots[id].walk.get()).assume_init_ref() })
+    }
+
     fn fixture_member(draw: u64, flags: u8) -> Member {
         Member { draw, offset: 0, modifier: 0, base: Ok(0), record: Ok([0; 5]),
-            run: 0, settled: Ok(()), consumed: AtomicU8::new(flags), handover: UnsafeCell::new(None) }
+            run: RunRef::default(), settled: Ok(()), consumed: AtomicU8::new(flags), handover: UnsafeCell::new(None) }
     }
 
     // Epoch used only by the fixture lookup. The real arm gate stays off.
@@ -5534,7 +5699,6 @@ mod tests {
             let id = pool.reserve(index, state, Walk { epoch: FIXTURE_EPOCH, bounds, span_end: end,
                 hash: start, caller_rva: SPOT, ..Default::default() }).unwrap();
             let slot = &pool.slots[id];
-            unsafe { (&mut *slot.runs.get())[0].write(Run::default()); }
             for j in 0..count { assert!(pool.append(id, fixture_member(start + j as u64 * 20, 0))); }
             state.open = None;
             slot.state.store(CLAIMED, Release);
@@ -5650,8 +5814,9 @@ mod tests {
         pool.producer(who, true, |index, producer| {
             for count in [0, 1] {
                 let id = pool.reserve(index, producer, Walk {
-                    producer: who, epoch: FIXTURE_EPOCH, armed_ro_reads: true, count, ..Default::default()
+                    producer: who, epoch: FIXTURE_EPOCH, armed_ro_reads: true, ..Default::default()
                 }).unwrap();
+                for i in 0..count { assert!(pool.append(id, fixture_member(i, 0))); }
                 let read = pool.slots[id].read_memory(&pool, unsafe {
                     (*pool.slots[id].walk.get()).assume_init_ref()
                 }, Memory::current());
@@ -5893,7 +6058,7 @@ mod tests {
             let _buffer = origin.worker();
             assert!(fixture_compare(0x1000, None, true));
         }).join().unwrap();
-        let member = unsafe { (&*pool.slots[id].members.get())[0].assume_init_ref() };
+        let member = fixture_view(&pool, id).member(0).unwrap();
         assert_eq!(member.consumed.load(Acquire), MEMBER_CLAIMED);
     }
 
@@ -6028,10 +6193,7 @@ mod tests {
             let batch = pending.publish(&pool);
             for (send, _) in &workers { send.send(fixture_origin(&batch)).unwrap(); }
             assert_eq!((0..4).map(|_| completed.recv().unwrap()).sum::<usize>(), 176);
-            let members = unsafe { &(&*pool.slots[id].members.get())[..176] };
-            assert!(members.iter().all(|member| {
-                unsafe { member.assume_init_ref() }.consumed.load(Acquire) == MEMBER_CLAIMED
-            }));
+            assert!(fixture_view(&pool, id).members().all(|member| member.consumed.load(Acquire) == MEMBER_CLAIMED));
         }
         for (send, task) in workers { drop(send); task.join().unwrap(); }
         assert_eq!(pool.totals.reach.double_claims.load(Relaxed), 0);
@@ -6121,8 +6283,7 @@ mod tests {
                 assert!(fixture_compare(adjacent, None, true));
             }).join().unwrap();
 
-            let members = unsafe { &(&*pool.slots[id].members.get())[..2] };
-            assert_eq!(unsafe { members[1].assume_init_ref() }.consumed.load(Acquire), 0);
+            assert_eq!(fixture_view(&pool, id).member(1).unwrap().consumed.load(Acquire), 0);
             assert_eq!(pool.totals.hash_different.load(Relaxed), 1);
             drop(buffer);
         }
@@ -6188,9 +6349,8 @@ mod tests {
             }
         });
         for (i, id) in ids.into_iter().enumerate() {
-            let members = unsafe { &(&*pool.slots[id].members.get())[..12] };
-            for member in members {
-                let flags = unsafe { member.assume_init_ref() }.consumed.load(Acquire);
+            for member in fixture_view(&pool, id).members() {
+                let flags = member.consumed.load(Acquire);
                 assert_eq!(flags, if i == 0 { 0 } else { MEMBER_CLAIMED });
             }
         }
@@ -6235,9 +6395,21 @@ mod tests {
             let flags = MEMBER_CLAIMED | if effect.readable.is_ok() { MEMBER_READABLE } else { 0 };
             let member = fixture_member(1, flags);
             unsafe { *member.handover.get() = Some(effect); }
-            MaybeUninit::new(member)
+            member
         });
-        tally_completed_walk(&pool, SPOT, &members, &[MaybeUninit::new(run)]);
+        pool.producer(1, true, |index, state| {
+            let id = pool.reserve(index, state, Walk::default()).unwrap();
+            let walk = unsafe { (*pool.slots[id].walk.get()).assume_init_mut() };
+            for (i, mut member) in members.into_iter().enumerate() {
+                assert!(pool.ensure_room(id, walk));
+                if i == 0 { pool.push_run(id, walk, run); }
+                member.run = walk.run;
+                pool.push_member(id, walk, member);
+            }
+            tally_completed_walk(&pool, SPOT, pool.view(walk));
+            state.open = None;
+            pool.release(id);
+        }).unwrap();
         let report = |pool: &Pool| {
             let mut text = String::new();
             render_bindings(pool, "K", &mut text);
@@ -6267,7 +6439,7 @@ mod tests {
         let pool = Pool::new();
         let n = SPAN_DRAWS + 1;
         let end = n as u64 * 20;
-        let mut draws = SpanDraws::new(0, end, &[]);
+        let mut draws = SpanDraws::new(0, end, std::iter::empty(), 0);
         for address in (0..end).step_by(4) {
             draws.visit(address, 0xc003_2500);
         }
@@ -6436,20 +6608,21 @@ mod tests {
     }
 
     #[test]
-    fn round_11_review_raster_witness_labels_survive_preset_hook() {
+    fn raster_and_preset_labels_follow_the_preset_hook() {
         let memory = Memory::fixture(&|_, _| None);
         for preset_hook in [false, true] {
             let pool = Pool::new();
-            let open = read_open(&pool, &memory, 0, 0, 0, Err(Gap::PassSetup), preset_hook);
+            let open = read_open(&pool, &memory, 0, 0, 0, Err(Gap::PassSetup),
+                if preset_hook { PRESET_SWITCH | K2_PRESET } else { 0 });
             let fields = [const { FieldCounts::new() }; FIELD_NAMES.len()];
             let value = Ok(Value::u32(0));
             assert_eq!(fields[27].compare(value, value, open.witness_label, false).readable, Ok(()));
             let mut text = String::new();
-            render_fields(&mut text, "K", &fields, "", false, false);
+            render_fields(&mut text, "K2", &fields, "", false, false, preset_hook);
             for i in [23, 24, 25, 26, 29] {
                 let field = FIELD_NAMES[i].0;
                 let row = text.lines().find(|line| line.contains(&format!("field={field} "))).unwrap();
-                assert!(row.ends_with(PRESET_NOTE), "{row}");
+                assert!(row.ends_with(if preset_hook { "none" } else { PRESET_NOTE }), "{row}");
             }
             let ds = text.lines().find(|line| line.contains("field=dynamic.state.depth_stencil ")).unwrap();
             assert!(ds.ends_with(if preset_hook { "none" } else { PRESET_NOTE }), "{ds}");
@@ -6483,7 +6656,7 @@ mod tests {
         let mut census = PartCensus::new();
         for (serial, size) in [1, 2, 4, 5, 16, 17, 64, 65].into_iter().enumerate() {
             for member in 0..size {
-                let hint = DrawHint { owner: 1, slot: 1, serial: serial as u64, epoch: 2, member };
+                let hint = DrawHint { owner: 1, slot: 1, serial: serial as u64, epoch: 2, member, handle: 0 };
                 census.record(hint, serial < 7, member == 0 && serial < 7, member == 0 && serial == 6);
             }
         }
@@ -6743,6 +6916,11 @@ mod tests {
                 .args(["--exact", &test, "--nocapture"]).env(CHILD, "1").output().unwrap();
             assert!(ran.status.success(), "{}\n{}", String::from_utf8_lossy(&ran.stdout),
                 String::from_utf8_lossy(&ran.stderr));
+            for line in String::from_utf8_lossy(&ran.stdout).lines().filter(|line|
+                line.starts_with("NPASS PACKET_POOL ") || line.starts_with("NPASS PACKET_BYTES "))
+            {
+                println!("{line}");
+            }
             return;
         }
 
@@ -6816,7 +6994,7 @@ mod tests {
         fn arm(&self, only: bool, legacy: bool) {
             stop();
             crate::gpu::tune::store_native_pass(1);
-            arm(FIXTURE_EPOCH, only, false, true, false, legacy, false, false, false, false);
+            arm(FIXTURE_EPOCH, only, false, true, false, legacy, "K2", false, false, false);
             self.reads.set(0);
             self.put(self.cb + 16, &self.draw.to_le_bytes());
         }
@@ -6880,6 +7058,58 @@ mod tests {
             let (field, value) = word.split_once('=')?;
             (field == *key).then(|| value.parse().unwrap())
         }).unwrap()).collect()
+    }
+
+    #[test]
+    fn raster_bytes_checks_m1_walk_and_rejects_swapped_constructor_records() {
+        e1_test("raster_bytes_checks_m1_walk_and_rejects_swapped_constructor_records", |f| {
+            crate::gpu::tune::store_native_pass(1);
+            arm(FIXTURE_EPOCH, true, true, true, false, false, "K2", false, false, false);
+            let memory = |at, bytes: &mut [u8]| f.copy(at, bytes);
+            let preset = f.renderer.get() + 0x218;
+            f.put(preset + 4, &0xa070_0783u32.to_le_bytes());
+            f.put(preset + 12, &0x0f00_0000u32.to_le_bytes());
+            // The cache deliberately differs. K2P takes the argument that reached the setter.
+            f.put(f.renderer.get() + 0x586, &[0]);
+            f.visibility(1, 1);
+            let mut pass = PassSlot { valid: 17, serial: 1, encoder: f.encoder, bind_rva: SPOT,
+                ds_preset: preset, ds_serial_lo: 1, ..Default::default() };
+            for (i, ret_rva) in super::super::direct::preset::SPOT_RETURNS.into_iter().enumerate() {
+                let record = Raster { mode: 0x40, cull: i as u32, ret_rva, serial_lo: 1, ..Default::default() };
+                pass.capture_raster(i, record, true);
+                f.put(f.encoder + 0x1d8 + i as u64 * 16, &raster_output(record, 0));
+            }
+            let row = "NPASS PACKET_CHECK label=K2 check=raster_bytes ";
+            for case in 0..3 {
+                let mut observed = pass;
+                if case == 1 { observed.raster.swap(0, 1); }
+                if case == 2 { observed.capture_raster(0, observed.raster[0], true); }
+                f.pool().producer(f.producer, true, |_, state| {
+                    state.pass_epoch = FIXTURE_EPOCH;
+                    state.pass = observed;
+                }).unwrap();
+                f.open(Memory::fixture(&memory));
+                let values = f.open_walk().values;
+                assert_eq!(values.raster_check, Some(case == 0));
+                let bytes = values.preset.unwrap();
+                assert_eq!([dword(&bytes, 4), dword(&bytes, 12)], [0xa070_0783, 0x0f00_0000]);
+                assert_eq!(values.raster[0], if case == 0 { Ok(raster_value(pass.raster[0])) } else { Err(Gap::RasterOrder) });
+                assert_eq!(e1_counts(&f.report("K2"), row, &["pass", "fail"]), [1, case]);
+                f.exit();
+            }
+            let settings = ACTIVE.load(Relaxed);
+            assert!(preset_witness_active(FIXTURE_EPOCH, settings));
+            assert!(!preset_witness_active(FIXTURE_EPOCH + 1, settings));
+            stop();
+            arm(FIXTURE_EPOCH, true, true, true, false, false, "K", false, false, false);
+            assert!(setup_wanted(PRESET, FIXTURE_EPOCH));
+            assert!(!preset_witness_active(FIXTURE_EPOCH, ACTIVE.load(Relaxed)));
+            assert!(!f.report("K").contains("check=raster_bytes"));
+            f.arm(true, false);
+            assert!(inherited_witness_cost(|| panic!("preset capture ran with the switch off")).is_none());
+            assert!(!f.report("K2").contains(row));
+            stop();
+        });
     }
 
     #[test]
@@ -6977,6 +7207,195 @@ mod tests {
         });
     }
 
+    fn chunk_words(index: usize) -> [u32; 5] {
+        [0xc003_2500, index as u32, 2, 3, !index as u32]
+    }
+
+    fn emit_chunk_fixture(f: &E1Fixture, count: usize) -> u64 {
+        let entry = f.base + 0x6300;
+        let end = entry + count as u64 * 20;
+        // Keep the header and its read-time data below the command span.
+        let mut header = [0; 0x500];
+        f.copy(f.base + 0x7000, &mut header).unwrap();
+        f.put(f.base + 0x1000, &header);
+        for (at, word) in [
+            (f.base + 0x1008, f.base + 0x1400), (f.base + 0x1010, f.base + 0x0f00),
+            (f.base + 0x1028, f.base + 0x1060),
+            (f.encoder + 0x1d0, f.base + 0x1000), (f.cb + 0x118, f.base + 0x1000),
+            (f.base + 0x5300, f.base + 0x1800), (f.section + 0x38, f.base + 0x1600),
+            (f.section + 0x40, entry), (f.frame - 0x58, entry),
+            (f.cb, entry), (f.cb + 8, end), (f.cb + 16, entry), (f.cb + 24, end),
+        ] { f.put(at, &word.to_le_bytes()); }
+        f.bind(SPOT);
+        f.pool().producer(f.producer, false, |_, state| { state.pass_epoch = epoch(); }).unwrap();
+        f.put(f.frame - 0x90, &0u32.to_le_bytes());
+        let copy = |at, bytes: &mut [u8]| f.copy(at, bytes);
+        f.open(Memory::fixture(&copy));
+        for i in 0..count {
+            if (64..96).contains(&i) { f.put(f.frame - 0x90, &(i as u32).to_le_bytes()); }
+            let draw = entry + i as u64 * 20;
+            for (word, value) in chunk_words(i).into_iter().enumerate() {
+                f.put(draw + word as u64 * 4, &value.to_le_bytes());
+            }
+            f.emit(draw, i as u64);
+        }
+        f.exit();
+        entry
+    }
+
+    fn chunk_fixture_counts(f: &E1Fixture, keys: &[&str]) -> Vec<u64> {
+        e1_counts(&f.report("L"), "NPASS PACKET_POOL ", keys)
+    }
+
+    fn assert_large_chunk_walk(f: &E1Fixture, count: usize) {
+        member(f.cb, f.draw, 0, f.frame, 0, 0);
+        assert!(f.pool().bank.get().is_none(), "unarmed member allocated the bank");
+        f.arm(false, false);
+        let entry = emit_chunk_fixture(f, count);
+        {
+            let batch = prepare_submission(crate::gpu::GFX, &[(entry, count as u32 * 5)]);
+            let owner = batch.0.as_ref().expect("whole chunked walk sealed");
+            let view = fixture_view(f.pool(), owner.first.get() - 1);
+            assert_eq!(view.len(), count);
+            assert_eq!(view.runs().count(), 33);
+            assert_eq!(view.run_ordinal(view.member(31).unwrap()), view.run_ordinal(view.member(32).unwrap()));
+            assert_eq!(view.run_ordinal(view.member(64).unwrap()), 1);
+            assert_eq!(view.partition(|member| member.draw < entry + 64 * 20), 64);
+            let _buffer = batch.buffer(0, false).unwrap();
+            for (i, member) in view.members().enumerate() {
+                let draw = entry + i as u64 * 20;
+                let run = if i < 64 { 0 } else { (i - 63).min(32) };
+                assert_eq!((member.draw, member.record, member.settled), (draw, Ok(chunk_words(i)), Ok(())));
+                assert_eq!(view.run_ordinal(member), run);
+                assert!(std::ptr::eq(view.run_of(member).unwrap(), view.run(run).unwrap()));
+                let _scope = begin_draw(draw, false, || 0).unwrap();
+                compare_draw(DrawEvidence::cached(None));
+            }
+            assert_eq!(chunk_fixture_counts(f, &["chunks_not_returned"]), [count.div_ceil(32) as u64]);
+        }
+        let mut report = String::new();
+        render(&mut report, "L", Some(6), "", true);
+        let n = count as u64;
+        assert_eq!(e1_counts(&report, "NPASS PACKET ", &["members", "members_readable", "unmatched", "settled_equal"]), [n, n, 0, n]);
+        assert_eq!(e1_counts(&report, "NPASS PACKET_MATCH ", &["matched", "handed_over"]), [1, n]);
+        assert_eq!(e1_counts(&report, "NPASS PACKET_POOL ", &[
+            "chunks_committed", "chunks_peak_in_use", "members_peak_per_walk", "pool_refusals", "chunks_not_returned",
+            "bank_bytes", "largest_serial", "largest_attempted", "largest_readable", "largest_handed_over",
+        ]), [10240, n.div_ceil(32), n, 0, 0, 134103040, 1, n, n, n]);
+        assert_eq!(e1_counts(&report, "NPASS PACKET_CAP label=L table=span_draws_per_walk ", &["size", "hits", "high_water"]), [n, 0, n]);
+        println!("{}", report.lines().find(|line| line.starts_with("NPASS PACKET_POOL ")).unwrap());
+        println!("NPASS PACKET_BYTES reserved={}", f.pool().bytes());
+        stop();
+    }
+
+    #[test]
+    fn chunk_packet_reads_all_527_members() {
+        e1_test("chunk_packet_reads_all_527_members", |f| assert_large_chunk_walk(f, 527));
+    }
+
+    #[test]
+    fn chunk_packet_reads_all_2000_members() {
+        e1_test("chunk_packet_reads_all_2000_members", |f| assert_large_chunk_walk(f, 2000));
+    }
+
+    #[test]
+    fn chunk_packet_exhaustion_refuses_once_and_drains() {
+        e1_test("chunk_packet_exhaustion_refuses_once_and_drains", |f| {
+            assert!(f.pool().bank.set(Bank::new(1).unwrap()).is_ok());
+            f.arm(false, false);
+            let entry = emit_chunk_fixture(f, 70);
+            assert!(prepare_submission(crate::gpu::GFX, &[(entry, 350)]).0.is_none());
+            assert_eq!(chunk_fixture_counts(f, &["chunks_peak_in_use", "members_peak_per_walk", "pool_refusals", "chunks_not_returned"]), [1, 70, 1, 0]);
+            assert_eq!(e1_counts(&f.report("L"), "NPASS PACKET_MATCH ", &["sealed", "unmatched", "handed_over"]), [0, 1, 0]);
+            stop();
+        });
+    }
+
+    #[test]
+    fn chunk_packet_rejected_seal_returns_the_chain() {
+        e1_test("chunk_packet_rejected_seal_returns_the_chain", |f| {
+            f.arm(false, false);
+            let entry = emit_chunk_fixture(f, 65);
+            f.put(entry + 4, &16u32.to_le_bytes());
+            assert!(prepare_submission(crate::gpu::GFX, &[(entry, 325)]).0.is_none());
+            assert_eq!(chunk_fixture_counts(f, &["chunks_peak_in_use", "members_peak_per_walk", "chunks_not_returned"]), [3, 65, 0]);
+            assert_eq!(e1_counts(&f.report("L"), "NPASS PACKET_MATCH ", &["unmatched", "hash_different", "handed_over"]), [1, 1, 0]);
+            stop();
+        });
+    }
+
+    #[test]
+    fn chunk_packet_replay_owner_survives_stop_and_rearm() {
+        e1_test("chunk_packet_replay_owner_survives_stop_and_rearm", |f| {
+            f.arm(false, false);
+            let entry = emit_chunk_fixture(f, 65);
+            let batch = prepare_submission(crate::gpu::GFX, &[(entry, 325)]);
+            let replay = batch.retain_for_replay(|| true);
+            assert!(replay.0.is_some());
+            drop(batch);
+            stop();
+            assert_eq!(chunk_fixture_counts(f, &["chunks_not_returned"]), [3]);
+            arm(FIXTURE_EPOCH + 1, false, false, true, false, false, "L", false, false, false);
+            assert_eq!(chunk_fixture_counts(f, &["chunks_peak_in_use", "chunks_not_returned"]), [0, 0]);
+            assert_eq!(f.pool().bank().available(), CHUNKS - 3);
+            drop(replay);
+            assert_eq!(f.pool().bank().available(), CHUNKS);
+            assert_eq!(chunk_fixture_counts(f, &["chunks_peak_in_use", "chunks_not_returned"]), [0, 0]);
+            stop();
+        });
+    }
+
+    #[test]
+    fn chunk_packet_settlement_sorts_across_boundaries() {
+        let bulk = Pool::new();
+        let scalar = Pool::new();
+        let copy = |_: u64, bytes: &mut [u8]| { bytes.fill(0); Some(()) };
+        let memory = Memory::fixture(&copy);
+        let make = || (0..560).map(|i| Member {
+            base: Ok(0x8000), offset: (i * 17 % 560 * 20) as u32,
+            record: Ok([u32::from(i == 33); 5]), ..fixture_member(i as u64, 0)
+        }).collect::<Vec<_>>();
+        let mut clustered = make();
+        let mut individual = make();
+        settle_fixture(&bulk, &mut clustered, &memory, true, true);
+        settle_fixture(&scalar, &mut individual, &memory, false, false);
+        for (i, (a, b)) in clustered.iter().zip(individual.iter()).enumerate() {
+            assert_eq!((a.draw, a.settled), (i as u64, b.settled));
+        }
+        assert_eq!(bulk.totals.settle.each_ref().map(|c| c.load(Relaxed)), [3, 11200, 560]);
+        assert_eq!(bulk.totals.gaps.each_ref().map(|c| c.load(Relaxed)), [559, 0, 0, 0, 0]);
+        assert_eq!(bulk.totals.settled_different.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn chunk_packet_two_producers_take_disjoint_chunks_and_reuse_all() {
+        use std::sync::Barrier;
+        let pool = Pool::new();
+        assert!(pool.bank.set(Bank::new(2).unwrap()).is_ok());
+        let gate = Barrier::new(2);
+        let addresses = std::thread::scope(|scope| {
+            [1, 2].map(|who| {
+                let (pool, gate) = (&pool, &gate);
+                scope.spawn(move || pool.producer(who, true, |index, state| {
+                    let id = pool.reserve(index, state, Walk { producer: who, ..Default::default() }).unwrap();
+                    assert!(pool.append(id, fixture_member(who, 0)));
+                    gate.wait();
+                    let view = fixture_view(pool, id);
+                    assert_eq!(view.member(0).unwrap().draw, who);
+                    let physical = view.handle(0).unwrap();
+                    gate.wait();
+                    state.open = None;
+                    pool.release(id);
+                    physical
+                }).unwrap())
+            }).map(|thread| thread.join().unwrap())
+        });
+        assert_ne!(addresses[0], addresses[1]);
+        let bank = pool.bank();
+        assert_eq!(bank.available(), 2);
+        assert_eq!(bank.reuse_pair(), [1, 2]);
+    }
+
     #[test]
     fn deferred_equals_open() {
         e1_test("deferred_equals_open", |f| {
@@ -6991,7 +7410,7 @@ mod tests {
                 f.put(f.encoder + 0xf4, &[5]);
                 let pass = f.bind(caller);
                 let memory = Memory::fixture(&copy).with_legacy(legacy);
-                let expected = read_open(f.pool(), &memory, f.base, f.context, f.encoder, Ok(pass), false);
+                let expected = read_open(f.pool(), &memory, f.base, f.context, f.encoder, Ok(pass), 0);
                 assert!(expected.preset.is_err());
                 assert_eq!(expected.stencil, Ok(Some([3, 5])));
                 f.reads.set(0);
@@ -7132,14 +7551,14 @@ mod tests {
             }
             let id = pool.reserve(producer, state, Walk {
                 caller_rva: 0xa137fb, empty_caller: EmptyCaller::for_rva(0xa137fb),
-                values: OpenValues { preset: Ok(()), ..Default::default() }, ..Default::default()
+                values: OpenValues { preset: Ok([0; 32]), ..Default::default() }, ..Default::default()
             }).unwrap();
             assert_eq!(Some(id), reused);
             let walk = unsafe { (*pool.slots[id].walk.get()).assume_init_mut() };
             assert!(walk.empty_caller.accept_member(&pool.totals));
-            assert_eq!(walk.values.preset, Ok(()));
+            assert_eq!(walk.values.preset, Ok([0; 32]));
             assert!(pool.append(id, fixture_member(0x4020, 0)));
-            assert_eq!(unsafe { (&*pool.slots[id].members.get())[0].assume_init_ref() }.draw, 0x4020);
+            assert_eq!(fixture_view(&pool, id).member(0).unwrap().draw, 0x4020);
             state.open = None;
             pool.release(id);
         }).unwrap();
@@ -7167,7 +7586,7 @@ mod tests {
             let reference = Pool::new();
             let mut clustered = make();
             let mut scalar = make();
-            settle_members_profiled(&pool, &mut clustered, &memory, true, true);
+            settle_fixture(&pool, &mut clustered, &memory, true, true);
             settle_members(&reference, &mut scalar, &memory, false);
             assert_eq!(clustered.each_ref().map(|m| (m.base.unwrap(), m.offset)), order);
             assert_eq!(clustered.map(|m| m.settled), scalar.map(|m| m.settled));
@@ -7272,7 +7691,7 @@ mod tests {
             let walk = Walk { encoder: 0x1000, cb: 0x2000, section: 0x4000, legacy_reads: legacy, values: OpenValues {
                 pass: Ok(PassSlot { depth: 1, bind_rva: SPOT, ..Default::default() }),
                 raster: [Ok(raster_value(Raster::default())); 3],
-                preset: Ok(()), stencil: Ok(None), polygon: Ok(0), ..Default::default()
+                preset: Ok([0; 32]), stencil: Ok(None), polygon: Ok(0), ..Default::default()
             }, ..Default::default() };
             let copy = |at, out: &mut [u8]| {
                 reader::np12_fixture_copy(out.len());
@@ -7363,10 +7782,10 @@ mod tests {
         let rva = SPOT;
         let pass = PassSlot { bind_rva: rva, depth: 1, ..Default::default() };
         let walk = Walk { caller_rva: rva, values: OpenValues {
-            pass: Ok(pass), preset: Ok(()), stencil: Ok(None), polygon: Ok(0), ..Default::default()
+            pass: Ok(pass), preset: Ok([0; 32]), stencil: Ok(None), polygon: Ok(0), ..Default::default()
         }, ..Default::default() };
         let member = Member { draw: 1, offset: 0, modifier: 0, base: Ok(1), record: Ok([0; 5]),
-            run: 0, settled: Ok(()), consumed: AtomicU8::new(0), handover: UnsafeCell::new(None) };
+            run: RunRef::default(), settled: Ok(()), consumed: AtomicU8::new(0), handover: UnsafeCell::new(None) };
         let vertex = PacketHeader {
             entry: 1, root_user: 0, pair_count: 0, pairs_matched: 0, hash: 1, complete: true, instance: Some(0), wave: Some(64),
             inputs: None, colors: None, early: None,
@@ -7406,7 +7825,7 @@ mod tests {
         note_member_readability(&pool, rva, verdict.readable);
         assert_eq!(pool.totals.readable.load(Relaxed), 1);
         let mut text = String::new();
-        render_fields(&mut text, "K", &pool.fields, "", false, false);
+        render_fields(&mut text, "K", &pool.fields, "", false, false, false);
         for field in ["depth.format", "pass.clear.depth"] {
             let row = text.lines().find(|line| line.contains(&format!("field={field} "))).unwrap();
             assert!(row.contains("equal=0 different=0 not_readable=0 reason=none"), "{row}");
@@ -7427,7 +7846,7 @@ mod tests {
         let mut pass = PassSlot { bind_rva: SPOT, depth: 1, extent: [256, 128], ..Default::default() };
         pass.owners[8].stencil_present = 1;
         let walk = Walk { caller_rva: SPOT, values: OpenValues {
-            pass: Ok(pass), preset: Ok(()), stencil: Ok(None), polygon: Ok(0), ..Default::default()
+            pass: Ok(pass), preset: Ok([0; 32]), stencil: Ok(None), polygon: Ok(0), ..Default::default()
         }, ..Default::default() };
         let member = Member { base: Ok(1), ..fixture_member(1, 0) };
         let vertex = PacketHeader {
@@ -7447,7 +7866,7 @@ mod tests {
     }
 
     fn l2w_lower() -> Lower {
-        Lower { at: 1, draw_hint: None, compared: false, operands: None, initiator: None, decoded: None,
+        Lower { at: 1, draw_hint: None, compared: false, operands: None, initiator: None, decoded: None, preset_epoch: 0, preset_draw: None,
             bind: [Bind::Absent; 2], configured_depth: None, viewport: None, scissor: None, clip: None, first: false }
     }
 
@@ -7461,6 +7880,49 @@ mod tests {
     fn count(pool: &Pool, field: usize) -> [u64; 3] {
         let counts = &pool.fields[field];
         [counts.equal.load(Relaxed), counts.different.load(Relaxed), counts.old_missing.load(Relaxed)]
+    }
+
+    #[test]
+    fn preset_rows_use_full_words_and_cover_fill_and_line() {
+        let (mut walk, member, mut run) = l2w_fixture();
+        let pool = Pool::new();
+        walk.values.witness_label = false;
+        walk.values.raster_check = Some(true);
+        let depth = 0xa070_0783u32;
+        let stencil = 0x0f00_0000u32;
+        let mut bytes = [0; 32];
+        bytes[4..8].copy_from_slice(&depth.to_le_bytes());
+        bytes[12..16].copy_from_slice(&stencil.to_le_bytes());
+        bytes[0x12] = 0xff; // Nonzero write mask is unused under KEEP.
+        walk.values.preset = Ok(bytes);
+        for (is_line, record, raster, bias_enabled) in [
+            (false, Raster { mode: 0x44, bias0: 1f32.to_bits(), bias1: 2f32.to_bits(), ..Raster::default() },
+                0x1a6c, true),
+            (true, Raster { mode: 0x20, ..Raster::default() }, 0x128, false),
+        ] {
+            walk.values.polygon = Ok(u8::from(is_line));
+            let value = raster_value(record);
+            let [front, back] = value.scales();
+            run.raster = Ok(value);
+            // Inherited members do not have a DecodedDraw.
+            let mut lower = l2w_lower();
+            lower.preset_draw = Some(PresetDraw { raster, biases: [front, value.bias[0], back, value.bias[0]],
+                depth, stencil, bias_enabled: Some(bias_enabled) });
+            fields_with(&pool, &walk, &member, &run, lower, l2w_rendering(None), None, false);
+            let witness = lower.preset_draw.as_mut().unwrap();
+            witness.depth ^= 4;
+            witness.stencil ^= 0x1000_0000;
+            witness.raster ^= 4;
+            witness.bias_enabled = Some(!bias_enabled);
+            fields_with(&pool, &walk, &member, &run, lower, l2w_rendering(None), None, false);
+        }
+        for field in [27, RASTER_WINDING, RASTER_BIAS_ENABLE] {
+            assert_eq!(count(&pool, field), [2, 2, 0], "{field}");
+        }
+        assert_eq!(count(&pool, 28), [4, 0, 0]);
+        for field in [23, 24, 25, 26, 29] {
+            assert_eq!(count(&pool, field), [4, 0, 0], "{field}");
+        }
     }
 
     #[test]
@@ -7521,13 +7983,13 @@ mod tests {
         for field in [33, 34, 37, 38] { assert_eq!(count(&pool, field), [1, 0, 0], "{field}"); }
         // The coverage line says the viewport rows are a witness expectation only.
         let mut text = String::new();
-        render_coverage(&mut text, "B", &pool.fields);
+        render_coverage(&mut text, "B", &pool.fields, false);
         for field in ["viewport.extent", "viewport.y_sign", "viewport.depth_range"] {
             let row = text.lines().find(|line| line.contains(&format!("field={field} "))).unwrap();
             assert!(row.ends_with("compared=1 not_compared=0 reason_top=none reason_top_n=0 label_note=viewport_from_pass_witness_expectation_only"), "{row}");
         }
         text.clear();
-        render_fields(&mut text, "B", &pool.fields, "", false, true);
+        render_fields(&mut text, "B", &pool.fields, "", false, true, false);
         for (field, first) in [("viewport.y_sign", "first_observed=[0xc3000000,0x43000000]"),
                                ("viewport.depth_range", "first_observed=[0x0,0x3f800000]")] {
             let row = text.lines().find(|line| line.contains(&format!("field={field} "))).unwrap();
@@ -7583,12 +8045,12 @@ mod tests {
         assert_eq!(verdict.all_equal_flag(), 0);
         pool.fields[18].note_not_compared(NotCompared::InheritedPath);
         let mut text = String::new();
-        render_coverage(&mut text, "B", &pool.fields);
+        render_coverage(&mut text, "B", &pool.fields, false);
         let row = text.lines().find(|line| line.contains("field=stage.vertex.wave ")).unwrap();
         assert_eq!(row, "NPASS PACKET_COVERAGE label=B field=stage.vertex.wave compared=0 not_compared=2 reason_top=inherited_path reason_top_n=2");
         let row = text.lines().find(|line| line.contains("field=pass.clear.depth ")).unwrap();
         assert!(row.contains("compared=0 not_compared=1 reason_top=untraced reason_top_n=1"), "{row}");
-        assert_eq!(text.lines().count(), FIELD_NAMES.len());
+        assert_eq!(text.lines().count(), RASTER_WINDING);
         // A bias clamp the decoded draw carries is compared with the reset value of the AGC defaults table.
         let pool = Pool::new();
         let decoded = DecodedDraw {
@@ -7603,7 +8065,7 @@ mod tests {
         fields_with(&pool, &walk, &member, &run, lower, l2w_rendering(None), None, true);
         fields_with(&pool, &walk, &member, &run, lower, l2w_rendering(None), None, true);
         text.clear();
-        render_fields(&mut text, "B", &pool.fields, "", false, true);
+        render_fields(&mut text, "B", &pool.fields, "", false, true, false);
         let row = text.lines().find(|line| line.contains("field=dynamic.state.raster.bias_clamp ")).unwrap();
         assert!(row.contains("equal=0 different=2 not_readable=0"), "{row}");
         assert!(row.ends_with("label_note=public_table_not_a_console_capture"), "{row}");
@@ -7625,7 +8087,7 @@ mod tests {
         assert!(view.contains("members=0 clamp_on_clip_off=0"), "{view}");
         // Field 1 is the owner byte with no witness, as in build 2: no compare, one old gap.
         assert_eq!(count(&pool, 1), [0, 0, 1]);
-        for field in BUILD2_FIELDS..FIELD_NAMES.len() {
+        for field in BUILD2_FIELDS..RASTER_WINDING {
             let counts = &pool.fields[field];
             assert_eq!(counts.equal.load(Relaxed) + counts.different.load(Relaxed), 0, "{field}");
             assert_eq!(counts.missing.iter().map(|count| count.load(Relaxed)).sum::<u64>(), 0, "{field}");
@@ -7635,7 +8097,7 @@ mod tests {
             assert_eq!(counts.not_compared.iter().map(|count| count.load(Relaxed)).sum::<u64>(), 0);
         }
         let mut text = String::new();
-        render_fields(&mut text, "K", &pool.fields, "", false, false);
+        render_fields(&mut text, "K", &pool.fields, "", false, false, false);
         assert_eq!(text.lines().count(), BUILD2_FIELDS);
         assert!(!text.contains("first_observed"));
         // The absent row exists only in a witness_b window; off, Absent stays in needs_wait.
@@ -7705,7 +8167,7 @@ mod tests {
         pool.view.render(&mut text, "B");
         assert!(text.contains("NPASS PACKET_HOST_MAPPING label=B field=raster.depth_clip label_note=host_mapping members=4 clamp_on_clip_off=3"), "{text}");
         text.clear();
-        render_fields(&mut text, "B", &pool.fields, "", false, true);
+        render_fields(&mut text, "B", &pool.fields, "", false, true, false);
         let row = text.lines().find(|line| line.contains("field=raster.depth_clip ")).unwrap();
         assert!(row.contains("equal=1 different=3") && row.ends_with("label_note=game_immediate_closed_window"), "{row}");
     }
@@ -7724,7 +8186,7 @@ mod tests {
         let different = compare(Some(0x3f80_0000));
         assert_eq!(count(&different, 39), [0, 1, 0]);
         let mut text = String::new();
-        render_fields(&mut text, "B", &different.fields, "", false, true);
+        render_fields(&mut text, "B", &different.fields, "", false, true, false);
         let row = text.lines().find(|line| line.contains("field=dynamic.state.raster.bias_clamp ")).unwrap();
         assert!(row.ends_with("label_note=public_table_not_a_console_capture"), "{row}");
         // A decoded draw read without witness_b has no clamp word: not compared, never equal.
@@ -7911,7 +8373,7 @@ mod tests {
             selection: Ok(0), destinations: [None; 2] };
         let run = Run { root: Ok(root), ..Default::default() };
         let member = Member { draw: 1, offset: 0, modifier: 0, base: Ok(1), record: Ok([0; 5]),
-            run: 0, settled: Ok(()), consumed: AtomicU8::new(0), handover: UnsafeCell::new(None) };
+            run: RunRef::default(), settled: Ok(()), consumed: AtomicU8::new(0), handover: UnsafeCell::new(None) };
         let compacted = Some(0x1000);
         let words = Some([2, 1, 0, 0, 0]);
         note_bindings(&pool, [Bind::Absent; 2], &run, uses_compacted_indices(compacted, Some((0x800, 2)), words));
@@ -7996,7 +8458,7 @@ mod tests {
                         (argument_words(&memory, base, 0)? == words).then_some(()).ok_or(Gap::Settled)
                     });
                     assert!(pool.append(id, Member { draw: 0x1000, offset: 0, modifier: 0, base, record,
-                        run: 0, settled, consumed: AtomicU8::new(0), handover: UnsafeCell::new(None) }));
+                        run: RunRef::default(), settled, consumed: AtomicU8::new(0), handover: UnsafeCell::new(None) }));
                     state.open = None;
                     pool.release(id);
                     settled
@@ -8038,7 +8500,7 @@ mod tests {
                 let id = pool.reserve(i, producer, Walk { producer: who, bounds, span_end: start + 20,
                     hash: if bad_hash { hash ^ 1 } else { hash }, cb: 0x5000, ..Default::default() }).unwrap();
                 assert!(pool.append(id, Member { draw: start, offset: 0, modifier: 0, base: Ok(0x8000),
-                    record: Ok([0; 5]), run: 0, settled: Err(Gap::Unmatched), consumed: AtomicU8::new(0), handover: UnsafeCell::new(None) }));
+                    record: Ok([0; 5]), run: RunRef::default(), settled: Err(Gap::Unmatched), consumed: AtomicU8::new(0), handover: UnsafeCell::new(None) }));
                 producer.open = None;
                 pool.close(id);
                 let slot = &pool.slots[id];
@@ -8049,7 +8511,7 @@ mod tests {
                 let matched = try_match(&pool, id, walk, &mut batch, &buffers, oversize, &memory);
                 if matched {
                     assert_eq!(unsafe { (*slot.sealed.get()).assume_init_ref().span.accepted_ordinal }, 0);
-                    assert_eq!(unsafe { (&*slot.members.get())[0].assume_init_ref().settled }, Ok(()));
+                    assert_eq!(pool.view(walk).member(0).unwrap().settled, Ok(()));
                     batch.first = None;
                     unsafe { (*slot.sealed.get()).assume_init_drop(); }
                     pool.release(id);
@@ -8095,7 +8557,7 @@ mod tests {
             pool.producer(who, true, |index, producer| {
                 let id = pool.reserve(index, producer, Walk { producer: who, ..Default::default() }).unwrap();
                 assert!(pool.append(id, Member { draw: draw as u64, offset: 0, modifier: 0, base: Ok(1), record: Ok([0; 5]),
-                    run: 0, settled: Ok(()), consumed: AtomicU8::new(0), handover: UnsafeCell::new(None) }));
+                    run: RunRef::default(), settled: Ok(()), consumed: AtomicU8::new(0), handover: UnsafeCell::new(None) }));
                 producer.open = None;
                 pool.close(id);
             }).unwrap();
@@ -8104,7 +8566,7 @@ mod tests {
             assert_eq!(pool.reserve(index, producer, Walk::default()), None);
             let first = index * PENDING;
             assert_eq!(pool.slots[first].state.load(Acquire), CLOSED);
-            assert_eq!(unsafe { (&*pool.slots[first].members.get())[0].assume_init_ref().draw }, 1);
+            assert_eq!(fixture_view(&pool, first).member(0).unwrap().draw, 1);
             pool.release(first);
             assert!(pool.reserve(index, producer, Walk::default()).is_some());
         }).unwrap();

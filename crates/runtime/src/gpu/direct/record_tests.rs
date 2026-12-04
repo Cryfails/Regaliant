@@ -107,7 +107,7 @@ impl Fixture {
                 viewport: title([0f32, 64., 64., -64., 0., 1.].map(f32::to_bits)), scissor: title(area),
                 topology: title(4), depth_test: title(true), depth_write: title(true), depth_compare: title(1),
                 stencil_test: title(false), stencil: [unreadable("stencil.front"), unreadable("stencil.back")],
-                depth_bias_enable: title(false), depth_bias: unreadable("depth.bias"), line_width: title(1f32.to_bits()),
+                depth_bias_enable: title(false), depth_bias: unreadable("depth.bias"), line_width: unreadable("line_width"),
                 depth_bounds: unreadable("depth.bounds"), colors: [unreadable("blend.color"); COLOR_SLOTS],
                 blend_constants: unreadable("blend.constants"), logic_op: unreadable("blend.logic_op"),
             },
@@ -117,7 +117,8 @@ impl Fixture {
     pub fn walk(&self) -> NativeWalk<'_> {
         NativeWalk {
             family: self.family, identity: self.identity, technique: self.technique, state: self.state,
-            defaults: &[], setter_census: Default::default(), materials: &self.materials, runs: &self.runs, members: &self.members,
+            defaults: &[], setter_census: super::super::setters::Summary::fixture(None),
+            materials: &self.materials, runs: &self.runs, members: &self.members,
         }
     }
 
@@ -134,12 +135,31 @@ fn assert_refused(fixture: &Fixture, field: &'static str) {
 }
 
 #[test]
+fn line_width_uses_the_censused_console_reset() {
+    use super::super::setters::{Field as SetterField, Summary};
+    let mut fixture = Fixture::new(2);
+    fixture.state.line_width = title(2f32.to_bits());
+    let state = |setter_census| {
+        let walk = NativeWalk { setter_census, ..fixture.walk() };
+        derive(&walk, &resolved_defaults(), &mut [DerivedRun::default(); 1], &mut [DerivedMember::default(); 64])
+    };
+    assert_eq!(state(Summary::fixture(None)).unwrap().line_width, 1f32.to_bits());
+    for (summary, reason) in [
+        (Summary::default(), "console_reset_census_off"),
+        (Summary::fixture(Some(SetterField::LineWidth)), "console_reset_setter_seen"),
+    ] {
+        assert_eq!(state(summary).err(), Some(NotOwned::at(LINE_WIDTH_DEFAULT.field, reason, 0)));
+    }
+}
+
+#[test]
 fn r1_consumed_fields_fail_closed_without_readers_or_census() {
     let fixture = Fixture::new(2);
+    let walk = NativeWalk { setter_census: Default::default(), ..fixture.walk() };
     for (i, row) in DEFAULTS.iter().enumerate() {
         let mut table = resolved_defaults();
         table[i] = *row;
-        let result = derive(&fixture.walk(), &table, &mut [], &mut []);
+        let result = derive(&walk, &table, &mut [], &mut []);
         let expected = match row.source {
             DefaultSource::ConsoleReset { .. } => "console_reset_census_off",
             DefaultSource::GameWord { .. } => "constructor_word_unavailable",
@@ -166,7 +186,6 @@ fn r1_consumed_fields_fail_closed_without_readers_or_census() {
         state.depth_test => "dynamic.state.depth.test", state.depth_write => "dynamic.state.depth.write",
         state.depth_compare => "dynamic.state.depth.compare", state.stencil_test => "dynamic.state.stencil.test",
         state.depth_bias_enable => "dynamic.state.raster.depth_bias_enable",
-        state.line_width => "dynamic.state.raster.line_width",
     );
     macro_rules! missing_run_field {
         ($($group:ident[$i:literal].$field:ident => $name:literal),+ $(,)?) => {$({

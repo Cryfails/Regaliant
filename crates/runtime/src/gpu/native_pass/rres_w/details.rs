@@ -74,7 +74,7 @@ impl Ranges {
     fn count(scratch: Option<&Scratch>) -> [u32; 5] {
         let mut counts = [0; 5];
         if let Some(scratch) = scratch {
-            for probe in &scratch.ranges {
+            for probe in scratch.ranges.iter(&scratch.ids) {
                 let resolved = matches!(probe.answer, Some(Ok(_)));
                 counts[0] += 1;
                 counts[1] += u32::from(resolved);
@@ -150,16 +150,18 @@ fn rres_w_shortened_part_reports_unreached_prepared_ranges() {
     use super::{Handle, IndexRange};
     let mut scratch = Scratch::new();
     scratch.fill((0..3).map(|i| (0, Ok(Some(IndexRange { base: 0x1000 + 4 * i, bytes: 4 })))));
-    for probe in &mut scratch.ranges { probe.answer = Some(Ok(Handle([1, 0, 4]))); }
+    for i in 0..scratch.ranges.len() {
+        scratch.ranges.get_mut(i, &scratch.ids).unwrap().answer = Some(Ok(Handle([1, 0, 4])));
+    }
     for i in 0..2 {
         scratch.reach_index(i);
-        scratch.ranges[i].compared = true;
+        scratch.ranges.get_mut(i, &scratch.ids).unwrap().compared = true;
     }
     let mut out = String::new();
     Ranges { walk: (8, 2, 3), first: 0, shortened: true, counts: Ranges::count(Some(&scratch)) }.render(&mut out, "W0", "6");
     assert!(out.contains("shortened=1 prepared=3 prepared_resolved=3 reached=2 reached_resolved=2 witnessed=2"));
     scratch.reach_index(2);
-    scratch.ranges[2].compared = true;
+    scratch.ranges.get_mut(2, &scratch.ids).unwrap().compared = true;
     Ranges { walk: (8, 2, 4), first: 0, shortened: false, counts: Ranges::count(Some(&scratch)) }.render(&mut out, "W0", "6");
     assert!(out.contains("shortened=0 prepared=3 prepared_resolved=3 reached=3 reached_resolved=3 witnessed=3"));
 }

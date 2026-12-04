@@ -58,7 +58,6 @@ impl Local {
             opening: [Row::default(); Refusal::ALL.len()], price: C2Price::new(true), c3: Default::default() }
     }
 
-    #[cfg(test)]
     pub(super) fn recording(&self) -> u64 { self.recording }
 
     fn note_existing(&mut self, hint: DrawHint) -> bool {

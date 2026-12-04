@@ -463,13 +463,15 @@ const RRES_W: u64 = 1 << 55;
 const RRES_W2: u64 = 1 << 54;
 const K2_PRESET: u64 = 1 << 53;
 const C2W: u64 = 1 << 52;
+const C3_STOP_TRACE: u64 = 1 << 51;
 // Report epochs fit in the low 32 bits. Each retained owner pins at least
-// one pool slot until its destructor starts, so the count cannot reach C2W.
+// one pool slot until its destructor starts, so the count cannot reach C3_STOP_TRACE.
 const C3_OWNER: u64 = 1 << 32;
-const C3_RETAINED: u64 = C2W - C3_OWNER;
-const _: () = assert!((SLOT_COUNT as u64) < C2W / C3_OWNER);
+const C3_RETAINED: u64 = C3_STOP_TRACE - C3_OWNER;
+const _: () = assert!((SLOT_COUNT as u64) < C3_STOP_TRACE / C3_OWNER);
 const WINDOW_BITS: u64 = !(K2_PRESET | PRESET_SWITCH | PACKET_ONLY | ARMED_RO_READS | SITE_TIMERS
-    | LEGACY_READS | K2T_OBSERVE | WITNESS_B | CAPTURE_FAMILY | RRES_W | RRES_W2 | C2W | C3_RETAINED);
+    | LEGACY_READS | K2T_OBSERVE | WITNESS_B | CAPTURE_FAMILY | RRES_W | RRES_W2 | C2W
+    | C3_STOP_TRACE | C3_RETAINED);
 
 fn k2t_observes(epoch: u64) -> bool {
     let settings = ACTIVE.load(Relaxed);
@@ -508,6 +510,7 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, si
 ) {
     let Some(pool) = POOL.get() else { return; };
     let c2w = c3.is_some();
+    let trace_stops = c3.as_ref().is_some_and(|score| score.stop_trace.is_some());
     #[cfg(test)]
     pool.prepare_bank().unwrap();
     pool.arms.arm(epoch);
@@ -583,6 +586,7 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, si
         | if super::direct::capture::enabled() { CAPTURE_FAMILY } else { 0 }
         | if rres_w { RRES_W } else { 0 }
         | if rres_w2 { RRES_W2 } else { 0 }
+        | if trace_stops { C3_STOP_TRACE } else { 0 }
         | if c2w { C2W } else { 0 };
     let _ = ACTIVE.fetch_update(Release, Relaxed, |old| Some(settings | old & C3_RETAINED));
     super::span::GATE.fetch_or(super::span::PACKET_WALKS, Release);
@@ -4170,7 +4174,10 @@ impl Drop for DrawScope {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::gpu) enum BeginRoute { Old, Decide, Replay, RetryOld }
+pub(in crate::gpu) enum BeginRoute { Old, Decide, TraceStop, Replay, RetryOld }
+
+#[derive(Clone, Copy)]
+pub(in crate::gpu) enum StopBefore { NoExec, Clear, Stopped(&'static str) }
 
 pub(in crate::gpu) fn begin_draw(at: u64, worker: bool, command: impl FnOnce() -> usize) -> (Option<DrawScope>, BeginRoute) {
     let settings = ACTIVE.load(Relaxed);
@@ -4213,7 +4220,30 @@ pub(in crate::gpu) fn begin_draw(at: u64, worker: bool, command: impl FnOnce() -
         current.note_part(hint, worker, command_index);
         if hint.member == 0 && unconsumed { current.note_chunk_start(hint, || command_index); }
     });
-    (scope, if c3_old { BeginRoute::Decide } else { BeginRoute::Old })
+    (scope, if !c3_old { BeginRoute::Old }
+        else if settings & C3_STOP_TRACE != 0 { BeginRoute::TraceStop }
+        else { BeginRoute::Decide })
+}
+
+pub(in crate::gpu) fn trace_old_stop(before: StopBefore, why: &'static str, worker: bool, deferred: bool) {
+    let active = epoch();
+    CURRENT.with_borrow(|current| {
+        let Some(origin) = &current.origin else { return; };
+        let Some(score) = &origin.batch.c3 else { return; };
+        if score.epoch != active || current.epoch != active { return; }
+        let Some(trace) = &score.stop_trace else { return; };
+        let draw = LOWER.with(|lower| lower.get());
+        if let Some(draw) = draw
+            && let Some(hint) = draw.draw_hint
+            && hint.epoch == active
+            && hint.owner == Arc::as_ptr(&origin.batch) as usize
+            && let Some(local) = &current.c2w
+        {
+            trace.stop(hint, draw.at, local.recording(), origin.replay, worker, deferred, before, why);
+        } else {
+            trace.discard();
+        }
+    });
 }
 
 pub(super) fn render_c2w(out: &mut String, label: &str, view: Option<u32>, flips: usize, pair: f64,
@@ -4796,7 +4826,17 @@ pub(in crate::gpu::native_pass) fn compare_draw(draw: DrawEvidence) -> Option<c3
             if let Some(score) = &owner.c3 { score.lost_receipt(); }
             return None;
         };
-        let receipt = c3::Receipt::new(owner, hint, c3::Execution::Old(draw.clear_substitution));
+        let mut receipt = c3::Receipt::new(owner, hint, c3::Execution::Old(draw.clear_substitution));
+        if let Some(score) = &owner.c3
+            && let Some(trace) = &score.stop_trace
+            && hint.epoch == score.epoch
+            && hint.epoch == epoch()
+            && current.epoch == hint.epoch
+            && let Some(recording) = current.c2w.as_deref().map(c2w::Local::recording)
+            && trace.note_retry(hint, lower.at, recording, receipt.is_some())
+        {
+            receipt.as_mut().unwrap().trace_retry();
+        }
         if receipt.is_some() {
             LOWER.with(|local| {
                 if let Some(lower) = local.get() { local.set(Some(Lower { c3_recorded: true, ..lower })); }
@@ -7366,11 +7406,14 @@ mod tests {
         }
 
         fn arm_with_c2(&self, only: bool, legacy: bool, c2: bool) {
+            self.arm_with_score(only, legacy, c2.then(|| c3::Score::new(FIXTURE_EPOCH, c3::Mode::Native)));
+        }
+
+        fn arm_with_score(&self, only: bool, legacy: bool, score: Option<c3::Score>) {
             stop();
             crate::gpu::tune::store_native_pass(1);
-            let score = c2.then(|| Arc::new(c3::Score::new(FIXTURE_EPOCH, c3::Mode::Native)));
-            let label = if c2 { "N" } else { "K2" };
-            arm(FIXTURE_EPOCH, only, false, true, false, legacy, label, false, false, false, score);
+            let label = if score.is_some() { "N" } else { "K2" };
+            arm(FIXTURE_EPOCH, only, false, true, false, legacy, label, false, false, false, score.map(Arc::new));
             self.reads.set(0);
             self.put(self.cb + 16, &self.draw.to_le_bytes());
         }
@@ -7525,6 +7568,88 @@ mod tests {
             render_c2w(&mut c2, "K2", Some(6), 32, 0.0, Some(&score));
             assert!(c2.contains("reason=part_small parts=0 members=0"));
             assert!(c2.contains("split_draws=0 sync_waited_parts=0"));
+        });
+    }
+
+    #[test]
+    fn c3_stop_trace_census_fixture() {
+        use crate::gpu::native_pass::witness::{Batch as WitnessBatch, BatchDisposition};
+        e1_test("c3_stop_trace_census_fixture", |f| {
+            let run = |c3_armed, trace, stopped| {
+                let score = bool::then(c3_armed, || c3::Score::new(FIXTURE_EPOCH, c3::Mode::Native).with_stop_trace(trace));
+                f.arm_with_score(true, false, score);
+                f.bind(CASCADE);
+                f.visibility(1, 1);
+                f.open(Memory::fixture(&|at, bytes| f.copy(at, bytes)));
+                f.emit(f.draw, 0);
+                f.exit();
+                let mut old_draws = Vec::new();
+                {
+                    let packet = prepare_submission(crate::gpu::GFX, &[(f.begin, 1024)]);
+                    for stop_visit in [true, false].into_iter().filter(|first| stopped || !first) {
+                        let _buffer = packet.buffer(0, !stop_visit && stopped).unwrap();
+                        let (_draw, route) = begin_draw(f.draw, false, || 0);
+                        let expected = if trace { BeginRoute::TraceStop } else if c3_armed { BeginRoute::Decide }
+                            else { BeginRoute::Old };
+                        assert_eq!(route, expected);
+                        if c3_armed {
+                            assert_eq!(issue_native(f.draw, f.draw + 20, false, true), super::super::direct::part::RuntimeRoute::Old);
+                        }
+                        // Model a stopped old recorder and a fresh recorder visiting the same packet.
+                        // Use the real Begin, witness and settlement paths on both arms.
+                        if stop_visit {
+                            if c3_armed { old_attempt_stopped(); }
+                            if trace { trace_old_stop(StopBefore::Clear, "fixture stop", false, true); }
+                        } else {
+                            old_draws.push(f.draw);
+                            let mut draw = None;
+                            WitnessBatch::record(&mut draw, || DrawEvidence::cached(None));
+                            if let Some(draw) = draw { draw.settle(BatchDisposition::Submitted); }
+                        }
+                    }
+                }
+                let mut report = f.report("N");
+                if let Some(score) = &*c3::WINDOW.read() {
+                    render_c2w(&mut report, "N", Some(1), 32, 0.0, Some(score));
+                    render_c3(&mut report, "N", Some(1), 32, 0.0, score);
+                }
+                assert_eq!(old_draws, [f.draw]);
+                assert_eq!(e1_counts(&report, "NPASS PACKET_MATCH label=N ", &["handed_over"]), [1]);
+                (old_draws, report)
+            };
+            let (off, off_report) = run(false, false, true);
+            let (untraced, untraced_report) = run(true, false, true);
+            let (traced, traced_report) = run(true, true, true);
+            let (_, clean_report) = run(true, true, false);
+            assert_eq!(off, untraced);
+            assert_eq!(untraced, traced);
+            assert!(!off_report.contains("NPASS C3_STOP"));
+            assert!(!untraced_report.contains("NPASS C3_STOP"));
+            let prefix = "NPASS C3 label=N view=1 accepted_walks=";
+            let keys = ["matched_members", "old_arm_entries", "old_arm_stops", "members_old",
+                "members_native", "receipts_pending", "receipts_lost"];
+            for report in [&traced_report, &untraced_report] {
+                assert_eq!(e1_counts(report, prefix, &keys), [2, 2, 1, 1, 0, 0, 0]);
+            }
+            assert_eq!(e1_counts(&clean_report, prefix, &keys), [1, 1, 0, 1, 0, 0, 0]);
+            let row = traced_report.lines().find(|row| row.starts_with("NPASS C3_STOP ")).unwrap();
+            assert!(row.contains("transition=new before=\"\" why=\"fixture stop\""));
+            assert!(row.contains(&format!("member=0 packet={:#x}", f.draw)));
+            assert!(row.contains("mode=Native recorder=main deferred=1 replay=0"));
+            let ids = e1_counts(&traced_report, "NPASS C3_STOP ", &["recording", "retry_recording"]);
+            assert_ne!(ids[0], ids[1]);
+            assert!(row.ends_with("settlement=submitted"));
+            assert_eq!(e1_counts(&traced_report, "NPASS C3_STOP_TRACE ", &["captured", "discarded"]), [1, 0]);
+            assert_eq!(e1_counts(&clean_report, "NPASS C3_STOP_TRACE ", &["captured", "discarded"]), [0, 0]);
+            for (name, report) in [("STOPPED", traced_report), ("CLEAN", clean_report)] {
+                println!("BEGIN {name}");
+                for row in report.lines().filter(|row| row.starts_with(prefix)
+                    || row.starts_with("NPASS PACKET_MATCH label=N ") || row.starts_with("NPASS C2 label=N "))
+                {
+                    println!("{row}");
+                }
+                println!("END {name}");
+            }
         });
     }
 

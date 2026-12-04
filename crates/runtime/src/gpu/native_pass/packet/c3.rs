@@ -7,6 +7,8 @@ use crate::hle::libs::agc_cmd::{op, DS_MAGIC};
 
 #[allow(dead_code)] // The price join awaits production native issue timings.
 mod price;
+mod stop_trace;
+use stop_trace::StopTrace;
 
 pub(super) static WINDOW: parking_lot::RwLock<Option<Arc<Score>>> = parking_lot::RwLock::new(None);
 
@@ -208,6 +210,7 @@ impl Local {
 pub(in crate::gpu::native_pass) struct Score {
     pub(super) epoch: u64,
     pub(super) mode: Mode,
+    pub(super) stop_trace: Option<Box<StopTrace>>,
     pub(super) opening: c2w::Totals,
     accepted: [AtomicU64; 2],
     reasons: [[AtomicU64; 3]; REASON_COUNT],
@@ -234,13 +237,18 @@ pub(in crate::gpu::native_pass) struct Score {
 
 impl Score {
     pub(in crate::gpu::native_pass) fn new(epoch: u64, mode: Mode) -> Self {
-        Self { epoch, mode, opening: c2w::Totals::new(), accepted: Default::default(),
+        Self { epoch, mode, stop_trace: None, opening: c2w::Totals::new(), accepted: Default::default(),
             reasons: [const { [const { AtomicU64::new(0) }; 3] }; REASON_COUNT],
             opcodes: [const { AtomicU64::new(0) }; 256], cost: Default::default(),
             old_entries: 0.into(), old_stops: 0.into(), skipped: 0.into(), native_parts: 0.into(),
             members_native: 0.into(), members_old: 0.into(), clears: 0.into(), mixed: 0.into(),
             owned_unexecuted: 0.into(), replay: 0.into(), both: 0.into(), old_draw_in_owned: 0.into(),
             old_draw_after_discard: 0.into(), pending: 0.into(), attempts: 0.into(), lost: 0.into(), pending_high: 0.into() }
+    }
+
+    pub(in crate::gpu::native_pass) fn with_stop_trace(mut self, enabled: bool) -> Self {
+        self.stop_trace = enabled.then(Box::default);
+        self
     }
 
     pub(super) fn accepted(&self, byte: Acceptance) { self.accepted[byte as usize].fetch_add(1, Relaxed); }
@@ -328,7 +336,7 @@ pub(in crate::gpu::native_pass) struct Receipt {
     owner: Arc<BatchOwner>,
     hint: DrawHint,
     kind: Execution,
-    terminal: AtomicBool,
+    state: AtomicU8,
 }
 
 pub(super) struct NativePartReceipt {
@@ -342,6 +350,10 @@ impl NativePartReceipt {
 
 pub(super) enum Execution { Old(bool), Native(Arc<NativePartReceipt>) }
 
+const RECEIPT_PENDING: u8 = 0;
+const RECEIPT_TERMINAL: u8 = 1;
+const RECEIPT_TRACED_RETRY: u8 = 2;
+
 impl Receipt {
     pub(super) fn new(owner: &Arc<BatchOwner>, hint: DrawHint, kind: Execution) -> Option<Self> {
         let score = owner.c3.as_ref()?;
@@ -352,15 +364,19 @@ impl Receipt {
             return None;
         }
         if !score.reserve_receipt() { return None; }
-        Some(Self { owner: Arc::clone(owner), hint, kind, terminal: AtomicBool::new(false) })
+        Some(Self { owner: Arc::clone(owner), hint, kind, state: AtomicU8::new(RECEIPT_PENDING) })
     }
+
+    pub(super) fn trace_retry(&mut self) { *self.state.get_mut() = RECEIPT_TRACED_RETRY; }
 
     pub(in crate::gpu::native_pass) fn settle(&self, disposition: super::super::witness::BatchDisposition) {
         use super::super::witness::BatchDisposition::{Submitted, Discarded, Failed};
-        if self.terminal.swap(true, AcqRel) { return; }
+        let state = self.state.swap(RECEIPT_TERMINAL, AcqRel);
+        if state == RECEIPT_TERMINAL { return; }
         let score = self.owner.c3.as_ref().unwrap();
         let Some(member) = receipt_member(&self.owner, self.hint) else {
             score.lost_receipt();
+            if state == RECEIPT_TRACED_RETRY { score.stop_trace.as_ref().unwrap().settle(Failed); }
             score.pending.fetch_sub(1, Release);
             return;
         };
@@ -382,6 +398,7 @@ impl Receipt {
             (_, Failed) => { score.lost.fetch_add(1, Relaxed); }
             (Execution::Old(_), Discarded) => {}
         }
+        if state == RECEIPT_TRACED_RETRY { score.stop_trace.as_ref().unwrap().settle(disposition); }
         score.pending.fetch_sub(1, Release);
     }
 }
@@ -585,6 +602,7 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, flips: us
         "fail"
     } else { "unproved" };
     let _ = writeln!(out, "NPASS C3_SMOKE label={label} flips={flips} native_parts={native_parts} members_native={native} replay_after_emit={replay} double_claims={both} old_draw_in_owned={dup_old} old_draw_after_discard={discarded_old} owned_unexecuted={missed} receipts_pending={pending} receipts_lost={lost} verdict={verdict}");
+    if let Some(trace) = &score.stop_trace { trace.render(out, label, score.epoch, score.mode); }
 }
 
 #[cfg(test)]

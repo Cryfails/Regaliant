@@ -10250,7 +10250,7 @@ impl Cp {
     fn packet<const A7: bool>(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32, to: u64) -> Flow {
         let gate = super::native_pass::GATE.load(Ordering::Relaxed);
         let _native = super::native_pass::witness::begin_packet(gate, opcode, at, n + 1);
-        use super::native_pass::packet::BeginRoute;
+        use super::native_pass::packet::{BeginRoute, StopBefore};
         let (_packet, c2_route) = if opcode == op::DRAW_INDEX_INDIRECT && n == 4 {
             super::native_pass::packet::begin_draw(at, !self.main_gfx, || self.chunk_cmds as usize)
         } else { (None, BeginRoute::Old) };
@@ -10258,24 +10258,29 @@ impl Cp {
         let _capture = if a7 && _packet.is_some() && c2_route != BeginRoute::RetryOld {
             super::native_pass::direct::capture::CaptureScope::for_draw(at, self)
         } else { None };
-        let c2_end = match c2_route {
-            BeginRoute::Old | BeginRoute::RetryOld => 0,
-            BeginRoute::Decide => to,
-            BeginRoute::Replay => u64::MAX,
+        let (c2_end, stop_before) = match c2_route {
+            BeginRoute::Old | BeginRoute::RetryOld => (0, None),
+            BeginRoute::Decide => (to, None),
+            BeginRoute::TraceStop => (to, Some(match &self.exec {
+                Some(exec) if exec.stopped => StopBefore::Stopped(exec.stop_why),
+                Some(_) => StopBefore::Clear,
+                None => StopBefore::NoExec,
+            })),
+            BeginRoute::Replay => (u64::MAX, None),
         };
         if !obs::history(obs::group::LOWER) {
-            return self.oldcore_packet_body(gate, opcode, h, at, n, p, a7, c2_end);
+            return self.oldcore_packet_body(gate, opcode, h, at, n, p, a7, c2_end, stop_before);
         }
         let kind = Self::observe_kind(opcode);
         let packet = obs::lower::packet(at, n + 1, h.into(), kind);
         if packet == 0 {
-            return self.oldcore_packet_body(gate, opcode, h, at, n, p, a7, c2_end);
+            return self.oldcore_packet_body(gate, opcode, h, at, n, p, a7, c2_end, stop_before);
         }
         let _scope = obs::scope(packet);
         let shared = matches!(opcode, op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI);
         let _timing = obs::timing::Timer::begin(packet, kind, if shared { obs::U } else { 0 }, shared);
         let operands = obs::lower::Operands::new(packet);
-        let flow = self.oldcore_packet_body(gate, opcode, h, at, n, &|i| operands.read(i, p(i)), a7, c2_end);
+        let flow = self.oldcore_packet_body(gate, opcode, h, at, n, &|i| operands.read(i, p(i)), a7, c2_end, stop_before);
         match flow {
             Flow::Skip(_) => obs::lower::packet_disposition(packet, kind, obs::code::disposition::CONDITIONAL),
             Flow::Chain(base, size, _) => return Flow::Chain(base, size, packet),
@@ -10286,15 +10291,20 @@ impl Cp {
     }
 
     #[inline]
-    fn oldcore_packet_body(&mut self, gate: u32, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32, a7: bool, c2_end: u64) -> Flow {
+    fn oldcore_packet_body(&mut self, gate: u32, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32,
+        a7: bool, c2_end: u64, stop_before: Option<super::native_pass::packet::StopBefore>) -> Flow
+    {
         let _w2_packet = if gate & super::native_pass::PACKET_WALKS != 0 {
             super::native_pass::rres_w2::packet(at, opcode)
         } else { None };
         let flow = if gate & super::native_pass::OLDCORE_WALKS != 0 {
             super::native_pass::oldcore::packet(opcode, n, at, self.main_gfx, || self.packet_body(gate, opcode, h, at, n, p, a7, c2_end))
         } else { self.packet_body(gate, opcode, h, at, n, p, a7, c2_end) };
-        if c2_end != 0 && c2_end != u64::MAX && self.exec.as_ref().is_some_and(|exec| exec.stopped) {
+        if c2_end != 0 && c2_end != u64::MAX && let Some(exec) = &self.exec && exec.stopped {
             super::native_pass::packet::old_attempt_stopped();
+            if let Some(before) = stop_before {
+                super::native_pass::packet::trace_old_stop(before, exec.stop_why, !self.main_gfx, exec.is_deferred());
+            }
         }
         flow
     }

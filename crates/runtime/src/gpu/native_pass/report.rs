@@ -257,6 +257,7 @@ struct ArmOptions {
     witness_b: bool,
     c2w: bool,
     c2_fault: bool,
+    c3_stop_trace: bool,
     view: Option<u32>,
     oldcore_time: oldcore::Mode,
 }
@@ -283,6 +284,7 @@ impl ArmOptions {
                 "site_timers" => options.site_timers = true,
                 "legacy_reads" => options.legacy_reads = true,
                 "witness_b" => options.witness_b = true,
+                "c3_stop_trace" => options.c3_stop_trace = true,
                 "native_emit=2" | "native_emit=4" => {
                     if options.c2w { return Err(USAGE); }
                     options.c2w = true;
@@ -305,6 +307,7 @@ impl ArmOptions {
         if self.c2w && (!c3_label(label) || self.legacy_reads) { return Err(USAGE); }
         if self.c2_fault != (label == "F") { return Err(USAGE); }
         if c3_label(label) && !(self.c2w && self.preset_hook) { return Err(USAGE); }
+        if self.c3_stop_trace && (label != "N" || self.site_timers) { return Err(USAGE); }
         self.armed_ro_reads = packet_label(label) && !self.refuse_armed;
         let expected_mode = match label {
             "TM" => oldcore::Mode::Match, "T" => oldcore::Mode::Timed, _ => oldcore::Mode::Off,
@@ -328,6 +331,7 @@ impl ArmOptions {
         }
         if (level == 3 && intervals != SHORT_INTERVALS)
             || (self.lower_draw && !reader_capture) || (self.draw_sites && level != 1)
+            || (self.c3_stop_trace && intervals != 32)
         {
             return Err(USAGE);
         }
@@ -346,6 +350,20 @@ fn s2_c2_census_arm_defaults_off_and_rejects_fault_arm_outside_f() {
     assert!(ArmOptions::parse(["native_emit=4", "preset_hook"]).unwrap().packet_options("N").is_err());
     assert!(ArmOptions::parse(["native_emit=4", "preset_hook"]).unwrap().packet_options("F").unwrap().c2_fault);
     assert!(ArmOptions::parse(["native_emit=2", "preset_hook"]).unwrap().packet_options("U").is_ok());
+}
+
+#[cfg(test)]
+#[test]
+fn c3_stop_trace_only_arms_for_n_32_without_site_timers() {
+    let options = ArmOptions::parse(["native_emit=2", "preset_hook", "c3_stop_trace"]).unwrap();
+    assert!(!ArmOptions::default().c3_stop_trace);
+    let n = options.packet_options("N").unwrap();
+    assert!(n.validate(1, false, 32).is_ok());
+    assert!(n.validate(1, false, 128).is_err());
+    assert!(ArmOptions { site_timers: true, ..options }.packet_options("N").is_err());
+    for label in ["K", "K2", "U", "F"] {
+        assert!(options.packet_options(label).is_err());
+    }
 }
 
 fn plan_requests_oldcore(plan: &str) -> bool {
@@ -477,7 +495,7 @@ fn arm_window<'a>(
     use super::packet::c3::{Mode, Score};
     let c3 = options.c2w.then(|| std::sync::Arc::new(Score::new(epoch, match label {
         "U" => Mode::ForcedOld, "F" => Mode::DepthWritesOff, _ => Mode::Native,
-    })));
+    }).with_stop_trace(options.c3_stop_trace)));
     control.active = Some(Window {
         oldcore: counters.clone(),
         w2,
@@ -586,7 +604,7 @@ pub(super) fn readers_off(finish: impl FnOnce()) {
 }
 
 pub(crate) const USAGE: &str =
-    "usage: npass reset | npass arm <X|A|H|E1|A2|K|K2|K2T|N|U|F|R|TM|T|W|W0|W2|L|A3|P|A4|O1|O2|O3|S> <8|32|128> [seal_order=<0|1>] [cull_join=<0|1>] [lower_draw] [fam2_rows] [draw_sites=<0|1>] [reader_proof=<0|1>] [setters] [preset_hook] [armed_ro_reads|refuse_armed] [site_timers] [legacy_reads] [witness_b] [native_emit=2|4] [oldcore_time=<match|timed>] [view=<n>] | npass report | npass switch stream_receipts <0|1> | npass fault_shadow <0|1>";
+    "usage: npass reset | npass arm <X|A|H|E1|A2|K|K2|K2T|N|U|F|R|TM|T|W|W0|W2|L|A3|P|A4|O1|O2|O3|S> <8|32|128> [seal_order=<0|1>] [cull_join=<0|1>] [lower_draw] [fam2_rows] [draw_sites=<0|1>] [reader_proof=<0|1>] [setters] [preset_hook] [armed_ro_reads|refuse_armed] [site_timers] [legacy_reads] [witness_b] [native_emit=2|4] [c3_stop_trace] [oldcore_time=<match|timed>] [view=<n>] | npass report | npass switch stream_receipts <0|1> | npass fault_shadow <0|1>";
 
 fn require_measurement() -> Result<(), &'static str> {
     if flightrec::measurement_owned_by(flightrec::MeasurementOwner::NativePass) {

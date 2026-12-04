@@ -1238,7 +1238,8 @@ fn consecutive_display(a: flightrec::PresentedFlip, b: flightrec::PresentedFlip)
 mod tests {
     use super::*;
 
-    static ARM_TEST: Mutex<()> = Mutex::new(());
+    // (The one lock every test that writes `D1_KEYS_ARMED` holds: `arm_window` and `reset` write it too.)
+    use super::super::direct::counts::ARM_TEST;
 
     #[test]
     fn c2_report_windows_fixture() {

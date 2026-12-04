@@ -14055,8 +14055,9 @@ mod tests {
 
     #[test]
     fn native_pass_c3_t8_chunk_edges_hand_back() {
-        use crate::gpu::native_pass::direct::span::take_stray;
+        use crate::gpu::native_pass::direct::span::{take_spare, take_stray};
         let _ = take_stray();
+        let _ = take_spare();
         // (a) A chunk ends with the span open: what it holds goes back.
         let (mut o, mut n) = t8_pair();
         t8_through_s(&mut o, &mut n, t8_record(&[T8_A, T8_B], T8_B));
@@ -14068,6 +14069,8 @@ mod tests {
         // (It is counted as a late hand-back: A's two writes and S's one, from one owned packet.)
         let stray = take_stray();
         assert_eq!((stray.late, stray.dropped, stray.writes, stray.counts.packets_owned, stray.counts.sh_slots), (1, 0, 3, 1, 1));
+        // (Its record is kept, cleared, for the recorder's next part: the late close does not drop the Vec.)
+        assert!(take_spare().is_some_and(|record| record.room() >= 3 && !record.staged()));
 
         // (b) A state is adopted over an open span: the span's writes are given back first, then the copy wins.
         let (mut o, mut n) = t8_pair();
@@ -14080,6 +14083,7 @@ mod tests {
         t8_same(&n, &o);
         let stray = take_stray();
         assert_eq!((stray.late, stray.dropped, stray.writes, stray.counts.sh_slots), (0, 1, 2, 1));
+        assert!(take_spare().is_some_and(|record| record.room() >= 3 && !record.staged()));
         // With no span open, a chunk end and an adopted state count nothing.
         n.span_chunk_end();
         n.set_chunk_state(&o.chunk_state());

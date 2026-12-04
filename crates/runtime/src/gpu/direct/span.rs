@@ -82,13 +82,19 @@ pub(in crate::gpu) struct Stray {
 
 thread_local! {
     static STRAY: Cell<Stray> = Cell::new(Stray::default());
+    /// The record of a late or dropped close, cleared, with its allocation: the part's `end_span` takes it back.
+    static SPARE: Cell<Option<SpanRecord>> = const { Cell::new(None) };
 }
 
 fn note_stray(back: HandBack, count: impl FnOnce(&mut Stray)) {
     let mut stray = STRAY.take();
     count(&mut stray);
     stray.writes += back.writes;
-    if let Some(mut record) = back.record { stray.counts.add(record.take_counts()); }
+    if let Some(mut record) = back.record {
+        stray.counts.add(record.take_counts());
+        record.clear();
+        SPARE.set(Some(record));
+    }
     STRAY.set(stray);
 }
 
@@ -100,6 +106,9 @@ pub(in crate::gpu) fn note_dropped(back: HandBack) { note_stray(back, |stray| st
 
 /// This thread's stray hand-backs, drained.
 pub(in crate::gpu) fn take_stray() -> Stray { STRAY.take() }
+
+/// The record a late or dropped close left (empty, its Vec kept), for the recorder to reuse.
+pub(in crate::gpu) fn take_spare() -> Option<SpanRecord> { SPARE.take() }
 
 /// The span of one native part: the address range it covers and the writes it holds. `hi == 0`
 /// means no span. Only the CP thread that runs the part reads or writes it.
@@ -289,6 +298,9 @@ impl SpanRecord {
 
     #[cfg(test)]
     pub(in crate::gpu) fn ops(&self) -> &[Op] { &self.ops }
+
+    #[cfg(test)]
+    pub(in crate::gpu) fn room(&self) -> usize { self.ops.capacity() }
 
     #[cfg(test)]
     pub(in crate::gpu) fn cursor(&self) -> usize { self.cursor }

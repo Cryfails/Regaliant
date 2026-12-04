@@ -266,6 +266,12 @@ impl Local {
     fn end_span(&mut self, port: &mut dyn C3Port, active: &mut Active) {
         if !std::mem::take(&mut active.span_open) { return; }
         let back = port.hand_back(true);
+        // A late or dropped close (a chunk end, an adopted state) already gave the span back and counted it: this call
+        // has nothing to give, so it is not a hand-back. The record it left comes back for the next part.
+        if back.record.is_none() && back.writes == 0 && back.packets == 0 {
+            if let Some(spare) = span::take_spare() { self.span = spare; }
+            return;
+        }
         self.spans[SPAN_HANDBACKS] += 1;
         self.spans[SPAN_HANDBACK_WRITES] += back.writes;
         let Some(mut record) = back.record else { return };
@@ -1024,6 +1030,8 @@ mod tests {
         /// What `hand_back` gives for an ending span, and the writes of a call that keeps it open.
         back: Option<SpanRecord>,
         hand_backs: Vec<bool>,
+        /// The span was already closed (a late or dropped close): `hand_back` has nothing to give.
+        closed: bool,
         /// The ends `bound_span` was given.
         bounds: Vec<u64>,
     }
@@ -1032,7 +1040,7 @@ mod tests {
         fn new() -> Self {
             Self { log: Vec::new(), globals: ShGlobals::default(), location: 0, identity: ID,
                 claim: Ok(part::Claimed { identity: ID, begun: true }), issued: Vec::new(), applied: Vec::new(),
-                spans: Vec::new(), broken: false, back: None, hand_backs: Vec::new(), bounds: Vec::new() }
+                spans: Vec::new(), broken: false, back: None, hand_backs: Vec::new(), closed: false, bounds: Vec::new() }
         }
 
         fn count(&self, call: &str) -> usize { self.log.iter().filter(|&&entry| entry == call).count() }
@@ -1063,6 +1071,7 @@ mod tests {
         fn hand_back(&mut self, end: bool) -> part::HandBack {
             self.log.push("hand_back");
             self.hand_backs.push(end);
+            if self.closed { return part::HandBack::default(); }
             part::HandBack { writes: 2, packets: 1, record: if end { self.back.take() } else { None } }
         }
     }
@@ -1430,6 +1439,39 @@ mod tests {
         assert!(local.active.is_none());
         local.retire(&mut port, Refusal::PartMoved);
         assert_eq!(port.hand_backs.len(), 2);
+        let _ = defer::release();
+    }
+
+    #[test]
+    fn c3_span_late_close_returns_its_record_and_the_part_end_counts_no_extra_hand_back() {
+        let new = |n: usize| (0..n).map(|_| AtomicU8::new(0)).collect::<Vec<_>>();
+        let _ = span::take_stray();
+        let _ = span::take_spare();
+        let mut port = Rec::new();
+        let (mut local, _) = open(3, &mut port, false);
+        local.span = staged();
+        assert_eq!(step(&mut local, &mut port, 0, &new(1)[0]), RuntimeRoute::Issued);
+        assert!(!local.span.staged() && local.span.room() == 0, "the record is the CP's");
+        // A chunk ends with the span open: the CP gives it back (counted as late) and keeps no record.
+        let mut late = staged();
+        late.mark_applied();
+        span::note_late(part::HandBack { writes: 3, packets: 1, record: Some(late) });
+        port.closed = true;
+        // The part's end: nothing to give. No hand-back, no writes, and the record's Vec is the recorder's again.
+        local.retire(&mut port, Refusal::PartMoved);
+        assert_eq!(port.hand_backs, [true]);
+        assert_eq!((local.spans[SPAN_HANDBACKS], local.spans[SPAN_HANDBACK_WRITES]), (0, 0));
+        assert!(local.span.room() >= 6 && !local.span.staged());
+        assert!(span::take_spare().is_none());
+        let stray = span::take_stray();
+        assert_eq!((stray.late, stray.dropped, stray.writes), (1, 0, 3));
+        // A part that ends with its span still open counts one hand-back, as before.
+        let mut port = Rec::new();
+        let (mut local, _) = open(3, &mut port, false);
+        local.span = staged();
+        assert_eq!(step(&mut local, &mut port, 0, &new(1)[0]), RuntimeRoute::Issued);
+        local.retire(&mut port, Refusal::PartMoved);
+        assert_eq!((local.spans[SPAN_HANDBACKS], local.spans[SPAN_HANDBACK_WRITES]), (1, 2));
         let _ = defer::release();
     }
 

@@ -3088,7 +3088,7 @@ struct SealedLink {
     span: super::span::Sealed,
     overlap: bool,
     acceptance: c3::Acceptance,
-    refusal: Option<c3::Reason>,
+    refusal: Option<c3::WalkRefusal>,
     execution_hash: AtomicU8,
     start_seen: AtomicBool,
     rres_first: Option<AtomicU8>,
@@ -3143,7 +3143,7 @@ impl PendingBatch {
         unsafe { (*pool.slots[id].sealed.get()).write(SealedLink {
             span, overlap: false, execution_hash: AtomicU8::new(0), start_seen: AtomicBool::new(false),
             acceptance: if admission == Some(Ok(())) { c3::Acceptance::Candidate } else { c3::Acceptance::Legacy },
-            refusal: admission.and_then(Result::err),
+            refusal: admission.and_then(Result::err).map(c3::WalkRefusal::from),
             rres_first: self.w_parts.as_ref().map(|_| AtomicU8::new(0)), next: self.first,
         }); }
         self.first = Some(link(id));

@@ -45,6 +45,9 @@ const WALK_REASONS: [&str; 21] = [
 ];
 
 const REASON_COUNT: usize = WALK_REASONS.len() + 1 + 2 * Gap::ALL.len();
+const _: () = assert!(REASON_COUNT <= u8::MAX as usize);
+const BATCH_END: usize = 7;
+const FOREIGN: usize = 8;
 const STORE: usize = WALK_REASONS.len();
 const UNREAD: usize = STORE + 1;
 const PASS: usize = UNREAD + Gap::ALL.len();
@@ -54,13 +57,32 @@ impl Reason {
         match self {
             Self::Arm => 0, Self::Extent => 1, Self::Hash => 2, Self::Overlap => 3,
             Self::MembersMissing => 4, Self::Unsettled => 5,
-            Self::Copy => 6, Self::BatchEnd(_) => 7, Self::Foreign(_) => 8,
+            Self::Copy => 6, Self::BatchEnd(_) => BATCH_END, Self::Foreign(_) => FOREIGN,
             Self::Colour => 9, Self::DepthAbsent => 10, Self::DepthEnum => 11,
             Self::Stencil => 12, Self::Opaque => 13, Self::Cull => 14, Self::ViewportImage => 15,
             Self::EarlyOk => 16, Self::DepthClip => 17, Self::Preset => 18, Self::Clamp => 19,
             Self::Viewport => 20, Self::Store => STORE,
             Self::Unreadable(gap) => UNREAD + gap.index(), Self::Pass(gap) => PASS + gap.index(),
         }
+    }
+}
+
+// The published refusal only needs the counter row and opcode. Keeping the
+// full Gap address in every sealed slot would enlarge the legacy pool.
+#[derive(Clone, Copy)]
+pub(super) struct WalkRefusal {
+    row: std::num::NonZeroU8,
+    opcode: u8,
+}
+
+impl From<Reason> for WalkRefusal {
+    fn from(reason: Reason) -> Self {
+        let row = std::num::NonZeroU8::new((reason.index() + 1) as u8).unwrap();
+        let opcode = match reason {
+            Reason::Foreign(opcode) | Reason::BatchEnd(opcode) => opcode,
+            _ => 0,
+        };
+        Self { row, opcode }
     }
 }
 
@@ -238,13 +260,15 @@ impl Score {
         self.attempts.fetch_sub(1, Release);
     }
 
-    pub(super) fn refusal(&self, reason: Reason, members: usize, rva: u32) {
-        let [walks, count, first] = &self.reasons[reason.index()];
+    pub(super) fn refusal(&self, reason: impl Into<WalkRefusal>, members: usize, rva: u32) {
+        let reason = reason.into();
+        let index = usize::from(reason.row.get() - 1);
+        let [walks, count, first] = &self.reasons[index];
         walks.fetch_add(1, Relaxed);
         count.fetch_add(members as u64, Relaxed);
         let _ = first.compare_exchange(0, u64::from(rva), Relaxed, Relaxed);
-        if let Reason::Foreign(opcode) | Reason::BatchEnd(opcode) = reason {
-            self.opcodes[usize::from(opcode)].fetch_add(1, Relaxed);
+        if matches!(index, FOREIGN | BATCH_END) {
+            self.opcodes[usize::from(reason.opcode)].fetch_add(1, Relaxed);
         }
     }
 
@@ -474,4 +498,11 @@ fn c3_t10_reports_zero_refusals_caps_and_costs() {
         assert!(out.contains(&format!("group={phase} hits=0 ticks=0")));
     }
     assert!(out.contains("receipts_pending=0 receipts_lost=0 verdict=unproved"));
+
+    score.refusal(WalkRefusal::from(Reason::Foreign(0x25)), 2, 0x1000);
+    score.refusal(WalkRefusal::from(Reason::Unreadable(Gap::Read.at(0x2000))), 3, 0x2000);
+    out.clear();
+    render(&mut out, "U", Some(6), 0, &score, &pool);
+    assert!(out.contains("reason=span_foreign:0x25 walks=1"));
+    assert!(out.contains("reason=member_unreadable:checked_read walks=1 parts=0 members=3"));
 }

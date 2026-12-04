@@ -39,7 +39,8 @@ fn packet_under_512_report() {
                 if w2.is_some() { rres_w2::stop(); }
                 let packet = f.report(label);
                 assert!(!packet.lines().any(|line| line.starts_with("NPASS PACKET_CLIP ")
-                    || line.starts_with("NPASS PACKET_VIEWPORT ") && line.contains(" binds=")));
+                    || line.starts_with("NPASS PACKET_VIEWPORT ") && line.contains(" binds=")
+                    || line.starts_with("NPASS PACKET_WALK_FINAL")));
                 assert_eq!(e1_counts(&packet, "NPASS PACKET ", &["walks_empty", "members"]), [1, 65]);
                 assert_eq!(e1_counts(&packet, "NPASS PACKET_MATCH ", &["handed_over"]), [65]);
                 report.push_str(&packet);

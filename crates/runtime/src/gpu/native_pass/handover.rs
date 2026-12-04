@@ -16,6 +16,7 @@ const SCRATCH_BYTES: usize = 4096;
 
 // Capture bit and published marker references share the lifecycle gate.
 const ORDER_INIT: u32 = 1 << 31;
+const CLIP_INIT: u32 = 1 << 30;
 static LIVE: AtomicU32 = AtomicU32::new(0);
 static INVALIDATED: AtomicU64 = AtomicU64::new(0);
 static CONSTRUCTIONS: OnceLock<Mailbox<ConstructionBook>> = OnceLock::new();
@@ -37,11 +38,16 @@ pub(crate) fn init_gate_address() -> u64 { LIVE.as_ptr() as u64 }
 pub(crate) fn init_active() -> bool { LIVE.load(Relaxed) != 0 }
 
 #[inline]
-pub(crate) fn tracking() -> bool { LIVE.load(Relaxed) & !ORDER_INIT != 0 }
+pub(crate) fn tracking() -> bool { LIVE.load(Relaxed) & !(ORDER_INIT | CLIP_INIT) != 0 }
 
 pub(super) fn set_order_init(enabled: bool) {
     if enabled { LIVE.fetch_or(ORDER_INIT, Release); }
     else { LIVE.fetch_and(!ORDER_INIT, Release); }
+}
+
+pub(super) fn set_clip_init(enabled: bool) {
+    if enabled { LIVE.fetch_or(CLIP_INIT, Release); }
+    else { LIVE.fetch_and(!CLIP_INIT, Release); }
 }
 
 pub(super) fn set_capture(active: bool) {

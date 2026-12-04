@@ -298,6 +298,8 @@ struct Walk {
     pass_serial: u64,
     clip_changed: bool,
     clip_open: ClipProof,
+    clip_open_failure: Option<clip::reach::Refusal>,
+    clip_generation: u64,
     armed_ro_reads: bool,
     legacy_reads: bool,
     count: usize,
@@ -602,6 +604,10 @@ pub(super) fn stop() {
     // count even though it can no longer write its tallies into this window.
     pool.totals.close_tallies(active);
     if ACTIVE.compare_exchange(settings, 0, AcqRel, Acquire).is_err() { return; }
+    if clip::reach::epoch() == active {
+        clip::reach::stop(active);
+        super::handover::set_clip_init(false);
+    }
     super::span::GATE.fetch_and(!super::span::PACKET_WALKS, Release);
     if settings & RRES_W != 0 { pool.stop_w_parts(active); }
     for (index, producer) in pool.producers.iter().enumerate() {
@@ -787,6 +793,7 @@ pub(super) fn capture_clip(site: u64, encoder: u64, tag: u64) {
 fn capture_clip_from(pool: &Pool, memory: &Memory, who: Option<u64>, site: u64, encoder: u64, tag: u64) {
     let Some(event) = clip::Event::at(site) else { return; };
     let word = memory.read::<4>(encoder, 0xfc).map(u32::from_le_bytes);
+    if clip::reach::epoch() == tag { clip::reach::setter(tag, site, encoder, word); }
     let captured = who.and_then(|who| pool.producer(who, true, |_, state| {
         pool.clip_checks.observe(&mut state.clip, event, encoder, word, tag);
         if let Some(id) = state.open
@@ -799,6 +806,16 @@ fn capture_clip_from(pool: &Pool, memory: &Memory, who: Option<u64>, site: u64, 
     }));
     if captured.is_none() { pool.clip_checks.missing_producer(event, word, tag); }
 }
+
+pub(crate) fn clip_reach_epoch() -> u64 { clip::reach::epoch() }
+
+pub(crate) fn clip_reach_construct(epoch: u64, cb: u64, begin: u64, end: u64) {
+    clip::reach::construct(epoch, cb, begin, end);
+}
+
+pub(crate) fn clip_reach_invalidate(epoch: u64, cb: u64) { clip::reach::invalidate(epoch, cb); }
+
+pub(crate) fn clip_reach_reset(epoch: u64, cb: u64, at: u64) { clip::reach::reset(epoch, cb, at); }
 
 #[derive(Clone, Copy)]
 #[repr(usize)]
@@ -2496,13 +2513,17 @@ fn walk_open_from(
         let empty_caller = if empty_witness.is_some() { EmptyCaller::Expected } else { EmptyCaller::Ordinary };
         let settings = ACTIVE.load(Relaxed);
         if settings & WINDOW_BITS != active { return; }
-        let clip_open = if settings & CLIP_HOOKS != 0 {
+        let (clip_open, clip_open_failure) = if settings & CLIP_HOOKS != 0 {
             match pool.clip_checks.check_open(&state.clip, encoder, active, settings & CLIP_BAD_IMAGE == 0) {
-                Ok(()) => ClipProof::Closed,
-                Err(clip::NO_LOCAL_EVENT) => ClipProof::NoLocalEvent,
-                Err(_) => ClipProof::Refused,
+                Ok(()) => (ClipProof::Closed, None),
+                Err(clip::NO_LOCAL_EVENT) => (ClipProof::NoLocalEvent, None),
+                Err(reason) => (ClipProof::Refused, Some(match reason {
+                    clip::WINDOW_OPEN => clip::reach::Refusal::OpenWindow,
+                    clip::IMAGE_MISMATCH => clip::reach::Refusal::Image,
+                    _ => clip::reach::Refusal::Ordering,
+                })),
             }
-        } else { ClipProof::Off };
+        } else { (ClipProof::Off, None) };
         let read_values = |probe: &Memory| read_open(pool, probe, crate::jobidle::image_base(), context,
             encoder, pass, settings);
         let before_reserve = (memory.legacy && empty_caller == EmptyCaller::Ordinary).then(|| {
@@ -2512,7 +2533,8 @@ fn walk_open_from(
         let opened = pool.reserve(index, state, Walk {
             epoch: active, producer, caller_rva, empty_caller, empty_witness, draw_index,
             observe_runs: settings & K2T_OBSERVE != 0,
-            cb, encoder, context, section, frame, bounds, clip_open,
+            cb, encoder, context, section, frame, bounds, clip_open, clip_open_failure,
+            clip_generation: if clip::reach::epoch() == active { clip::reach::generation(active, cb) } else { 0 },
             pass_serial: pass.map_or(0, |pass| pass.serial), armed_ro_reads, legacy_reads: memory.legacy, ..Default::default()
         });
         if let Some(id) = opened {
@@ -2816,6 +2838,7 @@ fn finish_walk(pool: &Pool, id: usize, walk: &mut Walk, memory: &Memory) {
         walk.span_end = end;
         walk.hash = hash;
         pool.totals.sealed.fetch_add(1, Relaxed);
+        if clip::reach::epoch() == walk.epoch && walk.epoch != 0 { clip::reach::sealed(walk.count); }
         pool.close(id);
     } else {
         pool.totals.unmatched.fetch_add(1, Relaxed);
@@ -3214,21 +3237,42 @@ struct SealedLink {
     start_seen: AtomicBool,
     lane_proof: LaneProof,
     clip_witness: AtomicU8,
+    clip_reach: OnceLock<clip::reach::Proof>,
     rres_first: Option<AtomicU8>,
     next: Option<std::num::NonZeroUsize>,
 }
 
 impl SealedLink {
     fn native_eligible(&self) -> bool {
-        matches!(self.lane_proof.viewport, ViewportProof::Off | ViewportProof::Emitted) && match self.lane_proof.clip {
+        if !matches!(self.lane_proof.viewport, ViewportProof::Off | ViewportProof::Emitted) { return false; }
+        if let Some(reach) = self.clip_reach.get() {
+            return reach.source.is_ok() && self.clip_witness.load(Acquire) == CLIP_WITNESS_MATCHES;
+        }
+        match self.lane_proof.clip {
             ClipProof::Off => true,
             ClipProof::Closed => self.clip_witness.load(Acquire) == CLIP_WITNESS_MATCHES,
             _ => false,
         }
     }
 
-    fn read_clip_witness(&self, checks: &clip::Checks, word: impl FnOnce() -> u32) {
+    fn read_clip_witness(&self, epoch: u64, checks: &clip::Checks, word: impl FnOnce() -> u32) {
         let proof = self.lane_proof.clip;
+        if self.clip_reach.get().is_some_and(|reach| reach.source.is_err()) && proof != ClipProof::NoLocalEvent {
+            return;
+        }
+        if let Some(reach) = self.clip_reach.get().filter(|reach| reach.source.is_ok()) {
+            let _time = clip::reach::Time::start();
+            if self.clip_witness.compare_exchange(CLIP_WITNESS_PENDING, CLIP_WITNESS_READING, Relaxed, Relaxed).is_err() { return; }
+            let word = word();
+            if proof == ClipProof::NoLocalEvent { checks.note_no_local_event_witness(word); }
+            let matches = checks.check_witness(word).is_ok();
+            if matches && reach.source == Ok(clip::reach::Source::Local) {
+                checks.candidate_route_covered.fetch_add(1, Relaxed);
+            }
+            if !matches { clip::reach::witness_differs(epoch, *reach); }
+            self.clip_witness.store(if matches { CLIP_WITNESS_MATCHES } else { CLIP_WITNESS_REFUSED }, Release);
+            return;
+        }
         if !matches!(proof, ClipProof::Closed | ClipProof::NoLocalEvent | ClipProof::WitnessOnly)
             || self.clip_witness.compare_exchange(CLIP_WITNESS_PENDING, CLIP_WITNESS_READING, Relaxed, Relaxed).is_err()
         {
@@ -3287,6 +3331,7 @@ impl PendingBatch {
         unsafe { (*pool.slots[id].sealed.get()).write(SealedLink {
             span, overlap: false, execution_hash: AtomicU8::new(0), start_seen: AtomicBool::new(false),
             lane_proof, clip_witness: AtomicU8::new(CLIP_WITNESS_PENDING),
+            clip_reach: OnceLock::new(),
             rres_first: self.w_parts.is_some().then(|| AtomicU8::new(0)),
             next: self.first,
         }); }
@@ -3804,6 +3849,62 @@ pub(in crate::gpu) fn prepare_submission(queue: u32, buffers: &[(u64, u32)]) -> 
     batch.publish(pool)
 }
 
+/// Called under the graphics queue lock after the sequence is assigned and
+/// before the prepared batch becomes visible to either CP.
+pub(in crate::gpu) fn accept_clip_reach(epoch: u64, queue: u32, sequence: u64, buffers: &[(u64, u32)], batch: &Batch) {
+    let _time = clip::reach::Time::start();
+    let Some(batch) = &batch.0 else {
+        clip::reach::accept(epoch, queue, sequence, buffers, &[]);
+        return;
+    };
+    let pool = &batch.pool;
+    // A queued span captured against an older generation invalidates the
+    // entry as an inheritance predecessor as well as its own admission.
+    let mut claims = vec![None; buffers.len().min(SUBMISSION_ENTRIES)];
+    let mut next = Some(batch.first);
+    while let Some(reference) = next {
+        let slot = &pool.slots[reference.get() - 1];
+        let sealed = unsafe { (*slot.sealed.get()).assume_init_ref() };
+        next = sealed.next;
+        let walk = unsafe { (*slot.walk.get()).assume_init_ref() };
+        if walk.epoch == epoch && let Some(claim) = claims.get_mut(sealed.span.accepted_ordinal as usize) {
+            let generation = if walk.clip_generation != 0 { Ok(walk.clip_generation) }
+                else { Err(clip::reach::Refusal::UnknownEntry) };
+            *claim = Some(match *claim {
+                Some(prior) if prior != generation => Err(clip::reach::Refusal::Ordering),
+                _ => generation,
+            });
+        }
+    }
+    let accepted = clip::reach::accept(epoch, queue, sequence, buffers, &claims);
+    let mut next = Some(batch.first);
+    while let Some(reference) = next {
+        let slot = &pool.slots[reference.get() - 1];
+        let sealed = unsafe { (*slot.sealed.get()).assume_init_ref() };
+        next = sealed.next;
+        let walk = unsafe { (*slot.walk.get()).assume_init_ref() };
+        if walk.epoch != epoch { continue; }
+        let ordinal = sealed.span.accepted_ordinal;
+        let unavailable = || {
+            let (base, words) = buffers[ordinal as usize];
+            clip::reach::Accepted::refused(super::order::Entry { queue, sequence, original: ordinal,
+                ordinal, base, words }, clip::reach::Refusal::Ordering)
+        };
+        let fallback;
+        let entry = if let Some(entry) = accepted.get(ordinal as usize) { entry } else {
+            fallback = unavailable();
+            &fallback
+        };
+        let last = pool.view(walk).member(walk.count - 1).expect("matched member").draw;
+        let mut proof = entry.prove(walk.clip_generation, walk.bounds.cursor, last,
+            sealed.lane_proof.clip == ClipProof::Closed, walk.clip_changed);
+        if proof.source.is_ok() && sealed.lane_proof.clip == ClipProof::Refused {
+            proof.source = Err(walk.clip_open_failure.unwrap_or(clip::reach::Refusal::Loss));
+        }
+        if sealed.clip_reach.set(proof).is_ok() { clip::reach::count(epoch, proof, walk.count); }
+    }
+}
+
 fn try_match(pool: &Pool, id: usize, walk: &Walk, batch: &mut PendingBatch,
     buffers: &[(u64, u32)], oversize: bool, memory: &Memory<'_>, settings: u64) -> bool {
     use accounting::WalkReason;
@@ -4208,6 +4309,8 @@ struct Lower {
     // PA_CL_CLIP_CNTL (0x28810) of an inherited member, set by the witness_b setter.
     clip: Option<u32>,
     compare_clip: bool,
+    clip_bits: u8,
+    reaching_clip: bool,
     viewport_proven: bool,
     // The first member of its walk (the console words are checked there only).
     first: bool,
@@ -4290,13 +4393,14 @@ pub(in crate::gpu) fn begin_draw(at: u64, worker: bool, command: impl FnOnce() -
     let active = settings & WINDOW_BITS;
     if active == 0 { return None; }
     let cost = PacketTimer::start(Phase::PacketBegin, active);
-    let (hint, legacy, unconsumed, proof) = with_draw(at, DrawLookup::Begin { worker }, None,
+    let (hint, legacy, unconsumed, proof, reach) = with_draw(at, DrawLookup::Begin { worker }, None,
         |hit| {
             let unconsumed = hit.member.consumed.load(Acquire) == 0;
             if hit.hint.member == 0 && unconsumed && settings & CLIP_CHECK != 0 {
-                hit.sealed.read_clip_witness(&hit.pool.clip_checks, clip_word);
+                hit.sealed.read_clip_witness(active, &hit.pool.clip_checks, clip_word);
             }
-            (hit.hint, hit.walk.legacy_reads, unconsumed, hit.sealed.lane_proof)
+            let reach = hit.sealed.clip_reach.get().map(|proof| proof.source.map(|_| proof.bits));
+            (hit.hint, hit.walk.legacy_reads, unconsumed, hit.sealed.lane_proof, reach)
         })?;
     let scope = unconsumed.then(|| {
         let draw_hint = (!legacy).then_some(hint);
@@ -4306,8 +4410,9 @@ pub(in crate::gpu) fn begin_draw(at: u64, worker: bool, command: impl FnOnce() -
             bind: [Bind::Absent; 2], configured_depth: None, viewport: None,
             scissor: None, clip: None, first,
             // The trunk's diagnostic comparison needs no hook proof with both groups off.
-            compare_clip: settings & LANE_7B_HOOKS == 0
-                || matches!(proof.clip, ClipProof::Off | ClipProof::Closed),
+            compare_clip: reach.map_or(settings & LANE_7B_HOOKS == 0
+                || matches!(proof.clip, ClipProof::Off | ClipProof::Closed), |proof| proof.is_ok()),
+            clip_bits: reach.and_then(Result::ok).unwrap_or(1), reaching_clip: reach.is_some_and(|proof| proof.is_ok()),
             viewport_proven: matches!(proof.viewport, ViewportProof::Off | ViewportProof::Emitted),
         };
         DrawScope(LOWER.with(|lower| lower.replace(Some(current))), settings & RRES_W != 0)
@@ -4847,8 +4952,11 @@ fn fields_with(pool: &Pool, walk: &Walk, member: &Member, run: &Run, lower: Lowe
         record(39, Ok(Value::u32(BIAS_CLAMP_RESET)), actual(decoded.and_then(|d| d.bias_clamp).map(Value::u32)), false);
         // WD-7B section 5: bits 26 and 27 of PA_CL_CLIP_CNTL are 0b01 in the guest's closed window.
         let clip = decoded.map(|d| d.clip).or(lower.clip);
-        let expected_clip = if lower.compare_clip { Ok(Value::u32(0b01)) } else { Err(Gap::NoExpected) };
+        let expected_clip = if lower.compare_clip { Ok(Value::u32(u32::from(lower.clip_bits))) } else { Err(Gap::NoExpected) };
         record(40, expected_clip, actual(clip.map(|clip| Value::u32((clip >> 26) & 3))), false);
+        if lower.reaching_clip && let Some(clip) = clip {
+            clip::reach::compared((clip >> 26) & 3 == u32::from(lower.clip_bits));
+        }
         if lower.compare_clip && let Some(clip) = clip { pool.view.note_host_mapping(clip); }
         if viewport_proven {
             pool.view.note_z(decoded.and_then(|d| d.z_words));
@@ -5680,6 +5788,166 @@ mod tests {
     use super::*;
 
     include!("packet/under_512.rs");
+
+    fn reach_clip_fixture_setter(f: &E1Fixture, cb: u64, encoder: u64, block: u64, pair: u32, site: u64) {
+        let word = if site == clip::OPEN { 0 } else { clip::CLOSED_WORD };
+        let data_cb = match f.copy_u64(cb + 0x200) { 0 => cb, data_cb => data_cb };
+        let pairs = f.copy_u64(data_cb + 8) - 0x100;
+        f.put(encoder, &cb.to_le_bytes());
+        f.put(encoder + 0xfc, &word.to_le_bytes());
+        f.put(cb + 0x218, &block.to_le_bytes());
+        f.put(cb + 0x200, &data_cb.to_le_bytes());
+        f.put(data_cb + 24, &pairs.to_le_bytes());
+        f.put(cb + 0x220, &pairs.to_le_bytes());
+        f.put(cb + 0x23c, &0u32.to_le_bytes());
+        f.put(cb + 0x24c, &(pair + 1).to_le_bytes());
+        let staged = pairs + u64::from(pair) * 8;
+        f.put(staged, &0x204u32.to_le_bytes());
+        f.put(staged + 4, &word.to_le_bytes());
+        use crate::hle::libs::{agc::pm4_hdr, agc_cmd::op};
+        for (i, value) in [pm4_hdr(op::LOAD_CONTEXT_REG_INDEX, 3, false), pairs as u32, (pairs >> 32) as u32, pair + 1].into_iter().enumerate() {
+            f.put(block + 4 * i as u64, &value.to_le_bytes());
+        }
+        capture_clip_from(f.pool(), &Memory::current(), Some(f.producer.wrapping_add(1)),
+            site, encoder, FIXTURE_EPOCH);
+    }
+
+    fn reach_clip_fixture_arm(f: &E1Fixture, enabled: bool, viewport_emitted: bool) {
+        crate::gpu::tune::store_native_pass(1);
+        if enabled {
+            clip::reach::arm(FIXTURE_EPOCH, true);
+            clip_reach_construct(FIXTURE_EPOCH, f.cb, f.begin, f.copy_u64(f.cb + 8));
+        }
+        arm(FIXTURE_EPOCH, true, true, true, false, false, "K2", true, false, false, Some(true), Some(true), true);
+        f.bind(SPOT);
+        if viewport_emitted { note_viewport_emit(f.pool(), Some(f.producer), f.encoder, FIXTURE_EPOCH); }
+        capture_viewport_bound(f.encoder, FIXTURE_EPOCH);
+        f.visibility(2, 3);
+    }
+
+    fn reach_clip_fixture_report(f: &E1Fixture, reaching: bool) -> String {
+        let mut report = f.report("K2");
+        if reaching { clip::reach::render(&mut report, "K2", Some(6), FIXTURE_EPOCH, 1); }
+        report
+    }
+
+    fn reach_clip_fixture_consume(batch: &Batch, ordinal: usize, draws: &[u64], native: bool) {
+        let _buffer = batch.buffer(ordinal, false).unwrap();
+        for &at in draws {
+            let _draw = begin_draw(at, true, || 0, || clip::CLOSED_WORD).unwrap();
+            assert_eq!(current_capture_origin(at).is_some(), native, "native eligibility");
+            clip(clip::CLOSED_WORD);
+            compare_draw(l2w_rendering(None));
+        }
+    }
+
+    fn reach_clip_fixture_walk(f: &E1Fixture, draws: &[u64]) {
+        f.put(f.cb + 16, &draws[0].to_le_bytes());
+        f.open(Memory::fixture(&|at, bytes| f.copy(at, bytes)));
+        for (i, &at) in draws.iter().enumerate() { f.emit(at, i as u64); }
+        f.exit();
+    }
+
+    #[test]
+    fn lane_7b_main_clip_setter_reaches_worker_members() {
+        e1_test("lane_7b_main_clip_setter_reaches_worker_members", |f| {
+            for (enabled, viewport_emitted) in [(false, true), (true, true), (true, false)] {
+                reach_clip_fixture_arm(f, enabled, viewport_emitted);
+                let draws = [f.draw, f.draw + 20];
+                reach_clip_fixture_setter(f, f.cb, f.encoder, f.begin, 0, clip::RESET);
+                reach_clip_fixture_walk(f, &draws);
+                let entries = [(f.begin, ((f.draw + 40 - f.begin) / 4) as u32)];
+                {
+                    let batch = prepare_submission(crate::gpu::GFX, &entries);
+                    if clip_reach_epoch() != 0 { accept_clip_reach(FIXTURE_EPOCH, crate::gpu::GFX, 1, &entries, &batch); }
+                    reach_clip_fixture_consume(&batch, 0, &draws, enabled && viewport_emitted);
+                }
+                let report = reach_clip_fixture_report(f, enabled);
+                assert_eq!(e1_counts(&report, "NPASS PACKET_MATCH ", &["matched", "handed_over"]), [1, 2]);
+                let clip = e1_counts(&report, "NPASS PACKET_FIELD label=K2 field=raster.depth_clip ",
+                    &["equal", "different", "not_readable"]);
+                if enabled {
+                    assert_eq!(clip, [2, 0, 0]);
+                    assert_eq!(e1_counts(&report, "NPASS CLIP_REACH ", &["local", "inherited", "missing", "equal", "different"]),
+                        [0, 2, 0, 2, 0]);
+                    assert!(report.contains("inherited_source=game_reaching_setter"));
+                } else {
+                    assert_eq!(clip, [0, 0, 2]);
+                    assert!(!clip::reach::fixture_initialized());
+                    assert!(!report.contains("NPASS CLIP_REACH "));
+                }
+                stop();
+                f.put(f.cb + 16, &f.draw.to_le_bytes());
+            }
+        });
+    }
+
+    #[test]
+    fn lane_7b_reaching_clip_orders_predecessor_before_reversed_walk_completion() {
+        e1_test("lane_7b_reaching_clip_orders_predecessor_before_reversed_walk_completion", |f| {
+            reach_clip_fixture_arm(f, true, true);
+            let earlier = f.draw;
+            let later = f.draw + 20;
+            reach_clip_fixture_walk(f, &[later]);
+            reach_clip_fixture_walk(f, &[earlier]);
+            f.put(f.cb + 16, &(later + 20).to_le_bytes());
+            let (cb, encoder, begin, end) = (f.base + 0x9a00, f.base + 0x9d00, f.base + 0xa000, f.base + 0xb000);
+            f.put(cb, &begin.to_le_bytes());
+            f.put(cb + 8, &end.to_le_bytes());
+            f.put(cb + 16, &(begin + 16).to_le_bytes());
+            let data_cb = f.base + 0x9e00;
+            f.put(cb + 0x200, &data_cb.to_le_bytes());
+            f.put(data_cb, &(f.base + 0xc000).to_le_bytes());
+            f.put(data_cb + 8, &(f.base + 0xd000).to_le_bytes());
+            clip_reach_construct(FIXTURE_EPOCH, cb, begin, end);
+            reach_clip_fixture_setter(f, cb, encoder, begin, 0, clip::RESET);
+            let entries = [(begin, 4), (f.begin, ((later + 20 - f.begin) / 4) as u32)];
+            {
+                let batch = prepare_submission(crate::gpu::GFX, &entries);
+                accept_clip_reach(FIXTURE_EPOCH, crate::gpu::GFX, 1, &entries, &batch);
+                reach_clip_fixture_consume(&batch, 1, &[later, earlier], true);
+            }
+            let report = reach_clip_fixture_report(f, true);
+            assert_eq!(e1_counts(&report, "NPASS PACKET_MATCH ", &["matched", "handed_over"]), [2, 2]);
+            assert_eq!(e1_counts(&report, "NPASS CLIP_REACH ", &["inherited", "missing", "equal"]), [2, 0, 2]);
+        });
+    }
+
+    #[test]
+    fn lane_7b_reaching_clip_refuses_reused_generation_and_midwalk_window() {
+        e1_test("lane_7b_reaching_clip_refuses_reused_generation_and_midwalk_window", |f| {
+            for stale in [true, false] {
+                f.put(f.cb + 16, &f.draw.to_le_bytes());
+                reach_clip_fixture_arm(f, true, true);
+                reach_clip_fixture_setter(f, f.cb, f.encoder, f.begin, 0, clip::RESET);
+                f.open(Memory::fixture(&|at, bytes| f.copy(at, bytes)));
+                f.emit(f.draw, 0);
+                if !stale {
+                    // The helper appends to the earlier block between the two recordings.
+                    reach_clip_fixture_setter(f, f.cb, f.encoder, f.begin, 1, clip::OPEN);
+                    reach_clip_fixture_setter(f, f.cb, f.encoder, f.begin, 2, clip::CLOSE);
+                }
+                f.emit(f.draw + 20, 1);
+                f.exit();
+                if stale {
+                    clip_reach_construct(FIXTURE_EPOCH, f.cb, f.begin, f.copy_u64(f.cb + 8));
+                    reach_clip_fixture_setter(f, f.cb, f.encoder, f.begin, 0, clip::RESET);
+                }
+                let entries = [(f.begin, ((f.draw + 40 - f.begin) / 4) as u32)];
+                {
+                    let batch = prepare_submission(crate::gpu::GFX, &entries);
+                    accept_clip_reach(FIXTURE_EPOCH, crate::gpu::GFX, 1, &entries, &batch);
+                    reach_clip_fixture_consume(&batch, 0, &[f.draw, f.draw + 20], false);
+                }
+                let report = reach_clip_fixture_report(f, true);
+                let reason = if stale { "stale_generation" } else { "changed_in_walk" };
+                assert_eq!(e1_counts(&report, "NPASS CLIP_REACH ", &[&format!("missing_{reason}"), "equal"]), [2, 0]);
+                assert!(report.contains(&format!("first_reason={reason}")));
+                assert_eq!(e1_counts(&report, "NPASS PACKET_MATCH ", &["matched", "handed_over"]), [1, 2]);
+                stop();
+            }
+        });
+    }
 
     // Same fixture and row order as the native_pass run on chunked trunk 8913afeb.
     const CLIP_CHECK_TRUNK_ROWS: &str = include_str!("packet/clip_check_no_hooks_8913afeb.txt");
@@ -7564,6 +7832,11 @@ mod tests {
 
     impl E1Fixture {
         fn pool(&self) -> &Pool { POOL.get().unwrap() }
+        fn copy_u64(&self, at: u64) -> u64 {
+            let mut bytes = [0; 8];
+            self.copy(at, &mut bytes).unwrap();
+            u64::from_le_bytes(bytes)
+        }
         fn mask(&self) -> u64 { self.base + 0x9600 }
 
         fn copy(&self, at: u64, bytes: &mut [u8]) -> Option<()> {
@@ -8504,7 +8777,7 @@ mod tests {
     fn l2w_lower() -> Lower {
         Lower { at: 1, draw_hint: None, compared: false, operands: None, initiator: None, decoded: None, preset_epoch: 0, preset_draw: None,
             bind: [Bind::Absent; 2], configured_depth: None, viewport: None, scissor: None, clip: None, first: false,
-            compare_clip: true, viewport_proven: true }
+            compare_clip: true, clip_bits: 1, reaching_clip: false, viewport_proven: true }
     }
 
     fn l2w_rendering(depth: Option<ash::vk::Format>) -> DrawEvidence {

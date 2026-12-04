@@ -4850,6 +4850,10 @@ pub(crate) fn submit(queue_id: u32, buffers: Vec<(u64, u32)>, observed: Option<o
     }
     // In queue order (under the queue's lock): the replay keeps each queue's.
     replay::note_submitted(queue_id, &buffers);
+    if queue_id == GFX {
+        let epoch = native_pass::packet::clip_reach_epoch();
+        if epoch != 0 { native_pass::packet::accept_clip_reach(epoch, queue_id, index, &buffers, &packet); }
+    }
     let order = native_pass::span::seal_submission(q.id, index, &buffers, order_attempt);
     let native = native.and_then(|(entries, mut spans)| {
         native_pass::span::finalize_submission(&mut spans);

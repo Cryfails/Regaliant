@@ -23,6 +23,10 @@ mod defer;
 // (Translated modules kept on disk across runs and builds, NATIVE-DESIGN.md 8.1.)
 pub mod trcache;
 pub use guard::{GUARD_DISPATCH, GUARD_DRAW};
+
+/// Called first on the executor's own threads (the submission thread, the recording worker): its
+/// user's placement of them (the runtime's `thread::pin_native`, `DS_NATIVE_AFFINITY`).
+pub static THREAD_START: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
 pub use share::{share_usage, SlotHandle, SHARE_SLOTS};
 pub use gfx::{build_gfx, BuiltGfx, DrawArgs, DynState, GfxDesc, GfxPipe, Targets, JOIN_EXAMPLE, JOIN_WHY};
 pub use images::{block_of, ImageArena, ImageDesc, NImage};
@@ -502,6 +506,9 @@ impl Submitter {
         let thread = std::thread::Builder::new()
             .name("native-submit".into())
             .spawn(move || {
+                if let Some(f) = THREAD_START.get() {
+                    f();
+                }
                 // (The recording worker's results once handed over, and those taken ahead of their
                 // submission.)
                 let mut results: Option<std::sync::mpsc::Receiver<(u64, Result<Vec<vk::CommandBuffer>, String>)>> = None;
@@ -927,6 +934,9 @@ impl RecWorker {
         let thread = std::thread::Builder::new()
             .name("native-record".into())
             .spawn(move || {
+                if let Some(f) = THREAD_START.get() {
+                    f();
+                }
                 let d = ctx.device.clone();
                 // (By lane: lane 0's pool, lane 1's once made.)
                 let mut pools = [pool, vk::CommandPool::null()];

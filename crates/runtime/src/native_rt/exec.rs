@@ -2310,6 +2310,7 @@ fn look_ahead(ranges: &[(u64, u64)], stamp: u64) {
 /// Windows armed (`arm_on`, the executor's), under way elsewhere or looked at after the stamp are
 /// passed over; it never waits for the executor.
 fn look_thread(rx: std::sync::mpsc::Receiver<(Vec<(u64, u64)>, u64)>) {
+    crate::thread::pin_native();
     LOOK_TID.store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }, Ordering::Relaxed);
     let l = looks();
     let sh = look_shift();
@@ -5570,6 +5571,7 @@ impl Front {
     }
 
     pub fn new() -> Front {
+        let _ = ::native::exec::THREAD_START.set(crate::thread::pin_native);
         let (tx, rx) = sync_channel::<Msg>(4096);
         std::thread::Builder::new()
             .name("native-exec".into())
@@ -13291,6 +13293,7 @@ impl Run {
         if self.grave_tx.is_none() {
             let (tx, rx) = std::sync::mpsc::channel::<Vec<std::sync::Arc<super::shadow::PreRec>>>();
             let made = std::thread::Builder::new().name("native-grave".into()).spawn(move || {
+                crate::thread::pin_native();
                 while let Ok(b) = rx.recv() {
                     drop(b);
                 }

@@ -188,12 +188,26 @@ pub fn enter(t: &'static GuestThread) {
     }
 }
 
-/// `DS_NATIVE_AFFINITY=<hex mask>` (diagnosis): the native renderer's own threads (the walk, the
-/// pre-walk, the executor and its guest thread) on the logical CPUs of the mask, e.g. those of
-/// one L3 cache, so that the guest memory and records they hand each other stay in one cache.
+/// The native renderer's own threads (the pre-walk, the records' thread, the walk, the executor, its
+/// guest, look, grave and texture refresh threads, the submission thread and the recording worker)
+/// on the front end's logical CPUs (`gpu::tune::cp_cpus`, by default one last-level cache's where
+/// a PC has several, `gpu::prio::auto_cpus`; the title's threads on the rest), so that the guest
+/// memory and records they hand each other stay in one cache: on this Ryzen 9 5900X the level load
+/// +3.8% and the turn +3.5%, the chain ~1 ms shorter (NATIVE-FINDINGS.md 2026-12-04 morning).
+/// `DS_NATIVE_AFFINITY=<hex mask>` another mask, `0` none.
 pub fn pin_native() {
     static MASK: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let m = *MASK.get_or_init(|| std::env::var("DS_NATIVE_AFFINITY").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(0));
+    let m = *MASK.get_or_init(|| {
+        let m = match std::env::var("DS_NATIVE_AFFINITY") {
+            Ok(v) => u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).unwrap_or(0),
+            Err(_) => match crate::gpu::tune::cp_cpus() {
+                crate::gpu::prio::CPUS_AUTO => crate::gpu::prio::auto_cpus(),
+                m => m,
+            },
+        };
+        crate::info!("native: the native renderer's threads on logical CPUs {m:#x} (0: all; DS_NATIVE_AFFINITY=<hex mask> another, 0 none)");
+        m
+    });
     if m != 0 {
         set_cpus(unsafe { windows_sys::Win32::System::Threading::GetCurrentThread() }, m);
     }

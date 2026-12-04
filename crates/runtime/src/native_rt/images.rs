@@ -2448,6 +2448,7 @@ impl Reg {
                     std::thread::Builder::new()
                         .name("native-retex".into())
                         .spawn(move || {
+                            crate::thread::pin_native();
                             while let Ok((list, frame)) = rx.recv() {
                                 retex_ask(&list, frame);
                             }

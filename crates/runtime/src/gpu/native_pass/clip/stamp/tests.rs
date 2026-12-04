@@ -968,6 +968,36 @@ fn fold_on(queue: u32, sequence: u64, entries: &[(u64, u32)]) -> Vec<Resolved> {
 const COMPUTE: u32 = GFX - 1;
 
 #[test]
+fn stamp_compute_apply_overlapping_rearm_keeps_new_timer_zero() {
+    fn wait_until(ready: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !ready() {
+            assert!(std::time::Instant::now() < deadline, "timed out arranging overlapping arms");
+            std::thread::yield_now();
+        }
+    }
+
+    rig(|rig| {
+        let cb = rig.cb(0);
+        cb.raw(&write_data(rig.base + 0x800));
+        let compute = prepare(COMPUTE, &[cb.entry()]);
+        count_draw(Err(StampRefusal::Unapplied));
+        std::thread::scope(|scope| {
+            // Hold the old apply in note_unlisted, after admission and inside FOLD.
+            let hold = LIVE_UNLISTED.read();
+            scope.spawn(|| apply(1, &compute, &Default::default()));
+            wait_until(|| LIVE_UNLISTED.try_read().is_none());
+            scope.spawn(|| arm(E + 1, true));
+            wait_until(|| UNSTAMPED[StampRefusal::Unapplied as usize].load(Relaxed) == 0);
+            drop(hold);
+        });
+        let mut out = String::new();
+        render(&mut out, "K2", Some(6), E + 1, 1);
+        assert!(out.ends_with(" compute_apply_us=0.0 compute_apply_us_per_flip=0.000\n"), "{out}");
+    });
+}
+
+#[test]
 fn stamp_disjoint_submit_timers() {
     rig(|rig| {
         let timings = || {

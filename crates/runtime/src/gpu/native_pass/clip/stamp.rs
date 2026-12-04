@@ -638,10 +638,11 @@ const REACH_TICKS: usize = 37;
 const DIAG_EQUAL: usize = 38;
 const DIAG_DIFFER: usize = 39;
 const COMPUTE_BLIND_TICKS: usize = 40;
-const COMPUTE_APPLY_TICKS: usize = 41;
-const COUNTERS: usize = 42;
+const COUNTERS: usize = 41;
 
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
+// Reset and charge under FOLD so an admitted compute apply cannot charge the next arm.
+static COMPUTE_APPLY_TICKS: AtomicU64 = AtomicU64::new(0);
 static UNSTAMPED: [AtomicU64; StampRefusal::ALL.len()] = [const { AtomicU64::new(0) }; StampRefusal::ALL.len()];
 
 fn bump(counter: usize, by: u64) {
@@ -673,6 +674,7 @@ pub(in crate::gpu::native_pass) fn arm(epoch: u64, ready: bool) {
     // Every apply takes this lock after it saw the epoch, so none runs between the new epoch and the seeds below.
     let mut fold = FOLD.lock();
     *fold = Fold::new();
+    COMPUTE_APPLY_TICKS.store(0, Relaxed);
     *LIVE_UNLISTED.write() = None;
     LOST.store(false, Relaxed);
     AUDIT.store(false, Relaxed);
@@ -2416,8 +2418,7 @@ pub(in crate::gpu) fn apply(sequence: u64, prepared: &Prepared, batch: &crate::g
     match admit(&mut fold, sequence, prepared) {
         Admission::Skipped => return,
         Admission::Compute => {
-            drop(fold);
-            bump(COMPUTE_APPLY_TICKS, flightrec::now().saturating_sub(lock_start));
+            COMPUTE_APPLY_TICKS.fetch_add(flightrec::now().saturating_sub(lock_start), Relaxed);
             return;
         }
         Admission::Graphics => {}
@@ -2777,7 +2778,7 @@ pub(in crate::gpu::native_pass) fn render(out: &mut String, label: &str, view: O
         ("blind", gfx_shadow.saturating_add(compute_blind)), ("chain", count(CHAIN_TICKS)),
         ("draw_recheck", count(DRAW_TICKS)), ("shader_reach", count(REACH_TICKS)),
         ("compute_blind", compute_blind), ("gfx_shadow", gfx_shadow),
-        ("submit_total", prepare.saturating_add(compute_blind)), ("compute_apply", count(COMPUTE_APPLY_TICKS)),
+        ("submit_total", prepare.saturating_add(compute_blind)), ("compute_apply", COMPUTE_APPLY_TICKS.load(Relaxed)),
     ] {
         let micros = ticks as f64 * 1e6 / hz;
         let _ = write!(out, " {name}_us={micros:.1}");

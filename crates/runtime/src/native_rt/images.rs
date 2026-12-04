@@ -2244,7 +2244,11 @@ impl Reg {
                 self.stats.now_bytes += b;
                 self.stats.now_us += t0.elapsed().as_micros() as u64;
                 self.unfilled.remove(key);
-                if self.stats.now_fills <= 8 {
+                // (And those of 50 ms or more, the first 40: the level's first frame filled one for
+                // 120-337 ms, runs -053005 and -053136.)
+                static SLOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let slow = t0.elapsed() >= std::time::Duration::from_millis(50) && SLOW.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40;
+                if self.stats.now_fills <= 8 || slow {
                     crate::info!("native exec: new image {:#x} {}x{}x{} {:?} ({} levels) filled from main's cache at its first use ({} KiB, {:.2} ms)", key.base, key.width, key.height, key.layers, key.format, key.levels, b >> 10, t0.elapsed().as_secs_f64() * 1e3);
                 }
                 true
@@ -2535,7 +2539,9 @@ impl Reg {
                     self.stats.refills += 1;
                     self.stats.refill_bytes += b;
                     self.stats.refill_us += t0.elapsed().as_micros() as u64;
-                    if self.stats.refills <= 8 {
+                    static SLOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    let slow = t0.elapsed() >= std::time::Duration::from_millis(50) && SLOW.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40;
+                    if self.stats.refills <= 8 || slow {
                         // (Tiny images: their bytes now, main's.)
                         let bytes = if b <= 64 { crate::gpu::images::with(|im| im.read_level_for(k, 0, 0, 1)).map_or(String::new(), |(d, _)| format!("; main's bytes now {:02x?}", &d[..d.len().min(16)])) } else { String::new() };
                         crate::info!("native exec: image {:#x} {}x{}x{} {:?} filled again: main wrote its texels again (its sequence {before:?} -> {seq}, {} KiB, {:.2} ms{bytes})", k.base, k.width, k.height, k.layers, k.format, b >> 10, t0.elapsed().as_secs_f64() * 1e3);

@@ -1642,6 +1642,7 @@ mod tests {
     use crate::gpu::native_pass::direct::{
         part::{self, ClearState, Identity, Preflight},
         record::{Family, SHADOW_WALK},
+        store::kinds::{BUFFER_STORE, StoreKinds},
     };
 
     const TAG: Tag = Tag { slot: 7, serial: 4, recording: 3 };
@@ -3094,14 +3095,22 @@ mod tests {
     fn stage(descriptors: u16, dwords: u16, user_mask: u32) -> lowering::LoweredStage {
         lowering::LoweredStage {
             code_hash: 1, dwords, sgpr_pc: 0, sgpr_binding: 0, user_count: 3, user_mask, words: Box::default(), pointers: Box::default(),
-            resources: Box::default(), descriptors, write_slots: Some(0), base_instance: None, sgpr_words: Box::default(), reads: 0,
+            resources: Box::default(), descriptors, write_slots: Some(0), bound_slots: Some(0), base_instance: None,
+            stores: Some(StoreKinds(0)), sgpr_words: Box::default(), reads: 0,
         }
+    }
+
+    fn fixture_writes(vertex: u64, pixel: u64) -> lowering::PairWrites {
+        lowering::PairWrites { write_bits: [vertex, pixel, 0, 0, 0, 0], no_address_stores: [true; 2] }
     }
 
     /// A pair of three descriptors (the SGPR descriptor and two bindings) and 31 dwords in its vertex stage, and two descriptors and
     /// 9 dwords in its pixel stage.
     fn lowered() -> lowering::Lowered {
-        lowering::Lowered { vertex: stage(3, 31, 0b011), pixel: Some((stage(2, 9, 0), 0x40)), writes_resource: false }
+        lowering::Lowered {
+            vertex: stage(3, 31, 0b011), pixel: Some((stage(2, 9, 0), 0x40)), writes_resource: false,
+            writes: Some(fixture_writes(0, 0)),
+        }
     }
 
     fn receipt(slot: u16, version: u16) -> StageReceipt {
@@ -3366,16 +3375,30 @@ mod tests {
             stage.user_count = user_count;
             stage
         };
+        let buffer_stores = Some(StoreKinds(BUFFER_STORE));
+        let no_writes = Some(fixture_writes(0, 0));
         let lows = LOWS.get_or_init(|| [
-            lowering::Lowered { vertex: vertex(1, 0b011), pixel: None, writes_resource: false },
-            lowering::Lowered { vertex: vertex(2, 0b111), pixel: None, writes_resource: false },
-            lowering::Lowered { vertex: vertex(1, 0b011), pixel: Some((stage(0, 4, 0), 0x40)), writes_resource: false },
+            lowering::Lowered { vertex: vertex(1, 0b011), pixel: None, writes_resource: false, writes: no_writes },
+            lowering::Lowered { vertex: vertex(2, 0b111), pixel: None, writes_resource: false, writes: no_writes },
+            lowering::Lowered {
+                vertex: vertex(1, 0b011), pixel: Some((stage(0, 4, 0), 0x40)), writes_resource: false, writes: no_writes,
+            },
             // 3 writes slots 0 and 2 in the vertex stage and slot 1 in the pixel stage; 4 has a vertex stage with unknown write slots.
             lowering::Lowered {
-                vertex: lowering::LoweredStage { write_slots: Some(0b101), ..vertex(1, 0b011) },
-                pixel: Some((lowering::LoweredStage { write_slots: Some(0b10), ..stage(0, 4, 0) }, 0x40)), writes_resource: true,
+                vertex: lowering::LoweredStage {
+                    write_slots: Some(0b101), bound_slots: Some(0b101), stores: buffer_stores, ..vertex(1, 0b011)
+                },
+                pixel: Some((lowering::LoweredStage {
+                    write_slots: Some(0b10), bound_slots: Some(0b10), stores: buffer_stores, ..stage(0, 4, 0)
+                }, 0x40)),
+                writes_resource: true, writes: Some(fixture_writes(0b101, 0b10)),
             },
-            lowering::Lowered { vertex: lowering::LoweredStage { write_slots: None, ..vertex(1, 0b011) }, pixel: None, writes_resource: true },
+            lowering::Lowered {
+                vertex: lowering::LoweredStage {
+                    write_slots: None, bound_slots: None, stores: buffer_stores, ..vertex(1, 0b011)
+                },
+                pixel: None, writes_resource: true, writes: None,
+            },
         ]);
         lows.get(usize::from(handle)).map(Ok)
     }

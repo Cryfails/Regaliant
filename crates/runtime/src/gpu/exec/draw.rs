@@ -15,7 +15,7 @@ use crate::gpu::native_pass::rres_w2::route as w2_route;
 use crate::gpu::native_pass::oldcore::{self as old, Path as OldPath, Segment as OldSegment};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::AtomicU32;
-use crate::gpu::native_pass::direct::part::{Claimed, DsFacts, DsRegs, Identity, NativeUses, Refusal, Stopped, ds_decision};
+use crate::gpu::native_pass::direct::part::{Claimed, DsFacts, DsRegs, Identity, NativeUses, OLD_FIXED, RasterFacts, RasterRegs, Refusal, Stopped, claim_ds, depth_clamp_of, native_scissor, old_fixed_infos, scissor_of, topology_of, viewport_of};
 
 pub static DRAWN: AtomicU64 = AtomicU64::new(0);
 
@@ -724,34 +724,6 @@ fn blend_op(f: u32) -> vk::BlendOp {
     }
 }
 
-/// DB_DEPTH_CONTROL ZFUNC / STENCILFUNC.
-fn compare_op(f: u32) -> vk::CompareOp {
-    match f & 7 {
-        0 => vk::CompareOp::NEVER,
-        1 => vk::CompareOp::LESS,
-        2 => vk::CompareOp::EQUAL,
-        3 => vk::CompareOp::LESS_OR_EQUAL,
-        4 => vk::CompareOp::GREATER,
-        5 => vk::CompareOp::NOT_EQUAL,
-        6 => vk::CompareOp::GREATER_OR_EQUAL,
-        _ => vk::CompareOp::ALWAYS,
-    }
-}
-
-/// DB_STENCIL_CONTROL operation (ONES/logic ops approximated).
-fn stencil_op(op: u32) -> vk::StencilOp {
-    match op & 0xF {
-        1 => vk::StencilOp::ZERO,
-        3 | 4 => vk::StencilOp::REPLACE,
-        5 => vk::StencilOp::INCREMENT_AND_CLAMP,
-        6 => vk::StencilOp::DECREMENT_AND_CLAMP,
-        7 => vk::StencilOp::INVERT,
-        8 => vk::StencilOp::INCREMENT_AND_WRAP,
-        9 => vk::StencilOp::DECREMENT_AND_WRAP,
-        _ => vk::StencilOp::KEEP,
-    }
-}
-
 /// Draws with a stencil state Vulkan's cannot reproduce, by kind: [the
 /// pixel shader exports the test value (DB_SHADER_CONTROL bit 1) and a
 /// compare function or REPLACE_TEST op uses it, it exports the op value
@@ -1079,6 +1051,12 @@ fn trace_ps_binding(p: &Prepared, b: &Bound, note: Option<([u64; 3], bool)>, a: 
     );
 }
 
+/// A diagnosis tune that changes what the old draw records is on (`DS_DEPTH_EQUAL_BIAS`, or a `tiny` list): the native part's
+/// State is not what the old draw would record, so it refuses `diag_tune_active` (C2W.27).
+pub(in crate::gpu) fn state_tunes_active() -> bool {
+    equal_bias().is_some() || TINY_ANY.load(Ordering::Relaxed)
+}
+
 fn equal_bias() -> Option<f32> {
     static INIT: std::sync::Once = std::sync::Once::new();
     INIT.call_once(|| {
@@ -1190,19 +1168,10 @@ pub(crate) fn depth_surface(cp: &Cp) -> Option<Surface> {
 /// Intersection of the enabled scissors (screen, window, generic, viewport 0),
 /// clipped to the render area. Empty (unprogrammed) scissors are ignored.
 fn scissor(cp: &Cp, area: (u32, u32)) -> (i32, i32, i32, i32) {
-    let mut s = (0i32, 0i32, area.0 as i32, area.1 as i32);
+    // (C2W.27: `scissor_of` is the one intersection, shared with the native part's State; the viewport-0 scissor is read only when it counts.)
     let vport = ctx_reg(cp, 0x28A48) & 2 != 0;
-    for (tl, br, bits) in [(0x28030, 0x28034, 0xFFFF), (0x28204, 0x28208, 0x7FFF), (0x28240, 0x28244, 0x7FFF), (0x28250, 0x28254, 0x7FFF)] {
-        if tl == 0x28250 && !vport {
-            continue;
-        }
-        let (a, b) = (ctx_reg(cp, tl), ctx_reg(cp, br));
-        let (x0, y0, x1, y1) = ((a & bits) as i32, ((a >> 16) & bits) as i32, (b & bits) as i32, ((b >> 16) & bits) as i32);
-        if x1 > x0 && y1 > y0 {
-            s = (s.0.max(x0), s.1.max(y0), s.2.min(x1), s.3.min(y1));
-        }
-    }
-    s
+    let rect = |tl: u32, br: u32| (ctx_reg(cp, tl), ctx_reg(cp, br));
+    scissor_of([rect(0x28030, 0x28034), rect(0x28204, 0x28208), rect(0x28240, 0x28244), if vport { rect(0x28250, 0x28254) } else { (0, 0) }], vport, area)
 }
 
 thread_local! {
@@ -1455,7 +1424,7 @@ fn gfx_key_ahead(g: &GfxRegs, vs: &Prepared, ps: Option<&Prepared>) -> Option<(G
             masks,
             depth: depth.map(|d| d.as_raw()).unwrap_or(vk::Format::UNDEFINED.as_raw()),
             topology_class: class,
-            depth_clamp: g.clip & (3 << 26) != 0,
+            depth_clamp: depth_clamp_of(g.clip),
         },
     );
     let push_mode = match ps {
@@ -1989,13 +1958,12 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
         };
         let ia = vk::PipelineInputAssemblyStateCreateInfo::default().topology(topo);
         let vps = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
-        let rs = vk::PipelineRasterizationStateCreateInfo::default().depth_clamp_enable(key.depth_clamp).polygon_mode(vk::PolygonMode::FILL).line_width(1.0);
-        let ms = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
-        let ds = vk::PipelineDepthStencilStateCreateInfo::default();
+        // (C2W.27: the create infos that bake what `emit::State` sets dynamically, `old_fixed_infos`, pinned by a test.)
+        let (rs, ms, ds, cb) = old_fixed_infos(key.depth_clamp);
         let n = key.colors.iter().rposition(|&f| f != vk::Format::UNDEFINED.as_raw()).map(|i| i + 1).unwrap_or(0);
         let formats: Vec<vk::Format> = key.colors[..n].iter().map(|&f| vk::Format::from_raw(f)).collect();
         let atts: Vec<_> = (0..n).map(|i| resolved_blend(key, i)).collect();
-        let cb = vk::PipelineColorBlendStateCreateInfo::default().attachments(&atts);
+        let cb = cb.attachments(&atts);
         let dyns = [
             vk::DynamicState::VIEWPORT,
             vk::DynamicState::SCISSOR,
@@ -3017,15 +2985,25 @@ impl Exec {
     /// depth image that needs growth stays the old path's (no flush here), and then the target's
     /// own refusals. A target the image cache cannot give is the last refusal, and only then is it
     /// reported. Then the old `ensure_rendering` takes the instance.
+    ///
+    /// C2W.27: the decisions are made from the sealed values in `uses.sealed` (the sealed depth and stencil controls, the
+    /// pass extent); the CP's registers are only counted witnesses (`counts::note_claim_witness`) that refuse by name and
+    /// never supply a value. A claim with no sealed values refuses `depth_control_uncompared`. The depth surface itself (the
+    /// image the registers name) has no sealed twin: its registers still pick the target image, and its size and aspects
+    /// are held against the sealed ones.
     pub(in crate::gpu) fn claim_native_rendering(&mut self, cp: &Cp, uses: &NativeUses<'_>, writes: [bool; 2]) -> Result<Claimed, Stopped> {
+        use crate::gpu::native_pass::direct::counts::note_claim_witness as witnessed;
         crate::gpu::native_pass::direct::counts::legacy_key();
         let refuse = |why| Err(Stopped::Refused(why));
+        let Some(sealed) = uses.sealed else { return refuse(Refusal::PresetUnavailable) };
         let reg = |r: u32| ctx_reg(cp, r);
-        // No colour target: the live colour registers of the old body give none.
+        // No colour target: the live colour registers of the old body give none (a witness: the part has no colour by construction).
         let cb_mode = (reg(0x28808) >> 4) & 7;
         if cb_mode > 1 || (cb_mode == 1 && reg(0x28238) & reg(0x2823C) != 0 && reg(0x28714) != 0) {
+            witnessed(false);
             return refuse(Refusal::Target);
         }
+        witnessed(true);
         let Some(dsurf) = depth_surface(cp) else { return refuse(Refusal::Target) };
         let regs = DsRegs {
             depth_aspect: images::aspects(dsurf.format).contains(vk::ImageAspectFlags::DEPTH),
@@ -3035,8 +3013,11 @@ impl Exec {
             export_tune: super::super::tune::stencil_export() == 1,
         };
         // A clear is a substitute draw, no test is no target, no write is the old body's "no effect",
-        // marks that differ from the part's are not its draw, and a tuned stencil word is the old body's.
-        if let Err(why) = ds_decision(&regs, writes) { return refuse(why); }
+        // marks that differ from the part's are not its draw, and a tuned stencil word is the old body's:
+        // `claim_ds` decides from the sealed registers and holds the live ones to the same draw.
+        let verdict = claim_ds(&sealed.ds, &regs, writes);
+        witnessed(verdict.is_ok());
+        if let Err(why) = verdict { return refuse(why); }
         // The old path grows a depth image (it flushes the batch first); a native draw leaves that to it.
         if images::depth_to_grow(dsurf.base, dsurf.width, dsurf.height, dsurf.format, dsurf.layers).is_some() {
             return refuse(Refusal::Target);
@@ -3050,7 +3031,14 @@ impl Exec {
         };
         if uses.sampled.contains(&depth.image) { return refuse(Refusal::TargetSampled); }
         let area = (depth.width, depth.height);
-        let (x0, y0, x1, y1) = scissor(cp, area);
+        // The target is the sealed pass extent, and the scissor is the sealed one (the part's pass programs none: the whole
+        // extent, `native_scissor`); the live scissor registers must give the same rectangle.
+        witnessed(area == sealed.extent);
+        if area != sealed.extent { return refuse(Refusal::Target); }
+        let (x0, y0, x1, y1) = native_scissor(sealed.extent);
+        let live_scissor = scissor(cp, area);
+        witnessed(live_scissor == (x0, y0, x1, y1));
+        if live_scissor != (x0, y0, x1, y1) { return refuse(Refusal::Viewport); }
         if x1 <= x0 || y1 <= y0 { return refuse(Refusal::Target); }
         // A fast clear, reload or block copy pending on the attachment: the old body resolves it,
         // a native draw leaves the part old (its textures' share is P3's, by `ClearState`).
@@ -3346,16 +3334,9 @@ impl Exec {
             return Err("vertex shader on the skip list (diagnosis)".into());
         }
         let prim = cp.reg(Space::Uc, 0x242) & 0x3F;
-        let (topology, class, rect) = match prim {
-            1 => (vk::PrimitiveTopology::POINT_LIST, 0u8, false),
-            2 => (vk::PrimitiveTopology::LINE_LIST, 1, false),
-            3 => (vk::PrimitiveTopology::LINE_STRIP, 1, false),
-            4 => (vk::PrimitiveTopology::TRIANGLE_LIST, 2, false),
-            5 => (vk::PrimitiveTopology::TRIANGLE_FAN, 2, false),
-            6 => (vk::PrimitiveTopology::TRIANGLE_STRIP, 2, false),
-            // Agc rect list (7, see PROVENANCE) and the hardware RECTLIST.
-            7 | 0x11 => (vk::PrimitiveTopology::TRIANGLE_LIST, 2, true),
-            p => return Err(format!("primitive type {p:#x} not supported (draw skipped)")),
+        // (C2W.27: `topology_of` is the one primitive type table, shared with the native part's State.)
+        let Some((topology, class, rect)) = topology_of(prim) else {
+            return Err(format!("primitive type {prim:#x} not supported (draw skipped)"));
         };
         let aa = reg(0x28BE0);
         if aa & 7 != 0 {
@@ -4088,7 +4069,7 @@ impl Exec {
                     return Ok(false);
                 }
                 // Pipeline.
-                let depth_clamp = clip & (3 << 26) != 0;
+                let depth_clamp = depth_clamp_of(clip);
                 let mut key = GfxKey::from_state(
                     GfxStageKey { translation: vs.tr.key, io_mask: vs.tr.out.param_mask },
                     ps.as_ref().map(|p| GfxStageKey { translation: p.tr.key, io_mask: p.tr.out.in_mask }),
@@ -4545,13 +4526,15 @@ impl Exec {
         // Viewport 0 (PA_CL_VPORT_*): the hardware window transform maps
         // directly onto a Vulkan viewport (negative height for a flipped Y).
         let vte = reg(0x28818);
-        let (xs, xo, ys, yo, zs, zo) = (f32r(reg(0x2843C)), f32r(reg(0x28440)), f32r(reg(0x28444)), f32r(reg(0x28448)), f32r(reg(0x2844C)), f32r(reg(0x28450)));
-        let vp = if vte & 0x3F == 0x3F && xs != 0.0 && ys != 0.0 {
-            vk::Viewport { x: xo - xs, y: yo - ys, width: 2.0 * xs, height: 2.0 * ys, min_depth: zo.clamp(0.0, 1.0), max_depth: (zo + zs).clamp(0.0, 1.0) }
-        } else {
+        let console = [reg(0x2843C), reg(0x28440), reg(0x28444), reg(0x28448), reg(0x2844C), reg(0x28450)];
+        let (xs, xo, ys, yo, zs, zo) = (f32r(console[0]), f32r(console[1]), f32r(console[2]), f32r(console[3]), f32r(console[4]), f32r(console[5]));
+        // (C2W.27: `viewport_of` is the one viewport rule, shared with the native part's State.)
+        let (viewport_words, approximated) = viewport_of(vte, console, area);
+        if approximated {
             self.report(format!("PA_CL_VTE_CNTL {vte:#x} (viewport transform disabled) approximated"));
-            vk::Viewport { x: 0.0, y: 0.0, width: area.0 as f32, height: area.1 as f32, min_depth: 0.0, max_depth: 1.0 }
-        };
+        }
+        let [vx, vy, vw, vh, vmin, vmax] = viewport_words.map(f32::from_bits);
+        let vp = vk::Viewport { x: vx, y: vy, width: vw, height: vh, min_depth: vmin, max_depth: vmax };
         if draw_traces() && (trace_ps_addrs().contains(&vs.addr) || trace_bin_match(vs.addr)) {
             crate::info!(
                 "trace vs {:#x} viewport at flip {}: {:?} xs {xs} xo {xo} ys {ys} yo {yo} zs {zs} zo {zo} vte {vte:#x} clip {:#x} zmin/zmax {}/{} depth ctl {:#x}",
@@ -4639,29 +4622,28 @@ impl Exec {
                     }
                 }
                 let mode = reg(0x28814);
-                let mut cull = vk::CullModeFlags::NONE;
-                if mode & 1 != 0 && !rect {
-                    cull |= vk::CullModeFlags::FRONT;
-                }
-                if mode & 2 != 0 && !rect {
-                    cull |= vk::CullModeFlags::BACK;
-                }
+                // The raster, depth compare, stencil and polygon offset state (C2W.27: `RasterRegs::facts`, the one decision the native
+                // part's State shares, pinned by a golden table): computed here from the registers, recorded below through the same slots.
+                let poly_offset = mode & (3 << 11) != 0;
+                let RasterFacts { cull, front, restart, zop, stencil: [front_face, back_face], bias_on, bias } = (RasterRegs {
+                    mode, rect, prim, indexed: a.index.is_some(), restart_word: reg(0x28A94), dctl, sctl, z_test, z_write, refm, refm_bf,
+                    poly: if poly_offset { [reg(0x28B7C), reg(0x28B80), reg(0x28B84), reg(0x28B88), reg(0x28B8C)] } else { [0; 5] },
+                    depth_clear: reg(0x2802C), eq_bias: equal_bias(),
+                }).facts();
                 if dc.set(0, cull.as_raw() as u64) {
                     c.device.cmd_set_cull_mode(cmd, cull);
                 }
-                let front = if mode & 4 != 0 { vk::FrontFace::CLOCKWISE } else { vk::FrontFace::COUNTER_CLOCKWISE };
                 if dc.set(1, front.as_raw() as u64) {
                     c.device.cmd_set_front_face(cmd, front);
                 }
                 if dc.set(2, topology.as_raw() as u64) {
                     c.device.cmd_set_primitive_topology(cmd, topology);
                 }
-                let restart = reg(0x28A94) & 1 != 0 && matches!(prim, 3 | 5 | 6) && a.index.is_some();
                 if dc.set(3, restart as u64) {
                     c.device.cmd_set_primitive_restart_enable(cmd, restart);
                 }
-                if dc.set(4, 0) {
-                    c.device.cmd_set_rasterizer_discard_enable(cmd, false);
+                if dc.set(4, OLD_FIXED.rasterizer_discard as u64) {
+                    c.device.cmd_set_rasterizer_discard_enable(cmd, OLD_FIXED.rasterizer_discard);
                 }
                 if dc.set(5, z_test as u64) {
                     c.device.cmd_set_depth_test_enable(cmd, z_test);
@@ -4669,91 +4651,54 @@ impl Exec {
                 if dc.set(6, z_write as u64) {
                     c.device.cmd_set_depth_write_enable(cmd, z_write);
                 }
-                // DS_DEPTH_EQUAL_BIAS=<units> (diagnosis): EQUAL tests without
-                // depth writes pass a little in front of the stored depth instead
-                // (reversed Z when the depth clear value is 0); `always`: they
-                // always pass (do the draw's fragments exist at all?).
-                let eq_bias = equal_bias().filter(|_| z_test && !z_write && (dctl >> 4) & 7 == 2);
-                let reversed = f32r(reg(0x2802C)) == 0.0;
-                let zop = match eq_bias {
-                    Some(b) if b.is_infinite() => vk::CompareOp::ALWAYS,
-                    Some(_) => {
-                        if reversed {
-                            vk::CompareOp::GREATER_OR_EQUAL
-                        } else {
-                            vk::CompareOp::LESS_OR_EQUAL
-                        }
-                    }
-                    None => compare_op(dctl >> 4),
-                };
                 if dc.set(7, zop.as_raw() as u64) {
                     c.device.cmd_set_depth_compare_op(cmd, zop);
                 }
-                let eq_bias = eq_bias.filter(|b| b.is_finite());
-                if dc.set(8, 0) {
-                    c.device.cmd_set_depth_bounds_test_enable(cmd, false);
+                if dc.set(8, OLD_FIXED.depth_bounds_test as u64) {
+                    c.device.cmd_set_depth_bounds_test_enable(cmd, OLD_FIXED.depth_bounds_test);
                 }
                 if dc.set(9, s_test as u64) {
                     c.device.cmd_set_stencil_test_enable(cmd, s_test);
                 }
-                let back = dctl & (1 << 7) != 0;
-                let ffunc = compare_op(dctl >> 8);
-                let bfunc = if back { compare_op(dctl >> 20) } else { ffunc };
-                let sop = |w: u32, f: vk::CompareOp| (stencil_op(w), stencil_op(w >> 4), stencil_op(w >> 8), f);
                 let pack = |o: (vk::StencilOp, vk::StencilOp, vk::StencilOp, vk::CompareOp)| (o.0.as_raw() as u64) | (o.1.as_raw() as u64) << 16 | (o.2.as_raw() as u64) << 32 | (o.3.as_raw() as u64) << 48;
-                let fo = sop(sctl, ffunc);
+                let fo = front_face.ops;
                 if dc.set(10, pack(fo)) {
                     c.device.cmd_set_stencil_op(cmd, vk::StencilFaceFlags::FRONT, fo.0, fo.1, fo.2, fo.3);
                 }
-                let bs = if back { sctl >> 12 } else { sctl };
-                let bo = sop(bs, bfunc);
+                let bo = back_face.ops;
                 if dc.set(11, pack(bo)) {
                     c.device.cmd_set_stencil_op(cmd, vk::StencilFaceFlags::BACK, bo.0, bo.1, bo.2, bo.3);
                 }
-                let rb = if back { refm_bf } else { refm };
                 for (slot, face, v) in [
-                    (12, vk::StencilFaceFlags::FRONT, refm & 0xFF),
-                    (13, vk::StencilFaceFlags::BACK, rb & 0xFF),
+                    (12, vk::StencilFaceFlags::FRONT, front_face.reference),
+                    (13, vk::StencilFaceFlags::BACK, back_face.reference),
                 ] {
                     if dc.set(slot, v as u64) {
                         c.device.cmd_set_stencil_reference(cmd, face, v);
                     }
                 }
                 for (slot, face, v) in [
-                    (14, vk::StencilFaceFlags::FRONT, (refm >> 8) & 0xFF),
-                    (15, vk::StencilFaceFlags::BACK, (rb >> 8) & 0xFF),
+                    (14, vk::StencilFaceFlags::FRONT, front_face.compare_mask),
+                    (15, vk::StencilFaceFlags::BACK, back_face.compare_mask),
                 ] {
                     if dc.set(slot, v as u64) {
                         c.device.cmd_set_stencil_compare_mask(cmd, face, v);
                     }
                 }
                 for (slot, face, v) in [
-                    (16, vk::StencilFaceFlags::FRONT, (refm >> 16) & 0xFF),
-                    (17, vk::StencilFaceFlags::BACK, (rb >> 16) & 0xFF),
+                    (16, vk::StencilFaceFlags::FRONT, front_face.write_mask),
+                    (17, vk::StencilFaceFlags::BACK, back_face.write_mask),
                 ] {
                     if dc.set(slot, v as u64) {
                         c.device.cmd_set_stencil_write_mask(cmd, face, v);
                     }
                 }
-                // PA_SU_SC_MODE_CNTL.POLY_OFFSET_FRONT/BACK_ENABLE with
-                // PA_SU_POLY_OFFSET_* (scale in 1/16 units).
-                let poly_offset = mode & (3 << 11) != 0;
-                let bias_on = poly_offset || eq_bias.is_some();
                 if dc.set(18, bias_on as u64) {
                     c.device.cmd_set_depth_bias_enable(cmd, bias_on);
                 }
-                let bias = if let (Some(units), false) = (eq_bias, poly_offset) {
-                    Some((if reversed { units } else { -units }, 0.0, 0.0))
-                } else if poly_offset {
-                    let (sr, or) = if mode & (1 << 11) != 0 { (0x28B80, 0x28B84) } else { (0x28B88, 0x28B8C) };
-                    Some((f32r(reg(or)), f32r(reg(0x28B7C)), f32r(reg(sr)) / 16.0))
-                } else {
-                    None
-                };
-                if let Some((k, clamp, slope)) = bias {
-                    let bw = [k.to_bits(), clamp.to_bits(), slope.to_bits()];
+                if let Some(bw) = bias {
                     if dc.bias != Some(bw) {
-                        c.device.cmd_set_depth_bias(cmd, k, clamp, slope);
+                        c.device.cmd_set_depth_bias(cmd, f32::from_bits(bw[0]), f32::from_bits(bw[1]), f32::from_bits(bw[2]));
                         dc.bias = Some(bw);
                     }
                 }
@@ -4811,7 +4756,7 @@ impl Exec {
                     }
                 }
                 if dc.set(20, 1) {
-                    c.device.cmd_set_line_width(cmd, 1.0);
+                    c.device.cmd_set_line_width(cmd, OLD_FIXED.line_width);
                 }
                 let bc = [reg(0x28414), reg(0x28418), reg(0x2841C), reg(0x28420)];
                 if dc.blend != Some(bc) {

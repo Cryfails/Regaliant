@@ -40,6 +40,8 @@ refusals! {
     RenderingUnavailable => "rendering_claim_unavailable", MemberUnsettled => "settled_different",
     PartMoved => "part_moved", NoDsEffect => "no_ds_effect", DsWritesDiffer => "ds_writes_differ",
     StencilExportWords => "stencil_export_words",
+    RasterWitness => "raster_witness_differs", DiagTune => "diag_tune_active", StateDiffersFromOld => "state_differs_from_old",
+    DepthBoundsEnabled => "depth_bounds_enabled",
     DeferRoomShort => "defer_room_short", RoomUnknownP3 => "room_unknown_p3", RoomBatchChanged => "room_batch_changed",
     RoomCbChanged => "room_cb_changed", RoomRenderingChanged => "room_rendering_changed",
     RoomHandlesChanged => "room_handles_changed", RoomGrew => "room_grew",
@@ -543,6 +545,24 @@ pub(in crate::gpu) struct NativeUses<'a> {
     /// Guest ranges (address, bytes) its draws read through the CP, as the index buffers: an open
     /// CP write that touches one ends the rendering instance first.
     pub reads: &'a [(u64, u64)],
+    /// The sealed values the claim decides from (C2W.27). None: the claim refuses `depth_control_uncompared`.
+    pub sealed: Option<ClaimSealed>,
+}
+
+/// What the native part's claim decides from (C2W.27), all from the walk's sealed records: the depth and stencil registers
+/// (`DsRegs`: aspects from the pass depth format, the preset's controls, the words the part has no sealed decode of as 0) and
+/// the pass extent. The CP's registers are only held against these, by counted witnesses that refuse.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::gpu) struct ClaimSealed {
+    pub ds: DsRegs,
+    pub extent: (u32, u32),
+}
+
+/// The scissor of the native part: the pass programs none, so it is the whole extent (the expectation row 34 of the packet).
+/// The same `scissor_of` as the old draw's, over no rectangles.
+#[inline(always)]
+pub(in crate::gpu) fn native_scissor(extent: (u32, u32)) -> (i32, i32, i32, i32) {
+    scissor_of([(0, 0); 4], false, extent)
 }
 
 /// The rendering instance a part claimed: its identity, and whether the claim began it.
@@ -690,11 +710,370 @@ pub(super) fn root_witness(
 }
 
 pub(super) fn live_witnesses(clip: u32, clamp: u32, shader: (u32, u32), viewport_equal: bool) -> Result<(), Refusal> {
-    if clip >> 26 & 3 != 1 { return Err(Refusal::DepthClip); }
+    // Bits 27:26 are 0b01 and the kill bit (22) is clear: the old body skips a draw with the kill bit set (C2W.27).
+    if !clip_witness(clip) { return Err(Refusal::DepthClip); }
     if !viewport_equal { return Err(Refusal::Viewport); }
     if clamp != 0f32.to_bits() { return Err(Refusal::BiasClamp); }
     if shader.0 != shader.1 { return Err(Refusal::ShaderControl); }
     Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// C2W.27: the state of a draw as one decision (the way C2W.23 made `DsRegs::facts` one). Pure, inlined functions
+// that the old draw (`draw_inner_body`, `scissor`, `gfx_key_ahead`, the pipeline create infos) and the native part
+// (`emit::State::from_facts`) both call, each with its own inputs: the old side fills them from the CP's registers,
+// the native side from sealed records. No lock, no allocation.
+
+pub(in crate::gpu) use super::emit::State as EmitState;
+
+/// DB_DEPTH_CONTROL ZFUNC / STENCILFUNC.
+#[inline(always)]
+pub(in crate::gpu) fn compare_op(f: u32) -> vk::CompareOp {
+    match f & 7 {
+        0 => vk::CompareOp::NEVER,
+        1 => vk::CompareOp::LESS,
+        2 => vk::CompareOp::EQUAL,
+        3 => vk::CompareOp::LESS_OR_EQUAL,
+        4 => vk::CompareOp::GREATER,
+        5 => vk::CompareOp::NOT_EQUAL,
+        6 => vk::CompareOp::GREATER_OR_EQUAL,
+        _ => vk::CompareOp::ALWAYS,
+    }
+}
+
+/// DB_STENCIL_CONTROL operation (ONES/logic ops approximated).
+#[inline(always)]
+pub(in crate::gpu) fn stencil_op(op: u32) -> vk::StencilOp {
+    match op & 0xF {
+        1 => vk::StencilOp::ZERO,
+        3 | 4 => vk::StencilOp::REPLACE,
+        5 => vk::StencilOp::INCREMENT_AND_CLAMP,
+        6 => vk::StencilOp::DECREMENT_AND_CLAMP,
+        7 => vk::StencilOp::INVERT,
+        8 => vk::StencilOp::INCREMENT_AND_WRAP,
+        9 => vk::StencilOp::DECREMENT_AND_WRAP,
+        _ => vk::StencilOp::KEEP,
+    }
+}
+
+/// The old draw's primitive type table (VGT_PRIMITIVE_TYPE & 0x3F): the topology, its class (point, line, triangle) and
+/// whether it is a rect list. None: the type is not supported and the old draw is skipped.
+#[inline(always)]
+pub(in crate::gpu) fn topology_of(prim: u32) -> Option<(vk::PrimitiveTopology, u8, bool)> {
+    Some(match prim {
+        1 => (vk::PrimitiveTopology::POINT_LIST, 0, false),
+        2 => (vk::PrimitiveTopology::LINE_LIST, 1, false),
+        3 => (vk::PrimitiveTopology::LINE_STRIP, 1, false),
+        4 => (vk::PrimitiveTopology::TRIANGLE_LIST, 2, false),
+        5 => (vk::PrimitiveTopology::TRIANGLE_FAN, 2, false),
+        6 => (vk::PrimitiveTopology::TRIANGLE_STRIP, 2, false),
+        // Agc rect list (7, see PROVENANCE) and the hardware RECTLIST.
+        7 | 0x11 => (vk::PrimitiveTopology::TRIANGLE_LIST, 2, true),
+        _ => return None,
+    })
+}
+
+/// Intersection of the enabled scissors (screen, window, generic, viewport 0), clipped to the render area; empty
+/// (unprogrammed) scissors are ignored. `rects` are the (top-left, bottom-right) words of PA_SC_SCREEN_SCISSOR (0x28030),
+/// the window (0x28204), generic (0x28240) and viewport-0 (0x28250) scissors; the last counts only with `vport`
+/// (PA_SC_MODE_CNTL_0 bit 1), so a caller may leave it unread and pass `(0, 0)` when `vport` is off.
+#[inline(always)]
+pub(in crate::gpu) fn scissor_of(rects: [(u32, u32); 4], vport: bool, area: (u32, u32)) -> (i32, i32, i32, i32) {
+    let mut s = (0i32, 0i32, area.0 as i32, area.1 as i32);
+    let bits = [0xFFFF, 0x7FFF, 0x7FFF, 0x7FFF];
+    for (i, &(a, b)) in rects.iter().enumerate() {
+        if i == 3 && !vport {
+            continue;
+        }
+        let bits = bits[i];
+        let (x0, y0, x1, y1) = ((a & bits) as i32, ((a >> 16) & bits) as i32, (b & bits) as i32, ((b >> 16) & bits) as i32);
+        if x1 > x0 && y1 > y0 {
+            s = (s.0.max(x0), s.1.max(y0), s.2.min(x1), s.3.min(y1));
+        }
+    }
+    s
+}
+
+/// Viewport 0 (PA_CL_VPORT_*): the hardware window transform maps directly onto a Vulkan viewport (negative height for a
+/// flipped Y). `console` is XSCALE, XOFFSET, YSCALE, YOFFSET, ZSCALE, ZOFFSET (0x2843C..0x28450) as f32 bits; `vte` is
+/// PA_CL_VTE_CNTL. The six words returned are x, y, width, height, min depth, max depth as f32 bits. With the transform
+/// disabled (or a zero scale) the render area is used and the flag says it was approximated: the caller reports it.
+#[inline(always)]
+pub(in crate::gpu) fn viewport_of(vte: u32, console: [u32; 6], area: (u32, u32)) -> ([u32; 6], bool) {
+    let [xs, xo, ys, yo, zs, zo] = console.map(f32::from_bits);
+    if vte & 0x3F == 0x3F && xs != 0.0 && ys != 0.0 {
+        ([xo - xs, yo - ys, 2.0 * xs, 2.0 * ys, zo.clamp(0.0, 1.0), (zo + zs).clamp(0.0, 1.0)].map(f32::to_bits), false)
+    } else {
+        ([0.0, 0.0, area.0 as f32, area.1 as f32, 0.0, 1.0].map(f32::to_bits), true)
+    }
+}
+
+/// The old draw's depth clamp: PA_CL_CLIP_CNTL (0x28810, context 0x204) bits 26 and 27 (the two Z-clip disables). The
+/// pipeline then has no depth-clip state, so clip is `!clamp` (Vulkan's rule): `old_fixed_infos`. Bit 16 of context
+/// 0x003 (SPEC-C1-WITNESS.md row 83) is not read by the old draw.
+#[inline(always)]
+pub(in crate::gpu) fn depth_clamp_of(clip: u32) -> bool { clip & (3 << 26) != 0 }
+
+/// The PA_CL_CLIP_CNTL word the native part's draws carry, a game immediate in its closed window (WD-7B section 5: bits
+/// 26 and 27 are 0b01): the same register and bits `depth_clamp_of` reads in the old draw, so the clamp the native State
+/// takes is `depth_clamp_of(NATIVE_CLIP)`.
+pub(in crate::gpu) const NATIVE_CLIP: u32 = 1 << 26;
+
+/// The witness for `NATIVE_CLIP`: the live word's bits 27:26 are 0b01 and its kill bit (22: the old draw skips the draw)
+/// is clear.
+#[inline(always)]
+pub(in crate::gpu) fn clip_witness(clip: u32) -> bool { clip & (3 << 26 | 1 << 22) == NATIVE_CLIP }
+
+/// One face of the stencil state as the old draw records it (the four `cmd_set_stencil_*` of a face).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::gpu) struct StencilWords {
+    pub ops: (vk::StencilOp, vk::StencilOp, vk::StencilOp, vk::CompareOp),
+    pub compare_mask: u32,
+    pub write_mask: u32,
+    pub reference: u32,
+}
+
+/// The inputs of the old draw's raster, depth-compare, stencil and polygon-offset block. `mode` is PA_SU_SC_MODE_CNTL
+/// (0x28814), `restart_word` GE_MULTI_PRIM_IB_RESET_EN (0x28A94), `dctl` DB_DEPTH_CONTROL, `sctl` DB_STENCIL_CONTROL,
+/// `depth_clear` DB_DEPTH_CLEAR_VALUE (0x2802C) as f32 bits. `poly` is PA_SU_POLY_OFFSET_CLAMP, FRONT_SCALE, FRONT_OFFSET,
+/// BACK_SCALE, BACK_OFFSET (0x28B7C, 0x28B80..0x28B8C): read only when a face bit (11, 12) of `mode` is set, ignored
+/// otherwise. `eq_bias` is the `DS_DEPTH_EQUAL_BIAS` diagnosis. `z_test`, `z_write` and the stencil reference words `refm`
+/// (front) and `refm_bf` (back, used only with the back face on) are `DsRegs::facts`'.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::gpu) struct RasterRegs {
+    pub mode: u32,
+    pub rect: bool,
+    pub prim: u32,
+    pub indexed: bool,
+    pub restart_word: u32,
+    pub dctl: u32,
+    pub sctl: u32,
+    pub z_test: bool,
+    pub z_write: bool,
+    pub refm: u32,
+    pub refm_bf: u32,
+    pub poly: [u32; 5],
+    pub depth_clear: u32,
+    pub eq_bias: Option<f32>,
+}
+
+/// What the old draw records from `RasterRegs`: cull and front face, primitive restart, the depth compare, both stencil
+/// faces, the depth bias enable and, when the draw sets one, the bias (constant factor, clamp, slope as f32 bits).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu) struct RasterFacts {
+    pub cull: vk::CullModeFlags,
+    pub front: vk::FrontFace,
+    pub restart: bool,
+    pub zop: vk::CompareOp,
+    pub stencil: [StencilWords; 2],
+    pub bias_on: bool,
+    pub bias: Option<[u32; 3]>,
+}
+
+impl RasterRegs {
+    /// The old body's block, computation only: the `dc.set` and `cmd_set_*` calls stay in the caller, which records the
+    /// returned values through the same slots. Pure; no allocation, no lock.
+    #[inline(always)]
+    pub(in crate::gpu) fn facts(&self) -> RasterFacts {
+        let (mode, dctl, sctl) = (self.mode, self.dctl, self.sctl);
+        let mut cull = vk::CullModeFlags::NONE;
+        if mode & 1 != 0 && !self.rect {
+            cull |= vk::CullModeFlags::FRONT;
+        }
+        if mode & 2 != 0 && !self.rect {
+            cull |= vk::CullModeFlags::BACK;
+        }
+        let front = if mode & 4 != 0 { vk::FrontFace::CLOCKWISE } else { vk::FrontFace::COUNTER_CLOCKWISE };
+        let restart = self.restart_word & 1 != 0 && matches!(self.prim, 3 | 5 | 6) && self.indexed;
+        // DS_DEPTH_EQUAL_BIAS=<units> (diagnosis): EQUAL tests without depth writes pass a little in front of the stored
+        // depth instead (reversed Z when the depth clear value is 0); `always`: they always pass.
+        let eq_bias = self.eq_bias.filter(|_| self.z_test && !self.z_write && (dctl >> 4) & 7 == 2);
+        let reversed = f32::from_bits(self.depth_clear) == 0.0;
+        let zop = match eq_bias {
+            Some(b) if b.is_infinite() => vk::CompareOp::ALWAYS,
+            Some(_) => {
+                if reversed {
+                    vk::CompareOp::GREATER_OR_EQUAL
+                } else {
+                    vk::CompareOp::LESS_OR_EQUAL
+                }
+            }
+            None => compare_op(dctl >> 4),
+        };
+        let eq_bias = eq_bias.filter(|b| b.is_finite());
+        let back = dctl & (1 << 7) != 0;
+        let ffunc = compare_op(dctl >> 8);
+        let bfunc = if back { compare_op(dctl >> 20) } else { ffunc };
+        let sop = |w: u32, f: vk::CompareOp| (stencil_op(w), stencil_op(w >> 4), stencil_op(w >> 8), f);
+        let (refm, refm_bf) = (self.refm, self.refm_bf);
+        let bs = if back { sctl >> 12 } else { sctl };
+        let rb = if back { refm_bf } else { refm };
+        let face = |ops, r: u32| StencilWords { ops, compare_mask: (r >> 8) & 0xFF, write_mask: (r >> 16) & 0xFF, reference: r & 0xFF };
+        let stencil = [face(sop(sctl, ffunc), refm), face(sop(bs, bfunc), rb)];
+        // PA_SU_SC_MODE_CNTL.POLY_OFFSET_FRONT/BACK_ENABLE with PA_SU_POLY_OFFSET_* (scale in 1/16 units).
+        let poly_offset = mode & (3 << 11) != 0;
+        let bias_on = poly_offset || eq_bias.is_some();
+        let bias = if let (Some(units), false) = (eq_bias, poly_offset) {
+            Some([(if reversed { units } else { -units }).to_bits(), 0f32.to_bits(), 0f32.to_bits()])
+        } else if poly_offset {
+            let [clamp, front_scale, front_offset, back_scale, back_offset] = self.poly;
+            let (scale, offset) = if mode & (1 << 11) != 0 { (front_scale, front_offset) } else { (back_scale, back_offset) };
+            Some([f32::from_bits(offset).to_bits(), f32::from_bits(clamp).to_bits(), (f32::from_bits(scale) / 16.0).to_bits()])
+        } else {
+            None
+        };
+        RasterFacts { cull, front, restart, zop, stencil, bias_on, bias }
+    }
+}
+
+/// Whether the stencil reference and masks can change anything for a part that tests stencil (row 28 of the packet
+/// expectations): the test is off, or both faces compare ALWAYS (back face on) and every operation is KEEP. The native
+/// part has no sealed decode of the reference and mask words (the preset's +0x10..+0x1F is raw): it passes 0 for them
+/// only when this is false, and refuses `depth_control_uncompared` when it is true.
+#[inline(always)]
+pub(in crate::gpu) fn stencil_consumed(dctl: u32, sctl: u32) -> bool {
+    dctl & 1 != 0 && !(dctl & 0x0070_0780 == 0x0070_0780 && sctl & 0x00ff_ffff == 0)
+}
+
+/// What the old core fixes for every draw, set in `draw_inner_body` (discard, depth bounds off, line width 1.0) and in
+/// the graphics pipeline create infos (`old_fixed_infos`: fill mode, one sample). The native part takes these four (and
+/// only these four) from here: `rasterizer_discard`, `polygon_mode`, `line_width` and `samples`.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::gpu) struct OldFixed {
+    pub rasterizer_discard: bool,
+    pub polygon_mode: vk::PolygonMode,
+    pub line_width: f32,
+    pub depth_bounds_test: bool,
+    pub samples: vk::SampleCountFlags,
+}
+
+pub(in crate::gpu) const OLD_FIXED: OldFixed = OldFixed {
+    rasterizer_discard: false,
+    polygon_mode: vk::PolygonMode::FILL,
+    line_width: 1.0,
+    depth_bounds_test: false,
+    samples: vk::SampleCountFlags::TYPE_1,
+};
+
+/// The old pipeline's create infos that bake what `emit::State` sets dynamically (the old graphics pipeline sets
+/// everything else dynamically): rasterization (depth clamp from the key, fill, line width 1.0, no depth-clip struct so
+/// clip is `!clamp`, discard off), multisample (one sample, no mask pointer so every sample, no alpha-to-coverage or
+/// alpha-to-one), depth/stencil (everything off, depth bounds [0, 0]) and colour blend (no logic op; the caller adds its
+/// attachments). The values these imply for the seven fields `emit::State` has no old register for are `OLD_IMPLIED`.
+#[inline(always)]
+pub(in crate::gpu) fn old_fixed_infos<'r, 'm, 'd, 'c>(depth_clamp: bool) -> (
+    vk::PipelineRasterizationStateCreateInfo<'r>, vk::PipelineMultisampleStateCreateInfo<'m>,
+    vk::PipelineDepthStencilStateCreateInfo<'d>, vk::PipelineColorBlendStateCreateInfo<'c>,
+) {
+    (
+        vk::PipelineRasterizationStateCreateInfo::default().depth_clamp_enable(depth_clamp).polygon_mode(OLD_FIXED.polygon_mode).line_width(OLD_FIXED.line_width),
+        vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(OLD_FIXED.samples),
+        vk::PipelineDepthStencilStateCreateInfo::default(),
+        vk::PipelineColorBlendStateCreateInfo::default(),
+    )
+}
+
+/// The seven fields of `emit::State` the old core sets only through `old_fixed_infos`' defaults, as the old draw has
+/// them: a test pins them against the infos. The native side never takes a value from here (it takes the game's, and
+/// refuses `state_differs_from_old` when that is not this): `GameFixed::checked` only compares.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu) struct Seven {
+    pub sample_mask: [u32; 2],
+    pub alpha_to_coverage: bool,
+    pub alpha_to_one: bool,
+    pub logic_enable: bool,
+    pub logic_op: Option<vk::LogicOp>,
+    pub depth_clip: bool,
+    pub depth_bounds_test: bool,
+    pub depth_bounds: [u32; 2],
+}
+
+/// The old draw's seven, for a draw with this depth clamp.
+pub(in crate::gpu) const fn old_implied(depth_clamp: bool) -> Seven {
+    Seven {
+        sample_mask: [!0; 2], alpha_to_coverage: false, alpha_to_one: false, logic_enable: false, logic_op: None,
+        depth_clip: !depth_clamp, depth_bounds_test: false, depth_bounds: [0; 2],
+    }
+}
+
+/// What the game sets for the seven fields, each `Some` only where a sealed source proves it: a console default the
+/// setter census proves the game never writes (D101), a register the sealed walk holds, or a host constant with named
+/// evidence. `None` is unproven. The native side compares these with `old_implied` and never copies it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::gpu) struct GameFixed {
+    pub sample_mask: Option<[u32; 2]>,
+    pub alpha_to_coverage: Option<bool>,
+    pub alpha_to_one: Option<bool>,
+    /// CB_COLOR_CONTROL bits 23:16 (the raster op; 0xCC is COPY, no logic op).
+    pub logic_rop: Option<u8>,
+    pub depth_clip: Option<bool>,
+    /// The depth bounds test is off in the sealed DB_DEPTH_CONTROL (bit 3 clear) for the whole part.
+    pub depth_bounds_off: bool,
+}
+
+impl GameFixed {
+    /// The seven fields of the native State, or the refusal. A depth bounds test that is not proven off refuses
+    /// `depth_bounds_enabled`; a depth clip with no proven value refuses `depth_clip`; any other field whose game value is
+    /// unproven or differs from `old_implied` refuses `state_differs_from_old` (the old draw would draw something else).
+    pub(in crate::gpu) fn checked(&self, depth_clamp: bool) -> Result<Seven, Refusal> {
+        let old = old_implied(depth_clamp);
+        if !self.depth_bounds_off { return Err(Refusal::DepthBoundsEnabled); }
+        let clip = self.depth_clip.ok_or(Refusal::ClipUnavailable)?;
+        let (Some(sample_mask), Some(alpha_to_coverage), Some(alpha_to_one), Some(rop)) =
+            (self.sample_mask, self.alpha_to_coverage, self.alpha_to_one, self.logic_rop) else { return Err(Refusal::StateDiffersFromOld) };
+        // COPY is no logic op: the old pipeline has none.
+        let (logic_enable, logic_op) = (rop != 0xCC, None);
+        // Depth bounds: the values are don't-care while the test is off.
+        let seven = Seven { sample_mask, alpha_to_coverage, alpha_to_one, logic_enable, logic_op, depth_clip: clip,
+            depth_bounds_test: false, depth_bounds: [0f32.to_bits(); 2] };
+        if seven != old { return Err(Refusal::StateDiffersFromOld); }
+        Ok(seven)
+    }
+}
+
+/// `prim` (VGT_PRIMITIVE_TYPE & 0x3F) as the native part expects: the live word's low six bits are the sealed type.
+#[inline(always)]
+pub(in crate::gpu) fn prim_witness(live: u32, sealed: u32) -> Result<(), Refusal> {
+    if live & 0x3F == sealed { Ok(()) } else { Err(Refusal::RasterWitness) }
+}
+
+/// The bits of PA_SU_SC_MODE_CNTL the native raster value stands for: cull (bits 0-1), winding (2), the bits the walk's
+/// raster mode shifts into 5-6, 8 and 9, and the two polygon offset face enables (11, 12).
+pub(in crate::gpu) const MODE_WITNESS_BITS: u32 = 0x1F | 0x360 | 0x1800;
+
+/// Whether a trace has proven which face bit the native raster value's bias sets: bits 11 and 12 are INFERRED to both be
+/// set (RASTER_BIAS_ENABLE). Until it has, a native mode with a face bit refuses.
+pub(in crate::gpu) const FACE_BIT_PROVEN: bool = false;
+
+/// The native mode word against the live PA_SU_SC_MODE_CNTL.
+#[inline(always)]
+pub(in crate::gpu) fn mode_witness(native: u32, live: u32) -> Result<(), Refusal> {
+    if native & (3 << 11) != 0 && !FACE_BIT_PROVEN { return Err(Refusal::RasterWitness); }
+    if live & MODE_WITNESS_BITS == native & MODE_WITNESS_BITS { Ok(()) } else { Err(Refusal::RasterWitness) }
+}
+
+/// The five polygon offset words (clamp, front scale and offset, back scale and offset) against the live registers.
+#[inline(always)]
+pub(in crate::gpu) fn bias_witness(sealed: [u32; 5], live: [u32; 5]) -> Result<(), Refusal> {
+    if sealed == live { Ok(()) } else { Err(Refusal::RasterWitness) }
+}
+
+/// The sealed DB_DEPTH_CONTROL and DB_STENCIL_CONTROL against the live words.
+#[inline(always)]
+pub(in crate::gpu) fn controls_witness(sealed: [u32; 2], live: [u32; 2]) -> Result<(), Refusal> {
+    if sealed == live { Ok(()) } else { Err(Refusal::PresetUnavailable) }
+}
+
+/// The native part's depth decision from its sealed registers and the live ones: both must pass `ds_decision`, and both must
+/// give the same draw (aspects, tests, write marks and clears; the stencil words are the sealed side's 0, which a
+/// stencil that is not consumed never reads). A difference is the live value that the old draw would use.
+pub(in crate::gpu) fn claim_ds(sealed: &DsRegs, live: &DsRegs, writes: [bool; 2]) -> Result<(), Refusal> {
+    ds_decision(sealed, writes)?;
+    ds_decision(live, writes)?;
+    let (a, b) = (sealed.facts(), live.facts());
+    let same = (a.has_z, a.has_s, a.z_test, a.z_write, a.s_test, a.s_write, a.clear_z, a.clear_s)
+        == (b.has_z, b.has_s, b.z_test, b.z_write, b.s_test, b.s_write, b.clear_z, b.clear_s);
+    if same { Ok(()) } else { Err(Refusal::DsWritesDiffer) }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1237,5 +1616,335 @@ mod tests {
         // Under-mark: the preset marks no depth write (write bit clear in a mode-F-like preset), live writes it.
         assert_eq!(ds_decision(&live, [false, true]), Err(Refusal::DsWritesDiffer));
         assert_eq!(ds_decision(&live, [true, true]), Ok(()));
+    }
+
+    // ---- C2W.27: the state decision shared by the old draw and the native part ------------------------------------------
+    //
+    // The old draw's blocks cannot be driven from a test (they need the Vulkan executor), so the pins are golden tables of
+    // what the old lines recorded over fixed grids, generated by `perf-runs/codex/c2w27_golden.py` (python -I) from a
+    // line-for-line restatement of the old code of exec/draw.rs at b132e4de, before this change, and recorded here. These
+    // tests run the live shared functions the old draw now calls.
+
+    struct Fnv(u64);
+
+    impl Fnv {
+        fn new() -> Self { Self(0xcbf2_9ce4_8422_2325) }
+        fn u8(&mut self, b: u8) { self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x100_0000_01b3); }
+        fn u32(&mut self, w: u32) { for b in w.to_le_bytes() { self.u8(b); } }
+    }
+
+    /// The raster grid, 6 x 2 x 4 x 4 x 3 x 4 = 2304 combinations in a fixed order: PA_SU_SC_MODE_CNTL, rect list, (prim,
+    /// indexed, restart word), (z test, z write, zfunc), stencil case, (equal bias diagnosis, depth clear value). The
+    /// stencil case's test flag goes with each (it is the depth decision's, not an input of `RasterRegs`).
+    fn raster_grid(mut each: impl FnMut(RasterRegs, bool)) {
+        let poly = [0.25f32, 32.0, 1.5, 64.0, 2.5].map(f32::to_bits);
+        for mode in [0, 1 | 4, 2, 3 | 1 << 11, 4 | 2 << 11, 3 << 11] {
+            for rect in [false, true] {
+                for (prim, indexed, restart_word) in [(4, true, 1), (3, true, 1), (5, false, 1), (6, true, 0)] {
+                    for (z_test, z_write, zfunc) in [(false, false, 3), (true, false, 2), (true, false, 3), (true, true, 2)] {
+                        for (s_test, back, ffunc, bfunc, sctl) in [(true, false, 3, 3, 0x321), (true, true, 3, 5, 0x98_7321), (false, true, 7, 7, 0)] {
+                            for (eq_bias, clear) in [(None, 1.0f32), (Some(2.0), 0.0), (Some(2.0), 1.0), (Some(f32::INFINITY), 0.0)] {
+                                let dctl = u32::from(s_test) | u32::from(z_test) << 1 | u32::from(z_write) << 2 | zfunc << 4
+                                    | u32::from(back) << 7 | ffunc << 8 | bfunc << 20;
+                                each(RasterRegs { mode, rect, prim, indexed, restart_word, dctl, sctl, z_test, z_write, refm: 0x00AB_CD12, refm_bf: 0x0034_5678,
+                                    poly, depth_clear: clear.to_bits(), eq_bias }, s_test);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// What the table and the hash record for one combination: the booleans in one byte (cull front, cull back, clockwise,
+    /// restart, bias on, z test, z write, s test from bit 0 up: the last three are the depth decision's, passed through to the
+    /// slots), and into the hash the depth compare, both stencil faces and the bias words or a none marker.
+    fn raster_outputs(regs: &RasterRegs, s_test: bool, hash: &mut Fnv) -> u8 {
+        let f = regs.facts();
+        hash.u32(f.zop.as_raw() as u32);
+        for face in f.stencil {
+            for op in [face.ops.0.as_raw() as u32, face.ops.1.as_raw() as u32, face.ops.2.as_raw() as u32, face.ops.3.as_raw() as u32] { hash.u32(op); }
+            for w in [face.compare_mask, face.write_mask, face.reference] { hash.u32(w); }
+        }
+        match f.bias {
+            None => hash.u8(0),
+            Some(bias) => { hash.u8(1); for w in bias { hash.u32(w); } }
+        }
+        let bits = [f.cull.contains(vk::CullModeFlags::FRONT), f.cull.contains(vk::CullModeFlags::BACK), f.front == vk::FrontFace::CLOCKWISE,
+            f.restart, f.bias_on, regs.z_test, regs.z_write, s_test];
+        bits.iter().enumerate().fold(0u8, |byte, (i, &bit)| byte | (bit as u8) << i)
+    }
+
+    const GOLDEN_RASTER: &str = concat!(
+        "808080808080808000000000a0b0b0a0a0b0b0a020303020a0a0a0a0a0a0a0a020202020e0e0e0e0e0e0e0e060606060",
+        "888888888888888808080808a8b8b8a8a8b8b8a828383828a8a8a8a8a8a8a8a828282828e8e8e8e8e8e8e8e868686868",
+        "808080808080808000000000a0b0b0a0a0b0b0a020303020a0a0a0a0a0a0a0a020202020e0e0e0e0e0e0e0e060606060",
+        "808080808080808000000000a0b0b0a0a0b0b0a020303020a0a0a0a0a0a0a0a020202020e0e0e0e0e0e0e0e060606060",
+        "808080808080808000000000a0b0b0a0a0b0b0a020303020a0a0a0a0a0a0a0a020202020e0e0e0e0e0e0e0e060606060",
+        "888888888888888808080808a8b8b8a8a8b8b8a828383828a8a8a8a8a8a8a8a828282828e8e8e8e8e8e8e8e868686868",
+        "808080808080808000000000a0b0b0a0a0b0b0a020303020a0a0a0a0a0a0a0a020202020e0e0e0e0e0e0e0e060606060",
+        "808080808080808000000000a0b0b0a0a0b0b0a020303020a0a0a0a0a0a0a0a020202020e0e0e0e0e0e0e0e060606060",
+        "858585858585858505050505a5b5b5a5a5b5b5a525353525a5a5a5a5a5a5a5a525252525e5e5e5e5e5e5e5e565656565",
+        "8d8d8d8d8d8d8d8d0d0d0d0dadbdbdadadbdbdad2d3d3d2dadadadadadadadad2d2d2d2dedededededededed6d6d6d6d",
+        "858585858585858505050505a5b5b5a5a5b5b5a525353525a5a5a5a5a5a5a5a525252525e5e5e5e5e5e5e5e565656565",
+        "858585858585858505050505a5b5b5a5a5b5b5a525353525a5a5a5a5a5a5a5a525252525e5e5e5e5e5e5e5e565656565",
+        "848484848484848404040404a4b4b4a4a4b4b4a424343424a4a4a4a4a4a4a4a424242424e4e4e4e4e4e4e4e464646464",
+        "8c8c8c8c8c8c8c8c0c0c0c0cacbcbcacacbcbcac2c3c3c2cacacacacacacacac2c2c2c2cecececececececec6c6c6c6c",
+        "848484848484848404040404a4b4b4a4a4b4b4a424343424a4a4a4a4a4a4a4a424242424e4e4e4e4e4e4e4e464646464",
+        "848484848484848404040404a4b4b4a4a4b4b4a424343424a4a4a4a4a4a4a4a424242424e4e4e4e4e4e4e4e464646464",
+        "828282828282828202020202a2b2b2a2a2b2b2a222323222a2a2a2a2a2a2a2a222222222e2e2e2e2e2e2e2e262626262",
+        "8a8a8a8a8a8a8a8a0a0a0a0aaababaaaaababaaa2a3a3a2aaaaaaaaaaaaaaaaa2a2a2a2aeaeaeaeaeaeaeaea6a6a6a6a",
+        "828282828282828202020202a2b2b2a2a2b2b2a222323222a2a2a2a2a2a2a2a222222222e2e2e2e2e2e2e2e262626262",
+        "828282828282828202020202a2b2b2a2a2b2b2a222323222a2a2a2a2a2a2a2a222222222e2e2e2e2e2e2e2e262626262",
+        "808080808080808000000000a0b0b0a0a0b0b0a020303020a0a0a0a0a0a0a0a020202020e0e0e0e0e0e0e0e060606060",
+        "888888888888888808080808a8b8b8a8a8b8b8a828383828a8a8a8a8a8a8a8a828282828e8e8e8e8e8e8e8e868686868",
+        "808080808080808000000000a0b0b0a0a0b0b0a020303020a0a0a0a0a0a0a0a020202020e0e0e0e0e0e0e0e060606060",
+        "808080808080808000000000a0b0b0a0a0b0b0a020303020a0a0a0a0a0a0a0a020202020e0e0e0e0e0e0e0e060606060",
+        "939393939393939313131313b3b3b3b3b3b3b3b333333333b3b3b3b3b3b3b3b333333333f3f3f3f3f3f3f3f373737373",
+        "9b9b9b9b9b9b9b9b1b1b1b1bbbbbbbbbbbbbbbbb3b3b3b3bbbbbbbbbbbbbbbbb3b3b3b3bfbfbfbfbfbfbfbfb7b7b7b7b",
+        "939393939393939313131313b3b3b3b3b3b3b3b333333333b3b3b3b3b3b3b3b333333333f3f3f3f3f3f3f3f373737373",
+        "939393939393939313131313b3b3b3b3b3b3b3b333333333b3b3b3b3b3b3b3b333333333f3f3f3f3f3f3f3f373737373",
+        "909090909090909010101010b0b0b0b0b0b0b0b030303030b0b0b0b0b0b0b0b030303030f0f0f0f0f0f0f0f070707070",
+        "989898989898989818181818b8b8b8b8b8b8b8b838383838b8b8b8b8b8b8b8b838383838f8f8f8f8f8f8f8f878787878",
+        "909090909090909010101010b0b0b0b0b0b0b0b030303030b0b0b0b0b0b0b0b030303030f0f0f0f0f0f0f0f070707070",
+        "909090909090909010101010b0b0b0b0b0b0b0b030303030b0b0b0b0b0b0b0b030303030f0f0f0f0f0f0f0f070707070",
+        "949494949494949414141414b4b4b4b4b4b4b4b434343434b4b4b4b4b4b4b4b434343434f4f4f4f4f4f4f4f474747474",
+        "9c9c9c9c9c9c9c9c1c1c1c1cbcbcbcbcbcbcbcbc3c3c3c3cbcbcbcbcbcbcbcbc3c3c3c3cfcfcfcfcfcfcfcfc7c7c7c7c",
+        "949494949494949414141414b4b4b4b4b4b4b4b434343434b4b4b4b4b4b4b4b434343434f4f4f4f4f4f4f4f474747474",
+        "949494949494949414141414b4b4b4b4b4b4b4b434343434b4b4b4b4b4b4b4b434343434f4f4f4f4f4f4f4f474747474",
+        "949494949494949414141414b4b4b4b4b4b4b4b434343434b4b4b4b4b4b4b4b434343434f4f4f4f4f4f4f4f474747474",
+        "9c9c9c9c9c9c9c9c1c1c1c1cbcbcbcbcbcbcbcbc3c3c3c3cbcbcbcbcbcbcbcbc3c3c3c3cfcfcfcfcfcfcfcfc7c7c7c7c",
+        "949494949494949414141414b4b4b4b4b4b4b4b434343434b4b4b4b4b4b4b4b434343434f4f4f4f4f4f4f4f474747474",
+        "949494949494949414141414b4b4b4b4b4b4b4b434343434b4b4b4b4b4b4b4b434343434f4f4f4f4f4f4f4f474747474",
+        "909090909090909010101010b0b0b0b0b0b0b0b030303030b0b0b0b0b0b0b0b030303030f0f0f0f0f0f0f0f070707070",
+        "989898989898989818181818b8b8b8b8b8b8b8b838383838b8b8b8b8b8b8b8b838383838f8f8f8f8f8f8f8f878787878",
+        "909090909090909010101010b0b0b0b0b0b0b0b030303030b0b0b0b0b0b0b0b030303030f0f0f0f0f0f0f0f070707070",
+        "909090909090909010101010b0b0b0b0b0b0b0b030303030b0b0b0b0b0b0b0b030303030f0f0f0f0f0f0f0f070707070",
+        "909090909090909010101010b0b0b0b0b0b0b0b030303030b0b0b0b0b0b0b0b030303030f0f0f0f0f0f0f0f070707070",
+        "989898989898989818181818b8b8b8b8b8b8b8b838383838b8b8b8b8b8b8b8b838383838f8f8f8f8f8f8f8f878787878",
+        "909090909090909010101010b0b0b0b0b0b0b0b030303030b0b0b0b0b0b0b0b030303030f0f0f0f0f0f0f0f070707070",
+        "909090909090909010101010b0b0b0b0b0b0b0b030303030b0b0b0b0b0b0b0b030303030f0f0f0f0f0f0f0f070707070",
+    );
+    const GOLDEN_RASTER_ZOP_STENCIL_BIAS: u64 = 0xe282469707689855;
+    const GOLDEN_TOPOLOGY: &str = "ff0000000000010100020100030200050200040200030201ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000030201ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000ff0000";
+    const GOLDEN_VIEWPORT_FLAGS: &str = "000001010101000000000000010101010101010101010101010101010101010101010101";
+    const GOLDEN_VIEWPORT_WORDS: u64 = 0xfbcdcf39fcb7f7e9;
+    const GOLDEN_SCISSOR: u64 = 0x30728f0fe7ccdb6d;
+
+    #[test]
+    fn c2w_27_raster_block_outputs_are_the_recorded_old_ones() {
+        let (mut table, mut hash, mut n) = (String::new(), Fnv::new(), 0);
+        raster_grid(|regs, s_test| {
+            table.push_str(&format!("{:02x}", raster_outputs(&regs, s_test, &mut hash)));
+            n += 1;
+        });
+        assert_eq!(n, 2304);
+        assert_eq!(GOLDEN_RASTER.len(), 2 * n);
+        // (Compared in rows of 48 combinations, so a failure names the first row that changed.)
+        for (row, (got, want)) in table.as_bytes().chunks(96).zip(GOLDEN_RASTER.as_bytes().chunks(96)).enumerate() {
+            assert_eq!(std::str::from_utf8(got), std::str::from_utf8(want), "row {row}");
+        }
+        assert_eq!(hash.0, GOLDEN_RASTER_ZOP_STENCIL_BIAS);
+    }
+
+    /// The mutation the grid must catch: drop `&& !rect` from the back-cull line and every rect row with mode bit 1 changes its
+    /// byte. The table holds the back-cull bit (bit 1) clear for those rows, and set for the same rows without the rect list.
+    #[test]
+    fn c2w_27_the_table_holds_the_rect_list_cull_rule() {
+        let mut at = 0;
+        let (mut rect_rows, mut plain_rows) = (0, 0);
+        raster_grid(|regs, _| {
+            let byte = u8::from_str_radix(&GOLDEN_RASTER[2 * at..2 * at + 2], 16).unwrap();
+            at += 1;
+            if regs.mode & 2 != 0 {
+                assert_eq!(byte & 2 != 0, !regs.rect, "row {} (combination {at})", (at - 1) / 48);
+                if regs.rect { rect_rows += 1 } else { plain_rows += 1 }
+            }
+        });
+        assert_eq!((rect_rows, plain_rows), (384, 384));
+    }
+
+    #[test]
+    fn c2w_27_topology_table_is_the_recorded_old_one() {
+        let mut table = String::new();
+        for prim in 0..0x40 {
+            match topology_of(prim) {
+                None => table.push_str("ff0000"),
+                Some((topology, class, rect)) => table.push_str(&format!("{:02x}{class:02x}{:02x}", topology.as_raw(), u8::from(rect))),
+            }
+        }
+        assert_eq!(table, GOLDEN_TOPOLOGY);
+    }
+
+    #[test]
+    fn c2w_27_viewport_words_are_the_recorded_old_ones() {
+        let console = [
+            [640.0f32, 660.0, -360.0, 380.0, 1.0, 0.0], [0.0, 660.0, -360.0, 380.0, 1.0, 0.0], [640.0, 660.0, 0.0, 380.0, 1.0, 0.0],
+            [640.0, 660.0, -360.0, 380.0, 0.5, -0.5], [640.0, 660.0, -360.0, 380.0, 0.75, 0.5], [640.0, 640.0, -360.0, 360.0, 1.0, 0.0],
+        ];
+        let (mut flags, mut hash) = (String::new(), Fnv::new());
+        for vte in [0x3F, 0x3E, 0] {
+            for words in console {
+                for area in [(1280, 720), (1, 1)] {
+                    let (viewport, approximated) = viewport_of(vte, words.map(f32::to_bits), area);
+                    flags.push_str(&format!("{:02x}", u8::from(approximated)));
+                    for w in viewport { hash.u32(w); }
+                }
+            }
+        }
+        assert_eq!(flags, GOLDEN_VIEWPORT_FLAGS);
+        assert_eq!(hash.0, GOLDEN_VIEWPORT_WORDS);
+    }
+
+    #[test]
+    fn c2w_27_scissor_intersection_is_the_recorded_old_one() {
+        let narrowing = |k: u32| ((8 * k + 8) | (4 * k + 4) << 16, (0x1F0 - 16 * k) | (0x180 - 8 * k) << 16);
+        let high = |k: u32| ((0x8000 | (16 * k + 16)) | (0x8000 | (32 * k + 32)) << 16, (0x8000 | (0x200 + 16 * k)) | (0x8000 | (0x240 + 16 * k)) << 16);
+        let kinds: [&dyn Fn(u32) -> (u32, u32); 3] = [&|_| (0, 0), &narrowing, &high];
+        let (mut hash, mut n) = (Fnv::new(), 0);
+        for k0 in 0..3 { for k1 in 0..3 { for k2 in 0..3 { for k3 in 0..3 {
+            let rects = [kinds[k0](0), kinds[k1](1), kinds[k2](2), kinds[k3](3)];
+            for vport in [false, true] {
+                let (x0, y0, x1, y1) = scissor_of(rects, vport, (1000, 800));
+                for v in [x0, y0, x1, y1] { hash.u32(v as u32); }
+                n += 1;
+            }
+        } } } }
+        assert_eq!(n, 162);
+        assert_eq!(hash.0, GOLDEN_SCISSOR);
+    }
+
+    #[test]
+    fn c2w_27_depth_clamp_reads_the_two_clip_disable_bits_the_old_draw_reads() {
+        for clip in [0, 1 << 22, 1 << 26, 1 << 27, 3 << 26, 3 << 26 | 1 << 22, 1 << 16, 0xFFFF_FFFF] {
+            assert_eq!(depth_clamp_of(clip), clip & (1 << 26 | 1 << 27) != 0, "{clip:#x}");
+        }
+        // The native part's clip immediate is one of those bits, so the clamp it takes is the old draw's for that word, and
+        // its witness holds the kill bit clear as well.
+        assert!(depth_clamp_of(NATIVE_CLIP));
+        assert!(clip_witness(NATIVE_CLIP) && clip_witness(NATIVE_CLIP | 1 << 16));
+        assert!(!clip_witness(0) && !clip_witness(1 << 27) && !clip_witness(3 << 26) && !clip_witness(NATIVE_CLIP | 1 << 22));
+        assert_eq!(live_witnesses(NATIVE_CLIP | 1 << 22, 0, (0x43, 0x43), true), Err(Refusal::DepthClip));
+    }
+
+    /// C2W.27: the old pipeline's create infos are the one place the seven fields' old values come from. `old_implied` is
+    /// pinned against them, and `OLD_FIXED` against both.
+    #[test]
+    fn c2w_27_old_pipeline_defaults_are_pinned_against_the_create_infos() {
+        for clamp in [false, true] {
+            let (rs, ms, ds, cb) = old_fixed_infos(clamp);
+            let old = old_implied(clamp);
+            // Rasterization: clamp from the key, fill, line width 1.0, discard off, and no depth-clip struct, so Vulkan's
+            // rule gives clip = !clamp.
+            assert_eq!(rs.depth_clamp_enable != 0, clamp);
+            assert_eq!((rs.polygon_mode, rs.line_width, rs.rasterizer_discard_enable), (OLD_FIXED.polygon_mode, OLD_FIXED.line_width, OLD_FIXED.rasterizer_discard as u32));
+            assert!(rs.p_next.is_null());
+            assert_eq!(old.depth_clip, !(rs.depth_clamp_enable != 0));
+            // Multisample: one sample, a null mask (every sample), no alpha-to-coverage, no alpha-to-one.
+            assert_eq!(ms.rasterization_samples, OLD_FIXED.samples);
+            assert!(ms.p_sample_mask.is_null() && ms.p_next.is_null());
+            assert_eq!(old.sample_mask, [!0; 2]);
+            assert_eq!((ms.alpha_to_coverage_enable != 0, ms.alpha_to_one_enable != 0), (old.alpha_to_coverage, old.alpha_to_one));
+            // Depth/stencil: all off, bounds [0, 0].
+            assert_eq!((ds.depth_bounds_test_enable != 0, ds.min_depth_bounds.to_bits(), ds.max_depth_bounds.to_bits()),
+                (OLD_FIXED.depth_bounds_test, old.depth_bounds[0], old.depth_bounds[1]));
+            assert_eq!(old.depth_bounds_test, OLD_FIXED.depth_bounds_test);
+            assert!(ds.depth_test_enable == 0 && ds.stencil_test_enable == 0);
+            // Colour blend: no logic op (the old pipeline records none).
+            assert_eq!(cb.logic_op_enable != 0, old.logic_enable);
+            assert_eq!(old.logic_op, None);
+            assert!(cb.p_next.is_null());
+        }
+    }
+
+    #[test]
+    fn c2w_27_the_seven_fields_take_the_games_value_and_refuse_where_it_differs_from_the_old_one() {
+        let game = GameFixed { sample_mask: Some([!0; 2]), alpha_to_coverage: Some(false), alpha_to_one: Some(false), logic_rop: Some(0xCC),
+            depth_clip: Some(false), depth_bounds_off: true };
+        let seven = game.checked(true).unwrap();
+        assert_eq!(seven, old_implied(true));
+        // The game's own value is what is compared: clip true with the clamp on is not the old draw's.
+        assert_eq!(GameFixed { depth_clip: Some(true), ..game }.checked(true), Err(Refusal::StateDiffersFromOld));
+        assert_eq!(GameFixed { depth_clip: Some(true), ..game }.checked(false).map(|s| s.depth_clip), Ok(true));
+        assert_eq!(GameFixed { sample_mask: Some([!0, !1]), ..game }.checked(true), Err(Refusal::StateDiffersFromOld));
+        assert_eq!(GameFixed { alpha_to_coverage: Some(true), ..game }.checked(true), Err(Refusal::StateDiffersFromOld));
+        assert_eq!(GameFixed { alpha_to_one: Some(true), ..game }.checked(true), Err(Refusal::StateDiffersFromOld));
+        assert_eq!(GameFixed { logic_rop: Some(0x66), ..game }.checked(true), Err(Refusal::StateDiffersFromOld));
+        // Unproven is never filled from the old value.
+        for unproven in [GameFixed { sample_mask: None, ..game }, GameFixed { alpha_to_coverage: None, ..game },
+            GameFixed { alpha_to_one: None, ..game }, GameFixed { logic_rop: None, ..game }]
+        {
+            assert_eq!(unproven.checked(true), Err(Refusal::StateDiffersFromOld), "{unproven:?}");
+        }
+        assert_eq!(GameFixed { depth_clip: None, ..game }.checked(true), Err(Refusal::ClipUnavailable));
+        assert_eq!(GameFixed::default().checked(true), Err(Refusal::DepthBoundsEnabled));
+        // The test is off only when the sealed preset says so (and then the bounds are don't-care zeros).
+        assert_eq!(GameFixed { depth_bounds_off: false, ..game }.checked(true), Err(Refusal::DepthBoundsEnabled));
+        assert_eq!(seven.depth_bounds, [0; 2]);
+    }
+
+    #[test]
+    fn c2w_27_the_raster_witnesses_refuse_by_name() {
+        assert_eq!(prim_witness(4, 4), Ok(()));
+        assert_eq!(prim_witness(0x44, 4), Ok(()));
+        assert_eq!(prim_witness(5, 4), Err(Refusal::RasterWitness));
+        // The mode: bits outside the witnessed ones are not compared; cull, winding and the shifted bits are.
+        assert_eq!(mode_witness(0, 0x40000), Ok(()));
+        assert_eq!(mode_witness(0x125, 0x125), Ok(()));
+        assert_eq!(mode_witness(0x125, 0x124), Err(Refusal::RasterWitness));
+        assert_eq!(mode_witness(0, 0x1000), Err(Refusal::RasterWitness));
+        // A face bit is inferred, not proven: native refuses it even when the live word matches.
+        assert!(!FACE_BIT_PROVEN);
+        assert_eq!(mode_witness(3 << 11, 3 << 11), Err(Refusal::RasterWitness));
+        assert_eq!(bias_witness([1, 2, 3, 4, 5], [1, 2, 3, 4, 5]), Ok(()));
+        for i in 0..5 {
+            let mut live = [1, 2, 3, 4, 5];
+            live[i] += 1;
+            assert_eq!(bias_witness([1, 2, 3, 4, 5], live), Err(Refusal::RasterWitness), "word {i}");
+        }
+        assert_eq!(controls_witness([0x781, 0], [0x781, 0]), Ok(()));
+        assert_eq!(controls_witness([0x781, 0], [0x783, 0]), Err(Refusal::PresetUnavailable));
+        assert_eq!(controls_witness([0x781, 0], [0x781, 1]), Err(Refusal::PresetUnavailable));
+    }
+
+    #[test]
+    fn c2w_27_stencil_reference_and_masks_are_consumed_unless_the_stencil_cannot_use_them() {
+        // Test off: never consumed. ALWAYS both faces with all KEEP: not consumed. Anything else with the test on: consumed.
+        assert!(!stencil_consumed(0, 0x321));
+        assert!(!stencil_consumed(0x0070_0780, 0));
+        assert!(!stencil_consumed(0x0070_0780 | 2, 0x0100_0000));
+        assert!(stencil_consumed(0x0070_0781, 0x321));
+        assert!(stencil_consumed(0x0070_0781, 0x0000_0001));
+        assert!(stencil_consumed(1 | 0x0000_0780, 0));
+        assert!(stencil_consumed(1 | 0x0070_0700, 0));
+        assert!(!stencil_consumed(0x0070_0781, 0));
+    }
+
+    /// The native depth decision: the sealed registers decide, the live ones may only agree (and refuse by the old names).
+    #[test]
+    fn c2w_27_claim_ds_holds_the_sealed_decision_against_the_live_one() {
+        let sealed = DsRegs { depth_aspect: true, stencil_aspect: true, zinfo: 3, dctl: 0x0070_0786, ..Default::default() };
+        let live = DsRegs { refm: 0x00FF_00FF, shader_control: 0x43, ..sealed };
+        assert_eq!(sealed.writes(), [true, false]);
+        assert_eq!(claim_ds(&sealed, &live, [true, false]), Ok(()));
+        // The sealed side's own refusals come first.
+        assert_eq!(claim_ds(&DsRegs { dctl: 0x0070_0780, ..sealed }, &live, [true, false]), Err(Refusal::Target));
+        assert_eq!(claim_ds(&sealed, &live, [true, true]), Err(Refusal::DsWritesDiffer));
+        // The live registers must pass the old body's decision too: a clear is the old body's, a tuned word too.
+        assert_eq!(claim_ds(&sealed, &DsRegs { db_render: 1, ..live }, [true, false]), Err(Refusal::ClearSubstitution));
+        // Equal marks with a different draw: the live stencil test is on where the sealed one is off.
+        let s_on = DsRegs { dctl: 0x0070_0787, sctl: 0, ..live };
+        assert_eq!(claim_ds(&sealed, &s_on, [true, false]), Err(Refusal::DsWritesDiffer));
+    }
+
+    #[test]
+    fn c2w_27_the_four_new_refusals_have_their_names_and_the_old_ones_still_do() {
+        for (reason, name) in [(Refusal::RasterWitness, "raster_witness_differs"), (Refusal::DiagTune, "diag_tune_active"),
+            (Refusal::StateDiffersFromOld, "state_differs_from_old"), (Refusal::DepthBoundsEnabled, "depth_bounds_enabled"),
+            (Refusal::PresetUnavailable, "depth_control_uncompared"), (Refusal::ClipUnavailable, "depth_clip")]
+        {
+            assert_eq!(reason.name(), name);
+            assert_eq!(Refusal::ALL.iter().filter(|other| other.name() == name).count(), 1, "{name}");
+        }
     }
 }

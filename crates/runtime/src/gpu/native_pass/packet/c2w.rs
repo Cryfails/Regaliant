@@ -7,6 +7,8 @@ use crate::gpu::native_pass::direct::{
     record::{DrawWords, Family},
     span::{self, Kind, ShAction, SpanRecord, StageMember, Stop},
 };
+use crate::gpu::native_pass::direct::part::{DsRegs, EmitState, GameFixed, RasterRegs};
+use crate::gpu::native_pass::direct::record::{DEFAULTS, DefaultSource, DefaultState};
 use crate::gpu::native_pass::witness::Batch as WitnessBatch;
 use crate::gpu::vk::defer;
 use std::ops::Range;
@@ -118,6 +120,186 @@ pub(super) trait Plan {
 
 /// P3's hook: the plan of a part, once its word need is known.
 fn plan_for(_part: &Part<'_>) -> Option<Box<dyn Plan>> { None }
+
+// ---------------------------------------------------------------------------------------------
+// C2W.27: the native part's `emit::State` for each run, one decision with the old draw. The values come from the walk's
+// sealed records (never from `Cp::reg`) through the pure functions `draw_inner_body` calls (`topology_of`, `viewport_of`,
+// `scissor_of`, `DsRegs::facts`, `RasterRegs::facts`, `depth_clamp_of`; `direct/part.rs`) and `EmitState::from_facts`. A
+// value with no sealed source refuses by name. Only a part that has a plan builds states (`decide_native`), and `plan_for`
+// still gives none, so no State is built in a game yet.
+
+/// What a part's states are built under: whether a diagnosis tune that changes the old draw's state is on, and the setter
+/// census D101's console defaults need. Nothing outside a recording has the census, so it is the default (off) until a
+/// plan hands one over: each field that needs it then refuses `state_differs_from_old`.
+#[derive(Clone, Copy, Default)]
+struct StateGate {
+    tunes_active: bool,
+    census: crate::gpu::native_pass::setters::Summary,
+}
+
+impl StateGate {
+    /// The gate for a part now: the live diagnosis tunes (`DS_DEPTH_EQUAL_BIAS`, `tiny`).
+    fn live() -> Self { Self { tunes_active: crate::gpu::exec::draw::state_tunes_active(), ..Default::default() } }
+}
+
+/// The native part's value of a default row for one of the seven fields, or none while it is unproven (D101): a console
+/// default only where the setter census proves the game never writes it, a host constant with its named evidence, and
+/// never a game word the walk does not hold or a row marked unreadable.
+fn default_value(state: DefaultState, census: crate::gpu::native_pass::setters::Summary) -> Option<u64> {
+    let row = DEFAULTS[state as usize];
+    match row.source {
+        DefaultSource::HostConstant { value, .. } => Some(value),
+        DefaultSource::ConsoleReset { value, source } => {
+            let field = crate::gpu::native_pass::setters::Field::for_state(row.field).filter(|field| field.reset() == (value, source))?;
+            census.allow(field).ok().map(|()| value)
+        }
+        DefaultSource::GameWord { .. } | DefaultSource::Unreadable(_) => None,
+    }
+}
+
+/// What the game sets for the seven fields of the State, each only where a sealed source proves it, and whether the sealed
+/// preset leaves the depth bounds test off.
+fn game_fixed(census: crate::gpu::native_pass::setters::Summary, depth_bounds: bool) -> GameFixed {
+    GameFixed {
+        sample_mask: default_value(DefaultState::SampleMask, census).map(|mask| [mask as u32; 2]),
+        alpha_to_coverage: default_value(DefaultState::AlphaToCoverage, census).map(|value| value != 0),
+        alpha_to_one: default_value(DefaultState::AlphaToOne, census).map(|value| value != 0),
+        // The census proves every title write of CB_COLOR_CONTROL has the COPY raster op (0xCC).
+        logic_rop: default_value(DefaultState::LogicOpEnable, census).map(|_| 0xCC),
+        depth_clip: default_value(DefaultState::DepthClip, census).map(|value| value != 0),
+        depth_bounds_off: !depth_bounds,
+    }
+}
+
+/// The registers one run's State is held against while a part opens: the sealed words and, for each, the context register
+/// (or the primitive type, uconfig) the live value is read from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Expect {
+    prim: u32,
+    mode: u32,
+    /// The five polygon offset words (clamp, front scale, front offset, back scale, back offset), when the mode enables one.
+    poly: Option<[u32; 5]>,
+    vte: u32,
+    console: [u32; 6],
+    controls: [u32; 2],
+}
+
+/// One run's State, what the claim decides from, and the live words it is held against.
+#[allow(dead_code)] // The state goes to `Plan::emit` with P3b; the claim values with P3a.
+struct RunState {
+    state: EmitState,
+    claim: part::ClaimSealed,
+    expect: Expect,
+}
+
+/// PA_SU_SC_MODE_CNTL as the native raster value stands for it: cull, winding, the walk's mode bits shifted into 5-6, 8 and 9,
+/// and both polygon offset face enables when it has a bias (INFERRED: `mode_witness` refuses a face bit until a trace proves it).
+fn native_mode(raster: RasterValue) -> u32 {
+    (raster.cull & 3) | (u32::from(raster.winding()) << 2) | (((raster.mode << 3) | raster.mode) & 0x360)
+        | if raster.bias_enabled() { 3 << 11 } else { 0 }
+}
+
+/// The primitive type of every native draw (the family's triangle list, expectation row 31).
+const NATIVE_PRIM: u32 = 4;
+/// PA_CL_VTE_CNTL of the family's pass viewport (TRACE-VIEWPORT).
+const NATIVE_VTE: u32 = 0x3F;
+
+/// One run's State from the walk's sealed records, or the refusal. In this order: a diagnosis tune that changes state
+/// (`diag_tune_active`), the pass and its extent (`viewport_uncompared`), the raster record (`raster_witness_differs`), the
+/// preset's controls and a stencil reference the part has no sealed decode of (`depth_control_uncompared`), the depth
+/// attachment (`target_differs`), the seven fields (`state_differs_from_old`, `depth_clip`, `depth_bounds_enabled`).
+fn run_state(walk: &Walk, run: &Run, gate: &StateGate) -> Result<RunState, Refusal> {
+    run_state_with(walk, run, gate.tunes_active, |depth_bounds| game_fixed(gate.census, depth_bounds))
+}
+
+/// `run_state` with the game's values for the seven fields given by `game` (from the sealed preset's depth bounds bit).
+fn run_state_with(walk: &Walk, run: &Run, tunes_active: bool, game: impl FnOnce(bool) -> GameFixed) -> Result<RunState, Refusal> {
+    if tunes_active { return Err(Refusal::DiagTune); }
+    let pass = walk.values.pass.map_err(|_| Refusal::ViewportUnavailable)?;
+    if !extent_in_range(pass.extent) { return Err(Refusal::ViewportUnavailable); }
+    let raster = run.raster.map_err(|_| Refusal::RasterWitness)?;
+    let preset = walk.values.preset.map_err(|_| Refusal::PresetUnavailable)?;
+    let preset = super::super::direct::preset::decode_depth_stencil(&preset).map_err(|_| Refusal::PresetUnavailable)?;
+    // The reference and the masks have no sealed decode (the preset's +0x10..+0x1F is raw): 0, only where they cannot matter.
+    if part::stencil_consumed(preset.depth_control, preset.stencil_control) { return Err(Refusal::PresetUnavailable); }
+    if pass.depth == 0 { return Err(Refusal::Target); }
+    let extent = (pass.extent[0], pass.extent[1]);
+    // zinfo 3 (a depth format) is INFERRED: the claim holds it against the live DB_Z_INFO (`claim_ds` compares `has_z`).
+    let regs = DsRegs {
+        depth_aspect: true, stencil_aspect: pass.owners[8].stencil_present != 0, zinfo: 3,
+        dctl: preset.depth_control, db_render: 0, sctl: preset.stencil_control, refm: 0, refm_bf: 0, shader_control: 0, export_tune: false,
+    };
+    let ds = regs.facts();
+    let Some((topology, _, rect)) = part::topology_of(NATIVE_PRIM) else { return Err(Refusal::RasterWitness) };
+    let mode = native_mode(raster);
+    let scales = raster.scales();
+    let poly = [BIAS_CLAMP_RESET, scales[0], raster.bias[0], scales[1], raster.bias[0]];
+    let facts = RasterRegs {
+        mode, rect, prim: NATIVE_PRIM, indexed: true, restart_word: 0, dctl: preset.depth_control, sctl: preset.stencil_control,
+        z_test: ds.z_test, z_write: ds.z_write, refm: ds.refm, refm_bf: ds.refm_bf, poly, depth_clear: 0, eq_bias: None,
+    }.facts();
+    let console = console_words(extent2d(pass.extent), PASS_VIEWPORT);
+    let (viewport, approximated) = part::viewport_of(NATIVE_VTE, console, extent);
+    if approximated { return Err(Refusal::ViewportUnavailable); }
+    let (x0, y0, x1, y1) = part::native_scissor(extent);
+    if x1 <= x0 || y1 <= y0 { return Err(Refusal::Target); }
+    let scissor = ash::vk::Rect2D { offset: ash::vk::Offset2D { x: x0, y: y0 }, extent: ash::vk::Extent2D { width: (x1 - x0) as u32, height: (y1 - y0) as u32 } };
+    let depth_clamp = part::depth_clamp_of(part::NATIVE_CLIP);
+    let seven = game(preset.depth_bounds).checked(depth_clamp)?;
+    Ok(RunState {
+        state: EmitState::from_facts(topology, viewport, scissor, &facts, &ds, depth_clamp, &seven),
+        claim: part::ClaimSealed { ds: regs, extent },
+        expect: Expect {
+            prim: NATIVE_PRIM, mode, poly: raster.bias_enabled().then_some(poly), vte: NATIVE_VTE, console,
+            controls: [preset.depth_control, preset.stencil_control],
+        },
+    })
+}
+
+impl RunState {
+    /// The State held against the live registers, in the order the checks refuse: the primitive type, the mode and the
+    /// polygon offset words (`raster_witness_differs`), the clip word (`depth_clip_witness_differs`), the viewport words
+    /// (`viewport_witness_differs`), then the depth and stencil controls (`depth_control_uncompared`). `live` reads one register of
+    /// the CP and only ever refuses: nothing it returns reaches the State. Each read is counted in `tally[0]`, the first
+    /// difference in `tally[1]`.
+    fn hold(&self, live: &mut dyn FnMut(crate::gpu::cp::Space, u32) -> u32, tally: &mut [u64; 2]) -> Result<(), Refusal> {
+        use crate::gpu::cp::Space::{Ctx, Uc};
+        let expect = &self.expect;
+        let mut read = |space, index| { tally[0] += 1; live(space, index) };
+        let outcome = (|| {
+            part::prim_witness(read(Uc, 0x242), expect.prim)?;
+            part::mode_witness(expect.mode, read(Ctx, 0x205))?;
+            if let Some(poly) = expect.poly {
+                part::bias_witness(poly, [read(Ctx, 0x2DF), read(Ctx, 0x2E0), read(Ctx, 0x2E1), read(Ctx, 0x2E2), read(Ctx, 0x2E3)])?;
+            }
+            if !part::clip_witness(read(Ctx, 0x204)) { return Err(Refusal::DepthClip); }
+            let vte = read(Ctx, 0x206);
+            let words = [read(Ctx, 0x10F), read(Ctx, 0x110), read(Ctx, 0x111), read(Ctx, 0x112), read(Ctx, 0x113), read(Ctx, 0x114)];
+            if vte & 0x3F != expect.vte & 0x3F || words != expect.console { return Err(Refusal::Viewport); }
+            part::controls_witness(expect.controls, [read(Ctx, 0x200), read(Ctx, 0x10B)])
+        })();
+        tally[1] += u64::from(outcome.is_err());
+        outcome
+    }
+}
+
+impl<'a> Part<'a> {
+    /// The state of each run of the part, in `seal_runs`' order (one entry for each run, and one for each member the walk
+    /// does not hold, which refuses `settled_different`), into `out`: kept across parts, so no allocation after warm-up.
+    fn build_states(&self, out: &mut Vec<Result<RunState, Refusal>>, gate: &StateGate) {
+        out.clear();
+        let mut last = None;
+        for ordinal in self.ordinals.clone() {
+            let Some(member) = self.view.member(ordinal) else { out.push(Err(Refusal::MemberUnsettled)); last = None; continue; };
+            let at = self.view.run_ordinal(member);
+            let Some(run) = self.view.run_of(member) else { out.push(Err(Refusal::MemberUnsettled)); last = None; continue; };
+            if last != Some(at) {
+                out.push(run_state(self.walk, run, gate));
+                last = Some(at);
+            }
+        }
+    }
+}
 
 /// What the sealed walk holds of one run of a part, copied out of its `Run`: the first member of the part in it
 /// and the sealed root words and stage headers. Nothing here is read from the CP's register file.
@@ -234,6 +416,9 @@ pub(super) struct Local {
     /// The sealed runs of the part being opened or issued, filled only for a part that has a plan (`seal_runs`).
     /// Kept across parts: no allocation after warm-up.
     runs: Vec<SealedRun>,
+    /// The State of each run of that part (C2W.27: `build_states`), in the same order and for the same parts as `runs`.
+    /// Kept across parts: no allocation after warm-up.
+    states: Vec<Result<RunState, Refusal>>,
     /// The span of the part being opened: staged here, the CP's from the part's first issued member until it ends.
     /// Kept across parts: no allocation after warm-up.
     span: SpanRecord,
@@ -247,7 +432,7 @@ impl Local {
     pub(super) fn new() -> Self {
         Self { recording: RECORDINGS.fetch_add(1, Relaxed), decision: None,
             opening: [Row::default(); Refusal::ALL.len()], room: [0; ROOM_SLOTS],
-            closing: [[0; CLOSE_CELLS]; Refusal::ALL.len()], price: C2Price::new(true), active: None, sh: Vec::new(), runs: Vec::new(),
+            closing: [[0; CLOSE_CELLS]; Refusal::ALL.len()], price: C2Price::new(true), active: None, sh: Vec::new(), runs: Vec::new(), states: Vec::new(),
             span: SpanRecord::default(), spans: [0; SPAN_SLOTS], first_unowned: 0, c3: Default::default() }
     }
 
@@ -315,7 +500,15 @@ impl Local {
             same
         };
         if let Err(reason) = plan.open(&self.runs, &self.sh, &mut witness) { return Open::Refused(reason); }
-        let claimed = match port.claim_rendering(&plan.uses(), writes) {
+        // Each run's State was built from the sealed records before the plan opened (`build_states`): one it could not build
+        // refuses the part by name, and each is held against the live registers by witnesses that only refuse (C2W.27).
+        if let Err(reason) = self.hold_states(port) { return Open::Refused(reason); }
+        let claimed = port.claim_rendering(&plan.uses(), writes);
+        // The claim's own live reads of the CP are counted witnesses too.
+        let [reads, differs] = counts::take_claim_witness();
+        self.room[ROOM_WITNESS_READS] += reads;
+        self.room[ROOM_WITNESS_DIFFERS] += differs;
+        let claimed = match claimed {
             Ok(claimed) => claimed,
             Err(Stopped::Refused(reason)) => return Open::Refused(reason),
             Err(Stopped::GiveBack) => return Open::GiveBack,
@@ -341,6 +534,23 @@ impl Local {
             Preflight::Refused(reason) => Open::Refused(reason),
             Preflight::GiveBack => Open::GiveBack,
         }
+    }
+
+    /// The part's states against the live registers, counted in the room census: the first run that has none, or whose State a live
+    /// register differs from, refuses the part (`hold`).
+    fn hold_states(&mut self, port: &mut dyn C3Port) -> Result<(), Refusal> {
+        let mut tally = [0u64; 2];
+        let mut outcome = Ok(());
+        for state in &self.states {
+            outcome = match state {
+                Err(reason) => Err(*reason),
+                Ok(run) => run.hold(&mut |space, index| port.live_reg(space, index), &mut tally),
+            };
+            if outcome.is_err() { break; }
+        }
+        self.room[ROOM_WITNESS_READS] += tally[0];
+        self.room[ROOM_WITNESS_DIFFERS] += tally[1];
+        outcome
     }
 
     /// The part ends: its span goes back to the CP first (every held write, in order), then the draw state is restored.
@@ -878,7 +1088,10 @@ fn decide_native<'a>(at: u64, to: u64, worker: bool, command: impl Recorder<'a>)
                 let mut stage = |port: &mut dyn C3Port, record: &mut SpanRecord, sh: &[ShAction]| span_stage(&part, port, record, sh);
                 // A part with no plan reads no run record: nothing is copied before there is a plan to open.
                 let plan = plan_for(&part);
-                if plan.is_some() { part.seal_runs(&mut local.runs); }
+                if plan.is_some() {
+                    part.seal_runs(&mut local.runs);
+                    part.build_states(&mut local.states, &StateGate::live());
+                }
                 match local.open_native(port, part.tag, family, part.ordinals.clone(), member, Some(&mut stage), plan,
                     part_writes(hit.walk, mode), worker && first_command)
                 {
@@ -1222,8 +1435,8 @@ mod tests {
         let words = part::words_known(7);
         assert_eq!(row(&out, "NPASS C2W_ROOM "), format!("NPASS C2W_ROOM label=N view=6 parts=4 members=19 unheld=2 room_short=1 room_unknown_p3=1 ops_need_max=121 ops_need_sum={} words_known_max={words} words_need=unavailable:p3_plan gap_allowance=0 reserved_parts=1 held_claims=1 closed_early=1 words_reserved=0 words_emitted=0 words_over=0 witness_reads=0 witness_differs=0",
             part::ops_need(3) + part::ops_need(5) + part::ops_need(7) + part::ops_need(4)));
-        // Seven room reasons and three P7 reasons joined the 81 rows, then three depth decision reasons and six span reasons: one row for each reason, and the resolver names.
-        assert_eq!(out.lines().filter(|line| line.starts_with("NPASS C2_REFUSE ")).count(), 100);
+        // Seven room reasons and three P7 reasons joined the 81 rows, then three depth decision reasons, six span reasons and four state reasons (C2W.27): one row for each reason, and the resolver names.
+        assert_eq!(out.lines().filter(|line| line.starts_with("NPASS C2_REFUSE ")).count(), 104);
         for name in ["defer_room_short", "room_unknown_p3", "room_batch_changed", "room_cb_changed",
             "room_rendering_changed", "room_handles_changed", "room_grew", "sh_action_unknown", "sh_action_differs", "part_extended",
             "no_ds_effect", "ds_writes_differ", "stencil_export_words", "span_unwatched", "span_state_unread",
@@ -1256,6 +1469,8 @@ mod tests {
         /// The live root pair registers (`ROOT_REGS`) as the CP holds them, and every register `live_reg` was asked for.
         live: [u32; 2],
         reg_reads: Vec<u32>,
+        /// Live registers the C2W.27 state witnesses read, by space and index (checked before the root pair).
+        table: Vec<(crate::gpu::cp::Space, u32, u32)>,
     }
 
     /// The registers of the root pair the fixture's plan witnesses, and what the live register holds for any other.
@@ -1268,7 +1483,7 @@ mod tests {
             Self { log: Vec::new(), globals: ShGlobals::default(), location: 0, identity: ID,
                 claim: Ok(part::Claimed { identity: ID, begun: true }), issued: Vec::new(), applied: Vec::new(),
                 spans: Vec::new(), broken: false, back: None, hand_backs: Vec::new(), closed: false, bounds: Vec::new(),
-                live: ROOT_WORDS, reg_reads: Vec::new() }
+                live: ROOT_WORDS, reg_reads: Vec::new(), table: Vec::new() }
         }
 
         fn count(&self, call: &str) -> usize { self.log.iter().filter(|&&entry| entry == call).count() }
@@ -1293,8 +1508,9 @@ mod tests {
         }
         fn close_graphics(&mut self) { self.log.push("close"); }
         fn open_span(&mut self, record: SpanRecord, at: u64) { self.log.push("open_span"); self.spans.push((record, at)); }
-        fn live_reg(&mut self, _: crate::gpu::cp::Space, index: u32) -> u32 {
+        fn live_reg(&mut self, space: crate::gpu::cp::Space, index: u32) -> u32 {
             self.reg_reads.push(index);
+            if let Some(&(_, _, word)) = self.table.iter().find(|&&(s, i, _)| s == space && i == index) { return word; }
             ROOT_REGS.iter().position(|&reg| reg == index).map_or(POISON, |i| self.live[i])
         }
         fn span_broken(&mut self) -> bool { self.broken }
@@ -1626,7 +1842,7 @@ mod tests {
         assert_eq!(row(&out, "NPASS C2W_ROOM "), format!("NPASS C2W_ROOM label=N view=6 parts=1 members=3 unheld=1 room_short=0 room_unknown_p3=0 ops_need_max={} ops_need_sum={} words_known_max={words} words_need=unavailable:p3_plan gap_allowance=0 reserved_parts=0 held_claims=0 closed_early=0 words_reserved=0 words_emitted=0 words_over=0 witness_reads=0 witness_differs=0",
             part::ops_need(3), part::ops_need(3)));
         // One C2_REFUSE row for each refusal and the resolver names, as before: the cb check reuses `room_cb_changed`.
-        assert_eq!(out.lines().filter(|line| line.starts_with("NPASS C2_REFUSE ")).count(), 100);
+        assert_eq!(out.lines().filter(|line| line.starts_with("NPASS C2_REFUSE ")).count(), 104);
         let (_, port, local, _) = try_open(vec![sealed(0), sealed(1)], ROOT_WORDS);
         assert_eq!(port.count("claim_rendering"), 1);
         assert_eq!(local.room[ROOM_WITNESS_DIFFERS], 0);
@@ -2166,5 +2382,254 @@ mod tests {
         score.fold(&local);
         assert!(line(&score).contains("sh_restores=5 binds_invalidated=2 rendering_begun=1 rendering_reused=3 old_state_in_covered=4 old_core_in_covered=1"));
         assert!(!line(&score).contains("cp_packets_kept"));
+    }
+
+    // ---- C2W.27: the native part's State, one decision with the old draw ----------------------------------------------------
+
+    /// What the game proves for the seven fields in these fixtures: the console defaults, and a depth clip (which no table row
+    /// proves yet) that is the old draw's `!clamp` for a clamped draw.
+    const PROVEN: GameFixed = GameFixed { sample_mask: Some([!0; 2]), alpha_to_coverage: Some(false), alpha_to_one: Some(false),
+        logic_rop: Some(0xCC), depth_clip: Some(false), depth_bounds_off: true };
+
+    /// The S218 preset (DB_DEPTH_CONTROL 0x007007e7 at +4, a zero DB_STENCIL_CONTROL), a 1024x768 pass with a depth target that has
+    /// stencil, and a run whose raster record has the front face culled and no bias.
+    fn state_walk() -> Walk {
+        let mut preset = [0u8; 32];
+        preset[4..8].copy_from_slice(&0x0070_07e7_u32.to_le_bytes());
+        let mut pass = PassSlot { extent: [1024, 768], depth: 0x1000, ..Default::default() };
+        pass.owners[8].stencil_present = 1;
+        Walk { values: OpenValues { pass: Ok(pass), preset: Ok(preset), ..Default::default() }, ..Default::default() }
+    }
+
+    fn state_run() -> Run { Run { raster: Ok(RasterValue { mode: 0, cull: 1, bias: [0, 0] }), ..Default::default() } }
+
+    fn built() -> RunState { run_state_with(&state_walk(), &state_run(), false, |_| PROVEN).ok().unwrap() }
+
+    /// The live registers a run's State is held against, as the CP holds them when they agree.
+    fn live_table(run: &RunState) -> Vec<(crate::gpu::cp::Space, u32, u32)> {
+        use crate::gpu::cp::Space::{Ctx, Uc};
+        let e = run.expect;
+        let mut table = vec![(Uc, 0x242, e.prim | 0x100), (Ctx, 0x205, e.mode), (Ctx, 0x204, part::NATIVE_CLIP), (Ctx, 0x206, e.vte | 0x40),
+            (Ctx, 0x200, e.controls[0]), (Ctx, 0x10B, e.controls[1])];
+        table.extend((0..6).map(|i| (Ctx, 0x10F + i as u32, e.console[i])));
+        if let Some(poly) = e.poly { table.extend((0..5).map(|i| (Ctx, 0x2DF + i as u32, poly[i]))); }
+        table
+    }
+
+    fn hold_over(run: &RunState, table: &[(crate::gpu::cp::Space, u32, u32)]) -> (Result<(), Refusal>, [u64; 2]) {
+        let mut tally = [0; 2];
+        let outcome = run.hold(&mut |space, index| table.iter().find(|&&(s, i, _)| s == space && i == index).map_or(POISON, |&(_, _, word)| word), &mut tally);
+        (outcome, tally)
+    }
+
+    #[test]
+    fn c2w_27_the_native_state_is_the_shared_decision_over_sealed_records() {
+        use ash::vk;
+        let run = built();
+        let state = &run.state;
+        let extent = vk::Extent2D { width: 1024, height: 768 };
+        // The viewport is the family's, written apart (`viewport_from_pass`), and the scissor the whole pass.
+        assert_eq!(state.viewport.0, viewport_from_pass(extent, PASS_VIEWPORT));
+        assert_eq!(state.scissor, vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent });
+        assert_eq!(state.topology, vk::PrimitiveTopology::TRIANGLE_LIST);
+        // The raster record: front culled, counter-clockwise, no restart for a list, no bias.
+        assert_eq!((state.cull, state.front, state.primitive_restart), (vk::CullModeFlags::FRONT, vk::FrontFace::COUNTER_CLOCKWISE, false));
+        assert_eq!((state.depth_bias_enable, state.depth_bias), (false, [0; 3]));
+        // The preset: test and write on, GREATER_OR_EQUAL, stencil test on with ALWAYS and KEEP and zero words (not consumed).
+        assert_eq!((state.depth_test, state.depth_write, state.depth_compare), (true, true, vk::CompareOp::GREATER_OR_EQUAL));
+        assert!(state.stencil_test);
+        for (ops, compare_mask, write_mask, reference) in state.stencil_values() {
+            assert_eq!(ops, (vk::StencilOp::KEEP, vk::StencilOp::KEEP, vk::StencilOp::KEEP, vk::CompareOp::ALWAYS));
+            assert_eq!((compare_mask, write_mask, reference), (0, 0, 0));
+        }
+        // The clamp is the clip word's bit, the clip the game's value (not the old `!clamp`): here they agree, and a
+        // clamped draw with clip on is refused as a difference from the old draw.
+        assert!(state.depth_clamp && !state.depth_clip);
+        assert_eq!((state.depth_bounds_test, state.depth_bounds), (false, [0; 2]));
+        assert_eq!((state.samples, state.sample_mask, state.alpha_to_coverage, state.alpha_to_one), (vk::SampleCountFlags::TYPE_1, [!0; 2], false, false));
+        assert_eq!((state.logic_enable, state.logic_op, state.color_count, state.blend_constants), (false, None, 0, None));
+        assert!(state.colors.iter().all(|slot| *slot == Default::default()));
+        assert_eq!((state.rasterizer_discard, state.polygon_mode, state.line_width), (false, vk::PolygonMode::FILL, 1f32.to_bits()));
+        // The claim's sealed values: depth and stencil aspects, the preset's controls, no reference words.
+        assert_eq!(run.claim.extent, (1024, 768));
+        assert_eq!((run.claim.ds.dctl, run.claim.ds.sctl, run.claim.ds.refm, run.claim.ds.refm_bf), (0x0070_07e7, 0, 0, 0));
+        assert!(run.claim.ds.depth_aspect && run.claim.ds.stencil_aspect);
+        let caps = crate::gpu::native_pass::direct::device::Capabilities {
+            geometry_shader: true, depth_bounds: true, depth_clamp: true, depth_clip: true, alpha_to_one: true, logic_op: true,
+            max_indirect_count: 0, draw_indirect_first_instance: true, depth_bias_clamp: true, fill_mode_non_solid: true, wide_lines: true,
+        };
+        let shader = crate::gpu::native_pass::direct::shaders::GraphicsShaders {
+            vertex: vk::ShaderEXT::from_raw(1), geometry: vk::ShaderEXT::null(), fragment: vk::ShaderEXT::null(),
+        };
+        assert_eq!(state.validate(caps, shader), Ok(()));
+    }
+
+    #[test]
+    fn c2w_27_a_bias_run_has_the_shared_decisions_bias_and_its_face_bit_refuses_until_proven() {
+        let raster = RasterValue { mode: 0, cull: 2, bias: [1.5f32.to_bits(), 0.25f32.to_bits()] };
+        let run = run_state_with(&state_walk(), &Run { raster: Ok(raster), ..Default::default() }, false, |_| PROVEN).ok().unwrap();
+        // Both face enables (inferred), so the front face's words: offset b0, the clamp reset, and scale 16 x b1 over 16.
+        assert!(run.state.depth_bias_enable);
+        assert_eq!(run.state.depth_bias, [raster.bias[0], BIAS_CLAMP_RESET, (f32::from_bits(raster.scales()[0]) / 16.0).to_bits()]);
+        assert_eq!(run.expect.mode & (3 << 11), 3 << 11);
+        // Even a live mode word that agrees refuses: the face bit is not proven (`raster_witness_differs`).
+        let (outcome, tally) = hold_over(&run, &live_table(&run));
+        assert_eq!(outcome, Err(Refusal::RasterWitness));
+        assert_eq!(tally, [2, 1]);
+    }
+
+    #[test]
+    fn c2w_27_the_native_state_refuses_by_name_where_a_sealed_value_is_missing_or_cannot_be_trusted() {
+        let (walk, run) = (state_walk(), state_run());
+        let with = |walk: &Walk, run: &Run| run_state_with(walk, run, false, |_| PROVEN).err();
+        let values = |edit: &dyn Fn(&mut OpenValues)| { let mut walk = walk; edit(&mut walk.values); walk };
+        // A diagnosis tune that changes state (DS_DEPTH_EQUAL_BIAS, `tiny`).
+        assert_eq!(run_state_with(&walk, &run, true, |_| PROVEN).err(), Some(Refusal::DiagTune));
+        // The pass, its extent, the raster record, the preset.
+        assert_eq!(with(&values(&|v| v.pass = Err(Gap::PassSetup)), &run), Some(Refusal::ViewportUnavailable));
+        let mut thin = walk;
+        thin.values.pass = Ok(PassSlot { extent: [0, 768], depth: 1, ..Default::default() });
+        assert_eq!(with(&thin, &run), Some(Refusal::ViewportUnavailable));
+        thin.values.pass = Ok(PassSlot { extent: [0x8000, 768], depth: 1, ..Default::default() });
+        assert_eq!(with(&thin, &run), Some(Refusal::ViewportUnavailable));
+        assert_eq!(with(&walk, &Run::default()), Some(Refusal::RasterWitness));
+        assert_eq!(with(&values(&|v| v.preset = Err(Gap::Preset)), &run), Some(Refusal::PresetUnavailable));
+        // A pass with no depth target is not a depth-only draw.
+        thin.values.pass = Ok(PassSlot { extent: [1024, 768], depth: 0, ..Default::default() });
+        assert_eq!(with(&thin, &run), Some(Refusal::Target));
+        // A stencil the reference and masks can change: no sealed decode, so it refuses (a zero sctl op, or a compare that is not ALWAYS).
+        for (dctl, sctl) in [(0x0070_07e7u32, 0x311u32), (0x0000_07e7, 0), (0x0070_0367, 0)] {
+            let mut preset = [0u8; 32];
+            preset[4..8].copy_from_slice(&dctl.to_le_bytes());
+            preset[12..16].copy_from_slice(&sctl.to_le_bytes());
+            assert_eq!(with(&values(&|v| v.preset = Ok(preset)), &run), Some(Refusal::PresetUnavailable), "{dctl:#x} {sctl:#x}");
+        }
+        // The same preset with the stencil test off passes the reference as 0 (nothing consumes it).
+        let mut preset = [0u8; 32];
+        preset[4..8].copy_from_slice(&0x0070_07e6_u32.to_le_bytes());
+        preset[12..16].copy_from_slice(&0x311_u32.to_le_bytes());
+        assert_eq!(with(&values(&|v| v.preset = Ok(preset)), &run), None);
+        // Depth bounds: the sealed preset's bit 3 decides. Proven off for the part, or `depth_bounds_enabled`.
+        let mut preset = [0u8; 32];
+        preset[4..8].copy_from_slice(&0x0070_07ef_u32.to_le_bytes());
+        let enabled = |v: &mut OpenValues| v.preset = Ok(preset);
+        assert_eq!(run_state_with(&values(&enabled), &run, false, |bounds| GameFixed { depth_bounds_off: !bounds, ..PROVEN }).err(), Some(Refusal::DepthBoundsEnabled));
+        assert_eq!(run_state_with(&walk, &run, false, |bounds| GameFixed { depth_bounds_off: !bounds, ..PROVEN }).err(), None);
+        // The seven fields: a game value that differs from the old draw's, or none that is proven.
+        for game in [GameFixed { sample_mask: Some([!0, 0]), ..PROVEN }, GameFixed { alpha_to_coverage: Some(true), ..PROVEN },
+            GameFixed { alpha_to_one: Some(true), ..PROVEN }, GameFixed { logic_rop: Some(0x66), ..PROVEN },
+            GameFixed { depth_clip: Some(true), ..PROVEN }, GameFixed { sample_mask: None, ..PROVEN }]
+        {
+            assert_eq!(run_state_with(&walk, &run, false, |_| game).err(), Some(Refusal::StateDiffersFromOld), "{game:?}");
+        }
+        assert_eq!(run_state_with(&walk, &run, false, |_| GameFixed { depth_clip: None, ..PROVEN }).err(), Some(Refusal::ClipUnavailable));
+    }
+
+    #[test]
+    fn c2w_27_the_game_values_come_from_the_census_and_the_named_rows_never_from_the_old_draw() {
+        use crate::gpu::native_pass::setters::{Field, Summary};
+        // No census (nothing recorded it yet): only the host constant row is a value; no console default is.
+        let none = game_fixed(Summary::default(), false);
+        assert_eq!(none, GameFixed { alpha_to_one: Some(false), depth_bounds_off: true, ..Default::default() });
+        // A census that proves the game never writes them: the console defaults of D101. The depth clip row is unreadable.
+        let proven = game_fixed(Summary::fixture(None), false);
+        assert_eq!(proven, GameFixed { depth_clip: None, ..PROVEN });
+        // One field's setter seen: that field alone is unproven.
+        assert_eq!(game_fixed(Summary::fixture(Some(Field::SampleMask)), false).sample_mask, None);
+        assert_eq!(game_fixed(Summary::fixture(Some(Field::SampleMask)), false).alpha_to_coverage, Some(false));
+        assert_eq!(game_fixed(Summary::fixture(Some(Field::LogicOp)), false).logic_rop, None);
+        assert!(!game_fixed(Summary::fixture(None), true).depth_bounds_off);
+        // With a proving census and the depth clip still unreadable, the State is refused by that name (not filled in).
+        let gate = StateGate { tunes_active: false, census: Summary::fixture(None) };
+        assert_eq!(run_state(&state_walk(), &state_run(), &gate).err(), Some(Refusal::ClipUnavailable));
+        assert_eq!(run_state(&state_walk(), &state_run(), &StateGate::default()).err(), Some(Refusal::ClipUnavailable));
+    }
+
+    #[test]
+    fn c2w_27_the_witnesses_only_refuse_and_count_each_read_and_the_first_difference() {
+        use crate::gpu::cp::Space::{Ctx, Uc};
+        let run = built();
+        let before = run.state.clone();
+        let table = live_table(&run);
+        let (outcome, tally) = hold_over(&run, &table);
+        // The primitive type, the mode, the clip word, the viewport transform and its six words, both controls.
+        assert_eq!((outcome, tally), (Ok(()), [12, 0]));
+        // Each live word poisoned in turn refuses by its name, and the State never changes.
+        for (space, index, reason) in [(Uc, 0x242, Refusal::RasterWitness), (Ctx, 0x205, Refusal::RasterWitness), (Ctx, 0x204, Refusal::DepthClip),
+            (Ctx, 0x206, Refusal::Viewport), (Ctx, 0x10F, Refusal::Viewport), (Ctx, 0x114, Refusal::Viewport),
+            (Ctx, 0x200, Refusal::PresetUnavailable), (Ctx, 0x10B, Refusal::PresetUnavailable)]
+        {
+            let poisoned: Vec<_> = table.iter().map(|&(s, i, word)| (s, i, if (s, i) == (space, index) { POISON } else { word })).collect();
+            let (outcome, tally) = hold_over(&run, &poisoned);
+            assert_eq!(outcome, Err(reason), "{index:#x}");
+            assert_eq!(tally[1], 1, "{index:#x}");
+            assert!(tally[0] >= 1 && tally[0] <= 12);
+        }
+        // The kill bit of the clip word.
+        let killed: Vec<_> = table.iter().map(|&(s, i, word)| (s, i, if i == 0x204 { word | 1 << 22 } else { word })).collect();
+        assert_eq!(hold_over(&run, &killed).0, Err(Refusal::DepthClip));
+        assert_eq!(run.state, before);
+    }
+
+    #[test]
+    fn c2w_27_a_part_with_a_run_that_has_no_state_refuses_by_name_before_the_claim() {
+        defer::claim(CBS.map(ash::vk::CommandBuffer::from_raw));
+        let mut port = Rec::new();
+        let mut local = Local::new();
+        local.sh = vec![[None, None]; 2];
+        local.runs = vec![sealed(0)];
+        local.states = vec![Err(Refusal::DiagTune)];
+        let globals = port.globals;
+        let opened = local.claim_part(&mut port, TAG, FAMILY, 0..2, Box::new(Fake::new(false, Default::default())), globals, [true, false], true);
+        assert!(matches!(opened, Open::Refused(Refusal::DiagTune)));
+        assert_eq!(port.count("claim_rendering"), 0);
+        // A state a live register differs from refuses the same way, counted.
+        let run = built();
+        local.states = vec![Ok(run)];
+        let table = { let run = local.states[0].as_ref().ok().unwrap(); live_table(run) };
+        port.table = table.iter().map(|&(s, i, word)| (s, i, if i == 0x10F { POISON } else { word })).collect();
+        let opened = local.claim_part(&mut port, TAG, FAMILY, 0..2, Box::new(Fake::new(false, Default::default())), globals, [true, false], true);
+        assert!(matches!(opened, Open::Refused(Refusal::Viewport)));
+        assert_eq!(port.count("claim_rendering"), 0);
+        assert_eq!(local.room[ROOM_WITNESS_DIFFERS], 1);
+        // Held, the part opens, with every read counted in the room census.
+        let reads = local.room[ROOM_WITNESS_READS];
+        port.table = table;
+        let opened = local.claim_part(&mut port, TAG, FAMILY, 0..2, Box::new(Fake::new(false, Default::default())), globals, [true, false], true);
+        assert!(matches!(opened, Open::Opened));
+        assert_eq!(port.count("claim_rendering"), 1);
+        assert_eq!(local.room[ROOM_WITNESS_READS], reads + 2 + 12);
+        assert_eq!(local.room[ROOM_WITNESS_DIFFERS], 1);
+        let _ = defer::release();
+    }
+
+    #[test]
+    fn c2w_27_a_part_with_no_native_states_is_unchanged() {
+        // The changes-nothing case: with no states (a part without a plan builds none) the opening reads no register,
+        // makes no witness read, and behaves as before the State existed.
+        let mut port = Rec::new();
+        let (local, _) = open(3, &mut port, false);
+        assert!(local.states.is_empty());
+        // The only register reads are the plan's own root witnesses (two runs, two registers each), as before.
+        assert_eq!(port.reg_reads, [0x90, 0x91, 0x90, 0x91]);
+        assert_eq!(local.room[ROOM_WITNESS_READS], 4);
+        assert_eq!(local.room[ROOM_WITNESS_DIFFERS], 0);
+        assert_eq!(port.count("claim_rendering"), 1);
+        // The claim's own witness cells are drained into the census after each claim and start empty.
+        assert_eq!(counts::take_claim_witness(), [0, 0]);
+        counts::note_claim_witness(true);
+        counts::note_claim_witness(false);
+        assert_eq!(counts::take_claim_witness(), [2, 1]);
+        let _ = defer::release();
+    }
+
+    #[test]
+    fn c2w_27_the_refusal_census_prints_one_row_for_each_new_name() {
+        let score = c3::Score::new(1, c3::Mode::Native);
+        let mut out = String::new();
+        render(&mut out, "N", Some(6), 32, 1.0, Some(&score));
+        for name in ["raster_witness_differs", "diag_tune_active", "state_differs_from_old", "depth_bounds_enabled", "depth_control_uncompared"] {
+            assert!(out.contains(&format!("NPASS C2_REFUSE label=N phase=open reason={name} parts=0")), "{name}");
+        }
     }
 }

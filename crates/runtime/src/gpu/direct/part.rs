@@ -143,7 +143,16 @@ pub(in crate::gpu::native_pass) fn preflight<R>(
     })
 }
 
-impl<R> Prepared<R> {
+/// A reservation that learns when a member of its part has been issued.
+pub(in crate::gpu::native_pass) trait Held {
+    fn issued(&mut self);
+}
+
+impl Held for () {
+    fn issued(&mut self) {}
+}
+
+impl<R: Held> Prepared<R> {
     /// C3 supplies the member claim. A failed claim has no emission. Expand
     /// the five settled words only on the successful side of the claim.
     /// `recheck` holds the reservation at this member, before its claim. A
@@ -174,6 +183,7 @@ impl<R> Prepared<R> {
             self.last = Some(member);
             let (count, instances, first, vertex, instance) = words.expanded();
             emit(&mut self.reservation, super::draw::Draw::Expanded(count, instances, first, vertex, instance), price);
+            self.reservation.issued();
             price.emitted(first_member, self.family);
             RuntimeRoute::Issued
         })
@@ -221,6 +231,12 @@ pub(in crate::gpu::native_pass) struct Room {
     snap: RoomSnap,
     identity: Identity,
     handles: u64,
+    /// A member of this part has been issued, so the walk's base ops are spent.
+    issued: bool,
+}
+
+impl Held for Room {
+    fn issued(&mut self) { self.issued = true; }
 }
 
 /// What the owner reads at a claim, to hold the reservation against.
@@ -240,14 +256,15 @@ impl Room {
         identity: Identity, handles: u64, members: usize, words: usize,
     ) -> Result<Self, Refusal> {
         match defer::native_reserve(ops_need(members), words) {
-            Ok(snap) => Ok(Self { snap, identity, handles }),
+            Ok(snap) => Ok(Self { snap, identity, handles, issued: false }),
             Err(RoomError::Unheld) => Err(Refusal::Unheld),
             Err(RoomError::Short) => Err(Refusal::DeferRoomShort),
         }
     }
 
     /// Checks, before the claim of `member` of a part ending at `end`, that
-    /// the reservation still stands. Old state traffic between members has
+    /// the reservation still stands. The walk's 72 base ops count only before
+    /// the first issued member; after it the rest need 7 per remaining member. Old state traffic between members has
     /// landed by now, and only this thread writes the list. Equal capacities
     /// with enough spare room mean the part's commands cannot reallocate.
     pub(in crate::gpu::native_pass) fn hold(&self, live: &Live, end: usize, member: usize) -> Result<(), Refusal> {
@@ -264,7 +281,9 @@ impl Room {
         if live.handles != self.handles { return Err(Refusal::RoomHandlesChanged); }
         let Some(now) = now else { return Err(Refusal::Unheld); };
         if now.ops_cap != self.snap.ops_cap || now.words_cap != self.snap.words_cap { return Err(Refusal::RoomGrew); }
-        if now.ops_cap.saturating_sub(now.ops_len) < ops_need(end.saturating_sub(member))
+        let left = end.saturating_sub(member);
+        let need = if self.issued { left.saturating_mul(7) } else { ops_need(left) };
+        if now.ops_cap.saturating_sub(now.ops_len) < need
             || now.words_cap.saturating_sub(now.words_len) < live.words_left
         {
             return Err(Refusal::DeferRoomShort);
@@ -545,15 +564,45 @@ mod tests {
         }, Refusal::RoomGrew);
         closed_case(|| {
             // Old state traffic spent the spare room without growing the list.
+            // Member 0 has issued, so members 1 and 2 need 7 ops each.
             while {
                 let snap = defer::native_snapshot().unwrap();
-                snap.ops_cap - snap.ops_len >= ops_need(2)
+                snap.ops_cap - snap.ops_len >= 2 * 7
             } {
                 assert!(defer::checkpoint(cb(), 1));
             }
             live()
         }, Refusal::DeferRoomShort);
         closed_case(|| Live { words_left: usize::MAX, ..live() }, Refusal::DeferRoomShort);
+    }
+
+    #[test]
+    fn room_exact_size_holds_after_member_zero_spends_the_base_ops() {
+        const M: usize = 3;
+        let snap = |ops_len, ops_cap| RoomSnap { generation: 1, cb: 5, ops_len, ops_cap, words_len: 0, words_cap: 64 };
+        let room = |ops_cap| Room { snap: snap(0, ops_cap), identity: BATCH, handles: HANDLES, issued: false };
+        let live = |ops_len, ops_cap| Live { identity: BATCH, handles: HANDLES, snap: Some(snap(ops_len, ops_cap)), words_left: 8 };
+        let exact = ops_need(M);
+        // Exact size: member 0 issues and consumes its 72 + 7, then member 1 and 2 hold.
+        let mut prepared = room_part(room(exact));
+        let mut price = C2Price::new(false);
+        assert_eq!(prepared.issue(TAG, 0, DRAW, &mut price, |r| r.hold(&live(0, exact), M, 0), || true, |_, _, _| ()),
+            RuntimeRoute::Issued);
+        assert_eq!(prepared.issue(TAG, 1, DRAW, &mut price, |r| r.hold(&live(72 + 7, exact), M, 1), || true, |_, _, _| ()),
+            RuntimeRoute::Issued);
+        assert_eq!(prepared.issue(TAG, 2, DRAW, &mut price, |r| r.hold(&live(72 + 14, exact), M, 2), || true, |_, _, _| ()),
+            RuntimeRoute::Issued);
+        assert_eq!(prepared.early_close(), None);
+        // One op short after member 0: member 1 closes the part as defer_room_short.
+        let mut prepared = room_part(room(exact));
+        assert_eq!(prepared.issue(TAG, 0, DRAW, &mut price, |r| r.hold(&live(0, exact), M, 0), || true, |_, _, _| ()),
+            RuntimeRoute::Issued);
+        assert_eq!(prepared.issue(TAG, 1, DRAW, &mut price, |r| r.hold(&live(72 + 7 + 1, exact), M, 1), || panic!("claimed"),
+            |_, _, _| panic!("emitted")), RuntimeRoute::Old);
+        assert_eq!(prepared.early_close(), Some(Refusal::DeferRoomShort));
+        // Before any issue the base ops still count: one op short refuses member 0.
+        assert_eq!(room(exact).hold(&live(1, exact), M, 0), Err(Refusal::DeferRoomShort));
+        assert_eq!(room(exact).hold(&live(0, exact), M, 0), Ok(()));
     }
 
     #[test]

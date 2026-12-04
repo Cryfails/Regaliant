@@ -720,6 +720,17 @@ fn registered_size(b: &DisplayBuffer) -> Option<(u32, u32)> {
 /// the buffer's address (`DS_GPU=1`), else a black frame of the buffer's size
 /// (never raw guest memory, which is tiled).
 fn present_buffer(b: &DisplayBuffer, tag: u64) {
+    // (Native running on its own: its pictures only, through its own presenter; main's device is
+    // not made, NATIVE-DESIGN.md 7o. Before its first picture the window stays as it is.)
+    if crate::native_rt::own() {
+        if let Some(Some(p)) = crate::native_rt::present::take(b.addr) {
+            let hdr = PORT.lock().as_ref().and_then(|p| p.sets.get(b.set as usize).copied().flatten()).is_some_and(|a| is_hdr_format(a.pixel_format));
+            if let Some(p) = crate::native_rt::present::show(p, hdr) {
+                crate::native_rt::present::requeue(p);
+            }
+        }
+        return;
+    }
     if crate::gpu::vk::try_ctx().is_none() {
         return;
     }
@@ -938,6 +949,10 @@ fn maybe_screenshot(b: &DisplayBuffer, flip: u64) {
             };
             crate::native_rt::present::request_shot(dir.join(format!("{stem}-native.png")), half);
         }
+    }
+    // (Native running on its own: its picture is the only one, main's renderer not made.)
+    if crate::native_rt::own() {
+        return;
     }
     match read() {
         Ok((raw, format, w, h, path)) => {

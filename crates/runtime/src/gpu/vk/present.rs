@@ -818,6 +818,15 @@ pub fn init(title: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The window alone, without main's device (native running on its own, NATIVE-DESIGN.md 7o: its
+/// own presenter shows the frames, `native_rt::present`). The window's area counts as shown
+/// (`active`, `area`) as with `init`.
+pub fn init_window_only(title: &str) -> Result<(), String> {
+    window::create(title, 1280, 720)?;
+    ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
+}
+
 fn barrier(c: &super::Ctx, cmd: vk::CommandBuffer, img: vk::Image, old: vk::ImageLayout, new: vk::ImageLayout) {
     let b = vk::ImageMemoryBarrier::default()
         .src_access_mask(vk::AccessFlags::MEMORY_WRITE)

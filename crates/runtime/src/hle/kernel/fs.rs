@@ -461,11 +461,11 @@ fn open_in_archive(path: &str, flags: i32, a: &Arc<Archive>, p: &str) -> i32 {
 }
 
 /// Reads an archive file into guest memory (`buf`), as the kernel would a host file: the
-/// decompression writes the title's pages, made writable first (`track::host_write`).
+/// decompression writes the title's pages, made writable first (`memhooks::host_write`).
 pub fn read_archive_into(path: &str, a: &Archive, node: u32, buf: &mut [u8], off: u64) -> std::io::Result<usize> {
     let base = buf.as_ptr() as u64;
     let len = buf.len() as u64;
-    let _w = crate::gpu::track::host_write(base, len);
+    let _w = crate::memhooks::host_write(base, len);
     crate::gpu::exec::trace_writes(|| format!("archive read of '{path}' [{off:#x}]"), base, len);
     let what = || format!("read of '{path}' [{off:#x}] into {base:#x} (archive)");
     let r = crate::mem::kernel_io(&what, base, len, true, || a.read_at(node, off, &mut *buf));
@@ -536,7 +536,7 @@ pub fn pread_fd(fd: i32, buf: &mut [u8], off: u64) -> Result<usize, i32> {
         Kind::File { file, .. } => {
             let t0 = std::time::Instant::now();
             // The kernel writes the buffer: write-tracked pages cannot fault.
-            let _w = crate::gpu::track::host_write(buf.as_ptr() as u64, buf.len() as u64);
+            let _w = crate::memhooks::host_write(buf.as_ptr() as u64, buf.len() as u64);
             crate::gpu::exec::trace_writes(|| format!("file read (fd {fd}) [{off:#x}]"), buf.as_ptr() as u64, buf.len() as u64);
             let mut done = 0;
             let base = buf.as_ptr() as u64;
@@ -558,7 +558,7 @@ pub fn pread_fd(fd: i32, buf: &mut [u8], off: u64) -> Result<usize, i32> {
             let start = (off as usize).min(d.len());
             let n = buf.len().min(d.len() - start);
             let what = || format!("read of '{}' [{off:#x}] (memory)", f.path);
-            let _w = crate::gpu::track::host_write(buf.as_ptr() as u64, n as u64);
+            let _w = crate::memhooks::host_write(buf.as_ptr() as u64, n as u64);
             crate::mem::kernel_io(&what, buf.as_ptr() as u64, n as u64, true, || {
                 buf[..n].copy_from_slice(&d[start..start + n]);
                 Ok(n)

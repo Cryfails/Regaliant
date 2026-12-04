@@ -43,10 +43,11 @@ fn images_on() -> bool {
 /// the whole scene beside main on one GPU and fell behind).
 /// Every frame drawn: main's textures shared with the executor (main's image memory exported, the
 /// executor's images of textures made over it: no copies of them, no fills;
-/// `DS_NATIVE_SHARE_TEXTURES=0` off). Main's allocator reads it (`gpu::slab::exporting`).
+/// `DS_NATIVE_SHARE_TEXTURES=0` off). Main's allocator reads it (`gpu::slab::exporting`). Never
+/// with native textures (`super::tex`: the executor's textures are its own).
 pub fn shares_textures() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| on() && continuous() && std::env::var("DS_NATIVE_SHARE_TEXTURES").ok().as_deref() != Some("0"))
+    *ON.get_or_init(|| on() && continuous() && !super::tex::on() && std::env::var("DS_NATIVE_SHARE_TEXTURES").ok().as_deref() != Some("0"))
 }
 
 pub(crate) fn continuous() -> bool {
@@ -1038,7 +1039,7 @@ fn snap_poll(todo: &mut VecDeque<(usize, Vec<(u64, u64)>)>) -> bool {
         // (Late: the label met the wait between two looks and moved on, as main's command
         // processors saw it; an equality wait's counter passed. A label equal to 1 for a moment,
         // then 0x212, stalled the executor at the title's logo, 2026-11-28.)
-        let late = !now && (crossed || (s.created.elapsed() > Duration::from_millis(1) && crate::gpu::cp::label_met_since(s.addr, s.wide, s.func, s.mask, s.reference, s.created)));
+        let late = !now && (crossed || (!super::own() && s.created.elapsed() > Duration::from_millis(1) && crate::gpu::cp::label_met_since(s.addr, s.wide, s.func, s.mask, s.reference, s.created)));
         if now || late {
             if late {
                 SNAP_LATE.fetch_add(1, Ordering::Relaxed);
@@ -1220,6 +1221,12 @@ static EXEC_STOP: AtomicBool = AtomicBool::new(false);
 /// programs open it sat out after ~50-150 gameplay flips (video memory 22.0 of 22.8 GB, ~2 GB of
 /// physical memory free, the executor's images ~6 GiB), run -173102.
 static MEM_PRESSURE: AtomicBool = AtomicBool::new(false);
+/// Its video memory's part (the process above `pressure_vram_pct` of its budget): with native
+/// textures only that gives textures back early (`super::tex`). Textures are video memory, and
+/// each one given back is detiled again on the executor's thread at its next use: under the
+/// system memory's pressure alone, ~4 GB free on this PC most of the time, the turn at 1-1's load
+/// made 2,474 textures anew (8.6 GB, ~0.8 s of the executor's thread, run -210505).
+static VRAM_PRESSURE: AtomicBool = AtomicBool::new(false);
 const PRESSURE_MEMORY_MIB: u64 = 4096;
 
 /// Set while the every-frame executor sits out frames for memory.
@@ -2829,7 +2836,7 @@ fn take_check() -> u64 {
 static FLIP_PARTS: AtomicU64 = AtomicU64::new(0);
 
 /// A flip op's timed parts (`Op::Flip`), and the rest after them.
-const FLIP_PART_NAMES: [&str; 9] = ["the frames' wait", "images given back", "the mirror's trim", "images filled", "main's changed images", "compressed blocks", "the picture", "the pipeline cache's save", "the rest"];
+const FLIP_PART_NAMES: [&str; 9] = ["the frames' wait", "images given back", "the mirror's trim", "images filled", "the textures' changes", "compressed blocks", "the picture", "the pipeline cache's save", "the rest"];
 
 /// `DS_NATIVE_WALK_LISTS=0`: the walk's old way, every command's image bases looked up and its
 /// pages and bases listed for the taint even when nothing is tainted, and each submission's op list
@@ -3849,7 +3856,11 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                             }
                             GuestDone::Written(v) => {
                                 for (b, n) in v {
-                                    crate::gpu::track::cpu_range(b, n, None);
+                                    if super::own() {
+                                        super::watch::landed(b, n);
+                                    } else {
+                                        crate::gpu::track::cpu_range(b, n, None);
+                                    }
                                 }
                             }
                             GuestDone::WriteBacks(base, list, rel, v) => {
@@ -4230,6 +4241,18 @@ fn nan_watch_hot() -> u16 {
     *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_NAN_WATCH_HOT").ok().and_then(|v| v.parse().ok()).unwrap_or(27))
 }
 static HOT_SEEN: AtomicBool = AtomicBool::new(false);
+
+/// `DS_NATIVE_EXEC_NAN_WATCH_CLEAR=<hex base>+...` (diagnosis, with `_HOT` below 27): at the hot
+/// texels' first sight those images are cleared instead of the next frame dumped, and again at a
+/// return after the 12 flips that follow (five clears at most), the watch at every flip in those
+/// 12: garbage back at once is fed every frame, garbage gone for good entered once.
+fn nan_watch_clear() -> &'static [u64] {
+    static V: OnceLock<Vec<u64>> = OnceLock::new();
+    V.get_or_init(|| std::env::var("DS_NATIVE_EXEC_NAN_WATCH_CLEAR").unwrap_or_default().split(['+', ',']).filter_map(|v| u64::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok()).collect())
+}
+/// The watch's clears so far, and the flip until which it watches every flip (`nan_watch_clear`).
+static NAN_CLEARS: AtomicU64 = AtomicU64::new(0);
+static NAN_DENSE_TO: AtomicU64 = AtomicU64::new(0);
 /// The flip at which the NaN watch saw the rise (0: none yet), for the walk's drift check.
 static NAN_ONSET: AtomicU64 = AtomicU64::new(0);
 static NAN_ONSET_SENT: AtomicBool = AtomicBool::new(false);
@@ -4564,23 +4587,43 @@ impl std::ops::Sub for Tick {
     }
 }
 
+/// The executor's device's memory budget probe (`Gpu::budget`), for any thread.
+static NATIVE_BUDGET: OnceLock<::native::gpu::Budget> = OnceLock::new();
+
+/// The process's use of the largest device-local heap and its budget (VK_EXT_memory_budget):
+/// through the executor's device on its own, else main's.
+fn device_budget() -> Option<(u64, u64)> {
+    if super::own() {
+        return NATIVE_BUDGET.get()?.device();
+    }
+    crate::gpu::vk::try_ctx()?.device_budget()
+}
+
 fn memory_line(phys: u64, commit: u64) -> String {
-    let main = crate::gpu::images::native_census().unwrap_or_else(|| "main's images busy".to_string());
     let win = crate::hostload::ours_vram().map_or("?".to_string(), |b| (b >> 20).to_string());
+    if super::own() {
+        return format!("{}; the process's dedicated video memory as Windows counts it {win} MiB", memory_line_own(phys, commit));
+    }
+    let main = crate::gpu::images::native_census().unwrap_or_else(|| "main's images busy".to_string());
     format!("{}; {main}; main's device allocations so far (frees not counted): {}; the process's dedicated video memory as Windows counts it {win} MiB", memory_line_own(phys, commit), crate::gpu::vk::alloc_census())
 }
 
 /// The process's use of the largest heap that is not device-local and its budget (VK_EXT_memory_budget).
 pub(super) fn host_heap() -> String {
-    crate::gpu::vk::ctx().host_budget().map_or("unknown".to_string(), |(u, b)| format!("{} of budget {} MiB", u >> 20, b >> 20))
+    let b = if super::own() { NATIVE_BUDGET.get().and_then(|b| b.host()) } else { crate::gpu::vk::try_ctx().and_then(|c| c.host_budget()) };
+    b.map_or("unknown".to_string(), |(u, b)| format!("{} of budget {} MiB", u >> 20, b >> 20))
 }
 
 fn memory_line_own(phys: u64, commit: u64) -> String {
     let (private, resident) = process_mib();
-    let vram = crate::gpu::vk::ctx().device_budget().map_or("unknown".to_string(), |(u, b)| format!("{} of budget {} MiB", u >> 20, b >> 20));
+    let vram = device_budget().map_or("unknown".to_string(), |(u, b)| format!("{} of budget {} MiB", u >> 20, b >> 20));
     // (The system-memory heap: the imports of guest memory and every host-visible allocation of
     // both devices count there; a lost device's report gives it too.)
-    let vram = format!("{vram} (and {} MiB the driver counts twice: main's video memory the executor imported), system memory's heap {}", crate::gpu::vk::IMPORTED_TWICE.load(Ordering::Relaxed) >> 20, host_heap());
+    let vram = if super::own() {
+        format!("{vram}, system memory's heap {}", host_heap())
+    } else {
+        format!("{vram} (and {} MiB the driver counts twice: main's video memory the executor imported), system memory's heap {}", crate::gpu::vk::IMPORTED_TWICE.load(Ordering::Relaxed) >> 20, host_heap())
+    };
     let snaps: u64 = SNAPS.lock().values().map(|s| s.copied.values().map(|b| b.len() as u64).sum::<u64>()).sum();
     let (bl, bn, bm, bmn) = ::native::gpu::buffer_census();
     let ic = |i: usize| EXEC_IMG_CENSUS[i].load(Ordering::Relaxed);
@@ -9557,7 +9600,8 @@ struct Run {
     /// from then on and every check says so (before, the loss was only
     /// counted and the checks read as frames never drained).
     lost: Option<u64>,
-    /// The native picture (`present`): 0 not yet decided, 1 shared slots, 2 through host memory.
+    /// The native picture (`present`): 0 not yet decided, 1 shared slots, 2 through host memory, 3
+    /// none (native on its own without a presenter of its own).
     share_form: u8,
     /// Shared: the last picture's number, each slot's last picture, the copies not yet known
     /// done (slot, picture, the executor's timeline value, buffer address), the pictures left
@@ -10027,6 +10071,9 @@ impl Run {
         if continuous() && !alone() && self.holds < if hold_checks() { 4 } else { 2 } {
             return;
         }
+        if self.share_form == 3 {
+            return;
+        }
         if self.share_form == 0 {
             // (Decided at the first flip of a buffer the executor has drawn: its first flip after
             // the sync was of the other one, which it had not, and the host form stayed.)
@@ -10034,8 +10081,20 @@ impl Run {
                 return;
             }
             self.share_form = 2;
-            let why = super::present::shared_why_not();
-            if !why.is_empty() {
+            let why = if super::own() { String::new() } else { super::present::shared_why_not() };
+            if super::own() {
+                // (Native on its own: its own presenter, NATIVE-DESIGN.md 7o. Without one the
+                // window shows nothing: the host form's pictures need main's presenter.)
+                let (w, h, f) = self.img.display_image(a).map(|i| (i.desc.width, i.desc.height, i.desc.format)).unwrap_or_default();
+                match self.own_open(w, h, f) {
+                    Ok(()) => self.share_form = 1,
+                    Err(e) => {
+                        crate::error!("native present: no presenter of its own ({e}): the window shows nothing");
+                        self.share_form = 3;
+                        return;
+                    }
+                }
+            } else if !why.is_empty() {
                 crate::info!("native present: pictures through host memory ({why})");
             } else if let Some(img) = self.img.display_image(a) {
                 {
@@ -10083,6 +10142,22 @@ impl Run {
             let _ = self.ex.wait_idle();
         }
         let Some(img) = self.img.display_image(a) else { return };
+        // (Native on its own: the pictures' size or format changed, the slots made again.)
+        let want = (img.desc.width, img.desc.height, img.desc.format);
+        if super::own() && self.ex.share_desc() != Some(want) {
+            crate::info!("native present: the pictures now {}x{} {:?}: the slots made again", want.0, want.1, want.2);
+            super::present::own_retire();
+            if let Err(e) = self.ex.share_close() {
+                crate::error!("native present: the slots not closed ({e})");
+                return;
+            }
+            if let Err(e) = self.own_open(want.0, want.1, want.2) {
+                crate::error!("native present: the slots not made again ({e}): the window keeps its last picture");
+                self.share_form = 3;
+                return;
+            }
+        }
+        let Some(img) = self.img.display_image(a) else { return };
         match self.ex.share_copy(img, slot) {
             Ok(v) => {
                 self.share_n += 1;
@@ -10107,6 +10182,23 @@ impl Run {
                 self.share_form = 2;
             }
         }
+    }
+
+    /// Native on its own: the pictures' slots of `w`x`h` `f` opened on the executor's device and
+    /// given to its own presenter (`present::attach_own`), every slot free.
+    fn own_open(&mut self, w: u32, h: u32, f: ash::vk::Format) -> Result<(), String> {
+        if w == 0 || h == 0 {
+            return Err("no picture".into());
+        }
+        let slots = self.ex.share_open_local(w, h, f)?;
+        let (d, t) = self.ex.timeline_probe();
+        super::present::set_probe(d, t);
+        if let Err(e) = super::present::attach_own(&self.ex.gpu, t, slots, w, h, f, self.share_n + 1) {
+            let _ = self.ex.share_close();
+            return Err(e);
+        }
+        self.share_slots = [0; ::native::exec::SHARE_SLOTS];
+        Ok(())
     }
 
     /// Every frame drawn: the wait snapshots (`Snap`) as a held frame's release applies them,
@@ -10639,7 +10731,7 @@ impl Run {
             kinds.sort_by(|a, b| b.0.total_cmp(&a.0));
             let kinds: Vec<String> = kinds.iter().map(|(t, n)| format!("{n} {t:.2}")).collect();
             crate::info!(
-                "native exec: the last {} flips in {:.1} s ({:.1} a second), a flip: {:.0} draws and {:.0} dispatches, busy {:.1} ms (ops: {}; snapshots applied before ops {:.2} (at their marks {:.2}), of it waiting for them {:.2}, {} missed, {} taken late and {} by the executor so far, {} on main's command processor's thread as it began their submissions ({:.0} ms in all: {} copies there over {} pages, {:.0} ms waiting for copies begun elsewhere), pages copied {} and {} found as at the walk so far; image refresh checks so far {:.1} ms in all, flips whose textures waited for the refresh's thread {}), idle {:.1}, blocked {:.1}; within them waiting for its GPU {:.1} ms ({:.1} at flips for the frame before last) and submitting {:.1} (the submission thread {:.1} on its own, {:.1} waiting for the recording worker's batches); barriers {:.0} full and {:.0} light; draws' parts: pipeline key {:.2}, records and images {:.2}, targets {:.2}, recording {:.2}; takes' parts: windows due {:.2}, looks {:.2}, pages {:.2}, copies {:.2}; uploads {:.1} MiB ({:.1} from snapshots); so far {} image fills and {} fast clears predicted, {} checks done, {} wrong, {} unchecked; {} pictures published, {} skipped for want of a free slot (the window's newest done {}); ops failed so far: {}; T#s read again so far {}, as at the walk {}, not read {} (in pages GPU work wrote that guest memory does not hold yet, or unreadable), changed {} (to one main's cache holds no image for {}, no room {})",
+                "native exec: the last {} flips in {:.1} s ({:.1} a second), a flip: {:.0} draws and {:.0} dispatches, busy {:.1} ms (ops: {}; snapshots applied before ops {:.2} (at their marks {:.2}), of it waiting for them {:.2}, {} missed, {} taken late and {} by the executor so far, {} on main's command processor's thread as it began their submissions ({:.0} ms in all: {} copies there over {} pages, {:.0} ms waiting for copies begun elsewhere), pages copied {} and {} found as at the walk so far; image refresh checks so far {:.1} ms in all, flips whose textures waited for the refresh's thread {}), idle {:.1}, blocked {:.1}; within them waiting for its GPU {:.1} ms ({:.1} at flips for the frame before last) and submitting {:.1} (the submission thread {:.1} on its own, {:.1} waiting for the recording worker's batches); barriers {:.0} full and {:.0} light; draws' parts: pipeline key {:.2}, records and images {:.2}, targets {:.2}, recording {:.2}; takes' parts: windows due {:.2}, looks {:.2}, pages {:.2}, copies {:.2}; uploads {:.1} MiB ({:.1} from snapshots); so far {} image fills and {} fast clears predicted, {} checks done, {} wrong, {} unchecked; {} pictures published, {} skipped for want of a free slot (the window's newest done {}); ops failed so far: {}; T#s read again so far {}, as at the walk {}, not read {} (in pages GPU work wrote that guest memory does not hold yet, or unreadable), changed {} (to one of no image (a null T#, or none main's cache holds) {}, no room {})",
                 fl as u64,
                 secs,
                 fl / secs.max(1e-9),
@@ -12562,7 +12654,7 @@ impl Run {
             return;
         }
         self.lost = Some(self.flips);
-        crate::error!("native exec: the executor's device was lost at flip {} (queue {q:#x}: {e}); the driver's report: {}; the mirror at device addresses {:#x}..{:#x} (guest {:#x}..); checkpoints: {}; video memory: the system memory's heap {}, the device's {}; its work is dropped from here on", self.flips, self.ex.gpu.fault_report(), self.ex.mirror.address, self.ex.mirror.address + self.ex.mirror.size, self.ex.mirror.base, self.ex.checkpoint_report(), host_heap(), crate::gpu::vk::ctx().device_budget().map_or("unknown".to_string(), |(u, b)| format!("{} of budget {} MiB", u >> 20, b >> 20)));
+        crate::error!("native exec: the executor's device was lost at flip {} (queue {q:#x}: {e}); the driver's report: {}; the mirror at device addresses {:#x}..{:#x} (guest {:#x}..); checkpoints: {}; video memory: the system memory's heap {}, the device's {}; its work is dropped from here on", self.flips, self.ex.gpu.fault_report(), self.ex.mirror.address, self.ex.mirror.address + self.ex.mirror.size, self.ex.mirror.base, self.ex.checkpoint_report(), host_heap(), device_budget().map_or("unknown".to_string(), |(u, b)| format!("{} of budget {} MiB", u >> 20, b >> 20)));
         let addrs: Vec<u64> = self.ex.gpu.fault_addresses().into_iter().filter(|&a| a != 0).collect();
         let m = &self.ex.mirror;
         let in_mirror: Vec<String> = addrs.iter().filter(|&&a| a >= m.address && a < m.address + m.size).map(|&a| {
@@ -13122,7 +13214,8 @@ impl Run {
                     // in nan-watch.csv; a rise of more than 2000 over the lowest of the last 30 flips
                     // asks for a drift check, `NAN_ONSET`.)
                     // (Alone mode: from the executor's flip, its flips carrying no tag.)
-                    if !nan_watch().is_empty() && (if alone() { self.flips } else { tag }) >= nan_watch_from() && (if alone() { self.flips } else { tag }) % nan_watch_every() == 0 {
+                    let wat = if alone() { self.flips } else { tag };
+                    if !nan_watch().is_empty() && wat >= nan_watch_from() && (wat % nan_watch_every() == 0 || wat < NAN_DENSE_TO.load(Ordering::Relaxed)) {
                         let mut counts: Vec<u64> = Vec::new();
                         // (Per image: NaN, infinite and huge (4096 or more) halves, and the box of
                         // texels holding any of them, x, y and z or layer: where the garbage is.)
@@ -13196,7 +13289,16 @@ impl Run {
                             super::images::TRACE_ONSET.store(self.flips + 1, Ordering::Relaxed);
                             crate::info!("native exec: NaN watch: {partial_total} texels NaN in some channels at flip {}: the next frame's images dumped ({})", if alone() { self.flips } else { tag }, details.join("; "));
                         }
-                        if nan_watch_hot() < 27 && total > 0 && !HOT_SEEN.swap(true, Ordering::Relaxed) {
+                        let cleared = NAN_CLEARS.load(Ordering::Relaxed);
+                        if nan_watch_hot() < 27 && total > 0 && !nan_watch_clear().is_empty() && (cleared == 0 || (cleared < 5 && wat >= NAN_DENSE_TO.load(Ordering::Relaxed))) {
+                            NAN_CLEARS.store(cleared + 1, Ordering::Relaxed);
+                            NAN_DENSE_TO.store(wat + 13, Ordering::Relaxed);
+                            request_clear_images(nan_watch_clear().to_vec());
+                            if cleared == 0 {
+                                super::images::TRACE_ONSET.store(self.flips + 1, Ordering::Relaxed);
+                            }
+                            crate::info!("native exec: NaN watch: hot texels at flip {wat} (title flip {}): {:x?} cleared (clear {} of 5 at most), the watch at every flip for 12 flips ({})", self.img.title_flip, nan_watch_clear(), cleared + 1, details.join("; "));
+                        } else if nan_watch_hot() < 27 && total > 0 && nan_watch_clear().is_empty() && !HOT_SEEN.swap(true, Ordering::Relaxed) {
                             FRAME_DUMP_REQ.store(true, Ordering::Relaxed);
                             super::images::TRACE_ONSET.store(self.flips + 1, Ordering::Relaxed);
                             crate::info!("native exec: NaN watch: the first hot texels at flip {} (title flip {}): the next frame's images dumped, the traces from the next flip ({})", if alone() { self.flips } else { tag }, self.img.title_flip, details.join("; "));
@@ -13246,7 +13348,8 @@ impl Run {
                     // (Textures unused for 300 flips given back every 120: every frame drawn the
                     // executor's images only grew, ~6 GiB at the gate beside main's copies, and
                     // with the user's programs open the GPU's memory ran out.)
-                    let (every, keep) = if MEM_PRESSURE.load(Ordering::Relaxed) { (15, 30) } else { (120, 300) };
+                    let pressed = if super::tex::on() { VRAM_PRESSURE.load(Ordering::Relaxed) } else { MEM_PRESSURE.load(Ordering::Relaxed) };
+                    let (every, keep) = if pressed { (15, 30) } else { (120, 300) };
                     // (`DS_NATIVE_EXEC_EVICT_KEEP=<flips>`, diagnosis: the flips an unused image is
                     // kept, under memory pressure too.)
                     let keep = evict_keep().unwrap_or(keep);
@@ -13329,6 +13432,12 @@ impl Run {
                     }
                     let is = &self.img.stats;
                     crate::info!("native exec: textures the title's streaming completed chunks of so far: {} noted, {} of the executor's at their bases, {} asked of main's cache at once beyond the flips' own", is.streamed_notes, is.streamed_known, is.streamed_asks);
+                    if super::tex::on() {
+                        crate::info!("native exec: {}", super::tex::line());
+                    }
+                    if super::own() {
+                        crate::info!("native exec: its own write tracking: {}", super::watch::line());
+                    }
                     let (h, m, u, hm, mm) = ::native::exec::trcache::stats();
                     crate::info!("native exec: translations so far: {h} read from the cache ({hm:.0} ms), {m} translated and kept ({mm:.0} ms), {u} not kept");
                 } else if continuous() && !WINDOWS.load(Ordering::Relaxed) && (self.flips % 600 == 0 || self.last_rep.as_ref().is_none_or(|r| r.at.elapsed() >= Duration::from_secs(10))) {
@@ -13340,7 +13449,7 @@ impl Run {
                     let ti = Instant::now();
                     self.img.fill_pending(&mut self.ex);
                     tp[3] += ti.elapsed();
-                    doing("a flip: main's changed images");
+                    doing("a flip: the textures' changes");
                     let ti = Instant::now();
                     self.img.refresh_changed(&mut self.ex);
                     tp[4] += ti.elapsed();
@@ -13358,7 +13467,7 @@ impl Run {
                 EXEC_FLIPS_DONE.fetch_add(1, Ordering::Relaxed);
                 // (Alone mode: main's reaper woken, ~4 times a second: its cache evicts and frees
                 // what no native image stands on, `gpu::exec::alone_reap_tick`.)
-                if alone() && main_reaper_on() {
+                if alone() && main_reaper_on() && !super::own() {
                     static REAP_AT: parking_lot::Mutex<Option<Instant>> = parking_lot::Mutex::new(None);
                     let mut t = REAP_AT.lock();
                     if t.is_none_or(|t| t.elapsed() >= Duration::from_millis(250)) {
@@ -13612,14 +13721,15 @@ impl Run {
     }
 
     /// A T# changed since the walk (`redo_tsharps`): an index of the executor's own for it
-    /// (`Reg::local_index`) into the record, unless main's cache holds no image at its base (no
-    /// T# main drew with) or the local heap is full.
+    /// (`Reg::local_index`) into the record, unless it names no image (a null T#), main's cache
+    /// holds no image at its base (no T# main drew with; native textures make their own, `tex`)
+    /// or the local heap is full.
     fn tsharp_changed(&mut self, rec: &mut RecRef, i: usize, idx: u32, walk: [u32; 8], view: View, now: [u32; 8]) {
-        let Some(key) = crate::gpu::images::Images::key_of(&crate::gpu::desc::Tsharp::decode(&now)).filter(|k| crate::gpu::images::with(|im| !im.keys_at(k.base).is_empty())) else {
+        let Some(key) = crate::gpu::images::Images::key_of(&crate::gpu::desc::Tsharp::decode(&now)).filter(|k| k.base != 0 && (super::tex::on() || crate::gpu::images::with(|im| !im.keys_at(k.base).is_empty()))) else {
             self.stats.tsharp_bad += 1;
             if self.stats.tsharp_bad <= 12 {
                 let (wt, nt) = (crate::gpu::desc::Tsharp::decode(&walk), crate::gpu::desc::Tsharp::decode(&now));
-                crate::info!("native exec: a T# changed since the walk at flip {} (handle at {i}) to one main's cache holds no image for: format {} at {:#x} {}x{} then, format {} at {:#x} {}x{} now (index {idx} kept)", self.flips, wt.format, wt.base, wt.width, wt.height, nt.format, nt.base, nt.width, nt.height);
+                crate::info!("native exec: a T# changed since the walk at flip {} (handle at {i}) to one of no image (a null T#, or none main's cache holds): format {} at {:#x} {}x{} then, format {} at {:#x} {}x{} now (index {idx} kept)", self.flips, wt.format, wt.base, wt.width, wt.height, nt.format, nt.base, nt.width, nt.height);
             }
             return;
         };
@@ -13918,7 +14028,8 @@ impl Run {
     /// The guest memory an image spans: main's record of it, or else the executor's own from its
     /// T# (`images::Reg::own_span`): main forgets the GPU's images at a level's reload.
     fn image_span(&mut self, k: &crate::gpu::images::ImageKey) -> Option<u64> {
-        let main = crate::gpu::images::with(|im| im.span_of(k).or_else(|| im.keys_at(k.base).iter().filter(|o| o.width == k.width && o.height == k.height).find_map(|o| im.span_of(o))));
+        // (Native textures: main's cache holds none of the executor's images.)
+        let main = if super::tex::on() { None } else { crate::gpu::images::with(|im| im.span_of(k).or_else(|| im.keys_at(k.base).iter().filter(|o| o.width == k.width && o.height == k.height).find_map(|o| im.span_of(o)))) };
         match main {
             Some(s) => Some(s),
             None => {
@@ -13955,7 +14066,7 @@ impl Run {
                 }
                 continue;
             }
-            let k = match self.img.writable(&mut self.ex, &k) {
+            let k = match self.img.writable_texels(&mut self.ex, &k) {
                 Ok(k) => k,
                 Err(e) => {
                     if traced {
@@ -15586,9 +15697,10 @@ impl Run {
 }
 
 fn run(rx: Receiver<Msg>) {
-    // The native device only after the translated renderer's (livecheck.rs).
+    // The native device only after the translated renderer's (livecheck.rs); on its own there is
+    // none (NATIVE-DESIGN.md 7o).
     let t0 = Instant::now();
-    while crate::gpu::vk::try_ctx().is_none() && t0.elapsed() < Duration::from_secs(120) {
+    while !super::own() && crate::gpu::vk::try_ctx().is_none() && t0.elapsed() < Duration::from_secs(120) {
         std::thread::sleep(Duration::from_millis(50));
     }
     let ex = match ::native::gpu::Gpu::new().and_then(|mut g| {
@@ -15622,12 +15734,14 @@ fn run(rx: Receiver<Msg>) {
         }
     };
     crate::info!("native exec: the records' ring in {}; compute modules declare maximal reconvergence: {}", ex.ring_place(), ex.gpu.max_reconv);
+    let _ = NATIVE_BUDGET.set(ex.gpu.budget());
     let mut ex = ex;
     ex.serial = std::env::var("DS_NATIVE_EXEC_BARRIERS").ok().as_deref() == Some("all");
     ex.serial_dispatches = std::env::var("DS_NATIVE_EXEC_BARRIERS").ok().as_deref() == Some("dispatches");
     ex.light_uploads = std::env::var("DS_NATIVE_EXEC_LIGHT_UPLOADS").ok().as_deref() != Some("0");
-    // (Every frame drawn: main logs the bases whose texels it changes, for the refills.)
-    if continuous() {
+    // (Every frame drawn: main logs the bases whose texels it changes, for the refills; not with
+    // native textures, which take nothing from main's cache.)
+    if continuous() && !super::tex::on() {
         crate::gpu::images::content_changes_on();
     }
     crate::info!("native exec: the executor on {} (mirror of {} GiB, sparse pages of {} KiB; barriers {})", ex.gpu.name, (SPAN_END - SPAN_BASE) >> 30, ex.mirror.page >> 10, if ex.serial { "after every dispatch" } else { "at the title's ordering points" });
@@ -15702,13 +15816,14 @@ fn run(rx: Receiver<Msg>) {
                 }
                 let Some((phys, commit)) = avail_mib() else { continue };
                 ticks += 1;
-                let budget = crate::gpu::vk::ctx().device_budget();
+                let budget = device_budget();
                 let vram_hot = budget.is_some_and(|(u, b)| b > 0 && u * 100 > b * pressure_vram_pct());
                 let hot = vram_hot || phys < PRESSURE_MEMORY_MIB;
+                VRAM_PRESSURE.store(vram_hot, Ordering::Relaxed);
                 // (Every change logged: on even ticks only, the level load's spells went unseen in
                 // half the boots, NATIVE-FINDINGS 2026-12-03.)
                 if hot != MEM_PRESSURE.swap(hot, Ordering::Relaxed) {
-                    crate::info!("native exec: memory pressure {} ({phys} MiB free, video memory {} MiB of budget {} MiB)", if hot { "on: textures unused for 30 flips given back" } else { "off" }, budget.map_or(0, |b| b.0 >> 20), budget.map_or(0, |b| b.1 >> 20));
+                    crate::info!("native exec: memory pressure {} ({phys} MiB free, video memory {} MiB of budget {} MiB)", if !hot { "off" } else if vram_hot || !super::tex::on() { "on: textures unused for 30 flips given back" } else { "on: the mirror's pages given back sooner (textures as before: video memory has room)" }, budget.map_or(0, |b| b.0 >> 20), budget.map_or(0, |b| b.1 >> 20));
                 }
                 if ticks % 20 == 0 {
                     crate::info!("native exec: memory: {}", memory_line(phys, commit));
@@ -15763,6 +15878,7 @@ fn run(rx: Receiver<Msg>) {
             let queued: usize = r.queues.values().map(|q| q.len()).sum();
             crate::warn!("native exec: the executor stopped ({queued} ops queued dropped)");
             super::present::clear_probe();
+            super::present::own_detach();
             r.queues.clear();
             r.seqs.clear();
             r.pending_writes.clear();

@@ -1138,18 +1138,30 @@ pub fn native_guest_write(a: u64, data: &[u32]) {
     for (k, &v) in data.iter().enumerate() {
         unsafe { std::ptr::write_volatile((a + 4 * k as u64) as *mut u32, v) };
     }
-    super::precache::invalidate(a, 4 * data.len() as u64);
+    // (Native running on its own: main's caches are not made; its own write tracking sees the
+    // stores through the write watch's marks, NATIVE-DESIGN.md 7o.)
+    if !crate::native_rt::own() {
+        super::precache::invalidate(a, 4 * data.len() as u64);
+    }
 }
 
 /// Main's caches over guest [a, a+len) invalidated after the native guest thread stored there
-/// itself (`wb_apply`: once a page, not once a run of dwords).
+/// itself (`wb_apply`: once a page, not once a run of dwords). Nothing with native on its own.
 pub fn native_guest_invalidate(a: u64, len: u64) {
-    if valid(a, len) {
+    if valid(a, len) && !crate::native_rt::own() {
         super::precache::invalidate(a, len);
     }
 }
 
 pub fn native_timestamp(a: u64) {
+    // (Native on its own: the store alone, without main's front ends and caches.)
+    if crate::native_rt::own() {
+        if valid(a, 8) {
+            unsafe { std::ptr::write_volatile(a as *mut u64, gpu_clock()) };
+            TS_CPU.fetch_add(1, Ordering::Relaxed);
+        }
+        return;
+    }
     cpu_timestamp(a)
 }
 

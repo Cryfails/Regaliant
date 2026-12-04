@@ -36,6 +36,8 @@ pub struct Share {
     memories: Vec<vk::DeviceMemory>,
     /// Per slot: released to the external family by an earlier copy (a later one acquires it).
     released: Vec<bool>,
+    /// Slots of this device's own (`share_open_local`): no export, no external family.
+    local: bool,
 }
 
 impl Exec {
@@ -46,7 +48,7 @@ impl Exec {
         if self.share.is_some() {
             return Err("the share is open already".into());
         }
-        let mut sh = Share { width, height, format, images: Vec::new(), memories: Vec::new(), released: Vec::new() };
+        let mut sh = Share { width, height, format, images: Vec::new(), memories: Vec::new(), released: Vec::new(), local: false };
         let mut handles = Vec::new();
         let r = (|| -> Result<(), String> {
             for _ in 0..SHARE_SLOTS {
@@ -89,6 +91,54 @@ impl Exec {
         Ok(handles)
     }
 
+    /// Opens the slots for this device's own presenter (the runtime's native presenter, native
+    /// running on its own, NATIVE-DESIGN.md 7o): `SHARE_SLOTS` `width`x`height` `format` images
+    /// in its video memory, nothing exported; their images, for the presenter to read.
+    pub fn share_open_local(&mut self, width: u32, height: u32, format: vk::Format) -> Result<Vec<vk::Image>, String> {
+        if self.share.is_some() {
+            return Err("the share is open already".into());
+        }
+        let mut sh = Share { width, height, format, images: Vec::new(), memories: Vec::new(), released: Vec::new(), local: true };
+        let r = (|| -> Result<(), String> {
+            for _ in 0..SHARE_SLOTS {
+                let ci = vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(format)
+                    .extent(vk::Extent3D { width, height, depth: 1 })
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(share_usage())
+                    .initial_layout(vk::ImageLayout::UNDEFINED);
+                let image = vkr(unsafe { self.gpu.device.create_image(&ci, None) }, "a picture slot")?;
+                sh.images.push(image);
+                let req = unsafe { self.gpu.device.get_image_memory_requirements(image) };
+                let mt = self.gpu.device_memory_type(req.memory_type_bits).ok_or("no memory type for a picture slot")?;
+                let memory = vkr(unsafe { self.gpu.device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mt), None) }, "a picture slot's memory")?;
+                sh.memories.push(memory);
+                vkr(unsafe { self.gpu.device.bind_image_memory(image, memory, 0) }, "bind a picture slot")?;
+                sh.released.push(false);
+            }
+            Ok(())
+        })();
+        if let Err(e) = r {
+            Self::share_free(&self.gpu.device, &sh);
+            return Err(e);
+        }
+        let images = sh.images.clone();
+        self.share = Some(sh);
+        Ok(images)
+    }
+
+    /// Closes the slots once this device is idle (the presenter done with them first: a size or
+    /// format change of the pictures, `share_open_local` again after).
+    pub fn share_close(&mut self) -> Result<(), String> {
+        self.wait_idle()?;
+        self.drop_share();
+        Ok(())
+    }
+
     /// The open share's size and format.
     pub fn share_desc(&self) -> Option<(u32, u32, vk::Format)> {
         self.share.as_ref().map(|s| (s.width, s.height, s.format))
@@ -98,12 +148,12 @@ impl Exec {
     /// recorded so far, releases the slot to the external family and submits: the timeline
     /// value that tells the copy done (`done`).
     pub fn share_copy(&mut self, src: &NImage, slot: usize) -> Result<u64, String> {
-        let (dst, released, w, h) = {
+        let (dst, released, w, h, local) = {
             let sh = self.share.as_ref().ok_or("no share")?;
             if (src.desc.width, src.desc.height, src.desc.format) != (sh.width, sh.height, sh.format) {
                 return Err(format!("a {}x{} {:?} picture for {}x{} {:?} slots", src.desc.width, src.desc.height, src.desc.format, sh.width, sh.height, sh.format));
             }
-            (*sh.images.get(slot).ok_or("no such slot")?, sh.released[slot], sh.width, sh.height)
+            (*sh.images.get(slot).ok_or("no such slot")?, sh.released[slot], sh.width, sh.height, sh.local)
         };
         // (After everything recorded before it: a full barrier first.)
         self.need_full();
@@ -132,9 +182,25 @@ impl Exec {
             .src_access_mask(vk::AccessFlags::TRANSFER_WRITE);
         unsafe {
             let d = &self.rc;
-            d.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &[acquire]);
-            d.cmd_copy_image(cb, src.image, vk::ImageLayout::GENERAL, dst, vk::ImageLayout::GENERAL, &[copy]);
-            d.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::BOTTOM_OF_PIPE, vk::DependencyFlags::empty(), &[], &[], &[release]);
+            if local {
+                // (This device's own presenter reads the slot on its queue of the same family after
+                // a wait on this copy's timeline value: GENERAL throughout, no ownership to pass.
+                // Its last read is done before the slot is offered again, `consumed`.)
+                let to = vk::ImageMemoryBarrier::default()
+                    .image(dst)
+                    .subresource_range(range)
+                    .old_layout(if released { vk::ImageLayout::GENERAL } else { vk::ImageLayout::UNDEFINED })
+                    .new_layout(vk::ImageLayout::GENERAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
+                d.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &[to]);
+                d.cmd_copy_image(cb, src.image, vk::ImageLayout::GENERAL, dst, vk::ImageLayout::GENERAL, &[copy]);
+            } else {
+                d.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TOP_OF_PIPE, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &[acquire]);
+                d.cmd_copy_image(cb, src.image, vk::ImageLayout::GENERAL, dst, vk::ImageLayout::GENERAL, &[copy]);
+                d.cmd_pipeline_barrier(cb, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::BOTTOM_OF_PIPE, vk::DependencyFlags::empty(), &[], &[], &[release]);
+            }
         }
         self.need_full();
         self.flush()?;

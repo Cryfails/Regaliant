@@ -234,12 +234,14 @@ fn alone_takes() -> bool {
 
 /// Alone mode's look (`dirty`): main's front end 2 does not run, so no take of main's resets the
 /// OS's marks and every page the CPU wrote since the boot stayed marked, hashed again each flip:
-/// the walk takes them itself, through main's take that tells its image cache of texture pages
-/// written (`precache::take_written_for`; its pages marked here by `take_end`), then takes the marks
-/// here (the pages main's other takes reported).
+/// the walk takes them itself, through the take that tells the textures' regions of pages
+/// written (native on its own: native's, `watch::take`; else main's, `precache::take_written_for`,
+/// which tells its image cache; its pages marked here by `take_end`), then takes the marks here
+/// (the pages the other takes reported).
 fn take(bits: &[AtomicU64], b: u64, p0: u64, p1: u64, out: &mut Vec<u64>) -> bool {
     let mut os: Vec<u64> = Vec::new();
-    if crate::gpu::precache::take_written_for(p0 << 12, (p1 - p0) << 12, &mut os, None, 7).is_none() {
+    let r = if super::own() { super::watch::take(p0 << 12, (p1 - p0) << 12, &mut os, None, 7) } else { crate::gpu::precache::take_written_for(p0 << 12, (p1 - p0) << 12, &mut os, None, 7) };
+    if r.is_none() {
         return false;
     }
     // (Another take under way may have reset marks of pages here that it marks only when it ends:

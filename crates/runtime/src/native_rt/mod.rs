@@ -24,4 +24,18 @@ pub mod livecheck;
 pub mod present;
 pub mod ww;
 pub mod shadow;
+pub mod tex;
 pub mod prep;
+pub mod watch;
+
+/// Native runs on its own (NATIVE-DESIGN.md 7o; the user's direction of 2026-12-04 night): alone
+/// mode drawing every frame with its own textures (`tex::on`), so from the game's commands to the
+/// screen nothing of main's renderer runs. Main's Vulkan device is never made (and with it its
+/// mirror, its page table, front end 2 and their self-tests: `gpu::exec::enabled` is false), the
+/// executor's pictures are shown through its own device's swapchain (`present`), and the memory
+/// system's announcements (file reads into guest memory, mapping changes) reach native's own
+/// write tracking (`watch`) instead of main's caches. `DS_NATIVE_MAIN_TEX=1` keeps main's parts
+/// (the old way, for an A/B).
+pub fn own() -> bool {
+    tex::on()
+}

@@ -26,6 +26,7 @@ mod input;
 mod loader;
 mod pspad;
 mod mem;
+mod memhooks;
 mod sections;
 mod spatial;
 mod patch;
@@ -2650,7 +2651,9 @@ This happens when other software takes that range. Restart the PC and try again.
         (None, None) => gpu::pcache::set_dir(cache_root.join("pipelines")),
     }
     if !cfg.headless {
-        if let Err(e) = gpu::vk::present::init("Regaliant - Demon's Souls") {
+        // (Native running on its own: the window alone, main's device not made.)
+        let r = if native_rt::own() { gpu::vk::present::init_window_only("Regaliant - Demon's Souls") } else { gpu::vk::present::init("Regaliant - Demon's Souls") };
+        if let Err(e) = r {
             warn!("no presentation window: {e}");
         }
     }

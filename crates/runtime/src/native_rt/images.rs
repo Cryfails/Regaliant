@@ -317,6 +317,19 @@ pub struct Reg {
     share_later: std::collections::VecDeque<(ImageKey, u32)>,
     /// The executor's flip of each image's last draw to it or depth feed into it (`evict_unused`).
     last_drawn: HashMap<ImageKey, u64>,
+    /// Native textures (`super::tex`): the textures the executor fills from guest memory itself.
+    ntex: HashMap<ImageKey, super::tex::NTex>,
+    /// Native textures: the memory (base, width, height) of every image the executor wrote this
+    /// session, kept through evictions: never filled from guest memory again (`tex_new`).
+    gpu_made: HashSet<(u64, u32, u32)>,
+    /// Native textures given up since the checking thread's last batch (key, generation).
+    ntex_forgot: Vec<(ImageKey, u64)>,
+    /// Native textures: `new_image`'s caller makes the image to write it (a target, a storage
+    /// view), and the T# `image_for` resolves (a fill is planned by it).
+    for_write: bool,
+    cur_raw: Option<[u32; 8]>,
+    /// Native textures: the flips counted for the checks' turns.
+    ntex_turn: usize,
 }
 
 /// Formats one executor image of a memory serves: one depth format; colour
@@ -511,6 +524,13 @@ pub fn trace_at_nan() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_EXEC_TRACE_AT_NAN").ok().as_deref() == Some("1"))
 }
 
+/// Whether the traces log at the title's flip `flip`: from `trace_from`, and with
+/// `DS_NATIVE_EXEC_TRACE_AT_NAN=1` for 3 flips only (each traced use reads its images back).
+pub fn trace_now(flip: u64) -> bool {
+    let from = trace_from();
+    flip >= from && (!trace_at_nan() || flip < from.saturating_add(3))
+}
+
 pub fn trace_from() -> u64 {
     if trace_at_nan() {
         let o = TRACE_ONSET.load(std::sync::atomic::Ordering::Relaxed);
@@ -547,6 +567,9 @@ fn bc_block_bytes(f: vk::Format) -> u32 {
 
 /// Whether main's cache holds an image of exactly `key` (its memory may be given back since).
 fn main_holds(key: &ImageKey) -> bool {
+    if super::tex::on() {
+        return false;
+    }
     crate::gpu::images::with(|im| im.keys_at(key.base).iter().any(|k| k.width == key.width && k.height == key.height && k.ty3d == key.ty3d && k.layers >= key.layers && same_class(k.format, key.format)))
 }
 
@@ -861,7 +884,10 @@ impl Reg {
         if !crate::gpu::cp::guest_readable(key.base, 4) && !main_holds(&key) {
             return Err(format!("T# base {:#x} outside guest memory", key.base));
         }
-        self.resolve(ex, &key)
+        self.cur_raw = Some(*raw);
+        let k = self.resolve(ex, &key);
+        self.cur_raw = None;
+        k
     }
 
     /// The image of a key's memory: one image a class of format at a base
@@ -1098,7 +1124,7 @@ impl Reg {
         let (mut layers, mut levels) = (key.layers.max(1), key.levels.max(1));
         if !key.ty3d {
             let fits = |k: &ImageKey| k.width == key.width && k.height == key.height && !k.ty3d && same_class(k.format, key.format);
-            let main: Vec<ImageKey> = crate::gpu::images::with(|im| im.keys_at(key.base));
+            let main: Vec<ImageKey> = if super::tex::on() { Vec::new() } else { crate::gpu::images::with(|im| im.keys_at(key.base)) };
             let mut from_main = false;
             for k in main.iter().filter(|k| fits(k)) {
                 layers = layers.max(k.layers);
@@ -1125,7 +1151,8 @@ impl Reg {
             }
         }
         // (A square array is keyed cube, so that a cube T# of its memory finds it, only where it can
-        // be one (6n layers: made cube-compatible then) and main does not hold it as an array. Keyed
+        // be one (6n layers: made cube-compatible then) and main does not hold it as an array (with
+        // native textures main holds none). Keyed
         // cube whatever its layers, main's arrays of 64-256 layers (the level's material arrays, the
         // shadow atlas) matched no image of main's to be made over: each was the executor's own
         // copy, refilled whole through host memory at every chunk the title streamed into it, ~1.6
@@ -1135,7 +1162,7 @@ impl Reg {
         let cube = key.cube
             || (square
                 && (cube_guess()
-                    || (layers % 6 == 0 && !crate::gpu::images::with(|im| im.keys_at(key.base)).contains(&ImageKey { layers, levels, cube: false, ..*key }))));
+                    || (layers % 6 == 0 && (super::tex::on() || !crate::gpu::images::with(|im| im.keys_at(key.base)).contains(&ImageKey { layers, levels, cube: false, ..*key })))));
         let grown = ImageKey { layers, levels, cube, ..*key };
         let d = ImageDesc { format: grown.format, width: grown.width, height: grown.height, layers, levels, ty3d: grown.ty3d, cube };
         // (Every frame drawn, `exec::shares_textures`: a texture main uploaded is an image over
@@ -1184,6 +1211,7 @@ impl Reg {
                     self.retired.push(img);
                     self.stats.superseded += 1;
                 }
+                self.tex_forget(o);
             }
             let images = &self.images;
             self.at_base.get_mut(&base).unwrap().retain(|o| images.contains_key(o));
@@ -1227,6 +1255,10 @@ impl Reg {
             if self.stats.shared <= 4 {
                 crate::info!("native exec: image {:#x} {}x{}x{} {:?} ({} levels) made over main's memory of it (shared, no fill)", grown.base, grown.width, grown.height, grown.layers, grown.format, grown.levels);
             }
+            return Ok(grown);
+        }
+        if super::tex::on() {
+            self.tex_new(ex, &grown);
             return Ok(grown);
         }
         if first_fills() && self.sync_one(ex, &grown).is_ok() {
@@ -1426,6 +1458,12 @@ impl Reg {
     /// main's cache, its views made again at their next use: the executor never writes main's
     /// textures.
     pub fn writable(&mut self, ex: &mut Exec, key: &ImageKey) -> Result<ImageKey, String> {
+        // (Native textures: the image the GPU's from now on, never filled from guest memory again.)
+        if super::tex::on() {
+            self.gpu_made.insert((key.base, key.width, key.height));
+            self.tex_forget(key);
+            return Ok(*key);
+        }
         if !self.shared.contains_key(key) {
             return Ok(*key);
         }
@@ -1441,6 +1479,146 @@ impl Reg {
         self.resolve(ex, key)
     }
 
+    /// `writable` for buffer stores that reach an image's texels (a fill kernel's): with native
+    /// textures the image stays a texture, its memory getting the same stores (the executor's
+    /// write-backs, which its checks follow).
+    pub fn writable_texels(&mut self, ex: &mut Exec, key: &ImageKey) -> Result<ImageKey, String> {
+        if super::tex::on() {
+            return Ok(*key);
+        }
+        self.writable(ex, key)
+    }
+
+    /// Native textures: a new image filled from guest memory when it is a texture, else left
+    /// zeroed for the GPU's writes (`make_image` zeroes all but block-compressed images: those
+    /// zeroed here): one made to be written, a depth image or one over a depth image's memory,
+    /// one whose memory the executor wrote before, or one a registered storage T# writes.
+    fn tex_new(&mut self, ex: &mut Exec, key: &ImageKey) {
+        let gpu = self.for_write
+            || crate::gpu::images::is_depth(key.format)
+            || self.gpu_made.contains(&(key.base, key.width, key.height))
+            || self.storage_writes(key)
+            || self.at_base.get(&key.base).is_some_and(|v| v.iter().any(|o| crate::gpu::images::is_depth(o.format)));
+        let raw = if gpu { None } else { self.tex_raw(key) };
+        let planned = raw.ok_or_else(|| "no T# of it".to_string()).and_then(|r| super::tex::Plan::of(key, &Tsharp::decode(&r)).map(|p| (r, std::sync::Arc::new(p))));
+        let filled = planned.and_then(|(raw, plan)| {
+            let region = super::watch::watch(key.base, plan.size).ok_or("its memory not watchable")?;
+            let img = &self.images.get(key).ok_or("no image")?.n;
+            match super::tex::first_fill(ex, img, key.base, &plan, region) {
+                Ok(zeroed) => Ok((raw, plan, region, zeroed)),
+                Err(e) => {
+                    super::watch::unwatch(region);
+                    Err(format!("not filled: {e}"))
+                }
+            }
+        });
+        match filled {
+            Ok((raw, plan, region, zeroed)) => {
+                if let Some(img) = self.images.get_mut(key) {
+                    img.synced = true;
+                }
+                self.ntex.insert(*key, super::tex::NTex { raw, plan, region, generation: super::tex::next_gen(), zeroed: std::sync::Arc::new(zeroed) });
+            }
+            Err(e) => {
+                if block_format(key.format) {
+                    if let Some(img) = self.images.get(key) {
+                        let _ = ex.zero_image(&img.n, false);
+                    }
+                }
+                if gpu {
+                    super::tex::note_gpu_zeroed();
+                } else {
+                    super::tex::note_not_filled();
+                    *self.why.entry(format!("native texture zeroed: {}", e.chars().take(60).collect::<String>())).or_insert(0) += 1;
+                    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
+                        crate::info!("native exec: native texture {:#x} {}x{}x{} {:?} ({} levels{}) left zeroed: {e}", key.base, key.width, key.height, key.layers, key.format, key.levels, if key.ty3d { ", 3D" } else { "" });
+                    }
+                }
+            }
+        }
+    }
+
+    /// Native textures: a registered T# of `key`'s memory to plan its fill by (the one being
+    /// resolved first, else a sampled one of the same base, size and class of format).
+    fn tex_raw(&self, key: &ImageKey) -> Option<[u32; 8]> {
+        let fits = |r: &[u32; 8]| {
+            let t = Tsharp::decode(r);
+            t.base == key.base && Images::key_of(&t).is_some_and(|k| k.width == key.width && k.height == key.height && k.ty3d == key.ty3d && same_class(k.format, key.format))
+        };
+        if let Some(r) = self.cur_raw.filter(|r| fits(r)) {
+            return Some(r);
+        }
+        self.sampled.values().map(|(r, _)| *r).find(|r| fits(r))
+    }
+
+    /// Native textures: whether a storage T# the title registered writes `key`'s memory at level
+    /// 0 (its size, or its blocks' for a block-compressed image): the GPU makes that image.
+    fn storage_writes(&self, key: &ImageKey) -> bool {
+        let block = block_format(key.format);
+        self.storage.values().any(|(r, _)| {
+            let t = Tsharp::decode(r);
+            t.base == key.base && t.base_level == 0 && ((t.width == key.width && t.height == key.height) || (block && t.width == key.width.div_ceil(4) && t.height == key.height.div_ceil(4)))
+        })
+    }
+
+    /// Native textures: `k` no longer filled from guest memory (retired, or the GPU's now).
+    fn tex_forget(&mut self, k: &ImageKey) {
+        if let Some(n) = self.ntex.remove(k) {
+            super::watch::unwatch(n.region);
+            self.ntex_forgot.push((*k, n.generation));
+        }
+    }
+
+    /// Native textures, at a flip: the checking thread's changed parts copied in, then the next
+    /// textures handed to it (`super::tex`): those bound in the last `RETEX_RECENT` title flips in
+    /// turns of `DS_NATIVE_ALONE_RETEX_EVERY` (4), and at every flip the new ones (`retex_fresh`)
+    /// and those the title's streaming completed a chunk of (`note_streamed`).
+    fn tex_tick(&mut self, ex: &mut Exec) {
+        for r in super::tex::take_ready() {
+            let (Some(n), Some(img)) = (self.ntex.get(&r.key), self.images.get(&r.key)) else { continue };
+            if n.generation != r.generation {
+                continue;
+            }
+            if let Err(e) = super::tex::apply(ex, &img.n, &n.plan, &r) {
+                static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
+                    crate::warn!("native exec: native texture {:#x} {}x{}x{} {:?}: its changed parts not copied in: {e}", r.key.base, r.key.width, r.key.height, r.key.layers, r.key.format);
+                }
+            }
+        }
+        static EVERY: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let every = (*EVERY.get_or_init(|| std::env::var("DS_NATIVE_ALONE_RETEX_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(4))).max(1);
+        self.ntex_turn = self.ntex_turn.wrapping_add(1);
+        let phase = self.ntex_turn % every;
+        let (tf, fresh) = (self.title_flip, retex_fresh());
+        let streamed: HashSet<u64> = std::mem::take(&mut *STREAMED_BASES.lock()).into_iter().collect();
+        if !streamed.is_empty() {
+            self.stats.streamed_notes += streamed.len() as u64;
+            self.stats.streamed_known += self.ntex.keys().filter(|k| streamed.contains(&k.base)).count() as u64;
+        }
+        let images = &self.images;
+        let jobs: Vec<super::tex::Job> = self
+            .ntex
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (k, n))| {
+                let img = images.get(k)?;
+                let due = (tf.saturating_sub(img.last) <= RETEX_RECENT && i % every == phase) || tf.saturating_sub(img.first) <= fresh || streamed.contains(&k.base);
+                due.then(|| super::tex::Job { key: *k, generation: n.generation, base: k.base, plan: n.plan.clone(), region: n.region, zeroed: n.zeroed.clone() })
+            })
+            .collect();
+        let forget = std::mem::take(&mut self.ntex_forgot);
+        if jobs.is_empty() && forget.is_empty() {
+            return;
+        }
+        // (The thread still on the last batch: these again at the next flip.)
+        if let Err(forget) = super::tex::send(jobs, forget) {
+            self.ntex_forgot = forget;
+            self.ntex_turn = self.ntex_turn.wrapping_sub(1);
+        }
+    }
+
     /// Image `k` given up: retired once the GPU is past the work recorded so far, the heap
     /// indices and attachment views over it made again at their next use. Its bytes, if any.
     /// (`why`: logged for an image over main's memory.)
@@ -1448,6 +1626,7 @@ impl Reg {
         let img = self.images.remove(&k)?;
         self.layout_gen += 1;
         self.shared_remove(&k);
+        self.tex_forget(&k);
         if let Some(p) = img.n.pin {
             // (`DS_NATIVE_PIN_EARLY=1`: the old way, for a test, the region given back now, its
             // import free to go while the image stands.)
@@ -1663,7 +1842,11 @@ impl Reg {
         let key = match depth_key {
             Some(k) => k,
             None => {
-                let key = self.image_for(ex, &raw)?;
+                // (Native textures: an image made to be stored to is the GPU's, not filled.)
+                self.for_write = storage;
+                let key = self.image_for(ex, &raw);
+                self.for_write = false;
+                let key = key?;
                 // (Stored to: the executor's own image, never main's texture's memory.)
                 if storage { self.writable(ex, &key)? } else { key }
             }
@@ -2184,7 +2367,7 @@ impl Reg {
                 }
             }
         }
-        if traced(writer) && self.title_flip >= trace_from() {
+        if traced(writer) && trace_now(self.title_flip) {
             let mut v: Vec<String> = Vec::new();
             for h in &layout.handles {
                 let at = h.at as usize;
@@ -2341,7 +2524,7 @@ impl Reg {
     /// images' first level, the share of non-zero bytes (a store that left
     /// zeros, or a later clear, told apart).
     pub fn trace_after(&mut self, ex: &mut Exec, layout: &Layout, rec: &[u32], writer: u64) {
-        if !traced(writer) || self.title_flip < trace_from() || std::env::var("DS_NATIVE_EXEC_TRACE_READ").ok().as_deref() != Some("1") {
+        if !traced(writer) || !trace_now(self.title_flip) || std::env::var("DS_NATIVE_EXEC_TRACE_READ").ok().as_deref() != Some("1") {
             return;
         }
         let mut v: Vec<String> = Vec::new();
@@ -2705,7 +2888,11 @@ impl Reg {
     pub fn refresh_changed(&mut self, ex: &mut Exec) {
         let t_all = std::time::Instant::now();
         self.rparts = [std::time::Duration::ZERO; 5];
-        self.refresh_inner(ex);
+        if super::tex::on() {
+            self.tex_tick(ex);
+        } else {
+            self.refresh_inner(ex);
+        }
         let all = t_all.elapsed();
         self.stats.refresh_us += all.as_micros() as u64;
         static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -3105,8 +3292,10 @@ impl Reg {
 
     /// The attachment view a draw's target needs.
     pub fn target_view(&mut self, ex: &mut Exec, s: &super::draws::Surface) -> Result<vk::ImageView, String> {
-        let k = self.target_image(ex, &s.key)?;
-        let k = self.writable(ex, &k)?;
+        self.for_write = true;
+        let k = self.target_image(ex, &s.key);
+        self.for_write = false;
+        let k = self.writable(ex, &k?)?;
         self.unfilled.remove(&k);
         self.drawn.insert(k);
         self.last_drawn.insert(k, self.now);

@@ -406,6 +406,30 @@ impl Exec {
         Ok(())
     }
 
+    /// `len` bytes of the staging ring for an upload its caller writes itself (native textures,
+    /// detiled straight into it): their offset in the staging buffer (for `upload_regions`) and a
+    /// pointer to them, valid until the next use of the ring (written before that).
+    pub fn staging_block(&mut self, len: u64) -> Result<(u64, *mut u8), String> {
+        if len > self.st_size {
+            return Err(format!("{len} bytes through the staging ring"));
+        }
+        let at = self.staging_alloc(len.max(1))?;
+        Ok((at, unsafe { self.staging.ptr.add(at as usize) }))
+    }
+
+    /// Copies `regions` of the staging ring (their buffer offsets `staging_block`'s) into `img`,
+    /// after the work recorded before and before the work after (native textures' uploads).
+    pub fn upload_regions(&mut self, img: &NImage, regions: &[vk::BufferImageCopy]) -> Result<(), String> {
+        if regions.is_empty() {
+            return Ok(());
+        }
+        self.need_full();
+        let cb = self.cb()?;
+        unsafe { self.rc.cmd_copy_buffer_to_image(cb, self.staging.buffer, img.image, vk::ImageLayout::GENERAL, regions) };
+        self.need_full();
+        Ok(())
+    }
+
     /// Writes `bytes` (one texel's) into each of `texels` (level, layer, x, y) of `img`: buffer
     /// stores that reached only some texels of an image's memory (a fill kernel's strided
     /// element), one region a texel.

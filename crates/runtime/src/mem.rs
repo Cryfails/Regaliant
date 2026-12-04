@@ -2306,7 +2306,7 @@ fn commit_retry(a: u64, n: u64, prot: u32) -> bool {
 
 fn host_commit(addr: u64, size: u64, prot: u32) -> Result<(), MemError> {
     let t0 = std::time::Instant::now();
-    crate::gpu::track::remapped(addr, size, crate::gpu::track::REMAP_COMMIT);
+    crate::memhooks::remapped(addr, size, crate::memhooks::REMAP_COMMIT);
     repaged(addr, size);
     if mixed() {
         mixed_make(addr, addr + size).map_err(MemError::HostFailure)?;
@@ -2640,7 +2640,7 @@ fn host_decommit(addr: u64, size: u64) {
     let t0 = std::time::Instant::now();
     // (Front end 4's held pages there: dropped, their pending words dead.)
     crate::gpu::fe2::c4_drop_sync(addr, size);
-    crate::gpu::track::remapped(addr, size, crate::gpu::track::REMAP_DECOMMIT);
+    crate::memhooks::remapped(addr, size, crate::memhooks::REMAP_DECOMMIT);
     repaged(addr, size);
     // View windows go now (their guest views: imports are of their aliases),
     // the private parts as below.
@@ -2690,7 +2690,7 @@ pub fn host_protect(addr: u64, size: u64, prot: u32) -> Result<(), MemError> {
     // front end 4's held pages likewise (released first).
     crate::gpu::resident::release_range(addr, size);
     crate::gpu::fe2::c4_release_sync(addr, size, false);
-    crate::gpu::track::remapped(addr, size, crate::gpu::track::REMAP_PROTECT);
+    crate::memhooks::remapped(addr, size, crate::memhooks::REMAP_PROTECT);
     let mut old = 0u32;
     let _readers_out = GUEST_READERS.write();
     let _arm = crate::gpu::resident::remap_guard();
@@ -2836,7 +2836,7 @@ fn trace_map(op: &str, start: u64, end: u64, detail: std::fmt::Arguments) {
 /// alias. Returns (alias slots, as `Vma::slots`; anonymous-section offset).
 fn section_commit(addr: u64, size: u64, kind: VmaKind, prot: u32, phys: u64) -> Result<(u8, u64), MemError> {
     use crate::sections::{self as sec, Sec};
-    crate::gpu::track::remapped(addr, size, crate::gpu::track::REMAP_COMMIT);
+    crate::memhooks::remapped(addr, size, crate::memhooks::REMAP_COMMIT);
     repaged(addr, size);
     let (which, off) = if kind == VmaKind::Direct { (Sec::Dmem, phys) } else { (Sec::Anon, sec::anon_alloc(size).ok_or(MemError::NoSpace)?) };
     mapped_over_gpu_writes(addr, size, which == Sec::Dmem, off);
@@ -2862,7 +2862,7 @@ fn section_commit(addr: u64, size: u64, kind: VmaKind, prot: u32, phys: u64) -> 
 /// Unmaps the views of mapping `v` (`sections`): its guest view now, its
 /// alias once nothing maps through it and no GPU import may use it.
 fn section_release(v: &Vma) {
-    crate::gpu::track::remapped(v.start, v.size, crate::gpu::track::REMAP_DECOMMIT);
+    crate::memhooks::remapped(v.start, v.size, crate::memhooks::REMAP_DECOMMIT);
     repaged(v.start, v.size);
     {
         let _readers_out = GUEST_READERS.write();
@@ -3005,7 +3005,7 @@ pub fn bridge_aliases(start: u64, end: u64) -> Option<u8> {
 fn section_split(v: &Vma, at: u64, why: usize) {
     use crate::sections::{self as sec, Sec};
     let (which, off) = if v.kind == VmaKind::Direct { (Sec::Dmem, v.phys) } else { (Sec::Anon, v.off) };
-    crate::gpu::track::remapped(v.start, v.size, crate::gpu::track::REMAP_PROTECT);
+    crate::memhooks::remapped(v.start, v.size, crate::memhooks::REMAP_PROTECT);
     let _readers_out = GUEST_READERS.write();
     let _arm = crate::gpu::resident::remap_guard();
     sec::split_begin(v.start, v.end(), why);

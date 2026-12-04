@@ -13,6 +13,10 @@
 //! While the executor's pictures come (one within `FRESH`), only they are shown, the newest
 //! each flip, the window keeping the last when none is newer; before the first, and while it
 //! sits out frames, the translated renderer's are.
+//!
+//! Native running on its own (`super::own`, NATIVE-DESIGN.md 7o): main's device is not made, and
+//! the executor's device presents its pictures itself (`Own`): its own swapchain on the window, a
+//! second queue of its graphics family, the slots read where the executor copied them.
 
 use ash::vk;
 use parking_lot::Mutex;
@@ -29,7 +33,7 @@ const FRESH: Duration = Duration::from_secs(10);
 
 pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_NATIVE_PRESENT").ok().as_deref() == Some("1"))
+    *ON.get_or_init(|| super::own() || std::env::var("DS_NATIVE_PRESENT").ok().as_deref() == Some("1"))
 }
 
 /// Why the shared form is not used (empty: it is wanted): it needs a window to show it in
@@ -204,6 +208,11 @@ pub fn import(uuid: [u8; 16], width: u32, height: u32, format: vk::Format, handl
 /// dropped unshown (`STALE_UPTO`).
 pub fn consumed() -> u64 {
     let stale = STALE_UPTO.load(std::sync::atomic::Ordering::Acquire);
+    if super::own() {
+        let g = OWN_CONSUMED.lock();
+        let Some(c) = g.as_ref() else { return stale };
+        return unsafe { c.0.get_semaphore_counter_value(c.1) }.unwrap_or(0).max(stale);
+    }
     let g = IMPORTED.lock();
     let (Some(c), Some(imp)) = (crate::gpu::vk::try_ctx(), g.as_ref()) else { return stale };
     unsafe { c.device.get_semaphore_counter_value(imp.consumed) }.unwrap_or(0).max(stale)
@@ -296,7 +305,7 @@ pub fn take(_addr: u64) -> Option<Option<Picture>> {
             static LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
                 let ready: Vec<String> = s.queued.iter().map(|p| match p.px { Pixels::Slot { n, ready, .. } => format!("{n} (done at {ready}: {})", done_by(ready)), _ => String::new() }).collect();
-                crate::info!("native present: no new picture for {:?}: the window shows the translated renderer's; dropped unshown: {}", s.last.map(|t| t.elapsed()), ready.join(", "));
+                crate::info!("native present: no new picture for {:?}: the window {}; dropped unshown: {}", s.last.map(|t| t.elapsed()), if super::own() { "keeps its last picture" } else { "shows the translated renderer's" }, ready.join(", "));
             }
         }
         for p in s.queued.drain(..) {
@@ -348,6 +357,9 @@ pub fn slot_image(slot: usize) -> Option<(vk::Image, u32, u32)> {
 /// window's present did not submit (its swapchain being made again: windows moved, resized)
 /// comes back, for `requeue`.
 pub fn show(p: Picture, hdr: bool) -> Option<Picture> {
+    if super::own() {
+        return own_show(p, hdr);
+    }
     use crate::gpu::vk::present::{present, Source};
     if let Pixels::Slot { slot, n, .. } = p.px {
         let src = IMPORTED.lock().as_ref().and_then(|imp| imp.images.get(slot).map(|&image| Source::Shared { image, format: imp.format, width: imp.width, height: imp.height, hdr, done: (imp.consumed, n) }));
@@ -376,4 +388,508 @@ pub fn requeue(p: Picture) {
         }
     }
     SLOT.lock().queued.push_front(p);
+}
+
+// Native's own presenter (native running on its own, `super::own`, NATIVE-DESIGN.md 7o).
+
+/// The own presenter's frames in flight.
+const OWN_FRAMES: usize = 2;
+
+/// An image of the own presenter's halving chain (`own_half`).
+struct OwnHalf {
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    format: vk::Format,
+    width: u32,
+    height: u32,
+}
+
+/// The window's frames from the executor's device itself, when native runs on its own: its own
+/// surface and swapchain on the window, its blits and presents on a second queue of the
+/// executor's graphics family (`Gpu::pqueue`), the pictures' slots read where the executor copied
+/// them (`Exec::share_open_local`). The frame keeps its aspect as main's presenter keeps it
+/// (`gpu::vk::present::fit`, halvings while beyond 2:1). Not yet: HDR10 output (HDR frames shown
+/// as SDR values), exclusive fullscreen (borderless instead), the PC settings' sharpening, the
+/// system text box, the frame watch, window shots and present statistics.
+struct Own {
+    instance: ash::Instance,
+    pdev: vk::PhysicalDevice,
+    device: ash::Device,
+    surface_i: ash::khr::surface::Instance,
+    swapchain_d: ash::khr::swapchain::Device,
+    queue: vk::Queue,
+    surface: vk::SurfaceKHR,
+    swapchain: vk::SwapchainKHR,
+    images: Vec<vk::Image>,
+    format: vk::Format,
+    extent: vk::Extent2D,
+    pool: vk::CommandPool,
+    cmds: Vec<vk::CommandBuffer>,
+    fences: Vec<vk::Fence>,
+    acquire: Vec<vk::Semaphore>,
+    done: Vec<vk::Semaphore>,
+    frame: usize,
+    /// The pictures' slots (the executor's images), their size and format, and the first picture
+    /// number they hold (older pictures were of slots since closed: dropped; `u64::MAX` while
+    /// they are made again, `own_retire`).
+    slots: Vec<vk::Image>,
+    slot: (u32, u32, vk::Format),
+    from_n: u64,
+    /// The executor's timeline: a picture's copy is done at its `ready` value.
+    timeline: vk::Semaphore,
+    /// This presenter's timeline: the newest picture whose reads are done (`consumed`), and the
+    /// last value signalled (a timeline only moves forward).
+    consumed: vk::Semaphore,
+    signalled: u64,
+    halves: Vec<OwnHalf>,
+    logged: (u32, u32, u32, u32),
+    mem: vk::PhysicalDeviceMemoryProperties,
+}
+
+unsafe impl Send for Own {}
+
+static OWN: Mutex<Option<Own>> = Mutex::new(None);
+
+/// The own presenter's device and `consumed` semaphore, apart from `OWN` (held through a
+/// present's acquire, which waits for the display with FIFO: the executor's reads of `consumed`
+/// must not wait for it).
+struct OwnConsumed(ash::Device, vk::Semaphore);
+unsafe impl Send for OwnConsumed {}
+static OWN_CONSUMED: Mutex<Option<OwnConsumed>> = Mutex::new(None);
+
+/// `DS_PRESENT_MODE=mailbox|immediate` (the measurements' setting, as main's presenter reads it):
+/// the swapchain presents without waiting for the display's refresh, where the surface offers it.
+fn own_present_mode() -> Option<vk::PresentModeKHR> {
+    static M: OnceLock<Option<vk::PresentModeKHR>> = OnceLock::new();
+    *M.get_or_init(|| match std::env::var("DS_PRESENT_MODE").ok()?.trim() {
+        "mailbox" => Some(vk::PresentModeKHR::MAILBOX),
+        "immediate" => Some(vk::PresentModeKHR::IMMEDIATE),
+        _ => None,
+    })
+}
+
+/// Why the own presenter cannot be made on `gpu` (empty: it can).
+pub fn own_why_not(gpu: &::native::gpu::Gpu) -> String {
+    let mut why = Vec::new();
+    if gpu.surface_i.is_none() || gpu.win32_i.is_none() {
+        why.push("no window surface functions (VK_KHR_surface, VK_KHR_win32_surface)");
+    }
+    if gpu.swapchain_d.is_none() {
+        why.push("no swapchain (VK_KHR_swapchain)");
+    }
+    if gpu.pqueue.is_none() {
+        why.push("the device's graphics family has one queue (the executor's)");
+    }
+    if crate::gpu::vk::window::get().is_none() {
+        why.push("no window");
+    }
+    why.join(", ")
+}
+
+/// The own presenter on the executor's device (`gpu`, its timeline `timeline`) for the pictures
+/// in `slots` (`width`x`height` `format`, numbered from `from_n`): made at the first picture; when
+/// the pictures' size or format changes, given the new slots (after `own_retire`).
+pub fn attach_own(gpu: &::native::gpu::Gpu, timeline: vk::Semaphore, slots: Vec<vk::Image>, width: u32, height: u32, format: vk::Format, from_n: u64) -> Result<(), String> {
+    let mut g = OWN.lock();
+    if let Some(o) = g.as_mut() {
+        o.slots = slots;
+        o.slot = (width, height, format);
+        o.from_n = from_n;
+        crate::info!("native present: its own presenter's slots now {width}x{height} {format:?} (from picture {from_n})");
+        return Ok(());
+    }
+    let why = own_why_not(gpu);
+    if !why.is_empty() {
+        return Err(why);
+    }
+    let (Some(surface_i), Some(win32_i), Some(swapchain_d), Some(queue), Some(w)) = (gpu.surface_i.clone(), gpu.win32_i.clone(), gpu.swapchain_d.clone(), gpu.pqueue, crate::gpu::vk::window::get()) else {
+        return Err("no surface, swapchain, queue or window".into());
+    };
+    let device = gpu.device.clone();
+    unsafe {
+        let surface = win32_i.create_win32_surface(&vk::Win32SurfaceCreateInfoKHR::default().hinstance(w.hinstance).hwnd(w.hwnd), None).map_err(|e| format!("the window's surface: {e}"))?;
+        let mem = gpu.instance.get_physical_device_memory_properties(gpu.pdev);
+        let mut o = Own {
+            instance: gpu.instance.clone(),
+            pdev: gpu.pdev,
+            device: device.clone(),
+            surface_i,
+            swapchain_d,
+            queue,
+            surface,
+            swapchain: vk::SwapchainKHR::null(),
+            images: Vec::new(),
+            format: vk::Format::UNDEFINED,
+            extent: vk::Extent2D::default(),
+            pool: vk::CommandPool::null(),
+            cmds: Vec::new(),
+            fences: Vec::new(),
+            acquire: Vec::new(),
+            done: Vec::new(),
+            frame: 0,
+            slots,
+            slot: (width, height, format),
+            from_n,
+            timeline,
+            consumed: vk::Semaphore::null(),
+            signalled: 0,
+            halves: Vec::new(),
+            logged: (0, 0, 0, 0),
+            mem,
+        };
+        let r = (|| -> Result<(), String> {
+            if !o.surface_i.get_physical_device_surface_support(o.pdev, gpu.family, o.surface).unwrap_or(false) {
+                return Err("the graphics family cannot present to the window".into());
+            }
+            o.pool = device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(gpu.family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None).map_err(|e| format!("command pool: {e}"))?;
+            o.cmds = device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(o.pool).command_buffer_count(OWN_FRAMES as u32)).map_err(|e| format!("command buffers: {e}"))?;
+            for _ in 0..OWN_FRAMES {
+                o.fences.push(device.create_fence(&vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None).map_err(|e| format!("a fence: {e}"))?);
+                o.acquire.push(device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None).map_err(|e| format!("a semaphore: {e}"))?);
+            }
+            let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
+            o.consumed = device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None).map_err(|e| format!("the timeline: {e}"))?;
+            own_swapchain(&mut o)
+        })();
+        if let Err(e) = r {
+            own_free(o);
+            return Err(e);
+        }
+        *OWN_CONSUMED.lock() = Some(OwnConsumed(device, o.consumed));
+        crate::info!("native present: its own presenter on the executor's device, {} slots of {width}x{height} {format:?} pictures (main's device not made)", o.slots.len());
+        *g = Some(o);
+    }
+    Ok(())
+}
+
+/// The pictures' slots are about to close (a new size or format): the pictures waiting are
+/// dropped, none taken from here until `attach_own` gives the new slots, and the presenter's
+/// work is done (nothing of it reads them after).
+pub fn own_retire() {
+    {
+        let mut s = SLOT.lock();
+        let newest = s.newest.take();
+        for p in s.queued.drain(..).chain(newest) {
+            if let Pixels::Slot { n, .. } = p.px {
+                STALE_UPTO.fetch_max(n, std::sync::atomic::Ordering::AcqRel);
+            }
+        }
+    }
+    let mut g = OWN.lock();
+    if let Some(o) = g.as_mut() {
+        o.from_n = u64::MAX;
+        o.slots.clear();
+        unsafe {
+            if !o.fences.is_empty() {
+                o.device.wait_for_fences(&o.fences, true, u64::MAX).ok();
+            }
+        }
+    }
+}
+
+/// The executor stops (its device goes with it): the own presenter goes first.
+pub fn own_detach() {
+    *OWN_CONSUMED.lock() = None;
+    if let Some(o) = OWN.lock().take() {
+        own_free(o);
+        crate::info!("native present: its own presenter closed");
+    }
+}
+
+fn own_free(o: Own) {
+    unsafe {
+        let d = &o.device;
+        if !o.fences.is_empty() {
+            d.wait_for_fences(&o.fences, true, 5_000_000_000).ok();
+        }
+        d.queue_wait_idle(o.queue).ok();
+        for h in &o.halves {
+            d.destroy_image(h.image, None);
+            d.free_memory(h.memory, None);
+        }
+        if o.swapchain != vk::SwapchainKHR::null() {
+            o.swapchain_d.destroy_swapchain(o.swapchain, None);
+        }
+        for &s in o.done.iter().chain(&o.acquire) {
+            d.destroy_semaphore(s, None);
+        }
+        for &f in &o.fences {
+            d.destroy_fence(f, None);
+        }
+        if o.consumed != vk::Semaphore::null() {
+            d.destroy_semaphore(o.consumed, None);
+        }
+        if o.pool != vk::CommandPool::null() {
+            d.destroy_command_pool(o.pool, None);
+        }
+        o.surface_i.destroy_surface(o.surface, None);
+    }
+}
+
+/// The own presenter's swapchain, made or made again (the window resized, out of date). SDR at 8
+/// bits a channel: display-encoded values shown as they are, as main's presenter shows them.
+unsafe fn own_swapchain(o: &mut Own) -> Result<(), String> {
+    use crate::gpu::vk::window;
+    use std::sync::atomic::Ordering::Relaxed;
+    unsafe {
+        let caps = o.surface_i.get_physical_device_surface_capabilities(o.pdev, o.surface).map_err(|e| format!("surface caps: {e}"))?;
+        let formats = o.surface_i.get_physical_device_surface_formats(o.pdev, o.surface).map_err(|e| format!("surface formats: {e}"))?;
+        let srgb = |f: &&vk::SurfaceFormatKHR| f.color_space == vk::ColorSpaceKHR::SRGB_NONLINEAR;
+        let fmt = [vk::Format::B8G8R8A8_UNORM, vk::Format::R8G8B8A8_UNORM, vk::Format::A2B10G10R10_UNORM_PACK32]
+            .iter()
+            .find_map(|&want| formats.iter().filter(srgb).find(|f| f.format == want))
+            .or_else(|| formats.first())
+            .copied()
+            .ok_or("no surface format")?;
+        if !caps.supported_usage_flags.contains(vk::ImageUsageFlags::TRANSFER_DST) {
+            return Err("the swapchain's images cannot be blitted to".into());
+        }
+        let mut extent = caps.current_extent;
+        if extent.width == u32::MAX {
+            extent = vk::Extent2D { width: window::CLIENT_W.load(Relaxed), height: window::CLIENT_H.load(Relaxed) };
+        }
+        if extent.width == 0 || extent.height == 0 {
+            return Err("window minimized".into());
+        }
+        let count = (caps.min_image_count + 1).min(if caps.max_image_count == 0 { u32::MAX } else { caps.max_image_count });
+        let modes = o.surface_i.get_physical_device_surface_present_modes(o.pdev, o.surface).unwrap_or_default();
+        let mode = own_present_mode().filter(|m| modes.contains(m)).unwrap_or(vk::PresentModeKHR::FIFO);
+        let old = o.swapchain;
+        let sci = vk::SwapchainCreateInfoKHR::default()
+            .surface(o.surface)
+            .min_image_count(count)
+            .image_format(fmt.format)
+            .image_color_space(fmt.color_space)
+            .image_extent(extent)
+            .image_array_layers(1)
+            .image_usage(vk::ImageUsageFlags::TRANSFER_DST)
+            .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .pre_transform(caps.current_transform)
+            .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
+            .present_mode(mode)
+            .clipped(true)
+            .old_swapchain(old);
+        let sc = o.swapchain_d.create_swapchain(&sci, None).map_err(|e| format!("create swapchain: {e}"))?;
+        if old != vk::SwapchainKHR::null() {
+            // (Its frames done first: only this presenter uses its queue.)
+            o.device.wait_for_fences(&o.fences, true, u64::MAX).ok();
+            o.device.queue_wait_idle(o.queue).ok();
+            o.swapchain_d.destroy_swapchain(old, None);
+            for s in o.done.drain(..) {
+                o.device.destroy_semaphore(s, None);
+            }
+        }
+        o.swapchain = sc;
+        o.images = o.swapchain_d.get_swapchain_images(sc).map_err(|e| format!("swapchain images: {e}"))?;
+        o.format = fmt.format;
+        o.extent = extent;
+        for _ in 0..o.images.len() {
+            o.done.push(o.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None).map_err(|e| e.to_string())?);
+        }
+        crate::info!("native present: its own swapchain {}x{} {:?} {:?} ({} images, {mode:?})", extent.width, extent.height, fmt.format, fmt.color_space, o.images.len());
+    }
+    Ok(())
+}
+
+fn own_barrier(d: &ash::Device, cmd: vk::CommandBuffer, img: vk::Image, old: vk::ImageLayout, new: vk::ImageLayout) {
+    let b = vk::ImageMemoryBarrier::default()
+        .src_access_mask(vk::AccessFlags::MEMORY_WRITE)
+        .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
+        .old_layout(old)
+        .new_layout(new)
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .image(img)
+        .subresource_range(vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 });
+    unsafe { d.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::ALL_COMMANDS, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[], &[], &[b]) };
+}
+
+/// A linear blit of rectangle `s` (x, y, width, height) of `src` to rectangle `d` of `dst` (in
+/// TRANSFER_DST_OPTIMAL).
+fn own_blit(d: &ash::Device, cmd: vk::CommandBuffer, src: vk::Image, src_layout: vk::ImageLayout, s: (u32, u32, u32, u32), dst: vk::Image, r: (u32, u32, u32, u32)) {
+    let layers = vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 };
+    let corners = |(x, y, w, h): (u32, u32, u32, u32)| [vk::Offset3D { x: x as i32, y: y as i32, z: 0 }, vk::Offset3D { x: (x + w) as i32, y: (y + h) as i32, z: 1 }];
+    let region = vk::ImageBlit { src_subresource: layers, src_offsets: corners(s), dst_subresource: layers, dst_offsets: corners(r) };
+    unsafe { d.cmd_blit_image(cmd, src, src_layout, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region], vk::Filter::LINEAR) };
+}
+
+/// The halving chain's image `level` at `w`x`h`: the picture's format where it can be blitted to
+/// and from, else 10:10:10:2. Made or made again on demand, after the presenter's other frame in
+/// flight (`current` is the one being recorded).
+unsafe fn own_half(o: &mut Own, current: usize, level: usize, format: vk::Format, w: u32, h: u32) -> Result<vk::Image, String> {
+    let blittable = |f: vk::Format| {
+        let props = unsafe { o.instance.get_physical_device_format_properties(o.pdev, f) };
+        props.optimal_tiling_features.contains(vk::FormatFeatureFlags::BLIT_SRC | vk::FormatFeatureFlags::BLIT_DST | vk::FormatFeatureFlags::SAMPLED_IMAGE_FILTER_LINEAR)
+    };
+    let format = if blittable(format) { format } else { vk::Format::A2B10G10R10_UNORM_PACK32 };
+    if let Some(x) = o.halves.get(level) {
+        if (x.format, x.width, x.height) == (format, w, h) {
+            return Ok(x.image);
+        }
+    }
+    unsafe {
+        let others: Vec<vk::Fence> = o.fences.iter().enumerate().filter(|&(i, _)| i != current).map(|(_, &f)| f).collect();
+        if !others.is_empty() {
+            o.device.wait_for_fences(&others, true, u64::MAX).ok();
+        }
+        for old in o.halves.drain(level..) {
+            o.device.destroy_image(old.image, None);
+            o.device.free_memory(old.memory, None);
+        }
+        let ici = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(format)
+            .extent(vk::Extent3D { width: w, height: h, depth: 1 })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC);
+        let image = o.device.create_image(&ici, None).map_err(|e| e.to_string())?;
+        let req = o.device.get_image_memory_requirements(image);
+        let mt = (0..o.mem.memory_type_count).find(|&i| req.memory_type_bits & (1 << i) != 0 && o.mem.memory_types[i as usize].property_flags.contains(vk::MemoryPropertyFlags::DEVICE_LOCAL));
+        let Some(mt) = mt else {
+            o.device.destroy_image(image, None);
+            return Err("no device-local memory type".into());
+        };
+        let memory = match o.device.allocate_memory(&vk::MemoryAllocateInfo::default().allocation_size(req.size).memory_type_index(mt), None) {
+            Ok(m) => m,
+            Err(e) => {
+                o.device.destroy_image(image, None);
+                return Err(e.to_string());
+            }
+        };
+        if let Err(e) = o.device.bind_image_memory(image, memory, 0) {
+            o.device.destroy_image(image, None);
+            o.device.free_memory(memory, None);
+            return Err(e.to_string());
+        }
+        o.halves.push(OwnHalf { image, memory, format, width: w, height: h });
+        Ok(image)
+    }
+}
+
+/// Shows a shared picture through the own presenter (`show`); one it could not present (its
+/// swapchain made again: the window resized, minimized) comes back for `requeue`.
+fn own_show(p: Picture, hdr: bool) -> Option<Picture> {
+    use crate::gpu::vk::window;
+    use std::sync::atomic::Ordering::{AcqRel, Relaxed, SeqCst};
+    let Pixels::Slot { slot, n, ready } = p.px else {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| crate::warn!("native present: a picture through host memory: the own presenter shows only its slots' pictures (not shown)"));
+        return None;
+    };
+    let mut g = OWN.lock();
+    let Some(o) = g.as_mut() else {
+        STALE_UPTO.fetch_max(n, AcqRel);
+        return None;
+    };
+    if n < o.from_n || slot >= o.slots.len() || (p.width, p.height) != (o.slot.0, o.slot.1) {
+        // (Of slots since closed.)
+        STALE_UPTO.fetch_max(n, AcqRel);
+        return None;
+    }
+    if hdr {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| crate::warn!("native present: the title's frames are HDR10: the own presenter shows them as SDR values (no HDR10 swapchain yet)"));
+    }
+    if window::exclusive_wanted().is_some() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| crate::warn!("native present: exclusive fullscreen asked for: the own presenter shows the window borderless (not yet)"));
+    }
+    unsafe {
+        if window::RESIZED.swap(false, SeqCst) {
+            if let Err(e) = own_swapchain(o) {
+                crate::debug!("native present: swapchain made again: {e}");
+                return Some(p);
+            }
+        }
+        let f = o.frame % OWN_FRAMES;
+        o.frame += 1;
+        let d = o.device.clone();
+        d.wait_for_fences(&[o.fences[f]], true, u64::MAX).ok();
+        let idx = match o.swapchain_d.acquire_next_image(o.swapchain, u64::MAX, o.acquire[f], vk::Fence::null()) {
+            Ok((i, _)) => i,
+            Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+                window::RESIZED.store(true, SeqCst);
+                return Some(p);
+            }
+            Err(e) => {
+                static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if N.fetch_add(1, Relaxed) < 8 {
+                    crate::error!("native present: acquire: {e}");
+                }
+                return Some(p);
+            }
+        };
+        d.reset_fences(&[o.fences[f]]).ok();
+        let cmd = o.cmds[f];
+        d.reset_command_buffer(cmd, vk::CommandBufferResetFlags::empty()).ok();
+        d.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT)).ok();
+        let dst = o.images[idx as usize];
+        own_barrier(&d, cmd, dst, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+        let (sw, sh, sf) = o.slot;
+        let (ew, eh) = (o.extent.width, o.extent.height);
+        let (rx, ry, rw, rh) = crate::gpu::vk::present::fit(sw, sh, ew, eh);
+        if (rw, rh) != (ew, eh) {
+            let black = vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] };
+            let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
+            d.cmd_clear_color_image(cmd, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &black, &[range]);
+            own_barrier(&d, cmd, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+        }
+        // (The slot in GENERAL, as the executor's copy left it; its writes visible through the
+        // submission's wait on the executor's timeline. Halvings while the picture is more than
+        // twice the window's size.)
+        let (mut from, mut from_layout, mut fw, mut fh) = (o.slots[slot], vk::ImageLayout::GENERAL, sw, sh);
+        let mut level = 0;
+        while fw > 2 * rw || fh > 2 * rh {
+            let (hw, hh) = (fw.div_ceil(2), fh.div_ceil(2));
+            let half = match own_half(o, f, level, sf, hw, hh) {
+                Ok(h) => h,
+                Err(e) => {
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| crate::warn!("native present: no {hw}x{hh} halving image ({e}): one blit"));
+                    break;
+                }
+            };
+            own_barrier(&d, cmd, half, vk::ImageLayout::UNDEFINED, vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+            own_blit(&d, cmd, from, from_layout, (0, 0, fw, fh), half, (0, 0, hw, hh));
+            own_barrier(&d, cmd, half, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+            (from, from_layout, fw, fh) = (half, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, hw, hh);
+            level += 1;
+        }
+        own_blit(&d, cmd, from, from_layout, (0, 0, fw, fh), dst, (rx, ry, rw, rh));
+        own_barrier(&d, cmd, dst, vk::ImageLayout::TRANSFER_DST_OPTIMAL, vk::ImageLayout::PRESENT_SRC_KHR);
+        d.end_command_buffer(cmd).ok();
+        if o.logged != (sw, sh, ew, eh) {
+            o.logged = (sw, sh, ew, eh);
+            crate::info!("native present: {sw}x{sh} picture into a {ew}x{eh} window at {rw}x{rh}+{rx}+{ry}: {level} halving(s), then {fw}x{fh} -> {rw}x{rh}");
+        }
+        let done = o.done[idx as usize];
+        let waits = [
+            vk::SemaphoreSubmitInfo::default().semaphore(o.acquire[f]).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS),
+            vk::SemaphoreSubmitInfo::default().semaphore(o.timeline).value(ready).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS),
+        ];
+        let mut signals = vec![vk::SemaphoreSubmitInfo::default().semaphore(done).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+        if n > o.signalled {
+            signals.push(vk::SemaphoreSubmitInfo::default().semaphore(o.consumed).value(n).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS));
+            o.signalled = n;
+        }
+        let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cmd)];
+        let si = vk::SubmitInfo2::default().wait_semaphore_infos(&waits).command_buffer_infos(&cbs).signal_semaphore_infos(&signals);
+        if let Err(e) = d.queue_submit2(o.queue, &[si], o.fences[f]) {
+            crate::error!("native present: submit: {e}");
+            return None;
+        }
+        let scs = [o.swapchain];
+        let idxs = [idx];
+        let ws = [done];
+        let pi = vk::PresentInfoKHR::default().wait_semaphores(&ws).swapchains(&scs).image_indices(&idxs);
+        match o.swapchain_d.queue_present(o.queue, &pi) {
+            Ok(false) => {}
+            Ok(true) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => window::RESIZED.store(true, SeqCst),
+            Err(e) => crate::error!("native present: present: {e}"),
+        }
+    }
+    None
 }

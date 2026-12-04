@@ -1,0 +1,635 @@
+//! Native textures (NATIVE-DESIGN.md 7n; the user's direction of 2026-12-04 night): in alone
+//! mode the executor fills its textures from guest memory itself, where the title's GPU reads
+//! them, and follows the title's writes to them through the write tracker and the write watch:
+//! no texel comes from main's texture cache or main's device. Before, each texture was an image
+//! over main's memory of it, which main uploaded again in place on its own device unordered with
+//! the executor's reads, or a copy filled and refilled from main's cache; and every image the GPU
+//! writes (render targets, storage images, a temporal pass's history among them) was filled there
+//! from guest memory's stale bytes at its first use, and again whenever an eviction made it anew
+//! (the rainbow fault's suspect, NATIVE-FINDINGS.md 2026-12-04 night).
+//!
+//! - A texture (an image made to be sampled that the GPU does not write) is filled at its first
+//!   use on the executor's thread: the parts guest memory maps detiled straight into the
+//!   executor's staging ring (on several threads when large), the others zeroed, and copied in the
+//!   executor's own command stream before the work that samples it (`first_fill`).
+//! - Its memory is watched (a region of native's own write tracking, `super::watch`; main's
+//!   tracking and caches are not made, NATIVE-DESIGN.md 7o): the title's CPU writes found in the
+//!   write watch's marks, file reads into it, mapping changes and the executor's own write-backs. The
+//!   "native-tex" thread checks the textures bound lately in turns, the new and streamed ones at
+//!   every flip (`Job`): the written parts whose bytes changed (hashed) are detiled there and
+//!   copied in at the executor's next flip (`apply`).
+//! - An image the executor writes (a target, a storage image, a block feed) is its own from then
+//!   on and never filled from guest memory again: made anew after an eviction it starts zeroed,
+//!   as do images a storage T# the title registered writes at level 0, and depth images
+//!   (`images::Reg::tex_new`).
+//!
+//! `DS_NATIVE_MAIN_TEX=1`: the old way, from main's cache, for an A/B.
+
+use crate::gpu::desc::Tsharp;
+use crate::gpu::images::ImageKey;
+use crate::gpu::tiling;
+use ::native::exec::{Exec, NImage};
+use ash::vk;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+
+/// `DS_NATIVE_MAIN_TEX=1`: alone mode's textures from main's texture cache, as before 2026-12-04 night.
+pub fn main_tex() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_MAIN_TEX").ok().as_deref() == Some("1"))
+}
+
+/// Alone mode drawing every frame, its textures its own (this module).
+pub fn on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = super::exec::alone() && super::exec::continuous() && !main_tex();
+        if on {
+            crate::info!("native exec: native textures: the executor fills its textures from guest memory and follows the title's writes to them itself (DS_NATIVE_MAIN_TEX=1: from main's cache)");
+        }
+        on
+    })
+}
+
+/// Counts since boot (`line`).
+static STATS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
+const FILLS: usize = 0;
+const FILL_BYTES: usize = 1;
+const FILL_US: usize = 2;
+const FILL_ZEROED: usize = 3;
+const GPU_ZEROED: usize = 4;
+const NOT_FILLED: usize = 5;
+const CHECKS: usize = 6;
+const READ_PARTS: usize = 7;
+const CHANGED: usize = 8;
+const AGAIN_BYTES: usize = 9;
+const WORK_US: usize = 10;
+const BUSY: usize = 11;
+const APPLIED: usize = 12;
+const APPLY_US: usize = 13;
+const UNKNOWN: usize = 14;
+
+fn add(i: usize, n: u64) {
+    STATS[i].fetch_add(n, Ordering::Relaxed);
+}
+
+/// An image made zeroed for the GPU's writes (`images::Reg::tex_new`).
+pub fn note_gpu_zeroed() {
+    add(GPU_ZEROED, 1);
+}
+
+/// A texture left zeroed: no layout for it, or no T# of it (`images::Reg::tex_new`).
+pub fn note_not_filled() {
+    add(NOT_FILLED, 1);
+}
+
+/// The counts, for the windows' reports.
+pub fn line() -> String {
+    let s: Vec<u64> = STATS.iter().map(|a| a.load(Ordering::Relaxed)).collect();
+    format!(
+        "native textures: {} first fills ({} MiB, {:.0} ms on the executor's thread, {} parts not mapped zeroed), {} images made zeroed for the GPU's writes, {} textures not filled (no layout or T#); {} checks ({} where the write watch could not tell), {} parts read, {} changed ({} MiB detiled again; the checking thread {:.0} ms, {} batches put off while it was busy), {} copied in ({:.0} ms on the executor's thread)",
+        s[FILLS],
+        s[FILL_BYTES] >> 20,
+        s[FILL_US] as f64 / 1e3,
+        s[FILL_ZEROED],
+        s[GPU_ZEROED],
+        s[NOT_FILLED],
+        s[CHECKS],
+        s[UNKNOWN],
+        s[READ_PARTS],
+        s[CHANGED],
+        s[AGAIN_BYTES] >> 20,
+        s[WORK_US] as f64 / 1e3,
+        s[BUSY],
+        s[APPLIED],
+        s[APPLY_US] as f64 / 1e3
+    )
+}
+
+/// A texture's generation (`NTex::generation`): a texture made anew gets another.
+pub fn next_gen() -> u64 {
+    static GEN: AtomicU64 = AtomicU64::new(1);
+    GEN.fetch_add(1, Ordering::Relaxed)
+}
+
+/// A texture the executor fills from guest memory (`images::Reg::ntex`): the T# it was planned
+/// by, its layout, its write tracker's region, its generation, the parts its first fill zeroed
+/// (not mapped then).
+pub struct NTex {
+    pub raw: [u32; 8],
+    pub plan: Arc<Plan>,
+    pub region: u32,
+    pub generation: u64,
+    pub zeroed: Arc<Vec<u32>>,
+}
+
+enum Lay {
+    D2(tiling::Layout),
+    D3(tiling::Layout3d),
+}
+
+/// The layout of a texture's guest memory as the executor's image holds it: its parts (a level
+/// of a layer, level-major; a volume is one) and where each lies there.
+pub struct Plan {
+    lay: Lay,
+    elem: u64,
+    block: bool,
+    layers: u32,
+    levels: u32,
+    /// The guest bytes it spans.
+    pub size: u64,
+}
+
+impl Plan {
+    /// The layout of the memory of `key` (the executor's image, with its layers and levels), by
+    /// the swizzle mode and guest format of `t`, a T# of it.
+    pub fn of(key: &ImageKey, t: &Tsharp) -> Result<Plan, String> {
+        let el = crate::gpu::images::elem_log2(t.format).ok_or_else(|| format!("format {} of unknown element size", t.format))?;
+        let block = (169..=182).contains(&t.format);
+        if key.ty3d {
+            if !tiling::is_thick_3d(t.sw_mode) || key.levels > 1 || block {
+                return Err(format!("3D layout of swizzle mode {} with {} levels", t.sw_mode, key.levels));
+            }
+            let l = tiling::layout_3d(t.sw_mode, el, key.width, key.height, key.layers).ok_or_else(|| format!("3D swizzle mode {}", t.sw_mode))?;
+            let size = l.size();
+            return Ok(Plan { lay: Lay::D3(l), elem: 1 << el, block, layers: 1, levels: 1, size });
+        }
+        let (layers, levels) = (key.layers.max(1), key.levels.max(1));
+        let l = tiling::layout(t.sw_mode, el, key.width, key.height, levels, block).ok_or_else(|| format!("swizzle mode {}", t.sw_mode))?;
+        let size = l.size(layers);
+        Ok(Plan { lay: Lay::D2(l), elem: 1 << el, block, layers, levels, size })
+    }
+
+    /// Its parts.
+    pub fn parts(&self) -> usize {
+        self.levels as usize * self.layers as usize
+    }
+
+    /// Part `i`'s level and layer.
+    fn at(&self, i: usize) -> (usize, u32) {
+        (i / self.layers as usize, (i % self.layers as usize) as u32)
+    }
+
+    /// Part `i`'s tiled bytes in guest memory: their offset from the base and length (a level in
+    /// the mip tail: the tail's block, which the tail's levels share).
+    pub fn range(&self, i: usize) -> (u64, u64) {
+        match &self.lay {
+            Lay::D3(l) => (0, l.size()),
+            Lay::D2(l) => {
+                let (mip, layer) = self.at(i);
+                let m = &l.mips[mip];
+                let start = layer as u64 * l.slice_size + if m.tail.is_some() { 0 } else { m.offset };
+                (start, if m.tail.is_some() { 1u64 << l.block_log2 } else { m.pitch as u64 * m.padded_height as u64 * self.elem })
+            }
+        }
+    }
+
+    /// Part `i`'s detiled bytes.
+    pub fn packed(&self, i: usize) -> u64 {
+        match &self.lay {
+            Lay::D3(l) => l.width as u64 * l.height as u64 * l.depth as u64 * self.elem,
+            Lay::D2(l) => {
+                let m = &l.mips[self.at(i).0];
+                m.width as u64 * m.height as u64 * self.elem
+            }
+        }
+    }
+
+    /// Part `i`'s copy from `off` in a staging buffer.
+    pub fn region(&self, i: usize, off: u64) -> vk::BufferImageCopy {
+        match &self.lay {
+            Lay::D3(l) => vk::BufferImageCopy::default()
+                .buffer_offset(off)
+                .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 })
+                .image_extent(vk::Extent3D { width: l.width, height: l.height, depth: l.depth }),
+            Lay::D2(l) => {
+                let (mip, layer) = self.at(i);
+                let m = &l.mips[mip];
+                vk::BufferImageCopy::default()
+                    .buffer_offset(off)
+                    .buffer_row_length(if self.block { m.width * 4 } else { m.width })
+                    .buffer_image_height(if self.block { m.height * 4 } else { m.height })
+                    .image_subresource(vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: mip as u32, base_array_layer: layer, layer_count: 1 })
+                    .image_extent(vk::Extent3D { width: m.texel_w, height: m.texel_h, depth: 1 })
+            }
+        }
+    }
+
+    /// Part `i` detiled from `src` (guest memory from the texture's base) into `dst` (`packed`).
+    fn detile(&self, src: &[u8], i: usize, dst: &mut [u8]) {
+        match &self.lay {
+            Lay::D3(l) => l.detile_into(src, dst),
+            Lay::D2(l) => {
+                let (mip, layer) = self.at(i);
+                l.detile_into(src, mip, layer, dst)
+            }
+        }
+    }
+}
+
+/// A piece of the staging ring at most (a part larger than it goes alone).
+const PIECE: usize = 64 << 20;
+
+/// Parts laid out from offset 0, each at a multiple of 16 bytes: (part, offset), and the bytes.
+fn lay_out(plan: &Plan, parts: impl Iterator<Item = usize>) -> (Vec<(usize, usize)>, usize) {
+    let mut v = Vec::new();
+    let mut at = 0usize;
+    for i in parts {
+        v.push((i, at));
+        at += (plan.packed(i) as usize).next_multiple_of(16);
+    }
+    (v, at)
+}
+
+/// Which of `parts` guest memory maps, by the mapping table, looked up before the guest-reader
+/// lock (its holders must not take the table's): (the table's generation then, the whole span
+/// mapped, each part mapped when not).
+struct Table {
+    g0: u64,
+    whole: bool,
+    parts: Vec<bool>,
+}
+
+fn map_table(base: u64, plan: &Plan, parts: &[usize]) -> Table {
+    let g0 = crate::mem::MAP_GEN.load(Ordering::SeqCst);
+    let whole = crate::gpu::cp::valid(base, plan.size) && crate::mem::host_readable(base, plan.size);
+    let parts = if whole {
+        Vec::new()
+    } else {
+        parts
+            .iter()
+            .map(|&i| {
+                let (o, l) = plan.range(i);
+                crate::gpu::cp::valid(base + o, l) && crate::mem::host_readable(base + o, l)
+            })
+            .collect()
+    };
+    Table { g0, whole, parts }
+}
+
+/// Under the guest-reader lock: whether each of `parts` is mapped, the table's answer while no
+/// mapping changed since it was read, else the operating system's.
+fn mapped_now(t: &Table, base: u64, plan: &Plan, parts: &[usize]) -> Vec<bool> {
+    let held = crate::mem::table_view_held(t.g0) || crate::mem::table_view_held_for(t.g0, base, base + plan.size);
+    let whole = if held { t.whole } else { crate::gpu::cp::valid(base, plan.size) && crate::mem::os_readable(base, plan.size) };
+    parts
+        .iter()
+        .enumerate()
+        .map(|(k, &i)| {
+            if whole {
+                return true;
+            }
+            if held {
+                return t.parts[k];
+            }
+            let (o, l) = plan.range(i);
+            crate::gpu::cp::valid(base + o, l) && crate::mem::os_readable(base + o, l)
+        })
+        .collect()
+}
+
+/// Parts `(i, offset)` detiled from `src` into `dst` at their offsets: those under 1 MiB on several
+/// threads at once when they are many (the layouts split larger ones themselves).
+fn detile_parts(plan: &Plan, src: &[u8], parts: &[(usize, usize)], dst: &mut [u8]) {
+    let small = |i: usize| plan.packed(i) < 1 << 20;
+    let small_bytes: u64 = parts.iter().filter(|p| small(p.0)).map(|p| plan.packed(p.0)).sum();
+    let together = small_bytes >= 1 << 20;
+    for &(i, off) in parts {
+        if !together || !small(i) {
+            let n = plan.packed(i) as usize;
+            plan.detile(src, i, &mut dst[off..off + n]);
+        }
+    }
+    if !together {
+        return;
+    }
+    let threads = crate::gpu::pool::threads().max(1);
+    let mut order: Vec<(usize, usize)> = parts.iter().copied().filter(|p| small(p.0)).collect();
+    order.sort_by_key(|p| p.1);
+    let mut jobs: Vec<Vec<(usize, &mut [u8])>> = (0..threads).map(|_| Vec::new()).collect();
+    let mut rest: &mut [u8] = dst;
+    let mut at = 0usize;
+    for (k, &(i, off)) in order.iter().enumerate() {
+        let n = plan.packed(i) as usize;
+        let (_, tail) = std::mem::take(&mut rest).split_at_mut(off - at);
+        let (mine, after) = tail.split_at_mut(n);
+        rest = after;
+        at = off + n;
+        jobs[k % threads].push((i, mine));
+    }
+    let jobs: Vec<parking_lot::Mutex<Vec<(usize, &mut [u8])>>> = jobs.into_iter().map(parking_lot::Mutex::new).collect();
+    crate::gpu::pool::for_each(jobs.len(), &|k| {
+        for (i, out) in jobs[k].lock().iter_mut() {
+            plan.detile(src, *i, out);
+        }
+    });
+}
+
+/// A part's hash: never hashed yet, not mapped, and zeroed by the first fill (not mapped then:
+/// looked at by every check until it is).
+const NONE: u64 = 0;
+const UNMAPPED: u64 = 0x5555_5555_5555_5555;
+const ZEROED: u64 = 0x3333_3333_3333_3333;
+
+/// A hash of `n` guest bytes at `a` (four lanes of 64-bit words), never one of the marks above.
+fn hash(a: u64, n: usize) -> u64 {
+    let mut h = [0x243F_6A88_85A3_08D3u64, 0x1319_8A2E_0370_7344, 0xA409_3822_299F_31D0, 0x082E_FA98_EC4E_6C89];
+    let p = a as *const u64;
+    let words = n / 8;
+    let mut i = 0;
+    while i + 4 <= words {
+        for (l, hl) in h.iter_mut().enumerate() {
+            // SAFETY: inside the caller's mapped part, under the guest-reader lock.
+            let x = unsafe { p.add(i + l).read_unaligned() };
+            *hl = (*hl ^ x).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(31);
+        }
+        i += 4;
+    }
+    let mut t = n as u64;
+    for k in i * 8..n {
+        // SAFETY: as above.
+        t = t.rotate_left(8) ^ unsafe { *((a + k as u64) as *const u8) } as u64;
+    }
+    let v = h[0] ^ h[1].rotate_left(13) ^ h[2].rotate_left(29) ^ h[3].rotate_left(43) ^ t.wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    if v == NONE || v == UNMAPPED || v == ZEROED { v ^ 1 } else { v }
+}
+
+/// The hashes of `parts` (`UNMAPPED` for those not mapped), on several threads when large.
+fn hash_parts(base: u64, plan: &Plan, parts: &[usize], mapped: &[bool]) -> Vec<u64> {
+    let out: Vec<AtomicU64> = parts.iter().map(|_| AtomicU64::new(UNMAPPED)).collect();
+    let bytes: u64 = parts.iter().zip(mapped).filter(|(_, m)| **m).map(|(&i, _)| plan.range(i).1).sum();
+    let one = |k: usize| {
+        if mapped[k] {
+            let (o, l) = plan.range(parts[k]);
+            out[k].store(hash(base + o, l as usize), Ordering::Relaxed);
+        }
+    };
+    if bytes >= 1 << 20 && parts.len() > 1 {
+        crate::gpu::pool::for_each(parts.len(), &one);
+    } else {
+        (0..parts.len()).for_each(one);
+    }
+    out.into_iter().map(AtomicU64::into_inner).collect()
+}
+
+/// A new texture's first fill, on the executor's thread: the write watch's marks over it taken
+/// first (what the title writes from here on is the checks' to find), then in pieces of at most
+/// `PIECE` bytes each mapped part detiled straight into the staging ring and the others zeroed,
+/// each piece copied into `img` after the work recorded so far. The parts zeroed.
+pub fn first_fill(ex: &mut Exec, img: &NImage, base: u64, plan: &Plan, region: u32) -> Result<Vec<u32>, String> {
+    let t0 = std::time::Instant::now();
+    let mut pages = Vec::new();
+    let _ = super::watch::take(base, plan.size, &mut pages, Some(region), 4);
+    let _ = super::watch::take_dirty(region);
+    let n = plan.parts();
+    let (mut i, mut bytes, mut zeroed) = (0usize, 0u64, Vec::new());
+    while i < n {
+        let mut j = i + 1;
+        let mut len = (plan.packed(i) as usize).next_multiple_of(16);
+        while j < n {
+            let p = (plan.packed(j) as usize).next_multiple_of(16);
+            if len + p > PIECE {
+                break;
+            }
+            len += p;
+            j += 1;
+        }
+        let idx: Vec<usize> = (i..j).collect();
+        let (offs, len) = lay_out(plan, i..j);
+        // (The ring's bytes before the lock: taking them may wait for the GPU.)
+        let (at, ptr) = ex.staging_block(len as u64)?;
+        // SAFETY: `len` bytes of the staging ring, the executor's own until the copy recorded
+        // below has run.
+        let dst = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
+        let table = map_table(base, plan, &idx);
+        {
+            let _readers = crate::mem::GUEST_READERS.read();
+            let mapped = mapped_now(&table, base, plan, &idx);
+            let todo: Vec<(usize, usize)> = offs.iter().zip(&mapped).filter(|(_, m)| **m).map(|(o, _)| *o).collect();
+            let end = todo.iter().map(|&(p, _)| plan.range(p)).map(|(o, l)| o + l).max().unwrap_or(0);
+            // SAFETY: guest memory is host memory at the same addresses; only the mapped parts'
+            // ranges are read, under the guest-reader lock.
+            let src = unsafe { std::slice::from_raw_parts(base as *const u8, end as usize) };
+            detile_parts(plan, src, &todo, dst);
+            for (&(p, off), m) in offs.iter().zip(&mapped) {
+                if !*m {
+                    dst[off..off + plan.packed(p) as usize].fill(0);
+                    zeroed.push(p as u32);
+                }
+            }
+        }
+        let regions: Vec<vk::BufferImageCopy> = offs.iter().map(|&(p, off)| plan.region(p, at + off as u64)).collect();
+        ex.upload_regions(img, &regions)?;
+        bytes += len as u64;
+        i = j;
+    }
+    add(FILLS, 1);
+    add(FILL_BYTES, bytes);
+    add(FILL_US, t0.elapsed().as_micros() as u64);
+    add(FILL_ZEROED, zeroed.len() as u64);
+    Ok(zeroed)
+}
+
+/// A texture for the checking thread: its image's key and generation, its memory and layout, its
+/// write tracker's region, the parts its first fill zeroed.
+pub struct Job {
+    pub key: ImageKey,
+    pub generation: u64,
+    pub base: u64,
+    pub plan: Arc<Plan>,
+    pub region: u32,
+    pub zeroed: Arc<Vec<u32>>,
+}
+
+/// The parts of a texture the checking thread found changed, detiled at their offsets in
+/// `bytes` (laid out by `lay_out`), for the executor's next flip.
+pub struct Ready {
+    pub key: ImageKey,
+    pub generation: u64,
+    parts: Vec<(usize, usize)>,
+    bytes: Vec<u8>,
+}
+
+struct Batch {
+    jobs: Vec<Job>,
+    forget: Vec<(ImageKey, u64)>,
+}
+
+static TX: OnceLock<std::sync::mpsc::SyncSender<Batch>> = OnceLock::new();
+static READY: parking_lot::Mutex<Vec<Ready>> = parking_lot::Mutex::new(Vec::new());
+/// Detiled bytes waiting in `READY`: past `HELD_MAX` the checking thread leaves the rest of its
+/// batch (their marks not taken: a later turn finds them).
+static HELD: AtomicU64 = AtomicU64::new(0);
+const HELD_MAX: u64 = 256 << 20;
+
+/// Hands the checking thread a batch: the textures to check and those given up since the last
+/// (`(key, generation)`, their state dropped). Err (with `forget` back) while it is still on the
+/// last one: the caller tries at its next flip.
+pub fn send(jobs: Vec<Job>, forget: Vec<(ImageKey, u64)>) -> Result<(), Vec<(ImageKey, u64)>> {
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Batch>(1);
+        std::thread::Builder::new().name("native-tex".into()).spawn(move || worker(rx)).expect("the native textures' thread");
+        tx
+    });
+    match tx.try_send(Batch { jobs, forget }) {
+        Ok(()) => Ok(()),
+        Err(std::sync::mpsc::TrySendError::Full(b) | std::sync::mpsc::TrySendError::Disconnected(b)) => {
+            add(BUSY, 1);
+            Err(b.forget)
+        }
+    }
+}
+
+/// The checking thread's changed parts so far.
+pub fn take_ready() -> Vec<Ready> {
+    let v = std::mem::take(&mut *READY.lock());
+    HELD.fetch_sub(v.iter().map(|r| r.bytes.len() as u64).sum(), Ordering::Relaxed);
+    v
+}
+
+/// The checking thread's state of a texture: its generation, its parts' hashes as last copied in
+/// (or `NONE`, `UNMAPPED`, `ZEROED`), its checks so far.
+struct Seen {
+    generation: u64,
+    hashes: Vec<u64>,
+    checks: u64,
+}
+
+fn worker(rx: std::sync::mpsc::Receiver<Batch>) {
+    let mut seen: crate::gpu::fx::Map<ImageKey, Seen> = Default::default();
+    let mut pages = Vec::new();
+    while let Ok(b) = rx.recv() {
+        let t0 = std::time::Instant::now();
+        for (k, g) in b.forget {
+            if seen.get(&k).is_some_and(|s| s.generation == g) {
+                seen.remove(&k);
+            }
+        }
+        for j in b.jobs {
+            if HELD.load(Ordering::Relaxed) >= HELD_MAX {
+                break;
+            }
+            let n = j.plan.parts();
+            let fresh = || {
+                let mut hashes = vec![NONE; n];
+                for &z in j.zeroed.iter() {
+                    if let Some(h) = hashes.get_mut(z as usize) {
+                        *h = ZEROED;
+                    }
+                }
+                Seen { generation: j.generation, hashes, checks: 0 }
+            };
+            let s = seen.entry(j.key).or_insert_with(fresh);
+            if s.generation != j.generation || s.hashes.len() != n {
+                *s = fresh();
+            }
+            if let Some(r) = check(&j, s, &mut pages) {
+                HELD.fetch_add(r.bytes.len() as u64, Ordering::Relaxed);
+                READY.lock().push(r);
+            }
+        }
+        add(WORK_US, t0.elapsed().as_micros() as u64);
+    }
+}
+
+/// One texture's check: what was written since the last (what others told its region: file
+/// reads, mapping changes, the executor's write-backs, others' takes of the write watch; then the
+/// write watch's own marks over it, taken now, later writes left to the next check), the parts
+/// written hashed, and those whose bytes changed detiled. A part rewritten with the same bytes is
+/// left (the title does that often: main counted 16,143 of 16,146 such re-uploads unchanged); a
+/// part never hashed is copied in at its first write (its hash kept from then), not hashed ahead.
+fn check(j: &Job, s: &mut Seen, pages: &mut Vec<u64>) -> Option<Ready> {
+    add(CHECKS, 1);
+    s.checks += 1;
+    let plan = &*j.plan;
+    let (base, size) = (j.base, plan.size);
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
+    let mut whole = false;
+    if let Some(parts) = super::watch::take_dirty(j.region) {
+        match parts {
+            Some(p) => ranges.extend(p),
+            None => whole = true,
+        }
+    }
+    pages.clear();
+    let known = super::watch::take(base, size, pages, Some(j.region), 4).is_some();
+    ranges.extend(pages.iter().map(|&p| (p, 4096u64)));
+    // (Where the write watch cannot tell: every part hashed at every eighth check.)
+    if !known {
+        add(UNKNOWN, 1);
+    }
+    let every = !known && s.checks % 8 == 1;
+    let n = plan.parts();
+    let written = |i: usize| -> bool {
+        if whole {
+            return true;
+        }
+        let (o, l) = plan.range(i);
+        let (a, e) = (base + o, base + o + l);
+        ranges.iter().any(|&(b, m)| b < e && a < b.saturating_add(m))
+    };
+    let reads: Vec<usize> = (0..n).filter(|&i| every || s.hashes[i] == ZEROED || written(i)).collect();
+    if reads.is_empty() {
+        return None;
+    }
+    add(READ_PARTS, reads.len() as u64);
+    let table = map_table(base, plan, &reads);
+    let readers = crate::mem::GUEST_READERS.read();
+    let mapped = mapped_now(&table, base, plan, &reads);
+    let hs = hash_parts(base, plan, &reads, &mapped);
+    // (A part not mapped now is left as it is; one the first fill zeroed is copied in once
+    // mapped; one not hashed before only when written since the first fill read it.)
+    let mut up = Vec::new();
+    for (k, &i) in reads.iter().enumerate() {
+        let (h, before) = (hs[k], s.hashes[i]);
+        let changed = h != UNMAPPED
+            && match before {
+                ZEROED => true,
+                NONE => written(i),
+                _ => h != before,
+            };
+        if !(h == UNMAPPED && before == ZEROED) {
+            s.hashes[i] = h;
+        }
+        if changed {
+            up.push(i);
+        }
+    }
+    if up.is_empty() {
+        return None;
+    }
+    let (parts, len) = lay_out(plan, up.iter().copied());
+    let mut bytes = vec![0u8; len];
+    let end = up.iter().map(|&i| plan.range(i)).map(|(o, l)| o + l).max().unwrap_or(0);
+    // SAFETY: as in `first_fill`.
+    let src = unsafe { std::slice::from_raw_parts(base as *const u8, end as usize) };
+    detile_parts(plan, src, &parts, &mut bytes);
+    drop(readers);
+    add(CHANGED, up.len() as u64);
+    add(AGAIN_BYTES, len as u64);
+    Some(Ready { key: j.key, generation: j.generation, parts, bytes })
+}
+
+/// A `Ready`'s parts copied into `img` through the staging ring in pieces of at most `PIECE`
+/// bytes, after the work recorded so far (the executor's flip).
+pub fn apply(ex: &mut Exec, img: &NImage, plan: &Plan, r: &Ready) -> Result<(), String> {
+    let t0 = std::time::Instant::now();
+    let mut k = 0;
+    while k < r.parts.len() {
+        let from = r.parts[k].1;
+        let mut j = k + 1;
+        while j < r.parts.len() && r.parts[j].1 - from + plan.packed(r.parts[j].0) as usize <= PIECE {
+            j += 1;
+        }
+        let to = if j < r.parts.len() { r.parts[j].1 } else { r.bytes.len() };
+        let (at, ptr) = ex.staging_block((to - from) as u64)?;
+        // SAFETY: the ring's `to - from` bytes, the executor's own until the copy below has run.
+        unsafe { std::ptr::copy_nonoverlapping(r.bytes.as_ptr().add(from), ptr, to - from) };
+        let regions: Vec<vk::BufferImageCopy> = r.parts[k..j].iter().map(|&(i, off)| plan.region(i, at + (off - from) as u64)).collect();
+        ex.upload_regions(img, &regions)?;
+        k = j;
+    }
+    add(APPLIED, 1);
+    add(APPLY_US, t0.elapsed().as_micros() as u64);
+    Ok(())
+}

@@ -80,6 +80,17 @@ pub struct Gpu {
     /// device, `Exec::share_open`), and the GPU's id to tell it is the same.
     pub ext_mem: Option<ash::khr::external_memory_win32::Device>,
     pub device_uuid: [u8; 16],
+    /// The window's surface functions (VK_KHR_surface, VK_KHR_win32_surface) and the swapchain's
+    /// (VK_KHR_swapchain), where the loader and the device offer them: the native presenter
+    /// (the runtime's `native_rt::present`, NATIVE-DESIGN.md 7o).
+    pub surface_i: Option<ash::khr::surface::Instance>,
+    pub win32_i: Option<ash::khr::win32_surface::Instance>,
+    pub swapchain_d: Option<ash::khr::swapchain::Device>,
+    /// A second queue of `family` for the presenter (None: the family has one queue, or there
+    /// is no swapchain).
+    pub pqueue: Option<vk::Queue>,
+    /// VK_EXT_memory_budget is enabled (`device_budget`, `host_budget`).
+    pub memory_budget: bool,
     /// The pipeline cache (`load_pipeline_cache`, kept in a file), null
     /// without one, and whether pipelines were made since it was saved.
     pub pcache: vk::PipelineCache,
@@ -87,6 +98,41 @@ pub struct Gpu {
     pub pcache_dirty: std::sync::atomic::AtomicBool,
     /// A save of the pipeline cache under way (`save_pipeline_cache_async`).
     pcache_saver: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+/// This process's memory as the driver counts it (VK_EXT_memory_budget), for any thread
+/// (`Gpu::budget`).
+#[derive(Clone)]
+pub struct Budget {
+    instance: ash::Instance,
+    pdev: vk::PhysicalDevice,
+    on: bool,
+}
+
+impl Budget {
+    /// This process's usage of the largest device-local heap and its budget, bytes (every device
+    /// of the process on this GPU together; None without VK_EXT_memory_budget).
+    pub fn device(&self) -> Option<(u64, u64)> {
+        self.heap(true)
+    }
+
+    /// The same for the largest heap that is not device-local (imported host memory and the
+    /// system-memory fallback are there).
+    pub fn host(&self) -> Option<(u64, u64)> {
+        self.heap(false)
+    }
+
+    fn heap(&self, local: bool) -> Option<(u64, u64)> {
+        if !self.on {
+            return None;
+        }
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut p2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+        unsafe { self.instance.get_physical_device_memory_properties2(self.pdev, &mut p2) };
+        let props = p2.memory_properties;
+        let i = (0..props.memory_heap_count as usize).filter(|&i| props.memory_heaps[i].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) == local).max_by_key(|&i| props.memory_heaps[i].size)?;
+        Some((budget.heap_usage[i], budget.heap_budget[i]))
+    }
 }
 
 fn vkr<T>(r: Result<T, vk::Result>, what: &str) -> Result<T, String> {
@@ -472,7 +518,15 @@ impl Gpu {
     pub fn new() -> Result<Gpu, String> {
         let entry = unsafe { ash::Entry::load() }.map_err(|e| format!("Vulkan loader: {e}"))?;
         let app = vk::ApplicationInfo::default().application_name(c"regaliant-native").api_version(vk::API_VERSION_1_3);
-        let instance = vkr(unsafe { entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None) }, "instance")?;
+        // (The window's surface where the loader offers it: the native presenter shows the
+        // executor's picture through this device's own swapchain, NATIVE-DESIGN.md 7o.)
+        let inst_exts = unsafe { entry.enumerate_instance_extension_properties(None) }.unwrap_or_default();
+        let inst_has = |n: &std::ffi::CStr| inst_exts.iter().any(|e| e.extension_name_as_c_str().is_ok_and(|x| x == n));
+        let want_surface = inst_has(ash::khr::surface::NAME) && inst_has(ash::khr::win32_surface::NAME);
+        let iexts: Vec<*const std::ffi::c_char> = if want_surface { vec![ash::khr::surface::NAME.as_ptr(), ash::khr::win32_surface::NAME.as_ptr()] } else { Vec::new() };
+        let instance = vkr(unsafe { entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app).enabled_extension_names(&iexts), None) }, "instance")?;
+        let surface_i = want_surface.then(|| ash::khr::surface::Instance::new(&entry, &instance));
+        let win32_i = want_surface.then(|| ash::khr::win32_surface::Instance::new(&entry, &instance));
         let pdevs = vkr(unsafe { instance.enumerate_physical_devices() }, "devices")?;
         let pick = pdevs
             .iter()
@@ -604,6 +658,16 @@ impl Gpu {
         if want_host {
             ext_names.push(ash::ext::external_memory_host::NAME.as_ptr());
         }
+        // (The native presenter's swapchain, and this process's video memory and its budget as the
+        // driver counts them, where the device offers them.)
+        let want_swapchain = want_surface && has_ext(ash::khr::swapchain::NAME);
+        if want_swapchain {
+            ext_names.push(ash::khr::swapchain::NAME.as_ptr());
+        }
+        let memory_budget = has_ext(ash::ext::memory_budget::NAME);
+        if memory_budget {
+            ext_names.push(ash::ext::memory_budget::NAME.as_ptr());
+        }
         // Maximal reconvergence (VK_KHR_shader_maximal_reconvergence, with the subgroup uniform
         // control flow extension it needs): the translation's cross-lane code (lockstep votes,
         // lane reads, DPP) assumes a subgroup's invocations come back together at each structured
@@ -648,7 +712,11 @@ impl Gpu {
         // (A second queue of that family where it has one: the lanes' join, `jqueue`.)
         let prio2 = [1.0f32, 1.0f32];
         let cq2 = cfam.is_some_and(|c| families[c as usize].queue_count >= 2);
-        let mut qinfo = vec![vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(&prio)];
+        // (A second queue of the graphics family for the native presenter, where it has two: its
+        // presents and their copies submitted beside the executor's work, neither waiting on the
+        // other's thread for the queue.)
+        let pq = want_swapchain && families[family as usize].queue_count >= 2;
+        let mut qinfo = vec![vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(if pq { &prio2 } else { &prio })];
         if let Some(c) = cfam {
             qinfo.push(vk::DeviceQueueCreateInfo::default().queue_family_index(c).queue_priorities(if cq2 { &prio2 } else { &prio }));
         }
@@ -673,6 +741,8 @@ impl Gpu {
         let ext_mem = want_ext_mem.then(|| ash::khr::external_memory_win32::Device::new(&instance, &device));
         let ext_host = want_host.then(|| ash::ext::external_memory_host::Device::new(&instance, &device));
         let queue = unsafe { device.get_device_queue(family, 0) };
+        let pqueue = pq.then(|| unsafe { device.get_device_queue(family, 1) });
+        let swapchain_d = want_swapchain.then(|| ash::khr::swapchain::Device::new(&instance, &device));
         let cqueue = cfam.map(|c| unsafe { device.get_device_queue(c, 0) });
         let jqueue = cfam.filter(|_| cq2).map(|c| unsafe { device.get_device_queue(c, 1) });
         let share_families: Vec<u32> = cfam.map_or(Vec::new(), |c| vec![family, c]);
@@ -698,7 +768,12 @@ impl Gpu {
         let layouts = [heap_layout];
         let heap_set = vkr(unsafe { device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(heap_pool).set_layouts(&layouts)) }, "heap set")?[0];
         let cmd_pool = vkr(unsafe { device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }, "command pool")?;
-        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, cqueue, jqueue, share_families, name, subgroup_size, sparse: sparse_ok, sparse_strict: sparse_ok && props.sparse_properties.residency_non_resident_strict == vk::TRUE, partitioned: want_part, ext_host, import_align, max_reconv: want_mr, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt, marker, sampler_aniso: base.sampler_anisotropy == vk::TRUE, mirror_clamp: have12.sampler_mirror_clamp_to_edge == vk::TRUE, ext_mem, device_uuid, pcache: vk::PipelineCache::null(), pcache_path: None, pcache_dirty: std::sync::atomic::AtomicBool::new(false), pcache_saver: std::sync::Mutex::new(None) })
+        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, cqueue, jqueue, share_families, name, subgroup_size, sparse: sparse_ok, sparse_strict: sparse_ok && props.sparse_properties.residency_non_resident_strict == vk::TRUE, partitioned: want_part, ext_host, import_align, max_reconv: want_mr, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt, marker, sampler_aniso: base.sampler_anisotropy == vk::TRUE, mirror_clamp: have12.sampler_mirror_clamp_to_edge == vk::TRUE, ext_mem, device_uuid, pcache: vk::PipelineCache::null(), pcache_path: None, pcache_dirty: std::sync::atomic::AtomicBool::new(false), pcache_saver: std::sync::Mutex::new(None), surface_i, win32_i, swapchain_d, pqueue, memory_budget })
+    }
+
+    /// The video memory budget's probe, for another thread (`Budget`).
+    pub fn budget(&self) -> Budget {
+        Budget { instance: self.instance.clone(), pdev: self.pdev, on: self.memory_budget }
     }
 
     pub(crate) fn memory_type(&self, bits: u32, want: vk::MemoryPropertyFlags) -> Option<u32> {

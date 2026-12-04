@@ -429,7 +429,7 @@ sysv! {
         let out = std::slice::from_raw_parts_mut(buf, size as usize);
         out.fill(0);
         // The kernel writes the buffer: write-tracked pages cannot fault.
-        let _w = crate::gpu::track::host_write(buf as u64, size);
+        let _w = crate::memhooks::host_write(buf as u64, size);
         let what = || format!("save data memory read [{offset:#x}+{size:#x}] into {:#x}", buf as u64);
         let _ = crate::mem::kernel_io(&what, buf as u64, size, true, || f.seek_read(&mut out[..], offset as u64));
         0

@@ -688,6 +688,12 @@ pub fn enabled() -> bool {
         if !wanted_on() {
             return false;
         }
+        // (Native running on its own: main's device, caches and threads are not made,
+        // NATIVE-DESIGN.md 7o.)
+        if crate::native_rt::own() {
+            crate::info!("gpu: native runs on its own: main's renderer is not started (DS_NATIVE_MAIN_TEX=1 starts it)");
+            return false;
+        }
         match super::vk::init() {
             Ok(()) => {
                 crate::info!("gpu: executing the GPU work on Vulkan");

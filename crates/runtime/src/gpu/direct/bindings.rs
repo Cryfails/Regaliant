@@ -528,7 +528,7 @@ macro_rules! tally {
 tally!(
     parts, runs, record_words, slot_reads, guest_reads, read_bytes, settle_calls, settle_ranges,
     forwarded, overlay_unknown, witness_reads, witness_refused, later_runs_refused, user_unsourced,
-    instance_varies, armed_pages, order_moved, order_reread, refused,
+    instance_varies, armed_pages, order_moved, order_reread, order_gate, refused,
 );
 
 const REFUSALS: usize = Refusal::ALL.len();
@@ -611,6 +611,7 @@ pub(in crate::gpu::native_pass) fn render(out: &mut String, label: &str, armed: 
     for (name, value) in totals() {
         let _ = write!(out, " {name}={value}");
     }
+    let _ = write!(out, " settle_source={}", super::store_client::SETTLE_SOURCE);
     let _ = write!(out, " reads_per_part_max={}", TOTALS.reads_max.load(Relaxed));
     for (name, hist) in [("open", &TOTALS.open), ("read", &TOTALS.read)] {
         let (median, max) = hist.median_max();

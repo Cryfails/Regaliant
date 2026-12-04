@@ -454,10 +454,56 @@ pub(in crate::gpu::native_pass) trait Settle {
     fn settled(&mut self, mem: &mut dyn GuestWords, log: &ReadLog, tally: &mut Tally) -> Result<(), Refusal>;
 }
 
-/// The fallback until R-RES's settled query and its pre-read epoch exist: every range read again and
-/// compared with what the first read saw. A difference refuses `bind_unknown`, counted
-/// `order_moved`. It sees a write that lands between the two reads. It cannot see a GPU write that is
-/// still pending at both: that is the query's to prove, so credit stays gated on it.
+/// What a settled source answers about a part's logged ranges.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_pass) enum Settled {
+    /// No GPU-ordered write to these ranges is pending: the values read are the ones the PS5 would see.
+    Proven,
+    /// Not proven. The part refuses `bind_unknown`, counted `order_gate`.
+    Unknown,
+}
+
+/// Transitional settle source: R-RES settled query.
+///
+/// The one seam through which a part's guest reads become values. Ranges in (every range the part read,
+/// with the bytes seen), `Proven` or `Unknown` out. R-RES's settled query (with its pre-read epoch) plugs
+/// in here; until it exists the only implementation, `NoSettleSource`, answers `Unknown`, so every part
+/// that needs a guest read refuses and no value from a guest read leaves `evaluate_part`.
+pub(in crate::gpu::native_pass) trait SettleSource {
+    fn settled(&mut self, log: &ReadLog) -> Settled;
+}
+
+/// The only production settle source today: nothing can prove a range settled.
+struct NoSettleSource;
+
+/// The `settle_source=` label of the production source in the `C2_WORDS` row.
+pub(in crate::gpu::native_pass) const SETTLE_SOURCE: &str = "none";
+
+impl SettleSource for NoSettleSource {
+    fn settled(&mut self, _log: &ReadLog) -> Settled { Settled::Unknown }
+}
+
+/// The settle step: asks the settled source first. `Unknown` refuses `bind_unknown`, counted
+/// `order_gate`. Only after `Proven` does `ReRead` run. A part that logged no read has nothing to settle.
+struct Gate<'a>(&'a mut dyn SettleSource);
+
+impl Settle for Gate<'_> {
+    fn settled(&mut self, mem: &mut dyn GuestWords, log: &ReadLog, tally: &mut Tally) -> Result<(), Refusal> {
+        if log.len() == 0 { return Ok(()); }
+        match self.0.settled(log) {
+            Settled::Proven => ReRead.settled(mem, log, tally),
+            Settled::Unknown => {
+                tally.order_gate += 1;
+                Err(Refusal::BindUnknown)
+            }
+        }
+    }
+}
+
+/// The re-read, run only after a settled source answers `Proven` (the stand-in for the pre-read epoch):
+/// every range read again and compared with what the first read saw. A difference refuses `bind_unknown`,
+/// counted `order_moved`. It sees a write that lands between the two reads. It cannot see a GPU write that
+/// is still pending at both: that is the settled source's to prove, which is why it never runs before it.
 struct ReRead;
 
 impl Settle for ReRead {
@@ -493,7 +539,7 @@ pub(in crate::gpu::native_pass) fn evaluate_part(
 ) -> Result<(), Refusal> {
     let begin = crate::gpu::flightrec::now();
     let mut tally = Tally::default();
-    let result = evaluate(out, runs, sh, starts, witness, &mut Guest::new(), &mut ReRead, &mut tally);
+    let result = evaluate(out, runs, sh, starts, witness, &mut Guest::new(), &mut Gate(&mut NoSettleSource), &mut tally);
     tally.parts = 1;
     tally.runs = runs.len() as u64;
     tally.reads_max = tally.guest_reads + tally.slot_reads;
@@ -1057,11 +1103,28 @@ mod word_tests {
         asked: usize,
     }
 
+    /// A test-only settled source that proves every range: it lets the re-read run.
+    struct Proven;
+
+    impl SettleSource for Proven {
+        fn settled(&mut self, _log: &ReadLog) -> Settled { Settled::Proven }
+    }
+
+    /// A settled source that records what it was asked and answers `Unknown`.
+    struct Asked(usize);
+
+    impl SettleSource for Asked {
+        fn settled(&mut self, log: &ReadLog) -> Settled {
+            self.0 += log.len();
+            Settled::Unknown
+        }
+    }
+
     fn open(runs: &[RunInput<'_>], sh: &[ShAction], starts: &[u32], mut memory: Memory, regs: Regs) -> Opened {
         let mut words = PartWords::default();
         let mut tally = Tally::default();
         let result = evaluate(&mut words, runs, sh, starts, &mut |space, index, want| regs.equals(space, index, want),
-            &mut memory, &mut ReRead, &mut tally);
+            &mut memory, &mut Gate(&mut Proven), &mut tally);
         Opened { result, words, tally, memory, asked: regs.asked.get() }
     }
 
@@ -1172,8 +1235,51 @@ mod word_tests {
         let mut words = PartWords::default();
         let mut tally = Tally::default();
         let result = evaluate(&mut words, &[vertex_only(&lowered)], &[NO_SH], &[START], &mut |_, _, _| true,
-            &mut Gone(memory(), 0), &mut ReRead, &mut tally);
+            &mut Gone(memory(), 0), &mut Gate(&mut Proven), &mut tally);
         assert_eq!((result, tally.order_reread, tally.order_moved), (Err(Refusal::BindUnknown), 1, 0));
+    }
+
+    #[test]
+    fn the_gate_refuses_a_part_that_needs_guest_reads_until_a_settled_source_proves_it() {
+        let lowered = family::lowered();
+        let part = |source: &mut dyn SettleSource| {
+            let mut words = PartWords::default();
+            let mut tally = Tally::default();
+            let mut memory = memory();
+            let regs = Regs::new(registers());
+            let result = evaluate(&mut words, &[vertex_only(&lowered)], &[NO_SH], &[START],
+                &mut |space, index, want| regs.equals(space, index, want), &mut memory, &mut Gate(source), &mut tally);
+            (result, words, tally, memory.copies)
+        };
+        // The production source answers Unknown: the part refuses, no value leaves, nothing is read again.
+        let (result, words, tally, copies) = part(&mut NoSettleSource);
+        assert_eq!(result, Err(Refusal::BindUnknown));
+        assert_eq!((words.stage_count(), words.reads.len()), (0, 0));
+        assert_eq!((tally.order_gate, tally.order_moved, tally.order_reread, tally.settle_calls, tally.refused), (1, 0, 0, 0, 1));
+        assert_eq!(copies, 2 + 7);
+        // Asked once, with every range the part read.
+        let mut asked = Asked(0);
+        assert_eq!(part(&mut asked).0, Err(Refusal::BindUnknown));
+        assert_eq!(asked.0, 9);
+        // A source that proves lets the re-read run: the same part opens and every range is read again.
+        let (result, words, tally, copies) = part(&mut Proven);
+        assert_eq!(result, Ok(()));
+        assert_eq!(words.sgpr(0, false), Some(&expected_block()[..]));
+        assert_eq!((tally.order_gate, tally.settle_calls, tally.settle_ranges, copies), (0, 1, 9, 2 + 7 + 9));
+        // Proven does not skip the compare: a word that moved between the two reads still refuses.
+        let mut moved = memory();
+        moved.flip = Some((9, USER));
+        let opened = open(&[vertex_only(&lowered)], &[NO_SH], &[START], moved, Regs::new(registers()));
+        assert_eq!((opened.result, opened.tally.order_moved, opened.tally.order_gate), (Err(Refusal::BindUnknown), 1, 0));
+    }
+
+    #[test]
+    fn a_part_that_logged_no_guest_read_is_not_gated() {
+        let mut empty = Asked(0);
+        let mut tally = Tally::default();
+        let log = ReadLog::default();
+        assert_eq!(Gate(&mut empty).settled(&mut memory(), &log, &mut tally), Ok(()));
+        assert_eq!((empty.0, tally.order_gate, tally.settle_calls, tally.refused), (0, 0, 0, 0));
     }
 
     #[test]
@@ -1315,6 +1421,8 @@ mod word_tests {
         let before = row();
         assert!(before.starts_with("NPASS C2_WORDS label=T armed=0 parts=0 runs=0 record_words=0 slot_reads=0 guest_reads=0"), "{before}");
         assert!(before.contains(" refused=0 ") && before.contains(" bind_read=0") && before.trim_end().ends_with("refused_other=0"), "{before}");
+        // The gate and its source are on the row: the count is zero, the source is the production one.
+        assert!(before.contains(" order_gate=0 ") && before.contains(" settle_source=none "), "{before}");
         // One open that refuses (no runs) is one part and one refusal, counted by name.
         let mut words = PartWords::default();
         assert_eq!(evaluate_part(&mut words, &[], &[], &[], &mut |_, _, _| panic!("no register is asked")), Err(Refusal::ProgramInterface));

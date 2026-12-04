@@ -10453,11 +10453,7 @@ impl Cp {
         } else { None };
         if gate & super::native_pass::PACKET_WALKS != 0 && at < self.native_span.hi && self.native_span_skip(at, h, opcode == op::NOP && n >= 2 && p(0) == DS_MAGIC) { return Flow::Next; }
         let flow = if gate & super::native_pass::OLDCORE_WALKS != 0 {
-            super::native_pass::oldcore::packet(opcode, n, at, self.main_gfx, || {
-                let flow = self.packet_body(gate, opcode, h, at, n, p, a7, c2_end);
-                super::native_pass::oldcore::note_stop(|| (self.exec.as_ref().filter(|e| e.stopped).map(|e| e.stop_why), self.stretch_open()));
-                flow
-            })
+            super::native_pass::oldcore::packet(opcode, n, at, self.main_gfx, || { let flow = self.packet_body(gate, opcode, h, at, n, p, a7, c2_end); super::native_pass::oldcore::note_stop(|| (self.exec.as_ref().filter(|e| e.stopped).map(|e| e.stop_why), self.stretch_open())); flow })
         } else { self.packet_body(gate, opcode, h, at, n, p, a7, c2_end) };
         if c2_end != 0 && c2_end != u64::MAX && let Some(exec) = &self.exec && exec.stopped {
             super::native_pass::packet::old_attempt_stopped();

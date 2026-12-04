@@ -3219,7 +3219,7 @@ struct SealedLink {
 
 impl SealedLink {
     fn native_eligible(&self) -> bool {
-        self.lane_proof.viewport != ViewportProof::Refused && match self.lane_proof.clip {
+        matches!(self.lane_proof.viewport, ViewportProof::Off | ViewportProof::Emitted) && match self.lane_proof.clip {
             ClipProof::Off => true,
             ClipProof::Closed => self.clip_witness.load(Acquire) == CLIP_WITNESS_MATCHES,
             _ => false,

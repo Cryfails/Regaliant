@@ -141,6 +141,42 @@ pub(in crate::gpu::native_pass) struct LoweredStage {
     pub reads: u16,
 }
 
+/// The stage order of the 7B draw facts (`reach.rs` `STAGES`). P3a lowers the vertex and pixel
+/// stages only: entries 2 to 5 of `PairWrites::write_bits` are always 0.
+pub(in crate::gpu::native_pass) const WRITE_STAGES: usize = 6;
+pub(in crate::gpu::native_pass) const WRITE_STAGE_VERTEX: usize = 0;
+pub(in crate::gpu::native_pass) const WRITE_STAGE_PIXEL: usize = 1;
+
+/// One pair's shader write facts in 7B's shape, made once at store load. Copy, no heap.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::gpu::native_pass) struct PairWrites {
+    /// Bit n of entry s: stage s may write through binding slot n. Entries 2 to 5 are always 0.
+    pub write_bits: [u64; WRITE_STAGES],
+    /// Per stage, [vertex, pixel]: the store record proves no store outside a set bit. A stage
+    /// that is not there (no pixel stage) writes nothing and counts as proven.
+    pub no_address_stores: [bool; 2],
+}
+
+impl PairWrites {
+    /// 7B's draw flag: every stage proves it.
+    pub fn draw_no_address_stores(&self) -> bool {
+        self.no_address_stores == [true; 2]
+    }
+}
+
+/// The write facts of a lowered pair. None when either stage's write slots are unknown: a written
+/// resource with no binding or a slot past the 64 bits.
+fn pair_writes(vertex: &LoweredStage, pixel: Option<&LoweredStage>) -> Option<PairWrites> {
+    let proven = |stage: &LoweredStage| stage.stores.is_some_and(StoreKinds::no_address_stores);
+    let mut writes = PairWrites { write_bits: [0; WRITE_STAGES], no_address_stores: [proven(vertex), true] };
+    writes.write_bits[WRITE_STAGE_VERTEX] = vertex.write_slots?;
+    if let Some(pixel) = pixel {
+        writes.write_bits[WRITE_STAGE_PIXEL] = pixel.write_slots?;
+        writes.no_address_stores[WRITE_STAGE_PIXEL] = proven(pixel);
+    }
+    Some(writes)
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(in crate::gpu::native_pass) struct Lowered {
     pub vertex: LoweredStage,
@@ -148,6 +184,8 @@ pub(in crate::gpu::native_pass) struct Lowered {
     pub pixel: Option<(LoweredStage, u32)>,
     /// Any resource of either stage is written.
     pub writes_resource: bool,
+    /// The pair's write facts for 7B. None: a stage's write slots are unknown.
+    pub writes: Option<PairWrites>,
 }
 
 /// What the seal's walk keeps of a stage's root guard (`packet.rs` `Guard`): `Consumed` only when
@@ -399,11 +437,10 @@ pub(in crate::gpu::native_pass) fn lower(
     let stage = |input: StageInput<'_>| lower_stage(input.rows, input.spec, input.write_bits, input.code_hash);
     let written = |input: StageInput<'_>| input.write_bits.is_some_and(|bits| bits.iter().any(|bit| bit.written));
     let writes_resource = written(vertex) || pixel.is_some_and(|(input, _)| written(input));
-    Ok(Lowered {
-        vertex: stage(vertex)?,
-        pixel: pixel.map(|(input, word)| stage(input).map(|stage| (stage, word))).transpose()?,
-        writes_resource,
-    })
+    let vertex = stage(vertex)?;
+    let pixel = pixel.map(|(input, word)| stage(input).map(|stage| (stage, word))).transpose()?;
+    let writes = pair_writes(&vertex, pixel.as_ref().map(|(stage, _)| stage));
+    Ok(Lowered { vertex, pixel, writes_resource, writes })
 }
 
 /// Whether the stage reads user word `inst_loc - GS_USER_DATA`, as the old arm's
@@ -760,6 +797,116 @@ mod tests {
         assert_eq!(lower(&middle).err(), Some(Refusal::ProgramInterface));
     }
 
+    /// The `rows()` recipe as a vertex or pixel stage with `mask` as its stores.
+    fn stage_rows(stage: char, mask: u32) -> Vec<RecipeRow> {
+        let mut rows = rows();
+        if stage == 'f' {
+            rows[0].flags = 16;
+            rows[1].b = 4;
+        }
+        rows.last_mut().unwrap().a = mask;
+        rows
+    }
+
+    /// A lowered pair of `vertex` and `pixel` rows (their write bits) with the PS word 0x50.
+    fn pair(vertex: (&[RecipeRow], &[ResourceWriteBits]), pixel: Option<(&[RecipeRow], &[ResourceWriteBits])>) -> Lowered {
+        let (vs_spec, ps_spec) = (spec('v', 4), spec('f', 4));
+        let vs = StageInput { rows: vertex.0, spec: &vs_spec, write_bits: Some(vertex.1), code_hash: 1 };
+        let ps = pixel.map(|(rows, bits)| (StageInput { rows, spec: &ps_spec, write_bits: Some(bits), code_hash: 2 }, 0x50));
+        lower(vs, ps).unwrap()
+    }
+
+    #[test]
+    fn a_read_only_pair_with_lds_and_exports_writes_through_nothing() {
+        let mask = kinds::LDS | kinds::EXPORT | kinds::ATOMIC;
+        let (v, p, b) = (stage_rows('v', mask), stage_rows('f', mask), bits());
+        let lowered = pair((&v, &b), Some((&p, &b)));
+        let writes = lowered.writes.unwrap();
+        assert_eq!(writes, PairWrites { write_bits: [0; WRITE_STAGES], no_address_stores: [true, true] });
+        assert!(writes.draw_no_address_stores());
+        assert!(!lowered.writes_resource);
+        // No pixel stage: it writes nothing and counts as proven.
+        let writes = pair((&v, &b), None).writes.unwrap();
+        assert_eq!((writes.write_bits, writes.no_address_stores), ([0; WRITE_STAGES], [true, true]));
+        assert_eq!((WRITE_STAGE_VERTEX, WRITE_STAGE_PIXEL, std::mem::size_of::<PairWrites>()), (0, 1, 50 + 6));
+    }
+
+    #[test]
+    fn a_pixel_slot_sets_its_bit_and_an_address_store_clears_its_stage_flag() {
+        let (v, mut p) = (stage_rows('v', kinds::GLOBAL_SADDR), stage_rows('f', kinds::BUFFER_STORE));
+        // The pixel stage's buffer is written and bound at slot 5.
+        p[4].flags |= WRITTEN;
+        p[18].a = 5;
+        let mut pixel_bits = bits();
+        pixel_bits[0].written = true;
+        let lowered = pair((&v, &bits()), Some((&p, &pixel_bits)));
+        let writes = lowered.writes.unwrap();
+        assert_eq!(writes.write_bits, [0, 1 << 5, 0, 0, 0, 0]);
+        assert_eq!(writes.no_address_stores, [false, true], "a buffer store goes through its binding; the global store does not");
+        assert!(!writes.draw_no_address_stores());
+        // The same pair with a clean vertex stage proves the draw.
+        let clean = stage_rows('v', 0);
+        let writes = pair((&clean, &bits()), Some((&p, &pixel_bits))).writes.unwrap();
+        assert_eq!((writes.write_bits[1], writes.no_address_stores), (1 << 5, [true, true]));
+        assert!(writes.draw_no_address_stores());
+        // An address store in the pixel stage clears only its flag.
+        let ps_flat = stage_rows('f', kinds::FLAT);
+        assert_eq!(pair((&clean, &bits()), Some((&ps_flat, &bits()))).writes.unwrap().no_address_stores, [true, false]);
+    }
+
+    #[test]
+    fn unknown_write_slots_and_unproven_stores_give_no_proof() {
+        let (v, b) = (stage_rows('v', 0), bits());
+        // A written resource at slot 64 cannot be a bit: the pair has no write facts, and still lowers.
+        let mut p = stage_rows('f', kinds::BUFFER_STORE);
+        p[4].flags |= WRITTEN;
+        p[18].a = 64;
+        let mut written = bits();
+        written[0].written = true;
+        let lowered = pair((&v, &b), Some((&p, &written)));
+        assert_eq!(lowered.writes, None);
+        assert_eq!(lowered.pixel.as_ref().unwrap().0.write_slots, None);
+        assert!(lowered.writes_resource);
+        // A VGPR-address global store is no proof, a SMEM store neither.
+        for mask in [kinds::GLOBAL_VADDR, kinds::SMEM_ADDRESS, kinds::SMEM_SCRATCH, kinds::SMEM_BUFFER, kinds::SCRATCH, kinds::GDS, kinds::UNKNOWN] {
+            let stores = stage_rows('v', mask);
+            let writes = pair((&stores, &b), None).writes.unwrap();
+            assert_eq!(writes.no_address_stores, [false, true], "{mask:#x}");
+            assert!(!writes.draw_no_address_stores(), "{mask:#x}");
+        }
+        // A record of another classifier version, no record at all and an unnamed bit: the pair
+        // still lowers, and the flag is false.
+        let mut version = stage_rows('v', 0);
+        version.last_mut().unwrap().c = kinds::VERSION + 1;
+        let mut none = stage_rows('v', 0);
+        none.pop();
+        let mut unnamed = stage_rows('v', 0);
+        unnamed.last_mut().unwrap().a = 1 << 20;
+        for (label, rows) in [("another version", version), ("no row", none), ("unnamed bit", unnamed)] {
+            let lowered = pair((&rows, &b), None);
+            assert_eq!(lowered.vertex.stores, None, "{label}");
+            let writes = lowered.writes.unwrap();
+            assert_eq!((writes.no_address_stores, writes.draw_no_address_stores()), ([false, true], false), "{label}");
+        }
+    }
+
+    #[test]
+    fn a_store_free_pair_lowers_as_before_but_for_its_stores() {
+        let (b, spec) = (bits(), spec('v', 4));
+        let with = rows();
+        let mut before = rows();
+        before.pop();
+        let new = lower_stage(&with, &spec, Some(&b), 7).unwrap();
+        let old = lower_stage(&before, &spec, Some(&b), 7).unwrap();
+        assert_eq!(old.stores, None);
+        assert_eq!(new, LoweredStage { stores: Some(StoreKinds(0)), ..old });
+        let (v, p) = (stage_rows('v', 0), stage_rows('f', 0));
+        let lowered = pair((&v, &b), Some((&p, &b)));
+        assert!(!lowered.writes_resource);
+        assert_eq!(lowered.vertex.write_slots, Some(0));
+        assert_eq!(lowered.pixel.as_ref().unwrap().0.write_slots, Some(0));
+    }
+
     #[test]
     fn the_cpu_args_fact_follows_the_live_flag() {
         let any = crate::gpu::shaders::cpu_args_any();
@@ -850,7 +997,9 @@ pub(in crate::gpu::native_pass::direct) mod family {
     }
 
     pub fn lowered() -> Lowered {
-        Lowered { vertex: stage(), pixel: None, writes_resource: false }
+        let vertex = stage();
+        let writes = pair_writes(&vertex, None);
+        Lowered { vertex, pixel: None, writes_resource: false, writes }
     }
 }
 

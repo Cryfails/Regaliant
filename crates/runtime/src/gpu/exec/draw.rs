@@ -15,7 +15,7 @@ use crate::gpu::native_pass::rres_w2::route as w2_route;
 use crate::gpu::native_pass::oldcore::{self as old, Path as OldPath, Segment as OldSegment};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::AtomicU32;
-use crate::gpu::native_pass::direct::part::{Claimed, Identity, NativeUses, Refusal, Stopped};
+use crate::gpu::native_pass::direct::part::{Claimed, DsRegs, Identity, NativeUses, Refusal, Stopped, ds_decision};
 
 pub static DRAWN: AtomicU64 = AtomicU64::new(0);
 
@@ -3002,10 +3002,13 @@ impl Exec {
     }
 
     /// The native part's claim of the rendering instance (C2-W P7): a depth-only draw. Nothing is
-    /// recorded before every refusal has passed. The depth decision restates the one in
-    /// `draw_inner_body` (the depth/stencil block, its z_test, s_test and clear tests and the
-    /// attachment's growth and target) for a draw with no colour target; `writes` are the walk's
-    /// decoded per-aspect write enables. Then the old `ensure_rendering` takes the instance.
+    /// recorded or reported before every refusal has passed: the register refusals come first (the
+    /// depth decision is `ds_decision`, the old `draw_inner_body` depth block's z_test, s_test, clear
+    /// tests, write marks, stencil_export words and "no effect" exit, for a draw with no colour
+    /// target; `writes` are the walk's per-aspect write enables, which must be the live marks), a
+    /// depth image that needs growth stays the old path's (no flush here), and then the target's
+    /// own refusals. A target the image cache cannot give is the last refusal, and only then is it
+    /// reported. Then the old `ensure_rendering` takes the instance.
     pub(in crate::gpu) fn claim_native_rendering(&mut self, cp: &Cp, uses: &NativeUses<'_>, writes: [bool; 2]) -> Result<Claimed, Stopped> {
         let refuse = |why| Err(Stopped::Refused(why));
         let reg = |r: u32| ctx_reg(cp, r);
@@ -3014,23 +3017,20 @@ impl Exec {
         if cb_mode > 1 || (cb_mode == 1 && reg(0x28238) & reg(0x2823C) != 0 && reg(0x28714) != 0) {
             return refuse(Refusal::Target);
         }
-        let dctl = reg(0x28800);
-        let db_render = reg(0x28000);
         let Some(dsurf) = depth_surface(cp) else { return refuse(Refusal::Target) };
-        let has_z = images::aspects(dsurf.format).contains(vk::ImageAspectFlags::DEPTH) && reg(0x28040) & 3 != 0;
-        let has_s = images::has_stencil(dsurf.format);
-        // A depth or stencil clear is a substitute draw, not a native one.
-        if (has_z && db_render & 1 != 0) || (has_s && db_render & 2 != 0) {
-            return refuse(Refusal::ClearSubstitution);
-        }
-        if !((has_z && dctl & 2 != 0) || (has_s && dctl & 1 != 0)) {
+        let regs = DsRegs {
+            depth_aspect: images::aspects(dsurf.format).contains(vk::ImageAspectFlags::DEPTH),
+            stencil_aspect: images::has_stencil(dsurf.format),
+            zinfo: reg(0x28040), dctl: reg(0x28800), db_render: reg(0x28000), sctl: reg(0x2842C),
+            refm: reg(0x28430), refm_bf: reg(0x28434), shader_control: reg(0x2880C),
+            export_tune: super::super::tune::stencil_export() == 1,
+        };
+        // A clear is a substitute draw, no test is no target, no write is the old body's "no effect",
+        // marks that differ from the part's are not its draw, and a tuned stencil word is the old body's.
+        if let Err(why) = ds_decision(&regs, writes) { return refuse(why); }
+        // The old path grows a depth image (it flushes the batch first); a native draw leaves that to it.
+        if images::depth_to_grow(dsurf.base, dsurf.width, dsurf.height, dsurf.format, dsurf.layers).is_some() {
             return refuse(Refusal::Target);
-        }
-        if let Some(old) = images::depth_to_grow(dsurf.base, dsurf.width, dsurf.height, dsurf.format, dsurf.layers) {
-            self.end_rendering();
-            self.flush_for("depth growth");
-            if self.stopped { return Err(Stopped::GiveBack); }
-            if images::with(|im| im.grow_depth(old, dsurf.layers)).is_err() { return refuse(Refusal::Target); }
         }
         let depth = match images::target(&dsurf) {
             Ok(target) => target,

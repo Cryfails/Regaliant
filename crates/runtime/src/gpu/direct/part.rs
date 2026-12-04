@@ -38,7 +38,8 @@ refusals! {
     ClipUnavailable => "depth_clip", ViewportUnavailable => "viewport_uncompared",
     PresetUnavailable => "depth_control_uncompared", StoreUnformed => "store_unformed",
     RenderingUnavailable => "rendering_claim_unavailable", MemberUnsettled => "settled_different",
-    PartMoved => "part_moved",
+    PartMoved => "part_moved", NoDsEffect => "no_ds_effect", DsWritesDiffer => "ds_writes_differ",
+    StencilExportWords => "stencil_export_words",
     DeferRoomShort => "defer_room_short", RoomUnknownP3 => "room_unknown_p3", RoomBatchChanged => "room_batch_changed",
     RoomCbChanged => "room_cb_changed", RoomRenderingChanged => "room_rendering_changed",
     RoomHandlesChanged => "room_handles_changed", RoomGrew => "room_grew",
@@ -565,6 +566,71 @@ pub(in crate::gpu) trait C3Port {
     fn close_graphics(&mut self);
 }
 
+/// The live registers of the old body's depth/stencil block (`draw_inner_body`), as a native depth-only
+/// draw reads them: the two aspect flags are the bound format's, the rest are the context registers
+/// (DB_Z_INFO 0x28040, DB_DEPTH_CONTROL 0x28800, DB_RENDER_CONTROL 0x28000, DB_STENCIL_CONTROL
+/// 0x2842C, the stencil reference/mask words 0x28430 and 0x28434, DB_SHADER_CONTROL 0x2880C).
+/// `export_tune` is `tune stencil_export 1`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(in crate::gpu) struct DsRegs {
+    pub depth_aspect: bool,
+    pub stencil_aspect: bool,
+    pub zinfo: u32,
+    pub dctl: u32,
+    pub db_render: u32,
+    pub sctl: u32,
+    pub refm: u32,
+    pub refm_bf: u32,
+    pub shader_control: u32,
+    pub export_tune: bool,
+}
+
+impl DsRegs {
+    /// The old body's `has_z` and `has_s`.
+    pub(in crate::gpu) fn aspects(&self) -> (bool, bool) {
+        (self.depth_aspect && self.zinfo & 3 != 0, self.stencil_aspect)
+    }
+
+    /// The stencil reference words as the old body reads them: `tune stencil_export 1` with a pixel
+    /// shader that exports the stencil test value (DB_SHADER_CONTROL bit 1) replaces the low byte
+    /// (the reference value) of both with 0. The write mask (bits 16 to 23) is never touched.
+    fn words(&self) -> (u32, u32) {
+        if self.export_tune && self.shader_control & 2 != 0 { (self.refm & !0xFF, self.refm_bf & !0xFF) } else { (self.refm, self.refm_bf) }
+    }
+
+    /// The old body's `z_write` and `s_write`.
+    pub(in crate::gpu) fn writes(&self) -> [bool; 2] {
+        let (has_z, has_s) = self.aspects();
+        let z_test = has_z && self.dctl & 2 != 0;
+        let s_test = has_s && self.dctl & 1 != 0;
+        let (refm, refm_bf) = self.words();
+        [z_test && self.dctl & 4 != 0, s_test && (refm | refm_bf) & 0x00FF_0000 != 0 && self.sctl & 0xFF_FFFF != 0]
+    }
+
+    /// The `stencil_export` tune would change a stencil reference word a tested stencil uses.
+    fn export_changes_words(&self) -> bool {
+        let (_, has_s) = self.aspects();
+        has_s && self.dctl & 1 != 0 && self.words() != (self.refm, self.refm_bf)
+    }
+}
+
+/// The native depth-only draw against the old body's depth decision, before anything is claimed: a
+/// depth or stencil clear is a substitute draw, no depth or stencil test is no target, a draw whose
+/// live write marks are both off records nothing in the old body (`no_ds_effect`), the marks the
+/// part was opened with (the preset's) must be the live ones (`ds_writes_differ`), and a stencil
+/// reference word the `stencil_export` tune would change is the old body's to draw
+/// (`stencil_export_words`: the native words are the walk's, not the tuned ones).
+pub(in crate::gpu) fn ds_decision(regs: &DsRegs, preset: [bool; 2]) -> Result<(), Refusal> {
+    let (has_z, has_s) = regs.aspects();
+    if (has_z && regs.db_render & 1 != 0) || (has_s && regs.db_render & 2 != 0) { return Err(Refusal::ClearSubstitution); }
+    if !((has_z && regs.dctl & 2 != 0) || (has_s && regs.dctl & 1 != 0)) { return Err(Refusal::Target); }
+    let live = regs.writes();
+    if live == [false; 2] { return Err(Refusal::NoDsEffect); }
+    if live != preset { return Err(Refusal::DsWritesDiffer); }
+    if regs.export_changes_words() { return Err(Refusal::StencilExportWords); }
+    Ok(())
+}
+
 /// Header field 6 and live SH registers are refusal witnesses. The selected
 /// translation must supply its use of root independently.
 pub(super) fn root_witness(
@@ -918,5 +984,110 @@ mod tests {
         assert_eq!(Room::reserve(BATCH, HANDLES, 1 << 20, WORDS), Err(Refusal::DeferRoomShort));
         assert!(Room::reserve(BATCH, HANDLES, 3, WORDS).is_ok());
         defer::abandon();
+    }
+
+    /// The old body's depth branch, restated from `draw_inner_body` (no colour target, no memory write):
+    /// z_write, s_write, and whether the draw records anything.
+    fn old_depth_branch(r: &DsRegs) -> ([bool; 2], bool) {
+        let (has_z, has_s) = (r.depth_aspect && r.zinfo & 3 != 0, r.stencil_aspect);
+        let z_test = has_z && r.dctl & 2 != 0;
+        let z_write = z_test && r.dctl & 4 != 0;
+        let s_test = has_s && r.dctl & 1 != 0;
+        let (refm, refm_bf) = if r.export_tune && r.shader_control & 2 != 0 { (r.refm & !0xFF, r.refm_bf & !0xFF) } else { (r.refm, r.refm_bf) };
+        let s_write = s_test && (refm | refm_bf) & 0x00FF_0000 != 0 && r.sctl & 0xFF_FFFF != 0;
+        let clear_z = has_z && r.db_render & 1 != 0;
+        let clear_s = has_s && r.db_render & 2 != 0;
+        ([z_write, s_write], z_write || s_write || clear_z || clear_s)
+    }
+
+    #[test]
+    fn c2w_20_1_native_depth_decision_agrees_with_the_old_one_or_refuses() {
+        let mut agreed = 0;
+        let mut refused = [0usize; 5];
+        for (depth_aspect, stencil_aspect, zinfo) in [(true, false, 3), (true, true, 3), (true, false, 0), (false, true, 0)] {
+            for dctl in [0, 1, 2, 3, 6, 7, 5, 4] {
+                for db_render in [0, 1, 2] {
+                    for (sctl, refm, refm_bf) in [(0, 0, 0), (0xFF_FFFF, 0x00FF_0000, 0), (0xFF_FFFF, 0x0000_00FF, 0),
+                        (0xFF_FFFF, 0x00FF_00FF, 0), (0xFF_FFFF, 0, 0x00FF_0000), (0, 0x00FF_0000, 0)]
+                    {
+                        for (shader_control, export_tune) in [(0, false), (2, false), (0, true), (2, true)] {
+                            let regs = DsRegs { depth_aspect, stencil_aspect, zinfo, dctl, db_render, sctl, refm, refm_bf, shader_control, export_tune };
+                            let (old, records) = old_depth_branch(&regs);
+                            assert_eq!(regs.writes(), old, "{regs:?}");
+                            for preset in [[false; 2], [true, false], [false, true], [true; 2]] {
+                                match ds_decision(&regs, preset) {
+                                    Ok(()) => {
+                                        // Native claims only a draw the old body records, with the same marks and words.
+                                        assert!(records && old == preset && !regs.export_changes_words(), "{regs:?} {preset:?}");
+                                        agreed += 1;
+                                    }
+                                    Err(Refusal::StencilExportWords) => { assert!(records && old == preset && regs.export_changes_words(), "{regs:?}"); refused[4] += 1; }
+                                    Err(Refusal::NoDsEffect) => { assert!(!records, "{regs:?}"); refused[0] += 1; }
+                                    Err(Refusal::DsWritesDiffer) => { assert!(records && old != preset, "{regs:?} {preset:?}"); refused[1] += 1; }
+                                    Err(Refusal::ClearSubstitution) => refused[2] += 1,
+                                    Err(Refusal::Target) => { assert!(!records || db_render != 0, "{regs:?}"); refused[3] += 1; }
+                                    Err(other) => panic!("{other:?}"),
+                                }
+                                // The old body records nothing: native never claims.
+                                if !records { assert!(ds_decision(&regs, preset).is_err(), "{regs:?}"); }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(agreed > 0 && refused.iter().all(|&n| n > 0), "{agreed} {refused:?}");
+    }
+
+    #[test]
+    fn c2w_20_1_no_write_z_only_stencil_only_both_and_the_stencil_export_tune() {
+        let base = DsRegs { depth_aspect: true, stencil_aspect: true, zinfo: 3, dctl: 3, sctl: 0xFF_FFFF, refm: 0x00FF_00FF, ..Default::default() };
+        // Test on, no write (mode F, or a preset with no z write and no stencil write): records nothing.
+        let none = DsRegs { dctl: 2, refm: 0, ..base };
+        assert_eq!(old_depth_branch(&none), ([false; 2], false));
+        assert_eq!(ds_decision(&none, [false; 2]), Err(Refusal::NoDsEffect));
+        assert_eq!(ds_decision(&none, [true, false]), Err(Refusal::NoDsEffect));
+        let z_only = DsRegs { dctl: 6, refm: 0, ..base };
+        assert_eq!(ds_decision(&z_only, [true, false]), Ok(()));
+        let s_only = DsRegs { dctl: 1, ..base };
+        assert_eq!(ds_decision(&s_only, [false, true]), Ok(()));
+        let both = DsRegs { dctl: 7, ..base };
+        assert_eq!(ds_decision(&both, [true; 2]), Ok(()));
+        // The tune replaces the low reference byte only: the write mask bits stay, so the marks stay,
+        // but the words change, so native refuses by name when a tested stencil's word would change.
+        let exports = DsRegs { dctl: 1, shader_control: 2, ..base };
+        assert_eq!(exports.writes(), [false, true]);
+        assert_eq!(ds_decision(&exports, [false, true]), Ok(()));
+        assert_eq!(ds_decision(&DsRegs { export_tune: true, ..exports }, [false, true]), Err(Refusal::StencilExportWords));
+        assert_eq!(old_depth_branch(&DsRegs { export_tune: true, ..exports }).0, [false, true]);
+        // Tune on, no exporting shader, or a word with a zero low byte: nothing changes.
+        assert_eq!(ds_decision(&DsRegs { export_tune: true, shader_control: 0, ..exports }, [false, true]), Ok(()));
+        assert_eq!(ds_decision(&DsRegs { export_tune: true, refm: 0x00FF_0000, ..exports }, [false, true]), Ok(()));
+        // The tune with the stencil not tested changes no word the draw uses.
+        assert_eq!(ds_decision(&DsRegs { export_tune: true, dctl: 6, shader_control: 2, ..base }, [true, false]), Ok(()));
+    }
+
+    #[test]
+    fn c2w_20_1_marks_that_differ_from_the_preset_refuse_in_both_directions() {
+        // Over-mark: the preset marks z write (z enable and write bit) but the surface has no depth
+        // (DB_Z_INFO format 0), so the old z_write is false; stencil still writes.
+        let no_z = DsRegs { depth_aspect: true, stencil_aspect: true, zinfo: 0, dctl: 7, sctl: 0xFF_FFFF, refm: 0x00FF_0000, ..Default::default() };
+        assert_eq!(no_z.writes(), [false, true]);
+        assert_eq!(ds_decision(&no_z, [true, true]), Err(Refusal::DsWritesDiffer));
+        // Over-mark: stencil enabled in the preset, but a zero stencil control: the old s_write is false.
+        let zero_sctl = DsRegs { depth_aspect: true, stencil_aspect: true, zinfo: 3, dctl: 7, sctl: 0, refm: 0x00FF_0000, ..Default::default() };
+        assert_eq!(zero_sctl.writes(), [true, false]);
+        assert_eq!(ds_decision(&zero_sctl, [true, true]), Err(Refusal::DsWritesDiffer));
+        // Over-mark: no write mask in the reference words.
+        let no_mask = DsRegs { sctl: 0xFF_FFFF, refm: 0x0000_FFFF, refm_bf: 0x0000_00FF, ..zero_sctl };
+        assert_eq!(no_mask.writes(), [true, false]);
+        assert_eq!(ds_decision(&no_mask, [true, true]), Err(Refusal::DsWritesDiffer));
+        // Under-mark: the preset marks no stencil write, the live registers write it.
+        let live = DsRegs { sctl: 0xFF_FFFF, refm: 0x00FF_0000, ..zero_sctl };
+        assert_eq!(live.writes(), [true, true]);
+        assert_eq!(ds_decision(&live, [true, false]), Err(Refusal::DsWritesDiffer));
+        // Under-mark: the preset marks no depth write (write bit clear in a mode-F-like preset), live writes it.
+        assert_eq!(ds_decision(&live, [false, true]), Err(Refusal::DsWritesDiffer));
+        assert_eq!(ds_decision(&live, [true, true]), Ok(()));
     }
 }

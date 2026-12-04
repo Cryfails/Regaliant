@@ -572,8 +572,10 @@ pub(in crate::gpu) fn issue_native<'a>(at: u64, to: u64, worker: bool, command: 
 /// A sealed value the SH decision needs: unread, the part's SH action is not decided.
 fn sealed<T>(value: Read<T>) -> Result<T, Refusal> { value.map_err(|_| Refusal::ShActionUnknown) }
 
-/// The depth and stencil writes of a part's draws: the walk's preset (an unreadable one counts as
-/// writing both), none in mode F.
+/// The depth and stencil writes a part opens with: the walk's preset (an unreadable one counts as
+/// writing both), none in mode F. They are the preset's marks, not the draw's: the claim holds them
+/// against the live registers with the old body's formulas (`part::ds_decision`) and refuses by name
+/// (`no_ds_effect`, `ds_writes_differ`, `stencil_export_words`) before it takes anything.
 fn part_writes(walk: &Walk, mode: c3::Mode) -> [bool; 2] {
     if mode == c3::Mode::DepthWritesOff { return [false; 2]; }
     walk.values.preset.ok()
@@ -775,10 +777,11 @@ mod tests {
         let words = part::words_known(7);
         assert_eq!(row(&out, "NPASS C2W_ROOM "), format!("NPASS C2W_ROOM label=N view=6 parts=4 members=19 unheld=2 room_short=1 room_unknown_p3=1 ops_need_max=121 ops_need_sum={} words_known_max={words} words_need=unavailable:p3_plan gap_allowance=0 reserved_parts=1 held_claims=1 closed_early=1",
             part::ops_need(3) + part::ops_need(5) + part::ops_need(7) + part::ops_need(4)));
-        // Seven room reasons and three P7 reasons joined the 81 rows: one row for each reason, and the resolver names.
-        assert_eq!(out.lines().filter(|line| line.starts_with("NPASS C2_REFUSE ")).count(), 91);
+        // Seven room reasons and three P7 reasons joined the 81 rows, then three depth decision reasons: one row for each reason, and the resolver names.
+        assert_eq!(out.lines().filter(|line| line.starts_with("NPASS C2_REFUSE ")).count(), 94);
         for name in ["defer_room_short", "room_unknown_p3", "room_batch_changed", "room_cb_changed",
-            "room_rendering_changed", "room_handles_changed", "room_grew", "sh_action_unknown", "sh_action_differs", "part_extended"]
+            "room_rendering_changed", "room_handles_changed", "room_grew", "sh_action_unknown", "sh_action_differs", "part_extended",
+            "no_ds_effect", "ds_writes_differ", "stencil_export_words"]
         {
             assert!(out.contains(&format!("NPASS C2_REFUSE label=N phase=open reason={name} parts=0")), "{name}");
         }

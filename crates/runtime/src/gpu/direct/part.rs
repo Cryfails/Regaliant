@@ -1814,6 +1814,22 @@ mod tests {
         assert_eq!(hash.0, GOLDEN_SCISSOR);
     }
 
+    /// Two old-line conditions the raster grid leaves unpinned (a mutation of either keeps the golden table): primitive
+    /// restart for types 5 and 6 (the grid's type 5 is not indexed and its type 6 has a zero restart word), and the back
+    /// face's compare with the back face off (the grid's back-off case has equal front and back fields). Old lines at
+    /// b132e4de: `matches!(prim, 3 | 5 | 6)` and `if back { compare_op(dctl >> 20) } else { ffunc }`.
+    #[test]
+    fn c2w_27_restart_types_and_back_compare_off_are_the_old_ones() {
+        let base = RasterRegs { mode: 0, rect: false, prim: 4, indexed: true, restart_word: 1, dctl: 1 | 3 << 8 | 5 << 20, sctl: 0x321,
+            z_test: false, z_write: false, refm: 0, refm_bf: 0, poly: [0; 5], depth_clear: 0, eq_bias: None };
+        for prim in 0..0x40 {
+            assert_eq!(RasterRegs { prim, ..base }.facts().restart, matches!(prim, 3 | 5 | 6), "{prim:#x}");
+        }
+        let f = base.facts();
+        assert_eq!(f.stencil[1].ops.3, vk::CompareOp::LESS_OR_EQUAL);
+        assert_eq!(f.stencil[1], f.stencil[0]);
+    }
+
     #[test]
     fn c2w_27_depth_clamp_reads_the_two_clip_disable_bits_the_old_draw_reads() {
         for clip in [0, 1 << 22, 1 << 26, 1 << 27, 3 << 26, 3 << 26 | 1 << 22, 1 << 16, 0xFFFF_FFFF] {

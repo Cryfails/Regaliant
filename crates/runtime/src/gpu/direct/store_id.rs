@@ -544,6 +544,23 @@ mod tests {
     }
 
     #[test]
+    fn a_kill_pixel_stage_forms_an_id_per_preset_and_refuses_without_one() {
+        let code = rdna::decode_program(&[0xbf810000]).unwrap();
+        let vertex = RegisteredStage { content: NonZeroU64::new(1).unwrap(), ps_shader_control: None,
+            inputs: HeaderInputs::Vertex(VertexInputs { wave64: false, instance_location: None }) };
+        let pixel = RegisteredStage { content: NonZeroU64::new(2).unwrap(), ps_shader_control: Some(0x50),
+            inputs: HeaderInputs::Pixel(PixelInputs { wave64: false, input_addr: 0,
+                export_formats: 0, early_tests: false, depth_export_format: 0, export_control: 0 }) };
+        let form = |writes| StoreId::new(vertex, Some(pixel), Some(0), None, captured_early_ok(&code, 0x50, writes, true));
+        let read_only = PresetWrites::from_preset(&preset_bytes(0, 0));
+        let depth_write = PresetWrites::from_preset(&preset_bytes(6, 0));
+        let (a, b) = (form(read_only).unwrap(), form(depth_write).unwrap());
+        assert_eq!((a.spec.early_ok, b.spec.early_ok), (Some(true), Some(false)));
+        assert_ne!(a, b, "two presets for one pair are two ids");
+        assert_eq!(form(None), Err(Unformed::EarlyOkPresetWrites));
+    }
+
+    #[test]
     fn r5_omits_only_unconsumed_values() {
         let vs = RegisteredStage {
             content: NonZeroU64::new(11).unwrap(),

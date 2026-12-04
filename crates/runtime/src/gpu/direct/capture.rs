@@ -706,6 +706,8 @@ struct PairKey {
     ps: Option<StageKey>,
     push: bool,
     color_count: Option<u8>,
+    /// The selected preset's write marks. Two presets for one pair are two keys.
+    writes: Option<PresetWrites>,
 }
 
 impl PairKey {
@@ -713,7 +715,9 @@ impl PairKey {
         let vs = combine_hash(family_hash(self.family) as u64, stage_seed(self.vs));
         let stages = combine_hash(vs, self.ps.map_or(0, stage_seed));
         let color = self.color_count.map_or(0, |n| u64::from(n) + 1);
-        mix(combine_hash(stages, u64::from(self.push) | (color << 1)))
+        // None adds no bits, so a key without marks hashes as it did before they existed.
+        let writes = self.writes.map_or(0, |w| 1 + u64::from(w.z_write) + 2 * u64::from(w.s_write));
+        mix(combine_hash(stages, u64::from(self.push) | (color << 1) | (writes << 8)))
     }
 }
 
@@ -861,6 +865,7 @@ struct CaptureState {
     color_count: Option<u8>,
     outcome: Result<(), DropReason>,
     early_ok: Option<EarlyOkWitness>,
+    writes: Option<PresetWrites>,
 }
 
 pub(crate) fn configure(existing: impl FnOnce() -> PathBuf, default_store: impl FnOnce() -> PathBuf, miss_input: Option<&Path>) -> Result<(), String> {
@@ -1027,13 +1032,23 @@ impl CaptureScope {
         if flight.0.misses_only { return None; }
         let shard = thread_shard(flight.0)?;
         let witness = crate::gpu::shaders::early_ok_witness(regs);
-        Some(Self::open(flight, shard, Family(section, draw_index), color_count, Some(witness)))
+        // The one place that supplies the preset. When current_capture_origin returns the walk's
+        // 32 preset bytes as a third element, pass them here: scope_writes(preset.as_ref()).
+        let writes = scope_writes(None);
+        Some(Self::open_with(flight, shard, Family(section, draw_index), color_count, Some(witness), writes))
     }
 
     fn open(
         flight: Flight, shard: usize, family: Family, color_count: Option<u8>, early_ok: Option<EarlyOkWitness>,
     ) -> Self {
-        let packet = CaptureState { state: flight.0, family, shard, color_count, outcome: Err(DropReason::Unreadable), early_ok };
+        Self::open_with(flight, shard, family, color_count, early_ok, None)
+    }
+
+    fn open_with(
+        flight: Flight, shard: usize, family: Family, color_count: Option<u8>, early_ok: Option<EarlyOkWitness>,
+        writes: Option<PresetWrites>,
+    ) -> Self {
+        let packet = CaptureState { state: flight.0, family, shard, color_count, outcome: Err(DropReason::Unreadable), early_ok, writes };
         Self { previous: CAPTURE_SCOPE.with(|slot| slot.replace(Some(packet))), flight }
     }
 }
@@ -1051,12 +1066,28 @@ impl Drop for CaptureScope {
     }
 }
 
+/// The write marks of a walk's preset bytes: None for no preset or an unmapped selector.
+fn scope_writes(preset: Option<&[u8; 32]>) -> Option<PresetWrites> {
+    preset.and_then(PresetWrites::from_preset)
+}
+
 fn record(
     shard: &mut Shard, family: Family, pair: DrawPair, color_count: Option<u8>, early_ok: Option<EarlyOkWitness>,
 ) -> Result<(), DropReason> {
+    record_with(shard, family, pair, color_count, early_ok, None)
+}
+
+fn record_with(
+    shard: &mut Shard, family: Family, pair: DrawPair, color_count: Option<u8>, early_ok: Option<EarlyOkWitness>,
+    writes: Option<PresetWrites>,
+) -> Result<(), DropReason> {
     let stages = pair.0;
     let ps = stages.ps.as_ref();
-    let key = PairKey { family, vs: stages.vs.key(), ps: ps.map(StageSample::key), push: stages.push, color_count: ps.and(color_count) };
+    let key = PairKey {
+        family, vs: stages.vs.key(), ps: ps.map(StageSample::key), push: stages.push, color_count: ps.and(color_count),
+        // Marks matter only to a pixel stage's early_ok.
+        writes: ps.and(writes),
+    };
     let at = slot(&shard.pairs, key, key.hash(), &shard.pairs_probe)?;
     let (_, sample) = shard.pairs[at].get_or_insert((key, Sample { pair, draws: 0, early_ok: EarlyOkObservations::default() }));
     if let Some(witness) = ps.and(early_ok) {
@@ -1093,7 +1124,7 @@ fn accepted(pair: Result<DrawPair, DropReason>) {
         }
         let state = packet.state;
         let shard = unsafe { &mut *state.shards[packet.shard].get() };
-        packet.outcome = pair.and_then(|pair| record(shard, packet.family, pair, packet.color_count, packet.early_ok));
+        packet.outcome = pair.and_then(|pair| record_with(shard, packet.family, pair, packet.color_count, packet.early_ok, packet.writes));
         slot.set(Some(packet));
     });
 }
@@ -1354,8 +1385,8 @@ fn drain(state: &Capture) -> Result<(), String> {
         shard_pairs_probe = shard_pairs_probe.max(shard.pairs_probe.max.load(Relaxed));
         shard_counts_probe = shard_counts_probe.max(shard.counts_probe.max.load(Relaxed));
         for (key, sample) in shard.pairs.iter().flatten() {
-            // L7A step 2 supplies the selected preset's effective write flags.
-            let program = match program(state, key, sample, None) {
+            // The key carries the selected preset's write marks (None without a preset).
+            let program = match program(state, key, sample, key.writes) {
                 Ok(program) => program,
                 Err(reason) => {
                     let counts = manifest.counts.get_mut(&key.family).unwrap();
@@ -2093,6 +2124,61 @@ mod tests {
         assert_eq!(shard.pairs.iter().flatten().count(), PROBE + 1);
         assert_eq!(state.retained.full(), 0);
         assert_eq!(shard.pairs_probe.full.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn two_presets_for_one_pixel_pair_are_two_keys_and_none_adds_no_bits() {
+        let temp = super::super::store::tests::Temp::new();
+        let (state, vs) = fixture_with_limits(&temp.0, 16, PAIRS);
+        let ps_addr = vs.addr + 0x100;
+        let insts = Arc::new(Local(vs.insts.0.clone()));
+        let insts = state.bind_decode(ps_addr, vs.code_hash, stamp(2), &insts).unwrap();
+        let mut ps = prepared(ps_addr, vs.code_hash, insts, vs.tr.clone());
+        ps.stage = rdna::translate::Stage::Fragment;
+        state.insert_association(((ps_addr, 2), ps.code_hash)).unwrap();
+        let none = PresetWrites { z_write: false, s_write: false };
+        let depth = PresetWrites { z_write: true, ..none };
+        let draw = |pair: Option<&Prepared>, writes| {
+            let _scope = CaptureScope::open_with(Capture::enter_state(state).unwrap(), 0, FAMILY, Some(0), None, writes);
+            assert!(accepted_full(&vs, pair, false).is_some());
+        };
+        let keys = || {
+            let shard = unsafe { &*state.shards[0].get() };
+            shard.pairs.iter().flatten().map(|(key, sample)| (*key, sample.draws)).collect::<Vec<_>>()
+        };
+        draw(Some(&ps), Some(none));
+        draw(Some(&ps), Some(none));
+        assert_eq!(keys().len(), 1);
+        draw(Some(&ps), Some(depth));
+        draw(Some(&ps), None);
+        let mut pairs = keys();
+        pairs.sort_by_key(|(_, draws)| std::cmp::Reverse(*draws));
+        assert_eq!(pairs.len(), 3, "each preset reading is its own key");
+        assert_eq!(pairs[0].1, 2);
+        let hashes: std::collections::BTreeSet<_> = pairs.iter().map(|(key, _)| key.hash()).collect();
+        assert_eq!(hashes.len(), 3);
+        // A vertex-only pair never carries marks.
+        draw(None, Some(depth));
+        let vertex_only = keys().into_iter().find(|(key, _)| key.ps.is_none()).unwrap().0;
+        assert_eq!(vertex_only.writes, None);
+        // Without marks the key is the one the capture formed before they existed.
+        let mut bare = pairs[0].0;
+        bare.writes = None;
+        let before = mix(combine_hash(
+            combine_hash(combine_hash(family_hash(bare.family) as u64, stage_seed(bare.vs)), bare.ps.map_or(0, stage_seed)),
+            u64::from(bare.push) | (bare.color_count.map_or(0, |n| u64::from(n) + 1) << 1),
+        ));
+        assert_eq!(bare.hash(), before);
+    }
+
+    #[test]
+    fn the_scope_marks_come_from_the_preset_bytes_by_one_rule() {
+        assert_eq!(scope_writes(None), None);
+        let mut bytes = [0u8; 32];
+        bytes[4..8].copy_from_slice(&7u32.to_le_bytes());
+        assert_eq!(scope_writes(Some(&bytes)), Some(PresetWrites { z_write: true, s_write: true }));
+        bytes[0xc] = 2;
+        assert_eq!(scope_writes(Some(&bytes)), None, "an unmapped selector forms no marks");
     }
 
     #[test]

@@ -171,6 +171,8 @@ impl RasterValue {
 struct OpenValues {
     pass: Read<PassSlot>,
     raster: [Read<RasterValue>; 3],
+    raster_words: [Option<u32>; 3],
+    depth_words: Option<[u32; 2]>,
     polygon: Read<u8>,
     preset: Read<[u8; 32]>,
     stencil: Read<Option<[u8; 2]>>,
@@ -179,10 +181,22 @@ struct OpenValues {
     compacted_indices: Option<u64>,
 }
 
+impl OpenValues {
+    // A run already seals the selected constructor. All slots with that
+    // constructor must agree on the full word before it can be used.
+    fn raster_word(&self, raster: RasterValue) -> Option<u32> {
+        let mut words = self.raster.iter().zip(self.raster_words)
+            .filter_map(|(value, word)| (*value == Ok(raster)).then_some(word));
+        let first = words.next()??;
+        words.all(|word| word == Some(first)).then_some(first)
+    }
+}
+
 impl Default for OpenValues {
     fn default() -> Self {
         Self {
             pass: Err(Gap::PassSetup), raster: [Err(Gap::Read); 3], polygon: Err(Gap::Read),
+            raster_words: [None; 3], depth_words: None,
             preset: Err(Gap::Read), stencil: Err(Gap::Read), witness_label: true, raster_check: None,
             compacted_indices: None,
         }
@@ -1974,14 +1988,19 @@ fn read_open(pool: &Pool, memory: &Memory, image: u64, c: u64, e: u64, pass: Rea
     let renderer = raster_memory.word_reason(image, 0x2f0a5f8, Gap::Read);
     let polygon = raster_memory.word_reason(c, 0x68, Gap::Read)
         .and_then(|at| raster_memory.read_reason(at, 0xd86, Gap::Read)).map(|[byte]| byte);
+    let mut raster_words = [None; 3];
     let byte_match = (|| {
         let pass = pass?;
         let polygon = polygon?;
         let slots = raster_memory.read_reason::<48>(e, 0x1d8, Gap::Read)?;
         let template = raster_memory.word_reason(image, 0x27831a8, Gap::Read)?;
         let fallback = if polygon != 0 { Some(raster_memory.read_reason::<16>(renderer?, 0x168, Gap::Read)?) } else { None };
-        Ok(match_raster(pass, std::array::from_fn(|i| slots[i * 16..i * 16 + 16].try_into().unwrap()),
-            template, polygon, fallback))
+        let matched = match_raster(pass, std::array::from_fn(|i| slots[i * 16..i * 16 + 16].try_into().unwrap()),
+            template, polygon, fallback);
+        if settings & C2W != 0 {
+            raster_words = std::array::from_fn(|i| matched[i].ok().map(|_| dword(&slots, i * 16 + 4)));
+        }
+        Ok(matched)
     })().unwrap_or_else(|why| [Err(why); 3]);
     let (raster, raster_check) = if k2_preset {
         let ordered = pass.and_then(|pass| polygon.map(|polygon|
@@ -2020,7 +2039,19 @@ fn read_open(pool: &Pool, memory: &Memory, image: u64, c: u64, e: u64, pass: Rea
     let compacted_indices = super::readers::compacted_start(
         &mut |address, bytes| memory.copy(address, bytes).ok(), super::readers::stream_renderer_global(),
     );
-    OpenValues { pass, raster, polygon, preset, stencil, witness_label: !switch, raster_check, compacted_indices }
+    let depth_words = if settings & C2W != 0 {
+        for i in 0..3 {
+            if raster[i] != byte_match[i] { raster_words[i] = None; }
+        }
+        // TRACE-PASS-SETUP: the depth bind copies the owner's register image.
+        pass.ok().filter(|pass| pass.depth != 0).and_then(|pass| {
+            let pairs = memory.read::<16>(pass.depth, 0x1dc)?;
+            (dword(&pairs, 0) == 0x10 && dword(&pairs, 8) == 0x11)
+                .then(|| [dword(&pairs, 4), dword(&pairs, 12)])
+        })
+    } else { None };
+    OpenValues { pass, raster, raster_words, depth_words, polygon, preset, stencil,
+        witness_label: !switch, raster_check, compacted_indices }
 }
 
 fn root_guard(mode: u32, mask: u32, length: u16) -> Read<Guard> {

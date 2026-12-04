@@ -68,6 +68,13 @@ impl Cb<'_> {
         at
     }
 
+    /// A packet the title wrote through an HLE function: written and emitted.
+    fn hle(&self, words: &[u32]) -> u64 {
+        let at = self.raw(words);
+        emit(E, self.cb, at, words);
+        at
+    }
+
     fn draw(&self) -> u64 { self.raw(&[0xc003_2500, 0, 0, 0, 0]) }
     fn raw_set(&self, register: u32, value: u32) -> u64 { self.raw(&[pm4_hdr(cmd::op::SET_CONTEXT_REG, 2, false), register, value]) }
     fn clear(&self) -> u64 { unsafe { cmd::sceAgcDcbResetQueue(self.cb, 0, 0) } }
@@ -109,6 +116,13 @@ impl Cb<'_> {
     }
 
     fn entry(&self) -> (u64, u32) { (self.begin, ((self.cursor() - self.begin) / 4) as u32) }
+}
+
+/// One field of the CLIP_STAMP row.
+fn row(name: &str) -> Option<u64> {
+    let mut out = String::new();
+    render(&mut out, "K2", Some(6), E, 1);
+    out.split(' ').find_map(|word| word.strip_prefix(name)?.strip_prefix('=')?.parse().ok())
 }
 
 fn fold(sequence: u64, entries: &[(u64, u32)]) -> Vec<Resolved> {
@@ -463,19 +477,38 @@ fn stamp_emit_hook_ns() {
         let cb = rig.cb(0);
         let draw = [0xc003_2500u32, 0, 0, 0, 0];
         const EMITS: u64 = 1_000_000;
-        let run = |epoch: u64| {
+        // The call site of agc_cmd.rs `emit`: one relaxed load, and the stamp's emit only when armed.
+        let run = || {
             let start = std::time::Instant::now();
             let mut at = cb.begin;
             for _ in 0..EMITS {
-                emit(std::hint::black_box(epoch), cb.cb, at, std::hint::black_box(&draw));
+                let stamp = std::hint::black_box(epoch());
+                if stamp != 0 { emit(stamp, cb.cb, at, std::hint::black_box(&draw)); }
                 at += 20;
             }
             start.elapsed().as_nanos() as f64 / EMITS as f64
         };
-        let armed = run(E);
+        // The hash alone, as emit takes it over the same five words.
+        let hash_only = {
+            let start = std::time::Instant::now();
+            let mut at = cb.begin;
+            let mut sum = 0u64;
+            for _ in 0..EMITS {
+                sum = sum.wrapping_add(words_hash(std::hint::black_box(at), std::hint::black_box(&draw)));
+                at += 20;
+            }
+            std::hint::black_box(sum);
+            start.elapsed().as_nanos() as f64 / EMITS as f64
+        };
+        // Armed with the run hash, armed in walk mode (nothing kept at emit), and off.
+        let armed = run();
+        assert!(receipts_in_use() != 0, "the armed emits kept a run");
+        arm_mode(true);
+        let walk = run();
+        arm_mode(false);
         stop();
-        let off = run(0);
-        println!("stamp_emit_hook_ns armed={armed:.1} off={off:.1}");
+        let off = run();
+        println!("stamp_emit_hook_ns armed_hash={armed:.1} armed_walk={walk:.1} off={off:.1} hash_only={hash_only:.1}             armed_minus_off={:.1} (dev profile opt-level 1, per 5-word emit)", armed - off);
         assert!(armed < 1000.0, "an emit costs {armed} ns");
     });
 }
@@ -547,7 +580,7 @@ fn indirect_unknown_register_refused_by_name() {
 }
 
 #[test]
-fn stamp_audit_counts_an_in_place_edit_the_receipts_miss() {
+fn stamp_audit_agrees_with_the_run_hash_on_an_in_place_edit() {
     rig(|rig| {
         arm_audit(true);
         let cb = rig.cb(0);
@@ -559,17 +592,17 @@ fn stamp_audit_counts_an_in_place_edit_the_receipts_miss() {
         cb.draw();
         fold(1, &[cb.entry()]);
         assert_eq!((COUNT[AUDIT_ENTRIES].load(Relaxed), COUNT[AUDIT_MISMATCH].load(Relaxed)), (1, 0), "walking every header agrees");
-        // The title edits an HLE packet in place into a clip write: only the full walk sees it.
+        // The title edits an HLE packet in place into a clip write: the run hash sees it, so the audit agrees.
         let cb = rig.cb(1);
         cb.clear();
         let other = cb.set(0x300, 0);
         cb.draw();
         put32(other + 4, 0x204);
         fold(2, &[cb.entry()]);
-        assert_eq!((COUNT[AUDIT_ENTRIES].load(Relaxed), COUNT[AUDIT_MISMATCH].load(Relaxed)), (2, 1));
+        assert_eq!((COUNT[AUDIT_ENTRIES].load(Relaxed), COUNT[AUDIT_MISMATCH].load(Relaxed)), (2, 0));
         let mut out = String::new();
         render(&mut out, "K2", Some(6), E, 1);
-        assert!(out.contains(" clip_audit_mismatch=1 ") && out.contains(" audit_entries=2 "), "{out}");
+        assert!(out.contains(" clip_audit_mismatch=0 ") && out.contains(" audit_entries=2 "), "{out}");
     });
 }
 
@@ -594,4 +627,295 @@ fn stamp_second_writer_thread_and_receipt_overflow_refuse() {
         let resolved = fold(2, &[cb.entry()]);
         assert_eq!(whole(&cb, &resolved).at(draw), Err(StampRefusal::ReceiptOverflow));
     });
+}
+
+// ---------------------------------------------------------------------------
+// 7B.13: the four holes of the native check (hash of HLE runs, clip-free 0x9F blocks, memory writes, type 0).
+
+fn write_data(dst: u64) -> Vec<u32> {
+    vec![pm4_hdr(cmd::op::WRITE_DATA, 4, false), 5 << 8, dst as u32, (dst >> 32) as u32, 0]
+}
+
+fn copy_data(dst: u64) -> Vec<u32> {
+    vec![pm4_hdr(cmd::op::COPY_DATA, 5, false), 5 << 8, 0x1000, 0, dst as u32, (dst >> 32) as u32]
+}
+
+fn dma_data(dst: u64) -> Vec<u32> {
+    vec![pm4_hdr(cmd::op::DMA_DATA, 6, false), 0, 0x1000, 0, dst as u32, (dst >> 32) as u32, 16]
+}
+
+#[test]
+fn stamp_hle_nop_edited_into_a_clip_write_is_seen() {
+    rig(|rig| {
+        let cb = rig.cb(0);
+        cb.clear();
+        cb.set(0x204, CLOSED);
+        let nop = unsafe { cmd::sceAgcCbNop(cb.cb, 3) };
+        assert_ne!(nop, 0);
+        let draw = cb.draw();
+        // The title rewrites the NOP in place into SET_CONTEXT_REG 0x204 = 0.
+        for (i, word) in [pm4_hdr(cmd::op::SET_CONTEXT_REG, 2, false), 0x204, 0].into_iter().enumerate() {
+            put32(nop + i as u64 * 4, word);
+        }
+        let resolved = fold(1, &[cb.entry()]);
+        assert_eq!(whole(&cb, &resolved).at(draw), Ok(0), "the edited packet is the one that counts");
+        assert_eq!(row("clip_stamp_run_rewritten"), Some(1));
+    });
+}
+
+#[test]
+fn stamp_hle_set_of_0x205_edited_to_0x204_is_seen() {
+    rig(|rig| {
+        let cb = rig.cb(0);
+        cb.clear();
+        cb.set(0x204, CLOSED);
+        let other = cb.set(0x205, 7);
+        let draw = cb.draw();
+        put32(other + 4, 0x204);
+        put32(other + 8, 0);
+        let resolved = fold(1, &[cb.entry()]);
+        assert_eq!(whole(&cb, &resolved).at(draw), Ok(0));
+        assert_eq!(row("clip_stamp_run_rewritten"), Some(1));
+    });
+}
+
+#[test]
+fn stamp_clean_hle_runs_verify_and_are_not_rewritten() {
+    rig(|rig| {
+        let cb = rig.cb(0);
+        cb.clear();
+        cb.set(0x204, CLOSED);
+        // The title's helper appends pairs and updates the count word of its own 0x9F block in place.
+        let mut block = cb.block();
+        cb.pair(&mut block, 0x204, 0);
+        cb.pair_with(&mut block, 0x205, 7, None);
+        cb.set(0x300, 1);
+        let draw = cb.draw();
+        let resolved = fold(1, &[cb.entry()]);
+        assert_eq!(whole(&cb, &resolved).at(draw), Ok(0));
+        assert_eq!(row("clip_stamp_run_rewritten"), Some(0), "a clean run, count word included, verifies");
+        assert!(row("hle_runs").is_some_and(|runs| runs >= 1));
+        let mut out = String::new();
+        render(&mut out, "K2", Some(6), E, 4);
+        assert!(out.contains(" mode=hash ") && out.contains(" verify_us=") && out.contains(" verify_us_per_flip="), "{out}");
+    });
+}
+
+#[test]
+fn stamp_rewritten_run_that_cannot_be_walked_refuses_by_name() {
+    rig(|rig| {
+        let cb = rig.cb(0);
+        cb.clear();
+        cb.set(0x204, CLOSED);
+        let other = cb.set(0x300, 0);
+        let draw = cb.draw();
+        put32(other, 0x4000_0001);
+        let resolved = fold(1, &[cb.entry()]);
+        assert_eq!(whole(&cb, &resolved).at(draw), Err(StampRefusal::RunUnwalkable));
+        assert_eq!(StampRefusal::RunUnwalkable.name(), "clip_stamp_run_unwalkable");
+    });
+}
+
+#[test]
+fn stamp_walk_mode_equals_hash_mode_on_clean_input() {
+    rig(|rig| {
+        let build = |cb: &Cb<'_>| {
+            cb.clear();
+            cb.set(0x204, CLOSED);
+            let mut block = cb.block();
+            cb.pair(&mut block, 0x204, 0);
+            cb.pair_with(&mut block, 0x205, 7, None);
+            let d0 = cb.draw();
+            cb.raw_set(0x204, CLOSED);
+            let d1 = cb.draw();
+            cb.op(1);
+            cb.set(0x204, 0);
+            let d2 = cb.draw();
+            cb.op(2);
+            let d3 = cb.draw();
+            [d0, d1, d2, d3]
+        };
+        let stamps = |cb: &Cb<'_>, draws: [u64; 4], sequence: u64| {
+            let resolved = fold(sequence, &[cb.entry()]);
+            let cell = whole(cb, &resolved);
+            draws.map(|draw| cell.at(draw))
+        };
+        let hash_cb = rig.cb(0);
+        let hashed = stamps(&hash_cb, build(&hash_cb), 1);
+        assert_eq!(hashed, [Ok(0), Ok(1), Ok(0), Ok(1)]);
+        assert_eq!((row("clip_stamp_run_rewritten"), row("hle_runs").is_some_and(|runs| runs != 0)), (Some(0), true));
+        let runs_hash_mode = row("hle_runs");
+        let words_hash_mode = row("gap_words").unwrap();
+        // The fallback: every header of the entry is decoded, nothing is trusted from the emit.
+        arm_mode(true);
+        let walk_cb = rig.cb(1);
+        let walked = stamps(&walk_cb, build(&walk_cb), 2);
+        assert_eq!(walked, hashed, "the full walk gives the stamp the hash mode gives on clean input");
+        assert_eq!(row("hle_runs"), runs_hash_mode, "walk mode keeps no runs");
+        assert!(row("gap_words").unwrap() > words_hash_mode + 20, "the whole entry is walked");
+        let mut out = String::new();
+        render(&mut out, "K2", Some(6), E, 1);
+        assert!(out.contains(" mode=walk "), "{out}");
+        arm_mode(false);
+        let again = rig.cb(2);
+        assert_eq!(stamps(&again, build(&again), 3), hashed);
+    });
+}
+
+#[test]
+fn stamp_clip_free_0x9f_block_is_rechecked_at_first_use() {
+    rig(|rig| {
+        let cb = rig.cb(0);
+        cb.clear();
+        cb.set(0x204, CLOSED);
+        // A block with a 0x205 pair only: no clip pair, no receipt.
+        let mut block = cb.block();
+        cb.pair_with(&mut block, 0x205, 7, None);
+        let draw = cb.draw();
+        let resolved = fold(1, &[cb.entry()]);
+        let cell = whole(&cb, &resolved);
+        // The game turns the pair into a clip write after accept and before use.
+        put32(block.table, 0x204);
+        put32(block.table + 4, 0);
+        assert_eq!(cell.at(draw), Err(StampRefusal::PairChangedAtUse));
+        assert!(!cell.native_ok());
+        // A clip-free block nobody touches passes.
+        let cb = rig.cb(1);
+        cb.clear();
+        cb.set(0x204, CLOSED);
+        let mut block = cb.block();
+        cb.pair_with(&mut block, 0x205, 7, None);
+        let draw = cb.draw();
+        let resolved = fold(2, &[cb.entry()]);
+        assert_eq!(whole(&cb, &resolved).at(draw), Ok(1));
+    });
+}
+
+#[test]
+fn stamp_walk_clip_rechecks_the_tables_at_each_credit() {
+    rig(|rig| {
+        let cb = rig.cb(0);
+        cb.clear();
+        let block = cb.clip_block(CLOSED);
+        let draw = cb.draw();
+        let resolved = fold(1, &[cb.entry()]);
+        let cell = whole(&cb, &resolved);
+        assert_eq!(cell.at(draw), Ok(1), "the compare path checks once, at first use");
+        assert_eq!(walk_clip(&cell, [draw].into_iter()), Ok(1));
+        // A table that changes after first use: the compare against the old core's own word would show it,
+        // and the native credit path never takes the cached answer.
+        put32(block.table + 4, 0);
+        assert_eq!(walk_clip(&cell, [draw].into_iter()), Err(StampRefusal::PairChangedAtUse));
+        assert_eq!(cell.at(draw), Err(StampRefusal::PairChangedAtUse), "a failed recheck sticks");
+    });
+}
+
+#[test]
+fn stamp_memory_write_over_a_pair_table_or_the_buffer_refuses() {
+    rig(|rig| {
+        let mut k = 0u64;
+        for (form, build) in [("write_data", write_data as fn(u64) -> Vec<u32>), ("copy_data", copy_data), ("dma_data", dma_data)] {
+            for hle in [false, true] {
+                // Over the pair table the fold read.
+                let cb = rig.cb(k);
+                cb.clear();
+                cb.set(0x204, CLOSED);
+                let block = cb.clip_block(CLOSED);
+                let words = build(block.table + 4);
+                if hle { cb.hle(&words); } else { cb.raw(&words); }
+                let draw = cb.draw();
+                let resolved = fold(k + 1, &[cb.entry()]);
+                assert_eq!(whole(&cb, &resolved).at(draw), Err(StampRefusal::MemoryWrite), "{form} hle={hle} over a table");
+                k += 1;
+                // Over a later packet of the same buffer.
+                let cb = rig.cb(k);
+                cb.clear();
+                cb.set(0x204, CLOSED);
+                let target = cb.cursor() + build(0).len() as u64 * 4;
+                let words = build(target);
+                if hle { cb.hle(&words); } else { cb.raw(&words); }
+                let draw = cb.draw();
+                assert_eq!(draw, target);
+                let resolved = fold(k + 1, &[cb.entry()]);
+                assert_eq!(whole(&cb, &resolved).at(draw), Err(StampRefusal::MemoryWrite), "{form} hle={hle} over the buffer");
+                k += 1;
+            }
+        }
+        assert_eq!(StampRefusal::MemoryWrite.name(), "clip_stamp_memory_write");
+    });
+}
+
+#[test]
+fn stamp_memory_write_elsewhere_is_allowed_and_counted() {
+    rig(|rig| {
+        let cb = rig.cb(0);
+        cb.clear();
+        cb.set(0x204, CLOSED);
+        cb.clip_block(CLOSED);
+        let elsewhere = rig.base + 0xe000;
+        cb.raw(&write_data(elsewhere));
+        cb.hle(&copy_data(elsewhere + 0x100));
+        cb.raw(&dma_data(elsewhere + 0x200));
+        let draw = cb.draw();
+        let resolved = fold(1, &[cb.entry()]);
+        assert_eq!(whole(&cb, &resolved).at(draw), Ok(1));
+        assert_eq!(row("memory_writes"), Some(3));
+    });
+}
+
+#[test]
+fn stamp_memory_write_of_an_earlier_submission_over_a_later_table_refuses() {
+    rig(|rig| {
+        let target = rig.tables.get();
+        let a = rig.cb(0);
+        a.clear();
+        a.set(0x204, CLOSED);
+        a.raw(&write_data(target + 4));
+        let draw_a = a.draw();
+        let resolved = fold(1, &[a.entry()]);
+        assert_eq!(whole(&a, &resolved).at(draw_a), Ok(1), "the write alone touches nothing the buffer read");
+        // The next submission reads a table the first one writes.
+        let b = rig.cb(1);
+        b.clear();
+        let block = b.clip_block(CLOSED);
+        assert_eq!(block.table, target);
+        let draw_b = b.draw();
+        let resolved = fold(2, &[b.entry()]);
+        assert_eq!(whole(&b, &resolved).at(draw_b), Err(StampRefusal::MemoryWrite));
+        // The refusal does not stick past a state the game sets again.
+        let c = rig.cb(2);
+        c.clear();
+        c.set(0x204, 0);
+        let draw_c = c.draw();
+        let resolved = fold(3, &[c.entry()]);
+        assert_eq!(whole(&c, &resolved).at(draw_c), Ok(0));
+    });
+}
+
+#[test]
+fn stamp_type0_header_in_a_gap_refuses_by_name() {
+    rig(|rig| {
+        let cb = rig.cb(0);
+        cb.clear();
+        cb.set(0x204, CLOSED);
+        // The old core stops at a type-0 header. It is not skipped here.
+        cb.raw(&[0x0000_0000, 0]);
+        let draw = cb.draw();
+        let resolved = fold(1, &[cb.entry()]);
+        assert_eq!(whole(&cb, &resolved).at(draw), Err(StampRefusal::Type0));
+        assert_eq!(StampRefusal::Type0.name(), "clip_stamp_type0");
+    });
+}
+
+#[test]
+fn stamp_write_ranges_merge_hit_and_fail_closed_at_the_cap() {
+    let mut writes = Writes::new();
+    for range in [100..200, 300..400, 150..320, 1000..1004, 400..410] { writes.add(&range); }
+    assert_eq!(writes.ranges, [(100, 410), (1000, 1004)]);
+    assert!(writes.hits(&(409..500)) && writes.hits(&(0..101)) && writes.hits(&(1003..1010)));
+    assert!(!writes.hits(&(410..1000)) && !writes.hits(&(0..100)) && !writes.hits(&(1004..2000)));
+    // Past the bound nothing is provable: every read is a hit.
+    let mut writes = Writes::new();
+    for i in 0..=WRITE_RANGES as u64 { writes.add(&(i * 16..i * 16 + 4)); }
+    assert!(writes.full && writes.hits(&(1 << 40..(1 << 40) + 4)));
 }

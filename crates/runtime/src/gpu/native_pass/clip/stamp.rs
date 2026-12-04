@@ -2,10 +2,20 @@
 //! 0x204) at each draw, folded from the words the game wrote, in submission
 //! order. The old core never supplies a value here; it is only compared.
 //!
-//! Every HLE `emit` extends a per-command-buffer coverage run and pushes a
-//! receipt for the packets that can touch register 0x204. Words outside the
-//! runs are raw (the title writes PM4 inline); `prepare` walks their headers.
-//! A packet form that cannot be proven is refused by name, never guessed.
+//! Every HLE `emit` extends a per-command-buffer coverage run, hashes the words
+//! it wrote into that run, and pushes a receipt for the packets that can touch
+//! register 0x204. At `prepare` the words of every run are read again and checked
+//! against the run's hash; a run that differs (the title edited a packet in place)
+//! is decoded header by header like the raw words outside the runs (the title
+//! writes PM4 inline). `clip_stamp_mode=walk` decodes every header and trusts no
+//! emit. A packet form that cannot be proven is refused by name, never guessed.
+//!
+//! The run hash is a wrapping sum over the words of `term(address, word)`, where
+//! `term` is one multiply and one xor-shift of the word keyed by its address. It
+//! is not cryptographic: the edits it guards against are the title's own writes,
+//! not an adversary. It is cheap on both sides (one multiply per word, no
+//! dependency between words, so it pipelines), it extends as a run grows without
+//! knowing the run's length, and one changed word always changes the sum.
 //!
 //! No lock is taken on the emit or hook paths, and none from a mapping change.
 //! The fold state is only touched from `apply`, under the graphics queue lock.
@@ -27,7 +37,7 @@ const SLOTS: usize = 1024;
 const BY_BASE: usize = 2048;
 const PROBES: usize = 16;
 const RUNS: usize = 64;
-const RECEIPTS: usize = 256;
+const RECEIPTS: usize = 512;
 const HOOKS: usize = 32;
 const STACK: usize = 16;
 const HEAD_WORDS: usize = 8;
@@ -35,6 +45,10 @@ const RETRIES: usize = 3;
 const BIT22: u32 = 1 << 22;
 const GAP_CHUNK_WORDS: usize = 1 << 18;
 const GAP_LIMIT_BYTES: u64 = 64 << 20;
+/// Memory writes kept from accepted entries (disjoint ranges); past it no table can be proven.
+const WRITE_RANGES: usize = 4096;
+const KEY_STEP: u64 = 0x9e37_79b9_7f4a_7c15;
+const MIX: u64 = 0xd6e8_feb8_6659_fd93;
 /// The clip bits the native pass assumes (the guest's closed window).
 const NATIVE_BITS: u8 = 1;
 
@@ -90,6 +104,9 @@ refusals! {
     BlockCount = "clip_stamp_block_count",
     BlockTable = "clip_stamp_block_table",
     BlockWindow = "clip_stamp_block_window",
+    MemoryWrite = "clip_stamp_memory_write",
+    Type0 = "clip_stamp_type0",
+    RunUnwalkable = "clip_stamp_run_unwalkable",
 }
 
 impl StampRefusal {
@@ -146,13 +163,13 @@ const CLASS: [Class; 256] = {
 /// operation of a private context op, the skipped dwords of a COND_EXEC.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
-enum Kind { Set = 1, Load, Clear, Op, RegWrite, Cond, Branch, Indirect, Rewind, Changed }
+enum Kind { Set = 1, Load, Clear, Op, RegWrite, Cond, Branch, Indirect, Rewind, Changed, MemWrite }
 
 impl Kind {
     fn from_u8(kind: u8) -> Option<Self> {
         Some(match kind {
             1 => Self::Set, 2 => Self::Load, 3 => Self::Clear, 4 => Self::Op, 5 => Self::RegWrite,
-            6 => Self::Cond, 7 => Self::Branch, 8 => Self::Indirect, 9 => Self::Rewind,
+            6 => Self::Cond, 7 => Self::Branch, 8 => Self::Indirect, 9 => Self::Rewind, 11 => Self::MemWrite,
             _ => return None,
         })
     }
@@ -182,13 +199,14 @@ fn classify(header: u32, payload: &[u32]) -> Option<(Kind, u32)> {
             [DS_MAGIC, pop::BRANCH, ..] => Some((Kind::Branch, 0)),
             _ => None,
         },
-        // Memory destinations are 1, 2 and 5. Register and unknown ones refuse.
+        // Memory destinations are 1, 2 and 5: the write is kept and checked against what the fold read.
+        // Register and unknown ones refuse.
         Class::WriteData | Class::CopyData => match (*payload.first()? >> 8) & 0xf {
-            1 | 2 | 5 => None,
+            1 | 2 | 5 => Some((Kind::MemWrite, 0)),
             _ => Some((Kind::RegWrite, 0)),
         },
         Class::DmaData => match payload {
-            [control, _, _, _, _, last, ..] if (control >> 20) & 3 != 1 && (last >> 27) & 1 == 0 => None,
+            [control, _, _, _, _, last, ..] if (control >> 20) & 3 != 1 && (last >> 27) & 1 == 0 => Some((Kind::MemWrite, 0)),
             _ => Some((Kind::RegWrite, 0)),
         },
         Class::Cond => Some((Kind::Cond, payload.get(3).map_or(0x3fff, |word| word & 0x3fff))),
@@ -209,7 +227,8 @@ struct Slot {
     failed: AtomicU32,
     submitted: AtomicU64,
     run_count: AtomicU32,
-    runs: [[AtomicU64; 2]; RUNS],
+    // start, end, hash of the words emitted into the run
+    runs: [[AtomicU64; 3]; RUNS],
     receipt_count: AtomicU32,
     receipts: [[AtomicU64; 2]; RECEIPTS],
     hook_count: AtomicU32,
@@ -222,7 +241,7 @@ impl Slot {
             cb: AtomicU64::new(0), generation: AtomicU64::new(0), owner: AtomicU64::new(0),
             start: AtomicU64::new(0), end: AtomicU64::new(0), failed: AtomicU32::new(0),
             submitted: AtomicU64::new(0), run_count: AtomicU32::new(0),
-            runs: [const { [const { AtomicU64::new(0) }; 2] }; RUNS],
+            runs: [const { [const { AtomicU64::new(0) }; 3] }; RUNS],
             receipt_count: AtomicU32::new(0),
             receipts: [const { [const { AtomicU64::new(0) }; 2] }; RECEIPTS],
             hook_count: AtomicU32::new(0),
@@ -350,6 +369,8 @@ static EPOCH: AtomicU64 = AtomicU64::new(0);
 static READY: AtomicBool = AtomicBool::new(false);
 static AUDIT: AtomicBool = AtomicBool::new(false);
 static LOST: AtomicBool = AtomicBool::new(false);
+/// `clip_stamp_mode=walk`: every header is decoded at prepare and no run or receipt is kept at emit.
+static WALK: AtomicBool = AtomicBool::new(false);
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 static THREADS: AtomicU64 = AtomicU64::new(0);
 static TABLE: OnceLock<Table> = OnceLock::new();
@@ -397,7 +418,11 @@ const TABLE_FULL: usize = 15;
 const AUDIT_ENTRIES: usize = 16;
 const AUDIT_MISMATCH: usize = 17;
 const AUDIT_TICKS: usize = 18;
-const COUNTERS: usize = 19;
+const VERIFY_TICKS: usize = 19;
+const VERIFY_WORDS: usize = 20;
+const RUNS_REWRITTEN: usize = 21;
+const MEM_WRITES: usize = 22;
+const COUNTERS: usize = 23;
 
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 static UNSTAMPED: [AtomicU64; StampRefusal::ALL.len()] = [const { AtomicU64::new(0) }; StampRefusal::ALL.len()];
@@ -431,6 +456,7 @@ pub(in crate::gpu::native_pass) fn arm(epoch: u64, ready: bool) {
     *FOLD.lock() = Fold::new();
     LOST.store(false, Relaxed);
     AUDIT.store(false, Relaxed);
+    WALK.store(false, Relaxed);
     READY.store(ready, Relaxed);
     REPORT_EPOCH.store(epoch, Relaxed);
     EPOCH.store(epoch, Release);
@@ -440,6 +466,12 @@ pub(in crate::gpu::native_pass) fn arm(epoch: u64, ready: bool) {
 /// the receipt-and-gap result (C) and timed. Off unless asked for.
 pub(in crate::gpu::native_pass) fn arm_audit(on: bool) {
     AUDIT.store(on, Relaxed);
+}
+
+/// `clip_stamp_mode=walk` (`true`): the fallback that decodes every header of every entry.
+/// The default (`false`) verifies the emit-time run hashes and decodes only what they do not vouch for.
+pub(in crate::gpu::native_pass) fn arm_mode(walk: bool) {
+    WALK.store(walk, Relaxed);
 }
 
 pub(in crate::gpu::native_pass) fn stop() {
@@ -513,10 +545,33 @@ fn push_receipt(slot: &Slot, packet: u64, header: u32, kind: Kind, aux: u32) {
     slot.receipt_count.store(at as u32 + 1, Release);
 }
 
-/// One HLE packet written at `p` in `cb`. Extends the buffer's coverage run
+/// One word of a run hash: the word xor the key of its address, multiplied and folded.
+/// A different word at the same address always gives a different term.
+fn word_term(address: u64, word: u32) -> u64 {
+    let x = (u64::from(word) ^ address.wrapping_mul(KEY_STEP)).wrapping_mul(MIX);
+    x ^ (x >> 32)
+}
+
+/// The hash of `words` stored from `address`: the wrapping sum of their terms. Order does not matter
+/// inside the sum, so a run's hash extends one emit at a time and verifies in any chunking.
+fn words_hash(address: u64, words: &[u32]) -> u64 {
+    let mut key = address.wrapping_mul(KEY_STEP);
+    let step = KEY_STEP.wrapping_mul(4);
+    let mut sum = 0u64;
+    for &word in words {
+        let x = (u64::from(word) ^ key).wrapping_mul(MIX);
+        sum = sum.wrapping_add(x ^ (x >> 32));
+        key = key.wrapping_add(step);
+    }
+    sum
+}
+
+/// One HLE packet written at `p` in `cb`. Extends the buffer's coverage run (and the run's hash)
 /// and keeps a receipt when the packet can touch the clip register.
 pub(crate) fn emit(epoch: u64, cb: u64, p: u64, dw: &[u32]) {
     if epoch != EPOCH.load(Relaxed) || dw.is_empty() { return; }
+    // Walk mode decodes every header at prepare: nothing is kept here.
+    if WALK.load(Relaxed) { return; }
     let Some(table) = TABLE.get() else { return; };
     let Some(slot) = find(table, cb) else { return; };
     if slot.failed.load(Relaxed) != 0 { return; }
@@ -524,20 +579,30 @@ pub(crate) fn emit(epoch: u64, cb: u64, p: u64, dw: &[u32]) {
         slot.fail(StampRefusal::SharedWriter);
         return;
     }
+    let header = dw[0];
+    let class = if header >> 30 == 3 { CLASS[((header >> 8) & 0xff) as usize] } else { Class::Other };
+    let mut hash = words_hash(p, dw);
+    if class == Class::Load && dw.len() >= 4 && (header >> 16) & 0x3fff != 0x3fff {
+        // The title's helper updates the count word of its own 0x9F block in place after this emit.
+        // The block is read again at prepare (header, table, pairs), so that word is not part of the hash.
+        hash = hash.wrapping_sub(word_term(p + 12, dw[3]));
+    }
     let end = p + dw.len() as u64 * 4;
     let runs = slot.run_count.load(Relaxed) as usize;
     if runs != 0 && slot.runs[runs - 1][1].load(Relaxed) == p {
-        slot.runs[runs - 1][1].store(end, Release);
+        let run = &slot.runs[runs - 1];
+        run[2].store(run[2].load(Relaxed).wrapping_add(hash), Relaxed);
+        run[1].store(end, Release);
     } else if runs < RUNS {
         slot.runs[runs][0].store(p, Relaxed);
         slot.runs[runs][1].store(end, Relaxed);
+        slot.runs[runs][2].store(hash, Relaxed);
         slot.run_count.store(runs as u32 + 1, Release);
     } else {
         slot.fail(StampRefusal::RunOverflow);
         return;
     }
-    let header = dw[0];
-    if header >> 30 != 3 || CLASS[((header >> 8) & 0xff) as usize] == Class::Other { return; }
+    if class == Class::Other { return; }
     if let Some((kind, aux)) = classify(header, &dw[1..dw.len().min(7)]) {
         push_receipt(slot, p, header, kind, aux);
     }
@@ -624,16 +689,49 @@ enum Effect {
     Lost(StampRefusal),
 }
 
+/// The memory the accepted entries write, as disjoint ranges in address order. Memory that was
+/// written is not a table or a buffer a later read can be proven against: the write may not have run
+/// when the later entry was read. Kept for the arm's lifetime, bounded; past the bound nothing is provable.
+struct Writes {
+    ranges: Vec<(u64, u64)>,
+    full: bool,
+}
+
+impl Writes {
+    const fn new() -> Self { Self { ranges: Vec::new(), full: false } }
+
+    fn hits(&self, read: &Range<u64>) -> bool {
+        if self.full { return true; }
+        let after = self.ranges.partition_point(|&(start, _)| start < read.end);
+        after != 0 && self.ranges[after - 1].1 > read.start
+    }
+
+    fn add(&mut self, write: &Range<u64>) {
+        if write.start >= write.end { return; }
+        let low = self.ranges.partition_point(|&(_, stop)| stop < write.start);
+        let high = self.ranges.partition_point(|&(start, _)| start <= write.end);
+        if low < high {
+            let merged = (write.start.min(self.ranges[low].0), write.end.max(self.ranges[high - 1].1));
+            self.ranges.splice(low..high, [merged]);
+        } else if self.ranges.len() >= WRITE_RANGES {
+            self.full = true;
+        } else {
+            self.ranges.insert(low, (write.start, write.end));
+        }
+    }
+}
+
 struct Fold {
     val: Val,
     stack: Vec<Val>,
     below: Option<StampRefusal>,
     last: Option<u64>,
+    writes: Writes,
 }
 
 impl Fold {
     const fn new() -> Self {
-        Self { val: Val::Unknown(StampRefusal::Unseeded), stack: Vec::new(), below: None, last: None }
+        Self { val: Val::Unknown(StampRefusal::Unseeded), stack: Vec::new(), below: None, last: None, writes: Writes::new() }
     }
 
     fn lose(&mut self, reason: StampRefusal) {
@@ -681,7 +779,17 @@ pub(in crate::gpu) struct Prepared {
 
 struct EntryResult {
     map_gen: u64,
-    outcome: Result<Vec<(u64, Effect)>, StampRefusal>,
+    outcome: Folded,
+}
+
+/// What one entry's packets do: effects on the clip register, the 0x9F blocks that were read and
+/// changed nothing (rechecked at use all the same), the memory the entry's packets write, and the
+/// memory the fold read (the entry's own words and every pair table).
+struct Done {
+    effects: Vec<(u64, Effect)>,
+    seen: Vec<(u64, Arc<PairBlock>)>,
+    writes: Vec<Range<u64>>,
+    reads: Vec<Range<u64>>,
 }
 
 #[derive(Clone, Copy)]
@@ -740,12 +848,13 @@ fn prepare_entry(table: &'static Table, base: u64, words: u32, scratch: &mut Scr
     if slot.submitted.compare_exchange(0, generation, Relaxed, Relaxed).is_err() {
         return refuse(first_gen, StampRefusal::Resubmitted);
     }
+    let full = WALK.load(Relaxed);
     for attempt in 0..RETRIES {
         let map_gen = MAP_GEN.load(Acquire);
-        match fold_entry(slot, generation, base, end, map_gen, scratch, false) {
+        match fold_entry(slot, generation, base, end, map_gen, scratch, full, true) {
             Err(StampRefusal::Mapping) if attempt + 1 != RETRIES => continue,
             outcome => {
-                if AUDIT.load(Relaxed) && outcome.is_ok() { audit_entry(slot, generation, base, end, map_gen, scratch, &outcome); }
+                if AUDIT.load(Relaxed) && !full && outcome.is_ok() { audit_entry(slot, generation, base, end, map_gen, scratch, &outcome); }
                 return EntryResult { map_gen, outcome };
             }
         }
@@ -761,25 +870,36 @@ fn read_words(at: u64, out: &mut [u32], map_gen: u64) -> Result<(), StampRefusal
     })
 }
 
-fn load_runs(slot: &Slot, base: u64, end: u64, runs: &mut Vec<(u64, u64)>) {
+struct Run {
+    start: u64,
+    stop: u64,
+    hash: u64,
+}
+
+/// The runs of the slot that touch `[base, end)`, in address order.
+fn load_runs(slot: &Slot, base: u64, end: u64, runs: &mut Vec<Run>) {
     let count = slot.run_count.load(Acquire) as usize;
-    runs.extend((0..count).map(|i| (slot.runs[i][0].load(Relaxed), slot.runs[i][1].load(Relaxed)))
-        .filter(|&(start, stop)| stop > base && start < end && start < stop));
-    runs.sort_unstable();
-    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(runs.len());
-    for &(start, stop) in runs.iter() {
+    runs.extend((0..count).map(|i| Run {
+        start: slot.runs[i][0].load(Relaxed), stop: slot.runs[i][1].load(Relaxed), hash: slot.runs[i][2].load(Relaxed),
+    }).filter(|run| run.stop > base && run.start < end && run.start < run.stop));
+    runs.sort_unstable_by_key(|run| (run.start, run.stop));
+}
+
+fn merge(ranges: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+    for &(start, stop) in ranges {
         match merged.last_mut() {
             Some(last) if start <= last.1 => last.1 = last.1.max(stop),
             _ => merged.push((start, stop)),
         }
     }
-    *runs = merged;
+    merged
 }
 
-type Folded = Result<Vec<(u64, Effect)>, StampRefusal>;
+type Folded = Result<Done, StampRefusal>;
 
 fn signature(folded: &Folded) -> Result<Vec<(u64, u8, u32)>, StampRefusal> {
-    folded.as_ref().map(|effects| effects.iter().map(|(at, effect)| match effect {
+    folded.as_ref().map(|done| done.effects.iter().map(|(at, effect)| match effect {
         Effect::Set(word, _) => (*at, 0, *word),
         Effect::Clear => (*at, 1, 0),
         Effect::Push => (*at, 2, 0),
@@ -792,16 +912,55 @@ fn signature(folded: &Folded) -> Result<Vec<(u64, u8, u32)>, StampRefusal> {
 
 fn audit_entry(slot: &Slot, generation: u64, base: u64, end: u64, map_gen: u64, scratch: &mut Scratch, found: &Folded) {
     let start = flightrec::now();
-    let audited = fold_entry(slot, generation, base, end, map_gen, scratch, true);
+    let audited = fold_entry(slot, generation, base, end, map_gen, scratch, true, false);
     bump(AUDIT_TICKS, flightrec::now().saturating_sub(start));
     bump(AUDIT_ENTRIES, 1);
     // A read that raced a mapping change says nothing about the packets.
     if !matches!(audited, Err(StampRefusal::Mapping)) && signature(&audited) != signature(found) { bump(AUDIT_MISMATCH, 1); }
 }
 
-/// With `audit` every word is raw: the whole entry is one gap and no receipt is used.
+/// Reads the words of every run again and compares each with the hash taken at emit. Returns the runs
+/// that match, the runs that do not (or that leave the entry), and the words read. `exempt` are the
+/// addresses (sorted) of words the title updates in place by contract and the fold reads afresh.
+fn verify_runs(
+    runs: &[Run], exempt: &[u64], entry: Range<u64>, map_gen: u64, scratch: &mut Scratch,
+) -> Result<(Vec<(u64, u64)>, Vec<(u64, u64)>, u64), StampRefusal> {
+    let (mut good, mut bad, mut total) = (Vec::new(), Vec::new(), 0u64);
+    for run in runs {
+        let bytes = run.stop - run.start;
+        if run.start < entry.start || run.stop > entry.end || (run.start | run.stop) & 3 != 0 || bytes > GAP_LIMIT_BYTES {
+            bad.push((run.start, run.stop));
+            continue;
+        }
+        let words = (bytes / 4) as usize;
+        if scratch.words.len() < words.min(GAP_CHUNK_WORDS) { scratch.words.resize(words.min(GAP_CHUNK_WORDS), 0); }
+        let mut next = exempt.partition_point(|&at| at < run.start);
+        let (mut sum, mut done) = (0u64, 0usize);
+        while done < words {
+            let n = (words - done).min(GAP_CHUNK_WORDS);
+            let at = run.start + done as u64 * 4;
+            let chunk = &mut scratch.words[..n];
+            read_words(at, chunk, map_gen)?;
+            sum = sum.wrapping_add(words_hash(at, chunk));
+            let chunk_end = at + n as u64 * 4;
+            while let Some(&word_at) = exempt.get(next).filter(|&&word_at| word_at < chunk_end) {
+                if word_at >= at && word_at & 3 == 0 {
+                    sum = sum.wrapping_sub(word_term(word_at, chunk[((word_at - at) / 4) as usize]));
+                }
+                next += 1;
+            }
+            done += n;
+        }
+        total += words as u64;
+        if sum == run.hash { good.push((run.start, run.stop)); } else { bad.push((run.start, run.stop)); }
+    }
+    Ok((good, bad, total))
+}
+
+/// With `full` every word is raw: the whole entry is one gap, no run or receipt is used and every
+/// header is decoded. `count` adds to the row's counters.
 fn fold_entry(
-    slot: &Slot, generation: u64, base: u64, end: u64, map_gen: u64, scratch: &mut Scratch, audit: bool,
+    slot: &Slot, generation: u64, base: u64, end: u64, map_gen: u64, scratch: &mut Scratch, full: bool, count: bool,
 ) -> Folded {
     if end > slot.end.load(Relaxed) { return Err(StampRefusal::Grown); }
     let cb = slot.cb.load(Relaxed);
@@ -811,11 +970,11 @@ fn fold_entry(
     if qword(&header, 0) != base || qword(&header, 8) != slot.end.load(Relaxed) || qword(&header, 16) != end {
         return Err(StampRefusal::Grown);
     }
-    let mut runs = Vec::new();
-    if !audit { load_runs(slot, base, end, &mut runs); }
+    let mut runs: Vec<Run> = Vec::new();
+    if !full { load_runs(slot, base, end, &mut runs); }
     let mut forms: Vec<Form> = Vec::new();
     let mut receipts: Vec<(u64, u64)> = Vec::new();
-    for i in 0..if audit { 0 } else { slot.receipt_count.load(Acquire) as usize } {
+    for i in 0..if full { 0 } else { slot.receipt_count.load(Acquire) as usize } {
         let packet = slot.receipts[i][0].load(Relaxed);
         if packet >= base && packet + 4 <= end { receipts.push((packet, slot.receipts[i][1].load(Relaxed))); }
     }
@@ -831,7 +990,6 @@ fn fold_entry(
     std::sync::atomic::fence(Acquire);
     if slot.generation.load(Acquire) != generation { return Err(StampRefusal::Grown); }
     if let Some(reason) = StampRefusal::from_code(slot.failed.load(Relaxed)) { return Err(reason); }
-    if !audit { bump(HLE_RUNS, runs.len() as u64); }
     // The latest receipt of an address stands.
     receipts.sort_by_key(|&(packet, _)| packet);
     let mut kept: Vec<(u64, u64)> = Vec::with_capacity(receipts.len());
@@ -840,6 +998,26 @@ fn fold_entry(
             Some(last) if last.0 == receipt.0 => *last = receipt,
             _ => kept.push(receipt),
         }
+    }
+    // The words of the runs, read again: a run whose words are not the ones emitted is decoded like raw words.
+    let mut good: Vec<(u64, u64)> = Vec::new();
+    let mut rewritten: Vec<(u64, u64)> = Vec::new();
+    if !full {
+        let exempt: Vec<u64> = kept.iter().filter(|(_, packed)| (packed >> 32) as u8 == Kind::Load as u8)
+            .map(|&(packet, _)| packet + 12).collect();
+        let start = flightrec::now();
+        let verified = verify_runs(&runs, &exempt, base..end, map_gen, scratch);
+        if count { bump(VERIFY_TICKS, flightrec::now().saturating_sub(start)); }
+        let (matching, bad, words) = verified?;
+        if count {
+            bump(VERIFY_WORDS, words);
+            bump(HLE_RUNS, runs.len() as u64);
+            bump(RUNS_REWRITTEN, bad.len() as u64);
+        }
+        good = merge(&matching);
+        rewritten = bad;
+        // Receipts inside a rewritten run are not trusted: the decode of its words stands in for them.
+        kept.retain(|&(packet, _)| !rewritten.iter().any(|&(start, stop)| start <= packet && packet < stop));
     }
     for (packet, packed) in kept {
         let header = packed as u32;
@@ -871,13 +1049,13 @@ fn fold_entry(
         }
         forms.push(Form { addr: packet, kind, aux, head, len, value });
     }
-    if !audit { bump(RECEIPT_FORMS, forms.len() as u64); }
-    // Words outside the runs are raw.
+    if count { bump(RECEIPT_FORMS, forms.len() as u64); }
+    // Words outside the verified runs are raw.
     let mut gap_words = 0u64;
     let mut gap_packets = 0u64;
     let mut cursor = base;
     let mut gaps: Vec<Range<u64>> = Vec::new();
-    for &(start, stop) in &runs {
+    for &(start, stop) in &good {
         if start > cursor { gaps.push(cursor..start); }
         cursor = cursor.max(stop);
     }
@@ -892,17 +1070,33 @@ fn fold_entry(
             read_words(gap.start + (i * GAP_CHUNK_WORDS) as u64 * 4, chunk, map_gen)?;
         }
         gap_words += words as u64;
-        walk_gap(gap.start, &scratch.words, &mut forms, &mut gap_packets)?;
+        walk_gap(gap.start, &scratch.words, &mut forms, &mut gap_packets).map_err(|reason| {
+            // A packet of a rewritten run that cannot be classified is its own named refusal.
+            let inside = rewritten.iter().any(|&(start, stop)| start < gap.end && gap.start < stop);
+            if reason == StampRefusal::GapMisaligned && inside { StampRefusal::RunUnwalkable } else { reason }
+        })?;
     }
-    if !audit {
+    if count {
         bump(GAP_WORDS, gap_words);
         bump(GAP_PACKETS, gap_packets);
     }
     forms.sort_by_key(|form| form.addr);
     let span = slot.start.load(Relaxed)..slot.end.load(Relaxed);
-    let effects = effects_of(&forms, &mut hooks, base..end, span, map_gen, &mut scratch.pairs, !audit)?;
+    let mut done = effects_of(&forms, &mut hooks, base..end, span, map_gen, &mut scratch.pairs, count)?;
+    // The memory the fold read: the entry's own words (runs and gaps) and every pair table.
+    let mut reads = vec![base..end];
+    let blocks = done.effects.iter().filter_map(|(_, effect)| match effect {
+        Effect::Set(_, Some(block)) => Some(block),
+        _ => None,
+    }).chain(done.seen.iter().map(|(_, block)| block));
+    reads.extend(blocks.filter(|block| block.count != 0).map(|block| block.table..block.table.saturating_add(u64::from(block.count) * 8)));
+    // A write of this entry into anything it read: the words it read may not be the words that run.
+    if done.writes.iter().any(|write| reads.iter().any(|read| write.start < read.end && read.start < write.end)) {
+        return Err(StampRefusal::MemoryWrite);
+    }
+    done.reads = reads;
     if MAP_GEN.load(Acquire) != map_gen { return Err(StampRefusal::Mapping); }
-    Ok(effects)
+    Ok(done)
 }
 
 /// Walks raw packet headers from `start`. Landing anywhere but the end refuses.
@@ -913,7 +1107,8 @@ fn walk_gap(start: u64, words: &[u32], forms: &mut Vec<Form>, packets: &mut u64)
         *packets += 1;
         match header >> 30 {
             2 => i += 1,
-            0 => i += ((header >> 16) & 0x3fff) as usize + 2,
+            // The old core stops at a type-0 header: it is not skipped here.
+            0 => return Err(StampRefusal::Type0),
             3 => {
                 let count = (header >> 16) & 0x3fff;
                 if count == 0x3fff {
@@ -941,11 +1136,30 @@ fn walk_gap(start: u64, words: &[u32], forms: &mut Vec<Form>, packets: &mut u64)
     Ok(())
 }
 
+/// The memory a WRITE_DATA, COPY_DATA or DMA_DATA writes, as wide as the packet can make it.
+fn memory_target(form: &Form) -> Option<Range<u64>> {
+    let word = |index: usize| (index < form.len).then(|| form.head[index]);
+    let payload = ((form.head[0] >> 16) & 0x3fff) as u64 + 1;
+    let ((low, high), bytes) = match (form.head[0] >> 8) & 0xff {
+        code if code == op::WRITE_DATA => {
+            if payload < 3 { return None; }
+            ((word(2)?, word(3)?), (payload - 3).max(1) * 4)
+        }
+        code if code == op::COPY_DATA => ((word(4)?, word(5)?), 8),
+        code if code == op::DMA_DATA => ((word(4)?, word(5)?), u64::from(word(6)? & 0x03ff_ffff)),
+        _ => return None,
+    };
+    let start = u64::from(low & !3) | u64::from(high) << 32;
+    Some(start..start.saturating_add(bytes))
+}
+
 fn effects_of(
     forms: &[Form], hooks: &mut [HookReceipt], entry: Range<u64>, span: Range<u64>, map_gen: u64,
     pairs: &mut Vec<(u16, u32)>, count: bool,
-) -> Result<Vec<(u64, Effect)>, StampRefusal> {
+) -> Result<Done, StampRefusal> {
     let mut effects: Vec<(u64, Effect)> = Vec::new();
+    let mut seen: Vec<(u64, Arc<PairBlock>)> = Vec::new();
+    let mut writes: Vec<Range<u64>> = Vec::new();
     let mut conds: Vec<&Form> = Vec::new();
     for form in forms {
         let predicated = form.head[0] & 1 != 0;
@@ -956,7 +1170,7 @@ fn effects_of(
                 for hook in hooks.iter_mut().filter(|hook| hook.block == form.addr) { hook.used = true; }
                 Some(Effect::Unknown(StampRefusal::Predicated))
             }
-            Kind::Load => load_effect(form, hooks, &span, map_gen, pairs, count),
+            Kind::Load => load_effect(form, hooks, &span, map_gen, pairs, count, &mut seen),
             Kind::Clear if predicated => Some(Effect::Lost(StampRefusal::Predicated)),
             Kind::Clear => Some(Effect::Clear),
             Kind::Op if predicated => Some(Effect::Lost(StampRefusal::Predicated)),
@@ -968,6 +1182,12 @@ fn effects_of(
                 _ => None,
             },
             Kind::RegWrite => Some(Effect::Lost(StampRefusal::RegisterWrite)),
+            // The destination is memory: no effect on the register, but the range is kept for the overlap checks.
+            // A destination that cannot be read from the packet's words refuses the entry.
+            Kind::MemWrite => {
+                writes.push(memory_target(form).ok_or(StampRefusal::MemoryWrite)?);
+                None
+            }
             Kind::Branch => Some(Effect::Lost(StampRefusal::Branch)),
             Kind::Indirect => Some(Effect::Lost(StampRefusal::Indirect)),
             Kind::Changed => Some(Effect::Lost(StampRefusal::HeaderChanged)),
@@ -995,12 +1215,14 @@ fn effects_of(
     }
     effects.extend(covered);
     effects.sort_by_key(|&(at, _)| at);
-    Ok(effects)
+    Ok(Done { effects, seen, writes, reads: Vec::new() })
 }
 
+/// `seen` takes a block that was read and holds no clip pair: it changes nothing now and is rechecked
+/// at use all the same (the game may turn one of its pairs into a clip write later).
 fn load_effect(
     form: &Form, hooks: &mut [HookReceipt], span: &Range<u64>, map_gen: u64, pairs: &mut Vec<(u16, u32)>,
-    count: bool,
+    count: bool, seen: &mut Vec<(u64, Arc<PairBlock>)>,
 ) -> Option<Effect> {
     let mine: Vec<usize> = (0..hooks.len()).filter(|&i| hooks[i].block == form.addr).collect();
     for &i in &mine { hooks[i].used = true; }
@@ -1044,7 +1266,10 @@ fn load_effect(
     match (failure, last) {
         (Some(reason), _) => Some(Effect::Unknown(reason)),
         (None, Some(word)) => Some(Effect::Set(word, Some(Arc::new(block)))),
-        (None, None) => None,
+        (None, None) => {
+            seen.push((form.addr, Arc::new(block)));
+            None
+        }
     }
 }
 
@@ -1054,6 +1279,8 @@ fn load_effect(
 struct Resolved {
     start: Val,
     effects: Vec<(u64, Val)>,
+    /// Blocks read without a clip pair, by packet address.
+    seen: Vec<(u64, Arc<PairBlock>)>,
 }
 
 fn fold_entries(fold: &mut Fold, sequence: u64, prepared: &Prepared) -> Vec<Resolved> {
@@ -1063,18 +1290,32 @@ fn fold_entries(fold: &mut Fold, sequence: u64, prepared: &Prepared) -> Vec<Reso
     fold.last = Some(sequence);
     let map_now = MAP_GEN.load(Acquire);
     prepared.entries.iter().map(|entry| {
-        let effects = match &entry.outcome {
-            Ok(effects) if entry.map_gen == map_now => Some(effects),
+        let done = match &entry.outcome {
+            // An earlier write (this or an earlier submission) into what this entry read: the entry may have been
+            // read before that write ran.
+            Ok(done) if entry.map_gen == map_now => {
+                if done.reads.iter().any(|read| fold.writes.hits(read)) {
+                    fold.lose(StampRefusal::MemoryWrite);
+                    None
+                } else {
+                    bump(MEM_WRITES, done.writes.len() as u64);
+                    Some(done)
+                }
+            }
             Ok(_) => { fold.lose(StampRefusal::Mapping); None }
             Err(reason) => { fold.lose(*reason); None }
         };
+        // The entry's packets run whatever was proven about it.
+        if let Ok(written) = &entry.outcome {
+            for write in &written.writes { fold.writes.add(write); }
+        }
         let start = fold.val.clone();
-        let Some(effects) = effects else { return Resolved { start, effects: Vec::new() }; };
-        let effects = effects.iter().map(|(at, effect)| {
+        let Some(done) = done else { return Resolved { start, effects: Vec::new(), seen: Vec::new() }; };
+        let effects = done.effects.iter().map(|(at, effect)| {
             fold.apply(effect);
             (*at, fold.val.clone())
         }).collect();
-        Resolved { start, effects }
+        Resolved { start, effects, seen: done.seen.clone() }
     }).collect()
 }
 
@@ -1093,7 +1334,9 @@ fn walk_stamp(resolved: &Resolved, span: &Range<u64>) -> WalkStamp {
     let last = resolved.effects.partition_point(|&(at, _)| at < span.end);
     let start = if first == 0 { resolved.start.clone() } else { resolved.effects[first - 1].1.clone() };
     let effects: Vec<(u64, Val)> = resolved.effects[first..last].to_vec();
-    let blocks = blocks_of(std::iter::once(&start).chain(effects.iter().map(|(_, value)| value)));
+    let mut blocks = blocks_of(std::iter::once(&start).chain(effects.iter().map(|(_, value)| value)));
+    // Every block the fold read inside the walk is rechecked, clip pair or not.
+    blocks.extend(resolved.seen.iter().filter(|(at, _)| span.contains(at)).map(|(_, block)| Arc::clone(block)));
     WalkStamp { start, effects: effects.into_boxed_slice(), blocks: blocks.into_boxed_slice() }
 }
 
@@ -1150,8 +1393,16 @@ impl StampCell {
         let _ = self.walk.set(Box::new(stamp));
     }
 
-    /// The first-use recheck of every pair block this walk's stamp rests on.
-    /// A changed block refuses the whole walk. Runs once; safe to call often.
+    /// The first-use recheck of every pair block this walk's stamp rests on or read inside the walk
+    /// (clip pair or not). A changed block refuses the whole walk. Runs once; safe to call often.
+    ///
+    /// After first use the answer is cached. What can still change a table or a word of the walk after
+    /// that, and why it does not go unseen: (1) a GPU write by a packet of the walk or of an earlier
+    /// submission into a table or the buffer is refused up front (`clip_stamp_memory_write`, prepare and
+    /// apply); (2) a write by the title after the submit is outside the console's contract (the GPU may be
+    /// reading the same memory), and the stamp is compared against the old core's own word for the same
+    /// draw, so a divergence counts as different rather than passing; (3) the one use that would take the
+    /// stamp as proof, `walk_clip`, calls `recheck_now` and never takes the cached answer.
     pub(in crate::gpu) fn recheck(&self) -> bool {
         match self.checked.load(Acquire) {
             CHECKED_OK => return true,
@@ -1168,6 +1419,17 @@ impl StampCell {
             self.checked.store(CHECKED_CHANGED, Release);
         }
         self.checked.load(Acquire) == CHECKED_OK
+    }
+
+    /// The recheck again, whatever was cached: for a use that credits (the native path takes the
+    /// answer as proof, so a table that changed after first use must show). A change sticks.
+    pub(in crate::gpu) fn recheck_now(&self) -> bool {
+        let Some(walk) = self.walk.get() else { return true; };
+        let start = flightrec::now();
+        let ok = walk.blocks.iter().all(|block| indirect::recheck(block).is_ok());
+        bump(RECHECK_TICKS, flightrec::now().saturating_sub(start));
+        if !ok { self.checked.store(CHECKED_CHANGED, Release); }
+        ok && self.checked.load(Acquire) != CHECKED_CHANGED
     }
 
     /// Bits 26..27 of PA_CL_CLIP_CNTL at the draw whose packet is at `draw`.
@@ -1208,6 +1470,7 @@ impl StampCell {
 /// The bits every draw of a walk shares, or the reason it has none.
 #[allow(dead_code)] // The C3 clip proof takes it once the stamp is credited.
 pub(in crate::gpu::native_pass) fn walk_clip(cell: &StampCell, draws: impl Iterator<Item = u64>) -> Result<u8, StampRefusal> {
+    if !cell.recheck_now() { return Err(StampRefusal::PairChangedAtUse); }
     let mut shared = None;
     for draw in draws {
         let bits = cell.at(draw)?;
@@ -1223,7 +1486,8 @@ pub(in crate::gpu::native_pass) fn render(out: &mut String, label: &str, view: O
     if REPORT_EPOCH.load(Relaxed) != epoch { return; }
     let count = |index: usize| COUNT[index].load(Relaxed);
     let view = view.map_or_else(|| "unavailable".into(), |view| view.to_string());
-    let _ = write!(out, "NPASS CLIP_STAMP label={label} view={view} stamped={}", count(STAMPED));
+    let mode = if WALK.load(Relaxed) { "walk" } else { "hash" };
+    let _ = write!(out, "NPASS CLIP_STAMP label={label} view={view} mode={mode} stamped={}", count(STAMPED));
     for &reason in StampRefusal::ALL {
         let draws = UNSTAMPED[reason as usize].load(Relaxed);
         if reason == StampRefusal::Default {
@@ -1232,12 +1496,14 @@ pub(in crate::gpu::native_pass) fn render(out: &mut String, label: &str, view: O
             let _ = write!(out, " unstamped_{}={draws}", reason.label());
         }
     }
-    let _ = write!(out, " receipts={} matched={} hle_runs={} gap_words={} gap_packets={} entries={} entries_refused={} applied={} hooks={} constructs={} audit_entries={} clip_audit_mismatch={}",
-        count(RECEIPT_FORMS), count(MATCHED), count(HLE_RUNS), count(GAP_WORDS), count(GAP_PACKETS), count(ENTRIES),
+    let _ = write!(out, " receipts={} matched={} hle_runs={} clip_stamp_run_rewritten={} verify_words={} memory_writes={} gap_words={} gap_packets={} entries={} entries_refused={} applied={} hooks={} constructs={} audit_entries={} clip_audit_mismatch={}",
+        count(RECEIPT_FORMS), count(MATCHED), count(HLE_RUNS), count(RUNS_REWRITTEN), count(VERIFY_WORDS), count(MEM_WRITES),
+        count(GAP_WORDS), count(GAP_PACKETS), count(ENTRIES),
         count(ENTRIES_REFUSED), count(APPLIED), count(HOOKS_SEEN), count(CONSTRUCTS), count(AUDIT_ENTRIES), count(AUDIT_MISMATCH));
     let hz = flightrec::frequency_hz().max(1) as f64;
     let micros = |index: usize| count(index) as f64 * 1e6 / hz;
-    for (name, index) in [("prepare", PREPARE_TICKS), ("apply", APPLY_TICKS), ("recheck", RECHECK_TICKS), ("lock_hold", LOCK_TICKS), ("audit", AUDIT_TICKS)] {
+    // verify is the run-hash re-read on the submitting thread; it is inside prepare.
+    for (name, index) in [("prepare", PREPARE_TICKS), ("verify", VERIFY_TICKS), ("apply", APPLY_TICKS), ("recheck", RECHECK_TICKS), ("lock_hold", LOCK_TICKS), ("audit", AUDIT_TICKS)] {
         let _ = write!(out, " {name}_us={:.1}", micros(index));
         if flips != 0 { let _ = write!(out, " {name}_us_per_flip={:.3}", micros(index) / flips as f64); }
     }

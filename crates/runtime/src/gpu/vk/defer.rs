@@ -246,6 +246,12 @@ pub(in crate::gpu) fn native_room(cb: vk::CommandBuffer, ops: usize, words: usiz
 pub(in crate::gpu) const RECYCLE_OPS: usize = 1 << 20;
 const RECYCLE_WORDS: usize = 1 << 24;
 
+/// Whether a list holding `ops_len` commands and `words_len` arena words stays under the recycle caps after `ops` more
+/// commands and `words` more words. The one decision `native_reserve` and the open step's room check share.
+pub(in crate::gpu) fn recycle_fits(ops_len: usize, ops: usize, words_len: usize, words: usize) -> bool {
+    ops_len.saturating_add(ops) <= RECYCLE_OPS && words_len.saturating_add(words) <= RECYCLE_WORDS
+}
+
 /// A batch command list's fill at one moment (`native_snapshot`). The
 /// capacities say whether the list has grown since a reservation: while they
 /// are equal, a push within the spare room cannot reallocate.
@@ -304,7 +310,7 @@ pub(in crate::gpu) fn native_reserve(ops: usize, words: usize) -> Result<RoomSna
         let Some(list) = lists[0].as_deref_mut() else {
             return Err(RoomError::Unheld);
         };
-        if list.ops.len().saturating_add(ops) > RECYCLE_OPS || list.arena.len().saturating_add(words) > RECYCLE_WORDS {
+        if !recycle_fits(list.ops.len(), ops, list.arena.len(), words) {
             return Err(RoomError::Short);
         }
         list.ops.try_reserve(ops).map_err(|_| RoomError::Short)?;
@@ -1481,6 +1487,22 @@ mod tests {
         assert_eq!((snap.ops_len, snap.words_len), (4, 1));
         assert_eq!(test_stats(), stats);
         let _ = release();
+    }
+
+    #[test]
+    fn recycle_fits_is_the_reserve_decision_at_both_edges() {
+        assert!(recycle_fits(0, RECYCLE_OPS, 0, RECYCLE_WORDS));
+        assert!(!recycle_fits(0, RECYCLE_OPS + 1, 0, 0));
+        assert!(!recycle_fits(0, 0, 0, RECYCLE_WORDS + 1));
+        assert!(recycle_fits(RECYCLE_OPS - 5, 5, RECYCLE_WORDS - 7, 7));
+        assert!(!recycle_fits(RECYCLE_OPS - 5, 6, 0, 0));
+        assert!(!recycle_fits(0, 0, RECYCLE_WORDS - 7, 8));
+        assert!(!recycle_fits(usize::MAX, 1, 0, 0));
+        // reserve agrees past the edges (no allocation: a refused reserve takes nothing).
+        claim_test();
+        assert_eq!(native_reserve(RECYCLE_OPS + 1, 0).is_ok(), recycle_fits(0, RECYCLE_OPS + 1, 0, 0));
+        assert_eq!(native_reserve(0, RECYCLE_WORDS + 1).is_ok(), recycle_fits(0, 0, 0, RECYCLE_WORDS + 1));
+        abandon();
     }
 
     #[test]

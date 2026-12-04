@@ -752,7 +752,7 @@ impl Local {
     fn room_decision(&mut self, members: usize) -> Refusal {
         let ready = defer::native_ready();
         let snap = if ready { defer::native_snapshot() } else { None };
-        let reason = part::room_open(members, snap, ready);
+        let reason = part::room_open(members, Err(Refusal::RoomUnknownP3), snap, ready);
         self.note_room(reason, members);
         reason
     }
@@ -1464,12 +1464,12 @@ mod tests {
         let words = part::words_known(7);
         assert_eq!(row(&out, "NPASS C2W_ROOM "), format!("NPASS C2W_ROOM label=N view=6 parts=4 members=19 unheld=2 room_short=1 room_unknown_p3=1 ops_need_max=121 ops_need_sum={} words_known_max={words} words_need=unavailable:p3_plan gap_allowance=0 reserved_parts=1 held_claims=1 closed_early=1 words_reserved=0 words_emitted=0 words_over=0 witness_reads=0 witness_differs=0",
             part::ops_need(3) + part::ops_need(5) + part::ops_need(7) + part::ops_need(4)));
-        // Seven room reasons and three P7 reasons joined the 81 rows, then three depth decision reasons, six span reasons and four state reasons (C2W.27): one row for each reason, and the resolver names.
-        assert_eq!(out.lines().filter(|line| line.starts_with("NPASS C2_REFUSE ")).count(), 104);
+        // Seven room reasons and three P7 reasons joined the 81 rows, then three depth decision reasons, six span reasons four state reasons (C2W.27) and two need reasons (C2W.29: `emit_missing`, `sgpr_room_short`): one row for each reason, and the resolver names.
+        assert_eq!(out.lines().filter(|line| line.starts_with("NPASS C2_REFUSE ")).count(), 106);
         for name in ["defer_room_short", "room_unknown_p3", "room_batch_changed", "room_cb_changed",
             "room_rendering_changed", "room_handles_changed", "room_grew", "sh_action_unknown", "sh_action_differs", "part_extended",
             "no_ds_effect", "ds_writes_differ", "stencil_export_words", "span_unwatched", "span_state_unread",
-            "span_state_unowned", "span_state_differs", "span_target_changed", "span_pairs_unproven"]
+            "span_state_unowned", "span_state_differs", "span_target_changed", "span_pairs_unproven", "emit_missing", "sgpr_room_short"]
         {
             assert!(out.contains(&format!("NPASS C2_REFUSE label=N phase=open reason={name} parts=0")), "{name}");
         }
@@ -1871,7 +1871,7 @@ mod tests {
         assert_eq!(row(&out, "NPASS C2W_ROOM "), format!("NPASS C2W_ROOM label=N view=6 parts=1 members=3 unheld=1 room_short=0 room_unknown_p3=0 ops_need_max={} ops_need_sum={} words_known_max={words} words_need=unavailable:p3_plan gap_allowance=0 reserved_parts=0 held_claims=0 closed_early=0 words_reserved=0 words_emitted=0 words_over=0 witness_reads=0 witness_differs=0",
             part::ops_need(3), part::ops_need(3)));
         // One C2_REFUSE row for each refusal and the resolver names, as before: the cb check reuses `room_cb_changed`.
-        assert_eq!(out.lines().filter(|line| line.starts_with("NPASS C2_REFUSE ")).count(), 104);
+        assert_eq!(out.lines().filter(|line| line.starts_with("NPASS C2_REFUSE ")).count(), 106);
         let (_, port, local, _) = try_open(vec![sealed(0), sealed(1)], ROOT_WORDS);
         assert_eq!(port.count("claim_rendering"), 1);
         assert_eq!(local.room[ROOM_WITNESS_DIFFERS], 0);

@@ -48,6 +48,7 @@ refusals! {
     ShActionUnknown => "sh_action_unknown", ShActionDiffers => "sh_action_differs", PartExtended => "part_extended",
     SpanUnwatched => "span_unwatched", SpanStateUnread => "span_state_unread", SpanStateUnowned => "span_state_unowned",
     SpanStateDiffers => "span_state_differs", SpanTargetChanged => "span_target_changed", SpanPairsUnproven => "span_pairs_unproven",
+    EmitMissing => "emit_missing", SgprRoomShort => "sgpr_room_short",
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -449,15 +450,21 @@ pub(in crate::gpu::native_pass) fn words_known(members: usize) -> usize {
         + members.saturating_mul(6)
 }
 
-/// Before P3 a part's word need is unknown, so no part reserves in game. The
-/// open step refuses it by name: `unheld`, `defer_room_short` (the ops alone
-/// would take the list past what `recycle` keeps), else `room_unknown_p3`.
-pub(in crate::gpu::native_pass) fn room_open(members: usize, snap: Option<RoomSnap>, ready: bool) -> Refusal {
+/// The open step's room decision while no part reserves in game (no emit exists yet). `need` is P3's arena
+/// words for the part, or the reason it has none. Refused by name, in order: `unheld`; `defer_room_short` (the
+/// ops, and the words when the need is known, would take the list past what `recycle` keeps: the one decision
+/// `defer::native_reserve` makes, `defer::recycle_fits`); the need's own refusal; else `emit_missing` (the part
+/// fits but nothing can record it yet).
+pub(in crate::gpu::native_pass) fn room_open(
+    members: usize, need: Result<usize, Refusal>, snap: Option<RoomSnap>, ready: bool,
+) -> Refusal {
     let Some(snap) = snap.filter(|_| ready) else { return Refusal::Unheld; };
-    if snap.ops_len.saturating_add(ops_need(members)) > defer::RECYCLE_OPS {
-        Refusal::DeferRoomShort
-    } else {
-        Refusal::RoomUnknownP3
+    if !defer::recycle_fits(snap.ops_len, ops_need(members), snap.words_len, need.unwrap_or(0)) {
+        return Refusal::DeferRoomShort;
+    }
+    match need {
+        Ok(_) => Refusal::EmitMissing,
+        Err(reason) => reason,
     }
 }
 
@@ -1391,16 +1398,48 @@ mod tests {
     #[test]
     fn room_open_refuses_before_p3_by_name() {
         let snap = |ops_len| Some(RoomSnap { generation: 1, cb: 5, ops_len, ops_cap: 2 << 20, words_len: 0, words_cap: 0 });
-        assert_eq!(room_open(3, None, true), Refusal::Unheld);
-        assert_eq!(room_open(3, snap(0), false), Refusal::Unheld);
-        assert_eq!(room_open(3, snap(0), true), Refusal::RoomUnknownP3);
-        assert_eq!(room_open(usize::MAX, snap(0), true), Refusal::DeferRoomShort);
+        let unknown = Err(Refusal::RoomUnknownP3);
+        assert_eq!(room_open(3, unknown, None, true), Refusal::Unheld);
+        assert_eq!(room_open(3, unknown, snap(0), false), Refusal::Unheld);
+        assert_eq!(room_open(3, unknown, snap(0), true), Refusal::RoomUnknownP3);
+        assert_eq!(room_open(usize::MAX, unknown, snap(0), true), Refusal::DeferRoomShort);
         let members = 100;
         let edge = defer::RECYCLE_OPS - ops_need(members);
-        assert_eq!(room_open(members, snap(edge), true), Refusal::RoomUnknownP3);
-        assert_eq!(room_open(members, snap(edge + 1), true), Refusal::DeferRoomShort);
+        assert_eq!(room_open(members, unknown, snap(edge), true), Refusal::RoomUnknownP3);
+        assert_eq!(room_open(members, unknown, snap(edge + 1), true), Refusal::DeferRoomShort);
         assert_eq!((ops_need(0), ops_need(3)), (72, 93));
         assert_eq!(words_known(3) - words_known(0), 18);
+    }
+
+    #[test]
+    fn room_open_refuses_by_name_with_the_need() {
+        let snap = |ops_len, words_len| Some(RoomSnap { generation: 1, cb: 5, ops_len, ops_cap: 2 << 20, words_len, words_cap: 0 });
+        let members = 100;
+        let words = 5000;
+        // unheld comes first, whatever the need.
+        assert_eq!(room_open(members, Ok(words), None, true), Refusal::Unheld);
+        assert_eq!(room_open(members, Err(Refusal::StoreMiss), snap(0, 0), false), Refusal::Unheld);
+        // A known need that fits: emit_missing.
+        assert_eq!(room_open(members, Ok(words), snap(0, 0), true), Refusal::EmitMissing);
+        // The ops edge: defer_room_short beats the need's own refusal.
+        let ops_edge = defer::RECYCLE_OPS - ops_need(members);
+        assert_eq!(room_open(members, Ok(words), snap(ops_edge, 0), true), Refusal::EmitMissing);
+        assert_eq!(room_open(members, Ok(words), snap(ops_edge + 1, 0), true), Refusal::DeferRoomShort);
+        assert_eq!(room_open(members, Err(Refusal::StoreMiss), snap(ops_edge + 1, 0), true), Refusal::DeferRoomShort);
+        // The words edge counts only when the need is known: `recycle_fits` is the reserve's own test.
+        let words_edge = (1usize << 24) - words;
+        assert_eq!(room_open(members, Ok(words), snap(0, words_edge), true), Refusal::EmitMissing);
+        assert_eq!(room_open(members, Ok(words), snap(0, words_edge + 1), true), Refusal::DeferRoomShort);
+        assert_eq!(room_open(members, Err(Refusal::StoreMiss), snap(0, words_edge + 1), true), Refusal::StoreMiss);
+        // The edges are `recycle_fits`' edges.
+        assert!(defer::recycle_fits(ops_edge, ops_need(members), words_edge, words));
+        assert!(!defer::recycle_fits(ops_edge + 1, ops_need(members), words_edge, words));
+        assert!(!defer::recycle_fits(ops_edge, ops_need(members), words_edge + 1, words));
+        // The need's own refusal, then (known need) emit_missing.
+        for reason in [Refusal::StoreMiss, Refusal::SgprRoomShort, Refusal::HeaderChanged, Refusal::StoreUnformed] {
+            assert_eq!(room_open(members, Err(reason), snap(0, 0), true), reason);
+        }
+        assert_eq!((Refusal::EmitMissing.name(), Refusal::SgprRoomShort.name()), ("emit_missing", "sgpr_room_short"));
     }
 
     #[test]

@@ -68,7 +68,9 @@ pub(in crate::gpu) fn install(facts: Option<Arc<dyn WriteFacts>>) {
 
 /// The newest submission of `queue` proven complete: 0 without a source.
 pub(super) fn complete_through(queue: u32) -> u64 {
-    FACTS.read().as_ref().map_or(0, |facts| facts.complete_through(queue))
+    // The guard is dropped before the source is called: no lock is held across a call into P3a.
+    let facts = FACTS.read().clone();
+    facts.map_or(0, |facts| facts.complete_through(queue))
 }
 
 #[cfg(test)]

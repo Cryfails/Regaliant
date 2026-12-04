@@ -1045,13 +1045,33 @@ pub(in crate::gpu) fn issue_native<'a>(at: u64, to: u64, worker: bool, command: 
     route
 }
 
-/// C2_WORDS_CMP, old side: whether the draw hook records. Off until the hook lands (C2W.28).
+/// C2_WORDS_CMP, old side: whether the draw hook records (armed by `words_cmp`). One Relaxed load.
 #[inline]
-pub(in crate::gpu) fn words_cmp_on() -> bool { false }
+pub(in crate::gpu) fn words_cmp_on() -> bool { counts::WORDS_CMP_ARMED.load(Relaxed) }
 
-/// C2_WORDS_CMP, old side: the draw hook's record of the member's two stages (C2W.28 fills it).
-pub(in crate::gpu) fn words_cmp_record(_vs: &crate::gpu::shaders::Prepared, _ps: Option<&crate::gpu::shaders::Prepared>, _gpu_words: [bool; 2]) {
-    let _ = draw_key();
+/// C2_WORDS_CMP, old side: the draw hook's record of the member's two stages, keyed by the draw scope's `draw_hint`. It runs
+/// under the packet compare timer (outside B7), allocates nothing and prints nothing: the tables are `counts::words_cmp`.
+/// `gpu_words`: the stage is in `sw_hits`.
+pub(in crate::gpu) fn words_cmp_record(vs: &crate::gpu::shaders::Prepared, ps: Option<&crate::gpu::shaders::Prepared>, gpu_words: [bool; 2]) {
+    let _timer = PacketTimer::start(Phase::PacketCompare, epoch());
+    let Some(key) = draw_key() else {
+        counts::words_cmp::note_no_hint();
+        return;
+    };
+    let vs = words_view(vs, gpu_words[0]);
+    let ps = ps.map(|ps| words_view(ps, gpu_words[1]));
+    counts::words_cmp::record(key, [Some(&vs), ps.as_ref()]);
+}
+
+/// A stage's block layout as the translation sets it (`rdna::translate::load_offsets`, `code_base_offset`) over its SGPR data.
+fn words_view(stage: &crate::gpu::shaders::Prepared, gpu_words: bool) -> counts::words_cmp::View<'_> {
+    let plan = &stage.tr.plan;
+    let mut load_dwords = [0u32; counts::words_cmp::LOADS];
+    for (slot, load) in load_dwords.iter_mut().zip(&plan.loads) { *slot = load.dwords; }
+    counts::words_cmp::View {
+        user_count: stage.user.words().len(), load_dwords, loads: plan.loads.len(),
+        code_base: rdna::translate::code_base_offset(plan) as usize, data: &stage.sgpr_data, gpu_words,
+    }
 }
 
 fn decide_native<'a>(at: u64, to: u64, worker: bool, command: impl Recorder<'a>) -> RuntimeRoute {
@@ -2223,6 +2243,33 @@ mod tests {
         assert_eq!(step(&mut local, &mut port, 0, &bytes[0]), RuntimeRoute::ClaimLost);
         assert_eq!(local.c3.given_back_in_covered, 0);
         let _ = defer::release();
+    }
+
+    fn key_lower(hint: Option<DrawHint>) -> Lower {
+        Lower { at: 1, draw_hint: hint, compared: false, operands: None, initiator: None, decoded: None, preset_epoch: 0, preset_draw: None,
+            bind: [Bind::Absent; 2], configured_depth: None, viewport: None, scissor: None, clip: None, first: false, c3: false, c3_recorded: false }
+    }
+
+    /// C2_WORDS_CMP (old side): the hook's key is the draw scope's hint, read only; outside a scope, or in a legacy walk
+    /// (no hint), there is none. The switch is the one Relaxed flag.
+    #[test]
+    fn c2w_28_the_hook_key_is_the_draw_hint_and_the_switch_is_one_flag() {
+        let _arm = counts::ARM_TEST.lock();
+        assert_eq!(draw_key(), None);
+        let hint = DrawHint { owner: 0xAB, slot: 4, member: 7, serial: 99, epoch: 12, handle: 3 };
+        let previous = LOWER.with(|lower| lower.replace(Some(key_lower(Some(hint)))));
+        assert_eq!(draw_key(), Some((4, 99, 7, 12)));
+        // The read leaves the scope as it was.
+        assert_eq!(LOWER.with(|lower| lower.get().and_then(|lower| lower.draw_hint).map(|hint| hint.member)), Some(7));
+        LOWER.with(|lower| lower.set(Some(key_lower(None))));
+        assert_eq!(draw_key(), None);
+        LOWER.with(|lower| lower.set(previous));
+        counts::words_cmp::arm(false);
+        assert!(!words_cmp_on());
+        counts::words_cmp::arm(true);
+        assert!(words_cmp_on());
+        counts::words_cmp::arm(false);
+        assert!(!words_cmp_on());
     }
 
     /// D1_KEYS: a lookup counts inside a native scope only; the old core's entries only in an armed window; the

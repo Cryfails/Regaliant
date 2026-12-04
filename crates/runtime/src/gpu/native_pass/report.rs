@@ -181,6 +181,7 @@ pub(crate) fn reset() -> Result<(), &'static str> {
     reader_cost::stop();
     super::packet::stop();
     super::direct::counts::arm_keys(false);
+    super::direct::counts::words_cmp::arm(false);
     super::rres_w2::stop();
     super::witness::lower_draw::arm(0);
     EPOCH.store(0, Ordering::Release);
@@ -259,6 +260,8 @@ struct ArmOptions {
     c2w: bool,
     c2_fault: bool,
     c3_stop_trace: bool,
+    /// C2_WORDS_CMP, old side: the draw hook records each member's SGPR words (native_emit=2 only).
+    words_cmp: bool,
     view: Option<u32>,
     oldcore_time: oldcore::Mode,
 }
@@ -286,6 +289,7 @@ impl ArmOptions {
                 "legacy_reads" => options.legacy_reads = true,
                 "witness_b" => options.witness_b = true,
                 "c3_stop_trace" => options.c3_stop_trace = true,
+                "words_cmp" => options.words_cmp = true,
                 "native_emit=2" | "native_emit=4" => {
                     if options.c2w { return Err(USAGE); }
                     options.c2w = true;
@@ -307,6 +311,7 @@ impl ArmOptions {
         if self.refuse_armed && (label != "K" || self.armed_ro_reads) { return Err(USAGE); }
         if self.c2w && (!c3_label(label) || self.legacy_reads) { return Err(USAGE); }
         if self.c2_fault != (label == "F") { return Err(USAGE); }
+        if self.words_cmp && !(self.c2w && !self.c2_fault) { return Err(USAGE); }
         if c3_label(label) && !(self.c2w && self.preset_hook) { return Err(USAGE); }
         if self.c3_stop_trace && (!c3_label(label) || self.site_timers) { return Err(USAGE); }
         self.armed_ro_reads = packet_label(label) && !self.refuse_armed;
@@ -351,6 +356,27 @@ fn s2_c2_census_arm_defaults_off_and_rejects_fault_arm_outside_f() {
     assert!(ArmOptions::parse(["native_emit=4", "preset_hook"]).unwrap().packet_options("N").is_err());
     assert!(ArmOptions::parse(["native_emit=4", "preset_hook"]).unwrap().packet_options("F").unwrap().c2_fault);
     assert!(ArmOptions::parse(["native_emit=2", "preset_hook"]).unwrap().packet_options("U").is_ok());
+}
+
+#[cfg(test)]
+#[test]
+fn c2w_28_words_cmp_defaults_off_and_arms_only_with_native_emit_2() {
+    assert!(!ArmOptions::parse([]).unwrap().words_cmp);
+    for words in [["native_emit=2", "preset_hook", "words_cmp"], ["words_cmp", "preset_hook", "native_emit=2"]] {
+        let options = ArmOptions::parse(words).unwrap();
+        for label in ["N", "U"] {
+            assert!(options.packet_options(label).unwrap().words_cmp, "{label}");
+        }
+        // Not the fault arm, not a label outside N, U and F.
+        assert!(options.packet_options("F").is_err());
+        assert!(options.packet_options("K2").is_err());
+    }
+    assert!(ArmOptions::parse(["native_emit=4", "preset_hook", "words_cmp"]).unwrap().packet_options("F").is_err());
+    assert!(ArmOptions::parse(["preset_hook", "words_cmp"]).unwrap().packet_options("K2").is_err());
+    // The switch changes nothing else about the arm.
+    let with = ArmOptions::parse(["native_emit=2", "preset_hook", "words_cmp"]).unwrap();
+    let without = ArmOptions::parse(["native_emit=2", "preset_hook"]).unwrap();
+    assert_eq!(ArmOptions { words_cmp: false, ..with }, without);
 }
 
 #[cfg(test)]
@@ -529,6 +555,8 @@ fn arm_window<'a>(
     });
     // D1_KEYS: the old core's lookup entries count only in this window (N, U, F).
     super::direct::counts::arm_keys(c3.is_some());
+    // C2_WORDS_CMP (old side): the recorder tables are made here, before the epoch store, and never on the draw path.
+    super::direct::counts::words_cmp::arm(options.words_cmp);
     FIRST.store(0, Ordering::Relaxed);
     LAST.store(0, Ordering::Relaxed);
     if meter_edges {
@@ -613,7 +641,7 @@ pub(super) fn readers_off(finish: impl FnOnce()) {
 }
 
 pub(crate) const USAGE: &str =
-    "usage: npass reset | npass arm <X|A|H|E1|A2|K|K2|K2T|N|U|F|R|TM|T|W|W0|W2|L|A3|P|A4|O1|O2|O3|S> <8|32|128> [seal_order=<0|1>] [cull_join=<0|1>] [lower_draw] [fam2_rows] [draw_sites=<0|1>] [reader_proof=<0|1>] [setters] [preset_hook] [armed_ro_reads|refuse_armed] [site_timers] [legacy_reads] [witness_b] [native_emit=2|4] [c3_stop_trace] [oldcore_time=<match|timed>] [view=<n>] | npass report | npass switch stream_receipts <0|1> | npass fault_shadow <0|1>";
+    "usage: npass reset | npass arm <X|A|H|E1|A2|K|K2|K2T|N|U|F|R|TM|T|W|W0|W2|L|A3|P|A4|O1|O2|O3|S> <8|32|128> [seal_order=<0|1>] [cull_join=<0|1>] [lower_draw] [fam2_rows] [draw_sites=<0|1>] [reader_proof=<0|1>] [setters] [preset_hook] [armed_ro_reads|refuse_armed] [site_timers] [legacy_reads] [witness_b] [native_emit=2|4] [words_cmp] [c3_stop_trace] [oldcore_time=<match|timed>] [view=<n>] | npass report | npass switch stream_receipts <0|1> | npass fault_shadow <0|1>";
 
 fn require_measurement() -> Result<(), &'static str> {
     if flightrec::measurement_owned_by(flightrec::MeasurementOwner::NativePass) {
@@ -884,6 +912,7 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
         let mem = super::memory::report(window.label, window.epoch);
         super::packet::stop();
         super::direct::counts::arm_keys(false);
+        super::direct::counts::words_cmp::arm(false);
         super::rres_w2::stop();
         let packet_tallies_complete = !packet_label(window.label) || super::packet::tallies_complete(window.epoch);
         let mut result = window.render(eligible, entered, closed, packet_tallies_complete);

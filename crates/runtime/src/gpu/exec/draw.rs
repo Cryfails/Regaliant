@@ -3556,6 +3556,8 @@ impl Exec {
         let fwd_g0 = super::super::forward::generation();
         use crate::gpu::native_pass::packet;
         let packet_bindings = packet::lower_active();
+        // (C2_WORDS_CMP, old side: off, this is the one not-taken branch below; `words_cmp` arms it.)
+        let words_cmp = packet_bindings && packet::words_cmp_on();
         // (L2W witness_b, B0: a stage whose sync found nothing in flight is as good as one that
         // waited for the guest word compare; one with words copied on the GPU proves nothing.)
         let packet_b = packet_bindings && packet::witness_b();
@@ -4460,6 +4462,13 @@ impl Exec {
             sw_rings[k] = ring;
             bounds.push(b);
             lap.mark(10 + k.min(1));
+        }
+        // (C2_WORDS_CMP, old side: every CP user-data write of the draw is done and the stages' SGPR blocks are final; the
+        // GPU reads them only when the command buffer runs. Which stages' load words the GPU copies after the draw (`sw_hits`) is
+        // noted with the block. Recorded once, keyed by the draw scope's hint.)
+        if words_cmp {
+            let gpu_words = [0u8, 1].map(|stage| self.sw_hits.iter().any(|hit| hit.stage == stage));
+            packet::words_cmp_record(&vs, ps.as_ref(), gpu_words);
         }
         // (`tune run_guard`: the draw notes its stages' storage writes into the image cache when it
         // ends (below); in a guarded run a helper stops here, nothing recorded yet.)

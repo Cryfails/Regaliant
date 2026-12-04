@@ -197,6 +197,9 @@ thread_local! {
     /// for none).
     static CLAIMED: Cell<[u64; CLAIMS]> = const { Cell::new([0; CLAIMS]) };
     static LISTS: RefCell<[Option<Box<List>>; CLAIMS]> = const { RefCell::new([None, None]) };
+    /// Counts this thread's `claim`s and `release`s. A native reservation
+    /// (`native_reserve`) holds only while its count is the live one.
+    static CLAIM_GEN: Cell<u64> = const { Cell::new(0) };
 }
 
 /// The device as loaded: replays, and commands for buffers this thread did
@@ -237,6 +240,79 @@ pub(in crate::gpu) fn native_room(cb: vk::CommandBuffer, ops: usize, words: usiz
         }
     })
 }
+
+/// The sizes `recycle` keeps a list under. A reservation never takes a list
+/// past them, so it never makes a list unrecyclable.
+pub(in crate::gpu) const RECYCLE_OPS: usize = 1 << 20;
+const RECYCLE_WORDS: usize = 1 << 24;
+
+/// A batch command list's fill at one moment (`native_snapshot`). The
+/// capacities say whether the list has grown since a reservation: while they
+/// are equal, a push within the spare room cannot reallocate.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::gpu) struct RoomSnap {
+    pub generation: u64,
+    pub cb: u64,
+    pub ops_len: usize,
+    pub ops_cap: usize,
+    pub words_len: usize,
+    pub words_cap: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::gpu) enum RoomError {
+    Unheld,
+    Short,
+}
+
+/// The condition `native_room` needs before it can count room at all.
+pub(in crate::gpu) fn native_ready() -> bool {
+    INSTALLED.load(Ordering::Relaxed) && SHADER_OBJECTS.get().is_some()
+}
+
+fn room_snap(list: &List, cb: u64) -> RoomSnap {
+    RoomSnap {
+        generation: CLAIM_GEN.with(Cell::get),
+        cb,
+        ops_len: list.ops.len(),
+        ops_cap: list.ops.capacity(),
+        words_len: list.arena.len(),
+        words_cap: list.arena.capacity(),
+    }
+}
+
+/// Reads the batch command list's fill (slot 0). Changes nothing. None when
+/// this thread has no claim or its list is gone.
+pub(in crate::gpu) fn native_snapshot() -> Option<RoomSnap> {
+    let cb = CLAIMED.with(Cell::get)[0];
+    if cb == 0 {
+        return None;
+    }
+    LISTS.with(|lists| lists.borrow()[0].as_deref().map(|list| room_snap(list, cb)))
+}
+
+/// Makes room for `ops` more commands and `words` more arena words in the
+/// batch command list, once, before the first claim of a native part. The
+/// borrow lasts only for this call. Returns the fill after the reserve.
+pub(in crate::gpu) fn native_reserve(ops: usize, words: usize) -> Result<RoomSnap, RoomError> {
+    let cb = CLAIMED.with(Cell::get)[0];
+    if cb == 0 {
+        return Err(RoomError::Unheld);
+    }
+    LISTS.with(|lists| {
+        let mut lists = lists.borrow_mut();
+        let Some(list) = lists[0].as_deref_mut() else {
+            return Err(RoomError::Unheld);
+        };
+        if list.ops.len().saturating_add(ops) > RECYCLE_OPS || list.arena.len().saturating_add(words) > RECYCLE_WORDS {
+            return Err(RoomError::Short);
+        }
+        list.ops.try_reserve(ops).map_err(|_| RoomError::Short)?;
+        list.arena.try_reserve(words).map_err(|_| RoomError::Short)?;
+        Ok(room_snap(list, cb))
+    })
+}
+
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 /// `DS_RECORD_CHECK=1`: claims of every thread (`ANY`) checked against
 /// the commands sent to the driver.
@@ -404,7 +480,7 @@ fn new_list() -> Box<List> {
 
 /// Keeps a replayed list's memory for the next claim (not a huge one's).
 fn recycle(mut l: Box<List>) {
-    if l.arena.capacity() > 1 << 24 || l.ops.capacity() > 1 << 20 {
+    if l.arena.capacity() > RECYCLE_WORDS || l.ops.capacity() > RECYCLE_OPS {
         return;
     }
     l.ops.clear();
@@ -425,6 +501,7 @@ fn recycle(mut l: Box<List>) {
 /// `abandon` or `flush`.
 pub fn claim(cbs: [vk::CommandBuffer; CLAIMS]) {
     let raw = cbs.map(|c| c.as_raw());
+    CLAIM_GEN.with(|g| g.set(g.get().wrapping_add(1)));
     let old = CLAIMED.with(|c| c.replace(raw));
     if old != [0; CLAIMS] && STATS[S_STALE].fetch_add(1, Ordering::Relaxed) == 0 {
         crate::error!("record_defer: a claim over an unreleased one (its commands are dropped)");
@@ -452,6 +529,7 @@ pub struct Lists([(u64, Option<Box<List>>); CLAIMS]);
 
 /// The lists of this thread's claimed command buffers; the claims end.
 pub fn release() -> Lists {
+    CLAIM_GEN.with(|g| g.set(g.get().wrapping_add(1)));
     let raw = CLAIMED.with(|c| c.replace([0; CLAIMS]));
     if CHECK.load(Ordering::Relaxed) {
         for h in raw.into_iter().filter(|&h| h != 0) {
@@ -1218,4 +1296,92 @@ pub fn status() -> String {
         MERGED_BARRIERS.load(Ordering::Relaxed),
         if CHECK.load(Ordering::Relaxed) { " (checked)" } else { "" }
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CBS: [u64; CLAIMS] = [0x51, 0x52];
+
+    fn claim_test() {
+        claim(CBS.map(vk::CommandBuffer::from_raw));
+    }
+
+    /// The list's data pointers, capacities and lengths.
+    fn shape() -> (usize, usize, usize, usize, usize, usize) {
+        LISTS.with(|l| {
+            let l = l.borrow();
+            let list = l[0].as_ref().unwrap();
+            (list.ops.as_ptr() as usize, list.ops.capacity(), list.ops.len(), list.arena.as_ptr() as usize, list.arena.capacity(), list.arena.len())
+        })
+    }
+
+    #[test]
+    fn native_snapshot_reads_without_changing_the_list() {
+        assert_eq!(native_snapshot(), None);
+        assert_eq!(native_reserve(1, 1), Err(RoomError::Unheld));
+        claim_test();
+        let cb = vk::CommandBuffer::from_raw(CBS[0]);
+        for marker in 0..5 {
+            assert!(checkpoint(cb, marker));
+        }
+        assert!(label_begin(cb, "scope"));
+        let gen_before = CLAIM_GEN.with(Cell::get);
+        let before = shape();
+        let first = native_snapshot().unwrap();
+        let second = native_snapshot().unwrap();
+        assert_eq!(first, second);
+        assert_eq!(shape(), before);
+        assert_eq!(CLAIM_GEN.with(Cell::get), gen_before);
+        assert_eq!((first.cb, first.ops_len, first.ops_cap, first.words_len, first.words_cap), (CBS[0], before.2, before.1, before.5, before.4));
+        // A claim and a release each count once and replay the same commands.
+        let lists = release();
+        assert_eq!(CLAIM_GEN.with(Cell::get), gen_before + 1);
+        assert_eq!(native_snapshot(), None);
+        assert_eq!(lists.0[0].1.as_ref().unwrap().ops.len(), before.2);
+        claim_test();
+        assert_eq!(CLAIM_GEN.with(Cell::get), gen_before + 2);
+        let _ = release();
+    }
+
+    #[test]
+    fn native_reserve_keeps_the_list_from_growing_until_the_room_is_spent() {
+        claim_test();
+        let cb = vk::CommandBuffer::from_raw(CBS[0]);
+        let snap = native_reserve(300, 80).unwrap();
+        assert!(snap.ops_cap - snap.ops_len >= 300 && snap.words_cap - snap.words_len >= 80);
+        assert_eq!(native_snapshot(), Some(snap));
+        let reserved = shape();
+        // Spend every spare word with labels, then every spare op.
+        while shape().5 < snap.words_cap {
+            assert!(shape().2 < snap.ops_cap, "the reservation ran out of ops before words");
+            assert!(label_begin(cb, "a"));
+        }
+        while shape().2 < snap.ops_cap {
+            assert!(checkpoint(cb, 7));
+        }
+        let full = shape();
+        assert_eq!((full.0, full.1, full.3, full.4), (reserved.0, reserved.1, reserved.3, reserved.4));
+        let at_limit = native_snapshot().unwrap();
+        assert_eq!((at_limit.ops_cap, at_limit.words_cap), (snap.ops_cap, snap.words_cap));
+        assert_eq!((at_limit.ops_len, at_limit.words_len), (snap.ops_cap, snap.words_cap));
+        // One more command is past the reservation: the list grows.
+        assert!(checkpoint(cb, 8));
+        let grown = native_snapshot().unwrap();
+        assert_ne!(grown.ops_cap, snap.ops_cap);
+        let _ = release();
+        assert_eq!(native_snapshot(), None);
+    }
+
+    #[test]
+    fn native_reserve_refuses_past_the_recycle_caps_and_without_a_claim() {
+        assert_eq!(native_reserve(0, 0), Err(RoomError::Unheld));
+        claim_test();
+        assert_eq!(native_reserve(RECYCLE_OPS + 1, 0), Err(RoomError::Short));
+        assert_eq!(native_reserve(0, RECYCLE_WORDS + 1), Err(RoomError::Short));
+        assert_eq!(native_reserve(usize::MAX, 0), Err(RoomError::Short));
+        assert_eq!(native_snapshot().map(|s| (s.ops_len, s.words_len)), Some((0, 0)));
+        abandon();
+    }
 }

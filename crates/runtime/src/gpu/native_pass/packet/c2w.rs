@@ -2,7 +2,8 @@
 
 use super::*;
 use crate::gpu::native_pass::direct::counts::{C2Phase, C2Price, C2Prices, C2Summary};
-use crate::gpu::native_pass::direct::{part::{Refusal, RuntimeRoute, Tag}, record::DrawWords};
+use crate::gpu::native_pass::direct::{part::{self, Refusal, RuntimeRoute, Tag}, record::DrawWords};
+use crate::gpu::vk::defer;
 use std::ops::Range;
 
 pub(super) struct Part<'a> {
@@ -35,6 +36,23 @@ impl<'a> Part<'a> {
 
 static RECORDINGS: AtomicU64 = AtomicU64::new(1);
 
+// C2W_ROOM counters, by slot. The first eight add up over recorders, the last two keep the largest.
+const ROOM_PARTS: usize = 0;
+const ROOM_MEMBERS: usize = 1;
+const ROOM_UNHELD: usize = 2;
+const ROOM_SHORT: usize = 3;
+const ROOM_UNKNOWN: usize = 4;
+const ROOM_OPS_SUM: usize = 5;
+const ROOM_RESERVED: usize = 6;
+const ROOM_HELD: usize = 7;
+const ROOM_OPS_MAX: usize = 8;
+const ROOM_WORDS_MAX: usize = 9;
+const ROOM_SUMS: usize = ROOM_OPS_MAX;
+const ROOM_SLOTS: usize = 10;
+
+/// Early closes of a part by reason: parts and old members, at and after the recording start.
+const CLOSE_CELLS: usize = 4;
+
 #[derive(Clone, Copy, Default)]
 struct Row {
     parts: u64,
@@ -48,6 +66,8 @@ pub(super) struct Local {
     recording: u64,
     decision: Option<(Tag, usize, Option<Refusal>, bool)>,
     opening: [Row; Refusal::ALL.len()],
+    room: [u64; ROOM_SLOTS],
+    closing: [[u64; CLOSE_CELLS]; Refusal::ALL.len()],
     price: C2Price,
     pub(super) c3: c3::Local,
 }
@@ -55,7 +75,45 @@ pub(super) struct Local {
 impl Local {
     pub(super) fn new() -> Self {
         Self { recording: RECORDINGS.fetch_add(1, Relaxed), decision: None,
-            opening: [Row::default(); Refusal::ALL.len()], price: C2Price::new(true), c3: Default::default() }
+            opening: [Row::default(); Refusal::ALL.len()], room: [0; ROOM_SLOTS],
+            closing: [[0; CLOSE_CELLS]; Refusal::ALL.len()], price: C2Price::new(true), c3: Default::default() }
+    }
+
+    /// The room decision of a part that reached it: refused by name before P3, with the counts that size it.
+    fn room_decision(&mut self, members: usize) -> Refusal {
+        let ready = defer::native_ready();
+        let snap = if ready { defer::native_snapshot() } else { None };
+        let reason = part::room_open(members, snap, ready);
+        self.note_room(reason, members);
+        reason
+    }
+
+    fn note_room(&mut self, reason: Refusal, members: usize) {
+        let need = part::ops_need(members) as u64;
+        let room = &mut self.room;
+        room[ROOM_PARTS] += 1;
+        room[ROOM_MEMBERS] += members as u64;
+        room[match reason { Refusal::Unheld => ROOM_UNHELD, Refusal::DeferRoomShort => ROOM_SHORT, _ => ROOM_UNKNOWN }] += 1;
+        room[ROOM_OPS_SUM] += need;
+        room[ROOM_OPS_MAX] = room[ROOM_OPS_MAX].max(need);
+        room[ROOM_WORDS_MAX] = room[ROOM_WORDS_MAX].max(part::words_known(members) as u64);
+    }
+
+    /// A reservation was made for a part (P3 and P7 call this; no part reserves before them).
+    #[allow(dead_code)]
+    fn note_reserved(&mut self) { self.room[ROOM_RESERVED] += 1; }
+
+    /// A member's claim passed its hold.
+    #[allow(dead_code)]
+    fn note_held(&mut self) { self.room[ROOM_HELD] += 1; }
+
+    /// A part closed early by `reason` (`Prepared::early_close`), once, with the members left old.
+    #[allow(dead_code)]
+    fn close_early(&mut self, reason: Refusal, start: bool, members_old: u64) {
+        let row = &mut self.closing[reason as usize];
+        let at = 2 * usize::from(start);
+        row[at] += 1;
+        row[at + 1] += members_old;
     }
 
     pub(super) fn recording(&self) -> u64 { self.recording }
@@ -87,6 +145,15 @@ impl Local {
     pub(super) fn fold(&self, totals: &Totals) {
         totals.matched.fetch_add(self.c3.old_entries, Relaxed);
         totals.price.fold(&self.price);
+        for (slot, (total, count)) in totals.room.iter().zip(self.room).enumerate() {
+            if count == 0 { continue; }
+            if slot < ROOM_SUMS { total.fetch_add(count, Relaxed); } else { total.fetch_max(count, Relaxed); }
+        }
+        for (total, row) in totals.closing.iter().zip(self.closing) {
+            for (cell, count) in total.iter().zip(row) {
+                if count != 0 { cell.fetch_add(count, Relaxed); }
+            }
+        }
         for (total, row) in totals.rows.iter().zip(self.opening) {
             if row.members == 0 { continue; }
             for (cell, count) in total[..4].iter().zip([row.parts, row.members, row.start_parts, row.start_members]) {
@@ -99,14 +166,18 @@ impl Local {
 
 pub(super) struct Totals {
     rows: [[AtomicU64; 5]; Refusal::ALL.len()],
+    room: [AtomicU64; ROOM_SLOTS],
+    closing: [[AtomicU64; CLOSE_CELLS]; Refusal::ALL.len()],
     matched: AtomicU64,
     price: C2Prices,
 }
 
 impl Totals {
     pub(super) const fn new() -> Self {
-        Self { rows: [const { [const { AtomicU64::new(0) }; 5] }; Refusal::ALL.len()], matched: AtomicU64::new(0),
-            price: C2Prices::new() }
+        Self { rows: [const { [const { AtomicU64::new(0) }; 5] }; Refusal::ALL.len()],
+            room: [const { AtomicU64::new(0) }; ROOM_SLOTS],
+            closing: [const { [const { AtomicU64::new(0) }; CLOSE_CELLS] }; Refusal::ALL.len()],
+            matched: AtomicU64::new(0), price: C2Prices::new() }
     }
 
     pub(super) fn c3_refusals(&self, out: &mut String, label: &str) -> u64 {
@@ -116,14 +187,28 @@ impl Totals {
                 self.rows[reason as usize].each_ref().map(|cell| cell.load(Relaxed));
             total += parts;
             let name = reason.name();
+            let [closed_parts, closed_old, closed_start_parts, closed_start_old] =
+                self.closing[reason as usize].each_ref().map(|cell| cell.load(Relaxed));
             let guard = matches!(reason, Refusal::Root | Refusal::DepthClip | Refusal::Viewport | Refusal::BiasClamp | Refusal::ShaderControl);
-            for (start, parts, members) in [(0, parts.saturating_sub(start_parts), members.saturating_sub(start_members)), (1, start_parts, start_members)] {
+            for (start, parts, members, closed, old) in [
+                (0, parts.saturating_sub(start_parts), members.saturating_sub(start_members), closed_parts, closed_old),
+                (1, start_parts, start_members, closed_start_parts, closed_start_old),
+            ] {
                 let fault = u8::from(guard && start == 1 && parts != 0);
                 let _ = writeln!(out, "NPASS C3_REFUSED label={label} phase=open reason={name} walks=0 parts={parts} members={members} at_recording_start={start} parts_at_recording_start={} first_rva={first_rva:#x} chunk_state_fault={fault}", parts * start);
-                let _ = writeln!(out, "NPASS C3 label={label} part_closed_early=0 reason={name} at_recording_start={start} parts=0 members_old=0");
+                let _ = writeln!(out, "NPASS C3 label={label} part_closed_early={closed} reason={name} at_recording_start={start} parts={closed} members_old={old}");
             }
         }
         total
+    }
+
+    /// The room decision census. Every part that reached it is refused by name before P3.
+    fn render_room(&self, out: &mut String, label: &str, view: Option<u32>) {
+        let [parts, members, unheld, short, unknown, ops_sum, reserved, held, ops_max, words_max] =
+            self.room.each_ref().map(|cell| cell.load(Relaxed));
+        let closed: u64 = self.closing.iter().map(|row| row[0].load(Relaxed) + row[2].load(Relaxed)).sum();
+        let view = view.map_or_else(|| "unavailable".to_owned(), |view| view.to_string());
+        let _ = writeln!(out, "NPASS C2W_ROOM label={label} view={view} parts={parts} members={members} unheld={unheld} room_short={short} room_unknown_p3={unknown} ops_need_max={ops_max} ops_need_sum={ops_sum} words_known_max={words_max} words_need=unavailable:p3_plan gap_allowance=0 reserved_parts={reserved} held_claims={held} closed_early={closed}");
     }
 
     fn render_c2(&self, out: &mut String, label: &str, price: &C2Summary, hz: u64, pair: f64) {
@@ -159,6 +244,7 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, flips: u6
     use super::super::direct::{counts::default_line, record::LINE_WIDTH_DEFAULT};
     let _ = writeln!(out, "{}", default_line(LINE_WIDTH_DEFAULT));
     render_inputs(out, label, view, totals.matched.load(Relaxed));
+    totals.render_room(out, label, view);
 }
 
 fn report_price_and_smoke(out: &mut String, label: &str, flips: u64, hz: u64, pair: f64, price: &C2Summary,
@@ -210,11 +296,11 @@ pub(in crate::gpu) fn issue_native(at: u64, to: u64, worker: bool, first_command
             local.price.note(C2Phase::Preflight, local.c3.time(1, start));
             return RuntimeRoute::Old;
         }
-        // P7 supplies the old rendering claim and member CAS. Until the
-        // owner can prove protected room, even a readable worker part stays old.
+        // P3 supplies the word need, P7 the claim, SH actions and rendering.
+        // Until both, a readable worker part stays old by name.
         let reason = if !worker { Refusal::MainCp }
             else if part.member(part.ordinals.start).is_none() { Refusal::MemberUnsettled }
-            else { Refusal::Capacity };
+            else { local.room_decision(part.ordinals.len()) };
         local.refuse(&part, reason, worker && first_command);
         local.c3.old_entries += 1;
         local.price.note(C2Phase::Preflight, local.c3.time(1, start));
@@ -280,7 +366,7 @@ mod tests {
             })
         else { panic!("expected prepared part") };
         for member in 0..2 {
-            assert_eq!(ready.issue(TAG, member, DrawWords([1, 1, 0, 0, 0]), &mut local.price, || true,
+            assert_eq!(ready.issue(TAG, member, DrawWords([1, 1, 0, 0, 0]), &mut local.price, |_| Ok(()), || true,
                 |_, _, price| {
                     if member == 0 {
                         price.phase(C2Phase::Bindings, |price| price.phase(C2Phase::State, |_| ()));
@@ -325,7 +411,7 @@ mod tests {
                 Ok((ID, Some(())))
             })
         else { panic!("expected prepared part") };
-        assert_eq!(ready.issue(TAG, 0, DrawWords([1, 1, 0, 0, 0]), &mut price, || true, |_, _, _| ()),
+        assert_eq!(ready.issue(TAG, 0, DrawWords([1, 1, 0, 0, 0]), &mut price, |_| Ok(()), || true, |_, _, _| ()),
             RuntimeRoute::Issued);
         price.given_up();
         price.phase(C2Phase::Close, |_| drop(ready));
@@ -344,5 +430,54 @@ mod tests {
                 assert_eq!(value.parse::<f64>().unwrap(), 0.0, "{kind}: {word}");
             }
         }
+    }
+
+    #[test]
+    fn room_decisions_and_early_closes_print_by_name() {
+        use ash::vk::{self, Handle};
+        let score = c3::Score::new(1, c3::Mode::Native);
+        let mut local = Local::new();
+        for (reason, members) in [(Refusal::Unheld, 3), (Refusal::DeferRoomShort, 5), (Refusal::RoomUnknownP3, 7)] {
+            local.note_room(reason, members);
+        }
+        // Outside a game nothing is installed, so a real decision is refused as unheld.
+        assert_eq!(local.room_decision(4), Refusal::Unheld);
+        local.note_reserved();
+        local.note_held();
+        // A part that issues member 0, then finds its batch changed before member 1's claim.
+        defer::claim([vk::CommandBuffer::from_raw(0x81), vk::CommandBuffer::from_raw(0x82)]);
+        let room = part::Room::reserve(ID, 5, 3, 32).unwrap();
+        let Preflight::Prepared(mut ready) =
+            part::preflight(TAG, FAMILY, 0..3, ID, CLEAR, &mut local.price, |_| Ok((ID, Some(room))))
+        else { panic!("expected prepared part") };
+        let live = |batch| part::Live { identity: Identity { batch, ..ID }, handles: 5, snap: defer::native_snapshot(), words_left: 8 };
+        assert_eq!(ready.issue(TAG, 0, DrawWords([1, 1, 0, 0, 0]), &mut local.price, |r| r.hold(&live(1), 3, 0), || true, |_, _, _| ()),
+            RuntimeRoute::Issued);
+        assert_eq!(ready.issue(TAG, 1, DrawWords([1, 1, 0, 0, 0]), &mut local.price, |r| r.hold(&live(2), 3, 1),
+            || panic!("claimed"), |_, _, _| panic!("emitted")), RuntimeRoute::Old);
+        let reason = ready.early_close().unwrap();
+        assert_eq!(reason, Refusal::RoomBatchChanged);
+        local.close_early(reason, true, 2);
+        let _ = defer::release();
+        score.fold(&local);
+        let mut out = String::new();
+        score.opening.c3_refusals(&mut out, "N");
+        let closed: Vec<_> = out.lines().filter(|line| line.starts_with("NPASS C3 label=N ") && !line.contains("part_closed_early=0 ")).collect();
+        assert_eq!(closed, ["NPASS C3 label=N part_closed_early=1 reason=room_batch_changed at_recording_start=1 parts=1 members_old=2"]);
+        assert!(out.contains("NPASS C3 label=N part_closed_early=0 reason=room_batch_changed at_recording_start=0 parts=0 members_old=0"));
+        assert_eq!(out.lines().filter(|line| line.starts_with("NPASS C3 label=N ")).count(), 2 * Refusal::ALL.len());
+        out.clear();
+        render(&mut out, "N", Some(6), 32, 1.0, Some(&score));
+        let words = part::words_known(7);
+        assert_eq!(row(&out, "NPASS C2W_ROOM "), format!("NPASS C2W_ROOM label=N view=6 parts=4 members=19 unheld=2 room_short=1 room_unknown_p3=1 ops_need_max=121 ops_need_sum={} words_known_max={words} words_need=unavailable:p3_plan gap_allowance=0 reserved_parts=1 held_claims=1 closed_early=1",
+            part::ops_need(3) + part::ops_need(5) + part::ops_need(7) + part::ops_need(4)));
+        // Seven room reasons joined the 81 rows: one row for each reason, and the resolver names.
+        assert_eq!(out.lines().filter(|line| line.starts_with("NPASS C2_REFUSE ")).count(), 88);
+        for name in ["defer_room_short", "room_unknown_p3", "room_batch_changed", "room_cb_changed",
+            "room_rendering_changed", "room_handles_changed", "room_grew"]
+        {
+            assert!(out.contains(&format!("NPASS C2_REFUSE label=N phase=open reason={name} parts=0")), "{name}");
+        }
+        assert!(row(&out, "NPASS C2_REFUSE label=N phase=open reason=defer_capacity ").contains("parts=0 members=0"));
     }
 }

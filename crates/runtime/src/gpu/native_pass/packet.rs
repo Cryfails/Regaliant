@@ -7559,6 +7559,11 @@ mod tests {
                     }
                     let _ = compare_draw(DrawEvidence::cached(None));
                 }
+                // Unarmed prints no room row; armed prints one. Neither changes the lines below.
+                let mut room = String::new();
+                let score = c3::WINDOW.read().clone();
+                render_c2w(&mut room, "K2", Some(6), 32, 0.0, score.as_deref());
+                assert_eq!(room.lines().filter(|line| line.starts_with("NPASS C2W_ROOM ")).count(), usize::from(armed), "{room}");
                 f.report("K2").lines().filter(|line| {
                     line.starts_with("NPASS PACKET_REACH ") || line.starts_with("NPASS PACKET_PART ")
                 }).map(str::to_owned).collect::<Vec<_>>()

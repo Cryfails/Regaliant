@@ -840,6 +840,7 @@ struct ParRun {
     end: u64,
     next: usize,
     run: Arc<super::par::Run>,
+    c3_handoff: Option<super::native_pass::packet::C3Handoff>,
     /// How long the main command processor waited for the workers so far.
     waited_ns: u64,
     /// The run holds flushes or cache actions (`par_event`): later CP
@@ -6622,6 +6623,7 @@ impl Cp {
         run.native_origin = super::native_pass::span::current_origin();
         // par_plan bounds every chunk by this fetch's command buffer end.
         run.packet_origin = super::native_pass::packet::current_origin();
+        let c3_handoff = run.packet_origin.as_ref().and_then(super::native_pass::packet::WorkerCapture::c3_handoff);
         run.firsts = firsts;
         run.n = n;
         run.timed = true;
@@ -6788,7 +6790,7 @@ impl Cp {
         } else {
             None
         };
-        self.par = Some(ParRun { starts, end: run_end, next: 0, run, waited_ns: 0, sync, sig, writes: Default::default(), end_state, end_unknown, buf, sub: self.sub_index, held: held_run, unheld: None, gated: gating != 0, ev_prefix: None, cen, guard_stopped: false, guard_counted: false });
+        self.par = Some(ParRun { starts, end: run_end, next: 0, run, c3_handoff, waited_ns: 0, sync, sig, writes: Default::default(), end_state, end_unknown, buf, sub: self.sub_index, held: held_run, unheld: None, gated: gating != 0, ev_prefix: None, cen, guard_stopped: false, guard_counted: false });
         if ph {
             super::flightrec::count(super::flightrec::C_SPLIT);
         }
@@ -6806,11 +6808,9 @@ impl Cp {
         if self.main_gfx && super::flightrec::phases() != 0 {
             super::flightrec::phase(super::flightrec::PH_COLLECT);
         }
-        if let Some(origin) = self.par.as_ref().and_then(|p| p.run.packet_origin.as_ref()) {
-            origin.handoff_c3();
-        }
-        if self.par.as_ref().is_some_and(|p| p.held) {
-            return self.held_collect();
+        if let Some(par) = &self.par {
+            if let Some(handoff) = &par.c3_handoff { handoff.fold(); }
+            if par.held { return self.held_collect(); }
         }
         // (Its own part of the run ends here.)
         self.fe2_set_run(0, 0);
@@ -13693,6 +13693,13 @@ impl Cp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_pass_c3_collect_does_not_look_up_the_packet_origin() {
+        let (_, collect) = include_str!("cp.rs").split_once("    fn par_collect(&mut self) -> u64 {").unwrap();
+        assert!(!collect.lines().take_while(|line| *line != "    }").any(|line| line.contains("packet_origin")),
+            "an ordinary collect must use the handoff selected at run dispatch");
+    }
 
     #[test]
     fn native_pass_c3_sh_writes_survive_split_and_export_snapshots() {

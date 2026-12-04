@@ -3515,12 +3515,18 @@ pub(in crate::gpu) struct WorkerCapture(Option<Origin>);
 impl WorkerCapture {
     pub(in crate::gpu) fn has_batch(&self) -> bool { self.0.is_some() }
 
-    pub(in crate::gpu) fn handoff_c3(&self) {
-        let Some(origin) = &self.0 else { return; };
-        let Some(score) = &origin.batch.c3 else { return; };
+    pub(in crate::gpu) fn c3_handoff(&self) -> Option<C3Handoff> {
+        Some(C3Handoff(Arc::clone(self.0.as_ref()?.batch.c3.as_ref()?)))
+    }
+}
+
+pub(in crate::gpu) struct C3Handoff(Arc<c3::Score>);
+
+impl C3Handoff {
+    pub(in crate::gpu) fn fold(&self) {
         CURRENT.with_borrow_mut(|current| {
             if let Some(local) = current.c2w.take() {
-                score.fold(&local);
+                self.0.fold(&local);
             }
         });
     }

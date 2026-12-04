@@ -2,11 +2,11 @@
 //! old submission origin. Recording only takes ownership of prebuilt links.
 use std::cell::{Cell, RefCell, UnsafeCell};
 use std::fmt::Write;
-use std::sync::Arc;
 use std::sync::atomic::{
     AtomicBool, AtomicU8, AtomicU64,
     Ordering::{AcqRel, Acquire, Relaxed, Release},
 };
+use std::sync::{Arc, OnceLock};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[repr(u8)]
@@ -77,6 +77,8 @@ pub(super) struct Counters {
     link_peak: AtomicU64,
     unpublished_origins: AtomicU64,
     pending_links: AtomicU64,
+    lookup_armed: AtomicBool,
+    lookup_walks: parking_lot::Mutex<Vec<Arc<LookupWalk>>>,
     rows: [Rows; PATH_THREAD],
 }
 
@@ -135,6 +137,7 @@ pub(super) fn arm(epoch: u64, mode: Mode, meter_price: bool, counters: Option<&A
     }
     CUT_ARMED.store(meter_price, Release);
     if let Some(counters) = counters {
+        counters.lookup_armed.store(FAIL.load(Relaxed), Relaxed);
         *PUBLISHED.write() = Some((epoch, Arc::clone(counters)));
         ACTIVE.store((epoch << 2) | mode as u64, Release);
         super::span::GATE.fetch_or(super::span::OLDCORE_WALKS, Release);
@@ -206,11 +209,35 @@ impl Issue {
         }
     }
 }
+#[derive(Clone, Copy)]
+pub(super) struct LookupSource {
+    pub submission: u64,
+    pub ordinal: u32,
+    pub saved_gen: u64,
+}
+
+const LOOKUP_MARKING: u8 = 1;
+const LOOKUP_REFUSED: u8 = 2;
+const LOOKUP_MATCHED: u8 = 3;
+
+#[derive(Default)]
+struct LookupIssue {
+    at: u64,
+    seen_gen: AtomicU64,
+    state: AtomicU8,
+}
+
+struct LookupWalk {
+    source: OnceLock<LookupSource>,
+    issues: Box<[LookupIssue]>,
+}
+
 pub(super) struct Issues {
     counters: Arc<Counters>,
     epoch: u64,
     sample: usize,
     issues: Box<[Issue]>,
+    lookup: Option<Arc<LookupWalk>>,
 }
 impl Issues {
     pub(super) fn new(
@@ -222,7 +249,7 @@ impl Issues {
         counters
             .issue_peak
             .fetch_max(addresses.len() as u64, Relaxed);
-        let issues = addresses
+        let issues: Box<[_]> = addresses
             .map(|at| Issue {
                 at,
                 attempted: AtomicBool::new(false),
@@ -231,15 +258,54 @@ impl Issues {
                 links: std::array::from_fn(|_| Link::new()),
             })
             .collect();
+        // Keep only the diagnostic data alive through the cut, even after the walk retires.
+        // The tables are allocated at walk close, before any lookup runs.
+        let lookup = counters.lookup_armed.load(Relaxed).then(|| {
+            let walk = Arc::new(LookupWalk {
+                source: OnceLock::new(),
+                issues: issues
+                    .iter()
+                    .map(|issue| LookupIssue {
+                        at: issue.at,
+                        ..Default::default()
+                    })
+                    .collect(),
+            });
+            counters.lookup_walks.lock().push(Arc::clone(&walk));
+            walk
+        });
         Arc::new(Self {
             counters,
             epoch,
             sample,
             issues,
+            lookup,
         })
     }
     pub(super) fn find(&self, at: u64) -> Option<usize> {
         self.issues.binary_search_by_key(&at, |item| item.at).ok()
+    }
+
+    pub(super) fn lookup_armed(&self) -> bool {
+        self.lookup.is_some()
+    }
+
+    pub(super) fn note_map_refusal(&self, at: u64, source: LookupSource, seen_gen: u64) {
+        let Some(walk) = &self.lookup else { return };
+        let Some(index) = self.find(at) else { return };
+        let issue = &walk.issues[index];
+        if issue
+            .state
+            .compare_exchange(0, LOOKUP_MARKING, Relaxed, Relaxed)
+            .is_ok()
+        {
+            walk.source.get_or_init(|| source);
+            issue.seen_gen.store(seen_gen, Relaxed);
+            // A successful lookup can clear the mark while the refusal is being recorded.
+            let _ = issue
+                .state
+                .compare_exchange(LOOKUP_MARKING, LOOKUP_REFUSED, Release, Relaxed);
+        }
     }
 }
 
@@ -367,6 +433,9 @@ fn find(at: u64, main: bool, flags: u64, retry: Option<&Retry>) -> Option<Attemp
         let item = &issues.issues[index];
         let prior = item.attempted.swap(true, Relaxed);
         if !prior {
+            if let Some(walk) = &issues.lookup {
+                walk.issues[index].state.store(LOOKUP_MATCHED, Release);
+            }
             issues.counters.matched.fetch_add(1, Relaxed);
         }
         Some(Attempt {
@@ -717,13 +786,18 @@ pub(super) fn render(
     let load = |a: &AtomicU64| a.load(Relaxed);
     let unpublished_origins = counters.unpublished_origins.load(Acquire);
     let pending_links = counters.pending_links.load(Acquire);
-    let captured = load(&counters.captured);
-    let matched = load(&counters.matched);
+    let lookup = fail.then(|| lookup_cut(counters));
+    let recorded_matches = load(&counters.matched);
+    let (captured, matched) = lookup.as_ref().map_or_else(
+        || (load(&counters.captured), recorded_matches),
+        |cut| (cut.captured, cut.matched),
+    );
     let unmatched = captured.saturating_sub(matched);
     let issue_drops = load(&counters.issue_drops);
     let link_drops = load(&counters.link_drops);
     let credited = counters.rows.each_ref().map(|row| load(&row.members));
     let pairs = if captured == matched
+        && matched == recorded_matches
         && matched == credited.iter().sum::<u64>()
         && issue_drops == 0
         && link_drops == 0
@@ -848,6 +922,9 @@ pub(super) fn render(
         out,
         "NPASS OLDCORE_CUT label={label} view={view} unpublished_origins={unpublished_origins} pending_links={pending_links}"
     );
+    if let Some(cut) = lookup {
+        cut.render(out, label, &view, unmatched);
+    }
     if mode == Mode::Timed {
         let [full, repeat, append, unknown] = paths;
         let total = paths.iter().sum::<f64>();
@@ -877,6 +954,64 @@ pub(super) fn render(
         let _ = writeln!(
             out,
             "NPASS OLDCORE_FAIL label={label} view={view} thread=main not_stopped={not_stopped} buffer_end={buffer_end} reads_own_writes={reads_own_writes} storage_image={storage_image} other={other} in_stretch={in_stretch}"
+        );
+    }
+}
+
+#[derive(Default)]
+struct LookupCut {
+    captured: u64,
+    matched: u64,
+    map_only_still_unmatched: u64,
+    affected_walks: u64,
+    example: Option<(LookupSource, u64, u64)>,
+}
+
+fn lookup_cut(counters: &Counters) -> LookupCut {
+    let walks = counters.lookup_walks.lock();
+    let mut cut = LookupCut {
+        captured: counters.captured.load(Relaxed),
+        ..LookupCut::default()
+    };
+    for walk in walks.iter() {
+        let mut affected = false;
+        for issue in &walk.issues {
+            // Read each issue once so a late match moves it between the two counts.
+            match issue.state.load(Acquire) {
+                LOOKUP_MATCHED => cut.matched += 1,
+                LOOKUP_REFUSED => {
+                    cut.map_only_still_unmatched += 1;
+                    affected = true;
+                    if cut.example.is_none() {
+                        cut.example = walk.source.get().map(|source| {
+                            (*source, issue.at, issue.seen_gen.load(Relaxed))
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        cut.affected_walks += u64::from(affected);
+    }
+    cut
+}
+
+impl LookupCut {
+    fn render(self, out: &mut String, label: &str, view: &str, unmatched: u64) {
+        let Self { map_only_still_unmatched, affected_walks, example, .. } = self;
+        let example = example.map_or_else(
+            || "none".to_owned(),
+            |(source, at, seen_gen)| {
+                format!(
+                    "{}:{}:{at:#x}:{}:{seen_gen}",
+                    source.submission, source.ordinal, source.saved_gen
+                )
+            },
+        );
+        let remaining = unmatched.saturating_sub(map_only_still_unmatched);
+        let _ = writeln!(
+            out,
+            "NPASS OLDCORE_LOOKUP label={label} view={view} unmatched={unmatched} map_only_still_unmatched={map_only_still_unmatched} affected_walks={affected_walks} remaining={remaining} example={example}"
         );
     }
 }
@@ -1372,6 +1507,79 @@ mod tests {
     }
 
     #[test]
+    fn oldcore_lookup_counts_distinct_refusals_and_clears_matches() {
+        if !in_isolated_process(concat!(
+            module_path!(),
+            "::oldcore_lookup_counts_distinct_refusals_and_clears_matches"
+        )) {
+            return;
+        }
+        crate::gpu::native_pass::install_ready(None);
+        crate::hle::kernel::time::init();
+        use crate::mem::MAP_GEN;
+
+        let epoch = 640;
+        let counters = Arc::new(Counters::default());
+        arm_fail(true);
+        arm(epoch, Mode::Timed, false, Some(&counters));
+        let saved = MAP_GEN.load(Acquire);
+        let origin = span::oldcore_fixture_walk(epoch, &[0x1000, 0x1040], 0, counters.clone());
+        let other = span::oldcore_fixture_origin(epoch, 0x2000, 0, counters.clone());
+        for _ in 0..4 {
+            counters.issued();
+        }
+        let record = |origin: &span::Invocation, at| {
+            let _guard = span::OriginGuard::worker(origin);
+            let mut batch = None;
+            packet(DRAW_INDEX_INDIRECT, 4, at, true, || {
+                witness::Batch::record_old(&mut batch, Path::Full);
+            });
+            batch
+        };
+        let assert_lookup = |unmatched, marked, walks, remaining, example: &str| {
+            let out = retry_fixture_report(&counters, true);
+            let cut = out
+                .lines()
+                .skip_while(|line| !line.starts_with("NPASS OLDCORE_CUT "))
+                .nth(1);
+            let expected = format!(
+                "NPASS OLDCORE_LOOKUP label=T view=1 unmatched={unmatched} map_only_still_unmatched={marked} affected_walks={walks} remaining={remaining} example={example}"
+            );
+            assert_eq!(cut, Some(expected.as_str()));
+        };
+
+        MAP_GEN.store(saved + 1, Release);
+        let (_, allocations) = count_allocations(|| {
+            assert!(record(&origin, 0x1000).is_none());
+            assert!(record(&origin, 0x1000).is_none());
+            assert!(record(&origin, 0x1020).is_none()); // In range, with no exact issue.
+        });
+        assert_eq!(allocations, 0);
+        MAP_GEN.store(saved + 2, Release);
+        assert!(record(&origin, 0x1040).is_none());
+        assert!(record(&other, 0x2000).is_none());
+        assert_lookup(4, 3, 2, 1, &format!("1:0:0x1000:{saved}:{}", saved + 1));
+
+        MAP_GEN.store(saved, Release);
+        record(&origin, 0x1000)
+            .unwrap()
+            .settle(witness::BatchDisposition::Submitted);
+        assert_lookup(3, 2, 2, 1, &format!("1:0:0x1040:{saved}:{}", saved + 2));
+        record(&origin, 0x1040)
+            .unwrap()
+            .settle(witness::BatchDisposition::Submitted);
+        drop(origin);
+        assert_lookup(2, 1, 1, 1, &format!("1:0:0x2000:{saved}:{}", saved + 2));
+        record(&other, 0x2000)
+            .unwrap()
+            .settle(witness::BatchDisposition::Submitted);
+        MAP_GEN.store(saved + 2, Release);
+        assert!(record(&other, 0x2000).is_none());
+        assert_lookup(1, 0, 0, 1, "none");
+        stop();
+    }
+
+    #[test]
     fn oldcore_render_rows_are_unchanged_by_the_fail_diag() {
         if !in_isolated_process(concat!(
             module_path!(),
@@ -1399,10 +1607,22 @@ mod tests {
         );
 
         let clean = [(false, Some(Path::Full), Some((None, false)))];
-        let (_, clean_off) = render_fixture(603, &clean, false);
-        let (_, clean_on) = render_fixture(604, &clean, true);
-        let (rows, _) = clean_on.split_once("NPASS OLDCORE_FAIL ").unwrap();
+        let (clean_off_meter, clean_off) = render_fixture(603, &clean, false);
+        let (clean_on_meter, clean_on) = render_fixture(604, &clean, true);
+        let without_lookup = |report: &str| {
+            report
+                .split_inclusive('\n')
+                .filter(|line| !line.starts_with("NPASS OLDCORE_LOOKUP "))
+                .collect::<String>()
+        };
+        let clean_rows = without_lookup(&clean_on);
+        let (rows, _) = clean_rows.split_once("NPASS OLDCORE_FAIL ").unwrap();
         assert_eq!(rows, clean_off);
+        assert!(clean_on.contains("NPASS OLDCORE_LOOKUP label=TM view=1 unmatched=0 map_only_still_unmatched=0 affected_walks=0 remaining=0 example=none"));
+        assert!(!clean_off.contains("OLDCORE_LOOKUP"));
+        let timed_on = without_lookup(&retry_fixture_report(&clean_on_meter, true));
+        let (timed_rows, _) = timed_on.split_once("NPASS OLDCORE_FAIL ").unwrap();
+        assert_eq!(timed_rows, retry_fixture_report(&clean_off_meter, false));
         // Captured from the same no-stop fixture at 9b78bbde.
         assert_eq!(
             (clean_off.len(), render_hash(&clean_off)),
@@ -1412,7 +1632,7 @@ mod tests {
             " members=1 members_worker=1 members_main=0 unmatched=0 replays=0 failed_attempts=0 "
         ));
 
-        // Armed, only the extra row appears. Every other row stays byte-equal.
+        // The diagnostic rows leave the existing rows byte-equal.
         let attempts: [Planned; 8] = [
             (true, None, Some((Some("buffer end"), true))),
             (true, None, Some((Some("reads own writes"), false))),
@@ -1426,6 +1646,7 @@ mod tests {
         let (_, off) = render_fixture(601, &attempts, false);
         let (counters, on) = render_fixture(602, &attempts, true);
         assert!(!off.contains("OLDCORE_FAIL"));
+        let on = without_lookup(&on);
         let (rest, row): (Vec<_>, Vec<_>) = on.lines().partition(|l| !l.contains("OLDCORE_FAIL"));
         let rest = rest.into_iter().map(|l| format!("{l}
 ")).collect::<String>();

@@ -1027,14 +1027,13 @@ fn thread_shard(state: &Capture) -> Option<usize> {
 impl CaptureScope {
     pub(in crate::gpu) fn for_draw(at: u64, regs: &impl crate::gpu::shaders::RegRead) -> Option<Self> {
         use crate::gpu::native_pass::packet;
-        let ((section, draw_index), color_count) = packet::current_capture_origin(at)?;
+        let ((section, draw_index), color_count, preset) = packet::current_capture_origin(at)?;
         let flight = Capture::enter()?;
         if flight.0.misses_only { return None; }
         let shard = thread_shard(flight.0)?;
         let witness = crate::gpu::shaders::early_ok_witness(regs);
-        // The one place that supplies the preset. When current_capture_origin returns the walk's
-        // 32 preset bytes as a third element, pass them here: scope_writes(preset.as_ref()).
-        let writes = scope_writes(None);
+        // The one place that supplies the preset: the walk's own 32 preset bytes, if it read them.
+        let writes = scope_writes(preset.as_ref());
         Some(Self::open_with(flight, shard, Family(section, draw_index), color_count, Some(witness), writes))
     }
 

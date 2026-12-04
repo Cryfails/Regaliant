@@ -2,7 +2,7 @@
 //! rule the Exec source applies is a free function tested on its own.
 use super::*;
 use crate::gpu::native_pass::direct::count_allocations;
-use crate::hle::libs::agc_cmd::op;
+use crate::hle::libs::agc_cmd::{op, DS_MAGIC};
 use super::super::SpanMarks;
 
 const FULL: [GuestRange; 1] = [(0x1000, 0x40)];
@@ -11,15 +11,15 @@ fn reads() -> Reads<'static> {
     Reads { full: &FULL, uncovered: &FULL }
 }
 
-fn epoch_at(done: u64, cp: &RangeLog) -> Epoch {
-    let mut e = Epoch::take_with(OwnFacts { executor: 7, batch: 3, last_seq: 11, own_gen: 5, ev: 0, run_writes: 0 }, cp);
+fn epoch_at(done: u64, cp: &RangeLog) -> ExecEpoch {
+    let mut e = ExecEpoch::take_with(OwnFacts { executor: 7, batch: 3, last_seq: 11, own_gen: 5, ev: 0, run_writes: 0 }, cp);
     e.done = done;
     e.next_seq = done + 1;
     e.map_gen = 99;
     e
 }
 
-fn epoch() -> Epoch {
+fn epoch() -> ExecEpoch {
     static MARKS: SpanMarks = SpanMarks::new();
     static LOG: RangeLog = RangeLog::new(&MARKS);
     epoch_at(10, &LOG)
@@ -63,6 +63,16 @@ fn table() -> [Unknown; N] {
     ]
 }
 
+/// A type-3 header of `opcode` with `payload` dwords after it.
+fn t3(opcode: u32, payload: u32) -> u32 {
+    (3 << 30) | (((payload - 1) & 0x3FFF) << 16) | (opcode << 8)
+}
+
+/// A plain type-3 packet at `at`, first payload dword 0.
+fn pk(at: u64, opcode: u32) -> SpanPacket {
+    SpanPacket { at, header: t3(opcode, 2), first: 0 }
+}
+
 fn bit(i: usize) -> u32 {
     1 << i
 }
@@ -80,10 +90,17 @@ impl Fixture {
 }
 
 impl SettleSource for Fixture {
+    type Epoch = ExecEpoch;
+    fn take_epoch(&self) -> ExecEpoch {
+        epoch()
+    }
+    fn facts(&self, e: &ExecEpoch) -> EpochFacts {
+        e.facts()
+    }
     fn clock(&self) -> (u64, u64) {
         (12, 40)
     }
-    fn foreign(&self, _: &Epoch) -> bool {
+    fn foreign(&self, _: &ExecEpoch) -> bool {
         self.on(0)
     }
     fn recorder2(&self) -> bool {
@@ -95,7 +112,7 @@ impl SettleSource for Fixture {
     fn config(&self) -> Option<&'static str> {
         (3..=6).find(|&i| self.on(i)).map(|i| CONFIGS[i - 3])
     }
-    fn map_moved(&self, _: &Epoch) -> bool {
+    fn map_moved(&self, _: &ExecEpoch) -> bool {
         self.on(7)
     }
     fn held_page(&self, _: &[GuestRange]) -> bool {
@@ -154,7 +171,7 @@ impl SettleSource for Fixture {
     fn native_writer(&self) -> bool {
         self.on(23)
     }
-    fn moved(&self, which: Moved, _: &Epoch, _: &[GuestRange]) -> Result<bool, &'static str> {
+    fn moved(&self, which: Moved, _: &ExecEpoch, _: &[GuestRange]) -> Result<bool, &'static str> {
         let i = 24 + SOURCES.iter().position(|s| *s == which.token()).unwrap();
         Ok(self.on(i))
     }
@@ -188,10 +205,17 @@ impl Model<'_> {
 }
 
 impl SettleSource for Model<'_> {
+    type Epoch = ExecEpoch;
+    fn take_epoch(&self) -> ExecEpoch {
+        epoch()
+    }
+    fn facts(&self, e: &ExecEpoch) -> EpochFacts {
+        e.facts()
+    }
     fn clock(&self) -> (u64, u64) {
         (self.done, self.done + 1)
     }
-    fn foreign(&self, _: &Epoch) -> bool {
+    fn foreign(&self, _: &ExecEpoch) -> bool {
         false
     }
     fn recorder2(&self) -> bool {
@@ -203,7 +227,7 @@ impl SettleSource for Model<'_> {
     fn config(&self) -> Option<&'static str> {
         None
     }
-    fn map_moved(&self, _: &Epoch) -> bool {
+    fn map_moved(&self, _: &ExecEpoch) -> bool {
         false
     }
     fn held_page(&self, _: &[GuestRange]) -> bool {
@@ -242,7 +266,7 @@ impl SettleSource for Model<'_> {
     fn native_writer(&self) -> bool {
         false
     }
-    fn moved(&self, which: Moved, e: &Epoch, r: &[GuestRange]) -> Result<bool, &'static str> {
+    fn moved(&self, which: Moved, e: &ExecEpoch, r: &[GuestRange]) -> Result<bool, &'static str> {
         Ok(which == Moved::Completed && self.hits(r, e.done).is_some())
     }
 }
@@ -317,8 +341,8 @@ cause!(settle_refuses_after_epoch_run_writes, 29);
 fn settle_all_clean_is_proven_with_the_fixtures_fields() {
     let e = epoch();
     assert_eq!(ask(0), Settled::Proven(Proof { executor: 7, batch: 3, epoch_done: 10, done: 12, next_seq: 40, map_gen: e.map_gen, span_packets: 0 }));
-    let span = [(0x2000, op::SET_SH_REG), (0x2010, op::DRAW_INDEX_INDIRECT), (0x2024, op::NOP)];
-    let got = settle(&Fixture { dirty: 0 }, reads(), Span::Packets(&span), &e);
+    let span = [pk(0x2000, op::SET_SH_REG), pk(0x2010, op::DRAW_INDEX_INDIRECT), pk(0x2024, op::NOP)];
+    let got = settle(&Fixture { dirty: 0 }, reads(), Span::Packets { packets: &span, members: &[0x2010] }, &e);
     assert!(matches!(got, Settled::Proven(Proof { span_packets: 3, .. })), "{got:?}");
 }
 
@@ -394,28 +418,99 @@ fn settle_range_check_refuses_uncovered_words_outside_full() {
 fn span_class_clean_is_only_the_allowlist() {
     let clean = [op::SET_CONTEXT_REG, op::SET_SH_REG, op::SET_UCONFIG_REG, op::NOP, op::CONTEXT_CONTROL, op::DRAW_INDEX_INDIRECT];
     for opcode in 0..=0xFFu32 {
+        // The packet sits at a listed member position, so a DRAW is allowed here.
         let want = if clean.contains(&opcode) { SpanClass::Clean } else { SpanClass::Writer };
-        assert_eq!(span_class(opcode), want, "opcode {opcode:#x}");
+        assert_eq!(span_class(&pk(0x10, opcode), &[0x10]), want, "opcode {opcode:#x}");
+        // With no member listed, a draw is a writer and nothing else changes.
+        let want = if clean.contains(&opcode) && opcode != op::DRAW_INDEX_INDIRECT { SpanClass::Clean } else { SpanClass::Writer };
+        assert_eq!(span_class(&pk(0x10, opcode), &[]), want, "opcode {opcode:#x} without a member");
     }
-    for opcode in [0x100, PRIVATE_NOP, u32::MAX] {
-        assert_eq!(span_class(opcode), SpanClass::Writer, "{opcode:#x}");
-    }
+    // The compute bit (bit 1) is not a predicate.
+    let compute = SpanPacket { at: 0, header: t3(op::SET_SH_REG, 2) | 2, first: 0 };
+    assert_eq!(span_class(&compute, &[]), SpanClass::Clean);
 }
 
 #[test]
 fn settle_refuses_a_span_writer_at_its_packet() {
     let e = epoch();
     let src = Fixture { dirty: 0 };
-    for opcode in [op::WRITE_DATA, op::WAIT_REG_MEM, op::DISPATCH_DIRECT, op::INDIRECT_BUFFER, op::RELEASE_MEM, op::DMA_DATA, op::COND_EXEC, PRIVATE_NOP, 0xFE] {
-        let span = [(0x3000, op::SET_SH_REG), (0x3010, op::DRAW_INDEX_INDIRECT), (0x3024, opcode), (0x3040, op::NOP)];
-        assert_eq!(settle(&src, reads(), Span::Packets(&span), &e), Settled::Unknown(Unknown::InSpanWriter { at: 0x3024, opcode }), "{opcode:#x}");
+    for opcode in [op::WRITE_DATA, op::WAIT_REG_MEM, op::DISPATCH_DIRECT, op::INDIRECT_BUFFER, op::RELEASE_MEM, op::DMA_DATA, op::COND_EXEC, 0xFE] {
+        let span = [pk(0x3000, op::SET_SH_REG), pk(0x3010, op::DRAW_INDEX_INDIRECT), pk(0x3024, opcode), pk(0x3040, op::NOP)];
+        let got = settle(&src, reads(), Span::Packets { packets: &span, members: &[0x3010] }, &e);
+        assert_eq!(got, Settled::Unknown(Unknown::InSpanWriter { at: 0x3024, opcode }), "{opcode:#x}");
     }
     assert_eq!(settle(&src, reads(), Span::Unread, &e), Settled::Unknown(Unknown::SpanUnread));
     // The walk comes after the executor checks and before the writer checks.
-    let span = [(0x3000, op::WRITE_DATA)];
-    assert_eq!(settle(&Fixture { dirty: bit(7) }, reads(), Span::Packets(&span), &e), Settled::Unknown(Unknown::MapMoved));
-    assert_eq!(settle(&Fixture { dirty: bit(8) }, reads(), Span::Packets(&span), &e), Settled::Unknown(Unknown::InSpanWriter { at: 0x3000, opcode: op::WRITE_DATA }));
+    let span = [pk(0x3000, op::WRITE_DATA)];
+    let span = Span::Packets { packets: &span, members: &[] };
+    assert_eq!(settle(&Fixture { dirty: bit(7) }, reads(), span, &e), Settled::Unknown(Unknown::MapMoved));
+    assert_eq!(settle(&Fixture { dirty: bit(8) }, reads(), span, &e), Settled::Unknown(Unknown::InSpanWriter { at: 0x3000, opcode: op::WRITE_DATA }));
     assert_eq!(settle(&Fixture { dirty: bit(8) }, reads(), Span::Unread, &e), Settled::Unknown(Unknown::SpanUnread));
+}
+
+/// RRES.29.2 (1): a draw that is not a listed member is a writer, wherever it sits in the span.
+#[test]
+fn settle_refuses_a_draw_that_is_not_a_member() {
+    let e = epoch();
+    let src = Fixture { dirty: 0 };
+    let span = [pk(0x3000, op::SET_SH_REG), pk(0x3010, op::DRAW_INDEX_INDIRECT), pk(0x3030, op::DRAW_INDEX_INDIRECT), pk(0x3050, op::NOP)];
+    let got = settle(&src, reads(), Span::Packets { packets: &span, members: &[0x3010] }, &e);
+    assert_eq!(got, Settled::Unknown(Unknown::InSpanWriter { at: 0x3030, opcode: op::DRAW_INDEX_INDIRECT }));
+    // The first draw is a non-member when the list names another position; with no members, any draw refuses.
+    let got = settle(&src, reads(), Span::Packets { packets: &span, members: &[0x3030] }, &e);
+    assert_eq!(got, Settled::Unknown(Unknown::InSpanWriter { at: 0x3010, opcode: op::DRAW_INDEX_INDIRECT }));
+    let got = settle(&src, reads(), Span::Packets { packets: &span, members: &[] }, &e);
+    assert_eq!(got, Settled::Unknown(Unknown::InSpanWriter { at: 0x3010, opcode: op::DRAW_INDEX_INDIRECT }));
+    // Every listed member: Proven. Another draw opcode is never a member.
+    let got = settle(&src, reads(), Span::Packets { packets: &span, members: &[0x3010, 0x3030] }, &e);
+    assert!(matches!(got, Settled::Proven(Proof { span_packets: 4, .. })), "{got:?}");
+    let multi = [SpanPacket { at: 0x3010, header: t3(op::DRAW_INDEX_INDIRECT_MULTI, 9), first: 0 }];
+    let got = settle(&src, reads(), Span::Packets { packets: &multi, members: &[0x3010] }, &e);
+    assert_eq!(got, Settled::Unknown(Unknown::InSpanWriter { at: 0x3010, opcode: op::DRAW_INDEX_INDIRECT_MULTI }));
+}
+
+/// A `Packets` span with no packet lists nothing (a part with a member has at least its own draw): refused, never
+/// passed. A point read says so with `Span::Point`.
+#[test]
+fn settle_refuses_an_empty_packet_list() {
+    let e = epoch();
+    let src = Fixture { dirty: 0 };
+    assert_eq!(settle(&src, reads(), Span::Packets { packets: &[], members: &[] }, &e), Settled::Unknown(Unknown::SpanUnread));
+    assert_eq!(settle(&src, reads(), Span::Packets { packets: &[], members: &[0x3010] }, &e), Settled::Unknown(Unknown::SpanUnread));
+    assert!(matches!(settle(&src, reads(), Span::Point, &e), Settled::Proven(_)));
+}
+
+/// RRES.29.2 (2): a private NOP is refused from its own payload, with no label from the caller.
+#[test]
+fn settle_refuses_a_ds_magic_nop_without_a_label() {
+    let e = epoch();
+    let src = Fixture { dirty: 0 };
+    let private = SpanPacket { at: 0x3024, header: t3(op::NOP, 3), first: DS_MAGIC };
+    let span = [pk(0x3000, op::SET_SH_REG), private, pk(0x3040, op::NOP)];
+    let got = settle(&src, reads(), Span::Packets { packets: &span, members: &[] }, &e);
+    assert_eq!(got, Settled::Unknown(Unknown::InSpanWriter { at: 0x3024, opcode: REPORT_PRIVATE_NOP }));
+    // The same NOP with an ordinary first dword is a plain NOP.
+    let plain = [SpanPacket { first: DS_MAGIC ^ 1, ..private }];
+    let got = settle(&src, reads(), Span::Packets { packets: &plain, members: &[] }, &e);
+    assert!(matches!(got, Settled::Proven(_)), "{got:?}");
+}
+
+/// RRES.29.2 (2): a packet that is not type 3, or is predicated, is refused whatever its opcode.
+#[test]
+fn settle_refuses_predicated_and_non_type3_packets() {
+    let e = epoch();
+    let src = Fixture { dirty: 0 };
+    let ask = |p: SpanPacket| settle(&src, reads(), Span::Packets { packets: &[p], members: &[0x3000] }, &e);
+    for (opcode, name) in [(op::SET_SH_REG, "set"), (op::NOP, "nop"), (op::DRAW_INDEX_INDIRECT, "member draw")] {
+        let predicated = SpanPacket { at: 0x3000, header: t3(opcode, 2) | 1, first: 0 };
+        assert_eq!(ask(predicated), Settled::Unknown(Unknown::InSpanWriter { at: 0x3000, opcode: REPORT_PREDICATED | opcode }), "predicated {name}");
+    }
+    for ty in [0u32, 1, 2] {
+        // The opcode field of a non-type-3 header is not an opcode: a header shaped like a clean one is still refused.
+        let header = (ty << 30) | (op::NOP << 8);
+        assert_eq!(ask(SpanPacket { at: 0x3000, header, first: 0 }), Settled::Unknown(Unknown::InSpanWriter { at: 0x3000, opcode: REPORT_NOT_TYPE3 | ty }), "type {ty}");
+    }
+    assert!(matches!(ask(pk(0x3000, op::DRAW_INDEX_INDIRECT)), Settled::Proven(_)), "the unpredicated member draw is clean");
 }
 
 // --- the epoch ----------------------------------------------------------------------------------------------
@@ -434,7 +529,7 @@ fn settle_epoch_allocates_nothing_and_takes_no_lock() {
         let _ = release.1.recv_timeout(Duration::from_secs(5));
     });
     held.1.recv_timeout(Duration::from_secs(5)).unwrap();
-    let (epoch, allocations) = count_allocations(|| Epoch::take_with(own, &LOG));
+    let (epoch, allocations) = count_allocations(|| ExecEpoch::take_with(own, &LOG));
     release.0.send(()).unwrap();
     holder.join().unwrap();
     assert_eq!(allocations, 0);
@@ -446,7 +541,7 @@ fn settle_cp_log_note_under_an_old_sequence_after_the_epoch_is_refused() {
     static MARKS: SpanMarks = SpanMarks::new();
     static LOG: RangeLog = RangeLog::new(&MARKS);
     let read = [(0x40000u64, 4u64)];
-    let e = Epoch::take_with(OwnFacts { executor: 1, batch: 1, last_seq: 1, own_gen: 1, ev: 0, run_writes: 0 }, &LOG);
+    let e = ExecEpoch::take_with(OwnFacts { executor: 1, batch: 1, last_seq: 1, own_gen: 1, ev: 0, run_writes: 0 }, &LOG);
     assert!(!cp_log_moved(&LOG, &e, &read));
     // Noted under the previous batch's sequence: no page mark above `epoch.done`.
     LOG.note(0, read[0]);
@@ -454,13 +549,13 @@ fn settle_cp_log_note_under_an_old_sequence_after_the_epoch_is_refused() {
     assert!(cp_log_moved(&LOG, &e, &read), "the region's counter moved");
     // Another region is untouched; an epoch taken after the note is clean.
     assert!(!cp_log_moved(&LOG, &e, &[(0x40000 + (64 << 20), 4)]));
-    let later = Epoch::take_with(OwnFacts { executor: 1, batch: 1, last_seq: 1, own_gen: 1, ev: 0, run_writes: 0 }, &LOG);
+    let later = ExecEpoch::take_with(OwnFacts { executor: 1, batch: 1, last_seq: 1, own_gen: 1, ev: 0, run_writes: 0 }, &LOG);
     assert!(!cp_log_moved(&LOG, &later, &read));
     // A note in progress (odd counter) refuses, even when the epoch saw the same value.
     let mut mask = [0u64; NOTE_REGIONS / 64];
     region_mask(read[0].0, read[0].1, &mut mask);
     LOG.bump_regions(&mask);
-    let during = Epoch::take_with(OwnFacts { executor: 1, batch: 1, last_seq: 1, own_gen: 1, ev: 0, run_writes: 0 }, &LOG);
+    let during = ExecEpoch::take_with(OwnFacts { executor: 1, batch: 1, last_seq: 1, own_gen: 1, ev: 0, run_writes: 0 }, &LOG);
     assert!(cp_log_moved(&LOG, &during, &read), "odd counter");
     LOG.bump_regions(&mask);
     assert!(cp_log_moved(&LOG, &during, &read), "the note ended after the epoch");
@@ -475,6 +570,110 @@ fn settle_completed_compares_page_marks_with_the_epochs_done() {
     assert!(completed_since(&LOG, 10, &read), "a writer above the epoch's done");
     assert!(!completed_since(&LOG, 11, &read), "completed before the epoch");
     assert!(!completed_since(&LOG, 10, &[(0x90000, 4)]), "another page");
+}
+
+// --- HeldRelease -------------------------------------------------------------------------------------------
+
+/// RRES.29.2 (5): the front end 4 release generation is compared alone; `c4_on` is not part of the read.
+#[test]
+fn held_release_compares_the_gen_alone_with_c4_off() {
+    use crate::gpu::fe2;
+    assert!(!fe2::c4_on(), "this test needs front end 4 off");
+    static MARKS: SpanMarks = SpanMarks::new();
+    static LOG: RangeLog = RangeLog::new(&MARKS);
+    let own = OwnFacts { executor: 1, batch: 1, last_seq: 1, own_gen: 1, ev: 0, run_writes: 0 };
+    let e = ExecEpoch::take_with(own, &LOG);
+    assert!(!held_release_moved(&e), "nothing released since the epoch");
+    fe2::C4_RELEASE_GEN.fetch_add(1, Ordering::AcqRel);
+    assert!(held_release_moved(&e), "a release after the epoch is seen with C4 off");
+    assert!(!held_release_moved(&ExecEpoch::take_with(own, &LOG)), "an epoch taken after it is clean");
+}
+
+// --- the seam ------------------------------------------------------------------------------------------------
+
+/// A native-shaped source: its epoch is a clock tick, not the old core's `ExecEpoch`.
+struct Tick(u64);
+
+struct TickSource {
+    now: std::cell::Cell<u64>,
+}
+
+impl SettleSource for TickSource {
+    type Epoch = Tick;
+    fn take_epoch(&self) -> Tick {
+        Tick(self.now.get())
+    }
+    fn facts(&self, e: &Tick) -> EpochFacts {
+        EpochFacts { executor: 4, batch: 9, done: e.0, map_gen: 3 }
+    }
+    fn clock(&self) -> (u64, u64) {
+        (self.now.get(), self.now.get() + 1)
+    }
+    fn foreign(&self, _: &Tick) -> bool {
+        false
+    }
+    fn recorder2(&self) -> bool {
+        false
+    }
+    fn exec_state(&self) -> bool {
+        false
+    }
+    fn config(&self) -> Option<&'static str> {
+        None
+    }
+    fn map_moved(&self, _: &Tick) -> bool {
+        false
+    }
+    fn held_page(&self, _: &[GuestRange]) -> bool {
+        false
+    }
+    fn home_stale(&self, _: &[GuestRange]) -> Result<bool, &'static str> {
+        Ok(false)
+    }
+    fn open_batch(&self, _: &[GuestRange]) -> bool {
+        false
+    }
+    fn closed_batch(&self, _: &[GuestRange]) -> bool {
+        false
+    }
+    fn parked_batch(&self, _: &[GuestRange]) -> bool {
+        false
+    }
+    fn cpw_open(&self, _: &[GuestRange]) -> bool {
+        false
+    }
+    fn own_inflight(&self, _: &[GuestRange]) -> Option<u64> {
+        None
+    }
+    fn queue_inflight(&self, _: &[GuestRange]) -> Result<Option<u64>, &'static str> {
+        Ok(None)
+    }
+    fn cp_deferred(&self, _: &[GuestRange]) -> Result<Option<u64>, &'static str> {
+        Ok(None)
+    }
+    fn run_writes(&self, _: &[GuestRange], _: &[GuestRange]) -> bool {
+        false
+    }
+    fn earlier_part(&self, _: &[GuestRange]) -> bool {
+        false
+    }
+    fn native_writer(&self) -> bool {
+        false
+    }
+    fn moved(&self, which: Moved, e: &Tick, _: &[GuestRange]) -> Result<bool, &'static str> {
+        Ok(which == Moved::Completed && self.now.get() != e.0)
+    }
+}
+
+/// RRES.29.2 (4): the pure rule and the epoch entry run over a source whose `Epoch` is not the old core's.
+#[test]
+fn settle_is_driven_by_a_source_with_its_own_epoch_type() {
+    let src = TickSource { now: std::cell::Cell::new(5) };
+    let epoch: Tick = settle_epoch(&src);
+    let got = settle(&src, reads(), Span::Point, &epoch);
+    assert_eq!(got, Settled::Proven(Proof { executor: 4, batch: 9, epoch_done: 5, done: 5, next_seq: 6, map_gen: 3, span_packets: 0 }));
+    src.now.set(6);
+    assert_eq!(settle(&src, reads(), Span::Point, &epoch), Settled::Unknown(Unknown::AfterEpoch { source: "completed" }));
 }
 
 // --- the rules ---------------------------------------------------------------------------------------------
@@ -619,14 +818,25 @@ fn check_mode_counts_a_change_with_a_later_writer_as_ambiguous() {
     assert!(ring.note(&FULL, proof(20), 0xAAAA, 5));
     ring.complete(19, |_, _| Some((0xCCCC, 5)), |_, next| next == 20);
     assert_eq!((ring.checked, ring.missed, ring.ambiguous), (1, 0, 1));
-    // A CPU write seen by the word generations explains a change as well: not a miss.
-    assert!(ring.note(&FULL, proof(25), 0xAAAA, 5));
-    ring.complete(24, |_, _| Some((0xCCCC, 6)), |_, _| false);
-    assert_eq!((ring.checked, ring.missed, ring.ambiguous), (2, 0, 2));
     // Unreadable words are dropped, not checked.
     assert!(ring.note(&FULL, proof(27), 0xAAAA, 5));
     ring.complete(26, |_, _| None, |_, _| false);
-    assert_eq!((ring.checked, ring.missed, ring.ambiguous, ring.dropped), (2, 0, 2, 1));
+    assert_eq!((ring.checked, ring.missed, ring.ambiguous, ring.dropped), (1, 0, 1, 1));
+}
+
+/// RRES.29.2 (3): the word generation also moves for CPU-performed CP writes and mapping changes
+/// (`fe2::invalidate`), and nothing separates a proven CPU take from them. So a generation change with no later
+/// writer is `missed`, never `ambiguous`.
+#[test]
+fn check_mode_counts_a_word_gen_change_as_missed() {
+    let mut ring = Ring::new();
+    assert!(ring.note(&FULL, proof(25), 0xAAAA, 5));
+    ring.complete(24, |_, _| Some((0xCCCC, 6)), |_, _| false);
+    assert_eq!((ring.checked, ring.missed, ring.ambiguous), (1, 1, 0));
+    // A later writer noted over the ranges still explains the change (the proof's own batches are not the cause).
+    assert!(ring.note(&FULL, proof(30), 0xAAAA, 5));
+    ring.complete(29, |_, _| Some((0xCCCC, 6)), |_, next| next == 30);
+    assert_eq!((ring.checked, ring.missed, ring.ambiguous), (2, 1, 1));
 }
 
 #[test]

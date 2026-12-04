@@ -6,8 +6,10 @@
 //! executor state. Native replacement: our own per-range writer tracker keyed to Vulkan timeline
 //! values behind the same seam.
 //!
-//! A caller takes `Exec::settle_epoch` before its first guest read, reads, then asks
-//! `Exec::settled(reads, span, &epoch)` once, after its last read. Unknown always refuses by name.
+//! A caller takes `settle_epoch(&source)` before its first guest read, reads, then asks
+//! `settled(&source, reads, span, &epoch)` once, after its last read. The epoch is the source's own
+//! (`SettleSource::Epoch`); nothing outside the source looks inside it. `Exec::settle_epoch` and `Exec::settled`
+//! are thin wrappers over the old-core source. Unknown always refuses by name.
 #![allow(dead_code)]
 
 use super::{done_seq, next_seq, region_mask, Exec, RangeLog, CP_WRITES, INFLIGHT, NOTE_REGIONS};
@@ -28,25 +30,50 @@ pub(in crate::gpu) struct Reads<'a> {
     pub uncovered: &'a [GuestRange],
 }
 
+/// One packet of the span as the caller read it from the command buffer: where it is, its raw header dword and its
+/// first payload dword (0 if the packet has none). `settle` itself classifies it; no caller label is trusted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu) struct SpanPacket {
+    pub at: u64,
+    pub header: u32,
+    pub first: u32,
+}
+
 /// The span between part open and the part's last member, or a point read (no later member).
 /// `Unread`: the caller could not list the span.
 ///
-/// `Packets` carries the opcode only: a private NOP (its payload starts with `DS_MAGIC`) must be listed as
-/// `PRIVATE_NOP`, which is not a plain NOP.
+/// `Packets`: every packet of the span (an empty list is refused as `SpanUnread`), and `members`, the positions (`SpanPacket::at`) of the part's own member
+/// draws. A draw that is not at a listed member position is a writer (a render target, storage or streamout
+/// writer), whatever its opcode.
 #[derive(Clone, Copy, Debug)]
 pub(in crate::gpu) enum Span<'a> {
     Point,
-    Packets(&'a [(u64, u32)]),
+    Packets { packets: &'a [SpanPacket], members: &'a [u64] },
     Unread,
 }
 
-/// The opcode a caller lists for a private NOP packet (a `DS_MAGIC` payload: a flip, a wait, a workload note).
-pub(in crate::gpu) const PRIVATE_NOP: u32 = 0x100 | crate::hle::libs::agc_cmd::op::NOP;
+/// What `Unknown::InSpanWriter` reports as `opcode` for packets whose header, not their opcode, refused them.
+/// Reporting labels only: `span_class` never reads them as input.
+pub(in crate::gpu) const REPORT_PRIVATE_NOP: u32 = 0x100 | crate::hle::libs::agc_cmd::op::NOP;
+/// Added to the opcode of a predicated packet (header bit 0).
+pub(in crate::gpu) const REPORT_PREDICATED: u32 = 0x200;
+/// Added to the header's type (`header >> 30`) for a packet that is not type 3.
+pub(in crate::gpu) const REPORT_NOT_TYPE3: u32 = 0x400;
 
-/// What the caller's own thread read before its first guest read (section 3 of the spec). Plain values:
-/// no lock, no allocation, about 2.1 KiB on the stack.
+/// The facts of an epoch the pure rule copies into a proof, whatever the source's epoch holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu) struct EpochFacts {
+    pub executor: u64,
+    pub batch: u64,
+    pub done: u64,
+    pub map_gen: u64,
+}
+
+/// transitional: old-core source, removed with the old core. What the old core's caller read on its own thread
+/// before its first guest read (section 3 of the spec). Plain values: no lock, no allocation, about 2.1 KiB on
+/// the stack.
 #[must_use]
-pub(in crate::gpu) struct Epoch {
+pub(in crate::gpu) struct ExecEpoch {
     executor: u64,
     batch: u64,
     last_seq: u64,
@@ -180,7 +207,7 @@ impl Unknown {
 
 /// What moved since the epoch, one per `AfterEpoch` source.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Moved {
+pub(in crate::gpu) enum Moved {
     OwnBatch,
     Completed,
     CpLog,
@@ -190,7 +217,7 @@ pub(super) enum Moved {
 }
 
 impl Moved {
-    pub(super) fn token(self) -> &'static str {
+    pub(in crate::gpu) fn token(self) -> &'static str {
         match self {
             Moved::OwnBatch => SOURCES[0],
             Moved::Completed => SOURCES[1],
@@ -204,17 +231,24 @@ impl Moved {
 
 /// The seam: what the decision rule asks of whatever knows the GPU-ordered writes. Every method
 /// answers about one source; `settle` asks them in a fixed order. `Err(token)` is a lock the query will
-/// not wait for (`Unknown::Busy`). transitional: old-core source, removed with the old core (`ExecSource`).
-pub(super) trait SettleSource {
+/// not wait for (`Unknown::Busy`). Source-neutral: the epoch is the source's own type (`Epoch`); the pure rule
+/// reads only `EpochFacts` out of it. transitional: old-core source, removed with the old core (`ExecSource`).
+pub(in crate::gpu) trait SettleSource {
+    /// What the caller's thread reads before its first guest read. Plain values: no lock, no allocation.
+    type Epoch;
+    /// Takes the epoch (atomics and the source's own plain fields only: no lock, no allocation).
+    fn take_epoch(&self) -> Self::Epoch;
+    /// The facts a proof copies out of an epoch.
+    fn facts(&self, epoch: &Self::Epoch) -> EpochFacts;
     /// The completed sequence and the next one to be handed out, read before the checks.
     fn clock(&self) -> (u64, u64);
     /// The epoch was not taken on this executor, or in this chunk.
-    fn foreign(&self, epoch: &Epoch) -> bool;
+    fn foreign(&self, epoch: &Self::Epoch) -> bool;
     fn recorder2(&self) -> bool;
     fn exec_state(&self) -> bool;
     /// A switch under which the old core skips a wait: its name.
     fn config(&self) -> Option<&'static str>;
-    fn map_moved(&self, epoch: &Epoch) -> bool;
+    fn map_moved(&self, epoch: &Self::Epoch) -> bool;
     /// Front end 4 holds a page of the ranges, or may (held map not there).
     fn held_page(&self, uncovered: &[GuestRange]) -> bool;
     /// A home holds GPU-written parts not yet in guest memory over the ranges.
@@ -229,12 +263,12 @@ pub(super) trait SettleSource {
     fn run_writes(&self, full: &[GuestRange], uncovered: &[GuestRange]) -> bool;
     fn earlier_part(&self, full: &[GuestRange]) -> bool;
     fn native_writer(&self) -> bool;
-    fn moved(&self, which: Moved, epoch: &Epoch, uncovered: &[GuestRange]) -> Result<bool, &'static str>;
+    fn moved(&self, which: Moved, epoch: &Self::Epoch, uncovered: &[GuestRange]) -> Result<bool, &'static str>;
 }
 
 /// The decision rule: pure, in a fixed order, the first hit returns. `Proven` only at the end of the one
 /// straight-line path; there is no default arm and no helper whose "unknown" counts as clean.
-pub(super) fn settle(src: &impl SettleSource, reads: Reads<'_>, span: Span<'_>, epoch: &Epoch) -> Settled {
+pub(in crate::gpu) fn settle<S: SettleSource>(src: &S, reads: Reads<'_>, span: Span<'_>, epoch: &S::Epoch) -> Settled {
     use Unknown as U;
     let no = Settled::Unknown;
     if !reads.well_formed() {
@@ -261,9 +295,11 @@ pub(super) fn settle(src: &impl SettleSource, reads: Reads<'_>, span: Span<'_>, 
     let span_packets = match span {
         Span::Unread => return no(U::SpanUnread),
         Span::Point => 0,
-        Span::Packets(packets) => {
-            if let Some(&(at, opcode)) = packets.iter().find(|&&(_, opcode)| span_class(opcode) != SpanClass::Clean) {
-                return no(U::InSpanWriter { at, opcode });
+        // (A part with a member has at least its own draw in the span: an empty list is a span not listed.)
+        Span::Packets { packets: [], .. } => return no(U::SpanUnread),
+        Span::Packets { packets, members } => {
+            if let Some(p) = packets.iter().find(|p| span_class(p, members) != SpanClass::Clean) {
+                return no(U::InSpanWriter { at: p.at, opcode: span_report_opcode(p) });
             }
             u32::try_from(packets.len()).unwrap_or(u32::MAX)
         }
@@ -318,7 +354,8 @@ pub(super) fn settle(src: &impl SettleSource, reads: Reads<'_>, span: Span<'_>, 
             Err(token) => return no(U::Busy(token)),
         }
     }
-    Settled::Proven(Proof { executor: epoch.executor, batch: epoch.batch, epoch_done: epoch.done, done: done.max(epoch.done), next_seq, map_gen: epoch.map_gen, span_packets })
+    let f = src.facts(epoch);
+    Settled::Proven(Proof { executor: f.executor, batch: f.batch, epoch_done: f.done, done: done.max(f.done), next_seq, map_gen: f.map_gen, span_packets })
 }
 
 impl Reads<'_> {
@@ -347,15 +384,39 @@ pub(super) enum SpanClass {
     Writer,
 }
 
-/// The allowlist of a span (spec section 4): register-set packets, a plain NOP, CONTEXT_CONTROL and the member
-/// DRAW (the 20-byte indirect form the part opens on). Everything else is a writer or unknown: memory writes,
-/// DMA, RELEASE_MEM, EVENT_WRITE*, any wait, any dispatch, INDIRECT_BUFFER (not followed), COND_EXEC, a private
-/// NOP (`PRIVATE_NOP`) and any opcode not listed.
-pub(super) fn span_class(opcode: u32) -> SpanClass {
-    use crate::hle::libs::agc_cmd::op;
-    match opcode {
-        op::SET_CONTEXT_REG | op::SET_SH_REG | op::SET_UCONFIG_REG | op::NOP | op::CONTEXT_CONTROL | op::DRAW_INDEX_INDIRECT => SpanClass::Clean,
+/// The allowlist of a span (spec section 4), decided from the packet's raw header and first payload dword only:
+/// register-set packets, a plain NOP, CONTEXT_CONTROL and a DRAW_INDEX_INDIRECT at a member position. Everything
+/// else is a writer or unknown: any packet that is not type 3, any predicated packet, a private NOP (first payload
+/// dword `DS_MAGIC`), a draw that is not a listed member, memory writes, DMA, RELEASE_MEM, EVENT_WRITE*, any wait,
+/// any dispatch, INDIRECT_BUFFER (not followed), COND_EXEC and any opcode not listed.
+pub(super) fn span_class(p: &SpanPacket, members: &[u64]) -> SpanClass {
+    use crate::hle::libs::agc_cmd::{op, DS_MAGIC};
+    // Not type 3, or predicated (bit 0; bit 1 is the compute shader type): not read as a packet at all.
+    if p.header >> 30 != 3 || p.header & 1 != 0 {
+        return SpanClass::Writer;
+    }
+    match (p.header >> 8) & 0xFF {
+        op::SET_CONTEXT_REG | op::SET_SH_REG | op::SET_UCONFIG_REG | op::CONTEXT_CONTROL => SpanClass::Clean,
+        op::NOP if p.first != DS_MAGIC => SpanClass::Clean,
+        op::DRAW_INDEX_INDIRECT if members.contains(&p.at) => SpanClass::Clean,
         _ => SpanClass::Writer,
+    }
+}
+
+/// The `opcode` an `InSpanWriter` names for a packet `span_class` refused: its opcode, tagged when its header or
+/// payload refused it (`REPORT_*`).
+pub(super) fn span_report_opcode(p: &SpanPacket) -> u32 {
+    use crate::hle::libs::agc_cmd::{op, DS_MAGIC};
+    if p.header >> 30 != 3 {
+        return REPORT_NOT_TYPE3 | (p.header >> 30);
+    }
+    let opcode = (p.header >> 8) & 0xFF;
+    if p.header & 1 != 0 {
+        REPORT_PREDICATED | opcode
+    } else if opcode == op::NOP && p.first == DS_MAGIC {
+        REPORT_PRIVATE_NOP
+    } else {
+        opcode
     }
 }
 
@@ -393,7 +454,7 @@ pub(super) fn completed_since(log: &RangeLog, done: u64, reads: &[GuestRange]) -
 /// `CpLog`: a region counter of the deferred CP writes' log over the reads differs from the epoch's, or is odd
 /// (a note in progress). Needed because a deferred CP write is noted under the previous batch's sequence, which may
 /// not be above the epoch's `done`.
-pub(super) fn cp_log_moved(log: &RangeLog, epoch: &Epoch, reads: &[GuestRange]) -> bool {
+pub(super) fn cp_log_moved(log: &RangeLog, epoch: &ExecEpoch, reads: &[GuestRange]) -> bool {
     let mut mask = [0u64; NOTE_REGIONS / 64];
     for &(a, n) in reads {
         region_mask(a, n, &mut mask);
@@ -412,21 +473,31 @@ pub(super) fn cp_log_moved(log: &RangeLog, epoch: &Epoch, reads: &[GuestRange]) 
     false
 }
 
+/// `HeldRelease`: front end 4's release generation differs from the epoch's.
+pub(super) fn held_release_moved(epoch: &ExecEpoch) -> bool {
+    super::super::fe2::C4_RELEASE_GEN.load(Ordering::Acquire) != epoch.c4_releases
+}
+
 /// The counter C2-W bumps if it lifts its refusal of resource-writing parts without a `note_write`.
 pub(in crate::gpu) static NATIVE_UNNOTED: AtomicU64 = AtomicU64::new(0);
 
-impl Epoch {
-    pub(super) fn take(own: OwnFacts) -> Epoch {
-        Epoch::take_with(own, &CP_WRITES)
+impl ExecEpoch {
+    pub(super) fn take(own: OwnFacts) -> ExecEpoch {
+        ExecEpoch::take_with(own, &CP_WRITES)
+    }
+
+    /// The facts a proof copies out of this epoch.
+    pub(in crate::gpu) fn facts(&self) -> EpochFacts {
+        EpochFacts { executor: self.executor, batch: self.batch, done: self.done, map_gen: self.map_gen }
     }
 
     /// Reads atomics and the executor's own plain values only: no lock, no allocation.
-    pub(super) fn take_with(own: OwnFacts, cp: &RangeLog) -> Epoch {
+    pub(super) fn take_with(own: OwnFacts, cp: &RangeLog) -> ExecEpoch {
         let mut cp_regions = [0u64; NOTE_REGIONS];
         for (slot, region) in cp_regions.iter_mut().zip(cp.regions.iter()) {
             *slot = region.0.load(Ordering::Acquire);
         }
-        Epoch {
+        ExecEpoch {
             executor: own.executor,
             batch: own.batch,
             last_seq: own.last_seq,
@@ -445,37 +516,45 @@ impl Epoch {
     }
 }
 
-impl Exec {
-    /// Taken before the caller's first guest read.
-    pub(in crate::gpu) fn settle_epoch(&self) -> Epoch {
-        Epoch::take(OwnFacts {
-            executor: self.race_id,
-            batch: self.batch_count,
-            last_seq: self.last_seq,
-            own_gen: self.own_gen,
-            ev: ev_key(self),
-            run_writes: self.run_writes.len() as u32,
-        })
-    }
+/// Taken before the caller's first guest read, from `src`.
+pub(in crate::gpu) fn settle_epoch<S: SettleSource>(src: &S) -> S::Epoch {
+    src.take_epoch()
+}
 
-    /// After the caller's last guest read: was every GPU-ordered write that precedes this part settled before
-    /// the epoch, did none reach the reads after it, and does the span hold no writer? Never flushes, submits,
-    /// waits, stops, begins or allocates.
-    pub(in crate::gpu) fn settled(&self, reads: Reads<'_>, span: Span<'_>, epoch: &Epoch) -> Settled {
-        let answer = settle(&ExecSource(self), reads, span, epoch);
-        ASKS.fetch_add(1, Ordering::Relaxed);
-        match answer {
-            Settled::Proven(proof) => {
-                PROVEN.fetch_add(1, Ordering::Relaxed);
-                if super::super::tune::settle_check() != 0 {
-                    check_note(reads.full, proof);
-                }
-            }
-            Settled::Unknown(why) => {
-                REFUSED[why.slot()].fetch_add(1, Ordering::Relaxed);
+/// After the caller's last guest read: was every GPU-ordered write that precedes this part settled before
+/// the epoch, did none reach the reads after it, and does the span hold no writer? Never flushes, submits,
+/// waits, stops, begins or allocates.
+pub(in crate::gpu) fn settled<S: SettleSource>(src: &S, reads: Reads<'_>, span: Span<'_>, epoch: &S::Epoch) -> Settled {
+    let answer = settle(src, reads, span, epoch);
+    ASKS.fetch_add(1, Ordering::Relaxed);
+    match answer {
+        Settled::Proven(proof) => {
+            PROVEN.fetch_add(1, Ordering::Relaxed);
+            if super::super::tune::settle_check() != 0 {
+                check_note(reads.full, proof);
             }
         }
-        answer
+        Settled::Unknown(why) => {
+            REFUSED[why.slot()].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    answer
+}
+
+impl Exec {
+    /// transitional: old-core source, removed with the old core. The source handle of this executor.
+    pub(in crate::gpu) fn settle_source(&self) -> ExecSource<'_> {
+        ExecSource(self)
+    }
+
+    /// Thin wrapper: `settle_epoch` over the old-core source.
+    pub(in crate::gpu) fn settle_epoch(&self) -> ExecEpoch {
+        settle_epoch(&ExecSource(self))
+    }
+
+    /// Thin wrapper: `settled` over the old-core source.
+    pub(in crate::gpu) fn settled(&self, reads: Reads<'_>, span: Span<'_>, epoch: &ExecEpoch) -> Settled {
+        settled(&ExecSource(self), reads, span, epoch)
     }
 }
 
@@ -485,13 +564,30 @@ fn ev_key(x: &Exec) -> u32 {
 
 /// transitional: old-core source, removed with the old core. Answers the seam from the old core's executor
 /// state, the shared write logs, the homes and front end 4's held pages.
-struct ExecSource<'a>(&'a Exec);
+pub(in crate::gpu) struct ExecSource<'a>(&'a Exec);
 
 impl SettleSource for ExecSource<'_> {
+    type Epoch = ExecEpoch;
+
+    /// Reads atomics and the executor's own plain fields only: no lock, no allocation.
+    fn take_epoch(&self) -> ExecEpoch {
+        let x = self.0;
+        ExecEpoch::take(OwnFacts {
+            executor: x.race_id,
+            batch: x.batch_count,
+            last_seq: x.last_seq,
+            own_gen: x.own_gen,
+            ev: ev_key(x),
+            run_writes: x.run_writes.len() as u32,
+        })
+    }
+    fn facts(&self, epoch: &ExecEpoch) -> EpochFacts {
+        epoch.facts()
+    }
     fn clock(&self) -> (u64, u64) {
         (done_seq(), next_seq())
     }
-    fn foreign(&self, epoch: &Epoch) -> bool {
+    fn foreign(&self, epoch: &ExecEpoch) -> bool {
         epoch.executor != self.0.race_id || epoch.ev != ev_key(self.0)
     }
     fn recorder2(&self) -> bool {
@@ -515,7 +611,7 @@ impl SettleSource for ExecSource<'_> {
             None
         }
     }
-    fn map_moved(&self, epoch: &Epoch) -> bool {
+    fn map_moved(&self, epoch: &ExecEpoch) -> bool {
         crate::mem::MAP_GEN.load(Ordering::Acquire) != epoch.map_gen
     }
     fn held_page(&self, uncovered: &[GuestRange]) -> bool {
@@ -558,7 +654,7 @@ impl SettleSource for ExecSource<'_> {
     fn native_writer(&self) -> bool {
         NATIVE_UNNOTED.load(Ordering::Acquire) != 0
     }
-    fn moved(&self, which: Moved, epoch: &Epoch, uncovered: &[GuestRange]) -> Result<bool, &'static str> {
+    fn moved(&self, which: Moved, epoch: &ExecEpoch, uncovered: &[GuestRange]) -> Result<bool, &'static str> {
         let x = self.0;
         match which {
             Moved::OwnBatch => Ok(x.batch_count != epoch.batch || x.last_seq != epoch.last_seq || x.own_gen != epoch.own_gen),
@@ -575,7 +671,7 @@ impl SettleSource for ExecSource<'_> {
                     Ok(false)
                 }
             }
-            Moved::HeldRelease => Ok(super::super::fe2::C4_RELEASE_GEN.load(Ordering::Acquire) != epoch.c4_releases && super::super::fe2::c4_on()),
+            Moved::HeldRelease => Ok(held_release_moved(epoch)),
             Moved::RunWrites => Ok(x.run_writes.len() as u32 != epoch.run_writes),
         }
     }
@@ -659,9 +755,9 @@ impl Ring {
     }
 
     /// Rehashes every entry whose earlier batches have all completed (`done` has reached the sequence before the one
-    /// the proof saw next). A changed hash with no writer noted at or above that sequence over its ranges, and
-    /// unchanged word generations, is `missed`: a guest store the proof did not know of. A change a later writer
-    /// or a CPU invalidation can explain is `ambiguous`. Words that cannot be read again are `dropped`.
+    /// the proof saw next). A changed hash with no writer noted at or above that sequence over its ranges is
+    /// `missed`: a guest store the proof did not know of, word generations moved or not (no proven CPU-take signal
+    /// exists, see below). Only a later noted writer makes it `ambiguous`. Words that cannot be read again are `dropped`.
     pub(super) fn complete(&mut self, done: u64, mut rehash: impl FnMut(&[GuestRange], &Proof) -> Option<(u64, u64)>, mut later: impl FnMut(&[GuestRange], u64) -> bool) {
         for i in 0..RING {
             let entry = self.entries[i];
@@ -678,14 +774,18 @@ impl Ring {
             if hash == entry.hash {
                 continue;
             }
-            if later(ranges, entry.proof.next_seq) || gens != entry.gens {
+            // Only a later writer noted over the ranges explains a change. The word generation moves for a CPU take,
+            // but also for CP writes the CPU performs and mapping changes (`fe2::invalidate`), and no separate
+            // signal says a take caused it, so a generation change alone is `missed`, not `ambiguous`.
+            if later(ranges, entry.proof.next_seq) {
                 self.ambiguous += 1;
                 continue;
             }
             self.missed += 1;
             if self.logged < 16 {
                 self.logged += 1;
-                crate::info!("gpu: settle_check missed: ranges {ranges:x?} changed after a Proven answer ({:?})", entry.proof);
+                let gens_moved = gens != entry.gens;
+                crate::info!("gpu: settle_check missed: ranges {ranges:x?} changed after a Proven answer (word gens moved: {gens_moved}) ({:?})", entry.proof);
             }
         }
     }

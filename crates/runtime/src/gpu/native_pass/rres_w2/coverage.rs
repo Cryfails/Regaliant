@@ -9,6 +9,8 @@ type Slots = [[u64; SLOTS / 64]; KINDS.len()];
 #[derive(Default)]
 pub(super) struct Coverage {
     required: [AtomicU64; KINDS.len()],
+    resolved: [AtomicU64; KINDS.len()],
+    index_known: AtomicU64,
     compared: [AtomicU64; KINDS.len()],
     different: [AtomicU64; KINDS.len()],
     complete: AtomicU64,
@@ -70,6 +72,7 @@ impl Member {
                 continue;
             }
             coverage.required[i].fetch_add(1, Relaxed);
+            coverage.resolved[i].fetch_add(1, Relaxed);
             let complete = self.required[i]
                 .iter()
                 .zip(&self.compared[i])
@@ -89,11 +92,21 @@ impl Member {
 }
 
 impl Coverage {
+    pub(super) fn observe_index(&self, required: Option<bool>) {
+        if let Some(required) = required {
+            self.index_known.fetch_add(1, Relaxed);
+            if required {
+                self.required[1].fetch_add(1, Relaxed);
+            }
+        }
+    }
+
     pub(super) fn render(
         &self,
         out: &mut String,
         view: &str,
         resolved: u64,
+        matched: u64,
         reconciled: bool,
         repeat_draws: u64,
         repeat_changed: bool,
@@ -107,12 +120,24 @@ impl Coverage {
         };
         for (i, kind) in KINDS.into_iter().enumerate() {
             let required = self.required[i].load(Relaxed);
+            let resolved = self.resolved[i].load(Relaxed);
+            let known = if i == 1 {
+                self.index_known.load(Relaxed)
+            } else {
+                0
+            };
+            let required_unknown = matched.saturating_sub(known);
             let direct = self.compared[i].load(Relaxed);
             let different = self.different[i].load(Relaxed);
-            let share = share(direct, required);
+            let all_share = share(direct, matched);
+            let share = if required_unknown == 0 {
+                share(direct, required)
+            } else {
+                "unavailable".into()
+            };
             let _ = writeln!(
                 out,
-                "NPASS RRES_DIRECT label=W2 view={view} kind={kind} required_members={required} compared_direct={direct} share={share}"
+                "NPASS RRES_DIRECT label=W2 view={view} kind={kind} matched_members={matched} required_members={required} required_unknown={required_unknown} resolved_members={resolved} compared_direct={direct} share={share} share_of_matched={all_share}"
             );
             let _ = writeln!(
                 out,

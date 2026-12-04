@@ -6977,6 +6977,9 @@ impl Cp {
         // turn checks its reads.)
         if let Some(pr) = self.par.as_mut() {
             ev_publish(&mut self.exec, pr, i, !last);
+            if super::tune::native_pass() != 0 {
+                super::native_pass::rres_w2::handoff(|| (pr.starts[i], to));
+            }
         }
         self.submit_gpu("par");
         if run.commit_mode() == 2 {
@@ -7104,6 +7107,9 @@ impl Cp {
         }
         // Its own work before the chunk: closed, a segment of the stretch's commit (or, the
         // stretch settled, to the GPU).
+        if super::tune::native_pass() != 0 {
+            super::native_pass::rres_w2::handoff(|| (from, to));
+        }
         let marker = if unheld {
             self.submit_gpu("par");
             0
@@ -7693,6 +7699,9 @@ impl Cp {
         }
         // (`tune run_events`: its own part's writes known; what it records past the run comes later.)
         ev_publish(&mut self.exec, &mut pr, 0, false);
+        if super::tune::native_pass() != 0 {
+            super::native_pass::rres_w2::handoff(|| (pr.starts[0], pr.end));
+        }
         self.submit_gpu("par");
         if pr.run.commit_mode() == 2 {
             pr.run.note_main_seq(0, self.last_seq_now());

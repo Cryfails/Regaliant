@@ -463,8 +463,10 @@ const VIEWPORT_BAD_IMAGE: u64 = 1 << 51;
 const CLIP_CHECK: u64 = 1 << 50;
 const CLIP_BAD_IMAGE: u64 = 1 << 49;
 const CLIP_HOOKS: u64 = 1 << 48;
+// Lane 7B: the per-draw clip stamp (clip/stamp.rs) stands in for the witness-only proof.
+const CLIP_STAMP: u64 = 1 << 47;
 const LANE_7B_HOOKS: u64 = CLIP_HOOKS | VIEWPORT_BIND;
-const LANE_7B: u64 = LANE_7B_HOOKS | VIEWPORT_BAD_IMAGE | CLIP_CHECK | CLIP_BAD_IMAGE;
+const LANE_7B: u64 = LANE_7B_HOOKS | VIEWPORT_BAD_IMAGE | CLIP_CHECK | CLIP_BAD_IMAGE | CLIP_STAMP;
 const WINDOW_BITS: u64 = !(K2_PRESET | PRESET_SWITCH | PACKET_ONLY | ARMED_RO_READS | SITE_TIMERS | LEGACY_READS
     | K2T_OBSERVE | WITNESS_B | CAPTURE_FAMILY | RRES_W | RRES_W2 | LANE_7B);
 
@@ -571,6 +573,7 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, si
         lane_7b |= CLIP_CHECK;
         if !ok { lane_7b |= CLIP_BAD_IMAGE; }
         if clip_hooks { lane_7b |= CLIP_HOOKS; }
+        if clip_hooks && clip::stamp::epoch() == epoch { lane_7b |= CLIP_STAMP; }
     }
     if let Some(ok) = viewport_image {
         pool.viewport_binds.reset();
@@ -3214,6 +3217,7 @@ struct SealedLink {
     start_seen: AtomicBool,
     lane_proof: LaneProof,
     clip_witness: AtomicU8,
+    clip_stamp: clip::stamp::StampCell,
     rres_first: Option<AtomicU8>,
     next: Option<std::num::NonZeroUsize>,
 }
@@ -3224,7 +3228,7 @@ impl SealedLink {
             ClipProof::Off => true,
             ClipProof::Closed => self.clip_witness.load(Acquire) == CLIP_WITNESS_MATCHES,
             _ => false,
-        }
+        } && self.clip_stamp.admits()
     }
 
     fn read_clip_witness(&self, checks: &clip::Checks, word: impl FnOnce() -> u32) {
@@ -3286,7 +3290,7 @@ impl PendingBatch {
         if let Some(w2) = &self.w2 { w2.reset(pool.view(walk).handles()); }
         unsafe { (*pool.slots[id].sealed.get()).write(SealedLink {
             span, overlap: false, execution_hash: AtomicU8::new(0), start_seen: AtomicBool::new(false),
-            lane_proof, clip_witness: AtomicU8::new(CLIP_WITNESS_PENDING),
+            lane_proof, clip_witness: AtomicU8::new(CLIP_WITNESS_PENDING), clip_stamp: Default::default(),
             rres_first: self.w_parts.is_some().then(|| AtomicU8::new(0)),
             next: self.first,
         }); }
@@ -3316,6 +3320,17 @@ impl PendingBatch {
 impl Batch {
     pub(in crate::gpu) fn retain_for_replay(&self, capture_active: impl FnOnce() -> bool) -> Self {
         Self(self.0.as_ref().filter(|_| capture_active()).cloned())
+    }
+
+    /// Each sealed walk's accepted ordinal, its walk span and its stamp cell (clip/stamp.rs).
+    pub(in crate::gpu) fn for_each_walk(&self, mut f: impl FnMut(u32, std::ops::Range<u64>, &clip::stamp::StampCell)) {
+        let Some(batch) = &self.0 else { return; };
+        let mut next = Some(batch.first);
+        while let Some(reference) = next {
+            let sealed = unsafe { (*batch.pool.slots[reference.get() - 1].sealed.get()).assume_init_ref() };
+            next = sealed.next;
+            f(sealed.span.accepted_ordinal, sealed.span.walk.bytes.clone(), &sealed.clip_stamp);
+        }
     }
 
     pub(in crate::gpu) fn buffer(&self, ordinal: usize, replay: bool) -> Option<BufferGuard> {
@@ -3955,7 +3970,10 @@ fn verify_execution_hash(pool: &Pool, slot: &Slot, sealed: &SealedLink, walk: &W
         return false;
     }
     match sealed.execution_hash.compare_exchange(0, VALID, AcqRel, Acquire) {
-        Ok(_) => true,
+        Ok(_) => {
+            sealed.clip_stamp.recheck();
+            true
+        }
         Err(known) => known == VALID,
     }
 }
@@ -4208,6 +4226,7 @@ struct Lower {
     // PA_CL_CLIP_CNTL (0x28810) of an inherited member, set by the witness_b setter.
     clip: Option<u32>,
     compare_clip: bool,
+    clip_stamp: Option<u8>,
     viewport_proven: bool,
     // The first member of its walk (the console words are checked there only).
     first: bool,
@@ -4290,13 +4309,14 @@ pub(in crate::gpu) fn begin_draw(at: u64, worker: bool, command: impl FnOnce() -
     let active = settings & WINDOW_BITS;
     if active == 0 { return None; }
     let cost = PacketTimer::start(Phase::PacketBegin, active);
-    let (hint, legacy, unconsumed, proof) = with_draw(at, DrawLookup::Begin { worker }, None,
+    let (hint, legacy, unconsumed, proof, stamp) = with_draw(at, DrawLookup::Begin { worker }, None,
         |hit| {
             let unconsumed = hit.member.consumed.load(Acquire) == 0;
             if hit.hint.member == 0 && unconsumed && settings & CLIP_CHECK != 0 {
                 hit.sealed.read_clip_witness(&hit.pool.clip_checks, clip_word);
             }
-            (hit.hint, hit.walk.legacy_reads, unconsumed, hit.sealed.lane_proof)
+            let stamp = (unconsumed && settings & CLIP_STAMP != 0).then(|| hit.sealed.clip_stamp.at_counted(at));
+            (hit.hint, hit.walk.legacy_reads, unconsumed, hit.sealed.lane_proof, stamp)
         })?;
     let scope = unconsumed.then(|| {
         let draw_hint = (!legacy).then_some(hint);
@@ -4306,8 +4326,9 @@ pub(in crate::gpu) fn begin_draw(at: u64, worker: bool, command: impl FnOnce() -
             bind: [Bind::Absent; 2], configured_depth: None, viewport: None,
             scissor: None, clip: None, first,
             // The trunk's diagnostic comparison needs no hook proof with both groups off.
-            compare_clip: settings & LANE_7B_HOOKS == 0
-                || matches!(proof.clip, ClipProof::Off | ClipProof::Closed),
+            compare_clip: stamp.map_or(settings & LANE_7B_HOOKS == 0
+                || matches!(proof.clip, ClipProof::Off | ClipProof::Closed), |stamp| stamp.is_ok()),
+            clip_stamp: stamp.and_then(Result::ok),
             viewport_proven: matches!(proof.viewport, ViewportProof::Off | ViewportProof::Emitted),
         };
         DrawScope(LOWER.with(|lower| lower.replace(Some(current))), settings & RRES_W != 0)
@@ -4847,7 +4868,7 @@ fn fields_with(pool: &Pool, walk: &Walk, member: &Member, run: &Run, lower: Lowe
         record(39, Ok(Value::u32(BIAS_CLAMP_RESET)), actual(decoded.and_then(|d| d.bias_clamp).map(Value::u32)), false);
         // WD-7B section 5: bits 26 and 27 of PA_CL_CLIP_CNTL are 0b01 in the guest's closed window.
         let clip = decoded.map(|d| d.clip).or(lower.clip);
-        let expected_clip = if lower.compare_clip { Ok(Value::u32(0b01)) } else { Err(Gap::NoExpected) };
+        let expected_clip = if lower.compare_clip { Ok(Value::u32(lower.clip_stamp.map_or(0b01, u32::from))) } else { Err(Gap::NoExpected) };
         record(40, expected_clip, actual(clip.map(|clip| Value::u32((clip >> 26) & 3))), false);
         if lower.compare_clip && let Some(clip) = clip { pool.view.note_host_mapping(clip); }
         if viewport_proven {
@@ -5680,6 +5701,8 @@ mod tests {
     use super::*;
 
     include!("packet/under_512.rs");
+
+    include!("packet/stamp_fixture.rs");
 
     // Same fixture and row order as the native_pass run on chunked trunk 8913afeb.
     const CLIP_CHECK_TRUNK_ROWS: &str = include_str!("packet/clip_check_no_hooks_8913afeb.txt");
@@ -8504,7 +8527,7 @@ mod tests {
     fn l2w_lower() -> Lower {
         Lower { at: 1, draw_hint: None, compared: false, operands: None, initiator: None, decoded: None, preset_epoch: 0, preset_draw: None,
             bind: [Bind::Absent; 2], configured_depth: None, viewport: None, scissor: None, clip: None, first: false,
-            compare_clip: true, viewport_proven: true }
+            compare_clip: true, clip_stamp: None, viewport_proven: true }
     }
 
     fn l2w_rendering(depth: Option<ash::vk::Format>) -> DrawEvidence {

@@ -4315,7 +4315,7 @@ pub(in crate::gpu) fn begin_draw(at: u64, worker: bool, command: impl FnOnce() -
             if hit.hint.member == 0 && unconsumed && settings & CLIP_CHECK != 0 {
                 hit.sealed.read_clip_witness(&hit.pool.clip_checks, clip_word);
             }
-            let stamp = (unconsumed && settings & CLIP_STAMP != 0).then(|| hit.sealed.clip_stamp.at_counted(at));
+            let stamp = (unconsumed && settings & CLIP_STAMP != 0).then(|| hit.sealed.clip_stamp.at_counted(at, worker));
             (hit.hint, hit.walk.legacy_reads, unconsumed, hit.sealed.lane_proof, stamp)
         })?;
     let scope = unconsumed.then(|| {

@@ -1298,7 +1298,8 @@ fn stamp_governing_word_changed_before_use_refuses() {
         let cell = whole(&cb, &resolved);
         put32(range + 8, 1);
         put32(range + 16, 1);
-        assert_eq!(cell.at(draw), Ok(1));
+        // Not the governing word, but words of the walk's stream: the chunk holding them no longer matches.
+        assert_eq!(named(cell.at(draw)), Err("clip_stream_changed_at_use"));
     });
 }
 
@@ -1337,5 +1338,373 @@ fn stamp_popped_and_inherited_values_keep_their_governing_word() {
         fold(4, &[first.entry()]);
         let resolved = fold(5, &[second.entry()]);
         assert_eq!(whole(&second, &resolved).at(inherits), Ok(1));
+    });
+}
+
+// 7B.15: the recheck at every draw, the stretch from a value's origin, the opcodes proven write-free, and the
+// indirect buffers, jumps and branches followed.
+
+/// An INDIRECT_BUFFER packet: a chain continues in the target and never comes back, a call returns.
+fn jump(target: u64, size: u32, chain: bool) -> Vec<u32> {
+    vec![pm4_hdr(cmd::op::INDIRECT_BUFFER, 3, false), target as u32, (target >> 32) as u32, size | u32::from(chain) << 20 | 1 << 23]
+}
+
+fn words_of(cb: &Cb<'_>) -> u32 { ((cb.cursor() - cb.begin) / 4) as u32 }
+
+#[test]
+fn stamp_write_after_draw_one_changes_a_later_table_of_the_same_walk() {
+    rig(|rig| {
+        let cb = rig.cb(0);
+        cb.clear();
+        cb.clip_block(CLOSED);
+        let first = cb.draw();
+        let later = cb.clip_block(CLOSED);
+        let second = cb.draw();
+        let third = cb.draw();
+        let resolved = fold(1, &[cb.entry()]);
+        let cell = whole(&cb, &resolved);
+        assert_eq!(named(cell.at(first)), Ok(1), "draw 1 is checked up to itself only");
+        // Draw 1's shader, or a CPU label, writes the table of the block the walk reaches next: RELEASE_MEM and
+        // WAIT_REG_MEM order it before that block, and the console's command processor reads the new pair.
+        put32(later.table + 4, 0);
+        assert_eq!(named(cell.at(second)), Err("clip_pair_changed_at_use"));
+        assert_eq!(named(cell.at(third)), Err("clip_pair_changed_at_use"), "and every later draw");
+        assert_eq!(named(cell.at(first)), Ok(1), "a draw before the change keeps its stamp");
+    });
+}
+
+#[test]
+fn stamp_write_to_a_later_set_word_of_the_walk_refuses_that_draw() {
+    rig(|rig| {
+        let cb = rig.cb(0);
+        cb.clear();
+        cb.set(0x204, CLOSED);
+        let first = cb.draw();
+        let set = cb.set(0x204, 0);
+        let second = cb.draw();
+        let resolved = fold(1, &[cb.entry()]);
+        let cell = whole(&cb, &resolved);
+        assert_eq!(named(cell.at(first)), Ok(1));
+        put32(set + 8, CLOSED);
+        assert_eq!(named(cell.at(second)), Err("clip_governing_changed_at_use"));
+        assert_eq!(named(cell.at(first)), Ok(1));
+    });
+}
+
+#[test]
+fn stamp_rewrite_between_the_value_origin_and_the_walk_start_refuses() {
+    rig(|rig| {
+        // The same entry: the value's origin, another register's SET, a clip-free block, then the walk.
+        let cb = rig.cb(0);
+        cb.clear();
+        cb.set(0x204, CLOSED);
+        let other = cb.raw_set(0x205, 7);
+        let mut free = cb.block();
+        cb.pair_with(&mut free, 0x205, 7, None);
+        let start = cb.cursor();
+        let draw = cb.draw();
+        let resolved = fold(1, &[cb.entry()]);
+        // An ordered rewrite turns the other register's SET into a clip write.
+        put32(other + 4, 0x204);
+        put32(other + 8, 0);
+        let fresh = cell(&resolved, 0, start..cb.cursor());
+        assert_eq!(named(fresh.at(draw)), Err("clip_stream_changed_at_use"));
+        // The clip-free block's table gains a clip pair (a second fold: the first lookup above moved the cursor).
+        arm(E, true);
+        let cb = rig.cb(1);
+        cb.clear();
+        cb.set(0x204, CLOSED);
+        let mut free = cb.block();
+        cb.pair_with(&mut free, 0x205, 7, None);
+        let start = cb.cursor();
+        let draw = cb.draw();
+        let resolved = fold(1, &[cb.entry()]);
+        put32(free.table, 0x204);
+        put32(free.table + 4, 0);
+        assert_eq!(named(cell(&resolved, 0, start..cb.cursor()).at(draw)), Err("clip_pair_changed_at_use"));
+    });
+}
+
+#[test]
+fn stamp_rewrite_in_an_entry_between_the_origin_and_the_walk_refuses() {
+    rig(|rig| {
+        // The origin is in the first entry, the walk in the third: the second entry is part of the stretch.
+        let (origin, middle, last) = (rig.cb(0), rig.cb(1), rig.cb(2));
+        origin.clear();
+        origin.set(0x204, CLOSED);
+        let origin_draw = origin.draw();
+        let other = middle.raw_set(0x205, 7);
+        let draw = last.draw();
+        let resolved = fold(1, &[origin.entry(), middle.entry(), last.entry()]);
+        let _ = origin_draw;
+        put32(other + 4, 0x204);
+        put32(other + 8, 0);
+        assert_eq!(named(cell(&resolved, 2, last.begin..last.cursor()).at(draw)), Err("clip_stream_changed_at_use"));
+    });
+}
+
+#[test]
+fn stamp_unknown_opcode_in_a_gap_is_not_write_free() {
+    rig(|rig| {
+        let cb = rig.cb(0);
+        cb.clear();
+        cb.set(0x204, CLOSED);
+        let before = cb.draw();
+        // An opcode nothing here names: it may write anywhere.
+        cb.raw(&[pm4_hdr(0x55, 2, false), 0, 0]);
+        let after = cb.draw();
+        let resolved = fold(1, &[cb.entry()]);
+        let cell = whole(&cb, &resolved);
+        assert_eq!((named(cell.at(before)), named(cell.at(after))), (Ok(1), Err("clip_stamp_unknown_opcode")));
+        let later = rig.cb(1);
+        later.clear();
+        later.set(0x204, CLOSED);
+        let draw = later.draw();
+        let resolved = fold(2, &[later.entry()]);
+        assert_eq!(named(whole(&later, &resolved).at(draw)), Err("clip_stamp_writes_unknown"));
+        // An unknown private operation is the same.
+        arm(E, true);
+        let private = rig.cb(2);
+        private.clear();
+        private.set(0x204, CLOSED);
+        private.raw(&[pm4_hdr(cmd::op::NOP, 3, false), cmd::DS_MAGIC, 0x7777, 0]);
+        let draw = private.draw();
+        let resolved = fold(1, &[private.entry()]);
+        assert_eq!(named(whole(&private, &resolved).at(draw)), Err("clip_stamp_unknown_opcode"));
+    });
+}
+
+#[test]
+fn stamp_proven_write_free_opcodes_still_stamp() {
+    rig(|rig| {
+        let cb = rig.cb(0);
+        cb.clear();
+        cb.set(0x204, CLOSED);
+        cb.raw(&[pm4_hdr(cmd::op::PFP_SYNC_ME, 1, false), 0]);
+        cb.raw(&[pm4_hdr(cmd::op::ACQUIRE_MEM, 7, false), 0, 0, 0, 0, 0, 0, 0]);
+        cb.raw(&[pm4_hdr(cmd::op::WAIT_REG_MEM, 7, false), 0, 0, 0, 0, 0, 0, 0]);
+        cb.raw(&[pm4_hdr(cmd::op::SET_SH_REG, 2, false), 0x10, 7]);
+        cb.raw(&[pm4_hdr(cmd::op::NOP, 3, false), 1, 2, 3]);
+        cb.raw(&[pm4_hdr(cmd::op::NOP, 3, false), cmd::DS_MAGIC, cmd::pop::WORKLOADS_ACTIVE, 0]);
+        let draw = cb.draw();
+        let resolved = fold(1, &[cb.entry()]);
+        assert_eq!(named(whole(&cb, &resolved).at(draw)), Ok(1));
+        let later = rig.cb(1);
+        later.draw();
+        let inherited = later.draw();
+        let resolved = fold(2, &[later.entry()]);
+        assert_eq!(named(cell(&resolved, 0, later.begin..later.cursor()).at(inherited)), Ok(1), "no write was assumed");
+    });
+}
+
+#[test]
+fn stamp_chained_indirect_buffer_to_a_readable_dcb_is_stamped() {
+    rig(|rig| {
+        let (first, target, later) = (rig.cb(0), rig.cb(1), rig.cb(2));
+        target.set(0x204, CLOSED);
+        let size = words_of(&target);
+        first.clear();
+        first.set(0x204, 0);
+        let before = first.draw();
+        // sceAgcDcbJump mode 1: the target runs and the words after the jump never do.
+        first.hle(&jump(target.begin, size, true));
+        first.raw_set(0x204, 0);
+        let inherited = later.draw();
+        let resolved = fold(1, &[first.entry(), later.entry()]);
+        assert_eq!(named(whole(&first, &resolved).at(before)), Ok(0));
+        assert_eq!(named(cell(&resolved, 1, later.begin..later.cursor()).at(inherited)), Ok(1), "the chained DCB's write is the state after it");
+        assert_eq!(row("chains_followed"), Some(1));
+        assert_eq!(row("chain_words"), Some(u64::from(size)));
+    });
+}
+
+#[test]
+fn stamp_called_indirect_buffer_returns_to_the_words_after_it() {
+    rig(|rig| {
+        let (cb, target) = (rig.cb(0), rig.cb(1));
+        target.set(0x204, CLOSED);
+        let size = words_of(&target);
+        cb.clear();
+        cb.set(0x204, 0);
+        let before = cb.draw();
+        cb.hle(&jump(target.begin, size, false));
+        let after = cb.draw();
+        cb.raw_set(0x204, 0);
+        let last = cb.draw();
+        let resolved = fold(1, &[cb.entry()]);
+        let cell = whole(&cb, &resolved);
+        assert_eq!((named(cell.at(before)), named(cell.at(after)), named(cell.at(last))), (Ok(0), Ok(1), Ok(0)));
+        // A nested call and a 0x9F block inside the target are followed too.
+        arm(E, true);
+        let (outer, middle, inner) = (rig.cb(2), rig.cb(3), rig.cb(4));
+        inner.clip_block(CLOSED);
+        let inner_size = words_of(&inner);
+        middle.hle(&jump(inner.begin, inner_size, false));
+        let middle_size = words_of(&middle);
+        outer.clear();
+        outer.set(0x204, 0);
+        outer.hle(&jump(middle.begin, middle_size, false));
+        let draw = outer.draw();
+        let resolved = fold(1, &[outer.entry()]);
+        assert_eq!(named(whole(&outer, &resolved).at(draw)), Ok(1));
+    });
+}
+
+#[test]
+fn stamp_chain_depth_and_words_fail_closed_by_name() {
+    rig(|rig| {
+        // Nine buffers deep: every one calls the next.
+        let cbs: Vec<_> = (0..10).map(|k| rig.cb(k)).collect();
+        cbs[9].set(0x204, CLOSED);
+        for k in (0..9).rev() {
+            let size = words_of(&cbs[k + 1]);
+            cbs[k].hle(&jump(cbs[k + 1].begin, size, false));
+        }
+        let top = rig.cb(10);
+        top.clear();
+        let size = words_of(&cbs[0]);
+        top.hle(&jump(cbs[0].begin, size, false));
+        let draw = top.draw();
+        let resolved = fold(1, &[top.entry()]);
+        assert_eq!(named(whole(&top, &resolved).at(draw)), Err("clip_stamp_chain_depth"));
+        // A target past the word budget.
+        arm(E, true);
+        let (big, cb) = (rig.cb(11), rig.cb(12));
+        cb.clear();
+        cb.hle(&jump(big.begin, 0x50000, false));
+        let draw = cb.draw();
+        let resolved = fold(1, &[cb.entry()]);
+        assert_eq!(named(whole(&cb, &resolved).at(draw)), Err("clip_stamp_chain_words"));
+    });
+}
+
+#[test]
+fn stamp_branch_with_a_proven_condition_is_followed_and_a_conditional_one_is_refused() {
+    rig(|rig| {
+        let target = rig.cb(1);
+        target.set(0x204, CLOSED);
+        let size = words_of(&target);
+        let cmp = rig.base + 0xe000;
+        // A zero mask: the comparison is decided by its function alone (always), so the first target runs.
+        let cb = rig.cb(0);
+        cb.clear();
+        cb.set(0x204, 0);
+        unsafe { cmd::sceAgcCbBranch(cb.cb, 0, 0, cmp, 0, 0, 0, target.begin, size, 0, 0, 0); }
+        let draw = cb.draw();
+        let resolved = fold(1, &[cb.entry()]);
+        assert_eq!(named(whole(&cb, &resolved).at(draw)), Ok(1));
+        // A comparison of a word the GPU may still write: refused, and what it runs is unknown.
+        let cb = rig.cb(2);
+        cb.clear();
+        cb.set(0x204, 0);
+        unsafe { cmd::sceAgcCbBranch(cb.cb, 0, 3, cmp, u64::MAX, 1, 0, target.begin, size, 0, 0, 0); }
+        let draw = cb.draw();
+        let resolved = fold(2, &[cb.entry()]);
+        assert_eq!(named(whole(&cb, &resolved).at(draw)), Err("clip_stamp_branch"));
+        let later = rig.cb(3);
+        later.clear();
+        later.set(0x204, CLOSED);
+        let draw = later.draw();
+        let resolved = fold(3, &[later.entry()]);
+        assert_eq!(named(whole(&later, &resolved).at(draw)), Err("clip_stamp_writes_unknown"));
+    });
+}
+
+#[test]
+fn stamp_unreadable_indirect_target_refuses_and_a_readable_one_does_not() {
+    rig(|rig| {
+        // A readable target that writes nothing blocks nothing.
+        let (cb, target, later) = (rig.cb(0), rig.cb(1), rig.cb(2));
+        target.raw(&[pm4_hdr(cmd::op::NOP, 2, false), 0, 0]);
+        let size = words_of(&target);
+        cb.clear();
+        cb.set(0x204, CLOSED);
+        cb.hle(&jump(target.begin, size, false));
+        let draw = cb.draw();
+        let inherited = later.draw();
+        let resolved = fold(1, &[cb.entry(), later.entry()]);
+        assert_eq!(named(whole(&cb, &resolved).at(draw)), Ok(1));
+        assert_eq!(named(cell(&resolved, 1, later.begin..later.cursor()).at(inherited)), Ok(1));
+        // Nothing maps there: the words after it, and every later entry, are unknown.
+        arm(E, true);
+        let (cb, later) = (rig.cb(3), rig.cb(4));
+        cb.clear();
+        cb.set(0x204, CLOSED);
+        cb.hle(&jump(0x1000, 4, false));
+        let draw = cb.draw();
+        let inherited = later.draw();
+        let resolved = fold(1, &[cb.entry(), later.entry()]);
+        assert_eq!(named(whole(&cb, &resolved).at(draw)), Err("clip_stamp_indirect"));
+        assert_eq!(named(cell(&resolved, 1, later.begin..later.cursor()).at(inherited)), Err("clip_stamp_writes_unknown"));
+    });
+}
+
+#[test]
+fn stamp_worker_lookup_does_not_trust_the_main_frontier() {
+    rig(|rig| {
+        let cb = rig.cb(0);
+        cb.clear();
+        cb.clip_block(CLOSED);
+        cb.draw();
+        let later = cb.clip_block(CLOSED);
+        let second = cb.draw();
+        let resolved = fold(1, &[cb.entry()]);
+        let main = whole(&cb, &resolved);
+        assert_eq!(named(main.at(second)), Ok(1));
+        put32(later.table + 4, 0);
+        assert_eq!(named(main.at(second)), Ok(1), "the main command processor passed these words before the write");
+        // A lookup off the main processor may have run ahead of them: it reads the walk again from its start.
+        let worker = whole(&cb, &resolved);
+        assert_eq!(named(worker.at_counted(second, true)), Err("clip_pair_changed_at_use"));
+    });
+}
+
+fn row_f(name: &str) -> Option<f64> {
+    let mut out = String::new();
+    render(&mut out, "K2", Some(6), E, 1);
+    out.split(' ').find_map(|word| word.strip_prefix(name)?.strip_prefix('=')?.parse().ok())
+}
+
+/// Prints the cost of the per-draw recheck and of following indirect buffers (run with --nocapture).
+#[test]
+fn stamp_draw_recheck_and_chain_follow_cost() {
+    rig(|rig| {
+        let (mut spent, mut draws) = (std::time::Duration::ZERO, 0u64);
+        for _ in 0..300 {
+            arm(E, true);
+            let cb = rig.cb(0);
+            cb.clear();
+            let mut at = Vec::new();
+            for k in 0..24 {
+                cb.raw_set(0x204, if k % 2 == 0 { CLOSED } else { 0 });
+                at.push(cb.draw());
+            }
+            let resolved = fold(1, &[cb.entry()]);
+            let walk = whole(&cb, &resolved);
+            let started = std::time::Instant::now();
+            for &draw in &at { std::hint::black_box(walk.at(draw)); }
+            spent += started.elapsed();
+            draws += at.len() as u64;
+        }
+        let per_draw = spent.as_nanos() as f64 / draws as f64;
+        println!("COST draw recheck: {per_draw:.0} ns per draw, first reads of a 24-draw walk (192 words)");
+        assert!(per_draw < 50_000.0);
+        // Following 16 called buffers of 3 words each, against the same entry without them.
+        arm(E, true);
+        let target = rig.cb(1);
+        target.raw_set(0x204, CLOSED);
+        let size = words_of(&target);
+        let cb = rig.cb(2);
+        cb.clear();
+        for _ in 0..16 { cb.hle(&jump(target.begin, size, false)); }
+        cb.draw();
+        let started = std::time::Instant::now();
+        fold(1, &[cb.entry()]);
+        let whole_fold = started.elapsed();
+        let followed = row("chains_followed").unwrap();
+        let chain_us = row_f("chain_us").unwrap();
+        println!("COST chain follow: {followed} buffers, {:.2} us each inside prepare ({:.2} us for the whole entry fold)", chain_us / followed as f64, whole_fold.as_secs_f64() * 1e6);
+        assert_eq!(followed, 16);
+        assert!(chain_us / (followed as f64) < 2_000.0);
     });
 }

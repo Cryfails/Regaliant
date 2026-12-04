@@ -5721,7 +5721,7 @@ mod tests {
                     assert!(rres_w2::clear_candidate());
                     rres_w2::clear_result(rres_w2::ClearProof::unproved(rres_w2::ClearCause::DepthStencilClearWithColor));
                     rres_w2::batch_close(29, "submit_for", "full");
-                    rres_w2::batch_open(30, true, rres_w2::route::BeginObservation::Direct);
+                    rres_w2::batch_open(30, true, rres_w2::route::BeginObservation::Direct, 0);
                 }
                 rres_w2::handoff(|| (start + 20, end));
                 rres_w2::batch_close(30, "submit_for", "par");
@@ -5884,7 +5884,7 @@ mod tests {
                         assert!(recorded);
                         let observed = route::begin_result(recorded);
                         assert!(observed != route::BeginObservation::Direct, "ticket is recorded, awaiting replay");
-                        rres_w2::batch_open(serial, recorded, observed);
+                        rres_w2::batch_open(serial, recorded, observed, 0);
                         lists
                     })
                 };
@@ -5963,7 +5963,7 @@ mod tests {
                     None, |_| {}, |_, walk, _| Ok(walk.hash)).unwrap();
                 let _packet = rres_w2::packet(at, 0x25).unwrap();
                 rres_w2::batch_close(29 + i, "submit_for", "par");
-                if i == 0 { rres_w2::batch_open(30, true, rres_w2::route::BeginObservation::Direct); }
+                if i == 0 { rres_w2::batch_open(30, true, rres_w2::route::BeginObservation::Direct, 0); }
             }
             let mut report = String::new();
             rres_w2::render(&mut report, Some(6), 1, &score, Default::default(), rres_w2::Drain::Complete);
@@ -5975,7 +5975,7 @@ mod tests {
                     None, |_| {}, |_, walk, _| Ok(walk.hash)).unwrap();
                 let _packet = rres_w2::packet(start, 0x25).unwrap();
                 rres_w2::batch_close(serial, "submit_for", "par");
-                rres_w2::batch_open(serial + 1, recorded, rres_w2::route::BeginObservation::Unconfirmed);
+                rres_w2::batch_open(serial + 1, recorded, rres_w2::route::BeginObservation::Unconfirmed, 0);
             }
             let mut report = String::new();
             rres_w2::render(&mut report, Some(6), 1, &score, Default::default(), rres_w2::Drain::Complete);
@@ -6042,6 +6042,96 @@ mod tests {
                 let prefix = e1_counts(&report, "NPASS RRES_PART_RANGES ", &["prepared", "reached"]);
                 assert_eq!(prefix, if hand_off { [1, 1] } else { [3, 3] });
             }
+        });
+    }
+
+    #[test]
+    fn rres_w0_sync_cause_preserves_the_matching_move() {
+        e1_test("rres_w0_sync_cause_preserves_the_matching_move", |_| {
+            use crate::gpu::exec::{SYNC_CP, SYNC_DRAW_TEXTURES};
+            use rres_w::{SyncBefore, SyncBranch};
+            use rres_w2::route::BeginObservation;
+
+            crate::hle::kernel::time::init();
+            let epoch = FIXTURE_EPOCH;
+            let (start, end) = (0x8000, 0x8000 + 40);
+            let at = start + 20;
+            let (executor, serial, seq) = (42, 159538, 10);
+            let run = |armed, worker, exercise: &dyn Fn(&dyn Fn() -> SyncBefore)| {
+                let pool = Arc::new(Pool::new());
+                rres_w::reset(epoch);
+                if armed { rres_w::arm_sync_cause(epoch); }
+                rres_w::arm_ranges(epoch);
+                pool.arm_w_parts(epoch);
+                ACTIVE.store(epoch | RRES_W, Release);
+                let mut pending = PendingBatch { w_parts: pool.w_parts(epoch), ..PendingBatch::default() };
+                add_indexed_walk(&pool, &mut pending, start, 2, rres_w2::plan::Seal::Unsealed);
+                let batch = pending.publish(&pool);
+                let origin = fixture_origin(&batch);
+                let make_before = || SyncBefore { epoch, executor, batch: serial, seq, deferred: worker, stopped: false };
+                {
+                    let _chunk = rres_w::chunk(epoch, end).unwrap();
+                    let _packet = rres_w2::packet(at, 0x25).unwrap();
+                    let hit = find_draw(&origin, at, epoch, DrawLookup::Rres { worker },
+                        None, |_| {}, |_, walk, _| Ok(walk.hash)).unwrap();
+                    assert_eq!(hit.hint.member, 1);
+                    rres_w::batch(serial, true);
+                    exercise(&make_before);
+                }
+                let mut report = String::new();
+                rres_w::render(&mut report, "W0", Some(1), 1, Default::default());
+                ACTIVE.store(0, Release);
+                report
+            };
+
+            // Stub the old submit result at the same boundary as flush_read_sync.
+            // This models an indirect CP read hitting the open batch's own writes.
+            let main = |before: &dyn Fn() -> SyncBefore| {
+                if rres_w::sync_cause_epoch() != 0 {
+                    before().finish(SyncBranch::OwnWrites, SYNC_CP, seq, false, || panic!("wait without submit"));
+                    before().finish(SyncBranch::OwnWrites, SYNC_CP, seq + 1, false, || panic!("submit without matching close"));
+                }
+                rres_w2::batch_close(serial, "submit_for", "sync");
+                if rres_w::sync_cause_epoch() != 0 {
+                    before().finish(SyncBranch::OwnWrites, SYNC_CP, seq + 1, false, || true);
+                    assert_eq!(rres_w::sync_cause_epoch(), 0);
+                    before().finish(SyncBranch::HomeWriteback, SYNC_CP, seq + 2, false, || panic!("second claim"));
+                }
+                rres_w2::batch_open(serial + 1, true, BeginObservation::Direct, executor);
+            };
+            let report = run(true, false, &main);
+            let cause = report.lines().find(|line| line.starts_with("NPASS RRES_SYNC_CAUSE ")).unwrap();
+            let movement = report.lines().find(|line| line.starts_with("NPASS RRES_MOVE ")).unwrap();
+            let part = movement.split_whitespace().find(|field| field.starts_with("part=")).unwrap();
+            assert!(cause.contains(&format!("{part} member=1 draw=0x8014 packet=0x8014 opcode=0x25 scope_end=0x8028")), "{cause}");
+            assert!(cause.contains("recorder=main recording=42/159538 from_batch=159538 to_batch=159539 phase=before_first claims=0 sync_why=0 rd_cp_ind=1 branch=own_writes outcome=main_submit submit_seq=11"), "{cause}");
+            assert!(movement.contains("operation=submit_for/sync from_batch=159538 to_batch=159539 phase=before_first claims=0"));
+            assert!(report.contains("parts=1 events=1 detailed=1 unknown=0 lost=0"));
+            let off = run(false, false, &main);
+            assert!(!off.contains("RRES_SYNC_CAUSE"));
+            assert!(off.lines().any(|line| line == movement));
+            assert!(off.contains("parts=1 events=1 detailed=1 unknown=0 lost=0"));
+
+            let worker = run(true, true, &|before| {
+                // A stale home can stop a worker in home_write_back, before flush.
+                before().finish(SyncBranch::HomeWriteback, SYNC_DRAW_TEXTURES, seq, true, || panic!("not a CP read"));
+            });
+            assert!(worker.contains("recorder=worker recording=42/159538 from_batch=159538 to_batch=none phase=before_first claims=0 sync_why=4 rd_cp_ind=0 branch=home_writeback outcome=deferred_giveback submit_seq=0"), "{worker}");
+            assert!(worker.contains("parts=0 events=0 detailed=0 unknown=0 lost=0"));
+
+            let empty = run(true, true, &|before| {
+                before().finish(SyncBranch::OwnWrites, SYNC_CP, seq, false, || panic!("worker did not stop"));
+                ACTIVE.store((epoch + 1) | RRES_W, Release);
+                assert_eq!(rres_w::sync_cause_epoch(), 0);
+                before().finish(SyncBranch::HomeWriteback, SYNC_CP, seq, true, || panic!("stale epoch"));
+                ACTIVE.store(epoch | RRES_W, Release);
+                {
+                    let _unrelated = rres_w2::packet(start, 0x25).unwrap();
+                    before().finish(SyncBranch::OwnWrites, SYNC_CP, seq, true, || panic!("unrelated packet"));
+                }
+                assert_eq!(rres_w::sync_cause_epoch(), epoch);
+            });
+            assert!(empty.contains("capacity=1 status=empty lost=0 reason=no_match"));
         });
     }
 

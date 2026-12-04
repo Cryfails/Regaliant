@@ -2,7 +2,7 @@ use super::*;
 use crate::gpu::native_pass::direct::count_allocations;
 
 // These fixtures exercise the process-wide W0 counters.
-static WINDOW_TESTS: Mutex<()> = Mutex::new(());
+pub(super) static WINDOW_TESTS: Mutex<()> = Mutex::new(());
 
 fn move_report(exercise: impl FnOnce()) -> String {
     let _test = WINDOW_TESTS.lock();
@@ -27,7 +27,7 @@ fn move_report(exercise: impl FnOnce()) -> String {
 fn rres_w_confirmed_reopen_counts_when_the_part_ends_immediately() {
     let report = move_report(|| {
         batch_close(29, "submit_for", "full");
-        batch_open(30, true);
+        batch_open(30, true, 0);
     });
     assert!(report.contains("operation=reserve/full from_batch=29 to_batch=30"));
     assert!(report.contains("parts=1 events=1 detailed=1 unknown=0"), "{report}");

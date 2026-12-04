@@ -20147,7 +20147,7 @@ impl Exec {
             unsafe { ctx().device.cmd_write_timestamp(self.cmd(), vk::PipelineStageFlags::BOTTOM_OF_PIPE, bq, BQ_BATCH) };
         }
         self.recording = true;
-        w2::batch_open(self.batch_count, begin_recorded, w2_begin);
+        w2::batch_open(self.batch_count, begin_recorded, w2_begin, self.race_id);
         if !self.late.is_empty() {
             // (Cannot happen: a batch's close places or drops what it left.)
             late_add(self.c2_kind(), L_LEAK, 1);
@@ -26209,8 +26209,8 @@ impl Exec {
             waited.get_or_insert_with(std::time::Instant::now);
             self.c2_wait(0, 0);
             let observed = obs::sync::WaitClock::start();
-            self.home_write_back(reads);
-            self.flush();
+            // Treat the write-back and flush as one read-sync branch.
+            self.flush_read_sync(super::native_pass::rres_w::SyncBranch::HomeWriteback, reads);
             if let Some(wait) = observed {
                 wait.finish(reads, self.last_seq, obs::code::sync::HOME, self.sync_why as u64, obs::U);
             }
@@ -26324,7 +26324,7 @@ impl Exec {
                     crate::info!("gpu[{}]: held work reads its own held writes: {} (stages {:#x} {:#x})", self.name, hits.join(", "), self.sync_readers[0], self.sync_readers[1]);
                 }
                 let observed = obs::sync::WaitClock::start();
-                self.flush_for("reads own writes");
+                self.flush_read_sync(super::native_pass::rres_w::SyncBranch::OwnWrites, &[]);
                 if let Some(wait) = observed {
                     wait.finish(reads, self.last_seq, obs::code::sync::OPEN_BATCH, self.sync_why as u64, obs::U);
                 }
@@ -29353,6 +29353,29 @@ impl Exec {
             self.guard_would = true;
             RUN_GUARD_N[RGN_WOULD_STOP].fetch_add(1, Ordering::Relaxed);
             false
+        }
+    }
+
+    /// Observe only the two read-sync branches that can close work or give it back.
+    #[inline]
+    #[track_caller]
+    fn flush_read_sync(&mut self, branch: super::native_pass::rres_w::SyncBranch, reads: &[(u64, u64)]) {
+        use super::native_pass::rres_w as w;
+        let epoch = w::sync_cause_epoch();
+        let stopped_before = (epoch != 0).then(|| self.stopped);
+        // A deferred executor may stop at the home copy. A main executor may
+        // open a batch there, so take the source serial just before the flush.
+        if matches!(branch, w::SyncBranch::HomeWriteback) { self.home_write_back(reads); }
+        let before = stopped_before.map(|stopped| w::SyncBefore {
+            epoch, executor: self.race_id, batch: self.batch_count, seq: self.last_seq,
+            deferred: self.deferred, stopped,
+        });
+        match branch {
+            w::SyncBranch::HomeWriteback => self.flush(),
+            w::SyncBranch::OwnWrites => self.flush_for("reads own writes"),
+        }
+        if let Some(before) = before {
+            before.finish(branch, self.sync_why, self.last_seq, self.stopped, || RD_CP_IND.with(|ind| ind.get()));
         }
     }
 

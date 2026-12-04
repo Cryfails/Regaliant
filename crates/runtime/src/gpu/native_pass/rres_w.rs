@@ -337,6 +337,7 @@ struct Part {
     used_begin: bool,
     moved: bool,
     closes: details::Closes,
+    sync_follow: Option<details::SyncFollow>,
     unit_count: usize,
     old_ticks: u64,
     try_ticks: u64,
@@ -496,7 +497,7 @@ pub(super) fn start_part(walk: Walk, address: u64, first: usize, worker: bool, p
         let mut part = Part {
             walk, address, first, last: first, last_at: address, next_at: None, worker, bound: l.end, shortened: false, members: 0,
             reason: None, reasons: 0, batch: None, last_batch: None, placement: None, config: rres::PlaceConfig::read(),
-            depth: None, began: false, used_begin: false, moved: false, closes: details::Closes::default(), unit_count: 0,
+            depth: None, began: false, used_begin: false, moved: false, closes: details::Closes::default(), sync_follow: None, unit_count: 0,
             old_ticks: 0, try_ticks: 0, begin_ticks: 0, lookups: 0, hits: 0,
             evidence: [Evidence::default(); KINDS], member_units: [0; 4], drawn: false, stopped: false,
             repeat: false, member_index: None, member_union: None, vsharps: 0, large_vsharps: 0, scratch_full: full,
@@ -666,7 +667,7 @@ pub(in crate::gpu) fn batch(batch: u64, opened: bool) {
         {
             let (at, opcode, _) = l.packet;
             p.closes.discard_pending();
-            details::movement(p.walk.0, details::Move::unattributed(p, at, opcode, from, batch));
+            details::movement(p.walk.0, details::Move::unattributed(p, at, opcode, from, batch), false);
             l.mark_moved();
         }
     });
@@ -706,18 +707,76 @@ pub(super) fn batch_close(batch: u64, site: &'static str, reason: &'static str) 
     });
 }
 
-pub(super) fn batch_open(batch: u64, ok: bool) {
+pub(super) fn batch_open(batch: u64, ok: bool, executor: u64) {
     LOCAL.with(|local| {
         let Ok(mut l) = local.try_borrow_mut() else { return; };
         let Some(p) = &mut l.part else { return; };
         if !ok {
             p.closes.discard_pending();
         } else if let Some(movement) = p.closes.reopen(batch) {
+            let sync_follow = if let Some(follow) = &p.sync_follow {
+                let matched = follow.matches(executor, &movement);
+                p.sync_follow = None;
+                matched
+            } else { false };
             p.last_batch = Some(batch);
-            details::movement(p.walk.0, movement);
+            details::movement(p.walk.0, movement, sync_follow);
             l.mark_moved();
         }
     });
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::gpu) enum SyncBranch { HomeWriteback, OwnWrites }
+
+#[derive(Clone, Copy)]
+enum SyncOutcome { Submit(u64), GiveBack }
+
+pub(in crate::gpu) struct SyncBefore {
+    pub epoch: u64,
+    pub executor: u64,
+    pub batch: u64,
+    pub seq: u64,
+    pub deferred: bool,
+    pub stopped: bool,
+}
+
+impl SyncBefore {
+    pub(in crate::gpu) fn finish(self, branch: SyncBranch, why: usize, seq: u64, stopped: bool,
+        rd_cp_ind: impl FnOnce() -> bool,
+    ) {
+        let outcome = if self.deferred {
+            if self.stopped || !stopped { return; }
+            SyncOutcome::GiveBack
+        } else {
+            if seq <= self.seq { return; }
+            SyncOutcome::Submit(seq)
+        };
+        if super::packet::w_epoch() != self.epoch { return; }
+        LOCAL.with(|local| {
+            let Ok(mut l) = local.try_borrow_mut() else { return; };
+            let (packet, opcode, active) = l.packet;
+            let scope_end = l.end;
+            let Some(p) = l.part.as_mut().filter(|p|
+                active && packet == p.last_at && packet < scope_end && p.walk.0 == self.epoch
+                && p.members == 1 && p.first == p.last && !p.drawn)
+            else { return; };
+            if matches!(outcome, SyncOutcome::Submit(_)) && !p.closes.sync_closed(self.batch, packet) { return; }
+            if let Some(follow) = details::capture(self.epoch, || details::SyncCause {
+                walk: p.walk, first: p.first, member: p.last, draw: p.last_at, packet, opcode,
+                scope_end, worker: p.worker, executor: self.executor, batch: self.batch,
+                why, rd_cp_ind: why == crate::gpu::exec::SYNC_CP && rd_cp_ind(), branch, outcome,
+            }) {
+                p.sync_follow = Some(follow);
+            }
+        });
+    }
+}
+
+#[inline]
+pub(in crate::gpu) fn sync_cause_epoch() -> u64 {
+    let epoch = details::sync_cause_epoch();
+    if epoch != 0 && super::packet::w_epoch() == epoch { epoch } else { 0 }
 }
 
 pub(in crate::gpu) fn depth_try(probe: impl FnOnce() -> Answer) {
@@ -1235,7 +1294,7 @@ impl Local {
 mod report;
 pub(super) use report::render;
 mod details;
-pub(super) use details::{arm as arm_ranges, discard as discard_ranges};
+pub(super) use details::{arm as arm_ranges, arm_sync_cause, discard as discard_ranges};
 
 #[cfg(test)]
 mod tests;

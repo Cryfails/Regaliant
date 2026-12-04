@@ -797,10 +797,10 @@ pub(in crate::gpu) fn batch_close(batch: u64, site: &'static str, reason: &'stat
 }
 
 #[inline]
-pub(in crate::gpu) fn batch_open(batch: u64, recorded: bool, observation: route::BeginObservation) {
+pub(in crate::gpu) fn batch_open(batch: u64, recorded: bool, observation: route::BeginObservation, executor: u64) {
     match packet::rres_mode() {
         None => return,
-        Some(RresMode::Shadow) => return super::rres_w::batch_open(batch, recorded),
+        Some(RresMode::Shadow) => return super::rres_w::batch_open(batch, recorded, executor),
         Some(RresMode::Preflight) => {}
     }
     LOCAL.with_borrow_mut(|local| {

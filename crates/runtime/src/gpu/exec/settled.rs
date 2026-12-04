@@ -744,10 +744,18 @@ fn gens_of(ranges: &[GuestRange]) -> Option<u64> {
     Some(g)
 }
 
-/// Keeps a `Proven` answer for the check (`tune settle_check`).
+/// `Proven` answers not kept because the ring was busy (the completion thread rehashing): counted proven and dropped.
+static CHECK_BUSY: AtomicU64 = AtomicU64::new(0);
+
+/// Keeps a `Proven` answer for the check (`tune settle_check`). Never waits for the ring (the query takes no
+/// blocking lock): busy is dropped.
 fn check_note(ranges: &[GuestRange], proof: Proof) {
     let (hash, gens) = (hash_words(ranges), gens_of(ranges));
-    CHECK_RING.lock().note_if(true, ranges, proof, || hash, || gens);
+    let Some(mut ring) = CHECK_RING.try_lock() else {
+        CHECK_BUSY.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    ring.note_if(true, ranges, proof, || hash, || gens);
 }
 
 /// A batch completed (after its actions, `done_seq` is its sequence): the entries whose earlier batches are all
@@ -798,7 +806,8 @@ pub(in crate::gpu) fn render_rows(out: &mut String) {
         out.push('\n');
     }
     let ring = CHECK_RING.lock();
-    if super::super::tune::settle_check() != 0 || ring.proven > 0 {
-        let _ = writeln!(out, "NPASS SETTLE_CHECK proven={} checked={} missed={} ambiguous={} dropped={}", ring.proven, ring.checked, ring.missed, ring.ambiguous, ring.dropped);
+    let busy = CHECK_BUSY.load(Ordering::Acquire);
+    if super::super::tune::settle_check() != 0 || ring.proven + busy > 0 {
+        let _ = writeln!(out, "NPASS SETTLE_CHECK proven={} checked={} missed={} ambiguous={} dropped={}", ring.proven + busy, ring.checked, ring.missed, ring.ambiguous, ring.dropped + busy);
     }
 }

@@ -1,6 +1,50 @@
 use super::*;
 use crate::gpu::native_pass::direct::count_allocations;
 
+// These fixtures exercise the process-wide W0 counters.
+static WINDOW_TESTS: Mutex<()> = Mutex::new(());
+
+fn move_report(exercise: impl FnOnce()) -> String {
+    let _test = WINDOW_TESTS.lock();
+    let epoch = 45;
+    let walk = (epoch, 1, 2);
+    reset(epoch);
+    arm_ranges(epoch);
+    {
+        let _recording = chunk(epoch, 0x2000).unwrap();
+        start_part(walk, 0x1000, 0, true, 1, std::iter::empty());
+        member(walk, 0, 0x1000, None);
+        let _packet = packet(0x1000, 0x25);
+        batch(29, true);
+        exercise();
+    }
+    let mut out = String::new();
+    details::render(&mut out, "W0", "6", epoch, 1, TOTAL[MOVED].load(Relaxed));
+    out
+}
+
+#[test]
+fn rres_w_confirmed_reopen_counts_when_the_part_ends_immediately() {
+    let report = move_report(|| {
+        batch_close(29, "submit_for", "full");
+        batch_open(30, true);
+    });
+    assert!(report.contains("operation=reserve/full from_batch=29 to_batch=30"));
+    assert!(report.contains("parts=1 events=1 detailed=1 unknown=0"), "{report}");
+}
+
+#[test]
+fn rres_w_tracks_each_unattributed_batch_change_in_one_part() {
+    let report = move_report(|| {
+        batch(30, true);
+        batch(31, true);
+        batch(31, true);
+    });
+    assert!(report.contains("operation=unknown/unknown from_batch=29 to_batch=30"));
+    assert!(report.contains("operation=unknown/unknown from_batch=30 to_batch=31"), "{report}");
+    assert!(report.contains("parts=1 events=2 detailed=2 unknown=2"), "{report}");
+}
+
 #[test]
 fn rres_review_short_cached_index_extent_does_not_score() {
     let range = IndexRange { base: 0x1000, bytes: 0x2000 };
@@ -62,6 +106,7 @@ fn rres_w_warmed_tables_clear_after_one_full_part() {
 
 #[test]
 fn rres_w_two_runs_repeat_and_delta_keep_provenance_separate() {
+    let _test = WINDOW_TESTS.lock();
     const E: u64 = 32;
     let walk = (E, 1, 2);
     let sample = Key { kind: TSHARP, program: 1, slot: 1, variant: 0, words: [7; 8] };

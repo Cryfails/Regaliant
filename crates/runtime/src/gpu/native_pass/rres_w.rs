@@ -323,6 +323,7 @@ struct Part {
     reason: Option<Reason>,
     reasons: u64,
     batch: Option<u64>,
+    last_batch: Option<u64>,
     placement: Option<rres::PlacementWalk>,
     config: rres::PlaceConfig,
     depth: Option<Answer>,
@@ -461,7 +462,7 @@ pub(super) fn start_part(walk: Walk, address: u64, first: usize, worker: bool, p
         if full { add(INDEX_FULL, 1); }
         let mut part = Part {
             walk, address, first, last: first, last_at: address, next_at: None, worker, bound: l.end, shortened: false, members: 0,
-            reason: None, reasons: 0, batch: None, placement: None, config: rres::PlaceConfig::read(),
+            reason: None, reasons: 0, batch: None, last_batch: None, placement: None, config: rres::PlaceConfig::read(),
             depth: None, began: false, used_begin: false, moved: false, closes: details::Closes::default(), unit_count: 0,
             old_ticks: 0, try_ticks: 0, begin_ticks: 0, lookups: 0, hits: 0,
             evidence: [Evidence::default(); KINDS], member_units: [0; 4], drawn: false, stopped: false,
@@ -513,6 +514,7 @@ pub(super) fn prepare(exec: Option<&mut Exec>) {
         if p.began { p.begin_ticks = tick().wrapping_sub(start); }
         let start = tick();
         p.batch = exec.w_batch_open().then(|| exec.w_batch());
+        p.last_batch = p.batch;
         match exec.begin_place_try(p.config).map_err(Reason::place) {
             Ok(walk) => p.placement = Some(walk),
             Err(reason) => p.refuse(reason),
@@ -581,20 +583,16 @@ pub(in crate::gpu) fn try_place(exec: &Exec, kind: PlacementKind, base: u64, siz
 pub(in crate::gpu) fn batch(batch: u64, opened: bool) {
     LOCAL.with_borrow_mut(|l| {
         if l.at == 0 { return; }
-        if let Some(p) = &mut l.part && p.batch.is_some_and(|old| old != batch) && !p.moved {
-            if p.closes.last() != Some(batch) {
-                let (at, opcode, _) = l.packet;
-                p.closes.discard_pending();
-                details::movement(p.walk.0, details::Move::unattributed(p, at, opcode, batch));
-            }
-            p.moved = true;
-            p.depth = None;
-            p.placement = None;
-            p.member_units = [0; 4];
-            p.refuse(Reason::Batch);
-            if let Some(s) = &mut l.scratch { s.units.fill(None); }
-        } else if let Some(p) = &mut l.part && p.batch.is_none() && opened {
-            p.batch = Some(batch);
+        let Some(p) = &mut l.part else { return; };
+        if opened { p.batch.get_or_insert(batch); }
+        if (opened || p.last_batch.is_some())
+            && let Some(from) = p.last_batch.replace(batch)
+            && from != batch
+        {
+            let (at, opcode, _) = l.packet;
+            p.closes.discard_pending();
+            details::movement(p.walk.0, details::Move::unattributed(p, at, opcode, from, batch));
+            l.mark_moved();
         }
     });
 }
@@ -640,7 +638,9 @@ pub(super) fn batch_open(batch: u64, ok: bool) {
         if !ok {
             p.closes.discard_pending();
         } else if let Some(movement) = p.closes.reopen(batch) {
+            p.last_batch = Some(batch);
             details::movement(p.walk.0, movement);
+            l.mark_moved();
         }
     });
 }
@@ -877,6 +877,7 @@ pub(in crate::gpu) fn recorded(batch: u64, repeat: bool) {
         p.drawn = true;
         p.repeat = repeat;
         if p.batch.is_none() { p.batch = Some(batch); }
+        p.last_batch.get_or_insert(batch);
         p.used_begin |= p.batch == Some(batch);
     });
 }
@@ -1087,6 +1088,17 @@ fn rres_w2_probe_width_uses_the_same_table_and_bounded_checks() {
 }
 
 impl Local {
+    fn mark_moved(&mut self) {
+        let part = self.part.as_mut().unwrap();
+        if part.moved { return; }
+        part.moved = true;
+        part.depth = None;
+        part.placement = None;
+        part.member_units = [0; 4];
+        part.refuse(Reason::Batch);
+        if let Some(scratch) = &mut self.scratch { scratch.units.fill(None); }
+    }
+
     fn flush(&mut self) {
         self.at = 0;
         let Some(p) = self.part.take() else { return; };

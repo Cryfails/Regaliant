@@ -34,9 +34,9 @@ impl Move {
         Self { walk: part.walk, first: part.first, member: part.last, at, opcode, operation: Some((site, reason)), from, to: from }
     }
 
-    pub(super) fn unattributed(part: &Part, at: u64, opcode: u32, to: u64) -> Self {
+    pub(super) fn unattributed(part: &Part, at: u64, opcode: u32, from: u64, to: u64) -> Self {
         Self { walk: part.walk, first: part.first, member: part.last, at, opcode,
-            operation: None, from: part.batch.unwrap_or(to), to }
+            operation: None, from, to }
     }
 
     fn render(self, out: &mut String, label: &str, view: &str) {
@@ -49,15 +49,13 @@ impl Move {
 }
 
 #[derive(Default)]
-pub(super) struct Closes { pending: Option<Move>, last: Option<u64> }
+pub(super) struct Closes { pending: Option<Move> }
 impl Closes {
-    pub(super) fn last(&self) -> Option<u64> { self.last }
     pub(super) fn discard_pending(&mut self) { self.pending = None; }
     pub(super) fn close(&mut self, close: Move) { self.pending = Some(close); }
     pub(super) fn reopen(&mut self, to: u64) -> Option<Move> {
         let mut close = self.pending.take().filter(|close| close.from != to)?;
         close.to = to;
-        self.last = Some(to);
         Some(close)
     }
 }
@@ -179,11 +177,9 @@ fn rres_w_forced_move_reports_close_and_new_serial_against_stable_control() {
         operation: Some(("reserve", "full")), from: 29, to: 29 };
     timeline.close(close);
     assert!(timeline.reopen(29).is_none());
-    assert_eq!(timeline.last(), None);
     timeline.close(close);
     let mut out = String::new();
     timeline.reopen(30).unwrap().render(&mut out, "W0", "1");
-    assert_eq!(timeline.last(), Some(30));
     assert!(timeline.reopen(30).is_none());
     assert!(out.contains("operation=reserve/full from_batch=29 to_batch=30 phase=before_first claims=0"));
 }

@@ -1041,7 +1041,6 @@ impl Window {
         out.push_str(&rows);
         if let Some(handover) = &self.handover {
             handover.render(&mut out, intervals, flightrec::frequency_hz());
-            super::packet::render_c2w(&mut out, self.label, self.options.view, intervals, 0.0, None);
             return out;
         }
         if self.reader_proof {
@@ -1121,8 +1120,8 @@ impl Window {
             let clean = self.reader_capture && complete && walk_complete
                 && !out.lines().any(|line| line.starts_with("NPASS READER_LOSS "));
             super::packet::render(&mut out, self.label, self.options.view, &comparison, clean);
-            super::packet::render_c2w(&mut out, self.label, self.options.view, intervals, self.pair_ticks, self.c3.as_deref());
             if let Some(c3) = &self.c3 {
+                super::packet::render_c2w(&mut out, self.label, self.options.view, intervals, self.pair_ticks, Some(c3));
                 super::packet::render_c3(&mut out, self.label, self.options.view, intervals, self.pair_ticks, c3);
             }
             if self.options.c2w || super::direct::store::startup::stamp_enabled() {
@@ -1135,8 +1134,6 @@ impl Window {
             if rres_label(self.label) {
                 super::rres_w::render(&mut out, self.label, self.options.view, intervals);
             }
-        } else {
-            super::packet::render_c2w(&mut out, self.label, self.options.view, intervals, 0.0, None);
         }
         super::packet::render_memory(&mut out, self.label, self.level);
         super::fault::render(&mut out, self.label, self.intervals as u64);
@@ -1212,6 +1209,92 @@ mod tests {
     use super::*;
 
     static ARM_TEST: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn c2_report_windows_fixture() {
+        use crate::hle::libs::videoout::FlipReceipt;
+        use super::super::packet::c3::{Mode, Score};
+        use std::sync::Arc;
+
+        const CHILD: &str = "NPASS_C2_REPORT_FIXTURE";
+        const LABELS: &[&str] = &[
+            "X", "S", "A", "H", "E1", "A2", "K", "K2", "K2T", "N", "U", "F", "R",
+            "W", "W0", "W2", "TM", "T", "L", "A3", "P", "A4", "O1", "O2", "O3",
+        ];
+        if std::env::var_os(CHILD).is_some() {
+            // Use fresh packet totals and deterministic flip edges for every report.
+            crate::hle::kernel::time::init_fixture(4_000_000_000);
+            super::super::packet::install();
+            for (index, &label) in LABELS.iter().enumerate() {
+                let (_, level, rcs, sample, reader_capture, reader_disables) = arm_settings(label).unwrap();
+                let words: &[&str] = match label {
+                    "N" | "U" => &["view=6", "preset_hook", "native_emit=2"],
+                    "F" => &["view=6", "preset_hook", "native_emit=4"],
+                    "K2" => &["view=6", "preset_hook"],
+                    "TM" => &["view=6", "oldcore_time=match"],
+                    "T" => &["view=6", "oldcore_time=timed"],
+                    _ => &["view=6"],
+                };
+                let options = ArmOptions::parse(words.iter().copied()).unwrap().packet_options(label).unwrap();
+                let epoch = index as u64 + 1;
+                let c3 = options.c2w.then(|| Arc::new(Score::new(epoch, match label {
+                    "U" => Mode::ForcedOld, "F" => Mode::DepthWritesOff, _ => Mode::Native,
+                })));
+                let intervals = if c3.is_some() { 32 } else if level == 3 { SHORT_INTERVALS } else { LONG_INTERVALS };
+                let window = Window {
+                    oldcore: None, w2: None, c3, meter_edges: false, label, epoch, level, rcs, sample,
+                    reader_capture, seal_order: false, lower_draw: false, reader_proof: false,
+                    draw_sites: false, options, reader_disables, tsc_pair_ticks: 2.0,
+                    intervals, pair_ticks: 3.0, price: None,
+                    handover: (level == 3).then(|| super::super::handover::Score::arm(epoch).unwrap()),
+                    origin: Some((100, 1_000)),
+                };
+                let edges = |sequence| Some(flightrec::AcceptedFlip {
+                    sequence, submission: sequence, tick: sequence * 10,
+                    receipt: FlipReceipt { display_ordinal: sequence, generation: 1, ticket: None },
+                });
+                let shown = |ordinal| Some(flightrec::PresentedFlip {
+                    ordinal, generation: 1, tick: ordinal * 10, shown: ordinal * 10 + 1,
+                });
+                let cut = |sequence| {
+                    let mut fields = [0; CUT_FIELDS];
+                    fields[0] = sequence * 128;
+                    fields[4..UPLOADS].copy_from_slice(&[level, rcs, 0, sample]);
+                    Some(fields)
+                };
+                let report = window.render_with_edges(0, 0, 0, true, edges, shown, cut);
+                println!("BEGIN C2 WINDOW {label}\n{report}END C2 WINDOW {label}");
+            }
+            return;
+        }
+
+        let module = module_path!().split_once("::").unwrap().1;
+        let fixture = format!("{module}::c2_report_windows_fixture");
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &fixture, "--nocapture"]).env(CHILD, "1").output().unwrap();
+        assert!(child.status.success(), "{}", String::from_utf8_lossy(&child.stderr));
+        let dump = String::from_utf8(child.stdout).unwrap();
+        for &label in LABELS {
+            let begin = format!("BEGIN C2 WINDOW {label}");
+            let end = format!("END C2 WINDOW {label}");
+            let lines: Vec<_> = dump.lines().skip_while(|line| !line.ends_with(&begin)).skip(1)
+                .take_while(|line| *line != end).collect();
+            assert!(lines.first().is_some_and(|line| line.starts_with("NPASS WINDOW ")), "missing {label} report");
+            let rows: Vec<_> = lines.iter().enumerate()
+                .filter(|(_, line)| line.starts_with("NPASS C2 label=") || line.starts_with("NPASS C2_PRICE ")
+                    || line.starts_with("NPASS C2_SMOKE ")).collect();
+            if c3_label(label) {
+                assert_eq!(rows.len(), 3, "{label}");
+                for ((index, line), (offset, kind)) in rows.iter().zip(["C2", "C2_PRICE", "C2_SMOKE"].into_iter().enumerate()) {
+                    assert_eq!(*index, rows[0].0 + offset, "{label}");
+                    assert!(line.starts_with(&format!("NPASS {kind} label={label} ")), "{line}");
+                }
+            } else {
+                assert!(rows.is_empty(), "{label} printed C2 census rows");
+                assert!(!lines.iter().any(|line| line.starts_with("NPASS C3")), "{label} printed C3 rows");
+            }
+        }
+    }
 
     #[test]
     fn share_expands_by_actual_eligible_walks_and_sample_size() {

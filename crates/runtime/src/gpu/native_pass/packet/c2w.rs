@@ -150,17 +150,16 @@ impl Totals {
 pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, flips: u64, pair: f64,
     score: Option<&c3::Score>,
 ) {
-    let totals = score.map(|score| &score.opening);
-    let price = C2Summary::collect(totals.map(|totals| &totals.price), pair);
-    let hz = score.map_or(0, |_| crate::gpu::flightrec::frequency_hz());
-    if let Some(totals) = totals { totals.render_c2(out, label, &price, hz, pair); }
-    let (old_draw_in_owned, replay_after_emit) = score.map(c3::Score::redraw_counts).unwrap_or_default();
+    let Some(score) = score else { return; };
+    let totals = &score.opening;
+    let price = C2Summary::collect(Some(&totals.price), pair);
+    let hz = crate::gpu::flightrec::frequency_hz();
+    totals.render_c2(out, label, &price, hz, pair);
+    let (old_draw_in_owned, replay_after_emit) = score.redraw_counts();
     report_price_and_smoke(out, label, flips, hz, pair, &price, old_draw_in_owned, replay_after_emit);
-    if let Some(totals) = totals {
-        use super::super::direct::{counts::default_line, record::LINE_WIDTH_DEFAULT};
-        let _ = writeln!(out, "{}", default_line(LINE_WIDTH_DEFAULT));
-        render_inputs(out, label, view, totals.matched.load(Relaxed));
-    }
+    use super::super::direct::{counts::default_line, record::LINE_WIDTH_DEFAULT};
+    let _ = writeln!(out, "{}", default_line(LINE_WIDTH_DEFAULT));
+    render_inputs(out, label, view, totals.matched.load(Relaxed));
 }
 
 fn report_price_and_smoke(out: &mut String, label: &str, flips: u64, hz: u64, pair: f64, price: &C2Summary,
@@ -319,7 +318,7 @@ mod tests {
     }
 
     #[test]
-    fn c2_off_rows_are_zero_and_the_clock_is_never_called() {
+    fn c2_off_omits_rows_and_never_calls_the_clock() {
         let mut price = C2Price::with_clock(false, || panic!("off clock read"));
         let Preflight::Prepared(mut ready) =
             part::preflight(TAG, FAMILY, 0..1, ID, CLEAR, &mut price, |price| {
@@ -333,12 +332,11 @@ mod tests {
         price.phase(C2Phase::Close, |_| drop(ready));
         let mut out = String::new();
         render(&mut out, "A", Some(6), 0, 5.0, None);
+        assert!(out.is_empty());
         let prices = C2Prices::new();
         prices.fold(&price);
-        let mut folded = String::new();
         let summary = C2Summary::collect(Some(&prices), 5.0);
-        report_price_and_smoke(&mut folded, "A", 0, 1, 5.0, &summary, 0, 0);
-        assert_eq!(out, folded);
+        report_price_and_smoke(&mut out, "A", 0, 1, 5.0, &summary, 0, 0);
         for (kind, line) in [("C2_PRICE", row(&out, "NPASS C2_PRICE label=A ")),
             ("C2_SMOKE", row(&out, "NPASS C2_SMOKE label=A "))]
         {

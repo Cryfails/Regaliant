@@ -29,6 +29,11 @@ pub fn init() {
     });
 }
 
+#[cfg(test)]
+pub(crate) fn init_fixture(tsc_hz: u64) {
+    assert!(CLOCK.set(Clock { start: Instant::now(), tsc_hz }).is_ok());
+}
+
 fn clock() -> &'static Clock {
     CLOCK.get().expect("time::init not called")
 }

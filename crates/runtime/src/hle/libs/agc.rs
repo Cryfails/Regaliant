@@ -68,6 +68,8 @@ fn alloc_dw_inner<const OBSERVE: bool>(buf: u64, n: u32) -> (u64, bool) {
             let reserved = rd32(buf + cb::RESERVED_DW) as u64;
             grew = OBSERVE;
             crate::gpu::native_pass::order::invalidate(buf);
+            let stamp_epoch = crate::gpu::native_pass::clip::stamp::epoch();
+            if stamp_epoch != 0 { crate::gpu::native_pass::clip::stamp::invalidate(stamp_epoch, buf); }
             let tracked = crate::gpu::native_pass::handover::invalidate_grow(buf);
             let ok = crate::hle::call_guest(callback, &[buf, n as u64 + reserved, rd64(buf + cb::USER_DATA)]) & 0xFF != 0;
             // A failed callback can still change storage.

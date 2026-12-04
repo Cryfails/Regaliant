@@ -80,7 +80,7 @@ fn enc_mov_load(reg: u8, disp: i32) -> Vec<u8> {
     v
 }
 
-fn enc_jmp(from: u64, to: u64) -> Option<[u8; 5]> {
+pub(crate) fn enc_jmp(from: u64, to: u64) -> Option<[u8; 5]> {
     let rel = to as i64 - (from as i64 + 5);
     let rel32 = i32::try_from(rel).ok()?;
     let mut b = [0xE9, 0, 0, 0, 0];
@@ -497,7 +497,22 @@ impl<'a> Patcher<'a> {
     pub(crate) fn hook_group_with_replay(
         &mut self, ranges: &[(u64, u64)], sites: &[GatedHook], mode: impl Fn(u64) -> HookReplay,
     ) -> Result<(), (u64, String)> {
-        let result = self.install_hook_group(ranges, sites, mode);
+        self.hook_group_impl(ranges, sites, mode, None)
+    }
+
+    /// Returns the planned destinations independently of the patched image.
+    pub(crate) fn hook_group_with_targets(
+        &mut self, ranges: &[(u64, u64)], sites: &[GatedHook], targets: &mut [u64],
+    ) -> Result<(), (u64, String)> {
+        assert_eq!(sites.len(), targets.len());
+        self.hook_group_impl(ranges, sites, |_| HookReplay::Plain, Some(targets))
+    }
+
+    fn hook_group_impl(
+        &mut self, ranges: &[(u64, u64)], sites: &[GatedHook], mode: impl Fn(u64) -> HookReplay,
+        targets: Option<&mut [u64]>,
+    ) -> Result<(), (u64, String)> {
+        let result = self.install_hook_group(ranges, sites, mode, targets);
         if let Some(arena) = &mut self.native_arena {
             match &result {
                 Ok(()) => arena.installed += sites.len(),
@@ -517,7 +532,10 @@ impl<'a> Patcher<'a> {
         result
     }
 
-    fn install_hook_group(&mut self, ranges: &[(u64, u64)], sites: &[GatedHook], mode: impl Fn(u64) -> HookReplay) -> Result<(), (u64, String)> {
+    fn install_hook_group(
+        &mut self, ranges: &[(u64, u64)], sites: &[GatedHook], mode: impl Fn(u64) -> HookReplay,
+        mut targets: Option<&mut [u64]>,
+    ) -> Result<(), (u64, String)> {
         let Some(first) = sites.first() else { return Ok(()) };
         self.prepare_hook_allocator().map_err(|e| (first.rva, e))?;
         let mut used = self.tramp_used;
@@ -531,6 +549,7 @@ impl<'a> Patcher<'a> {
                 return Err(fault("hook spans overlap".into()));
             }
             let tramp_at = self.tramp_base + used as u64;
+            if let Some(targets) = targets.as_deref_mut() { targets[index] = tramp_at; }
             if enc_jmp(self.base + patch, tramp_at).is_none() {
                 return Err(fault("trampoline out of rel32 range".into()));
             }

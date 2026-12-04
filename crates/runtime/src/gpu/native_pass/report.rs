@@ -181,6 +181,8 @@ pub(crate) fn reset() -> Result<(), &'static str> {
     reader_cost::stop();
     super::packet::stop();
     super::direct::counts::arm_keys(false);
+    super::clip::stamp::stop();
+    super::handover::set_clip_init(false);
     super::rres_w2::stop();
     super::witness::lower_draw::arm(0);
     EPOCH.store(0, Ordering::Release);
@@ -259,6 +261,11 @@ struct ArmOptions {
     c2w: bool,
     c2_fault: bool,
     c3_stop_trace: bool,
+    clip_check: bool,
+    clip_hooks: bool,
+    clip_stamp: bool,
+    clip_stamp_audit: bool,
+    viewport_hooks: bool,
     view: Option<u32>,
     oldcore_time: oldcore::Mode,
 }
@@ -291,6 +298,11 @@ impl ArmOptions {
                     options.c2w = true;
                     options.c2_fault = word.ends_with('4');
                 }
+                "clip_check" => options.clip_check = true,
+                "clip_hooks" => options.clip_hooks = true,
+                "clip_stamp" => options.clip_stamp = true,
+                "clip_stamp_audit" => options.clip_stamp_audit = true,
+                "viewport_hooks" => options.viewport_hooks = true,
                 "oldcore_time=match" => options.oldcore_time = oldcore::Mode::Match,
                 "oldcore_time=timed" => options.oldcore_time = oldcore::Mode::Timed,
                 word if word.starts_with("view=") => {
@@ -303,7 +315,11 @@ impl ArmOptions {
     }
 
     fn packet_options(mut self, label: &str) -> Result<Self, &'static str> {
-        if (self.preset_hook || self.armed_ro_reads || self.site_timers || self.legacy_reads || self.witness_b) && !packet_label(label) { return Err(USAGE); }
+        if (self.preset_hook || self.armed_ro_reads || self.site_timers || self.legacy_reads
+            || self.witness_b || self.clip_check || self.clip_hooks || self.clip_stamp || self.clip_stamp_audit || self.viewport_hooks)
+            && !packet_label(label) { return Err(USAGE); }
+        if self.clip_stamp && !self.clip_hooks { return Err("clip_stamp requires clip_hooks"); }
+        if self.clip_stamp_audit && !self.clip_stamp { return Err("clip_stamp_audit requires clip_stamp"); }
         if self.refuse_armed && (label != "K" || self.armed_ro_reads) { return Err(USAGE); }
         if self.c2w && (!c3_label(label) || self.legacy_reads) { return Err(USAGE); }
         if self.c2_fault != (label == "F") { return Err(USAGE); }
@@ -416,6 +432,14 @@ pub(crate) fn arm<'a>(
             return Err("reader capture requires DS_NATIVE_PASS_HOOKS=1 at startup");
         }
         if options.draw_sites { draw_sites::require_hooks()?; }
+        if options.clip_hooks && readers::registry().and_then(|registry| registry.clip_hook_image()).is_none() {
+            return Err("clip_hooks requires DS_NPASS_CLIP_HOOKS=1 at startup");
+        }
+        if (options.clip_check && !options.clip_hooks || options.viewport_hooks)
+            && readers::registry().and_then(|registry| registry.clip_image).is_none()
+        {
+            return Err("clip_check and viewport_hooks require DS_NPASS_7B=1 at startup");
+        }
         if options.fam2_rows && !super::span::fam2::rows::ready() {
             return Err("npass arm fam2_rows needs a level 1 label and the row marker hooks");
         }
@@ -474,7 +498,7 @@ fn arm_window<'a>(
     }
     let epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
     super::fault::reset();
-    if epoch > readers::MAX_EPOCH.min(EPOCH_NUMBER) || (draw_sites && epoch > draw_sites::MAX_EPOCH) {
+    if epoch > readers::MAX_EPOCH.min(EPOCH_NUMBER).min(super::packet::EPOCH_LIMIT) || (draw_sites && epoch > draw_sites::MAX_EPOCH) {
         return Err("npass window epoch exhausted");
     }
     let handover = (level == 3).then(|| super::handover::Score::arm(epoch)).transpose()?;
@@ -565,8 +589,23 @@ fn arm_window<'a>(
             let (fe2, r2_check, late_place, img_once) = (config.fe2 as u8, config.r2_check as u8, config.late_place, config.img_once);
             crate::info!("NPASS RRES_HEADER label={label} fe2={fe2} r2_check={r2_check} late_place={late_place} img_once={img_once}");
         }
+        let clip_image = if options.clip_hooks {
+            Some(readers::registry().and_then(|registry| registry.clip_hook_image()) == Some(true))
+        } else {
+            options.clip_check.then(|| readers::registry().and_then(|registry| registry.clip_image) == Some(true))
+        };
+        let viewport_image = options.viewport_hooks.then(|| readers::registry().is_some_and(|registry| registry.viewport_image()));
+        if options.clip_stamp {
+            // The fold runs from here on, one flip or more before the comparison window counts.
+            let ready = super::CB_INIT_INSTALLED.load(Ordering::Acquire)
+                && readers::registry().is_some_and(|registry| registry.clip_stamp_image());
+            super::clip::stamp::arm(epoch, ready);
+            super::clip::stamp::arm_audit(options.clip_stamp_audit);
+            super::handover::set_clip_init(ready);
+        }
         super::packet::arm(epoch, packet_only, options.preset_hook, options.armed_ro_reads,
-            options.site_timers, options.legacy_reads, label, options.witness_b, rres_w, label == "W2", c3);
+            options.site_timers, options.legacy_reads, label, options.witness_b, rres_w, label == "W2", c3,
+            clip_image, viewport_image, options.clip_hooks);
     }
     readers::arm(epoch, reader_capture && level == 1, level == 1 && !packet_only && !oldcore_only, reader_disables);
     if draw_sites {
@@ -613,7 +652,7 @@ pub(super) fn readers_off(finish: impl FnOnce()) {
 }
 
 pub(crate) const USAGE: &str =
-    "usage: npass reset | npass arm <X|A|H|E1|A2|K|K2|K2T|N|U|F|R|TM|T|W|W0|W2|L|A3|P|A4|O1|O2|O3|S> <8|32|128> [seal_order=<0|1>] [cull_join=<0|1>] [lower_draw] [fam2_rows] [draw_sites=<0|1>] [reader_proof=<0|1>] [setters] [preset_hook] [armed_ro_reads|refuse_armed] [site_timers] [legacy_reads] [witness_b] [native_emit=2|4] [c3_stop_trace] [oldcore_time=<match|timed>] [view=<n>] | npass report | npass switch stream_receipts <0|1> | npass fault_shadow <0|1>";
+    "usage: npass reset | npass arm <X|A|H|E1|A2|K|K2|K2T|N|U|F|R|TM|T|W|W0|W2|L|A3|P|A4|O1|O2|O3|S> <8|32|128> [seal_order=<0|1>] [cull_join=<0|1>] [lower_draw] [fam2_rows] [draw_sites=<0|1>] [reader_proof=<0|1>] [setters] [preset_hook] [armed_ro_reads|refuse_armed] [site_timers] [legacy_reads] [witness_b] [clip_check] [clip_hooks] [clip_stamp] [clip_stamp_audit] [viewport_hooks] [native_emit=2|4] [c3_stop_trace] [oldcore_time=<match|timed>] [view=<n>] | npass report | npass switch stream_receipts <0|1> | npass fault_shadow <0|1>";
 
 fn require_measurement() -> Result<(), &'static str> {
     if flightrec::measurement_owned_by(flightrec::MeasurementOwner::NativePass) {
@@ -884,6 +923,8 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
         let mem = super::memory::report(window.label, window.epoch);
         super::packet::stop();
         super::direct::counts::arm_keys(false);
+        super::clip::stamp::stop();
+        super::handover::set_clip_init(false);
         super::rres_w2::stop();
         let packet_tallies_complete = !packet_label(window.label) || super::packet::tallies_complete(window.epoch);
         let mut result = window.render(eligible, entered, closed, packet_tallies_complete);
@@ -1157,6 +1198,9 @@ impl Window {
             if self.options.c2w || super::direct::store::startup::stamp_enabled() {
                 super::direct::store_client::render(&mut out, self.label);
             }
+            if self.options.clip_stamp {
+                super::clip::stamp::render(&mut out, self.label, self.options.view, self.epoch, intervals);
+            }
             if self.label == "K2T" {
                 super::packet::render_header_window(&mut out, self.epoch,
                     self.origin.map(|_| first + 1..last + 1), complete);
@@ -1420,6 +1464,13 @@ mod tests {
             assert!(armed.site_timers && armed.legacy_reads && armed.armed_ro_reads);
         }
         assert!(options.packet_options("A").is_err());
+    }
+
+    #[test]
+    fn clip_stamp_has_one_mode_and_the_walk_mode_is_gone() {
+        assert!(ArmOptions::parse(["clip_hooks", "clip_stamp"]).unwrap().packet_options("K2").is_ok());
+        assert!(ArmOptions::parse(["clip_hooks", "clip_stamp", "clip_stamp_mode=walk"]).is_err());
+        assert!(ArmOptions::parse(["clip_hooks", "clip_stamp", "clip_stamp_mode=hash"]).is_err());
     }
 
     #[test]

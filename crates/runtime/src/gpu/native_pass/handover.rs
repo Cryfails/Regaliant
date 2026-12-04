@@ -16,6 +16,7 @@ const SCRATCH_BYTES: usize = 4096;
 
 // Capture bit and published marker references share the lifecycle gate.
 const ORDER_INIT: u32 = 1 << 31;
+const CLIP_INIT: u32 = 1 << 30;
 static LIVE: AtomicU32 = AtomicU32::new(0);
 static INVALIDATED: AtomicU64 = AtomicU64::new(0);
 static CONSTRUCTIONS: OnceLock<Mailbox<ConstructionBook>> = OnceLock::new();
@@ -37,11 +38,16 @@ pub(crate) fn init_gate_address() -> u64 { LIVE.as_ptr() as u64 }
 pub(crate) fn init_active() -> bool { LIVE.load(Relaxed) != 0 }
 
 #[inline]
-pub(crate) fn tracking() -> bool { LIVE.load(Relaxed) & !ORDER_INIT != 0 }
+pub(crate) fn tracking() -> bool { LIVE.load(Relaxed) & !(ORDER_INIT | CLIP_INIT) != 0 }
 
 pub(super) fn set_order_init(enabled: bool) {
     if enabled { LIVE.fetch_or(ORDER_INIT, Release); }
     else { LIVE.fetch_and(!ORDER_INIT, Release); }
+}
+
+pub(super) fn set_clip_init(enabled: bool) {
+    if enabled { LIVE.fetch_or(CLIP_INIT, Release); }
+    else { LIVE.fetch_and(!CLIP_INIT, Release); }
 }
 
 pub(super) fn set_capture(active: bool) {
@@ -1013,6 +1019,63 @@ mod tests {
         assert_eq!(effects, ordinary);
         assert_eq!(score.handed_over.load(Relaxed), 3);
         assert_eq!(score.pending.load(Acquire), 0);
+    }
+
+    // The score of a replay and helper-overlap flow (sealed 3, handed over 2, one overlapping helper),
+    // as the S window prints it: the HANDOVER row, which holds no clock.
+    fn overlap_flow_handover_row() -> String {
+        let words = [NOP; 3];
+        let score = test_score();
+        let range = BASE + 4..BASE + 12;
+        let submission = submit(vec![marker(&words, range.clone(), &score)]);
+        let mut interior = Occurrence::new(&submission, 0, range.start + 4, false).unwrap();
+        assert!(interior.boundary().is_none());
+        interior.invalidate();
+        let mut overlap = Occurrence::new(&submission, 0, BASE, true).unwrap();
+        overlap.reached();
+        overlap.refuse(Refusal::OverlappingHelper);
+        let mut first = Occurrence::new(&submission, 0, BASE, true).unwrap();
+        first.advance_past(BASE);
+        compare_fixture(&mut first, &words, None);
+        let mut rewinds = Rewinds::default();
+        rewinds.keep(first);
+        let mut first = rewinds.take(&submission, 0).unwrap();
+        first.advance_past(range.start + 4);
+        first.finish();
+        let mut replay = Occurrence::new(&submission, 0, BASE, true).unwrap();
+        compare_fixture(&mut replay, &words, None);
+        replay.finish();
+        assert_eq!(score.pending.load(Acquire), 0);
+        let mut out = String::new();
+        score.render(&mut out, 0, 10_000_000);
+        out.lines().find(|row| row.starts_with("NPASS HANDOVER label=S ")).unwrap().to_owned()
+    }
+
+    // The same row as trunk 5f086ee1 wrote it. The stamp is process-wide state, so the test runs in a child of its own.
+    const HANDOVER_S_TRUNK_ROW: &str = include_str!("packet/stamp_off_trunk_handover_row_5f086ee1.txt");
+
+    #[test]
+    fn stamp_off_and_armed_handover_s_row_match_base_trunk() {
+        const CHILD: &str = "NPASS_HANDOVER_S_FIXTURE";
+        if std::env::var_os(CHILD).is_none() {
+            let module = module_path!().split_once("::").unwrap().1;
+            let test = format!("{module}::stamp_off_and_armed_handover_s_row_match_base_trunk");
+            let ran = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &test, "--nocapture"]).env(CHILD, "1").output().unwrap();
+            assert!(ran.status.success(), "{}
+{}", String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr));
+            return;
+        }
+        assert_eq!(super::super::clip::stamp::epoch(), 0, "the stamp is off");
+        let trunk = HANDOVER_S_TRUNK_ROW.trim_end();
+        assert_eq!(overlap_flow_handover_row(), trunk, "stamp off");
+        // What the window's arming does: the stamp is armed and the construction hooks are live.
+        super::super::clip::stamp::arm(1, true);
+        set_clip_init(true);
+        let armed = overlap_flow_handover_row();
+        set_clip_init(false);
+        super::super::clip::stamp::stop();
+        assert_eq!(armed, trunk, "stamp armed");
     }
 
     #[test]

@@ -208,7 +208,13 @@ pub const DEFAULTS: [DefaultRow; 10] = [
         },
     },
     console_reset("raster.depth_clamp", setters::Field::DepthClamp),
-    DefaultRow { field: "raster.depth_clip", source: DefaultSource::Unreadable("depth_clip_card_order_pending") },
+    DefaultRow {
+        field: "raster.depth_clip",
+        source: DefaultSource::GameWord {
+            field: "raster.depth_clip",
+            source: "game_immediate_closed_window: OR 0x04000000 at +0x903857/+0x994f22, AND 0xf3ffffff at +0x903845/+0x994afe/+0x994f0c",
+        },
+    },
     console_reset("raster.sample_mask", setters::Field::SampleMask),
     console_reset("raster.alpha_to_coverage", setters::Field::AlphaToCoverage),
     DefaultRow {

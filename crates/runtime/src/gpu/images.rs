@@ -1161,6 +1161,9 @@ mod rres_try_tests {
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
+    // These tests take the shared image lock and cache; one at a time.
+    static SERIAL: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
     fn depth_surface_fixture() -> Surface {
         Surface {
             base: 0x4000, format: vk::Format::D32_SFLOAT, width: 64, height: 64,
@@ -1171,6 +1174,7 @@ mod rres_try_tests {
 
     #[test]
     fn rres_target_try_reads_only_the_current_memo() {
+        let _serial = SERIAL.lock();
         let surface = depth_surface_fixture();
         let images = IMAGES.lock();
         assert_eq!(count_allocations(|| target_try(&surface)), (None, 0));
@@ -1192,6 +1196,7 @@ mod rres_try_tests {
 
     #[test]
     fn rres_view_try_checks_generation_and_refuses_a_busy_cache() {
+        let _serial = SERIAL.lock();
         use std::sync::atomic::Ordering::Acquire;
         let t = Tsharp::decode(&[1; 8]);
         let shared = SHARED_VIEWS.write();
@@ -1217,6 +1222,7 @@ mod rres_try_tests {
 
     #[test]
     fn rres_sampler_try_is_prompt_and_allocation_free_while_images_is_held() {
+        let _serial = SERIAL.lock();
         let words = [1, 2, 3, 4];
         let images = IMAGES.lock();
         assert!(images.is_none());
@@ -1249,6 +1255,7 @@ mod rres_try_tests {
 
     #[test]
     fn rres_depth_growth_requires_a_current_no_growth_entry() {
+        let _serial = SERIAL.lock();
         let surface = depth_surface_fixture();
         let old = ImageKey {
             base: surface.base, format: surface.format, width: 32, height: 64,

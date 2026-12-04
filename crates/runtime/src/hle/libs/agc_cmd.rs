@@ -143,6 +143,8 @@ fn emit(cb: u64, dw: &[u32]) -> u64 {
         };
         unsafe { std::ptr::copy_nonoverlapping(dw.as_ptr(), p as *mut u32, dw.len()) };
         if let Some(write) = write { write.complete(); }
+        let stamp = crate::gpu::native_pass::clip::stamp::epoch();
+        if stamp != 0 { crate::gpu::native_pass::clip::stamp::emit(stamp, cb, p, dw); }
     }
     p
 }
@@ -194,6 +196,8 @@ fn emit_observed(cb: u64, dw: &[u32]) -> u64 {
         };
         unsafe { std::ptr::copy_nonoverlapping(dw.as_ptr(), p as *mut u32, dw.len()) };
         if let Some(write) = write { write.complete(); }
+        let stamp = crate::gpu::native_pass::clip::stamp::epoch();
+        if stamp != 0 { crate::gpu::native_pass::clip::stamp::emit(stamp, cb, p, dw); }
     }
     if !packets {
         return p;

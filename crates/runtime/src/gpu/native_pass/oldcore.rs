@@ -48,6 +48,7 @@ const PATH_THREAD: usize = PATHS.len() * THREADS.len();
 const PROVISIONAL_ROW: usize = Path::Unknown as usize * 2 + 1;
 const SUBMITTED: u8 = 1;
 const RETRY_WON: u8 = 2;
+const RETRY_CANCELLED: u8 = 0x40;
 const RETRY_CREDIT: u8 = 0x80;
 
 static ACTIVE: AtomicU64 = AtomicU64::new(0);
@@ -105,6 +106,7 @@ struct Rows {
     members: AtomicU64,
     discarded: AtomicU64,
     retry_pairs: AtomicU64,
+    cancelled_retry_pairs: AtomicU64,
     reached: [AtomicU64; SEGMENTS],
     samples: [AtomicU64; SEGMENTS],
     sample_ticks: [AtomicU64; SEGMENTS],
@@ -137,7 +139,9 @@ pub(super) fn arm(epoch: u64, mode: Mode, meter_price: bool, counters: Option<&A
     }
     CUT_ARMED.store(meter_price, Release);
     if let Some(counters) = counters {
-        counters.lookup_armed.store(FAIL.load(Relaxed), Relaxed);
+        counters
+            .lookup_armed
+            .store(mode == Mode::Timed && FAIL.load(Relaxed), Relaxed);
         *PUBLISHED.write() = Some((epoch, Arc::clone(counters)));
         ACTIVE.store((epoch << 2) | mode as u64, Release);
         super::span::GATE.fetch_or(super::span::OLDCORE_WALKS, Release);
@@ -199,13 +203,22 @@ struct Issue {
     links: [Link; LINKS],
 }
 impl Issue {
-    fn advance_retry(&self, counters: &Counters, step: u8) {
-        let state = self.retry.fetch_or(step, AcqRel) | step;
-        let row = state & !RETRY_CREDIT;
-        if state & RETRY_CREDIT != 0 && row != 0 {
-            counters.rows[usize::from(row - 1)]
-                .retry_pairs
-                .fetch_add(1, Relaxed);
+    fn update_retry(&self, counters: &Counters, step: u8) {
+        let previous = self.retry.fetch_or(step, AcqRel);
+        let state = previous | step;
+        let row = state & !(RETRY_CREDIT | RETRY_CANCELLED);
+        if state != previous
+            && previous & RETRY_CANCELLED == 0
+            && state & RETRY_CREDIT != 0
+            && row != 0
+        {
+            let row = &counters.rows[usize::from(row - 1)];
+            if step == RETRY_CANCELLED {
+                // The completing thread may still be publishing its pair count.
+                row.cancelled_retry_pairs.fetch_add(1, Relaxed);
+            } else {
+                row.retry_pairs.fetch_add(1, Relaxed);
+            }
         }
     }
 }
@@ -352,13 +365,13 @@ impl Batch {
                     Ok(_) => {
                         row.members.fetch_add(1, Relaxed);
                         if receipt.retry {
-                            issue.advance_retry(counters, RETRY_CREDIT);
+                            issue.update_retry(counters, RETRY_CREDIT);
                         }
                     }
-                    Err(RETRY_WON) => {
+                    Err(_) => {
                         row.failed.fetch_add(1, Relaxed);
+                        issue.update_retry(counters, RETRY_CANCELLED);
                     }
-                    Err(_) => {}
                 }
             } else {
                 row.discarded.fetch_add(1, Relaxed);
@@ -539,7 +552,7 @@ fn measured<T>(attempt: Option<Attempt>, body: impl FnOnce() -> T) -> T {
         if a.retry && a.emitted && a.stop == STOP_NONE {
             // Submission can happen inside the packet body. The second transition counts the pair.
             let issue = &a.issues.issues[a.index];
-            issue.advance_retry(&a.issues.counters, row_index as u8 + 1);
+            issue.update_retry(&a.issues.counters, row_index as u8 + 1);
         }
         if !a.replay
             && !a.emitted
@@ -786,7 +799,7 @@ pub(super) fn render(
     let load = |a: &AtomicU64| a.load(Relaxed);
     let unpublished_origins = counters.unpublished_origins.load(Acquire);
     let pending_links = counters.pending_links.load(Acquire);
-    let lookup = fail.then(|| lookup_cut(counters));
+    let lookup = (label == "T" && mode == Mode::Timed && fail).then(|| lookup_cut(counters));
     let recorded_matches = load(&counters.matched);
     let (captured, matched) = lookup.as_ref().map_or_else(
         || (load(&counters.captured), recorded_matches),
@@ -804,7 +817,9 @@ pub(super) fn render(
         && unpublished_origins == 0
         && pending_links == 0
     {
-        counters.rows.each_ref().map(|row| load(&row.retry_pairs))
+        counters.rows.each_ref().map(|row| {
+            load(&row.retry_pairs).saturating_sub(load(&row.cancelled_retry_pairs))
+        })
     } else {
         [0; PATH_THREAD]
     };
@@ -1207,6 +1222,7 @@ mod tests {
             ],
             [1, 0, 0]
         );
+        assert_eq!(read(&duplicate.failed), 1);
         for row in [worker, main, duplicate] {
             assert!(read(&row.ticks) > 0);
             assert_eq!(read(&row.samples[Segment::Index as usize]), 1);
@@ -1243,10 +1259,10 @@ mod tests {
     /// Runs `attempts` (main thread, recorded path, what the CP reports after the body) in a
     /// fresh window. Recorded main attempts are dropped unsubmitted, recorded worker attempts are
     /// submitted.
-    fn render_fixture(epoch: u64, attempts: &[Planned], fail: bool) -> (Arc<Counters>, String) {
+    fn run_fixture(epoch: u64, attempts: &[Planned], mode: Mode, fail: bool) -> Arc<Counters> {
         let counters = Arc::new(Counters::default());
         arm_fail(fail);
-        arm(epoch, Mode::Match, false, Some(&counters));
+        arm(epoch, mode, false, Some(&counters));
         for (i, &(main, path, stop)) in attempts.iter().enumerate() {
             let at = 0x1000 + 0x100 * i as u64;
             counters.issued();
@@ -1266,6 +1282,11 @@ mod tests {
             }
         }
         stop();
+        counters
+    }
+
+    fn render_fixture(epoch: u64, attempts: &[Planned], fail: bool) -> (Arc<Counters>, String) {
+        let counters = run_fixture(epoch, attempts, Mode::Match, fail);
         let mut out = String::new();
         render(&mut out, "TM", Some(1), Mode::Match, 1, 0, &Price::default(), &counters, fail);
         (counters, out)
@@ -1331,6 +1352,7 @@ mod tests {
             OtherReason,
             NotInStretch,
             DuplicateSubmit,
+            DuplicateBeforePair,
             RetryLosesCredit,
         }
         for (i, (case, replays, failed)) in [
@@ -1346,8 +1368,9 @@ mod tests {
             (Case::DroppedReceipt, 2, 2),
             (Case::OtherReason, 1, 1),
             (Case::NotInStretch, 1, 1),
-            (Case::DuplicateSubmit, 1, 1),
-            (Case::RetryLosesCredit, 2, 1),
+            (Case::DuplicateSubmit, 2, 2),
+            (Case::DuplicateBeforePair, 2, 2),
+            (Case::RetryLosesCredit, 2, 2),
         ]
         .into_iter()
         .enumerate()
@@ -1424,6 +1447,15 @@ mod tests {
                 Case::DuplicateSubmit => {
                     submit(record(None), true);
                     submit(record(None), true);
+                }
+                Case::DuplicateBeforePair => {
+                    packet(DRAW_INDEX_INDIRECT, 4, at, true, || {
+                        let mut batch = None;
+                        witness::Batch::record_old(&mut batch, Path::Repeat);
+                        submit(batch.unwrap(), true);
+                        submit(record(None), true);
+                        note_stop(|| (None, false));
+                    });
                 }
                 Case::RetryLosesCredit => {
                     let retry = record(None);
@@ -1580,6 +1612,38 @@ mod tests {
     }
 
     #[test]
+    fn oldcore_lookup_is_disabled_in_match_mode() {
+        if !in_isolated_process(concat!(
+            module_path!(),
+            "::oldcore_lookup_is_disabled_in_match_mode"
+        )) {
+            return;
+        }
+        crate::gpu::native_pass::install_ready(None);
+        crate::hle::kernel::time::init();
+
+        let make_walk = |epoch, fail| {
+            let counters = Arc::new(Counters::default());
+            arm_fail(fail);
+            arm(epoch, Mode::Match, false, Some(&counters));
+            let (_, allocations) = count_allocations(|| {
+                Issues::new(epoch, 0, [0x1000, 0x1040].into_iter(), counters.clone())
+            });
+            stop();
+            (counters, allocations)
+        };
+        let (_, baseline) = make_walk(641, false);
+        let (counters, allocations) = make_walk(642, true);
+        assert_eq!(allocations, baseline);
+        assert_eq!(counters.lookup_walks.lock().capacity(), 0);
+
+        let mut out = String::new();
+        render(&mut out, "TM", Some(1), Mode::Match, 1, 0, &Price::default(), &counters, true);
+        assert!(out.contains("NPASS OLDCORE_FAIL label=TM "));
+        assert!(!out.contains("OLDCORE_LOOKUP"));
+    }
+
+    #[test]
     fn oldcore_render_rows_are_unchanged_by_the_fail_diag() {
         if !in_isolated_process(concat!(
             module_path!(),
@@ -1607,22 +1671,24 @@ mod tests {
         );
 
         let clean = [(false, Some(Path::Full), Some((None, false)))];
-        let (clean_off_meter, clean_off) = render_fixture(603, &clean, false);
-        let (clean_on_meter, clean_on) = render_fixture(604, &clean, true);
+        let (_, clean_off) = render_fixture(603, &clean, false);
+        let (_, clean_on) = render_fixture(604, &clean, true);
         let without_lookup = |report: &str| {
             report
                 .split_inclusive('\n')
                 .filter(|line| !line.starts_with("NPASS OLDCORE_LOOKUP "))
                 .collect::<String>()
         };
-        let clean_rows = without_lookup(&clean_on);
-        let (rows, _) = clean_rows.split_once("NPASS OLDCORE_FAIL ").unwrap();
+        let (rows, _) = clean_on.split_once("NPASS OLDCORE_FAIL ").unwrap();
         assert_eq!(rows, clean_off);
-        assert!(clean_on.contains("NPASS OLDCORE_LOOKUP label=TM view=1 unmatched=0 map_only_still_unmatched=0 affected_walks=0 remaining=0 example=none"));
+        assert!(!clean_on.contains("OLDCORE_LOOKUP"));
         assert!(!clean_off.contains("OLDCORE_LOOKUP"));
-        let timed_on = without_lookup(&retry_fixture_report(&clean_on_meter, true));
+        let timed = run_fixture(605, &clean, Mode::Timed, true);
+        let timed_on = retry_fixture_report(&timed, true);
+        assert!(timed_on.contains("NPASS OLDCORE_LOOKUP label=T view=1 unmatched=0 map_only_still_unmatched=0 affected_walks=0 remaining=0 example=none"));
+        let timed_on = without_lookup(&timed_on);
         let (timed_rows, _) = timed_on.split_once("NPASS OLDCORE_FAIL ").unwrap();
-        assert_eq!(timed_rows, retry_fixture_report(&clean_off_meter, false));
+        assert_eq!(timed_rows, retry_fixture_report(&timed, false));
         // Captured from the same no-stop fixture at 9b78bbde.
         assert_eq!(
             (clean_off.len(), render_hash(&clean_off)),
@@ -1646,7 +1712,6 @@ mod tests {
         let (_, off) = render_fixture(601, &attempts, false);
         let (counters, on) = render_fixture(602, &attempts, true);
         assert!(!off.contains("OLDCORE_FAIL"));
-        let on = without_lookup(&on);
         let (rest, row): (Vec<_>, Vec<_>) = on.lines().partition(|l| !l.contains("OLDCORE_FAIL"));
         let rest = rest.into_iter().map(|l| format!("{l}
 ")).collect::<String>();

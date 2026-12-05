@@ -646,14 +646,17 @@ fn rec_unarmed_record_refuses_every_check() {
         assert!(construction_lease(cb.key(), None, &span).is_none());
         assert!(sealed_child(None, site.child(call).unwrap(), &child.span()).is_none());
         // The fold refuses by the name of the first check it reaches, and never credits a draw it cannot latch.
-        assert_eq!(at(&cb, draw), Err(StampRefusal::SharedWriter));
         let only_pairs = rig.cb(2);
         only_pairs.open(rig);
-        let draw = only_pairs.draw();
-        assert_eq!(at(&only_pairs, draw), Err(StampRefusal::SharedWriter));
+        let only_pairs_draw = only_pairs.draw();
+        assert_eq!(at(&only_pairs, only_pairs_draw), Err(StampRefusal::SharedWriter));
         let only_draw = rig.cb(3);
-        let draw = only_draw.draw();
-        assert_eq!(at(&only_draw, draw), Err(StampRefusal::StreamChanged));
+        let only_draw_at = only_draw.draw();
+        assert_eq!(at(&only_draw, only_draw_at), Err(StampRefusal::StreamChanged));
+        // F1: a hook the record cannot vouch for, with no record at all, is the missing history (no sticky failure).
+        // Last: the unmapped refusal makes the epoch's writes unknown (`fold_entries`), which every check then names.
+        assert_eq!(at(&cb, draw), Err(StampRefusal::UnmappedEntry));
+        assert_eq!(generation.failure.load(Acquire), 0);
     });
 }
 

@@ -10,6 +10,9 @@ use std::sync::atomic::{AtomicPtr, AtomicUsize};
 mod rec_tests;
 #[cfg(test)]
 mod serial_tests;
+#[cfg(test)]
+mod life_tests;
+pub(in crate::gpu) mod life;
 
 const LIMIT: usize = 65_536;
 const SEALED: u32 = 1 << 31;
@@ -24,11 +27,11 @@ const _: () = assert!(PUBLISH_UNITS < LIMIT);
 
 #[derive(Clone, Copy)]
 pub(super) enum Counter {
-    Sealed, ChildSealed, BusyOrLate, Secondary, Replaced, StreamUnstable, PairUnstable, SubmitBudget,
+    Sealed, ChildSealed, ChildSealBusy, BusyOrLate, Secondary, Replaced, StreamUnstable, PairUnstable, SubmitBudget,
 }
 
-const NAMES: [&str; 8] = [
-    "sw_sealed", "sw_child_sealed", "sw_writer_busy_or_late", "sw_secondary_clip_write",
+const NAMES: [&str; 9] = [
+    "sw_sealed", "sw_child_sealed", "sw_child_seal_busy", "sw_writer_busy_or_late", "sw_secondary_clip_write",
     "sw_generation_replaced", "sw_stream_unstable", "sw_pair_unstable", "sw_submit_budget",
 ];
 static COUNTS: [AtomicU64; NAMES.len()] = [const { AtomicU64::new(0) }; NAMES.len()];
@@ -547,7 +550,10 @@ pub(super) fn prepare_bounded(
                 let (base, words) = buffers[ordinal];
                 work(Work::Scan, 1);
                 let mut result = if compute {
-                    refuse(0, StampRefusal::Unapplied)
+                    // The entry runs whatever lies at its base: a construction there is used first by it, unclaimed.
+                    let mut result = refuse(0, StampRefusal::Unapplied);
+                    result.claim = life::lose_entry(epoch, base, words);
+                    result
                 } else {
                     bump(ENTRIES, 1);
                     // Conservatively reserve UE's fixed-size base and identity probes.
@@ -555,13 +561,17 @@ pub(super) fn prepare_bounded(
                         suffix = Some(reason);
                         break;
                     }
-                    let result = INPUT.with(|input| {
+                    let mut result = INPUT.with(|input| {
                         let previous = input.replace(Some(AcceptedInput { queue, ordinal }));
                         let result = prepare_entry(table, base, words, &mut scratch);
                         input.set(previous);
                         result
                     });
                     if result.outcome.is_err() { bump(ENTRIES_REFUSED, 1); }
+                    if result.claim.is_none() && matches!(result.outcome, Err(StampRefusal::UnmappedEntry)) {
+                        // An entry that starts mid-construction has no slot of its own, but it ran these words.
+                        result.claim = life::lose_entry(epoch, base, words);
+                    }
                     result
                 };
                 if matches!(result.outcome, Err(StampRefusal::UnmappedEntry)) {
@@ -946,13 +956,16 @@ pub(super) struct Generation {
     invocations: AtomicU64,
     /// An entry of this construction was written by a job that is not `primary` (or by none).
     foreign: AtomicBool,
+    /// The first accepted entry of the queue over these words (`apply_walks`), for the getter (`life`).
+    first: OnceLock<life::FirstUse>,
 }
 
 impl Generation {
     pub(super) fn new(key: Construction) -> Self {
         work(Work::Allocation, 1);
         Self { key, phase: AtomicU32::new(0), failure: AtomicU32::new(0), journal: Mutex::new(Journal::default()),
-            primary: title_producer(), invocations: AtomicU64::new(0), foreign: AtomicBool::new(false) }
+            primary: title_producer(), invocations: AtomicU64::new(0), foreign: AtomicBool::new(false),
+            first: OnceLock::new() }
     }
 
     fn next_invocation(&self) -> u64 { self.invocations.fetch_add(1, Relaxed) + 1 }
@@ -1015,6 +1028,8 @@ impl Generation {
         // exist on its mapping retry or when a child runs twice in one submission.
         if state == SEALED { return self.check(); }
         if state != 0 || self.phase.compare_exchange(0, SEALED, AcqRel, Acquire).is_err() {
+            // A title writer is live: its pin makes this seal late, and the epoch's writes unknown.
+            if child { count(self.key.epoch, Counter::ChildSealBusy); }
             self.busy_or_late();
             return self.check().and(Err(StampRefusal::SharedWriter));
         }
@@ -1368,13 +1383,18 @@ pub(super) fn index_generation(slot: usize, generation: &Generation) {
     let pages = pages_of(&generation.key);
     if pages.end() - pages.start() >= MAX_PAGES {
         generation.fail(StampRefusal::ReceiptOverflow);
+        // An unindexed overlap is invisible to `life::sole`, so the epoch is poisoned instead.
+        unknown_writes(generation.key.epoch);
         return;
     }
     for page in pages {
         let want = cell_of(page, slot);
         let placed = bucket(page).iter().any(|cell| cell.load(Relaxed) == want
             || cell.compare_exchange(0, want, AcqRel, Relaxed).is_ok());
-        if !placed { generation.fail(StampRefusal::ReceiptOverflow); }
+        if !placed {
+            generation.fail(StampRefusal::ReceiptOverflow);
+            unknown_writes(generation.key.epoch);
+        }
     }
 }
 
@@ -1549,9 +1569,12 @@ fn check_pairs(generation: &Generation, journal: &Journal, pass: Option<&dp::Rec
     if journal.pairs.is_empty() { return Ok(()); }
     #[cfg(test)]
     if fixture::active() { return Ok(()); }
+    // With no record there is nothing to compare the hooks with. That is the record's absence, not evidence
+    // against the hooks: refuse the entry, and keep the construction's history whole.
+    let Some(pass) = pass else { return Err(no_history(generation.key.epoch)); };
     charge(journal.pairs.len() * 4)?;
     for pair in &journal.pairs {
-        if let Err(reason) = title_hook(pass, generation.key, pair) {
+        if let Err(reason) = title_hook(Some(pass), generation.key, pair) {
             generation.fail(reason);
             return Err(reason);
         }
@@ -1981,7 +2004,11 @@ pub(super) fn fold_entry(slot: &Slot, generation: u64, base: u64, end: u64, map_
     let span = base..end;
     let (pass, gate) = match find_pass(key) {
         Found::Record(record, gate) => (Some(record), Some(gate)),
-        Found::Absent => (None, None),
+        Found::Absent => {
+            // No record: the children are sealed from the sealed root's own words (the record's edges are not here).
+            life::seal_children(&record, &span, map_gen)?;
+            (None, None)
+        }
         Found::Busy => return Err(StampRefusal::WritesUnknown),
         Found::Ambiguous => return Err(no_predecessor(epoch)),
         Found::Refused(reason) => return Err(reason),

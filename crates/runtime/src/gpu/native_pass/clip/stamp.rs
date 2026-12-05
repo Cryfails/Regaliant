@@ -1697,6 +1697,8 @@ struct EntryResult {
     /// The memory writes of an entry that was refused (or never folded, a compute entry). Taken by a raw
     /// walk of its headers, for the write targets only.
     shadow: Option<Shadow>,
+    /// The construction the entry ran, kept by prepare for `apply_walks` (the getter's first use), if it has one.
+    claim: Option<sw::life::Claim>,
 }
 
 /// What the packets of an entry that was not folded write.
@@ -1785,6 +1787,7 @@ pub(in crate::gpu) fn prepare_call(queue: u32, buffers: &[(u64, u32)], call: Gam
             let mut scratch = scratch.borrow_mut();
             buffers.iter().map(|&(base, words)| EntryResult {
                 map_gen: 0, outcome: Err(StampRefusal::Unapplied), shadow: Some(entry_writes(base, words, &mut scratch)),
+                claim: None,
             }).collect::<Vec<_>>()
         });
         bump(COMPUTE_ENTRIES, buffers.len() as u64);
@@ -1813,7 +1816,7 @@ pub(in crate::gpu) fn prepare_call(queue: u32, buffers: &[(u64, u32)], call: Gam
 }
 
 fn refuse(map_gen: u64, reason: StampRefusal) -> EntryResult {
-    EntryResult { map_gen, outcome: Err(reason), shadow: None }
+    EntryResult { map_gen, outcome: Err(reason), shadow: None, claim: None }
 }
 
 /// The memory the packets of the entry at `base` (`words` dwords) write, from a raw walk of its headers
@@ -1933,16 +1936,17 @@ fn prepare_entry(table: &'static Table, base: u64, words: u32, scratch: &mut Scr
         if reason == StampRefusal::UnmappedEntry { return refuse_unmapped(epoch, first_gen, UnmappedEntry::DuplicateBase); }
         return refuse(first_gen, reason);
     }
-    if slot.submitted.compare_exchange(0, generation, Relaxed, Relaxed).is_err() {
-        return refuse(first_gen, StampRefusal::Resubmitted);
-    }
+    let won = slot.submitted.compare_exchange(0, generation, Relaxed, Relaxed).is_ok();
+    // The construction this prepare found, for the winner and the loser alike: apply notes the first use on it.
+    let claim = if sw::legacy() { None } else { sw::life::claim(slot, epoch, generation, base..end, won) };
+    if !won { return EntryResult { claim, ..refuse(first_gen, StampRefusal::Resubmitted) }; }
     for attempt in 0..RETRIES {
         let map_gen = MAP_GEN.load(Acquire);
         match fold_entry(slot, generation, base, end, map_gen, scratch, false, true) {
             Err(StampRefusal::Mapping) if attempt + 1 != RETRIES => continue,
             outcome => {
                 if AUDIT.load(Relaxed) && outcome.is_ok() { audit_entry(slot, generation, base, end, map_gen, scratch, &outcome); }
-                return EntryResult { map_gen, outcome, shadow: None };
+                return EntryResult { map_gen, outcome, shadow: None, claim };
             }
         }
     }
@@ -2757,6 +2761,12 @@ pub(in crate::gpu) fn apply_walks(sequence: u64, prepared: &Prepared, walks: Wal
     // The graphics queue's tail, before any refusal below: every armed graphics submission is the entry the queue
     // ran last, whether or not it is folded (`ue::serial`). `tail` is the one before this submission.
     let tail = ue::serial::note(epoch, sequence, prepared);
+    // The first use of each construction is the first entry the queue applies over it, whoever won the claim.
+    if prepared.epoch == epoch {
+        for (ordinal, entry) in prepared.entries.iter().enumerate() {
+            if let Some(claim) = &entry.claim { claim.note(epoch, sequence, prepared.queue, ordinal as u32, entry.map_gen, tail); }
+        }
+    }
     if !sw::legacy() && prepared.epoch != epoch {
         sw::unknown_writes(epoch);
         return;

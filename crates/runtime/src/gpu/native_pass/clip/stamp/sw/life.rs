@@ -1,0 +1,304 @@
+//! 7B's getter for C2-W's `LifeSource`: what the title side knows of a command buffer, from the construction's own
+//! state and from game words, with no record. The record of a pass exists only at the command processor's bind,
+//! after the submit-time fold, so nothing here reads the fold's outcome (which refuses every entry that has no
+//! record). The getter reads the construction's phase (SEALED, RETIRED, CONFLICT), its sticky failure, the slot's
+//! failure, READY and LOST, and the first use. Every unproven fact refuses by name; nothing waits.
+//!
+//! * First use (`Claim`, `FirstUse`): `prepare_entry` keeps the construction it found (the Arc, never a lookup by
+//!   base, so a reconstruct between prepare and apply cannot move it), for the CAS winner and the loser alike.
+//!   `apply_walks` sets the construction's one-time `first` in queue order. The sequence is identity only: it is
+//!   compared, never ordered, and no edge is derived from it. Entries that hold no claim of their own (compute
+//!   entries, a graphics entry that starts mid-construction) set `first` with `won = false`.
+//! * `sole`: exactly one live construction over the words of a span. Every page the span touches is walked, with
+//!   `patch_header`'s rule for the page index. A busy slot refuses `writes_unknown` and is never skipped.
+//! * `seal_children`: with no record the fold cannot seal an indirect buffer by its edge, so the root's own words
+//!   give each child (target, dwords). The child is found with `sole`, sealed, and only then are its words read.
+
+use super::*;
+use crate::gpu::native_pass::direct::span::consumed::Storage;
+
+/// The first accepted entry of the queue that ran the words of a construction (`apply_walks`, under the queue's
+/// lock), whether or not it won the submission claim.
+#[allow(dead_code)] // `step` and `tail` are for the bind recheck.
+pub(super) struct FirstUse {
+    pub(super) submission: u64,
+    pub(super) entry: u32,
+    pub(super) queue: u32,
+    pub(super) span: Range<u64>,
+    /// The entry held the construction's submission claim (`Slot::submitted`).
+    pub(super) won: bool,
+    /// The game's receipt of the entry, kept only.
+    pub(super) step: Option<ue::serial::Step>,
+    /// The queue's tail before this submission, kept only.
+    pub(super) tail: ue::serial::Tail,
+    pub(super) map_gen: u64,
+}
+
+/// What `prepare` found for one entry: the construction itself, not a name to look up again at apply.
+pub(in crate::gpu::native_pass::clip::stamp) struct Claim {
+    generation: Arc<Generation>,
+    span: Range<u64>,
+    won: bool,
+    step: Option<ue::serial::Step>,
+}
+
+/// The claim of the construction `generation` of `slot`, as prepare loaded it before the submission CAS. A busy slot
+/// poisons the epoch (`record`); a slot reset in between (another id) gives none, so the old claim never lands on
+/// the new generation.
+pub(in crate::gpu::native_pass::clip::stamp) fn claim(
+    slot: &Slot, epoch: u64, generation: u64, span: Range<u64>, won: bool,
+) -> Option<Claim> {
+    let held = record(slot, epoch).ok()?;
+    if held.key.id != generation || slot.generation.load(Acquire) != generation { return None; }
+    let step = INPUT.get().and_then(|input| ue::serial::step(input.ordinal).ok());
+    Some(Claim { generation: held, span, won, step })
+}
+
+/// The claim of an entry that is no submission claim of any construction (a compute entry, or a graphics entry whose
+/// base is no construction's base): the one live construction over its words, with `won = false`. None when there is
+/// not exactly one (`sole`).
+pub(in crate::gpu::native_pass::clip::stamp) fn lose_entry(epoch: u64, base: u64, words: u32) -> Option<Claim> {
+    let end = base.checked_add(u64::from(words) * 4).filter(|&end| words != 0 && end > base)?;
+    let span = base..end;
+    let (_, held) = sole(epoch, &span).ok()?;
+    Some(Claim { generation: held, span, won: false, step: None })
+}
+
+impl Claim {
+    /// `apply_walks`, in queue order: the first one to arrive is the construction's first use.
+    pub(in crate::gpu::native_pass::clip::stamp) fn note(
+        &self, epoch: u64, sequence: u64, queue: u32, entry: u32, map_gen: u64, tail: ue::serial::Tail,
+    ) {
+        if self.generation.key.epoch != epoch { return; }
+        let _ = self.generation.first.set(FirstUse {
+            submission: sequence, entry, queue, span: self.span.clone(), won: self.won, step: self.step, tail, map_gen,
+        });
+    }
+}
+
+/// The one live construction over every word of `span`, with its slot. Every page of the span is walked
+/// (`patch_header`'s rule, `bucket`): a live, not retired construction that intersects the span and is not the sole
+/// container refuses `shared_writer`, and that includes another command buffer object that reuses the ring memory
+/// with another begin. A busy slot refuses `writes_unknown` and is never skipped. None at all is the missing
+/// history, a span over `MAX_PAGES` pages is `receipt_overflow`.
+pub(super) fn sole(epoch: u64, span: &Range<u64>) -> Result<(&'static Slot, Arc<Generation>), StampRefusal> {
+    if !live(epoch) { return Err(StampRefusal::Unapplied); }
+    if span.start >= span.end { return Err(StampRefusal::UnmappedEntry); }
+    let Some(table) = TABLE.get() else { return Err(no_history(epoch)); };
+    let (first, last) = (span.start >> PAGE_SHIFT, (span.end - 1) >> PAGE_SHIFT);
+    if last - first >= MAX_PAGES { return Err(StampRefusal::ReceiptOverflow); }
+    let mut container: Option<(usize, Arc<Generation>)> = None;
+    let mut crowded = false;
+    for page in first..=last {
+        for cell in bucket(page) {
+            work(Work::Scan, 1);
+            let held = cell.load(Acquire);
+            if held == 0 || held >> 12 != page { continue; }
+            let index = (held & 0xfff) as usize - 1;
+            let slot = &table.slots[index];
+            let found = match record(slot, epoch) {
+                Ok(found) => found,
+                Err(StampRefusal::WritesUnknown) => return Err(StampRefusal::WritesUnknown),
+                // No construction of this epoch in the slot.
+                Err(_) => continue,
+            };
+            if found.retired() { continue; }
+            // A live generation the slot does not hold is a reset in flight: not provable.
+            if slot.generation.load(Acquire) != found.key.id { return Err(StampRefusal::WritesUnknown); }
+            let key = found.key;
+            if key.end <= span.start || key.begin >= span.end { continue; }
+            if key.begin <= span.start && span.end <= key.end {
+                match &container {
+                    // The same construction on another page of the span.
+                    Some((known, _)) if *known == index => {}
+                    Some(_) => crowded = true,
+                    None => container = Some((index, found)),
+                }
+            } else {
+                crowded = true;
+            }
+        }
+    }
+    if crowded { return Err(StampRefusal::SharedWriter); }
+    let (index, found) = container.ok_or(StampRefusal::UnmappedEntry)?;
+    let slot = &table.slots[index];
+    if found.retired() || slot.generation.load(Acquire) != found.key.id { return Err(StampRefusal::Grown); }
+    Ok((slot, found))
+}
+
+/// With no record, the fold seals the children from the sealed root's own words (`fold_entry`, `Found::Absent`).
+/// For each INDIRECT_BUFFER (a chained one too), the target and the dword count are that packet's game words. The
+/// child is the one construction `sole` finds over them, with its begin at the target. It is sealed first, and only
+/// then are its words read and followed, bounded by `MAX_DEPTH`, `MAX_CHAIN_WORDS` and the submit budget. Any
+/// refusal refuses the entry by that name, and the child stays unsealed.
+pub(super) fn seal_children(root: &Generation, span: &Range<u64>, map_gen: u64) -> Result<(), StampRefusal> {
+    #[cfg(test)]
+    if fixture::active() { return Ok(()); }
+    let mut left = MAX_CHAIN_WORDS;
+    let mut ids = [0u64; MAX_DEPTH as usize + 1];
+    ids[0] = root.key.id;
+    walk(root.key.epoch, span, map_gen, 0, &mut left, &mut ids)?;
+    if MAP_GEN.load(Acquire) != map_gen { return Err(StampRefusal::Mapping); }
+    Ok(())
+}
+
+fn walk(
+    epoch: u64, span: &Range<u64>, map_gen: u64, depth: u32, left: &mut u64, ids: &mut [u64; MAX_DEPTH as usize + 1],
+) -> Result<(), StampRefusal> {
+    let bytes = span.end.checked_sub(span.start).ok_or(StampRefusal::GapMisaligned)?;
+    if bytes / 4 > *left { return Err(StampRefusal::Unreadable); }
+    *left -= bytes / 4;
+    let words = read_stream(span, map_gen)?;
+    let mut chained = false;
+    let mut i = 0;
+    while i < words.len() {
+        let len = packet_words(words[i])?;
+        let packet = words.get(i..i + len).ok_or(StampRefusal::GapMisaligned)?;
+        let address = span.start + i as u64 * 4;
+        i += len;
+        if chained || len == 1 { continue; }
+        let Some((kind, aux)) = classify(packet[0], &packet[1..len.min(7)]) else { continue; };
+        if kind != Kind::Indirect { continue; }
+        if packet[0] & 1 != 0 { return Err(StampRefusal::Predicated); }
+        charge(1)?;
+        let mut head = [0; HEAD_WORDS];
+        let head_len = len.min(HEAD_WORDS);
+        head[..head_len].copy_from_slice(&packet[..head_len]);
+        let form = Form { addr: address, kind, aux, head, len: head_len, value: 0 };
+        let (target, dwords, chain) = jump_of(&form)?.ok_or(StampRefusal::Indirect)?;
+        chained = chain;
+        if dwords == 0 { continue; }
+        if depth >= MAX_DEPTH { return Err(StampRefusal::ChainDepth); }
+        let size = u64::from(dwords) * 4;
+        let end = target.checked_add(size).filter(|_| target != 0 && size <= GAP_LIMIT_BYTES).ok_or(StampRefusal::Indirect)?;
+        let child_span = target..end;
+        let (_, child) = sole(epoch, &child_span)?;
+        if child.key.begin != target { return Err(StampRefusal::SharedWriter); }
+        let next = depth as usize + 1;
+        if ids[..next].contains(&child.key.id) { return Err(StampRefusal::ChainDepth); }
+        ids[next] = child.key.id;
+        // The seal comes before the child's words are read: a title write after it conflicts.
+        child.seal(true)?;
+        walk(epoch, &child_span, map_gen, depth + 1, left, ids)?;
+    }
+    Ok(())
+}
+
+/// The root of a pass, as the title side proves it.
+#[allow(dead_code)] // The feed lands with lane C2-W's `LifeSource`.
+pub(in crate::gpu) struct TitleConstruction {
+    /// The stamp's generation of the construction. Only returned: C2-W feeds it back to the title's own lookups,
+    /// and never equates it with the order book's generation.
+    pub stamp_generation: u64,
+    pub bounds: Range<u64>,
+    /// The words of the accepted entry.
+    pub accepted: Range<u64>,
+    /// The first accepted entry that ran these words, and it is the entry the caller asked for.
+    pub first_use: dp::Accepted,
+    /// `allocation`: the begin, `generation`: the stamp generation, `mapping`: the mapping the entry was read at,
+    /// `version`: the number of title emits so far. A name only: it is no write cover (`AllWriters`).
+    pub storage: Storage,
+}
+
+/// An indirect child of a pass, as the title side proves it.
+#[allow(dead_code)] // The feed lands with lane C2-W's `LifeSource`.
+pub(in crate::gpu) struct TitleChild {
+    pub cb: u64,
+    pub stamp_generation: u64,
+    pub bounds: Range<u64>,
+    pub storage: Storage,
+}
+
+fn ready() -> Result<(), StampRefusal> {
+    if !READY.load(Relaxed) { return Err(StampRefusal::Image); }
+    if LOST.load(Relaxed) { return Err(StampRefusal::HookLost); }
+    Ok(())
+}
+
+/// The construction's own standing: retired or replaced (`grown`), its sticky failure, the slot's failure, a title
+/// write after the seal (`shared_writer`). The epoch's unknown writes are named after everything the construction
+/// can say itself (`settled`), so a refusal that names the cause is not hidden by it.
+fn standing(slot: &Slot, found: &Generation) -> Result<(), StampRefusal> {
+    match found.check() {
+        Ok(()) | Err(StampRefusal::WritesUnknown) => {}
+        Err(reason) => return Err(reason),
+    }
+    if slot.generation.load(Acquire) != found.key.id { return Err(StampRefusal::Grown); }
+    if let Some(reason) = StampRefusal::from_code(slot.failed.load(Relaxed)) { return Err(reason); }
+    Ok(())
+}
+
+fn settled(epoch: u64) -> Result<(), StampRefusal> {
+    if writes_unknown(epoch) { Err(StampRefusal::WritesUnknown) } else { Ok(()) }
+}
+
+/// The construction of `cb`, by the game word: its own slot, a held generation the slot still names.
+fn own(epoch: u64, cb: u64) -> Result<(&'static Slot, Arc<Generation>), StampRefusal> {
+    let Some(table) = TABLE.get() else { return Err(no_history(epoch)); };
+    let Some(index) = table.probe(cb) else { return Err(no_history(epoch)); };
+    let slot = &table.slots[index];
+    let found = record(slot, epoch).map_err(|reason| match reason {
+        StampRefusal::WritesUnknown => reason,
+        _ => no_history(epoch),
+    })?;
+    if found.key.cb != cb || found.key.id != slot.generation.load(Acquire) { return Err(StampRefusal::Grown); }
+    Ok((slot, found))
+}
+
+/// SW's life of the root `cb` (its header's begin and end) for the accepted entry `accepted`. The lifecycle is
+/// [Construct]: a retire, reset or grow is `grown`. The construction is sealed (the submit fold did it, with or
+/// without a record) and nothing conflicted. Its first use is `accepted` (and held the submission claim): a
+/// resubmission, or a first use that did not win, is `resubmitted`. The accepted words lie in no other live
+/// construction (`sole`). A failure is refused by its own name. Off: `unapplied`, one epoch load.
+#[allow(dead_code)] // The feed lands with lane C2-W's `LifeSource`.
+pub(in crate::gpu) fn title_construction(
+    epoch: u64, cb: u64, begin: u64, end: u64, accepted: dp::Accepted,
+) -> Result<TitleConstruction, StampRefusal> {
+    if !live(epoch) { return Err(StampRefusal::Unapplied); }
+    ready()?;
+    let (slot, found) = own(epoch, cb)?;
+    let key = found.key;
+    if key.begin != begin || key.end != end { return Err(StampRefusal::Grown); }
+    standing(slot, &found)?;
+    if found.phase.load(Acquire) & SEALED == 0 { return Err(StampRefusal::UnmappedEntry); }
+    let first = found.first.get().ok_or(StampRefusal::UnmappedEntry)?;
+    let used = dp::Accepted { epoch, queue: first.queue, submission: first.submission, entry: first.entry };
+    if !first.won || used != accepted { return Err(StampRefusal::Resubmitted); }
+    if first.span.start < key.begin || first.span.end > key.end { return Err(StampRefusal::Grown); }
+    let (_, only) = sole(epoch, &first.span)?;
+    if !Arc::ptr_eq(&only, &found) { return Err(StampRefusal::SharedWriter); }
+    // Every read above is of state that can change: the generation, the failures and the poison again.
+    standing(slot, &found)?;
+    settled(epoch)?;
+    Ok(TitleConstruction {
+        stamp_generation: key.id, bounds: key.begin..key.end, accepted: first.span.clone(), first_use: accepted,
+        storage: Storage { allocation: key.begin, generation: key.id, mapping: first.map_gen, version: found.invocations.load(Relaxed) },
+    })
+}
+
+/// SW's life of an indirect child at `target` of `dwords` words, which the root's fold sealed from the root's words.
+/// Exactly one live construction holds the span and its begin is `target` (`sole`), and it is sealed: an unsealed
+/// one (a new generation in a reused slot) is `writes_unknown`. The child's mapping is its root's.
+#[allow(dead_code)] // The feed lands with lane C2-W's `LifeSource`.
+pub(in crate::gpu) fn title_child(
+    epoch: u64, target: u64, dwords: u32, root: &TitleConstruction,
+) -> Result<TitleChild, StampRefusal> {
+    if !live(epoch) { return Err(StampRefusal::Unapplied); }
+    ready()?;
+    let size = u64::from(dwords) * 4;
+    let end = target.checked_add(size)
+        .filter(|_| target != 0 && target & 3 == 0 && dwords != 0 && size <= GAP_LIMIT_BYTES)
+        .ok_or(StampRefusal::Indirect)?;
+    let (slot, found) = sole(epoch, &(target..end))?;
+    let key = found.key;
+    if key.begin != target { return Err(StampRefusal::SharedWriter); }
+    if key.id == root.stamp_generation { return Err(StampRefusal::ChainDepth); }
+    standing(slot, &found)?;
+    if found.phase.load(Acquire) & SEALED == 0 { return Err(StampRefusal::WritesUnknown); }
+    standing(slot, &found)?;
+    settled(epoch)?;
+    Ok(TitleChild {
+        cb: key.cb, stamp_generation: key.id, bounds: key.begin..key.end,
+        storage: Storage { allocation: key.begin, generation: key.id, mapping: root.storage.mapping, version: found.invocations.load(Relaxed) },
+    })
+}

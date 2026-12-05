@@ -10535,7 +10535,7 @@ impl Cp {
         let _w2_packet = if gate & super::native_pass::PACKET_WALKS != 0 {
             super::native_pass::rres_w2::packet(at, opcode)
         } else { None };
-        if gate & super::native_pass::PACKET_WALKS != 0 && at < self.native_span.hi && self.native_span_skip(at, h, opcode == op::NOP && n >= 2 && p(0) == DS_MAGIC) { return Flow::Next; }
+        if gate & super::native_pass::PACKET_WALKS != 0 && at <= self.native_span.hi && self.native_span_skip(at, h, n, p) { return Flow::Next; }
         let flow = if gate & super::native_pass::OLDCORE_WALKS != 0 {
             super::native_pass::oldcore::packet(opcode, n, at, self.main_gfx, || self.packet_body(gate, opcode, h, at, n, p, a7, c2_end))
         } else { self.packet_body(gate, opcode, h, at, n, p, a7, c2_end) };

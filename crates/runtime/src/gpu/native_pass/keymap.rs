@@ -379,6 +379,51 @@ pub(in crate::gpu::native_pass) fn confirm_old<T: Clone + Send + Sync + 'static>
     confirm(ack.0, seal, witness, None, current_generation)
 }
 
+struct OldRoute {
+    ticket: Option<RecordTicket<super::TargetsFact>>,
+    ack: Option<OldAck<super::TargetsFact>>,
+}
+
+thread_local! {
+    static OLD_ROUTE: std::cell::Cell<Option<OldRoute>> = const { std::cell::Cell::new(None) };
+}
+
+pub(in crate::gpu) struct OldScope(Option<OldRoute>);
+
+impl Drop for OldScope {
+    fn drop(&mut self) { OLD_ROUTE.with(|old| old.set(self.0.take())); }
+}
+
+// The packet route checks the stamp epoch before accessing this TLS.
+pub(super) fn begin_old_route(ticket: Option<RecordTicket<super::TargetsFact>>) -> Option<OldScope> {
+    let route = ticket.map(|ticket| OldRoute { ticket: Some(ticket), ack: None });
+    // An untracked nested draw must not acknowledge its caller's ticket.
+    OLD_ROUTE.with(|old| {
+        let tracking = route.is_some();
+        let previous = old.replace(route);
+        (tracking || previous.is_some()).then(|| OldScope(previous))
+    })
+}
+
+pub(super) fn acknowledge_old() {
+    OLD_ROUTE.with(|slot| {
+        if let Some(mut route) = slot.take() {
+            if let Some(ticket) = route.ticket.take() { route.ack = Some(OldAck(ticket)); }
+            slot.set(Some(route));
+        }
+    });
+}
+
+pub(super) fn take_old_ack() -> Option<OldAck<super::TargetsFact>> {
+    OLD_ROUTE.with(|slot| {
+        let mut route = slot.take()?;
+        let ack = route.ack.take();
+        slot.set(Some(route));
+        ack
+    })
+}
+
+
 /// Both C3 settlement arms pass the attempt owned by their receipt here.
 pub(in crate::gpu::native_pass) fn publish_accepted<T: Clone + Send + Sync + 'static>(
     attempt: Option<&IssueAttempt<T>>, disposition: BatchDisposition,
@@ -658,6 +703,24 @@ mod tests {
         assert_eq!(map.reserve(EPOCH, nested()).err(), Some(KmRefusal::UnsealedIb));
         assert!(map.reserve(EPOCH, DrawKeyParts { sealed_ib: true, ..nested() }).is_ok());
         assert_eq!(map.refusal_count(KmRefusal::UnsealedIb), 1);
+    }
+
+    #[test]
+    fn nested_untracked_draw_leaves_its_callers_ticket_unacknowledged() {
+        let map = KeyMap::arm(EPOCH).unwrap();
+        let ticket = map.reserve(EPOCH, parts(0)).unwrap().ticket();
+        let identity = ticket.identity();
+        let _outer = begin_old_route(Some(ticket)).unwrap();
+        {
+            let _nested = begin_old_route(None).unwrap();
+            acknowledge_old();
+            assert!(take_old_ack().is_none());
+        }
+        assert!(take_old_ack().is_none());
+        acknowledge_old();
+        assert_eq!(take_old_ack().unwrap().0.identity(), identity);
+        acknowledge_old();
+        assert!(take_old_ack().is_none());
     }
 
     #[test]

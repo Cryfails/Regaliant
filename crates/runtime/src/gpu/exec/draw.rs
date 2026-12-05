@@ -5291,7 +5291,7 @@ impl DrawRun {
             table: std::ptr::null_mut(), n: 1, max: 2, index: Some((vk::Buffer::null(), 2, 0)),
             appendable: true, gpu: None, seq: 0,
         };
-        unsafe { Self::accept_append(&mut run.n, run.count, true, run.a7) };
+        unsafe { Self::accept_append(&mut run.n, run.count, true, run.a7, || unreachable!()) };
         assert_eq!(count, 2);
     }
 }

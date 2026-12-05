@@ -26,6 +26,7 @@ pub(in crate::gpu) mod whole;
 pub(in crate::gpu) mod whole_facts;
 pub(in crate::gpu) mod whole_feed;
 pub(in crate::gpu) mod whole_inputs;
+mod issues;
 pub(in crate::gpu) mod close_resolver;
 pub(in crate::gpu) mod span_own;
 mod rres_native;
@@ -614,6 +615,24 @@ pub(super) fn seal_write_issue(
     let armed = super::super::requested_at_boot() && keymap::armed() && clip::stamp::epoch() == epoch;
     prove_issue_bindings(armed, family, pair, store_client::plan::lowered).map_err(writes::Refusal::name)?;
     if !targets.complete() { return Err(keymap::KmRefusal::IssueFactsUnproven.name()); }
+    keymap::SealedIssue::from_seal(epoch, key, pair, stages, bindings, targets).map_err(keymap::KmRefusal::name)
+}
+
+/// `seal_write_issue` for a draw of the whole Spot pass, which has no member-walk family: the same proofs minus the
+/// family gate (the pass's own checks are the draw's bind: one sealed pair, its lowering, its targets). The stages that
+/// issued are the lowering's own: the vertex stage, and the pixel stage when the lowering has one; `from_seal` refuses a
+/// pair whose pixel receipt disagrees. `armed` is `keymap::armed()` with the stamp epoch equal to `epoch`; `lowered` is
+/// the store's lowering of the pair (a test's differs).
+pub(super) fn seal_spot_issue(
+    armed: bool, epoch: u64, key: clip::stamp::reach::DrawKey, pair: store_client::SealedPair, bindings: keymap::BindingsProof,
+    targets: TargetsFact, lowered: impl FnOnce(u16) -> Option<Result<&'static lowering::Lowered, Refusal>>,
+) -> Result<keymap::SealedIssue<TargetsFact>, &'static str> {
+    let unknown = writes::Refusal::ShaderWriteUnknown;
+    if !armed { return Err(unknown.name()); }
+    let lowered = lowered(pair.handle).and_then(Result::ok).ok_or(unknown.name())?;
+    writes::empty_bindings(pair, lowered).map_err(writes::Refusal::name)?;
+    if !targets.complete() { return Err(keymap::KmRefusal::IssueFactsUnproven.name()); }
+    let stages = keymap::VS | if lowered.pixel.is_some() { keymap::PS } else { 0 };
     keymap::SealedIssue::from_seal(epoch, key, pair, stages, bindings, targets).map_err(keymap::KmRefusal::name)
 }
 

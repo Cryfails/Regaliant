@@ -58,7 +58,7 @@ pub(in crate::gpu) trait TitleSide {
 /// The credit 7B gives the pass owner from its bind (`BindCredit`): the final clip bits at a draw, the owner's commit
 /// and its withdrawal. Refusals come back by their own names. `commit` and `withdraw` only add refusals to 7B's own
 /// gate: the registry's entry is committed by `commit_pass`, never here.
-pub(in crate::gpu) trait Credit {
+pub(in crate::gpu) trait Credit: Send + Sync {
     /// Bits 26..27 of PA_CL_CLIP_CNTL at the draw packet at `draw`, final. The gate is mandatory: a refusal is returned.
     fn at(&self, draw: u64, map_gen: u64) -> Result<u8, &'static str>;
     /// The pass published and `commit_pass` returned: opens this credit's own gate. False when it was not open to open.
@@ -320,6 +320,11 @@ impl LifeSource for SevenLives<'_> {
         let root = title.title_construction(epoch, id.cb, head.begin, head.end, accepted).map_err(named)?;
         let start = root_start(win, capture);
         let ordinal = draws_before(self.read, root.accepted.start, start).ok_or(Why::Named(name::ORDINAL))?;
+        // Counted for the next boot (7B-ANSWER-C2W-KEYMAP item 5): the draws this region holds before the bind. Each is an
+        // earlier draw the credit's reach asks the key map about, and no old-core draw has a record, so the pass refuses
+        // `shader_write_unknown` unless this is 0. A viewport block can lie between `start` and the bind.
+        let before_bind = if start == win.bind { ordinal } else { draws_before(self.read, root.accepted.start, win.bind).unwrap_or(ordinal) };
+        super::issues::count_before_bind(before_bind);
         let mut buffers = vec![BufferFacts {
             object: id.cb, id: root.stamp_generation, stamp_generation: root.stamp_generation, route_generation: route,
             bounds: root.bounds.clone(), cursor: head.cursor, accepted: root.accepted.clone(), first_use: root.first_use,
@@ -469,7 +474,7 @@ mod tests {
     use super::*;
     use super::super::whole_inputs::tests as fx;
     use crate::hle::libs::agc::pm4_hdr;
-    use std::{cell::RefCell, collections::HashMap, rc::Rc};
+    use std::{cell::RefCell, collections::HashMap};
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Call {
@@ -498,14 +503,23 @@ mod tests {
         /// The child refusals by target (a target not listed is proven).
         children: HashMap<u64, StampRefusal>,
         bind: Result<(), StampRefusal>,
-        credit: Rc<RefCell<Vec<CreditCall>>>,
+        credit: Calls,
     }
 
     impl Fake {
         fn ok() -> Self {
             Self { calls: RefCell::default(), life: Ok((fx::CB.producer, Ok(()))), emit: Ok(()), setter: Ok(()), construction: Ok(()),
-                accepted_start: ROOT_START, children: HashMap::new(), bind: Ok(()), credit: Rc::default() }
+                accepted_start: ROOT_START, children: HashMap::new(), bind: Ok(()), credit: Calls::default() }
         }
+    }
+
+    /// The calls a fake credit was asked, shared with the test (the credit is `Send + Sync`).
+    #[derive(Clone, Default)]
+    struct Calls(Arc<parking_lot::Mutex<Vec<CreditCall>>>);
+
+    impl Calls {
+        fn borrow(&self) -> parking_lot::MutexGuard<'_, Vec<CreditCall>> { self.0.lock() }
+        fn borrow_mut(&self) -> parking_lot::MutexGuard<'_, Vec<CreditCall>> { self.0.lock() }
     }
 
     /// What a fake credit was asked, in order.
@@ -518,15 +532,15 @@ mod tests {
 
     /// A credit that records its calls and answers `at` from a table (a draw not listed gives bits 1).
     struct FakeCredit {
-        calls: Rc<RefCell<Vec<CreditCall>>>,
+        calls: Calls,
         commits: bool,
         at: HashMap<u64, Result<u8, &'static str>>,
     }
 
     impl FakeCredit {
-        fn new(commits: bool) -> (Self, Rc<RefCell<Vec<CreditCall>>>) {
-            let calls = Rc::<RefCell<Vec<CreditCall>>>::default();
-            (Self { calls: Rc::clone(&calls), commits, at: HashMap::new() }, calls)
+        fn new(commits: bool) -> (Self, Calls) {
+            let calls = Calls::default();
+            (Self { calls: calls.clone(), commits, at: HashMap::new() }, calls)
         }
     }
 
@@ -581,7 +595,7 @@ mod tests {
             self.calls.borrow_mut().push(Call::Credit(epoch));
             assert_eq!(record.accepted().epoch, epoch);
             assert_eq!(root.stamp_generation, fx::CB.stamp_generation, "the credit is over the root the lifetimes proved");
-            self.bind.map(|()| Box::new(FakeCredit { calls: Rc::clone(&self.credit), commits: true, at: HashMap::new() }) as Box<dyn Credit>)
+            self.bind.map(|()| Box::new(FakeCredit { calls: self.credit.clone(), commits: true, at: HashMap::new() }) as Box<dyn Credit>)
         }
     }
 
@@ -1026,7 +1040,7 @@ mod tests {
     struct Credited {
         inner: fx::Proved,
         asked: RefCell<Vec<(dp::Accepted, usize)>>,
-        answer: Result<Rc<RefCell<Vec<CreditCall>>>, Why>,
+        answer: Result<Calls, Why>,
     }
 
     impl Producers for Credited {
@@ -1040,7 +1054,7 @@ mod tests {
         fn bind_credit(&self, record: &Arc<dp::Record>) -> Check<Option<Box<dyn Credit>>> {
             self.asked.borrow_mut().push((record.accepted(), record.pass_draws().count()));
             match &self.answer {
-                Ok(calls) => Ok(Some(Box::new(FakeCredit { calls: Rc::clone(calls), commits: true, at: HashMap::new() }))),
+                Ok(calls) => Ok(Some(Box::new(FakeCredit { calls: calls.clone(), commits: true, at: HashMap::new() }))),
                 Err(why) => Err(*why),
             }
         }
@@ -1049,8 +1063,8 @@ mod tests {
     #[test]
     fn the_prewalk_asks_for_the_credit_only_over_the_finished_record_and_a_refusal_refuses_the_pass() {
         let memory = fx::Memory::new();
-        let calls = Rc::<RefCell<Vec<CreditCall>>>::default();
-        let producers = Credited { inner: fx::proved(), asked: RefCell::default(), answer: Ok(Rc::clone(&calls)) };
+        let calls = Calls::default();
+        let producers = Credited { inner: fx::proved(), asked: RefCell::default(), answer: Ok(calls.clone()) };
         let inputs = fx::walk(&producers, &memory, fx::MAP_GEN).ok().expect("the proved pass walks");
         // Asked once, with the record complete (its one draw is in it), for the accepted entry.
         assert_eq!(*producers.asked.borrow(), vec![(fx::ACCEPTED, 1)]);

@@ -108,6 +108,21 @@ pub(in crate::gpu) fn reserve(walk_ordinal: u32, _member: u32, key: Option<DrawK
     true
 }
 
+/// The armed window's ticket for the draw `key` of `epoch`: the slot 7B reserved at the guest submit, taken without
+/// closing it. A window busy for a writer is `issue_facts_unproven`, no window `key_unreserved`.
+pub(super) fn issue_ticket(epoch: u64, key: &DrawKey) -> Result<IssueTicket<super::KeyMapRecord>, KmRefusal> {
+    let window = WINDOW.try_read().ok_or(KmRefusal::IssueFactsUnproven)?;
+    window.as_ref().ok_or(KmRefusal::KeyUnreserved)?.map.issue_ticket_for(epoch, key)
+}
+
+/// The refusals the armed window's map counted so far, by reason in `KmRefusal::ALL` order. None: no window, or its
+/// lock is busy (the row skips it).
+pub(in crate::gpu) fn refusal_counts() -> Option<[usize; KmRefusal::ALL.len()]> {
+    let window = WINDOW.try_read()?;
+    let map = &window.as_ref()?.map;
+    Some(KmRefusal::ALL.map(|reason| map.refusal_count(reason)))
+}
+
 // A slot's state is pending, ready, or one of these terminal refusal codes.
 const PENDING: u8 = 0;
 const READY: u8 = 1;
@@ -268,6 +283,64 @@ impl<P: Clone + Send + Sync + 'static> KeyMap<P> {
         }
         self.refused(KmRefusal::KeyUnreserved)
     }
+
+    /// `lookup` without the PENDING to EARLY close: a read only, which counts nothing. A pending slot stays pending, so
+    /// a reader that is not final (7B's `WriteFacts::peek`, the credit's precheck) cannot close the slot of a record
+    /// that is still to be published at its batch's Submitted settle.
+    pub(in crate::gpu) fn peek(&self, epoch: u64, key: &DrawKey) -> Peeked<'_, P> {
+        if !self.is_current(epoch) { return Peeked::Refused(KmRefusal::KeyEpochStale); }
+        for index in self.probe(key) {
+            let slot = &self.slots[index];
+            match slot.key.get() {
+                Some(held) if held == key => {
+                    let state = slot.state.load(Acquire);
+                    if !self.is_current(epoch) { return Peeked::Refused(KmRefusal::KeyEpochStale); }
+                    return match state {
+                        READY => Peeked::Ready(slot.payload.get().unwrap()),
+                        PENDING => Peeked::Pending,
+                        _ => Peeked::Refused(refusal(state)),
+                    };
+                }
+                Some(_) => {}
+                None => break,
+            }
+        }
+        Peeked::Refused(KmRefusal::KeyUnreserved)
+    }
+
+    /// The ticket of the slot 7B reserved for `key`, taken without closing it (the probe of `peek`, never the CAS of
+    /// `lookup`). The slot has to be pending: a duplicate key is `key_duplicate`, a slot a reader closed early or one
+    /// already final is `key_issue_late`, no slot `key_unreserved`, another epoch `key_epoch_stale`.
+    pub(in crate::gpu) fn issue_ticket_for(
+        self: &Arc<Self>, epoch: u64, key: &DrawKey,
+    ) -> Result<IssueTicket<P>, KmRefusal> {
+        if !self.is_current(epoch) { return self.refused(KmRefusal::KeyEpochStale); }
+        for index in self.probe(key) {
+            let slot = &self.slots[index];
+            match slot.key.get() {
+                Some(held) if held == key => {
+                    let state = slot.state.load(Acquire);
+                    if !self.is_current(epoch) { return self.refused(KmRefusal::KeyEpochStale); }
+                    return match state {
+                        PENDING => Ok(IssueTicket(Reservation { map: Arc::clone(self), index })),
+                        state if state == KmRefusal::KeyDuplicate as u8 => self.refused(KmRefusal::KeyDuplicate),
+                        _ => self.refused(KmRefusal::KeyIssueLate),
+                    };
+                }
+                Some(_) => {}
+                None => break,
+            }
+        }
+        self.refused(KmRefusal::KeyUnreserved)
+    }
+}
+
+/// What a `peek` found: the published record, a slot still to be published, or the refusal a final slot holds.
+#[derive(Debug, Eq, PartialEq)]
+pub(in crate::gpu) enum Peeked<'a, P> {
+    Ready(&'a P),
+    Pending,
+    Refused(KmRefusal),
 }
 
 fn refusal(state: u8) -> KmRefusal {
@@ -340,9 +413,10 @@ pub(in crate::gpu::native_pass) struct IssueRecord<T> {
     pub targets: T,
 }
 
-type ReceiptCheck = fn(StageReceipt) -> Result<u64, KmRefusal>;
+/// The generation of a stage receipt's store entry now (`current_generation`; a test's differs).
+pub(in crate::gpu::native_pass) type ReceiptCheck = fn(StageReceipt) -> Result<u64, KmRefusal>;
 
-fn current_generation(receipt: StageReceipt) -> Result<u64, KmRefusal> {
+pub(in crate::gpu::native_pass) fn current_generation(receipt: StageReceipt) -> Result<u64, KmRefusal> {
     let head = store_client::receipt_head(receipt).ok_or(KmRefusal::IssueFactsUnproven)?;
     if head != receipt.version_index.get() { return Err(KmRefusal::IssueGenerationDiffers); }
     store_client::receipt_generation(receipt).ok_or(KmRefusal::IssueFactsUnproven)
@@ -364,7 +438,7 @@ impl<T> SealedIssue<T> {
         Self::from_receipts(epoch, key, pair, stages, bindings_proof, targets, current_generation)
     }
 
-    fn from_receipts(
+    pub(in crate::gpu::native_pass) fn from_receipts(
         epoch: u64, key: DrawKey, pair: SealedPair, stages: u8, bindings_proof: BindingsProof, targets: T,
         generation: ReceiptCheck,
     ) -> Result<Self, KmRefusal> {
@@ -440,7 +514,14 @@ fn confirm<T: Clone + Send + Sync + 'static>(
 pub(in crate::gpu::native_pass) fn confirm_native<T: Clone + Send + Sync + 'static>(
     ticket: RecordTicket<T>, seal: &SealedIssue<T>, issued_pair: SealedPair, witness: IssueWitness<'_, T>,
 ) -> IssueAttempt<T> {
-    confirm(ticket, seal, Some(witness), Some(issued_pair), current_generation)
+    confirm_native_with(ticket, seal, issued_pair, witness, current_generation)
+}
+
+/// `confirm_native` with the store generation a caller reads (production passes `current_generation`; a test has no store).
+pub(in crate::gpu::native_pass) fn confirm_native_with<T: Clone + Send + Sync + 'static>(
+    ticket: RecordTicket<T>, seal: &SealedIssue<T>, issued_pair: SealedPair, witness: IssueWitness<'_, T>, generation: ReceiptCheck,
+) -> IssueAttempt<T> {
+    confirm(ticket, seal, Some(witness), Some(issued_pair), generation)
 }
 
 /// The old emitter contributes only a ticket. Issue comparisons are supplied
@@ -451,6 +532,24 @@ pub(in crate::gpu::native_pass) fn confirm_old<T: Clone + Send + Sync + 'static>
     ack: OldAck<T>, seal: &SealedIssue<T>, witness: Option<IssueWitness<'_, T>>,
 ) -> IssueAttempt<T> {
     confirm(ack.0, seal, witness, None, current_generation)
+}
+
+/// An attempt that carries its refusal: the recording could not be compared with the seal (no witness, a draw that
+/// recorded nothing). It publishes that refusal into the slot at the Submitted settle, as a failed comparison does.
+pub(in crate::gpu::native_pass) fn refused_attempt<T: Clone + Send + Sync + 'static>(
+    ticket: RecordTicket<T>, reason: KmRefusal,
+) -> IssueAttempt<T> {
+    IssueAttempt { ticket, result: Err(reason), settled: AtomicBool::new(false) }
+}
+
+/// What the pass owner leaves on its recording's batch: everything that may happen only at the batch's disposition
+/// (the issue attempts' publication, the credit's commit and audit). The batch calls `settle` once, from its own
+/// settle, in the order its entries were attached.
+pub(in crate::gpu) trait Settlement: Send + Sync {
+    fn settle(&self, disposition: BatchDisposition);
+    /// The settlement could not be put on the batch the draws were recorded in: nothing was or will be published, and
+    /// the pass is withdrawn by `why`.
+    fn refuse(&self, why: &'static str);
 }
 
 struct OldRoute {
@@ -801,5 +900,71 @@ mod tests {
     #[test]
     fn stamp_off_reserves_no_keymap_storage() {
         assert!(KeyMap::<IssueRecord<()>>::arm(0).is_none());
+    }
+
+    // -- the live keymap on the whole Spot pass: peek, the ticket taken without a close, the refused attempt --
+
+    #[test]
+    fn peek_reads_a_slot_without_the_early_close_and_counts_nothing() {
+        let map: Arc<KeyMap<u64>> = KeyMap::arm(EPOCH).unwrap();
+        let reservation = map.reserve(EPOCH, Some(key(0))).unwrap();
+        assert_eq!(map.peek(EPOCH, &key(0)), Peeked::Pending);
+        assert_eq!(map.peek(EPOCH, &key(0)), Peeked::Pending, "a second peek still finds it pending");
+        assert_eq!(map.peek(EPOCH, &key(1)), Peeked::Refused(KmRefusal::KeyUnreserved));
+        assert_eq!(map.peek(EPOCH + 1, &key(0)), Peeked::Refused(KmRefusal::KeyEpochStale));
+        for reason in KmRefusal::ALL { assert_eq!(map.refusal_count(reason), 0, "a peek counts nothing: {reason:?}"); }
+        // No CAS: the owner's record still publishes, and a peek then reads it.
+        assert_eq!(reservation.ticket().finish(&Ok(5)), Ok(()));
+        assert_eq!(map.peek(EPOCH, &key(0)), Peeked::Ready(&5));
+        assert_eq!(map.lookup(EPOCH, &key(0)), Ok(&5));
+        // `lookup` is the closing read: after it the peek shows the closed slot, and the owner is late.
+        let late = map.reserve(EPOCH, Some(key(2))).unwrap();
+        assert_eq!(map.lookup(EPOCH, &key(2)), Err(KmRefusal::IssueFactsUnproven));
+        assert_eq!(map.peek(EPOCH, &key(2)), Peeked::Refused(KmRefusal::IssueFactsUnproven));
+        assert_eq!(late.ticket().finish(&Ok(6)), Err(KmRefusal::KeyIssueLate));
+        // A duplicate key shows as the duplicate; a stopped map is stale.
+        let _ = map.reserve(EPOCH, Some(key(3))).unwrap();
+        assert_eq!(map.reserve(EPOCH, Some(key(3))).err(), Some(KmRefusal::KeyDuplicate));
+        assert_eq!(map.peek(EPOCH, &key(3)), Peeked::Refused(KmRefusal::KeyDuplicate));
+        map.invalidate();
+        assert_eq!(map.peek(EPOCH, &key(0)), Peeked::Refused(KmRefusal::KeyEpochStale));
+    }
+
+    #[test]
+    fn a_ticket_is_taken_from_a_pending_slot_only_and_closes_nothing() {
+        let map: Arc<KeyMap<u64>> = KeyMap::arm(EPOCH).unwrap();
+        let _a = map.reserve(EPOCH, Some(key(0))).unwrap();
+        let ticket = map.issue_ticket_for(EPOCH, &key(0)).unwrap();
+        assert_eq!(map.peek(EPOCH, &key(0)), Peeked::Pending, "taking the ticket did not close the slot");
+        assert_eq!(ticket.finish(&Ok(1)), Ok(()));
+        // Final already: late. Closed early by a reader: late. Duplicate: the duplicate. No slot: unreserved. Other epoch: stale.
+        assert_eq!(map.issue_ticket_for(EPOCH, &key(0)).err(), Some(KmRefusal::KeyIssueLate));
+        let _b = map.reserve(EPOCH, Some(key(1))).unwrap();
+        assert!(map.lookup(EPOCH, &key(1)).is_err());
+        assert_eq!(map.issue_ticket_for(EPOCH, &key(1)).err(), Some(KmRefusal::KeyIssueLate));
+        let _c = map.reserve(EPOCH, Some(key(2))).unwrap();
+        assert_eq!(map.reserve(EPOCH, Some(key(2))).err(), Some(KmRefusal::KeyDuplicate));
+        assert_eq!(map.issue_ticket_for(EPOCH, &key(2)).err(), Some(KmRefusal::KeyDuplicate));
+        assert_eq!(map.issue_ticket_for(EPOCH, &key(9)).err(), Some(KmRefusal::KeyUnreserved));
+        assert_eq!(map.issue_ticket_for(EPOCH + 1, &key(0)).err(), Some(KmRefusal::KeyEpochStale));
+        assert_eq!(map.refusal_count(KmRefusal::KeyIssueLate), 2);
+    }
+
+    #[test]
+    fn a_refused_attempt_publishes_its_refusal_once_and_only_at_the_submit() {
+        let map: Arc<KeyMap<IssueRecord<u64>>> = KeyMap::arm(EPOCH).unwrap();
+        let attempt = refused_attempt(map.reserve(EPOCH, Some(key(0))).unwrap().ticket(), KmRefusal::IssueFactsUnproven);
+        assert_eq!(map.peek(EPOCH, &key(0)), Peeked::Pending, "nothing before the settle");
+        assert_eq!(publish_accepted(Some(&attempt), BatchDisposition::Submitted), Some(Err(KmRefusal::IssueFactsUnproven)));
+        assert_eq!(publish_accepted(Some(&attempt), BatchDisposition::Submitted), None, "once");
+        assert_eq!(map.peek(EPOCH, &key(0)), Peeked::Refused(KmRefusal::IssueFactsUnproven));
+        // A batch that failed or was discarded publishes nothing, not even the refusal, and cannot retry it.
+        for disposition in [BatchDisposition::Failed, BatchDisposition::Discarded] {
+            let at = key(if matches!(disposition, BatchDisposition::Failed) { 1 } else { 2 });
+            let attempt = refused_attempt(map.reserve(EPOCH, Some(at)).unwrap().ticket(), KmRefusal::IssueFactsUnproven);
+            assert_eq!(publish_accepted(Some(&attempt), disposition), None);
+            assert_eq!(publish_accepted(Some(&attempt), BatchDisposition::Submitted), None);
+            assert_eq!(map.peek(EPOCH, &at), Peeked::Pending);
+        }
     }
 }

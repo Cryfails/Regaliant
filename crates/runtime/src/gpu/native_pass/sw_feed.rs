@@ -6,19 +6,25 @@
 //! producer, bind_serial)` plus its stream read, and carry the accepted-entry identity (`dp::Accepted`: queue,
 //! submission, entry) that this seam does not know. So the pass is found by its capture identity (`live_records`) and
 //! 7B's calls are made with that record's `Accepted`:
-//! - `publish_pass`, `publish_lifecycle`: nothing to hand over from here. 7B builds and publishes the record at its
-//!   submit (`publish_finished`, UE's submit-path call, not here), and 7B's own stamp table already publishes the
-//!   buffer lifecycle (`sw::publish_lifecycle` is private to `clip::stamp`).
+//! - `publish_pass`, `publish_lifecycle`: nothing to hand over from here. The pass's finished record is handed over
+//!   by `publish_record` at the bind (after `bind_credit`), and 7B's own stamp table already publishes the buffer
+//!   lifecycle (`sw::publish_lifecycle` is private to `clip::stamp`).
 //! - `publish_refused`, `retire_pass`: the pass's published record, if 7B has one, is withdrawn by the refusal.
 //!   7B's builder refuses a pass its capture refused or left open by itself (`dp::Refusal::Unclosed`).
 //! - `commit_pass`: 7B's commit of the found record; false when 7B has no record of the pass (never credited).
 //!
 //! The call discipline the caller keeps (and its tests check):
-//! - `publish_pass` / `publish_refused` at the producer seal (before 7B's submit-time fold), keyed by the seal's
-//!   `PassKey`. A pass still open at its DCB's submit publishes refused `spot_pass_unclosed`.
+//! - `publish_record` right after the bind's credit; it is the entry `commit_pass` opens. A busy registry poisons the
+//!   epoch's writes (7B's `publish`), which `publish_record` counts (`epoch_poisoned`).
+//! - `publish_refused` for a pass still open at its DCB's submit (`spot_pass_unclosed`), keyed by the seal's `PassKey`,
+//!   before 7B's submit-time fold.
 //! - `publish_lifecycle` at seal-store construct, grow and reset.
-//! - `retire_pass(key, Some(name))` on any execution refusal of a published pass.
-//! - `commit_pass(key)` only right after `publish_spot` returned Ok, on the same thread, before the next packet.
+//! - `commit_pass(key)` only right after `publish_spot` returned Ok, on the same thread, before the next packet. The
+//!   credit's own commit and its `at` per draw wait for the recording batch's Submitted settle, after the key map's
+//!   records are published (`issues`).
+//! - Any refusal of the pass: `credit.withdraw(name)`, then `retire_pass(key, Some(name))`, and only then the entry is
+//!   settled (`settle_record`, the credit's drop). `settle_record` alone removes the entry silently and 7B's readers
+//!   would see `pass_uncommitted` instead of the name.
 //! native: wired to 7B's SW registry. Not yet checked on a boot.
 #![allow(dead_code)] // The producer seal and the whole-pass close call these.
 
@@ -83,7 +89,26 @@ pub(in crate::gpu) fn retire_pass(key: PassKey, refusal: Option<&'static str>) {
 pub(in crate::gpu) fn publish_record(record: &std::sync::Arc<dp::Record>) -> Result<(), StampRefusal> {
     #[cfg(test)]
     log::push(Call::PublishRecord(record.accepted()));
-    sw::publish_pass(std::sync::Arc::clone(record))
+    let published = sw::publish_pass(std::sync::Arc::clone(record));
+    // 7B's `publish` poisons the epoch's writes (every later shader-write read of the epoch is unknown) when the
+    // registry's lock is busy, and answers `writes_unknown` for that one case. Counted on this side: 7B's file is its own.
+    count_poison(&published);
+    published
+}
+
+/// How many `publish_record` calls found the registry busy and poisoned the epoch (armed only: the bind is the caller).
+static EPOCH_POISONED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(in crate::gpu) fn epoch_poisoned() -> u64 { EPOCH_POISONED.load(std::sync::atomic::Ordering::Relaxed) }
+
+pub(in crate::gpu) fn reset_epoch_poisoned() { EPOCH_POISONED.store(0, std::sync::atomic::Ordering::Relaxed); }
+
+/// The one answer of `publish_pass` that means a poisoned epoch (a busy registry lock).
+fn poisons(published: &Result<(), StampRefusal>) -> bool { matches!(published, Err(StampRefusal::WritesUnknown)) }
+
+/// Counts the answer of `publish_pass` that means a poisoned epoch.
+fn count_poison(published: &Result<(), StampRefusal>) {
+    if poisons(published) { EPOCH_POISONED.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
 }
 
 /// The pass owner is done with the record's pass (published and audited, or refused): its registry entry is removed, so
@@ -164,5 +189,14 @@ mod tests {
             Call::PublishPass(key), Call::Lifecycle(1, 0x1000, 7, Lifecycle::Grow),
             Call::PublishRefused(key, "spot_pass_unclosed"), Call::Retire(key, Some("pass_witness_mismatch")), Call::Commit(key),
         ]);
+    }
+
+    #[test]
+    fn only_the_busy_registry_answer_of_the_publish_poisons_the_epoch() {
+        assert!(poisons(&Err(StampRefusal::WritesUnknown)));
+        assert!(!poisons(&Ok(())));
+        for other in [StampRefusal::PassUncommitted, StampRefusal::SpotPassUnclosed] {
+            assert!(!poisons(&Err(other)), "{other:?}");
+        }
     }
 }

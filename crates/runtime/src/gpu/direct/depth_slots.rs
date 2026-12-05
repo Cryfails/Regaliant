@@ -747,6 +747,12 @@ pub(in crate::gpu::native_pass) struct SlotBound {
     stages: [Option<(u32, usize)>; 2],
 }
 
+impl SlotBound {
+    /// The first word of this draw's stage blocks in the part's packed block (the draws' blocks follow each other in draw
+    /// order, so a draw's words end where the next draw's begin). None: the draw packed no stage block.
+    pub(in crate::gpu::native_pass) fn first_word(&self) -> Option<usize> { self.stages.iter().flatten().map(|stage| stage.1).min() }
+}
+
 impl SlotDraw {
     /// Value the draw's guest words at the bind and check the shape of its stages. `mem` is the checked reader; its
     /// reads are logged in `words.reads`, and `words` is kept by the caller to the close, where `settle_words` proves
@@ -944,21 +950,24 @@ pub(in crate::gpu::native_pass) struct CloseDraw<'a> {
 /// The close of a pass's draws, in packet order. Every draw's kept reads are settled first (a draw refused
 /// unsettled never reaches the resolver); then each draw's store entry is looked up again (the handle it was lowered
 /// under must be the one found: `slot_pair_differs`) and resolved. `packed` is the part's SGPR block, the info words
-/// patched in. Gives the runs in draw order and the T#s the draws sample. `written` is the pass's write set, which no
-/// kept read may overlap (`settle_words`).
+/// patched in. Gives the runs in draw order, the T#s the draws sample and each draw's sealed pair as this close's lookup
+/// found it (`Stored::sealed`: the pair the run is recorded under, which the key map compares with the bind's).
+/// `written` is the pass's write set, which no kept read may overlap (`settle_words`).
 pub(in crate::gpu::native_pass) fn close_draws(
     draws: &[CloseDraw<'_>], store: &(impl SlotStore + ?Sized), resolver: &mut dyn SlotResolver,
     settle: &mut dyn SettleSource, mem: &mut dyn GuestWords, packed: &mut [u32], written: Result<&[(u64, u64)], &'static str>,
-) -> Check<(Vec<SlotRun>, Vec<Tsharp>)> {
+) -> Check<(Vec<SlotRun>, Vec<Tsharp>, Vec<SealedPair>)> {
     for draw in draws { settle_words(draw.words, mem, settle, written)?; }
     let mut runs = Vec::with_capacity(draws.len());
     let mut sampled = Vec::new();
+    let mut pairs = Vec::with_capacity(draws.len());
     for draw in draws {
         let stored = draw.draw.lookup(store)?;
         if stored.handle != draw.handle { return Err(Refused::new(SlotRefusal::PairDiffers, "pair")); }
         runs.push(draw.draw.resolve(&stored, draw.bound, draw.words, store, resolver, packed, &mut sampled)?);
+        pairs.push(stored.sealed);
     }
-    Ok((runs, sampled))
+    Ok((runs, sampled, pairs))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1565,7 +1574,12 @@ mod tests {
     ) -> Check<(Vec<SlotRun>, Vec<Tsharp>)> {
         let items: Vec<CloseDraw<'_>> = pass.draws.iter().zip(&pass.bound).zip(&pass.words)
             .map(|((draw, bound), words)| CloseDraw { draw, bound, words, handle: 3 }).collect();
-        close_draws(&items, store, resolver, settle, &mut pass.memory, &mut pass.packed, written)
+        // (Each draw's pair is the store's `SealedPair { handle: 3, .. }`, as the close found it.)
+        close_draws(&items, store, resolver, settle, &mut pass.memory, &mut pass.packed, written).map(|(runs, sampled, pairs)| {
+            assert_eq!(pairs.len(), runs.len());
+            assert!(pairs.iter().all(|pair| pair.handle == 3));
+            (runs, sampled)
+        })
     }
 
     #[test]

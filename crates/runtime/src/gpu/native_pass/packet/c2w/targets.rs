@@ -40,6 +40,38 @@ impl Targets {
         Self { facts, preserves_streamout_disable: true }
     }
 
+    /// The write destinations of one Spot draw, from what the pass proves of it (live key map, round 8). Nothing is
+    /// guessed: a destination is `None` only on a proven value, else the draw refuses by name.
+    /// - Depth, stencil and HTILE are the target's checked planes, a range each (`Absent`: none). A target with no
+    ///   proven depth range, or a range of no length or past the address space, is `write_set_unproven`.
+    /// - Colour, CMASK, FMASK and DCC are none only when the draw's CB_TARGET_MASK (0x08e) is a proven 0, else
+    ///   `colour_target_unread`.
+    /// - Streamout is none only when 0x2e5 and 0x2e6 are proven off and GS, tess factor and the off-chip ring only when
+    ///   the stage words 0x290 and 0x2d5 are (`member_off`'s answer: `own_stages` is the ring's, any other refusal the
+    ///   streamout's), else `streamout_unproven` or `ring_unproven`.
+    pub(super) fn spot(
+        planes: Option<crate::gpu::images::CheckedPlanes>, colour_mask: Option<u32>, member_off: Result<(), &'static str>,
+    ) -> Result<Self, TargetRefusal> {
+        use crate::gpu::images::Plane;
+        let planes = planes.ok_or(WriteSetUnproven)?;
+        let plane = |plane: Plane| match plane {
+            Plane::Absent => Ok(TargetFact::None),
+            Plane::Range { base, len } => base.checked_add(len).filter(|_| len != 0).map(|end| TargetFact::Ranges(base..end)).ok_or(WriteSetUnproven),
+        };
+        if !matches!(planes.depth, Plane::Range { .. }) { return Err(WriteSetUnproven); }
+        if colour_mask != Some(0) { return Err(ColourTargetUnread); }
+        match member_off {
+            Ok(()) => {}
+            Err(why) if why == super::span_own::OWN_STAGES => return Err(RingUnproven),
+            Err(_) => return Err(StreamoutUnproven),
+        }
+        let mut facts = [const { Some(TargetFact::None) }; TargetKind::ALL.len()];
+        facts[TargetKind::Depth as usize] = Some(plane(planes.depth)?);
+        facts[TargetKind::Stencil as usize] = Some(plane(planes.stencil)?);
+        facts[TargetKind::Htile as usize] = Some(plane(planes.htile)?);
+        Ok(Self { facts, preserves_streamout_disable: true })
+    }
+
     pub(super) fn fact(&self, kind: TargetKind) -> Option<&TargetFact> { self.facts[kind as usize].as_ref() }
 
     pub(super) fn require_complete(&self) -> Result<(), TargetRefusal> {
@@ -82,6 +114,8 @@ pub(crate) enum TargetRefusal {
     RingUnproven,
     TargetWitnessUnread(&'static str),
     TargetWitnessDiffers(&'static str),
+    /// A Spot draw's target planes are not a proven write set (`close_resolver::write_set`).
+    WriteSetUnproven,
 }
 
 impl TargetRefusal {
@@ -97,6 +131,7 @@ impl TargetRefusal {
             Self::RingUnproven => "ring_unproven",
             Self::TargetWitnessUnread(_) => "target_witness_unread",
             Self::TargetWitnessDiffers(_) => "target_witness_differs",
+            Self::WriteSetUnproven => "write_set_unproven",
         }
     }
 }
@@ -535,5 +570,47 @@ mod tests {
         }
         assert_eq!(prove_modes(&packets(DRAW.to_vec()), 1, false), Err(RingUnproven));
         assert_eq!(prove_modes(&packets([safe, vec![0xc000_1200, 0], DRAW.to_vec()].concat()), 2, false), Err(RingUnproven));
+    }
+
+    // -- Targets::spot: the write destinations of one Spot draw --
+
+    use crate::gpu::images::{CheckedPlanes, Plane};
+
+    fn planes(depth: Plane, stencil: Plane, htile: Plane) -> Option<CheckedPlanes> { Some(CheckedPlanes { depth, stencil, htile }) }
+    const Z: Plane = Plane::Range { base: 0x10_0000, len: 0x4000 };
+
+    #[test]
+    fn spot_targets_are_the_checked_planes_and_none_only_on_a_proven_value() {
+        let targets = Targets::spot(planes(Z, Plane::Absent, Plane::Range { base: 0x20_0000, len: 0x100 }), Some(0), Ok(())).unwrap();
+        assert!(targets.complete());
+        assert_eq!(targets.fact(TargetKind::Depth), Some(&TargetFact::Ranges(0x10_0000..0x10_4000)));
+        assert_eq!(targets.fact(TargetKind::Stencil), Some(&TargetFact::None));
+        assert_eq!(targets.fact(TargetKind::Htile), Some(&TargetFact::Ranges(0x20_0000..0x20_0100)));
+        for kind in [TargetKind::Color, TargetKind::Cmask, TargetKind::Fmask, TargetKind::Dcc, TargetKind::Streamout, TargetKind::Gs,
+            TargetKind::TessFactor, TargetKind::OffchipRing]
+        {
+            assert_eq!(targets.fact(kind), Some(&TargetFact::None), "{kind:?}");
+        }
+        // The same intervals the provider hands 7B.
+        assert_eq!(targets.intervals().map(|(_, range)| range).collect::<Vec<_>>(), vec![0x10_0000..0x10_4000, 0x20_0000..0x20_0100]);
+    }
+
+    #[test]
+    fn a_spot_target_that_is_not_proven_refuses_by_a_named_reason_and_is_never_guessed_none() {
+        let ok = planes(Z, Plane::Absent, Plane::Absent);
+        // No planes read, no depth range, a range of no length, one past the address space.
+        assert_eq!(Targets::spot(None, Some(0), Ok(())), Err(WriteSetUnproven));
+        assert_eq!(Targets::spot(planes(Plane::Absent, Plane::Absent, Plane::Absent), Some(0), Ok(())), Err(WriteSetUnproven));
+        assert_eq!(Targets::spot(planes(Plane::Range { base: 0x1000, len: 0 }, Plane::Absent, Plane::Absent), Some(0), Ok(())), Err(WriteSetUnproven));
+        assert_eq!(Targets::spot(planes(Z, Plane::Range { base: u64::MAX, len: 2 }, Plane::Absent), Some(0), Ok(())), Err(WriteSetUnproven));
+        assert_eq!(Targets::spot(planes(Z, Plane::Absent, Plane::Range { base: 0x1000, len: 0 }), Some(0), Ok(())), Err(WriteSetUnproven));
+        // Colour is none only on a proven 0 of CB_TARGET_MASK.
+        assert_eq!(Targets::spot(ok, None, Ok(())), Err(ColourTargetUnread));
+        assert_eq!(Targets::spot(ok, Some(0xf), Ok(())), Err(ColourTargetUnread));
+        // Streamout and the stage words: the own stages are the ring's, any other refusal the streamout's.
+        assert_eq!(Targets::spot(ok, Some(0), Err(super::super::span_own::OWN_STAGES)), Err(RingUnproven));
+        assert_eq!(Targets::spot(ok, Some(0), Err("own_streamout")), Err(StreamoutUnproven));
+        assert_eq!(Targets::spot(ok, Some(0), Ok(())).map(|targets| targets.complete()), Ok(true));
+        assert_eq!(WriteSetUnproven.name(), "write_set_unproven");
     }
 }

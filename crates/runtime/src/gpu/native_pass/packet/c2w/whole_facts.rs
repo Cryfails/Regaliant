@@ -29,6 +29,8 @@ use super::prepare::spot::{self as prep, PacketKind, Proved};
 use super::span_own;
 use super::whole::{self, DrawRegs, Facts, SlotClose};
 use crate::gpu::exec::settled::SpanPacket;
+use super::issues::{self, Observed, Sealed};
+use super::targets::{TargetRefusal, Targets};
 use super::whole_feed::{self, Credit};
 use super::whole_inputs::{BindInputs, Check, DrawSite, Why};
 use crate::gpu::desc::Tsharp;
@@ -43,14 +45,25 @@ use crate::gpu::native_pass::direct::{
         SlotPair, SlotPass, SlotRefusal, SlotRun, SlotStore, SlotWords, Witness},
     record::{Class, Field, VertexStream, Version},
     ring::Uploaded,
+    store_client::SealedPair,
     walk::PartRecorder,
 };
 use crate::gpu::native_pass::packet::{
     depth_pass as dp,
     spot::{DepthBranch, DrawReceipt, PairSlice, SealWindow, SpotPassCapture},
 };
+use crate::gpu::native_pass::packet::keymap::{BindingsProof, IssueAttempt, Settlement};
 use crate::gpu::native_pass::readers::{StreamTable, TableRefusal};
 use crate::gpu::native_pass::{setters, sw_feed};
+
+/// A build that refused after the bind credit was made: the credit is withdrawn by the refusal's name and 7B is told, before
+/// the credit drops (its drop settles the registry's entry), so no credit leaves silently.
+fn withdraw_unbuilt(credit: Option<&dyn Credit>, key: sw_feed::PassKey, why: &'static str) {
+    if let Some(credit) = credit {
+        credit.withdraw(why);
+        sw_feed::retire_pass(key, Some(why));
+    }
+}
 
 /// The slot lowering's register list: the 27 pass words come first, the draw words after.
 const PASS_WORDS: usize = 27;
@@ -293,6 +306,9 @@ struct LiveDraw {
     /// The store handle the draw was lowered under; the close's lookup must find the same one. A number, not a handle
     /// to anything: the open pass holds no store reference.
     handle: u16,
+    /// The sealed pair of the draw's store entry as the bind's lookup found it (`Stored::sealed`): the key map's seal. The
+    /// close looks the pair up again; what it finds is the pair the draw is recorded under, and the two are compared.
+    sealed: SealedPair,
     /// What the bind evaluated and read for this draw, kept to the close: settled there, then the resolve takes its
     /// descriptors' raw words from it (fix 11).
     words: PartWords,
@@ -329,8 +345,16 @@ pub(in crate::gpu) struct LiveFacts {
     sampled: OnceCell<Vec<(Tsharp, u64)>>,
     part: RefCell<Option<Part>>,
     started: Cell<bool>,
-    /// 7B's bind-time credit (`whole_feed::Credit`), committed and asked at the close after the pass published.
-    credit: Option<Box<dyn Credit>>,
+    /// 7B's bind-time credit (`whole_feed::Credit`). It is kept alive until the recording batch's Submitted settle (its
+    /// drop settles the registry's entry): `settlement` takes it out and hands it to the batch.
+    credit: RefCell<Option<Box<dyn Credit>>>,
+    /// Each draw's sealed pair as the close's lookup found it (`close_draws`): the pair the draw is recorded under.
+    closed_pairs: RefCell<Vec<SealedPair>>,
+    /// Each draw's key map seal and ticket, made before the draws are recorded (armed only: empty otherwise), or the name
+    /// the draw could not be sealed under.
+    seals: RefCell<Vec<Result<Sealed, &'static str>>>,
+    /// Whether each draw was recorded into the held list (`append`'s answer, kept per draw).
+    recorded: RefCell<Vec<bool>>,
 }
 
 impl LiveFacts {
@@ -341,10 +365,16 @@ impl LiveFacts {
         // (The mapping generation before the reader's own: a move between them only makes the close refuse.)
         let map_gen = crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire);
         let mut guest = Guest::new();
-        let mut facts = Self::build_over(depth_slots::armed(), win, Arc::clone(&inputs.record), capture, &LiveStore, &mut guest, map_gen)?;
-        // (A refused build drops the credit with the inputs: the registry's entry goes with it.)
-        facts.credit = inputs.credit;
-        Ok(facts)
+        let built = Self::build_over(depth_slots::armed(), win, Arc::clone(&inputs.record), capture, &LiveStore, &mut guest, map_gen);
+        // (A refused build drops the credit with the inputs, and the registry's entry goes with it: after the credit is
+        // withdrawn and 7B told, by the refusal's name.)
+        match built {
+            Ok(mut facts) => { *facts.credit.get_mut() = inputs.credit; Ok(facts) }
+            Err(why) => {
+                withdraw_unbuilt(inputs.credit.as_deref(), sw_feed::PassKey { epoch: win.epoch, producer: win.producer, bind_serial: win.bind_serial }, why);
+                Err(why)
+            }
+        }
     }
 
     /// The build over an explicit record, store and guest words (a test's); `map_gen` is the mapping generation the
@@ -397,14 +427,15 @@ impl LiveFacts {
             let mut kept = PartWords::default();
             let bound = slot.bind(&stored, guest, &mut kept, &mut packed).map_err(refused_name)?;
             let reads_unread = stored.lowered.pixel.as_ref().is_some_and(|(stage, _)| !stage.resources.is_empty());
-            lowered.push(LiveDraw { packet: draw.key.packet, witness: slot.witness, draw: slot, handle: stored.handle, words: kept,
+            lowered.push(LiveDraw { packet: draw.key.packet, witness: slot.witness, draw: slot, handle: stored.handle, sealed: stored.sealed, words: kept,
                 bound, run: RefCell::new(None), reads_unread });
         }
         Ok(Self {
             key: sw_feed::PassKey { epoch: win.epoch, producer: win.producer, bind_serial: win.bind_serial },
             capture, record, target, clear, draws: lowered, packed, map_gen, resolved: OnceCell::new(),
             pending: RefCell::new(Vec::new()), sampled: OnceCell::new(), part: RefCell::new(None), started: Cell::new(false),
-            credit: None,
+            credit: RefCell::new(None), closed_pairs: RefCell::new(Vec::new()), seals: RefCell::new(Vec::new()),
+            recorded: RefCell::new(Vec::new()),
         })
     }
 }
@@ -591,8 +622,10 @@ impl Facts for LiveFacts {
         let items: Vec<CloseDraw<'_>> = self.draws.iter()
             .map(|d| CloseDraw { draw: &d.draw, bound: &d.bound, words: &d.words, handle: d.handle }).collect();
         let mut packed = self.packed.clone();
-        let (runs, sampled) = depth_slots::close_draws(&items, store, resolver, settle, guest, &mut packed, written).map_err(refused_name)?;
+        let (runs, sampled, pairs) = depth_slots::close_draws(&items, store, resolver, settle, guest, &mut packed, written).map_err(refused_name)?;
         for (draw, run) in self.draws.iter().zip(runs) { *draw.run.borrow_mut() = Some(run); }
+        // (The pairs the close's lookups found: the pairs the runs are recorded under.)
+        *self.closed_pairs.borrow_mut() = pairs;
         // (The label of a sampled T# is for the hazard check's messages only; the bind keeps no T# address.)
         *self.pending.borrow_mut() = sampled.into_iter().map(|t| (t, 0)).collect();
         self.resolved.set(packed).map_err(|_| whole::name::UNSUPPRESSIBLE)
@@ -625,7 +658,11 @@ impl Facts for LiveFacts {
         let draw = &self.draws[ordinal as usize].draw;
         // SAFETY: the close claimed `cb` (`defer::claim`) with room reserved for the part, as `issue` requires.
         let recorded = unsafe { depth_slots::append(&mut part.recorder, cb, &ctx.device, direct, ordinal as usize, draw, &mut part.price) };
-        debug_assert!(recorded, "a prepared run records");
+        // Kept per draw: the key map publishes a draw's record only if it was recorded (a draw that was not has no seal to
+        // confirm, and its attempt refuses `issue_facts_unproven`).
+        let mut kept = self.recorded.borrow_mut();
+        if kept.len() < self.draws.len() { kept.resize(self.draws.len(), false); }
+        if let Some(flag) = kept.get_mut(ordinal as usize) { *flag = recorded; }
         // The position is the executor's (`Backend::draw_end`), which the close substitutes.
         prep::DrawPos { batch: 0, uses: 0 }
     }
@@ -651,20 +688,91 @@ impl Facts for LiveFacts {
 
     fn key(&self) -> sw_feed::PassKey { self.key }
 
-    fn credit(&self, committed: bool, map_gen: u64) -> Result<(), &'static str> {
-        let Some(credit) = &self.credit else { return Ok(()) };
-        // Each draw's clip bits as the record holds them, in packet order (the order the draws were lowered in).
-        let draws: Vec<(u64, whole_feed::WantedBits)> = self.record.pass_draws()
-            .map(|draw| (draw.key.packet, draw.clip.map(|word| ((word.value >> 26) & 3) as u8).map_err(dp::Refusal::name)))
-            .collect();
-        whole_feed::audit(&**credit, committed, map_gen, &draws)
+    fn seal_issues(&self) {
+        let epoch = self.key.epoch;
+        // Armed only: the key map's window and the stamp's epoch are the pass's. Off, no seal, no ticket, no vec.
+        let armed = crate::gpu::native_pass::packet::keymap::armed() && crate::gpu::native_pass::clip::stamp::epoch() == epoch;
+        if !armed { return; }
+        // (The seal's pair is the bind's lookup, `LiveDraw::sealed`. The close's lookup, which is what the draw is recorded
+        // under, is compared with it when the attempt is confirmed.)
+        let seals = self.record.pass_draws().zip(&self.draws).enumerate().map(|(i, (draw, live))| {
+            let (bindings, targets) = self.issue_inputs(i, live, draw)?;
+            issues::seal_draw(armed, epoch, draw.key, live.sealed, bindings, targets)
+        }).collect();
+        *self.seals.borrow_mut() = seals;
+    }
+
+    fn settlement(&self, draws: &[DrawRegs], committed: bool, map_gen: u64) -> Option<Box<dyn Settlement>> {
+        let attempts = self.issue_attempts(draws);
+        let credit = self.credit.borrow_mut().take();
+        // Each draw's clip bits as the record holds them, in packet order (the order the draws were lowered in): what the
+        // credit's `at` is compared with at the settle.
+        let wanted: Vec<(u64, whole_feed::WantedBits)> = if credit.is_some() {
+            self.record.pass_draws()
+                .map(|draw| (draw.key.packet, draw.clip.map(|word| ((word.value >> 26) & 3) as u8).map_err(dp::Refusal::name)))
+                .collect()
+        } else { Vec::new() };
+        issues::PassIssues::boxed(self.key, attempts, credit, committed, map_gen, wanted)
     }
 
     fn withdraw(&self, why: &'static str) {
-        if let Some(credit) = &self.credit { credit.withdraw(why); }
+        if let Some(credit) = &*self.credit.borrow() { credit.withdraw(why); }
     }
 }
 
+impl LiveFacts {
+    /// The bindings and the targets of draw `i` as the pass proves them, for the key map's seal and, again, for its
+    /// witness. The bindings are this draw's own slice of the final SGPR block (the draws' blocks follow each other, so a
+    /// draw's words end where the next draw's begin) with the sealed bind identity. The targets are `Targets::spot` over
+    /// the proven target's planes, the draw's CB_TARGET_MASK and its streamout and stage words.
+    fn issue_inputs(&self, i: usize, live: &LiveDraw, draw: &dp::Draw) -> Result<(BindingsProof, Targets), &'static str> {
+        let unproven = crate::gpu::native_pass::packet::keymap::KmRefusal::IssueFactsUnproven.name();
+        let resolved = self.resolved.get().ok_or(unproven)?;
+        let first = live.bound.first_word().ok_or(unproven)?;
+        let end = self.draws.get(i + 1).map_or(Some(resolved.len()), |next| next.bound.first_word()).ok_or(unproven)?;
+        let words = resolved.get(first..end).filter(|words| !words.is_empty()).ok_or(unproven)?;
+        let bindings = BindingsProof {
+            producer: self.key.producer, encoder: u64::from(live.sealed.handle), serial: self.key.bind_serial, words: Arc::from(words),
+        };
+        Ok((bindings, self.draw_targets(draw)?))
+    }
+
+    fn draw_targets(&self, draw: &dp::Draw) -> Result<Targets, &'static str> {
+        let target = self.target?;
+        let context = Context { record: &self.record, words: self.record.draw_context(&draw.key).map_err(dp::Refusal::name)? };
+        let colour_mask = context.word(0x08e).map(|(mask, _)| mask);
+        Targets::spot(target.planes, colour_mask, span_own::member_off(span_own::member_proof(&self.record, draw))).map_err(TargetRefusal::name)
+    }
+
+    /// Every draw's attempt, after the pass published: the seal compared with what the CP and the close saw. A draw whose
+    /// seal refused has no attempt (it is counted by its name); a draw the CP could not place, the store could not date or
+    /// the held list did not record has an attempt that carries its refusal.
+    fn issue_attempts(&self, draws: &[DrawRegs]) -> Vec<IssueAttempt<Targets>> {
+        let seals = std::mem::take(&mut *self.seals.borrow_mut());
+        if seals.is_empty() { return Vec::new(); }
+        let epoch = crate::gpu::native_pass::clip::stamp::epoch();
+        let (pairs, recorded) = (self.closed_pairs.borrow(), self.recorded.borrow());
+        let mut attempts = Vec::with_capacity(seals.len());
+        let sealed = seals.iter().filter(|seal| seal.is_ok()).count() as u64;
+        for (i, (seal, (draw, live))) in seals.into_iter().zip(self.record.pass_draws().zip(&self.draws)).enumerate() {
+            let one = match seal {
+                Ok(one) => one,
+                Err(why) => { issues::count_seal_refused(why); continue; }
+            };
+            let (Some(regs), Some(issued_pair)) = (draws.get(i), pairs.get(i)) else { issues::count_seal_refused("issue_facts_unproven"); continue; };
+            let witness = self.issue_inputs(i, live, draw);
+            let check = |targets: &Targets| self.draw_targets(draw).as_ref() == Ok(targets);
+            let seen = Observed {
+                epoch, at: regs.at, ordinal: draw.key.ordinal, place: regs.place, cp_ps_word: regs.word(0x203), issued_pair: *issued_pair,
+                recorded: recorded.get(i).copied().unwrap_or(false), bindings: witness.map(|(bindings, _)| bindings).ok(),
+                check_targets: &check,
+            };
+            attempts.push(issues::confirm_draw(one, &seen, issues::STORE));
+        }
+        issues::count_attempts(sealed, attempts.len() as u64);
+        attempts
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1058,5 +1166,40 @@ mod tests {
         let extent: Field<[u32; 2]> = unread("pass.extent", "render_extent_untraced");
         assert!(matches!(extent, Field::Unreadable { field: "pass.extent", .. }));
         assert!(matches!(extent, Field::Unreadable { trace: crate::gpu::native_pass::game::TraceId { reason: "render_extent_untraced", .. }, .. }));
+    }
+
+    /// What a credit was asked, in order, with its drop.
+    struct Watched(Arc<parking_lot::Mutex<Vec<String>>>);
+
+    impl Credit for Watched {
+        fn at(&self, _: u64, _: u64) -> Result<u8, &'static str> { Ok(0) }
+        fn commit(&self) -> bool { true }
+        fn withdraw(&self, why: &'static str) { self.0.lock().push(format!("withdraw:{why}")); }
+    }
+
+    impl Drop for Watched {
+        fn drop(&mut self) { self.0.lock().push("drop".into()); }
+    }
+
+    #[test]
+    fn a_build_that_refuses_after_the_credit_exists_withdraws_it_and_retires_the_pass_before_the_credit_drops() {
+        use crate::gpu::native_pass::sw_feed::Call;
+        let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let memory = fx::Memory::new();
+        let mut inputs = fx::walk(&fx::proved(), &memory, fx::MAP_GEN).expect("the proved pass walks");
+        inputs.credit = Some(Box::new(Watched(Arc::clone(&events))));
+        let win = fx::window();
+        let key = sw_feed::PassKey { epoch: win.epoch, producer: win.producer, bind_serial: win.bind_serial };
+        let _ = sw_feed::log::take();
+        // A receipt near the packet, not at it: the build refuses by `spot_draw_unread`.
+        let refused = LiveFacts::live(&win, fx::capture_with(vec![receipt(DRAW_AT + 4, true)]), inputs).err();
+        assert_eq!(refused, Some("spot_draw_unread"));
+        assert_eq!(*events.lock(), ["withdraw:spot_draw_unread", "drop"]);
+        assert_eq!(sw_feed::log::take(), [Call::Retire(key, Some("spot_draw_unread"))]);
+        // A pass with no credit (the key map off): nothing is told.
+        let mut inputs = fx::walk(&fx::proved(), &memory, fx::MAP_GEN).expect("the proved pass walks");
+        inputs.credit = None;
+        assert_eq!(LiveFacts::live(&win, fx::capture_with(vec![receipt(DRAW_AT + 4, true)]), inputs).err(), Some("spot_draw_unread"));
+        assert_eq!(sw_feed::log::take(), Vec::<Call>::new());
     }
 }

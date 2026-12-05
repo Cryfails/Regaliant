@@ -787,6 +787,8 @@ pub(in crate::gpu) enum BatchDisposition {
 enum C3Settlement {
     Receipt(super::packet::c3::Receipt),
     Retry(super::packet::c3::Retry),
+    /// The whole Spot pass's settlement (the key map's records and 7B's credit), run at the batch's disposition.
+    Issue(Box<dyn super::packet::keymap::Settlement>),
 }
 
 pub(in crate::gpu) struct Batch {
@@ -814,6 +816,11 @@ impl Batch {
 
     pub(super) fn attach_c3(slot: &mut Option<Self>, receipt: super::packet::c3::Receipt) {
         slot.get_or_insert_with(Self::empty).c3.push(C3Settlement::Receipt(receipt));
+    }
+
+    /// The whole pass's settlement goes on the batch its draws were recorded in.
+    pub(in crate::gpu) fn attach_issue(slot: &mut Option<Self>, issue: Box<dyn super::packet::keymap::Settlement>) {
+        slot.get_or_insert_with(Self::empty).c3.push(C3Settlement::Issue(issue));
     }
 
     pub(in crate::gpu) fn record(slot: &mut Option<Self>, value: impl FnOnce() -> DrawEvidence) {
@@ -892,6 +899,7 @@ impl Batch {
             match entry {
                 C3Settlement::Receipt(receipt) => receipt.settle(result),
                 C3Settlement::Retry(retry) => retry.settle(result),
+                C3Settlement::Issue(issue) => issue.settle(result),
             }
         }
         self.oldcore.settle(matches!(result, BatchDisposition::Submitted));

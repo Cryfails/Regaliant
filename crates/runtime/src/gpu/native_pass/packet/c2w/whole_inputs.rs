@@ -244,8 +244,11 @@ fn prewalk_with(
     walk.range(0, start, win.close, &mut ordinal, 0)?;
     walk.bind_viewport()?;
     let record = Arc::new(walk.builder.finish().map_err(|suffix| suffix.reason)?);
+    // Every check that can still refuse comes before the credit exists: a credit dropped by a `?` would settle the registry's
+    // entry with no withdrawal and no retire (`bind` withdraws and retires only a credit it holds).
+    let copy = copy.ok_or(dp::Refusal::Snapshot)?;
     let credit = producers.bind_credit(&record)?;
-    Ok(BindInputs { record, credit, copy: copy.ok_or(dp::Refusal::Snapshot)?, accepted, construction })
+    Ok(BindInputs { record, credit, copy, accepted, construction })
 }
 
 impl Walk<'_> {

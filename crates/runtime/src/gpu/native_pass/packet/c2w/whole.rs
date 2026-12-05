@@ -28,6 +28,8 @@ use crate::gpu::exec::{Exec, open_pass, rres::{BackingHold, depth_pass::CloseInp
 use crate::gpu::images::{ImageKey, ProvenTarget};
 use crate::gpu::native_pass::packet::{spot as seal, spot::SealWindow};
 use crate::gpu::native_pass::sw_feed;
+use crate::gpu::native_pass::clip::stamp::reach::PATH;
+use crate::gpu::native_pass::packet::keymap::Settlement;
 use crate::gpu::native_pass::direct::counts::{C2Phase, C2Price, PartPriceStart};
 use crate::gpu::native_pass::report::{self, wholepass::{PassId, SetupExpected, SetupPhase, Side, Writer}};
 use crate::gpu::flightrec;
@@ -95,8 +97,17 @@ pub(in crate::gpu) mod name {
     /// write list can be made for it. Not a `dp::Refusal`; this module's own name.
     pub const DRAW_OUTSIDE: &str = "draw_writes_outside_pass";
 
-    pub const OWN: [&str; 15] = [NOT_SERIAL, NOT_CONTIGUOUS, WAIT_SIGNAL, INPUTS, CP_CHANGED, READS_UNREAD, CLAIM_LOST,
-        UNSUPPRESSIBLE, DRAW_COUNT, NO_CB, UNCLOSED, TARGET_UNPROVED, TARGET_DIFFERS, PAIR_UNCOPIED, DRAW_OUTSIDE];
+    /// The pass published, but its recording batch ended without being submitted (failed, discarded, or never settled:
+    /// the settle runs only while the span lifetimes are active). The key map's records are not published and the credit
+    /// is withdrawn. Not a `dp::Refusal`; this module's own name.
+    pub const NOT_SUBMITTED: &str = "pass_batch_not_submitted";
+    /// The batch the draws were recorded in is no longer the batch recording when the close hands its settlement over
+    /// (a batch ended in between): the settlement cannot be put on the batch that submits the draws. Own name.
+    pub const ISSUE_BATCH: &str = "pass_issue_batch_changed";
+
+    pub const OWN: [&str; 17] = [NOT_SERIAL, NOT_CONTIGUOUS, WAIT_SIGNAL, INPUTS, CP_CHANGED, READS_UNREAD, CLAIM_LOST,
+        UNSUPPRESSIBLE, DRAW_COUNT, NO_CB, UNCLOSED, TARGET_UNPROVED, TARGET_DIFFERS, PAIR_UNCOPIED, DRAW_OUTSIDE,
+        NOT_SUBMITTED, ISSUE_BATCH];
 }
 
 #[derive(Default)]
@@ -121,6 +132,7 @@ static COUNTS: Mutex<Counts> = Mutex::new(Counts { opened: 0, published: 0, repl
 fn reset_counts() {
     *COUNTS.lock() = Counts::default();
     SLICES.lock().clear();
+    super::issues::reset();
 }
 
 /// The counters and the slice list are process-wide: every test that reads them, or renders their rows, takes this lock
@@ -211,8 +223,12 @@ pub(in crate::gpu) fn totals() -> (u64, u64, u64, Vec<(&'static str, u64)>) {
 pub(in crate::gpu) fn render_rows(out: &mut String, label: &str, view: Option<u32>) {
     use std::fmt::Write;
     let (opened, published, replayed, refused) = totals();
-    if opened == 0 && refused.is_empty() { return; }
     let view = view.map_or_else(|| "unknown".to_owned(), |v| v.to_string());
+    if opened == 0 && refused.is_empty() {
+        // (A key map lookup can be refused with no pass open: the row stands alone, and prints nothing with no count.)
+        super::issues::render_row(out, label, &view);
+        return;
+    }
     let total: u64 = refused.iter().map(|(_, c)| c).sum();
     let _ = write!(out, "NPASS WHOLE_SPOT label={label} view={view} opened={opened} published={published} replayed={replayed} refused={total}");
     for (name, count) in &refused { let _ = write!(out, " {name}={count}"); }
@@ -222,6 +238,8 @@ pub(in crate::gpu) fn render_rows(out: &mut String, label: &str, view: Option<u3
     if passes != 0 || load_passes != 0 {
         let _ = writeln!(out, "NPASS SPOT_SPAN_WRITERS label={label} view={view} passes={passes} set_writers={sets} load_writers={loads} load_passes={load_passes}");
     }
+    // The key map's live publication (nothing unless something was counted).
+    super::issues::render_row(out, label, &view);
     // The readback rows finished so far (T4: `pass_readback` recorded the copy after each publish), matched to the
     // slices in publish order by the image key, mip and layer.
     let mut rows = crate::gpu::exec::open_pass::pass_readback::take_rows();
@@ -386,6 +404,10 @@ pub(in crate::gpu) trait Port {
     /// The accepted entry the CP is in (the epoch is the seal's): the identity the bind's inputs are built for (F1).
     /// A test port has none.
     fn accepted(&self, epoch: u64) -> Option<super::depth_pass::Accepted> { let _ = epoch; None }
+    /// The indirect-buffer path the CP runs the packet it is at: (how many buffers deep, the INDIRECT_BUFFER packets that
+    /// called the packet's buffer, outermost first). None: not proven. The CP holds its depth, not the caller addresses,
+    /// so only a packet in the root buffer's own words (depth 0, no callers) has one.
+    fn ib_path(&self) -> Option<(u8, [u64; PATH])> { None }
 }
 
 /// A fact that a window event did NOT happen (`handback::Window`'s `Proved<()>`).
@@ -516,6 +538,9 @@ pub(in crate::gpu) trait Backend {
     fn publish(&self, rec: &Self::Record, done: &Self::Done) -> Result<(), &'static str>;
     /// After a published pass: invalidate the C3 graphics state, `rendering = None`.
     fn after_publish(&mut self);
+    /// Puts the pass's settlement on the recording batch, when `batch` is still the batch recording (the batch the draws
+    /// were recorded in). Err: it is not, and the settlement comes back unattached. A test backend keeps none.
+    fn attach_issue(&mut self, batch: u64, issue: Box<dyn Settlement>) -> Result<(), Box<dyn Settlement>> { let _ = batch; Err(issue) }
 }
 
 /// What the producer side proves for one pass: its target, its draws' lowering and its spot input.
@@ -563,9 +588,18 @@ pub(in crate::gpu) trait Facts {
     fn append(&self, cb: vk::CommandBuffer, ordinal: u64, cold: bool) -> prep::DrawPos;
     /// The seal's key (the 7B feed key).
     fn key(&self) -> sw_feed::PassKey;
-    /// After the pass published and 7B's `commit_pass` returned `committed`: 7B's credit is committed and asked at every
-    /// draw (`whole_feed::audit`). Err: the refusal's own name. Facts with no credit have nothing to ask.
-    fn credit(&self, committed: bool, map_gen: u64) -> Result<(), &'static str> { let _ = (committed, map_gen); Ok(()) }
+    /// The key map's issue seals, once per pass at the close: every draw's seal and ticket, after the part is made and
+    /// before the draws are recorded. Armed only (the key map's window), else nothing.
+    fn seal_issues(&self) {}
+    /// After the pass published and 7B's `commit_pass` returned `committed`: what waits for the recording batch's
+    /// disposition. `draws` are the CP's own registers and place at each draw. The key map's attempts (each draw's
+    /// seal compared with what the CP and the close saw) and 7B's credit (kept alive: its drop settles the registry's
+    /// entry) go into one settlement, which runs at the batch's Submitted settle: the attempts publish first, then the
+    /// credit's commit and `at` at every draw (`whole_feed::audit`). None: no attempt and no credit.
+    fn settlement(&self, draws: &[DrawRegs], committed: bool, map_gen: u64) -> Option<Box<dyn Settlement>> {
+        let _ = (draws, committed, map_gen);
+        None
+    }
     /// Any refusal of the pass, by name: the credit is withdrawn (it only adds refusals to 7B's own gate).
     fn withdraw(&self, why: &'static str) { let _ = why; }
 }
@@ -612,6 +646,25 @@ pub(in crate::gpu) struct DrawRegs {
     pub at: u64,
     /// None: the CP's register file does not hold it (valid bit clear): a lowered witness never matches it.
     pub words: Vec<(u16, Option<u32>)>,
+    /// Where the CP itself ran this draw packet (the key map's witness), or None when it cannot say.
+    pub place: Option<Place>,
+}
+
+/// The CP's own place of a draw packet, as a draw key holds it: the submission, the entry and the indirect-buffer path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu) struct Place {
+    pub sequence: u64,
+    pub entry: u32,
+    pub depth: u8,
+    pub callers: [u64; PATH],
+}
+
+impl DrawRegs {
+    /// The CP's word of context register `register` at this draw: None when the CP did not hold it (or the facts did not
+    /// ask for it).
+    pub(in crate::gpu) fn word(&self, register: u16) -> Option<u32> {
+        self.words.iter().find(|(r, _)| *r == register).and_then(|(_, word)| *word)
+    }
 }
 
 /// One open interval on the CP.
@@ -631,6 +684,8 @@ pub(in crate::gpu) struct Walk<S> {
     /// A refusal the packets of the interval found (F1: a pair table that changed since the bind): the pass is refused at
     /// the next packet boundary and the interval replays from live memory.
     veto: Option<&'static str>,
+    /// The batch the close recorded the draws in (the batch of the last draw's position), once recorded.
+    recorded_in: Option<u64>,
 }
 
 /// The CP's whole-pass bookkeeping. `idle()` is true off and between passes: the CP checks it once per packet.
@@ -723,6 +778,7 @@ impl<S> WholeCp<S> {
     fn bind<P: Port<State = S>>(&mut self, port: &mut P, source: &dyn FactsSource, win: &SealWindow, read: &dyn Fn(u64) -> Option<u32>) -> Option<&'static str> {
         let (buffer, submission) = port.place();
         let mut timing = Timing::begin(win, buffer, submission, self.occurrence);
+        let mut kept: Option<Box<dyn Facts>> = None;
         let result = (|| -> Result<Box<Walk<S>>, &'static str> {
             port.serial()?;
             let scan = scan_interval(read, win.bind, win.close);
@@ -733,10 +789,11 @@ impl<S> WholeCp<S> {
             // The inputs (F1) are built inside the facts, from the seal's one capture: the command words and every pair
             // table are copied here, at the bind, the record is built over the copies.
             let accepted = port.accepted(win.epoch);
-            let facts = source.facts(win, &mut |capture| {
+            // (Kept outside this closure: a refusal after the facts exist withdraws their credit by name before it drops.)
+            let facts: &dyn Facts = &**kept.insert(source.facts(win, &mut |capture| {
                 let accepted = accepted.ok_or(name::INPUTS)?;
                 live_inputs(win, capture, accepted, read, crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire))
-            })?;
+            })?);
             // Only the registers valid at the bind (the CP sets some of them later, inside the interval). The per-draw
             // compare at each draw and the strict compare at the close stay: a register the CP did not hold then is a
             // `witness_mismatch`.
@@ -753,12 +810,14 @@ impl<S> WholeCp<S> {
             // The Begin (or fused BeginClear) setup operation: the backing claim and the executor's pass.
             let phase = if clear { SetupPhase::BeginClear } else { SetupPhase::Begin };
             let opened = bracket(&mut timing, phase, || {
-                let hold = be.claim(&*facts)?;
+                let hold = be.claim(facts)?;
                 be.pass_open(win.bind_serial, open, close, regs).map_err(PassRefusal::name)?;
                 Ok::<_, &'static str>(hold)
             })?;
-            Ok(Box::new(Walk { key: facts.key(), id: win.bind_serial, bind: win.bind, close: win.close, state, hold: opened,
-                facts, scan, draws: Vec::new(), dispatches: 0, timing: None, veto: None }))
+            let key = facts.key();
+            Ok(Box::new(Walk { key, id: win.bind_serial, bind: win.bind, close: win.close, state, hold: opened,
+                facts: kept.take().expect("the facts were just made"), scan, draws: Vec::new(), dispatches: 0, timing: None, veto: None,
+                recorded_in: None }))
         })();
         match result {
             Ok(mut walk) => {
@@ -768,6 +827,12 @@ impl<S> WholeCp<S> {
                 None
             }
             Err(why) => {
+                // A refusal after the facts were made: the credit is withdrawn and 7B told by name before the entry settles
+                // (the drop of the facts), or its readers would see `pass_uncommitted`.
+                if let Some(facts) = kept.take() {
+                    facts.withdraw(why);
+                    sw_feed::retire_pass(facts.key(), Some(why));
+                }
                 if let Some(t) = timing { t.refused(); }
                 Some(why)
             }
@@ -780,7 +845,10 @@ impl<S> WholeCp<S> {
         let Some(walk) = self.walk.as_mut() else { return false };
         let ordinal = walk.draws.len() as u32;
         let words: Vec<(u16, Option<u32>)> = walk.facts.witness_regs().iter().map(|&r| (r, port.ctx(u32::from(r)))).collect();
-        walk.draws.push(DrawRegs { ordinal, at, words });
+        // The CP's own place of the packet (the key map's witness): its submission and entry, and the indirect-buffer path.
+        let place = port.accepted(walk.key.epoch).zip(port.ib_path())
+            .map(|(accepted, (depth, callers))| Place { sequence: accepted.submission, entry: accepted.entry, depth, callers });
+        walk.draws.push(DrawRegs { ordinal, at, words, place });
         let reads = walk.facts.draw_reads(ordinal, at);
         let Some(be) = port.backend() else { return true };
         match reads {
@@ -843,18 +911,28 @@ impl<S> WholeCp<S> {
                 }
                 // After publish only: 7B may credit the clip. Same thread, before the next packet.
                 let committed = sw_feed::commit_pass(walk.key);
-                // 7B's credit is committed only now (it adds refusals, never the commit), then asked at every draw. A
-                // refusal here arrives after the publish: it withdraws the credit and the registry's entry and is counted,
-                // but the published image stays (it cannot be taken back).
-                if let Err(why) = walk.facts.credit(committed, crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire)) {
-                    count_refusal(why);
-                    walk.facts.withdraw(why);
-                    sw_feed::retire_pass(walk.key, Some(why));
-                }
+                // 7B's credit is committed and asked at every draw only at the recording batch's Submitted settle, after the
+                // key map's records are published (the draws' own records have to be final before the audit reads them): the
+                // credit and the attempts go on that batch. A refusal of the audit arrives after the publish: it withdraws the
+                // credit and the registry's entry and is counted, but the published image stays (it cannot be taken back).
+                Self::hand_over(port, &mut walk, committed);
                 Step::Published
             }
             Err(why) => Self::refuse(port, walk, why),
         }
+    }
+
+    /// The published pass's settlement (the key map's attempts and 7B's credit) goes on the batch the draws were recorded
+    /// in. If that batch is no longer the one recording, or there is no executor, nothing was or will be published and the
+    /// pass is withdrawn by `pass_issue_batch_changed`.
+    fn hand_over<P: Port<State = S>>(port: &mut P, walk: &mut Walk<S>, committed: bool) {
+        let map_gen = crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire);
+        let Some(issue) = walk.facts.settlement(&walk.draws, committed, map_gen) else { return };
+        let issue = match (port.backend(), walk.recorded_in) {
+            (Some(be), Some(batch)) if be.batch() == batch => be.attach_issue(batch, issue).err(),
+            _ => Some(issue),
+        };
+        if let Some(issue) = issue { issue.refuse(name::ISSUE_BATCH); }
     }
 
     /// A refusal while the pass is open before its close (the buffer ended, the CP changed): replay.
@@ -999,6 +1077,8 @@ fn close_inner<P: Port>(port: &mut P, walk: &mut Walk<P::State>, id: u64, timing
     // The part: one upload of the packed SGPR words, then every draw's run pushed (before any recording).
     let uploaded = be.stage_sgpr(facts_ref.sgpr_words())?;
     facts_ref.start_part(uploaded)?;
+    // The key map's issue seals (armed only): every draw's seal and ticket, before anything is recorded.
+    facts_ref.seal_issues();
     let t0 = tick(timing);
     be.leading_end();
     let room = rendering.reserve_spot(cb)?;
@@ -1009,7 +1089,9 @@ fn close_inner<P: Port>(port: &mut P, walk: &mut Walk<P::State>, id: u64, timing
         be.draw_end().map_or(pos, |(batch, uses)| prep::DrawPos { batch, uses })
     });
     let mut setup = 0u64;
+    let mut last_batch = None;
     let done = finished.finish_spot(|cb, suffix| {
+        last_batch = Some(suffix.last_draw.batch);
         let begin = suffix.facts.begin;
         let area = begin.map_or((0, 0), |b| (b.area.extent.width, b.area.extent.height));
         let close = CloseFacts { view: begin.map(|b| b.view), area, last_draw: (suffix.last_draw.batch, suffix.last_draw.uses),
@@ -1023,6 +1105,8 @@ fn close_inner<P: Port>(port: &mut P, walk: &mut Walk<P::State>, id: u64, timing
 
     let t0 = tick(timing);
     done.publish_spot(|d| be.publish(&record, d))?;
+    // (The batch the draws sit in: the settlement goes on that batch only.)
+    walk.recorded_in = last_batch;
     be.after_publish();
     // The row-sampled readback of the published depth image (a row outcome, never a refusal; off, no pass publishes).
     if let Ok(target) = facts_ref.target() { be.readback(&target); }
@@ -1219,6 +1303,7 @@ impl Backend for Exec {
         self.publish_native_depth(rec, done).map_err(hb::HandbackRefusal::name)
     }
     fn after_publish(&mut self) { self.pass_after_publish(); }
+    fn attach_issue(&mut self, batch: u64, issue: Box<dyn Settlement>) -> Result<(), Box<dyn Settlement>> { self.pass_attach_issue(batch, issue) }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1323,8 +1408,10 @@ pub(in crate::gpu) fn submit_cut(queue_id: u32, buffers: &[(u64, u32)]) {
 mod tests {
     use super::*;
     use super::super::prepare::spot::tests as fx;
+    use super::super::whole_feed::Credit;
     use crate::gpu::exec::open_pass::PassSlot;
     use crate::gpu::native_pass::sw_feed::{self, Call};
+    use crate::gpu::native_pass::witness::BatchDisposition;
     use crate::gpu::vk::defer;
     use ash::vk::Handle;
     use std::cell::{Cell, RefCell};
@@ -1341,10 +1428,27 @@ mod tests {
         Vec<span_own::OwnPacket>, Result<(), &'static str>);
 
     thread_local! { static ENDS: RefCell<Vec<EndSeen>> = const { RefCell::new(Vec::new()) }; }
-    /// What each `Facts::credit` call saw: (the commit_pass answer it was given, whether 7B's commit was already logged).
+    // What each `Facts::credit` call saw: (the commit_pass answer it was given, whether 7B's commit was already logged).
     thread_local! { static CREDIT_SEEN: RefCell<Vec<(bool, bool)>> = const { RefCell::new(Vec::new()) }; }
     /// The reasons the credit was withdrawn with, in order.
     thread_local! { static WITHDRAWN: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) }; }
+    /// The settlements the close put on the batch (the batch it was attached for, the settlement), in order.
+    thread_local! { static ATTACHED: RefCell<Vec<(u64, Box<dyn Settlement>)>> = const { RefCell::new(Vec::new()) }; }
+    /// What the fake credit was asked, in order (`commit`, `at`, `withdraw`), with the 7B calls the test logs between.
+    thread_local! { static CREDIT_EVENTS: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) }; }
+
+    /// The credit a fake facts gives the pass: `at` answers `answer`.
+    struct FakeCredit { answer: Result<(), &'static str> }
+
+    impl Credit for FakeCredit {
+        fn at(&self, _: u64, _: u64) -> Result<u8, &'static str> { CREDIT_EVENTS.with_borrow_mut(|e| e.push("at")); self.answer.map(|()| 0) }
+        fn commit(&self) -> bool { CREDIT_EVENTS.with_borrow_mut(|e| e.push("commit")); true }
+        fn withdraw(&self, why: &'static str) { WITHDRAWN.with_borrow_mut(|w| w.push(why)); CREDIT_EVENTS.with_borrow_mut(|e| e.push("withdraw")); }
+    }
+
+    impl Drop for FakeCredit {
+        fn drop(&mut self) { CREDIT_EVENTS.with_borrow_mut(|e| e.push("drop")); }
+    }
     /// The write set each `resolve_slots` call was handed (`SlotClose::written`).
     thread_local! { static RESOLVE_WRITTEN: RefCell<Vec<Result<Vec<(u64, u64)>, &'static str>>> = const { RefCell::new(Vec::new()) }; }
 
@@ -1404,13 +1508,15 @@ mod tests {
         slots_gone: Option<&'static str>,
         /// The one commit of the slot walk refuses with this name.
         commit_err: Option<&'static str>,
+        /// A batch ends after the publish (the batch recording is no longer the draws' batch).
+        batch_ends: bool,
     }
 
     impl FakeBe {
         fn new() -> Self {
             Self { slot: PassSlot::default(), claim_err: None, hazard: false, wgen: Cell::new(1), cb: Some(CBS[0]), sgpr_short: false,
                 room_calls: 0, private: false, publish_err: None, finish_err: None, after: 0, leading: 0, claims: 0, slots_gone: None,
-                commit_err: None }
+                commit_err: None, batch_ends: false }
         }
     }
 
@@ -1440,7 +1546,7 @@ mod tests {
         fn sgpr_free(&self) -> usize { if self.sgpr_short && self.room_calls == 0 { 0 } else { 1 << 20 } }
         fn room_batch(&mut self) -> Result<(), PassRefusal> { self.room_calls += 1; Ok(()) }
         fn leading_end(&mut self) { self.leading += 1; }
-        fn batch(&self) -> u64 { 8 }
+        fn batch(&self) -> u64 { if self.batch_ends && self.after > 0 { 9 } else { 8 } }
         fn private(&self) -> bool { self.private }
         fn record(&self, _: prep::PassRecord<(), ()>, _: Option<BackingHold>, _: ProvenTarget) -> Result<(), &'static str> { logged("record"); Ok(()) }
         fn slots_available(&self) -> Result<(), &'static str> { self.slots_gone.map_or(Ok(()), Err) }
@@ -1474,6 +1580,11 @@ mod tests {
             match self.publish_err { Some(why) => Err(why), None => Ok(()) }
         }
         fn after_publish(&mut self) { self.after += 1; }
+        fn attach_issue(&mut self, batch: u64, issue: Box<dyn Settlement>) -> Result<(), Box<dyn Settlement>> {
+            if batch != self.batch() { return Err(issue); }
+            ATTACHED.with_borrow_mut(|attached| attached.push((batch, issue)));
+            Ok(())
+        }
     }
 
     // -- the fake CP --
@@ -1577,11 +1688,13 @@ mod tests {
             if copy.2 == live { Ok(()) } else { Err("clip_pair_changed_at_use") }
         }
         fn key(&self) -> sw_feed::PassKey { self.key }
-        fn credit(&self, committed: bool, _: u64) -> Result<(), &'static str> {
-            let Some(answer) = self.credit else { return Ok(()) };
+        fn settlement(&self, draws: &[DrawRegs], committed: bool, map_gen: u64) -> Option<Box<dyn Settlement>> {
+            let answer = self.credit?;
             let logged = sw_feed::log::peek().contains(&Call::Commit(self.key));
             CREDIT_SEEN.with_borrow_mut(|seen| seen.push((committed, logged)));
-            answer
+            // (The real settlement over a fake credit: 7B committed the pass, as the audit needs.)
+            let wanted = draws.iter().map(|d| (d.at, Ok(0u8))).collect();
+            super::super::issues::PassIssues::boxed(self.key, Vec::new(), Some(Box::new(FakeCredit { answer })), true, map_gen, wanted)
         }
         fn withdraw(&self, why: &'static str) { if self.credit.is_some() { WITHDRAWN.with_borrow_mut(|w| w.push(why)); } }
     }
@@ -1676,6 +1789,8 @@ mod tests {
         RESOLVE_WRITTEN.with_borrow_mut(Vec::clear);
         CREDIT_SEEN.with_borrow_mut(Vec::clear);
         WITHDRAWN.with_borrow_mut(Vec::clear);
+        ATTACHED.with_borrow_mut(Vec::clear);
+        CREDIT_EVENTS.with_borrow_mut(Vec::clear);
         guard
     }
 
@@ -2094,22 +2209,109 @@ NPASS SPOT_SPAN_WRITERS label=A view=1 passes=1 set_writers=1 load_writers=0 loa
         (ORDER.take(), counts, port.restored.len())
     }
 
+    /// The one settlement the close put on the batch, and the batch it was attached for.
+    fn attached() -> (u64, Box<dyn Settlement>) {
+        let mut all = ATTACHED.take();
+        assert_eq!(all.len(), 1, "exactly one settlement on the batch");
+        all.remove(0)
+    }
+
+    const KEY: sw_feed::PassKey = sw_feed::PassKey { epoch: 1, producer: 2, bind_serial: 77 };
+
     #[test]
-    fn the_credit_is_asked_only_after_commit_pass_and_a_refusal_after_it_withdraws_but_keeps_the_pass() {
+    fn the_credit_waits_for_the_batch_submit_and_commit_pass_runs_first_at_the_close() {
         let _g = gate();
-        // A published pass: `commit_pass` ran first (7B's own commit, logged), and only then the credit's audit.
+        // A published pass: `commit_pass` ran first (7B's own commit, logged); the credit is NOT asked at the close. Its
+        // settlement is on the batch the draws were recorded in (batch 8), and the credit has been asked nothing yet.
         let (steps, counts, restored) = close_steps(|_, s| s.credit = Some(Ok(())));
         assert_eq!((steps, counts, restored), (CLOSE_ORDER.to_vec(), vec![], 0));
-        assert_eq!(CREDIT_SEEN.take(), vec![(false, true)], "asked once, after Commit(key) was logged");
-        assert_eq!(WITHDRAWN.take(), Vec::<&str>::new());
-        let key = sw_feed::PassKey { epoch: 1, producer: 2, bind_serial: 77 };
-        assert_eq!(sw_feed::log::take(), [Call::Commit(key)]);
-        // A refusal of the audit (the clip bits differ, a gate of 7B's ...): counted by its name, the credit withdrawn,
-        // 7B told, and the published pass stays: no replay.
+        assert_eq!(CREDIT_SEEN.take(), vec![(false, true)], "the settlement was made once, after Commit(key) was logged");
+        assert_eq!(sw_feed::log::take(), [Call::Commit(KEY)]);
+        assert_eq!(CREDIT_EVENTS.take(), Vec::<&str>::new(), "the credit's commit and at wait for the batch");
+        let (batch, settlement) = attached();
+        assert_eq!(batch, 8);
+        // The batch's Submitted settle: the credit's own commit, then `at` at the pass's one draw. Nothing is refused.
+        settlement.settle(BatchDisposition::Submitted);
+        assert_eq!(CREDIT_EVENTS.take(), ["commit", "at"]);
+        assert_eq!((totals().3, WITHDRAWN.take()), (vec![], Vec::<&str>::new()));
+        assert_eq!(sw_feed::log::take(), Vec::<Call>::new(), "no retire: the entry settles when the settlement is dropped");
+        // The credit lives as long as the settlement (its drop settles the registry's entry).
+        assert_eq!(CREDIT_EVENTS.take(), Vec::<&str>::new());
+        drop(settlement);
+        assert_eq!(CREDIT_EVENTS.take(), ["drop"]);
+    }
+
+    #[test]
+    fn a_refusal_of_the_audit_at_the_submit_withdraws_and_retires_before_the_entry_settles_but_keeps_the_pass() {
+        let _g = gate();
+        // The close counts nothing: the audit has not run. The published pass stays (no replay).
         let (steps, counts, restored) = close_steps(|_, s| s.credit = Some(Err("clip_stamp_shared_writer")));
-        assert_eq!((steps, counts, restored), (CLOSE_ORDER.to_vec(), vec![("clip_stamp_shared_writer", 1)], 0));
+        assert_eq!((steps, counts, restored), (CLOSE_ORDER.to_vec(), vec![], 0));
+        let _ = sw_feed::log::take();
+        let (_, settlement) = attached();
+        // A refusal of the audit (the clip bits differ, a gate of 7B's ...): counted by its name, the credit withdrawn,
+        // 7B told, and only then the settlement (the credit) drops.
+        settlement.settle(BatchDisposition::Submitted);
+        assert_eq!(totals().3, vec![("clip_stamp_shared_writer", 1)]);
         assert_eq!(WITHDRAWN.take(), vec!["clip_stamp_shared_writer"]);
-        assert_eq!(sw_feed::log::take(), [Call::Commit(key), Call::Retire(key, Some("clip_stamp_shared_writer"))]);
+        assert_eq!(sw_feed::log::take(), [Call::Retire(KEY, Some("clip_stamp_shared_writer"))]);
+        assert_eq!(CREDIT_EVENTS.take(), ["commit", "at", "withdraw"], "withdrawn before anything drops");
+        drop(settlement);
+        assert_eq!(CREDIT_EVENTS.take(), ["drop"]);
+    }
+
+    #[test]
+    fn a_batch_that_is_not_submitted_publishes_nothing_and_withdraws_the_credit_before_it_drops() {
+        let _g = gate();
+        for disposition in [BatchDisposition::Failed, BatchDisposition::Discarded] {
+            let (_, counts, _) = close_steps(|_, s| s.credit = Some(Ok(())));
+            assert_eq!(counts, vec![]);
+            let _ = (sw_feed::log::take(), CREDIT_EVENTS.take());
+            let (_, settlement) = attached();
+            settlement.settle(disposition);
+            // No commit and no `at`: the credit is withdrawn by the pass's own name, 7B told, and counted.
+            assert_eq!(CREDIT_EVENTS.take(), ["withdraw"]);
+            assert_eq!(WITHDRAWN.take(), vec![name::NOT_SUBMITTED]);
+            assert_eq!(sw_feed::log::take(), [Call::Retire(KEY, Some(name::NOT_SUBMITTED))]);
+            assert_eq!(totals().3, vec![(name::NOT_SUBMITTED, 1)]);
+            drop(settlement);
+            assert_eq!(CREDIT_EVENTS.take(), ["drop"]);
+            reset_counts();
+        }
+    }
+
+    #[test]
+    fn a_batch_that_ended_after_the_draws_were_recorded_takes_no_settlement_and_the_pass_is_withdrawn_by_name() {
+        let _g = gate();
+        let (steps, counts, restored) = close_steps(|p, s| { p.be.batch_ends = true; s.credit = Some(Ok(())); });
+        // The pass published and stays (no replay); the settlement was not put on the batch that is recording now.
+        assert_eq!((steps, restored), (CLOSE_ORDER.to_vec(), 0));
+        assert_eq!(counts, vec![(name::ISSUE_BATCH, 1)]);
+        assert!(ATTACHED.take().is_empty());
+        assert_eq!(WITHDRAWN.take(), vec![name::ISSUE_BATCH]);
+        assert_eq!(sw_feed::log::take(), [Call::Commit(KEY), Call::Retire(KEY, Some(name::ISSUE_BATCH))]);
+        // The credit never gets asked: it is dropped, withdrawn first.
+        assert_eq!(CREDIT_EVENTS.take(), ["withdraw", "drop"]);
+    }
+
+    #[test]
+    fn a_pass_refused_at_the_bind_after_its_facts_exist_withdraws_and_retires_by_name_before_they_drop() {
+        let _g = gate();
+        const GONE: &str = "rres_native_source_missing";
+        reset_counts();
+        claimed();
+        let _device = defer::test_device();
+        let mem = standard();
+        let mut port = FakePort::new();
+        port.be.slots_gone = Some(GONE);
+        let mut source = FakeSource::new();
+        source.credit = Some(Ok(()));
+        let _ = walk(&mut pending(&mem), &mut port, &source, &mem);
+        assert_eq!(WITHDRAWN.take(), vec![GONE]);
+        assert_eq!(sw_feed::log::take(), [Call::Retire(KEY, Some(GONE))]);
+        assert_eq!(totals().3, vec![(GONE, 1)]);
+        let _ = defer::release();
+        let _ = ORDER.take();
     }
 
     #[test]

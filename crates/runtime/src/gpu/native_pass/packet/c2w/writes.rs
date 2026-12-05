@@ -5,7 +5,9 @@ use std::sync::Arc;
 use crate::gpu::native_pass::clip::stamp::reach::{DrawKey, DrawWrites, FillRefusal, STAGES, WriteFacts};
 use crate::gpu::native_pass::direct::{plan::Lowered, store_client::{self, SealedPair}};
 
-use super::{KeyMapRecord, keymap::{KeyMap, PS, VS}};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+use super::{KeyMapRecord, keymap::{KeyMap, KmRefusal, Peeked, PS, VS}};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Refusal {
@@ -59,11 +61,50 @@ pub(super) fn provider(
     })
 }
 
+/// The lookups that answered no record, by the key map's own reason (`KmRefusal::ALL` order). Each such lookup is answered
+/// `shader_write_unknown` (7B's name, no new one): this says why the map had none. Armed only, one relaxed add on the
+/// refused path.
+static UNKNOWN_BY_REASON: [AtomicU64; KmRefusal::ALL.len()] = [const { AtomicU64::new(0) }; KmRefusal::ALL.len()];
+
+fn count_unknown(reason: KmRefusal) {
+    if let Some(at) = KmRefusal::ALL.iter().position(|&each| each == reason) { UNKNOWN_BY_REASON[at].fetch_add(1, Relaxed); }
+}
+
+/// (reason, lookups that answered `shader_write_unknown` for it), the nonzero ones.
+pub(super) fn unknown_counts() -> Vec<(&'static str, u64)> {
+    KmRefusal::ALL.iter().zip(&UNKNOWN_BY_REASON)
+        .filter_map(|(reason, count)| Some((reason.name(), count.load(Relaxed))).filter(|(_, count)| *count != 0)).collect()
+}
+
+pub(super) fn reset_unknown_counts() { for count in &UNKNOWN_BY_REASON { count.store(0, Relaxed); } }
+
+/// What a read that must not close a slot found (`Provider::peek`).
+#[derive(Debug, Eq, PartialEq)]
+#[allow(dead_code)] // 7B's `WriteFacts::peek` (the credit's precheck) lands separately and calls `Provider::peek`.
+pub(super) enum Peek {
+    /// The confirmed facts, written to `out`.
+    Facts,
+    /// The record is still to be published (its batch has not settled): the caller defers it, never credits it.
+    Pending,
+    /// No usable facts, by the same refusal `fill_checked` gives.
+    Refused(FillRefusal),
+}
+
 impl Provider {
     fn fill_confirmed(&self, key: &DrawKey, epoch: u64, out: &mut DrawWrites) -> Result<(), Refusal> {
         let unknown = Refusal::ShaderWriteUnknown;
         if epoch != self.epoch { return Err(unknown); }
-        let record = self.map.lookup(epoch, key).map_err(|_| unknown)?;
+        let record = match self.map.lookup(epoch, key) {
+            Ok(record) => record,
+            Err(reason) => { count_unknown(reason); return Err(unknown); }
+        };
+        self.facts_of(record, epoch, out)
+    }
+
+    /// What the confirmed `record` writes, checked against its sealed pair's lowering. The same body for the final read
+    /// and for `peek`.
+    fn facts_of(&self, record: &KeyMapRecord, epoch: u64, out: &mut DrawWrites) -> Result<(), Refusal> {
+        let unknown = Refusal::ShaderWriteUnknown;
         let issued = VS | if record.pair.ps.is_some() { PS } else { 0 };
         if record.stages != issued || !record.targets.complete() { return Err(unknown); }
 
@@ -77,6 +118,28 @@ impl Provider {
         out.no_address_stores = true;
         self.map.is_current(epoch).then_some(()).ok_or(unknown)
     }
+
+    /// `fill_checked` for a reader that is not final: the slot is read, never closed. A pending slot is `Pending` (7B's
+    /// `WriteFacts::peek` defers it to the credit's own `at`), anything refused or unknown is `Refused`. Counts nothing.
+    #[allow(dead_code)] // (see `Peek`)
+    pub(super) fn peek(&self, key: &DrawKey, epoch: u64, out: &mut DrawWrites) -> Peek {
+        if epoch != self.epoch { return Peek::Refused(FillRefusal::Unknown); }
+        match self.map.peek(epoch, key) {
+            Peeked::Pending => Peek::Pending,
+            Peeked::Refused(_) => Peek::Refused(FillRefusal::Unknown),
+            Peeked::Ready(record) => match self.facts_of(record, epoch, out) {
+                Ok(()) => Peek::Facts,
+                Err(refusal) => Peek::Refused(fill_refusal(refusal)),
+            },
+        }
+    }
+}
+
+fn fill_refusal(refusal: Refusal) -> FillRefusal {
+    match refusal {
+        Refusal::ShaderWriteUnknown => FillRefusal::Unknown,
+        Refusal::BindingRangeUnproven => FillRefusal::BindingRange,
+    }
 }
 
 impl WriteFacts for Provider {
@@ -89,10 +152,7 @@ impl WriteFacts for Provider {
     }
 
     fn fill_checked(&self, key: &DrawKey, epoch: u64, out: &mut DrawWrites) -> Result<(), FillRefusal> {
-        self.fill_confirmed(key, epoch, out).map_err(|refusal| match refusal {
-            Refusal::ShaderWriteUnknown => FillRefusal::Unknown,
-            Refusal::BindingRangeUnproven => FillRefusal::BindingRange,
-        })
+        self.fill_confirmed(key, epoch, out).map_err(fill_refusal)
     }
 
     fn complete_through(&self, _queue: u32) -> u64 { 0 }
@@ -151,18 +211,21 @@ mod tests {
 
     #[test]
     fn ba_7b36_a_confirmed_draw_that_overlaps_nothing_is_proven_none() {
+        let _g = super::super::whole::quiet();
         let (_map, facts) = confirmed(NativeStore::p7_fixture_lowering(0, VERSION), &[(TargetKind::Color, 0x1000..0x2000)]);
         assert_eq!(reach_for(facts, key(), 0x8000..0x8100), Reach::ProvenNone);
     }
 
     #[test]
     fn ba_7b36_a_confirmed_target_over_what_is_reread_is_unknown() {
+        let _g = super::super::whole::quiet();
         let (_map, facts) = confirmed(NativeStore::p7_fixture_lowering(0, VERSION), &[(TargetKind::Color, 0x1000..0x2000)]);
         assert_eq!(reach_for(facts, key(), 0x1800..0x1900), Reach::Unknown);
     }
 
     #[test]
     fn ba_7b36_an_unproven_binding_range_is_its_own_refusal() {
+        let _g = super::super::whole::quiet();
         let mut lowered = NativeStore::p7_fixture_lowering(0, VERSION);
         lowered.vertex.bound_slots = Some(1 << 63);
         let (_map, facts) = confirmed(lowered, &[(TargetKind::Color, 0x1000..0x2000)]);
@@ -171,6 +234,7 @@ mod tests {
 
     #[test]
     fn ba_7b36_the_whole_key_must_match_a_confirmed_record() {
+        let _g = super::super::whole::quiet();
         let (_map, facts) = confirmed(NativeStore::p7_fixture_lowering(0, VERSION), &[(TargetKind::Color, 0x1000..0x2000)]);
         let mut caller = key();
         caller.depth = 1;
@@ -184,6 +248,7 @@ mod tests {
 
     #[test]
     fn ba_7b36_a_pending_or_stale_record_is_unknown() {
+        let _g = super::super::whole::quiet();
         TEST_LOWERED.with(|slot| slot.set(Some(Box::leak(Box::new(NativeStore::p7_fixture_lowering(0, VERSION))))));
         let map = KeyMap::arm(EPOCH).unwrap();
         let _reservation = map.reserve(EPOCH, Some(key())).unwrap();
@@ -192,5 +257,80 @@ mod tests {
         let (map, facts) = confirmed(NativeStore::p7_fixture_lowering(0, VERSION), &[]);
         map.invalidate();
         assert_eq!(reach_for(facts, key(), 0x8000..0x8100), Reach::Unknown);
+    }
+
+    // -- peek and the keymap reason of a lookup that answered no record --
+
+    fn concrete(map: &Arc<KeyMap<KeyMapRecord>>) -> Provider { Provider { epoch: EPOCH, map: Arc::clone(map) } }
+
+    fn record(targets: &[(TargetKind, std::ops::Range<u64>)]) -> IssueRecord<Targets> {
+        IssueRecord {
+            pair: pair(None), vs_generation: 1, ps_generation: None, stages: VS,
+            bindings_proof: BindingsProof { producer: 0, encoder: 0, serial: 0, words: Arc::from([]) },
+            targets: Targets::fixture(targets),
+        }
+    }
+
+    #[test]
+    fn a_peek_of_a_pending_slot_defers_it_and_leaves_it_to_be_published() {
+        let _g = super::super::whole::quiet();
+        TEST_LOWERED.with(|slot| slot.set(Some(Box::leak(Box::new(NativeStore::p7_fixture_lowering(0, VERSION))))));
+        let map = KeyMap::arm(EPOCH).unwrap();
+        let reservation = map.reserve(EPOCH, Some(key())).unwrap();
+        let provider = concrete(&map);
+        let mut out = DrawWrites::default();
+        assert_eq!(provider.peek(&key(), EPOCH, &mut out), Peek::Pending);
+        assert_eq!(provider.peek(&key(), EPOCH, &mut out), Peek::Pending, "a second peek still finds it pending");
+        // No CAS: the slot was not closed, so the record still publishes at its settle, and then a peek reads it.
+        assert_eq!(reservation.ticket().finish(&Ok(record(&[(TargetKind::Depth, 0x4000..0x5000)]))), Ok(()));
+        assert_eq!(provider.peek(&key(), EPOCH, &mut out), Peek::Facts);
+        assert_eq!(out.targets, vec![0x4000..0x5000]);
+        assert!(out.no_address_stores);
+        assert_eq!(unknown_counts(), Vec::<(&str, u64)>::new(), "a peek counts nothing");
+        assert_eq!(map.refusal_count(KmRefusal::IssueFactsUnproven), 0, "and closes nothing");
+    }
+
+    #[test]
+    fn a_peek_refuses_what_the_final_read_refuses_by_the_same_name() {
+        let _g = super::super::whole::quiet();
+        let mut out = DrawWrites::default();
+        // Another epoch, an unreserved key and a stale map.
+        let (map, _) = confirmed(NativeStore::p7_fixture_lowering(0, VERSION), &[(TargetKind::Color, 0x1000..0x2000)]);
+        let provider = concrete(&map);
+        assert_eq!(provider.peek(&key(), EPOCH + 1, &mut out), Peek::Refused(FillRefusal::Unknown));
+        assert_eq!(provider.peek(&DrawKey { ordinal: 9, ..key() }, EPOCH, &mut out), Peek::Refused(FillRefusal::Unknown));
+        assert_eq!(provider.peek(&key(), EPOCH, &mut out), Peek::Facts);
+        // An unproven binding range keeps its own name.
+        let mut lowered = NativeStore::p7_fixture_lowering(0, VERSION);
+        lowered.vertex.bound_slots = Some(1 << 63);
+        let (map, _) = confirmed(lowered, &[(TargetKind::Color, 0x1000..0x2000)]);
+        assert_eq!(concrete(&map).peek(&key(), EPOCH, &mut out), Peek::Refused(FillRefusal::BindingRange));
+        map.invalidate();
+        assert_eq!(concrete(&map).peek(&key(), EPOCH, &mut out), Peek::Refused(FillRefusal::Unknown));
+        assert_eq!(unknown_counts(), Vec::<(&str, u64)>::new(), "no peek counted a reason");
+    }
+
+    #[test]
+    fn the_final_read_counts_the_keymap_reason_of_a_lookup_that_answered_no_record() {
+        let _g = super::super::whole::quiet();
+        TEST_LOWERED.with(|slot| slot.set(Some(Box::leak(Box::new(NativeStore::p7_fixture_lowering(0, VERSION))))));
+        let map = KeyMap::arm(EPOCH).unwrap();
+        let _reservation = map.reserve(EPOCH, Some(key())).unwrap();
+        let facts = provider(true, EPOCH, &map).unwrap();
+        let mut out = DrawWrites::default();
+        // Never reserved: `key_unreserved`. Still pending: the read closes it, `issue_facts_unproven`.
+        assert!(!facts.fill(&DrawKey { ordinal: 9, ..key() }, EPOCH, &mut out));
+        assert!(!facts.fill(&key(), EPOCH, &mut out));
+        assert!(!facts.fill(&key(), EPOCH, &mut out), "closed early: the same answer, a second time");
+        // A wrong epoch is not a lookup of the map: no reason.
+        assert!(!facts.fill(&key(), EPOCH + 1, &mut out));
+        assert_eq!(unknown_counts(), vec![("issue_facts_unproven", 2), ("key_unreserved", 1)]);
+        assert_eq!(facts.fill_checked(&key(), EPOCH, &mut out), Err(FillRefusal::Unknown), "still 7B's own name, no new one");
+        reset_unknown_counts();
+        assert_eq!(unknown_counts(), Vec::<(&str, u64)>::new());
+        // A confirmed record is no refusal at all.
+        let (_map, facts) = confirmed(NativeStore::p7_fixture_lowering(0, VERSION), &[(TargetKind::Color, 0x1000..0x2000)]);
+        assert!(facts.fill(&key(), EPOCH, &mut out));
+        assert_eq!(unknown_counts(), Vec::<(&str, u64)>::new());
     }
 }

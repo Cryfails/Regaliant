@@ -198,7 +198,7 @@ fn counter_7b28_reach_stages() {
         cb.set(0x204, CLOSED);
         let draw = cb.draw();
         let resolved = fold(1, &[cb.entry()]);
-        let mut no_stream = walk_stamp(&resolved[0], &(cb.begin..cb.cursor()));
+        let mut no_stream = walk_stamp(&resolved[0], &(cb.begin..cb.cursor()), reach::pin());
         no_stream.stream = None;
         let cell = StampCell::default();
         cell.set(no_stream);
@@ -216,12 +216,67 @@ fn fold(sequence: u64, entries: &[(u64, u32)]) -> Vec<Resolved> {
 
 fn cell(resolved: &[Resolved], ordinal: usize, span: Range<u64>) -> StampCell {
     let cell = StampCell::default();
-    cell.set(walk_stamp(&resolved[ordinal], &span));
+    cell.set(walk_stamp(&resolved[ordinal], &span, reach::pin()));
     cell
 }
 
 fn whole(cb: &Cb<'_>, resolved: &[Resolved]) -> StampCell {
     cell(resolved, 0, cb.begin..cb.cursor())
+}
+
+#[test]
+fn stamp_7b33_walk_keys_match_visit_draws() {
+    rig(|rig| {
+        let (entry, cb, target) = (rig.cb(0), rig.cb(1), rig.cb(2));
+        entry.clear();
+        let first = target.draw();
+        let second = target.draw();
+        cb.draw();
+        let caller = cb.hle(&jump(target.begin, words_of(&target), false));
+        let end = cb.draw();
+        let resolved = fold(7, &[entry.entry(), cb.entry()]);
+        let stamp = walk_stamp(&resolved[1], &(caller..end), None);
+        let stream = stamp.stream.as_ref().unwrap();
+        let mut keys = Vec::new();
+        assert!(stream.region.visit_draws(end, &stream.site(), &mut |key| {
+            if key.is_some_and(|key| key.depth != 0) { keys.push(key); }
+            true
+        }));
+        let mut members = Vec::new();
+        assert!(stamp.walk_draw_keys(&mut |member, key| { members.push((member, key)); true }));
+        assert_eq!(members.len(), 2);
+        assert_eq!(members, [(0, keys[0]), (1, keys[1])]);
+        for (member, packet) in [first, second].into_iter().enumerate() {
+            let key = members[member].1.unwrap();
+            assert_eq!((key.sequence, key.entry, key.packet, key.ordinal), (7, 1, packet, member as u32));
+            assert_eq!((key.depth, key.callers[0]), (1, caller));
+        }
+        let mut visits = 0;
+        assert!(!stamp.walk_draw_keys(&mut |member, _| {
+            assert_eq!(member, 0);
+            visits += 1;
+            false
+        }));
+        assert_eq!(visits, 1);
+    });
+}
+
+#[test]
+fn stamp_7b33_walk_keys_are_none_past_path() {
+    let base = 0x1000;
+    let region = |parts| Arc::new(Region::new(base, base + 128, Sums::new(base, base + 128), parts));
+    let leaf = region(Parts { draws: vec![base, base + 20], ..Parts::default() });
+    let root = (0..=reach::PATH).fold(leaf, |child, _| {
+        region(Parts { children: vec![(base, child)], ..Parts::default() })
+    });
+    let resolved = Resolved {
+        start: Val::Default, effects: Vec::new(), seen: Vec::new(),
+        stream: Some(Arc::new(Stream::new(root, 1, None, 3, 0, None))),
+    };
+    let stamp = walk_stamp(&resolved, &(base..base + 128), None);
+    let mut members = Vec::new();
+    assert!(stamp.walk_draw_keys(&mut |member, key| { members.push((member, key)); true }));
+    assert_eq!(members, [(0, None), (1, None)]);
 }
 
 #[test]
@@ -1989,7 +2044,8 @@ struct Facts {
     draws: std::collections::HashMap<u64, DrawWrites>,
     keyed: std::collections::HashMap<(u64, u64), DrawWrites>,
     others_zero: bool,
-    complete: u64,
+    complete: AtomicU64,
+    epoch: AtomicU64,
     seen: Mutex<Vec<DrawKey>>,
 }
 
@@ -1997,7 +2053,10 @@ struct Facts {
 fn quiet() -> DrawWrites { DrawWrites { no_address_stores: true, ..DrawWrites::default() } }
 
 impl reach::WriteFacts for Facts {
-    fn fill(&self, key: &DrawKey, out: &mut DrawWrites) -> bool {
+    fn epoch(&self) -> u64 { self.epoch.load(Acquire) }
+
+    fn fill(&self, key: &DrawKey, epoch: u64, out: &mut DrawWrites) -> bool {
+        assert_eq!(epoch, self.epoch());
         self.seen.lock().push(*key);
         if let Some(writes) = self.keyed.get(&(key.packet, key.callers[0])) { *out = writes.clone(); return true; }
         match self.draws.get(&key.packet) {
@@ -2006,21 +2065,59 @@ impl reach::WriteFacts for Facts {
             None => false,
         }
     }
-    fn complete_through(&self, _queue: u32) -> u64 { self.complete }
+    fn complete_through(&self, _queue: u32) -> u64 { self.complete.load(Relaxed) }
 }
 
-fn install(facts: Facts) { reach::install(Some(Arc::new(facts))); }
+fn install(facts: Facts) -> Arc<Facts> {
+    let facts = Arc::new(facts);
+    install_shared(&facts);
+    facts
+}
 fn install_shared(facts: &Arc<Facts>) { reach::install(Some(Arc::clone(facts) as Arc<dyn reach::WriteFacts>)); }
 
 /// Every draw writes nothing and every earlier submission is proven complete: the draws of refused, dropped and
 /// compute entries (listed in no trail) block nothing, so a test about something else sees only its own refusal.
-fn all_complete() { install(Facts { others_zero: true, complete: u64::MAX, ..Facts::default() }); }
+fn all_complete() { install(Facts { others_zero: true, complete: AtomicU64::new(u64::MAX), ..Facts::default() }); }
 
 fn writes_through(slot: u8, range: Range<u64>) -> DrawWrites {
     let mut writes = quiet();
     writes.write_bits[1] = 1 << slot;
     writes.bindings.push(WritableBinding { stage: 1, slot, range });
     writes
+}
+
+#[test]
+fn stamp_7b33_lookup_and_credit_use_pinned_facts() {
+    rig(|rig| {
+        reach::install(None);
+        let cb = rig.cb(0);
+        cb.clear();
+        cb.set(0x204, CLOSED);
+        let first = cb.draw();
+        let second = cb.draw();
+        let resolved = fold(1, &[cb.entry()]);
+        let absent = whole(&cb, &resolved);
+        let facts = install(Facts { others_zero: true, epoch: AtomicU64::new(5), ..Facts::default() });
+        let pinned = whole(&cb, &resolved);
+        let reads = reach::PIN_READS.with(Cell::get);
+        assert_eq!(absent.at(first), Ok(1));
+        assert_eq!(absent.at(second), Err(StampRefusal::ShaderWriteUnknown));
+        assert_eq!(absent.credit_at(second), Err(StampRefusal::ShaderWriteUnknown));
+        reach::install(None);
+        assert_eq!(pinned.at(second), Ok(1));
+        assert_eq!(pinned.credit_at(second), Ok(1));
+        let compute = rig.cb(1);
+        compute.raw(&write_data(rig.base + 0xe000));
+        fold_on(COMPUTE, 1, &[compute.entry()]);
+        assert_eq!(pinned.at(second), Err(StampRefusal::ShaderWriteUnknown));
+        facts.complete.store(1, Relaxed);
+        assert_eq!(pinned.at(second), Ok(1));
+        assert_eq!(pinned.credit_at(second), Ok(1));
+        facts.epoch.store(6, Release);
+        assert_eq!(pinned.at(second), Err(StampRefusal::ShaderWriteUnknown));
+        assert_eq!(pinned.credit_at(second), Err(StampRefusal::ShaderWriteUnknown));
+        assert_eq!(reach::PIN_READS.with(Cell::get), reads);
+    });
 }
 
 #[test]
@@ -2040,7 +2137,7 @@ fn stamp_an_earlier_draw_with_a_shader_is_shader_write_unknown_until_facts_exist
         assert_eq!(StampRefusal::ShaderWriteUnknown.name(), "shader_write_unknown");
         // The source knows the draw but not the one before it: still unknown, and it says which it asked for.
         install(Facts { draws: [(second, DrawWrites::default())].into(), ..Facts::default() });
-        assert_eq!(named(cell.at(second)), Err("shader_write_unknown"));
+        assert_eq!(named(whole(&cb, &resolved).at(second)), Err("shader_write_unknown"));
         // A dispatch counts as a draw.
         arm(E, true);
         let dispatch = rig.cb(1);
@@ -2089,28 +2186,28 @@ fn stamp_a_writable_binding_over_what_is_reread_is_unknown_and_a_disjoint_one_is
         let first = cb.draw();
         let second = cb.draw();
         let resolved = fold(1, &[cb.entry()]);
-        let cell = whole(&cb, &resolved);
+        let cell = || whole(&cb, &resolved);
         let elsewhere = rig.base + 0xe000..rig.base + 0xe100;
         // Disjoint from the entry's words and the pair table.
         install(Facts { draws: [(first, writes_through(2, elsewhere.clone()))].into(), others_zero: true, ..Facts::default() });
-        assert_eq!(named(cell.at_counted(second, false, false)), Ok(1));
+        assert_eq!(named(cell().at_counted(second, false, false)), Ok(1));
         assert_eq!(row("shader_reach_lookups"), Some(1));
         // Over the pair table the walk's value came from.
         install(Facts { draws: [(first, writes_through(2, block.table + 4..block.table + 8))].into(), others_zero: true, ..Facts::default() });
-        assert_eq!(named(cell.at_counted(second, false, false)), Err("shader_write_unknown"));
+        assert_eq!(named(cell().at_counted(second, false, false)), Err("shader_write_unknown"));
         // Over the command buffer's own words.
         install(Facts { draws: [(first, writes_through(0, cb.begin + 8..cb.begin + 12))].into(), others_zero: true, ..Facts::default() });
-        assert_eq!(named(cell.at(second)), Err("shader_write_unknown"));
+        assert_eq!(named(cell().at(second)), Err("shader_write_unknown"));
         // A write bit with no recorded binding: the range is not known.
         let mut unbound = DrawWrites::default();
         unbound.write_bits[0] = 1;
         install(Facts { draws: [(first, unbound)].into(), others_zero: true, ..Facts::default() });
-        assert_eq!(named(cell.at(second)), Err("shader_write_unknown"));
+        assert_eq!(named(cell().at(second)), Err("shader_write_unknown"));
         // A recorded binding with no write bit writes nothing.
         let mut idle = writes_through(2, block.table..block.table + 8);
         idle.write_bits = [0; reach::STAGES];
         install(Facts { draws: [(first, idle)].into(), others_zero: true, ..Facts::default() });
-        assert_eq!(named(cell.at(second)), Ok(1));
+        assert_eq!(named(cell().at(second)), Ok(1));
         assert_eq!(row("unstamped_shader_write_unknown"), Some(1));
     });
 }
@@ -2153,9 +2250,10 @@ fn stamp_dispatches_and_older_draws_block_until_the_source_proves_them_complete(
         cb.set(0x204, CLOSED);
         let draw = cb.draw();
         let resolved = fold(1, &[cb.entry()]);
+        let facts = install(Facts { others_zero: true, ..Facts::default() });
         let cell = whole(&cb, &resolved);
         assert_eq!(named(cell.at(draw)), Err("shader_write_unknown"), "every draw is zero-bit, the dispatch has no facts");
-        install(Facts { others_zero: true, complete: 1, ..Facts::default() });
+        facts.complete.store(1, Relaxed);
         assert_eq!(named(cell.at(draw)), Ok(1), "the compute submission is proven complete");
         // Earlier entries of the graphics queue are skipped once their submission is complete.
         arm(E, true);
@@ -2167,12 +2265,12 @@ fn stamp_dispatches_and_older_draws_block_until_the_source_proves_them_complete(
         let resolved = fold(1, &[older.entry()]);
         let second = fold(2, &[newer.entry()]);
         drop(resolved);
+        let facts = install(Facts { others_zero: true, ..Facts::default() });
         let cell = cell_of(&second, newer.begin..newer.cursor());
-        install(Facts { others_zero: true, complete: 0, ..Facts::default() });
         let before = row("shader_reach_lookups").unwrap();
         assert_eq!(named(cell.at(inherits)), Ok(1));
         assert_eq!(row("shader_reach_lookups"), Some(before + 1), "the older submission's draw is asked about");
-        install(Facts { others_zero: true, complete: 1, ..Facts::default() });
+        facts.complete.store(1, Relaxed);
         let before = row("shader_reach_lookups").unwrap();
         assert_eq!(named(cell.at(inherits)), Ok(1));
         assert_eq!(row("shader_reach_lookups"), Some(before), "and not once it is complete");
@@ -2190,8 +2288,8 @@ fn stamp_a_compute_submission_applied_after_the_entry_blocks_its_draw_until_prov
         cb.set(0x204, CLOSED);
         let draw = cb.draw();
         let resolved = fold(1, &[cb.entry()]);
+        let facts = install(Facts { others_zero: true, ..Facts::default() });
         let cell = whole(&cb, &resolved);
-        install(Facts { others_zero: true, complete: 0, ..Facts::default() });
         assert_eq!(named(cell.at(draw)), Ok(1), "nothing else has run yet, and the draw is the first");
         // The dispatch is applied after the entry's stream was made. It has no facts and is not complete.
         let compute = rig.cb(1);
@@ -2199,14 +2297,14 @@ fn stamp_a_compute_submission_applied_after_the_entry_blocks_its_draw_until_prov
         fold_on(COMPUTE, 1, &[compute.entry()]);
         assert_eq!(named(cell.at(draw)), Err("shader_write_unknown"), "the dispatch may be ordered before the draw");
         // A source that proves nothing about the compute queue's submission keeps it blocked, and one that proves it complete frees the draw.
-        install(Facts { others_zero: true, complete: 1, ..Facts::default() });
+        facts.complete.store(1, Relaxed);
         assert_eq!(named(cell.at(draw)), Ok(1), "the compute submission is proven complete");
         // A newer submission of the same queue blocks again until it is proven complete.
         let newer = rig.cb(2);
         newer.raw(&[pm4_hdr(cmd::op::DISPATCH_DIRECT, 4, false), 1, 1, 1, 0]);
         fold_on(COMPUTE, 2, &[newer.entry()]);
         assert_eq!(named(cell.at(draw)), Err("shader_write_unknown"));
-        install(Facts { others_zero: true, complete: 2, ..Facts::default() });
+        facts.complete.store(2, Relaxed);
         assert_eq!(named(cell.at(draw)), Ok(1));
         // Nothing carries into the next window: a new arm drops what the last one listed.
         arm(E, true);
@@ -2215,7 +2313,7 @@ fn stamp_a_compute_submission_applied_after_the_entry_blocks_its_draw_until_prov
         fresh.set(0x204, CLOSED);
         let again = fresh.draw();
         let resolved = fold(1, &[fresh.entry()]);
-        install(Facts { others_zero: true, complete: 0, ..Facts::default() });
+        install(Facts { others_zero: true, ..Facts::default() });
         assert_eq!(named(whole(&fresh, &resolved).at(again)), Ok(1));
     });
 }
@@ -2243,8 +2341,8 @@ fn stamp_counts_reach_unlisted_queue_refusals() {
         let resolved = fold(2, &[later.entry()]);
         let after_compute = whole(&later, &resolved);
         assert_eq!(after_compute.at_counted(draw, false, false), Err(StampRefusal::ShaderWriteUnknown));
-        install(Facts { complete: 1, ..Facts::default() });
-        assert_eq!(after_compute.at_counted(draw, false, false), Ok(1));
+        install(Facts { complete: AtomicU64::new(1), ..Facts::default() });
+        assert_eq!(whole(&later, &resolved).at_counted(draw, false, false), Ok(1));
 
         assert_eq!(row("unstamped_shader_write_unknown"), Some(3));
         assert_eq!(row("reach_unlisted_queue"), Some(2), "live and saved listings, but the second draw stops at missing facts");
@@ -2276,8 +2374,8 @@ fn stamp_counts_reach_hop_cap_refusals() {
         assert_eq!(row("entries_refused"), Some(0));
         let cell = whole(&newer, &resolved);
         assert_eq!(cell.at_counted(draw, false, false), Err(StampRefusal::ShaderWriteUnknown));
-        install(Facts { complete: 1, ..Facts::default() });
-        assert_eq!(cell.at_counted(draw, false, false), Ok(1), "the older draw is complete after exactly REACH_HOPS entries");
+        install(Facts { complete: AtomicU64::new(1), ..Facts::default() });
+        assert_eq!(whole(&newer, &resolved).at_counted(draw, false, false), Ok(1), "the older draw is complete after exactly REACH_HOPS entries");
 
         assert_eq!(row("unstamped_shader_write_unknown"), Some(1));
         assert_eq!(row("shader_reach_lookups"), Some(0));
@@ -2303,12 +2401,12 @@ fn stamp_work_submitted_before_the_arm_blocks_until_proven_complete() {
         cb.set(0x204, CLOSED);
         let first = cb.draw();
         let resolved = fold(3, &[cb.entry()]);
+        let facts = install(Facts { others_zero: true, ..Facts::default() });
         let cell = whole(&cb, &resolved);
-        install(Facts { others_zero: true, complete: 0, ..Facts::default() });
         assert_eq!(named(cell.at(first)), Err("shader_write_unknown"), "even the first draw: older submissions may still be running");
-        install(Facts { others_zero: true, complete: 1, ..Facts::default() });
+        facts.complete.store(1, Relaxed);
         assert_eq!(named(cell.at(first)), Err("shader_write_unknown"), "the second graphics submission is not complete");
-        install(Facts { others_zero: true, complete: 2, ..Facts::default() });
+        facts.complete.store(2, Relaxed);
         assert_eq!(named(cell.at(first)), Ok(1));
         // Nothing carries into the next arm.
         set_test_seeds(&[]);
@@ -2318,7 +2416,7 @@ fn stamp_work_submitted_before_the_arm_blocks_until_proven_complete() {
         fresh.set(0x204, CLOSED);
         let again = fresh.draw();
         let resolved = fold(1, &[fresh.entry()]);
-        install(Facts { others_zero: true, complete: 0, ..Facts::default() });
+        install(Facts { others_zero: true, ..Facts::default() });
         assert_eq!(named(whole(&fresh, &resolved).at(again)), Ok(1));
     });
 }
@@ -2342,10 +2440,10 @@ fn stamp_a_submission_prepared_before_the_arm_and_applied_after_it_blocks() {
         cb.set(0x204, CLOSED);
         let draw = cb.draw();
         let resolved = fold(7, &[cb.entry()]);
+        let facts = install(Facts { others_zero: true, complete: AtomicU64::new(5), ..Facts::default() });
         let cell = whole(&cb, &resolved);
-        install(Facts { others_zero: true, complete: 5, ..Facts::default() });
         assert_eq!(named(cell.at(draw)), Err("shader_write_unknown"), "the graphics submission 6 is not complete");
-        install(Facts { others_zero: true, complete: 6, ..Facts::default() });
+        facts.complete.store(6, Relaxed);
         assert_eq!(named(cell.at(draw)), Ok(1));
     });
 }
@@ -2361,7 +2459,6 @@ fn stamp_a_lookup_past_a_label_wait_refuses() {
         let draw = cb.draw();
         let resolved = fold(1, &[cb.entry()]);
         let cell = whole(&cb, &resolved);
-        install(Facts { others_zero: true, complete: 0, ..Facts::default() });
         assert_eq!(named(cell.at_counted(draw, false, true)), Err("clip_stamp_past_wait"));
         assert_eq!(StampRefusal::PastWait.name(), "clip_stamp_past_wait");
         assert_eq!(row("unstamped_past_wait"), Some(1));
@@ -2384,10 +2481,10 @@ fn stamp_a_compute_entry_with_memory_writes_and_no_dispatch_is_listed() {
         cb.set(0x204, CLOSED);
         let draw = cb.draw();
         let resolved = fold(1, &[cb.entry()]);
+        let facts = install(Facts { others_zero: true, ..Facts::default() });
         let cell = whole(&cb, &resolved);
-        install(Facts { others_zero: true, complete: 0, ..Facts::default() });
         assert_eq!(named(cell.at(draw)), Err("shader_write_unknown"), "the compute write may be ordered before the draw");
-        install(Facts { others_zero: true, complete: 1, ..Facts::default() });
+        facts.complete.store(1, Relaxed);
         assert_eq!(named(cell.at(draw)), Ok(1));
         // An entry with a label release that carries no data writes nothing and is not listed.
         arm(E, true);
@@ -2399,7 +2496,7 @@ fn stamp_a_compute_entry_with_memory_writes_and_no_dispatch_is_listed() {
         later.set(0x204, CLOSED);
         let after = later.draw();
         let resolved = fold(1, &[later.entry()]);
-        install(Facts { others_zero: true, complete: 0, ..Facts::default() });
+        install(Facts { others_zero: true, ..Facts::default() });
         assert_eq!(named(whole(&later, &resolved).at(after)), Ok(1));
     });
 }
@@ -2456,7 +2553,7 @@ fn stamp_facts_are_asked_per_execution_not_per_packet_address() {
         let (first_call, second_call) = (cb.hle(&jump(target.begin, size, false)), cb.hle(&jump(target.begin, size, false)));
         let last = cb.draw();
         let resolved = fold(5, &[cb.entry()]);
-        let cell = whole(&cb, &resolved);
+        let cell = || whole(&cb, &resolved);
         // The second call's execution writes over the entry's own words; the first one's writes elsewhere.
         let facts = Arc::new(Facts {
             keyed: [((inner, second_call), writes_through(0, cb.begin..cb.begin + 8))].into(),
@@ -2464,7 +2561,7 @@ fn stamp_facts_are_asked_per_execution_not_per_packet_address() {
             ..Facts::default()
         });
         install_shared(&facts);
-        assert_eq!(named(cell.at(last)), Err("shader_write_unknown"));
+        assert_eq!(named(cell().at(last)), Err("shader_write_unknown"));
         let seen = facts.seen.lock().clone();
         let inner_keys: Vec<&DrawKey> = seen.iter().filter(|key| key.packet == inner).collect();
         assert_eq!(inner_keys.len(), 2, "one key per execution of the packet");
@@ -2479,7 +2576,7 @@ fn stamp_facts_are_asked_per_execution_not_per_packet_address() {
             ..Facts::default()
         });
         install_shared(&facts);
-        assert_eq!(named(cell.at(last)), Ok(1));
+        assert_eq!(named(cell().at(last)), Ok(1));
     });
 }
 
@@ -2496,9 +2593,9 @@ fn stamp_the_key_names_the_submission_and_the_entry() {
         let resolved = fold(4, &[older.entry()]);
         drop(resolved);
         let resolved = fold(5, &[newer.entry()]);
-        let cell = cell_of(&resolved, newer.begin..newer.cursor());
-        let facts = Arc::new(Facts { others_zero: true, complete: 0, ..Facts::default() });
+        let facts = Arc::new(Facts { others_zero: true, ..Facts::default() });
         install_shared(&facts);
+        let cell = cell_of(&resolved, newer.begin..newer.cursor());
         let _ = cell.at(late);
         let seen = facts.seen.lock().clone();
         let find = |packet: u64| seen.iter().find(|key| key.packet == packet).copied();
@@ -2517,17 +2614,17 @@ fn stamp_a_target_range_over_a_pair_table_is_unknown() {
         let block = cb.clip_block(CLOSED);
         let (first, second) = (cb.draw(), cb.draw());
         let resolved = fold(1, &[cb.entry()]);
-        let cell = whole(&cb, &resolved);
+        let cell = || whole(&cb, &resolved);
         let target = |range: Range<u64>| DrawWrites { targets: vec![range], ..quiet() };
         install(Facts { draws: [(first, target(rig.base + 0xe000..rig.base + 0xe100))].into(), others_zero: true, ..Facts::default() });
-        assert_eq!(named(cell.at(second)), Ok(1), "a target elsewhere");
+        assert_eq!(named(cell().at(second)), Ok(1), "a target elsewhere");
         install(Facts { draws: [(first, target(block.table..block.table + 8))].into(), others_zero: true, ..Facts::default() });
-        assert_eq!(named(cell.at(second)), Err("shader_write_unknown"), "a target over the table the clip word came from");
+        assert_eq!(named(cell().at(second)), Err("shader_write_unknown"), "a target over the table the clip word came from");
         install(Facts { draws: [(first, target(cb.begin + 4..cb.begin + 8))].into(), others_zero: true, ..Facts::default() });
-        assert_eq!(named(cell.at(second)), Err("shader_write_unknown"), "a target over the entry's own words");
+        assert_eq!(named(cell().at(second)), Err("shader_write_unknown"), "a target over the entry's own words");
         // An empty range cannot be told from a lost one.
         install(Facts { draws: [(first, target(rig.base + 0xe000..rig.base + 0xe000))].into(), others_zero: true, ..Facts::default() });
-        assert_eq!(named(cell.at(second)), Err("shader_write_unknown"));
+        assert_eq!(named(cell().at(second)), Err("shader_write_unknown"));
     });
 }
 
@@ -2540,15 +2637,15 @@ fn stamp_a_draw_without_the_no_address_stores_flag_is_unknown() {
         cb.clip_block(CLOSED);
         let (first, second) = (cb.draw(), cb.draw());
         let resolved = fold(1, &[cb.entry()]);
-        let cell = whole(&cb, &resolved);
+        let cell = || whole(&cb, &resolved);
         install(Facts { draws: [(first, DrawWrites::default())].into(), others_zero: true, ..Facts::default() });
-        assert_eq!(named(cell.at(second)), Err("shader_write_unknown"), "zero write bits and no flag");
+        assert_eq!(named(cell().at(second)), Err("shader_write_unknown"), "zero write bits and no flag");
         let mut bound = writes_through(2, rig.base + 0xe000..rig.base + 0xe100);
         bound.no_address_stores = false;
         install(Facts { draws: [(first, bound)].into(), others_zero: true, ..Facts::default() });
-        assert_eq!(named(cell.at(second)), Err("shader_write_unknown"), "a disjoint binding and no flag");
+        assert_eq!(named(cell().at(second)), Err("shader_write_unknown"), "a disjoint binding and no flag");
         install(Facts { draws: [(first, quiet())].into(), others_zero: true, ..Facts::default() });
-        assert_eq!(named(cell.at(second)), Ok(1), "the flag set");
+        assert_eq!(named(cell().at(second)), Ok(1), "the flag set");
     });
 }
 
@@ -2641,7 +2738,7 @@ fn stamp_a_lookup_in_a_held_or_gated_run_refuses_by_name() {
 #[test]
 fn stamp_a_graphics_sequence_gap_lists_the_missing_submissions() {
     rig(|rig| {
-        install(Facts { others_zero: true, complete: 1, ..Facts::default() });
+        let facts = install(Facts { others_zero: true, complete: AtomicU64::new(1), ..Facts::default() });
         let first = rig.cb(0);
         first.clear();
         first.set(0x204, CLOSED);
@@ -2655,7 +2752,7 @@ fn stamp_a_graphics_sequence_gap_lists_the_missing_submissions() {
         let resolved = fold(3, &[next.entry()]);
         let cell = whole(&next, &resolved);
         assert_eq!(named(cell.at(draw)), Err("shader_write_unknown"), "submission 2 is not complete");
-        install(Facts { others_zero: true, complete: 2, ..Facts::default() });
+        facts.complete.store(2, Relaxed);
         assert_eq!(named(cell.at(draw)), Ok(1));
     });
 }

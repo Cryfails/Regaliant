@@ -1364,17 +1364,22 @@ pub(crate) fn shader_created(addr: u64, header: u64, program_lo: u32, source: Re
         let key = (addr, content);
         let native = if source.code == addr { source.native } else { Err(Unformed::RegisteredLayout) };
         header.native = NativeWitness::new(native.err().unwrap_or(Unformed::RegisteredBytes));
+        let mut inserted = false;
         let refused = match state.insert_header(key, || {
-            // Only a new insert runs this; the second read is for the A7 row alone.
-            if let Some(stage) = semantic_stage(&header.bytes[..header.len]) {
-                let (count, words) = reread_semantics(h, stage);
-                crate::info!("{}", semantics_row(addr, h, stage, count, header.hash, words.as_deref()));
-            }
+            inserted = true;
             header
         }) {
             Ok(saved) => {
                 if let Ok(native) = native {
                     saved.native.offer(&state.native_code, addr, native);
+                }
+                // Only a new insert prints, after publication: the cell is busy to other
+                // probes while the insert closure runs, so the guest re-read stays outside it.
+                if inserted {
+                    if let Some(stage) = semantic_stage(&saved.bytes[..saved.len]) {
+                        let (count, words) = reread_semantics(h, stage);
+                        crate::info!("{}", semantics_row(addr, h, stage, count, saved.hash, words.as_deref()));
+                    }
                 }
                 None
             }

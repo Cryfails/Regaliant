@@ -2,10 +2,9 @@
 //! upload arena (`PassBytes`) and a guest reader (`GuestWords`) for the one walk; it holds no walk, executor or cache
 //! handle. Nothing is placed from the fe2 mirror or the old image cache.
 //!
-//! The close's `SlotResolver` calls carry no indirect record, so an index is resolved with no `IndexArgs` and refuses
-//! `rres_index_args_unread`. An image or sampler refuses `rres_native_source_missing`. Every answer `CloseSlots` gets is
-//! refused `slot_placement_walk_unwired` (see `close_resolver`), so no `finish`/`Closing::commit` runs here: the close
-//! has no write set to give `finish` and no walk to commit.
+//! The close's `SlotResolver::index` carries the draw's own `IndexArgs` (its DRAW_INDEX_OFFSET_2 first index and count),
+//! so an index is answered or refused by R-RES's own names. An image or sampler refuses `rres_native_source_missing`.
+//! `finish` hands R-RES's `finish` the write set; the `Closing` it returns is committed by `close_resolver::commit`.
 #![allow(dead_code)]
 
 use rdna::translate::ResSpec;
@@ -17,7 +16,7 @@ use crate::gpu::native_pass::direct::{
     plan::{Kind, LoweredResource},
     walk::IndexBinding,
 };
-use crate::gpu::native_pass::rres_slot::{self, IndexArgs, PassBytes, RresSlots, SlotRefusal};
+use crate::gpu::native_pass::rres_slot::{self, Closing, IndexArgs, PassBytes, RresSlots, SlotRefusal};
 use crate::gpu::forward::PacketWord;
 use crate::mem::GuestCopyError;
 
@@ -36,6 +35,10 @@ impl NativeSlots for Slots<'_> {
         -> Result<(Descriptor, [u32; INFO_DWORDS]), &'static str>
     {
         self.0.resolve_resource(resource, Some(spec), pixel, raw).map_err(|refusal| refusal.0)
+    }
+
+    fn finish(self, written: &[(u64, u64)]) -> Result<Closing, &'static str> {
+        self.0.finish(written).map_err(|refusal| refusal.0)
     }
 }
 
@@ -109,7 +112,7 @@ mod tests {
         // A bad input is refused by R-RES's own check name, through the adapter.
         let bad = Index { base: 0x1000, count: 3, width: 8 };
         assert_eq!(slots.resolve_index(bad, None).err(), Some("rres_index_width"));
-        // The close has no indirect record: a valid index refuses by name, before anything is copied.
+        // An index without its args refuses by name, before anything is copied.
         let good = Index { base: 0x1000, count: 3, width: 4 };
         assert_eq!(slots.resolve_index(good, None).err(), Some("rres_index_args_unread"));
         assert_eq!(arena.used, 0);

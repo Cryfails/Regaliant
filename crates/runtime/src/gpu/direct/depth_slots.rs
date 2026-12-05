@@ -38,6 +38,7 @@ use super::store::{Binding, PreparedObjects};
 use super::store_client::{self, SealedPair, SettleSource, Settled, SpanKind};
 use super::walk::{IndexBinding, PartRecorder, PreparedRun};
 use crate::gpu::desc::Tsharp;
+use crate::gpu::native_pass::rres_slot::IndexArgs;
 use super::super::{readers::PacketHeader, tables};
 
 pub(in crate::gpu::native_pass) const SLOT_0: u8 = 0;
@@ -689,7 +690,9 @@ pub(in crate::gpu::native_pass) struct ResolveRefusal(pub &'static str);
 /// format or layout is never defaulted.
 pub(in crate::gpu::native_pass) trait SlotResolver {
     /// The index buffer binding that holds `index`'s range from its first element. `index.width` is in bytes (2 or 4).
-    fn index(&mut self, index: Index) -> Result<IndexBinding, ResolveRefusal>;
+    /// `args` is the draw's own first index and index count: the DRAW_INDEX_OFFSET_2 words 2 and 3 of the dp record's
+    /// protected copy, already bounds-checked against the V#'s record count (never the index V#'s word 0).
+    fn index(&mut self, index: Index, args: IndexArgs) -> Result<IndexBinding, ResolveRefusal>;
     /// The descriptor and the translator's info words of one resource, from its raw V#, T# or S# words and the spec
     /// the store holds for it (`pixel` names the stage).
     fn resource(&mut self, resource: &LoweredResource, spec: &ResSpec, pixel: bool, raw: &[u32])
@@ -831,7 +834,8 @@ impl SlotDraw {
         let objects = stored.objects;
         let stages = [Some((false, &lowered.vertex)), lowered.pixel.as_ref().map(|(stage, _)| (true, stage))];
         let refused = |field| move |why: ResolveRefusal| Refused::new(SlotRefusal::Resolver(why.0), field);
-        let index_binding = resolver.index(self.index).map_err(refused("bind.index"))?;
+        let args = IndexArgs { first: self.first_index, count: self.index_count };
+        let index_binding = resolver.index(self.index, args).map_err(refused("bind.index"))?;
         let format = if self.index.width == 4 { vk::IndexType::UINT32 } else { vk::IndexType::UINT16 };
         if index_binding.buffer == vk::Buffer::null() || index_binding.format != format
             || index_binding.offset % u64::from(self.index.width) != 0
@@ -1119,6 +1123,8 @@ mod tests {
         resolved: usize,
         /// The index calls and the specs the resources were asked with.
         indexes: Vec<Index>,
+        /// The args each index call carried.
+        args: Vec<IndexArgs>,
         specs: Vec<ResSpec>,
         /// The index binding to give: the offset, the buffer and the format (None: the width's own).
         index_offset: u64,
@@ -1129,7 +1135,7 @@ mod tests {
 
     impl Resolver {
         fn new() -> Self {
-            Self { misses: false, resolved: 0, indexes: Vec::new(), specs: Vec::new(), index_offset: 32, index_buffer: 12,
+            Self { misses: false, resolved: 0, indexes: Vec::new(), args: Vec::new(), specs: Vec::new(), index_offset: 32, index_buffer: 12,
                 index_format: None, index_miss: false }
         }
 
@@ -1137,8 +1143,9 @@ mod tests {
     }
 
     impl SlotResolver for Resolver {
-        fn index(&mut self, index: Index) -> Result<IndexBinding, ResolveRefusal> {
+        fn index(&mut self, index: Index, args: IndexArgs) -> Result<IndexBinding, ResolveRefusal> {
             self.indexes.push(index);
+            self.args.push(args);
             if self.index_miss { return Err(ResolveRefusal("fixture_index_miss")); }
             let format = self.index_format.unwrap_or(if index.width == 4 { vk::IndexType::UINT32 } else { vk::IndexType::UINT16 });
             Ok(IndexBinding { buffer: vk::Buffer::from_raw(self.index_buffer), offset: self.index_offset, format })
@@ -1425,6 +1432,9 @@ mod tests {
         assert_eq!(run.handle, 3);
         assert_eq!(resolver.indexes.len(), 1);
         assert_eq!((resolver.indexes[0].width, resolver.indexes[0].base, resolver.indexes[0].count), (4, INDEX_BASE, 256));
+        // The args are the draw's own DRAW_INDEX_OFFSET_2 words 2 and 3 (first index 6, count 30), not the V#'s word 0.
+        assert_eq!(resolver.args, vec![IndexArgs { first: 6, count: 30 }]);
+        assert_eq!((draw.first_index, draw.index_count), (6, 30));
         assert_eq!(resolver.resolved, 2);
         assert!(resolver.specs.iter().all(|spec| *spec == ResSpec::Buffer { format: 4, dst_sel: 0xfac }));
         assert_eq!(&packed[1 + 21..1 + 25], &[10, 20, 30, 40]);

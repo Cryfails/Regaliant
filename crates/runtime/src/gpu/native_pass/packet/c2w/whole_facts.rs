@@ -775,6 +775,19 @@ fn target_from(capture: &SpotPassCapture, word: &dyn Fn(u16) -> Option<u32>) -> 
     Ok(ProvenTarget { key, view_key, mip, layer, planes: Some(planes) })
 }
 
+/// The code hash of the registered program at `entry`, as the Spot capture tool reads it (`spot_code_hash`). Kept per
+/// (entry, registration): a registration never changes its code. A failed read is not kept.
+fn program_code_hash(entry: u64) -> Option<u64> {
+    static KEPT: parking_lot::Mutex<std::collections::BTreeMap<(u64, u64), u64>> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
+    const KEEP: usize = 256;
+    let registration = crate::hle::libs::agc::shader_registration(entry)?;
+    if let Some(&hash) = KEPT.lock().get(&(entry, registration)) { return Some(hash); }
+    let hash = crate::gpu::shaders::spot_code_hash(entry, registration)?;
+    let mut kept = KEPT.lock();
+    if kept.len() < KEEP { kept.insert((entry, registration), hash); }
+    Some(hash)
+}
+
 impl Facts for LiveFacts {
     fn target(&self) -> Result<ProvenTarget, &'static str> { self.target }
 
@@ -828,6 +841,16 @@ impl Facts for LiveFacts {
     }
 
     fn feed_still_absent(&self) -> Result<(), &'static str> { feed_holds(self.feed_possible()) }
+
+    fn shader_pairs(&self) -> Vec<Option<(u64, Option<u64>)>> {
+        // The pair headers were proven against the draw's SH program words at the bind (`pair_programs`) and sealed
+        // unchanged by the store; the hash is the Spot capture tool's own read (`spot_code_hash`) of each program.
+        self.draws.iter().map(|d| {
+            let vs = program_code_hash(d.draw.pair.vs.entry)?;
+            let ps = match d.draw.pair.ps { Some(ps) => Some(program_code_hash(ps.entry)?), None => None };
+            Some((vs, ps))
+        }).collect()
+    }
 
     fn needs_native_source(&self) -> Result<bool, &'static str> { self.needs_source }
 

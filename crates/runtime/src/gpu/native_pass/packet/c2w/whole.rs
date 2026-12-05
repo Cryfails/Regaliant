@@ -310,10 +310,10 @@ enum PairKind {
 }
 
 /// The shader pair of each draw of the pass `(producer, serial)` as its draw receipts proved it (`None`: not proven; `ps`
-/// `None`: no pixel stage), classified once per pass (the first call stays). Count only. No hook in this tree calls it
-/// outside the tests: the capture here carries no code hash per draw (the executor's `DrawPair` is read by the Spot capture
-/// tool's own branch), so every pass reports as unresolved until that read is merged.
-#[allow(dead_code)]
+/// `None`: no pixel stage), classified once per pass (the first call stays). Count only. The bind calls it with
+/// `Facts::shader_pairs` while the window counts: the code hash of each draw's proven pair headers. (The executor's
+/// `DrawPair` read belongs to the Spot capture tool, which runs only with `DS_SPOTCAP=1` and its own CP loops; it is not
+/// used here.)
 pub(in crate::gpu) fn spot_pair(epoch: u64, producer: u64, serial: u64, draws: &[Option<(u64, Option<u64>)>]) {
     if !spot_counting(epoch) { return; }
     let kind = if draws.is_empty() || draws.iter().any(Option::is_none) {
@@ -905,6 +905,10 @@ pub(in crate::gpu) trait Facts {
     /// never earlier, before the close and `commit_pass`. Ok is never credit (`settlement`'s audit still asks `at` in full).
     /// Err: the refusal's own name, which refuses the pass. No credit (the key map off, a test): nothing to ask.
     fn precheck(&self, at: u64, map_gen: u64) -> Result<(), &'static str> { let _ = (at, map_gen); Ok(()) }
+    /// The code hashes of each draw's shader pair (`spot_pair`'s input), read only when the window counts Spot fates. A
+    /// draw's pair is proven here: the receipt's headers equal the program words the draw's SH state holds
+    /// (`pair_programs`) and the store sealed them unchanged. `None`: a hash could not be read. No facts, no draw: empty.
+    fn shader_pairs(&self) -> Vec<Option<(u64, Option<u64>)>> { Vec::new() }
 }
 
 /// Where facts come from: the live source or a test's.
@@ -1109,6 +1113,8 @@ impl<S> WholeCp<S> {
                 let accepted = accepted.ok_or(name::INPUTS)?;
                 live_inputs(win, capture, accepted, read, crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire))
             })?);
+            // (Count only: the pass's shader pair class, for `SPOT_FATE_PAIR`. Nothing runs unless the window counts.)
+            if spot_counting(win.epoch) { spot_pair(win.epoch, win.producer, win.bind_serial, &facts.shader_pairs()); }
             // Only the registers valid at the bind (the CP sets some of them later, inside the interval). The per-draw
             // compare at each draw and the strict compare at the close stay: a register the CP did not hold then is a
             // `witness_mismatch`.
@@ -1984,9 +1990,16 @@ mod tests {
         feed: Result<(), &'static str>,
         /// What the store's layout says of the pass's resources: binds an image or a sampler, or is unread.
         needs_source: Result<bool, &'static str>,
+        /// The code hashes of each draw's proven pair, and how many times they were asked for.
+        shader_pairs: Vec<Option<(u64, Option<u64>)>>,
+        pair_reads: Rc<Cell<u32>>,
     }
 
     impl Facts for FakeFacts {
+        fn shader_pairs(&self) -> Vec<Option<(u64, Option<u64>)>> {
+            self.pair_reads.set(self.pair_reads.get() + 1);
+            self.shader_pairs.clone()
+        }
         fn needs_native_source(&self) -> Result<bool, &'static str> { self.needs_source }
         fn feed_still_absent(&self) -> Result<(), &'static str> { self.feed }
         fn precheck(&self, at: u64, map_gen: u64) -> Result<(), &'static str> {
@@ -2070,13 +2083,17 @@ mod tests {
         needs_source: Result<bool, &'static str>,
         /// How many times the source was asked for facts.
         asked: Rc<Cell<u32>>,
+        /// The facts' proven pair hashes, and how many times the facts were asked for them.
+        shader_pairs: Vec<Option<(u64, Option<u64>)>>,
+        pair_reads: Rc<Cell<u32>>,
     }
 
     impl FakeSource {
         fn new() -> Self {
             Self { refuse: None, clear: true, lowered: Some(vec![(REG, 5)]), reads_err: false, saw_draws: Rc::default(), pairs: None,
                 pair_header: pm4_hdr(op::LOAD_CONTEXT_REG_INDEX, 3, false), resolve_err: None, planes: None, gate: Ok(()), span: Ok(span_own::OwnSpan::unproven()), credit: None, precheck: Ok(()),
-                last_draw: fx::LAST, feed: Ok(()), needs_source: Ok(true), asked: Rc::default() }
+                last_draw: fx::LAST, feed: Ok(()), needs_source: Ok(true), asked: Rc::default(),
+                shader_pairs: Vec::new(), pair_reads: Rc::default() }
         }
     }
 
@@ -2090,7 +2107,8 @@ mod tests {
                 clear: self.clear, lowered: self.lowered.clone(), reads_err: self.reads_err, appended: RefCell::default(),
                 saw_draws: self.saw_draws.clone(), pairs: self.pairs.clone(), pair_header: self.pair_header, resolve_err: self.resolve_err, planes: self.planes,
                 gate: self.gate, span: self.span.clone(), credit: self.credit, precheck: self.precheck,
-                last_draw: self.last_draw, feed: self.feed, needs_source: self.needs_source }))
+                last_draw: self.last_draw, feed: self.feed, needs_source: self.needs_source,
+                shader_pairs: self.shader_pairs.clone(), pair_reads: self.pair_reads.clone() }))
         }
     }
 
@@ -2249,6 +2267,53 @@ mod tests {
         assert!(rows.contains("NPASS SPOT_DEPTH label=N view=1 pass_id=unknown"), "{rows}");
         assert!(rows.contains("draws=1 published=1 saved=0 pixels=unavailable"), "{rows}");
         let _ = defer::release();
+    }
+
+    #[test]
+    fn a_whole_pass_of_proven_22d_draws_reports_pair_22d_and_unarmed_nothing_is_read() {
+        let _g = gate();
+        claimed();
+        let _device = defer::test_device();
+        let mem = standard();
+        let pair_rows = |armed: bool| {
+            let mut rows = String::new();
+            render_rows(&mut rows, "N", Some(1));
+            assert_eq!(rows.contains("NPASS SPOT_FATE_PAIR"), armed, "{rows}");
+            rows.lines().filter(|l| l.starts_with("NPASS SPOT_FATE_PAIR ")).map(str::to_owned).collect::<Vec<_>>()
+        };
+        // Unarmed (no Spot accounting for the window): the facts are never asked for their pairs, nothing is kept.
+        let mut source = FakeSource::new();
+        source.shader_pairs = vec![Some((PAIR_22D.0, Some(PAIR_22D.1)))];
+        let trace = walk(&mut pending(&mem), &mut FakePort::new(), &source, &mem);
+        assert_eq!(trace.steps, [Step::Published]);
+        assert_eq!(source.pair_reads.get(), 0);
+        assert_eq!(LEDGER.lock().pairs.len(), 0);
+        pair_rows(false);
+        let _ = defer::release();
+        // Armed, every draw's pair proven and 22d: the published pass is a 22d pass.
+        reset_counts();
+        spot_arm_for_test(1);
+        claimed();
+        let trace = walk(&mut pending(&mem), &mut FakePort::new(), &source, &mem);
+        assert_eq!(trace.steps, [Step::Published]);
+        assert_eq!(source.pair_reads.get(), 1);
+        assert_eq!(pair_rows(true), [
+            "NPASS SPOT_FATE_PAIR label=N view=1 pair=0x22d250101b38605c:0x45295a6ac80f2c33 passes=1 published=1",
+            "NPASS SPOT_FATE_PAIR label=N view=1 pair=other passes=0",
+            "NPASS SPOT_FATE_PAIR label=N view=1 pair=unresolved passes=0"]);
+        let _ = defer::release();
+        // A draw whose hash could not be read, and facts that give none: unresolved, never 22d.
+        for pairs in [vec![None], Vec::new()] {
+            reset_counts();
+            spot_arm_for_test(1);
+            claimed();
+            let mut source = FakeSource::new();
+            source.shader_pairs = pairs;
+            walk(&mut pending(&mem), &mut FakePort::new(), &source, &mem);
+            let rows = pair_rows(true);
+            assert!(rows[0].ends_with("passes=0") && rows[2].contains("pair=unresolved passes=1 published=1"), "{rows:?}");
+            let _ = defer::release();
+        }
     }
 
     #[test]

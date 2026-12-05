@@ -1218,8 +1218,8 @@ impl Window {
             let clean = self.reader_capture && complete && walk_complete
                 && !out.lines().any(|line| line.starts_with("NPASS READER_LOSS "));
             super::packet::render(&mut out, self.label, self.options.view, &comparison, clean);
+            super::packet::render_c2w(&mut out, self.label, self.options.view, intervals, self.pair_ticks, self.c3.as_deref());
             if let Some(c3) = &self.c3 {
-                super::packet::render_c2w(&mut out, self.label, self.options.view, intervals, self.pair_ticks, Some(c3));
                 super::packet::render_c3(&mut out, self.label, self.options.view, intervals, self.pair_ticks, c3);
             }
             if self.options.c2w || super::direct::store::startup::stamp_enabled() {

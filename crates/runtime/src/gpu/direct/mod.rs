@@ -15,6 +15,7 @@ pub(in crate::gpu) mod device;
 pub(in crate::gpu) mod shaders;
 pub(in crate::gpu) mod walk;
 pub(in crate::gpu::native_pass) mod bindings;
+pub(in crate::gpu::native_pass) mod depth_slots;
 pub(in crate::gpu) mod ring;
 pub(in crate::gpu) mod counts;
 pub(in crate::gpu) mod work;

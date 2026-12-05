@@ -730,8 +730,17 @@ fn title_rva(memory: &Memory, rsp: Option<u64>, image: u64) -> u32 {
 fn capture_bind(
     pass: &mut PassSlot, memory: &Memory, encoder: u64, caller: u32, set: u64,
 ) -> Result<(), BindFailure> {
+    capture_bind_with(pass, memory, encoder, caller, set, |_, _| {})
+}
+
+#[inline]
+fn capture_bind_with(
+    pass: &mut PassSlot, memory: &Memory, encoder: u64, caller: u32, set: u64,
+    witness: impl FnOnce([u8; 80], Option<u64>),
+) -> Result<(), BindFailure> {
     *pass = PassSlot { serial: pass.serial.wrapping_add(1), encoder, bind_rva: caller, ..Default::default() };
     let bytes = memory.bind_read::<80>(set, 0, BindRead::AttachmentSet)?;
+    let mut stencil_address = None;
     for (i, owner) in pass.colours.iter_mut().enumerate() { *owner = qword(&bytes, i * 8); }
     pass.depth = qword(&bytes, 0x40);
     pass.set_flags = dword(&bytes, 0x48);

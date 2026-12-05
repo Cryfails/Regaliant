@@ -626,10 +626,16 @@ fn translate_prog(args: Vec<String>) {
 fn compile_time(args: Vec<String>, cwd: &std::path::Path) {
     let mut every = 150usize;
     let mut root = None;
+    // (`--marked`: only the programs that store, each made plain and with alone mode's store marks
+    // in the runtime's form (the touch test, held pages, partitioned lanes where the device has
+    // them), the order alternated, both timed with their blocks. Run with `DS_NATIVE_COLD=1` so
+    // the driver's caches miss.)
+    let mut marked = false;
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--every" => every = it.next().and_then(|v| v.parse().ok()).unwrap_or(150).max(1),
+            "--marked" => marked = true,
             _ => root = Some(std::path::PathBuf::from(a)),
         }
     }
@@ -663,6 +669,9 @@ fn compile_time(args: Vec<String>, cwd: &std::path::Path) {
         }
     }
     let mut rows = Vec::new();
+    // (`--marked`: plain seconds, marked seconds, plain blocks, marked blocks.)
+    let mut pairs: Vec<(f64, f64, usize, usize)> = Vec::new();
+    let mut overs = 0usize;
     for (n, &(origin, p)) in progs.iter().enumerate() {
         if n % every != 0 {
             continue;
@@ -674,6 +683,50 @@ fn compile_time(args: Vec<String>, cwd: &std::path::Path) {
                 continue;
             }
         };
+        if marked {
+            if !pp.plan.resources.iter().any(|r| r.written) {
+                continue;
+            }
+            let mut pm = native::compile::Prepared { kind: pp.kind, insts: pp.insts.clone(), plan: pp.plan.clone(), spec: pp.spec.clone() };
+            pm.spec.write_marks = true;
+            pm.spec.touch_test = true;
+            pm.spec.marks_held = true;
+            pm.spec.marks_part = gpu.partitioned;
+            let (Ok((out0, _)), Ok((out1, _))) = (native::compile::compile(&pp), native::compile::compile(&pm)) else { continue };
+            let blocks = [native::exec::spv_blocks(&out0.spirv), native::exec::spv_blocks(&out1.spirv)];
+            // (The runtime makes a marked module over the limit unmarked: timed as the plain one.)
+            let over = blocks[1] > native::exec::MARKED_BLOCKS_MAX;
+            if over {
+                overs += 1;
+            }
+            let outs = [&out0, &out1];
+            let mut times = [None, None];
+            let order: [usize; 2] = if pairs.len() % 2 == 0 { [0, 1] } else { [1, 0] };
+            for &which in &order {
+                if which == 1 && over {
+                    continue;
+                }
+                let out = outs[which];
+                let Ok((set0, layout)) = gpu.module_layout(&out.bindings) else { continue };
+                let code = native::gpu::cold_code(&out.spirv);
+                if let Ok((pipe, dt)) = gpu.compute_pipeline(&code, layout) {
+                    times[which] = Some(dt.as_secs_f64());
+                    unsafe { gpu.device.destroy_pipeline(pipe, None) };
+                }
+                unsafe {
+                    gpu.device.destroy_pipeline_layout(layout, None);
+                    gpu.device.destroy_descriptor_set_layout(set0, None);
+                }
+            }
+            if over {
+                times[1] = times[0];
+            }
+            if let [Some(a), Some(b)] = times {
+                println!("{origin} cs: {} instructions: plain {:.3} s ({} blocks), marked {:.3} s ({} blocks){}", pp.insts.len(), a, blocks[0], b, blocks[1], if over { ", over the limit: made unmarked" } else { "" });
+                pairs.push((a, b, blocks[0], blocks[1]));
+            }
+            continue;
+        }
         let (out, _) = match native::compile::compile(&pp) {
             Ok(x) => x,
             Err(e) => {
@@ -700,6 +753,32 @@ fn compile_time(args: Vec<String>, cwd: &std::path::Path) {
             gpu.device.destroy_pipeline_layout(layout, None);
             gpu.device.destroy_descriptor_set_layout(set0, None);
         }
+    }
+    if marked {
+        let (a, b): (f64, f64) = pairs.iter().fold((0.0, 0.0), |(x, y), p| (x + p.0, y + p.1));
+        let (ba, bb): (usize, usize) = pairs.iter().fold((0, 0), |(x, y), p| (x + p.2, y + p.3));
+        let mut r: Vec<f64> = pairs.iter().map(|p| p.1 / p.0.max(1e-9)).collect();
+        r.sort_by(|x, y| x.partial_cmp(y).unwrap());
+        let q = |f: f64| r.get(((r.len() as f64 - 1.0) * f).round() as usize).copied().unwrap_or(0.0);
+        println!(
+            "marked against plain on {} (cold: {}): {} programs that store ({} over the marked limit, made unmarked), of {} distinct (every {every}th): {:.2} s against {:.2} s ({:.0}%), blocks {} against {} ({:.0}%), the ratio p10 {:.2} p50 {:.2} p90 {:.2} max {:.2}",
+            gpu.name,
+            native::gpu::cold().is_some(),
+            pairs.len(),
+            overs,
+            progs.len(),
+            b,
+            a,
+            100.0 * b / a.max(1e-9),
+            bb,
+            ba,
+            100.0 * bb as f64 / (ba as f64).max(1.0),
+            q(0.1),
+            q(0.5),
+            q(0.9),
+            q(1.0)
+        );
+        return;
     }
     let mut t: Vec<f64> = rows.iter().map(|r| r.3).collect();
     t.sort_by(|a, b| a.partial_cmp(b).unwrap());

@@ -254,7 +254,11 @@ pub fn build_gfx(f: &super::PipeFactory, vh: u64, ph: u64, vs: (&[rdna::Inst], &
         dev.destroy_pipeline_layout(layout, None);
         dev.destroy_descriptor_set_layout(set_layout, None);
     };
-    let module = |code: &[u32]| vkr(unsafe { dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(code), None) }, "shader module");
+    // (`DS_NATIVE_COLD=1`: each module unique to the boot, `gpu::cold`.)
+    let module = |code: &[u32]| {
+        let code = crate::gpu::cold_code(code);
+        vkr(unsafe { dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None) }, "shader module")
+    };
     let vm = match module(&vo.spirv) {
         Ok(m) => m,
         Err(e) => {

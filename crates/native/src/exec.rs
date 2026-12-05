@@ -332,6 +332,8 @@ pub fn build_compute(f: &PipeFactory, hash: u64, insts: &[rdna::Inst], plan: &rd
     };
     let made = (|| {
         let code = crate::gpu::compute_code(f.max_reconv, &out.spirv);
+        // (`DS_NATIVE_COLD=1`: unique to the boot, `gpu::cold`.)
+        let code = crate::gpu::cold_code(&code);
         let sm = vkr(unsafe { d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None) }, "shader module")?;
         let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(sm).name(c"main");
         let info = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)];
@@ -3347,6 +3349,7 @@ impl Exec {
         }
         let cb = self.cb()?;
         let mut k = 0;
+        let (mut bytes, mut nreg) = (0u64, 0u64);
         while k < copies.len() {
             let src = copies[k].0;
             let mut regions: Vec<vk::BufferCopy> = Vec::new();
@@ -3359,11 +3362,14 @@ impl Exec {
                 }
                 self.stats.import_copies += 1;
                 self.stats.import_bytes += n;
+                bytes += n;
                 k += 1;
             }
+            nreg += regions.len() as u64;
             unsafe { self.rc.cmd_copy_buffer(cb, src, self.mirror.buffer, &regions) };
         }
-        self.gmark(cb, GK_UPLOAD, 0);
+        // (The mark's program column: the bytes copied above bit 24, the regions below.)
+        self.gmark(cb, GK_UPLOAD, (bytes << 24) | nreg.min(0xff_ffff));
         self.need_light();
         Ok(())
     }
@@ -3375,7 +3381,8 @@ impl Exec {
         }
         let cb = self.cb()?;
         unsafe { self.rc.cmd_copy_buffer(cb, self.staging.buffer, self.mirror.buffer, regions) };
-        self.gmark(cb, GK_UPLOAD, 0);
+        let bytes: u64 = regions.iter().map(|r| r.size).sum();
+        self.gmark(cb, GK_UPLOAD, (bytes << 24) | (regions.len() as u64).min(0xff_ffff) | (1 << 23));
         regions.clear();
         // (The uploads are to disjoint pages: one barrier after them all, a light one: what
         // comes next waits for the copies only, `need_light`.)

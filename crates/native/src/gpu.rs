@@ -1388,6 +1388,64 @@ pub fn module_layout_on(device: &ash::Device, heap_layout: vk::DescriptorSetLayo
     Ok((set0, layout))
 }
 
+/// `DS_NATIVE_COLD=1` (a test): every module made unique to this boot (an `OpSourceExtension`
+/// naming the process and its start, `cold_code`), so the driver's own caches (its disk cache, its
+/// in-process one) miss and every pipeline is compiled as at a player's first run or after a
+/// driver update. The pipeline cache's file is then neither read nor written (the executor's
+/// start). The boot's nonce, or None.
+pub fn cold() -> Option<u64> {
+    static C: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *C.get_or_init(|| {
+        (std::env::var("DS_NATIVE_COLD").ok().as_deref() == Some("1")).then(|| {
+            let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+            t ^ ((std::process::id() as u64) << 40)
+        })
+    })
+}
+
+/// A module as the device takes it under `cold`: unchanged unless `DS_NATIVE_COLD=1`.
+pub fn cold_code(spirv: &[u32]) -> std::borrow::Cow<'_, [u32]> {
+    match cold().and_then(|n| with_source_extension(spirv, &format!("dsnative-cold-{n:016x}"))) {
+        Some(v) => std::borrow::Cow::Owned(v),
+        None => std::borrow::Cow::Borrowed(spirv),
+    }
+}
+
+/// `spirv` with an `OpSourceExtension` of `text` where its debug section starts (after the
+/// capabilities, extensions, imports, memory model, entry points and modes); None when the
+/// module does not read as expected.
+fn with_source_extension(spirv: &[u32], text: &str) -> Option<Vec<u32>> {
+    const OP_SOURCE_EXTENSION: u32 = 4;
+    if spirv.len() < 5 || spirv[0] != 0x0723_0203 {
+        return None;
+    }
+    let mut at = 5;
+    while at < spirv.len() {
+        let (wc, op) = ((spirv[at] >> 16) as usize, spirv[at] & 0xffff);
+        if wc == 0 || at + wc > spirv.len() {
+            return None;
+        }
+        // (OpCapability, OpExtension, OpExtInstImport, OpMemoryModel, OpEntryPoint,
+        // OpExecutionMode, OpExecutionModeId.)
+        if !matches!(op, 17 | 10 | 11 | 14 | 15 | 16 | 331) {
+            break;
+        }
+        at += wc;
+    }
+    let mut bytes = text.as_bytes().to_vec();
+    bytes.push(0);
+    while bytes.len() % 4 != 0 {
+        bytes.push(0);
+    }
+    let words: Vec<u32> = bytes.chunks(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    let mut out = Vec::with_capacity(spirv.len() + 1 + words.len());
+    out.extend_from_slice(&spirv[..at]);
+    out.push(((1 + words.len() as u32) << 16) | OP_SOURCE_EXTENSION);
+    out.extend_from_slice(&words);
+    out.extend_from_slice(&spirv[at..]);
+    Some(out)
+}
+
 /// A compute module as the device takes it: declaring maximal reconvergence with `max_reconv`
 /// (`Gpu::max_reconv`), else as translated.
 pub fn compute_code(max_reconv: bool, spirv: &[u32]) -> std::borrow::Cow<'_, [u32]> {

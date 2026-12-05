@@ -51,6 +51,7 @@ pub struct Rendering {
     pub samples: vk::SampleCountFlags,
     pub area: vk::Rect2D,
     pub layers: u32,
+    pub load_store: LoadStore,
 }
 
 #[cfg(test)]
@@ -91,6 +92,7 @@ fn rendering(state: &DerivedState, resolver: &impl ResourceResolver) -> Result<R
         samples: state.samples,
         area: state.area,
         layers: state.layers,
+        load_store: state.load_store,
         color_count: state.color_count,
     })
 }
@@ -155,18 +157,19 @@ impl<F: FnOnce()> Sink for DeferSink<'_, F> {
     }
 
     fn begin_rendering(&mut self, rendering: Rendering) {
-        fn info(v: Option<ResolvedView>) -> vk::RenderingAttachmentInfo<'static> {
+        fn info(v: Option<ResolvedView>, operations: LoadStore) -> vk::RenderingAttachmentInfo<'static> {
             let (handle, layout) = v.map_or((vk::ImageView::null(), vk::ImageLayout::UNDEFINED), |v| {
                 (v.handle, v.layout)
             });
             vk::RenderingAttachmentInfo::default()
                 .image_view(handle)
                 .image_layout(layout)
-                .load_op(vk::AttachmentLoadOp::LOAD)
-                .store_op(vk::AttachmentStoreOp::STORE)
+                .load_op(operations.load)
+                .store_op(operations.store)
         }
-        let colors = rendering.colors.map(info);
-        let ds = info(rendering.depth_stencil.map(|(view, _)| view));
+        let operations = rendering.load_store;
+        let colors = rendering.colors.map(|view| info(view, operations));
+        let ds = info(rendering.depth_stencil.map(|(view, _)| view), operations);
         let mut begin = vk::RenderingInfo::default()
             .render_area(rendering.area)
             .layer_count(rendering.layers)

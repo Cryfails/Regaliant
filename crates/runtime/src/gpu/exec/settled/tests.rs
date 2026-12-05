@@ -382,6 +382,15 @@ fn unknown_names_are_stable_and_listed() {
     let mut seen = std::collections::HashSet::new();
     let mut all: Vec<Unknown> = table().to_vec();
     all.extend([Unknown::Range, Unknown::SpanUnread, Unknown::InSpanWriter { at: 0x10, opcode: op::WRITE_DATA }]);
+    all.extend([
+        Unknown::OwnAbsent { at: 1 },
+        Unknown::OwnDuplicate { at: 2 },
+        Unknown::OwnShape { at: 3, opcode: 4 },
+        Unknown::OwnStreamout { at: 5 },
+        Unknown::OwnStages { at: 6 },
+        Unknown::OwnFillOverlap { at: 7 },
+        Unknown::OwnFillUnproven { at: 8 },
+    ]);
     for u in &all {
         assert!(Unknown::ALL.contains(&u.name()), "{u:?} {}", u.name());
         assert!(seen.insert(u.name()), "{u:?} repeats {}", u.name());
@@ -960,4 +969,233 @@ fn settle_refuses_a_span_with_a_gap_or_an_unlisted_member() {
     let header_only = SpanPacket { at: 0x100, header: 0xC000_0000 | (0x3FFF << 16), first: 0, second: 0 };
     assert_eq!(packet_end(&header_only), Some(0x104));
     assert_eq!(packet_end(&SpanPacket { at: u64::MAX - 4, ..pk(0, op::NOP) }), None);
+}
+
+// --- Span::Own: the own-packet rule ------------------------------------------------------------------------
+
+mod own {
+    use super::*;
+    use crate::hle::libs::agc::pm4_hdr;
+
+    const LOAD: u32 = pm4_hdr(op::LOAD_CONTEXT_REG_INDEX, 3, false);
+    const OFFSET2: u32 = pm4_hdr(op::DRAW_INDEX_OFFSET_2, 4, false);
+    const FILL: u32 = pm4_hdr(op::DISPATCH_DIRECT, 4, true);
+    const OFF: u32 = SHADOW_DISABLE;
+    const ZERO: MemberProof = MemberProof { so_2e5: 0, so_2e6: 0, stage_290: 0, stage_2d5: 0 };
+    const WRITES: [GuestRange; 1] = [(0x9000, 0x100)];
+
+    /// Packets laid back to back from 0x4000: (header, second dword).
+    fn lay(items: &[(u32, u32)]) -> Vec<SpanPacket> {
+        let mut at = 0x4000;
+        items
+            .iter()
+            .map(|&(header, second)| {
+                let p = SpanPacket { at, header, first: 0, second };
+                at = packet_end(&p).unwrap();
+                p
+            })
+            .collect()
+    }
+
+    fn cc(second: u32) -> (u32, u32) {
+        (t3(op::CONTEXT_CONTROL, 3), second)
+    }
+
+    fn plain(opcode: u32) -> (u32, u32) {
+        (t3(opcode, 3), 0)
+    }
+
+    /// CONTEXT_CONTROL off, LOAD, FILL, SET_CONTEXT_REG, OFFSET_2, NOP, OFFSET_2 (a spot pass).
+    fn spot() -> Vec<SpanPacket> {
+        lay(&[cc(OFF), (LOAD, 0), (FILL, 0), plain(op::SET_CONTEXT_REG), (OFFSET2, 0), plain(op::NOP), (OFFSET2, 0)])
+    }
+
+    fn member() -> OwnRole<'static> {
+        OwnRole::Member { proof: Some(ZERO) }
+    }
+
+    fn fill() -> OwnRole<'static> {
+        OwnRole::Fill { writes: &WRITES }
+    }
+
+    /// The spot pass's own list: the LOAD, the fill and both draws.
+    fn spot_own(packets: &[SpanPacket]) -> Vec<OwnPacket<'static>> {
+        vec![
+            OwnPacket { at: packets[1].at, role: OwnRole::PairLoad },
+            OwnPacket { at: packets[2].at, role: fill() },
+            OwnPacket { at: packets[4].at, role: member() },
+            OwnPacket { at: packets[6].at, role: member() },
+        ]
+    }
+
+    fn run(packets: &[SpanPacket], own: &[OwnPacket<'_>]) -> Settled {
+        settle(&Fixture { dirty: 0 }, reads(), Span::Own { packets, own }, &epoch())
+    }
+
+    fn named(at: u64, opcode: u32) -> Settled {
+        Settled::Unknown(Unknown::InSpanWriter { at, opcode })
+    }
+
+    #[test]
+    fn own_span_admits_a_spot_pass() {
+        let packets = spot();
+        let own = spot_own(&packets);
+        let got = run(&packets, &own);
+        assert!(matches!(got, Settled::Proven(Proof { span_packets: 7, .. })), "{got:?}");
+        // Bit 23 of 0x2d5 writes nothing.
+        let mut own = own;
+        own[2].role = OwnRole::Member { proof: Some(MemberProof { stage_2d5: 1 << 23, ..ZERO }) };
+        assert!(matches!(run(&packets, &own), Settled::Proven(_)));
+    }
+
+    #[test]
+    fn c2_packets_span_is_not_loosened() {
+        let packets = spot();
+        let members = [packets[4].at, packets[6].at];
+        let packets_span = |p: &[SpanPacket], members: &[u64]| settle(&Fixture { dirty: 0 }, reads(), Span::Packets { packets: p, members }, &epoch());
+        // The LOAD stops it first, with its own opcode.
+        assert_eq!(packets_span(&packets, &members), named(packets[1].at, op::LOAD_CONTEXT_REG_INDEX));
+        // Without the LOAD, the DISPATCH.
+        let no_load = lay(&[cc(OFF), (FILL, 0), plain(op::SET_CONTEXT_REG), (OFFSET2, 0), plain(op::NOP), (OFFSET2, 0)]);
+        let members = [no_load[3].at, no_load[5].at];
+        assert_eq!(packets_span(&no_load, &members), named(no_load[1].at, op::DISPATCH_DIRECT));
+        // Without both, the first OFFSET_2: a member of another opcode is never clean.
+        let draws = lay(&[cc(OFF), plain(op::SET_CONTEXT_REG), (OFFSET2, 0), plain(op::NOP), (OFFSET2, 0)]);
+        let members = [draws[2].at, draws[4].at];
+        assert_eq!(packets_span(&draws, &members), named(draws[2].at, op::DRAW_INDEX_OFFSET_2));
+    }
+
+    #[test]
+    fn own_span_unowned_keeps_existing_names() {
+        let packets = spot();
+        let full_own = spot_own(&packets);
+        // Each own opcode left out of the list (another member stays owned, so the list is still a part's).
+        for (leave, opcode) in [(0, op::LOAD_CONTEXT_REG_INDEX), (1, op::DISPATCH_DIRECT), (2, op::DRAW_INDEX_OFFSET_2)] {
+            let mut own = full_own.clone();
+            let gone = own.remove(leave);
+            assert_eq!(run(&packets, &own), named(gone.at, opcode), "{opcode:#x}");
+        }
+        // An unowned draw and a CP write keep their names; an owned member next to them does not help.
+        for opcode in [op::DRAW_INDEX_INDIRECT, op::WRITE_DATA] {
+            let with = lay(&[cc(OFF), (OFFSET2, 0), plain(opcode), plain(op::NOP)]);
+            let own = [OwnPacket { at: with[1].at, role: member() }];
+            assert_eq!(run(&with, &own), named(with[2].at, opcode), "{opcode:#x}");
+        }
+    }
+
+    #[test]
+    fn own_span_refuses_a_wrong_shape() {
+        let shape = |at, opcode| Settled::Unknown(Unknown::OwnShape { at, opcode });
+        let cases: [(u32, OwnRole<'static>); 5] = [
+            (t3(op::DRAW_INDEX_INDIRECT, 5), member()),
+            (OFFSET2 | 1, member()),
+            (pm4_hdr(op::DRAW_INDEX_OFFSET_2, 3, false), member()),
+            (pm4_hdr(op::LOAD_SH_REG_INDEX, 3, false), OwnRole::PairLoad),
+            (pm4_hdr(op::DISPATCH_DIRECT, 4, false), fill()),
+        ];
+        for (header, role) in cases {
+            // The shape case sits after a clean member, so the list has its member.
+            let packets = lay(&[cc(OFF), (OFFSET2, 0), (header, 0), plain(op::NOP)]);
+            let own = [OwnPacket { at: packets[1].at, role: member() }, OwnPacket { at: packets[2].at, role }];
+            assert_eq!(run(&packets, &own), shape(packets[2].at, (header >> 8) & 0xFF), "{header:#x}");
+        }
+    }
+
+    #[test]
+    fn own_span_refuses_list_faults() {
+        let packets = spot();
+        let own = spot_own(&packets);
+        let dup = |at| Settled::Unknown(Unknown::OwnDuplicate { at });
+        // Unsorted, and repeated.
+        let mut unsorted = own.clone();
+        unsorted.swap(0, 1);
+        assert_eq!(run(&packets, &unsorted), dup(own[0].at));
+        let mut repeated = own.clone();
+        repeated.insert(1, own[0]);
+        assert_eq!(run(&packets, &repeated), dup(own[0].at));
+        // An address inside a packet, or outside the span.
+        for at in [packets[4].at + 4, 0x10, packets[6].at + 0x1000] {
+            let mut absent = own.clone();
+            absent.push(OwnPacket { at, role: member() });
+            absent.sort_by_key(|o| o.at);
+            assert_eq!(run(&packets, &absent), Settled::Unknown(Unknown::OwnAbsent { at }), "{at:#x}");
+        }
+        // No member, an empty list, an empty span, and a gap.
+        let unread = Settled::Unknown(Unknown::SpanUnread);
+        assert_eq!(run(&packets, &own[..2]), unread);
+        assert_eq!(run(&packets, &[]), unread);
+        assert_eq!(run(&[], &own), unread);
+        let mut gap = packets.clone();
+        gap.remove(3);
+        assert_eq!(run(&gap, &own), unread);
+        // The list is checked after the executor facts, like the packets rule.
+        let src = Fixture { dirty: bit(7) };
+        assert_eq!(settle(&src, reads(), Span::Own { packets: &gap, own: &own }, &epoch()), Settled::Unknown(Unknown::MapMoved));
+    }
+
+    #[test]
+    fn own_span_load_before_shadow_off() {
+        // No CONTEXT_CONTROL before the load, and one that does not disable shadowing.
+        for first in [plain(op::NOP), cc(0)] {
+            let packets = lay(&[first, (LOAD, 0), (OFFSET2, 0)]);
+            let own = [OwnPacket { at: packets[1].at, role: OwnRole::PairLoad }, OwnPacket { at: packets[2].at, role: member() }];
+            assert_eq!(run(&packets, &own), named(packets[1].at, REPORT_SHADOWING | op::LOAD_CONTEXT_REG_INDEX));
+        }
+        let packets = lay(&[cc(OFF), (LOAD, 0), (OFFSET2, 0)]);
+        let own = [OwnPacket { at: packets[1].at, role: OwnRole::PairLoad }, OwnPacket { at: packets[2].at, role: member() }];
+        assert!(matches!(run(&packets, &own), Settled::Proven(_)));
+    }
+
+    #[test]
+    fn own_span_fill_and_streamout() {
+        let packets = spot();
+        let mut own = spot_own(&packets);
+        let at_fill = own[1].at;
+        let with_full = |own: &[OwnPacket<'_>], full: &[GuestRange]| {
+            settle(&Fixture { dirty: 0 }, Reads { full, uncovered: full }, Span::Own { packets: &packets, own }, &epoch())
+        };
+        // A read over the fill's writes, by one byte at either end, but not beside them.
+        for full in [[(0x9000, 4)], [(0x90FC, 8)], [(0x8000, 0x2000)]] {
+            assert_eq!(with_full(&own, &full), Settled::Unknown(Unknown::OwnFillOverlap { at: at_fill }), "{full:?}");
+        }
+        for full in [[(0x8FFC, 4)], [(0x9100, 4)]] {
+            assert!(matches!(with_full(&own, &full), Settled::Proven(_)), "{full:?}");
+        }
+        // No writes given is not a proof.
+        own[1].role = OwnRole::Fill { writes: &[] };
+        assert_eq!(run(&packets, &own), Settled::Unknown(Unknown::OwnFillUnproven { at: at_fill }));
+        own[1].role = fill();
+        // A member with no proof, or with a streamout register set; then stage mode.
+        let at_member = own[2].at;
+        let mut refused = |proof: Option<MemberProof>| {
+            own[2].role = OwnRole::Member { proof };
+            run(&packets, &own)
+        };
+        let so = Settled::Unknown(Unknown::OwnStreamout { at: at_member });
+        let stages = Settled::Unknown(Unknown::OwnStages { at: at_member });
+        assert_eq!(refused(None), so);
+        assert_eq!(refused(Some(MemberProof { so_2e5: 1, ..ZERO })), so);
+        assert_eq!(refused(Some(MemberProof { so_2e6: 0x10, ..ZERO })), so);
+        assert_eq!(refused(Some(MemberProof { stage_290: 1, ..ZERO })), stages);
+        assert_eq!(refused(Some(MemberProof { stage_2d5: 1, ..ZERO })), stages);
+        assert_eq!(refused(Some(MemberProof { stage_2d5: (1 << 23) | 1, ..ZERO })), stages);
+        // Streamout is named before stage mode.
+        assert_eq!(refused(Some(MemberProof { so_2e5: 1, stage_290: 1, ..ZERO })), so);
+        // The second member's proof counts too.
+        own[2].role = member();
+        own[3].role = OwnRole::Member { proof: Some(MemberProof { stage_290: 2, ..ZERO }) };
+        assert_eq!(run(&packets, &own), Settled::Unknown(Unknown::OwnStages { at: own[3].at }));
+        // Every new name has its own counter slot.
+        let new = [
+            Unknown::OwnAbsent { at: 0 }, Unknown::OwnDuplicate { at: 0 }, Unknown::OwnShape { at: 0, opcode: 0 },
+            Unknown::OwnStreamout { at: 0 }, Unknown::OwnStages { at: 0 }, Unknown::OwnFillOverlap { at: 0 },
+            Unknown::OwnFillUnproven { at: 0 },
+        ];
+        let mut slots: Vec<usize> = new.iter().map(Unknown::slot).collect();
+        slots.sort_unstable();
+        slots.dedup();
+        assert_eq!(slots.len(), new.len());
+        assert!(slots.iter().all(|&s| s < REFUSED.len()));
+        assert_eq!(REFUSED.len(), Unknown::ALL.len());
+    }
 }

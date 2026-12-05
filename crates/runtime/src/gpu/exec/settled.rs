@@ -49,7 +49,52 @@ pub(in crate::gpu) struct SpanPacket {
 pub(in crate::gpu) enum Span<'a> {
     Point,
     Packets { packets: &'a [SpanPacket], members: &'a [u64] },
+    /// `Packets`' contiguity rule, with the caller's own packets named by exact address and role (see `own_class`).
+    /// Every packet that is not listed in `own` keeps the `Packets` allowlist, an unlisted draw included.
+    Own { packets: &'a [SpanPacket], own: &'a [OwnPacket<'a>] },
     Unread,
+}
+
+/// What the caller read of the registers that decide whether a member draw can write guest memory without a shader
+/// store: streamout (0x2e5, 0x2e6) and the stage mode (0x290, 0x2d5), as they stand at that draw, pair loads included.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu) struct MemberProof {
+    pub so_2e5: u32,
+    pub so_2e6: u32,
+    pub stage_290: u32,
+    pub stage_2d5: u32,
+}
+
+/// Bit 23 of 0x2d5 is the one stage-mode bit that writes nothing.
+const STAGE_2D5_FREE: u32 = 1 << 23;
+
+impl MemberProof {
+    fn streamout_off(&self) -> bool {
+        self.so_2e5 == 0 && self.so_2e6 == 0
+    }
+
+    fn stages_off(&self) -> bool {
+        self.stage_290 == 0 && self.stage_2d5 & !STAGE_2D5_FREE == 0
+    }
+}
+
+/// What an own packet is, and the proof its role needs.
+/// `Member`: a DRAW_INDEX_OFFSET_2 (5 dwords). The shader writes of a member are read as none by the caller's lookup,
+/// so only the registers of `proof` can make it write; a missing proof refuses.
+/// `PairLoad`: a LOAD_CONTEXT_REG_INDEX (4 dwords); it writes registers, so it needs the shadow state proved off.
+/// `Fill`: a compute DISPATCH_DIRECT that writes `writes` and nothing else (from the dispatch's own write facts).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu) enum OwnRole<'a> {
+    Member { proof: Option<MemberProof> },
+    PairLoad,
+    Fill { writes: &'a [GuestRange] },
+}
+
+/// One packet of the span the caller owns: its exact address and role. The rule trusts only the header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu) struct OwnPacket<'a> {
+    pub at: u64,
+    pub role: OwnRole<'a>,
 }
 
 /// What `Unknown::InSpanWriter` reports as `opcode` for packets whose header, not their opcode, refused them.
@@ -136,6 +181,20 @@ pub(in crate::gpu) enum Unknown {
     MapMoved,
     SpanUnread,
     InSpanWriter { at: u64, opcode: u32 },
+    /// Own list: an address that is not the start of a listed packet.
+    OwnAbsent { at: u64 },
+    /// Own list: not strictly increasing by address.
+    OwnDuplicate { at: u64 },
+    /// An own packet whose header is not the role's exact header.
+    OwnShape { at: u64, opcode: u32 },
+    /// A member without a proof, or with streamout registers set.
+    OwnStreamout { at: u64 },
+    /// A member with stage-mode registers set.
+    OwnStages { at: u64 },
+    /// A read overlaps the fill's writes.
+    OwnFillOverlap { at: u64 },
+    /// A fill with no proven write set.
+    OwnFillUnproven { at: u64 },
     HeldPage,
     HomeStale,
     Busy(&'static str),
@@ -164,7 +223,9 @@ impl Unknown {
     pub(in crate::gpu) const ALL: &'static [&'static str] = &[
         "range", "epoch_foreign", "recorder2", "exec_state",
         "config_skip_read_waits", "config_rc3_rdexact", "config_foreign_gpu_wait", "config_gpu_stage_words", "config_other",
-        "map_moved", "span_unread", "in_span_writer", "held_page", "home_stale",
+        "map_moved", "span_unread", "in_span_writer",
+        "own_absent", "own_duplicate", "own_shape", "own_streamout", "own_stages", "own_fill_overlap", "own_fill_unproven",
+        "held_page", "home_stale",
         "busy_write_log", "busy_cp_log", "busy_homes", "busy_homes_snap", "busy_other",
         "open_batch", "closed_batch", "parked_batch", "cpw_open", "own_inflight", "queue_inflight", "cp_deferred",
         "run_writes", "earlier_part", "native_writer",
@@ -186,6 +247,13 @@ impl Unknown {
             Unknown::MapMoved => "map_moved",
             Unknown::SpanUnread => "span_unread",
             Unknown::InSpanWriter { .. } => "in_span_writer",
+            Unknown::OwnAbsent { .. } => "own_absent",
+            Unknown::OwnDuplicate { .. } => "own_duplicate",
+            Unknown::OwnShape { .. } => "own_shape",
+            Unknown::OwnStreamout { .. } => "own_streamout",
+            Unknown::OwnStages { .. } => "own_stages",
+            Unknown::OwnFillOverlap { .. } => "own_fill_overlap",
+            Unknown::OwnFillUnproven { .. } => "own_fill_unproven",
             Unknown::HeldPage => "held_page",
             Unknown::HomeStale => "home_stale",
             Unknown::Busy(t) => pick(t, &BUSY, &["busy_write_log", "busy_cp_log", "busy_homes", "busy_homes_snap"], "busy_other"),
@@ -324,6 +392,41 @@ pub(in crate::gpu) fn settle<S: SettleSource>(src: &S, reads: Reads<'_>, span: S
             }
             u32::try_from(packets.len()).unwrap_or(u32::MAX)
         }
+        Span::Own { packets: [], .. } => return no(U::SpanUnread),
+        Span::Own { packets, own } => {
+            // The same contiguity as `Packets`, and the part has a member draw.
+            if packets.windows(2).any(|pair| packet_end(&pair[0]) != Some(pair[1].at))
+                || !own.iter().any(|o| matches!(o.role, OwnRole::Member { .. }))
+            {
+                return no(U::SpanUnread);
+            }
+            // The own list is strictly increasing, and every entry is a listed packet's start.
+            if let Some(pair) = own.windows(2).find(|pair| pair[0].at >= pair[1].at) {
+                return no(U::OwnDuplicate { at: pair[1].at });
+            }
+            if let Some(o) = own.iter().find(|o| packets.binary_search_by_key(&o.at, |p| p.at).is_err()) {
+                return no(U::OwnAbsent { at: o.at });
+            }
+            let mut shadow_off = false;
+            for p in packets {
+                match own.binary_search_by_key(&p.at, |o| o.at) {
+                    Ok(i) => {
+                        if let Err(why) = own_class(p, own[i].role, shadow_off, full) {
+                            return no(why);
+                        }
+                    }
+                    Err(_) => {
+                        if span_class(p, &[], shadow_off) != SpanClass::Clean {
+                            return no(U::InSpanWriter { at: p.at, opcode: span_report_opcode(p, shadow_off) });
+                        }
+                    }
+                }
+                if (p.header >> 8) & 0xFF == crate::hle::libs::agc_cmd::op::CONTEXT_CONTROL && p.second == SHADOW_DISABLE {
+                    shadow_off = true;
+                }
+            }
+            u32::try_from(packets.len()).unwrap_or(u32::MAX)
+        }
     };
     if src.held_page(un) {
         return no(U::HeldPage);
@@ -430,6 +533,51 @@ pub(super) fn span_class(p: &SpanPacket, members: &[u64], shadow_off: bool) -> S
         op::NOP if p.first != DS_MAGIC => SpanClass::Clean,
         op::DRAW_INDEX_INDIRECT if members.contains(&p.at) => SpanClass::Clean,
         _ => SpanClass::Writer,
+    }
+}
+
+/// The rule for one own packet of a `Span::Own`: pure. The header must be the role's exact header (a predicated,
+/// resized or other packet is `own_shape`). A `Member` has no CP write; it is clean only with a proof that the
+/// streamout and stage registers are off. A `PairLoad` writes registers, so it is clean only after shadowing is
+/// proved off (before that: the existing `in_span_writer` name). A `Fill` writes its own range: none given is
+/// `own_fill_unproven`, and a read of `full` over it is `own_fill_overlap`.
+pub(super) fn own_class(p: &SpanPacket, role: OwnRole<'_>, shadow_off: bool, full: &[GuestRange]) -> Result<(), Unknown> {
+    use crate::hle::libs::agc::pm4_hdr;
+    use crate::hle::libs::agc_cmd::op;
+    let at = p.at;
+    let opcode = (p.header >> 8) & 0xFF;
+    let shape = |want: u32| if p.header == want { Ok(()) } else { Err(Unknown::OwnShape { at, opcode }) };
+    match role {
+        OwnRole::Member { proof } => {
+            shape(pm4_hdr(op::DRAW_INDEX_OFFSET_2, 4, false))?;
+            let Some(proof) = proof else { return Err(Unknown::OwnStreamout { at }) };
+            if !proof.streamout_off() {
+                return Err(Unknown::OwnStreamout { at });
+            }
+            if !proof.stages_off() {
+                return Err(Unknown::OwnStages { at });
+            }
+            Ok(())
+        }
+        OwnRole::PairLoad => {
+            shape(pm4_hdr(op::LOAD_CONTEXT_REG_INDEX, 3, false))?;
+            if shadow_off {
+                Ok(())
+            } else {
+                Err(Unknown::InSpanWriter { at, opcode: REPORT_SHADOWING | opcode })
+            }
+        }
+        OwnRole::Fill { writes } => {
+            shape(pm4_hdr(op::DISPATCH_DIRECT, 4, true))?;
+            if writes.is_empty() {
+                return Err(Unknown::OwnFillUnproven { at });
+            }
+            let hit = |&(a, n): &GuestRange| writes.iter().any(|&(w, m)| n != 0 && m != 0 && a < w.saturating_add(m) && w < a.saturating_add(n));
+            if full.iter().any(hit) {
+                return Err(Unknown::OwnFillOverlap { at });
+            }
+            Ok(())
+        }
     }
 }
 
@@ -912,8 +1060,8 @@ pub(super) fn completed() {
 
 static ASKS: AtomicU64 = AtomicU64::new(0);
 static PROVEN: AtomicU64 = AtomicU64::new(0);
-static REFUSED: [AtomicU64; 40] = [const { AtomicU64::new(0) }; 40];
-const _: () = assert!(Unknown::ALL.len() <= 40);
+static REFUSED: [AtomicU64; Unknown::ALL.len()] = [const { AtomicU64::new(0) }; Unknown::ALL.len()];
+const _: () = assert!(REFUSED.len() == Unknown::ALL.len());
 
 /// Counters a caller that opts into a sync-and-ask-again (spec section 7) bumps: syncs, their ns, answers `Proven`
 /// the second time. Nothing in this module syncs.

@@ -336,7 +336,7 @@ impl NativeBudget {
     }
 }
 
-pub(in crate::gpu::native_pass) struct NativeBegin {
+pub(in crate::gpu) struct NativeBegin {
     pub flags: vk::RenderingFlags,
     pub area: vk::Rect2D,
     pub layers: u32,
@@ -345,7 +345,7 @@ pub(in crate::gpu::native_pass) struct NativeBegin {
     pub stencil: Option<vk::RenderingAttachmentInfo<'static>>,
 }
 
-pub(in crate::gpu::native_pass) enum NativeRenderOp {
+pub(in crate::gpu) enum NativeRenderOp {
     End,
     Barrier(vk::PipelineStageFlags, vk::PipelineStageFlags, Vec<vk::ImageMemoryBarrier<'static>>),
     ClearDepth(vk::Image, vk::ImageLayout, vk::ClearDepthStencilValue, Vec<vk::ImageSubresourceRange>),
@@ -360,7 +360,7 @@ fn arena_words<T>(count: usize) -> Option<usize> {
 
 impl NativeRenderOp {
     /// Only the depth-family forms encoded below have a native append path.
-    pub(in crate::gpu::native_pass) fn budget(&self) -> Option<NativeBudget> {
+    pub(in crate::gpu) fn budget(&self) -> Option<NativeBudget> {
         let words = match self {
             Self::End => 0,
             Self::Barrier(src, dst, images) => {
@@ -424,40 +424,76 @@ impl NativeRenderOp {
     }
 }
 
+/// Rendering commands validated together in their execution order.
+pub(in crate::gpu) struct NativeRenderingCommands {
+    ops: Vec<NativeRenderOp>,
+    budget: NativeBudget,
+}
+
+impl NativeRenderingCommands {
+    pub(in crate::gpu) fn new(open: bool, ops: Vec<NativeRenderOp>) -> Option<Self> {
+        let mut rendering = open;
+        let mut budget = NativeBudget::default();
+        for op in &ops {
+            match op {
+                NativeRenderOp::End if rendering => rendering = false,
+                NativeRenderOp::Begin(_) if !rendering => rendering = true,
+                NativeRenderOp::Barrier(..) | NativeRenderOp::ClearDepth(..) if !rendering => {}
+                NativeRenderOp::ClearAttachments(..) if rendering => {}
+                _ => return None,
+            }
+            budget = budget.add(op.budget()?)?;
+        }
+        rendering.then_some(Self { ops, budget })
+    }
+
+    pub(in crate::gpu) fn budget(&self) -> NativeBudget { self.budget }
+}
+
 /// A reservation stays with the exact list and never spends capacity beyond its logical budget.
 #[derive(Debug)]
-pub(in crate::gpu::native_pass) struct NativeReservation {
+pub(in crate::gpu) struct NativeReservation {
     snap: RoomSnap,
     budget: NativeBudget,
 }
 
 impl NativeReservation {
-    pub(in crate::gpu::native_pass) fn reserve(cb: u64, budget: NativeBudget) -> Result<Self, RoomError> {
+    pub(in crate::gpu) fn reserve(cb: u64, budget: NativeBudget) -> Result<Self, RoomError> {
         if native_snapshot().is_none_or(|snap| snap.cb != cb) { return Err(RoomError::Unheld); }
         let snap = native_reserve(budget.ops, budget.words)?;
         Ok(Self { snap, budget })
     }
 
     /// The owner can check again before CAS without changing or extending the reservation.
-    pub(in crate::gpu::native_pass) fn hold(&self, member: NativeBudget, suffix: NativeBudget) -> Result<(), RoomError> {
+    pub(in crate::gpu) fn hold<'a>(&self, rendering: &'a NativeRenderingCommands, draw: NativeBudget,
+        suffix: NativeBudget,
+    ) -> Result<HeldNativeRendering<'a>, RoomError> {
+        let member = rendering.budget().add(draw).ok_or(RoomError::Short)?;
         let now = native_snapshot().ok_or(RoomError::Unheld)?;
         if (now.cb, now.generation) != (self.snap.cb, self.snap.generation) { return Err(RoomError::Unheld); }
         let limit = NativeBudget {
-            ops: (self.snap.ops_len + self.budget.ops).saturating_sub(now.ops_len),
-            words: (self.snap.words_len + self.budget.words).saturating_sub(now.words_len),
+            ops: (self.snap.ops_len + self.budget.ops).checked_sub(now.ops_len).ok_or(RoomError::Short)?,
+            words: (self.snap.words_len + self.budget.words).checked_sub(now.words_len).ok_or(RoomError::Short)?,
         };
         let space = NativeBudget { ops: now.ops_cap - now.ops_len, words: now.words_cap - now.words_len };
         if !member.fits(suffix) || !suffix.fits(limit) || !suffix.fits(space) { return Err(RoomError::Short); }
-        Ok(())
+        Ok(HeldNativeRendering { snap: now, commands: rendering })
     }
+}
 
-    /// Use only after this thread's hold succeeds and with no intervening list changes.
-    /// This appends straight into the held list, preserving barrier order and bypassing shim fallbacks.
-    pub(in crate::gpu::native_pass) fn append_rendering(&self, commands: &[NativeRenderOp]) {
+#[must_use]
+pub(in crate::gpu) struct HeldNativeRendering<'a> {
+    snap: RoomSnap,
+    commands: &'a NativeRenderingCommands,
+}
+
+impl HeldNativeRendering<'_> {
+    /// After CAS, append through the same thread and list with no intervening mutations.
+    pub(in crate::gpu) fn append(self) {
         LISTS.with_borrow_mut(|lists| {
             let list = lists[0].as_deref_mut().expect("held native list");
-            debug_assert_eq!(room_snap(list, self.snap.cb).generation, self.snap.generation);
-            for command in commands { command.append(list); }
+            debug_assert_eq!(room_snap(list, self.snap.cb), self.snap);
+            for command in &self.commands.ops { command.append(list); }
         });
     }
 }

@@ -209,13 +209,7 @@ impl<F: FnOnce()> Sink for DeferSink<'_, F> {
         let mut images = [vk::DescriptorImageInfo::default(); MAX_PUSH];
         for ((buf, img), desc) in buffers.iter_mut().zip(&mut images).zip(descriptors) {
             match *desc {
-                Descriptor::Sgpr(_) => {
-                    *buf = vk::DescriptorBufferInfo {
-                        buffer: uploaded.sgpr,
-                        offset: 0,
-                        range: uploaded.sgpr_range,
-                    }
-                }
+                Descriptor::Sgpr(_, block) => *buf = sgpr_buffer(block, uploaded).1,
                 Descriptor::Buffer(_, info) => *buf = info,
                 Descriptor::Image(_, view) => *img = img.image_view(view.handle).image_layout(view.layout),
                 Descriptor::Sampler(_, sampler) => *img = img.sampler(sampler),
@@ -226,7 +220,10 @@ impl<F: FnOnce()> Sink for DeferSink<'_, F> {
             let write = vk::WriteDescriptorSet::default().dst_binding(desc.binding());
             use vk::DescriptorType as Ty;
             writes[i] = match desc {
-                Descriptor::Sgpr(_) | Descriptor::Buffer(..) => write
+                Descriptor::Sgpr(_, block) => write
+                    .descriptor_type(sgpr_buffer(block, uploaded).0)
+                    .buffer_info(&buffers[i..i + 1]),
+                Descriptor::Buffer(..) => write
                     .descriptor_type(Ty::STORAGE_BUFFER)
                     .buffer_info(&buffers[i..i + 1]),
                 Descriptor::Image(..) => write.descriptor_type(Ty::SAMPLED_IMAGE).image_info(&images[i..i + 1]),
@@ -269,21 +266,51 @@ impl<F: FnOnce()> Sink for DeferSink<'_, F> {
     }
 }
 
+/// The descriptor type and buffer range of an SGPR block over the part's upload. A storage block is
+/// the whole ring from 0 (the stage reads from its pushed base). A uniform block is its own range:
+/// `sgpr_base` plus its relative byte offset, and no push constant.
+fn sgpr_buffer(block: SgprBlock, uploaded: Uploaded) -> (vk::DescriptorType, vk::DescriptorBufferInfo) {
+    if block.uniform {
+        (vk::DescriptorType::UNIFORM_BUFFER, vk::DescriptorBufferInfo {
+            buffer: uploaded.sgpr,
+            offset: uploaded.sgpr_base + u64::from(block.offset),
+            range: u64::from(block.range),
+        })
+    } else {
+        (vk::DescriptorType::STORAGE_BUFFER, vk::DescriptorBufferInfo {
+            buffer: uploaded.sgpr,
+            offset: 0,
+            range: uploaded.sgpr_range,
+        })
+    }
+}
+
+#[derive(Clone)]
 pub(super) struct PreparedRun {
     shaders: GraphicsShaders,
     layout: vk::PipelineLayout,
     descriptors: Descriptors,
     relative_bases: [u32; 2],
+    /// The pair pushes its blocks' bases. A uniform pair (`SgprIface::Uniform`) has no push constant range.
+    push: bool,
     index: IndexBinding,
 }
 
 impl PreparedRun {
     /// A run's bindings: its shader objects and pipeline layout, its push descriptors, the SGPR block offsets
-    /// (in words, from the part's block base) of its two stages, and its index binding.
+    /// (in words, from the part's block base) of its two stages, whether it pushes them (a push pair; a
+    /// uniform pair's descriptors carry its offsets), and its index binding.
     pub(super) fn new(shaders: GraphicsShaders, layout: vk::PipelineLayout, descriptors: Descriptors,
-        relative_bases: [u32; 2], index: IndexBinding,
+        relative_bases: [u32; 2], push: bool, index: IndexBinding,
     ) -> Self {
-        Self { shaders, layout, descriptors, relative_bases, index }
+        Self { shaders, layout, descriptors, relative_bases, push, index }
+    }
+
+    /// The same run as a uniform pair binds it.
+    #[cfg(test)]
+    pub(super) fn without_push(mut self) -> Self {
+        self.push = false;
+        self
     }
 }
 
@@ -309,7 +336,8 @@ impl PartEmitter {
                 let mut push = run.relative_bases.map(|relative| base + relative);
                 if run.shaders.fragment == vk::ShaderEXT::null() { push[1] = 0; }
                 sink.descriptors(run.layout, run.descriptors.items(), sgpr);
-                sink.push_bases(run.layout, push);
+                // A uniform pair's pipeline layout has no push constant range.
+                if run.push { sink.push_bases(run.layout, push); }
                 sink.index(run.index);
             });
             self.state = Some(state.clone());
@@ -617,7 +645,7 @@ fn prepare_run(
         )?;
         relative_bases[i] = start as u32;
     }
-    Ok(PreparedRun::new(program.shaders, program.pipeline_layout, descriptors, relative_bases, index))
+    Ok(PreparedRun::new(program.shaders, program.pipeline_layout, descriptors, relative_bases, true, index))
 }
 
 #[cfg(test)]
@@ -1062,5 +1090,16 @@ mod part_tests {
         assert_eq!(routes[2..], [RuntimeRoute::Old; 2]);
         assert_eq!((held, close), (2, Some(Refusal::RoomGrew)));
         assert_eq!(defer::test_stats(), stats);
+    }
+
+    #[test]
+    fn an_sgpr_descriptor_is_the_whole_ring_or_a_uniform_range_at_its_offset() {
+        let uploaded = Uploaded { sgpr: vk::Buffer::from_raw(3), sgpr_base: 256, sgpr_range: RING_BYTES as u64, ..Uploaded::default() };
+        // The storage path is as it was: type, base 0, the whole ring.
+        let (ty, info) = sgpr_buffer(SgprBlock::STORAGE, uploaded);
+        assert_eq!((ty, info.buffer, info.offset, info.range), (vk::DescriptorType::STORAGE_BUFFER, uploaded.sgpr, 0, 65536));
+        // A uniform block: the walk's base plus the stage's byte offset, and its own range.
+        let (ty, info) = sgpr_buffer(SgprBlock { uniform: true, offset: 4 * 64, range: 288 }, uploaded);
+        assert_eq!((ty, info.buffer, info.offset, info.range), (vk::DescriptorType::UNIFORM_BUFFER, uploaded.sgpr, 256 + 256, 288));
     }
 }

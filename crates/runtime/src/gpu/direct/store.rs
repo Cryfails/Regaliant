@@ -481,6 +481,17 @@ pub(super) fn read_binary(
     Ok((rows, binary.into()))
 }
 
+/// The recipe rows of a saved binary, from its bytes, as the loader reads them but without checking
+/// the driver identity, the header or the program id: a test fixture's rows (`bindings` tests).
+#[cfg(test)]
+pub(super) fn saved_rows(bytes: &[u8]) -> Result<Vec<recipe::RecipeRow>, String> {
+    let mut input = Bytes::checked(bytes, BINARY_MAGIC)?;
+    input.bytes(8 * 1024)?;
+    // The header: stage, next stage, two hashes, subgroup size, pixel facts, program.
+    let _ = (input.u32()?, input.u32()?, input.u64()?, input.u64()?, input.u32()?, input.u32()?, input.u64()?);
+    recipe::read(&mut input)
+}
+
 /// The name of the older envelope a file `read_binary` refused as `Version` was written in, from its
 /// first eight bytes. "unknown" for a file that is not one of them (or unreadable).
 pub(super) fn older_magic(path: &Path) -> &'static str {

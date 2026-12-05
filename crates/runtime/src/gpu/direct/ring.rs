@@ -54,10 +54,21 @@ struct Cursor {
 
 impl Cursor {
     fn reserve(&mut self, bytes: usize) -> Option<usize> {
-        let start = self.next.next_multiple_of(4);
+        self.reserve_aligned(bytes, 4)
+    }
+
+    /// A range that starts on a multiple of `align` (a power of two, at least 4).
+    fn reserve_aligned(&mut self, bytes: usize, align: usize) -> Option<usize> {
+        let start = self.next.next_multiple_of(align.max(4));
         self.next = start.checked_add(bytes).filter(|&end| end <= RING_BYTES)?;
         Some(start)
     }
+}
+
+/// The offset alignment of a uniform block in the ring, the way the old fill computes it
+/// (`exec.rs` `ubo_align`): the larger of the two minimum offset alignments and 16.
+pub(super) fn ubo_align(min_uniform: u64, min_storage: u64) -> usize {
+    min_uniform.max(min_storage).max(16) as usize
 }
 
 pub struct Allocation {
@@ -125,6 +136,9 @@ pub struct RecorderUpload<'a> {
     indirect: Arc<Allocation>,
     sgpr_cursor: Cursor,
     indirect_cursor: Cursor,
+    /// Where each walk's SGPR block starts: a uniform block inside it starts on a multiple of this
+    /// from the block's base, so the base is one too (at most `ubo_align - 4` bytes of ring per walk).
+    sgpr_align: usize,
     card_scratch: [u8; MAX_MEMBERS * RECORD_BYTES],
     budget: &'a FlipBudget,
 }
@@ -132,9 +146,12 @@ pub struct RecorderUpload<'a> {
 impl<'a> RecorderUpload<'a> {
     /// Maps the buffers at startup. No frame path calls this.
     pub fn new(budget: &'a FlipBudget) -> Result<Self, String> {
-        let sgpr = Allocation::new(vk::BufferUsageFlags::STORAGE_BUFFER)?;
+        // Storage for the push interface's block, uniform for a uniform pair's blocks.
+        let sgpr = Allocation::new(vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::UNIFORM_BUFFER)?;
         let indirect = Allocation::new(vk::BufferUsageFlags::INDIRECT_BUFFER)?;
+        let limits = &crate::gpu::vk::ctx().limits;
         Ok(Self {
+            sgpr_align: ubo_align(limits.min_uniform_buffer_offset_alignment, limits.min_storage_buffer_offset_alignment),
             sgpr,
             indirect,
             budget,
@@ -189,7 +206,7 @@ impl Upload for RecorderUpload<'_> {
         let mut indirect_cursor = self.indirect_cursor;
         let sgpr_bytes = std::mem::size_of_val(sgpr);
         let sgpr_base = sgpr_cursor
-            .reserve(sgpr_bytes)
+            .reserve_aligned(sgpr_bytes, self.sgpr_align)
             .ok_or(NotOwned::reason("sgpr_ring_full"))?;
         let mut uploaded = Uploaded {
             sgpr: self.sgpr.buffer,
@@ -246,5 +263,17 @@ mod tests {
         assert_eq!(cursor.reserve(8), None);
         assert_eq!(cursor.reserve(4), Some(RING_BYTES - 4));
         assert_eq!(cursor.reserve(4), None);
+    }
+
+    #[test]
+    fn a_uniform_block_starts_on_the_ubo_alignment() {
+        // The old fill's alignment: the larger minimum, and never under 16.
+        assert_eq!((ubo_align(4, 4), ubo_align(256, 16), ubo_align(16, 64), ubo_align(0, 0)), (16, 256, 64, 16));
+        let mut cursor = Cursor::default();
+        assert_eq!(cursor.reserve_aligned(400, 64), Some(0));
+        assert_eq!(cursor.reserve_aligned(8, 64), Some(448));
+        assert_eq!(cursor.reserve(4), Some(456), "a plain reserve is still 4 aligned");
+        assert_eq!(cursor.reserve_aligned(RING_BYTES - 448, 64), None, "the padding counts against the ring");
+        assert_eq!(Cursor::default().reserve_aligned(RING_BYTES, 256), Some(0));
     }
 }

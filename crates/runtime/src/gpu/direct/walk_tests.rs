@@ -275,7 +275,7 @@ impl Sink for VecSink {
     fn descriptors(&mut self, layout: vk::PipelineLayout, descriptors: &[Descriptor], uploaded: Uploaded) {
         assert_eq!(layout.as_raw(), 101);
         assert_eq!(uploaded.sgpr.as_raw(), 3);
-        assert!(matches!(descriptors, [Descriptor::Sgpr(0), Descriptor::Buffer(1, _)]));
+        assert!(matches!(descriptors, [Descriptor::Sgpr(0, _), Descriptor::Buffer(1, _)]));
         self.descriptors += descriptors.len();
         if let Some(hold) = &self.hold {
             hold.borrow_mut().issue(OWNER, Capacity([0, 0, descriptors.len(), 0, 0])).unwrap();
@@ -487,6 +487,14 @@ fn t5_same_material_run_bias_matches_fresh_mid_run_binding() {
     PartEmitter::new(CAPS).issue(&mut fresh, 1, &b, later, ready.uploaded, draw, &mut price);
     assert_eq!((continued.bias, continued.bias_enabled), (fresh.bias, fresh.bias_enabled));
     assert_eq!(continued.ops, [Op::Bind(5), Op::Bias, Op::Bias, Op::Descriptors, Op::Push([72, 0]), Op::Index, Op::Draw(draw)]);
+    // A uniform pair binds the same way without the push constants: its descriptors carry its offsets.
+    let mut uniform = VecSink::new();
+    PartEmitter::new(CAPS).issue(&mut uniform, 1, &b, &later.clone().without_push(), ready.uploaded, draw, &mut price);
+    assert!(fresh.ops.iter().any(|op| matches!(op, Op::Push(_))));
+    assert_eq!(
+        uniform.ops.iter().collect::<Vec<_>>(),
+        fresh.ops.iter().filter(|op| !matches!(op, Op::Push(_))).collect::<Vec<_>>()
+    );
     let (_, allocations) = count_allocations(|| {
         for _ in 0..64 { emitter.issue(&mut continued, 1, &b, later, ready.uploaded, draw, &mut price); }
     });

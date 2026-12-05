@@ -17,6 +17,8 @@ const STREAM: Storage = Storage { allocation: 1, generation: 9, mapping: 4, vers
 const DATA: Storage = Storage { allocation: 2, ..STREAM };
 const DRAW: [u32; 3] = [pm4_hdr(op::DRAW_INDEX_AUTO, 2, false), 3, 2];
 
+thread_local! { static VETO_FIRST: Cell<bool> = const { Cell::new(false) }; }
+
 fn put32(at: u64, value: u32) { unsafe { (at as *mut u32).write_unaligned(value) } }
 fn put64(at: u64, value: u64) { unsafe { (at as *mut u64).write_unaligned(value) } }
 fn get32(at: u64) -> u32 { unsafe { (at as *const u32).read_unaligned() } }
@@ -237,7 +239,9 @@ impl Exec<'_> {
                 op::DRAW_INDEX_AUTO => {
                     let key = DrawKey { packet: at.packet, sequence: 1, entry: self.entry, ordinal: draws, depth: at.depth,
                         callers: at.callers };
-                    self.b.use_draw(at, key, 1, Ok(Vec::new())).unwrap();
+                    // A test can have the first draw's own writes refused: every later draw then carries that veto.
+                    let writes = if draws == 0 && VETO_FIRST.get() { Err(dp::Refusal::ShaderWrites) } else { Ok(Vec::new()) };
+                    self.b.use_draw(at, key, 1, writes).unwrap();
                     draws += 1;
                 }
                 op::INDIRECT_BUFFER => {
@@ -785,5 +789,193 @@ fn rec_missing_history_is_counted_by_ues_detail() {
         publish_refused(construction(&other), accepted(1), refused(dp::Refusal::Budget)).unwrap();
         assert_eq!(row("ue_budget_exhausted"), Some(1));
         assert_eq!(row("sw_submit_budget"), Some(0));
+    });
+}
+
+// ---------------------------------------------------------------------------
+// UE's record checks at the guest-submit fold (7B.42). Every test goes through `prepare` and `apply_walks`, the
+// production path that `submit()` takes; none calls UE directly.
+
+/// One submission through the production path: the prepare, then the ordered apply over `spans` (one walk per
+/// entry, in order). The cells are the sealed walks' stamp cells.
+fn submit(sequence: u64, entries: &[(u64, u32)], spans: &[Range<u64>]) -> (Prepared, Vec<StampCell>) {
+    // The records were built over storage of the rig's mapping generation: the title's mapping is that one.
+    crate::mem::MAP_GEN.store(STREAM.mapping, Release);
+    let prepared = prepare(GFX, entries);
+    let cells: Vec<StampCell> = spans.iter().map(|_| StampCell::default()).collect();
+    apply_walks(sequence, &prepared, &|each| {
+        for (ordinal, span) in spans.iter().enumerate() { each(ordinal as u32, span.clone(), &cells[ordinal]); }
+    });
+    (prepared, cells)
+}
+
+/// The pass whose clip word comes from a hooked pair of the setup block, so UE proves it from the setter receipt.
+fn paired(rig: &Rig, k: u64) -> (Cb, u64) {
+    let cb = rig.cb(k);
+    let mut block = cb.open(rig);
+    cb.pair(&mut block, 0x204, CLOSED, true);
+    let draw = cb.draw();
+    (cb, draw)
+}
+
+fn ue_bound(cell: &StampCell) -> bool { cell.walk.get().is_some_and(|walk| walk.ue.is_some()) }
+
+#[test]
+fn ue_fold_passes_a_proven_entry_and_credit_waits_for_the_commit() {
+    if !in_hooks_process("ue_fold_passes_a_proven_entry_and_credit_waits_for_the_commit") { return; }
+    rig(|rig| {
+        let (first, _) = paired(rig, 0);
+        let (cb, draw) = paired(rig, 1);
+        publish_pass(build_with(rig, &[&first], 0, false, |_| {})).unwrap();
+        publish_pass(build_with(rig, &[&cb], 1, false, |_| {})).unwrap();
+        let (prepared, cells) = submit(1, &[first.entry(), cb.entry()], &[first.span(), cb.span()]);
+        // UE decided on both entries in the same fold, and bound them.
+        assert_eq!((prepared.ue.borrow().refusal(0), prepared.ue.borrow().refusal(1)), (None, None));
+        assert!(ue_bound(&cells[0]) && ue_bound(&cells[1]));
+        assert_eq!(cells[1].at(draw), Ok(1));
+        assert!(cells[1].recheck());
+        assert!(cells[1].admits(Some(Ok(1))));
+        // Lookup and admission are provisional; final credit needs the owner's commit.
+        assert_eq!(credit(&cells[1], draw), Err(StampRefusal::PassUncommitted));
+        assert!(commit_pass(accepted(0)) && commit_pass(accepted(1)));
+        assert_eq!(credit(&cells[1], draw), Ok(1));
+        assert_eq!(cells[1].at(draw), Ok(1));
+        // UE's check is asked at each use: a draw the record never issued is not this entry's.
+        assert_eq!(cells[1].at(draw + 4), Err(StampRefusal::UnmappedEntry));
+        // UE learns of a write it cannot name: every use of what it bound refuses, by its name for it.
+        ue::mark_unknown(E);
+        assert_eq!(cells[1].at(draw), Err(StampRefusal::WritesUnknown));
+        assert!(!cells[1].admits(Some(Ok(1))));
+        assert_eq!(credit(&cells[1], draw), Err(StampRefusal::WritesUnknown));
+    });
+}
+
+#[test]
+fn ue_fold_refuses_a_vetoed_draw_at_lookup_and_credit_and_only_that_draw() {
+    if !in_hooks_process("ue_fold_refuses_a_vetoed_draw_at_lookup_and_credit_and_only_that_draw") { return; }
+    rig(|rig| {
+        // The record's first draw had its own writes refused (shader writes): the draw after it carries the veto.
+        // SW's fold does not read that veto, so only UE's check of the record can refuse it.
+        let cb = rig.cb(0);
+        let mut block = cb.open(rig);
+        cb.pair(&mut block, 0x204, CLOSED, true);
+        let first = cb.draw();
+        let second = cb.draw();
+        VETO_FIRST.set(true);
+        publish_pass(build(rig, &[&cb])).unwrap();
+        VETO_FIRST.set(false);
+        let (prepared, cells) = submit(1, &[cb.entry()], &[cb.span()]);
+        assert_eq!(prepared.ue.borrow().refusal(0), None);
+        assert_eq!(cells[0].at(first), Ok(1));
+        assert_eq!(cells[0].at(second), Err(StampRefusal::ShaderWriteUnknown));
+        assert!(commit_pass(accepted(0)));
+        assert_eq!(credit(&cells[0], first), Ok(1));
+        assert_eq!(credit(&cells[0], second), Err(StampRefusal::ShaderWriteUnknown));
+    });
+}
+
+#[test]
+fn ue_fold_without_a_record_refuses_by_ues_name() {
+    if !in_hooks_process("ue_fold_without_a_record_refuses_by_ues_name") { return; }
+    rig(|rig| {
+        let (cb, draw) = simple(rig, 0, CLOSED);
+        assert_eq!(row("ue_snapshot_unproven"), Some(0));
+        let (prepared, cells) = submit(1, &[cb.entry()], &[cb.span()]);
+        // No record was published for the entry: UE has nothing to lease and refuses it, by name.
+        assert_eq!(prepared.ue.borrow().refusal(0), Some(StampRefusal::UnmappedEntry));
+        assert_eq!(row("ue_snapshot_unproven"), Some(1));
+        assert!(cells[0].at(draw).is_err());
+        assert!(!cells[0].admits(Some(Ok(1))));
+        assert!(credit(&cells[0], draw).is_err());
+        assert!(!ue_bound(&cells[0]));
+    });
+}
+
+#[test]
+fn ue_fold_stamp_off_makes_no_ue_call() {
+    if !in_hooks_process("ue_fold_stamp_off_makes_no_ue_call") { return; }
+    rig(|rig| {
+        let (cb, _) = paired(rig, 0);
+        publish_pass(build(rig, &[&cb])).unwrap();
+        // The armed control: the same submission does UE work.
+        ue::reset_work();
+        let _ = submit(1, &[cb.entry()], &[cb.span()]);
+        assert!(ue::work_counts().iter().sum::<usize>() > 0);
+        let before = ["ue_snapshot_unproven", "ue_identity_ambiguous", "ue_contended"].map(row);
+        stop();
+        ue::reset_work();
+        let capacity = PASS_LIST.lock().capacity();
+        let (prepared, cells) = submit(2, &[cb.entry()], &[cb.span()]);
+        assert_eq!(ue::work_counts(), [0; 8]);
+        assert!(matches!(*prepared.ue.borrow(), ue::submit::Ue::Off));
+        assert!(cells[0].walk.get().is_none());
+        assert_eq!(PASS_LIST.lock().capacity(), capacity);
+        arm(E, true);
+        assert_eq!(["ue_snapshot_unproven", "ue_identity_ambiguous", "ue_contended"].map(row), before.map(|_| Some(0)));
+    });
+}
+
+#[test]
+fn ue_fold_contended_state_refuses_by_name_without_waiting() {
+    if !in_hooks_process("ue_fold_contended_state_refuses_by_name_without_waiting") { return; }
+    rig(|rig| {
+        let (cb, draw) = paired(rig, 0);
+        publish_pass(build(rig, &[&cb])).unwrap();
+        assert_eq!(row("ue_contended"), Some(0));
+        assert_eq!(row("ue_shadow_unknown"), Some(0));
+        // The ordered state is held: the apply must not wait for it (a wait here never returns).
+        let (prepared, cells) = ue::with_state_held(E, || submit(1, &[cb.entry()], &[cb.span()]));
+        assert_eq!(prepared.ue.borrow().refusal(0), Some(StampRefusal::UnmappedEntry));
+        assert_eq!(row("ue_contended"), Some(1));
+        // The writes of what ran are unknown from here on.
+        assert!(row("ue_shadow_unknown").unwrap() >= 1);
+        assert!(cells[0].at(draw).is_err());
+        assert!(!cells[0].admits(Some(Ok(1))));
+        assert!(commit_pass(accepted(0)));
+        assert!(credit(&cells[0], draw).is_err());
+    });
+}
+
+#[test]
+fn rec_named_withdrawal_reaches_every_use_by_exactly_its_name_and_the_first_stays() {
+    if !in_hooks_process("rec_named_withdrawal_reaches_every_use_by_exactly_its_name_and_the_first_stays") { return; }
+    rig(|rig| {
+        let (cb, draw) = simple(rig, 0, CLOSED);
+        let (other, other_draw) = simple(rig, 1, CLOSED);
+        publish_pass(build(rig, &[&cb])).unwrap();
+        publish_pass(build_with(rig, &[&other], 1, false, |_| {})).unwrap();
+        let resolved = fold(&[cb.entry(), other.entry()]);
+        let cell = cell(&resolved, 0, cb.span());
+        let other_cell = self::cell(&resolved, 1, other.span());
+        assert_eq!(cell.at(draw), Ok(1));
+        assert_eq!(other_cell.at(other_draw), Ok(1));
+        // The registry's own refusal of a pass, by a name, replaces an accepted pass the same way. The earlier
+        // entry does not rest on the later one: it still folds and credits.
+        assert_eq!(publish_refused_named(construction(&other), accepted(1), "frame_state_changed"), Ok(()));
+        assert_eq!(other_cell.at(other_draw).unwrap_err().name(), "frame_state_changed");
+        assert_eq!(credit(&other_cell, other_draw).unwrap_err().name(), "frame_state_changed");
+        assert_eq!(cell.at(draw), Ok(1));
+        assert!(commit_pass(accepted(0)));
+        assert_eq!(credit(&cell, draw), Ok(1));
+        // The owner withdraws the pass by an execution refusal of its own, a name the capture has no variant for.
+        retire_pass(accepted(0), Some(StampRefusal::named("read_set_changed")));
+        let name = |result: Result<u8, StampRefusal>| result.unwrap_err().name();
+        assert_eq!(name(cell.at(draw)), "read_set_changed");
+        assert_eq!(name(credit(&cell, draw)), "read_set_changed");
+        assert!(!cell.recheck());
+        assert!(!cell.admits(Some(Ok(1))));
+        // A second withdrawal by another name keeps the first, and so does the same name asked again.
+        retire_pass(accepted(0), Some(StampRefusal::named("write_set_changed")));
+        assert_eq!(name(cell.at(draw)), "read_set_changed");
+        assert_eq!(name(credit(&cell, draw)), "read_set_changed");
+        assert_eq!(StampRefusal::named("read_set_changed"), StampRefusal::named("read_set_changed"));
+        assert_ne!(StampRefusal::named("read_set_changed"), StampRefusal::named("write_set_changed"));
+        // A name the capture already has is that refusal, not a new one.
+        assert_eq!(StampRefusal::named("clip_stamp_grown"), StampRefusal::Grown);
+        // A later lookup of the same construction refuses by the name too, and a commit revives nothing.
+        assert!(matches!(budgeted(|| find_pass(cb.key())), Found::Refused(reason) if reason.name() == "read_set_changed"));
+        assert!(!commit_pass(accepted(0)));
+        // The later entry was refused by its own name first, and that name stays whatever the earlier one does.
+        assert_eq!(name(other_cell.at(other_draw)), "frame_state_changed");
     });
 }

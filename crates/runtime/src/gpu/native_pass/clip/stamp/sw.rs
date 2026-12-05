@@ -33,6 +33,34 @@ static COUNTS: [AtomicU64; NAMES.len()] = [const { AtomicU64::new(0) }; NAMES.le
 static NEXT_WALL: [AtomicU64; StampRefusal::ALL.len()] =
     [const { AtomicU64::new(0) }; StampRefusal::ALL.len()];
 
+/// Names a pass owner gave a withdrawal (`StampRefusal::named`). Written once, read with an atomic load.
+pub(super) const NAMED: usize = 16;
+static GIVEN: [OnceLock<&'static str>; NAMED] = [const { OnceLock::new() }; NAMED];
+static GIVEN_USED: AtomicUsize = AtomicUsize::new(0);
+// The gate holds a withdrawal as one byte: the state plus the refusal's index.
+const _: () = assert!(StampRefusal::ALL.len() + (GATE_WITHDRAWN as usize) < 256);
+
+pub(super) fn named_name(index: usize) -> Option<&'static str> {
+    GIVEN.get(index)?.get().copied()
+}
+
+/// The refusal for `name`: an existing one of that name, or a free named one. None when all are taken.
+pub(super) fn intern(name: &'static str) -> Option<StampRefusal> {
+    let first = StampRefusal::Named0 as usize;
+    if let Some(known) = StampRefusal::ALL[..first].iter().find(|reason| reason.name() == name) { return Some(*known); }
+    for (index, slot) in GIVEN.iter().enumerate() {
+        match slot.get() {
+            Some(held) if *held == name => return StampRefusal::ALL.get(first + index).copied(),
+            Some(_) => {}
+            None => break,
+        }
+    }
+    let index = GIVEN_USED.fetch_add(1, Relaxed);
+    if index >= NAMED { return None; }
+    let _ = GIVEN[index].set(name);
+    StampRefusal::ALL.get(first + index).copied()
+}
+
 pub(super) fn live(epoch: u64) -> bool { epoch != 0 && epoch == EPOCH.load(Acquire) }
 
 pub(super) fn count(epoch: u64, counter: Counter) {
@@ -187,6 +215,21 @@ fn refuse_published(
     if count_ue { ue::record_reason(epoch, suffix.reason); }
     let reason = from_record(suffix.reason);
     if suffix.reason == dp::Refusal::Secondary { count(epoch, Counter::Secondary); }
+    refuse_as(root, accepted, reason)
+}
+
+/// The owner's refusal of a pass, by a name it gives (an execution refusal of its own, such as `read_set_changed`).
+/// The name reaches every use: lookup, admission, PW and final credit. The first name of a pass stays.
+#[allow(dead_code)] // The feed lands with lane C2-W's wave 4.
+pub(in crate::gpu) fn publish_refused_named(
+    root: dp::Construction, accepted: dp::Accepted, name: &'static str,
+) -> Result<(), StampRefusal> {
+    if !live(accepted.epoch) { return Err(StampRefusal::Unapplied); }
+    refuse_as(root, accepted, StampRefusal::named(name))
+}
+
+fn refuse_as(root: dp::Construction, accepted: dp::Accepted, reason: StampRefusal) -> Result<(), StampRefusal> {
+    let epoch = accepted.epoch;
     // The refusal must land, so this waits for the registry (the owner's thread, a short critical section).
     let mut list = PASS_LIST.lock();
     if let Some(held) = list.iter_mut().find(|held| held.pass.accepted() == accepted) {
@@ -581,15 +624,13 @@ pub(super) fn refusal_walk(span: Range<u64>, reason: StampRefusal) -> WalkStamp 
     WalkStamp {
         start: Val::Unknown(reason), effects: Box::new([]), blocks: Box::new([]), early: Box::new([]),
         inside: Box::new([]), stream: None, span, oldest: None,
-        facts: None, early_done: AtomicBool::new(false), inside_done: AtomicU32::new(0),
+        facts: None, early_done: AtomicBool::new(false), inside_done: AtomicU32::new(0), ue: None,
     }
 }
 
-fn publish_errors(
-    epoch: u64, prepared: &Prepared, batch: &crate::gpu::native_pass::packet::Batch, reason: StampRefusal,
-) {
+fn publish_errors(epoch: u64, prepared: &Prepared, walks: Walks, reason: StampRefusal) {
     if prepared.compute || !live(epoch) { return; }
-    batch.for_each_walk(|ordinal, span, cell| {
+    walks(&mut |ordinal, span, cell| {
         if !live(epoch) { return; }
         let reason = prepared.entries.get(ordinal as usize)
             .and_then(|entry| entry.outcome.as_ref().err()).copied().unwrap_or(reason);
@@ -598,8 +639,7 @@ fn publish_errors(
 }
 
 pub(super) fn apply_bounded(
-    sequence: u64, prepared: &Prepared, batch: &crate::gpu::native_pass::packet::Batch,
-    mut budget: Budget, suffix: Option<StampRefusal>,
+    sequence: u64, prepared: &Prepared, walks: Walks, mut budget: Budget, suffix: Option<StampRefusal>,
 ) {
     let epoch = prepared.epoch;
     if !live(epoch) { return; }
@@ -607,7 +647,7 @@ pub(super) fn apply_bounded(
     let mut fold = match try_ordered_fold(epoch) {
         Ok(fold) => fold,
         Err(reason) => {
-            publish_errors(epoch, prepared, batch, reason);
+            publish_errors(epoch, prepared, walks, reason);
             return;
         }
     };
@@ -637,7 +677,7 @@ pub(super) fn apply_bounded(
         fold.lose(StampRefusal::SwSubmitBudget);
         unknown_writes(epoch);
         drop(fold);
-        publish_errors(epoch, prepared, batch, StampRefusal::SwSubmitBudget);
+        publish_errors(epoch, prepared, walks, StampRefusal::SwSubmitBudget);
         return;
     }
     if prepared.compute {
@@ -651,22 +691,26 @@ pub(super) fn apply_bounded(
         fold.unknown = true;
         unknown_writes(epoch);
         drop(fold);
-        publish_errors(epoch, prepared, batch, reason);
+        publish_errors(epoch, prepared, walks, reason);
         return;
     }
+    // UE's record checks decide before SW folds: an entry UE refuses is refused in the fold by UE's name.
+    let sw_ok = prepared.entries.iter().take(u32::BITS as usize).enumerate()
+        .fold(0u32, |mask, (index, entry)| mask | u32::from(entry.outcome.is_ok()) << index);
+    ue::submit::apply(&prepared.ue, epoch, sequence, sw_ok, &mut fold.ue_previous, walks);
     let resolved = fold_entries(&mut fold, sequence, prepared);
     drop(fold);
     if !live(epoch) { return; }
     let facts = match reach::try_pin() {
         Ok(facts) => facts,
         Err(reason) => {
-            publish_errors(epoch, prepared, batch, reason);
+            publish_errors(epoch, prepared, walks, reason);
             return;
         }
     };
     bump(APPLIED, 1);
     bump(APPLY_TICKS, flightrec::now().saturating_sub(start));
-    batch.for_each_walk(|ordinal, span, cell| {
+    walks(&mut |ordinal, span, cell| {
         if !live(epoch) { return; }
         let Some(resolved) = resolved.get(ordinal as usize) else {
             if let Some(reason) = suffix { let _ = cell.publish(ordinal, refusal_walk(span, reason), &mut || true); }
@@ -683,7 +727,8 @@ pub(super) fn apply_bounded(
             unknown_writes(epoch);
             let _ = cell.publish(ordinal, refusal_walk(span, StampRefusal::SwSubmitBudget), &mut || true);
         } else {
-            let stamp = walk_stamp(resolved, &span, facts.clone());
+            let mut stamp = walk_stamp(resolved, &span, facts.clone());
+            stamp.ue = prepared.ue.borrow().bound(ordinal);
             if !cell.publish(ordinal, stamp, &mut || budget.charge(1).is_ok()) {
                 unknown_writes(epoch);
             }

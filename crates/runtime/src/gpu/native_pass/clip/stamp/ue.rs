@@ -6,6 +6,7 @@
 use super::*;
 
 mod record;
+pub(super) mod submit;
 pub(in crate::gpu) use record::Shared;
 pub(super) use record::{publish_current, record_cause, record_reason};
 
@@ -88,6 +89,31 @@ pub(super) fn probe(_work: Work) {
         updated[_work as usize] += 1;
         counts.set(updated);
     });
+}
+
+/// Tests: the work probes taken on this thread (`probe`), and a reset.
+#[cfg(test)]
+pub(in crate::gpu::native_pass::clip::stamp) fn work_counts() -> [usize; 8] {
+    WORK.with(Cell::get)
+}
+
+#[cfg(test)]
+pub(in crate::gpu::native_pass::clip::stamp) fn reset_work() {
+    WORK.with(|counts| counts.set([0; 8]));
+}
+
+/// Tests: UE learns of a write it cannot name (what a later contended or unproven submission does).
+#[cfg(test)]
+pub(in crate::gpu::native_pass::clip::stamp) fn mark_unknown(epoch: u64) {
+    report_epoch(epoch).expect("an armed UE for the epoch").unknown();
+}
+
+/// Tests: runs `f` while another owner holds UE's ordered state, as a concurrent bind would.
+#[cfg(test)]
+pub(in crate::gpu::native_pass::clip::stamp) fn with_state_held<R>(epoch: u64, f: impl FnOnce() -> R) -> R {
+    let armed = report_epoch(epoch).expect("an armed UE for the epoch");
+    let _held = armed.state.lock();
+    f()
 }
 
 #[derive(Clone, Copy)]
@@ -761,13 +787,9 @@ impl SubmissionRecord {
         self.check(ordinal, site, stage, proofs).map(|_| ())
     }
 
-    fn check(
-        &self,
-        ordinal: u32,
-        site: Site,
-        stage: Use,
-        proofs: &impl Proofs,
-    ) -> Verdict<(Occurrence, Content)> {
+    /// What the submission's bind decided for one entry: its occurrence and content when it is bound,
+    /// otherwise the refusal it was given. Reads only; no proof is consulted.
+    fn entry_state(&self, ordinal: u32) -> Verdict<(Occurrence, Content)> {
         if !active(self.armed.epoch) {
             return Err(StampRefusal::Unapplied.into());
         }
@@ -783,8 +805,17 @@ impl SubmissionRecord {
         }
         let occurrence = *entry.occurrence.get().ok_or(Cause::Identity)?;
         let content = *entry.content.get().ok_or(Cause::Snapshot)?;
-        proofs.use_veto_at(occurrence, site, stage)?;
+        Ok((occurrence, content))
+    }
+
+    /// The use-time checks that need no draw: the entry's bind, its lease and the epoch's sticky flags.
+    pub(in crate::gpu) fn check_entry(&self, ordinal: u32, proofs: &impl Proofs) -> Verdict<()> {
+        let (_, content) = self.entry_state(ordinal)?;
         check_content(proofs, content)?;
+        self.flags()
+    }
+
+    fn flags(&self) -> Verdict<()> {
         if !active(self.armed.epoch) {
             return Err(StampRefusal::Unapplied.into());
         }
@@ -794,6 +825,20 @@ impl SubmissionRecord {
         if self.armed.unknown_writes.load(Acquire) {
             return Err(StampRefusal::WritesUnknown.into());
         }
+        Ok(())
+    }
+
+    fn check(
+        &self,
+        ordinal: u32,
+        site: Site,
+        stage: Use,
+        proofs: &impl Proofs,
+    ) -> Verdict<(Occurrence, Content)> {
+        let (occurrence, content) = self.entry_state(ordinal)?;
+        proofs.use_veto_at(occurrence, site, stage)?;
+        check_content(proofs, content)?;
+        self.flags()?;
         Ok((occurrence, content))
     }
 }

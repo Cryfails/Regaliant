@@ -104,7 +104,8 @@ macro_rules! refusals {
             pub(in crate::gpu) const ALL: &'static [StampRefusal] = &[$(Self::$variant,)*];
 
             pub(in crate::gpu) fn name(self) -> &'static str {
-                match self { $(Self::$variant => $name,)* }
+                let fixed = match self { $(Self::$variant => $name,)* };
+                self.named_name().unwrap_or(fixed)
             }
         }
     };
@@ -170,9 +171,36 @@ refusals! {
     PassUncommitted = "clip_stamp_pass_uncommitted",
     // The pass was still open when its command buffer was submitted.
     SpotPassUnclosed = "spot_pass_unclosed",
+    // A withdrawal by a name the pass owner gives (`StampRefusal::named`): the name is kept in `sw::GIVEN`.
+    Named0 = "clip_stamp_named_withdrawal",
+    Named1 = "clip_stamp_named_withdrawal",
+    Named2 = "clip_stamp_named_withdrawal",
+    Named3 = "clip_stamp_named_withdrawal",
+    Named4 = "clip_stamp_named_withdrawal",
+    Named5 = "clip_stamp_named_withdrawal",
+    Named6 = "clip_stamp_named_withdrawal",
+    Named7 = "clip_stamp_named_withdrawal",
+    Named8 = "clip_stamp_named_withdrawal",
+    Named9 = "clip_stamp_named_withdrawal",
+    Named10 = "clip_stamp_named_withdrawal",
+    Named11 = "clip_stamp_named_withdrawal",
+    Named12 = "clip_stamp_named_withdrawal",
+    Named13 = "clip_stamp_named_withdrawal",
+    Named14 = "clip_stamp_named_withdrawal",
+    Named15 = "clip_stamp_named_withdrawal",
 }
 
 impl StampRefusal {
+    /// The refusal that carries `name` through every use of a withdrawn pass: the fixed variant of that name, or one of
+    /// `NAMED` variants whose name is kept once, lock free. A full table refuses as `PassUncommitted` (still a refusal).
+    pub(in crate::gpu) fn named(name: &'static str) -> Self {
+        sw::intern(name).unwrap_or(Self::PassUncommitted)
+    }
+
+    fn named_name(self) -> Option<&'static str> {
+        sw::named_name((self as usize).checked_sub(Self::Named0 as usize)?)
+    }
+
     fn from_code(code: u32) -> Option<Self> {
         code.checked_sub(1).and_then(|index| Self::ALL.get(index as usize).copied())
     }
@@ -1548,13 +1576,15 @@ struct Fold {
     tail: Option<Arc<Stream>>,
     /// Per queue, the newest submission with a draw or dispatch that no later stream lists.
     unlisted: Option<Arc<[(u32, u64)]>>,
+    /// The last entry UE's seal gave a position (`ue::submit`): the next one follows it in game order.
+    ue_previous: Option<ue::Position>,
 }
 
 impl Fold {
     const fn new() -> Self {
         Self {
             val: Val::Unknown(StampRefusal::Unseeded), stack: Vec::new(), below: None, last: None, writes: Writes::new(),
-            unknown: false, ordinal: 0, tail: None, unlisted: None,
+            unknown: false, ordinal: 0, tail: None, unlisted: None, ue_previous: None,
         }
     }
 
@@ -1620,7 +1650,12 @@ pub(in crate::gpu) struct Prepared {
     compute: bool,
     queue: u32,
     sw: Option<(sw::Budget, Option<StampRefusal>)>,
+    /// UE's record checks for this submission (`ue::submit`): decided at apply, before SW folds the entries.
+    ue: RefCell<ue::submit::Ue>,
 }
+
+/// The sealed walks of a batch: each one's accepted ordinal, span and stamp cell.
+pub(in crate::gpu) type Walks<'a> = &'a dyn Fn(&mut dyn FnMut(u32, Range<u64>, &StampCell));
 
 struct EntryResult {
     map_gen: u64,
@@ -1680,7 +1715,7 @@ struct HookReceipt {
 
 pub(in crate::gpu) fn prepare(queue: u32, buffers: &[(u64, u32)]) -> Prepared {
     let epoch = EPOCH.load(Relaxed);
-    let none = Prepared { epoch: 0, entries: Vec::new(), compute: false, queue, sw: None };
+    let none = Prepared { epoch: 0, entries: Vec::new(), compute: false, queue, sw: None, ue: Default::default() };
     if epoch == 0 { return none; }
     let Some(table) = TABLE.get() else { return none; };
     let start = flightrec::now();
@@ -1695,7 +1730,8 @@ pub(in crate::gpu) fn prepare(queue: u32, buffers: &[(u64, u32)]) -> Prepared {
                 bump(PREPARE_TICKS, flightrec::now().saturating_sub(start));
             }
         }
-        return Prepared { epoch, entries, compute, queue, sw: Some((budget, suffix)) };
+        let ue = ue::submit::prepare(epoch, queue, buffers, entries.len());
+        return Prepared { epoch, entries, compute, queue, sw: Some((budget, suffix)), ue: RefCell::new(ue) };
     }
     if queue != crate::gpu::GFX {
         // A compute queue's packets are never folded. They still write memory, and a later graphics entry
@@ -1708,7 +1744,7 @@ pub(in crate::gpu) fn prepare(queue: u32, buffers: &[(u64, u32)]) -> Prepared {
         });
         bump(COMPUTE_ENTRIES, buffers.len() as u64);
         bump(COMPUTE_BLIND_TICKS, flightrec::now().saturating_sub(start));
-        return Prepared { epoch, entries, compute: true, queue, sw: None };
+        return Prepared { epoch, entries, compute: true, queue, sw: None, ue: Default::default() };
     }
     let entries = SCRATCH.with(|scratch| {
         let mut scratch = scratch.borrow_mut();
@@ -1728,7 +1764,7 @@ pub(in crate::gpu) fn prepare(queue: u32, buffers: &[(u64, u32)]) -> Prepared {
     bump(ENTRIES, buffers.len() as u64);
     bump(ENTRIES_REFUSED, entries.iter().filter(|entry| entry.outcome.is_err()).count() as u64);
     bump(PREPARE_TICKS, flightrec::now().saturating_sub(start));
-    Prepared { epoch, entries, compute: false, queue, sw: None }
+    Prepared { epoch, entries, compute: false, queue, sw: None, ue: Default::default() }
 }
 
 fn refuse(map_gen: u64, reason: StampRefusal) -> EntryResult {
@@ -2565,6 +2601,11 @@ fn fold_entries(fold: &mut Fold, sequence: u64, prepared: &Prepared) -> Vec<Reso
                 if entry.map_gen != map_now {
                     fold.lose(StampRefusal::Mapping);
                     None
+                } else if let Some(reason) = prepared.ue.borrow().refusal(index as u32) {
+                    // UE's record checks refused the entry SW folded: it is refused by UE's name, like any
+                    // refusal here, so no walk of it carries a value.
+                    fold.lose(reason);
+                    None
                 } else if unknown_before {
                     fold.lose(StampRefusal::WritesUnknown);
                     None
@@ -2654,12 +2695,17 @@ fn walk_stamp(resolved: &Resolved, span: &Range<u64>, facts: Option<reach::Pinne
         start, effects: effects.into_boxed_slice(), blocks: blocks.into_boxed_slice(),
         early: early.into_iter().map(|(at, word, _)| (at, word)).collect(), inside: inside.into_iter().map(|(at, word, _)| (at, word)).collect(),
         stream: resolved.stream.clone(), span: span.clone(), facts, oldest,
-        early_done: AtomicBool::new(false), inside_done: AtomicU32::new(0),
+        early_done: AtomicBool::new(false), inside_done: AtomicU32::new(0), ue: None,
     }
 }
 
 /// Folds one accepted submission and hands each sealed walk its stamp.
 pub(in crate::gpu) fn apply(sequence: u64, prepared: &Prepared, batch: &crate::gpu::native_pass::packet::Batch) {
+    apply_walks(sequence, prepared, &|each| batch.for_each_walk(each));
+}
+
+/// `apply` over any list of sealed walks (the batch's, or a test's).
+pub(in crate::gpu) fn apply_walks(sequence: u64, prepared: &Prepared, walks: Walks) {
     // Stamp off: one relaxed load. (A submission prepared with it off but applied with it on is `admit`'s.)
     let epoch = EPOCH.load(Acquire);
     if epoch == 0 { return; }
@@ -2668,7 +2714,7 @@ pub(in crate::gpu) fn apply(sequence: u64, prepared: &Prepared, batch: &crate::g
         return;
     }
     if let Some((budget, suffix)) = prepared.sw {
-        sw::apply_bounded(sequence, prepared, batch, budget, suffix);
+        sw::apply_bounded(sequence, prepared, walks, budget, suffix);
         return;
     }
     if !sw::legacy() {
@@ -2691,7 +2737,7 @@ pub(in crate::gpu) fn apply(sequence: u64, prepared: &Prepared, batch: &crate::g
     bump(APPLY_TICKS, flightrec::now().saturating_sub(fold_start));
     bump(APPLIED, 1);
     let facts = reach::pin();
-    batch.for_each_walk(|ordinal, span, cell| {
+    walks(&mut |ordinal, span, cell| {
         if let Some(resolved) = resolved.get(ordinal as usize) {
             let stamp = walk_stamp(resolved, &span, facts.clone());
             let _ = cell.publish(ordinal, stamp, &mut || true);
@@ -2726,9 +2772,19 @@ pub(in crate::gpu) struct WalkStamp {
     early_done: AtomicBool,
     /// How many of `inside` the draws so far have passed.
     inside_done: AtomicU32,
+    /// UE's bind of this entry: every use asks UE again (`ue::submit::Bound`). Absent where UE did not run.
+    ue: Option<ue::submit::Bound>,
 }
 
 impl WalkStamp {
+    /// A use of this walk: UE's checks, when UE bound the entry. `draw`: the draw's packet address.
+    fn ue_use(&self, draw: Option<u64>, stage: ue::Use) -> Result<(), StampRefusal> {
+        match &self.ue {
+            Some(bound) => bound.check(draw, stage),
+            None => Ok(()),
+        }
+    }
+
     /// SW publishes a lease-backed region only after matching UE's ordered predecessor.
     /// Call after validating the lease and clearing the draw's wait veto.
     fn passed_gates(&self, draw: u64) -> sw::GatePasses {
@@ -2992,6 +3048,7 @@ impl StampCell {
         // The protected pre-issue callback is the only place that can discharge a dependency.
         if let Some(reason) = past.refusal() { return Err(reason); }
         self.verdict(self.checked.load(Acquire))?;
+        walk.ue_use(Some(draw), if worker { ue::Use::Worker } else { ue::Use::Main })?;
         if COUNTED { *gates = walk.passed_gates(draw); }
         let value = walk.value_at(draw);
         if let Val::Word(_, _, ordinal) = value { walk.reread(*ordinal, draw, worker)?; }
@@ -3016,6 +3073,7 @@ impl StampCell {
         self.verdict(self.checked.load(Acquire))?;
         // Final credit: every pass the walk rests on must be committed, and none withdrawn, right now.
         sw::check_credit(walk)?;
+        walk.ue_use(Some(draw), ue::Use::Credit)?;
         if let Some(stream) = &walk.stream {
             let failed = stream.failed.load(Acquire);
             if failed != u64::MAX && failed >> 8 <= draw {
@@ -3057,6 +3115,7 @@ impl StampCell {
         let epoch = EPOCH.load(Acquire);
         if check_writes_at_use(epoch).is_err() { return false; }
         let Some(walk) = self.walk.get() else { return false; };
+        if walk.ue_use(None, ue::Use::Admission).is_err() { return false; }
         let failed = walk.stream.as_ref().is_some_and(|stream| stream.failed.load(Acquire) >> 8 < walk.span.end);
         !failed && self.recheck() && std::iter::once(&walk.start).chain(walk.effects.iter().map(|(_, value)| value)).all(|value| {
             matches!(value, Val::Word(word, _, _) if word & BIT22 == 0 && ((word >> 26) & 3) as u8 == NATIVE_BITS)

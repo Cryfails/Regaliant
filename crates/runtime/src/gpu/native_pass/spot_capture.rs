@@ -1,7 +1,6 @@
 //! Producer evidence for one Spot light, before any command is consumed.
 use super::{BindTargets, Bounds, Memory, PassSlot, SPOT, dword, qword};
 use super::super::readers::{PacketHeader, StreamTable, TableRefusal};
-#[cfg(not(test))]
 use super::super::readers::{discard_row_stream, take_row_stream};
 use parking_lot::Mutex;
 use super::super::sw_feed;
@@ -1245,22 +1244,17 @@ fn indirect_multi_in(shard: &mut Shard, producer: u64) {
     }
 }
 
-/// 7B's row stream calls, armed Spot path only. Under test the calls are only logged (7B's records and counters are
-/// process-wide and other tests render them): take answers its switch-off refusal, discard does nothing.
+/// 7B's row stream calls, armed Spot path only. Under test each call is also logged (for the tests that check which
+/// calls the guard made), then runs for real.
 fn stream_take(producer: u64, encoder: u64, owner: u64, slot: u64, row: u64, part: u64) -> Result<StreamTable, TableRefusal> {
     #[cfg(test)]
-    {
-        STREAM_CALLS.with(|calls| calls.borrow_mut().push(StreamCall::Take([producer, encoder, owner, slot, row, part])));
-        Err(TableRefusal::StateUnread)
-    }
-    #[cfg(not(test))]
+    STREAM_CALLS.with(|calls| calls.borrow_mut().push(StreamCall::Take([producer, encoder, owner, slot, row, part])));
     take_row_stream(producer, encoder, owner, slot, row, part)
 }
 
 fn stream_discard(producer: u64) {
     #[cfg(test)]
     STREAM_CALLS.with(|calls| calls.borrow_mut().push(StreamCall::Discard(producer)));
-    #[cfg(not(test))]
     discard_row_stream(producer);
 }
 

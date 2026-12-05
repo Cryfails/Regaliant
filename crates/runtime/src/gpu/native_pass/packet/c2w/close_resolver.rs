@@ -9,7 +9,7 @@
 //! resolver does not hand over. An answer is refused `slot_placement_walk_unwired` (never used unplaced); today R-RES
 //! answers nothing (it refuses `rres_native_source_missing` for every valid input), so it never comes up.
 //!
-//! `available` is the bind-time check (cost fix): a static unavailability of the resolver (no native source) refuses
+//! `available()` is the bind-time check (cost fix): a static unavailability of the resolver (no native source) refuses
 //! at the bind, before the claim and before anything is suppressed, instead of after the whole interval ran
 //! suppressed and was replayed. The close still re-checks every call (strict).
 #![allow(dead_code)]
@@ -19,23 +19,22 @@ use rdna::translate::ResSpec;
 use super::whole::CloseResolver;
 use crate::gpu::exec::rres::{Placement, PlacementWalk};
 use crate::gpu::native_pass::direct::{
-    bindings::{Descriptor, INFO_DWORDS},
+    bindings::{Descriptor, GuestWords, INFO_DWORDS},
     depth_slots::{ResolveRefusal, SlotResolver},
     derive::Index,
     plan::LoweredResource,
     walk::IndexBinding,
 };
+use crate::gpu::native_pass::rres_slot::{IndexArgs, PassBytes};
 
 /// An answer R-RES gave that this close cannot commit (no placement walk to commit it with).
 pub(in crate::gpu) const WALK_UNWIRED: &str = "slot_placement_walk_unwired";
 
 /// What the close needs of R-RES's resolver. Every refusal is a name R-RES gave.
 pub(in crate::gpu) trait NativeSlots {
-    fn resolve_index(&mut self, index: Index) -> Result<IndexBinding, &'static str>;
+    fn resolve_index(&mut self, index: Index, args: Option<IndexArgs>) -> Result<IndexBinding, &'static str>;
     fn resolve_resource(&mut self, resource: &LoweredResource, spec: &ResSpec, pixel: bool, raw: &[u32])
         -> Result<(Descriptor, [u32; INFO_DWORDS]), &'static str>;
-    /// A static unavailability: the name every call refuses under, whatever the pass. Pure and cheap (no allocation).
-    fn available(&self) -> Result<(), &'static str>;
 }
 
 /// The close's resolver over R-RES's.
@@ -46,13 +45,12 @@ pub(in crate::gpu) struct CloseSlots<N> {
 impl<N: NativeSlots> CloseSlots<N> {
     pub(in crate::gpu) fn new(native: N) -> Self { Self { native } }
 
-    /// The bind-time check: `Err` is the name every call of this resolver would refuse under.
-    pub(in crate::gpu) fn available(&self) -> Result<(), ResolveRefusal> { self.native.available().map_err(ResolveRefusal) }
 }
 
 impl<N: NativeSlots> SlotResolver for CloseSlots<N> {
     fn index(&mut self, index: Index) -> Result<IndexBinding, ResolveRefusal> {
-        self.native.resolve_index(index).map_err(ResolveRefusal).and(Err(ResolveRefusal(WALK_UNWIRED)))
+        // The lowering's `SlotResolver::index` carries no indirect record, so there are no `IndexArgs`.
+        self.native.resolve_index(index, None).map_err(ResolveRefusal).and(Err(ResolveRefusal(WALK_UNWIRED)))
     }
 
     fn resource(&mut self, resource: &LoweredResource, spec: &ResSpec, pixel: bool, raw: &[u32])
@@ -67,8 +65,14 @@ impl<N: NativeSlots> CloseResolver for CloseSlots<N> {
     fn finish(self) -> Option<(PlacementWalk, Vec<Placement>)> { None }
 }
 
-/// The resolver production runs: R-RES's `RresSlots`.
-pub(in crate::gpu) fn native() -> CloseSlots<super::rres_native::Slots> { CloseSlots::new(super::rres_native::Slots::new()) }
+/// The bind-time check: `Err` is the name every call of the production resolver would refuse under. It builds no arena
+/// and reads no guest memory.
+pub(in crate::gpu) fn available() -> Result<(), ResolveRefusal> { super::rres_native::available().map_err(ResolveRefusal) }
+
+/// The resolver production runs: R-RES's `RresSlots`, over the walk's arena and guest reader.
+pub(in crate::gpu) fn native<'a>(bytes: &'a mut dyn PassBytes, mem: &'a mut dyn GuestWords) -> CloseSlots<super::rres_native::Slots<'a>> {
+    CloseSlots::new(super::rres_native::Slots::new(bytes, mem))
+}
 
 /// A resolver that refuses every call by name and places nothing (a test's stand-in for "no resolver").
 #[cfg(test)]
@@ -100,19 +104,16 @@ mod tests {
     struct Script {
         index: Result<(), &'static str>,
         resource: Result<(), &'static str>,
-        available: Result<(), &'static str>,
     }
 
     impl NativeSlots for Script {
-        fn resolve_index(&mut self, _: Index) -> Result<IndexBinding, &'static str> {
+        fn resolve_index(&mut self, _: Index, _: Option<IndexArgs>) -> Result<IndexBinding, &'static str> {
             self.index.map(|()| IndexBinding { buffer: ash::vk::Buffer::null(), offset: 0, format: ash::vk::IndexType::UINT16 })
         }
 
         fn resolve_resource(&mut self, _: &LoweredResource, _: &ResSpec, _: bool, _: &[u32]) -> Result<(Descriptor, [u32; INFO_DWORDS]), &'static str> {
             self.resource.map(|()| (Descriptor::Sgpr(0), [0; INFO_DWORDS]))
         }
-
-        fn available(&self) -> Result<(), &'static str> { self.available }
     }
 
     fn resource() -> LoweredResource {
@@ -126,7 +127,7 @@ mod tests {
     fn rres_refusals_pass_through_under_their_own_names() {
         let spec = ResSpec::Buffer { format: 4, dst_sel: 0xfac };
         for name in ["rres_native_source_missing", "rres_index_width", "rres_buffer_unsized", "rres_pixel_words_unread"] {
-            let mut slots = CloseSlots::new(Script { index: Err(name), resource: Err(name), available: Ok(()) });
+            let mut slots = CloseSlots::new(Script { index: Err(name), resource: Err(name) });
             assert_eq!(slots.index(INDEX).err(), Some(ResolveRefusal(name)));
             for pixel in [false, true] {
                 assert_eq!(slots.resource(&resource(), &spec, pixel, &[0; 4]).err(), Some(ResolveRefusal(name)));
@@ -137,7 +138,7 @@ mod tests {
     #[test]
     fn an_answer_is_refused_unplaced_and_nothing_is_committed() {
         let spec = ResSpec::Buffer { format: 4, dst_sel: 0xfac };
-        let mut slots = CloseSlots::new(Script { index: Ok(()), resource: Ok(()), available: Ok(()) });
+        let mut slots = CloseSlots::new(Script { index: Ok(()), resource: Ok(()) });
         assert_eq!(slots.index(INDEX).err(), Some(ResolveRefusal(WALK_UNWIRED)));
         assert_eq!(slots.resource(&resource(), &spec, false, &[0; 4]).err(), Some(ResolveRefusal(WALK_UNWIRED)));
         assert!(slots.finish().is_none(), "nothing placed: no commit");
@@ -145,9 +146,7 @@ mod tests {
 
     #[test]
     fn available_reports_the_static_state_by_the_resolvers_name() {
-        let slots = CloseSlots::new(Script { index: Ok(()), resource: Ok(()), available: Err("rres_native_source_missing") });
-        assert_eq!(slots.available(), Err(ResolveRefusal("rres_native_source_missing")));
-        assert_eq!(CloseSlots::new(Script { index: Ok(()), resource: Ok(()), available: Ok(()) }).available(), Ok(()));
+        assert_eq!(available(), Err(ResolveRefusal("rres_native_source_missing")));
     }
 
     #[test]

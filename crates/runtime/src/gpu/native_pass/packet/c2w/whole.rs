@@ -105,6 +105,20 @@ fn reset_counts() {
     SLICES.lock().clear();
 }
 
+/// The counters and the slice list are process-wide: every test that reads them, or renders their rows, takes this lock
+/// (the whole.rs tests through `gate`, the c2w.rs row tests through `quiet`), so they run one at a time.
+#[cfg(test)]
+pub(in crate::gpu) static WHOLE_TEST: Mutex<()> = Mutex::new(());
+
+/// The lock, with the counters and the slice list empty: a test that compares the whole `render` output starts here, so
+/// no earlier test's counts show up as a `WHOLE_SPOT` row.
+#[cfg(test)]
+pub(in crate::gpu) fn quiet() -> parking_lot::MutexGuard<'static, ()> {
+    let guard = WHOLE_TEST.lock();
+    reset_counts();
+    guard
+}
+
 /// One published pass's depth image, for the picture check's row (`NPASS SPOT_DEPTH`). Plain words only.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Slice {
@@ -935,9 +949,12 @@ fn to_handback(rec: prep::PassRecord<(), ()>, hold: BackingHold, target: ProvenT
 /// The close's one walk in the executor: `resolve` runs with the resolver, the settle source of this executor, a fresh
 /// guest reader and the live store; then what the resolver placed is committed once, `slot_commit_<refusal>` on a
 /// refusal (the walk's batch, mapping or backing moved).
-fn close_walk<R: CloseResolver>(
-    exec: &mut Exec, mut resolver: R, resolve: &mut dyn FnMut(SlotClose<'_>) -> Result<(), &'static str>,
-) -> Result<(), &'static str> {
+fn close_walk(exec: &mut Exec, resolve: &mut dyn FnMut(SlotClose<'_>) -> Result<(), &'static str>) -> Result<(), &'static str> {
+    let mut arena = exec.rres_arena()?;
+    // The resolver reads the guest through its own reader: the same mapping generation as the walk's, taken at the same
+    // moment (a generation that moved between the two refuses `rres_copy_generation`).
+    let mut resolver_guest = crate::gpu::native_pass::direct::bindings::Guest::new();
+    let mut resolver = super::close_resolver::native(&mut arena, &mut resolver_guest);
     {
         let mut guest = crate::gpu::native_pass::direct::bindings::Guest::new();
         let mut settle = crate::gpu::native_pass::rres_settle::RresSettle::with_span(exec.settle_source(), crate::gpu::exec::settled::Span::Unread);
@@ -975,11 +992,12 @@ impl Backend for Exec {
         }
     }
     fn hazards(&self, sampled: &[(Tsharp, u64)], keys: &mut Vec<ImageKey>) -> Result<(), PassRefusal> { self.pass_close_hazards_sampled(sampled, keys) }
-    fn slots_available(&self) -> Result<(), &'static str> { super::close_resolver::native().available().map_err(|refusal| refusal.0) }
+    fn slots_available(&self) -> Result<(), &'static str> { super::close_resolver::available().map_err(|refusal| refusal.0) }
     fn slot_walk(&mut self, resolve: &mut dyn FnMut(SlotClose<'_>) -> Result<(), &'static str>) -> Result<(), &'static str> {
-        // R-RES's resolver (`RresSlots`, behind `CloseSlots`): its names pass through. Today it has no native source and
-        // refuses `rres_native_source_missing` for every input that passes its own checks.
-        close_walk(self, super::close_resolver::native(), resolve)
+        // R-RES's resolver (`RresSlots`, behind `CloseSlots`) over this pass's upload arena and a guest reader: its names
+        // pass through, and so does the arena's own refusal. Today it answers no index (the close has no indirect
+        // record) and no image or sampler, so every call refuses by name.
+        close_walk(self, resolve)
     }
     fn stage_sgpr(&mut self, words: &[u32]) -> Result<Uploaded, &'static str> { self.stage_c2w_sgpr(words).map_err(|why| why.name()) }
     fn draw_end(&self) -> Option<(u64, u64)> { Some(self.pass_draw_end()) }
@@ -1152,9 +1170,6 @@ mod tests {
         fn settle_epoch(&mut self) -> SettleEpoch { SettleEpoch::new(1) }
         fn settled(&mut self, _: &ReadLog, _: SpanKind, _: &SettleEpoch) -> Settled { Settled::Proven }
     }
-
-    /// The counters and the slice list are process-wide: the tests that read them run one at a time.
-    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
     const BASE: u64 = 0x1000;
     const REG: u16 = 0x10;
@@ -1432,7 +1447,7 @@ mod tests {
     }
 
     fn gate() -> parking_lot::MutexGuard<'static, ()> {
-        let guard = ONE_AT_A_TIME.lock();
+        let guard = WHOLE_TEST.lock();
         reset_counts();
         let _ = sw_feed::log::take();
         CLOSES.with_borrow_mut(Vec::clear);

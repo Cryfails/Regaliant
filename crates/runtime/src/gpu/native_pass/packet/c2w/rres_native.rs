@@ -1,40 +1,72 @@
-//! R-RES's `RresSlots` as the close's `NativeSlots`: names pass through unchanged. Nothing is placed from the fe2
-//! mirror or the old image cache; `RresSlots` refuses `rres_native_source_missing` for every input that passes its own
-//! checks, and this adapter adds nothing.
+//! R-RES's `RresSlots` as the close's `NativeSlots`: names pass through unchanged. The resolver borrows the pass's
+//! upload arena (`PassBytes`) and a guest reader (`GuestWords`) for the one walk; it holds no walk, executor or cache
+//! handle. Nothing is placed from the fe2 mirror or the old image cache.
+//!
+//! The close's `SlotResolver` calls carry no indirect record, so an index is resolved with no `IndexArgs` and refuses
+//! `rres_index_args_unread`. An image or sampler refuses `rres_native_source_missing`. Every answer `CloseSlots` gets is
+//! refused `slot_placement_walk_unwired` (see `close_resolver`), so no `finish`/`Closing::commit` runs here: the close
+//! has no write set to give `finish` and no walk to commit.
 #![allow(dead_code)]
 
 use rdna::translate::ResSpec;
 
 use super::close_resolver::NativeSlots;
-use crate::gpu::native_pass::direct::{bindings::{Descriptor, INFO_DWORDS}, derive::Index, plan::LoweredResource, walk::IndexBinding};
-use crate::gpu::native_pass::rres_slot::{self, RresSlots};
+use crate::gpu::native_pass::direct::{
+    bindings::{Descriptor, GuestWords, INFO_DWORDS},
+    derive::Index,
+    plan::{Kind, LoweredResource},
+    walk::IndexBinding,
+};
+use crate::gpu::native_pass::rres_slot::{self, IndexArgs, PassBytes, RresSlots, SlotRefusal};
+use crate::gpu::forward::PacketWord;
+use crate::mem::GuestCopyError;
 
-pub(in crate::gpu) struct Slots(RresSlots);
+pub(in crate::gpu) struct Slots<'a>(RresSlots<'a>);
 
-impl Slots {
-    pub(in crate::gpu) fn new() -> Self { Self(RresSlots::new()) }
+impl<'a> Slots<'a> {
+    pub(in crate::gpu) fn new(bytes: &'a mut dyn PassBytes, mem: &'a mut dyn GuestWords) -> Self { Self(RresSlots::new(bytes, mem)) }
 }
 
-/// An input that passes `RresSlots`' own checks: a 2-byte index of one element at a 2-byte aligned base. It reaches the
-/// native source, so its answer is the resolver's static state.
-const PROBE: Index = Index { base: 2, count: 1, width: 2 };
-
-impl NativeSlots for Slots {
-    fn resolve_index(&mut self, index: Index) -> Result<IndexBinding, &'static str> { self.0.resolve_index(index).map_err(|refusal| refusal.0) }
+impl NativeSlots for Slots<'_> {
+    fn resolve_index(&mut self, index: Index, args: Option<IndexArgs>) -> Result<IndexBinding, &'static str> {
+        self.0.resolve_index(index, args).map_err(|refusal| refusal.0)
+    }
 
     fn resolve_resource(&mut self, resource: &LoweredResource, spec: &ResSpec, pixel: bool, raw: &[u32])
         -> Result<(Descriptor, [u32; INFO_DWORDS]), &'static str>
     {
         self.0.resolve_resource(resource, Some(spec), pixel, raw).map_err(|refusal| refusal.0)
     }
+}
 
-    /// The static missing-source state: the probe reaches the native source, and refuses `rres_native_source_missing`
-    /// while there is none. (A fresh resolver each time: it is empty, so no allocation.)
-    fn available(&self) -> Result<(), &'static str> {
-        match RresSlots::new().resolve_index(PROBE) {
-            Err(refusal) if refusal.0 == rres_slot::NATIVE_SOURCE_MISSING => Err(rres_slot::NATIVE_SOURCE_MISSING),
-            _ => Ok(()),
-        }
+/// A resolver with no arena and no memory: it only gets as far as the checks that need neither.
+struct Nothing;
+
+impl PassBytes for Nothing {
+    fn reserve(&mut self, _: u64, _: u64) -> Result<(u64, &mut [u8]), SlotRefusal> { Err(SlotRefusal("rres_arena_unbuilt")) }
+    fn bytes(&self, _: u64, _: u64) -> Option<&[u8]> { None }
+    fn buffer(&self) -> ash::vk::Buffer { ash::vk::Buffer::null() }
+    fn storage_align(&self) -> u64 { 0 }
+    fn max_storage_range(&self) -> u64 { 0 }
+}
+
+impl GuestWords for Nothing {
+    fn copy(&mut self, _: u64, _: &mut [u8]) -> Result<(), GuestCopyError> { Err(GuestCopyError::Fault) }
+    fn forwarded(&mut self, _: u64, _: u32) -> PacketWord { PacketWord::Unknown }
+}
+
+/// The static missing-source state (cost fix: refused at the bind, with nothing suppressed). A sampler passes every
+/// input check of `RresSlots` and then reaches the native source, so its answer is the resolver's own state: it refuses
+/// `rres_native_source_missing` while no image or sampler can be answered. It needs no arena and no guest memory.
+pub(in crate::gpu) fn available() -> Result<(), &'static str> {
+    let sampler = LoweredResource {
+        kind: Kind::Sampler { compare: false }, resource: 0, binding: 0, info_dst: 0, written: false, global: None,
+        words: Box::new([]), descriptor: Box::new([]),
+    };
+    let (mut bytes, mut mem) = (Nothing, Nothing);
+    match RresSlots::new(&mut bytes, &mut mem).resolve_resource(&sampler, Some(&ResSpec::Sampler), false, &[0; 4]) {
+        Err(refusal) if refusal.0 == rres_slot::NATIVE_SOURCE_MISSING => Err(rres_slot::NATIVE_SOURCE_MISSING),
+        _ => Ok(()),
     }
 }
 
@@ -42,13 +74,54 @@ impl NativeSlots for Slots {
 mod tests {
     use super::*;
 
+    /// A Vec-backed arena and a pattern memory: enough to reach every refusal the adapter passes through.
+    struct Arena { mem: Vec<u8>, used: u64 }
+
+    impl PassBytes for Arena {
+        fn reserve(&mut self, len: u64, align: u64) -> Result<(u64, &mut [u8]), SlotRefusal> {
+            let start = self.used.next_multiple_of(align.max(1));
+            let end = start + len;
+            if end > self.mem.len() as u64 { return Err(SlotRefusal("rres_arena_full")); }
+            self.used = end;
+            Ok((start, &mut self.mem[start as usize..end as usize]))
+        }
+        fn bytes(&self, offset: u64, len: u64) -> Option<&[u8]> { self.mem.get(offset as usize..(offset + len) as usize) }
+        fn buffer(&self) -> ash::vk::Buffer { ash::vk::Buffer::null() }
+        fn storage_align(&self) -> u64 { 16 }
+        fn max_storage_range(&self) -> u64 { 1 << 20 }
+    }
+
+    struct Memory;
+
+    impl GuestWords for Memory {
+        fn copy(&mut self, address: u64, out: &mut [u8]) -> Result<(), GuestCopyError> {
+            for (i, byte) in out.iter_mut().enumerate() { *byte = (address as u8).wrapping_add(i as u8); }
+            Ok(())
+        }
+        fn forwarded(&mut self, _: u64, _: u32) -> PacketWord { PacketWord::Unknown }
+    }
+
     #[test]
     fn the_static_missing_source_is_unavailable_by_rress_name_and_inputs_keep_their_names() {
-        assert_eq!(Slots::new().available(), Err("rres_native_source_missing"));
+        assert_eq!(available(), Err("rres_native_source_missing"));
+        let (mut arena, mut memory) = (Arena { mem: vec![0; 4096], used: 0 }, Memory);
+        let mut slots = Slots::new(&mut arena, &mut memory);
         // A bad input is refused by R-RES's own check name, through the adapter.
         let bad = Index { base: 0x1000, count: 3, width: 8 };
-        assert_eq!(Slots::new().resolve_index(bad).err(), Some("rres_index_width"));
+        assert_eq!(slots.resolve_index(bad, None).err(), Some("rres_index_width"));
+        // The close has no indirect record: a valid index refuses by name, before anything is copied.
         let good = Index { base: 0x1000, count: 3, width: 4 };
-        assert_eq!(Slots::new().resolve_index(good).err(), Some("rres_native_source_missing"));
+        assert_eq!(slots.resolve_index(good, None).err(), Some("rres_index_args_unread"));
+        assert_eq!(arena.used, 0);
+    }
+
+    #[test]
+    fn an_index_with_its_args_is_answered_from_the_arena() {
+        let (mut arena, mut memory) = (Arena { mem: vec![0; 4096], used: 0 }, Memory);
+        let mut slots = Slots::new(&mut arena, &mut memory);
+        let good = Index { base: 0x4_0000_1000, count: 3, width: 4 };
+        let args = Some(IndexArgs { first: 0, count: 3 });
+        assert!(slots.resolve_index(good, args).is_ok());
+        assert_eq!(arena.used, 12);
     }
 }

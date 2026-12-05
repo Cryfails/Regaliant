@@ -2792,6 +2792,7 @@ mod tests {
 
     #[test]
     fn native_cost_row_is_absent_when_no_native_route_is_armed() {
+        let _quiet = super::whole::quiet();
         let render_as = |mode| {
             let score = c3::Score::new(1, mode);
             score.fold(&two_part_local());
@@ -4504,6 +4505,7 @@ mod tests {
 
     #[test]
     fn off_rows_match_c2w_32() {
+        let _quiet = super::whole::quiet();
         let mut out = String::new();
         for (label, mode) in [("N", c3::Mode::Native), ("F", c3::Mode::DepthWritesOff)] {
             let score = c3::Score::new(1, mode);

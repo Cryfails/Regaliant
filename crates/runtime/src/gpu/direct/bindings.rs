@@ -10,7 +10,7 @@ use super::part::Refusal;
 use super::plan::{LoweredStage, PtrRef, SgprIface};
 use super::record::{NotOwned, ROOT_SLOTS, RootSlot, StateRun, View};
 use super::shaders::GraphicsShaders;
-use crate::gpu::forward::PacketWord;
+use crate::gpu::forward::{LocalCause, PacketWord};
 use crate::mem::GuestCopyError;
 
 pub const MAX_PUSH: usize = 64;
@@ -418,6 +418,11 @@ pub trait GuestWords {
     /// What the forward layer says about the dword at `address` whose guest value is `guest`.
     /// `Unknown` when forwarding cannot serve on this thread.
     fn forwarded(&mut self, address: u64, guest: u32) -> PacketWord;
+    /// `forwarded`, with the cause of an `Unknown` that came from the thread's local copy, when the
+    /// answer can name one (a measuring tool's; the default names none).
+    fn forwarded_cause(&mut self, address: u64, guest: u32) -> (PacketWord, Option<LocalCause>) {
+        (self.forwarded(address, guest), None)
+    }
 }
 
 /// The game's memory and the forward layer's read-only view, for one part open: one mapping
@@ -444,6 +449,10 @@ impl GuestWords for Guest {
 
     fn forwarded(&mut self, address: u64, guest: u32) -> PacketWord {
         crate::gpu::forward::packet_word(address, guest)
+    }
+
+    fn forwarded_cause(&mut self, address: u64, guest: u32) -> (PacketWord, Option<LocalCause>) {
+        crate::gpu::forward::packet_word_cause(address, guest)
     }
 }
 
@@ -932,6 +941,8 @@ pub(in crate::gpu::native_pass::direct) mod tests {
         pub forward: HashMap<u64, Forward>,
         /// Every word is `Unknown` to the forward layer.
         pub all_unknown: bool,
+        /// The cause an all-unknown answer names (a stand-in for the thread's local copy).
+        pub unknown_cause: Option<LocalCause>,
         /// Ask the real forward layer, which on this thread cannot serve.
         pub real_forward: bool,
         pub copies: usize,
@@ -986,6 +997,12 @@ pub(in crate::gpu::native_pass::direct) mod tests {
                 Some(Forward::Unknown) => PacketWord::Unknown,
                 None => PacketWord::Uncovered,
             }
+        }
+
+        fn forwarded_cause(&mut self, address: u64, guest: u32) -> (PacketWord, Option<LocalCause>) {
+            let word = self.forwarded(address, guest);
+            let cause = if matches!(word, PacketWord::Unknown) { self.unknown_cause } else { None };
+            (word, cause)
         }
     }
 

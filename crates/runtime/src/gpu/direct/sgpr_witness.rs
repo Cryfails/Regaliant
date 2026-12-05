@@ -37,7 +37,7 @@ use parking_lot::Mutex;
 use super::bindings::{Cx, Guest, GuestWords, PartWords, StageEval, Tally, UserWords, evaluate_stage};
 use super::part::Refusal;
 use super::plan::{LoweredStage, PtrRef, Src};
-use crate::gpu::forward::{PacketState, PacketWord, RecordsAhead, records_ahead_here};
+use crate::gpu::forward::{LocalCause, PacketState, PacketWord, RecordsAhead, records_ahead_here};
 use crate::mem::GuestCopyError;
 
 static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -281,11 +281,14 @@ struct FillGuest<'a> {
     ahead: Option<RecordsAhead>,
     /// The last copy that failed, if the copy just before the refusal did.
     bad: Option<Bad>,
+    /// Why the last forwarded-word question answered `Unknown` from the thread's local copy, named by the
+    /// call that refused (the one before a `bind_overlay` refusal).
+    cause: Option<LocalCause>,
 }
 
 impl<'a> FillGuest<'a> {
     fn new(fill: Fill<'a>, live: &'a mut dyn GuestWords, forward_now: fn() -> u64) -> Self {
-        Self { fill, live, forward_now, moved: false, forward_moved: false, ahead: None, bad: None }
+        Self { fill, live, forward_now, moved: false, forward_moved: false, ahead: None, bad: None, cause: None }
     }
 
     /// The copy asked for bytes the fill never read: refused, and named.
@@ -357,9 +360,12 @@ impl GuestWords for FillGuest<'_> {
     fn forwarded(&mut self, address: u64, guest: u32) -> PacketWord {
         if (self.forward_now)() != self.fill.fwd_gen {
             self.forward_moved = true;
+            self.cause = None;
             return PacketWord::Unknown;
         }
-        self.live.forwarded(address, guest)
+        let (word, cause) = self.live.forwarded_cause(address, guest);
+        self.cause = cause;
+        word
     }
 }
 
@@ -396,14 +402,16 @@ fn user_words(count: u8, old: &[u32]) -> Option<UserWords> {
 
 /// Why a read refused as `bind_overlay`: a word the forward layer covers (native refuses it until the
 /// C1 approval, `WORDS_FORWARD_APPROVED`), else the thread condition that made `packet_word` answer
-/// `Unknown` (`forward::packet_state`), else its local copy. Every one is still an unevaluated stage.
-fn overlay_reason(forwarded: u64, state: Option<PacketState>) -> &'static str {
+/// `Unknown` (`forward::packet_state`), else the cause its local copy gave (`LocalCause`: the copy is
+/// behind, borrowed, disagrees with the guest word, or the generation moved mid-call). Every one is still
+/// an unevaluated stage. `overlay_local_unnamed`: an `Unknown` that named no cause (a stand-in guest).
+fn overlay_reason(forwarded: u64, state: Option<PacketState>, cause: Option<LocalCause>) -> &'static str {
     match (forwarded, state) {
         (1.., _) => "overlay_covered",
         (0, Some(PacketState::Here)) => "overlay_unknown_here",
         (0, Some(PacketState::View)) => "overlay_unknown_view",
         (0, Some(PacketState::Held)) => "overlay_unknown_held",
-        (0, None) => "overlay_unknown_local",
+        (0, None) => cause.map_or("overlay_local_unnamed", LocalCause::reason),
     }
 }
 
@@ -431,7 +439,7 @@ fn witness_stage(
     };
     match result {
         Err(Refusal::BindOverlay) if mem.forward_moved => window.unevaluated("overlay_moved_since_fill"),
-        Err(Refusal::BindOverlay) => window.unevaluated(overlay_reason(tally.forwarded, crate::gpu::forward::packet_state())),
+        Err(Refusal::BindOverlay) => window.unevaluated(overlay_reason(tally.forwarded, crate::gpu::forward::packet_state(), mem.cause)),
         // A copy that failed names itself. None: the address was refused before any copy (not a multiple
         // of four, or past the end of the address space).
         Err(Refusal::BindRead) => match mem.bad.take() {
@@ -795,12 +803,18 @@ mod tests {
     #[test]
     fn a_bind_overlay_refusal_names_what_made_it() {
         use crate::gpu::forward::PacketState::{Held, Here, View};
-        assert_eq!(overlay_reason(2, Some(Here)), "overlay_covered", "a covered word first, whatever the thread says");
-        assert_eq!(overlay_reason(1, None), "overlay_covered");
+        assert_eq!(overlay_reason(2, Some(Here), None), "overlay_covered", "a covered word first, whatever the thread says");
+        assert_eq!(overlay_reason(1, None, Some(LocalCause::Stale)), "overlay_covered");
         assert_eq!(
-            [Some(Here), Some(View), Some(Held), None].map(|state| overlay_reason(0, state)),
-            ["overlay_unknown_here", "overlay_unknown_view", "overlay_unknown_held", "overlay_unknown_local"]
+            [Some(Here), Some(View), Some(Held)].map(|state| overlay_reason(0, state, Some(LocalCause::Stale))),
+            ["overlay_unknown_here", "overlay_unknown_view", "overlay_unknown_held"],
+            "a thread condition is named before the local copy's cause"
         );
+        assert_eq!(
+            [LocalCause::Stale, LocalCause::Borrowed, LocalCause::Disagrees, LocalCause::GenMoved].map(|cause| overlay_reason(0, None, Some(cause))),
+            ["overlay_local_stale", "overlay_local_borrowed", "overlay_local_disagrees", "overlay_local_gen_moved"]
+        );
+        assert_eq!(overlay_reason(0, None, None), "overlay_local_unnamed");
         // Through the evaluator: a covered word, and a word the forward layer cannot answer for (this test
         // thread is not the walk's, so the probe says `here`). Both are unevaluated stages, none compared.
         let stage = family::stage();
@@ -816,6 +830,35 @@ mod tests {
         witness(&mut window, 1, &stage, &old, &logged, &mut unknown);
         assert_eq!((window.stages, window.words, window.unevaluated), (2, 0, 2));
         assert_eq!(window.reasons, [("overlay_covered", 1), ("overlay_unknown_here", 1)]);
+    }
+
+    #[test]
+    fn each_local_entry_cause_is_named_by_the_call_that_refused() {
+        // The walk's own thread with nothing held: no thread condition, so the local copy's cause names it.
+        crate::gpu::forward::enable_here();
+        let stage = family::stage();
+        let mut control = family_memory();
+        let old = old_block(&mut control);
+        let logged = Logged::of(&mut control);
+        let causes = [LocalCause::Stale, LocalCause::Borrowed, LocalCause::Disagrees, LocalCause::GenMoved];
+        let mut window = Window::new();
+        for cause in causes {
+            let mut memory = family_memory();
+            memory.all_unknown = true;
+            memory.unknown_cause = Some(cause);
+            witness(&mut window, 1, &stage, &old, &logged, &mut memory);
+        }
+        assert_eq!((window.stages, window.words, window.unevaluated), (4, 0, 4));
+        assert_eq!(
+            window.reasons,
+            [("overlay_local_stale", 1), ("overlay_local_borrowed", 1), ("overlay_local_disagrees", 1), ("overlay_local_gen_moved", 1)]
+        );
+        // The cause is the refusing call's: a later answer that names none clears it.
+        let mut memory = family_memory();
+        let mut guest = FillGuest::new(logged.fill(), &mut memory, now);
+        guest.cause = Some(LocalCause::Stale);
+        assert!(matches!(guest.forwarded(0x30_0000, 0), PacketWord::Uncovered));
+        assert_eq!(guest.cause, None);
     }
 
     #[test]

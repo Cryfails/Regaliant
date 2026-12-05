@@ -1543,25 +1543,64 @@ pub fn overlay(addr: u64, out: &mut [u32]) {
 pub(in crate::gpu) enum PacketWord { Covered(u32), Uncovered, Unknown }
 
 pub(in crate::gpu) fn packet_word(address: u64, guest: u32) -> PacketWord {
+    packet_word_cause(address, guest).0
+}
+
+/// Why `packet_word` answered `Unknown` once the thread conditions (here, view, held) let it look at
+/// its local copy: named by the branch that refuses, in the same call that refuses.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::gpu) enum LocalCause {
+    /// The thread's cached copy is behind `GEN`.
+    Stale,
+    /// The cell holding the copy is borrowed.
+    Borrowed,
+    /// The address lies in an entry, but the guest word is neither the copied word nor an old or earlier one.
+    Disagrees,
+    /// `GEN` moved during the call.
+    GenMoved,
+}
+
+impl LocalCause {
+    /// The witness's reason name for it.
+    pub(in crate::gpu) const fn reason(self) -> &'static str {
+        match self {
+            LocalCause::Stale => "overlay_local_stale",
+            LocalCause::Borrowed => "overlay_local_borrowed",
+            LocalCause::Disagrees => "overlay_local_disagrees",
+            LocalCause::GenMoved => "overlay_local_gen_moved",
+        }
+    }
+}
+
+/// `packet_word`, with the cause of an `Unknown` that comes from the local copy (None for every other
+/// answer, and for the thread conditions, which `packet_state` names).
+pub(in crate::gpu) fn packet_word_cause(address: u64, guest: u32) -> (PacketWord, Option<LocalCause>) {
+    packet_word_cause_with(address, guest, || {})
+}
+
+/// `packet_word_cause`; `between` runs after the local copy was read and before the generation is read again.
+#[inline]
+fn packet_word_cause_with(address: u64, guest: u32, between: impl FnOnce()) -> (PacketWord, Option<LocalCause>) {
     if HERE.with(|here| here.get()) != 1 || VIEW_ON.with(|view| view.get())
         || HELD.with(|held| held.borrow().is_some())
-    { return PacketWord::Unknown; }
-    if COUNT.load(Ordering::Acquire) == 0 { return PacketWord::Uncovered; }
+    { return (PacketWord::Unknown, None); }
+    if COUNT.load(Ordering::Acquire) == 0 { return (PacketWord::Uncovered, None); }
     let snapshot = GEN.load(Ordering::Acquire);
     let result = LOCAL.with(|local| {
-        let Ok(local) = local.try_borrow() else { return PacketWord::Unknown; };
-        if local.0 != snapshot { return PacketWord::Unknown; }
+        let Ok(local) = local.try_borrow() else { return (PacketWord::Unknown, Some(LocalCause::Borrowed)); };
+        if local.0 != snapshot { return (PacketWord::Unknown, Some(LocalCause::Stale)); }
         for (base, bytes, words, before, earlier) in &local.1 {
             if *base <= address && address < base + bytes {
                 let index = ((address - base) / 4) as usize;
                 return if guest == words[index] || before_copy(before, earlier, index, guest) {
-                    PacketWord::Covered(words[index])
-                } else { PacketWord::Unknown };
+                    (PacketWord::Covered(words[index]), None)
+                } else { (PacketWord::Unknown, Some(LocalCause::Disagrees)) };
             }
         }
-        PacketWord::Uncovered
+        (PacketWord::Uncovered, None)
     });
-    if GEN.load(Ordering::Acquire) == snapshot { result } else { PacketWord::Unknown }
+    between();
+    if GEN.load(Ordering::Acquire) == snapshot || result.1.is_some() { result } else { (PacketWord::Unknown, Some(LocalCause::GenMoved)) }
 }
 
 /// Which of `packet_word`'s thread conditions makes it answer `Unknown`, for a measuring tool. It
@@ -2659,6 +2698,47 @@ mod foreign_tests {
 
     /// The entries are global: these tests run one at a time.
     static SERIAL: Mutex<()> = Mutex::new(());
+
+    /// The shared counters and this thread's copy, to show a probe changed nothing.
+    fn probe_state() -> (u64, usize, Vec<u64>, u64) {
+        (GEN.load(Ordering::SeqCst), COUNT.load(Ordering::SeqCst), STATS.iter().map(|s| s.load(Ordering::SeqCst)).collect(), LOCAL.with(|l| l.borrow().0))
+    }
+
+    #[test]
+    fn packet_word_names_the_local_cause_that_refuses_and_changes_nothing() {
+        let _s = SERIAL.lock();
+        HERE.with(|h| h.set(1));
+        set_entries(&[(0x1000, 16, 5)]);
+        LOCAL.with(|l| *l.borrow_mut() = (0, Vec::new(), (0, 0)));
+        let cause = |word: (PacketWord, Option<LocalCause>)| (matches!(word.0, PacketWord::Unknown), word.1);
+        // The thread's copy is behind GEN: stale, on the first call.
+        let before = probe_state();
+        assert_eq!(cause(packet_word_cause(0x1000, 7)), (true, Some(LocalCause::Stale)));
+        assert!(matches!(packet_word(0x1000, 7), PacketWord::Unknown));
+        assert_eq!(probe_state(), before, "naming the cause refreshes nothing and counts nothing");
+        // Refreshed: the copied word and the old word are covered, a third word disagrees, outside is uncovered.
+        with_local_span(|_, _| ());
+        let before = probe_state();
+        let covered = |word: (PacketWord, Option<LocalCause>)| match word { (PacketWord::Covered(w), None) => Some(w), _ => None };
+        assert_eq!(covered(packet_word_cause(0x1000, 7)), Some(7));
+        assert_eq!(covered(packet_word_cause(0x1004, 0)), Some(7));
+        assert_eq!(cause(packet_word_cause(0x1008, 99)), (true, Some(LocalCause::Disagrees)));
+        assert!(matches!(packet_word_cause(0x2000, 5), (PacketWord::Uncovered, None)));
+        assert_eq!(probe_state(), before, "a read of the refreshed copy changes nothing");
+        // A cell borrowed.
+        LOCAL.with(|l| {
+            let _held = l.borrow_mut();
+            assert_eq!(cause(packet_word_cause(0x1000, 7)), (true, Some(LocalCause::Borrowed)));
+        });
+        // GEN moves between the read and the re-check: named gen_moved. A refusal the copy already gave keeps its own cause.
+        assert_eq!(cause(packet_word_cause_with(0x1000, 7, || { GEN.fetch_add(1, Ordering::AcqRel); })), (true, Some(LocalCause::GenMoved)));
+        assert_eq!(cause(packet_word_cause_with(0x1000, 7, || { GEN.fetch_add(1, Ordering::AcqRel); })), (true, Some(LocalCause::Stale)));
+        // The thread conditions name no local cause.
+        HERE.with(|h| h.set(0));
+        assert_eq!(cause(packet_word_cause(0x1000, 7)), (true, None));
+        set_entries(&[]);
+        HERE.with(|h| h.set(0));
+    }
 
     fn set_entries(list: &[(u64, usize, u64)]) {
         let mut g = ENTRIES.write();

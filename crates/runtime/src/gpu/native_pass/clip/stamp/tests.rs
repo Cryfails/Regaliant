@@ -198,6 +198,20 @@ fn counter_7b28_unmapped_entry() {
 }
 
 #[test]
+fn ue_regression_off_index_reservations() {
+    rig(|rig| {
+        let cb = rig.cb(0);
+        let table = TABLE.get().unwrap();
+        let slot = table.probe(cb.cb).unwrap();
+        let before = table.by_base.iter().filter(|row| row[0].load(Relaxed) != 0).count();
+        stop();
+        let _ = table.index_base(cb.begin + 4, slot);
+        let after = table.by_base.iter().filter(|row| row[0].load(Relaxed) != 0).count();
+        assert_eq!(after, before, "off-state index reservation");
+    });
+}
+
+#[test]
 fn counter_7b28_reach_stages() {
     rig(|rig| {
         all_complete();
@@ -871,7 +885,17 @@ fn stamp_unmapped_entry_and_sequence_gap() {
         put32(draw, 0xc003_2500);
         let resolved = fold(1, &[(rig.base + 0x4800, 5)]);
         assert_eq!(cell(&resolved, 0, draw..draw + 20).at(draw), Err(StampRefusal::UnmappedEntry));
-        // A skipped sequence loses the state, a clear makes it known again.
+        // The refused entry's scan has no execution-content lease. Even a
+        // later direct SET cannot establish a value past its unknown writes.
+        let cb = rig.cb(0);
+        cb.clear();
+        cb.set(0x204, CLOSED);
+        let blocked = cb.draw();
+        let resolved = fold(2, &[cb.entry()]);
+        assert_eq!(whole(&cb, &resolved).at(blocked), Err(StampRefusal::WritesUnknown));
+        // Rearm to exercise sequence loss independently of that write refusal.
+        arm(E, true);
+        all_complete();
         let cb = rig.cb(0);
         cb.clear();
         cb.set(0x204, CLOSED);

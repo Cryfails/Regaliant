@@ -1987,6 +1987,9 @@ fn why_name(why: usize) -> String {
     }
 }
 
+/// RRES.30: command buffers the CP stopped reading part way (a bad header or a packet past its buffer).
+pub(in crate::gpu) static CP_ABANDONED: AtomicU64 = AtomicU64::new(0);
+
 impl Cp {
     /// One line (or a collapsed count) of the dump for the packet at `cur`.
     #[allow(clippy::too_many_arguments)]
@@ -3990,6 +3993,10 @@ impl Cp {
     /// starve classifier (`jobidle`).
     pub fn last_batch_seq(&self) -> u64 {
         self.exec.as_ref().map_or(0, |e| e.last_pushed_seq())
+    }
+
+    pub(in crate::gpu) fn exec_quiet(&self) -> bool {
+        self.exec.as_deref().is_none_or(super::exec::Exec::quiet)
     }
 
     /// Whether what this command processor records now may be recorded
@@ -9882,6 +9889,7 @@ impl Cp {
                         Self::observe_packet_disposition(cur, 1, h.into(), obs::U, obs::code::disposition::INVALID);
                     }
                     crate::error!("gpu[{}]: bad packet header {h:#010x} at {cur:#x}", self.name);
+                    CP_ABANDONED.fetch_add(1, Ordering::Relaxed);
                     break;
                 }
             }
@@ -9901,6 +9909,7 @@ impl Cp {
                     Self::observe_packet_disposition(cur, n + 1, h.into(), Self::observe_kind(opcode), obs::code::disposition::TRUNCATED);
                 }
                 crate::error!("gpu[{}]: packet {opcode:#x} at {cur:#x} overruns its buffer", self.name);
+                CP_ABANDONED.fetch_add(1, Ordering::Relaxed);
                 break;
             }
             if MARKED && matches!(opcode, op::INDIRECT_BUFFER | op::REWIND) {
@@ -10247,6 +10256,7 @@ impl Cp {
                     if self.stretch_open() {
                         match self.settle_held() {
                             Some(c) => {
+                                if self.main_gfx && c == cur { super::native_pass::oldcore::arm_same_packet_retry(cur); }
                                 cur = c;
                                 continue;
                             }
@@ -10453,7 +10463,7 @@ impl Cp {
         } else { None };
         if gate & super::native_pass::PACKET_WALKS != 0 && at < self.native_span.hi && self.native_span_skip(at, h, opcode == op::NOP && n >= 2 && p(0) == DS_MAGIC) { return Flow::Next; }
         let flow = if gate & super::native_pass::OLDCORE_WALKS != 0 {
-            super::native_pass::oldcore::packet(opcode, n, at, self.main_gfx, || self.packet_body(gate, opcode, h, at, n, p, a7, c2_end))
+            super::native_pass::oldcore::packet(opcode, n, at, self.main_gfx, || { let flow = self.packet_body(gate, opcode, h, at, n, p, a7, c2_end); super::native_pass::oldcore::note_stop(|| (self.exec.as_ref().filter(|e| e.stopped).map(|e| e.stop_why), self.stretch_open())); flow })
         } else { self.packet_body(gate, opcode, h, at, n, p, a7, c2_end) };
         if c2_end != 0 && c2_end != u64::MAX && let Some(exec) = &self.exec && exec.stopped {
             super::native_pass::packet::old_attempt_stopped();

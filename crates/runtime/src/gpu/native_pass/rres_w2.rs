@@ -170,20 +170,24 @@ const UNKNOWN: usize = OPERATIONS.len() - 1;
 pub(super) enum Site {
     CpIndirect, Stage, FwdOrder, Texture, Index, DepthGrowth, FastClear, ReserveFull, PartEnd,
     HomeWriteback, Other, Unknown,
+    /// RRES.29: the sync a caller makes to ask the settled query again (`settle_scope`). Not a read: its close is never settled.
+    SettleQuery,
 }
-const SITES: usize = 12;
+const SITES: usize = 13;
 const SITE_ALL: [Site; SITES] = [
     Site::CpIndirect, Site::Stage, Site::FwdOrder, Site::Texture, Site::Index, Site::DepthGrowth,
     Site::FastClear, Site::ReserveFull, Site::PartEnd, Site::HomeWriteback, Site::Other, Site::Unknown,
+    Site::SettleQuery,
 ];
 
 impl Site {
-    fn name(self) -> &'static str {
+    pub(super) fn name(self) -> &'static str {
         match self {
             Self::CpIndirect => "cp_indirect", Self::Stage => "stage", Self::FwdOrder => "fwd_order",
             Self::Texture => "texture", Self::Index => "index", Self::DepthGrowth => "depth_growth",
             Self::FastClear => "fast_clear", Self::ReserveFull => "reserve_full", Self::PartEnd => "part_end",
             Self::HomeWriteback => "home_writeback", Self::Other => "other", Self::Unknown => "unknown",
+            Self::SettleQuery => "settle_query",
         }
     }
 
@@ -229,30 +233,33 @@ impl Cause {
 
 // The flush in progress on this thread: a cause (SET) and whether the stage
 // reads are the fwd_order retry (FWD). Guards restore the previous value.
-const CAUSE_SET: u8 = 0x80;
-const CAUSE_FWD: u8 = 0x40;
-thread_local! { static CAUSE: Cell<u8> = const { Cell::new(0) }; }
+// (RRES.29: a third flag, SETTLE, a sync made to ask the settled query again; the cause widened to u16 for it.)
+const CAUSE_SET: u16 = 0x80;
+const CAUSE_FWD: u16 = 0x40;
+const CAUSE_SETTLE: u16 = 0x100;
+thread_local! { static CAUSE: Cell<u16> = const { Cell::new(0) }; }
 
-pub(in crate::gpu) struct CauseGuard(u8);
+pub(in crate::gpu) struct CauseGuard(u16);
 impl Drop for CauseGuard {
     fn drop(&mut self) { CAUSE.with(|cause| cause.set(self.0)); }
 }
 
 fn cause_now() -> Option<Cause> {
     let raw = CAUSE.with(Cell::get);
-    (raw & CAUSE_SET != 0).then_some(Cause(raw & 0x3f))
+    (raw & CAUSE_SET != 0).then_some(Cause((raw & 0x3f) as u8))
 }
 
 fn replace_cause(cause: Cause) -> CauseGuard {
     let previous = CAUSE.with(Cell::get);
-    CAUSE.with(|raw| raw.set(cause.0 | CAUSE_SET | (previous & CAUSE_FWD)));
+    CAUSE.with(|raw| raw.set(u16::from(cause.0) | CAUSE_SET | (previous & (CAUSE_FWD | CAUSE_SETTLE))));
     CauseGuard(previous)
 }
 
-pub(super) fn site_for(branch: Branch, why: usize, cp_ind: bool, fwd: bool) -> Site {
+pub(super) fn site_for(branch: Branch, why: usize, cp_ind: bool, fwd: bool, settle: bool) -> Site {
     use crate::gpu::exec::{SYNC_CP, SYNC_DRAW_INDICES, SYNC_DRAW_READS, SYNC_DRAW_TEXTURES};
     match why {
         SYNC_CP if cp_ind => Site::CpIndirect,
+        SYNC_DRAW_READS if settle => Site::SettleQuery,
         SYNC_DRAW_READS if fwd => Site::FwdOrder,
         SYNC_DRAW_READS => Site::Stage,
         SYNC_DRAW_TEXTURES => Site::Texture,
@@ -271,7 +278,7 @@ pub(in crate::gpu) fn read_sync_cause(
     let branch = Branch::from(branch);
     let fwd = CAUSE.with(Cell::get) & CAUSE_FWD != 0;
     let cp_ind = why == crate::gpu::exec::SYNC_CP && cp_ind();
-    Some(replace_cause(Cause::new(site_for(branch, why, cp_ind, fwd), branch)))
+    Some(replace_cause(Cause::new(site_for(branch, why, cp_ind, fwd, settle_now()), branch)))
 }
 
 /// Names a flush made for a stated reason. A cause already set (the own-writes
@@ -297,6 +304,31 @@ pub(in crate::gpu) fn fwd_scope() -> Option<CauseGuard> {
     let previous = CAUSE.with(Cell::get);
     CAUSE.with(|raw| raw.set(previous | CAUSE_FWD));
     Some(CauseGuard(previous))
+}
+
+/// A sync a caller makes to ask the settled query again (`Exec::settled`): `let _s = settle_scope(); exec.sync_for(full,
+/// SYNC_DRAW_READS);`. Its read sync is named `settle_query`; that close is not a read, so it is never settled and stays
+/// a move.
+#[inline]
+pub(in crate::gpu) fn settle_scope() -> Option<CauseGuard> {
+    if packet::w_epoch() == 0 { return None; }
+    Some(set_settle())
+}
+
+fn set_settle() -> CauseGuard {
+    let previous = CAUSE.with(Cell::get);
+    CAUSE.with(|raw| raw.set(previous | CAUSE_SETTLE));
+    CauseGuard(previous)
+}
+
+/// A settle scope is open on this thread.
+pub(super) fn settle_now() -> bool {
+    CAUSE.with(Cell::get) & CAUSE_SETTLE != 0
+}
+
+#[cfg(test)]
+pub(super) fn fixture_settle_scope() -> CauseGuard {
+    set_settle()
 }
 
 #[cfg(test)]

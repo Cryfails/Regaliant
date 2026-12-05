@@ -2193,8 +2193,24 @@ impl Invocation {
         let span = &spans[i];
         if span.accepted_ordinal != self.ordinal || span.walk.id.epoch != epoch
             || !span.accepted.contains(&at) || end > span.accepted.end || end > span.walk.bytes.end
-            || span.walk.mapping != MAP_GEN.load(Acquire) || span.walk.reset != OPEN_RESET.load(Acquire)
         {
+            return None;
+        }
+        let seen_gen = MAP_GEN.load(Acquire);
+        if span.walk.mapping != seen_gen {
+            if let Some(issues) = &span.walk.oldcore_issues
+                && issues.lookup_armed() && span.walk.reset == OPEN_RESET.load(Acquire)
+            {
+                let source = super::oldcore::LookupSource {
+                    submission: self.submitted.sequence,
+                    ordinal: self.ordinal,
+                    saved_gen: span.walk.mapping,
+                };
+                issues.note_map_refusal(at, source, seen_gen);
+            }
+            return None;
+        }
+        if span.walk.reset != OPEN_RESET.load(Acquire) {
             return None;
         }
         let issues = span.walk.oldcore_issues.as_ref()?;
@@ -2271,7 +2287,13 @@ impl Invocation {
 
 #[cfg(test)]
 pub(super) fn oldcore_fixture_origin(epoch: u64, at: u64, sample: usize, counters: std::sync::Arc<super::oldcore::Counters>) -> Invocation {
-    let bytes = at..at + 20;
+    oldcore_fixture_walk(epoch, &[at], sample, counters)
+}
+
+#[cfg(test)]
+pub(super) fn oldcore_fixture_walk(epoch: u64, addresses: &[u64], sample: usize, counters: std::sync::Arc<super::oldcore::Counters>) -> Invocation {
+    let at = addresses[0];
+    let bytes = at..addresses.last().unwrap() + 20;
     let span = Sealed {
         original_ordinal: 0, accepted_ordinal: 0, accepted: bytes.clone(), edited: false,
         writer_end: 0, digest: None,
@@ -2279,8 +2301,8 @@ pub(super) fn oldcore_fixture_origin(epoch: u64, at: u64, sample: usize, counter
             id: WalkId { epoch, producer: 2, activation: serial() },
             bytes, attempt: None, construction: None, predicted: None,
             reader_capture: false, reader_lifetime: None, sample: None, issues: Vec::new(),
-            oldcore_issues: Some(super::oldcore::Issues::new(epoch, sample, [at].into_iter(), counters)),
-            issues_full: false, members: 1, edited: false, data: DataRanges::default(), writer_start: 0,
+            oldcore_issues: Some(super::oldcore::Issues::new(epoch, sample, addresses.iter().copied(), counters)),
+            issues_full: false, members: addresses.len() as u64, edited: false, data: DataRanges::default(), writer_start: 0,
             mapping: MAP_GEN.load(Acquire), reset: OPEN_RESET.load(Acquire), fam2: None,
         },
     };

@@ -6695,8 +6695,26 @@ mod tests {
             (Branch::OwnWrites, SYNC_DRAW_INDICES, false, false, Site::Index),
             (Branch::OwnWrites, SYNC_CS_READS, false, false, Site::Other),
         ] {
-            assert_eq!(site_for(branch, why, ind, fwd), site, "{branch:?} {why} {ind} {fwd}");
+            assert_eq!(site_for(branch, why, ind, fwd, false), site, "{branch:?} {why} {ind} {fwd}");
         }
+        // RRES.29: a sync made under `settle_scope` for the draw's stage reads is `settle_query`; the other reads keep their sites.
+        assert!(!rres_w2::settle_now());
+        for (branch, why, fwd, site) in [
+            (Branch::OwnWrites, SYNC_DRAW_READS, false, Site::SettleQuery),
+            (Branch::HomeWriteback, SYNC_DRAW_READS, false, Site::SettleQuery),
+            (Branch::OwnWrites, SYNC_DRAW_READS, true, Site::SettleQuery),
+            (Branch::OwnWrites, SYNC_DRAW_TEXTURES, false, Site::Texture),
+            (Branch::OwnWrites, SYNC_DRAW_INDICES, false, Site::Index),
+        ] {
+            assert_eq!(site_for(branch, why, false, fwd, true), site, "settle {branch:?} {why} {fwd}");
+        }
+        assert!(!Site::SettleQuery.is_read(), "its close is never settled");
+        assert_eq!(Site::SettleQuery.name(), "settle_query");
+        {
+            let _scope = rres_w2::fixture_settle_scope();
+            assert!(rres_w2::settle_now());
+        }
+        assert!(!rres_w2::settle_now());
         for (why, site) in [("depth growth", Site::DepthGrowth), ("fast clear", Site::FastClear),
             ("overwritten image", Site::FastClear), ("image probe", Site::Other)] {
             assert_eq!(named_cause_site(why), site, "{why}");

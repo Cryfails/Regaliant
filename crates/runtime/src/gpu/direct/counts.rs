@@ -76,6 +76,21 @@ pub(in crate::gpu) fn legacy_key() {
     if D1_KEYS_ARMED.load(Relaxed) && KEY_SCOPE.get() != 0 { note_key(key::LEGACY); }
 }
 
+thread_local! {
+    static CLAIM_WITNESS: Cell<[u64; 2]> = const { Cell::new([0; 2]) };
+}
+
+/// A live register the native part's claim read as a refusing witness (C2W.27): one read, and one difference when `same` is false.
+/// The claim runs on the recorder's thread, which drains the cells after it (`take_claim_witness`).
+#[inline]
+pub(in crate::gpu) fn note_claim_witness(same: bool) {
+    let [reads, differs] = CLAIM_WITNESS.get();
+    CLAIM_WITNESS.set([reads + 1, differs + u64::from(!same)]);
+}
+
+/// This thread's claim witness reads and differences, drained.
+pub(in crate::gpu) fn take_claim_witness() -> [u64; 2] { CLAIM_WITNESS.take() }
+
 /// A native scope ended with the member issued.
 pub(in crate::gpu) fn note_native_scope() { NATIVE_SCOPES.set(NATIVE_SCOPES.get() + 1); }
 

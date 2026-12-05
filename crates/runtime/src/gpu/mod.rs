@@ -41,7 +41,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 315] = [
+    static ALL: [Tunable; 317] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -357,6 +357,8 @@ pub mod tune {
     Tunable { name: "native_observe_mask", env: "DS_NATIVE_OBSERVE_MASK", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "native_pass", env: "DS_NATIVE_PASS", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "native_pass_sample", env: "DS_NATIVE_PASS_SAMPLE", default: 8, value: AtomicU64::new(UNSET) },
+    Tunable { name: "settle_check", env: "DS_SETTLE_CHECK", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "rres_prefix", env: "DS_RRES_PREFIX", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -788,6 +790,19 @@ pub mod tune {
     #[inline]
     pub fn native_pass_sample() -> u64 {
         get(314)
+    }
+
+    /// `settle_check` (RRES.29, off by default): the settled query keeps each `Proven` answer with a hash of its words
+    /// and hashes them again once everything ordered before the part completed (`exec::settled`, row
+    /// `NPASS SETTLE_CHECK`); a change nothing explains is `missed`, which must read 0 on the scored boots. Live.
+    #[inline]
+    pub fn settle_check() -> u64 {
+        get(315)
+    }
+
+    /// Arms the submission prefix when the first guest queue is created.
+    pub(super) fn rres_prefix() -> bool {
+        get(316) == 1
     }
 
     pub(super) fn store_native_pass(value: u64) {
@@ -4249,6 +4264,10 @@ fn queue(id: u32) -> &'static Queue {
         cp_waiting: std::sync::atomic::AtomicBool::new(false),
         tid: std::sync::atomic::AtomicU32::new(0),
     }));
+    if qs.is_empty() && tune::rres_prefix() {
+        exec::submission_prefix::arm();
+    }
+    exec::submission_prefix::register(qs.len(), q);
     if obs::boot_level() != 0 {
         obs::register_queue(qs.len(), q);
     }
@@ -4363,6 +4382,9 @@ fn worker(q: &'static Queue, name: &str) {
                     }
                 }
             }
+            let quiet = (c2.is_none() && kept.is_empty() && !cp.holds_across()
+                && !cp.rewind_sub_pending() && cp.exec_quiet()).then(|| exec::next_seq() - 1);
+            exec::submission_prefix::seal(q.id, batch.index, quiet);
             let _g = q.pending.lock();
             q.done.fetch_add(1, Ordering::SeqCst);
             q.done_cv.notify_all();
@@ -4447,6 +4469,7 @@ fn worker(q: &'static Queue, name: &str) {
         while let Some((s, buf, addr)) = cp.take_rewind_sub() {
             let Some(k) = kept.iter().position(|x| x.index == s) else {
                 crate::error!("gpu[{name}]: a stretch past a label wait or run was dropped but submission {s} is not kept; going on");
+                exec::submission_prefix::missed_rewind(q.id);
                 break;
             };
             // (They stay kept while they run again: a stretch recorded there
@@ -4474,6 +4497,9 @@ fn worker(q: &'static Queue, name: &str) {
             cp.finish();
         }
         drop(batch.packet);
+        let quiet = (c2.is_none() && kept.is_empty() && !cp.holds_across()
+            && !cp.rewind_sub_pending() && cp.exec_quiet()).then(|| exec::next_seq() - 1);
+        exec::submission_prefix::seal(q.id, batch.index, quiet);
         let _g = q.pending.lock();
         let d = q.done.fetch_add(1, Ordering::SeqCst) + 1;
         q.done_cv.notify_all();

@@ -164,7 +164,44 @@ thread_local! {
     static INDEX_RUN: Cell<Option<Run>> = const { Cell::new(None) };
 }
 
+/// G6r-1 for rows (`streams::note_row_init`): the return chain `[rsp]`, `[rbp+8]`, `[[rbp]+8]` read from the
+/// game's stack with checked reads, then the row counters. An unreadable word is a chain that matches nothing.
+/// Gated like the row path: with the switch off or the readers unarmed it reads nothing.
+fn note_row_init(
+    epoch: u64, producer: impl FnOnce() -> Option<u64>, image: u64, read: &mut dyn FnMut(u64, &mut [u8]) -> Option<()>,
+    rsp: u64, rbp: u64, item: u64, rax: u64,
+) {
+    use super::super::streams;
+    if !streams::row_armed(epoch) {
+        return;
+    }
+    let word = |read: &mut dyn FnMut(u64, &mut [u8]) -> Option<()>, at: Option<u64>| {
+        let mut raw = [0; 8];
+        read(at?, &mut raw)?;
+        Some(u64::from_le_bytes(raw))
+    };
+    let rva = |value: Option<u64>| value.and_then(|value| value.checked_sub(image)).unwrap_or(u64::MAX);
+    let leaf = rva(word(read, Some(rsp)));
+    let frame = rva(word(read, rbp.checked_add(8)));
+    let wrapper = word(read, Some(rbp));
+    let outer = rva(word(read, wrapper.and_then(|wrapper| wrapper.checked_add(8))));
+    streams::note_row_init(epoch, producer().unwrap_or(0), streams::InitChain { leaf, frame, outer }, read, item, rax);
+}
+
 fn init(args: &HookArgs<'_>, read: &Read) -> TapResult {
+    // The row chain (G6r-1), counted apart from the walk's own use of this site below.
+    if let Some(rsp) = args.entry_rsp() {
+        note_row_init(
+            args.epoch,
+            super::super::super::span::producer,
+            crate::jobidle::image_base(),
+            &mut |address: u64, bytes: &mut [u8]| read.copy(address, bytes, false),
+            rsp,
+            args.gpr(5),
+            args.gpr(7),
+            args.gpr(0),
+        );
+    }
     if read.return_rva(args.entry_rsp().ok_or(())?, 0).ok_or(())? != 0xabc16c {
         return Ok(None);
     }
@@ -582,5 +619,76 @@ mod tests {
         assert_eq!(compacted(0x1001, 0x1000), Some(true));
         assert_eq!(compacted(0x1000 + COMPACTED_BYTES, 0x1000), Some(false));
         assert_eq!(compacted(1, 0), None);
+    }
+
+    #[test]
+    fn the_row_init_hook_admits_only_the_row_chain_and_does_nothing_off() {
+        use std::collections::HashMap;
+        const IMAGE: u64 = 0x1_4000_0000;
+        const RSP: u64 = 0x7000_0000;
+        const RBP: u64 = 0x7000_1000;
+        const WRAPPER: u64 = 0x7000_2000;
+        const ITEM: u64 = 0x80_0000;
+        const GEO: u64 = 0x81_0000;
+        const SET: u64 = 0x82_0000;
+        const RAX: u64 = 0x30_0000;
+        const EPOCH: u64 = 9;
+        let stack = |leaf: u64, frame: u64, outer: u64| {
+            let mut words: HashMap<u64, u64> = HashMap::new();
+            words.insert(RSP, IMAGE + leaf);
+            words.insert(RBP + 8, IMAGE + frame);
+            words.insert(RBP, WRAPPER);
+            words.insert(WRAPPER + 8, IMAGE + outer);
+            words.insert(ITEM + 0x38, 0);
+            words.insert(ITEM + 0x20, GEO);
+            words.insert(GEO + 0x70, SET);
+            words.insert(SET + 0x290, RAX);
+            words
+        };
+        let reads = Cell::new(0u32);
+        let run = |words: &HashMap<u64, u64>| {
+            super::note_row_init(
+                EPOCH, || Some(0x55), IMAGE,
+                &mut |address: u64, bytes: &mut [u8]| {
+                    reads.set(reads.get() + 1);
+                    let word = words.get(&address)?.to_le_bytes();
+                    (bytes.len() <= 8).then(|| bytes.copy_from_slice(&word[..bytes.len()]))
+                },
+                RSP, RBP, ITEM, RAX,
+            );
+        };
+        let line = || {
+            let mut out = String::new();
+            super::super::super::streams::render(&mut out, "T", EPOCH);
+            out.lines().find(|line| line.starts_with("NPASS STREAM_ROWS ")).unwrap().to_string()
+        };
+        let _serial = super::super::super::streams::serial();
+        // Off: nothing is read and nothing counts.
+        super::super::super::streams::set_switch(false);
+        super::super::super::streams::arm(EPOCH);
+        run(&stack(0xabc16c, 0xabc4c4, 0xab5952));
+        assert_eq!(reads.get(), 0);
+        // Armed, the row chain: admitted rises.
+        super::super::super::streams::set_switch(true);
+        super::super::super::streams::arm(EPOCH);
+        assert!(line().ends_with("g6r1_state=undecided"), "{}", line());
+        run(&stack(0xabc16c, 0xabc4c4, 0xab5952));
+        assert!(line().contains(" g6r1_admitted=1 g6r1_unadmitted=0 "), "{}", line());
+        assert!(reads.get() > 0);
+        // Admitted, but no root word compared yet: undecided, never clean.
+        assert!(line().contains(" g6r1_root0_compared=0 "), "{}", line());
+        assert!(line().ends_with("g6r1_state=undecided"), "{}", line());
+        // The walk's chain (outer return 0xa2330c) and a stray caller are not the row chain.
+        run(&stack(0xabc16c, 0xabc4c4, 0xa2330c));
+        run(&stack(0xa23303, 0xabc4c4, 0xab5952));
+        run(&stack(0xabc16c, 0xabc4c4, 0xab5952).into_iter().filter(|(at, _)| *at != WRAPPER + 8).collect());
+        assert!(line().contains(" g6r1_admitted=1 g6r1_unadmitted=3 "), "{}", line());
+        // Unarmed (another epoch): nothing more is read or counted.
+        super::super::super::streams::arm(EPOCH + 1);
+        let before = reads.get();
+        run(&stack(0xabc16c, 0xabc4c4, 0xab5952));
+        assert_eq!(reads.get(), before);
+        super::super::super::streams::set_switch(false);
+        super::super::super::streams::arm(11);
     }
 }

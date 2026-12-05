@@ -538,21 +538,23 @@ impl Table {
         Err(())
     }
 
-    fn by_base(&self, base: u64) -> Option<&Slot> {
+    fn by_base(&self, base: u64) -> Result<&Slot, UnmappedEntry> {
         let home = Self::home(base >> 2, BY_BASE);
         for step in 0..PROBES {
             let entry = &self.by_base[(home + step) & (BY_BASE - 1)];
             match entry[0].load(Acquire) {
                 key if key == base => {
                     let index = entry[1].load(Acquire);
-                    let slot = &self.slots[index.checked_sub(1)? as usize];
-                    return (slot.start.load(Relaxed) == base && slot.generation.load(Acquire) != 0).then_some(slot);
+                    let slot = &self.slots[index.checked_sub(1).ok_or(UnmappedEntry::NoLiveSlot)? as usize];
+                    if slot.start.load(Relaxed) != base { return Err(UnmappedEntry::NoLiveSlot); }
+                    if slot.generation.load(Acquire) == 0 { return Err(UnmappedEntry::ZeroGeneration); }
+                    return Ok(slot);
                 }
-                0 => return None,
+                0 => return Err(UnmappedEntry::NoLiveSlot),
                 _ => {}
             }
         }
-        None
+        Err(UnmappedEntry::NoLiveSlot)
     }
 }
 
@@ -640,22 +642,87 @@ const DIAG_DIFFER: usize = 39;
 const COMPUTE_BLIND_TICKS: usize = 40;
 const REACH_UNLISTED_QUEUE: usize = 41;
 const REACH_HOP_CAP: usize = 42;
-const COUNTERS: usize = 43;
+const WALK_REACH_LOOKUPS: usize = 43;
+const SHADER_WRITE_CHECK_LOOKUPS: usize = 44;
+const COUNTERS: usize = 45;
+
+#[derive(Clone, Copy)]
+enum UnmappedEntry { EmptySpan, SpanOverflow, NoLiveSlot, ZeroGeneration, DuplicateBase }
+
+const UNMAPPED_NAMES: [&str; 5] = [
+    "empty_span", "span_overflow", "no_live_slot", "zero_generation", "duplicate_base",
+];
+const WRITER_PRODUCERS: [&str; 2] = ["emit", "title_clip_hook"];
+const WRITER_ROLES: [&str; 5] = ["submit", "cp", "parallel_worker", "title", "other"];
+const WRITER_OPCODES: [&str; 8] = [
+    "draw_index_indirect", "draw", "dispatch", "set_context_reg", "load_context_reg",
+    "clear_state", "other", "none",
+];
+const LOOKUP_BUCKETS: [&str; 6] = [
+    "family_1_first", "family_1_later", "other_proven_first", "other_proven_later",
+    "unknown_first", "unknown_later",
+];
 
 static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
 // Reset and charge under FOLD so an admitted compute apply cannot charge the next arm.
 static COMPUTE_APPLY_TICKS: AtomicU64 = AtomicU64::new(0);
 static UNSTAMPED: [AtomicU64; StampRefusal::ALL.len()] = [const { AtomicU64::new(0) }; StampRefusal::ALL.len()];
+static UNMAPPED: [AtomicU64; UNMAPPED_NAMES.len()] = [const { AtomicU64::new(0) }; UNMAPPED_NAMES.len()];
+static SHARED_WRITER: [[[AtomicU64; WRITER_OPCODES.len()]; WRITER_ROLES.len()]; WRITER_PRODUCERS.len()] =
+    [const { [const { [const { AtomicU64::new(0) }; WRITER_OPCODES.len()] }; WRITER_ROLES.len()] }; WRITER_PRODUCERS.len()];
+static LOOKUP_REFUSALS: [[AtomicU64; LOOKUP_BUCKETS.len()]; StampRefusal::ALL.len()] =
+    [const { [const { AtomicU64::new(0) }; LOOKUP_BUCKETS.len()] }; StampRefusal::ALL.len()];
 
 fn bump(counter: usize, by: u64) {
     COUNT[counter].fetch_add(by, Relaxed);
 }
 
-fn count_draw(result: Result<u8, StampRefusal>) {
+fn count_draw(result: Result<u8, StampRefusal>, member: impl FnOnce() -> (bool, Option<u8>)) {
     match result {
         Ok(_) => bump(STAMPED, 1),
-        Err(reason) => { UNSTAMPED[reason as usize].fetch_add(1, Relaxed); }
+        Err(reason) => {
+            UNSTAMPED[reason as usize].fetch_add(1, Relaxed);
+            let (first, proven_family) = member();
+            let family = match proven_family { Some(1) => 0, Some(_) => 1, None => 2 };
+            LOOKUP_REFUSALS[reason as usize][family * 2 + usize::from(!first)].fetch_add(1, Relaxed);
+        }
     }
+}
+
+#[cold]
+fn note_shared_writer(header: Option<u32>) {
+    let role = if crate::thread::current().is_some() {
+        3
+    } else {
+        let name = crate::log::thread_name();
+        if name.starts_with("gpu-submit") {
+            0
+        } else if name.starts_with("gpu-rec")
+            || name.starts_with("gpu-gfx-par")
+            || (name.starts_with("gpu-acb") && name.contains("-par"))
+        {
+            2
+        } else if name == "gpu-gfx" || name.starts_with("gpu-acb") || name == "gpu-replay" {
+            1
+        } else {
+            4
+        }
+    };
+    let opcode = match header {
+        Some(header) if header >> 30 == 3 => match (header >> 8) & 0xff {
+            op::DRAW_INDEX_INDIRECT => 0,
+            op::DRAW_INDIRECT | op::DRAW_INDEX_2 | op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2
+            | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_MULTI_AUTO => 1,
+            op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT => 2,
+            op::SET_CONTEXT_REG | op::SET_CONTEXT_REG_INDEX => 3,
+            op::LOAD_CONTEXT_REG | op::LOAD_CONTEXT_REG_INDEX => 4,
+            op::CLEAR_STATE => 5,
+            _ => 6,
+        },
+        Some(_) => 6,
+        None => 7,
+    };
+    SHARED_WRITER[usize::from(header.is_none())][role][opcode].fetch_add(1, Relaxed);
 }
 
 // ---------------------------------------------------------------------------
@@ -672,7 +739,11 @@ pub(in crate::gpu::native_pass) fn arm(epoch: u64, ready: bool) {
     EPOCH.store(0, Release);
     let table = TABLE.get_or_init(Table::new);
     table.clear();
-    for counter in COUNT.iter().chain(UNSTAMPED.iter()) { counter.store(0, Relaxed); }
+    for counter in COUNT.iter().chain(&UNSTAMPED).chain(&UNMAPPED)
+        .chain(SHARED_WRITER.iter().flatten().flatten()).chain(LOOKUP_REFUSALS.iter().flatten())
+    {
+        counter.store(0, Relaxed);
+    }
     // Every apply takes this lock after it saw the epoch, so none runs between the new epoch and the seeds below.
     let mut fold = FOLD.lock();
     *fold = Fold::new();
@@ -829,6 +900,7 @@ pub(crate) fn emit(epoch: u64, cb: u64, p: u64, dw: &[u32]) {
     if slot.failed.load(Relaxed) != 0 { return; }
     if !slot.owned() {
         slot.fail(StampRefusal::SharedWriter);
+        note_shared_writer(Some(dw[0]));
         return;
     }
     let header = dw[0];
@@ -902,6 +974,7 @@ pub(in crate::gpu::native_pass) fn hook(epoch: u64, _site: u64, encoder: u64) {
     if slot.failed.load(Relaxed) != 0 { return; }
     if !slot.owned() {
         slot.fail(StampRefusal::SharedWriter);
+        note_shared_writer(None);
         return;
     }
     let capture = (|| {
@@ -1641,12 +1714,19 @@ fn prepare_entry(table: &'static Table, base: u64, words: u32, scratch: &mut Scr
     if !READY.load(Relaxed) { return refuse(first_gen, StampRefusal::Image); }
     if LOST.load(Relaxed) { return refuse(first_gen, StampRefusal::HookLost); }
     let Some(end) = base.checked_add(u64::from(words) * 4).filter(|&end| words != 0 && end > base) else {
-        return refuse(first_gen, StampRefusal::UnmappedEntry);
+        let cause = if words == 0 { UnmappedEntry::EmptySpan } else { UnmappedEntry::SpanOverflow };
+        return refuse_unmapped(first_gen, cause);
     };
-    let Some(slot) = table.by_base(base) else { return refuse(first_gen, StampRefusal::UnmappedEntry); };
+    let slot = match table.by_base(base) {
+        Ok(slot) => slot,
+        Err(cause) => return refuse_unmapped(first_gen, cause),
+    };
     let generation = slot.generation.load(Acquire);
-    if generation == 0 { return refuse(first_gen, StampRefusal::UnmappedEntry); }
-    if let Some(reason) = StampRefusal::from_code(slot.failed.load(Relaxed)) { return refuse(first_gen, reason); }
+    if generation == 0 { return refuse_unmapped(first_gen, UnmappedEntry::ZeroGeneration); }
+    if let Some(reason) = StampRefusal::from_code(slot.failed.load(Relaxed)) {
+        if reason == StampRefusal::UnmappedEntry { return refuse_unmapped(first_gen, UnmappedEntry::DuplicateBase); }
+        return refuse(first_gen, reason);
+    }
     if slot.submitted.compare_exchange(0, generation, Relaxed, Relaxed).is_err() {
         return refuse(first_gen, StampRefusal::Resubmitted);
     }
@@ -1661,6 +1741,11 @@ fn prepare_entry(table: &'static Table, base: u64, words: u32, scratch: &mut Scr
         }
     }
     unreachable!("the last attempt returns")
+}
+
+fn refuse_unmapped(map_gen: u64, cause: UnmappedEntry) -> EntryResult {
+    UNMAPPED[cause as usize].fetch_add(1, Relaxed);
+    refuse(map_gen, StampRefusal::UnmappedEntry)
 }
 
 fn read_words(at: u64, out: &mut [u32], map_gen: u64) -> Result<(), StampRefusal> {
@@ -2196,7 +2281,7 @@ impl Folder<'_> {
             bump(CHAIN_WORDS, u64::from(size));
         }
         // The target's own command buffer, when it is one the title built: its hook receipts.
-        let mut hooks = TABLE.get().and_then(|table| table.by_base(target)).map(load_hooks).unwrap_or_default();
+        let mut hooks = TABLE.get().and_then(|table| table.by_base(target).ok()).map(load_hooks).unwrap_or_default();
         let mut child = Parts::default();
         let local = self.region(&forms, &mut hooks, target..target + bytes, depth + 1, &mut child)?;
         child.draws_lost = [child.draws_lost, local.blind_at].into_iter().flatten().min();
@@ -2503,8 +2588,10 @@ fn read_now(at: u64) -> Option<u32> {
 impl WalkStamp {
     /// Whether the draws and dispatches ordered before the draw at `draw` are proven not to write anything this
     /// walk's recheck reads (reach.rs). A walk with no stream has no draw list: refused.
-    fn reach(&self, draw: u64) -> Result<(), StampRefusal> {
+    fn reach<const COUNTED: bool>(&self, draw: u64) -> Result<(), StampRefusal> {
+        if COUNTED { bump(WALK_REACH_LOOKUPS, 1); }
         let Some(stream) = &self.stream else { return Err(StampRefusal::ShaderWriteUnknown); };
+        if COUNTED { bump(SHADER_WRITE_CHECK_LOOKUPS, 1); }
         let start = flightrec::now();
         let reach = reach::shader_writes_reach(&|visit| stream.visit_earlier(draw, visit), &|| self.reach_ranges(stream));
         bump(REACH_TICKS, flightrec::now().saturating_sub(start));
@@ -2665,10 +2752,10 @@ impl StampCell {
 
     /// Bits 26..27 of PA_CL_CLIP_CNTL at the draw whose packet is at `draw`.
     pub(in crate::gpu) fn at(&self, draw: u64) -> Result<u8, StampRefusal> {
-        self.lookup(draw, false, Past::No)
+        self.lookup::<false>(draw, false, Past::No)
     }
 
-    fn lookup(&self, draw: u64, worker: bool, past: Past) -> Result<u8, StampRefusal> {
+    fn lookup<const COUNTED: bool>(&self, draw: u64, worker: bool, past: Past) -> Result<u8, StampRefusal> {
         let Some(walk) = self.walk.get() else { return Err(StampRefusal::Unapplied); };
         // The command processor is past a label wait (or held): the console may not have run, or even been
         // handed, the compute work its label orders before this draw, so neither the stream nor the lists name
@@ -2680,7 +2767,7 @@ impl StampCell {
         match value {
             Val::Word(word, _, _) if word & BIT22 != 0 => Err(StampRefusal::Bit22),
             Val::Word(word, _, _) => {
-                walk.reach(draw)?;
+                walk.reach::<COUNTED>(draw)?;
                 Ok(((word >> 26) & 3) as u8)
             }
             Val::Default => Err(StampRefusal::Default),
@@ -2702,7 +2789,7 @@ impl StampCell {
         match walk.value_at(draw) {
             Val::Word(word, _, _) if word & BIT22 != 0 => Err(StampRefusal::Bit22),
             Val::Word(word, _, _) => {
-                walk.reach(draw)?;
+                walk.reach::<false>(draw)?;
                 Ok(((word >> 26) & 3) as u8)
             }
             Val::Default => Err(StampRefusal::Default),
@@ -2711,9 +2798,11 @@ impl StampCell {
     }
 
     /// `at`, counted once for the row. `worker`: the lookup runs on a command processor that is not the main one.
-    pub(in crate::gpu) fn at_counted(&self, draw: u64, worker: bool, past: impl Into<Past>) -> Result<u8, StampRefusal> {
-        let result = self.lookup(draw, worker, past.into());
-        count_draw(result);
+    pub(in crate::gpu) fn at_member_counted(
+        &self, draw: u64, worker: bool, past: Past, member: impl FnOnce() -> (bool, Option<u8>),
+    ) -> Result<u8, StampRefusal> {
+        let result = self.lookup::<true>(draw, worker, past);
+        count_draw(result, member);
         if DIAG.load(Relaxed) {
             let stamp = match (result, self.walk.get().map(|walk| walk.value_at(draw))) {
                 (Err(StampRefusal::ShaderWriteUnknown), Some(Val::Word(word, _, _))) => Some(((word >> 26) & 3) as u8),
@@ -2800,9 +2889,38 @@ pub(in crate::gpu::native_pass) fn render(out: &mut String, label: &str, view: O
     }
     let _ = writeln!(out, " reach_unlisted_queue={} reach_hop_cap={}",
         count(REACH_UNLISTED_QUEUE), count(REACH_HOP_CAP));
+    render_why(out, label, &view);
     if DIAG.load(Relaxed) {
         let _ = writeln!(out, "NPASS CLIP_STAMP_DIAG label={label} not proven, credits nothing; refused_only_by=shader_write_unknown equal={} differ={}",
             count(DIAG_EQUAL), count(DIAG_DIFFER));
+    }
+}
+
+fn render_why(out: &mut String, label: &str, view: &str) {
+    let _ = write!(out, "NPASS CLIP_STAMP_WHY label={label} view={view} walk_reach_lookups={} shader_write_check_lookups={}",
+        COUNT[WALK_REACH_LOOKUPS].load(Relaxed), COUNT[SHADER_WRITE_CHECK_LOOKUPS].load(Relaxed));
+    for (name, count) in UNMAPPED_NAMES.into_iter().zip(&UNMAPPED) {
+        let _ = write!(out, " unmapped_{name}={}", count.load(Relaxed));
+    }
+    out.push('\n');
+    for (producer, roles) in WRITER_PRODUCERS.into_iter().zip(&SHARED_WRITER) {
+        for (role, opcodes) in WRITER_ROLES.into_iter().zip(roles) {
+            for (opcode, count) in WRITER_OPCODES.into_iter().zip(opcodes) {
+                let count = count.load(Relaxed);
+                if count != 0 {
+                    let _ = writeln!(out, "NPASS CLIP_STAMP_WHY label={label} view={view} reason=clip_stamp_shared_writer producer={producer} role={role} opcode={opcode} count={count}");
+                }
+            }
+        }
+    }
+    for (reason, buckets) in StampRefusal::ALL.iter().zip(&LOOKUP_REFUSALS) {
+        let counts = buckets.each_ref().map(|count| count.load(Relaxed));
+        if counts.iter().all(|&count| count == 0) { continue; }
+        let _ = write!(out, "NPASS CLIP_STAMP_WHY label={label} view={view} reason={}", reason.name());
+        for (name, count) in LOOKUP_BUCKETS.into_iter().zip(counts) {
+            let _ = write!(out, " {name}={count}");
+        }
+        out.push('\n');
     }
 }
 

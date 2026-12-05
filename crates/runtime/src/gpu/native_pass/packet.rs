@@ -574,6 +574,7 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, si
     for check in pool.checks.iter().chain(&pool.header_checks) { check.store(0, Relaxed); }
     for (members, destinations) in &pool.bind_counts { members.store(0, Relaxed); destinations.store(0, Relaxed); }
     for count in &pool.bind_methods { count.store(0, Relaxed); }
+    *pool.bind_failures.lock() = BindFailures { epoch, ..Default::default() };
     for counter in [&totals.e1_fallback_walks, &totals.e1_fallback_members, &totals.e1_empty_captured]
         .into_iter().chain(&totals.e1_probe)
     { counter.store(0, Relaxed); }
@@ -712,17 +713,17 @@ fn title_rva(memory: &Memory, rsp: Option<u64>, image: u64) -> u32 {
 
 fn capture_bind(
     pass: &mut PassSlot, memory: &Memory, encoder: u64, caller: u32, set: u64,
-) {
+) -> Result<(), BindFailure> {
     *pass = PassSlot { serial: pass.serial.wrapping_add(1), encoder, bind_rva: caller, ..Default::default() };
-    let Some(bytes) = memory.read::<80>(set, 0) else { return };
+    let bytes = memory.bind_read::<80>(set, 0, BindRead::AttachmentSet)?;
     for (i, owner) in pass.colours.iter_mut().enumerate() { *owner = qword(&bytes, i * 8); }
     pass.depth = qword(&bytes, 0x40);
     pass.set_flags = dword(&bytes, 0x48);
     for (i, address) in pass.colours.into_iter().chain([pass.depth]).enumerate() {
         if address == 0 { continue; }
-        let Some([format, kind, usage, aa, flags]) = memory.read::<5>(address, 0x60) else { return; };
+        let [format, kind, usage, aa, flags] = memory.bind_read(address, 0x60, BindRead::Owner)?;
         let stencil_present = if i == 8 {
-            let Some(stencil) = memory.u64(address, 0xa0) else { return; };
+            let stencil = u64::from_le_bytes(memory.bind_read(address, 0xa0, BindRead::DepthStencil)?);
             u8::from(stencil != 0)
         } else { 0 };
         pass.owners[i] = Owner { format, kind, usage, aa, flags, stencil_present, pad: [0; 2] };
@@ -731,10 +732,11 @@ fn capture_bind(
         .find_map(|(owner, info)| (owner != 0 && info.usage | 2 == 3).then_some(owner))
         .unwrap_or(pass.depth);
     if target != 0 {
-        let Some(extent) = memory.read::<8>(target, 0x264) else { return; };
+        let extent = memory.bind_read::<8>(target, 0x264, BindRead::Extent)?;
         pass.extent = [dword(&extent, 0), dword(&extent, 4)];
     }
     pass.valid = 1;
+    Ok(())
 }
 
 pub(super) fn capture_setup(
@@ -746,7 +748,7 @@ pub(super) fn capture_setup(
     let _counts = (!timed).then(|| reader::PacketReadScope::count(Phase::PacketSetup, tag)).flatten();
     let Some(pool) = POOL.get() else { return; };
     let Some(producer) = super::span::producer() else {
-        if site == BIND { pool.totals.setup_dropped.fetch_add(1, Relaxed); }
+        if site == BIND { pool.drop_bind(tag, BindFailure::unavailable(BindRead::NoProducer, second)); }
         return;
     };
     let settings = ACTIVE.load(Relaxed);
@@ -766,11 +768,11 @@ pub(super) fn capture_setup(
         let pass = &mut state.pass;
         match site {
             BIND => {
-                capture_bind(pass, &memory, encoder, caller, second);
+                let result = capture_bind(pass, &memory, encoder, caller, second);
                 if settings & (VIEWPORT_BIND | VIEWPORT_BAD_IMAGE) == VIEWPORT_BIND {
                     pool.viewport_binds.binds.fetch_add(1, Relaxed);
                 }
-                if pass.valid == 0 { pool.totals.setup_dropped.fetch_add(1, Relaxed); }
+                if let Err(failure) = result { pool.drop_bind(tag, failure); }
             }
             CONSTRUCT_RASTER if (third as u32) < 3 => {
                 let Some([bias0, bias1]) = bias else { return; };
@@ -790,7 +792,9 @@ pub(super) fn capture_setup(
             _ => {}
         }
     });
-    if site == BIND && result.is_none() { pool.totals.setup_dropped.fetch_add(1, Relaxed); }
+    if site == BIND && result.is_none() {
+        pool.drop_bind(tag, BindFailure::unavailable(BindRead::ProducerSlot, second));
+    }
 }
 
 pub(super) fn capture_viewport_emit(encoder: u64, frame: u64, tag: u64) {
@@ -1217,6 +1221,76 @@ struct CopyFailure {
 }
 
 #[derive(Clone, Copy)]
+enum BindRead { AttachmentSet, Owner, DepthStencil, Extent, NoProducer, ProducerSlot }
+
+const BIND_READ_NAMES: [&str; 6] = [
+    "attachment_set", "owner_0x60", "depth_stencil_0xa0", "extent_0x264", "no_producer", "producer_slot",
+];
+
+#[derive(Clone, Copy)]
+enum BindFailureKind {
+    Copy(GuestCopyError),
+    NullBase,
+    AddressOverflow,
+    Unavailable,
+}
+
+impl BindFailureKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Copy(GuestCopyError::Table) => "table",
+            Self::Copy(GuestCopyError::Generation) => "generation",
+            Self::Copy(GuestCopyError::Armed) => "armed",
+            Self::Copy(GuestCopyError::Fault) => "fault",
+            Self::NullBase => "null_base",
+            Self::AddressOverflow => "address_overflow",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BindFailure {
+    read: BindRead,
+    address: u64,
+    kind: BindFailureKind,
+}
+
+impl BindFailure {
+    fn unavailable(read: BindRead, address: u64) -> Self {
+        Self { read, address, kind: BindFailureKind::Unavailable }
+    }
+}
+
+const BIND_FAILURE_SAMPLES: usize = 8;
+
+#[derive(Default)]
+struct BindFailures {
+    epoch: u64,
+    counts: [u64; BIND_READ_NAMES.len()],
+    count: usize,
+    samples: [Option<(BindFailure, u64)>; BIND_FAILURE_SAMPLES],
+}
+
+impl BindFailures {
+    fn render(&self, out: &mut String, label: &str, epoch: u64) {
+        if self.epoch != epoch || self.count == 0 { return; }
+        let _ = write!(out, "NPASS PACKET_BIND_FAIL label={label} count={}", self.count);
+        for (read, count) in BIND_READ_NAMES.into_iter().zip(self.counts) {
+            let _ = write!(out, " {read}={count}");
+        }
+        // Samples are ordered by capture and contain site, copy outcome, guest address, and display flip.
+        for (index, (failure, flip)) in self.samples.iter().flatten().enumerate() {
+            let read = BIND_READ_NAMES[failure.read as usize];
+            let kind = failure.kind.name();
+            let address = failure.address;
+            let _ = write!(out, " sample_{}=[{read}:{kind}:{address:#x}:{flip}]", index + 1);
+        }
+        out.push('\n');
+    }
+}
+
+#[derive(Clone, Copy)]
 struct Memory<'a> {
     mapping: u64,
     k2: Option<K2Access<'a>>,
@@ -1328,6 +1402,21 @@ impl<'a> Memory<'a> {
         let mut bytes = [0; N];
         self.copy(base.checked_add(offset)?, &mut bytes).ok()?;
         Some(bytes)
+    }
+
+    #[inline]
+    fn bind_read<const N: usize>(&self, base: u64, offset: u64, read: BindRead) -> Result<[u8; N], BindFailure> {
+        if base == 0 {
+            return Err(BindFailure { read, address: base, kind: BindFailureKind::NullBase });
+        }
+        let Some(address) = base.checked_add(offset) else {
+            return Err(BindFailure { read, address: base, kind: BindFailureKind::AddressOverflow });
+        };
+        let mut bytes = [0; N];
+        self.copy(address, &mut bytes).map_err(|failure| BindFailure {
+            read, address: failure.address, kind: BindFailureKind::Copy(failure.error),
+        })?;
+        Ok(bytes)
     }
 
     fn read_reason<const N: usize>(&self, base: u64, offset: u64, reason: Gap) -> Read<[u8; N]> {
@@ -1725,6 +1814,7 @@ struct Pool {
     header_checks: [AtomicU64; HeaderRead::COUNT],
     bind_counts: [(AtomicU64, AtomicU64); 8],
     bind_methods: [AtomicU64; 2],
+    bind_failures: parking_lot::Mutex<BindFailures>,
     read_failures: [[ReadFailureRow; ReadKind::COUNT]; ReadSite::COUNT],
     read_failure_ordinals: [AtomicUsize; ReadSite::COUNT],
     read_failure_samples: [[ReportSample<ReadFailureExample>; READ_FAILURE_SAMPLES_PER_SITE]; ReadSite::COUNT],
@@ -1774,6 +1864,7 @@ impl Pool {
             header_checks: [const { AtomicU64::new(0) }; HeaderRead::COUNT],
             bind_counts: [const { (AtomicU64::new(0), AtomicU64::new(0)) }; 8],
             bind_methods: [const { AtomicU64::new(0) }; 2],
+            bind_failures: parking_lot::Mutex::new(BindFailures::default()),
             read_failures: [const { [const { ReadFailureRow::new() }; ReadKind::COUNT] }; ReadSite::COUNT],
             read_failure_ordinals: [const { AtomicUsize::new(0) }; ReadSite::COUNT],
             read_failure_samples: [const { [const { ReportSample::new() }; READ_FAILURE_SAMPLES_PER_SITE] }; ReadSite::COUNT],
@@ -1862,6 +1953,20 @@ impl Pool {
         let mut guard = producer.claim()?;
         if producer.owner.load(Relaxed) != who || producer.retired.load(Relaxed) != 0 { return None; }
         Some(run(index, guard.state()))
+    }
+
+    #[cold]
+    fn drop_bind(&self, epoch: u64, failure: BindFailure) {
+        self.totals.setup_dropped.fetch_add(1, Relaxed);
+        let mut failures = self.bind_failures.lock();
+        if failures.epoch != epoch { return; }
+        let index = failures.count;
+        failures.count += 1;
+        failures.counts[failure.read as usize] += 1;
+        if let Some(sample) = failures.samples.get_mut(index) {
+            let flip = crate::hle::libs::videoout::latest_flip().map_or(0, |(flip, _, _)| flip);
+            *sample = Some((failure, flip));
+        }
     }
 
     fn reserve(&self, index: usize, producer: &mut ProducerState, mut walk: Walk) -> Option<usize> {
@@ -4506,7 +4611,10 @@ pub(in crate::gpu) fn begin_draw_in<P: Into<clip::stamp::Past>>(at: u64, worker:
             if hit.hint.member == 0 && unconsumed && settings & CLIP_CHECK != 0 {
                 hit.sealed.read_clip_witness(&hit.pool.clip_checks, &clip_word);
             }
-            let stamp = (unconsumed && settings & CLIP_STAMP != 0).then(|| hit.sealed.clip_stamp.at_counted(at, worker, past().into()));
+            let stamp = (unconsumed && settings & CLIP_STAMP != 0).then(|| {
+                // The matched member of this packet walk is proven family 1.
+                hit.sealed.clip_stamp.at_member_counted(at, worker, past().into(), || (hit.hint.member == 0, Some(1)))
+            });
             (hit.hint, hit.walk.legacy_reads, consumed, hit.sealed.lane_proof, stamp)
         }) else { return (None, BeginRoute::Old); };
     let unconsumed = consumed == 0;
@@ -5643,6 +5751,7 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, compariso
     totals.profile.render(out, label);
     render_bias_examples(pool, label, out);
     render_read_failures(pool, label, out);
+    pool.bind_failures.lock().render(out, label, epoch);
     pool.caps(out, label);
     if let (Some(stats), Some(bank)) = (pool.arms.control(), pool.bank.get()) {
         stats.render(out, label, &view, bank.count(), bank.bytes());
@@ -6306,7 +6415,7 @@ mod tests {
         let bind = |caller| {
             pool.producer(who, true, |_, state| {
                 state.pass_epoch = tag;
-                capture_bind(&mut state.pass, &Memory::fixture(&|_, _| None), encoder, caller, 0);
+                let _ = capture_bind(&mut state.pass, &Memory::fixture(&|_, _| None), encoder, caller, 0);
                 assert_eq!(state.pass.viewport, ViewportOutcome::Unseen);
                 counts.binds.fetch_add(1, Relaxed);
             }).unwrap();
@@ -6345,6 +6454,40 @@ mod tests {
         let mut out = String::new();
         counts.render(&mut out, "K2", "6", Some((0, 0)), counts.event_counts());
         assert!(out.contains("binds=5 emitted=1 skipped=3 unseen=1 spot_emitted=1 spot_skipped=0 cascade_emitted=0 cascade_skipped=1 prologue_emitted=0 prologue_skipped=1 other_emitted=0 other_skipped=1 emit_hits=4 emit_other_caller=1 emit_unmatched=2"), "{out}");
+    }
+
+    #[test]
+    fn counter_7b28_bind_failures() {
+        e1_test("counter_7b28_bind_failures", |f| {
+            f.arm(true, false);
+            assert_eq!(clip::stamp::epoch(), 0);
+            let set = f.base + 0x9800;
+            let rsp = f.base + 0x9a00;
+            f.put(rsp, &(f.base + u64::from(SPOT)).to_le_bytes());
+            let bind = |set| {
+                capture_setup(BIND, f.encoder, set, 0, Some(rsp), None, FIXTURE_EPOCH);
+                let pass = f.pool().producer(f.producer, false, |_, state| state.pass).unwrap();
+                reaching_pass(pass, true, f.encoder)
+            };
+            assert!(bind(set).is_ok());
+            assert!(!f.report("K2").contains("NPASS PACKET_BIND_FAIL "));
+            let unmapped = f.base + 0x10000;
+            assert!(matches!(bind(unmapped), Err(Gap::Read)));
+            for offset in [0x60u64, 0xa0, 0x264] {
+                f.put(set + 0x40, &(unmapped - offset).to_le_bytes());
+                assert!(matches!(bind(set), Err(Gap::Read)));
+            }
+            for _ in 0..5 { assert!(matches!(bind(0), Err(Gap::Read))); }
+            let report = f.report("K2");
+            let row = report.lines().find(|line| line.starts_with("NPASS PACKET_BIND_FAIL ")).unwrap();
+            assert!(row.contains(" count=9 attachment_set=6 owner_0x60=1 depth_stencil_0xa0=1 extent_0x264=1"), "{row}");
+            for site in ["attachment_set", "owner_0x60", "depth_stencil_0xa0", "extent_0x264"] {
+                assert!(row.contains(&format!("{site}:table:{unmapped:#x}:")), "{row}");
+            }
+            assert_eq!(row.matches("attachment_set:null_base:0x0:").count(), 4, "{row}");
+            assert_eq!(row.matches(":0]").count(), 8, "{row}");
+            stop();
+        });
     }
 
     fn lane_7b_walk_memory() -> impl Fn(u64, &mut [u8]) -> Option<()> {

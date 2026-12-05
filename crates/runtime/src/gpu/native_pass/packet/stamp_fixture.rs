@@ -159,8 +159,32 @@ fn stamp_clear_state_default_never_scored() {
     });
 }
 
+#[test]
+fn counter_7b28_lookup_members() {
+    e1_test("counter_7b28_lookup_members", |f| {
+        sf_arm(f, true);
+        unsafe { cmd::sceAgcDcbResetQueue(f.cb, 0, 0); }
+        let first = sf_cursor(f);
+        let draws = [first, first + 20];
+        sf_walk(f, &draws, 0);
+        sf_consume(f, 1, &draws, 0);
+        let unapplied = stamp::StampCell::default();
+        for (first_member, family) in [(true, Some(2)), (false, None)] {
+            assert_eq!(unapplied.at_member_counted(first, false, stamp::Past::No, || (first_member, family)),
+                Err(stamp::StampRefusal::Unapplied));
+        }
+        let mut out = String::new();
+        stamp::render(&mut out, "K2", Some(6), FIXTURE_EPOCH, 1);
+        assert!(out.contains(" reason=clip_stamp_default family_1_first=1 family_1_later=1 other_proven_first=0 other_proven_later=0 unknown_first=0 unknown_later=0"), "{out}");
+        assert!(out.contains(" reason=clip_stamp_unapplied family_1_first=0 family_1_later=0 other_proven_first=1 other_proven_later=0 unknown_first=0 unknown_later=1"), "{out}");
+        stop();
+    });
+}
+
 fn sf_is_stamp_free_row(line: &str) -> bool {
-    !line.contains("raster.depth_clip") && !line.starts_with("NPASS CLIP_STAMP ")
+    !line.contains("raster.depth_clip")
+        && !line.starts_with("NPASS CLIP_STAMP ")
+        && !line.starts_with("NPASS CLIP_STAMP_WHY ")
 }
 
 #[test]

@@ -127,11 +127,86 @@ impl Cb<'_> {
     fn entry(&self) -> (u64, u32) { (self.begin, ((self.cursor() - self.begin) / 4) as u32) }
 }
 
-/// One field of the CLIP_STAMP row.
+impl StampCell {
+    fn at_counted(&self, draw: u64, worker: bool, past: impl Into<Past>) -> Result<u8, StampRefusal> {
+        self.at_member_counted(draw, worker, past.into(), || (false, None))
+    }
+}
+
+/// One field of the CLIP_STAMP rows.
 fn row(name: &str) -> Option<u64> {
     let mut out = String::new();
     render(&mut out, "K2", Some(6), E, 1);
     out.split_whitespace().find_map(|word| word.strip_prefix(name)?.strip_prefix('=')?.parse().ok())
+}
+
+#[test]
+fn counter_7b28_shared_writer() {
+    rig(|rig| {
+        let emit_cb = rig.cb(0);
+        let hook_cb = rig.cb(1);
+        emit_cb.clear();
+        hook_cb.clear();
+        let (cb, cursor, encoder) = (emit_cb.cb, emit_cb.cursor(), hook_cb.encoder);
+        std::thread::scope(|scope| {
+            std::thread::Builder::new().name("gpu-submit".into()).spawn_scoped(scope, || {
+                emit(E, cb, cursor, &[0xc003_2500, 0, 0, 0, 0]);
+            }).unwrap().join().unwrap();
+            std::thread::Builder::new().name("gpu-gfx-par0".into()).spawn_scoped(scope, || {
+                hook(E, crate::gpu::native_pass::clip::RESET, encoder);
+            }).unwrap().join().unwrap();
+        });
+        let prepared = prepare(GFX, &[emit_cb.entry(), hook_cb.entry()]);
+        assert!(prepared.entries.iter().all(|entry| matches!(entry.outcome, Err(StampRefusal::SharedWriter))));
+        let mut out = String::new();
+        render(&mut out, "K2", Some(6), E, 1);
+        for bucket in ["producer=emit role=submit opcode=draw_index_indirect count=1",
+            "producer=title_clip_hook role=parallel_worker opcode=none count=1"]
+        {
+            assert!(out.contains(bucket), "missing {bucket}\n{out}");
+        }
+    });
+}
+
+#[test]
+fn counter_7b28_unmapped_entry() {
+    rig(|rig| {
+        let zero_generation = rig.cb(0);
+        let table = TABLE.get().unwrap();
+        table.slots[table.probe(zero_generation.cb).unwrap()].generation.store(0, Relaxed);
+        let duplicate = rig.cb(1);
+        construct(E, rig.base + 0x3900, duplicate.begin, duplicate.begin + 0x400);
+        for (base, words) in [(rig.base, 0), (u64::MAX - 3, 1), (rig.base + 0x4f00, 1),
+            (zero_generation.begin, 1), (duplicate.begin, 1)]
+        {
+            let result = prepare_entry(table, base, words, &mut Scratch::default());
+            assert!(matches!(result.outcome, Err(StampRefusal::UnmappedEntry)));
+        }
+        for name in ["empty_span", "span_overflow", "no_live_slot", "zero_generation", "duplicate_base"] {
+            assert_eq!(row(&format!("unmapped_{name}")), Some(1), "{name}");
+        }
+    });
+}
+
+#[test]
+fn counter_7b28_reach_stages() {
+    rig(|rig| {
+        all_complete();
+        let cb = rig.cb(0);
+        cb.clear();
+        cb.set(0x204, CLOSED);
+        let draw = cb.draw();
+        let resolved = fold(1, &[cb.entry()]);
+        let mut no_stream = walk_stamp(&resolved[0], &(cb.begin..cb.cursor()));
+        no_stream.stream = None;
+        let cell = StampCell::default();
+        cell.set(no_stream);
+        assert_eq!(cell.at_counted(draw, false, false), Err(StampRefusal::ShaderWriteUnknown));
+        assert_eq!(whole(&cb, &resolved).at_counted(draw, false, false), Ok(1));
+        assert_eq!(whole(&cb, &resolved).at_counted(draw, false, true), Err(StampRefusal::PastWait));
+        assert_eq!(row("walk_reach_lookups"), Some(2));
+        assert_eq!(row("shader_write_check_lookups"), Some(1));
+    });
 }
 
 fn fold(sequence: u64, entries: &[(u64, u32)]) -> Vec<Resolved> {
@@ -981,7 +1056,7 @@ fn stamp_compute_apply_overlapping_rearm_keeps_new_timer_zero() {
         let cb = rig.cb(0);
         cb.raw(&write_data(rig.base + 0x800));
         let compute = prepare(COMPUTE, &[cb.entry()]);
-        count_draw(Err(StampRefusal::Unapplied));
+        count_draw(Err(StampRefusal::Unapplied), || (false, None));
         std::thread::scope(|scope| {
             // Hold the old apply in note_unlisted, after admission and inside FOLD.
             let hold = LIVE_UNLISTED.read();
@@ -993,7 +1068,9 @@ fn stamp_compute_apply_overlapping_rearm_keeps_new_timer_zero() {
         });
         let mut out = String::new();
         render(&mut out, "K2", Some(6), E + 1, 1);
-        assert!(out.ends_with(" compute_apply_us=0.0 compute_apply_us_per_flip=0.000 reach_unlisted_queue=0 reach_hop_cap=0\n"), "{out}");
+        let stamp = out.lines().find(|line| line.starts_with("NPASS CLIP_STAMP ")).unwrap();
+        assert!(stamp.ends_with(" compute_apply_us=0.0 compute_apply_us_per_flip=0.000 reach_unlisted_queue=0 reach_hop_cap=0"), "{out}");
+        assert!(!out.contains(" reason=clip_stamp_unapplied "), "{out}");
     });
 }
 

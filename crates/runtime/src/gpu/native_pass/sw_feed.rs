@@ -2,12 +2,16 @@
 //! TRACE-C2W-PUBLISH-ORDER.md). The whole Spot pass calls exactly these five functions, nothing else of 7B's, so the
 //! 7B merge replaces these bodies and touches no caller.
 //!
-//! TODO(7B merge): the bodies are no-ops here because 7B's registry (`clip::stamp::sw`, rperf-7b d72a15d1) is not on
-//! this branch. At the merge each body calls 7B's function of the same name: `publish_pass` and `publish_refused`
-//! take 7B's `dp::Record` / `dp::RefusedSuffix` shapes (7B keys on `spot_pass(epoch, producer, bind_serial)` plus its
-//! own stream read, not on the CP-built record, which is not complete at the guest submit), `retire_pass` maps the
-//! refusal name to a `StampRefusal`, and `commit_pass` returns 7B's bool. Until then every pass stays uncommitted,
-//! which 7B reads as `clip_stamp_pass_uncommitted`: a stub never credits a clip.
+//! Wired to 7B's registry (`clip::stamp::sw`). 7B's records are built by its own submit path from `spot_pass(epoch,
+//! producer, bind_serial)` plus its stream read, and carry the accepted-entry identity (`dp::Accepted`: queue,
+//! submission, entry) that this seam does not know. So the pass is found by its capture identity (`live_records`) and
+//! 7B's calls are made with that record's `Accepted`:
+//! - `publish_pass`, `publish_lifecycle`: nothing to hand over from here. 7B builds and publishes the record at its
+//!   submit (`publish_finished`, UE's submit-path call, not here), and 7B's own stamp table already publishes the
+//!   buffer lifecycle (`sw::publish_lifecycle` is private to `clip::stamp`).
+//! - `publish_refused`, `retire_pass`: the pass's published record, if 7B has one, is withdrawn by the refusal.
+//!   7B's builder refuses a pass its capture refused or left open by itself (`dp::Refusal::Unclosed`).
+//! - `commit_pass`: 7B's commit of the found record; false when 7B has no record of the pass (never credited).
 //!
 //! The call discipline the caller keeps (and its tests check):
 //! - `publish_pass` / `publish_refused` at the producer seal (before 7B's submit-time fold), keyed by the seal's
@@ -15,8 +19,11 @@
 //! - `publish_lifecycle` at seal-store construct, grow and reset.
 //! - `retire_pass(key, Some(name))` on any execution refusal of a published pass.
 //! - `commit_pass(key)` only right after `publish_spot` returned Ok, on the same thread, before the next packet.
-//! native: seam only. Not yet checked.
-#![allow(dead_code)] // The producer seal and the 7B merge call these; the whole-pass close calls retire and commit.
+//! native: wired to 7B's SW registry. Not yet checked on a boot.
+#![allow(dead_code)] // The producer seal and the whole-pass close call these.
+
+use super::clip::stamp::{StampRefusal, sw};
+use super::packet::depth_pass as dp;
 
 /// The key a Spot pass is published under: `spot_pass(epoch, producer, bind_serial)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -34,7 +41,8 @@ pub(in crate::gpu) enum Lifecycle {
     Reset,
 }
 
-/// A closed producer seal, whole. 7B may now consult it at its submit-time fold. Stub: nothing.
+/// A closed producer seal, whole. 7B builds its record from the seal at its submit-time fold, so there is nothing to
+/// hand over here.
 #[inline]
 pub(in crate::gpu) fn publish_pass(key: PassKey) {
     #[cfg(test)]
@@ -42,15 +50,16 @@ pub(in crate::gpu) fn publish_pass(key: PassKey) {
     let _ = key;
 }
 
-/// A seal that must not be used, by name (e.g. `spot_pass_unclosed`). Stub: nothing.
+/// A seal that must not be used, by name (e.g. `spot_pass_unclosed`). A record 7B already holds for it is withdrawn.
 #[inline]
 pub(in crate::gpu) fn publish_refused(key: PassKey, name: &'static str) {
     #[cfg(test)]
     log::push(Call::PublishRefused(key, name));
-    let _ = (key, name);
+    if let Some(accepted) = accepted(key) { sw::retire_pass(accepted, Some(withdrawal(name))); }
 }
 
-/// A seal-store construct, grow or reset of the buffer `cb` (generation `generation`). Stub: nothing.
+/// A seal-store construct, grow or reset of the buffer `cb` (generation `generation`). 7B's stamp table publishes its
+/// own buffer lifecycle, so nothing is handed over here.
 #[inline]
 pub(in crate::gpu) fn publish_lifecycle(epoch: u64, cb: u64, generation: u64, what: Lifecycle) {
     #[cfg(test)]
@@ -58,22 +67,36 @@ pub(in crate::gpu) fn publish_lifecycle(epoch: u64, cb: u64, generation: u64, wh
     let _ = (epoch, cb, generation, what);
 }
 
-/// The pass did not execute natively: 7B drops it, with the refusal's name. Stub: nothing.
+/// The pass did not execute natively: 7B drops it. With a refusal the pass is withdrawn (`clip_stamp_pass_uncommitted`,
+/// or `spot_pass_unclosed` for the producer's own name); without one it is settled.
 #[inline]
 pub(in crate::gpu) fn retire_pass(key: PassKey, refusal: Option<&'static str>) {
     #[cfg(test)]
     log::push(Call::Retire(key, refusal));
-    let _ = (key, refusal);
+    if let Some(accepted) = accepted(key) { sw::retire_pass(accepted, refusal.map(withdrawal)); }
 }
 
 /// The pass's native depth image is published and the CP goes on: 7B may credit the clip. Returns whether 7B
-/// committed it. Stub: false (uncommitted).
+/// committed it: false when 7B holds no record of the pass.
 #[inline]
 pub(in crate::gpu) fn commit_pass(key: PassKey) -> bool {
     #[cfg(test)]
     log::push(Call::Commit(key));
-    let _ = key;
-    false
+    accepted(key).is_some_and(sw::commit_pass)
+}
+
+/// 7B's accepted-entry identity of the pass `key` names, from the record it published (matched on the capture's own
+/// identity). None while 7B holds no record of it.
+fn accepted(key: PassKey) -> Option<dp::Accepted> {
+    sw::live_records(key.epoch).into_iter().find_map(|record| {
+        let identity = record.capture().identity;
+        (identity.producer == key.producer && identity.bind_serial == key.bind_serial).then(|| record.accepted())
+    })
+}
+
+/// The name a withdrawn pass refuses by: the producer's own unclosed name, else not committed.
+fn withdrawal(name: &'static str) -> StampRefusal {
+    if name == StampRefusal::SpotPassUnclosed.name() { StampRefusal::SpotPassUnclosed } else { StampRefusal::PassUncommitted }
 }
 
 /// The calls a test saw, in order, on this thread.

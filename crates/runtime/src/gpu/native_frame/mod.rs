@@ -20,6 +20,7 @@
 //! them): see `render_rows`.
 
 pub(crate) mod detile;
+pub mod census;
 pub mod effects;
 pub mod file_host;
 pub(crate) mod offscreen;

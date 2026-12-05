@@ -221,6 +221,35 @@ pub fn shader_code_size(addr: u64) -> Option<usize> {
     SHADERS.lock().programs.get(&addr).map(|entry| entry.size).filter(|&n| n > 0 && n < 1 << 20)
 }
 
+/// Test tool (the saved-frame census): registers a shader object read back from a save, whose header is already
+/// relocated (the title's own `sceAgcCreateShader` ran before the save), so program sizes are known as in the game.
+/// Only the registry entry is made: no capture, no store stamp, no publication. Returns the program address.
+pub(crate) fn register_saved_shader(h: u64, code: u64) -> Result<u64, &'static str> {
+    use shader::*;
+    unsafe {
+        if rd32(h) != MAGIC || rd32(h + 4) != VERSION {
+            return Err("header_magic");
+        }
+        let stage = *((h + TYPE) as *const u8);
+        let lo_reg = program_register(stage).ok_or("stage_without_program_register")?;
+        let regs = rd64(h + SH_REGS);
+        let n = *((h + NUM_SH) as *const u8) as u64;
+        for i in 0..n.saturating_sub(1) {
+            let e = regs + 8 * i;
+            if rd32(e) == lo_reg {
+                let addr = ((rd32(e + 4) as u64) << 8) | (((rd32(e + 12) & 0xFF) as u64) << 40);
+                let code_bytes = u64::from(rd32(h + SHADER_SIZE));
+                let size = (code + code_bytes).saturating_sub(addr);
+                let number = REGISTRATIONS.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+                SHADERS.lock().programs.insert(addr, ShaderRegistration { size: size as usize, instance_slot: instance_offset_slot_of(h, stage), capture_stamp: false, number });
+                SHADERS_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                return Ok(addr);
+            }
+        }
+        Err("program_register_pair_missing")
+    }
+}
+
 /// User-data slot (counted from the stage's first user SGPR) in which the
 /// program at `addr` expects a draw's start instance, if it has one.
 pub fn instance_offset_slot(addr: u64) -> Option<u32> {

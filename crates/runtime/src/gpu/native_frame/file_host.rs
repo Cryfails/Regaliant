@@ -228,7 +228,7 @@ impl Save {
 
     /// The raw bytes of the block with this hash, inflated on first use. A block is accepted only when it inflates
     /// (zlib or raw deflate) to exactly its recorded length and its hash checks.
-    fn raw_block(&self, hash: u64) -> Result<Arc<Vec<u8>>, (&'static str, String)> {
+    pub(super) fn raw_block(&self, hash: u64) -> Result<Arc<Vec<u8>>, (&'static str, String)> {
         if let Some(r) = self.raw.lock().get(&hash) {
             return r.clone().map_err(|e| (HOLE_BLOCK_UNREADABLE, e));
         }

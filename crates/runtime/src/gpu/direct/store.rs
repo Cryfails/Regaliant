@@ -14,6 +14,7 @@ use rdna::translate::{Spec, Stage};
 pub(in crate::gpu::native_pass) mod kinds;
 mod layout;
 mod native;
+pub(crate) mod census;
 pub(in crate::gpu::native_pass) mod recipe;
 pub(crate) mod ready;
 pub(crate) mod startup;

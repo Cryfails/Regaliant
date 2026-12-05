@@ -570,6 +570,8 @@ pub struct FrameInput {
     pub before: Vec<(u64, Vec<u8>)>,
     /// CP writes too large to undo: (address, bytes).
     pub unrestored: Vec<(u64, u64)>,
+    /// Command buffers the CP fetched again with other words than the kept first copy: named holes.
+    pub refetched_changed: Vec<u64>,
 }
 
 pub struct Analysis {
@@ -668,6 +670,9 @@ pub fn analyse(input: &FrameInput, mem: Arc<dyn GuestMem>, gpu_image: Arc<dyn Fn
         if want.range(first * BLOCK..=last * BLOCK).next().is_some() {
             holes.push(("cp_write_not_undone".to_string(), a));
         }
+    }
+    for &a in &input.refetched_changed {
+        holes.push(("cmd_refetched_changed".to_string(), a));
     }
     let mut blocks = Vec::with_capacity(want.len());
     for (addr, o) in want {

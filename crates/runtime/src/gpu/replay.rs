@@ -120,6 +120,10 @@ static FETCHING: AtomicBool = AtomicBool::new(false);
 static FETCHED: Mutex<Vec<(u64, Vec<u32>)>> = Mutex::new(Vec::new());
 /// CP writes of the saved frame too large to keep the contents before: (address, bytes).
 static BIG_WRITES: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+/// Command buffers the CP fetched again in the frame with other words than the kept copy (their bases).
+static REFETCHED_CHANGED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+/// Earlier flips were still queued when the frame's picture was requested: the picture may be an earlier frame's.
+static PICTURE_UNCERTAIN: AtomicBool = AtomicBool::new(false);
 
 /// Whether the CP's command-buffer fetches are being noted (one flag test per buffer).
 #[inline]
@@ -133,7 +137,20 @@ pub fn note_fetch(base: u64, words: &[u32]) {
         return;
     }
     let mut g = FETCHED.lock();
-    if !g.iter().any(|(b, w)| *b == base && w.len() == words.len()) {
+    let mut same = false;
+    for (_, w) in g.iter().filter(|(b, _)| *b == base) {
+        let n = w.len().min(words.len());
+        if w[..n] != words[..n] {
+            // (Fetched again with other words: the first copy is kept and the replay names the base a hole.)
+            let mut c = REFETCHED_CHANGED.lock();
+            if !c.contains(&base) {
+                c.push(base);
+            }
+            return;
+        }
+        same |= w.len() == words.len();
+    }
+    if !same {
         g.push((base, words.to_vec()));
     }
 }
@@ -648,6 +665,10 @@ pub fn start_save(dir: Option<std::path::PathBuf>, frames: u32, screen: String) 
     if super::native_frame::selected() {
         return Err("the save tool runs in an old-core boot (DS_NATIVE_FRAME unset)".into());
     }
+    // (Checked before the folder is made: a refused start leaves no empty save behind.)
+    if ACTIVE.load(Ordering::SeqCst) {
+        return Err("a replay or save is in progress".into());
+    }
     let target = match dir {
         Some(d) => {
             if d.join("meta.txt").exists() || d.join("blocks.bin").exists() {
@@ -719,6 +740,7 @@ fn record_save_frame(first: bool, shot: Option<&std::path::Path>) -> bool {
         UNRESTORED.store(0, Ordering::Relaxed);
         BIG_WRITES.lock().clear();
         FETCHED.lock().clear();
+        REFETCHED_CHANGED.lock().clear();
         ST.lock().frame.clear();
         SAVING.store(true, Ordering::SeqCst);
         FETCHING.store(true, Ordering::SeqCst);
@@ -728,6 +750,7 @@ fn record_save_frame(first: bool, shot: Option<&std::path::Path>) -> bool {
         while crate::hle::libs::videoout::flips_pending() > 0 && t0.elapsed() < Duration::from_secs(2) {
             std::thread::sleep(Duration::from_millis(2));
         }
+        PICTURE_UNCERTAIN.store(crate::hle::libs::videoout::flips_pending() > 0, Ordering::SeqCst);
         if let Some(p) = shot {
             *crate::hle::libs::videoout::SHOT_PATH.lock() = Some(p.to_path_buf());
         }
@@ -783,7 +806,8 @@ fn drive_save(mut target: Option<(std::path::PathBuf, super::native_frame::savef
         let fetched = std::mem::take(&mut *FETCHED.lock());
         let before = std::mem::take(&mut BEFORE.lock().0);
         let unrestored = std::mem::take(&mut *BIG_WRITES.lock());
-        let input = save::FrameInput { subs, fetched, before, unrestored };
+        let refetched_changed = std::mem::take(&mut *REFETCHED_CHANGED.lock());
+        let input = save::FrameInput { subs, fetched, before, unrestored, refetched_changed };
         let t0 = Instant::now();
         let a = save::analyse(&input, Arc::new(save::LiveMem), save::live_gpu_image(), save::live_display());
         let took = t0.elapsed();
@@ -798,6 +822,8 @@ fn drive_save(mut target: Option<(std::path::PathBuf, super::native_frame::savef
                 if let Some(p) = &shot {
                     if !wait_picture(p) {
                         extra.push(("picture_not_taken".to_string(), flip));
+                    } else if PICTURE_UNCERTAIN.load(Ordering::SeqCst) {
+                        extra.push(("picture_flip_uncertain".to_string(), flip));
                     }
                 }
                 let t1 = Instant::now();

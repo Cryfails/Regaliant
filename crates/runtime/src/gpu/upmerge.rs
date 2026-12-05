@@ -6,6 +6,7 @@
 //! that alpha and applying the exposure the TAA applies to its input (its output is pre-exposed:
 //! the first float of the TAA's own constant buffer; `rdna::kernels::rgb_merge`).
 
+use crate::gpu::native_pass::direct::work::{DeviceWork, Site};
 use super::vk::ctx;
 use ash::vk;
 use parking_lot::Mutex;
@@ -81,9 +82,9 @@ unsafe fn new_merge() -> Result<Merge, String> {
         let dsls = [dsl];
         let layout = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&dsls).push_constant_ranges(&pcr), None).map_err(|e| format!("merge layout: {e}"))?;
         let code = rdna::kernels::rgb_merge();
-        let module = d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).map_err(|e| format!("merge module: {e}"))?;
+        let module = d.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None, Site::Upmerge).map_err(|e| format!("merge module: {e}"))?;
         let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
-        let pipeline = d.create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)], None).map_err(|(_, e)| format!("merge pipeline: {e}"))?[0];
+        let pipeline = d.work_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)], None, Site::Upmerge).map_err(|(_, e)| format!("merge pipeline: {e}"))?[0];
         d.destroy_shader_module(module, None);
         let sci = vk::SamplerCreateInfo::default()
             .mag_filter(vk::Filter::LINEAR)
@@ -108,10 +109,10 @@ unsafe fn new_merge() -> Result<Merge, String> {
         let up_pcr = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 16 }];
         let up_layout = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&up_dsls).push_constant_ranges(&up_pcr), None).map_err(|e| format!("merge-up layout: {e}"))?;
         let up_code = rdna::kernels::rgb_merge_up();
-        let up_module = d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&up_code), None).map_err(|e| format!("merge-up module: {e}"))?;
+        let up_module = d.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(&up_code), None, Site::Upmerge).map_err(|e| format!("merge-up module: {e}"))?;
         let up_stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(up_module).name(c"main");
         let up_pipeline = d
-            .create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(up_stage).layout(up_layout)], None)
+            .work_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(up_stage).layout(up_layout)], None, Site::Upmerge)
             .map_err(|(_, e)| format!("merge-up pipeline: {e}"))?[0];
         d.destroy_shader_module(up_module, None);
         Ok(Merge { layout, pipeline, sampler, up_layout, up_pipeline, target: None, retired: Vec::new() })
@@ -357,9 +358,9 @@ unsafe fn new_expo() -> Result<Expo, String> {
         let dsls = [dsl];
         let layout = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&dsls), None).map_err(|e| format!("exposure layout: {e}"))?;
         let code = rdna::kernels::exposure_copy();
-        let module = d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).map_err(|e| format!("exposure module: {e}"))?;
+        let module = d.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None, Site::Upmerge).map_err(|e| format!("exposure module: {e}"))?;
         let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
-        let pipeline = d.create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)], None).map_err(|(_, e)| format!("exposure pipeline: {e}"))?[0];
+        let pipeline = d.work_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)], None, Site::Upmerge).map_err(|(_, e)| format!("exposure pipeline: {e}"))?[0];
         d.destroy_shader_module(module, None);
         let ici = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
@@ -474,9 +475,9 @@ unsafe fn new_mask() -> Result<Mask, String> {
         let dsls = [dsl];
         let layout = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&dsls).push_constant_ranges(&pcr), None).map_err(|e| format!("mask layout: {e}"))?;
         let code = rdna::kernels::upscale_mask();
-        let module = d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).map_err(|e| format!("mask module: {e}"))?;
+        let module = d.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None, Site::Upmerge).map_err(|e| format!("mask module: {e}"))?;
         let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
-        let pipeline = d.create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)], None).map_err(|(_, e)| format!("mask pipeline: {e}"))?[0];
+        let pipeline = d.work_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)], None, Site::Upmerge).map_err(|(_, e)| format!("mask pipeline: {e}"))?[0];
         d.destroy_shader_module(module, None);
         Ok(Mask { layout, pipeline, img: None, retired: Vec::new() })
     }

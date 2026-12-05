@@ -6,6 +6,7 @@
 //! dynamic-rendering instances that last while the attachments stay the same.
 
 use super::*;
+use crate::gpu::native_pass::direct::work::{DeviceWork, Site};
 use ash::vk::Handle as _;
 pub(crate) use crate::gpu::gfx_key::GfxState;
 use crate::gpu::gfx_key::{GfxKey, GfxStageKey, MAX_RT, rect_gs_mask, target_write_mask};
@@ -1907,7 +1908,7 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
         let layout = c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts).push_constant_ranges(ranges), None).map_err(|e| format!("pipeline layout: {e}"))?;
         let module = |code: &[u32]| {
             let t = std::time::Instant::now();
-            let m = c.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&super::module_code(code)), None).map_err(|e| format!("shader module: {e}"));
+            let m = c.device.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(&super::module_code(code)), None, Site::Draw).map_err(|e| format!("shader module: {e}"));
             crate::gpu::pcache::note_module(t.elapsed().as_nanos() as u64);
             m
         };
@@ -2041,7 +2042,7 @@ fn graphics_pipeline(key: &GfxKey, hkey: u64, vs: StageTr, ps: Option<StageTr>, 
                 bi = crate::gpu::vk::pbin::BinaryInfo { s_type: crate::gpu::vk::pbin::ST_BINARY_INFO, p_next: gpci.p_next, binary_count: b.len() as u32, p_binaries: b.as_ptr() };
                 gpci.p_next = &bi as *const crate::gpu::vk::pbin::BinaryInfo as *const std::ffi::c_void;
             }
-            c.device.create_graphics_pipelines(via.cache, &[gpci], None).map(|v| v[0]).map_err(|(_, e)| format!("graphics pipeline: {e}"))
+            c.device.work_graphics_pipelines(via.cache, &[gpci], None, Site::Draw).map(|v| v[0]).map_err(|(_, e)| format!("graphics pipeline: {e}"))
         });
         for (_, m) in modules {
             c.device.destroy_shader_module(m, None);

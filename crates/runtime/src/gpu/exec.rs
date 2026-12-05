@@ -12,6 +12,7 @@
 //!
 //! Enabled with `DS_GPU=1` (dispatches are otherwise only decoded).
 
+use crate::gpu::native_pass::direct::work::{DeviceWork, Site};
 use super::cp::{Cp, Space};
 use super::shaders::{self, Prepared, Resolved};
 use super::verify;
@@ -5373,7 +5374,7 @@ fn compute_pipeline(out: &rdna::translate::Output, push_mode: bool, cache_key: O
             let layout = c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts).push_constant_ranges(ranges), None).map_err(|e| format!("pipeline layout: {e}"))?;
             let code = module_code(&out.spirv);
             let tm = std::time::Instant::now();
-            let module = c.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).map_err(|e| format!("shader module: {e}"))?;
+            let module = c.device.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None, Site::Exec).map_err(|e| format!("shader module: {e}"))?;
             super::pcache::note_module(tm.elapsed().as_nanos() as u64);
             let mut req32 = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(32);
             let mut stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
@@ -5395,7 +5396,7 @@ fn compute_pipeline(out: &rdna::translate::Output, push_mode: bool, cache_key: O
                     bi = super::vk::pbin::BinaryInfo { s_type: super::vk::pbin::ST_BINARY_INFO, p_next: ci.p_next, binary_count: b.len() as u32, p_binaries: b.as_ptr() };
                     ci.p_next = &bi as *const super::vk::pbin::BinaryInfo as *const std::ffi::c_void;
                 }
-                c.device.create_compute_pipelines(via.cache, &[ci], None).map(|v| v[0]).map_err(|(_, e)| format!("compute pipeline: {e}"))
+                c.device.work_compute_pipelines(via.cache, &[ci], None, Site::Exec).map(|v| v[0]).map_err(|(_, e)| format!("compute pipeline: {e}"))
             };
             // (The module as the driver gets it: `module_code`'s declaration included.)
             let _crumb = super::pcache::Crumb::set(|| format!("compute pipeline c{:016x}", cache_key.unwrap_or(0)), || vec![("cs", module_code(&out.spirv).into_owned())]);
@@ -8875,10 +8876,10 @@ fn merge_pipe() -> Result<&'static MergePipe, String> {
             let ranges = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 8 }];
             let layout = c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts).push_constant_ranges(&ranges), None).map_err(|e| format!("merge layout: {e}"))?;
             let code = rdna::kernels::shadow_merge();
-            let module = c.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).map_err(|e| format!("merge module: {e}"))?;
+            let module = c.device.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None, Site::Exec).map_err(|e| format!("merge module: {e}"))?;
             let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
             let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
-            let pipeline = super::pcache::with_cache('i', 1, |cache| c.device.create_compute_pipelines(cache, &[ci], None)).map_err(|(_, e)| format!("merge pipeline: {e}"));
+            let pipeline = super::pcache::with_cache('i', 1, |cache| c.device.work_compute_pipelines(cache, &[ci], None, Site::Exec)).map_err(|(_, e)| format!("merge pipeline: {e}"));
             c.device.destroy_shader_module(module, None);
             Ok(MergePipe { pipeline: pipeline?[0], layout, set_layout })
         }
@@ -8901,14 +8902,14 @@ fn gather_pipe() -> Result<&'static MergePipe, String> {
             let ranges = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 16 }];
             let layout = c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts).push_constant_ranges(&ranges), None).map_err(|e| format!("gather layout: {e}"))?;
             let code = rdna::kernels::mirror_gather();
-            let module = c.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).map_err(|e| format!("gather module: {e}"))?;
+            let module = c.device.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None, Site::Exec).map_err(|e| format!("gather module: {e}"))?;
             let mut req32 = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(32);
             let mut stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
             if c.wants_subgroup32(vk::ShaderStageFlags::COMPUTE) {
                 stage = stage.push_next(&mut req32);
             }
             let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
-            let pipeline = super::pcache::with_cache('i', 6, |cache| c.device.create_compute_pipelines(cache, &[ci], None)).map_err(|(_, e)| format!("gather pipeline: {e}"));
+            let pipeline = super::pcache::with_cache('i', 6, |cache| c.device.work_compute_pipelines(cache, &[ci], None, Site::Exec)).map_err(|(_, e)| format!("gather pipeline: {e}"));
             c.device.destroy_shader_module(module, None);
             Ok(MergePipe { pipeline: pipeline?[0], layout, set_layout })
         }

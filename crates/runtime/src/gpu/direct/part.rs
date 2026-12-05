@@ -66,6 +66,9 @@ refusals! {
     ShaderControlUnread => "shader_control_unread", StencilRefmaskUnread => "stencil_refmask_unread",
     SampleMaskUnread => "sample_mask_unread", AlphaCoverageUnread => "alpha_to_coverage_unread",
     StreamoutUnproven => "streamout_unproven", ClearIntentUnread => "clear_intent_unread",
+    WitnessAbsent => "witness_absent", PacketConsumedUnchecked => "packet_consumed_unchecked",
+    NumInstancesZero => "num_instances_zero", InstanceSlotReadDiffers => "instance_slot_read_differs",
+    DrawInitiatorUnsupported => "draw_initiator_unsupported",
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

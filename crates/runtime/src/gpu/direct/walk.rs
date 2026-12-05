@@ -37,7 +37,7 @@ pub enum Outcome {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct IndexBinding {
+pub(in crate::gpu::native_pass) struct IndexBinding {
     pub buffer: vk::Buffer,
     pub offset: u64,
     pub format: vk::IndexType,
@@ -51,6 +51,7 @@ pub struct Rendering {
     pub samples: vk::SampleCountFlags,
     pub area: vk::Rect2D,
     pub layers: u32,
+    pub load_store: LoadStore,
 }
 
 #[cfg(test)]
@@ -91,6 +92,7 @@ fn rendering(state: &DerivedState, resolver: &impl ResourceResolver) -> Result<R
         samples: state.samples,
         area: state.area,
         layers: state.layers,
+        load_store: state.load_store,
         color_count: state.color_count,
     })
 }
@@ -155,18 +157,19 @@ impl<F: FnOnce()> Sink for DeferSink<'_, F> {
     }
 
     fn begin_rendering(&mut self, rendering: Rendering) {
-        fn info(v: Option<ResolvedView>) -> vk::RenderingAttachmentInfo<'static> {
+        fn info(v: Option<ResolvedView>, operations: LoadStore) -> vk::RenderingAttachmentInfo<'static> {
             let (handle, layout) = v.map_or((vk::ImageView::null(), vk::ImageLayout::UNDEFINED), |v| {
                 (v.handle, v.layout)
             });
             vk::RenderingAttachmentInfo::default()
                 .image_view(handle)
                 .image_layout(layout)
-                .load_op(vk::AttachmentLoadOp::LOAD)
-                .store_op(vk::AttachmentStoreOp::STORE)
+                .load_op(operations.load)
+                .store_op(operations.store)
         }
-        let colors = rendering.colors.map(info);
-        let ds = info(rendering.depth_stencil.map(|(view, _)| view));
+        let operations = rendering.load_store;
+        let colors = rendering.colors.map(|view| info(view, operations));
+        let ds = info(rendering.depth_stencil.map(|(view, _)| view), operations);
         let mut begin = vk::RenderingInfo::default()
             .render_area(rendering.area)
             .layer_count(rendering.layers)
@@ -269,7 +272,7 @@ impl<F: FnOnce()> Sink for DeferSink<'_, F> {
     }
 }
 
-pub(super) struct PreparedRun {
+pub(in crate::gpu::native_pass) struct PreparedRun {
     shaders: GraphicsShaders,
     layout: vk::PipelineLayout,
     descriptors: Descriptors,
@@ -280,7 +283,7 @@ pub(super) struct PreparedRun {
 impl PreparedRun {
     /// A run's bindings: its shader objects and pipeline layout, its push descriptors, the SGPR block offsets
     /// (in words, from the part's block base) of its two stages, and its index binding.
-    pub(super) fn new(shaders: GraphicsShaders, layout: vk::PipelineLayout, descriptors: Descriptors,
+    pub(in crate::gpu::native_pass) fn new(shaders: GraphicsShaders, layout: vk::PipelineLayout, descriptors: Descriptors,
         relative_bases: [u32; 2], index: IndexBinding,
     ) -> Self {
         Self { shaders, layout, descriptors, relative_bases, index }
@@ -334,6 +337,25 @@ impl PartEmitter {
     }
 }
 
+/// Price the state commands through exactly the same visit used by PartEmitter.
+fn opener_budget(state: &State, previous: Option<&State>, caps: Capabilities, bindings: usize) -> defer::NativeBudget {
+    let mut words = bindings;
+    let calls = state.visit(previous, caps, |command| {
+        words += match command {
+            Command::Viewports(_) => 3,
+            Command::Scissors(_) => 2,
+            _ => 0,
+        };
+    });
+    defer::NativeBudget { ops: 4 + calls.recorded as usize, words }
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::gpu::native_pass) struct RunBudget {
+    pub cold: defer::NativeBudget,
+    pub changed: defer::NativeBudget,
+}
+
 /// One run of a part as the emitter binds it: its graphics state and its prepared bindings.
 struct PartRun {
     state: State,
@@ -344,26 +366,47 @@ struct PartRun {
 /// block they share. It builds the sink over the executor's command buffer for each member and records nothing
 /// but what `PartEmitter::issue` records: a run's first member binds (shaders, state, descriptors, push
 /// constants, index), every other member of the run only draws.
-pub(super) struct PartRecorder {
+pub(in crate::gpu::native_pass) struct PartRecorder {
     emitter: PartEmitter,
     runs: Vec<PartRun>,
     uploaded: Uploaded,
 }
 
 impl PartRecorder {
-    pub(super) fn new(caps: Capabilities) -> Self {
+    pub(in crate::gpu::native_pass) fn new(caps: Capabilities) -> Self {
         Self { emitter: PartEmitter::new(caps), runs: Vec::new(), uploaded: Uploaded::default() }
     }
 
     /// A new part over the SGPR block `uploaded`: no runs, nothing bound. The run list keeps its capacity.
-    pub(super) fn start(&mut self, uploaded: Uploaded) {
+    pub(in crate::gpu::native_pass) fn start(&mut self, uploaded: Uploaded) {
         self.runs.clear();
         self.uploaded = uploaded;
         self.emitter.reset();
     }
 
     /// The next run of the part, with the graphics state its first member binds.
-    pub(super) fn push(&mut self, state: State, run: PreparedRun) { self.runs.push(PartRun { state, run }); }
+    pub(in crate::gpu::native_pass) fn push(&mut self, state: State, run: PreparedRun) { self.runs.push(PartRun { state, run }); }
+
+    /// Bind, descriptors, push bases and index, followed by the actual state delta.
+    /// Price a cold cut from the same absolute run even if its first draw was skipped.
+    pub(in crate::gpu::native_pass) fn budget(&self, out: &mut Vec<RunBudget>) {
+        out.clear();
+        let caps = self.emitter.caps;
+        let slots = 2 + usize::from(caps.geometry_shader);
+        let mut previous = None;
+        for part in &self.runs {
+            let bindings = super::plan::run_words(slots, part.run.descriptors.items().len());
+            let cold = opener_budget(&part.state, None, caps, bindings);
+            let changed = previous.map_or(cold, |previous|
+                opener_budget(&part.state, Some(previous), caps, bindings));
+            out.push(RunBudget { cold, changed });
+            previous = Some(&part.state);
+        }
+    }
+
+    pub(in crate::gpu::native_pass) fn check_samples(&self, samples: vk::SampleCountFlags) -> bool {
+        self.runs.iter().all(|run| run.state.samples == samples)
+    }
 
     /// Records member `draw` of run `run` into `cb`: false, and nothing recorded, for a run the part does not have.
     ///

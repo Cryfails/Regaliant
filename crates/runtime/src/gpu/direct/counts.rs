@@ -99,6 +99,407 @@ pub(in crate::gpu) fn take_keys() -> ([u64; key::GROUPS], u64) { (KEY_LOOKUPS.ta
 
 pub(in crate::gpu) fn arm_keys(armed: bool) { D1_KEYS_ARMED.store(armed, Relaxed); }
 
+// C2_WORDS_CMP, old side (SPEC-C2-WORDS-CMP section 2; C2W.28). The draw hook (`exec/draw.rs`, after the stage loop)
+// copies the in-scope words of each stage's SGPR block: user words `0..user_count`, the scalar-load words, and the
+// two code base words. Nothing is printed here; the native part compares against these tables.
+/// Set by `arm_window` for a window armed with `words_cmp` and cleared when it ends: the one flag the draw hook reads.
+/// Off, the hook costs one not-taken branch (and no load at all outside a lowering window).
+pub(in crate::gpu) static WORDS_CMP_ARMED: AtomicBool = AtomicBool::new(false);
+
+pub(in crate::gpu) mod words_cmp {
+    use super::*;
+    use parking_lot::Mutex;
+    use std::sync::OnceLock;
+
+    /// In-scope words kept for a stage (user words, load words and the code base pair). A larger block is `block_missing`.
+    pub const WORDS: usize = 128;
+    /// Scalar loads kept for a stage's layout.
+    pub const LOADS: usize = 24;
+    /// Members kept in a recorder's ring. The native part reads a member's block at the same draw, so the ring only has to
+    /// outlast one member.
+    pub const MEMBERS: usize = 256;
+    /// Recorder tables (one for each recording thread). A thread past the pool counts `no_table`.
+    pub const TABLES: usize = 16;
+    /// Dwords of user data at the start of a stage's SGPR block (`rdna::translate::SGPR_DATA_USER`).
+    pub const USER: usize = 32;
+
+    /// A member: (slot, serial, member, epoch) of `Lower.draw_hint`.
+    pub type Key = (usize, u64, usize, u64);
+
+    pub const ABSENT: u8 = 0;
+    pub const RECORDED: u8 = 1;
+    pub const MISSING: u8 = 2;
+
+    /// What the hook hands over for one stage.
+    pub struct View<'a> {
+        pub user_count: usize,
+        pub load_dwords: [u32; LOADS],
+        pub loads: usize,
+        pub code_base: usize,
+        /// The stage's whole SGPR data block (`Prepared::sgpr_data`).
+        pub data: &'a [u32],
+        /// The stage is in `sw_hits` (`tune gpu_stage_words`): the GPU copies its load words after the draw.
+        pub gpu_words: bool,
+    }
+
+    /// One stage of a recorded member: its layout and its in-scope words in block order.
+    #[derive(Clone, Copy)]
+    pub struct Stage {
+        pub state: u8,
+        pub gpu_words: bool,
+        pub user_count: u8,
+        pub loads: u8,
+        /// Each load's (offset, width) in the block.
+        pub load_at: [(u16, u16); LOADS],
+        pub code_base: u16,
+        pub len: u16,
+        pub words: [u32; WORDS],
+    }
+
+    impl Stage {
+        const EMPTY: Stage = Stage { state: ABSENT, gpu_words: false, user_count: 0, loads: 0, load_at: [(0, 0); LOADS], code_base: 0, len: 0, words: [0; WORDS] };
+        /// The words recorded: user words, then each load's, then the code base pair.
+        pub fn words(&self) -> &[u32] { &self.words[..self.len as usize] }
+    }
+
+    #[derive(Clone, Copy)]
+    pub struct Entry {
+        pub key: Key,
+        pub stages: [Stage; 2],
+    }
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct Totals {
+        pub members: u64,
+        pub stages: u64,
+        pub absent_stages: u64,
+        pub block_missing: u64,
+        pub gpu_stage_words: u64,
+        pub no_hint: u64,
+        pub no_table: u64,
+    }
+
+    struct Table {
+        next: u64,
+        counts: Totals,
+        entries: Vec<Entry>,
+    }
+
+    struct Pool {
+        tables: Vec<Mutex<Table>>,
+    }
+
+    static POOL: OnceLock<Pool> = OnceLock::new();
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    static GENERATION: AtomicU64 = AtomicU64::new(0);
+    static NO_HINT: AtomicU64 = AtomicU64::new(0);
+    static NO_TABLE: AtomicU64 = AtomicU64::new(0);
+
+    thread_local! {
+        /// (arming generation, table index) of this thread's claim.
+        static CLAIM: Cell<(u64, usize)> = const { Cell::new((0, usize::MAX)) };
+    }
+
+    /// Arm (allocating the pool once, here and never on the draw path) or disarm. Called by `arm_window` before the epoch
+    /// store, and by reset and report.
+    pub fn arm(armed: bool) {
+        if !armed {
+            WORDS_CMP_ARMED.store(false, Relaxed);
+            return;
+        }
+        let pool = POOL.get_or_init(|| Pool {
+            tables: (0..TABLES).map(|_| Mutex::new(Table {
+                next: 0, counts: Totals::default(),
+                entries: vec![Entry { key: (0, 0, 0, 0), stages: [Stage::EMPTY; 2] }; MEMBERS],
+            })).collect(),
+        });
+        for table in &pool.tables {
+            let mut table = table.lock();
+            table.next = 0;
+            table.counts = Totals::default();
+        }
+        NEXT.store(0, Relaxed);
+        NO_HINT.store(0, Relaxed);
+        NO_TABLE.store(0, Relaxed);
+        GENERATION.fetch_add(1, Relaxed);
+        WORDS_CMP_ARMED.store(true, Relaxed);
+    }
+
+    /// A member whose draw scope has no hint (a legacy walk).
+    pub fn note_no_hint() { NO_HINT.fetch_add(1, Relaxed); }
+
+    fn claim() -> Option<usize> {
+        let generation = GENERATION.load(Relaxed);
+        let (claimed, index) = CLAIM.get();
+        if claimed == generation { return (index != usize::MAX).then_some(index); }
+        let index = NEXT.fetch_add(1, Relaxed) as usize;
+        if index >= TABLES {
+            NO_TABLE.fetch_add(1, Relaxed);
+            CLAIM.set((generation, usize::MAX));
+            return None;
+        }
+        CLAIM.set((generation, index));
+        Some(index)
+    }
+
+    /// Copy the in-scope words of one stage. A block that does not hold them all is `MISSING`.
+    fn fill(into: &mut Stage, counts: &mut Totals, view: Option<&View<'_>>) {
+        let Some(view) = view else {
+            *into = Stage::EMPTY;
+            counts.absent_stages += 1;
+            return;
+        };
+        counts.stages += 1;
+        counts.gpu_stage_words += u64::from(view.gpu_words);
+        into.gpu_words = view.gpu_words;
+        let res_info = USER + view.load_dwords[..view.loads.min(LOADS)].iter().map(|&w| w as usize).sum::<usize>();
+        let need = view.user_count + (res_info - USER) + 2;
+        if view.loads > LOADS || view.user_count > USER || need > WORDS || view.code_base < res_info || view.data.len() < view.code_base + 2 {
+            into.state = MISSING;
+            into.len = 0;
+            counts.block_missing += 1;
+            return;
+        }
+        let data = view.data;
+        let mut len = view.user_count;
+        into.words[..len].copy_from_slice(&data[..len]);
+        let mut at = USER;
+        for (j, &width) in view.load_dwords[..view.loads].iter().enumerate() {
+            let width = width as usize;
+            into.load_at[j] = (at as u16, width as u16);
+            into.words[len..len + width].copy_from_slice(&data[at..at + width]);
+            len += width;
+            at += width;
+        }
+        into.words[len..len + 2].copy_from_slice(&data[view.code_base..view.code_base + 2]);
+        into.state = RECORDED;
+        into.user_count = view.user_count as u8;
+        into.loads = view.loads as u8;
+        into.code_base = view.code_base as u16;
+        into.len = (len + 2) as u16;
+    }
+
+    /// Record a member's stages (vertex, pixel; None: absent) into this thread's table. No allocation: the table was made by `arm`.
+    pub fn record(key: Key, stages: [Option<&View<'_>>; 2]) {
+        let Some(pool) = POOL.get() else { return; };
+        let Some(index) = claim() else { return; };
+        let mut table = pool.tables[index].lock();
+        let table = &mut *table;
+        let slot = (table.next % MEMBERS as u64) as usize;
+        table.next += 1;
+        table.counts.members += 1;
+        let entry = &mut table.entries[slot];
+        entry.key = key;
+        for (k, view) in stages.into_iter().enumerate() {
+            fill(&mut entry.stages[k], &mut table.counts, view);
+        }
+    }
+
+    /// This thread's latest record of `key`, if the ring still holds it.
+    pub fn with_member<R>(key: Key, read: impl FnOnce(&Entry) -> R) -> Option<R> {
+        let pool = POOL.get()?;
+        let (claimed, index) = CLAIM.get();
+        if claimed != GENERATION.load(Relaxed) || index == usize::MAX { return None; }
+        let table = pool.tables[index].lock();
+        let held = table.next.min(MEMBERS as u64);
+        (1..=held).map(|back| (table.next - back) as usize % MEMBERS)
+            .map(|slot| &table.entries[slot]).find(|entry| entry.key == key).map(read)
+    }
+
+    /// The window's sums over every table.
+    pub fn totals() -> Totals {
+        let mut sum = Totals { no_hint: NO_HINT.load(Relaxed), no_table: NO_TABLE.load(Relaxed), ..Default::default() };
+        if let Some(pool) = POOL.get() {
+            for table in pool.tables.iter().take(NEXT.load(Relaxed).min(TABLES as u64) as usize) {
+                let c = table.lock().counts;
+                sum.members += c.members;
+                sum.stages += c.stages;
+                sum.absent_stages += c.absent_stages;
+                sum.block_missing += c.block_missing;
+                sum.gpu_stage_words += c.gpu_stage_words;
+            }
+        }
+        sum
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use super::super::ARM_TEST;
+
+        const RESOURCES: usize = 2;
+
+        /// A stage's SGPR block as the translation lays it out: 32 user dwords, the loads, `RESOURCES` info blocks, the code base
+        /// pair, then LOD and address words. Each dword holds its own index plus `tag`, so a copy from the wrong place shows.
+        fn block(widths: &[u32], tag: u32) -> (Vec<u32>, usize) {
+            let res_info = USER + widths.iter().sum::<u32>() as usize;
+            let code_base = res_info + 4 * RESOURCES;
+            ((0..code_base + 2 + 6).map(|i| i as u32 + tag).collect(), code_base)
+        }
+
+        fn view<'a>(data: &'a [u32], code_base: usize, user_count: usize, widths: &[u32], gpu_words: bool) -> View<'a> {
+            let mut load_dwords = [0u32; LOADS];
+            load_dwords[..widths.len()].copy_from_slice(widths);
+            View { user_count, load_dwords, loads: widths.len(), code_base, data, gpu_words }
+        }
+
+        fn expect(data: &[u32], code_base: usize, user_count: usize, widths: &[u32]) -> Vec<u32> {
+            let mut words = data[..user_count].to_vec();
+            words.extend_from_slice(&data[USER..USER + widths.iter().sum::<u32>() as usize]);
+            words.extend_from_slice(&data[code_base..code_base + 2]);
+            words
+        }
+
+        const KEY: Key = (3, 70, 2, 5);
+
+        #[test]
+        fn c2w_28_the_block_copy_holds_user_load_and_code_base_words_in_layout_order_and_nothing_else() {
+            let _arm = ARM_TEST.lock();
+            arm(true);
+            let (vs_data, vs_cb) = block(&[4, 2], 1000);
+            let (ps_data, ps_cb) = block(&[8], 5000);
+            let (vs, ps) = (view(&vs_data, vs_cb, 6, &[4, 2], false), view(&ps_data, ps_cb, 3, &[8], false));
+            record(KEY, [Some(&vs), Some(&ps)]);
+            with_member(KEY, |entry| {
+                assert_eq!(entry.key, KEY);
+                let [v, p] = &entry.stages;
+                assert_eq!((v.state, p.state), (RECORDED, RECORDED));
+                assert_eq!(v.words(), expect(&vs_data, vs_cb, 6, &[4, 2]).as_slice());
+                assert_eq!(p.words(), expect(&ps_data, ps_cb, 3, &[8]).as_slice());
+                // The layout: user count, each load's offset and width, the code base offset.
+                assert_eq!((v.user_count, v.loads, v.code_base), (6, 2, vs_cb as u16));
+                assert_eq!(&v.load_at[..2], &[(32, 4), (36, 2)]);
+                assert_eq!((p.user_count, p.loads, p.code_base, &p.load_at[..1]), (3, 1, ps_cb as u16, &[(32u16, 8u16)][..]));
+                // Info, LOD and address words are not in scope: no recorded word came from there.
+                let info = vs_cb - 4 * RESOURCES..vs_cb;
+                assert!(v.words().iter().all(|w| !info.clone().any(|i| vs_data[i] == *w)));
+            }).expect("recorded");
+            let totals = totals();
+            assert_eq!((totals.members, totals.stages, totals.absent_stages, totals.block_missing, totals.gpu_stage_words), (1, 2, 0, 0, 0));
+            arm(false);
+        }
+
+        #[test]
+        fn c2w_28_each_member_is_found_by_its_own_key_and_one_load_word_that_differs_shows_at_its_place() {
+            let _arm = ARM_TEST.lock();
+            arm(true);
+            let widths = [4u32, 2];
+            let (data, cb) = block(&widths, 1);
+            let mut other = data.clone();
+            // The third dword of the second load.
+            other[USER + 4 + 1] ^= 0x8000_0000;
+            for (key, data) in [((3, 70, 1, 5), &data), ((3, 70, 2, 5), &other)] {
+                record(key, [Some(&view(data, cb, 4, &widths, false)), None]);
+            }
+            let first = with_member((3, 70, 1, 5), |entry| entry.stages[0].words().to_vec()).unwrap();
+            let second = with_member((3, 70, 2, 5), |entry| entry.stages[0].words().to_vec()).unwrap();
+            let differs: Vec<usize> = (0..first.len()).filter(|&i| first[i] != second[i]).collect();
+            // user 0..4, then load 0 (4 words), then load 1: its second word sits at 4 + 4 + 1.
+            assert_eq!(differs, [9]);
+            assert!(with_member((3, 71, 1, 5), |_| ()).is_none());
+            arm(false);
+        }
+
+        #[test]
+        fn c2w_28_a_missing_pixel_stage_and_a_gpu_copied_stage_are_noted_by_stage() {
+            let _arm = ARM_TEST.lock();
+            arm(true);
+            let (data, cb) = block(&[4], 1);
+            record(KEY, [Some(&view(&data, cb, 2, &[4], true)), None]);
+            with_member(KEY, |entry| {
+                assert_eq!((entry.stages[0].state, entry.stages[0].gpu_words), (RECORDED, true));
+                assert_eq!(entry.stages[1].state, ABSENT);
+                assert_eq!(entry.stages[1].words(), &[] as &[u32]);
+            }).unwrap();
+            let totals = totals();
+            assert_eq!((totals.stages, totals.absent_stages, totals.gpu_stage_words, totals.block_missing), (1, 1, 1, 0));
+            arm(false);
+        }
+
+        #[test]
+        fn c2w_28_a_block_that_does_not_fit_or_is_short_counts_block_missing_and_never_panics() {
+            let _arm = ARM_TEST.lock();
+            arm(true);
+            // 130 load words: past the 128 kept.
+            let (big, big_cb) = block(&[130], 1);
+            // Data that stops before the code base pair.
+            let (short, short_cb) = block(&[4], 1);
+            // More loads than the layout keeps.
+            let many = [1u32; LOADS + 1];
+            let (lots, lots_cb) = block(&many, 1);
+            let mut v = view(&lots, lots_cb, 1, &many[..LOADS], false);
+            v.loads = LOADS + 1;
+            record(KEY, [Some(&view(&big, big_cb, 2, &[130], false)), Some(&view(&short[..short_cb + 1], short_cb, 2, &[4], false))]);
+            record((3, 70, 3, 5), [Some(&v), Some(&view(&short, short_cb, USER + 1, &[4], false))]);
+            with_member(KEY, |entry| assert_eq!((entry.stages[0].state, entry.stages[1].state), (MISSING, MISSING))).unwrap();
+            with_member((3, 70, 3, 5), |entry| assert_eq!((entry.stages[0].state, entry.stages[1].state), (MISSING, MISSING))).unwrap();
+            assert_eq!(totals().block_missing, 4);
+            arm(false);
+        }
+
+        #[test]
+        fn c2w_28_the_ring_keeps_the_latest_members_without_growing_and_arming_again_clears_it() {
+            let _arm = ARM_TEST.lock();
+            arm(true);
+            let (data, cb) = block(&[2], 1);
+            let v = view(&data, cb, 1, &[2], false);
+            for serial in 0..MEMBERS as u64 + 3 {
+                record((0, serial, 0, 9), [Some(&v), None]);
+            }
+            assert!(with_member((0, 0, 0, 9), |_| ()).is_none());
+            assert!(with_member((0, 2, 0, 9), |_| ()).is_none());
+            assert!(with_member((0, 3, 0, 9), |_| ()).is_some());
+            assert!(with_member((0, MEMBERS as u64 + 2, 0, 9), |_| ()).is_some());
+            assert_eq!(totals().members, MEMBERS as u64 + 3);
+            // A new window starts empty.
+            arm(true);
+            assert_eq!(totals(), Totals::default());
+            assert!(with_member((0, MEMBERS as u64 + 2, 0, 9), |_| ()).is_none());
+            arm(false);
+        }
+
+        #[test]
+        fn c2w_28_each_recording_thread_claims_one_table_and_one_past_the_pool_counts_no_table() {
+            let _arm = ARM_TEST.lock();
+            arm(true);
+            let (data, cb) = block(&[2], 1);
+            for thread in 0..TABLES + 1 {
+                let (data, cb) = (data.clone(), cb);
+                std::thread::spawn(move || {
+                    let v = view(&data, cb, 1, &[2], false);
+                    record((thread, 1, 0, 9), [Some(&v), None]);
+                    record((thread, 2, 0, 9), [Some(&v), None]);
+                    // Its own table holds its own members.
+                    assert!(with_member((thread, 2, 0, 9), |_| ()).is_some() == (thread < TABLES));
+                }).join().unwrap();
+            }
+            let totals = totals();
+            assert_eq!((totals.members, totals.no_table), (2 * TABLES as u64, 1));
+            note_no_hint();
+            assert_eq!(super::totals().no_hint, 1);
+            arm(false);
+        }
+
+        #[test]
+        fn c2w_28_off_the_flag_is_down_and_a_window_armed_without_words_cmp_records_nothing() {
+            let _arm = ARM_TEST.lock();
+            arm(false);
+            assert!(!WORDS_CMP_ARMED.load(Relaxed));
+            // A window with the hook armed, then one without: the flag drops and the next arm clears the tables.
+            let (data, cb) = block(&[2], 1);
+            arm(true);
+            assert!(WORDS_CMP_ARMED.load(Relaxed));
+            record(KEY, [Some(&view(&data, cb, 1, &[2], false)), None]);
+            assert_eq!(totals().members, 1);
+            arm(false);
+            assert!(!WORDS_CMP_ARMED.load(Relaxed));
+            arm(true);
+            arm(false);
+            assert_eq!(totals(), Totals::default());
+        }
+    }
+}
+
 const REASON_SLOTS: usize = 128;
 const OWNED_SLOTS: usize = 32;
 const MISS_SLOTS: usize = 64;

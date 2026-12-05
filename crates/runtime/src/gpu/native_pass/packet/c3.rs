@@ -298,6 +298,7 @@ pub(in crate::gpu::native_pass) struct Score {
     pub(super) mode: Mode,
     pub(super) stop_trace: Option<Box<StopTrace>>,
     pub(super) opening: c2w::Totals,
+    pub(super) seals: std::sync::OnceLock<c2w::SealTable>,
     accepted: [AtomicU64; 2],
     reasons: [[AtomicU64; 3]; REASON_COUNT],
     opcodes: [AtomicU64; 256],
@@ -338,7 +339,8 @@ pub(in crate::gpu::native_pass) struct Score {
 
 impl Score {
     pub(in crate::gpu::native_pass) fn new(epoch: u64, mode: Mode) -> Self {
-        Self { epoch, mode, stop_trace: None, opening: c2w::Totals::new(), accepted: Default::default(),
+        Self { epoch, mode, stop_trace: None, opening: c2w::Totals::new(), seals: Default::default(),
+            accepted: Default::default(),
             reasons: [const { [const { AtomicU64::new(0) }; 3] }; REASON_COUNT],
             opcodes: [const { AtomicU64::new(0) }; 256],
             indirect: [const { [const { AtomicU64::new(0) }; 2] }; INDIRECT_ROWS], indirect_other: 0.into(),
@@ -474,7 +476,25 @@ const OLD_RETRY_PENDING: u8 = 8;
 const OLD_RETRY_FAILED: u8 = 16;
 const RECEIPT_CAP: u64 = 131_072;
 
-fn receipt_member(owner: &BatchOwner, hint: DrawHint) -> Option<&Member> {
+type IssueAttempt = keymap::IssueAttempt<TargetsFact>;
+
+// The batch owner pins the slot, and the member index can be resolved from
+// the walk. The receipt does not need a second owner or a physical handle.
+#[derive(Clone, Copy)]
+struct ReceiptMember {
+    slot: usize,
+    member: usize,
+    serial: u64,
+    epoch: u64,
+}
+
+impl From<DrawHint> for ReceiptMember {
+    fn from(hint: DrawHint) -> Self {
+        Self { slot: hint.slot, member: hint.member, serial: hint.serial, epoch: hint.epoch }
+    }
+}
+
+fn receipt_member(owner: &BatchOwner, hint: ReceiptMember) -> Option<&Member> {
     let slot = &owner.pool.slots[hint.slot];
     // The owner pins the published slot and its initialized chain.
     let walk = unsafe { (*slot.walk.get()).assume_init_ref() };
@@ -487,6 +507,7 @@ pub(in crate::gpu::native_pass) struct Receipt {
     hint: DrawHint,
     kind: Execution,
     state: AtomicU8,
+    issue: Option<Box<IssueAttempt>>,
 }
 
 pub(super) struct NativePartReceipt {
@@ -506,6 +527,12 @@ const RECEIPT_TRACED_RETRY: u8 = 2;
 
 impl Receipt {
     pub(super) fn new(owner: &Arc<BatchOwner>, hint: DrawHint, kind: Execution) -> Option<Self> {
+        Self::recorded(owner, hint, kind, None)
+    }
+
+    pub(super) fn recorded(
+        owner: &Arc<BatchOwner>, hint: DrawHint, kind: Execution, issue: Option<IssueAttempt>,
+    ) -> Option<Self> {
         let score = owner.c3.as_ref()?;
         if let Execution::Native(part) = &kind
             && (part.tag.slot != hint.slot || part.tag.serial != hint.serial)
@@ -514,7 +541,8 @@ impl Receipt {
             return None;
         }
         if !score.reserve_receipt() { return None; }
-        Some(Self { owner: Arc::clone(owner), hint, kind, state: AtomicU8::new(RECEIPT_PENDING) })
+        Some(Self { owner: Arc::clone(owner), hint, kind, state: AtomicU8::new(RECEIPT_PENDING),
+            issue: issue.map(Box::new) })
     }
 
     pub(super) fn trace_retry(&mut self) { *self.state.get_mut() = RECEIPT_TRACED_RETRY; }
@@ -524,12 +552,13 @@ impl Receipt {
         let state = self.state.swap(RECEIPT_TERMINAL, AcqRel);
         if state == RECEIPT_TERMINAL { return; }
         let score = self.owner.c3.as_ref().unwrap();
-        let Some(member) = receipt_member(&self.owner, self.hint) else {
+        let Some(member) = receipt_member(&self.owner, self.hint.into()) else {
             score.lost_receipt();
             if state == RECEIPT_TRACED_RETRY { score.stop_trace.as_ref().unwrap().settle(Failed); }
             score.pending.fetch_sub(1, Release);
             return;
         };
+        let _ = keymap::publish_accepted(self.issue.as_deref(), disposition);
         match (&self.kind, disposition) {
             (Execution::Old(clear), Submitted) => {
                 let prior = member.c3_outcome.fetch_or(OLD_KEPT, AcqRel);
@@ -586,15 +615,21 @@ pub(super) struct PriorClaim<'a> {
 /// diagnostic receipt cap has no room to track it.
 pub(in crate::gpu::native_pass) struct Retry {
     owner: Arc<BatchOwner>,
-    hint: DrawHint,
+    hint: ReceiptMember,
     terminal: AtomicBool,
     counted: bool,
     clear: bool,
+    issue: Option<Box<IssueAttempt>>,
 }
 
 impl Retry {
-    pub(in crate::gpu::native_pass) fn with_clear(mut self, clear: bool) -> Self {
+    pub(in crate::gpu::native_pass) fn with_clear(self, clear: bool) -> Self {
+        self.recorded(clear, None)
+    }
+
+    pub(in crate::gpu::native_pass) fn recorded(mut self, clear: bool, issue: Option<IssueAttempt>) -> Self {
         self.clear = clear;
+        self.issue = issue.map(Box::new);
         self
     }
 
@@ -613,6 +648,7 @@ impl Retry {
                 Some((state & !OLD_RETRY_PENDING) | terminal)
             }).unwrap()
         });
+        if prior.is_some() { let _ = keymap::publish_accepted(self.issue.as_deref(), disposition); }
         if self.counted {
             let score = self.owner.c3.as_ref().unwrap();
             match (prior, disposition) {
@@ -656,8 +692,8 @@ impl PriorClaim<'_> {
             (state & (NATIVE_DISCARDED | blocked) == NATIVE_DISCARDED)
                 .then_some(state | OLD_RETRY_PENDING)
         }).ok()?;
-        let retry = Retry { owner: Arc::clone(self.owner), hint: self.hint,
-            terminal: AtomicBool::new(false), counted: score.reserve_receipt(), clear: false };
+        let retry = Retry { owner: Arc::clone(self.owner), hint: self.hint.into(),
+            terminal: AtomicBool::new(false), counted: score.reserve_receipt(), clear: false, issue: None };
         Some(RetryScope(RETRY.with(|slot| slot.replace(Some(retry)))))
     }
 }
@@ -767,6 +803,16 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, flips: us
     } else { "unproved" };
     let _ = writeln!(out, "NPASS C3_SMOKE label={label} flips={flips} native_parts={native_parts} members_native={native} replay_after_emit={replay} double_claims={both} old_draw_in_owned={dup_old} old_draw_after_discard={discarded_old} owned_unexecuted={missed} receipts_pending={pending} receipts_lost={lost} verdict={verdict}");
     if let Some(trace) = &score.stop_trace { trace.render(out, label, score.epoch, score.mode); }
+}
+
+#[cfg(test)]
+#[test]
+fn c3_keymap_receipt_layout() {
+    use std::mem::size_of;
+
+    // Before KM, Receipt was 80 bytes and Retry was 64 bytes on x86_64.
+    assert_eq!(size_of::<Receipt>(), 88);
+    assert_eq!(size_of::<Retry>(), 56);
 }
 
 #[cfg(test)]

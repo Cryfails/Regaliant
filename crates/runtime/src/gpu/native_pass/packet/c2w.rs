@@ -7,11 +7,20 @@ use crate::gpu::native_pass::direct::{
     record::{DrawWords, Family},
     span::{self, Kind, ShAction, SpanRecord, StageMember, Stop},
 };
-use crate::gpu::native_pass::direct::part::{DsRegs, EmitState, GameFixed, RasterRegs};
-use crate::gpu::native_pass::direct::record::{DEFAULTS, DefaultSource, DefaultState};
+use crate::gpu::native_pass::direct::part::{DsRegs, EmitState, GameFixed, RasterEmission, RasterRegs};
+use crate::gpu::cp::Space::{Ctx, Uc};
+use crate::gpu::native_pass::setters::{Field, LINE_WIDTH_RESET, Summary};
+use part::StateWord::{Register, Wireframe};
+use crate::gpu::native_pass::direct::{bindings::PartWords, plan as lowering, ring, store_client::{self, RunInput, SpanKind, StageReceipt}, store_id::PresetWrites};
+use super::super::readers::PacketHeader;
+use crate::gpu::native_pass::direct::store::startup::{NativeStore, P7StoreLoad, P7StoreReady};
 use crate::gpu::native_pass::witness::Batch as WitnessBatch;
 use crate::gpu::vk::defer;
 use std::ops::Range;
+
+#[path = "depth_pass.rs"] pub(in crate::gpu) mod depth_pass;
+mod prepare;
+pub(crate) mod targets;
 
 pub(super) struct Part<'a> {
     pub(super) tag: Tag,
@@ -45,6 +54,38 @@ impl<'a> Part<'a> {
         });
     }
 
+    fn run_range(&self) -> Option<Range<u32>> {
+        let run = |ordinal| self.view.member(ordinal).map(|member| self.view.run_ordinal(member) as u32);
+        Some(run(self.ordinals.start)?..run(self.ordinals.end.checked_sub(1)?)? + 1)
+    }
+
+    fn mrt_preflight(&self, seal: &SealNeed) -> Result<(), Refusal> {
+        self.mrt_preflight_with(seal, pass_colours)
+    }
+
+    fn mrt_preflight_with(&self, seal: &SealNeed,
+        mut check: impl FnMut(u16, &[Option<ash::vk::Format>; 8]) -> Result<(), store_client::mrt::Refusal>,
+    ) -> Result<(), Refusal> {
+        let runs = self.run_range().ok_or(Refusal::MemberUnsettled)?;
+        let colours = walk_colours(self.walk.values.pass);
+        let segments = seal.segments[..usize::from(seal.count)].iter().flatten();
+        let end = segments.clone().skip(1).map(|segment| segment.first_run).chain([seal.runs]);
+        for (segment, end) in segments.zip(end) {
+            if segment.first_run < runs.end && runs.start < end {
+                check(segment.pair.handle, &colours).map_err(mrt_refusal)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn named_seal_refusal(&self, seal: &SealNeed) -> Option<Refusal> {
+        // A refused seal stops at the first unresolved run. Count only the part
+        // that contains that run, even if other parts of the walk are also old.
+        let reason = seal.status.err()?;
+        (matches!(reason, Refusal::MrtExportClassUnknown | Refusal::PixelInputControl)
+            && self.run_range()?.contains(&seal.runs)).then_some(reason)
+    }
+
     pub(super) fn member(&self, index: usize) -> Option<(&Member, &Run, DrawWords)> {
         if !self.ordinals.contains(&index) { return None; }
         let member = self.view.member(index)?;
@@ -54,9 +95,31 @@ impl<'a> Part<'a> {
     }
 }
 
+fn mrt_refusal(reason: store_client::mrt::Refusal) -> Refusal {
+    use store_client::mrt::Refusal as Mrt;
+    match reason {
+        Mrt::StoreMiss => Refusal::StoreMiss,
+        Mrt::ClassMismatch { .. } => Refusal::MrtClassMismatch,
+        Mrt::TargetClassUnknown { .. } => Refusal::MrtTargetClassUnknown,
+    }
+}
+
+fn rendering_targets(part: &Part<'_>, record: &SealRecord) -> Result<targets::Targets, &'static str> {
+    let at = part.view.member(part.ordinals.start).map_or(0, |member| member.draw);
+    targets::draw_targets(part.walk, record.open.bind.as_deref(), record.packets.as_deref(), at)
+        .map_err(|reason| reason.name())
+}
+
+const RENDERING_REFUSALS: &[&str] = &[
+    "target_record_unread", "target_view_derived", "target_layout_unknown", "target_meta_unproven",
+    "colour_target_unread", "stencil_write_unread", "streamout_unproven", "ring_unproven",
+    "target_witness_unread", "target_witness_differs", "effective_attachments_unread",
+    "attachment_backing_generation_unread", "hazard_order_unproven", "target_refusal_unmapped",
+];
+
 static RECORDINGS: AtomicU64 = AtomicU64::new(1);
 
-// C2W_ROOM counters, by slot. The first eight add up over recorders, the last two keep the largest.
+// C2W_ROOM counters, by slot. The first sixteen add up over recorders, the last four keep the largest.
 const ROOM_PARTS: usize = 0;
 const ROOM_MEMBERS: usize = 1;
 const ROOM_UNHELD: usize = 2;
@@ -73,10 +136,18 @@ const ROOM_WORDS_OVER: usize = 10;
 /// Reads of the live registers the plan's witness made, and the ones that differed from the sealed value.
 const ROOM_WITNESS_READS: usize = 11;
 const ROOM_WITNESS_DIFFERS: usize = 12;
-const ROOM_OPS_MAX: usize = 13;
-const ROOM_WORDS_MAX: usize = 14;
+/// Parts whose need P3 knew at the room step, those of them that fit (refused `emit_missing`: no emit exists yet), and the
+/// ones its need refused by name (C2W.30).
+const ROOM_NEED_KNOWN: usize = 13;
+const ROOM_FITS: usize = 14;
+const ROOM_NEED_REFUSED: usize = 15;
+const ROOM_OPS_MAX: usize = 16;
+const ROOM_WORDS_MAX: usize = 17;
+/// The largest known word need and SGPR dword need of a part.
+const ROOM_WORDS_NEED_MAX: usize = 18;
+const ROOM_SGPR_MAX: usize = 19;
 const ROOM_SUMS: usize = ROOM_OPS_MAX;
-const ROOM_SLOTS: usize = 15;
+const ROOM_SLOTS: usize = 20;
 
 /// Early closes of a part by reason: parts and old members, at and after the recording start.
 const CLOSE_CELLS: usize = 4;
@@ -97,7 +168,7 @@ pub(super) trait Plan {
     /// Arena words the whole part needs.
     fn words(&self) -> usize;
     /// What P3 proves about the programs of member `ordinal`.
-    fn facts(&self, ordinal: usize) -> ProgramFacts;
+    fn facts(&self, ordinal: usize) -> Result<ProgramFacts, Refusal>;
     /// Any resource of the part's programs is written (`c2:stage_writes`).
     fn writes_resource(&self) -> bool;
     /// What the part's draws sample and read, as the rendering decision asks about them.
@@ -107,10 +178,11 @@ pub(super) trait Plan {
     /// Arena words the last `members_left` members still need.
     fn words_left(&self, members_left: usize) -> usize;
     /// Opens the plan over the part's sealed run records and SH actions, before any claim. Every value it
-    /// builds a word from is a sealed one (`SealedRun::root_words`, `SealedRun::header`). `witness(space, index,
+    /// builds a word from is a sealed one (`SealedRun::root_words`, `SealedRun::header`). `starts[i]` is the start
+    /// instance (`DrawWords.0[4]`) of the part's member `i`, as `sh[i]` is its SH action. `witness(space, index,
     /// sealed)` reads the live register and answers only whether it equals `sealed`: it can refuse the part, and
     /// no live value can reach the block.
-    fn open(&mut self, runs: &[SealedRun], sh: &[ShAction],
+    fn open(&mut self, runs: &[SealedRun], sh: &[ShAction], starts: &[u32],
         witness: &mut dyn FnMut(crate::gpu::cp::Space, u32, u32) -> bool) -> Result<(), Refusal>;
     /// Records member `ordinal` through the executor's command buffer. `price` is the member's issue price.
     fn emit(&mut self, cb: ash::vk::CommandBuffer, ordinal: usize, draw: Draw, price: &mut C2Price);
@@ -118,183 +190,868 @@ pub(super) trait Plan {
     fn closed(&mut self);
 }
 
-/// P3's hook: the plan of a part, once its word need is known.
-fn plan_for(_part: &Part<'_>) -> Option<Box<dyn Plan>> { None }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum GateRefusal {
+    ForcedOld,
+    Legacy,
+    MainCp,
+    ComparisonOnly,
+    SealUnavailable,
+    StoreAbsent,
+    StoreIncompatible,
+    P3a19Missing,
+}
+
+impl GateRefusal {
+    const NAMES: [&str; 8] = ["forced_old", "legacy", "main_cp", "comparison_only",
+        "seal_unavailable", "store_absent", "store_incompatible", "p3a19_missing"];
+}
+
+pub(super) fn seal_route(mode: c3::Mode, legacy: bool) -> SealRoute {
+    if mode == c3::Mode::ForcedOld { SealRoute::ForcedOld }
+    else if legacy { SealRoute::Legacy }
+    else { SealRoute::Normal }
+}
+
+fn old_gate(route: SealRoute) -> Option<GateRefusal> {
+    match route {
+        SealRoute::ForcedOld => Some(GateRefusal::ForcedOld),
+        SealRoute::Legacy => Some(GateRefusal::Legacy),
+        SealRoute::Normal | SealRoute::Overlap => None,
+    }
+}
+
+enum PartGate<'a, 'p> {
+    Off,
+    Refused(GateRefusal),
+    Allowed(&'a Part<'p>, P7StoreReady),
+}
+
+fn part_gate<'a, 'p>(part: &'a Part<'p>, request: Option<Result<(), GateRefusal>>,
+    proof: impl FnOnce() -> Result<P7StoreReady, GateRefusal>,
+) -> PartGate<'a, 'p> {
+    let Some(route) = request else { return PartGate::Off; };
+    match route.and_then(|()| proof()) {
+        Ok(ready) => PartGate::Allowed(part, ready),
+        Err(reason) => PartGate::Refused(reason),
+    }
+}
+
+fn store_gate(store: Option<&NativeStore>, seal: impl FnOnce(&NativeStore) -> Result<(), GateRefusal>)
+    -> Result<P7StoreReady, GateRefusal>
+{
+    let store = store.ok_or(GateRefusal::StoreAbsent)?;
+    let ready = match store.p7_load() {
+        P7StoreLoad::Incompatible => return Err(GateRefusal::StoreIncompatible),
+        P7StoreLoad::P3a19Missing => return Err(GateRefusal::P3a19Missing),
+        P7StoreLoad::Ready(ready) => ready,
+    };
+    seal(store)?;
+    Ok(ready)
+}
+
+type WrapEmit = fn(P3Plan) -> Box<dyn Plan>;
+const P7_EMIT: Option<WrapEmit> = None;
+
+fn plan_for(gate: &PartGate<'_, '_>, seal: &SealNeed, need: Need, emit: Option<WrapEmit>) -> Option<Box<dyn Plan>> {
+    let PartGate::Allowed(..) = gate else { return None; };
+    with_emit(gate, emit, |part| P3Plan::new(part, seal, need))
+}
+
+/// Construct P3's plan only after both the part gate and the P7 emitter are available.
+fn with_emit(gate: &PartGate<'_, '_>, emit: Option<WrapEmit>,
+    p3: impl FnOnce(&Part<'_>) -> P3Plan,
+) -> Option<Box<dyn Plan>> {
+    let PartGate::Allowed(part, _ready) = gate else { return None; };
+    Some(emit?(p3(part)))
+}
 
 // ---------------------------------------------------------------------------------------------
-// C2W.27: the native part's `emit::State` for each run, one decision with the old draw. The values come from the walk's
-// sealed records (never from `Cp::reg`) through the pure functions `draw_inner_body` calls (`topology_of`, `viewport_of`,
-// `scissor_of`, `DsRegs::facts`, `RasterRegs::facts`, `depth_clamp_of`; `direct/part.rs`) and `EmitState::from_facts`. A
-// value with no sealed source refuses by name. Only a part that has a plan builds states (`decide_native`), and `plan_for`
-// still gives none, so no State is built in a game yet.
+// C2W.30: P3's sizing of a part (DRAFT-C2W-P3B). The seal (`seal_need`, called once for each Candidate walk at queue submit) resolves
+// each run's pair from the sealed headers and saves what the room step needs in a fixed record; the recorder reads that record
+// (`need_for`) and sizes the part. Values come from sealed records and the store only: no live register, no `Cp::reg`. The sizing
+// refuses by name and reserves nothing: no emit exists yet (`emit_missing`).
 
-/// What a part's states are built under: whether a diagnosis tune that changes the old draw's state is on, and the setter
-/// census D101's console defaults need. Nothing outside a recording has the census, so it is the default (off) until a
-/// plan hands one over: each field that needs it then refuses `state_differs_from_old`.
-#[derive(Clone, Copy, Default)]
-struct StateGate {
-    tunes_active: bool,
-    census: crate::gpu::native_pass::setters::Summary,
+/// Run segments one walk may seal: a new segment starts where a run's (vs, ps) headers differ from the last run's.
+pub(super) const SEAL_SEGMENTS: usize = 4;
+
+/// A pair the seal resolved, and the first run of the walk that has it.
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(test, derive(Eq, PartialEq))]
+#[allow(dead_code)] // Read by P3's plan from C2W.31 (`seal_facts`, `P3Plan`).
+pub(super) struct Segment { first_run: u32, pair: store_client::SealedPair }
+
+/// What the seal saved for P3. Fixed size, Copy, no heap. NONE: unarmed, a legacy walk or the store off.
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(test, derive(Eq, PartialEq))]
+pub(super) struct SealNeed {
+    /// NONE: `room_unknown_p3`.
+    status: Result<(), Refusal>,
+    /// Number of runs in the sealed walk.
+    runs: u32,
+    /// Descriptors of every run of the walk: the vertex and the pixel stage's `descriptors`, summed.
+    descriptors: u32,
+    /// SGPR dwords of every run and stage (`LoweredStage::dwords`), summed.
+    sgpr_dwords: u32,
+    count: u8,
+    segments: [Option<Segment>; SEAL_SEGMENTS],
 }
 
-impl StateGate {
-    /// The gate for a part now: the live diagnosis tunes (`DS_DEPTH_EQUAL_BIAS`, `tiny`).
-    fn live() -> Self { Self { tunes_active: crate::gpu::exec::draw::state_tunes_active(), ..Default::default() } }
+impl SealNeed {
+    pub(super) const NONE: Self =
+        Self { status: Err(Refusal::RoomUnknownP3), runs: 0, descriptors: 0, sgpr_dwords: 0, count: 0, segments: [None; SEAL_SEGMENTS] };
 }
 
-/// The native part's value of a default row for one of the seven fields, or none while it is unproven (D101): a console
-/// default only where the setter census proves the game never writes it, a host constant with its named evidence, and
-/// never a game word the walk does not hold or a row marked unreadable.
-fn default_value(state: DefaultState, census: crate::gpu::native_pass::setters::Summary) -> Option<u64> {
-    let row = DEFAULTS[state as usize];
-    match row.source {
-        DefaultSource::HostConstant { value, .. } => Some(value),
-        DefaultSource::ConsoleReset { value, source } => {
-            let field = crate::gpu::native_pass::setters::Field::for_state(row.field).filter(|field| field.reset() == (value, source))?;
-            census.allow(field).ok().map(|()| value)
+/// Full words captured at walk open from the same raster and depth owner reads.
+#[derive(Clone, Default)]
+pub(super) struct OpenEvidence {
+    raster_words: [Option<u32>; 3],
+    depth_words: Option<[u32; 2]>,
+    bind: Option<Arc<BindTargets>>,
+}
+
+impl OpenEvidence {
+    pub(super) fn with_bind(bind: Option<Arc<BindTargets>>) -> Self { Self { bind, ..Self::default() } }
+
+    pub(super) fn capture_raster(&mut self, matched: &[Read<RasterValue>; 3], slots: &[u8; 48]) {
+        self.raster_words = std::array::from_fn(|i| matched[i].ok().map(|_| dword(slots, i * 16 + 4)));
+    }
+
+    pub(super) fn finish(&mut self, memory: &Memory<'_>, pass: Read<PassSlot>,
+        raster: &[Read<RasterValue>; 3], byte_match: &[Read<RasterValue>; 3],
+    ) {
+        for (i, word) in self.raster_words.iter_mut().enumerate() {
+            if raster[i] != byte_match[i] { *word = None; }
         }
-        DefaultSource::GameWord { .. } | DefaultSource::Unreadable(_) => None,
+        // TRACE-PASS-SETUP: the depth bind copies the owner's register image.
+        self.depth_words = pass.ok().filter(|pass| pass.depth != 0).and_then(|pass| {
+            let pairs = memory.read::<16>(pass.depth, 0x1dc)?;
+            (dword(&pairs, 0) == 0x10 && dword(&pairs, 8) == 0x11)
+                .then(|| [dword(&pairs, 4), dword(&pairs, 12)])
+        });
+    }
+
+    // All slots with the run's sealed constructor must agree on the full word.
+    fn raster_word(&self, constructors: &[Read<RasterValue>; 3], raster: RasterValue) -> Option<u32> {
+        let mut words = constructors.iter().zip(self.raster_words)
+            .filter_map(|(value, word)| (*value == Ok(raster)).then_some(word));
+        let first = words.next()??;
+        words.all(|word| word == Some(first)).then_some(first)
     }
 }
 
-/// What the game sets for the seven fields of the State, each only where a sealed source proves it, and whether the sealed
-/// preset leaves the depth bounds test off.
-fn game_fixed(census: crate::gpu::native_pass::setters::Summary, depth_bounds: bool) -> GameFixed {
-    GameFixed {
-        sample_mask: default_value(DefaultState::SampleMask, census).map(|mask| [mask as u32; 2]),
-        alpha_to_coverage: default_value(DefaultState::AlphaToCoverage, census).map(|value| value != 0),
-        alpha_to_one: default_value(DefaultState::AlphaToOne, census).map(|value| value != 0),
-        // The census proves every title write of CB_COLOR_CONTROL has the COPY raster op (0xCC).
-        logic_rop: default_value(DefaultState::LogicOpEnable, census).map(|_| 0xCC),
-        depth_clip: default_value(DefaultState::DepthClip, census).map(|value| value != 0),
-        depth_bounds_off: !depth_bounds,
+#[derive(Clone)]
+pub(super) struct SealRecord {
+    open: OpenEvidence,
+    pub(super) need: SealNeed,
+    packets: Option<Arc<span::PacketSeal>>,
+    target_candidate: Result<Arc<targets::Targets>, targets::TargetRefusal>,
+}
+
+impl Default for SealRecord {
+    fn default() -> Self { Self { open: OpenEvidence::default(), need: SealNeed::NONE, packets: None,
+        target_candidate: Err(targets::TargetRefusal::TargetRecordUnread) } }
+}
+
+// The armed score owns one row per packet slot. A batch already retains its
+// score, so replay keeps the original rows alive even after a new arm.
+pub(super) struct SealTable(
+    Box<[parking_lot::RwLock<SealRecord>]>,
+    // Allocated only with the armed seals.
+    Box<[BindTargetSlot]>,
+    targets::WitnessCounts,
+);
+
+impl SealTable {
+    fn new() -> Self {
+        Self(
+            (0..SLOT_COUNT).map(|_| parking_lot::RwLock::new(SealRecord::default())).collect(),
+            (0..PRODUCERS).map(|_| BindTargetSlot::default()).collect(),
+            targets::WitnessCounts::default(),
+        )
+    }
+
+    pub(super) fn bind_slot(&self, index: usize) -> &BindTargetSlot { &self.1[index] }
+
+    fn target_hold(&self, id: usize, at: u64, port: &dyn C3Port, site: targets::WitnessSite) {
+        let bind = self.0[id].read().open.bind.clone();
+        let _ = targets::check_targets(bind.as_deref(), &mut |key| port.checked_state_word(at, key), &self.2, site);
+    }
+
+    pub(super) fn capture_open(&self, id: usize, open: OpenEvidence) {
+        // Packet ownership pins the slot until its batch is done. A new walk
+        // at this slot replaces the open words and clears the previous need.
+        *self.0[id].write() = SealRecord { open, ..SealRecord::default() };
     }
 }
 
-/// The registers one run's State is held against while a part opens: the sealed words and, for each, the context register
-/// (or the primitive type, uconfig) the live value is read from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Expect {
-    prim: u32,
-    mode: u32,
-    /// The five polygon offset words (clamp, front scale, front offset, back scale, back offset), when the mode enables one.
-    poly: Option<[u32; 5]>,
-    vte: u32,
-    console: [u32; 6],
-    controls: [u32; 2],
+pub(super) fn arm_seals(score: &c3::Score) {
+    if crate::gpu::native_pass::direct::store::startup::enabled() {
+        score.seals.get_or_init(SealTable::new);
+    }
 }
 
-/// One run's State, what the claim decides from, and the live words it is held against.
-#[allow(dead_code)] // The state goes to `Plan::emit` with P3b; the claim values with P3a.
-struct RunState {
-    state: EmitState,
-    claim: part::ClaimSealed,
-    expect: Expect,
+pub(super) fn capture_score(epoch: u64) -> Option<Arc<c3::Score>> {
+    c3::WINDOW.read().as_ref().filter(|score| score.epoch == epoch).cloned()
 }
 
-/// PA_SU_SC_MODE_CNTL as the native raster value stands for it: cull, winding, the walk's mode bits shifted into 5-6, 8 and 9,
-/// and both polygon offset face enables when it has a bias (INFERRED: `mode_witness` refuses a face bit until a trace proves it).
-fn native_mode(raster: RasterValue) -> u32 {
-    (raster.cull & 3) | (u32::from(raster.winding()) << 2) | (((raster.mode << 3) | raster.mode) & 0x360)
-        | if raster.bias_enabled() { 3 << 11 } else { 0 }
+pub(super) fn stop_seals(epoch: u64) {
+    let mut window = c3::WINDOW.write();
+    if window.as_ref().is_some_and(|score| score.epoch == epoch && score.seals.get().is_some()) {
+        // Report and retained batches have their own score references.
+        *window = None;
+    }
 }
 
-/// The primitive type of every native draw (the family's triangle list, expectation row 31).
-const NATIVE_PRIM: u32 = 4;
-/// PA_CL_VTE_CNTL of the family's pass viewport (TRACE-VIEWPORT).
-const NATIVE_VTE: u32 = 0x3F;
-
-/// One run's State from the walk's sealed records, or the refusal. In this order: a diagnosis tune that changes state
-/// (`diag_tune_active`), the pass and its extent (`viewport_uncompared`), the raster record (`raster_witness_differs`), the
-/// preset's controls and a stencil reference the part has no sealed decode of (`depth_control_uncompared`), the depth
-/// attachment (`target_differs`), the seven fields (`state_differs_from_old`, `depth_clip`, `depth_bounds_enabled`).
-fn run_state(walk: &Walk, run: &Run, gate: &StateGate) -> Result<RunState, Refusal> {
-    run_state_with(walk, run, gate.tunes_active, |depth_bounds| game_fixed(gate.census, depth_bounds))
+pub(super) fn seal_candidate(score: Option<&c3::Score>, id: usize, seal: impl FnOnce(&mut SealNeed)) {
+    if let Some(table) = score.and_then(|score| score.seals.get()) {
+        let mut need = SealNeed::NONE;
+        seal(&mut need);
+        table.0[id].write().need = need;
+    }
 }
 
-/// `run_state` with the game's values for the seven fields given by `game` (from the sealed preset's depth bounds bit).
-fn run_state_with(walk: &Walk, run: &Run, tunes_active: bool, game: impl FnOnce(bool) -> GameFixed) -> Result<RunState, Refusal> {
-    if tunes_active { return Err(Refusal::DiagTune); }
-    let pass = walk.values.pass.map_err(|_| Refusal::ViewportUnavailable)?;
-    if !extent_in_range(pass.extent) { return Err(Refusal::ViewportUnavailable); }
-    let raster = run.raster.map_err(|_| Refusal::RasterWitness)?;
-    let preset = walk.values.preset.map_err(|_| Refusal::PresetUnavailable)?;
-    let preset = super::super::direct::preset::decode_depth_stencil(&preset).map_err(|_| Refusal::PresetUnavailable)?;
-    // The reference and the masks have no sealed decode (the preset's +0x10..+0x1F is raw): 0, only where they cannot matter.
-    if part::stencil_consumed(preset.depth_control, preset.stencil_control) { return Err(Refusal::PresetUnavailable); }
-    if pass.depth == 0 { return Err(Refusal::Target); }
-    let extent = (pass.extent[0], pass.extent[1]);
-    // zinfo 3 (a depth format) is INFERRED: the claim holds it against the live DB_Z_INFO (`claim_ds` compares `has_z`).
-    let regs = DsRegs {
-        depth_aspect: true, stencil_aspect: pass.owners[8].stencil_present != 0, zinfo: 3,
-        dctl: preset.depth_control, db_render: 0, sctl: preset.stencil_control, refm: 0, refm_bf: 0, shader_control: 0, export_tune: false,
-    };
-    let ds = regs.facts();
-    let Some((topology, _, rect)) = part::topology_of(NATIVE_PRIM) else { return Err(Refusal::RasterWitness) };
-    let mode = native_mode(raster);
-    let scales = raster.scales();
-    let poly = [BIAS_CLAMP_RESET, scales[0], raster.bias[0], scales[1], raster.bias[0]];
-    let facts = RasterRegs {
-        mode, rect, prim: NATIVE_PRIM, indexed: true, restart_word: 0, dctl: preset.depth_control, sctl: preset.stencil_control,
-        z_test: ds.z_test, z_write: ds.z_write, refm: ds.refm, refm_bf: ds.refm_bf, poly, depth_clear: 0, eq_bias: None,
-    }.facts();
-    let console = console_words(extent2d(pass.extent), PASS_VIEWPORT);
-    let (viewport, approximated) = part::viewport_of(NATIVE_VTE, console, extent);
-    if approximated { return Err(Refusal::ViewportUnavailable); }
-    let (x0, y0, x1, y1) = part::native_scissor(extent);
-    if x1 <= x0 || y1 <= y0 { return Err(Refusal::Target); }
-    let scissor = ash::vk::Rect2D { offset: ash::vk::Offset2D { x: x0, y: y0 }, extent: ash::vk::Extent2D { width: (x1 - x0) as u32, height: (y1 - y0) as u32 } };
-    let depth_clamp = part::depth_clamp_of(part::NATIVE_CLIP);
-    let seven = game(preset.depth_bounds).checked(depth_clamp)?;
-    Ok(RunState {
-        state: EmitState::from_facts(topology, viewport, scissor, &facts, &ds, depth_clamp, &seven),
-        claim: part::ClaimSealed { ds: regs, extent },
-        expect: Expect {
-            prim: NATIVE_PRIM, mode, poly: raster.bias_enabled().then_some(poly), vte: NATIVE_VTE, console,
-            controls: [preset.depth_control, preset.stencil_control],
-        },
+pub(super) fn packet_capture(score: Option<&c3::Score>, walk: &Walk) -> Option<Vec<u32>> {
+    score.filter(|score| score.mode != c3::Mode::ForcedOld)?.seals.get()?;
+    if walk.legacy_reads { return None; }
+    let bytes = walk.span_end.checked_sub(walk.bounds.cursor)?;
+    let words = usize::try_from(bytes / 4).ok()?;
+    (bytes & 3 == 0 && (1..=span::PacketSeal::MAX_WORDS).contains(&words)).then(|| Vec::with_capacity(words))
+}
+
+fn generation(walk: &Walk) -> (u64, u64, u64) { (walk.epoch, walk.producer, walk.serial) }
+
+pub(super) fn seal_packets(score: Option<&c3::Score>, id: usize, walk: &Walk, words: Vec<u32>) {
+    if let Some(table) = score.and_then(|score| score.seals.get()) {
+        let mut seal = table.0[id].write();
+        seal.packets = span::PacketSeal::new(generation(walk), walk.bounds.cursor, walk.span_end, words).map(Arc::new);
+        // Keep the sealed ranges while streamout awaits the issue-time proof.
+        seal.target_candidate = targets::seal_targets(walk, seal.open.bind.as_deref(), seal.packets.as_deref()).map(Arc::new);
+        let status = match &seal.target_candidate {
+            Ok(candidate) => candidate.require_complete(),
+            Err(reason) => Err(*reason),
+        };
+        if let Err(reason) = status { table.2.note_seal_refusal(reason); }
+    }
+}
+
+/// Walks sealed with the store on, those that sealed whole, and their elapsed clock ticks.
+/// Process totals: the seal runs at queue submit, outside any recorder's window.
+static SEAL_WALKS: AtomicU64 = AtomicU64::new(0);
+static SEAL_OK: AtomicU64 = AtomicU64::new(0);
+static SEAL_TICKS: AtomicU64 = AtomicU64::new(0);
+
+/// Called once for each candidate walk at seal. With the store off, `out` stays NONE.
+pub(super) fn seal_need(out: &mut SealNeed, view: MemberView<'_>) {
+    if !crate::gpu::native_pass::direct::store::startup::enabled() { return; }
+    let t0 = crate::gpu::flightrec::now();
+    seal_need_with(out, view.runs(), &mut |vs, ps| {
+        let pair = store_client::resolve_at_seal(vs, ps)?;
+        let lowered = store_client::plan::lowered(pair.handle).ok_or(Refusal::StoreMiss)??;
+        Ok((pair, lowered))
+    });
+    SEAL_WALKS.fetch_add(1, Relaxed);
+    SEAL_OK.fetch_add(u64::from(out.status.is_ok()), Relaxed);
+    SEAL_TICKS.fetch_add(crate::gpu::flightrec::now().saturating_sub(t0), Relaxed);
+}
+
+/// `seal_need` over explicit inputs. `resolve` gives the pair of a run's stage headers and its lowering. In run order: a run's
+/// VS must be read and present and its PS read (`store_unformed`); a pair equal to the last run's reuses its segment, another takes
+/// a new one (`pair_ways_full` past `SEAL_SEGMENTS`). The first refusal sets the status and stops: no later run is read and
+/// nothing is allocated.
+fn seal_need_with<'r, 'l>(out: &mut SealNeed, runs: impl Iterator<Item = &'r Run>,
+    resolve: &mut dyn FnMut(PacketHeader, Option<PacketHeader>) -> Result<(store_client::SealedPair, &'l lowering::Lowered), Refusal>,
+) {
+    let mut need = SealNeed { status: Ok(()), ..SealNeed::NONE };
+    let mut last: Option<(PacketHeader, Option<PacketHeader>, &'l lowering::Lowered)> = None;
+    let outcome = (|| -> Result<(), Refusal> {
+        for (ordinal, run) in runs.enumerate() {
+            let Ok(Some(vs)) = run.stages[0] else { return Err(Refusal::StoreUnformed) };
+            let Ok(ps) = run.stages[1] else { return Err(Refusal::StoreUnformed) };
+            let lowered = match last {
+                Some((last_vs, last_ps, lowered)) if last_vs == vs && last_ps == ps => lowered,
+                _ => {
+                    if usize::from(need.count) == SEAL_SEGMENTS { return Err(Refusal::PairWaysFull); }
+                    let (pair, lowered) = resolve(vs, ps)?;
+                    need.segments[usize::from(need.count)] = Some(Segment { first_run: ordinal as u32, pair });
+                    need.count += 1;
+                    last = Some((vs, ps, lowered));
+                    lowered
+                }
+            };
+            need.runs += 1;
+            let stages = [Some(&lowered.vertex), lowered.pixel.as_ref().map(|(stage, _)| stage)];
+            for stage in stages.into_iter().flatten() {
+                need.descriptors = need.descriptors.saturating_add(u32::from(stage.descriptors));
+                need.sgpr_dwords = need.sgpr_dwords.saturating_add(u32::from(stage.dwords));
+            }
+        }
+        // A walk with no run has nothing to size.
+        if need.count == 0 { Err(Refusal::StoreUnformed) } else { Ok(()) }
+    })();
+    need.status = outcome;
+    *out = need;
+}
+
+/// Arena words and SGPR dwords for the whole sealed walk, which bounds any part of it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Need { pub(super) words: usize, pub(super) sgpr_dwords: u32 }
+
+/// P3's sizing before the first claim. Each receipt head is an Acquire load.
+fn need_for(seal: &SealNeed) -> Result<Need, Refusal> {
+    need_with(seal, &store_client::receipt_head)
+}
+
+fn need_words(runs: usize, descriptors: u32) -> usize {
+    // DeferSink binds vertex and fragment, and also the geometry slot when the device supports it.
+    // Each run adds its bind, push and state words, plus its descriptors. Use the sealed descriptor sum.
+    let opener_words = lowering::run_words(3, 0) + lowering::STATE_WORDS_MAX;
+    part::words_known(0)
+        .saturating_add(runs.saturating_mul(opener_words))
+        .saturating_add((descriptors as usize).saturating_mul(lowering::DESCRIPTOR_WORDS))
+}
+
+/// `need_for` over an explicit head loader. In this order: the seal's own status, the SGPR dwords against the walk cap (the ring,
+/// `walk.rs`'s cap: refused, never print-only), then each receipt's head.
+fn need_with(seal: &SealNeed, head: &dyn Fn(StageReceipt) -> Option<u16>) -> Result<Need, Refusal> {
+    seal.status?;
+    if seal.sgpr_dwords as usize > ring::RING_BYTES / 4 { return Err(Refusal::SgprRoomShort); }
+    for segment in seal.segments.iter().flatten() {
+        for receipt in [Some(segment.pair.vs), segment.pair.ps].into_iter().flatten() {
+            if head(receipt) != Some(receipt.version_index.get()) { return Err(Refusal::HeaderChanged); }
+        }
+    }
+    let words = need_words(seal.runs as usize, seal.descriptors);
+    Ok(Need { words, sgpr_dwords: seal.sgpr_dwords })
+}
+
+/// The walk's saved seal record.
+pub(super) fn sealed_need(score: Option<&c3::Score>, id: usize, acceptance: c3::Acceptance) -> SealRecord {
+    if acceptance == c3::Acceptance::Candidate && let Some(table) = score.and_then(|score| score.seals.get()) {
+        return table.0[id].read().clone();
+    }
+    SealRecord::default()
+}
+
+/// What P3 gives the open step besides a plan: its sizing of the part, and the facts of each member's programs that the SH step
+/// reads (`seal_facts`, or a test's).
+struct SealView<'a> {
+    need: Result<Need, Refusal>,
+    facts: &'a dyn Fn(usize) -> Result<ProgramFacts, Refusal>,
+    colours: &'a dyn Fn() -> Result<(), Refusal>,
+}
+
+/// P3's store accessors and live witness: the production accessors (`LIVE`), or a test's.
+#[derive(Clone, Copy)]
+struct Source {
+    lowered: fn(u16) -> Option<Result<&'static lowering::Lowered, Refusal>>,
+    head: fn(StageReceipt) -> Option<u16>,
+    cpu_args: fn() -> Option<bool>,
+    program: fn(PacketHeader, StageReceipt) -> Option<store_client::ProgramStamp>,
+}
+
+impl Source {
+    const LIVE: Self = Self { lowered: store_client::plan::lowered, head: store_client::receipt_head, cpu_args: lowering::cpu_args_now, program: store_client::program_stamp };
+}
+
+/// The segment of the sealed walk that holds run `run`: the last whose first run is not after it.
+fn segment_of(segments: &[Option<Segment>; SEAL_SEGMENTS], run: u32) -> Option<&Segment> {
+    segments.iter().flatten().take_while(|segment| segment.first_run <= run).last()
+}
+
+/// The base word fact comes from the sealed run's instance location and the lowering's user mask.
+/// A walk without a successful seal keeps the existing unknown SH facts.
+fn facts_with(seal: &SealNeed, run: u32, inst_loc: Option<u32>, src: &Source) -> Result<ProgramFacts, Refusal> {
+    if seal.status.is_err() { return Ok(ProgramFacts::UNKNOWN); }
+    let segment = segment_of(&seal.segments, run).ok_or(Refusal::StoreMiss)?;
+    let lowered = (src.lowered)(segment.pair.handle).ok_or(Refusal::StoreMiss)??;
+    // Remove this refusal-only witness when P3a's sealed cpu_args fact lands.
+    if (src.cpu_args)() != Some(false) { return Err(Refusal::CpuArgsUnproven); }
+    Ok(ProgramFacts {
+        cpu_args: None,
+        uses_base_word: inst_loc.and_then(|location| lowering::uses_base_word(lowered.vertex.user_mask, location)),
     })
 }
 
-impl RunState {
-    /// The State held against the live registers, in the order the checks refuse: the primitive type, the mode and the
-    /// polygon offset words (`raster_witness_differs`), the clip word (`depth_clip_witness_differs`), the viewport words
-    /// (`viewport_witness_differs`), then the depth and stencil controls (`depth_control_uncompared`). `live` reads one register of
-    /// the CP and only ever refuses: nothing it returns reaches the State. Each read is counted in `tally[0]`, the first
-    /// difference in `tally[1]`.
-    fn hold(&self, live: &mut dyn FnMut(crate::gpu::cp::Space, u32) -> u32, tally: &mut [u64; 2]) -> Result<(), Refusal> {
-        use crate::gpu::cp::Space::{Ctx, Uc};
-        let expect = &self.expect;
-        let mut read = |space, index| { tally[0] += 1; live(space, index) };
-        let outcome = (|| {
-            part::prim_witness(read(Uc, 0x242), expect.prim)?;
-            part::mode_witness(expect.mode, read(Ctx, 0x205))?;
-            if let Some(poly) = expect.poly {
-                part::bias_witness(poly, [read(Ctx, 0x2DF), read(Ctx, 0x2E0), read(Ctx, 0x2E1), read(Ctx, 0x2E2), read(Ctx, 0x2E3)])?;
-            }
-            if !part::clip_witness(read(Ctx, 0x204)) { return Err(Refusal::DepthClip); }
-            let vte = read(Ctx, 0x206);
-            let words = [read(Ctx, 0x10F), read(Ctx, 0x110), read(Ctx, 0x111), read(Ctx, 0x112), read(Ctx, 0x113), read(Ctx, 0x114)];
-            if vte & 0x3F != expect.vte & 0x3F || words != expect.console { return Err(Refusal::Viewport); }
-            part::controls_witness(expect.controls, [read(Ctx, 0x200), read(Ctx, 0x10B)])
-        })();
-        tally[1] += u64::from(outcome.is_err());
-        outcome
+/// The member's program facts come from its sealed run. A refused seal costs one compare.
+fn seal_facts(part: &Part<'_>, seal: &SealNeed, ordinal: usize, src: &Source) -> Result<ProgramFacts, Refusal> {
+    if seal.status.is_err() { return Ok(ProgramFacts::UNKNOWN); }
+    let member = part.view.member(ordinal).ok_or(Refusal::MemberUnsettled)?;
+    let run = part.view.run_of(member).ok_or(Refusal::MemberUnsettled)?;
+    facts_with(seal, part.view.run_ordinal(member) as u32, run.instance.ok(), src)
+}
+
+/// The sealed run's B004 write bits in vertex and pixel order. Both stages must prove no address stores.
+/// An absent pixel stage is already accounted for in the pair's write facts. If this returns None, 7B's fill must return false.
+#[allow(dead_code)] // 7B's `WriteFacts` answers from it (step W).
+pub(super) fn pair_write_bits(seal: &SealNeed, run: u32) -> Option<[u64; 2]> {
+    pair_write_bits_with(seal, run, store_client::plan::pair_writes)
+}
+
+fn pair_write_bits_with(seal: &SealNeed, run: u32, pair_writes: impl FnOnce(u16) -> Option<lowering::PairWrites>) -> Option<[u64; 2]> {
+    seal.status.ok()?;
+    if run >= seal.runs { return None; }
+    let segment = segment_of(&seal.segments, run)?;
+    let writes = pair_writes(segment.pair.handle)?;
+    if !writes.draw_no_address_stores() { return None; }
+    Some([writes.write_bits[lowering::WRITE_STAGE_VERTEX], writes.write_bits[lowering::WRITE_STAGE_PIXEL]])
+}
+
+/// 7B's keys P3b answers at all: depth 0 only. A compute dispatch is never a sealed member, so it never matches.
+#[allow(dead_code)] // 7B's `WriteFacts` asks it (step W).
+pub(super) fn key_answerable(depth: u8) -> bool { depth == 0 }
+
+/// The mapping of the walk's private `Guard` to the lowering's `RootGuard`.
+fn root_guard(guard: Guard) -> lowering::RootGuard {
+    match guard {
+        Guard::Consumed => lowering::RootGuard::Consumed,
+        Guard::NotConsumed => lowering::RootGuard::NotConsumed,
+        Guard::Stale => lowering::RootGuard::Stale,
     }
 }
 
-impl<'a> Part<'a> {
-    /// The state of each run of the part, in `seal_runs`' order (one entry for each run, and one for each member the walk
-    /// does not hold, which refuses `settled_different`), into `out`: kept across parts, so no allocation after warm-up.
-    fn build_states(&self, out: &mut Vec<Result<RunState, Refusal>>, gate: &StateGate) {
-        out.clear();
+/// P3's half of a plan: what it proves about a part from the seal's record and the store, and the opening of its words
+/// (`open`: P3a's `evaluate_part` over the sealed runs). `with_emit` (P7) wraps it with `uses`, `handles`, `emit` and `closed`. The
+/// buffers are kept across opens: no allocation after warm-up.
+#[allow(dead_code)] // No emit exists to wrap it (`with_emit`).
+pub(super) struct P3Plan {
+    /// The part's first ordinal: makes each run's `first` relative to the part (`evaluate_part` wants the first run at 0).
+    start: usize,
+    members: usize,
+    need: Need,
+    runs: usize,
+    descriptors: u32,
+    segments: [Option<Segment>; SEAL_SEGMENTS],
+    /// Any resource of the part's programs is written, or a lowering is missing (counted as writing).
+    writes: bool,
+    /// The facts of the programs of each run of the part, by the run's first ordinal.
+    facts: Vec<(usize, Result<ProgramFacts, Refusal>)>,
+    inputs: Vec<RunInput<'static>>,
+    /// The opened block of words, for P7's emit.
+    words: PartWords,
+    src: Source,
+}
+
+#[allow(dead_code)] // No emit exists to wrap it (`with_emit`).
+impl P3Plan {
+    fn new(part: &Part<'_>, seal: &SealNeed, need: Need) -> Self {
+        let src = Source::LIVE;
+        let mut facts = Vec::new();
         let mut last = None;
+        for ordinal in part.ordinals.clone() {
+            let at = part.view.member(ordinal).map(|member| part.view.run_ordinal(member));
+            // A member the walk does not hold has no run: its own entry, which says nothing.
+            if at.is_none() || at != last { facts.push((ordinal, seal_facts(part, seal, ordinal, &src))); }
+            last = at;
+        }
+        Self::from_parts(part.ordinals.start, part.ordinals.len(), seal, need, facts, src)
+    }
+
+    fn from_parts(start: usize, members: usize, seal: &SealNeed, need: Need, facts: Vec<(usize, Result<ProgramFacts, Refusal>)>, src: Source) -> Self {
+        let writes = seal.segments.iter().flatten()
+            .any(|segment| !matches!((src.lowered)(segment.pair.handle), Some(Ok(lowered)) if !lowered.writes_resource));
+        Self {
+            start, members, need, runs: seal.runs as usize, descriptors: seal.descriptors, segments: seal.segments, writes, facts,
+            inputs: Vec::new(), words: PartWords::default(), src,
+        }
+    }
+
+    fn words(&self) -> usize { self.need.words }
+
+    /// Each remaining member can open at most one run. Keep the walk's full descriptor
+    /// allowance since the remaining part can start in any run.
+    fn words_left(&self, left: usize) -> usize {
+        if left == 0 { return 0; }
+        need_words(self.runs.min(left), self.descriptors)
+    }
+
+    fn facts(&self, ordinal: usize) -> Result<ProgramFacts, Refusal> {
+        let at = self.facts.partition_point(|&(first, _)| first <= ordinal).saturating_sub(1);
+        self.facts.get(at).map_or(Ok(ProgramFacts::UNKNOWN), |&(_, facts)| facts)
+    }
+
+    fn writes_resource(&self) -> bool { self.writes }
+
+    /// Opens the part's words before any claim. In order, for each run: its root by C2-W's guard rule (an unread root
+    /// `bind_unknown`, a stale guard `root_guard_disagrees`), its stage headers (unread, or no run ordinal: `bind_unknown`), its
+    /// first member made relative to the part (`program_interface` before the part's start), its pair's lowering. Then the first run's
+    /// pixel pair: its receipt head (`store_header_changed`) and the live 0x203 held to the registered word through `witness`
+    /// (`shader_control_witness_differs`), and every later run's word must be the first's (the live register shows only the first's).
+    /// Then P3a's evaluation, whose guard rule is the stricter one (`NotConsumed` on a stage that needs its root refuses): a part
+    /// passes only if both pass. No live value reaches a word.
+    #[cfg(test)]
+    fn open(&mut self, runs: &[SealedRun], sh: &[ShAction], starts: &[u32],
+        witness: &mut dyn FnMut(crate::gpu::cp::Space, u32, u32) -> bool,
+    ) -> Result<(), Refusal> {
+        self.inputs.clear();
+        for run in runs {
+            // A root nothing consumed gives no words (`Ok(None)`): it is not taken as safe, and the evaluation refuses a stage that needs it.
+            run.root_words()?;
+            let root = run.root.map_err(|_| Refusal::BindUnknown)?;
+            let stages = run.stages.map(lowering::StageHeader::from);
+            if stages.contains(&lowering::StageHeader::Unread) { return Err(Refusal::BindUnknown); }
+            let at = run.run.ok_or(Refusal::BindUnknown)?;
+            let first = run.first.checked_sub(self.start).ok_or(Refusal::ProgramInterface)?;
+            let segment = segment_of(&self.segments, at).ok_or(Refusal::StoreMiss)?;
+            let lowered = match (self.src.lowered)(segment.pair.handle) {
+                Some(Ok(lowered)) => lowered,
+                Some(Err(reason)) => return Err(reason),
+                None => return Err(Refusal::StoreMiss),
+            };
+            let root = lowering::RootRecord { words: root.words, guards: root.guards.map(root_guard) };
+            self.inputs.push(RunInput { first, lowered, root: Some(root), stages });
+        }
+        let mut first_pair: Option<store_client::SealedPair> = None;
+        for run in runs {
+            let segment = run.run.and_then(|at| segment_of(&self.segments, at)).ok_or(Refusal::BindUnknown)?;
+            match first_pair {
+                None => {
+                    first_pair = Some(segment.pair);
+                    if let Some(ps) = segment.pair.ps {
+                        if (self.src.head)(ps) != Some(ps.version_index.get()) { return Err(Refusal::HeaderChanged); }
+                        if !witness(crate::gpu::cp::Space::Ctx, 0x203, segment.pair.ps_word) { return Err(Refusal::ShaderControl); }
+                    }
+                }
+                Some(first) => if segment.pair.ps_word != first.ps_word { return Err(Refusal::ShaderControl); },
+            }
+        }
+        let span = if self.members == 1 { SpanKind::Point } else { SpanKind::Packets };
+        store_client::evaluate_part(&mut self.words, &self.inputs, sh, starts, span, witness)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// C2W.34: pass state comes from the run and walk seals and an applicable census.
+
+
+type StateWitness<'a> = dyn FnMut(part::StateWord) -> Option<u32> + 'a;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WordComparison { Equal, Absent, Different(u32) }
+
+fn compare_word(expected: u32, read: impl FnOnce() -> Option<u32>, tally: &mut [u64; 2]) -> WordComparison {
+    tally[0] += 1;
+    match read() {
+        None => WordComparison::Absent,
+        Some(word) if word == expected => WordComparison::Equal,
+        Some(word) => {
+            tally[1] += 1;
+            WordComparison::Different(word ^ expected)
+        }
+    }
+}
+
+fn witness_location(key: part::StateWord) -> (u64, u32) {
+    match key {
+        Register(Ctx, index) => (1, index),
+        Register(Uc, index) => (2, index),
+        Register(crate::gpu::cp::Space::Sh, index) => (3, index),
+        Wireframe => (4, 0),
+    }
+}
+
+fn witness_fault(phase: u64, key: part::StateWord, reason: Refusal) -> u64 {
+    let (space, index) = witness_location(key);
+    (phase << 56) | ((reason as u64) << 40) | (space << 32) | u64::from(index)
+}
+
+const C2W_38_REFUSALS: &[Refusal] = &[Refusal::DrawLocationUnread, Refusal::DrawLocationDiffers];
+const C2W_B5_REFUSALS: &[Refusal] = &[
+    Refusal::MrtClassMismatch, Refusal::MrtTargetClassUnknown,
+    Refusal::MrtExportClassUnknown, Refusal::PixelInputControl,
+];
+
+const C2W_35_REFUSALS: &[Refusal] = &[
+    Refusal::WitnessAbsent, Refusal::PacketConsumedUnchecked, Refusal::NumInstancesZero,
+    Refusal::InstanceSlotReadDiffers, Refusal::DrawInitiatorUnsupported,
+];
+
+
+struct StateCheck<'a, 'w> {
+    witness: &'a mut StateWitness<'w>,
+    tally: &'a mut [u64; 2],
+}
+
+impl StateCheck<'_, '_> {
+    fn compare(&mut self, key: part::StateWord, sealed: u32) -> WordComparison {
+        compare_word(sealed, || (self.witness)(key), self.tally)
+    }
+
+    fn word(&mut self, key: part::StateWord, sealed: u32, unread: Refusal, differs: Refusal) -> Result<(), Refusal> {
+        match self.compare(key, sealed) {
+            WordComparison::Equal => Ok(()),
+            WordComparison::Absent => Err(unread),
+            WordComparison::Different(_) => Err(differs),
+        }
+    }
+}
+
+const SAMPLE_REGS: [u32; 4] = [0x201, 0x292, 0x293, 0x2f8];
+
+// Sources already sealed at the walk or run boundary. Missing sources stay
+// absent until their owning reader or a complete census supplies evidence.
+struct StateInput {
+    boundary: u64,
+    extent: [u32; 2],
+    prim: Option<u32>,
+    wireframe: u8,
+    mode: u32,
+    clip: Option<u32>,
+    vte: Option<u32>,
+    viewport: Option<[u32; 6]>,
+    scissors: Option<[(u32, u32); 4]>,
+    depth: Option<[u32; 2]>,
+    controls: [u32; 2],
+    db_render: Option<u32>,
+    shader_control: Option<u32>,
+    stencil: Option<[u32; 2]>,
+    samples: Option<[u32; 4]>,
+    sample_mask_reset: bool,
+    alpha_to_coverage_reset: bool,
+    line_word: Option<u32>,
+    line_reset: bool,
+    streamout_inactive: bool,
+    clear_free: bool,
+}
+
+#[allow(dead_code)] // The checked state and claim are consumed by native rendering in C2W.40.
+enum PendingState {
+    Sources(StateInput),
+    Checked(RunState),
+}
+
+#[allow(dead_code)]
+struct RunState {
+    state: EmitState,
+    claim: part::ClaimSealed,
+}
+
+impl StateInput {
+    fn from_run(walk: &Walk, run: &Run, boundary: u64, evidence: &OpenEvidence, tunes_active: bool,
+        census: Option<Summary>,
+    ) -> Result<Self, Refusal> {
+        if tunes_active { return Err(Refusal::DiagTune); }
+        let pass = walk.values.pass.map_err(|_| Refusal::ViewportUnavailable)?;
+        if !extent_in_range(pass.extent) { return Err(Refusal::ViewportUnavailable); }
+        if pass.depth == 0 || !no_colour(pass) { return Err(Refusal::Target); }
+        let raster = run.raster.map_err(|_| Refusal::RasterWitness)?;
+        let wireframe = walk.values.polygon.map_err(|_| Refusal::PolygonModeUnread)?;
+        let mode = evidence.raster_word(&walk.values.raster, raster).ok_or(Refusal::RasterModeUnread)?;
+        let preset = walk.values.preset.map_err(|_| Refusal::PresetUnavailable)?;
+        let raw_reset = |register| census.and_then(|census| census.raw_reset(register));
+        // B3 (RPERF-R296) covers this depth-only pass family at both views.
+        let traced_family = !walk.legacy_reads && pass.valid & 1 != 0
+            && matches!(pass.bind_rva, SPOT | CASCADE | CASCADE_ALT) && pass.bind_rva == walk.caller_rva;
+        let allow = |field| census.map_or(traced_family, |census| census.allow(field).is_ok());
+        let [eqaa, mode0, mode1, aa] = SAMPLE_REGS.map(raw_reset);
+        Ok(Self {
+            boundary,
+            extent: pass.extent,
+            // TRACE-PASS-SETUP: the walk's title store and AGC prim state carry this full word.
+            prim: traced_family.then_some(4),
+            wireframe,
+            mode,
+            clip: None, // WD-7B proves the clip pair, leaving the full reaching word open.
+            vte: raw_reset(0x206),
+            viewport: None, // The pass extent alone cannot prove the effective Z transform.
+            scissors: None, // The pass rectangle alone cannot prove the effective intersection.
+            depth: evidence.depth_words,
+            controls: [dword(&preset, 4), dword(&preset, 12)],
+            db_render: raw_reset(0x000),
+            shader_control: None, // Needs the bound stage's full control at this run.
+            stencil: None, // The preset's trailing bytes do not resolve both reference/mask words.
+            samples: eqaa.zip(mode0).zip(mode1.zip(aa)).map(|((eqaa, mode0), (mode1, aa))| [eqaa, mode0, mode1, aa]),
+            sample_mask_reset: allow(Field::SampleMask),
+            alpha_to_coverage_reset: allow(Field::AlphaToCoverage),
+            line_word: None,
+            line_reset: census.map_or(traced_family, |census| census.raw_reset(0x282) == Some(LINE_WIDTH_RESET)),
+            streamout_inactive: false, // Filled only by the issue-time target proof.
+            clear_free: false, // Ordered clears require a native rendering proof.
+        })
+    }
+
+    fn checked(&self, live: &mut StateWitness<'_>, tally: &mut [u64; 2]) -> Result<RunState, Refusal> {
+        let mut check = StateCheck { witness: live, tally };
+        let prim = self.prim.ok_or(Refusal::PrimitiveTypeUnread)?;
+        check.word(Register(Uc, 0x242), prim, Refusal::PrimitiveTypeUnread, Refusal::RasterWitness)?;
+        let (topology, _, rect) = part::topology_of(prim).ok_or(Refusal::RasterWitness)?;
+        if prim != 4 || rect { return Err(Refusal::RasterWitness); }
+        check.word(Register(Ctx, 0x205), self.mode, Refusal::RasterModeUnread, Refusal::RasterWitness)?;
+        check.word(Wireframe, u32::from(self.wireframe), Refusal::PolygonModeUnread, Refusal::PolygonModeDiffers)?;
+        let polygon = polygon_mode(self.wireframe, self.mode)?;
+        let clip = self.clip.ok_or(Refusal::RasterizerDiscardUnread)?;
+        // Compare the full word. Give kill its own refusal when it changes.
+        match check.compare(Register(Ctx, 0x204), clip) {
+            WordComparison::Equal => {}
+            WordComparison::Absent => return Err(Refusal::RasterizerDiscardUnread),
+            WordComparison::Different(bits) if bits & (1 << 22) != 0 => return Err(Refusal::RasterizerDiscardDiffers),
+            WordComparison::Different(_) => return Err(Refusal::DepthClip),
+        }
+        let discard = clip & (1 << 22) != 0;
+        if discard { return Err(Refusal::RasterizerDiscardUnsupported); }
+        if !matches!(clip, 0 | 0x0c00_0000) { return Err(Refusal::ClipUnavailable); }
+        let depth_clamp = part::depth_clamp_of(clip);
+        let mut ctx = |index, word, unread, differs| check.word(Register(Ctx, index), word, unread, differs);
+        if self.mode & (1 << 11 | 1 << 12) != 0 {
+            // Neither face's full bias block, including clamp, is sealed here.
+            return Err(Refusal::DepthBiasUnproven);
+        }
+        if polygon == ash::vk::PolygonMode::LINE {
+            if let Some(width) = self.line_word {
+                ctx(0x282, width, Refusal::LineWidthUnread, Refusal::LineWidthDiffers)?;
+                if width != LINE_WIDTH_RESET { return Err(Refusal::LineWidthUnproven); }
+            } else if !self.line_reset {
+                return Err(Refusal::LineWidthUnread);
+            }
+        }
+        // One pixel is the accepted PA_SU_LINE_CNTL reset. Vulkan also requires
+        // a legal width when the checked topology and polygon mode draw no lines.
+        let line_width = 1.0f32.to_bits();
+        let [zinfo, sinfo] = self.depth.ok_or(Refusal::DepthFormatUnread)?;
+        ctx(0x010, zinfo, Refusal::DepthFormatUnread, Refusal::Target)?;
+        ctx(0x011, sinfo, Refusal::DepthFormatUnread, Refusal::Target)?;
+        let samples = self.samples.ok_or(Refusal::SampleCountUnread)?;
+        for (index, word) in SAMPLE_REGS.into_iter().zip(samples) {
+            ctx(index, word, Refusal::SampleCountUnread, Refusal::SampleCountDiffers)?;
+        }
+        let samples_vk = raster_samples(samples, zinfo)?;
+        let vte = self.vte.ok_or(Refusal::ViewportVteUnread)?;
+        ctx(0x206, vte, Refusal::ViewportVteUnread, Refusal::Viewport)?;
+        if vte != 0x43f { return Err(Refusal::ViewportUnavailable); }
+        let words = self.viewport.ok_or(Refusal::ViewportWordsUnread)?;
+        for (index, word) in (0x10f..=0x114).zip(words) {
+            ctx(index, word, Refusal::ViewportWordsUnread, Refusal::Viewport)?;
+        }
+        let scissors = self.scissors.ok_or(Refusal::ScissorUnread)?;
+        for (base, (tl, br)) in [0x00c, 0x081, 0x090, 0x094].into_iter().zip(scissors) {
+            ctx(base, tl, Refusal::ScissorUnread, Refusal::Viewport)?;
+            ctx(base + 1, br, Refusal::ScissorUnread, Refusal::Viewport)?;
+        }
+        let [dctl, sctl] = self.controls;
+        ctx(0x200, dctl, Refusal::PresetUnavailable, Refusal::PresetUnavailable)?;
+        ctx(0x10b, sctl, Refusal::PresetUnavailable, Refusal::PresetUnavailable)?;
+        let db_render = self.db_render.ok_or(Refusal::DepthRenderUnread)?;
+        ctx(0x000, db_render, Refusal::DepthRenderUnread, Refusal::ClearSubstitution)?;
+        if db_render != 0 { return Err(Refusal::ClearSubstitution); }
+        let shader_control = self.shader_control.ok_or(Refusal::ShaderControlUnread)?;
+        ctx(0x203, shader_control, Refusal::ShaderControlUnread, Refusal::ShaderControl)?;
+        let [refm, refm_bf] = if part::stencil_consumed(dctl, sctl) {
+            let [front, back] = self.stencil.ok_or(Refusal::StencilRefmaskUnread)?;
+            ctx(0x10c, front, Refusal::StencilRefmaskUnread, Refusal::PresetUnavailable)?;
+            ctx(0x10d, back, Refusal::StencilRefmaskUnread, Refusal::PresetUnavailable)?;
+            if shader_control & 6 != 0 { return Err(Refusal::StencilExportWords); }
+            [front, back]
+        } else { [0; 2] }; // The checked controls disable the tests or select ALWAYS/KEEP.
+        if !self.streamout_inactive { return Err(Refusal::StreamoutUnproven); }
+        if !self.clear_free { return Err(Refusal::ClearIntentUnread); }
+        if !self.sample_mask_reset { return Err(Refusal::SampleMaskUnread); }
+        if !self.alpha_to_coverage_reset { return Err(Refusal::AlphaCoverageUnread); }
+        let format = super::super::tables::depth_format(zinfo & 3, sinfo & 1 != 0).map_err(|_| Refusal::Target)?;
+        let aspects = crate::gpu::images::aspects(format);
+        let depth_aspect = aspects.contains(ash::vk::ImageAspectFlags::DEPTH);
+        if !depth_aspect { return Err(Refusal::Target); }
+        let stencil_aspect = aspects.contains(ash::vk::ImageAspectFlags::STENCIL);
+        let regs = DsRegs { depth_aspect, stencil_aspect, zinfo, dctl, db_render, sctl, refm, refm_bf,
+            shader_control, export_tune: false };
+        let ds = regs.facts();
+        let raster = RasterRegs {
+            mode: self.mode, rect, prim, indexed: true,
+            // A checked triangle list cannot restart. Disabled bias cannot
+            // consume the offset words, and the tune gate excludes clear-value bias.
+            restart_word: 0, dctl, sctl, z_test: ds.z_test, z_write: ds.z_write, refm: ds.refm, refm_bf: ds.refm_bf,
+            poly: [0; 5], depth_clear: 0, eq_bias: None,
+        }.facts();
+        let extent = (self.extent[0], self.extent[1]);
+        let (viewport, approximated) = part::viewport_of(vte, words, extent);
+        if approximated { return Err(Refusal::ViewportUnavailable); }
+        let (x0, y0, x1, y1) = part::scissor_of(scissors, samples[1] & 2 != 0, extent);
+        if x1 <= x0 || y1 <= y0 { return Err(Refusal::Target); }
+        let scissor = ash::vk::Rect2D { offset: ash::vk::Offset2D { x: x0, y: y0 },
+            extent: ash::vk::Extent2D { width: (x1 - x0) as u32, height: (y1 - y0) as u32 } };
+        let seven = GameFixed {
+            sample_mask: Some([!0; 2]), alpha_to_coverage: Some(false), alpha_to_one: Some(false),
+            // This depth-only pass has no color result for a logic op to affect.
+            logic_rop: Some(0xcc), depth_clip: Some(!depth_clamp), depth_bounds_off: dctl & 8 == 0,
+        }.checked(depth_clamp)?;
+        let emission = RasterEmission { discard, polygon, line_width, samples: samples_vk };
+        Ok(RunState { state: EmitState::from_facts(topology, viewport, scissor, &raster, &ds, depth_clamp, &seven, emission),
+            claim: part::ClaimSealed { ds: regs, extent } })
+    }
+}
+
+fn polygon_mode(wireframe: u8, mode: u32) -> Result<ash::vk::PolygonMode, Refusal> {
+    // TRACE-C2-STATE10 and the title constructor at +0x902350.
+    match (wireframe != 0, (mode >> 3) & 3, (mode >> 5) & 7, (mode >> 8) & 7) {
+        (false, 1, 2, 2) => Ok(ash::vk::PolygonMode::FILL),
+        (true, 1, 1, 1) => Ok(ash::vk::PolygonMode::LINE),
+        _ => Err(Refusal::PolygonModeUnsupported),
+    }
+}
+
+fn raster_samples(control: [u32; 4], zinfo: u32) -> Result<ash::vk::SampleCountFlags, Refusal> {
+    // This slice supports the console's single-sample setup. DB_Z_INFO holds
+    // the independently sealed depth attachment's log2 sample count.
+    if control != [0, 2, 0x0602_0000, 0] { return Err(Refusal::SampleCountUnsupported); }
+    if zinfo & 0xc != 0 { return Err(Refusal::SampleCountDiffers); }
+    Ok(ash::vk::SampleCountFlags::TYPE_1)
+}
+
+fn state_refusal_field(reason: Refusal) -> Option<&'static str> {
+    use Refusal::*;
+    Some(match reason {
+        PrimitiveTypeUnread => "VGT_PRIMITIVE_TYPE",
+        RasterModeUnread => "PA_SU_SC_MODE_CNTL",
+        RasterizerDiscardUnread | RasterizerDiscardDiffers | RasterizerDiscardUnsupported => "PA_CL_CLIP_CNTL",
+        PolygonModeUnread | PolygonModeDiffers | PolygonModeUnsupported => "polygon_mode",
+        LineWidthUnread | LineWidthDiffers | LineWidthUnproven => "PA_SU_LINE_CNTL",
+        SampleCountUnread | SampleCountDiffers | SampleCountUnsupported => "rasterization_samples",
+        DepthBiasUnproven => "polygon_offset",
+        ViewportVteUnread => "PA_CL_VTE_CNTL",
+        ViewportWordsUnread => "viewport_transform",
+        ScissorUnread => "scissor",
+        DepthFormatUnread => "DB_Z_INFO/DB_STENCIL_INFO",
+        DepthRenderUnread => "DB_RENDER_CONTROL",
+        ShaderControlUnread => "DB_SHADER_CONTROL",
+        StencilRefmaskUnread => "DB_STENCILREFMASK/DB_STENCILREFMASK_BF",
+        SampleMaskUnread => "sample_mask",
+        AlphaCoverageUnread => "alpha_to_coverage",
+        StreamoutUnproven => "streamout",
+        ClearIntentUnread => "ordered_clear",
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+fn c2w_34_refusals() -> &'static [Refusal] {
+    &Refusal::C2_ALL[Refusal::PrimitiveTypeUnread as usize..=Refusal::ClearIntentUnread as usize]
+}
+
+impl<'a> Part<'a> {
+    /// Keep the sealed sources for each run. The checked port must agree before Vulkan state is derived.
+    fn build_states(&self, out: &mut Vec<Result<PendingState, Refusal>>, record: &SealRecord, census: Option<Summary>) {
+        out.clear();
+        let seal = &record.need;
+        let streamout_inactive = self.view.member(self.ordinals.start).is_some_and(|first|
+            record.target_candidate.as_ref().is_ok_and(|targets| targets.complete_at(self.walk.epoch, first.draw).is_ok()));
+        let mut last = None;
+        let tunes_active = crate::gpu::exec::draw::state_tunes_active() || crate::gpu::tune::stencil_export() == 1;
         for ordinal in self.ordinals.clone() {
             let Some(member) = self.view.member(ordinal) else { out.push(Err(Refusal::MemberUnsettled)); last = None; continue; };
             let at = self.view.run_ordinal(member);
             let Some(run) = self.view.run_of(member) else { out.push(Err(Refusal::MemberUnsettled)); last = None; continue; };
             if last != Some(at) {
-                out.push(run_state(self.walk, run, gate));
+                let state = StateInput::from_run(self.walk, run, member.draw, &record.open, tunes_active, census).map(|mut input| {
+                    input.streamout_inactive = streamout_inactive;
+                    if let Some(segment) = u32::try_from(at).ok().filter(|&at| seal.status.is_ok() && at < seal.runs)
+                        .and_then(|at| segment_of(&seal.segments, at))
+                    {
+                        if segment.pair.ps.is_some() && matches!(run.stages[1], Ok(Some(header)) if header.complete) {
+                            input.shader_control = Some(segment.pair.ps_word);
+                        }
+                    }
+                    PendingState::Sources(input)
+                });
+                out.push(state);
                 last = Some(at);
             }
         }
@@ -306,12 +1063,16 @@ impl<'a> Part<'a> {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct SealedRun {
     pub(super) first: usize,
+    index: Read<(u64, u32, u32)>,
+    instance: Read<u32>,
+    /// The run's ordinal in the walk (the seal's `Segment::first_run` counts in these), none for a run the walk does not hold.
+    pub(super) run: Option<u32>,
     pub(super) root: Read<Root>,
     pub(super) stages: [Read<Option<super::super::readers::PacketHeader>>; 2],
 }
 
 impl SealedRun {
-    fn new(first: usize, run: &Run) -> Self { Self { first, root: run.root, stages: run.stages } }
+    fn new(first: usize, run: &Run) -> Self { Self { first, run: None, root: run.root, stages: run.stages, index: run.index, instance: run.instance } }
 
     /// The root words a program that reads its root pair gets, by the guard rule of the packet reader
     /// (packet.rs, `Value::Pair`): a run that was not read is `bind_unknown`, a stale guard is
@@ -324,9 +1085,8 @@ impl SealedRun {
         else { Ok(None) }
     }
 
-    /// The sealed header of stage `stage` (0 vertex, 1 pixel): `None` when the walk saw no program in it, which the
-    /// plan refuses (`foreign_shader`) for a stage it has. Its `entry` is carried, not used: it is inferred to be in
-    /// the old arm's PGM units and nothing may depend on its value yet.
+    /// The sealed vertex or pixel header. None means the run has no program in that stage.
+    /// The seal uses the header's entry to resolve the pair in the store.
     #[allow(dead_code)]
     pub(super) fn header(&self, stage: usize) -> Result<Option<super::super::readers::PacketHeader>, Refusal> {
         self.stages[stage].map_err(|_| Refusal::BindUnknown)
@@ -346,7 +1106,7 @@ fn seal_runs<'a>(out: &mut Vec<SealedRun>, ordinals: Range<usize>, run_at: impl 
             continue;
         };
         if last != Some(at) {
-            out.push(SealedRun::new(ordinal, run));
+            out.push(SealedRun { run: u32::try_from(at).ok(), ..SealedRun::new(ordinal, run) });
             last = Some(at);
         }
     }
@@ -369,6 +1129,8 @@ struct Active {
     at_start: bool,
     /// Members were issued since the last close.
     dirty: bool,
+    first_outcome: bool,
+    ended: bool,
     /// The span's record is the CP's: the old core skips the part's state packets until the part ends.
     span_open: bool,
     /// The recording end the part's `end` was last bounded by (`Local::rebound`): `u64::MAX` before the first member.
@@ -381,7 +1143,7 @@ struct Active {
 }
 
 /// What the part's span stage reads and decides before the room step (`Local::open_native`).
-type Stage<'a> = &'a mut dyn FnMut(&mut dyn C3Port, &mut SpanRecord, &[ShAction]) -> Result<(), Stop>;
+type Stage<'a> = &'a mut dyn FnMut(&mut dyn C3Port, &mut SpanRecord, &[ShAction], &mut [u64; 2], &mut u64) -> Result<(), Stop>;
 
 /// C2W_SPAN counters, by slot. Parts, packets and writes owned, SH slots routed through the record, hand-backs and
 /// the writes they gave, records that differed at the skip, then the two C3 counts (late hand-backs at a chunk end,
@@ -402,50 +1164,92 @@ const KEY_CELLS: usize = counts::key::GROUPS + 1;
 
 enum Open { Opened, Refused(Refusal), GiveBack }
 
+#[derive(Clone, Copy)]
+enum RefusalPhase { PreOpen, Words, Prepare, FirstHold, LaterHold }
+
+impl RefusalPhase {
+    const NAMES: [&str; 5] = ["pre_open", "words", "prepare", "first_hold", "later_hold"];
+}
+
+enum OpenWork { Attempts, WordsOk, Prepared, PrepareGiveBack, Openers, Retired }
+enum HoldOutcome { Issued, ClaimLost, GiveBack }
+
+struct OpenCounts<T> {
+    work: [T; OpenWork::Retired as usize + 1],
+    // First attempt, then subsequent attempts. These outcomes and the named refusals are disjoint.
+    hold: [[T; HoldOutcome::GiveBack as usize + 1]; 2],
+    refused: [[T; Refusal::C2_ALL.len()]; RefusalPhase::NAMES.len()],
+}
+
+impl OpenCounts<u64> {
+    fn refuse(&mut self, phase: RefusalPhase, reason: Refusal) {
+        self.refused[phase as usize][reason as usize] += 1;
+    }
+}
+
 pub(super) struct Local {
     recording: u64,
     decision: Option<(Tag, usize, Option<Refusal>, bool)>,
-    opening: [Row; Refusal::ALL.len()],
+    opening: [Row; Refusal::C2_ALL.len()],
+    gate: [u64; GateRefusal::NAMES.len() + 1],
+    open_counts: OpenCounts<u64>,
+    rendering_refusals: [u64; RENDERING_REFUSALS.len()],
     room: [u64; ROOM_SLOTS],
-    closing: [[u64; CLOSE_CELLS]; Refusal::ALL.len()],
+    closing: [[u64; CLOSE_CELLS]; Refusal::C2_ALL.len()],
     price: C2Price,
     active: Option<Active>,
     /// The SH action of each member of the part being opened or issued, from its first ordinal.
     /// Kept across parts: no allocation after warm-up.
     sh: Vec<[Option<(u32, u32)>; 2]>,
+    /// The start instance of each member of that part (its draw words' fifth word), filled with `sh`.
+    /// Kept across parts: no allocation after warm-up.
+    starts: Vec<u32>,
     /// The sealed runs of the part being opened or issued, filled only for a part that has a plan (`seal_runs`).
     /// Kept across parts: no allocation after warm-up.
     runs: Vec<SealedRun>,
     /// The State of each run of that part (C2W.27: `build_states`), in the same order and for the same parts as `runs`.
     /// Kept across parts: no allocation after warm-up.
-    states: Vec<Result<RunState, Refusal>>,
+    states: Vec<Result<PendingState, Refusal>>,
     /// The span of the part being opened: staged here, the CP's from the part's first issued member until it ends.
     /// Kept across parts: no allocation after warm-up.
     span: SpanRecord,
     spans: [u64; SPAN_SLOTS],
     /// The first write no part could own, packed (`Kind` + 1, register), or 0.
     first_unowned: u64,
+    first_state_fault: u64,
+    first_word_fault: u64,
+    proof: Option<Box<prepare::Scratch>>,
+    resolved_members: [u64; 2],
     pub(super) c3: c3::Local,
 }
 
 impl Local {
     pub(super) fn new() -> Self {
         Self { recording: RECORDINGS.fetch_add(1, Relaxed), decision: None,
-            opening: [Row::default(); Refusal::ALL.len()], room: [0; ROOM_SLOTS],
-            closing: [[0; CLOSE_CELLS]; Refusal::ALL.len()], price: C2Price::new(true), active: None, sh: Vec::new(), runs: Vec::new(), states: Vec::new(),
-            span: SpanRecord::default(), spans: [0; SPAN_SLOTS], first_unowned: 0, c3: Default::default() }
+            opening: [Row::default(); Refusal::C2_ALL.len()], gate: [0; GateRefusal::NAMES.len() + 1],
+            open_counts: OpenCounts { work: [0; OpenWork::Retired as usize + 1], hold: [[0; HoldOutcome::GiveBack as usize + 1]; 2],
+                refused: [[0; Refusal::C2_ALL.len()]; RefusalPhase::NAMES.len()] },
+            rendering_refusals: [0; RENDERING_REFUSALS.len()],
+            room: [0; ROOM_SLOTS],
+            closing: [[0; CLOSE_CELLS]; Refusal::C2_ALL.len()], price: C2Price::new(true), active: None, sh: Vec::new(), starts: Vec::new(), runs: Vec::new(), states: Vec::new(),
+            span: SpanRecord::default(), spans: [0; SPAN_SLOTS], first_unowned: 0, first_state_fault: 0, first_word_fault: 0, proof: None, resolved_members: [0; 2], c3: Default::default() }
     }
 
     /// The SH decision of every member of a part, before the room step: from sealed data and one
     /// snapshot of the old arm's globals (`part::sh_decide`), with no CP read and no program
-    /// lookup. The actions go to `self.sh`. A member it cannot decide refuses the part by name.
-    fn sh_stage(&mut self, g: &ShGlobals, plan: Option<&dyn Plan>, ordinals: Range<usize>,
+    /// lookup. The actions go to `self.sh`, and each member's start instance to `self.starts`. A member
+    /// it cannot decide refuses the part by name.
+    fn sh_stage(&mut self, g: &ShGlobals, plan: Option<&dyn Plan>, facts: &dyn Fn(usize) -> Result<ProgramFacts, Refusal>, ordinals: Range<usize>,
         member: impl Fn(usize) -> Result<ShMember, Refusal>,
     ) -> Result<(), Refusal> {
         self.sh.clear();
+        self.starts.clear();
         for ordinal in ordinals {
-            let facts = plan.map_or(ProgramFacts::UNKNOWN, |plan| plan.facts(ordinal));
-            match part::sh_decide(g, facts, &member(ordinal)?) {
+            // A plan's facts first; with none, the seal's (`seal_facts`): one decision for both paths.
+            let facts = plan.map_or_else(|| facts(ordinal), |plan| plan.facts(ordinal))?;
+            let member = member(ordinal)?;
+            self.starts.push(member.record[4]);
+            match part::sh_decide(g, facts, &member) {
                 Ok(action) => self.sh.push(action),
                 Err(ShStop::Unknown) => return Err(Refusal::ShActionUnknown),
                 Err(ShStop::IndexBounds) => return Err(Refusal::IndexBounds),
@@ -458,50 +1262,208 @@ impl Local {
     /// the SH step is refused at the room step by name.
     fn open_native(&mut self, port: &mut dyn C3Port, tag: Tag, family: Family, ordinals: Range<usize>,
         member: impl Fn(usize) -> Result<ShMember, Refusal>, span: Option<Stage<'_>>, plan: Option<Box<dyn Plan>>,
-        writes: [bool; 2], at_start: bool,
+        p3: SealView<'_>, writes: impl FnOnce() -> Result<[bool; 2], Refusal>, at_start: bool,
     ) -> Open {
         let t0 = crate::gpu::flightrec::now();
         let globals = port.sh_globals();
-        if let Err(reason) = self.sh_stage(&globals, plan.as_deref(), ordinals.clone(), member) {
+        if let Err(reason) = self.sh_stage(&globals, plan.as_deref(), p3.facts, ordinals.clone(), member) {
+            self.open_counts.refuse(RefusalPhase::PreOpen, reason);
             return Open::Refused(reason);
         }
         // The span step: the part's state writes are owned or the part is refused, before the room step and any claim.
         if let Some(stage) = span {
-            if let Err(stop) = stage(&mut *port, &mut self.span, &self.sh) {
+            let mut tally = [0; 2];
+            let outcome = stage(&mut *port, &mut self.span, &self.sh, &mut tally, &mut self.first_word_fault);
+            self.room[ROOM_WITNESS_READS] += tally[0];
+            self.room[ROOM_WITNESS_DIFFERS] += tally[1];
+            if let Err(stop) = outcome {
                 if let (Refusal::SpanStateUnowned, Some((kind, index)), 0) = (stop.reason, stop.what, self.first_unowned) {
                     self.first_unowned = (kind as u64 + 1) << 32 | u64::from(index);
                 }
+                self.open_counts.refuse(RefusalPhase::PreOpen, stop.reason);
                 return Open::Refused(stop.reason);
             }
         }
         let Some(plan) = plan else {
             self.span.clear();
-            return Open::Refused(self.room_decision(ordinals.len()));
+            return Open::Refused(self.room_decision(ordinals.len(), p3.need));
         };
+        self.note_need(p3.need);
         self.price.note(C2Phase::Preflight, crate::gpu::flightrec::now().saturating_sub(t0));
-        let opened = self.claim_part(port, tag, family, ordinals, plan, globals, writes, at_start);
+        let opened = match writes() {
+            Ok(writes) => self.claim_part(port, tag, family, ordinals, plan, globals, writes, at_start, p3.colours),
+            Err(reason) => {
+                self.open_counts.refuse(RefusalPhase::PreOpen, reason);
+                Open::Refused(reason)
+            }
+        };
         if !matches!(opened, Open::Opened) { self.span.clear(); }
         opened
+    }
+
+    fn rendering_refusal(&mut self, phase: RefusalPhase, detail: &str) -> Refusal {
+        let cell = RENDERING_REFUSALS.iter().position(|&reason| reason == detail)
+            .unwrap_or(RENDERING_REFUSALS.len() - 1);
+        self.rendering_refusals[cell] += 1;
+        let reason = Refusal::RenderingUnavailable;
+        self.open_counts.refuse(phase, reason);
+        reason
+    }
+
+    fn prove_candidate(
+        &mut self, part: &Part<'_>, port: &mut dyn C3Port, record: &SealRecord,
+        need: Need, fetch: Option<span::Fetch<'_>>, mode: c3::Mode,
+    ) -> Refusal {
+        if let Err(reason) = self.check_draw_preflight(|| part.mrt_preflight(&record.need)) { return reason; }
+        let targets = match rendering_targets(part, record) {
+            Ok(targets) => targets,
+            Err(detail) => return self.rendering_refusal(RefusalPhase::PreOpen, detail),
+        };
+        let mut scratch = self.proof.take().unwrap_or_default();
+        let result = self.prepare_candidate(&mut scratch, part, port, record, need, fetch, mode, &targets);
+        scratch.clear();
+        self.proof = Some(scratch);
+        self.span.clear();
+        self.sh.clear();
+        self.starts.clear();
+        self.runs.clear();
+        self.states.clear();
+        result
+    }
+
+    fn prepare_candidate(
+        &mut self, scratch: &mut prepare::Scratch, part: &Part<'_>, port: &mut dyn C3Port,
+        record: &SealRecord, need: Need, fetch: Option<span::Fetch<'_>>, mode: c3::Mode,
+        targets: &targets::Targets,
+    ) -> Refusal {
+        let seal = &record.need;
+        let mut tally = [0; 2];
+        let frozen = scratch.freeze(part, record, &port.sh_globals(), &mut self.sh, &mut self.starts)
+            .and_then(|()| check_location(scratch.draws.first().map(|draw| draw.location),
+                || port.fetched_location(scratch.draws[0].at, fetch)));
+        let staged = frozen.and_then(|()| {
+            let proof = SpanProof { packets: record.packets.as_ref(), fetch, need: seal };
+            span_stage_ordered(part, port, &mut self.span, &self.sh, Some(proof), &mut tally, &mut self.first_word_fault, true)
+                .map_err(|stop| {
+                    if let (Refusal::SpanStateUnowned, Some((kind, index)), 0) = (stop.reason, stop.what, self.first_unowned) {
+                        self.first_unowned = (kind as u64 + 1) << 32 | u64::from(index);
+                    }
+                    stop.reason
+                })
+        }).and_then(|()| part_writes(part.walk, mode));
+        self.room[ROOM_WITNESS_READS] += tally[0];
+        self.room[ROOM_WITNESS_DIFFERS] += tally[1];
+        if let Err(reason) = staged {
+            self.open_counts.refuse(RefusalPhase::PreOpen, reason);
+            return reason;
+        }
+
+        self.note_need(Ok(need));
+        part.seal_runs(&mut self.runs);
+        part.build_states(&mut self.states, record, None);
+        let mut boundary = self.span.witnesses();
+        let mut tally = [0; 2];
+        let mut fault = None;
+        let mut witness = |run: usize, space, index, sealed| {
+            let at = part.view.member(self.runs[run].first).map_or(0, |member| member.draw);
+            let key = Register(space, index);
+            let observed = || boundary.before_draw(at, space, index).or_else(|| port.checked_state_word(0, key));
+            let result = compare_word(sealed, observed, &mut tally);
+            if result != WordComparison::Equal && fault.is_none() { fault = Some((result, key)); }
+            result == WordComparison::Equal
+        };
+        self.open_counts.work[OpenWork::Attempts as usize] += 1;
+        let opened = scratch.open_words(seal, &self.runs, &self.sh, &self.starts, &mut witness, port.native_executor());
+        self.room[ROOM_WITNESS_READS] += tally[0];
+        self.room[ROOM_WITNESS_DIFFERS] += tally[1];
+        if let Err(reason) = opened {
+            let reason = match fault {
+                Some((WordComparison::Absent, _)) => Refusal::WitnessAbsent,
+                _ => reason,
+            };
+            if let Some((_, key)) = fault && self.first_word_fault == 0 {
+                self.first_word_fault = witness_fault(1, key, reason);
+            }
+            self.open_counts.refuse(RefusalPhase::Words, reason);
+            return reason;
+        }
+        self.open_counts.work[OpenWork::WordsOk as usize] += 1;
+        let prepared = self.hold_states_at(port, true).and_then(|()| self.price.phase(C2Phase::Resolve, |_| {
+            scratch.vulkan(&self.runs, &self.states, port.native_executor().ok_or(Refusal::BindUnknown)?)
+        }));
+        if let Err(reason) = prepared {
+            self.open_counts.refuse(RefusalPhase::Prepare, reason);
+            return reason;
+        }
+        if let Err(detail) = scratch.rendering_inputs(targets) {
+            return self.rendering_refusal(RefusalPhase::Prepare, detail);
+        }
+        self.resolved_members[0] += scratch.draws.len() as u64;
+        for (i, run) in self.runs.iter().enumerate() {
+            if matches!(run.stages[1], Ok(Some(_))) {
+                let end = self.runs.get(i + 1).map_or(part.ordinals.end, |next| next.first);
+                self.resolved_members[1] += (end - run.first) as u64;
+            }
+        }
+        self.open_counts.work[OpenWork::Prepared as usize] += 1;
+        self.open_counts.work[OpenWork::Retired as usize] += 1;
+        Refusal::EmitMissing
+    }
+
+    fn check_draw_preflight(&mut self, check: impl FnOnce() -> Result<(), Refusal>) -> Result<(), Refusal> {
+        check().inspect_err(|&reason| self.open_counts.refuse(RefusalPhase::PreOpen, reason))
     }
 
     /// The steps that need P3's plan, in order: no written resource, the rendering claim, then the
     /// room reservation after the last step that can stop.
     fn claim_part(&mut self, port: &mut dyn C3Port, tag: Tag, family: Family, ordinals: Range<usize>,
         mut plan: Box<dyn Plan>, globals: ShGlobals, writes: [bool; 2], at_start: bool,
+        colours: impl FnOnce() -> Result<(), Refusal>,
     ) -> Open {
-        if plan.writes_resource() { return Open::Refused(Refusal::StageWrites); }
+        if let Err(reason) = self.check_draw_preflight(colours) { return Open::Refused(reason); }
+        if plan.writes_resource() {
+            self.open_counts.refuse(RefusalPhase::PreOpen, Refusal::StageWrites);
+            return Open::Refused(Refusal::StageWrites);
+        }
         // The plan opens over the sealed run records before any claim or reservation. The port is only a witness:
         // it answers whether a live register equals the sealed value, and each read and each difference is counted.
-        let stats = &mut self.room;
-        let mut witness = |space: crate::gpu::cp::Space, index: u32, sealed: u32| {
-            stats[ROOM_WITNESS_READS] += 1;
-            let same = port.live_reg(space, index) == sealed;
-            stats[ROOM_WITNESS_DIFFERS] += u64::from(!same);
-            same
+        let mut tally = [0; 2];
+        let mut fault = None;
+        let mut witness = |space, index, sealed| {
+            let key = Register(space, index);
+            let result = compare_word(sealed, || port.checked_state_word(0, key), &mut tally);
+            if result != WordComparison::Equal && fault.is_none() { fault = Some((result, key)); }
+            result == WordComparison::Equal
         };
-        if let Err(reason) = plan.open(&self.runs, &self.sh, &mut witness) { return Open::Refused(reason); }
-        // Each run's State was built from the sealed records before the plan opened (`build_states`): one it could not build
-        // refuses the part by name, and each is held against the live registers by witnesses that only refuse (C2W.27).
+        self.open_counts.work[OpenWork::Attempts as usize] += 1;
+        let opened = plan.open(&self.runs, &self.sh, &self.starts, &mut witness);
+        self.room[ROOM_WITNESS_READS] += tally[0];
+        self.room[ROOM_WITNESS_DIFFERS] += tally[1];
+        if let Err(reason) = opened {
+            let reason = match fault {
+                Some((WordComparison::Absent, _)) => Refusal::WitnessAbsent,
+                _ => reason,
+            };
+            if let Some((_, key)) = fault && self.first_word_fault == 0 {
+                self.first_word_fault = witness_fault(1, key, reason);
+            }
+            self.open_counts.refuse(RefusalPhase::Words, reason);
+            return Open::Refused(reason);
+        }
+        self.open_counts.work[OpenWork::WordsOk as usize] += 1;
+        let result = self.prepare_part(port, tag, family, ordinals, plan, globals, writes, at_start);
+        match result {
+            Open::Opened => self.open_counts.work[OpenWork::Prepared as usize] += 1,
+            Open::Refused(reason) => self.open_counts.refuse(RefusalPhase::Prepare, reason),
+            Open::GiveBack => self.open_counts.work[OpenWork::PrepareGiveBack as usize] += 1,
+        }
+        result
+    }
+
+    fn prepare_part(&mut self, port: &mut dyn C3Port, tag: Tag, family: Family, ordinals: Range<usize>,
+        plan: Box<dyn Plan>, globals: ShGlobals, writes: [bool; 2], at_start: bool,
+    ) -> Open {
+        // Check the sealed state sources before rendering claims or reservations.
         if let Err(reason) = self.hold_states(port) { return Open::Refused(reason); }
         let claimed = port.claim_rendering(&plan.uses(), writes);
         // The claim's own live reads of the CP are counted witnesses too.
@@ -516,18 +1478,26 @@ impl Local {
         if claimed.begun { self.c3.rendering_begun += 1 } else { self.c3.rendering_reused += 1 }
         let (start, end, members) = (ordinals.start, ordinals.end, ordinals.len());
         let (words, handles) = (plan.words(), plan.handles());
-        let stats = &mut self.room;
+        let mut reservation = None;
         let result = part::preflight(tag, family, ordinals, claimed.identity,
             ClearState { substitutes_draw: false, pending: false }, &mut self.price, |_| {
-                let room = Room::reserve(claimed.identity, handles, members, words).map_err(Stopped::Refused)?;
-                stats[ROOM_RESERVED] += 1;
-                stats[ROOM_WORDS_RESERVED] += words as u64;
+                let room = Room::reserve(claimed.identity, handles, members, words);
+                reservation = Some(room.as_ref().map(|_| ()).map_err(|&reason| reason));
+                let room = room.map_err(Stopped::Refused)?;
                 Ok((port.identity(), Some(room)))
             });
+        if let Some(reserved) = reservation {
+            self.note_room(reserved, members);
+            if reserved.is_ok() {
+                self.room[ROOM_RESERVED] += 1;
+                self.room[ROOM_WORDS_RESERVED] += words as u64;
+            }
+        }
         match result {
             Preflight::Prepared(prepared) => {
                 self.active = Some(Active { tag, prepared, plan, globals, writes, receipt: Arc::new(c3::NativePartReceipt::new(tag)),
-                    start, end, next: start, at_start, dirty: false, span_open: false, to: u64::MAX,
+                    start, end, next: start, at_start, dirty: false, first_outcome: false, ended: false,
+                    span_open: false, to: u64::MAX,
                     words, spent: 0, bound: None });
                 Open::Opened
             }
@@ -536,17 +1506,53 @@ impl Local {
         }
     }
 
-    /// The part's states against the live registers, counted in the room census: the first run that has none, or whose State a live
-    /// register differs from, refuses the part (`hold`).
+    /// Derive the state only after checked witnesses agree. Count the first failure before any claim.
     fn hold_states(&mut self, port: &mut dyn C3Port) -> Result<(), Refusal> {
+        self.hold_states_at(port, false)
+    }
+
+    fn hold_states_at(&mut self, port: &dyn C3Port, ordered: bool) -> Result<(), Refusal> {
         let mut tally = [0u64; 2];
         let mut outcome = Ok(());
-        for state in &self.states {
-            outcome = match state {
+        let mut boundary = ordered.then(|| self.span.witnesses());
+        for state in &mut self.states {
+            let checked = match state {
                 Err(reason) => Err(*reason),
-                Ok(run) => run.hold(&mut |space, index| port.live_reg(space, index), &mut tally),
+                Ok(PendingState::Sources(run)) => {
+                    let mut last = None;
+                    let differs = tally[1];
+                    let checked = run.checked(&mut |key| {
+                        let source = match key {
+                            Register(space, index) => boundary.as_mut().and_then(|words| words.before_draw(run.boundary, space, index)),
+                            _ => None,
+                        };
+                        let word = source.or_else(|| port.checked_state_word(run.boundary, key));
+                        last = Some((key, word.is_none()));
+                        word
+                    }, &mut tally);
+                    if let (Err(reason), Some((key, unread))) = (&checked, last)
+                        && (unread || tally[1] != differs || *reason == Refusal::ClearSubstitution)
+                    {
+                        if self.first_state_fault == 0 { self.first_state_fault = witness_fault(0, key, *reason); }
+                        let reason = if unread { Refusal::WitnessAbsent } else { *reason };
+                        if self.first_word_fault == 0 {
+                            let phase = match key {
+                                Register(Ctx, 0x010 | 0x011 | 0x200 | 0x10b | 0x10c | 0x10d | 0x000) => 4,
+                                _ => 2,
+                            };
+                            self.first_word_fault = witness_fault(phase, key, reason);
+                        }
+                        Err(reason)
+                    } else {
+                        checked
+                    }
+                },
+                Ok(PendingState::Checked(_)) => Err(Refusal::PartMoved),
             };
-            if outcome.is_err() { break; }
+            match checked {
+                Ok(checked) => *state = Ok(PendingState::Checked(checked)),
+                Err(reason) => { outcome = Err(reason); break; }
+            }
         }
         self.room[ROOM_WITNESS_READS] += tally[0];
         self.room[ROOM_WITNESS_DIFFERS] += tally[1];
@@ -598,13 +1604,26 @@ impl Local {
 
     /// The active part ends early by `reason`: counted once, its prefix closed, the rest old.
     fn end_early(&mut self, port: &mut dyn C3Port, active: &mut Active, reason: Refusal, old: usize) {
-        if active.dirty { self.close_early(reason, active.at_start, old.max(1) as u64); }
+        if !std::mem::replace(&mut active.ended, true) {
+            self.close_early(reason, active.at_start, old.max(1) as u64);
+        }
         self.close(port, active);
+    }
+
+    fn hold_refused(&mut self, active: &mut Active, reason: Refusal) {
+        if active.ended { return; }
+        let phase = if std::mem::replace(&mut active.first_outcome, true) {
+            RefusalPhase::LaterHold
+        } else {
+            RefusalPhase::FirstHold
+        };
+        self.open_counts.refuse(phase, reason);
     }
 
     /// The recording left the active part's walk before its end: closes the prefix, drops the part.
     fn retire(&mut self, port: &mut dyn C3Port, reason: Refusal) {
         if let Some(mut active) = self.active.take() {
+            if !active.first_outcome { self.open_counts.work[OpenWork::Retired as usize] += 1; }
             let old = active.end.saturating_sub(active.next);
             self.end_early(port, &mut active, reason, old);
         }
@@ -627,8 +1646,9 @@ impl Local {
     /// One member of the active part. The order is the recheck (room, then the SH snapshot and the
     /// live location word), the claim, the SH writes, the issue; then a close when the part is done
     /// or this member ended it. `receipt` makes the member's settlement receipt after the claim.
-    fn issue_member(&mut self, port: &mut dyn C3Port, ordinal: usize, at: u64, words: Option<DrawWords>,
-        consumed: &AtomicU8, receipt: &mut dyn FnMut(&Arc<c3::NativePartReceipt>) -> Option<c3::Receipt>,
+    fn issue_member(&mut self, port: &mut dyn C3Port, ordinal: usize, at: u64, words: Option<DrawWords>, fetch: Option<span::Fetch<'_>>,
+        consumed: &AtomicU8, target_hold: Option<(&SealTable, usize)>,
+        receipt: &mut dyn FnMut(&Arc<c3::NativePartReceipt>) -> Option<c3::Receipt>,
     ) -> RuntimeRoute {
         let Some(mut active) = self.active.take() else { return RuntimeRoute::Old };
         let (tag, end) = (active.tag, active.end);
@@ -636,6 +1656,7 @@ impl Local {
             Some(words) => words,
             // A member of the part that cannot be settled: the part ends here, by name.
             None if ordinal < end => {
+                self.hold_refused(&mut active, Refusal::MemberUnsettled);
                 self.end_early(port, &mut active, Refusal::MemberUnsettled, end.saturating_sub(ordinal));
                 self.active = Some(active);
                 return RuntimeRoute::Old;
@@ -643,7 +1664,12 @@ impl Local {
             // Past the part's end: the issue closes the part by name before it looks at the words.
             None => DrawWords([0; 5]),
         };
-        let sh = self.sh.get(ordinal.wrapping_sub(active.start)).copied().unwrap_or([None; 2]);
+        let offset = ordinal.wrapping_sub(active.start);
+        let sh = self.sh.get(offset).copied();
+        let location = self.proof.as_deref().and_then(|proof| proof.draws.get(offset))
+            .filter(|draw| draw.at == at && draw.ordinal == ordinal).map(|draw| draw.location);
+        #[cfg(test)]
+        let location = location.or_else(|| self.proof.is_none().then_some(0));
         let (handles, words_left) = (active.plan.handles(), active.plan.words_left(end.saturating_sub(ordinal)));
         let cell = std::cell::RefCell::new(&mut *port);
         let Active { prepared, plan, globals, writes, receipt: part_receipt, span_open, bound, .. } = &mut active;
@@ -651,6 +1677,7 @@ impl Local {
         let run = self.runs.partition_point(|run| run.first <= ordinal).saturating_sub(1);
         // The arena words the plan's run opener pushed (only an opener is measured: a member of the bound run pushes none).
         let mut measured = None;
+        let openers = &mut self.open_counts.work[OpenWork::Openers as usize];
         let span = &mut self.span;
         let span_parts = &mut self.spans[SPAN_PARTS];
         let route = prepared.issue(tag, ordinal, words, &mut self.price,
@@ -658,15 +1685,21 @@ impl Local {
                 let mut port = cell.borrow_mut();
                 let live = part::Live { identity: port.identity(), handles, snap: defer::native_snapshot(), words_left };
                 room.hold(&live, end, ordinal)?;
-                if port.sh_globals() != *globals || port.live_location(at) != 0 { return Err(Refusal::ShActionDiffers); }
+                if port.sh_globals() != *globals { return Err(Refusal::ShActionDiffers); }
+                check_location(location, || port.fetched_location(at, fetch))?;
+                if sh.is_none() { return Err(Refusal::ShActionUnknown); }
                 // A state packet the span did not expect ran old: the part ends here, by name.
                 if port.span_broken() { return Err(Refusal::SpanStateDiffers); }
+                if let Some((seals, id)) = target_hold {
+                    seals.target_hold(id, at, &**port, targets::WitnessSite::MemberHold);
+                }
                 self.room[ROOM_HELD] += 1;
                 Ok(())
             },
             || claim_native(consumed),
             |_, draw, price| {
                 let mut port = cell.borrow_mut();
+                let sh = sh.expect("SH action checked by hold");
                 if sh != [None; 2] { self.c3.sh_restores += 1; }
                 // The part's first issued member: the old core now skips its state packets, and the SH actions go through the record.
                 if !*span_open && span.staged() {
@@ -679,8 +1712,12 @@ impl Local {
                 port.apply_sh(sh);
                 let mut made = receipt(part_receipt);
                 port.issue(*writes, &mut |cb| {
-                    let opener = *bound != Some(run);
-                    let before = if opener { defer::native_snapshot().map(|snap| snap.words_len) } else { None };
+                    let before = if *bound != Some(run) {
+                        *openers += 1;
+                        defer::native_snapshot().map(|snap| snap.words_len)
+                    } else {
+                        None
+                    };
                     plan.emit(cb, ordinal, draw, price);
                     *bound = Some(run);
                     if let (Some(before), Some(now)) = (before, defer::native_snapshot()) { measured = Some(now.words_len.saturating_sub(before)); }
@@ -689,6 +1726,16 @@ impl Local {
             });
         drop(cell);
         if let Some(words) = measured { self.note_words(&mut active, words); }
+        let outcome = match route {
+            RuntimeRoute::Issued => Some(HoldOutcome::Issued),
+            RuntimeRoute::ClaimLost => Some(HoldOutcome::ClaimLost),
+            RuntimeRoute::GiveBack => Some(HoldOutcome::GiveBack),
+            RuntimeRoute::Old => None,
+        };
+        if let Some(outcome) = outcome {
+            let later = std::mem::replace(&mut active.first_outcome, true);
+            self.open_counts.hold[usize::from(later)][outcome as usize] += 1;
+        }
         match route {
             RuntimeRoute::Issued => {
                 active.next = ordinal + 1;
@@ -700,6 +1747,7 @@ impl Local {
             }
             RuntimeRoute::Old => {
                 if let Some(reason) = active.prepared.early_close() {
+                    self.hold_refused(&mut active, reason);
                     self.end_early(port, &mut active, reason, end.saturating_sub(ordinal));
                 }
             }
@@ -748,24 +1796,41 @@ impl Local {
         self.active.as_ref().is_some_and(|active| active.tag.slot == hint.slot && active.tag.serial == hint.serial)
     }
 
-    /// The room decision of a part that reached it: refused by name before P3, with the counts that size it.
-    fn room_decision(&mut self, members: usize) -> Refusal {
+    /// The room decision of a part that reached it: refused by name (no part reserves before emit exists), with the counts that size
+    /// it. `need` is P3's sizing of the part (`need_for`), or the reason it has none.
+    fn room_decision(&mut self, members: usize, need: Result<Need, Refusal>) -> Refusal {
         let ready = defer::native_ready();
         let snap = if ready { defer::native_snapshot() } else { None };
-        let reason = part::room_open(members, snap, ready);
-        self.note_room(reason, members);
+        let reason = part::room_open(members, need.map(|need| need.words), snap, ready);
+        self.note_room(Err(reason), members);
+        self.note_need(need);
         reason
     }
 
-    fn note_room(&mut self, reason: Refusal, members: usize) {
+    fn note_room(&mut self, decision: Result<(), Refusal>, members: usize) {
         let need = part::ops_need(members) as u64;
         let room = &mut self.room;
         room[ROOM_PARTS] += 1;
         room[ROOM_MEMBERS] += members as u64;
-        room[match reason { Refusal::Unheld => ROOM_UNHELD, Refusal::DeferRoomShort => ROOM_SHORT, _ => ROOM_UNKNOWN }] += 1;
+        room[match decision {
+            Err(Refusal::Unheld) => ROOM_UNHELD,
+            Err(Refusal::DeferRoomShort) => ROOM_SHORT,
+            Err(Refusal::RoomUnknownP3) => ROOM_UNKNOWN,
+            Ok(()) | Err(Refusal::EmitMissing) => ROOM_FITS,
+            _ => ROOM_NEED_REFUSED,
+        }] += 1;
         room[ROOM_OPS_SUM] += need;
         room[ROOM_OPS_MAX] = room[ROOM_OPS_MAX].max(need);
         room[ROOM_WORDS_MAX] = room[ROOM_WORDS_MAX].max(part::words_known(members) as u64);
+    }
+
+    /// A part whose need P3 knew: counted, with the largest of its words and SGPR dwords.
+    fn note_need(&mut self, need: Result<Need, Refusal>) {
+        let Ok(need) = need else { return };
+        let room = &mut self.room;
+        room[ROOM_NEED_KNOWN] += 1;
+        room[ROOM_WORDS_NEED_MAX] = room[ROOM_WORDS_NEED_MAX].max(need.words as u64);
+        room[ROOM_SGPR_MAX] = room[ROOM_SGPR_MAX].max(u64::from(need.sgpr_dwords));
     }
 
     /// A reservation was made for a part (P3 and P7 call this; no part reserves before them).
@@ -811,8 +1876,36 @@ impl Local {
         self.decision = Some((part.tag, part.ordinals.start, Some(reason), start));
     }
 
+    fn note_gate(&mut self, gate: &PartGate<'_, '_>) {
+        let index = match gate {
+            PartGate::Off => return,
+            PartGate::Allowed(..) => GateRefusal::NAMES.len(),
+            PartGate::Refused(reason) => *reason as usize,
+        };
+        self.gate[index] += 1;
+    }
+
     pub(super) fn fold(&self, totals: &Totals) {
         totals.matched.fetch_add(self.c3.old_entries, Relaxed);
+        for (total, count) in totals.resolved_members.iter().zip(self.resolved_members) {
+            if count != 0 { total.fetch_add(count, Relaxed); }
+        }
+        for (total, count) in totals.gate.iter().zip(self.gate) {
+            if count != 0 { total.fetch_add(count, Relaxed); }
+        }
+        let (local, total) = (&self.open_counts, &totals.open_counts);
+        for (total, &count) in total.work.iter().chain(total.hold.iter().flatten()).chain(total.refused.iter().flatten())
+            .zip(local.work.iter().chain(local.hold.iter().flatten()).chain(local.refused.iter().flatten()))
+        {
+            if count != 0 { total.fetch_add(count, Relaxed); }
+        }
+        // A submit, discard or early exit can drop the recorder before its prepared part sees a draw.
+        if self.active.as_ref().is_some_and(|active| !active.first_outcome) {
+            total.work[OpenWork::Retired as usize].fetch_add(1, Relaxed);
+        }
+        for (total, count) in totals.rendering_refusals.iter().zip(self.rendering_refusals) {
+            if count != 0 { total.fetch_add(count, Relaxed); }
+        }
         totals.price.fold(&self.price);
         for (slot, (total, count)) in totals.room.iter().zip(self.room).enumerate() {
             if count == 0 { continue; }
@@ -832,6 +1925,12 @@ impl Local {
             if count != 0 { total.fetch_add(count, Relaxed); }
         }
         if self.first_unowned != 0 { let _ = totals.first_unowned.compare_exchange(0, self.first_unowned, Relaxed, Relaxed); }
+        if self.first_word_fault != 0 {
+            let _ = totals.first_word_fault.compare_exchange(0, self.first_word_fault, Relaxed, Relaxed);
+        }
+        if self.first_state_fault != 0 {
+            let _ = totals.first_state_fault.compare_exchange(0, self.first_state_fault, Relaxed, Relaxed);
+        }
         for (total, row) in totals.rows.iter().zip(self.opening) {
             if row.members == 0 { continue; }
             for (cell, count) in total[..4].iter().zip([row.parts, row.members, row.start_parts, row.start_members]) {
@@ -843,25 +1942,37 @@ impl Local {
 }
 
 pub(super) struct Totals {
-    rows: [[AtomicU64; 5]; Refusal::ALL.len()],
+    rows: [[AtomicU64; 5]; Refusal::C2_ALL.len()],
+    gate: [AtomicU64; GateRefusal::NAMES.len() + 1],
+    open_counts: OpenCounts<AtomicU64>,
+    rendering_refusals: [AtomicU64; RENDERING_REFUSALS.len()],
+    comparison_only: bool,
     room: [AtomicU64; ROOM_SLOTS],
-    closing: [[AtomicU64; CLOSE_CELLS]; Refusal::ALL.len()],
+    closing: [[AtomicU64; CLOSE_CELLS]; Refusal::C2_ALL.len()],
     span: [AtomicU64; SPAN_SLOTS],
     first_unowned: AtomicU64,
+    first_state_fault: AtomicU64,
+    first_word_fault: AtomicU64,
     /// D1_KEYS: the key lookups by group (`counts::key`), then the native scopes that issued.
     keys: [AtomicU64; KEY_CELLS],
     matched: AtomicU64,
+    resolved_members: [AtomicU64; 2],
     price: C2Prices,
 }
 
 impl Totals {
     pub(super) const fn new() -> Self {
-        Self { rows: [const { [const { AtomicU64::new(0) }; 5] }; Refusal::ALL.len()],
-            room: [const { AtomicU64::new(0) }; ROOM_SLOTS],
-            closing: [const { [const { AtomicU64::new(0) }; CLOSE_CELLS] }; Refusal::ALL.len()],
-            span: [const { AtomicU64::new(0) }; SPAN_SLOTS], first_unowned: AtomicU64::new(0),
+        Self { rows: [const { [const { AtomicU64::new(0) }; 5] }; Refusal::C2_ALL.len()],
+            gate: [const { AtomicU64::new(0) }; GateRefusal::NAMES.len() + 1],
+            open_counts: OpenCounts { work: [const { AtomicU64::new(0) }; OpenWork::Retired as usize + 1],
+                hold: [const { [const { AtomicU64::new(0) }; HoldOutcome::GiveBack as usize + 1] }; 2],
+                refused: [const { [const { AtomicU64::new(0) }; Refusal::C2_ALL.len()] }; RefusalPhase::NAMES.len()] },
+            rendering_refusals: [const { AtomicU64::new(0) }; RENDERING_REFUSALS.len()],
+            comparison_only: false, room: [const { AtomicU64::new(0) }; ROOM_SLOTS],
+            closing: [const { [const { AtomicU64::new(0) }; CLOSE_CELLS] }; Refusal::C2_ALL.len()],
+            span: [const { AtomicU64::new(0) }; SPAN_SLOTS], first_unowned: AtomicU64::new(0), first_state_fault: AtomicU64::new(0), first_word_fault: AtomicU64::new(0),
             keys: [const { AtomicU64::new(0) }; KEY_CELLS],
-            matched: AtomicU64::new(0), price: C2Prices::new() }
+            matched: AtomicU64::new(0), resolved_members: [const { AtomicU64::new(0) }; 2], price: C2Prices::new() }
     }
 
     /// C3's hand-backs outside a part's close (a chunk end, an adopted chunk state): their writes and record counts.
@@ -876,10 +1987,14 @@ impl Totals {
 
     pub(super) fn c3_refusals(&self, out: &mut String, label: &str) -> u64 {
         let mut total = 0;
-        for &reason in Refusal::ALL {
+        for &reason in Refusal::C2_ALL {
             let [parts, members, start_parts, start_members, first_rva] =
                 self.rows[reason as usize].each_ref().map(|cell| cell.load(Relaxed));
             total += parts;
+            // Without the witness, keep the existing C3 rows for the off path.
+            if parts == 0 && (reason == Refusal::CpuArgsUnproven || state_refusal_field(reason).is_some()
+                || C2W_35_REFUSALS.contains(&reason) || C2W_B5_REFUSALS.contains(&reason) || (C2W_38_REFUSALS.contains(&reason)
+                    && self.closing[reason as usize].iter().all(|cell| cell.load(Relaxed) == 0))) { continue; }
             let name = reason.name();
             let [closed_parts, closed_old, closed_start_parts, closed_start_old] =
                 self.closing[reason as usize].each_ref().map(|cell| cell.load(Relaxed));
@@ -896,13 +2011,37 @@ impl Totals {
         total
     }
 
-    /// The room decision census. Every part that reached it is refused by name before P3.
+    fn render_gate(&self, out: &mut String, label: &str, view: Option<u32>) {
+        let counts = self.gate.each_ref().map(|count| count.load(Relaxed));
+        let (allowed, refusals) = counts.split_last().unwrap();
+        let blocked: u64 = refusals.iter().sum();
+        let view = view.map_or_else(|| "unavailable".to_owned(), |view| view.to_string());
+        let _ = writeln!(out, "NPASS C2W_GATE label={label} view={view} requested={} allowed={allowed} blocked={blocked}", allowed + blocked);
+        for (reason, parts) in GateRefusal::NAMES.into_iter().zip(refusals) {
+            let _ = writeln!(out, "NPASS C2W_GATE_REFUSE label={label} view={view} reason={reason} parts={parts}");
+        }
+    }
+
+    /// The room decision census covers both the sizing-only path and actual reservations.
     fn render_room(&self, out: &mut String, label: &str, view: Option<u32>) {
-        let [parts, members, unheld, short, unknown, ops_sum, reserved, held, words_reserved, words_emitted, words_over, witness_reads, witness_differs, ops_max, words_max] =
+        let [parts, members, unheld, short, unknown, ops_sum, reserved, held, words_reserved, words_emitted, words_over, witness_reads, witness_differs,
+            need_known, _fits, _need_refused, ops_max, words_max, words_need_max, _sgpr_max] =
             self.room.each_ref().map(|cell| cell.load(Relaxed));
         let closed: u64 = self.closing.iter().map(|row| row[0].load(Relaxed) + row[2].load(Relaxed)).sum();
         let view = view.map_or_else(|| "unavailable".to_owned(), |view| view.to_string());
-        let _ = writeln!(out, "NPASS C2W_ROOM label={label} view={view} parts={parts} members={members} unheld={unheld} room_short={short} room_unknown_p3={unknown} ops_need_max={ops_max} ops_need_sum={ops_sum} words_known_max={words_max} words_need=unavailable:p3_plan gap_allowance=0 reserved_parts={reserved} held_claims={held} closed_early={closed} words_reserved={words_reserved} words_emitted={words_emitted} words_over={words_over} witness_reads={witness_reads} witness_differs={witness_differs}");
+        // No part's need was known: P3 has no plan to ask, as before C2W.30.
+        let words_need = if need_known == 0 { "unavailable:p3_plan".to_owned() } else { words_need_max.to_string() };
+        let _ = writeln!(out, "NPASS C2W_ROOM label={label} view={view} parts={parts} members={members} unheld={unheld} room_short={short} room_unknown_p3={unknown} ops_need_max={ops_max} ops_need_sum={ops_sum} words_known_max={words_max} words_need={words_need} gap_allowance=0 reserved_parts={reserved} held_claims={held} closed_early={closed} words_reserved={words_reserved} words_emitted={words_emitted} words_over={words_over} witness_reads={witness_reads} witness_differs={witness_differs}");
+    }
+
+    /// Sealing cost and the room census for P3's need. A fit can reserve room when emit is available.
+    fn render_need(&self, out: &mut String, label: &str, view: Option<u32>, hz: u64, [seal_walks, seal_ok, seal_ticks]: [u64; 3]) {
+        let [need_known, fits, need_refused, words_need_max, sgpr_max] =
+            [ROOM_NEED_KNOWN, ROOM_FITS, ROOM_NEED_REFUSED, ROOM_WORDS_NEED_MAX, ROOM_SGPR_MAX].map(|slot| self.room[slot].load(Relaxed));
+        let view = view.map_or_else(|| "unavailable".to_owned(), |view| view.to_string());
+        let seal_ns = u128::from(seal_ticks) * 1_000_000_000 / u128::from(hz);
+        let seal_ns_per_walk = seal_ns.checked_div(u128::from(seal_walks)).unwrap_or(0);
+        let _ = writeln!(out, "NPASS C2W_NEED label={label} view={view} seal_walks={seal_walks} seal_ok={seal_ok} seal_ns={seal_ns} need_known={need_known} fits={fits} need_refused={need_refused} words_need_max={words_need_max} sgpr_need_max={sgpr_max} seal_ns_per_walk={seal_ns_per_walk}");
     }
 
     /// The span census: parts whose state the old core skipped, and what it skipped and gave back.
@@ -941,15 +2080,40 @@ impl Totals {
 
     fn render_c2(&self, out: &mut String, label: &str, price: &C2Summary, hz: u64, pair: f64) {
         let matched = self.matched.load(Relaxed);
-        for &reason in Refusal::ALL {
+        for &reason in Refusal::C2_ALL {
             let [parts, members, start_parts, start_members, first_rva] =
                 self.rows[reason as usize].each_ref().map(|cell| cell.load(Relaxed));
             let name = reason.name();
-            let _ = writeln!(out, "NPASS C2_REFUSE label={label} phase=open reason={name} parts={parts} members={members} start_parts={start_parts} start_members={start_members} first_rva={first_rva:#x}");
+            let _ = write!(out, "NPASS C2_REFUSE label={label} phase=open reason={name} parts={parts} members={members} start_parts={start_parts} start_members={start_members} first_rva={first_rva:#x}");
+            if let Some(field) = state_refusal_field(reason) { let _ = write!(out, " field={field}"); }
+            out.push('\n');
+        }
+        let fault = self.first_state_fault.load(Relaxed);
+        if fault != 0 {
+            let reason = Refusal::C2_ALL[(fault >> 40) as usize].name();
+            let index = fault as u32;
+            let field = match fault >> 32 & 0xff {
+                1 => format!("ctx:{index:#x}"),
+                2 => format!("uc:{index:#x}"),
+                3 => format!("sh:{index:#x}"),
+                _ => "wireframe".into(),
+            };
+            let _ = writeln!(out, "NPASS C2W_STATE_REFUSE label={label} reason={reason} field={field}");
+        }
+        let fault = self.first_word_fault.load(Relaxed);
+        if fault != 0 {
+            let reason = Refusal::C2_ALL[((fault >> 40) & 0xffff) as usize].name();
+            let phase = match fault >> 56 { 1 => "word_open", 2 => "state", 4 => "target", _ => "claimed_span" };
+            let space = match (fault >> 32) & 0xff { 1 => "ctx", 2 => "uc", 3 => "sh", _ => "wireframe" };
+            let _ = writeln!(out, "NPASS C2W_WITNESS_REFUSE label={label} phase={phase} reason={reason} space={space} register={:#x}", fault as u32);
+        }
+        for reason in [Refusal::PacketConsumedUnchecked, Refusal::SpanStateDiffers] {
+            let [parts, old, start, start_old] = self.closing[reason as usize].each_ref().map(|cell| cell.load(Relaxed));
+            let _ = writeln!(out, "NPASS C2W_PACKET_REFUSE label={label} phase=consume reason={} parts={} members_old={}", reason.name(), parts + start, old + start_old);
         }
         for reason in super::super::rres_w::REASONS {
             let name = reason.name();
-            if name.starts_with("resolver_") && !Refusal::ALL.iter().any(|reason| reason.name() == name) {
+            if name.starts_with("resolver_") && !Refusal::C2_ALL.iter().any(|reason| reason.name() == name) {
                 let _ = writeln!(out, "NPASS C2_REFUSE label={label} phase=open reason={name} parts=0 members=0 start_parts=0 start_members=0 first_rva=0x0");
             }
         }
@@ -959,10 +2123,20 @@ impl Totals {
     }
 }
 
+impl c3::Score {
+    pub(in crate::gpu::native_pass) fn with_comparison_only(mut self, enabled: bool) -> Self {
+        self.opening.comparison_only = enabled;
+        self
+    }
+}
+
 pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, flips: u64, pair: f64,
     score: Option<&c3::Score>,
 ) {
-    let Some(score) = score else { return; };
+    let Some(score) = score else {
+        render_open(out, label, view, None);
+        return;
+    };
     let totals = &score.opening;
     let price = C2Summary::collect(Some(&totals.price), pair);
     let hz = crate::gpu::flightrec::frequency_hz();
@@ -971,13 +2145,49 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, flips: u6
     report_price_and_smoke(out, label, flips, hz, pair, &price, old_draw_in_owned, replay_after_emit);
     use super::super::direct::{counts::default_line, record::LINE_WIDTH_DEFAULT};
     let _ = writeln!(out, "{}", default_line(LINE_WIDTH_DEFAULT));
-    render_inputs(out, label, view, totals.matched.load(Relaxed));
+    render_inputs(out, label, view, totals.matched.load(Relaxed), totals.resolved_members.each_ref().map(|count| count.load(Relaxed)));
     totals.render_room(out, label, view);
+    totals.render_need(out, label, view, hz, [SEAL_WALKS.load(Relaxed), SEAL_OK.load(Relaxed), SEAL_TICKS.load(Relaxed)]);
     totals.render_span(out, label, view);
     totals.render_covered(out, label, view, flips, score.covered());
     totals.render_keys(out, label, view, flips);
     // A native route is armed unless the window forces the old core (U). The row only re-renders the C2 sums above.
     if score.mode != c3::Mode::ForcedOld { render_native_cost(out, label, view, flips, hz, pair, &price); }
+    totals.render_gate(out, label, view);
+    render_open(out, label, view, Some(totals));
+    let rendering = totals.rendering_refusals.each_ref().map(|count| count.load(Relaxed));
+    if rendering.iter().any(|&count| count != 0) {
+        let view = view.map_or_else(|| "unavailable".to_owned(), |view| view.to_string());
+        for (detail, parts) in RENDERING_REFUSALS.iter().zip(rendering) {
+            let _ = writeln!(out, "NPASS C2W_RENDER_REFUSE label={label} view={view} reason=rendering_claim_unavailable detail={detail} parts={parts}");
+        }
+    }
+    if let Some(seals) = score.seals.get() { seals.2.render(out, label, view); }
+}
+
+fn render_open(out: &mut String, label: &str, view: Option<u32>, totals: Option<&Totals>) {
+    let view = view.map_or_else(|| "unavailable".to_owned(), |view| view.to_string());
+    let counts = totals.map(|total| &total.open_counts);
+    let load = |count: &AtomicU64| count.load(Relaxed);
+    let [attempts, words_ok, prepared, prepare_give_back, openers, retired_before_attempt] =
+        counts.map_or([0; OpenWork::Retired as usize + 1], |counts| counts.work.each_ref().map(load));
+    let refused = RefusalPhase::NAMES.map(|_| [0u64; Refusal::C2_ALL.len()]);
+    let refused = counts.map_or(refused, |counts| counts.refused.each_ref().map(|row| row.each_ref().map(load)));
+    let [_, words_refused, prepare_refused, first_hold_refused, later_hold_refused] =
+        refused.each_ref().map(|row| row.iter().sum::<u64>());
+    let [[first_issue, first_claim_lost, first_give_back], [later_issue, later_claim_lost, later_give_back]] =
+        counts.map_or([[0; HoldOutcome::GiveBack as usize + 1]; 2], |counts| counts.hold.each_ref().map(|row| row.each_ref().map(load)));
+    let [reserves, passed_holds] = [ROOM_RESERVED, ROOM_HELD].map(|slot| totals.map_or(0, |total| load(&total.room[slot])));
+    let issued = first_issue + later_issue;
+    let _ = writeln!(out, "NPASS C2W_OPEN label={label} view={view} attempts={attempts} words_ok={words_ok} words_refused={words_refused} prepared={prepared} prepare_refused={prepare_refused} prepare_give_back={prepare_give_back}");
+    // Placement and cancellable receipt holds enter with C2W.41. Submitted members live in C3 members_native.
+    let _ = writeln!(out, "NPASS C2W_HOLD label={label} view={view} prepared={prepared} first_issue={first_issue} first_hold_refused={first_hold_refused} first_placement_refused=0 first_receipt_refused=0 first_claim_lost={first_claim_lost} first_give_back={first_give_back} retired_before_attempt={retired_before_attempt} later_issue={later_issue} later_hold_refused={later_hold_refused} later_placement_refused=0 later_receipt_refused=0 later_claim_lost={later_claim_lost} later_give_back={later_give_back} reserves={reserves} passed_holds={passed_holds} openers={openers} issued_members={issued}");
+    for (phase, row) in RefusalPhase::NAMES.into_iter().zip(refused) {
+        for (&reason, parts) in Refusal::C2_ALL.iter().zip(row) {
+            let reason = reason.name();
+            let _ = writeln!(out, "NPASS C2W_OPEN_REFUSE label={label} view={view} phase={phase} reason={reason} parts={parts}");
+        }
+    }
 }
 
 /// NATIVE_COST: the native path's own timing, re-rendered from the window's C2 price sums. Phase fields are window
@@ -1006,8 +2216,10 @@ fn report_price_and_smoke(out: &mut String, label: &str, flips: u64, hz: u64, pa
     let _ = writeln!(out, "NPASS C2_SMOKE label={label} flips={flips} split_draws={} owned_parts={} given_up={} emitted={} old_draw_in_owned={old_draw_in_owned} replay_after_emit={replay_after_emit} family={family} other={}", work.emitted, work.owned, work.given_up, work.emitted, work.other);
 }
 
-fn render_inputs(out: &mut String, label: &str, view: Option<u32>, matched: u64) {
+fn render_inputs(out: &mut String, label: &str, view: Option<u32>, matched: u64, [prepared, pixel]: [u64; 2]) {
     let view = view.map_or_else(|| "unavailable".to_owned(), |view| view.to_string());
+    let prepared = prepared.min(matched);
+    let pixel = pixel.min(prepared);
     for (rows, reason) in [
         (&[28, 30, 31, 32, 39, 40, 41, 42, 43, 44, 45, 47, 48, 49, 50, 51, 52][..], "program_interface"),
         (&[29], "program_interface"),
@@ -1017,8 +2229,15 @@ fn render_inputs(out: &mut String, label: &str, view: Option<u32>, matched: u64)
         (&[90, 93, 94, 95, 96], "rendering_claim_unavailable"),
     ] {
         for &row in rows {
-            let required = if matches!(row, 31..=32 | 39..=52) { "unavailable".to_owned() } else { matched.to_string() };
-            let _ = writeln!(out, "NPASS C2_INPUT label={label} view={view} row={row} matched={matched} required={required} resolved=0 equal=0 different=0 non_use=0 missing={reason}:{matched}");
+            let (resolved, equal, non_use) = match row {
+                28 => (pixel, pixel, prepared - pixel),
+                30..=32 => (prepared, 0, 0),
+                _ => (0, 0, 0),
+            };
+            let needed = matched.saturating_sub(non_use);
+            let required = if matches!(row, 31..=32 | 39..=52) { "unavailable".to_owned() } else { needed.to_string() };
+            let missing = needed.saturating_sub(resolved);
+            let _ = writeln!(out, "NPASS C2_INPUT label={label} view={view} row={row} matched={matched} required={required} resolved={resolved} equal={equal} different=0 non_use={non_use} missing={reason}:{missing}");
         }
     }
 }
@@ -1026,15 +2245,19 @@ fn render_inputs(out: &mut String, label: &str, view: Option<u32>, matched: u64)
 /// The fourth argument of `issue_native`: whether the draw is a worker recording's first command and
 /// the recorder's port. A bare flag has no port, so no part opens (the old-route fixtures use it).
 pub(in crate::gpu) trait Recorder<'a> {
-    fn parts(self) -> (bool, Option<&'a mut dyn C3Port>);
+    fn parts(self) -> (bool, Option<&'a mut dyn C3Port>, Option<span::Fetch<'a>>);
 }
 
 impl<'a> Recorder<'a> for bool {
-    fn parts(self) -> (bool, Option<&'a mut dyn C3Port>) { (self, None) }
+    fn parts(self) -> (bool, Option<&'a mut dyn C3Port>, Option<span::Fetch<'a>>) { (self, None, None) }
 }
 
 impl<'a> Recorder<'a> for (bool, &'a mut dyn C3Port) {
-    fn parts(self) -> (bool, Option<&'a mut dyn C3Port>) { (self.0, Some(self.1)) }
+    fn parts(self) -> (bool, Option<&'a mut dyn C3Port>, Option<span::Fetch<'a>>) { (self.0, Some(self.1), None) }
+}
+
+impl<'a> Recorder<'a> for (bool, &'a mut dyn C3Port, span::Fetch<'a>) {
+    fn parts(self) -> (bool, Option<&'a mut dyn C3Port>, Option<span::Fetch<'a>>) { (self.0, Some(self.1), Some(self.2)) }
 }
 
 pub(in crate::gpu) fn issue_native<'a>(at: u64, to: u64, worker: bool, command: impl Recorder<'a>) -> RuntimeRoute {
@@ -1045,8 +2268,70 @@ pub(in crate::gpu) fn issue_native<'a>(at: u64, to: u64, worker: bool, command: 
     route
 }
 
+/// C2_WORDS_CMP, old side: whether the draw hook records (armed by `words_cmp`). One Relaxed load.
+#[inline]
+pub(in crate::gpu) fn words_cmp_on() -> bool { counts::WORDS_CMP_ARMED.load(Relaxed) }
+
+/// C2_WORDS_CMP, old side: the draw hook's record of the member's two stages, keyed by the draw scope's `draw_hint`. It runs
+/// under the packet compare timer (outside B7), allocates nothing and prints nothing: the tables are `counts::words_cmp`.
+/// `gpu_words`: the stage is in `sw_hits`.
+pub(in crate::gpu) fn words_cmp_record(vs: &crate::gpu::shaders::Prepared, ps: Option<&crate::gpu::shaders::Prepared>, gpu_words: [bool; 2]) {
+    let _timer = PacketTimer::start(Phase::PacketCompare, epoch());
+    let Some(key) = draw_key() else {
+        counts::words_cmp::note_no_hint();
+        return;
+    };
+    let vs = words_view(vs, gpu_words[0]);
+    let ps = ps.map(|ps| words_view(ps, gpu_words[1]));
+    counts::words_cmp::record(key, [Some(&vs), ps.as_ref()]);
+}
+
+/// A stage's block layout as the translation sets it (`rdna::translate::load_offsets`, `code_base_offset`) over its SGPR data.
+fn words_view(stage: &crate::gpu::shaders::Prepared, gpu_words: bool) -> counts::words_cmp::View<'_> {
+    let plan = &stage.tr.plan;
+    let mut load_dwords = [0u32; counts::words_cmp::LOADS];
+    for (slot, load) in load_dwords.iter_mut().zip(&plan.loads) { *slot = load.dwords; }
+    counts::words_cmp::View {
+        user_count: stage.user.words().len(), load_dwords, loads: plan.loads.len(),
+        code_base: rdna::translate::code_base_offset(plan) as usize, data: &stage.sgpr_data, gpu_words,
+    }
+}
+
+// Explicit legacy reads skip decide_native. Use the existing part census boundary
+// and fold just the gate outcome, leaving the established legacy route intact.
+pub(super) fn note_legacy_gate(at: u64, hint: DrawHint) {
+    CURRENT.with_borrow_mut(|current| {
+        if current.parts.borrow().same_walk(hint) { return; }
+        let Some(origin) = &current.origin else { return; };
+        if origin.batch.c3.is_none() || !crate::gpu::tune::c2w_emit() { return; }
+        let Some(hit) = hinted_draw(origin, at, current.epoch, hint) else { return; };
+        let reason = old_gate(hit.sealed.route).unwrap_or(GateRefusal::Legacy);
+        current.c2w.get_or_insert_with(|| Box::new(Local::new())).note_gate(&PartGate::Refused(reason));
+    });
+}
+
+fn gate_route(early: Option<GateRefusal>, worker: bool, comparison_only: bool, sealed: bool) -> Result<(), GateRefusal> {
+    if let Some(reason) = early { return Err(reason); }
+    if !worker { return Err(GateRefusal::MainCp); }
+    if comparison_only { return Err(GateRefusal::ComparisonOnly); }
+    if !sealed { return Err(GateRefusal::SealUnavailable); }
+    Ok(())
+}
+
+fn seal_gate(store: &NativeStore, record: &SealRecord, walk: &Walk) -> Result<(), GateRefusal> {
+    if record.need.status.is_err()
+        || !record.packets.as_ref().is_some_and(|packets| packets.generation == generation(walk))
+    {
+        return Err(GateRefusal::SealUnavailable);
+    }
+    if !record.need.segments.iter().flatten().all(|segment| store.p7_compatible_handle(segment.pair.handle)) {
+        return Err(GateRefusal::P3a19Missing);
+    }
+    Ok(())
+}
+
 fn decide_native<'a>(at: u64, to: u64, worker: bool, command: impl Recorder<'a>) -> RuntimeRoute {
-    let (first_command, mut port) = command.parts();
+    let (first_command, mut port, fetch) = command.parts();
     let Some(hint) = LOWER.with(|lower| lower.get().and_then(|draw| draw.draw_hint)) else { return RuntimeRoute::Old; };
     CURRENT.with_borrow_mut(|current| {
         if current.epoch != hint.epoch { return RuntimeRoute::Old; }
@@ -1061,13 +2346,28 @@ fn decide_native<'a>(at: u64, to: u64, worker: bool, command: impl Recorder<'a>)
         let local = current.c2w.get_or_insert_with(|| Box::new(Local::new()));
         if local.active.is_some() && let Some(port) = port.as_deref_mut() {
             // A member of the open native part, or the recording has moved on and the prefix closes.
-            if local.active_walk(hint) { return local.issue_step(port, origin, &hit, hint, at, start, to); }
+            if local.active_walk(hint) { return local.issue_step(port, origin, &hit, hint, at, start, to, fetch); }
             local.retire(port, Refusal::PartMoved);
         }
         let Some(part) = Part::from_hit(&hit, local.recording, to) else {
             local.price.note(C2Phase::Preflight, crate::gpu::flightrec::now().saturating_sub(start));
             return RuntimeRoute::Old;
         };
+        let score = origin.batch.c3.as_deref();
+        let mut record = None;
+        let request = score.filter(|_| crate::gpu::tune::c2w_emit()).map(|score| {
+            let sealed = hit.sealed.acceptance == c3::Acceptance::Candidate && hit.member.settled.and(hit.member.record).is_ok();
+            gate_route(old_gate(hit.sealed.route), worker, score.opening.comparison_only, sealed)
+        });
+        let gate = part_gate(&part, request, || {
+            let store = crate::gpu::vk::try_ctx().and_then(|ctx| ctx.direct.as_ref())
+                .and_then(|device| device.store.as_ref());
+            store_gate(store, |store| {
+                let sealed = record.insert(sealed_need(score, hit.hint.slot, hit.sealed.acceptance));
+                seal_gate(store, sealed, hit.walk)
+            })
+        });
+        local.note_gate(&gate);
         if hit.sealed.acceptance == c3::Acceptance::Legacy {
             local.decision = Some((part.tag, part.ordinals.start, None, worker && first_command));
             local.c3.old_entries += 1;
@@ -1085,19 +2385,45 @@ fn decide_native<'a>(at: u64, to: u64, worker: bool, command: impl Recorder<'a>)
                     let (member, run, words) = part.member(ordinal).ok_or(Refusal::MemberUnsettled)?;
                     Ok(ShMember { record: words.0, rec_addr: sealed(member.base)?, index: sealed(run.index)?, inst_loc: sealed(run.instance)? })
                 };
-                let mut stage = |port: &mut dyn C3Port, record: &mut SpanRecord, sh: &[ShAction]| span_stage(&part, port, record, sh);
-                // A part with no plan reads no run record: nothing is copied before there is a plan to open.
-                let plan = plan_for(&part);
+                // P3's sizing first: a refused need refuses by name, and only a known one asks for a plan. A part with no
+                // plan reads no run record: nothing is copied before there is a plan to open.
+                let record = record.unwrap_or_else(|| sealed_need(score, hit.hint.slot, hit.sealed.acceptance));
+                let need = need_for(&record.need);
+                if request == Some(Ok(())) && let Some(reason) = part.named_seal_refusal(&record.need) {
+                    local.open_counts.refuse(RefusalPhase::PreOpen, reason);
+                    local.refuse(&part, reason, worker && first_command);
+                    local.c3.old_entries += 1;
+                    local.price.note(C2Phase::Preflight, local.c3.time(1, start));
+                    return RuntimeRoute::Old;
+                }
+                if let (PartGate::Allowed(..), Ok(need)) = (&gate, need) {
+                    if let Some(seals) = score.and_then(|score| score.seals.get()) {
+                        seals.target_hold(hit.hint.slot, at, &*port, targets::WitnessSite::PartHold);
+                    }
+                    let reason = local.prove_candidate(&part, port, &record, need, fetch, mode);
+                    local.refuse(&part, reason, worker && first_command);
+                    local.c3.old_entries += 1;
+                    local.price.note(C2Phase::Preflight, local.c3.time(1, start));
+                    return RuntimeRoute::Old;
+                }
+                let plan = need.ok().and_then(|need| plan_for(&gate, &record.need, need, P7_EMIT));
                 if plan.is_some() {
                     part.seal_runs(&mut local.runs);
-                    part.build_states(&mut local.states, &StateGate::live());
+                    // The recorder has no completed setter window for this part yet.
+                    part.build_states(&mut local.states, &record, None);
                 }
+                let facts = |ordinal: usize| seal_facts(&part, &record.need, ordinal, &Source::LIVE);
+                let proof_window = plan.is_some() || origin.batch.c3.as_ref().is_some_and(|score| score.seals.get().is_some());
+                let mut stage = |port: &mut dyn C3Port, span: &mut SpanRecord, sh: &[ShAction], tally: &mut [u64; 2], fault: &mut u64| {
+                    let proof = proof_window.then_some(SpanProof { packets: record.packets.as_ref(), fetch, need: &record.need });
+                    span_stage(&part, port, span, sh, proof, tally, fault)
+                };
                 match local.open_native(port, part.tag, family, part.ordinals.clone(), member, Some(&mut stage), plan,
-                    part_writes(hit.walk, mode), worker && first_command)
+                    SealView { need, facts: &facts, colours: &|| part.mrt_preflight(&record.need) }, || part_writes(hit.walk, mode), worker && first_command)
                 {
                     Open::Opened => {
                         local.decision = None;
-                        return local.issue_step(port, origin, &hit, hint, at, start, to);
+                        return local.issue_step(port, origin, &hit, hint, at, start, to, fetch);
                     }
                     Open::GiveBack => {
                         local.forget_decision(part.tag);
@@ -1106,7 +2432,10 @@ fn decide_native<'a>(at: u64, to: u64, worker: bool, command: impl Recorder<'a>)
                     }
                     Open::Refused(reason) => reason,
                 }
-            } else { local.room_decision(part.ordinals.len()) };
+            } else {
+                let record = record.unwrap_or_else(|| sealed_need(score, hit.hint.slot, hit.sealed.acceptance));
+                local.room_decision(part.ordinals.len(), need_for(&record.need))
+            };
         local.refuse(&part, reason, worker && first_command);
         local.c3.old_entries += 1;
         local.price.note(C2Phase::Preflight, local.c3.time(1, start));
@@ -1114,18 +2443,88 @@ fn decide_native<'a>(at: u64, to: u64, worker: bool, command: impl Recorder<'a>)
     })
 }
 
-/// The span step of a part: its state writes from the walk's own bytes against the sealed values and the live context.
-fn span_stage(part: &Part<'_>, port: &mut dyn C3Port, record: &mut SpanRecord, sh: &[ShAction]) -> Result<(), Stop> {
+struct SpanProof<'a> {
+    packets: Option<&'a Arc<span::PacketSeal>>,
+    fetch: Option<span::Fetch<'a>>,
+    need: &'a SealNeed,
+}
+
+/// Read actions from the seal and compare the current words as witnesses.
+fn span_stage(
+    part: &Part<'_>, port: &mut dyn C3Port, record: &mut SpanRecord, sh: &[ShAction],
+    proof: Option<SpanProof<'_>>, tally: &mut [u64; 2], fault: &mut u64,
+) -> Result<(), Stop> {
+    span_stage_ordered(part, port, record, sh, proof, tally, fault, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn span_stage_ordered(
+    part: &Part<'_>, port: &mut dyn C3Port, record: &mut SpanRecord, sh: &[ShAction],
+    proof: Option<SpanProof<'_>>, tally: &mut [u64; 2], fault: &mut u64, program_words: bool,
+) -> Result<(), Stop> {
     use crate::gpu::native_pass::{GATE, PACKET_WALKS};
     let watched = GATE.load(Relaxed) & PACKET_WALKS != 0;
     let first = part.ordinals.start;
     let member = |index: usize| match part.member(first + index) {
-        Some((member, run, _)) => StageMember { draw: member.draw, base: member.base.ok(), index: run.index.ok() },
-        None => StageMember { draw: 0, base: None, index: None },
+        // Run.index supplies base, count and width. It does not seal a VGT_INDEX_TYPE word.
+        Some((member, run, _)) => StageMember { draw: member.draw, base: member.base.ok(), index: run.index.ok(), index_word: None },
+        None => StageMember { draw: 0, base: None, index: None, index_word: None },
     };
     let memory = Memory::current().with_legacy(part.walk.legacy_reads);
-    span::stage(record, watched, part.ordinals.len(), &member, sh, &mut |space, index| port.live_reg(space, index),
-        &mut |start, end, visit| read_span_words(&memory, start, end, visit))
+    let Some(SpanProof { packets, fetch, need }) = proof else {
+        // The old sizing census still reports its original diagnostic rows.
+        return span::stage(record, watched, part.ordinals.len(), &member, sh, &mut |space, index| port.live_reg(space, index),
+            &mut |start, end, visit| read_span_words(&memory, start, end, visit));
+    };
+    let stop = |reason| Stop { reason, what: None };
+    if !watched { return Err(stop(Refusal::SpanUnwatched)); }
+    let proof = packets.filter(|proof| proof.generation == generation(part.walk)).ok_or_else(|| stop(Refusal::SpanStateUnread))?;
+    let (at, last) = (member(0).draw, member(part.ordinals.len() - 1).draw);
+    let (ordinal, words) = proof.range(at, last).ok_or_else(|| stop(Refusal::SpanStateUnread))?;
+    compare_span_words(&memory, at, words).map_err(stop)?;
+    proof.compare(ordinal, at, fetch.ok_or_else(|| stop(Refusal::PacketConsumedUnchecked))?).map_err(stop)?;
+    for index in part.ordinals.clone().filter(|_| !program_words) {
+        let (member, run, _) = part.member(index).ok_or_else(|| stop(Refusal::SpanStateUnread))?;
+        let words = proof.draw_payload(member.draw).ok_or_else(|| stop(Refusal::SpanStateUnread))?;
+        if words[2] != 0 || words[3] != 0 { return Err(stop(Refusal::DrawInitiatorUnsupported)); }
+        let slot = words[1] >> 16;
+        if slot != 0 && Some(slot) != run.instance.ok() {
+            let run_id = part.view.run_ordinal(member) as u32;
+            let sealed = seal_facts(part, need, index, &Source::LIVE).map_err(stop)?.uses_base_word;
+            let selected = facts_with(need, run_id, Some(slot), &Source::LIVE).map_err(stop)?.uses_base_word;
+            if sealed != Some(false) || selected != Some(false) { return Err(stop(Refusal::InstanceSlotReadDiffers)); }
+        }
+    }
+    span::stage_ordered(record, watched, part.ordinals.len(), &member, sh, &mut |space, index, expected| {
+        let key = Register(space, index);
+        let reason = match compare_word(expected, || port.checked_state_word(at, key), tally) {
+            WordComparison::Equal => return Ok(()),
+            WordComparison::Absent => Refusal::WitnessAbsent,
+            WordComparison::Different(_) => Refusal::SpanTargetChanged,
+        };
+        if *fault == 0 { *fault = witness_fault(3, key, reason); }
+        Err(reason)
+    }, Arc::clone(proof), program_words)
+}
+
+fn check_location(expected: Option<u32>, fetch: impl FnOnce() -> Option<u32>) -> Result<(), Refusal> {
+    let expected = expected.ok_or(Refusal::DrawLocationUnread)?;
+    let observed = fetch().ok_or(Refusal::DrawLocationUnread)?;
+    if observed != expected { return Err(Refusal::DrawLocationDiffers); }
+    Ok(())
+}
+
+fn compare_span_words(memory: &Memory<'_>, start: u64, words: &[u32]) -> Result<(), Refusal> {
+    let end = start.checked_add(4 * words.len() as u64).ok_or(Refusal::SpanStateUnread)?;
+    let mut expected = words.iter();
+    let mut different = false;
+    let read = read_span_words(memory, start, end, &mut |_, word| {
+        different = expected.next() != Some(&word);
+        !different
+    });
+    if different { Err(Refusal::SpanStateDiffers) }
+    else if !read || expected.next().is_some() { Err(Refusal::SpanStateUnread) }
+    else { Ok(()) }
 }
 
 /// The span's words `[start, end)` in order, in 4 KiB copies, until `visit` answers false (the refusal is set:
@@ -1148,26 +2547,29 @@ fn read_span_words(memory: &Memory, start: u64, end: u64, visit: &mut dyn FnMut(
 /// A sealed value the SH decision needs: unread, the part's SH action is not decided.
 fn sealed<T>(value: Read<T>) -> Result<T, Refusal> { value.map_err(|_| Refusal::ShActionUnknown) }
 
-/// The depth and stencil writes a part opens with: the walk's preset (an unreadable one counts as
-/// writing both), none in mode F. They are the preset's marks, not the draw's: the claim holds them
-/// against the live registers with the old body's formulas (`part::ds_decision`) and refuses by name
-/// (`no_ds_effect`, `ds_writes_differ`, `stencil_export_words`) before it takes anything.
-fn part_writes(walk: &Walk, mode: c3::Mode) -> [bool; 2] {
-    if mode == c3::Mode::DepthWritesOff { return [false; 2]; }
-    walk.values.preset.ok()
-        .and_then(|preset| super::super::direct::preset::decode_depth_stencil(&preset).ok())
-        .map_or([true; 2], |preset| [preset.z_enable && preset.z_write_bit, preset.stencil_enable])
+/// Depth and stencil writes from the sealed preset. Mode F declares both writes off.
+fn part_writes(walk: &Walk, mode: c3::Mode) -> Result<[bool; 2], Refusal> {
+    if mode == c3::Mode::DepthWritesOff { return Ok([false; 2]); }
+    let preset = walk.values.preset.map_err(|_| Refusal::PresetUnavailable)?;
+    let writes = PresetWrites::from_preset(&preset).ok_or(Refusal::PresetUnavailable)?;
+    Ok([writes.z_write, writes.s_write])
 }
 
 impl Local {
     /// A member of the active part, from the sealed walk: its settled words, its consumed byte and
     /// its receipt. A member that issues marks the draw's scope consumed and recorded.
-    fn issue_step(&mut self, port: &mut dyn C3Port, origin: &Origin, hit: &DrawHit<'_>, hint: DrawHint, at: u64, start: u64, to: u64) -> RuntimeRoute {
+    fn issue_step(&mut self, port: &mut dyn C3Port, origin: &Origin, hit: &DrawHit<'_>, hint: DrawHint, at: u64, start: u64, to: u64, fetch: Option<span::Fetch<'_>>) -> RuntimeRoute {
         self.rebound(port, hit, to);
         let owner = &origin.batch;
         let recorded = Cell::new(false);
-        let words = hit.member.settled.and(hit.member.record).ok().map(DrawWords);
-        let route = self.issue_member(port, hint.member, at, words, &hit.member.consumed, &mut |part| {
+        let words = self.active.as_ref().and_then(|active| {
+            self.proof.as_deref()?.draws.get(hint.member.checked_sub(active.start)?)
+                .filter(|draw| draw.ordinal == hint.member && draw.at == at).map(|draw| draw.words)
+        });
+        #[cfg(test)]
+        let words = words.or_else(|| self.proof.is_none().then(|| hit.member.settled.and(hit.member.record).ok().map(DrawWords)).flatten());
+        let target_hold = owner.c3.as_deref().and_then(|score| score.seals.get()).map(|seals| (seals, hint.slot));
+        let route = self.issue_member(port, hint.member, at, words, fetch, &hit.member.consumed, target_hold, &mut |part| {
             let made = c3::Receipt::new(owner, hint, c3::Execution::Native(Arc::clone(part)));
             recorded.set(made.is_some());
             made
@@ -1186,6 +2588,18 @@ impl Local {
         self.c3.time(2, start);
         route
     }
+}
+
+pub(in crate::gpu) fn span_fault(port: &mut dyn C3Port, reason: Refusal) -> bool {
+    CURRENT.with_borrow_mut(|current| {
+        let Some(local) = current.c2w.as_mut() else { return false; };
+        let Some(mut active) = local.active.take() else { return false; };
+        let left = active.end.saturating_sub(active.next);
+        local.hold_refused(&mut active, reason);
+        local.end_early(port, &mut active, reason, left);
+        local.decision = Some((active.tag, active.next, None, active.at_start));
+        true
+    })
 }
 
 pub(in crate::gpu) fn given_up() {
@@ -1216,9 +2630,12 @@ mod tests {
     use crate::gpu::native_pass::direct::{
         part::{self, ClearState, Identity, Preflight},
         record::{Family, SHADOW_WALK},
+        store::kinds::{BUFFER_STORE, StoreKinds},
     };
 
     const TAG: Tag = Tag { slot: 7, serial: 4, recording: 3 };
+    /// P3's need for a part with no sealed record (every part in game until the seal saves one).
+    const NO_NEED: Result<Need, Refusal> = Err(Refusal::RoomUnknownP3);
     /// The command buffer is the one `CBS[0]` claims: the reserve holds the identity to the list it reserved in.
     const ID: Identity = Identity { batch: 1, command_buffer: 0x61, rendering: 3, target: 4 };
     const CLEAR: ClearState = ClearState { substitutes_draw: false, pending: false };
@@ -1363,11 +2780,11 @@ mod tests {
         assert_eq!(others, forced_old.lines().collect::<Vec<_>>());
         let mut none = String::new();
         render(&mut none, "A", Some(6), 8, 1.0, None);
-        assert!(none.is_empty());
+        assert!(!none.contains("NATIVE_COST"));
     }
 
     #[test]
-    fn c2_off_omits_rows_and_never_calls_the_clock() {
+    fn c2_off_prints_zero_outcomes_and_never_calls_the_clock() {
         let mut price = C2Price::with_clock(false, || panic!("off clock read"));
         let Preflight::Prepared(mut ready) =
             part::preflight(TAG, FAMILY, 0..1, ID, CLEAR, &mut price, |price| {
@@ -1381,7 +2798,15 @@ mod tests {
         price.phase(C2Phase::Close, |_| drop(ready));
         let mut out = String::new();
         render(&mut out, "A", Some(6), 0, 5.0, None);
-        assert!(out.is_empty());
+        let reasons = RefusalPhase::NAMES.into_iter().flat_map(|phase| {
+            Refusal::C2_ALL.iter().map(move |reason| {
+                format!("NPASS C2W_OPEN_REFUSE label=A view=6 phase={phase} reason={} parts=0", reason.name())
+            })
+        });
+        assert!(row(&out, "NPASS C2W_OPEN ").ends_with("attempts=0 words_ok=0 words_refused=0 prepared=0 prepare_refused=0 prepare_give_back=0"));
+        assert!(row(&out, "NPASS C2W_HOLD ").split_whitespace().skip(4).all(|field| field.ends_with("=0")));
+        assert!(out.lines().skip(2).eq(reasons));
+        out.clear();
         let prices = C2Prices::new();
         prices.fold(&price);
         let summary = C2Summary::collect(Some(&prices), 5.0);
@@ -1402,10 +2827,10 @@ mod tests {
         let score = c3::Score::new(1, c3::Mode::Native);
         let mut local = Local::new();
         for (reason, members) in [(Refusal::Unheld, 3), (Refusal::DeferRoomShort, 5), (Refusal::RoomUnknownP3, 7)] {
-            local.note_room(reason, members);
+            local.note_room(Err(reason), members);
         }
         // Outside a game nothing is installed, so a real decision is refused as unheld.
-        assert_eq!(local.room_decision(4), Refusal::Unheld);
+        assert_eq!(local.room_decision(4, NO_NEED), Refusal::Unheld);
         local.note_reserved();
         local.note_held();
         // A part that issues member 0, then finds its batch changed before member 1's claim.
@@ -1435,12 +2860,12 @@ mod tests {
         let words = part::words_known(7);
         assert_eq!(row(&out, "NPASS C2W_ROOM "), format!("NPASS C2W_ROOM label=N view=6 parts=4 members=19 unheld=2 room_short=1 room_unknown_p3=1 ops_need_max=121 ops_need_sum={} words_known_max={words} words_need=unavailable:p3_plan gap_allowance=0 reserved_parts=1 held_claims=1 closed_early=1 words_reserved=0 words_emitted=0 words_over=0 witness_reads=0 witness_differs=0",
             part::ops_need(3) + part::ops_need(5) + part::ops_need(7) + part::ops_need(4)));
-        // Seven room reasons and three P7 reasons joined the 81 rows, then three depth decision reasons, six span reasons and four state reasons (C2W.27): one row for each reason, and the resolver names.
-        assert_eq!(out.lines().filter(|line| line.starts_with("NPASS C2_REFUSE ")).count(), 104);
+        // Seven room reasons and three P7 reasons joined the 81 rows, then three depth decision reasons, six span reasons four state reasons (C2W.27) and two need reasons (C2W.29: `emit_missing`, `sgpr_room_short`): one row for each reason, and the resolver names.
+        assert_eq!(out.lines().filter(|line| line.starts_with("NPASS C2_REFUSE ")).count(), 107 + c2w_34_refusals().len() + C2W_35_REFUSALS.len() + C2W_38_REFUSALS.len() + C2W_B5_REFUSALS.len());
         for name in ["defer_room_short", "room_unknown_p3", "room_batch_changed", "room_cb_changed",
             "room_rendering_changed", "room_handles_changed", "room_grew", "sh_action_unknown", "sh_action_differs", "part_extended",
             "no_ds_effect", "ds_writes_differ", "stencil_export_words", "span_unwatched", "span_state_unread",
-            "span_state_unowned", "span_state_differs", "span_target_changed", "span_pairs_unproven"]
+            "span_state_unowned", "span_state_differs", "span_target_changed", "span_pairs_unproven", "emit_missing", "sgpr_room_short", "cpu_args_unproven"]
         {
             assert!(out.contains(&format!("NPASS C2_REFUSE label=N phase=open reason={name} parts=0")), "{name}");
         }
@@ -1468,8 +2893,9 @@ mod tests {
         bounds: Vec<u64>,
         /// The live root pair registers (`ROOT_REGS`) as the CP holds them, and every register `live_reg` was asked for.
         live: [u32; 2],
-        reg_reads: Vec<u32>,
-        /// Live registers the C2W.27 state witnesses read, by space and index (checked before the root pair).
+        reg_reads: std::cell::RefCell<Vec<u32>>,
+        /// Additional live registers for a plan's own witness.
+        state_words: Vec<(u64, part::StateWord, u32)>,
         table: Vec<(crate::gpu::cp::Space, u32, u32)>,
     }
 
@@ -1483,7 +2909,13 @@ mod tests {
             Self { log: Vec::new(), globals: ShGlobals::default(), location: 0, identity: ID,
                 claim: Ok(part::Claimed { identity: ID, begun: true }), issued: Vec::new(), applied: Vec::new(),
                 spans: Vec::new(), broken: false, back: None, hand_backs: Vec::new(), closed: false, bounds: Vec::new(),
-                live: ROOT_WORDS, reg_reads: Vec::new(), table: Vec::new() }
+                live: ROOT_WORDS, reg_reads: Default::default(), table: Vec::new(), state_words: Vec::new() }
+        }
+
+        fn record_reg(&self, space: crate::gpu::cp::Space, index: u32) -> u32 {
+            self.reg_reads.borrow_mut().push(index);
+            if let Some(&(_, _, word)) = self.table.iter().find(|&&(s, i, _)| s == space && i == index) { return word; }
+            ROOT_REGS.iter().position(|&reg| reg == index).map_or(POISON, |i| self.live[i])
         }
 
         fn count(&self, call: &str) -> usize { self.log.iter().filter(|&&entry| entry == call).count() }
@@ -1491,7 +2923,7 @@ mod tests {
 
     impl C3Port for Rec {
         fn sh_globals(&mut self) -> ShGlobals { self.log.push("sh_globals"); self.globals }
-        fn live_location(&mut self, _: u64) -> u32 { self.log.push("live_location"); self.location }
+        fn fetched_location(&mut self, _: u64, _: Option<span::Fetch<'_>>) -> Option<u32> { self.log.push("live_location"); Some(self.location) }
         fn claim_rendering(&mut self, _: &NativeUses<'_>, _: [bool; 2]) -> Result<part::Claimed, Stopped> {
             self.log.push("claim_rendering");
             self.claim
@@ -1508,10 +2940,11 @@ mod tests {
         }
         fn close_graphics(&mut self) { self.log.push("close"); }
         fn open_span(&mut self, record: SpanRecord, at: u64) { self.log.push("open_span"); self.spans.push((record, at)); }
-        fn live_reg(&mut self, space: crate::gpu::cp::Space, index: u32) -> u32 {
-            self.reg_reads.push(index);
-            if let Some(&(_, _, word)) = self.table.iter().find(|&&(s, i, _)| s == space && i == index) { return word; }
-            ROOT_REGS.iter().position(|&reg| reg == index).map_or(POISON, |i| self.live[i])
+        fn live_reg(&mut self, space: crate::gpu::cp::Space, index: u32) -> u32 { self.record_reg(space, index) }
+        fn checked_state_word(&self, at: u64, key: part::StateWord) -> Option<u32> {
+            if at == 0 && let Register(space, index) = key { return Some(self.record_reg(space, index)); }
+            self.state_words.iter().find(|&&(boundary, word, _)| (boundary, word) == (at, key))
+                .map(|&(_, _, value)| value)
         }
         fn span_broken(&mut self) -> bool { self.broken }
         fn bound_span(&mut self, hi: u64) { self.log.push("bound_span"); self.bounds.push(hi); }
@@ -1528,7 +2961,7 @@ mod tests {
 
     impl C3Port for Never {
         fn sh_globals(&mut self) -> ShGlobals { panic!("sh_globals") }
-        fn live_location(&mut self, _: u64) -> u32 { panic!("live_location") }
+        fn fetched_location(&mut self, _: u64, _: Option<span::Fetch<'_>>) -> Option<u32> { panic!("fetched_location") }
         fn claim_rendering(&mut self, _: &NativeUses<'_>, _: [bool; 2]) -> Result<part::Claimed, Stopped> { panic!("claim_rendering") }
         fn identity(&mut self) -> Identity { panic!("identity") }
         fn apply_sh(&mut self, _: [Option<(u32, u32)>; 2]) { panic!("apply_sh") }
@@ -1571,7 +3004,7 @@ mod tests {
 
     impl Plan for Fake {
         fn words(&self) -> usize { self.words }
-        fn facts(&self, _: usize) -> ProgramFacts { ProgramFacts::UNKNOWN }
+        fn facts(&self, _: usize) -> Result<ProgramFacts, Refusal> { Ok(ProgramFacts::UNKNOWN) }
         fn writes_resource(&self) -> bool { self.writes }
         fn uses(&self) -> NativeUses<'_> { NativeUses::default() }
         fn handles(&self) -> u64 { 9 }
@@ -1583,7 +3016,7 @@ mod tests {
             let later = self.firsts.iter().filter(|&&first| first > at).count();
             self.pushes * (later + usize::from(self.bound != Some(run)))
         }
-        fn open(&mut self, runs: &[SealedRun], sh: &[ShAction],
+        fn open(&mut self, runs: &[SealedRun], sh: &[ShAction], _starts: &[u32],
             witness: &mut dyn FnMut(crate::gpu::cp::Space, u32, u32) -> bool) -> Result<(), Refusal> {
             self.firsts = runs.iter().map(|run| run.first).collect();
             self.members = sh.len();
@@ -1629,13 +3062,13 @@ mod tests {
         local.runs = [0, members.saturating_sub(1)].into_iter().take(members.min(2)).map(sealed).collect();
         let plan = Box::new(Fake::new(writes, emitted.clone()));
         let globals = port.globals;
-        let opened = local.claim_part(port, TAG, FAMILY, 0..members, plan, globals, [true, false], true);
+        let opened = local.claim_part(port, TAG, FAMILY, 0..members, plan, globals, [true, false], true, || Ok(()));
         if writes { assert!(matches!(opened, Open::Refused(Refusal::StageWrites))); } else { assert!(matches!(opened, Open::Opened)); }
         (local, emitted)
     }
 
     fn step(local: &mut Local, port: &mut Rec, ordinal: usize, consumed: &AtomicU8) -> RuntimeRoute {
-        local.issue_member(port, ordinal, 0x1000, Some(DRAW), consumed, &mut |_| None)
+        local.issue_member(port, ordinal, 0x1000, Some(DRAW), None, consumed, None, &mut |_| None)
     }
 
     #[test]
@@ -1668,6 +3101,79 @@ mod tests {
     }
 
     #[test]
+    fn c2w_37_first_hold_refusal_closes_before_any_issue() {
+        let mut port = Rec::new();
+        let (mut local, emitted) = open(2, &mut port, false);
+        port.location = 1;
+        let consumed = AtomicU8::new(0);
+        assert_eq!(step(&mut local, &mut port, 0, &consumed), RuntimeRoute::Old);
+        assert_eq!(consumed.load(Relaxed), 0);
+        assert!(emitted.borrow().is_empty());
+        assert_eq!(port.count("close"), 0);
+        let _ = defer::release();
+        assert_eq!(local.closing[Refusal::DrawLocationDiffers as usize], [0, 0, 1, 2]);
+
+        let score = c3::Score::new(1, c3::Mode::Native);
+        score.fold(&local);
+        let mut out = String::new();
+        render_open(&mut out, "N", Some(6), Some(&score.opening));
+        assert!(row(&out, "NPASS C2W_OPEN ").ends_with("attempts=1 words_ok=1 words_refused=0 prepared=1 prepare_refused=0 prepare_give_back=0"));
+        assert!(row(&out, "NPASS C2W_HOLD ").contains("first_issue=0 first_hold_refused=1 "));
+        assert!(row(&out, "NPASS C2W_HOLD ").ends_with("reserves=1 passed_holds=0 openers=0 issued_members=0"));
+        assert_eq!(row(&out, "NPASS C2W_OPEN_REFUSE label=N view=6 phase=first_hold reason=draw_location_differs "),
+            "NPASS C2W_OPEN_REFUSE label=N view=6 phase=first_hold reason=draw_location_differs parts=1");
+    }
+
+    #[test]
+    fn c2w_37_recorder_fold_separates_open_prepare_and_first_outcomes() {
+        let score = c3::Score::new(1, c3::Mode::Native);
+        let (opened, _, local, _) = try_open(vec![sealed(0)], [POISON, ROOT_WORDS[1]]);
+        assert!(matches!(opened, Open::Refused(Refusal::Root)));
+        score.fold(&local);
+
+        for (claim, refused) in [(Stopped::Refused(Refusal::TargetSampled), true), (Stopped::GiveBack, false)] {
+            let mut port = Rec::new();
+            port.claim = Err(claim);
+            let mut local = Local::new();
+            let globals = port.globals;
+            let opened = local.claim_part(&mut port, TAG, FAMILY, 0..1, Box::new(Fake::new(false, Default::default())),
+                globals, [true, false], false, || Ok(()));
+            assert_eq!(matches!(opened, Open::Refused(Refusal::TargetSampled)), refused);
+            score.fold(&local);
+        }
+
+        // One untouched prepared part is folded as retired, and another retires while its port is live.
+        for retire in [false, true] {
+            let mut port = Rec::new();
+            let (mut local, _) = open(1, &mut port, false);
+            if retire { local.retire(&mut port, Refusal::PartMoved); }
+            assert_eq!(port.count("close"), 0);
+            score.fold(&local);
+            let _ = defer::release();
+        }
+
+        // Losing the first claim leaves a first outcome. A subsequent issue is counted separately.
+        let mut port = Rec::new();
+        let (mut local, _) = open(2, &mut port, false);
+        assert_eq!(step(&mut local, &mut port, 0, &AtomicU8::new(1)), RuntimeRoute::ClaimLost);
+        assert_eq!(step(&mut local, &mut port, 1, &AtomicU8::new(0)), RuntimeRoute::Issued);
+        assert_eq!(step(&mut local, &mut port, 0, &AtomicU8::new(0)), RuntimeRoute::Old);
+        score.fold(&local);
+        let _ = defer::release();
+
+        let mut out = String::new();
+        render_open(&mut out, "N", Some(6), Some(&score.opening));
+        assert!(row(&out, "NPASS C2W_OPEN ").ends_with("attempts=6 words_ok=5 words_refused=1 prepared=3 prepare_refused=1 prepare_give_back=1"));
+        let hold = row(&out, "NPASS C2W_HOLD ");
+        assert!(hold.contains("first_claim_lost=1 first_give_back=0 retired_before_attempt=2 later_issue=1 "), "{hold}");
+        assert!(hold.ends_with("reserves=3 passed_holds=2 openers=1 issued_members=1"), "{hold}");
+        for (phase, reason) in [("words", "root_guard_disagrees"), ("prepare", "target_sampled")] {
+            let prefix = format!("NPASS C2W_OPEN_REFUSE label=N view=6 phase={phase} reason={reason} ");
+            assert_eq!(row(&out, &prefix), format!("{prefix}parts=1"));
+        }
+    }
+
+    #[test]
     fn c3_p7_stage_writes_before_claim() {
         let mut port = Rec::new();
         let (local, _) = open(2, &mut port, true);
@@ -1688,7 +3194,7 @@ mod tests {
         let plan = Fake::new(false, Default::default());
         let built = plan.built.clone();
         let globals = port.globals;
-        let opened = local.claim_part(&mut port, TAG, FAMILY, 0..2, Box::new(plan), globals, [true, false], true);
+        let opened = local.claim_part(&mut port, TAG, FAMILY, 0..2, Box::new(plan), globals, [true, false], true, || Ok(()));
         let _ = defer::release();
         (opened, port, local, built)
     }
@@ -1706,7 +3212,7 @@ mod tests {
         assert!(matches!(opened, Open::Opened));
         assert_eq!(*built.borrow(), [ROOT_WORDS, ROOT_WORDS].concat());
         assert!(!built.borrow().contains(&POISON));
-        assert_eq!(port.reg_reads, [0x90, 0x91, 0x90, 0x91]);
+        assert_eq!(*port.reg_reads.borrow(), [0x90, 0x91, 0x90, 0x91]);
         assert_eq!((local.room[ROOM_WITNESS_READS], local.room[ROOM_WITNESS_DIFFERS]), (4, 0));
         assert_eq!(port.count("claim_rendering"), 1);
         // A live register that differs: the part is refused by the plan's name at the first difference, the witness
@@ -1726,11 +3232,11 @@ mod tests {
         assert_eq!((local.room[ROOM_WITNESS_READS], port.log.len()), (2, 0));
         let (opened, port, local, _) = try_open(vec![SealedRun::new(0, &Run::default())], ROOT_WORDS);
         assert!(matches!(opened, Open::Refused(Refusal::BindUnknown)));
-        assert_eq!((local.room[ROOM_WITNESS_READS], port.reg_reads.len(), port.log.len()), (0, 0, 0));
+        assert_eq!((local.room[ROOM_WITNESS_READS], port.reg_reads.borrow().len(), port.log.len()), (0, 0, 0));
         let (opened, port, local, built) = try_open(vec![with_guards(0, [Guard::NotConsumed; 2])], [POISON; 2]);
         assert!(matches!(opened, Open::Opened));
         assert!(built.borrow().is_empty());
-        assert_eq!((local.room[ROOM_WITNESS_READS], port.reg_reads.len()), (0, 0));
+        assert_eq!((local.room[ROOM_WITNESS_READS], port.reg_reads.borrow().len()), (0, 0));
         // The stage headers are carried as they were sealed: an unread one is `bind_unknown`, none is the plan's to refuse.
         let unread = SealedRun::new(0, &Run::default());
         assert_eq!(unread.header(0), Err(Refusal::BindUnknown));
@@ -1758,7 +3264,7 @@ mod tests {
         (plan.pushes, plan.words) = (W, 2 * W);
         let (pushed, closes) = (plan.pushed.clone(), plan.closes.clone());
         let globals = port.globals;
-        assert!(matches!(local.claim_part(&mut port, TAG, FAMILY, 0..3, Box::new(plan), globals, [true, false], true), Open::Opened));
+        assert!(matches!(local.claim_part(&mut port, TAG, FAMILY, 0..3, Box::new(plan), globals, [true, false], true, || Ok(())), Open::Opened));
         let reserved = defer::native_snapshot().unwrap();
         let bytes = new(3);
         for member in 0..3 {
@@ -1788,7 +3294,7 @@ mod tests {
         let mut plan = Fake::new(false, Default::default());
         plan.words = 5;
         let globals = port.globals;
-        assert!(matches!(local.claim_part(&mut port, TAG, FAMILY, 0..3, Box::new(plan), globals, [true, false], true), Open::Opened));
+        assert!(matches!(local.claim_part(&mut port, TAG, FAMILY, 0..3, Box::new(plan), globals, [true, false], true, || Ok(())), Open::Opened));
         let mut active = local.active.take().unwrap();
         for (words, over) in [(2, 0), (3, 0), (1, 1), (4, 4)] {
             let before = local.room[ROOM_WORDS_OVER];
@@ -1827,10 +3333,10 @@ mod tests {
         let sealed_member = ShMember { record: [10, 4, 0, 0, 0], rec_addr: 0x10_0000_1000, index: (0x10_0000_2000, 100, 16), inst_loc: 0x90 };
         let mut port = Rec::new();
         let mut local = Local::new();
-        let route = local.open_native(&mut port, TAG, FAMILY, 0..3, |_| Ok(sealed_member), None, None, [true, false], true);
+        let route = local.open_native(&mut port, TAG, FAMILY, 0..3, |_| Ok(sealed_member), None, None, NO_P3, || panic!("preset read without a plan"), true);
         assert!(matches!(route, Open::Refused(Refusal::Unheld)));
         assert_eq!(port.log, ["sh_globals"]);
-        assert!(port.reg_reads.is_empty() && local.runs.is_empty() && local.runs.capacity() == 0);
+        assert!(port.reg_reads.borrow().is_empty() && local.runs.is_empty() && local.runs.capacity() == 0);
         // Of the room slots only the room decision's own moved (parts, members, the ops sum and maximum, the words
         // maximum): none of the new ones.
         assert_eq!(local.room[ROOM_WORDS_RESERVED..=ROOM_WITNESS_DIFFERS], [0; 5]);
@@ -1842,7 +3348,7 @@ mod tests {
         assert_eq!(row(&out, "NPASS C2W_ROOM "), format!("NPASS C2W_ROOM label=N view=6 parts=1 members=3 unheld=1 room_short=0 room_unknown_p3=0 ops_need_max={} ops_need_sum={} words_known_max={words} words_need=unavailable:p3_plan gap_allowance=0 reserved_parts=0 held_claims=0 closed_early=0 words_reserved=0 words_emitted=0 words_over=0 witness_reads=0 witness_differs=0",
             part::ops_need(3), part::ops_need(3)));
         // One C2_REFUSE row for each refusal and the resolver names, as before: the cb check reuses `room_cb_changed`.
-        assert_eq!(out.lines().filter(|line| line.starts_with("NPASS C2_REFUSE ")).count(), 104);
+        assert_eq!(out.lines().filter(|line| line.starts_with("NPASS C2_REFUSE ")).count(), 107 + c2w_34_refusals().len() + C2W_35_REFUSALS.len() + C2W_38_REFUSALS.len() + C2W_B5_REFUSALS.len());
         let (_, port, local, _) = try_open(vec![sealed(0), sealed(1)], ROOT_WORDS);
         assert_eq!(port.count("claim_rendering"), 1);
         assert_eq!(local.room[ROOM_WITNESS_DIFFERS], 0);
@@ -1860,7 +3366,7 @@ mod tests {
         local.runs = vec![sealed(0)];
         let emitted: Shared<Vec<Draw>> = Default::default();
         let globals = port.globals;
-        let opened = local.claim_part(&mut port, TAG, FAMILY, 0..2, Box::new(Fake::new(false, emitted.clone())), globals, [true, false], true);
+        let opened = local.claim_part(&mut port, TAG, FAMILY, 0..2, Box::new(Fake::new(false, emitted.clone())), globals, [true, false], true, || Ok(()));
         assert!(matches!(opened, Open::Refused(Refusal::RoomCbChanged)));
         assert!(local.active.is_none() && emitted.borrow().is_empty());
         assert_eq!(local.room[ROOM_RESERVED], 0);
@@ -1910,8 +3416,8 @@ mod tests {
         let (mut local, _) = open(2, &mut port, false);
         port.location = 0x0091_0090;
         assert_eq!(step(&mut local, &mut port, 0, &new(1)[0]), RuntimeRoute::Old);
-        assert_eq!(port.count("close"), 0, "no prefix, nothing to close");
-        assert_eq!(local.closing[Refusal::ShActionDiffers as usize], [0; 4]);
+        assert_eq!(port.count("close"), 0, "no prefix to restore");
+        assert_eq!(local.closing[Refusal::DrawLocationDiffers as usize], [0, 0, 1, 2]);
         let _ = defer::release();
 
         // Extension: a member past the part's end meets the same tag. The part closes `part_extended`, then old.
@@ -1925,7 +3431,7 @@ mod tests {
         assert_eq!(local.closing[Refusal::PartExtended as usize], [0, 0, 1, 1]);
         let _ = defer::release();
 
-        // A skipped final member closes the prefix; the next walk finds nothing left to close.
+        // A skipped final member closes the prefix. Retirement still counts the old suffix.
         let mut port = Rec::new();
         let (mut local, _) = open(2, &mut port, false);
         assert_eq!(step(&mut local, &mut port, 0, &new(1)[0]), RuntimeRoute::Issued);
@@ -1933,7 +3439,7 @@ mod tests {
         assert_eq!(port.count("close"), 1);
         local.retire(&mut port, Refusal::PartMoved);
         assert_eq!(port.count("close"), 1);
-        assert_eq!(local.closing[Refusal::PartMoved as usize], [0; 4]);
+        assert_eq!(local.closing[Refusal::PartMoved as usize], [0, 0, 1, 1]);
         let _ = defer::release();
 
         // The recording moves to another walk with an issued prefix still open: closed once, by name.
@@ -1952,7 +3458,7 @@ mod tests {
         let mut local = Local::new();
         let plan = Box::new(Fake::new(false, Default::default()));
         let globals = port.globals;
-        assert!(matches!(local.claim_part(&mut port, TAG, FAMILY, 0..2, plan, globals, [true, false], false), Open::GiveBack));
+        assert!(matches!(local.claim_part(&mut port, TAG, FAMILY, 0..2, plan, globals, [true, false], false, || Ok(())), Open::GiveBack));
         local.retire(&mut port, Refusal::PartMoved);
         assert_eq!(port.count("close"), 0);
         let _ = defer::release();
@@ -1976,25 +3482,25 @@ mod tests {
         let sealed = ShMember { record: [10, 4, 0, 0, 0], rec_addr: 0x10_0000_1000, index: (0x10_0000_2000, 100, 16), inst_loc: 0x90 };
         let mut port = Rec::new();
         let mut local = Local::new();
-        let route = local.open_native(&mut port, TAG, FAMILY, 0..3, |_| Ok(sealed), None, None, [true, false], true);
+        let route = local.open_native(&mut port, TAG, FAMILY, 0..3, |_| Ok(sealed), None, None, NO_P3, || Ok([true, false]), true);
         assert!(matches!(route, Open::Refused(Refusal::Unheld)));
         assert_eq!(port.log, ["sh_globals"]);
         assert_eq!(local.sh, [[None, Some((0x90, 0))]; 3]);
         // An action that needs a program fact refuses by name.
         let mut port = Rec::new();
         port.globals = ShGlobals { card_path: true, core2_ind: true, fe2_on: true, exec_enabled: true, draw_parameters: true, ..Default::default() };
-        let route = local.open_native(&mut port, TAG, FAMILY, 0..3, |_| Ok(sealed), None, None, [true, false], true);
+        let route = local.open_native(&mut port, TAG, FAMILY, 0..3, |_| Ok(sealed), None, None, NO_P3, || Ok([true, false]), true);
         assert!(matches!(route, Open::Refused(Refusal::ShActionUnknown)));
         // A record past its index buffer, and an unread value of the walk.
         let past = ShMember { record: [60, 1, 50, 0, 0], ..sealed };
-        let route = local.open_native(&mut Rec::new(), TAG, FAMILY, 0..3, |_| Ok(past), None, None, [true, false], true);
+        let route = local.open_native(&mut Rec::new(), TAG, FAMILY, 0..3, |_| Ok(past), None, None, NO_P3, || Ok([true, false]), true);
         assert!(matches!(route, Open::Refused(Refusal::IndexBounds)));
-        let route = local.open_native(&mut Rec::new(), TAG, FAMILY, 0..3, |_| Err(Refusal::ShActionUnknown), None, None, [true, false], true);
+        let route = local.open_native(&mut Rec::new(), TAG, FAMILY, 0..3, |_| Err(Refusal::ShActionUnknown), None, None, NO_P3, || Ok([true, false]), true);
         assert!(matches!(route, Open::Refused(Refusal::ShActionUnknown)));
         // The SH step decides each member in turn and keeps its actions, with no allocation after the first part.
         let cap = local.sh.capacity();
         for _ in 0..4 {
-            let _ = local.open_native(&mut Rec::new(), TAG, FAMILY, 0..3, |_| Ok(sealed), None, None, [true, false], true);
+            let _ = local.open_native(&mut Rec::new(), TAG, FAMILY, 0..3, |_| Ok(sealed), None, None, NO_P3, || Ok([true, false]), true);
         }
         assert_eq!(local.sh.capacity(), cap);
     }
@@ -2027,33 +3533,33 @@ mod tests {
         let sealed = ShMember { record: [10, 4, 0, 0, 0], rec_addr: 0x10_0000_1000, index: (0x10_0000_2000, 100, 16), inst_loc: 0x90 };
         let mut port = Rec::new();
         let mut local = Local::new();
-        let mut unowned = |_: &mut dyn C3Port, _: &mut SpanRecord, _: &[ShAction]| -> Result<(), Stop> {
+        let mut unowned = |_: &mut dyn C3Port, _: &mut SpanRecord, _: &[ShAction], _: &mut [u64; 2], _: &mut u64| -> Result<(), Stop> {
             Err(Stop { reason: Refusal::SpanStateUnowned, what: Some((Kind::Ctx, 0x123)) })
         };
-        let route = local.open_native(&mut port, TAG, FAMILY, 0..3, |_| Ok(sealed), Some(&mut unowned), None, [true, false], true);
+        let route = local.open_native(&mut port, TAG, FAMILY, 0..3, |_| Ok(sealed), Some(&mut unowned), None, NO_P3, || Ok([true, false]), true);
         assert!(matches!(route, Open::Refused(Refusal::SpanStateUnowned)));
         // The SH step ran (its globals); then nothing: no room decision, no claim, no identity.
         assert_eq!(port.log, ["sh_globals"]);
         assert_eq!(local.room, [0; ROOM_SLOTS]);
         assert_eq!(local.first_unowned, 1 << 32 | 0x123);
         // The first one stays the first.
-        let mut other = |_: &mut dyn C3Port, _: &mut SpanRecord, _: &[ShAction]| -> Result<(), Stop> {
+        let mut other = |_: &mut dyn C3Port, _: &mut SpanRecord, _: &[ShAction], _: &mut [u64; 2], _: &mut u64| -> Result<(), Stop> {
             Err(Stop { reason: Refusal::SpanStateUnowned, what: Some((Kind::Uc, 0x7)) })
         };
-        let _ = local.open_native(&mut Rec::new(), TAG, FAMILY, 0..3, |_| Ok(sealed), Some(&mut other), None, [true, false], true);
+        let _ = local.open_native(&mut Rec::new(), TAG, FAMILY, 0..3, |_| Ok(sealed), Some(&mut other), None, NO_P3, || Ok([true, false]), true);
         assert_eq!(local.first_unowned, 1 << 32 | 0x123);
         // A span that stages reaches the room step, which refuses before P3. The staged record is dropped.
-        let mut ok = |_: &mut dyn C3Port, record: &mut SpanRecord, sh: &[ShAction]| -> Result<(), Stop> {
+        let mut ok = |_: &mut dyn C3Port, record: &mut SpanRecord, sh: &[ShAction], _: &mut [u64; 2], _: &mut u64| -> Result<(), Stop> {
             assert_eq!(sh.len(), 3);
             *record = staged();
             Ok(())
         };
-        let route = local.open_native(&mut Rec::new(), TAG, FAMILY, 0..3, |_| Ok(sealed), Some(&mut ok), None, [true, false], true);
+        let route = local.open_native(&mut Rec::new(), TAG, FAMILY, 0..3, |_| Ok(sealed), Some(&mut ok), None, NO_P3, || Ok([true, false]), true);
         assert!(matches!(route, Open::Refused(Refusal::Unheld)));
         assert!(!local.span.staged());
         // The SH step refuses first: the span step does not run.
-        let mut never = |_: &mut dyn C3Port, _: &mut SpanRecord, _: &[ShAction]| -> Result<(), Stop> { panic!("span step") };
-        let route = local.open_native(&mut Rec::new(), TAG, FAMILY, 0..3, |_| Err(Refusal::ShActionUnknown), Some(&mut never), None, [true, false], true);
+        let mut never = |_: &mut dyn C3Port, _: &mut SpanRecord, _: &[ShAction], _: &mut [u64; 2], _: &mut u64| -> Result<(), Stop> { panic!("span step") };
+        let route = local.open_native(&mut Rec::new(), TAG, FAMILY, 0..3, |_| Err(Refusal::ShActionUnknown), Some(&mut never), None, NO_P3, || Ok([true, false]), true);
         assert!(matches!(route, Open::Refused(Refusal::ShActionUnknown)));
     }
 
@@ -2214,6 +3720,34 @@ mod tests {
         assert_eq!(step(&mut local, &mut port, 0, &bytes[0]), RuntimeRoute::ClaimLost);
         assert_eq!(local.c3.given_back_in_covered, 0);
         let _ = defer::release();
+    }
+
+    fn key_lower(hint: Option<DrawHint>) -> Lower {
+        Lower { at: 1, draw_hint: hint, compared: false, operands: None, initiator: None, decoded: None, preset_epoch: 0, preset_draw: None,
+            bind: [Bind::Absent; 2], configured_depth: None, viewport: None, scissor: None, clip: None,
+            compare_clip: true, clip_stamp: None, viewport_proven: true, first: false, c3: false, c3_recorded: false }
+    }
+
+    /// C2_WORDS_CMP (old side): the hook's key is the draw scope's hint, read only; outside a scope, or in a legacy walk
+    /// (no hint), there is none. The switch is the one Relaxed flag.
+    #[test]
+    fn c2w_28_the_hook_key_is_the_draw_hint_and_the_switch_is_one_flag() {
+        let _arm = counts::ARM_TEST.lock();
+        assert_eq!(draw_key(), None);
+        let hint = DrawHint { owner: 0xAB, slot: 4, member: 7, serial: 99, epoch: 12, handle: 3 };
+        let previous = LOWER.with(|lower| lower.replace(Some(key_lower(Some(hint)))));
+        assert_eq!(draw_key(), Some((4, 99, 7, 12)));
+        // The read leaves the scope as it was.
+        assert_eq!(LOWER.with(|lower| lower.get().and_then(|lower| lower.draw_hint).map(|hint| hint.member)), Some(7));
+        LOWER.with(|lower| lower.set(Some(key_lower(None))));
+        assert_eq!(draw_key(), None);
+        LOWER.with(|lower| lower.set(previous));
+        counts::words_cmp::arm(false);
+        assert!(!words_cmp_on());
+        counts::words_cmp::arm(true);
+        assert!(words_cmp_on());
+        counts::words_cmp::arm(false);
+        assert!(!words_cmp_on());
     }
 
     /// D1_KEYS: a lookup counts inside a native scope only; the old core's entries only in an armed window; the
@@ -2384,223 +3918,194 @@ mod tests {
         assert!(!line(&score).contains("cp_packets_kept"));
     }
 
-    // ---- C2W.27: the native part's State, one decision with the old draw ----------------------------------------------------
 
-    /// What the game proves for the seven fields in these fixtures: the console defaults, and a depth clip (which no table row
-    /// proves yet) that is the old draw's `!clamp` for a clamped draw.
-    const PROVEN: GameFixed = GameFixed { sample_mask: Some([!0; 2]), alpha_to_coverage: Some(false), alpha_to_one: Some(false),
-        logic_rop: Some(0xCC), depth_clip: Some(false), depth_bounds_off: true };
-
-    /// The S218 preset (DB_DEPTH_CONTROL 0x007007e7 at +4, a zero DB_STENCIL_CONTROL), a 1024x768 pass with a depth target that has
-    /// stencil, and a run whose raster record has the front face culled and no bias.
-    fn state_walk() -> Walk {
-        let mut preset = [0u8; 32];
-        preset[4..8].copy_from_slice(&0x0070_07e7_u32.to_le_bytes());
-        let mut pass = PassSlot { extent: [1024, 768], depth: 0x1000, ..Default::default() };
-        pass.owners[8].stencil_present = 1;
-        Walk { values: OpenValues { pass: Ok(pass), preset: Ok(preset), ..Default::default() }, ..Default::default() }
+    fn state_input() -> StateInput {
+        StateInput {
+            boundary: 0x1000, extent: [1024, 768], prim: Some(4), wireframe: 0, mode: 0x0100_0249,
+            clip: Some(0x0c00_0000), vte: Some(0x43f),
+            viewport: Some(console_words(extent2d([1024, 768]), PASS_VIEWPORT)),
+            scissors: Some([(0, 0), (0, 0), (0, 768 << 16 | 1024), (0, 0)]),
+            depth: Some([0x8000_0183, 0x2000_0181]), controls: [0x0070_07e7, 0], db_render: Some(0),
+            shader_control: Some(0x43), stencil: None, samples: Some([0, 2, 0x0602_0000, 0]),
+            sample_mask_reset: true, alpha_to_coverage_reset: true,
+            line_word: None, line_reset: true, streamout_inactive: true, clear_free: true,
+        }
     }
 
-    fn state_run() -> Run { Run { raster: Ok(RasterValue { mode: 0, cull: 1, bias: [0, 0] }), ..Default::default() } }
-
-    fn built() -> RunState { run_state_with(&state_walk(), &state_run(), false, |_| PROVEN).ok().unwrap() }
-
-    /// The live registers a run's State is held against, as the CP holds them when they agree.
-    fn live_table(run: &RunState) -> Vec<(crate::gpu::cp::Space, u32, u32)> {
-        use crate::gpu::cp::Space::{Ctx, Uc};
-        let e = run.expect;
-        let mut table = vec![(Uc, 0x242, e.prim | 0x100), (Ctx, 0x205, e.mode), (Ctx, 0x204, part::NATIVE_CLIP), (Ctx, 0x206, e.vte | 0x40),
-            (Ctx, 0x200, e.controls[0]), (Ctx, 0x10B, e.controls[1])];
-        table.extend((0..6).map(|i| (Ctx, 0x10F + i as u32, e.console[i])));
-        if let Some(poly) = e.poly { table.extend((0..5).map(|i| (Ctx, 0x2DF + i as u32, poly[i]))); }
+    fn state_table(input: &StateInput) -> Vec<(part::StateWord, u32)> {
+        let ctx = |index, word| (Register(Ctx, index), word);
+        let mut table = vec![(Register(Uc, 0x242), input.prim.unwrap_or_default()), (Wireframe, u32::from(input.wireframe)),
+            ctx(0x205, input.mode), ctx(0x200, input.controls[0]), ctx(0x10b, input.controls[1])];
+        for (index, word) in [(0x204, input.clip), (0x206, input.vte), (0x000, input.db_render),
+            (0x203, input.shader_control), (0x282, input.line_word)] {
+            if let Some(word) = word { table.push(ctx(index, word)); }
+        }
+        if let Some(words) = input.depth { table.extend((0x010..=0x011).zip(words).map(|(i, word)| ctx(i, word))); }
+        if let Some(words) = input.samples { table.extend(SAMPLE_REGS.into_iter().zip(words).map(|(i, word)| ctx(i, word))); }
+        if let Some(words) = input.viewport { table.extend((0x10f..=0x114).zip(words).map(|(i, word)| ctx(i, word))); }
+        if let Some(scissors) = input.scissors {
+            for (base, (tl, br)) in [0x00c, 0x081, 0x090, 0x094].into_iter().zip(scissors) {
+                table.extend([ctx(base, tl), ctx(base + 1, br)]);
+            }
+        }
+        if let Some([front, back]) = input.stencil { table.extend([ctx(0x10c, front), ctx(0x10d, back)]); }
         table
     }
 
-    fn hold_over(run: &RunState, table: &[(crate::gpu::cp::Space, u32, u32)]) -> (Result<(), Refusal>, [u64; 2]) {
-        let mut tally = [0; 2];
-        let outcome = run.hold(&mut |space, index| table.iter().find(|&&(s, i, _)| s == space && i == index).map_or(POISON, |&(_, _, word)| word), &mut tally);
-        (outcome, tally)
+    fn checked_state(input: &StateInput) -> Result<RunState, Refusal> {
+        let table = state_table(input);
+        input.checked(&mut |key| table.iter().find(|(word, _)| *word == key).map(|(_, value)| *value), &mut [0; 2])
     }
 
     #[test]
-    fn c2w_27_the_native_state_is_the_shared_decision_over_sealed_records() {
+    fn c2w_34_uses_the_checked_full_words_for_the_shared_state_decision() {
         use ash::vk;
-        let run = built();
+        let input = state_input();
+        let run = checked_state(&input).ok().unwrap();
         let state = &run.state;
-        let extent = vk::Extent2D { width: 1024, height: 768 };
-        // The viewport is the family's, written apart (`viewport_from_pass`), and the scissor the whole pass.
+        let extent = extent2d(input.extent);
         assert_eq!(state.viewport.0, viewport_from_pass(extent, PASS_VIEWPORT));
         assert_eq!(state.scissor, vk::Rect2D { offset: vk::Offset2D { x: 0, y: 0 }, extent });
         assert_eq!(state.topology, vk::PrimitiveTopology::TRIANGLE_LIST);
-        // The raster record: front culled, counter-clockwise, no restart for a list, no bias.
         assert_eq!((state.cull, state.front, state.primitive_restart), (vk::CullModeFlags::FRONT, vk::FrontFace::COUNTER_CLOCKWISE, false));
         assert_eq!((state.depth_bias_enable, state.depth_bias), (false, [0; 3]));
-        // The preset: test and write on, GREATER_OR_EQUAL, stencil test on with ALWAYS and KEEP and zero words (not consumed).
         assert_eq!((state.depth_test, state.depth_write, state.depth_compare), (true, true, vk::CompareOp::GREATER_OR_EQUAL));
         assert!(state.stencil_test);
         for (ops, compare_mask, write_mask, reference) in state.stencil_values() {
             assert_eq!(ops, (vk::StencilOp::KEEP, vk::StencilOp::KEEP, vk::StencilOp::KEEP, vk::CompareOp::ALWAYS));
             assert_eq!((compare_mask, write_mask, reference), (0, 0, 0));
         }
-        // The clamp is the clip word's bit, the clip the game's value (not the old `!clamp`): here they agree, and a
-        // clamped draw with clip on is refused as a difference from the old draw.
         assert!(state.depth_clamp && !state.depth_clip);
         assert_eq!((state.depth_bounds_test, state.depth_bounds), (false, [0; 2]));
         assert_eq!((state.samples, state.sample_mask, state.alpha_to_coverage, state.alpha_to_one), (vk::SampleCountFlags::TYPE_1, [!0; 2], false, false));
         assert_eq!((state.logic_enable, state.logic_op, state.color_count, state.blend_constants), (false, None, 0, None));
         assert!(state.colors.iter().all(|slot| *slot == Default::default()));
         assert_eq!((state.rasterizer_discard, state.polygon_mode, state.line_width), (false, vk::PolygonMode::FILL, 1f32.to_bits()));
-        // The claim's sealed values: depth and stencil aspects, the preset's controls, no reference words.
-        assert_eq!(run.claim.extent, (1024, 768));
-        assert_eq!((run.claim.ds.dctl, run.claim.ds.sctl, run.claim.ds.refm, run.claim.ds.refm_bf), (0x0070_07e7, 0, 0, 0));
+        assert_eq!((run.claim.ds.zinfo, run.claim.ds.shader_control), (0x8000_0183, 0x43));
         assert!(run.claim.ds.depth_aspect && run.claim.ds.stencil_aspect);
-        let caps = crate::gpu::native_pass::direct::device::Capabilities {
-            geometry_shader: true, depth_bounds: true, depth_clamp: true, depth_clip: true, alpha_to_one: true, logic_op: true,
-            max_indirect_count: 0, draw_indirect_first_instance: true, depth_bias_clamp: true, fill_mode_non_solid: true, wide_lines: true,
-        };
-        let shader = crate::gpu::native_pass::direct::shaders::GraphicsShaders {
-            vertex: vk::ShaderEXT::from_raw(1), geometry: vk::ShaderEXT::null(), fragment: vk::ShaderEXT::null(),
-        };
-        assert_eq!(state.validate(caps, shader), Ok(()));
     }
 
     #[test]
-    fn c2w_27_a_bias_run_has_the_shared_decisions_bias_and_its_face_bit_refuses_until_proven() {
-        let raster = RasterValue { mode: 0, cull: 2, bias: [1.5f32.to_bits(), 0.25f32.to_bits()] };
-        let run = run_state_with(&state_walk(), &Run { raster: Ok(raster), ..Default::default() }, false, |_| PROVEN).ok().unwrap();
-        // Both face enables (inferred), so the front face's words: offset b0, the clamp reset, and scale 16 x b1 over 16.
-        assert!(run.state.depth_bias_enable);
-        assert_eq!(run.state.depth_bias, [raster.bias[0], BIAS_CLAMP_RESET, (f32::from_bits(raster.scales()[0]) / 16.0).to_bits()]);
-        assert_eq!(run.expect.mode & (3 << 11), 3 << 11);
-        // Even a live mode word that agrees refuses: the face bit is not proven (`raster_witness_differs`).
-        let (outcome, tally) = hold_over(&run, &live_table(&run));
-        assert_eq!(outcome, Err(Refusal::RasterWitness));
-        assert_eq!(tally, [2, 1]);
-    }
-
-    #[test]
-    fn c2w_27_the_native_state_refuses_by_name_where_a_sealed_value_is_missing_or_cannot_be_trusted() {
-        let (walk, run) = (state_walk(), state_run());
-        let with = |walk: &Walk, run: &Run| run_state_with(walk, run, false, |_| PROVEN).err();
-        let values = |edit: &dyn Fn(&mut OpenValues)| { let mut walk = walk; edit(&mut walk.values); walk };
-        // A diagnosis tune that changes state (DS_DEPTH_EQUAL_BIAS, `tiny`).
-        assert_eq!(run_state_with(&walk, &run, true, |_| PROVEN).err(), Some(Refusal::DiagTune));
-        // The pass, its extent, the raster record, the preset.
-        assert_eq!(with(&values(&|v| v.pass = Err(Gap::PassSetup)), &run), Some(Refusal::ViewportUnavailable));
-        let mut thin = walk;
-        thin.values.pass = Ok(PassSlot { extent: [0, 768], depth: 1, ..Default::default() });
-        assert_eq!(with(&thin, &run), Some(Refusal::ViewportUnavailable));
-        thin.values.pass = Ok(PassSlot { extent: [0x8000, 768], depth: 1, ..Default::default() });
-        assert_eq!(with(&thin, &run), Some(Refusal::ViewportUnavailable));
-        assert_eq!(with(&walk, &Run::default()), Some(Refusal::RasterWitness));
-        assert_eq!(with(&values(&|v| v.preset = Err(Gap::Preset)), &run), Some(Refusal::PresetUnavailable));
-        // A pass with no depth target is not a depth-only draw.
-        thin.values.pass = Ok(PassSlot { extent: [1024, 768], depth: 0, ..Default::default() });
-        assert_eq!(with(&thin, &run), Some(Refusal::Target));
-        // A stencil the reference and masks can change: no sealed decode, so it refuses (a zero sctl op, or a compare that is not ALWAYS).
-        for (dctl, sctl) in [(0x0070_07e7u32, 0x311u32), (0x0000_07e7, 0), (0x0070_0367, 0)] {
-            let mut preset = [0u8; 32];
-            preset[4..8].copy_from_slice(&dctl.to_le_bytes());
-            preset[12..16].copy_from_slice(&sctl.to_le_bytes());
-            assert_eq!(with(&values(&|v| v.preset = Ok(preset)), &run), Some(Refusal::PresetUnavailable), "{dctl:#x} {sctl:#x}");
+    fn c2w_34_witnesses_reject_high_bit_differences_and_an_absent_zero() {
+        let input = state_input();
+        let table = state_table(&input);
+        for (key, bit, reason) in [
+            (Register(Uc, 0x242), 8, Refusal::RasterWitness),
+            (Register(Ctx, 0x205), 18, Refusal::RasterWitness),
+            (Register(Ctx, 0x204), 16, Refusal::DepthClip),
+            (Register(Ctx, 0x204), 22, Refusal::RasterizerDiscardDiffers),
+            (Register(Ctx, 0x206), 6, Refusal::Viewport),
+            (Register(Ctx, 0x10f), 31, Refusal::Viewport),
+            (Register(Ctx, 0x095), 15, Refusal::Viewport),
+            (Register(Ctx, 0x010), 29, Refusal::Target),
+            (Register(Ctx, 0x200), 30, Refusal::PresetUnavailable),
+            (Register(Ctx, 0x2f8), 31, Refusal::SampleCountDiffers),
+            (Wireframe, 7, Refusal::PolygonModeDiffers),
+        ] {
+            let mut tally = [0; 2];
+            let actual = input.checked(&mut |read| table.iter().find(|(word, _)| *word == read)
+                .map(|(_, value)| if read == key { value ^ (1 << bit) } else { *value }), &mut tally);
+            assert_eq!(actual.err(), Some(reason), "{key:?}");
+            assert_eq!(tally[1], 1);
+            assert!(tally[0] > 0);
         }
-        // The same preset with the stencil test off passes the reference as 0 (nothing consumes it).
-        let mut preset = [0u8; 32];
-        preset[4..8].copy_from_slice(&0x0070_07e6_u32.to_le_bytes());
-        preset[12..16].copy_from_slice(&0x311_u32.to_le_bytes());
-        assert_eq!(with(&values(&|v| v.preset = Ok(preset)), &run), None);
-        // Depth bounds: the sealed preset's bit 3 decides. Proven off for the part, or `depth_bounds_enabled`.
-        let mut preset = [0u8; 32];
-        preset[4..8].copy_from_slice(&0x0070_07ef_u32.to_le_bytes());
-        let enabled = |v: &mut OpenValues| v.preset = Ok(preset);
-        assert_eq!(run_state_with(&values(&enabled), &run, false, |bounds| GameFixed { depth_bounds_off: !bounds, ..PROVEN }).err(), Some(Refusal::DepthBoundsEnabled));
-        assert_eq!(run_state_with(&walk, &run, false, |bounds| GameFixed { depth_bounds_off: !bounds, ..PROVEN }).err(), None);
-        // The seven fields: a game value that differs from the old draw's, or none that is proven.
-        for game in [GameFixed { sample_mask: Some([!0, 0]), ..PROVEN }, GameFixed { alpha_to_coverage: Some(true), ..PROVEN },
-            GameFixed { alpha_to_one: Some(true), ..PROVEN }, GameFixed { logic_rop: Some(0x66), ..PROVEN },
-            GameFixed { depth_clip: Some(true), ..PROVEN }, GameFixed { sample_mask: None, ..PROVEN }]
-        {
-            assert_eq!(run_state_with(&walk, &run, false, |_| game).err(), Some(Refusal::StateDiffersFromOld), "{game:?}");
+
+        let mut tally = [0; 2];
+        let actual = input.checked(&mut |read| table.iter().find(|(word, _)| *word == read && read != Register(Ctx, 0))
+            .map(|(_, value)| *value), &mut tally);
+        assert_eq!(actual.err(), Some(Refusal::DepthRenderUnread));
+        assert_eq!(tally[1], 0);
+    }
+
+    #[test]
+    fn c2w_34_unsupported_and_unsealed_inputs_refuse_by_field() {
+        use ash::vk;
+        let input = state_input();
+        let line = StateInput { wireframe: 0x80, mode: 0x0100_0128, ..state_input() };
+        let result = checked_state(&line).ok().unwrap();
+        assert_eq!((result.state.polygon_mode, result.state.line_width), (vk::PolygonMode::LINE, 1f32.to_bits()));
+        let unused_width = StateInput { line_word: Some(17), line_reset: false, ..state_input() };
+        assert!(checked_state(&unused_width).is_ok());
+        for (fixture, reason) in [
+            (StateInput { clip: None, ..state_input() }, Refusal::RasterizerDiscardUnread),
+            (StateInput { clip: input.clip.map(|word| word | 1 << 22), ..state_input() }, Refusal::RasterizerDiscardUnsupported),
+            (StateInput { clip: Some(1 << 26), ..state_input() }, Refusal::ClipUnavailable),
+            (StateInput { wireframe: 1, ..state_input() }, Refusal::PolygonModeUnsupported),
+            (StateInput { line_reset: false, ..line }, Refusal::LineWidthUnread),
+            (StateInput { line_word: Some(17), ..line }, Refusal::LineWidthUnproven),
+            (StateInput { samples: None, ..state_input() }, Refusal::SampleCountUnread),
+            (StateInput { samples: Some([0, 2, 0x0602_0000, 1]), ..state_input() }, Refusal::SampleCountUnsupported),
+            (StateInput { depth: Some([0x8000_0187, 0x2000_0181]), ..state_input() }, Refusal::SampleCountDiffers),
+            (StateInput { mode: input.mode | 1 << 11, ..state_input() }, Refusal::DepthBiasUnproven),
+            (StateInput { mode: input.mode | 1 << 12, ..state_input() }, Refusal::DepthBiasUnproven),
+            (StateInput { controls: [0x0070_0367, 0], ..state_input() }, Refusal::StencilRefmaskUnread),
+            (StateInput { controls: [0x0070_07ef, 0], ..state_input() }, Refusal::DepthBoundsEnabled),
+            (StateInput { streamout_inactive: false, ..state_input() }, Refusal::StreamoutUnproven),
+            (StateInput { clear_free: false, ..state_input() }, Refusal::ClearIntentUnread),
+            (StateInput { db_render: Some(1), ..state_input() }, Refusal::ClearSubstitution),
+        ] {
+            assert_eq!(checked_state(&fixture).err(), Some(reason));
         }
-        assert_eq!(run_state_with(&walk, &run, false, |_| GameFixed { depth_clip: None, ..PROVEN }).err(), Some(Refusal::ClipUnavailable));
+        let width = StateInput { line_word: Some(LINE_WIDTH_RESET), ..line };
+        let table = state_table(&width);
+        let result = width.checked(&mut |key| table.iter().find(|(word, _)| *word == key)
+            .map(|(_, value)| if key == Register(Ctx, 0x282) { value | (1 << 31) } else { *value }), &mut [0; 2]);
+        assert_eq!(result.err(), Some(Refusal::LineWidthDiffers));
     }
 
     #[test]
-    fn c2w_27_the_game_values_come_from_the_census_and_the_named_rows_never_from_the_old_draw() {
-        use crate::gpu::native_pass::setters::{Field, Summary};
-        // No census (nothing recorded it yet): only the host constant row is a value; no console default is.
-        let none = game_fixed(Summary::default(), false);
-        assert_eq!(none, GameFixed { alpha_to_one: Some(false), depth_bounds_off: true, ..Default::default() });
-        // A census that proves the game never writes them: the console defaults of D101. The depth clip row is unreadable.
-        let proven = game_fixed(Summary::fixture(None), false);
-        assert_eq!(proven, GameFixed { depth_clip: None, ..PROVEN });
-        // One field's setter seen: that field alone is unproven.
-        assert_eq!(game_fixed(Summary::fixture(Some(Field::SampleMask)), false).sample_mask, None);
-        assert_eq!(game_fixed(Summary::fixture(Some(Field::SampleMask)), false).alpha_to_coverage, Some(false));
-        assert_eq!(game_fixed(Summary::fixture(Some(Field::LogicOp)), false).logic_rop, None);
-        assert!(!game_fixed(Summary::fixture(None), true).depth_bounds_off);
-        // With a proving census and the depth clip still unreadable, the State is refused by that name (not filled in).
-        let gate = StateGate { tunes_active: false, census: Summary::fixture(None) };
-        assert_eq!(run_state(&state_walk(), &state_run(), &gate).err(), Some(Refusal::ClipUnavailable));
-        assert_eq!(run_state(&state_walk(), &state_run(), &StateGate::default()).err(), Some(Refusal::ClipUnavailable));
+    fn c2w_34_only_uses_the_raw_word_with_the_same_sealed_constructor() {
+        let raster = RasterValue { mode: 0x40, cull: 1, bias: [0; 2] };
+        let part = PassSlot { bind_rva: SPOT, valid: 1, depth: 1, extent: [1024, 768], ..Default::default() };
+        let mut evidence = OpenEvidence { bind: None, raster_words: [Some(0x0100_0249); 3], depth_words: None };
+        let walk = Walk { caller_rva: SPOT, values: OpenValues {
+            pass: Ok(part), raster: [Ok(raster); 3],
+            polygon: Ok(0), preset: Ok([0; 32]), ..Default::default()
+        }, ..Default::default() };
+        let run = Run { raster: Ok(raster), ..Default::default() };
+        let input = StateInput::from_run(&walk, &run, 0x1000, &evidence, false, None).ok().unwrap();
+        assert!(input.line_reset);
+        assert_eq!(input.mode, 0x0100_0249);
+        assert!(input.clip.is_none() && input.samples.is_none() && input.depth.is_none());
+        assert_eq!(StateInput::from_run(&walk, &run, 0x1000, &evidence, true, None).err(), Some(Refusal::DiagTune));
+        evidence.raster_words[2] = Some(0x0104_0249);
+        assert_eq!(StateInput::from_run(&walk, &run, 0x1000, &evidence, false, None).err(), Some(Refusal::RasterModeUnread));
     }
 
     #[test]
-    fn c2w_27_the_witnesses_only_refuse_and_count_each_read_and_the_first_difference() {
-        use crate::gpu::cp::Space::{Ctx, Uc};
-        let run = built();
-        let before = run.state.clone();
-        let table = live_table(&run);
-        let (outcome, tally) = hold_over(&run, &table);
-        // The primitive type, the mode, the clip word, the viewport transform and its six words, both controls.
-        assert_eq!((outcome, tally), (Ok(()), [12, 0]));
-        // Each live word poisoned in turn refuses by its name, and the State never changes.
-        for (space, index, reason) in [(Uc, 0x242, Refusal::RasterWitness), (Ctx, 0x205, Refusal::RasterWitness), (Ctx, 0x204, Refusal::DepthClip),
-            (Ctx, 0x206, Refusal::Viewport), (Ctx, 0x10F, Refusal::Viewport), (Ctx, 0x114, Refusal::Viewport),
-            (Ctx, 0x200, Refusal::PresetUnavailable), (Ctx, 0x10B, Refusal::PresetUnavailable)]
-        {
-            let poisoned: Vec<_> = table.iter().map(|&(s, i, word)| (s, i, if (s, i) == (space, index) { POISON } else { word })).collect();
-            let (outcome, tally) = hold_over(&run, &poisoned);
-            assert_eq!(outcome, Err(reason), "{index:#x}");
-            assert_eq!(tally[1], 1, "{index:#x}");
-            assert!(tally[0] >= 1 && tally[0] <= 12);
-        }
-        // The kill bit of the clip word.
-        let killed: Vec<_> = table.iter().map(|&(s, i, word)| (s, i, if i == 0x204 { word | 1 << 22 } else { word })).collect();
-        assert_eq!(hold_over(&run, &killed).0, Err(Refusal::DepthClip));
-        assert_eq!(run.state, before);
-    }
-
-    #[test]
-    fn c2w_27_a_part_with_a_run_that_has_no_state_refuses_by_name_before_the_claim() {
-        defer::claim(CBS.map(ash::vk::CommandBuffer::from_raw));
+    fn c2w_34_a_part_without_checked_state_refuses_before_the_rendering_claim() {
         let mut port = Rec::new();
         let mut local = Local::new();
         local.sh = vec![[None, None]; 2];
         local.runs = vec![sealed(0)];
-        local.states = vec![Err(Refusal::DiagTune)];
+        local.states = vec![Ok(PendingState::Sources(state_input()))];
         let globals = port.globals;
-        let opened = local.claim_part(&mut port, TAG, FAMILY, 0..2, Box::new(Fake::new(false, Default::default())), globals, [true, false], true);
-        assert!(matches!(opened, Open::Refused(Refusal::DiagTune)));
+        let opened = local.claim_part(&mut port, TAG, FAMILY, 0..2, Box::new(Fake::new(false, Default::default())), globals, [true, false], true, || Ok(()));
+        assert!(matches!(opened, Open::Refused(Refusal::WitnessAbsent)));
         assert_eq!(port.count("claim_rendering"), 0);
-        // A state a live register differs from refuses the same way, counted.
-        let run = built();
-        local.states = vec![Ok(run)];
-        let table = { let run = local.states[0].as_ref().ok().unwrap(); live_table(run) };
-        port.table = table.iter().map(|&(s, i, word)| (s, i, if i == 0x10F { POISON } else { word })).collect();
-        let opened = local.claim_part(&mut port, TAG, FAMILY, 0..2, Box::new(Fake::new(false, Default::default())), globals, [true, false], true);
-        assert!(matches!(opened, Open::Refused(Refusal::Viewport)));
-        assert_eq!(port.count("claim_rendering"), 0);
+        assert_eq!(local.room[ROOM_WITNESS_READS], 3);
+        assert_eq!(local.room[ROOM_WITNESS_DIFFERS], 0);
+        assert_eq!(local.first_state_fault, witness_fault(0, Register(Uc, 0x242), Refusal::PrimitiveTypeUnread));
+        assert_eq!(local.first_word_fault, witness_fault(2, Register(Uc, 0x242), Refusal::WitnessAbsent));
+        assert_counted_open_refusal(&mut local, Refusal::WitnessAbsent);
+
+        let first = state_input();
+        let next = StateInput { boundary: 0x2000, ..state_input() };
+        port.state_words.extend(state_table(&first).into_iter().map(|(key, value)| (first.boundary, key, value)));
+        port.state_words.extend(state_table(&next).into_iter().map(|(key, value)| {
+            (next.boundary, key, if key == Register(Ctx, 0x205) { value ^ 1 << 18 } else { value })
+        }));
+        let mut local = Local::new();
+        local.states = vec![Ok(PendingState::Sources(first)), Ok(PendingState::Sources(next))];
+        assert_eq!(local.hold_states(&mut port), Err(Refusal::RasterWitness));
+        assert!(matches!(local.states[0], Ok(PendingState::Checked(_))));
         assert_eq!(local.room[ROOM_WITNESS_DIFFERS], 1);
-        // Held, the part opens, with every read counted in the room census.
-        let reads = local.room[ROOM_WITNESS_READS];
-        port.table = table;
-        let opened = local.claim_part(&mut port, TAG, FAMILY, 0..2, Box::new(Fake::new(false, Default::default())), globals, [true, false], true);
-        assert!(matches!(opened, Open::Opened));
-        assert_eq!(port.count("claim_rendering"), 1);
-        assert_eq!(local.room[ROOM_WITNESS_READS], reads + 2 + 12);
-        assert_eq!(local.room[ROOM_WITNESS_DIFFERS], 1);
-        let _ = defer::release();
+        let score = c3::Score::new(1, c3::Mode::Native);
+        score.fold(&mut local);
+        let mut out = String::new();
+        render(&mut out, "N", Some(6), 32, 1.0, Some(&score));
+        assert_eq!(row(&out, "NPASS C2W_STATE_REFUSE "),
+            "NPASS C2W_STATE_REFUSE label=N reason=raster_witness_differs field=ctx:0x205");
     }
 
     #[test]
@@ -2611,7 +4116,7 @@ mod tests {
         let (local, _) = open(3, &mut port, false);
         assert!(local.states.is_empty());
         // The only register reads are the plan's own root witnesses (two runs, two registers each), as before.
-        assert_eq!(port.reg_reads, [0x90, 0x91, 0x90, 0x91]);
+        assert_eq!(*port.reg_reads.borrow(), [0x90, 0x91, 0x90, 0x91]);
         assert_eq!(local.room[ROOM_WITNESS_READS], 4);
         assert_eq!(local.room[ROOM_WITNESS_DIFFERS], 0);
         assert_eq!(port.count("claim_rendering"), 1);
@@ -2623,6 +4128,917 @@ mod tests {
         let _ = defer::release();
     }
 
+    // ---- C2W.30: P3's sizing of a part from the seal's record --------------------------------------------------------------------
+
+    fn header(hash: u64) -> PacketHeader {
+        PacketHeader {
+            entry: 0x1000 + hash, root_user: 0, pair_count: 0, pairs_matched: 0, hash, complete: true, instance: Some(0), wave: Some(32),
+            inputs: None, colors: None, early: None, user_end_plus_one: std::num::NonZeroU8::new(1),
+        }
+    }
+
+    fn run_of(vs: Option<u64>, ps: Option<u64>) -> Run {
+        Run { stages: [Ok(vs.map(header)), Ok(ps.map(header))], ..Default::default() }
+    }
+
+    fn stage(descriptors: u16, dwords: u16, user_mask: u32) -> lowering::LoweredStage {
+        lowering::LoweredStage {
+            code_hash: 1, dwords, sgpr_pc: 0, sgpr_binding: 0, user_count: 3, user_mask, words: Box::default(), pointers: Box::default(),
+            resources: Box::default(), descriptors, write_slots: Some(0), bound_slots: Some(0), base_instance: None,
+            stores: Some(StoreKinds(0)), sgpr_words: Box::default(), reads: 0,
+        }
+    }
+
+    fn fixture_writes(vertex: u64, pixel: u64) -> lowering::PairWrites {
+        lowering::PairWrites { write_bits: [vertex, pixel, 0, 0, 0, 0], no_address_stores: [true; 2] }
+    }
+
+    /// A pair of three descriptors (the SGPR descriptor and two bindings) and 31 dwords in its vertex stage, and two descriptors and
+    /// 9 dwords in its pixel stage.
+    fn lowered() -> lowering::Lowered {
+        lowering::Lowered {
+            vertex: stage(3, 31, 0b011), pixel: Some((stage(2, 9, 0), 0x40)), writes_resource: false,
+            writes: Some(fixture_writes(0, 0)),
+        }
+    }
+
+    fn receipt(slot: u16, version: u16) -> StageReceipt {
+        StageReceipt { address_slot: slot, version_index: std::num::NonZeroU16::new(version).unwrap() }
+    }
+
+    fn pair(vs: u64, ps: Option<u64>) -> store_client::SealedPair {
+        store_client::SealedPair {
+            handle: vs as u16, vs: receipt(vs as u16, 1), ps: ps.map(|ps| receipt(ps as u16, 2)), ps_word: 0x40,
+        }
+    }
+
+    /// `seal_need_with` over `runs` with every pair resolving to `lowered()`; the number of resolves.
+    fn seal_of(runs: &[Run], lowered: &lowering::Lowered) -> (SealNeed, usize) {
+        let mut out = SealNeed::NONE;
+        let mut calls = 0;
+        seal_need_with(&mut out, runs.iter(), &mut |vs, ps| {
+            calls += 1;
+            Ok((pair(vs.hash, ps.map(|ps| ps.hash)), lowered))
+        });
+        (out, calls)
+    }
+
+    #[test]
+    fn seal_need_sums_runs_and_splits_segments() {
+        let low = lowered();
+        // Three runs of one pair: one resolve, one segment, D = 3 * (3 + 2), SGPR = 3 * (31 + 9).
+        let a = run_of(Some(1), Some(2));
+        let (need, calls) = seal_of(&[a, a, a], &low);
+        assert_eq!((need.status, calls, need.count), (Ok(()), 1, 1));
+        assert_eq!((need.runs, need.descriptors, need.sgpr_dwords), (3, 15, 120));
+        assert_eq!(need.segments[0].map(|segment| segment.first_run), Some(0));
+        assert!(need.segments[1].is_none());
+        // A pair that returns after another is a new segment each time (the last run's pair only is remembered).
+        let b = run_of(Some(3), None);
+        let (need, calls) = seal_of(&[a, b, a], &low);
+        assert_eq!((need.status, calls, need.count), (Ok(()), 3, 3));
+        assert_eq!([0, 1, 2].map(|i| need.segments[i].unwrap().first_run), [0, 1, 2]);
+        // A different pixel stage with the same vertex stage is a different pair.
+        let (need, calls) = seal_of(&[run_of(Some(1), Some(2)), run_of(Some(1), Some(4))], &low);
+        assert_eq!((need.status, calls), (Ok(()), 2));
+        // Four segments fit, a fifth is `pair_ways_full` and is not resolved.
+        let runs: Vec<Run> = (1..=5).map(|vs| run_of(Some(vs), Some(9))).collect();
+        let (need, calls) = seal_of(&runs[..4], &low);
+        assert_eq!((need.status, calls, need.count), (Ok(()), 4, 4));
+        let (need, calls) = seal_of(&runs, &low);
+        assert_eq!((need.status, calls), (Err(Refusal::PairWaysFull), 4));
+        // An unread VS header is `store_unformed`, and no run after it is read or resolved.
+        let unread = Run { stages: [Err(Gap::Read), Ok(None)], ..Default::default() };
+        let (need, calls) = seal_of(&[a, unread, b], &low);
+        assert_eq!((need.status, calls), (Err(Refusal::StoreUnformed), 1));
+        // An absent VS and an unread PS are too.
+        let no_vs = run_of(None, Some(2));
+        let bad_ps = Run { stages: [Ok(Some(header(1))), Err(Gap::Read)], ..Default::default() };
+        let (need, calls) = seal_of(&[no_vs], &low);
+        assert_eq!((need.status, calls), (Err(Refusal::StoreUnformed), 0));
+        assert_eq!(seal_of(&[bad_ps], &low).0.status, Err(Refusal::StoreUnformed));
+        // A walk with no run has nothing to size.
+        assert_eq!(seal_of(&[], &low).0.status, Err(Refusal::StoreUnformed));
+        // The resolve's own refusal stops the walk by name.
+        let mut out = SealNeed::NONE;
+        seal_need_with(&mut out, [a, b].iter(), &mut |_, _| Err(Refusal::StoreMiss));
+        assert_eq!(out.status, Err(Refusal::StoreMiss));
+    }
+
+    #[test]
+    fn need_refuses_by_name_in_order() {
+        let low = lowered();
+        let a = run_of(Some(1), Some(2));
+        let heads = |receipt: StageReceipt| Some(receipt.version_index.get());
+        // NONE (unarmed, legacy, store off): the room is unknown.
+        assert_eq!(need_with(&SealNeed::NONE, &heads), Err(Refusal::RoomUnknownP3));
+        // A refused seal refuses by the seal's own reason, before any head is read.
+        let mut refused = seal_of(&[a], &low).0;
+        refused.status = Err(Refusal::StoreMiss);
+        assert_eq!(need_with(&refused, &|_| panic!("head read")), Err(Refusal::StoreMiss));
+        // A good seal: three run openers, each with state and five descriptors.
+        let good = seal_of(&[a, a, a], &low).0;
+        let need = need_with(&good, &heads).unwrap();
+        assert_eq!(need, Need { words: part::words_known(0) + 3 * (lowering::run_words(3, 5) + lowering::STATE_WORDS_MAX), sgpr_dwords: 120 });
+        // The SGPR cap is the walk's ring: exactly the cap passes, one dword more is `sgpr_room_short`, before any head is read.
+        let cap = (ring::RING_BYTES / 4) as u32;
+        let mut big = good;
+        big.sgpr_dwords = cap;
+        assert!(need_with(&big, &heads).is_ok());
+        big.sgpr_dwords = cap + 1;
+        assert_eq!(need_with(&big, &|_| panic!("head read")), Err(Refusal::SgprRoomShort));
+        // A receipt head that moved: the pair's headers changed.
+        assert_eq!(need_with(&good, &|receipt| Some(receipt.version_index.get() - 1)), Err(Refusal::HeaderChanged));
+        assert_eq!(need_with(&good, &|_| None), Err(Refusal::HeaderChanged));
+        // Only the pixel head moved: still refused.
+        assert_eq!(need_with(&good, &|receipt| Some(receipt.version_index.get() - u16::from(receipt.version_index.get() == 2))),
+            Err(Refusal::HeaderChanged));
+        // A count too large for the word arithmetic must keep the need out of the arena.
+        assert_eq!(need_words(usize::MAX, u32::MAX), usize::MAX);
+    }
+
+    #[test]
+    fn need_covers_state_and_binding_for_many_single_member_runs() {
+        let runs = 64;
+        let run = run_of(Some(1), Some(2));
+        let seal = seal_of(&[run; 64], &lowered()).0;
+        assert_eq!(seal.runs as usize, runs);
+        // Even two bind slots can overrun the old allowance. The new bound covers all
+        // three slots that DeferSink can bind and all five state words for each opener.
+        let old = part::words_known(runs) + runs * 5 * lowering::DESCRIPTOR_WORDS;
+        assert!(old < runs * (lowering::run_words(2, 5) + lowering::STATE_WORDS_MAX));
+        let need = need_with(&seal, &heads_ok).unwrap();
+        assert_eq!(need.words, part::words_known(0) + runs * (5 + 5 * 11 + 1 + 5));
+        let plan = P3Plan::from_parts(0, runs, &seal, need, Vec::new(), OK);
+        assert_eq!(plan.words_left(runs), need.words);
+        assert_eq!(plan.words_left(runs - 1), need.words - (5 + 1 + 5));
+        assert_eq!(plan.words_left(0), 0);
+        assert!(with_emit(&PartGate::Off, P7_EMIT, |_| panic!("emit unavailable")).is_none());
+    }
+
+    #[test]
+    fn room_rows_count_the_need_and_stay_unavailable_without_one() {
+        let score = c3::Score::new(1, c3::Mode::Native);
+        let mut local = Local::new();
+        // No sealed record: the room is unknown, outside a game unheld, and the rows read as before C2W.30.
+        assert_eq!(need_with(&SealNeed::NONE, &|_| None), Err(Refusal::RoomUnknownP3));
+        assert_eq!(local.room_decision(3, NO_NEED), Refusal::Unheld);
+        score.fold(&local);
+        let mut out = String::new();
+        render(&mut out, "N", Some(6), 32, 1.0, Some(&score));
+        assert!(row(&out, "NPASS C2W_ROOM ").contains(" words_need=unavailable:p3_plan "));
+        assert_eq!(row(&out, "NPASS C2W_NEED "),
+            "NPASS C2W_NEED label=N view=6 seal_walks=0 seal_ok=0 seal_ns=0 need_known=0 fits=0 need_refused=0 words_need_max=0 sgpr_need_max=0 seal_ns_per_walk=0");
+        // A known need: counted with its largest words and dwords, a fit and a refused need apart.
+        let mut local = Local::new();
+        let need = |words, sgpr_dwords| Ok(Need { words, sgpr_dwords });
+        assert_eq!(local.room_decision(3, need(500, 40)), Refusal::Unheld);
+        local.note_room(Err(Refusal::EmitMissing), 3);
+        local.note_room(Err(Refusal::EmitMissing), 4);
+        local.note_room(Err(Refusal::StoreMiss), 5);
+        local.note_need(need(900, 7));
+        local.note_need(Err(Refusal::StoreMiss));
+        let score = c3::Score::new(1, c3::Mode::Native);
+        score.fold(&local);
+        out.clear();
+        render(&mut out, "N", Some(6), 32, 1.0, Some(&score));
+        assert!(row(&out, "NPASS C2W_ROOM ").contains(" unheld=1 room_short=0 room_unknown_p3=0 "));
+        assert!(row(&out, "NPASS C2W_ROOM ").contains(" words_need=900 "));
+        assert_eq!(row(&out, "NPASS C2W_NEED "),
+            "NPASS C2W_NEED label=N view=6 seal_walks=0 seal_ok=0 seal_ns=0 need_known=2 fits=2 need_refused=1 words_need_max=900 sgpr_need_max=40 seal_ns_per_walk=0");
+    }
+
+    #[test]
+    fn c2w35_preflight_reads_every_word_against_the_seal() {
+        let expected = [0xc001_6900, 0x200, 0, 0xc000_2f00, 3u32];
+        let check = |changed: Option<(usize, u32)>, unread: bool| {
+            let mut current = expected;
+            if let Some((index, value)) = changed { current[index] = value; }
+            let read = |at: u64, bytes: &mut [u8]| {
+                if unread || at != 0x1000 || bytes.len() != current.len() * 4 { return None; }
+                for (out, word) in bytes.chunks_exact_mut(4).zip(current) { out.copy_from_slice(&word.to_le_bytes()); }
+                Some(())
+            };
+            compare_span_words(&Memory::fixture(&read), 0x1000, &expected)
+        };
+        assert_eq!(check(None, false), Ok(()));
+        assert_eq!(check(Some((2, 1)), false), Err(Refusal::SpanStateDiffers));
+        assert_eq!(check(Some((1, 0x10200)), false), Err(Refusal::SpanStateDiffers));
+        assert_eq!(check(None, true), Err(Refusal::SpanStateUnread));
+    }
+
+    #[test]
+    fn c2w35_counts_absent_equal_and_different_reads_once() {
+        let mut tally = [0; 2];
+        let mut attempts = 0;
+        for (value, expected) in [(None, WordComparison::Absent), (Some(0), WordComparison::Equal), (Some(1), WordComparison::Different(1))] {
+            let seen = compare_word(0, || { attempts += 1; value }, &mut tally);
+            assert!(seen == expected);
+        }
+        assert_eq!(attempts, 3);
+        assert_eq!(tally, [3, 1]);
+    }
+
+    #[test]
+    fn c2w_36_gates_both_constructors_and_keeps_the_live_emitter_lazy() {
+        use crate::gpu::native_pass::direct::store::{kinds::{GLOBAL_VADDR, VERSION}, startup::P7_STORE_MAGIC};
+
+        let pool = Pool::new();
+        let walk = Walk::default();
+        let part = Part { tag: TAG, walk: &walk, view: pool.view(&walk), ordinals: 0..1 };
+        let seal = p3_seal(&[(0, 0, None)]);
+        let record = SealRecord {
+            need: seal,
+            packets: span::PacketSeal::new(generation(&walk), 0, 4, vec![2 << 30]).map(Arc::new),
+            ..SealRecord::default()
+        };
+        let need = Need { words: 6, sgpr_dwords: 2 };
+        let emit: WrapEmit = |plan| Box::new(P3Fake::new(plan));
+        let clean = NativeStore::p7_fixture_lowering(0, VERSION);
+        let accepted = NativeStore::p7_fixture(true, P7_STORE_MAGIC, vec![Ok(clean.clone())]);
+        let broken = NativeStore::p7_fixture(false, P7_STORE_MAGIC, vec![Ok(clean.clone())]);
+        let outdated = [b"DSA7B001", b"DSA7B002", b"DSA7B003", b"DSA7B004"]
+            .map(|magic| NativeStore::p7_fixture(true, magic, vec![Ok(clean.clone())]));
+        let old_facts = NativeStore::p7_fixture_lowering(0, VERSION + 1);
+        let unfounded = NativeStore::p7_fixture(true, P7_STORE_MAGIC, vec![Ok(old_facts.clone())]);
+        let mut slots_only = NativeStore::p7_fixture_lowering(GLOBAL_VADDR, VERSION);
+        slots_only.vertex.write_slots = Some(0);
+        slots_only.writes_resource = false;
+        let slots_only = NativeStore::p7_fixture(true, P7_STORE_MAGIC, vec![Ok(slots_only)]);
+        let mixed = NativeStore::p7_fixture(true, P7_STORE_MAGIC, vec![Ok(old_facts), Ok(NativeStore::p7_fixture_lowering(0, VERSION))]);
+        let gate = |store, record: &SealRecord| part_gate(&part, Some(Ok(())),
+            || store_gate(store, |store| seal_gate(store, record, &walk)));
+
+        let allowed = gate(Some(&accepted), &record);
+        assert!(matches!(allowed, PartGate::Allowed(..)));
+        assert!(plan_for(&allowed, &seal, need, Some(emit)).is_some());
+        let mut builds = 0;
+        assert!(with_emit(&allowed, Some(emit), |part| {
+            builds += 1;
+            P3Plan::new(part, &seal, need)
+        }).is_some());
+        assert_eq!(builds, 1);
+        assert!(plan_for(&allowed, &seal, need, P7_EMIT).is_none());
+        assert!(with_emit(&allowed, P7_EMIT, |_| panic!("missing emitter built P3")).is_none());
+
+        let failed_need = |need| SealRecord { need: SealNeed { status: Err(Refusal::StoreMiss), ..need }, ..record.clone() };
+        let cases = [
+            (gate(None, &record), GateRefusal::StoreAbsent),
+            (gate(Some(&broken), &record), GateRefusal::StoreIncompatible),
+            (gate(Some(&unfounded), &record), GateRefusal::P3a19Missing),
+            (gate(Some(&slots_only), &record), GateRefusal::P3a19Missing),
+            (gate(Some(&mixed), &record), GateRefusal::P3a19Missing),
+            (gate(Some(&accepted), &failed_need(SealNeed::NONE)), GateRefusal::SealUnavailable),
+            (gate(Some(&accepted), &failed_need(seal)), GateRefusal::SealUnavailable),
+            (gate(Some(&accepted), &SealRecord::default()), GateRefusal::SealUnavailable),
+        ];
+        for (gate, reason) in cases {
+            assert!(matches!(gate, PartGate::Refused(found) if found == reason));
+            assert!(plan_for(&gate, &seal, need, Some(emit)).is_none());
+            assert!(with_emit(&gate, Some(emit), |_| panic!("refused gate built P3")).is_none());
+        }
+        for store in &outdated {
+            assert!(matches!(gate(Some(store), &record), PartGate::Refused(GateRefusal::StoreIncompatible)));
+        }
+        let off = part_gate(&part, None, || panic!("off gate read store"));
+        assert!(plan_for(&off, &seal, need, Some(emit)).is_none());
+        assert!(with_emit(&off, Some(emit), |_| panic!("off gate built P3")).is_none());
+    }
+
+    #[test]
+    fn c2w_36_address_store_with_no_binding_bits_is_refused_before_open() {
+        use crate::gpu::native_pass::direct::store::{kinds::{GLOBAL_VADDR, VERSION}, startup::P7_STORE_MAGIC};
+
+        fn lowered(handle: u16) -> Option<Result<&'static lowering::Lowered, Refusal>> {
+            static PAIRS: OnceLock<[lowering::Lowered; 2]> = OnceLock::new();
+            PAIRS.get_or_init(|| [0, GLOBAL_VADDR].map(|mask| NativeStore::p7_fixture_lowering(mask, VERSION)))
+                .get(usize::from(handle)).map(Ok)
+        }
+
+        let store = NativeStore::p7_fixture(true, P7_STORE_MAGIC, (0..2).map(|handle| lowered(handle).unwrap().cloned()).collect());
+        let pool = Pool::new();
+        let walk = Walk::default();
+        let part = Part { tag: TAG, walk: &walk, view: pool.view(&walk), ordinals: 0..1 };
+        let src = Source { lowered, ..OK };
+        for handle in 0..2 {
+            let writes = handle != 0;
+            let pair = lowered(handle).unwrap().unwrap();
+            let facts = pair.writes.unwrap();
+            assert_eq!(facts.write_bits, [0; lowering::WRITE_STAGES]);
+            assert_eq!(facts.no_address_stores, [!writes, true]);
+            let seal = p3_seal(&[(0, handle, None)]);
+            let gate = part_gate(&part, Some(Ok(())), || store_gate(Some(&store), |store| {
+                store.p7_compatible_handle(handle).then_some(()).ok_or(GateRefusal::P3a19Missing)
+            }));
+            let emit: WrapEmit = |plan| Box::new(P3Fake::new(plan));
+            let plan = with_emit(&gate, Some(emit), |_| p3_plan(0, 1, &seal, 6, src)).unwrap();
+            assert_eq!(plan.writes_resource(), writes);
+            if writes {
+                let mut local = Local::new();
+                let result = local.claim_part(&mut Never, TAG, FAMILY, 0..1, plan, ShGlobals::default(), [true, false], true, || Ok(()));
+                assert!(matches!(result, Open::Refused(Refusal::StageWrites)));
+                assert_counted_open_refusal(&mut local, Refusal::StageWrites);
+            }
+        }
+    }
+
+    #[test]
+    fn c2w_36_gate_fold_counts_the_first_routing_refusal_once() {
+        let score = c3::Score::new(1, c3::Mode::Native);
+        let mut local = Local::new();
+        let pool = Pool::new();
+        let walk = Walk::default();
+        let part = Part { tag: TAG, walk: &walk, view: pool.view(&walk), ordinals: 0..1 };
+        let hint = DrawHint { slot: TAG.slot, serial: TAG.serial, member: 0, epoch: 1, owner: 0, handle: 0 };
+        let early = old_gate(seal_route(c3::Mode::ForcedOld, true)).unwrap();
+        assert_eq!(early, GateRefusal::ForcedOld);
+        assert_eq!(old_gate(seal_route(c3::Mode::Native, true)), Some(GateRefusal::Legacy));
+        let fault = old_gate(seal_route(c3::Mode::DepthWritesOff, false));
+        assert_eq!(gate_route(fault, true, false, true), Ok(()));
+        assert_eq!(gate_route(Some(early), false, true, false), Err(GateRefusal::ForcedOld));
+        assert_eq!(gate_route(Some(GateRefusal::Legacy), false, true, false), Err(GateRefusal::Legacy));
+        assert_eq!(gate_route(None, false, true, false), Err(GateRefusal::MainCp));
+        assert_eq!(gate_route(None, true, true, false), Err(GateRefusal::ComparisonOnly));
+        assert_eq!(gate_route(None, true, false, false), Err(GateRefusal::SealUnavailable));
+        for member in 0..2 {
+            if !local.note_existing(DrawHint { member, ..hint }) {
+                let gate = part_gate(&part, Some(Err(early)), || panic!("old route read store"));
+                local.note_gate(&gate);
+                local.decision = Some((TAG, member, None, false));
+            }
+        }
+        score.fold(&local);
+        let mut out = String::new();
+        score.opening.render_gate(&mut out, "U", Some(6));
+        assert_eq!(row(&out, "NPASS C2W_GATE "), "NPASS C2W_GATE label=U view=6 requested=1 allowed=0 blocked=1");
+        let expected: Vec<_> = GateRefusal::NAMES.into_iter().enumerate().map(|(i, reason)|
+            format!("NPASS C2W_GATE_REFUSE label=U view=6 reason={reason} parts={}", usize::from(i == 0))).collect();
+        assert_eq!(out.lines().skip(1).collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    fn off_rows_match_c2w_32() {
+        let mut out = String::new();
+        for (label, mode) in [("N", c3::Mode::Native), ("F", c3::Mode::DepthWritesOff)] {
+            let score = c3::Score::new(1, mode);
+            render(&mut out, label, Some(6), 32, 1.0, Some(&score));
+            score.opening.c3_refusals(&mut out, label);
+        }
+        let mut old_rows = String::new();
+        let mut new_rows = 0;
+        let mut packet_rows = 0;
+        let mut gate_rows = 0;
+        for line in out.lines() {
+            if ["NPASS C2W_OPEN ", "NPASS C2W_OPEN_REFUSE ", "NPASS C2W_HOLD "].iter().any(|prefix| line.starts_with(prefix)) {
+                continue;
+            }
+            if line.starts_with("NPASS C2W_GATE ") || line.starts_with("NPASS C2W_GATE_REFUSE ") {
+                assert!(line.ends_with("requested=0 allowed=0 blocked=0") || line.ends_with(" parts=0"));
+                gate_rows += 1;
+                continue;
+            }
+            if line.starts_with("NPASS C2W_PACKET_REFUSE ") {
+                assert!(line.ends_with(" parts=0 members_old=0"));
+                packet_rows += 1;
+                continue;
+            }
+            if line.starts_with("NPASS C2_REFUSE ") && C2W_35_REFUSALS.iter().chain(C2W_38_REFUSALS).chain(C2W_B5_REFUSALS).any(|reason| line.contains(&format!(" reason={} ", reason.name()))) {
+                assert!(line.ends_with(" parts=0 members=0 start_parts=0 start_members=0 first_rva=0x0"));
+                new_rows += 1;
+                continue;
+            }
+            if line.starts_with("NPASS C2_REFUSE ") && line.contains(" reason=cpu_args_unproven ") { continue; }
+            if line.starts_with("NPASS C2_REFUSE ") && line.contains(" field=") {
+                let reason = c2w_34_refusals().iter().find(|reason| line.contains(&format!(" reason={} ", reason.name()))).unwrap();
+                assert!(line.ends_with(&format!("parts=0 members=0 start_parts=0 start_members=0 first_rva=0x0 field={}", state_refusal_field(*reason).unwrap())));
+                new_rows += 1;
+                continue;
+            }
+            let line = if line.starts_with("NPASS C2W_NEED ") {
+                line.strip_suffix(" seal_ns_per_walk=0").unwrap()
+            } else { line };
+            old_rows.push_str(line);
+            old_rows.push('\n');
+        }
+        // FNV-1a of the same two rendered windows at ec84e775.
+        let hash = old_rows.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+        });
+        assert_eq!(hash, 0x3db27b9b661dc0cd);
+        assert_eq!(new_rows, 2 * (c2w_34_refusals().len() + C2W_35_REFUSALS.len() + C2W_38_REFUSALS.len() + C2W_B5_REFUSALS.len()));
+        assert_eq!(packet_rows, 4);
+        assert_eq!(gate_rows, 2 * (GateRefusal::NAMES.len() + 1));
+    }
+
+    #[test]
+    fn need_row_reports_seal_average_in_both_modes() {
+        for label in ["N", "F"] {
+            let mut out = String::new();
+            Totals::new().render_need(&mut out, label, Some(6), 10_000_000, [4, 3, 42]);
+            assert_eq!(out, format!("NPASS C2W_NEED label={label} view=6 seal_walks=4 seal_ok=3 seal_ns=4200 need_known=0 fits=0 need_refused=0 words_need_max=0 sgpr_need_max=0 seal_ns_per_walk=1050\n"));
+        }
+    }
+
+    #[test]
+    fn part_writes_equals_from_preset() {
+        let preset = |dctl: u32, sctl: u32| {
+            let mut bytes = [0u8; 32];
+            bytes[4..8].copy_from_slice(&dctl.to_le_bytes());
+            bytes[12..16].copy_from_slice(&sctl.to_le_bytes());
+            bytes
+        };
+        for dctl in [0u32, 1, 2, 3, 6, 7, 0x2, 0x0070_07e7, 0x0000_0016, 0x0000_0006] {
+            for sctl in [0u32, 0x0001_0101, 0x00ff_ffff] {
+                let walk = Walk { values: OpenValues { preset: Ok(preset(dctl, sctl)), ..Default::default() }, ..Default::default() };
+                let want = PresetWrites::from_preset(&preset(dctl, sctl)).map(|writes| [writes.z_write, writes.s_write]).ok_or(Refusal::PresetUnavailable);
+                assert_eq!(part_writes(&walk, c3::Mode::Native), want, "{dctl:#x} {sctl:#x}");
+                // The old arm of the same decode: the preset's marks (`z_enable && z_write_bit`, `stencil_enable`).
+                if let Ok(decoded) = crate::gpu::native_pass::direct::preset::decode_depth_stencil(&preset(dctl, sctl)) {
+                    assert_eq!(want, Ok([decoded.z_enable && decoded.z_write_bit, decoded.stencil_enable]));
+                }
+                // Mode F is the claim's alone: no writes.
+                assert_eq!(part_writes(&walk, c3::Mode::DepthWritesOff), Ok([false; 2]));
+            }
+        }
+        let unread = Walk::default();
+        assert_eq!(part_writes(&unread, c3::Mode::Native), Err(Refusal::PresetUnavailable));
+        assert_eq!(part_writes(&unread, c3::Mode::DepthWritesOff), Ok([false; 2]));
+        let unmapped = Walk { values: OpenValues { preset: Ok(preset(1, 2)), ..Default::default() }, ..Default::default() };
+        assert_eq!(PresetWrites::from_preset(&preset(1, 2)), None);
+        assert_eq!(part_writes(&unmapped, c3::Mode::Native), Err(Refusal::PresetUnavailable));
+        let member = ShMember { record: [10, 4, 0, 0, 0], rec_addr: 0x10_0000_1000, index: (0x10_0000_2000, 100, 16), inst_loc: 0x90 };
+        let mut local = Local::new();
+        let mut port = Rec::new();
+        let plan = Box::new(Fake::new(false, Default::default()));
+        let route = local.open_native(&mut port, TAG, FAMILY, 0..1, |_| Ok(member), None, Some(plan),
+            NO_P3, || part_writes(&unmapped, c3::Mode::Native), true);
+        let Open::Refused(reason) = route else { panic!("preset accepted") };
+        assert_eq!(reason, Refusal::PresetUnavailable);
+        assert_eq!(port.log, ["sh_globals"]);
+        assert_counted_open_refusal(&mut local, reason);
+    }
+
+    // ---- C2W.31: P3's plan from the seal's record --------------------------------------------------------------------------------
+
+    fn no_facts(_: usize) -> Result<ProgramFacts, Refusal> { Ok(ProgramFacts::UNKNOWN) }
+    /// P3 gives the open step nothing: the need is unknown and so are the programs' facts (every part in game until the seal saves a record).
+    const NO_P3: SealView<'static> = SealView { need: NO_NEED, facts: &no_facts, colours: &|| Ok(()) };
+
+    /// Lowerings by handle: 0 a vertex stage whose only user word is the instance word, 1 one that also needs the root pair, 2 the first
+    /// with a pixel stage, 3 and 4 with write slots. User masks 0b011, 0b111, 0b011.
+    static LOWS: std::sync::OnceLock<[lowering::Lowered; 5]> = std::sync::OnceLock::new();
+
+    fn fixture_lowered(handle: u16) -> Option<Result<&'static lowering::Lowered, Refusal>> {
+        let vertex = |user_count: u8, user_mask: u32| {
+            let mut stage = stage(0, 4, user_mask);
+            stage.user_count = user_count;
+            stage
+        };
+        let buffer_stores = Some(StoreKinds(BUFFER_STORE));
+        let no_writes = Some(fixture_writes(0, 0));
+        let lows = LOWS.get_or_init(|| [
+            lowering::Lowered { vertex: vertex(1, 0b011), pixel: None, writes_resource: false, writes: no_writes },
+            lowering::Lowered { vertex: vertex(2, 0b111), pixel: None, writes_resource: false, writes: no_writes },
+            lowering::Lowered {
+                vertex: vertex(1, 0b011), pixel: Some((stage(0, 4, 0), 0x40)), writes_resource: false, writes: no_writes,
+            },
+            // 3 writes slots 0 and 2 in the vertex stage and slot 1 in the pixel stage; 4 has a vertex stage with unknown write slots.
+            lowering::Lowered {
+                vertex: lowering::LoweredStage {
+                    write_slots: Some(0b101), bound_slots: Some(0b101), stores: buffer_stores, ..vertex(1, 0b011)
+                },
+                pixel: Some((lowering::LoweredStage {
+                    write_slots: Some(0b10), bound_slots: Some(0b10), stores: buffer_stores, ..stage(0, 4, 0)
+                }, 0x40)),
+                writes_resource: true, writes: Some(fixture_writes(0b101, 0b10)),
+            },
+            lowering::Lowered {
+                vertex: lowering::LoweredStage {
+                    write_slots: None, bound_slots: None, stores: buffer_stores, ..vertex(1, 0b011)
+                },
+                pixel: None, writes_resource: true, writes: None,
+            },
+        ]);
+        lows.get(usize::from(handle)).map(Ok)
+    }
+
+    fn heads_ok(receipt: StageReceipt) -> Option<u16> { Some(receipt.version_index.get()) }
+    fn heads_moved(_: StageReceipt) -> Option<u16> { None }
+    fn cpu_args_false() -> Option<bool> { Some(false) }
+
+    const OK: Source = Source { lowered: fixture_lowered, head: heads_ok, cpu_args: cpu_args_false, program: store_client::program_stamp };
+
+    /// A vertex stage header of `user_count` user words and its instance location. Its entry is 0x1007.
+    fn vs_header(user_count: u8, instance: u32) -> PacketHeader {
+        PacketHeader { instance: Some(instance), user_end_plus_one: std::num::NonZeroU8::new(user_count + 1), ..header(7) }
+    }
+
+    /// The seal's record of a walk: `(first run, handle, the pixel stage's registered word when there is one)` for each segment.
+    fn p3_seal(segments: &[(u32, u16, Option<u32>)]) -> SealNeed {
+        let mut seal = SealNeed { status: Ok(()), count: segments.len() as u8, ..SealNeed::NONE };
+        for (slot, &(first_run, handle, ps_word)) in seal.segments.iter_mut().zip(segments) {
+            let pair = store_client::SealedPair {
+                handle, vs: receipt(1, 1), ps: ps_word.map(|_| receipt(2, 2)), ps_word: ps_word.unwrap_or(0),
+            };
+            *slot = Some(Segment { first_run, pair });
+        }
+        seal
+    }
+
+    /// A sealed run: the run `at` of the walk, whose first member in the part is `first`.
+    fn p3_run(first: usize, at: u32, vs: PacketHeader, ps: Option<PacketHeader>, guards: [Guard; 2]) -> SealedRun {
+        let root = Root { address: 0x4200, words: ROOT_WORDS, guards, selection: Ok(1 << 1), destinations: [Some(1), Some(2)] };
+        SealedRun { run: Some(at), ..SealedRun::new(first, &Run { root: Ok(root), stages: [Ok(Some(vs)), Ok(ps)], instance: vs.instance.ok_or(Gap::Read), ..Default::default() }) }
+    }
+
+    const CONSUMED: [Guard; 2] = [Guard::Consumed, Guard::NotConsumed];
+
+    fn p3_plan(start: usize, members: usize, seal: &SealNeed, words: usize, src: Source) -> P3Plan {
+        let facts = vec![(start, facts_with(seal, 0, Some(0x8C), &src))];
+        P3Plan::from_parts(start, members, seal, Need { words, sgpr_dwords: 0 }, facts, src)
+    }
+
+    #[test]
+    fn seal_facts_follow_the_lowering() {
+        let seal = p3_seal(&[(0, 0, None), (2, 1, None)]);
+        // The witness permits the comparison to continue. Only the sealed user mask supplies a fact.
+        let facts = |run, location| facts_with(&seal, run, location, &OK).unwrap();
+        assert_eq!(facts(0, Some(0x8E)), ProgramFacts { cpu_args: None, uses_base_word: Some(false) });
+        assert_eq!(facts(1, Some(0x8E)).uses_base_word, Some(false));
+        assert_eq!(facts(2, Some(0x8E)).uses_base_word, Some(true));
+        for location in [None, Some(0), Some(0x8C + 32)] {
+            assert_eq!(facts(0, location), ProgramFacts::UNKNOWN);
+        }
+        let no_read = Source { cpu_args: || panic!("witness read without a seal"), ..OK };
+        assert_eq!(facts_with(&SealNeed::NONE, 0, Some(0x8E), &no_read), Ok(ProgramFacts::UNKNOWN));
+        let refused = SealNeed { status: Err(Refusal::StoreMiss), ..seal };
+        assert_eq!(facts_with(&refused, 0, Some(0x8E), &no_read), Ok(ProgramFacts::UNKNOWN));
+        assert_eq!(facts_with(&p3_seal(&[(3, 0, None)]), 2, Some(0x8E), &no_read), Err(Refusal::StoreMiss));
+        assert_eq!(facts_with(&p3_seal(&[(0, 9, None)]), 0, Some(0x8E), &no_read), Err(Refusal::StoreMiss));
+    }
+
+    #[test]
+    fn cpu_args_witness_refuses_by_name_before_the_room_step() {
+        let seal = p3_seal(&[(0, 0, None)]);
+        let member = ShMember { record: [10, 4, 0, 0, 5], rec_addr: 0x10_0000_1000, index: (0x10_0000_2000, 100, 16), inst_loc: 0x90 };
+        let globals = ShGlobals { card_path: true, core2_ind: true, fe2_on: true, exec_enabled: true, draw_parameters: true, ..Default::default() };
+        let cases: [(fn() -> Option<bool>, Refusal); 3] = [
+            (|| Some(true), Refusal::CpuArgsUnproven),
+            (|| None, Refusal::CpuArgsUnproven),
+            (cpu_args_false, Refusal::ShActionUnknown),
+        ];
+        for (cpu_args, expected) in cases {
+            let src = Source { cpu_args, ..OK };
+            let from_seal = |_: usize| facts_with(&seal, 0, Some(0x90), &src);
+            let mut local = Local::new();
+            let mut port = Rec::new();
+            port.globals = globals;
+            let route = local.open_native(&mut port, TAG, FAMILY, 0..1, |_| Ok(member), None, None,
+                SealView { need: NO_NEED, facts: &from_seal, colours: &|| Ok(()) }, || panic!("preset read"), true);
+            assert!(matches!(route, Open::Refused(reason) if reason == expected));
+            assert_eq!(port.log, ["sh_globals"]);
+            assert_eq!(local.room[ROOM_PARTS], 0);
+            if expected == Refusal::CpuArgsUnproven { assert_counted_open_refusal(&mut local, expected); }
+            let plan = p3_plan(0, 1, &seal, 6, src);
+            let route = local.open_native(&mut port, TAG, FAMILY, 0..1, |_| Ok(member), None,
+                Some(Box::new(P3Fake::new(plan))), NO_P3, || panic!("preset read"), true);
+            assert!(matches!(route, Open::Refused(reason) if reason == expected));
+        }
+    }
+
+    fn assert_counted_open_refusal(local: &mut Local, reason: Refusal) {
+        let pool = Pool::new();
+        let walk = Walk::default();
+        let part = Part { tag: TAG, walk: &walk, view: pool.view(&walk), ordinals: 0..1 };
+        local.refuse(&part, reason, true);
+        let score = c3::Score::new(1, c3::Mode::Native);
+        score.fold(local);
+        let mut out = String::new();
+        render(&mut out, "N", Some(6), 32, 1.0, Some(&score));
+        let name = reason.name();
+        let prefix = format!("NPASS C2_REFUSE label=N phase=open reason={name} ");
+        let field = state_refusal_field(reason).map_or_else(String::new, |field| format!(" field={field}"));
+        assert_eq!(row(&out, &prefix), format!("{prefix}parts=1 members=1 start_parts=1 start_members=1 first_rva=0x0{field}"));
+    }
+
+    /// P3's half of a plan with the fake's emit: the plan the in-game path will have once P7 exists.
+    struct P3Fake { p3: P3Plan, fake: Fake }
+
+    impl P3Fake {
+        fn new(p3: P3Plan) -> Self { Self { p3, fake: Fake::new(false, Default::default()) } }
+    }
+
+    impl Plan for P3Fake {
+        fn words(&self) -> usize { self.p3.words() }
+        fn facts(&self, ordinal: usize) -> Result<ProgramFacts, Refusal> { self.p3.facts(ordinal) }
+        fn writes_resource(&self) -> bool { self.p3.writes_resource() }
+        fn uses(&self) -> NativeUses<'_> { self.fake.uses() }
+        fn handles(&self) -> u64 { self.fake.handles() }
+        fn words_left(&self, left: usize) -> usize { self.fake.words_left(left) }
+        fn open(&mut self, runs: &[SealedRun], sh: &[ShAction], starts: &[u32],
+            witness: &mut dyn FnMut(crate::gpu::cp::Space, u32, u32) -> bool) -> Result<(), Refusal> {
+            self.p3.open(runs, sh, starts, witness)?;
+            self.fake.firsts = runs.iter().map(|run| run.first).collect();
+            self.fake.members = sh.len();
+            Ok(())
+        }
+        fn emit(&mut self, cb: ash::vk::CommandBuffer, ordinal: usize, draw: Draw, price: &mut C2Price) { self.fake.emit(cb, ordinal, draw, price) }
+        fn closed(&mut self) { self.fake.closed() }
+    }
+
+    #[test]
+    fn c2w_38_a_final_run_rsrc2_mismatch_leaves_all_members_unclaimed() {
+        use crate::gpu::cp::Space::Sh;
+        fn program(header: PacketHeader, _: StageReceipt) -> Option<store_client::ProgramStamp> {
+            Some(store_client::ProgramStamp { entry: header.entry, sh: [(0xc8, 16), (0xc9, 0), (0x8b, 2)],
+                ctx: [(0, 0); 5], ctx_len: 0 })
+        }
+        let seal = p3_seal(&[(0, 0, None)]);
+        let src = Source { program, ..OK };
+        let mut scratch = prepare::Scratch::default();
+        scratch.plan = Some(p3_plan(5, 2, &seal, 6, src));
+        let consumes = [AtomicU8::new(0), AtomicU8::new(0)];
+        for (i, ordinal) in (5..7).enumerate() {
+            scratch.draws.push(prepare::FrozenDraw { ordinal, at: 0x1000 + 20 * i as u64, words: DRAW, location: 0 });
+        }
+        let runs = [p3_run(5, 0, vs_header(1, 0x8c), None, CONSUMED), p3_run(6, 1, vs_header(1, 0x8c), None, CONSUMED)];
+        let seal = SealNeed { runs: 2, ..seal };
+        let mut saw_rsrc2 = Vec::new();
+        let result = scratch.open_words(&seal, &runs, &[[None; 2]; 2], &[0; 2], &mut |run, space, index, word| {
+            if (space, index) == (Sh, 0x8b) {
+                saw_rsrc2.push((run, word));
+                return run != 1;
+            }
+            true
+        }, None);
+        assert_eq!(result, Err(Refusal::ForeignShader));
+        assert_eq!(saw_rsrc2, [(0, 2), (1, 2)]);
+        assert!(consumes.iter().all(|claimed| claimed.load(Relaxed) == 0));
+        assert_eq!(scratch.plan.as_ref().unwrap().words.stage_count(), 0);
+    }
+
+    #[test]
+    fn p3_open_maps_runs() {
+        use crate::gpu::cp::Space;
+        let seal = p3_seal(&[(0, 0, None)]);
+        let vs = vs_header(1, 0x8C);
+        let run = p3_run(5, 0, vs, None, CONSUMED);
+        let sh = [[None, None]; 2];
+        let starts = [7, 7];
+        // A part that starts at member 5 opens: the run's first member is made relative to the part (0), and the words are P3a's.
+        let mut plan = p3_plan(5, 2, &seal, 6, OK);
+        let mut asked = Vec::new();
+        assert_eq!(plan.open(&[run], &sh, &starts, &mut |space, index, _| { asked.push((space, index)); true }), Ok(()));
+        assert_eq!(plan.inputs.len(), 1);
+        assert_eq!(plan.inputs[0].first, 0);
+        // Only the program address registers of the stage are asked about (the stage has no root and no pixel stage).
+        assert_eq!(asked, [(Space::Sh, 0xC8), (Space::Sh, 0xC9)]);
+        // The same run with the part's ordinal left absolute does not open: the evaluation wants the first run at 0.
+        let absolute = RunInput { first: 5, lowered: plan.inputs[0].lowered, root: plan.inputs[0].root, stages: plan.inputs[0].stages };
+        assert_eq!(store_client::evaluate_part(&mut PartWords::default(), &[absolute], &sh, &starts, SpanKind::Packets, &mut |_, _, _| true),
+            Err(Refusal::ProgramInterface));
+        // A run before the part's start cannot be made relative.
+        let mut plan = p3_plan(5, 2, &seal, 6, OK);
+        assert_eq!(plan.open(&[p3_run(3, 0, vs, None, CONSUMED)], &sh, &starts, &mut |_, _, _| panic!("witness read")),
+            Err(Refusal::ProgramInterface));
+        // Unread values refuse `bind_unknown`, before any witness read: the root, a stage header, the run's ordinal.
+        let never = &mut |_: Space, _: u32, _: u32| -> bool { panic!("witness read") };
+        let mut plan = p3_plan(5, 2, &seal, 6, OK);
+        for unread in [
+            SealedRun { root: Err(Gap::Read), ..run },
+            SealedRun { stages: [Err(Gap::Read), Ok(None)], ..run },
+            SealedRun { stages: [Ok(Some(vs)), Err(Gap::Read)], ..run },
+            SealedRun { run: None, ..run },
+        ] {
+            assert_eq!(plan.open(&[unread], &sh, &starts, never), Err(Refusal::BindUnknown));
+        }
+        // A stale guard on either stage refuses the run, though the pixel stage needs no root (C2-W's rule).
+        for guards in [[Guard::Consumed, Guard::Stale], [Guard::Stale, Guard::NotConsumed]] {
+            assert_eq!(plan.open(&[p3_run(5, 0, vs, None, guards)], &sh, &starts, never), Err(Refusal::Root));
+        }
+        // A root nothing consumed is not taken as safe: a vertex stage that reads the root refuses (P3a's rule), before any witness read.
+        let reads_root = p3_seal(&[(0, 1, None)]);
+        let mut plan = p3_plan(5, 2, &reads_root, 6, OK);
+        let both_off = p3_run(5, 0, vs_header(2, 0x8D), None, [Guard::NotConsumed; 2]);
+        assert_eq!(plan.open(&[both_off], &sh, &starts, never), Err(Refusal::Root));
+    }
+
+    #[test]
+    fn p3_open_holds_the_pixel_word_to_the_live_register() {
+        use crate::gpu::cp::Space;
+        let (vs, ps) = (vs_header(1, 0x8C), header(9));
+        let sh = [[None, None]; 2];
+        let starts = [7, 7];
+        let run = |first, at| p3_run(first, at, vs, Some(ps), CONSUMED);
+        let seal = p3_seal(&[(0, 2, Some(0x40))]);
+        // The live 0x203 differs from the registered word: refused by name, after one read of it.
+        let mut plan = p3_plan(0, 2, &seal, 6, OK);
+        let mut asked = Vec::new();
+        assert_eq!(plan.open(&[run(0, 0)], &sh, &starts, &mut |space, index, want| { asked.push((space, index, want)); false }),
+            Err(Refusal::ShaderControl));
+        assert_eq!(asked, [(Space::Ctx, 0x203, 0x40)]);
+        // A receipt head that moved: `store_header_changed`, before the register is read.
+        let mut plan = p3_plan(0, 2, &seal, 6, Source { head: heads_moved, ..OK });
+        assert_eq!(plan.open(&[run(0, 0)], &sh, &starts, &mut |_, _, _| panic!("witness read")), Err(Refusal::HeaderChanged));
+        // A later run whose registered word is not the first's: the live register shows only the first's.
+        let two = p3_seal(&[(0, 2, Some(0x40)), (1, 2, Some(0x41))]);
+        let mut plan = p3_plan(0, 2, &two, 6, OK);
+        assert_eq!(plan.open(&[run(0, 0), run(1, 1)], &sh, &starts, &mut |space, index, want| (space, index, want) == (Space::Ctx, 0x203, 0x40)),
+            Err(Refusal::ShaderControl));
+    }
+
+    /// A part of three members in two runs (first members 0 and 2) opened through `claim_part`, with a plan that needs `words`.
+    fn p3_claim(words: usize, pushes: usize) -> (Local, Rec, Open) {
+        defer::claim(CBS.map(ash::vk::CommandBuffer::from_raw));
+        let seal = p3_seal(&[(0, 0, None), (1, 0, None)]);
+        let vs = vs_header(1, 0x8C);
+        let mut port = Rec::new();
+        // The live registers of the stage's program address, as the witness reads them (the entry is 0x1007).
+        port.table = vec![(crate::gpu::cp::Space::Sh, 0xC8, 0x10), (crate::gpu::cp::Space::Sh, 0xC9, 0)];
+        let mut local = Local::new();
+        local.sh = vec![[None, None]; 3];
+        local.starts = vec![7; 3];
+        local.runs = vec![p3_run(0, 0, vs, None, CONSUMED), p3_run(2, 1, vs, None, CONSUMED)];
+        let mut plan = P3Fake::new(p3_plan(0, 3, &seal, words, OK));
+        plan.fake.pushes = pushes;
+        let globals = port.globals;
+        let opened = local.claim_part(&mut port, TAG, FAMILY, 0..3, Box::new(plan), globals, [true, false], true, || Ok(()));
+        (local, port, opened)
+    }
+
+    #[test]
+    fn c2w_40_unread_target_refuses_before_open_or_claim() {
+        let pool = Pool::new();
+        let mut pending = PendingBatch::default();
+        let slot = super::super::tests::add_worker_walk_with_admission(&pool, &mut pending, 1, 0x1000, 1, Some(Ok(())));
+        let walk = unsafe { (*pool.slots[slot].walk.get()).assume_init_ref() };
+        let part = Part { tag: TAG, walk, view: pool.view(walk), ordinals: 0..1 };
+        let mut local = Local::new();
+        let record = SealRecord::default();
+        assert_eq!(part.mrt_preflight(&record.need), Ok(()));
+        let need = Need { words: 0, sgpr_dwords: 0 };
+        defer::claim(CBS.map(ash::vk::CommandBuffer::from_raw));
+        let before = defer::native_snapshot();
+        let reason = local.prove_candidate(&part, &mut Never, &record, need, None, c3::Mode::Native);
+        assert_eq!(reason, Refusal::RenderingUnavailable);
+        assert_eq!(defer::native_snapshot(), before);
+        let _ = defer::release();
+        assert_eq!(local.open_counts.work[OpenWork::Attempts as usize], 0);
+        assert!(local.proof.is_none() && local.active.is_none());
+        let score = c3::Score::new(1, c3::Mode::Native);
+        score.fold(&local);
+        let mut out = String::new();
+        render(&mut out, "N", Some(6), 32, 1.0, Some(&score));
+        let rows: Vec<_> = out.lines().filter(|line| line.starts_with("NPASS C2W_RENDER_REFUSE ")).collect();
+        let expected: Vec<_> = RENDERING_REFUSALS.iter().map(|detail| {
+            let parts = usize::from(*detail == "target_record_unread");
+            format!("NPASS C2W_RENDER_REFUSE label=N view=6 reason=rendering_claim_unavailable detail={detail} parts={parts}")
+        }).collect();
+        assert_eq!(rows, expected);
+    }
+
+    #[test]
+    fn b005_draw_preflight_refuses_before_open_and_accepts_null_export() {
+        use crate::gpu::native_pass::direct::store_id::MrtClass;
+        let pool = Pool::new();
+        let mut pending = PendingBatch::default();
+        let slot = super::super::tests::add_worker_walk_with_admission(&pool, &mut pending, 1, 0x1000, 1, Some(Ok(())));
+        let walk = unsafe { (*pool.slots[slot].walk.get()).assume_init_ref() };
+        let mut walk = *walk;
+        let mut pass = PassSlot::default();
+        pass.colours[0] = 0x2000;
+        pass.owners[0].usage = 1;
+        let clean = SealNeed { runs: 1, ..p3_seal(&[(0, 0, Some(0x40))]) };
+        let score = c3::Score::new(1, c3::Mode::Native);
+        for (index, reason) in C2W_B5_REFUSALS.iter().copied().enumerate() {
+            // Owner 0 is float. An unrecognized owner produces UNDEFINED.
+            pass.owners[0].format = if index == 1 { u8::MAX } else { 0 };
+            walk.values.pass = Ok(pass);
+            let part = Part { tag: TAG, walk: &walk, view: pool.view(&walk), ordinals: 0..1 };
+            let mut seal = clean;
+            if index >= 2 {
+                seal.status = Err(reason);
+                seal.runs = 0;
+            }
+            let check = || {
+                if let Some(reason) = part.named_seal_refusal(&seal) { return Err(reason); }
+                part.mrt_preflight_with(&seal, |_, colours| {
+                    let mut classes = [None; 8];
+                    classes[0] = Some(MrtClass::Uint);
+                    store_client::check_mrt_classes(&classes, colours)
+                })
+            };
+            let mut local = Local::new();
+            let opened = local.claim_part(&mut Never, TAG, FAMILY, 0..1, Box::new(Fake::new(false, Default::default())),
+                ShGlobals::default(), [true, false], true, check);
+            assert!(matches!(opened, Open::Refused(found) if found == reason));
+            score.fold(&local);
+            assert_eq!(local.open_counts.work[OpenWork::Attempts as usize], 0);
+            assert!(local.active.is_none());
+        }
+        let mut out = String::new();
+        render_open(&mut out, "N", Some(6), Some(&score.opening));
+        let rows: Vec<_> = out.lines().filter(|line| line.contains("phase=pre_open")
+            && C2W_B5_REFUSALS.iter().any(|reason| line.contains(reason.name()))).collect();
+        let expected: Vec<_> = C2W_B5_REFUSALS.iter().map(|reason|
+            format!("NPASS C2W_OPEN_REFUSE label=N view=6 phase=pre_open reason={} parts=1", reason.name())).collect();
+        assert_eq!(rows, expected);
+
+        pass.owners[0].format = u8::MAX;
+        walk.values.pass = Ok(pass);
+        let part = Part { tag: TAG, walk: &walk, view: pool.view(&walk), ordinals: 0..1 };
+        let mut local = Local::new();
+        let mut port = Rec::new();
+        defer::claim(CBS.map(ash::vk::CommandBuffer::from_raw));
+        let opened = local.claim_part(&mut port, TAG, FAMILY, 0..1, Box::new(Fake::new(false, Default::default())),
+            ShGlobals::default(), [true, false], true, || {
+                part.mrt_preflight_with(&clean, |_, colours| store_client::check_mrt_classes(&[None; 8], colours))
+            });
+        let _ = defer::release();
+        assert!(matches!(opened, Open::Opened));
+        assert_eq!(local.open_counts.work[OpenWork::Attempts as usize], 1);
+        assert_eq!(port.count("claim_rendering"), 1);
+    }
+
+    #[test]
+    fn claim_part_opens_with_p3_need() {
+        const W: usize = 3;
+        // The part's words are the need: it opens, reserves exactly that, and the witness read the stage's program address twice.
+        let (local, port, opened) = p3_claim(2 * W, W);
+        assert!(matches!(opened, Open::Opened));
+        assert_eq!(port.count("claim_rendering"), 1);
+        assert_eq!((local.room[ROOM_RESERVED], local.room[ROOM_WORDS_RESERVED]), (1, 2 * W as u64));
+        assert_eq!((local.room[ROOM_WITNESS_READS], local.room[ROOM_WITNESS_DIFFERS]), (2, 0));
+        let _ = defer::release();
+        // A need past what the list may hold (the recycle cap, 1 << 24 words) is refused by name: nothing reserved, no part open.
+        let (local, _, opened) = p3_claim((1 << 24) + 1, W);
+        assert!(matches!(opened, Open::Refused(Refusal::DeferRoomShort)));
+        assert_eq!(local.room[ROOM_RESERVED], 0);
+        assert!(local.active.is_none());
+        let _ = defer::release();
+    }
+
+    #[test]
+    fn p3_no_growth_the_openers_stay_inside_the_need() {
+        use ash::vk::Handle as _;
+        const W: usize = 3;
+        let (mut local, mut port, opened) = p3_claim(2 * W, W);
+        assert!(matches!(opened, Open::Opened));
+        let reserved = defer::native_snapshot().unwrap();
+        let bytes = [AtomicU8::new(0), AtomicU8::new(0), AtomicU8::new(0)];
+        // Each opener pushes its words through the claimed list, and the list never grows: the capacities are the reserve's.
+        assert_eq!(step(&mut local, &mut port, 0, &bytes[0]), RuntimeRoute::Issued);
+        let now = defer::native_snapshot().unwrap();
+        assert_eq!((now.ops_cap, now.words_cap), (reserved.ops_cap, reserved.words_cap));
+        assert_eq!(now.words_len - reserved.words_len, W);
+        // One push past the reservation: spend the spare words, then one more word grows the list. The next member's hold
+        // refuses `room_grew`, before its claim, and the part closes early once.
+        let cb = ash::vk::CommandBuffer::from_raw(CBS[0]);
+        while defer::native_snapshot().unwrap().words_len < reserved.words_cap { assert!(defer::label_begin(cb, "a")); }
+        assert!(defer::label_begin(cb, "a"));
+        assert_eq!(step(&mut local, &mut port, 1, &bytes[1]), RuntimeRoute::Old);
+        assert_eq!(bytes[1].load(Relaxed), 0);
+        assert_eq!(local.closing[Refusal::RoomGrew as usize], [0, 0, 1, 2]);
+        let score = c3::Score::new(1, c3::Mode::Native);
+        score.fold(&local);
+        let mut out = String::new();
+        score.opening.c3_refusals(&mut out, "N");
+        assert!(out.contains("NPASS C3 label=N part_closed_early=1 reason=room_grew at_recording_start=1 parts=1 members_old=2"), "{out}");
+        let _ = defer::release();
+    }
+
+    #[test]
+    fn pair_write_bits_read_b004_write_facts_and_key_answerable_is_depth_zero() {
+        let writes = |handle| fixture_lowered(handle)?.ok()?.writes;
+        let one_run = |handle, ps_word| SealNeed { runs: 1, ..p3_seal(&[(0, handle, ps_word)]) };
+        // A read-only pair writes nothing, with or without a pixel stage.
+        assert_eq!(pair_write_bits_with(&one_run(0, None), 0, writes), Some([0, 0]));
+        assert_eq!(pair_write_bits_with(&one_run(2, Some(0x40)), 0, writes), Some([0, 0]));
+        // Written slots, vertex then pixel.
+        let seal = SealNeed { runs: 3, ..p3_seal(&[(0, 0, None), (2, 3, Some(0x40))]) };
+        assert_eq!(pair_write_bits_with(&seal, 1, writes), Some([0, 0]));
+        assert_eq!(pair_write_bits_with(&seal, 2, writes), Some([0b101, 0b10]));
+        // Known binding bits alone are insufficient if either stage lacks proof about address stores.
+        for no_address_stores in [[false, true], [true, false]] {
+            let unproven = |_| Some(lowering::PairWrites { no_address_stores, ..fixture_writes(0b101, 0b10) });
+            assert_eq!(pair_write_bits_with(&seal, 2, unproven), None);
+        }
+        assert_eq!(pair_write_bits_with(&one_run(4, None), 0, writes), None);
+        assert_eq!(pair_write_bits_with(&one_run(9, None), 0, writes), None);
+        let no_read = |_| panic!("write facts read without a sealed run");
+        assert_eq!(pair_write_bits_with(&SealNeed { status: Err(Refusal::StoreMiss), ..seal }, 2, no_read), None);
+        assert_eq!(pair_write_bits_with(&SealNeed::NONE, 0, no_read), None);
+        assert_eq!(pair_write_bits_with(&SealNeed { runs: 4, ..p3_seal(&[(3, 0, None)]) }, 2, no_read), None);
+        assert_eq!(pair_write_bits_with(&seal, 3, no_read), None);
+        // The plan's writes flag follows the same lowerings: a written resource, or a missing lowering, counts as writing.
+        assert!(p3_plan(0, 1, &p3_seal(&[(0, 3, None)]), 6, OK).writes_resource());
+        assert!(p3_plan(0, 1, &p3_seal(&[(0, 9, None)]), 6, OK).writes_resource());
+        assert!(!p3_plan(0, 1, &p3_seal(&[(0, 0, None)]), 6, OK).writes_resource());
+        // 7B's depth-0 keys only: a deeper key is not answered.
+        assert!(key_answerable(0));
+        assert!(!key_answerable(1) && !key_answerable(u8::MAX));
+    }
+
     #[test]
     fn c2w_27_the_refusal_census_prints_one_row_for_each_new_name() {
         let score = c3::Score::new(1, c3::Mode::Native);
@@ -2632,4 +5048,49 @@ mod tests {
             assert!(out.contains(&format!("NPASS C2_REFUSE label=N phase=open reason={name} parts=0")), "{name}");
         }
     }
+}
+
+#[test]
+fn c2w_33c_unarmed_reserve_matches_trunk() {
+    let pool = Pool::new();
+    let reserved = super::super::readers::allocate_reservation(|| pool.bytes());
+    // The c0ed6cb2 trunk boot reserved 1,398,787,576 bytes. B005 removed
+    // two 24-byte StoredFields per slot from the 131,072-slot projection pool:
+    // spec.pixel.mrt_number_class and spec.pixel.early_ok.
+    let b005_removed_projection_bytes = 2 * 24 * 131_072;
+    assert_eq!(reserved + b005_removed_projection_bytes, 1_398_787_576);
+}
+
+#[test]
+fn c2w_33c_armed_slots_keep_the_candidate_record_until_reused() {
+    let pool = Arc::new(Pool::new());
+    let mut pending = PendingBatch::default();
+    let id = super::tests::add_worker_walk_with_admission(&pool, &mut pending, 1, 0x1000, 1, Some(Ok(())));
+    let walk = unsafe { (*pool.slots[id].walk.get()).assume_init_ref() };
+    let score = Arc::new(c3::Score::new(walk.epoch, c3::Mode::Native));
+    let table = score.seals.get_or_init(SealTable::new);
+    pending.c3 = Some(Arc::clone(&score));
+    let open = OpenEvidence { bind: None, raster_words: [Some(0x0100_0249); 3], depth_words: Some([7, 11]) };
+    let need = SealNeed { status: Ok(()), runs: 1, descriptors: 3, sgpr_dwords: 8, ..SealNeed::NONE };
+    table.capture_open(id, open.clone());
+    seal_candidate(pending.c3.as_deref(), id, |out| *out = need);
+    println!("C2W seal table bytes={}", size_of_val(&*table.0));
+    let batch = pending.publish(&pool);
+    let retained = batch.retain_for_replay(|| false);
+    drop(batch);
+    drop(score);
+    let owner = retained.0.as_ref().unwrap();
+    let slot = &owner.pool.slots[id];
+    let sealed = unsafe { (*slot.sealed.get()).assume_init_ref() };
+    let stored = sealed_need(owner.c3.as_deref(), id, sealed.acceptance);
+    assert_eq!(stored.need, need);
+    assert_eq!(stored.open.raster_words, open.raster_words);
+    assert_eq!(stored.open.depth_words, open.depth_words);
+    assert_eq!(sealed_need(owner.c3.as_deref(), id, c3::Acceptance::Legacy).need, SealNeed::NONE);
+    let score = owner.c3.as_ref().unwrap().clone();
+    drop(retained);
+    score.seals.get().unwrap().capture_open(id, OpenEvidence::default());
+    let reused = sealed_need(Some(&score), id, c3::Acceptance::Candidate);
+    assert_eq!(reused.need, SealNeed::NONE);
+    assert!(reused.open.depth_words.is_none());
 }

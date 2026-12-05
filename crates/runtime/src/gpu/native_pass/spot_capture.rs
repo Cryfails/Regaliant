@@ -1,0 +1,1081 @@
+//! Producer evidence for one Spot light, before any command is consumed.
+use super::{BindTargets, Bounds, Memory, PassSlot, SPOT, dword, qword};
+use parking_lot::Mutex;
+use std::{collections::{BTreeMap, VecDeque}, sync::{Arc, OnceLock}};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+const SHARDS: usize = 64;
+const RETAINED: usize = 64;
+const OPEN: usize = 4;
+const MAX_FILLS: usize = 64;
+const DEPTH_TAGS: [u32; 17] = [
+    0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e,
+    0x02, 0x05, 0x2af, 0x07, 0x0b, 0x0a,
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_pass) enum Refusal {
+    TargetRecordUnread,
+    EffectiveAttachmentsUnread,
+    ClearIntentUnread,
+    ClearPending,
+    PacketConsumedUnchecked,
+    SpotPassUnclosed,
+    SpotCallUnread,
+    SpotIdentityUnread,
+    SpotCaptureCapacity,
+}
+
+impl Refusal {
+    pub(in crate::gpu::native_pass) fn name(self) -> &'static str {
+        match self {
+            Self::TargetRecordUnread => "target_record_unread",
+            Self::EffectiveAttachmentsUnread => "effective_attachments_unread",
+            Self::ClearIntentUnread => "clear_intent_unread",
+            Self::ClearPending => "clear_pending",
+            Self::PacketConsumedUnchecked => "packet_consumed_unchecked",
+            Self::SpotPassUnclosed => "spot_pass_unclosed",
+            Self::SpotCallUnread => "spot_call_unread",
+            Self::SpotIdentityUnread => "spot_identity_unread",
+            Self::SpotCaptureCapacity => "spot_capture_capacity",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_pass) enum Generation {
+    Ordered(u64),
+    Handover(super::super::handover::Construction, u64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_pass) struct Identity {
+    pub epoch: u64,
+    pub producer: u64,
+    pub encoder: u64,
+    pub cb: u64,
+    pub mapping: u64,
+    pub generation: Option<Generation>,
+    pub bind_serial: u64,
+}
+
+impl Identity {
+    fn current(self) -> bool {
+        use super::super::{handover, order};
+        match self.generation {
+            Some(Generation::Ordered(saved)) => order::generation(self.epoch, self.cb)
+                .is_some_and(|(live, _, _)| live == saved),
+            Some(Generation::Handover(id, stamp)) => handover::unsubmitted(id, stamp),
+            None => false,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_pass) struct PairSlice {
+    pub caller: u32,
+    pub source: u64,
+    pub block: u64,
+    pub data_cb: u64,
+    pub data_bounds: [u64; 3],
+    pub arena: u64,
+    pub table_at_append: u64,
+    pub header_at_append: [u32; 4],
+    pub capacity: u32,
+    pub remaining: u32,
+    pub front_cursor: u64,
+    pub first_pair: u32,
+    pub position: u64,
+    pub pairs: Box<[[u32; 2]]>,
+}
+
+#[derive(Debug)]
+pub(in crate::gpu::native_pass) enum DepthBranch {
+    Skipped,
+    Owner { depth: Option<PairSlice>, companion: Option<PairSlice> },
+    NullTemplate { depth: Option<PairSlice> },
+}
+
+#[derive(Debug)]
+pub(in crate::gpu::native_pass) enum ColourBranch {
+    Skipped { selected: u64 },
+    Emitted { selected: u64, pairs: Option<PairSlice> },
+}
+
+#[derive(Debug)]
+pub(in crate::gpu::native_pass) struct ViewportWrite {
+    pub identity: Identity,
+    pub words: [u32; 6],
+    pub slice: Arc<PairSlice>,
+}
+
+#[derive(Debug)]
+pub(in crate::gpu::native_pass) enum ViewportBranch {
+    Emitted(Option<Arc<ViewportWrite>>),
+    // Wave 2 must prove the consumed predecessor and all intervening writers.
+    Skipped { predecessor_candidate: Option<Arc<ViewportWrite>> },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_pass) struct ClearRequest {
+    pub encoder: u64,
+    pub flags: u32,
+    pub depth_bits: u32,
+    pub stencil: u32,
+}
+
+#[derive(Debug)]
+pub(in crate::gpu::native_pass) struct ClearCopy {
+    pub address: u64,
+    pub record: [u8; 0x88],
+    pub encoded_depth: u32,
+    pub aspects: u32,
+    pub requested: ClearBounds,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_pass) struct ClearBounds {
+    pub slices: [u32; 2],
+    pub mips: [u32; 2],
+}
+
+impl ClearBounds {
+    fn valid(self) -> bool { self.slices[0] <= self.slices[1] && self.mips[0] <= self.mips[1] }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_pass) enum FillResult {
+    Suppressed,
+    AllocationFailed,
+    Emitted { position: u64, words: [u32; 5] },
+    Unread,
+}
+
+#[derive(Debug)]
+pub(in crate::gpu::native_pass) struct Fill {
+    pub call: u64,
+    pub groups: [u32; 3],
+    pub modifier: u32,
+    pub returned_position: Option<u64>,
+    pub result: FillResult,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_pass) enum ClearOutcome {
+    NoOp,
+    Fills,
+    Failed,
+    Partial,
+}
+
+#[derive(Debug, Default)]
+pub(in crate::gpu::native_pass) struct ClearCapture {
+    pub request: Option<ClearRequest>,
+    pub selected_record: Option<u64>,
+    pub copied: Option<ClearCopy>,
+    pub clamped: Option<ClearBounds>,
+    pub helper_status: Option<u64>,
+    pub post_status: Option<u64>,
+    pub fills: Vec<Fill>,
+    pub outcome: Option<ClearOutcome>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_pass) enum Call {
+    Clear, Constants, Raster(u8), DepthStencil, Technique(u8), Slot(u8), OptionalDrawer,
+    Ordinary, Fade,
+}
+
+#[derive(Debug)]
+pub(in crate::gpu::native_pass) struct CallEvent {
+    pub identity: Identity,
+    pub site: u64,
+    pub call: Call,
+    /// Raw RDI, RSI, RDX, RCX and R8 at the site. Call determines their ABI.
+    pub arguments: [u64; 5],
+    pub bias: Option<[u32; 2]>,
+}
+
+#[derive(Debug)]
+pub(in crate::gpu::native_pass) struct RasterStores {
+    pub source: [u64; 3],
+    pub override_selected: bool,
+    pub bytes: [u8; 48],
+}
+
+#[derive(Debug)]
+pub(in crate::gpu::native_pass) struct SpotPassCapture {
+    pub identity: Identity,
+    pub set: Option<[u8; 80]>,
+    pub bind: PassSlot,
+    pub stencil_address: Option<u64>,
+    pub targets: Option<Arc<BindTargets>>,
+    pub depth: Option<DepthBranch>,
+    pub colours: [Option<ColourBranch>; 8],
+    pub viewport: Option<ViewportBranch>,
+    pub clear: ClearCapture,
+    pub calls: Vec<CallEvent>,
+    pub optional_drawer_taken: Option<bool>,
+    pub raster: Option<RasterStores>,
+    pub fade_return: Option<u64>,
+    pub refusals: Vec<Refusal>,
+}
+
+impl SpotPassCapture {
+    fn refuse(&mut self, reason: Refusal) {
+        if !self.refusals.contains(&reason) { self.refusals.push(reason); }
+    }
+}
+
+struct OpenPass {
+    capture: SpotPassCapture,
+    depth: Option<PairSlice>,
+    companion: Option<PairSlice>,
+    null_edge: bool,
+    owner_edge: bool,
+    colour_emit: Option<usize>,
+    colour: Option<(usize, Option<PairSlice>)>,
+    viewport_emit: bool,
+    viewport: Option<Arc<ViewportWrite>>,
+    bind_done: bool,
+    clear_done: bool,
+    pending_fill: Option<Fill>,
+    raster_sources: Option<([u64; 3], bool)>,
+}
+
+#[derive(Default)]
+struct Shard {
+    epoch: u64,
+    open: BTreeMap<u64, OpenPass>,
+    closed: VecDeque<Arc<SpotPassCapture>>,
+    viewport: VecDeque<Arc<ViewportWrite>>,
+}
+
+impl Shard {
+    fn publish(&mut self, mut pass: OpenPass, closed: bool) {
+        if !closed { pass.capture.refuse(Refusal::SpotPassUnclosed); }
+        if self.closed.len() == RETAINED { self.closed.pop_front(); }
+        self.closed.push_back(Arc::new(pass.capture));
+    }
+}
+
+struct Store {
+    shards: [Mutex<Shard>; SHARDS],
+    lost: AtomicU64,
+}
+
+static STORE: OnceLock<Box<Store>> = OnceLock::new();
+
+pub(in crate::gpu::native_pass) fn install() {
+    STORE.get_or_init(|| Box::new(Store {
+        shards: std::array::from_fn(|_| Mutex::default()), lost: AtomicU64::new(0),
+    }));
+}
+
+pub(in crate::gpu::native_pass) fn enabled(epoch: u64) -> bool {
+    STORE.get().is_some() && epoch != 0 && super::epoch() == epoch
+}
+
+fn with_shard(epoch: u64, producer: u64, update: impl FnOnce(&mut Shard)) {
+    let Some(store) = STORE.get() else { return };
+    let Some(mut shard) = store.shards[producer as usize % SHARDS].try_lock() else {
+        store.lost.fetch_max(epoch, Relaxed);
+        return;
+    };
+    if shard.epoch > epoch { return; }
+    if shard.epoch != epoch { *shard = Shard { epoch, ..Shard::default() }; }
+    update(&mut shard);
+}
+
+/// Wave 2 looks up a completed producer snapshot. Open and evicted entries fail closed.
+pub(in crate::gpu::native_pass) fn spot_pass(
+    epoch: u64, producer: u64, bind_serial: u64,
+) -> Result<Arc<SpotPassCapture>, Refusal> {
+    let store = STORE.get().ok_or(Refusal::PacketConsumedUnchecked)?;
+    let shard = store.shards[producer as usize % SHARDS].try_lock().ok_or(Refusal::PacketConsumedUnchecked)?;
+    if shard.epoch != epoch || store.lost.load(Relaxed) == epoch {
+        return Err(Refusal::PacketConsumedUnchecked);
+    }
+    if shard.open.get(&producer).is_some_and(|p| p.capture.identity.bind_serial == bind_serial) {
+        return Err(Refusal::SpotPassUnclosed);
+    }
+    shard.closed.iter().find(|p| p.identity.producer == producer && p.identity.bind_serial == bind_serial)
+        .cloned().ok_or(Refusal::PacketConsumedUnchecked)
+}
+
+pub(super) fn lose(epoch: u64) {
+    if let Some(store) = STORE.get() { store.lost.fetch_max(epoch, Relaxed); }
+}
+
+fn generation(epoch: u64, cb: u64, memory: &Memory<'_>) -> Option<Generation> {
+    use super::super::{handover, order, span};
+    if let Some((generation, _, _)) = order::generation(epoch, cb) {
+        Some(Generation::Ordered(generation))
+    } else if handover::tracking() {
+        let bounds = Bounds::read(memory, cb).ok()?;
+        let (id, stamp) = handover::confirm(cb, bounds.begin..bounds.end, span::capture_generation())?;
+        Some(Generation::Handover(id, stamp))
+    } else {
+        None
+    }
+}
+
+pub(super) fn begin(epoch: u64, producer: u64, encoder: u64, serial: u64, memory: &Memory<'_>) {
+    let cb = memory.u64(encoder, 0);
+    let identity = Identity {
+        epoch, producer, encoder, cb: cb.unwrap_or(0), mapping: memory.mapping, bind_serial: serial,
+        generation: cb.and_then(|cb| generation(epoch, cb, memory)),
+    };
+    with_shard(epoch, producer, |shard| {
+        if let Some(previous) = shard.open.remove(&producer) { shard.publish(previous, false); }
+        if shard.open.len() == OPEN {
+            lose(epoch);
+            return;
+        }
+        shard.open.insert(producer, OpenPass::new(identity));
+    });
+}
+
+pub(super) fn bind(
+    epoch: u64, producer: u64, pass: PassSlot, set: Option<[u8; 80]>,
+    stencil_address: Option<u64>, targets: Option<Arc<BindTargets>>,
+) {
+    with_shard(epoch, producer, |shard| {
+        let Some(open) = shard.open.get_mut(&producer) else { return };
+        if open.capture.identity.bind_serial != pass.serial || pass.bind_rva != SPOT {
+            open.capture.refuse(Refusal::SpotIdentityUnread);
+            return;
+        }
+        if pass.valid & 1 == 0 || set.is_none()
+            || pass.depth != 0 && (stencil_address.is_none() || targets.as_ref().and_then(|t| t.registers).is_none())
+        {
+            open.capture.refuse(Refusal::TargetRecordUnread);
+        }
+        open.capture.set = set;
+        open.capture.bind = pass;
+        open.capture.stencil_address = stencil_address;
+        open.capture.targets = targets;
+    });
+}
+
+impl OpenPass {
+    fn new(identity: Identity) -> Self {
+        let mut capture = SpotPassCapture {
+            identity, set: None, bind: PassSlot::default(), stencil_address: None, targets: None,
+            depth: None, colours: std::array::from_fn(|_| None), viewport: None, clear: ClearCapture::default(),
+            calls: Vec::new(), optional_drawer_taken: None, raster: None, fade_return: None, refusals: Vec::new(),
+        };
+        if identity.generation.is_none() { capture.refuse(Refusal::SpotIdentityUnread); }
+        Self {
+            capture, depth: None, companion: None, null_edge: false, owner_edge: false, colour_emit: None, colour: None, viewport_emit: false,
+            viewport: None, bind_done: false, clear_done: false, pending_fill: None, raster_sources: None,
+        }
+    }
+
+    fn depth_done(&mut self) {
+        let capture = &mut self.capture;
+        let branch = if self.null_edge {
+            DepthBranch::NullTemplate { depth: self.companion.take() }
+        } else if self.owner_edge {
+            DepthBranch::Owner { depth: self.depth.take(), companion: self.companion.take() }
+        } else {
+            capture.refuse(Refusal::EffectiveAttachmentsUnread);
+            DepthBranch::Skipped
+        };
+        if !match &branch {
+            DepthBranch::Skipped => true,
+            DepthBranch::Owner { depth: Some(depth), companion: Some(companion) } => {
+                capture.bind.depth != 0 && companion.pairs.len() == 1
+                    && capture.targets.as_ref().and_then(|t| t.registers).is_some_and(|words|
+                        depth.pairs.iter().map(|p| p[0]).eq(DEPTH_TAGS)
+                            && depth.pairs.iter().enumerate().all(|(i, pair)|
+                                *pair == [dword(&words, i * 8), dword(&words, i * 8 + 4)]))
+            }
+            DepthBranch::NullTemplate { depth: Some(depth) } => {
+                capture.bind.depth == 0 && depth.pairs.iter().map(|p| p[0]).eq(DEPTH_TAGS)
+            }
+            _ => false,
+        } {
+            capture.refuse(Refusal::TargetRecordUnread);
+        }
+        if capture.depth.replace(branch).is_some() { capture.refuse(Refusal::SpotCallUnread); }
+        self.bind_done = true;
+    }
+
+    fn colour_done(&mut self, index: usize, selected: u64) {
+        let branch = if self.colour_emit.take() == Some(index) {
+            let pairs = self.colour.take().filter(|(slot, _)| *slot == index).and_then(|(_, pairs)| pairs);
+            if pairs.is_none() { self.capture.refuse(Refusal::TargetRecordUnread); }
+            ColourBranch::Emitted { selected, pairs }
+        } else {
+            self.capture.refuse(Refusal::EffectiveAttachmentsUnread);
+            ColourBranch::Skipped { selected }
+        };
+        if self.capture.bind.valid & 1 != 0 && let Some((&owner, info)) =
+            self.capture.bind.colours.get(index).zip(self.capture.bind.owners.get(index))
+        {
+            let offset = if self.capture.bind.set_flags & 1 == 0 { 0xdc } else { 0x15c };
+            let expected = if owner != 0 && info.usage | 2 == 3 { owner.checked_add(offset) } else { Some(0) };
+            if expected != Some(selected) { self.capture.refuse(Refusal::EffectiveAttachmentsUnread); }
+        }
+        if self.capture.colours.get_mut(index).is_none_or(|slot| slot.replace(branch).is_some()) {
+            self.capture.refuse(Refusal::SpotCallUnread);
+        }
+    }
+
+    fn viewport_done(&mut self, candidate: Option<Arc<ViewportWrite>>) {
+        let branch = if self.viewport_emit {
+            if self.viewport.is_none() { self.capture.refuse(Refusal::EffectiveAttachmentsUnread); }
+            ViewportBranch::Emitted(self.viewport.take())
+        } else {
+            self.capture.refuse(Refusal::EffectiveAttachmentsUnread);
+            ViewportBranch::Skipped { predecessor_candidate: candidate }
+        };
+        if self.capture.viewport.replace(branch).is_some() { self.capture.refuse(Refusal::SpotCallUnread); }
+    }
+
+    fn finish_clear(&mut self) {
+        let clear = &self.capture.clear;
+        let emitted = clear.fills.iter().any(|f| matches!(f.result, FillResult::Emitted { .. }));
+        let failed_fill = clear.fills.iter().any(|f| f.result == FillResult::AllocationFailed);
+        let helper_failed = clear.helper_status.is_some_and(|s| s as u32 != 0);
+        let unsupported = clear.request.is_none_or(|r| r.flags != 2 || r.depth_bits != 1.0f32.to_bits() || r.stencil != 0);
+        let incomplete = clear.post_status.is_none() || clear.selected_record.is_none() || self.pending_fill.is_some()
+            || clear.fills.iter().any(|f| f.result == FillResult::Unread)
+            || (clear.selected_record != Some(0) && (clear.copied.is_none() || clear.helper_status.is_none()))
+            || (clear.copied.is_some() && !helper_failed && clear.clamped.is_none());
+        if unsupported || incomplete { self.capture.refuse(Refusal::ClearIntentUnread); }
+        if unsupported || incomplete || self.clear_done { return; }
+        self.capture.clear.outcome = Some(match (emitted, failed_fill || helper_failed) {
+            (false, false) => ClearOutcome::NoOp,
+            (true, false) => ClearOutcome::Fills,
+            (false, true) => ClearOutcome::Failed,
+            (true, true) => ClearOutcome::Partial,
+        });
+        if failed_fill || helper_failed {
+            self.capture.refuse(Refusal::ClearIntentUnread);
+        }
+        self.clear_done = true;
+    }
+
+    fn call(&mut self, site: u64, call: Call, arguments: [u64; 5], bias: Option<[u32; 2]>) {
+        if self.capture.calls.len() == CALLS.len()
+            || self.capture.calls.last().is_some_and(|last| last.site >= site)
+        {
+            self.capture.refuse(Refusal::SpotCallUnread);
+            return;
+        }
+        self.capture.calls.push(CallEvent { identity: self.capture.identity, site, call, arguments, bias });
+    }
+
+    fn close(&mut self, at: u64) {
+        self.capture.fade_return = Some(at);
+        if !self.bind_done || self.capture.colours.iter().any(Option::is_none) || self.capture.viewport.is_none() {
+            self.capture.refuse(Refusal::EffectiveAttachmentsUnread);
+        }
+        if !self.clear_done { self.capture.refuse(Refusal::ClearPending); }
+        if self.capture.raster.is_none() || self.capture.optional_drawer_taken.is_none() || !CALLS.iter().filter(|(_, call)| *call != Call::OptionalDrawer)
+            .map(|(site, _)| *site).eq(self.capture.calls.iter().filter(|e| e.call != Call::OptionalDrawer).map(|e| e.site))
+        {
+            self.capture.refuse(Refusal::SpotCallUnread);
+        }
+    }
+}
+
+const CALLS: [(u64, Call); 16] = [
+    (0xa12ef4, Call::Clear), (0xa12efe, Call::Constants), (0xa12f27, Call::Raster(0)),
+    (0xa12f55, Call::Raster(1)), (0xa12f83, Call::Raster(2)), (0xa12ffc, Call::DepthStencil),
+    (0xa13008, Call::Technique(0)), (0xa13025, Call::Slot(0)), (0xa1303c, Call::Slot(1)),
+    (0xa1305e, Call::OptionalDrawer), (0xa13063, Call::Technique(12)), (0xa1307f, Call::Slot(3)),
+    (0xa13084, Call::Technique(0)), (0xa1309c, Call::Ordinary), (0xa130a1, Call::Technique(12)),
+    (0xa130bc, Call::Fade),
+];
+const CLOSE: u64 = 0xa130c1;
+
+fn append_slice(
+    memory: &Memory<'_>, caller: u32, cb: u64, source: u64, count: u32,
+) -> Option<PairSlice> {
+    if count == 0 || count > 38 || source == 0 || source & 3 != 0 { return None; }
+    let state = memory.read::<0x50>(cb, 0x200)?;
+    let data_cb = qword(&state, 0);
+    let block = qword(&state, 0x18);
+    let arena = qword(&state, 0x20);
+    let remaining = dword(&state, 0x3c);
+    let capacity = dword(&state, 0x4c);
+    if capacity > i32::MAX as u32 { return None; }
+    let end_pair = capacity.checked_sub(remaining)?;
+    let first_in_arena = end_pair.checked_sub(count)?;
+    let position = arena.checked_add(u64::from(first_in_arena) * 8)?;
+    let data = memory.read::<32>(data_cb, 0)?;
+    let data_bounds = [qword(&data, 0), qword(&data, 8), qword(&data, 24)];
+    let [data_begin, data_end, data_back] = data_bounds;
+    let front = Bounds::read(memory, cb).ok()?;
+    if (block | arena | data_begin | data_end | data_back) & 3 != 0 || data_begin == 0
+        || !(data_begin <= data_back && data_back <= arena && arena.checked_add(u64::from(capacity) * 8)? <= data_end)
+        || !(front.begin <= block && block.checked_add(16)? <= front.cursor)
+    {
+        return None;
+    }
+    let header = memory.read::<16>(block, 0)?;
+    let header_at_append = std::array::from_fn(|i| dword(&header, i * 4));
+    let table_at_append = qword(&header, 4);
+    let table_offset = table_at_append.checked_sub(arena)?;
+    if header_at_append[0] != 0xc002_9f00 || table_offset & 7 != 0 {
+        return None;
+    }
+    let first_pair = first_in_arena.checked_sub(u32::try_from(table_offset / 8).ok()?)?;
+    if first_pair.checked_add(count)? != header_at_append[3] {
+        return None;
+    }
+    let mut bytes = [0; 38 * 8];
+    memory.probe(position, &mut bytes[..count as usize * 8])?;
+    let pairs = bytes[..count as usize * 8].chunks_exact(8)
+        .map(|pair| [dword(pair, 0), dword(pair, 4)]).collect();
+    Some(PairSlice { caller, source, block, data_cb, data_bounds, arena, table_at_append,
+        header_at_append, capacity, remaining, front_cursor: front.cursor, first_pair, position, pairs })
+}
+
+fn viewport_write(identity: Identity, slice: PairSlice) -> Option<Arc<ViewportWrite>> {
+    let mut words = [0; 6];
+    for (i, word) in words.iter_mut().enumerate() {
+        let tag = 0x10f + i as u32;
+        let mut matches = slice.pairs.iter().filter(|pair| pair[0] == tag);
+        *word = matches.next()?[1];
+        if matches.next().is_some() { return None; }
+    }
+    Some(Arc::new(ViewportWrite { identity, words, slice: Arc::new(slice) }))
+}
+
+fn append(shard: &mut Shard, producer: u64, regs: &[u64; 16], memory: &Memory<'_>, image: u64) {
+    let caller = super::title_rva(memory, regs[5].checked_add(8), image);
+    let (Some(cb), source, count) = (regs[3].checked_sub(0x1f8), regs[15], regs[14] as u32) else { return };
+    let open = shard.open.get_mut(&producer);
+    if matches!(caller, 0x911f3c | 0x1d21a60 | 0x1d226d6) {
+        let expected = if caller == 0x1d226d6 { 38 } else { 16 };
+        if count != expected { return; }
+        let identity = match open.as_ref().map(|p| p.capture.identity).filter(|id| id.cb == cb) {
+            Some(id) => id,
+            None => Identity { epoch: shard.epoch, producer, encoder: 0, cb, mapping: memory.mapping, bind_serial: 0,
+                generation: generation(shard.epoch, cb, memory) },
+        };
+        let write = append_slice(memory, caller, cb, source, count).and_then(|slice| viewport_write(identity, slice));
+        if caller == 0x911f3c && let Some(open) = open && !open.bind_done && identity == open.capture.identity {
+            open.viewport = write.clone();
+        }
+        // Keep a candidate only from a live construction. The cache itself is never a source of viewport words.
+        shard.viewport.retain(|prior| prior.identity.cb != cb || prior.identity.producer != producer);
+        if identity.generation.is_some() && let Some(write) = write {
+            if shard.viewport.len() == OPEN { shard.viewport.pop_front(); }
+            shard.viewport.push_back(write);
+        }
+        return;
+    }
+    let Some(open) = open.filter(|open| !open.bind_done) else { return };
+    if !matches!(caller, 0x9125a3 | 0x912655 | 0x912827) { return; }
+    let expected = match caller {
+        0x9125a3 => 17,
+        0x912655 if open.null_edge => 17,
+        0x912655 => 1,
+        _ => 16,
+    };
+    let pairs = (cb == open.capture.identity.cb && count == expected).then(||
+        append_slice(memory, caller, cb, source, count)).flatten();
+    if pairs.is_none() { open.capture.refuse(Refusal::TargetRecordUnread); }
+    match caller {
+        0x9125a3 => open.depth = pairs,
+        0x912655 => open.companion = pairs,
+        _ => {
+            if let Some(slot) = open.colour_emit { open.colour = Some((slot, pairs)); }
+            else { open.capture.refuse(Refusal::SpotCallUnread); }
+        }
+    }
+}
+
+fn fill_return(open: &mut OpenPass, at: u64, position: u64, memory: &Memory<'_>) {
+    let Some(mut fill) = open.pending_fill.take() else { return };
+    if !matches!((fill.call, at),
+        (0x1d20f2e | 0x1d2103e | 0x1d212e4, 0x1d20cd8)
+        | (0x1d21329, 0x1d2132e) | (0x1d2137c, 0x1d21381)
+        | (0x1d27dda, 0x1d27ddf) | (0x1d23789, 0x1d2378e))
+    {
+        open.pending_fill = Some(fill);
+        return;
+    }
+    fill.returned_position = Some(position);
+    fill.result = match (fill.modifier & 1 != 0, position) {
+        (false, 0) => FillResult::Suppressed,
+        (true, 0) => FillResult::AllocationFailed,
+        (true, _) if position & 3 == 0 => memory.read::<20>(position, 0).map_or(FillResult::Unread, |bytes| {
+            let words = std::array::from_fn(|i| dword(&bytes, i * 4));
+            if words[0] == 0xc003_1502 && words[1..4] == fill.groups
+                && words[4] == (fill.modifier & 0xa038) | 0x41 {
+                FillResult::Emitted { position, words }
+            } else { FillResult::Unread }
+        }),
+        _ => FillResult::Unread,
+    };
+    if open.capture.clear.fills.len() == MAX_FILLS {
+        open.capture.refuse(Refusal::SpotCaptureCapacity);
+        open.capture.refuse(Refusal::ClearIntentUnread);
+    } else {
+        open.capture.clear.fills.push(fill);
+    }
+}
+
+pub(in crate::gpu::native_pass) fn hook(
+    epoch: u64, site: u64, regs: &[u64; 16], rsp: Option<u64>, clear: Option<ClearRequest>, bias: Option<[u32; 2]>,
+) {
+    if !enabled(epoch) { return; }
+    let Some(producer) = super::super::span::producer() else { lose(epoch); return };
+    let memory = Memory::current();
+    let image = crate::jobidle::image_base();
+    with_shard(epoch, producer, |shard| {
+        observe(shard, producer, site, regs, rsp, clear, bias, &memory, image, Identity::current);
+    });
+}
+
+fn observe(
+    shard: &mut Shard, producer: u64, site: u64, regs: &[u64; 16], rsp: Option<u64>,
+    clear: Option<ClearRequest>, bias: Option<[u32; 2]>, memory: &Memory<'_>, image: u64,
+    identity_current: impl Fn(Identity) -> bool,
+) {
+    if site == 0x1d18444 { append(shard, producer, regs, memory, image); return; }
+    let Some(open) = shard.open.get_mut(&producer) else { return };
+    let identity = open.capture.identity;
+    let cb = identity.cb;
+    let encoder = identity.encoder;
+    if identity.mapping != memory.mapping {
+        open.capture.refuse(Refusal::SpotIdentityUnread);
+    }
+    match site {
+        0x911f07 | 0x911f72 if !open.bind_done && regs[3] == encoder => {
+            if super::title_rva(memory, regs[5].checked_add(8), image) != 0x912486 { return; }
+            if site == 0x911f07 {
+                open.viewport_emit = true;
+            } else {
+                let candidate = shard.viewport.iter().rev().find(|write| {
+                    write.identity.producer == producer && write.identity.cb == cb
+                        && identity.generation.is_some() && write.identity.generation == identity.generation
+                }).cloned();
+                open.viewport_done(candidate);
+            }
+        }
+        0x912839 if !open.bind_done && regs[3] == encoder => {
+            let ret = super::title_rva(memory, regs[5].checked_add(8), image);
+            const RETS: [u32; 8] = [0x912497, 0x9124ab, 0x9124bf, 0x9124d3, 0x9124e7, 0x9124fb, 0x91250f, 0x91251f];
+            let index = regs[13] as usize;
+            if RETS.get(index) == Some(&ret) { open.colour_done(index, regs[15]); }
+        }
+        0x91281a if !open.bind_done && regs[3] == encoder => open.colour_emit = Some(regs[13] as usize),
+        0x912558 if !open.bind_done && regs[14] == encoder => open.owner_edge = true,
+        0x912604 if !open.bind_done && regs[14] == encoder => open.null_edge = true,
+        0x912668 if !open.bind_done && regs[14] == encoder => open.depth_done(),
+        0x9133f0 => {
+            if super::title_rva(memory, rsp, image) != 0xa12ef9 { return; }
+            if clear.is_none_or(|request| request.encoder != encoder) {
+                open.capture.refuse(Refusal::ClearIntentUnread);
+            }
+            open.capture.clear.request = clear;
+            open.call(0xa12ef4, Call::Clear, [regs[7], regs[6], regs[2], regs[1], regs[8]], None);
+        }
+        0x91342e if regs[3] == encoder && open.capture.clear.request.is_some() && !open.clear_done => {
+            open.capture.clear.selected_record = Some(regs[0]);
+            let selected = if open.capture.bind.depth == 0 { Some(0) }
+                else { open.capture.bind.depth.checked_add(0x1dc) };
+            if Some(regs[0]) != selected { open.capture.refuse(Refusal::EffectiveAttachmentsUnread); }
+        }
+        0x91350f if open.capture.clear.request.is_some() && !open.clear_done => {
+            let copy = (|| {
+                if regs[7] != cb { return None; }
+                let record = memory.read::<0x88>(regs[6], 0)?;
+                let mips = memory.read::<16>(rsp?, 0)?;
+                let requested = ClearBounds {
+                    slices: [regs[8] as u32, regs[9] as u32],
+                    mips: [dword(&mips, 0), dword(&mips, 8)],
+                };
+                let copy = ClearCopy { address: regs[6], encoded_depth: dword(&record, 0x7c),
+                    record, aspects: regs[2] as u32, requested };
+                (requested.valid() && copy.aspects == 1 && copy.encoded_depth == 0).then_some(copy)
+            })();
+            if copy.is_none() { open.capture.refuse(Refusal::ClearIntentUnread); }
+            open.capture.clear.copied = copy;
+        }
+        0x1d25449 if open.capture.clear.copied.as_ref().is_some_and(|copy| copy.address == regs[13]) => {
+            let bounds = ClearBounds { slices: [regs[14] as u32, regs[7] as u32], mips: [regs[9] as u32, regs[8] as u32] };
+            if bounds.valid() {
+                open.capture.clear.clamped = Some(bounds);
+                let record = &open.capture.clear.copied.as_ref().unwrap().record;
+                let range = dword(record, 0x5c);
+                let expected = ClearBounds {
+                    slices: [range & 0x1fff, ((range >> 13) & 0x7ff) | ((range >> 19) & 0x1800)],
+                    mips: [(range >> 26) & 15, (dword(record, 4) >> 16) & 15],
+                };
+                if expected != bounds { open.capture.refuse(Refusal::ClearIntentUnread); }
+            }
+            else { open.capture.refuse(Refusal::ClearIntentUnread); }
+        }
+        0x91351c if open.capture.clear.copied.is_some() && !open.clear_done => {
+            open.capture.clear.helper_status = Some(regs[0]);
+        }
+        0x913a8a if regs[3] == encoder && open.capture.clear.request.is_some() && !open.clear_done => {
+            open.capture.clear.post_status = Some(regs[0]);
+        }
+        0xa12ef9 => open.finish_clear(),
+        0x1d20f2e | 0x1d2103e | 0x1d212e4 | 0x1d21329 | 0x1d2137c | 0x1d27dda | 0x1d23789
+            if open.capture.clear.request.is_some() && !open.clear_done =>
+        {
+            if regs[7] != cb || open.pending_fill.is_some() {
+                open.capture.refuse(Refusal::ClearIntentUnread);
+            }
+            open.pending_fill = Some(Fill { call: site, groups: [regs[6] as u32, regs[2] as u32, regs[1] as u32],
+                modifier: regs[8] as u32, returned_position: None, result: FillResult::Unread });
+        }
+        0x1d20cd8 | 0x1d2132e | 0x1d21381 | 0x1d27ddf | 0x1d2378e =>
+            fill_return(open, site, regs[0], memory),
+        0xa12fd4 => {
+            let source = [regs[1], regs[7], regs[8]];
+            if regs[0] != encoder { open.capture.refuse(Refusal::SpotIdentityUnread); }
+            let override_selected = source == [source[0]; 3];
+            let locals = [0x40, 0x50, 0x60].map(|off| regs[5].checked_sub(off));
+            if source[0] != 0 && (override_selected || source.map(Some) == locals) {
+                open.raster_sources = Some((source, override_selected));
+            } else {
+                open.capture.refuse(Refusal::SpotCallUnread);
+            }
+        }
+        CLOSE => {
+            if memory.u64(regs[3], 0) != Some(encoder) || memory.u64(encoder, 0) != Some(cb)
+                || !identity_current(identity)
+            {
+                open.capture.refuse(Refusal::SpotIdentityUnread);
+            }
+            open.close(site);
+            let pass = shard.open.remove(&producer).unwrap();
+            shard.publish(pass, true);
+        }
+        _ => {
+            let Some(call) = CALLS.iter().find_map(|&(at, call)| (at == site).then_some(call))
+                else { return };
+            if memory.u64(encoder, 0) != Some(cb) || !identity_current(identity) {
+                open.capture.refuse(Refusal::SpotIdentityUnread);
+            }
+            if matches!(call, Call::Raster(_)) && bias.is_none() { open.capture.refuse(Refusal::SpotCallUnread); }
+            if call == Call::OptionalDrawer {
+                if regs[2] == 0 { open.capture.refuse(Refusal::SpotCallUnread); }
+                open.capture.optional_drawer_taken = Some(true);
+            } else if site == 0xa13063 && open.capture.optional_drawer_taken.is_none() {
+                if regs[2] == 0 {
+                    open.capture.optional_drawer_taken = Some(false);
+                } else {
+                    open.capture.refuse(Refusal::SpotCallUnread);
+                }
+            }
+            if call == Call::DepthStencil {
+                open.capture.raster = open.raster_sources.and_then(|(source, override_selected)|
+                    Some(RasterStores { source, override_selected, bytes: memory.read(encoder, 0x1d8)? }));
+            }
+            open.call(site, call, [regs[7], regs[6], regs[2], regs[1], regs[8]], bias);
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    const PRODUCER: u64 = 9;
+    const ENCODER: u64 = 0x100;
+    const CB: u64 = 0x400;
+    const DATA_CB: u64 = 0x800;
+    const FRAME: u64 = 0x900;
+    const CONTEXT: u64 = 0xa00;
+    const BLOCK: u64 = 0x1100;
+    const RECORD: u64 = 0x7800;
+    const ARENA: u64 = 0x9000;
+    const OWNER: u64 = 0x5000;
+
+    struct Fixture {
+        shard: Shard,
+        bytes: RefCell<Vec<u8>>,
+        pair_offset: u32,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let fixture = Self {
+                shard: Shard { epoch: 7, ..Shard::default() },
+                bytes: RefCell::new(vec![0; 0x10000]),
+                pair_offset: 4,
+            };
+            for (at, value) in [
+                (ENCODER, CB), (CONTEXT, ENCODER),
+                (CB, 0x1000), (CB + 8, 0x7000), (CB + 16, 0x2100), (CB + 24, 0x7000),
+                (CB + 0x200, DATA_CB), (CB + 0x218, BLOCK), (CB + 0x220, ARENA),
+                (DATA_CB, ARENA), (DATA_CB + 8, 0xa000), (DATA_CB + 24, ARENA),
+            ] {
+                fixture.put(at, &value.to_le_bytes());
+            }
+            fixture
+        }
+
+        fn put(&self, at: u64, bytes: &[u8]) {
+            self.bytes.borrow_mut()[at as usize..at as usize + bytes.len()].copy_from_slice(bytes);
+        }
+
+        fn put32(&self, at: u64, word: u32) { self.put(at, &word.to_le_bytes()); }
+
+        fn start(&mut self, caller: u32, depth: u64) {
+            if caller != SPOT { return; }
+            let identity = Identity { epoch: 7, producer: PRODUCER, encoder: ENCODER, cb: CB, mapping: 0,
+                generation: Some(Generation::Ordered(23)), bind_serial: 1 };
+            let mut open = OpenPass::new(identity);
+            let mut set = [0; 80];
+            set[0x40..0x48].copy_from_slice(&depth.to_le_bytes());
+            open.capture.set = Some(set);
+            open.capture.bind = PassSlot { serial: 1, encoder: ENCODER, bind_rva: caller, depth, valid: 1, ..PassSlot::default() };
+            if depth != 0 {
+                let mut registers = [0; 0x88];
+                for (dst, tag) in registers.chunks_exact_mut(8).zip(DEPTH_TAGS) {
+                    dst[..4].copy_from_slice(&tag.to_le_bytes());
+                    dst[4..].copy_from_slice(&(tag + 300).to_le_bytes());
+                }
+                open.capture.stencil_address = Some(0);
+                open.capture.targets = Some(Arc::new(BindTargets { bases: [1, 0, 2], dims: [4, 4, 1],
+                    info: [0x10, 316, 0x11, 317], registers: Some(registers) }));
+            }
+            self.shard.open.insert(PRODUCER, open);
+        }
+
+        fn fire(&mut self, site: u64, values: &[(usize, u64)], clear: Option<ClearRequest>) {
+            let mut regs = [0; 16];
+            regs[5] = FRAME;
+            for &(i, value) in values { regs[i] = value; }
+            let bytes = &self.bytes;
+            let reader = |address: u64, out: &mut [u8]| {
+                let start = usize::try_from(address).ok()?;
+                out.copy_from_slice(bytes.borrow().get(start..start.checked_add(out.len())?)?);
+                Some(())
+            };
+            observe(&mut self.shard, PRODUCER, site, &regs, Some(FRAME + 0x20), clear,
+                matches!(site, 0xa12f27 | 0xa12f55 | 0xa12f83).then_some([4, 5]),
+                &Memory::fixture(&reader), 0, |id| id.generation == Some(Generation::Ordered(23)));
+        }
+
+        fn ret(&self, rva: u64) { self.put(FRAME + 8, &rva.to_le_bytes()); }
+
+        fn append(&mut self, caller: u64, slot: usize, pairs: &[[u32; 2]]) {
+            let count = pairs.len() as u32;
+            let first = self.pair_offset;
+            self.pair_offset += count;
+            self.put32(CB + 0x23c, 300 - self.pair_offset);
+            self.put32(CB + 0x24c, 300);
+            self.put32(BLOCK, 0xc002_9f00);
+            self.put(BLOCK + 4, &(ARENA + 32).to_le_bytes());
+            self.put32(BLOCK + 12, self.pair_offset - 4);
+            for (i, [tag, value]) in pairs.iter().copied().enumerate() {
+                let pos = ARENA + 8 * (first as u64 + i as u64);
+                self.put32(pos, tag);
+                self.put32(pos + 4, value);
+            }
+            self.ret(caller);
+            self.fire(0x1d18444, &[(3, CB + 0x1f8), (13, slot as u64), (14, u64::from(count)), (15, 0x7300)], None);
+        }
+
+        fn viewport(&mut self, emit: bool) {
+            if emit {
+                self.ret(0x912486);
+                self.fire(0x911f07, &[(3, ENCODER)], None);
+                let vp = std::array::from_fn::<_, 16, _>(|i| [0x10f + i as u32, i as u32]);
+                self.append(0x911f3c, 0, &vp);
+            }
+            self.ret(0x912486);
+            self.fire(0x911f72, &[(3, ENCODER)], None);
+        }
+
+        fn colours(&mut self, emit: bool) {
+            for (i, ret) in [0x912497, 0x9124ab, 0x9124bf, 0x9124d3, 0x9124e7, 0x9124fb, 0x91250f, 0x91251f]
+                .into_iter().enumerate()
+            {
+                if emit {
+                    self.fire(0x91281a, &[(3, ENCODER), (13, i as u64)], None);
+                    self.append(0x912827, i, &[[0x318, i as u32]; 16]);
+                }
+                self.ret(ret);
+                self.fire(0x912839, &[(3, ENCODER), (13, i as u64)], None);
+            }
+        }
+
+        fn depth(&mut self, owner: Option<bool>) {
+            let pairs = DEPTH_TAGS.map(|tag| [tag, tag + 300]);
+            match owner {
+                Some(true) => {
+                    self.fire(0x912558, &[(14, ENCODER)], None);
+                    self.append(0x9125a3, 0, &pairs);
+                    self.append(0x912655, 0, &[[0x2fe, 1]]);
+                }
+                Some(false) => {
+                    self.fire(0x912604, &[(14, ENCODER)], None);
+                    self.append(0x912655, 0, &pairs);
+                }
+                None => {}
+            }
+            self.fire(0x912668, &[(14, ENCODER)], None);
+        }
+
+        fn clear(&mut self, draws: &[u64], status: u64, depth: u64) {
+            self.put(FRAME + 0x20, &0xa12ef9u64.to_le_bytes());
+            self.fire(0x9133f0, &[(7, ENCODER), (6, 2)], Some(ClearRequest {
+                encoder: ENCODER, flags: 2, depth_bits: 1.0f32.to_bits(), stencil: 0,
+            }));
+            let selected = if depth == 0 { 0 } else { depth + 0x1dc };
+            self.fire(0x91342e, &[(0, selected), (3, ENCODER)], None);
+            if depth != 0 {
+                self.put(FRAME + 0x20, &[0; 16]);
+                self.put32(FRAME + 0x28, 15);
+                self.put32(RECORD + 0x5c, 2 | 3 << 13);
+                self.fire(0x91350f, &[(7, CB), (6, RECORD), (2, 1), (9, 0x1fff)], None);
+                self.fire(0x1d25449, &[(14, 2), (7, 3), (13, RECORD)], None);
+                for &position in draws {
+                    if position != 0 {
+                        for (i, word) in [0xc003_1502, 2, 3, 4, 0x41].into_iter().enumerate() {
+                            self.put32(position + 4 * i as u64, word);
+                        }
+                    }
+                    self.fire(0x1d21329, &[(7, CB), (6, 2), (2, 3), (1, 4), (8, 1)], None);
+                    self.fire(0x1d2132e, &[(0, position)], None);
+                }
+                self.fire(0x91351c, &[(0, status)], None);
+            }
+            self.fire(0x913a8a, &[(3, ENCODER)], None);
+            self.fire(0xa12ef9, &[], None);
+        }
+
+        fn finish(&mut self, optional: bool, close: bool) {
+            for (site, call) in CALLS.into_iter().skip(1) {
+                if call == Call::OptionalDrawer && !optional { continue; }
+                if call == Call::DepthStencil {
+                    self.fire(0xa12fd4, &[(0, ENCODER), (1, 0xb00), (7, 0xb00), (8, 0xb00)], None);
+                    self.put(ENCODER + 0x1d8, &[123; 48]);
+                }
+                self.fire(site, &[(2, u64::from(call == Call::OptionalDrawer))], None);
+            }
+            if close { self.fire(CLOSE, &[(3, CONTEXT)], None); }
+        }
+
+        fn capture(&self) -> &SpotPassCapture { self.shard.closed.back().unwrap() }
+    }
+
+    #[test]
+    fn spot_full_pass_records_order_and_positions() {
+        let mut f = Fixture::new();
+        f.start(SPOT, OWNER);
+        f.viewport(true);
+        f.colours(true);
+        f.depth(Some(true));
+        f.clear(&[0x1700, 0x1720], 0, OWNER);
+        f.finish(true, true);
+        let capture = f.capture();
+        assert_eq!(capture.refusals, []);
+        assert_eq!(capture.fade_return, Some(CLOSE));
+        assert_eq!(capture.calls.iter().map(|e| e.call).collect::<Vec<_>>(), CALLS.map(|(_, call)| call));
+        assert!(capture.calls.iter().all(|event| event.identity == capture.identity));
+        assert_eq!(capture.raster.as_ref().unwrap().bytes, [123; 48]);
+        assert_eq!(capture.optional_drawer_taken, Some(true));
+        assert!(matches!(&capture.depth, Some(DepthBranch::Owner { depth: Some(d), companion: Some(c) })
+            if d.first_pair == 144 && d.position == ARENA + 8 * 148 && c.first_pair == 161));
+        let clear = &capture.clear;
+        assert_eq!(clear.outcome, Some(ClearOutcome::Fills));
+        assert_eq!(clear.clamped, Some(ClearBounds { slices: [2, 3], mips: [0, 0] }));
+        assert_eq!(clear.copied.as_ref().unwrap().encoded_depth, 0);
+        assert_eq!(clear.fills.iter().map(|f| f.returned_position.unwrap()).collect::<Vec<_>>(), [0x1700, 0x1720]);
+    }
+
+    #[test]
+    fn spot_cache_hit_keeps_checked_viewport_candidate_and_requires_history() {
+        let mut f = Fixture::new();
+        f.start(SPOT, OWNER);
+        let vp = std::array::from_fn::<_, 38, _>(|i| [0x10f + i as u32, 0.5f32.to_bits()]);
+        f.append(0x1d226d6, 0, &vp);
+        f.viewport(false);
+        f.colours(false);
+        f.depth(None);
+        f.clear(&[], 0, OWNER);
+        f.finish(false, true);
+        assert!(matches!(f.capture().depth, Some(DepthBranch::Skipped)));
+        assert!(matches!(&f.capture().viewport, Some(ViewportBranch::Skipped { predecessor_candidate: Some(v) })
+            if v.words[4..] == [0.5f32.to_bits(); 2]));
+        assert!(f.capture().colours.iter().all(|c| matches!(c, Some(ColourBranch::Skipped { selected: 0 }))));
+        assert_eq!(f.capture().refusals, [Refusal::EffectiveAttachmentsUnread]);
+    }
+
+    #[test]
+    fn spot_null_template_uses_the_shared_return_with_seventeen_pairs() {
+        let mut f = Fixture::new();
+        f.start(SPOT, 0);
+        f.viewport(true);
+        f.colours(true);
+        f.depth(Some(false));
+        f.clear(&[], 0, 0);
+        f.finish(false, true);
+        assert!(matches!(&f.capture().depth, Some(DepthBranch::NullTemplate { depth: Some(d) })
+            if d.caller == 0x912655 && d.pairs.len() == 17));
+        assert_eq!(f.capture().refusals, []);
+    }
+
+    #[test]
+    fn spot_clear_noop_requires_a_completed_helper_or_guard() {
+        let mut f = Fixture::new();
+        f.start(SPOT, OWNER);
+        f.clear(&[], 0, OWNER);
+        assert_eq!(f.shard.open[&PRODUCER].capture.clear.outcome, Some(ClearOutcome::NoOp));
+        f.start(SPOT, 0);
+        f.clear(&[], 0, 0);
+        let c = &f.shard.open[&PRODUCER].capture.clear;
+        assert_eq!(c.outcome, Some(ClearOutcome::NoOp));
+        assert_eq!(c.selected_record, Some(0));
+        assert!(c.copied.is_none());
+    }
+
+    #[test]
+    fn spot_partial_clear_preserves_the_emission_before_failure() {
+        let mut f = Fixture::new();
+        f.start(SPOT, OWNER);
+        f.clear(&[0x1700, 0], 0x8a6c_001b, OWNER);
+        let c = &f.shard.open[&PRODUCER].capture;
+        assert_eq!(c.clear.outcome, Some(ClearOutcome::Partial));
+        assert!(matches!(c.clear.fills[0].result, FillResult::Emitted { position: 0x1700, .. }));
+        assert_eq!(c.clear.fills[1].result, FillResult::AllocationFailed);
+        assert_eq!(c.refusals, [Refusal::ClearIntentUnread]);
+    }
+
+    #[test]
+    fn spot_unclosed_pass_cannot_publish_a_completed_capture() {
+        let mut f = Fixture::new();
+        f.start(SPOT, OWNER);
+        f.clear(&[0x1700], 0, OWNER);
+        f.finish(false, false);
+        assert!(f.shard.closed.is_empty());
+        let pass = f.shard.open.remove(&PRODUCER).unwrap();
+        f.shard.publish(pass, false);
+        assert_eq!(f.capture().fade_return, None);
+        assert!(f.capture().refusals.contains(&Refusal::SpotPassUnclosed));
+    }
+
+    #[test]
+    fn spot_disabled_light_has_no_bind_entry_and_no_capture() {
+        let mut f = Fixture::new();
+        f.fire(0xa12e48, &[], None);
+        f.fire(0xa130d4, &[], None);
+        assert!(f.shard.open.is_empty());
+        assert!(f.shard.closed.is_empty());
+    }
+
+    #[test]
+    fn spot_off_hook_does_no_capture() {
+        assert!(!enabled(0));
+        hook(0, 0x1d18444, &[u64::MAX; 16], Some(u64::MAX), None, None);
+        assert_eq!(spot_pass(0, PRODUCER, 1).unwrap_err(), Refusal::PacketConsumedUnchecked);
+    }
+}

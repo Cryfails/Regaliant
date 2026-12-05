@@ -11,14 +11,16 @@ use crate::gpu::vk::defer::{self, RoomError, RoomSnap};
 pub(in crate::gpu::native_pass) use super::draw::Draw;
 
 macro_rules! refusals {
-    ($($variant:ident => $name:literal),+ $(,)?) => {
+    ($($variant:ident => $name:literal),+; $($c2:ident => $c2_name:literal),+ $(,)?) => {
         #[derive(Clone, Copy, Debug, Eq, PartialEq)]
         #[repr(usize)]
-        pub(in crate::gpu) enum Refusal { $($variant),+ }
+        pub(in crate::gpu) enum Refusal { $($variant),+, $($c2),+ }
         impl Refusal {
+            /// The shared refusal rows. C2-W also has its seal witness.
             pub(in crate::gpu::native_pass) const ALL: &[Self] = &[$(Self::$variant),+];
+            pub(in crate::gpu::native_pass) const C2_ALL: &[Self] = &[$(Self::$variant),+, $(Self::$c2),+];
             pub(in crate::gpu::native_pass) const fn name(self) -> &'static str {
-                match self { $(Self::$variant => $name),+ }
+                match self { $(Self::$variant => $name),+, $(Self::$c2 => $c2_name),+ }
             }
         }
     };
@@ -48,6 +50,28 @@ refusals! {
     ShActionUnknown => "sh_action_unknown", ShActionDiffers => "sh_action_differs", PartExtended => "part_extended",
     SpanUnwatched => "span_unwatched", SpanStateUnread => "span_state_unread", SpanStateUnowned => "span_state_unowned",
     SpanStateDiffers => "span_state_differs", SpanTargetChanged => "span_target_changed", SpanPairsUnproven => "span_pairs_unproven",
+    EmitMissing => "emit_missing", SgprRoomShort => "sgpr_room_short";
+    CpuArgsUnproven => "cpu_args_unproven",
+    PrimitiveTypeUnread => "primitive_type_unread", RasterModeUnread => "raster_mode_unread",
+    RasterizerDiscardUnread => "rasterizer_discard_unread", RasterizerDiscardDiffers => "rasterizer_discard_differs",
+    RasterizerDiscardUnsupported => "rasterizer_discard_unsupported",
+    PolygonModeUnread => "polygon_mode_unread", PolygonModeDiffers => "polygon_mode_differs",
+    PolygonModeUnsupported => "polygon_mode_unsupported",
+    LineWidthUnread => "line_width_unread", LineWidthDiffers => "line_width_differs", LineWidthUnproven => "line_width_unproven",
+    SampleCountUnread => "sample_count_unread", SampleCountDiffers => "sample_count_differs",
+    SampleCountUnsupported => "sample_count_unsupported",
+    DepthBiasUnproven => "depth_bias_unproven", ViewportVteUnread => "viewport_vte_unread",
+    ViewportWordsUnread => "viewport_words_unread", ScissorUnread => "scissor_unread",
+    DepthFormatUnread => "depth_format_unread", DepthRenderUnread => "depth_render_control_unread",
+    ShaderControlUnread => "shader_control_unread", StencilRefmaskUnread => "stencil_refmask_unread",
+    SampleMaskUnread => "sample_mask_unread", AlphaCoverageUnread => "alpha_to_coverage_unread",
+    StreamoutUnproven => "streamout_unproven", ClearIntentUnread => "clear_intent_unread",
+    WitnessAbsent => "witness_absent", PacketConsumedUnchecked => "packet_consumed_unchecked",
+    NumInstancesZero => "num_instances_zero", InstanceSlotReadDiffers => "instance_slot_read_differs",
+    DrawInitiatorUnsupported => "draw_initiator_unsupported",
+    DrawLocationUnread => "draw_location_unread", DrawLocationDiffers => "draw_location_differs",
+    MrtClassMismatch => "mrt_class_mismatch", MrtTargetClassUnknown => "mrt_target_class_unknown",
+    MrtExportClassUnknown => "mrt_export_class_unknown", PixelInputControl => "pixel_input_control",
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -349,8 +373,7 @@ impl ProgramFacts {
     pub(in crate::gpu) const UNKNOWN: Self = Self { cpu_args: None, uses_base_word: None };
 }
 
-/// A member as the sealed walk holds it. The packet's location word is assumed 0 (Agc names no
-/// locations); the live word is compared at the claim.
+/// A member as the sealed walk holds it. The stage fallback is separate from the DRAW location.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::gpu) struct ShMember {
     pub record: [u32; 5],
@@ -405,10 +428,31 @@ impl ShSource for Frozen<'_> {
 pub(in crate::gpu) fn sh_decide(
     g: &ShGlobals, facts: ProgramFacts, m: &ShMember,
 ) -> Result<[Option<(u32, u32)>; 2], ShStop> {
+    sh_decide_inner(g, facts, m, 0)
+}
+
+pub(in crate::gpu::native_pass) fn instance_location(packed: u32, fallback: u32) -> u32 {
+    match packed >> 16 { 0 => fallback, location => location }
+}
+
+pub(in crate::gpu::native_pass) fn sh_decide_at(
+    g: &ShGlobals, facts: ProgramFacts, m: &ShMember, packed: u32,
+) -> Result<[Option<(u32, u32)>; 2], ShStop> {
+    let vertex = packed & 0xffff;
+    let instance = instance_location(packed, m.inst_loc);
+    if ![vertex, instance].into_iter().all(|slot| slot == 0 || (GS_USER_DATA..GS_USER_DATA + 32).contains(&slot)) {
+        return Err(ShStop::Unknown);
+    }
+    sh_decide_inner(g, facts, m, packed)
+}
+
+fn sh_decide_inner(g: &ShGlobals, facts: ProgramFacts, m: &ShMember, packed: u32) -> Result<[Option<(u32, u32)>; 2], ShStop> {
+    let vertex = packed & 0xffff;
+    let instance = instance_location(packed, m.inst_loc);
     let (base, count, bits) = m.index;
     let size = match bits / 8 { 2 => Some(2), 4 => Some(4), _ => None };
     let s = Frozen { g, facts, index: (size, count, base), unknown: std::cell::Cell::new(false) };
-    let card = card_check(&s, true, 0, m.inst_loc, m.rec_addr, 20);
+    let card = card_check(&s, true, vertex, instance, m.rec_addr, 20);
     if s.unknown.get() { return Err(ShStop::Unknown); }
     let path = match card {
         Ok(_) => DrawShPath::Card,
@@ -419,7 +463,7 @@ pub(in crate::gpu) fn sh_decide(
             if (count != 0 && w[2] as u64 + w[0] as u64 > count as u64) || size.is_none() {
                 return Err(ShStop::IndexBounds);
             }
-            let ok = base_ok(&s, 0, m.inst_loc);
+            let ok = base_ok(&s, vertex, instance);
             if s.unknown.get() { return Err(ShStop::Unknown); }
             if !ok {
                 DrawShPath::Cpu
@@ -432,7 +476,7 @@ pub(in crate::gpu) fn sh_decide(
             }
         }
     };
-    Ok(sh_writes(path, 0, m.inst_loc, m.record))
+    Ok(sh_writes(path, packed, m.inst_loc, m.record))
 }
 
 /// Commands a native part of `members` members can record: the 72 of the
@@ -449,15 +493,21 @@ pub(in crate::gpu::native_pass) fn words_known(members: usize) -> usize {
         + members.saturating_mul(6)
 }
 
-/// Before P3 a part's word need is unknown, so no part reserves in game. The
-/// open step refuses it by name: `unheld`, `defer_room_short` (the ops alone
-/// would take the list past what `recycle` keeps), else `room_unknown_p3`.
-pub(in crate::gpu::native_pass) fn room_open(members: usize, snap: Option<RoomSnap>, ready: bool) -> Refusal {
+/// The open step's room decision while no part reserves in game (no emit exists yet). `need` is P3's arena
+/// words for the part, or the reason it has none. Refused by name, in order: `unheld`; `defer_room_short` (the
+/// ops, and the words when the need is known, would take the list past what `recycle` keeps: the one decision
+/// `defer::native_reserve` makes, `defer::recycle_fits`); the need's own refusal; else `emit_missing` (the part
+/// fits but nothing can record it yet).
+pub(in crate::gpu::native_pass) fn room_open(
+    members: usize, need: Result<usize, Refusal>, snap: Option<RoomSnap>, ready: bool,
+) -> Refusal {
     let Some(snap) = snap.filter(|_| ready) else { return Refusal::Unheld; };
-    if snap.ops_len.saturating_add(ops_need(members)) > defer::RECYCLE_OPS {
-        Refusal::DeferRoomShort
-    } else {
-        Refusal::RoomUnknownP3
+    if !defer::recycle_fits(snap.ops_len, ops_need(members), snap.words_len, need.unwrap_or(0)) {
+        return Refusal::DeferRoomShort;
+    }
+    match need {
+        Ok(_) => Refusal::EmitMissing,
+        Err(reason) => reason,
     }
 }
 
@@ -581,11 +631,18 @@ pub(in crate::gpu) struct HandBack {
     pub record: Option<super::span::SpanRecord>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu) enum StateWord {
+    Register(crate::gpu::cp::Space, u32),
+    Wireframe,
+}
+
 pub(in crate::gpu) trait C3Port {
     /// The globals of the old arm's path predicates, read now.
     fn sh_globals(&mut self) -> ShGlobals;
     /// The location word (BASE_VTX_LOC, START_INST_LOC) of the DRAW packet at `at`.
-    fn live_location(&mut self, at: u64) -> u32;
+    fn fetched_location(&mut self, at: u64, fetch: Option<super::span::Fetch<'_>>) -> Option<u32>;
+    fn native_executor(&self) -> Option<&crate::gpu::exec::Exec> { None }
     /// Takes the rendering instance for a depth-only native draw with these per-aspect writes.
     fn claim_rendering(&mut self, uses: &NativeUses<'_>, writes: [bool; 2]) -> Result<Claimed, Stopped>;
     /// Batch, command buffer, rendering instance and target as they stand now.
@@ -597,6 +654,9 @@ pub(in crate::gpu) trait C3Port {
     fn open_span(&mut self, record: super::span::SpanRecord, at: u64);
     /// A live context, SH or uconfig register of the CP.
     fn live_reg(&mut self, space: crate::gpu::cp::Space, index: u32) -> u32;
+    // C2W.35 supplies the validity-aware witness. A zero from live_reg is
+    // insufficient because the CP can return it for an unwritten entry.
+    fn checked_state_word(&self, _at: u64, _word: StateWord) -> Option<u32> { None }
     /// The span met a state packet it did not expect: the part must end at its next member.
     fn span_broken(&mut self) -> bool;
     /// The recording ends before the part's last member: the span's range ends at `hi`, the DRAW of the
@@ -709,9 +769,9 @@ pub(super) fn root_witness(
     }
 }
 
-pub(super) fn live_witnesses(clip: u32, clamp: u32, shader: (u32, u32), viewport_equal: bool) -> Result<(), Refusal> {
+pub(super) fn live_witnesses(clip: (u32, u32), clamp: u32, shader: (u32, u32), viewport_equal: bool) -> Result<(), Refusal> {
     // Bits 27:26 are 0b01 and the kill bit (22) is clear: the old body skips a draw with the kill bit set (C2W.27).
-    if !clip_witness(clip) { return Err(Refusal::DepthClip); }
+    if clip.0 != clip.1 { return Err(Refusal::DepthClip); }
     if !viewport_equal { return Err(Refusal::Viewport); }
     if clamp != 0f32.to_bits() { return Err(Refusal::BiasClamp); }
     if shader.0 != shader.1 { return Err(Refusal::ShaderControl); }
@@ -724,7 +784,7 @@ pub(super) fn live_witnesses(clip: u32, clamp: u32, shader: (u32, u32), viewport
 // (`emit::State::from_facts`) both call, each with its own inputs: the old side fills them from the CP's registers,
 // the native side from sealed records. No lock, no allocation.
 
-pub(in crate::gpu) use super::emit::State as EmitState;
+pub(in crate::gpu) use super::emit::{RasterEmission, State as EmitState};
 
 /// DB_DEPTH_CONTROL ZFUNC / STENCILFUNC.
 #[inline(always)]
@@ -813,16 +873,6 @@ pub(in crate::gpu) fn viewport_of(vte: u32, console: [u32; 6], area: (u32, u32))
 /// 0x003 (SPEC-C1-WITNESS.md row 83) is not read by the old draw.
 #[inline(always)]
 pub(in crate::gpu) fn depth_clamp_of(clip: u32) -> bool { clip & (3 << 26) != 0 }
-
-/// The PA_CL_CLIP_CNTL word the native part's draws carry, a game immediate in its closed window (WD-7B section 5: bits
-/// 26 and 27 are 0b01): the same register and bits `depth_clamp_of` reads in the old draw, so the clamp the native State
-/// takes is `depth_clamp_of(NATIVE_CLIP)`.
-pub(in crate::gpu) const NATIVE_CLIP: u32 = 1 << 26;
-
-/// The witness for `NATIVE_CLIP`: the live word's bits 27:26 are 0b01 and its kill bit (22: the old draw skips the draw)
-/// is clear.
-#[inline(always)]
-pub(in crate::gpu) fn clip_witness(clip: u32) -> bool { clip & (3 << 26 | 1 << 22) == NATIVE_CLIP }
 
 /// One face of the stencil state as the old draw records it (the four `cmd_set_stencil_*` of a face).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -936,8 +986,7 @@ pub(in crate::gpu) fn stencil_consumed(dctl: u32, sctl: u32) -> bool {
 }
 
 /// What the old core fixes for every draw, set in `draw_inner_body` (discard, depth bounds off, line width 1.0) and in
-/// the graphics pipeline create infos (`old_fixed_infos`: fill mode, one sample). The native part takes these four (and
-/// only these four) from here: `rasterizer_discard`, `polygon_mode`, `line_width` and `samples`.
+/// the graphics pipeline create infos (`old_fixed_infos`: fill mode, one sample).
 #[derive(Clone, Copy, Debug)]
 pub(in crate::gpu) struct OldFixed {
     pub rasterizer_discard: bool,
@@ -1031,49 +1080,19 @@ impl GameFixed {
     }
 }
 
-/// `prim` (VGT_PRIMITIVE_TYPE & 0x3F) as the native part expects: the live word's low six bits are the sealed type.
-#[inline(always)]
-pub(in crate::gpu) fn prim_witness(live: u32, sealed: u32) -> Result<(), Refusal> {
-    if live & 0x3F == sealed { Ok(()) } else { Err(Refusal::RasterWitness) }
-}
-
-/// The bits of PA_SU_SC_MODE_CNTL the native raster value stands for: cull (bits 0-1), winding (2), the bits the walk's
-/// raster mode shifts into 5-6, 8 and 9, and the two polygon offset face enables (11, 12).
-pub(in crate::gpu) const MODE_WITNESS_BITS: u32 = 0x1F | 0x360 | 0x1800;
-
-/// Whether a trace has proven which face bit the native raster value's bias sets: bits 11 and 12 are INFERRED to both be
-/// set (RASTER_BIAS_ENABLE). Until it has, a native mode with a face bit refuses.
-pub(in crate::gpu) const FACE_BIT_PROVEN: bool = false;
-
-/// The native mode word against the live PA_SU_SC_MODE_CNTL.
-#[inline(always)]
-pub(in crate::gpu) fn mode_witness(native: u32, live: u32) -> Result<(), Refusal> {
-    if native & (3 << 11) != 0 && !FACE_BIT_PROVEN { return Err(Refusal::RasterWitness); }
-    if live & MODE_WITNESS_BITS == native & MODE_WITNESS_BITS { Ok(()) } else { Err(Refusal::RasterWitness) }
-}
-
-/// The five polygon offset words (clamp, front scale and offset, back scale and offset) against the live registers.
-#[inline(always)]
-pub(in crate::gpu) fn bias_witness(sealed: [u32; 5], live: [u32; 5]) -> Result<(), Refusal> {
-    if sealed == live { Ok(()) } else { Err(Refusal::RasterWitness) }
-}
-
-/// The sealed DB_DEPTH_CONTROL and DB_STENCIL_CONTROL against the live words.
-#[inline(always)]
-pub(in crate::gpu) fn controls_witness(sealed: [u32; 2], live: [u32; 2]) -> Result<(), Refusal> {
-    if sealed == live { Ok(()) } else { Err(Refusal::PresetUnavailable) }
-}
-
-/// The native part's depth decision from its sealed registers and the live ones: both must pass `ds_decision`, and both must
-/// give the same draw (aspects, tests, write marks and clears; the stencil words are the sealed side's 0, which a
-/// stencil that is not consumed never reads). A difference is the live value that the old draw would use.
+/// Compare the source words before running the shared depth/stencil decision.
 pub(in crate::gpu) fn claim_ds(sealed: &DsRegs, live: &DsRegs, writes: [bool; 2]) -> Result<(), Refusal> {
-    ds_decision(sealed, writes)?;
-    ds_decision(live, writes)?;
-    let (a, b) = (sealed.facts(), live.facts());
-    let same = (a.has_z, a.has_s, a.z_test, a.z_write, a.s_test, a.s_write, a.clear_z, a.clear_s)
-        == (b.has_z, b.has_s, b.z_test, b.z_write, b.s_test, b.s_write, b.clear_z, b.clear_s);
-    if same { Ok(()) } else { Err(Refusal::DsWritesDiffer) }
+    if sealed.db_render != live.db_render {
+        return Err(if live.db_render & 3 != 0 { Refusal::ClearSubstitution } else { Refusal::DsWritesDiffer });
+    }
+    if (sealed.depth_aspect, sealed.stencil_aspect, sealed.zinfo, sealed.dctl, sealed.sctl, sealed.shader_control, sealed.export_tune)
+        != (live.depth_aspect, live.stencil_aspect, live.zinfo, live.dctl, live.sctl, live.shader_control, live.export_tune)
+        || (stencil_consumed(sealed.dctl, sealed.sctl)
+            && (sealed.refm, sealed.refm_bf) != (live.refm, live.refm_bf))
+    {
+        return Err(Refusal::DsWritesDiffer);
+    }
+    ds_decision(sealed, writes)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1164,7 +1183,7 @@ mod tests {
 
     #[test]
     fn t2_refusals_stale_flush_and_give_back_precede_claim() {
-        for &reason in Refusal::ALL {
+        for &reason in Refusal::C2_ALL {
             let result = preflight::<()>(TAG, 0..3, BATCH, CLEAR, || Err(Stopped::Refused(reason)));
             assert!(matches!(result, Preflight::Refused(found) if found == reason));
         }
@@ -1185,11 +1204,11 @@ mod tests {
         assert_eq!(root_witness(0, true, [4, 8], || panic!()), Err(Refusal::Root));
         assert_eq!(root_witness(2, true, [4, 8], || [4, 8]), Ok(()));
         assert_eq!(root_witness(2, true, [4, 8], || [4, 9]), Err(Refusal::Root));
-        assert_eq!(live_witnesses(1 << 26, 0, (0x43, 0x43), true), Ok(()));
-        assert_eq!(live_witnesses(0, 0, (0x43, 0x43), true), Err(Refusal::DepthClip));
-        assert_eq!(live_witnesses(1 << 26, 0, (0x43, 0x43), false), Err(Refusal::Viewport));
-        assert_eq!(live_witnesses(1 << 26, 1 << 31, (0x43, 0x43), true), Err(Refusal::BiasClamp));
-        assert_eq!(live_witnesses(1 << 26, 0, (0x43, 0x42), true), Err(Refusal::ShaderControl));
+        assert_eq!(live_witnesses((1 << 26, 1 << 26), 0, (0x43, 0x43), true), Ok(()));
+        assert_eq!(live_witnesses((0, 1 << 26), 0, (0x43, 0x43), true), Err(Refusal::DepthClip));
+        assert_eq!(live_witnesses((1 << 26, 1 << 26), 0, (0x43, 0x43), false), Err(Refusal::Viewport));
+        assert_eq!(live_witnesses((1 << 26, 1 << 26), 1 << 31, (0x43, 0x43), true), Err(Refusal::BiasClamp));
+        assert_eq!(live_witnesses((1 << 26, 1 << 26), 0, (0x43, 0x42), true), Err(Refusal::ShaderControl));
         assert_eq!(DRAWN.iter().find(|(name, _)| *name == "objects_layout_and_plan").unwrap().1, Source::A7Program);
     }
 
@@ -1391,16 +1410,48 @@ mod tests {
     #[test]
     fn room_open_refuses_before_p3_by_name() {
         let snap = |ops_len| Some(RoomSnap { generation: 1, cb: 5, ops_len, ops_cap: 2 << 20, words_len: 0, words_cap: 0 });
-        assert_eq!(room_open(3, None, true), Refusal::Unheld);
-        assert_eq!(room_open(3, snap(0), false), Refusal::Unheld);
-        assert_eq!(room_open(3, snap(0), true), Refusal::RoomUnknownP3);
-        assert_eq!(room_open(usize::MAX, snap(0), true), Refusal::DeferRoomShort);
+        let unknown = Err(Refusal::RoomUnknownP3);
+        assert_eq!(room_open(3, unknown, None, true), Refusal::Unheld);
+        assert_eq!(room_open(3, unknown, snap(0), false), Refusal::Unheld);
+        assert_eq!(room_open(3, unknown, snap(0), true), Refusal::RoomUnknownP3);
+        assert_eq!(room_open(usize::MAX, unknown, snap(0), true), Refusal::DeferRoomShort);
         let members = 100;
         let edge = defer::RECYCLE_OPS - ops_need(members);
-        assert_eq!(room_open(members, snap(edge), true), Refusal::RoomUnknownP3);
-        assert_eq!(room_open(members, snap(edge + 1), true), Refusal::DeferRoomShort);
+        assert_eq!(room_open(members, unknown, snap(edge), true), Refusal::RoomUnknownP3);
+        assert_eq!(room_open(members, unknown, snap(edge + 1), true), Refusal::DeferRoomShort);
         assert_eq!((ops_need(0), ops_need(3)), (72, 93));
         assert_eq!(words_known(3) - words_known(0), 18);
+    }
+
+    #[test]
+    fn room_open_refuses_by_name_with_the_need() {
+        let snap = |ops_len, words_len| Some(RoomSnap { generation: 1, cb: 5, ops_len, ops_cap: 2 << 20, words_len, words_cap: 0 });
+        let members = 100;
+        let words = 5000;
+        // unheld comes first, whatever the need.
+        assert_eq!(room_open(members, Ok(words), None, true), Refusal::Unheld);
+        assert_eq!(room_open(members, Err(Refusal::StoreMiss), snap(0, 0), false), Refusal::Unheld);
+        // A known need that fits: emit_missing.
+        assert_eq!(room_open(members, Ok(words), snap(0, 0), true), Refusal::EmitMissing);
+        // The ops edge: defer_room_short beats the need's own refusal.
+        let ops_edge = defer::RECYCLE_OPS - ops_need(members);
+        assert_eq!(room_open(members, Ok(words), snap(ops_edge, 0), true), Refusal::EmitMissing);
+        assert_eq!(room_open(members, Ok(words), snap(ops_edge + 1, 0), true), Refusal::DeferRoomShort);
+        assert_eq!(room_open(members, Err(Refusal::StoreMiss), snap(ops_edge + 1, 0), true), Refusal::DeferRoomShort);
+        // The words edge counts only when the need is known: `recycle_fits` is the reserve's own test.
+        let words_edge = (1usize << 24) - words;
+        assert_eq!(room_open(members, Ok(words), snap(0, words_edge), true), Refusal::EmitMissing);
+        assert_eq!(room_open(members, Ok(words), snap(0, words_edge + 1), true), Refusal::DeferRoomShort);
+        assert_eq!(room_open(members, Err(Refusal::StoreMiss), snap(0, words_edge + 1), true), Refusal::StoreMiss);
+        // The edges are `recycle_fits`' edges.
+        assert!(defer::recycle_fits(ops_edge, ops_need(members), words_edge, words));
+        assert!(!defer::recycle_fits(ops_edge + 1, ops_need(members), words_edge, words));
+        assert!(!defer::recycle_fits(ops_edge, ops_need(members), words_edge + 1, words));
+        // The need's own refusal, then (known need) emit_missing.
+        for reason in [Refusal::StoreMiss, Refusal::SgprRoomShort, Refusal::HeaderChanged, Refusal::StoreUnformed] {
+            assert_eq!(room_open(members, Err(reason), snap(0, 0), true), reason);
+        }
+        assert_eq!((Refusal::EmitMissing.name(), Refusal::SgprRoomShort.name()), ("emit_missing", "sgpr_room_short"));
     }
 
     #[test]
@@ -1835,12 +1886,9 @@ mod tests {
         for clip in [0, 1 << 22, 1 << 26, 1 << 27, 3 << 26, 3 << 26 | 1 << 22, 1 << 16, 0xFFFF_FFFF] {
             assert_eq!(depth_clamp_of(clip), clip & (1 << 26 | 1 << 27) != 0, "{clip:#x}");
         }
-        // The native part's clip immediate is one of those bits, so the clamp it takes is the old draw's for that word, and
-        // its witness holds the kill bit clear as well.
-        assert!(depth_clamp_of(NATIVE_CLIP));
-        assert!(clip_witness(NATIVE_CLIP) && clip_witness(NATIVE_CLIP | 1 << 16));
-        assert!(!clip_witness(0) && !clip_witness(1 << 27) && !clip_witness(3 << 26) && !clip_witness(NATIVE_CLIP | 1 << 22));
-        assert_eq!(live_witnesses(NATIVE_CLIP | 1 << 22, 0, (0x43, 0x43), true), Err(Refusal::DepthClip));
+        for bit in [16, 22, 27] {
+            assert_eq!(live_witnesses((1 << 26 | 1 << bit, 1 << 26), 0, (0x43, 0x43), true), Err(Refusal::DepthClip));
+        }
     }
 
     /// C2W.27: the old pipeline's create infos are the one place the seven fields' old values come from. `old_implied` is
@@ -1900,30 +1948,6 @@ mod tests {
     }
 
     #[test]
-    fn c2w_27_the_raster_witnesses_refuse_by_name() {
-        assert_eq!(prim_witness(4, 4), Ok(()));
-        assert_eq!(prim_witness(0x44, 4), Ok(()));
-        assert_eq!(prim_witness(5, 4), Err(Refusal::RasterWitness));
-        // The mode: bits outside the witnessed ones are not compared; cull, winding and the shifted bits are.
-        assert_eq!(mode_witness(0, 0x40000), Ok(()));
-        assert_eq!(mode_witness(0x125, 0x125), Ok(()));
-        assert_eq!(mode_witness(0x125, 0x124), Err(Refusal::RasterWitness));
-        assert_eq!(mode_witness(0, 0x1000), Err(Refusal::RasterWitness));
-        // A face bit is inferred, not proven: native refuses it even when the live word matches.
-        assert!(!FACE_BIT_PROVEN);
-        assert_eq!(mode_witness(3 << 11, 3 << 11), Err(Refusal::RasterWitness));
-        assert_eq!(bias_witness([1, 2, 3, 4, 5], [1, 2, 3, 4, 5]), Ok(()));
-        for i in 0..5 {
-            let mut live = [1, 2, 3, 4, 5];
-            live[i] += 1;
-            assert_eq!(bias_witness([1, 2, 3, 4, 5], live), Err(Refusal::RasterWitness), "word {i}");
-        }
-        assert_eq!(controls_witness([0x781, 0], [0x781, 0]), Ok(()));
-        assert_eq!(controls_witness([0x781, 0], [0x783, 0]), Err(Refusal::PresetUnavailable));
-        assert_eq!(controls_witness([0x781, 0], [0x781, 1]), Err(Refusal::PresetUnavailable));
-    }
-
-    #[test]
     fn c2w_27_stencil_reference_and_masks_are_consumed_unless_the_stencil_cannot_use_them() {
         // Test off: never consumed. ALWAYS both faces with all KEEP: not consumed. Anything else with the test on: consumed.
         assert!(!stencil_consumed(0, 0x321));
@@ -1940,11 +1964,18 @@ mod tests {
     #[test]
     fn c2w_27_claim_ds_holds_the_sealed_decision_against_the_live_one() {
         let sealed = DsRegs { depth_aspect: true, stencil_aspect: true, zinfo: 3, dctl: 0x0070_0786, ..Default::default() };
-        let live = DsRegs { refm: 0x00FF_00FF, shader_control: 0x43, ..sealed };
+        let live = DsRegs { refm: 0x00FF_00FF, ..sealed };
         assert_eq!(sealed.writes(), [true, false]);
         assert_eq!(claim_ds(&sealed, &live, [true, false]), Ok(()));
-        // The sealed side's own refusals come first.
-        assert_eq!(claim_ds(&DsRegs { dctl: 0x0070_0780, ..sealed }, &live, [true, false]), Err(Refusal::Target));
+        let no_tests = DsRegs { dctl: 0x0070_0780, ..sealed };
+        assert_eq!(claim_ds(&no_tests, &no_tests, [true, false]), Err(Refusal::Target));
+        for different in [DsRegs { zinfo: sealed.zinfo | 0x100, ..live },
+            DsRegs { dctl: sealed.dctl | 0x1000_0000, ..live },
+            DsRegs { shader_control: 0x43, ..live }, DsRegs { db_render: 0x100, ..live }]
+        {
+            assert_eq!(different.writes(), sealed.writes());
+            assert_eq!(claim_ds(&sealed, &different, [true, false]), Err(Refusal::DsWritesDiffer));
+        }
         assert_eq!(claim_ds(&sealed, &live, [true, true]), Err(Refusal::DsWritesDiffer));
         // The live registers must pass the old body's decision too: a clear is the old body's, a tuned word too.
         assert_eq!(claim_ds(&sealed, &DsRegs { db_render: 1, ..live }, [true, false]), Err(Refusal::ClearSubstitution));

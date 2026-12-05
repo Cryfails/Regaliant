@@ -2833,6 +2833,28 @@ pub(in crate::gpu) fn backing_check_try(s: &BackingStamp) -> Result<(), BackingR
     g.as_ref().ok_or(BackingRefusal::Replaced)?.backing_valid(s)
 }
 
+/// Compatibility query for the native buffer resolver's settle (`rres_settle::settle_copied`): does any image the
+/// old cache holds GPU-written overlap the guest `ranges` (sorted, disjoint, non-empty)? Read only, and the cache's
+/// lock is taken without waiting: `Err(())` is a busy lock. It answers yes for an image with GPU-written blocks
+/// (`gpu_parts`). An image with no known guest span (no exact T# seen, or 3D) has an unknown extent: it reaches every
+/// byte from its base, so it never reads as clear. Its `bytes` is the host allocation (`req.size`), not a guest
+/// extent, and can be smaller (swizzle padding, mip tail, 3D tiling). Unlike `gpu_written_spans`, whose empty answer
+/// can also mean an unknown span. No cache yet: nothing is written.
+#[allow(dead_code, clippy::result_unit_err)]
+pub(in crate::gpu) fn gpu_written_overlap_try(ranges: &[(u64, u64)]) -> Result<bool, ()> {
+    debug_assert!(ranges.windows(2).all(|w| w[0].0.saturating_add(w[0].1) <= w[1].0));
+    let g = IMAGES.try_lock().ok_or(())?;
+    let Some(im) = g.as_ref() else { return Ok(false) };
+    Ok(im.map.iter().any(|(k, img)| {
+        if !img.gpu_written && img.gpu_parts.is_empty() {
+            return false;
+        }
+        let end = if img.span == 0 { u64::MAX } else { k.base.saturating_add(img.span) };
+        let at = ranges.partition_point(|&(b, n)| b.saturating_add(n) <= k.base);
+        ranges.get(at).is_some_and(|&(b, n)| n != 0 && b < end)
+    }))
+}
+
 /// `Images::publish_native_depth` for a hand-back (`Exec::publish_native_depth`, which holds the
 /// mapping lock), with the cache's lock taken without waiting, and the pending state `with`
 /// publishes after its closure.

@@ -26,6 +26,7 @@ mod clear;
 pub(in crate::gpu) mod handback;
 pub(in crate::gpu) mod whole;
 pub(in crate::gpu) mod depth_pass;
+pub(in crate::gpu) mod upload;
 #[cfg(test)]
 mod tests;
 

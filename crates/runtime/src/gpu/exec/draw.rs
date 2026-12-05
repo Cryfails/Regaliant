@@ -2530,10 +2530,6 @@ impl Exec {
     ) {
         use crate::gpu::native_pass::witness as np;
         use np::lower_draw::Path;
-        // A buffered append has not established a separately issued draw.
-        if matches!(path, Path::RepeatCpu | Path::RepeatCard) {
-            crate::gpu::native_pass::packet::acknowledge_keymap_old();
-        }
         let old_path = match path {
             Path::RepeatCpu => OldPath::Repeat,
             Path::Append => OldPath::Append,
@@ -2541,6 +2537,10 @@ impl Exec {
         };
         np::Batch::record_old(&mut self.native_batch, old_path);
         np::Batch::record(&mut self.native_batch, || {
+            // A buffered append has not established a separately issued draw.
+            if matches!(path, Path::RepeatCpu | Path::RepeatCard) {
+                crate::gpu::native_pass::packet::acknowledge_keymap_old();
+            }
             let epoch = np::lower_draw::epoch();
             let lower_draw = (epoch != 0).then_some(np::lower_draw::Stamp::new(epoch, path));
             let pipeline = if lower_draw.is_some() {

@@ -372,7 +372,7 @@ fn rec_lifetime_binds_the_recorded_construction() {
         let span = cb.span();
         assert_eq!(budgeted(|| lifetime(Some(&record), cb.key(), &span, None)), Ok(0));
         // A repeat names another acceptance than the first use.
-        let repeat = Occurrence { id: OccurrenceId { submission: 2, entry: 0 }, predecessor: None };
+        let repeat = Occurrence { id: OccurrenceId { submission: 2, entry: 0 }, predecessor: None, game: None };
         assert_eq!(budgeted(|| lifetime(Some(&record), cb.key(), &span, Some(repeat))), Err(StampRefusal::Resubmitted));
         // A replaced backing or another generation is not this lifetime.
         let moved = Construction { end: cb.end + 4, ..cb.key() };
@@ -646,14 +646,18 @@ fn rec_unarmed_record_refuses_every_check() {
         assert!(construction_lease(cb.key(), None, &span).is_none());
         assert!(sealed_child(None, site.child(call).unwrap(), &child.span()).is_none());
         // The fold refuses by the name of the first check it reaches, and never credits a draw it cannot latch.
-        assert_eq!(at(&cb, draw), Err(StampRefusal::SharedWriter));
         let only_pairs = rig.cb(2);
         only_pairs.open(rig);
-        let draw = only_pairs.draw();
-        assert_eq!(at(&only_pairs, draw), Err(StampRefusal::SharedWriter));
+        let only_pairs_draw = only_pairs.draw();
+        assert_eq!(at(&only_pairs, only_pairs_draw), Err(StampRefusal::SharedWriter));
         let only_draw = rig.cb(3);
-        let draw = only_draw.draw();
-        assert_eq!(at(&only_draw, draw), Err(StampRefusal::StreamChanged));
+        let only_draw_at = only_draw.draw();
+        assert_eq!(at(&only_draw, only_draw_at), Err(StampRefusal::StreamChanged));
+        // F1: a hook the record cannot vouch for, with no record at all, is the missing history (no sticky failure).
+        // The sealed construction's own writes were walked (a draw, no memory write), so the epoch stays known.
+        assert_eq!(at(&cb, draw), Err(StampRefusal::UnmappedEntry));
+        assert_eq!(generation.failure.load(Acquire), 0);
+        assert!(!writes_unknown(E));
     });
 }
 
@@ -995,12 +999,13 @@ fn ue_fold_host_apply_order_alone_is_no_game_edge() {
         let (cb, draw) = paired(rig, 1);
         publish_pass(build_with(rig, &[&first], 0, false, |_| {})).unwrap();
         publish_pass(build_with(rig, &[&cb], 1, false, |_| {})).unwrap();
-        assert_eq!(row("ue_identity_ambiguous"), Some(0));
+        assert_eq!(row("ue_serial_unread"), Some(0));
         let (prepared, cells) = submit(1, &[first.entry(), cb.entry()], &[first.span(), cb.span()]);
-        // Neither entry is proven by an order UE only got from the host: both are refused by UE's identity cause.
+        // Neither entry is proven by an order UE only got from the host: with no game words of the submit call, both
+        // are refused by name (`ue_serial_unread`), never by the host's own order.
         assert_eq!(prepared.ue.borrow().refusal(0), Some(StampRefusal::UnmappedEntry));
         assert_eq!(prepared.ue.borrow().refusal(1), Some(StampRefusal::UnmappedEntry));
-        assert!(row("ue_identity_ambiguous").unwrap() >= 1);
+        assert!(row("ue_serial_unread").unwrap() >= 1);
         assert!(!ue_bound(&cells[0]) && !ue_bound(&cells[1]));
         assert!(cells[1].at(draw).is_err());
         assert!(!cells[1].admits(Some(Ok(1))));
@@ -1708,5 +1713,443 @@ fn hk_patch_writers_load_no_epoch_while_the_stamp_is_off() {
         assert_ne!(GATE.load(Relaxed) & STAMP_BIT, 0);
         // The walk counter does not read the bit.
         assert_eq!(GATE.load(Relaxed) & crate::gpu::native_pass::ACTIVE_WALKS, 0);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// The bind-time read-only credit (7B.51). The pass goes through the production submit (no occurrence seam, the game's
+// own call words), where the fold has no record and refuses it, and the record is built and bound afterwards.
+
+/// The state the bind-time credit must leave as it found it.
+#[derive(PartialEq, Debug)]
+struct Untouched {
+    poison: u64,
+    phase: u32,
+    failure: u32,
+    journal: (usize, usize, usize),
+    registry: usize,
+    fold: (bool, u64, Vec<(u64, u64)>, usize),
+    ue: bool,
+}
+
+fn untouched(cb: &Cb) -> Untouched {
+    let generation = super::record(slot(cb.cb), E).unwrap();
+    let journal = generation.journal.lock();
+    let fold = FOLD.lock();
+    Untouched {
+        poison: UNKNOWN_EPOCH.load(Acquire), phase: generation.phase.load(Acquire),
+        failure: generation.failure.load(Acquire), journal: (journal.packets.len(), journal.pairs.len(), journal.patches.len()),
+        registry: PASS_LIST.lock().len(),
+        fold: (fold.unknown, fold.ordinal, fold.writes.ranges.clone(), fold.tail.as_ref().map_or(0, |tail| Arc::as_ptr(tail) as usize)),
+        ue: ue::report_epoch(E).unwrap().writes_poisoned(),
+    }
+}
+
+/// The production flow of one pass: the submit prepared with the game's call words and applied as sequence 1 (the
+/// fold refuses the entry: no record yet), then the record of the pass built and the root asked for.
+fn submitted(rig: &Rig, cbs: &[&Cb]) -> (Arc<dp::Record>, life::TitleConstruction) {
+    fixture::occurrence(false);
+    ue::submit::edge_seam(false);
+    ue::serial::seam_producer(Some(Some(100)));
+    crate::mem::MAP_GEN.store(STREAM.mapping, Release);
+    let root = cbs[0];
+    let entry = [root.entry()];
+    let call = rig.base + 0xd000;
+    put64(call, entry[0].0);
+    put32(call + 0x80, entry[0].1);
+    let prepared = prepare_call(GFX, &entry, ue::serial::GameCall::Array { addrs: call, sizes: call + 0x80, count: 1 });
+    apply_walks(1, &prepared, &|_| {});
+    let record = build(rig, cbs);
+    let life = life::title_construction(E, root.cb, root.begin, root.end, accepted(0)).expect("the root");
+    (record, life)
+}
+
+fn map_now() -> u64 { MAP_GEN.load(Acquire) }
+
+#[test]
+fn rec_bind_credit_gives_the_clip_after_both_commits_and_reach_is_named() {
+    if !in_hooks_process("rec_bind_credit_gives_the_clip_after_both_commits_and_reach_is_named") { return; }
+    rig(|rig| {
+        let (cb, draw) = simple(rig, 0, CLOSED);
+        let (record, root) = submitted(rig, &[&cb]);
+        // The submit fold named the missing record; the entry is still the construction's first use.
+        assert_eq!(row("sw_bind_credit"), Some(0));
+        let credit = life::bind_credit(E, &record, &root).expect("the bind");
+        assert_eq!(row("sw_bind_credit"), Some(1));
+        // Nothing is published: no registry entry is no credit (G1).
+        assert_eq!(credit.at(draw, map_now()), Err(StampRefusal::PassUncommitted));
+        publish_pass(Arc::clone(&record)).unwrap();
+        assert_eq!(credit.at(draw, map_now()), Err(StampRefusal::PassUncommitted));
+        // The credit's own commit commits nothing by itself: the registry's entry is still open (G1).
+        assert!(credit.commit());
+        assert_eq!(credit.at(draw, map_now()), Err(StampRefusal::PassUncommitted));
+        assert!(commit_pass(accepted(0)));
+        // The submit's own draws are not proven complete (the facts say none is): the reach is named.
+        assert_eq!(credit.at(draw, map_now()), Err(StampRefusal::ShaderWriteUnknown));
+        reach::install_all_zero_done(1);
+        let proven = life::bind_credit(E, &record, &root).expect("the bind again");
+        assert!(proven.commit());
+        assert_eq!(proven.at(draw, map_now()), Ok(1));
+        // A map generation the caller did not bind under is `mapping`.
+        assert_eq!(proven.at(draw, map_now() + 1), Err(StampRefusal::Mapping));
+        ue::serial::seam_producer(None);
+    });
+}
+
+#[test]
+fn rec_bind_credit_withdrawals_and_the_registry_refuse_by_name() {
+    if !in_hooks_process("rec_bind_credit_withdrawals_and_the_registry_refuse_by_name") { return; }
+    rig(|rig| {
+        reach::install_all_zero_done(1);
+        let (cb, draw) = simple(rig, 0, CLOSED);
+        let (record, root) = submitted(rig, &[&cb]);
+        publish_pass(Arc::clone(&record)).unwrap();
+        assert!(commit_pass(accepted(0)));
+        // Another record of the same accepted entry is not the registry's: refused, the commit notwithstanding.
+        let other = build(rig, &[&cb]);
+        let wrong = life::bind_credit(E, &other, &root).expect("the bind");
+        assert!(wrong.commit());
+        assert_eq!(wrong.at(draw, map_now()), Err(StampRefusal::PassUncommitted));
+        // The owner's own withdrawal wins at the next draw, whatever else is committed.
+        let credit = life::bind_credit(E, &record, &root).expect("the bind");
+        assert!(credit.commit());
+        assert_eq!(credit.at(draw, map_now()), Ok(1));
+        credit.withdraw(StampRefusal::BlockWindow);
+        assert_eq!(credit.at(draw, map_now()), Err(StampRefusal::BlockWindow));
+        // The registry's withdrawal wins too.
+        let again = life::bind_credit(E, &record, &root).expect("the bind");
+        assert!(again.commit());
+        assert_eq!(again.at(draw, map_now()), Ok(1));
+        retire_pass(accepted(0), Some(StampRefusal::PairUnreceipted));
+        assert_eq!(again.at(draw, map_now()), Err(StampRefusal::PairUnreceipted));
+        ue::serial::seam_producer(None);
+    });
+}
+
+#[test]
+fn rec_bind_credit_replaced_buffer_after_the_commit_is_grown() {
+    if !in_hooks_process("rec_bind_credit_replaced_buffer_after_the_commit_is_grown") { return; }
+    rig(|rig| {
+        reach::install_all_zero_done(1);
+        let (cb, draw) = simple(rig, 0, CLOSED);
+        let (record, root) = submitted(rig, &[&cb]);
+        publish_pass(Arc::clone(&record)).unwrap();
+        assert!(commit_pass(accepted(0)));
+        let credit = life::bind_credit(E, &record, &root).expect("the bind");
+        assert!(credit.commit());
+        assert_eq!(credit.at(draw, map_now()), Ok(1));
+        publish_lifecycle(E, cb.cb, cb.id + 1, cb.begin..cb.end);
+        assert_eq!(credit.at(draw, map_now()), Err(StampRefusal::Grown));
+        ue::serial::seam_producer(None);
+    });
+}
+
+#[test]
+fn rec_bind_credit_names_the_state_of_the_root_and_of_every_child() {
+    if !in_hooks_process("rec_bind_credit_names_the_state_of_the_root_and_of_every_child") { return; }
+    rig(|rig| {
+        reach::install_all_zero_done(1);
+        let child = rig.cb(1);
+        child.set(CLOSED);
+        let cb = rig.cb(0);
+        cb.open(rig);
+        cb.jump(&child, false);
+        let draw = cb.draw();
+        let (record, root) = submitted(rig, &[&cb, &child]);
+        publish_pass(Arc::clone(&record)).unwrap();
+        assert!(commit_pass(accepted(0)));
+        let credit = life::bind_credit(E, &record, &root).expect("the bind");
+        assert!(credit.commit());
+        assert_eq!(credit.at(draw, map_now()), Ok(1));
+        // G3: the child's own state, not only its id: a sticky failure names itself.
+        super::record(slot(child.cb), E).unwrap().fail(StampRefusal::HookCapture);
+        assert_eq!(credit.at(draw, map_now()), Err(StampRefusal::HookCapture));
+        // The bind refuses the same way: a child that failed is not provable.
+        let sibling = life::bind_credit(E, &record, &root);
+        assert_eq!(sibling.err(), Some(StampRefusal::HookCapture));
+        ue::serial::seam_producer(None);
+    });
+}
+
+#[test]
+fn rec_bind_credit_refuses_the_epochs_unknown_writes_and_the_folds_writes() {
+    if !in_hooks_process("rec_bind_credit_refuses_the_epochs_unknown_writes_and_the_folds_writes") { return; }
+    rig(|rig| {
+        reach::install_all_zero_done(1);
+        let (cb, draw) = simple(rig, 0, CLOSED);
+        let (record, root) = submitted(rig, &[&cb]);
+        publish_pass(Arc::clone(&record)).unwrap();
+        assert!(commit_pass(accepted(0)));
+        // A write the fold ran into the words the pass read: `memory_write`, and the fold is left as it was.
+        FOLD.lock().writes.add(&(cb.begin..cb.begin + 4));
+        assert_eq!(life::bind_credit(E, &record, &root).err(), Some(StampRefusal::MemoryWrite));
+        FOLD.lock().writes = Writes::new();
+        FOLD.lock().unknown = true;
+        assert_eq!(life::bind_credit(E, &record, &root).err(), Some(StampRefusal::WritesUnknown));
+        FOLD.lock().unknown = false;
+        let credit = life::bind_credit(E, &record, &root).expect("the bind");
+        assert!(credit.commit());
+        assert_eq!(credit.at(draw, map_now()), Ok(1));
+        // The epoch's writes become unknown after the bind: the next draw refuses.
+        unknown_writes(E);
+        assert_eq!(credit.at(draw, map_now()), Err(StampRefusal::WritesUnknown));
+        ue::serial::seam_producer(None);
+    });
+}
+
+#[test]
+fn rec_bind_credit_asks_ues_credit_check_over_the_record() {
+    if !in_hooks_process("rec_bind_credit_asks_ues_credit_check_over_the_record") { return; }
+    rig(|rig| {
+        reach::install_all_zero_done(1);
+        VETO_FIRST.set(true);
+        let (cb, first) = simple(rig, 0, CLOSED);
+        let second = cb.draw();
+        let (record, root) = submitted(rig, &[&cb]);
+        publish_pass(Arc::clone(&record)).unwrap();
+        assert!(commit_pass(accepted(0)));
+        let credit = life::bind_credit(E, &record, &root).expect("the bind");
+        assert!(credit.commit());
+        // The first draw's own writes were refused, so every later draw carries the record's issue veto: it is UE's,
+        // and nothing else here (the facts prove every earlier draw writes nothing) says so.
+        assert_eq!(credit.at(first, map_now()), Ok(1));
+        assert_eq!(credit.at(second, map_now()), Err(StampRefusal::ShaderWriteUnknown));
+        VETO_FIRST.set(false);
+        ue::serial::seam_producer(None);
+    });
+}
+
+#[test]
+fn rec_bind_credit_writes_nothing_of_the_stamps_state() {
+    if !in_hooks_process("rec_bind_credit_writes_nothing_of_the_stamps_state") { return; }
+    rig(|rig| {
+        reach::install_all_zero_done(1);
+        let (cb, draw) = simple(rig, 0, CLOSED);
+        let (record, root) = submitted(rig, &[&cb]);
+        publish_pass(Arc::clone(&record)).unwrap();
+        assert!(commit_pass(accepted(0)));
+        let before = untouched(&cb);
+        assert_eq!(before.poison, 0);
+        // A bind, the owner's commit and every refusal path of a draw leave it all as it was.
+        let credit = life::bind_credit(E, &record, &root).expect("the bind");
+        assert!(credit.commit());
+        assert_eq!(credit.at(draw, map_now()), Ok(1));
+        assert_eq!(credit.at(draw, map_now() + 1), Err(StampRefusal::Mapping));
+        assert_eq!(untouched(&cb), before);
+        // A busy slot: `writes_unknown` by name, and the epoch is not poisoned for it (a write-mode `record` would).
+        {
+            let held = slot(cb.cb).sw.lock();
+            assert_eq!(life::bind_credit(E, &record, &root).err(), Some(StampRefusal::WritesUnknown));
+            drop(held);
+        }
+        assert_eq!(UNKNOWN_EPOCH.load(Acquire), 0);
+        // An unsealed child (a bind must not seal it) and a busy registry: refused, nothing written.
+        {
+            let held = PASS_LIST.lock();
+            assert_eq!(credit.at(draw, map_now()), Err(StampRefusal::WritesUnknown));
+            drop(held);
+        }
+        assert_eq!(untouched(&cb), before);
+        ue::serial::seam_producer(None);
+    });
+}
+
+#[test]
+fn rec_bind_credit_off_is_unapplied_and_does_no_work() {
+    if !in_hooks_process("rec_bind_credit_off_is_unapplied_and_does_no_work") { return; }
+    rig(|rig| {
+        let (cb, _) = simple(rig, 0, CLOSED);
+        let (record, root) = submitted(rig, &[&cb]);
+        stop();
+        WORK.set([0; 6]);
+        assert_eq!(life::bind_credit(E, &record, &root).err(), Some(StampRefusal::Unapplied));
+        assert_eq!(WORK.get(), [0; 6]);
+        ue::serial::seam_producer(None);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// The bind's game order (7B.51b). The step the entry kept at prepare is the only receipt the bind may use, and the
+// call's first entry is ordered against the queue's tail as it stood before the submission.
+
+/// The production prologue of `submitted`, for the tests that submit several calls.
+fn production() {
+    fixture::occurrence(false);
+    ue::submit::edge_seam(false);
+    ue::serial::seam_producer(Some(Some(100)));
+    crate::mem::MAP_GEN.store(STREAM.mapping, Release);
+    ue::serial::switch();
+}
+
+/// The words of submit call `slot` over `cbs` (as the game wrote them): the base of the array and its sizes.
+fn call_words(rig: &Rig, slot: u64, cbs: &[&Cb]) -> ue::serial::GameCall {
+    let call = rig.base + 0xd000 + slot * 0x100;
+    for (k, cb) in cbs.iter().enumerate() {
+        let entry = cb.entry();
+        put64(call + 8 * k as u64, entry.0);
+        put32(call + 0x80 + 4 * k as u64, entry.1);
+    }
+    ue::serial::GameCall::Array { addrs: call, sizes: call + 0x80, count: cbs.len() as u32 }
+}
+
+/// Submit call `slot` over `cbs`, prepared with its words: it takes its place in the thread's chain.
+fn call_of(rig: &Rig, slot: u64, cbs: &[&Cb]) -> Prepared {
+    let entries: Vec<(u64, u32)> = cbs.iter().map(|cb| cb.entry()).collect();
+    prepare_call(GFX, &entries, call_words(rig, slot, cbs))
+}
+
+/// The record of the pass over `cb`, as entry `entry` of the call applied as `sequence`, and the root asked for.
+fn bound_as(rig: &Rig, cb: &Cb, sequence: u64, entry: u32) -> (Arc<dp::Record>, life::TitleConstruction) {
+    fixture::SUBMISSION.set(sequence);
+    let record = build_with(rig, &[cb], entry, false, |_| {});
+    let root = life::title_construction(E, cb.cb, cb.begin, cb.end, accepted(entry)).expect("the root");
+    (record, root)
+}
+
+fn bind(record: &Arc<dp::Record>, root: &life::TitleConstruction) -> Option<StampRefusal> {
+    life::bind_credit(E, record, root).err()
+}
+
+#[test]
+fn rec_bind_kept_step_none_refuses_unread_and_never_reads_the_threads_receipt() {
+    if !in_hooks_process("rec_bind_kept_step_none_refuses_unread_and_never_reads_the_threads_receipt") { return; }
+    rig(|rig| {
+        let (cb, _) = simple(rig, 0, CLOSED);
+        production();
+        // The call's words were not read (`GameCall::None`): the entry kept no step.
+        let prepared = prepare_call(GFX, &[cb.entry()], ue::serial::GameCall::None);
+        apply_walks(1, &prepared, &|_| {});
+        let (record, root) = bound_as(rig, &cb, 1, 0);
+        // Another call's valid receipt for this very entry is on the thread while the bind runs.
+        let built = ue::serial::build(E, call_words(rig, 1, &[&cb]), &[cb.entry()]);
+        assert!(built.is_ok());
+        assert_eq!(row("ue_serial_unread"), Some(0));
+        assert_eq!(ue::serial::with_receipt(&built, || bind(&record, &root)), Some(StampRefusal::UnmappedEntry));
+        assert_eq!(row("ue_serial_unread"), Some(1), "the refusal is UE's own name, from the kept step");
+        // And with nothing on the thread: the same name.
+        assert_eq!(bind(&record, &root), Some(StampRefusal::UnmappedEntry));
+        assert_eq!(row("ue_serial_unread"), Some(2));
+        ue::serial::seam_producer(None);
+    });
+}
+
+#[test]
+fn rec_bind_in_order_calls_bind_and_a_sequence_gap_refuses_by_its_name() {
+    if !in_hooks_process("rec_bind_in_order_calls_bind_and_a_sequence_gap_refuses_by_its_name") { return; }
+    rig(|rig| {
+        let (a, _) = simple(rig, 0, CLOSED);
+        let (b, _) = simple(rig, 1, CLOSED);
+        production();
+        let (first, second) = (call_of(rig, 0, &[&a]), call_of(rig, 1, &[&b]));
+        // The queue ran call 1, then the call after it as sequence 3: the engine enqueued one in between.
+        apply_walks(1, &first, &|_| {});
+        apply_walks(3, &second, &|_| {});
+        let (record, root) = bound_as(rig, &a, 1, 0);
+        assert_eq!(bind(&record, &root), None, "the first call is the start of the queue");
+        let (record, root) = bound_as(rig, &b, 3, 0);
+        assert_eq!(bind(&record, &root), Some(StampRefusal::SequenceGap));
+        ue::serial::seam_producer(None);
+    });
+}
+
+#[test]
+fn rec_bind_the_next_sequence_is_the_in_order_call() {
+    if !in_hooks_process("rec_bind_the_next_sequence_is_the_in_order_call") { return; }
+    rig(|rig| {
+        let (a, _) = simple(rig, 0, CLOSED);
+        let (b, _) = simple(rig, 1, CLOSED);
+        production();
+        let (first, second) = (call_of(rig, 0, &[&a]), call_of(rig, 1, &[&b]));
+        apply_walks(1, &first, &|_| {});
+        apply_walks(2, &second, &|_| {});
+        let (record, root) = bound_as(rig, &b, 2, 0);
+        assert_eq!(bind(&record, &root), None);
+        ue::serial::seam_producer(None);
+    });
+}
+
+#[test]
+fn rec_bind_a_tail_mismatch_is_serial_crossed() {
+    if !in_hooks_process("rec_bind_a_tail_mismatch_is_serial_crossed") { return; }
+    rig(|rig| {
+        let (a, _) = simple(rig, 0, CLOSED);
+        let (b, _) = simple(rig, 1, CLOSED);
+        let (c, _) = simple(rig, 2, CLOSED);
+        production();
+        let (first, _skipped, third) = (call_of(rig, 0, &[&a]), call_of(rig, 1, &[&b]), call_of(rig, 2, &[&c]));
+        // The game made the call of `b` between them, and the queue never ran it: the third names `b` as before it.
+        apply_walks(1, &first, &|_| {});
+        apply_walks(2, &third, &|_| {});
+        let (record, root) = bound_as(rig, &c, 2, 0);
+        assert_eq!(row("ue_serial_crossed"), Some(0));
+        assert_eq!(bind(&record, &root), Some(StampRefusal::UnmappedEntry));
+        assert_eq!(row("ue_serial_crossed"), Some(1));
+        ue::serial::seam_producer(None);
+    });
+}
+
+#[test]
+fn rec_bind_a_broken_call_pred_has_no_edge() {
+    if !in_hooks_process("rec_bind_a_broken_call_pred_has_no_edge") { return; }
+    rig(|rig| {
+        let (a, _) = simple(rig, 0, CLOSED);
+        let (b, _) = simple(rig, 1, CLOSED);
+        production();
+        let first = call_of(rig, 0, &[&a]);
+        // A fiber switch ends the chain: the next call names no predecessor, yet the queue ran something before it.
+        ue::serial::switch();
+        let second = call_of(rig, 1, &[&b]);
+        apply_walks(1, &first, &|_| {});
+        apply_walks(2, &second, &|_| {});
+        let (record, root) = bound_as(rig, &b, 2, 0);
+        assert_eq!(row("ue_serial_no_edge"), Some(0));
+        assert_eq!(bind(&record, &root), Some(StampRefusal::UnmappedEntry));
+        assert_eq!(row("ue_serial_no_edge"), Some(1));
+        ue::serial::seam_producer(None);
+    });
+}
+
+#[test]
+fn rec_bind_an_entry_past_the_first_takes_its_in_call_predecessor() {
+    if !in_hooks_process("rec_bind_an_entry_past_the_first_takes_its_in_call_predecessor") { return; }
+    rig(|rig| {
+        let (a, _) = simple(rig, 0, CLOSED);
+        let (b, _) = simple(rig, 1, CLOSED);
+        let (d, _) = simple(rig, 2, CLOSED);
+        production();
+        // A call the queue never ran comes first in the chain, so the two-entry call's first entry is out of order.
+        let _decoy = call_of(rig, 0, &[&d]);
+        let pair = call_of(rig, 1, &[&a, &b]);
+        apply_walks(1, &pair, &|_| {});
+        let (record, root) = bound_as(rig, &a, 1, 0);
+        assert_eq!(bind(&record, &root), Some(StampRefusal::UnmappedEntry), "entry 0 is ordered against the tail");
+        assert_eq!(row("ue_serial_crossed"), Some(1));
+        // Entry 1 follows entry 0 of its own call, which the game names: no tail is asked.
+        let (record, root) = bound_as(rig, &b, 1, 1);
+        assert_eq!(bind(&record, &root), None);
+        assert_eq!(row("ue_serial_crossed"), Some(1));
+        ue::serial::seam_producer(None);
+    });
+}
+
+#[test]
+fn rec_bind_a_draw_before_the_passes_own_first_clip_write_is_unseeded() {
+    if !in_hooks_process("rec_bind_a_draw_before_the_passes_own_first_clip_write_is_unseeded") { return; }
+    rig(|rig| {
+        reach::install_all_zero_done(1);
+        let cb = rig.cb(0);
+        cb.open(rig);
+        let before = cb.draw();
+        cb.set(CLOSED);
+        let after = cb.draw();
+        let (record, root) = submitted(rig, &[&cb]);
+        publish_pass(Arc::clone(&record)).unwrap();
+        assert!(commit_pass(accepted(0)));
+        let credit = life::bind_credit(E, &record, &root).expect("the bind");
+        assert!(credit.commit());
+        // The record starts from nothing: no word of the title's earlier passes is carried in.
+        assert_eq!(credit.at(before, map_now()), Err(StampRefusal::Unseeded));
+        assert_eq!(credit.at(after, map_now()), Ok(1));
+        ue::serial::seam_producer(None);
     });
 }

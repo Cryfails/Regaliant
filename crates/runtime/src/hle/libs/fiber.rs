@@ -487,11 +487,13 @@ pub(crate) fn native_pass_lifetime() -> (bool, u64) {
 fn restore_np_fiber(generation: u64) {
     if generation != 0 || np::lifetimes_active() {
         NP_GENERATION.with(|current| current.set(generation));
+        np::clip::stamp::fiber_switch();
     }
 }
 
 fn clear_np_fiber(cancel: bool) {
     if np::lifetimes_active() {
+        np::clip::stamp::fiber_switch();
         let generation = NP_GENERATION.with(|current| current.replace(0));
         if cancel {
             np::cancel_fiber(generation);

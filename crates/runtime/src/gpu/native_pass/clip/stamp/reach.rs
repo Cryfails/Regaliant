@@ -208,6 +208,24 @@ pub(in crate::gpu) fn reach_of(
     shader_writes_reach(Some(&pin_source(source)), earlier, ranges)
 }
 
+/// `AllZero`, with every queue's submissions up to `through` proven complete (tests).
+#[cfg(test)]
+struct AllZeroDone(u64);
+
+#[cfg(test)]
+impl WriteFacts for AllZeroDone {
+    fn epoch(&self) -> u64 { 0 }
+
+    fn fill(&self, key: &DrawKey, epoch: u64, out: &mut DrawWrites) -> bool { AllZero.fill(key, epoch, out) }
+
+    fn complete_through(&self, _queue: u32) -> u64 { self.0 }
+}
+
+#[cfg(test)]
+pub(in crate::gpu) fn install_all_zero_done(through: u64) {
+    install(Some(Arc::new(AllZeroDone(through))));
+}
+
 /// Whether everything `writes` can write (the bindings its set bits name and its fixed-function targets) is
 /// disjoint from `ranges` (sorted, merged, non-empty). A range that is empty or inverted cannot be told from a
 /// lost one: not disjoint.

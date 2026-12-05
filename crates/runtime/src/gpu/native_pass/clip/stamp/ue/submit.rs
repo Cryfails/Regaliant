@@ -11,8 +11,9 @@
 //! The outer proofs here are the fold's own: the seal (the position the ordered fold witnessed, the lifetime and
 //! first use the record holds), no guest-write evidence, and receipt completeness only for an entry SW's fold
 //! accepted. The game-order edge between entries is never the host's own apply order: it comes only from the
-//! submit owner's sealed game receipt or a proven sync edge (`game_edge`), and with neither the seal is refused
-//! (`ue_identity_ambiguous`). Everything else is the record's (`Shared`).
+//! submit owner's game receipt (`serial`: the words of the title's submit call, in array order, and the call chain of
+//! its producer) or a proven sync edge (`game_edge`), and with neither the seal is refused by name (`ue_serial_*`).
+//! Everything else is the record's (`Shared`).
 //!
 //! With the stamp off nothing here runs: `prepare` is not reached (`stamp::prepare` returns first) and `Ue::Off`
 //! answers every question without a load. UE only sees graphics submissions: its records are graphics passes, and
@@ -21,6 +22,9 @@
 use super::record::key_of;
 use super::*;
 use crate::gpu::native_pass::packet::depth_pass as dp;
+
+/// The entries of one submission UE binds.
+pub(in crate::gpu::native_pass::clip::stamp) const ENTRIES: usize = ENTRIES_MAX;
 
 /// What UE decided for one submission, kept in `stamp::Prepared` from prepare to apply.
 #[derive(Default)]
@@ -40,6 +44,8 @@ pub(in crate::gpu::native_pass::clip::stamp) struct Run {
     /// The registry record of each entry UE bound, taken at apply.
     passes: [Option<Arc<dp::Record>>; ENTRIES_MAX],
     applied: bool,
+    /// The game's receipt of the submit call (or what refused it), built at prepare.
+    built: serial::Built,
 }
 
 /// What a walk keeps of UE's bind: the submission's record and the pass's own record.
@@ -60,6 +66,12 @@ struct Outer<'a> {
     records: &'a [&'a dp::Record],
     /// Entries SW's fold accepted: only those have complete receipts.
     sw_ok: u32,
+    /// The writes of the entries whose pass has no record yet, walked from their sealed words (SW's shadow), with
+    /// whether they hold a draw. None: nothing is proven about the entry's writes.
+    missing: &'a [Option<(&'a [Range<u64>], bool)>],
+    /// The game's receipt of this submit call, and the graphics queue's tail before this submission (`serial`).
+    built: &'a serial::Built,
+    tail: serial::Tail,
 }
 
 impl Proofs for Outer<'_> {
@@ -86,7 +98,7 @@ impl Proofs for Outer<'_> {
         let offset = occurrence.base.checked_sub(lifetime.begin).ok_or(Cause::Identity)?;
         let offset_words = u32::try_from(offset / 4).map_err(|_| Cause::Identity)?;
         let position = Position { queue: occurrence.queue, submission: sequence, ordinal: occurrence.ordinal };
-        let predecessor = game_edge(position).ok_or(Cause::Identity)?;
+        let predecessor = game_edge(self.built, self.tail, position)?;
         Ok(Sealed {
             occurrence,
             position,
@@ -97,22 +109,27 @@ impl Proofs for Outer<'_> {
         })
     }
 
+    fn sealed_writes(&self, occurrence: Occurrence) -> Option<(&[Range<u64>], bool)> {
+        self.missing.get(occurrence.ordinal as usize).copied().flatten()
+    }
+
     fn receipts_complete(&self, call: Call) -> Verdict<()> {
         let ordinal = call.occurrence.ordinal;
         if ordinal < u32::BITS && self.sw_ok >> ordinal & 1 == 1 { Ok(()) } else { Err(Cause::History.into()) }
     }
 }
 
-/// The game-order edge of an entry: the submit owner's sealed game receipt, or a proven sync edge. The host's own
-/// apply order is not one (UE would compare it with its own copy of that order). Neither is fed yet, so an entry has
-/// no edge and its seal is refused; the record tests stand in for the receipt (`edge_seam`).
-fn game_edge(position: Position) -> Option<Predecessor> {
+/// The game-order edge of an entry: the submit call's game receipt (`serial`), compared with the entry the queue ran
+/// before it. The host's own apply order is not one (UE would compare it with its own copy of that order): a call with
+/// no receipt, or whose edge does not name the queue's last entry, is refused by name (`ue_serial_*`, `SequenceGap`).
+pub(in crate::gpu::native_pass::clip::stamp) fn game_edge(
+    built: &serial::Built, tail: serial::Tail, position: Position,
+) -> Verdict<Predecessor> {
     #[cfg(test)]
     if EDGE_ON.get() {
-        return Some(EDGE_LAST.replace(Some(position)).map_or(Predecessor::Start, Predecessor::GameSerial));
+        return Ok(EDGE_LAST.replace(Some(position)).map_or(Predecessor::Start, Predecessor::GameSerial));
     }
-    let _ = position;
-    None
+    serial::edge(built, tail, position)
 }
 
 #[cfg(test)]
@@ -172,7 +189,9 @@ fn armed(epoch: u64) -> Result<Arc<Armed>, Refusal> {
 }
 
 /// The submit thread, beside SW's prepare. `count` entries were prepared (a budget suffix leaves the rest to SW).
-pub(in crate::gpu::native_pass::clip::stamp) fn prepare(epoch: u64, queue: u32, buffers: &[(u64, u32)], count: usize) -> Ue {
+pub(in crate::gpu::native_pass::clip::stamp) fn prepare(
+    epoch: u64, queue: u32, buffers: &[(u64, u32)], count: usize, built: Option<serial::Built>,
+) -> Ue {
     if queue != crate::gpu::GFX {
         return Ue::Off;
     }
@@ -186,14 +205,16 @@ pub(in crate::gpu::native_pass::clip::stamp) fn prepare(epoch: u64, queue: u32, 
     };
     let records = sw::live_records(epoch);
     let refs = candidates(&records, epoch, buffers, count);
-    let outer = Outer { records: &refs, sw_ok: 0 };
+    // No seal is asked at prepare (the sequence is not assigned yet): the tail here is the one that refuses all.
+    let built = built.unwrap_or(Err(serial::Unproved::Unread));
+    let outer = Outer { records: &refs, sw_ok: 0, missing: &[], built: &built, tail: serial::Tail::UNKNOWN };
     let shared = Shared::new(&refs, &outer);
     let occurrence = |index: usize| {
         let (base, words) = buffers[index];
         Occurrence { epoch, queue, original: index as u32, ordinal: index as u32, base, words }
     };
     match Submission::prepare_from(&armed, count.min(buffers.len()), |index| Entry::indexed(occurrence(index)), &shared) {
-        Some(submission) => Ue::Run(Box::new(Run { submission, records, passes: Default::default(), applied: false })),
+        Some(submission) => Ue::Run(Box::new(Run { submission, records, passes: Default::default(), applied: false, built })),
         None => Ue::Refused(StampRefusal::Unapplied.into()),
     }
 }
@@ -203,13 +224,14 @@ pub(in crate::gpu::native_pass::clip::stamp) fn prepare(epoch: u64, queue: u32, 
 /// prepare's snapshot, taken down to this sequence's own: an older record of the same entry index that its owner has
 /// not retired is not this submission's.
 pub(in crate::gpu::native_pass::clip::stamp) fn apply(
-    ue: &RefCell<Ue>, epoch: u64, sequence: u64, sw_ok: u32, walks: Walks,
+    ue: &RefCell<Ue>, epoch: u64, sequence: u64, sw_ok: u32, missing: &[Option<(&[Range<u64>], bool)>], walks: Walks,
+    tail: serial::Tail,
 ) {
     let mut ue = ue.borrow_mut();
     let Ue::Run(run) = &mut *ue else {
         return;
     };
-    let Run { submission, records, passes, applied } = &mut **run;
+    let Run { submission, records, passes, applied, built } = &mut **run;
     if *applied {
         return;
     }
@@ -221,7 +243,7 @@ pub(in crate::gpu::native_pass::clip::stamp) fn apply(
     });
     let refs: Vec<&dp::Record> = records.iter()
         .filter(|record| record.accepted().submission == sequence).map(|record| &**record).collect();
-    let outer = Outer { records: &refs, sw_ok };
+    let outer = Outer { records: &refs, sw_ok, missing, built, tail };
     let shared = Shared::new(&refs, &outer);
     submission.apply(sequence, &list, &shared);
     *passes = passes_of(records, epoch, sequence);
@@ -250,6 +272,15 @@ pub(in crate::gpu::native_pass::clip::stamp) fn passes_of(
 }
 
 impl Ue {
+    /// The last entry of the submit call that the game receipt names, with its accepted ordinal: what the graphics
+    /// queue's tail becomes once this submission applies. `None`: no receipt (off, refused, or unread words).
+    pub(in crate::gpu::native_pass::clip::stamp) fn last_game(&self) -> Option<(u32, serial::GameId)> {
+        match self {
+            Ue::Run(run) => run.built.as_ref().ok().and_then(serial::Receipt::last),
+            Ue::Off | Ue::Refused(_) => None,
+        }
+    }
+
     /// The refusal UE gave this entry, once UE has decided. `None`: UE has not decided (off, or before apply).
     pub(in crate::gpu::native_pass::clip::stamp) fn refusal(&self, ordinal: u32) -> Option<StampRefusal> {
         match self {

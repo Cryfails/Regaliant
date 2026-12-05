@@ -8,6 +8,11 @@ use std::sync::atomic::{AtomicPtr, AtomicUsize};
 
 #[cfg(test)]
 mod rec_tests;
+#[cfg(test)]
+mod serial_tests;
+#[cfg(test)]
+mod life_tests;
+pub(in crate::gpu) mod life;
 
 const LIMIT: usize = 65_536;
 const SEALED: u32 = 1 << 31;
@@ -22,12 +27,14 @@ const _: () = assert!(PUBLISH_UNITS < LIMIT);
 
 #[derive(Clone, Copy)]
 pub(super) enum Counter {
-    Sealed, ChildSealed, BusyOrLate, Secondary, Replaced, StreamUnstable, PairUnstable, SubmitBudget,
+    Sealed, ChildSealed, ChildSealBusy, BusyOrLate, Secondary, Replaced, StreamUnstable, PairUnstable, SubmitBudget,
+    BindCredit, BindRefused,
 }
 
-const NAMES: [&str; 8] = [
-    "sw_sealed", "sw_child_sealed", "sw_writer_busy_or_late", "sw_secondary_clip_write",
-    "sw_generation_replaced", "sw_stream_unstable", "sw_pair_unstable", "sw_submit_budget",
+const NAMES: [&str; 11] = [
+    "sw_sealed", "sw_child_sealed", "sw_child_seal_busy", "sw_writer_busy_or_late", "sw_secondary_clip_write",
+    "sw_generation_replaced", "sw_stream_unstable", "sw_pair_unstable", "sw_submit_budget", "sw_bind_credit",
+    "sw_bind_refused",
 ];
 static COUNTS: [AtomicU64; NAMES.len()] = [const { AtomicU64::new(0) }; NAMES.len()];
 static NEXT_WALL: [AtomicU64; StampRefusal::ALL.len()] =
@@ -100,7 +107,28 @@ pub(super) fn reset_counts() {
 static UNKNOWN_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn unknown_writes(epoch: u64) {
+    // A read-only scope (the bind-time credit) refuses by name and never publishes the veto.
+    if read_only() { return; }
     if live(epoch) { UNKNOWN_EPOCH.fetch_max(epoch, Release); }
+}
+
+thread_local! {
+    /// ReadOnly mode: this thread writes nothing of 7B's state. No poison (`unknown_writes`), no sticky failure
+    /// (`Generation::fail`), no conflict mark (`busy_or_late`), no seal (`Generation::seal` requires SEALED).
+    static READ_ONLY: Cell<bool> = const { Cell::new(false) };
+}
+
+fn read_only() -> bool { READ_ONLY.get() }
+
+/// The read-only scope of one thread (nests; restores the outer state).
+pub(super) struct ReadOnly(bool);
+
+impl ReadOnly {
+    pub(super) fn enter() -> Self { Self(READ_ONLY.replace(true)) }
+}
+
+impl Drop for ReadOnly {
+    fn drop(&mut self) { READ_ONLY.set(self.0); }
 }
 
 pub(super) fn writes_unknown(epoch: u64) -> bool {
@@ -346,6 +374,22 @@ pub(super) fn pass_use(accepted: dp::Accepted, credit: bool) -> Result<(), Stamp
     list.iter().find(|held| held.pass.accepted() == accepted).map_or(missing, |held| held.gate.check(credit))
 }
 
+/// The registry's entry for `record` at a use that credits (G1): mandatory. None is `pass_uncommitted`, a busy
+/// registry `writes_unknown` (no poison), a withdrawn pass its name, a replaced buffer `grown`, another record of the
+/// same accepted entry `pass_uncommitted`, and the entry must be committed. Read only.
+pub(super) fn credit_gate(record: &Arc<dp::Record>) -> Result<(), StampRefusal> {
+    if PASS_COUNT.load(Relaxed) == 0 { return Err(StampRefusal::PassUncommitted); }
+    let Some(list) = PASS_LIST.try_lock() else { return Err(StampRefusal::WritesUnknown); };
+    let accepted = record.accepted();
+    let held = list.iter().find(|held| held.pass.accepted() == accepted).ok_or(StampRefusal::PassUncommitted)?;
+    match &held.pass {
+        Pass::Refused { reason, .. } => Err(*reason),
+        _ if held.replaced => Err(StampRefusal::Grown),
+        Pass::Done(done) if Arc::ptr_eq(done, record) => held.gate.check(true),
+        Pass::Done(_) => Err(StampRefusal::PassUncommitted),
+    }
+}
+
 fn publish(pass: Pass, epoch: u64) -> Result<(), StampRefusal> {
     if !live(epoch) { return Err(StampRefusal::Unapplied); }
     let Some(mut list) = PASS_LIST.try_lock() else {
@@ -546,7 +590,10 @@ pub(super) fn prepare_bounded(
                 let (base, words) = buffers[ordinal];
                 work(Work::Scan, 1);
                 let mut result = if compute {
-                    refuse(0, StampRefusal::Unapplied)
+                    // The entry runs whatever lies at its base: a construction there is used first by it, unclaimed.
+                    let mut result = refuse(0, StampRefusal::Unapplied);
+                    result.claim = life::lose_entry(epoch, base, words);
+                    result
                 } else {
                     bump(ENTRIES, 1);
                     // Conservatively reserve UE's fixed-size base and identity probes.
@@ -554,16 +601,20 @@ pub(super) fn prepare_bounded(
                         suffix = Some(reason);
                         break;
                     }
-                    let result = INPUT.with(|input| {
+                    let mut result = INPUT.with(|input| {
                         let previous = input.replace(Some(AcceptedInput { queue, ordinal }));
                         let result = prepare_entry(table, base, words, &mut scratch);
                         input.set(previous);
                         result
                     });
                     if result.outcome.is_err() { bump(ENTRIES_REFUSED, 1); }
+                    if result.claim.is_none() && matches!(result.outcome, Err(StampRefusal::UnmappedEntry)) {
+                        // An entry that starts mid-construction has no slot of its own, but it ran these words.
+                        result.claim = life::lose_entry(epoch, base, words);
+                    }
                     result
                 };
-                if matches!(result.outcome, Err(StampRefusal::UnmappedEntry)) {
+                if matches!(result.outcome, Err(StampRefusal::UnmappedEntry)) && !result.record_missing {
                     // UE cannot lease this occurrence. An observer scan cannot make its writes known.
                     result.shadow = Some(Shadow::Unknown);
                 } else if compute || matches!(result.outcome, Err(reason) if !matches!(reason, StampRefusal::Image | StampRefusal::HookLost)) {
@@ -661,6 +712,7 @@ fn publish_errors(epoch: u64, prepared: &Prepared, walks: Walks, reason: StampRe
 
 pub(super) fn apply_bounded(
     sequence: u64, prepared: &Prepared, walks: Walks, mut budget: Budget, suffix: Option<StampRefusal>,
+    tail: ue::serial::Tail,
 ) {
     let epoch = prepared.epoch;
     if !live(epoch) { return; }
@@ -706,8 +758,7 @@ pub(super) fn apply_bounded(
         COMPUTE_APPLY_TICKS.fetch_add(flightrec::now().saturating_sub(start), Relaxed);
         return;
     }
-    if !ordered_predecessors(&fold, &prepared.entries) {
-        let reason = no_predecessor(epoch);
+    if let Err(reason) = ordered_predecessors(epoch, &fold, &prepared.entries, sequence, tail) {
         fold.lose(reason);
         fold.unknown = true;
         unknown_writes(epoch);
@@ -718,7 +769,14 @@ pub(super) fn apply_bounded(
     // UE's record checks decide before SW folds: an entry UE refuses is refused in the fold by UE's name.
     let sw_ok = prepared.entries.iter().take(u32::BITS as usize).enumerate()
         .fold(0u32, |mask, (index, entry)| mask | u32::from(entry.outcome.is_ok()) << index);
-    ue::submit::apply(&prepared.ue, epoch, sequence, sw_ok, walks);
+    // The entries whose pass has no record yet but whose sealed words were walked: UE counts those writes as known.
+    let mut missing = [None; ue::submit::ENTRIES];
+    for (slot, entry) in missing.iter_mut().zip(&prepared.entries) {
+        if let (true, Some(Shadow::Known(writes, draws))) = (entry.record_missing, &entry.shadow) {
+            *slot = Some((writes.as_slice(), *draws));
+        }
+    }
+    ue::submit::apply(&prepared.ue, epoch, sequence, sw_ok, &missing, walks, tail);
     let resolved = fold_entries(&mut fold, sequence, prepared);
     drop(fold);
     if !live(epoch) { return; }
@@ -945,13 +1003,16 @@ pub(super) struct Generation {
     invocations: AtomicU64,
     /// An entry of this construction was written by a job that is not `primary` (or by none).
     foreign: AtomicBool,
+    /// The first accepted entry of the queue over these words (`apply_walks`), for the getter (`life`).
+    first: life::FirstCell,
 }
 
 impl Generation {
     pub(super) fn new(key: Construction) -> Self {
         work(Work::Allocation, 1);
         Self { key, phase: AtomicU32::new(0), failure: AtomicU32::new(0), journal: Mutex::new(Journal::default()),
-            primary: title_producer(), invocations: AtomicU64::new(0), foreign: AtomicBool::new(false) }
+            primary: title_producer(), invocations: AtomicU64::new(0), foreign: AtomicBool::new(false),
+            first: life::FirstCell::new() }
     }
 
     fn next_invocation(&self) -> u64 { self.invocations.fetch_add(1, Relaxed) + 1 }
@@ -973,10 +1034,12 @@ impl Generation {
     }
 
     fn fail(&self, reason: StampRefusal) {
+        if read_only() { return; }
         let _ = self.failure.compare_exchange(0, reason as u32 + 1, Release, Relaxed);
     }
 
     fn busy_or_late(&self) {
+        if read_only() { return; }
         if self.phase.fetch_or(CONFLICT, AcqRel) & CONFLICT == 0 {
             count(self.key.epoch, Counter::BusyOrLate);
         }
@@ -1010,10 +1073,14 @@ impl Generation {
         charge(1)?;
         self.check()?;
         let state = self.phase.load(Acquire);
+        // Read only: the seal was made at submit. An unsealed construction is not provable.
+        if read_only() { return if state & SEALED != 0 { Ok(()) } else { Err(StampRefusal::WritesUnknown) }; }
         // prepare_entry owns the primary submission claim. This seal can already
         // exist on its mapping retry or when a child runs twice in one submission.
         if state == SEALED { return self.check(); }
         if state != 0 || self.phase.compare_exchange(0, SEALED, AcqRel, Acquire).is_err() {
+            // A title writer is live: its pin makes this seal late, and the epoch's writes unknown.
+            if child { count(self.key.epoch, Counter::ChildSealBusy); }
             self.busy_or_late();
             return self.check().and(Err(StampRefusal::SharedWriter));
         }
@@ -1034,10 +1101,18 @@ pub(crate) struct Emit {
 }
 
 pub(super) fn record(slot: &Slot, epoch: u64) -> Result<Arc<Generation>, StampRefusal> {
-    let Some(locked) = slot.sw.try_lock() else {
-        unknown_writes(epoch);
-        return Err(StampRefusal::WritesUnknown);
-    };
+    match record_ro(slot, epoch) {
+        Err(StampRefusal::WritesUnknown) => {
+            unknown_writes(epoch);
+            Err(StampRefusal::WritesUnknown)
+        }
+        other => other,
+    }
+}
+
+/// The construction of the slot for this epoch, read only: a busy slot is a plain `writes_unknown`, never a poison.
+pub(super) fn record_ro(slot: &Slot, epoch: u64) -> Result<Arc<Generation>, StampRefusal> {
+    let Some(locked) = slot.sw.try_lock() else { return Err(StampRefusal::WritesUnknown); };
     locked.as_ref().filter(|record| record.key.epoch == epoch).cloned().ok_or(StampRefusal::Grown)
 }
 
@@ -1367,13 +1442,18 @@ pub(super) fn index_generation(slot: usize, generation: &Generation) {
     let pages = pages_of(&generation.key);
     if pages.end() - pages.start() >= MAX_PAGES {
         generation.fail(StampRefusal::ReceiptOverflow);
+        // An unindexed overlap is invisible to `life::sole`, so the epoch is poisoned instead.
+        unknown_writes(generation.key.epoch);
         return;
     }
     for page in pages {
         let want = cell_of(page, slot);
         let placed = bucket(page).iter().any(|cell| cell.load(Relaxed) == want
             || cell.compare_exchange(0, want, AcqRel, Relaxed).is_ok());
-        if !placed { generation.fail(StampRefusal::ReceiptOverflow); }
+        if !placed {
+            generation.fail(StampRefusal::ReceiptOverflow);
+            unknown_writes(generation.key.epoch);
+        }
     }
 }
 
@@ -1548,9 +1628,12 @@ fn check_pairs(generation: &Generation, journal: &Journal, pass: Option<&dp::Rec
     if journal.pairs.is_empty() { return Ok(()); }
     #[cfg(test)]
     if fixture::active() { return Ok(()); }
+    // With no record there is nothing to compare the hooks with. That is the record's absence, not evidence
+    // against the hooks: refuse the entry, and keep the construction's history whole.
+    let Some(pass) = pass else { return Err(no_history(generation.key.epoch)); };
     charge(journal.pairs.len() * 4)?;
     for pair in &journal.pairs {
-        if let Err(reason) = title_hook(pass, generation.key, pair) {
+        if let Err(reason) = title_hook(Some(pass), generation.key, pair) {
             generation.fail(reason);
             return Err(reason);
         }
@@ -1610,6 +1693,9 @@ fn complete_hook(pending: PendingHook, store: Store) {
 struct Occurrence {
     id: OccurrenceId,
     predecessor: Option<OccurrenceId>,
+    /// The game's receipt of the entry (`ue::serial`), where the occurrence is the production one: the game order is
+    /// proven against the queue's tail at apply (`chain_order`). The test seams carry none.
+    game: Option<ue::serial::Step>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1626,7 +1712,17 @@ struct AcceptedInput {
 
 thread_local! {
     static INPUT: Cell<Option<AcceptedInput>> = const { Cell::new(None) };
+    /// Set by `fold_entry` for the entry it folds now: the sealed construction was proven but the pass has no record
+    /// yet (the record exists only at the command processor's bind, after this fold).
+    static RECORD_MISSING: Cell<bool> = const { Cell::new(false) };
 }
+
+/// Clears the flag before a fold.
+pub(super) fn clear_record_missing() { RECORD_MISSING.set(false); }
+
+/// Whether the fold that ran last on this thread reached its record-dependent checks with a sealed construction
+/// (root and every child sealed from the game's own words) and no record.
+pub(super) fn record_missing() -> bool { RECORD_MISSING.get() }
 
 #[derive(Clone, Copy)]
 struct Site {
@@ -1659,21 +1755,55 @@ impl Site {
     }
 }
 
-/// UE must supply this occurrence in game order before SW can publish carried state.
-fn accepted_occurrence(_input: AcceptedInput, _key: Construction, _span: &Range<u64>) -> Option<Occurrence> {
+/// The occurrence of the entry in game order, from the game receipt of the submit call (`ue::serial`, read before this
+/// prepare). The submission is the one the entry's pass was accepted under: the sequence is not assigned yet, so
+/// `chain_order` asks the actual one at apply, and a pass accepted under another submission refuses there. The entry
+/// is the game's own array position (accepted ordinal), compared with the pass's by `lifetime`. A refused receipt
+/// refuses the entry by its name (`ue_serial_*`), counted once here.
+/// Where the game's receipt of an entry is read from: the submit call being prepared (this thread's), or the one
+/// prepare kept for the entry (`FirstUse.step`, which is `None` when the call had no receipt).
+#[derive(Clone, Copy)]
+enum StepFrom {
+    Now,
+    Kept(Option<ue::serial::Step>),
+}
+
+fn accepted_occurrence(
+    input: AcceptedInput, key: Construction, _span: &Range<u64>, pass: Option<&dp::Record>, from: StepFrom,
+) -> Result<Option<Occurrence>, StampRefusal> {
     #[cfg(test)]
     if fixture::active() {
-        return Some(Occurrence { id: OccurrenceId { submission: 1, entry: _input.ordinal as u32 }, predecessor: None });
+        return Ok(Some(Occurrence {
+            id: OccurrenceId { submission: 1, entry: input.ordinal as u32 }, predecessor: None, game: None,
+        }));
     }
     // A test seam for the record checks until UE supplies the witnessed occurrence in game order.
     #[cfg(test)]
     if fixture::OCCURRENCE.get() {
-        let entry = _input.ordinal as u32;
+        let entry = input.ordinal as u32;
         let submission = fixture::SUBMISSION.get();
-        return Some(Occurrence { id: OccurrenceId { submission, entry },
-            predecessor: entry.checked_sub(1).map(|entry| OccurrenceId { submission, entry }) });
+        return Ok(Some(Occurrence { id: OccurrenceId { submission, entry },
+            predecessor: entry.checked_sub(1).map(|entry| OccurrenceId { submission, entry }), game: None }));
     }
-    None
+    // Only a graphics entry with a pass has one. Without a pass the entry has no history, which `fold_entry` names.
+    let Some(pass) = pass.filter(|_| input.queue == crate::gpu::GFX) else { return Ok(None) };
+    let entry = u32::try_from(input.ordinal).map_err(|_| no_predecessor(key.epoch))?;
+    // The receipt of the submit call being prepared, or (at the bind, long after) the one prepare kept.
+    let step = match from {
+        StepFrom::Kept(Some(step)) => step,
+        // Never the receipt on this thread: at the bind it belongs to some other call. The kept step is the answer.
+        StepFrom::Kept(None) => {
+            return Err(ue::serial::count(key.epoch, ue::serial::Unproved::Unread.cause().into()));
+        }
+        StepFrom::Now => ue::serial::step(input.ordinal)
+            .map_err(|unproved| ue::serial::count(key.epoch, unproved.cause().into()))?,
+    };
+    let submission = pass.accepted().submission;
+    Ok(Some(Occurrence {
+        id: OccurrenceId { submission, entry },
+        predecessor: entry.checked_sub(1).map(|entry| OccurrenceId { submission, entry }),
+        game: Some(step),
+    }))
 }
 
 /// SW `sealed_child`: the child binding is per executed edge and must identify a unique construction with this
@@ -1890,16 +2020,44 @@ pub(super) fn check_credit(walk: &WalkStamp) -> Result<(), StampRefusal> {
     }
 }
 
-fn ordered_predecessors(fold: &Fold, entries: &[EntryResult]) -> bool {
-    let mut previous = fold.tail.as_ref().and_then(|tail| tail.region.sw.as_ref())
+fn ordered_predecessors(
+    epoch: u64, fold: &Fold, entries: &[EntryResult], sequence: u64, tail: ue::serial::Tail,
+) -> Result<(), StampRefusal> {
+    let previous = fold.tail.as_ref().and_then(|tail| tail.region.sw.as_ref())
         .and_then(|proof| proof.occurrence).map(|occurrence| occurrence.id);
+    let occurrences = entries.iter().map(|entry| {
+        entry.outcome.as_ref().ok().map(|done| done.region.sw.as_ref().and_then(|proof| proof.occurrence))
+    });
+    chain_order(epoch, previous, occurrences, sequence, tail)
+}
+
+/// The order of one submission's entries. An entry that is `None` was refused (it breaks the chain of the test
+/// occurrences); `Some(None)` has no occurrence. An entry with a game receipt (`Occurrence::game`) is ordered by the
+/// game alone: the entries of one call apply together in array order, which is the receipt's order, and the call's
+/// first entry must be what the queue ran last (`serial::order`, once per submission, the sequence included). A
+/// refused entry has no value to carry, so the chain through it cannot lend a wrong one. The test occurrences keep
+/// the chain of ids.
+fn chain_order(
+    epoch: u64, mut previous: Option<OccurrenceId>, entries: impl Iterator<Item = Option<Option<Occurrence>>>,
+    sequence: u64, tail: ue::serial::Tail,
+) -> Result<(), StampRefusal> {
+    let mut ordered = false;
     for entry in entries {
-        let Ok(done) = &entry.outcome else { previous = None; continue; };
-        let Some(occurrence) = done.region.sw.as_ref().and_then(|proof| proof.occurrence) else { return false; };
-        if previous != occurrence.predecessor { return false; }
+        let Some(occurrence) = entry else { previous = None; continue; };
+        let Some(occurrence) = occurrence else { return Err(no_predecessor(epoch)); };
+        if let Some(game) = occurrence.game {
+            // The pass was accepted under another submission than the one that runs it: not this entry's pass.
+            if occurrence.id.submission != sequence { return Err(no_predecessor(epoch)); }
+            if !ordered {
+                ordered = true;
+                ue::serial::order(tail, game.call_pred, sequence).map_err(|refusal| ue::serial::count(epoch, refusal))?;
+            }
+        } else if previous != occurrence.predecessor {
+            return Err(no_predecessor(epoch));
+        }
         previous = Some(occurrence.id);
     }
-    true
+    Ok(())
 }
 
 /// PW and FX call this at each decision. All participating leases must also
@@ -1929,15 +2087,23 @@ pub(super) fn fold_entry(slot: &Slot, generation: u64, base: u64, end: u64, map_
     }
     record.seal(false)?;
     let span = base..end;
-    let occurrence = INPUT.get().and_then(|input| accepted_occurrence(input, key, &span));
-    let site = Site::root(occurrence, key.id);
     let (pass, gate) = match find_pass(key) {
         Found::Record(record, gate) => (Some(record), Some(gate)),
-        Found::Absent => (None, None),
+        Found::Absent => {
+            // No record: the children are sealed from the sealed root's own words (the record's edges are not here).
+            life::seal_children(&record, &span, map_gen)?;
+            RECORD_MISSING.set(true);
+            (None, None)
+        }
         Found::Busy => return Err(StampRefusal::WritesUnknown),
         Found::Ambiguous => return Err(no_predecessor(epoch)),
         Found::Refused(reason) => return Err(reason),
     };
+    let occurrence = match INPUT.get() {
+        Some(input) => accepted_occurrence(input, key, &span, pass.as_deref(), StepFrom::Now)?,
+        None => None,
+    };
+    let site = Site::root(occurrence, key.id);
     if pass.is_some() { lifetime(pass.as_deref(), key, &span, occurrence)?; }
     let mut reads = Vec::new();
     let mut writes = Vec::new();

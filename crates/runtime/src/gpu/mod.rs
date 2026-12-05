@@ -4795,7 +4795,7 @@ mod fe3_probe {
 }
 
 pub(crate) fn submit(queue_id: u32, buffers: Vec<(u64, u32)>, observed: Option<obs::lower::SubmitInfo<'_>>, native: Option<Vec<native_pass::SubmitEntry>>,
-    order_attempt: Option<native_pass::order::Attempt>,
+    order_attempt: Option<native_pass::order::Attempt>, call: native_pass::clip::stamp::GameCall,
 ) {
     crate::engine::on_submit();
     if buffers.is_empty() {
@@ -4826,7 +4826,7 @@ pub(crate) fn submit(queue_id: u32, buffers: Vec<(u64, u32)>, observed: Option<o
     let packet = native_pass::packet::prepare_submission(queue_id, &buffers);
     // (A whole Spot pass still open at its DCB's submit is published refused to 7B before 7B's fold.)
     native_pass::packet::whole::submit_cut(queue_id, &buffers);
-    let clip_stamp = native_pass::clip::stamp::prepare(queue_id, &buffers);
+    let clip_stamp = native_pass::clip::stamp::prepare_call(queue_id, &buffers, call);
     let native = native.and_then(|entries| {
         let spans = native_pass::span::prepare_submission(queue_id, &buffers, &entries);
         (!spans.is_empty()).then_some((entries, spans))

@@ -4414,12 +4414,12 @@ impl Cp {
         stopped
     }
 
-    fn run_chunk_in_with_streamout<const BOUNDED: bool, const A7: bool>(&mut self, from: u64, to: u64, split: &mut Option<Box<super::par::Splitter>>) -> Option<u64> {
+    fn run_chunk_in_with_streamout<const BOUNDED: bool, const CAPTURE: u8>(&mut self, from: u64, to: u64, split: &mut Option<Box<super::par::Splitter>>) -> Option<u64> {
         let _streamout = super::native_pass::setters::streamout_scope();
-        self.run_chunk_in::<BOUNDED, A7, true>(from, to, split)
+        self.run_chunk_in::<BOUNDED, CAPTURE, true>(from, to, split)
     }
 
-    fn run_chunk_in<const BOUNDED: bool, const A7: bool, const STREAMOUT: bool>(&mut self, from: u64, to: u64, split: &mut Option<Box<super::par::Splitter>>) -> Option<u64> {
+    fn run_chunk_in<const BOUNDED: bool, const CAPTURE: u8, const STREAMOUT: bool>(&mut self, from: u64, to: u64, split: &mut Option<Box<super::par::Splitter>>) -> Option<u64> {
         use super::native_pass::{packet, rres_w};
         let w_chunk = rres_w::chunk(packet::w_epoch(), to);
         let mut f = Fetched::new(from, 0);

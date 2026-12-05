@@ -2072,7 +2072,7 @@ fn build_prepared(f: &::native::exec::PipeFactory, v: &super::prep::Variant, par
 }
 
 /// A compute pipeline's spec (`Run::pipe_spec`; the preparation's, `build_prepared`).
-fn cs_spec(prog: &Prog, wave64: bool, local: [u32; 3], rsrc2: u32, classes: &[(usize, rdna::translate::NumClass)], batched: bool, partitioned: bool) -> rdna::translate::Spec {
+pub(super) fn cs_spec(prog: &Prog, wave64: bool, local: [u32; 3], rsrc2: u32, classes: &[(usize, rdna::translate::NumClass)], batched: bool, partitioned: bool) -> rdna::translate::Spec {
     let mut spec = prog.spec.clone();
     spec.batched = batched;
     spec.cs_local_size = local;
@@ -2088,18 +2088,26 @@ fn cs_spec(prog: &Prog, wave64: bool, local: [u32; 3], rsrc2: u32, classes: &[(u
 /// `build_prepared`).
 #[allow(clippy::too_many_arguments)]
 fn gfx_specs_of(vs: &Prog, ps: Option<&Prog>, vclasses: &[(usize, rdna::translate::NumClass)], pclasses: &[(usize, rdna::translate::NumClass)], ps_state: &super::draws::PsState, vs_wave64: bool, base_instance: Option<u16>, partitioned: bool) -> (rdna::translate::Spec, Option<rdna::translate::Spec>) {
+    (vs_spec_of(vs, vclasses, vs_wave64, base_instance, partitioned), ps.map(|x| ps_spec_of(x, pclasses, ps_state, partitioned)))
+}
+
+/// A draw's vertex stage's spec (`gfx_specs_of`; the preparation's, `libprep`).
+pub(super) fn vs_spec_of(vs: &Prog, vclasses: &[(usize, rdna::translate::NumClass)], vs_wave64: bool, base_instance: Option<u16>, partitioned: bool) -> rdna::translate::Spec {
     let mut vspec = vs.spec.clone();
     apply_classes(&mut vspec, vclasses);
     vspec.wave64 = vs_wave64;
     vspec.base_instance_sgpr = base_instance.map(|k| 8 + k);
     exact_marks(&mut vspec, partitioned);
-    let mut pspec = ps.map(|x| x.spec.clone());
-    if let Some(s) = pspec.as_mut() {
-        ps_state.apply(s);
-        apply_classes(s, pclasses);
-        exact_marks(s, partitioned);
-    }
-    (vspec, pspec)
+    vspec
+}
+
+/// A draw's pixel stage's spec (`gfx_specs_of`; the preparation's, `libprep`).
+pub(super) fn ps_spec_of(ps: &Prog, pclasses: &[(usize, rdna::translate::NumClass)], ps_state: &super::draws::PsState, partitioned: bool) -> rdna::translate::Spec {
+    let mut s = ps.spec.clone();
+    ps_state.apply(&mut s);
+    apply_classes(&mut s, pclasses);
+    exact_marks(&mut s, partitioned);
+    s
 }
 
 fn prebuild_gfx_on() -> bool {
@@ -2127,7 +2135,7 @@ fn general_on() -> bool {
 }
 
 /// A command's classes without its variant's entries (`LOD_OFF`, `FMT_TAG`): its general form's.
-fn general_classes(classes: &[(usize, rdna::translate::NumClass)]) -> Vec<(usize, rdna::translate::NumClass)> {
+pub(super) fn general_classes(classes: &[(usize, rdna::translate::NumClass)]) -> Vec<(usize, rdna::translate::NumClass)> {
     classes.iter().copied().filter(|&(r, _)| r != LOD_OFF && r & FMT_TAG == 0).collect()
 }
 
@@ -3442,6 +3450,17 @@ fn mark_twice() -> bool {
 
 /// Set once the written-bit map is made (the executor's start, alone mode).
 static EXACT_ON: AtomicBool = AtomicBool::new(false);
+
+/// The preparation's (`libprep`, which makes no executor): the exact write-backs taken as on when
+/// the executor's start would turn them on (alone mode, `DS_NATIVE_ALONE_EXACT`), so its modules
+/// mark their stores as play's do and play finds them in the store. Without it the prepared
+/// compute pipelines were unmarked and play compiled its own (272 from the records against 3,081
+/// compiled on the new-player walk, run -124259).
+pub(super) fn exact_for_preparation() -> bool {
+    let on = alone() && alone_default("DS_NATIVE_ALONE_EXACT");
+    EXACT_ON.store(on, Ordering::Relaxed);
+    on
+}
 
 /// `DS_NATIVE_ALONE_WB=0` (diagnosis): alone mode without write-backs (dispatches' and DMA copies').
 fn alone_wb_on() -> bool {
@@ -4881,7 +4900,7 @@ fn gfx_key_hash(parts: &GfxKeyParts) -> u64 {
     h.finish()
 }
 
-fn class_key(classes: &[(usize, rdna::translate::NumClass)]) -> u64 {
+pub(super) fn class_key(classes: &[(usize, rdna::translate::NumClass)]) -> u64 {
     classes.iter().enumerate().fold(0u64, |a, (k, &(r, c))| {
         if r == LOD_OFF {
             return a ^ LOD_OFF_KEY;
@@ -13782,6 +13801,12 @@ impl Run {
                         }
                         crate::info!("native exec: {}", s.status());
                     }
+                    if let Some(l) = &self.ex.gpu.gfx_libs {
+                        for n in l.take_notes() {
+                            crate::info!("native exec: {n}");
+                        }
+                        crate::info!("native exec: {}", l.status());
+                    }
                 } else if continuous() && !WINDOWS.load(Ordering::Relaxed) && (self.flips % 600 == 0 || self.last_rep.as_ref().is_none_or(|r| r.at.elapsed() >= Duration::from_secs(10))) {
                     self.report_time();
                 }
@@ -16312,8 +16337,9 @@ fn run(rx: Receiver<Msg>) {
             // cache alone serves what it holds.)
             // (The pipeline store, NATIVE-DESIGN.md 9 step 3: a file a pipeline, made from it when
             // needed, in the single cache file's place. `DS_NATIVE_STORE=0`: the file instead.)
-            let store_dir = crate::paths().cache.join("native-store");
+            let store_dir = super::native_cache().join("native-store");
             let stored = ::native::store::device_for_store() && g.open_store(store_dir.clone(), ::native::store::budget());
+            crate::info!("native exec: graphics pipelines by stage (NATIVE-DESIGN.md 9 step 4): {} (the device: {})", if g.gfx_libs.is_some() && ::native::exec::gpl_in_play() { "on" } else if g.gfx_libs.is_some() { "off (DS_NATIVE_GPL=1 on)" } else { "off" }, g.gpl_said);
             if ::native::store::device_for_store() {
                 crate::info!(
                     "native exec: the pipeline store {} ({}); the driver's own cache {} (pipeline binaries: {}); the driver asked whether a pipeline's data makes it: {}",
@@ -16333,16 +16359,16 @@ fn run(rx: Receiver<Msg>) {
                 crate::info!("native exec: DS_NATIVE_PCACHE=0: the pipeline cache's file neither read nor written");
                 (0, false)
             } else {
-                g.load_pipeline_cache_capped(crate::paths().cache.join("native-pipelines.bin"), cap)
+                g.load_pipeline_cache_capped(super::native_cache().join("native-pipelines.bin"), cap)
             };
             if over {
                 crate::info!("native exec: the pipeline cache's file is over {} MiB: not read, the cache starts empty and its first save replaces the file", cap >> 20);
             }
             // (Translated modules kept across runs, NATIVE-DESIGN.md 8.)
-            ::native::exec::trcache::open(crate::paths().cache.join("native-translations"));
+            ::native::exec::trcache::open(super::native_cache().join("native-translations"));
             // (Programs and pipeline variants kept for the preparation, NATIVE-DESIGN.md 8.1.)
             if alone() && prebuild_on() {
-                super::prep::open(crate::paths().cache.clone());
+                super::prep::open(super::native_cache());
             }
             crate::info!("native exec: the pipeline cache: {n} bytes read");
         }

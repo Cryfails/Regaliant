@@ -242,6 +242,23 @@ impl<'a> Object<'a> {
     pub fn sh(&self, reg: u32) -> Option<u32> {
         self.sh_regs().into_iter().find(|&(r, _)| r == reg).map(|(_, v)| v)
     }
+    /// A context register as the object sets it (dword index from 0xA000).
+    pub fn cx(&self, reg: u32) -> Option<u32> {
+        self.cx_regs().into_iter().find(|&(r, _)| r == reg).map(|(_, v)| v)
+    }
+    /// The pixel stage's input semantics, a word each (semantic[7:0], hardware mapping[15:8],
+    /// f16 halves[21:20], flat[22], linear[23], custom[24], default value[29:28]), as the port's
+    /// `sceAgc` linking reads them.
+    pub fn input_semantic_words(&self) -> Vec<u32> {
+        let (Some(at), Some(n)) = (self.ptr(field::INPUT_SEMANTICS), self.u32_at(field::NUM_INPUT_SEMANTICS)) else { return Vec::new() };
+        (0..n.min(64) as usize).filter_map(|i| self.u32_at(at + 4 * i)).collect()
+    }
+    /// The vertex stage's output semantics, a word each (as `input_semantic_words`; the hardware
+    /// mapping is the parameter the stage exports it to).
+    pub fn output_semantic_words(&self) -> Vec<u32> {
+        let (Some(at), Some(n)) = (self.ptr(field::OUTPUT_SEMANTICS), self.u16_at(field::NUM_OUTPUT_SEMANTICS)) else { return Vec::new() };
+        (0..n.min(64) as usize).filter_map(|i| self.u32_at(at + 4 * i)).collect()
+    }
     pub fn rsrc2(&self) -> Option<u32> {
         self.sh(self.kind().rsrc2_register()?)
     }
@@ -285,6 +302,11 @@ impl<'a> Object<'a> {
     /// The user-data description's offset (ShaderUserData), if any.
     pub fn user_data(&self) -> Option<usize> {
         self.ptr(field::USER_DATA)
+    }
+    /// Compute: the dispatch modifier its specials give (ShaderSpecialRegs +0x10), the bits the
+    /// title's dispatches add to DISPATCH_INITIATOR (CS_W32_EN, bit 15: a wave of 32).
+    pub fn dispatch_modifier(&self) -> Option<u32> {
+        self.u32_at(self.ptr(field::SPECIALS)? + 0x10)
     }
 }
 

@@ -89,6 +89,9 @@ pub struct Config {
     pub compile_bench: Option<Vec<String>>,
     /// `--precompile-all [threads]` (`gpu::compbench::precompile_all`).
     pub precompile_all: Option<usize>,
+    /// `--native-prepare`: the native renderer's preparation from the game's shader library, no
+    /// game (`native_rt::libprep`).
+    pub native_prepare: bool,
     /// `--pb-check write|read` (`gpu::pcache::pb_check`: the launcher's check that the store's
     /// pipelines reach from one process to the next on this PC).
     pub pb_check: Option<String>,
@@ -242,6 +245,7 @@ fn parse_args() -> Config {
     let mut pipeline_test = None;
     let mut compile_bench: Option<Vec<String>> = None;
     let mut precompile_all: Option<usize> = None;
+    let mut native_prepare = false;
     let mut pb_check: Option<String> = None;
     let mut translation_fingerprint = false;
     let mut progress = None;
@@ -307,6 +311,7 @@ fn parse_args() -> Config {
                 precompile_all = Some(n.unwrap_or(8));
             }
             "--translation-fingerprint" => translation_fingerprint = true,
+            "--native-prepare" => native_prepare = true,
             "--record-bench" => {
                 let file = args.next().expect("--record-bench needs a capture file");
                 let cs = args.next().and_then(|a| u64::from_str_radix(a.trim_start_matches("0x"), 16).ok());
@@ -357,13 +362,14 @@ fn parse_args() -> Config {
         debug,
         // The launcher's translation check and shader preparation (and the compile bench) run
         // no game: no window (each showed an empty one until 2026-11-14) and no message boxes.
-        headless: headless || translation_fingerprint || precompile_all.is_some() || compile_bench.is_some() || prepare_play.is_some() || pb_check.is_some(),
+        headless: headless || translation_fingerprint || precompile_all.is_some() || compile_bench.is_some() || prepare_play.is_some() || pb_check.is_some() || native_prepare,
         control,
         cache,
         pipeline_test,
         record_bench,
         compile_bench,
         precompile_all,
+        native_prepare,
         pb_check,
         translation_fingerprint,
         progress,
@@ -2123,7 +2129,7 @@ fn single_instance(cfg: &Config) {
     // (The launcher's translation check runs no game either and ends before any part of a
     // session's start-up: holding the lock, it turned away a Play pressed while it ran,
     // 2026-11-14.)
-    if cfg.precompile_all.is_some() || cfg.compile_bench.is_some() || cfg.translation_fingerprint || cfg.pb_check.is_some() {
+    if cfg.precompile_all.is_some() || cfg.compile_bench.is_some() || cfg.translation_fingerprint || cfg.pb_check.is_some() || cfg.native_prepare {
         return;
     }
     use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
@@ -2440,7 +2446,7 @@ fn main() {
     // The preparation's runs keep the PC from sleeping while they last.
     {
         let args: Vec<String> = std::env::args().skip(1).collect();
-        if args.iter().any(|a| matches!(a.as_str(), "--headless" | "--prepare-play" | "--precompile-all" | "--pb-check" | "--translation-fingerprint" | "--compile-bench")) {
+        if args.iter().any(|a| matches!(a.as_str(), "--headless" | "--prepare-play" | "--precompile-all" | "--pb-check" | "--translation-fingerprint" | "--compile-bench" | "--native-prepare")) {
             HEADLESS.store(true, std::sync::atomic::Ordering::Relaxed);
             unsafe {
                 use windows_sys::Win32::System::Diagnostics::Debug::{SetErrorMode, SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SEM_NOOPENFILEERRORBOX};
@@ -2448,7 +2454,7 @@ fn main() {
             }
         }
         // (The helper processes load no Streamline: `upscale::HELPER`.)
-        if args.iter().any(|a| matches!(a.as_str(), "--prepare-play" | "--precompile-all" | "--pb-check" | "--translation-fingerprint" | "--compile-bench")) {
+        if args.iter().any(|a| matches!(a.as_str(), "--prepare-play" | "--precompile-all" | "--pb-check" | "--translation-fingerprint" | "--compile-bench" | "--native-prepare")) {
             gpu::upscale::HELPER.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         if args.iter().any(|a| matches!(a.as_str(), "--prepare-play" | "--precompile-all")) {
@@ -2548,7 +2554,7 @@ This happens when other software takes that range. Restart the PC and try again.
     // running game's marker and then deleted it: the release review of 2026-11-20 night). Runs
     // of no game write none (the launcher's check left its marker behind, then read as a session
     // that did not end normally, or replaced a running game's).
-    if cfg.precompile_all.is_none() && cfg.compile_bench.is_none() && !cfg.translation_fingerprint && cfg.prepare_play.is_none() && cfg.pb_check.is_none() {
+    if cfg.precompile_all.is_none() && cfg.compile_bench.is_none() && !cfg.translation_fingerprint && cfg.prepare_play.is_none() && cfg.pb_check.is_none() && !cfg.native_prepare {
         let _ = std::fs::write(cfg.paths.running_marker(), format!("pid {}\nlog {}\n", std::process::id(), cfg.run_dir.display()));
     }
     // (Its driver reads the log from here on; the title reads the tour's automation at its boot.)
@@ -2717,7 +2723,7 @@ This happens when other software takes that range. Restart the PC and try again.
     // (Not the store check either: it runs without the one-session lock, and a pending Save
     // Folder move or PS5 import applied there would run beside a game started on its own; the
     // release review of 2026-11-20 night.)
-    if cfg.precompile_all.is_none() && cfg.compile_bench.is_none() && cfg.pb_check.is_none() {
+    if cfg.precompile_all.is_none() && cfg.compile_bench.is_none() && cfg.pb_check.is_none() && !cfg.native_prepare {
         hle::libs::savedata::init(pcsettings::saves::start(&cfg.paths, &hle::libs::savedata::title_id()));
     }
     // Translations kept across runs (`gpu::trcache`). (Not by the launcher's probe, which translates
@@ -2738,6 +2744,16 @@ This happens when other software takes that range. Restart the PC and try again.
     // them, `fe2::specs_as_hosted`.)
     if cfg.compile_bench.is_some() || cfg.precompile_all.is_some() {
         gpu::fe2::specs_as_hosted();
+    }
+    if cfg.native_prepare {
+        let code = native_rt::libprep::run();
+        log::flush();
+        // (A teardown that stalls in the driver ends the process 60 s later, as the compute step's.)
+        let _ = std::thread::Builder::new().name("exit-watch".into()).spawn(move || {
+            std::thread::sleep(Duration::from_secs(60));
+            unsafe { windows_sys::Win32::System::Threading::TerminateProcess(windows_sys::Win32::System::Threading::GetCurrentProcess(), code as u32) };
+        });
+        std::process::exit(code);
     }
     if let Some(a) = &cfg.compile_bench {
         let code = gpu::compbench::run(a, game::source());

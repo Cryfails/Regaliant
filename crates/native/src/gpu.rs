@@ -39,6 +39,9 @@ pub struct Gpu {
     pub jqueue: Option<vk::Queue>,
     pub share_families: Vec<u32>,
     pub name: String,
+    /// The driver's version and pipeline cache UUID (hex): what a pipeline's driver data is made
+    /// for (the preparation's notes, `libprep`).
+    pub driver_id: String,
     pub subgroup_size: u32,
     /// Sparse buffers (the mirror) are available and enabled.
     pub sparse: bool,
@@ -105,6 +108,12 @@ pub struct Gpu {
     /// The pipeline store (`open_store`), None without one (`DS_NATIVE_STORE=0`, cold boots,
     /// tools): pipelines are then made through `pcache`.
     pub store: Option<std::sync::Arc<crate::store::Store>>,
+    /// Graphics pipelines by stage (`exec::GfxLibs`, NATIVE-DESIGN.md 9 step 4): where the device
+    /// has pipeline libraries with fast linking and independent interpolation, unless
+    /// `DS_NATIVE_GPL=0`.
+    pub gfx_libs: Option<std::sync::Arc<crate::exec::GfxLibs>>,
+    /// What the device said about pipeline libraries, for the log.
+    pub gpl_said: String,
     /// The pipeline cache (`load_pipeline_cache`, kept in a file), null
     /// without one, and whether pipelines were made since it was saved.
     pub pcache: vk::PipelineCache,
@@ -708,6 +717,28 @@ impl Gpu {
         if memory_budget {
             ext_names.push(ash::ext::memory_budget::NAME.as_ptr());
         }
+        // Graphics pipeline libraries (VK_EXT_graphics_pipeline_library with VK_KHR_pipeline_library):
+        // graphics pipelines by stage, `exec::GfxLibs` (NATIVE-DESIGN.md 9 step 4), where the
+        // device links them fast and lets the stages' interpolation differ.
+        let (want_gpl, gpl_said) = if std::env::var("DS_NATIVE_GPL").ok().as_deref() == Some("0") {
+            (false, "off (DS_NATIVE_GPL=0)".to_string())
+        } else if !(has_ext(ash::khr::pipeline_library::NAME) && has_ext(ash::ext::graphics_pipeline_library::NAME)) {
+            (false, "not offered by the device".to_string())
+        } else {
+            let mut q = vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default();
+            let mut f2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut q);
+            unsafe { instance.get_physical_device_features2(pick, &mut f2) };
+            let mut pp = vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT::default();
+            let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut pp);
+            unsafe { instance.get_physical_device_properties2(pick, &mut p2) };
+            let (feat, fast, interp) = (q.graphics_pipeline_library == vk::TRUE, pp.graphics_pipeline_library_fast_linking == vk::TRUE, pp.graphics_pipeline_library_independent_interpolation_decoration == vk::TRUE);
+            (feat && fast && interp, format!("the device's pipeline libraries: {feat}, fast linking: {fast}, independent interpolation: {interp}"))
+        };
+        if want_gpl {
+            ext_names.push(ash::khr::pipeline_library::NAME.as_ptr());
+            ext_names.push(ash::ext::graphics_pipeline_library::NAME.as_ptr());
+        }
+        let mut gpl_f = vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT::default().graphics_pipeline_library(true);
         // Maximal reconvergence (VK_KHR_shader_maximal_reconvergence, with the subgroup uniform
         // control flow extension it needs): the translation's cross-lane code (lockstep votes,
         // lane reads, DPP) assumes a subgroup's invocations come back together at each structured
@@ -795,6 +826,9 @@ impl Gpu {
         if want_mr {
             dinfo = dinfo.push_next(&mut mr_f).push_next(&mut ucf_f);
         }
+        if want_gpl {
+            dinfo = dinfo.push_next(&mut gpl_f);
+        }
         if want_pbin {
             dinfo = dinfo.push_next(&mut m5);
             // (The extension's own structures, chained by hand.)
@@ -841,7 +875,15 @@ impl Gpu {
         let layouts = [heap_layout];
         let heap_set = vkr(unsafe { device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(heap_pool).set_layouts(&layouts)) }, "heap set")?[0];
         let cmd_pool = vkr(unsafe { device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }, "command pool")?;
-        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, cqueue, jqueue, share_families, name, subgroup_size, sparse: sparse_ok, sparse_strict: sparse_ok && props.sparse_properties.residency_non_resident_strict == vk::TRUE, partitioned: want_part, ext_host, import_align, max_reconv: want_mr, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt, marker, sampler_aniso: base.sampler_anisotropy == vk::TRUE, mirror_clamp: have12.sampler_mirror_clamp_to_edge == vk::TRUE, ext_mem, device_uuid, pcache: vk::PipelineCache::null(), pcache_path: None, pcache_dirty: std::sync::atomic::AtomicBool::new(false), pcache_saver: std::sync::Mutex::new(None), surface_i, win32_i, swapchain_d, pqueue, memory_budget, pbin, pbin_internal_off, pbin_said, cache_control, store: None })
+        let (gfx_libs, gpl_said) = if want_gpl {
+            match crate::exec::GfxLibs::new(&device, heap_layout) {
+                Ok(l) => (Some(std::sync::Arc::new(l)), gpl_said),
+                Err(e) => (None, format!("{gpl_said}; their layout not made: {e}")),
+            }
+        } else {
+            (None, gpl_said)
+        };
+        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, cqueue, jqueue, share_families, name, driver_id: format!("{:08x}-{}", props.driver_version, props.pipeline_cache_uuid.iter().map(|b| format!("{b:02x}")).collect::<String>()), subgroup_size, sparse: sparse_ok, sparse_strict: sparse_ok && props.sparse_properties.residency_non_resident_strict == vk::TRUE, partitioned: want_part, ext_host, import_align, max_reconv: want_mr, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt, marker, sampler_aniso: base.sampler_anisotropy == vk::TRUE, mirror_clamp: have12.sampler_mirror_clamp_to_edge == vk::TRUE, ext_mem, device_uuid, pcache: vk::PipelineCache::null(), pcache_path: None, pcache_dirty: std::sync::atomic::AtomicBool::new(false), pcache_saver: std::sync::Mutex::new(None), surface_i, win32_i, swapchain_d, pqueue, memory_budget, pbin, pbin_internal_off, pbin_said, cache_control, store: None, gfx_libs, gpl_said })
     }
 
     /// The video memory budget's probe, for another thread (`Budget`).
@@ -986,7 +1028,8 @@ impl Gpu {
     /// bound (binding, type, buffer, bytes), and its pool (freed with it).
     pub fn buffer_set(&self, layout: vk::DescriptorSetLayout, binds: &[(u32, vk::DescriptorType, vk::Buffer, u64)]) -> Result<(vk::DescriptorPool, vk::DescriptorSet), String> {
         let sizes = [
-            vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 16 },
+            // (32: the graphics libraries' shared set 0, `exec::GfxLibs`.)
+            vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 32 },
             vk::DescriptorPoolSize { ty: vk::DescriptorType::UNIFORM_BUFFER, descriptor_count: 4 },
         ];
         let pool = vkr(unsafe { self.device.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None) }, "set pool")?;
@@ -1423,6 +1466,9 @@ impl Drop for Gpu {
                 self.device.destroy_pipeline_cache(self.pcache, None);
             }
             self.device.destroy_command_pool(self.cmd_pool, None);
+            if let Some(l) = &self.gfx_libs {
+                l.destroy(&self.device);
+            }
             self.device.destroy_descriptor_pool(self.heap_pool, None);
             self.device.destroy_descriptor_set_layout(self.heap_layout, None);
             self.device.destroy_device(None);

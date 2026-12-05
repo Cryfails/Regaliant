@@ -49,7 +49,7 @@ pub fn submitted_at(value: u64) -> Option<u64> {
     (SUB_VALUE[i].load(Ordering::Acquire) == value && t != 0).then_some(t)
 }
 pub use share::{share_usage, SlotHandle, SHARE_SLOTS};
-pub use gfx::{build_gfx, BuiltGfx, DrawArgs, DynState, GfxDesc, GfxPipe, Targets, JOIN_EXAMPLE, JOIN_WHY};
+pub use gfx::{build_gfx, gpl_in_play, BuiltGfx, DrawArgs, DynState, GfxDesc, GfxLibs, GfxPipe, Targets, JOIN_EXAMPLE, JOIN_WHY};
 pub use images::{block_of, ImageArena, ImageDesc, NImage};
 use ash::vk;
 use defer::Cmds;
@@ -284,6 +284,35 @@ pub struct PipeFactory {
     heap_layout: vk::DescriptorSetLayout,
     /// `Gpu::max_reconv`.
     max_reconv: bool,
+    /// `Gpu::gfx_libs`: graphics pipelines by stage.
+    gfx_libs: Option<std::sync::Arc<GfxLibs>>,
+}
+
+/// The device's part of pipeline making for other threads (`Exec::pipe_factory`; the
+/// preparation's, which makes no executor).
+pub fn factory_of(g: &crate::gpu::Gpu) -> PipeFactory {
+    PipeFactory { device: g.device.clone(), pcache: g.pcache, store: g.store.clone(), heap_layout: g.heap_layout, max_reconv: g.max_reconv, gfx_libs: g.gfx_libs.clone() }
+}
+
+impl PipeFactory {
+    pub fn device(&self) -> &ash::Device {
+        &self.device
+    }
+    /// Graphics pipelines by stage, where the device has them (`GfxLibs`).
+    pub fn gfx_libs(&self) -> Option<&GfxLibs> {
+        self.gfx_libs.as_deref()
+    }
+}
+
+impl Built {
+    /// Its pipeline and layouts destroyed (the preparation's: made for the store, not kept).
+    pub fn destroy(self, d: &ash::Device) {
+        unsafe {
+            d.destroy_pipeline(self.pipeline, None);
+            d.destroy_pipeline_layout(self.layout, None);
+            d.destroy_descriptor_set_layout(self.set_layout, None);
+        }
+    }
 }
 
 /// A compute pipeline made off the executor's thread, its descriptor set not yet made
@@ -1605,7 +1634,7 @@ impl Exec {
 
     /// The device's part of pipeline making for other threads (`build_compute`).
     pub fn pipe_factory(&self) -> PipeFactory {
-        PipeFactory { device: self.gpu.device.clone(), pcache: self.gpu.pcache, store: self.gpu.store.clone(), heap_layout: self.gpu.heap_layout, max_reconv: self.gpu.max_reconv }
+        factory_of(&self.gpu)
     }
 
     /// A pipeline built by `build_compute` made usable: its set 0 bound to the executor's record

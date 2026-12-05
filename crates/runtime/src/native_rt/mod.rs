@@ -26,6 +26,7 @@ pub mod ww;
 pub mod shadow;
 pub mod tex;
 pub mod prep;
+pub mod libprep;
 pub mod watch;
 
 /// Native runs on its own (NATIVE-DESIGN.md 7o; the user's direction of 2026-12-04 night): alone
@@ -38,4 +39,16 @@ pub mod watch;
 /// (the old way, for an A/B).
 pub fn own() -> bool {
     tex::on()
+}
+
+/// The folder of the native line's caches (the pipeline store, the translations, the kept variants
+/// and the pipeline cache's file): `DS_NATIVE_CACHE_DIR` for a test (a new player's caches apart
+/// from the line's; a relative path is under the runtime's cache folder), else that folder.
+pub fn native_cache() -> std::path::PathBuf {
+    let base = crate::paths().cache.clone();
+    match std::env::var_os("DS_NATIVE_CACHE_DIR").filter(|d| !d.is_empty()).map(std::path::PathBuf::from) {
+        Some(d) if d.is_absolute() => d,
+        Some(d) => base.join(d),
+        None => base,
+    }
 }

@@ -1,0 +1,699 @@
+//! The preparation from the game's shader library (docs/NATIVE-DESIGN.md 9 step 5), its compute
+//! part: every compute program of the library made into its general form's pipeline in the
+//! pipeline store by `--native-prepare` (a run without the game), so play makes its compute
+//! pipelines from their records (~1 ms) instead of compiling them. The programs' identities, specs
+//! and pipelines are the executor's own (`shadow::make_prog`, `exec::cs_spec`,
+//! `native::exec::build_compute`); their group size, RSRC2 and wave size come from the shader
+//! objects (COMPUTE_NUM_THREAD_*, RSRC2, the dispatch modifier's CS_W32_EN), as the title's
+//! dispatches take them. A program prepared is noted in the store (a record of kind 'p' holding its
+//! identity, keyed by what decides its pipeline: the translator, the driver, the program's code and
+//! object, the run's switches), so a later preparation passes it over without decoding it. The
+//! variants kept by earlier runs (`prep`) are the check: how many of their programs' general forms
+//! the library's are, and why the others are not.
+//!
+//! The graphics part (NATIVE-DESIGN.md 9 steps 4 and 5): each vertex and pixel stage of the
+//! library made into its library in the store (`exec::GfxLibs`), the pixel stage in each state its
+//! draws can give it from its object (`ps_forms`: its inputs at their semantics' parameters, the
+//! port's own linking), so a draw links its pipeline from them without a compile.
+//!
+//! `DS_NATIVE_PREPARE_THREADS`: its workers (all CPUs but two by default). `DS_NATIVE_PREPARE=check`:
+//! no device and nothing built, the library's programs decoded only, for the checks against the
+//! kept variants (`check_only`); `=compute` or `=graphics`: that part alone.
+
+use super::shadow::make_prog;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+/// A compute program of the library, as its shader object gives it.
+struct LibCs {
+    words: Vec<u32>,
+    user_sgprs: u16,
+    local: [u32; 3],
+    rsrc2: u32,
+    wave64: bool,
+}
+
+/// What decides a compute pipeline's key apart from its classes: the program's identity, wave
+/// size, group size and RSRC2 (the executor's `PipeKey` without the classes and batched mode).
+type Form = (u64, bool, [u32; 3], u32);
+
+/// The switches a spec may read: every `DS_` variable of the run but the preparation's own and
+/// the caches' folder, so a run with others prepares again (its programs then mostly read from the
+/// translations and the store).
+fn switches() -> String {
+    let mut v: Vec<String> = std::env::vars().filter(|(k, _)| k.starts_with("DS_") && !k.starts_with("DS_NATIVE_PREPARE") && k != "DS_NATIVE_CACHE_DIR").map(|(k, v)| format!("{k}={v}")).collect();
+    v.sort();
+    v.join(",")
+}
+
+/// The library's compute programs, distinct by code and the object's registers.
+fn library(bundles: &[::native::shaderlib::Bundle]) -> Vec<LibCs> {
+    let mut seen = HashSet::new();
+    let mut progs = Vec::new();
+    for b in bundles {
+        for p in &b.programs {
+            let Some(o) = ::native::shaderlib::Object::parse(&p.object) else { continue };
+            if o.kind() != ::native::shaderlib::Kind::Compute {
+                continue;
+            }
+            let start = o.program_offset().unwrap_or(0) as usize / 4;
+            let Some(words) = p.code.get(start..).filter(|w| !w.is_empty()) else { continue };
+            let item = LibCs { words: words.to_vec(), user_sgprs: o.user_sgprs(), local: o.threads(), rsrc2: o.rsrc2().unwrap_or(0), wave64: o.dispatch_modifier().unwrap_or(0) & (1 << 15) == 0 };
+            if seen.insert((::native::shaderlib::hash_words(words), item.user_sgprs, item.local, item.rsrc2, item.wave64)) {
+                progs.push(item);
+            }
+        }
+    }
+    progs
+}
+
+/// The preparation's run: its exit status (0 done, 2 no game folder, 3 no device or store).
+/// `DS_NATIVE_PREPARE=compute` or `=graphics`: that part alone.
+pub fn run() -> i32 {
+    let t0 = Instant::now();
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let Some(root) = ::native::game_dir_from(&cwd) else {
+        crate::error!("native prepare: no game folder (local-data/game.txt)");
+        return 2;
+    };
+    let parts = std::env::var("DS_NATIVE_PREPARE").unwrap_or_default();
+    if parts == "check" {
+        return check_only(&root);
+    }
+    let (do_cs, do_gfx) = match parts.as_str() {
+        "compute" => (true, false),
+        "graphics" => (false, true),
+        _ => (true, true),
+    };
+    // (The modules marked as play's: the store keys them with their marks.)
+    let exact = super::exec::exact_for_preparation();
+    let threads = std::env::var("DS_NATIVE_PREPARE_THREADS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get().saturating_sub(2))).clamp(1, 32);
+    let (bundles, bad) = ::native::shaderlib::read_game(&root);
+    crate::info!("native prepare: the shader library read in {:.1} s: {} bundles ({} not read)", t0.elapsed().as_secs_f64(), bundles.len(), bad.len());
+    // The device, as the executor's: the store's, the driver's own cache off.
+    ::native::store::set_device_for_store();
+    let mut g = match ::native::gpu::Gpu::new() {
+        Ok(g) => g,
+        Err(e) => {
+            crate::error!("native prepare: no device: {e}");
+            return 3;
+        }
+    };
+    let cache = super::native_cache();
+    if !(::native::store::device_for_store() && g.open_store(cache.join("native-store"), ::native::store::budget())) {
+        crate::error!("native prepare: no pipeline store (DS_NATIVE_STORE=0 or DS_NATIVE_COLD=1, or its folder cannot be made)");
+        return 3;
+    }
+    ::native::exec::trcache::open(cache.join("native-translations"));
+    super::prep::open(cache.clone());
+    let Some(store) = g.store.clone() else { return 3 };
+    for n in store.take_notes() {
+        crate::info!("native prepare: {n}");
+    }
+    let f = ::native::exec::factory_of(&g);
+    let part = g.partitioned;
+    let mut base = ::native::store::Key::new(b"libprep1");
+    base.bytes(rdna::SOURCE_HASH.as_bytes());
+    base.bytes(g.driver_id.as_bytes());
+    base.bytes(switches().as_bytes());
+    base.u64(part as u64);
+    base.u64(g.max_reconv as u64);
+    base.u64(exact as u64);
+    crate::info!("native prepare: on {threads} workers (driver {}, translator {}); exact write-back marks {}; graphics pipelines by stage: {} ({})", g.driver_id, rdna::SOURCE_HASH, if exact { "on" } else { "off" }, if g.gfx_libs.is_some() { "on" } else { "off" }, g.gpl_said);
+    if do_cs {
+        let forms = prepare_compute(&f, &store, base, part, threads, library(&bundles));
+        check(&forms);
+    }
+    if do_gfx {
+        prepare_gfx(&f, &store, base, part, threads, &bundles);
+    }
+    store.flush();
+    let (hits, misses, unkept, hit_ms, miss_ms) = ::native::exec::trcache::stats();
+    crate::info!("native prepare: translations: {hits} read ({hit_ms:.0} ms), {misses} made ({miss_ms:.0} ms), {unkept} not kept");
+    crate::info!("native prepare: {}", store.status());
+    for n in store.take_notes() {
+        crate::info!("native prepare: {n}");
+    }
+    crate::info!("native prepare: done in {:.1} s", t0.elapsed().as_secs_f64());
+    0
+}
+
+/// Runs `job` for each of `n` jobs on `threads` workers, the progress every 10 s through `line`.
+fn on_workers(n: usize, threads: usize, line: &(dyn Fn(usize, f64) -> String + Sync), job: &(dyn Fn(usize) + Sync)) {
+    let next = AtomicUsize::new(0);
+    let done = AtomicBool::new(false);
+    let t1 = Instant::now();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let mut last = Instant::now();
+            while !done.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(200));
+                if last.elapsed() >= Duration::from_secs(10) {
+                    last = Instant::now();
+                    crate::info!("native prepare: {}", line(next.load(Ordering::Relaxed).min(n), t1.elapsed().as_secs_f64()));
+                }
+            }
+        });
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                s.spawn(|| loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= n {
+                        break;
+                    }
+                    job(i);
+                })
+            })
+            .collect();
+        for w in workers {
+            let _ = w.join();
+        }
+        done.store(true, Ordering::Relaxed);
+    });
+}
+
+/// The compute part: each program's general form into the store; the forms made, for the check.
+fn prepare_compute(f: &::native::exec::PipeFactory, store: &::native::store::Store, base: ::native::store::Key, part: bool, threads: usize, mut progs: Vec<LibCs>) -> Vec<Form> {
+    // (The longest first: the workers end together.)
+    progs.sort_by_key(|p| std::cmp::Reverse(p.words.len()));
+    crate::info!("native prepare: {} compute programs distinct by code and object", progs.len());
+    let (skipped, built, failed) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
+    let forms: Mutex<Vec<Form>> = Mutex::new(Vec::with_capacity(progs.len()));
+    let fails: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let slowest: Mutex<Vec<(Duration, u64)>> = Mutex::new(Vec::new());
+    let t1 = Instant::now();
+    let line = |begun: usize, secs: f64| {
+        let (st, co, re, _) = store.counts();
+        format!("{begun} of {} compute programs begun in {secs:.0} s: {} noted done before, {} built ({st} pipelines from the store, {co} compiled, {re} refused), {} failed", progs.len(), skipped.load(Ordering::Relaxed), built.load(Ordering::Relaxed), failed.load(Ordering::Relaxed))
+    };
+    on_workers(progs.len(), threads, &line, &|i| {
+        let p = &progs[i];
+        let mut k = base;
+        k.words(&p.words);
+        k.u64(p.user_sgprs as u64);
+        for x in p.local {
+            k.u64(x as u64);
+        }
+        k.u64(p.rsrc2 as u64);
+        k.u64(p.wave64 as u64);
+        let mk = k.get();
+        if let Some(id) = store.get('p', mk).and_then(|d| d.try_into().ok()).map(u64::from_le_bytes) {
+            skipped.fetch_add(1, Ordering::Relaxed);
+            forms.lock().unwrap_or_else(|e| e.into_inner()).push((id, p.wave64, p.local, p.rsrc2));
+            return;
+        }
+        let t = Instant::now();
+        let made = make_prog(0, p.user_sgprs, &p.words).and_then(|(prog, _)| {
+            let spec = super::exec::cs_spec(&prog, p.wave64, p.local, p.rsrc2, &[], false, part);
+            let b = ::native::exec::build_compute(f, prog.hash, &prog.insts, &prog.plan, &spec)?;
+            b.destroy(f.device());
+            Ok(prog)
+        });
+        match made {
+            Ok(prog) => {
+                built.fetch_add(1, Ordering::Relaxed);
+                store.put('p', mk, &prog.id.to_le_bytes());
+                forms.lock().unwrap_or_else(|e| e.into_inner()).push((prog.id, p.wave64, p.local, p.rsrc2));
+                let mut sl = slowest.lock().unwrap_or_else(|e| e.into_inner());
+                sl.push((t.elapsed(), prog.hash));
+                if sl.len() > 64 {
+                    sl.sort_by_key(|x| std::cmp::Reverse(x.0));
+                    sl.truncate(16);
+                }
+            }
+            Err(e) => {
+                failed.fetch_add(1, Ordering::Relaxed);
+                let mut fl = fails.lock().unwrap_or_else(|e| e.into_inner());
+                if fl.len() < 16 {
+                    fl.push(format!("{:016x}: {e}", ::native::shaderlib::hash_words(&p.words)));
+                }
+            }
+        }
+    });
+    store.flush();
+    let (st, co, re, _) = store.counts();
+    crate::info!("native prepare: {} compute programs done in {:.1} s on {threads} workers: {} noted done before, {} built ({st} pipelines from the store, {co} compiled, {re} refused by the driver and compiled, all kinds so far), {} failed", progs.len(), t1.elapsed().as_secs_f64(), skipped.load(Ordering::Relaxed), built.load(Ordering::Relaxed), failed.load(Ordering::Relaxed));
+    for e in fails.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        crate::warn!("native prepare: failed: {e}");
+    }
+    let mut sl = slowest.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    sl.sort_by_key(|x| std::cmp::Reverse(x.0));
+    if !sl.is_empty() {
+        crate::info!("native prepare: the slowest: {}", sl.iter().take(8).map(|(t, h)| format!("{h:016x} {:.0} ms", t.as_secs_f64() * 1e3)).collect::<Vec<_>>().join(", "));
+    }
+    forms.into_inner().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A graphics stage of the library: its kind (1 pixel, 2 vertex), code and user SGPRs, and for a
+/// pixel stage the states its draws can give it (`ps_forms`).
+struct LibGfx {
+    kind: u8,
+    words: Vec<u32>,
+    user_sgprs: u16,
+    forms: Vec<super::draws::PsState>,
+}
+
+/// The base instance's user-data slots the vertex stages are prepared for: none, and the second
+/// (every kept draw's, 2026-12-05).
+const VS_BASE_INSTANCES: [Option<u16>; 2] = [None, Some(2)];
+
+/// Each semantic's parameter in the library's vertex stages (`semantic`'s hardware mapping, as the
+/// port's linking gives a pixel stage's inputs, `hle::libs::agc::interpolant_mapping`): the most
+/// common where they differ, and how many semantics had more than one.
+fn semantic_params(bundles: &[::native::shaderlib::Bundle]) -> (HashMap<u8, u8>, usize) {
+    let mut c: HashMap<u8, HashMap<u8, u64>> = HashMap::new();
+    for b in bundles {
+        for p in &b.programs {
+            let Some(o) = ::native::shaderlib::Object::parse(&p.object) else { continue };
+            if o.kind() != ::native::shaderlib::Kind::Ngg {
+                continue;
+            }
+            for w in o.output_semantic_words() {
+                *c.entry((w & 0xFF) as u8).or_default().entry(((w >> 8) & 0x1F) as u8).or_default() += 1;
+            }
+        }
+    }
+    let mixed = c.values().filter(|m| m.len() > 1).count();
+    (c.into_iter().map(|(s, m)| (s, m.into_iter().max_by_key(|&(_, n)| n).map_or(0, |(p, _)| p))).collect(), mixed)
+}
+
+/// A pixel stage's states as its draws give them (`draws::plan`'s, from the registers the title
+/// sets from its object and the port's linking): its inputs at their semantics' parameters, its
+/// input enables, its outputs' formats, its early tests and wave size; what the object does not
+/// decide both ways: the early tests' freedom (the draw's depth and stencil writes) where it exports
+/// no depth, and an integer target behind a 32-bit export.
+fn ps_forms(o: &::native::shaderlib::Object, params: &HashMap<u8, u8>) -> Vec<super::draws::PsState> {
+    let cx = |r: u32| o.cx(r).unwrap_or(0);
+    let in_control = cx(0x1B6);
+    let words = o.input_semantic_words();
+    let inputs: Vec<(u8, bool, Option<u8>)> = (0..(in_control & 0x3F).min(32))
+        .map(|n| match words.get(n as usize) {
+            Some(&p) => {
+                let flat = (p >> 22) & 1 != 0 || (p >> 24) & 1 != 0;
+                match params.get(&((p & 0xFF) as u8)) {
+                    Some(&param) => (param & 0x1F, flat, None),
+                    None => (0, flat, Some(((p >> 28) & 3) as u8)),
+                }
+            }
+            None => ((n & 0x1F) as u8, false, None),
+        })
+        .collect();
+    let (input_addr, col, dsc) = (cx(0x1B4), cx(0x1C5), cx(0x203));
+    let early = dsc & (1 << 12) != 0;
+    let wave64 = (in_control >> 15) & 1 == 0;
+    let exports = dsc & (0x7 | 0x3 << 7) != 0;
+    let fmt = |m: usize| ((col >> (4 * m)) & 0xF) as u8;
+    let wide = |f: u8| matches!(f, 1 | 2 | 3 | 9);
+    let any_wide = (0..8).any(|m| wide(fmt(m)));
+    let mut out = Vec::new();
+    for uint in if any_wide { &[false, true][..] } else { &[false][..] } {
+        let mut mrt = [(0u8, 0u8); 8];
+        for (m, slot) in mrt.iter_mut().enumerate() {
+            let f = fmt(m);
+            *slot = (f, if *uint && wide(f) { 2 } else { 0 });
+        }
+        for early_ok in if exports { &[false][..] } else { &[true, false][..] } {
+            out.push(super::draws::PsState { inputs: inputs.clone(), input_addr, mrt, early, early_ok: *early_ok, wave64 });
+        }
+    }
+    out
+}
+
+/// The library's graphics stages, distinct by code, user SGPRs and (pixel) their states.
+fn gfx_library(bundles: &[::native::shaderlib::Bundle], params: &HashMap<u8, u8>) -> Vec<LibGfx> {
+    use std::hash::{Hash, Hasher};
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for b in bundles {
+        for p in &b.programs {
+            let Some(o) = ::native::shaderlib::Object::parse(&p.object) else { continue };
+            let kind = match o.kind() {
+                ::native::shaderlib::Kind::Pixel => 1u8,
+                ::native::shaderlib::Kind::Ngg => 2,
+                _ => continue,
+            };
+            let start = o.program_offset().unwrap_or(0) as usize / 4;
+            let Some(words) = p.code.get(start..).filter(|w| !w.is_empty()) else { continue };
+            let forms = if kind == 1 { ps_forms(&o, params) } else { Vec::new() };
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            forms.hash(&mut h);
+            if seen.insert((kind, ::native::shaderlib::hash_words(words), o.user_sgprs(), h.finish())) {
+                out.push(LibGfx { kind, words: words.to_vec(), user_sgprs: o.user_sgprs(), forms });
+            }
+        }
+    }
+    out
+}
+
+/// The graphics part (NATIVE-DESIGN.md 9 steps 4 and 5): each vertex stage's library for each
+/// base instance of `VS_BASE_INSTANCES` and each pixel stage's for each of its states, made into
+/// the store (`GfxLibs::prepare_vertex`, `prepare_pixel`) as a draw's stages are specified
+/// (`exec::vs_spec_of`, `ps_spec_of`: general classes, the vertex stage in waves of 64 with depth
+/// clamping and no rect list, as every kept draw but a few); then the check against the kept
+/// graphics variants (`check_gfx`).
+fn prepare_gfx(f: &::native::exec::PipeFactory, store: &::native::store::Store, base: ::native::store::Key, part: bool, threads: usize, bundles: &[::native::shaderlib::Bundle]) {
+    use std::hash::Hash;
+    let Some(libs) = f.gfx_libs() else {
+        crate::warn!("native prepare: graphics not prepared: no pipeline libraries (the device has none, or DS_NATIVE_GPL=0)");
+        return;
+    };
+    let t1 = Instant::now();
+    let (params, mixed) = semantic_params(bundles);
+    let stages = gfx_library(bundles, &params);
+    let mut jobs: Vec<(usize, usize)> = Vec::new();
+    for (i, s) in stages.iter().enumerate() {
+        let n = if s.kind == 2 { VS_BASE_INSTANCES.len() } else { s.forms.len() };
+        jobs.extend((0..n).map(|k| (i, k)));
+    }
+    jobs.sort_by_key(|&(i, _)| std::cmp::Reverse(stages[i].words.len()));
+    let nv = stages.iter().filter(|s| s.kind == 2).count();
+    crate::info!("native prepare: graphics: {nv} vertex and {} pixel stages distinct by code, object and state, {} libraries to make; {} semantics at their parameters ({mixed} at more than one)", stages.len() - nv, jobs.len(), params.len());
+    let (skipped, built, failed) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
+    let made_ns = [AtomicU64::new(0), AtomicU64::new(0)];
+    let fails: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    // (kind, program identity) -> the pixel states prepared for it (none for a vertex stage)
+    let ids: Mutex<HashMap<(u8, u64), HashSet<super::draws::PsState>>> = Mutex::new(HashMap::new());
+    let line = |begun: usize, secs: f64| {
+        let (st, co, re, _) = store.counts();
+        format!("{begun} of {} graphics libraries begun in {secs:.0} s: {} noted done before, {} built, {} failed (all kinds so far: {st} from the store, {co} compiled, {re} refused)", jobs.len(), skipped.load(Ordering::Relaxed), built.load(Ordering::Relaxed), failed.load(Ordering::Relaxed))
+    };
+    on_workers(jobs.len(), threads, &line, &|j| {
+        let (i, k) = jobs[j];
+        let s = &stages[i];
+        let mut mk = base;
+        mk.bytes(b"gfx1");
+        mk.u64(s.kind as u64);
+        mk.words(&s.words);
+        mk.u64(s.user_sgprs as u64);
+        if s.kind == 2 {
+            VS_BASE_INSTANCES[k].hash(&mut mk);
+        } else {
+            s.forms[k].hash(&mut mk);
+        }
+        let mk = mk.get();
+        let note = |id: u64| {
+            let mut m = ids.lock().unwrap_or_else(|e| e.into_inner());
+            let e = m.entry((s.kind, id)).or_default();
+            if s.kind == 1 {
+                e.insert(s.forms[k].clone());
+            }
+        };
+        if let Some(id) = store.get('p', mk).and_then(|d| d.try_into().ok()).map(u64::from_le_bytes) {
+            skipped.fetch_add(1, Ordering::Relaxed);
+            note(id);
+            return;
+        }
+        let t = Instant::now();
+        let made = make_prog(s.kind, s.user_sgprs, &s.words).and_then(|(prog, _)| {
+            let spec = if s.kind == 2 { super::exec::vs_spec_of(&prog, &[], true, VS_BASE_INSTANCES[k], part) } else { super::exec::ps_spec_of(&prog, &[], &s.forms[k], part) };
+            let mut o = ::native::exec::trcache::translate(prog.hash, &prog.insts, &prog.plan, &spec)?;
+            // (A stage whose marked module is past the limit made unmarked, as `build_gfx` makes
+            // a pair's.)
+            if o.bindings.iter().any(|b| matches!(b.kind, rdna::translate::BindingKind::Marks)) && ::native::exec::spv_blocks(&o.spirv) > ::native::exec::MARKED_BLOCKS_MAX {
+                o = ::native::exec::trcache::translate(prog.hash, &prog.insts, &prog.plan, &::native::exec::unmarked(&spec))?;
+            }
+            if s.kind == 2 {
+                libs.prepare_vertex(f, &o, false, true)?;
+            } else {
+                libs.prepare_pixel(f, &o)?;
+            }
+            Ok(prog.id)
+        });
+        match made {
+            Ok(id) => {
+                built.fetch_add(1, Ordering::Relaxed);
+                made_ns[(s.kind == 1) as usize].fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                store.put('p', mk, &id.to_le_bytes());
+                note(id);
+            }
+            Err(e) => {
+                failed.fetch_add(1, Ordering::Relaxed);
+                let mut fl = fails.lock().unwrap_or_else(|e| e.into_inner());
+                if fl.len() < 16 {
+                    fl.push(format!("{} {:016x}: {e}", if s.kind == 2 { "vertex" } else { "pixel" }, ::native::shaderlib::hash_words(&s.words)));
+                }
+            }
+        }
+    });
+    store.flush();
+    crate::info!(
+        "native prepare: graphics: {} libraries done in {:.1} s on {threads} workers: {} noted done before, {} built (vertex stages {:.0} ms, pixel stages {:.0} ms summed), {} failed",
+        jobs.len(),
+        t1.elapsed().as_secs_f64(),
+        skipped.load(Ordering::Relaxed),
+        built.load(Ordering::Relaxed),
+        made_ns[0].load(Ordering::Relaxed) as f64 / 1e6,
+        made_ns[1].load(Ordering::Relaxed) as f64 / 1e6,
+        failed.load(Ordering::Relaxed)
+    );
+    for e in fails.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        crate::warn!("native prepare: failed: {e}");
+    }
+    check_gfx(&ids.into_inner().unwrap_or_else(|e| e.into_inner()));
+}
+
+/// The check against the graphics variants earlier runs kept (`prep`): how many of their stages'
+/// libraries the preparation made (the stage's program, its general classes, its state), and why
+/// the others are not.
+fn check_gfx(ids: &HashMap<(u8, u64), HashSet<super::draws::PsState>>) {
+    use super::prep::Variant;
+    let ints = |c: &[(usize, rdna::translate::NumClass)]| super::exec::general_classes(c).iter().any(|&(_, k)| k != rdna::translate::NumClass::Float);
+    let (mut vn, mut vc, mut pn, mut pc) = (0u64, 0u64, 0u64, 0u64);
+    let mut why: HashMap<&'static str, (u64, Vec<String>)> = HashMap::new();
+    let mut add = |k: &'static str, ex: String| {
+        let e = why.entry(k).or_default();
+        e.0 += 1;
+        if e.1.len() < 3 {
+            e.1.push(ex);
+        }
+    };
+    for v in super::prep::variants() {
+        let Variant::Gfx { vs, ps, vclasses, pclasses, desc, ps_state, vs_wave64, base_instance } = v else { continue };
+        vn += 1;
+        let vwhy = if !ids.contains_key(&(2, vs)) {
+            Some("vertex: its program not in the library")
+        } else if ints(&vclasses) {
+            Some("vertex: integer image classes")
+        } else if !VS_BASE_INSTANCES.contains(&base_instance) {
+            Some("vertex: another base instance")
+        } else if !vs_wave64 {
+            Some("vertex: waves of 32")
+        } else if desc.rect {
+            Some("vertex: a rect list")
+        } else if !desc.depth_clamp {
+            Some("vertex: no depth clamping")
+        } else {
+            None
+        };
+        match vwhy {
+            Some(k) => add(k, format!("{vs:016x}")),
+            None => vc += 1,
+        }
+        let Some(ps) = ps else { continue };
+        pn += 1;
+        let pwhy = match ids.get(&(1, ps)) {
+            None => Some("pixel: its program not in the library"),
+            Some(_) if ints(&pclasses) => Some("pixel: integer image classes"),
+            Some(forms) if forms.contains(&ps_state) => None,
+            Some(forms) => Some(if !forms.iter().any(|f| f.inputs == ps_state.inputs) {
+                "pixel: other inputs"
+            } else if !forms.iter().any(|f| f.mrt == ps_state.mrt) {
+                "pixel: other outputs"
+            } else if !forms.iter().any(|f| f.input_addr == ps_state.input_addr) {
+                "pixel: other input enables"
+            } else {
+                "pixel: other early tests or wave size"
+            }),
+        };
+        match pwhy {
+            Some(k) => add(k, format!("{ps:016x} {:?}", ps_state)),
+            None => pc += 1,
+        }
+    }
+    let mut w: Vec<_> = why.into_iter().collect();
+    w.sort_by_key(|x| std::cmp::Reverse(x.1 .0));
+    crate::info!(
+        "native prepare: the check against the kept graphics variants: {vc} of {vn} vertex stages' and {pc} of {pn} pixel stages' libraries made; the others: {}",
+        if w.is_empty() { "none".to_string() } else { w.iter().map(|(k, (n, _))| format!("{k} {n}")).collect::<Vec<_>>().join(", ") }
+    );
+    for (k, (_, ex)) in &w {
+        crate::info!("native prepare: {k}, for example: {}", ex.join("; "));
+    }
+}
+
+/// A program's identity as the walk makes it (`shadow::make_prog`'s hash over the words its
+/// instructions cover, `shadow::prog_id`), decoded only; None when it does not decode.
+fn ident(kind: u8, user_sgprs: u16, words: &[u32]) -> Option<u64> {
+    let insts = rdna::decode_program(words).ok()?;
+    let end = insts.last().map(|l| (l.pc / 4 + l.len as u32) as usize).unwrap_or(0).min(words.len());
+    Some(super::shadow::prog_id(::native::shaderlib::hash_words(&words[..end]), kind, user_sgprs))
+}
+
+/// `DS_NATIVE_PREPARE=check`: the library's programs decoded only (no device, nothing built),
+/// the compute forms checked as `check`, and the kept graphics variants' pairs of stages against
+/// the library's bundles: whether a pair's two programs share a bundle (then the preparation can
+/// take the pairs from the files), and how many pairs the bundles hold.
+fn check_only(root: &std::path::Path) -> i32 {
+    use super::prep::Variant;
+    let t0 = Instant::now();
+    super::prep::open(super::native_cache());
+    let (bundles, bad) = ::native::shaderlib::read_game(root);
+    // (kind, user SGPRs, code, the compute form's registers, bundle)
+    let mut all: Vec<(u8, u16, &[u32], [u32; 3], u32, bool, usize)> = Vec::new();
+    for (bi, b) in bundles.iter().enumerate() {
+        for p in &b.programs {
+            let Some(o) = ::native::shaderlib::Object::parse(&p.object) else { continue };
+            let kind = match o.kind() {
+                ::native::shaderlib::Kind::Compute => 0u8,
+                ::native::shaderlib::Kind::Pixel => 1,
+                ::native::shaderlib::Kind::Ngg => 2,
+                _ => continue,
+            };
+            let start = o.program_offset().unwrap_or(0) as usize / 4;
+            let Some(words) = p.code.get(start..).filter(|w| !w.is_empty()) else { continue };
+            all.push((kind, o.user_sgprs(), words, o.threads(), o.rsrc2().unwrap_or(0), o.dispatch_modifier().unwrap_or(0) & (1 << 15) == 0, bi));
+        }
+    }
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get().saturating_sub(2)).clamp(1, 16);
+    let next = AtomicUsize::new(0);
+    let ids: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::with_capacity(all.len()));
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(&(kind, user, words, ..)) = all.get(i) else { break };
+                if let Some(id) = ident(kind, user, words) {
+                    ids.lock().unwrap_or_else(|e| e.into_inner()).push((i, id));
+                }
+            });
+        }
+    });
+    let ids = ids.into_inner().unwrap_or_else(|e| e.into_inner());
+    crate::info!("native prepare: check: {} bundles ({} not read), {} programs, {} decoded, in {:.1} s", bundles.len(), bad.len(), all.len(), ids.len(), t0.elapsed().as_secs_f64());
+    let mut forms: Vec<Form> = Vec::new();
+    let mut where_: HashMap<u64, HashSet<usize>> = HashMap::new();
+    let mut per_bundle: HashMap<usize, (HashSet<u64>, HashSet<u64>)> = HashMap::new();
+    for &(i, id) in &ids {
+        let (kind, _, _, local, rsrc2, wave64, bi) = all[i];
+        match kind {
+            0 => forms.push((id, wave64, local, rsrc2)),
+            _ => {
+                where_.entry(id).or_default().insert(bi);
+                let e = per_bundle.entry(bi).or_default();
+                if kind == 2 {
+                    e.0.insert(id);
+                } else {
+                    e.1.insert(id);
+                }
+            }
+        }
+    }
+    forms.sort_unstable_by_key(|f| (f.0, f.1, f.2, f.3));
+    forms.dedup();
+    check(&forms);
+    // The graphics pairs.
+    let bundle_pairs: u64 = per_bundle.values().map(|(v, p)| v.len() as u64 * p.len().max(1) as u64).sum();
+    let both = per_bundle.values().filter(|(v, p)| !v.is_empty() && !p.is_empty()).count();
+    let mut pairs: HashMap<(u64, Option<u64>), u64> = HashMap::new();
+    for v in super::prep::variants() {
+        if let Variant::Gfx { vs, ps, .. } = v {
+            *pairs.entry((vs, ps)).or_default() += 1;
+        }
+    }
+    let (mut n, mut shared, mut no_vs, mut no_ps, mut apart) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    let (mut vn, mut vshared) = (0u64, 0u64);
+    let mut ex: Vec<String> = Vec::new();
+    for (&(vs, ps), &count) in &pairs {
+        n += 1;
+        vn += count;
+        let Some(vb) = where_.get(&vs) else {
+            no_vs += 1;
+            continue;
+        };
+        let Some(ps) = ps else {
+            shared += 1;
+            vshared += count;
+            continue;
+        };
+        let Some(pb) = where_.get(&ps) else {
+            no_ps += 1;
+            continue;
+        };
+        if vb.iter().any(|b| pb.contains(b)) {
+            shared += 1;
+            vshared += count;
+        } else {
+            apart += 1;
+            if ex.len() < 6 {
+                ex.push(format!("{vs:016x} in {} bundles ({}), {ps:016x} in {} ({})", vb.len(), vb.iter().take(2).map(|&b| bundles[b].path.clone()).collect::<Vec<_>>().join(", "), pb.len(), pb.iter().take(2).map(|&b| bundles[b].path.clone()).collect::<Vec<_>>().join(", ")));
+            }
+        }
+    }
+    crate::info!("native prepare: check: the kept graphics pairs: {n} ({vn} variants); both stages sharing a bundle {shared} ({vshared} variants), in different bundles {apart}, the vertex stage not in the library {no_vs}, the pixel stage not in it {no_ps}; the library's bundles with both kinds {both} of {}, their vertex-pixel pairs {bundle_pairs}", per_bundle.len());
+    for e in &ex {
+        crate::info!("native prepare: check: a pair in different bundles: {e}");
+    }
+    crate::info!("native prepare: check done in {:.1} s", t0.elapsed().as_secs_f64());
+    0
+}
+
+/// The check against the variants earlier runs kept (`prep`): how many compute variants' general
+/// forms are among the library's, and why the others are not.
+fn check(forms: &[Form]) {
+    use super::prep::Variant;
+    let lib: HashSet<Form> = forms.iter().copied().collect();
+    let mut by_id: HashMap<u64, Vec<Form>> = HashMap::new();
+    for f in forms {
+        by_id.entry(f.0).or_default().push(*f);
+    }
+    let (mut total, mut covered) = (0u64, 0u64);
+    let mut why: HashMap<&'static str, (u64, Vec<String>)> = HashMap::new();
+    let mut programs: HashSet<u64> = HashSet::new();
+    let mut covered_programs: HashSet<u64> = HashSet::new();
+    for v in super::prep::variants() {
+        let Variant::Cs { prog, wave64, local, rsrc2, classes, batched } = v else { continue };
+        total += 1;
+        programs.insert(prog);
+        let general = super::exec::class_key(&super::exec::general_classes(&classes));
+        let form = (prog, wave64, local, rsrc2);
+        let reason = if !by_id.contains_key(&prog) {
+            "its program not in the library"
+        } else if !lib.contains(&form) {
+            let fs = &by_id[&prog];
+            if !fs.iter().any(|f| f.1 == wave64) {
+                "another wave size"
+            } else if !fs.iter().any(|f| f.2 == local) {
+                "another group size"
+            } else {
+                "another RSRC2"
+            }
+        } else if general != 0 {
+            "integer image classes"
+        } else if batched {
+            "batched"
+        } else {
+            covered += 1;
+            covered_programs.insert(prog);
+            continue;
+        };
+        let e = why.entry(reason).or_default();
+        e.0 += 1;
+        if e.1.len() < 4 {
+            let lib_forms = by_id.get(&prog).map(|fs| fs.iter().map(|f| format!("w64 {} {:?} {:x}", f.1, f.2, f.3)).collect::<Vec<_>>().join(" / ")).unwrap_or_default();
+            e.1.push(format!("{prog:016x} w64 {wave64} {local:?} {rsrc2:x}{} (library: {lib_forms})", if batched { " batched" } else { "" }));
+        }
+    }
+    let mut w: Vec<_> = why.into_iter().collect();
+    w.sort_by_key(|x| std::cmp::Reverse(x.1 .0));
+    crate::info!(
+        "native prepare: the check against the kept variants: {covered} of {total} compute variants' general forms are the library's ({} of {} programs); the others: {}",
+        covered_programs.len(),
+        programs.len(),
+        if w.is_empty() { "none".to_string() } else { w.iter().map(|(k, (n, _))| format!("{k} {n}")).collect::<Vec<_>>().join(", ") }
+    );
+    for (k, (_, ex)) in &w {
+        crate::info!("native prepare: {k}, for example: {}", ex.join("; "));
+    }
+}

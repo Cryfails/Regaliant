@@ -1388,7 +1388,10 @@ fn hk_install_completion_completes_at_the_hook() {
             site: crate::gpu::native_pass::clip::RESET, index: 6, table: block.table, map_gen: facts.map_gen,
             pair_address: block.table + 48, committed_pair: [0x204, CLOSED], count_address: block.packet + 12,
             committed_count: 7, cached_address: cb.encoder + 0xfc, cached_word: CLOSED,
+            data_cb: facts.data_cb, data_begin: facts.data_begin, data_end: facts.data_end,
         });
+        // The data window the hook captured (the rig's data object and its bounds), for C2-W's pair_window check.
+        assert_eq!((facts.data_cb, facts.data_begin, facts.data_end), (rig.base + 0xc000, rig.base + 0xc100, rig.base + 0xcf00));
         assert!(facts.invocation != 0);
         // One hook per block and index; any other has no receipt.
         assert_eq!(setter_receipt(E, cb.cb, cb.id, block.packet, 5).err(), Some(StampRefusal::PairUnreceipted));
@@ -2150,6 +2153,173 @@ fn rec_bind_a_draw_before_the_passes_own_first_clip_write_is_unseeded() {
         // The record starts from nothing: no word of the title's earlier passes is carried in.
         assert_eq!(credit.at(before, map_now()), Err(StampRefusal::Unseeded));
         assert_eq!(credit.at(after, map_now()), Ok(1));
+        ue::serial::seam_producer(None);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// The pre-commit credit check (7B.55): `BindCredit::precheck` is `at` before the owner's `commit_pass`. Same body, the
+// non-final gates; its Ok is never credit.
+
+#[test]
+fn rec_precheck_is_ok_before_the_commit_while_at_is_pass_uncommitted() {
+    if !in_hooks_process("rec_precheck_is_ok_before_the_commit_while_at_is_pass_uncommitted") { return; }
+    rig(|rig| {
+        reach::install_all_zero_done(1);
+        // UE is armed: its credit check runs with the registry's use of the pass.
+        assert!(ue::active(E));
+        let (cb, draw) = simple(rig, 0, CLOSED);
+        let (record, root) = submitted(rig, &[&cb]);
+        let credit = life::bind_credit(E, &record, &root).expect("the bind");
+        // Nothing is published: no registry entry is no check at all.
+        assert_eq!(credit.precheck(draw, map_now()).err(), Some(StampRefusal::PassUncommitted));
+        publish_pass(Arc::clone(&record)).unwrap();
+        let before = untouched(&cb);
+        let provisional = credit.precheck(draw, map_now()).expect("the entry exists and its gates are open");
+        assert_eq!(credit.at(draw, map_now()), Err(StampRefusal::PassUncommitted));
+        // A precheck then an `at` before `commit_pass`: still uncommitted, whatever the credit's own gate says.
+        assert!(credit.commit());
+        assert!(credit.precheck(draw, map_now()).is_ok());
+        assert_eq!(credit.at(draw, map_now()), Err(StampRefusal::PassUncommitted));
+        // The precheck writes nothing of the stamp's state, and the epoch's map generation is still named.
+        assert_eq!(untouched(&cb), before);
+        assert_eq!(credit.precheck(draw, map_now() + 1).err(), Some(StampRefusal::Mapping));
+        // After the commit `at` runs in full, and the precheck's bits are what it gave.
+        assert!(commit_pass(accepted(0)));
+        assert_eq!(credit.at(draw, map_now()), Ok(1));
+        assert!(provisional.agrees(1));
+        assert!(!provisional.agrees(0));
+        ue::serial::seam_producer(None);
+    });
+}
+
+#[test]
+fn rec_precheck_names_what_the_registry_and_the_credit_refuse() {
+    if !in_hooks_process("rec_precheck_names_what_the_registry_and_the_credit_refuse") { return; }
+    rig(|rig| {
+        reach::install_all_zero_done(1);
+        let (cb, draw) = simple(rig, 0, CLOSED);
+        let (record, root) = submitted(rig, &[&cb]);
+        publish_pass(Arc::clone(&record)).unwrap();
+        // Another record of the same accepted entry is not the registry's.
+        let other = build(rig, &[&cb]);
+        let wrong = life::bind_credit(E, &other, &root).expect("the bind");
+        assert_eq!(wrong.precheck(draw, map_now()).err(), Some(StampRefusal::PassUncommitted));
+        // A busy registry is `writes_unknown`: a try-lock, no wait.
+        let credit = life::bind_credit(E, &record, &root).expect("the bind");
+        {
+            let _busy = PASS_LIST.lock();
+            assert_eq!(credit.precheck(draw, map_now()).err(), Some(StampRefusal::WritesUnknown));
+        }
+        assert!(credit.precheck(draw, map_now()).is_ok());
+        // The owner's withdrawal refuses by its name, before any commit.
+        credit.withdraw(StampRefusal::BlockWindow);
+        assert_eq!(credit.precheck(draw, map_now()).err(), Some(StampRefusal::BlockWindow));
+        // The registry's withdrawal (a refused pass) too, and the first reason stays.
+        let again = life::bind_credit(E, &record, &root).expect("the bind");
+        assert!(again.precheck(draw, map_now()).is_ok());
+        retire_pass(accepted(0), Some(StampRefusal::PairUnreceipted));
+        assert_eq!(again.precheck(draw, map_now()).err(), Some(StampRefusal::PairUnreceipted));
+        assert_eq!(again.at(draw, map_now()), Err(StampRefusal::PairUnreceipted));
+        ue::serial::seam_producer(None);
+    });
+}
+
+#[test]
+fn rec_precheck_a_replaced_buffer_is_grown() {
+    if !in_hooks_process("rec_precheck_a_replaced_buffer_is_grown") { return; }
+    rig(|rig| {
+        reach::install_all_zero_done(1);
+        let (cb, draw) = simple(rig, 0, CLOSED);
+        let (record, root) = submitted(rig, &[&cb]);
+        publish_pass(Arc::clone(&record)).unwrap();
+        let credit = life::bind_credit(E, &record, &root).expect("the bind");
+        assert!(credit.precheck(draw, map_now()).is_ok());
+        publish_lifecycle(E, cb.cb, cb.id + 1, cb.begin..cb.end);
+        assert_eq!(credit.precheck(draw, map_now()).err(), Some(StampRefusal::Grown));
+        // The commit of a replaced pass is refused and withdraws it: `at` has the same name.
+        assert!(!commit_pass(accepted(0)));
+        assert_eq!(credit.at(draw, map_now()), Err(StampRefusal::Grown));
+        ue::serial::seam_producer(None);
+    });
+}
+
+#[test]
+fn rec_precheck_shares_the_bodys_breaks_with_at() {
+    if !in_hooks_process("rec_precheck_shares_the_bodys_breaks_with_at") { return; }
+    rig(|rig| {
+        reach::install_all_zero_done(1);
+        VETO_FIRST.set(true);
+        let child = rig.cb(1);
+        child.set(CLOSED);
+        let cb = rig.cb(0);
+        cb.open(rig);
+        cb.jump(&child, false);
+        let first = cb.draw();
+        let second = cb.draw();
+        let (record, root) = submitted(rig, &[&cb, &child]);
+        publish_pass(Arc::clone(&record)).unwrap();
+        let credit = life::bind_credit(E, &record, &root).expect("the bind");
+        assert!(credit.commit());
+        // UE's issue veto of the record reaches the precheck as it does `at` (the first draw's writes were refused).
+        assert!(credit.precheck(first, map_now()).is_ok());
+        assert_eq!(credit.precheck(second, map_now()).err(), Some(StampRefusal::ShaderWriteUnknown));
+        assert!(commit_pass(accepted(0)));
+        assert_eq!(credit.at(first, map_now()), Ok(1));
+        assert_eq!(credit.at(second, map_now()), Err(StampRefusal::ShaderWriteUnknown));
+        VETO_FIRST.set(false);
+        // A child that failed is the same name in both (G3).
+        super::record(slot(child.cb), E).unwrap().fail(StampRefusal::HookCapture);
+        assert_eq!(credit.precheck(first, map_now()).err(), Some(StampRefusal::HookCapture));
+        assert_eq!(credit.at(first, map_now()), Err(StampRefusal::HookCapture));
+        ue::serial::seam_producer(None);
+    });
+}
+
+#[test]
+fn rec_precheck_off_is_unapplied_and_does_no_work() {
+    if !in_hooks_process("rec_precheck_off_is_unapplied_and_does_no_work") { return; }
+    rig(|rig| {
+        reach::install_all_zero_done(1);
+        let (cb, draw) = simple(rig, 0, CLOSED);
+        let (record, root) = submitted(rig, &[&cb]);
+        let credit = life::bind_credit(E, &record, &root).expect("the bind");
+        stop();
+        WORK.set([0; 6]);
+        assert_eq!(credit.precheck(draw, map_now()).err(), Some(StampRefusal::Unapplied));
+        assert_eq!(WORK.get(), [0; 6]);
+        ue::serial::seam_producer(None);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// L2 (7B.55): the children the root's fold sealed ran through the root's entry, so each one's first use is the root's
+// apply, unwon. A later direct submission of a child is no first use.
+
+#[test]
+fn rec_a_sealed_child_is_used_by_the_roots_apply_and_a_direct_submit_is_resubmitted() {
+    if !in_hooks_process("rec_a_sealed_child_is_used_by_the_roots_apply_and_a_direct_submit_is_resubmitted") { return; }
+    rig(|rig| {
+        let child = rig.cb(1);
+        child.set(CLOSED);
+        child.draw();
+        let cb = rig.cb(0);
+        cb.open(rig);
+        cb.jump(&child, false);
+        cb.draw();
+        let (_record, root) = submitted(rig, &[&cb, &child]);
+        // The root's apply noted the child's first use, unwon, over the child's own words.
+        let held = super::record(slot(child.cb), E).unwrap();
+        let first = held.first.get().expect("the child's first use is the root's apply");
+        assert_eq!((first.submission, first.entry, first.won, first.span.clone()), (1, 0, false, child.span()));
+        // The child is a sealed child of this pass (`title_child`), and no first use of any pass of its own.
+        assert!(life::title_child(E, child.begin, ((child.cursor() - child.begin) / 4) as u32, &root).is_ok());
+        // The child is submitted directly later: it wins its own claim, but that is no first use.
+        let direct = prepare_call(GFX, &[child.entry()], ue::serial::GameCall::None);
+        apply_walks(2, &direct, &|_| {});
+        fixture::SUBMISSION.set(2);
+        assert_eq!(life::title_construction(E, child.cb, child.begin, child.end, accepted(0)).err(), Some(StampRefusal::Resubmitted));
+        fixture::SUBMISSION.set(1);
         ue::serial::seam_producer(None);
     });
 }

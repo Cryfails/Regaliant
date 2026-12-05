@@ -376,8 +376,9 @@ pub(super) fn pass_use(accepted: dp::Accepted, credit: bool) -> Result<(), Stamp
 
 /// The registry's entry for `record` at a use that credits (G1): mandatory. None is `pass_uncommitted`, a busy
 /// registry `writes_unknown` (no poison), a withdrawn pass its name, a replaced buffer `grown`, another record of the
-/// same accepted entry `pass_uncommitted`, and the entry must be committed. Read only.
-pub(super) fn credit_gate(record: &Arc<dp::Record>) -> Result<(), StampRefusal> {
+/// same accepted entry `pass_uncommitted`, and the entry must be committed (`last`). With `last` false (the owner's
+/// precheck, before `commit_pass`) an open gate passes, and every refusal above still holds. Read only.
+pub(super) fn credit_gate(record: &Arc<dp::Record>, last: bool) -> Result<(), StampRefusal> {
     if PASS_COUNT.load(Relaxed) == 0 { return Err(StampRefusal::PassUncommitted); }
     let Some(list) = PASS_LIST.try_lock() else { return Err(StampRefusal::WritesUnknown); };
     let accepted = record.accepted();
@@ -385,7 +386,7 @@ pub(super) fn credit_gate(record: &Arc<dp::Record>) -> Result<(), StampRefusal> 
     match &held.pass {
         Pass::Refused { reason, .. } => Err(*reason),
         _ if held.replaced => Err(StampRefusal::Grown),
-        Pass::Done(done) if Arc::ptr_eq(done, record) => held.gate.check(true),
+        Pass::Done(done) if Arc::ptr_eq(done, record) => held.gate.check(last),
         Pass::Done(_) => Err(StampRefusal::PassUncommitted),
     }
 }
@@ -1352,6 +1353,11 @@ pub(in crate::gpu) struct SetterFacts {
     pub committed_count: u32,
     pub cached_address: u64,
     pub cached_word: u32,
+    /// The data window the hook captured (the data command buffer's object, and its bounds as that object held them):
+    /// for C2-W's cross-check of its own `pair_window` against the title's. Facts only: no refusal rests on them here.
+    pub data_cb: u64,
+    pub data_begin: u64,
+    pub data_end: u64,
 }
 
 /// SW `title_hook` at the feed: the one hook the title completed for this block and pair index, or
@@ -1376,6 +1382,7 @@ pub(in crate::gpu) fn setter_receipt(
         invocation: pair.store.invocation, site: pair.site, index, table: hook.pairs, map_gen: pair.map_gen,
         pair_address, committed_pair: [u32::from(CLIP_REGISTER), hook.word], count_address: block + 12,
         committed_count: pair.count, cached_address: pair.encoder + 0xfc, cached_word: hook.word,
+        data_cb: hook.data_cb, data_begin: hook.data_begin, data_end: hook.data_end,
     })
 }
 

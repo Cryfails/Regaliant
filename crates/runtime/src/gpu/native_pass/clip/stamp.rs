@@ -1955,17 +1955,20 @@ fn prepare_entry(table: &'static Table, base: u64, words: u32, scratch: &mut Scr
     }
     let won = slot.submitted.compare_exchange(0, generation, Relaxed, Relaxed).is_ok();
     // The construction this prepare found, for the winner and the loser alike: apply notes the first use on it.
-    let claim = if sw::legacy() { None } else { sw::life::claim(slot, epoch, generation, base..end, won) };
+    let mut claim = if sw::legacy() { None } else { sw::life::claim(slot, epoch, generation, base..end, won) };
     if !won { return EntryResult { claim, ..refuse(first_gen, StampRefusal::Resubmitted) }; }
     for attempt in 0..RETRIES {
         let map_gen = MAP_GEN.load(Acquire);
         sw::clear_record_missing();
+        sw::life::clear_sealed_kids();
         match fold_entry(slot, generation, base, end, map_gen, scratch, false, true) {
             Err(StampRefusal::Mapping) if attempt + 1 != RETRIES => continue,
             outcome => {
                 if AUDIT.load(Relaxed) && outcome.is_ok() { audit_entry(slot, generation, base, end, map_gen, scratch, &outcome); }
                 let record_missing = sw::record_missing()
                     && matches!(outcome, Err(StampRefusal::UnmappedEntry)) && claim.as_ref().is_some_and(sw::life::Claim::won);
+                // The children the fold sealed ran through this entry: each is a use of its own that did not win.
+                if let Some(claim) = claim.as_mut() { claim.add_kids(sw::life::take_sealed_kids()); }
                 return EntryResult { map_gen, outcome, shadow: None, claim, record_missing };
             }
         }

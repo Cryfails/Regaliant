@@ -106,7 +106,7 @@ fn stage_flag(stage: Stage) -> Result<u32, &'static str> {
     match stage {
         Stage::Vertex => Ok(vk::ShaderStageFlags::VERTEX.as_raw()),
         Stage::Fragment => Ok(vk::ShaderStageFlags::FRAGMENT.as_raw()),
-        _ => Err(MODE),
+        Stage::Compute => Ok(vk::ShaderStageFlags::COMPUTE.as_raw()),
     }
 }
 

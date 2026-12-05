@@ -579,6 +579,10 @@ sysv! {
                     // Publish the capture stamp together with the registration. Finish
                     // the snapshot before invalidating any decoded-program caches.
                     let a7 = native.map(|native| a7_capture::shader_created(addr, h, lo_reg, native));
+                    if stage == 0 && capture {
+                        // A compute object has no draw to carry it: its header and code are taken here.
+                        a7_capture::compute_registered(addr, h, lo_reg, size as usize);
+                    }
                     let store_stamp = registered.filter(|_| addr == code)
                         .and_then(|registered| store_client::check_stamp(h, addr, stage, registered));
                     let stamped = capture || stamp_store;

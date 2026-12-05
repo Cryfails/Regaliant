@@ -6,6 +6,7 @@ use super::store::{
     Counts, Family, Manifest, NativeTag, NativeTags, PairRow, Program, StageRecord, MAX_CODE_WORDS, MAX_HEADER_BYTES,
     atomic_write, checksum, child, independent_path, normalize_header, words_hash,
 };
+use super::store::compute::{self as compute_store, ComputeCapture, Refusal as ComputeRefusal};
 use crate::gpu::shaders::{Instructions, Prepared, Translated, hash_words};
 use crate::mem::{CopyRefusal, CopyRefusalCause, copy_checked_reason};
 use std::cell::{Cell, UnsafeCell};
@@ -1896,6 +1897,111 @@ pub(crate) fn finish() {
     if let Err(e) = drain(state) {
         crate::warn!("A7 capture: {e}");
     }
+    if let Err(e) = compute_drain(&state.path) {
+        crate::warn!("A7 compute capture: {e}");
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Compute registrations (stage 0). The graphics capture above admits kinds 1 and 2 only
+// (`draw_stage`): a compute shader object has no draw to hang a pair on, so its header and code are
+// taken at registration itself, into a table of their own, and written beside the pairs under
+// `compute/` (`ComputeCapture::write`). The store's lowering reads them (`store::compute`).
+// ---------------------------------------------------------------------------------------------
+
+/// What one boot's registrations of compute shader objects left: the distinct records, how many
+/// registrations were offered, and the refusals by name.
+struct ComputeTable {
+    records: BTreeMap<u64, ComputeCapture>,
+    events: u64,
+    refused: BTreeMap<String, u64>,
+}
+
+impl ComputeTable {
+    const fn new() -> Self {
+        Self { records: BTreeMap::new(), events: 0, refused: BTreeMap::new() }
+    }
+
+    fn offer(&mut self, outcome: Result<ComputeCapture, ComputeRefusal>) {
+        self.events += 1;
+        match outcome {
+            Err(refusal) => *self.refused.entry(refusal.name).or_default() += 1,
+            Ok(record) => {
+                let id = record.id();
+                if !self.records.contains_key(&id) && self.records.len() >= compute_store::MAX_COMPUTE_PROGRAMS {
+                    *self.refused.entry("compute_capture_full".into()).or_default() += 1;
+                } else {
+                    self.records.entry(id).or_insert(record);
+                }
+            }
+        }
+    }
+
+    fn row(&self) -> String {
+        let refused: Vec<String> = self.refused.iter().map(|(name, count)| format!("{name}={count}")).collect();
+        format!("A7 COMPUTE_CAPTURE registrations={} distinct={} refused={}", self.events, self.records.len(),
+            if refused.is_empty() { "-".into() } else { refused.join(",") })
+    }
+}
+
+static COMPUTE_TABLE: parking_lot::Mutex<ComputeTable> = parking_lot::Mutex::new(ComputeTable::new());
+
+/// A compute shader object was registered (stage 0, after relocation: `addr` is its program, `h` its
+/// header, `size` the code bytes from `addr`). Called from `agc::sceAgcCreateShader` while a capture
+/// is armed; reads the header (`Header::read`), the specials block's DISPATCH_MODIFIER and the code,
+/// all through the capture's checked reader.
+pub(crate) fn compute_registered(addr: u64, h: u64, program_lo: u32, size: usize) {
+    if CAPTURE_MODE.load(Relaxed) != ARMED {
+        return;
+    }
+    let outcome = read_compute_registration(addr, h, program_lo, size);
+    COMPUTE_TABLE.lock().offer(outcome);
+}
+
+fn read_compute_registration(addr: u64, h: u64, program_lo: u32, size: usize) -> Result<ComputeCapture, ComputeRefusal> {
+    use crate::hle::libs::agc::{shader::SPECIALS, specials::DISPATCH_MODIFIER};
+    let unreadable = || ComputeRefusal { name: compute_store::refusal::HEADER_UNREADABLE.into(), detail: "guest read".into() };
+    // The program's words: the registered bytes, at most the longest program the store keeps.
+    let len = size.min(4 * MAX_CODE_WORDS) & !3;
+    if len == 0 {
+        return Err(ComputeRefusal { name: compute_store::refusal::CODE_UNDECODABLE.into(), detail: "no code".into() });
+    }
+    let read = CopySite::HeaderSnapshot.read_with_retry(|reader| {
+        let header = Header::read(h, program_lo, reader).map_err(|_| unreadable())?;
+        let mut pointer = [0; 8];
+        reader.read(h + SPECIALS, &mut pointer).ok_or_else(unreadable)?;
+        let specials = u64::from_le_bytes(pointer);
+        let mut modifier = [0; 4];
+        if specials != 0 {
+            reader.read(specials + DISPATCH_MODIFIER, &mut modifier).ok_or_else(unreadable)?;
+        }
+        let mut bytes = vec![0u8; len];
+        reader.read(addr, &mut bytes).ok_or_else(unreadable)?;
+        Ok((header.bytes[..header.len].to_vec(), u32::from_le_bytes(modifier), bytes))
+    });
+    let (header, modifier, bytes) = match read {
+        Ok(read) => read,
+        Err(CaptureReadError::Invalid(refusal)) => return Err(refusal),
+        Err(CaptureReadError::Refused { error, .. }) => return Err(error),
+    };
+    let words: Vec<u32> = bytes.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+    ComputeCapture::new(header, &words, modifier)
+}
+
+/// Writes the compute records beside the capture's manifest (`compute/<id>.a7cc`) and a row naming
+/// the counts (`compute.txt`, also printed).
+fn compute_drain(dir: &Path) -> Result<(), String> {
+    let table = std::mem::replace(&mut *COMPUTE_TABLE.lock(), ComputeTable::new());
+    if table.events == 0 {
+        return Ok(());
+    }
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    for record in table.records.values() {
+        record.write(dir)?;
+    }
+    let row = table.row();
+    crate::info!("{row}");
+    atomic_write(&child(dir, "compute.txt")?, format!("{row}\n").as_bytes()).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

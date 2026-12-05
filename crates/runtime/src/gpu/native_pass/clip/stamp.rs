@@ -53,6 +53,8 @@ use crate::hle::libs::agc_cmd::{DS_MAGIC, op, pop};
 use crate::mem::{GuestCopyError, MAP_GEN, copy_checked_walk};
 
 pub(in crate::gpu) mod reach;
+#[allow(dead_code)] // The submit, producer and use owners wire the proof adapters.
+pub(in crate::gpu) mod ue;
 
 const SLOTS: usize = 1024;
 const BY_BASE: usize = 2048;
@@ -518,19 +520,31 @@ impl Table {
     }
 
     fn index_base(&self, base: u64, slot: usize) -> Result<(), ()> {
+        let epoch = EPOCH.load(Acquire);
+        if !ue::active(epoch) { return Err(()); }
         let home = Self::home(base >> 2, BY_BASE);
         for step in 0..PROBES {
             let entry = &self.by_base[(home + step) & (BY_BASE - 1)];
             let key = entry[0].load(Acquire);
             if key == base || (key == 0 && entry[0].compare_exchange(0, base, AcqRel, Relaxed).is_ok()) {
-                let previous = entry[1].swap(slot as u64 + 1, Release);
-                if previous != 0 && previous != slot as u64 + 1 {
+                let old = entry[1].load(Acquire);
+                let previous = old & !ue::COLLISION;
+                let next = slot as u64 + 1;
+                let mut collision = old & ue::COLLISION;
+                if previous != 0 && previous != next {
                     let other = &self.slots[previous as usize - 1];
-                    // Two live constructions over one storage: neither can be told apart.
                     if other.start.load(Relaxed) == base && other.cb.load(Relaxed) != 0 {
+                        if !ue::active(epoch) { return Err(()); }
+                        collision = ue::COLLISION;
                         other.fail(StampRefusal::UnmappedEntry);
                         self.slots[slot].fail(StampRefusal::UnmappedEntry);
                     }
+                }
+                if !ue::active(epoch) { return Err(()); }
+                // One publication attempt. A raced replacement leaves the base ambiguous.
+                if entry[1].compare_exchange(old, next | collision, AcqRel, Acquire).is_err() {
+                    if ue::active(epoch) { entry[1].fetch_or(ue::COLLISION, Release); }
+                    return Err(());
                 }
                 return Ok(());
             }
@@ -539,15 +553,22 @@ impl Table {
     }
 
     fn by_base(&self, base: u64) -> Result<&Slot, UnmappedEntry> {
+        if !ue::active(EPOCH.load(Acquire)) { return Err(UnmappedEntry::NoLiveSlot); }
         let home = Self::home(base >> 2, BY_BASE);
         for step in 0..PROBES {
             let entry = &self.by_base[(home + step) & (BY_BASE - 1)];
             match entry[0].load(Acquire) {
                 key if key == base => {
-                    let index = entry[1].load(Acquire);
+                    let indexed = entry[1].load(Acquire);
+                    let index = indexed & !ue::COLLISION;
                     let slot = &self.slots[index.checked_sub(1).ok_or(UnmappedEntry::NoLiveSlot)? as usize];
                     if slot.start.load(Relaxed) != base { return Err(UnmappedEntry::NoLiveSlot); }
                     if slot.generation.load(Acquire) == 0 { return Err(UnmappedEntry::ZeroGeneration); }
+                    if indexed & ue::COLLISION != 0 && matches!(StampRefusal::from_code(slot.failed.load(Relaxed)),
+                        None | Some(StampRefusal::UnmappedEntry))
+                    {
+                        return Err(UnmappedEntry::DuplicateBase);
+                    }
                     return Ok(slot);
                 }
                 0 => return Err(UnmappedEntry::NoLiveSlot),
@@ -1710,21 +1731,23 @@ fn follow_writes(
 }
 
 fn prepare_entry(table: &'static Table, base: u64, words: u32, scratch: &mut Scratch) -> EntryResult {
+    let epoch = EPOCH.load(Acquire);
+    if !ue::active(epoch) { return refuse(0, StampRefusal::Unapplied); }
     let first_gen = MAP_GEN.load(Acquire);
     if !READY.load(Relaxed) { return refuse(first_gen, StampRefusal::Image); }
     if LOST.load(Relaxed) { return refuse(first_gen, StampRefusal::HookLost); }
     let Some(end) = base.checked_add(u64::from(words) * 4).filter(|&end| words != 0 && end > base) else {
         let cause = if words == 0 { UnmappedEntry::EmptySpan } else { UnmappedEntry::SpanOverflow };
-        return refuse_unmapped(first_gen, cause);
+        return refuse_unmapped(epoch, first_gen, cause);
     };
     let slot = match table.by_base(base) {
         Ok(slot) => slot,
-        Err(cause) => return refuse_unmapped(first_gen, cause),
+        Err(cause) => return refuse_unmapped(epoch, first_gen, cause),
     };
     let generation = slot.generation.load(Acquire);
-    if generation == 0 { return refuse_unmapped(first_gen, UnmappedEntry::ZeroGeneration); }
+    if generation == 0 { return refuse_unmapped(epoch, first_gen, UnmappedEntry::ZeroGeneration); }
     if let Some(reason) = StampRefusal::from_code(slot.failed.load(Relaxed)) {
-        if reason == StampRefusal::UnmappedEntry { return refuse_unmapped(first_gen, UnmappedEntry::DuplicateBase); }
+        if reason == StampRefusal::UnmappedEntry { return refuse_unmapped(epoch, first_gen, UnmappedEntry::DuplicateBase); }
         return refuse(first_gen, reason);
     }
     if slot.submitted.compare_exchange(0, generation, Relaxed, Relaxed).is_err() {
@@ -1743,8 +1766,8 @@ fn prepare_entry(table: &'static Table, base: u64, words: u32, scratch: &mut Scr
     unreachable!("the last attempt returns")
 }
 
-fn refuse_unmapped(map_gen: u64, cause: UnmappedEntry) -> EntryResult {
-    UNMAPPED[cause as usize].fetch_add(1, Relaxed);
+fn refuse_unmapped(epoch: u64, map_gen: u64, cause: UnmappedEntry) -> EntryResult {
+    if ue::active(epoch) { UNMAPPED[cause as usize].fetch_add(1, Relaxed); }
     refuse(map_gen, StampRefusal::UnmappedEntry)
 }
 
@@ -2402,6 +2425,7 @@ fn admit(fold: &mut Fold, sequence: u64, prepared: &Prepared) -> Admission {
 }
 
 fn fold_entries(fold: &mut Fold, sequence: u64, prepared: &Prepared) -> Vec<Resolved> {
+    if !ue::active(prepared.epoch) { return Vec::new(); }
     if let Some(last) = fold.last && last.checked_add(1) != Some(sequence) {
         fold.lose(StampRefusal::SequenceGap);
         // The submissions in between were enqueued and never applied (replay's `enqueue` does that): their draws
@@ -2438,7 +2462,11 @@ fn fold_entries(fold: &mut Fold, sequence: u64, prepared: &Prepared) -> Vec<Reso
             }
             Err(reason) => {
                 // The refused entry still runs: its writes count from here, or are unknown.
-                if keep_shadow(fold, entry.shadow.as_ref()) { fold.note_unlisted(crate::gpu::GFX, sequence); }
+                let shadow = if *reason == StampRefusal::UnmappedEntry {
+                    // The legacy caller has no execution-content lease for this scan.
+                    ue::unmapped_shadow(prepared.epoch)
+                } else { entry.shadow.as_ref() };
+                if keep_shadow(fold, shadow) { fold.note_unlisted(crate::gpu::GFX, sequence); }
                 fold.lose(*reason);
                 None
             }

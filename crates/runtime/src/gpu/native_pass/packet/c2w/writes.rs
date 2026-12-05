@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::gpu::native_pass::clip::stamp::reach::{DrawKey, DrawWrites, STAGES, WriteFacts};
+use crate::gpu::native_pass::clip::stamp::reach::{DrawKey, DrawWrites, FillRefusal, STAGES, WriteFacts};
 use crate::gpu::native_pass::direct::{plan::Lowered, store_client::{self, SealedPair}};
 
 use super::{KeyMapRecord, keymap::{KeyMap, PS, VS}};
@@ -86,6 +86,13 @@ impl WriteFacts for Provider {
 
     fn fill(&self, key: &DrawKey, epoch: u64, out: &mut DrawWrites) -> bool {
         self.fill_confirmed(key, epoch, out).is_ok()
+    }
+
+    fn fill_checked(&self, key: &DrawKey, epoch: u64, out: &mut DrawWrites) -> Result<(), FillRefusal> {
+        self.fill_confirmed(key, epoch, out).map_err(|refusal| match refusal {
+            Refusal::ShaderWriteUnknown => FillRefusal::Unknown,
+            Refusal::BindingRangeUnproven => FillRefusal::BindingRange,
+        })
     }
 
     fn complete_through(&self, _queue: u32) -> u64 { 0 }
@@ -200,6 +207,9 @@ mod tests {
         lowered.vertex.bound_slots = Some(1 << 63);
         let (_map, facts) = confirmed(lowered, &[(TargetKind::Color, 0x1000..0x2000)]);
         assert_eq!(fill_of(&facts, key()), None);
+        let mut out = DrawWrites::default();
+        assert_eq!(facts.fill_checked(&key(), EPOCH, &mut out), Err(FillRefusal::BindingRange));
+        assert_eq!(facts.fill_checked(&DrawKey { ordinal: 3, ..key() }, EPOCH, &mut out), Err(FillRefusal::Unknown));
     }
 
     #[test]

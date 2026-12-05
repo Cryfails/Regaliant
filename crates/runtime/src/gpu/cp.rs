@@ -4144,7 +4144,9 @@ impl Cp {
         copy_prefix(&mut self.regs.ctx, &s.regs.ctx, high(Space::Ctx, CTX_DWORDS));
         copy_prefix(&mut self.regs.sh, &s.regs.sh, high(Space::Sh, SH_DWORDS));
         copy_prefix(&mut self.regs.uc, &s.regs.uc, high(Space::Uc, UC_DWORDS));
+        // Regs::new fixes this guard from the native-hook startup request.
         if self.regs.track_validity {
+            super::native_pass::setters::streamout_gap();
             self.regs.valid.clone_from(&s.regs.valid);
         }
         self.index_base = s.index_base;

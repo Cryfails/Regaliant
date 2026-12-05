@@ -13,6 +13,8 @@ use super::types::{
 
 const ROOT_SITE: u64 = 0x9819d0;
 const ROOT_RETURN: u64 = 0xad8e38;
+/// Return of the root call in the row consumer `0xab57d0`, taken only with its frame proven.
+const ROW_RETURN: u64 = 0xab586f;
 const COPY_WRAPPER: u64 = 0x9131c0;
 const COPY_BODY: u64 = 0x912e60;
 const MATERIAL_COPY: u64 = 0x914e10;
@@ -195,15 +197,18 @@ fn return_rva(args: &HookArgs<'_>, capture: &Capture<State>, from_entry: u64) ->
 }
 
 fn capture_root(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(), CaptureFailure> {
-    if return_rva(args, capture, 0)
-        .map_err(|why| CaptureFailure::for_encoder(why, args.gpr(7)))? != ROOT_RETURN
-    {
+    let returned = return_rva(args, capture, 0)
+        .map_err(|why| CaptureFailure::for_encoder(why, args.gpr(7)))?;
+    if returned != ROOT_RETURN && returned != ROW_RETURN {
         return Ok(());
     }
     let section = args.gpr(13);
-    let frame = read_frame(args, capture);
+    // A row draw has no walk frame: its consumer frame must be proven from the stack, else the layout
+    // refuses by the frame name. It carries no stream receipt (the run record is the walk's).
+    let row = returned == ROW_RETURN;
+    let frame = if row { read_row_frame(args, capture) } else { read_frame(args, capture) };
     // RSI is the root. The state run record is S = R15 + RBX.
-    let stream = streams::enabled().then(|| {
+    let stream = (!row && streams::enabled()).then(|| {
         streams::capture(
             args.epoch,
             &mut |address: u64, bytes: &mut [u8]| capture.copy(address, bytes),
@@ -277,6 +282,87 @@ fn read_frame(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(u64, u32
         .map(u32::from_le_bytes)
         .ok_or(ROOT_MASK)?;
     Ok((material, mask))
+}
+
+/// What the row consumer's registers at the root call claim (entry of `0x9819d0`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RowRegs {
+    /// RBP: the consumer frame F.
+    frame: u64,
+    /// RBX: the encoder owner C.
+    owner: u64,
+    /// RDI: the encoder E.
+    encoder: u64,
+    /// RSI: the root table.
+    root: u64,
+    /// R13: the part P.
+    part: u64,
+    /// R15: the row.
+    row: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RowJoin {
+    slot: u8,
+    material: u64,
+    mask: u32,
+}
+
+type RowRead<'a> = dyn FnMut(u64, &mut [u8]) -> Option<()> + 'a;
+
+/// Returns of the Spot function's three calls into the consumer, with the slot each passes.
+const SPOT_RETURNS: [(u64, u64); 3] = [(0xa1302a, 0), (0xa13041, 1), (0xa13084, 3)];
+const FRAME_SLOT_BELOW: u64 = 0x730;
+const FRAME_OWNER_BELOW: u64 = 0x718;
+
+/// Proves the row consumer frame from the game's own stack words, or refuses `bindings_material_run`. The
+/// address of the return alone proves nothing: F's return word must be one of the Spot returns, F's slot word
+/// must agree with it, F's owner word must be RBX, `u64[C]` must be RDI, and the row must name the part.
+fn row_join(image: u64, regs: RowRegs, read: &mut RowRead<'_>) -> Result<RowJoin, TraceId> {
+    fn word(read: &mut RowRead<'_>, at: Option<u64>) -> Option<u64> {
+        let mut raw = [0; 8];
+        read(at?, &mut raw)?;
+        Some(u64::from_le_bytes(raw))
+    }
+    let RowRegs { frame, owner, encoder, root, part, row } = regs;
+    (|| {
+        if frame == 0 || owner == 0 || encoder == 0 || root == 0 || part == 0 || row == 0 {
+            return None;
+        }
+        let returned = word(read, frame.checked_add(8))?.checked_sub(image)?;
+        let slot = SPOT_RETURNS.iter().find(|(address, _)| *address == returned)?.1;
+        if word(read, frame.checked_sub(FRAME_SLOT_BELOW))? != slot
+            || word(read, frame.checked_sub(FRAME_OWNER_BELOW))? != owner
+            || word(read, Some(owner))? != encoder
+            || word(read, row.checked_add(8))? != part
+        {
+            return None;
+        }
+        let geometry = word(read, Some(part))?;
+        let material = word(read, geometry.checked_add(0x20))?;
+        if material == 0 {
+            return None;
+        }
+        let mut mask = [0; 4];
+        read(material.checked_add(0x3f4)?, &mut mask)?;
+        Some(RowJoin { slot: slot as u8, material, mask: u32::from_le_bytes(mask) })
+    })()
+    .ok_or(ROOT_FRAME)
+}
+
+fn read_row_frame(args: &HookArgs<'_>, capture: &Capture<State>) -> Result<(u64, u32), TraceId> {
+    let regs = RowRegs {
+        frame: args.gpr(5),
+        owner: args.gpr(3),
+        encoder: args.gpr(7),
+        root: args.gpr(6),
+        part: args.gpr(13),
+        row: args.gpr(15),
+    };
+    let join = row_join(crate::jobidle::image_base(), regs, &mut |address: u64, bytes: &mut [u8]| {
+        capture.copy(address, bytes)
+    })?;
+    Ok((join.material, join.mask))
 }
 
 fn read_layout(
@@ -529,16 +615,31 @@ impl<const N: usize> CopyLog<N> {
 
 static COPIES: [CopyLog<COPY_CAPACITY>; 3] = [const { CopyLog::new() }; 3];
 
+fn reaching_root(state: Option<&State>, member: &FrozenMember<'_>) -> Option<Root> {
+    // A material change forces a root call. Reject a root carried
+    // from an earlier walk even if it belonged to the same section.
+    state.and_then(|state| state.root).filter(|root| {
+        root.section == member.walk.section && root.sequence > member.entry.sequence
+    })
+}
+
+/// The kept 176-byte stream table of this member's root call, read-only, for the CP side and the C2-W mapping.
+/// The title receipt only compares; the draw never takes its value from here.
+#[allow(dead_code)]
+pub(super) fn stream_table(
+    state: Option<&State>,
+    member: &FrozenMember<'_>,
+) -> Result<streams::StreamTable, streams::TableRefusal> {
+    let root = reaching_root(state, member);
+    streams::stream_table_now(root.and_then(|root| root.stream).as_ref())
+}
+
 pub(super) fn project(
     field: &Field,
     state: Option<&State>,
     member: &FrozenMember<'_>,
 ) -> FieldState<Value> {
-    // A material change forces a root call. Reject a root carried
-    // from an earlier walk even if it belonged to the same section.
-    let root = state.and_then(|state| state.root).filter(|root| {
-        root.section == member.walk.section && root.sequence > member.entry.sequence
-    });
+    let root = reaching_root(state, member);
     match field.name {
         "slot.layout" => match root.map(|root| root.layout) {
             Some(Ok(layout)) => FieldState::Read(Value::U32(layout.mask)),
@@ -702,5 +803,84 @@ mod tests {
             validate_layout(0x15f, |_| panic!("neighboring layout")),
             Err(ROOT_MASK)
         );
+    }
+
+    // ---- row draws: the root call returning to 0xab586f
+    const IMAGE: u64 = 0x1_4000_0000;
+    const FRAME: u64 = 0x7000_1000;
+    const OWNER: u64 = 0x5000;
+    const ENCODER: u64 = 0x6000;
+    const ROW: u64 = 0x8000;
+    const PART: u64 = 0x9000;
+    const MATERIAL: u64 = 0xb000;
+
+    struct Stack(std::collections::HashMap<u64, u64>);
+
+    impl Stack {
+        fn read(&self, address: u64, bytes: &mut [u8]) -> Option<()> {
+            let word = self.0.get(&address)?.to_le_bytes();
+            let len = bytes.len();
+            (len <= 8).then(|| bytes.copy_from_slice(&word[..len]))
+        }
+    }
+
+    fn row_stack(spot_return: u64, slot: u64) -> Stack {
+        let mut words = std::collections::HashMap::new();
+        words.insert(FRAME + 8, IMAGE + spot_return);
+        words.insert(FRAME - 0x730, slot);
+        words.insert(FRAME - 0x718, OWNER);
+        words.insert(OWNER, ENCODER);
+        words.insert(ROW + 8, PART);
+        words.insert(PART, 0xa000);
+        words.insert(0xa000 + 0x20, MATERIAL);
+        words.insert(MATERIAL + 0x3f4, 0x15b);
+        Stack(words)
+    }
+
+    fn row_regs() -> RowRegs {
+        RowRegs { frame: FRAME, owner: OWNER, encoder: ENCODER, root: 0xc000, part: PART, row: ROW }
+    }
+
+    fn join(stack: &Stack, regs: RowRegs) -> Result<RowJoin, TraceId> {
+        row_join(IMAGE, regs, &mut |a: u64, b: &mut [u8]| stack.read(a, b))
+    }
+
+    #[test]
+    fn a_row_draw_through_0xab586f_is_accepted_with_a_proven_frame() {
+        for (spot_return, slot) in [(0xa1302a, 0), (0xa13041, 1), (0xa13084, 3)] {
+            let stack = row_stack(spot_return, slot);
+            assert_eq!(
+                join(&stack, row_regs()),
+                Ok(RowJoin { slot: slot as u8, material: MATERIAL, mask: 0x15b }),
+                "return {spot_return:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_row_draw_through_0xab586f_with_an_unproven_frame_is_refused() {
+        // Not a Spot return, a slot that does not agree, a different owner, encoder or part, a row that
+        // names another part, and unreadable words each leave the frame unproven.
+        let wrong_return = row_stack(0xa13050, 1);
+        assert_eq!(join(&wrong_return, row_regs()), Err(ROOT_FRAME));
+        let wrong_slot = row_stack(0xa13041, 3);
+        assert_eq!(join(&wrong_slot, row_regs()), Err(ROOT_FRAME));
+        let good = row_stack(0xa13041, 1);
+        for regs in [
+            RowRegs { owner: OWNER + 8, ..row_regs() },
+            RowRegs { encoder: ENCODER + 8, ..row_regs() },
+            RowRegs { part: PART + 8, ..row_regs() },
+            RowRegs { frame: FRAME + 16, ..row_regs() },
+            RowRegs { frame: 0, ..row_regs() },
+            RowRegs { owner: 0, ..row_regs() },
+        ] {
+            assert_eq!(join(&good, regs), Err(ROOT_FRAME), "{regs:?}");
+        }
+        let mut unreadable = row_stack(0xa13041, 1);
+        unreadable.0.remove(&(MATERIAL + 0x3f4));
+        assert_eq!(join(&unreadable, row_regs()), Err(ROOT_FRAME));
+        let mut no_material = row_stack(0xa13041, 1);
+        no_material.0.insert(0xa000 + 0x20, 0);
+        assert_eq!(join(&no_material, row_regs()), Err(ROOT_FRAME));
     }
 }

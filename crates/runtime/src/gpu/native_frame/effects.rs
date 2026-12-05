@@ -1,0 +1,761 @@
+//! The CPU-side effects the game depends on, and the host they run against.
+//!
+//! Copied from `gpu/cp.rs` (`write_data`, `copy_data`, `dma_data`, `release_mem`, `wait`,
+//! `private`'s flip) and stripped: no deferred effects (`effect`), promises, label history, fence
+//! flags, held stretches, executor syncs or copy-cache invalidation. No GPU work runs in step 1, so
+//! a label is written the moment its packet is reached.
+//!
+//! `Host` is the reader's whole contact with the process: guest memory, the clock, the end-of-pipe
+//! interrupt, the video-out flip queue. `LiveHost` is the real one; `SparseHost` is a memory of
+//! pages for the offline trace replay and the tests (no game).
+
+use super::reader::{Flow, Reader};
+use super::name;
+use crate::hle::libs::agc_cmd::op;
+use parking_lot::Mutex;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+/// What a flip packet named, as the video-out port resolved it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FlipInfo {
+    pub display_ordinal: u64,
+    pub address: u64,
+    pub width: u32,
+    pub height: u32,
+    pub pitch: u32,
+    pub pixel_format: u64,
+}
+
+/// The flip queue is full (video-out's own error).
+pub const ERR_FLIP_QUEUE_FULL: i32 = crate::hle::libs::videoout::ERR_FLIP_QUEUE_FULL;
+
+pub trait Host: Send + Sync {
+    /// The address range is inside the guest's address space.
+    fn valid(&self, a: u64, len: u64) -> bool;
+    /// The range is mapped and readable.
+    fn mapped(&self, a: u64, len: u64) -> bool;
+    fn rd32(&self, a: u64) -> u32;
+    fn rd64(&self, a: u64) -> u64;
+    fn wr32(&self, a: u64, v: u32);
+    fn wr64(&self, a: u64, v: u64);
+    fn fill32(&self, a: u64, v: u32, dwords: u64) {
+        for i in 0..dwords {
+            self.wr32(a + 4 * i, v);
+        }
+    }
+    /// Copies bytes as memmove does.
+    fn copy(&self, dst: u64, src: u64, bytes: u64);
+    /// The GPU clock (100 MHz).
+    fn clock(&self) -> u64;
+    fn shutting_down(&self) -> bool;
+    /// An end-of-pipe interrupt: wakes the title's event queues.
+    fn eop(&self, ctx: u32);
+    /// A flip packet reached: queued at the video-out port, shown at its next flip time.
+    fn flip(&self, handle: i32, index: i32, arg: i64) -> Result<FlipInfo, i32>;
+    /// Whether the display buffer is scanned out or queued.
+    fn display_busy(&self, handle: i32, index: i32) -> bool;
+    /// The process's flip count after this flip.
+    fn note_flip(&self) -> u64;
+    /// Called between polls of a wait; `spins` counts the polls so far.
+    fn pause(&self, spins: u32);
+    /// How long a wait polls before it is refused by name.
+    fn wait_budget(&self) -> Duration;
+}
+
+/// Addresses some reader queue has written (labels): tells a timed-out wait on a word another
+/// queue wrote (`wait_timeout`) from one nothing in the reader ever wrote (`wait_shader_word`).
+#[derive(Default)]
+pub struct LabelBook {
+    written: Mutex<HashSet<u64>>,
+}
+
+impl LabelBook {
+    pub fn note(&self, a: u64) {
+        let key = a & !7;
+        let mut g = self.written.lock();
+        if !g.contains(&key) {
+            g.insert(key);
+        }
+    }
+
+    pub fn known(&self, a: u64) -> bool {
+        self.written.lock().contains(&(a & !7))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The live host: the running process
+// ---------------------------------------------------------------------------------------------
+
+pub struct LiveHost {
+    budget: Duration,
+}
+
+impl LiveHost {
+    pub fn new() -> LiveHost {
+        // DS_NATIVE_FRAME_WAIT_MS: how long a wait polls before it is refused by name (default 2000).
+        let ms = std::env::var("DS_NATIVE_FRAME_WAIT_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(2000);
+        LiveHost { budget: Duration::from_millis(ms) }
+    }
+}
+
+impl Default for LiveHost {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Host for LiveHost {
+    fn valid(&self, a: u64, len: u64) -> bool {
+        a >= crate::mem::GUEST_BASE && a.checked_add(len).is_some_and(|e| e <= crate::mem::GUEST_END)
+    }
+
+    fn mapped(&self, a: u64, len: u64) -> bool {
+        self.valid(a, len) && crate::mem::readable(a, len)
+    }
+
+    fn rd32(&self, a: u64) -> u32 {
+        // (Unaligned too: register-pair tables may sit at any address.)
+        u32::from_ne_bytes(unsafe { std::ptr::read_volatile(a as *const [u8; 4]) })
+    }
+
+    fn rd64(&self, a: u64) -> u64 {
+        u64::from_ne_bytes(unsafe { std::ptr::read_volatile(a as *const [u8; 8]) })
+    }
+
+    fn wr32(&self, a: u64, v: u32) {
+        unsafe { std::ptr::write_volatile(a as *mut [u8; 4], v.to_ne_bytes()) }
+    }
+
+    fn wr64(&self, a: u64, v: u64) {
+        unsafe { std::ptr::write_volatile(a as *mut [u8; 8], v.to_ne_bytes()) }
+    }
+
+    fn copy(&self, dst: u64, src: u64, bytes: u64) {
+        unsafe { std::ptr::copy(src as *const u8, dst as *mut u8, bytes as usize) }
+    }
+
+    fn clock(&self) -> u64 {
+        static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        let s = START.get_or_init(Instant::now);
+        (s.elapsed().as_nanos() / 10) as u64
+    }
+
+    fn shutting_down(&self) -> bool {
+        crate::gpu::shutting_down()
+    }
+
+    fn eop(&self, ctx: u32) {
+        crate::hle::libs::agcdriver::raise_eop(ctx);
+    }
+
+    fn flip(&self, handle: i32, index: i32, arg: i64) -> Result<FlipInfo, i32> {
+        let receipt = crate::hle::libs::videoout::submit_flip_receipt(handle, index, arg)?;
+        let mut info = FlipInfo { display_ordinal: receipt.display_ordinal, ..Default::default() };
+        if let Some((b, a)) = crate::hle::libs::videoout::display_buffer(index) {
+            info.address = b.addr;
+            info.width = a.width;
+            info.height = a.height;
+            info.pitch = a.pitch;
+            info.pixel_format = a.pixel_format;
+        }
+        Ok(info)
+    }
+
+    fn display_busy(&self, handle: i32, index: i32) -> bool {
+        crate::hle::libs::videoout::buffer_busy(handle, index)
+    }
+
+    fn note_flip(&self) -> u64 {
+        crate::gpu::FRAMES.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn pause(&self, spins: u32) {
+        if spins < 200 {
+            std::hint::spin_loop();
+        } else if spins < 400 {
+            std::thread::yield_now();
+        } else {
+            crate::thread::short_sleep(Duration::from_micros(100));
+        }
+    }
+
+    fn wait_budget(&self) -> Duration {
+        self.budget
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The sparse host: pages of memory, for the offline replay and the tests
+// ---------------------------------------------------------------------------------------------
+
+/// A sparse guest memory (4 KiB pages, zero until written) with the rest of `Host` stubbed: the
+/// clock counts, flips are accepted and numbered, interrupts are counted. Every address is valid
+/// and mapped.
+pub struct SparseHost {
+    pages: Mutex<HashMap<u64, Box<[u8; 4096]>>>,
+    pub flips: AtomicU64,
+    pub eops: AtomicU64,
+    pub last_eop_ctx: AtomicU64,
+    clock: AtomicU64,
+    budget: Mutex<Duration>,
+    /// Flip results to give before accepting (tests): the video-out error.
+    flip_errors: Mutex<Vec<i32>>,
+    /// Flips accepted, in order: (handle, index, arg).
+    pub flip_log: Mutex<Vec<(i32, i32, i64)>>,
+    /// Display buffers busy (tests of the safe-for-rendering wait): polls left before free.
+    busy_polls: Mutex<HashMap<(i32, i32), u32>>,
+    /// Ends of the valid and the mapped address ranges (tests of the stream refusals).
+    valid_end: AtomicU64,
+    mapped_end: AtomicU64,
+}
+
+impl Default for SparseHost {
+    fn default() -> Self {
+        SparseHost {
+            pages: Mutex::new(HashMap::new()),
+            flips: AtomicU64::new(0),
+            eops: AtomicU64::new(0),
+            last_eop_ctx: AtomicU64::new(0),
+            clock: AtomicU64::new(0),
+            budget: Mutex::new(Duration::ZERO),
+            flip_errors: Mutex::new(Vec::new()),
+            flip_log: Mutex::new(Vec::new()),
+            busy_polls: Mutex::new(HashMap::new()),
+            valid_end: AtomicU64::new(u64::MAX),
+            mapped_end: AtomicU64::new(u64::MAX),
+        }
+    }
+}
+
+impl SparseHost {
+    pub fn new() -> SparseHost {
+        Self::default()
+    }
+
+    /// Puts dwords at `a` (as the guest's CPU would).
+    pub fn put(&self, a: u64, words: &[u32]) {
+        for (i, w) in words.iter().enumerate() {
+            self.wr32(a + 4 * i as u64, *w);
+        }
+    }
+
+    pub fn get(&self, a: u64) -> u32 {
+        self.rd32(a)
+    }
+
+    /// Addresses at or past `valid_end` are outside the guest's space, those at or past `mapped_end` unmapped.
+    pub fn set_limits(&self, valid_end: u64, mapped_end: u64) {
+        self.valid_end.store(valid_end, Ordering::Relaxed);
+        self.mapped_end.store(mapped_end, Ordering::Relaxed);
+    }
+
+    pub fn set_wait_budget(&self, d: Duration) {
+        *self.budget.lock() = d;
+    }
+
+    /// The next flips fail with these errors, in order, before one is accepted.
+    pub fn fail_flips(&self, errors: &[i32]) {
+        *self.flip_errors.lock() = errors.iter().rev().copied().collect();
+    }
+
+    /// The display buffer reports busy for `polls` checks.
+    pub fn set_display_busy(&self, handle: i32, index: i32, polls: u32) {
+        self.busy_polls.lock().insert((handle, index), polls);
+    }
+
+    fn byte(&self, a: u64) -> u8 {
+        let g = self.pages.lock();
+        g.get(&(a >> 12)).map_or(0, |p| p[(a & 0xFFF) as usize])
+    }
+
+    fn set_byte(&self, a: u64, v: u8) {
+        let mut g = self.pages.lock();
+        g.entry(a >> 12).or_insert_with(|| Box::new([0; 4096]))[(a & 0xFFF) as usize] = v;
+    }
+}
+
+impl Host for SparseHost {
+    fn valid(&self, a: u64, len: u64) -> bool {
+        a.checked_add(len).is_some_and(|e| e <= self.valid_end.load(Ordering::Relaxed))
+    }
+
+    fn mapped(&self, a: u64, len: u64) -> bool {
+        self.valid(a, len) && a.checked_add(len).is_some_and(|e| e <= self.mapped_end.load(Ordering::Relaxed))
+    }
+
+    fn rd32(&self, a: u64) -> u32 {
+        u32::from_le_bytes([self.byte(a), self.byte(a + 1), self.byte(a + 2), self.byte(a + 3)])
+    }
+
+    fn rd64(&self, a: u64) -> u64 {
+        self.rd32(a) as u64 | (self.rd32(a + 4) as u64) << 32
+    }
+
+    fn wr32(&self, a: u64, v: u32) {
+        for (i, b) in v.to_le_bytes().into_iter().enumerate() {
+            self.set_byte(a + i as u64, b);
+        }
+    }
+
+    fn wr64(&self, a: u64, v: u64) {
+        self.wr32(a, v as u32);
+        self.wr32(a + 4, (v >> 32) as u32);
+    }
+
+    fn copy(&self, dst: u64, src: u64, bytes: u64) {
+        let data: Vec<u8> = (0..bytes).map(|i| self.byte(src + i)).collect();
+        for (i, b) in data.into_iter().enumerate() {
+            self.set_byte(dst + i as u64, b);
+        }
+    }
+
+    fn clock(&self) -> u64 {
+        self.clock.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn shutting_down(&self) -> bool {
+        false
+    }
+
+    fn eop(&self, ctx: u32) {
+        self.eops.fetch_add(1, Ordering::Relaxed);
+        self.last_eop_ctx.store(ctx as u64, Ordering::Relaxed);
+    }
+
+    fn flip(&self, handle: i32, index: i32, arg: i64) -> Result<FlipInfo, i32> {
+        if let Some(e) = self.flip_errors.lock().pop() {
+            return Err(e);
+        }
+        self.flip_log.lock().push((handle, index, arg));
+        let n = self.flips.fetch_add(1, Ordering::Relaxed) + 1;
+        Ok(FlipInfo { display_ordinal: n, address: 0x4_1000_0000 + 0x10_0000 * index.max(0) as u64, width: 1920, height: 1080, pitch: 1920, pixel_format: 0 })
+    }
+
+    fn display_busy(&self, handle: i32, index: i32) -> bool {
+        let mut g = self.busy_polls.lock();
+        match g.get_mut(&(handle, index)) {
+            Some(n) if *n > 0 => {
+                *n -= 1;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn note_flip(&self) -> u64 {
+        self.flips.load(Ordering::Relaxed)
+    }
+
+    fn pause(&self, _spins: u32) {
+        std::thread::yield_now();
+    }
+
+    fn wait_budget(&self) -> Duration {
+        *self.budget.lock()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The effects of the packets
+// ---------------------------------------------------------------------------------------------
+
+#[inline]
+pub(super) fn addr64(lo: u32, hi: u32) -> u64 {
+    lo as u64 | ((hi as u64 & 0xFFFF_FFFF) << 32)
+}
+
+/// The WAIT_REG_MEM comparison functions.
+pub(super) fn compare(func: u32, value: u64, reference: u64) -> bool {
+    match func & 7 {
+        0 => true,
+        1 => value < reference,
+        2 => value <= reference,
+        3 => value == reference,
+        4 => value != reference,
+        5 => value >= reference,
+        6 => value > reference,
+        _ => false,
+    }
+}
+
+impl Reader {
+    /// WRITE_DATA: to memory (destination 1, 2, 5) or to a register address (0).
+    pub(super) fn write_data(&mut self, n: u64, p: &dyn Fn(u64) -> u32) {
+        let c = p(0);
+        let dst = (c >> 8) & 0xF;
+        let no_incr = (c >> 16) & 1 != 0;
+        let a = addr64(p(1), p(2));
+        let count = n.saturating_sub(3);
+        self.counts.write_data += 1;
+        match dst {
+            1 | 2 | 5 => {
+                let len = 4 * count.max(1);
+                if !self.host.mapped(a, len) {
+                    self.skips.note(name::WRITE_DATA_OUTSIDE_MEMORY);
+                    return;
+                }
+                if count == 0 {
+                    return;
+                }
+                for i in 0..count {
+                    let d = if no_incr { a } else { a + 4 * i };
+                    self.host.wr32(d, p(3 + i));
+                }
+                // A label: one dword, or two dwords of a 64-bit value.
+                if count == 1 || (count == 2 && !no_incr) {
+                    self.counts.labels += 1;
+                    self.book.note(a);
+                    if count == 2 {
+                        self.book.note(a + 4);
+                    }
+                }
+            }
+            0 => {
+                for i in 0..count {
+                    let r = (a as u32).wrapping_add(if no_incr { 0 } else { 4 * i as u32 });
+                    self.regs.write_by_addr(r, p(3 + i));
+                }
+            }
+            other => self.skips.note_detail(name::WRITE_DATA_DST_UNSUPPORTED, other),
+        }
+    }
+
+    /// COPY_DATA: a register, memory, an immediate or the clock to memory or a register.
+    pub(super) fn copy_data(&mut self, p: &dyn Fn(u64) -> u32) {
+        let c = p(0);
+        let src = c & 0xF;
+        let dst = (c >> 8) & 0xF;
+        let wide = (c >> 16) & 1 != 0;
+        let src_v = addr64(p(1), p(2));
+        let dst_a = addr64(p(3), p(4));
+        self.counts.copies += 1;
+        self.counts.copy_data += 1;
+        if matches!(src, 1 | 2) && !self.host.mapped(src_v, if wide { 8 } else { 4 }) {
+            self.skips.note(name::COPY_DATA_SRC_UNREADABLE);
+            return;
+        }
+        if !matches!(src, 0 | 1 | 2 | 5 | 9) {
+            // GDS and performance counters: no proven value; the copy writes 0.
+            self.skips.note_detail(name::COPY_DATA_SRC_UNSUPPORTED, src);
+        }
+        let value = match src {
+            0 => self.regs.by_addr(src_v as u32) as u64,
+            1 | 2 => {
+                if wide {
+                    self.host.rd64(src_v)
+                } else {
+                    self.host.rd32(src_v) as u64
+                }
+            }
+            5 => src_v,
+            9 => self.host.clock(),
+            _ => 0,
+        };
+        match dst {
+            1 | 2 | 5 => {
+                let bytes = if wide { 8 } else { 4 };
+                if !self.host.mapped(dst_a, bytes) {
+                    self.skips.note(name::COPY_DATA_DST_OUTSIDE_MEMORY);
+                    return;
+                }
+                if wide {
+                    self.host.wr64(dst_a, value);
+                } else {
+                    self.host.wr32(dst_a, value as u32);
+                }
+            }
+            0 => {
+                self.regs.write_by_addr(dst_a as u32, value as u32);
+            }
+            other => self.skips.note_detail(name::COPY_DATA_DST_UNSUPPORTED, other),
+        }
+    }
+
+    /// DMA_DATA: a copy, or a fill with the immediate dword, of CPU-visible memory.
+    pub(super) fn dma_data(&mut self, p: &dyn Fn(u64) -> u32) {
+        let c1 = p(0);
+        let c6 = p(5);
+        let src_sel = (c1 >> 29) & 3;
+        let dst_sel = (c1 >> 20) & 3;
+        let bytes = (c6 & 0x03FF_FFFF) as u64;
+        let sas = (c6 >> 26) & 1 != 0;
+        let das = (c6 >> 27) & 1 != 0;
+        let saic = (c6 >> 28) & 1 != 0;
+        let daic = (c6 >> 29) & 1 != 0;
+        let src = addr64(p(1), p(2));
+        let dst = addr64(p(3), p(4));
+        self.counts.dma_data += 1;
+        if bytes == 0 {
+            return;
+        }
+        if dst_sel == 1 || das {
+            self.skips.note(name::DMA_DATA_DST_REGISTER_OR_GDS);
+            return;
+        }
+        let dst_len = if daic { 4 } else { bytes };
+        if !self.host.mapped(dst, dst_len) {
+            self.skips.note(name::DMA_DATA_DST_OUTSIDE_MEMORY);
+            return;
+        }
+        match src_sel {
+            2 => {
+                // Fill with the immediate dword.
+                self.counts.fills += 1;
+                let v = src as u32;
+                if daic {
+                    self.host.wr32(dst, v);
+                } else {
+                    self.host.fill32(dst, v, bytes / 4);
+                }
+            }
+            0 | 3 if !sas => {
+                self.counts.copies += 1;
+                let src_len = if saic { 4 } else { bytes };
+                if !self.host.mapped(src, src_len) {
+                    self.skips.note(name::DMA_DATA_SRC_OUTSIDE_MEMORY);
+                    return;
+                }
+                if saic || daic {
+                    for i in 0..bytes / 4 {
+                        let s = if saic { src } else { src + 4 * i };
+                        let d = if daic { dst } else { dst + 4 * i };
+                        let v = self.host.rd32(s);
+                        self.host.wr32(d, v);
+                    }
+                } else {
+                    self.host.copy(dst, src, bytes);
+                }
+            }
+            _ => {
+                // A register or GDS source: the register file's value, or 0.
+                self.counts.copies += 1;
+                self.skips.note(name::DMA_DATA_SRC_REGISTER_OR_GDS);
+                let v = if sas { self.regs.by_addr(src as u32) } else { 0 };
+                if daic {
+                    self.host.wr32(dst, v);
+                } else {
+                    self.host.fill32(dst, v, (bytes / 4).max(1));
+                }
+            }
+        }
+    }
+
+    /// RELEASE_MEM: the data write (a label or the clock) at once, then the end-of-pipe interrupt.
+    pub(super) fn release_mem(&mut self, p: &dyn Fn(u64) -> u32) {
+        let data_cntl = p(1);
+        let int_sel = (data_cntl >> 24) & 7;
+        let data_sel = (data_cntl >> 29) & 7;
+        let a = addr64(p(2) & !3, p(3));
+        let data = addr64(p(4), p(5));
+        let ctx = p(6);
+        self.counts.release_mem += 1;
+        self.release_kinds[(data_sel * 8 + int_sel) as usize] += 1;
+        if data_sel > 4 {
+            self.skips.note(name::RELEASE_MEM_GDS_DATA);
+        }
+        let write = matches!(data_sel, 1..=4);
+        if write {
+            if !self.host.mapped(a, 8) {
+                self.skips.note(name::RELEASE_MEM_OUTSIDE_MEMORY);
+                return;
+            }
+            match data_sel {
+                1 => {
+                    self.host.wr32(a, data as u32);
+                    self.counts.labels += 1;
+                    self.book.note(a);
+                }
+                2 => {
+                    self.host.wr64(a, data);
+                    self.counts.labels += 1;
+                    self.book.note(a);
+                }
+                // 3 and 4: the title's GPU timestamps, the GPU clock.
+                _ => {
+                    let t = self.host.clock();
+                    self.host.wr64(a, t);
+                    self.counts.timestamps += 1;
+                }
+            }
+        }
+        if int_sel != 0 && int_sel != 3 {
+            self.counts.eop_interrupts += 1;
+            self.host.eop(ctx);
+        }
+    }
+
+    /// WAIT_REG_MEM and WAIT_REG_MEM64 (`wide`): against guest memory, polled for the host's
+    /// budget; a wait that does not pass is skipped by name and the walk goes on.
+    pub(super) fn wait_reg_mem(&mut self, control: u32, a: u64, wide: bool, reference: u64, mask: u64) -> Flow {
+        self.counts.waits += 1;
+        let func = control & 7;
+        let mem = (control >> 4) & 3 == 1;
+        if !mem {
+            let v = self.regs.by_addr(a as u32) as u64;
+            if !compare(func, v & mask, reference & mask) {
+                self.skips.note(name::WAIT_REG_UNMATCHED);
+            }
+            return Flow::Next;
+        }
+        let bytes = if wide { 8 } else { 4 };
+        if !self.host.mapped(a, 8) {
+            self.skips.note(name::WAIT_LABEL_UNREADABLE);
+            return Flow::Next;
+        }
+        let host = self.host.clone();
+        let read = || if wide { host.rd64(a) } else { host.rd32(a) as u64 };
+        let _ = bytes;
+        if compare(func, read() & mask, reference & mask) {
+            return Flow::Next;
+        }
+        let budget = host.wait_budget();
+        let start = Instant::now();
+        if let Some(f) = self.wait_flag {
+            f.store(true, Ordering::SeqCst);
+        }
+        let mut spins = 0u32;
+        let mut passed = false;
+        let mut stopped = false;
+        while !budget.is_zero() {
+            if host.shutting_down() {
+                stopped = true;
+                break;
+            }
+            host.pause(spins);
+            spins = spins.wrapping_add(1);
+            if compare(func, read() & mask, reference & mask) {
+                passed = true;
+                break;
+            }
+            if spins >= 200 && start.elapsed() >= budget {
+                break;
+            }
+        }
+        if let Some(f) = self.wait_flag {
+            f.store(false, Ordering::SeqCst);
+        }
+        let waited = start.elapsed().as_nanos() as u64;
+        self.counts.wait_ns += waited;
+        self.in_wait_ns += waited;
+        if stopped {
+            return Flow::Stop;
+        }
+        if !passed {
+            let n = if self.book.known(a) { name::WAIT_TIMEOUT } else { name::WAIT_SHADER_WORD };
+            if self.skips.count(n) < 4 {
+                crate::warn!("native_frame[{}]: WAIT_REG_MEM at {:#x}: [{a:#x}] & {mask:#x} func {func} ref {reference:#x} not met after {} ms ({n}), value {:#x}", self.name, self.cur_packet, waited / 1_000_000, read());
+            }
+            self.skips.note(n);
+        }
+        Flow::Next
+    }
+
+    /// The private FLIP packet: queued at the video-out port at once (no GPU work is ahead of it).
+    pub(super) fn flip(&mut self, n: u64, a: &dyn Fn(u64) -> u32) {
+        let handle = a(0) as i32;
+        let index = a(1) as i32;
+        let arg = addr64(a(3), a(4)) as i64;
+        self.counts.flips += 1;
+        let host = self.host.clone();
+        let mut r = host.flip(handle, index, arg);
+        if r == Err(ERR_FLIP_QUEUE_FULL) {
+            // A full flip queue stalls the queue, as on hardware; the vblank thread drains it.
+            let start = Instant::now();
+            let budget = host.wait_budget();
+            let mut spins = 0u32;
+            while r == Err(ERR_FLIP_QUEUE_FULL) && !host.shutting_down() {
+                if start.elapsed() >= budget {
+                    break;
+                }
+                host.pause(spins);
+                spins = spins.wrapping_add(1);
+                r = host.flip(handle, index, arg);
+            }
+            let waited = start.elapsed().as_nanos() as u64;
+            self.counts.wait_ns += waited;
+            self.in_wait_ns += waited;
+            if r == Err(ERR_FLIP_QUEUE_FULL) {
+                self.skips.note(name::FLIP_QUEUE_FULL_TIMEOUT);
+                return;
+            }
+        }
+        match r {
+            Ok(info) => {
+                let ordinal = host.note_flip();
+                let sink = match &self.sink {
+                    Some(s) => s.clone(),
+                    None => super::current_sink(),
+                };
+                sink.flip(ordinal, info.address, info.width, info.height, info.pixel_format as u32);
+            }
+            Err(error) => {
+                if self.skips.count(name::FLIP_FAILED) < 4 {
+                    let words: Vec<String> = (0..n.min(9)).map(|k| format!("{:08x}", a(k))).collect();
+                    crate::warn!("native_frame[{}]: flip of buffer {index} (handle {handle:#x}) failed ({error:#x}); packet at {:#x}: args {}", self.name, self.cur_packet, words.join(" "));
+                }
+                self.skips.note(name::FLIP_FAILED);
+            }
+        }
+    }
+
+    /// The private WAIT_SAFE_FOR_RENDERING: until the display buffer is neither shown nor queued.
+    pub(super) fn wait_safe_for_rendering(&mut self, handle: i32, index: i32) -> Flow {
+        self.counts.display_waits += 1;
+        let host = self.host.clone();
+        if !host.display_busy(handle, index) {
+            return Flow::Next;
+        }
+        let start = Instant::now();
+        let budget = host.wait_budget();
+        let mut spins = 0u32;
+        let mut freed = false;
+        while !budget.is_zero() && start.elapsed() < budget {
+            if host.shutting_down() {
+                return Flow::Stop;
+            }
+            host.pause(spins);
+            spins = spins.wrapping_add(1);
+            if !host.display_busy(handle, index) {
+                freed = true;
+                break;
+            }
+        }
+        let waited = start.elapsed().as_nanos() as u64;
+        self.counts.wait_ns += waited;
+        self.in_wait_ns += waited;
+        if !freed {
+            self.skips.note(name::DISPLAY_BUFFER_WAIT_TIMEOUT);
+        }
+        Flow::Next
+    }
+
+    /// The REWIND packet's valid bit: the parser stalls until the CPU marks the packet valid.
+    pub(super) fn wait_rewind_valid(&mut self, at: u64) -> bool {
+        let host = self.host.clone();
+        if host.rd32(at + 4) & (1 << 31) != 0 {
+            return true;
+        }
+        let start = Instant::now();
+        let budget = host.wait_budget();
+        let mut spins = 0u32;
+        let mut valid = false;
+        while !budget.is_zero() && start.elapsed() < budget && !host.shutting_down() {
+            host.pause(spins);
+            spins = spins.wrapping_add(1);
+            if host.rd32(at + 4) & (1 << 31) != 0 {
+                valid = true;
+                break;
+            }
+        }
+        let waited = start.elapsed().as_nanos() as u64;
+        self.counts.wait_ns += waited;
+        self.in_wait_ns += waited;
+        valid
+    }
+}
+
+/// The opcodes whose effects live here (documentation of what `Reader::packet` hands over).
+pub const EFFECT_OPS: [u32; 6] = [op::WRITE_DATA, op::COPY_DATA, op::DMA_DATA, op::RELEASE_MEM, op::WAIT_REG_MEM, op::WAIT_REG_MEM64];

@@ -1,0 +1,567 @@
+//! Stage 2, step 1: the native reader owns the frame (no GPU work).
+//!
+//! A copy of the old command processor's decode core (`gpu/cp.rs`), stripped of everything that
+//! executes on the old executor or plans parallel runs (the planner, scout, held runs, past-wait
+//! stretches and core2 are not carried: owner decision Q2, 2026-12-05). One reader walks each game
+//! queue's command buffers (the graphics queue and the compute queues): packets, indirect-buffer
+//! chains, the register file, and the CPU-side effects the game depends on (labels, WRITE_DATA,
+//! RELEASE_MEM and its end-of-pipe interrupt, WAIT_REG_MEM against guest memory, copies, fills,
+//! flips). Draws and dispatches are decoded and counted, not run.
+//!
+//! Selector: `DS_NATIVE_FRAME=1` makes `gpu::queue` start `worker` in place of the old
+//! command processor's worker. Unset, nothing here runs.
+//!
+//! Refusals (owner decision Q5): an item the reader cannot prove is skipped and counted by name,
+//! and the frame goes on. The reader stops by name only when the command stream itself cannot be
+//! read (a header with no known length, a packet or indirect buffer outside readable memory, a
+//! broken indirect-buffer chain).
+//!
+//! Rows (the NFRAME rows, once per armed NPASS window, token order append-only, lane T scores
+//! them): see `render_rows`.
+
+pub mod effects;
+pub mod reader;
+pub mod regs;
+pub mod trace;
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+
+pub use effects::{FlipInfo, Host, LabelBook, LiveHost, SparseHost};
+pub use reader::{Flow, Reader};
+
+// ---------------------------------------------------------------------------------------------
+// Selector
+// ---------------------------------------------------------------------------------------------
+
+/// `DS_NATIVE_FRAME=1`: the native reader replaces the old command processor (read once).
+pub fn selected() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = enabled_by(std::env::var("DS_NATIVE_FRAME").ok().as_deref());
+        if on {
+            crate::info!("native_frame: DS_NATIVE_FRAME=1, the native reader replaces the old command processor");
+        }
+        on
+    })
+}
+
+/// The selector's rule: only the value `1` selects the native reader.
+pub fn enabled_by(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+// ---------------------------------------------------------------------------------------------
+// Present hook (lane P)
+// ---------------------------------------------------------------------------------------------
+
+/// What lane P implements (its `present::FlipSink` has this exact shape; at the merge P's `present.rs`
+/// copy of the trait is deleted and this one stays). Called by the reader, on the queue's thread, at each
+/// flip the video-out port accepted: `ordinal` counts flips (`gpu::FRAMES` after this flip: 1 for the
+/// first), `address`, `width` and `height` are the display buffer the flip names, `format` its video-out
+/// pixel format code. It must return at once (the reader never waits for the display).
+pub trait FlipSink: Send + Sync {
+    fn flip(&self, ordinal: u64, address: u64, width: u32, height: u32, format: u32);
+}
+
+struct NoSink;
+impl FlipSink for NoSink {
+    fn flip(&self, _ordinal: u64, _address: u64, _width: u32, _height: u32, _format: u32) {}
+}
+
+static SINK: parking_lot::RwLock<Option<Arc<dyn FlipSink>>> = parking_lot::RwLock::new(None);
+
+/// Registers the consumer of flips (lane P); replaces any earlier one.
+pub fn set_flip_sink(sink: Arc<dyn FlipSink>) {
+    *SINK.write() = Some(sink);
+}
+
+/// Back to the no-op sink.
+pub fn clear_flip_sink() {
+    *SINK.write() = None;
+}
+
+pub(crate) fn current_sink() -> Arc<dyn FlipSink> {
+    SINK.read().clone().unwrap_or_else(|| Arc::new(NoSink))
+}
+
+/// Keeps lane P's worker alive for the process (the worker's drop ends its thread).
+static PRESENT_WORKER: parking_lot::Mutex<Option<Box<dyn std::any::Any + Send>>> = parking_lot::Mutex::new(None);
+
+/// The selector path's present start, called once when the first native reader starts. Lane P's merge
+/// replaces the body with
+/// `if let Some((worker, sink)) = worker::start() { *PRESENT_WORKER.lock() = Some(Box::new(worker)); set_flip_sink(sink); }`
+/// (`worker::start() -> Option<(Worker, Arc<dyn FlipSink>)>`); until then flips go to the no-op sink.
+fn start_present() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _keep = &PRESENT_WORKER;
+    });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Counts and refusals
+// ---------------------------------------------------------------------------------------------
+
+macro_rules! counts {
+    ($($(#[$m:meta])* $f:ident),* $(,)?) => {
+        /// What one reader counted (cumulative; a window is the difference of two).
+        #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+        pub struct Counts { $($(#[$m])* pub $f: u64),* }
+        impl Counts {
+            pub fn since(&self, base: &Counts) -> Counts { Counts { $($f: self.$f.saturating_sub(base.$f)),* } }
+            pub fn add(&mut self, other: &Counts) { $(self.$f += other.$f;)* }
+        }
+    };
+}
+
+counts! {
+    /// Type-3 packets walked (indirect-buffer packets and private packets included).
+    packets,
+    /// Draw packets of every form (the by-form counts below add up to it).
+    draws,
+    dispatches,
+    /// Of the draws: the indirect forms (DRAW_INDIRECT, DRAW_INDEX_INDIRECT and their multi forms).
+    indirect_draws,
+    indirect_dispatches,
+    /// COPY_DATA packets and the copying DMA_DATA packets.
+    copies,
+    /// DMA_DATA packets that fill memory with their immediate dword.
+    fills,
+    /// Label writes: RELEASE_MEM data writes (1 and 2) and WRITE_DATA writes of one or two dwords.
+    labels,
+    /// WAIT_REG_MEM and WAIT_REG_MEM64 packets.
+    waits,
+    flips,
+    /// Title submissions this reader took.
+    submits,
+    // Appended tokens (the row's order is append-only).
+    busy_ns,
+    wait_ns,
+    draw_index_2,
+    draw_index_auto,
+    draw_index_offset_2,
+    draw_multi_auto,
+    draw_indirect,
+    draw_index_indirect,
+    draw_indirect_multi,
+    draw_index_indirect_multi,
+    draw_multi_instanced,
+    release_mem,
+    eop_interrupts,
+    timestamps,
+    write_data,
+    copy_data,
+    dma_data,
+    events,
+    display_waits,
+}
+
+/// The detail of a refusal name that has none.
+pub const NO_DETAIL: u32 = u32::MAX;
+
+/// Refusals by name (and a detail: the opcode or selector the name refers to), with counts.
+#[derive(Clone, Default, Debug)]
+pub struct Skips {
+    map: HashMap<(&'static str, u32), u64>,
+}
+
+impl Skips {
+    pub fn note(&mut self, name: &'static str) {
+        self.note_detail(name, NO_DETAIL);
+    }
+
+    pub fn note_detail(&mut self, name: &'static str, detail: u32) {
+        *self.map.entry((name, detail)).or_insert(0) += 1;
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    /// The count of one name (any detail).
+    pub fn count(&self, name: &str) -> u64 {
+        self.map.iter().filter(|((n, _), _)| *n == name).map(|(_, c)| *c).sum()
+    }
+
+    /// Unknown opcodes and unknown private operations (length known from the header) refused: the window row's `unknown_ops`.
+    pub fn unknown_ops(&self) -> u64 {
+        self.count(name::UNKNOWN_OP_PREFIX) + self.count(name::UNKNOWN_PRIVATE_PREFIX)
+    }
+
+    pub fn since(&self, base: &Skips) -> Skips {
+        let mut out = Skips::default();
+        for (k, c) in &self.map {
+            let d = c.saturating_sub(base.map.get(k).copied().unwrap_or(0));
+            if d > 0 {
+                out.map.insert(*k, d);
+            }
+        }
+        out
+    }
+
+    pub fn add_into(&self, out: &mut BTreeMap<String, u64>) {
+        for ((n, d), c) in &self.map {
+            *out.entry(render_name(n, *d)).or_insert(0) += *c;
+        }
+    }
+}
+
+fn render_name(n: &str, detail: u32) -> String {
+    match detail {
+        NO_DETAIL => n.to_string(),
+        d if n == name::UNKNOWN_OP_PREFIX => format!("{n}{d:#04x}"),
+        d => format!("{n}{d}"),
+    }
+}
+
+/// Refusal and stop names. Stable: lane T's scorer matches them.
+pub mod name {
+    /// An opcode the reader does not know; its length is known from the header; the name carries the opcode (`unknown_op_0x45`).
+    pub const UNKNOWN_OP_PREFIX: &str = "unknown_op_";
+    pub const UNKNOWN_PRIVATE_PREFIX: &str = "unknown_private_op_";
+    pub const TYPE0_PACKET: &str = "type0_packet";
+    pub const SET_CONFIG_REG: &str = "set_config_reg";
+    pub const SET_SH_REG_OFFSET: &str = "set_sh_reg_offset";
+    pub const PREDICATION_NOT_APPLIED: &str = "predication_not_applied";
+    pub const COND_EXEC_UNREADABLE: &str = "cond_exec_unreadable";
+    pub const LOAD_PAIRS_UNREADABLE: &str = "load_pairs_unreadable";
+    pub const WRITE_DATA_OUTSIDE_MEMORY: &str = "write_data_outside_memory";
+    pub const WRITE_DATA_DST_UNSUPPORTED: &str = "write_data_dst_";
+    pub const COPY_DATA_SRC_UNREADABLE: &str = "copy_data_src_unreadable";
+    pub const COPY_DATA_SRC_UNSUPPORTED: &str = "copy_data_src_";
+    pub const COPY_DATA_DST_OUTSIDE_MEMORY: &str = "copy_data_dst_outside_memory";
+    pub const COPY_DATA_DST_UNSUPPORTED: &str = "copy_data_dst_";
+    pub const DMA_DATA_DST_REGISTER_OR_GDS: &str = "dma_data_dst_register_or_gds";
+    pub const DMA_DATA_DST_OUTSIDE_MEMORY: &str = "dma_data_dst_outside_memory";
+    pub const DMA_DATA_SRC_OUTSIDE_MEMORY: &str = "dma_data_src_outside_memory";
+    pub const DMA_DATA_SRC_REGISTER_OR_GDS: &str = "dma_data_src_register_or_gds";
+    pub const RELEASE_MEM_GDS_DATA: &str = "release_mem_gds_data";
+    pub const RELEASE_MEM_OUTSIDE_MEMORY: &str = "release_mem_outside_memory";
+    pub const WAIT_REG_UNMATCHED: &str = "wait_reg_unmatched";
+    pub const WAIT_LABEL_UNREADABLE: &str = "wait_label_unreadable";
+    /// A wait that timed out on a word some reader queue wrote earlier (another queue is late, or the value never comes).
+    pub const WAIT_TIMEOUT: &str = "wait_timeout";
+    /// A wait that timed out on a word no reader queue ever wrote: only the CPU or shader work can write it.
+    pub const WAIT_SHADER_WORD: &str = "wait_shader_word";
+    pub const DISPLAY_BUFFER_WAIT_TIMEOUT: &str = "display_buffer_wait_timeout";
+    pub const FLIP_FAILED: &str = "flip_failed";
+    pub const FLIP_QUEUE_FULL_TIMEOUT: &str = "flip_queue_full_timeout";
+    pub const LOD_STATS_NOT_WRITTEN: &str = "lod_stats_not_written";
+    pub const CONTEXT_POP_EMPTY: &str = "context_state_pop_empty";
+    pub const CONTEXT_OP_UNKNOWN: &str = "context_state_op_";
+    pub const BRANCH_CONDITION_UNREADABLE: &str = "branch_condition_unreadable";
+
+    // Stops: the command stream itself cannot be read.
+    pub const STOP_BAD_HEADER: &str = "bad_packet_header";
+    pub const STOP_POINTER_OUTSIDE_MEMORY: &str = "command_pointer_outside_guest_memory";
+    pub const STOP_PACKET_OVERRUN: &str = "packet_overruns_its_buffer";
+    pub const STOP_BUFFER_UNREADABLE: &str = "command_buffer_unreadable";
+    pub const STOP_INDIRECT_UNREADABLE: &str = "indirect_buffer_unreadable";
+    pub const STOP_INDIRECT_DEPTH: &str = "indirect_buffer_nesting_too_deep";
+    pub const STOP_REWIND_NEVER_VALID: &str = "rewind_never_valid";
+}
+
+// ---------------------------------------------------------------------------------------------
+// The rows
+// ---------------------------------------------------------------------------------------------
+
+/// One queue's difference over a window, for `render_rows`.
+#[derive(Clone, Debug)]
+pub struct QueueWindow {
+    /// The queue's name without the `gpu-` prefix (`gfx`, `acb0x50`).
+    pub queue: String,
+    pub counts: Counts,
+    pub skips: Skips,
+}
+
+/// What a window closed with.
+#[derive(Clone, Debug, Default)]
+pub struct WindowEnd {
+    pub label: String,
+    pub epoch: u64,
+    pub intervals: usize,
+    /// The graphics queue's flips over the window.
+    pub flips: u64,
+    pub queues: Vec<QueueWindow>,
+    /// Stops met in the window: (queue, name).
+    pub stops: Vec<(String, String)>,
+}
+
+/// The NFRAME rows of a window, in order: READ per queue (graphics first), SKIP per name, STOP per
+/// stop, WINDOW. Append-only token order:
+///
+/// `NFRAME READ queue=<name> packets= draws= dispatches= indirect_draws= indirect_dispatches=
+/// copies= fills= labels= waits= flips= submits= ms_per_flip=` then the appended tokens
+/// `wait_ms= draw_index_2= draw_index_auto= draw_index_offset_2= draw_multi_auto= draw_indirect=
+/// draw_index_indirect= draw_indirect_multi= draw_index_indirect_multi= draw_multi_instanced=
+/// release_mem= eop_interrupts= timestamps= write_data= copy_data= dma_data= events= display_waits=`
+///
+/// `NFRAME SKIP name=<refusal> count=` (one row per name, CUMULATIVE since the readers started, all
+/// queues added), `NFRAME STOP name=<name> queue=<queue>` (only an unreadable stream),
+/// `NFRAME WINDOW flips= unknown_ops=` (exactly one, at window close; `unknown_ops` is cumulative, the
+/// sum of the `unknown_op_*` and `unknown_private_op_*` SKIP counts) then the appended
+/// `skips= stops= label= epoch= intervals=`. The READ counts are WINDOW totals.
+///
+/// `ms_per_flip`: the queue's reader CPU time over the window (the walk without the time spent
+/// waiting), in ms, divided by the graphics queue's flips of the window.
+pub fn render_rows(end: &WindowEnd) -> Vec<String> {
+    let mut rows = Vec::new();
+    let mut queues: Vec<&QueueWindow> = end.queues.iter().collect();
+    queues.sort_by_key(|q| (q.queue != "gfx", q.queue.clone()));
+    let mut skips: BTreeMap<String, u64> = BTreeMap::new();
+    let mut unknown_ops = 0;
+    for q in &queues {
+        let c = &q.counts;
+        let busy = c.busy_ns as f64 / 1e6;
+        let ms_per_flip = if end.flips == 0 { 0.0 } else { busy / end.flips as f64 };
+        rows.push(format!(
+            "NFRAME READ queue={} packets={} draws={} dispatches={} indirect_draws={} indirect_dispatches={} copies={} fills={} labels={} waits={} flips={} submits={} ms_per_flip={:.3} wait_ms={:.3} draw_index_2={} draw_index_auto={} draw_index_offset_2={} draw_multi_auto={} draw_indirect={} draw_index_indirect={} draw_indirect_multi={} draw_index_indirect_multi={} draw_multi_instanced={} release_mem={} eop_interrupts={} timestamps={} write_data={} copy_data={} dma_data={} events={} display_waits={}",
+            q.queue, c.packets, c.draws, c.dispatches, c.indirect_draws, c.indirect_dispatches, c.copies, c.fills, c.labels, c.waits, c.flips, c.submits,
+            ms_per_flip, c.wait_ns as f64 / 1e6, c.draw_index_2, c.draw_index_auto, c.draw_index_offset_2, c.draw_multi_auto, c.draw_indirect, c.draw_index_indirect,
+            c.draw_indirect_multi, c.draw_index_indirect_multi, c.draw_multi_instanced, c.release_mem, c.eop_interrupts, c.timestamps, c.write_data, c.copy_data, c.dma_data,
+            c.events, c.display_waits,
+        ));
+        q.skips.add_into(&mut skips);
+        unknown_ops += q.skips.unknown_ops();
+    }
+    for (n, c) in &skips {
+        rows.push(format!("NFRAME SKIP name={n} count={c}"));
+    }
+    for (queue, n) in &end.stops {
+        rows.push(format!("NFRAME STOP name={n} queue={queue}"));
+    }
+    rows.push(format!(
+        "NFRAME WINDOW flips={} unknown_ops={} skips={} stops={} label={} epoch={} intervals={}",
+        end.flips, unknown_ops, skips.values().sum::<u64>(), end.stops.len(), end.label, end.epoch, end.intervals
+    ));
+    rows
+}
+
+// ---------------------------------------------------------------------------------------------
+// The registry: what each reader published, and the armed window (reuses the NPASS arm)
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Default)]
+struct Slot {
+    name: String,
+    counts: Counts,
+    skips: Skips,
+}
+
+struct OpenWindow {
+    epoch: u64,
+    label: &'static str,
+    intervals: usize,
+    base: Vec<Slot>,
+    stops: Vec<(String, String)>,
+}
+
+#[derive(Default)]
+struct Registry {
+    slots: Vec<Slot>,
+    window: Option<OpenWindow>,
+    /// The last epoch a window was reported for (an armed window reports once).
+    reported: u64,
+}
+
+static REGISTRY: parking_lot::Mutex<Registry> = parking_lot::Mutex::new(Registry { slots: Vec::new(), window: None, reported: 0 });
+
+/// The armed NPASS window, if any: its epoch, label and length in flips. The NPASS machinery is
+/// reused as it is (`npass arm <label> <8|32|128>` in the area config); this module counts its own
+/// flips, as the old command processor's flip accounting does not run here.
+fn armed() -> Option<(u64, &'static str, usize)> {
+    super::native_pass::report::armed_window()
+}
+
+fn short(name: &str) -> &str {
+    name.strip_prefix("gpu-").unwrap_or(name)
+}
+
+fn slot_of<'a>(slots: &'a mut Vec<Slot>, name: &str) -> &'a mut Slot {
+    if let Some(i) = slots.iter().position(|s| s.name == name) {
+        return &mut slots[i];
+    }
+    slots.push(Slot { name: name.to_string(), ..Default::default() });
+    slots.last_mut().unwrap()
+}
+
+/// Publishes a reader's totals and drains its stops; opens or closes the armed window around it.
+/// `begin`: called before a submission runs (a window armed since opens at this boundary, with the
+/// reader's counts as they are now); else after it (a window that reached its flips, or ended, is
+/// reported).
+fn window_step(reader: &mut Reader, begin: bool) {
+    let armed = super::native_pass::report::armed_epoch();
+    let info = (armed != 0).then(|| armed_window_info(armed)).flatten();
+    let (rows, stop_rows) = window_rows(reader, begin, armed, info);
+    for row in rows {
+        crate::info!("{row}");
+    }
+    for row in stop_rows {
+        crate::error!("{row}");
+    }
+}
+
+/// The window machine behind `window_step`, with the armed window passed in: (the window's closing rows,
+/// STOP rows met outside a window). `armed` is the armed epoch (0 none), `info` its epoch, label and length.
+fn window_rows(reader: &mut Reader, begin: bool, armed: u64, info: Option<(u64, &'static str, usize)>) -> (Vec<String>, Vec<String>) {
+    let mut stop_rows = Vec::new();
+    let mut ended: Option<WindowEnd> = None;
+    {
+        let mut g = REGISTRY.lock();
+        let reg = &mut *g;
+        {
+            let s = slot_of(&mut reg.slots, short(&reader.name));
+            s.counts = reader.counts;
+            s.skips = reader.skips.clone();
+        }
+        for stop in reader.stops.drain(..) {
+            let q = short(&reader.name).to_string();
+            match reg.window.as_mut() {
+                Some(w) => w.stops.push((q, stop.to_string())),
+                None => stop_rows.push(format!("NFRAME STOP name={stop} queue={q}")),
+            }
+        }
+        if begin && armed != 0 && reg.window.is_none() && reg.reported != armed {
+            if let Some((epoch, label, intervals)) = info {
+                let base = reg.slots.clone();
+                trace::arm(true);
+                reg.window = Some(OpenWindow { epoch, label, intervals, base, stops: Vec::new() });
+            }
+        }
+        let close = reg.window.as_ref().is_some_and(|w| {
+            // A stop closes the window at once: the stream is not readable and the boot may never reach its flips.
+            !w.stops.is_empty() || armed != w.epoch || (!begin && window_flips(&reg.slots, &w.base) >= w.intervals as u64)
+        });
+        if close {
+            if let Some(w) = reg.window.take() {
+                reg.reported = w.epoch;
+                trace::arm(false);
+                ended = Some(close_window(&reg.slots, w));
+            }
+        }
+    }
+    (ended.map(|end| render_rows(&end)).unwrap_or_default(), stop_rows)
+}
+
+fn armed_window_info(armed_epoch: u64) -> Option<(u64, &'static str, usize)> {
+    armed().filter(|w| w.0 == armed_epoch)
+}
+
+fn window_flips(slots: &[Slot], base: &[Slot]) -> u64 {
+    let now = slots.iter().find(|s| s.name == "gfx").map_or(0, |s| s.counts.flips);
+    let then = base.iter().find(|s| s.name == "gfx").map_or(0, |s| s.counts.flips);
+    now.saturating_sub(then)
+}
+
+fn close_window(slots: &[Slot], w: OpenWindow) -> WindowEnd {
+    let flips = window_flips(slots, &w.base);
+    let queues = slots
+        .iter()
+        .map(|s| {
+            let b = w.base.iter().find(|b| b.name == s.name);
+            QueueWindow {
+                queue: s.name.clone(),
+                counts: s.counts.since(&b.map(|b| b.counts).unwrap_or_default()),
+                // Cumulative since the reader started: the counted list is the whole boot's.
+                skips: s.skips.clone(),
+            }
+        })
+        .collect();
+    WindowEnd { label: w.label.to_string(), epoch: w.epoch, intervals: w.intervals, flips, queues, stops: w.stops }
+}
+
+/// Test hook: forget every published queue and window.
+#[cfg(test)]
+pub(crate) fn reset_registry() {
+    *REGISTRY.lock() = Registry::default();
+}
+
+// ---------------------------------------------------------------------------------------------
+// The worker (the selector's one call site in gpu/mod.rs)
+// ---------------------------------------------------------------------------------------------
+
+static LABELS: OnceLock<Arc<LabelBook>> = OnceLock::new();
+static WORKERS: AtomicBool = AtomicBool::new(false);
+
+/// True once any native reader worker started in this process.
+pub fn workers_started() -> bool {
+    WORKERS.load(Ordering::Relaxed)
+}
+
+/// The title's submission, native: the whole intake of `gpu::submit` in a native boot. Numbers the
+/// submission, queues it for the queue's reader and wakes it. No old-core preparation, no backpressure
+/// (the old `DS_SUBMIT_THROTTLE` is a diagnostic that is off by default), no observer records.
+pub(super) fn intake(queue_id: u32, buffers: Vec<(u64, u32)>) {
+    if buffers.is_empty() {
+        return;
+    }
+    enqueue(super::queue(queue_id), buffers);
+}
+
+/// Numbers and queues one submission; None for an empty one.
+fn enqueue(q: &super::Queue, buffers: Vec<(u64, u32)>) -> Option<u64> {
+    if buffers.is_empty() {
+        return None;
+    }
+    let mut g = q.pending.lock();
+    let index = q.submitted.fetch_add(1, Ordering::SeqCst) + 1;
+    g.push_back(super::Submission {
+        bufs: buffers,
+        hashes: Vec::new(),
+        copies: Vec::new(),
+        at: std::time::Instant::now(),
+        ctl: None,
+        index,
+        observed: None,
+        native: None,
+        packet: Default::default(),
+        snap: None,
+    });
+    drop(g);
+    q.cv.notify_one();
+    Some(index)
+}
+
+/// The queue's command processor, native: takes the title's submissions in order and walks them.
+pub(super) fn worker(q: &'static super::Queue, name: &str) {
+    crate::log::set_thread_name(name);
+    start_present();
+    q.tid.store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }, Ordering::Relaxed);
+    crate::exception::arm_watch_current_thread(false);
+    WORKERS.store(true, Ordering::Relaxed);
+    if q.id == super::GFX {
+        super::prio::set_main();
+    } else {
+        super::prio::set_compute(q.id);
+    }
+    let mut reader = Reader::new(name, q.id, q.id != super::GFX, Arc::new(LiveHost::new()), LABELS.get_or_init(Default::default).clone());
+    reader.wait_flag = Some(&q.cp_waiting);
+    reader.trace = trace::global();
+    loop {
+        super::prio::apply();
+        let batch = {
+            let mut g = q.pending.lock();
+            loop {
+                if let Some(b) = g.pop_front() {
+                    break b;
+                }
+                q.cv.wait(&mut g);
+            }
+        };
+        if batch.ctl.is_none() {
+            window_step(&mut reader, true);
+            reader.run_submission(&batch.bufs);
+            window_step(&mut reader, false);
+        }
+        // (A replay control entry has nothing to do here: no GPU work to complete, no state to keep.)
+        drop(batch);
+        let _g = q.pending.lock();
+        q.done.fetch_add(1, Ordering::SeqCst);
+        q.done_cv.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests;

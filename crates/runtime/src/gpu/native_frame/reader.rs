@@ -1,0 +1,531 @@
+//! The native reader: walks one game queue's command buffers.
+//!
+//! Copied from the old command processor's decode core (`Cp::run_body`, `packet`, `packet_body`,
+//! `set_range`, `load_pairs`, `private`; cp.rs:10040-12785) and stripped of everything that ran on
+//! the old executor or planned parallel runs: the parallel-run planner, the scout, held runs and
+//! stretches past a wait, core2, the whole Spot pass, the frame and native-pass hooks, the copy
+//! cache and fe2 calls, captures and census counters. What is kept is the walk itself: packet
+//! headers, the payload fetch, indirect-buffer chains and nesting, the register file, and the packet
+//! semantics. Draws and dispatches are decoded and counted (by form), not run, and their indirect
+//! arguments are not read (the GPU writes them, and no GPU work runs: no unproven read).
+
+use super::effects::{Host, LabelBook, addr64, compare};
+use super::regs::{REG_VGT_INDEX_TYPE, Regs, Space};
+use super::trace::TraceWriter;
+use super::{Counts, FlipSink, Skips, name};
+use crate::hle::libs::agc_cmd::{DS_MAGIC, op, pop};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::time::Instant;
+
+/// Command buffers up to this size are copied when the walk starts (as the hardware's prefetch
+/// would have fetched them); larger ones are read as they execute (titles patch large frame
+/// buffers until the GPU reaches the patched packets).
+pub const FETCH_DWORDS: u32 = 512;
+/// Payload dwords of each packet of a larger buffer copied when the walk reaches the packet.
+pub const PACKET_FETCH: usize = 32;
+/// A packet may reach this far past its buffer's end (padding and long trailing packets).
+const OVERRUN_DWORDS: u64 = 0x4000;
+/// Indirect-buffer nesting limit.
+const MAX_DEPTH: u32 = 8;
+
+/// What a packet leaves the walk to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flow {
+    Next,
+    /// Skip this many dwords after the packet (COND_EXEC).
+    Skip(u32),
+    /// Go on in this buffer (address, dwords): a chained indirect buffer.
+    Chain(u64, u32),
+    /// End this buffer's walk (shutdown, a wait ended by it).
+    Stop,
+}
+
+/// SET_PREDICATION state (as Agc encodes it).
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Pred {
+    pub op: u32,
+}
+
+/// A command buffer as the walk reads it: small buffers copied, larger ones read from memory.
+#[derive(Clone)]
+struct Fetched {
+    base: u64,
+    words: Vec<u32>,
+}
+
+impl Fetched {
+    /// `whole`: copy any size (a traced window).
+    fn new(host: &dyn Host, base: u64, size: u32, whole: bool) -> Fetched {
+        let n = size as usize;
+        let copy = size > 0 && (size <= FETCH_DWORDS || whole) && host.valid(base, 4 * n as u64);
+        let words = if copy { (0..n as u64).map(|i| host.rd32(base + 4 * i)).collect() } else { Vec::new() };
+        Fetched { base, words }
+    }
+
+    /// The packets the CPU streams behind a REWIND: read live.
+    fn live(base: u64) -> Fetched {
+        Fetched { base, words: Vec::new() }
+    }
+
+    /// The dword at `a`: fetched, or live memory past the fetched range.
+    #[inline]
+    fn rd(&self, host: &dyn Host, a: u64) -> u32 {
+        if a >= self.base {
+            if let Some(&w) = self.words.get(((a - self.base) / 4) as usize) {
+                return w;
+            }
+        }
+        host.rd32(a)
+    }
+}
+
+pub struct Reader {
+    pub name: String,
+    pub queue: u32,
+    pub compute: bool,
+    pub(super) host: Arc<dyn Host>,
+    pub(super) book: Arc<LabelBook>,
+    pub regs: Regs,
+    pub counts: Counts,
+    pub skips: Skips,
+    /// Stops met and not yet published (the stream could not be read).
+    pub stops: Vec<&'static str>,
+    /// RELEASE_MEM packets by DATA_SEL and INT_SEL (8 x 8).
+    pub release_kinds: [u64; 64],
+    /// Set while a wait polls (submitters must not wait for this queue then).
+    pub wait_flag: Option<&'static AtomicBool>,
+    pub trace: Option<Arc<TraceWriter>>,
+    /// Overrides the process's flip consumer (tests).
+    pub sink: Option<Arc<dyn FlipSink>>,
+    pub(super) index_base: u64,
+    pub(super) index_count: u32,
+    pub(super) num_instances: u32,
+    pub(super) draw_indirect_base: u64,
+    pub(super) dispatch_indirect_base: u64,
+    pub(super) pred: Option<Pred>,
+    ctx_stack: Vec<super::regs::ContextState>,
+    pub(super) markers: u32,
+    depth: u32,
+    /// The packet being executed.
+    pub(super) cur_packet: u64,
+    /// Waiting time inside the current top-level walk (ns): taken out of the reader's CPU time.
+    pub(super) in_wait_ns: u64,
+    /// A stop ended this walk: every enclosing buffer ends too.
+    abandon: bool,
+}
+
+impl Reader {
+    pub fn new(name: &str, queue: u32, compute: bool, host: Arc<dyn Host>, book: Arc<LabelBook>) -> Reader {
+        Reader {
+            name: name.to_string(),
+            queue,
+            compute,
+            host,
+            book,
+            regs: Regs::new(),
+            counts: Counts::default(),
+            skips: Skips::default(),
+            stops: Vec::new(),
+            release_kinds: [0; 64],
+            wait_flag: None,
+            trace: None,
+            sink: None,
+            index_base: 0,
+            index_count: 0,
+            num_instances: 1,
+            draw_indirect_base: 0,
+            dispatch_indirect_base: 0,
+            pred: None,
+            ctx_stack: Vec::new(),
+            markers: 0,
+            depth: 0,
+            cur_packet: 0,
+            in_wait_ns: 0,
+            abandon: false,
+        }
+    }
+
+    pub fn reg(&self, space: Space, index: u32) -> u32 {
+        self.regs.get(space, index)
+    }
+
+    /// One title submission: its command buffers, in order.
+    pub fn run_submission(&mut self, bufs: &[(u64, u32)]) {
+        self.counts.submits += 1;
+        if let Some(t) = self.trace.as_ref().filter(|t| t.active()) {
+            t.record(self.queue, super::trace::KIND_SUBMISSION_START, self.counts.submits, &[]);
+        }
+        for &(addr, size) in bufs {
+            self.run(addr, size);
+        }
+    }
+
+    /// Walks one command buffer (`size` dwords at `addr`); the reader's CPU time (without the
+    /// time it waited) is added to `counts.busy_ns`.
+    pub fn run(&mut self, addr: u64, size: u32) {
+        let t = Instant::now();
+        self.in_wait_ns = 0;
+        self.abandon = false;
+        self.walk(addr, size, 0);
+        let wall = t.elapsed().as_nanos() as u64;
+        self.counts.busy_ns += wall.saturating_sub(self.in_wait_ns);
+    }
+
+    fn stop(&mut self, why: &'static str, at: u64) {
+        if !self.stops.contains(&why) {
+            self.stops.push(why);
+        }
+        crate::error!("native_frame[{}]: stream not readable at {at:#x}: {why}", self.name);
+        self.abandon = true;
+    }
+
+    /// A buffer reached through an indirect-buffer packet or a branch.
+    fn nested(&mut self, base: u64, size: u32, at: u64) {
+        if size == 0 {
+            return;
+        }
+        if self.depth > MAX_DEPTH {
+            self.stop(name::STOP_INDIRECT_DEPTH, at);
+            return;
+        }
+        self.walk(base, size, 1);
+    }
+
+    /// `kind`: 0 a title submission's buffer, 1 an indirect buffer (the trace's record kinds).
+    fn walk(&mut self, addr: u64, size: u32, kind: u32) {
+        if size == 0 {
+            return;
+        }
+        if !self.host.mapped(addr, 4 * size as u64) {
+            self.stop(if kind == 0 { name::STOP_BUFFER_UNREADABLE } else { name::STOP_INDIRECT_UNREADABLE }, addr);
+            return;
+        }
+        self.depth += 1;
+        let host = self.host.clone();
+        let tracing = self.trace.as_ref().is_some_and(|t| t.active());
+        let mut cur = addr;
+        let mut end = addr + 4 * size as u64;
+        let mut f = Fetched::new(&*host, addr, size, tracing);
+        // The trace's copy of the buffer (a REWIND moves the walk to live memory; the copy stays).
+        let mut rec = tracing.then(|| f.clone());
+        let mut rec_kind = kind;
+        let mut extent = end;
+        // Buffers left behind by a chain, written to the trace when this walk ends (children first).
+        let mut left: Vec<(Fetched, u32, u64)> = Vec::new();
+        loop {
+            if cur >= end || self.abandon || host.shutting_down() {
+                break;
+            }
+            if !host.valid(cur, 4) {
+                self.stop(name::STOP_POINTER_OUTSIDE_MEMORY, cur);
+                break;
+            }
+            let h = f.rd(&*host, cur);
+            match h >> 30 {
+                3 => {}
+                // A type-2 filler: one dword.
+                2 => {
+                    cur += 4;
+                    continue;
+                }
+                // Type 0: a base register and (count + 1) values; skipped by name.
+                0 => {
+                    let n = ((h >> 16) & 0x3FFF) as u64 + 1;
+                    self.skips.note(name::TYPE0_PACKET);
+                    cur += 4 * (n + 1);
+                    continue;
+                }
+                // Type 1 has no known length: the stream cannot be followed.
+                _ => {
+                    self.stop(name::STOP_BAD_HEADER, cur);
+                    break;
+                }
+            }
+            let count = (h >> 16) & 0x3FFF;
+            let opcode = (h >> 8) & 0xFF;
+            if count == 0x3FFF {
+                // A header-only NOP.
+                cur += 4;
+                continue;
+            }
+            let n = count as u64 + 1; // payload dwords
+            let next = cur + 4 * (n + 1);
+            if next > end + 4 * OVERRUN_DWORDS || !host.valid(cur, 4 * (n + 1)) {
+                self.stop(name::STOP_PACKET_OVERRUN, cur);
+                break;
+            }
+            extent = extent.max(next);
+            self.counts.packets += 1;
+            self.cur_packet = cur;
+            // The packet as the CP fetches it on reaching it, before it executes: handlers that
+            // wait read their arguments as fetched, not as the title rewrote the buffer meanwhile.
+            let mut pk = [0u32; PACKET_FETCH];
+            let fetched = if f.words.is_empty() { (n as usize).min(PACKET_FETCH) } else { 0 };
+            for (i, w) in pk.iter_mut().enumerate().take(fetched) {
+                *w = host.rd32(cur + 4 * (1 + i as u64));
+            }
+            let at = cur;
+            let flow = {
+                let p = |i: u64| if (i as usize) < fetched { pk[i as usize] } else { f.rd(&*host, at + 4 * (1 + i)) };
+                self.packet(opcode, h, at, n, &p)
+            };
+            if opcode == op::REWIND && !self.abandon {
+                // The CPU streams packets behind a REWIND: read them live.
+                f = Fetched::live(next);
+            }
+            match flow {
+                Flow::Next => cur = next,
+                Flow::Skip(d) => cur = next + 4 * d as u64,
+                Flow::Chain(a, s) => {
+                    if !host.mapped(a, 4 * s as u64) {
+                        self.stop(name::STOP_INDIRECT_UNREADABLE, a);
+                        break;
+                    }
+                    if let Some(r) = rec.take() {
+                        left.push((r, rec_kind, extent));
+                    }
+                    cur = a;
+                    end = a + 4 * s as u64;
+                    extent = end;
+                    f = Fetched::new(&*host, a, s, tracing);
+                    rec = tracing.then(|| f.clone());
+                    rec_kind = 1;
+                }
+                Flow::Stop => break,
+            }
+        }
+        if let Some(r) = rec.take() {
+            left.push((r, rec_kind, extent));
+        }
+        // The submission's own buffer last: a replay applies the indirect buffers it reaches first.
+        left.sort_by_key(|l| l.1 == 0);
+        for (r, k, e) in &left {
+            self.record(r, *k, *e, &*host);
+        }
+        self.depth -= 1;
+    }
+
+    /// Writes the buffer's words (and what the walk read past its end) to the trace.
+    fn record(&self, f: &Fetched, kind: u32, extent: u64, host: &dyn Host) {
+        let Some(t) = self.trace.as_ref().filter(|t| t.active()) else { return };
+        let dwords = ((extent.saturating_sub(f.base) / 4) as usize).max(f.words.len());
+        if dwords == 0 || !host.valid(f.base, 4 * dwords as u64) {
+            return;
+        }
+        let words: Vec<u32> = (0..dwords as u64).map(|i| f.rd(host, f.base + 4 * i)).collect();
+        t.record(self.queue, kind, f.base, &words);
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Packets
+    // -----------------------------------------------------------------------------------------
+
+    fn packet(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32) -> Flow {
+        match opcode {
+            op::NOP => {
+                if n >= 2 && p(0) == DS_MAGIC {
+                    let operation = p(1);
+                    return self.private(operation, at, n - 2, &|i| p(2 + i));
+                }
+            }
+            op::SET_CONTEXT_REG | op::SET_CONTEXT_REG_INDEX => self.set_range(Space::Ctx, p(0) & 0xFFFF, n, p),
+            op::SET_SH_REG | op::SET_SH_REG_INDEX => self.set_range(Space::Sh, p(0) & 0xFFFF, n, p),
+            op::SET_UCONFIG_REG | op::SET_UCONFIG_REG_INDEX => self.set_range(Space::Uc, p(0) & 0xFFFF, n, p),
+            op::SET_CONFIG_REG => self.skips.note(name::SET_CONFIG_REG),
+            op::SET_SH_REG_OFFSET => self.skips.note(name::SET_SH_REG_OFFSET),
+            op::LOAD_CONTEXT_REG_INDEX => self.load_pairs(Space::Ctx, addr64(p(0), p(1)), p(2)),
+            op::LOAD_SH_REG_INDEX => self.load_pairs(Space::Sh, addr64(p(0), p(1)), p(2)),
+            op::LOAD_UCONFIG_REG => self.load_pairs(Space::Uc, addr64(p(0), p(1)), p(2)),
+            op::CLEAR_STATE => self.regs.clear_context(),
+            op::CONTEXT_CONTROL | op::PFP_SYNC_ME => {}
+            // Partial flushes, cache actions and acquires order GPU work; none runs here.
+            op::EVENT_WRITE | op::ACQUIRE_MEM => self.counts.events += 1,
+            op::INDEX_TYPE => {
+                self.regs.set(Space::Uc, REG_VGT_INDEX_TYPE, p(0));
+            }
+            op::INDEX_BASE => self.index_base = addr64(p(0), p(1)),
+            op::INDEX_BUFFER_SIZE => self.index_count = p(0),
+            op::NUM_INSTANCES => self.num_instances = p(0).max(1),
+            op::SET_BASE => {
+                let base = addr64(p(1), p(2));
+                if p(0) == 2 {
+                    self.dispatch_indirect_base = base;
+                } else {
+                    self.draw_indirect_base = base;
+                }
+            }
+            op::SET_PREDICATION => {
+                let pop = (p(0) >> 16) & 7;
+                self.pred = (pop != 0).then_some(Pred { op: pop });
+            }
+            op::DRAW_INDEX_2 | op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT
+            | op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDEX_MULTI_AUTO => self.draw(opcode, h),
+            op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT => self.dispatch(opcode, h),
+            op::WRITE_DATA => self.write_data(n, p),
+            op::COPY_DATA => self.copy_data(p),
+            op::DMA_DATA => self.dma_data(p),
+            op::RELEASE_MEM => self.release_mem(p),
+            op::WAIT_REG_MEM => return self.wait_reg_mem(p(0), addr64(p(1), p(2)), false, p(3) as u64, p(4) as u64),
+            op::WAIT_REG_MEM64 => return self.wait_reg_mem(p(0), addr64(p(1), p(2)), true, addr64(p(3), p(4)), addr64(p(5), p(6))),
+            op::COND_EXEC => {
+                // The word at the address is zero: skip the next `skip` dwords.
+                let a = addr64(p(0), p(1));
+                let skip = p(3) & 0x3FFF;
+                if !self.host.mapped(a, 4) {
+                    self.skips.note(name::COND_EXEC_UNREADABLE);
+                } else if self.host.rd32(a) == 0 {
+                    return Flow::Skip(skip);
+                }
+            }
+            op::INDIRECT_BUFFER => {
+                let a = addr64(p(0) & !3, p(1));
+                let c = p(2);
+                let size = c & 0xF_FFFF;
+                if c & (1 << 20) != 0 {
+                    return Flow::Chain(a, size);
+                }
+                self.nested(a, size, at);
+            }
+            op::REWIND => {
+                // The parser stalls until the CPU marks the packet valid.
+                if p(0) & (1 << 31) == 0 && !self.wait_rewind_valid(at) {
+                    self.stop(name::STOP_REWIND_NEVER_VALID, at);
+                    return Flow::Stop;
+                }
+            }
+            _ => self.skips.note_detail(name::UNKNOWN_OP_PREFIX, opcode),
+        }
+        Flow::Next
+    }
+
+    /// A draw packet: counted by form. The indirect forms' argument records are not read (the GPU
+    /// writes them, and no GPU work runs).
+    ///
+    /// The draw count rule is the old core's `NPASS WINDOW decoded_draws` (`cp::DRAWS`, cp.rs:11006 and
+    /// :12765): ONE per draw packet, whatever its form. A multi-draw packet (DRAW_INDIRECT_MULTI,
+    /// DRAW_INDEX_INDIRECT_MULTI) is one decoded draw, not its expansion: the expansion
+    /// (`cp::MDI_DRAWS`, a separate figure of the old `gpu totals` line) needs the argument records and
+    /// the count word, which only GPU work writes, so no proven number of it exists here. The private
+    /// multi-instanced draw counts one too. Dispatches likewise (`cp::DISPATCHES`).
+    fn draw(&mut self, opcode: u32, h: u32) {
+        let c = &mut self.counts;
+        c.draws += 1;
+        match opcode {
+            op::DRAW_INDEX_2 => c.draw_index_2 += 1,
+            op::DRAW_INDEX_AUTO => c.draw_index_auto += 1,
+            op::DRAW_INDEX_OFFSET_2 => c.draw_index_offset_2 += 1,
+            op::DRAW_INDEX_MULTI_AUTO => c.draw_multi_auto += 1,
+            op::DRAW_INDIRECT => {
+                c.draw_indirect += 1;
+                c.indirect_draws += 1;
+            }
+            op::DRAW_INDEX_INDIRECT => {
+                c.draw_index_indirect += 1;
+                c.indirect_draws += 1;
+            }
+            op::DRAW_INDIRECT_MULTI => {
+                c.draw_indirect_multi += 1;
+                c.indirect_draws += 1;
+            }
+            op::DRAW_INDEX_INDIRECT_MULTI => {
+                c.draw_index_indirect_multi += 1;
+                c.indirect_draws += 1;
+            }
+            _ => {}
+        }
+        if h & 1 != 0 && self.pred.is_some() {
+            self.skips.note(name::PREDICATION_NOT_APPLIED);
+        }
+    }
+
+    fn dispatch(&mut self, opcode: u32, h: u32) {
+        self.counts.dispatches += 1;
+        if opcode == op::DISPATCH_INDIRECT {
+            self.counts.indirect_dispatches += 1;
+        }
+        if h & 1 != 0 && self.pred.is_some() {
+            self.skips.note(name::PREDICATION_NOT_APPLIED);
+        }
+    }
+
+    fn set_range(&mut self, space: Space, first: u32, n: u64, p: &dyn Fn(u64) -> u32) {
+        for i in 1..n {
+            self.regs.set(space, first + (i - 1) as u32, p(i));
+        }
+    }
+
+    /// Our indirect register packets: memory holds `n` {offset, value} pairs.
+    fn load_pairs(&mut self, space: Space, a: u64, n: u32) {
+        if n == 0 {
+            return;
+        }
+        if !self.host.mapped(a, 8 * n as u64) {
+            self.skips.note(name::LOAD_PAIRS_UNREADABLE);
+            return;
+        }
+        for i in 0..n as u64 {
+            let o = self.host.rd32(a + 8 * i);
+            let v = self.host.rd32(a + 8 * i + 4);
+            self.regs.set(space, o & 0xFFFF, v);
+        }
+    }
+
+    /// The private packets (`[NOP header, DS_MAGIC, op, args...]`).
+    fn private(&mut self, operation: u32, at: u64, n: u64, a: &dyn Fn(u64) -> u32) -> Flow {
+        match operation {
+            pop::FLIP => self.flip(n, a),
+            pop::WAIT_SAFE_FOR_RENDERING => return self.wait_safe_for_rendering(a(0) as i32, a(1) as i32),
+            pop::WORKLOADS_ACTIVE | pop::WORKLOAD_COMPLETE => {}
+            // Hardware LOD statistics: the title reads the counters later; none are measured here.
+            pop::LOD_STATS => {
+                if addr64(a(0), a(1)) != 0 {
+                    self.skips.note(name::LOD_STATS_NOT_WRITTEN);
+                }
+            }
+            pop::CONTEXT_STATE => match a(0) {
+                0 => self.regs.clear_context(),
+                1 => self.ctx_stack.push(self.regs.save_context()),
+                2 => match self.ctx_stack.pop() {
+                    Some(c) => self.regs.restore_context(c),
+                    None => self.skips.note(name::CONTEXT_POP_EMPTY),
+                },
+                3 => {
+                    self.ctx_stack.push(self.regs.save_context());
+                    self.regs.clear_context();
+                }
+                other => self.skips.note_detail(name::CONTEXT_OP_UNKNOWN, other),
+            },
+            pop::ACB_RESET => self.regs.clear_sh(),
+            pop::PUSH_MARKER | pop::SET_MARKER => {
+                if operation == pop::PUSH_MARKER {
+                    self.markers += 1;
+                }
+            }
+            pop::POP_MARKER => self.markers = self.markers.saturating_sub(1),
+            pop::BRANCH => {
+                let ctl = a(0);
+                let cmp = addr64(a(1), a(2));
+                let mask = addr64(a(3), a(4));
+                let reference = addr64(a(5), a(6));
+                let readable = self.host.mapped(cmp, 8);
+                if !readable {
+                    self.skips.note(name::BRANCH_CONDITION_UNREADABLE);
+                }
+                let pass = readable && compare((ctl >> 8) & 7, self.host.rd64(cmp) & mask, reference & mask);
+                let (lo, hi, s) = if pass { (a(7), a(8), a(9)) } else { (a(10), a(11), a(12)) };
+                let target = addr64(lo, hi);
+                let size = s & 0xF_FFFF;
+                if target != 0 && size != 0 {
+                    self.nested(target, size, at);
+                }
+            }
+            pop::DRAW_INDEX_MULTI_INSTANCED => {
+                self.counts.draws += 1;
+                self.counts.draw_multi_instanced += 1;
+            }
+            other => self.skips.note_detail(name::UNKNOWN_PRIVATE_PREFIX, other),
+        }
+        Flow::Next
+    }
+}

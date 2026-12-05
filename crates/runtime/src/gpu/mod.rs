@@ -10,6 +10,7 @@
 pub mod capture;
 pub mod core2;
 pub mod cp;
+pub(crate) mod native_frame;
 pub mod desc;
 pub mod emucheck;
 pub mod drawring;
@@ -4286,7 +4287,7 @@ fn queue(id: u32) -> &'static Queue {
     qs.push(q);
     let name = if id == GFX { "gpu-gfx".to_string() } else { format!("gpu-acb{id:#x}") };
     crate::info!("gpu: {name} command processor started");
-    crate::thread::spawn_host(&name.clone(), 8 << 20, Box::new(move || worker(q, &name))).expect("gpu queue thread");
+    crate::thread::spawn_host(&name.clone(), 8 << 20, Box::new(move || if native_frame::selected() { native_frame::worker(q, &name) } else { worker(q, &name) })).expect("gpu queue thread");
     q
 }
 
@@ -4798,6 +4799,12 @@ pub(crate) fn submit(queue_id: u32, buffers: Vec<(u64, u32)>, observed: Option<o
     order_attempt: Option<native_pass::order::Attempt>, call: native_pass::clip::stamp::GameCall,
 ) {
     crate::engine::on_submit();
+    // Native frame (`DS_NATIVE_FRAME=1`): the native reader's own intake. None of the old core's preparation below
+    // (fe3 probe, native_pass packet, span, clip stamp, handover, scout, replay hold) runs in a native boot.
+    if native_frame::selected() {
+        native_frame::intake(queue_id, buffers);
+        return;
+    }
     if buffers.is_empty() {
         if let Some((info, stamp)) = observed.and_then(|info| Some((info, obs::SubmitStamp::capture(obs::U)?))) {
             obs::lower::submit_rows(queue_id, obs::U, info, &stamp);

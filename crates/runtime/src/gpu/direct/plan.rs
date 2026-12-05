@@ -7,7 +7,7 @@
 use super::bindings::{MAX_PTRS, MAX_READS, ResourceKind, ResourceWriteBits, SgprWord, Word, read_count};
 use super::super::readers::PacketHeader;
 use super::part::{GS_USER_DATA, Refusal};
-use super::store::kinds::StoreKinds;
+use super::store::kinds::{self, StoreKinds};
 use super::store::recipe::{self, RecipeOp, RecipeRow};
 use rdna::translate::{self as tr, Spec};
 
@@ -458,6 +458,59 @@ pub(in crate::gpu::native_pass) fn lower(
     Ok(Lowered { vertex, pixel, writes_resource, writes })
 }
 
+/// Whether a buffer or image store or atomic of a stage may take a descriptor word from a
+/// definition that is not proven (C2S.p3a.25, the 7B contract): a written resource with a word of
+/// unknown provenance in rdna's own analysis, or a word that an SMEM instruction other than a sized
+/// load can overwrite (s_memtime, s_memrealtime, an atomic that returns, a name the decoder does
+/// not know). The analysis keeps a register's old provenance across those (analysis.rs, the SMEM
+/// arm returns before it sets the destination), so they are checked here, flow-insensitively:
+/// the check can only answer "untracked" more often than the truth, never less. A program that
+/// does not decode answers yes. Runs once per stage at store load, and only for a stage whose
+/// saved kinds have a bound store; never per draw.
+pub(in crate::gpu::native_pass) fn untracked_descriptor_words(code: &[u32], spec: &Spec) -> bool {
+    use rdna::analysis::Prov;
+    use rdna::Enc;
+    let Ok(insts) = rdna::decode_program(code) else { return true };
+    let plan = rdna::analysis::analyze(&insts, spec.user_sgprs, spec.user_base);
+    if plan.resources.iter().any(|res| res.written && res.dwords.iter().any(|word| *word == Prov::Unknown)) {
+        return true;
+    }
+    let mut ranges = Vec::new();
+    for inst in &insts {
+        let span = match (inst.enc, inst.name()) {
+            (Enc::Mubuf | Enc::Mtbuf, Some(name)) if name.contains("_store") || name.contains("_atomic") => 4,
+            (Enc::Mimg, Some(name)) if name.starts_with("image_store") || name.starts_with("image_atomic") => 8,
+            _ => continue,
+        };
+        let base = inst.mem_srsrc();
+        ranges.push(base..base + span);
+    }
+    insts.iter().filter(|inst| inst.enc == Enc::Smem).any(|inst| {
+        let sized_load = inst.name().is_some_and(|name| (name.starts_with("s_load_") || name.starts_with("s_buffer_load_"))
+            && ["dword", "dwordx2", "dwordx4", "dwordx8", "dwordx16"].iter().any(|size| name.ends_with(size)));
+        let first = inst.sdst();
+        !sized_load && ranges.iter().any(|range| range.contains(&first) || range.contains(&(first + 1)))
+    })
+}
+
+/// Clears a stage's no_address_stores in the pair's write facts when its descriptor words are not
+/// all proven (`untracked_descriptor_words`). The saved Stores row and kinds::VERSION stay as
+/// they are. `vertex` and `pixel` are each stage's code and spec.
+pub(in crate::gpu::native_pass) fn check_descriptor_words(
+    lowered: &mut Lowered, vertex: (&[u32], &Spec), pixel: Option<(&[u32], &Spec)>,
+) {
+    let bound = |stage: &LoweredStage| stage.stores.is_some_and(|kinds| kinds.0 & (kinds::BUFFER_STORE | kinds::IMAGE_STORE) != 0);
+    let Some(writes) = lowered.writes.as_mut() else { return };
+    if writes.no_address_stores[WRITE_STAGE_VERTEX] && bound(&lowered.vertex) && untracked_descriptor_words(vertex.0, vertex.1) {
+        writes.no_address_stores[WRITE_STAGE_VERTEX] = false;
+    }
+    if let (Some((stage, _)), Some((code, spec))) = (lowered.pixel.as_ref(), pixel) {
+        if writes.no_address_stores[WRITE_STAGE_PIXEL] && bound(stage) && untracked_descriptor_words(code, spec) {
+            writes.no_address_stores[WRITE_STAGE_PIXEL] = false;
+        }
+    }
+}
+
 /// Information: what building PairWrites costs at store load (once per lowered pair, never per draw).
 pub(in crate::gpu::native_pass) static PAIR_WRITES_COST: LoadCost = LoadCost::new();
 
@@ -885,6 +938,48 @@ mod tests {
         let writes = pair((&v, &b), None).writes.unwrap();
         assert_eq!((writes.write_bits, writes.no_address_stores), ([0; WRITE_STAGES], [true, true]));
         assert_eq!((WRITE_STAGE_VERTEX, WRITE_STAGE_PIXEL, std::mem::size_of::<PairWrites>()), (0, 1, 50 + 6));
+    }
+
+    /// s_memtime s[4:5]; buffer_store_dword through s[4:7]; s_endpgm, with eight user SGPRs from s0.
+    const TIMER_STORE: [u32; 5] = [0xf4900100, 0, 0xe0701000, 0x80010100, 0xbf810000];
+
+    fn user_spec(stage: char) -> Spec {
+        let mut spec = spec(stage, 8);
+        spec.user_base = 0;
+        spec
+    }
+
+    #[test]
+    fn a_timer_or_unknown_definition_of_a_written_descriptor_is_untracked() {
+        let ps = user_spec('f');
+        assert!(untracked_descriptor_words(&TIMER_STORE, &ps), "s_memtime overwrites the V# words");
+        assert!(!untracked_descriptor_words(&TIMER_STORE[2..], &ps), "the V# is the user SGPRs s[4:7]");
+        // s_cbranch_scc0 over the timer: only one path overwrites the descriptor.
+        let branch = [0xbf840002, 0xf4900100, 0, 0xe0701000, 0x80010100, 0xbf810000];
+        assert!(untracked_descriptor_words(&branch, &ps));
+        // A word that does not decode is never proven.
+        assert!(untracked_descriptor_words(&[0xffff_ffff], &ps));
+    }
+
+    #[test]
+    fn an_untracked_descriptor_clears_the_stage_flag_and_keeps_the_saved_rows() {
+        let (v, mut p) = (stage_rows('v', 0), stage_rows('f', kinds::BUFFER_STORE));
+        p[4].flags |= WRITTEN;
+        p[18].a = 5;
+        let mut pixel_bits = bits();
+        pixel_bits[0].written = true;
+        let lowered = pair((&v, &bits()), Some((&p, &pixel_bits)));
+        let (vs, ps) = (user_spec('v'), user_spec('f'));
+        let mut checked = lowered.clone();
+        check_descriptor_words(&mut checked, (&[0xbf810000], &vs), Some((&TIMER_STORE, &ps)));
+        let writes = checked.writes.unwrap();
+        assert_eq!((writes.write_bits[1], writes.no_address_stores), (1 << 5, [true, false]));
+        assert!(!writes.draw_no_address_stores());
+        // Only the write facts change: the lowered stages, and so the saved rows they came from, do not.
+        assert_eq!((checked.vertex, checked.pixel), (lowered.vertex.clone(), lowered.pixel.clone()));
+        let mut clean = lowered.clone();
+        check_descriptor_words(&mut clean, (&[0xbf810000], &vs), Some((&TIMER_STORE[2..], &ps)));
+        assert!(clean.writes.unwrap().draw_no_address_stores());
     }
 
     #[test]

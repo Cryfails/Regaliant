@@ -6,6 +6,7 @@
 use super::*;
 
 mod record;
+pub(in crate::gpu) mod serial;
 pub(super) mod submit;
 pub(in crate::gpu) use record::Shared;
 pub(super) use record::{publish_current, record_cause, record_reason};
@@ -23,6 +24,7 @@ thread_local! {
 // The high bit belongs to the base key, including while its index changes.
 pub(super) const COLLISION: u64 = 1 << 63;
 
+/// The discriminant is the cause's counter in `COUNTER_NAMES`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::gpu) enum Cause {
     Identity,
@@ -31,6 +33,23 @@ pub(in crate::gpu) enum Cause {
     Snapshot,
     Budget,
     Contended,
+    /// The submit's game words were not read (`ue_serial_unread`).
+    SerialUnread = 12,
+    /// The words read again differ from the ones the submit used (`ue_serial_words_differ`).
+    SerialWordsDiffer = 13,
+    /// No game edge to the entry the queue ran before this one (`ue_serial_no_edge`).
+    SerialNoEdge = 14,
+    /// The game edge names an entry other than the one the queue ran before (`ue_serial_crossed`).
+    SerialCrossed = 15,
+    /// The submit's flags byte is not zero (`ue_serial_flags`).
+    SerialFlags = 16,
+}
+
+impl Cause {
+    const ALL: [Cause; 11] = [
+        Cause::Identity, Cause::History, Cause::Origin, Cause::Snapshot, Cause::Budget, Cause::Contended,
+        Cause::SerialUnread, Cause::SerialWordsDiffer, Cause::SerialNoEdge, Cause::SerialCrossed, Cause::SerialFlags,
+    ];
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -285,7 +304,7 @@ pub(in crate::gpu) struct Position {
     pub ordinal: u32,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::gpu) enum Predecessor {
     Start,
     GameSerial(Position),
@@ -482,7 +501,7 @@ impl State {
     }
 }
 
-const COUNTER_NAMES: [&str; 12] = [
+const COUNTER_NAMES: [&str; 17] = [
     "ue_identity_ambiguous",
     "ue_history_lost",
     "ue_origin_unknown",
@@ -495,6 +514,12 @@ const COUNTER_NAMES: [&str; 12] = [
     "ue_snapshot_words",
     "ue_prepare_us",
     "ue_bind_us",
+    // The serial receipt's refusals, in `Cause` order from 12.
+    "ue_serial_unread",
+    "ue_serial_words_differ",
+    "ue_serial_no_edge",
+    "ue_serial_crossed",
+    "ue_serial_flags",
 ];
 
 /// Epoch-owned. Owners retain this handle, never a mutable global current epoch.
@@ -683,9 +708,9 @@ pub(in crate::gpu) fn append_row(out: &mut String, armed: &Armed, report_epoch: 
     if report_epoch != armed.epoch || report_epoch == 0 {
         return;
     }
-    for (index, (name, count)) in COUNTER_NAMES.iter().zip(&armed.counts).enumerate() {
+    for (name, count) in COUNTER_NAMES.iter().zip(&armed.counts) {
         let count = count.load(Relaxed);
-        if index >= 10 {
+        if name.ends_with("_us") {
             let _ = write!(out, " {name}={:.1}", count as f64 * 1e6 / hz.max(1) as f64);
         } else {
             let _ = write!(out, " {name}={count}");
@@ -708,15 +733,7 @@ impl Refusal {
 
     fn from_code(code: u32) -> Self {
         match code.checked_sub(UE_CODE).and_then(|index| {
-            [
-                Cause::Identity,
-                Cause::History,
-                Cause::Origin,
-                Cause::Snapshot,
-                Cause::Budget,
-                Cause::Contended,
-            ]
-            .get(index as usize)
+            Cause::ALL.iter().find(|cause| **cause as u32 == index)
         }) {
             Some(&cause) => cause.into(),
             None => StampRefusal::from_code(code.saturating_sub(STAMP_CODE - 1))

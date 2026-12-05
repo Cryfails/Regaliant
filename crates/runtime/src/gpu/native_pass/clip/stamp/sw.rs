@@ -8,6 +8,8 @@ use std::sync::atomic::{AtomicPtr, AtomicUsize};
 
 #[cfg(test)]
 mod rec_tests;
+#[cfg(test)]
+mod serial_tests;
 
 const LIMIT: usize = 65_536;
 const SEALED: u32 = 1 << 31;
@@ -660,6 +662,7 @@ fn publish_errors(epoch: u64, prepared: &Prepared, walks: Walks, reason: StampRe
 
 pub(super) fn apply_bounded(
     sequence: u64, prepared: &Prepared, walks: Walks, mut budget: Budget, suffix: Option<StampRefusal>,
+    tail: ue::serial::Tail,
 ) {
     let epoch = prepared.epoch;
     if !live(epoch) { return; }
@@ -705,8 +708,7 @@ pub(super) fn apply_bounded(
         COMPUTE_APPLY_TICKS.fetch_add(flightrec::now().saturating_sub(start), Relaxed);
         return;
     }
-    if !ordered_predecessors(&fold, &prepared.entries) {
-        let reason = no_predecessor(epoch);
+    if let Err(reason) = ordered_predecessors(epoch, &fold, &prepared.entries, sequence, tail) {
         fold.lose(reason);
         fold.unknown = true;
         unknown_writes(epoch);
@@ -717,7 +719,7 @@ pub(super) fn apply_bounded(
     // UE's record checks decide before SW folds: an entry UE refuses is refused in the fold by UE's name.
     let sw_ok = prepared.entries.iter().take(u32::BITS as usize).enumerate()
         .fold(0u32, |mask, (index, entry)| mask | u32::from(entry.outcome.is_ok()) << index);
-    ue::submit::apply(&prepared.ue, epoch, sequence, sw_ok, walks);
+    ue::submit::apply(&prepared.ue, epoch, sequence, sw_ok, walks, tail);
     let resolved = fold_entries(&mut fold, sequence, prepared);
     drop(fold);
     if !live(epoch) { return; }
@@ -1609,6 +1611,9 @@ fn complete_hook(pending: PendingHook, store: Store) {
 struct Occurrence {
     id: OccurrenceId,
     predecessor: Option<OccurrenceId>,
+    /// The game's receipt of the entry (`ue::serial`), where the occurrence is the production one: the game order is
+    /// proven against the queue's tail at apply (`chain_order`). The test seams carry none.
+    game: Option<ue::serial::Step>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1658,21 +1663,39 @@ impl Site {
     }
 }
 
-/// UE must supply this occurrence in game order before SW can publish carried state.
-fn accepted_occurrence(_input: AcceptedInput, _key: Construction, _span: &Range<u64>) -> Option<Occurrence> {
+/// The occurrence of the entry in game order, from the game receipt of the submit call (`ue::serial`, read before this
+/// prepare). The submission is the one the entry's pass was accepted under: the sequence is not assigned yet, so
+/// `chain_order` asks the actual one at apply, and a pass accepted under another submission refuses there. The entry
+/// is the game's own array position (accepted ordinal), compared with the pass's by `lifetime`. A refused receipt
+/// refuses the entry by its name (`ue_serial_*`), counted once here.
+fn accepted_occurrence(
+    input: AcceptedInput, key: Construction, _span: &Range<u64>, pass: Option<&dp::Record>,
+) -> Result<Option<Occurrence>, StampRefusal> {
     #[cfg(test)]
     if fixture::active() {
-        return Some(Occurrence { id: OccurrenceId { submission: 1, entry: _input.ordinal as u32 }, predecessor: None });
+        return Ok(Some(Occurrence {
+            id: OccurrenceId { submission: 1, entry: input.ordinal as u32 }, predecessor: None, game: None,
+        }));
     }
     // A test seam for the record checks until UE supplies the witnessed occurrence in game order.
     #[cfg(test)]
     if fixture::OCCURRENCE.get() {
-        let entry = _input.ordinal as u32;
+        let entry = input.ordinal as u32;
         let submission = fixture::SUBMISSION.get();
-        return Some(Occurrence { id: OccurrenceId { submission, entry },
-            predecessor: entry.checked_sub(1).map(|entry| OccurrenceId { submission, entry }) });
+        return Ok(Some(Occurrence { id: OccurrenceId { submission, entry },
+            predecessor: entry.checked_sub(1).map(|entry| OccurrenceId { submission, entry }), game: None }));
     }
-    None
+    // Only a graphics entry with a pass has one. Without a pass the entry has no history, which `fold_entry` names.
+    let Some(pass) = pass.filter(|_| input.queue == crate::gpu::GFX) else { return Ok(None) };
+    let entry = u32::try_from(input.ordinal).map_err(|_| no_predecessor(key.epoch))?;
+    let step = ue::serial::step(input.ordinal)
+        .map_err(|unproved| ue::serial::count(key.epoch, unproved.cause().into()))?;
+    let submission = pass.accepted().submission;
+    Ok(Some(Occurrence {
+        id: OccurrenceId { submission, entry },
+        predecessor: entry.checked_sub(1).map(|entry| OccurrenceId { submission, entry }),
+        game: Some(step),
+    }))
 }
 
 /// SW `sealed_child`: the child binding is per executed edge and must identify a unique construction with this
@@ -1889,16 +1912,44 @@ pub(super) fn check_credit(walk: &WalkStamp) -> Result<(), StampRefusal> {
     }
 }
 
-fn ordered_predecessors(fold: &Fold, entries: &[EntryResult]) -> bool {
-    let mut previous = fold.tail.as_ref().and_then(|tail| tail.region.sw.as_ref())
+fn ordered_predecessors(
+    epoch: u64, fold: &Fold, entries: &[EntryResult], sequence: u64, tail: ue::serial::Tail,
+) -> Result<(), StampRefusal> {
+    let previous = fold.tail.as_ref().and_then(|tail| tail.region.sw.as_ref())
         .and_then(|proof| proof.occurrence).map(|occurrence| occurrence.id);
+    let occurrences = entries.iter().map(|entry| {
+        entry.outcome.as_ref().ok().map(|done| done.region.sw.as_ref().and_then(|proof| proof.occurrence))
+    });
+    chain_order(epoch, previous, occurrences, sequence, tail)
+}
+
+/// The order of one submission's entries. An entry that is `None` was refused (it breaks the chain of the test
+/// occurrences); `Some(None)` has no occurrence. An entry with a game receipt (`Occurrence::game`) is ordered by the
+/// game alone: the entries of one call apply together in array order, which is the receipt's order, and the call's
+/// first entry must be what the queue ran last (`serial::order`, once per submission, the sequence included). A
+/// refused entry has no value to carry, so the chain through it cannot lend a wrong one. The test occurrences keep
+/// the chain of ids.
+fn chain_order(
+    epoch: u64, mut previous: Option<OccurrenceId>, entries: impl Iterator<Item = Option<Option<Occurrence>>>,
+    sequence: u64, tail: ue::serial::Tail,
+) -> Result<(), StampRefusal> {
+    let mut ordered = false;
     for entry in entries {
-        let Ok(done) = &entry.outcome else { previous = None; continue; };
-        let Some(occurrence) = done.region.sw.as_ref().and_then(|proof| proof.occurrence) else { return false; };
-        if previous != occurrence.predecessor { return false; }
+        let Some(occurrence) = entry else { previous = None; continue; };
+        let Some(occurrence) = occurrence else { return Err(no_predecessor(epoch)); };
+        if let Some(game) = occurrence.game {
+            // The pass was accepted under another submission than the one that runs it: not this entry's pass.
+            if occurrence.id.submission != sequence { return Err(no_predecessor(epoch)); }
+            if !ordered {
+                ordered = true;
+                ue::serial::order(tail, game.call_pred, sequence).map_err(|refusal| ue::serial::count(epoch, refusal))?;
+            }
+        } else if previous != occurrence.predecessor {
+            return Err(no_predecessor(epoch));
+        }
         previous = Some(occurrence.id);
     }
-    true
+    Ok(())
 }
 
 /// PW and FX call this at each decision. All participating leases must also
@@ -1928,8 +1979,6 @@ pub(super) fn fold_entry(slot: &Slot, generation: u64, base: u64, end: u64, map_
     }
     record.seal(false)?;
     let span = base..end;
-    let occurrence = INPUT.get().and_then(|input| accepted_occurrence(input, key, &span));
-    let site = Site::root(occurrence, key.id);
     let (pass, gate) = match find_pass(key) {
         Found::Record(record, gate) => (Some(record), Some(gate)),
         Found::Absent => (None, None),
@@ -1937,6 +1986,11 @@ pub(super) fn fold_entry(slot: &Slot, generation: u64, base: u64, end: u64, map_
         Found::Ambiguous => return Err(no_predecessor(epoch)),
         Found::Refused(reason) => return Err(reason),
     };
+    let occurrence = match INPUT.get() {
+        Some(input) => accepted_occurrence(input, key, &span, pass.as_deref())?,
+        None => None,
+    };
+    let site = Site::root(occurrence, key.id);
     if pass.is_some() { lifetime(pass.as_deref(), key, &span, occurrence)?; }
     let mut reads = Vec::new();
     let mut writes = Vec::new();

@@ -404,6 +404,10 @@ pub fn repeat_ends_line() -> String {
 type SerialPackets = fn(&mut Cp, u64, u32, Option<&mut super::native_pass::handover::Occurrence>);
 type ChunkPackets = fn(&mut Cp, u64, u64, &mut Option<Box<super::par::Splitter>>) -> Option<u64>;
 
+const CAPTURE_NONE: u8 = 0;
+const CAPTURE_A7: u8 = 1;
+const CAPTURE_SPOT: u8 = 2;
+
 struct PacketLoops {
     serial: SerialPackets,
     serial_marked: SerialPackets,

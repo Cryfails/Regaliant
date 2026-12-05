@@ -9,6 +9,7 @@ use super::{PRODUCERS, Walk};
 pub(super) struct Arms {
     current: AtomicPtr<Stats>,
     hazards: [AtomicPtr<Stats>; PRODUCERS],
+    unindexed_pins: AtomicUsize,
     owners: parking_lot::Mutex<Vec<Arc<Stats>>>,
 }
 
@@ -17,6 +18,7 @@ impl Arms {
         Self {
             current: AtomicPtr::default(),
             hazards: [const { AtomicPtr::new(std::ptr::null_mut()) }; PRODUCERS],
+            unindexed_pins: AtomicUsize::new(0),
             owners: parking_lot::Mutex::new(Vec::new()),
         }
     }
@@ -24,12 +26,15 @@ impl Arms {
     // The control thread publishes a new owner and drops records only after
     // scanning the producer hazards. Keep the control owner until all slot
     // references have drained, so a late slot release never frees the record.
-    pub(super) fn arm(&self, epoch: u64) {
+    pub(super) fn arm(&self, epoch: u64, walk_reasons: bool) {
         let mut owners = self.owners.lock();
-        let stats = Arc::new(Stats { epoch, ..Stats::default() });
+        let stats = Arc::new(Stats {
+            epoch, walk_reasons: walk_reasons.then(Box::default), ..Stats::default()
+        });
         let ptr = Arc::as_ptr(&stats).cast_mut();
         owners.push(stats);
         self.current.store(ptr, SeqCst);
+        if self.unindexed_pins.load(SeqCst) != 0 { return; }
         owners.retain(|owner| {
             let old = Arc::as_ptr(owner).cast_mut();
             old == ptr || self.hazards.iter().any(|hazard| hazard.load(SeqCst) == old)
@@ -55,6 +60,19 @@ impl Arms {
         std::ptr::eq(self.current.load(Acquire), stats)
     }
 
+    // A failed bind may have no producer slot. Protect the pointer until the Arc owns it.
+    pub(super) fn pin_failed_bind(&self, epoch: u64) -> Option<Arc<Stats>> {
+        self.unindexed_pins.fetch_add(1, SeqCst);
+        let ptr = self.current.load(SeqCst);
+        let stats = (!ptr.is_null()).then(|| unsafe {
+            // arm publishes the replacement before checking unindexed_pins for reclamation.
+            Arc::increment_strong_count(ptr);
+            Arc::from_raw(ptr)
+        });
+        self.unindexed_pins.fetch_sub(1, SeqCst);
+        stats.filter(|stats| stats.epoch == epoch)
+    }
+
     pub(super) fn control(&self) -> Option<Arc<Stats>> {
         let owners = self.owners.lock();
         let current = self.current.load(Acquire);
@@ -65,6 +83,7 @@ impl Arms {
 #[derive(Default)]
 pub(super) struct Stats {
     pub(super) epoch: u64,
+    pub(super) bind_failures: super::BindFailures,
     acquired: AtomicUsize,
     returned: AtomicUsize,
     live: AtomicUsize,
@@ -74,9 +93,81 @@ pub(super) struct Stats {
     frozen: AtomicUsize,
     largest: AtomicU64,
     detail: [AtomicU64; 5],
+    walk_reasons: Option<Box<[AtomicU64; WalkReason::ALL.len()]>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum WalkReason {
+    Matched, SubmissionCap, BackingChanged, PartialExtent, NotSubmitted,
+    HashUnread, HashChanged, PacketLayout, MemberMissing, Overlap, ExecutionHash,
+}
+
+impl WalkReason {
+    const ALL: [Self; 11] = [Self::Matched, Self::SubmissionCap, Self::BackingChanged, Self::PartialExtent,
+        Self::NotSubmitted, Self::HashUnread, Self::HashChanged, Self::PacketLayout, Self::MemberMissing,
+        Self::Overlap, Self::ExecutionHash];
+
+    fn outcome(self) -> &'static str {
+        match self {
+            Self::Matched => "matched",
+            Self::SubmissionCap | Self::BackingChanged | Self::PartialExtent | Self::NotSubmitted => "refused_before_hash",
+            // Layout, member and overlap validation are part of matching the hashed span.
+            _ => "unmatched_by_hash",
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Matched => "none",
+            Self::SubmissionCap => "submission_entries_cap",
+            Self::BackingChanged => "backing_unread_or_changed",
+            Self::PartialExtent => "partial_extent",
+            Self::NotSubmitted => "not_submitted",
+            Self::HashUnread => "submission_hash_unread",
+            Self::HashChanged => "submission_hash_changed",
+            Self::PacketLayout => "packet_layout_invalid",
+            Self::MemberMissing => "member_not_in_span",
+            Self::Overlap => "overlapping_spans",
+            Self::ExecutionHash => "execution_hash_unread_or_changed",
+        }
+    }
 }
 
 impl Stats {
+    pub(super) fn note_walk_reason(&self, reason: WalkReason) {
+        if let Some(counts) = &self.walk_reasons { counts[reason as usize].fetch_add(1, Release); }
+    }
+
+    pub(super) fn render_walk_reasons(&self, out: &mut String, label: &str, view: &str, sealed: &AtomicU64) {
+        let Some(counts) = &self.walk_reasons else { return; };
+        // An execution rehash invalidates a submission match once, even across workers and replays.
+        let execution_hash = counts[WalkReason::ExecutionHash as usize].load(Acquire);
+        let mut counts = counts.each_ref().map(|count| count.load(Acquire));
+        counts[WalkReason::ExecutionHash as usize] = execution_hash;
+        counts[WalkReason::Matched as usize] -= execution_hash;
+        let mut matched = 0;
+        let mut refused_before_hash = 0;
+        let mut unmatched_by_hash = 0;
+        for (reason, count) in WalkReason::ALL.into_iter().zip(counts) {
+            let outcome = reason.outcome();
+            match outcome {
+                "matched" => matched += count,
+                "refused_before_hash" => refused_before_hash += count,
+                _ => unmatched_by_hash += count,
+            }
+            let reason = reason.name();
+            let _ = writeln!(out, "NPASS PACKET_WALK_FINAL_REASON label={label} view={view} outcome={outcome} reason={reason} count={count}");
+        }
+        let sealed = sealed.load(Acquire);
+        // A cutoff can catch a claim in flight before it publishes its submission decision.
+        let pending = sealed - matched - unmatched_by_hash - refused_before_hash;
+        if pending != 0 {
+            refused_before_hash += pending;
+            let _ = writeln!(out, "NPASS PACKET_WALK_FINAL_REASON label={label} view={view} outcome=refused_before_hash reason=submission_pending_at_report count={pending}");
+        }
+        let _ = writeln!(out, "NPASS PACKET_WALK_FINAL label={label} view={view} sealed={sealed} matched={matched} unmatched_by_hash={unmatched_by_hash} refused_before_hash={refused_before_hash}");
+    }
+
     pub(super) fn acquire(&self) {
         let live = self.live.fetch_add(1, AcqRel) + 1;
         self.acquired.fetch_add(1, Relaxed);

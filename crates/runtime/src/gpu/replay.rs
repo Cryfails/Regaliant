@@ -74,6 +74,10 @@ static ST: Mutex<State> = Mutex::new(State { phase: Phase::Off, held: 0, frame: 
 static CV: Condvar = Condvar::new();
 /// A replay is armed or running (checked without the lock per submission).
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+pub(super) fn set_active_for_test(active: bool) {
+    ACTIVE.store(active, Ordering::SeqCst);
+}
 /// CP writes are noted (step 2).
 static RECORDING: AtomicBool = AtomicBool::new(false);
 /// Iterations are running (step 3).
@@ -102,6 +106,9 @@ const QUIET: Duration = Duration::from_secs(5);
 /// How long a wait on a label the frame writes may block in an iteration
 /// before it passes.
 const WAIT_LIMIT: Duration = Duration::from_secs(2);
+
+/// Covers the whole replay, including recording and restoring the title's state.
+pub(super) fn active() -> bool { ACTIVE.load(Ordering::SeqCst) }
 
 /// Whether replay iterations are running: the command processors skip
 /// flips, display-buffer waits and EOP interrupts.
@@ -359,7 +366,9 @@ pub fn start(iterations: u32, ab: Option<(String, u64, u64)>, timeline: u32) -> 
         g.phase = Phase::Armed;
         g.frame.clear();
     }
+    // Replay's `enqueue` counts submissions that never reach `apply`: the stamp's lists would miss them.
     ACTIVE.store(true, Ordering::SeqCst);
+    super::native_pass::report::stop_stamp_for_replay();
     let r = crate::thread::spawn_host(
         "gpu-replay",
         1 << 20,

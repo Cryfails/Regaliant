@@ -6,7 +6,7 @@ use crate::gpu::flightrec::MeasurementSlot;
 use crate::patch::{GatedHandler, GatedHook, HookReplay, Patcher};
 use crate::titlefix::fnv1a;
 
-use super::super::{cost::reader, statefn};
+use super::super::{clip, cost::reader, statefn};
 
 pub(super) const CAPTURE: u32 = 1;
 pub(in crate::gpu::native_pass) const CULL_ON_DISABLES: &[u64] = &[
@@ -219,6 +219,7 @@ impl HookArgs<'_> {
 
 #[derive(Clone, Copy)]
 pub(super) enum Handler {
+    Packet,
     Order(fn(&HookArgs<'_>) -> Result<bool, super::state::Loss>),
     Proof(usize),
     Lifetime(fn(&HookArgs<'_>) -> Result<(), super::state::Failure>),
@@ -242,7 +243,7 @@ pub(super) struct Site {
 }
 
 impl Handler {
-    fn regular(self) -> bool { !matches!(self, Self::Proof(_)) }
+    fn regular(self) -> bool { !matches!(self, Self::Proof(_) | Self::Packet) }
 }
 
 pub(super) struct Sites {
@@ -277,6 +278,9 @@ pub(in crate::gpu::native_pass) struct Registry {
     physical: Vec<Box<Physical>>,
     pub(in crate::gpu::native_pass) refused: Vec<Refusal>,
     pub(in crate::gpu::native_pass) instance: Result<(), (u64, String)>,
+    pub(in crate::gpu::native_pass) clip_image: Option<bool>,
+    clip_hooks_requested: bool,
+    clip_stamp_image: bool,
 }
 
 static REGISTRY: OnceLock<Registry> = OnceLock::new();
@@ -288,9 +292,30 @@ pub(in crate::gpu::native_pass) fn registry() -> Option<&'static Registry> {
 }
 
 impl Registry {
+    pub(in crate::gpu::native_pass) fn clip_hook_image(&self) -> Option<bool> {
+        self.clip_hooks_requested.then(|| self.group_installed(clip::GROUP))
+    }
+
+    pub(in crate::gpu::native_pass) fn clip_stamp_image(&self) -> bool {
+        self.clip_stamp_image && self.clip_hook_image() == Some(true)
+    }
+
+    pub(in crate::gpu::native_pass) fn viewport_image(&self) -> bool {
+        self.clip_image.is_some() && self.group_installed(super::viewport_bind::GROUP)
+    }
+
     pub(in crate::gpu::native_pass) fn sites(&self) -> impl Iterator<Item = (usize, u64, bool, bool)> + '_ {
         self.physical.iter().enumerate().filter(|(_, site)| site.registration.is_none() && (site.regular() || site.counter.is_some()))
             .map(|(i, site)| (i, site.code.rva, site.regular(), site.optional))
+    }
+
+    /// Install census only. Packet subscribers do not enter the reader timing set.
+    pub(in crate::gpu::native_pass) fn packet_installs(&self) -> impl Iterator<Item = (&'static str, u64)> + '_ {
+        self.physical.iter().flat_map(|site| {
+            site.subscribers.iter().filter_map(move |&(group, handler)| {
+                matches!(handler, Handler::Packet).then_some((group, site.code.rva))
+            })
+        })
     }
 
     pub(super) fn group_installed(&self, group: &str) -> bool {
@@ -331,6 +356,41 @@ impl Registry {
 pub(crate) struct Plan {
     admitted: Vec<Sites>,
     refused: Vec<Refusal>,
+    clip_image: Option<bool>,
+    clip_hooks_requested: bool,
+    clip_stamp_image: bool,
+}
+
+fn clip_sites() -> Sites {
+    const NO_VECTORS: Abi = Abi { xmm: 0, prologue_stack_bytes: 0 };
+    const fn site(rva: u64, len: usize, hash: u64, abi: Abi, handler: Handler) -> Site {
+        Site { code: Fingerprint { rva, len, hash }, abi, handler, optional: false }
+    }
+    Sites {
+        name: clip::GROUP,
+        hooks: vec![
+            site(clip::RESET, 5, 0x34b1f724ae0dc352, NO_VECTORS, Handler::Packet),
+            site(clip::OPEN, 5, 0x34b1f724ae0dc352, NO_VECTORS, Handler::Packet),
+            site(clip::CLOSE, 5, 0x34b1f724ae0dc352, NO_VECTORS, Handler::Packet),
+        ],
+        callers: &[],
+    }
+}
+
+fn plan_clip(plan: &mut Plan, image: &[u8], reserved: &[(u64, usize)]) {
+    if !plan.clip_hooks_requested { return; }
+    plan.clip_stamp_image = clip::stamp::image_matches(image);
+    let group = clip_sites();
+    let result = if clip::original_matches(image) && clip::image_matches(image) {
+        validate(image, reserved, &group)
+    } else {
+        Err(Refusal { group: group.name, rva: clip::RESET,
+            reason: clip::IMAGE_MISMATCH.into(), optional: false })
+    };
+    match result {
+        Ok(()) => plan.admitted.push(group),
+        Err(failed) => plan.refused.push(failed),
+    }
 }
 
 fn matches(image: &[u8], code: Fingerprint) -> bool {
@@ -385,7 +445,10 @@ fn conflict(site: &Site, code: Fingerprint, abi: Abi) -> Option<&'static str> {
 }
 
 pub(crate) fn plan_sites(image: &[u8], reserved: &[(u64, usize)]) -> Plan {
-    let mut plan = Plan { admitted: Vec::new(), refused: Vec::new() };
+    let lane_7b = std::env::var("DS_NPASS_7B").as_deref() == Ok("1");
+    let mut plan = Plan { admitted: Vec::new(), refused: Vec::new(),
+        clip_image: lane_7b.then(|| clip::image_matches(image)),
+        clip_hooks_requested: std::env::var("DS_NPASS_CLIP_HOOKS").as_deref() == Ok("1"), clip_stamp_image: false };
     let mut optional = Vec::new();
     for mut group in super::site_groups() {
         let name = group.name;
@@ -417,6 +480,20 @@ pub(crate) fn plan_sites(image: &[u8], reserved: &[(u64, usize)]) -> Plan {
             }
         }
     }
+    if lane_7b {
+        use super::viewport_bind;
+        let group = viewport_bind::sites();
+        if !viewport_bind::image_matches(image) {
+            plan.refused.push(Refusal { group: group.name, rva: viewport_bind::BOUND,
+                reason: viewport_bind::IMAGE_MISMATCH.into(), optional: false });
+        } else {
+            match validate(image, reserved, &group) {
+                Ok(()) => plan.admitted.push(group),
+                Err(failed) => plan.refused.push(failed),
+            }
+        }
+    }
+    plan_clip(&mut plan, image, reserved);
     plan
 }
 
@@ -475,8 +552,14 @@ fn add_group(
         };
         subscriptions.push((index, site.handler));
     }
-    let hooks: Vec<_> = additions.iter().enumerate().map(|(i, site)| hook(site, start + i, group.name != super::proof::GROUP)).collect();
-    p.hook_group_with_replay(ranges, &hooks, replay).map_err(|(rva, reason)| fail(rva, reason))?;
+    let timed = !matches!(group.name, super::proof::GROUP | super::viewport_bind::GROUP | clip::GROUP);
+    let hooks: Vec<_> = additions.iter().enumerate().map(|(i, site)| hook(site, start + i, timed)).collect();
+    let result = if group.name == clip::GROUP {
+        install_clip(p, ranges, &hooks)
+    } else {
+        p.hook_group_with_replay(ranges, &hooks, replay)
+    };
+    result.map_err(|(rva, reason)| fail(rva, reason))?;
     registry.physical.extend(additions);
     for (index, handler) in subscriptions {
         registry.physical[index].subscribers.push((group.name, handler));
@@ -484,11 +567,35 @@ fn add_group(
     Ok(())
 }
 
+fn install_clip(p: &mut Patcher<'_>, ranges: &[(u64, u64)], hooks: &[GatedHook]) -> Result<(), (u64, String)> {
+    let targets = install_clip_targets(p, ranges, hooks)?;
+    clip::verify_readback(p.image, p.base, targets).map_err(|rva| (rva, clip::IMAGE_MISMATCH.into()))
+}
+
+fn install_clip_targets(
+    p: &mut Patcher<'_>, ranges: &[(u64, u64)], hooks: &[GatedHook],
+) -> Result<[u64; clip::SITES.len()], (u64, String)> {
+    // These ranges may have changed between planning and hook installation.
+    let expected = clip::SITES.into_iter().map(|site| (site, clip::ORIGINAL.len()));
+    if !hooks.iter().map(|hook| (hook.rva, hook.len)).eq(expected)
+        || !clip::original_matches(p.image_view()) || !clip::image_matches(p.image_view())
+    {
+        return Err((clip::RESET, clip::IMAGE_MISMATCH.into()));
+    }
+    let mut targets = [0; clip::SITES.len()];
+    if let Err(failed) = p.hook_group_with_targets(ranges, hooks, &mut targets) {
+        clip::restore_originals(p.image);
+        return Err(failed);
+    }
+    Ok(targets)
+}
+
 pub(crate) fn install_sites(
     p: &mut Patcher<'_>, ranges: &[(u64, u64)], plan: Plan, counters: bool,
     instance: Result<(), (u64, String)>,
 ) {
-    let mut registry = Registry { physical: Vec::new(), refused: plan.refused, instance };
+    let mut registry = Registry { physical: Vec::new(), refused: plan.refused, instance,
+        clip_image: plan.clip_image, clip_hooks_requested: plan.clip_hooks_requested, clip_stamp_image: plan.clip_stamp_image };
     if counters {
         let physical: Vec<_> = statefn::OFFSETS.iter().enumerate().map(|(index, &rva)| {
             let code = Fingerprint { rva, len: 6, hash: 0x82d75a35aabe38aa };
@@ -612,14 +719,26 @@ extern "sysv64" fn dispatch(regs: *const u64, index: u32, gate: u32, vectors: *c
         }
     }
     if gate & PACKET != 0 {
+        use super::viewport_bind;
+        use super::super::packet;
         let regs = unsafe { &*regs.cast::<[u64; 16]>() };
         let args = HookArgs { regs, vectors, abi, epoch: tag, site: site.code.rva, registration: None };
-        let bias = args.xmm(0).zip(args.xmm(1)).map(|(a, b)| {
-            [u32::from_le_bytes(a[..4].try_into().unwrap()), u32::from_le_bytes(b[..4].try_into().unwrap())]
-        });
-        super::super::packet::capture_setup(
-            site.code.rva, args.gpr(7), args.gpr(6), args.gpr(2), args.entry_rsp(), bias, tag,
-        );
+        match site.code.rva {
+            clip::RESET | clip::OPEN | clip::CLOSE => {
+                packet::capture_clip(site.code.rva, args.gpr(14), tag);
+                clip::stamp::hook(tag, site.code.rva, args.gpr(14));
+            }
+            viewport_bind::EMIT => packet::capture_viewport_emit(args.gpr(3), args.gpr(5), tag),
+            viewport_bind::BOUND => packet::capture_viewport_bound(args.gpr(14), tag),
+            _ => {
+                let bias = args.xmm(0).zip(args.xmm(1)).map(|(a, b)| {
+                    [u32::from_le_bytes(a[..4].try_into().unwrap()), u32::from_le_bytes(b[..4].try_into().unwrap())]
+                });
+                packet::capture_setup(
+                    site.code.rva, args.gpr(7), args.gpr(6), args.gpr(2), args.entry_rsp(), bias, tag,
+                );
+            }
+        }
     }
     let reader_tag = if site.registration.is_some() { REGISTRATION_GENERATION } else { tag };
     let read = gate & CAPTURE != 0 && capture_tag_matches(site.registration.is_some(), reader_tag, epoch);
@@ -656,7 +775,7 @@ extern "sysv64" fn dispatch(regs: *const u64, index: u32, gate: u32, vectors: *c
                     if result.is_err() { super::super::order::lose(tag); }
                     result.map(|_| ()).map_err(|why| (why, true))
                 }
-                Handler::Proof(_) => continue,
+                Handler::Proof(_) | Handler::Packet => continue,
                 _ if !read => continue,
                 Handler::Lifetime(call) => call(&args).map_err(|failure| (failure.why, failure.first)),
                 Handler::Group { index, call } => call(index, &args).map_err(|failure| {
@@ -703,6 +822,244 @@ mod tests {
     use std::cell::Cell;
 
     use super::*;
+
+    const CLIP_RANGES: [(u64, u64); 2] = [(0x903690, 0x9038cd), (0x9949d0, 0x994fcf)];
+
+    fn clip_test_image() -> Option<Vec<u8>> {
+        use std::io::{Read, Seek, SeekFrom};
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../../temp/perf-runs/native/elf/eboot.bin");
+        let mut eboot = match std::fs::File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(error) => panic!("{error}"),
+        };
+        let helper = (0x1d182f0, 0x1d18301);
+        let mut image = vec![0; helper.1 as usize];
+        for (start, end) in CLIP_RANGES.into_iter().chain([helper]) {
+            eboot.seek(SeekFrom::Start(0xfe50 + start)).unwrap();
+            eboot.read_exact(&mut image[start as usize..end as usize]).unwrap();
+        }
+        Some(image)
+    }
+
+    fn clip_test_registry(p: &mut Patcher<'_>, enabled: bool) -> Registry {
+        let mut plan = Plan {
+            admitted: Vec::new(), refused: Vec::new(), clip_image: None, clip_hooks_requested: enabled, clip_stamp_image: false,
+        };
+        plan_clip(&mut plan, p.image_view(), &[]);
+        let mut registry = Registry {
+            physical: Vec::new(), refused: plan.refused, instance: Ok(()),
+            clip_image: None, clip_hooks_requested: plan.clip_hooks_requested, clip_stamp_image: plan.clip_stamp_image,
+        };
+        for group in plan.admitted {
+            if let Err(failed) = add_group(p, &CLIP_RANGES, &mut registry, group) {
+                registry.refused.push(failed);
+            }
+        }
+        registry
+    }
+
+    #[test]
+    fn packet_install_report_lists_all_five_sites_without_reader_timing() {
+        crate::hle::kernel::time::init();
+        let mut registry = Registry {
+            physical: Vec::new(), refused: Vec::new(), instance: Ok(()),
+            clip_image: Some(true), clip_hooks_requested: true, clip_stamp_image: true,
+        };
+        let physical = |group, site: Site| Box::new(Physical {
+            code: site.code, abi: site.abi, gate: AtomicU32::new(0), counter: None,
+            optional: site.optional, subscribers: vec![(group, site.handler)], registration: None,
+        });
+        let lifetime = super::super::lifetime_sites();
+        registry.physical.extend(lifetime.hooks.into_iter().map(|site| physical(lifetime.name, site)));
+        let window = reader::Window {
+            packet: false, packet_full_rate: false, site_timers: false, legacy: true,
+            seal_order: false, epoch: u64::MAX, cull_join: false, edges: None, complete: false,
+            eligible: 0, sampled: 0, full_rate: false, disables: &[], tsc_pair_ticks: 0.0, native_gaps: false,
+        };
+        let report = |registry: &Registry| {
+            let mut out = String::new();
+            reader::render(&mut out, "L", &window, 8, 0.0, Some(registry));
+            out
+        };
+        let before = report(&registry);
+        let timed_sites = registry.sites().collect::<Vec<_>>();
+        for group in [clip_sites(), super::super::viewport_bind::sites()] {
+            registry.physical.extend(group.hooks.into_iter().map(|site| physical(group.name, site)));
+        }
+
+        let after = report(&registry);
+        let is_packet_install = |row: &str| row.starts_with("NPASS READER_INSTALL ")
+            && (row.contains(" group=packet_depth_clip ") || row.contains(" group=packet_viewport_bind "));
+        assert_eq!(after.lines().filter(|row| is_packet_install(row)).collect::<Vec<_>>(), [
+            "NPASS READER_INSTALL label=L group=packet_depth_clip rva=0x903871 status=installed reason=none",
+            "NPASS READER_INSTALL label=L group=packet_depth_clip rva=0x994b22 status=installed reason=none",
+            "NPASS READER_INSTALL label=L group=packet_depth_clip rva=0x994f35 status=installed reason=none",
+            "NPASS READER_INSTALL label=L group=packet_viewport_bind rva=0x911f44 status=installed reason=none",
+            "NPASS READER_INSTALL label=L group=packet_viewport_bind rva=0x912486 status=installed reason=none",
+        ]);
+        assert_eq!(registry.sites().collect::<Vec<_>>(), timed_sites);
+        let reports_install_or_cost = |row: &str| row.starts_with("NPASS READER_INSTALL ") || row.starts_with("NPASS COST ");
+        assert!(before.lines().filter(|row| reports_install_or_cost(row))
+            .eq(after.lines().filter(|row| reports_install_or_cost(row) && !is_packet_install(row))));
+        assert!(registry.physical.iter().all(|site| site.gate.load(Ordering::Relaxed) == 0));
+
+        registry.physical.retain(|site| !clip::SITES.contains(&site.code.rva));
+        registry.refused.push(Refusal { group: clip::GROUP, rva: clip::OPEN,
+            reason: clip::IMAGE_MISMATCH.into(), optional: false });
+        let failed = report(&registry);
+        assert!(failed.contains("NPASS READER_INSTALL label=L group=packet_depth_clip rva=0x994b22 status=refused reason=\"depth_clip_image_mismatch\""));
+        assert_eq!(failed.lines().filter(|row| is_packet_install(row) && row.contains(" status=installed ")).count(), 2);
+    }
+
+    #[test]
+    fn lane_7b_clip_real_image_plans_installs_and_refuses_original_byte_flips() {
+        use crate::gpu::native_pass::packet::{
+            assert_clip_hooks_off_keeps_packet_disposition, assert_clip_image_refuses_two_walks,
+        };
+        let Some(mut image) = clip_test_image() else { return; };
+        let following = clip::SITES.map(|site| image[site as usize + clip::ORIGINAL.len()]);
+        let mut tramp = [0; 16 * 1024];
+        let mut p = Patcher {
+            image: &mut image, base: 0x2000_0000, tls_slot_disp: 0, tramp_base: 0x2400_0000,
+            tramp: &mut tramp, tramp_used: 0, hook_allocator: None, native_arena: None,
+        };
+        let off = clip_test_registry(&mut p, false);
+        assert_eq!(off.clip_hook_image(), None);
+        assert!(off.physical.is_empty());
+        assert_eq!(p.tramp_used, 0);
+        assert!(clip::original_matches(p.image_view()));
+        assert_clip_hooks_off_keeps_packet_disposition();
+
+        for site in clip::SITES {
+            for offset in 0..clip::ORIGINAL.len() {
+                let at = site as usize + offset;
+                p.image[at] ^= 1;
+                let registry = clip_test_registry(&mut p, true);
+                assert!(registry.physical.is_empty());
+                assert_eq!(registry.refused[0].reason, clip::IMAGE_MISMATCH);
+                assert_clip_image_refuses_two_walks(registry.clip_hook_image());
+                assert_eq!(p.image[at], clip::ORIGINAL[offset] ^ 1);
+                p.image[at] ^= 1;
+            }
+        }
+        assert_eq!(p.tramp_used, 0);
+        let registry = clip_test_registry(&mut p, true);
+        assert_eq!(registry.clip_hook_image(), Some(true), "{:?}", registry.refused);
+        assert_eq!(registry.physical.len(), 3);
+        assert!(registry.physical.iter().all(|site| site.gate.load(Ordering::Relaxed) == 0));
+        for (site, after) in clip::SITES.into_iter().zip(following) {
+            assert_eq!(p.image[site as usize], 0xe9);
+            assert_eq!(p.image[site as usize + clip::ORIGINAL.len()], after);
+        }
+    }
+
+    #[test]
+    fn lane_7b_clip_real_jump_readback_refuses_installed_byte_flips_and_rolls_back() {
+        use crate::gpu::native_pass::packet::assert_clip_image_refuses_two_walks;
+        let Some(mut image) = clip_test_image() else { return; };
+        let gate = AtomicU32::new(0);
+        let specs = clip::SITES.map(|rva| GatedHook {
+            rva, len: clip::ORIGINAL.len(), arg: 0,
+            handler: GatedHandler::Arguments { call: dispatch, xmm: 0, xmm_gate: PACKET, timing_mask: 0 },
+            gate: Some((gate.as_ptr() as u64, PACKET)), timing: None,
+        });
+        let mut tramp = [0; 16 * 1024];
+        let mut p = Patcher {
+            image: &mut image, base: 0x2000_0000, tls_slot_disp: 0, tramp_base: 0x2400_0000,
+            tramp: &mut tramp, tramp_used: 0, hook_allocator: None, native_arena: None,
+        };
+        assert!(install_clip(&mut p, &CLIP_RANGES[..1], &specs).is_err());
+        assert!(clip::original_matches(p.image_view()));
+        assert_clip_image_refuses_two_walks(Some(false));
+
+        for site in clip::SITES {
+            for offset in 0..clip::ORIGINAL.len() {
+                let targets = install_clip_targets(&mut p, &CLIP_RANGES, &specs).unwrap();
+                assert!(clip::verify_readback(p.image, p.base, targets).is_ok());
+                p.image[site as usize + offset] ^= 1;
+                let result = clip::verify_readback(p.image, p.base, targets);
+                assert_eq!(result, Err(site));
+                assert_clip_image_refuses_two_walks(Some(result.is_ok()));
+                assert!(clip::original_matches(p.image_view()));
+                p.tramp_used = 0;
+                p.hook_allocator = None;
+            }
+        }
+    }
+
+    #[test]
+    fn lane_7b_clip_trampoline_replays_the_dirty_clear_and_resumes() {
+        static CALLBACKS: AtomicU32 = AtomicU32::new(0);
+        static ENCODER_BYTES: AtomicU64 = AtomicU64::new(0);
+
+        extern "sysv64" fn capture(regs: *const u64, _: u32, _: u32, _: *const [u8; 16]) -> *const u64 {
+            let encoder = unsafe { *regs.add(14) as *const u8 };
+            let dirty = unsafe { *encoder.add(0x0e) };
+            let word = unsafe { encoder.add(0xfc).cast::<u32>().read_unaligned() };
+            ENCODER_BYTES.store(u64::from(word) << 8 | u64::from(dirty), Ordering::Relaxed);
+            CALLBACKS.fetch_add(1, Ordering::Relaxed);
+            std::ptr::null()
+        }
+
+        let executable = ReaderHook(unsafe { VirtualAlloc(std::ptr::null(), 4096,
+            MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) });
+        assert!(!executable.0.is_null());
+        let base = executable.0 as u64;
+        let bytes = unsafe { std::slice::from_raw_parts_mut(executable.0.cast::<u8>(), 4096) };
+        let (image, tramp) = bytes.split_at_mut(128);
+        // Save R14, install E, remember RSP in R8 and set carry. After the
+        // hook, return CF, ZF and a bit showing that RSP was preserved.
+        let prefix = [0x41, 0x56, 0x49, 0x89, 0xfe, 0x49, 0x89, 0xe0, 0xf9];
+        let suffix = [0x9c, 0x58, 0x83, 0xe0, 0x41, 0x4c, 0x39, 0xc4, 0x0f, 0x94, 0xc2,
+            0x0f, 0xb6, 0xd2, 0xc1, 0xe2, 0x07, 0x09, 0xd0, 0x41, 0x5e, 0xc3];
+        let rva = prefix.len();
+        let resume = rva + clip::ORIGINAL.len();
+        let len = resume + suffix.len();
+        image[..rva].copy_from_slice(&prefix);
+        image[rva..resume].copy_from_slice(&clip::ORIGINAL);
+        image[resume..len].copy_from_slice(&suffix);
+        image.copy_within(..len, 64);
+        let gate = AtomicU32::new(0);
+        let mut p = Patcher {
+            base, image, tramp, tramp_base: base + 128, tramp_used: 0,
+            tls_slot_disp: 0, hook_allocator: None, native_arena: None,
+        };
+        let mut targets = [0];
+        p.hook_group_with_targets(&[(0, len as u64)], &[GatedHook {
+            rva: rva as u64, len: clip::ORIGINAL.len(), arg: 0,
+            handler: GatedHandler::Arguments { call: capture, xmm: 0, xmm_gate: PACKET, timing_mask: 0 },
+            gate: Some((gate.as_ptr() as u64, PACKET)), timing: None,
+        }], &mut targets).unwrap();
+        assert_eq!(p.image[rva..resume], crate::patch::enc_jmp(base + rva as u64, targets[0]).unwrap());
+        assert_eq!(p.image[resume..len], suffix);
+
+        let mut protection = 0;
+        assert_ne!(unsafe { VirtualProtect(executable.0, 4096, PAGE_EXECUTE_READ, &mut protection) }, 0);
+        assert_ne!(unsafe { FlushInstructionCache(GetCurrentProcess(), executable.0, 4096) }, 0);
+        let baseline: extern "sysv64" fn(*mut u8) -> u32 = unsafe { std::mem::transmute(base + 64) };
+        let hooked: extern "sysv64" fn(*mut u8) -> u32 = unsafe { std::mem::transmute(base) };
+        let mut encoder = [0; 0x100];
+        let word = clip::CLOSED_WORD | 0x8000b;
+        encoder[0xfc..].copy_from_slice(&word.to_le_bytes());
+        for (dirty, expected_flags) in [(0xf1, 0x80), (1, 0xc0)] {
+            encoder[0x0e] = dirty;
+            assert_eq!(baseline(encoder.as_mut_ptr()), expected_flags);
+            let cleared = encoder[0x0e];
+            encoder[0x0e] = dirty;
+            assert_eq!(hooked(encoder.as_mut_ptr()), expected_flags);
+            assert_eq!(encoder[0x0e], cleared);
+        }
+        assert_eq!(CALLBACKS.load(Ordering::Relaxed), 0);
+        gate.store((17 << FLAGS) | PACKET, Ordering::Release);
+        encoder[0x0e] = 0xf1;
+        assert_eq!(hooked(encoder.as_mut_ptr()), 0x80);
+        assert_eq!(encoder[0x0e], 0xf0);
+        assert_eq!(CALLBACKS.load(Ordering::Relaxed), 1);
+        assert_eq!(ENCODER_BYTES.load(Ordering::Relaxed), u64::from(word) << 8 | 0xf1);
+    }
 
     #[test]
     fn copy_totals_exclude_load_and_preserve_a_pair_across_wrap() {
@@ -1132,7 +1489,8 @@ mod tests {
             tramp_base: 0x2400_0000, tramp: &mut tramp, tramp_used: 0, hook_allocator: None, native_arena: None,
         };
         patcher.hook_group(&ranges, &extra).unwrap();
-        let mut registry = Registry { physical: Vec::new(), refused: Vec::new(), instance: Ok(()) };
+        let mut registry = Registry { physical: Vec::new(), refused: Vec::new(), instance: Ok(()),
+            clip_image: None, clip_hooks_requested: false, clip_stamp_image: false };
         for group in required.into_iter().chain(optional) {
             add_group(&mut patcher, &ranges, &mut registry, group).unwrap();
         }

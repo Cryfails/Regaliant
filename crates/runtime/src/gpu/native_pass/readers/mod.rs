@@ -6,6 +6,8 @@ mod projection;
 pub(super) use projection::{Projection, projection_counts, prepare as prepare_projection};
 pub(super) mod cull;
 mod sites;
+#[path = "../viewport_bind.rs"]
+pub(super) mod viewport_bind;
 pub(super) use projection::memory_usage as projection_memory;
 pub(super) use shader::{PACKET_PAIR_LIMIT, PacketHeader, PacketHeaderError, packet_header, packet_header_snapshot};
 pub(super) use pass::packet_color_formats;
@@ -36,7 +38,7 @@ pub(super) fn receipt_memory() -> (super::memory::Usage, super::memory::Usage, s
 mod state;
 
 pub(crate) use sites::{install_sites, plan_sites, Plan};
-pub(super) use sites::{arm, end, registry, stop, MAX_EPOCH, MAX_SITES, DEFAULT_OFF, CULL_ON_DISABLES, ORDER_ON_DISABLES, ORDER_ON_CULL_OFF};
+pub(super) use sites::{arm, end, registry, stop, Registry, MAX_EPOCH, MAX_SITES, DEFAULT_OFF, CULL_ON_DISABLES, ORDER_ON_DISABLES, ORDER_ON_CULL_OFF};
 pub(super) use sites::{capture_registration, render_registration, render_registration_load};
 pub(super) use state::Loss;
 pub(super) use state::{book_counts, fixed_counts, prepare as prepare_book};

@@ -156,13 +156,22 @@ struct Control {
     active: Option<Window>,
     result: Option<String>,
     oldcore_price: oldcore::Price,
+    clip_stamp_replay: u64,
 }
 
 static CONTROL: Mutex<Control> = Mutex::new(Control {
     active: None,
     result: None,
     oldcore_price: oldcore::Price { base: None, matched: None },
+    clip_stamp_replay: 0,
 });
+
+/// Replay publishes its active flag before taking this lock. An arm that already passed
+/// the replay check finishes here before replay stops its stamp and enqueues any work.
+pub(in crate::gpu) fn stop_stamp_for_replay() {
+    let _control = CONTROL.lock();
+    super::clip::stamp::stop();
+}
 
 // The runner's control commands run outside the CP and display threads.
 pub(crate) fn reset() -> Result<(), &'static str> {
@@ -182,6 +191,8 @@ pub(crate) fn reset() -> Result<(), &'static str> {
     super::packet::stop();
     super::direct::counts::arm_keys(false);
     super::direct::counts::words_cmp::arm(false);
+    super::clip::stamp::stop();
+    super::handover::set_clip_init(false);
     super::rres_w2::stop();
     super::witness::lower_draw::arm(0);
     EPOCH.store(0, Ordering::Release);
@@ -266,6 +277,12 @@ struct ArmOptions {
     c3_stop_trace: bool,
     /// C2_WORDS_CMP, old side: the draw hook records each member's SGPR words (native_emit=2 only).
     words_cmp: bool,
+    clip_check: bool,
+    clip_hooks: bool,
+    clip_stamp: bool,
+    clip_stamp_audit: bool,
+    clip_stamp_diag: bool,
+    viewport_hooks: bool,
     view: Option<u32>,
     oldcore_time: oldcore::Mode,
     oldcore_fail: bool,
@@ -301,6 +318,12 @@ impl ArmOptions {
                     options.c2w = true;
                     options.c2_fault = word.ends_with('4');
                 }
+                "clip_check" => options.clip_check = true,
+                "clip_hooks" => options.clip_hooks = true,
+                "clip_stamp" => options.clip_stamp = true,
+                "clip_stamp_audit" => options.clip_stamp_audit = true,
+                "clip_stamp_diag" => options.clip_stamp_diag = true,
+                "viewport_hooks" => options.viewport_hooks = true,
                 "oldcore_time=match" => options.oldcore_time = oldcore::Mode::Match,
                 "oldcore_time=timed" => options.oldcore_time = oldcore::Mode::Timed,
                 "oldcore_fail=1" => options.oldcore_fail = true,
@@ -315,7 +338,12 @@ impl ArmOptions {
 
     fn packet_options(mut self, label: &str) -> Result<Self, &'static str> {
         if self.w0_sync_cause && label != "W0" { return Err(USAGE); }
-        if (self.preset_hook || self.armed_ro_reads || self.site_timers || self.legacy_reads || self.witness_b) && !packet_label(label) { return Err(USAGE); }
+        if (self.preset_hook || self.armed_ro_reads || self.site_timers || self.legacy_reads
+            || self.witness_b || self.clip_check || self.clip_hooks || self.clip_stamp || self.clip_stamp_audit || self.clip_stamp_diag || self.viewport_hooks)
+            && !packet_label(label) { return Err(USAGE); }
+        if self.clip_stamp && !self.clip_hooks { return Err("clip_stamp requires clip_hooks"); }
+        if self.clip_stamp_audit && !self.clip_stamp { return Err("clip_stamp_audit requires clip_stamp"); }
+        if self.clip_stamp_diag && !self.clip_stamp { return Err("clip_stamp_diag requires clip_stamp"); }
         if self.refuse_armed && (label != "K" || self.armed_ro_reads) { return Err(USAGE); }
         if self.c2w && (!c3_label(label) || self.legacy_reads) { return Err(USAGE); }
         if self.c2_fault != (label == "F") { return Err(USAGE); }
@@ -451,6 +479,14 @@ pub(crate) fn arm<'a>(
             return Err("reader capture requires DS_NATIVE_PASS_HOOKS=1 at startup");
         }
         if options.draw_sites { draw_sites::require_hooks()?; }
+        if options.clip_hooks && readers::registry().and_then(|registry| registry.clip_hook_image()).is_none() {
+            return Err("clip_hooks requires DS_NPASS_CLIP_HOOKS=1 at startup");
+        }
+        if (options.clip_check && !options.clip_hooks || options.viewport_hooks)
+            && readers::registry().and_then(|registry| registry.clip_image).is_none()
+        {
+            return Err("clip_check and viewport_hooks require DS_NPASS_7B=1 at startup");
+        }
         if options.fam2_rows && !super::span::fam2::rows::ready() {
             return Err("npass arm fam2_rows needs a level 1 label and the row marker hooks");
         }
@@ -492,6 +528,11 @@ fn arm_window<'a>(
     if control.active.is_some() {
         return Err("npass arm requires the previous window to be reported or reset");
     }
+    if options.clip_stamp && crate::gpu::replay::active() {
+        control.clip_stamp_replay += 1;
+        crate::info!("NPASS CLIP_STAMP_ARM label={label} clip_stamp_replay={}", control.clip_stamp_replay);
+        return Err("clip_stamp_replay");
+    }
     require_hooks(options)?;
     if label == "W2" && tune::draw_repeat() { return Err("npass arm W2 requires draw_repeat=0"); }
     let oldcore_only = options.oldcore_time != oldcore::Mode::Off;
@@ -509,7 +550,7 @@ fn arm_window<'a>(
     }
     let epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
     super::fault::reset();
-    if epoch > readers::MAX_EPOCH.min(EPOCH_NUMBER) || (draw_sites && epoch > draw_sites::MAX_EPOCH) {
+    if epoch > readers::MAX_EPOCH.min(EPOCH_NUMBER).min(super::packet::EPOCH_LIMIT) || (draw_sites && epoch > draw_sites::MAX_EPOCH) {
         return Err("npass window epoch exhausted");
     }
     let handover = (level == 3).then(|| super::handover::Score::arm(epoch)).transpose()?;
@@ -603,9 +644,25 @@ fn arm_window<'a>(
             let (fe2, r2_check, late_place, img_once) = (config.fe2 as u8, config.r2_check as u8, config.late_place, config.img_once);
             crate::info!("NPASS RRES_HEADER label={label} fe2={fe2} r2_check={r2_check} late_place={late_place} img_once={img_once}");
         }
+        let clip_image = if options.clip_hooks {
+            Some(readers::registry().and_then(|registry| registry.clip_hook_image()) == Some(true))
+        } else {
+            options.clip_check.then(|| readers::registry().and_then(|registry| registry.clip_image) == Some(true))
+        };
+        let viewport_image = options.viewport_hooks.then(|| readers::registry().is_some_and(|registry| registry.viewport_image()));
+        if options.clip_stamp {
+            // The fold runs from here on, one flip or more before the comparison window counts.
+            let ready = super::CB_INIT_INSTALLED.load(Ordering::Acquire)
+                && readers::registry().is_some_and(|registry| registry.clip_stamp_image());
+            super::clip::stamp::arm(epoch, ready);
+            super::clip::stamp::arm_audit(options.clip_stamp_audit);
+            super::clip::stamp::arm_diag(options.clip_stamp_diag);
+            super::handover::set_clip_init(ready);
+        }
         if options.w0_sync_cause { super::rres_w::arm_sync_cause(epoch); }
         super::packet::arm(epoch, packet_only, options.preset_hook, options.armed_ro_reads,
-            options.site_timers, options.legacy_reads, label, options.witness_b, rres_w, label == "W2", c3);
+            options.site_timers, options.legacy_reads, label, options.witness_b, rres_w, label == "W2", c3,
+            clip_image, viewport_image, options.clip_hooks);
     }
     readers::arm(epoch, reader_capture && level == 1, level == 1 && !packet_only && !oldcore_only, reader_disables);
     if draw_sites {
@@ -652,7 +709,7 @@ pub(super) fn readers_off(finish: impl FnOnce()) {
 }
 
 pub(crate) const USAGE: &str =
-    "usage: npass reset | npass arm <X|A|H|E1|A2|K|K2|K2T|N|U|F|R|TM|T|W|W0|W2|L|A3|P|A4|O1|O2|O3|S> <8|32|128> [seal_order=<0|1>] [cull_join=<0|1>] [lower_draw] [fam2_rows] [draw_sites=<0|1>] [reader_proof=<0|1>] [setters] [preset_hook] [armed_ro_reads|refuse_armed] [site_timers] [legacy_reads] [witness_b] [w0_sync_cause=1] [native_emit=2|4] [words_cmp] [c3_stop_trace] [oldcore_time=<match|timed>] [oldcore_fail=1] [view=<n>] | npass report | npass switch stream_receipts <0|1> | npass fault_shadow <0|1>";
+    "usage: npass reset | npass arm <X|A|H|E1|A2|K|K2|K2T|N|U|F|R|TM|T|W|W0|W2|L|A3|P|A4|O1|O2|O3|S> <8|32|128> [seal_order=<0|1>] [cull_join=<0|1>] [lower_draw] [fam2_rows] [draw_sites=<0|1>] [reader_proof=<0|1>] [setters] [preset_hook] [armed_ro_reads|refuse_armed] [site_timers] [legacy_reads] [witness_b] [w0_sync_cause=1] [clip_check] [clip_hooks] [clip_stamp] [clip_stamp_audit] [clip_stamp_diag] [viewport_hooks] [native_emit=2|4] [words_cmp] [c3_stop_trace] [oldcore_time=<match|timed>] [oldcore_fail=1] [view=<n>] | npass report | npass switch stream_receipts <0|1> | npass fault_shadow <0|1>";
 
 fn require_measurement() -> Result<(), &'static str> {
     if flightrec::measurement_owned_by(flightrec::MeasurementOwner::NativePass) {
@@ -692,6 +749,14 @@ pub(super) fn score_fixture_entry(epoch: u64) {
     // Used in an isolated child with no live flight recorder.
     FIRST.store(0, Ordering::Relaxed);
     LAST.store(1, Ordering::Relaxed);
+    EPOCH.store(epoch, Ordering::Release);
+}
+
+#[cfg(test)]
+pub(super) fn viewport_fixture_window(epoch: u64, first: u64) {
+    CUTS.get_or_init(|| (0..CUT_SLOTS).map(|_| flightrec::MeasurementSlot::new()).collect());
+    FIRST.store(first, Ordering::Relaxed);
+    LAST.store(first + LONG_INTERVALS as u64, Ordering::Relaxed);
     EPOCH.store(epoch, Ordering::Release);
 }
 
@@ -850,6 +915,7 @@ pub(in crate::gpu) fn capture_cut(sequence: u64) {
         readers::proof::cut(epoch & EPOCH_NUMBER, sequence);
     }
     if last != 0 && (sequence == first || sequence == last) {
+        super::packet::capture_viewport_cut(epoch & EPOCH_NUMBER, sequence == last);
         readers::capture_registration(epoch & EPOCH_NUMBER, sequence == last);
     }
     if sequence == last {
@@ -942,6 +1008,8 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
         }
         super::direct::counts::arm_keys(false);
         super::direct::counts::words_cmp::arm(false);
+        super::clip::stamp::stop();
+        super::handover::set_clip_init(false);
         let submissions = if rres_label(window.label) || window.w2.is_some() {
             super::packet::rres_submission_status(window.epoch)
         } else {
@@ -1217,13 +1285,16 @@ impl Window {
         if packet_label(self.label) {
             let clean = self.reader_capture && complete && walk_complete
                 && !out.lines().any(|line| line.starts_with("NPASS READER_LOSS "));
-            super::packet::render(&mut out, self.label, self.options.view, &comparison, clean);
+            super::packet::render(&mut out, self.label, self.options.view, &comparison, clean, self.epoch);
             super::packet::render_c2w(&mut out, self.label, self.options.view, intervals, self.pair_ticks, self.c3.as_deref());
             if let Some(c3) = &self.c3 {
                 super::packet::render_c3(&mut out, self.label, self.options.view, intervals, self.pair_ticks, c3);
             }
             if self.options.c2w || super::direct::store::startup::stamp_enabled() {
                 super::direct::store_client::render(&mut out, self.label);
+            }
+            if self.options.clip_stamp {
+                super::clip::stamp::render(&mut out, self.label, self.options.view, self.epoch, intervals);
             }
             if self.label == "K2T" {
                 super::packet::render_header_window(&mut out, self.epoch,
@@ -1491,6 +1562,41 @@ mod tests {
             assert!(armed.site_timers && armed.legacy_reads && armed.armed_ro_reads);
         }
         assert!(options.packet_options("A").is_err());
+    }
+
+    #[test]
+    fn clip_stamp_replay_refuses_an_arm_during_replay() {
+        let _serial = ARM_TEST.lock();
+        let owner = flightrec::MeasurementOwner::NativePass;
+        flightrec::measurement_enable(owner, true);
+        let attempt = |words: &[&str]| arm_window("K2", "8", words.iter().copied(),
+            || [1, 0, 0, 1], |_| Err("reached hook checks"));
+        let before = CONTROL.lock().clip_stamp_replay;
+        crate::gpu::replay::set_active_for_test(true);
+        let refused = arm_window("K2", "8", ["clip_hooks", "clip_stamp"], || [1, 0, 0, 1], |_| Ok(()));
+        if refused.is_ok() { reset().unwrap(); }
+        let hooks_only = attempt(&["clip_hooks"]);
+        crate::gpu::replay::set_active_for_test(false);
+        let after = attempt(&["clip_hooks", "clip_stamp"]);
+        flightrec::measurement_enable(owner, false);
+        assert_eq!(refused, Err("clip_stamp_replay"));
+        assert_eq!(hooks_only, Err("reached hook checks"));
+        assert_eq!(after, Err("reached hook checks"));
+        assert_eq!(CONTROL.lock().clip_stamp_replay, before + 1);
+    }
+
+    #[test]
+    fn clip_stamp_diag_needs_clip_stamp_and_is_off_by_default() {
+        assert!(!ArmOptions::parse(["clip_hooks", "clip_stamp"]).unwrap().clip_stamp_diag);
+        assert!(ArmOptions::parse(["clip_hooks", "clip_stamp", "clip_stamp_diag"]).unwrap().packet_options("K2").unwrap().clip_stamp_diag);
+        assert!(ArmOptions::parse(["clip_hooks", "clip_stamp_diag"]).unwrap().packet_options("K2").is_err());
+    }
+
+    #[test]
+    fn clip_stamp_has_one_mode_and_the_walk_mode_is_gone() {
+        assert!(ArmOptions::parse(["clip_hooks", "clip_stamp"]).unwrap().packet_options("K2").is_ok());
+        assert!(ArmOptions::parse(["clip_hooks", "clip_stamp", "clip_stamp_mode=walk"]).is_err());
+        assert!(ArmOptions::parse(["clip_hooks", "clip_stamp", "clip_stamp_mode=hash"]).is_err());
     }
 
     #[test]

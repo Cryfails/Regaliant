@@ -3822,6 +3822,11 @@ pub(crate) fn queue_ids() -> Vec<u32> {
     QUEUES.lock().iter().map(|q| q.id).collect()
 }
 
+/// Each queue's newest submission sequence (its `submitted` count), for the clip stamp's arm.
+pub(crate) fn submitted_counts() -> Vec<(u32, u64)> {
+    QUEUES.lock().iter().map(|q| (q.id, q.submitted.load(Ordering::SeqCst))).collect()
+}
+
 /// Whether every queue has completed all the work queued to it.
 pub(crate) fn queues_idle() -> bool {
     QUEUES.lock().iter().all(|q| q.done.load(Ordering::SeqCst) >= q.submitted.load(Ordering::SeqCst))
@@ -4819,6 +4824,7 @@ pub(crate) fn submit(queue_id: u32, buffers: Vec<(u64, u32)>, observed: Option<o
     // (Core2, `tune core2_cplan`: a compute queue's submission goes to its plan, `core2::cplan`.)
     let cplan_bufs = (queue_id != GFX && tune::core2() != 0 && core2::cplan::wanted()).then(|| buffers.clone());
     let packet = native_pass::packet::prepare_submission(queue_id, &buffers);
+    let clip_stamp = native_pass::clip::stamp::prepare(queue_id, &buffers);
     let native = native.and_then(|entries| {
         let spans = native_pass::span::prepare_submission(queue_id, &buffers, &entries);
         (!spans.is_empty()).then_some((entries, spans))
@@ -4883,6 +4889,7 @@ pub(crate) fn submit(queue_id: u32, buffers: Vec<(u64, u32)>, observed: Option<o
     }
     // In queue order (under the queue's lock): the replay keeps each queue's.
     replay::note_submitted(queue_id, &buffers);
+    native_pass::clip::stamp::apply(index, &clip_stamp, &packet);
     let order = native_pass::span::seal_submission(q.id, index, &buffers, order_attempt);
     let native = native.and_then(|(entries, mut spans)| {
         native_pass::span::finalize_submission(&mut spans);

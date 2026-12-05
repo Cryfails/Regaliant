@@ -1201,6 +1201,7 @@ mod rres_try_tests {
 
     #[test]
     fn rres_view_try_checks_generation_and_refuses_a_busy_cache() {
+        let _test = IMAGES_TESTS.lock();
         use std::sync::atomic::Ordering::Acquire;
         let t = Tsharp::decode(&[1; 8]);
         let shared = SHARED_VIEWS.write();
@@ -1288,6 +1289,7 @@ mod rres_try_tests {
 
     #[test]
     fn rres_depth_growth_requires_a_current_no_growth_entry() {
+        let _test = IMAGES_TESTS.lock();
         let surface = depth_surface_fixture();
         let old = ImageKey {
             base: surface.base, format: surface.format, width: 32, height: 64,

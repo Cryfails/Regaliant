@@ -1,0 +1,44 @@
+NPASS PACKET_FIELD label=K2 field=color.formats class=1 equal=2 different=0 not_readable=0 reason=none old_equal= old_different= old_not_readable= label_note=none
+NPASS PACKET_FIELD label=K2 field=depth.format class=1 equal=2 different=0 not_readable=0 reason=none old_equal= old_different= old_not_readable=0 label_note=none
+NPASS PACKET_FIELD label=K2 field=blend.record class=1 equal=2 different=0 not_readable=0 reason=none old_equal= old_different= old_not_readable= label_note=none
+NPASS PACKET_FIELD label=K2 field=write.masks class=1 equal=2 different=0 not_readable=0 reason=none old_equal= old_different= old_not_readable= label_note=none
+NPASS PACKET_FIELD label=K2 field=argument.index_count class=2 equal=0 different=0 not_readable=0 reason=none old_equal= old_different= old_not_readable= label_note=none
+NPASS PACKET_FIELD label=K2 field=argument.instance_count class=2 equal=0 different=0 not_readable=0 reason=none old_equal= old_different= old_not_readable= label_note=none
+NPASS PACKET_FIELD label=K2 field=argument.first_index class=2 equal=0 different=0 not_readable=0 reason=none old_equal= old_different= old_not_readable= label_note=none
+NPASS PACKET_FIELD label=K2 field=argument.vertex_offset class=2 equal=0 different=0 not_readable=0 reason=none old_equal= old_different= old_not_readable= label_note=none
+NPASS PACKET_FIELD label=K2 field=argument.first_instance class=2 equal=0 different=0 not_readable=0 reason=none old_equal= old_different= old_not_readable= label_note=none
+NPASS PACKET_FIELD label=K2 field=argument.instance_location class=1 equal=0 different=0 not_readable=0 reason=none old_equal= old_different= old_not_readable= label_note=none
+NPASS PACKET_FIELD label=K2 field=argument.base class=1 equal=0 different=0 not_readable=0 reason=none old_equal= old_different= old_not_readable= label_note=none
+NPASS PACKET_FIELD label=K2 field=argument.offset class=1 equal=0 different=0 not_readable=0 reason=none old_equal= old_different= old_not_readable= label_note=none
+NPASS PACKET_FIELD label=K2 field=argument.modifier class=1 equal=0 different=0 not_readable=0 reason=none old_equal= old_different= old_not_readable= label_note=none
+NPASS PACKET_FIELD label=K2 field=index.base class=1 equal=0 different=0 not_readable=0 reason=none old_equal= old_different= old_not_readable= label_note=none
+NPASS PACKET_FIELD label=K2 field=index.count class=1 equal=0 different=0 not_readable=0 reason=none old_equal= old_different= old_not_readable= label_note=none
+NPASS PACKET_FIELD label=K2 field=index.width class=1 equal=0 different=0 not_readable=0 reason=none old_equal= old_different= old_not_readable= label_note=none
+NPASS PACKET_FIELD label=K2 field=stage.vertex class=1 equal=0 different=0 not_readable=0 reason=none old_equal= old_different= old_not_readable= label_note=none
+NPASS PACKET_FIELD label=K2 field=stage.pixel class=1 equal=0 different=0 not_readable=0 reason=none old_equal= old_different= old_not_readable= label_note=none
+NPASS PACKET_FIELD label=K2 field=stage.vertex.wave class=header_pair equal=1 different=0 not_readable=0 reason=none old_equal= old_different= old_not_readable= label_note=none
+NPASS PACKET_FIELD label=K2 field=stage.pixel.wave class=header_pair equal=0 different=1 not_readable=0 reason=none old_equal= old_different= old_not_readable= label_note=none
+NPASS PACKET_FIELD label=K2 field=spec.pixel.input_addr class=header_pair equal=0 different=1 not_readable=0 reason=none old_equal= old_different= old_not_readable= label_note=none
+NPASS PACKET_FIELD label=K2 field=spec.pixel.color_formats class=header_pair equal=0 different=1 not_readable=0 reason=none old_equal= old_different= old_not_readable= label_note=none
+NPASS PACKET_FIELD label=K2 field=spec.pixel.early_tests class=header_pair equal=0 different=1 not_readable=0 reason=none old_equal= old_different= old_not_readable= label_note=none
+NPASS PACKET_FIELD label=K2 field=dynamic.state.raster.mode class=1 equal=0 different=1 not_readable=0 reason=none old_equal= old_different= old_not_readable= label_note=none
+NPASS PACKET_FIELD label=K2 field=dynamic.state.raster.cull class=1 equal=1 different=0 not_readable=0 reason=none old_equal= old_different= old_not_readable= label_note=none
+NPASS PACKET_FIELD label=K2 field=dynamic.state.raster.bias0 class=1 equal=0 different=1 not_readable=0 reason=none old_equal= old_different= old_not_readable= label_note=none
+NPASS PACKET_FIELD label=K2 field=dynamic.state.raster.bias1 class=1 equal=0 different=1 not_readable=0 reason=none old_equal= old_different= old_not_readable= label_note=none
+NPASS PACKET_FIELD label=K2 field=dynamic.state.depth_stencil class=1 equal=0 different=0 not_readable=2 reason=pass_slot_stale old_equal= old_different= old_not_readable= label_note=none
+NPASS PACKET_FIELD label=K2 field=dynamic.state.stencil.reference class=1 equal=0 different=0 not_readable=2 reason=pass_slot_stale old_equal= old_different= old_not_readable= label_note=none
+NPASS PACKET_FIELD label=K2 field=raster.polygon_mode class=2 equal=0 different=1 not_readable=0 reason=none old_equal= old_different= old_not_readable= label_note=none
+NPASS PACKET_FIELD label=K2 field=root class=1 equal=1 different=0 not_readable=0 reason=none old_equal= old_different= old_not_readable= label_note=header_field_6_awaiting_his_word
+NPASS PACKET_FIELD label=K2 field=pipeline.topology class=1 equal=1 different=0 not_readable=0 reason=none old_equal= old_different= old_not_readable= label_note=none
+NPASS PACKET_FIELD label=K2 field=pass.attachments.depth.configured_format class=1 equal=0 different=0 not_readable=0 reason=none old_equal= old_different= old_not_readable=2 label_note=none
+NPASS PACKET_FIELD label=K2 field=viewport.extent class=1 equal=1 different=0 not_readable=0 reason=none old_equal= old_different= old_not_readable= label_note=viewport_from_pass_witness_expectation_only
+NPASS PACKET_FIELD label=K2 field=scissor.rectangle class=1 equal=1 different=0 not_readable=0 reason=none old_equal= old_different= old_not_readable= label_note=none
+NPASS PACKET_FIELD label=K2 field=pass.clear.depth class=1 equal=0 different=0 not_readable=0 reason=none old_equal= old_different= old_not_readable=2 label_note=none
+NPASS PACKET_FIELD label=K2 field=pass.render_area class=1 equal=2 different=0 not_readable=0 reason=none old_equal= old_different= old_not_readable= label_note=none
+NPASS PACKET_FIELD label=K2 field=viewport.y_sign class=witness equal=1 different=0 not_readable=0 reason=none old_equal= old_different= old_not_readable= label_note=viewport_from_pass_witness_expectation_only first_observed=[0xc3000000,0x43000000]
+NPASS PACKET_FIELD label=K2 field=viewport.depth_range class=witness equal=1 different=0 not_readable=0 reason=none old_equal= old_different= old_not_readable= label_note=viewport_from_pass_witness_expectation_only first_observed=[0x0,0x3f800000]
+NPASS PACKET_FIELD label=K2 field=dynamic.state.raster.bias_clamp class=witness equal=1 different=0 not_readable=0 reason=none old_equal= old_different= old_not_readable= label_note=public_table_not_a_console_capture
+NPASS PACKET_FIELD label=K2 field=raster.depth_clip class=1 equal=1 different=1 not_readable=0 reason=none old_equal= old_different= old_not_readable=0 label_note=game_immediate_closed_window
+NPASS PACKET_FIELD label=K2 field=dynamic.state.raster.front_face class=1 equal=1 different=0 not_readable=0 reason=none old_equal= old_different= old_not_readable= label_note=none
+NPASS PACKET_FIELD label=K2 field=dynamic.state.raster.depth_bias_enable class=1 equal=0 different=0 not_readable=0 reason=none old_equal= old_different= old_not_readable= label_note=none
+NPASS PACKET_MATCH label=K2 sealed=1 matched=1 unmatched=0 hash_equal=1 hash_different=0 handed_over=2

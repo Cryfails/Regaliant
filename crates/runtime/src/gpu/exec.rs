@@ -12364,17 +12364,31 @@ pub fn pending_writes(base: u64, size: u64) -> Option<u64> {
 
 /// `wait_done` for at most `max`; whether batch `seq` completed.
 pub fn wait_done_for(seq: u64, max: std::time::Duration) -> bool {
+    wait_done_for_result(seq, max) == WaitDoneResult::Completed
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) enum WaitDoneResult {
+    Completed,
+    TimedOut,
+    Shutdown,
+}
+
+pub(super) fn wait_done_for_result(seq: u64, max: std::time::Duration) -> WaitDoneResult {
     push_give_owed();
     let until = std::time::Instant::now() + max;
     let mut d = DONE.lock();
     while *d < seq {
         let now = std::time::Instant::now();
-        if now >= until || super::shutting_down() {
-            return false;
+        if now >= until {
+            return WaitDoneResult::TimedOut;
+        }
+        if super::shutting_down() {
+            return WaitDoneResult::Shutdown;
         }
         DONE_CV.wait_for(&mut d, (until - now).min(std::time::Duration::from_millis(100)));
     }
-    true
+    WaitDoneResult::Completed
 }
 
 /// The latest unfinished batch that writes guest [a, a+n) (its written

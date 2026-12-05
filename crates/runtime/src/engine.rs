@@ -1839,6 +1839,8 @@ pub(crate) extern "sysv64" fn handover_cb_init(regs: *const u64, _arg: u32) {
     use crate::gpu::native_pass::{handover, order};
     let epoch = order::epoch();
     if epoch != 0 { order::construct(epoch, cb, begin, end); }
+    let stamp_epoch = crate::gpu::native_pass::clip::stamp::epoch();
+    if stamp_epoch != 0 { crate::gpu::native_pass::clip::stamp::construct(stamp_epoch, cb, begin, end); }
     if handover::tracking() { handover::init_intent(cb, begin, end); }
 }
 

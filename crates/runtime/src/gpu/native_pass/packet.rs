@@ -6,6 +6,8 @@ use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, AtomicU64, Ordering::*};
 
 use super::readers::pool::DemandZero;
+use super::readers::viewport_bind::{self, Outcome as ViewportOutcome};
+use super::clip;
 use crate::mem::{GuestCopyError, WalkArmChoice, WalkArmPolicy, WalkCopyObservation};
 use super::cost::reader::{self, PacketTimer, Phase};
 use super::viewport::{BIAS_CLAMP_RESET, PASS_VIEWPORT, ViewRows, console_words, extent_in_range, viewport_from_pass};
@@ -170,6 +172,7 @@ impl RasterValue {
 #[derive(Clone, Copy, Debug)]
 struct OpenValues {
     pass: Read<PassSlot>,
+    viewport: Option<ViewportOutcome>,
     raster: [Read<RasterValue>; 3],
     polygon: Read<u8>,
     preset: Read<[u8; 32]>,
@@ -182,7 +185,7 @@ struct OpenValues {
 impl Default for OpenValues {
     fn default() -> Self {
         Self {
-            pass: Err(Gap::PassSetup), raster: [Err(Gap::Read); 3], polygon: Err(Gap::Read),
+            pass: Err(Gap::PassSetup), viewport: None, raster: [Err(Gap::Read); 3], polygon: Err(Gap::Read),
             preset: Err(Gap::Read), stencil: Err(Gap::Read), witness_label: true, raster_check: None,
             compacted_indices: None,
         }
@@ -307,6 +310,8 @@ struct Walk {
     span_end: u64,
     hash: u64,
     pass_serial: u64,
+    clip_changed: bool,
+    clip_open: ClipProof,
     armed_ro_reads: bool,
     legacy_reads: bool,
     count: usize,
@@ -409,7 +414,7 @@ pub(super) struct PassSlot {
     pad1: [u8; 3],
     ds_ret_rva: u32,
     ds_serial_lo: u32,
-    pad2: u32,
+    viewport: ViewportOutcome,
 }
 
 impl PassSlot {
@@ -443,6 +448,7 @@ const _: () = {
     assert!(std::mem::offset_of!(PassSlot, ds_reference) == 0x108);
     assert!(std::mem::offset_of!(PassSlot, ds_ret_rva) == 0x10c);
     assert!(std::mem::offset_of!(PassSlot, ds_serial_lo) == 0x110);
+    assert!(std::mem::offset_of!(PassSlot, viewport) == 0x114);
 };
 
 pub(super) const SPOT: u32 = 0xa12ed6;
@@ -474,9 +480,22 @@ const C2W_SEALS: u64 = 1 << 50;
 const C3_OWNER: u64 = 1 << 32;
 const C3_RETAINED: u64 = C2W_SEALS - C3_OWNER;
 const _: () = assert!((SLOT_COUNT as u64) < C2W_SEALS / C3_OWNER);
+// Lane 7B flags sit in the top bits of the low 32, above every report epoch (below 1 << 26).
+// Bits 32 and up belong to C2W and the retained-owner count.
+pub(super) const EPOCH_LIMIT: u64 = (1 << 26) - 1;
+const VIEWPORT_BIND: u64 = 1 << 31;
+const VIEWPORT_BAD_IMAGE: u64 = 1 << 30;
+const CLIP_CHECK: u64 = 1 << 29;
+const CLIP_BAD_IMAGE: u64 = 1 << 28;
+const CLIP_HOOKS: u64 = 1 << 27;
+// Lane 7B: the per-draw clip stamp (clip/stamp.rs) stands in for the witness-only proof.
+const CLIP_STAMP: u64 = 1 << 26;
+const LANE_7B_HOOKS: u64 = CLIP_HOOKS | VIEWPORT_BIND;
+const LANE_7B: u64 = LANE_7B_HOOKS | VIEWPORT_BAD_IMAGE | CLIP_CHECK | CLIP_BAD_IMAGE | CLIP_STAMP;
+const _: () = assert!(LANE_7B & EPOCH_LIMIT == 0 && LANE_7B <= u32::MAX as u64);
 const WINDOW_BITS: u64 = !(K2_PRESET | PRESET_SWITCH | PACKET_ONLY | ARMED_RO_READS | SITE_TIMERS
     | LEGACY_READS | K2T_OBSERVE | WITNESS_B | CAPTURE_FAMILY | RRES_W | RRES_W2 | C2W
-    | C3_STOP_TRACE | C2W_SEALS | C3_RETAINED);
+    | C3_STOP_TRACE | C2W_SEALS | C3_RETAINED | LANE_7B);
 
 fn k2t_observes(epoch: u64) -> bool {
     let settings = ACTIVE.load(Relaxed);
@@ -512,13 +531,14 @@ pub(super) fn prepare() -> Result<(), &'static str> {
 
 pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, site_timers: bool,
     legacy_reads: bool, label: &str, witness_b: bool, rres_w: bool, rres_w2: bool, c3: Option<Arc<c3::Score>>,
+    clip_image: Option<bool>, viewport_image: Option<bool>, clip_hooks: bool,
 ) {
     let Some(pool) = POOL.get() else { return; };
     let c2w = c3.is_some();
     let trace_stops = c3.as_ref().is_some_and(|score| score.stop_trace.is_some());
     #[cfg(test)]
     pool.prepare_bank().unwrap();
-    pool.arms.arm(epoch);
+    pool.arms.arm(epoch, (clip_hooks && clip_image.is_some()) || viewport_image.is_some());
     pool.span_draw_budget.store(SPAN_DRAWS, Relaxed);
     for cap in [&pool.producer_cap, &pool.pending_cap, &pool.submission_cap, &pool.caller_cap, &pool.span_draw_cap, &pool.example_cap, &pool.read_failure_cap, &pool.read_sample_cap, &pool.faulted_pages_cap, &pool.pair_list_cap, &pool.settle_span_cap] {
         cap.reset();
@@ -584,6 +604,20 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, si
         for count in &pool.sync_counts { count.store(0, Relaxed); }
         pool.view.reset();
     }
+    let mut lane_7b = 0;
+    if let Some(ok) = clip_image {
+        pool.clip_checks.reset();
+        lane_7b |= CLIP_CHECK;
+        if !ok { lane_7b |= CLIP_BAD_IMAGE; }
+        if clip_hooks { lane_7b |= CLIP_HOOKS; }
+        if clip_hooks && clip::stamp::epoch() == epoch { lane_7b |= CLIP_STAMP; }
+    }
+    if let Some(ok) = viewport_image {
+        pool.viewport_binds.reset();
+        lane_7b |= VIEWPORT_BIND;
+        if !ok { lane_7b |= VIEWPORT_BAD_IMAGE; }
+    }
+    pool.lane_7b.store(lane_7b, Relaxed);
     let settings = epoch
         | if only { PACKET_ONLY } else { 0 }
         | if k2_preset { K2_PRESET } else { 0 }
@@ -596,6 +630,7 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, si
         | if super::direct::capture::enabled() { CAPTURE_FAMILY } else { 0 }
         | if rres_w { RRES_W } else { 0 }
         | if rres_w2 { RRES_W2 } else { 0 }
+        | lane_7b
         | if trace_stops { C3_STOP_TRACE } else { 0 }
         | if seals { C2W_SEALS } else { 0 }
         | if c2w { C2W } else { 0 };
@@ -632,6 +667,7 @@ pub(super) fn stop() {
                 if !slot.claim_closed() { continue; }
                 let walk = unsafe { (*slot.walk.get()).assume_init_ref() };
                 if walk.epoch == active {
+                    if settings & LANE_7B_HOOKS != 0 { slot.note_walk_reason(accounting::WalkReason::NotSubmitted); }
                     pool.totals.unmatched.fetch_add(1, Relaxed);
                     pool.totals.freed.fetch_add(walk.count as u64, Relaxed);
                 }
@@ -651,6 +687,15 @@ pub(super) fn tallies_complete(epoch: u64) -> bool {
     POOL.get().is_none_or(|pool| pool.totals.tallies_complete(epoch))
 }
 
+pub(super) fn capture_viewport_cut(epoch: u64, last: bool) {
+    let active = ACTIVE.load(Acquire);
+    if active & WINDOW_BITS == epoch && active & VIEWPORT_BIND != 0
+        && let Some(pool) = POOL.get()
+    {
+        pool.viewport_binds.capture_cut(epoch, last);
+    }
+}
+
 fn epoch() -> u64 { ACTIVE.load(Relaxed) & WINDOW_BITS }
 
 pub(in crate::gpu) fn active() -> bool { epoch() != 0 }
@@ -658,7 +703,11 @@ pub(in crate::gpu) fn active() -> bool { epoch() != 0 }
 pub(super) fn setup_wanted(rva: u64, epoch: u64) -> bool {
     let active = ACTIVE.load(Relaxed);
     epoch != 0 && active & WINDOW_BITS == epoch
-        && (matches!(rva, BIND | CONSTRUCT_RASTER) || rva == PRESET && active & PRESET_SWITCH != 0)
+        && (matches!(rva, BIND | CONSTRUCT_RASTER) || rva == PRESET && active & PRESET_SWITCH != 0
+            || matches!(rva, viewport_bind::EMIT | viewport_bind::BOUND)
+                && active & (VIEWPORT_BIND | VIEWPORT_BAD_IMAGE) == VIEWPORT_BIND
+            || matches!(rva, clip::RESET | clip::OPEN | clip::CLOSE)
+                && active & (CLIP_HOOKS | CLIP_BAD_IMAGE) == CLIP_HOOKS)
 }
 
 fn title_rva(memory: &Memory, rsp: Option<u64>, image: u64) -> u32 {
@@ -669,17 +718,17 @@ fn title_rva(memory: &Memory, rsp: Option<u64>, image: u64) -> u32 {
 
 fn capture_bind(
     pass: &mut PassSlot, memory: &Memory, encoder: u64, caller: u32, set: u64,
-) {
+) -> Result<(), BindFailure> {
     *pass = PassSlot { serial: pass.serial.wrapping_add(1), encoder, bind_rva: caller, ..Default::default() };
-    let Some(bytes) = memory.read::<80>(set, 0) else { return };
+    let bytes = memory.bind_read::<80>(set, 0, BindRead::AttachmentSet)?;
     for (i, owner) in pass.colours.iter_mut().enumerate() { *owner = qword(&bytes, i * 8); }
     pass.depth = qword(&bytes, 0x40);
     pass.set_flags = dword(&bytes, 0x48);
     for (i, address) in pass.colours.into_iter().chain([pass.depth]).enumerate() {
         if address == 0 { continue; }
-        let Some([format, kind, usage, aa, flags]) = memory.read::<5>(address, 0x60) else { return; };
+        let [format, kind, usage, aa, flags] = memory.bind_read(address, 0x60, BindRead::Owner)?;
         let stencil_present = if i == 8 {
-            let Some(stencil) = memory.u64(address, 0xa0) else { return; };
+            let stencil = u64::from_le_bytes(memory.bind_read(address, 0xa0, BindRead::DepthStencil)?);
             u8::from(stencil != 0)
         } else { 0 };
         pass.owners[i] = Owner { format, kind, usage, aa, flags, stencil_present, pad: [0; 2] };
@@ -688,10 +737,11 @@ fn capture_bind(
         .find_map(|(owner, info)| (owner != 0 && info.usage | 2 == 3).then_some(owner))
         .unwrap_or(pass.depth);
     if target != 0 {
-        let Some(extent) = memory.read::<8>(target, 0x264) else { return; };
+        let extent = memory.bind_read::<8>(target, 0x264, BindRead::Extent)?;
         pass.extent = [dword(&extent, 0), dword(&extent, 4)];
     }
     pass.valid = 1;
+    Ok(())
 }
 
 pub(super) fn capture_setup(
@@ -703,7 +753,7 @@ pub(super) fn capture_setup(
     let _counts = (!timed).then(|| reader::PacketReadScope::count(Phase::PacketSetup, tag)).flatten();
     let Some(pool) = POOL.get() else { return; };
     let Some(producer) = super::span::producer() else {
-        if site == BIND { pool.totals.setup_dropped.fetch_add(1, Relaxed); }
+        if site == BIND { pool.drop_bind(tag, BindFailure::unavailable(BindRead::NoProducer, second)); }
         return;
     };
     let settings = ACTIVE.load(Relaxed);
@@ -718,12 +768,16 @@ pub(super) fn capture_setup(
         if state.pass_epoch != tag {
             state.pass_epoch = tag;
             state.pass.valid = 0;
+            if settings & VIEWPORT_BIND != 0 { state.pass.encoder = 0; }
         }
         let pass = &mut state.pass;
         match site {
             BIND => {
-                capture_bind(pass, &memory, encoder, caller, second);
-                if pass.valid == 0 { pool.totals.setup_dropped.fetch_add(1, Relaxed); }
+                let result = capture_bind(pass, &memory, encoder, caller, second);
+                if settings & (VIEWPORT_BIND | VIEWPORT_BAD_IMAGE) == VIEWPORT_BIND {
+                    pool.viewport_binds.binds.fetch_add(1, Relaxed);
+                }
+                if let Err(failure) = result { pool.drop_bind(tag, failure); }
             }
             CONSTRUCT_RASTER if (third as u32) < 3 => {
                 let Some([bias0, bias1]) = bias else { return; };
@@ -743,7 +797,68 @@ pub(super) fn capture_setup(
             _ => {}
         }
     });
-    if site == BIND && result.is_none() { pool.totals.setup_dropped.fetch_add(1, Relaxed); }
+    if site == BIND && result.is_none() {
+        pool.drop_bind(tag, BindFailure::unavailable(BindRead::ProducerSlot, second));
+    }
+}
+
+pub(super) fn capture_viewport_emit(encoder: u64, frame: u64, tag: u64) {
+    if !setup_wanted(viewport_bind::EMIT, tag) { return; }
+    let Some(pool) = POOL.get() else { return; };
+    let caller = Memory::current().u64(frame, 8)
+        .and_then(|address| address.checked_sub(crate::jobidle::image_base()));
+    if !pool.viewport_binds.from_bind(caller) { return; }
+    note_viewport_emit(pool, super::span::producer(), encoder, tag);
+}
+
+fn note_viewport_emit(pool: &Pool, producer: Option<u64>, encoder: u64, tag: u64) {
+    let matched = producer.and_then(|who| pool.producer(who, false, |_, state| {
+        let pass = current_viewport_pass(state, encoder, tag)?;
+        pool.viewport_binds.emit(Some(&mut pass.viewport));
+        Some(())
+    })).flatten();
+    if matched.is_none() { pool.viewport_binds.emit(None); }
+}
+
+pub(super) fn capture_viewport_bound(encoder: u64, tag: u64) {
+    if !setup_wanted(viewport_bind::BOUND, tag) { return; }
+    let Some(pool) = POOL.get() else { return; };
+    let Some(who) = super::span::producer() else { return; };
+    note_viewport_bound(pool, who, encoder, tag);
+}
+
+fn note_viewport_bound(pool: &Pool, who: u64, encoder: u64, tag: u64) {
+    pool.producer(who, false, |_, state| {
+        if let Some(pass) = current_viewport_pass(state, encoder, tag) {
+            pool.viewport_binds.bound(&mut pass.viewport, pass.bind_rva);
+        }
+    });
+}
+
+fn current_viewport_pass(state: &mut ProducerState, encoder: u64, tag: u64) -> Option<&mut PassSlot> {
+    (state.pass_epoch == tag && encoder != 0 && state.pass.encoder == encoder).then_some(&mut state.pass)
+}
+
+pub(super) fn capture_clip(site: u64, encoder: u64, tag: u64) {
+    if !setup_wanted(site, tag) { return; }
+    let Some(pool) = POOL.get() else { return; };
+    capture_clip_from(pool, &Memory::current(), super::span::producer(), site, encoder, tag);
+}
+
+fn capture_clip_from(pool: &Pool, memory: &Memory, who: Option<u64>, site: u64, encoder: u64, tag: u64) {
+    let Some(event) = clip::Event::at(site) else { return; };
+    let word = memory.read::<4>(encoder, 0xfc).map(u32::from_le_bytes);
+    let captured = who.and_then(|who| pool.producer(who, true, |_, state| {
+        pool.clip_checks.observe(&mut state.clip, event, encoder, word, tag);
+        if let Some(id) = state.open
+            && (event != clip::Event::Reset || !clip::word_matches(event, word))
+        {
+            // A producer claim owns the OPEN slot until walk_exit closes it.
+            let walk = unsafe { (*pool.slots[id].walk.get()).assume_init_mut() };
+            if walk.epoch == tag { walk.clip_changed = true; }
+        }
+    }));
+    if captured.is_none() { pool.clip_checks.missing_producer(event, word, tag); }
 }
 
 #[derive(Clone, Copy)]
@@ -1111,6 +1226,91 @@ struct CopyFailure {
 }
 
 #[derive(Clone, Copy)]
+enum BindRead { AttachmentSet, Owner, DepthStencil, Extent, NoProducer, ProducerSlot }
+
+const BIND_READ_NAMES: [&str; 6] = [
+    "attachment_set", "owner_0x60", "depth_stencil_0xa0", "extent_0x264", "no_producer", "producer_slot",
+];
+
+#[derive(Clone, Copy)]
+enum BindFailureKind {
+    Copy(GuestCopyError),
+    NullBase,
+    AddressOverflow,
+    Unavailable,
+}
+
+impl BindFailureKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Copy(GuestCopyError::Table) => "table",
+            Self::Copy(GuestCopyError::Generation) => "generation",
+            Self::Copy(GuestCopyError::Armed) => "armed",
+            Self::Copy(GuestCopyError::Fault) => "fault",
+            Self::NullBase => "null_base",
+            Self::AddressOverflow => "address_overflow",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BindFailure {
+    read: BindRead,
+    address: u64,
+    kind: BindFailureKind,
+}
+
+impl BindFailure {
+    fn unavailable(read: BindRead, address: u64) -> Self {
+        Self { read, address, kind: BindFailureKind::Unavailable }
+    }
+}
+
+const BIND_FAILURE_SAMPLES: usize = 8;
+
+struct BindFailures {
+    counts: [AtomicU64; BIND_READ_NAMES.len()],
+    next_sample: AtomicUsize,
+    samples: [ReportSample<(BindFailure, u64)>; BIND_FAILURE_SAMPLES],
+}
+
+impl Default for BindFailures {
+    fn default() -> Self {
+        Self { counts: Default::default(), next_sample: AtomicUsize::new(0),
+            samples: [const { ReportSample::new() }; BIND_FAILURE_SAMPLES] }
+    }
+}
+
+impl BindFailures {
+    fn record(&self, failure: BindFailure) {
+        self.counts[failure.read as usize].fetch_add(1, Relaxed);
+        if let Ok(index) = self.next_sample.fetch_update(Relaxed, Relaxed, |n| (n < self.samples.len()).then(|| n + 1)) {
+            self.samples[index].write((failure, crate::gpu::FRAMES.load(Relaxed)));
+        }
+    }
+
+    fn render(&self, out: &mut String, label: &str) {
+        let counts = self.counts.each_ref().map(|count| count.load(Relaxed));
+        let total = counts.iter().map(|&count| u128::from(count)).sum::<u128>();
+        if total == 0 { return; }
+        let _ = write!(out, "NPASS PACKET_BIND_FAIL label={label} count={total}");
+        for (read, count) in BIND_READ_NAMES.into_iter().zip(counts) {
+            let _ = write!(out, " {read}={count}");
+        }
+        // Samples are ordered by capture and contain site, copy outcome, guest address, and display flip.
+        for (index, sample) in self.samples.iter().enumerate() {
+            let Some((failure, flip)) = sample.get() else { continue; };
+            let read = BIND_READ_NAMES[failure.read as usize];
+            let kind = failure.kind.name();
+            let address = failure.address;
+            let _ = write!(out, " sample_{}=[{read}:{kind}:{address:#x}:{flip}]", index + 1);
+        }
+        out.push('\n');
+    }
+}
+
+#[derive(Clone, Copy)]
 struct Memory<'a> {
     mapping: u64,
     k2: Option<K2Access<'a>>,
@@ -1224,6 +1424,21 @@ impl<'a> Memory<'a> {
         Some(bytes)
     }
 
+    #[inline]
+    fn bind_read<const N: usize>(&self, base: u64, offset: u64, read: BindRead) -> Result<[u8; N], BindFailure> {
+        if base == 0 {
+            return Err(BindFailure { read, address: base, kind: BindFailureKind::NullBase });
+        }
+        let Some(address) = base.checked_add(offset) else {
+            return Err(BindFailure { read, address: base, kind: BindFailureKind::AddressOverflow });
+        };
+        let mut bytes = [0; N];
+        self.copy(address, &mut bytes).map_err(|failure| BindFailure {
+            read, address: failure.address, kind: BindFailureKind::Copy(failure.error),
+        })?;
+        Ok(bytes)
+    }
+
     fn read_reason<const N: usize>(&self, base: u64, offset: u64, reason: Gap) -> Read<[u8; N]> {
         if base == 0 { return Err(reason); }
         let address = base.checked_add(offset).ok_or(reason)?;
@@ -1253,6 +1468,7 @@ fn qword(bytes: &[u8], offset: usize) -> u64 {
 struct ProducerState {
     pass_epoch: u64,
     pass: PassSlot,
+    clip: clip::ClipSlot,
     open: Option<usize>,
     next: usize,
     serial: u64,
@@ -1637,6 +1853,9 @@ struct Pool {
     sync_counts: [AtomicU64; 3],
     // L2W turn 2: the viewport witness rows' own counters (witness_b only).
     view: ViewRows,
+    lane_7b: AtomicU64,
+    clip_checks: clip::Checks,
+    viewport_binds: viewport_bind::Counts,
     live_producers: AtomicUsize,
     batches_live: AtomicUsize,
     batches_live_high: AtomicUsize,
@@ -1672,6 +1891,7 @@ impl Pool {
             root_address: AtomicU64::new(0), root_words: AtomicU64::new(0),
             witness_b: AtomicBool::new(false), preset_hook: AtomicBool::new(false),
             sync_counts: [const { AtomicU64::new(0) }; 3], view: ViewRows::new(),
+            lane_7b: AtomicU64::new(0), clip_checks: clip::Checks::default(), viewport_binds: viewport_bind::Counts::default(),
             live_producers: AtomicUsize::new(0),
             batches_live: AtomicUsize::new(0), batches_live_high: AtomicUsize::new(0),
             untallied_walks: AtomicUsize::new(0),
@@ -1751,6 +1971,14 @@ impl Pool {
         let mut guard = producer.claim()?;
         if producer.owner.load(Relaxed) != who || producer.retired.load(Relaxed) != 0 { return None; }
         Some(run(index, guard.state()))
+    }
+
+    #[cold]
+    fn drop_bind(&self, epoch: u64, failure: BindFailure) {
+        self.totals.setup_dropped.fetch_add(1, Relaxed);
+        if let Some(stats) = self.arms.pin_failed_bind(epoch) {
+            stats.bind_failures.record(failure);
+        }
     }
 
     fn reserve(&self, index: usize, producer: &mut ProducerState, mut walk: Walk) -> Option<usize> {
@@ -1978,6 +2206,7 @@ fn read_open(pool: &Pool, memory: &Memory, image: u64, c: u64, e: u64, pass: Rea
 ) -> OpenValues {
     let switch = settings & PRESET_SWITCH != 0;
     let k2_preset = settings & K2_PRESET != 0;
+    let viewport = (settings & VIEWPORT_BIND != 0).then(|| pass.map_or(ViewportOutcome::Unseen, |pass| pass.viewport));
     let raster_memory = memory.for_site(pool, ReadSite::RasterOpen);
     let renderer = raster_memory.word_reason(image, 0x2f0a5f8, Gap::Read);
     let polygon = raster_memory.word_reason(c, 0x68, Gap::Read)
@@ -2035,7 +2264,7 @@ fn read_open(pool: &Pool, memory: &Memory, image: u64, c: u64, e: u64, pass: Rea
     if let Some(evidence) = evidence {
         evidence.finish(memory, pass, &raster, &byte_match);
     }
-    OpenValues { pass, raster, polygon, preset, stencil, witness_label: !switch, raster_check, compacted_indices }
+    OpenValues { pass, viewport, raster, polygon, preset, stencil, witness_label: !switch, raster_check, compacted_indices }
 }
 
 fn root_guard(mode: u32, mask: u32, length: u16) -> Read<Guard> {
@@ -2457,6 +2686,13 @@ fn walk_open_from(
         } else { None };
         let mut capture = score.as_ref().and_then(|score| score.seals.get())
             .map(|seals| (seals, c2w::OpenEvidence::default()));
+        let clip_open = if settings & CLIP_HOOKS != 0 {
+            match pool.clip_checks.check_open(&state.clip, encoder, active, settings & CLIP_BAD_IMAGE == 0) {
+                Ok(()) => ClipProof::Closed,
+                Err(clip::NO_LOCAL_EVENT) => ClipProof::NoLocalEvent,
+                Err(_) => ClipProof::Refused,
+            }
+        } else { ClipProof::Off };
         let mut read_values = |probe: &Memory| read_open(pool, probe, crate::jobidle::image_base(), context,
             encoder, pass, settings, capture.as_mut().map(|(_, evidence)| evidence));
         let before_reserve = (memory.legacy && empty_caller == EmptyCaller::Ordinary).then(|| {
@@ -2466,7 +2702,7 @@ fn walk_open_from(
         let opened = pool.reserve(index, state, Walk {
             epoch: active, producer, caller_rva, empty_caller, empty_witness, draw_index,
             observe_runs: settings & K2T_OBSERVE != 0,
-            cb, encoder, context, section, frame, bounds,
+            cb, encoder, context, section, frame, bounds, clip_open,
             pass_serial: pass.map_or(0, |pass| pass.serial), armed_ro_reads, legacy_reads: memory.legacy, ..Default::default()
         });
         if let Some(id) = opened {
@@ -3069,7 +3305,7 @@ fn extent(base: u64, words: u32) -> Option<u64> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Match {
     Keep,
-    Unmatched,
+    Unmatched(accounting::WalkReason),
     Take(usize, u64, u64),
 }
 
@@ -3084,17 +3320,21 @@ fn match_extent(walk: &Walk, buffers: &[(u64, u32)], oversize: bool, backing_ok:
         }
     }
     if oversize {
-        return if covers { Match::Unmatched } else { Match::Keep };
+        return if covers { Match::Unmatched(accounting::WalkReason::SubmissionCap) } else { Match::Keep };
     }
-    if !backing_ok { return Match::Unmatched; }
+    if !backing_ok { return Match::Unmatched(accounting::WalkReason::BackingChanged); }
     if let Some((ordinal, start, end)) = full { return Match::Take(ordinal, start, end); }
-    if covers { Match::Unmatched } else { Match::Keep }
+    if covers { Match::Unmatched(accounting::WalkReason::PartialExtent) } else { Match::Keep }
 }
 
 impl Slot {
     fn stats(&self) -> Option<&accounting::Stats> {
         // The descriptor's exclusive owner or a pinned batch retains this Arc.
         unsafe { (*self.accounting.get()).assume_init_ref().as_deref() }
+    }
+
+    fn note_walk_reason(&self, reason: accounting::WalkReason) {
+        if let Some(stats) = self.stats() { stats.note_walk_reason(reason); }
     }
 
     fn claim_closed(&self) -> bool {
@@ -3134,6 +3374,40 @@ fn link(id: usize) -> std::num::NonZeroUsize {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SealRoute { Normal, Overlap, ForcedOld, Legacy }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ClipProof {
+    #[default]
+    Off,
+    Closed,
+    NoLocalEvent,
+    WitnessOnly,
+    Refused,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ViewportProof {
+    #[default]
+    Off,
+    Emitted,
+    OutsideFamily,
+    Refused,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct LaneProof {
+    clip: ClipProof,
+    viewport: ViewportProof,
+}
+
+impl LaneProof {
+    fn armed(self) -> bool { self.clip != ClipProof::Off || self.viewport != ViewportProof::Off }
+}
+
+const CLIP_WITNESS_PENDING: u8 = 0;
+const CLIP_WITNESS_READING: u8 = 1;
+const CLIP_WITNESS_MATCHES: u8 = 2;
+const CLIP_WITNESS_REFUSED: u8 = 3;
+
 struct SealedLink {
     span: super::span::Sealed,
     route: SealRoute,
@@ -3141,8 +3415,41 @@ struct SealedLink {
     refusal: Option<c3::WalkRefusal>,
     execution_hash: AtomicU8,
     start_seen: AtomicBool,
+    lane_proof: LaneProof,
+    clip_witness: AtomicU8,
+    clip_stamp: clip::stamp::StampCell,
     rres_first: Option<AtomicU8>,
     next: Option<std::num::NonZeroUsize>,
+}
+
+impl SealedLink {
+    fn native_eligible(&self) -> bool {
+        matches!(self.lane_proof.viewport, ViewportProof::Off | ViewportProof::Emitted) && match self.lane_proof.clip {
+            ClipProof::Off => true,
+            ClipProof::Closed => self.clip_witness.load(Acquire) == CLIP_WITNESS_MATCHES,
+            _ => false,
+        } && self.clip_stamp.admits()
+    }
+
+    fn read_clip_witness(&self, checks: &clip::Checks, word: impl FnOnce() -> u32) {
+        let proof = self.lane_proof.clip;
+        if !matches!(proof, ClipProof::Closed | ClipProof::NoLocalEvent | ClipProof::WitnessOnly)
+            || self.clip_witness.compare_exchange(CLIP_WITNESS_PENDING, CLIP_WITNESS_READING, Relaxed, Relaxed).is_err()
+        {
+            return;
+        }
+        let word = word();
+        let matches = if proof == ClipProof::NoLocalEvent {
+            checks.note_no_local_event_witness(word);
+            false
+        } else {
+            checks.check_witness(word).is_ok()
+        };
+        if matches && proof == ClipProof::Closed {
+            checks.candidate_route_covered.fetch_add(1, Relaxed);
+        }
+        self.clip_witness.store(if matches { CLIP_WITNESS_MATCHES } else { CLIP_WITNESS_REFUSED }, Release);
+    }
 }
 
 impl PendingBatch {
@@ -3162,20 +3469,22 @@ impl PendingBatch {
                     score.refusal(reason, walk.count, walk.caller_rva);
                 }
             }
-            if sealed.route == SealRoute::Overlap {
+            let overlaps = sealed.route == SealRoute::Overlap;
+            if sealed.lane_proof.armed() {
+                slot.note_walk_reason(if overlaps { accounting::WalkReason::Overlap } else { accounting::WalkReason::Matched });
+            }
+            if overlaps {
                 unsafe { (*slot.sealed.get()).assume_init_drop(); }
                 pool.totals.unmatched.fetch_add(1, Relaxed);
                 pool.release(id);
             } else {
                 sealed.next = kept;
                 kept = Some(reference);
+                let walk = unsafe { (*slot.walk.get()).assume_init_ref() };
                 pool.totals.matched.fetch_add(1, Release);
-                if let Some(w2) = &self.w2 {
-                    w2.admit(unsafe { (*slot.walk.get()).assume_init_ref() }.count);
-                }
+                if let Some(w2) = &self.w2 { w2.admit(walk.count); }
                 if self.w_parts.is_some() {
-                    let count = unsafe { (*slot.walk.get()).assume_init_ref() }.count;
-                    pool.totals.rres_owner.matched_members.fetch_add(count as u64, Relaxed);
+                    pool.totals.rres_owner.matched_members.fetch_add(walk.count as u64, Relaxed);
                 }
             }
         }
@@ -3183,7 +3492,7 @@ impl PendingBatch {
     }
 
     fn push(&mut self, pool: &Pool, id: usize, walk: &Walk, accepted: (usize, u64, u64),
-        admission: Option<Result<(), c3::Reason>>,
+        admission: Option<Result<(), c3::Reason>>, lane_proof: LaneProof,
     ) {
         let (ordinal, start, end) = accepted;
         let span = super::span::Sealed::from_packet(ordinal as u32, start..end,
@@ -3194,6 +3503,7 @@ impl PendingBatch {
             span, route: SealRoute::Normal, execution_hash: AtomicU8::new(0), start_seen: AtomicBool::new(false),
             acceptance: if admission == Some(Ok(())) { c3::Acceptance::Candidate } else { c3::Acceptance::Legacy },
             refusal: admission.and_then(Result::err).map(c3::WalkRefusal::from),
+            lane_proof, clip_witness: AtomicU8::new(CLIP_WITNESS_PENDING), clip_stamp: Default::default(),
             rres_first: self.w_parts.as_ref().map(|_| AtomicU8::new(0)), next: self.first,
         }); }
         self.first = Some(link(id));
@@ -3237,6 +3547,17 @@ impl PendingBatch {
 impl Batch {
     pub(in crate::gpu) fn retain_for_replay(&self, capture_active: impl FnOnce() -> bool) -> Self {
         Self(self.0.as_ref().filter(|owner| owner.candidate || capture_active()).cloned())
+    }
+
+    /// Each sealed walk's accepted ordinal, its walk span and its stamp cell (clip/stamp.rs).
+    pub(in crate::gpu) fn for_each_walk(&self, mut f: impl FnMut(u32, std::ops::Range<u64>, &clip::stamp::StampCell)) {
+        let Some(batch) = &self.0 else { return; };
+        let mut next = Some(batch.first);
+        while let Some(reference) = next {
+            let sealed = unsafe { (*batch.pool.slots[reference.get() - 1].sealed.get()).assume_init_ref() };
+            next = sealed.next;
+            f(sealed.span.accepted_ordinal, sealed.span.walk.bytes.clone(), &sealed.clip_stamp);
+        }
     }
 
     pub(in crate::gpu) fn buffer(&self, ordinal: usize, replay: bool) -> Option<BufferGuard> {
@@ -3598,6 +3919,7 @@ fn capture_origin(origin: &Origin, at: u64) -> Option<((u64, i32), Option<u8>, O
         next = sealed.next;
         if sealed.span.accepted_ordinal as usize == origin.ordinal && sealed.span.walk.bytes.contains(&at) {
             let walk = unsafe { (*slot.walk.get()).assume_init_ref() };
+            if !sealed.native_eligible() { return None; }
             return Some(((walk.section, walk.draw_index), None, walk.values.preset.ok()));
         }
     }
@@ -3750,7 +4072,7 @@ pub(in crate::gpu) fn prepare_submission(queue: u32, buffers: &[(u64, u32)]) -> 
                     continue;
                 }
                 let memory = slot.read_memory(pool, walk, memory);
-                let matched = try_match(pool, id, walk, &mut batch, buffers, oversize, &memory);
+                let matched = try_match(pool, id, walk, &mut batch, buffers, oversize, &memory, settings);
                 if matched && let Some(pages) = slot.faulted_pages(walk) {
                     pages.flush_reads(&pool.totals.k2, active);
                 }
@@ -3762,13 +4084,15 @@ pub(in crate::gpu) fn prepare_submission(queue: u32, buffers: &[(u64, u32)]) -> 
 }
 
 fn try_match(pool: &Pool, id: usize, walk: &Walk, batch: &mut PendingBatch,
-    buffers: &[(u64, u32)], oversize: bool, memory: &Memory<'_>) -> bool {
+    buffers: &[(u64, u32)], oversize: bool, memory: &Memory<'_>, settings: u64) -> bool {
+    use accounting::WalkReason;
     let score = batch.c3.clone();
     let _elapsed = c3::AcceptTimer::start(score.as_deref());
     let note = |reason: c3::Reason| {
         if let Some(score) = &score { score.refusal(reason, walk.count, walk.caller_rva); }
     };
-    let rejected = || {
+    let rejected = |reason| {
+        if settings & LANE_7B_HOOKS != 0 { pool.slots[id].note_walk_reason(reason); }
         pool.totals.unmatched.fetch_add(1, Relaxed);
         pool.release(id);
         false
@@ -3777,12 +4101,14 @@ fn try_match(pool: &Pool, id: usize, walk: &Walk, batch: &mut PendingBatch,
         qword(&bounds, 0) == walk.bounds.begin && qword(&bounds, 8) == walk.bounds.end);
     let selected = match match_extent(walk, buffers, oversize, oversize || backing_ok()) {
         Match::Keep => { pool.close(id); return false; }
-        Match::Unmatched => { note(c3::Reason::Extent); return rejected(); }
+        Match::Unmatched(reason) => { note(c3::Reason::Extent); return rejected(reason); }
         Match::Take(ordinal, start, end) => (ordinal, start, end),
     };
+    let lane_proof = if settings & LANE_7B == 0 { LaneProof::default() } else { check_lane_7b(pool, walk, settings) };
     let view = pool.view(walk);
     let mut draws = SpanDraws::new(walk.bounds.cursor, walk.span_end, view.members().map(|m| m.draw), view.len());
-    let mut census = c3::Census::default();
+    // The checked 0x9F read in the census belongs to the armed clip stamp; with it off the opcode stays foreign.
+    let mut census = c3::Census::new(settings & CLIP_STAMP == 0);
     let mut packets = c2w::packet_capture(score.as_deref(), walk);
     let hash = if let Some(words) = &mut packets {
         hash_span_words(memory, walk.bounds.cursor, walk.span_end, |at, word| {
@@ -3794,16 +4120,21 @@ fn try_match(pool: &Pool, id: usize, walk: &Walk, batch: &mut PendingBatch,
     } else {
         hash_span_words(memory, walk.bounds.cursor, walk.span_end, |at, word| draws.visit(at, word))
     };
-    if hash != Ok(walk.hash) {
-        if hash.is_ok() { pool.totals.hash_different.fetch_add(1, Relaxed); }
-        note(c3::Reason::Hash);
-        return rejected();
+    match hash {
+        Err(_) => { note(c3::Reason::Hash); return rejected(WalkReason::HashUnread); }
+        Ok(hash) if hash != walk.hash => {
+            pool.totals.hash_different.fetch_add(1, Relaxed);
+            note(c3::Reason::Hash);
+            return rejected(WalkReason::HashChanged);
+        }
+        Ok(_) => {}
     }
     let span = if score.is_some() { census.finish(&draws) } else { Ok(()) };
     let all_members_present = draws.matched == view.len();
-    if !draws.record(pool, walk.caller_rva) || !all_members_present {
+    let recorded = draws.record(pool, walk.caller_rva);
+    if !recorded || !all_members_present {
         note(span.err().unwrap_or(c3::Reason::MembersMissing));
-        return rejected();
+        return rejected(if !recorded { WalkReason::PacketLayout } else { WalkReason::MemberMissing });
     }
     pool.totals.hash_equal.fetch_add(1, Relaxed);
     // Acceptance exclusively owns the initialized chain until publication.
@@ -3828,7 +4159,7 @@ fn try_match(pool: &Pool, id: usize, walk: &Walk, batch: &mut PendingBatch,
         }
         next = other.next;
     }
-    batch.push(pool, id, walk, selected, admission);
+    batch.push(pool, id, walk, selected, admission, lane_proof);
     if admission == Some(Ok(())) {
         c2w::seal_candidate(score.as_deref(), id, |need| c2w::seal_need(need, access.view()));
         if let Some(words) = packets { c2w::seal_packets(score.as_deref(), id, walk, words); }
@@ -3838,6 +4169,44 @@ fn try_match(pool: &Pool, id: usize, walk: &Walk, batch: &mut PendingBatch,
         unsafe { (*pool.slots[id].sealed.get()).assume_init_mut().route = route; }
     }
     true
+}
+
+fn check_lane_7b(pool: &Pool, walk: &Walk, settings: u64) -> LaneProof {
+    let viewport = if settings & VIEWPORT_BIND != 0 {
+        use viewport_bind::WalkBind;
+        let bind = match walk.values.pass {
+            Ok(_) => WalkBind::Reaching(walk.values.viewport.unwrap_or_default()),
+            Err(Gap::PassSetup) => WalkBind::OutsideFamily,
+            Err(Gap::PassEncoder) => WalkBind::EncoderMismatch,
+            Err(_) => WalkBind::PassUnread,
+        };
+        let reaches = matches!(bind, WalkBind::Reaching(_));
+        match pool.viewport_binds.check_walk(settings & VIEWPORT_BAD_IMAGE == 0, bind, walk.count) {
+            Ok(()) if reaches => ViewportProof::Emitted,
+            Ok(()) => ViewportProof::OutsideFamily,
+            Err(_) => ViewportProof::Refused,
+        }
+    } else { ViewportProof::Off };
+    let clip = if settings & CLIP_CHECK == 0 {
+        ClipProof::Off
+    } else if settings & CLIP_HOOKS == 0 {
+        pool.clip_checks.walks.fetch_add(1, Relaxed);
+        if settings & CLIP_BAD_IMAGE != 0 {
+            pool.clip_checks.image_mismatch.fetch_add(1, Relaxed);
+            ClipProof::Refused
+        } else {
+            ClipProof::WitnessOnly
+        }
+    } else if settings & CLIP_BAD_IMAGE != 0 {
+        ClipProof::Refused
+    } else {
+        match walk.clip_open {
+            ClipProof::Closed if pool.clip_checks.check_sealed(walk.clip_changed, walk.epoch).is_ok() => ClipProof::Closed,
+            ClipProof::NoLocalEvent => ClipProof::NoLocalEvent,
+            _ => ClipProof::Refused,
+        }
+    };
+    LaneProof { clip, viewport }
 }
 
 fn settle_member(pool: &Pool, member: &mut Member, after: impl FnOnce() -> Read<[u32; 5]>) {
@@ -3877,7 +4246,7 @@ fn settle_fixture(pool: &Pool, members: &mut [Member], memory: &Memory<'_>, bulk
     unsafe { pool.bank().release(&mut chain, members.len(), 0, || {}); }
 }
 
-fn verify_execution_hash(pool: &Pool, sealed: &SealedLink, walk: &Walk, replay: bool, hash_span: impl FnOnce() -> Read<u64>) -> bool {
+fn verify_execution_hash(pool: &Pool, slot: &Slot, sealed: &SealedLink, walk: &Walk, replay: bool, hash_span: impl FnOnce() -> Read<u64>) -> bool {
     const VALID: u8 = 1;
     const INVALID: u8 = 2;
     let known = sealed.execution_hash.load(Acquire);
@@ -3888,13 +4257,17 @@ fn verify_execution_hash(pool: &Pool, sealed: &SealedLink, walk: &Walk, replay: 
     // packet, even when a worker already published a matching hash.
     if hash_span() != Ok(walk.hash) {
         if sealed.execution_hash.swap(INVALID, AcqRel) != INVALID {
+            if sealed.lane_proof.armed() { slot.note_walk_reason(accounting::WalkReason::ExecutionHash); }
             pool.totals.hash_different.fetch_add(1, Relaxed);
             pool.totals.unmatched.fetch_add(1, Relaxed);
         }
         return false;
     }
     match sealed.execution_hash.compare_exchange(0, VALID, AcqRel, Acquire) {
-        Ok(_) => true,
+        Ok(_) => {
+            sealed.clip_stamp.recheck();
+            true
+        }
         Err(known) => known == VALID,
     }
 }
@@ -4044,7 +4417,7 @@ fn find_draw<'a>(
     });
     let replay_claim = origin.replay && matches!(lookup, DrawLookup::Claim)
         && hit.member.consumed.load(Acquire) == 0;
-    let accepted = !part_refused && verify_execution_hash(pool, hit.sealed, hit.walk, replay_claim, || {
+    let accepted = !part_refused && verify_execution_hash(pool, &pool.slots[hit.hint.slot], hit.sealed, hit.walk, replay_claim, || {
         let clock = reader::SiteClock::start(site_timers(active));
         let hash = hash_span(pool, hit.walk, hit.pages);
         let ticks = clock.map_or(0, reader::SiteClock::finish);
@@ -4158,6 +4531,9 @@ struct Lower {
     scissor: Option<[i32; 4]>,
     // PA_CL_CLIP_CNTL (0x28810) of an inherited member, set by the witness_b setter.
     clip: Option<u32>,
+    compare_clip: bool,
+    clip_stamp: Option<u8>,
+    viewport_proven: bool,
     // The first member of its walk (the console words are checked there only).
     first: bool,
     c3: bool,
@@ -4246,7 +4622,18 @@ pub(in crate::gpu) enum BeginRoute { Old, Decide, TraceStop, Replay, RetryOld }
 #[derive(Clone, Copy)]
 pub(in crate::gpu) enum StopBefore { NoExec, Clear, Stopped(&'static str) }
 
-pub(in crate::gpu) fn begin_draw(at: u64, worker: bool, command: impl FnOnce() -> usize) -> (Option<DrawScope>, BeginRoute) {
+#[cfg(test)]
+pub(in crate::gpu) fn begin_draw(at: u64, worker: bool, command: impl FnOnce() -> usize,
+    clip_word: impl FnOnce() -> u32,
+) -> (Option<DrawScope>, BeginRoute) {
+    begin_draw_in(at, worker, || false, command, clip_word)
+}
+
+/// `begin_draw`; `past` says whether the command processor is past a label wait or held (asked only when the
+/// clip stamp looks the draw up: the stamp refuses then).
+pub(in crate::gpu) fn begin_draw_in<P: Into<clip::stamp::Past>>(at: u64, worker: bool, past: impl FnOnce() -> P, command: impl FnOnce() -> usize,
+    clip_word: impl FnOnce() -> u32,
+) -> (Option<DrawScope>, BeginRoute) {
     let settings = ACTIVE.load(Relaxed);
     let active = settings & WINDOW_BITS;
     if settings & C3_RETAINED != 0 && let Some(retry) = CURRENT.with_borrow(|current| {
@@ -4260,9 +4647,23 @@ pub(in crate::gpu) fn begin_draw(at: u64, worker: bool, command: impl FnOnce() -
         return (None, BeginRoute::Replay);
     }
     if active == 0 { return (None, BeginRoute::Old); }
+    // The old core's word is read at most once, by the clip witness or by `clip_stamp_diag`, whichever asks first.
+    let (source, word) = (std::cell::Cell::new(Some(clip_word)), std::cell::OnceCell::new());
+    let clip_word = || *word.get_or_init(|| source.take().expect("read at most once")());
     let cost = PacketTimer::start(Phase::PacketBegin, active);
-    let Some((hint, legacy, consumed)) = with_draw(at, DrawLookup::Begin { worker }, None,
-        |hit| (hit.hint, hit.walk.legacy_reads, hit.member.consumed.load(Acquire))) else { return (None, BeginRoute::Old); };
+    let Some((hint, legacy, consumed, proof, stamp)) = with_draw(at, DrawLookup::Begin { worker }, None,
+        |hit| {
+            let consumed = hit.member.consumed.load(Acquire);
+            let unconsumed = consumed == 0;
+            if hit.hint.member == 0 && unconsumed && settings & CLIP_CHECK != 0 {
+                hit.sealed.read_clip_witness(&hit.pool.clip_checks, &clip_word);
+            }
+            let stamp = (unconsumed && settings & CLIP_STAMP != 0).then(|| {
+                // The matched member of this packet walk is proven family 1.
+                hit.sealed.clip_stamp.at_member_counted(at, worker, past().into(), || (hit.hint.member == 0, Some(1)))
+            });
+            (hit.hint, hit.walk.legacy_reads, consumed, hit.sealed.lane_proof, stamp)
+        }) else { return (None, BeginRoute::Old); };
     let unconsumed = consumed == 0;
     let c3_old = if settings & C2W != 0 {
         if legacy { c2w::note_legacy_gate(at, hint); }
@@ -4279,11 +4680,19 @@ pub(in crate::gpu) fn begin_draw(at: u64, worker: bool, command: impl FnOnce() -
         let current = Lower { at, draw_hint, compared: !unconsumed, operands: None, initiator: None,
             decoded: None,
             preset_epoch: if unconsumed && settings & K2_PRESET != 0 { active } else { 0 }, preset_draw: None, bind: [Bind::Absent; 2], configured_depth: None, viewport: None,
-            scissor: None, clip: None, first, c3: c3_old, c3_recorded: false };
+            scissor: None, clip: None, first, c3: c3_old, c3_recorded: false,
+            // The trunk's diagnostic comparison needs no hook proof with both groups off.
+            compare_clip: stamp.map_or(settings & LANE_7B_HOOKS == 0
+                || matches!(proof.clip, ClipProof::Off | ClipProof::Closed), |stamp| stamp.is_ok()),
+            clip_stamp: stamp.and_then(Result::ok),
+            viewport_proven: matches!(proof.viewport, ViewportProof::Off | ViewportProof::Emitted),
+        };
         DrawScope { previous: LOWER.with(|lower| lower.replace(Some(current))),
             rres: settings & RRES_W != 0, attempt, _retry: None }
     });
     drop(cost);
+    // `clip_stamp_diag`: unscored, after the lookup and its timers; the old core's word is read only on this refusal.
+    if stamp == Some(Err(clip::stamp::StampRefusal::ShaderWriteUnknown)) { clip::stamp::diag_note(&clip_word); }
 
     let command_index = if worker { command() } else { 0 };
     CURRENT.with_borrow(|current| {
@@ -4717,6 +5126,8 @@ fn witness_b_on(epoch: u64) -> bool {
 fn fields_with(pool: &Pool, walk: &Walk, member: &Member, run: &Run, lower: Lower, draw: DrawEvidence, pages: Option<&FaultedPages>, wb: bool) -> FieldVerdict {
     let colours = draw.rendering.map(|render| render.colors);
     let pass = walk.values.pass;
+    let viewport_proven = lower.viewport_proven && matches!(walk.values.viewport, None | Some(ViewportOutcome::Emitted));
+    let viewport_pass = if viewport_proven { pass } else { pass.and(Err(Gap::ViewportUntraced)) };
     let missing = Err(Gap::Lower);
     let decoded = lower.decoded;
     let actual = |value: Option<Value>| value.ok_or(Gap::Lower);
@@ -4728,11 +5139,12 @@ fn fields_with(pool: &Pool, walk: &Walk, member: &Member, run: &Run, lower: Lowe
     let mut comparison_missing = false;
     let mut other_missing = false;
     let mut record = |i: usize, expected: Read<Value>, actual: Read<Value>, witness| {
-        let result = pool.fields[i].compare(expected, actual, witness, track_old_coverage(i));
-        // An extent the guest cannot encode is a witness-row failure, not a failed game read: the
-        // member keeps its readability, but the row stays uncompared (never verified, never all equal).
+        let proof_missing = matches!(expected, Err(Gap::ViewportUntraced | Gap::NoExpected));
+        let result = pool.fields[i].compare(expected, actual, witness, !proof_missing && track_old_coverage(i));
+        // An unencodable extent or missing lane proof leaves the row uncompared
+        // while preserving readability for the member's other fields.
         let range_failed = wb && matches!(expected, Err(gap) if gap.kind == GapKind::ExtentOutOfRange);
-        if range_failed {
+        if range_failed || proof_missing {
             comparison_missing = true;
             other_missing = true;
         } else {
@@ -4874,13 +5286,13 @@ fn fields_with(pool: &Pool, walk: &Walk, member: &Member, run: &Run, lower: Lowe
     let viewport_words = decoded.map(|d| d.viewport).or(lower.viewport);
     // witness_b: the words `viewport_from_pass` gives for the pass extent (TRACE-VIEWPORT section 3).
     // A witness expectation only: nothing consumes it. A zero or oversize extent is never guessed.
-    let expected_viewport = if wb { pass.and_then(|pass| viewport_expectation(pass.extent)) } else { missing_viewport() };
+    let expected_viewport = if wb { viewport_pass.and_then(|pass| viewport_expectation(pass.extent)) } else { missing_viewport() };
     if wb {
         // x, y, width and height as f32 values, compared exactly: the sign is part of h, and an
         // origin of 0.25 is not 0.
         record(33, expected_viewport.map(viewport_value), actual(viewport_words.map(viewport_value)), false);
     } else {
-        record(33, pass.map(|pass| Value::Pair(pass.extent)),
+        record(33, viewport_pass.map(|pass| Value::Pair(pass.extent)),
             actual(decoded.map(|d| Value::Pair([f32::from_bits(d.viewport[2]).abs() as u32, f32::from_bits(d.viewport[3]).abs() as u32]))), false);
     }
     record(34, pass.map(|pass| Value::Quad([0, 0, pass.extent[0] as i32, pass.extent[1] as i32])),
@@ -4896,7 +5308,7 @@ fn fields_with(pool: &Pool, walk: &Walk, member: &Member, run: &Run, lower: Lowe
             draw.rendering.map(|render| Value::Pair([render.area.0, render.area.1])).ok_or(Gap::Lower), false);
         record(37, expected_viewport.map(viewport_sign), actual(viewport_words.map(viewport_sign)), false);
         record(38, expected_viewport.map(depth_range_value), actual(viewport_words.map(depth_range_value)), false);
-        if let Some(words) = viewport_words {
+        if viewport_proven && let Some(words) = viewport_words {
             pool.fields[37].note_first([words[3], words[1]]);
             pool.fields[38].note_first([words[4], words[5]]);
         }
@@ -4904,12 +5316,15 @@ fn fields_with(pool: &Pool, walk: &Walk, member: &Member, run: &Run, lower: Lowe
         record(39, Ok(Value::u32(BIAS_CLAMP_RESET)), actual(decoded.and_then(|d| d.bias_clamp).map(Value::u32)), false);
         // WD-7B section 5: bits 26 and 27 of PA_CL_CLIP_CNTL are 0b01 in the guest's closed window.
         let clip = decoded.map(|d| d.clip).or(lower.clip);
-        record(40, Ok(Value::u32(0b01)), actual(clip.map(|clip| Value::u32((clip >> 26) & 3))), false);
-        if let Some(clip) = clip { pool.view.note_host_mapping(clip); }
-        pool.view.note_z(decoded.and_then(|d| d.z_words));
-        if lower.first {
+        let expected_clip = if lower.compare_clip { Ok(Value::u32(lower.clip_stamp.map_or(0b01, u32::from))) } else { Err(Gap::NoExpected) };
+        record(40, expected_clip, actual(clip.map(|clip| Value::u32((clip >> 26) & 3))), false);
+        if lower.compare_clip && let Some(clip) = clip { pool.view.note_host_mapping(clip); }
+        if viewport_proven {
+            pool.view.note_z(decoded.and_then(|d| d.z_words));
+        }
+        if lower.first && viewport_proven {
             // One load set per walk: the console words of the first member against the old core's six registers.
-            let words = pass.ok().filter(|pass| extent_in_range(pass.extent)).zip(decoded.and_then(|d| d.console))
+            let words = viewport_pass.ok().filter(|pass| extent_in_range(pass.extent)).zip(decoded.and_then(|d| d.console))
                 .map(|(pass, actual)| (console_words(extent2d(pass.extent), PASS_VIEWPORT), actual));
             pool.view.note_console(words);
         }
@@ -5185,6 +5600,10 @@ fn render_loss(pool: &Pool, label: &str, out: &mut String) {
     }
 }
 
+pub(super) fn render_refusal(out: &mut String, label: &str, reason: &str, count: impl std::fmt::Display) {
+    let _ = writeln!(out, "NPASS PACKET_LOSS label={label} reason={reason} count={count} first_address=0x0");
+}
+
 fn render_fields(out: &mut String, label: &str, fields: &[FieldCounts; FIELD_NAMES.len()], comparison: &str, clean: bool,
     witness_b: bool, preset_hook: bool,
 ) {
@@ -5294,7 +5713,7 @@ fn render_e1(pool: &Pool, label: &str, out: &mut String) {
     out.push('\n');
 }
 
-pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, comparison: &str, clean: bool) {
+pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, comparison: &str, clean: bool, epoch: u64) {
     let Some(pool) = POOL.get() else { return; };
     let totals = &pool.totals;
     let load = |a: &AtomicU64| a.load(Relaxed);
@@ -5328,6 +5747,18 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, compariso
     let caller_rva_top = pool.callers.iter().filter(|caller| caller.rva.load(Relaxed) != 0)
         .max_by_key(|caller| load(&caller.members)).map_or(0, |caller| load(&caller.rva) - 1);
     let view = view.map_or_else(|| "unavailable".into(), |view| view.to_string());
+    let lane_7b = pool.lane_7b.load(Relaxed);
+    if lane_7b & (CLIP_CHECK | CLIP_BAD_IMAGE) == CLIP_CHECK {
+        use super::direct::{counts, record};
+        let row = record::DEFAULTS[record::DefaultState::DepthClip as usize];
+        let _ = writeln!(out, "{} label={label}", counts::default_line(row));
+    }
+    if lane_7b & CLIP_CHECK != 0 { pool.clip_checks.render(out, label, &view, lane_7b & CLIP_HOOKS != 0); }
+    if lane_7b & CLIP_HOOKS != 0 { pool.clip_checks.render_hooks(out, label); }
+    if lane_7b & VIEWPORT_BIND != 0 {
+        pool.viewport_binds.render(out, label, &view, witness_b.then(|| pool.view.viewport_counts()),
+            viewport_bind::window_events(epoch));
+    }
     if matches!(label, "W" | "W0") { totals.rres_owner.render(out, label, &view); }
     let _ = write!(out, "NPASS PACKET label={label} view={view} walks_opened={walks_opened} walks_sealed={walks_sealed} walks_fully_readable={walks_fully_readable} walks_fully_verified={walks_fully_verified} handed_over_readable_share={handed_over_readable_share:.6} walks_empty={walks_empty} members={members} members_sampled={members_sampled} members_readable={members_readable} readable_share={share_total:.6} unmatched={walks_unmatched} freed_unconsumed={freed_unconsumed} settled_equal={settled_equal} settled_different={settled_different} pass_slot_missing={pass_slot_missing} setup_dropped={setup_dropped} caller_rva_top={caller_rva_top:#x}");
     let (compared_set, uncompared) = if witness_b { ("witness_b", "pass.clear.depth") }
@@ -5366,6 +5797,9 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, compariso
     let _ = writeln!(out, "NPASS PACKET_CHECK label={label} check=header_read pass={header_ok} fail={header_bad} pointer_mismatch={pointer_mismatch} copy={copy} layout={layout} stage={stage} partial={partial} absent={absent}");
     let _ = writeln!(out, "NPASS PACKET_CHECK label={label} check=root_guard consumed={consumed} not_consumed={not_consumed} stale={stale}");
     let _ = writeln!(out, "NPASS PACKET_MATCH label={label} sealed={walks_sealed} matched={matched} unmatched={unmatched} hash_equal={hash_equal} hash_different={hash_different} handed_over={handed_over}");
+    if lane_7b & LANE_7B_HOOKS != 0 && let Some(stats) = pool.arms.control() {
+        stats.render_walk_reasons(out, label, &view, &totals.sealed);
+    }
     render_bindings(pool, label, out);
     if witness_b {
         let [waited, clean, unproven] = pool.sync_counts.each_ref().map(load);
@@ -5390,8 +5824,12 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, compariso
     totals.profile.render(out, label);
     render_bias_examples(pool, label, out);
     render_read_failures(pool, label, out);
+    let stats = pool.arms.control();
+    if let Some(stats) = stats.as_ref().filter(|stats| stats.epoch == epoch) {
+        stats.bind_failures.render(out, label);
+    }
     pool.caps(out, label);
-    if let (Some(stats), Some(bank)) = (pool.arms.control(), pool.bank.get()) {
+    if let (Some(stats), Some(bank)) = (stats, pool.bank.get()) {
         stats.render(out, label, &view, bank.count(), bank.bytes());
     }
 }
@@ -5740,10 +6178,650 @@ static POOL: OnceLock<Arc<Pool>> = OnceLock::new();
 pub(super) fn install() -> usize { POOL.get_or_init(|| Arc::new(Pool::new())).bytes() }
 
 #[cfg(test)]
+pub(super) use tests::{assert_clip_hooks_off_keeps_packet_disposition, assert_clip_image_refuses_two_walks};
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     include!("packet/under_512.rs");
+
+    include!("packet/stamp_fixture.rs");
+
+    // Same fixture and row order as the native_pass run on chunked trunk 8913afeb.
+    const CLIP_CHECK_TRUNK_ROWS: &str = include_str!("packet/clip_check_no_hooks_8913afeb.txt");
+
+    fn clip_check_report(f: &E1Fixture, clip_image: Option<bool>) -> String {
+        crate::gpu::tune::store_native_pass(1);
+        arm(FIXTURE_EPOCH, true, true, true, false, false, "K2", true, false, false, None, clip_image, None, false);
+        f.put(f.cb + 16, &f.draw.to_le_bytes());
+        let begin = |at| {
+            let scope = begin_draw(at, false, || 0, || 0x0400_0000).0.expect("comparison scope");
+            assert_eq!(current_capture_origin(at).is_none(), clip_image.is_some(), "native admission");
+            scope
+        };
+        f.bind(SPOT);
+        f.pool().producer(f.producer, false, |_, state| state.pass.extent = [256, 128]).unwrap();
+        f.visibility(2, 3);
+        f.open(Memory::fixture(&|at, bytes| f.copy(at, bytes)));
+        f.emit(f.draw, 0);
+        f.emit(f.draw + 20, 1);
+        f.exit();
+        {
+            let batch = prepare_submission(crate::gpu::GFX, &[(f.begin, 1024)]);
+            let _buffer = batch.buffer(0, false).unwrap();
+            {
+                let _scope = begin(f.draw);
+                decoded_draw(l2w_decoded(), || None);
+                compare_draw(l2w_rendering(None));
+            }
+            let _scope = begin(f.draw + 20);
+            clip(0);
+            compare_draw(l2w_rendering(None));
+        }
+        let report = f.report("K2");
+        stop();
+        report
+    }
+
+    #[test]
+    fn lane_7b_witness_only_depth_clip_matches_trunk() {
+        e1_test("lane_7b_witness_only_depth_clip_matches_trunk", |f| {
+            const ROW: &str = "NPASS PACKET_FIELD label=K2 field=raster.depth_clip ";
+            let report = clip_check_report(f, Some(true));
+            assert_eq!(e1_counts(&report, ROW, &["equal", "different", "old_not_readable"]), [1, 1, 0]);
+            assert_eq!(report.lines().find(|row| row.starts_with(ROW)).unwrap(),
+                CLIP_CHECK_TRUNK_ROWS.lines().find(|row| row.starts_with(ROW)).unwrap());
+        });
+    }
+
+    #[test]
+    fn lane_7b_hooks_off_packet_rows_match_trunk() {
+        e1_test("lane_7b_hooks_off_packet_rows_match_trunk", |f| {
+            let expected: Vec<_> = CLIP_CHECK_TRUNK_ROWS.lines().collect();
+            for clip_image in [Some(true), Some(false), None] {
+                let report = clip_check_report(f, clip_image);
+                let actual: Vec<_> = report.lines().filter(|row| row.starts_with("NPASS PACKET_FIELD ")
+                    || row.starts_with("NPASS PACKET_MATCH ")).collect();
+                assert_eq!(actual.len(), expected.len(), "clip image {clip_image:?}");
+                for (actual, expected) in actual.into_iter().zip(&expected) {
+                    assert_eq!(actual, *expected, "clip image {clip_image:?}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn lane_7b_k2_hands_over_with_independent_clip_and_viewport_proof() {
+        e1_test("lane_7b_k2_hands_over_with_independent_clip_and_viewport_proof", |f| {
+            crate::gpu::tune::store_native_pass(1);
+            arm(FIXTURE_EPOCH, true, true, true, false, false, "K2", true, false, false, None, Some(true), Some(true), true);
+            f.visibility(1, 1);
+            let copy = |at, bytes: &mut [u8]| f.copy(at, bytes);
+            let seal = || {
+                f.put(f.cb + 16, &f.draw.to_le_bytes());
+                f.put(f.draw + 4, &0u32.to_le_bytes());
+                f.open(Memory::fixture(&copy));
+                f.emit(f.draw, 0);
+                f.exit();
+            };
+            let submit = || prepare_submission(crate::gpu::GFX, &[(f.begin, 1024)]);
+            let equal = || [40, 33, 37, 38].map(|i| f.pool().fields[i].equal.load(Relaxed));
+            for (closed, emitted) in [(false, false), (false, true), (true, false), (true, true)] {
+                if closed && !emitted {
+                    f.put(f.encoder + 0xfc, &clip::CLOSED_WORD.to_le_bytes());
+                    capture_clip(clip::RESET, f.encoder, FIXTURE_EPOCH);
+                }
+                f.bind(SPOT);
+                f.pool().producer(f.producer, false, |_, state| state.pass.extent = [256, 128]).unwrap();
+                if emitted {
+                    note_viewport_emit(f.pool(), Some(f.producer), f.encoder, FIXTURE_EPOCH);
+                }
+                capture_viewport_bound(f.encoder, FIXTURE_EPOCH);
+                let before = equal();
+                seal();
+                let batch = submit();
+                let _buffer = batch.buffer(0, false).unwrap();
+                assert!(current_capture_origin(f.draw).is_none(), "the first draw has not witnessed clip yet");
+                let _scope = begin_draw(f.draw, false, || 0, || clip::CLOSED_WORD).0.expect("comparison scope");
+                assert_eq!(current_capture_origin(f.draw).is_some(), closed && emitted);
+                decoded_draw(l2w_decoded(), || None);
+                compare_draw(l2w_rendering(None));
+                let after = equal();
+                assert_eq!(std::array::from_fn::<_, 4, _>(|i| after[i] - before[i]),
+                    [closed, emitted, emitted, emitted].map(u64::from));
+            }
+            let report = f.report("K2");
+            assert_eq!(e1_counts(&report, "NPASS PACKET_MATCH ", &["sealed", "matched", "handed_over"]), [4, 4, 4]);
+            assert_eq!(e1_counts(&report, "NPASS PACKET_CLIP ", &[
+                "clip_no_local_event_walks", "clip_no_local_event_witness_equal",
+                "clip_no_local_event_witness_differs", "clip_no_local_event_witness_unobserved",
+                "candidate_route_covered",
+            ]), [2, 2, 0, 0, 2]);
+            for field in ["raster.depth_clip", "viewport.extent", "viewport.y_sign", "viewport.depth_range"] {
+                assert_eq!(e1_counts(&report, &format!("NPASS PACKET_FIELD label=K2 field={field} "),
+                    &["equal", "different"]), [2, 0], "{field}");
+            }
+
+            seal();
+            {
+                let batch = submit();
+                let _buffer = batch.buffer(0, false).unwrap();
+                let _scope = begin_draw(f.draw, false, || 0, || 0).0.expect("clip disagreement still compares");
+                assert!(current_capture_origin(f.draw).is_none());
+                decoded_draw(DecodedDraw { clip: 0, ..l2w_decoded() }, || None);
+                compare_draw(l2w_rendering(None));
+            }
+            assert_eq!(f.pool().fields[40].different.load(Relaxed), 1);
+
+            seal();
+            f.put(f.draw + 4, &16u32.to_le_bytes());
+            assert!(submit().0.is_none(), "submission hash changed");
+            seal();
+            let partial_words = ((f.draw - f.begin) / 4) as u32 + 4;
+            assert!(prepare_submission(crate::gpu::GFX, &[(f.begin, partial_words)]).0.is_none());
+            seal();
+            {
+                let batch = submit();
+                let _buffer = batch.buffer(0, false).unwrap();
+                f.put(f.draw + 4, &16u32.to_le_bytes());
+                for _ in 0..2 {
+                    assert!(begin_draw(f.draw, false, || 0, || panic!("execution hash changed")).0.is_none());
+                }
+            }
+            seal();
+            stop();
+
+            let report = f.report("K2");
+            assert_eq!(e1_counts(&report, "NPASS PACKET_WALK_FINAL ", &[
+                "sealed", "matched", "unmatched_by_hash", "refused_before_hash",
+            ]), [9, 5, 2, 2]);
+            for (outcome, reason, count) in [
+                ("matched", "none", 5),
+                ("unmatched_by_hash", "submission_hash_changed", 1),
+                ("unmatched_by_hash", "execution_hash_unread_or_changed", 1),
+                ("refused_before_hash", "partial_extent", 1),
+                ("refused_before_hash", "not_submitted", 1),
+            ] {
+                assert!(report.contains(&format!(" outcome={outcome} reason={reason} count={count}\n")), "{reason}");
+            }
+        });
+    }
+
+    #[test]
+    fn lane_7b3_viewport_pass_errors_do_not_use_the_prologue_exception() {
+        let pool = Pool::new();
+        let pass = lane_7b_pass(ViewportOutcome::Emitted);
+        let check = |pass| check_lane_7b(&pool, &Walk {
+            values: OpenValues { pass, ..Default::default() }, ..Default::default()
+        }, VIEWPORT_BIND);
+        assert_eq!(check(reaching_pass(pass, true, pass.encoder + 8)).viewport, ViewportProof::Refused);
+        assert_eq!(check(reaching_pass(PassSlot { valid: 0, ..pass }, true, pass.encoder)).viewport, ViewportProof::Refused);
+        assert_eq!(check(reaching_pass(PassSlot { bind_rva: 0xa112d9, ..pass }, true, pass.encoder)).viewport, ViewportProof::OutsideFamily);
+        let mut out = String::new();
+        pool.viewport_binds.render(&mut out, "K2", "6", None, Default::default());
+        assert!(out.contains(" reason=viewport_pass_encoder_mismatch count=1 "), "{out}");
+        assert!(out.contains(" reason=viewport_pass_unread count=1 "), "{out}");
+    }
+
+    #[test]
+    fn lane_7b3_viewport_witness_fields_are_unavailable_without_witness_b() {
+        e1_test("lane_7b3_viewport_witness_fields_are_unavailable_without_witness_b", |f| {
+            f.arm(false, false);
+            let unarmed = f.report("K2");
+            assert!(!unarmed.contains("NPASS PACKET_VIEWPORT "), "{unarmed}");
+            assert!(!unarmed.contains("NPASS PACKET_CLIP "), "{unarmed}");
+            stop();
+            arm(FIXTURE_EPOCH, false, false, true, false, false, "K2", false, false, false, None, None, Some(true), false);
+            let armed = f.report("K2");
+            assert!(armed.contains(" witness_differs=unavailable "), "{armed}");
+            assert!(armed.contains(" z_half=unavailable\n"), "{armed}");
+            assert!(armed.contains(" reason=viewport_witness_differs count=unavailable "), "{armed}");
+        });
+    }
+
+    #[test]
+    fn lane_7b_vpwin_counts_only_between_first_and_last() {
+        e1_test("lane_7b_vpwin_counts_only_between_first_and_last", |f| {
+            let (first, last) = viewport_test_window(false);
+            let events = || {
+                for caller in [SPOT, CASCADE, 0xa112d9, 0x1234] {
+                    for emitted in [true, false] {
+                        viewport_test_bind(f, caller, emitted);
+                    }
+                }
+                viewport_test_emit(f, viewport_bind::BOUND, f.encoder + 8);
+                viewport_test_emit(f, 0x91207a, f.encoder);
+            };
+            events();
+            super::super::report::capture_cut(first - 1);
+            events();
+            super::super::report::capture_cut(first);
+            events();
+            viewport_test_emit(f, viewport_bind::BOUND, f.encoder + 8);
+            super::super::report::capture_cut(last - 1);
+            viewport_test_bind(f, SPOT, true);
+            super::super::report::capture_cut(last);
+            events();
+            super::super::report::capture_cut(last + 1);
+            events();
+            assert_eq!(e1_counts(&f.report("K2"), "NPASS PACKET_VIEWPORT ", &[
+                "binds", "emitted", "skipped", "unseen", "spot_emitted", "spot_skipped",
+                "cascade_emitted", "cascade_skipped", "prologue_emitted", "prologue_skipped",
+                "other_emitted", "other_skipped", "emit_hits", "emit_other_caller", "emit_unmatched",
+            ]), [9, 5, 4, 0, 2, 1, 1, 1, 1, 1, 1, 1, 8, 1, 2]);
+        });
+    }
+
+    #[test]
+    fn lane_7b_vpwin_warmup_bind_reaches_first_scored_draw() {
+        e1_test("lane_7b_vpwin_warmup_bind_reaches_first_scored_draw", |f| {
+            let (first, last) = viewport_test_window(false);
+            viewport_test_bind(f, CASCADE, true);
+            super::super::report::capture_cut(first);
+
+            f.visibility(1, 1);
+            let copy = |at, bytes: &mut [u8]| f.copy(at, bytes);
+            f.open(Memory::fixture(&copy));
+            let walk = f.open_walk();
+            assert_eq!(walk.values.pass.unwrap().bind_rva, CASCADE);
+            assert_eq!(walk.values.viewport, Some(ViewportOutcome::Emitted));
+            f.emit(f.draw, 0);
+            f.exit();
+            f.submit(f.draw);
+
+            super::super::report::capture_cut(last);
+            assert_eq!(e1_counts(&f.report("K2"), "NPASS PACKET_VIEWPORT ", &[
+                "binds", "emitted", "walks", "members", "bind_skipped", "bind_unseen",
+            ]), [0, 0, 1, 1, 0, 0]);
+        });
+    }
+
+    #[test]
+    fn lane_7b_vpwin_keeps_other_packet_rows_byte_equal() {
+        e1_test("lane_7b_vpwin_keeps_other_packet_rows_byte_equal", |f| {
+            let (first, last) = viewport_test_window(true);
+            viewport_test_bind(f, CASCADE, true);
+            viewport_test_emit(f, viewport_bind::BOUND, f.encoder + 8);
+            super::super::report::capture_cut(first);
+            viewport_test_bind(f, SPOT, false);
+            let before_last = f.report("K2");
+            super::super::report::capture_cut(last);
+            let after_last = f.report("K2");
+
+            let other_rows = |report: &str| report.split_inclusive('\n')
+                .filter(|line| !line.starts_with("NPASS PACKET_VIEWPORT label=K2 view="))
+                .collect::<String>();
+            assert_eq!(other_rows(&before_last), other_rows(&after_last));
+            assert_eq!(e1_counts(&after_last, "NPASS PACKET_LOSS label=K2 reason=viewport_emit_unmatched ", &[
+                "count",
+            ]), [1]);
+        });
+    }
+
+    fn viewport_test_window(clip_hooks: bool) -> (u64, u64) {
+        arm(FIXTURE_EPOCH, false, false, true, false, false, "K2", true, false, false,
+            None, clip_hooks.then_some(true), Some(true), clip_hooks);
+        let first = 3;
+        super::super::report::viewport_fixture_window(FIXTURE_EPOCH, first);
+        (first, first + super::super::report::LONG_INTERVALS as u64)
+    }
+
+    fn viewport_test_bind(f: &E1Fixture, caller: u32, emitted: bool) {
+        let stack = f.base + 0xa000;
+        f.put(stack, &(f.base + u64::from(caller)).to_le_bytes());
+        capture_setup(BIND, f.encoder, f.base + 0xa100, 0, Some(stack), None, FIXTURE_EPOCH);
+        if emitted { viewport_test_emit(f, viewport_bind::BOUND, f.encoder); }
+        capture_viewport_bound(f.encoder, FIXTURE_EPOCH);
+    }
+
+    fn viewport_test_emit(f: &E1Fixture, caller: u64, encoder: u64) {
+        let frame = f.base + 0xa200;
+        f.put(frame + 8, &(f.base + caller).to_le_bytes());
+        capture_viewport_emit(encoder, frame, FIXTURE_EPOCH);
+    }
+
+    #[test]
+    fn lane_7b_viewport_bind_observes_only_the_reaching_emit() {
+        let pool = Pool::new();
+        let counts = &pool.viewport_binds;
+        let who = 7;
+        let encoder = 0x1000;
+        let tag = 23;
+        let bind = |caller| {
+            pool.producer(who, true, |_, state| {
+                state.pass_epoch = tag;
+                let _ = capture_bind(&mut state.pass, &Memory::fixture(&|_, _| None), encoder, caller, 0);
+                assert_eq!(state.pass.viewport, ViewportOutcome::Unseen);
+                counts.binds.fetch_add(1, Relaxed);
+            }).unwrap();
+        };
+        let emit = |caller, encoder, tag| {
+            if counts.from_bind(Some(caller)) {
+                note_viewport_emit(&pool, Some(who), encoder, tag);
+            }
+        };
+        let outcome = || pool.producer(who, false, |_, state| state.pass.viewport).unwrap();
+        let bound = || note_viewport_bound(&pool, who, encoder, tag);
+
+        bind(SPOT);
+        emit(viewport_bind::BOUND, encoder, tag);
+        bound();
+        assert_eq!(outcome(), ViewportOutcome::Emitted);
+
+        bind(CASCADE);
+        bound();
+        assert_eq!(outcome(), ViewportOutcome::Skipped);
+
+        bind(0xa112d9);
+        emit(0x91207a, encoder, tag);
+        assert_eq!(outcome(), ViewportOutcome::Unseen);
+        bound();
+        assert_eq!(outcome(), ViewportOutcome::Skipped);
+
+        bind(0x1234);
+        emit(viewport_bind::BOUND, encoder + 8, tag);
+        bound();
+        assert_eq!(outcome(), ViewportOutcome::Skipped);
+
+        bind(SPOT);
+        emit(viewport_bind::BOUND, encoder, tag - 1);
+        assert_eq!(outcome(), ViewportOutcome::Unseen);
+        let mut out = String::new();
+        counts.render(&mut out, "K2", "6", Some((0, 0)), counts.event_counts());
+        assert!(out.contains("binds=5 emitted=1 skipped=3 unseen=1 spot_emitted=1 spot_skipped=0 cascade_emitted=0 cascade_skipped=1 prologue_emitted=0 prologue_skipped=1 other_emitted=0 other_skipped=1 emit_hits=4 emit_other_caller=1 emit_unmatched=2"), "{out}");
+    }
+
+    #[test]
+    fn counter_7b28_bind_failure_rearm() {
+        let arms = accounting::Arms::new();
+        arms.arm(1, false);
+        let old = arms.pin_failed_bind(1).unwrap();
+        arms.arm(2, false);
+        assert!(arms.pin_failed_bind(1).is_none());
+        let failure = BindFailure::unavailable(BindRead::NoProducer, 1);
+        old.bind_failures.record(failure);
+        let current = arms.control().unwrap();
+        let mut out = String::new();
+        current.bind_failures.render(&mut out, "K2");
+        assert!(out.is_empty());
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..8 { arms.pin_failed_bind(2).unwrap().bind_failures.record(failure); }
+                });
+            }
+        });
+        current.bind_failures.render(&mut out, "K2");
+        assert!(out.contains(" count=32 ") && out.contains(" no_producer=32 "), "{out}");
+        assert_eq!(out.matches(" sample_").count(), BIND_FAILURE_SAMPLES);
+    }
+
+    #[test]
+    fn counter_7b28_bind_failures() {
+        e1_test("counter_7b28_bind_failures", |f| {
+            f.arm(true, false);
+            assert_eq!(clip::stamp::epoch(), 0);
+            let set = f.base + 0x9800;
+            let rsp = f.base + 0x9a00;
+            f.put(rsp, &(f.base + u64::from(SPOT)).to_le_bytes());
+            let bind = |set| {
+                capture_setup(BIND, f.encoder, set, 0, Some(rsp), None, FIXTURE_EPOCH);
+                let pass = f.pool().producer(f.producer, false, |_, state| state.pass).unwrap();
+                reaching_pass(pass, true, f.encoder)
+            };
+            assert!(bind(set).is_ok());
+            assert!(!f.report("K2").contains("NPASS PACKET_BIND_FAIL "));
+            let unmapped = f.base + 0x10000;
+            assert!(matches!(bind(unmapped), Err(Gap::Read)));
+            for offset in [0x60u64, 0xa0, 0x264] {
+                f.put(set + 0x40, &(unmapped - offset).to_le_bytes());
+                assert!(matches!(bind(set), Err(Gap::Read)));
+            }
+            for _ in 0..5 { assert!(matches!(bind(0), Err(Gap::Read))); }
+            let report = f.report("K2");
+            let row = report.lines().find(|line| line.starts_with("NPASS PACKET_BIND_FAIL ")).unwrap();
+            assert!(row.contains(" count=9 attachment_set=6 owner_0x60=1 depth_stencil_0xa0=1 extent_0x264=1"), "{row}");
+            for site in ["attachment_set", "owner_0x60", "depth_stencil_0xa0", "extent_0x264"] {
+                assert!(row.contains(&format!("{site}:table:{unmapped:#x}:")), "{row}");
+            }
+            assert_eq!(row.matches("attachment_set:null_base:0x0:").count(), 4, "{row}");
+            assert_eq!(row.matches(":0]").count(), 8, "{row}");
+            stop();
+        });
+    }
+
+    fn lane_7b_walk_memory() -> impl Fn(u64, &mut [u8]) -> Option<()> {
+        |at, out: &mut [u8]| {
+            match (at, out.len()) {
+                (0x5000, 16) => {
+                    out[..8].copy_from_slice(&0x1000_u64.to_le_bytes());
+                    out[8..].copy_from_slice(&0x2000_u64.to_le_bytes());
+                }
+                (0x1100, 20 | 40) => {
+                    for draw in out.chunks_exact_mut(20) {
+                        draw.fill(0);
+                        draw[..4].copy_from_slice(&0xc003_2500_u32.to_le_bytes());
+                    }
+                }
+                (0x8000, 20) => out.fill(0),
+                _ => return None,
+            }
+            Some(())
+        }
+    }
+
+    fn lane_7b_match_proof(pool: &Pool, settings: u64, pass: PassSlot) -> LaneProof {
+        let copy = lane_7b_walk_memory();
+        let memory = Memory::fixture(&copy);
+        let values = read_open(pool, &memory, 0, 0, pass.encoder,
+            reaching_pass(pass, true, pass.encoder), settings);
+        pool.producer(2, true, |index, state| {
+            let bounds = Bounds { begin: 0x1000, end: 0x2000, cursor: 0x1100, ceiling: 0x1fff };
+            let span_end = bounds.cursor + 20;
+            let hash = span_hash(&memory, bounds.cursor, span_end).unwrap();
+            let id = pool.reserve(index, state, Walk { producer: 2, bounds, span_end, hash,
+                cb: 0x5000, values, ..Default::default() }).unwrap();
+            assert!(pool.append(id, Member { base: Ok(0x8000), ..fixture_member(bounds.cursor, 0) }));
+            state.open = None;
+            pool.close(id);
+            assert!(pool.slots[id].claim_closed());
+            pool.mark_unready(id);
+            let walk = unsafe { (*pool.slots[id].walk.get()).assume_init_ref() };
+            let mut batch = PendingBatch::default();
+            assert!(try_match(pool, id, walk, &mut batch, &[(0x1000, 1024)], false, &memory, settings));
+            assert_eq!(batch.first, Some(link(id)));
+            let sealed = unsafe { (*pool.slots[id].sealed.get()).assume_init_read() };
+            pool.release(id);
+            sealed.lane_proof
+        }).unwrap()
+    }
+
+    fn lane_7b_pass(outcome: ViewportOutcome) -> PassSlot {
+        PassSlot { viewport: outcome, valid: 1, encoder: 0x6000, bind_rva: SPOT, ..Default::default() }
+    }
+
+    pub(in crate::gpu::native_pass) fn assert_clip_image_refuses_two_walks(image: Option<bool>) {
+        assert_eq!(image, Some(false));
+        let pool = Pool::new();
+        let pass = lane_7b_pass(ViewportOutcome::Emitted);
+        let slot = clip::ClipSlot::default();
+        for _ in 0..2 {
+            assert_eq!(pool.clip_checks.check_open(&slot, pass.encoder, 7, false), Err(clip::IMAGE_MISMATCH));
+        }
+        assert_eq!(pool.clip_checks.image_mismatch.load(Relaxed), 2);
+        for _ in 0..2 {
+            assert_eq!(lane_7b_match_proof(&pool, CLIP_CHECK | CLIP_HOOKS | CLIP_BAD_IMAGE, pass).clip, ClipProof::Refused);
+        }
+        assert_eq!(pool.clip_checks.image_mismatch.load(Relaxed), 2);
+    }
+
+    pub(in crate::gpu::native_pass) fn assert_clip_hooks_off_keeps_packet_disposition() {
+        let pool = Pool::new();
+        let pass = lane_7b_pass(ViewportOutcome::Emitted);
+        assert_eq!(lane_7b_match_proof(&pool, 0, pass), LaneProof::default());
+        let mut out = String::new();
+        pool.clip_checks.render(&mut out, "K2", "6", false);
+        assert_eq!(out.lines().next().unwrap(), "NPASS PACKET_CLIP label=K2 view=6 reset_emits=0 opens=0 closes=0 close_unmatched=0 window_nested=0 window_open_at_walk=0 changed_in_walk=0 witness_differs=0 image_mismatch=0 walks=0 candidate_route_covered=0 words_01=0 words_00=0 words_other=0 bit22=0");
+    }
+
+    fn lane_7b_clip_emit(pool: &Pool, site: u64, encoder: u64, word: Option<u32>, tag: u64) {
+        let copy = |at, out: &mut [u8]| {
+            assert_eq!(at, encoder + 0xfc);
+            out.copy_from_slice(&word?.to_le_bytes());
+            Some(())
+        };
+        capture_clip_from(pool, &Memory::fixture(&copy), Some(2), site, encoder, tag);
+    }
+
+    #[test]
+    fn lane_7b_clip_matches_only_known_windows_on_the_producer() {
+        let pool = Pool::new();
+        let encoder = 0x6000;
+        let check = |encoder, tag| pool.producer(2, true, |_, state|
+            pool.clip_checks.check_open(&state.clip, encoder, tag, true)).unwrap();
+        let emit = |site, encoder, word, tag| lane_7b_clip_emit(&pool, site, encoder, word, tag);
+        let mut tag = 19;
+        assert_eq!(check(encoder, tag), Err(clip::NO_LOCAL_EVENT));
+        emit(clip::RESET, encoder, Some(clip::CLOSED_WORD | 0x0208_0037), tag);
+        // This unrelated emit has no clip hook and never tries to read the word.
+        emit(0x1d18444, encoder, None, tag);
+        emit(clip::OPEN, encoder, Some(0x0108_000b), tag);
+        assert_eq!(check(encoder, tag), Err(clip::WINDOW_OPEN));
+        assert_eq!(check(encoder + 8, tag), Ok(()));
+        emit(clip::CLOSE, encoder, Some(clip::CLOSED_WORD | 0x0008_0007), tag);
+        assert_eq!(check(encoder, tag), Ok(()));
+        emit(clip::CLOSE, encoder + 8, Some(clip::CLOSED_WORD), tag);
+        assert_eq!(check(encoder, tag), Err(clip::WINDOW_UNKNOWN));
+        tag += 1;
+        emit(clip::OPEN, encoder, None, tag);
+        assert_eq!(check(encoder, tag), Err(clip::WINDOW_UNKNOWN));
+        tag += 1;
+        emit(clip::OPEN, encoder, Some(0), tag);
+        emit(clip::OPEN, encoder + 8, Some(0), tag);
+        assert_eq!(check(encoder, tag), Err(clip::WINDOW_UNKNOWN));
+        tag += 1;
+        assert_eq!(check(encoder, tag), Err(clip::NO_LOCAL_EVENT));
+        emit(clip::RESET, encoder, Some(clip::CLOSED_WORD), tag);
+        assert_eq!(check(encoder, tag), Ok(()));
+
+        let mut out = String::new();
+        pool.clip_checks.render(&mut out, "K2", "6", true);
+        pool.clip_checks.render_hooks(&mut out, "K2");
+        assert_eq!(out.lines().next().unwrap(), "NPASS PACKET_CLIP label=K2 view=6 reset_emits=2 opens=4 closes=2 close_unmatched=1 window_nested=1 window_open_at_walk=1 changed_in_walk=0 witness_differs=0 image_mismatch=0 walks=9 candidate_route_covered=0 words_01=4 words_00=3 words_other=0 bit22=0 clip_no_local_event_walks=2 clip_no_local_event_witness_equal=0 clip_no_local_event_witness_differs=0 clip_no_local_event_witness_unobserved=2");
+        assert!(out.contains("reason=depth_clip_word_unread count=1 "), "{out}");
+        assert!(out.contains("reason=depth_clip_window_unknown count=5 "), "{out}");
+    }
+
+    #[test]
+    fn lane_7b_clip_change_between_members_survives_close_and_refuses_native() {
+        let pool = Pool::new();
+        let tag = 29;
+        let encoder = 0x6000;
+        let copy = lane_7b_walk_memory();
+        let memory = Memory::fixture(&copy);
+        let start = 0x1100;
+        let end = start + 40;
+        lane_7b_clip_emit(&pool, clip::RESET, encoder, Some(clip::CLOSED_WORD), tag);
+        let id = pool.producer(2, false, |index, state| {
+            assert_eq!(pool.clip_checks.check_open(&state.clip, encoder, tag, true), Ok(()));
+            let id = pool.reserve(index, state, Walk {
+                producer: 2, epoch: tag, encoder, span_end: end, cb: 0x5000, clip_open: ClipProof::Closed,
+                bounds: Bounds { begin: 0x1000, end: 0x2000, cursor: start, ceiling: 0x1fff },
+                hash: span_hash(&memory, start, end).unwrap(), ..Walk::default()
+            }).unwrap();
+            assert!(pool.append(id, Member { base: Ok(0x8000), ..fixture_member(start, 0) }));
+            id
+        }).unwrap();
+        lane_7b_clip_emit(&pool, clip::OPEN, encoder, Some(0), tag);
+        lane_7b_clip_emit(&pool, clip::CLOSE, encoder, Some(clip::CLOSED_WORD), tag);
+        pool.producer(2, false, |_, state| {
+            assert!(pool.append(id, Member { base: Ok(0x8000), ..fixture_member(start + 20, 0) }));
+            state.open = None;
+            pool.close(id);
+        }).unwrap();
+        let slot = &pool.slots[id];
+        assert!(slot.claim_closed());
+        pool.mark_unready(id);
+        let walk = unsafe { (*slot.walk.get()).assume_init_ref() };
+        assert!(walk.clip_changed);
+        let mut batch = PendingBatch::default();
+        assert!(try_match(&pool, id, walk, &mut batch, &[(0x1000, 1024)], false, &memory, CLIP_CHECK | CLIP_HOOKS));
+        assert_eq!(batch.first, Some(link(id)));
+        let sealed = unsafe { (*slot.sealed.get()).assume_init_read() };
+        assert_eq!(sealed.lane_proof.clip, ClipProof::Refused);
+        assert!(!sealed.native_eligible());
+        pool.release(id);
+        let mut out = String::new();
+        pool.clip_checks.render_hooks(&mut out, "K2");
+        assert!(out.contains("reason=depth_clip_changed_in_walk count=1 "), "{out}");
+    }
+
+    #[test]
+    fn lane_7b_viewport_refuses_skipped_or_unseen_and_preserves_emitted() {
+        let pool = Pool::new();
+        let pass = lane_7b_pass(ViewportOutcome::Emitted);
+        assert_eq!(lane_7b_match_proof(&pool, 0, pass).viewport, ViewportProof::Off);
+        assert_eq!(lane_7b_match_proof(&pool, VIEWPORT_BIND, pass).viewport, ViewportProof::Emitted);
+        assert_eq!(lane_7b_match_proof(&pool, VIEWPORT_BIND, lane_7b_pass(ViewportOutcome::Skipped)).viewport, ViewportProof::Refused);
+        assert_eq!(lane_7b_match_proof(&pool, VIEWPORT_BIND, lane_7b_pass(ViewportOutcome::Unseen)).viewport, ViewportProof::Refused);
+        let prologue = PassSlot { bind_rva: 0xa112d9, viewport: ViewportOutcome::Skipped, ..pass };
+        assert!(matches!(reaching_pass(prologue, true, pass.encoder), Err(Gap::PassSetup)));
+        assert_eq!(lane_7b_match_proof(&pool, VIEWPORT_BIND, prologue).viewport, ViewportProof::OutsideFamily);
+        let mut out = String::new();
+        pool.viewport_binds.render(&mut out, "K2", "6", Some((0, 0)), Default::default());
+        assert_eq!(out.lines().next().unwrap(), "NPASS PACKET_VIEWPORT label=K2 view=6 binds=0 emitted=0 skipped=0 unseen=0 spot_emitted=0 spot_skipped=0 cascade_emitted=0 cascade_skipped=0 prologue_emitted=0 prologue_skipped=0 other_emitted=0 other_skipped=0 emit_hits=0 emit_other_caller=0 emit_unmatched=0 walks=4 walks_skipped=1 members=4 members_skipped=1 skipped_share=0.250000 bind_skipped=1 bind_unseen=1 witness_differs=0 image_mismatch=0 z_half=0");
+        for (reason, count) in [(viewport_bind::BIND_SKIPPED, 1), (viewport_bind::BIND_UNSEEN, 1),
+            ("viewport_witness_differs", 0), (viewport_bind::IMAGE_MISMATCH, 0), ("viewport_emit_unmatched", 0)]
+        {
+            assert!(out.contains(&format!("NPASS PACKET_LOSS label=K2 reason={reason} count={count} first_address=0x0")), "{out}");
+        }
+    }
+
+    #[test]
+    fn lane_7b_eboot_image_checks_refuse_every_walk_after_one_byte_changes() {
+        use std::io::{Read as _, Seek, SeekFrom};
+        // Mirror the SELF text and read-only segment mappings from the drafts.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../../temp/perf-runs/native/elf/eboot.bin");
+        let mut eboot = match std::fs::File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(error) => panic!("{error}"),
+        };
+        let mut image = vec![0; 0x24f42c8];
+        let (text, rodata) = image.split_at_mut(0x1e7c000);
+        for (offset, data) in [(0xfe50, text), (0x1e8ba80, rodata)] {
+            eboot.seek(SeekFrom::Start(offset)).unwrap();
+            eboot.read_exact(data).unwrap();
+        }
+        let pool = Pool::new();
+        let pass = lane_7b_pass(ViewportOutcome::Emitted);
+        for (check, changed, arm, mismatch) in [
+            (clip::image_matches as fn(&[u8]) -> bool, 0x903857, CLIP_CHECK, CLIP_BAD_IMAGE),
+            (viewport_bind::image_matches, viewport_bind::EMIT as usize, VIEWPORT_BIND, VIEWPORT_BAD_IMAGE),
+        ] {
+            assert!(check(&image));
+            let proof = lane_7b_match_proof(&pool, arm, pass);
+            assert_eq!(proof.clip, if arm == CLIP_CHECK { ClipProof::WitnessOnly } else { ClipProof::Off });
+            assert_eq!(proof.viewport, if arm == VIEWPORT_BIND { ViewportProof::Emitted } else { ViewportProof::Off });
+            image[changed] ^= 1;
+            assert!(!check(&image));
+            for pass in [pass, lane_7b_pass(ViewportOutcome::Unseen)] {
+                let proof = lane_7b_match_proof(&pool, arm | mismatch, pass);
+                assert!(proof.clip == ClipProof::Refused || proof.viewport == ViewportProof::Refused);
+            }
+            image[changed] ^= 1;
+        }
+        let mut out = String::new();
+        pool.clip_checks.render(&mut out, "K2", "6", false);
+        assert_eq!(out.lines().next().unwrap(), "NPASS PACKET_CLIP label=K2 view=6 reset_emits=0 opens=0 closes=0 close_unmatched=0 window_nested=0 window_open_at_walk=0 changed_in_walk=0 witness_differs=0 image_mismatch=2 walks=3 candidate_route_covered=0 words_01=0 words_00=0 words_other=0 bit22=0");
+        assert!(out.contains("NPASS PACKET_LOSS label=K2 reason=depth_clip_witness_differs count=0 first_address=0x0"), "{out}");
+        assert!(out.contains("NPASS PACKET_LOSS label=K2 reason=depth_clip_image_mismatch count=2 first_address=0x0"), "{out}");
+        out.clear();
+        pool.viewport_binds.render(&mut out, "K2", "6", Some((0, 0)), Default::default());
+        assert!(out.contains("NPASS PACKET_LOSS label=K2 reason=viewport_image_mismatch count=2 first_address=0x0"), "{out}");
+    }
 
     fn np12_price_unarmed(name: &str, mut copy: impl FnMut(u64, &mut [u8]) -> Result<(), GuestCopyError>, address: u64) {
         use std::hint::black_box;
@@ -5997,7 +7075,7 @@ mod tests {
             state.open = None;
             slot.state.store(CLAIMED, Release);
             let walk = unsafe { (*slot.walk.get()).assume_init_ref() };
-            batch.push(pool, id, walk, (FIXTURE_ORDINAL, start, end), admission);
+            batch.push(pool, id, walk, (FIXTURE_ORDINAL, start, end), admission, LaneProof::default());
             id
         }).unwrap()
     }
@@ -6035,7 +7113,7 @@ mod tests {
             }
             state.open = None;
             slot.state.store(CLAIMED, Release);
-            batch.push(pool, id, walk, (FIXTURE_ORDINAL, start, end), None);
+            batch.push(pool, id, walk, (FIXTURE_ORDINAL, start, end), None, LaneProof::default());
             id
         }).unwrap()
     }
@@ -6166,7 +7244,7 @@ mod tests {
                     let _child = rres_w::chunk(w_epoch(), end).unwrap();
                     assert!(rres_w2::fixture_member_and_next().is_none());
                     let _replay = batch.buffer(FIXTURE_ORDINAL, true).unwrap();
-                    let _draw = begin_draw(start, true, || 0).0.unwrap();
+                    let _draw = begin_draw(start, true, || 0, || panic!("clip check is off")).0.unwrap();
                     assert!(rres_w2::fixture_member_and_next().is_none());
                 }
                 assert!(rres_w2::fixture_member_and_next().is_some());
@@ -6176,10 +7254,10 @@ mod tests {
 
             let _replay = batch.buffer(FIXTURE_ORDINAL, true).unwrap();
             assert!(rres_w::chunk(w_epoch(), end).is_none());
-            assert!(begin_draw(start, true, || panic!("disabled packet lookup")).0.is_none());
+            assert!(begin_draw(start, true, || panic!("disabled packet lookup"), || panic!("clip check is off")).0.is_none());
             let newer = rres_w2::arm(FIXTURE_EPOCH + 1).unwrap();
             ACTIVE.store((FIXTURE_EPOCH + 1) | RRES_W2, Release);
-            assert!(begin_draw(start, true, || panic!("wrong epoch packet lookup")).0.is_none());
+            assert!(begin_draw(start, true, || panic!("wrong epoch packet lookup"), || panic!("clip check is off")).0.is_none());
             let mut newer_account = String::new();
             rres_w2::render_account(&mut newer_account, "6", &newer, Default::default(), rres_w2::Drain::Complete);
             assert_eq!(e1_counts(&newer_account, "NPASS RRES_ACCOUNT ", &["part_members", "foreign"]), [0, 0]);
@@ -6886,12 +7964,12 @@ mod tests {
         assert!(c3::prior_claim(&origin, 0x1000).is_some(), "failed execution hash cannot hide ownership");
         {
             let _parent = enter_origin(Some(origin.clone()));
-            assert_eq!(begin_draw(0x1000, true, || 0).1, BeginRoute::Replay);
+            assert_eq!(begin_draw(0x1000, true, || 0, || panic!("clip check is off")).1, BeginRoute::Replay);
             {
                 let _child = suspend_origin().expect("hide a retained parent from unproved child buffers");
-                assert_eq!(begin_draw(0x1000, true, || 0).1, BeginRoute::Old);
+                assert_eq!(begin_draw(0x1000, true, || 0, || panic!("clip check is off")).1, BeginRoute::Old);
             }
-            assert_eq!(begin_draw(0x1000, true, || 0).1, BeginRoute::Replay);
+            assert_eq!(begin_draw(0x1000, true, || 0, || panic!("clip check is off")).1, BeginRoute::Replay);
         }
         for i in 0..3 {
             WitnessBatch::attach_c3(&mut old, c3::Receipt::new(owner, hint(i), c3::Execution::Old(i == 2)).unwrap());
@@ -6938,18 +8016,18 @@ mod tests {
         let mut native = None;
         WitnessBatch::attach_c3(&mut native, c3::Receipt::new(owner, hint, c3::Execution::Native(part)).unwrap());
         let origin_guard = enter_origin(Some(origin));
-        assert_eq!(begin_draw(at, false, || 0).1, BeginRoute::Replay, "pending native receipt");
+        assert_eq!(begin_draw(at, false, || 0, || panic!("clip check is off")).1, BeginRoute::Replay, "pending native receipt");
         native.as_ref().unwrap().settle(BatchDisposition::Discarded);
 
         // A stopped old recorder never reached the witness for this DRAW.
-        let (stopped, route) = begin_draw(at, true, || 0);
+        let (stopped, route) = begin_draw(at, true, || 0, || panic!("clip check is off"));
         assert_eq!(route, BeginRoute::RetryOld, "confirmed native discard must use the old core");
         drop(stopped);
 
         let mut calls = 0;
         let mut old = None;
         for submit in [false, true, false] {
-            let (_scope, route) = begin_draw(at, false, || 0);
+            let (_scope, route) = begin_draw(at, false, || 0, || panic!("clip check is off"));
             if route == BeginRoute::RetryOld {
                 calls += 1;
                 WitnessBatch::record(&mut old, || DrawEvidence::cached(None));
@@ -7001,7 +8079,7 @@ mod tests {
         let limit = caps()[0];
         let ordinary = || c3::Receipt::new(owner, hint(filler), c3::Execution::Old(false)).unwrap();
         let mut held: Vec<_> = (0..limit - 1).map(|_| ordinary()).collect();
-        let (scope, route) = begin_draw(at, true, || 0);
+        let (scope, route) = begin_draw(at, true, || 0, || panic!("clip check is off"));
         assert_eq!(route, BeginRoute::RetryOld);
         let available = caps();
         drop(scope); // Old recording stopped before this draw.
@@ -7010,18 +8088,18 @@ mod tests {
         let mut submitted_draws = 0;
         let mut full = Vec::new();
         for disposition in [BatchDisposition::Discarded, BatchDisposition::Submitted] {
-            let (scope, route) = begin_draw(at, false, || 0);
+            let (scope, route) = begin_draw(at, false, || 0, || panic!("clip check is off"));
             assert_eq!(route, BeginRoute::RetryOld);
             let mut old = None;
             WitnessBatch::record(&mut old, || DrawEvidence::cached(None));
             drop(scope);
-            assert_eq!(begin_draw(at, false, || 0).1, BeginRoute::Replay, "recorded old retry awaits disposition");
+            assert_eq!(begin_draw(at, false, || 0, || panic!("clip check is off")).1, BeginRoute::Replay, "recorded old retry awaits disposition");
             full.push(caps());
             old.unwrap().settle(disposition);
             submitted_draws += usize::from(matches!(disposition, BatchDisposition::Submitted));
         }
         assert_eq!(submitted_draws, 1);
-        assert_eq!(begin_draw(at, false, || 0).1, BeginRoute::Replay, "submitted retry must not draw twice");
+        assert_eq!(begin_draw(at, false, || 0, || panic!("clip check is off")).1, BeginRoute::Replay, "submitted retry must not draw twice");
         for receipt in held { receipt.settle(BatchDisposition::Discarded); }
         drop((origin_guard, native, batch));
         let settled = caps();
@@ -7717,17 +8795,17 @@ mod tests {
         let entered = std::sync::Barrier::new(2);
         let published = std::sync::Barrier::new(2);
         std::thread::scope(|scope| {
-            let recheck = scope.spawn(|| verify_execution_hash(&pool, sealed, walk, false, || {
+            let recheck = scope.spawn(|| verify_execution_hash(&pool, slot, sealed, walk, false, || {
                 entered.wait();
                 published.wait();
                 Ok(walk.hash ^ 1)
             }));
             entered.wait();
-            assert!(verify_execution_hash(&pool, sealed, walk, false, || Ok(walk.hash)));
+            assert!(verify_execution_hash(&pool, slot, sealed, walk, false, || Ok(walk.hash)));
             published.wait();
             assert!(!recheck.join().unwrap());
         });
-        assert!(!verify_execution_hash(&pool, sealed, walk, true, || panic!("invalid packet was rehashed")));
+        assert!(!verify_execution_hash(&pool, slot, sealed, walk, true, || panic!("invalid packet was rehashed")));
         assert_eq!(pool.totals.hash_different.load(Relaxed), 1);
         assert_eq!(pool.totals.unmatched.load(Relaxed), 1);
     }
@@ -8425,7 +9503,8 @@ mod tests {
             stop();
             crate::gpu::tune::store_native_pass(1);
             let label = if score.is_some() { "N" } else { "K2" };
-            arm(FIXTURE_EPOCH, only, false, true, false, legacy, label, false, false, false, score.map(Arc::new));
+            arm(FIXTURE_EPOCH, only, false, true, false, legacy, label, false, false, false, score.map(Arc::new),
+                None, None, false);
             self.reads.set(0);
             self.put(self.cb + 16, &self.draw.to_le_bytes());
         }
@@ -8471,13 +9550,13 @@ mod tests {
             let _buffer = batch.buffer(0, false).unwrap();
             let capture = current_origin().unwrap();
             let _worker = enter_worker_chunk(Some(&capture), draw, draw + 20, || 1).unwrap();
-            let _draw = begin_draw(draw, true, || 0);
+            let _draw = begin_draw(draw, true, || 0, || panic!("clip check is off"));
             let _ = compare_draw(DrawEvidence::cached(None));
         }
 
         fn report(&self, label: &str) -> String {
             let mut report = String::new();
-            render(&mut report, label, None, "", true);
+            render(&mut report, label, None, "", true, FIXTURE_EPOCH);
             report
         }
     }
@@ -8569,7 +9648,7 @@ mod tests {
                     let _buffer = batch.buffer(0, false).unwrap();
                     let capture = current_origin().unwrap();
                     let _worker = enter_worker_chunk(Some(&capture), f.draw, f.draw + 20, || 1).unwrap();
-                    let (_draw, matched) = begin_draw(f.draw, true, || 0);
+                    let (_draw, matched) = begin_draw(f.draw, true, || 0, || panic!("clip check is off"));
                     assert_eq!(matched == BeginRoute::Decide, armed);
                     if matched == BeginRoute::Decide {
                         assert_eq!(issue_native(f.draw, f.draw + 20, true, true), super::super::direct::part::RuntimeRoute::Old);
@@ -8630,7 +9709,7 @@ mod tests {
                     let packet = prepare_submission(crate::gpu::GFX, &[(f.begin, 1024)]);
                     for stop_visit in [true, false].into_iter().filter(|first| stopped || !first) {
                         let _buffer = packet.buffer(0, !stop_visit && stopped).unwrap();
-                        let (_draw, route) = begin_draw(f.draw, false, || 0);
+                        let (_draw, route) = begin_draw(f.draw, false, || 0, || panic!("clip check is off"));
                         let expected = if trace { BeginRoute::TraceStop } else if c3_armed { BeginRoute::Decide }
                             else { BeginRoute::Old };
                         assert_eq!(route, expected);
@@ -8722,7 +9801,7 @@ mod tests {
             };
             for (replay, disposition) in [(false, BatchDisposition::Discarded), (true, BatchDisposition::Submitted)] {
                 let _buffer = packet.buffer(0, replay).unwrap();
-                let (_draw, route) = begin_draw(f.draw, false, || 0);
+                let (_draw, route) = begin_draw(f.draw, false, || 0, || panic!("clip check is off"));
                 assert_eq!(route, BeginRoute::Decide);
                 assert!(report().contains("receipts_pending=1"));
                 let mut draw = None;
@@ -8733,7 +9812,7 @@ mod tests {
             assert!(out.contains("members_native=0 members_old=1"));
             assert!(out.contains("receipts_pending=0 receipts_lost=0"));
             let _buffer = packet.buffer(0, true).unwrap();
-            let (draw, route) = begin_draw(f.draw, false, || 0);
+            let (draw, route) = begin_draw(f.draw, false, || 0, || panic!("clip check is off"));
             assert_eq!(route, BeginRoute::Decide);
             stop();
             assert!(report().contains("receipts_pending=1"));
@@ -8746,7 +9825,7 @@ mod tests {
     fn raster_bytes_checks_m1_walk_and_rejects_swapped_constructor_records() {
         e1_test("raster_bytes_checks_m1_walk_and_rejects_swapped_constructor_records", |f| {
             crate::gpu::tune::store_native_pass(1);
-            arm(FIXTURE_EPOCH, true, true, true, false, false, "K2", false, false, false, None);
+            arm(FIXTURE_EPOCH, true, true, true, false, false, "K2", false, false, false, None, None, None, false);
             let memory = |at, bytes: &mut [u8]| f.copy(at, bytes);
             let preset = f.renderer.get() + 0x218;
             f.put(preset + 4, &0xa070_0783u32.to_le_bytes());
@@ -8783,7 +9862,7 @@ mod tests {
             assert!(preset_witness_active(FIXTURE_EPOCH, settings));
             assert!(!preset_witness_active(FIXTURE_EPOCH + 1, settings));
             stop();
-            arm(FIXTURE_EPOCH, true, true, true, false, false, "K", false, false, false, None);
+            arm(FIXTURE_EPOCH, true, true, true, false, false, "K", false, false, false, None, None, None, false);
             assert!(setup_wanted(PRESET, FIXTURE_EPOCH));
             assert!(!preset_witness_active(FIXTURE_EPOCH, ACTIVE.load(Relaxed)));
             assert!(!f.report("K").contains("check=raster_bytes"));
@@ -8950,13 +10029,13 @@ mod tests {
                 assert_eq!((member.draw, member.record, member.settled), (draw, Ok(chunk_words(i)), Ok(())));
                 assert_eq!(view.run_ordinal(member), run);
                 assert!(std::ptr::eq(view.run_of(member).unwrap(), view.run(run).unwrap()));
-                let _scope = begin_draw(draw, false, || 0).0.unwrap();
+                let _scope = begin_draw(draw, false, || 0, || panic!("clip check is off")).0.unwrap();
                 compare_draw(DrawEvidence::cached(None));
             }
             assert_eq!(chunk_fixture_counts(f, &["chunks_not_returned"]), [count.div_ceil(32) as u64]);
         }
         let mut report = String::new();
-        render(&mut report, "L", Some(6), "", true);
+        render(&mut report, "L", Some(6), "", true, FIXTURE_EPOCH);
         let n = count as u64;
         assert_eq!(e1_counts(&report, "NPASS PACKET ", &["members", "members_readable", "unmatched", "settled_equal"]), [n, n, 0, n]);
         assert_eq!(e1_counts(&report, "NPASS PACKET_MATCH ", &["matched", "handed_over"]), [1, n]);
@@ -8968,6 +10047,47 @@ mod tests {
         println!("{}", report.lines().find(|line| line.starts_with("NPASS PACKET_POOL ")).unwrap());
         println!("NPASS PACKET_BYTES reserved={}", f.pool().bytes());
         stop();
+    }
+
+    #[test]
+    fn lane_7b_clip_witness_is_identical_across_a_member_chunk_boundary() {
+        e1_test("lane_7b_clip_witness_is_identical_across_a_member_chunk_boundary", |f| {
+            crate::gpu::tune::store_native_pass(1);
+            for (i, count) in [1u32, 33].into_iter().enumerate() {
+                let tag = FIXTURE_EPOCH + i as u64;
+                arm(tag, false, false, true, false, false, "K2", true, false, false, None, Some(true), None, true);
+                let word = clip::CLOSED_WORD | 0x0008_0000;
+                f.put(f.encoder + 0xfc, &word.to_le_bytes());
+                capture_clip(clip::RESET, f.encoder, tag);
+                let entry = emit_chunk_fixture(f, count as usize);
+                let mut witness_reads = 0;
+                {
+                    let batch = prepare_submission(crate::gpu::GFX, &[(entry, count * 5)]);
+                    let _buffer = batch.buffer(0, false).unwrap();
+                    for ordinal in 0..count {
+                        let draw = entry + u64::from(ordinal) * 20;
+                        let _scope = begin_draw(draw, false, || 0, || {
+                            witness_reads += 1;
+                            word
+                        }).0.expect("each draw has a comparison scope");
+                        clip(word);
+                        compare_draw(DrawEvidence::cached(None));
+                    }
+                }
+                assert_eq!(witness_reads, 1, "one live clip read per walk");
+                let report = f.report("K2");
+                assert_eq!(e1_counts(&report, "NPASS PACKET_CLIP ", &[
+                    "reset_emits", "walks", "candidate_route_covered", "words_01", "witness_differs",
+                ]), [1, 1, 1, 1, 0]);
+                assert_eq!(e1_counts(&report, "NPASS PACKET_FIELD label=K2 field=raster.depth_clip ", &[
+                    "equal", "different", "old_not_readable",
+                ]), [u64::from(count), 0, 0]);
+                assert_eq!(e1_counts(&report, "NPASS PACKET_POOL ", &[
+                    "members_peak_per_walk", "chunks_peak_in_use", "chunks_not_returned",
+                ]), [u64::from(count), u64::from(count.div_ceil(32)), 0]);
+                stop();
+            }
+        });
     }
 
     #[test]
@@ -9017,7 +10137,7 @@ mod tests {
             drop(batch);
             stop();
             assert_eq!(chunk_fixture_counts(f, &["chunks_not_returned"]), [3]);
-            arm(FIXTURE_EPOCH + 1, false, false, true, false, false, "L", false, false, false, None);
+            arm(FIXTURE_EPOCH + 1, false, false, true, false, false, "L", false, false, false, None, None, None, false);
             assert_eq!(chunk_fixture_counts(f, &["chunks_peak_in_use", "chunks_not_returned"]), [0, 0]);
             assert_eq!(f.pool().bank().available(), CHUNKS - 3);
             drop(replay);
@@ -9549,7 +10669,8 @@ mod tests {
 
     fn l2w_lower() -> Lower {
         Lower { at: 1, draw_hint: None, compared: false, operands: None, initiator: None, decoded: None, preset_epoch: 0, preset_draw: None,
-            bind: [Bind::Absent; 2], configured_depth: None, viewport: None, scissor: None, clip: None, first: false, c3: false, c3_recorded: false }
+            bind: [Bind::Absent; 2], configured_depth: None, viewport: None, scissor: None, clip: None, first: false, c3: false, c3_recorded: false,
+            compare_clip: true, clip_stamp: None, viewport_proven: true }
     }
 
     fn l2w_rendering(depth: Option<ash::vk::Format>) -> DrawEvidence {
@@ -9815,6 +10936,30 @@ mod tests {
     }
 
     #[test]
+    fn lane_7b_viewport_rows_only_credit_emitted_passes() {
+        let (mut walk, member, run) = l2w_fixture();
+        let draw = l2w_rendering(None);
+        let mut decoded = l2w_decoded();
+        let pass = walk.values.pass.unwrap();
+        decoded.console = Some(console_words(extent2d(pass.extent), PASS_VIEWPORT));
+        let lower = Lower { decoded: Some(decoded), first: true, ..l2w_lower() };
+        let pool = Pool::new();
+        for outcome in [ViewportOutcome::Skipped, ViewportOutcome::Unseen] {
+            walk.values.viewport = Some(outcome);
+            fields_with(&pool, &walk, &member, &run, lower, draw, None, true);
+        }
+        for row in [33, 37, 38] {
+            assert_eq!(count(&pool, row), [0, 0, 0]);
+            assert_eq!(pool.fields[row].missing[Gap::ViewportUntraced.index()].load(Relaxed), 2);
+        }
+
+        walk.values.viewport = Some(ViewportOutcome::Emitted);
+        fields_with(&pool, &walk, &member, &run, lower, draw, None, true);
+        for row in [33, 37, 38] { assert_eq!(count(&pool, row), [1, 0, 0]); }
+        assert_eq!(pool.view.viewport_counts(), (0, 0));
+    }
+
+    #[test]
     fn l2w2_depth_clip_row_compares_the_closed_window_word() {
         let (walk, member, run) = l2w_fixture();
         let draw = l2w_rendering(None);
@@ -9824,12 +10969,16 @@ mod tests {
             pool
         };
         let decoded = |clip| Lower { decoded: Some(DecodedDraw { clip, ..l2w_decoded() }), ..l2w_lower() };
-        assert_eq!(count(&compare(decoded(0x0400_0000)), 40), [1, 0, 0]);
+        let equal = compare(decoded(0x0400_0000));
+        assert_eq!(count(&equal, 40), [1, 0, 0]);
+        assert_eq!(equal.fields[40].old_missing.load(Relaxed), 0);
         assert_eq!(count(&compare(decoded(0)), 40), [0, 1, 0]);
         assert_eq!(count(&compare(decoded(0x0c00_0000)), 40), [0, 1, 0]);
         // An inherited member compares the word its setter stored.
         let inherited = Lower { configured_depth: Some(None), clip: Some(0x0400_0000), ..l2w_lower() };
-        assert_eq!(count(&compare(inherited), 40), [1, 0, 0]);
+        let equal = compare(inherited);
+        assert_eq!(count(&equal, 40), [1, 0, 0]);
+        assert_eq!(equal.fields[40].old_missing.load(Relaxed), 0);
         let inherited = Lower { clip: Some(0x0800_0000), ..inherited };
         assert_eq!(count(&compare(inherited), 40), [0, 1, 0]);
         // Neither a decoded draw nor a setter word: not compared with its reason, and one old gap.
@@ -10190,7 +11339,7 @@ mod tests {
                 pool.mark_unready(id);
                 let walk = unsafe { (*slot.walk.get()).assume_init_ref() };
                 let buffers = [(0x1000, 1024), (0x1000, 1024)];
-                let matched = try_match(&pool, id, walk, &mut batch, &buffers, oversize, &memory);
+                let matched = try_match(&pool, id, walk, &mut batch, &buffers, oversize, &memory, 0);
                 if matched {
                     assert_eq!(unsafe { (*slot.sealed.get()).assume_init_ref().span.accepted_ordinal }, 0);
                     assert_eq!(pool.view(walk).member(0).unwrap().settled, Ok(()));
@@ -10221,7 +11370,7 @@ mod tests {
             assert!(pool.slots[id].claim_closed());
             pool.mark_unready(id);
             let walk = unsafe { (*pool.slots[id].walk.get()).assume_init_ref() };
-            try_match(&pool, id, walk, &mut batch, &[(0x1000, 1024)], false, &memory)
+            try_match(&pool, id, walk, &mut batch, &[(0x1000, 1024)], false, &memory, 0)
         }).unwrap();
         assert!(try_overlap(5, hash));
         assert!(!try_overlap(6, hash ^ 1));

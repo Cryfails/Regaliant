@@ -639,6 +639,9 @@ pub struct Cp {
     /// stretch is settling (its wait is waited for normally then).
     past_wait: Option<Box<PastWait>>,
     settling: bool,
+    /// This command processor records a chunk of a held or gated run (its own state is never past a wait): set by
+    /// `held_chunk_begin` and `gated_chunk_begin`, cleared by `chunk_start`. The clip stamp refuses its draws.
+    held_run: bool,
     /// Label waits the stretch past a label wait passed on memory (`held_wait`, a held run's
     /// planning): label, 64-bit, compare function, mask, reference. A write of one by a batch
     /// submitted meanwhile drops the stretch only when the wait no longer passes at the
@@ -4065,6 +4068,7 @@ impl Cp {
             past: None,
             past_wait: None,
             settling: false,
+            held_run: false,
             held_polls: Vec::new(),
             cur_buf: 0,
             rewind: None,
@@ -4304,7 +4308,14 @@ impl Cp {
         Flow::Next
     }
 
+    /// What the clip stamp is told about this command processor when it looks a draw up.
+    fn stamp_past(&self) -> super::native_pass::clip::stamp::Past {
+        use super::native_pass::clip::stamp::Past;
+        if self.held_run { Past::HeldRun } else { (self.past_wait.is_some() || self.held.is_some() || self.past.is_some() || self.settling).into() }
+    }
+
     pub fn chunk_start(&mut self) {
+        self.held_run = false;
         if let Some(e) = self.exec.as_mut() {
             // (`tune turn_commit`: what the pushes of its parked batches left; at once when none.)
             e.apply_parked();
@@ -5520,6 +5531,7 @@ impl Cp {
 
     /// A held run's chunk begins on this worker (`Exec::held_chunk_begin`).
     pub fn held_chunk_begin(&mut self, writes: Arc<super::ranges::Ranges>, keys: Arc<HashMap<super::images::ImageKey, u8>>) {
+        self.held_run = true;
         if let Some(e) = self.exec.as_mut() {
             e.held_chunk_begin(writes, keys);
         }
@@ -5527,6 +5539,7 @@ impl Cp {
 
     /// A gated run's chunk begins on this worker (`Exec::gated_chunk_begin`, `tune pipe_runs`).
     pub fn gated_chunk_begin(&mut self, writes: Arc<super::ranges::Ranges>, keys: Arc<HashMap<super::images::ImageKey, u8>>) {
+        self.held_run = true;
         if let Some(e) = self.exec.as_mut() {
             e.gated_chunk_begin(writes, keys);
         }
@@ -10558,7 +10571,9 @@ impl Cp {
         let _native = super::native_pass::witness::begin_packet(gate, opcode, at, n + 1);
         use super::native_pass::packet::{BeginRoute, StopBefore};
         let (_packet, c2_route) = if opcode == op::DRAW_INDEX_INDIRECT && n == 4 {
-            super::native_pass::packet::begin_draw(at, !self.main_gfx, || self.chunk_cmds as usize)
+            super::native_pass::packet::begin_draw_in(at, !self.main_gfx,
+                || self.stamp_past(),
+                || self.chunk_cmds as usize, || self.reg(Space::Ctx, 0x204))
         } else { (None, BeginRoute::Old) };
         let a7 = Self::a7_indexed_draw::<A7>(opcode, super::native_pass::direct::capture::enabled);
         let _capture = if a7 && _packet.is_some() && c2_route != BeginRoute::RetryOld {
@@ -13996,6 +14011,26 @@ impl Cp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The clip stamp refuses a draw looked up on a command processor that records a chunk of a held or gated run
+    /// (its own name), until the next chunk starts; the main processor's past state keeps its own name.
+    #[test]
+    fn native_pass_clip_stamp_past_covers_held_and_gated_chunks() {
+        use super::super::native_pass::clip::stamp::Past;
+        let (writes, keys) = (Arc::new(super::super::ranges::Ranges::default()), Arc::new(HashMap::new()));
+        let mut cp = Cp::new("stamp-held-fixture", false);
+        assert_eq!(cp.stamp_past(), Past::No);
+        cp.held_chunk_begin(writes.clone(), keys.clone());
+        assert_eq!(cp.stamp_past(), Past::HeldRun);
+        cp.chunk_start();
+        assert_eq!(cp.stamp_past(), Past::No, "the next chunk starts clean");
+        cp.gated_chunk_begin(writes, keys);
+        assert_eq!(cp.stamp_past(), Past::HeldRun);
+        cp.chunk_start();
+        assert_eq!(cp.stamp_past(), Past::No);
+        cp.settling = true;
+        assert_eq!(cp.stamp_past(), Past::Wait);
+    }
 
     #[test]
     fn native_pass_c3_collect_does_not_look_up_the_packet_origin() {

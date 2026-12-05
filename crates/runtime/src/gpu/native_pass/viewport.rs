@@ -166,6 +166,10 @@ impl ViewRows {
         let _ = writeln!(out, "NPASS PACKET_HOST_MAPPING label={label} field=raster.depth_clip label_note={HOST_NOTE} members={} clamp_on_clip_off={}",
             load(&self.host_members), load(&self.host_clamp_on));
     }
+
+    pub(super) fn viewport_counts(&self) -> (u64, u64) {
+        (self.console_differs.load(Relaxed), self.z_pairs[1].load(Relaxed))
+    }
 }
 
 #[cfg(test)]

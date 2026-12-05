@@ -61,6 +61,8 @@ pub(in crate::gpu) mod sw;
 pub(crate) use sw::PatchField;
 #[allow(dead_code)] // The submit, producer and use owners wire the proof adapters.
 pub(in crate::gpu) mod ue;
+/// The words of one HLE graphics submit, as the title passed them (`ue::serial`): the HLE handlers name it from `hle`.
+pub(crate) use ue::serial::GameCall;
 #[allow(dead_code)] // Packet, lifecycle and native receipt hooks are wired at lane integration.
 pub(in crate::gpu) mod pw;
 
@@ -810,6 +812,18 @@ pub(crate) fn epoch() -> u64 {
     EPOCH.load(Relaxed)
 }
 
+/// The armed epoch for the job-group hooks' gate and handlers (`readers::submit_sites`): the same word, and not one of
+/// the loads the title's patch writers count.
+pub(in crate::gpu::native_pass) fn armed_epoch() -> u64 {
+    EPOCH.load(Relaxed)
+}
+
+/// A graphics submit call returned an error to the title (`agcdriver.rs`, on that error path only): counted when the
+/// call ran inside a job's group.
+pub(crate) fn submit_failed() {
+    if EPOCH.load(Relaxed) != 0 { ue::serial::submit_failed(); }
+}
+
 /// Tests count the loads `epoch` makes for the title's patch writers (the off path must make none).
 #[cfg(test)]
 pub(crate) static EPOCH_LOADS: AtomicU64 = AtomicU64::new(0);
@@ -830,6 +844,7 @@ pub(in crate::gpu::native_pass) fn arm(epoch: u64, ready: bool) {
     // Every apply takes this lock after it saw the epoch, so none runs between the new epoch and the seeds below.
     let mut fold = FOLD.lock();
     *fold = Fold::new();
+    ue::serial::reset();
     COMPUTE_APPLY_TICKS.store(0, Relaxed);
     *LIVE_UNLISTED.write() = None;
     LOST.store(false, Relaxed);
@@ -867,6 +882,12 @@ pub(in crate::gpu::native_pass) fn arm_audit(on: bool) {
 /// `clip_stamp_diag` (needs `clip_stamp`): retain the existing unscored row for report readers.
 pub(in crate::gpu::native_pass) fn arm_diag(on: bool) {
     DIAG.store(on, Relaxed);
+}
+
+/// A fiber switched in or out on this thread: the thread's chain of submit calls ends (`ue::serial::switch`).
+/// Called only where the native pass lifetimes are active.
+pub(crate) fn fiber_switch() {
+    ue::serial::switch();
 }
 
 pub(in crate::gpu) fn stop() {
@@ -1738,7 +1759,13 @@ struct HookReceipt {
     used: bool,
 }
 
+#[cfg(test)]
 pub(in crate::gpu) fn prepare(queue: u32, buffers: &[(u64, u32)]) -> Prepared {
+    prepare_call(queue, buffers, GameCall::None)
+}
+
+/// `prepare` with the title's own words of the submit call (`call`): UE's and SW's game-order receipt is read from them.
+pub(in crate::gpu) fn prepare_call(queue: u32, buffers: &[(u64, u32)], call: GameCall) -> Prepared {
     let epoch = EPOCH.load(Relaxed);
     let none = Prepared { epoch: 0, entries: Vec::new(), compute: false, queue, sw: None, ue: Default::default() };
     if epoch == 0 { return none; }
@@ -1746,7 +1773,12 @@ pub(in crate::gpu) fn prepare(queue: u32, buffers: &[(u64, u32)]) -> Prepared {
     let start = flightrec::now();
     if !sw::legacy() {
         let compute = queue != crate::gpu::GFX;
-        let (entries, budget, suffix) = sw::prepare_bounded(table, queue, buffers, epoch);
+        // The game's receipt of this call (graphics only), read before SW's prepare asks for each entry's occurrence.
+        let built = (!compute).then(|| ue::serial::build(epoch, call, buffers));
+        let (entries, budget, suffix) = match &built {
+            Some(built) => ue::serial::with_receipt(built, || sw::prepare_bounded(table, queue, buffers, epoch)),
+            None => sw::prepare_bounded(table, queue, buffers, epoch),
+        };
         if sw::live(epoch) {
             if compute {
                 bump(COMPUTE_ENTRIES, entries.len() as u64);
@@ -1755,7 +1787,7 @@ pub(in crate::gpu) fn prepare(queue: u32, buffers: &[(u64, u32)]) -> Prepared {
                 bump(PREPARE_TICKS, flightrec::now().saturating_sub(start));
             }
         }
-        let ue = ue::submit::prepare(epoch, queue, buffers, entries.len());
+        let ue = ue::submit::prepare(epoch, queue, buffers, entries.len(), built);
         return Prepared { epoch, entries, compute, queue, sw: Some((budget, suffix)), ue: RefCell::new(ue) };
     }
     if queue != crate::gpu::GFX {
@@ -2734,12 +2766,15 @@ pub(in crate::gpu) fn apply_walks(sequence: u64, prepared: &Prepared, walks: Wal
     // Stamp off: one relaxed load. (A submission prepared with it off but applied with it on is `admit`'s.)
     let epoch = EPOCH.load(Acquire);
     if epoch == 0 { return; }
+    // The graphics queue's tail, before any refusal below: every armed graphics submission is the entry the queue
+    // ran last, whether or not it is folded (`ue::serial`). `tail` is the one before this submission.
+    let tail = ue::serial::note(epoch, sequence, prepared);
     if !sw::legacy() && prepared.epoch != epoch {
         sw::unknown_writes(epoch);
         return;
     }
     if let Some((budget, suffix)) = prepared.sw {
-        sw::apply_bounded(sequence, prepared, walks, budget, suffix);
+        sw::apply_bounded(sequence, prepared, walks, budget, suffix, tail);
         return;
     }
     if !sw::legacy() {

@@ -82,7 +82,7 @@ fn submit_one(queue: u32, api: u64, packet: u64, addr: u64, size: u32) {
         vec![np::SubmitEntry { address: addr, words: size, original: 0, accepted: Some(0) }]
     });
     let order = np::order::take_attempt(queue, packet, addr, size);
-    crate::gpu::submit(queue, vec![(addr, size)], observed, native, order);
+    crate::gpu::submit(queue, vec![(addr, size)], observed, native, order, np::clip::stamp::GameCall::Packet { packet });
 }
 
 unsafe fn submit_many(queue: u32, api: u64, addrs: *const u64, sizes: *const u32, count: u32) -> i32 {
@@ -92,10 +92,12 @@ unsafe fn submit_many(queue: u32, api: u64, addrs: *const u64, sizes: *const u32
     }
     if addrs.is_null() || sizes.is_null() {
         obs::lower::empty_submit(queue, api, obs::code::disposition::REJECTED);
+        if queue == crate::gpu::GFX { crate::gpu::native_pass::clip::stamp::submit_failed(); }
         return ERR_EINVAL;
     }
     let entries = (0..count as usize).map(|i| unsafe { (*addrs.add(i), *sizes.add(i)) });
     use crate::gpu::native_pass::{self as np, cost::{Group, TickPair}};
+    let call = np::clip::stamp::GameCall::Array { addrs: addrs as u64, sizes: sizes as u64, count };
     let observe = obs::enabled(obs::group::LOWER);
     let mut native = np::sealing_active(queue, count).then(Vec::new);
     if observe || native.is_some() {
@@ -119,10 +121,10 @@ unsafe fn submit_many(queue: u32, api: u64, addrs: *const u64, sizes: *const u32
                 });
             }
         }
-        crate::gpu::submit(queue, accepted, observe.then(|| obs::lower::SubmitInfo { api, entries: observed.entries() }), native, None);
+        crate::gpu::submit(queue, accepted, observe.then(|| obs::lower::SubmitInfo { api, entries: observed.entries() }), native, None, call);
     } else {
         let accepted = entries.filter(|(a, s)| *a != 0 && *s != 0).collect();
-        crate::gpu::submit(queue, accepted, None, None, None);
+        crate::gpu::submit(queue, accepted, None, None, None, call);
     }
     0
 }
@@ -214,6 +216,7 @@ sysv! {
     fn sceAgcDriverSubmitDcb(packet: *const u64) -> i32 {
         if packet.is_null() {
             obs::lower::empty_submit(crate::gpu::GFX, obs::code::submit::DCB, obs::code::disposition::REJECTED);
+            crate::gpu::native_pass::clip::stamp::submit_failed();
             return ERR_EINVAL;
         }
         let addr = *packet;

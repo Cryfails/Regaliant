@@ -31,8 +31,10 @@ const COUNTER: u32 = 2;
 const PROOF: u32 = 4;
 const ORDER: u32 = 8;
 const PACKET: u32 = 16;
-const ENABLES: u32 = CAPTURE | COUNTER | PROOF | ORDER | PACKET;
-const FLAGS: u32 = 5;
+/// The job-group hooks of the game-order receipt: set by the arm only while the clip stamp is armed (`submit_flag`).
+const SUBMIT: u32 = 32;
+const ENABLES: u32 = CAPTURE | COUNTER | PROOF | ORDER | PACKET | SUBMIT;
+const FLAGS: u32 = 6;
 // The top gate tag belongs to the one installation in this process.
 pub(super) const REGISTRATION_GENERATION: u64 = (u32::MAX >> FLAGS) as u64;
 pub(in crate::gpu::native_pass) const MAX_EPOCH: u64 = REGISTRATION_GENERATION - 1;
@@ -222,6 +224,8 @@ pub(super) enum Handler {
     Packet,
     Spot,
     Order(fn(&HookArgs<'_>) -> Result<bool, super::state::Loss>),
+    /// The job-group hooks of the game-order receipt (`submit_sites`): reached only with the stamp armed.
+    Submit(fn(&HookArgs<'_>)),
     Proof(usize),
     Lifetime(fn(&HookArgs<'_>) -> Result<(), super::state::Failure>),
     Group { index: usize, call: fn(usize, &HookArgs<'_>) -> Result<(), super::types::CaptureFailure> },
@@ -244,7 +248,7 @@ pub(super) struct Site {
 }
 
 impl Handler {
-    fn regular(self) -> bool { !matches!(self, Self::Proof(_) | Self::Packet | Self::Spot) }
+    fn regular(self) -> bool { !matches!(self, Self::Proof(_) | Self::Packet | Self::Spot | Self::Submit(_)) }
 }
 
 pub(super) struct Sites {
@@ -591,6 +595,14 @@ pub(crate) fn plan_sites(image: &[u8], reserved: &[(u64, usize)]) -> Plan {
         }
     }
     plan_clip(&mut plan, image, reserved);
+    if plan.clip_hooks_requested {
+        // The stamp needs the clip hooks; the job-group hooks are its own group, so a mismatch refuses only them.
+        let group = super::submit_sites::sites();
+        match validate(image, reserved, &group) {
+            Ok(()) => plan.admitted.push(group),
+            Err(failed) => plan.refused.push(failed),
+        }
+    }
     if super::super::requested_at_boot() {
         let group = spot_sites();
         match validate(image, reserved, &group) {
@@ -606,6 +618,8 @@ fn replay(rva: u64) -> HookReplay {
         0xad8e6f | 0xade6d6 | 0x1d18f4a => HookReplay::TailCall { prefix: 0 },
         0x913136 | 0x91509e | 0xada5fa | 0xadaaa4 => HookReplay::TailCall { prefix: 3 },
         0xa0e45a | 0xa2b6cd | 0xa12fd4 => HookReplay::WholeSpan,
+        0xa08ef0 => HookReplay::TailCall { prefix: 0 },
+        0xa188b8 => HookReplay::TailCall { prefix: 4 },
         0x1d20f2e | 0x1d2103e | 0x1d212e4 | 0x1d21329 | 0x1d2137c | 0x1d27dda | 0x1d23789
         | 0xa12efe | 0xa12f27 | 0xa12f55 | 0xa12f83 | 0xa12ffc | 0xa13025
         | 0xa1303c | 0xa1305e | 0xa1307f | 0xa1309c | 0xa130bc | 0x91350f => HookReplay::TailCall { prefix: 0 },
@@ -666,7 +680,7 @@ fn add_group(
         };
         subscriptions.push((index, site.handler));
     }
-    let timed = !matches!(group.name, super::proof::GROUP | super::viewport_bind::GROUP | clip::GROUP | SPOT_GROUP);
+    let timed = !matches!(group.name, super::proof::GROUP | super::viewport_bind::GROUP | clip::GROUP | SPOT_GROUP | super::submit_sites::GROUP);
     let hooks: Vec<_> = additions.iter().enumerate().map(|(i, site)| hook(site, start + i, timed)).collect();
     let result = if group.name == clip::GROUP {
         install_clip(p, ranges, &hooks)
@@ -760,6 +774,7 @@ pub(in crate::gpu::native_pass) fn arm(epoch: u64, capture: bool, counters: bool
     REGISTER_LOAD.get_or_init(load_census);
     let proof = super::proof::active() == epoch;
     let order = super::super::order::epoch() == epoch;
+    let submit = submit_flag(clip::stamp::armed_epoch(), epoch);
     if capture { super::indirect::arm_counts(epoch); }
     super::streams::arm(if capture { epoch } else { 0 });
     let spot = super::super::requested_at_boot() && super::super::packet::spot::enabled(epoch);
@@ -772,8 +787,9 @@ pub(in crate::gpu::native_pass) fn arm(epoch: u64, capture: bool, counters: bool
         let record = order && site.subscribers.iter().any(|(_, h)| matches!(h, Handler::Order(_)));
         let packet = super::super::packet::setup_wanted(site.code.rva, epoch)
             || spot && site.subscribers.iter().any(|(_, h)| matches!(h, Handler::Spot));
+        let job = submit && site.subscribers.iter().any(|(_, h)| matches!(h, Handler::Submit(_)));
         let flags = u32::from(packet) * PACKET | u32::from(read) * CAPTURE | u32::from(count) * COUNTER
-            | u32::from(prove) * PROOF | u32::from(record) * ORDER;
+            | u32::from(prove) * PROOF | u32::from(record) * ORDER | u32::from(job) * SUBMIT;
         if !read && capture && site.regular() {
             disabled_mask[index / 64] |= 1u64 << (index % 64);
         }
@@ -791,6 +807,16 @@ pub(in crate::gpu::native_pass) fn arm(epoch: u64, capture: bool, counters: bool
     }
     // A target stamped with this epoch must have its retire gate active.
     EPOCH.store(if capture { epoch } else { 0 }, Ordering::Release);
+}
+
+/// The job-group hooks run only while the clip stamp is armed for this arm's epoch.
+fn submit_flag(stamp_epoch: u64, epoch: u64) -> bool {
+    epoch != 0 && stamp_epoch == epoch
+}
+
+/// `dispatch`'s check before a job-group handler: the flag, the gate's tag and the stamp's epoch, read again.
+fn submit_enabled(gate: u32, stamp_epoch: u64) -> bool {
+    gate & SUBMIT != 0 && stamp_epoch != 0 && stamp_epoch == u64::from(gate >> FLAGS)
 }
 
 fn registration_gate() -> u32 {
@@ -835,6 +861,13 @@ extern "sysv64" fn dispatch<const SPOT: bool>(regs: *const u64, index: u32, gate
         let args = HookArgs { regs, vectors, abi, epoch: tag, site: site.code.rva, registration: None };
         for (_, handler) in &site.subscribers {
             if let Handler::Proof(index) = *handler { super::proof::capture(index, &args); }
+        }
+    }
+    if gate & SUBMIT != 0 && submit_enabled(gate, clip::stamp::armed_epoch()) {
+        let regs = unsafe { &*regs.cast::<[u64; 16]>() };
+        let args = HookArgs { regs, vectors, abi, epoch: tag, site: site.code.rva, registration: None };
+        for (_, handler) in &site.subscribers {
+            if let Handler::Submit(call) = *handler { call(&args); }
         }
     }
     if gate & PACKET != 0 {
@@ -902,7 +935,7 @@ extern "sysv64" fn dispatch<const SPOT: bool>(regs: *const u64, index: u32, gate
                     if result.is_err() { super::super::order::lose(tag); }
                     result.map(|_| ()).map_err(|why| (why, true))
                 }
-                Handler::Proof(_) | Handler::Packet | Handler::Spot => continue,
+                Handler::Proof(_) | Handler::Packet | Handler::Spot | Handler::Submit(_) => continue,
                 _ if !read => continue,
                 Handler::Lifetime(call) => call(&args).map_err(|failure| (failure.why, failure.first)),
                 Handler::Group { index, call } => call(index, &args).map_err(|failure| {
@@ -1658,5 +1691,82 @@ mod tests {
         assert_eq!(validate(&[0; 10], &[], &group), Err(Refusal {
             group: "test", rva: 5, reason: "site fingerprint mismatch".into(), optional: false,
         }));
+    }
+
+    const SUBMIT_RANGES: [(u64, u64); 4] = [(0x83c459, 0x83c480), (0xa08e5f, 0xa08f00), (0xa18840, 0xa18980), (0xa19200, 0xa19210)];
+
+    fn submit_test_image() -> Option<Vec<u8>> {
+        use std::io::{Read, Seek, SeekFrom};
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../../temp/perf-runs/native/elf/eboot.bin");
+        let mut eboot = match std::fs::File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(error) => panic!("{error}"),
+        };
+        let mut image = vec![0; 0xa19210];
+        for (start, end) in SUBMIT_RANGES {
+            eboot.seek(SeekFrom::Start(0xfe50 + start)).unwrap();
+            eboot.read_exact(&mut image[start as usize..end as usize]).unwrap();
+        }
+        Some(image)
+    }
+
+    #[test]
+    fn the_job_group_hooks_are_gated_by_the_stamps_epoch_alone() {
+        // The arm sets the flag only while the stamp is armed for the arm's epoch.
+        assert!(!submit_flag(0, 5), "the stamp is off");
+        assert!(!submit_flag(4, 5), "the stamp is armed for another epoch");
+        assert!(!submit_flag(5, 0));
+        assert!(submit_flag(5, 5));
+        // The handler check reads the stamp's epoch again: flag, tag and stamp must agree.
+        let gate = (5 << FLAGS) | SUBMIT;
+        assert!(submit_enabled(gate, 5));
+        assert!(!submit_enabled(gate, 0), "the stamp went off after the arm");
+        assert!(!submit_enabled(gate, 6), "the stamp re-armed");
+        assert!(!submit_enabled((5 << FLAGS) | CAPTURE | ORDER, 5), "no flag, no work");
+        // Nothing else in the gate word enables the hooks, and the hooks enable nothing else.
+        assert_eq!(SUBMIT & (CAPTURE | COUNTER | PROOF | ORDER | PACKET), 0);
+        assert!(ENABLES & SUBMIT != 0);
+        assert_eq!(REGISTRATION_GENERATION, (u32::MAX >> FLAGS) as u64);
+        assert!(!Handler::Submit(|_| {}).regular(), "a job-group hook is no timed reader");
+    }
+
+    #[test]
+    fn the_job_group_hooks_install_on_the_real_image_and_refuse_every_byte_flip() {
+        let Some(mut image) = submit_test_image() else { return; };
+        let group = super::super::submit_sites::sites();
+        for hook in &group.hooks { assert!(!hook.optional); }
+        assert_eq!(validate(&image, &[], &group), Ok(()));
+        // A byte flipped in a hook or in what the handlers' words mean refuses the group.
+        let spans: Vec<Fingerprint> = group.hooks.iter().map(|site| site.code).chain(group.callers.iter().copied()).collect();
+        for span in spans {
+            for offset in 0..span.len {
+                let at = span.rva as usize + offset;
+                image[at] ^= 1;
+                let refused = validate(&image, &[], &group);
+                image[at] ^= 1;
+                assert!(refused.is_err(), "{:#x}+{offset:#x} flipped and still matched", span.rva);
+            }
+        }
+        // It installs: three jumps, no gate set, and nothing a timing report lists.
+        let mut tramp = [0; 16 * 1024];
+        let mut p = Patcher {
+            image: &mut image, base: 0x2000_0000, tls_slot_disp: 0, tramp_base: 0x2400_0000,
+            tramp: &mut tramp, tramp_used: 0, hook_allocator: None, native_arena: None,
+        };
+        let mut registry = Registry {
+            physical: Vec::new(), refused: Vec::new(), instance: Ok(()),
+            clip_image: None, clip_hooks_requested: true, clip_stamp_image: false,
+        };
+        let names = group.name;
+        add_group(&mut p, &SUBMIT_RANGES, &mut registry, group).unwrap();
+        assert_eq!(registry.physical.len(), 3);
+        assert!(registry.physical.iter().all(|site| site.gate.load(Ordering::Relaxed) == 0));
+        assert!(registry.physical.iter().all(|site| !site.regular() && site.subscribers[0].0 == names));
+        assert_eq!(registry.sites().count(), 0);
+        // The two sites on a call replace the call by one to the trampoline (0xe8); the plain one is a jump (0xe9).
+        for (rva, opcode) in [(0xa08ef0usize, 0xe8), (0xa188bc, 0xe8), (0xa1896c, 0xe9)] { assert_eq!(p.image[rva], opcode, "{rva:#x}"); }
     }
 }

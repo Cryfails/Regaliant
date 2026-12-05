@@ -372,7 +372,7 @@ fn rec_lifetime_binds_the_recorded_construction() {
         let span = cb.span();
         assert_eq!(budgeted(|| lifetime(Some(&record), cb.key(), &span, None)), Ok(0));
         // A repeat names another acceptance than the first use.
-        let repeat = Occurrence { id: OccurrenceId { submission: 2, entry: 0 }, predecessor: None };
+        let repeat = Occurrence { id: OccurrenceId { submission: 2, entry: 0 }, predecessor: None, game: None };
         assert_eq!(budgeted(|| lifetime(Some(&record), cb.key(), &span, Some(repeat))), Err(StampRefusal::Resubmitted));
         // A replaced backing or another generation is not this lifetime.
         let moved = Construction { end: cb.end + 4, ..cb.key() };
@@ -995,12 +995,13 @@ fn ue_fold_host_apply_order_alone_is_no_game_edge() {
         let (cb, draw) = paired(rig, 1);
         publish_pass(build_with(rig, &[&first], 0, false, |_| {})).unwrap();
         publish_pass(build_with(rig, &[&cb], 1, false, |_| {})).unwrap();
-        assert_eq!(row("ue_identity_ambiguous"), Some(0));
+        assert_eq!(row("ue_serial_unread"), Some(0));
         let (prepared, cells) = submit(1, &[first.entry(), cb.entry()], &[first.span(), cb.span()]);
-        // Neither entry is proven by an order UE only got from the host: both are refused by UE's identity cause.
+        // Neither entry is proven by an order UE only got from the host: with no game words of the submit call, both
+        // are refused by name (`ue_serial_unread`), never by the host's own order.
         assert_eq!(prepared.ue.borrow().refusal(0), Some(StampRefusal::UnmappedEntry));
         assert_eq!(prepared.ue.borrow().refusal(1), Some(StampRefusal::UnmappedEntry));
-        assert!(row("ue_identity_ambiguous").unwrap() >= 1);
+        assert!(row("ue_serial_unread").unwrap() >= 1);
         assert!(!ue_bound(&cells[0]) && !ue_bound(&cells[1]));
         assert!(cells[1].at(draw).is_err());
         assert!(!cells[1].admits(Some(Ok(1))));

@@ -263,8 +263,12 @@ impl<'a, O: Proofs> Shared<'a, O> {
 
 /// UE's credit check of a draw over the record itself, with no submission of UE's (the bind-time credit): every
 /// executed site of the draw has its issue veto clear and its pass committed (`Shared::veto`, `Use::Credit`). Reads
-/// only; no history is published and nothing is counted as a refusal of an entry.
-pub(in crate::gpu::native_pass::clip::stamp) fn credit_at(record: &dp::Record, draw: u64) -> Result<(), StampRefusal> {
+/// only; no history is published and nothing is counted as a refusal of an entry. With `last` false (the owner's
+/// precheck, before `commit_pass`) the pass need not be committed yet: the same issue veto, and the registry's use
+/// that still refuses a withdrawal by its name.
+pub(in crate::gpu::native_pass::clip::stamp) fn credit_at(
+    record: &dp::Record, draw: u64, last: bool,
+) -> Result<(), StampRefusal> {
     struct Alone;
     impl Proofs for Alone {}
     let accepted = record.accepted();
@@ -283,7 +287,7 @@ pub(in crate::gpu::native_pass::clip::stamp) fn credit_at(record: &dp::Record, d
         let mut path = [0; MAX_DEPTH as usize];
         path.copy_from_slice(&command.at.callers[..MAX_DEPTH as usize]);
         let site = Site { address: draw, depth: usize::from(command.at.depth), path };
-        shared.veto(occurrence, site, Use::Credit).map_err(Refusal::stamp)?;
+        shared.veto(occurrence, site, if last { Use::Credit } else { Use::Main }).map_err(Refusal::stamp)?;
         found = true;
     }
     if found { Ok(()) } else { Err(StampRefusal::UnmappedEntry) }

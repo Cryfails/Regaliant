@@ -37,6 +37,20 @@ const NAMES: [&str; 11] = [
     "sw_bind_refused",
 ];
 static COUNTS: [AtomicU64; NAMES.len()] = [const { AtomicU64::new(0) }; NAMES.len()];
+/// The owner's prechecks (`BindCredit::precheck`): calls, those that deferred, those that refused. They are the only
+/// counters a precheck moves; the rows of the draw lookups and the reach count `at` and the walk alone.
+#[derive(Clone, Copy)]
+pub(super) enum Precheck { Calls, Deferred, Refused }
+
+static PRECHECKS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+pub(super) fn count_precheck(epoch: u64, which: Precheck) {
+    if live(epoch) {
+        work(Work::Counter, 1);
+        PRECHECKS[which as usize].fetch_add(1, Relaxed);
+    }
+}
+
 static NEXT_WALL: [AtomicU64; StampRefusal::ALL.len()] =
     [const { AtomicU64::new(0) }; StampRefusal::ALL.len()];
 
@@ -98,7 +112,7 @@ pub(super) fn count(epoch: u64, counter: Counter) {
 }
 
 pub(super) fn reset_counts() {
-    for counter in COUNTS.iter().chain(&NEXT_WALL) { counter.store(0, Relaxed); }
+    for counter in COUNTS.iter().chain(&NEXT_WALL).chain(&PRECHECKS) { counter.store(0, Relaxed); }
     UNKNOWN_EPOCH.store(0, Release);
     if PASS_COUNT.swap(0, Relaxed) != 0 { *PASS_LIST.lock() = Vec::new(); }
 }
@@ -376,8 +390,9 @@ pub(super) fn pass_use(accepted: dp::Accepted, credit: bool) -> Result<(), Stamp
 
 /// The registry's entry for `record` at a use that credits (G1): mandatory. None is `pass_uncommitted`, a busy
 /// registry `writes_unknown` (no poison), a withdrawn pass its name, a replaced buffer `grown`, another record of the
-/// same accepted entry `pass_uncommitted`, and the entry must be committed. Read only.
-pub(super) fn credit_gate(record: &Arc<dp::Record>) -> Result<(), StampRefusal> {
+/// same accepted entry `pass_uncommitted`, and the entry must be committed (`last`). With `last` false (the owner's
+/// precheck, before `commit_pass`) an open gate passes, and every refusal above still holds. Read only.
+pub(super) fn credit_gate(record: &Arc<dp::Record>, last: bool) -> Result<(), StampRefusal> {
     if PASS_COUNT.load(Relaxed) == 0 { return Err(StampRefusal::PassUncommitted); }
     let Some(list) = PASS_LIST.try_lock() else { return Err(StampRefusal::WritesUnknown); };
     let accepted = record.accepted();
@@ -385,7 +400,7 @@ pub(super) fn credit_gate(record: &Arc<dp::Record>) -> Result<(), StampRefusal> 
     match &held.pass {
         Pass::Refused { reason, .. } => Err(*reason),
         _ if held.replaced => Err(StampRefusal::Grown),
-        Pass::Done(done) if Arc::ptr_eq(done, record) => held.gate.check(true),
+        Pass::Done(done) if Arc::ptr_eq(done, record) => held.gate.check(last),
         Pass::Done(_) => Err(StampRefusal::PassUncommitted),
     }
 }
@@ -1352,6 +1367,11 @@ pub(in crate::gpu) struct SetterFacts {
     pub committed_count: u32,
     pub cached_address: u64,
     pub cached_word: u32,
+    /// The data window the hook captured (the data command buffer's object, and its bounds as that object held them):
+    /// for C2-W's cross-check of its own `pair_window` against the title's. Facts only: no refusal rests on them here.
+    pub data_cb: u64,
+    pub data_begin: u64,
+    pub data_end: u64,
 }
 
 /// SW `title_hook` at the feed: the one hook the title completed for this block and pair index, or
@@ -1376,6 +1396,7 @@ pub(in crate::gpu) fn setter_receipt(
         invocation: pair.store.invocation, site: pair.site, index, table: hook.pairs, map_gen: pair.map_gen,
         pair_address, committed_pair: [u32::from(CLIP_REGISTER), hook.word], count_address: block + 12,
         committed_count: pair.count, cached_address: pair.encoder + 0xfc, cached_word: hook.word,
+        data_cb: hook.data_cb, data_begin: hook.data_begin, data_end: hook.data_end,
     })
 }
 
@@ -1484,6 +1505,8 @@ pub(super) fn append_row(out: &mut String, epoch: u64, hz: u64) {
         ue::append_row(out, &armed, epoch, hz);
     }
     pw::render_fields(out, epoch);
+    let [calls, deferred, refused] = PRECHECKS.each_ref().map(|count| count.load(Relaxed));
+    let _ = write!(out, " precheck_calls={calls} precheck_deferred={deferred} precheck_refused={refused}");
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1972,7 +1995,11 @@ impl RegionProof {
         }
     }
 
-    pub(super) fn check(&self) -> Result<(), StampRefusal> {
+    pub(super) fn check(&self) -> Result<(), StampRefusal> { self.check_with(true) }
+
+    /// `check`. Unscored (the owner's precheck) it only reads: a lease failure is returned, never published as this
+    /// region's sticky failure and never counted, so the final use finds and counts it as it does today.
+    fn check_with(&self, scored: bool) -> Result<(), StampRefusal> {
         self.record.check()?;
         // A withdrawn pass refuses every use, whatever it already folded.
         if let Some(gate) = &self.gate { gate.check(false)?; }
@@ -1981,6 +2008,7 @@ impl RegionProof {
         }
         let result = self.lease.as_deref().map_or(Err(StampRefusal::StreamChanged), Lease::validate);
         if let Err(reason) = result
+            && scored
             && self.failed.compare_exchange(0, reason as u8 + 1, AcqRel, Acquire).is_ok()
         {
             match reason {
@@ -1993,9 +2021,9 @@ impl RegionProof {
     }
 }
 
-fn check_region(region: &Region) -> Result<(), StampRefusal> {
-    if let Some(proof) = &region.sw { proof.check()?; }
-    for (_, child) in &region.children { check_region(child)?; }
+fn check_region(region: &Region, scored: bool) -> Result<(), StampRefusal> {
+    if let Some(proof) = &region.sw { proof.check_with(scored)?; }
+    for (_, child) in &region.children { check_region(child, scored)?; }
     Ok(())
 }
 
@@ -2061,14 +2089,17 @@ fn chain_order(
 
 /// PW and FX call this at each decision. All participating leases must also
 /// cover consumption itself before `consumption_ready` can be wired to pass.
-pub(super) fn check_walk(walk: &WalkStamp) -> Result<(), StampRefusal> {
+pub(super) fn check_walk(walk: &WalkStamp) -> Result<(), StampRefusal> { check_walk_with(walk, true) }
+
+/// `check_walk`; unscored (the owner's precheck) it publishes and counts nothing (`RegionProof::check_with`).
+pub(super) fn check_walk_with(walk: &WalkStamp, scored: bool) -> Result<(), StampRefusal> {
     let Some(stream) = &walk.stream else { return Ok(()); };
     if stream.region.sw.is_none() { return Ok(()); } // Preexisting observer fixtures only.
     if EPOCH.load(Acquire) == 0 { return Err(StampRefusal::Unapplied); }
     let oldest = walk.oldest.unwrap_or(stream.ordinal);
     let mut at = stream.as_ref();
     loop {
-        check_region(&at.region)?;
+        check_region(&at.region, scored)?;
         if at.ordinal <= oldest { return Ok(()); }
         at = at.prev.as_deref().ok_or(StampRefusal::StretchLost)?;
     }

@@ -11,7 +11,7 @@
 //! the fill already read: `FillGuest` takes every value from the fill's own logged words (`Fill`:
 //! the reads, the words, the mapping generation and the forward generation the fill started under).
 //! The checked copy still runs, with the fill's mapping generation, so every native refusal (table,
-//! armed page, fault, a mapping that moved) stays native's. A live byte that differs from the fill's
+//! held page, fault, a mapping that moved) stays native's. A live byte that differs from the fill's
 //! is counted (`moved_since_fill`), never hidden, and the comparison still uses the fill's value. A
 //! range the fill never read refuses (`not_in_fill`); a forward generation that moved since the fill
 //! makes every forwarded word `Unknown` (`overlay_moved_since_fill`).
@@ -319,7 +319,7 @@ fn read_failure(error: GuestCopyError, address: u64, len: usize) -> Option<Bad> 
             let end = address.saturating_add((len as u64).max(1));
             table_reason(address, end, crate::mem::rg_table(address, end))
         }
-        GuestCopyError::Armed => "bind_read_armed",
+        GuestCopyError::Armed => "bind_read_held",
         GuestCopyError::Fault => "bind_read_fault",
         GuestCopyError::Generation => return None,
     };
@@ -640,9 +640,9 @@ mod tests {
             witness(&mut window, 3, &stage, &old, &logged, &mut refusing);
         }
         assert_eq!((window.stages, window.words, window.unevaluated, window.moved), (3, 0, 3, 0));
-        assert_eq!(window.reasons, [("bind_read_armed", 1), ("bind_read_fault", 1), ("bind_unknown", 1)]);
+        assert_eq!(window.reasons, [("bind_read_held", 1), ("bind_read_fault", 1), ("bind_unknown", 1)]);
         let rows = window.rows();
-        assert!(rows.contains(&format!("A7 SGPR_WITNESS_READ prog=0000000000000003 stage=vs reason=bind_read_armed addr={load:#x} len=64\n")), "{rows}");
+        assert!(rows.contains(&format!("A7 SGPR_WITNESS_READ prog=0000000000000003 stage=vs reason=bind_read_held addr={load:#x} len=64\n")), "{rows}");
         assert!(rows.contains(&format!("reason=bind_read_fault addr={load:#x} len=64\n")), "{rows}");
         assert!(!rows.contains("reason=bind_unknown addr"), "{rows}");
         // An unmapped table range, with the table's own answer for the span (outside it, here).
@@ -716,7 +716,7 @@ mod tests {
         assert_eq!(table_reason(inside, crate::mem::GUEST_END + 4, None), "bind_read_table_outside");
         assert_eq!(table_reason(inside, end, Some(true)), "bind_read_table_other");
         assert!(read_failure(GuestCopyError::Generation, 0, 4).is_none());
-        assert_eq!(read_failure(GuestCopyError::Armed, 0x10, 8).map(|bad| (bad.reason, bad.at)), Some(("bind_read_armed", Some((0x10, 8)))));
+        assert_eq!(read_failure(GuestCopyError::Armed, 0x10, 8).map(|bad| (bad.reason, bad.at)), Some(("bind_read_held", Some((0x10, 8)))));
     }
 
     #[test]
@@ -724,18 +724,18 @@ mod tests {
         let mut one = Window::new();
         let mut two = Window::new();
         for k in 0..6u64 {
-            one.unevaluated_read("bind_read_armed", 1, "vs", Some((0x1000 + k, 16)));
-            two.unevaluated_read("bind_read_armed", 2, "fs", Some((0x2000 + k, 16)));
+            one.unevaluated_read("bind_read_held", 1, "vs", Some((0x1000 + k, 16)));
+            two.unevaluated_read("bind_read_held", 2, "fs", Some((0x2000 + k, 16)));
         }
         two.unevaluated("layout");
         one.moved = 2;
         two.moved = 3;
         one.merge(two);
         assert_eq!((one.stages, one.unevaluated, one.moved), (13, 13, 5));
-        assert_eq!(one.reasons, [("bind_read_armed", 12), ("layout", 1)]);
+        assert_eq!(one.reasons, [("bind_read_held", 12), ("layout", 1)]);
         let rows = one.rows();
         assert_eq!(rows.matches("A7 SGPR_WITNESS_READ").count(), MAX_SAMPLES);
-        assert!(rows.contains("prog=0000000000000002 stage=fs reason=bind_read_armed addr=0x2001 len=16"), "{rows}");
+        assert!(rows.contains("prog=0000000000000002 stage=fs reason=bind_read_held addr=0x2001 len=16"), "{rows}");
         assert!(!rows.contains("addr=0x2002"), "{rows}");
     }
 

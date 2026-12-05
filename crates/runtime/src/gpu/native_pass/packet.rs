@@ -910,10 +910,12 @@ fn capture_setup_inner<const CAPTURE_SPOT: bool>(
         let pass = &mut state.pass;
         match site {
             BIND => {
-                let result = if settings & C2W_SEALS != 0 && let Some(score) = c2w::capture_score(tag)
-                    && let Some(seals) = score.seals.get()
-                {
-                    seals.bind_slot(index).bind(tag, producer, pass, &memory, encoder, caller, second)
+                let score = if settings & C2W_SEALS != 0 { c2w::capture_score(tag) } else { None };
+                let slot = score.as_ref().and_then(|score| score.seals.get()).map(|seals| seals.bind_slot(index));
+                let result = if spot && caller == SPOT {
+                    spot_bind(tag, producer, pass, &memory, encoder, caller, second, slot)
+                } else if let Some(slot) = slot {
+                    slot.bind(tag, producer, pass, &memory, encoder, caller, second)
                 } else {
                     capture_bind(pass, &memory, encoder, caller, second)
                 };

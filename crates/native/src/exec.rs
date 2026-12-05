@@ -279,6 +279,8 @@ pub struct Pipe {
 pub struct PipeFactory {
     device: ash::Device,
     pcache: vk::PipelineCache,
+    /// The pipeline store (`Gpu::store`): pipelines made from its files, else through `pcache`.
+    store: Option<std::sync::Arc<crate::store::Store>>,
     heap_layout: vk::DescriptorSetLayout,
     /// `Gpu::max_reconv`.
     max_reconv: bool,
@@ -347,9 +349,28 @@ pub fn build_compute(f: &PipeFactory, hash: u64, insts: &[rdna::Inst], plan: &rd
         let sm = vkr(unsafe { d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None) }, "shader module")?;
         let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(sm).name(c"main");
         let info = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)];
-        let r = unsafe { d.create_compute_pipelines(f.pcache, &info, None) };
+        let r = match &f.store {
+            Some(s) => {
+                // (Keyed by what the driver is given: the code, set 0's bindings, the push
+                // constants; NATIVE-DESIGN.md 9 step 3.)
+                let mut k = crate::store::Key::new(b"c1");
+                k.words(&code);
+                for b in &b0 {
+                    k.u64(b.binding as u64);
+                    k.u64(b.descriptor_type.as_raw() as u64);
+                }
+                k.u64(crate::gpu::PUSH_BYTES as u64);
+                s.make(d, 'c', k.get(), &|cache, flags| {
+                    let mut i = info[0];
+                    i.flags = flags;
+                    unsafe { d.create_compute_pipelines(cache, &[i], None) }.map(|v| v[0]).map_err(|(_, e)| e)
+                })
+                .map(|(p, _)| p)
+            }
+            None => unsafe { d.create_compute_pipelines(f.pcache, &info, None) }.map(|v| v[0]).map_err(|(_, e)| e),
+        };
         unsafe { d.destroy_shader_module(sm, None) };
-        r.map(|v| v[0]).map_err(|(_, e)| format!("compute pipeline: {e:?}"))
+        r.map_err(|e| format!("compute pipeline: {e:?}"))
     })();
     match made {
         Ok(pipeline) => Ok(Built {
@@ -1584,7 +1605,7 @@ impl Exec {
 
     /// The device's part of pipeline making for other threads (`build_compute`).
     pub fn pipe_factory(&self) -> PipeFactory {
-        PipeFactory { device: self.gpu.device.clone(), pcache: self.gpu.pcache, heap_layout: self.gpu.heap_layout, max_reconv: self.gpu.max_reconv }
+        PipeFactory { device: self.gpu.device.clone(), pcache: self.gpu.pcache, store: self.gpu.store.clone(), heap_layout: self.gpu.heap_layout, max_reconv: self.gpu.max_reconv }
     }
 
     /// A pipeline built by `build_compute` made usable: its set 0 bound to the executor's record

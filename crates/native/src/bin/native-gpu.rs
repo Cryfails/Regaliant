@@ -39,6 +39,14 @@
 //!   module's words, blocks and capability lines and the driver's time to make its pipeline
 //!   (the disk cache off), a form over the limit (60 s) ended. Modules written to
 //!   local-data/native/marks/.
+//! - `pipe-bench [--every N] [--max N] [--threads T] [<game folder>]` (NATIVE-DESIGN.md 9 step
+//!   3): the ways a pipeline can be made, on every Nth distinct compute program of the library
+//!   (native modules, at most `--max`): compiled with its binaries captured, then made from them
+//!   on one thread and on T at once, then through a pipeline cache's data (a cache filled by
+//!   compiling, its data given to a new cache); for each, the driver's time a pipeline and the
+//!   host memory the process holds for each pipeline kept alive (its private bytes). Run with
+//!   `DS_NATIVE_PBIN=1` (binaries on), and `DS_NATIVE_PBIN_INTERNAL=0` for the driver's own cache
+//!   off; the driver's disk cache is off as for every command here.
 
 use native::shaderlib;
 use std::collections::HashSet;
@@ -71,6 +79,7 @@ fn main() {
             gpu_load(pct, secs, groups, period, each, hold)
         }
         "mark-time" => mark_time(args.collect(), &cwd),
+        "pipe-bench" => pipe_bench(args.collect(), &cwd),
         "gather-bw" => gather_bw(args.next().and_then(|v| v.parse().ok()).unwrap_or(1024), args.next().and_then(|v| v.parse().ok()).unwrap_or(20)),
         _ => {
             eprintln!("native-gpu compile-time [--every N] [<game folder>]");
@@ -1195,4 +1204,403 @@ fn gather_bw(pages: u32, reps: u32) {
     }
     gpu.free_buffer(dst);
     unsafe { std::alloc::dealloc(host, layout) };
+}
+
+/// This process's private bytes (its commit charge).
+fn private_bytes() -> u64 {
+    use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    let mut c: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
+    c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+    let ok = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut c as *mut PROCESS_MEMORY_COUNTERS_EX as *mut PROCESS_MEMORY_COUNTERS, c.cb) };
+    if ok == 0 { 0 } else { c.PrivateUsage as u64 }
+}
+
+/// `pipe-bench`: see the module's notes.
+fn pipe_bench(args: Vec<String>, cwd: &std::path::Path) {
+    use ash::vk;
+    use native::pbin;
+    let mut every = 8usize;
+    let mut max = 400usize;
+    let mut threads = 6usize;
+    let mut root = None;
+    // (`--cross <dir>`: the cache data and per-pipeline caches across processes: the first run
+    // saves them there, a later one only makes the pipelines from what it finds.)
+    let mut cross: Option<std::path::PathBuf> = None;
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--every" => every = it.next().and_then(|v| v.parse().ok()).unwrap_or(8).max(1),
+            "--max" => max = it.next().and_then(|v| v.parse().ok()).unwrap_or(400).max(1),
+            "--threads" => threads = it.next().and_then(|v| v.parse().ok()).unwrap_or(6).max(1),
+            "--cross" => cross = it.next().map(std::path::PathBuf::from),
+            _ => root = Some(std::path::PathBuf::from(a)),
+        }
+    }
+    let Some(root) = root.or_else(|| native::game_dir_from(cwd)) else {
+        eprintln!("no game folder");
+        std::process::exit(2);
+    };
+    let gpu = match native::gpu::Gpu::new() {
+        Ok(g) => g,
+        Err(e) => {
+            eprintln!("native-gpu: {e}");
+            std::process::exit(1);
+        }
+    };
+    println!("device: {}; pipeline binaries: {} ({}), the driver's own cache {}", gpu.name, if gpu.pbin.is_some() { "on" } else { "off" }, gpu.pbin_said, if gpu.pbin_internal_off { "off" } else { "on" });
+    let Some(pb) = gpu.pbin.as_ref() else {
+        eprintln!("pipe-bench: no pipeline binaries (DS_NATIVE_PBIN=1, and a device with VK_KHR_pipeline_binary and VK_KHR_maintenance5)");
+        std::process::exit(1);
+    };
+    // The modules: every Nth distinct compute program, translated (N3's native modules).
+    let (bundles, _) = shaderlib::read_game(&root);
+    let mut seen = HashSet::new();
+    let mut progs = Vec::new();
+    for b in &bundles {
+        for p in &b.programs {
+            let Some(o) = shaderlib::Object::parse(&p.object) else { continue };
+            if o.kind() != shaderlib::Kind::Compute {
+                continue;
+            }
+            let start = o.program_offset().unwrap_or(0) as usize / 4;
+            let code = p.code.get(start..).unwrap_or(&[]);
+            let end = rdna::decode_program(code).ok().and_then(|v| v.last().map(|l| (l.pc / 4 + l.len as u32) as usize)).unwrap_or(code.len()).min(code.len());
+            if seen.insert(shaderlib::hash_words(&code[..end])) {
+                progs.push(p);
+            }
+        }
+    }
+    let t0 = std::time::Instant::now();
+    let mut mods: Vec<(Vec<u32>, vk::DescriptorSetLayout, vk::PipelineLayout)> = Vec::new();
+    for (n, p) in progs.iter().enumerate() {
+        if n % every != 0 || mods.len() >= max {
+            continue;
+        }
+        let Ok(pp) = native::compile::prepare(p) else { continue };
+        let Ok((out, _)) = native::compile::compile(&pp) else { continue };
+        let Ok((set0, layout)) = gpu.module_layout(&out.bindings) else { continue };
+        mods.push((native::gpu::compute_code(gpu.max_reconv, &out.spirv).into_owned(), set0, layout));
+    }
+    println!("{} modules translated in {:.1} s (every {every}th of {} compute programs)", mods.len(), t0.elapsed().as_secs_f64(), progs.len());
+    let d = &gpu.device;
+    let cross_read = cross.as_ref().is_some_and(|c| c.join("cache.bin").exists());
+    // One pipeline: its module, then the create info with the chain `via` asks for (0 plain,
+    // 1 the capture flag, 2 binaries), through `cache`.
+    let make = |m: &(Vec<u32>, vk::DescriptorSetLayout, vk::PipelineLayout), via: u8, bins: &[pbin::Binary], cache: vk::PipelineCache| -> Result<(vk::Pipeline, f64), String> {
+        let sm = unsafe { d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&m.0), None) }.map_err(|e| format!("module: {e:?}"))?;
+        let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(sm).name(c"main");
+        let mut ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(m.2);
+        let mut f2 = vk::PipelineCreateFlags2CreateInfoKHR::default().flags(vk::PipelineCreateFlags2KHR::from_raw(pbin::CAPTURE_DATA));
+        if via == 1 {
+            ci = ci.push_next(&mut f2);
+        }
+        let bi;
+        if via == 2 {
+            bi = pbin::BinaryInfo { s_type: pbin::ST_BINARY_INFO, p_next: ci.p_next, binary_count: bins.len() as u32, p_binaries: bins.as_ptr() };
+            ci.p_next = &bi as *const pbin::BinaryInfo as *const std::ffi::c_void;
+        }
+        let t = std::time::Instant::now();
+        let r = unsafe { d.create_compute_pipelines(cache, &[ci], None) };
+        let dt = t.elapsed().as_secs_f64();
+        unsafe { d.destroy_shader_module(sm, None) };
+        r.map(|v| (v[0], dt)).map_err(|(_, e)| format!("pipeline: {e:?}"))
+    };
+    let mib = |b: i64| b as f64 / (1u64 << 20) as f64;
+    let stats = |v: &mut Vec<f64>| -> String {
+        if v.is_empty() {
+            return "none".to_string();
+        }
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let sum: f64 = v.iter().sum();
+        format!("{} made, mean {:.2} ms, median {:.2}, 90th {:.2}, max {:.2}, {:.2} s in all", v.len(), 1e3 * sum / v.len() as f64, 1e3 * v[v.len() / 2], 1e3 * v[v.len() * 9 / 10], 1e3 * v[v.len() - 1], sum)
+    };
+    if cross_read {
+        let dir = cross.as_ref().unwrap();
+        let mut alive = Vec::new();
+        // X1. The whole cache's data saved by another process: each pipeline through one cache.
+        let data = std::fs::read(dir.join("cache.bin")).unwrap_or_default();
+        let base = private_bytes() as i64;
+        let Ok(c) = (unsafe { d.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default().initial_data(&data), None) }) else { return };
+        let mut times = Vec::new();
+        for m in &mods {
+            if let Ok((p, dt)) = make(m, 0, &[], c) {
+                times.push(dt);
+                alive.push(p);
+            }
+        }
+        let mem = private_bytes() as i64 - base;
+        println!("X1. another process's cache data ({:.1} MiB), one cache: {}; {:.2} MiB held a pipeline alive with the cache ({:.0} MiB)", mib(data.len() as i64), stats(&mut times), mib(mem) / alive.len().max(1) as f64, mib(mem));
+        for p in alive.drain(..) {
+            unsafe { d.destroy_pipeline(p, None) };
+        }
+        unsafe { d.destroy_pipeline_cache(c, None) };
+        // X2. Each pipeline's own data saved by another process: a cache a pipeline, destroyed
+        // once the pipeline is made.
+        let base = private_bytes() as i64;
+        let mut times = Vec::new();
+        let mut caches = 0.0f64;
+        for (i, m) in mods.iter().enumerate() {
+            let Ok(data) = std::fs::read(dir.join(format!("p{i:04}.bin"))) else { continue };
+            let t = std::time::Instant::now();
+            let Ok(c) = (unsafe { d.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default().initial_data(&data), None) }) else { continue };
+            caches += t.elapsed().as_secs_f64();
+            if let Ok((p, dt)) = make(m, 0, &[], c) {
+                times.push(dt);
+                alive.push(p);
+            }
+            let t = std::time::Instant::now();
+            unsafe { d.destroy_pipeline_cache(c, None) };
+            caches += t.elapsed().as_secs_f64();
+        }
+        let mem = private_bytes() as i64 - base;
+        println!("X2. another process's per-pipeline data, a cache each: {}; the caches made and destroyed {:.2} s; {:.2} MiB held a pipeline alive ({:.0} MiB)", stats(&mut times), caches, mib(mem) / alive.len().max(1) as f64, mib(mem));
+        for p in alive.drain(..) {
+            unsafe { d.destroy_pipeline(p, None) };
+        }
+        // X3. The binaries saved by another process.
+        let base = private_bytes() as i64;
+        let mut times = Vec::new();
+        if let Ok(sh) = std::fs::read(dir.join("shared.bin")) {
+            if sh.len() > 1 {
+                let kl = sh[0] as usize;
+                let _ = pb.share(&sh[1..1 + kl], &sh[1 + kl..]);
+            }
+        }
+        for (i, m) in mods.iter().enumerate() {
+            let Ok(b) = std::fs::read(dir.join(format!("b{i:04}.bin"))) else { continue };
+            // (Parts: a kind byte (0 own, 1 shared), the key's length and key, then an own
+            // part's data length (u32) and data.)
+            let mut parts = Vec::new();
+            let mut at = 0usize;
+            while at + 2 <= b.len() {
+                let (kind, kl) = (b[at], b[at + 1] as usize);
+                let k = b[at + 2..at + 2 + kl].to_vec();
+                at += 2 + kl;
+                if kind == 1 {
+                    parts.push(pbin::Part::Shared(k));
+                    continue;
+                }
+                let n = u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]) as usize;
+                parts.push(pbin::Part::Own(k, b[at + 4..at + 4 + n].to_vec()));
+                at += 4 + n;
+            }
+            let Ok((handles, own)) = pb.from_parts(&parts) else { continue };
+            if let Ok((p, dt)) = make(m, 2, &handles, vk::PipelineCache::null()) {
+                times.push(dt);
+                alive.push(p);
+            }
+            pb.destroy(&own);
+        }
+        let mem = private_bytes() as i64 - base;
+        println!("X3. another process's binaries: {}; {:.2} MiB held a pipeline alive ({:.0} MiB)", stats(&mut times), mib(mem) / alive.len().max(1) as f64, mib(mem));
+        for p in alive.drain(..) {
+            unsafe { d.destroy_pipeline(p, None) };
+        }
+        println!("pipe-bench done");
+        return;
+    }
+    // A. Compiled with the capture flag, no cache: the binaries captured (big ones, the driver's
+    // shared dictionary, kept once), the pipelines kept alive for their memory.
+    let base = private_bytes() as i64;
+    let mut times = Vec::new();
+    let mut alive = Vec::new();
+    let mut parts: Vec<Option<Vec<pbin::Part>>> = Vec::new();
+    let mut shared: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    let (mut own_bytes, mut capture_s) = (0u64, 0.0f64);
+    for m in &mods {
+        match make(m, 1, &[], vk::PipelineCache::null()) {
+            Ok((p, dt)) => {
+                times.push(dt);
+                let tc = std::time::Instant::now();
+                let got = pb.capture(p, &|k| shared.iter().any(|s| s.0 == k));
+                capture_s += tc.elapsed().as_secs_f64();
+                match got {
+                    Ok(bins) => {
+                        let mut v = Vec::new();
+                        for (k, data) in bins {
+                            if data.is_empty() || data.len() >= 1 << 20 {
+                                if !data.is_empty() && !shared.iter().any(|s| s.0 == k) {
+                                    shared.push((k.clone(), data));
+                                }
+                                v.push(pbin::Part::Shared(k));
+                            } else {
+                                own_bytes += data.len() as u64;
+                                v.push(pbin::Part::Own(k, data));
+                            }
+                        }
+                        parts.push(Some(v));
+                    }
+                    Err(e) => {
+                        println!("capture: {e:?}");
+                        parts.push(None);
+                    }
+                }
+                alive.push(p);
+            }
+            Err(e) => {
+                println!("compile: {e}");
+                parts.push(None);
+            }
+        }
+    }
+    let a_mem = private_bytes() as i64 - base;
+    println!("A. compiled (capture flag, no cache): {}; binaries captured in {:.2} s, own {:.1} KiB a pipeline, {} shared of {:.1} MiB; {:.2} MiB held a pipeline alive ({:.0} MiB for {})", stats(&mut times), capture_s, own_bytes as f64 / 1024.0 / parts.iter().flatten().count().max(1) as f64, shared.len(), mib(shared.iter().map(|s| s.1.len() as i64).sum()), mib(a_mem) / alive.len().max(1) as f64, mib(a_mem), alive.len());
+    for p in alive.drain(..) {
+        unsafe { d.destroy_pipeline(p, None) };
+    }
+    println!("   after destroying them: {:.0} MiB held over the start", mib(private_bytes() as i64 - base));
+    for (k, data) in &shared {
+        if let Err(e) = pb.share(k, data) {
+            println!("shared binary: {e:?}");
+        }
+    }
+    // B. From the binaries, one thread, kept alive.
+    let base_b = private_bytes() as i64;
+    let mut times = Vec::new();
+    let mut objects = 0.0f64;
+    for (m, pv) in mods.iter().zip(&parts) {
+        let Some(pv) = pv else { continue };
+        let to = std::time::Instant::now();
+        let Ok((handles, own)) = pb.from_parts(pv) else {
+            println!("binaries from their data failed");
+            continue;
+        };
+        objects += to.elapsed().as_secs_f64();
+        match make(m, 2, &handles, vk::PipelineCache::null()) {
+            Ok((p, dt)) => {
+                times.push(dt);
+                alive.push(p);
+            }
+            Err(e) => println!("from binaries: {e}"),
+        }
+        pb.destroy(&own);
+    }
+    let b_mem = private_bytes() as i64 - base_b;
+    println!("B. from binaries, one thread: {}; the binary objects {:.2} s; {:.2} MiB held a pipeline alive ({:.0} MiB for {})", stats(&mut times), objects, mib(b_mem) / alive.len().max(1) as f64, mib(b_mem), alive.len());
+    for p in alive.drain(..) {
+        unsafe { d.destroy_pipeline(p, None) };
+    }
+    println!("   after destroying them: {:.0} MiB held over B's start", mib(private_bytes() as i64 - base_b));
+    // C. From the binaries, T threads at once (destroyed as made).
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let all = std::sync::Mutex::new(Vec::new());
+    let tw = std::time::Instant::now();
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| loop {
+                let n = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let (Some(m), Some(Some(pv))) = (mods.get(n), parts.get(n)) else {
+                    if n >= mods.len() {
+                        break;
+                    }
+                    continue;
+                };
+                let Ok((handles, own)) = pb.from_parts(pv) else { continue };
+                if let Ok((p, dt)) = make(m, 2, &handles, vk::PipelineCache::null()) {
+                    all.lock().unwrap().push(dt);
+                    unsafe { d.destroy_pipeline(p, None) };
+                }
+                pb.destroy(&own);
+            });
+        }
+    });
+    let wall = tw.elapsed().as_secs_f64();
+    let mut times = all.into_inner().unwrap();
+    let n = times.len().max(1);
+    println!("C. from binaries, {threads} threads at once: {}; {:.2} s of wall time ({:.2} ms a pipeline)", stats(&mut times), wall, 1e3 * wall / n as f64);
+    // D. Through a pipeline cache: filled by making each pipeline through it (compiled, or what
+    // the driver's own cache gives), its data given to a new cache, each made again through that.
+    let Ok(c1) = (unsafe { d.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None) }) else { return };
+    let mut times = Vec::new();
+    let base_d0 = private_bytes() as i64;
+    for m in &mods {
+        if let Ok((p, dt)) = make(m, 0, &[], c1) {
+            times.push(dt);
+            alive.push(p);
+        }
+    }
+    let d0_mem = private_bytes() as i64 - base_d0;
+    let n_alive = alive.len().max(1);
+    for p in alive.drain(..) {
+        unsafe { d.destroy_pipeline(p, None) };
+    }
+    let data = unsafe { d.get_pipeline_cache_data(c1) }.unwrap_or_default();
+    unsafe { d.destroy_pipeline_cache(c1, None) };
+    println!("D. through an empty cache (compiled, no capture flag): {}; its data {:.1} MiB; {:.2} MiB held a pipeline alive with the cache ({:.0} MiB)", stats(&mut times), mib(data.len() as i64), mib(d0_mem) / n_alive as f64, mib(d0_mem));
+    // (`--cross`: the cache's data, each pipeline's own (compiled again into a cache of its own)
+    // and each one's binaries saved for a later process.)
+    if let Some(dir) = &cross {
+        let _ = std::fs::create_dir_all(dir);
+        let _ = std::fs::write(dir.join("cache.bin"), &data);
+        let mut sizes = Vec::new();
+        let mut hit = Vec::new();
+        for (i, m) in mods.iter().enumerate() {
+            // (Its own cache, compiled into, read back after: what a store of each pipeline's
+            // cache data would keep.)
+            let Ok(own) = (unsafe { d.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None) }) else { continue };
+            if let Ok((p, dt)) = make(m, 0, &[], own) {
+                hit.push(dt);
+                unsafe { d.destroy_pipeline(p, None) };
+                if let Ok(pd) = unsafe { d.get_pipeline_cache_data(own) } {
+                    sizes.push(pd.len() as f64);
+                    let _ = std::fs::write(dir.join(format!("p{i:04}.bin")), &pd);
+                }
+            }
+            unsafe { d.destroy_pipeline_cache(own, None) };
+        }
+        sizes.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        if !sizes.is_empty() {
+            println!("   saved for another process: the cache's data, {} pipelines' own caches' data (median {:.0} KiB, max {:.0} KiB; compiled again: {}), and their binaries", sizes.len(), sizes[sizes.len() / 2] / 1024.0, sizes[sizes.len() - 1] / 1024.0, stats(&mut hit));
+        }
+        if let Some((k, v)) = shared.first() {
+            let mut b = vec![k.len() as u8];
+            b.extend_from_slice(k);
+            b.extend_from_slice(v);
+            let _ = std::fs::write(dir.join("shared.bin"), b);
+        }
+        for (i, pv) in parts.iter().enumerate() {
+            let Some(pv) = pv else { continue };
+            let mut b = Vec::new();
+            for part in pv {
+                match part {
+                    pbin::Part::Shared(k) => {
+                        b.push(1);
+                        b.push(k.len() as u8);
+                        b.extend_from_slice(k);
+                    }
+                    pbin::Part::Own(k, v) => {
+                        b.push(0);
+                        b.push(k.len() as u8);
+                        b.extend_from_slice(k);
+                        b.extend_from_slice(&(v.len() as u32).to_le_bytes());
+                        b.extend_from_slice(v);
+                    }
+                }
+            }
+            let _ = std::fs::write(dir.join(format!("b{i:04}.bin")), b);
+        }
+    }
+    let Ok(c2) = (unsafe { d.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default().initial_data(&data), None) }) else { return };
+    let base_d = private_bytes() as i64;
+    let mut times = Vec::new();
+    for m in &mods {
+        if let Ok((p, dt)) = make(m, 0, &[], c2) {
+            times.push(dt);
+            alive.push(p);
+        }
+    }
+    let d_mem = private_bytes() as i64 - base_d;
+    println!("   through a cache made from that data: {}; {:.2} MiB held a pipeline alive ({:.0} MiB for {})", stats(&mut times), mib(d_mem) / alive.len().max(1) as f64, mib(d_mem), alive.len());
+    for p in alive.drain(..) {
+        unsafe { d.destroy_pipeline(p, None) };
+    }
+    unsafe { d.destroy_pipeline_cache(c2, None) };
+    for (_, set0, layout) in &mods {
+        unsafe {
+            d.destroy_pipeline_layout(*layout, None);
+            d.destroy_descriptor_set_layout(*set0, None);
+        }
+    }
+    println!("pipe-bench done");
 }

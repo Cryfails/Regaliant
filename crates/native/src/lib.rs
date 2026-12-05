@@ -19,15 +19,22 @@
 //!   interpreter on synthetic memory.
 //! - [`exec`]: the executor's GPU side (N4 on N1): the mirror, the record
 //!   ring, uploads, dispatches and the CP's writes, fills and copies.
+//! - [`pbin`]: VK_KHR_pipeline_binary's structures and commands (the
+//!   driver's own cache turned off for the pipeline store; the store bench's
+//!   binaries).
+//! - [`store`]: the pipeline store, a file of the driver's cache data a
+//!   pipeline (NATIVE-DESIGN.md 9 step 3).
 
 pub mod capture;
 pub mod check;
 pub mod compile;
 pub mod exec;
 pub mod gpu;
+pub mod pbin;
 pub mod pm4;
 pub mod record;
 pub mod shaderlib;
+pub mod store;
 pub mod survey;
 
 /// The game's folder as this checkout names it (`local-data/game.txt`, the

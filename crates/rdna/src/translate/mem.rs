@@ -2916,9 +2916,9 @@ fn record_lod(tr: &mut T, ins: &Inst, image: Word, simg: Word, coord: Word, rdim
     }
     let Some(&(r, _)) = tr.plan.inst_res.get(&ins.pc) else { return Ok(()) };
     let u = tr.t.u32;
-    let f = tr.t.f32;
     let bt = tr.t.bool_;
-    let info = match tr.image_tables.get(&r).copied() {
+    let table = tr.image_tables.get(&r).copied();
+    let info = match table {
         Some(pc) => {
             let idx = table_index(tr, ins, pc)?;
             let base = tr.u(super::lod_info_offset(&tr.plan) + super::IMAGE_TABLE_LEN * super::table_slot(&tr.plan, r));
@@ -2928,6 +2928,29 @@ fn record_lod(tr: &mut T, ins: &Inst, image: Word, simg: Word, coord: Word, rdim
         }
         None => tr.res_info(r, 0)?,
     };
+    // (Outside a table the view's info word is uniform, read from the SGPR data's resource block:
+    // the LOD query and the count are guarded by its enabled bit, in uniform control flow, so a
+    // command whose texture counts nothing makes no query. It is the general module's form of the
+    // `LOD_OFF` variants, NATIVE-DESIGN.md 9 step 2. A table's entry, read at an index the code
+    // computes, keeps its query ahead of the guard.)
+    if table.is_none() {
+        let ken = tr.u(super::LOD_INFO_ENABLED);
+        let enabled = e(tr.b.u_greater_than_equal(bt, None, info, ken))?;
+        let mut how = Some(how);
+        return tr.guarded(enabled, &mut |tr| {
+            let how = how.take().ok_or_else(|| "record_lod: the guarded count made twice".to_string())?;
+            lod_count(tr, image, simg, coord, rdim, how, info, stats)
+        });
+    }
+    lod_count(tr, image, simg, coord, rdim, how, info, stats)
+}
+
+/// `record_lod`'s query and count of one sampling instruction (`info`: its view's info word).
+#[allow(clippy::too_many_arguments)]
+fn lod_count(tr: &mut T, image: Word, simg: Word, coord: Word, rdim: ImageDim, how: LodHow, info: Word, stats: Option<Word>) -> R<()> {
+    let u = tr.t.u32;
+    let f = tr.t.f32;
+    let bt = tr.t.bool_;
     // In uniform control flow (implicit derivatives).
     let rel = match how {
         LodHow::Implicit(bias) => {

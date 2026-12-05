@@ -1987,7 +1987,7 @@ struct Prebuild {
 }
 
 /// Who handed a pipeline to the workers (`Prebuild::began`).
-const BEGUN_BY: [&str; 3] = ["the look-ahead", "the queued work at a miss", "the preparation"];
+const BEGUN_BY: [&str; 4] = ["the look-ahead", "the queued work at a miss", "the preparation", "the background (a variant swapped in once made)"];
 
 /// The hitch census (NATIVE-DESIGN.md 9 step 1): the executor's wait of `waited` for a pipeline a
 /// worker builds, with when and by whom it was begun and its build's time.
@@ -1996,7 +1996,7 @@ fn note_pipe_wait(what: &str, waited: Duration, began: Option<(Instant, u8)>, bu
     let t0 = Instant::now().checked_sub(waited).unwrap_or_else(Instant::now);
     hitch::note_since(hitch::Kind::PipeWait, t0, || {
         let by = match began {
-            Some((at, b)) => format!("begun {:.0} ms before its use by {}", at.elapsed().saturating_sub(waited).as_secs_f64() * 1e3, BEGUN_BY[b as usize % 3]),
+            Some((at, b)) => format!("begun {:.0} ms before its use by {}", at.elapsed().saturating_sub(waited).as_secs_f64() * 1e3, BEGUN_BY[b as usize % BEGUN_BY.len()]),
             None => "begun by ?".to_string(),
         };
         format!("{what}: {by}, built in {:.0} ms on a worker", built.as_secs_f64() * 1e3)
@@ -2116,6 +2116,21 @@ fn prebuild_on() -> bool {
 /// `DS_NATIVE_MISS_AHEAD=0`: a pipeline missing at its use made alone on the executor's thread,
 /// the queued work's other missing ones each at its own use, as before 2026-12-05
 /// (`Run::miss_ahead`).
+/// `DS_NATIVE_GENERAL=0`: a dispatch's variant made or waited for at its first use, as before
+/// 2026-12-05. On (the default, NATIVE-DESIGN.md 9 step 2): its program's general form (typed
+/// buffers' formats decoded at run time, the LOD statistics switched by its views' own bit) is
+/// what a miss makes and what serves until the variant, made on a worker in the background, is
+/// done: a format or LOD use not met before costs a program met before no wait.
+fn general_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_GENERAL").ok().as_deref() != Some("0"))
+}
+
+/// A command's classes without its variant's entries (`LOD_OFF`, `FMT_TAG`): its general form's.
+fn general_classes(classes: &[(usize, rdna::translate::NumClass)]) -> Vec<(usize, rdna::translate::NumClass)> {
+    classes.iter().copied().filter(|&(r, _)| r != LOD_OFF && r & FMT_TAG == 0).collect()
+}
+
 fn miss_ahead_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_MISS_AHEAD").ok().as_deref() != Some("0"))
@@ -2964,7 +2979,7 @@ fn take_check() -> u64 {
 static FLIP_PARTS: AtomicU64 = AtomicU64::new(0);
 
 /// A flip op's timed parts (`Op::Flip`), and the rest after them.
-const FLIP_PART_NAMES: [&str; 9] = ["the frames' wait", "images given back", "the mirror's trim", "images filled", "the textures' changes", "compressed blocks", "the picture", "the pipeline cache's save", "the rest"];
+const FLIP_PART_NAMES: [&str; 11] = ["the frames' wait", "images given back", "the mirror's trim", "images filled", "the textures' changes", "compressed blocks", "the picture", "the pipeline cache's save", "the arms", "the private pages", "the rest"];
 
 /// `DS_NATIVE_WALK_LISTS=0`: the walk's old way, every command's image bases looked up and its
 /// pages and bases listed for the taint even when nothing is tainted, and each submission's op list
@@ -4065,6 +4080,21 @@ fn guest_send(dev: ash::Device, sem: ash::vk::Semaphore, v: u64, acts: Vec<Guest
                     // (Effects of 20 ms or more logged by kind, the first 40.)
                     let applied = ta.elapsed();
                     GUEST_APPLY_NS.fetch_add(applied.as_nanos() as u64, Ordering::Relaxed);
+                    // (The hitch census: a long wait for the GPU before the effects (50 ms or more)
+                    // and long effects (20 ms or more), the title's reads of GPU results behind
+                    // them: loading screens' frames of 0.5-0.8 s had the executor idle, its GPU
+                    // busy ~430 ms and these effects 150-400 ms, 2026-12-05.)
+                    {
+                        use crate::gpu::hitch;
+                        let end = hitch::now_us();
+                        let mid = end.saturating_sub(applied.as_micros() as u64);
+                        if waited >= Duration::from_millis(50) {
+                            hitch::note(hitch::Kind::GpuWait, mid.saturating_sub(waited.as_micros() as u64), mid, || format!("the guest thread's wait for the GPU to pass timeline value {v}"));
+                        }
+                        if applied >= Duration::from_millis(20) {
+                            hitch::note(hitch::Kind::Mirror, mid, end, || format!("the guest thread's effects of timeline value {v} (the GPU's results into guest memory)"));
+                        }
+                    }
                     if applied >= Duration::from_millis(20) {
                         static SLOW: AtomicU64 = AtomicU64::new(0);
                         if SLOW.fetch_add(1, Ordering::Relaxed) < 40 {
@@ -9381,6 +9411,10 @@ struct XStats {
     cs_inline: Duration,
     cs_inline_n: u64,
     cs_waits: u64,
+    /// Dispatches and draws served by their general form while their variant was made in the
+    /// background (`general_on`).
+    general_uses: u64,
+    general_uses_gfx: u64,
     gfx_waits: u64,
     /// `Run::miss_ahead`: its scans of the queued ops, the pipelines it started on the workers,
     /// and its time.
@@ -9494,7 +9528,7 @@ struct XStats {
     gath_owners: HashMap<u8, u64>,
     gath_owners_flip: u64,
     /// The flips' parts summed since the window's last report (`FLIP_PART_NAMES`), and the flips.
-    flip_parts: [Duration; 9],
+    flip_parts: [Duration; 11],
     flip_parts_n: u64,
     /// Armed windows (`arm_on`): looks passed over, windows armed, arms that failed, armed windows
     /// found no longer all armed (a CPU write or a disarm), windows disarmed at a switch-off, pages
@@ -9926,16 +9960,29 @@ impl Run {
                     }
                     let (key, vclasses, pclasses) = self.gfx_key_of(d);
                     let (vspec, pspec) = self.gfx_specs(d, &vclasses, &pclasses);
+                    // (Step 2: the pair's general form started first, its variant after it in the
+                    // background, `general_on`.)
+                    let general = self.gfx_general_of(d, &vclasses, &pclasses).map(|(gk, gv, gp)| (gk, self.gfx_specs(d, &gv, &gp)));
                     if self.prebuild.is_none() {
                         self.prebuild = Some(Prebuild::start(self.ex.pipe_factory()));
                     }
                     let pb = self.prebuild.as_mut().unwrap();
                     pb.seen_pairs.insert(pair);
                     pb.last_pair = pair;
-                    if !self.gfx.contains_key(&key) && pb.begin(PreKey::Gfx(key), 0) {
-                        let job = GfxJob { vs: d.vs.0, vspec, ps: d.ps.as_ref().map(|x| x.0).zip(pspec), desc: d.plan.desc };
-                        let _ = pb.tx.send((PreKey::Gfx(key), PreJob::Gfx(Box::new(job))));
+                    let (first, first_specs, later) = match general {
+                        Some((gk, gs)) => (gk, gs, Some((key, (vspec, pspec)))),
+                        None => (key, (vspec, pspec), None),
+                    };
+                    if !self.gfx.contains_key(&first) && pb.begin(PreKey::Gfx(first), 0) {
+                        let job = GfxJob { vs: d.vs.0, vspec: first_specs.0, ps: d.ps.as_ref().map(|x| x.0).zip(first_specs.1), desc: d.plan.desc };
+                        let _ = pb.tx.send((PreKey::Gfx(first), PreJob::Gfx(Box::new(job))));
                         self.stats.gfx_prebuilds += 1;
+                    }
+                    if let Some((k, (vs, ps))) = later {
+                        if !self.gfx.contains_key(&k) && pb.begin(PreKey::Gfx(k), 3) {
+                            let job = GfxJob { vs: d.vs.0, vspec: vs, ps: d.ps.as_ref().map(|x| x.0).zip(ps), desc: d.plan.desc };
+                            let _ = pb.tx_prep.send((PreKey::Gfx(k), PreJob::Gfx(Box::new(job))));
+                        }
                     }
                     continue;
                 }
@@ -9951,14 +9998,31 @@ impl Run {
                     let batched = small && runs_on() && self.batchable.contains(&pkey);
                     let key = (pkey.0, pkey.1, pkey.2, pkey.3, pkey.4, batched);
                     let spec = self.pipe_spec(d, &classes, batched);
+                    // (Step 2: the program's general form started first, its variant after it in the
+                    // background, `general_on`.)
+                    let gclasses = general_classes(&classes);
+                    let general = (general_on() && gclasses.len() < classes.len()).then(|| ((pkey.0, pkey.1, pkey.2, pkey.3, class_key(&gclasses), batched), self.pipe_spec(d, &gclasses, batched)));
                     if self.prebuild.is_none() {
                         self.prebuild = Some(Prebuild::start(self.ex.pipe_factory()));
                     }
                     let pb = self.prebuild.as_mut().unwrap();
                     pb.seen.insert(pid);
-                    if !self.pipes.contains_key(&key) && pb.begin(PreKey::Cs(key), 0) {
-                        let _ = pb.tx.send((PreKey::Cs(key), PreJob::Cs(d.prog, spec)));
-                        self.stats.prebuilds += 1;
+                    match general {
+                        Some((gkey, gspec)) => {
+                            if !self.pipes.contains_key(&gkey) && pb.begin(PreKey::Cs(gkey), 0) {
+                                let _ = pb.tx.send((PreKey::Cs(gkey), PreJob::Cs(d.prog, gspec)));
+                                self.stats.prebuilds += 1;
+                            }
+                            if !self.pipes.contains_key(&key) && pb.begin(PreKey::Cs(key), 3) {
+                                let _ = pb.tx_prep.send((PreKey::Cs(key), PreJob::Cs(d.prog, spec)));
+                            }
+                        }
+                        None => {
+                            if !self.pipes.contains_key(&key) && pb.begin(PreKey::Cs(key), 0) {
+                                let _ = pb.tx.send((PreKey::Cs(key), PreJob::Cs(d.prog, spec)));
+                                self.stats.prebuilds += 1;
+                            }
+                        }
                     }
                 }
             }
@@ -10354,10 +10418,12 @@ impl Run {
         }
         // (A shot: this picture read back as well.)
         if let Some((path, half)) = super::present::take_shot() {
+            let t = Instant::now();
             match self.img.picture_at(&mut self.ex, a) {
                 Some((width, height, bgra)) => super::present::write_shot(path, width, height, &bgra, half),
                 None => super::present::shot_dropped(),
             }
+            crate::gpu::hitch::note_since(crate::gpu::hitch::Kind::Present, t, || "a test's shot read back on the executor's thread (not the game's work)".to_string());
         }
         // (A slot is free once the window is done with its picture or a newer one: those are
         // taken only once their copies are done, so its own copy is.)
@@ -13260,7 +13326,7 @@ impl Run {
             Op::Flip(buffer, tag) => {
                 // (A flip op's parts timed: one over 50 ms logs them, `FLIP_PARTS`.)
                 let tf0 = Instant::now();
-                let mut tp = [Duration::ZERO; 8];
+                let mut tp = [Duration::ZERO; 10];
                 self.stats.subs_in_frame = 0;
                 self.flips += 1;
                 EXEC_FLIPS.store(self.flips, Ordering::Relaxed);
@@ -13306,8 +13372,14 @@ impl Run {
                     }
                     self.ab_phase = (g, self.flips, self.ex.stats.gpu_busy_ns, self.stats.busy);
                 }
+                // (The arms and the private pages timed apart: flip ops of 50-90 ms at loads and
+                // arrivals had their time in neither named part, 2026-12-05.)
+                let ta = Instant::now();
                 self.arm_flip();
+                tp[8] += ta.elapsed();
+                let ta = Instant::now();
                 self.private_flip();
+                tp[9] += ta.elapsed();
                 if self.flips % 600 == 0 && self.stats.arms > 0 {
                     let armed: u32 = looks().armed.iter().map(|w| w.load(Ordering::Relaxed).count_ones()).sum();
                     crate::info!("native exec: armed windows: {} armed now ({} MiB); so far {} looks passed over, {} windows armed, {} arms failed, {} armed windows looked at again (a CPU write or a disarm), {} disarmed (switch-offs and brakes), {} brakes, {} pages found written right after arming; {} labels put back over takes' copies", armed, (armed as u64) << (look_shift() + 12) >> 20, self.stats.looks_passed, self.stats.arms, self.stats.arm_fails, self.stats.arms_lost, self.stats.disarms, self.stats.arm_brakes, self.stats.arm_late_pages, self.stats.label_overlays);
@@ -13682,13 +13754,13 @@ impl Run {
                         let all: Duration = self.stats.flip_parts.iter().sum();
                         let s: Vec<String> = FLIP_PART_NAMES.iter().zip(self.stats.flip_parts.iter()).map(|(n, d)| format!("{n} {:.2}", d.as_secs_f64() * 1e3 / k)).collect();
                         crate::info!("native exec: window \"{n}\": a flip op's time over {k:.0} flips: {:.2} ms ({})", all.as_secs_f64() * 1e3 / k, s.join(", "));
-                        self.stats.flip_parts = [Duration::ZERO; 9];
+                        self.stats.flip_parts = [Duration::ZERO; 11];
                         self.stats.flip_parts_n = 0;
                     }
                     crate::info!("native exec: compute pipelines so far: {} made on the executor's thread, {} taken built ahead of {} started (building {:.0} ms in all wherever it ran; the dispatches waiting {:.0} ms for the ones built ahead)", self.stats.pipes.saturating_sub(self.stats.prebuilt), self.stats.prebuilt, self.stats.prebuilds, self.stats.compile.as_secs_f64() * 1e3, self.stats.prebuild_wait.as_secs_f64() * 1e3);
                     crate::info!("native exec: graphics pipelines so far: {} made at their draw on the executor's thread ({:.0} ms), {} taken built ahead of {} started (the draws waiting {:.0} ms for the ones built ahead)", self.stats.gfx_pipes.saturating_sub(self.stats.gfx_prebuilt), self.stats.gfx_inline.as_secs_f64() * 1e3, self.stats.gfx_prebuilt, self.stats.gfx_prebuilds, self.stats.gfx_prebuild_wait.as_secs_f64() * 1e3);
                     if self.stats.miss_scans > 0 {
-                        crate::info!("native exec: pipelines started on the workers at a miss so far: {} for the work queued then ({} scans, {:.1} ms)", self.stats.miss_started, self.stats.miss_scans, self.stats.miss_time.as_secs_f64() * 1e3);
+                        crate::info!("native exec: pipelines started on the workers at a miss so far: {} for the work queued then ({} scans, {:.1} ms); dispatches and draws served by a general form while their variant was made: {} and {}", self.stats.miss_started, self.stats.miss_scans, self.stats.miss_time.as_secs_f64() * 1e3, self.stats.general_uses, self.stats.general_uses_gfx);
                     }
                     if let Some(pb) = self.prebuild.as_ref().filter(|_| self.stats.prep_started > 0) {
                         let ready = pb.done.0.lock().keys().filter(|k| pb.prep_keys.contains(k)).count();
@@ -13704,6 +13776,12 @@ impl Run {
                     }
                     let (h, m, u, hm, mm) = ::native::exec::trcache::stats();
                     crate::info!("native exec: translations so far: {h} read from the cache ({hm:.0} ms), {m} translated and kept ({mm:.0} ms), {u} not kept");
+                    if let Some(s) = &self.ex.gpu.store {
+                        for n in s.take_notes() {
+                            crate::info!("native exec: {n}");
+                        }
+                        crate::info!("native exec: {}", s.status());
+                    }
                 } else if continuous() && !WINDOWS.load(Ordering::Relaxed) && (self.flips % 600 == 0 || self.last_rep.as_ref().is_none_or(|r| r.at.elapsed() >= Duration::from_secs(10))) {
                     self.report_time();
                 }
@@ -13761,7 +13839,7 @@ impl Run {
                 for (i, d) in tp.iter().enumerate() {
                     self.stats.flip_parts[i] += *d;
                 }
-                self.stats.flip_parts[8] += rest;
+                self.stats.flip_parts[10] += rest;
                 self.stats.flip_parts_n += 1;
                 if all >= Duration::from_millis(50) && FLIP_PARTS.fetch_add(1, Ordering::Relaxed) < 200 {
                     let named: Vec<String> = FLIP_PART_NAMES.iter().zip(tp.iter()).filter(|(_, d)| **d >= Duration::from_millis(1)).map(|(n, d)| format!("{n} {:.1}", d.as_secs_f64() * 1e3)).collect();
@@ -14068,6 +14146,8 @@ impl Run {
     fn miss_ahead(&mut self) {
         let t = Instant::now();
         let mut jobs: Vec<(u64, PreKey, PreJob)> = Vec::new();
+        // (Variants for the background, after the general forms: `general_on`.)
+        let mut background: Vec<(PreKey, PreJob)> = Vec::new();
         let mut marks: Vec<(u32, u64)> = Vec::new();
         {
             let claimed: HashSet<PreKey> = self.prebuild.as_ref().map(|p| p.claimed.lock().clone()).unwrap_or_default();
@@ -14092,6 +14172,21 @@ impl Run {
                                 continue;
                             }
                             let (key, vclasses, pclasses) = self.gfx_key_of(d);
+                            // (Step 2: the general form at the queued work's pace, the variant in the
+                            // background, `general_on`.)
+                            if let Some((gkey, gv, gp)) = self.gfx_general_of(d, &vclasses, &pclasses) {
+                                let gk = PreKey::Gfx(gkey);
+                                if !self.gfx.contains_key(&gkey) && !claimed.contains(&gk) && mine.insert(gk) {
+                                    let (vspec, pspec) = self.gfx_specs(d, &gv, &gp);
+                                    jobs.push((seq.unwrap_or(u64::MAX), gk, PreJob::Gfx(Box::new(GfxJob { vs: d.vs.0, vspec, ps: d.ps.as_ref().map(|x| x.0).zip(pspec), desc: d.plan.desc }))));
+                                }
+                                let k = PreKey::Gfx(key);
+                                if !self.gfx.contains_key(&key) && !claimed.contains(&k) && mine.insert(k) {
+                                    let (vspec, pspec) = self.gfx_specs(d, &vclasses, &pclasses);
+                                    background.push((k, PreJob::Gfx(Box::new(GfxJob { vs: d.vs.0, vspec, ps: d.ps.as_ref().map(|x| x.0).zip(pspec), desc: d.plan.desc }))));
+                                }
+                                continue;
+                            }
                             let k = PreKey::Gfx(key);
                             if self.gfx.contains_key(&key) || claimed.contains(&k) || !mine.insert(k) {
                                 continue;
@@ -14106,6 +14201,23 @@ impl Run {
                             let small = matches!(d.groups, Groups::Direct(g) if g[1] == 1 && g[2] == 1 && g[0] >= 1 && g[0] <= ::native::exec::RUN_SMALL) && d.cond.is_none() && runs_for(d.prog.hash);
                             let batched = small && runs_on() && self.batchable.contains(&pkey);
                             let key = (pkey.0, pkey.1, pkey.2, pkey.3, pkey.4, batched);
+                            // (Step 2: the general form at the queued work's pace, its variant in the
+                            // background, `general_on`.)
+                            let gclasses = general_classes(&classes);
+                            if general_on() && gclasses.len() < classes.len() {
+                                let gkey = (pkey.0, pkey.1, pkey.2, pkey.3, class_key(&gclasses), batched);
+                                let gk = PreKey::Cs(gkey);
+                                if !self.pipes.contains_key(&gkey) && !claimed.contains(&gk) && mine.insert(gk) {
+                                    let gspec = self.pipe_spec(d, &gclasses, batched);
+                                    jobs.push((seq.unwrap_or(u64::MAX), gk, PreJob::Cs(d.prog, gspec)));
+                                }
+                                let k = PreKey::Cs(key);
+                                if !self.pipes.contains_key(&key) && !claimed.contains(&k) && mine.insert(k) {
+                                    let spec = self.pipe_spec(d, &classes, batched);
+                                    background.push((k, PreJob::Cs(d.prog, spec)));
+                                }
+                                continue;
+                            }
                             let k = PreKey::Cs(key);
                             if self.pipes.contains_key(&key) || claimed.contains(&k) || !mine.insert(k) {
                                 continue;
@@ -14125,7 +14237,7 @@ impl Run {
             self.miss_scanned.insert(q, l);
         }
         self.stats.miss_scans += 1;
-        if !jobs.is_empty() {
+        if !jobs.is_empty() || !background.is_empty() {
             // (The nearest first: the workers take their jobs in the order sent.)
             jobs.sort_by_key(|j| j.0);
             if self.prebuild.is_none() {
@@ -14136,6 +14248,11 @@ impl Run {
                     if pb.begin(k, 1) {
                         let _ = pb.tx.send((k, job));
                         self.stats.miss_started += 1;
+                    }
+                }
+                for (k, job) in background {
+                    if pb.begin(k, 3) {
+                        let _ = pb.tx_prep.send((k, job));
                     }
                 }
             }
@@ -14197,6 +14314,22 @@ impl Run {
         let p = &d.plan;
         let parts = (class_key(&vclasses), class_key(&pclasses), d.vs.0.id, d.ps.as_ref().map(|x| x.0.id), p.desc, p.ps.clone(), p.vs_wave64, p.base_instance);
         (gfx_key_hash(&parts), vclasses, pclasses)
+    }
+
+    /// A draw's general form (`general_on`): its key and its stages' classes without their
+    /// variants' entries, when they hold any.
+    #[allow(clippy::type_complexity)]
+    fn gfx_general_of(&self, d: &DrawOp, vclasses: &[(usize, rdna::translate::NumClass)], pclasses: &[(usize, rdna::translate::NumClass)]) -> Option<(u64, Vec<(usize, rdna::translate::NumClass)>, Vec<(usize, rdna::translate::NumClass)>)> {
+        if !general_on() {
+            return None;
+        }
+        let (gv, gp) = (general_classes(vclasses), general_classes(pclasses));
+        if gv.len() == vclasses.len() && gp.len() == pclasses.len() {
+            return None;
+        }
+        let p = &d.plan;
+        let parts = (class_key(&gv), class_key(&gp), d.vs.0.id, d.ps.as_ref().map(|x| x.0.id), p.desc, p.ps.clone(), p.vs_wave64, p.base_instance);
+        Some((gfx_key_hash(&parts), gv, gp))
     }
 
     /// A draw's stages' specs for its graphics pipeline (`draw`; the look-ahead's, `take`).
@@ -14893,7 +15026,33 @@ impl Run {
             self.streak.1 = 0;
         }
         let batched = small && runs_on() && alone() && self.batchable.contains(&pkey);
-        let key = (pkey.0, pkey.1, pkey.2, pkey.3, pkey.4, batched);
+        let mut key = (pkey.0, pkey.1, pkey.2, pkey.3, pkey.4, batched);
+        // (Step 2, `general_on`: a variant not made yet and not done on a worker, its program's
+        // general form used meanwhile (made here at its miss if new), the variant begun in the
+        // background if no one began it, and taken at a later dispatch once done.)
+        if general_on() && !self.pipes.contains_key(&key) {
+            let gclasses = general_classes(&classes);
+            if gclasses.len() < classes.len() {
+                let k = PreKey::Cs(key);
+                let done = self.prebuild.as_ref().is_some_and(|p| p.done.0.lock().contains_key(&k));
+                if !done {
+                    if self.prebuild.is_none() && prebuild_on() {
+                        self.prebuild = Some(Prebuild::start(self.ex.pipe_factory()));
+                    }
+                    let spec = self.pipe_spec(&d, &classes, batched);
+                    if let Some(pb) = self.prebuild.as_mut() {
+                        if !pb.inflight.contains(&k) && pb.begin(k, 3) {
+                            let _ = pb.tx_prep.send((k, PreJob::Cs(d.prog, spec)));
+                        }
+                    }
+                    if self.prebuild.is_some() {
+                        key = (pkey.0, pkey.1, pkey.2, pkey.3, class_key(&gclasses), batched);
+                        classes = gclasses;
+                        self.stats.general_uses += 1;
+                    }
+                }
+            }
+        }
         if !self.pipes.contains_key(&key) {
             // (The queued work's other missing pipelines started on the workers first.)
             self.miss_note(PreKey::Cs(key));
@@ -15201,7 +15360,7 @@ impl Run {
         // the executor's thread in heavy views, run -025608, and a batch's draws share them.)
         let (vck, pck) = (class_key(&vclasses), class_key(&pclasses));
         let (vsp, psp) = (d.vs.0.id, d.ps.as_ref().map(|x| x.0.id));
-        let key = match &self.last_gfx_key {
+        let mut key = match &self.last_gfx_key {
             Some((l, k)) if l.0 == vck && l.1 == pck && l.2 == vsp && l.3 == psp && l.4 == p.desc && l.5 == p.ps && l.6 == p.vs_wave64 && l.7 == p.base_instance => *k,
             _ => {
                 let parts = (vck, pck, vsp, psp, p.desc, p.ps.clone(), p.vs_wave64, p.base_instance);
@@ -15210,6 +15369,33 @@ impl Run {
                 k
             }
         };
+        let (mut vclasses, mut pclasses) = (vclasses, pclasses);
+        // (Step 2, `general_on`: a variant not made yet and not done on a worker, the pair's general
+        // form used meanwhile (made here at its miss if new), the variant begun in the background
+        // if no one began it, and taken at a later draw once done.)
+        if !self.gfx.contains_key(&key) && prebuild_gfx_on() {
+            if let Some((gkey, gv, gp)) = self.gfx_general_of(&d, &vclasses, &pclasses) {
+                let k = PreKey::Gfx(key);
+                let done = self.prebuild.as_ref().is_some_and(|x| x.done.0.lock().contains_key(&k));
+                if !done {
+                    if self.prebuild.is_none() && prebuild_on() {
+                        self.prebuild = Some(Prebuild::start(self.ex.pipe_factory()));
+                    }
+                    let (vspec, pspec) = self.gfx_specs(&d, &vclasses, &pclasses);
+                    if let Some(pb) = self.prebuild.as_mut() {
+                        if !pb.inflight.contains(&k) && pb.begin(k, 3) {
+                            let job = GfxJob { vs: d.vs.0, vspec, ps: d.ps.as_ref().map(|x| x.0).zip(pspec), desc: d.plan.desc };
+                            let _ = pb.tx_prep.send((k, PreJob::Gfx(Box::new(job))));
+                        }
+                    }
+                    if self.prebuild.is_some() {
+                        key = gkey;
+                        (vclasses, pclasses) = (gv, gp);
+                        self.stats.general_uses_gfx += 1;
+                    }
+                }
+            }
+        }
         if !self.gfx.contains_key(&key) {
             // (Its image classes kept for the programs' empty slots, `image_classes`.)
             // (The queued work's other missing pipelines started on the workers first.)
@@ -16107,9 +16293,14 @@ fn run(rx: Receiver<Msg>) {
     while !super::own() && crate::gpu::vk::try_ctx().is_none() && t0.elapsed() < Duration::from_secs(120) {
         std::thread::sleep(Duration::from_millis(50));
     }
+    // (The pipeline store's device: the driver's own cache off for it where the driver lets it
+    // be, the store holding what it would, NATIVE-DESIGN.md 9 step 3.)
+    if crate::paths().root.is_some() {
+        ::native::store::set_device_for_store();
+    }
     let ex = match ::native::gpu::Gpu::new().and_then(|mut g| {
-        // (Its pipelines kept in a file in the checkout's local-data, never a player's folder: a
-        // new area's first checked frame made ~125 of them in 136 s after a driver update.)
+        // (Its pipelines kept in the checkout's local-data, never a player's folder: a new area's
+        // first checked frame made ~125 of them in 136 s after a driver update.)
         if crate::paths().root.is_some() {
             // (A file over `DS_NATIVE_PCACHE_MAX_MIB`, 512 by default, not read: the cache started
             // empty and the file replaced by this run's pipelines at its first save. At 2.06 GB it was
@@ -16119,8 +16310,24 @@ fn run(rx: Receiver<Msg>) {
             // (`DS_NATIVE_COLD=1`, a test: no file, every pipeline compiled, `gpu::cold`.)
             // (`DS_NATIVE_PCACHE=0`, a test: no file, the modules as usual, so the driver's own
             // cache alone serves what it holds.)
+            // (The pipeline store, NATIVE-DESIGN.md 9 step 3: a file a pipeline, made from it when
+            // needed, in the single cache file's place. `DS_NATIVE_STORE=0`: the file instead.)
+            let store_dir = crate::paths().cache.join("native-store");
+            let stored = ::native::store::device_for_store() && g.open_store(store_dir.clone(), ::native::store::budget());
+            if ::native::store::device_for_store() {
+                crate::info!(
+                    "native exec: the pipeline store {} ({}); the driver's own cache {} (pipeline binaries: {}); the driver asked whether a pipeline's data makes it: {}",
+                    if stored { "opened" } else { "NOT opened" },
+                    store_dir.display(),
+                    if g.pbin_internal_off { "off for the device" } else { "on" },
+                    g.pbin_said,
+                    g.cache_control
+                );
+            }
             let (n, over) = if ::native::gpu::cold().is_some() {
                 crate::info!("native exec: DS_NATIVE_COLD: every module unique to this boot, so every pipeline is compiled; the pipeline cache's file neither read nor written");
+                (0, false)
+            } else if stored {
                 (0, false)
             } else if std::env::var("DS_NATIVE_PCACHE").ok().as_deref() == Some("0") {
                 crate::info!("native exec: DS_NATIVE_PCACHE=0: the pipeline cache's file neither read nor written");

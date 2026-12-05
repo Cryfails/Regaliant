@@ -368,7 +368,35 @@ pub fn build_gfx(f: &super::PipeFactory, vh: u64, ph: u64, vs: (&[rdna::Inst], &
         .dynamic_state(&dy)
         .layout(layout)
         .push_next(&mut rendering)];
-    let r = unsafe { dev.create_graphics_pipelines(f.pcache, &info, None) };
+    let r = match &f.store {
+        Some(s) => {
+            // (Keyed by what the driver is given: the stages' code, the bindings, the fixed
+            // state; NATIVE-DESIGN.md 9 step 3.)
+            use std::hash::Hash;
+            let mut k = crate::store::Key::new(b"g1");
+            k.words(&vo.spirv);
+            match &po {
+                Some(p) => k.words(&p.spirv),
+                None => k.u64(0),
+            }
+            if d.rect {
+                k.u64(vo.param_mask as u64);
+                k.u64(po.as_ref().map_or(0, |p| p.in_mask) as u64);
+            }
+            for b in &bindings {
+                k.u64(b.binding as u64);
+                k.bytes(format!("{:?}", b.kind).as_bytes());
+            }
+            d.hash(&mut k);
+            s.make(dev, 'g', k.get(), &|cache, flags| {
+                let mut i = info[0];
+                i.flags = flags;
+                unsafe { dev.create_graphics_pipelines(cache, &[i], None) }.map(|v| v[0]).map_err(|(_, e)| e)
+            })
+            .map(|(p, _)| p)
+        }
+        None => unsafe { dev.create_graphics_pipelines(f.pcache, &info, None) }.map(|v| v[0]).map_err(|(_, e)| e),
+    };
     unsafe {
         dev.destroy_shader_module(vm, None);
         if let Some(m) = pm {
@@ -379,8 +407,8 @@ pub fn build_gfx(f: &super::PipeFactory, vh: u64, ph: u64, vs: (&[rdna::Inst], &
         }
     }
     match r {
-        Ok(v) => Ok(BuiltGfx { pipeline: v[0], layout, set_layout, bindings, made_in: t.elapsed(), translated_in, marked, heavy }),
-        Err((_, e)) => {
+        Ok(p) => Ok(BuiltGfx { pipeline: p, layout, set_layout, bindings, made_in: t.elapsed(), translated_in, marked, heavy }),
+        Err(e) => {
             destroy();
             Err(format!("graphics pipeline: {e:?}"))
         }

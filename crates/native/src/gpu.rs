@@ -92,6 +92,19 @@ pub struct Gpu {
     pub pqueue: Option<vk::Queue>,
     /// VK_EXT_memory_budget is enabled (`device_budget`, `host_budget`).
     pub memory_budget: bool,
+    /// VK_KHR_pipeline_binary with VK_KHR_maintenance5 for its capture flag (`DS_NATIVE_PBIN=1`,
+    /// where the device offers both): the pipeline store's binaries (NATIVE-DESIGN.md 9 step 3).
+    /// `DS_NATIVE_PBIN_INTERNAL=0`: the driver's own cache off for the device.
+    pub pbin: Option<std::sync::Arc<crate::pbin::Fns>>,
+    pub pbin_internal_off: bool,
+    /// The driver's answers about pipeline binaries (`pbin::supported`), for the log.
+    pub pbin_said: String,
+    /// `pipelineCreationCacheControl` enabled: the store asks the driver whether a pipeline's
+    /// data makes it (`store::Store::make`).
+    pub cache_control: bool,
+    /// The pipeline store (`open_store`), None without one (`DS_NATIVE_STORE=0`, cold boots,
+    /// tools): pipelines are then made through `pcache`.
+    pub store: Option<std::sync::Arc<crate::store::Store>>,
     /// The pipeline cache (`load_pipeline_cache`, kept in a file), null
     /// without one, and whether pipelines were made since it was saved.
     pub pcache: vk::PipelineCache,
@@ -633,7 +646,8 @@ impl Gpu {
             .draw_indirect_count(have12.draw_indirect_count == vk::TRUE)
             .scalar_block_layout(have12.scalar_block_layout == vk::TRUE)
             .sampler_mirror_clamp_to_edge(have12.sampler_mirror_clamp_to_edge == vk::TRUE);
-        let mut f13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true).synchronization2(true).maintenance4(have13.maintenance4 == vk::TRUE);
+        let cache_control = have13.pipeline_creation_cache_control == vk::TRUE;
+        let mut f13 = vk::PhysicalDeviceVulkan13Features::default().dynamic_rendering(true).synchronization2(true).maintenance4(have13.maintenance4 == vk::TRUE).pipeline_creation_cache_control(cache_control);
         // Optional extensions the modules may use.
         let exts = vkr(unsafe { instance.enumerate_device_extension_properties(pick) }, "device extensions")?;
         let has_ext = |n: &std::ffi::CStr| exts.iter().any(|e| e.extension_name_as_c_str().is_ok_and(|x| x == n));
@@ -716,6 +730,27 @@ impl Gpu {
             ext_names.push(ash::khr::shader_maximal_reconvergence::NAME.as_ptr());
         }
         let mut mr_f = vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR::default().shader_maximal_reconvergence(true);
+        // VK_KHR_pipeline_binary with VK_KHR_maintenance5 (its dependency, and the capture
+        // flag), where the device offers both: for the pipeline store's device (NATIVE-DESIGN.md
+        // 9 step 3, `store::device_for_store`) the driver's own cache off where the driver lets
+        // it be, the store holding what it would and each pipeline's data then making it alone
+        // (`DS_NATIVE_DRIVER_CACHE=1` leaves it on); with `DS_NATIVE_PBIN=1` the binaries'
+        // commands too (`native-gpu pipe-bench`; `DS_NATIVE_PBIN_INTERNAL=0` the driver's cache
+        // off there).
+        let has_m5 = has_ext(ash::khr::maintenance5::NAME);
+        let bins_asked = std::env::var("DS_NATIVE_PBIN").ok().as_deref() == Some("1");
+        let for_store = crate::store::device_for_store();
+        let (pb_ok, pbin_said) = if bins_asked || for_store { unsafe { crate::pbin::supported(&instance, pick) } } else { (false, "not asked for (DS_NATIVE_PBIN, no store)".to_string()) };
+        let want_pbin = pb_ok && has_m5;
+        let pb_control = want_pbin && unsafe { crate::pbin::internal_cache_control(&instance, pick) };
+        let pbin_internal_off = pb_control && if bins_asked { std::env::var("DS_NATIVE_PBIN_INTERNAL").ok().as_deref() == Some("0") } else { std::env::var("DS_NATIVE_DRIVER_CACHE").ok().as_deref() != Some("1") };
+        if want_pbin {
+            ext_names.push(ash::khr::maintenance5::NAME.as_ptr());
+            ext_names.push(crate::pbin::NAME.as_ptr());
+        }
+        let mut m5 = vk::PhysicalDeviceMaintenance5FeaturesKHR::default().maintenance5(true);
+        let mut pb_feat = crate::pbin::Features { s_type: crate::pbin::ST_FEATURES, p_next: std::ptr::null_mut(), pipeline_binaries: 1 };
+        let mut pb_cache = crate::pbin::CacheControl { s_type: crate::pbin::ST_CACHE_CONTROL, p_next: std::ptr::null(), disable_internal_cache: 1 };
         let mut ucf_f = vk::PhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR::default().shader_subgroup_uniform_control_flow(true);
         let import_align = {
             let mut hp = vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
@@ -760,7 +795,18 @@ impl Gpu {
         if want_mr {
             dinfo = dinfo.push_next(&mut mr_f).push_next(&mut ucf_f);
         }
+        if want_pbin {
+            dinfo = dinfo.push_next(&mut m5);
+            // (The extension's own structures, chained by hand.)
+            pb_feat.p_next = dinfo.p_next as *mut std::ffi::c_void;
+            dinfo.p_next = &pb_feat as *const crate::pbin::Features as *const std::ffi::c_void;
+            if pbin_internal_off {
+                pb_cache.p_next = dinfo.p_next;
+                dinfo.p_next = &pb_cache as *const crate::pbin::CacheControl as *const std::ffi::c_void;
+            }
+        }
         let device = vkr(unsafe { instance.create_device(pick, &dinfo, None) }, "device")?;
+        let pbin = if want_pbin && bins_asked { unsafe { crate::pbin::Fns::load(&instance, pick, device.handle()) }.map(std::sync::Arc::new) } else { None };
         let cond = want_cond.then(|| ash::ext::conditional_rendering::Device::new(&instance, &device));
         let fault = want_fault.then(|| ash::ext::device_fault::Device::new(&instance, &device));
         let ckpt = want_ckpt.then(|| ash::nv::device_diagnostic_checkpoints::Device::new(&instance, &device));
@@ -795,7 +841,7 @@ impl Gpu {
         let layouts = [heap_layout];
         let heap_set = vkr(unsafe { device.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(heap_pool).set_layouts(&layouts)) }, "heap set")?[0];
         let cmd_pool = vkr(unsafe { device.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(family).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None) }, "command pool")?;
-        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, cqueue, jqueue, share_families, name, subgroup_size, sparse: sparse_ok, sparse_strict: sparse_ok && props.sparse_properties.residency_non_resident_strict == vk::TRUE, partitioned: want_part, ext_host, import_align, max_reconv: want_mr, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt, marker, sampler_aniso: base.sampler_anisotropy == vk::TRUE, mirror_clamp: have12.sampler_mirror_clamp_to_edge == vk::TRUE, ext_mem, device_uuid, pcache: vk::PipelineCache::null(), pcache_path: None, pcache_dirty: std::sync::atomic::AtomicBool::new(false), pcache_saver: std::sync::Mutex::new(None), surface_i, win32_i, swapchain_d, pqueue, memory_budget })
+        Ok(Gpu { _entry: entry, instance, pdev: pick, device, queue, family, cqueue, jqueue, share_families, name, subgroup_size, sparse: sparse_ok, sparse_strict: sparse_ok && props.sparse_properties.residency_non_resident_strict == vk::TRUE, partitioned: want_part, ext_host, import_align, max_reconv: want_mr, mem, heap_layout, heap_pool, heap_set, cmd_pool, cond, fault, ckpt, marker, sampler_aniso: base.sampler_anisotropy == vk::TRUE, mirror_clamp: have12.sampler_mirror_clamp_to_edge == vk::TRUE, ext_mem, device_uuid, pcache: vk::PipelineCache::null(), pcache_path: None, pcache_dirty: std::sync::atomic::AtomicBool::new(false), pcache_saver: std::sync::Mutex::new(None), surface_i, win32_i, swapchain_d, pqueue, memory_budget, pbin, pbin_internal_off, pbin_said, cache_control, store: None })
     }
 
     /// The video memory budget's probe, for another thread (`Budget`).
@@ -952,20 +998,36 @@ impl Gpu {
         Ok((pool, set))
     }
 
-    /// A compute pipeline from a native module, and the driver's time to make it.
+    /// A compute pipeline from a native module, and the driver's time to make it (through the
+    /// store when there is one, keyed by the code alone: the executor's own pipelines, each
+    /// code with its one layout).
     pub fn compute_pipeline(&self, spirv: &[u32], layout: vk::PipelineLayout) -> Result<(vk::Pipeline, std::time::Duration), String> {
         let spirv = compute_code(self.max_reconv, spirv);
         let sm = vkr(unsafe { self.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&spirv), None) }, "shader module")?;
         let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(sm).name(c"main");
         let info = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)];
         let t = std::time::Instant::now();
-        let r = unsafe { self.device.create_compute_pipelines(self.pcache, &info, None) };
-        self.pcache_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+        let r = match &self.store {
+            Some(s) => {
+                let mut k = crate::store::Key::new(b"i1");
+                k.words(&spirv);
+                s.make(&self.device, 'i', k.get(), &|cache, flags| {
+                    let mut i = info[0];
+                    i.flags = flags;
+                    unsafe { self.device.create_compute_pipelines(cache, &[i], None) }.map(|v| v[0]).map_err(|(_, e)| e)
+                })
+                .map(|(p, _)| p)
+            }
+            None => {
+                self.pcache_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+                unsafe { self.device.create_compute_pipelines(self.pcache, &info, None) }.map(|v| v[0]).map_err(|(_, e)| e)
+            }
+        };
         let dt = t.elapsed();
         unsafe { self.device.destroy_shader_module(sm, None) };
         match r {
-            Ok(v) => Ok((v[0], dt)),
-            Err((_, e)) => Err(format!("compute pipeline: {e:?}")),
+            Ok(p) => Ok((p, dt)),
+            Err(e) => Err(format!("compute pipeline: {e:?}")),
         }
     }
 
@@ -1253,6 +1315,13 @@ impl Gpu {
         self.pcache_path = Some(path);
         self.pcache_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         (0, true)
+    }
+
+    /// The pipeline store in `dir` (`store::Store`), the pipelines made from then on through it;
+    /// false when it could not be opened.
+    pub fn open_store(&mut self, dir: std::path::PathBuf, budget: u64) -> bool {
+        self.store = crate::store::Store::open(dir, self.cache_control, false, budget);
+        self.store.is_some()
     }
 
     /// The pipeline cache written to its file when pipelines were made since

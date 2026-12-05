@@ -110,17 +110,39 @@ pub fn sync_summary() -> String {
 }
 
 /// Register file of one queue.
-#[derive(Clone)]
 pub struct Regs {
     pub ctx: Vec<u32>,
     pub sh: Vec<u32>,
     pub uc: Vec<u32>,
+    track_validity: bool,
     valid: [Vec<u64>; 3],
+}
+
+impl Clone for Regs {
+    fn clone(&self) -> Self {
+        self.snapshot(self.ctx.len(), self.sh.len(), self.uc.len())
+    }
 }
 
 impl Regs {
     fn new() -> Regs {
-        Regs { ctx: vec![0; CTX_DWORDS], sh: vec![0; SH_DWORDS], uc: vec![0; UC_DWORDS], valid: Default::default() }
+        Regs {
+            ctx: vec![0; CTX_DWORDS],
+            sh: vec![0; SH_DWORDS],
+            uc: vec![0; UC_DWORDS],
+            track_validity: super::native_pass::requested_at_boot(),
+            valid: Default::default(),
+        }
+    }
+
+    fn snapshot(&self, ctx: usize, sh: usize, uc: usize) -> Self {
+        Self {
+            ctx: self.ctx[..ctx].to_vec(),
+            sh: self.sh[..sh].to_vec(),
+            uc: self.uc[..uc].to_vec(),
+            track_validity: self.track_validity,
+            valid: if self.track_validity { self.valid.clone() } else { Default::default() },
+        }
     }
 
     fn values_mut(&mut self, space: Space) -> &mut Vec<u32> {
@@ -145,15 +167,23 @@ impl Regs {
     }
 
     fn save_context(&self) -> ContextState {
-        ContextState { words: self.ctx.clone(), valid: self.valid[Space::Ctx as usize].clone() }
+        ContextState {
+            words: self.ctx.clone(),
+            valid: if self.track_validity { self.valid[Space::Ctx as usize].clone() } else { Vec::new() },
+        }
     }
 
     fn restore_context(&mut self, saved: ContextState) {
         self.ctx = saved.words;
-        self.valid[Space::Ctx as usize] = saved.valid;
+        if self.track_validity {
+            self.valid[Space::Ctx as usize] = saved.valid;
+        }
     }
 
     fn reset_context_validity(&mut self) {
+        if !self.track_validity {
+            return;
+        }
         self.valid[Space::Ctx as usize].clear();
         for def in crate::hle::libs::agc_defaults::PUBLIC.iter().chain(crate::hle::libs::agc_defaults::INTERNAL) {
             if matches!(def.table(), 0 | 3) {
@@ -167,10 +197,18 @@ impl Regs {
     }
 }
 
-#[derive(Clone)]
 pub struct ContextState {
     words: Vec<u32>,
     valid: Vec<u64>,
+}
+
+impl Clone for ContextState {
+    fn clone(&self) -> Self {
+        Self {
+            words: self.words.clone(),
+            valid: if self.valid.is_empty() { Vec::new() } else { self.valid.clone() },
+        }
+    }
 }
 
 /// The highest register index written so far plus one, per space (context,
@@ -255,12 +293,21 @@ fn put_regs(regs: &mut Regs, space: Space, cap: usize, first: usize, f: &Fetched
             }
         }
     }
-    regs.mark_written(space, first, end);
+    if regs.track_validity {
+        regs.mark_written(space, first, end);
+    }
     note_high(space, end - 1);
 }
 
 /// Writes register `i` of a snapshot (growing it), notes the index.
+#[inline]
 fn put_reg(regs: &mut Regs, space: Space, cap: usize, i: usize, val: u32) {
+    put_reg_with_witness::<true>(regs, space, cap, i, val);
+}
+
+// Indirect draws predict SH values from memory. Those writes invalidate any prior witness.
+#[inline]
+fn put_reg_with_witness<const WITNESSED: bool>(regs: &mut Regs, space: Space, cap: usize, i: usize, val: u32) {
     if i >= cap {
         return;
     }
@@ -269,7 +316,12 @@ fn put_reg(regs: &mut Regs, space: Space, cap: usize, i: usize, val: u32) {
         v.resize(i + 1, 0);
     }
     v[i] = val;
-    regs.mark_written(space, i, i + 1);
+    if regs.track_validity {
+        regs.mark_written(space, i, i + 1);
+        if !WITNESSED {
+            regs.forget(space, i as u32);
+        }
+    }
     note_high(space, i);
 }
 
@@ -4070,7 +4122,7 @@ impl Cp {
     pub fn chunk_state(&self) -> ChunkState {
         let (c, s, u) = if super::tune::lean_regs() { (high(Space::Ctx, CTX_DWORDS), high(Space::Sh, SH_DWORDS), high(Space::Uc, UC_DWORDS)) } else { (CTX_DWORDS, SH_DWORDS, UC_DWORDS) };
         ChunkState {
-            regs: Regs { ctx: self.regs.ctx[..c].to_vec(), sh: self.regs.sh[..s].to_vec(), uc: self.regs.uc[..u].to_vec(), valid: self.regs.valid.clone() },
+            regs: self.regs.snapshot(c, s, u),
             index_base: self.index_base,
             index_count: self.index_count,
             num_instances: self.num_instances,
@@ -4088,7 +4140,9 @@ impl Cp {
         copy_prefix(&mut self.regs.ctx, &s.regs.ctx, high(Space::Ctx, CTX_DWORDS));
         copy_prefix(&mut self.regs.sh, &s.regs.sh, high(Space::Sh, SH_DWORDS));
         copy_prefix(&mut self.regs.uc, &s.regs.uc, high(Space::Uc, UC_DWORDS));
-        self.regs.valid.clone_from(&s.regs.valid);
+        if self.regs.track_validity {
+            self.regs.valid.clone_from(&s.regs.valid);
+        }
         self.index_base = s.index_base;
         self.index_count = s.index_count;
         self.num_instances = s.num_instances;
@@ -5584,12 +5638,10 @@ impl Cp {
                     crate::hle::libs::agc::instance_offset_slot(super::shaders::ngg_addr_of(&r)).map_or(0, |s| 0x8C + s)
                 };
                 if vtx_loc != 0 {
-                    put_reg(&mut st.regs, Space::Sh, SH_DWORDS, vtx_loc as usize, bv);
-                    st.regs.forget(Space::Sh, vtx_loc);
+                    put_reg_with_witness::<false>(&mut st.regs, Space::Sh, SH_DWORDS, vtx_loc as usize, bv);
                 }
                 if inst_loc != 0 {
-                    put_reg(&mut st.regs, Space::Sh, SH_DWORDS, inst_loc as usize, si);
-                    st.regs.forget(Space::Sh, inst_loc);
+                    put_reg_with_witness::<false>(&mut st.regs, Space::Sh, SH_DWORDS, inst_loc as usize, si);
                 }
             }
             op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI => {
@@ -5605,8 +5657,7 @@ impl Cp {
                 if WALK_IND.with(|c| c.get()) && ind_eligible(st, opcode, p) {
                     // (The card reads the records: only the draw id is known, the last one.)
                     if id_enable && id_loc != 0 && p(3) & (1 << 30) == 0 && p(4) > 0 {
-                        put_reg(&mut st.regs, Space::Sh, SH_DWORDS, id_loc as usize, p(4) - 1);
-                        st.regs.forget(Space::Sh, id_loc);
+                        put_reg_with_witness::<false>(&mut st.regs, Space::Sh, SH_DWORDS, id_loc as usize, p(4) - 1);
                     }
                     return;
                 }
@@ -5635,16 +5686,13 @@ impl Cp {
                     crate::hle::libs::agc::instance_offset_slot(super::shaders::ngg_addr_of(&r)).map_or(0, |s| 0x8C + s)
                 };
                 if vtx_loc != 0 {
-                    put_reg(&mut st.regs, Space::Sh, SH_DWORDS, vtx_loc as usize, bv);
-                    st.regs.forget(Space::Sh, vtx_loc);
+                    put_reg_with_witness::<false>(&mut st.regs, Space::Sh, SH_DWORDS, vtx_loc as usize, bv);
                 }
                 if inst_loc != 0 {
-                    put_reg(&mut st.regs, Space::Sh, SH_DWORDS, inst_loc as usize, si);
-                    st.regs.forget(Space::Sh, inst_loc);
+                    put_reg_with_witness::<false>(&mut st.regs, Space::Sh, SH_DWORDS, inst_loc as usize, si);
                 }
                 if id_enable && id_loc != 0 {
-                    put_reg(&mut st.regs, Space::Sh, SH_DWORDS, id_loc as usize, i);
-                    st.regs.forget(Space::Sh, id_loc);
+                    put_reg_with_witness::<false>(&mut st.regs, Space::Sh, SH_DWORDS, id_loc as usize, i);
                 }
             }
             _ => {}
@@ -9633,7 +9681,9 @@ impl Cp {
                 self.ps_dirty = true;
             }
             v[index as usize] = value;
-            self.regs.mark_written(space, index as usize, index as usize + 1);
+            if self.regs.track_validity {
+                self.regs.mark_written(space, index as usize, index as usize + 1);
+            }
             note_high(space, index as usize);
         }
     }
@@ -12295,7 +12345,9 @@ impl Cp {
             },
             pop::ACB_RESET => {
                 self.regs.sh.fill(0);
-                self.regs.mark_written(Space::Sh, 0, SH_DWORDS);
+                if self.regs.track_validity {
+                    self.regs.mark_written(Space::Sh, 0, SH_DWORDS);
+                }
             }
             pop::PUSH_MARKER | pop::SET_MARKER => {
                 let mut bytes = Vec::new();
@@ -14581,8 +14633,43 @@ mod tests {
     }
 
     #[test]
+    fn c2w35_unprepared_has_no_register_validity() {
+        use crate::gpu::native_pass::direct::part::StateWord;
+
+        let mut cp = Cp::new("c2w35-unprepared", false);
+        assert_eq!(cp.regs.track_validity, crate::gpu::native_pass::requested_at_boot());
+        cp.regs.track_validity = false;
+        cp.private(pop::ACB_RESET, 0, 0, &|_| 0);
+        cp.set_reg(Space::Ctx, 0x1000, 5);
+        put_reg(&mut cp.regs, Space::Sh, SH_DWORDS, 65, 4);
+        put_reg_with_witness::<false>(&mut cp.regs, Space::Sh, SH_DWORDS, 65, 7);
+        let fetch = Fetched { base: 0x1000, words: vec![0, 3], live: false, checked: true, fence_epoch: None };
+        put_regs(&mut cp.regs, Space::Uc, UC_DWORDS, 127, &fetch, 0x1000, 2);
+        assert_eq!(cp.reg(Space::Sh, 65), 7);
+        assert_eq!(cp.reg(Space::Uc, 128), 3);
+
+        let saved = cp.regs.save_context();
+        assert!(saved.valid.is_empty());
+        assert_eq!(saved.valid.capacity(), 0);
+        cp.clear_context();
+        assert!(cp.regs.valid.iter().all(|bits| bits.is_empty() && bits.capacity() == 0));
+        cp.regs.restore_context(saved);
+        assert_eq!(cp.reg(Space::Ctx, 0x1000), 5);
+        let snapshot = cp.chunk_state();
+        cp.set_chunk_state(&snapshot);
+        for regs in [&cp.regs, &snapshot.regs] {
+            assert!(regs.valid.iter().all(|bits| bits.is_empty() && bits.capacity() == 0));
+        }
+
+        for (space, index) in [(Space::Ctx, 0x1000), (Space::Sh, 65), (Space::Uc, 128), (Space::Sh, 64)] {
+            assert_eq!(C3Port::checked_state_word(&mut cp, 0, StateWord::Register(space, index)), None);
+        }
+    }
+
+    #[test]
     fn c2w35_witness_distinguishes_padding_and_written_zero() {
         let mut cp = Cp::new("c2w35-validity", false);
+        cp.regs.track_validity = true;
         assert_eq!(cp.reg(Space::Sh, 65), 0);
         assert_eq!(cp.checked_reg(Space::Sh, 65), None);
         cp.set_reg(Space::Sh, 65, 0);
@@ -14598,6 +14685,10 @@ mod tests {
         assert_eq!(cp.checked_reg(Space::Sh, 127), Some(0));
         assert_eq!(cp.checked_reg(Space::Sh, 128), Some(3));
 
+        put_reg_with_witness::<false>(&mut cp.regs, Space::Sh, SH_DWORDS, 128, 6);
+        assert_eq!(cp.reg(Space::Sh, 128), 6);
+        assert_eq!(cp.checked_reg(Space::Sh, 128), None);
+
         cp.set_reg(Space::Ctx, 0x1000, 5);
         let saved = cp.regs.save_context();
         cp.clear_context();
@@ -14611,9 +14702,9 @@ mod tests {
         // A SET_*_REG payload at 0x1000 (fetched): registers 3.. get 10, 11,
         // 12; a range past the file's end stops at it.
         let f = Fetched { base: 0x1000, words: vec![10, 11, 12, 13, 14], live: false, checked: false, fence_epoch: None };
-        let mut a = Regs { ctx: vec![7; 2], ..Regs::new() };
+        let mut a = Regs { ctx: vec![7; 2], track_validity: true, ..Regs::new() };
         put_regs(&mut a, Space::Ctx, 64, 3, &f, 0x1000, 3);
-        let mut b = Regs { ctx: vec![7; 2], ..Regs::new() };
+        let mut b = Regs { ctx: vec![7; 2], track_validity: true, ..Regs::new() };
         for j in 0..3 {
             put_reg(&mut b, Space::Ctx, 64, 3 + j, 10 + j as u32);
         }

@@ -32,6 +32,14 @@ pub(crate) struct Targets {
 impl Targets {
     pub(crate) fn complete(&self) -> bool { self.facts.iter().all(Option::is_some) }
 
+    /// Every fact proven: `None`, except the given ranges.
+    #[cfg(test)]
+    pub(super) fn fixture(ranges: &[(TargetKind, Range<u64>)]) -> Self {
+        let mut facts = [const { Some(TargetFact::None) }; TargetKind::ALL.len()];
+        for (kind, range) in ranges { facts[*kind as usize] = Some(TargetFact::Ranges(range.clone())); }
+        Self { facts, preserves_streamout_disable: true }
+    }
+
     pub(super) fn fact(&self, kind: TargetKind) -> Option<&TargetFact> { self.facts[kind as usize].as_ref() }
 
     pub(super) fn require_complete(&self) -> Result<(), TargetRefusal> {

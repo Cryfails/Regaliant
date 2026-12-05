@@ -196,6 +196,25 @@ pub(in crate::gpu::native_pass) struct Lowered {
     pub writes: Option<PairWrites>,
 }
 
+impl Lowered {
+    /// The six 7B masks for the issued VS and optional PS. Other stages are
+    /// excluded by the caller's sealed stage proof.
+    pub fn binding_write_masks(&self) -> Option<[u64; WRITE_STAGES]> {
+        let mut masks = [0; WRITE_STAGES];
+        masks[WRITE_STAGE_VERTEX] = self.vertex.bound_slots?;
+        if let Some((pixel, _)) = &self.pixel {
+            masks[WRITE_STAGE_PIXEL] = pixel.bound_slots?;
+        }
+        Some(masks)
+    }
+
+    /// Unlike no_address_stores, this also excludes buffer and image stores.
+    pub fn scans_prove_no_memory_stores(&self) -> bool {
+        let proven = |stage: &LoweredStage| stage.stores.is_some_and(|stores| !stores.any_store());
+        proven(&self.vertex) && self.pixel.as_ref().is_none_or(|(pixel, _)| proven(pixel))
+    }
+}
+
 /// What the seal's walk keeps of a stage's root guard (`packet.rs` `Guard`): `Consumed` only when
 /// the stage is enabled and its user data holds the root pair.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

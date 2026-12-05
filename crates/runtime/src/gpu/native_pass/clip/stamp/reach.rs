@@ -93,6 +93,16 @@ impl DrawKey {
 }
 
 
+/// Why a source has no facts for a key.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu) enum FillRefusal {
+    /// No confirmed record for the key and epoch (`shader_write_unknown`).
+    Unknown,
+    /// The draw's shaders write through a binding whose range is not proven (`binding_range_unproven`).
+    BindingRange,
+}
+
 /// The facts a later P3a merge fills. Called on command-processor threads.
 pub(in crate::gpu) trait WriteFacts: Send + Sync {
     /// The current generation of the source's records, readable without taking a lock.
@@ -100,6 +110,11 @@ pub(in crate::gpu) trait WriteFacts: Send + Sync {
     /// Fills `out` (already cleared) with the writes of the execution of a draw or dispatch that `key` names, as
     /// sealed and bound in its submission in `epoch`. False: no facts for that key and epoch.
     fn fill(&self, key: &DrawKey, epoch: u64, out: &mut DrawWrites) -> bool;
+    /// `fill`, naming the refusal. A source that cannot tell a binding range from an unknown key keeps this default.
+    #[allow(dead_code)]
+    fn fill_checked(&self, key: &DrawKey, epoch: u64, out: &mut DrawWrites) -> Result<(), FillRefusal> {
+        if self.fill(key, epoch, out) { Ok(()) } else { Err(FillRefusal::Unknown) }
+    }
     /// The newest submission sequence of `queue` whose GPU work is proven complete (0: none is).
     fn complete_through(&self, queue: u32) -> u64;
 }

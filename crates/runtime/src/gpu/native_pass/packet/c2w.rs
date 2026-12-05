@@ -23,6 +23,14 @@ mod loadop;
 #[path = "depth_pass.rs"] pub(in crate::gpu) mod depth_pass;
 mod prepare;
 pub(crate) mod targets;
+mod writes;
+
+/// The provider for a KM window owned by the caller. 7B pins it at ordered apply.
+pub(super) fn write_facts(
+    epoch: u64, map: &Arc<keymap::KeyMap<KeyMapRecord>>,
+) -> Option<Arc<dyn clip::stamp::reach::WriteFacts>> {
+    writes::provider(super::super::requested_at_boot(), epoch, map)
+}
 
 pub(super) struct Part<'a> {
     pub(super) tag: Tag,
@@ -583,25 +591,29 @@ fn seal_facts(part: &Part<'_>, seal: &SealNeed, ordinal: usize, src: &Source) ->
     facts_with(seal, part.view.run_ordinal(member) as u32, run.instance.ok(), src)
 }
 
-/// The sealed run's B004 write bits in vertex and pixel order. Both stages must prove no address stores.
-/// An absent pixel stage is already accounted for in the pair's write facts. If this returns None, 7B's fill must return false.
-#[allow(dead_code)] // 7B's `WriteFacts` answers from it (step W).
-pub(super) fn pair_write_bits(seal: &SealNeed, run: u32) -> Option<[u64; 2]> {
-    pair_write_bits_with(seal, run, store_client::plan::pair_writes)
+/// KM calls this for each issued family-1 draw before it can build an issue
+/// attempt. Only the checked family, sealed pair, and native lowering supply
+/// write evidence. KM still checks the exact issue and accepted disposition.
+#[allow(dead_code)] // KM owns the live ticket and issue wiring.
+pub(super) fn seal_write_issue(
+    epoch: u64, key: clip::stamp::reach::DrawKey, family: Family, pair: store_client::SealedPair,
+    stages: u8, bindings: keymap::BindingsProof, targets: TargetsFact,
+) -> Result<keymap::SealedIssue<TargetsFact>, &'static str> {
+    let armed = super::super::requested_at_boot() && keymap::armed() && clip::stamp::epoch() == epoch;
+    prove_issue_bindings(armed, family, pair, store_client::plan::lowered).map_err(writes::Refusal::name)?;
+    if !targets.complete() { return Err(keymap::KmRefusal::IssueFactsUnproven.name()); }
+    keymap::SealedIssue::from_seal(epoch, key, pair, stages, bindings, targets).map_err(keymap::KmRefusal::name)
 }
 
-fn pair_write_bits_with(seal: &SealNeed, run: u32, pair_writes: impl FnOnce(u16) -> Option<lowering::PairWrites>) -> Option<[u64; 2]> {
-    seal.status.ok()?;
-    if run >= seal.runs { return None; }
-    let segment = segment_of(&seal.segments, run)?;
-    let writes = pair_writes(segment.pair.handle)?;
-    if !writes.draw_no_address_stores() { return None; }
-    Some([writes.write_bits[lowering::WRITE_STAGE_VERTEX], writes.write_bits[lowering::WRITE_STAGE_PIXEL]])
+fn prove_issue_bindings(
+    armed: bool, family: Family, pair: store_client::SealedPair,
+    lowered: impl FnOnce(u16) -> Option<Result<&'static lowering::Lowered, Refusal>>,
+) -> Result<(), writes::Refusal> {
+    let unknown = writes::Refusal::ShaderWriteUnknown;
+    if !armed || !family.fits() { return Err(unknown); }
+    let lowered = lowered(pair.handle).and_then(Result::ok).ok_or(unknown)?;
+    writes::empty_bindings(pair, lowered).map(|_| ())
 }
-
-/// 7B's keys P3b answers at all: depth 0 only. A compute dispatch is never a sealed member, so it never matches.
-#[allow(dead_code)] // 7B's `WriteFacts` asks it (step W).
-pub(super) fn key_answerable(depth: u8) -> bool { depth == 0 }
 
 /// The mapping of the walk's private `Guard` to the lowering's `RootGuard`.
 fn root_guard(guard: Guard) -> lowering::RootGuard {
@@ -5010,35 +5022,20 @@ mod tests {
     }
 
     #[test]
-    fn pair_write_bits_read_b004_write_facts_and_key_answerable_is_depth_zero() {
-        let writes = |handle| fixture_lowered(handle)?.ok()?.writes;
-        let one_run = |handle, ps_word| SealNeed { runs: 1, ..p3_seal(&[(0, handle, ps_word)]) };
-        // A read-only pair writes nothing, with or without a pixel stage.
-        assert_eq!(pair_write_bits_with(&one_run(0, None), 0, writes), Some([0, 0]));
-        assert_eq!(pair_write_bits_with(&one_run(2, Some(0x40)), 0, writes), Some([0, 0]));
-        // Written slots, vertex then pixel.
-        let seal = SealNeed { runs: 3, ..p3_seal(&[(0, 0, None), (2, 3, Some(0x40))]) };
-        assert_eq!(pair_write_bits_with(&seal, 1, writes), Some([0, 0]));
-        assert_eq!(pair_write_bits_with(&seal, 2, writes), Some([0b101, 0b10]));
-        // Known binding bits alone are insufficient if either stage lacks proof about address stores.
-        for no_address_stores in [[false, true], [true, false]] {
-            let unproven = |_| Some(lowering::PairWrites { no_address_stores, ..fixture_writes(0b101, 0b10) });
-            assert_eq!(pair_write_bits_with(&seal, 2, unproven), None);
-        }
-        assert_eq!(pair_write_bits_with(&one_run(4, None), 0, writes), None);
-        assert_eq!(pair_write_bits_with(&one_run(9, None), 0, writes), None);
-        let no_read = |_| panic!("write facts read without a sealed run");
-        assert_eq!(pair_write_bits_with(&SealNeed { status: Err(Refusal::StoreMiss), ..seal }, 2, no_read), None);
-        assert_eq!(pair_write_bits_with(&SealNeed::NONE, 0, no_read), None);
-        assert_eq!(pair_write_bits_with(&SealNeed { runs: 4, ..p3_seal(&[(3, 0, None)]) }, 2, no_read), None);
-        assert_eq!(pair_write_bits_with(&seal, 3, no_read), None);
-        // The plan's writes flag follows the same lowerings: a written resource, or a missing lowering, counts as writing.
-        assert!(p3_plan(0, 1, &p3_seal(&[(0, 3, None)]), 6, OK).writes_resource());
-        assert!(p3_plan(0, 1, &p3_seal(&[(0, 9, None)]), 6, OK).writes_resource());
-        assert!(!p3_plan(0, 1, &p3_seal(&[(0, 0, None)]), 6, OK).writes_resource());
-        // 7B's depth-0 keys only: a deeper key is not answered.
-        assert!(key_answerable(0));
-        assert!(!key_answerable(1) && !key_answerable(u8::MAX));
+    fn ba_requires_an_armed_family_one_issue_before_reading_the_lowering() {
+        use writes::Refusal::{BindingRangeUnproven, ShaderWriteUnknown};
+
+        let pair_for = |handle, ps_word| p3_seal(&[(0, handle, ps_word)]).segments[0].unwrap().pair;
+        let clean = pair_for(2, Some(0x40));
+        assert_eq!(prove_issue_bindings(true, FAMILY, clean, fixture_lowered), Ok(()));
+        let writable = pair_for(3, Some(0x40));
+        assert_eq!(prove_issue_bindings(true, FAMILY, writable, fixture_lowered), Err(BindingRangeUnproven));
+        assert_eq!(prove_issue_bindings(true, FAMILY, clean, |_| None), Err(ShaderWriteUnknown));
+
+        let no_read = |_| panic!("store read without a supported armed drawer");
+        assert_eq!(prove_issue_bindings(false, FAMILY, clean, no_read), Err(ShaderWriteUnknown));
+        let unsupported = Family { kind: 6, ..FAMILY };
+        assert_eq!(prove_issue_bindings(true, unsupported, clean, no_read), Err(ShaderWriteUnknown));
     }
 
     #[test]

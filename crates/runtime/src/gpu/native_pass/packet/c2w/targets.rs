@@ -430,6 +430,7 @@ mod tests {
             return;
         }
 
+        crate::hle::kernel::time::init_fixture(4_000_000_000);
         const EPOCH: u64 = 7;
         const AT: u64 = 0x1000;
         let (pass, owner) = bind(1024, 1024, 80, true);

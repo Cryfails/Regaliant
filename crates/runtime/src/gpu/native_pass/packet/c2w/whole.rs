@@ -31,7 +31,7 @@ use crate::gpu::native_pass::sw_feed;
 use crate::gpu::native_pass::direct::counts::{C2Phase, C2Price, PartPriceStart};
 use crate::gpu::native_pass::report::{self, wholepass::{PassId, SetupExpected, SetupPhase, Side, Writer}};
 use crate::gpu::flightrec;
-use crate::hle::libs::agc_cmd::{DS_MAGIC, op};
+use crate::hle::libs::{agc::pm4_hdr, agc_cmd::{DS_MAGIC, op}};
 use ash::vk;
 use parking_lot::Mutex;
 use std::{collections::BTreeMap, sync::{Arc, atomic::{AtomicBool, Ordering::Relaxed}}};
@@ -87,8 +87,12 @@ pub(in crate::gpu) mod name {
     pub const TARGET_UNPROVED: &str = "depth_target_unproved";
     pub const TARGET_DIFFERS: &str = "depth_target_differs";
 
-    pub const OWN: [&str; 13] = [NOT_SERIAL, NOT_CONTIGUOUS, WAIT_SIGNAL, INPUTS, CP_CHANGED, READS_UNREAD, CLAIM_LOST,
-        UNSUPPRESSIBLE, DRAW_COUNT, NO_CB, UNCLOSED, TARGET_UNPROVED, TARGET_DIFFERS];
+    /// The CP reached a pair load (count above zero) inside the open pass that the bind's record holds no copy of: its
+    /// values would be live and unproven. Not a `dp::Refusal` (7B matches those exhaustively); this module's own name.
+    pub const PAIR_UNCOPIED: &str = "clip_pair_uncopied_at_use";
+
+    pub const OWN: [&str; 14] = [NOT_SERIAL, NOT_CONTIGUOUS, WAIT_SIGNAL, INPUTS, CP_CHANGED, READS_UNREAD, CLAIM_LOST,
+        UNSUPPRESSIBLE, DRAW_COUNT, NO_CB, UNCLOSED, TARGET_UNPROVED, TARGET_DIFFERS, PAIR_UNCOPIED];
 }
 
 #[derive(Default)]
@@ -102,10 +106,13 @@ struct Counts {
     span_passes: u64,
     span_set_writers: u64,
     span_load_writers: u64,
+    /// The scanned intervals (the whole scan, bind to close) that hold at least one LOAD packet: how many Spot passes
+    /// have a pair load at all.
+    span_load_passes: u64,
 }
 
 static COUNTS: Mutex<Counts> = Mutex::new(Counts { opened: 0, published: 0, replayed: 0, refused: BTreeMap::new(),
-    span_passes: 0, span_set_writers: 0, span_load_writers: 0 });
+    span_passes: 0, span_set_writers: 0, span_load_writers: 0, span_load_passes: 0 });
 
 fn reset_counts() {
     *COUNTS.lock() = Counts::default();
@@ -159,21 +166,28 @@ fn span_to_last_draw(scan: &Scan) -> &[SpanPacket] {
 }
 
 /// Counts the SET and LOAD packets of a scanned span that the settle's `Packets` rule refuses as
-/// `in_span_writer` (the NPASS SPOT_SPAN_WRITERS row). Called at the bind, which only runs armed: off, nothing runs.
+/// `in_span_writer` (the NPASS SPOT_SPAN_WRITERS row), and the intervals whose whole scan holds a LOAD packet (the row's
+/// `load_passes`, over every scanned packet and not only the span to the last draw, so a load after the last draw counts).
+/// Called at the bind, which only runs armed: off, nothing runs.
 fn count_span_writers(scan: &Scan) {
     let span = span_to_last_draw(scan);
-    if span.is_empty() { return; }
-    let (sets, loads) = span_own::span_register_writers(span);
+    let load_pass = span_own::span_register_writers(&scan.packets).1 > 0;
+    if span.is_empty() && !load_pass { return; }
+    let (sets, loads) = if span.is_empty() { (0, 0) } else { span_own::span_register_writers(span) };
     let mut counts = COUNTS.lock();
-    counts.span_passes += 1;
-    counts.span_set_writers += sets;
-    counts.span_load_writers += loads;
+    if !span.is_empty() {
+        counts.span_passes += 1;
+        counts.span_set_writers += sets;
+        counts.span_load_writers += loads;
+    }
+    counts.span_load_passes += u64::from(load_pass);
 }
 
-/// (scanned spans, SET packets, LOAD packets) the settle's `Packets` rule would refuse as `in_span_writer`.
-pub(in crate::gpu) fn span_writer_totals() -> (u64, u64, u64) {
+/// (scanned spans, SET packets, LOAD packets, intervals holding a LOAD packet) the settle's `Packets` rule would refuse
+/// as `in_span_writer`.
+pub(in crate::gpu) fn span_writer_totals() -> (u64, u64, u64, u64) {
     let c = COUNTS.lock();
-    (c.span_passes, c.span_set_writers, c.span_load_writers)
+    (c.span_passes, c.span_set_writers, c.span_load_writers, c.span_load_passes)
 }
 
 /// Counts a refusal by name. Armed paths only.
@@ -200,8 +214,10 @@ pub(in crate::gpu) fn render_rows(out: &mut String, label: &str, view: Option<u3
     for (name, count) in &refused { let _ = write!(out, " {name}={count}"); }
     let _ = writeln!(out);
     // The register-writing packets the settle's `Packets` rule refuses in the scanned spans (nothing before a bind).
-    let (passes, sets, loads) = span_writer_totals();
-    if passes != 0 { let _ = writeln!(out, "NPASS SPOT_SPAN_WRITERS label={label} view={view} passes={passes} set_writers={sets} load_writers={loads}"); }
+    let (passes, sets, loads, load_passes) = span_writer_totals();
+    if passes != 0 || load_passes != 0 {
+        let _ = writeln!(out, "NPASS SPOT_SPAN_WRITERS label={label} view={view} passes={passes} set_writers={sets} load_writers={loads} load_passes={load_passes}");
+    }
     // The readback rows finished so far (T4: `pass_readback` recorded the copy after each publish), matched to the
     // slices in publish order by the image key, mip and layer.
     let mut rows = crate::gpu::exec::open_pass::pass_readback::take_rows();
@@ -304,6 +320,10 @@ fn scan_range(read: &dyn Fn(u64) -> Option<u32>, from: u64, to: u64, depth: u32,
                 // not one the suppressed walk repeats, so it is not admitted. Padding and plain markers are inert.
                 if n >= 2 && p(0) == Some(DS_MAGIC) { scan.kinds.push(PacketKind::Unread) } else { scan.kinds.push(PacketKind::Nop) }
             }
+            // A pair load admitted only in its one exact form (the header the bind's copy requires): its table is copied at
+            // the bind and re-read at use. A resized load never matches; SH and UCONFIG loads stay `Unread` (R-RES never
+            // owns them); a predicated one was made `Unread` above.
+            op::LOAD_CONTEXT_REG_INDEX if h == pm4_hdr(op::LOAD_CONTEXT_REG_INDEX, 3, false) => scan.kinds.push(PacketKind::PairLoad),
             op::WRITE_DATA => scan.kinds.push(PacketKind::WriteData),
             op::DMA_DATA => scan.kinds.push(PacketKind::DmaData),
             op::COPY_DATA => scan.kinds.push(PacketKind::CopyData),
@@ -527,9 +547,9 @@ pub(in crate::gpu) trait Facts {
     /// The own list and the streamout proof over `span` (the packets from the bind to the last member), only after
     /// `span_gate`. A test's facts list nothing and prove nothing.
     fn own_span(&self, span: &[SpanPacket]) -> Result<span_own::OwnSpan, &'static str> { let _ = span; Ok(span_own::OwnSpan::unproven()) }
-    /// F1: the copy of the register-pair table the packet at `at` loads: (table address, its words). None: the pass
-    /// holds no copy for that packet (the CP loads from live memory).
-    fn pair_copy(&self, at: u64) -> Option<(u64, Vec<u32>)> { let _ = at; None }
+    /// F1: the copy of the register-pair table the packet at `at` loads: (table address, its words, the copied packet's
+    /// header word). None: the pass holds no copy for that packet (`pair_load` vetoes a load with pairs then).
+    fn pair_copy(&self, at: u64) -> Option<(u64, Vec<u32>, u32)> { let _ = at; None }
     /// F1: the live re-read of that table, once at the packet, against the copy. A difference is
     /// `clip_pair_changed_at_use`.
     fn pair_check(&self, at: u64, live: &[u32]) -> Result<(), &'static str> { let _ = (at, live); Ok(()) }
@@ -695,8 +715,8 @@ impl<S> WholeCp<S> {
         let result = (|| -> Result<Box<Walk<S>>, &'static str> {
             port.serial()?;
             let scan = scan_interval(read, win.bind, win.close);
-            // (Counted before the admission: the scan lists a LOAD packet as `Unread`, which admission refuses, so a span
-            // with a pair load would otherwise never be counted.)
+            // (Counted before the admission: a LOAD other than the exact context pair load is `Unread`, which admission
+            // refuses, so a span with one would otherwise never be counted.)
             count_span_writers(&scan);
             admit(&scan)?;
             // The inputs (F1) are built inside the facts, from the seal's one capture: the command words and every pair
@@ -763,15 +783,21 @@ impl<S> WholeCp<S> {
         true
     }
 
-    /// A register-pair load packet at `at` (table `table`, `count` pairs) inside an open pass (F1): the pass's copy of
-    /// the table, which the CP sets its registers from, after one live re-read compared with the copy. None: no pass
-    /// is open, none holds a copy for that packet, or the live table differs (the pass is then vetoed with
-    /// `clip_pair_changed_at_use` and the CP loads from live memory, as the replay will).
-    pub(in crate::gpu) fn pair_load(&mut self, at: u64, table: u64, count: u32, read: &dyn Fn(u64) -> Option<u32>) -> Option<Vec<u32>> {
+    /// A register-pair load packet at `at` (CP opcode `opcode`, table `table`, `count` pairs) inside an open pass (F1): the
+    /// pass's copy of the table, which the CP sets its registers from, after one live re-read compared with the copy.
+    /// None: no pass is open (nothing is checked), or the CP loads from live memory, which vetoes the pass (the replay
+    /// loads live too) unless the load has no pairs:
+    /// - no copy for the packet and `count` above zero: `clip_pair_uncopied_at_use`;
+    /// - the CP's opcode is not LOAD_CONTEXT_REG_INDEX, or differs from the copied packet's own opcode, or the table
+    ///   address or count differs, or the live table differs: `clip_pair_changed_at_use`.
+    pub(in crate::gpu) fn pair_load(&mut self, at: u64, opcode: u32, table: u64, count: u32, read: &dyn Fn(u64) -> Option<u32>) -> Option<Vec<u32>> {
         let walk = self.walk.as_mut()?;
-        let (copied, words) = walk.facts.pair_copy(at)?;
         let changed = super::depth_pass::Refusal::PairChanged.name();
-        if copied != table || words.len() != 2 * count as usize {
+        let Some((copied, words, header)) = walk.facts.pair_copy(at) else {
+            if count > 0 { walk.veto.get_or_insert(name::PAIR_UNCOPIED); }
+            return None;
+        };
+        if opcode != op::LOAD_CONTEXT_REG_INDEX || (header >> 8) & 0xFF != opcode || copied != table || words.len() != 2 * count as usize {
             walk.veto.get_or_insert(changed);
             return None;
         }
@@ -1464,6 +1490,8 @@ mod tests {
         saw_draws: Rc<Cell<usize>>,
         /// (packet, table, words) of the one pair load the pass copied.
         pairs: Option<(u64, u64, Vec<u32>)>,
+        /// The header word of the copied pair packet.
+        pair_header: u32,
         /// The close's resolve refuses with this name.
         resolve_err: Option<&'static str>,
         /// The target's proven planes (None: not proven).
@@ -1510,8 +1538,8 @@ mod tests {
             self.appended.borrow_mut().push(ordinal);
             prep::DrawPos { batch: 8, uses: 100 + ordinal }
         }
-        fn pair_copy(&self, at: u64) -> Option<(u64, Vec<u32>)> {
-            self.pairs.as_ref().filter(|p| p.0 == at).map(|p| (p.1, p.2.clone()))
+        fn pair_copy(&self, at: u64) -> Option<(u64, Vec<u32>, u32)> {
+            self.pairs.as_ref().filter(|p| p.0 == at).map(|p| (p.1, p.2.clone(), self.pair_header))
         }
         fn pair_check(&self, at: u64, live: &[u32]) -> Result<(), &'static str> {
             let copy = self.pairs.as_ref().filter(|p| p.0 == at).ok_or("clip_pair_window_unproven")?;
@@ -1527,6 +1555,7 @@ mod tests {
         reads_err: bool,
         saw_draws: Rc<Cell<usize>>,
         pairs: Option<(u64, u64, Vec<u32>)>,
+        pair_header: u32,
         resolve_err: Option<&'static str>,
         planes: Option<crate::gpu::images::CheckedPlanes>,
         gate: Result<(), &'static str>,
@@ -1538,7 +1567,7 @@ mod tests {
     impl FakeSource {
         fn new() -> Self {
             Self { refuse: None, clear: true, lowered: Some(vec![(REG, 5)]), reads_err: false, saw_draws: Rc::default(), pairs: None,
-                resolve_err: None, planes: None, gate: Ok(()), span: Ok(span_own::OwnSpan::unproven()), asked: Rc::default() }
+                pair_header: pm4_hdr(op::LOAD_CONTEXT_REG_INDEX, 3, false), resolve_err: None, planes: None, gate: Ok(()), span: Ok(span_own::OwnSpan::unproven()), asked: Rc::default() }
         }
     }
 
@@ -1550,7 +1579,7 @@ mod tests {
             if let Some(why) = self.refuse { return Err(why); }
             Ok(Box::new(FakeFacts { key: sw_feed::PassKey { epoch: win.epoch, producer: win.producer, bind_serial: win.bind_serial },
                 clear: self.clear, lowered: self.lowered.clone(), reads_err: self.reads_err, appended: RefCell::default(),
-                saw_draws: self.saw_draws.clone(), pairs: self.pairs.clone(), resolve_err: self.resolve_err, planes: self.planes,
+                saw_draws: self.saw_draws.clone(), pairs: self.pairs.clone(), pair_header: self.pair_header, resolve_err: self.resolve_err, planes: self.planes,
                 gate: self.gate, span: self.span.clone() }))
         }
     }
@@ -1814,7 +1843,7 @@ mod tests {
         assert_eq!(rows.as_bytes(), b"");
         assert_eq!(totals(), (0, 0, 0, Vec::new()));
         // (Off, no bind runs: the span-writer count is zero and prints no row.)
-        assert_eq!(span_writer_totals(), (0, 0, 0));
+        assert_eq!(span_writer_totals(), (0, 0, 0, 0));
         assert!(port.restored.is_empty());
     }
 
@@ -1914,34 +1943,87 @@ mod tests {
         // An admitted pass: one SET before its last draw (the NOP after the draw is outside the span).
         let (_, counts, _) = close_steps(|_, _| {});
         assert_eq!(counts, vec![]);
-        assert_eq!(span_writer_totals(), (1, 1, 0));
+        assert_eq!(span_writer_totals(), (1, 1, 0, 0));
         let mut rows = String::new();
         render_rows(&mut rows, "A", Some(1));
         assert!(rows.contains("
-NPASS SPOT_SPAN_WRITERS label=A view=1 passes=1 set_writers=1 load_writers=0
+NPASS SPOT_SPAN_WRITERS label=A view=1 passes=1 set_writers=1 load_writers=0 load_passes=0
 "), "{rows}");
-        // A span with a pair load: the scan lists it `Unread`, so admission refuses the pass first, and the load is still
+        // A span with a pair load: the exact context load is admitted, so the pass goes on to its facts, and the load is
         // counted (a SET before the shadow-off CONTEXT_CONTROL is a writer, one after it is clean).
         reset_counts();
+        claimed();
+        let _device = defer::test_device();
         let shadow_off = pkt(op::CONTEXT_CONTROL, &[0, 0x8000_0000]);
         let mem = words(&[pkt(op::LOAD_CONTEXT_REG_INDEX, &[TABLE as u32, 0, 2]), state(1, 2), shadow_off, state(3, 4), draw(), state(5, 6)]);
         let mut port = FakePort::new();
         let source = FakeSource::new();
         let mut wcp = pending(&mem);
         let _ = walk(&mut wcp, &mut port, &source, &mem);
-        assert_eq!(totals().3, vec![("bind_admission_refused_unread", 1)]);
-        assert_eq!(span_writer_totals(), (1, 1, 1));
+        assert_eq!(source.asked.get(), 1, "admission let the load through to the facts");
+        assert!(totals().3.iter().all(|(why, _)| !why.starts_with("bind_admission")), "{:?}", totals().3);
+        assert_eq!(span_writer_totals(), (1, 1, 1, 1));
         let mut rows = String::new();
         render_rows(&mut rows, "A", Some(1));
-        assert!(rows.contains("passes=1 set_writers=1 load_writers=1
+        assert!(rows.contains("passes=1 set_writers=1 load_writers=1 load_passes=1
 "), "{rows}");
+        let _ = defer::release();
+        // A load after the last draw is outside the span but inside the scan: counted in `load_passes` only.
+        reset_counts();
+        count_span_writers(&scanned(&[state(1, 2), draw(), pkt(op::LOAD_SH_REG_INDEX, &[TABLE as u32, 0, 2])]));
+        assert_eq!(span_writer_totals(), (1, 1, 0, 1));
+        // No draw at all, a load only: no span, still a pass that holds a load (and the row prints).
+        reset_counts();
+        count_span_writers(&scanned(&[state(1, 2), pkt(op::LOAD_UCONFIG_REG, &[TABLE as u32, 0, 2])]));
+        assert_eq!(span_writer_totals(), (0, 0, 0, 1));
+        count_refusal("bind_admission_refused_unread"); // (the rows print once a pass was seen or refused)
+        let mut rows = String::new();
+        render_rows(&mut rows, "A", Some(1));
+        assert!(rows.contains("passes=0 set_writers=0 load_writers=0 load_passes=1
+"), "{rows}");
+        // Two scans with loads count twice; a scan without one does not count.
+        count_span_writers(&scanned(&[draw(), pkt(op::LOAD_CONTEXT_REG_INDEX, &[TABLE as u32, 0, 2])]));
+        count_span_writers(&scanned(&[state(1, 2), draw()]));
+        assert_eq!(span_writer_totals(), (2, 1, 0, 2));
         // A broken scan is not a span.
         reset_counts();
         count_span_writers(&scanned(&[state(1, 2), vec![0x4000_0000]]));
-        assert_eq!(span_writer_totals(), (0, 0, 0));
+        assert_eq!(span_writer_totals(), (0, 0, 0, 0));
         // Without a draw there is no span.
         count_span_writers(&scanned(&[state(1, 2), nop()]));
-        assert_eq!(span_writer_totals(), (0, 0, 0));
+        assert_eq!(span_writer_totals(), (0, 0, 0, 0));
+        let mut rows = String::new();
+        render_rows(&mut rows, "A", Some(1));
+        assert_eq!(rows, "", "no span and no load prints no row");
+    }
+
+    #[test]
+    fn the_scan_admits_only_the_exact_unpredicated_context_pair_load() {
+        let _g = gate();
+        let load = |opcode: u32| pkt(opcode, &[TABLE as u32, 0, 2]);
+        // The exact LOAD_CONTEXT_REG_INDEX: its own kind, admitted, with draws around it.
+        let ok = scanned(&[state(1, 2), load(op::LOAD_CONTEXT_REG_INDEX), draw()]);
+        assert_eq!(ok.kinds, [PacketKind::State, PacketKind::PairLoad, PacketKind::Draw]);
+        assert_eq!(admit(&ok), Ok(()));
+        // A predicated load, a resized one, the SH and UCONFIG loads and a private NOP stay unread.
+        let mut predicated = load(op::LOAD_CONTEXT_REG_INDEX);
+        predicated[0] |= 1;
+        let resized = pkt(op::LOAD_CONTEXT_REG_INDEX, &[TABLE as u32, 0, 2, 0]);
+        let mut compute = load(op::LOAD_CONTEXT_REG_INDEX);
+        compute[0] |= 2;
+        for other in [predicated, resized, compute, load(op::LOAD_SH_REG_INDEX), load(op::LOAD_UCONFIG_REG), pkt(op::NOP, &[DS_MAGIC, 1])] {
+            let scan = scanned(&[state(1, 2), other, draw()]);
+            assert_eq!(scan.kinds[1], PacketKind::Unread);
+            assert_eq!(admit(&scan), Err("bind_admission_refused_unread"));
+        }
+        // Off: the scan and the counter run only inside `bind`, which only runs armed. An idle `WholeCp` reads nothing.
+        let reads = Cell::new(0u32);
+        let counting = |_: u64| { reads.set(reads.get() + 1); Some(0u32) };
+        let mut wcp: WholeCp<Vec<u32>> = WholeCp::default();
+        assert!(wcp.idle());
+        assert_eq!(wcp.pair_load(BASE, op::LOAD_CONTEXT_REG_INDEX, TABLE, 2, &counting), None);
+        assert_eq!(reads.get(), 0);
+        assert_eq!(span_writer_totals(), (0, 0, 0, 0));
     }
 
     // ----- the close's order (fix 12) -----
@@ -2184,10 +2266,72 @@ NPASS SPOT_SPAN_WRITERS label=A view=1 passes=1 set_writers=1 load_writers=0
         let (mut wcp, _port, _source, _mem) = with_pairs(&copy);
         let live = |a: u64| copy.get(((a - TABLE) / 4) as usize).copied();
         // The copy, once the live table was re-read and equal.
-        assert_eq!(wcp.pair_load(BASE + 4, TABLE, 2, &live), Some(copy.to_vec()));
+        assert_eq!(wcp.pair_load(BASE + 4, op::LOAD_CONTEXT_REG_INDEX, TABLE, 2, &live), Some(copy.to_vec()));
         assert_eq!(wcp.walk.as_ref().unwrap().veto, None);
-        // A packet the pass holds no copy for loads live (no veto).
-        assert_eq!(wcp.pair_load(BASE + 8, TABLE, 2, &live), None);
+        // A packet the pass holds no copy for, with no pairs: nothing to load, no veto.
+        assert_eq!(wcp.pair_load(BASE + 8, op::LOAD_CONTEXT_REG_INDEX, TABLE, 0, &live), None);
+        assert_eq!(wcp.walk.as_ref().unwrap().veto, None);
+    }
+
+    #[test]
+    fn a_pair_load_with_pairs_and_no_copy_vetoes_the_pass_and_the_interval_replays_from_live() {
+        let _g = gate();
+        let copy = [0x204, 7, 0x205, 8];
+        let (mut wcp, mut port, source, mem) = with_pairs(&copy);
+        let (end, read) = (BASE + 4 * mem.len() as u64, reader(&mem));
+        let live = |a: u64| copy.get(((a - TABLE) / 4) as usize).copied();
+        // No copy for this packet (not the one the bind copied): the CP would load live, unproven values.
+        assert_eq!(wcp.pair_load(BASE + 8, op::LOAD_CONTEXT_REG_INDEX, TABLE, 2, &live), None);
+        assert_eq!(wcp.walk.as_ref().unwrap().veto, Some(name::PAIR_UNCOPIED));
+        assert_eq!(wcp.step(&mut port, &source, BASE + 8, end, &read), Step::Replay { at: BASE });
+        assert!(wcp.idle());
+        assert_eq!(totals().3, vec![("clip_pair_uncopied_at_use", 1)]);
+        // A source that copied nothing at all gives the same answer.
+        let (mut wcp, ..) = with_pairs(&copy);
+        wcp.walk.as_mut().unwrap().facts = FakeSource::new().facts(&window(&mem), &mut |_| Err(name::INPUTS)).ok().unwrap();
+        assert_eq!(wcp.pair_load(BASE + 4, op::LOAD_CONTEXT_REG_INDEX, TABLE, 2, &live), None);
+        assert_eq!(wcp.walk.as_ref().unwrap().veto, Some(name::PAIR_UNCOPIED));
+        // The first veto stays: a later one does not replace it.
+        assert_eq!(wcp.pair_load(BASE + 4, op::LOAD_SH_REG_INDEX, TABLE, 2, &live), None);
+        assert_eq!(wcp.walk.as_ref().unwrap().veto, Some(name::PAIR_UNCOPIED));
+    }
+
+    #[test]
+    fn a_pair_load_whose_opcode_at_use_is_not_the_copied_context_load_vetoes_the_pass() {
+        let _g = gate();
+        let copy = [0x204, 7, 0x205, 8];
+        let live = |a: u64| copy.get(((a - TABLE) / 4) as usize).copied();
+        // The word at the packet now reads as an SH or UCONFIG load: the record booked context registers.
+        for opcode in [op::LOAD_SH_REG_INDEX, op::LOAD_UCONFIG_REG, op::SET_CONTEXT_REG] {
+            let (mut wcp, ..) = with_pairs(&copy);
+            assert_eq!(wcp.pair_load(BASE + 4, opcode, TABLE, 2, &live), None);
+            assert_eq!(wcp.walk.as_ref().unwrap().veto, Some("clip_pair_changed_at_use"));
+        }
+        // The copy's own header is another opcode than the CP's context load.
+        for header in [pm4_hdr(op::LOAD_SH_REG_INDEX, 3, false), pm4_hdr(op::LOAD_UCONFIG_REG, 3, false)] {
+            let mem = standard();
+            let mut source = FakeSource::new();
+            source.pairs = Some((BASE + 4, TABLE, copy.to_vec()));
+            source.pair_header = header;
+            let mut wcp = pending(&mem);
+            let mut port = FakePort::new();
+            assert_eq!(wcp.step(&mut port, &source, BASE, BASE + 4 * mem.len() as u64, &reader(&mem)), Step::Go);
+            assert_eq!(wcp.pair_load(BASE + 4, op::LOAD_CONTEXT_REG_INDEX, TABLE, 2, &live), None);
+            assert_eq!(wcp.walk.as_ref().unwrap().veto, Some("clip_pair_changed_at_use"));
+        }
+        // An SH load with an SH copy is still refused: only the context load is ever admitted.
+        let mem = standard();
+        let mut source = FakeSource::new();
+        source.pairs = Some((BASE + 4, TABLE, copy.to_vec()));
+        source.pair_header = pm4_hdr(op::LOAD_SH_REG_INDEX, 3, false);
+        let mut wcp = pending(&mem);
+        let mut port = FakePort::new();
+        assert_eq!(wcp.step(&mut port, &source, BASE, BASE + 4 * mem.len() as u64, &reader(&mem)), Step::Go);
+        assert_eq!(wcp.pair_load(BASE + 4, op::LOAD_SH_REG_INDEX, TABLE, 2, &live), None);
+        assert_eq!(wcp.walk.as_ref().unwrap().veto, Some("clip_pair_changed_at_use"));
+        // The matching context load is taken.
+        let (mut wcp, ..) = with_pairs(&copy);
+        assert_eq!(wcp.pair_load(BASE + 4, op::LOAD_CONTEXT_REG_INDEX, TABLE, 2, &live), Some(copy.to_vec()));
         assert_eq!(wcp.walk.as_ref().unwrap().veto, None);
     }
 
@@ -2201,21 +2345,21 @@ NPASS SPOT_SPAN_WRITERS label=A view=1 passes=1 set_writers=1 load_writers=0
         let changed = [0x204, 7, 0x205, 9];
         let live = |a: u64| changed.get(((a - TABLE) / 4) as usize).copied();
         // The live words are the CP's to load (None); the pass is vetoed and refused at the next boundary.
-        assert_eq!(wcp.pair_load(BASE + 4, TABLE, 2, &live), None);
+        assert_eq!(wcp.pair_load(BASE + 4, op::LOAD_CONTEXT_REG_INDEX, TABLE, 2, &live), None);
         assert_eq!(wcp.walk.as_ref().unwrap().veto, Some("clip_pair_changed_at_use"));
         assert_eq!(wcp.step(&mut port, &source, BASE + 4, end, &read), Step::Replay { at: BASE });
         assert!(wcp.idle());
         assert_eq!(totals().3, vec![("clip_pair_changed_at_use", 1)]);
         // An unreadable live table is a change too; a different table address or count is a copy that is not this load's.
         let (mut wcp, ..) = with_pairs(&copy);
-        assert_eq!(wcp.pair_load(BASE + 4, TABLE, 2, &|_| None), None);
+        assert_eq!(wcp.pair_load(BASE + 4, op::LOAD_CONTEXT_REG_INDEX, TABLE, 2, &|_| None), None);
         assert!(wcp.walk.as_ref().unwrap().veto.is_some());
         let (mut wcp, ..) = with_pairs(&copy);
-        assert_eq!(wcp.pair_load(BASE + 4, TABLE + 8, 2, &live), None);
+        assert_eq!(wcp.pair_load(BASE + 4, op::LOAD_CONTEXT_REG_INDEX, TABLE + 8, 2, &live), None);
         assert!(wcp.walk.as_ref().unwrap().veto.is_some());
         // Off (no pass open): nothing is copied.
         let mut idle = WholeCp::<Vec<u32>>::default();
-        assert_eq!(idle.pair_load(BASE + 4, TABLE, 2, &live), None);
+        assert_eq!(idle.pair_load(BASE + 4, op::LOAD_CONTEXT_REG_INDEX, TABLE, 2, &live), None);
     }
 
     #[test]

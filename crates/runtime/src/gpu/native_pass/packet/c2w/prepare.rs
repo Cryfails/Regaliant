@@ -485,6 +485,9 @@ pub(in crate::gpu::native_pass) mod spot {
         ClearFill,
         Nop,
         IbChain,
+        /// An exact unpredicated LOAD_CONTEXT_REG_INDEX (a pair load): its table is copied at the bind and re-read at
+        /// the CP's read point, so every loaded value is a compared read.
+        PairLoad,
         WriteData,
         DmaData,
         CopyData,
@@ -501,10 +504,10 @@ pub(in crate::gpu::native_pass) mod spot {
     pub const BIND_ADMISSION_REFUSED: &str = "bind_admission_refused";
 
     impl PacketKind {
-        /// The whitelist: state, draw, clear fills, NOP and IB chain packets. Strict: every kind not named here
+        /// The whitelist: state, draw, clear fills, NOP, IB chain and pair-load packets. Strict: every kind not named here
         /// refuses, a kind added later included, until it is read and named.
         pub const fn admitted(self) -> bool {
-            matches!(self, Self::State | Self::Draw | Self::ClearFill | Self::Nop | Self::IbChain)
+            matches!(self, Self::State | Self::Draw | Self::ClearFill | Self::Nop | Self::IbChain | Self::PairLoad)
         }
 
         /// `bind_admission_refused` plus the kind (the bare name for an admitted kind).
@@ -517,7 +520,7 @@ pub(in crate::gpu::native_pass) mod spot {
                 Self::QueryEvent => "bind_admission_refused_query_event",
                 Self::CpuCpWrite => "bind_admission_refused_cpu_cp_write",
                 Self::Unread => "bind_admission_refused_unread",
-                Self::State | Self::Draw | Self::ClearFill | Self::Nop | Self::IbChain => BIND_ADMISSION_REFUSED,
+                Self::State | Self::Draw | Self::ClearFill | Self::Nop | Self::IbChain | Self::PairLoad => BIND_ADMISSION_REFUSED,
             }
         }
     }
@@ -1162,8 +1165,8 @@ pub(in crate::gpu::native_pass) mod spot {
         const CONSUMER: Consumer = Consumer {
             aspect: DEPTH, queue: 0, pos: DrawPos { batch: 8, uses: 36 }, writes: false, submit_after: Absent,
         };
-        const ADMITTED: [PacketKind; 5] =
-            [PacketKind::State, PacketKind::Draw, PacketKind::ClearFill, PacketKind::Nop, PacketKind::IbChain];
+        const ADMITTED: [PacketKind; 6] =
+            [PacketKind::State, PacketKind::Draw, PacketKind::ClearFill, PacketKind::Nop, PacketKind::IbChain, PacketKind::PairLoad];
 
         fn handles(view: u64, image: u64) -> ResolvedAttachment {
             ResolvedAttachment { view: vk::ImageView::from_raw(view), image: vk::Image::from_raw(image) }
@@ -1394,6 +1397,9 @@ pub(in crate::gpu::native_pass) mod spot {
                 assert_eq!(admit_bind(&[kind]), Ok(()));
             }
             assert_eq!(admit_bind(&ADMITTED), Ok(()));
+            assert!(ADMITTED.contains(&PairLoad) && PairLoad.admitted());
+            assert_eq!(PairLoad.refusal(), BIND_ADMISSION_REFUSED);
+            assert_eq!(admit_bind(&[State, PairLoad, Draw]), Ok(()));
             for (kind, name) in [(WriteData, "bind_admission_refused_write_data"), (DmaData, "bind_admission_refused_dma_data"),
                 (CopyData, "bind_admission_refused_copy_data"), (ZpassEvent, "bind_admission_refused_zpass_event"),
                 (QueryEvent, "bind_admission_refused_query_event"), (CpuCpWrite, "bind_admission_refused_cpu_cp_write"),

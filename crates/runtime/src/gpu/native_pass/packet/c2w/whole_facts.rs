@@ -564,10 +564,10 @@ impl Facts for LiveFacts {
         prep::DrawPos { batch: 0, uses: 0 }
     }
 
-    fn pair_copy(&self, at: u64) -> Option<(u64, Vec<u32>)> {
+    fn pair_copy(&self, at: u64) -> Option<(u64, Vec<u32>, u32)> {
         let (index, block) = self.record.blocks().iter().enumerate().find(|(_, b)| b.command.packet == at)?;
         let pairs = self.record.pairs(index)?;
-        Some((block.table, pairs.iter().flatten().copied().collect()))
+        Some((block.table, pairs.iter().flatten().copied().collect(), block.header[0]))
     }
 
     fn pair_check(&self, at: u64, live: &[u32]) -> Result<(), &'static str> {

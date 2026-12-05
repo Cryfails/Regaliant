@@ -3,7 +3,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed}};
 
 use crate::patch::{GatedHandler, GatedHook, Patcher};
 use super::direct::capture::{DrawPair, StoreState};
@@ -22,6 +22,56 @@ static TITLE: OnceLock<Result<u64, (u64, String)>> = OnceLock::new();
 static CAPTURE: OnceLock<parking_lot::Mutex<Window>> = OnceLock::new();
 static GATE: AtomicU32 = AtomicU32::new(0);
 static OPEN_COUNT: AtomicU32 = AtomicU32::new(0);
+static CALLER_READS: CallerReads = CallerReads::new();
+
+/// Counts of the caller walk's reads in one window. A refused read is retried with the
+/// bound the shader capture uses (direct/capture.rs read_with_retry): a generation refusal
+/// gets one fresh attempt, then a last attempt holding MEM. Any other refusal is not
+/// retried. `refused` equals `retry_ok + retry_fail`.
+struct CallerReads {
+    reads: AtomicU64,
+    refused: AtomicU64,
+    retry_ok: AtomicU64,
+    retry_fail: AtomicU64,
+}
+
+impl CallerReads {
+    const fn new() -> Self {
+        Self { reads: AtomicU64::new(0), refused: AtomicU64::new(0), retry_ok: AtomicU64::new(0), retry_fail: AtomicU64::new(0) }
+    }
+
+    fn reset(&self) {
+        for counter in [&self.reads, &self.refused, &self.retry_ok, &self.retry_fail] { counter.store(0, Relaxed); }
+    }
+
+    fn row(&self, view: u64) -> String {
+        format!("A7 SPOTCAP_CALLER_READS view={view} reads={} refused={} retry_ok={} retry_fail={}",
+            self.reads.load(Relaxed), self.refused.load(Relaxed), self.retry_ok.load(Relaxed), self.retry_fail.load(Relaxed))
+    }
+
+    /// `attempt(held)` makes one read. `held` asks it to hold MEM for the attempt. It
+    /// returns `Err(true)` for a generation refusal and `Err(false)` for any other.
+    fn read<T>(&self, mut attempt: impl FnMut(bool) -> Result<T, bool>) -> Option<T> {
+        self.reads.fetch_add(1, Relaxed);
+        let generation = match attempt(false) {
+            Ok(value) => return Some(value),
+            Err(generation) => generation,
+        };
+        self.refused.fetch_add(1, Relaxed);
+        let mut result = if generation { attempt(false) } else { Err(false) };
+        if matches!(result, Err(true)) { result = attempt(true); }
+        match result {
+            Ok(value) => {
+                self.retry_ok.fetch_add(1, Relaxed);
+                Some(value)
+            }
+            Err(_) => {
+                self.retry_fail.fetch_add(1, Relaxed);
+                None
+            }
+        }
+    }
+}
 
 pub(super) fn gate() -> &'static AtomicU32 { &GATE }
 
@@ -89,6 +139,7 @@ pub(super) fn require_hooks() -> Result<(), &'static str> {
 pub(super) fn arm(epoch: u64) {
     if requested() {
         *CAPTURE.get_or_init(Default::default).lock() = Window { epoch, ..Window::default() };
+        CALLER_READS.reset();
         // The close hook runs from arm so a lead pass that closes before the
         // first cut is settled. OPEN_COUNT stays 0, so the draw guard returns at once.
         GATE.store(1, Relaxed);
@@ -435,6 +486,7 @@ impl Window {
         }
         let (draws_in_pass, attributed, other, overflow) = (self.draws_in_pass, self.attributed, self.other, self.overflow);
         let _ = writeln!(out, "NPASS SPOT_TOTAL label={label} view={view} draws_in_pass={draws_in_pass} attributed={attributed} other={other} overflow={overflow}");
+        let _ = writeln!(out, "{}", CALLER_READS.row(view));
         let _ = writeln!(out, "NPASS SPOT_CLEAR label={label} view={view} caller=0xa12ef4 no_op={} fills_emitted=unobserved partial=unobserved unobserved={}", self.clear_no_op, self.clear_unobserved);
     }
 }
@@ -453,6 +505,20 @@ fn read<const N: usize>(address: u64) -> Option<[u8; N]> {
 }
 
 fn ptr(at: u64) -> Option<u64> { read(at).map(u64::from_le_bytes) }
+
+/// A caller-walk read: `ptr` with the capture's bounded retry, counted in CALLER_READS.
+fn caller_ptr(at: u64) -> Option<u64> {
+    CALLER_READS.read(|held| {
+        // MEM is held by the last attempt only. No hook site runs with MEM held.
+        let _held = held.then(|| crate::mem::MEM.lock());
+        let mut bytes = [0; 8];
+        crate::mem::copy_checked_reason(at, &mut bytes, crate::mem::MAP_GEN.load(Acquire)).map_err(|refusal| {
+            matches!(refusal.cause, crate::mem::CopyRefusalCause::GenEntry | crate::mem::CopyRefusalCause::GenMid
+                | crate::mem::CopyRefusalCause::GenPost)
+        })?;
+        Ok(u64::from_le_bytes(bytes))
+    })
+}
 
 fn rva(base: u64, pc: u64) -> Option<u32> {
     let offset = pc.checked_sub(base)?;
@@ -588,7 +654,7 @@ pub(super) fn guard(cb: u64, frame: u64, return_pc: u64, import: &'static str, r
     };
     let return_rva = rva(base, return_pc).unwrap_or(0);
     let site = return_rva.saturating_sub(5);
-    let (caller, attributed) = caller(base, site, frame, return_rva, ptr);
+    let (caller, attributed) = caller(base, site, frame, return_rva, caller_ptr);
     debug_assert!(!attributed || CALLERS.contains(&caller));
     let (kind, masks) = walk(site, frame);
     let programs = super::readers::spot_programs(cb, &ptr, |at| read::<1>(at).map(|b| b[0]))
@@ -679,6 +745,59 @@ mod tests {
         Draw { caller, attributed, site, import: "DrawIndexIndirect", kind: None, masks: [None; 2], records: 1 }
     }
 
+    // The caller walk of one 0x91440c draw: frame -> parent, immediate 0xab587e, grandparent
+    // call 0xa1303c. `refusals` is how many leading attempts of the first read (frame+8) fail.
+    fn walk_with_refusals(counts: &CallerReads, refusals: u32, generation: bool) -> (u32, bool) {
+        let (base, frame, parent) = (0x1000_0000_u64, 0x2000_u64, 0x3000_u64);
+        let left = Cell::new(refusals);
+        let load = |at: u64| counts.read(|_held| {
+            if at == frame + 8 && left.get() > 0 {
+                left.set(left.get() - 1);
+                return Err(generation);
+            }
+            if at == frame { Ok(parent) }
+            else if at == frame + 8 { Ok(base + 0xab587e) }
+            else if at == parent + 8 { Ok(base + 0xa1303c + 5) }
+            else { Err(false) }
+        });
+        caller(base, 0x91440c, frame, 0x914411, load)
+    }
+
+    #[test]
+    fn a_refused_caller_read_is_retried_and_counted() {
+        let counts = CallerReads::new();
+        // Refused once, then read: the real caller, one retry_ok. Three reads are made.
+        assert_eq!(walk_with_refusals(&counts, 1, true), (0xa1303c, true));
+        assert_eq!(counts.row(6), "A7 SPOTCAP_CALLER_READS view=6 reads=3 refused=1 retry_ok=1 retry_fail=0");
+        // Refused twice: the second attempt fails and the held attempt reads it.
+        let counts = CallerReads::new();
+        assert_eq!(walk_with_refusals(&counts, 2, true), (0xa1303c, true));
+        assert_eq!(counts.row(6), "A7 SPOTCAP_CALLER_READS view=6 reads=3 refused=1 retry_ok=1 retry_fail=0");
+        // Never refused: nothing changes and nothing is retried.
+        let counts = CallerReads::new();
+        assert_eq!(walk_with_refusals(&counts, 0, true), (0xa1303c, true));
+        assert_eq!(counts.row(6), "A7 SPOTCAP_CALLER_READS view=6 reads=3 refused=0 retry_ok=0 retry_fail=0");
+    }
+
+    #[test]
+    fn a_caller_read_refused_past_the_bound_falls_back_and_counts_retry_fail() {
+        // Three generation refusals use the first, second and held attempts: still refused.
+        let counts = CallerReads::new();
+        assert_eq!(walk_with_refusals(&counts, 3, true), (0x914411, false));
+        assert_eq!(counts.row(6), "A7 SPOTCAP_CALLER_READS view=6 reads=1 refused=1 retry_ok=0 retry_fail=1");
+        // Other refusals are not retried, as in the shader capture, and also fall back.
+        let counts = CallerReads::new();
+        let mut attempts = 0;
+        assert_eq!(counts.read(|_| { attempts += 1; Err::<u8, _>(false) }), None);
+        assert_eq!(attempts, 1);
+        assert_eq!(counts.row(6), "A7 SPOTCAP_CALLER_READS view=6 reads=1 refused=1 retry_ok=0 retry_fail=1");
+        // The held attempt is the third and only the third.
+        let mut held = vec![];
+        let counts = CallerReads::new();
+        let _ = counts.read(|h| { held.push(h); Err::<u8, _>(true) });
+        assert_eq!(held, [false, false, true]);
+    }
+
     #[test]
     fn spot_pass_captures_all_six_caller_frames_and_conserves_draws() {
         let mut window = Window { flip: 1, last_cut: 1, ..Default::default() };
@@ -715,6 +834,8 @@ mod tests {
         assert_eq!(out.lines().filter(|line| line.starts_with("NPASS SPOT_DRAW ")).count(), 7);
         assert!(out.contains("opened=1 closed=1 unclosed=0 orphan_close=0 flips=1 pass_flips=1"));
         assert!(out.contains("draws_in_pass=7 attributed=6 other=1 overflow=0"));
+        assert!(out.contains("
+A7 SPOTCAP_CALLER_READS view=6 reads="));
         assert!(out.lines().any(|line| line.contains("caller=0xa1303c ") && line.contains("records=3 ")));
         assert!(out.contains("pairless=packet_not_recorded"));
     }

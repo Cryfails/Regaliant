@@ -261,6 +261,34 @@ impl<'a, O: Proofs> Shared<'a, O> {
     }
 }
 
+/// UE's credit check of a draw over the record itself, with no submission of UE's (the bind-time credit): every
+/// executed site of the draw has its issue veto clear and its pass committed (`Shared::veto`, `Use::Credit`). Reads
+/// only; no history is published and nothing is counted as a refusal of an entry.
+pub(in crate::gpu::native_pass::clip::stamp) fn credit_at(record: &dp::Record, draw: u64) -> Result<(), StampRefusal> {
+    struct Alone;
+    impl Proofs for Alone {}
+    let accepted = record.accepted();
+    if !active(accepted.epoch) { return Ok(()); }
+    let root = record.lifetimes().first().ok_or(StampRefusal::UnmappedEntry)?;
+    let words = u32::try_from((root.accepted.end - root.accepted.start) / 4).map_err(|_| StampRefusal::UnmappedEntry)?;
+    let occurrence = Occurrence {
+        epoch: accepted.epoch, queue: accepted.queue, original: accepted.entry, ordinal: accepted.entry,
+        base: root.accepted.start, words,
+    };
+    let records = [record];
+    let shared = Shared::new(&records, &Alone);
+    let mut found = false;
+    for command in record.commands() {
+        if command.at.packet != draw || command.issued.is_none() { continue; }
+        let mut path = [0; MAX_DEPTH as usize];
+        path.copy_from_slice(&command.at.callers[..MAX_DEPTH as usize]);
+        let site = Site { address: draw, depth: usize::from(command.at.depth), path };
+        shared.veto(occurrence, site, Use::Credit).map_err(Refusal::stamp)?;
+        found = true;
+    }
+    if found { Ok(()) } else { Err(StampRefusal::UnmappedEntry) }
+}
+
 impl<O: Proofs> Proofs for Shared<'_, O> {
     fn seal(&self, occurrence: Occurrence, sequence: u64) -> Verdict<Sealed> {
         self.outer.seal(occurrence, sequence)
@@ -272,6 +300,10 @@ impl<O: Proofs> Proofs for Shared<'_, O> {
 
     fn receipts_complete(&self, call: Call) -> Verdict<()> {
         self.outer.receipts_complete(call)
+    }
+
+    fn sealed_writes(&self, occurrence: Occurrence) -> Option<(&[Range<u64>], bool)> {
+        self.outer.sealed_writes(occurrence)
     }
 
     /// Setup bind and each reached child: complete, unconflicted history of this very lifetime.

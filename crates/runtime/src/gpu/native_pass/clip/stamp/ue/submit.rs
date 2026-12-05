@@ -23,6 +23,9 @@ use super::record::key_of;
 use super::*;
 use crate::gpu::native_pass::packet::depth_pass as dp;
 
+/// The entries of one submission UE binds.
+pub(in crate::gpu::native_pass::clip::stamp) const ENTRIES: usize = ENTRIES_MAX;
+
 /// What UE decided for one submission, kept in `stamp::Prepared` from prepare to apply.
 #[derive(Default)]
 pub(in crate::gpu::native_pass::clip::stamp) enum Ue {
@@ -63,6 +66,9 @@ struct Outer<'a> {
     records: &'a [&'a dp::Record],
     /// Entries SW's fold accepted: only those have complete receipts.
     sw_ok: u32,
+    /// The writes of the entries whose pass has no record yet, walked from their sealed words (SW's shadow), with
+    /// whether they hold a draw. None: nothing is proven about the entry's writes.
+    missing: &'a [Option<(&'a [Range<u64>], bool)>],
     /// The game's receipt of this submit call, and the graphics queue's tail before this submission (`serial`).
     built: &'a serial::Built,
     tail: serial::Tail,
@@ -101,6 +107,10 @@ impl Proofs for Outer<'_> {
             offset_words,
             accepted_use: if root.first_use == record.accepted() { AcceptedUse::First } else { AcceptedUse::Repeat },
         })
+    }
+
+    fn sealed_writes(&self, occurrence: Occurrence) -> Option<(&[Range<u64>], bool)> {
+        self.missing.get(occurrence.ordinal as usize).copied().flatten()
     }
 
     fn receipts_complete(&self, call: Call) -> Verdict<()> {
@@ -197,7 +207,7 @@ pub(in crate::gpu::native_pass::clip::stamp) fn prepare(
     let refs = candidates(&records, epoch, buffers, count);
     // No seal is asked at prepare (the sequence is not assigned yet): the tail here is the one that refuses all.
     let built = built.unwrap_or(Err(serial::Unproved::Unread));
-    let outer = Outer { records: &refs, sw_ok: 0, built: &built, tail: serial::Tail::UNKNOWN };
+    let outer = Outer { records: &refs, sw_ok: 0, missing: &[], built: &built, tail: serial::Tail::UNKNOWN };
     let shared = Shared::new(&refs, &outer);
     let occurrence = |index: usize| {
         let (base, words) = buffers[index];
@@ -214,7 +224,8 @@ pub(in crate::gpu::native_pass::clip::stamp) fn prepare(
 /// prepare's snapshot, taken down to this sequence's own: an older record of the same entry index that its owner has
 /// not retired is not this submission's.
 pub(in crate::gpu::native_pass::clip::stamp) fn apply(
-    ue: &RefCell<Ue>, epoch: u64, sequence: u64, sw_ok: u32, walks: Walks, tail: serial::Tail,
+    ue: &RefCell<Ue>, epoch: u64, sequence: u64, sw_ok: u32, missing: &[Option<(&[Range<u64>], bool)>], walks: Walks,
+    tail: serial::Tail,
 ) {
     let mut ue = ue.borrow_mut();
     let Ue::Run(run) = &mut *ue else {
@@ -232,7 +243,7 @@ pub(in crate::gpu::native_pass::clip::stamp) fn apply(
     });
     let refs: Vec<&dp::Record> = records.iter()
         .filter(|record| record.accepted().submission == sequence).map(|record| &**record).collect();
-    let outer = Outer { records: &refs, sw_ok, built, tail };
+    let outer = Outer { records: &refs, sw_ok, missing, built, tail };
     let shared = Shared::new(&refs, &outer);
     submission.apply(sequence, &list, &shared);
     *passes = passes_of(records, epoch, sequence);

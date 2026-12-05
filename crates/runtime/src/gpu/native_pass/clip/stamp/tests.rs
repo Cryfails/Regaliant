@@ -583,15 +583,15 @@ fn stamp_7b35_merge_reports_ue_and_pw_after_stop() {
         let prepared = prepare(GFX, &[cb.entry()]);
         assert!(matches!(prepared.entries[0].outcome, Err(StampRefusal::UnmappedEntry)));
         apply(1, &prepared, &Default::default());
-        assert!(sw::writes_unknown(E));
+        // A record-less entry of a sealed construction: its writes were walked (a draw, none to memory), so neither
+        // SW nor UE publishes them as unknown (7B.50b). The identity refusal is counted all the same.
+        assert!(!sw::writes_unknown(E));
         pw::record_cause(E, || pw::Cause::Promise);
         stop();
 
         assert_eq!(row("ue_identity_ambiguous"), Some(1));
         assert_eq!(row("ue_snapshot_words"), Some(0));
-        // The refused entry's writes are unknown to SW's fold (one) and to UE, which now binds the same entry in
-        // that fold and cannot name its writes either (7B.42).
-        assert_eq!(row("ue_shadow_unknown"), Some(2));
+        assert_eq!(row("ue_shadow_unknown"), Some(0));
         assert_eq!(row("pw_cause_promise"), Some(1));
         let mut out = String::new();
         render(&mut out, "K2", Some(6), E, 1);

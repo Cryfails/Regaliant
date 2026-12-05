@@ -1709,6 +1709,13 @@ struct EntryResult {
     /// The memory writes of an entry that was refused (or never folded, a compute entry). Taken by a raw
     /// walk of its headers, for the write targets only.
     shadow: Option<Shadow>,
+    /// The construction the entry ran, kept by prepare for `apply_walks` (the getter's first use), if it has one.
+    claim: Option<sw::life::Claim>,
+    /// The entry was refused as `clip_stamp_unmapped_entry` only because its pass has no record yet: it holds the
+    /// submission claim of a construction that was sealed from the game's own words (root and children). Its words
+    /// are as readable as any refused entry's, so its writes are walked like theirs. Every other unmapped entry (no
+    /// construction at its base, an empty or overflowing span, a child with no construction) stays unproven.
+    record_missing: bool,
 }
 
 /// What the packets of an entry that was not folded write.
@@ -1797,6 +1804,7 @@ pub(in crate::gpu) fn prepare_call(queue: u32, buffers: &[(u64, u32)], call: Gam
             let mut scratch = scratch.borrow_mut();
             buffers.iter().map(|&(base, words)| EntryResult {
                 map_gen: 0, outcome: Err(StampRefusal::Unapplied), shadow: Some(entry_writes(base, words, &mut scratch)),
+                claim: None, record_missing: false,
             }).collect::<Vec<_>>()
         });
         bump(COMPUTE_ENTRIES, buffers.len() as u64);
@@ -1825,7 +1833,7 @@ pub(in crate::gpu) fn prepare_call(queue: u32, buffers: &[(u64, u32)], call: Gam
 }
 
 fn refuse(map_gen: u64, reason: StampRefusal) -> EntryResult {
-    EntryResult { map_gen, outcome: Err(reason), shadow: None }
+    EntryResult { map_gen, outcome: Err(reason), shadow: None, claim: None, record_missing: false }
 }
 
 /// The memory the packets of the entry at `base` (`words` dwords) write, from a raw walk of its headers
@@ -1945,16 +1953,20 @@ fn prepare_entry(table: &'static Table, base: u64, words: u32, scratch: &mut Scr
         if reason == StampRefusal::UnmappedEntry { return refuse_unmapped(epoch, first_gen, UnmappedEntry::DuplicateBase); }
         return refuse(first_gen, reason);
     }
-    if slot.submitted.compare_exchange(0, generation, Relaxed, Relaxed).is_err() {
-        return refuse(first_gen, StampRefusal::Resubmitted);
-    }
+    let won = slot.submitted.compare_exchange(0, generation, Relaxed, Relaxed).is_ok();
+    // The construction this prepare found, for the winner and the loser alike: apply notes the first use on it.
+    let claim = if sw::legacy() { None } else { sw::life::claim(slot, epoch, generation, base..end, won) };
+    if !won { return EntryResult { claim, ..refuse(first_gen, StampRefusal::Resubmitted) }; }
     for attempt in 0..RETRIES {
         let map_gen = MAP_GEN.load(Acquire);
+        sw::clear_record_missing();
         match fold_entry(slot, generation, base, end, map_gen, scratch, false, true) {
             Err(StampRefusal::Mapping) if attempt + 1 != RETRIES => continue,
             outcome => {
                 if AUDIT.load(Relaxed) && outcome.is_ok() { audit_entry(slot, generation, base, end, map_gen, scratch, &outcome); }
-                return EntryResult { map_gen, outcome, shadow: None };
+                let record_missing = sw::record_missing()
+                    && matches!(outcome, Err(StampRefusal::UnmappedEntry)) && claim.as_ref().is_some_and(sw::life::Claim::won);
+                return EntryResult { map_gen, outcome, shadow: None, claim, record_missing };
             }
         }
     }
@@ -2678,7 +2690,10 @@ fn fold_entries(fold: &mut Fold, sequence: u64, prepared: &Prepared) -> Vec<Reso
             }
             Err(reason) => {
                 // The refused entry still runs: its writes count from here, or are unknown.
-                if *reason == StampRefusal::UnmappedEntry && prepared.sw.is_some() {
+                // A record-less entry of a sealed construction whose writes were walked is no unproved write: only
+                // a shadow that could not be walked (Unknown) poisons the epoch.
+                let walked = entry.record_missing && matches!(entry.shadow, Some(Shadow::Known(..)));
+                if *reason == StampRefusal::UnmappedEntry && prepared.sw.is_some() && !walked {
                     ue::record_unproved_writes(prepared.epoch);
                 }
                 let shadow = if *reason == StampRefusal::UnmappedEntry && prepared.sw.is_none() {
@@ -2769,6 +2784,12 @@ pub(in crate::gpu) fn apply_walks(sequence: u64, prepared: &Prepared, walks: Wal
     // The graphics queue's tail, before any refusal below: every armed graphics submission is the entry the queue
     // ran last, whether or not it is folded (`ue::serial`). `tail` is the one before this submission.
     let tail = ue::serial::note(epoch, sequence, prepared);
+    // The first use of each construction is the first entry the queue applies over it, whoever won the claim.
+    if prepared.epoch == epoch {
+        for (ordinal, entry) in prepared.entries.iter().enumerate() {
+            if let Some(claim) = &entry.claim { claim.note(epoch, sequence, prepared.queue, ordinal as u32, entry.map_gen, tail); }
+        }
+    }
     if !sw::legacy() && prepared.epoch != epoch {
         sw::unknown_writes(epoch);
         return;
@@ -2894,6 +2915,25 @@ fn read_now(at: u64) -> Option<u32> {
     None
 }
 
+/// Whether the draws and dispatches ordered before `draw` in `stream` are proven not to write anything `ranges` names,
+/// over the pinned facts (`WalkStamp::reach`, and the bind-time credit, which has no walk of the fold's).
+fn reach_over(
+    stream: &Stream, facts: Option<&reach::Pinned>, draw: u64, ranges: &dyn Fn() -> Vec<Range<u64>>,
+) -> Result<(), StampRefusal> {
+    let start = flightrec::now();
+    let current = || facts.is_none_or(reach::Pinned::is_current);
+    let verdict = if current() {
+        reach::shader_writes_reach(facts, &|visit| stream.visit_earlier(draw, facts, visit), ranges)
+    } else {
+        reach::Reach::Unknown
+    };
+    bump(REACH_TICKS, flightrec::now().saturating_sub(start));
+    match verdict {
+        reach::Reach::ProvenNone if current() => Ok(()),
+        _ => Err(StampRefusal::ShaderWriteUnknown),
+    }
+}
+
 impl WalkStamp {
     /// Whether the draws and dispatches ordered before the draw at `draw` are proven not to write anything this
     /// walk's recheck reads (reach.rs). A walk with no stream has no draw list: refused.
@@ -2901,19 +2941,7 @@ impl WalkStamp {
         if COUNTED { bump(WALK_REACH_LOOKUPS, 1); }
         let Some(stream) = &self.stream else { return Err(StampRefusal::ShaderWriteUnknown); };
         if COUNTED { bump(SHADER_WRITE_CHECK_LOOKUPS, 1); }
-        let start = flightrec::now();
-        let facts = self.facts.as_ref();
-        let current = || facts.is_none_or(reach::Pinned::is_current);
-        let verdict = if current() {
-            reach::shader_writes_reach(facts, &|visit| stream.visit_earlier(draw, facts, visit), &|| self.reach_ranges(stream))
-        } else {
-            reach::Reach::Unknown
-        };
-        bump(REACH_TICKS, flightrec::now().saturating_sub(start));
-        match verdict {
-            reach::Reach::ProvenNone if current() => Ok(()),
-            _ => Err(StampRefusal::ShaderWriteUnknown),
-        }
+        reach_over(stream, self.facts.as_ref(), draw, &|| self.reach_ranges(stream))
     }
 
     /// Every range of guest memory the recheck of a lookup reads: the SET words the values rest on, the 0x9F

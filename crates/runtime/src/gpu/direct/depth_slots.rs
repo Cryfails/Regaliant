@@ -1,0 +1,1307 @@
+//! Native lowering of the Spot pass's family-2 slot draws (DrawIndexOffset form only).
+//!
+//! The game issues slots 1 and 3 of a Spot pass through its model-list renderer (consumer 0 at `0xab57d0`): technique 0
+//! for slot 1 (`0xa1303c`) and `0xc` for slot 3 (`0xa1307f`), one `DrawIndexOffset` per row (`0x91440c`). This module
+//! turns the checked words of one such row into a typed `SlotDraw`, looks its shader pair up in the native store,
+//! values its bindings and appends the Vulkan commands to the held list. Native means the game's data, values, order
+//! and results are the PS5 game's own; the engine's side (Vulkan, the translator and its store, buffers, bindings) is
+//! ours. Every value a draw uses is a `Field` the readers proved. The old core may only compare (`Witness`) or veto.
+//!
+//! The call order the integration wires, once per Spot pass and then once per draw:
+//!
+//! 1. `SlotPass::check` (pass inventory forms, inherited state) gives a `CheckedPass`.
+//! 2. `SlotDraw::from_words(&checked, &words)` gives the draw, or a `Refused`.
+//! 3. `SlotDraw::lookup(&store)` gives the `Stored` pair, or `slot_pair_unstored`.
+//! 4. `SlotDraw::bind(..)` evaluates the guest words and resolves the resources into a `SlotRun`.
+//! 5. `SlotRun::push` adds the run to the part's `PartRecorder` after its `start`; `append` records one draw.
+//!
+//! Nothing here runs unless `native_pass::boot_request().prepare` is set (`armed`): `from_words`, `check` and the
+//! recorder entry points return `slot_off` first, before reading a field, a guest word or the store.
+
+use ash::vk;
+
+use super::bindings::{Cx, Descriptor, Descriptors, GuestWords, INFO_DWORDS, PartWords, StageEval, Tally, UserWords, evaluate_stage};
+use super::counts::C2Price;
+use super::derive::Index;
+use super::device::{Capabilities, Device};
+use super::draw::Draw;
+use super::part::{self, DsRegs, EmitState, GS_USER_DATA, GameFixed, RasterEmission, RasterRegs, Refusal};
+use super::plan::{Lowered, LoweredResource, LoweredStage, Src, WRITE_STAGES};
+use super::record::{Class, Field, VertexStream, Version};
+use super::ring::RING_BYTES;
+use super::store::{Binding, PreparedObjects};
+use super::store_client::{self, SealedPair};
+use super::walk::{IndexBinding, PartRecorder, PreparedRun};
+use super::super::{readers::PacketHeader, tables};
+
+pub(in crate::gpu::native_pass) const SLOT_0: u8 = 0;
+pub(in crate::gpu::native_pass) const SLOT_1: u8 = 1;
+pub(in crate::gpu::native_pass) const SLOT_3: u8 = 3;
+/// `u32[C+0x138]` at each slot's consumer call: `0xa13008` for slots 0 and 1, `0xa13063` for slot 3.
+const TECHNIQUE_SLOT_1: u32 = 0;
+const TECHNIQUE_SLOT_3: u32 = 0xc;
+/// `u32[row+0x18]` bit 3: the row takes the DrawIndexIndirectMulti path (`0xaba900`).
+const ROW_MULTI: u32 = 8;
+/// `u32[E+8]` bit 2: the encoder binds no index buffer, and the multi path is not taken.
+const ENCODER_NO_INDEX: u32 = 4;
+/// The only primitive the slot draws carry: the literal 4 `0xac3580` passes to `0x914360`.
+const TRIANGLE_LIST: u32 = 4;
+/// The word of a root table's slot table that names the root semantic (`store_client::ROOT_SEMANTIC`).
+const UD_DIRECT: u64 = 0;
+const ROOT_SEMANTIC: u64 = 1;
+const VTE_DIRECT: u32 = 0x43f;
+
+/// Whether the native pass is armed for this boot. Off means no work: no read, no store access, no storage.
+pub(in crate::gpu::native_pass) fn armed() -> bool {
+    super::super::boot_request().prepare
+}
+
+// ---------------------------------------------------------------------------------------------
+// Refusals
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_pass) enum SlotRefusal {
+    /// The native pass is not armed.
+    Off,
+    /// The pass record shows slot 0 draws.
+    Slot0,
+    /// The pass record shows a kind-6 fade-out walk.
+    FadeWalk,
+    /// The pass record shows the optional drawer (`0xa1305e`, draws at `0xa9ccd1`).
+    OptionalDrawer,
+    /// The row takes the DrawIndexIndirectMulti path (`0xa2a20a`), or the pass record shows such draws.
+    IndirectMulti,
+    /// A slot the Spot pass does not have.
+    UnknownSlot,
+    /// The technique at the call is not the slot's (slot 1: 0, slot 3: 0xc).
+    Technique,
+    /// A word is unread, or its source is not one the lowering accepts for it.
+    StateUnread,
+    /// A binding source (root, stream, index choice, instance word) is unproven or inconsistent.
+    BindingUnproven,
+    /// Colour writes or blending are not proven off for the depth-only pass.
+    ColourWrite,
+    /// The stencil words or references that the draw consumes are not proven.
+    StencilUnproven,
+    /// The pair has no store entry.
+    PairUnstored,
+    /// The capture's pair id and the store's resolution of the stage headers name different objects.
+    PairDiffers,
+    /// Not a triangle list.
+    Topology,
+    /// The index range is empty, unaligned or outside the geometry's index buffer.
+    IndexBounds,
+    /// A refusal the shared lowering names.
+    State(Refusal),
+}
+
+impl SlotRefusal {
+    pub(in crate::gpu::native_pass) const OWN: &[Self] = &[
+        Self::Off, Self::Slot0, Self::FadeWalk, Self::OptionalDrawer, Self::IndirectMulti, Self::UnknownSlot,
+        Self::Technique, Self::StateUnread, Self::BindingUnproven, Self::ColourWrite, Self::StencilUnproven,
+        Self::PairUnstored, Self::PairDiffers, Self::Topology, Self::IndexBounds,
+    ];
+
+    pub(in crate::gpu::native_pass) const fn name(self) -> &'static str {
+        match self {
+            Self::Off => "slot_off",
+            Self::Slot0 => "slot0_unsupported",
+            Self::FadeWalk => "fade_walk_unsupported",
+            Self::OptionalDrawer => "optional_drawer_unsupported",
+            Self::IndirectMulti => "indirect_multi_unsupported",
+            Self::UnknownSlot => "slot_unknown",
+            Self::Technique => "slot_technique_differs",
+            Self::StateUnread => "slot_state_unread",
+            Self::BindingUnproven => "slot_binding_unproven",
+            Self::ColourWrite => "slot_colour_write",
+            Self::StencilUnproven => "slot_stencil_unproven",
+            Self::PairUnstored => "slot_pair_unstored",
+            Self::PairDiffers => "slot_pair_differs",
+            Self::Topology => "slot_topology_unsupported",
+            Self::IndexBounds => "slot_index_bounds",
+            Self::State(refusal) => refusal.name(),
+        }
+    }
+}
+
+/// A named refusal and the field that caused it (empty when no single field did).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_pass) struct Refused {
+    pub reason: SlotRefusal,
+    pub field: &'static str,
+}
+
+impl Refused {
+    const fn new(reason: SlotRefusal, field: &'static str) -> Self { Self { reason, field } }
+
+    const fn state(refusal: Refusal, field: &'static str) -> Self { Self::new(SlotRefusal::State(refusal), field) }
+
+    pub(in crate::gpu::native_pass) const fn name(self) -> &'static str { self.reason.name() }
+}
+
+type Check<T> = Result<T, Refused>;
+
+/// A word the readers proved, from either source class the family-2 words come from: a reader receipt (CPU title and
+/// row words) or a reaching generation (words the card or a later consumer reads).
+fn take<T: Copy>(field: Field<T>, name: &'static str) -> Check<T> {
+    match field {
+        Field::Read { value, class, version } if matches!((class, version),
+            (Class::Title, Version::Receipt(_)) | (Class::CardData, Version::Reaching { .. })) => Ok(value),
+        Field::Read { .. } | Field::Unreadable { .. } => Err(Refused::new(SlotRefusal::StateUnread, name)),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The pass
+
+/// What the pass record shows the game issued in this Spot pass: the number of draws of each form this lowering does
+/// not own. Any nonzero count keeps the whole pass old; an unread count does too.
+#[derive(Clone, Copy)]
+pub(in crate::gpu::native_pass) struct PassForms {
+    pub slot0: Field<u32>,
+    pub fade_walks: Field<u32>,
+    pub optional_drawers: Field<u32>,
+    pub indirect_multi: Field<u32>,
+}
+
+impl PassForms {
+    pub(in crate::gpu::native_pass) fn check(&self) -> Check<()> {
+        let rows = [
+            (self.slot0, "forms.slot0", SlotRefusal::Slot0),
+            (self.fade_walks, "forms.fade_walks", SlotRefusal::FadeWalk),
+            (self.optional_drawers, "forms.optional_drawers", SlotRefusal::OptionalDrawer),
+            (self.indirect_multi, "forms.indirect_multi", SlotRefusal::IndirectMulti),
+        ];
+        for (count, name, reason) in rows {
+            if take(count, name)? != 0 { return Err(Refused::new(reason, name)); }
+        }
+        Ok(())
+    }
+}
+
+/// The state every slot draw of the pass inherits: the words the pass's own calls set (`0xa12ed1` attachments,
+/// `0xa12ffc` depth/stencil preset, the viewport and scissor, the clip word), each as the readers proved it.
+#[derive(Clone, Copy)]
+pub(in crate::gpu::native_pass) struct SlotPass {
+    pub forms: PassForms,
+    /// The render area (width, height).
+    pub extent: Field<[u32; 2]>,
+    /// All eight colour slots of the pass bind are null.
+    pub colours_null: Field<bool>,
+    /// PA_CL_CLIP_CNTL (context 0x204).
+    pub clip: Field<u32>,
+    /// PA_CL_VTE_CNTL (0x206).
+    pub vte: Field<u32>,
+    /// PA_CL_VPORT scale/offset words, 0x10f to 0x114.
+    pub viewport: Field<[u32; 6]>,
+    /// The four (top-left, bottom-right) scissor word pairs: 0x00c, 0x081, 0x090 and 0x094.
+    pub scissors: Field<[(u32, u32); 4]>,
+    /// DB_Z_INFO and DB_STENCIL_INFO (0x010, 0x011).
+    pub depth_words: Field<[u32; 2]>,
+    /// DB_DEPTH_CONTROL (0x200) and DB_STENCIL_CONTROL (0x10b): the preset the pass set.
+    pub controls: Field<[u32; 2]>,
+    /// The stencil reference and mask words (0x10c, 0x10d). Read only when the controls make them matter.
+    pub stencil: Field<[u32; 2]>,
+    /// DB_RENDER_CONTROL (0x000).
+    pub db_render: Field<u32>,
+    /// The four sample registers 0x201, 0x292, 0x293 and 0x2f8.
+    pub samples: Field<[u32; 4]>,
+    /// The console reset of the sample mask is proven to stand (no game write in the closed window).
+    pub sample_mask_reset: Field<bool>,
+    /// The console reset of alpha to coverage is proven to stand.
+    pub alpha_to_coverage_reset: Field<bool>,
+}
+
+const SAMPLE_REGISTERS: [u16; 4] = [0x201, 0x292, 0x293, 0x2f8];
+
+/// The context registers and words a draw's lowering took, for the integration to compare with the old core's live
+/// registers. A mismatch vetoes the draw; the old core never supplies a value.
+#[derive(Clone, Copy)]
+pub(in crate::gpu::native_pass) struct Witness {
+    words: [(u16, u32); 40],
+    len: u8,
+}
+
+impl Witness {
+    const fn new() -> Self { Self { words: [(0, 0); 40], len: 0 } }
+
+    fn push(&mut self, register: u16, word: u32) {
+        self.words[usize::from(self.len)] = (register, word);
+        self.len += 1;
+    }
+
+    /// (context register index, word), in the order taken.
+    pub(in crate::gpu::native_pass) fn words(&self) -> &[(u16, u32)] { &self.words[..usize::from(self.len)] }
+}
+
+impl std::fmt::Debug for Witness {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.debug_list().entries(self.words()).finish() }
+}
+
+/// The pass state after its checks, shared by every slot draw of the pass.
+#[derive(Clone, Copy, Debug)]
+pub(in crate::gpu::native_pass) struct CheckedPass {
+    extent: (u32, u32),
+    viewport: [u32; 6],
+    scissor: vk::Rect2D,
+    samples: vk::SampleCountFlags,
+    depth_clamp: bool,
+    controls: [u32; 2],
+    zinfo: u32,
+    db_render: u32,
+    stencil: [u32; 2],
+    depth_aspect: bool,
+    stencil_aspect: bool,
+    witness: Witness,
+}
+
+fn raster_samples(control: [u32; 4], zinfo: u32) -> Check<vk::SampleCountFlags> {
+    // One sample: the console's single-sample setup. DB_Z_INFO's two bits name the depth surface's sample count.
+    if control != [0, 2, 0x0602_0000, 0] { return Err(Refused::state(Refusal::SampleCountUnsupported, "pass.samples")); }
+    if zinfo & 0xc != 0 { return Err(Refused::state(Refusal::SampleCountDiffers, "pass.samples")); }
+    Ok(vk::SampleCountFlags::TYPE_1)
+}
+
+impl SlotPass {
+    /// The pass-level checks. `slot_off` when the native pass is not armed, with no field read.
+    pub(in crate::gpu::native_pass) fn check(&self) -> Check<CheckedPass> { self.check_armed(armed()) }
+
+    fn check_armed(&self, armed: bool) -> Check<CheckedPass> {
+        if !armed { return Err(Refused::new(SlotRefusal::Off, "")); }
+        self.forms.check()?;
+        let [width, height] = take(self.extent, "pass.extent")?;
+        if width == 0 || height == 0 || width > 16_384 || height > 16_384 {
+            return Err(Refused::state(Refusal::ViewportUnavailable, "pass.extent"));
+        }
+        let extent = (width, height);
+        if !take(self.colours_null, "pass.colours")? { return Err(Refused::new(SlotRefusal::ColourWrite, "pass.colours")); }
+        let mut witness = Witness::new();
+        let clip = take(self.clip, "pass.clip")?;
+        if clip & (1 << 22) != 0 { return Err(Refused::state(Refusal::RasterizerDiscardUnsupported, "pass.clip")); }
+        if !matches!(clip, 0 | 0x0c00_0000) { return Err(Refused::state(Refusal::ClipUnavailable, "pass.clip")); }
+        witness.push(0x204, clip);
+        let depth_clamp = part::depth_clamp_of(clip);
+        let [zinfo, sinfo] = take(self.depth_words, "pass.depth_words")?;
+        witness.push(0x010, zinfo);
+        witness.push(0x011, sinfo);
+        let samples_words = take(self.samples, "pass.samples")?;
+        for (register, word) in SAMPLE_REGISTERS.into_iter().zip(samples_words) { witness.push(register, word); }
+        let samples = raster_samples(samples_words, zinfo)?;
+        let vte = take(self.vte, "pass.vte")?;
+        witness.push(0x206, vte);
+        if vte != VTE_DIRECT { return Err(Refused::state(Refusal::ViewportUnavailable, "pass.vte")); }
+        let words = take(self.viewport, "pass.viewport")?;
+        for (register, word) in (0x10f..=0x114).zip(words) { witness.push(register, word); }
+        let (viewport, approximated) = part::viewport_of(vte, words, extent);
+        if approximated { return Err(Refused::state(Refusal::ViewportUnavailable, "pass.viewport")); }
+        let scissors = take(self.scissors, "pass.scissors")?;
+        for (base, (top_left, bottom_right)) in [0x00c, 0x081, 0x090, 0x094].into_iter().zip(scissors) {
+            witness.push(base, top_left);
+            witness.push(base + 1, bottom_right);
+        }
+        let (x0, y0, x1, y1) = part::scissor_of(scissors, samples_words[1] & 2 != 0, extent);
+        if x1 <= x0 || y1 <= y0 { return Err(Refused::state(Refusal::Target, "pass.scissors")); }
+        let scissor = vk::Rect2D {
+            offset: vk::Offset2D { x: x0, y: y0 },
+            extent: vk::Extent2D { width: (x1 - x0) as u32, height: (y1 - y0) as u32 },
+        };
+        let controls @ [dctl, sctl] = take(self.controls, "pass.controls")?;
+        witness.push(0x200, dctl);
+        witness.push(0x10b, sctl);
+        let db_render = take(self.db_render, "pass.db_render")?;
+        witness.push(0x000, db_render);
+        if db_render != 0 { return Err(Refused::state(Refusal::ClearSubstitution, "pass.db_render")); }
+        if !take(self.sample_mask_reset, "pass.sample_mask")? {
+            return Err(Refused::state(Refusal::SampleMaskUnread, "pass.sample_mask"));
+        }
+        if !take(self.alpha_to_coverage_reset, "pass.alpha_to_coverage")? {
+            return Err(Refused::state(Refusal::AlphaCoverageUnread, "pass.alpha_to_coverage"));
+        }
+        let stencil = if part::stencil_consumed(dctl, sctl) {
+            let words = take(self.stencil, "pass.stencil").map_err(|refused| Refused { reason: SlotRefusal::StencilUnproven, ..refused })?;
+            witness.push(0x10c, words[0]);
+            witness.push(0x10d, words[1]);
+            words
+        } else {
+            [0; 2]
+        };
+        let format = tables::depth_format(zinfo & 3, sinfo & 1 != 0)
+            .map_err(|_| Refused::state(Refusal::Target, "pass.depth_words"))?;
+        let aspects = crate::gpu::images::aspects(format);
+        if !aspects.contains(vk::ImageAspectFlags::DEPTH) { return Err(Refused::state(Refusal::Target, "pass.depth_words")); }
+        Ok(CheckedPass {
+            extent, viewport, scissor, samples, depth_clamp, controls, zinfo, db_render, stencil,
+            depth_aspect: true, stencil_aspect: aspects.contains(vk::ImageAspectFlags::STENCIL), witness,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The draw
+
+/// NUM_INSTANCES, the start instance (the word the vertex header's instance location names) and the vertex offset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_pass) struct SlotArgs {
+    pub instances: u32,
+    pub start_instance: u32,
+    pub base_vertex: i32,
+}
+
+/// The colour state the draw's material set: CB_TARGET_MASK (0x08e) and the blend-enable bit of each colour slot's
+/// CB_BLEND control (context 0x1e0 to 0x1e7, bit 30). A depth-only pass needs both zero.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_pass) struct SlotColour {
+    pub target_mask: u32,
+    pub blend_enable: u8,
+}
+
+/// The pair as the capture computes it and as the game registered its stages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_pass) struct SlotPair {
+    /// `capture::Program::id()`: the pair id the capture rows and the store's programs are keyed by.
+    pub id: u64,
+    pub vs: PacketHeader,
+    pub ps: Option<PacketHeader>,
+}
+
+/// The checked words of one slot draw.
+#[derive(Clone, Copy)]
+pub(in crate::gpu::native_pass) struct SlotWords {
+    pub slot: u8,
+    /// `u32[C+0x138]` at the consumer call.
+    pub technique: Field<u32>,
+    /// `u32[row+0x18]`.
+    pub row_flags: Field<u32>,
+    /// `u32[E+8]`.
+    pub encoder_flags: Field<u32>,
+    /// The part is a DynamicVertexData part (`u64[part+0x38] != 0`): its vertex bytes are not proven.
+    pub dynamic_vertex: Field<bool>,
+    /// The primitive `0xac3580` passes `0x914360`.
+    pub primitive: Field<u32>,
+    /// `u32[X+0x38]` and `u32[X+0x3c]`: the first index and the index count.
+    pub draw_range: Field<[u32; 2]>,
+    /// The geometry's index V# the index setter consumed (`geom+8`, `0x9142c0`).
+    pub index: Field<[u32; 4]>,
+    /// The mesh's 11-V# stream table (`[geom+0x290]`) and its address.
+    pub stream: Field<VertexStream>,
+    pub args: Field<SlotArgs>,
+    /// The root pair the setter `0x9819d0` was given: the address of the per-draw root table.
+    pub root: Field<[u32; 2]>,
+    /// PA_SU_SC_MODE_CNTL (0x205) the material's raster preset selected.
+    pub raster_mode: Field<u32>,
+    /// `u8[u64[C+0x68]+0xd86]`: the wireframe override.
+    pub wireframe: Field<u8>,
+    /// PA_SU_POLY_OFFSET words (0x2df to 0x2e3), read only when the mode word enables an offset.
+    pub poly: Field<[u32; 5]>,
+    pub colour: Field<SlotColour>,
+    /// DB_SHADER_CONTROL (0x203).
+    pub shader_control: Field<u32>,
+    pub pair: SlotPair,
+}
+
+/// A slot draw: its state, arguments and identities. No Vulkan handle is in it.
+#[derive(Clone, Debug)]
+pub(in crate::gpu::native_pass) struct SlotDraw {
+    pub slot: u8,
+    pub technique: u32,
+    pub draw: Draw,
+    pub index: Index,
+    pub first_index: u32,
+    pub index_count: u32,
+    pub args: SlotArgs,
+    pub stream: VertexStream,
+    pub root: [u32; 2],
+    pub pair: SlotPair,
+    pub state: EmitState,
+    pub ds: DsRegs,
+    pub extent: (u32, u32),
+    pub witness: Witness,
+}
+
+fn index_of(words: [u32; 4]) -> Index {
+    Index {
+        base: u64::from(words[0]) | (u64::from(words[1] & 0xffff) << 32),
+        width: if words[1] & 0x3fff_0000 == 0x4_0000 { 4 } else { 2 },
+        count: words[2],
+    }
+}
+
+fn polygon_fill(wireframe: u8, mode: u32) -> Check<()> {
+    // The title constructor at +0x902350: fill is (1, 2, 2). The wireframe override (line mode) is not lowered.
+    match (wireframe != 0, (mode >> 3) & 3, (mode >> 5) & 7, (mode >> 8) & 7) {
+        (false, 1, 2, 2) => Ok(()),
+        _ => Err(Refused::state(Refusal::PolygonModeUnsupported, "draw.raster_mode")),
+    }
+}
+
+impl SlotDraw {
+    /// The draw from its checked words and the pass. `slot_off` when the native pass is not armed.
+    pub(in crate::gpu::native_pass) fn from_words(pass: &CheckedPass, words: &SlotWords) -> Check<Self> {
+        Self::from_words_armed(armed(), pass, words)
+    }
+
+    fn from_words_armed(armed: bool, pass: &CheckedPass, w: &SlotWords) -> Check<Self> {
+        if !armed { return Err(Refused::new(SlotRefusal::Off, "")); }
+        let expected = match w.slot {
+            SLOT_0 => return Err(Refused::new(SlotRefusal::Slot0, "slot")),
+            SLOT_1 => TECHNIQUE_SLOT_1,
+            SLOT_3 => TECHNIQUE_SLOT_3,
+            _ => return Err(Refused::new(SlotRefusal::UnknownSlot, "slot")),
+        };
+        let technique = take(w.technique, "draw.technique")?;
+        if technique != expected { return Err(Refused::new(SlotRefusal::Technique, "draw.technique")); }
+        // The row's route: the multi path is another form; an inherited index is not a proven binding.
+        let multi = take(w.row_flags, "draw.row_flags")? & ROW_MULTI != 0;
+        let no_index = take(w.encoder_flags, "draw.encoder_flags")? & ENCODER_NO_INDEX != 0;
+        if multi && !no_index { return Err(Refused::new(SlotRefusal::IndirectMulti, "draw.row_flags")); }
+        if multi || no_index { return Err(Refused::new(SlotRefusal::BindingUnproven, "draw.index_inherited")); }
+        if take(w.dynamic_vertex, "draw.dynamic_vertex")? {
+            return Err(Refused::new(SlotRefusal::BindingUnproven, "draw.dynamic_vertex"));
+        }
+        let primitive = take(w.primitive, "draw.primitive")?;
+        if primitive != TRIANGLE_LIST || part::topology_of(primitive).is_none_or(|(_, _, rect)| rect) {
+            return Err(Refused::new(SlotRefusal::Topology, "draw.primitive"));
+        }
+        let [first_index, index_count] = take(w.draw_range, "draw.range")?;
+        let index_words = take(w.index, "draw.index")?;
+        let index = index_of(index_words);
+        let bytes = u64::from(index.width);
+        if index_count == 0 || index.base == 0 || index.base % bytes != 0
+            || first_index.checked_add(index_count).is_none_or(|end| end > index.count)
+            || !crate::gpu::cp::valid(index.base, u64::from(index.count) * bytes)
+        {
+            return Err(Refused::new(SlotRefusal::IndexBounds, "draw.index"));
+        }
+        let stream = take(w.stream, "draw.stream")?;
+        if stream.pointer == 0 || stream.vsharp[1] != stream.vsharp[9] || index_of(stream.vsharp[0]).base != index.base {
+            return Err(Refused::new(SlotRefusal::BindingUnproven, "draw.stream"));
+        }
+        let args = take(w.args, "draw.args")?;
+        if args.instances == 0 { return Err(Refused::state(Refusal::NumInstancesZero, "draw.args")); }
+        // The start instance is a user word the vertex header names. With none, nothing carries a start instance.
+        match w.pair.vs.instance {
+            None => return Err(Refused::new(SlotRefusal::StateUnread, "pair.vs.instance")),
+            Some(0) if args.start_instance != 0 => {
+                return Err(Refused::new(SlotRefusal::BindingUnproven, "draw.start_instance"));
+            }
+            Some(_) => {}
+        }
+        let root = take(w.root, "draw.root")?;
+        if root == [0; 2] { return Err(Refused::new(SlotRefusal::BindingUnproven, "draw.root")); }
+
+        let colour = take(w.colour, "draw.colour")?;
+        if colour.target_mask != 0 || colour.blend_enable != 0 {
+            return Err(Refused::new(SlotRefusal::ColourWrite, "draw.colour"));
+        }
+        let mode = take(w.raster_mode, "draw.raster_mode")?;
+        polygon_fill(take(w.wireframe, "draw.wireframe")?, mode)?;
+        let poly = if mode & (3 << 11) != 0 { take(w.poly, "draw.poly")? } else { [0; 5] };
+        let shader_control = take(w.shader_control, "draw.shader_control")?;
+        let [dctl, sctl] = pass.controls;
+        let consumed = part::stencil_consumed(dctl, sctl);
+        if consumed && shader_control & 6 != 0 { return Err(Refused::state(Refusal::StencilExportWords, "draw.shader_control")); }
+        let ds_regs = DsRegs {
+            depth_aspect: pass.depth_aspect, stencil_aspect: pass.stencil_aspect, zinfo: pass.zinfo, dctl,
+            db_render: pass.db_render, sctl, refm: pass.stencil[0], refm_bf: pass.stencil[1], shader_control,
+            export_tune: false,
+        };
+        part::ds_decision(&ds_regs, ds_regs.writes()).map_err(|refusal| Refused::state(refusal, "pass.controls"))?;
+        let ds = ds_regs.facts();
+        let raster = RasterRegs {
+            mode, rect: false, prim: primitive, indexed: true, restart_word: 0, dctl, sctl,
+            z_test: ds.z_test, z_write: ds.z_write, refm: ds.refm, refm_bf: ds.refm_bf, poly, depth_clear: 0, eq_bias: None,
+        }.facts();
+        let seven = GameFixed {
+            sample_mask: Some([!0; 2]), alpha_to_coverage: Some(false), alpha_to_one: Some(false),
+            // No colour attachment: a logic op has no result to change.
+            logic_rop: Some(0xcc), depth_clip: Some(!pass.depth_clamp), depth_bounds_off: dctl & 8 == 0,
+        }.checked(pass.depth_clamp).map_err(|refusal| Refused::state(refusal, "pass.fixed"))?;
+        let emission = RasterEmission {
+            discard: false, polygon: vk::PolygonMode::FILL, line_width: 1.0f32.to_bits(), samples: pass.samples,
+        };
+        let (topology, _, _) = part::topology_of(primitive).ok_or(Refused::new(SlotRefusal::Topology, "draw.primitive"))?;
+        let state = EmitState::from_facts(
+            topology, pass.viewport, pass.scissor, &raster, &ds, pass.depth_clamp, &seven, emission,
+        );
+        let mut witness = pass.witness;
+        witness.push(0x205, mode);
+        witness.push(0x203, shader_control);
+        if mode & (3 << 11) != 0 {
+            for (register, word) in (0x2df..=0x2e3).zip(poly) { witness.push(register, word); }
+        }
+        Ok(Self {
+            slot: w.slot, technique, index, first_index, index_count, args, stream, root, pair: w.pair, state, ds: ds_regs,
+            extent: pass.extent, witness,
+            draw: Draw::Expanded(index_count, args.instances, first_index, args.base_vertex, args.start_instance),
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The store
+
+#[derive(Clone, Copy)]
+pub(in crate::gpu::native_pass) struct StoreLimits {
+    pub caps: Capabilities,
+    pub max_push: u32,
+    pub push_constants: u32,
+}
+
+/// The native store as the lookup sees it. `LiveStore` is the production one.
+pub(in crate::gpu::native_pass) trait SlotStore {
+    /// The stage headers' resolution (the registered stages, then the store by their ids).
+    fn resolve(&self, vs: PacketHeader, ps: Option<PacketHeader>) -> Result<SealedPair, Refusal>;
+    fn objects(&self, handle: u16) -> Option<PreparedObjects>;
+    /// The store's program of a capture pair id.
+    fn by_pair_id(&self, id: u64) -> Option<PreparedObjects>;
+    fn lowered(&self, handle: u16) -> Option<Result<&'static Lowered, Refusal>>;
+    fn layout(&self, handle: u16) -> Option<&'static [Binding]>;
+    fn limits(&self) -> Option<StoreLimits>;
+}
+
+pub(in crate::gpu::native_pass) struct LiveStore;
+
+impl SlotStore for LiveStore {
+    fn resolve(&self, vs: PacketHeader, ps: Option<PacketHeader>) -> Result<SealedPair, Refusal> {
+        store_client::resolve_at_seal(vs, ps)
+    }
+
+    fn objects(&self, handle: u16) -> Option<PreparedObjects> { store_client::objects(handle) }
+
+    fn by_pair_id(&self, id: u64) -> Option<PreparedObjects> {
+        crate::gpu::vk::try_ctx()?.direct.as_ref()?.store.as_ref()?.lookup_pair(id)
+    }
+
+    fn lowered(&self, handle: u16) -> Option<Result<&'static Lowered, Refusal>> { store_client::plan::lowered(handle) }
+
+    fn layout(&self, handle: u16) -> Option<&'static [Binding]> {
+        crate::gpu::vk::try_ctx()?.direct.as_ref()?.store.as_ref()?.binding_layout(handle).map(|(_, _, layout)| layout)
+    }
+
+    fn limits(&self) -> Option<StoreLimits> {
+        let ctx = crate::gpu::vk::try_ctx()?;
+        Some(StoreLimits {
+            caps: ctx.direct.as_ref()?.capabilities, max_push: ctx.max_push, push_constants: ctx.limits.max_push_constants_size,
+        })
+    }
+}
+
+/// A draw's pair found in the store, with everything the binding needs.
+#[derive(Clone, Copy)]
+pub(in crate::gpu::native_pass) struct Stored {
+    pub handle: u16,
+    pub sealed: SealedPair,
+    pub objects: PreparedObjects,
+    pub lowered: &'static Lowered,
+    pub layout: &'static [Binding],
+    pub limits: StoreLimits,
+}
+
+impl SlotDraw {
+    /// The store entry of the draw's pair, or `slot_pair_unstored`. The capture's pair id and the stage headers'
+    /// resolution must name the same objects. Nothing is read from the guest.
+    pub(in crate::gpu::native_pass) fn lookup(&self, store: &impl SlotStore) -> Check<Stored> {
+        let pair = self.pair;
+        let sealed = store.resolve(pair.vs, pair.ps).map_err(|refusal| match refusal {
+            Refusal::StoreMiss => Refused::new(SlotRefusal::PairUnstored, "pair"),
+            other => Refused::state(other, "pair"),
+        })?;
+        let unstored = || Refused::new(SlotRefusal::PairUnstored, "pair");
+        let objects = store.objects(sealed.handle).ok_or_else(unstored)?;
+        let by_id = store.by_pair_id(pair.id).ok_or_else(unstored)?;
+        if by_id.shaders != objects.shaders || by_id.pipeline_layout != objects.pipeline_layout {
+            return Err(Refused::new(SlotRefusal::PairDiffers, "pair.id"));
+        }
+        let lowered = store.lowered(sealed.handle).ok_or_else(unstored)?
+            .map_err(|refusal| Refused::state(refusal, "pair.lowered"))?;
+        // A depth-only draw cannot write a resource: the pair must be proven to store nothing.
+        if lowered.writes_resource || !lowered.writes.is_some_and(|writes|
+            writes.draw_no_address_stores() && writes.write_bits == [0; WRITE_STAGES])
+        {
+            return Err(Refused::state(Refusal::StageWrites, "pair.writes"));
+        }
+        let layout = store.layout(sealed.handle).ok_or_else(unstored)?;
+        let limits = store.limits().ok_or_else(unstored)?;
+        let program = Refused::state(Refusal::ProgramInterface, "pair.objects");
+        let [range] = objects.interface().push_ranges else { return Err(program) };
+        if range.offset != 0 || range.size != 8 || limits.push_constants < 8
+            || range.stage_flags != (vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
+            || !objects.push || !objects.sgpr_pc
+            || objects.set_layout == vk::DescriptorSetLayout::null() || objects.pipeline_layout == vk::PipelineLayout::null()
+            || objects.shaders.geometry != vk::ShaderEXT::null()
+            || (objects.shaders.fragment != vk::ShaderEXT::null()) != lowered.pixel.is_some()
+            || lowered.pixel.is_some() != pair.ps.is_some()
+        {
+            return Err(program);
+        }
+        if let Some((_, control)) = &lowered.pixel {
+            if *control != sealed.ps_word || *control != self.ds.shader_control {
+                return Err(Refused::state(Refusal::ShaderControl, "pair.ps_word"));
+            }
+        }
+        self.state.validate(limits.caps, objects.shaders).map_err(|_| program)?;
+        Ok(Stored { handle: sealed.handle, sealed, objects, lowered, layout, limits })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Bindings
+
+/// The engine's resources for a draw: the index range's placement and each resource's descriptor. The integration
+/// answers these from its R-RES walk. A miss is a refusal; the answer never comes from the old core's binds.
+pub(in crate::gpu::native_pass) trait SlotResolver {
+    /// The index buffer binding that holds `index`'s range from its first element.
+    fn index(&mut self, index: Index) -> Option<IndexBinding>;
+    /// The descriptor and the translator's info words of one resource, from its raw V#, T# or S# words.
+    fn resource(&mut self, resource: &LoweredResource, pixel: bool, raw: &[u32]) -> Option<(Descriptor, [u32; INFO_DWORDS])>;
+}
+
+/// One draw's prepared run: the state its first member binds and its bindings. The SGPR words it points at are in
+/// the part's block (`packed`), which the integration uploads once and gives the recorder's `start`.
+pub(in crate::gpu::native_pass) struct SlotRun {
+    pub state: EmitState,
+    pub run: PreparedRun,
+    pub handle: u16,
+}
+
+impl SlotRun {
+    /// Add the run to the part's recorder; it is the run `recorder`'s next ordinal.
+    pub(in crate::gpu::native_pass) fn push(self, recorder: &mut PartRecorder) { recorder.push(self.state, self.run); }
+}
+
+fn root_slot(cx: &mut Cx<'_>, user_data: u64, count: u8) -> Result<u8, Refusal> {
+    if user_data == 0 { return Err(Refusal::Root); }
+    let mut table = [0u8; 8];
+    cx.copy(user_data.checked_add(UD_DIRECT).ok_or(Refusal::BindRead)?, &mut table, true)?;
+    let entry = u64::from_le_bytes(table).checked_add(2 * ROOT_SEMANTIC).ok_or(Refusal::BindRead)?;
+    let mut slot = [0u8; 2];
+    cx.copy(entry, &mut slot, true)?;
+    let slot = u16::from_le_bytes(slot);
+    if slot == 0xffff { return Err(Refusal::Root); }
+    u8::try_from(slot).ok().filter(|&slot| u16::from(slot) + 2 <= u16::from(count)).ok_or(Refusal::ProgramInterface)
+}
+
+fn pack(packed: &mut Vec<u32>, words: &[u32]) -> Result<(u32, usize), Refusal> {
+    let first = packed.len();
+    first.checked_add(words.len()).filter(|&end| end <= RING_BYTES / 4).ok_or(Refusal::SgprRoomShort)?;
+    packed.extend_from_slice(words);
+    Ok((first as u32, first))
+}
+
+impl SlotDraw {
+    /// Value the draw's guest words and resolve its resources. `mem` is the checked reader; its reads are logged in
+    /// `words.reads` for the settle check the integration owns. `packed` is the part's SGPR block, appended to. On a
+    /// refusal nothing is left in `words`; `packed` is cut back to its length at entry.
+    pub(in crate::gpu::native_pass) fn bind(
+        &self, stored: &Stored, mem: &mut dyn GuestWords, resolver: &mut dyn SlotResolver, words: &mut PartWords,
+        packed: &mut Vec<u32>,
+    ) -> Check<SlotRun> {
+        let before = packed.len();
+        let result = self.bind_stages(stored, mem, resolver, words, packed);
+        if result.is_err() {
+            words.clear();
+            packed.truncate(before);
+        }
+        result
+    }
+
+    fn bind_stages(
+        &self, stored: &Stored, mem: &mut dyn GuestWords, resolver: &mut dyn SlotResolver, words: &mut PartWords,
+        packed: &mut Vec<u32>,
+    ) -> Check<SlotRun> {
+        let interface = |refusal| Refused::state(refusal, "bind");
+        let lowered = stored.lowered;
+        let layout = stored.layout;
+        let objects = stored.objects;
+        words.clear();
+        let mut tally = Tally::default();
+        let headers = [Some((false, &lowered.vertex, self.pair.vs)),
+            lowered.pixel.as_ref().zip(self.pair.ps).map(|((stage, _), header)| (true, stage, header))];
+        // The start instance word: the vertex header's instance location, as in the run evaluator.
+        let location = self.pair.vs.instance.ok_or(Refused::new(SlotRefusal::StateUnread, "pair.vs.instance"))?;
+        let instance_word = match location {
+            0 => None,
+            location => Some(location.checked_sub(GS_USER_DATA).filter(|&k| k < 32)
+                .ok_or_else(|| interface(Refusal::ProgramInterface))? as u8),
+        };
+        if lowered.vertex.base_instance.is_some() && lowered.vertex.base_instance != instance_word {
+            return Err(interface(Refusal::ProgramInterface));
+        }
+        let PartWords { values, reads } = &mut *words;
+        let mut cx = Cx { mem, log: reads, tally: &mut tally };
+        for (pixel, stage, header) in headers.into_iter().flatten() {
+            if !header.complete { return Err(interface(Refusal::HeaderChanged)); }
+            if header.user_end() != Some(stage.user_count) { return Err(interface(Refusal::ProgramInterface)); }
+            let instance = if pixel { None } else { instance_word };
+            let root = if (0..stage.user_count).any(|k| Some(k) != instance) {
+                let slot = root_slot(&mut cx, header.root_user, stage.user_count).map_err(interface)?;
+                if instance.is_some_and(|k| k == slot || k == slot + 1) { return Err(interface(Refusal::ProgramInterface)); }
+                Some((slot, self.root))
+            } else {
+                None
+            };
+            let user = UserWords { count: stage.user_count, root, instance: instance.map(|k| (k, self.args.start_instance)) };
+            evaluate_stage(&mut cx, StageEval { stage, entry: header.entry, user }, values, 0, pixel).map_err(interface)?;
+        }
+        let index_binding = resolver.index(self.index).filter(|binding| binding.buffer != vk::Buffer::null()
+            && binding.offset % u64::from(self.index.width) == 0)
+            .ok_or(Refused::new(SlotRefusal::BindingUnproven, "bind.index"))?;
+        let mut descriptors = Descriptors::new();
+        let mut bases = [0; 2];
+        let limit = stored.limits.max_push as usize;
+        for (pixel, stage, _) in headers.into_iter().flatten() {
+            let i = usize::from(pixel);
+            if usize::from(stage.sgpr_pc) != i * 4 || usize::from(stage.descriptors) != 1 + stage.resources.len() {
+                return Err(interface(Refusal::ProgramInterface));
+            }
+            let stages = if pixel { vk::ShaderStageFlags::FRAGMENT } else { vk::ShaderStageFlags::VERTEX };
+            let put = |descriptors: &mut Descriptors, descriptor: Descriptor| {
+                let kind = match descriptor {
+                    Descriptor::Sgpr(_) | Descriptor::Buffer(..) => vk::DescriptorType::STORAGE_BUFFER,
+                    Descriptor::Image(..) => vk::DescriptorType::SAMPLED_IMAGE,
+                    Descriptor::Sampler(..) => vk::DescriptorType::SAMPLER,
+                };
+                if !layout.iter().any(|b| b.slot == descriptor.binding() && b.kind == kind.as_raw() as u32
+                    && b.count == 1 && b.stages == stages.as_raw())
+                {
+                    return Err(interface(Refusal::ProgramInterface));
+                }
+                descriptors.push(descriptor, limit).map_err(|_| interface(Refusal::ProgramInterface))
+            };
+            put(&mut descriptors, Descriptor::Sgpr(stage.sgpr_binding))?;
+            let block = words.sgpr(0, pixel).ok_or(interface(Refusal::ProgramInterface))?;
+            let (base, at) = pack(packed, block).map_err(interface)?;
+            bases[i] = base;
+            for (index, resource) in stage.resources.iter().enumerate() {
+                let (id, raw) = words.descriptor(0, pixel, index).ok_or(interface(Refusal::ProgramInterface))?;
+                if id != resource.resource || resource.written { return Err(interface(Refusal::ProgramInterface)); }
+                let (descriptor, info) = resolver.resource(resource, pixel, raw)
+                    .ok_or(Refused::state(Refusal::BindUnknown, "bind.resource"))?;
+                put(&mut descriptors, descriptor)?;
+                let dst = at + usize::from(resource.info_dst);
+                packed.get_mut(dst..dst + INFO_DWORDS).ok_or(interface(Refusal::ProgramInterface))?.copy_from_slice(&info);
+            }
+            for word in stage.words.iter() {
+                if let Src::Info { resource, .. } = word.src
+                    && !stage.resources.iter().any(|binding| binding.resource == resource)
+                {
+                    return Err(interface(Refusal::ProgramInterface));
+                }
+            }
+        }
+        if descriptors.items().len() != layout.len() { return Err(interface(Refusal::ProgramInterface)); }
+        let run = PreparedRun::new(objects.shaders, objects.pipeline_layout, descriptors, bases, index_binding);
+        Ok(SlotRun { state: self.state.clone(), run, handle: stored.handle })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The held list
+
+/// Record one slot draw into the held list through the part's recorder: the first draw of a run binds (shaders,
+/// state delta, descriptors, push bases, index); later draws of the run add one draw op. `run` is the ordinal the
+/// run was pushed at. False, with nothing recorded, for a run the recorder does not have or when not armed.
+///
+/// # Safety
+/// `device` is the shimmed device for `cb`, and this thread has claimed `cb` (`defer::claim`) with room reserved for
+/// the part, as `PartRecorder::issue` requires.
+pub(in crate::gpu::native_pass) unsafe fn append(
+    recorder: &mut PartRecorder, cb: vk::CommandBuffer, device: &ash::Device, direct: &Device, run: usize, draw: &SlotDraw,
+    price: &mut C2Price,
+) -> bool {
+    unsafe { append_armed(armed(), recorder, cb, device, direct, run, draw, price) }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn append_armed(
+    armed: bool, recorder: &mut PartRecorder, cb: vk::CommandBuffer, device: &ash::Device, direct: &Device, run: usize,
+    draw: &SlotDraw, price: &mut C2Price,
+) -> bool {
+    if !armed { return false; }
+    unsafe { recorder.issue(cb, device, direct, run, draw.draw, price) }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::bindings::tests::{ENTRY, Memory, ROOT, START, family_memory};
+    use super::super::emit::Viewport;
+    use super::super::plan::{Kind, family};
+    use super::super::record_tests::title;
+    use super::super::ring::Uploaded;
+    use super::super::shaders::GraphicsShaders;
+    use crate::gpu::vk::defer;
+    use ash::{ext, vk::Handle};
+
+    const CAPS: Capabilities = Capabilities {
+        geometry_shader: true, depth_bounds: true, depth_clamp: true, depth_bias_clamp: true, depth_clip: true,
+        alpha_to_one: true, logic_op: true, max_indirect_count: 64, draw_indirect_first_instance: true,
+        fill_mode_non_solid: true, wide_lines: true,
+    };
+    const INDEX_BASE: u64 = 0x4_0010_0000;
+    const PAIR_ID: u64 = 0x0291_bbcc_0f2b_3b5b;
+    const USER_DATA: u64 = 0x50_0000;
+    const SLOT_TABLE: u64 = 0x51_0000;
+    const MODE: u32 = 0x24a;
+
+    fn bits(values: [f32; 6]) -> [u32; 6] { values.map(f32::to_bits) }
+
+    fn pass() -> SlotPass {
+        let rect = (0u32, 0x0400_0400u32);
+        SlotPass {
+            forms: PassForms { slot0: title(0), fade_walks: title(0), optional_drawers: title(0), indirect_multi: title(0) },
+            extent: title([1024, 1024]),
+            colours_null: title(true),
+            clip: title(0),
+            vte: title(VTE_DIRECT),
+            viewport: title(bits([512.0, 512.0, -512.0, 512.0, 1.0, 0.0])),
+            scissors: title([rect; 4]),
+            depth_words: title([3, 0]),
+            // Z test and write, GREATER_OR_EQUAL: the reversed-Z depth the pass clears to 0.
+            controls: title([0x66, 0]),
+            stencil: unread("pass.stencil"),
+            db_render: title(0),
+            samples: title([0, 2, 0x0602_0000, 0]),
+            sample_mask_reset: title(true),
+            alpha_to_coverage_reset: title(true),
+        }
+    }
+
+    fn checked() -> CheckedPass { pass().check_armed(true).unwrap() }
+
+    fn header(root_user: u64) -> PacketHeader {
+        PacketHeader {
+            entry: ENTRY, root_user, pair_count: 0, pairs_matched: 0, hash: 7, complete: true, instance: Some(GS_USER_DATA + 2),
+            wave: Some(64), inputs: None, colors: None, early: None, user_end_plus_one: std::num::NonZeroU8::new(4),
+        }
+    }
+
+    fn index_words() -> [u32; 4] { [INDEX_BASE as u32, (INDEX_BASE >> 32) as u32 | 0x4_0000, 256, 0] }
+
+    fn stream() -> VertexStream {
+        let mut vsharp = [[0u32; 4]; 11];
+        vsharp[0] = index_words();
+        vsharp[1] = [9, 8, 7, 6];
+        vsharp[9] = [9, 8, 7, 6];
+        VertexStream { vsharp, pointer: 0x6000_0000 }
+    }
+
+    fn words() -> SlotWords {
+        SlotWords {
+            slot: SLOT_1,
+            technique: title(TECHNIQUE_SLOT_1),
+            row_flags: title(0),
+            encoder_flags: title(0),
+            dynamic_vertex: title(false),
+            primitive: title(TRIANGLE_LIST),
+            draw_range: title([6, 30]),
+            index: title(index_words()),
+            stream: title(stream()),
+            args: title(SlotArgs { instances: 2, start_instance: START, base_vertex: 0 }),
+            root: title([ROOT as u32, (ROOT >> 32) as u32]),
+            raster_mode: title(MODE),
+            wireframe: title(0),
+            poly: unread("draw.poly"),
+            colour: title(SlotColour { target_mask: 0, blend_enable: 0 }),
+            shader_control: title(0),
+            pair: SlotPair { id: PAIR_ID, vs: header(USER_DATA), ps: None },
+        }
+    }
+
+    fn unread<T>(name: &'static str) -> Field<T> { Field::unreadable(name, "fixture_missing", 0x123) }
+
+    fn draw(words: &SlotWords) -> Check<SlotDraw> { SlotDraw::from_words_armed(true, &checked(), words) }
+
+    fn refusal<T>(result: Check<T>) -> &'static str {
+        match result {
+            Err(refused) => refused.name(),
+            Ok(_) => panic!("the lowering was not refused"),
+        }
+    }
+
+    fn refused(f: impl FnOnce(&mut SlotWords)) -> Refused {
+        let mut w = words();
+        f(&mut w);
+        draw(&w).err().expect("the lowering was not refused")
+    }
+
+    fn with(f: impl FnOnce(&mut SlotWords)) -> &'static str { refused(f).name() }
+
+    fn layout() -> &'static [Binding] {
+        let stage = family::stage();
+        let storage = vk::DescriptorType::STORAGE_BUFFER.as_raw() as u32;
+        let vertex = vk::ShaderStageFlags::VERTEX.as_raw();
+        let mut rows = vec![Binding { slot: stage.sgpr_binding, kind: storage, count: 1, stages: vertex }];
+        rows.extend(stage.resources.iter().map(|resource| {
+            assert_eq!(resource.kind, Kind::Buffer);
+            Binding { slot: resource.binding, kind: storage, count: 1, stages: vertex }
+        }));
+        Box::leak(rows.into_boxed_slice())
+    }
+
+    fn objects() -> PreparedObjects {
+        PreparedObjects {
+            shaders: GraphicsShaders { vertex: vk::ShaderEXT::from_raw(0x11), geometry: vk::ShaderEXT::null(), fragment: vk::ShaderEXT::null() },
+            set_layout: vk::DescriptorSetLayout::from_raw(100), pipeline_layout: vk::PipelineLayout::from_raw(101),
+            layout_generation: 1, push: true, sgpr_pc: true,
+        }
+    }
+
+    struct Store {
+        id: u64,
+        miss: bool,
+        by_id: Option<PreparedObjects>,
+        lowered: &'static Lowered,
+        layout: &'static [Binding],
+    }
+
+    impl Store {
+        fn new() -> Self {
+            Self { id: PAIR_ID, miss: false, by_id: Some(objects()), lowered: Box::leak(Box::new(family::lowered())), layout: layout() }
+        }
+    }
+
+    impl SlotStore for Store {
+        fn resolve(&self, _: PacketHeader, _: Option<PacketHeader>) -> Result<SealedPair, Refusal> {
+            if self.miss { return Err(Refusal::StoreMiss); }
+            let receipt = store_client::StageReceipt { address_slot: 1, version_index: std::num::NonZeroU16::new(1).unwrap() };
+            Ok(SealedPair { handle: 3, vs: receipt, ps: None, ps_word: 0 })
+        }
+        fn objects(&self, handle: u16) -> Option<PreparedObjects> { (handle == 3).then(objects) }
+        fn by_pair_id(&self, id: u64) -> Option<PreparedObjects> { (id == self.id).then_some(self.by_id).flatten() }
+        fn lowered(&self, handle: u16) -> Option<Result<&'static Lowered, Refusal>> { (handle == 3).then_some(Ok(self.lowered)) }
+        fn layout(&self, handle: u16) -> Option<&'static [Binding]> { (handle == 3).then_some(self.layout) }
+        fn limits(&self) -> Option<StoreLimits> { Some(StoreLimits { caps: CAPS, max_push: 32, push_constants: 128 }) }
+    }
+
+    struct Resolver {
+        misses: bool,
+        resolved: usize,
+    }
+
+    impl SlotResolver for Resolver {
+        fn index(&mut self, _: Index) -> Option<IndexBinding> {
+            Some(IndexBinding { buffer: vk::Buffer::from_raw(12), offset: 32, format: vk::IndexType::UINT32 })
+        }
+
+        fn resource(&mut self, resource: &LoweredResource, _: bool, raw: &[u32]) -> Option<(Descriptor, [u32; INFO_DWORDS])> {
+            if self.misses { return None; }
+            self.resolved += 1;
+            assert_eq!(raw.len(), 4);
+            let info = vk::DescriptorBufferInfo { buffer: vk::Buffer::from_raw(99), offset: 0, range: 512 };
+            Some((Descriptor::Buffer(resource.binding, info), [10 * self.resolved as u32, 20, 30, 40]))
+        }
+    }
+
+    fn memory() -> Memory {
+        let mut memory = family_memory();
+        memory.put64(USER_DATA, SLOT_TABLE);
+        memory.put16(SLOT_TABLE + 2, 0);
+        memory
+    }
+
+    fn bound(draw: &SlotDraw) -> (Check<SlotRun>, Vec<u32>, Memory) {
+        let stored = draw.lookup(&Store::new()).unwrap();
+        let mut memory = memory();
+        let mut packed = vec![0xaaaa];
+        let result = draw.bind(&stored, &mut memory, &mut Resolver { misses: false, resolved: 0 }, &mut PartWords::default(), &mut packed);
+        (result, packed, memory)
+    }
+
+    #[test]
+    fn a_slot_1_draw_lowers_from_its_words() {
+        let draw = draw(&words()).unwrap();
+        assert_eq!((draw.slot, draw.technique), (SLOT_1, 0));
+        assert_eq!(draw.draw, Draw::Expanded(30, 2, 6, 0, START));
+        assert_eq!((draw.index.base, draw.index.width, draw.index.count), (INDEX_BASE, 4, 256));
+        assert_eq!((draw.first_index, draw.index_count, draw.root, draw.pair.id), (6, 30, [ROOT as u32, 0], PAIR_ID));
+        let state = &draw.state;
+        let (viewport, approximated) = part::viewport_of(VTE_DIRECT, bits([512.0, 512.0, -512.0, 512.0, 1.0, 0.0]), (1024, 1024));
+        assert!(!approximated);
+        assert_eq!(state.viewport, Viewport(viewport));
+        assert_eq!((state.scissor.offset.x, state.scissor.extent.width, state.scissor.extent.height), (0, 1024, 1024));
+        assert_eq!(state.topology, vk::PrimitiveTopology::TRIANGLE_LIST);
+        assert_eq!((state.cull, state.front), (vk::CullModeFlags::BACK, vk::FrontFace::COUNTER_CLOCKWISE));
+        assert_eq!((state.depth_test, state.depth_write, state.depth_compare), (true, true, vk::CompareOp::GREATER_OR_EQUAL));
+        assert_eq!((state.stencil_test, state.color_count, state.samples), (false, 0, vk::SampleCountFlags::TYPE_1));
+        assert_eq!((state.depth_bias_enable, state.polygon_mode, state.rasterizer_discard), (false, vk::PolygonMode::FILL, false));
+        assert!(state.colors.iter().all(|slot| !slot.enable && slot.write_mask.is_empty()));
+        // The words the old core's live registers can be compared with.
+        let registers: Vec<u16> = draw.witness.words().iter().map(|&(register, _)| register).collect();
+        assert!(registers.starts_with(&[0x204, 0x010, 0x011]) && registers.ends_with(&[0x205, 0x203]), "{registers:x?}");
+        assert!(draw.witness.words().contains(&(0x205, MODE)));
+    }
+
+    #[test]
+    fn slot_3_takes_technique_0xc_and_a_polygon_offset_takes_its_proven_words() {
+        let mut w = words();
+        w.slot = SLOT_3;
+        assert_eq!(refusal(draw(&w)), "slot_technique_differs");
+        w.technique = title(TECHNIQUE_SLOT_3);
+        w.raster_mode = title(MODE | 1 << 11);
+        assert_eq!(refusal(draw(&w)), "slot_state_unread");
+        w.poly = title([0.0f32.to_bits(), 32.0f32.to_bits(), 3.0f32.to_bits(), 0, 0]);
+        let draw = draw(&w).unwrap();
+        assert_eq!(draw.slot, SLOT_3);
+        assert_eq!((draw.state.depth_bias_enable, draw.state.depth_bias), (true, [3.0f32.to_bits(), 0, 2.0f32.to_bits()]));
+        assert!(draw.witness.words().contains(&(0x2e0, 32.0f32.to_bits())));
+    }
+
+    #[test]
+    fn the_pass_inventory_keeps_every_other_form_old() {
+        let forms = |f: fn(&mut PassForms)| {
+            let mut pass = pass();
+            f(&mut pass.forms);
+            refusal(pass.check_armed(true))
+        };
+        assert_eq!(forms(|f| f.slot0 = title(1)), "slot0_unsupported");
+        assert_eq!(forms(|f| f.fade_walks = title(2)), "fade_walk_unsupported");
+        assert_eq!(forms(|f| f.optional_drawers = title(1)), "optional_drawer_unsupported");
+        assert_eq!(forms(|f| f.indirect_multi = title(3)), "indirect_multi_unsupported");
+        assert_eq!(forms(|f| f.fade_walks = unread("forms.fade_walks")), "slot_state_unread");
+        // The first form in the game's order names the refusal.
+        assert_eq!(forms(|f| { f.slot0 = title(1); f.fade_walks = title(1); }), "slot0_unsupported");
+    }
+
+    #[test]
+    fn a_row_outside_slots_1_and_3_or_off_the_offset_route_refuses_by_name() {
+        assert_eq!(with(|w| w.slot = SLOT_0), "slot0_unsupported");
+        assert_eq!(with(|w| w.slot = 2), "slot_unknown");
+        assert_eq!(with(|w| w.technique = title(0xa)), "slot_technique_differs");
+        assert_eq!(with(|w| w.row_flags = title(ROW_MULTI)), "indirect_multi_unsupported");
+        assert_eq!(with(|w| w.row_flags = title(ROW_MULTI | 1)), "indirect_multi_unsupported");
+        // The index setter did not run: the draw uses whichever buffer the encoder last bound.
+        assert_eq!(with(|w| w.encoder_flags = title(ENCODER_NO_INDEX)), "slot_binding_unproven");
+        assert_eq!(with(|w| { w.row_flags = title(ROW_MULTI); w.encoder_flags = title(ENCODER_NO_INDEX); }), "slot_binding_unproven");
+        assert_eq!(with(|w| w.dynamic_vertex = title(true)), "slot_binding_unproven");
+        assert_eq!(with(|w| w.primitive = title(5)), "slot_topology_unsupported");
+        assert_eq!(with(|w| w.draw_range = title([250, 7])), "slot_index_bounds");
+        assert_eq!(with(|w| w.draw_range = title([0, 0])), "slot_index_bounds");
+        assert_eq!(with(|w| w.index = title([0, 0, 256, 0])), "slot_index_bounds");
+        assert_eq!(with(|w| w.stream = title(VertexStream { pointer: 0, ..stream() })), "slot_binding_unproven");
+        assert_eq!(with(|w| w.root = title([0, 0])), "slot_binding_unproven");
+        assert_eq!(with(|w| w.args = title(SlotArgs { instances: 0, start_instance: START, base_vertex: 0 })), "num_instances_zero");
+        assert_eq!(with(|w| w.pair.vs.instance = Some(0)), "slot_binding_unproven");
+        assert_eq!(with(|w| w.pair.vs.instance = None), "slot_state_unread");
+        assert_eq!(with(|w| w.wireframe = title(1)), "polygon_mode_unsupported");
+    }
+
+    #[test]
+    fn an_unread_or_wrongly_sourced_word_is_slot_state_unread() {
+        assert_eq!(with(|w| w.technique = unread("draw.technique")), "slot_state_unread");
+        assert_eq!(refused(|w| w.index = unread("draw.index")).field, "draw.index");
+        assert_eq!(with(|w| w.stream = unread("draw.stream")), "slot_state_unread");
+        assert_eq!(with(|w| w.raster_mode = unread("draw.raster_mode")), "slot_state_unread");
+        assert_eq!(with(|w| w.shader_control = unread("draw.shader_control")), "slot_state_unread");
+        // A header-pair or indirect-publication source is not a proof for these words.
+        let wrong = Field::Read {
+            value: [6u32, 30], class: Class::HeaderPair,
+            version: Version::HeaderPair(crate::gpu::native_pass::readers::ProgramOrigin { header: 1, from: 1, through: 2 }),
+        };
+        let wrong_source = refused(|w| w.draw_range = wrong);
+        assert_eq!((wrong_source.name(), wrong_source.field), ("slot_state_unread", "draw.range"));
+        // Reaching card words are accepted.
+        let mut w = words();
+        w.root = Field::Read { value: [ROOT as u32, 0], class: Class::CardData, version: Version::Reaching { mapping: 1, generation: 2 } };
+        assert!(draw(&w).is_ok());
+    }
+
+    #[test]
+    fn colour_writes_and_blend_must_be_proven_off() {
+        assert_eq!(with(|w| w.colour = title(SlotColour { target_mask: 0xf, blend_enable: 0 })), "slot_colour_write");
+        assert_eq!(with(|w| w.colour = title(SlotColour { target_mask: 0, blend_enable: 1 })), "slot_colour_write");
+        assert_eq!(with(|w| w.colour = unread("draw.colour")), "slot_state_unread");
+        let mut p = pass();
+        p.colours_null = title(false);
+        assert_eq!(refusal(p.check_armed(true)), "slot_colour_write");
+        p.colours_null = unread("pass.colours");
+        assert_eq!(refusal(p.check_armed(true)), "slot_state_unread");
+    }
+
+    #[test]
+    fn stencil_words_are_needed_only_when_the_stencil_test_consumes_them() {
+        let mut p = pass();
+        // A stencil surface, and the stencil test on with a function and operations that change the result.
+        p.depth_words = title([3, 1]);
+        p.controls = title([0x67, 0x1]);
+        assert_eq!(refusal(p.check_armed(true)), "slot_stencil_unproven");
+        p.stencil = title([0x00ff_ff01, 0x00ff_ff01]);
+        let pass = p.check_armed(true).unwrap();
+        let mut w = words();
+        let draw = SlotDraw::from_words_armed(true, &pass, &w).unwrap();
+        assert!(draw.state.stencil_test);
+        assert_eq!(draw.state.stencil[0].reference, 1);
+        // The export tune's bits in the shader control change what the reference means.
+        w.shader_control = title(2);
+        assert_eq!(refusal(SlotDraw::from_words_armed(true, &pass, &w)), "stencil_export_words");
+        // The depth-only fixture has no stencil test: an unread stencil is not consulted.
+        assert!(draw_ok());
+    }
+
+    fn draw_ok() -> bool { draw(&words()).is_ok() }
+
+    #[test]
+    fn the_pass_state_it_inherits_is_checked_before_any_draw() {
+        let with = |f: fn(&mut SlotPass)| { let mut p = pass(); f(&mut p); refusal(p.check_armed(true)) };
+        assert_eq!(with(|p| p.clip = title(1 << 22)), "rasterizer_discard_unsupported");
+        assert_eq!(with(|p| p.clip = title(0x0400_0000)), "depth_clip");
+        assert_eq!(with(|p| p.vte = title(0)), "viewport_uncompared");
+        assert_eq!(with(|p| p.viewport = unread("pass.viewport")), "slot_state_unread");
+        assert_eq!(with(|p| p.db_render = title(1)), "clear_substitution");
+        assert_eq!(with(|p| p.samples = title([0, 2, 0x0602_0000, 1])), "sample_count_unsupported");
+        assert_eq!(with(|p| p.depth_words = title([0, 0])), "target_differs");
+        assert_eq!(with(|p| p.sample_mask_reset = title(false)), "sample_mask_unread");
+    }
+
+    #[test]
+    fn a_draw_must_test_depth_and_write_it() {
+        let lowered = |controls: [u32; 2]| {
+            let mut p = pass();
+            p.controls = title(controls);
+            SlotDraw::from_words_armed(true, &p.check_armed(true).unwrap(), &words())
+        };
+        // No depth or stencil test: no target. A test without a write: the draw changes nothing.
+        assert_eq!(refusal(lowered([0x60, 0])), "target_differs");
+        assert_eq!(refusal(lowered([0x62, 0])), "no_ds_effect");
+        assert!(lowered([0x66, 0]).is_ok());
+    }
+
+    #[test]
+    fn a_pair_with_no_store_entry_refuses_and_a_foreign_id_is_not_the_stores() {
+        let draw = draw(&words()).unwrap();
+        let stored = draw.lookup(&Store::new()).unwrap();
+        assert_eq!((stored.handle, stored.objects.shaders.vertex), (3, vk::ShaderEXT::from_raw(0x11)));
+        assert_eq!(refusal(draw.lookup(&Store { miss: true, ..Store::new() })), "slot_pair_unstored");
+        // The capture's id has no program in the store.
+        assert_eq!(refusal(draw.lookup(&Store { id: 1, ..Store::new() })), "slot_pair_unstored");
+        // The id names other objects than the headers' resolution.
+        let other = PreparedObjects { pipeline_layout: vk::PipelineLayout::from_raw(5), ..objects() };
+        assert_eq!(refusal(draw.lookup(&Store { by_id: Some(other), ..Store::new() })), "slot_pair_differs");
+        // A pair whose recipe reads a pixel stage the draw has none of, or that may write, is not lowered.
+        let mut lowered = family::lowered();
+        lowered.writes_resource = true;
+        assert_eq!(refusal(draw.lookup(&Store { lowered: Box::leak(Box::new(lowered)), ..Store::new() })), "c2:stage_writes");
+    }
+
+    #[test]
+    fn bindings_come_from_the_roots_words_and_the_guests_chain() {
+        let draw = draw(&words()).unwrap();
+        let (run, packed, memory) = bound(&draw);
+        let run = run.unwrap();
+        assert_eq!(run.handle, 3);
+        // The part's block: the first word already there, then the stage's 31 words from the evaluator.
+        assert_eq!(packed.len(), 1 + 31);
+        assert_eq!(packed[0], 0xaaaa);
+        assert_eq!(&packed[1..4], &[ROOT as u32, (ROOT >> 32) as u32, START]);
+        assert_eq!(&packed[1 + 21..1 + 25], &[10, 20, 30, 40]);
+        assert_eq!(&packed[1 + 25..1 + 29], &[20, 20, 30, 40]);
+        assert_eq!((packed[1 + 29], packed[1 + 30]), (ENTRY as u32, (ENTRY >> 32) as u32));
+        // Root slot table (2 reads) plus the family recipe's 7 reads.
+        assert_eq!(memory.copies, 2 + 7);
+        assert_eq!(run.state, draw.state);
+    }
+
+    #[test]
+    fn a_bind_that_cannot_resolve_leaves_nothing_behind() {
+        let draw = draw(&words()).unwrap();
+        let stored = draw.lookup(&Store::new()).unwrap();
+        let mut packed = vec![1, 2];
+        let mut scratch = PartWords::default();
+        let missing = draw.bind(&stored, &mut memory(), &mut Resolver { misses: true, resolved: 0 }, &mut scratch, &mut packed);
+        assert_eq!(missing.err().map(Refused::name), Some("bind_unknown"));
+        assert_eq!((packed, scratch.stage_count(), scratch.reads.len()), (vec![1, 2], 0, 0));
+        // A guest word that cannot be read is a named refusal, not a value.
+        let mut memory = memory();
+        memory.bytes.remove(&(SLOT_TABLE + 2));
+        let refused = draw.bind(&stored, &mut memory, &mut Resolver { misses: false, resolved: 0 }, &mut scratch, &mut vec![]);
+        assert_eq!(refused.err().map(Refused::name), Some("bind_read"));
+        // A root pair that is not the root slot's, in a header whose range is not the stage's.
+        let mut other = words();
+        other.pair.vs.user_end_plus_one = std::num::NonZeroU8::new(9);
+        let draw = self::draw(&other).unwrap();
+        let refused = draw.bind(&stored, &mut self::memory(), &mut Resolver { misses: false, resolved: 0 }, &mut scratch, &mut vec![]);
+        assert_eq!(refused.err().map(Refused::name), Some("program_interface"));
+    }
+
+    #[test]
+    fn off_is_zero_work_and_zero_reads() {
+        // Every field of the words and of the pass is unread. An armed lowering names the first; off never looks.
+        let mut w = words();
+        w.technique = unread("draw.technique");
+        w.index = unread("draw.index");
+        let mut p = pass();
+        p.forms.slot0 = unread("forms.slot0");
+        p.extent = unread("pass.extent");
+        assert_eq!(refusal(p.check_armed(false)), "slot_off");
+        assert_eq!(refusal(p.check_armed(true)), "slot_state_unread");
+        assert_eq!(refusal(SlotDraw::from_words_armed(false, &checked(), &w)), "slot_off");
+        assert_eq!(refusal(SlotDraw::from_words_armed(true, &checked(), &w)), "slot_state_unread");
+        assert_eq!(SlotRefusal::OWN.iter().filter(|r| r.name() == "slot_off").count(), 1);
+        if !armed() {
+            assert_eq!(refusal(pass().check()), "slot_off");
+            assert_eq!(refusal(SlotDraw::from_words(&checked(), &words())), "slot_off");
+        }
+    }
+
+    #[test]
+    fn every_named_refusal_is_distinct_and_the_requested_names_exist() {
+        let mut names: Vec<&str> = SlotRefusal::OWN.iter().map(|r| r.name()).collect();
+        for wanted in ["slot_pair_unstored", "slot_state_unread", "slot_binding_unproven", "slot_colour_write",
+            "slot_stencil_unproven", "fade_walk_unsupported", "optional_drawer_unsupported", "indirect_multi_unsupported",
+            "slot0_unsupported"]
+        {
+            assert!(names.contains(&wanted), "{wanted}");
+        }
+        names.sort_unstable();
+        let count = names.len();
+        names.dedup();
+        assert_eq!(names.len(), count);
+        assert_eq!(SlotRefusal::State(Refusal::StoreMiss).name(), "store_miss");
+    }
+
+    fn direct_device(device: &ash::Device) -> Device {
+        unsafe extern "system" fn no_proc(_: vk::Device, _: *const std::ffi::c_char) -> vk::PFN_vkVoidFunction { None }
+        let proc: vk::PFN_vkGetDeviceProcAddr = no_proc;
+        let instance = unsafe {
+            ash::Instance::load_with(
+                |name| if name == c"vkGetDeviceProcAddr" { proc as *const std::ffi::c_void } else { std::ptr::null() },
+                vk::Instance::null(),
+            )
+        };
+        Device { shaders: ext::shader_object::Device::new(&instance, device), capabilities: CAPS, cache: Default::default(), store: None }
+    }
+
+    #[test]
+    fn append_binds_once_per_run_then_adds_one_draw_op() {
+        let device = defer::test_device();
+        let direct = direct_device(&device);
+        let first = draw(&words()).unwrap();
+        let mut second_words = words();
+        second_words.draw_range = title([36, 12]);
+        let second = draw(&second_words).unwrap();
+        let (run, _, _) = bound(&first);
+        let mut recorder = PartRecorder::new(CAPS);
+        recorder.start(Uploaded { sgpr: vk::Buffer::from_raw(3), sgpr_base: 128, sgpr_range: 65536, ..Uploaded::default() });
+        run.unwrap().push(&mut recorder);
+        defer::claim([0x7301, 0x7302].map(vk::CommandBuffer::from_raw));
+        let cb = vk::CommandBuffer::from_raw(0x7301);
+        let mut price = C2Price::new(false);
+        let moved = |draw: &SlotDraw, recorder: &mut PartRecorder, price: &mut C2Price| {
+            let before = defer::native_snapshot().unwrap();
+            assert!(unsafe { append_armed(true, recorder, cb, &device, &direct, 0, draw, price) });
+            let after = defer::native_snapshot().unwrap();
+            (after.words_len - before.words_len, after.ops_len - before.ops_len)
+        };
+        let opener = moved(&first, &mut recorder, &mut price);
+        assert!(opener.0 > 0 && opener.1 > 1, "{opener:?}");
+        // Same run: no words, one op, and the draw is the draw's own.
+        assert_eq!(moved(&second, &mut recorder, &mut price), (0, 1));
+        // Off records nothing; a run the recorder does not have records nothing.
+        let before = defer::native_snapshot().unwrap();
+        assert!(!unsafe { append_armed(false, &mut recorder, cb, &device, &direct, 0, &second, &mut price) });
+        assert!(!unsafe { append_armed(true, &mut recorder, cb, &device, &direct, 1, &second, &mut price) });
+        assert_eq!(defer::native_snapshot().unwrap(), before);
+        let _ = defer::release();
+    }
+}

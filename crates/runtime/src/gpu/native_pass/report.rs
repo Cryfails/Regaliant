@@ -537,7 +537,7 @@ fn arm_window<'a>(
     use super::packet::c3::{Mode, Score};
     let c3 = options.c2w.then(|| std::sync::Arc::new(Score::new(epoch, match label {
         "U" => Mode::ForcedOld, "F" => Mode::DepthWritesOff, _ => Mode::Native,
-    }).with_stop_trace(options.c3_stop_trace)));
+    }).with_stop_trace(options.c3_stop_trace).with_comparison_only(options.words_cmp)));
     control.active = Some(Window {
         oldcore: counters.clone(),
         w2,

@@ -13,6 +13,7 @@ use crate::gpu::native_pass::setters::{Field, LINE_WIDTH_RESET, Summary};
 use part::StateWord::{Register, Wireframe};
 use crate::gpu::native_pass::direct::{bindings::PartWords, plan as lowering, ring, store_client::{self, RunInput, SpanKind, StageReceipt}, store_id::PresetWrites};
 use super::super::readers::PacketHeader;
+use crate::gpu::native_pass::direct::store::startup::{NativeStore, P7StoreLoad, P7StoreReady};
 use crate::gpu::native_pass::witness::Batch as WitnessBatch;
 use crate::gpu::vk::defer;
 use std::ops::Range;
@@ -131,17 +132,81 @@ pub(super) trait Plan {
     fn closed(&mut self);
 }
 
-/// P3's hook: the plan of a part, once its word need is known (`need_for`). A plan opens native draws, so it gives one only when
-/// P7's emit exists (`with_emit`): in game none does yet, and a part whose need fits is refused `emit_missing`.
-/// P3A-19 is met by B004 on this branch. This hook still returns None until the P7 issue step.
-fn plan_for(part: &Part<'_>, seal: &SealNeed, need: &Need) -> Option<Box<dyn Plan>> {
-    with_emit(|| P3Plan::new(part, seal, *need))
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum GateRefusal {
+    ForcedOld,
+    Legacy,
+    MainCp,
+    ComparisonOnly,
+    SealUnavailable,
+    StoreAbsent,
+    StoreIncompatible,
+    P3a19Missing,
 }
 
-/// P7's seam: wraps P3's half of a plan with `uses`, `handles`, `emit` and `closed`. None until emit exists. `p3` is made only
-/// when there is an emit to wrap, so a part that gets no plan builds nothing.
-/// P3A-19 is met by B004 on this branch. This seam still returns None until the P7 issue step.
-fn with_emit(_p3: impl FnOnce() -> P3Plan) -> Option<Box<dyn Plan>> { None }
+impl GateRefusal {
+    const NAMES: [&str; 8] = ["forced_old", "legacy", "main_cp", "comparison_only",
+        "seal_unavailable", "store_absent", "store_incompatible", "p3a19_missing"];
+}
+
+pub(super) fn seal_route(mode: c3::Mode, legacy: bool) -> SealRoute {
+    if mode == c3::Mode::ForcedOld { SealRoute::ForcedOld }
+    else if legacy { SealRoute::Legacy }
+    else { SealRoute::Normal }
+}
+
+fn old_gate(route: SealRoute) -> Option<GateRefusal> {
+    match route {
+        SealRoute::ForcedOld => Some(GateRefusal::ForcedOld),
+        SealRoute::Legacy => Some(GateRefusal::Legacy),
+        SealRoute::Normal | SealRoute::Overlap => None,
+    }
+}
+
+enum PartGate<'a, 'p> {
+    Off,
+    Refused(GateRefusal),
+    Allowed(&'a Part<'p>, P7StoreReady),
+}
+
+fn part_gate<'a, 'p>(part: &'a Part<'p>, request: Option<Result<(), GateRefusal>>,
+    proof: impl FnOnce() -> Result<P7StoreReady, GateRefusal>,
+) -> PartGate<'a, 'p> {
+    let Some(route) = request else { return PartGate::Off; };
+    match route.and_then(|()| proof()) {
+        Ok(ready) => PartGate::Allowed(part, ready),
+        Err(reason) => PartGate::Refused(reason),
+    }
+}
+
+fn store_gate(store: Option<&NativeStore>, seal: impl FnOnce(&NativeStore) -> Result<(), GateRefusal>)
+    -> Result<P7StoreReady, GateRefusal>
+{
+    let store = store.ok_or(GateRefusal::StoreAbsent)?;
+    let ready = match store.p7_load() {
+        P7StoreLoad::Incompatible => return Err(GateRefusal::StoreIncompatible),
+        P7StoreLoad::P3a19Missing => return Err(GateRefusal::P3a19Missing),
+        P7StoreLoad::Ready(ready) => ready,
+    };
+    seal(store)?;
+    Ok(ready)
+}
+
+type WrapEmit = fn(P3Plan) -> Box<dyn Plan>;
+const P7_EMIT: Option<WrapEmit> = None;
+
+fn plan_for(gate: &PartGate<'_, '_>, seal: &SealNeed, need: Need, emit: Option<WrapEmit>) -> Option<Box<dyn Plan>> {
+    let PartGate::Allowed(..) = gate else { return None; };
+    with_emit(gate, emit, |part| P3Plan::new(part, seal, need))
+}
+
+/// Construct P3's plan only after both the part gate and the P7 emitter are available.
+fn with_emit(gate: &PartGate<'_, '_>, emit: Option<WrapEmit>,
+    p3: impl FnOnce(&Part<'_>) -> P3Plan,
+) -> Option<Box<dyn Plan>> {
+    let PartGate::Allowed(part, _ready) = gate else { return None; };
+    Some(emit?(p3(part)))
+}
 
 // ---------------------------------------------------------------------------------------------
 // C2W.30: P3's sizing of a part (DRAFT-C2W-P3B). The seal (`seal_need`, called once for each Candidate walk at queue submit) resolves
@@ -1014,6 +1079,7 @@ pub(super) struct Local {
     recording: u64,
     decision: Option<(Tag, usize, Option<Refusal>, bool)>,
     opening: [Row; Refusal::C2_ALL.len()],
+    gate: [u64; GateRefusal::NAMES.len() + 1],
     room: [u64; ROOM_SLOTS],
     closing: [[u64; CLOSE_CELLS]; Refusal::C2_ALL.len()],
     price: C2Price,
@@ -1044,7 +1110,8 @@ pub(super) struct Local {
 impl Local {
     pub(super) fn new() -> Self {
         Self { recording: RECORDINGS.fetch_add(1, Relaxed), decision: None,
-            opening: [Row::default(); Refusal::C2_ALL.len()], room: [0; ROOM_SLOTS],
+            opening: [Row::default(); Refusal::C2_ALL.len()], gate: [0; GateRefusal::NAMES.len() + 1],
+            room: [0; ROOM_SLOTS],
             closing: [[0; CLOSE_CELLS]; Refusal::C2_ALL.len()], price: C2Price::new(true), active: None, sh: Vec::new(), starts: Vec::new(), runs: Vec::new(), states: Vec::new(),
             span: SpanRecord::default(), spans: [0; SPAN_SLOTS], first_unowned: 0, first_state_fault: 0, first_word_fault: 0, c3: Default::default() }
     }
@@ -1492,8 +1559,20 @@ impl Local {
         self.decision = Some((part.tag, part.ordinals.start, Some(reason), start));
     }
 
+    fn note_gate(&mut self, gate: &PartGate<'_, '_>) {
+        let index = match gate {
+            PartGate::Off => return,
+            PartGate::Allowed(..) => GateRefusal::NAMES.len(),
+            PartGate::Refused(reason) => *reason as usize,
+        };
+        self.gate[index] += 1;
+    }
+
     pub(super) fn fold(&self, totals: &Totals) {
         totals.matched.fetch_add(self.c3.old_entries, Relaxed);
+        for (total, count) in totals.gate.iter().zip(self.gate) {
+            if count != 0 { total.fetch_add(count, Relaxed); }
+        }
         totals.price.fold(&self.price);
         for (slot, (total, count)) in totals.room.iter().zip(self.room).enumerate() {
             if count == 0 { continue; }
@@ -1531,6 +1610,8 @@ impl Local {
 
 pub(super) struct Totals {
     rows: [[AtomicU64; 5]; Refusal::C2_ALL.len()],
+    gate: [AtomicU64; GateRefusal::NAMES.len() + 1],
+    comparison_only: bool,
     room: [AtomicU64; ROOM_SLOTS],
     closing: [[AtomicU64; CLOSE_CELLS]; Refusal::C2_ALL.len()],
     span: [AtomicU64; SPAN_SLOTS],
@@ -1546,7 +1627,8 @@ pub(super) struct Totals {
 impl Totals {
     pub(super) const fn new() -> Self {
         Self { rows: [const { [const { AtomicU64::new(0) }; 5] }; Refusal::C2_ALL.len()],
-            room: [const { AtomicU64::new(0) }; ROOM_SLOTS],
+            gate: [const { AtomicU64::new(0) }; GateRefusal::NAMES.len() + 1],
+            comparison_only: false, room: [const { AtomicU64::new(0) }; ROOM_SLOTS],
             closing: [const { [const { AtomicU64::new(0) }; CLOSE_CELLS] }; Refusal::C2_ALL.len()],
             span: [const { AtomicU64::new(0) }; SPAN_SLOTS], first_unowned: AtomicU64::new(0), first_state_fault: AtomicU64::new(0), first_word_fault: AtomicU64::new(0),
             keys: [const { AtomicU64::new(0) }; KEY_CELLS],
@@ -1586,6 +1668,17 @@ impl Totals {
             }
         }
         total
+    }
+
+    fn render_gate(&self, out: &mut String, label: &str, view: Option<u32>) {
+        let counts = self.gate.each_ref().map(|count| count.load(Relaxed));
+        let (allowed, refusals) = counts.split_last().unwrap();
+        let blocked: u64 = refusals.iter().sum();
+        let view = view.map_or_else(|| "unavailable".to_owned(), |view| view.to_string());
+        let _ = writeln!(out, "NPASS C2W_GATE label={label} view={view} requested={} allowed={allowed} blocked={blocked}", allowed + blocked);
+        for (reason, parts) in GateRefusal::NAMES.into_iter().zip(refusals) {
+            let _ = writeln!(out, "NPASS C2W_GATE_REFUSE label={label} view={view} reason={reason} parts={parts}");
+        }
     }
 
     /// The room decision census. Every part that reached it is refused by name (no emit exists yet).
@@ -1691,6 +1784,13 @@ impl Totals {
     }
 }
 
+impl c3::Score {
+    pub(in crate::gpu::native_pass) fn with_comparison_only(mut self, enabled: bool) -> Self {
+        self.opening.comparison_only = enabled;
+        self
+    }
+}
+
 pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, flips: u64, pair: f64,
     score: Option<&c3::Score>,
 ) {
@@ -1711,6 +1811,7 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, flips: u6
     totals.render_keys(out, label, view, flips);
     // A native route is armed unless the window forces the old core (U). The row only re-renders the C2 sums above.
     if score.mode != c3::Mode::ForcedOld { render_native_cost(out, label, view, flips, hz, pair, &price); }
+    totals.render_gate(out, label, view);
 }
 
 /// NATIVE_COST: the native path's own timing, re-rendered from the window's C2 price sums. Phase fields are window
@@ -1811,6 +1912,39 @@ fn words_view(stage: &crate::gpu::shaders::Prepared, gpu_words: bool) -> counts:
     }
 }
 
+// Explicit legacy reads skip decide_native. Use the existing part census boundary
+// and fold just the gate outcome, leaving the established legacy route intact.
+pub(super) fn note_legacy_gate(at: u64, hint: DrawHint) {
+    CURRENT.with_borrow_mut(|current| {
+        if current.parts.borrow().same_walk(hint) { return; }
+        let Some(origin) = &current.origin else { return; };
+        if origin.batch.c3.is_none() || !crate::gpu::tune::c2w_emit() { return; }
+        let Some(hit) = hinted_draw(origin, at, current.epoch, hint) else { return; };
+        let reason = old_gate(hit.sealed.route).unwrap_or(GateRefusal::Legacy);
+        current.c2w.get_or_insert_with(|| Box::new(Local::new())).note_gate(&PartGate::Refused(reason));
+    });
+}
+
+fn gate_route(early: Option<GateRefusal>, worker: bool, comparison_only: bool, sealed: bool) -> Result<(), GateRefusal> {
+    if let Some(reason) = early { return Err(reason); }
+    if !worker { return Err(GateRefusal::MainCp); }
+    if comparison_only { return Err(GateRefusal::ComparisonOnly); }
+    if !sealed { return Err(GateRefusal::SealUnavailable); }
+    Ok(())
+}
+
+fn seal_gate(store: &NativeStore, record: &SealRecord, walk: &Walk) -> Result<(), GateRefusal> {
+    if record.need.status.is_err()
+        || !record.packets.as_ref().is_some_and(|packets| packets.generation == generation(walk))
+    {
+        return Err(GateRefusal::SealUnavailable);
+    }
+    if !record.need.segments.iter().flatten().all(|segment| store.p7_compatible_handle(segment.pair.handle)) {
+        return Err(GateRefusal::P3a19Missing);
+    }
+    Ok(())
+}
+
 fn decide_native<'a>(at: u64, to: u64, worker: bool, command: impl Recorder<'a>) -> RuntimeRoute {
     let (first_command, mut port, fetch) = command.parts();
     let Some(hint) = LOWER.with(|lower| lower.get().and_then(|draw| draw.draw_hint)) else { return RuntimeRoute::Old; };
@@ -1834,6 +1968,21 @@ fn decide_native<'a>(at: u64, to: u64, worker: bool, command: impl Recorder<'a>)
             local.price.note(C2Phase::Preflight, crate::gpu::flightrec::now().saturating_sub(start));
             return RuntimeRoute::Old;
         };
+        let score = origin.batch.c3.as_deref();
+        let mut record = None;
+        let request = score.filter(|_| crate::gpu::tune::c2w_emit()).map(|score| {
+            let sealed = hit.sealed.acceptance == c3::Acceptance::Candidate && hit.member.settled.and(hit.member.record).is_ok();
+            gate_route(old_gate(hit.sealed.route), worker, score.opening.comparison_only, sealed)
+        });
+        let gate = part_gate(&part, request, || {
+            let store = crate::gpu::vk::try_ctx().and_then(|ctx| ctx.direct.as_ref())
+                .and_then(|device| device.store.as_ref());
+            store_gate(store, |store| {
+                let sealed = record.insert(sealed_need(score, hit.hint.slot, hit.sealed.acceptance));
+                seal_gate(store, sealed, hit.walk)
+            })
+        });
+        local.note_gate(&gate);
         if hit.sealed.acceptance == c3::Acceptance::Legacy {
             local.decision = Some((part.tag, part.ordinals.start, None, worker && first_command));
             local.c3.old_entries += 1;
@@ -1853,9 +2002,9 @@ fn decide_native<'a>(at: u64, to: u64, worker: bool, command: impl Recorder<'a>)
                 };
                 // P3's sizing first: a refused need refuses by name, and only a known one asks for a plan. A part with no
                 // plan reads no run record: nothing is copied before there is a plan to open.
-                let record = sealed_need(origin.batch.c3.as_deref(), hit.hint.slot, hit.sealed.acceptance);
+                let record = record.unwrap_or_else(|| sealed_need(score, hit.hint.slot, hit.sealed.acceptance));
                 let need = need_for(&record.need);
-                let plan = need.as_ref().ok().and_then(|need| plan_for(&part, &record.need, need));
+                let plan = need.ok().and_then(|need| plan_for(&gate, &record.need, need, P7_EMIT));
                 if plan.is_some() {
                     part.seal_runs(&mut local.runs);
                     // The recorder has no completed setter window for this part yet.
@@ -1882,7 +2031,7 @@ fn decide_native<'a>(at: u64, to: u64, worker: bool, command: impl Recorder<'a>)
                     Open::Refused(reason) => reason,
                 }
             } else {
-                let record = sealed_need(origin.batch.c3.as_deref(), hit.hint.slot, hit.sealed.acceptance);
+                let record = record.unwrap_or_else(|| sealed_need(score, hit.hint.slot, hit.sealed.acceptance));
                 local.room_decision(part.ordinals.len(), need_for(&record.need))
             };
         local.refuse(&part, reason, worker && first_command);
@@ -3621,7 +3770,7 @@ mod tests {
         assert_eq!(plan.words_left(runs), need.words);
         assert_eq!(plan.words_left(runs - 1), need.words - (5 + 1 + 5));
         assert_eq!(plan.words_left(0), 0);
-        assert!(with_emit(|| panic!("emit unavailable")).is_none());
+        assert!(with_emit(&PartGate::Off, P7_EMIT, |_| panic!("emit unavailable")).is_none());
     }
 
     #[test]
@@ -3688,6 +3837,141 @@ mod tests {
     }
 
     #[test]
+    fn c2w_36_gates_both_constructors_and_keeps_the_live_emitter_lazy() {
+        use crate::gpu::native_pass::direct::store::{kinds::{GLOBAL_VADDR, VERSION}, startup::P7_STORE_MAGIC};
+
+        let pool = Pool::new();
+        let walk = Walk::default();
+        let part = Part { tag: TAG, walk: &walk, view: pool.view(&walk), ordinals: 0..1 };
+        let seal = p3_seal(&[(0, 0, None)]);
+        let record = SealRecord {
+            need: seal,
+            packets: span::PacketSeal::new(generation(&walk), 0, 4, vec![2 << 30]).map(Arc::new),
+            ..SealRecord::default()
+        };
+        let need = Need { words: 6, sgpr_dwords: 2 };
+        let emit: WrapEmit = |plan| Box::new(P3Fake::new(plan));
+        let clean = NativeStore::p7_fixture_lowering(0, VERSION);
+        let accepted = NativeStore::p7_fixture(true, P7_STORE_MAGIC, vec![Ok(clean.clone())]);
+        let broken = NativeStore::p7_fixture(false, P7_STORE_MAGIC, vec![Ok(clean.clone())]);
+        let outdated_magic = if P7_STORE_MAGIC == b"DSA7B004" { b"DSA7B003" } else { b"DSA7B004" };
+        let outdated = NativeStore::p7_fixture(true, outdated_magic, vec![Ok(clean)]);
+        let old_facts = NativeStore::p7_fixture_lowering(0, VERSION + 1);
+        let unfounded = NativeStore::p7_fixture(true, P7_STORE_MAGIC, vec![Ok(old_facts.clone())]);
+        let mut slots_only = NativeStore::p7_fixture_lowering(GLOBAL_VADDR, VERSION);
+        slots_only.vertex.write_slots = Some(0);
+        slots_only.writes_resource = false;
+        let slots_only = NativeStore::p7_fixture(true, P7_STORE_MAGIC, vec![Ok(slots_only)]);
+        let mixed = NativeStore::p7_fixture(true, P7_STORE_MAGIC, vec![Ok(old_facts), Ok(NativeStore::p7_fixture_lowering(0, VERSION))]);
+        let gate = |store, record: &SealRecord| part_gate(&part, Some(Ok(())),
+            || store_gate(store, |store| seal_gate(store, record, &walk)));
+
+        let allowed = gate(Some(&accepted), &record);
+        assert!(matches!(allowed, PartGate::Allowed(..)));
+        assert!(plan_for(&allowed, &seal, need, Some(emit)).is_some());
+        let mut builds = 0;
+        assert!(with_emit(&allowed, Some(emit), |part| {
+            builds += 1;
+            P3Plan::new(part, &seal, need)
+        }).is_some());
+        assert_eq!(builds, 1);
+        assert!(plan_for(&allowed, &seal, need, P7_EMIT).is_none());
+        assert!(with_emit(&allowed, P7_EMIT, |_| panic!("missing emitter built P3")).is_none());
+
+        let failed_need = |need| SealRecord { need: SealNeed { status: Err(Refusal::StoreMiss), ..need }, ..record.clone() };
+        let cases = [
+            (gate(None, &record), GateRefusal::StoreAbsent),
+            (gate(Some(&broken), &record), GateRefusal::StoreIncompatible),
+            (gate(Some(&outdated), &record), GateRefusal::StoreIncompatible),
+            (gate(Some(&unfounded), &record), GateRefusal::P3a19Missing),
+            (gate(Some(&slots_only), &record), GateRefusal::P3a19Missing),
+            (gate(Some(&mixed), &record), GateRefusal::P3a19Missing),
+            (gate(Some(&accepted), &failed_need(SealNeed::NONE)), GateRefusal::SealUnavailable),
+            (gate(Some(&accepted), &failed_need(seal)), GateRefusal::SealUnavailable),
+            (gate(Some(&accepted), &SealRecord::default()), GateRefusal::SealUnavailable),
+        ];
+        for (gate, reason) in cases {
+            assert!(matches!(gate, PartGate::Refused(found) if found == reason));
+            assert!(plan_for(&gate, &seal, need, Some(emit)).is_none());
+            assert!(with_emit(&gate, Some(emit), |_| panic!("refused gate built P3")).is_none());
+        }
+        let off = part_gate(&part, None, || panic!("off gate read store"));
+        assert!(plan_for(&off, &seal, need, Some(emit)).is_none());
+        assert!(with_emit(&off, Some(emit), |_| panic!("off gate built P3")).is_none());
+    }
+
+    #[test]
+    fn c2w_36_address_store_with_no_binding_bits_is_refused_before_open() {
+        use crate::gpu::native_pass::direct::store::{kinds::{GLOBAL_VADDR, VERSION}, startup::P7_STORE_MAGIC};
+
+        fn lowered(handle: u16) -> Option<Result<&'static lowering::Lowered, Refusal>> {
+            static PAIRS: OnceLock<[lowering::Lowered; 2]> = OnceLock::new();
+            PAIRS.get_or_init(|| [0, GLOBAL_VADDR].map(|mask| NativeStore::p7_fixture_lowering(mask, VERSION)))
+                .get(usize::from(handle)).map(Ok)
+        }
+
+        let store = NativeStore::p7_fixture(true, P7_STORE_MAGIC, (0..2).map(|handle| lowered(handle).unwrap().cloned()).collect());
+        let pool = Pool::new();
+        let walk = Walk::default();
+        let part = Part { tag: TAG, walk: &walk, view: pool.view(&walk), ordinals: 0..1 };
+        let src = Source { lowered, ..OK };
+        for handle in 0..2 {
+            let writes = handle != 0;
+            let pair = lowered(handle).unwrap().unwrap();
+            let facts = pair.writes.unwrap();
+            assert_eq!(facts.write_bits, [0; lowering::WRITE_STAGES]);
+            assert_eq!(facts.no_address_stores, [!writes, true]);
+            let seal = p3_seal(&[(0, handle, None)]);
+            let gate = part_gate(&part, Some(Ok(())), || store_gate(Some(&store), |store| {
+                store.p7_compatible_handle(handle).then_some(()).ok_or(GateRefusal::P3a19Missing)
+            }));
+            let emit: WrapEmit = |plan| Box::new(P3Fake::new(plan));
+            let plan = with_emit(&gate, Some(emit), |_| p3_plan(0, 1, &seal, 6, src)).unwrap();
+            assert_eq!(plan.writes_resource(), writes);
+            if writes {
+                let mut local = Local::new();
+                let result = local.claim_part(&mut Never, TAG, FAMILY, 0..1, plan, ShGlobals::default(), [true, false], true);
+                assert!(matches!(result, Open::Refused(Refusal::StageWrites)));
+                assert_counted_open_refusal(&mut local, Refusal::StageWrites);
+            }
+        }
+    }
+
+    #[test]
+    fn c2w_36_gate_fold_counts_the_first_routing_refusal_once() {
+        let score = c3::Score::new(1, c3::Mode::Native);
+        let mut local = Local::new();
+        let pool = Pool::new();
+        let walk = Walk::default();
+        let part = Part { tag: TAG, walk: &walk, view: pool.view(&walk), ordinals: 0..1 };
+        let hint = DrawHint { slot: TAG.slot, serial: TAG.serial, member: 0, epoch: 1, owner: 0, handle: 0 };
+        let early = old_gate(seal_route(c3::Mode::ForcedOld, true)).unwrap();
+        assert_eq!(early, GateRefusal::ForcedOld);
+        assert_eq!(old_gate(seal_route(c3::Mode::Native, true)), Some(GateRefusal::Legacy));
+        let fault = old_gate(seal_route(c3::Mode::DepthWritesOff, false));
+        assert_eq!(gate_route(fault, true, false, true), Ok(()));
+        assert_eq!(gate_route(Some(early), false, true, false), Err(GateRefusal::ForcedOld));
+        assert_eq!(gate_route(Some(GateRefusal::Legacy), false, true, false), Err(GateRefusal::Legacy));
+        assert_eq!(gate_route(None, false, true, false), Err(GateRefusal::MainCp));
+        assert_eq!(gate_route(None, true, true, false), Err(GateRefusal::ComparisonOnly));
+        assert_eq!(gate_route(None, true, false, false), Err(GateRefusal::SealUnavailable));
+        for member in 0..2 {
+            if !local.note_existing(DrawHint { member, ..hint }) {
+                let gate = part_gate(&part, Some(Err(early)), || panic!("old route read store"));
+                local.note_gate(&gate);
+                local.decision = Some((TAG, member, None, false));
+            }
+        }
+        score.fold(&local);
+        let mut out = String::new();
+        score.opening.render_gate(&mut out, "U", Some(6));
+        assert_eq!(row(&out, "NPASS C2W_GATE "), "NPASS C2W_GATE label=U view=6 requested=1 allowed=0 blocked=1");
+        let expected: Vec<_> = GateRefusal::NAMES.into_iter().enumerate().map(|(i, reason)|
+            format!("NPASS C2W_GATE_REFUSE label=U view=6 reason={reason} parts={}", usize::from(i == 0))).collect();
+        assert_eq!(out.lines().skip(1).collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
     fn off_rows_match_c2w_32() {
         let mut out = String::new();
         for (label, mode) in [("N", c3::Mode::Native), ("F", c3::Mode::DepthWritesOff)] {
@@ -3698,7 +3982,13 @@ mod tests {
         let mut old_rows = String::new();
         let mut new_rows = 0;
         let mut packet_rows = 0;
+        let mut gate_rows = 0;
         for line in out.lines() {
+            if line.starts_with("NPASS C2W_GATE ") || line.starts_with("NPASS C2W_GATE_REFUSE ") {
+                assert!(line.ends_with("requested=0 allowed=0 blocked=0") || line.ends_with(" parts=0"));
+                gate_rows += 1;
+                continue;
+            }
             if line.starts_with("NPASS C2W_PACKET_REFUSE ") {
                 assert!(line.ends_with(" parts=0 members_old=0"));
                 packet_rows += 1;
@@ -3729,6 +4019,7 @@ mod tests {
         assert_eq!(hash, 0x3db27b9b661dc0cd);
         assert_eq!(new_rows, 2 * (c2w_34_refusals().len() + C2W_35_REFUSALS.len()));
         assert_eq!(packet_rows, 4);
+        assert_eq!(gate_rows, 2 * (GateRefusal::NAMES.len() + 1));
     }
 
     #[test]

@@ -21,6 +21,9 @@ use std::time::Instant;
 
 static STAMP_ENABLED: AtomicBool = AtomicBool::new(false);
 static PATHS: OnceLock<Paths> = OnceLock::new();
+// C2W.B5 changes this requirement when the B005 loader lands.
+pub(in crate::gpu::native_pass) const P7_STORE_MAGIC: &[u8; 8] = b"DSA7B004";
+
 const MAX_PROGRAMS: usize = 512; // Existing startup admission bound.
 const MAX_ARENA_ROWS: usize = 2 * MAX_PROGRAMS * recipe::MAX_ROWS;
 const _: () = assert!(MAX_ARENA_ROWS <= u32::MAX as usize);
@@ -236,6 +239,43 @@ fn index_store_id(
     }
 }
 
+/// Proof issued by the completed startup loader, after binary and recipe validation.
+#[derive(Clone, Copy)]
+pub(in crate::gpu::native_pass) struct P7StoreReady(());
+
+#[derive(Clone, Copy, Default)]
+pub(in crate::gpu::native_pass) enum P7StoreLoad {
+    #[default]
+    Incompatible,
+    P3a19Missing,
+    Ready(P7StoreReady),
+}
+
+impl P7StoreLoad {
+    fn validated(magic: &[u8; 8], lowered: &[Result<Lowered, Refusal>]) -> Self {
+        if magic != P7_STORE_MAGIC || lowered.is_empty() {
+            return Self::Incompatible;
+        }
+        // B004 uses a versioned Stores row. The .19 lowering treats unbound
+        // stores as writes. Older recipes and unknown classifier versions give no proof.
+        if lowered.iter().flatten().any(p7_store_facts) {
+            Self::Ready(P7StoreReady(()))
+        } else {
+            Self::P3a19Missing
+        }
+    }
+}
+
+fn p7_store_facts(lowered: &Lowered) -> bool {
+    let facts = |stage: &plan::LoweredStage| {
+        let no_address_stores = stage.stores?.no_address_stores();
+        (no_address_stores || (stage.write_slots.is_none() && lowered.writes_resource)).then_some(no_address_stores)
+    };
+    let Some(vertex) = facts(&lowered.vertex) else { return false; };
+    let pixel = lowered.pixel.as_ref().map_or(Some(true), |(stage, _)| facts(stage));
+    pixel.is_some_and(|pixel| lowered.writes.is_none_or(|writes| writes.no_address_stores == [vertex, pixel]))
+}
+
 /// Each ready pair has one set layout and one compatible pipeline layout.
 /// A lookup borrows this immutable cache for the lifetime of the device.
 #[derive(Default)]
@@ -248,6 +288,7 @@ pub(in crate::gpu) struct NativeStore {
     recipes: Vec<RecipeRow>,
     /// The pure lowering of each handle's recipes, by handle. A refusal keeps its name.
     lowered: Vec<Result<Lowered, Refusal>>,
+    p7: P7StoreLoad,
     misses: AtomicU64,
 }
 
@@ -261,8 +302,9 @@ impl NativeStore {
             Some(d) => {
                 let identity = Identity::query(c);
                 let result = store.load_records(c, d, paths, &identity, &mut incompatible, &mut missing);
-                if let Err(error) = result {
-                    crate::warn!("native shader object store: {error}");
+                match result {
+                    Ok(()) => store.p7 = P7StoreLoad::validated(super::BINARY_MAGIC, &store.lowered),
+                    Err(error) => crate::warn!("native shader object store: {error}"),
                 }
             }
             None => crate::warn!("native shader object store: VK_EXT_shader_object is unavailable"),
@@ -276,6 +318,36 @@ impl NativeStore {
         let lowered = store.lowered.iter().filter(|result| result.is_ok()).count();
         crate::info!("A7 STORE_LOWERED ok={lowered} refused={}", store.lowered.len() - lowered);
         Some(store)
+    }
+
+    pub(in crate::gpu::native_pass) fn p7_load(&self) -> P7StoreLoad { self.p7 }
+
+    pub(in crate::gpu::native_pass) fn p7_compatible_handle(&self, handle: u16) -> bool {
+        self.lowered(handle).is_some_and(|result| result.is_ok_and(p7_store_facts))
+    }
+
+    #[cfg(test)]
+    pub(in crate::gpu::native_pass) fn p7_fixture(
+        completed: bool, magic: &[u8; 8], lowered: Vec<Result<Lowered, Refusal>>,
+    ) -> Self {
+        let p7 = if completed { P7StoreLoad::validated(magic, &lowered) } else { P7StoreLoad::Incompatible };
+        Self { lowered, p7, ..Self::default() }
+    }
+
+    #[cfg(test)]
+    pub(in crate::gpu::native_pass) fn p7_fixture_lowering(mask: u32, classifier_version: u32) -> Lowered {
+        use recipe::RecipeOp::{Sgpr, Stage, Stores};
+        let mut spec = super::tests::sample().vs.key_spec().unwrap();
+        spec.user_sgprs = 0;
+        let rows = [
+            RecipeRow { op: Stage, flags: 1, a: u32::from(spec.user_base), b: 0, c: 6 },
+            RecipeRow { op: Sgpr, flags: 0, a: 0, b: 0, c: 0 },
+            RecipeRow { op: Stores, flags: 0, a: mask, b: 1, c: classifier_version },
+        ];
+        lower_loaded(&rows, StageSource {
+            range: Some(RecipeRange { start: 0, count: rows.len() as u32 }),
+            spec: &spec, write_bits: Some(&[]), code_hash: 1,
+        }, None, false).unwrap()
     }
 
     fn load_records(

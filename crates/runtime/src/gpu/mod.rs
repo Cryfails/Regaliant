@@ -41,7 +41,7 @@ pub mod tune {
 
     const UNSET: u64 = u64::MAX;
 
-    static ALL: [Tunable; 317] = [
+    static ALL: [Tunable; 318] = [
         Tunable { name: "promises", env: "DS_PROMISES", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "lazy", env: "DS_LAZY_BARRIERS", default: 1, value: AtomicU64::new(UNSET) },
         Tunable { name: "shadow_min", env: "DS_GPU_SHADOW_MIN", default: 64 << 10, value: AtomicU64::new(UNSET) },
@@ -359,6 +359,7 @@ pub mod tune {
     Tunable { name: "native_pass_sample", env: "DS_NATIVE_PASS_SAMPLE", default: 8, value: AtomicU64::new(UNSET) },
     Tunable { name: "settle_check", env: "DS_SETTLE_CHECK", default: 0, value: AtomicU64::new(UNSET) },
     Tunable { name: "rres_prefix", env: "DS_RRES_PREFIX", default: 0, value: AtomicU64::new(UNSET) },
+    Tunable { name: "c2w_emit", env: "DS_C2W_EMIT", default: 0, value: AtomicU64::new(UNSET) },
     ];
 
     /// A switch's value: one relaxed load once set (inlined into every
@@ -803,6 +804,12 @@ pub mod tune {
     /// Arms the submission prefix when the first guest queue is created.
     pub(super) fn rres_prefix() -> bool {
         get(316) == 1
+    }
+
+    /// P7 is requested only for value 1, sampled once at the armed part decision.
+    #[inline]
+    pub(super) fn c2w_emit() -> bool {
+        get(317) == 1
     }
 
     pub(super) fn store_native_pass(value: u64) {

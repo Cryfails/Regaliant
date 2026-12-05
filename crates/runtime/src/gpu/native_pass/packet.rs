@@ -20,6 +20,7 @@ pub(super) mod c3;
 #[path = "keymap.rs"]
 #[allow(dead_code)] // The 7B ordered apply and the C3 settlement hooks land separately.
 pub(in crate::gpu) mod keymap;
+pub(in crate::gpu) use c2w::depth_pass;
 pub(in crate::gpu) use c2w::{given_up as c2_given_up, issue_native, old_attempt_stopped, skipped as c3_skipped, span_fault, words_cmp_on, words_cmp_record};
 
 mod accounting;

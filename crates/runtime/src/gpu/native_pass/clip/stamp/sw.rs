@@ -1,7 +1,13 @@
 //! SW only credits a store when the title and the execution can both vouch for it.
 
 use super::*;
+use super::reach::{DrawKey, PATH};
+use crate::gpu::native_pass::packet::depth_pass as dp;
 use std::fmt::Write as _;
+use std::sync::atomic::AtomicUsize;
+
+#[cfg(test)]
+mod rec_tests;
 
 const LIMIT: usize = 65_536;
 const SEALED: u32 = 1 << 31;
@@ -39,6 +45,7 @@ pub(super) fn count(epoch: u64, counter: Counter) {
 pub(super) fn reset_counts() {
     for counter in COUNTS.iter().chain(&NEXT_WALL) { counter.store(0, Relaxed); }
     UNKNOWN_EPOCH.store(0, Release);
+    if PASS_COUNT.swap(0, Relaxed) != 0 { *PASS_LIST.lock() = Vec::new(); }
 }
 
 // A busy apply cannot wait to acquire the fold that it needs to invalidate.
@@ -50,6 +57,179 @@ pub(super) fn unknown_writes(epoch: u64) {
 
 pub(super) fn writes_unknown(epoch: u64) -> bool {
     epoch != 0 && UNKNOWN_EPOCH.load(Acquire) >= epoch
+}
+
+// ---------------------------------------------------------------------------
+// The shared depth-pass record (lane C2-W). Its owner finishes a pass and publishes the record here. SW only
+// reads it, and only for a pass that began after the capture armed: a pass already in flight at the arm has no
+// record and stays old. Several passes are open at once (separate jobs interleave and park mid-pass), so every
+// lookup is keyed on the construction the record was built for, never on order.
+
+/// Passes kept at once. A full registry refuses a new pass as `sw_submit_budget`.
+const PASSES: usize = 32;
+
+#[derive(Clone)]
+enum Pass {
+    Done(Arc<dp::Record>),
+    /// The record's builder refused the pass. Nothing of it can be credited, whatever its words say.
+    Refused { accepted: dp::Accepted, root: dp::Construction, suffix: dp::RefusedSuffix },
+}
+
+struct Entry {
+    pass: Pass,
+    /// A grow, reset or retire of a bound buffer after publication: the recorded generation is gone.
+    replaced: bool,
+}
+
+impl Pass {
+    fn accepted(&self) -> dp::Accepted {
+        match self { Self::Done(record) => record.accepted(), Self::Refused { accepted, .. } => *accepted }
+    }
+
+    fn root(&self) -> Option<dp::Construction> {
+        match self {
+            Self::Done(record) => record.lifetimes().first().map(|life| life.construction),
+            Self::Refused { root, .. } => Some(*root),
+        }
+    }
+
+    /// Whether a construction of `cb` as `generation` replaces a generation this pass bound.
+    fn replaced_by(&self, cb: u64, generation: u64) -> bool {
+        match self {
+            Self::Done(record) => record.lifetimes().iter()
+                .any(|life| life.construction.object == cb && life.construction.stamp_generation != generation),
+            Self::Refused { root, .. } => root.object == cb && root.stamp_generation != generation,
+        }
+    }
+}
+
+static PASS_LIST: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
+// Zero while nothing is published, so an unarmed record costs one relaxed load at each use.
+static PASS_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// The pass owner calls this once with the finished record (`Builder::finish`).
+#[allow(dead_code)] // The feed lands with lane C2-W's wave 4.
+pub(in crate::gpu) fn publish_pass(record: Arc<dp::Record>) -> Result<(), StampRefusal> {
+    let epoch = record.accepted().epoch;
+    publish(Pass::Done(record), epoch)
+}
+
+/// The pass owner calls this when the builder refused the pass, with the suffix it returned.
+#[allow(dead_code)] // The feed lands with lane C2-W's wave 4.
+pub(in crate::gpu) fn publish_refused(
+    root: dp::Construction, accepted: dp::Accepted, suffix: dp::RefusedSuffix,
+) -> Result<(), StampRefusal> {
+    let epoch = accepted.epoch;
+    let secondary = suffix.reason == dp::Refusal::Secondary;
+    publish(Pass::Refused { accepted, root, suffix }, epoch)?;
+    if secondary { count(epoch, Counter::Secondary); }
+    Ok(())
+}
+
+/// The pass owner calls this when the pass is settled and its record is no longer read.
+#[allow(dead_code)] // The feed lands with lane C2-W's wave 4.
+pub(in crate::gpu) fn retire_pass(accepted: dp::Accepted) {
+    if PASS_COUNT.load(Relaxed) == 0 { return; }
+    let mut list = PASS_LIST.lock();
+    list.retain(|held| held.pass.accepted() != accepted);
+    PASS_COUNT.store(list.len(), Relaxed);
+}
+
+fn publish(pass: Pass, epoch: u64) -> Result<(), StampRefusal> {
+    if !live(epoch) { return Err(StampRefusal::Unapplied); }
+    let Some(mut list) = PASS_LIST.try_lock() else {
+        unknown_writes(epoch);
+        return Err(StampRefusal::WritesUnknown);
+    };
+    let accepted = pass.accepted();
+    if list.iter().any(|held| held.pass.accepted() == accepted) { return Err(StampRefusal::UnmappedEntry); }
+    if list.len() == PASSES {
+        drop(list);
+        count(epoch, Counter::SubmitBudget);
+        unknown_writes(epoch);
+        return Err(StampRefusal::SwSubmitBudget);
+    }
+    if list.capacity() == list.len() { work(Work::Allocation, 1); }
+    list.push(Entry { pass, replaced: false });
+    PASS_COUNT.store(list.len(), Relaxed);
+    Ok(())
+}
+
+/// What the registry holds for one construction.
+enum Found {
+    Absent,
+    Busy,
+    Ambiguous,
+    Refused(StampRefusal),
+    Record(Arc<dp::Record>),
+}
+
+fn find_pass(key: Construction) -> Found {
+    #[cfg(test)]
+    if fixture::active() { return Found::Absent; }
+    if PASS_COUNT.load(Relaxed) == 0 { return Found::Absent; }
+    let Some(list) = PASS_LIST.try_lock() else {
+        unknown_writes(key.epoch);
+        return Found::Busy;
+    };
+    let mut found = Found::Absent;
+    for entry in list.iter() {
+        if let Err(reason) = charge(1) { return Found::Refused(reason); }
+        let hit = entry.pass.accepted().epoch == key.epoch
+            && entry.pass.root().is_some_and(|root| root.object == key.cb && root.stamp_generation == key.id);
+        if !hit { continue; }
+        if !matches!(found, Found::Absent) { return Found::Ambiguous; }
+        found = match &entry.pass {
+            _ if entry.replaced => Found::Refused(StampRefusal::Grown),
+            Pass::Done(record) => Found::Record(Arc::clone(record)),
+            Pass::Refused { suffix, .. } => Found::Refused(from_record(suffix.reason)),
+        };
+    }
+    found
+}
+
+/// The record's refusal as the stamp's own, by the name the ask file gives it. A pass the record could not
+/// prove (viewport, clear, unclosed) has no record to read, so it is the missing history.
+fn from_record(reason: dp::Refusal) -> StampRefusal {
+    use dp::Refusal as R;
+    match reason {
+        R::History | R::Identity | R::Snapshot | R::Viewport | R::Clear | R::Unclosed => StampRefusal::UnmappedEntry,
+        R::Budget => StampRefusal::SwSubmitBudget,
+        R::Grown => StampRefusal::Grown,
+        R::Resubmitted => StampRefusal::Resubmitted,
+        R::SharedWriter => StampRefusal::SharedWriter,
+        R::Secondary => StampRefusal::SwSecondaryClipWrite,
+        R::StreamChanged => StampRefusal::StreamChanged,
+        R::PairChanged => StampRefusal::PairChangedAtUse,
+        R::PairWindow => StampRefusal::BlockWindow,
+        R::PairReceipt => StampRefusal::PairUnreceipted,
+        R::CachedWord => StampRefusal::CachedWordDiffers,
+        R::Offset => StampRefusal::BlockOffset,
+        R::WritesUnknown => StampRefusal::WritesUnknown,
+        R::ShaderWrites => StampRefusal::ShaderWriteUnknown,
+        R::MemoryWrite => StampRefusal::MemoryWrite,
+        R::UnknownOpcode => StampRefusal::UnknownOpcode,
+        R::Predicate => StampRefusal::Predicated,
+        R::Branch => StampRefusal::Branch,
+        R::StackUnderflow => StampRefusal::PopEmpty,
+        R::StackOverflow => StampRefusal::StackOverflow,
+        R::Unseeded => StampRefusal::Unseeded,
+        R::DefaultClip => StampRefusal::Default,
+        R::Bit22 => StampRefusal::Bit22,
+    }
+}
+
+/// The lifetime of this construction in the record, if it has exactly one.
+fn life_of(record: &dp::Record, key: Construction) -> Option<usize> {
+    let mut found = None;
+    for (index, life) in record.lifetimes().iter().enumerate() {
+        if life.construction.object == key.cb && life.construction.stamp_generation == key.id
+            && found.replace(index).is_some()
+        {
+            return None;
+        }
+    }
+    found
 }
 
 #[derive(Clone, Copy)]
@@ -379,17 +559,71 @@ struct Store {
     invocation: u64,
 }
 
-// The constructor and current HLE paths have no title authority or committed-store witness.
-fn title_primary(_construction: Construction) -> Option<Producer> {
+/// SW `title_primary`: the producer the game evidence authorizes to write clip state, read from the lifetime
+/// the record holds for this construction. The constructor has no record yet, so it is resolved at the fold.
+fn title_primary(pass: Option<&dp::Record>, key: Construction) -> Option<Producer> {
     #[cfg(test)]
     if fixture::active() { return Some(Producer(1)); }
-    None
+    let record = pass?;
+    let life = record.lifetimes().get(life_of(record, key)?)?;
+    (life.producer_history.is_ok() && life.construction.producer != 0).then_some(Producer(life.construction.producer))
 }
 
-fn title_emit(_construction: Construction) -> Option<Store> {
+/// The emit path has no record at the time of the copy: the author of a packet is read from the record at
+/// the fold (`title_emit`). Only the test fixture attributes at emit.
+fn emit_store(_key: Construction) -> Option<Store> {
     #[cfg(test)]
     if let Some(store) = fixture::emit() { return Some(store); }
     None
+}
+
+/// The executed commands of one region (the root, or one reached child) in address order.
+#[derive(Clone)]
+struct RegionIndex {
+    record: Arc<dp::Record>,
+    life: usize,
+    cmds: Arc<[(u64, usize)]>,
+    site: Site,
+}
+
+impl RegionIndex {
+    fn new(record: &Arc<dp::Record>, life: usize, site: Site) -> Result<Self, StampRefusal> {
+        let commands = record.commands();
+        charge(commands.len() + 1)?;
+        work(Work::Allocation, 1);
+        let depth = site.depth as usize;
+        let mut cmds = Vec::new();
+        for (ordinal, command) in commands.iter().enumerate() {
+            if command.at.buffer == life && usize::from(command.at.depth) == depth
+                && command.at.callers[..depth] == site.callers[..depth]
+            {
+                cmds.push((command.at.packet, ordinal));
+            }
+        }
+        Ok(Self { record: Arc::clone(record), life, cmds: cmds.into(), site })
+    }
+
+    fn owns(&self, at: &dp::Occurrence) -> bool {
+        let depth = self.site.depth as usize;
+        at.buffer == self.life && usize::from(at.depth) == depth && at.callers[..depth] == self.site.callers[..depth]
+    }
+
+    /// The one command executed at this position of the region. Two executions of one position match none.
+    fn find(&self, address: u64) -> Option<usize> {
+        let at = self.cmds.binary_search_by_key(&address, |&(packet, _)| packet).ok()?;
+        let twice = (at > 0 && self.cmds[at - 1].0 == address) || self.cmds.get(at + 1).is_some_and(|next| next.0 == address);
+        (!twice).then_some(self.cmds[at].1)
+    }
+}
+
+/// SW `title_emit`: the author of the packet at this executed position. The recorded words must be the words
+/// the scan holds, matched once.
+fn title_emit(region: Option<&RegionIndex>, address: u64, packet: &[u32]) -> Option<Store> {
+    let region = region?;
+    let ordinal = region.find(address)?;
+    let command = region.record.commands().get(ordinal)?;
+    (command.invocation != 0 && region.record.command_words(ordinal) == Some(packet))
+        .then_some(Store { producer: Producer(command.producer), invocation: command.invocation })
 }
 
 #[derive(Clone, Copy)]
@@ -407,16 +641,23 @@ struct Pair {
     count: u32,
 }
 
+/// A hook seen at the setter, before the pair and count stores. The record proves its completion at the fold.
+#[derive(Clone, Copy)]
+struct Capture {
+    encoder: u64,
+    hook: HookReceipt,
+}
+
 #[derive(Default)]
 struct Journal {
     packets: Vec<Packet>,
     words: Vec<u32>,
     pairs: Vec<Pair>,
+    captures: Vec<Capture>,
 }
 
 pub(super) struct Generation {
     pub(super) key: Construction,
-    primary: Option<Producer>,
     phase: AtomicU32,
     failure: AtomicU32,
     journal: Mutex<Journal>,
@@ -425,7 +666,7 @@ pub(super) struct Generation {
 impl Generation {
     pub(super) fn new(key: Construction) -> Self {
         work(Work::Allocation, 1);
-        Self { key, primary: title_primary(key), phase: AtomicU32::new(0),
+        Self { key, phase: AtomicU32::new(0),
             failure: AtomicU32::new(0), journal: Mutex::new(Journal::default()) }
     }
 
@@ -509,7 +750,7 @@ impl Emit {
         let generation = record(slot, epoch).ok()?;
         if generation.key.cb != cb || generation.key.id != slot.generation.load(Acquire) { return None; }
         let pin = Pin::from_record(generation)?;
-        let store = title_emit(pin.0.key);
+        let store = emit_store(pin.0.key);
         Some(Self { pin, store })
     }
 
@@ -585,8 +826,50 @@ pub(super) fn count_next_wall(epoch: u64, gates: GatePasses, reason: StampRefusa
     }
 }
 
-/// UE receives both publication and invalidation. Until wired, it can prove no predecessor.
-pub(super) fn publish_lifecycle(_epoch: u64, _cb: u64, _generation: u64, _interval: Range<u64>) {}
+/// A construction, grow, reset or retire of a buffer. UE receives the same events. A published pass that
+/// bound an older generation of this buffer is replaced: its record can no longer be used (`clip_stamp_grown`).
+pub(super) fn publish_lifecycle(epoch: u64, cb: u64, generation: u64, _interval: Range<u64>) {
+    if PASS_COUNT.load(Relaxed) == 0 { return; }
+    let Some(mut list) = PASS_LIST.try_lock() else {
+        unknown_writes(epoch);
+        return;
+    };
+    for entry in list.iter_mut() {
+        if entry.pass.accepted().epoch == epoch && entry.pass.replaced_by(cb, generation) { entry.replaced = true; }
+    }
+}
+
+/// SW `publish_lifecycle`: the stamp epoch, command buffer, construction identity, backing bounds, cursor,
+/// accepted extent, lifecycle events and first accepted use the record holds, bound to this construction.
+/// Returns the lifetime's index in the record.
+fn lifetime(
+    pass: Option<&dp::Record>, key: Construction, span: &Range<u64>, occurrence: Option<Occurrence>,
+) -> Result<usize, StampRefusal> {
+    charge(2)?;
+    // Missing history: no record, or none for this construction (`ue_history_lost`).
+    let Some(record) = pass else { return Err(StampRefusal::UnmappedEntry); };
+    let Some(index) = life_of(record, key) else { return Err(StampRefusal::UnmappedEntry); };
+    let life = &record.lifetimes()[index];
+    // A sticky conflict recorded before a reset or reuse keeps its own refusal.
+    life.producer_history.map_err(from_record)?;
+    match &*life.lifecycle {
+        [dp::Lifecycle::Construct] => {}
+        [] => return Err(StampRefusal::UnmappedEntry),
+        // Any later grow, reset or retire event replaced the generation.
+        _ => return Err(StampRefusal::Grown),
+    }
+    let accepted = record.accepted();
+    if life.first_use != accepted { return Err(StampRefusal::Resubmitted); }
+    if index == 0 && let Some(occurrence) = occurrence
+        && (occurrence.id.submission != accepted.submission || occurrence.id.entry != accepted.entry)
+    {
+        return Err(StampRefusal::Resubmitted);
+    }
+    if life.bounds != (key.begin..key.end) || life.cursor < span.end { return Err(StampRefusal::Grown); }
+    // The accepted extent is the one this fold reads: another is an ambiguous lifetime.
+    if life.accepted != *span { return Err(no_predecessor(key.epoch)); }
+    Ok(index)
+}
 
 struct PendingHook {
     emit: Emit,
@@ -598,7 +881,10 @@ struct PendingHook {
 
 pub(super) fn await_hook_completion(emit: Emit, site: u64, encoder: u64, captured: [u64; 6], map_gen: u64) {
     let [block, pairs, packed, data_cb, data_begin, data_end] = captured;
-    let store = title_hook(emit.pin.0.key, site, encoder);
+    #[cfg(test)]
+    let store = fixture::emit();
+    #[cfg(not(test))]
+    let store = None;
     let pending = PendingHook {
         emit, encoder, map_gen,
         hook: HookReceipt { block, pairs, pair: packed as u32, word: (packed >> 32) as u32,
@@ -611,17 +897,84 @@ pub(super) fn await_hook_completion(emit: Emit, site: u64, encoder: u64, capture
     }
 }
 
-/// Takes ownership of the pin only if the same title invocation will deliver its post-count callback.
+/// SW `install_completion`. The setter's completion callback cannot exist before the record, so the capture is
+/// kept and the pair and count stores are proven from the record's setter receipt at the fold (`settle_captures`).
+/// Takes ownership of the pin only if the capture can be kept.
 fn install_completion(_site: u64, pending: PendingHook) -> Result<(), PendingHook> {
     #[cfg(test)]
     if fixture::active() { return fixture::install(pending); }
-    Err(pending)
+    let generation = Arc::clone(&pending.emit.pin.0);
+    let Some(mut journal) = generation.journal.try_lock() else { return Err(pending); };
+    if journal.captures.len() + journal.pairs.len() >= HOOKS {
+        drop(journal);
+        generation.fail(StampRefusal::ReceiptOverflow);
+        return Ok(());
+    }
+    if journal.captures.capacity() == journal.captures.len() { work(Work::Allocation, 1); }
+    journal.captures.push(Capture { encoder: pending.encoder, hook: pending.hook });
+    Ok(())
 }
 
-fn title_hook(_key: Construction, _site: u64, _encoder: u64) -> Option<Store> {
-    #[cfg(test)]
-    if let Some(store) = fixture::emit() { return Some(store); }
-    None
+/// SW `title_hook`: the author of the committed pair and final count, from the setter receipt the record holds
+/// for this capture. Missing author or completion is `clip_stamp_shared_writer`.
+fn title_hook(pass: Option<&dp::Record>, key: Construction, capture: &Capture) -> Result<Store, StampRefusal> {
+    let record = pass.ok_or(StampRefusal::SharedWriter)?;
+    let life = life_of(record, key).ok_or(StampRefusal::SharedWriter)?;
+    let hook = &capture.hook;
+    let mut found = None;
+    for block in record.blocks() {
+        if block.command.buffer != life || block.command.packet != hook.block { continue; }
+        for setter in &block.setters {
+            if setter.index == hook.pair && found.replace(setter).is_some() { return Err(StampRefusal::SharedWriter); }
+        }
+    }
+    let setter = found.ok_or(StampRefusal::SharedWriter)?;
+    let pair_address = hook.pairs.checked_add(u64::from(hook.pair) * 8);
+    if setter.encoder != capture.encoder || setter.encoder_cb != key.cb || setter.construction.object != key.cb
+        || setter.construction.stamp_generation != key.id || setter.invocation == 0 || setter.site == 0
+        || Some(setter.pair_address) != pair_address || Some(setter.committed_count) != hook.pair.checked_add(1)
+        || setter.committed_pair[0] != u32::from(CLIP_REGISTER)
+        || setter.encoder.checked_add(0xfc) != Some(setter.cached_address)
+    {
+        return Err(StampRefusal::SharedWriter);
+    }
+    if setter.cached_word != hook.word { return Err(StampRefusal::CachedWordDiffers); }
+    Ok(Store { producer: Producer(setter.producer), invocation: setter.invocation })
+}
+
+/// Turn the captures a hook left into completed pair receipts. Each one needs the record's matching setter.
+fn settle_captures(
+    generation: &Generation, journal: &mut Journal, pass: Option<&dp::Record>,
+) -> Result<(), StampRefusal> {
+    if journal.captures.is_empty() { return Ok(()); }
+    let captures = std::mem::take(&mut journal.captures);
+    charge(captures.len() * 4)?;
+    for capture in captures {
+        let store = match title_hook(pass, generation.key, &capture) {
+            Ok(store) => store,
+            Err(reason) => {
+                generation.fail(reason);
+                return Err(reason);
+            }
+        };
+        let hook = capture.hook;
+        let Some(count) = hook.pair.checked_add(1) else {
+            generation.fail(StampRefusal::HookCapture);
+            return Err(StampRefusal::HookCapture);
+        };
+        let id = (hook.block, hook.pair);
+        let at = journal.pairs.partition_point(|pair| (pair.hook.block, pair.hook.pair) < id);
+        if journal.pairs.get(at).is_some_and(|pair| (pair.hook.block, pair.hook.pair) == id) {
+            generation.fail(StampRefusal::PairUnreceipted);
+            return Err(StampRefusal::PairUnreceipted);
+        }
+        if journal.pairs.len() == HOOKS {
+            generation.fail(StampRefusal::ReceiptOverflow);
+            return Err(StampRefusal::ReceiptOverflow);
+        }
+        journal.pairs.insert(at, Pair { hook, store, count });
+    }
+    Ok(())
 }
 
 #[allow(dead_code)]
@@ -731,16 +1084,48 @@ fn accepted_occurrence(_input: AcceptedInput, _key: Construction, _span: &Range<
     if fixture::active() {
         return Some(Occurrence { id: OccurrenceId { submission: 1, entry: _input.ordinal as u32 }, predecessor: None });
     }
+    // A test seam for the record checks until UE supplies the witnessed occurrence in game order.
+    #[cfg(test)]
+    if fixture::OCCURRENCE.get() {
+        let entry = _input.ordinal as u32;
+        return Some(Occurrence { id: OccurrenceId { submission: 1, entry },
+            predecessor: entry.checked_sub(1).map(|entry| OccurrenceId { submission: 1, entry }) });
+    }
     None
 }
 
-/// The child binding is per executed edge and must identify a unique construction with this extent.
-fn sealed_child(_site: Site, _span: &Range<u64>) -> Option<Arc<Generation>> {
+/// SW `sealed_child`: the child binding is per executed edge and must identify a unique construction with this
+/// extent, read from the call the record holds at this site. Missing seal is `clip_stamp_shared_writer`.
+fn sealed_child(pass: Option<&dp::Record>, site: Site, span: &Range<u64>) -> Option<Arc<Generation>> {
     #[cfg(test)]
     if fixture::active() {
-        return record(TABLE.get()?.by_base(_span.start).ok()?, EPOCH.load(Acquire)).ok();
+        return record(TABLE.get()?.by_base(span.start).ok()?, EPOCH.load(Acquire)).ok();
     }
-    None
+    let pass = pass?;
+    let depth = site.depth as usize;
+    let call = *site.callers.get(depth.checked_sub(1)?)?;
+    let bytes = span.end.checked_sub(span.start)?;
+    charge(pass.children().len() + 1).ok()?;
+    let mut edge = None;
+    for child in pass.children() {
+        if child.call.packet == call && usize::from(child.call.depth) + 1 == depth
+            && child.call.callers[..depth - 1] == site.callers[..depth - 1]
+            && child.target == span.start && u64::from(child.dwords) * 4 == bytes
+            && edge.replace(child).is_some()
+        {
+            return None;
+        }
+    }
+    let edge = edge?;
+    // The parent resumes only on return: an edge still open has no child effects to apply.
+    edge.returned_before?;
+    let life = pass.lifetimes().get(edge.sealed)?;
+    life.producer_history.ok()?;
+    let table = TABLE.get()?;
+    let slot = &table.slots[table.probe(life.construction.object)?];
+    let generation = record(slot, EPOCH.load(Acquire)).ok()?;
+    (generation.key.cb == life.construction.object && generation.key.id == life.construction.stamp_generation)
+        .then_some(generation)
 }
 
 /// A lease covers all writers. A comparison or an observer-only image cannot implement it.
@@ -750,20 +1135,97 @@ trait Lease: Send + Sync {
     fn count_commit(&self, address: u64, count: u32, last_clip_store: Option<Store>) -> bool;
     fn pair_window(&self, packet: u64, table: u64, count: u32) -> Option<Range<u64>>;
     fn validate(&self) -> Result<(), StampRefusal>;
+    /// The storage actually consumed by this region is covered through use.
+    fn ready(&self, site: Site) -> bool;
 }
 
-// These are joint execution-source/PW/FX hooks. A lease must be retained through use,
-// including the root, all executed children and the predecessor of inherited or saved values.
-fn construction_lease(_key: Construction, _site: Site, _span: &Range<u64>) -> Option<Box<dyn Lease>> {
+/// SW `construction_lease`: a lease is retained through use, including the root and every executed child.
+/// It is the record's own pinned storage for the executed words and every pair window.
+fn construction_lease(key: Construction, region: Option<&RegionIndex>, span: &Range<u64>) -> Option<Box<dyn Lease>> {
     #[cfg(test)]
     if let Some(lease) = fixture::lease() { return Some(Box::new(lease)); }
-    None
+    let region = region?;
+    let record = &region.record;
+    let life = record.lifetimes().get(region.life)?;
+    life.producer_history.ok()?;
+    let words = record.protected().get(life.storage)?;
+    let covered = words.range();
+    (covered.start <= span.start && span.end <= covered.end && words.storage().mapping == record.capture().identity.mapping)
+        .then(|| Box::new(RecordLease { region: region.clone(), epoch: key.epoch, span: span.clone() }) as Box<dyn Lease>)
 }
 
-fn consumption_ready(_site: Site, _lease: &dyn Lease) -> bool {
+/// The record's own pinned storage is the lease: its words cannot be written, remapped or reused while it is held.
+struct RecordLease {
+    region: RegionIndex,
+    epoch: u64,
+    span: Range<u64>,
+}
+
+impl RecordLease {
+    fn blocks(&self) -> impl Iterator<Item = &dp::Block> {
+        self.region.record.blocks().iter().filter(|block| self.region.owns(&block.command))
+    }
+}
+
+impl Lease for RecordLease {
+    fn attributed(&self, store: Store, address: u64, words: usize) -> bool {
+        if !live(self.epoch) { return false; }
+        let record = &self.region.record;
+        if let Some(ordinal) = self.region.find(address)
+            && let Some(command) = record.commands().get(ordinal)
+            && command.producer == store.producer.0 && command.invocation == store.invocation
+            && record.command_words(ordinal).is_some_and(|packet| packet.len() == words)
+        {
+            return true;
+        }
+        words == 2 && self.blocks().any(|block| block.setters.iter().any(|setter| setter.pair_address == address
+            && setter.producer == store.producer.0 && setter.invocation == store.invocation))
+    }
+
+    fn count_commit(&self, address: u64, count: u32, last_clip_store: Option<Store>) -> bool {
+        if !live(self.epoch) { return false; }
+        let Some(packet) = address.checked_sub(12) else { return false; };
+        self.blocks().any(|block| block.command.packet == packet && block.header[3] == count
+            && block.window.committed_count == count && block.window.scope != dp::PairScope::Shared
+            && last_clip_store.is_none_or(|store| block.setters.iter().any(|setter| setter.committed_count == count
+                && setter.producer == store.producer.0 && setter.invocation == store.invocation)))
+    }
+
+    fn pair_window(&self, packet: u64, table: u64, count: u32) -> Option<Range<u64>> {
+        if !live(self.epoch) { return None; }
+        let block = self.blocks().find(|block| block.command.packet == packet)?;
+        (block.table == table && block.header[3] == count && block.window.committed_count == count
+            && block.window.scope != dp::PairScope::Shared).then(|| block.window.data_bounds.clone())
+    }
+
+    fn validate(&self) -> Result<(), StampRefusal> {
+        if live(self.epoch) { Ok(()) } else { Err(StampRefusal::Unapplied) }
+    }
+
+    fn ready(&self, site: Site) -> bool {
+        if !live(self.epoch) || site.depth != self.region.site.depth || site.callers != self.region.site.callers {
+            return false;
+        }
+        let record = &self.region.record;
+        let Some(life) = record.lifetimes().get(self.region.life) else { return false; };
+        let Some(words) = record.protected().get(life.storage) else { return false; };
+        let covered = words.range();
+        if covered.start > self.span.start || self.span.end > covered.end { return false; }
+        self.blocks().all(|block| {
+            let end = block.table.checked_add(8 * u64::from(block.header[3]));
+            record.protected().get(block.window.storage).is_some_and(|data| {
+                let range = data.range();
+                end.is_some_and(|end| range.start <= block.table && end <= range.end)
+            })
+        })
+    }
+}
+
+/// SW `consumption_ready`: the storage identity, extent and write protection of what execution consumed.
+fn consumption_ready(site: Site, lease: &dyn Lease) -> bool {
     #[cfg(test)]
     if fixture::active() { return fixture::CONSUME.get(); }
-    false
+    lease.ready(site)
 }
 
 /// Retains the construction and the lease instead of consulting recycled slots.
@@ -852,9 +1314,17 @@ pub(super) fn fold_entry(slot: &Slot, generation: u64, base: u64, end: u64, map_
     let span = base..end;
     let occurrence = INPUT.get().and_then(|input| accepted_occurrence(input, key, &span));
     let site = Site::root(occurrence, key.id);
+    let pass = match find_pass(key) {
+        Found::Record(record) => Some(record),
+        Found::Absent => None,
+        Found::Busy => return Err(StampRefusal::WritesUnknown),
+        Found::Ambiguous => return Err(no_predecessor(epoch)),
+        Found::Refused(reason) => return Err(reason),
+    };
+    if pass.is_some() { lifetime(pass.as_deref(), key, &span, occurrence)?; }
     let mut reads = Vec::new();
     let mut writes = Vec::new();
-    let local = scan(&record, span.clone(), map_gen, site, &mut reads, &mut writes)?;
+    let local = scan(&record, span.clone(), map_gen, site, pass.as_ref(), &mut reads, &mut writes)?;
     if MAP_GEN.load(Acquire) != map_gen { return Err(StampRefusal::Mapping); }
     record.check()?;
     if site.occurrence.is_none() { return Err(no_predecessor(epoch)); }
@@ -944,11 +1414,12 @@ fn compare_packet(
 }
 
 fn require_primary(
-    record: &Generation, lease: Option<&dyn Lease>, store: Option<Store>, address: u64, words: usize,
+    record: &Generation, primary: Option<Producer>, lease: Option<&dyn Lease>, store: Option<Store>, address: u64,
+    words: usize,
 ) -> Result<(), StampRefusal> {
     charge(1)?;
     if let Some(store) = store && lease.is_some_and(|lease| lease.attributed(store, address, words)) {
-        match record.primary {
+        match primary {
             Some(primary) if primary == store.producer => return Ok(()),
             Some(_) => {
                 count(record.key.epoch, Counter::Secondary);
@@ -968,17 +1439,25 @@ struct Scan {
 }
 
 fn scan(
-    record: &Arc<Generation>, span: Range<u64>, map_gen: u64, site: Site,
+    record: &Arc<Generation>, span: Range<u64>, map_gen: u64, site: Site, pass: Option<&Arc<dp::Record>>,
     reads: &mut Vec<Range<u64>>, writes: &mut Vec<Range<u64>>,
 ) -> Result<Scan, StampRefusal> {
     charge(2)?;
-    let lease = construction_lease(record.key, site, &span);
+    let pass_ref = pass.map(|pass| &**pass);
+    let life = pass_ref.and_then(|pass| life_of(pass, record.key));
+    let region = match (pass, life) {
+        (Some(pass), Some(life)) => Some(RegionIndex::new(pass, life, site)?),
+        _ => None,
+    };
+    let lease = construction_lease(record.key, region.as_ref(), &span);
+    let primary = title_primary(pass_ref, record.key);
     check_span(record.key, &span, map_gen)?;
     let words = read_stream(&span, map_gen)?;
-    let Some(journal) = record.journal.try_lock() else {
+    let Some(mut journal) = record.journal.try_lock() else {
         record.busy_or_late();
         return Err(StampRefusal::SharedWriter);
     };
+    settle_captures(record, &mut journal, pass_ref)?;
     if journal.packets.first().is_some_and(|packet| packet.start < span.start)
         || journal.packets.last().is_some_and(|packet| packet.end > span.end)
     {
@@ -989,6 +1468,7 @@ fn scan(
     let mut parts = Parts::default();
     let mut effects = Vec::new();
     let mut seen = Vec::new();
+    let mut local = pass_ref.map(|_| Latched::new());
     let mut has_pairs = false;
     let mut chained = false;
     let mut i = 0;
@@ -1002,6 +1482,7 @@ fn scan(
         let address = span.start + i as u64 * 4;
         let stop = address + len as u64 * 4;
         let emit = compare_packet(packet, address, stop, &journal, &mut receipt)?;
+        let recorded = title_emit(region.as_ref(), address, packet);
         i += len;
         if chained || len == 1 { continue; }
         let Some((kind, aux)) = classify(packet[0], &packet[1..len.min(7)]) else { continue; };
@@ -1013,16 +1494,16 @@ fn scan(
         charge(head_len)?;
         head[..head_len].copy_from_slice(&packet[..head_len]);
         let form = Form { addr: address, kind, aux, head, len: head_len, value: 0 };
-        let store = emit.and_then(|emit| emit.store);
+        let store = emit.and_then(|emit| emit.store.or(recorded));
         let effect = match kind {
             Kind::Set => {
-                require_primary(record, lease.as_deref(), store, address, len)?;
+                require_primary(record, primary, lease.as_deref(), store, address, len)?;
                 let at = (u32::from(CLIP_REGISTER) - aux) as usize + 2;
                 Some(Effect::Set(packet[at], Origin::Packet(address + at as u64 * 4)))
             }
             Kind::Load => {
                 has_pairs = true;
-                let (block, value) = indexed_pairs(&form, &journal, &mut next_pair, record, lease.as_deref(), emit, map_gen)?;
+                let (block, value) = indexed_pairs(&form, &journal, &mut next_pair, record, primary, lease.as_deref(), emit, recorded, map_gen)?;
                 if block.count != 0 { reads.push(block.table..block.table + u64::from(block.count) * 8); }
                 parts.blocks.push(Arc::clone(&block));
                 if let Some(word) = value {
@@ -1034,7 +1515,7 @@ fn scan(
             }
             Kind::Clear | Kind::Op => {
                 if kind == Kind::Op && aux > 3 { return Err(StampRefusal::ContextOp); }
-                require_primary(record, lease.as_deref(), store, address, len)?;
+                require_primary(record, primary, lease.as_deref(), store, address, len)?;
                 if kind == Kind::Op && aux == 2 && site.occurrence.is_none() {
                     return Err(no_predecessor(record.key.epoch));
                 }
@@ -1045,7 +1526,17 @@ fn scan(
                     _ => Effect::Clear,
                 })
             }
-            Kind::Draw => { parts.draws.push(address); None }
+            Kind::Draw => {
+                let dispatch = matches!((packet[0] >> 8) & 0xff, op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT);
+                if let (Some(pass), Some(life), Some(local), false) = (pass_ref, life, local.as_mut(), dispatch)
+                    && let Some(reason) = latch(pass, life, site, address, parts.draws.len(), local)?
+                {
+                    local.apply(&Effect::Unknown(reason))?;
+                    effects.push((address - 1, Effect::Unknown(reason)));
+                }
+                parts.draws.push(address);
+                None
+            }
             Kind::MemWrite => { writes.push(memory_target(&form).ok_or(StampRefusal::MemoryWrite)?); None }
             Kind::Indirect => {
                 charge(1)?;
@@ -1055,19 +1546,23 @@ fn scan(
                     let child_site = site.child(address)?;
                     let bytes = u64::from(words) * 4;
                     let child_span = target..target.checked_add(bytes).filter(|_| target != 0 && bytes <= GAP_LIMIT_BYTES).ok_or(StampRefusal::Indirect)?;
-                    let child = sealed_child(child_site, &child_span).ok_or(StampRefusal::SharedWriter)?;
+                    let child = sealed_child(pass_ref, child_site, &child_span).ok_or(StampRefusal::SharedWriter)?;
                     if child.key.epoch != record.key.epoch || child.key.begin != target || child_span.end > child.key.end {
                         return Err(StampRefusal::SharedWriter);
                     }
+                    if pass.is_some() { lifetime(pass_ref, child.key, &child_span, None)?; }
                     let child_site = child_site.bind(child.key.id)?;
                     child.seal(true)?;
-                    let mut child = scan(&child, child_span, map_gen, child_site, reads, writes)?;
+                    let mut child = scan(&child, child_span, map_gen, child_site, pass, reads, writes)?;
                     if child.region.sw.as_ref().and_then(|proof| proof.lease.as_deref())
                         .is_none_or(|lease| !consumption_ready(child_site, lease))
                     {
                         return Err(unstable(record.key.epoch, child.has_pairs));
                     }
                     charge(child.effects.len() + child.seen.len())?;
+                    if let Some(local) = local.as_mut() {
+                        for (_, effect) in &child.effects { local.apply(effect)?; }
+                    }
                     effects.extend(child.effects.drain(..).map(|(_, effect)| (address, effect)));
                     seen.extend(child.seen.drain(..).map(|(_, block)| (address, block)));
                     has_pairs |= child.has_pairs;
@@ -1084,7 +1579,10 @@ fn scan(
             Kind::Cond => return Err(StampRefusal::Conditional),
             Kind::Rewind => return Err(StampRefusal::Rewind),
         };
-        if let Some(effect) = effect { effects.push((address, effect)); }
+        if let Some(effect) = effect {
+            if let Some(local) = local.as_mut() { local.apply(&effect)?; }
+            effects.push((address, effect));
+        }
     }
     if next_pair != journal.pairs.len() && !chained { return Err(StampRefusal::ReceiptUnfolded); }
     if receipt != journal.packets.len() { return Err(StampRefusal::SharedWriter); }
@@ -1109,9 +1607,81 @@ fn scan(
     Ok(Scan { effects, seen, region, has_pairs })
 }
 
+/// What the words scanned so far say the clip word is. A region starts with the value of the entries before it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Held {
+    Inherited,
+    Word(u32),
+    Cleared,
+}
+
+struct Latched {
+    state: Held,
+    stack: Vec<Held>,
+}
+
+impl Latched {
+    fn new() -> Self { Self { state: Held::Inherited, stack: Vec::new() } }
+
+    fn push(&mut self) -> Result<(), StampRefusal> {
+        charge(1)?;
+        if self.stack.len() == STACK { return Err(StampRefusal::StackOverflow); }
+        self.stack.push(self.state);
+        Ok(())
+    }
+
+    /// Advance at one SET, pair load or context operation.
+    fn apply(&mut self, effect: &Effect) -> Result<(), StampRefusal> {
+        match effect {
+            Effect::Set(word, _) => self.state = Held::Word(*word),
+            Effect::Clear => self.state = Held::Cleared,
+            Effect::Push => self.push()?,
+            Effect::PushClear => {
+                self.push()?;
+                self.state = Held::Cleared;
+            }
+            Effect::Pop => self.state = self.stack.pop().unwrap_or(Held::Inherited),
+            Effect::Unknown(_) | Effect::Lost(_) => self.state = Held::Inherited,
+        }
+        Ok(())
+    }
+}
+
+/// SW's `0x204` fold at one draw issue. The record holds the last governing game value for this draw. A value
+/// the scan can already see must agree with it. A draw with no governing value, or a failed input, gets that
+/// refusal by its own name and no other draw of the entry is refused for it.
+fn latch(
+    pass: &dp::Record, life: usize, site: Site, address: u64, rank: usize, local: &Latched,
+) -> Result<Option<StampRefusal>, StampRefusal> {
+    charge(2)?;
+    let accepted = pass.accepted();
+    let depth = site.depth as usize;
+    let mut callers = [0; PATH];
+    callers[..depth].copy_from_slice(&site.callers[..depth]);
+    let key = DrawKey { packet: address, sequence: accepted.submission, entry: accepted.entry,
+        ordinal: u32::try_from(rank).map_err(|_| StampRefusal::Grown)?, depth: site.depth as u8, callers };
+    let construction = pass.lifetimes().get(life).ok_or(StampRefusal::UnmappedEntry)?.construction;
+    // A draw the record never saw issued has no occurrence to latch.
+    let draw = pass.draw(accepted, construction, &key).map_err(|reason| match reason {
+        dp::Refusal::Identity => no_predecessor(accepted.epoch),
+        other => from_record(other),
+    })?;
+    Ok(match draw.clip {
+        Ok(word) => match local.state {
+            Held::Word(held) if held != word.value => return Err(unstable(accepted.epoch, false)),
+            Held::Cleared => return Err(unstable(accepted.epoch, false)),
+            _ => None,
+        },
+        Err(reason) => {
+            let named = from_record(reason);
+            (!(local.state == Held::Cleared && named == StampRefusal::Default)).then_some(named)
+        }
+    })
+}
+
 fn indexed_pairs(
-    form: &Form, journal: &Journal, next_pair: &mut usize, record: &Generation,
-    lease: Option<&dyn Lease>, emit: Option<Packet>, map_gen: u64,
+    form: &Form, journal: &Journal, next_pair: &mut usize, record: &Generation, primary: Option<Producer>,
+    lease: Option<&dyn Lease>, emit: Option<Packet>, recorded: Option<Store>, map_gen: u64,
 ) -> Result<(Arc<PairBlock>, Option<u32>), StampRefusal> {
     charge(2)?;
     if form.len < 4 { return Err(StampRefusal::BlockHeader); }
@@ -1155,7 +1725,7 @@ fn indexed_pairs(
             return Err(StampRefusal::BlockWindow);
         }
         if hook.word != value { return Err(StampRefusal::CachedWordDiffers); }
-        require_primary(record, lease, Some(receipt.store), table + index as u64 * 8, 2)?;
+        require_primary(record, primary, lease, Some(receipt.store), table + index as u64 * 8, 2)?;
         matched += 1;
         last = Some(value);
     }
@@ -1169,7 +1739,7 @@ fn indexed_pairs(
             return Err(StampRefusal::SharedWriter);
         }
     }
-    if last.is_some() { require_primary(record, lease, emit.and_then(|emit| emit.store), form.addr, 4)?; }
+    if last.is_some() { require_primary(record, primary, lease, emit.and_then(|emit| emit.store.or(recorded)), form.addr, 4)?; }
     if window.is_none() || lease.is_none() { return Err(unstable(record.key.epoch, true)); }
     Ok((Arc::new(block), last))
 }
@@ -1183,6 +1753,7 @@ pub(in crate::gpu::native_pass) mod fixture {
         static INVOCATION: Cell<u64> = const { Cell::new(0) };
         pub(in crate::gpu::native_pass::clip::stamp) static PRODUCER: Cell<u64> = const { Cell::new(1) };
         pub(in crate::gpu::native_pass::clip::stamp) static CONSUME: Cell<bool> = const { Cell::new(true) };
+        pub(super) static OCCURRENCE: Cell<bool> = const { Cell::new(false) };
         static PENDING: RefCell<Option<PendingHook>> = const { RefCell::new(None) };
     }
 
@@ -1203,6 +1774,9 @@ pub(in crate::gpu::native_pass) mod fixture {
     }
 
     pub(in crate::gpu::native_pass::clip::stamp) fn active() -> bool { VERSION.with_borrow(Option::is_some) }
+
+    /// Supplies UE's witnessed occurrence without the other stand-ins, for the record tests.
+    pub(super) fn occurrence(on: bool) { OCCURRENCE.set(on); }
 
     pub(super) fn install(pending: PendingHook) -> Result<(), PendingHook> {
         PENDING.with_borrow_mut(|slot| {
@@ -1251,6 +1825,8 @@ pub(in crate::gpu::native_pass) mod fixture {
         fn pair_window(&self, _packet: u64, table: u64, count: u32) -> Option<Range<u64>> {
             Some(table..table + u64::from(count) * 8)
         }
+
+        fn ready(&self, _site: Site) -> bool { false }
 
         fn validate(&self) -> Result<(), StampRefusal> {
             let now = self.version.load(Acquire);

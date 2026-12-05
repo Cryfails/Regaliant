@@ -9864,14 +9864,14 @@ impl Cp {
             || self.past.as_ref().is_some_and(|past| overlaps(&past.pr))
     }
 
-    fn run_body_with_streamout<const MARKED: bool, const A7: bool>(&mut self, addr: u64, size: u32,
+    fn run_body_with_streamout<const MARKED: bool, const CAPTURE: u8>(&mut self, addr: u64, size: u32,
         handover: Option<&mut super::native_pass::handover::Occurrence>,
     ) {
         let _streamout = super::native_pass::setters::streamout_scope();
-        self.run_body::<MARKED, A7, true>(addr, size, handover);
+        self.run_body::<MARKED, CAPTURE, true>(addr, size, handover);
     }
 
-    fn run_body<const MARKED: bool, const A7: bool, const STREAMOUT: bool>(&mut self, addr: u64, size: u32,
+    fn run_body<const MARKED: bool, const CAPTURE: u8, const STREAMOUT: bool>(&mut self, addr: u64, size: u32,
         mut handover: Option<&mut super::native_pass::handover::Occurrence>,
     ) {
         use super::native_pass::{handover::{HashError, Refusal}, setters};

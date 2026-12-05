@@ -13,6 +13,7 @@ use super::vk::ctx;
 use ash::vk;
 use parking_lot::Mutex;
 use super::fx::Map as HashMap;
+use super::exec::rres::BackingRefusal;
 
 /// Changes whenever what `Images::lookup` finds for a key may change (images
 /// added or removed, an image turning GPU-written, stencil links): the
@@ -1304,6 +1305,224 @@ mod rres_try_tests {
         tls(|m| m.lookup_gen = m.lookup_gen.wrapping_sub(1));
         assert!(!depth_is_ready_try(&surface));
     }
+
+    // The backing stamps (`Images::backing_incarnation`). The images are made by hand: no device.
+    use super::BackingRefusal as R;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    fn counter() -> u64 {
+        INCARNATION.load(Relaxed)
+    }
+
+    fn depth_key(base: u64, layers: u32) -> ImageKey {
+        ImageKey { base, format: vk::Format::D32_SFLOAT, width: 64, height: 64, layers, levels: 1, ty3d: false, cube: false }
+    }
+
+    fn images(armed: bool) -> Images {
+        Images::assemble(vk::QueryPool::null(), vk::CommandPool::null(), vk::CommandBuffer::null(), vk::Fence::null(), armed)
+    }
+
+    fn add(im: &mut Images, key: ImageKey, image: u64, view: u64) {
+        // SAFETY: plain handle and offsets; nothing reads them.
+        let mem = unsafe { std::mem::zeroed() };
+        let mut img = Image {
+            image: vk::Image::from_raw(image), key, views: HashMap::default(), gpu_written: true, source: None,
+            source_gen: None, hashes: [0; SLICES], checked_frame: 0, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(),
+            mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes: 0,
+            incarnation: 0, revoked: 0, used: UseStamp::new(0),
+        };
+        img.views.insert(attachment_view_key(key.format, 0, 0), vk::ImageView::from_raw(view));
+        im.map_insert(key, img);
+    }
+
+    fn proven(key: ImageKey) -> ProvenTarget {
+        let plane = Plane::Range { base: key.base, len: 0x4000 };
+        ProvenTarget {
+            key, view_key: attachment_view_key(key.format, 0, 0), mip: 0, layer: 0,
+            planes: Some(CheckedPlanes { depth: plane, stencil: Plane::Absent, htile: Plane::Absent }),
+        }
+    }
+
+    #[test]
+    fn rres_backing_one_proven_stamp_validates() {
+        let (_images, _backing) = (IMAGES_TESTS.lock(), super::super::exec::rres::BACKING_TESTS.lock());
+        let (mut im, key) = (images(true), depth_key(0x4000, 1));
+        add(&mut im, key, 1, 2);
+        let first = im.backing_incarnation(&proven(key)).unwrap();
+        let second = im.backing_incarnation(&proven(key)).unwrap();
+        assert_ne!(first.incarnation, 0);
+        assert_eq!((first.key, first.image, first.view), (key, vk::Image::from_raw(1), vk::ImageView::from_raw(2)));
+        assert_eq!(first.mapping_epoch, crate::mem::MAP_GEN.load(Relaxed));
+        assert_eq!(first.incarnation, second.incarnation);
+        assert!(second.binding > first.binding && first.binding > first.incarnation);
+        assert_eq!((im.backing_valid(&first), im.backing_valid(&second)), (Ok(()), Ok(())));
+    }
+
+    #[test]
+    fn rres_backing_unknown_views_and_unchecked_planes_refuse_by_name() {
+        let (_images, _backing) = (IMAGES_TESTS.lock(), super::super::exec::rres::BACKING_TESTS.lock());
+        let (mut im, key) = (images(true), depth_key(0x4000, 2));
+        add(&mut im, key, 1, 2);
+        let mut t = proven(key);
+        t.planes = None;
+        let before = counter();
+        assert_eq!(im.backing_incarnation(&t), Err(R::PlanesUnchecked));
+        t.planes = proven(key).planes;
+        for (mip, layer) in [(1, 0), (0, 2)] {
+            // (`target_of` would clamp these to mip 0, layer 1.)
+            let out = ProvenTarget { mip, layer, view_key: attachment_view_key(key.format, mip.min(0), layer.min(1)), ..t };
+            assert_eq!(im.backing_incarnation(&out), Err(R::ViewUnknown));
+        }
+        // A view that is not the one the mip and layer name.
+        assert_eq!(im.backing_incarnation(&ProvenTarget { layer: 1, ..t }), Err(R::ViewUnknown));
+        assert_eq!(im.backing_incarnation(&ProvenTarget { key: depth_key(0x8000, 2), ..t }), Err(R::ViewUnknown));
+        let other_view = attachment_view_key(vk::Format::D16_UNORM, 0, 0);
+        assert_eq!(im.backing_incarnation(&ProvenTarget { view_key: other_view, ..t }), Err(R::ViewUnknown));
+        // Planes naming another depth base, or a stencil/metadata owner that is not this image.
+        let wrong = |planes| ProvenTarget { planes: Some(planes), ..t };
+        let planes = t.planes.unwrap();
+        assert_eq!(im.backing_incarnation(&wrong(CheckedPlanes { depth: Plane::Absent, ..planes })), Err(R::PlanesUnchecked));
+        assert_eq!(im.backing_incarnation(&wrong(CheckedPlanes { stencil: Plane::Range { base: 0x9000, len: 16 }, ..planes })), Err(R::Replaced));
+        assert_eq!(im.backing_incarnation(&wrong(CheckedPlanes { htile: Plane::Range { base: 0xa000, len: 16 }, ..planes })), Err(R::Replaced));
+        // Refusals mint nothing but what the stamps of the earlier calls did (none succeeded).
+        assert_eq!(counter(), before);
+    }
+
+    #[test]
+    fn rres_backing_alias_a_to_b_to_a_refuses_the_old_stamp() {
+        let (_images, _backing) = (IMAGES_TESTS.lock(), super::super::exec::rres::BACKING_TESTS.lock());
+        let mut im = images(true);
+        let (a, b) = (depth_key(0x4000, 1), depth_key(0x8000, 1));
+        add(&mut im, a, 1, 2);
+        add(&mut im, b, 3, 4);
+        let with_meta = |key: ImageKey| ProvenTarget {
+            planes: Some(CheckedPlanes { htile: Plane::Range { base: 0xc000, len: 0x100 }, ..proven(key).planes.unwrap() }),
+            ..proven(key)
+        };
+        assert!(im.set_meta_owner(0xc000, a, [0; 2]));
+        let old = im.backing_incarnation(&with_meta(a)).unwrap();
+        assert_eq!(im.backing_valid(&old), Ok(()));
+        assert!(im.set_meta_owner(0xc000, b, [0; 2]));
+        assert_eq!(im.backing_valid(&old), Err(R::Replaced));
+        assert_eq!(im.backing_incarnation(&with_meta(a)), Err(R::Replaced));
+        assert!(im.set_meta_owner(0xc000, a, [0; 2]));
+        assert_eq!(im.backing_valid(&old), Err(R::Replaced));
+        let fresh = im.backing_incarnation(&with_meta(a)).unwrap();
+        assert_eq!(im.backing_valid(&fresh), Ok(()));
+        assert!(!im.set_meta_owner(0xc000, a, [0; 2]));
+        assert_eq!(im.backing_valid(&fresh), Ok(()));
+        // The stencil plane's owner, the same way (`surface_image` calls `revoke_owners`).
+        let stamp = im.backing_incarnation(&proven(a)).unwrap();
+        im.stencil_of.insert(0xd000, b);
+        im.revoke_owners(None, b);
+        assert_eq!(im.backing_valid(&stamp), Ok(()));
+        im.stencil_of.insert(0xd000, a);
+        im.revoke_owners(Some(b), a);
+        assert_eq!(im.backing_valid(&stamp), Err(R::Replaced));
+        // A new image at the address can change what an alias resolves to.
+        let again = im.backing_incarnation(&proven(a)).unwrap();
+        add(&mut im, depth_key(0x4000, 4), 5, 6);
+        assert_eq!(im.backing_valid(&again), Err(R::Replaced));
+    }
+
+    #[test]
+    fn rres_backing_depth_growth_refuses_the_old_stamp_and_mints_a_new_one() {
+        let (_images, _backing) = (IMAGES_TESTS.lock(), super::super::exec::rres::BACKING_TESTS.lock());
+        let mut im = images(true);
+        let (old, grown) = (depth_key(0x4000, 1), depth_key(0x4000, 4));
+        add(&mut im, old, 1, 2);
+        let stamp = im.backing_incarnation(&proven(old)).unwrap();
+        // `grow_depth`: the old image leaves the map, the new one joins under a new key.
+        let prev = im.map_remove(&old).unwrap();
+        add(&mut im, grown, 3, 4);
+        assert_eq!(im.backing_valid(&stamp), Err(R::Replaced));
+        let fresh = im.backing_incarnation(&proven(grown)).unwrap();
+        assert_ne!(fresh.incarnation, stamp.incarnation);
+        assert_ne!(prev.incarnation, 0);
+        assert_eq!(im.backing_valid(&fresh), Ok(()));
+    }
+
+    #[test]
+    fn rres_backing_same_key_replacement_with_a_reused_handle_refuses_the_old_stamp() {
+        let (_images, _backing) = (IMAGES_TESTS.lock(), super::super::exec::rres::BACKING_TESTS.lock());
+        let (mut im, key) = (images(true), depth_key(0x4000, 1));
+        add(&mut im, key, 1, 2);
+        let stamp = im.backing_incarnation(&proven(key)).unwrap();
+        // The same key, and the same Vulkan handles (a driver may reuse them).
+        add(&mut im, key, 1, 2);
+        assert_eq!(im.backing_valid(&stamp), Err(R::Replaced));
+        let fresh = im.backing_incarnation(&proven(key)).unwrap();
+        assert_ne!(fresh.incarnation, stamp.incarnation);
+        assert_eq!(im.backing_valid(&fresh), Ok(()));
+    }
+
+    #[test]
+    fn rres_backing_drop_refuses_the_old_stamp() {
+        let (_images, _backing) = (IMAGES_TESTS.lock(), super::super::exec::rres::BACKING_TESTS.lock());
+        let (mut im, key) = (images(true), depth_key(0x4000, 1));
+        add(&mut im, key, 1, 2);
+        let stamp = im.backing_incarnation(&proven(key)).unwrap();
+        let (evicted, _, _) = im.drop_image(&key).unwrap();
+        assert_eq!((evicted.image, evicted.views), (stamp.image, vec![stamp.view]));
+        assert_eq!(im.backing_valid(&stamp), Err(R::Replaced));
+        assert_eq!(im.backing_incarnation(&proven(key)), Err(R::ViewUnknown));
+        // The key comes back: a new image, a new incarnation.
+        add(&mut im, key, 1, 2);
+        assert_eq!(im.backing_valid(&stamp), Err(R::Replaced));
+        // A metadata owner removed from the table (`meta_drop`).
+        let mut meta = proven(key);
+        meta.planes = Some(CheckedPlanes { htile: Plane::Range { base: 0xc000, len: 16 }, ..meta.planes.unwrap() });
+        im.set_meta_owner(0xc000, key, [0; 2]);
+        let held = im.backing_incarnation(&meta).unwrap();
+        assert!(im.meta_drop(0xc000).is_some());
+        assert_eq!(im.backing_valid(&held), Err(R::Replaced));
+    }
+
+    #[test]
+    fn rres_backing_ids_are_never_zero_and_refuse_at_the_end() {
+        let counter = std::sync::atomic::AtomicU64::new(u64::MAX - 2);
+        assert_eq!(issue_backing_id(&counter), Ok(u64::MAX - 2));
+        assert_eq!(issue_backing_id(&counter), Ok(u64::MAX - 1));
+        assert_eq!(issue_backing_id(&counter), Err(R::IdExhausted));
+        assert_eq!(issue_backing_id(&counter), Err(R::IdExhausted));
+        assert_eq!(counter.load(Relaxed), u64::MAX);
+        assert_ne!(issue_backing_id(&std::sync::atomic::AtomicU64::new(1)), Ok(0));
+    }
+
+    #[test]
+    fn rres_backing_off_touches_no_counter_and_looks_nothing_up() {
+        let (_images, _backing) = (IMAGES_TESTS.lock(), super::super::exec::rres::BACKING_TESTS.lock());
+        let (mut im, key) = (images(false), depth_key(0x4000, 1));
+        let before = counter();
+        add(&mut im, key, 1, 2);
+        add(&mut im, key, 1, 2);
+        im.set_meta_owner(0xc000, key, [0; 2]);
+        im.set_meta_owner(0xc000, depth_key(0x8000, 1), [0; 2]);
+        im.revoke_owners(Some(key), key);
+        im.revoke_siblings(key.base);
+        im.revoke(&key);
+        im.meta_drop(0xc000);
+        let (evicted, _, _) = im.drop_image(&key).unwrap();
+        assert_eq!(evicted.image, vk::Image::from_raw(1));
+        assert_eq!(counter(), before);
+        add(&mut im, key, 1, 2);
+        assert_eq!(im.map.get(&key).map(|i| (i.incarnation, i.revoked)), Some((0, 0)));
+        // Unarmed comes before any lookup: a target no lookup could find, and one it could.
+        assert_eq!(im.backing_incarnation(&proven(key)), Err(R::Unarmed));
+        assert_eq!(im.backing_incarnation(&proven(depth_key(0x9000, 1))), Err(R::Unarmed));
+        let stamp = BackingStamp {
+            incarnation: 1, binding: 1, mapping_epoch: 0, key, view_key: attachment_view_key(key.format, 0, 0),
+            image: vk::Image::from_raw(1), view: vk::ImageView::from_raw(2),
+        };
+        assert_eq!(im.backing_valid(&stamp), Err(R::Unarmed));
+        // The process-wide entries answer before taking the cache's lock.
+        assert!(!backing_armed());
+        let held = IMAGES.lock();
+        assert_eq!(backing_incarnation(&proven(key)), Err(R::Unarmed));
+        assert_eq!(backing_check_try(&stamp), Err(R::Unarmed));
+        drop(held);
+        assert_eq!(counter(), before);
+    }
 }
 
 /// Whether block copies may be pending for `keys` (`block_copies_possible`
@@ -1813,7 +2032,7 @@ pub struct Image {
     /// Views by (format, type, base mip, mips, base layer, layers, swizzle,
     /// usage: 0 sampled, 1 storage, 2 attachment). Usage is part of the key:
     /// a view created for one usage is not valid for another.
-    views: HashMap<(vk::Format, vk::ImageViewType, u32, u32, u32, u32, [u8; 4], u8), vk::ImageView>,
+    views: HashMap<ViewKey, vk::ImageView>,
     /// Written by the GPU: guest memory is no longer its source.
     pub gpu_written: bool,
     /// Write-tracking region of the guest bytes the upload came from.
@@ -1853,6 +2072,104 @@ pub struct Image {
     mem: super::slab::Mem,
     bytes: u64,
     used: UseStamp,
+    /// Its backing incarnation, minted when it joined the cache and never changed (0: unarmed, or
+    /// the ids ran out).
+    incarnation: u64,
+    /// The counter value of its last revocation (0: none): a stamp joined before it is void.
+    revoked: u64,
+}
+
+/// Key of a view in `Image::views`: (format, type, base mip, mips, base layer, layers, swizzle,
+/// usage: 0 sampled, 1 storage, 2 attachment).
+pub(in crate::gpu) type ViewKey = (vk::Format, vk::ImageViewType, u32, u32, u32, u32, [u8; 4], u8);
+
+/// The attachment view of one mip and one layer (`Images::target_of`).
+fn attachment_view_key(format: vk::Format, mip: u32, layer: u32) -> ViewKey {
+    (format, vk::ImageViewType::TYPE_2D, mip, 1, layer, 1, [4u8, 5, 6, 7], 2u8)
+}
+
+/// One counter for backing incarnations, joins (`BackingStamp::binding`) and revocations: 0 is
+/// never issued, and at u64::MAX every id refuses `backing_id_exhausted`. Touched only when armed.
+static INCARNATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn issue_backing_id(counter: &std::sync::atomic::AtomicU64) -> Result<u64, BackingRefusal> {
+    use std::sync::atomic::Ordering::Relaxed;
+    counter.fetch_update(Relaxed, Relaxed, |n| (n != u64::MAX).then(|| n + 1)).map_err(|_| BackingRefusal::IdExhausted)
+}
+
+fn backing_id() -> Result<u64, BackingRefusal> {
+    issue_backing_id(&INCARNATION)
+}
+
+/// Whether backing stamps are on: read once from the boot request (`native_pass::requested_at_boot`).
+/// Off, no incarnation is minted, no revocation noted and no stamp looked up.
+pub(in crate::gpu) fn backing_armed() -> bool {
+    static ARMED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ARMED.get_or_init(super::native_pass::requested_at_boot)
+}
+
+/// One guest plane of a depth target, as its producer checked it: the range, or proof that the
+/// target has none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // C2-W fills the planes
+pub(in crate::gpu) enum Plane {
+    Absent,
+    Range { base: u64, len: u64 },
+}
+
+/// The guest ranges of a depth target's planes (C2-W fills it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(in crate::gpu) struct CheckedPlanes {
+    pub depth: Plane,
+    pub stencil: Plane,
+    pub htile: Plane,
+}
+
+/// A target as the engine proved it: the image `target_of` resolved, its exact attachment view,
+/// and the mip and layer asked for (`target_of` clamps them; a stamp refuses what it would clamp).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(in crate::gpu) struct ProvenTarget {
+    pub key: ImageKey,
+    pub view_key: ViewKey,
+    pub mip: u32,
+    pub layer: u32,
+    pub planes: Option<CheckedPlanes>,
+}
+
+/// The proof that a target's image allocation, view and mapping were as proved at one join.
+/// `claim_backing` revalidates it; every invalidating path leaves it failing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(in crate::gpu) struct BackingStamp {
+    pub incarnation: u64,
+    pub binding: u64,
+    pub mapping_epoch: u64,
+    pub key: ImageKey,
+    pub view_key: ViewKey,
+    pub image: vk::Image,
+    pub view: vk::ImageView,
+}
+
+/// `Images::backing_incarnation`, with the cache's lock taken without waiting.
+#[allow(dead_code)]
+pub(in crate::gpu) fn backing_incarnation(t: &ProvenTarget) -> Result<BackingStamp, BackingRefusal> {
+    if !backing_armed() {
+        return Err(BackingRefusal::Unarmed);
+    }
+    let g = IMAGES.try_lock().ok_or(BackingRefusal::Busy)?;
+    g.as_ref().ok_or(BackingRefusal::ViewUnknown)?.backing_incarnation(t)
+}
+
+/// `Images::backing_valid`, with the cache's lock taken without waiting.
+#[allow(dead_code)]
+pub(in crate::gpu) fn backing_check_try(s: &BackingStamp) -> Result<(), BackingRefusal> {
+    if !backing_armed() {
+        return Err(BackingRefusal::Unarmed);
+    }
+    let g = IMAGES.try_lock().ok_or(BackingRefusal::Busy)?;
+    g.as_ref().ok_or(BackingRefusal::Replaced)?.backing_valid(s)
 }
 
 /// An image's use stamp: the frame of its last lookup, memoized lookups
@@ -3042,6 +3359,8 @@ pub struct Images {
     /// Images whose re-upload a thread left for after the lock
     /// (`RefreshJob`).
     refreshing: HashMap<ImageKey, std::sync::Arc<RefreshWait>>,
+    /// Backing stamps are armed (`backing_armed`, at creation).
+    backing: bool,
 }
 
 unsafe impl Send for Images {}
@@ -4316,7 +4635,7 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
             let cmd = c.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool).command_buffer_count(1)).expect("image cmd")[0];
             let fence = c.device.create_fence(&vk::FenceCreateInfo::default(), None).expect("image fence");
             let qp = upload_stamps();
-            *g = Some(Images { qp, map: HashMap::default(), by_base: HashMap::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), meta_of: Default::default(), meta_now: HashMap::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: vk::CommandPool::null(), copy_spare: Vec::new(), copy_timeline: vk::Semaphore::null(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: Default::default(), max_span: 0, pending_overwrites: 0, overwritten_keys: Default::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, hot_keys: Vec::new(), hot_tick: 0, hot_at: 0, overwrite_clears: 0, overwrite_uploads: 0, partial_seen: Default::default(), dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), refreshing: HashMap::default() });
+            *g = Some(Images::assemble(qp, pool, cmd, fence, backing_armed()));
         }
     }
     let im = g.as_mut().unwrap();
@@ -4352,6 +4671,11 @@ pub fn with<R>(f: impl FnOnce(&mut Images) -> R) -> R {
 }
 
 impl Images {
+    /// The cache with nothing in it; `backing`: armed at boot (`backing_armed`).
+    fn assemble(qp: vk::QueryPool, pool: vk::CommandPool, cmd: vk::CommandBuffer, fence: vk::Fence, backing: bool) -> Images {
+        Images { qp, map: HashMap::default(), by_base: HashMap::default(), gpu_bases: Default::default(), stencil_of: HashMap::default(), meta_of: Default::default(), meta_now: HashMap::default(), last_note: None, note_gen: 0, view_memo: memo_map(), key_memo: memo_map(), pending_clears: HashMap::default(), samplers: HashMap::default(), pool, cmd, fence, inflight: Default::default(), spare_cmds: Vec::new(), detile_free: Vec::new(), copy_pool: vk::CommandPool::null(), copy_spare: Vec::new(), copy_timeline: vk::Semaphore::null(), copy_value: 0, reported: HashMap::default(), uploads: 0, reuploads: 0, upload_bytes: 0, upload_ns: 0, write_seq: 0, owned: Default::default(), max_span: 0, pending_overwrites: 0, overwritten_keys: Default::default(), pending_change: 0, pending_published: 0, scrub_keys: Vec::new(), scrub_gen: 0, scrub_at: 0, hot_keys: Vec::new(), hot_tick: 0, hot_at: 0, overwrite_clears: 0, overwrite_uploads: 0, partial_seen: Default::default(), dummies: HashMap::default(), depth_grows: 0, depth_feeds: Default::default(), refreshing: HashMap::default(), backing }
+    }
+
     fn report(&mut self, msg: String) {
         let n = self.reported.entry(msg.clone()).or_insert(0);
         *n += 1;
@@ -5933,7 +6257,7 @@ impl Images {
             let mb = vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE).dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE);
             d.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::ALL_COMMANDS, vk::DependencyFlags::empty(), &[mb], &[], &[]);
         });
-        self.map_insert(new_key, Image { image, key: new_key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, hashes: [0; SLICES], checked_frame: 0, write_gen: prev.write_gen, block_gen: 0, gpu_parts: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)) });
+        self.map_insert(new_key, Image { image, key: new_key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, hashes: [0; SLICES], checked_frame: 0, write_gen: prev.write_gen, block_gen: 0, gpu_parts: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, incarnation: 0, revoked: 0, used: UseStamp::new(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)) });
         for v in self.stencil_of.values_mut() {
             if *v == old {
                 *v = new_key;
@@ -6496,7 +6820,7 @@ impl Images {
                 }
             }
         }
-        if self.meta_of.insert(meta, (key, clear)) != Some((key, clear)) {
+        if self.set_meta_owner(meta, key, clear) {
             self.note_gen += 1;
             NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
@@ -6898,7 +7222,7 @@ impl Images {
             self.refreshing.insert(key, wait.clone());
             FIRST_OUT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             REFRESH_JOBS.with(|j| j.borrow_mut().push(RefreshJob { key, image, t: *t, region, range: (t.base, n), parts: None, all: true, cause: 0, remap: None, wait, first: true, keep: Vec::new() }));
-            self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: false, source: Some(region), source_gen: super::track::gen_of(region), hashes: [0; SLICES], checked_frame: frame, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(frame) });
+            self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: false, source: Some(region), source_gen: super::track::gen_of(region), hashes: [0; SLICES], checked_frame: frame, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, incarnation: 0, revoked: 0, used: UseStamp::new(frame) });
             self.note_layout(key, t);
             return Ok(key);
         }
@@ -6950,7 +7274,7 @@ impl Images {
                 ms(t_watched, now)
             );
         }
-        self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: false, source: region, source_gen: region.and_then(super::track::gen_of), hashes, checked_frame: frame, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(frame) });
+        self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: false, source: region, source_gen: region.and_then(super::track::gen_of), hashes, checked_frame: frame, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, incarnation: 0, revoked: 0, used: UseStamp::new(frame) });
         self.note_layout(key, t);
         Ok(key)
     }
@@ -7705,14 +8029,21 @@ impl Images {
     }
 
     /// Adds an image (keeps the by-address index).
-    fn map_insert(&mut self, key: ImageKey, img: Image) {
+    fn map_insert(&mut self, key: ImageKey, mut img: Image) {
+        if self.backing {
+            img.incarnation = backing_id().unwrap_or(0);
+        }
         if img.gpu_written || self.gpu_bases.contains(&key.base) {
             gpu_images_changed();
         }
         IMAGE_BYTES.fetch_add(img.bytes, std::sync::atomic::Ordering::Relaxed);
         base_gen(key.base).fetch_add(1, std::sync::atomic::Ordering::Release);
         match self.map.insert(key, img) {
-            None => self.by_base.entry(key.base).or_default().push(key),
+            None => {
+                // (A new image at the address can change what an alias resolves to.)
+                self.revoke_siblings(key.base);
+                self.by_base.entry(key.base).or_default().push(key)
+            }
             Some(old) => {
                 // Replaced: destroyed once no batch can name it.
                 IMAGE_BYTES.fetch_sub(old.bytes, std::sync::atomic::Ordering::Relaxed);
@@ -7720,6 +8051,108 @@ impl Images {
             }
         }
         LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Voids every stamp joined to `k` so far (armed only).
+    fn revoke(&mut self, k: &ImageKey) {
+        if !self.backing {
+            return;
+        }
+        let id = backing_id().unwrap_or(u64::MAX);
+        if let Some(img) = self.map.get_mut(k) {
+            img.revoked = id;
+        }
+    }
+
+    /// An owner change (a stencil plane's or metadata's image): the old owner's and the new
+    /// owner's stamps are void, so an A, B, A change leaves A's first stamp failing.
+    fn revoke_owners(&mut self, old: Option<ImageKey>, new: ImageKey) {
+        if !self.backing {
+            return;
+        }
+        if let Some(old) = old {
+            self.revoke(&old);
+        }
+        self.revoke(&new);
+    }
+
+    /// Voids the stamps of the GPU-written images at `base` (armed only).
+    fn revoke_siblings(&mut self, base: u64) {
+        if !self.backing {
+            return;
+        }
+        let id = backing_id().unwrap_or(u64::MAX);
+        if let Some(keys) = self.by_base.get(&base) {
+            for k in keys {
+                if let Some(img) = self.map.get_mut(k).filter(|i| i.gpu_written) {
+                    img.revoked = id;
+                }
+            }
+        }
+    }
+
+    /// Makes `key` the image of metadata `meta`: whether that changed it (the old and the new
+    /// owner's stamps are void then).
+    fn set_meta_owner(&mut self, meta: u64, key: ImageKey, clear: [u32; 2]) -> bool {
+        let old = self.meta_of.insert(meta, (key, clear));
+        let changed = old != Some((key, clear));
+        if changed {
+            self.revoke_owners(old.map(|o| o.0), key);
+        }
+        changed
+    }
+
+    /// The stamp of a proven target: two lookups (the image, its attachment view), the planes'
+    /// owners, and a fresh binding id. Refuses by name; nothing is guessed from recency or bytes.
+    #[allow(dead_code)]
+    pub(in crate::gpu) fn backing_incarnation(&self, t: &ProvenTarget) -> Result<BackingStamp, BackingRefusal> {
+        if !self.backing {
+            return Err(BackingRefusal::Unarmed);
+        }
+        let img = self.map.get(&t.key).ok_or(BackingRefusal::ViewUnknown)?;
+        let view = *img.views.get(&t.view_key).ok_or(BackingRefusal::ViewUnknown)?;
+        // (`target_of` clamps the mip and layer; the view must be the one they name.)
+        let layer = if t.key.ty3d { 0 } else { t.layer };
+        if t.mip >= t.key.levels || t.layer >= t.key.layers || attachment_view_key(t.view_key.0, t.mip, layer) != t.view_key {
+            return Err(BackingRefusal::ViewUnknown);
+        }
+        let planes = t.planes.ok_or(BackingRefusal::PlanesUnchecked)?;
+        match planes.depth {
+            Plane::Range { base, len } if base == t.key.base && len != 0 => {}
+            _ => return Err(BackingRefusal::PlanesUnchecked),
+        }
+        if let Plane::Range { base, len } = planes.stencil {
+            if len == 0 || self.stencil_of.get(&base) != Some(&t.key) {
+                return Err(BackingRefusal::Replaced);
+            }
+        }
+        if let Plane::Range { base, len } = planes.htile {
+            if len == 0 || self.meta_of.get(&base).map(|m| m.0) != Some(t.key) {
+                return Err(BackingRefusal::Replaced);
+            }
+        }
+        if img.incarnation == 0 {
+            return Err(BackingRefusal::IdExhausted);
+        }
+        let binding = backing_id()?;
+        Ok(BackingStamp {
+            incarnation: img.incarnation, binding, mapping_epoch: crate::mem::MAP_GEN.load(std::sync::atomic::Ordering::Acquire),
+            key: t.key, view_key: t.view_key, image: img.image, view,
+        })
+    }
+
+    /// Whether `s` still names its image allocation and view: the key's image is the one minted
+    /// then, no revocation since its join, the view as joined. The mapping epoch is the claim's.
+    #[allow(dead_code)]
+    pub(in crate::gpu) fn backing_valid(&self, s: &BackingStamp) -> Result<(), BackingRefusal> {
+        if !self.backing {
+            return Err(BackingRefusal::Unarmed);
+        }
+        let img = self.map.get(&s.key).ok_or(BackingRefusal::Replaced)?;
+        if img.incarnation != s.incarnation || img.image != s.image || s.binding < img.revoked || img.views.get(&s.view_key) != Some(&s.view) {
+            return Err(BackingRefusal::Replaced);
+        }
+        Ok(())
     }
 
     fn map_remove(&mut self, key: &ImageKey) -> Option<Image> {
@@ -7770,7 +8203,7 @@ impl Images {
         } else {
             let (image, mem, bytes) = self.create_in(key, big_on_small_card(&key))?;
             self.to_general(image, key.format);
-            self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, hashes: [0; SLICES], checked_frame: 0, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, used: UseStamp::new(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)) });
+            self.map_insert(key, Image { image, key, views: HashMap::default(), gpu_written: true, source: None, source_gen: None, hashes: [0; SLICES], checked_frame: 0, write_gen: 0, block_gen: 0, gpu_parts: Vec::new(), mip_gens: Vec::new(), span: 0, layout: None, overwritten: false, writer: 0, mem, bytes, incarnation: 0, revoked: 0, used: UseStamp::new(super::FRAMES.load(std::sync::atomic::Ordering::Relaxed)) });
             self.gpu_bases.insert(key.base);
             crate::info!("images: new render target {:#x} {}x{} {:?} at flip {}", key.base, key.width, key.height, key.format, super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
             // DS_CAPTURE_NEW_RT=<hex base>: capture the frame after a render
@@ -7793,12 +8226,15 @@ impl Images {
             gpu_images_changed();
         }
         img.gpu_written = true;
+        img.source = None;
+        img.source_gen = None;
         self.gpu_bases.insert(k.base);
         // Generations move only on a change (every draw with a depth/stencil
         // target came here: lookups cached by generation never hit).
         if s.stencil_base != 0 && has_stencil(k.format) {
             let old = self.stencil_of.insert(s.stencil_base, k);
             if old != Some(k) {
+                self.revoke_owners(old, k);
                 LOOKUP_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
                 gpu_images_changed();
                 self.gpu_bases.insert(s.stencil_base);
@@ -7822,12 +8258,10 @@ impl Images {
                 crate::info!("layer bind: {:#x} {}x{} {:?} slice {} of {} (image {} layers), metadata {:#x}, flip {}", s.base, s.width, s.height, s.format, s.slice, s.layers, k.layers, s.meta, super::FRAMES.load(std::sync::atomic::Ordering::Relaxed));
             }
         }
-        if s.meta != 0 && self.meta_of.insert(s.meta, (k, s.clear)) != Some((k, s.clear)) {
+        if s.meta != 0 && self.set_meta_owner(s.meta, k, s.clear) {
             self.note_gen += 1;
             NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
-        img.source = None;
-        img.source_gen = None;
         self.index_owned(k);
         Ok(k)
     }
@@ -7868,7 +8302,7 @@ impl Images {
             mark_note_pages(s.meta, 4);
         }
         self.meta_now.insert(k, (s.meta, super::frame_now()));
-        if s.meta != 0 && self.meta_of.insert(s.meta, (k, s.clear)) != Some((k, s.clear)) {
+        if s.meta != 0 && self.set_meta_owner(s.meta, k, s.clear) {
             self.note_gen += 1;
             NOTE_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
@@ -7885,7 +8319,7 @@ impl Images {
         img.used.stamp(super::frame_now());
         let mip = s.mip.min(img.key.levels - 1);
         let layer = if img.key.ty3d { 0 } else { s.slice.min(img.key.layers - 1) };
-        let vkey = (s.format, vk::ImageViewType::TYPE_2D, mip, 1, layer, 1, [4u8, 5, 6, 7], 2u8);
+        let vkey = attachment_view_key(s.format, mip, layer);
         let view = match img.views.get(&vkey) {
             Some(&v) => v,
             None => {
@@ -7938,6 +8372,7 @@ impl Images {
     /// Removes the surface of a metadata address and its pending clear (`metadrop`, diagnosis).
     pub fn meta_drop(&mut self, meta: u64) -> Option<String> {
         let (k, _) = self.meta_of.remove(&meta)?;
+        self.revoke(&k);
         if self.pending_clears.get(&k).is_some_and(|c| c.0 == meta) {
             self.pending_clears.remove(&k);
         }

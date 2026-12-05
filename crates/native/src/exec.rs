@@ -547,6 +547,7 @@ impl Submitter {
                             let (sems, vals) = ([sem], [value]);
                             let mut ts = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&vals);
                             let info = [vk::BindSparseInfo::default().buffer_binds(&bi).signal_semaphores(&sems).push_next(&mut ts)];
+                            let _q = crate::gpu::queue_lock();
                             unsafe { device.queue_bind_sparse(bind_queue, &info, vk::Fence::null()) }.map_err(|e| format!("bind sparse: {e:?}"))
                         }
                         QOp::Submit { queue, cbs: parts, waits, sem, value } => (|| {
@@ -582,7 +583,10 @@ impl Submitter {
                                 si0 = si0.wait_semaphores(&ws).wait_dst_stage_mask(&stages);
                             }
                             let si = [si0.push_next(&mut ts)];
-                            let r = unsafe { device.queue_submit(queue, &si, vk::Fence::null()) }.map_err(|e| format!("submit: {e:?}"));
+                            let r = {
+                                let _q = crate::gpu::queue_lock();
+                                unsafe { device.queue_submit(queue, &si, vk::Fence::null()) }.map_err(|e| format!("submit: {e:?}"))
+                            };
                             let i = (value % 4096) as usize;
                             SUB_VALUE[i].store(0, Ordering::Release);
                             SUB_NS[i].store(clock_ns(), Ordering::Release);
@@ -1865,6 +1869,7 @@ impl Exec {
             let stages = [vk::PipelineStageFlags::ALL_COMMANDS];
             let mut ts = vk::TimelineSemaphoreSubmitInfo::default().wait_semaphore_values(&wv).signal_semaphore_values(&sv);
             let si = [vk::SubmitInfo::default().wait_semaphores(&ws).wait_dst_stage_mask(&stages).signal_semaphores(&ss).push_next(&mut ts)];
+            let _q = crate::gpu::queue_lock();
             vkr(unsafe { self.gpu.device.queue_submit(self.gpu.queue, &si, vk::Fence::null()) }, "submit (lanes' join)")?;
         }
         self.in_flight.push_back(InFlight { value: self.value, cbs: Vec::new(), wjobs: Vec::new(), slot: None });
@@ -1912,6 +1917,7 @@ impl Exec {
                 si0 = si0.wait_semaphores(&ws).wait_dst_stage_mask(&stages);
             }
             let si = [si0.push_next(&mut ts)];
+            let _q = crate::gpu::queue_lock();
             vkr(unsafe { self.gpu.device.queue_submit(queue, &si, vk::Fence::null()) }, "submit (the lanes' join)")?;
         }
         for (img, views) in self.retire_pending.drain(..) {
@@ -3006,6 +3012,7 @@ impl Exec {
                 si0 = si0.wait_semaphores(&wait_sems).wait_dst_stage_mask(&stages);
             }
             let si = [si0.push_next(&mut ts)];
+            let _q = crate::gpu::queue_lock();
             vkr(unsafe { self.gpu.device.queue_submit(queue, &si, vk::Fence::null()) }, "submit")?;
         }
         if lane1 {

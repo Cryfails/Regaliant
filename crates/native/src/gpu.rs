@@ -86,8 +86,9 @@ pub struct Gpu {
     pub surface_i: Option<ash::khr::surface::Instance>,
     pub win32_i: Option<ash::khr::win32_surface::Instance>,
     pub swapchain_d: Option<ash::khr::swapchain::Device>,
-    /// A second queue of `family` for the presenter (None: the family has one queue, or there
-    /// is no swapchain).
+    /// A second queue of `family` for the presenter (None: the family has one queue, there is no
+    /// swapchain, or `DS_NATIVE_PRESENT_SHARED=1`: the presenter then shares `queue`, its calls
+    /// under `QUEUE_LOCK`).
     pub pqueue: Option<vk::Queue>,
     /// VK_EXT_memory_budget is enabled (`device_budget`, `host_budget`).
     pub memory_budget: bool,
@@ -137,6 +138,17 @@ impl Budget {
 
 fn vkr<T>(r: Result<T, vk::Result>, what: &str) -> Result<T, String> {
     r.map_err(|e| format!("{what}: {e:?}"))
+}
+
+/// The executor's queue (`Gpu::queue`) used by one thread at a time (Vulkan keeps a queue's calls
+/// apart): the submission thread, the executor's own submits and binds, and the native presenter
+/// where it shares that queue (a graphics family with one queue, as AMD's and Intel's drivers
+/// give, or `DS_NATIVE_PRESENT_SHARED=1`; `Gpu::pqueue` None).
+pub static QUEUE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Takes `QUEUE_LOCK` (a poisoned lock taken all the same: it guards no data).
+pub fn queue_lock() -> std::sync::MutexGuard<'static, ()> {
+    QUEUE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// The native mirror of a guest span (NATIVE-DESIGN.md N2/N5, 7b): one
@@ -316,7 +328,11 @@ impl Mirror {
         let bi = [vk::SparseBufferMemoryBindInfo::default().buffer(self.buffer).binds(&binds)];
         let info = [vk::BindSparseInfo::default().buffer_binds(&bi)];
         let fence = vkr(unsafe { gpu.device.create_fence(&vk::FenceCreateInfo::default(), None) }, "fence")?;
-        let r = unsafe { gpu.device.queue_bind_sparse(gpu.queue, &info, fence) }.and_then(|_| unsafe { gpu.device.wait_for_fences(&[fence], true, 10_000_000_000) });
+        let r = {
+            let _q = queue_lock();
+            unsafe { gpu.device.queue_bind_sparse(gpu.queue, &info, fence) }
+        }
+        .and_then(|_| unsafe { gpu.device.wait_for_fences(&[fence], true, 10_000_000_000) });
         unsafe { gpu.device.destroy_fence(fence, None) };
         vkr(r, "bind sparse")
     }
@@ -334,7 +350,13 @@ impl Mirror {
         let vals = [value];
         let mut ts = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&vals);
         let info = [vk::BindSparseInfo::default().buffer_binds(&bi).signal_semaphores(&sems).push_next(&mut ts)];
-        vkr(unsafe { gpu.device.queue_bind_sparse(gpu.queue, &info, vk::Fence::null()) }, "bind sparse")?;
+        vkr(
+            {
+                let _q = queue_lock();
+                unsafe { gpu.device.queue_bind_sparse(gpu.queue, &info, vk::Fence::null()) }
+            },
+            "bind sparse",
+        )?;
         Ok(true)
     }
 
@@ -387,7 +409,11 @@ impl Mirror {
         let bi = [vk::SparseBufferMemoryBindInfo::default().buffer(self.buffer).binds(&binds)];
         let info = [vk::BindSparseInfo::default().buffer_binds(&bi)];
         let fence = vkr(unsafe { gpu.device.create_fence(&vk::FenceCreateInfo::default(), None) }, "fence")?;
-        let r = unsafe { gpu.device.queue_bind_sparse(gpu.queue, &info, fence) }.and_then(|_| unsafe { gpu.device.wait_for_fences(&[fence], true, 10_000_000_000) });
+        let r = {
+            let _q = queue_lock();
+            unsafe { gpu.device.queue_bind_sparse(gpu.queue, &info, fence) }
+        }
+        .and_then(|_| unsafe { gpu.device.wait_for_fences(&[fence], true, 10_000_000_000) });
         unsafe { gpu.device.destroy_fence(fence, None) };
         if let Err(e) = r {
             unsafe { gpu.device.free_memory(memory, None) };
@@ -714,8 +740,9 @@ impl Gpu {
         let cq2 = cfam.is_some_and(|c| families[c as usize].queue_count >= 2);
         // (A second queue of the graphics family for the native presenter, where it has two: its
         // presents and their copies submitted beside the executor's work, neither waiting on the
-        // other's thread for the queue.)
-        let pq = want_swapchain && families[family as usize].queue_count >= 2;
+        // other's thread for the queue. Else, or with `DS_NATIVE_PRESENT_SHARED=1` (a test of
+        // that path here), the presenter shares `queue` under `QUEUE_LOCK`.)
+        let pq = want_swapchain && families[family as usize].queue_count >= 2 && std::env::var("DS_NATIVE_PRESENT_SHARED").ok().as_deref() != Some("1");
         let mut qinfo = vec![vk::DeviceQueueCreateInfo::default().queue_family_index(family).queue_priorities(if pq { &prio2 } else { &prio })];
         if let Some(c) = cfam {
             qinfo.push(vk::DeviceQueueCreateInfo::default().queue_family_index(c).queue_priorities(if cq2 { &prio2 } else { &prio }));
@@ -1177,7 +1204,13 @@ impl Gpu {
         vkr(unsafe { self.device.end_command_buffer(cb) }, "end")?;
         let fence = vkr(unsafe { self.device.create_fence(&vk::FenceCreateInfo::default(), None) }, "fence")?;
         let cbs = [cb];
-        vkr(unsafe { self.device.queue_submit(self.queue, &[vk::SubmitInfo::default().command_buffers(&cbs)], fence) }, "submit")?;
+        vkr(
+            {
+                let _q = queue_lock();
+                unsafe { self.device.queue_submit(self.queue, &[vk::SubmitInfo::default().command_buffers(&cbs)], fence) }
+            },
+            "submit",
+        )?;
         let r = unsafe { self.device.wait_for_fences(&[fence], true, 10_000_000_000) };
         unsafe {
             self.device.destroy_fence(fence, None);

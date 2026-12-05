@@ -428,7 +428,10 @@ struct OwnHalf {
 
 /// The window's frames from the executor's device itself, when native runs on its own: its own
 /// surface and swapchain on the window, its blits and presents on a second queue of the
-/// executor's graphics family (`Gpu::pqueue`), the pictures' slots read where the executor copied
+/// executor's graphics family (`Gpu::pqueue`) or, where the family has one queue (AMD's and
+/// Intel's drivers), on the executor's queue under its lock (`native::gpu::QUEUE_LOCK`), a
+/// picture submitted there once its copy is done (a wait on a later submission of the same queue
+/// would never end); the pictures' slots read where the executor copied
 /// them (`Exec::share_open_local`). The frame keeps its aspect as main's presenter keeps it
 /// (`gpu::vk::present::fit`, halvings while beyond 2:1). Not yet: HDR10 output (HDR frames shown
 /// as SDR values), exclusive fullscreen (borderless instead), the PC settings' sharpening, the
@@ -440,6 +443,12 @@ struct Own {
     surface_i: ash::khr::surface::Instance,
     swapchain_d: ash::khr::swapchain::Device,
     queue: vk::Queue,
+    /// `queue` is the executor's (`QUEUE_LOCK` taken around each of this presenter's calls on
+    /// it), and `acq_fence` the fence its images are taken with: the executor's queue never waits
+    /// for the window system (main's presents hung on 2026-11-20 when its queue waited for an image
+    /// the window system had not given back, main's FINDINGS.md 2026-11-20).
+    shared: bool,
+    acq_fence: vk::Fence,
     surface: vk::SurfaceKHR,
     swapchain: vk::SwapchainKHR,
     images: Vec<vk::Image>,
@@ -499,9 +508,6 @@ pub fn own_why_not(gpu: &::native::gpu::Gpu) -> String {
     if gpu.swapchain_d.is_none() {
         why.push("no swapchain (VK_KHR_swapchain)");
     }
-    if gpu.pqueue.is_none() {
-        why.push("the device's graphics family has one queue (the executor's)");
-    }
     if crate::gpu::vk::window::get().is_none() {
         why.push("no window");
     }
@@ -524,8 +530,12 @@ pub fn attach_own(gpu: &::native::gpu::Gpu, timeline: vk::Semaphore, slots: Vec<
     if !why.is_empty() {
         return Err(why);
     }
-    let (Some(surface_i), Some(win32_i), Some(swapchain_d), Some(queue), Some(w)) = (gpu.surface_i.clone(), gpu.win32_i.clone(), gpu.swapchain_d.clone(), gpu.pqueue, crate::gpu::vk::window::get()) else {
-        return Err("no surface, swapchain, queue or window".into());
+    let (Some(surface_i), Some(win32_i), Some(swapchain_d), Some(w)) = (gpu.surface_i.clone(), gpu.win32_i.clone(), gpu.swapchain_d.clone(), crate::gpu::vk::window::get()) else {
+        return Err("no surface, swapchain or window".into());
+    };
+    let (queue, shared) = match gpu.pqueue {
+        Some(q) => (q, false),
+        None => (gpu.queue, true),
     };
     let device = gpu.device.clone();
     unsafe {
@@ -538,6 +548,8 @@ pub fn attach_own(gpu: &::native::gpu::Gpu, timeline: vk::Semaphore, slots: Vec<
             surface_i,
             swapchain_d,
             queue,
+            shared,
+            acq_fence: vk::Fence::null(),
             surface,
             swapchain: vk::SwapchainKHR::null(),
             images: Vec::new(),
@@ -569,6 +581,9 @@ pub fn attach_own(gpu: &::native::gpu::Gpu, timeline: vk::Semaphore, slots: Vec<
                 o.fences.push(device.create_fence(&vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None).map_err(|e| format!("a fence: {e}"))?);
                 o.acquire.push(device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None).map_err(|e| format!("a semaphore: {e}"))?);
             }
+            if o.shared {
+                o.acq_fence = device.create_fence(&vk::FenceCreateInfo::default(), None).map_err(|e| format!("a fence: {e}"))?;
+            }
             let mut ty = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
             o.consumed = device.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut ty), None).map_err(|e| format!("the timeline: {e}"))?;
             own_swapchain(&mut o)
@@ -578,7 +593,7 @@ pub fn attach_own(gpu: &::native::gpu::Gpu, timeline: vk::Semaphore, slots: Vec<
             return Err(e);
         }
         *OWN_CONSUMED.lock() = Some(OwnConsumed(device, o.consumed));
-        crate::info!("native present: its own presenter on the executor's device, {} slots of {width}x{height} {format:?} pictures (main's device not made)", o.slots.len());
+        crate::info!("native present: its own presenter on the executor's device, {} slots of {width}x{height} {format:?} pictures (main's device not made){}", o.slots.len(), if shared { "; on the executor's queue, under its lock (the graphics family has one queue, or DS_NATIVE_PRESENT_SHARED=1), each picture once its copy is done" } else { "" });
         *g = Some(o);
     }
     Ok(())
@@ -618,13 +633,36 @@ pub fn own_detach() {
     }
 }
 
+/// The presenter's queue idle (its presents done): on its own queue `vkQueueWaitIdle`; on the
+/// executor's an empty submission's fence after them, waited for without the queue's lock (the
+/// executor's work goes on meanwhile).
+fn own_queue_idle(o: &Own) {
+    unsafe {
+        if !o.shared {
+            o.device.queue_wait_idle(o.queue).ok();
+            return;
+        }
+        let Ok(fence) = o.device.create_fence(&vk::FenceCreateInfo::default(), None) else {
+            return;
+        };
+        let r = {
+            let _q = ::native::gpu::queue_lock();
+            o.device.queue_submit(o.queue, &[], fence)
+        };
+        if r.is_ok() {
+            o.device.wait_for_fences(&[fence], true, 5_000_000_000).ok();
+        }
+        o.device.destroy_fence(fence, None);
+    }
+}
+
 fn own_free(o: Own) {
     unsafe {
         let d = &o.device;
         if !o.fences.is_empty() {
             d.wait_for_fences(&o.fences, true, 5_000_000_000).ok();
         }
-        d.queue_wait_idle(o.queue).ok();
+        own_queue_idle(&o);
         for h in &o.halves {
             d.destroy_image(h.image, None);
             d.free_memory(h.memory, None);
@@ -635,7 +673,7 @@ fn own_free(o: Own) {
         for &s in o.done.iter().chain(&o.acquire) {
             d.destroy_semaphore(s, None);
         }
-        for &f in &o.fences {
+        for &f in o.fences.iter().chain(std::iter::once(&o.acq_fence).filter(|f| **f != vk::Fence::null())) {
             d.destroy_fence(f, None);
         }
         if o.consumed != vk::Semaphore::null() {
@@ -695,7 +733,7 @@ unsafe fn own_swapchain(o: &mut Own) -> Result<(), String> {
         if old != vk::SwapchainKHR::null() {
             // (Its frames done first: only this presenter uses its queue.)
             o.device.wait_for_fences(&o.fences, true, u64::MAX).ok();
-            o.device.queue_wait_idle(o.queue).ok();
+            own_queue_idle(o);
             o.swapchain_d.destroy_swapchain(old, None);
             for s in o.done.drain(..) {
                 o.device.destroy_semaphore(s, None);
@@ -819,6 +857,19 @@ fn own_show(p: Picture, hdr: bool) -> Option<Picture> {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| crate::warn!("native present: exclusive fullscreen asked for: the own presenter shows the window borderless (not yet)"));
     }
+    if o.shared {
+        // (On the executor's queue the submission below must not wait for one of its later
+        // submissions: the picture's copy done first, waited for here.)
+        let (sems, vals) = ([o.timeline], [ready]);
+        let r = unsafe { o.device.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&vals), 2_000_000_000) };
+        if r.is_err() {
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if N.fetch_add(1, Relaxed) < 8 {
+                crate::warn!("native present: picture {n}'s copy not done after 2 s ({r:?}): put back");
+            }
+            return Some(p);
+        }
+    }
     unsafe {
         if window::RESIZED.swap(false, SeqCst) {
             if let Err(e) = own_swapchain(o) {
@@ -830,7 +881,15 @@ fn own_show(p: Picture, hdr: bool) -> Option<Picture> {
         o.frame += 1;
         let d = o.device.clone();
         d.wait_for_fences(&[o.fences[f]], true, u64::MAX).ok();
-        let idx = match o.swapchain_d.acquire_next_image(o.swapchain, u64::MAX, o.acquire[f], vk::Fence::null()) {
+        // (On the executor's queue the image is taken with a fence, waited for here: the queue's
+        // submission below waits for nothing of the window system's.)
+        let (acq_sem, acq_fence) = if o.shared { (vk::Semaphore::null(), o.acq_fence) } else { (o.acquire[f], vk::Fence::null()) };
+        let idx = match o.swapchain_d.acquire_next_image(o.swapchain, u64::MAX, acq_sem, acq_fence) {
+            Ok((i, _)) if o.shared => {
+                d.wait_for_fences(&[o.acq_fence], true, u64::MAX).ok();
+                d.reset_fences(&[o.acq_fence]).ok();
+                i
+            }
             Ok((i, _)) => i,
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
                 window::RESIZED.store(true, SeqCst);
@@ -888,10 +947,10 @@ fn own_show(p: Picture, hdr: bool) -> Option<Picture> {
             crate::info!("native present: {sw}x{sh} picture into a {ew}x{eh} window at {rw}x{rh}+{rx}+{ry}: {level} halving(s), then {fw}x{fh} -> {rw}x{rh}");
         }
         let done = o.done[idx as usize];
-        let waits = [
-            vk::SemaphoreSubmitInfo::default().semaphore(o.acquire[f]).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS),
-            vk::SemaphoreSubmitInfo::default().semaphore(o.timeline).value(ready).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS),
-        ];
+        let mut waits = vec![vk::SemaphoreSubmitInfo::default().semaphore(o.timeline).value(ready).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+        if !o.shared {
+            waits.push(vk::SemaphoreSubmitInfo::default().semaphore(o.acquire[f]).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS));
+        }
         let mut signals = vec![vk::SemaphoreSubmitInfo::default().semaphore(done).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
         if n > o.signalled {
             signals.push(vk::SemaphoreSubmitInfo::default().semaphore(o.consumed).value(n).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS));
@@ -899,7 +958,11 @@ fn own_show(p: Picture, hdr: bool) -> Option<Picture> {
         }
         let cbs = [vk::CommandBufferSubmitInfo::default().command_buffer(cmd)];
         let si = vk::SubmitInfo2::default().wait_semaphore_infos(&waits).command_buffer_infos(&cbs).signal_semaphore_infos(&signals);
-        if let Err(e) = d.queue_submit2(o.queue, &[si], o.fences[f]) {
+        let r = {
+            let _q = o.shared.then(::native::gpu::queue_lock);
+            d.queue_submit2(o.queue, &[si], o.fences[f])
+        };
+        if let Err(e) = r {
             crate::error!("native present: submit: {e}");
             return None;
         }
@@ -907,7 +970,11 @@ fn own_show(p: Picture, hdr: bool) -> Option<Picture> {
         let idxs = [idx];
         let ws = [done];
         let pi = vk::PresentInfoKHR::default().wait_semaphores(&ws).swapchains(&scs).image_indices(&idxs);
-        match o.swapchain_d.queue_present(o.queue, &pi) {
+        let r = {
+            let _q = o.shared.then(::native::gpu::queue_lock);
+            o.swapchain_d.queue_present(o.queue, &pi)
+        };
+        match r {
             Ok(false) => {}
             Ok(true) | Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => window::RESIZED.store(true, SeqCst),
             Err(e) => crate::error!("native present: present: {e}"),

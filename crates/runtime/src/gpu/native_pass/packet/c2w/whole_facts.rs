@@ -26,7 +26,9 @@ use std::sync::Arc;
 use ash::vk;
 
 use super::prepare::spot::{self as prep, PacketKind, Proved};
+use super::span_own;
 use super::whole::{self, DrawRegs, Facts, SlotClose};
+use crate::gpu::exec::settled::SpanPacket;
 use super::whole_inputs::BindInputs;
 use crate::gpu::desc::Tsharp;
 use crate::gpu::exec::open_pass::ReadKey;
@@ -572,6 +574,10 @@ impl Facts for LiveFacts {
         let index = self.record.blocks().iter().position(|b| b.command.packet == at).ok_or(dp::Refusal::PairWindow.name())?;
         self.record.pair_live(index, live).map_err(dp::Refusal::name)
     }
+
+    fn span_gate(&self) -> Result<(), &'static str> { span_own::gate(&self.record) }
+
+    fn own_span(&self, span: &[SpanPacket]) -> Result<span_own::OwnSpan, &'static str> { span_own::own_span(&self.record, span) }
 
     fn key(&self) -> sw_feed::PassKey { self.key }
 }

@@ -8,7 +8,9 @@
 //! The walk ends in `end`: the write set (the target's depth, stencil and HTILE ranges) goes to R-RES's `finish`, which
 //! refuses a copied range the pass writes; then `Closing::commit` runs the settle on the copied ranges (the span from the
 //! part's open to its last member), the re-read and the batch check. Any refusal drops every answer and keeps R-RES's
-//! own name. Streamout has no proof on this path: `end` refuses `slot_streamout_unproven` first (see `STREAMOUT_UNPROVEN`).
+//! own name. A span that could not be listed (`end.refused`: the record's veto, `own_unprotected`) refuses first by that name;
+//! streamout and the stage modes are proven off at every member from the record's protected register words (`span_own`),
+//! else `end` refuses `slot_streamout_unproven` (see `STREAMOUT_UNPROVEN`).
 //!
 //! `available()` is the bind-time check (cost fix): a static unavailability of the resolver (no native source) refuses
 //! at the bind, before the claim and before anything is suppressed, instead of after the whole interval ran
@@ -28,11 +30,12 @@ use crate::gpu::native_pass::direct::{
 };
 use crate::gpu::native_pass::rres_slot::{Closing, Copied, IndexArgs, PassBytes, SlotRefusal};
 
-/// Streamout is not proven off on the whole path. The only proof in the tree (`setters::streamout_at`) is a stamp the
-/// CP's packet hook takes at a DRAW_INDEX_INDIRECT draw, in the census's own thread-local evidence; a Spot member is a
-/// DRAW_INDEX_OFFSET_2 and the close runs at the close address, so it can never be asked. The dp record's register
-/// lists (`WITNESS_REGS`, `CARD_REGS`) do not hold 0x2e5 or 0x2e6 either. Until a register read of both exists on this
-/// path the close refuses by this name, a refusal local to the C2-W resolver path (it is no `dp::Refusal`).
+/// Streamout is not proven off. The only other proof in the tree (`setters::streamout_at`) is a stamp the CP's packet
+/// hook takes at a DRAW_INDEX_INDIRECT draw; a Spot member is a DRAW_INDEX_OFFSET_2 and the close runs at the close
+/// address, so it can never be asked. The proof here is the dp record's own: each member draw's 0x2e5, 0x2e6, 0x290 and
+/// 0x2d5 as set by a packet or a pair load of the record, from its protected copy (`span_own`, `dp::STAGE_REGS`). While
+/// any member's value is not such a word the close refuses by this name, a refusal local to the C2-W resolver path (it
+/// is no `dp::Refusal`).
 pub(in crate::gpu) const STREAMOUT_UNPROVEN: &str = "slot_streamout_unproven";
 
 /// The target's planes are not proven, so the pass's write set is unknown.
@@ -49,10 +52,11 @@ pub(in crate::gpu) fn write_set(target: &ProvenTarget) -> Result<Vec<(u64, u64)>
         .collect())
 }
 
-/// The first end of the close's walk: the write set (or the refusal that it is unknown), then the streamout proof, then
+/// The first end of the close's walk: a span that could not be listed, the write set (or the refusal that it is unknown), then the streamout proof, then
 /// R-RES's `finish` over the write set, which refuses a copied range the pass writes. The resolver is consumed (its
 /// arena and guest borrows end), the answers stay held in the `Closing` (None: the resolver placed nothing).
 pub(in crate::gpu) fn finish<R: CloseResolver>(resolver: R, end: &SlotEnd<'_>) -> Result<Option<Closing>, &'static str> {
+    end.refused?;
     let written = end.written.as_deref().map_err(|why| *why)?;
     end.streamout?;
     resolver.finish(written)
@@ -286,7 +290,7 @@ mod tests {
         let (mut arena, mut memory) = (Arena { mem: vec![0; 4096], used: 0 }, Memory);
         let mut slots = native(&mut arena, &mut memory);
         assert!(slots.index(Index { base: BASE, count: 3, width: 4 }, IndexArgs { first: 0, count: 3 }).is_ok());
-        finish(slots, &SlotEnd { packets: &[], members: &[], written, streamout })
+        finish(slots, &SlotEnd { packets: &[], members: &[], own: &[], written, streamout, refused: Ok(()) })
     }
 
     #[test]
@@ -308,7 +312,7 @@ mod tests {
             fn finish(self, _: &[(u64, u64)]) -> Result<Option<Closing>, &'static str> { self.0.set(self.0.get() + 1); Ok(None) }
         }
         let calls = Rc::new(Cell::new(0));
-        let end = |written, streamout| SlotEnd { packets: &[], members: &[], written, streamout };
+        let end = |written, streamout| SlotEnd { packets: &[], members: &[], own: &[], written, streamout, refused: Ok(()) };
         // Streamout unproven (the path's only answer today): finish never runs.
         let unproven = end(Ok(Vec::new()), Err(STREAMOUT_UNPROVEN));
         assert_eq!(STREAMOUT_UNPROVEN, "slot_streamout_unproven");
@@ -325,6 +329,10 @@ mod tests {
         let seen = Rc::clone(&script.written);
         assert_eq!(finish(CloseSlots::new(script), &end(Ok(vec![(1, 2), (3, 4)]), Ok(()))).err(), Some("script_finish"));
         assert_eq!(*seen.borrow(), Some(vec![(1, 2), (3, 4)]));
+        // A span that could not be listed is named before anything else, by the veto's own name, and finish never runs.
+        let vetoed = SlotEnd { refused: Err("clip_stamp_writes_unknown"), ..end(Err(WRITE_SET_UNPROVEN), Err(STREAMOUT_UNPROVEN)) };
+        assert_eq!(finish(Counting(Rc::clone(&calls)), &vetoed).err(), Some("clip_stamp_writes_unknown"));
+        assert_eq!(calls.get(), 1);
     }
 
     #[test]

@@ -19,6 +19,7 @@
 #![allow(dead_code)] // The CP hooks and the live facts source land with the producer lanes.
 
 use super::prepare::spot::{self as prep, PacketKind, PassWindow, PreparedSpot, SgprRoom};
+use super::span_own;
 pub(in crate::gpu) use super::whole_inputs::BindInputs;
 use crate::gpu::desc::Tsharp;
 use crate::gpu::native_pass::direct::{bindings::GuestWords, depth_slots::{SlotResolver, SlotStore}, ring::Uploaded, store_client::SettleSource};
@@ -96,9 +97,15 @@ struct Counts {
     published: u64,
     replayed: u64,
     refused: BTreeMap<&'static str, u64>,
+    /// The scanned spans (bind to last draw) and the register-writing packets in them the settle's `Packets` rule would
+    /// refuse as `in_span_writer`: SET packets and LOAD packets (`span_own::span_register_writers`).
+    span_passes: u64,
+    span_set_writers: u64,
+    span_load_writers: u64,
 }
 
-static COUNTS: Mutex<Counts> = Mutex::new(Counts { opened: 0, published: 0, replayed: 0, refused: BTreeMap::new() });
+static COUNTS: Mutex<Counts> = Mutex::new(Counts { opened: 0, published: 0, replayed: 0, refused: BTreeMap::new(),
+    span_passes: 0, span_set_writers: 0, span_load_writers: 0 });
 
 fn reset_counts() {
     *COUNTS.lock() = Counts::default();
@@ -144,6 +151,31 @@ fn count_published() { COUNTS.lock().published += 1; }
 
 fn count_replay() { COUNTS.lock().replayed += 1; }
 
+/// The packets of a scan from the bind to its last draw (the span the close lists, before the members are known): empty
+/// when the scan is broken, has no draw, or its kinds do not line up with its packets.
+fn span_to_last_draw(scan: &Scan) -> &[SpanPacket] {
+    if scan.broken || scan.kinds.len() != scan.packets.len() { return &[]; }
+    scan.kinds.iter().rposition(|kind| *kind == PacketKind::Draw).map_or(&[], |last| &scan.packets[..=last])
+}
+
+/// Counts the SET and LOAD packets of a scanned span that the settle's `Packets` rule refuses as
+/// `in_span_writer` (the NPASS SPOT_SPAN_WRITERS row). Called at the bind, which only runs armed: off, nothing runs.
+fn count_span_writers(scan: &Scan) {
+    let span = span_to_last_draw(scan);
+    if span.is_empty() { return; }
+    let (sets, loads) = span_own::span_register_writers(span);
+    let mut counts = COUNTS.lock();
+    counts.span_passes += 1;
+    counts.span_set_writers += sets;
+    counts.span_load_writers += loads;
+}
+
+/// (scanned spans, SET packets, LOAD packets) the settle's `Packets` rule would refuse as `in_span_writer`.
+pub(in crate::gpu) fn span_writer_totals() -> (u64, u64, u64) {
+    let c = COUNTS.lock();
+    (c.span_passes, c.span_set_writers, c.span_load_writers)
+}
+
 /// Counts a refusal by name. Armed paths only.
 pub(in crate::gpu) fn count_refusal(why: &'static str) { *COUNTS.lock().refused.entry(why).or_insert(0) += 1; }
 
@@ -167,6 +199,9 @@ pub(in crate::gpu) fn render_rows(out: &mut String, label: &str, view: Option<u3
     let _ = write!(out, "NPASS WHOLE_SPOT label={label} view={view} opened={opened} published={published} replayed={replayed} refused={total}");
     for (name, count) in &refused { let _ = write!(out, " {name}={count}"); }
     let _ = writeln!(out);
+    // The register-writing packets the settle's `Packets` rule refuses in the scanned spans (nothing before a bind).
+    let (passes, sets, loads) = span_writer_totals();
+    if passes != 0 { let _ = writeln!(out, "NPASS SPOT_SPAN_WRITERS label={label} view={view} passes={passes} set_writers={sets} load_writers={loads}"); }
     // The readback rows finished so far (T4: `pass_readback` recorded the copy after each publish), matched to the
     // slices in publish order by the image key, mip and layer.
     let mut rows = crate::gpu::exec::open_pass::pass_readback::take_rows();
@@ -381,8 +416,17 @@ pub(in crate::gpu) struct SlotEnd<'a> {
     pub members: &'a [u64],
     /// The pass's own write set: the target's depth, stencil and HTILE ranges. Err: not proven (by name).
     pub written: Result<Vec<(u64, u64)>, &'static str>,
-    /// Streamout is off, proven by a register read on this path. Err: the name it refuses under.
+    /// Streamout and the stage modes are off at every member draw, proven by the record's protected register words
+    /// (`span_own`). Err: the name it refuses under (`slot_streamout_unproven` until every member's four registers are
+    /// proven, then `own_streamout` or `own_stages` for a value that is on).
     pub streamout: Result<(), &'static str>,
+    /// The packets of the span the pass owns (its members, its pair loads, its clear fill), strictly increasing by
+    /// address, each inside the record's protected words. For R-RES's own-packet span rule; empty when the span could not
+    /// be listed or the record is refused.
+    pub own: &'a [span_own::OwnPacket],
+    /// Why no span could be listed: the record's veto by its own name (`clip_stamp_writes_unknown` until D154), or
+    /// `own_unprotected`. When Err, `packets` and `own` are empty, and the close refuses by this name.
+    pub refused: Result<(), &'static str>,
 }
 
 /// A resolver the close can run in the executor: the `SlotResolver` calls, then the end of its walk. `finish` takes the
@@ -477,6 +521,12 @@ pub(in crate::gpu) trait Facts {
     fn slots_committed(&self) {}
     /// Makes the part from the staged upload: every draw's run pushed, before the draws are appended.
     fn start_part(&self, uploaded: Uploaded) -> Result<(), &'static str> { let _ = uploaded; Ok(()) }
+    /// Fix 3: whether the record is clean enough to list a span from: `terminal_veto` and every member's `Draw.veto` Ok.
+    /// Err: the veto's own name. A test's facts have no record and pass.
+    fn span_gate(&self) -> Result<(), &'static str> { Ok(()) }
+    /// The own list and the streamout proof over `span` (the packets from the bind to the last member), only after
+    /// `span_gate`. A test's facts list nothing and prove nothing.
+    fn own_span(&self, span: &[SpanPacket]) -> Result<span_own::OwnSpan, &'static str> { let _ = span; Ok(span_own::OwnSpan::unproven()) }
     /// F1: the copy of the register-pair table the packet at `at` loads: (table address, its words). None: the pass
     /// holds no copy for that packet (the CP loads from live memory).
     fn pair_copy(&self, at: u64) -> Option<(u64, Vec<u32>)> { let _ = at; None }
@@ -645,6 +695,9 @@ impl<S> WholeCp<S> {
         let result = (|| -> Result<Box<Walk<S>>, &'static str> {
             port.serial()?;
             let scan = scan_interval(read, win.bind, win.close);
+            // (Counted before the admission: the scan lists a LOAD packet as `Unread`, which admission refuses, so a span
+            // with a pair load would otherwise never be counted.)
+            count_span_writers(&scan);
             admit(&scan)?;
             // The inputs (F1) are built inside the facts, from the seal's one capture: the command words and every pair
             // table are copied here, at the bind, the record is built over the copies.
@@ -873,12 +926,20 @@ fn close_inner<P: Port>(port: &mut P, walk: &mut Walk<P::State>, id: u64, timing
         flush_serves_wait: if ends_boundary { Fact::Absent } else { Fact::Unproved("a mid-pass batch end is not proved a boundary one") },
     };
     // The close's walk end (the write set and the span are the bind's facts and the scan's words, built before anything is
-    // recorded): the target's depth, stencil and HTILE ranges, the packets from the bind to the last member draw, and the
-    // streamout proof, which no register read on this path gives.
+    // recorded): the target's depth, stencil and HTILE ranges, the packets from the bind to the last member draw, the own
+    // list inside it, and the streamout proof from the record's register words. The span and the own list are built only
+    // when the record is clean (fix 3: its veto, by its own name, refuses otherwise) and every owned packet and pair table
+    // is protected (fix 4: `own_unprotected`).
     let members: Vec<u64> = walk.draws.iter().map(|d| d.at).collect();
+    let gate = facts_ref.span_gate();
+    let listed: &[SpanPacket] = if gate.is_ok() { span_packets(&walk.scan.packets, &members) } else { &[] };
+    let spanned = gate.and_then(|()| facts_ref.own_span(listed));
+    let (packets, own, streamout, refused) = match spanned {
+        Ok(span) => (listed, span.own, span.streamout, Ok(())),
+        Err(why) => (&[][..], Vec::new(), Err(super::close_resolver::STREAMOUT_UNPROVEN), Err(why)),
+    };
     let end = SlotEnd {
-        packets: span_packets(&walk.scan.packets, &members), members: &members,
-        written: super::close_resolver::write_set(&target), streamout: Err(super::close_resolver::STREAMOUT_UNPROVEN),
+        packets, members: &members, own: &own, written: super::close_resolver::write_set(&target), streamout, refused,
     };
     let record = be.record(handback, hold, target)?;
     // The slot bindings (fix 12), after the record and the backing recheck and before anything is uploaded or recorded:
@@ -998,6 +1059,9 @@ fn to_handback(rec: prep::PassRecord<(), ()>, hold: BackingHold, target: ProvenT
 /// of them, the batch check. Any refusal drops every answer and keeps R-RES's name.
 fn close_walk(exec: &Exec, end: &SlotEnd<'_>, resolve: &mut dyn FnMut(SlotClose<'_>) -> Result<(), &'static str>) -> Result<(), &'static str> {
     use crate::gpu::native_pass::{direct::{bindings::Guest, store_client::{SettleSource, SpanKind}}, rres_settle::{RresSettle, settle_copied}, rres_slot};
+    // No span could be listed (the record's veto, or an unprotected own packet): refused by that name before anything is
+    // reserved or resolved.
+    end.refused?;
     let mut arena = exec.rres_arena()?;
     // The resolver reads the guest through its own reader: the same mapping generation as the walk's, taken at the same
     // moment (a generation that moved between the two refuses `rres_copy_generation`).
@@ -1219,8 +1283,10 @@ mod tests {
 
     thread_local! { static ORDER: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) }; }
 
-    /// What the close handed the slot walk (`SlotEnd`): the span's packets, the members, the write set, the streamout proof.
-    type EndSeen = (Vec<SpanPacket>, Vec<u64>, Result<Vec<(u64, u64)>, &'static str>, Result<(), &'static str>);
+    /// What the close handed the slot walk (`SlotEnd`): the span's packets, the members, the write set, the streamout proof,
+    /// the own list and the span's refusal.
+    type EndSeen = (Vec<SpanPacket>, Vec<u64>, Result<Vec<(u64, u64)>, &'static str>, Result<(), &'static str>,
+        Vec<span_own::OwnPacket>, Result<(), &'static str>);
 
     thread_local! { static ENDS: RefCell<Vec<EndSeen>> = const { RefCell::new(Vec::new()) }; }
 
@@ -1322,7 +1388,10 @@ mod tests {
         fn slots_available(&self) -> Result<(), &'static str> { self.slots_gone.map_or(Ok(()), Err) }
         fn slot_walk(&mut self, end: &SlotEnd<'_>, resolve: &mut dyn FnMut(SlotClose<'_>) -> Result<(), &'static str>) -> Result<(), &'static str> {
             logged("walk");
-            ENDS.with_borrow_mut(|ends| ends.push((end.packets.to_vec(), end.members.to_vec(), end.written.clone(), end.streamout)));
+            ENDS.with_borrow_mut(|ends| ends.push((end.packets.to_vec(), end.members.to_vec(), end.written.clone(), end.streamout,
+                end.own.to_vec(), end.refused)));
+            // (As `close_walk` does: no span, no walk.)
+            end.refused?;
             resolve(SlotClose {
                 resolver: &mut super::super::close_resolver::RefuseAllResolver, settle: &mut Quiet, guest: &mut Guest::new(),
                 store: &LiveStore, map_gen: 1,
@@ -1395,9 +1464,14 @@ mod tests {
         resolve_err: Option<&'static str>,
         /// The target's proven planes (None: not proven).
         planes: Option<crate::gpu::images::CheckedPlanes>,
+        /// The record's veto (`span_gate`), and the own list with the streamout proof the facts give for the span.
+        gate: Result<(), &'static str>,
+        span: Result<span_own::OwnSpan, &'static str>,
     }
 
     impl Facts for FakeFacts {
+        fn span_gate(&self) -> Result<(), &'static str> { self.gate }
+        fn own_span(&self, _: &[SpanPacket]) -> Result<span_own::OwnSpan, &'static str> { self.span.clone() }
         fn target(&self) -> Result<ProvenTarget, &'static str> {
             let key = ImageKey { base: 0x8000, format: vk::Format::D32_SFLOAT_S8_UINT, width: 96, height: 64, levels: 1, layers: 1,
                 ty3d: false, cube: false };
@@ -1451,6 +1525,8 @@ mod tests {
         pairs: Option<(u64, u64, Vec<u32>)>,
         resolve_err: Option<&'static str>,
         planes: Option<crate::gpu::images::CheckedPlanes>,
+        gate: Result<(), &'static str>,
+        span: Result<span_own::OwnSpan, &'static str>,
         /// How many times the source was asked for facts.
         asked: Rc<Cell<u32>>,
     }
@@ -1458,7 +1534,7 @@ mod tests {
     impl FakeSource {
         fn new() -> Self {
             Self { refuse: None, clear: true, lowered: Some(vec![(REG, 5)]), reads_err: false, saw_draws: Rc::default(), pairs: None,
-                resolve_err: None, planes: None, asked: Rc::default() }
+                resolve_err: None, planes: None, gate: Ok(()), span: Ok(span_own::OwnSpan::unproven()), asked: Rc::default() }
         }
     }
 
@@ -1470,7 +1546,8 @@ mod tests {
             if let Some(why) = self.refuse { return Err(why); }
             Ok(Box::new(FakeFacts { key: sw_feed::PassKey { epoch: win.epoch, producer: win.producer, bind_serial: win.bind_serial },
                 clear: self.clear, lowered: self.lowered.clone(), reads_err: self.reads_err, appended: RefCell::default(),
-                saw_draws: self.saw_draws.clone(), pairs: self.pairs.clone(), resolve_err: self.resolve_err, planes: self.planes }))
+                saw_draws: self.saw_draws.clone(), pairs: self.pairs.clone(), resolve_err: self.resolve_err, planes: self.planes,
+                gate: self.gate, span: self.span.clone() }))
         }
     }
 
@@ -1732,6 +1809,8 @@ mod tests {
         render_rows(&mut rows, "A", Some(1));
         assert_eq!(rows.as_bytes(), b"");
         assert_eq!(totals(), (0, 0, 0, Vec::new()));
+        // (Off, no bind runs: the span-writer count is zero and prints no row.)
+        assert_eq!(span_writer_totals(), (0, 0, 0));
         assert!(port.restored.is_empty());
     }
 
@@ -1779,17 +1858,86 @@ mod tests {
         let (steps, counts, _) = close_steps(|_, _| {});
         assert_eq!(steps, CLOSE_ORDER);
         assert_eq!(counts, vec![]);
-        let [(packets, members, written, streamout)] = <[EndSeen; 1]>::try_from(ENDS.take()).expect("one walk");
+        let [(packets, members, written, streamout, own, refused)] = <[EndSeen; 1]>::try_from(ENDS.take()).expect("one walk");
         // The state packet and the one draw: from the bind to the last member.
         assert_eq!((packets.iter().map(|p| p.at).collect::<Vec<_>>(), members), (vec![BASE, BASE + 12], vec![BASE + 12]));
         assert_eq!(written, Err("slot_write_set_unproven"));
         assert_eq!(streamout, Err("slot_streamout_unproven"));
+        assert_eq!((own, refused), (vec![], Ok(())));
         // Proven planes: exactly the target's depth, stencil and HTILE ranges.
         let range = |base, len| Plane::Range { base, len };
         let planes = CheckedPlanes { depth: range(0x10_0000, 0x4000), stencil: Plane::Absent, htile: range(0x30_0000, 0x800) };
         let _ = close_steps(|_, s| s.planes = Some(planes));
-        let [(_, _, written, _)] = <[EndSeen; 1]>::try_from(ENDS.take()).expect("one walk");
+        let [(_, _, written, _, _, _)] = <[EndSeen; 1]>::try_from(ENDS.take()).expect("one walk");
         assert_eq!(written, Ok(vec![(0x10_0000, 0x4000), (0x30_0000, 0x800)]));
+    }
+
+    #[test]
+    fn fix3_a_vetoed_record_lists_no_span_and_no_own_packets_and_refuses_by_the_veto_name() {
+        let _g = gate();
+        // The record's veto (its own name, `clip_stamp_writes_unknown` until D154): neither list is built, the walk's end
+        // carries the name, and the facts are never asked for an own list.
+        let (steps, counts, _) = close_steps(|_, s| {
+            s.gate = Err("clip_stamp_writes_unknown");
+            s.span = Err("must_not_be_asked");
+        });
+        assert_eq!(steps, ["record", "walk"]);
+        assert_eq!(counts, vec![("clip_stamp_writes_unknown", 1)]);
+        let [(packets, members, _, streamout, own, refused)] = <[EndSeen; 1]>::try_from(ENDS.take()).expect("one walk");
+        assert_eq!((packets, own), (vec![], vec![]));
+        assert_eq!((members, refused, streamout), (vec![BASE + 12], Err("clip_stamp_writes_unknown"), Err("slot_streamout_unproven")));
+        // A clean record whose own packets are not all protected: the span and the own list are dropped, by that name.
+        let (steps, counts, _) = close_steps(|_, s| s.span = Err("own_unprotected"));
+        assert_eq!((steps, counts), (vec!["record", "walk"], vec![("own_unprotected", 1)]));
+        let [(packets, _, _, _, own, refused)] = <[EndSeen; 1]>::try_from(ENDS.take()).expect("one walk");
+        assert_eq!((packets, own, refused), (vec![], vec![], Err("own_unprotected")));
+    }
+
+    #[test]
+    fn a_proven_streamout_and_the_own_list_reach_the_walks_end_beside_the_span() {
+        let _g = gate();
+        let own = vec![span_own::OwnPacket { at: BASE + 12, role: span_own::OwnRole::Member { off: Ok(()) } }];
+        let _ = close_steps(|_, s| s.span = Ok(span_own::OwnSpan { own: own.clone(), streamout: Ok(()) }));
+        let [(packets, _, _, streamout, listed, refused)] = <[EndSeen; 1]>::try_from(ENDS.take()).expect("one walk");
+        assert_eq!(packets.iter().map(|p| p.at).collect::<Vec<_>>(), vec![BASE, BASE + 12]);
+        assert_eq!((streamout, listed, refused), (Ok(()), own, Ok(())));
+    }
+
+    #[test]
+    fn the_bind_counts_the_set_and_load_packets_the_packets_rule_would_refuse_in_the_span() {
+        let _g = gate();
+        reset_counts();
+        // An admitted pass: one SET before its last draw (the NOP after the draw is outside the span).
+        let (_, counts, _) = close_steps(|_, _| {});
+        assert_eq!(counts, vec![]);
+        assert_eq!(span_writer_totals(), (1, 1, 0));
+        let mut rows = String::new();
+        render_rows(&mut rows, "A", Some(1));
+        assert!(rows.contains("
+NPASS SPOT_SPAN_WRITERS label=A view=1 passes=1 set_writers=1 load_writers=0
+"), "{rows}");
+        // A span with a pair load: the scan lists it `Unread`, so admission refuses the pass first, and the load is still
+        // counted (a SET before the shadow-off CONTEXT_CONTROL is a writer, one after it is clean).
+        reset_counts();
+        let shadow_off = pkt(op::CONTEXT_CONTROL, &[0, 0x8000_0000]);
+        let mem = words(&[pkt(op::LOAD_CONTEXT_REG_INDEX, &[TABLE as u32, 0, 2]), state(1, 2), shadow_off, state(3, 4), draw(), state(5, 6)]);
+        let mut port = FakePort::new();
+        let source = FakeSource::new();
+        let mut wcp = pending(&mem);
+        let _ = walk(&mut wcp, &mut port, &source, &mem);
+        assert_eq!(totals().3, vec![("bind_admission_refused_unread", 1)]);
+        assert_eq!(span_writer_totals(), (1, 1, 1));
+        let mut rows = String::new();
+        render_rows(&mut rows, "A", Some(1));
+        assert!(rows.contains("passes=1 set_writers=1 load_writers=1
+"), "{rows}");
+        // A broken scan is not a span.
+        reset_counts();
+        count_span_writers(&scanned(&[state(1, 2), vec![0x4000_0000]]));
+        assert_eq!(span_writer_totals(), (0, 0, 0));
+        // Without a draw there is no span.
+        count_span_writers(&scanned(&[state(1, 2), nop()]));
+        assert_eq!(span_writer_totals(), (0, 0, 0));
     }
 
     // ----- the close's order (fix 12) -----

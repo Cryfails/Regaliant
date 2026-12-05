@@ -27,6 +27,7 @@ pub(in crate::gpu) mod whole_facts;
 pub(in crate::gpu) mod whole_feed;
 pub(in crate::gpu) mod whole_inputs;
 pub(in crate::gpu) mod close_resolver;
+pub(in crate::gpu) mod span_own;
 mod rres_native;
 pub(crate) mod targets;
 mod writes;

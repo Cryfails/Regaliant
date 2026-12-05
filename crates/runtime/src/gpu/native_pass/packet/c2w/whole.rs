@@ -124,6 +124,12 @@ pub(in crate::gpu) mod name {
     /// A window the CP found in its root buffer that was still pending when the next root buffer began (a chain or a
     /// skip carried the cursor past its bind, or the walk ended first).
     pub const BIND_UNREACHED: &str = "pass_bind_unreached";
+    /// The CP reached a pending bind with a parallel run planned (the CP's plan stops at a bind, so this is a gated next
+    /// run planned in the stretch the bind settled): the window is named, the interval runs old.
+    pub const BIND_INSIDE_RUN: &str = "pass_bind_inside_run";
+    /// The settle at a pending bind ended past it (never expected: the stretch was past a run that ended after the bind):
+    /// the window is named, not retried.
+    pub const BIND_SETTLE_PAST: &str = "pass_bind_settle_past";
     /// The 65th window of a shard pushed out the oldest one before any root buffer had found it.
     pub const EVICTED: &str = "spot_window_evicted";
     /// A shard lock was busy at a root buffer's window lookup (an event: the shard's windows wait for the next lookup).
@@ -152,9 +158,9 @@ pub(in crate::gpu) mod name {
     /// The store's binding layout of the pass's pair could not be read, so which resource kinds the pass binds is unknown.
     pub const LAYOUT_UNREAD: &str = "slot_layout_unread";
 
-    pub const OWN: [&str; 19] = [NOT_SERIAL, NOT_CONTIGUOUS, WAIT_SIGNAL, INPUTS, CP_CHANGED, READS_UNREAD, CLAIM_LOST,
+    pub const OWN: [&str; 21] = [NOT_SERIAL, NOT_CONTIGUOUS, WAIT_SIGNAL, INPUTS, CP_CHANGED, READS_UNREAD, CLAIM_LOST,
         UNSUPPRESSIBLE, DRAW_COUNT, NO_CB, UNCLOSED, TARGET_UNPROVED, TARGET_DIFFERS, PAIR_UNCOPIED, DRAW_OUTSIDE,
-        NOT_SUBMITTED, ISSUE_BATCH, BOUNDARY_UNPROVED, LAYOUT_UNREAD];
+        NOT_SUBMITTED, ISSUE_BATCH, BOUNDARY_UNPROVED, LAYOUT_UNREAD, BIND_INSIDE_RUN, BIND_SETTLE_PAST];
 }
 
 #[derive(Default)]
@@ -176,11 +182,16 @@ struct Counts {
     layer_passes: u64,
     layers: BTreeMap<&'static str, u64>,
     layers_only: BTreeMap<&'static str, u64>,
+    /// The CP's stop at a pending bind (`NPASS SPOT_CAPTURE`): runs planned under the bind's clip that ended at it (cuts),
+    /// stretches settled at a bind, and the microseconds those settles took (the CP's wait on the run's chunks).
+    bind_clips: u64,
+    bind_settles: u64,
+    bind_settle_us: u64,
 }
 
 static COUNTS: Mutex<Counts> = Mutex::new(Counts { opened: 0, published: 0, replayed: 0, refused: BTreeMap::new(),
     span_passes: 0, span_set_writers: 0, span_load_writers: 0, span_load_passes: 0, layer_passes: 0, layers: BTreeMap::new(),
-    layers_only: BTreeMap::new() });
+    layers_only: BTreeMap::new(), bind_clips: 0, bind_settles: 0, bind_settle_us: 0 });
 
 fn reset_counts() {
     *COUNTS.lock() = Counts::default();
@@ -224,6 +235,23 @@ fn note_slice(slice: Slice) {
 }
 
 fn count_open() { COUNTS.lock().opened += 1; }
+
+/// A run planned under a pending bind's clip ended at the bind (a cut). Armed windows only: the CP calls it with a pass
+/// pending or open.
+pub(in crate::gpu) fn count_bind_cut() { COUNTS.lock().bind_clips += 1; }
+
+/// A stretch past a run was settled at a pending bind, which took `us` microseconds.
+pub(in crate::gpu) fn count_bind_settle(us: u64) {
+    let mut counts = COUNTS.lock();
+    counts.bind_settles += 1;
+    counts.bind_settle_us += us;
+}
+
+/// (cuts, settles, settle microseconds) of this window.
+pub(in crate::gpu) fn bind_totals() -> (u64, u64, u64) {
+    let c = COUNTS.lock();
+    (c.bind_clips, c.bind_settles, c.bind_settle_us)
+}
 
 fn count_published() { COUNTS.lock().published += 1; }
 
@@ -462,7 +490,9 @@ fn spot_state(epoch: u64) -> SpotState {
 fn render_spot(out: &mut String, label: &str, view: &str, state: &SpotState) {
     use std::fmt::Write;
     let c = &state.counters;
-    let _ = writeln!(out, "NPASS SPOT_CAPTURE label={label} view={view} opens_seen={} closes={} skipped_in_flight={} orphan_closes={} passes_reopened={} passes_lost={} open_at_disarm={} cbinit_receipts={} cbinit_us={}",
+    // (The CP's stop at a pending bind: not WHOLE_SPOT tokens, whose named counts must add to `refused`.)
+    let (bind_clips, bind_settles, bind_settle_us) = bind_totals();
+    let _ = writeln!(out, "NPASS SPOT_CAPTURE label={label} view={view} opens_seen={} closes={} skipped_in_flight={} orphan_closes={} passes_reopened={} passes_lost={} open_at_disarm={} cbinit_receipts={} cbinit_us={} bind_clips={bind_clips} bind_settles={bind_settles} bind_settle_us={bind_settle_us}",
         c.opens_seen, c.closes, c.skipped_in_flight, c.orphan_closes, c.passes_reopened, c.passes_lost, state.open_at_disarm,
         state.cbinit.0, state.cbinit.1);
     let accounted = state.accounted();
@@ -1054,6 +1084,14 @@ impl<S> WholeCp<S> {
 
     /// The next bind address of a pending pass, if any.
     pub(in crate::gpu) fn next_bind(&self) -> Option<u64> { self.pending.last().map(|w| w.bind) }
+
+    /// The next pending pass is refused by `why` without being tried (the CP could not stop cleanly at its bind): counted and
+    /// fated as a refusal at the bind is, and dropped from the pending list. Nothing when none is pending.
+    pub(in crate::gpu) fn refuse_next(&mut self, why: &'static str) {
+        let Some(win) = self.pending.pop() else { return };
+        count_refusal(why);
+        spot_fate(win.epoch, win.producer, win.bind_serial, why);
+    }
 
     /// The open pass's close address.
     pub(in crate::gpu) fn close_at(&self) -> Option<u64> { self.walk.as_ref().map(|w| w.close) }
@@ -2676,6 +2714,116 @@ mod tests {
         render_rows(&mut rows, "M", Some(1));
         assert!(rows.contains("opened_by_capture=2 accounted=2 refated=0 pass_bind_unreached=1 spot_window_unresolved=1"), "{rows}");
         assert!(!rows.contains("unaccounted="), "{rows}");
+    }
+
+    // ----- the CP's stop at a pending bind (round 15) -----
+
+    fn bind_window(serial: u64, bind: u64) -> SealWindow {
+        SealWindow { epoch: 1, producer: 2, bind_serial: serial, cb: BASE, bind, close: bind + 0x20 }
+    }
+
+    #[test]
+    fn next_bind_never_returns_a_window_the_walk_already_met_or_a_lookup_already_returned() {
+        let _g = gate();
+        spot_arm_for_test(1);
+        let store = seal::TestWindows::new(1);
+        let end = BASE + 0x100;
+        let mut wcp: WholeCp<Vec<u32>> = WholeCp::default();
+        let source = FakeSource::new();
+        let mem = standard();
+        let read = reader(&mem);
+        let mut port = FakePort::new();
+        // The port refuses at once: the windows are met and consumed, not opened.
+        port.serial = Err(name::NOT_SERIAL);
+        spot_opened(1);
+        spot_opened(1);
+        store.close(bind_window(10, BASE));
+        store.close(bind_window(11, BASE + 0x40));
+        wcp.take_windows(|| store.find(1, BASE, end));
+        assert_eq!(wcp.next_bind(), Some(BASE));
+        assert_eq!(wcp.step(&mut port, &source, BASE, end, &read), Step::Go);
+        // The first window is gone from the next bind the moment it is met.
+        assert_eq!(wcp.next_bind(), Some(BASE + 0x40));
+        assert_eq!(wcp.step(&mut port, &source, BASE + 0x40, end, &read), Step::Go);
+        assert_eq!(wcp.next_bind(), None);
+        // The same root buffer is entered again (the next frame's ring): the lookup returned each window once and removed
+        // it, so no walked window comes back as a bind to clip at.
+        assert_eq!(store.queued(), 0);
+        wcp.take_windows(|| store.find(1, BASE, end));
+        assert_eq!(wcp.next_bind(), None);
+        assert!(wcp.idle());
+        // A window the cursor passed is dropped by the step before it can be the next bind.
+        store.close(bind_window(12, BASE + 0x10));
+        spot_opened(1);
+        wcp.take_windows(|| store.find(1, BASE, end));
+        assert_eq!(wcp.next_bind(), Some(BASE + 0x10));
+        assert_eq!(wcp.step(&mut port, &source, BASE + 0x20, end, &read), Step::Go);
+        assert_eq!(wcp.next_bind(), None);
+        let mut rows = String::new();
+        render_rows(&mut rows, "M", Some(1));
+        assert!(rows.contains(" pass_bind_passed=1") && rows.contains("pass_cp_not_serial=2"), "{rows}");
+        assert!(rows.contains("opened_by_capture=3 accounted=3 refated=0"), "{rows}");
+    }
+
+    #[test]
+    fn a_label_wait_stretch_at_the_bind_refuses_pass_cp_not_serial_and_consumes_the_window() {
+        let _g = gate();
+        spot_arm_for_test(1);
+        let mem = standard();
+        let end = BASE + 4 * mem.len() as u64;
+        let read = reader(&mem);
+        let mut wcp = pending(&mem);
+        // The CP is not plain serial (a label-wait stretch is open, which the bind does not settle).
+        let mut port = FakePort::new();
+        port.serial = Err(name::NOT_SERIAL);
+        spot_opened(1);
+        assert_eq!(wcp.next_bind(), Some(BASE));
+        assert_eq!(wcp.step(&mut port, &FakeSource::new(), BASE, end, &read), Step::Go);
+        assert_eq!(totals().3, [(name::NOT_SERIAL, 1)]);
+        assert_eq!(wcp.next_bind(), None);
+    }
+
+    #[test]
+    fn a_bind_the_cp_could_not_stop_at_is_named_by_its_own_refusal_and_dropped() {
+        let _g = gate();
+        spot_arm_for_test(1);
+        let mut wcp: WholeCp<Vec<u32>> = WholeCp::default();
+        wcp.pending.push(bind_window(21, BASE + 0x40));
+        wcp.pending.push(bind_window(20, BASE));
+        spot_opened(1);
+        spot_opened(1);
+        wcp.refuse_next(name::BIND_INSIDE_RUN);
+        assert_eq!(wcp.next_bind(), Some(BASE + 0x40));
+        wcp.refuse_next(name::BIND_SETTLE_PAST);
+        assert_eq!(wcp.next_bind(), None);
+        // None pending: nothing is counted.
+        wcp.refuse_next(name::BIND_SETTLE_PAST);
+        assert_eq!(totals().3, [(name::BIND_INSIDE_RUN, 1), (name::BIND_SETTLE_PAST, 1)]);
+        let mut rows = String::new();
+        render_rows(&mut rows, "M", Some(1));
+        assert!(rows.contains("opened_by_capture=2 accounted=2 refated=0 pass_bind_inside_run=1 pass_bind_settle_past=1"), "{rows}");
+    }
+
+    #[test]
+    fn the_cuts_and_settles_at_binds_are_counted_on_the_spot_capture_row_not_the_refusal_row() {
+        let _g = gate();
+        spot_arm_for_test(1);
+        let mut rows = String::new();
+        render_rows(&mut rows, "N", Some(1));
+        assert!(rows.contains(" cbinit_us=0 bind_clips=0 bind_settles=0 bind_settle_us=0"), "{rows}");
+        count_bind_cut();
+        count_bind_cut();
+        count_bind_settle(30);
+        count_bind_settle(12);
+        assert_eq!(bind_totals(), (2, 2, 42));
+        let mut rows = String::new();
+        render_rows(&mut rows, "N", Some(1));
+        assert!(rows.contains(" bind_clips=2 bind_settles=2 bind_settle_us=42"), "{rows}");
+        // (WHOLE_SPOT's named counts add to its `refused`: the new counters are not tokens there.)
+        assert!(rows.lines().filter(|l| l.starts_with("NPASS WHOLE_SPOT")).all(|l| !l.contains("bind_clips")), "{rows}");
+        // The next window starts from zero.
+        reset_counts();
+        assert_eq!(bind_totals(), (0, 0, 0));
     }
 
     // ----- the settle span, the write set and streamout (items 1-3) -----

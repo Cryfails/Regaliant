@@ -10745,6 +10745,7 @@ impl Cp {
                         _ => return Flow::Next,
                     }
                 }
+                let _keymap_old = super::native_pass::packet::begin_keymap_old(at, opcode == op::DRAW_INDEX_INDIRECT && n == 4);
                 match opcode {
                     op::DRAW_INDIRECT => ia(IA_PK),
                     op::DRAW_INDEX_INDIRECT => ia(IA_PK + 1),

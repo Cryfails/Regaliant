@@ -273,7 +273,7 @@ struct Shard {
     published: Published,
 }
 
-type Published = ([[u64; 3]; OPEN], usize, u64);
+type Published = ([[u64; 3]; OPEN], usize, u64, bool);
 
 impl Shard {
     fn snapshot(&self) -> Published {
@@ -283,7 +283,7 @@ impl Shard {
             entries[n] = [producer, pass.capture.identity.bind_serial, pass.capture.view];
             n += 1;
         }
-        (entries, n, self.epoch)
+        (entries, n, self.epoch, self.open.len() > OPEN)
     }
 }
 
@@ -294,6 +294,8 @@ struct Slots {
     seq: AtomicU64,
     epoch: AtomicU64,
     n: AtomicU64,
+    /// Set while the shard has more open passes than `entries` holds, so the mirror is incomplete.
+    overflow: AtomicU64,
     entries: [[AtomicU64; 3]; OPEN],
 }
 
@@ -307,6 +309,7 @@ impl Slots {
         fence(Release);
         self.epoch.store(now.2, Relaxed);
         self.n.store(now.1 as u64, Relaxed);
+        self.overflow.store(u64::from(now.3), Relaxed);
         for (slot, entry) in self.entries.iter().zip(now.0) {
             for (word, value) in slot.iter().zip(entry) { word.store(value, Relaxed); }
         }
@@ -314,12 +317,14 @@ impl Slots {
         shard.published = now;
     }
 
-    /// The open serial of `producer`'s pass of `view` in `epoch`. Retries a few times across a concurrent write.
-    fn find(&self, epoch: u64, producer: u64, view: u64) -> Option<u64> {
+    /// The open serial of `producer`'s pass of `view` in `epoch`. `Ok(None)` is proved absent. A concurrent write
+    /// that outlasts the retries is `Torn`; a miss while the mirror is incomplete is `Overflow`.
+    fn find(&self, epoch: u64, producer: u64, view: u64) -> Result<Option<u64>, OpenPassUnproved> {
         for _ in 0..64 {
             let before = self.seq.load(Acquire);
             if before & 1 != 0 { std::hint::spin_loop(); continue; }
             let (at, n) = (self.epoch.load(Relaxed), self.n.load(Relaxed) as usize);
+            let overflow = self.overflow.load(Relaxed) != 0;
             let mut found = None;
             for slot in self.entries.iter().take(n.min(OPEN)) {
                 if slot[0].load(Relaxed) == producer && slot[2].load(Relaxed) == view {
@@ -328,10 +333,26 @@ impl Slots {
                 }
             }
             fence(Acquire);
-            if self.seq.load(Relaxed) == before { return if at == epoch { found } else { None }; }
+            if self.seq.load(Relaxed) == before {
+                return match (at == epoch, found, overflow) {
+                    (false, ..) => Ok(None),
+                    (true, Some(serial), _) => Ok(Some(serial)),
+                    (true, None, true) => Err(OpenPassUnproved::Overflow),
+                    (true, None, false) => Ok(None),
+                };
+            }
         }
-        None
+        Err(OpenPassUnproved::Torn)
     }
+}
+
+/// Why `open_pass` could not say yes or no.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_pass) enum OpenPassUnproved {
+    /// The seqlock read kept racing a writer until the retries ran out.
+    Torn,
+    /// The shard has more open passes than the lock-free mirror holds, so absence is not proved.
+    Overflow,
 }
 
 impl Shard {
@@ -440,20 +461,24 @@ fn counters_in(store: &Store, epoch: u64) -> Counters {
 
 /// The identity of `producer`'s seen-open Spot pass that opened under `view`: its `Identity::bind_serial`, the
 /// serial `spot_pass(epoch, producer, bind_serial)` and the wave-2 record key on. `None` when the capture is off or
-/// the producer has no open pass of that view. Lock-free (a seqlock read of a per-shard mirror of the open
+/// the producer has no open pass of that view (`Ok(None)`); `Err` when that cannot be proved (see
+/// `OpenPassUnproved`), which a strict caller must keep apart from "no open pass". Lock-free (a seqlock read of a per-shard mirror of the open
 /// passes), so a producer's draw path may call it per draw without touching the shard locks. Off cost: one
 /// atomic load.
 ///
 /// It must not take the shard lock: hooks use `try_lock` and mark the epoch lost when it fails, so a per-draw
 /// lock on another thread would make captures fail. (The lock itself is never held across a hook's return, so
 /// the same thread cannot hold it outside `with_shard`; there is no lock order to break.)
-pub(in crate::gpu::native_pass) fn open_pass(producer: u64, view: u64) -> Option<u64> {
+pub(in crate::gpu::native_pass) fn open_pass(producer: u64, view: u64) -> Result<Option<u64>, OpenPassUnproved> {
     let epoch = super::epoch();
-    if epoch == 0 { return None; }
-    open_pass_in(STORE.get()?, epoch, producer, view)
+    if epoch == 0 { return Ok(None); }
+    match STORE.get() {
+        Some(store) => open_pass_in(store, epoch, producer, view),
+        None => Ok(None),
+    }
 }
 
-fn open_pass_in(store: &Store, epoch: u64, producer: u64, view: u64) -> Option<u64> {
+fn open_pass_in(store: &Store, epoch: u64, producer: u64, view: u64) -> Result<Option<u64>, OpenPassUnproved> {
     store.slots[producer as usize % SHARDS].find(epoch, producer, view)
 }
 
@@ -1310,7 +1335,7 @@ mod tests {
         assert_eq!((store.armed.load(Relaxed), store.view.load(Relaxed)), (7, 3));
         assert_eq!(counters_in(&store, 7), Counters::default());
         // The seen open pass survives the arm; a close now matches it.
-        assert_eq!(open_pass_in(&store, 7, PRODUCER, 0), Some(1));
+        assert_eq!(open_pass_in(&store, 7, PRODUCER, 0), Ok(Some(1)));
         // A stale epoch reads nothing.
         assert_eq!(counters_in(&store, 8), Counters::default());
     }
@@ -1326,18 +1351,18 @@ mod tests {
         open.capture.view = 6;
         f.shard.open.insert(other, open);
         let store = local_store(std::mem::take(&mut f.shard));
-        assert_eq!(open_pass_in(&store, 7, PRODUCER, 5), Some(1));
-        assert_eq!(open_pass_in(&store, 7, other, 6), Some(77));
-        assert_eq!(open_pass_in(&store, 7, PRODUCER, 6), None);
-        assert_eq!(open_pass_in(&store, 7, PRODUCER, 4), None);
-        assert_eq!(open_pass_in(&store, 7, PRODUCER + 1, 5), None);
-        assert_eq!(open_pass_in(&store, 8, PRODUCER, 5), None);
+        assert_eq!(open_pass_in(&store, 7, PRODUCER, 5), Ok(Some(1)));
+        assert_eq!(open_pass_in(&store, 7, other, 6), Ok(Some(77)));
+        assert_eq!(open_pass_in(&store, 7, PRODUCER, 6), Ok(None));
+        assert_eq!(open_pass_in(&store, 7, PRODUCER, 4), Ok(None));
+        assert_eq!(open_pass_in(&store, 7, PRODUCER + 1, 5), Ok(None));
+        assert_eq!(open_pass_in(&store, 8, PRODUCER, 5), Ok(None));
         // The serial is the key `spot_pass` looks up: it matches the open pass's identity.
         assert_eq!(store.shards[PRODUCER as usize % SHARDS].lock().open[&PRODUCER].capture.identity.bind_serial, 1);
         store.shards[PRODUCER as usize % SHARDS].lock().open.remove(&PRODUCER);
         resync(&store);
-        assert_eq!(open_pass_in(&store, 7, PRODUCER, 5), None);
-        assert_eq!(open_pass_in(&store, 7, other, 6), Some(77));
+        assert_eq!(open_pass_in(&store, 7, PRODUCER, 5), Ok(None));
+        assert_eq!(open_pass_in(&store, 7, other, 6), Ok(Some(77)));
     }
 
     #[test]
@@ -1366,19 +1391,66 @@ mod tests {
             // The reader holds no lock; the writer holds the shard lock the whole time it works.
             while !stop.load(Relaxed) {
                 for v in 1..=3 {
-                    if let Some(serial) = open_pass_in(&store, 7, PRODUCER, v) { assert_eq!(serial, v); }
+                    match open_pass_in(&store, 7, PRODUCER, v) {
+                        Ok(Some(serial)) => assert_eq!(serial, v),
+                        Ok(None) | Err(OpenPassUnproved::Torn) => {}
+                        Err(other) => panic!("{other:?}"),
+                    }
                 }
             }
         });
         // 19999 % 5 == 4: the last write closed the pass.
-        assert!((1..=3).all(|v| open_pass_in(&store, 7, PRODUCER, v).is_none()));
+        assert!((1..=3).all(|v| open_pass_in(&store, 7, PRODUCER, v) == Ok(None)));
+    }
+
+    #[test]
+    fn spot_open_pass_reports_a_torn_read_apart_from_no_open_pass() {
+        let mut f = Fixture::new();
+        f.start(SPOT, OWNER);
+        let store = local_store(std::mem::take(&mut f.shard));
+        let slots = &store.slots[PRODUCER as usize % SHARDS];
+        assert_eq!(open_pass_in(&store, 7, PRODUCER, 9), Ok(None));
+        // A writer stuck mid-update (odd sequence) never lets a read finish.
+        slots.seq.fetch_add(1, Relaxed);
+        assert_eq!(open_pass_in(&store, 7, PRODUCER, 9), Err(OpenPassUnproved::Torn));
+        assert_eq!(open_pass_in(&store, 7, PRODUCER, 0), Err(OpenPassUnproved::Torn));
+        slots.seq.fetch_add(1, Relaxed);
+        assert_eq!(open_pass_in(&store, 7, PRODUCER, 0), Ok(Some(1)));
+    }
+
+    #[test]
+    fn spot_open_pass_reports_an_overflowed_mirror_apart_from_no_open_pass() {
+        let mut f = Fixture::new();
+        f.start(SPOT, OWNER);
+        let template = f.shard.open[&PRODUCER].capture.identity;
+        for k in 1..=OPEN as u64 {
+            let producer = PRODUCER + k * SHARDS as u64;
+            let mut open = OpenPass::new(Identity { producer, bind_serial: 100 + k, ..template });
+            open.capture.view = 3;
+            f.shard.open.insert(producer, open);
+        }
+        assert_eq!(f.shard.open.len(), OPEN + 1);
+        let last = PRODUCER + OPEN as u64 * SHARDS as u64;
+        let store = local_store(std::mem::take(&mut f.shard));
+        // A pass the mirror holds is still found; one it cannot show is not proved absent.
+        assert_eq!(open_pass_in(&store, 7, PRODUCER, 0), Ok(Some(1)));
+        assert_eq!(open_pass_in(&store, 7, last, 3), Err(OpenPassUnproved::Overflow));
+        let absent = PRODUCER + (OPEN as u64 + 1) * SHARDS as u64;
+        assert_eq!(open_pass_in(&store, 7, absent, 3), Err(OpenPassUnproved::Overflow));
+        // Another shard's mirror is complete.
+        assert_eq!(open_pass_in(&store, 7, PRODUCER + 1, 3), Ok(None));
+        // The flag clears once the open set fits again.
+        store.shards[PRODUCER as usize % SHARDS].lock().open.remove(&last);
+        resync(&store);
+        assert_eq!(open_pass_in(&store, 7, absent, 3), Ok(None));
+        assert_eq!(open_pass_in(&store, 7, PRODUCER + SHARDS as u64, 3), Ok(Some(101)));
     }
 
     #[test]
     fn spot_off_hook_does_no_capture() {
         assert!(!enabled(0));
         arm(0, 1);
-        assert_eq!(open_pass(PRODUCER, 1), None);
+        assert_eq!(open_pass(PRODUCER, 1), Ok(None));
         assert_eq!(counters(0), Counters::default());
         hook(0, 0x1d18444, &[u64::MAX; 16], Some(u64::MAX), None, None);
         assert_eq!(spot_pass(0, PRODUCER, 1).unwrap_err(), Refusal::PacketConsumedUnchecked);

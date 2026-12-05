@@ -4802,33 +4802,12 @@ fn draw_key() -> Option<(usize, u64, usize, u64)> {
 type TargetsFact = ();
 type KeyMapRecord = keymap::IssueRecord<TargetsFact>;
 
-struct KeyMapOldRoute {
-    ticket: Option<keymap::IssueTicket<KeyMapRecord>>,
-    ack: Option<keymap::OldAck<TargetsFact>>,
-}
-
-thread_local! {
-    static KEYMAP_OLD: Cell<Option<KeyMapOldRoute>> = const { Cell::new(None) };
-}
-
-pub(in crate::gpu) struct KeyMapOldScope(Option<KeyMapOldRoute>);
-
-impl Drop for KeyMapOldScope {
-    fn drop(&mut self) { KEYMAP_OLD.with(|old| old.set(self.0.take())); }
-}
-
 #[inline]
-pub(in crate::gpu) fn begin_keymap_old(at: u64, indexed_indirect: bool) -> Option<KeyMapOldScope> {
+pub(in crate::gpu) fn begin_keymap_old(at: u64, indexed_indirect: bool) -> Option<keymap::OldScope> {
     let epoch = clip::stamp::epoch();
     if epoch == 0 { return None; }
-    let route = indexed_indirect.then(|| keymap_old_ticket(at, epoch)).flatten()
-        .map(|ticket| KeyMapOldRoute { ticket: Some(ticket), ack: None });
-    // An untracked nested draw must not acknowledge its caller's ticket.
-    KEYMAP_OLD.with(|old| {
-        let tracking = route.is_some();
-        let previous = old.replace(route);
-        (tracking || previous.is_some()).then(|| KeyMapOldScope(previous))
-    })
+    let ticket = indexed_indirect.then(|| keymap_old_ticket(at, epoch)).flatten();
+    keymap::begin_old_route(ticket)
 }
 
 fn keymap_old_ticket(_at: u64, _epoch: u64) -> Option<keymap::IssueTicket<KeyMapRecord>> {
@@ -4840,12 +4819,7 @@ fn keymap_old_ticket(_at: u64, _epoch: u64) -> Option<keymap::IssueTicket<KeyMap
 #[inline]
 pub(in crate::gpu) fn acknowledge_keymap_old() {
     if clip::stamp::epoch() == 0 { return; }
-    KEYMAP_OLD.with(|slot| {
-        if let Some(mut route) = slot.take() {
-            if let Some(ticket) = route.ticket.take() { route.ack = Some(keymap::OldAck(ticket)); }
-            slot.set(Some(route));
-        }
-    });
+    keymap::acknowledge_old();
 }
 
 /// The normal and retry recording receipts take their own acknowledgement.
@@ -4853,12 +4827,7 @@ pub(in crate::gpu) fn acknowledge_keymap_old() {
 #[allow(dead_code)] // C3 receipt attachment needs its own clearance.
 fn take_keymap_old_ack() -> Option<keymap::OldAck<TargetsFact>> {
     if clip::stamp::epoch() == 0 { return None; }
-    KEYMAP_OLD.with(|slot| {
-        let mut route = slot.take()?;
-        let ack = route.ack.take();
-        slot.set(Some(route));
-        ack
-    })
+    keymap::take_old_ack()
 }
 
 fn publish_keymap_issue<T: Clone + Send + Sync + 'static>(

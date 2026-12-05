@@ -1,39 +1,65 @@
 //! The pipeline store (docs/NATIVE-DESIGN.md 9 step 3), in the single pipeline cache file's place:
-//! one file a pipeline (`<kind><key>.pcd`) holding the data of an empty cache of its own that the
-//! driver filled when it compiled the pipeline, the key a hash of what the driver is given (the
-//! stages' code, the layout's bindings, the fixed state: `Key`). Each pipeline's data on this
-//! driver carries the same ~2 MiB block (the driver's own), kept once (`<hash>.blk`, found by
-//! comparing two pipelines' data) and left out of the files; a file's own part is checked by its
-//! hash. A pipeline is made from its file with `FAIL_ON_PIPELINE_COMPILE_REQUIRED` where the
-//! device has `pipelineCreationCacheControl`, so the driver says when the data does not make it
-//! (another driver, other code under the key) and it is compiled and written again; without the
-//! feature a creation from a file that took `SLOW` or longer counts as one. The driver's own cache
-//! is off for the device while the store is on (`gpu::Gpu::new`), so a file's data makes its
-//! pipeline alone (main found data the driver's reset cache lacked compiled anyway, 2026-11-08,
-//! with that cache on). The files used longest ago go when the store is over its budget, on a
-//! thread at the start; a file's use is marked by its time, set on a thread of its own.
+//! a record a pipeline holding the data of an empty cache of its own that the driver filled when
+//! it compiled the pipeline, the key a hash of what the driver is given (the stages' code, the
+//! layout's bindings, the fixed state: `Key`). Each pipeline's data on this driver carries the
+//! same ~2 MiB block (the driver's own), kept once (`<hash>.blk`, found by comparing two
+//! pipelines' data) and left out of the records; a record's own part is checked by its hash. A
+//! pipeline is made from its record with `FAIL_ON_PIPELINE_COMPILE_REQUIRED` where the device has
+//! `pipelineCreationCacheControl`, so the driver says when the data does not make it (another
+//! driver, other code under the key) and it is compiled and kept again; without the feature a
+//! creation that took `SLOW` or longer counts as a compile. The driver's own cache is off for the
+//! device while the store is on (`gpu::Gpu::new`), so a record's data makes its pipeline alone
+//! (main found data the driver's reset cache lacked compiled anyway, 2026-11-08, with that cache
+//! on).
+//!
+//! The records live in append-only packs (`pack-<n>.dat`, up to `PACK_MAX` each) named by an
+//! append-only index (`index.dat`: fixed entries, a record put or its use in a session, each
+//! checked by its hash, a torn tail dropped), read whole at the start: a file a pipeline cost
+//! ~2.5 ms to open and read on a cold start on this NVMe drive (0.08 ms warm; the store's first
+//! form, 2026-12-05), packs one open a session. A session's number is kept in `session.txt`, and
+//! the index notes in which session each record was last used. At the start, when the packs are
+//! over the budget (the most recently used records kept, to three quarters of it) or mostly
+//! records written over again (all live ones kept), the records kept are copied to new packs under
+//! a new index and the old packs removed.
 //!
 //! Measured on 2026-12-05 (NVIDIA 621.40, NATIVE-FINDINGS.md "The store's form"): another process
-//! makes a pipeline from its file's data in ~0.3 ms holding ~0.10 MiB of host memory (from the
-//! driver's binaries ~0.85 ms and ~2.26 MiB; through one whole cache kept alive ~1.46 MiB).
+//! makes a pipeline from its data in ~0.3 ms holding ~0.10 MiB of host memory (from the driver's
+//! binaries ~0.85 ms and ~2.26 MiB; through one whole cache kept alive ~1.46 MiB).
 
 use ash::vk;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-/// A file: the magic, the shared block's offset and length in the data (u32 each; length 0:
-/// none) and its hash, the hash of the file's own part, then that part (the data before and after
-/// the block).
+/// A record's data: the magic, the shared block's offset and length in the data (u32 each;
+/// length 0: none) and its hash, the hash of the record's own part, then that part (the data
+/// before and after the block).
 const MAGIC: &[u8; 8] = b"NPCD0001";
 const HEADER: usize = 8 + 4 + 4 + 8 + 8;
 /// The shortest block kept apart.
 const MIN_BLOCK: usize = 1 << 20;
-/// A creation from a file that took this long compiled (where the driver cannot be asked).
+/// A creation from a record that took this long compiled (where the driver cannot be asked).
 const SLOW: Duration = Duration::from_millis(20);
 /// Blocks kept at the start (a driver makes one; the oldest go).
 const BLOCKS_KEPT: usize = 8;
+/// A pack's record: the magic, the pipeline's kind, three bytes of padding, its key and the
+/// data's length, then the data (a pack reads without its index).
+const REC_MAGIC: &[u8; 4] = b"NPRK";
+const REC_HEADER: usize = 4 + 1 + 3 + 8 + 4 + 4;
+/// A pack's size before the next is begun.
+const PACK_MAX: u64 = 1 << 30;
+/// An index entry: its type, the kind, padding, the session, the key, the record's offset, pack
+/// and length, the hash of all before it (its low 32 bits), padding.
+const IDX_LEN: usize = 40;
+const IDX_PUT: u8 = 1;
+const IDX_USE: u8 = 2;
+/// Packs smaller than this are never compacted.
+#[cfg(not(test))]
+const COMPACT_MIN: u64 = 64 << 20;
+#[cfg(test)]
+const COMPACT_MIN: u64 = 1 << 10;
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -94,7 +120,7 @@ impl std::hash::Hasher for Key {
     }
 }
 
-/// A hash of data (blocks and files' own parts), by 8-byte word.
+/// A hash of data (blocks, records' own parts, index entries), by 8-byte word.
 fn hash_bytes(b: &[u8]) -> u64 {
     let mut k = Key::new(b"");
     let mut it = b.chunks_exact(8);
@@ -157,7 +183,7 @@ fn discover(a: &[u8], b: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
-/// A file of `data`, without `block` (its offset, length and hash) when given.
+/// A record's data of `data`, without `block` (its offset, length and hash) when given.
 fn pack(data: &[u8], block: Option<(usize, usize, u64)>) -> Vec<u8> {
     let (o, n, h) = block.unwrap_or((0, 0, 0));
     let mut out = Vec::with_capacity(HEADER + data.len() - n);
@@ -173,8 +199,107 @@ fn pack(data: &[u8], block: Option<(usize, usize, u64)>) -> Vec<u8> {
     out
 }
 
-/// A file's data as decoded, and where its block lies in it (offset and hash; None: no block, or
-/// not known to be in place).
+#[cfg(windows)]
+fn read_at(f: &std::fs::File, buf: &mut [u8], off: u64) -> std::io::Result<usize> {
+    std::os::windows::fs::FileExt::seek_read(f, buf, off)
+}
+
+#[cfg(unix)]
+fn read_at(f: &std::fs::File, buf: &mut [u8], off: u64) -> std::io::Result<usize> {
+    std::os::unix::fs::FileExt::read_at(f, buf, off)
+}
+
+#[cfg(windows)]
+fn write_at(f: &std::fs::File, buf: &[u8], off: u64) -> std::io::Result<usize> {
+    std::os::windows::fs::FileExt::seek_write(f, buf, off)
+}
+
+#[cfg(unix)]
+fn write_at(f: &std::fs::File, buf: &[u8], off: u64) -> std::io::Result<usize> {
+    std::os::unix::fs::FileExt::write_at(f, buf, off)
+}
+
+fn read_exact_at(f: &std::fs::File, mut buf: &mut [u8], mut off: u64) -> std::io::Result<()> {
+    while !buf.is_empty() {
+        match read_at(f, buf, off)? {
+            0 => return Err(std::io::ErrorKind::UnexpectedEof.into()),
+            n => {
+                buf = &mut buf[n..];
+                off += n as u64;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_all_at(f: &std::fs::File, mut buf: &[u8], mut off: u64) -> std::io::Result<()> {
+    while !buf.is_empty() {
+        match write_at(f, buf, off)? {
+            0 => return Err(std::io::ErrorKind::WriteZero.into()),
+            n => {
+                buf = &buf[n..];
+                off += n as u64;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// An index entry of `t` for `kind`, `key` in `session` (a put's record at `loc`).
+fn idx_entry(t: u8, kind: u8, session: u32, key: u64, loc: Loc) -> [u8; IDX_LEN] {
+    let mut e = [0u8; IDX_LEN];
+    e[0] = t;
+    e[1] = kind;
+    e[4..8].copy_from_slice(&session.to_le_bytes());
+    e[8..16].copy_from_slice(&key.to_le_bytes());
+    e[16..24].copy_from_slice(&loc.off.to_le_bytes());
+    e[24..28].copy_from_slice(&loc.pack.to_le_bytes());
+    e[28..32].copy_from_slice(&loc.len.to_le_bytes());
+    let h = hash_bytes(&e[..32]) as u32;
+    e[32..36].copy_from_slice(&h.to_le_bytes());
+    e
+}
+
+fn pack_name(n: u32) -> String {
+    format!("pack-{n:04}.dat")
+}
+
+/// A pack's record of `data` for `kind`, `key`.
+fn record(kind: u8, key: u64, data: &[u8]) -> Vec<u8> {
+    let mut rec = Vec::with_capacity(REC_HEADER + data.len());
+    rec.extend_from_slice(REC_MAGIC);
+    rec.push(kind);
+    rec.extend_from_slice(&[0; 3]);
+    rec.extend_from_slice(&key.to_le_bytes());
+    rec.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    rec.extend_from_slice(&[0; 4]);
+    rec.extend_from_slice(data);
+    rec
+}
+
+/// A record's place: its pack, the data's offset in it and length.
+#[derive(Clone, Copy, Default)]
+struct Loc {
+    pack: u32,
+    off: u64,
+    len: u32,
+}
+
+/// A pipeline's record and the last session that used it.
+#[derive(Clone, Copy)]
+struct Entry {
+    loc: Loc,
+    used: u32,
+}
+
+/// The pack appended to and its end.
+struct Writer {
+    cur: u32,
+    end: u64,
+}
+
+/// A record's data as decoded, and where its block lies in it (offset and hash; None: no block,
+/// or not known to be in place).
 #[derive(Default)]
 struct Decoded {
     data: Vec<u8>,
@@ -182,8 +307,8 @@ struct Decoded {
 }
 
 thread_local! {
-    /// This thread's buffer for a file's data (~2 MiB with the block, which a fresh allocation
-    /// would commit page by page at every creation): when the last file of the thread put the
+    /// This thread's buffer for a record's data (~2 MiB with the block, which a fresh allocation
+    /// would commit page by page at every creation): when the last record of the thread put the
     /// same block at the same place, only the pipeline's own bytes around it are copied.
     static DATA: std::cell::RefCell<Decoded> = std::cell::RefCell::new(Decoded::default());
 }
@@ -191,11 +316,11 @@ thread_local! {
 /// How a pipeline was made.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Made {
-    /// From its file, nothing compiled.
+    /// From its record, nothing compiled.
     Stored,
-    /// Compiled: no file (or one that does not read: its block gone, its hash wrong).
+    /// Compiled: no record (or one that does not read: its block gone, its hash wrong).
     Compiled,
-    /// Compiled: the driver refused its file's data (a driver update, other code under the key).
+    /// Compiled: the driver refused its record's data (a driver update, other code under the key).
     Refused,
 }
 
@@ -208,53 +333,102 @@ const S_WRITE_FAILS: usize = 8;
 const S_READ_NS: usize = 9;
 const S_KEEP_NS: usize = 10;
 const S_UNREADABLE: usize = 11;
-const S_PRUNED: usize = 12;
-const S_FILES: usize = 13;
-const S_FILE_MIB: usize = 14;
+const S_DROPPED: usize = 12;
+const S_RECORDS: usize = 13;
+const S_PACK_BYTES: usize = 14;
 const S_BLOCKS: usize = 15;
+const S_IMPORTED: usize = 16;
+const S_OPEN_MS: usize = 17;
+const S_IO_NS: usize = 18;
+
+/// Stores opened in this process (`Store::id`: a thread's read handles are its store's).
+static OPENED: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// This thread's read handles of packs (store, pack, handle): a handle's synchronous reads are
+    /// serialized, so each worker reads through its own (~0.69 ms a record summed over twelve
+    /// workers through one handle, a warm boot, 2026-12-05).
+    static FILES: std::cell::RefCell<Vec<(u64, u32, std::fs::File)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 
 pub struct Store {
     dir: PathBuf,
-    /// The driver says whether a file's data makes the pipeline (`pipelineCreationCacheControl`:
+    /// The driver says whether a record's data makes the pipeline (`pipelineCreationCacheControl`:
     /// `FAIL_ON_PIPELINE_COMPILE_REQUIRED`, the caches externally synchronized).
     ask: bool,
     read_only: bool,
+    session: u32,
+    /// This store among those opened in the process (`FILES`).
+    id: u64,
+    map: RwLock<HashMap<(u8, u64), Entry>>,
+    /// The packs by number (read, and written where the store is), opened when first needed.
+    packs: RwLock<Vec<Option<Arc<std::fs::File>>>>,
+    writer: Mutex<Writer>,
+    index: Mutex<Option<std::fs::File>>,
+    /// Pipelines whose use in this session is not yet in the index (`flush_uses`).
+    uses: Mutex<Vec<(u8, u64)>>,
     blocks: Mutex<Vec<(u64, Arc<Vec<u8>>)>>,
-    /// The last data written whole: a shared block is found by comparing two.
+    /// The last data kept whole: a shared block is found by comparing two.
     last_whole: Mutex<Option<Vec<u8>>>,
-    touch: Arc<Mutex<Vec<PathBuf>>>,
-    toucher: std::sync::Once,
-    tmp: AtomicU64,
-    /// [made from their files, ns; compiled without one, ns; refused and compiled, ns (the try
-    /// and the compile); files written, bytes; write failures; ns reading and decoding files;
-    /// ns reading the data back and writing it; files that did not read; files pruned at the
-    /// start; files and MiB at the start; blocks].
-    stats: [AtomicU64; 16],
-    /// What the runtime logs (`take_notes`): blocks stored, write failures, the pruning.
+    /// [made from their records, ns; compiled without one, ns; refused and compiled, ns (the try
+    /// and the compile); records written, bytes; write failures; ns reading and decoding records;
+    /// ns reading the data back and writing it; records that did not read; records dropped at the
+    /// start; records and bytes of packs at the start; blocks; files of the first form imported;
+    /// ms opening the store].
+    stats: [AtomicU64; 19],
+    /// What the runtime logs (`take_notes`): blocks stored, refusals, write failures, the
+    /// compaction.
     notes: Mutex<Vec<String>>,
 }
 
 impl Store {
     /// The store in `dir` (made if missing; None when it cannot be), `ask` the device's
-    /// `pipelineCreationCacheControl`, `read_only` writing nothing. Its blocks are read, and the
-    /// files used longest ago removed on a thread while it is over `budget` bytes.
+    /// `pipelineCreationCacheControl`, `read_only` writing nothing. Its blocks and index are read,
+    /// files of the store's first form imported, and the packs compacted when they are over
+    /// `budget` bytes or mostly records no session needs.
     pub fn open(dir: PathBuf, ask: bool, read_only: bool, budget: u64) -> Option<Arc<Store>> {
+        let t = Instant::now();
         std::fs::create_dir_all(&dir).ok()?;
-        let s = Arc::new(Store {
+        let sp = dir.join("session.txt");
+        let last: u32 = std::fs::read_to_string(&sp).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+        let session = last.wrapping_add(1).max(1);
+        if !read_only && std::fs::write(&sp, session.to_string()).is_err() {
+            return None;
+        }
+        let s = Store {
             dir,
             ask,
             read_only,
+            session,
+            id: OPENED.fetch_add(1, Ordering::Relaxed),
+            map: RwLock::new(HashMap::new()),
+            packs: RwLock::new(Vec::new()),
+            writer: Mutex::new(Writer { cur: 0, end: 0 }),
+            index: Mutex::new(None),
+            uses: Mutex::new(Vec::new()),
             blocks: Mutex::new(Vec::new()),
             last_whole: Mutex::new(None),
-            touch: Arc::new(Mutex::new(Vec::new())),
-            toucher: std::sync::Once::new(),
-            tmp: AtomicU64::new(0),
             stats: Default::default(),
             notes: Mutex::new(Vec::new()),
-        });
+        };
         s.load_blocks();
-        let s2 = s.clone();
-        let _ = std::thread::Builder::new().name("native-store-prune".into()).spawn(move || s2.prune(budget));
+        s.load_index();
+        if !read_only {
+            s.import_files();
+            s.compact(budget);
+        }
+        let n = s.map.read().unwrap_or_else(|e| e.into_inner()).len() as u64;
+        s.stats[S_RECORDS].store(n, Ordering::Relaxed);
+        s.stats[S_OPEN_MS].store(t.elapsed().as_millis() as u64, Ordering::Relaxed);
+        let s = Arc::new(s);
+        if !read_only {
+            let w = Arc::downgrade(&s);
+            let _ = std::thread::Builder::new().name("native-store-uses".into()).spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(2));
+                let Some(s) = w.upgrade() else { break };
+                s.flush_uses();
+            });
+        }
         Some(s)
     }
 
@@ -329,8 +503,306 @@ impl Store {
         Some(b)
     }
 
-    /// A file of `data`: without a known block when it holds one (a new block is found by
-    /// comparing it with the last data written whole, and stored).
+    /// The index read: the records it puts and their last uses; a torn or damaged tail dropped
+    /// (and cut off the file); the packs it does not name removed; the writer placed at the end
+    /// of the last pack.
+    fn load_index(&self) {
+        let path = self.dir.join("index.dat");
+        let bytes = std::fs::read(&path).unwrap_or_default();
+        let mut map = HashMap::new();
+        let mut valid = 0usize;
+        let mut named: HashSet<u32> = HashSet::new();
+        for e in bytes.chunks_exact(IDX_LEN) {
+            let u32_at = |i: usize| u32::from_le_bytes(e[i..i + 4].try_into().unwrap());
+            let u64_at = |i: usize| u64::from_le_bytes(e[i..i + 8].try_into().unwrap());
+            if hash_bytes(&e[..32]) as u32 != u32_at(32) {
+                break;
+            }
+            let (t, kind, session, key) = (e[0], e[1], u32_at(4), u64_at(8));
+            match t {
+                IDX_PUT => {
+                    let loc = Loc { off: u64_at(16), pack: u32_at(24), len: u32_at(28) };
+                    named.insert(loc.pack);
+                    map.insert((kind, key), Entry { loc, used: session });
+                }
+                IDX_USE => {
+                    if let Some(x) = map.get_mut(&(kind, key)) {
+                        x.used = x.used.max(session);
+                    }
+                }
+                _ => break,
+            }
+            valid += IDX_LEN;
+        }
+        if !self.read_only {
+            if valid < bytes.len() {
+                // (Cut through a handle that may write anywhere: an appending one may not.)
+                if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&path) {
+                    let _ = f.set_len(valid as u64);
+                }
+                self.note(format!("the pipeline store: the index's last {} bytes did not read (an interrupted write): dropped", bytes.len() - valid));
+            }
+            *lock(&self.index) = std::fs::OpenOptions::new().create(true).append(true).open(&path).ok();
+        }
+        // (Packs no entry names: a compaction interrupted before its index was in place.)
+        let mut last: Option<(u32, u64)> = None;
+        if let Ok(rd) = std::fs::read_dir(&self.dir) {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let Some(n) = name.strip_prefix("pack-").and_then(|x| x.strip_suffix(".dat")).and_then(|x| x.parse::<u32>().ok()) else { continue };
+                if !named.contains(&n) {
+                    if !self.read_only {
+                        let _ = std::fs::remove_file(e.path());
+                    }
+                    continue;
+                }
+                let len = e.metadata().map(|m| m.len()).unwrap_or(0);
+                if last.is_none_or(|(m, _)| n > m) {
+                    last = Some((n, len));
+                }
+                self.add(S_PACK_BYTES, len);
+            }
+        }
+        *lock(&self.writer) = match last {
+            Some((n, len)) if len < PACK_MAX => Writer { cur: n, end: len },
+            Some((n, _)) => Writer { cur: n + 1, end: 0 },
+            None => Writer { cur: 0, end: 0 },
+        };
+        *self.map.write().unwrap_or_else(|e| e.into_inner()) = map;
+    }
+
+    /// Pack `n` (opened when first needed; made when `create`).
+    fn pack_file(&self, n: u32, create: bool) -> Option<Arc<std::fs::File>> {
+        if let Some(Some(f)) = self.packs.read().unwrap_or_else(|e| e.into_inner()).get(n as usize) {
+            return Some(f.clone());
+        }
+        let mut g = self.packs.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(Some(f)) = g.get(n as usize) {
+            return Some(f.clone());
+        }
+        let p = self.dir.join(pack_name(n));
+        let f = if self.read_only { std::fs::File::open(&p).ok()? } else { std::fs::OpenOptions::new().read(true).write(true).create(create).truncate(false).open(&p).ok()? };
+        let f = Arc::new(f);
+        if g.len() <= n as usize {
+            g.resize(n as usize + 1, None);
+        }
+        g[n as usize] = Some(f.clone());
+        Some(f)
+    }
+
+    /// A record's data read from its pack, through this thread's handle of it (`FILES`).
+    fn read_rec(&self, loc: Loc) -> Option<Vec<u8>> {
+        let t = Instant::now();
+        let mut buf = vec![0u8; loc.len as usize];
+        let read = FILES.with(|c| {
+            let mut c = c.borrow_mut();
+            let i = match c.iter().position(|(id, p, _)| *id == self.id && *p == loc.pack) {
+                Some(i) => i,
+                None => {
+                    let f = std::fs::File::open(self.dir.join(pack_name(loc.pack))).ok()?;
+                    if c.len() >= 8 {
+                        c.remove(0);
+                    }
+                    c.push((self.id, loc.pack, f));
+                    c.len() - 1
+                }
+            };
+            read_exact_at(&c[i].2, &mut buf, loc.off).ok()
+        });
+        self.add(S_IO_NS, t.elapsed().as_nanos() as u64);
+        read.map(|_| buf)
+    }
+
+    /// A record of `data` appended for `kind`, `key` and put in the index: where it went.
+    fn append(&self, kind: u8, key: u64, data: &[u8], used: u32) -> Option<Loc> {
+        if self.read_only {
+            return None;
+        }
+        let rec = record(kind, key, data);
+        let n = rec.len() as u64;
+        let (pack, off, f) = {
+            let mut w = lock(&self.writer);
+            if w.end > 0 && w.end + n > PACK_MAX {
+                w.cur += 1;
+                w.end = 0;
+            }
+            let f = self.pack_file(w.cur, true)?;
+            let off = w.end;
+            w.end += n;
+            (w.cur, off, f)
+        };
+        if let Err(e) = write_all_at(&f, &rec, off) {
+            if self.stats[S_WRITE_FAILS].fetch_add(1, Ordering::Relaxed) < 8 {
+                self.note(format!("the pipeline store: a record not written to {}: {e}", pack_name(pack)));
+            }
+            return None;
+        }
+        let loc = Loc { pack, off: off + REC_HEADER as u64, len: data.len() as u32 };
+        {
+            let mut g = lock(&self.index);
+            let Some(ix) = g.as_mut() else { return None };
+            use std::io::Write;
+            if let Err(e) = ix.write_all(&idx_entry(IDX_PUT, kind, used, key, loc)) {
+                if self.stats[S_WRITE_FAILS].fetch_add(1, Ordering::Relaxed) < 8 {
+                    self.note(format!("the pipeline store: the index not written: {e}"));
+                }
+                return None;
+            }
+        }
+        self.map.write().unwrap_or_else(|e| e.into_inner()).insert((kind, key), Entry { loc, used });
+        self.add(S_WRITTEN, 1);
+        self.add(S_WRITTEN + 1, data.len() as u64);
+        Some(loc)
+    }
+
+    /// The uses noted since the last call written to the index (on the store's own thread).
+    fn flush_uses(&self) {
+        let due = std::mem::take(&mut *lock(&self.uses));
+        if due.is_empty() {
+            return;
+        }
+        let mut buf = Vec::with_capacity(due.len() * IDX_LEN);
+        for (kind, key) in due {
+            buf.extend_from_slice(&idx_entry(IDX_USE, kind, self.session, key, Loc::default()));
+        }
+        if let Some(ix) = lock(&self.index).as_mut() {
+            use std::io::Write;
+            let _ = ix.write_all(&buf);
+        }
+    }
+
+    /// The store's first form (a file a pipeline, `<kind><key>.pcd`) imported into the packs and
+    /// its files removed, once.
+    fn import_files(&self) {
+        let Ok(rd) = std::fs::read_dir(&self.dir) else { return };
+        let mut n = 0u64;
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".tmp") {
+                let _ = std::fs::remove_file(e.path());
+                continue;
+            }
+            let Some(stem) = name.strip_suffix(".pcd") else { continue };
+            let (kind, hex) = stem.split_at(1);
+            let (Some(kind), Ok(key)) = (kind.bytes().next(), u64::from_str_radix(hex, 16)) else { continue };
+            let have = self.map.read().unwrap_or_else(|e| e.into_inner()).contains_key(&(kind, key));
+            if !have {
+                if let Ok(data) = std::fs::read(e.path()) {
+                    if data.starts_with(MAGIC) && self.append(kind, key, &data, self.session).is_some() {
+                        n += 1;
+                    }
+                }
+            }
+            let _ = std::fs::remove_file(e.path());
+        }
+        if n > 0 {
+            self.add(S_IMPORTED, n);
+            self.note(format!("the pipeline store: {n} pipelines of its first form (a file each) moved into its packs"));
+        }
+    }
+
+    /// The packs rewritten when they are over `budget` bytes (the most recently used records kept,
+    /// to three quarters of the budget) or mostly records written over again (all live ones kept):
+    /// the records kept copied to new packs under a new index (put in place by one rename), then
+    /// the old packs removed. Nothing changes when a step fails.
+    fn compact(&self, budget: u64) {
+        let total: u64 = self.stats[S_PACK_BYTES].load(Ordering::Relaxed);
+        if total < COMPACT_MIN {
+            return;
+        }
+        let mut entries: Vec<((u8, u64), Entry)> = self.map.read().unwrap_or_else(|e| e.into_inner()).iter().map(|(k, e)| (*k, *e)).collect();
+        let size = |e: &Entry| REC_HEADER as u64 + e.loc.len as u64;
+        let live: u64 = entries.iter().map(|(_, e)| size(e)).sum();
+        if total <= budget && live * 2 >= total {
+            return;
+        }
+        let cap = if live > budget { budget / 4 * 3 } else { live };
+        entries.sort_by_key(|(_, e)| std::cmp::Reverse(e.used));
+        let mut keep = Vec::new();
+        let mut bytes = 0u64;
+        for (k, e) in &entries {
+            if bytes + size(e) <= cap {
+                bytes += size(e);
+                keep.push((*k, *e));
+            }
+        }
+        let t = Instant::now();
+        let first = lock(&self.writer).cur + 1;
+        let abandon = |last: u32| {
+            for n in first..=last {
+                let _ = std::fs::remove_file(self.dir.join(pack_name(n)));
+            }
+        };
+        let (mut cur, mut end) = (first, 0u64);
+        let mut index = Vec::with_capacity(keep.len() * IDX_LEN);
+        let mut map = HashMap::new();
+        let mut out: Option<std::fs::File> = None;
+        let mut old: HashMap<u32, Option<std::fs::File>> = HashMap::new();
+        for (k, e) in &keep {
+            let f = old.entry(e.loc.pack).or_insert_with(|| std::fs::File::open(self.dir.join(pack_name(e.loc.pack))).ok());
+            let mut data = vec![0u8; e.loc.len as usize];
+            if !f.as_ref().is_some_and(|f| read_exact_at(f, &mut data, e.loc.off).is_ok()) {
+                continue;
+            }
+            let rec = record(k.0, k.1, &data);
+            if end > 0 && end + rec.len() as u64 > PACK_MAX {
+                cur += 1;
+                end = 0;
+                out = None;
+            }
+            if out.is_none() {
+                out = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(self.dir.join(pack_name(cur))).ok();
+            }
+            if !out.as_ref().is_some_and(|f| write_all_at(f, &rec, end).is_ok()) {
+                drop(out);
+                abandon(cur);
+                return;
+            }
+            let loc = Loc { pack: cur, off: end + REC_HEADER as u64, len: data.len() as u32 };
+            index.extend_from_slice(&idx_entry(IDX_PUT, k.0, e.used, k.1, loc));
+            map.insert(*k, Entry { loc, used: e.used });
+            end += rec.len() as u64;
+        }
+        drop(out);
+        drop(old);
+        let tmp = self.dir.join("index.tmp");
+        let path = self.dir.join("index.dat");
+        if std::fs::write(&tmp, &index).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            abandon(cur);
+            return;
+        }
+        // (The index's handle closed for the rename, the old packs' for their removal.)
+        *lock(&self.index) = None;
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            abandon(cur);
+            *lock(&self.index) = std::fs::OpenOptions::new().append(true).open(&path).ok();
+            return;
+        }
+        self.packs.write().unwrap_or_else(|e| e.into_inner()).clear();
+        for n in 0..first {
+            let _ = std::fs::remove_file(self.dir.join(pack_name(n)));
+        }
+        *lock(&self.index) = std::fs::OpenOptions::new().append(true).open(&path).ok();
+        let dropped = entries.len() - map.len();
+        *lock(&self.writer) = Writer { cur, end };
+        *self.map.write().unwrap_or_else(|e| e.into_inner()) = map;
+        self.add(S_DROPPED, dropped as u64);
+        self.note(format!(
+            "the pipeline store compacted in {} ms: {} of {} pipelines kept ({} MiB of {} MiB of packs, {} MiB live; the budget {} MiB)",
+            t.elapsed().as_millis(),
+            entries.len() - dropped,
+            entries.len(),
+            bytes >> 20,
+            total >> 20,
+            live >> 20,
+            budget >> 20
+        ));
+    }
+
+    /// Records' data as kept: without a known block when it holds one (a new block is found by
+    /// comparing it with the last data kept whole, and stored).
     fn encode(&self, data: &[u8]) -> Vec<u8> {
         let known: Vec<(u64, Arc<Vec<u8>>)> = lock(&self.blocks).clone();
         for (h, b) in &known {
@@ -364,8 +836,8 @@ impl Store {
         pack(data, None)
     }
 
-    /// A file's data into `out` (its buffer kept): false when the file does not read (not a
-    /// store file, its own part's hash wrong, its block missing).
+    /// A record's data into `out` (its buffer kept): false when it does not read (not a store
+    /// record, its own part's hash wrong, its block missing).
     fn decode_into(&self, file: &[u8], out: &mut Decoded) -> bool {
         if file.len() < HEADER || &file[..8] != MAGIC {
             return false;
@@ -402,22 +874,49 @@ impl Store {
         true
     }
 
-    /// Whether the store holds a file for `key` (made from it unless the driver refuses it).
+    /// Whether the store holds a record for `key` (made from it unless the driver refuses it).
     pub fn has(&self, kind: char, key: u64) -> bool {
-        self.dir.join(format!("{kind}{key:016x}.pcd")).exists()
+        self.map.read().unwrap_or_else(|e| e.into_inner()).contains_key(&(kind as u8, key))
+    }
+
+    /// A small record of `kind` under `key`, not a pipeline's (the preparation's notes, kind 'p').
+    pub fn put(&self, kind: char, key: u64, data: &[u8]) -> bool {
+        self.append(kind as u8, key, data, self.session).is_some()
+    }
+
+    /// The data of a record `put` under `kind`, `key` (None: none, or it did not read); its use
+    /// noted for this session.
+    pub fn get(&self, kind: char, key: u64) -> Option<Vec<u8>> {
+        let k = (kind as u8, key);
+        let e = self.map.read().unwrap_or_else(|e| e.into_inner()).get(&k).copied()?;
+        let data = self.read_rec(e.loc)?;
+        if e.used < self.session && !self.read_only {
+            if let Some(x) = self.map.write().unwrap_or_else(|e| e.into_inner()).get_mut(&k) {
+                x.used = self.session;
+            }
+            lock(&self.uses).push(k);
+        }
+        Some(data)
+    }
+
+    /// The uses noted so far written to the index now (the preparation's end; else every 2 s).
+    pub fn flush(&self) {
+        self.flush_uses();
     }
 
     /// The pipeline of `key` (`kind`: 'c' compute, 'g' graphics, 'i' the executor's own), made
-    /// by `create` (given the cache and the creation flags to use) from its file when the driver
-    /// takes it, else compiled through an empty cache of its own whose data becomes its file.
+    /// by `create` (given the cache and the creation flags to use) from its record when the
+    /// driver takes it, else compiled through an empty cache of its own whose data becomes its
+    /// record.
     pub fn make(&self, d: &ash::Device, kind: char, key: u64, create: &dyn Fn(vk::PipelineCache, vk::PipelineCreateFlags) -> Result<vk::Pipeline, vk::Result>) -> Result<(vk::Pipeline, Made), vk::Result> {
         let t0 = Instant::now();
-        let path = self.dir.join(format!("{kind}{key:016x}.pcd"));
-        let file = std::fs::read(&path).unwrap_or_default();
+        let k = (kind as u8, key);
+        let entry = self.map.read().unwrap_or_else(|e| e.into_inner()).get(&k).copied();
+        let file = entry.and_then(|e| self.read_rec(e.loc)).unwrap_or_default();
         // (Taken out of the thread's slot while in use: `create` could make another pipeline.)
         let mut dec = DATA.with(|b| std::mem::take(&mut *b.borrow_mut()));
         let readable = !file.is_empty() && self.decode_into(&file, &mut dec);
-        if !file.is_empty() && !readable {
+        if entry.is_some() && !readable {
             self.add(S_UNREADABLE, 1);
         }
         self.add(S_READ_NS, t0.elapsed().as_nanos() as u64);
@@ -435,14 +934,19 @@ impl Store {
                         Ok(p) if self.ask || took < SLOW => {
                             unsafe { d.destroy_pipeline_cache(cache, None) };
                             DATA.with(|b| *b.borrow_mut() = dec);
-                            self.touch_later(path);
+                            if entry.is_some_and(|e| e.used < self.session) && !self.read_only {
+                                if let Some(e) = self.map.write().unwrap_or_else(|e| e.into_inner()).get_mut(&k) {
+                                    e.used = self.session;
+                                }
+                                lock(&self.uses).push(k);
+                            }
                             self.add2(S_STORED, took);
                             return Ok((p, Made::Stored));
                         }
                         Ok(p) => {
                             // (Compiled although its data was given: the data read back and kept.)
                             DATA.with(|b| *b.borrow_mut() = dec);
-                            self.keep(d, cache, &path);
+                            self.keep(d, cache, k);
                             unsafe { d.destroy_pipeline_cache(cache, None) };
                             self.add2(S_REFUSED, t0.elapsed());
                             return Ok((p, Made::Refused));
@@ -461,6 +965,9 @@ impl Store {
                 }
                 Err(_) => refused = true,
             }
+            if refused && self.stats[S_REFUSED].load(Ordering::Relaxed) < 8 {
+                self.note(format!("the pipeline store: the driver refused {kind}{key:016x}'s data: compiled again"));
+            }
         }
         DATA.with(|b| *b.borrow_mut() = dec);
         let t = Instant::now();
@@ -469,7 +976,7 @@ impl Store {
         let took = t.elapsed();
         if cache != vk::PipelineCache::null() {
             if r.is_ok() {
-                self.keep(d, cache, &path);
+                self.keep(d, cache, k);
             }
             unsafe { d.destroy_pipeline_cache(cache, None) };
         }
@@ -482,98 +989,21 @@ impl Store {
         Ok((p, if refused { Made::Refused } else { Made::Compiled }))
     }
 
-    /// `cache`'s data written to `path`.
-    fn keep(&self, d: &ash::Device, cache: vk::PipelineCache, path: &Path) {
+    /// `cache`'s data kept as `k`'s record.
+    fn keep(&self, d: &ash::Device, cache: vk::PipelineCache, k: (u8, u64)) {
         if self.read_only {
             return;
         }
         let t = Instant::now();
         if let Ok(data) = unsafe { d.get_pipeline_cache_data(cache) } {
             let enc = self.encode(&data);
-            if self.write_file(path, &enc) {
-                self.add(S_WRITTEN, 1);
-                self.add(S_WRITTEN + 1, enc.len() as u64);
-            }
+            let _ = self.append(k.0, k.1, &enc, self.session);
         }
         self.add(S_KEEP_NS, t.elapsed().as_nanos() as u64);
     }
 
-    /// A file written (a temporary name first: two threads may make the same pipeline).
-    fn write_file(&self, p: &Path, bytes: &[u8]) -> bool {
-        let tmp = p.with_extension(format!("{}.tmp", self.tmp.fetch_add(1, Ordering::Relaxed)));
-        match std::fs::write(&tmp, bytes).and_then(|_| std::fs::rename(&tmp, p)) {
-            Ok(()) => true,
-            Err(e) => {
-                if self.stats[S_WRITE_FAILS].fetch_add(1, Ordering::Relaxed) < 8 {
-                    self.note(format!("the pipeline store: {} not written: {e}", p.display()));
-                }
-                let _ = std::fs::remove_file(&tmp);
-                false
-            }
-        }
-    }
-
-    /// A file used as it was: its time set on the store's own thread (for the pruning; ~0.2 ms a
-    /// file on the making thread otherwise).
-    fn touch_later(&self, p: PathBuf) {
-        if self.read_only {
-            return;
-        }
-        let list = self.touch.clone();
-        self.toucher.call_once(move || {
-            let _ = std::thread::Builder::new().name("native-store-touch".into()).spawn(move || loop {
-                std::thread::sleep(Duration::from_secs(2));
-                let due = std::mem::take(&mut *lock(&list));
-                for p in due {
-                    if let Ok(f) = std::fs::File::options().write(true).open(&p) {
-                        let _ = f.set_modified(std::time::SystemTime::now());
-                    }
-                }
-            });
-        });
-        lock(&self.touch).push(p);
-    }
-
-    /// The files used longest ago removed while the store is over `budget` bytes (to three
-    /// quarters of it), and temporary files of interrupted writes.
-    fn prune(&self, budget: u64) {
-        let Ok(rd) = std::fs::read_dir(&self.dir) else { return };
-        let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
-        for e in rd.flatten() {
-            let p = e.path();
-            let Ok(m) = e.metadata() else { continue };
-            let Ok(t) = m.modified() else { continue };
-            match p.extension().and_then(|x| x.to_str()) {
-                Some("pcd") => files.push((t, m.len(), p)),
-                Some("tmp") if !self.read_only && t.elapsed().is_ok_and(|a| a > Duration::from_secs(3600)) => {
-                    let _ = std::fs::remove_file(&p);
-                }
-                _ => {}
-            }
-        }
-        let mut total: u64 = files.iter().map(|f| f.1).sum();
-        self.stats[S_FILES].store(files.len() as u64, Ordering::Relaxed);
-        self.stats[S_FILE_MIB].store(total >> 20, Ordering::Relaxed);
-        if total <= budget || self.read_only {
-            return;
-        }
-        files.sort_by_key(|f| f.0);
-        let mut removed = 0u64;
-        for (_, len, path) in files {
-            if total <= budget / 4 * 3 {
-                break;
-            }
-            if std::fs::remove_file(&path).is_ok() {
-                total -= len;
-                removed += 1;
-            }
-        }
-        self.add(S_PRUNED, removed);
-        self.note(format!("the pipeline store: {removed} files used longest ago removed, {} MiB left (its budget {} MiB)", total >> 20, budget >> 20));
-    }
-
-    /// The store's counts: pipelines made from their files, compiled without one, refused, and
-    /// the files written.
+    /// The store's counts: pipelines made from their records, compiled without one, refused, and
+    /// the records written.
     pub fn counts(&self) -> (u64, u64, u64, u64) {
         let g = |i: usize| self.stats[i].load(Ordering::Relaxed);
         (g(S_STORED), g(S_COMPILED), g(S_REFUSED), g(S_WRITTEN))
@@ -584,7 +1014,7 @@ impl Store {
         let g = |i: usize| self.stats[i].load(Ordering::Relaxed);
         let each = |i: usize| if g(i) == 0 { 0.0 } else { g(i + 1) as f64 / g(i) as f64 / 1e6 };
         format!(
-            "the pipeline store: {} made from their files ({:.2} ms each), {} compiled without one ({:.1} ms each), {} refused by the driver and compiled ({:.1} ms each); {} files written ({:.1} MiB), {} not written, {} that did not read; reading files {:.0} ms, keeping data {:.0} ms; at the start {} files of {} MiB, {} pruned, {} blocks; the driver asked: {}",
+            "the pipeline store: {} made from their records ({:.2} ms each), {} compiled without one ({:.1} ms each), {} refused by the driver and compiled ({:.1} ms each); {} records written ({:.1} MiB), {} writes failed, {} records that did not read; reading records {:.0} ms (the reads {:.0} ms), keeping data {:.0} ms; at the start (session {}, opened in {} ms) {} pipelines in {} MiB of packs, {} dropped by a compaction, {} files of its first form imported, {} blocks; the driver asked: {}",
             g(S_STORED),
             each(S_STORED),
             g(S_COMPILED),
@@ -596,13 +1026,24 @@ impl Store {
             g(S_WRITE_FAILS),
             g(S_UNREADABLE),
             g(S_READ_NS) as f64 / 1e6,
+            g(S_IO_NS) as f64 / 1e6,
             g(S_KEEP_NS) as f64 / 1e6,
-            g(S_FILES),
-            g(S_FILE_MIB),
-            g(S_PRUNED),
+            self.session,
+            g(S_OPEN_MS),
+            g(S_RECORDS),
+            g(S_PACK_BYTES) >> 20,
+            g(S_DROPPED),
+            g(S_IMPORTED),
             g(S_BLOCKS),
             self.ask
         )
+    }
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        let id = self.id;
+        let _ = FILES.try_with(|c| c.borrow_mut().retain(|(s, _, _)| *s != id));
     }
 }
 
@@ -634,9 +1075,15 @@ pub fn budget() -> u64 {
 mod tests {
     use super::*;
 
+    fn test_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("native-store-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
     #[test]
     fn pack_and_decode() {
-        let dir = std::env::temp_dir().join(format!("native-store-test-{}", std::process::id()));
+        let dir = test_dir("pack");
         let s = Store::open(dir.clone(), true, false, 1 << 30).unwrap();
         // Two datas sharing a block of MIN_BLOCK + 100 bytes at different places.
         let block: Vec<u8> = (0..MIN_BLOCK + 100).map(|i| (i * 7 + i / 251) as u8).collect();
@@ -660,11 +1107,86 @@ mod tests {
         assert!(s.decode_into(&fc, &mut out));
         assert!(s.decode_into(&fc, &mut out));
         assert_eq!(out.data, b);
-        // A damaged file does not read.
+        // A damaged record does not read.
         let mut bad = fc.clone();
         let last = bad.len() - 1;
         bad[last] ^= 1;
         assert!(!s.decode_into(&bad, &mut out));
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn records_survive_a_reopen() {
+        let dir = test_dir("reopen");
+        let s = Store::open(dir.clone(), true, false, 1 << 30).unwrap();
+        let data: Vec<u8> = (0..5000u32).map(|i| (i * 13) as u8).collect();
+        let enc = pack(&data, None);
+        let loc = s.append(b'c', 42, &enc, s.session).unwrap();
+        assert_eq!(s.read_rec(loc).unwrap(), enc);
+        assert!(s.has('c', 42));
+        assert!(!s.has('g', 42));
+        drop(s);
+        // A torn index tail is dropped; the record before it stays.
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().append(true).open(dir.join("index.dat")).unwrap();
+            f.write_all(&[7u8; 17]).unwrap();
+        }
+        let s = Store::open(dir.clone(), true, false, 1 << 30).unwrap();
+        assert!(s.has('c', 42));
+        let e = *s.map.read().unwrap().get(&(b'c', 42)).unwrap();
+        assert_eq!(s.read_rec(e.loc).unwrap(), enc);
+        assert_eq!(std::fs::metadata(dir.join("index.dat")).unwrap().len() as usize, IDX_LEN);
+        assert_eq!(s.session, 2);
+        drop(s);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compaction_keeps_what_is_live() {
+        let dir = test_dir("compact");
+        let data = |k: u64, round: u8| -> Vec<u8> { (0..2000u32).map(|i| (i as u8) ^ (k as u8) ^ round).collect() };
+        let s = Store::open(dir.clone(), true, false, 1 << 30).unwrap();
+        for round in 0..3u8 {
+            for k in 1..=20u64 {
+                s.append(b'c', k, &data(k, round), s.session).unwrap();
+            }
+        }
+        drop(s);
+        // Two thirds written over: the live records copied, the old pack gone.
+        let s = Store::open(dir.clone(), true, false, 1 << 30).unwrap();
+        assert_eq!(s.stats[S_DROPPED].load(Ordering::Relaxed), 0);
+        for k in 1..=20u64 {
+            let e = *s.map.read().unwrap().get(&(b'c', k)).unwrap();
+            assert_eq!(e.loc.pack, 1);
+            assert_eq!(s.read_rec(e.loc).unwrap(), data(k, 2));
+        }
+        assert!(!dir.join(pack_name(0)).exists());
+        assert_eq!(std::fs::metadata(dir.join("index.dat")).unwrap().len() as usize, 20 * IDX_LEN);
+        for k in 21..=30u64 {
+            s.append(b'c', k, &data(k, 0), s.session).unwrap();
+        }
+        drop(s);
+        // Over the budget: the most recently used kept, to three quarters of it.
+        let one = (REC_HEADER + 2000) as u64;
+        let s = Store::open(dir.clone(), true, false, one * 12).unwrap();
+        let kept: Vec<u64> = (1..=30u64).filter(|&k| s.has('c', k)).collect();
+        assert_eq!(kept.len(), 9);
+        assert!(kept.iter().all(|&k| k > 20));
+        for &k in &kept {
+            let e = *s.map.read().unwrap().get(&(b'c', k)).unwrap();
+            assert_eq!(s.read_rec(e.loc).unwrap(), data(k, 0));
+        }
+        // New records go on after the kept ones.
+        s.append(b'g', 7, &data(7, 9), s.session).unwrap();
+        drop(s);
+        let s = Store::open(dir.clone(), true, false, 1 << 30).unwrap();
+        assert!(s.has('g', 7));
+        assert_eq!(s.map.read().unwrap().len(), 10);
+        let e = *s.map.read().unwrap().get(&(b'g', 7)).unwrap();
+        assert_eq!(s.read_rec(e.loc).unwrap(), data(7, 9));
+        drop(s);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -53,6 +53,8 @@ use crate::hle::libs::agc_cmd::{DS_MAGIC, op, pop};
 use crate::mem::{GuestCopyError, MAP_GEN, copy_checked_walk};
 
 pub(in crate::gpu) mod reach;
+#[allow(dead_code)] // Packet, lifecycle and native receipt hooks are wired at lane integration.
+pub(in crate::gpu) mod pw;
 
 const SLOTS: usize = 1024;
 const BY_BASE: usize = 2048;
@@ -169,8 +171,7 @@ impl StampRefusal {
     }
 }
 
-/// Why a lookup is made from a command processor that is not in order. Not sticky: the same draw looked up in
-/// order stamps.
+/// CP recording flags and the unresolved portion of the queue's native wait prefix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::gpu) enum Past {
     No,
@@ -178,6 +179,8 @@ pub(in crate::gpu) enum Past {
     Wait,
     /// A chunk of a held or gated run, recorded on a worker command processor (`clip_stamp_held_run`).
     HeldRun,
+    /// The in-order execution has an unresolved wait or an unaccounted prefix.
+    Dependency(pw::Dependency),
 }
 
 impl Past {
@@ -185,8 +188,8 @@ impl Past {
     fn refusal(self) -> Option<StampRefusal> {
         match self {
             Self::No => None,
-            Self::Wait => Some(StampRefusal::PastWait),
             Self::HeldRun => Some(StampRefusal::HeldRun),
+            Self::Wait | Self::Dependency(_) => Some(StampRefusal::PastWait),
         }
     }
 }
@@ -2757,9 +2760,8 @@ impl StampCell {
 
     fn lookup<const COUNTED: bool>(&self, draw: u64, worker: bool, past: Past) -> Result<u8, StampRefusal> {
         let Some(walk) = self.walk.get() else { return Err(StampRefusal::Unapplied); };
-        // The command processor is past a label wait (or held): the console may not have run, or even been
-        // handed, the compute work its label orders before this draw, so neither the stream nor the lists name
-        // everything that ran before. Not sticky: the same draw looked up in order stamps.
+        // A recording flag or its inherited queue dependency can veto this draw.
+        // The protected pre-issue callback is the only place that can discharge a dependency.
         if let Some(reason) = past.refusal() { return Err(reason); }
         self.verdict(self.checked.load(Acquire))?;
         let value = walk.value_at(draw);

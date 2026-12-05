@@ -531,6 +531,9 @@ pub struct Cp {
     /// This command processor records a chunk of a held or gated run (its own state is never past a wait): set by
     /// `held_chunk_begin` and `gated_chunk_begin`, cleared by `chunk_start`. The clip stamp refuses its draws.
     held_run: bool,
+    /// Wait evidence outlives speculative state, chunk resets and rewinds.
+    stamp_timeline: super::native_pass::clip::stamp::pw::Timeline,
+    stamp_run: Option<Option<super::native_pass::clip::stamp::pw::RunPrefix>>,
     /// Label waits the stretch past a label wait passed on memory (`held_wait`, a held run's
     /// planning): label, 64-bit, compare function, mask, reference. A write of one by a batch
     /// submitted meanwhile drops the stretch only when the wait no longer passes at the
@@ -3955,6 +3958,8 @@ impl Cp {
             past_wait: None,
             settling: false,
             held_run: false,
+            stamp_timeline: Default::default(),
+            stamp_run: None,
             held_polls: Vec::new(),
             cur_buf: 0,
             rewind: None,
@@ -4192,13 +4197,33 @@ impl Cp {
     }
 
     /// What the clip stamp is told about this command processor when it looks a draw up.
+    #[cfg(test)]
     fn stamp_past(&self) -> super::native_pass::clip::stamp::Past {
+        self.stamp_past_at(self.cur_packet)
+    }
+
+    fn stamp_past_at(&self, at: u64) -> super::native_pass::clip::stamp::Past {
         use super::native_pass::clip::stamp::Past;
-        if self.held_run { Past::HeldRun } else { (self.past_wait.is_some() || self.held.is_some() || self.past.is_some() || self.settling).into() }
+        use super::native_pass::clip::stamp::pw;
+        if self.held_run { return Past::HeldRun; }
+        if self.past_wait.is_some() || self.held.is_some() || self.past.is_some() || self.settling {
+            return Past::Wait;
+        }
+        let epoch = pw::active_epoch();
+        if epoch == 0 { return Past::No; }
+        if let Some(prefix) = &self.stamp_run {
+            return prefix.as_ref().map_or_else(|| pw::unknown(epoch), |prefix| prefix.past(epoch, at));
+        }
+        let prefix = self.par.as_ref().map(|run| pw::run_prefix(epoch, run.run.id));
+        if let Some(prefix) = prefix {
+            return prefix.map_or_else(|| pw::unknown(epoch), |prefix| prefix.past(epoch, at));
+        }
+        self.stamp_timeline.dependency(epoch).past(epoch)
     }
 
     pub fn chunk_start(&mut self) {
         self.held_run = false;
+        if super::native_pass::clip::stamp::pw::active_epoch() != 0 { self.stamp_run = None; }
         if let Some(e) = self.exec.as_mut() {
             // (`tune turn_commit`: what the pushes of its parked batches left; at once when none.)
             e.apply_parked();
@@ -4262,6 +4287,11 @@ impl Cp {
     }
 
     pub(super) fn run_observed_share(&mut self, from: u64, to: u64, run: &super::par::Run, chunk: usize, share: usize) -> Option<u64> {
+        use super::native_pass::clip::stamp::pw;
+        let stamp_epoch = pw::active_epoch();
+        if stamp_epoch != 0 {
+            self.stamp_run = Some(pw::run_prefix(stamp_epoch, run.id));
+        }
         let _native = run.native_origin.as_ref().map(super::native_pass::span::OriginGuard::worker);
         let packet = super::native_pass::packet::enter_worker_chunk(
             run.packet_origin.as_ref(), from, to, || run.chunk_commands(chunk, share),
@@ -4276,6 +4306,7 @@ impl Cp {
         } else {
             self.run_chunk(from, to)
         };
+        if stamp_epoch != 0 { self.stamp_run = None; }
         if packet.is_some() && let Some(at) = stopped
             && self.exec.as_ref().is_some_and(|exec| exec.stopped)
         {
@@ -4604,6 +4635,7 @@ impl Cp {
     /// on from it).
     fn chunk_pass(&mut self, opcode: u32, at: u64, p: &dyn Fn(u64) -> u32) -> bool {
         if opcode == op::RELEASE_MEM {
+            Self::stamp_writer(at, opcode);
             let c = p(1);
             if self.x3_own.is_some() {
                 if let Some(ok) = self.chunk_release(c, p) {
@@ -4623,6 +4655,12 @@ impl Cp {
         if self.chunk_waits.binary_search(&at).is_err() {
             return false;
         }
+        use super::native_pass::clip::stamp::pw::{self, Cause};
+        let epoch = pw::active_epoch();
+        if epoch != 0 && self.stamp_run.is_none() && self.par.is_none() {
+            pw::record_wait(&mut self.stamp_timeline, at, false);
+        }
+        pw::record_cause(epoch, || Cause::Unknown);
         let (a, wide) = (addr64(p(1), p(2)), opcode == op::WAIT_REG_MEM64);
         // (`tune run_cross` 3: a wait a write earlier in the run meets passes by order: later work
         // follows the write, in this batch (`order_after_open_writes`) or after the batches before
@@ -4863,6 +4901,7 @@ impl Cp {
     /// (`compute_pass`) on the GPU in its batch; false: the chunk stops
     /// there.
     fn chunk_write_data(&mut self, n: u64, p: &dyn Fn(u64) -> u32) -> bool {
+        Self::stamp_writer(self.cur_packet, op::WRITE_DATA);
         let c = p(0);
         let (dst, no_incr, count) = ((c >> 8) & 0xF, (c >> 16) & 1 != 0, n.saturating_sub(3));
         let a = addr64(p(1), p(2));
@@ -5022,6 +5061,17 @@ impl Cp {
     /// come between submissions, so shared batch-start copies of the
     /// graphics queue are dropped (`gpu::precache`).
     pub fn new_submission(&mut self) {
+        use super::native_pass::clip::stamp::pw;
+        let epoch = pw::active_epoch();
+        if epoch != 0 {
+            let queue = pw::queue_id(epoch, &self.name);
+            let ordered = self.past_wait.is_none() && self.held.is_none() && self.past.is_none() && !self.settling;
+            let clean_start = ordered && queue.is_some_and(|queue| pw::clean_queue_start(epoch, queue, self.sub_index));
+            self.stamp_timeline.start_submission(epoch, clean_start);
+            if ordered && let Some(queue) = queue {
+                pw::advance_boundary(epoch, queue, self.sub_index, &mut self.stamp_timeline);
+            }
+        }
         self.cen_ser_flush();
         CUR_SUB.with(|c| c.set(self.sub_index));
         if self.main_gfx && super::drawtrace::mode() != 0 {
@@ -6764,6 +6814,14 @@ impl Cp {
         let mut approved: Vec<u64> = passed.iter().map(|w| w.0).chain(own_waits.iter().copied()).collect();
         approved.sort_unstable();
         run.passed_waits = std::sync::Arc::from(approved);
+        // Publish before any worker receives the run, including the chunks
+        // that can record before the chunk containing the wait.
+        use super::native_pass::clip::stamp::pw;
+        let stamp_epoch = pw::active_epoch();
+        if stamp_epoch != 0 {
+            let complete = pw::sealed_parallel_prefix(stamp_epoch, run.id, from..run_end, &run.passed_waits);
+            pw::publish_run(stamp_epoch, &mut self.stamp_timeline, run.id, from..run_end, &run.passed_waits, complete);
+        }
         // (`tune run_cross` 3: its workers perform the run's CP writes and release labels, and pass
         // the waits the run's writes meet by order.)
         if x3_any {
@@ -7475,7 +7533,7 @@ impl Cp {
         let promised_first = why == "promised";
         let t = Instant::now();
         self.settling = true;
-        let flow = self.wait(w.control, w.a, w.wide, w.reference, w.mask, w.at);
+        let flow = self.wait_with_stamp(w.control, w.a, w.wide, w.reference, w.mask, w.at);
         self.settling = false;
         let waited = t.elapsed();
         // The batch that promised the label, when it is not complete yet: the stretch's first
@@ -10430,7 +10488,7 @@ impl Cp {
         use super::native_pass::packet::{BeginRoute, StopBefore};
         let (_packet, c2_route) = if opcode == op::DRAW_INDEX_INDIRECT && n == 4 {
             super::native_pass::packet::begin_draw_in(at, !self.main_gfx,
-                || self.stamp_past(),
+                || self.stamp_past_at(at),
                 || self.chunk_cmds as usize, || self.reg(Space::Ctx, 0x204))
         } else { (None, BeginRoute::Old) };
         let a7 = Self::a7_indexed_draw::<A7>(opcode, super::native_pass::direct::capture::enabled);
@@ -11018,17 +11076,29 @@ impl Cp {
             }
             // CP memory writes wait for shaders only after a partial flush or
             // acquire (titles synchronize with those or RELEASE_MEM first).
-            op::WRITE_DATA => self.write_data(n, p),
-            op::COPY_DATA => self.copy_data(p),
-            op::DMA_DATA => self.dma_data(p),
-            op::RELEASE_MEM => self.release_mem(p),
+            op::WRITE_DATA => {
+                Self::stamp_writer(at, opcode);
+                self.write_data(n, p);
+            }
+            op::COPY_DATA => {
+                Self::stamp_writer(at, opcode);
+                self.copy_data(p);
+            }
+            op::DMA_DATA => {
+                Self::stamp_writer(at, opcode);
+                self.dma_data(p);
+            }
+            op::RELEASE_MEM => {
+                Self::stamp_writer(at, opcode);
+                self.release_mem(p);
+            }
             op::WAIT_REG_MEM => {
                 if !super::tune::lazy_wait_submit() && self.held.is_none() {
                     self.submit_gpu("wait");
                 }
                 let c = p(0);
                 let a = addr64(p(1), p(2));
-                let flow = self.wait(c, a, false, p(3) as u64, p(4) as u64, at);
+                let flow = self.wait_with_stamp(c, a, false, p(3) as u64, p(4) as u64, at);
                 self.end_copy_scope_after_wait(a, false);
                 return flow;
             }
@@ -11038,7 +11108,7 @@ impl Cp {
                 }
                 let c = p(0);
                 let a = addr64(p(1), p(2));
-                let flow = self.wait(c, a, true, addr64(p(3), p(4)), addr64(p(5), p(6)), at);
+                let flow = self.wait_with_stamp(c, a, true, addr64(p(3), p(4)), addr64(p(5), p(6)), at);
                 self.end_copy_scope_after_wait(a, true);
                 return flow;
             }
@@ -11151,6 +11221,12 @@ impl Cp {
     #[cfg(test)]
     pub(in crate::gpu) fn load_context_pairs_fixture(&mut self, address: u64) {
         self.load_pairs(Space::Ctx, address, 1);
+    }
+
+    fn stamp_writer(at: u64, opcode: u32) {
+        use super::native_pass::clip::stamp::pw;
+        let epoch = pw::active_epoch();
+        if epoch != 0 { pw::record_writer(epoch, at, opcode); }
     }
 
     fn write_data(&mut self, n: u64, p: &dyn Fn(u64) -> u32) {
@@ -11592,8 +11668,14 @@ impl Cp {
         }
     }
 
+    fn wait_with_stamp(&mut self, control: u32, a: u64, wide: bool, reference: u64, mask: u64, at: u64) -> Flow {
+        let epoch = super::native_pass::clip::stamp::pw::record_wait(&mut self.stamp_timeline, at, self.settling);
+        self.wait(control, a, wide, reference, mask, at, epoch)
+    }
+
     /// Polls `addr` until the comparison holds (WAIT_REG_MEM).
-    fn wait(&mut self, control: u32, a: u64, wide: bool, reference: u64, mask: u64, at: u64) -> Flow {
+    fn wait(&mut self, control: u32, a: u64, wide: bool, reference: u64, mask: u64, at: u64, stamp_epoch: u64) -> Flow {
+        use super::native_pass::clip::stamp::pw::{self, Cause};
         // (P2: a wait ends this thread's draw-join run, `joins::cp_event`.)
         super::joins::cp_event();
         if obs::history(obs::group::LOWER) {
@@ -11601,11 +11683,13 @@ impl Cp {
             obs::execution::side_effect(opcode.into(), &[a, if wide { 8 } else { 4 }, reference, mask, control.into()]);
         }
         if self.held.is_some() {
+            pw::record_cause(stamp_epoch, || Cause::HeldSettling);
             return self.held_wait(control, a, wide, reference, mask);
         }
         let func = control & 7;
         let mem = (control >> 4) & 3 == 1;
         if !mem {
+            pw::record_cause(stamp_epoch, || Cause::Unknown);
             let v = self.reg_by_addr(a as u32) as u64;
             if !compare(func, v & mask, reference & mask) {
                 self.note("WAIT_REG_MEM on a register that does not match: continuing");
@@ -11613,6 +11697,7 @@ impl Cp {
             return Flow::Next;
         }
         if !valid(a, 8) {
+            pw::record_cause(stamp_epoch, || Cause::Unknown);
             crate::error!("gpu[{}]: WAIT_REG_MEM on {a:#x} outside guest memory", self.name);
             return Flow::Next;
         }
@@ -11637,6 +11722,7 @@ impl Cp {
             super::flipw::read(super::flipw::K_LABEL, a, if wide { 8 } else { 4 }, false, None);
         }
         if compare(func, v0 & mask, reference & mask) {
+            pw::record_cause(stamp_epoch, || if self.settling { Cause::HeldSettling } else { Cause::Unknown });
             self.last_wait_kind = b'I';
             if sw_clean {
                 RC_X3[0].fetch_add(1, Ordering::Relaxed);
@@ -11655,6 +11741,7 @@ impl Cp {
                 self.last_wait_epoch = epoch;
                 label_event(&self.name, b'P', a, v0, reference, at);
                 self.last_wait_gpu = true;
+                pw::record_cause(stamp_epoch, || Cause::Promise);
                 return Flow::Next;
             }
         }
@@ -11665,6 +11752,7 @@ impl Cp {
         // equality (run 20261011-062446: acb0x48 waited for 0x7d8 at 0x7dc,
         // and every queue stopped).
         if self.submitted_at.is_some_and(|since| missed_write(a, wide, func, mask, reference, since)) {
+            pw::record_cause(stamp_epoch, || Cause::MissedCounter);
             MISSED.fetch_add(1, Ordering::Relaxed);
             self.last_wait_kind = b'M';
             self.core2_slow[1] += 1;
@@ -11692,6 +11780,7 @@ impl Cp {
                 self.last_wait_epoch = 0;
                 label_event(&self.name, b'P', a, v0, reference, at);
                 self.last_wait_gpu = true;
+                pw::record_cause(stamp_epoch, || Cause::Promise);
                 return Flow::Next;
             }
         }
@@ -11699,6 +11788,7 @@ impl Cp {
         // command buffer came after the write: run 20261011-082829, acb0x48
         // waited for 0x706 at 0x70a while pipelines compiled).
         if counter_passed(a, wide, func, mask, reference, false) {
+            pw::record_cause(stamp_epoch, || Cause::MissedCounter);
             if COUNTER_PASSED.fetch_add(1, Ordering::Relaxed) < 20 {
                 crate::info!("gpu[{}]: WAIT_REG_MEM at {at:#x} for [{a:#x}] == {reference:#x} passed: the counter is at {v0:#x}", self.name);
             }
@@ -11715,6 +11805,7 @@ impl Cp {
         // In a replayed frame, a wait the title's CPU released when the frame
         // ran passes (`gpu::replay`).
         if super::replay::pass_wait(at, a) {
+            pw::record_cause(stamp_epoch, || Cause::SkipReplay);
             self.last_wait_kind = b'M';
             label_event(&self.name, b'M', a, v0, reference, at);
             return Flow::Next;
@@ -11726,6 +11817,7 @@ impl Cp {
         // returned after that, and the never-removed entries made every
         // later lookup slower, so its measurements understated the bound.
         if super::tune::xwait_skip() && self.name == "gpu-gfx" && last_write(a).is_some_and(|(q, _, _)| q == "gpu-acb0x50") {
+            pw::record_cause(stamp_epoch, || Cause::SkipReplay);
             self.note("`tune xwait_skip`: label waits for gpu-acb0x50 skipped (measurement; pictures may be wrong)");
             return Flow::Next;
         }
@@ -11733,11 +11825,13 @@ impl Cp {
         // wait for labels other queues' GPU work wrote last (an upper bound
         // for its recording past them).
         if super::tune::xwait_skip_acb() && self.name == "gpu-acb0x50" && last_write(a).is_some_and(|(q, _, _)| q.starts_with("gpu-") && q != self.name) {
+            pw::record_cause(stamp_epoch, || Cause::SkipReplay);
             self.note("`tune xwait_skip 2`: gpu-acb0x50's waits for other queues' labels skipped (measurement; pictures may be wrong)");
             return Flow::Next;
         }
         // Recording goes on past it, held (`Cp::past_wait_ok`).
         if self.past_wait_ok(a) {
+            pw::record_cause(stamp_epoch, || Cause::HeldSettling);
             self.last_wait_kind = b'G';
             // (`tune gate_inst` bit 1: a wait on the gate word passed by recording on past it.)
             if crate::ginst::on1() && a & !7 == crate::ginst::gate_addr() {
@@ -11908,6 +12002,13 @@ impl Cp {
                 kind = b'K';
             }
         }
+        pw::record_cause(stamp_epoch, || match kind {
+            b'P' => Cause::Promise,
+            b'K' => Cause::MissedCounter,
+            b'L' => Cause::HeldSettling,
+            _ if self.settling => Cause::HeldSettling,
+            _ => Cause::Unknown,
+        });
         self.last_wait_kind = kind;
         self.core2_slow[if kind == b'K' { 2 } else { 0 }] += 1;
         label_event(&self.name, kind, a, read(), reference, at);
@@ -13866,24 +13967,67 @@ impl Cp {
 mod tests {
     use super::*;
 
+    #[test]
+    fn native_pass_pw_dispatch_marks_an_unproven_wait_at_both_widths() {
+        use super::super::native_pass::clip::stamp::{self, Past};
+
+        crate::mem::np12_unarmed_fixture(|_, _| {
+            stamp::pw::arm_fixture(251);
+            for opcode in [op::WAIT_REG_MEM, op::WAIT_REG_MEM64] {
+                let mut cp = Cp::new("gpu-gfx", false);
+                cp.sub_index = 1;
+                cp.new_submission();
+                assert_eq!(cp.stamp_past(), Past::No);
+                // A register wait exits without entering PastWait or reading a label.
+                let _ = cp.packet::<false>(opcode, 0, 0x100, 7, &|_| 0, 0x120);
+                assert!(cp.past_wait.is_none());
+                cp.chunk_start();
+                cp.sub_index += 1;
+                cp.new_submission();
+                assert_ne!(cp.stamp_past(), Past::No, "opcode {opcode:#x} lost its wait");
+                cp.held_run = true;
+                assert_eq!(cp.stamp_past(), Past::HeldRun);
+            }
+            stamp::stop();
+        });
+    }
+
+    #[test]
+    fn native_pass_pw_parallel_wait_cannot_escape_the_worker() {
+        use super::super::native_pass::clip::stamp::{self, Past};
+
+        crate::mem::np12_unarmed_fixture(|_, _| {
+            stamp::pw::arm_fixture(252);
+            let mut cp = Cp::new("gpu-gfx-par0", false);
+            cp.chunk_waits = Arc::from([0x100, 0x120]);
+            cp.cur_packet = 0x140;
+            assert_ne!(cp.stamp_past(), Past::No, "the worker has no local CP wait flag");
+            cp.held_run = true;
+            assert_eq!(cp.stamp_past(), Past::HeldRun);
+            stamp::stop();
+        });
+    }
+
     /// The clip stamp refuses a draw looked up on a command processor that records a chunk of a held or gated run
     /// (its own name), until the next chunk starts; the main processor's past state keeps its own name.
     #[test]
     fn native_pass_clip_stamp_past_covers_held_and_gated_chunks() {
         use super::super::native_pass::clip::stamp::Past;
-        let (writes, keys) = (Arc::new(super::super::ranges::Ranges::default()), Arc::new(HashMap::new()));
-        let mut cp = Cp::new("stamp-held-fixture", false);
-        assert_eq!(cp.stamp_past(), Past::No);
-        cp.held_chunk_begin(writes.clone(), keys.clone());
-        assert_eq!(cp.stamp_past(), Past::HeldRun);
-        cp.chunk_start();
-        assert_eq!(cp.stamp_past(), Past::No, "the next chunk starts clean");
-        cp.gated_chunk_begin(writes, keys);
-        assert_eq!(cp.stamp_past(), Past::HeldRun);
-        cp.chunk_start();
-        assert_eq!(cp.stamp_past(), Past::No);
-        cp.settling = true;
-        assert_eq!(cp.stamp_past(), Past::Wait);
+        crate::mem::np12_unarmed_fixture(|_, _| {
+            let (writes, keys) = (Arc::new(super::super::ranges::Ranges::default()), Arc::new(HashMap::new()));
+            let mut cp = Cp::new("stamp-held-fixture", false);
+            assert_eq!(cp.stamp_past(), Past::No);
+            cp.held_chunk_begin(writes.clone(), keys.clone());
+            assert_eq!(cp.stamp_past(), Past::HeldRun);
+            cp.chunk_start();
+            assert_eq!(cp.stamp_past(), Past::No, "the next chunk starts clean");
+            cp.gated_chunk_begin(writes, keys);
+            assert_eq!(cp.stamp_past(), Past::HeldRun);
+            cp.chunk_start();
+            assert_eq!(cp.stamp_past(), Past::No);
+            cp.settling = true;
+            assert_eq!(cp.stamp_past(), Past::Wait);
+        });
     }
 
     #[test]

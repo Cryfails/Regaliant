@@ -965,6 +965,12 @@ impl super::native_pass::packet::whole::Port for Cp {
         Some(super::native_pass::packet::depth_pass::Accepted { epoch, queue: super::GFX, submission: current_submission(),
             entry: self.cur_buf as u32 })
     }
+
+    /// The CP's indirect-buffer path at the packet it is on: the root buffer's own words are depth 0 with no callers. A
+    /// nested buffer's caller addresses are not kept, so there is no path to give for it.
+    fn ib_path(&self) -> Option<(u8, [u64; super::native_pass::clip::stamp::reach::PATH])> {
+        (self.depth == 1).then_some((0, [0; super::native_pass::clip::stamp::reach::PATH]))
+    }
 }
 
 /// The command-processor state a chunk of a parallel run starts from and

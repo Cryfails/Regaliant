@@ -4954,7 +4954,9 @@ impl Exec {
             if a.a7 && (a.index.is_some() && !rect && (class != 2 || ps.as_ref().is_none_or(|p| p.tr.out.bary_gs.is_none()))
                 || crate::gpu::native_pass::spotcap::scoped())
             {
-                a7_pair = super::super::native_pass::direct::capture::accepted_full(&vs, ps.as_ref(), fixed.pipe.push);
+                a7_pair = super::super::native_pass::direct::capture::accepted_full(
+                    &vs, ps.as_ref(), fixed.pipe.push, || (self.race_id, self.batch_count),
+                );
                 if run_index.is_some() {
                     if let Some(run) = &mut self.draw_run {
                         run.a7 = a7_pair;

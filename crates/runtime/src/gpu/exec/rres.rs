@@ -11,7 +11,9 @@ use super::{
     RepStamp, SLOT_REP_SLOTS, laps, memo_gens, page_memo_check_on, place_census_mode,
     place_memo_set, watch_range,
 };
-use crate::gpu::{fe2, precache, resident, shaders, tune, verify};
+use crate::gpu::{fe2, images, precache, resident, shaders, tune, verify};
+use images::BackingStamp;
+use handback::{FinishedDepth, HandbackRefusal, PassRecord};
 use crate::gpu::resident::{MIRROR_BASE, PAGE};
 use crate::mem;
 use super::{Bound, Prepared, Resolved, BindingKind};
@@ -20,7 +22,9 @@ use ash::vk::Handle as _;
 
 pub(in crate::gpu) mod snapshot;
 mod clear;
+pub(in crate::gpu) mod handback;
 pub(in crate::gpu) mod whole;
+pub(in crate::gpu) mod depth_pass;
 #[cfg(test)]
 mod tests;
 
@@ -66,6 +70,319 @@ impl std::fmt::Display for Refusal {
         }
     }
 }
+
+/// Why a backing stamp, claim or hold refused (`name()`). Apart from `Refusal`, which the
+/// resolver's reason table matches exhaustively (`rres_w::Reason::place`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu) enum BackingRefusal {
+    /// Backing stamps are off (the boot request did not arm them).
+    Unarmed,
+    /// No image, view, or mip and layer in range, for the proven target.
+    ViewUnknown,
+    /// The target's planes were not checked, or not for this image.
+    PlanesUnchecked,
+    /// The image was replaced, dropped, grown, or its owner moved since the join.
+    Replaced,
+    IdExhausted,
+    /// The guest mapping moved since the join.
+    Remapped,
+    /// A lock the claim takes without waiting was not free.
+    Busy,
+    /// The batch the pass claimed in is no longer the recording one.
+    PassSpansBatches,
+    /// The pass's pin was released before the pass ended (discard, stop, parked apply, executor drop,
+    /// another claim), so its image may no longer be fenced to the pass's last batch.
+    PassBatchDropped,
+    /// The pass reached `BACKING_PIN_BATCHES` batches or more.
+    PassBatchesOverCap,
+    /// Acceptance could expose partial work: a window fact the close needs is not proved
+    /// (`handback::Window`). Printed (and, in a `HandbackRefusal`, mapped) as `handback_commit_unproved`.
+    CommitUnproved,
+}
+
+impl BackingRefusal {
+    pub(in crate::gpu) const fn name(self) -> &'static str {
+        match self {
+            Self::Unarmed => "backing_unarmed",
+            Self::ViewUnknown => "backing_view_unknown",
+            Self::PlanesUnchecked => "backing_planes_unchecked",
+            Self::Replaced => "backing_replaced",
+            Self::IdExhausted => "backing_id_exhausted",
+            Self::Remapped => "backing_remapped",
+            Self::Busy => "backing_busy",
+            Self::PassSpansBatches => "backing_pass_spans_batches",
+            Self::PassBatchDropped => "backing_pass_batch_dropped",
+            Self::PassBatchesOverCap => "backing_pass_batches_over_cap",
+            Self::CommitUnproved => "handback_commit_unproved",
+        }
+    }
+}
+
+impl std::fmt::Display for BackingRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl From<Refusal> for BackingRefusal {
+    /// A refusal of the commit's guards, as the claim names it.
+    fn from(refusal: Refusal) -> Self {
+        match refusal {
+            Refusal::MapMoved => Self::Remapped,
+            Refusal::Batch => Self::PassSpansBatches,
+            _ => Self::Busy,
+        }
+    }
+}
+
+/// The stamp joined at this mapping epoch is still of the current mapping.
+fn check_backing_epoch(stamp_epoch: u64, current: u64) -> Result<(), BackingRefusal> {
+    if stamp_epoch != current {
+        return Err(BackingRefusal::Remapped);
+    }
+    Ok(())
+}
+
+/// Batches a backing pass may reach, its claim batch included (`BackingPinSlot::begin` enforces it):
+/// 6, that is 5 crossings, the most measured; more refuses `backing_pass_batches_over_cap`.
+pub(in crate::gpu) const BACKING_PIN_BATCHES: u64 = 6;
+
+/// Pin tokens (0 is never handed out: the executor reports 0 for no live pin).
+static PIN_TOKENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Why a pin was released (`BackingPin::release`).
+const PIN_ENDED: u8 = 0;
+const PIN_DROPPED: u8 = 1;
+const PIN_OVER_CAP: u8 = 2;
+
+/// What keeps a pass's image alive across batches: while it is live, the executor's submits keep
+/// `open_gen` at the claim batch's generation (`BackingPinSlot::keeps`), so the grave fences an image
+/// the cache buries during the pass to the pass's LAST batch by its own rule (`reap_dead_images`),
+/// never to an earlier one. Shared by the executor (`Exec::backing_pin`) and the pass's hold, so the
+/// hold's drop (RAII) lets go without reaching the executor; the executor sees it at its next submit
+/// or batch begin. All state is atomic: the executor and the hold are on one thread, but both are
+/// reachable from `&`. Set only when backing is armed (`Exec::claim_backing`).
+pub(in crate::gpu) struct BackingPin {
+    token: u64,
+    claim_batch: u64,
+    /// A batch was submitted or closed while the pin was live. Informational only now: the whole pass is
+    /// recorded at its close into the batch recording then, so the earlier batches of the window hold no
+    /// native command of it and a submit no longer refuses. `handback_commit_unproved` comes from the
+    /// window facts the close is handed (`handback::Window`), not from this flag.
+    submitted_mid_pass: std::sync::atomic::AtomicBool,
+    released: std::sync::atomic::AtomicBool,
+    /// Why it was released (`PIN_*`); meaningful once `released`.
+    why: std::sync::atomic::AtomicU8,
+}
+
+impl BackingPin {
+    fn new(token: u64, claim_batch: u64) -> Self {
+        Self {
+            token, claim_batch,
+            submitted_mid_pass: std::sync::atomic::AtomicBool::new(false),
+            released: std::sync::atomic::AtomicBool::new(false),
+            why: std::sync::atomic::AtomicU8::new(PIN_ENDED),
+        }
+    }
+
+    fn is_released(&self) -> bool {
+        self.released.load(Relaxed)
+    }
+
+    /// Lets go (the first release wins). A release before the pass ended (`PIN_DROPPED`, `PIN_OVER_CAP`)
+    /// marks it broken, and the pass's recheck refuses by that name.
+    fn release(&self, why: u8) {
+        if !self.released.swap(true, Relaxed) {
+            self.why.store(why, Relaxed);
+        }
+    }
+
+    fn note_submitted(&self) {
+        self.submitted_mid_pass.store(true, Relaxed);
+    }
+
+    /// The pin's part of the pass-end compare: still live and this executor's, and within the cap.
+    /// `batch`: the batch the pass has reached (the executor's now, plus any room batch end the close
+    /// still owes); `token`: the executor's live pin's (0: none).
+    fn verdict(&self, batch: u64, token: u64) -> Result<(), BackingRefusal> {
+        if self.is_released() {
+            return Err(if self.why.load(Relaxed) == PIN_OVER_CAP { BackingRefusal::PassBatchesOverCap } else { BackingRefusal::PassBatchDropped });
+        }
+        if token != self.token {
+            return Err(BackingRefusal::PassBatchDropped);
+        }
+        if batch < self.claim_batch {
+            return Err(BackingRefusal::PassSpansBatches);
+        }
+        if batch - self.claim_batch >= BACKING_PIN_BATCHES {
+            return Err(BackingRefusal::PassBatchesOverCap);
+        }
+        Ok(())
+    }
+}
+
+/// The executor's pin (`Exec::backing_pin`): None unless a claim set it, so off (not armed) it stays
+/// None and every site below costs one compare.
+#[derive(Default)]
+pub(in crate::gpu) struct BackingPinSlot(Option<std::sync::Arc<BackingPin>>);
+
+impl BackingPinSlot {
+    pub(in crate::gpu) const fn none() -> Self {
+        Self(None)
+    }
+
+    pub(in crate::gpu) fn is_set(&self) -> bool {
+        self.0.is_some()
+    }
+
+    /// The live pin's token (0: none or let go).
+    fn token(&self) -> u64 {
+        self.0.as_ref().filter(|p| !p.is_released()).map_or(0, |p| p.token)
+    }
+
+    /// A claim sets it; a pin still live is broken (the older pass refuses `backing_pass_batch_dropped`).
+    fn set(&mut self, pin: std::sync::Arc<BackingPin>) {
+        if let Some(old) = self.0.replace(pin) {
+            old.release(PIN_DROPPED);
+        }
+    }
+
+    /// A batch is submitted or closed (`submits`), or the claim batch's generation is asked for: true
+    /// when a live pin keeps it, so the caller leaves `open_gen` at the claim batch's. A pin the hold
+    /// let go of is dropped here and answers false (the caller resets as without a pin).
+    pub(in crate::gpu) fn keeps(&mut self, submits: bool) -> bool {
+        let Some(pin) = &self.0 else { return false };
+        if pin.is_released() {
+            self.0 = None;
+            return false;
+        }
+        if submits {
+            pin.note_submitted();
+        }
+        true
+    }
+
+    /// An executor event that ends the pass's batches before the pass did (discard, stop, parked
+    /// apply, executor drop): broken, so the pass refuses `backing_pass_batch_dropped`. Nothing if none.
+    pub(in crate::gpu) fn release(&mut self) {
+        if let Some(pin) = self.0.take() {
+            pin.release(PIN_DROPPED);
+        }
+    }
+
+    /// A batch begins (`batch_count`: its number). True when the pin is gone now, let go by the hold
+    /// or over the cap (broken, `backing_pass_batches_over_cap`): the caller resets `open_gen` when no
+    /// batch of this executor is unsubmitted.
+    pub(in crate::gpu) fn begin(&mut self, batch_count: u64) -> bool {
+        let Some(pin) = &self.0 else { return false };
+        let over = batch_count.saturating_sub(pin.claim_batch) >= BACKING_PIN_BATCHES;
+        if over {
+            pin.release(PIN_OVER_CAP);
+        }
+        if over || pin.is_released() {
+            self.0 = None;
+            return true;
+        }
+        false
+    }
+}
+
+/// What a pass holds from its claim to its end: the stamp, and the batch it was claimed in. Its
+/// image and views stay alive while the pin is live (`BackingPin`): the cache buries a dropped image
+/// (`bury_images`) and `reap_dead_images` destroys it only once every batch open at the burial was
+/// submitted and completed, and the pin keeps the claim batch's generation until the pass's last batch
+/// submits. A pass may reach up to `BACKING_PIN_BATCHES` batches (`recheck`) and end in any of them:
+/// its commands are recorded whole at its close, so a batch submitted before that holds none of them.
+/// Holds register words and generations, and the stamp's image and view handles as identity only
+/// (compared after `images::backing_check_try`, see `StampChecked`); no handle is kept as a thing
+/// to use. Dropping the hold ends the pass (RAII): the pin lets go. Not Clone, not Send.
+pub(in crate::gpu) struct BackingHold {
+    stamp: BackingStamp,
+    executor: u64,
+    batch: u64,
+    /// SPAN_GEN when that batch began (`Exec::open_gen`).
+    open_gen: u64,
+    map_gen: u64,
+    pin: std::sync::Arc<BackingPin>,
+    _thread: std::marker::PhantomData<*const ()>,
+}
+
+/// The executor's recording state, as `BackingHold::recheck_with` compares it.
+#[derive(Clone, Copy)]
+pub(in crate::gpu) struct Recording {
+    executor: u64,
+    /// The batch recording now: the close's own, where the pass's suffix is recorded.
+    batch: u64,
+    open: bool,
+    /// Not compared (a batch of the window may have ended and begun a generation): kept for the pin tests.
+    open_gen: u64,
+    map_gen: u64,
+    /// The token of the executor's live pin (0: none).
+    pin_token: u64,
+    /// "native pass room" batch ends the close still owes and `batch` does not show yet: each counts
+    /// toward the cap like a batch reached (F6). 0 when none, and always 0 once it has been taken.
+    room_batch_ends: u64,
+}
+
+/// Proof that `images::backing_check_try` passed for a hold's stamp at this close (F1): the stamp's
+/// image and view handles mean the claimed image only then (a buried and reaped image fails the
+/// incarnation compare even if Vulkan reuses its handle values), so a handle compare of the close
+/// (`handback::plan_finish`) takes one. Made only by `BackingHold::recheck`.
+#[derive(Clone, Copy)]
+pub(in crate::gpu) struct StampChecked(());
+
+impl BackingHold {
+    /// The pin is made from `now` (`pin_token`, `batch`); `Exec::claim_backing` sets it on the executor.
+    fn new(stamp: BackingStamp, now: Recording) -> Self {
+        Self {
+            stamp, executor: now.executor, batch: now.batch, open_gen: now.open_gen, map_gen: now.map_gen,
+            pin: std::sync::Arc::new(BackingPin::new(now.pin_token, now.batch)),
+            _thread: std::marker::PhantomData,
+        }
+    }
+
+    pub(in crate::gpu) fn stamp(&self) -> &BackingStamp {
+        &self.stamp
+    }
+
+    /// The pass ended (accepted or refused): its pin lets go. Dropping the hold does the same.
+    pub(in crate::gpu) fn end(&self) {
+        self.pin.release(PIN_ENDED);
+    }
+
+    /// At pass end (the close): the same executor, the claim still live (the pin's token) and within
+    /// the cap (the room batch ends counted), the recording batch open, the mapping did not move, and
+    /// only then the image is still the one claimed. The close may be in a later batch than the claim
+    /// batch and in a later generation: the batch is not compared. A refusal ends the pass.
+    pub(in crate::gpu) fn recheck(&self, now: Recording) -> Result<StampChecked, BackingRefusal> {
+        let out = self.recheck_with(now).and_then(|()| images::backing_check_try(&self.stamp)).map(|()| StampChecked(()));
+        if out.is_err() {
+            self.end();
+        }
+        out
+    }
+
+    fn recheck_with(&self, now: Recording) -> Result<(), BackingRefusal> {
+        if now.executor != self.executor {
+            return Err(BackingRefusal::PassSpansBatches);
+        }
+        self.pin.verdict(now.batch.saturating_add(now.room_batch_ends), now.pin_token)?;
+        if !now.open {
+            return Err(BackingRefusal::PassSpansBatches);
+        }
+        check_backing_epoch(self.map_gen, now.map_gen)
+    }
+}
+
+impl Drop for BackingHold {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
+/// Serializes the tests that mint backing ids or bury images.
+#[cfg(test)]
+pub(in crate::gpu) static BACKING_TESTS: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
 #[derive(Clone, Copy)]
 pub(in crate::gpu) struct PlaceConfig {
@@ -506,6 +823,73 @@ impl Exec {
             }
             Ok(true)
         }).ok_or(Refusal::Busy("backing"))?
+    }
+}
+
+impl Exec {
+    fn recording_state(&self) -> Recording {
+        Recording {
+            executor: self.race_id, batch: self.batch_count, open: self.placement_batch_open(),
+            open_gen: self.open_gen.load(Relaxed), map_gen: mem::MAP_GEN.load(Acquire),
+            pin_token: self.backing_pin.token(), room_batch_ends: 0,
+        }
+    }
+
+    /// Claims `stamp` for the whole pass, through the commit's guards (executor, batch, MEM,
+    /// MAP_GEN, the mirror's backing) and, under them, the stamp's mapping epoch and image owner.
+    /// `claim` is the owner's disposition CAS. Ok(None): the CAS was lost, nothing is held. The
+    /// hold ends at pass end (`BackingHold::recheck`).
+    pub(in crate::gpu) fn claim_backing(&mut self, walk: &PlacementWalk, stamp: &BackingStamp, claim: impl FnOnce() -> bool) -> Result<Option<BackingHold>, BackingRefusal> {
+        if !images::backing_armed() {
+            return Err(BackingRefusal::Unarmed);
+        }
+        let mut failed = None;
+        let claimed = self.commit(walk, &[], || {
+            if let Err(why) = check_backing_epoch(stamp.mapping_epoch, mem::MAP_GEN.load(Acquire)).and_then(|()| images::backing_check_try(stamp)) {
+                failed = Some(why);
+                return false;
+            }
+            claim()
+        })?;
+        if let Some(why) = failed {
+            return Err(why);
+        }
+        // (The epoch the commit just proved current, held under MEM.)
+        if !claimed {
+            return Ok(None);
+        }
+        // (Armed here only: `claim_backing` refused `backing_unarmed` first, so off the pin stays None.)
+        let now = Recording { map_gen: stamp.mapping_epoch, pin_token: PIN_TOKENS.fetch_add(1, Relaxed), ..self.recording_state() };
+        let hold = BackingHold::new(*stamp, now);
+        self.backing_pin.set(hold.pin.clone());
+        Ok(Some(hold))
+    }
+
+    /// Hands the finished native depth image (`finish_native_depth`) to the old core's image cache.
+    /// Under the mapping lock the hold's executor part is rechecked and the executor's own pending
+    /// state is checked; then the cache checks and publishes in one step (`Images::publish_native_depth`).
+    /// Every check precedes every change; a refusal changes nothing the old core reads. Off (not
+    /// armed at boot): refuses before any lock or lookup.
+    pub(in crate::gpu) fn publish_native_depth(&self, rec: &PassRecord, done: &FinishedDepth) -> Result<(), HandbackRefusal> {
+        let out = self.publish_native_depth_inner(rec, done);
+        // (The pass ends here, accepted or refused: its pin lets go.)
+        rec.hold.end();
+        out
+    }
+
+    fn publish_native_depth_inner(&self, rec: &PassRecord, done: &FinishedDepth) -> Result<(), HandbackRefusal> {
+        if !images::backing_armed() {
+            return Err(BackingRefusal::Unarmed.into());
+        }
+        let _mapping = mem::MEM.try_lock().ok_or(BackingRefusal::Busy)?;
+        rec.hold.recheck_with(self.recording_state())?;
+        // (The suffix is in the batch that is recording now: one that ended since `finish_native_depth`
+        // may already be submitted, and a refusal after that could not be undone.)
+        if self.batch_count != done.batch {
+            return Err(HandbackRefusal::HandbackCommitUnproved);
+        }
+        handback::exec_order(self, rec)?;
+        images::publish_native_depth_try(rec, done)
     }
 }
 

@@ -13744,7 +13744,7 @@ impl Cp {
 
     /// The multi forms on the card: the count from the packet (a draw id register gets the known
     /// value i before each record's draw), or from memory when no draw id is needed. None: IndCpu.
-    fn ind_card_multi(&mut self, indexed: bool, p: &dyn Fn(u64) -> u32) -> Option<String> {
+    fn ind_card_multi(&mut self, indexed: bool, p: &dyn Fn(u64) -> u32, a7: bool) -> Option<String> {
         let (vtx_loc, mut inst_loc, id_loc) = (p(1) & 0xFFFF, p(2) & 0xFFFF, p(3) & 0xFFFF);
         if inst_loc == 0 {
             inst_loc = self.instance_offset_loc();

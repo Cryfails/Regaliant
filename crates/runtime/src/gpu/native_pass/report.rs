@@ -211,6 +211,7 @@ pub(crate) fn reset() -> Result<(), &'static str> {
         super::rres_w::discard_ranges();
     }
     wholepass::OLD_DRAW_ARMED.store(false, Ordering::Relaxed);
+    super::packet::whole::set_armed(false);
     if let Some(window) = control.active.take() {
         control.wholepass = None;
         if let Some(recorder) = window.wholepass { recorder.seal(); }
@@ -648,6 +649,8 @@ fn arm_window<'a>(
         },
     });
     wholepass::OLD_DRAW_ARMED.store(options.member_ids && identity_control(label), Ordering::Relaxed);
+    // The whole Spot pass runs natively only in a native whole-pass window (off adds nothing).
+    super::packet::whole::set_armed(options.whole_pass && (options.member_ids || label == "F") && !(identity_control(label) || label == "U"));
     // D1_KEYS: the old core's lookup entries count only in this window (N, U, F).
     super::direct::counts::arm_keys(c3.is_some());
     // C2_WORDS_CMP (old side): the recorder tables are made here, before the epoch store, and never on the draw path.

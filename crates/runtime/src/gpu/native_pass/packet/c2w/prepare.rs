@@ -24,6 +24,7 @@ pub(super) struct Scratch {
     pub(super) plan: Option<P3Plan>,
     handles: Vec<u16>,
     recorder: Option<PartRecorder>,
+    resolved_runs: Vec<(EmitState, PreparedRun)>,
     placement: Option<PlacementWalk>,
     answers: Vec<Placement>,
     reads: Vec<(u64, u64)>,
@@ -44,6 +45,7 @@ impl Scratch {
         }
         self.handles.clear();
         if let Some(recorder) = &mut self.recorder { recorder.start(Default::default()); }
+        self.resolved_runs.clear();
         self.placement = None;
         self.answers.clear();
         self.reads.clear();
@@ -219,12 +221,9 @@ impl Scratch {
                     descriptors.push(descriptor, ctx.max_push as usize).map_err(|_| Refusal::ProgramInterface)
                 };
                 put(&mut descriptors, Descriptor::Sgpr(stage.sgpr_binding))?;
-                bases[i] = u32::try_from(self.sgpr.len()).map_err(|_| Refusal::SgprRoomShort)?;
                 let words = plan.words.sgpr(run_id, i == 1).ok_or(Refusal::ProgramInterface)?;
-                let start = self.sgpr.len();
-                let end = start + words.len();
-                if end > ring::RING_BYTES / 4 { return Err(Refusal::SgprRoomShort); }
-                self.sgpr.extend_from_slice(words);
+                let (base, stage_words) = pack_stage(&mut self.sgpr, words)?;
+                bases[i] = base;
                 for (descriptor, resource) in stage.resources.iter().enumerate() {
                     let (id, raw) = plan.words.descriptor(run_id, i == 1, descriptor).ok_or(Refusal::ProgramInterface)?;
                     if id != resource.resource || resource.written || raw.len() != resource.descriptor.len() {
@@ -235,7 +234,7 @@ impl Scratch {
                         &mut self.reads, &mut self.sampled, &mut self.stencil)?;
                     put(&mut descriptors, binding)?;
                     let at = usize::from(resource.info_dst);
-                    self.sgpr[start..end].get_mut(at..at + INFO_DWORDS).ok_or(Refusal::ProgramInterface)?.copy_from_slice(&info);
+                    stage_words.get_mut(at..at + INFO_DWORDS).ok_or(Refusal::ProgramInterface)?.copy_from_slice(&info);
                 }
                 for word in stage.words.iter() {
                     if let lowering::Src::Info { resource, .. } = word.src
@@ -246,17 +245,33 @@ impl Scratch {
             if descriptors.items().len() != layout.len() { return Err(Refusal::ProgramInterface); }
             self.bases.push(u32::try_from(lowering::run_words(if device.capabilities.geometry_shader { 3 } else { 2 },
                 descriptors.items().len()) + lowering::STATE_WORDS_MAX).map_err(|_| Refusal::ProgramInterface)?);
-            self.recorder.get_or_insert_with(|| PartRecorder::new(device.capabilities))
-                .push(state.state.clone(), PreparedRun::new(objects.shaders, objects.pipeline_layout, descriptors, bases, index));
+            self.resolved_runs.push((state.state.clone(),
+                PreparedRun::new(objects.shaders, objects.pipeline_layout, descriptors, bases, index)));
         }
+        // One upload after every present stage has its resolved Info words. The slot
+        // keeps the occupied range even if the rest of preparation refuses.
+        let uploaded = exec.stage_c2w_sgpr(&self.sgpr)?;
         let mut suffix = 0u32;
         for words in self.bases.iter_mut().rev() {
             suffix = suffix.checked_add(*words).ok_or(Refusal::ProgramInterface)?;
             *words = suffix;
         }
+        let recorder = self.recorder.get_or_insert_with(|| PartRecorder::new(device.capabilities));
+        recorder.start(uploaded);
+        for (state, run) in self.resolved_runs.drain(..) {
+            recorder.push(state, run);
+        }
         self.placement = Some(walk);
         Ok(())
     }
+}
+
+fn pack_stage<'a>(packed: &'a mut Vec<u32>, words: &[u32]) -> Result<(u32, &'a mut [u32]), Refusal> {
+    let first = packed.len();
+    let end = first.checked_add(words.len()).filter(|&end| end <= ring::RING_BYTES / 4)
+        .ok_or(Refusal::SgprRoomShort)?;
+    packed.extend_from_slice(words);
+    Ok((first as u32, &mut packed[first..end]))
 }
 
 fn draw_source(packets: &span::PacketSeal, ordinal: usize, at: u64) -> Result<(u32, u32), Refusal> {
@@ -361,6 +376,25 @@ mod tests {
 
     fn draw(location: u32, initiator: u32) -> [u32; 5] {
         [crate::hle::libs::agc::pm4_hdr(DRAW_INDEX_INDIRECT, 4, false), 0, location, 0, initiator]
+    }
+
+    #[test]
+    fn c2w_39_packed_stages_keep_run_order_and_resolved_words() {
+        let mut packed = Vec::new();
+        let (vs0, words) = pack_stage(&mut packed, &[0, 0, 0, 0, 5]).unwrap();
+        words[..INFO_DWORDS].copy_from_slice(&[1, 2, 3, 4]);
+        // The first run has no PS.
+        let (vs1, _) = pack_stage(&mut packed, &[6, 7]).unwrap();
+        let (ps1, words) = pack_stage(&mut packed, &[0; INFO_DWORDS]).unwrap();
+        words.copy_from_slice(&[8, 9, 10, 11]);
+        assert_eq!((vs0, vs1, ps1), (0, 5, 7));
+        assert_eq!(packed, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+
+        let cap = ring::RING_BYTES / 4;
+        packed.resize(cap - 1, 0);
+        assert!(matches!(pack_stage(&mut packed, &[12, 13]), Err(Refusal::SgprRoomShort)));
+        assert_eq!(packed.len(), cap - 1);
+        assert_eq!(pack_stage(&mut packed, &[12]).unwrap().0 as usize, cap - 1);
     }
 
     #[test]

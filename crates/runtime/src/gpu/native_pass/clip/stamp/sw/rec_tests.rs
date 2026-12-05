@@ -1561,3 +1561,42 @@ fn hk_patch_bounds_come_from_the_generation_not_the_slot() {
         assert_eq!(journal_of(&a).journal.lock().patches.len(), 1);
     });
 }
+
+// ---------------------------------------------------------------------------
+// 7B.44c: the patch writers read the stamp bit in the gate word they already load, never the epoch when off
+
+#[test]
+fn hk_patch_writers_load_no_epoch_while_the_stamp_is_off() {
+    if !in_hooks_process("hk_patch_writers_load_no_epoch_while_the_stamp_is_off") { return; }
+    use crate::hle::libs::agc_cmd as cmd;
+    use crate::gpu::native_pass::{GATE, STAMP_BIT};
+    use std::sync::atomic::Ordering::Relaxed;
+    let loads = || crate::gpu::native_pass::clip::stamp::EPOCH_LOADS.load(Relaxed);
+    rig(|rig| {
+        let cb = rig.cb(0);
+        let block = cb.block(rig);
+        assert_ne!(GATE.load(Relaxed) & STAMP_BIT, 0, "arm sets the bit");
+        // Armed: each patch writer loads the epoch once, after the gate said so.
+        let before = loads();
+        assert_eq!(unsafe { cmd::sceAgcSetCxRegIndirectPatchAddRegisters(block.packet, 1) }, 0);
+        assert_eq!(unsafe { cmd::sceAgcSetCxRegIndirectPatchSetNumRegisters(block.packet, 3) }, 0);
+        assert_eq!(unsafe { cmd::sceAgcSetCxRegIndirectPatchSetAddress(block.packet, block.table + 0x40) }, 0);
+        assert_eq!(loads() - before, 3);
+        // Off: the patches still write their words, and not one epoch load is made.
+        stop();
+        assert_eq!(GATE.load(Relaxed) & STAMP_BIT, 0, "stop clears the bit");
+        let before = loads();
+        assert_eq!(unsafe { cmd::sceAgcSetCxRegIndirectPatchAddRegisters(block.packet, 1) }, 0);
+        assert_eq!(unsafe { cmd::sceAgcSetCxRegIndirectPatchSetNumRegisters(block.packet, 7) }, 0);
+        assert_eq!(unsafe { cmd::sceAgcSetCxRegIndirectPatchSetAddress(block.packet, block.table) }, 0);
+        assert_eq!(loads(), before, "off is zero: no new epoch load");
+        assert_eq!(get32(block.packet + 12), 7);
+        // Re-arming sets the bit again, and a zero epoch (not armed) leaves it clear.
+        arm(0, true);
+        assert_eq!(GATE.load(Relaxed) & STAMP_BIT, 0);
+        arm(E, true);
+        assert_ne!(GATE.load(Relaxed) & STAMP_BIT, 0);
+        // The walk counter does not read the bit.
+        assert_eq!(GATE.load(Relaxed) & crate::gpu::native_pass::ACTIVE_WALKS, 0);
+    });
+}

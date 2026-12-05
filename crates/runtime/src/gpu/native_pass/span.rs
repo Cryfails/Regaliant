@@ -26,7 +26,10 @@ pub(crate) const ORDER_WALKS: u32 = 16;
 pub(crate) const PACKET_WALKS: u32 = 32;
 pub(crate) const OLDCORE_WALKS: u32 = 64;
 const ONE_WALK: u32 = 128;
-pub(crate) const ACTIVE_WALKS: u32 = !(ONE_WALK - 1);
+/// The clip stamp is armed: the title's patch writers read this bit in the word `patch_mode_stamp` loads, so a stamp
+/// that is off costs them no further load. Not a walk counter bit (this word is not the E1 draw_sites word).
+pub(crate) const STAMP_BIT: u32 = 1 << 31;
+pub(crate) const ACTIVE_WALKS: u32 = !(ONE_WALK - 1) & !STAMP_BIT;
 const PROBES: usize = 16;
 const MAX_SUBMIT_ENTRIES: u32 = 64;
 const OPEN_CAP: usize = 4096;
@@ -143,7 +146,7 @@ fn admit(handover: bool) -> bool {
     let current = GATE.load(Acquire);
     current & ADMISSION != 0
         && (current & HANDOVER != 0) == handover
-        && current / ONE_WALK < OPEN_CAP as u32
+        && (current & !STAMP_BIT) / ONE_WALK < OPEN_CAP as u32
         && GATE
             .compare_exchange(current, current + ONE_WALK, AcqRel, Relaxed)
             .is_ok()
@@ -1192,14 +1195,22 @@ fn note_exposure(book: &Book, address: u64, bytes: Option<u64>, kind: WriterKind
     }
 }
 
+/// Whether the title's patch should be taken over by the handover (first), and whether the clip stamp is armed
+/// (second), from the one gate load.
 #[inline]
-pub(crate) fn patch_mode(address: u64, bytes: u64, kind: WriterKind) -> bool {
-    let gate = GATE.load(Relaxed) & (ADMISSION | HANDOVER);
+pub(crate) fn patch_mode_stamp(address: u64, bytes: u64, kind: WriterKind) -> (bool, bool) {
+    let word = GATE.load(Relaxed);
+    let gate = word & (ADMISSION | HANDOVER);
     if gate == ADMISSION && let Some(book) = BOOK.get() {
         let _cost = TickPair::start(Group::PayloadReceipt);
         note_exposure(book, address, Some(bytes), kind);
     }
-    gate & HANDOVER != 0
+    (gate & HANDOVER != 0, word & STAMP_BIT != 0)
+}
+
+/// The clip stamp sets this when it arms and clears it when it stops.
+pub(in crate::gpu) fn set_stamp_bit(on: bool) {
+    if on { GATE.fetch_or(STAMP_BIT, Release); } else { GATE.fetch_and(!STAMP_BIT, Release); }
 }
 
 pub(crate) fn exposed_payload_range(header: u32, kind: i32, address: u64, bytes: u64) {

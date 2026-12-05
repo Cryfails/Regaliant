@@ -802,10 +802,19 @@ pub(in crate::gpu::native_pass) fn image_matches(image: &[u8]) -> bool {
     image.get(0x1d182f0..0x1d18456).map(crate::titlefix::fnv1a) == Some(0xa68698ac58338a27)
 }
 
-pub(crate) fn epoch() -> u64 { EPOCH.load(Relaxed) }
+pub(crate) fn epoch() -> u64 {
+    #[cfg(test)]
+    EPOCH_LOADS.fetch_add(1, Relaxed);
+    EPOCH.load(Relaxed)
+}
+
+/// Tests count the loads `epoch` makes for the title's patch writers (the off path must make none).
+#[cfg(test)]
+pub(crate) static EPOCH_LOADS: AtomicU64 = AtomicU64::new(0);
 
 pub(in crate::gpu::native_pass) fn arm(epoch: u64, ready: bool) {
     EPOCH.store(0, Release);
+    super::super::span::set_stamp_bit(false);
     if epoch == 0 { return; }
     let table = TABLE.get_or_init(Table::new);
     table.clear();
@@ -826,6 +835,7 @@ pub(in crate::gpu::native_pass) fn arm(epoch: u64, ready: bool) {
     DIAG.store(false, Relaxed);
     READY.store(ready, Relaxed);
     REPORT_EPOCH.store(epoch, Relaxed);
+    super::super::span::set_stamp_bit(true);
     EPOCH.store(epoch, Release);
     // Work submitted before this arm was never listed (its submissions were not applied, or were prepared with the
     // stamp off): each queue's submitted count at this point is a submission that may still be running, so it is
@@ -858,6 +868,7 @@ pub(in crate::gpu::native_pass) fn arm_diag(on: bool) {
 }
 
 pub(in crate::gpu) fn stop() {
+    super::super::span::set_stamp_bit(false);
     EPOCH.store(0, Release);
 }
 

@@ -629,6 +629,7 @@ fn arm_window<'a>(
         shader_work.render_totals(&mut rows, "boot");
         crate::info!("{rows}");
     });
+    super::super::native_frame::present::arm_window(epoch);
     control.active = Some(Window {
         shader_work,
         oldcore: counters.clone(),
@@ -1149,6 +1150,7 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
             super::spotcap::render(window.epoch, window.label, u64::from(window.options.view.unwrap_or(0)), &mut rows);
             if !rows.is_empty() { crate::info!("{}", rows.trim_end()); }
         }
+        if let Some(row) = super::super::native_frame::present::close_window(window.epoch) { crate::info!("{row}"); }
         if window.draw_sites {
             let mut rows = String::new();
             draw_sites::render(window.label, window.epoch, window.intervals, &mut rows);

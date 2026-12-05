@@ -2018,29 +2018,6 @@ fn miss_ahead_on() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_MISS_AHEAD").ok().as_deref() != Some("0"))
 }
 
-/// General first (compute; `DS_NATIVE_GENERAL_FIRST=1`, off by default): a dispatch whose specialized
-/// pipeline is not ready (its key's `LOD_OFF` and `FMT_TAG` entries: no LOD statistics, its typed
-/// buffers' formats baked in) runs with its program's general pipeline, the key without those
-/// entries (the statistics kept, the formats decoded from the V#s, `FORMAT_RT`: the same results,
-/// more GPU time), one for all of its specializations. The specialized one is built behind it on
-/// the preparation's queue (taken when no look-ahead job waits) and used once done. The kept
-/// variants (local-data/native-prep/variants.txt after the survey) are 2,974 compute pipelines,
-/// 1,917 without those entries: a first visit waits for about a third fewer compiles
-/// (NATIVE-FINDINGS.md 2026-12-05).
-fn general_first_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_NATIVE_GENERAL_FIRST").ok().as_deref() == Some("1"))
-}
-
-/// A variant's classes without its specializations' entries (`LOD_OFF`, `FMT_TAG`), when it has
-/// any (`general_first_on`).
-fn general_classes(classes: &[(usize, rdna::translate::NumClass)]) -> Option<Vec<(usize, rdna::translate::NumClass)>> {
-    if !classes.iter().any(|&(r, _)| r == LOD_OFF || r & FMT_TAG != 0) {
-        return None;
-    }
-    Some(classes.iter().copied().filter(|&(r, _)| r != LOD_OFF && r & FMT_TAG == 0).collect())
-}
-
 impl Prebuild {
     fn start(f: ::native::exec::PipeFactory) -> Prebuild {
         let n = std::env::var("DS_NATIVE_PREBUILD_WORKERS").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or_else(|| (std::thread::available_parallelism().map_or(8, |n| n.get()) / 4).clamp(2, 6));
@@ -2095,16 +2072,6 @@ impl Prebuild {
     fn begin(&mut self, key: PreKey) -> bool {
         self.inflight.insert(key);
         self.claimed.lock().insert(key)
-    }
-
-    /// `key` started on the preparation's queue, built when no look-ahead job waits (general
-    /// first's specialized pipelines, `general_first_on`); false when it was begun already.
-    fn begin_low(&mut self, key: PreKey, job: PreJob) -> bool {
-        if !self.begin(key) {
-            return false;
-        }
-        let _ = self.tx_prep.send((key, job));
-        true
     }
 
     /// The pipeline built for `key`, waiting for it while it is being built; None when none was
@@ -3271,15 +3238,16 @@ fn exact_marks(s: &mut rdna::translate::Spec, partitioned: bool) {
     s.touch_test = exact_wb();
     s.marks_part = exact_wb() && partitioned;
     s.mark_twice = exact_wb() && mark_twice();
-    s.marks_lean = exact_wb() && partitioned && marks_lean_on();
+    s.marks_call = exact_wb() && partitioned && marks_call_on();
 }
 
-/// `DS_NATIVE_MARKS_LEAN=1`: the store marks' partitioned form with its branches folded into its
-/// data (`Spec::marks_lean`: three a store instead of six), for the driver's time to make the
-/// marked modules (the marks more than doubled it, NATIVE-FINDINGS.md 2026-12-05).
-fn marks_lean_on() -> bool {
+/// The store marks in one function of the module, called at every store (`Spec::marks_call`;
+/// `DS_NATIVE_MARKS_CALL=0` made at every store, the old way): made at every store they more than
+/// doubled the driver's time to make a module, in one function a marked module takes 64% of that,
+/// the GPU's time and the pages written back the same (NATIVE-FINDINGS.md 2026-12-05).
+fn marks_call_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_NATIVE_MARKS_LEAN").ok().as_deref() == Some("1"))
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_MARKS_CALL").ok().as_deref() != Some("0"))
 }
 
 /// GPU-private memory (core system 2's GPU side, NATIVE-DESIGN.md 7l; on by default in alone mode
@@ -9302,10 +9270,6 @@ struct XStats {
     miss_scans: u64,
     miss_started: u64,
     miss_time: Duration,
-    /// General first (`general_first_on`): dispatches run with their program's general pipeline
-    /// while their specialized one was not ready, and the specialized ones started behind.
-    general_used: u64,
-    general_low: u64,
     /// Kept variants started at the executor's start (`Run::start_prep`).
     prep_started: u64,
     /// `DS_NATIVE_ORDER_WATCH=<consumer hash>,<producer hash>` (diagnosis): the producer's runs,
@@ -9873,29 +9837,11 @@ impl Run {
                     if self.prebuild.is_none() {
                         self.prebuild = Some(Prebuild::start(self.ex.pipe_factory()));
                     }
-                    // (General first: its general pipeline now, the specialized one behind.)
-                    let general = general_first_on().then(|| general_classes(&classes)).flatten().map(|gc| {
-                        let gkey = (pkey.0, pkey.1, pkey.2, pkey.3, class_key(&gc), batched);
-                        (gkey, self.pipe_spec(d, &gc, batched))
-                    });
                     let pb = self.prebuild.as_mut().unwrap();
                     pb.seen.insert(pid);
-                    match general {
-                        Some((gkey, gspec)) => {
-                            if !self.pipes.contains_key(&gkey) && pb.begin(PreKey::Cs(gkey)) {
-                                let _ = pb.tx.send((PreKey::Cs(gkey), PreJob::Cs(d.prog, gspec)));
-                                self.stats.prebuilds += 1;
-                            }
-                            if !self.pipes.contains_key(&key) && pb.begin_low(PreKey::Cs(key), PreJob::Cs(d.prog, spec)) {
-                                self.stats.general_low += 1;
-                            }
-                        }
-                        None => {
-                            if !self.pipes.contains_key(&key) && pb.begin(PreKey::Cs(key)) {
-                                let _ = pb.tx.send((PreKey::Cs(key), PreJob::Cs(d.prog, spec)));
-                                self.stats.prebuilds += 1;
-                            }
-                        }
+                    if !self.pipes.contains_key(&key) && pb.begin(PreKey::Cs(key)) {
+                        let _ = pb.tx.send((PreKey::Cs(key), PreJob::Cs(d.prog, spec)));
+                        self.stats.prebuilds += 1;
                     }
                 }
             }
@@ -13607,8 +13553,8 @@ impl Run {
                     }
                     crate::info!("native exec: compute pipelines so far: {} made on the executor's thread, {} taken built ahead of {} started (building {:.0} ms in all wherever it ran; the dispatches waiting {:.0} ms for the ones built ahead)", self.stats.pipes.saturating_sub(self.stats.prebuilt), self.stats.prebuilt, self.stats.prebuilds, self.stats.compile.as_secs_f64() * 1e3, self.stats.prebuild_wait.as_secs_f64() * 1e3);
                     crate::info!("native exec: graphics pipelines so far: {} made at their draw on the executor's thread ({:.0} ms), {} taken built ahead of {} started (the draws waiting {:.0} ms for the ones built ahead)", self.stats.gfx_pipes.saturating_sub(self.stats.gfx_prebuilt), self.stats.gfx_inline.as_secs_f64() * 1e3, self.stats.gfx_prebuilt, self.stats.gfx_prebuilds, self.stats.gfx_prebuild_wait.as_secs_f64() * 1e3);
-                    if self.stats.miss_scans > 0 || self.stats.general_used > 0 {
-                        crate::info!("native exec: pipelines started on the workers at a miss so far: {} for the work queued then ({} scans, {:.1} ms); general first: {} dispatches with their general pipeline, {} specialized ones started behind", self.stats.miss_started, self.stats.miss_scans, self.stats.miss_time.as_secs_f64() * 1e3, self.stats.general_used, self.stats.general_low);
+                    if self.stats.miss_scans > 0 {
+                        crate::info!("native exec: pipelines started on the workers at a miss so far: {} for the work queued then ({} scans, {:.1} ms)", self.stats.miss_started, self.stats.miss_scans, self.stats.miss_time.as_secs_f64() * 1e3);
                     }
                     if let Some(pb) = self.prebuild.as_ref().filter(|_| self.stats.prep_started > 0) {
                         let ready = pb.done.0.lock().keys().filter(|k| pb.prep_keys.contains(k)).count();
@@ -13972,8 +13918,6 @@ impl Run {
     fn miss_ahead(&mut self) {
         let t = Instant::now();
         let mut jobs: Vec<(u64, PreKey, PreJob)> = Vec::new();
-        // (General first's specialized pipelines, for the preparation's queue.)
-        let mut low: Vec<(PreKey, PreJob)> = Vec::new();
         let mut marks: Vec<(u32, u64)> = Vec::new();
         {
             let claimed: HashSet<PreKey> = self.prebuild.as_ref().map(|p| p.claimed.lock().clone()).unwrap_or_default();
@@ -14017,19 +13961,6 @@ impl Run {
                                 continue;
                             }
                             let spec = self.pipe_spec(d, &classes, batched);
-                            // (General first: its general pipeline with the others, the
-                            // specialized one behind.)
-                            if let Some(gc) = general_first_on().then(|| general_classes(&classes)).flatten() {
-                                let gkey = (pkey.0, pkey.1, pkey.2, pkey.3, class_key(&gc), batched);
-                                let g = PreKey::Cs(gkey);
-                                low.push((k, PreJob::Cs(d.prog, spec)));
-                                if self.pipes.contains_key(&gkey) || claimed.contains(&g) || !mine.insert(g) {
-                                    continue;
-                                }
-                                let gspec = self.pipe_spec(d, &gc, batched);
-                                jobs.push((seq.unwrap_or(u64::MAX), g, PreJob::Cs(d.prog, gspec)));
-                                continue;
-                            }
                             jobs.push((seq.unwrap_or(u64::MAX), k, PreJob::Cs(d.prog, spec)));
                         }
                         _ => {}
@@ -14044,7 +13975,7 @@ impl Run {
             self.miss_scanned.insert(q, l);
         }
         self.stats.miss_scans += 1;
-        if !jobs.is_empty() || !low.is_empty() {
+        if !jobs.is_empty() {
             // (The nearest first: the workers take their jobs in the order sent.)
             jobs.sort_by_key(|j| j.0);
             if self.prebuild.is_none() {
@@ -14055,11 +13986,6 @@ impl Run {
                     if pb.begin(k) {
                         let _ = pb.tx.send((k, job));
                         self.stats.miss_started += 1;
-                    }
-                }
-                for (k, job) in low {
-                    if pb.begin_low(k, job) {
-                        self.stats.general_low += 1;
                     }
                 }
             }
@@ -14816,42 +14742,12 @@ impl Run {
             self.streak.1 = 0;
         }
         let batched = small && runs_on() && alone() && self.batchable.contains(&pkey);
-        let spec_key = (pkey.0, pkey.1, pkey.2, pkey.3, pkey.4, batched);
-        // (General first, `general_first_on`: the specialized pipeline not done, its general one
-        // made, begun, or neither begun: the general one, the specialized one behind it.)
-        let mut key = spec_key;
-        if !self.pipes.contains_key(&spec_key) && general_first_on() && prebuild_on() && alone() {
-            if let Some(gc) = general_classes(&classes) {
-                let gkey = (pkey.0, pkey.1, pkey.2, pkey.3, class_key(&gc), batched);
-                let (k_done, k_begun, g_begun) = match self.prebuild.as_ref() {
-                    Some(p) => (p.done.0.lock().contains_key(&PreKey::Cs(spec_key)), p.inflight.contains(&PreKey::Cs(spec_key)), p.inflight.contains(&PreKey::Cs(gkey))),
-                    None => (false, false, false),
-                };
-                if !k_done && (self.pipes.contains_key(&gkey) || g_begun || !k_begun) {
-                    // (Kept for the preparation of later runs as the specialized one, `prep`.)
-                    if !k_begun {
-                        super::prep::note(&super::prep::Variant::Cs { prog: d.prog.id, wave64: d.wave64, local: d.local, rsrc2: d.rsrc2, classes: classes.clone(), batched });
-                        let spec = self.pipe_spec(&d, &classes, batched);
-                        if self.prebuild.is_none() {
-                            self.prebuild = Some(Prebuild::start(self.ex.pipe_factory()));
-                        }
-                        if self.prebuild.as_mut().is_some_and(|p| p.begin_low(PreKey::Cs(spec_key), PreJob::Cs(d.prog, spec))) {
-                            self.stats.general_low += 1;
-                        }
-                    }
-                    self.stats.general_used += 1;
-                    key = gkey;
-                    classes = gc;
-                }
-            }
-        }
+        let key = (pkey.0, pkey.1, pkey.2, pkey.3, pkey.4, batched);
         if !self.pipes.contains_key(&key) {
             // (The queued work's other missing pipelines started on the workers first.)
             self.miss_note(PreKey::Cs(key));
-            // (Kept for the preparation of later runs, `prep`; a general one is not.)
-            if key == spec_key {
-                super::prep::note(&super::prep::Variant::Cs { prog: d.prog.id, wave64: d.wave64, local: d.local, rsrc2: d.rsrc2, classes: classes.clone(), batched });
-            }
+            // (Kept for the preparation of later runs, `prep`.)
+            super::prep::note(&super::prep::Variant::Cs { prog: d.prog.id, wave64: d.wave64, local: d.local, rsrc2: d.rsrc2, classes: classes.clone(), batched });
             let spec = self.pipe_spec(&d, &classes, batched);
             CUR_PIPE_PROG.store(d.prog.hash, Ordering::Relaxed);
             // (Built ahead on a worker, `Prebuild`: taken, or waited for while it is being built.)

@@ -705,8 +705,16 @@ fn compile_time(args: Vec<String>, cwd: &std::path::Path) {
                     p.spec.marks_held = true;
                     p.spec.marks_part = gpu.partitioned;
                 }
-                if marks && has("marks") && has("lean") {
-                    p.spec.marks_lean = true;
+                if marks && has("marks") && has("call") {
+                    p.spec.marks_call = true;
+                }
+                // (The marks' parts left out, for their share of the time: the page touches, the
+                // held pages' test.)
+                if marks && has("marks") && has("untouched") {
+                    p.spec.marks_untouched = true;
+                }
+                if marks && has("marks") && has("noheld") {
+                    p.spec.marks_held = false;
                 }
                 if has("noguards") {
                     p.spec.lane_guards = false;

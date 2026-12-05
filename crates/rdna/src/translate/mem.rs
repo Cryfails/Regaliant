@@ -1683,10 +1683,22 @@ fn mark_dwords_once(tr: &mut T, r: usize, d0: Word, n: u32) -> R<()> {
     let lim = e(tr.b.i_sub(u, None, bdw, nn))?;
     let le = e(tr.b.u_less_than_equal(b, None, d0, lim))?;
     let inr = e(tr.b.logical_and(b, None, fits, le))?;
-    if tr.spec.marks_lean && tr.spec.marks_part && tr.spec.touch_test && !tr.spec.part_twice && !tr.spec.touch_twice && !tr.spec.marks_untouched {
-        return tr.guarded(marked, &mut |tr| mark_lean(tr, marks, base, inr, d0, n));
-    }
     let cond = e(tr.b.logical_and(b, None, marked, inr))?;
+    if tr.spec.marks_call && tr.spec.marks_part && !tr.spec.part_twice {
+        // (`Spec::marks_call`: the marks in one function of the module, called here.)
+        let f = match tr.mark_fn {
+            Some(f) => f,
+            None => {
+                let f = tr.b.id();
+                tr.mark_fn = Some(f);
+                f
+            }
+        };
+        let void = tr.b.type_void();
+        let nn = tr.u(n);
+        e(tr.b.function_call(void, None, f, [cond, base, d0, nn]))?;
+        return Ok(());
+    }
     tr.guarded(cond, &mut |tr| {
         let (five, k31, k32) = (tr.u(5), tr.u(31), tr.u(32));
         let w = e(tr.b.shift_right_logical(u, None, d0, five))?;
@@ -1867,153 +1879,48 @@ fn held_cleared(tr: &mut T, marks: Word, w: Word, bits: Word) -> R<Word> {
     e(tr.b.select(u, None, held, z, bits))
 }
 
-/// `Spec::marks_lean`: `mark_dwords_once`'s partitioned form with its
-/// branches folded into its data, under the binding's own branch (whether it
-/// is marked: the same for every lane). A lane whose store is not inside its
-/// binding (`inr` false) takes part in the partition with word 0 and no
-/// bits; the partition's lowest lane ORs the bits into the word when
-/// there are any (one branch) and touches its page (`touch_lean`: two more).
-/// A store spilling into the next word ORs that word's bits when there are
-/// any (one more) and touches the next page when the first word is its
-/// page's last, else the first page again (its bit set: the test passes over
-/// it). C5's held words have no bits: a held first word whose spill has bits
-/// in the next page has that page touched in its stead. Four branches a
-/// store instead of six, seven instead of eleven when it spills.
-fn mark_lean(tr: &mut T, marks: Word, base: Word, inr: Word, d0: Word, n: u32) -> R<()> {
-    tr.b.capability(spirv::Capability::GroupNonUniform);
-    tr.b.capability(spirv::Capability::GroupNonUniformBallot);
-    tr.b.capability(spirv::Capability::GroupNonUniformArithmetic);
-    tr.b.capability(spirv::Capability::GroupNonUniformPartitionedEXT);
-    tr.b.extension("SPV_NV_shader_subgroup_partitioned");
+/// `Spec::marks_call`: the marks' function, `mark_dwords_once`'s partitioned form once a module,
+/// called at every store with its test (marked and inside its binding), its map base, its first
+/// dword and its count (the spill into the next word always there). The driver makes it once
+/// instead of at every store, as long as it keeps it a function (DontInline is a hint).
+pub(super) fn emit_mark_fn(tr: &mut T, f: Word) -> R<()> {
+    let Some(marks) = tr.marks else { return Ok(()) };
     let (u, b) = (tr.t.u32, tr.t.bool_);
-    let (five, k31, k32, z, one) = (tr.u(5), tr.u(31), tr.u(32), tr.u(0), tr.u(1));
-    let w = e(tr.b.shift_right_logical(u, None, d0, five))?;
-    let w = e(tr.b.i_add(u, None, base, w))?;
-    let w = e(tr.b.select(u, None, inr, w, z))?;
-    let lo = e(tr.b.bitwise_and(u, None, d0, k31))?;
-    let bits = tr.u((1u32 << n) - 1);
-    let m0 = e(tr.b.shift_left_logical(u, None, bits, lo))?;
-    let m0 = e(tr.b.select(u, None, inr, m0, z))?;
-    // (The bits past the word's end, in the next.)
-    let m1 = if n > 1 {
-        let nn = tr.u(n);
-        let end = e(tr.b.i_add(u, None, lo, nn))?;
+    let void = tr.b.type_void();
+    let fn_ty = tr.b.type_function(void, [b, u, u, u]);
+    e(tr.b.begin_function(void, Some(f), spirv::FunctionControl::DONT_INLINE, fn_ty))?;
+    let cond = e(tr.b.function_parameter(b))?;
+    let base = e(tr.b.function_parameter(u))?;
+    let d0 = e(tr.b.function_parameter(u))?;
+    let n = e(tr.b.function_parameter(u))?;
+    e(tr.b.begin_block(None))?;
+    tr.guarded(cond, &mut |tr| {
+        let (u, b) = (tr.t.u32, tr.t.bool_);
+        let (five, k31, k32, one, z) = (tr.u(5), tr.u(31), tr.u(32), tr.u(1), tr.u(0));
+        let w = e(tr.b.shift_right_logical(u, None, d0, five))?;
+        let w = e(tr.b.i_add(u, None, base, w))?;
+        let lo = e(tr.b.bitwise_and(u, None, d0, k31))?;
+        let bits = e(tr.b.shift_left_logical(u, None, one, n))?;
+        let bits = e(tr.b.i_sub(u, None, bits, one))?;
+        // The bits in its word, and those past the word's end in the next.
+        let m0 = e(tr.b.shift_left_logical(u, None, bits, lo))?;
+        let end = e(tr.b.i_add(u, None, lo, n))?;
         let spill = e(tr.b.u_greater_than(b, None, end, k32))?;
-        let spill = e(tr.b.logical_and(b, None, spill, inr))?;
         let sh = e(tr.b.i_sub(u, None, k32, lo))?;
         let hi = e(tr.b.shift_right_logical(u, None, bits, sh))?;
-        Some(e(tr.b.select(u, None, spill, hi, z))?)
-    } else {
-        None
-    };
-    // (C5, `Spec::marks_held`: no bits for words in held pages.)
-    let (m0, m1) = if tr.spec.marks_held {
-        let m0 = held_cleared(tr, marks, w, m0)?;
-        let m1 = match m1 {
-            Some(m1) => {
-                let w1 = e(tr.b.i_add(u, None, w, one))?;
-                Some(held_cleared(tr, marks, w1, m1)?)
-            }
-            None => None,
-        };
-        (m0, m1)
-    } else {
-        (m0, m1)
-    };
-    let sg = tr.u(spirv::Scope::Subgroup as u32);
-    let part = e(tr.b.group_non_uniform_partition_ext(tr.t.v4u, None, w))?;
-    let or0 = e(tr.b.group_non_uniform_bitwise_or(u, None, sg, spirv::GroupOperation::PartitionedReduceEXT, m0, Some(part)))?;
-    let or1 = match m1 {
-        Some(m1) => Some(e(tr.b.group_non_uniform_bitwise_or(u, None, sg, spirv::GroupOperation::PartitionedReduceEXT, m1, Some(part)))?),
-        None => None,
-    };
-    let lead = e(tr.b.group_non_uniform_ballot_find_lsb(u, None, sg, part))?;
-    let me = tr.subgroup_lane()?;
-    let is_lead = e(tr.b.i_equal(b, None, me, lead))?;
-    let any = match or1 {
-        Some(o1) => e(tr.b.bitwise_or(u, None, or0, o1))?,
-        None => or0,
-    };
-    let some = e(tr.b.i_not_equal(b, None, any, z))?;
-    let go = e(tr.b.logical_and(b, None, is_lead, some))?;
-    tr.guarded(go, &mut |tr| {
-        let (u, b) = (tr.t.u32, tr.t.bool_);
-        let (z, one) = (tr.u(0), tr.u(1));
-        let scope = tr.u(spirv::Scope::Device as u32);
-        let sem = tr.u(0);
-        let p0 = e(tr.b.access_chain(tr.t.sb_u32, None, marks, [z, w]))?;
-        e(tr.b.atomic_or(u, None, p0, scope, sem, or0))?;
-        let Some(o1) = or1 else {
-            return touch_lean(tr, marks, w);
-        };
-        {
-            // (No bits in the first word: it is held, and the spill's word
-            // in the next page has them; that page is touched.)
+        let m1 = e(tr.b.select(u, None, spill, hi, z))?;
+        // (C5, `Spec::marks_held`: no bits for words in held pages.)
+        let (m0, m1) = if tr.spec.marks_held {
+            let m0 = held_cleared(tr, marks, w, m0)?;
             let w1 = e(tr.b.i_add(u, None, w, one))?;
-            let nz0 = e(tr.b.i_not_equal(b, None, or0, z))?;
-            let t0 = e(tr.b.select(u, None, nz0, w, w1))?;
-            touch_lean(tr, marks, t0)?;
-            let any1 = e(tr.b.i_not_equal(b, None, o1, z))?;
-            tr.guarded(any1, &mut |tr| {
-                let (u, b) = (tr.t.u32, tr.t.bool_);
-                let (z, one, k31) = (tr.u(0), tr.u(1), tr.u(31));
-                let w1 = e(tr.b.i_add(u, None, w, one))?;
-                let p1 = e(tr.b.access_chain(tr.t.sb_u32, None, marks, [z, w1]))?;
-                let scope = tr.u(spirv::Scope::Device as u32);
-                let sem = tr.u(0);
-                e(tr.b.atomic_or(u, None, p1, scope, sem, o1))?;
-                let low = e(tr.b.bitwise_and(u, None, w, k31))?;
-                let next = e(tr.b.i_equal(b, None, low, k31))?;
-                let tw = e(tr.b.select(u, None, next, w1, w))?;
-                touch_lean(tr, marks, tw)
-            })
-        }
-    })
-}
-
-/// `mark_lean`'s page touch for map word `w`: the page's bit tested with a
-/// plain load, set when clear, and the page appended to the touched-page
-/// list when the set found it clear and the list has room; the list's count
-/// added 0 when the set found it set already (two branches where
-/// `touch_page` and `touch_set` take three; the same pages listed).
-fn touch_lean(tr: &mut T, marks: Word, w: Word) -> R<()> {
-    use crate::kernels::{MARK_LIST_AT, MARK_LIST_CAP, MARK_PAGE_BITS_AT};
-    let (u, b) = (tr.t.u32, tr.t.bool_);
-    let (five, k31, one, z) = (tr.u(5), tr.u(31), tr.u(1), tr.u(0));
-    let page = e(tr.b.shift_right_logical(u, None, w, five))?;
-    let pw = e(tr.b.shift_right_logical(u, None, page, five))?;
-    let at = tr.u(MARK_PAGE_BITS_AT);
-    let pw = e(tr.b.i_add(u, None, at, pw))?;
-    let pbit = e(tr.b.bitwise_and(u, None, page, k31))?;
-    let pb = e(tr.b.shift_left_logical(u, None, one, pbit))?;
-    let pp = e(tr.b.access_chain(tr.t.sb_u32, None, marks, [z, pw]))?;
-    let cur = e(tr.b.load(u, None, pp, None, []))?;
-    let set = e(tr.b.bitwise_and(u, None, cur, pb))?;
-    let clear = e(tr.b.i_equal(b, None, set, z))?;
-    tr.guarded(clear, &mut |tr| {
-        let (u, b) = (tr.t.u32, tr.t.bool_);
-        let (z, one) = (tr.u(0), tr.u(1));
-        let scope = tr.u(spirv::Scope::Device as u32);
-        let sem = tr.u(0);
-        let old = e(tr.b.atomic_or(u, None, pp, scope, sem, pb))?;
-        let had = e(tr.b.bitwise_and(u, None, old, pb))?;
-        let first = e(tr.b.i_equal(b, None, had, z))?;
-        let add = e(tr.b.select(u, None, first, one, z))?;
-        let la = tr.u(MARK_LIST_AT);
-        let pc = e(tr.b.access_chain(tr.t.sb_u32, None, marks, [z, la]))?;
-        let idx = e(tr.b.atomic_i_add(u, None, pc, scope, sem, add))?;
-        let capc = tr.u(MARK_LIST_CAP);
-        let room = e(tr.b.u_less_than(b, None, idx, capc))?;
-        let put = e(tr.b.logical_and(b, None, first, room))?;
-        tr.guarded(put, &mut |tr| {
-            let u = tr.t.u32;
-            let z = tr.u(0);
-            let l0 = tr.u(MARK_LIST_AT + 4);
-            let li = e(tr.b.i_add(u, None, l0, idx))?;
-            let pl = e(tr.b.access_chain(tr.t.sb_u32, None, marks, [z, li]))?;
-            ok(tr.b.store(pl, page, None, []))
-        })
-    })
+            (m0, held_cleared(tr, marks, w1, m1)?)
+        } else {
+            (m0, m1)
+        };
+        mark_partitioned(tr, marks, w, m0, m1, 2)
+    })?;
+    ok(tr.b.ret())?;
+    ok(tr.b.end_function())
 }
 
 /// `Spec::marks_part`: the active lanes marking map word `w` (bits `m0`,

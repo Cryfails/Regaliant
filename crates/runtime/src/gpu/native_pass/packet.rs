@@ -3555,12 +3555,12 @@ pub(in crate::gpu) fn current_origin() -> Option<WorkerCapture> {
 }
 
 /// Read the current sealed walk after begin_draw has validated the indexed command.
-pub(in crate::gpu) fn current_capture_origin(at: u64) -> Option<((u64, i32), Option<u8>)> {
+pub(in crate::gpu) fn current_capture_origin(at: u64) -> Option<((u64, i32), Option<u8>, Option<[u8; 32]>)> {
     if epoch() == 0 { return None; }
     CURRENT.with_borrow(|current| capture_origin(current.origin.as_ref()?, at))
 }
 
-fn capture_origin(origin: &Origin, at: u64) -> Option<((u64, i32), Option<u8>)> {
+fn capture_origin(origin: &Origin, at: u64) -> Option<((u64, i32), Option<u8>, Option<[u8; 32]>)> {
     if origin.replay { return None; }
     let mut next = Some(origin.batch.first);
     while let Some(reference) = next {
@@ -3573,7 +3573,7 @@ fn capture_origin(origin: &Origin, at: u64) -> Option<((u64, i32), Option<u8>)> 
                 Ok(Value::Formats(slots)) => Some(slots.iter().flatten().count() as u8),
                 _ => None,
             };
-            return Some(((walk.section, walk.draw_index), colors));
+            return Some(((walk.section, walk.draw_index), colors, walk.values.preset.ok()));
         }
     }
     None
@@ -7064,8 +7064,21 @@ mod tests {
     #[test]
     fn packet_only_capture_origin_returns_the_sealed_family_and_colour_count() {
         let origin = capture_origin_fixture();
-        assert_eq!(capture_origin(&origin, 0x1000), Some(((0x122f28abf0, 2), Some(2))));
+        assert_eq!(capture_origin(&origin, 0x1000), Some(((0x122f28abf0, 2), Some(2), None)));
         assert_eq!(capture_origin(&origin, 0x2000), None);
+    }
+
+    #[test]
+    fn capture_origin_returns_the_walks_preset_bytes_only_when_read() {
+        let origin = capture_origin_fixture();
+        let slot = &origin.batch.pool.slots[origin.batch.first.get() - 1];
+        let walk = unsafe { (*slot.walk.get()).assume_init_mut() };
+        let mut bytes = [0u8; 32];
+        bytes[5] = 0x7e;
+        walk.values.preset = Ok(bytes);
+        assert_eq!(capture_origin(&origin, 0x1000).map(|found| found.2), Some(Some(bytes)));
+        walk.values.preset = Err(Gap::Read);
+        assert_eq!(capture_origin(&origin, 0x1000).map(|found| found.2), Some(None));
     }
 
     #[test]
@@ -9362,7 +9375,7 @@ mod tests {
             run: RunRef::default(), settled: Ok(()), consumed: AtomicU8::new(0), c3_outcome: AtomicU8::new(0), handover: UnsafeCell::new(None) };
         let vertex = PacketHeader {
             entry: 1, root_user: 0, pair_count: 0, pairs_matched: 0, hash: 1, complete: true, instance: Some(0), wave: Some(64),
-            inputs: None, colors: None, early: None,
+            inputs: None, colors: None, early: None, user_end_plus_one: None,
         };
         let pixel = PacketHeader { entry: 2, complete: false, instance: None, colors: Some([0; 8]),
             early: Some(false), ..vertex };
@@ -9426,7 +9439,7 @@ mod tests {
         let vertex = PacketHeader {
             entry: 1, root_user: 0, pair_count: 0, pairs_matched: 0,
             hash: 1, complete: true, instance: Some(0), wave: Some(64),
-            inputs: None, colors: None, early: None,
+            inputs: None, colors: None, early: None, user_end_plus_one: None,
         };
         let pixel = PacketHeader { entry: 2, complete: true, instance: None, colors: Some([0; 8]),
             early: Some(false), inputs: Some(0), ..vertex };

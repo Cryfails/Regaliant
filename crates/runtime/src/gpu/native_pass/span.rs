@@ -57,6 +57,14 @@ pub(crate) fn lifetimes_active() -> bool {
     GATE.load(Relaxed) & LIFETIMES != 0
 }
 
+/// Tests: turns the lifetimes bit on or off for a run and returns whether it was on (the bit is process-wide and
+/// nothing else clears it, so a test of the lifetimes-off paths puts it back after).
+#[cfg(test)]
+pub(crate) fn test_set_lifetimes(on: bool) -> bool {
+    let before = if on { GATE.fetch_or(LIFETIMES, AcqRel) } else { GATE.fetch_and(!LIFETIMES, AcqRel) };
+    before & LIFETIMES != 0
+}
+
 #[inline(always)]
 pub(crate) fn witnesses_active() -> bool {
     witnesses_enabled(GATE.load(Relaxed))

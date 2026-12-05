@@ -92,6 +92,7 @@ unsafe fn submit_many(queue: u32, api: u64, addrs: *const u64, sizes: *const u32
     }
     if addrs.is_null() || sizes.is_null() {
         obs::lower::empty_submit(queue, api, obs::code::disposition::REJECTED);
+        if queue == crate::gpu::GFX { crate::gpu::native_pass::clip::stamp::submit_failed(); }
         return ERR_EINVAL;
     }
     let entries = (0..count as usize).map(|i| unsafe { (*addrs.add(i), *sizes.add(i)) });
@@ -215,6 +216,7 @@ sysv! {
     fn sceAgcDriverSubmitDcb(packet: *const u64) -> i32 {
         if packet.is_null() {
             obs::lower::empty_submit(crate::gpu::GFX, obs::code::submit::DCB, obs::code::disposition::REJECTED);
+            crate::gpu::native_pass::clip::stamp::submit_failed();
             return ERR_EINVAL;
         }
         let addr = *packet;

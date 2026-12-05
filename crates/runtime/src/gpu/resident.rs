@@ -951,11 +951,15 @@ pub fn remap_guard() -> parking_lot::RwLockWriteGuard<'static, ()> {
 /// writable would hide CPU writes from every later take; one reset before
 /// the change left armed pages read-only and unmarked until it landed).
 pub fn settled(base: u64, len: u64) {
+    settled_with_split(base, len, false);
+}
+
+pub(crate) fn settled_with_split(base: u64, len: u64, split_preserved: bool) {
     remapped(base, len);
     crate::hosted::forget(base, len);
     // (Front end 4's held pages there: their pending words died with the
     // mapping; marks and held bits cleared.)
-    super::fe2::c4_forgotten(base, len);
+    super::fe2::c4_forgotten(base, len, split_preserved);
     super::fe2::hash_clear_range(base, len);
 }
 

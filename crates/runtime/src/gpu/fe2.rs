@@ -49,6 +49,11 @@
 //!   other batches once it is queued (`uploaded`): batches queued later run
 //!   after it; until then other batches upload such pages themselves.
 
+use super::exec::WaitDoneResult;
+use super::exec::submission_prefix::{
+    C4_BULK_RELEASE, C4_CENSUS, C4_FALLBACK_FILTERED, C4_FALLBACK_HANDOFF, C4_FAULT_CLEAR,
+    C4_PREDECOMMIT, C4_SHUTDOWN_RELEASE, C4_SPLIT_SETTLED, C4_WRITER_TIMEOUT,
+};
 use super::resident::{MIRROR_BASE, MIRROR_END};
 use super::vk::ctx;
 use ash::vk;
@@ -4179,6 +4184,9 @@ fn watch() {
             }
             note_wb_lazy_fault(page, write, rip);
             if held_mark(page, false) {
+                if c4_on() {
+                    C4_CENSUS[C4_FAULT_CLEAR].fetch_add(1, Ordering::Relaxed);
+                }
                 note_hold_fault(page, write, rip);
             }
             // (Pages of view windows: the residency tracks their writes, and
@@ -6970,6 +6978,7 @@ pub fn c4_arm_control(what: &str) -> Result<String, String> {
             let mut g = C4_SYNC.lock();
             for (p, q) in runs {
                 g.push((p, q, false, std::sync::Arc::new(AtomicBool::new(false))));
+                C4_CENSUS[C4_BULK_RELEASE].fetch_add(1, Ordering::Relaxed);
             }
             Ok(format!("the rounds' arming off, {n} held pages it armed released"))
         }
@@ -7265,6 +7274,7 @@ pub fn c4_drop_sync(base: u64, len: u64) {
     let mut p = lo;
     while p < hi {
         if held_mark(p, false) {
+            C4_CENSUS[C4_PREDECOMMIT].fetch_add(1, Ordering::Relaxed);
             pages.push(p);
         }
         p += PAGE;
@@ -7310,7 +7320,7 @@ pub fn c4_drop_sync(base: u64, len: u64) {
 /// settled`, the host's bits cleared): held pages there are dropped, their
 /// pending words dead; their bits and both maps' mask words cleared (now,
 /// before the new mapping is used).
-pub fn c4_forgotten(base: u64, len: u64) {
+pub(super) fn c4_forgotten(base: u64, len: u64, split_preserved: bool) {
     if !c4_on() || !c4_any_held(base, base.saturating_add(len)) {
         return;
     }
@@ -7320,6 +7330,9 @@ pub fn c4_forgotten(base: u64, len: u64) {
     let mut p = lo;
     while p < hi {
         if held_mark(p, false) {
+            if split_preserved {
+                C4_CENSUS[C4_SPLIT_SETTLED].fetch_add(1, Ordering::Relaxed);
+            }
             pages.push(p);
         }
         p += PAGE;
@@ -7637,6 +7650,7 @@ fn c4_release_thread() {
         }
         if all {
             if let Some(m) = HELD_MAP.get() {
+                C4_CENSUS[C4_BULK_RELEASE].fetch_add(1, Ordering::Relaxed);
                 // SAFETY: as `held_mark`.
                 let held = unsafe { std::slice::from_raw_parts(m.words as *const AtomicU32, HELD_MAP_WORDS) };
                 for (i, w) in held.iter().enumerate() {
@@ -7750,15 +7764,23 @@ fn c4_release_pages(pages: &[u64]) -> Result<(), String> {
             drop(g);
             let t = std::time::Instant::now();
             C4X[X_WAITS].fetch_add(1, Ordering::Relaxed);
-            if !super::exec::wait_done_for(seq, std::time::Duration::from_millis(50)) {
-                if C4X[X_WAIT_TIMEOUTS].fetch_add(1, Ordering::Relaxed) < 8 {
-                    crate::warn!("fe2: C4: batch {seq} writing held pages from {:#x} not done within 50 ms: released beside it", pages[0]);
+            match super::exec::wait_done_for_result(seq, std::time::Duration::from_millis(50)) {
+                WaitDoneResult::Completed => {
+                    C4X[X_WAIT_MS].fetch_add(t.elapsed().as_millis() as u64, Ordering::Relaxed);
+                    continue;
                 }
-                C4X[X_WAIT_MS].fetch_add(t.elapsed().as_millis() as u64, Ordering::Relaxed);
-                break super::exec::NOTE_GATE.write();
+                WaitDoneResult::TimedOut => {
+                    C4_CENSUS[C4_WRITER_TIMEOUT].fetch_add(1, Ordering::Relaxed);
+                }
+                WaitDoneResult::Shutdown => {
+                    C4_CENSUS[C4_SHUTDOWN_RELEASE].fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            if C4X[X_WAIT_TIMEOUTS].fetch_add(1, Ordering::Relaxed) < 8 {
+                crate::warn!("fe2: C4: batch {seq} writing held pages from {:#x} not done within 50 ms: released beside it", pages[0]);
             }
             C4X[X_WAIT_MS].fetch_add(t.elapsed().as_millis() as u64, Ordering::Relaxed);
-            continue;
+            break super::exec::NOTE_GATE.write();
         }
         break g;
     };
@@ -8039,7 +8061,14 @@ pub fn record_fallback(cmd: vk::CommandBuffer, on_c: bool, ranges: &[(u64, u64, 
     pages.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
     pages.dedup_by_key(|x| x.0);
     let before = pages.len();
-    pages.retain(|&(p, _)| !c4_held(p));
+    pages.retain(|&(p, _)| {
+        if c4_held(p) {
+            C4_CENSUS[C4_FALLBACK_FILTERED].fetch_add(1, Ordering::Relaxed);
+            false
+        } else {
+            true
+        }
+    });
     UNIMPORTED_WB[3].fetch_add((before - pages.len()) as u64, Ordering::Relaxed);
     let marks = super::resident::marks_for(on_c)?;
     let (mbuf, _) = super::resident::mirror_buffer()?;
@@ -8203,6 +8232,9 @@ fn late_store(f: Fallback) {
                 crate::warn!("fe2: no thread for late write-backs without an import ({e}): their stores dropped");
             }
         }
+    }
+    if g.1 {
+        C4_CENSUS[C4_FALLBACK_HANDOFF].fetch_add(1, Ordering::Relaxed);
     }
     FB_LATE_CV.notify_one();
 }

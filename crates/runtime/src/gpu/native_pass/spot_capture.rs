@@ -1,5 +1,6 @@
 //! Producer evidence for one Spot light, before any command is consumed.
 use super::{BindTargets, Bounds, Memory, PassSlot, SPOT, dword, qword};
+use super::super::readers::PacketHeader;
 use parking_lot::Mutex;
 use super::super::sw_feed;
 use std::{collections::{BTreeMap, BTreeSet, VecDeque}, sync::{Arc, OnceLock}};
@@ -25,6 +26,9 @@ pub(in crate::gpu::native_pass) enum Refusal {
     SpotCallUnread,
     SpotIdentityUnread,
     SpotCaptureCapacity,
+    /// A draw of the pass could not be read as a receipt: its row chain failed a check, a read failed, or its
+    /// packet needs the command buffer to grow (the grow callback is guest code that can move the packet).
+    SpotDrawUnread,
 }
 
 impl Refusal {
@@ -39,6 +43,7 @@ impl Refusal {
             Self::SpotCallUnread => "spot_call_unread",
             Self::SpotIdentityUnread => "spot_identity_unread",
             Self::SpotCaptureCapacity => "spot_capture_capacity",
+            Self::SpotDrawUnread => "spot_draw_unread",
         }
     }
 }
@@ -169,8 +174,96 @@ pub(in crate::gpu::native_pass) enum ClearOutcome {
     Partial,
 }
 
+/// The most draws one Spot pass keeps receipts for. A pass with more refuses `spot_capture_capacity`.
+pub(in crate::gpu::native_pass) const MAX_SPOT_DRAWS: usize = 64;
+
+// Returns, as RVAs, the guard hook reads (the Spot function's calls are `CALLS`; each return is the call plus 5).
+/// The consumer's call of the per-row issue function (0xab5879) returns here: the frame under the draw guard.
+const ROW_RETURN: u64 = 0xab587e;
+/// The consumer's returns into the Spot function, by slot: 0xa13025, 0xa1303c and 0xa1307f, each plus 5.
+const SLOT_RETURNS: [(u64, u8); 3] = [(0xa1302a, 0), (0xa13041, 1), (0xa13084, 3)];
+const OPTIONAL_DRAWER_RETURN: u64 = 0xa13063;
+const FADE_RETURN: u64 = 0xa130c1;
+/// Dwords of a DrawIndexOffset packet: header, offset + count, offset, count, initiator.
+const DRAW_DWORDS: u64 = 5;
+
+/// What the DrawIndexOffset guard (0x1d0b070 entered from 0x91440c, return 0x914411) showed at one draw of a Spot
+/// pass. Every field is a read of the title's own stack and structs at that call (see the C2W round 2 draft, section 1).
+/// `root`, `index`, `stream` and `pair` have no proven read on this path, so they are never filled here: a consumer
+/// builds `Field::Unreadable` from `None`. The root setter's table (return 0xab586f) joins by the consumer frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::gpu::native_pass) struct DrawReceipt {
+    /// Unique per receipt in the process: the receipt version of a title field.
+    pub serial: u64,
+    /// The consumer's slot: 0, 1 or 3 (which Spot call issued the row).
+    pub slot: u8,
+    /// The packet's guest address: the command buffer's up cursor at the guard entry (the first of five dwords). Only
+    /// a packet that was written (`emitted`) lies there.
+    pub packet: u64,
+    /// The guard's modifier test passed, so the title wrote the packet. False: no packet, nothing at `packet`.
+    pub emitted: bool,
+    pub row: u64,
+    pub part: u64,
+    pub technique: u32,
+    pub row_flags: u32,
+    pub encoder_flags: u32,
+    pub primitive: u32,
+    /// The draw's index offset and count, as the title's draw record holds them (`[offset, count]`).
+    pub draw_range: [u32; 2],
+    pub root: Option<[u32; 2]>,
+    pub index: Option<[u32; 4]>,
+    pub stream: Option<(u64, [[u32; 4]; 11])>,
+    pub pair: Option<(u64, PacketHeader, Option<PacketHeader>)>,
+}
+
+/// The draws of one pass by form. The slot-0, fade-walk, optional-drawer and indirect-multi counts are draws the
+/// lowering does not own; `unclassified` is every guard entry in the pass that none of the proven chains explains.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::gpu::native_pass) struct FormCounts {
+    pub slot0: u32,
+    pub fade_walks: u32,
+    pub optional_drawers: u32,
+    pub indirect_multi: u32,
+    pub unclassified: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Form {
+    Slot0,
+    FadeWalk,
+    OptionalDrawer,
+    IndirectMulti,
+    Unclassified,
+}
+
+impl FormCounts {
+    fn add(&mut self, form: Form) {
+        let count = match form {
+            Form::Slot0 => &mut self.slot0,
+            Form::FadeWalk => &mut self.fade_walks,
+            Form::OptionalDrawer => &mut self.optional_drawers,
+            Form::IndirectMulti => &mut self.indirect_multi,
+            Form::Unclassified => &mut self.unclassified,
+        };
+        *count = count.saturating_add(1);
+    }
+}
+
+/// The draw receipts and form counts of one open pass, in packet order.
+#[derive(Debug, Default)]
+pub(in crate::gpu::native_pass) struct DrawLog {
+    draws: Vec<DrawReceipt>,
+    forms: FormCounts,
+}
+
+static RECEIPT_SERIAL: AtomicU64 = AtomicU64::new(0);
+
 #[derive(Debug, Default)]
 pub(in crate::gpu::native_pass) struct ClearCapture {
+    /// The pass's draw log. It sits here, in the one capture part every constructor fills with `Default`, so the
+    /// `SpotPassCapture` literals of the other modules' fixtures keep compiling; read it through
+    /// `SpotPassCapture::{draws, receipt_at, forms}`.
+    pub draw_log: DrawLog,
     pub request: Option<ClearRequest>,
     pub selected_record: Option<u64>,
     pub copied: Option<ClearCopy>,
@@ -248,6 +341,30 @@ impl SpotPassCapture {
     fn refuse(&mut self, reason: Refusal) {
         if !self.refusals.contains(&reason) { self.refusals.push(reason); }
     }
+}
+
+// Read by the whole-pass facts (the C2W round 2 T3 lane).
+#[allow(dead_code)]
+impl SpotPassCapture {
+    /// The pass's draw receipts, in the order the title issued the draws.
+    pub(in crate::gpu::native_pass) fn draws(&self) -> &[DrawReceipt] { &self.clear.draw_log.draws }
+
+    /// The receipt of the packet the CP sees at guest address `at`. It must equal the receipt's packet address, not
+    /// lie near it; a draw that wrote no packet has none.
+    pub(in crate::gpu::native_pass) fn receipt_at(&self, at: u64) -> Option<&DrawReceipt> {
+        self.draws().iter().find(|draw| draw.emitted && draw.packet == at)
+    }
+
+    pub(in crate::gpu::native_pass) fn forms(&self) -> FormCounts { self.clear.draw_log.forms }
+
+    /// Whether the pass took the wireframe override: Spot's raster source (read at 0xa12fd4) is one pointer for
+    /// all three states. None when the raster source was not read.
+    pub(in crate::gpu::native_pass) fn wireframe_override(&self) -> Option<bool> {
+        self.raster.as_ref().map(|raster| raster.override_selected)
+    }
+
+    /// The memory mapping generation the pass was captured under.
+    pub(in crate::gpu::native_pass) fn mapping(&self) -> u64 { self.identity.mapping }
 }
 
 /// One closed Spot pass's place in its command buffer: the encoder's front cursor read at the bind hook (before the
@@ -1082,6 +1199,134 @@ fn observe(
     }
 }
 
+/// The producer of the Spot pass open on this thread, or None. Lock-free: a draw outside any Spot pass costs the
+/// gate test, the epoch test and one seqlock read. An unproved read (`Err`) still goes on to the shard.
+fn open_producer(epoch: u64) -> Option<(u64, &'static Store)> {
+    let store: &'static Store = STORE.get()?;
+    if !enabled(epoch) { return None; }
+    let producer = super::super::span::producer()?;
+    let view = if store.armed.load(Relaxed) == epoch { store.view.load(Relaxed) } else { 0 };
+    match open_pass_in(store, epoch, producer, view) {
+        Ok(None) => None,
+        Ok(Some(_)) | Err(_) => Some((producer, store)),
+    }
+}
+
+/// The DrawIndexOffset guard entered from 0x91440c (draw_sites.rs, return 0x914411): one receipt for the draw, when a
+/// Spot pass is open on this thread. `regs` is the trampoline's register bank at the guard entry.
+pub(in crate::gpu::native_pass) fn draw(epoch: u64, regs: &[u64; 16]) {
+    let Some((producer, store)) = open_producer(epoch) else { return };
+    let memory = Memory::current();
+    let image = crate::jobidle::image_base();
+    with_shard_in(store, epoch, producer, false, |shard| draw_in(shard, producer, regs, &memory, image));
+}
+
+/// The indirect multi draw call (0xa2a20a, guard 0x1d0b0d0) while a Spot pass is open: a form the lowering does not own.
+pub(in crate::gpu::native_pass) fn indirect_multi(epoch: u64) {
+    let Some((producer, store)) = open_producer(epoch) else { return };
+    with_shard_in(store, epoch, producer, false, |shard| {
+        if let Some(open) = shard.open.get_mut(&producer) {
+            open.capture.clear.draw_log.forms.add(Form::IndirectMulti);
+        }
+    });
+}
+
+enum Seen {
+    Form(Form),
+    /// A slot draw (the chain down to the Spot function held) whose reads failed or disagreed.
+    Unread(Option<Form>),
+    /// The packet needs the command buffer to grow.
+    Grew,
+    Draw(DrawReceipt),
+}
+
+fn draw_in(shard: &mut Shard, producer: u64, regs: &[u64; 16], memory: &Memory<'_>, image: u64) {
+    let Some(open) = shard.open.get_mut(&producer) else { return };
+    let identity = open.capture.identity;
+    if identity.mapping != memory.mapping { open.capture.refuse(Refusal::SpotIdentityUnread); }
+    match read_draw(memory, image, regs, &identity) {
+        Seen::Form(form) => open.capture.clear.draw_log.forms.add(form),
+        Seen::Unread(form) => {
+            if let Some(form) = form { open.capture.clear.draw_log.forms.add(form); }
+            open.capture.refuse(Refusal::SpotDrawUnread);
+        }
+        Seen::Grew => open.capture.refuse(Refusal::SpotDrawUnread),
+        Seen::Draw(mut receipt) => {
+            let log = &mut open.capture.clear.draw_log;
+            if receipt.slot == 0 { log.forms.add(Form::Slot0); }
+            if log.draws.len() == MAX_SPOT_DRAWS {
+                open.capture.refuse(Refusal::SpotCaptureCapacity);
+            } else {
+                receipt.serial = RECEIPT_SERIAL.fetch_add(1, Relaxed) + 1;
+                log.draws.push(receipt);
+            }
+        }
+    }
+}
+
+/// The reads at the guard entry. Frames, as the title's own pushes lay them out: R is the frame of 0x914360 (the
+/// guard's caller, RBP at the entry), F the consumer 0xab57d0's frame (`u64[R]`). The consumer keeps its row in r15,
+/// its part in r13 and its context in rbx, and 0xaba900 and 0xac3580 leave them alone, so they sit at R-8, R-0x18
+/// and R-0x28. Nothing here writes guest memory.
+fn read_draw(memory: &Memory<'_>, image: u64, regs: &[u64; 16], identity: &Identity) -> Seen {
+    // A null base is no pointer: nothing is read at its offsets.
+    let q = |base: u64, offset: i64| base.checked_add_signed(offset).filter(|_| base != 0)
+        .and_then(|at| memory.u64(at, 0));
+    let d = |base: u64, offset: i64| base.checked_add_signed(offset).filter(|_| base != 0)
+        .and_then(|at| memory.read::<4>(at, 0)).map(u32::from_le_bytes);
+    let rva = |value: Option<u64>| value.and_then(|value| value.checked_sub(image));
+    let r = regs[5];
+    // The frame must be the issue chain's: the consumer's call of 0xaba900.
+    if rva(q(r, 8)) != Some(ROW_RETURN) { return Seen::Form(Form::Unclassified); }
+    let Some(f) = q(r, 0) else { return Seen::Form(Form::Unclassified) };
+    let consumer_return = rva(q(f, 8));
+    let slot = match SLOT_RETURNS.iter().find(|(ret, _)| Some(*ret) == consumer_return) {
+        Some(&(_, slot)) => slot,
+        None => return Seen::Form(match consumer_return {
+            Some(OPTIONAL_DRAWER_RETURN) => Form::OptionalDrawer,
+            Some(FADE_RETURN) => Form::FadeWalk,
+            _ => Form::Unclassified,
+        }),
+    };
+    let unread = Seen::Unread((slot == 0).then_some(Form::Slot0));
+    let Some(receipt) = (|| {
+        // The consumer's own copy of the slot (0xab57fc), its context twice, and the encoder and buffer under it.
+        if q(f, -0x730)? != u64::from(slot) { return None; }
+        let c = q(r, -0x28)?;
+        if q(f, -0x718)? != c { return None; }
+        let e = q(c, 0)?;
+        let cb = q(e, 0)?;
+        if e != identity.encoder || cb != identity.cb || cb != regs[7] { return None; }
+        // The row and its part (0xab5898, 0xab58a9), and the draw record the range comes from.
+        let row = q(r, -8)?;
+        let part = q(r, -0x18)?;
+        if q(row, 8)? != part { return None; }
+        let record = q(part, 0x20)?;
+        let draw_range = [d(record, 0x38)?, d(record, 0x3c)?];
+        let (technique, row_flags, encoder_flags, primitive) = (d(c, 0x138)?, d(row, 0x18)?, d(e, 8)?, d(e, 0x1a4)?);
+        // The packet: the up cursor at the entry. The guard's own modifier test says whether it writes one.
+        let up = q(cb, 0x10)?;
+        let emitted = regs[1] as u32 & 0xe000_0000 != 0;
+        if emitted {
+            // `alloc_dw`: the room is the distance to the down cursor, less the reserved dwords. Less than the five
+            // the packet needs and the grow callback runs: it can move the cursor and the storage. A down cursor
+            // below the up cursor is no state to judge.
+            let down = q(cb, 0x18)?;
+            let room = down.checked_sub(up)? >> 2;
+            if up == 0 || up & 3 != 0 || room.saturating_sub(u64::from(d(cb, 0x30)?)) < DRAW_DWORDS {
+                return Some(None);
+            }
+        }
+        Some(Some(DrawReceipt {
+            serial: 0, slot, packet: up, emitted, row, part, technique, row_flags, encoder_flags, primitive,
+            draw_range, root: None, index: None, stream: None, pair: None,
+        }))
+    })() else { return unread };
+    match receipt {
+        Some(receipt) => Seen::Draw(receipt),
+        None => Seen::Grew,
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -1624,6 +1869,317 @@ mod tests {
         assert_eq!(counters_in(&store, 7), Counters::default());
         with_shard_in(&store, 7, PRODUCER, true, |_| ran += 1);
         assert_eq!(ran, 1);
+    }
+
+    // ---- The draw receipts (the DrawIndexOffset guard) ----
+
+    /// R, the frame of 0x914360 (RBP at the guard entry); F, the consumer's frame; C, the consumer's context.
+    const DR: u64 = 0x2000;
+    const DF: u64 = 0x3000;
+    const DC: u64 = 0x4000;
+    const DROW: u64 = 0x5000;
+    const DPART: u64 = 0x5100;
+    const DREC: u64 = 0x5200;
+    const UP: u64 = 0x2100;
+    const MODIFIER: u32 = 0xe000_0000;
+    const SLOT_1: u64 = 0xa13041;
+
+    impl Fixture {
+        /// The title's stack and structs for one slot row, as `read_draw` reads them.
+        fn seed_draw(&self, consumer_return: u64, slot: u64) {
+            let w = |at: u64, value: u64| self.put(at, &value.to_le_bytes());
+            w(DR + 8, ROW_RETURN);
+            w(DR, DF);
+            w(DR - 8, DROW);
+            w(DR - 0x18, DPART);
+            w(DR - 0x28, DC);
+            w(DF + 8, consumer_return);
+            w(DF - 0x730, slot);
+            w(DF - 0x718, DC);
+            w(DC, ENCODER);
+            self.put32(DC + 0x138, 0xc);
+            w(DROW + 8, DPART);
+            self.put32(DROW + 0x18, 0x8);
+            w(DPART + 0x20, DREC);
+            self.put32(DREC + 0x38, 6);
+            self.put32(DREC + 0x3c, 36);
+            self.put32(ENCODER + 8, 0x4);
+            self.put32(ENCODER + 0x1a4, 4);
+        }
+
+        fn hit_regs(&mut self, regs: &[u64; 16]) {
+            let bytes = &self.bytes;
+            let reader = |address: u64, out: &mut [u8]| {
+                let start = usize::try_from(address).ok()?;
+                out.copy_from_slice(bytes.borrow().get(start..start.checked_add(out.len())?)?);
+                Some(())
+            };
+            draw_in(&mut self.shard, PRODUCER, regs, &Memory::fixture(&reader), 0);
+        }
+
+        fn draw_regs(modifier: u32) -> [u64; 16] {
+            let mut regs = [0; 16];
+            (regs[1], regs[2], regs[5], regs[6], regs[7]) = (u64::from(modifier), 36, DR, 6, CB);
+            regs
+        }
+
+        fn hit(&mut self, modifier: u32) { self.hit_regs(&Self::draw_regs(modifier)); }
+
+        fn pass(&self) -> &SpotPassCapture { &self.shard.open[&PRODUCER].capture }
+    }
+
+    fn drawing(consumer_return: u64, slot: u64) -> Fixture {
+        let mut f = Fixture::new();
+        f.start(SPOT, OWNER);
+        f.seed_draw(consumer_return, slot);
+        f
+    }
+
+    #[test]
+    fn spot_draw_return_constants_are_the_spot_calls_plus_five() {
+        let ret = |call: Call| CALLS.iter().find(|(_, c)| *c == call).unwrap().0 + 5;
+        assert_eq!(SLOT_RETURNS, [(ret(Call::Slot(0)), 0), (ret(Call::Slot(1)), 1), (ret(Call::Slot(3)), 3)]);
+        assert_eq!(OPTIONAL_DRAWER_RETURN, ret(Call::OptionalDrawer));
+        assert_eq!(FADE_RETURN, ret(Call::Fade));
+        assert_eq!(FADE_RETURN, CLOSE);
+        assert_eq!(Refusal::SpotDrawUnread.name(), "spot_draw_unread");
+    }
+
+    #[test]
+    fn spot_draw_receipt_reads_every_field() {
+        let mut f = drawing(SLOT_1, 1);
+        f.hit(MODIFIER);
+        let pass = f.pass();
+        assert_eq!(pass.refusals, []);
+        assert_eq!(pass.forms(), FormCounts::default());
+        let [draw] = pass.draws() else { panic!("{:?}", pass.draws()) };
+        assert_eq!((draw.slot, draw.packet, draw.emitted), (1, UP, true));
+        assert_eq!((draw.row, draw.part), (DROW, DPART));
+        assert_eq!((draw.technique, draw.row_flags, draw.encoder_flags, draw.primitive), (0xc, 8, 4, 4));
+        assert_eq!(draw.draw_range, [6, 36]);
+        // No proven read on this path: left for the consumer to mark Unreadable.
+        assert_eq!((draw.root, draw.index, draw.stream, draw.pair), (None, None, None, None));
+        assert_ne!(draw.serial, 0);
+        assert_eq!(pass.receipt_at(UP), Some(draw));
+        // The address must equal the packet's, not lie inside its five dwords.
+        assert_eq!((pass.receipt_at(UP + 4), pass.receipt_at(UP - 4), pass.receipt_at(0)), (None, None, None));
+        assert_eq!(pass.mapping(), 0);
+        assert_eq!(pass.wireframe_override(), None);
+    }
+
+    #[test]
+    fn spot_draw_slots_zero_one_and_three_and_the_slot_word_check() {
+        for (ret, slot) in SLOT_RETURNS {
+            let mut f = drawing(ret, u64::from(slot));
+            f.hit(MODIFIER);
+            let pass = f.pass();
+            assert_eq!(pass.draws().iter().map(|d| d.slot).collect::<Vec<_>>(), [slot]);
+            assert_eq!(pass.forms().slot0, u32::from(slot == 0));
+            assert_eq!(pass.refusals, []);
+        }
+        // The consumer's own copy of the slot (F-0x730) must agree with the return.
+        for slot in [0, 3] {
+            let mut f = drawing(SLOT_1, slot);
+            f.hit(MODIFIER);
+            assert_eq!(f.pass().draws().len(), 0);
+            assert_eq!(f.pass().refusals, [Refusal::SpotDrawUnread]);
+        }
+    }
+
+    #[test]
+    fn spot_draw_without_a_written_packet_has_a_receipt_but_no_address() {
+        let mut f = drawing(SLOT_1, 1);
+        f.hit(0x1fff_ffff);
+        f.hit(0);
+        let pass = f.pass();
+        assert_eq!(pass.refusals, []);
+        assert_eq!(pass.draws().iter().map(|d| (d.emitted, d.packet)).collect::<Vec<_>>(), [(false, UP), (false, UP)]);
+        assert_eq!(pass.receipt_at(UP), None);
+        // The next draw writes at the cursor the dropped ones left: the join finds only that packet.
+        let mut f = drawing(SLOT_1, 1);
+        f.hit(0);
+        f.hit(MODIFIER);
+        let pass = f.pass();
+        assert_eq!(pass.draws().len(), 2);
+        assert_eq!(pass.receipt_at(UP).map(|d| d.serial), Some(pass.draws()[1].serial));
+        // The guard tests the three top bits of the modifier, each alone.
+        for bit in [0x2000_0000, 0x4000_0000, 0x8000_0000] {
+            let mut f = drawing(SLOT_1, 1);
+            f.hit(bit);
+            assert!(f.pass().draws()[0].emitted, "{bit:#x}");
+        }
+    }
+
+    #[test]
+    fn spot_draw_that_needs_the_buffer_to_grow_is_refused_with_no_receipt() {
+        // Room is the signed dword distance, less the reserved dwords; the packet is five.
+        for (down, reserved, grows) in [(UP + 20, 0, false), (UP + 16, 0, true), (UP + 24, 1, false), (UP + 20, 1, true),
+            // A down cursor below the up cursor is no state to judge.
+            (UP - 8, 0, true)]
+        {
+            let mut f = drawing(SLOT_1, 1);
+            f.put(CB + 0x18, &down.to_le_bytes());
+            f.put32(CB + 0x30, reserved);
+            f.hit(MODIFIER);
+            let pass = f.pass();
+            assert_eq!(pass.draws().len(), usize::from(!grows), "{down:#x} {reserved}");
+            assert_eq!(pass.refusals, if grows { vec![Refusal::SpotDrawUnread] } else { vec![] });
+        }
+        // A draw that writes nothing never grows the buffer.
+        let mut f = drawing(SLOT_1, 1);
+        f.put(CB + 0x18, &UP.to_le_bytes());
+        f.hit(0);
+        assert_eq!((f.pass().draws().len(), f.pass().refusals.len()), (1, 0));
+        // An unaligned or null cursor is no packet position.
+        for up in [0, UP + 2] {
+            let mut f = drawing(SLOT_1, 1);
+            f.put(CB + 0x10, &up.to_le_bytes());
+            f.hit(MODIFIER);
+            assert_eq!(f.pass().draws().len(), 0, "{up:#x}");
+            assert_eq!(f.pass().refusals, [Refusal::SpotDrawUnread], "{up:#x}");
+        }
+    }
+
+    #[test]
+    fn spot_draw_refuses_when_a_read_fails_or_a_cross_check_differs() {
+        let bad = 0xffff_0000u64;
+        let cases: [(&str, Box<dyn Fn(&Fixture)>); 10] = [
+            ("context copy", Box::new(|f| f.put(DF - 0x718, &(DC + 8).to_le_bytes()))),
+            ("context unread", Box::new(|f| f.put(DR - 0x28, &bad.to_le_bytes()))),
+            ("encoder", Box::new(|f| f.put(DC, &(ENCODER + 8).to_le_bytes()))),
+            ("buffer", Box::new(|f| f.put(ENCODER, &(CB + 8).to_le_bytes()))),
+            ("part", Box::new(|f| f.put(DROW + 8, &(DPART + 8).to_le_bytes()))),
+            ("row unread", Box::new(|f| f.put(DR - 8, &bad.to_le_bytes()))),
+            ("record unread", Box::new(|f| f.put(DPART + 0x20, &bad.to_le_bytes()))),
+            ("record null", Box::new(|f| f.put(DPART + 0x20, &0u64.to_le_bytes()))),
+            ("frame link", Box::new(|f| f.put(DR, &bad.to_le_bytes()))),
+            ("slot", Box::new(|f| f.put(DF - 0x730, &9u64.to_le_bytes()))),
+        ];
+        for (name, break_it) in cases {
+            let mut f = drawing(SLOT_1, 1);
+            break_it(&f);
+            f.hit(MODIFIER);
+            let pass = f.pass();
+            // A broken frame link is no slot form at all.
+            if name == "frame link" {
+                assert_eq!((pass.draws().len(), pass.forms().unclassified), (0, 1), "{name}");
+                assert_eq!(pass.refusals, [], "{name}");
+            } else {
+                assert_eq!(pass.draws().len(), 0, "{name}");
+                assert_eq!(pass.refusals, [Refusal::SpotDrawUnread], "{name}");
+            }
+        }
+        // The buffer register must be the encoder's buffer.
+        let mut f = drawing(SLOT_1, 1);
+        let mut regs = Fixture::draw_regs(MODIFIER);
+        regs[7] = CB + 8;
+        f.hit_regs(&regs);
+        assert_eq!(f.pass().draws().len(), 0);
+        assert_eq!(f.pass().refusals, [Refusal::SpotDrawUnread]);
+        // A slot-0 draw that cannot be read is still a slot-0 draw.
+        let mut f = drawing(0xa1302a, 0);
+        f.put(DROW + 8, &0u64.to_le_bytes());
+        f.hit(MODIFIER);
+        assert_eq!((f.pass().draws().len(), f.pass().forms().slot0), (0, 1));
+    }
+
+    #[test]
+    fn spot_draw_forms_are_counted_and_only_the_slot_forms_get_receipts() {
+        let mut f = drawing(OPTIONAL_DRAWER_RETURN, 0);
+        f.hit(MODIFIER);
+        f.seed_draw(FADE_RETURN, 0);
+        f.hit(MODIFIER);
+        f.hit(MODIFIER);
+        f.seed_draw(0xa130a1, 0);
+        f.hit(MODIFIER);
+        // A frame that is not the consumer's call of the row issue function.
+        f.seed_draw(SLOT_1, 1);
+        f.put(DR + 8, &0x914500u64.to_le_bytes());
+        f.hit(MODIFIER);
+        // An unreadable frame chain.
+        f.put(DR + 8, &ROW_RETURN.to_le_bytes());
+        f.put(DR, &0xffff_0000u64.to_le_bytes());
+        f.hit(MODIFIER);
+        let pass = f.pass();
+        assert_eq!(pass.forms(), FormCounts { slot0: 0, fade_walks: 2, optional_drawers: 1, indirect_multi: 0, unclassified: 3 });
+        assert_eq!(pass.draws().len(), 0);
+        // None of them refuses the pass: a consumer reads the counts.
+        assert_eq!(pass.refusals, []);
+        // The indirect multi form is counted by its own call site.
+        let mut counts = pass.forms();
+        counts.add(Form::IndirectMulti);
+        assert_eq!(counts.indirect_multi, 1);
+        counts.slot0 = u32::MAX;
+        counts.add(Form::Slot0);
+        assert_eq!(counts.slot0, u32::MAX);
+    }
+
+    #[test]
+    fn spot_draw_keeps_sixty_four_receipts_and_refuses_the_next() {
+        let mut f = drawing(SLOT_1, 1);
+        for i in 0..MAX_SPOT_DRAWS as u64 {
+            f.put(CB + 0x10, &(UP + 20 * i).to_le_bytes());
+            f.hit(MODIFIER);
+        }
+        assert_eq!(f.pass().draws().len(), MAX_SPOT_DRAWS);
+        assert_eq!(f.pass().refusals, []);
+        let serials: Vec<u64> = f.pass().draws().iter().map(|d| d.serial).collect();
+        assert!(serials.windows(2).all(|pair| pair[0] < pair[1]));
+        f.put(CB + 0x10, &(UP + 20 * MAX_SPOT_DRAWS as u64).to_le_bytes());
+        f.hit(MODIFIER);
+        assert_eq!(f.pass().draws().len(), MAX_SPOT_DRAWS);
+        assert_eq!(f.pass().refusals, [Refusal::SpotCaptureCapacity]);
+        assert_eq!(f.pass().receipt_at(UP + 20 * (MAX_SPOT_DRAWS as u64 - 1)).map(|d| d.serial), serials.last().copied());
+        assert_eq!(f.pass().receipt_at(UP + 20 * MAX_SPOT_DRAWS as u64), None);
+    }
+
+    #[test]
+    fn spot_draw_outside_a_pass_or_under_another_mapping() {
+        // No open pass for the producer: nothing changes and nothing is read.
+        let mut f = Fixture::new();
+        f.seed_draw(SLOT_1, 1);
+        f.hit(MODIFIER);
+        assert!(f.shard.open.is_empty() && f.shard.closed.is_empty());
+        // The pass was bound under another mapping generation: the pass is refused, as the other hooks refuse it.
+        let mut f = drawing(SLOT_1, 1);
+        f.shard.open.get_mut(&PRODUCER).unwrap().capture.identity.mapping = 5;
+        f.hit(MODIFIER);
+        assert_eq!(f.pass().refusals, [Refusal::SpotIdentityUnread]);
+        // Off: the epoch gate and the lock-free open test come first, with no store read.
+        assert!(open_producer(0).is_none());
+    }
+
+    #[test]
+    fn spot_draw_refusal_keeps_the_pass_out_of_the_window_list_and_seals_it_with_its_name() {
+        let mut f = Fixture::new();
+        f.start(SPOT, OWNER);
+        f.shard.open.get_mut(&PRODUCER).unwrap().bind_cursor = Some(0x1000);
+        f.seed_draw(SLOT_1, 1);
+        f.put(CB + 0x18, &(UP + 16).to_le_bytes());
+        f.hit(MODIFIER);
+        f.viewport(true);
+        f.colours(true);
+        f.depth(Some(true));
+        f.clear(&[0x1700, 0x1720], 0, OWNER);
+        f.finish(true, true);
+        assert_eq!(f.capture().refusals, [Refusal::SpotDrawUnread]);
+        assert!(f.shard.windows.is_empty());
+        // The same pass with a readable draw: a window, the draw's receipt and the wireframe flag after the seal.
+        let mut g = Fixture::new();
+        g.start(SPOT, OWNER);
+        g.shard.open.get_mut(&PRODUCER).unwrap().bind_cursor = Some(0x1000);
+        g.seed_draw(SLOT_1, 1);
+        g.hit(MODIFIER);
+        g.viewport(true);
+        g.colours(true);
+        g.depth(Some(true));
+        g.clear(&[0x1700, 0x1720], 0, OWNER);
+        g.finish(true, true);
+        assert_eq!(g.capture().refusals, []);
+        assert_eq!(g.shard.windows.len(), 1);
+        assert_eq!(g.capture().draws().len(), 1);
+        assert_eq!(g.capture().receipt_at(UP).map(|d| d.slot), Some(1));
+        assert_eq!(g.capture().wireframe_override(), Some(true));
     }
 
     #[test]

@@ -763,6 +763,8 @@ pub(in crate::gpu::native_pass) fn arm(epoch: u64, capture: bool, counters: bool
     if capture { super::indirect::arm_counts(epoch); }
     super::streams::arm(if capture { epoch } else { 0 });
     let spot = super::super::requested_at_boot() && super::super::packet::spot::enabled(epoch);
+    // The Spot capture reads the title's draw call through the E1 guard hook, on its own gate bit.
+    super::super::draw_sites::spot_gate(epoch, spot);
     let mut disabled_mask = [0; DISABLED_WORDS];
     for (index, site) in registry.physical.iter().enumerate() {
         let read = site.registration.is_some() || capture && site.regular()
@@ -799,6 +801,7 @@ fn registration_gate() -> u32 {
 
 pub(in crate::gpu::native_pass) fn end(epoch: u64) {
     super::proof::end(epoch);
+    super::super::draw_sites::spot_off(epoch);
     let _ = EPOCH.compare_exchange(epoch, 0, Ordering::AcqRel, Ordering::Relaxed);
     if let Some(registry) = registry() {
         let tag = (epoch as u32) << FLAGS;
@@ -813,6 +816,7 @@ pub(in crate::gpu::native_pass) fn end(epoch: u64) {
 pub(in crate::gpu::native_pass) fn stop() {
     super::cull::stop();
     super::proof::stop();
+    super::super::draw_sites::spot_stop();
     EPOCH.store(0, Ordering::Release);
     if let Some(registry) = registry() {
         for site in &registry.physical {

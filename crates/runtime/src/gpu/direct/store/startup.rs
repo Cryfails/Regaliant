@@ -5,15 +5,15 @@ use super::super::part::Refusal;
 use super::super::plan::{self, Lowered, StageInput};
 use super::recipe::{self, RecipeRow};
 use super::tool::{self, Folder, ReloadError};
-use super::vulkan::{self, Headers, Identity};
-use super::{Binding, Family, Manifest, NativeTag, NativeTags, PreparedObjects, StageRecord, checksum, independent_path, words_hash};
-use crate::gpu::native_pass::direct::store_id::{StoreId, recorded_shader_control};
+use super::vulkan::{self, Headers, Identity, Modules};
+use super::{Binding, Family, Manifest, NativeTag, PreparedObjects, PsFacts, StageRecord, checksum, independent_path, words_hash};
+use crate::gpu::native_pass::direct::store_id::{MrtClass, MrtClasses, StoreId, recorded_shader_control};
 use crate::gpu::native_pass::direct::device::Device;
 use crate::gpu::native_pass::direct::shaders::{GraphicsShaders, Interface, Spirv};
 use crate::gpu::{shaders::{self, Prepared}, vk as runtime_vk};
 use rdna::translate::Spec;
 use ash::vk;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -129,8 +129,6 @@ struct Ready {
     handle: u16,
     prepared: PreparedObjects,
     headers: Headers,
-    vs_id: u64,
-    ps_id: Option<u64>,
     vs_key: StageKey,
     ps_key: Option<StageKey>,
     vs_spec: Spec,
@@ -141,7 +139,6 @@ struct Ready {
     vs_recipe: RecipeRange,
     ps_recipe: Option<RecipeRange>,
     ps_shader_control: Option<u32>,
-    store_ids: NativeTags,
 }
 
 #[derive(Clone, Copy)]
@@ -188,6 +185,7 @@ pub(in crate::gpu::native_pass) struct SavedStagePlan<'a> {
 pub(in crate::gpu::native_pass) struct SavedPlan<'a> {
     pub vertex: SavedStagePlan<'a>,
     pub pixel: Option<(SavedStagePlan<'a>, u32)>,
+    pub ps_facts: Option<PsFacts>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -248,6 +246,7 @@ pub(in crate::gpu) struct NativeStore {
     recipes: Vec<RecipeRow>,
     /// The pure lowering of each handle's recipes, by handle. A refusal keeps its name.
     lowered: Vec<Result<Lowered, Refusal>>,
+    mrt_classes: Vec<MrtClasses>,
     misses: AtomicU64,
 }
 
@@ -288,90 +287,73 @@ impl NativeStore {
             false => Manifest::default(),
         };
         let folder = Folder::new(&paths.store, identity)?;
-        let rows = || initial.pairs.iter().chain(&misses.pairs)
-            .flat_map(|(&family, rows)| rows.iter().map(move |row| (family, row)));
-        let mut tried = BTreeSet::new();
-        let mut unavailable = BTreeSet::new();
-        let mut refusals = BTreeMap::new();
-        for (family, row) in rows() {
-            if !tried.contains(&row.id) {
-                if self.programs.len() >= MAX_PROGRAMS {
-                    unavailable.insert(row.id);
-                    continue;
-                }
-                let Ok(program) = tool::read_program(&paths.input, row) else {
-                    unavailable.insert(row.id);
-                    continue;
-                };
-                tried.insert(row.id);
-                unavailable.remove(&row.id);
-                let ps_shader_control = match &program.ps {
-                    Some(ps) => match recorded_shader_control(&ps.header) {
-                        Some(word) => Some(word),
-                        None => {
-                            refusals.insert(row.id, Poison::ShaderControl);
-                            *missing += 1;
-                            continue;
-                        }
-                    },
-                    None => None,
-                };
-                let headers = Headers::new(c, &program);
-                let attempt = tool::attempt(&folder, row.id, headers, |b| b.validate(&program), |binaries| {
-                    vulkan::load(c, d, &program, headers, &binaries.vs, binaries.fs.as_deref())
-                });
-                match attempt.result {
-                    Ok((objects, recipes)) => {
-                        let vs_spec = program.vs.key_spec()?;
-                        let ps_spec = program.ps.as_ref().map(StageRecord::key_spec).transpose()?;
-                        let vs_key = StageKey::record(&program.vs, &vs_spec);
-                        let ps_key = program.ps.as_ref().zip(ps_spec.as_ref()).map(|(p, spec)| StageKey::record(p, spec));
-                        let prepared = objects.keep();
-                        self.by_layout.insert(prepared.set_layout, row.id);
-                        // The existing 512-program load bound fits in a u16.
-                        let handle = self.handles.len() as u16;
-                        let vs_recipe = RecipeRange::append(&mut self.recipes, recipes.vs);
-                        let ps_recipe = recipes.fs.map(|rows| RecipeRange::append(&mut self.recipes, rows));
-                        let lowered = lower_loaded(&self.recipes, StageSource {
-                            range: Some(vs_recipe), spec: &vs_spec, write_bits: program.vs.write_bits.as_deref(), code_hash: vs_key.code_hash,
-                        }, program.ps.as_ref().zip(ps_spec.as_ref()).zip(ps_key).zip(ps_shader_control).map(|(((record, spec), key), word)| {
-                            (StageSource { range: ps_recipe, spec, write_bits: record.write_bits.as_deref(), code_hash: key.code_hash }, word)
-                        }), program.ps.is_some());
-                        self.handles.push(row.id);
-                        self.lowered.push(lowered);
-                        self.programs.insert(row.id, Ready {
-                            handle, prepared, headers, vs_id: row.vs, ps_id: row.ps, vs_key, ps_key, vs_spec, ps_spec,
-                            bindings: program.bindings, store_ids: program.store_ids,
-                            vs_write_bits: program.vs.write_bits, ps_write_bits: program.ps.and_then(|stage| stage.write_bits),
-                            vs_recipe, ps_recipe, ps_shader_control,
-                        });
-                    }
-                    Err(ReloadError::Version) => {
-                        *incompatible += 1;
-                        refusals.insert(row.id, Poison::BinaryVersion);
-                        crate::warn!("{}", version_warning(row.id, folder.older_version(row.id, program.ps.is_some())));
-                    }
-                    Err(ReloadError::Incompatible) => *incompatible += 1,
-                    Err(error) => {
-                        *missing += 1;
-                        if matches!(error, ReloadError::Missing)
-                            || matches!(error, ReloadError::Failed(ref reason) if reason.starts_with("recipe_"))
-                        {
-                            refusals.insert(row.id, Poison::MissingRecipe);
-                        }
-                    }
-                }
-            }
-            if let Some(ready) = self.programs.get(&row.id) {
-                if (ready.vs_id, ready.ps_id) == (row.vs, row.ps) {
-                    let id = PairKey { family, vs: ready.vs_key, ps: ready.ps_key, push: ready.prepared.push };
-                    self.families.insert(id, row.id);
-                }
+        let mut by_capture = BTreeMap::<u64, Vec<_>>::new();
+        for (&family, rows) in initial.pairs.iter().chain(&misses.pairs) {
+            for row in rows {
+                by_capture.entry(row.id).or_default().push((family, row));
             }
         }
-        *missing += unavailable.len() as u64;
-        for (_, row) in rows() {
-            self.index_row(row, refusals.get(&row.id).copied());
+        let mut indexes = BTreeMap::new();
+        let mut attempted = BTreeMap::new();
+        for (captured, mut rows) in by_capture {
+            let raw = match super::Program::read(&paths.input, captured) {
+                Ok(raw) => raw,
+                Err(_) => {
+                    *missing += 1;
+                    for (_, row) in rows { self.index_row(row, Err(Poison::Unavailable)); }
+                    continue;
+                }
+            };
+            rows.retain(|&(_, row)| {
+                let valid = tool::validate_row(&raw, row).is_ok();
+                if !valid { self.index_row(row, Err(Poison::Annotation)); }
+                valid
+            });
+            if rows.is_empty() { continue; }
+            let program = match tool::canonical_program(raw) {
+                Ok(program) => program,
+                Err(_) => {
+                    *missing += 1;
+                    for (_, row) in rows { self.index_row(row, Err(Poison::Annotation)); }
+                    continue;
+                }
+            };
+            let id = program.id();
+            let index = indexes.entry(id).or_insert_with(|| {
+                folder.modules(id, &[captured], program.ps.is_some())
+                    .map_err(|error| load_refusal(error, captured, incompatible, missing))
+            });
+            // An earlier alias can lack binaries while this one names an older envelope.
+            if matches!(index, Err(Poison::MissingRecipe)) && id != captured {
+                let found = folder.older_version(captured, program.ps.is_some());
+                if found != "unknown" {
+                    *missing -= 1;
+                    *index = Err(load_refusal(ReloadError::Version(found), captured, incompatible, missing));
+                }
+            }
+            let candidate = match index {
+                Ok(index) if index.accepts(&program) => match attempted.entry(id) {
+                    std::collections::btree_map::Entry::Occupied(entry) => *entry.get(),
+                    std::collections::btree_map::Entry::Vacant(entry) => *entry.insert(
+                        self.load_record(c, d, &folder, captured, id, &program, index.modules, incompatible, missing)?),
+                },
+                Ok(_) => Err(Poison::Annotation),
+                Err(reason) => Err(*reason),
+            };
+            let candidate = candidate.and_then(|ready| {
+                let loaded = &self.programs[&ready];
+                let write_bits = (program.vs.write_bits.as_ref(), program.ps.as_ref().and_then(|ps| ps.write_bits.as_ref()));
+                (write_bits == (loaded.vs_write_bits.as_ref(), loaded.ps_write_bits.as_ref()))
+                    .then_some(ready).ok_or(Poison::RecipeDiffers)
+            });
+            for (family, row) in rows {
+                if let Ok(id) = candidate {
+                    let ready = &self.programs[&id];
+                    let key = PairKey { family, vs: ready.vs_key, ps: ready.ps_key, push: ready.prepared.push };
+                    self.families.insert(key, id);
+                }
+                self.index_row(row, candidate);
+            }
         }
         for (&id, result) in &self.by_store_id {
             if let Err(reason) = result {
@@ -381,22 +363,79 @@ impl NativeStore {
         Ok(())
     }
 
-    fn index_row(&mut self, row: &super::PairRow, refused: Option<Poison>) {
-        let programs = &self.programs;
-        let arena = &self.recipes;
-        let ready = programs.get(&row.id);
-        for &tag in &row.store_ids {
-            if let NativeTag::Id(id) = tag {
-                let candidate = match ready {
-                    Some(pair) if (pair.vs_id, pair.ps_id) == (row.vs, row.ps) && pair.store_ids.contains(&tag) => Ok(row.id),
-                    Some(_) => Err(Poison::Annotation),
-                    None => Err(refused.unwrap_or(Poison::Unavailable)),
+    fn load_record(
+        &mut self, c: &runtime_vk::Ctx, d: &Device, folder: &Folder, captured: u64, id: u64,
+        program: &super::Program, modules: Modules, incompatible: &mut u64, missing: &mut u64,
+    ) -> Result<Result<u64, Poison>, String> {
+        if self.programs.len() >= MAX_PROGRAMS {
+            *missing += 1;
+            return Ok(Err(Poison::Unavailable));
+        }
+        let ps_shader_control = match &program.ps {
+            Some(ps) => match recorded_shader_control(&ps.header) {
+                Some(word) => Some(word),
+                None => {
+                    *missing += 1;
+                    return Ok(Err(Poison::ShaderControl));
+                }
+            },
+            None => None,
+        };
+        let headers = Headers::new(c, program, modules);
+        let vs_spec = program.vs.key_spec()?;
+        let ps_spec = program.ps.as_ref().map(StageRecord::key_spec).transpose()?;
+        let mut mrt_classes = [None; 8];
+        if let Some((spec, (_, facts))) = ps_spec.as_ref().zip(modules.fs) {
+            for (slot, class) in mrt_classes.iter_mut().enumerate() {
+                if facts.mrt_mask & (1 << slot) == 0 { continue; }
+                let Some(emitted) = MrtClass::from_export(spec.mrt[slot].export_format) else {
+                    *missing += 1;
+                    return Ok(Err(Poison::ObjectsDiffer));
                 };
-                index_store_id(&mut self.by_store_id, id, candidate, |a, b| {
-                    equivalent(&programs[&a], &programs[&b], arena)
-                });
+                *class = Some(emitted);
             }
         }
+        let attempt = tool::attempt(folder, id, headers, |b| b.validate(program), |binaries| {
+            vulkan::load(c, d, program, headers, &binaries.vs, binaries.fs.as_deref())
+        });
+        let (objects, recipes) = match attempt.result {
+            Ok(loaded) => loaded,
+            Err(error) => return Ok(Err(load_refusal(error, captured, incompatible, missing))),
+        };
+        let vs_key = StageKey::record(&program.vs, &vs_spec);
+        let ps_key = program.ps.as_ref().zip(ps_spec.as_ref()).map(|(stage, spec)| StageKey::record(stage, spec));
+        let prepared = objects.keep();
+        let handle = self.handles.len() as u16;
+        let vs_recipe = RecipeRange::append(&mut self.recipes, recipes.vs);
+        let ps_recipe = recipes.fs.map(|rows| RecipeRange::append(&mut self.recipes, rows));
+        let lowered = lower_loaded(&self.recipes, StageSource {
+            range: Some(vs_recipe), spec: &vs_spec, write_bits: program.vs.write_bits.as_deref(), code_hash: vs_key.code_hash,
+        }, program.ps.as_ref().zip(ps_spec.as_ref()).zip(ps_key).zip(ps_shader_control).map(|(((record, spec), key), word)| {
+            (StageSource { range: ps_recipe, spec, write_bits: record.write_bits.as_deref(), code_hash: key.code_hash }, word)
+        }), program.ps.is_some());
+        self.by_layout.insert(prepared.set_layout, id);
+        self.handles.push(id);
+        self.lowered.push(lowered);
+        self.mrt_classes.push(mrt_classes);
+        self.programs.insert(id, Ready {
+            handle, prepared, headers, vs_key, ps_key, vs_spec, ps_spec,
+            bindings: program.bindings.clone(), vs_write_bits: program.vs.write_bits.clone(),
+            ps_write_bits: program.ps.as_ref().and_then(|stage| stage.write_bits.clone()),
+            vs_recipe, ps_recipe, ps_shader_control,
+        });
+        Ok(Ok(id))
+    }
+
+    fn index_row(&mut self, row: &super::PairRow, candidate: Result<u64, Poison>) {
+        for id in row.store_ids.iter().filter_map(|tag| tag.formed()) {
+            index_store_id(&mut self.by_store_id, id, candidate, |a, b| {
+                equivalent(&self.programs[&a], &self.programs[&b], &self.recipes)
+            });
+        }
+    }
+
+    pub(in crate::gpu::native_pass) fn mrt_classes(&self, handle: u16) -> Option<&MrtClasses> {
+        self.mrt_classes.get(usize::from(handle))
     }
 
     pub(in crate::gpu) fn lookup_pair(&self, id: u64) -> Option<PreparedObjects> {
@@ -440,7 +479,7 @@ impl NativeStore {
             }, ready.ps_shader_control?)),
             None => None,
         };
-        Some(SavedPlan { vertex, pixel })
+        Some(SavedPlan { vertex, pixel, ps_facts: ready.headers.fs.map(|fs| fs.ps_facts) })
     }
 
     pub(in crate::gpu::native_pass::direct) fn cached(
@@ -472,8 +511,34 @@ impl NativeStore {
     }
 }
 
+fn load_refusal(error: ReloadError, captured: u64, incompatible: &mut u64, missing: &mut u64) -> Poison {
+    match error {
+        ReloadError::Version(found) => {
+            *incompatible += 1;
+            crate::warn!("{}", version_warning(captured, found));
+            Poison::BinaryVersion
+        }
+        ReloadError::Incompatible => {
+            *incompatible += 1;
+            Poison::Unavailable
+        }
+        ReloadError::Missing => {
+            *missing += 1;
+            Poison::MissingRecipe
+        }
+        ReloadError::Failed(reason) if reason.starts_with("recipe_") => {
+            *missing += 1;
+            Poison::MissingRecipe
+        }
+        _ => {
+            *missing += 1;
+            Poison::Unavailable
+        }
+    }
+}
+
 /// The warning for a pair whose binary was refused by version: names the envelope found.
-fn version_warning(id: u64, found: &str) -> String {
+pub(super) fn version_warning(id: u64, found: &str) -> String {
     format!("A7 STORE_VERSION prog={id:016x} found={found} expected={}", super::binary_magic_name())
 }
 
@@ -559,7 +624,8 @@ impl Device {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gpu::native_pass::direct::store_id::{HeaderInputs, RegisteredStage, Unformed, VertexInputs};
+    use crate::gpu::native_pass::direct::store_id::{HeaderInputs, RegisteredStage, VertexInputs};
+    use std::collections::BTreeSet;
     use std::num::NonZeroU64;
 
     fn id(location: u8) -> StoreId {
@@ -568,7 +634,7 @@ mod tests {
             ps_shader_control: None,
             inputs: HeaderInputs::Vertex(VertexInputs { wave64: true, instance_location: Some(location) }),
         };
-        StoreId::new(vs, None, None, None, Err(Unformed::EarlyOk)).unwrap()
+        StoreId::new(vs, None).unwrap()
     }
 
     #[test]
@@ -619,16 +685,16 @@ mod tests {
                 let mut store = NativeStore::default();
                 let program = super::super::tests::sample();
                 let store_id = id(0);
-                let tag = NativeTags::from([NativeTag::Id(store_id)]);
+                let tag = super::super::NativeTags::from([NativeTag::Id(store_id)]);
                 let spec = program.vs.key_spec().unwrap();
                 let vs_key = StageKey::record(&program.vs, &spec);
                 let headers = Headers { vs: super::super::BinaryHeader {
-                    stage: 1, next_stage: 0, spirv_hash: 1, bindings_hash: 2, subgroup_size: 0,
+                    stage: 1, next_stage: 0, spirv_hash: 1, bindings_hash: 2, subgroup_size: 0, ps_facts: PsFacts::default(),
                 }, fs: None };
                 let ready = |vs_recipe, ps_shader_control| Ready {
-                    handle: 0, headers, vs_id: program.vs.id(), ps_id: None, vs_key, ps_key: None,
+                    handle: 0, headers, vs_key, ps_key: None,
                     vs_spec: spec.clone(), ps_spec: None, bindings: Vec::new(),
-                    vs_write_bits: Some(Vec::new()), ps_write_bits: None, store_ids: tag.clone(),
+                    vs_write_bits: Some(Vec::new()), ps_write_bits: None,
                     vs_recipe, ps_recipe: None, ps_shader_control,
                     prepared: PreparedObjects {
                         shaders: GraphicsShaders { vertex: vk::ShaderEXT::null(), geometry: vk::ShaderEXT::null(), fragment: vk::ShaderEXT::null() },
@@ -655,7 +721,14 @@ mod tests {
                 }
                 if reverse { rows.reverse(); }
                 for row in &rows {
-                    store.index_row(row, (row.id == 2 && poisoned == Poison::MissingRecipe).then_some(Poison::MissingRecipe));
+                    let candidate = if row.vs != program.vs.id() {
+                        Err(Poison::Annotation)
+                    } else if row.id == 2 && poisoned == Poison::MissingRecipe {
+                        Err(Poison::MissingRecipe)
+                    } else {
+                        Ok(row.id)
+                    };
+                    store.index_row(row, candidate);
                 }
                 assert_eq!(store.by_store_id[&store_id], Err(poisoned));
                 assert!(store.lookup_store_id(&store_id).is_none());
@@ -665,12 +738,12 @@ mod tests {
 
     #[test]
     fn the_version_warning_names_the_envelope_found() {
-        assert_eq!(version_warning(7, "DSA7B002"), "A7 STORE_VERSION prog=0000000000000007 found=DSA7B002 expected=DSA7B004");
-        assert_eq!(version_warning(7, "DSA7B003"), "A7 STORE_VERSION prog=0000000000000007 found=DSA7B003 expected=DSA7B004");
-        assert_eq!(super::super::binary_magic_name(), "DSA7B004");
+        assert_eq!(version_warning(7, "DSA7B002"), "A7 STORE_VERSION prog=0000000000000007 found=DSA7B002 expected=DSA7B005");
+        assert_eq!(version_warning(7, "DSA7B003"), "A7 STORE_VERSION prog=0000000000000007 found=DSA7B003 expected=DSA7B005");
+        assert_eq!(super::super::binary_magic_name(), "DSA7B005");
         // The name comes from the file itself.
         let dir = super::super::tests::Temp::new();
-        for (magic, name) in [(b"DSA7B002", "DSA7B002"), (b"DSA7B003", "DSA7B003"), (b"DSA7B004", "unknown"), (b"garbage!", "unknown")] {
+        for (magic, name) in [(b"DSA7B002", "DSA7B002"), (b"DSA7B003", "DSA7B003"), (b"DSA7B004", "DSA7B004"), (b"DSA7B005", "unknown"), (b"garbage!", "unknown")] {
             let path = dir.0.join("file.bin");
             std::fs::write(&path, [&magic[..], &[0u8; 8]].concat()).unwrap();
             assert_eq!(super::super::older_magic(&path), name);

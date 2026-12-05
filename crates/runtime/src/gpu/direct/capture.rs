@@ -1,7 +1,7 @@
 //! Bounded capture of the input to ahead-of-time shader objects.
 
 use super::bindings::ResourceWriteBits;
-use super::store_id::{Fnv, PresetWrites, StoreId, RegisteredStage, Unformed, alpha_to_mask_reset, captured_early_ok, content_hash, native_early_ok, recorded_shader_control};
+use super::store_id::{Fnv, StoreId, RegisteredStage, Unformed, content_hash, recorded_shader_control};
 use super::store::{
     Counts, Family, Manifest, NativeTag, NativeTags, PairRow, Program, StageRecord, MAX_CODE_WORDS, MAX_HEADER_BYTES,
     atomic_write, checksum, child, independent_path, normalize_header, words_hash,
@@ -994,19 +994,13 @@ struct PairKey {
     vs: StageKey,
     ps: Option<StageKey>,
     push: bool,
-    color_count: Option<u8>,
-    /// The selected preset's write marks. Two presets for one pair are two keys.
-    writes: Option<PresetWrites>,
 }
 
 impl PairKey {
     fn hash(self) -> usize {
         let vs = combine_hash(family_hash(self.family) as u64, stage_seed(self.vs));
         let stages = combine_hash(vs, self.ps.map_or(0, stage_seed));
-        let color = self.color_count.map_or(0, |n| u64::from(n) + 1);
-        // None adds no bits, so a key without marks hashes as it did before they existed.
-        let writes = self.writes.map_or(0, |w| 1 + u64::from(w.z_write) + 2 * u64::from(w.s_write));
-        mix(combine_hash(stages, u64::from(self.push) | (color << 1) | (writes << 8)))
+        combine_hash(stages, u64::from(self.push)) as usize
     }
 }
 
@@ -1038,31 +1032,6 @@ pub(in crate::gpu) struct DrawPair(&'static RetainedPair);
 struct Sample {
     pair: DrawPair,
     draws: u64,
-    early_ok: EarlyOkObservations,
-}
-
-/// Old-core register snapshot, used only to check the native answer.
-#[derive(Clone, Copy)]
-pub(in crate::gpu) struct EarlyOkWitness {
-    pub shader_control: u32,
-    pub z_write: bool,
-    pub s_write: bool,
-    pub early_auto: bool,
-}
-
-#[derive(Default)]
-struct EarlyOkObservations {
-    first_control: Option<u32>,
-    control_changed: bool,
-    states: u8,
-}
-
-impl EarlyOkObservations {
-    fn see(&mut self, witness: EarlyOkWitness) {
-        self.control_changed |= *self.first_control.get_or_insert(witness.shader_control) != witness.shader_control;
-        let state = u8::from(witness.z_write) | (u8::from(witness.s_write) << 1) | (u8::from(witness.early_auto) << 2);
-        self.states |= 1 << state;
-    }
 }
 
 impl Capture {
@@ -1151,11 +1120,8 @@ struct CaptureState {
     state: &'static Capture,
     family: Family,
     shard: usize,
-    color_count: Option<u8>,
     outcome: Result<(), DropReason>,
     origin: u8,
-    early_ok: Option<EarlyOkWitness>,
-    writes: Option<PresetWrites>,
 }
 
 pub(crate) fn configure(existing: impl FnOnce() -> PathBuf, default_store: impl FnOnce() -> PathBuf, miss_input: Option<&Path>) -> Result<(), String> {
@@ -1329,31 +1295,17 @@ fn thread_shard(state: &Capture) -> Option<usize> {
 }
 
 impl CaptureScope {
-    pub(in crate::gpu) fn for_draw(at: u64, regs: &impl crate::gpu::shaders::RegRead) -> Option<Self> {
-        use crate::gpu::native_pass::packet;
-        let ((section, draw_index), color_count, preset) = packet::current_capture_origin(at)?;
+    pub(in crate::gpu) fn for_draw(at: u64) -> Option<Self> {
+        let ((section, draw_index), _, _) = crate::gpu::native_pass::packet::current_capture_origin(at)?;
         let flight = Capture::enter()?;
         if flight.0.misses_only { return None; }
         let shard = thread_shard(flight.0)?;
-        let witness = crate::gpu::shaders::early_ok_witness(regs);
-        // The one place that supplies the preset: the walk's own 32 preset bytes, if it read them.
-        let writes = scope_writes(preset.as_ref());
-        Some(Self::open_with(flight, shard, Family(section, draw_index), color_count, Some(witness), writes))
+        Some(Self::open(flight, shard, Family(section, draw_index)))
     }
 
-    fn open(
-        flight: Flight, shard: usize, family: Family, color_count: Option<u8>, early_ok: Option<EarlyOkWitness>,
-    ) -> Self {
-        Self::open_with(flight, shard, family, color_count, early_ok, None)
-    }
-
-    fn open_with(
-        flight: Flight, shard: usize, family: Family, color_count: Option<u8>, early_ok: Option<EarlyOkWitness>,
-        writes: Option<PresetWrites>,
-    ) -> Self {
+    fn open(flight: Flight, shard: usize, family: Family) -> Self {
         let packet = CaptureState {
-            state: flight.0, family, shard, color_count, outcome: Err(DropReason::Unreadable),
-            origin: NOT_ACCEPTED, early_ok, writes,
+            state: flight.0, family, shard, outcome: Err(DropReason::Unreadable), origin: NOT_ACCEPTED,
         };
         Self { previous: CAPTURE_SCOPE.with(|slot| slot.replace(Some(packet))), flight }
     }
@@ -1372,33 +1324,13 @@ impl Drop for CaptureScope {
     }
 }
 
-/// The write marks of a walk's preset bytes: None for no preset or an unmapped selector.
-fn scope_writes(preset: Option<&[u8; 32]>) -> Option<PresetWrites> {
-    preset.and_then(PresetWrites::from_preset)
-}
-
-fn record(
-    shard: &mut Shard, family: Family, pair: DrawPair, color_count: Option<u8>, early_ok: Option<EarlyOkWitness>,
-) -> Result<(), DropReason> {
-    record_with(shard, family, pair, color_count, early_ok, None)
-}
-
-fn record_with(
-    shard: &mut Shard, family: Family, pair: DrawPair, color_count: Option<u8>, early_ok: Option<EarlyOkWitness>,
-    writes: Option<PresetWrites>,
-) -> Result<(), DropReason> {
+fn record(shard: &mut Shard, family: Family, pair: DrawPair) -> Result<(), DropReason> {
     let stages = pair.0;
-    let ps = stages.ps.as_ref();
     let key = PairKey {
-        family, vs: stages.vs.key(), ps: ps.map(StageSample::key), push: stages.push, color_count: ps.and(color_count),
-        // Marks matter only to a pixel stage's early_ok.
-        writes: ps.and(writes),
+        family, vs: stages.vs.key(), ps: stages.ps.as_ref().map(StageSample::key), push: stages.push,
     };
     let at = slot(&shard.pairs, key, key.hash(), &shard.pairs_probe)?;
-    let (_, sample) = shard.pairs[at].get_or_insert((key, Sample { pair, draws: 0, early_ok: EarlyOkObservations::default() }));
-    if let Some(witness) = ps.and(early_ok) {
-        sample.early_ok.see(witness);
-    }
+    let (_, sample) = shard.pairs[at].get_or_insert((key, Sample { pair, draws: 0 }));
     sample.draws += 1;
     Ok(())
 }
@@ -1431,7 +1363,7 @@ fn accepted(pair: Result<DrawPair, DropReason>, origin: u8) {
         let state = packet.state;
         let shard = unsafe { &mut *state.shards[packet.shard].get() };
         packet.outcome = match pair {
-            Ok(pair) => record_with(shard, packet.family, pair, packet.color_count, packet.early_ok, packet.writes),
+            Ok(pair) => record(shard, packet.family, pair),
             Err(reason) => {
                 packet.origin = origin;
                 Err(reason)
@@ -1458,7 +1390,7 @@ pub(super) fn miss(family: Family, vs: &Prepared, ps: Option<&Prepared>, push: b
     let Some(id) = thread_shard(flight.0) else { return };
     let shard = unsafe { &mut *flight.0.shards[id].get() };
     let outcome = flight.0.retain(vs, ps, push)
-        .and_then(|pair| record(shard, family, pair, None, None));
+        .and_then(|pair| record(shard, family, pair));
     if !shard.record_counts(family, outcome, RETAIN) {
         flight.0.overflow.store(true, Relaxed);
     }
@@ -1504,7 +1436,7 @@ fn code_words(insts: &[rdna::Inst], code_hash: u64) -> Option<Vec<u32>> {
 }
 
 fn program(
-    state: &Capture, key: &PairKey, sample: &Sample, preset_writes: Option<PresetWrites>,
+    state: &Capture, key: &PairKey, sample: &Sample,
 ) -> Result<Program, DropReason> {
     let stage = |p: &StageSample| {
         let h = state.resolve_header(p.header)?;
@@ -1527,6 +1459,7 @@ fn program(
             code_hash: p.hash,
             spec: spec.to_words(),
             spirv_hash: words_hash(&crate::gpu::exec::module_code_for_objects(&p.tr.out.spirv)),
+            original_modules: Vec::new(),
             write_bits: Some(p.tr.plan.resources.iter().map(|resource| ResourceWriteBits {
                 written: resource.written,
                 global: match resource.kind {
@@ -1546,19 +1479,13 @@ fn program(
     let (flags, sgpr_pc, bindings) = crate::gpu::exec::draw::a7_layout(&stages.vs.tr, stages.ps.as_ref().map(|s| s.tr.as_ref()), key.push);
     let store_id = native_vs.and_then(|vs| {
         let pixel = ps.as_ref().map(|(_, native)| *native).transpose()?;
-        let early_ok = match pixel.zip(ps.as_ref()).zip(stages.ps.as_ref()) {
-            Some(((registered, (saved, _)), shader)) => {
-                let dsc = registered.ps_shader_control.ok_or(Unformed::PixelHeader)?;
-                if recorded_shader_control(&saved.header) != Some(dsc) { return Err(Unformed::PixelHeader); }
-                let value = captured_early_ok(&shader.instructions, dsc, preset_writes, crate::gpu::tune::early_auto())?;
-                // The binary was selected by the old core. Its specialization
-                // can only refuse the independently formed shader store id.
-                if value != shader.tr.spec.early_ok { return Err(Unformed::EarlyOkWitnessDiffers); }
-                Ok(value)
+        if let Some((registered, (saved, _))) = pixel.zip(ps.as_ref()) {
+            let dsc = registered.ps_shader_control.ok_or(Unformed::PixelHeader)?;
+            if recorded_shader_control(&saved.header) != Some(dsc) {
+                return Err(Unformed::PixelHeader);
             }
-            None => Err(Unformed::EarlyOk),
-        };
-        StoreId::new(vs, pixel, key.color_count, None, early_ok)
+        }
+        StoreId::new(vs, pixel)
     });
     let store_ids = NativeTags::from([NativeTag::from(store_id)]);
     Ok(Program { vs, ps: ps.map(|(record, _)| record), push: key.push, sgpr_pc, flags, bindings, store_ids })
@@ -1609,60 +1536,6 @@ impl ResourceWriteCheck {
     }
 }
 
-#[derive(Default)]
-struct EarlyOkCheck {
-    programs: usize,
-    formed: usize,
-    failed: usize,
-    equal: usize,
-    different: usize,
-    shader_control_witness_differs: usize,
-}
-
-impl EarlyOkCheck {
-    fn observe(&mut self, program: &Program, sample: &Sample) {
-        let Some((saved, shader)) = program.ps.as_ref().zip(sample.pair.0.ps.as_ref()) else { return };
-        let observations = &sample.early_ok;
-        let Some(old_control) = observations.first_control else { return };
-        let observed = observations.states.count_ones() as usize;
-        self.programs += observed;
-        let (Some(dsc), Ok(a2m)) = (recorded_shader_control(&saved.header), alpha_to_mask_reset()) else {
-            self.failed += observed;
-            return;
-        };
-        if observations.control_changed || old_control != dsc {
-            self.shader_control_witness_differs += 1;
-        }
-
-        // One comparison for each distinct depth/stencil/early_auto state of this pixel program.
-        for bits in 0..8 {
-            if observations.states & (1 << bits) == 0 {
-                continue;
-            }
-            match native_early_ok(dsc, a2m, bits & 1 != 0, bits & 2 != 0, bits & 4 != 0) {
-                Ok(value) => {
-                    self.formed += 1;
-                    let same = value == shader.tr.spec.early_ok;
-                    self.equal += usize::from(same);
-                    self.different += usize::from(!same);
-                }
-                Err(_) => self.failed += 1,
-            }
-        }
-    }
-
-    fn log(&self) {
-        crate::info!(
-            "A7 EARLY_OK label=early_ok,class_a flags=old_core programs={} formed={} equal={} different={} failed={}",
-            self.programs, self.formed, self.equal, self.different, self.failed,
-        );
-        crate::info!(
-            r#"A7 EARLY_OK_CHECK label="header field 7, KILL_ENABLE, approved (RPERF-G220, G223)" shader_control_witness_differs={}"#,
-            self.shader_control_witness_differs,
-        );
-    }
-}
-
 fn drain(state: &Capture) -> Result<(), String> {
     let result = drain_manifest(state);
     with_diagnostics(|d| {
@@ -1681,7 +1554,6 @@ fn drain_manifest(state: &Capture) -> Result<(), String> {
     };
     let mut output: BTreeMap<(Family, u64), (Program, u64, DrawPair)> = BTreeMap::new();
     let mut write_check = ResourceWriteCheck::default();
-    let mut early_ok_check = EarlyOkCheck::default();
     let mut shard_pairs_max = 0;
     let mut shard_full = 0;
     let mut shard_pairs_probe = 0;
@@ -1711,8 +1583,7 @@ fn drain_manifest(state: &Capture) -> Result<(), String> {
         shard_pairs_probe = shard_pairs_probe.max(shard.pairs_probe.max.load(Relaxed));
         shard_counts_probe = shard_counts_probe.max(shard.counts_probe.max.load(Relaxed));
         for (key, sample) in shard.pairs.iter().flatten() {
-            // The key carries the selected preset's write marks (None without a preset).
-            let program = match program(state, key, sample, key.writes) {
+            let program = match program(state, key, sample) {
                 Ok(program) => program,
                 Err(reason) => {
                     let counts = manifest.counts.get_mut(&key.family).unwrap();
@@ -1721,7 +1592,6 @@ fn drain_manifest(state: &Capture) -> Result<(), String> {
                     continue;
                 }
             };
-            early_ok_check.observe(&program, sample);
             match output.entry((key.family, program.id())) {
                 std::collections::btree_map::Entry::Vacant(entry) => {
                     entry.insert((program, sample.draws, sample.pair));
@@ -1786,7 +1656,6 @@ fn drain_manifest(state: &Capture) -> Result<(), String> {
         state.headers.index.finds.full.load(Relaxed),
     ));
     crate::info!("{}", write_check.line());
-    early_ok_check.log();
     manifest.write(&state.path, state.misses_only)
 }
 
@@ -2066,7 +1935,7 @@ mod tests {
             let missing = prepare_registered(unregistered);
             assert_eq!(state.retain(&missing, None, false).err(), Some(DropReason::Missing));
             assert!(state.associations.used() < state.associations.cells.len());
-            let _packet = CaptureScope::open(Capture::enter_state(state).unwrap(), 0, FAMILY, Some(0), None);
+            let _packet = CaptureScope::open(Capture::enter_state(state).unwrap(), 0, FAMILY);
             assert!(accepted_full(&missing, None, false).is_none());
         });
         drain(state).unwrap();
@@ -2572,7 +2441,7 @@ mod tests {
     }
 
     fn full_indexed_draw(state: &'static Capture, stage: &Prepared) -> DrawPair {
-        let _packet = CaptureScope::open(Capture::enter_state(state).unwrap(), 0, FAMILY, Some(0), None);
+        let _packet = CaptureScope::open(Capture::enter_state(state).unwrap(), 0, FAMILY);
         accepted_full(stage, None, false).expect("full indexed draw retained")
     }
 
@@ -2592,7 +2461,7 @@ mod tests {
         let pair = full_indexed_draw(state, &stage);
         let repeat = Repeat::new(Selection::UNKNOWN, 0, 2, vk::Buffer::null(), 0, Some(pair));
         {
-            let _packet = CaptureScope::open(Capture::enter_state(state).unwrap(), 0, FAMILY, Some(0), None);
+            let _packet = CaptureScope::open(Capture::enter_state(state).unwrap(), 0, FAMILY);
             repeat.capture_emitted(true);
         }
         drain(state).unwrap();
@@ -2608,7 +2477,7 @@ mod tests {
         let card = CardArgs { record: 0x2000, indexed: true, count: 1, stride: 20, count_addr: 0, index_count: 9 };
         let args = DrawArgs::card_single(true, card, Some((0x3000, 2)), Some(2));
         {
-            let _packet = CaptureScope::open(Capture::enter_state(state).unwrap(), 0, FAMILY, Some(0), None);
+            let _packet = CaptureScope::open(Capture::enter_state(state).unwrap(), 0, FAMILY);
             repeat.capture_emitted(args.a7);
         }
         drain(state).unwrap();
@@ -2621,7 +2490,7 @@ mod tests {
         let (state, stage) = fixture(&temp.0);
         let pair = full_indexed_draw(state, &stage);
         {
-            let _packet = CaptureScope::open(Capture::enter_state(state).unwrap(), 0, FAMILY, Some(0), None);
+            let _packet = CaptureScope::open(Capture::enter_state(state).unwrap(), 0, FAMILY);
             DrawRun::append_fixture(pair);
         }
         drain(state).unwrap();
@@ -2676,7 +2545,7 @@ mod tests {
         assert_eq!(state.retain(&stage, None, true).err(), Some(DropReason::Cap));
         {
             let shard = unsafe { &mut *state.shards[0].get() };
-            assert_eq!(record(shard, Family(FAMILY.0, FAMILY.1 + 1), pair, None, None), Err(DropReason::Cap));
+            assert_eq!(record(shard, Family(FAMILY.0, FAMILY.1 + 1), pair), Err(DropReason::Cap));
         }
         let missing = (stage.addr + 0x100, 2);
         let insts = Arc::new(Local(stage.insts.0.clone()));
@@ -2749,7 +2618,7 @@ mod tests {
             let mut ps = prepared(ps_addr, vs.code_hash, insts, vs.tr.clone());
             ps.stage = rdna::translate::Stage::Fragment;
             state.insert_association(((ps_addr, registration), ps.code_hash)).unwrap();
-            let _packet = CaptureScope::open(Capture::enter_state(state).unwrap(), 0, FAMILY, Some(1), None);
+            let _packet = CaptureScope::open(Capture::enter_state(state).unwrap(), 0, FAMILY);
             assert!(accepted_full(&vs, Some(&ps), false).is_some());
         }
         let shard = unsafe { &*state.shards[0].get() };
@@ -2763,51 +2632,6 @@ mod tests {
     }
 
     #[test]
-    fn two_presets_for_one_pixel_pair_are_two_keys_and_none_adds_no_bits() {
-        let temp = super::super::store::tests::Temp::new();
-        let (state, vs) = fixture_with_limits(&temp.0, 16, PAIRS);
-        let ps_addr = vs.addr + 0x100;
-        let insts = Arc::new(Local(vs.insts.0.clone()));
-        let insts = state.bind_decode(ps_addr, vs.code_hash, stamp(2), &insts).unwrap();
-        let mut ps = prepared(ps_addr, vs.code_hash, insts, vs.tr.clone());
-        ps.stage = rdna::translate::Stage::Fragment;
-        state.insert_association(((ps_addr, 2), ps.code_hash)).unwrap();
-        let none = PresetWrites { z_write: false, s_write: false };
-        let depth = PresetWrites { z_write: true, ..none };
-        let draw = |pair: Option<&Prepared>, writes| {
-            let _scope = CaptureScope::open_with(Capture::enter_state(state).unwrap(), 0, FAMILY, Some(0), None, writes);
-            assert!(accepted_full(&vs, pair, false).is_some());
-        };
-        let keys = || {
-            let shard = unsafe { &*state.shards[0].get() };
-            shard.pairs.iter().flatten().map(|(key, sample)| (*key, sample.draws)).collect::<Vec<_>>()
-        };
-        draw(Some(&ps), Some(none));
-        draw(Some(&ps), Some(none));
-        assert_eq!(keys().len(), 1);
-        draw(Some(&ps), Some(depth));
-        draw(Some(&ps), None);
-        let mut pairs = keys();
-        pairs.sort_by_key(|(_, draws)| std::cmp::Reverse(*draws));
-        assert_eq!(pairs.len(), 3, "each preset reading is its own key");
-        assert_eq!(pairs[0].1, 2);
-        let hashes: std::collections::BTreeSet<_> = pairs.iter().map(|(key, _)| key.hash()).collect();
-        assert_eq!(hashes.len(), 3);
-        // A vertex-only pair never carries marks.
-        draw(None, Some(depth));
-        let vertex_only = keys().into_iter().find(|(key, _)| key.ps.is_none()).unwrap().0;
-        assert_eq!(vertex_only.writes, None);
-        // Without marks the key is the one the capture formed before they existed.
-        let mut bare = pairs[0].0;
-        bare.writes = None;
-        let before = mix(combine_hash(
-            combine_hash(combine_hash(family_hash(bare.family) as u64, stage_seed(bare.vs)), bare.ps.map_or(0, stage_seed)),
-            u64::from(bare.push) | (bare.color_count.map_or(0, |n| u64::from(n) + 1) << 1),
-        ));
-        assert_eq!(bare.hash(), before);
-    }
-
-    #[test]
     fn without_a_capture_scope_no_pair_key_is_built() {
         let temp = super::super::store::tests::Temp::new();
         let (state, stage) = fixture(&temp.0);
@@ -2817,57 +2641,6 @@ mod tests {
         accepted_reuse(true, None);
         let shard = unsafe { &*state.shards[0].get() };
         assert_eq!((shard.pairs.iter().flatten().count(), shard.counts.iter().flatten().count()), (0, 0));
-    }
-
-    #[test]
-    fn the_scope_marks_come_from_the_preset_bytes_by_one_rule() {
-        assert_eq!(scope_writes(None), None);
-        let mut bytes = [0u8; 32];
-        bytes[4..8].copy_from_slice(&7u32.to_le_bytes());
-        assert_eq!(scope_writes(Some(&bytes)), Some(PresetWrites { z_write: true, s_write: true }));
-        bytes[0xc] = 2;
-        assert_eq!(scope_writes(Some(&bytes)), None, "an unmapped selector forms no marks");
-    }
-
-    #[test]
-    fn bad_shader_control_observations_keep_the_capture_manifest() {
-        for copies in [0, 2] {
-            let temp = super::super::store::tests::Temp::new();
-            let (state, vs) = fixture(&temp.0);
-            let ps_addr = vs.addr + 0x100;
-            let insts = Arc::new(Local(vs.insts.0.clone()));
-            let insts = state.bind_decode(ps_addr, vs.code_hash, stamp(2), &insts).unwrap();
-            let code = code_words(&insts, vs.code_hash).unwrap();
-            let mut spec = vs.tr.spec.clone();
-            spec.stage = rdna::translate::Stage::Fragment;
-            let tr = crate::gpu::shaders::translate_code_unkept(&code, vs.code_hash, spec).unwrap();
-            let mut ps = prepared(ps_addr, vs.code_hash, insts, Arc::new(Local(Arc::new(tr))));
-            ps.stage = rdna::translate::Stage::Fragment;
-            let mut bytes = [0; MAX_HEADER_BYTES];
-            bytes[0x1b] = copies;
-            for pair in bytes[0x1e..0x1e + usize::from(copies) * 8].chunks_exact_mut(8) {
-                pair[..4].copy_from_slice(&0x203u32.to_le_bytes());
-            }
-            let len = 0x1e + usize::from(copies) * 8;
-            let header = Header { len, hash: checksum(&bytes[..len]), bytes, native: NativeWitness::new(Unformed::RegisteredBytes) };
-            assert!(state.insert_header((ps_addr, 2), || header).is_ok());
-            assert!(state.insert_association(((ps_addr, 2), ps.code_hash)).is_ok());
-            let witness = EarlyOkWitness { shader_control: 0, z_write: false, s_write: false, early_auto: true };
-            {
-                let _scope = CaptureScope::open(Capture::enter_state(state).unwrap(), 0, FAMILY, Some(0), Some(witness));
-                assert!(accepted_full(&vs, Some(&ps), false).is_some());
-            }
-            let shard = unsafe { &*state.shards[0].get() };
-            let (receipt, sample) = shard.pairs.iter().flatten().next().unwrap();
-            let mut check = EarlyOkCheck::default();
-            check.observe(&program(state, receipt, sample, None).unwrap(), sample);
-            assert_eq!((check.programs, check.formed, check.failed), (1, 0, 1));
-            drain(state).unwrap();
-            let manifest = Manifest::read(&temp.0).unwrap();
-            let rows = manifest.complete(FAMILY).unwrap();
-            assert_eq!(rows.len(), 1);
-            assert!(rows[0].ps.is_some());
-        }
     }
 
     #[test]

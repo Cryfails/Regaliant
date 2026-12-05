@@ -1,9 +1,10 @@
 //! Device-facing A7 operations. All shader creation happens outside recording.
 
-use super::{BinaryHeader, Program, MAX_BINARY_BYTES, bindings_hash, words_hash};
+use super::{BinaryHeader, Program, PsFacts, MAX_BINARY_BYTES, bindings_hash, words_hash};
 use super::recipe::{self, Recipes};
 use crate::gpu::native_pass::direct::device::Device;
 use crate::gpu::native_pass::direct::shaders::{GraphicsShaders, Interface};
+use crate::gpu::native_pass::direct::store_id::MrtClass;
 use crate::gpu::{exec, shaders, vk as runtime_vk};
 use ash::vk;
 use std::time::Instant;
@@ -171,21 +172,28 @@ pub(in crate::gpu::native_pass::direct) struct Headers {
     pub fs: Option<BinaryHeader>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Modules {
+    pub vs_hash: u64,
+    pub fs: Option<(u64, PsFacts)>,
+}
+
 impl Headers {
-    pub fn new(c: &runtime_vk::Ctx, program: &Program) -> Self {
+    pub fn new(c: &runtime_vk::Ctx, program: &Program, modules: Modules) -> Self {
         let hash = bindings_hash(program.flags, &program.bindings);
-        let header = |stage, next: StageFlags, spirv_hash| BinaryHeader {
+        let header = |stage, next: StageFlags, spirv_hash, ps_facts| BinaryHeader {
             stage: StageFlags::as_raw(stage),
             next_stage: next.as_raw(),
             spirv_hash,
+            ps_facts,
             bindings_hash: hash,
             subgroup_size: if c.wants_subgroup32(stage) { 32 } else { 0 },
         };
         let ps = program.ps.as_ref();
         let next = if ps.is_some() { StageFlags::FRAGMENT } else { StageFlags::empty() };
         Self {
-            vs: header(StageFlags::VERTEX, next, program.vs.spirv_hash),
-            fs: ps.map(|p| header(StageFlags::FRAGMENT, StageFlags::empty(), p.spirv_hash)),
+            vs: header(StageFlags::VERTEX, next, modules.vs_hash, PsFacts::default()),
+            fs: modules.fs.map(|(hash, facts)| header(StageFlags::FRAGMENT, StageFlags::empty(), hash, facts)),
         }
     }
 }
@@ -261,14 +269,23 @@ pub(in crate::gpu::native_pass::direct) struct Sources {
     pub fs: Option<Vec<u32>>,
     pub translate_us: u128,
     pub(super) recipes: Recipes,
+    pub(super) ps_facts: Option<PsFacts>,
 }
 
 pub(super) struct CheckedSources {
     pub hashes_match: bool,
+    pub input_hashes_match: bool,
     pub sources: Result<Sources, &'static str>,
 }
 
 impl Sources {
+    pub(super) fn modules(&self) -> Modules {
+        Modules {
+            vs_hash: words_hash(&self.vs),
+            fs: self.fs.as_deref().zip(self.ps_facts).map(|(words, facts)| (words_hash(words), facts)),
+        }
+    }
+
     pub(super) fn check(program: &Program) -> Result<CheckedSources, String> {
         let start = Instant::now();
         let translate = |p: &super::StageRecord| shaders::translate_code_unkept(&p.code, p.code_hash, p.key_spec()?);
@@ -278,9 +295,13 @@ impl Sources {
         let module = |t: &shaders::Translated| exec::module_code_for_objects(&t.out.spirv).into_owned();
         let vs_words = module(&vs);
         let fs_words = fs.as_ref().map(module);
+        let ps_facts = program.ps.as_ref().zip(fs.as_ref()).map(|(stage, t)| pixel_facts(stage, t)).transpose()?;
         let translate_us = start.elapsed().as_micros();
-        let hashes_match = words_hash(&vs_words) == program.vs.spirv_hash
-            && fs_words.as_deref().map(words_hash) == program.ps.as_ref().map(|p| p.spirv_hash);
+        let vs_hash = words_hash(&vs_words);
+        let fs_hash = fs_words.as_deref().map(words_hash);
+        let hashes_match = vs_hash == program.vs.spirv_hash && fs_hash == program.ps.as_ref().map(|p| p.spirv_hash);
+        let input_hashes_match = verify_original(&program.vs, vs_hash)?
+            && program.ps.as_ref().zip(fs_hash).map(|(stage, hash)| verify_original(stage, hash)).transpose()?.unwrap_or(true);
         let sources = (|| {
             if (flags, sgpr_pc, &bindings) != (program.flags, program.sgpr_pc, &program.bindings) {
                 return Err("translated layout differs from the capture");
@@ -289,9 +310,9 @@ impl Sources {
                 vs: recipe::project(&vs, &program.vs, &bindings)?,
                 fs: fs.as_ref().zip(program.ps.as_ref()).map(|(t, p)| recipe::project(t, p, &bindings)).transpose()?,
             };
-            Ok(Self { vs: vs_words, fs: fs_words, recipes, translate_us })
+            Ok(Self { vs: vs_words, fs: fs_words, recipes, translate_us, ps_facts })
         })();
-        Ok(CheckedSources { hashes_match, sources })
+        Ok(CheckedSources { hashes_match, input_hashes_match, sources })
     }
 
     pub fn create<'a>(
@@ -310,6 +331,69 @@ impl Sources {
             fs[2] = value;
         }
     }
+}
+
+fn verify_original(stage: &super::StageRecord, rebuilt_hash: u64) -> Result<bool, String> {
+    if stage.original_modules.is_empty() {
+        return Ok(stage.spirv_hash == rebuilt_hash);
+    }
+    for (original, saved) in &stage.original_modules {
+        let hash = if *original == stage.spec {
+            rebuilt_hash
+        } else {
+            let spec = rdna::translate::Spec::from_words(original).ok_or("invalid original shader spec")?;
+            let translated = shaders::translate_code_unkept(&stage.code, stage.code_hash, spec)?;
+            words_hash(&exec::module_code_for_objects(&translated.out.spirv))
+        };
+        if hash != *saved { return Ok(false); }
+    }
+    Ok(true)
+}
+
+fn pixel_facts(stage: &super::StageRecord, t: &shaders::Translated) -> Result<PsFacts, String> {
+    let mrt_mask = u8::try_from(t.out.mrt_mask).map_err(|_| "mrt_export_class_unknown")?;
+    for (slot, mrt) in t.spec.mrt.iter().enumerate() {
+        if mrt_mask & (1 << slot) != 0 && MrtClass::from_export(mrt.export_format).is_none() {
+            return Err(format!("mrt_export_class_unknown slot={slot} format={}", mrt.export_format));
+        }
+    }
+    let code = rdna::decode_program(&stage.code).map_err(|e| format!("pixel code: {e:?}"))?;
+    Ok(PsFacts {
+        writes_memory: rdna::translate::writes_memory(&code),
+        lod_atomics: lod_atomics(&t.out)?,
+        mrt_mask,
+    })
+}
+
+/// A declared LOD binding can survive translation without any sampling that updates it.
+fn lod_atomics(out: &rdna::translate::Output) -> Result<bool, String> {
+    use rdna::translate::BindingKind;
+    use rspirv::{dr::{self, Operand}, spirv::{Decoration, Op}};
+
+    let Some(binding) = out.bindings.iter().find(|b| b.kind == BindingKind::LodStats) else {
+        return Ok(false);
+    };
+    let module = dr::load_words(&out.spirv).map_err(|e| e.to_string())?;
+    let base = module.annotations.iter().find_map(|ins| match ins.operands.as_slice() {
+        [Operand::IdRef(id), Operand::Decoration(Decoration::Binding), Operand::LiteralBit32(n)]
+            if ins.class.opcode == Op::Decorate && *n == binding.binding => Some(*id),
+        _ => None,
+    }).ok_or("translated LOD binding has no SPIR-V variable")?;
+    let mut pointers = std::collections::BTreeSet::new();
+    for ins in module.functions.iter().flat_map(|f| f.blocks.iter()).flat_map(|b| &b.instructions) {
+        match ins.class.opcode {
+            Op::AccessChain if ins.operands.first() == Some(&Operand::IdRef(base)) => {
+                pointers.extend(ins.result_id);
+            }
+            Op::AtomicUMin | Op::AtomicIAdd => {
+                if matches!(ins.operands.first(), Some(Operand::IdRef(p)) if pointers.contains(p)) {
+                    return Ok(true);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(false)
 }
 
 pub(in crate::gpu::native_pass::direct) struct Binaries {
@@ -371,6 +455,40 @@ mod tests {
             uuid: [0xab; 16], binary_version: 27,
             vendor: 1, device: 2, driver_version: 3, driver_id: 4, driver_info: "driver".into(),
             pipeline_cache_uuid: [0; 16], max_reconvergence: false, nan_preserve: false, nan_preserve_widths: 0,
+        }
+    }
+
+    #[test]
+    fn pixel_memory_facts_distinguish_game_stores_from_emitted_lod_atomics() {
+        use rdna::translate::{ImageDim, NumClass, ResSpec};
+        let op = |table: rdna::tables::Table, name: &str| {
+            table.iter().find(|(_, n)| n.split('/').next() == Some(name)).unwrap().0 as u32
+        };
+        let sample = |name| [(0x3c << 26) | (op(rdna::tables::MIMG, name) << 18) | (0xf << 8) | (1 << 3), 4 << 8 | 2 << 21];
+        let mut stage = super::super::tests::sample().vs;
+        stage.spec = stage.spec.replacen("s1 v ", "s1 f ", 1);
+        let base = stage.key_spec().unwrap();
+        for (words, lod, writes, atomics) in [
+            (sample("image_sample_lz").to_vec(), true, false, true),
+            (sample("image_sample_lz").to_vec(), false, false, false),
+            (sample("image_sample_c").to_vec(), true, false, false),
+            (vec![0xe0702000, 0x80000100], false, true, false),
+        ] {
+            stage.code = words;
+            let game_store = writes;
+            stage.code.extend([0xf8000890, 0, 0xbf810000]);
+            stage.code_hash = shaders::hash_words(&stage.code);
+            let mut spec = base.clone();
+            spec.user_sgprs = if game_store { 4 } else { 12 };
+            spec.resources = if game_store {
+                vec![ResSpec::Buffer { format: 0, dst_sel: 0 }]
+            } else {
+                vec![ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false }, ResSpec::Sampler]
+            };
+            spec.lod_stats = lod;
+            let translated = shaders::translate_code_unkept(&stage.code, stage.code_hash, spec).unwrap();
+            assert_eq!(pixel_facts(&stage, &translated).unwrap(),
+                PsFacts { writes_memory: writes, lod_atomics: atomics, mrt_mask: 0 });
         }
     }
 

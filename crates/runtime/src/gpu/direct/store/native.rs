@@ -1,7 +1,7 @@
 //! Stable shader store id annotations for A7 records and manifests.
 
 use crate::gpu::native_pass::direct::store_id::{
-    HeaderInputs, MrtClass, StoreId, PixelInputs, RegisteredStage, Unformed, VertexInputs,
+    HeaderInputs, StoreId, PixelInputs, RegisteredStage, Unformed, VertexInputs,
 };
 use std::collections::BTreeSet;
 use std::fmt::{self, Write};
@@ -13,7 +13,10 @@ pub(super) const MAX_NATIVE_BYTES: usize = 128 * MAX_NATIVE_TAGS;
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(in crate::gpu::native_pass::direct) enum NativeTag {
     Id(StoreId),
+    // Keep old annotations distinct until the manifest and P003 record agree.
+    LegacyId(StoreId, Option<[u8; 8]>, Option<bool>),
     Unformed(Unformed),
+    LegacyUnformed(&'static str),
 }
 
 impl From<Result<StoreId, Unformed>> for NativeTag {
@@ -61,13 +64,6 @@ fn reason_name(reason: Unformed) -> &'static str {
         Unformed::RegisteredBytes => "registered_bytes",
         Unformed::VertexHeader => "vertex_header",
         Unformed::PixelHeader => "pixel_header",
-        Unformed::ColorCount => "color_count",
-        Unformed::MrtClass => "mrt_class",
-        Unformed::EarlyOk => "early_ok",
-        Unformed::EarlyOkPresetWrites => "early_ok_preset_writes",
-        Unformed::EarlyOkProgramExports => "early_ok_program_exports_differ",
-        Unformed::EarlyOkWitnessDiffers => "early_ok_witness_differs",
-        Unformed::ShaderControlWitnessDiffers => "shader_control_witness_differs",
         Unformed::CodeChanged => "code_changed",
         Unformed::CodeCapacity => "code_capacity",
     }
@@ -80,13 +76,6 @@ fn parse_reason(text: &str) -> Option<Unformed> {
         Unformed::RegisteredBytes,
         Unformed::VertexHeader,
         Unformed::PixelHeader,
-        Unformed::ColorCount,
-        Unformed::MrtClass,
-        Unformed::EarlyOk,
-        Unformed::EarlyOkPresetWrites,
-        Unformed::EarlyOkProgramExports,
-        Unformed::EarlyOkWitnessDiffers,
-        Unformed::ShaderControlWitnessDiffers,
         Unformed::CodeChanged,
         Unformed::CodeCapacity,
     ]
@@ -96,67 +85,70 @@ fn parse_reason(text: &str) -> Option<Unformed> {
 
 impl fmt::Display for NativeTag {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let id = match self {
+        let (id, legacy) = match self {
             Self::Unformed(reason) => return write!(f, "unformed:{}", reason_name(*reason)),
-            Self::Id(id) => id,
+            Self::LegacyUnformed(reason) => return write!(f, "unformed:{reason}"),
+            Self::Id(id) => (id, None),
+            Self::LegacyId(id, mrt, early) => (id, Some((mrt, early))),
         };
-        write!(
-            f,
-            "k1:{:016x}:{:016x}:{}:",
-            id.vs,
-            id.ps.map_or(0, NonZeroU64::get),
-            u8::from(id.spec.vertex.wave64)
-        )?;
+        let version = if legacy.is_some() { "k1" } else { "k2" };
+        write!(f, "{version}:{:016x}:{:016x}:{}:",
+            id.vs, id.ps.map_or(0, NonZeroU64::get), u8::from(id.spec.vertex.wave64))?;
         match id.spec.vertex.instance_location {
             Some(slot) => write!(f, "{slot}:")?,
             None => f.write_str("-:")?,
         }
         match id.spec.pixel {
             Some(ps) => write!(
-                f,
-                "{}.{:08x}.{:08x}.{}.{:x}.{:x}:",
-                u8::from(ps.wave64),
-                ps.input_addr,
-                ps.export_formats,
-                u8::from(ps.early_tests),
-                ps.depth_export_format,
-                ps.export_control
+                f, "{}.{:08x}.{:08x}.{}.{:x}.{:x}",
+                u8::from(ps.wave64), ps.input_addr, ps.export_formats, u8::from(ps.early_tests),
+                ps.depth_export_format, ps.export_control,
             )?,
-            None => f.write_str("-:")?,
+            None => f.write_char('-')?,
         }
-        if let Some(slots) = id.spec.mrt_class {
-            for slot in slots {
-                f.write_char(match slot {
-                    None => '-',
-                    Some(MrtClass::Float) => 'f',
-                    Some(MrtClass::Uint) => 'u',
-                    Some(MrtClass::Sint) => 'i',
-                })?;
+        if let Some((mrt, early)) = legacy {
+            f.write_char(':')?;
+            match mrt {
+                Some(slots) => for &slot in slots { f.write_char(char::from(slot))?; },
+                None => f.write_char('-')?,
             }
-        } else {
-            f.write_char('-')?;
+            f.write_str(match early { Some(true) => ":1", Some(false) => ":0", None => ":-" })?;
         }
-        write!(
-            f,
-            ":{}",
-            match id.spec.early_ok {
-                Some(true) => "1",
-                Some(false) => "0",
-                None => "-",
-            }
-        )
+        Ok(())
     }
 }
 
+const LEGACY_REASONS: &[&str] = &[
+    "color_count", "mrt_class", "early_ok", "early_ok_preset_writes",
+    "early_ok_program_exports_differ", "early_ok_witness_differs", "shader_control_witness_differs",
+];
+
 impl NativeTag {
+    pub(super) fn formed(self) -> Option<StoreId> {
+        match self {
+            Self::Id(id) | Self::LegacyId(id, ..) => Some(id),
+            _ => None,
+        }
+    }
+
+    pub(super) fn projected(self) -> Self {
+        match self {
+            Self::LegacyId(id, ..) => Self::Id(id),
+            other => other,
+        }
+    }
+
     fn parse(text: &str) -> Option<Self> {
         if let Some(reason) = text.strip_prefix("unformed:") {
-            return parse_reason(reason).map(Self::Unformed);
+            return parse_reason(reason).map(Self::Unformed)
+                .or_else(|| LEGACY_REASONS.iter().find(|&&name| name == reason).map(|&name| Self::LegacyUnformed(name)));
         }
         let mut fields = text.split(':');
-        if fields.next()? != "k1" {
-            return None;
-        }
+        let legacy = match fields.next()? {
+            "k2" => false,
+            "k1" => true,
+            _ => return None,
+        };
         let vs_hash = NonZeroU64::new(u64::from_str_radix(fields.next()?, 16).ok()?)?;
         let ps_hash = NonZeroU64::new(u64::from_str_radix(fields.next()?, 16).ok()?);
         let wave64 = bit(fields.next()?)?;
@@ -204,28 +196,24 @@ impl NativeTag {
             }
             _ => return None,
         };
-        let (color_count, mrt) = match fields.next()? {
-            "-" => (0, None),
-            classes if classes.len() == 8 => {
-                let mut slots = [None; 8];
-                for (slot, value) in slots.iter_mut().zip(classes.bytes()) {
-                    *slot = match value {
-                        b'-' => None,
-                        b'f' => Some(MrtClass::Float),
-                        b'u' => Some(MrtClass::Uint),
-                        b'i' => Some(MrtClass::Sint),
-                        _ => return None,
-                    };
-                }
-                (slots.iter().flatten().count() as u8, Some(slots))
-            }
-            _ => return None,
+        let id = StoreId::new(vs, ps).ok()?;
+        let tag = if legacy {
+            let mrt = match fields.next()? {
+                "-" => None,
+                classes if ps.is_some() && classes.len() == 8
+                    && classes.bytes().all(|c| matches!(c, b'-' | b'f' | b'u' | b'i'))
+                    && classes.bytes().any(|c| c != b'-') => Some(classes.as_bytes().try_into().ok()?),
+                _ => return None,
+            };
+            let early = match (ps, fields.next()?) {
+                (None, "-") => None,
+                (Some(_), value) => Some(bit(value)?),
+                _ => return None,
+            };
+            Self::LegacyId(id, mrt, early)
+        } else {
+            Self::Id(id)
         };
-        let early_ok = match fields.next()? {
-            "-" => None,
-            value => Some(bit(value)?),
-        };
-        let tag = Self::Id(StoreId::new(vs, ps, Some(color_count), mrt, early_ok.ok_or(Unformed::EarlyOk)).ok()?);
         (fields.next().is_none() && tag.to_string() == text).then_some(tag)
     }
 }

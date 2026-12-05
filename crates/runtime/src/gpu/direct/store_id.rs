@@ -94,13 +94,6 @@ pub(crate) enum Unformed {
     RegisteredBytes,
     VertexHeader,
     PixelHeader,
-    ColorCount,
-    MrtClass,
-    EarlyOk,
-    EarlyOkPresetWrites,
-    EarlyOkProgramExports,
-    EarlyOkWitnessDiffers,
-    ShaderControlWitnessDiffers,
     CodeChanged,
     CodeCapacity,
 }
@@ -204,7 +197,6 @@ fn word(bytes: &[u8], offset: usize) -> u32 {
 
 const DB_SHADER_CONTROL_PAIR: u32 = 0x203;
 const EXPORT_CONTROL_MASK: u32 = 0x187;
-const KILL_ENABLE: u32 = 0x40;
 
 fn unique_register(pairs: &[u8], id: u32) -> Option<u32> {
     let mut values = pairs.chunks_exact(8).filter(|p| word(p, 0) == id);
@@ -224,18 +216,18 @@ fn pixel_inputs(pairs: &[u8], depth: u32) -> Option<PixelInputs> {
     })
 }
 
-/// Read the CX pairs saved by Header::snapshot after the 0x40..0x5e prefix.
-pub(super) fn recorded_shader_control(header: &[u8]) -> Option<u32> {
+fn recorded_pairs(header: &[u8]) -> Option<&[u8]> {
     let count = usize::from(*header.get(0x1b)?);
-    unique_register(header.get(0x1e..0x1e + 8 * count)?, DB_SHADER_CONTROL_PAIR)
+    header.get(0x1e..0x1e + 8 * count)
 }
 
-/// The pixel object's own 0x203 pair supplies exports and KILL_ENABLE (RPERF-G220, G223).
-pub(in crate::gpu::native_pass) fn native_early_ok(
-    dsc: u32, a2m: bool, z_write: bool, s_write: bool, early_auto: bool,
-) -> Result<bool, Unformed> {
-    let may_kill = dsc & KILL_ENABLE != 0 || a2m;
-    Ok(early_auto && dsc & EXPORT_CONTROL_MASK == 0 && (!may_kill || !(z_write || s_write)))
+/// Read the CX pairs saved by Header::snapshot after the 0x40..0x5e prefix.
+pub(super) fn recorded_shader_control(header: &[u8]) -> Option<u32> {
+    unique_register(recorded_pairs(header)?, DB_SHADER_CONTROL_PAIR)
+}
+
+pub(super) fn recorded_pixel_inputs(header: &[u8]) -> Option<PixelInputs> {
+    pixel_inputs(recorded_pairs(header)?, recorded_shader_control(header)?)
 }
 
 /// Decoded effective write flags for the selected +911ab0 preset.
@@ -246,50 +238,11 @@ pub(in crate::gpu::native_pass) struct PresetWrites {
 }
 
 impl PresetWrites {
-    /// The marks of the 32 preset bytes, by the one rule capture, seal and claim share (the
-    /// claim's `part_writes`): `z_write = z_enable && z_write_bit`, `s_write = stencil_enable`.
+    /// The marks of the 32 preset bytes, by the claim's `part_writes` rule: `z_write = z_enable && z_write_bit`, `s_write = stencil_enable`.
     /// A selector with no mapping gives `None`; the stencil mask dwords are not read.
     pub(in crate::gpu::native_pass) fn from_preset(bytes: &[u8; 32]) -> Option<Self> {
         let preset = super::preset::decode_depth_stencil(bytes).ok()?;
         Some(Self { z_write: preset.z_enable && preset.z_write_bit, s_write: preset.stencil_enable })
-    }
-}
-
-/// Class P supplies MRTZ export presence from the retained shader instructions
-/// (the same bytes are in the P003 record). The approved object word must
-/// agree on export presence. KILL_ENABLE is supplied by that word.
-pub(super) fn captured_early_ok(
-    code: &[rdna::Inst], dsc: u32, writes: Option<PresetWrites>, early_auto: bool,
-) -> Result<bool, Unformed> {
-    let exports = code.iter().any(|i| i.enc == rdna::Enc::Exp && i.exp_target() == 8 && i.exp_en() != 0);
-    if exports != (dsc & EXPORT_CONTROL_MASK != 0) {
-        return Err(Unformed::EarlyOkProgramExports);
-    }
-    if !early_auto || exports { return Ok(false); }
-    let may_kill = dsc & KILL_ENABLE != 0 || alpha_to_mask_reset()?;
-    if !may_kill { return Ok(true); }
-    let writes = writes.ok_or(Unformed::EarlyOkPresetWrites)?;
-    Ok(!(writes.z_write || writes.s_write))
-}
-
-/// `captured_early_ok` for a seal: the registered 0x203 word and the preset's marks, without the
-/// code-export check (the content hash binds the code capture checked; an export is in the word).
-/// A word that can kill, or alpha to mask at reset, needs the marks: without them it is unformed.
-pub(super) fn sealed_early_ok(dsc: u32, writes: Option<PresetWrites>, early_auto: bool) -> Result<bool, Unformed> {
-    let a2m = alpha_to_mask_reset()?;
-    let (z_write, s_write) = match writes {
-        Some(writes) => (writes.z_write, writes.s_write),
-        None if dsc & KILL_ENABLE != 0 || a2m => return Err(Unformed::EarlyOkPresetWrites),
-        None => (false, false),
-    };
-    native_early_ok(dsc, a2m, z_write, s_write, early_auto)
-}
-
-pub(super) fn alpha_to_mask_reset() -> Result<bool, Unformed> {
-    use super::record::{DEFAULTS, DefaultSource, DefaultState};
-    match DEFAULTS[DefaultState::AlphaToCoverage as usize].source {
-        DefaultSource::ConsoleReset { value, .. } => Ok(value & 1 != 0),
-        _ => Err(Unformed::EarlyOk),
     }
 }
 
@@ -300,14 +253,31 @@ pub(crate) enum MrtClass {
     Sint,
 }
 
+impl MrtClass {
+    pub(super) fn from_export(format: u8) -> Option<Self> {
+        match format {
+            4..=6 => Some(Self::Float),
+            7 => Some(Self::Uint),
+            8 => Some(Self::Sint),
+            _ => None,
+        }
+    }
+
+    pub(super) fn spec_value(self) -> u8 {
+        match self { Self::Float => 0, Self::Uint => 2, Self::Sint => 1 }
+    }
+
+    pub(in crate::gpu::native_pass) fn name(self) -> &'static str {
+        match self { Self::Float => "float", Self::Uint => "uint", Self::Sint => "sint" }
+    }
+}
+
 pub(crate) type MrtClasses = [Option<MrtClass>; 8];
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct NativeSpec {
     pub(crate) vertex: VertexInputs,
     pub(crate) pixel: Option<PixelInputs>,
-    pub(crate) mrt_class: Option<MrtClasses>,
-    pub(crate) early_ok: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -318,46 +288,15 @@ pub(crate) struct StoreId {
 }
 
 impl StoreId {
-    /// None inputs are unreadable. R5 omits values the selected stages do
-    /// not consume. The pixel hash is encoded as zero only when absent.
-    pub(crate) fn new(
-        vs: RegisteredStage,
-        ps: Option<RegisteredStage>,
-        color_count: Option<u8>,
-        mrt_class: Option<MrtClasses>,
-        early_ok: Result<bool, Unformed>,
-    ) -> Result<Self, Unformed> {
+    pub(crate) fn new(vs: RegisteredStage, ps: Option<RegisteredStage>) -> Result<Self, Unformed> {
         let HeaderInputs::Vertex(vertex) = vs.inputs else {
             return Err(Unformed::VertexHeader);
         };
-        let (pixel, mrt_class, early_ok) = if let Some(ps) = ps {
-            let HeaderInputs::Pixel(pixel) = ps.inputs else {
-                return Err(Unformed::PixelHeader);
-            };
-            let early_ok = early_ok?;
-            let mrt = match color_count {
-                Some(0) => None,
-                Some(count @ 1..=8) => Some(
-                    mrt_class
-                        .filter(|slots| slots.iter().flatten().count() == usize::from(count))
-                        .ok_or(Unformed::MrtClass)?,
-                ),
-                _ => return Err(Unformed::ColorCount),
-            };
-            (Some(pixel), mrt, Some(early_ok))
-        } else {
-            (None, None, None)
-        };
-        Ok(Self {
-            vs: vs.content,
-            ps: ps.map(|stage| stage.content),
-            spec: NativeSpec {
-                vertex,
-                pixel,
-                mrt_class,
-                early_ok,
-            },
-        })
+        let pixel = ps.map(|ps| match ps.inputs {
+            HeaderInputs::Pixel(pixel) => Ok(pixel),
+            _ => Err(Unformed::PixelHeader),
+        }).transpose()?;
+        Ok(Self { vs: vs.content, ps: ps.map(|ps| ps.content), spec: NativeSpec { vertex, pixel } })
     }
 }
 
@@ -463,68 +402,6 @@ mod tests {
         assert_eq!(parse(&registers), None);
     }
 
-    #[test]
-    fn native_early_ok_matches_the_old_rule() {
-        const DB_SHADER_CONTROL: u32 = 0x2880c;
-        const DB_DEPTH_CONTROL: u32 = 0x28800;
-        const DB_STENCILREFMASK: u32 = 0x28430;
-        const DB_STENCILREFMASK_BF: u32 = 0x28434;
-        const DB_STENCIL_CONTROL: u32 = 0x2842c;
-        const DB_ALPHA_TO_MASK: u32 = 0x28b70;
-
-        // The old-core formula, with the host tune supplied by the fixture.
-        fn old_rule(ctx: &dyn Fn(u32) -> u32, early_auto: bool) -> bool {
-            let dsc = ctx(DB_SHADER_CONTROL);
-            let dctl = ctx(DB_DEPTH_CONTROL);
-            let z_write = dctl & 6 == 6;
-            let s_write = dctl & 1 != 0 && (ctx(DB_STENCILREFMASK) | ctx(DB_STENCILREFMASK_BF)) & 0x00FF_0000 != 0 && ctx(DB_STENCIL_CONTROL) & 0xFF_FFFF != 0;
-            let exports = dsc & (0x7 | 0x3 << 7) != 0;
-            let may_kill = dsc & (1 << 6) != 0 || ctx(DB_ALPHA_TO_MASK) & 1 != 0;
-            early_auto && !exports && (!may_kill || !(z_write || s_write))
-        }
-
-        for flags in 0..16u32 {
-            let dsc = ((flags & 1) << 6) | ((flags & 2) >> 1);
-            let a2m = flags & 4 != 0;
-            let writes = flags & 8 != 0;
-            for (z_write, s_write) in [(writes, false), (false, writes)] {
-                let ctx = |addr| match addr {
-                    DB_SHADER_CONTROL => dsc,
-                    DB_DEPTH_CONTROL => (if z_write { 6 } else { 0 }) | u32::from(s_write),
-                    DB_STENCILREFMASK_BF if s_write => 1 << 16,
-                    DB_STENCIL_CONTROL if s_write => 1,
-                    DB_ALPHA_TO_MASK => u32::from(a2m),
-                    _ => 0,
-                };
-                for early_auto in [false, true] {
-                    let actual = native_early_ok(dsc, a2m, z_write, s_write, early_auto);
-                    assert_eq!(actual, Ok(old_rule(&ctx, early_auto)));
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn capture_forms_only_when_the_program_and_required_preset_inputs_are_available() {
-        let code = rdna::decode_program(&[0xbf810000]).unwrap();
-        assert_eq!(captured_early_ok(&code, 0x10, None, true), Ok(true));
-        assert_eq!(captured_early_ok(&code, 0x50, None, true), Err(Unformed::EarlyOkPresetWrites));
-        let no_writes = PresetWrites { z_write: false, s_write: false };
-        let stencil = PresetWrites { s_write: true, ..no_writes };
-        assert_eq!(captured_early_ok(&code, 0x50, Some(no_writes), true), Ok(true));
-        assert_eq!(captured_early_ok(&code, 0x50, Some(stencil), true), Ok(false));
-        assert_eq!(captured_early_ok(&code, 0x50, None, false), Ok(false));
-        assert_eq!(captured_early_ok(&code, 0x11, None, true), Err(Unformed::EarlyOkProgramExports));
-        let vertex = RegisteredStage { content: NonZeroU64::new(1).unwrap(), ps_shader_control: None,
-            inputs: HeaderInputs::Vertex(VertexInputs { wave64: false, instance_location: None }) };
-        let pixel = RegisteredStage { content: NonZeroU64::new(2).unwrap(), ps_shader_control: Some(0x50),
-            inputs: HeaderInputs::Pixel(PixelInputs { wave64: false, input_addr: 0,
-                export_formats: 0, early_tests: false, depth_export_format: 0, export_control: 0 }) };
-        let form = |writes| StoreId::new(vertex, Some(pixel), Some(0), None, captured_early_ok(&code, 0x50, writes, true));
-        assert_eq!(form(Some(stencil)).unwrap().spec.early_ok, Some(false));
-        assert_eq!(form(None), Err(Unformed::EarlyOkPresetWrites));
-    }
-
     fn preset_bytes(depth_control: u32, stencil_control: u32) -> [u8; 32] {
         let mut bytes = [0; 32];
         bytes[4..8].copy_from_slice(&depth_control.to_le_bytes());
@@ -556,71 +433,4 @@ mod tests {
         assert_eq!(PresetWrites::from_preset(&preset_bytes(0x87, 2 << 12)), None);
     }
 
-    #[test]
-    fn a_kill_pixel_stage_forms_an_id_per_preset_and_refuses_without_one() {
-        let code = rdna::decode_program(&[0xbf810000]).unwrap();
-        let vertex = RegisteredStage { content: NonZeroU64::new(1).unwrap(), ps_shader_control: None,
-            inputs: HeaderInputs::Vertex(VertexInputs { wave64: false, instance_location: None }) };
-        let pixel = RegisteredStage { content: NonZeroU64::new(2).unwrap(), ps_shader_control: Some(0x50),
-            inputs: HeaderInputs::Pixel(PixelInputs { wave64: false, input_addr: 0,
-                export_formats: 0, early_tests: false, depth_export_format: 0, export_control: 0 }) };
-        let form = |writes| StoreId::new(vertex, Some(pixel), Some(0), None, captured_early_ok(&code, 0x50, writes, true));
-        let read_only = PresetWrites::from_preset(&preset_bytes(0, 0));
-        let depth_write = PresetWrites::from_preset(&preset_bytes(6, 0));
-        let (a, b) = (form(read_only).unwrap(), form(depth_write).unwrap());
-        assert_eq!((a.spec.early_ok, b.spec.early_ok), (Some(true), Some(false)));
-        assert_ne!(a, b, "two presets for one pair are two ids");
-        assert_eq!(form(None), Err(Unformed::EarlyOkPresetWrites));
-    }
-
-    #[test]
-    fn r5_omits_only_unconsumed_values() {
-        let vs = RegisteredStage {
-            content: NonZeroU64::new(11).unwrap(),
-            ps_shader_control: None,
-            inputs: HeaderInputs::Vertex(VertexInputs {
-                wave64: true,
-                instance_location: Some(0),
-            }),
-        };
-        let ps = RegisteredStage {
-            content: NonZeroU64::new(22).unwrap(),
-            ps_shader_control: Some(0),
-            inputs: HeaderInputs::Pixel(PixelInputs {
-                wave64: false,
-                input_addr: 1,
-                export_formats: 1,
-                early_tests: false,
-                depth_export_format: 0,
-                export_control: 0,
-            }),
-        };
-        let mut classes = [None; 8];
-        classes[2] = Some(MrtClass::Float);
-        let null = StoreId::new(vs, None, Some(0), None, Err(Unformed::EarlyOk)).unwrap();
-        assert_eq!(null.spec.mrt_class, None);
-        assert_eq!(null.spec.early_ok, None);
-        assert_eq!(
-            null,
-            StoreId::new(vs, None, None, Some(classes), Ok(true)).unwrap()
-        );
-        let depth = StoreId::new(vs, Some(ps), Some(0), Some(classes), Ok(false)).unwrap();
-        assert_eq!(depth.spec.mrt_class, None);
-        assert_eq!(depth.spec.early_ok, Some(false));
-        assert_eq!(
-            StoreId::new(vs, Some(ps), Some(0), None, Err(Unformed::EarlyOk)),
-            Err(Unformed::EarlyOk)
-        );
-        assert_eq!(
-            StoreId::new(vs, Some(ps), Some(1), None, Ok(false)),
-            Err(Unformed::MrtClass)
-        );
-        assert_eq!(
-            StoreId::new(vs, Some(ps), Some(1), Some(classes), Ok(true))
-                .unwrap()
-                .spec
-                .mrt_class,
-            Some(classes)
-        );
-    }
 }

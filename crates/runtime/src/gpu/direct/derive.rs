@@ -57,8 +57,6 @@ pub struct PixelSpec {
     pub input_address: u32,
     pub color_exports: [u8; COLOR_SLOTS],
     pub early_tests: EarlyTests,
-    pub mrt_class: Option<[u8; COLOR_SLOTS]>,
-    pub early_ok: bool,
 }
 
 fn stage_hash(stage: Stage, field: &'static str) -> Result<u64, NotOwned> {
@@ -72,7 +70,7 @@ fn stage_hash(stage: Stage, field: &'static str) -> Result<u64, NotOwned> {
     Ok(hash)
 }
 
-fn program_shape(material: &MaterialRun, colors: u8, instance_location: u32) -> Result<ProgramShape, NotOwned> {
+fn program_shape(material: &MaterialRun, instance_location: u32) -> Result<ProgramShape, NotOwned> {
     title(material.material, "material.identity")?;
     let vertex = title(material.vertex, "stage.vertex")?;
     let vs_hash = stage_hash(vertex, "stage.vertex.content_hash")?;
@@ -85,9 +83,6 @@ fn program_shape(material: &MaterialRun, colors: u8, instance_location: u32) -> 
             input_address: header(material.ps_input_address, pixel, "spec.pixel.input_address")?,
             color_exports: header(material.ps_color_exports, pixel, "spec.pixel.color_export_formats")?,
             early_tests: header(material.ps_early_tests, pixel, "spec.pixel.early_tests")?,
-            mrt_class: (colors > 0)
-                .then(|| title_or_card(material.mrt_class, "spec.pixel.mrt_number_class")).transpose()?,
-            early_ok: title(material.early_ok, "spec.pixel.early_ok")?,
         };
         (hash, Some(key))
     } else {
@@ -425,7 +420,7 @@ pub(super) fn derive(
                 return Err(NotOwned::reason("material_run_order"));
             }
             let material = walk.materials.get(expected).ok_or(NotOwned::reason("material_run_order"))?;
-            let key = program_shape(material, state.color_count, location)?;
+            let key = program_shape(material, location)?;
             let cull = title(material.cull, "dynamic.state.raster.cull")?;
             let front = title(material.front, "dynamic.state.raster.mode")?;
             material_shape = Some((run.material, key, cull, front));

@@ -260,8 +260,6 @@ pub struct MaterialRun {
     pub ps_input_address: Field<u32>,
     pub ps_color_exports: Field<[u8; COLOR_SLOTS]>,
     pub ps_early_tests: Field<EarlyTests>,
-    pub mrt_class: Field<[u8; COLOR_SLOTS]>,
-    pub early_ok: Field<bool>,
     pub cull: Field<vk::CullModeFlags>,
     pub front: Field<vk::FrontFace>,
 }

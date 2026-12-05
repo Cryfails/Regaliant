@@ -532,11 +532,28 @@ pub fn armed_word(a: u64) -> u64 {
 }
 
 /// Whether every page of guest [base, base+len) is armed (no fault on any
-/// of them since it was armed, no disarm, no mapping change).
+/// of them since it was armed, no disarm, no mapping change). A word of the
+/// map (64 pages, never across a leaf) at a time: page by page it was 3.5% of
+/// the native executor's thread in the turn (the takes' armed windows, run
+/// -040710).
 pub fn all_armed(base: u64, len: u64) -> bool {
     let Some(s) = shared() else { return false };
     let (lo, hi) = (base & !(PAGE - 1), (base + len.max(1)).next_multiple_of(PAGE));
-    (lo..hi).step_by(PAGE as usize).all(|a| bit(s, a, false).is_some_and(|(w, m)| w.load(Ordering::Acquire) & m != 0))
+    if lo < crate::mem::GUEST_BASE || hi > crate::mem::GUEST_END {
+        return false;
+    }
+    let mut a = lo;
+    while a < hi {
+        let at = ((a - crate::mem::GUEST_BASE) / PAGE) % 64;
+        let n = ((hi - a) / PAGE).min(64 - at);
+        let Some((w, _)) = bit(s, a, false) else { return false };
+        let m = if n == 64 { u64::MAX } else { ((1u64 << n) - 1) << at };
+        if w.load(Ordering::Acquire) & m != m {
+            return false;
+        }
+        a += n * PAGE;
+    }
+    true
 }
 
 /// Disarms guest [base, base+len) if a page of it is armed (imports need

@@ -3,38 +3,68 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use crate::gpu::native_pass::clip::stamp::{self, reach::DrawKey};
 use crate::gpu::native_pass::direct::store_client::{self, SealedPair, StageReceipt};
 use crate::gpu::native_pass::witness::BatchDisposition;
 
 pub(in crate::gpu) const CAPACITY: usize = 16_384;
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub(in crate::gpu) struct DrawKey {
-    pub packet: u64,
-    pub sequence: u64,
-    pub entry: u32,
-    pub ordinal: u32,
-    pub depth: u8,
-    pub callers: [u64; 8],
+struct Window {
+    map: Arc<KeyMap<super::KeyMapRecord>>,
+    submitted_before_arm: u64,
 }
 
-/// The ordered 7B enumeration supplies the entire path, including unused caller slots.
-pub(in crate::gpu) struct DrawKeyParts {
-    pub packet: u64,
-    pub sequence: u64,
-    pub entry: u32,
-    pub ordinal: u32,
-    pub depth: u8,
-    pub callers: [u64; 8],
-    pub sealed_ib: bool,
-}
+static WINDOW: parking_lot::RwLock<Option<Window>> = parking_lot::RwLock::new(None);
 
-pub(in crate::gpu) fn key_from_parts(parts: DrawKeyParts) -> Result<DrawKey, KmRefusal> {
-    if parts.depth as usize > parts.callers.len() || (parts.depth != 0 && !parts.sealed_ib) {
-        return Err(KmRefusal::UnsealedIb);
+pub(super) fn arm_window(epoch: u64) {
+    let mut window = WINDOW.write();
+    if let Some(old) = window.take() { old.map.invalidate(); }
+    if let Some(map) = KeyMap::arm(epoch) {
+        // A submission already numbered before this arm may still be applying
+        // a stamp from the preceding window.
+        let submitted_before_arm = crate::gpu::submitted_counts().into_iter()
+            .find_map(|(queue, sequence)| (queue == crate::gpu::GFX).then_some(sequence)).unwrap_or(0);
+        *window = Some(Window { map, submitted_before_arm });
     }
-    let DrawKeyParts { packet, sequence, entry, ordinal, depth, callers, .. } = parts;
-    Ok(DrawKey { packet, sequence, entry, ordinal, depth, callers })
+}
+
+pub(super) fn stop_window(epoch: u64) {
+    let mut window = WINDOW.write();
+    if window.as_ref().is_some_and(|window| window.map.epoch == epoch) {
+        window.take().unwrap().map.invalidate();
+    }
+}
+
+pub(in crate::gpu) fn armed() -> bool {
+    let mask = super::CLIP_STAMP | super::C2W;
+    super::ACTIVE.load(Acquire) & mask == mask
+}
+
+pub(in crate::gpu) fn reserve(walk_ordinal: u32, _member: u32, key: Option<DrawKey>) -> bool {
+    let Some(window) = WINDOW.try_read() else { return false; };
+    let Some(window) = window.as_ref() else { return false; };
+    let map = &window.map;
+    let epoch = stamp::epoch();
+    if !map.is_current(epoch) {
+        let _ = map.refused::<()>(KmRefusal::KeyEpochStale);
+        return false;
+    }
+    let key = match key {
+        Some(key) if key.sequence <= window.submitted_before_arm => {
+            let _ = map.refused::<()>(KmRefusal::KeyEpochStale);
+            return false;
+        }
+        // The walk ordinal is its submitted entry index. The member ordinal
+        // is local to a walk and cannot identify an execution.
+        Some(key) if key.entry != walk_ordinal => {
+            let _ = map.refused::<()>(KmRefusal::KeyUnreserved);
+            return true;
+        }
+        key => key,
+    };
+    // A refused key does not prevent later draws of the same walk reserving.
+    let _ = map.reserve(epoch, key);
+    true
 }
 
 // A slot's state is pending, ready, or one of these terminal refusal codes.
@@ -52,12 +82,14 @@ pub(in crate::gpu) enum KmRefusal {
     IssueFactsUnproven,
     UnsealedIb,
     KeyMapFull,
+    KeyUnreserved,
 }
 
 impl KmRefusal {
-    pub(in crate::gpu) const ALL: [Self; 7] = [
+    pub(in crate::gpu) const ALL: [Self; 8] = [
         Self::KeyDuplicate, Self::KeyEpochStale, Self::KeyIssueLate,
         Self::IssueGenerationDiffers, Self::IssueFactsUnproven, Self::UnsealedIb, Self::KeyMapFull,
+        Self::KeyUnreserved,
     ];
 
     pub(in crate::gpu) fn name(self) -> &'static str {
@@ -69,6 +101,7 @@ impl KmRefusal {
             Self::IssueFactsUnproven => "issue_facts_unproven",
             Self::UnsealedIb => "unsealed_ib",
             Self::KeyMapFull => "key_map_full",
+            Self::KeyUnreserved => "key_unreserved",
         }
     }
 
@@ -133,18 +166,18 @@ impl<P: Clone + Send + Sync + 'static> KeyMap<P> {
 
     fn probe(&self, key: &DrawKey) -> impl Iterator<Item = usize> {
         let mut hash = DefaultHasher::new();
-        key.hash(&mut hash);
+        let DrawKey { packet, sequence, entry, ordinal, depth, callers } = key;
+        (packet, sequence, entry, ordinal, depth, callers).hash(&mut hash);
         let start = hash.finish() as usize;
         (0..CAPACITY).map(move |step| start.wrapping_add(step) & (CAPACITY - 1))
     }
 
     pub(in crate::gpu) fn reserve(
-        self: &Arc<Self>, epoch: u64, parts: DrawKeyParts,
+        self: &Arc<Self>, epoch: u64, key: Option<DrawKey>,
     ) -> Result<Reservation<P>, KmRefusal> {
         if !self.is_current(epoch) { return self.refused(KmRefusal::KeyEpochStale); }
-        let key = match key_from_parts(parts) {
-            Ok(key) => key,
-            Err(reason) => return self.refused(reason),
+        let Some(key) = key.filter(|key| usize::from(key.depth) <= key.callers.len()) else {
+            return self.refused(KmRefusal::UnsealedIb);
         };
         // Reservation is ordered by 7B. Serialize key initialization here too,
         // so an empty slot always ends a reader's probe.
@@ -192,7 +225,7 @@ impl<P: Clone + Send + Sync + 'static> KeyMap<P> {
                 None => break,
             }
         }
-        self.refused(KmRefusal::IssueFactsUnproven)
+        self.refused(KmRefusal::KeyUnreserved)
     }
 }
 
@@ -441,8 +474,8 @@ mod tests {
 
     const EPOCH: u64 = 41;
 
-    fn parts(ordinal: u32) -> DrawKeyParts {
-        DrawKeyParts { packet: 0x4000, sequence: 8, entry: 1, ordinal, depth: 0, callers: [0; 8], sealed_ib: false }
+    fn key(ordinal: u32) -> DrawKey {
+        DrawKey { packet: 0x4000, sequence: 8, entry: 1, ordinal, ..DrawKey::default() }
     }
 
     fn stage(slot: u16) -> StageReceipt {
@@ -455,7 +488,7 @@ mod tests {
 
     fn seal(ordinal: u32, pixel: bool) -> SealedIssue<u64> {
         SealedIssue::from_receipts(
-            EPOCH, key_from_parts(parts(ordinal)).unwrap(),
+            EPOCH, key(ordinal),
             SealedPair { handle: 7, vs: stage(1), ps: pixel.then(|| stage(2)), ps_word: u32::from(pixel) },
             VS | if pixel { PS } else { 0 },
             BindingsProof { producer: 4, encoder: 5, serial: 6, words: Arc::from([0, 0x200, 0x400]) },
@@ -487,8 +520,8 @@ mod tests {
         let map = KeyMap::arm(EPOCH).unwrap();
         let native = seal(0, true);
         let old = seal(1, false);
-        let native_ticket = map.reserve(EPOCH, parts(0)).unwrap().ticket();
-        let old_ack = OldAck(map.reserve(EPOCH, parts(1)).unwrap().ticket());
+        let native_ticket = map.reserve(EPOCH, Some(key(0))).unwrap().ticket();
+        let old_ack = OldAck(map.reserve(EPOCH, Some(key(1))).unwrap().ticket());
         let native_attempt = confirm(native_ticket, &native, Some(witness(&native)), Some(native.record.pair), generation);
         let old_attempt = fixture_old(old_ack, &old, Some(witness(&old)));
         assert!(map.slots.iter().all(|slot| slot.payload.get().is_none()));
@@ -503,16 +536,16 @@ mod tests {
     fn whole_key_distinguishes_reused_packets() {
         let map = KeyMap::arm(EPOCH).unwrap();
         let different = [
-            parts(0),
-            DrawKeyParts { sequence: 9, ..parts(0) },
-            DrawKeyParts { entry: 2, ..parts(0) },
-            parts(1),
-            DrawKeyParts { depth: 1, sealed_ib: true, ..parts(0) },
-            DrawKeyParts { depth: 1, sealed_ib: true, callers: [1; 8], ..parts(0) },
-            DrawKeyParts { depth: 1, sealed_ib: true, callers: [2; 8], ..parts(0) },
+            key(0),
+            DrawKey { sequence: 9, ..key(0) },
+            DrawKey { entry: 2, ..key(0) },
+            key(1),
+            DrawKey { depth: 1, ..key(0) },
+            DrawKey { depth: 1, callers: [1; 8], ..key(0) },
+            DrawKey { depth: 1, callers: [2; 8], ..key(0) },
         ];
-        for (id, parts) in different.into_iter().enumerate() {
-            let reservation = map.reserve(EPOCH, parts).unwrap();
+        for (id, key) in different.into_iter().enumerate() {
+            let reservation = map.reserve(EPOCH, Some(key)).unwrap();
             assert_eq!(reservation.ticket().finish(&Ok(id)), Ok(()));
             let key = reservation.ticket().identity().1;
             assert_eq!(map.lookup(EPOCH, &key), Ok(&id));
@@ -523,18 +556,18 @@ mod tests {
     #[test]
     fn collision_and_duplicate_keep_other_slot_intact() {
         let map = KeyMap::arm(EPOCH).unwrap();
-        let key = key_from_parts(parts(0)).unwrap();
-        let bucket = map.probe(&key).next();
+        let first = key(0);
+        let bucket = map.probe(&first).next();
         let collision = (1..).find(|&ordinal| {
-            map.probe(&key_from_parts(parts(ordinal)).unwrap()).next() == bucket
+            map.probe(&key(ordinal)).next() == bucket
         }).unwrap();
-        let a = map.reserve(EPOCH, parts(0)).unwrap();
-        let b = map.reserve(EPOCH, parts(collision)).unwrap();
+        let a = map.reserve(EPOCH, Some(key(0))).unwrap();
+        let b = map.reserve(EPOCH, Some(key(collision))).unwrap();
         assert_ne!(a.index, b.index);
-        assert_eq!(map.reserve(EPOCH, parts(0)).err(), Some(KmRefusal::KeyDuplicate));
+        assert_eq!(map.reserve(EPOCH, Some(key(0))).err(), Some(KmRefusal::KeyDuplicate));
         assert_eq!(a.ticket().finish(&Ok(1)), Err(KmRefusal::KeyIssueLate));
         assert_eq!(b.ticket().finish(&Ok(2)), Ok(()));
-        assert_eq!(map.lookup(EPOCH, &key), Err(KmRefusal::KeyDuplicate));
+        assert_eq!(map.lookup(EPOCH, &first), Err(KmRefusal::KeyDuplicate));
         assert_eq!(map.lookup(EPOCH, &b.ticket().identity().1), Ok(&2));
         assert_eq!(map.refusal_count(KmRefusal::KeyDuplicate), 1);
     }
@@ -542,12 +575,12 @@ mod tests {
     #[test]
     fn capacity_plus_one_refuses_without_eviction() {
         let map: Arc<KeyMap<IssueRecord<()>>> = KeyMap::arm(EPOCH).unwrap();
-        for ordinal in 0..CAPACITY as u32 { assert!(map.reserve(EPOCH, parts(ordinal)).is_ok()); }
-        assert_eq!(map.reserve(EPOCH, parts(CAPACITY as u32)).err(), Some(KmRefusal::KeyMapFull));
+        for ordinal in 0..CAPACITY as u32 { assert!(map.reserve(EPOCH, Some(key(ordinal))).is_ok()); }
+        assert_eq!(map.reserve(EPOCH, Some(key(CAPACITY as u32))).err(), Some(KmRefusal::KeyMapFull));
         assert_eq!(map.refusal_count(KmRefusal::KeyMapFull), 1);
         let (bytes, high_water) = map.storage();
         assert_eq!(high_water, CAPACITY);
-        assert_eq!(map.reserve(EPOCH, parts(0)).err(), Some(KmRefusal::KeyDuplicate));
+        assert_eq!(map.reserve(EPOCH, Some(key(0))).err(), Some(KmRefusal::KeyDuplicate));
         eprintln!("KM placeholder storage bytes={bytes} high_water={high_water}");
     }
 
@@ -565,7 +598,7 @@ mod tests {
                 1 => witness.ps.as_mut().unwrap().generation += 1,
                 _ => witness.vs.generation += 1,
             }
-            let ticket = map.reserve(EPOCH, parts(ordinal)).unwrap().ticket();
+            let ticket = map.reserve(EPOCH, Some(key(ordinal))).unwrap().ticket();
             assert_eq!(accepted(&confirm(ticket, &seal, Some(witness), Some(seal.record.pair), generation)), Err(expected));
             assert_eq!(map.lookup(EPOCH, &seal.key), Err(expected));
         }
@@ -578,13 +611,13 @@ mod tests {
         let map = KeyMap::arm(EPOCH).unwrap();
         let native = seal(0, true);
         let issued = SealedPair { handle: native.record.pair.handle + 1, ..native.record.pair };
-        let ticket = map.reserve(EPOCH, parts(0)).unwrap().ticket();
+        let ticket = map.reserve(EPOCH, Some(key(0))).unwrap().ticket();
         assert_eq!(accepted(&confirm(ticket, &native, Some(witness(&native)), Some(issued), generation)),
             Err(KmRefusal::IssueFactsUnproven));
         let old = seal(1, true);
         let mut actual = witness(&old);
         actual.ps_word = Some(old.record.pair.ps_word ^ 1);
-        let ack = OldAck(map.reserve(EPOCH, parts(1)).unwrap().ticket());
+        let ack = OldAck(map.reserve(EPOCH, Some(key(1))).unwrap().ticket());
         assert_eq!(accepted(&fixture_old(ack, &old, Some(actual))), Err(KmRefusal::IssueFactsUnproven));
     }
 
@@ -592,7 +625,7 @@ mod tests {
     fn a_matching_execution_still_needs_current_native_store_receipts() {
         let map = KeyMap::arm(EPOCH).unwrap();
         let seal = seal(0, false);
-        let ticket = map.reserve(EPOCH, parts(0)).unwrap().ticket();
+        let ticket = map.reserve(EPOCH, Some(key(0))).unwrap().ticket();
         let attempt = confirm(ticket, &seal, Some(witness(&seal)), Some(seal.record.pair), |_| Err(KmRefusal::IssueGenerationDiffers));
         assert_eq!(accepted(&attempt), Err(KmRefusal::IssueGenerationDiffers));
     }
@@ -611,7 +644,7 @@ mod tests {
                 4 => { witness.epoch += 1; KmRefusal::KeyEpochStale }
                 _ => KmRefusal::IssueFactsUnproven,
             };
-            let ack = OldAck(map.reserve(EPOCH, parts(ordinal)).unwrap().ticket());
+            let ack = OldAck(map.reserve(EPOCH, Some(key(ordinal))).unwrap().ticket());
             let attempt = fixture_old(ack, &seal, (ordinal != 5).then_some(witness));
             assert_eq!(accepted(&attempt), Err(expected));
             assert_eq!(map.lookup(EPOCH, &seal.key), Err(expected));
@@ -623,8 +656,8 @@ mod tests {
     fn early_lookup_races_release_publication_without_waiting() {
         let map = KeyMap::arm(EPOCH).unwrap();
         for ordinal in 0..32 {
-            let key = key_from_parts(parts(ordinal)).unwrap();
-            let ticket = map.reserve(EPOCH, parts(ordinal)).unwrap().ticket();
+            let key = key(ordinal);
+            let ticket = map.reserve(EPOCH, Some(key)).unwrap().ticket();
             let barrier = Barrier::new(2);
             std::thread::scope(|scope| {
                 let writer = scope.spawn(|| {
@@ -651,7 +684,7 @@ mod tests {
     fn dependent_lookup_before_disposition_closes_the_ticket() {
         let map = KeyMap::arm(EPOCH).unwrap();
         let seal = seal(0, false);
-        let ticket = map.reserve(EPOCH, parts(0)).unwrap().ticket();
+        let ticket = map.reserve(EPOCH, Some(key(0))).unwrap().ticket();
         let attempt = confirm(ticket, &seal, Some(witness(&seal)), Some(seal.record.pair), generation);
         assert_eq!(map.lookup(EPOCH, &seal.key), Err(KmRefusal::IssueFactsUnproven));
         assert_eq!(map.lookup(EPOCH, &seal.key), Err(KmRefusal::IssueFactsUnproven));
@@ -664,7 +697,7 @@ mod tests {
     fn discard_and_failed_recordings_cannot_publish_a_retry() {
         let map = KeyMap::arm(EPOCH).unwrap();
         let seal = seal(0, true);
-        let reservation = map.reserve(EPOCH, parts(0)).unwrap();
+        let reservation = map.reserve(EPOCH, Some(key(0))).unwrap();
         let native = confirm(reservation.ticket(), &seal, Some(witness(&seal)), Some(seal.record.pair), generation);
         assert_eq!(publish_accepted(Some(&native), BatchDisposition::Discarded), None);
         assert_eq!(publish_accepted(Some(&native), BatchDisposition::Submitted), None);
@@ -680,35 +713,36 @@ mod tests {
     fn retained_old_provider_and_tickets_refuse_after_stop_and_rearm() {
         let old = KeyMap::arm(EPOCH).unwrap();
         let provider = Arc::clone(&old);
-        let reservation = old.reserve(EPOCH, parts(0)).unwrap();
-        let pending = old.reserve(EPOCH, parts(1)).unwrap();
-        let key = reservation.ticket().identity().1;
+        let reservation = old.reserve(EPOCH, Some(key(0))).unwrap();
+        let pending = old.reserve(EPOCH, Some(key(1))).unwrap();
+        let old_key = reservation.ticket().identity().1;
         assert_eq!(reservation.ticket().finish(&Ok(1)), Ok(()));
         old.invalidate();
         let new = KeyMap::arm(EPOCH + 1).unwrap();
-        assert_eq!(new.reserve(EPOCH + 1, parts(0)).unwrap().ticket().finish(&Ok(2)), Ok(()));
-        assert_eq!(provider.lookup(EPOCH, &key), Err(KmRefusal::KeyEpochStale));
-        assert_eq!(provider.lookup(EPOCH + 1, &key), Err(KmRefusal::KeyEpochStale));
+        assert_eq!(new.reserve(EPOCH + 1, Some(key(0))).unwrap().ticket().finish(&Ok(2)), Ok(()));
+        assert_eq!(provider.lookup(EPOCH, &old_key), Err(KmRefusal::KeyEpochStale));
+        assert_eq!(provider.lookup(EPOCH + 1, &old_key), Err(KmRefusal::KeyEpochStale));
         assert_eq!(pending.ticket().finish(&Ok(3)), Err(KmRefusal::KeyEpochStale));
-        assert_eq!(new.lookup(EPOCH, &key), Err(KmRefusal::KeyEpochStale));
-        assert_eq!(new.lookup(EPOCH + 1, &key), Ok(&2));
+        assert_eq!(new.lookup(EPOCH, &old_key), Err(KmRefusal::KeyEpochStale));
+        assert_eq!(new.lookup(EPOCH + 1, &old_key), Ok(&2));
     }
 
     #[test]
     fn matched_indirect_draw_and_sealed_ib_can_reserve() {
         let map = KeyMap::<u8>::arm(EPOCH).unwrap();
-        let nested = || DrawKeyParts { depth: 1, callers: [0x1000, 0, 0, 0, 0, 0, 0, 0], ..parts(0) };
+        let nested = DrawKey { depth: 1, callers: [0x1000, 0, 0, 0, 0, 0, 0, 0], ..key(0) };
         // DRAW_INDEX_INDIRECT is a draw in the entry, even without an IB path.
-        assert!(map.reserve(EPOCH, parts(0)).is_ok());
-        assert_eq!(map.reserve(EPOCH, nested()).err(), Some(KmRefusal::UnsealedIb));
-        assert!(map.reserve(EPOCH, DrawKeyParts { sealed_ib: true, ..nested() }).is_ok());
+        assert!(map.reserve(EPOCH, Some(key(0))).is_ok());
+        assert_eq!(map.reserve(EPOCH, None).err(), Some(KmRefusal::UnsealedIb));
+        assert_eq!(map.lookup(EPOCH, &nested), Err(KmRefusal::KeyUnreserved));
+        assert!(map.reserve(EPOCH, Some(nested)).is_ok());
         assert_eq!(map.refusal_count(KmRefusal::UnsealedIb), 1);
     }
 
     #[test]
     fn nested_untracked_draw_leaves_its_callers_ticket_unacknowledged() {
         let map = KeyMap::arm(EPOCH).unwrap();
-        let ticket = map.reserve(EPOCH, parts(0)).unwrap().ticket();
+        let ticket = map.reserve(EPOCH, Some(key(0))).unwrap().ticket();
         let identity = ticket.identity();
         let _outer = begin_old_route(Some(ticket)).unwrap();
         {

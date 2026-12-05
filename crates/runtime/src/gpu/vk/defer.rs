@@ -345,9 +345,18 @@ pub(in crate::gpu) struct NativeBegin {
     pub stencil: Option<vk::RenderingAttachmentInfo<'static>>,
 }
 
+pub(in crate::gpu) struct NativeBarrier {
+    pub src: vk::PipelineStageFlags,
+    pub dst: vk::PipelineStageFlags,
+    pub dependency: vk::DependencyFlags,
+    pub memory: Vec<vk::MemoryBarrier<'static>>,
+    pub buffers: Vec<vk::BufferMemoryBarrier<'static>>,
+    pub images: Vec<vk::ImageMemoryBarrier<'static>>,
+}
+
 pub(in crate::gpu) enum NativeRenderOp {
     End,
-    Barrier(vk::PipelineStageFlags, vk::PipelineStageFlags, Vec<vk::ImageMemoryBarrier<'static>>),
+    Barrier(NativeBarrier),
     ClearDepth(vk::Image, vk::ImageLayout, vk::ClearDepthStencilValue, Vec<vk::ImageSubresourceRange>),
     Begin(NativeBegin),
     ClearAttachments(Vec<vk::ClearAttachment>, Vec<vk::ClearRect>),
@@ -363,11 +372,15 @@ impl NativeRenderOp {
     pub(in crate::gpu) fn budget(&self) -> Option<NativeBudget> {
         let words = match self {
             Self::End => 0,
-            Self::Barrier(src, dst, images) => {
-                if src.is_empty() || dst.is_empty() || images.is_empty()
-                    || images.iter().any(|image| !image.p_next.is_null() || image.image == vk::Image::null())
+            Self::Barrier(barrier) => {
+                if barrier.src.is_empty() || barrier.dst.is_empty()
+                    || barrier.memory.iter().any(|item| !item.p_next.is_null())
+                    || barrier.buffers.iter().any(|item| !item.p_next.is_null() || item.buffer == vk::Buffer::null())
+                    || barrier.images.iter().any(|item| !item.p_next.is_null() || item.image == vk::Image::null())
                 { return None; }
-                arena_words::<vk::ImageMemoryBarrier<'static>>(images.len())?
+                arena_words::<vk::MemoryBarrier<'static>>(barrier.memory.len())?
+                    .checked_add(arena_words::<vk::BufferMemoryBarrier<'static>>(barrier.buffers.len())?)?
+                    .checked_add(arena_words::<vk::ImageMemoryBarrier<'static>>(barrier.images.len())?)?
             }
             Self::ClearDepth(image, layout, _, ranges) => {
                 if *image == vk::Image::null() || !matches!(*layout, vk::ImageLayout::TRANSFER_DST_OPTIMAL | vk::ImageLayout::GENERAL)
@@ -399,10 +412,11 @@ impl NativeRenderOp {
     fn append(&self, list: &mut List) {
         let op = match self {
             Self::End => Op::EndRendering,
-            Self::Barrier(src, dst, images) => {
-                let empty = list.put::<u8>(null(), 0);
-                let images = list.put(images.as_ptr(), images.len() as u32);
-                Op::Barrier(*src, *dst, vk::DependencyFlags::empty(), empty, empty, images)
+            Self::Barrier(barrier) => {
+                let memory = list.put(barrier.memory.as_ptr(), barrier.memory.len() as u32);
+                let buffers = list.put(barrier.buffers.as_ptr(), barrier.buffers.len() as u32);
+                let images = list.put(barrier.images.as_ptr(), barrier.images.len() as u32);
+                Op::Barrier(barrier.src, barrier.dst, barrier.dependency, memory, buffers, images)
             }
             Self::ClearDepth(image, layout, value, ranges) => {
                 let ranges = list.put(ranges.as_ptr(), ranges.len() as u32);
@@ -1599,6 +1613,72 @@ mod tests {
             let list = l[0].as_ref().unwrap();
             (list.ops.as_ptr() as usize, list.ops.capacity(), list.ops.len(), list.arena.as_ptr() as usize, list.arena.capacity(), list.arena.len())
         })
+    }
+
+    #[test]
+    fn c2w_40_held_rendering_counts_exact_ops_and_words() {
+        claim_test();
+        let cb = vk::CommandBuffer::from_raw(CBS[0]);
+        let image = vk::Image::from_raw(11);
+        let area = vk::Rect2D { offset: vk::Offset2D { x: 2, y: 4 }, extent: vk::Extent2D { width: 32, height: 64 } };
+        let depth = vk::RenderingAttachmentInfo::default().image_view(vk::ImageView::from_raw(21))
+            .image_layout(vk::ImageLayout::GENERAL).load_op(vk::AttachmentLoadOp::LOAD)
+            .store_op(vk::AttachmentStoreOp::STORE);
+        let stencil = depth.load_op(vk::AttachmentLoadOp::DONT_CARE);
+        let range = vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::DEPTH)
+            .level_count(1).layer_count(1);
+        let value = vk::ClearDepthStencilValue { depth: 0.75, stencil: 0 };
+        let make_begin = |depth| NativeRenderOp::Begin(NativeBegin {
+            flags: vk::RenderingFlags::empty(), area, layers: 1, view_mask: 0, depth, stencil: Some(stencil),
+        });
+        let make_clear = || NativeRenderOp::ClearDepth(image, vk::ImageLayout::GENERAL, value, vec![range]);
+        assert!(NativeRenderingCommands::new(true, vec![make_clear()]).is_none());
+        let chained = vk::RenderingAttachmentInfo { p_next: std::ptr::dangling(), ..depth };
+        assert!(NativeRenderingCommands::new(false, vec![make_begin(chained)]).is_none());
+
+        let dev = test_device();
+        unsafe { dev.cmd_begin_rendering(cb, &vk::RenderingInfo::default().render_area(area).layer_count(1)); }
+        let commands = NativeRenderingCommands::new(true, vec![
+            NativeRenderOp::End,
+            NativeRenderOp::Barrier(NativeBarrier {
+                src: vk::PipelineStageFlags::LATE_FRAGMENT_TESTS, dst: vk::PipelineStageFlags::TRANSFER,
+                dependency: vk::DependencyFlags::empty(), memory: Vec::new(), buffers: Vec::new(),
+                images: vec![vk::ImageMemoryBarrier::default().image(image).subresource_range(range)],
+            }),
+            make_clear(),
+            make_begin(depth),
+            NativeRenderOp::ClearAttachments(vec![vk::ClearAttachment::default().aspect_mask(vk::ImageAspectFlags::DEPTH)],
+                vec![vk::ClearRect::default().rect(area).layer_count(1)]),
+        ]).unwrap();
+        let draw = NativeBudget { ops: 1, words: 0 };
+        let total = commands.budget().add(draw).unwrap();
+        for short in [NativeBudget { ops: total.ops - 1, ..total }, NativeBudget { words: total.words - 1, ..total }] {
+            let room = NativeReservation::reserve(CBS[0], short).unwrap();
+            let before = native_snapshot().unwrap();
+            assert!(matches!(room.hold(&commands, draw, total), Err(RoomError::Short)));
+            assert_eq!(native_snapshot(), Some(before));
+        }
+
+        let room = NativeReservation::reserve(CBS[0], total).unwrap();
+        let before = native_snapshot().unwrap();
+        {
+            let _lost_cas = room.hold(&commands, draw, total).unwrap();
+        }
+        assert_eq!(native_snapshot(), Some(before));
+        room.hold(&commands, draw, total).unwrap().append();
+        unsafe { dev.cmd_draw_indexed(cb, 7, 3, 2, -1, 4); }
+        let after = native_snapshot().unwrap();
+        assert_eq!((after.ops_len - before.ops_len, after.words_len - before.words_len), (total.ops, total.words));
+        let mut lists = release();
+        let list = lists.0[0].1.as_deref_mut().unwrap();
+        let [Op::EndRendering, Op::Barrier(_, _, _, _, _, images), Op::ClearDepthStencilImage(_, _, clear, ranges),
+            Op::BeginRendering(_, actual, 1, 0, _, depth_at, stencil_at), Op::ClearAttachments(_, _), Op::DrawIndexed(7, 3, 2, -1, 4)] =
+            list.ops[before.ops_len..] else { panic!("unexpected rendering sequence") };
+        assert_eq!((images.n, ranges.n, clear.depth.to_bits(), actual), (1, 1, value.depth.to_bits(), area));
+        assert_ne!(depth_at, stencil_at);
+        let read = |list: &mut List, at| list.items::<vk::RenderingAttachmentInfo<'static>>(Span { at, n: 1 })[0].load_op;
+        assert_eq!(read(list, depth_at), vk::AttachmentLoadOp::LOAD);
+        assert_eq!(read(list, stencil_at), vk::AttachmentLoadOp::DONT_CARE);
     }
 
     #[test]

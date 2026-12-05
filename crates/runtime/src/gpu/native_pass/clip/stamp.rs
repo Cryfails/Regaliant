@@ -974,6 +974,14 @@ pub(crate) fn begin_emit(epoch: u64, cb: u64) -> Option<sw::Emit> {
     sw::Emit::begin(slot, epoch, cb)
 }
 
+/// The title patched the 0x9F header at `cmd` in place: `field` and the resulting words (never the amount added).
+/// The patch writers (agc_cmd.rs `patch_reg_addr`, `patch_reg_count`) carry no command buffer, so the header must
+/// lie in exactly one live generation (`sw::patch_header`). Nothing is read or written when the stamp is off.
+#[allow(dead_code)] // agc_cmd.rs calls it from its two patch writers (lane C2-W / the emit owner).
+pub(crate) fn patch_header(epoch: u64, cmd: u64, field: sw::PatchField, words: [u32; 2]) {
+    sw::patch_header(epoch, cmd, field, words);
+}
+
 pub(crate) fn finish_emit(pin: Option<sw::Emit>, epoch: u64, cb: u64, p: u64, dw: &[u32]) {
     if !sw::live(epoch) || dw.is_empty() { return; }
     #[cfg(test)]
@@ -1054,8 +1062,10 @@ fn qword(bytes: &[u8], at: usize) -> u64 { u64::from_le_bytes(bytes[at..at + 8].
 fn dword(bytes: &[u8], at: usize) -> u32 { u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) }
 
 /// A title hook after it stored the cached 0x204 word at `[encoder+0xfc]` and
-/// before it appends that pair to the open block: the receipt names the block,
-/// the pair index and the word.
+/// after it appended that pair to the open block: each hook site is the return
+/// address of the pair-append helper call, which has stored the pair, the remaining
+/// count and the packet count by then. The receipt names the block, the pair index
+/// and the word.
 pub(in crate::gpu::native_pass) fn hook(epoch: u64, _site: u64, encoder: u64) {
     if !sw::live(epoch) { return; }
     let Some(table) = TABLE.get() else { return; };

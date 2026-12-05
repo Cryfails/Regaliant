@@ -756,22 +756,62 @@ struct Store {
     invocation: u64,
 }
 
-/// SW `title_primary`: the producer the game evidence authorizes to write clip state, read from the lifetime
-/// the record holds for this construction. The constructor has no record yet, so it is resolved at the fold.
-fn title_primary(pass: Option<&dp::Record>, key: Construction) -> Option<Producer> {
+/// The producer of a title job is the game fiber's generation: set once at sceFiberInitialize, carried across host
+/// threads, never changed by host scheduling. A job with no fiber has no producer here. Its host thread serial would
+/// depend on which worker runs the job (or runs another job inline during a wait), so the thread can never decide
+/// credit (`clip_stamp_shared_writer`). Native pass lifetimes must be active for the generation to be set.
+fn bound_producer(lifetime: (bool, u64)) -> Option<Producer> {
+    let (fiber, generation) = lifetime;
+    (fiber && generation != 0).then_some(Producer(generation))
+}
+
+/// The producer of the calling title job. Read only on an armed path (construct, emit, hook, patch).
+fn title_producer() -> Option<Producer> {
+    #[cfg(test)]
+    {
+        JOB_READS.set(JOB_READS.get() + 1);
+        if let Some(job) = TITLE_JOB.get() { return (job != 0).then_some(Producer(job)); }
+    }
+    bound_producer(crate::hle::libs::fiber::native_pass_lifetime())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's stand-in for the calling job's fiber generation. None reads the real fiber state (no fiber).
+    static TITLE_JOB: Cell<Option<u64>> = const { Cell::new(None) };
+    static JOB_READS: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(in crate::gpu::native_pass) fn title_job(job: Option<u64>) { TITLE_JOB.set(job); }
+
+/// SW `title_primary`: the producer the game evidence authorizes to write clip state. The record's lifetime names
+/// its producer (the feed took it from `title_life`) and the title's own capture of this construction must name the
+/// same one. Neither is a value: they only have to agree, and a thread-serial producer never does (`bound_producer`).
+fn title_primary(pass: Option<&dp::Record>, generation: &Generation) -> Option<Producer> {
     #[cfg(test)]
     if fixture::active() { return Some(Producer(1)); }
     let record = pass?;
-    let life = record.lifetimes().get(life_of(record, key)?)?;
-    (life.producer_history.is_ok() && life.construction.producer != 0).then_some(Producer(life.construction.producer))
+    let life = record.lifetimes().get(life_of(record, generation.key)?)?;
+    let recorded = Producer(life.construction.producer);
+    (life.producer_history.is_ok() && recorded.0 != 0 && generation.primary == Some(recorded)).then_some(recorded)
 }
 
-/// The emit path has no record at the time of the copy: the author of a packet is read from the record at
-/// the fold (`title_emit`). Only the test fixture attributes at emit.
-fn emit_store(_key: Construction) -> Option<Store> {
+/// The author of an executed packet. The title's own journal and the record must name the same producer and
+/// invocation: neither stands in for the other. Only the test fixture attributes without a record.
+fn author(journal: Option<Store>, recorded: Option<Store>) -> Option<Store> {
+    #[cfg(test)]
+    if fixture::active() { return journal.or(recorded); }
+    journal.filter(|journal| recorded == Some(*journal))
+}
+
+/// The author of the HLE emit being made now: this job's producer and the generation's next invocation. A job
+/// with no fiber has none, and the packet is then unattributed.
+fn emit_store(generation: &Generation) -> Option<Store> {
     #[cfg(test)]
     if let Some(store) = fixture::emit() { return Some(store); }
-    None
+    let producer = title_producer()?;
+    Some(Store { producer, invocation: generation.next_invocation() })
 }
 
 /// The executed commands of one region (the root, or one reached child) in address order.
@@ -831,26 +871,46 @@ struct Packet {
     store: Option<Store>,
 }
 
+/// A hook the title completed. The hook runs at the return of the pair-append helper, so the pair store and the
+/// count store are done: it is checked against the game's own words at once and kept with its author.
 #[derive(Clone, Copy)]
 struct Pair {
     hook: HookReceipt,
     store: Store,
     count: u32,
+    encoder: u64,
+    site: u64,
+    map_gen: u64,
 }
 
-/// A hook seen at the setter, before the pair and count stores. The record proves its completion at the fold.
-#[derive(Clone, Copy)]
-struct Capture {
-    encoder: u64,
-    hook: HookReceipt,
+/// The part of a 0x9F header the title patches in place.
+#[allow(dead_code)] // agc_cmd.rs's two patch writers call `stamp::patch_header` (the emit owner).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PatchField {
+    /// Header words 1 and 2: the table address (SetAddress).
+    Address,
+    /// Header word 3: the count (AddRegisters), stored as the resulting word.
+    Count,
 }
+
+/// An in-place patch of a 0x9F header by the title, with its author.
+#[derive(Clone, Copy)]
+struct Patch {
+    cmd: u64,
+    field: PatchField,
+    words: [u32; 2],
+    store: Option<Store>,
+}
+
+/// Patches kept per command buffer. A patch of the same header word by the same producer replaces the last one.
+const PATCHES: usize = 128;
 
 #[derive(Default)]
 struct Journal {
     packets: Vec<Packet>,
     words: Vec<u32>,
     pairs: Vec<Pair>,
-    captures: Vec<Capture>,
+    patches: Vec<Patch>,
 }
 
 pub(super) struct Generation {
@@ -858,14 +918,31 @@ pub(super) struct Generation {
     phase: AtomicU32,
     failure: AtomicU32,
     journal: Mutex<Journal>,
+    /// The producer that constructed this buffer, read from the title's own job at the construction.
+    primary: Option<Producer>,
+    /// The last invocation number given to an emit, a hook or a patch of this construction.
+    invocations: AtomicU64,
+    /// An entry of this construction was written by a job that is not `primary` (or by none).
+    foreign: AtomicBool,
 }
 
 impl Generation {
     pub(super) fn new(key: Construction) -> Self {
         work(Work::Allocation, 1);
-        Self { key, phase: AtomicU32::new(0),
-            failure: AtomicU32::new(0), journal: Mutex::new(Journal::default()) }
+        Self { key, phase: AtomicU32::new(0), failure: AtomicU32::new(0), journal: Mutex::new(Journal::default()),
+            primary: title_producer(), invocations: AtomicU64::new(0), foreign: AtomicBool::new(false) }
     }
+
+    fn next_invocation(&self) -> u64 { self.invocations.fetch_add(1, Relaxed) + 1 }
+
+    /// Every entry since the construction must have the constructing producer.
+    fn note_author(&self, store: Option<Store>) {
+        if store.map(|store| store.producer) != self.primary || self.primary.is_none() {
+            self.foreign.store(true, Relaxed);
+        }
+    }
+
+    fn retired(&self) -> bool { self.phase.load(Acquire) & RETIRED != 0 }
 
     pub(super) fn retire(&self) {
         if self.phase.fetch_or(RETIRED, AcqRel) & RETIRED == 0 {
@@ -947,7 +1024,8 @@ impl Emit {
         let generation = record(slot, epoch).ok()?;
         if generation.key.cb != cb || generation.key.id != slot.generation.load(Acquire) { return None; }
         let pin = Pin::from_record(generation)?;
-        let store = emit_store(pin.0.key);
+        let store = emit_store(&pin.0);
+        pin.0.note_author(store);
         Some(Self { pin, store })
     }
 
@@ -987,12 +1065,249 @@ impl Emit {
     }
 
     pub(super) fn fail(self, reason: StampRefusal) { self.pin.0.fail(reason); }
+
+    /// Journal an in-place patch of the 0x9F header at `cmd` with this emit's author. A patch of one header word
+    /// by one producer replaces its earlier one, so a block that grows pair by pair stays within the cap.
+    fn patch(self, cmd: u64, field: PatchField, words: [u32; 2]) {
+        let generation = &self.pin.0;
+        if generation.check().is_err() { return; }
+        let key = generation.key;
+        if cmd & 3 != 0 || cmd < key.begin || cmd.checked_add(16).is_none_or(|end| end > key.end) {
+            generation.fail(StampRefusal::Grown);
+            return;
+        }
+        let Some(mut journal) = generation.journal.try_lock() else {
+            generation.busy_or_late();
+            return;
+        };
+        let producer = self.store.map(|store| store.producer);
+        let at = journal.patches.iter()
+            .position(|patch| patch.cmd == cmd && patch.field == field && patch.store.map(|store| store.producer) == producer);
+        match at {
+            Some(at) => journal.patches[at] = Patch { cmd, field, words, store: self.store },
+            None if journal.patches.len() == PATCHES => generation.fail(StampRefusal::ReceiptOverflow),
+            None => {
+                if journal.patches.capacity() == journal.patches.len() { work(Work::Allocation, 1); }
+                journal.patches.push(Patch { cmd, field, words, store: self.store });
+            }
+        }
+    }
 }
 
 impl Pin {
     fn from_record(generation: Arc<Generation>) -> Option<Self> {
         Generation::pin(generation).ok()
     }
+}
+
+// ---------------------------------------------------------------------------
+// What the title side gives the record's feed. Each answer is the title's own capture, read from this
+// construction's journal under `try_lock`, within the journal caps and never waiting. Nothing here reads the
+// old core. A construction built before the capture armed has no journal: the answer is the missing history.
+
+/// The journal of `cb` as the generation `generation`.
+fn generation_of(epoch: u64, cb: u64, generation: u64) -> Result<Arc<Generation>, StampRefusal> {
+    if !live(epoch) { return Err(StampRefusal::Unapplied); }
+    let Some(table) = TABLE.get() else { return Err(no_history(epoch)); };
+    let Some(index) = table.probe(cb) else { return Err(no_history(epoch)); };
+    let slot = &table.slots[index];
+    let found = record(slot, epoch).map_err(|reason| match reason {
+        StampRefusal::WritesUnknown => reason,
+        _ => no_history(epoch),
+    })?;
+    if found.key.cb != cb || found.key.id != generation || slot.generation.load(Acquire) != generation {
+        return Err(StampRefusal::Grown);
+    }
+    Ok(found)
+}
+
+/// SW `title_primary` at the feed: the producer that constructed the buffer, and whether every entry since then
+/// came from that producer with no failure. A construction made by a job with no fiber has no producer.
+#[allow(dead_code)] // The feed lands with lane C2-W's wave 4.
+pub(in crate::gpu) struct TitleLife {
+    pub producer: u64,
+    pub history: Result<(), StampRefusal>,
+}
+
+#[allow(dead_code)] // The feed lands with lane C2-W's wave 4.
+pub(in crate::gpu) fn title_life(epoch: u64, cb: u64, generation: u64) -> Result<TitleLife, StampRefusal> {
+    let found = generation_of(epoch, cb, generation)?;
+    let primary = found.primary.ok_or(StampRefusal::SharedWriter)?;
+    let history = found.check().and_then(|()| {
+        if found.foreign.load(Acquire) { Err(StampRefusal::SharedWriter) } else { Ok(()) }
+    });
+    Ok(TitleLife { producer: primary.0, history })
+}
+
+/// One executed packet's emission receipt, owned (`dp::Emit` borrows its words).
+#[allow(dead_code)] // The feed lands with lane C2-W's wave 4.
+pub(in crate::gpu) struct OwnedEmit {
+    pub producer: u64,
+    pub invocation: u64,
+    pub site: u64,
+    pub destination: u64,
+    pub words: Box<[u32]>,
+}
+
+impl OwnedEmit {
+    #[allow(dead_code)] // The feed lands with lane C2-W's wave 4.
+    pub(in crate::gpu) fn emit(&self, construction: dp::Construction) -> dp::Emit<'_> {
+        dp::Emit { producer: self.producer, invocation: self.invocation, site: self.site, construction,
+            destination: self.destination, words: &self.words }
+    }
+}
+
+/// The site of every HLE emit: the one writer path the title's command writers share. Never zero.
+const EMIT_SITE: u64 = 1;
+/// Packets one lookup decodes inside one emit before it refuses.
+const SPLIT_PACKETS: usize = RECEIPTS;
+
+/// SW `title_emit` at the feed: the author of the packet the dispatcher fetched at `address`. The packet must lie
+/// inside one journaled emit, start at a decoded packet boundary of it, and carry the words the title wrote (a 0x9F
+/// header: its words 1 to 3 as the title's own patches left them, `patched`). A packet written by a job with no
+/// fiber has no author (`clip_stamp_shared_writer`). A packet written by another producer is returned with that
+/// producer, and the record refuses a clip write by it (`sw_secondary_clip_write`).
+#[allow(dead_code)] // The feed lands with lane C2-W's wave 4.
+pub(in crate::gpu) fn emit_receipt(
+    epoch: u64, cb: u64, generation: u64, address: u64, fetched: &[u32],
+) -> Result<OwnedEmit, StampRefusal> {
+    let found = generation_of(epoch, cb, generation)?;
+    found.check()?;
+    if fetched.is_empty() || address & 3 != 0 { return Err(StampRefusal::SharedWriter); }
+    let Some(journal) = found.journal.try_lock() else {
+        found.busy_or_late();
+        return Err(StampRefusal::SharedWriter);
+    };
+    let (packet, offset) = split_at(&journal, address, fetched.len())?;
+    let store = packet.store.ok_or(StampRefusal::SharedWriter)?;
+    let written = &journal.words[offset..offset + fetched.len()];
+    let indexed = fetched.len() == 4 && (written[0] >> 8) & 0xff == op::LOAD_CONTEXT_REG_INDEX && written[0] >> 30 == 3;
+    let mut expected = [0u32; 4];
+    if indexed {
+        expected.copy_from_slice(written);
+        for patch in journal.patches.iter().filter(|patch| patch.cmd == address) {
+            // A patch by another producer is never filtered out.
+            match patch.store {
+                Some(author) if author.producer == store.producer => {}
+                Some(_) => {
+                    count(epoch, Counter::Secondary);
+                    return Err(StampRefusal::SwSecondaryClipWrite);
+                }
+                None => return Err(StampRefusal::SharedWriter),
+            }
+            match patch.field {
+                PatchField::Address => expected[1..3].copy_from_slice(&patch.words),
+                PatchField::Count => expected[3] = patch.words[0],
+            }
+        }
+        // The title's patch is the only explanation for a header that no longer matches what it emitted.
+        if fetched != expected { return Err(StampRefusal::BlockCount); }
+    } else if fetched != written {
+        return Err(StampRefusal::SharedWriter);
+    }
+    work(Work::Copy, fetched.len() * 4);
+    work(Work::Allocation, 1);
+    Ok(OwnedEmit { producer: store.producer.0, invocation: store.invocation, site: EMIT_SITE, destination: address,
+        words: fetched.into() })
+}
+
+/// The journaled emit that holds the packet at `address` of `len` words, and the journal offset of that packet.
+/// The packet must start at a decoded packet boundary of the emit and end where the decoded packet ends.
+fn split_at(journal: &Journal, address: u64, len: usize) -> Result<(Packet, usize), StampRefusal> {
+    let pos = journal.packets.partition_point(|packet| packet.start <= address);
+    let packet = *journal.packets.get(pos.wrapping_sub(1)).ok_or(StampRefusal::SharedWriter)?;
+    let stop = address.checked_add(len as u64 * 4).ok_or(StampRefusal::SharedWriter)?;
+    if packet.end < stop { return Err(StampRefusal::SharedWriter); }
+    let mut at = packet.start;
+    let mut offset = packet.offset;
+    for _ in 0..SPLIT_PACKETS {
+        if at == address {
+            return if packet_words(journal.words[offset])? == len { Ok((packet, offset)) } else { Err(StampRefusal::SharedWriter) };
+        }
+        let step = packet_words(journal.words[offset])?;
+        at += step as u64 * 4;
+        offset += step;
+        if at > address || offset >= journal.words.len() { break; }
+    }
+    // Past the cap, or inside a packet: this position is not a packet of this emit.
+    Err(if at < address { StampRefusal::ReceiptOverflow } else { StampRefusal::SharedWriter })
+}
+
+/// The facts of one completed setter hook, as the record's setter receipt needs them. The feed adds the occurrence,
+/// and the table storage only when its copy's source is `table` and its mapping generation is `map_gen`.
+#[allow(dead_code)] // The feed lands with lane C2-W's wave 4.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu) struct SetterFacts {
+    pub producer: u64,
+    pub encoder: u64,
+    pub encoder_cb: u64,
+    pub invocation: u64,
+    pub site: u64,
+    pub index: u32,
+    pub table: u64,
+    pub map_gen: u64,
+    pub pair_address: u64,
+    pub committed_pair: [u32; 2],
+    pub count_address: u64,
+    pub committed_count: u32,
+    pub cached_address: u64,
+    pub cached_word: u32,
+}
+
+/// SW `title_hook` at the feed: the one hook the title completed for this block and pair index, or
+/// `clip_pair_unreceipted`.
+#[allow(dead_code)] // The feed lands with lane C2-W's wave 4.
+pub(in crate::gpu) fn setter_receipt(
+    epoch: u64, cb: u64, generation: u64, block: u64, index: u32,
+) -> Result<SetterFacts, StampRefusal> {
+    let found = generation_of(epoch, cb, generation)?;
+    found.check()?;
+    let Some(journal) = found.journal.try_lock() else {
+        found.busy_or_late();
+        return Err(StampRefusal::SharedWriter);
+    };
+    let at = journal.pairs.partition_point(|pair| (pair.hook.block, pair.hook.pair) < (block, index));
+    let pair = journal.pairs.get(at).filter(|pair| (pair.hook.block, pair.hook.pair) == (block, index))
+        .ok_or(StampRefusal::PairUnreceipted)?;
+    let hook = &pair.hook;
+    let pair_address = hook.pairs.checked_add(u64::from(index) * 8).ok_or(StampRefusal::PairUnreceipted)?;
+    Ok(SetterFacts {
+        producer: pair.store.producer.0, encoder: pair.encoder, encoder_cb: found.key.cb,
+        invocation: pair.store.invocation, site: pair.site, index, table: hook.pairs, map_gen: pair.map_gen,
+        pair_address, committed_pair: [u32::from(CLIP_REGISTER), hook.word], count_address: block + 12,
+        committed_count: pair.count, cached_address: pair.encoder + 0xfc, cached_word: hook.word,
+    })
+}
+
+/// The title patched the 0x9F header at `cmd` in place (`field`; `words` are the resulting words, never the amount
+/// added). The patch writers carry no command buffer, so it is journaled only when the header (`cmd..cmd+16`) lies
+/// in exactly one live generation: a retired or replaced one is not taken. Two live generations that both hold it
+/// are ambiguous and both refuse (`clip_stamp_shared_writer`). With none, nothing is journaled, and a header that
+/// then differs from what the title emitted refuses at the header (`clip_stamp_block_count`). Cost, armed only:
+/// one pass over the slot bounds per patch.
+#[allow(dead_code)] // agc_cmd.rs's two patch writers call it through `stamp::patch_header` (the emit owner).
+pub(super) fn patch_header(epoch: u64, cmd: u64, field: PatchField, words: [u32; 2]) {
+    if !live(epoch) { return; }
+    let Some(table) = TABLE.get() else { return; };
+    let Some(end) = cmd.checked_add(16) else { return; };
+    work(Work::Scan, SLOTS);
+    let mut only: Option<(&Slot, Arc<Generation>)> = None;
+    let mut ambiguous = false;
+    for slot in table.slots.iter() {
+        if slot.generation.load(Acquire) == 0 { continue; }
+        if !(slot.start.load(Relaxed) <= cmd && end <= slot.end.load(Relaxed)) { continue; }
+        let Ok(held) = record(slot, epoch) else { ambiguous = true; continue; };
+        if held.retired() || slot.generation.load(Acquire) != held.key.id { continue; }
+        if let Some((_, earlier)) = only.take() {
+            earlier.fail(StampRefusal::SharedWriter);
+            held.fail(StampRefusal::SharedWriter);
+            ambiguous = true;
+        }
+        only = Some((slot, held));
+    }
+    if ambiguous { return; }
+    let Some((slot, held)) = only else { return; };
+    if let Some(emit) = Emit::begin(slot, epoch, held.key.cb) { emit.patch(cmd, field, words); }
 }
 
 pub(super) fn append_row(out: &mut String, epoch: u64, hz: u64) {
@@ -1071,6 +1386,7 @@ fn lifetime(
 struct PendingHook {
     emit: Emit,
     encoder: u64,
+    site: u64,
     hook: HookReceipt,
     map_gen: u64,
     store: Option<Store>,
@@ -1078,12 +1394,13 @@ struct PendingHook {
 
 pub(super) fn await_hook_completion(emit: Emit, site: u64, encoder: u64, captured: [u64; 6], map_gen: u64) {
     let [block, pairs, packed, data_cb, data_begin, data_end] = captured;
+    // The pin took this hook's author when it was made: this job's producer and the next invocation.
     #[cfg(test)]
-    let store = fixture::emit();
+    let store = if fixture::active() { fixture::emit() } else { emit.store };
     #[cfg(not(test))]
-    let store = None;
+    let store = emit.store;
     let pending = PendingHook {
-        emit, encoder, map_gen,
+        emit, encoder, site, map_gen,
         hook: HookReceipt { block, pairs, pair: packed as u32, word: (packed >> 32) as u32,
             data_cb, data_begin, data_end, used: false },
         store,
@@ -1094,30 +1411,31 @@ pub(super) fn await_hook_completion(emit: Emit, site: u64, encoder: u64, capture
     }
 }
 
-/// SW `install_completion`. The setter's completion callback cannot exist before the record, so the capture is
-/// kept and the pair and count stores are proven from the record's setter receipt at the fold (`settle_captures`).
-/// Takes ownership of the pin only if the capture can be kept.
-fn install_completion(_site: u64, pending: PendingHook) -> Result<(), PendingHook> {
+/// SW `install_completion`. The three hook sites are the return addresses of the title's pair-append helper call
+/// (0x1d182f0), and the helper stores the pair, the remaining count and the packet count (AddRegisters) before it
+/// returns. The game writes `[encoder+0xfc]` back before the call. So the hook runs after both stores and the
+/// completion is made here, at the hook: its reads are the game's words as they stand, and the record's setter
+/// receipt is compared with the result at the fold (`title_hook`). There is no deferred completion.
+/// Gives the pin back (and so refuses) when the hook has no author (no fiber) or is not at a hook site.
+fn install_completion(site: u64, pending: PendingHook) -> Result<(), PendingHook> {
     #[cfg(test)]
     if fixture::active() { return fixture::install(pending); }
-    let generation = Arc::clone(&pending.emit.pin.0);
-    let Some(mut journal) = generation.journal.try_lock() else { return Err(pending); };
-    if journal.captures.len() + journal.pairs.len() >= HOOKS {
-        drop(journal);
-        generation.fail(StampRefusal::ReceiptOverflow);
+    if !crate::gpu::native_pass::clip::SITES.contains(&site) {
+        pending.emit.fail(StampRefusal::HookCapture);
         return Ok(());
     }
-    if journal.captures.capacity() == journal.captures.len() { work(Work::Allocation, 1); }
-    journal.captures.push(Capture { encoder: pending.encoder, hook: pending.hook });
+    let Some(store) = pending.store else { return Err(pending); };
+    complete_hook(pending, store);
     Ok(())
 }
 
-/// SW `title_hook`: the author of the committed pair and final count, from the setter receipt the record holds
-/// for this capture. Missing author or completion is `clip_stamp_shared_writer`.
-fn title_hook(pass: Option<&dp::Record>, key: Construction, capture: &Capture) -> Result<Store, StampRefusal> {
+/// SW `title_hook`: the record's setter receipt for this hook must describe the same hook: block, pair index,
+/// the pair and count the title stored, the cached word, and the same producer, encoder, site and invocation the
+/// title's own capture named. Missing receipt, author or completion is `clip_stamp_shared_writer`.
+fn title_hook(pass: Option<&dp::Record>, key: Construction, pair: &Pair) -> Result<Store, StampRefusal> {
     let record = pass.ok_or(StampRefusal::SharedWriter)?;
     let life = life_of(record, key).ok_or(StampRefusal::SharedWriter)?;
-    let hook = &capture.hook;
+    let hook = &pair.hook;
     let mut found = None;
     for block in record.blocks() {
         if block.command.buffer != life || block.command.packet != hook.block { continue; }
@@ -1127,11 +1445,13 @@ fn title_hook(pass: Option<&dp::Record>, key: Construction, capture: &Capture) -
     }
     let setter = found.ok_or(StampRefusal::SharedWriter)?;
     let pair_address = hook.pairs.checked_add(u64::from(hook.pair) * 8);
-    if setter.encoder != capture.encoder || setter.encoder_cb != key.cb || setter.construction.object != key.cb
+    if setter.encoder != pair.encoder || setter.encoder_cb != key.cb || setter.construction.object != key.cb
         || setter.construction.stamp_generation != key.id || setter.invocation == 0 || setter.site == 0
+        || setter.site != pair.site
         || Some(setter.pair_address) != pair_address || Some(setter.committed_count) != hook.pair.checked_add(1)
         || setter.committed_pair[0] != u32::from(CLIP_REGISTER)
         || setter.encoder.checked_add(0xfc) != Some(setter.cached_address)
+        || setter.producer != pair.store.producer.0 || setter.invocation != pair.store.invocation
     {
         return Err(StampRefusal::SharedWriter);
     }
@@ -1139,44 +1459,24 @@ fn title_hook(pass: Option<&dp::Record>, key: Construction, capture: &Capture) -
     Ok(Store { producer: Producer(setter.producer), invocation: setter.invocation })
 }
 
-/// Turn the captures a hook left into completed pair receipts. Each one needs the record's matching setter.
-fn settle_captures(
-    generation: &Generation, journal: &mut Journal, pass: Option<&dp::Record>,
-) -> Result<(), StampRefusal> {
-    if journal.captures.is_empty() { return Ok(()); }
-    let captures = std::mem::take(&mut journal.captures);
-    charge(captures.len() * 4)?;
-    for capture in captures {
-        let store = match title_hook(pass, generation.key, &capture) {
-            Ok(store) => store,
-            Err(reason) => {
-                generation.fail(reason);
-                return Err(reason);
-            }
-        };
-        let hook = capture.hook;
-        let Some(count) = hook.pair.checked_add(1) else {
-            generation.fail(StampRefusal::HookCapture);
-            return Err(StampRefusal::HookCapture);
-        };
-        let id = (hook.block, hook.pair);
-        let at = journal.pairs.partition_point(|pair| (pair.hook.block, pair.hook.pair) < id);
-        if journal.pairs.get(at).is_some_and(|pair| (pair.hook.block, pair.hook.pair) == id) {
-            generation.fail(StampRefusal::PairUnreceipted);
-            return Err(StampRefusal::PairUnreceipted);
+/// Check every completed hook of the construction against the record's setter receipts. With no record, or a
+/// receipt that does not agree, the construction is refused: a hook the record cannot vouch for is never credited.
+fn check_pairs(generation: &Generation, journal: &Journal, pass: Option<&dp::Record>) -> Result<(), StampRefusal> {
+    if journal.pairs.is_empty() { return Ok(()); }
+    #[cfg(test)]
+    if fixture::active() { return Ok(()); }
+    charge(journal.pairs.len() * 4)?;
+    for pair in &journal.pairs {
+        if let Err(reason) = title_hook(pass, generation.key, pair) {
+            generation.fail(reason);
+            return Err(reason);
         }
-        if journal.pairs.len() == HOOKS {
-            generation.fail(StampRefusal::ReceiptOverflow);
-            return Err(StampRefusal::ReceiptOverflow);
-        }
-        journal.pairs.insert(at, Pair { hook, store, count });
     }
     Ok(())
 }
 
-#[allow(dead_code)]
 fn complete_hook(pending: PendingHook, store: Store) {
-    let PendingHook { emit, encoder, hook, map_gen, store: expected } = pending;
+    let PendingHook { emit, encoder, site, hook, map_gen, store: expected } = pending;
     let generation = &emit.pin.0;
     if generation.check().is_err() { return; }
     if expected != Some(store) {
@@ -1218,7 +1518,8 @@ fn complete_hook(pending: PendingHook, store: Store) {
         generation.fail(StampRefusal::PairUnreceipted);
         return;
     }
-    journal.pairs.insert(at, Pair { hook, store, count });
+    if journal.pairs.capacity() == journal.pairs.len() { work(Work::Allocation, 1); }
+    journal.pairs.insert(at, Pair { hook, store, count, encoder, site, map_gen });
 }
 
 /// The exact accepted occurrence and its witnessed predecessor, supplied by UE.
@@ -1694,14 +1995,14 @@ fn scan(
         _ => None,
     };
     let lease = construction_lease(record.key, region.as_ref(), &span);
-    let primary = title_primary(pass_ref, record.key);
+    let primary = title_primary(pass_ref, record);
     check_span(record.key, &span, map_gen)?;
     let words = read_stream(&span, map_gen)?;
     let Some(mut journal) = record.journal.try_lock() else {
         record.busy_or_late();
         return Err(StampRefusal::SharedWriter);
     };
-    settle_captures(record, &mut journal, pass_ref)?;
+    check_pairs(record, &journal, pass_ref)?;
     if journal.packets.first().is_some_and(|packet| packet.start < span.start)
         || journal.packets.last().is_some_and(|packet| packet.end > span.end)
     {
@@ -1738,7 +2039,7 @@ fn scan(
         charge(head_len)?;
         head[..head_len].copy_from_slice(&packet[..head_len]);
         let form = Form { addr: address, kind, aux, head, len: head_len, value: 0 };
-        let store = emit.and_then(|emit| emit.store.or(recorded));
+        let store = emit.and_then(|emit| author(emit.store, recorded));
         let effect = match kind {
             Kind::Set => {
                 require_primary(record, primary, lease.as_deref(), store, address, len)?;
@@ -1984,7 +2285,7 @@ fn indexed_pairs(
             return Err(StampRefusal::SharedWriter);
         }
     }
-    if last.is_some() { require_primary(record, primary, lease, emit.and_then(|emit| emit.store.or(recorded)), form.addr, 4)?; }
+    if last.is_some() { require_primary(record, primary, lease, emit.and_then(|emit| author(emit.store, recorded)), form.addr, 4)?; }
     if window.is_none() || lease.is_none() { return Err(unstable(record.key.epoch, true)); }
     Ok((Arc::new(block), last))
 }

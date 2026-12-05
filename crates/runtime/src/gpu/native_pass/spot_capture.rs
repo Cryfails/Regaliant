@@ -1,6 +1,6 @@
 //! Producer evidence for one Spot light, before any command is consumed.
 use super::{BindTargets, Bounds, Memory, PassSlot, SPOT, dword, qword};
-use super::super::readers::PacketHeader;
+use super::super::readers::{PacketHeader, StreamTable, TableRefusal};
 use parking_lot::Mutex;
 use super::super::sw_feed;
 use std::{collections::{BTreeMap, BTreeSet, VecDeque}, sync::{Arc, OnceLock}};
@@ -212,7 +212,9 @@ pub(in crate::gpu::native_pass) struct DrawReceipt {
     pub draw_range: [u32; 2],
     pub root: Option<[u32; 2]>,
     pub index: Option<[u32; 4]>,
-    pub stream: Option<(u64, [[u32; 4]; 11])>,
+    /// 7B's kept stream table of this draw's root call (`readers::StreamTable`), or the refusal it names. `None`:
+    /// no table was looked up for the draw (the guard path never fills it; a row draw's root call has no receipt).
+    pub stream: Option<Result<StreamTable, TableRefusal>>,
     pub pair: Option<(u64, PacketHeader, Option<PacketHeader>)>,
 }
 

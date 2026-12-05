@@ -7,7 +7,7 @@
 //! or a record word read from the protected copy (class CardData, the reaching generation of its storage). Every value
 //! with no traced source is `Field::Unreadable`, never a default: the render extent and the null colours (F5), the
 //! pixel shader's T# words unless they came through `Builder::reference` (F6), the dynamic vertex flag, the index V#
-//! and the stream table unless a receipt has them (F7; no proven read of the stream exists yet), the start instance,
+//! and the stream table unless 7B's kept table of the draw's root call has it (F7; a refusal of the table is the draw's), the start instance,
 //! and the setters' console reset evidence unless the census is complete. The record's own vetoes (a draw whose write
 //! evidence is unknown) refuse by their own name.
 //!
@@ -42,6 +42,7 @@ use crate::gpu::native_pass::packet::{
     depth_pass as dp,
     spot::{DepthBranch, DrawReceipt, SealWindow, SpotPassCapture},
 };
+use crate::gpu::native_pass::readers::{StreamTable, TableRefusal};
 use crate::gpu::native_pass::{setters, sw_feed};
 
 /// The slot lowering's register list: the 27 pass words come first, the draw words after.
@@ -61,6 +62,38 @@ fn unread<T>(field: &'static str, why: &'static str) -> Field<T> { Field::unread
 fn unread_refusal(field: &'static str) -> Refused { Refused { reason: SlotRefusal::StateUnread, field } }
 
 fn refused_name(refused: Refused) -> &'static str { refused.name() }
+
+/// The next RVA of the stream refusals: the stream selection check (`0xa23318`).
+const STREAM_RVA: u32 = 0xa23318;
+
+/// The draw's stream from 7B's kept table: the game's 11 V# and the table's address, versioned by the table's birth
+/// stamp (`generation`, never 0: 0 is no identity and the field is unreadable). Pure over the parts, so a test needs
+/// no receipt.
+fn vertex_stream(words: [[u32; 4]; 11], source: u64, generation: u64, mapping: u64) -> Field<VertexStream> {
+    if generation == 0 { return Field::unreadable("draw.stream", TableRefusal::BindingUnproven.name(), STREAM_RVA); }
+    card(VertexStream { vsharp: words, pointer: source }, mapping, generation)
+}
+
+/// `draw.stream` of one draw: the kept table of its root call, or the refusal the table gave by its own name (no
+/// table looked up is `slot_state_unread`). A row draw (return `0xab586f`) joins only when 7B's frame proof held;
+/// its root call keeps no table, so it is the refusal 7B returns, never a table of another draw.
+fn stream_field(stream: Option<&Result<StreamTable, TableRefusal>>, mapping: u64) -> Field<VertexStream> {
+    match stream {
+        Some(Ok(table)) => vertex_stream(table.words(), table.source(), table.generation(), mapping),
+        Some(Err(why)) => Field::unreadable("draw.stream", why.name(), STREAM_RVA),
+        None => Field::unreadable("draw.stream", TableRefusal::StateUnread.name(), STREAM_RVA),
+    }
+}
+
+/// The name a refusal of the lowering is reported under. The lowering sees an unreadable `draw.stream` as
+/// `slot_state_unread`; when the table refused, the table's own name stands (`slot_binding_unproven`,
+/// `awaiting_g6_g7_proof`). Any other refusal keeps its name.
+fn lowering_name(refused: Refused, receipt: &DrawReceipt) -> &'static str {
+    match (refused.reason, refused.field, &receipt.stream) {
+        (SlotRefusal::StateUnread, "draw.stream", Some(Err(why))) => why.name(),
+        _ => refused.name(),
+    }
+}
 
 /// One draw's record words: each of `CARD_REGS` as the draw saw it, with the reaching generation of its storage.
 struct Context<'a> {
@@ -199,9 +232,9 @@ fn slot_words(record: &dp::Record, ctx: &Context<'_>, receipt: &DrawReceipt, cap
         primitive: title(receipt.primitive, serial),
         draw_range: title(receipt.draw_range, serial),
         index: receipt.index.map_or_else(|| unread("draw.index", "index_vsharp_untraced"), |index| title(index, serial)),
-        // F7: the stream table and its pointer have no proven read yet (no stream receipt): Unreadable even when a
-        // receipt carries a candidate, until a read with a pinned storage exists.
-        stream: unread::<VertexStream>("draw.stream", "stream_table_untraced"),
+        // F7: 7B's kept stream table of the draw's root call (the title receipt only compares; the table is the game's
+        // own 176 bytes, live and bound to its receipt), or its refusal by name.
+        stream: stream_field(receipt.stream.as_ref(), mapping),
         // The instance count is the record's NUM_INSTANCES word; the start instance and the vertex offset have no
         // traced source, so the arguments are unreadable as a whole.
         args: match instances {
@@ -315,7 +348,7 @@ impl LiveFacts {
         let mut part_words = PartWords::default();
         for ((draw, receipt), ctx) in draws.iter().zip(&receipts).zip(&contexts) {
             let words = slot_words(&record, ctx, receipt, &capture, &draw.key).map_err(refused_name)?;
-            let slot = SlotDraw::from_words_armed(armed, &pass, &words).map_err(refused_name)?;
+            let slot = SlotDraw::from_words_armed(armed, &pass, &words).map_err(|refused| lowering_name(refused, receipt))?;
             let stored = slot.lookup(store).map_err(refused_name)?;
             let run = slot.bind(&stored, guest, resolver, &mut part_words, &mut packed).map_err(refused_name)?;
             let reads_unread = stored.lowered.pixel.as_ref().is_some_and(|(stage, _)| !stage.resources.is_empty());
@@ -500,6 +533,50 @@ mod tests {
         assert_eq!(build(true, vec![receipt(DRAW_AT, false)]).err(), Some("spot_draw_unread"));
         assert_eq!(build(true, vec![receipt(DRAW_AT, true), receipt(DRAW_AT + 40, true)]).err(), Some("spot_draw_unread"));
         assert_eq!(build(true, Vec::new()).err(), Some("spot_draw_unread"));
+    }
+
+    fn table_words() -> [[u32; 4]; 11] { std::array::from_fn(|i| [i as u32, 0x10 + i as u32, 0x20, 0x30]) }
+
+    #[test]
+    fn a_kept_table_maps_to_a_reaching_stream_field() {
+        let field = vertex_stream(table_words(), 0x6000_0000, 7, 3);
+        assert_eq!(field, Field::Read {
+            value: VertexStream { vsharp: table_words(), pointer: 0x6000_0000 }, class: Class::CardData,
+            version: Version::Reaching { mapping: 3, generation: 7 },
+        });
+        // A birth stamp of 0 is no identity: never a field.
+        assert!(matches!(vertex_stream(table_words(), 0x6000_0000, 0, 3),
+            Field::Unreadable { field: "draw.stream", trace: crate::gpu::native_pass::game::TraceId { reason: "slot_binding_unproven", .. } }));
+    }
+
+    #[test]
+    fn a_refused_table_refuses_by_its_own_name() {
+        for why in [TableRefusal::StateUnread, TableRefusal::BindingUnproven, TableRefusal::AwaitingProof] {
+            let refused = Refused { reason: SlotRefusal::StateUnread, field: "draw.stream" };
+            let mut draw = receipt(DRAW_AT, true);
+            draw.stream = Some(Err(why));
+            assert!(matches!(stream_field(draw.stream.as_ref(), 3), Field::Unreadable { field: "draw.stream", trace } if trace.reason == why.name()));
+            assert_eq!(lowering_name(refused, &draw), why.name());
+        }
+        // A retired or unbound table is slot_binding_unproven; the lowering's own reason is the table's.
+        let mut draw = receipt(DRAW_AT, true);
+        draw.stream = Some(Err(TableRefusal::BindingUnproven));
+        assert_eq!(lowering_name(Refused { reason: SlotRefusal::StateUnread, field: "draw.stream" }, &draw), "slot_binding_unproven");
+    }
+
+    #[test]
+    fn nothing_else_changes_name_and_no_table_stays_state_unread() {
+        let mut draw = receipt(DRAW_AT, true);
+        draw.stream = Some(Err(TableRefusal::BindingUnproven));
+        // Another field's refusal keeps its own name, even with a refused table.
+        assert_eq!(lowering_name(Refused { reason: SlotRefusal::StateUnread, field: "draw.index" }, &draw), "slot_state_unread");
+        assert_eq!(lowering_name(Refused { reason: SlotRefusal::IndexBounds, field: "draw.index" }, &draw), "slot_index_bounds");
+        // A draw with no looked-up table: the stream field is slot_state_unread, as before.
+        let none = receipt(DRAW_AT, true);
+        assert!(matches!(stream_field(none.stream.as_ref(), 3), Field::Unreadable { trace, .. } if trace.reason == "slot_state_unread"));
+        assert_eq!(lowering_name(Refused { reason: SlotRefusal::StateUnread, field: "draw.stream" }, &none), "slot_state_unread");
+        // The build over a receipt with a refused table still goes on to the first missing fact (F5), by its own name.
+        assert_eq!(build(true, vec![draw]).err(), Some("slot_state_unread"));
     }
 
     #[test]

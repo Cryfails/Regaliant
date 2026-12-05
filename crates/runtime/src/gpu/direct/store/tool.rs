@@ -420,6 +420,7 @@ fn load_programs(input: &Path, family: Family, reload: Option<&Folder>) -> Resul
     let rows: Vec<_> = selected.into_values().collect();
     let mut good = Vec::with_capacity(rows.len());
     let mut missing = Vec::new();
+    let mut stopped = false;
     for row in &rows {
         let result = match reload {
             Some(folder) => folder.read_capture(input, row.id, row.ps.is_some())
@@ -432,6 +433,7 @@ fn load_programs(input: &Path, family: Family, reload: Option<&Folder>) -> Resul
             Err(ReloadError::Failed(reason)) => {
                 eprintln!("A7 PROGRAM_REFUSED prog={:016x} reason={reason}", row.id);
                 missing.push(format!("{:016x}", row.id));
+                stopped |= refusal_stops_build(&reason);
             }
             Err(error) => return Err(error.result()),
         }
@@ -452,7 +454,7 @@ fn load_programs(input: &Path, family: Family, reload: Option<&Folder>) -> Resul
     let line = format!("A7 PROGRAMS expected={} found={} missing={missing_ids} store_ids={} unformed={unformed}",
         rows.len(), good.len(), ids.len());
     println!("{line}");
-    if !missing.is_empty() || good.is_empty() {
+    if stopped || good.is_empty() {
         return Err(line);
     }
     let mut captures = CaptureIds::new();
@@ -460,6 +462,13 @@ fn load_programs(input: &Path, family: Family, reload: Option<&Folder>) -> Resul
         captures.entry(program.id()).or_default().push(row.id);
     }
     Ok((coalesce(good)?, captures))
+}
+
+/// Whether a pair the offline build refuses stops the whole build. A pair without its pixel
+/// input controls is a named refusal: its PROGRAM_REFUSED row and the PROGRAMS missing= field
+/// record it, and the other pairs still build, as the runtime loader does. Any other reason stops.
+fn refusal_stops_build(reason: &str) -> bool {
+    reason != PIXEL_INPUT_CONTROL
 }
 
 fn translator_gate(switch: Option<&str>) -> Result<(), String> {
@@ -1072,6 +1081,15 @@ mod tests {
         assert_eq!(first.ps.as_ref().unwrap().key_spec().unwrap().ps_inputs,
             [PsInput { param: 3, flat: true, default: None }]);
         assert_eq!(canonical_program(missing).unwrap_err(), "pixel_input_control");
+    }
+
+    #[test]
+    fn only_a_pixel_input_control_refusal_lets_the_offline_build_continue() {
+        assert!(!refusal_stops_build(PIXEL_INPUT_CONTROL));
+        for other in ["pixel_input_control ", "Pixel_input_control", "recipe_missing",
+            "program shader store ids differ from the manifest", ""] {
+            assert!(refusal_stops_build(other), "{other:?} must stop the build");
+        }
     }
 
     fn execution_modes(words: &[u32]) -> Vec<rspirv::spirv::ExecutionMode> {

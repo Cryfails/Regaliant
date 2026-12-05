@@ -53,6 +53,8 @@ pub(super) mod overlap;
 // RRES.29: the settled-range query (transitional: old-core source, removed with the old core).
 pub(super) mod settled;
 pub(super) mod submission_prefix;
+// C2W pass buffer (tree B): the executor's one open pass, bind to close.
+pub(super) mod open_pass;
 pub(crate) use draw::{color_surface, depth_surface, pass_key, set_equal_bias, toggle_skip_vs};
 
 /// Dispatches of compute shaders on this list are skipped (`skipcs` control
@@ -17317,6 +17319,8 @@ pub struct Exec {
     /// SPAN_GEN when its oldest batch not yet submitted began (u64::MAX:
     /// none), registered in EXEC_GENS (`reap_spans`).
     open_gen: std::sync::Arc<AtomicU64>,
+    /// C2W pass buffer: the open pass (`open_pass`), None until a bind opens one.
+    pass: open_pass::PassSlot,
     /// The graphics queue's family (command processor and parallel
     /// workers): batch-start copies are shared (`gpu::precache`).
     shares_pre: bool,
@@ -19621,6 +19625,7 @@ impl Exec {
                     EXEC_GEN_NAMES.lock().push(name.to_string());
                     g
                 },
+                pass: Default::default(),
                 shares_pre: true,
                 shared_pending: Vec::new(),
                 shared_kept: Vec::new(),
@@ -19911,6 +19916,9 @@ impl Exec {
         let _excluded = obs::timing::exclude_if_enabled();
         if w2::armed() { self.w2_requested_slot = self.cur; }
         self.batch_count += 1;
+        if self.pass.is_open() {
+            self.pass_batch_begun();
+        }
         self.repeat = None;
         // (Its batch-start copy segment tried again in each batch: a refusal in the window after a
         // failed allocation had turned them off for the session, on every executor of each 3.5-4 GB
@@ -20849,6 +20857,7 @@ impl Exec {
             C42X[X_INFL_N].fetch_add(1, Ordering::Relaxed);
             C42X[X_INFL_MAX].fetch_max(k, Ordering::Relaxed);
         }
+        // (An open pass survives a submission: it spans up to `open_pass::PASS_BATCH_CAP` batches; the other reset sites drop it.)
         self.open_gen.store(u64::MAX, Ordering::SeqCst);
         if !self.fe2_up.is_empty() {
             if !pre_on_c {
@@ -20994,6 +21003,7 @@ impl Exec {
         self.late_clear();
         self.label_close();
         if self.closed.is_empty() {
+            self.pass_batch_dropped();
             self.open_gen.store(u64::MAX, Ordering::SeqCst);
         }
         self.end_rendering();
@@ -29706,7 +29716,8 @@ impl Exec {
             self.held_promises.clear();
         }
         // (Closed batches left, a held run's: their imports are still to be kept.)
-        if self.quiet() {
+        if self.quiet_without_pass() {
+            self.pass_batch_dropped();
             self.open_gen.store(u64::MAX, Ordering::SeqCst);
         }
         last
@@ -29714,7 +29725,7 @@ impl Exec {
 
     /// All work that could still get a batch sequence has left this executor.
     pub(in crate::gpu) fn quiet(&self) -> bool {
-        !self.recording && self.closed.is_empty() && self.parked == 0
+        self.quiet_without_pass() && !self.pass.is_open()
     }
 
     /// A worker's chunk is recorded (`tune turn_commit`): its closed batches packed for another
@@ -29839,6 +29850,7 @@ impl Exec {
             }
             // (While it records, its older value stays: the safe side.)
             if !self.recording && self.closed.is_empty() {
+                self.pass_batch_dropped();
                 self.open_gen.store(u64::MAX, Ordering::SeqCst);
             }
         }
@@ -29933,6 +29945,7 @@ impl Exec {
             self.held_promises.clear();
         }
         if !self.recording && self.parked == 0 {
+            self.pass_batch_dropped();
             self.open_gen.store(u64::MAX, Ordering::SeqCst);
         }
     }

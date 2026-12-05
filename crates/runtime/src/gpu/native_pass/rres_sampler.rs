@@ -43,6 +43,9 @@ pub(in crate::gpu::native_pass) const UNLISTED: &str = "rres_sampler_unlisted";
 /// carries its own aniso threshold, bias and perf-mip fields, and Vulkan leaves the aniso footprint to the device, so
 /// no `maxAnisotropy` value is proven to give the game's texels. Only the exact 1:1 case maps.
 pub(in crate::gpu::native_pass) const ANISO_RATIO_UNPROVEN: &str = "aniso_ratio_unproven";
+/// The name `z_filter` refuses under when either xy filter is aniso-class (2 or 3), whatever the ratio: how the z filter
+/// combines with the aniso filter modes is not proven, so no value of it maps there.
+pub(in crate::gpu::native_pass) const Z_FILTER_WITH_ANISO_FILTER_UNPROVEN: &str = "z_filter_with_aniso_filter_unproven";
 /// The startup list holds more distinct samplers than the cap.
 pub(in crate::gpu::native_pass) const CAP: &str = "rres_sampler_cap";
 
@@ -144,7 +147,8 @@ const UNMAPPED: [&[(u32, &str)]; 4] = [
 /// the condition that makes it a no-op or a one-to-one in Vulkan (draft DRAFT-SAMPLER-THREE-FIELDS, native: not yet
 /// checked):
 /// - `z_filter` 2 (linear) with both xy filters linear-class (bit 0 set), or 1 (point) with both point-class. Vulkan
-///   `LINEAR`/`NEAREST` min and mag filters already filter the z axis of a 3D image the same way. Value 3 never maps.
+///   `LINEAR`/`NEAREST` min and mag filters already filter the z axis of a 3D image the same way. Value 3 never maps. With either xy filter
+///   aniso-class (2 or 3) it never maps, at any ratio (`Z_FILTER_WITH_ANISO_FILTER_UNPROVEN`).
 /// - `aniso_threshold` only when anisotropy is off: ratio 0 and neither xy filter aniso-class (2 or 3). The field
 ///   acts only inside anisotropic filtering.
 /// Every other field in the table has no proven mapping and refuses by name when nonzero.
@@ -152,12 +156,25 @@ fn proven_unmapped(s: [u32; 4], name: &str) -> bool {
     let (mag, min) = (field(s[2], 20, 2), field(s[2], 22, 2));
     match name {
         "z_filter" => match field(s[2], 24, 2) {
+            _ if mag >= 2 || min >= 2 => false,
             2 => mag & 1 == 1 && min & 1 == 1,
             1 => mag & 1 == 0 && min & 1 == 0,
             _ => false,
         },
         "aniso_threshold" => field(s[0], 9, 3) == 0 && mag < 2 && min < 2,
         _ => false,
+    }
+}
+
+/// The name a nonzero `UNMAPPED` field refuses under, or `None` when it maps. One function for `decode` and
+/// `unread_fields`, so they cannot disagree. `z_filter` under an aniso-class xy filter has its own name.
+fn unread_name(s: [u32; 4], name: &'static str) -> Option<&'static str> {
+    if proven_unmapped(s, name) {
+        None
+    } else if name == "z_filter" && (field(s[2], 20, 2) >= 2 || field(s[2], 22, 2) >= 2) {
+        Some(Z_FILTER_WITH_ANISO_FILTER_UNPROVEN)
+    } else {
+        Some(name)
     }
 }
 
@@ -181,7 +198,7 @@ pub(in crate::gpu::native_pass) fn unread_fields(s: [u32; 4]) -> Vec<UnreadField
     let mut out = Vec::new();
     for (word, (value, table)) in s.iter().zip(UNMAPPED.iter()).enumerate() {
         for &(mask, name) in *table {
-            if value & mask != 0 && !proven_unmapped(s, name) {
+            if let Some(name) = unread_name(s, name).filter(|_| value & mask != 0) {
                 out.push(UnreadField { word, name, bits: value & mask });
             }
         }
@@ -204,7 +221,7 @@ fn field(v: u32, lo: u32, n: u32) -> u32 {
 pub(in crate::gpu::native_pass) fn decode(s: [u32; 4], compare: bool, caps: SamplerCaps) -> Result<SamplerSpec, SamplerRefusal> {
     for (word, table) in s.iter().zip(UNMAPPED.iter()) {
         for &(mask, name) in *table {
-            if word & mask != 0 && !proven_unmapped(s, name) {
+            if let Some(name) = unread_name(s, name).filter(|_| word & mask != 0) {
                 return refuse(BITS_UNMAPPED, name);
             }
         }
@@ -592,7 +609,18 @@ mod tests {
         // z_filter 2 (linear) with linear-class xy filters, 1 (point) with point-class: the Vulkan filters already do it.
         assert!(decode(with(plain(), 2, linear | z(2)), false, CAPS).is_ok());
         assert!(decode(with(plain(), 2, point | z(1)), false, CAPS).is_ok());
-        assert!(decode(with(plain(), 2, (3 << 22) | (3 << 20) | z(2)), false, CAPS).is_ok());
+        // Any aniso-class xy filter (2 or 3) refuses z_filter by its own name, any value, with ratio 0 too.
+        for (min, mag) in [(2u32, 1u32), (1, 2), (2, 2), (3, 3), (3, 0), (0, 2)] {
+            for zv in 1..4u32 {
+                let s2 = (min << 22) | (mag << 20) | z(zv);
+                let want = (BITS_UNMAPPED, Z_FILTER_WITH_ANISO_FILTER_UNPROVEN);
+                assert_eq!(refusal(decode(with(plain(), 2, s2), false, CAPS)), want, "s2 {s2:#x}");
+                let got = unread_fields(with(plain(), 2, s2));
+                assert_eq!(got.iter().map(|f| f.name).collect::<Vec<_>>(), [Z_FILTER_WITH_ANISO_FILTER_UNPROVEN], "s2 {s2:#x}");
+            }
+            // The same filters with z_filter 0 map (nothing unread).
+            assert!(decode(with(plain(), 2, (min << 22) | (mag << 20)), false, CAPS).is_ok(), "{min} {mag}");
+        }
         // Any other pairing, and value 3, refuses by name.
         for s2 in [point | z(2), linear | z(1), (1 << 22) | z(2), (1 << 20) | z(2), point | z(3), linear | z(3)] {
             assert_eq!(refusal(decode(with(plain(), 2, s2), false, CAPS)), (BITS_UNMAPPED, "z_filter"), "s2 {s2:#x}");
@@ -614,12 +642,12 @@ mod tests {
         assert!(unread_fields(plain()).is_empty());
         assert!(unread_fields([0, 0, 0, 0]).is_empty());
         // Several unread fields at once, across words: all named, in word then field order, with their own bits.
-        // The aniso-class xy filter keeps aniso_threshold unread; the 3 in z_filter never maps.
+        // The aniso-class xy filter keeps aniso_threshold and z_filter unread.
         let words = [(1 << 15) | (5 << 16) | (1 << 31), 0xab << 24, (1 << 14) | (3 << 24) | (1 << 31) | (2 << 22), 0x123 | (1 << 20)];
         let got = unread_fields(words);
         let want = [
             (0, "force_unnormalized", 1 << 15), (0, "aniso_threshold", 5 << 16), (0, "s0_bit31", 1 << 31),
-            (1, "perf_mip_z", 0xab << 24), (2, "lod_bias_sec", 1 << 14), (2, "z_filter", 3 << 24),
+            (1, "perf_mip_z", 0xab << 24), (2, "lod_bias_sec", 1 << 14), (2, Z_FILTER_WITH_ANISO_FILTER_UNPROVEN, 3 << 24),
             (2, "aniso_override", 1 << 31), (3, "border_color_ptr", 0x123), (3, "s3_reserved", 1 << 20),
         ];
         assert_eq!(got.iter().map(|f| (f.word, f.name, f.bits)).collect::<Vec<_>>(), want);
@@ -635,6 +663,8 @@ mod tests {
                 let mut s = [0; 4];
                 s[2] = 2 << 22;
                 s[word] |= mask;
+                // With the aniso-class filter in s[2], z_filter carries its own refusal name.
+                let name = if name == "z_filter" { Z_FILTER_WITH_ANISO_FILTER_UNPROVEN } else { name };
                 assert_eq!(unread_fields(s), vec![UnreadField { word, name, bits: mask }], "{name}");
             }
         }
@@ -656,13 +686,13 @@ mod tests {
 
     #[test]
     fn rres_sampler_real_spot_words_still_refuse_naming_each_refusal() {
-        // z_filter 2 (linear, with linear-class xy filters) and aniso_threshold 6 (with anisotropy off) map one to one.
+        // z_filter 2 (linear, with linear-class xy filters) and aniso_threshold 6 (with anisotropy off) map one to one in A.
         // trunc_coord cannot be expressed in Vulkan, so all three still refuse. B and C also name the 4:1 anisotropy
-        // (B's threshold is unread too, as its anisotropy is on). Nothing here is mapped by guess.
+        // and, with aniso-class xy filters, z_filter as unproven (B's threshold is unread too, as its anisotropy is on). Nothing here is mapped by guess.
         let want: [&[(usize, &str, u32)]; 3] = [
             &[(0, "trunc_coord", 1 << 27)],
-            &[(0, "aniso_threshold", 3 << 17), (0, "trunc_coord", 1 << 27), (0, ANISO_RATIO_UNPROVEN, 2 << 9)],
-            &[(0, "trunc_coord", 1 << 27), (0, ANISO_RATIO_UNPROVEN, 2 << 9)],
+            &[(0, "aniso_threshold", 3 << 17), (0, "trunc_coord", 1 << 27), (2, Z_FILTER_WITH_ANISO_FILTER_UNPROVEN, 2 << 24), (0, ANISO_RATIO_UNPROVEN, 2 << 9)],
+            &[(0, "trunc_coord", 1 << 27), (2, Z_FILTER_WITH_ANISO_FILTER_UNPROVEN, 2 << 24), (0, ANISO_RATIO_UNPROVEN, 2 << 9)],
         ];
         for (i, (words, binds, views)) in REAL_SPOT_WORDS.iter().enumerate() {
             let got = unread_fields(*words);
@@ -678,7 +708,8 @@ mod tests {
             match i {
                 0 => assert!(decode(no_trunc, false, CAPS).is_ok()),
                 1 => assert_eq!(refusal(decode(no_trunc, false, CAPS)), (BITS_UNMAPPED, "aniso_threshold")),
-                _ => assert_eq!(refusal(decode(no_trunc, false, CAPS)), (ANISO_RATIO_UNPROVEN, "max_aniso_ratio")),
+                // B and C have aniso-class xy filters (3): z_filter refuses by its own name before the ratio is checked.
+                _ => assert_eq!(refusal(decode(no_trunc, false, CAPS)), (BITS_UNMAPPED, Z_FILTER_WITH_ANISO_FILTER_UNPROVEN)),
             }
         }
     }

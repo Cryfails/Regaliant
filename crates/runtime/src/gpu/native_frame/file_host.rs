@@ -50,7 +50,8 @@ pub const HOLE_BLOCK_UNREADABLE: &str = "block_unreadable";
 pub struct Display {
     pub width: u32,
     pub height: u32,
-    pub format: u32,
+    /// The video-out pixel format word as the title set it: 64 bits wide (the save writes it whole).
+    pub format: u64,
     pub address: u64,
 }
 
@@ -117,7 +118,7 @@ impl Meta {
                     display.push(Some(Display {
                         width: w.trim().parse().map_err(|_| bad())?,
                         height: h.trim().parse().map_err(|_| bad())?,
-                        format: u32::try_from(parse_num(code).ok_or_else(bad)?).map_err(|_| bad())?,
+                        format: parse_num(code).ok_or_else(bad)?,
                         address: parse_hex(addr).ok_or_else(bad)?,
                     }));
                 }
@@ -570,7 +571,7 @@ impl Host for FileHost {
         let (flip, d) = (self.save.meta.flip[i], self.save.meta.display[i]);
         // The save names no display for this frame: the flip fails (counted as flip_failed), no size is guessed.
         let Some(d) = d else { return Err(ERR_NO_DISPLAY) };
-        Ok(FlipInfo { display_ordinal: flip, address: d.address, width: d.width, height: d.height, pitch: 0, pixel_format: d.format as u64 })
+        Ok(FlipInfo { display_ordinal: flip, address: d.address, width: d.width, height: d.height, pitch: 0, pixel_format: d.format })
     }
 
     fn display_busy(&self, _handle: i32, _index: i32) -> bool {
@@ -791,6 +792,9 @@ mod tests {
         let m = Meta::parse(ok).unwrap();
         assert_eq!((m.screen.as_str(), m.frames, m.flip[0]), ("4-2v6", 1, 7));
         assert_eq!(m.display[0], Some(Display { width: 3840, height: 2160, format: 2, address: 0x4_0000_0000 }));
+        // The live save writes the whole 64-bit pixel format word (seen: 9295429631463129088 for a 3840x2160 display).
+        let wide = Meta::parse(&ok.replace(":2:", ":9295429631463129088:")).unwrap();
+        assert_eq!(wide.display[0].unwrap().format, 9_295_429_631_463_129_088);
         assert!(Meta::parse(&ok.replace("NFSAVE1", "NFSAVE2")).unwrap_err().contains("NFSAVE1"));
         assert!(Meta::parse(&ok.replace("frame.0.flip=7\n", "")).unwrap_err().contains("frame.0.flip"));
     }

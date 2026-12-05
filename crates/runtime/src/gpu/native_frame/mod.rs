@@ -86,6 +86,26 @@ pub(crate) fn current_sink() -> Arc<dyn FlipSink> {
     SINK.read().clone().unwrap_or_else(|| Arc::new(NoSink))
 }
 
+/// Flips handed to the sink since the boot began (every `FlipSink::flip` call).
+static FLIPS_SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Counts one flip handed to the sink; the reader calls it just before the sink's `flip`.
+pub(crate) fn note_flip_call() {
+    FLIPS_SEEN.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Cumulative present totals from the boot's start: (presented, dropped). Only the present worker knows them (the sink
+/// returns at once, so the reader cannot tell a presented flip from a dropped one).
+pub type PresentTotals = Arc<dyn Fn() -> (u64, u64) + Send + Sync>;
+
+static PRESENT_TOTALS: parking_lot::RwLock<Option<PresentTotals>> = parking_lot::RwLock::new(None);
+
+/// Lane P's worker registers its cumulative (presented, dropped) here when it starts. Until it does, the status rows
+/// print no `NFRAME PRESENT` row (a missing row is a gap, never a made-up number).
+pub fn set_present_totals(f: PresentTotals) {
+    *PRESENT_TOTALS.write() = Some(f);
+}
+
 /// Keeps lane P's worker alive for the process (the worker's drop ends its thread).
 static PRESENT_WORKER: parking_lot::Mutex<Option<Box<dyn std::any::Any + Send>>> = parking_lot::Mutex::new(None);
 
@@ -364,9 +384,11 @@ struct Registry {
     window: Option<OpenWindow>,
     /// The last epoch a window was reported for (an armed window reports once).
     reported: u64,
+    /// Every stop met since the readers started: (queue, name).
+    stops: Vec<(String, String)>,
 }
 
-static REGISTRY: parking_lot::Mutex<Registry> = parking_lot::Mutex::new(Registry { slots: Vec::new(), window: None, reported: 0 });
+static REGISTRY: parking_lot::Mutex<Registry> = parking_lot::Mutex::new(Registry { slots: Vec::new(), window: None, reported: 0, stops: Vec::new() });
 
 /// The armed NPASS window, if any: its epoch, label and length in flips. The NPASS machinery is
 /// reused as it is (`npass arm <label> <8|32|128>` in the area config); this module counts its own
@@ -418,6 +440,7 @@ fn window_rows(reader: &mut Reader, begin: bool, armed: u64, info: Option<(u64, 
         }
         for stop in reader.stops.drain(..) {
             let q = short(&reader.name).to_string();
+            reg.stops.push((q.clone(), stop.to_string()));
             match reg.window.as_mut() {
                 Some(w) => w.stops.push((q, stop.to_string())),
                 None => stop_rows.push(format!("NFRAME STOP name={stop} queue={q}")),
@@ -470,6 +493,37 @@ fn close_window(slots: &[Slot], w: OpenWindow) -> WindowEnd {
         })
         .collect();
     WindowEnd { label: w.label.to_string(), epoch: w.epoch, intervals: w.intervals, flips, queues, stops: w.stops }
+}
+
+/// The cumulative rows for the control command `status` (the pass line of step 1 is judged on whole-boot totals, from
+/// the title to the game's load-done note): `NFRAME READ` per queue with counts since the readers started, `NFRAME SKIP`
+/// per name, `NFRAME STOP` per stop, one `NFRAME WINDOW flips= unknown_ops=` (flips: the graphics queue's flips since the
+/// boot), and `NFRAME PRESENT flips_seen= presented= dropped=` when the present worker has registered its totals
+/// (`set_present_totals`). `flips_seen` is the count of `FlipSink::flip` calls. Counts are those the readers published
+/// at the end of their last submission. The windowed rows are separate and unchanged.
+pub fn status_rows() -> Vec<String> {
+    let mut rows = {
+        let g = REGISTRY.lock();
+        let flips = g.slots.iter().find(|s| s.name == "gfx").map_or(0, |s| s.counts.flips);
+        let end = WindowEnd {
+            label: "boot".into(),
+            epoch: 0,
+            intervals: 0,
+            flips,
+            queues: g.slots.iter().map(|s| QueueWindow { queue: s.name.clone(), counts: s.counts, skips: s.skips.clone() }).collect(),
+            stops: g.stops.clone(),
+        };
+        render_rows(&end)
+    };
+    let seen = FLIPS_SEEN.load(Ordering::Relaxed);
+    match PRESENT_TOTALS.read().as_ref() {
+        Some(totals) => {
+            let (presented, dropped) = totals();
+            rows.push(format!("NFRAME PRESENT flips_seen={seen} presented={presented} dropped={dropped}"));
+        }
+        None => rows.push(format!("NFRAME NOTE present_totals=unwired flips_seen={seen}")),
+    }
+    rows
 }
 
 /// Test hook: forget every published queue and window.

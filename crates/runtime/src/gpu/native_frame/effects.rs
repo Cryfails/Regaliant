@@ -689,6 +689,7 @@ impl Reader {
                     Some(s) => s.clone(),
                     None => super::current_sink(),
                 };
+                super::note_flip_call();
                 sink.flip(ordinal, info.address, info.width, info.height, info.pixel_format as u32);
             }
             Err(error) => {

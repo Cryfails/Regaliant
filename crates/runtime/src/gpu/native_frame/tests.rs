@@ -872,3 +872,72 @@ fn native_frame_a_stop_closes_the_window_at_once_and_prints_its_row() {
     assert_eq!(stops, vec![format!("NFRAME STOP name={} queue=gfx", name::STOP_BAD_HEADER)]);
     super::reset_registry();
 }
+
+#[test]
+fn native_frame_status_rows_are_whole_boot_totals_in_the_scorers_shape() {
+    let _turn = REGISTRY_TURN.lock();
+    super::reset_registry();
+    let mut gfx = Rig::new();
+    let mut acb = Rig::named("gpu-acb0x50", 0x50);
+    let flip = || private(pop::FLIP, &[1, 0, 0, 0, 0]);
+    let draw = || pkt(op::DRAW_INDEX_AUTO, &[3, 0]);
+    // No window is armed at all: the status rows still count from the boot's start.
+    for _ in 0..3 {
+        submission(&mut gfx, &cat(&[draw(), draw(), pkt(0x45, &[1]), flip()]));
+        assert!(super::window_rows(&mut gfx.reader, false, 0, None).0.is_empty());
+    }
+    submission(&mut acb, &cat(&[pkt(op::DISPATCH_DIRECT, &[1, 1, 1, 1])]));
+    let _ = super::window_rows(&mut acb.reader, false, 0, None);
+    let rows = super::status_rows();
+    let parsed: Vec<_> = rows.iter().map(|r| fields(r)).collect();
+    let reads: Vec<_> = parsed.iter().filter(|(k, _)| k == "READ").collect();
+    assert_eq!(reads.len(), 2, "{rows:?}");
+    let g = &reads.iter().find(|(_, f)| f["queue"] == "gfx").unwrap().1;
+    assert_eq!((g["draws"].as_str(), g["flips"].as_str(), g["submits"].as_str()), ("6", "3", "3"), "{rows:?}");
+    let a = &reads.iter().find(|(_, f)| f["queue"] == "acb0x50").unwrap().1;
+    assert_eq!((a["dispatches"].as_str(), a["submits"].as_str()), ("1", "1"));
+    let skip: Vec<_> = parsed.iter().filter(|(k, _)| k == "SKIP").collect();
+    assert_eq!((skip.len(), skip[0].1["name"].as_str(), skip[0].1["count"].as_str()), (1, "unknown_op_0x45", "3"));
+    let windows: Vec<_> = parsed.iter().filter(|(k, _)| k == "WINDOW").collect();
+    assert_eq!(windows.len(), 1, "exactly one WINDOW row");
+    assert_eq!((windows[0].1["flips"].as_str(), windows[0].1["unknown_ops"].as_str()), ("3", "3"));
+    // No present totals registered: no PRESENT row (a gap, not a made-up number), only a note the scorer does not read.
+    assert!(parsed.iter().all(|(k, _)| k != "PRESENT"), "{rows:?}");
+    assert!(rows.iter().any(|r| r.starts_with("NFRAME NOTE present_totals=unwired")));
+    // With the worker's totals: PRESENT carries flips_seen (the sink calls), presented and dropped.
+    super::set_present_totals(Arc::new(|| (5, 2)));
+    let rows = super::status_rows();
+    let present: Vec<_> = rows.iter().map(|r| fields(r)).filter(|(k, _)| k == "PRESENT").collect();
+    assert_eq!(present.len(), 1, "{rows:?}");
+    assert_eq!((present[0].1["presented"].as_str(), present[0].1["dropped"].as_str()), ("5", "2"));
+    assert!(present[0].1["flips_seen"].parse::<u64>().unwrap() >= 3, "the sink was called for each flip");
+    *super::PRESENT_TOTALS.write() = None;
+    // A stop is in the totals for good.
+    submission(&mut gfx, &[0x4000_0000]);
+    let _ = super::window_rows(&mut gfx.reader, false, 0, None);
+    assert!(super::status_rows().iter().any(|r| r == &format!("NFRAME STOP name={} queue=gfx", name::STOP_BAD_HEADER)));
+    super::reset_registry();
+}
+
+#[test]
+fn native_frame_agc_driver_submit_callers_skip_the_old_preparation_in_a_native_boot() {
+    // hle/libs/agcdriver.rs: both callers of `gpu::submit` take the selector before any old-core preparation.
+    let src = include_str!("../../hle/libs/agcdriver.rs");
+    let one = &src[src.find("fn submit_one(").unwrap()..src.find("/// `submit_many` in a native frame").unwrap()];
+    let many = &src[src.find("unsafe fn submit_many(").unwrap()..src.find("sysv! {").unwrap()];
+    let common = ["sealing_active", "obs::lower", "obs::enabled", "TickPair"];
+    for (which, body, extra) in [("submit_one", one, &["take_attempt"][..]), ("submit_many", many, &["submit_failed", "SubmitEntries"][..])] {
+        let selector = body.find("native_frame::selected()").unwrap_or_else(|| panic!("{which} has no native selector"));
+        for old in common.iter().chain(extra) {
+            let at = body.find(old).unwrap_or_else(|| panic!("{which} lost {old}"));
+            assert!(selector < at, "{which}: {old} runs before the native selector");
+        }
+    }
+    // The native path itself calls none of them.
+    let native = &src[src.find("unsafe fn submit_many_native(").unwrap()..src.find("unsafe fn submit_many(").unwrap()];
+    for old in ["sealing_active", "take_attempt", "obs::", "np::", "TickPair"] {
+        assert!(!native.contains(old), "submit_many_native uses {old}");
+    }
+    let selected_one = &one[one.find("native_frame::selected()").unwrap()..one.find("let entry;").unwrap()];
+    assert!(selected_one.contains("return;") && !selected_one.contains("take_attempt"));
+}

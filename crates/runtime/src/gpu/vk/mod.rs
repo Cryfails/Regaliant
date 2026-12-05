@@ -1006,7 +1006,7 @@ fn init_inner() -> Result<(), String> {
         let mut pb_feat = pbin::Features { s_type: pbin::ST_FEATURES, p_next: std::ptr::null_mut(), pipeline_binaries: 1 };
         let mut pb_cache = pbin::CacheControl { s_type: pbin::ST_CACHE_CONTROL, p_next: std::ptr::null(), disable_internal_cache: 1 };
         crate::gpu::upscale::apply_features(&mut features, &mut f11, &mut f12, &mut f13, &up_dev);
-        let direct_boot = tool || (super::native_pass::direct::store::startup::enabled() && super::tune::native_pass() != 0);
+        let direct_boot = tool || (super::native_pass::direct::store::startup::enabled() && super::native_pass::nonzero_level_at_boot());
         let mut direct_features = direct_boot.then(|| direct::Enable::query(&instance, pdev, dev_has, &features, &props.limits)).flatten();
         if let Some(enabled) = &direct_features {
             enabled.add_extensions(&mut dexts);

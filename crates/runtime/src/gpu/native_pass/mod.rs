@@ -77,16 +77,33 @@ fn parse_level(raw: &str) -> Option<u64> {
     raw.trim().parse::<u64>().ok().filter(|&level| valid_level(level))
 }
 
+/// The level DS_NATIVE_PASS asks for at boot: None when unset, 0 when invalid.
+fn boot_level(raw: Result<String, std::env::VarError>) -> Option<u64> {
+    match raw {
+        Err(std::env::VarError::NotPresent) => None,
+        raw => Some(raw.ok().and_then(|raw| parse_level(&raw)).unwrap_or_else(|| {
+            crate::warn!("native_pass: invalid DS_NATIVE_PASS (expected 0, 1 or 3). Starting off.");
+            0
+        })),
+    }
+}
+
+/// Whether a boot level ends in a nonzero native_pass level: install_ready sets 1, finish_startup_handover
+/// sets 3. DS_NATIVE_PASS_HOOKS=1 alone installs hooks but sets no level.
+fn level_becomes_nonzero(level: Option<u64>) -> bool {
+    matches!(level, Some(1 | 3))
+}
+
+/// For code that runs before install (device creation), where `tune::native_pass()` still reads 0:
+/// the boot request will make native_pass 1 or 3.
+pub(crate) fn nonzero_level_at_boot() -> bool {
+    level_becomes_nonzero(boot_request().level)
+}
+
 fn boot_request() -> &'static BootRequest {
     BOOT_REQUEST.get_or_init(|| {
-        let level = match std::env::var("DS_NATIVE_PASS") {
-            Err(std::env::VarError::NotPresent) => None,
-            raw => Some(raw.ok().and_then(|raw| parse_level(&raw)).unwrap_or_else(|| {
-                crate::warn!("native_pass: invalid DS_NATIVE_PASS (expected 0, 1 or 3). Starting off.");
-                0
-            })),
-        };
-        let prepare = matches!(level, Some(1 | 3)) || std::env::var("DS_NATIVE_PASS_HOOKS").as_deref() == Ok("1");
+        let level = boot_level(std::env::var("DS_NATIVE_PASS"));
+        let prepare = level_becomes_nonzero(level) || std::env::var("DS_NATIVE_PASS_HOOKS").as_deref() == Ok("1");
         crate::hle::libs::fiber::set_boot_diagnostics(prepare);
         BootRequest { level, prepare }
     })
@@ -218,8 +235,22 @@ pub(crate) fn set_level(level: u64) -> Result<(), LevelError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{LevelError, parse_level, set_level};
+    use super::{LevelError, boot_level, level_becomes_nonzero, parse_level, set_level};
     use crate::gpu::tune;
+
+    #[test]
+    fn the_boot_request_says_when_the_level_will_be_nonzero() {
+        let var = |value: &str| Ok(value.to_owned());
+        let nonzero = |raw| level_becomes_nonzero(boot_level(raw));
+        assert!(!nonzero(Err(std::env::VarError::NotPresent)), "unset");
+        assert!(!nonzero(var("0")), "0");
+        assert!(nonzero(var("1")), "1");
+        assert!(nonzero(var("3")), "3");
+        assert!(!nonzero(var("2")) && !nonzero(var("junk")), "invalid starts off");
+        // DS_NATIVE_PASS_HOOKS=1 alone leaves DS_NATIVE_PASS unset: hooks, but no level.
+        assert_eq!(boot_level(Err(std::env::VarError::NotPresent)), None);
+        assert!(!level_becomes_nonzero(None));
+    }
 
     // These assertions fail compilation if the input and receipt become the
     // same type, if an implicit deref route appears, or if predict broadens

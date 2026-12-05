@@ -49,6 +49,7 @@
 //!   other batches once it is queued (`uploaded`): batches queued later run
 //!   after it; until then other batches upload such pages themselves.
 
+use crate::gpu::native_pass::direct::work::{DeviceWork, Site};
 use super::exec::WaitDoneResult;
 use super::exec::submission_prefix::{
     C4_BULK_RELEASE, C4_CENSUS, C4_FALLBACK_FILTERED, C4_FALLBACK_HANDOFF, C4_FAULT_CLEAR,
@@ -4820,10 +4821,10 @@ fn make_scatter(marks: vk::Buffer, marks_c: Option<vk::Buffer>) -> Result<Scatte
             }
         };
         let make = |code: &[u32], key: u64| -> Result<vk::Pipeline, String> {
-            let module = c.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(code), None).map_err(|e| format!("scatter module: {e}"))?;
+            let module = c.device.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(code), None, Site::Fe2).map_err(|e| format!("scatter module: {e}"))?;
             let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
             let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
-            let pipeline = super::pcache::with_cache('i', key, |cache| c.device.create_compute_pipelines(cache, &[ci], None)).map_err(|(_, e)| format!("scatter pipeline: {e}"));
+            let pipeline = super::pcache::with_cache('i', key, |cache| c.device.work_compute_pipelines(cache, &[ci], None, Site::Fe2)).map_err(|(_, e)| format!("scatter pipeline: {e}"));
             c.device.destroy_shader_module(module, None);
             Ok(pipeline?[0])
         };
@@ -5803,9 +5804,9 @@ fn ballast() -> Option<&'static Ballast> {
                 let range = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).offset(0).size(8)];
                 let layout = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&[set_layout]).push_constant_ranges(&range), None).map_err(|e| format!("layout: {e}"))?;
                 let code = rdna::kernels::latency_test(0xba11);
-                let module = d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).map_err(|e| format!("module: {e}"))?;
+                let module = d.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None, Site::Fe2).map_err(|e| format!("module: {e}"))?;
                 let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
-                let pipeline = d.create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)], None).map_err(|(_, e)| format!("pipeline: {e}"))?[0];
+                let pipeline = d.work_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)], None, Site::Fe2).map_err(|(_, e)| format!("pipeline: {e}"))?[0];
                 d.destroy_shader_module(module, None);
                 let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 1 }];
                 let pool = d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None).map_err(|e| format!("pool: {e}"))?;

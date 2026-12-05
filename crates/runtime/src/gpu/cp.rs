@@ -4262,6 +4262,34 @@ impl Cp {
         }
     }
 
+    /// The whole register state for a saved frame (`gpu::replay`'s `Ctl::Seed`): the full arrays (not
+    /// `chunk_state`'s high-water trim, which also drops the context stack unless `stack_run` is set), the
+    /// fields earlier frames leave for later packets, the context stack and the predicate.
+    pub(crate) fn reg_seed(&self) -> super::native_frame::savefmt::RegSeed {
+        use super::native_frame::savefmt::{PredSeed, RegSeed};
+        RegSeed {
+            ctx: self.regs.ctx.clone(),
+            sh: self.regs.sh.clone(),
+            uc: self.regs.uc.clone(),
+            // (A pushed file may be kept shorter than the register file: the words above are zero.)
+            stack: self
+                .ctx_stack
+                .iter()
+                .map(|c| {
+                    let mut w = c.words.clone();
+                    w.resize(CTX_DWORDS, 0);
+                    w
+                })
+                .collect(),
+            index_base: self.index_base,
+            index_count: self.index_count,
+            num_instances: self.num_instances,
+            draw_indirect_base: self.draw_indirect_base,
+            dispatch_indirect_base: self.dispatch_indirect_base,
+            pred: self.pred.map(|p| PredSeed { op: p.op, cond: p.cond, addr: p.addr, count: p.count }),
+        }
+    }
+
     pub fn set_chunk_state(&mut self, s: &ChunkState) {
         if self.native_span.hi != 0 { let back = C3Port::hand_back(self, true); super::native_pass::direct::span::note_dropped(back); }
         self.repeat_ok = false;
@@ -14932,6 +14960,46 @@ mod tests {
             adopted.set_chunk_state(&split);
             assert!(chunk_states_equal(&adopted.chunk_state(), &old.chunk_state(), &[]), "{name}");
         }
+    }
+
+    /// The saved-frame tool's registers: what the old core holds reaches a native reader through the file, equal.
+    #[test]
+    fn reg_seed_reaches_a_native_reader_through_the_file() {
+        use crate::gpu::native_frame::{savefmt, LabelBook, Reader, SparseHost};
+        let mut cp = Cp::new("reg-seed-fixture", false);
+        for i in 0..CTX_DWORDS as u32 {
+            cp.set_reg(Space::Ctx, i, i.wrapping_mul(2654435761));
+        }
+        for i in 0..SH_DWORDS as u32 {
+            cp.set_reg(Space::Sh, i, i + 7);
+        }
+        for i in 0..UC_DWORDS as u32 {
+            cp.set_reg(Space::Uc, i, !i);
+        }
+        cp.index_base = 0x4_0030_0000;
+        cp.index_count = 123;
+        cp.num_instances = 5;
+        cp.draw_indirect_base = 0x4_0040_0000;
+        cp.dispatch_indirect_base = 0x4_0050_0000;
+        // One pushed context file kept short (the old core may keep it trimmed): the words above are zero.
+        cp.ctx_stack.push(ContextState { words: vec![9; 100], valid: Vec::new() });
+        cp.ctx_stack.push(ContextState { words: vec![8; CTX_DWORDS], valid: Vec::new() });
+        cp.pred = Some(Pred { op: 2, cond: 1, addr: 0x4_0060_0000, count: 4 });
+        let seed = cp.reg_seed();
+        assert_eq!((seed.ctx.len(), seed.sh.len(), seed.uc.len()), (CTX_DWORDS, SH_DWORDS, UC_DWORDS), "the full arrays, not a high-water trim");
+        assert_eq!(seed.stack.len(), 2);
+        assert!(seed.stack[0][..100].iter().all(|&w| w == 9) && seed.stack[0][100..].iter().all(|&w| w == 0));
+        let back = savefmt::decode_regs(&savefmt::encode_regs(&[(crate::gpu::GFX, seed.clone())])).unwrap();
+        assert_eq!(back, vec![(crate::gpu::GFX, seed.clone())]);
+        let host = Arc::new(SparseHost::new());
+        let mut r = Reader::new("gfx", crate::gpu::GFX, false, host, Arc::new(LabelBook::default()));
+        r.seed(&back[0].1);
+        assert!(r.regs.ctx == cp.regs.ctx && r.regs.sh == cp.regs.sh && r.regs.uc == cp.regs.uc);
+        let s = r.state();
+        assert_eq!((s.ctx, s.sh, s.uc), (seed.ctx.clone(), seed.sh.clone(), seed.uc.clone()));
+        assert_eq!(s.stack, seed.stack);
+        assert_eq!((s.index_base, s.index_count, s.num_instances, s.draw_indirect_base, s.dispatch_indirect_base), (0x4_0030_0000, 123, 5, 0x4_0040_0000, 0x4_0050_0000));
+        assert_eq!(s.pred.map(|p| p.op), Some(2));
     }
 
     /// The native decision and the old arm's live predicates are one source: on a Cp, for every

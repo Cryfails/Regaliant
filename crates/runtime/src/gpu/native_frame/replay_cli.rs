@@ -5,7 +5,7 @@
 //! dsport --native-compare <a.png> <b.png> [--out diff.png]
 //! ```
 //!
-//! `--native-replay` reads an NFSAVE1 save (`file_host.rs`) and runs the native reader over each frame's
+//! `--native-replay` reads an NFSAVE1 or NFSAVE2 save (`file_host.rs`) and runs the native reader over each frame's
 //! `cmd-<i>.nftrace` on the file host, with Vulkan up headless (`vk::init`, no window). It writes to the out folder
 //! (default `native-replay-out` in the current folder) `replay-<i>.txt` (the reader's rows, its stops, the hole
 //! list and the timing) and `native-<i>.png` (an offscreen image of the display size in meta.txt; until native
@@ -91,9 +91,11 @@ pub fn run_frame(host: &Arc<FileHost>, i: usize, loops: usize) -> Result<FrameRu
     let path = save.trace_path(i);
     let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let records = trace::parse(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    // Each queue starts from the registers the old core had at the frame's start; an NFSAVE1 save has none (a named hole).
+    let seeds = save.regs(i)?;
     let one = |host: &Arc<FileHost>| -> Result<trace::ReplayReport, String> {
         host.reset(i)?;
-        Ok(trace::replay_on(&records, host.clone(), &|a, w| host.put(a, w)))
+        Ok(trace::replay_on(&records, host.clone(), &|a, w| host.put(a, w), seeds.as_deref().unwrap_or(&[])))
     };
     let t = Instant::now();
     let report = one(host)?;
@@ -106,7 +108,7 @@ pub fn run_frame(host: &Arc<FileHost>, i: usize, loops: usize) -> Result<FrameRu
     let mut text = format!(
         "# native-replay {} screen={} exe={} frame={} flip={} display={}
 ",
-        super::file_host::FORMAT,
+        save.meta.format,
         save.meta.screen,
         save.meta.exe,
         i,
@@ -123,6 +125,11 @@ pub fn run_frame(host: &Arc<FileHost>, i: usize, loops: usize) -> Result<FrameRu
     }
     for (q, why) in &report.stops {
         text.push_str(&format!("stop queue={q} {why}\n"));
+    }
+    // (Once per frame.)
+    let regs_hole = seeds.is_none();
+    if regs_hole {
+        text.push_str(&format!("hole {} (an NFSAVE1 frame: no registers were saved, every queue starts empty)\n", super::file_host::HOLE_REGS_NOT_SAVED));
     }
     text.push_str(&format!("holes {} (ranges of 64 KiB; reads outside the saved blocks)\n", holes.len()));
     for h in &holes {
@@ -144,7 +151,7 @@ pub fn run_frame(host: &Arc<FileHost>, i: usize, loops: usize) -> Result<FrameRu
     if let Some((min, median, max)) = stats(&loop_ms) {
         text.push_str(&format!("loop runs={} cpu_ms_per_frame min={min:.3} median={median:.3} max={max:.3} (read and issue, everything warm; a floor, not play speed)\n", loop_ms.len()));
     }
-    Ok(FrameRun { text, holes: holes.len(), loop_ms })
+    Ok(FrameRun { text, holes: holes.len() + regs_hole as usize, loop_ms })
 }
 
 /// The command line's run. Returns the exit code.
@@ -470,7 +477,8 @@ mod tests {
         write(&dir, "title", &[TestFrame { flip: 3, display: display(), trace: bytes, blocks: vec![(B, vec![9u8; 65536])] }], Deflate::Zlib);
         let host = Arc::new(FileHost::new(Arc::new(Save::open(&dir).unwrap()), 0).unwrap());
         let run = run_frame(&host, 0, 5).unwrap();
-        assert_eq!(run.holes, 1);
+        assert_eq!(run.holes, 2, "the unsaved label block and regs_not_saved (an NFSAVE1 save)");
+        assert!(run.text.contains("hole regs_not_saved"), "{}", run.text);
         assert_eq!(run.loop_ms.len(), 5);
         assert!(run.text.starts_with("# native-replay NFSAVE1 screen=title exe=test.exe frame=0 flip=3 display=1920x1080:"), "{}", run.text);
         assert!(run.text.contains("NFRAME READ queue=gfx"), "{}", run.text);

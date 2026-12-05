@@ -18712,6 +18712,8 @@ pub(super) fn push_packed(p: Packed) -> (Option<u64>, Option<u64>) {
         drop(note_gate);
         journal_note(&b.writes, &p.name);
         crate::hostcensus::gpu_wrote(seq, &b.writes);
+        // (The saved-frame tool: one flag test.)
+        super::replay::note_gpu_write(&b.writes);
         if !super::resident::mirror_mode() {
             super::resident::gpu_wrote(&b.writes);
         }
@@ -20698,6 +20700,7 @@ impl Exec {
         drop(note_gate);
         journal_note(&writes, &self.name);
         crate::hostcensus::gpu_wrote(seq, &writes);
+        super::replay::note_gpu_write(&writes);
         if !super::resident::mirror_mode() {
             super::resident::gpu_wrote(&writes);
         }
@@ -21118,6 +21121,9 @@ impl Exec {
         if self.deferred {
             self.stop("home write-back");
             return;
+        }
+        for p in &parts {
+            super::replay::note_gpu_write_range(p.0, p.1);
         }
         self.begin();
         self.end_rendering_then_barrier();
@@ -29451,6 +29457,7 @@ impl Exec {
             drop(note_gate);
             journal_note(&b.writes, &self.name);
             crate::hostcensus::gpu_wrote(seq, &b.writes);
+            super::replay::note_gpu_write(&b.writes);
             if !super::resident::mirror_mode() {
                 super::resident::gpu_wrote(&b.writes);
             }

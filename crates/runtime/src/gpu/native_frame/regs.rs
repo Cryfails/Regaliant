@@ -37,6 +37,18 @@ pub struct ContextState {
     words: Vec<u32>,
 }
 
+impl ContextState {
+    /// A saved register file from its words (a saved frame's context stack).
+    pub fn from_words(mut words: Vec<u32>) -> ContextState {
+        words.resize(CTX_DWORDS, 0);
+        ContextState { words }
+    }
+
+    pub fn words(&self) -> &[u32] {
+        &self.words
+    }
+}
+
 impl Default for Regs {
     fn default() -> Self {
         Self::new()

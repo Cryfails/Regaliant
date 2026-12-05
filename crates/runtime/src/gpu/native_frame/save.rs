@@ -1,5 +1,5 @@
-//! The saved-frame tool (save side): finds the guest memory one frame touches and writes it, the frame's commands
-//! and the old core's picture as an NFSAVE1 save (`savefmt`).
+//! The saved-frame tool (save side): finds the guest memory one frame touches and writes it, the frame's commands,
+//! each queue's registers at the frame's start and the old core's picture as an NFSAVE2 save (`savefmt`).
 //!
 //! Run in an old-core boot (`DS_NATIVE_FRAME` unset; the old core draws as it does). `gpu::replay` holds the title at
 //! frame boundaries, lets the old core run one frame (recording its CP writes and the command words it fetched), and
@@ -10,15 +10,23 @@
 //! arguments, shader code) using the old core's own stage preparation over the native register file. What the
 //! collector cannot size or does not hold is a named hole, never a guess.
 //!
-//! Frame-start content: memory is read as it is when the frame ends (the title is held, the queues idle), with the
-//! CP writes of the frame undone (`replay::note_cp_write` keeps each target's contents before the first write) and
-//! the command words as the CP fetched them laid over it. Blocks are saved from that view, so a write the frame made
-//! does not change a saved block.
+//! Registers: each queue's whole register state at the hold before the frame (`replay`'s `Ctl::Seed`) seeds its reader
+//! in the dry walk and, from the file, in the replay.
+//!
+//! Frame-start content: the blocks earlier frames touched are copied at the hold before the frame (`StartCopy`). At
+//! the end hold a touched block in that copy is the live bytes with the copy laid over the frame's own effects (its CP
+//! writes, the GPU's declared writes, the command words the CP fetched; the replay redoes those itself), so the result
+//! is the exact start. A byte that still differs from the copy outside those effects was written during the frame by
+//! the CPU or by a writer nothing hooks: it keeps the live byte and the block carries the hole `cpu_write_during_frame`.
+//! A touched block not in the copy is the live bytes with the CP writes undone (`replay::note_cp_write` keeps each
+//! target's contents before the first write) and carries `block_not_snapshotted`. Holes of this kind:
+//! `cpu_write_during_frame`, `block_not_snapshotted`, `gpu_write_not_undone`, `cp_write_not_undone` (blocks outside the
+//! copy only), `gpu_home_not_written_back`, `pred_open_at_start`, `regs_walk_differs`.
 
 use super::effects::{FlipInfo, Host, LabelBook};
 use super::reader::{CommandCtx, CommandHook, Reader};
 use super::regs::Regs;
-use super::savefmt::{self, BLOCK, BlockStore, FrameMeta};
+use super::savefmt::{self, BLOCK, BlockStore, FrameMeta, RegSeed};
 use super::trace::{SharedBuf, TraceWriter};
 use super::FlipSink;
 use crate::gpu::shaders::{self, Prepared, RegRead, Resolved};
@@ -125,6 +133,119 @@ impl ByteOverlay {
     }
 }
 
+/// Blocks copied at a hold: guest memory as it was at the start of a frame.
+#[derive(Default)]
+pub struct StartCopy {
+    /// Block address (64 KiB aligned) to its bytes.
+    pub blocks: HashMap<u64, Vec<u8>>,
+    /// Blocks where a home still held GPU results not yet in guest memory at the copy.
+    pub home_stale: HashSet<u64>,
+}
+
+/// Copies the candidate blocks (address, length) up to `cap` raw bytes; a block past the cap, or not mapped now, is
+/// left out (the analysis names it). `stale`: whether a home holds unwritten GPU results in the range.
+pub fn copy_blocks(cand: &BTreeMap<u64, u32>, mem: &dyn GuestMem, cap: u64, stale: &dyn Fn(u64, u64) -> bool) -> StartCopy {
+    let mut c = StartCopy::default();
+    let mut total = 0u64;
+    for (&addr, &len) in cand {
+        if total + len as u64 > cap {
+            break;
+        }
+        if !mem.mapped(addr, len as u64) {
+            continue;
+        }
+        let mut v = vec![0u8; len as usize];
+        mem.read(addr, &mut v);
+        total += len as u64;
+        if stale(addr, len as u64) {
+            c.home_stale.insert(addr);
+        }
+        c.blocks.insert(addr, v);
+    }
+    c
+}
+
+/// Sorts and merges ranges [start, end).
+fn merged(mut r: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    r.retain(|x| x.1 > x.0);
+    r.sort_unstable();
+    let mut out: Vec<(u64, u64)> = Vec::with_capacity(r.len());
+    for (s, e) in r {
+        match out.last_mut() {
+            Some(l) if s <= l.1 => l.1 = l.1.max(e),
+            _ => out.push((s, e)),
+        }
+    }
+    out
+}
+
+/// The first address of `live` (starting at `lo`) that differs from `snap` outside the merged `noted` ranges.
+fn first_diff_outside(lo: u64, live: &[u8], snap: &[u8], noted: &[(u64, u64)]) -> Option<u64> {
+    let hi = lo + live.len().min(snap.len()) as u64;
+    let gap = |from: u64, to: u64| -> Option<u64> {
+        let (a, b) = (&live[(from - lo) as usize..(to - lo) as usize], &snap[(from - lo) as usize..(to - lo) as usize]);
+        if a == b { None } else { a.iter().zip(b).position(|(x, y)| x != y).map(|k| from + k as u64) }
+    };
+    let (mut x, mut i) = (lo, noted.partition_point(|r| r.1 <= lo));
+    while x < hi {
+        match noted.get(i) {
+            Some(&(s, e)) if s <= x => {
+                x = e;
+                i += 1;
+            }
+            Some(&(s, _)) => {
+                let to = s.min(hi);
+                if let Some(d) = gap(x, to) {
+                    return Some(d);
+                }
+                x = to;
+            }
+            None => return gap(x, hi),
+        }
+    }
+    None
+}
+
+/// What the frame's start looked like where the live memory no longer shows it, layer by layer (bottom first): the
+/// CP writes undone, the copy at the hold inside the frame's own effects, the command words as the CP fetched them.
+/// Lazy: nothing is materialised over the copy.
+#[derive(Default)]
+pub struct StartView {
+    before: ByteOverlay,
+    snap: Option<Arc<StartCopy>>,
+    /// Merged ranges of the frame's effects (CP writes, GPU writes).
+    effects: Vec<(u64, u64)>,
+    fetched: ByteOverlay,
+}
+
+impl StartView {
+    pub fn apply(&self, a: u64, out: &mut [u8]) {
+        self.before.apply(a, out);
+        if let Some(c) = &self.snap {
+            let end = a + out.len() as u64;
+            let mut i = self.effects.partition_point(|e| e.1 <= a);
+            while let Some(&(s, e)) = self.effects.get(i).filter(|e| e.0 < end) {
+                let (lo, hi) = (s.max(a), e.min(end));
+                let mut x = lo;
+                while x < hi {
+                    let key = x & !(BLOCK - 1);
+                    let next = (key + BLOCK).min(hi);
+                    if let Some(b) = c.blocks.get(&key) {
+                        let off = (x - key) as usize;
+                        if off < b.len() {
+                            let n = ((next - x) as usize).min(b.len() - off);
+                            out[(x - a) as usize..][..n].copy_from_slice(&b[off..off + n]);
+                        }
+                    }
+                    x = next;
+                }
+                i += 1;
+            }
+        }
+        self.fetched.apply(a, out);
+    }
+}
+
 /// How the recording host learns what a flip names (the video-out port's display buffer).
 pub type DisplayFn = Box<dyn Fn(i32) -> Option<FlipInfo> + Send + Sync>;
 
@@ -164,18 +285,18 @@ impl Inner {
     }
 }
 
-/// The host of the dry run. Reads see, from the top: the run's own writes (overlay), the frame-start patches (the
-/// command words as fetched, the CP writes undone), guest memory. Every read of guest memory is logged by block.
+/// The host of the dry run. Reads see, from the top: the run's own writes (overlay), the frame-start view (the
+/// command words as fetched, the hold's copy inside the frame's effects, the CP writes undone), guest memory. Every read of guest memory is logged by block.
 /// Nothing blocks: the wait budget is zero.
 pub struct RecHost {
     mem: Arc<dyn GuestMem>,
-    start: Arc<ByteOverlay>,
+    start: Arc<StartView>,
     inner: Mutex<Inner>,
     display: DisplayFn,
 }
 
 impl RecHost {
-    pub fn new(mem: Arc<dyn GuestMem>, start: Arc<ByteOverlay>, display: DisplayFn) -> RecHost {
+    pub fn new(mem: Arc<dyn GuestMem>, start: Arc<StartView>, display: DisplayFn) -> RecHost {
         RecHost { mem, start, inner: Mutex::new(Inner { last_block: u64::MAX, ..Default::default() }), display }
     }
 
@@ -572,6 +693,13 @@ pub struct FrameInput {
     pub unrestored: Vec<(u64, u64)>,
     /// Command buffers the CP fetched again with other words than the kept first copy: named holes.
     pub refetched_changed: Vec<u64>,
+    /// Each queue's registers at the hold before the frame: (queue, state).
+    pub regs: Vec<(u32, RegSeed)>,
+    /// The candidate blocks as copied at that hold; None: nothing was copied (the blocks are then the live bytes with
+    /// the CP writes undone and carry no snapshot holes: tests only, a save always copies).
+    pub start_copy: Option<Arc<StartCopy>>,
+    /// What GPU work declared it wrote into guest memory during the frame: (address, bytes).
+    pub gpu_writes: Vec<(u64, u64)>,
 }
 
 pub struct Analysis {
@@ -584,7 +712,11 @@ pub struct Analysis {
     pub draws: u64,
     pub dispatches: u64,
     pub packets: u64,
-    start: Arc<ByteOverlay>,
+    /// The registers at the frame's start (written as `regs-<i>.bin`).
+    pub start_regs: Vec<(u32, RegSeed)>,
+    /// The readers' registers when the walk ended (the check against the old core's: `walk_differs`).
+    pub end_regs: Vec<(u32, RegSeed)>,
+    start: Arc<StartView>,
 }
 
 impl Analysis {
@@ -610,17 +742,32 @@ fn queue_name(id: u32) -> String {
 
 /// The dry run over one frame's commands (see the module documentation).
 pub fn analyse(input: &FrameInput, mem: Arc<dyn GuestMem>, gpu_image: Arc<dyn Fn(u64) -> bool + Send + Sync>, display: DisplayFn) -> Analysis {
-    let mut patches = ByteOverlay::default();
+    let mut before = ByteOverlay::default();
     // The earlier first-written lands last: its contents stand where targets overlap.
     for (a, bytes) in input.before.iter().rev() {
-        patches.write(*a, bytes);
+        before.write(*a, bytes);
     }
+    let mut fetched = ByteOverlay::default();
+    let mut fetched_ranges = Vec::new();
     // The command words as the CP fetched them stand over everything.
     for (base, words) in &input.fetched {
         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        patches.write(*base, &bytes);
+        fetched.write(*base, &bytes);
+        fetched_ranges.push((*base, *base + bytes.len() as u64));
     }
-    let start = Arc::new(patches);
+    // What the frame itself does to memory, and what the replay redoes: its CP writes and the GPU's declared writes.
+    let gpu_ranges = merged(input.gpu_writes.iter().map(|&(a, n)| (a, a.saturating_add(n))).collect());
+    let effects = merged(
+        input
+            .before
+            .iter()
+            .map(|(a, b)| (*a, *a + b.len() as u64))
+            .chain(input.unrestored.iter().map(|&(a, n)| (a, a.saturating_add(n))))
+            .chain(gpu_ranges.iter().copied())
+            .collect(),
+    );
+    let noted = merged(effects.iter().copied().chain(fetched_ranges).collect());
+    let start = Arc::new(StartView { before, snap: input.start_copy.clone(), effects, fetched });
     let host = Arc::new(RecHost::new(mem.clone(), start.clone(), display));
     let book = Arc::new(LabelBook::default());
     let touch = Arc::new(Mutex::new(Touch::default()));
@@ -636,6 +783,13 @@ pub fn analyse(input: &FrameInput, mem: Arc<dyn GuestMem>, gpu_image: Arc<dyn Fn
                 r.trace = Some(trace.clone());
                 r.sink = Some(Arc::new(NullSink));
                 r.hook = Some(Box::new(Collector::new(touch.clone(), mem.clone(), gpu_image.clone())));
+                // (A queue with no entry was created during the frame: the old core started it at zero too.)
+                if let Some((_, seed)) = input.regs.iter().find(|(q, _)| q == queue) {
+                    r.seed(seed);
+                    if let Some(p) = seed.pred {
+                        host.hole("pred_open_at_start", p.addr);
+                    }
+                }
                 readers.push(r);
                 readers.len() - 1
             }
@@ -644,6 +798,7 @@ pub fn analyse(input: &FrameInput, mem: Arc<dyn GuestMem>, gpu_image: Arc<dyn Fn
     }
     trace.set_active(false);
     let packets: u64 = readers.iter().map(|r| r.counts.packets).sum();
+    let end_regs: Vec<(u32, RegSeed)> = readers.iter().map(|r| (r.queue, r.state())).collect();
     drop(readers);
 
     let (cp_blocks, mut holes, display) = {
@@ -664,10 +819,12 @@ pub fn analyse(input: &FrameInput, mem: Arc<dyn GuestMem>, gpu_image: Arc<dyn Fn
             b += 1;
         }
     }
-    // A CP write too large to undo that lands in a touched block: that block holds the write's result.
+    let snap = input.start_copy.as_deref();
+    let in_copy = |b: u64| snap.is_some_and(|c| c.blocks.contains_key(&b));
+    // A CP write too large to undo that lands in a touched block outside the hold's copy: that block holds the write's result.
     for &(a, n) in &input.unrestored {
         let (first, last) = (a / BLOCK, (a + n.max(1) - 1) / BLOCK);
-        if want.range(first * BLOCK..=last * BLOCK).next().is_some() {
+        if want.range(first * BLOCK..=last * BLOCK).any(|(&b, _)| !in_copy(b)) {
             holes.push(("cp_write_not_undone".to_string(), a));
         }
     }
@@ -675,16 +832,57 @@ pub fn analyse(input: &FrameInput, mem: Arc<dyn GuestMem>, gpu_image: Arc<dyn Fn
         holes.push(("cmd_refetched_changed".to_string(), a));
     }
     let mut blocks = Vec::with_capacity(want.len());
+    let mut live = Vec::new();
     for (addr, o) in want {
         if !mem.mapped(addr, 1) {
             holes.push(("block_start_unmapped".to_string(), addr));
             continue;
         }
         let end = mem.span_end(addr).unwrap_or(addr + 1);
-        blocks.push((addr, (end - addr).min(BLOCK) as u32, o));
+        let len = (end - addr).min(BLOCK) as u32;
+        blocks.push((addr, len, o));
+        let Some(snap) = snap else { continue };
+        match snap.blocks.get(&addr).filter(|b| b.len() == len as usize) {
+            Some(copy) => {
+                if snap.home_stale.contains(&addr) {
+                    holes.push(("gpu_home_not_written_back".to_string(), addr));
+                }
+                live.resize(len as usize, 0);
+                mem.read(addr, &mut live);
+                if let Some(d) = first_diff_outside(addr, &live, copy, &noted) {
+                    holes.push(("cpu_write_during_frame".to_string(), d));
+                }
+            }
+            None => {
+                holes.push(("block_not_snapshotted".to_string(), addr));
+                let at = gpu_ranges.partition_point(|r| r.1 <= addr);
+                if gpu_ranges.get(at).is_some_and(|r| r.0 < addr + len as u64) {
+                    holes.push(("gpu_write_not_undone".to_string(), addr));
+                }
+            }
+        }
     }
     let bytes = std::mem::take(&mut *sink.0.lock());
-    Analysis { trace: bytes, blocks, holes, display, draws: t.draws, dispatches: t.dispatches, packets, start }
+    Analysis { trace: bytes, blocks, holes, display, draws: t.draws, dispatches: t.dispatches, packets, start_regs: input.regs.clone(), end_regs, start }
+}
+
+/// The first register of each queue where the walk's end state differs from the old core's state at the next hold:
+/// the hole `regs_walk_differs` with the register's address (0 when a carried field or the context stack differs).
+pub fn walk_differs(walk: &[(u32, RegSeed)], old: &[(u32, RegSeed)]) -> Vec<(String, u64)> {
+    use super::regs::{CTX_BASE, SH_BASE, UC_BASE};
+    let mut out = Vec::new();
+    for (q, w) in walk {
+        let Some((_, o)) = old.iter().find(|(oq, _)| oq == q) else { continue };
+        let first = |a: &[u32], b: &[u32], base: u32| a.iter().zip(b).position(|(x, y)| x != y).map(|k| (base + 4 * k as u32) as u64);
+        let at = first(&w.ctx, &o.ctx, CTX_BASE).or_else(|| first(&w.sh, &o.sh, SH_BASE)).or_else(|| first(&w.uc, &o.uc, UC_BASE)).or_else(|| {
+            let carried = |s: &RegSeed| (s.index_base, s.index_count, s.num_instances, s.draw_indirect_base, s.dispatch_indirect_base, s.stack.len());
+            (carried(w) != carried(o)).then_some(0)
+        });
+        if let Some(a) = at {
+            out.push(("regs_walk_differs".to_string(), a));
+        }
+    }
+    out
 }
 
 /// Writes frame `i`: its commands, its blocks (as at the frame start; identical ones stored once) and its block list.
@@ -699,6 +897,7 @@ pub fn write_frame(dir: &Path, i: usize, store: &mut BlockStore, a: &Analysis, m
         list.push((addr, store.add(addr, &buf)?));
     }
     savefmt::write_frame_blocks(dir, i, &list)?;
+    savefmt::write_regs(dir, i, &a.start_regs)?;
     store.flush()
 }
 
@@ -985,10 +1184,154 @@ mod tests {
         host.reset(0).unwrap();
         let records = super::super::trace::parse(&std::fs::read(save.trace_path(0)).unwrap()).unwrap();
         let host = Arc::new(host);
-        let rep = super::super::trace::replay_on(&records, host.clone(), &|a, w| host.put(a, w));
+        // (An NFSAVE2 save: the registers come from the file.)
+        assert_eq!(save.meta.format, "NFSAVE2");
+        let seeds = save.regs(0).unwrap().expect("an NFSAVE2 frame has its registers");
+        let rep = super::super::trace::replay_on(&records, host.clone(), &|a, w| host.put(a, w), &seeds);
         let q = rep.queue("gfx").unwrap().counts;
         assert_eq!((q.draws, q.dispatches, q.flips), (a.draws, a.dispatches, 1));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The index block, a snapshot of the live memory as the frame's start, then the CPU writes the index word.
+    fn cpu_write_setup() -> (Arc<FakeMem>, FrameInput, StartCopy, u64, u64) {
+        let m = mem();
+        let (input, _label, index, args) = frame(&m);
+        let first = analyse(&input, m.clone(), no_gpu_image(), no_display());
+        let cand: BTreeMap<u64, u32> = first.blocks.iter().map(|b| (b.0, b.1)).collect();
+        let snap = copy_blocks(&cand, &*m, u64::MAX, &|_, _| false);
+        assert_eq!(snap.blocks.len(), 3, "the command, index and indirect blocks");
+        // The CPU changes the index word after the hold, outside anything the frame itself does.
+        m.put_words(index, &[0x2222_2222]);
+        (m, input, snap, index, args)
+    }
+
+    fn saved_word(a: &Analysis, m: &FakeMem, name: &str, at: u64) -> u32 {
+        let dir = scratch(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut store = BlockStore::create(&dir).unwrap();
+        write_frame(&dir, 0, &mut store, a, m).unwrap();
+        savefmt::Meta { screen: "t".into(), exe: "x.exe".into(), frames: vec![frame_meta(a, 1, &[])] }.write(&dir).unwrap();
+        let r = SaveReader::open(&dir).unwrap();
+        let (_, h) = r.frame_blocks(0).unwrap().iter().find(|b| b.0 == at / BLOCK * BLOCK).copied().unwrap();
+        let raw = r.block(at / BLOCK * BLOCK, h).unwrap();
+        let off = (at % BLOCK) as usize;
+        let _ = std::fs::remove_dir_all(&dir);
+        u32::from_le_bytes(raw[off..off + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn a_cpu_write_during_the_frame_is_a_named_hole_and_a_gpu_write_is_not() {
+        let (m, mut input, snap, index, args) = cpu_write_setup();
+        // (1) A diff outside every noted range: the block keeps the live byte and carries the hole.
+        let full = Arc::new(StartCopy { blocks: snap.blocks.clone(), ..Default::default() });
+        input.start_copy = Some(full.clone());
+        let a = analyse(&input, m.clone(), no_gpu_image(), no_display());
+        assert_eq!(a.holes, vec![("cpu_write_during_frame".to_string(), index)], "{:?}", a.holes);
+        assert_eq!(saved_word(&a, &m, "cpu1", index), 0x2222_2222, "the live word the title built the later submissions with");
+        // (2) The same diff inside a noted GPU range: the replay redoes the write, so the block holds the start word.
+        input.gpu_writes = vec![(index, 4)];
+        let b = analyse(&input, m.clone(), no_gpu_image(), no_display());
+        assert!(b.holes.is_empty(), "{:?}", b.holes);
+        assert_eq!(saved_word(&b, &m, "cpu2", index), 0xABCD_EF01, "the exact frame-start word");
+        // (3) A touched block missing from the copy: the live bytes (CP writes undone) and the named hole.
+        let mut part = StartCopy::default();
+        for (a, v) in &snap.blocks {
+            if *a != args / BLOCK * BLOCK {
+                part.blocks.insert(*a, v.clone());
+            }
+        }
+        input.gpu_writes = vec![(args, 4)];
+        input.start_copy = Some(Arc::new(part));
+        let c = analyse(&input, m.clone(), no_gpu_image(), no_display());
+        assert!(c.holes.contains(&("block_not_snapshotted".to_string(), args / BLOCK * BLOCK)), "{:?}", c.holes);
+        assert!(c.holes.contains(&("gpu_write_not_undone".to_string(), args / BLOCK * BLOCK)), "{:?}", c.holes);
+        // (4) The copy says a home held GPU results at the hold: named.
+        let mut homed = StartCopy::default();
+        for (a, v) in &snap.blocks {
+            homed.blocks.insert(*a, v.clone());
+        }
+        homed.home_stale.insert(index / BLOCK * BLOCK);
+        input.gpu_writes = vec![(index, 4)];
+        input.start_copy = Some(Arc::new(homed));
+        let d = analyse(&input, m.clone(), no_gpu_image(), no_display());
+        assert_eq!(d.holes, vec![("gpu_home_not_written_back".to_string(), index / BLOCK * BLOCK)], "{:?}", d.holes);
+        // (5) A big CP write over a block in the copy is no hole (the copy holds the start); over one outside it, still is.
+        let mut e = FrameInput { subs: input.subs.clone(), ..Default::default() };
+        e.start_copy = Some(Arc::new(StartCopy { blocks: snap.blocks.clone(), ..Default::default() }));
+        e.unrestored.push((index, 1 << 20));
+        let g = analyse(&e, m.clone(), no_gpu_image(), no_display());
+        assert!(!g.holes.iter().any(|h| h.0 == "cp_write_not_undone"), "{:?}", g.holes);
+        assert_eq!(saved_word(&g, &m, "cpu5", index), 0xABCD_EF01, "the copy stands over the big write's range");
+        e.start_copy = Some(Arc::new(StartCopy::default()));
+        let h = analyse(&e, m.clone(), no_gpu_image(), no_display());
+        assert!(h.holes.iter().any(|x| x.0 == "cp_write_not_undone"), "{:?}", h.holes);
+    }
+
+    #[test]
+    fn a_carried_over_register_reaches_the_dry_walk_and_the_replay() {
+        use super::super::file_host::Save;
+        use crate::hle::libs::agc_cmd::REG_VGT_INDEX_TYPE;
+        let m = mem();
+        // The frame only has DRAW_INDEX_OFFSET_2: the index base and type were set by an earlier frame.
+        let idx = BASE + 0x30_FF00;
+        let words = cat(&[pkt(op::DRAW_INDEX_OFFSET_2, &[100, 16, 60, 0])]);
+        m.put_words(BASE, &words);
+        let mut uc = vec![0u32; super::super::regs::UC_DWORDS];
+        uc[REG_VGT_INDEX_TYPE as usize] = 1; // 32-bit indices
+        let seed = RegSeed { ctx: vec![0; super::super::regs::CTX_DWORDS], sh: vec![0; super::super::regs::SH_DWORDS], uc, index_base: idx, num_instances: 1, ..Default::default() };
+        let subs = vec![(crate::gpu::GFX, vec![(BASE, words.len() as u32)])];
+        let input = FrameInput { subs: subs.clone(), regs: vec![(crate::gpu::GFX, seed.clone())], ..Default::default() };
+        let a = analyse(&input, m.clone(), no_gpu_image(), no_display());
+        let at: Vec<u64> = a.blocks.iter().map(|b| b.0).collect();
+        // 60 indices of 4 bytes from index 16 reach into the next block; at 2 bytes they would not.
+        assert!(at.contains(&(idx / BLOCK * BLOCK)) && at.contains(&(idx / BLOCK * BLOCK + BLOCK)), "{at:x?}");
+        assert!(a.holes.is_empty(), "{:?}", a.holes);
+        assert_eq!(a.start_regs.len(), 1);
+        // The walk ended with the register state it started with (the frame sets none).
+        assert!(walk_differs(&a.end_regs, &[(crate::gpu::GFX, seed.clone())]).is_empty());
+        let mut changed = seed.clone();
+        changed.sh[0x10] = 1;
+        assert_eq!(walk_differs(&a.end_regs, &[(crate::gpu::GFX, changed)]), vec![("regs_walk_differs".to_string(), super::super::regs::SH_BASE as u64 + 0x40)]);
+        // The same frame with no registers (an empty file host start): the base is 0, the first index is not in mapped
+        // memory, and that is a named read, not a silent skip.
+        let bare = analyse(&FrameInput { subs, ..Default::default() }, m.clone(), no_gpu_image(), no_display());
+        assert!(bare.holes.contains(&("index_unmapped".to_string(), 0x20)), "{:?}", bare.holes);
+
+        // The save writes the registers; the replay on the file host reports no hole.
+        let dir = scratch("regs-roundtrip");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut store = BlockStore::create(&dir).unwrap();
+        write_frame(&dir, 0, &mut store, &a, &*m).unwrap();
+        savefmt::Meta { screen: "regs".into(), exe: "x.exe".into(), frames: vec![frame_meta(&a, 5, &[("target_contents".to_string(), 0x4_1000_0000)])] }.write(&dir).unwrap();
+        let save = Arc::new(Save::open(&dir).unwrap());
+        assert_eq!(save.regs(0).unwrap(), Some(vec![(crate::gpu::GFX, seed)]));
+        let host = Arc::new(super::super::file_host::FileHost::new(save.clone(), 0).unwrap());
+        let run = super::super::replay_cli::run_frame(&host, 0, 1).unwrap();
+        assert_eq!(run.holes, 0, "{}", run.text);
+        assert!(!run.text.contains("regs_not_saved"), "{}", run.text);
+        // The same save as NFSAVE1: no registers, and the replay says so once.
+        let meta = std::fs::read_to_string(dir.join("meta.txt")).unwrap().replace("format=NFSAVE2", "format=NFSAVE1");
+        std::fs::write(dir.join("meta.txt"), meta).unwrap();
+        std::fs::remove_file(dir.join("regs-0.bin")).unwrap();
+        let v1 = Arc::new(Save::open(&dir).unwrap());
+        assert_eq!(v1.regs(0).unwrap(), None);
+        let host = Arc::new(super::super::file_host::FileHost::new(v1, 0).unwrap());
+        let run = super::super::replay_cli::run_frame(&host, 0, 1).unwrap();
+        assert_eq!(run.holes, 1, "{}", run.text);
+        assert_eq!(run.text.matches("regs_not_saved").count(), 1, "{}", run.text);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_copy_respects_its_cap_and_leaves_out_unmapped_blocks() {
+        let m = mem();
+        let cand: BTreeMap<u64, u32> = [(BASE, BLOCK as u32), (BASE + BLOCK, BLOCK as u32), (BASE + 0x100_0000, BLOCK as u32)].into_iter().collect();
+        let c = copy_blocks(&cand, &*m, BLOCK, &|a, _| a == BASE);
+        assert_eq!(c.blocks.keys().copied().collect::<Vec<_>>(), vec![BASE], "one block fits the cap");
+        assert!(c.home_stale.contains(&BASE));
+        let c = copy_blocks(&cand, &*m, u64::MAX, &|_, _| false);
+        assert_eq!(c.blocks.len(), 2, "the unmapped block is left out");
     }
 
     #[test]
@@ -1044,10 +1387,18 @@ mod tests {
         assert_eq!(crate::gpu::replay::fetched_len(), 0);
         crate::gpu::replay::note_cp_write(0x1000, 4);
         assert!(crate::hle::libs::videoout::SHOT_PATH.lock().is_none());
+        // The tool's other hooks keep nothing either: the GPU's declared writes, a queue's register state (and
+        // `Ctl::Seed` is queued only by a save's own hold, never otherwise).
+        let mut w = crate::gpu::ranges::Ranges::default();
+        w.insert(0x4_0000_0000, 0x1000);
+        crate::gpu::replay::note_gpu_write(&w);
+        crate::gpu::replay::note_gpu_write_range(0x4_0000_0000, 0x1000);
+        crate::gpu::replay::note_seed(crate::gpu::GFX, RegSeed::default());
+        assert_eq!(crate::gpu::replay::tool_state_len(), (0, 0));
         // The reader without a hook behaves as before: a draw is counted, nothing else.
         let m = mem();
         let (input, ..) = frame(&m);
-        let host = Arc::new(RecHost::new(m.clone(), Arc::new(ByteOverlay::default()), no_display()));
+        let host = Arc::new(RecHost::new(m.clone(), Arc::new(StartView::default()), no_display()));
         let mut r = Reader::new("gfx", crate::gpu::GFX, false, host, Arc::new(LabelBook::default()));
         r.sink = Some(Arc::new(NullSink));
         assert!(r.hook.is_none());

@@ -3743,6 +3743,8 @@ pub(crate) enum Ctl {
     Finish,
     /// Keeps the command processor's register state in slot 0 or 1.
     Save(usize),
+    /// Reports the command processor's whole register state to the saved-frame tool (`replay::note_seed`).
+    Seed,
     /// Restores the register state kept in that slot.
     Restore(usize),
 }
@@ -3775,6 +3777,7 @@ pub(crate) fn enqueue(queue_id: u32, bufs: Vec<(u64, u32)>, ctl: Option<Ctl>) {
                 Ctl::Finish => (0, obs::U),
                 Ctl::Save(k) => (1, k as u64),
                 Ctl::Restore(k) => (2, k as u64),
+                Ctl::Seed => (3, obs::U),
             };
             let row = stamp.row([q.id.into(), index, obs::U, obs::U, obs::U, obs::U, obs::code::submit::CONTROL, obs::code::disposition::OBSERVED]);
             if row != 0 {
@@ -4381,6 +4384,7 @@ fn worker(q: &'static Queue, name: &str) {
             match c {
                 Ctl::Finish => cp.finish(),
                 Ctl::Save(k) => saved[k] = Some(cp.chunk_state()),
+                Ctl::Seed => replay::note_seed(q.id, cp.reg_seed()),
                 Ctl::Restore(k) => {
                     if let Some(s) = &saved[k] {
                         cp.set_chunk_state(s);

@@ -165,19 +165,24 @@ fn queue_name(id: u32) -> String {
 /// waits that the stream itself does not satisfy are refused by name at once (no waiting).
 pub fn replay(records: &[Record]) -> ReplayReport {
     let host = Arc::new(SparseHost::new());
-    replay_on(records, host.clone(), &|a, w| host.put(a, w))
+    replay_on(records, host.clone(), &|a, w| host.put(a, w), &[])
 }
 
 /// `replay` on any memory: `put` places a record's dwords there (the saved command buffers), the readers read
-/// and write it through `host`.
-pub fn replay_on(records: &[Record], host: Arc<dyn Host>, put: &dyn Fn(u64, &[u32])) -> ReplayReport {
+/// and write it through `host`. `seeds`: each queue's registers at the start (a saved frame's `regs-<i>.bin`); a
+/// queue with no entry starts empty (a trace file has none).
+pub fn replay_on(records: &[Record], host: Arc<dyn Host>, put: &dyn Fn(u64, &[u32]), seeds: &[(u32, super::savefmt::RegSeed)]) -> ReplayReport {
     let book = Arc::new(LabelBook::default());
     let mut readers: Vec<Reader> = Vec::new();
     for r in records {
         let i = match readers.iter().position(|x| x.queue == r.queue) {
             Some(i) => i,
             None => {
-                readers.push(Reader::new(&queue_name(r.queue), r.queue, r.queue != crate::gpu::GFX, host.clone(), book.clone()));
+                let mut rd = Reader::new(&queue_name(r.queue), r.queue, r.queue != crate::gpu::GFX, host.clone(), book.clone());
+                if let Some((_, seed)) = seeds.iter().find(|(q, _)| *q == r.queue) {
+                    rd.seed(seed);
+                }
+                readers.push(rd);
                 readers.len() - 1
             }
         };

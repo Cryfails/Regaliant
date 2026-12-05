@@ -1,4 +1,4 @@
-//! The saved-frame host: guest memory served from an NFSAVE1 save, for the no-game replay.
+//! The saved-frame host: guest memory served from an NFSAVE1 or NFSAVE2 save, for the no-game replay.
 //!
 //! A save is a directory (see `Save`): `meta.txt`, one `cmd-<i>.nftrace` per frame (the commands, the existing
 //! trace format), `blocks.bin` (deflated 64 KiB blocks), `blocks.idx` (where each block is, by hash), one
@@ -26,8 +26,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-/// The save format's version tag (`format=` in meta.txt).
-pub const FORMAT: &str = "NFSAVE1";
+/// The save format's version tag (`format=` in meta.txt): NFSAVE2 adds `regs-<i>.bin`. NFSAVE1 is still read: its
+/// frames replay with empty registers and the named hole `regs_not_saved`.
+pub const FORMAT: &str = "NFSAVE2";
+pub const FORMAT_V1: &str = "NFSAVE1";
 /// A block is guest memory at an address aligned to this, this long (shorter only at the end of a mapping).
 pub const BLOCK_BYTES: u64 = 65536;
 const BLOCK_MASK: u64 = !(BLOCK_BYTES - 1);
@@ -40,6 +42,8 @@ pub const ERR_NO_DISPLAY: i32 = i32::MIN;
 pub const HOLE_UNSAVED_READ: &str = "unsaved_read";
 pub const HOLE_BLOCK_MISSING: &str = "block_missing";
 pub const HOLE_BLOCK_UNREADABLE: &str = "block_unreadable";
+/// An NFSAVE1 frame: no registers were saved, every queue starts empty.
+pub const HOLE_REGS_NOT_SAVED: &str = "regs_not_saved";
 
 // ---------------------------------------------------------------------------------------------
 // meta.txt
@@ -56,6 +60,8 @@ pub struct Display {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Meta {
+    /// `FORMAT` or `FORMAT_V1`.
+    pub format: String,
     pub screen: String,
     pub exe: String,
     pub frames: usize,
@@ -94,8 +100,8 @@ impl Meta {
         }
         let get = |k: &str| kv.get(k).copied().ok_or_else(|| format!("meta.txt: missing {k}"));
         let format = get("format")?;
-        if format != FORMAT {
-            return Err(format!("meta.txt: format={format}, this tool reads {FORMAT}"));
+        if format != FORMAT && format != FORMAT_V1 {
+            return Err(format!("meta.txt: format={format}, this tool reads {FORMAT_V1} and {FORMAT}"));
         }
         let frames: usize = get("frames")?.parse().map_err(|_| "meta.txt: frames is not a number".to_string())?;
         let mut flip = Vec::new();
@@ -130,7 +136,7 @@ impl Meta {
             }
             holes.push(hs);
         }
-        Ok(Meta { screen: get("screen")?.to_string(), exe: get("exe")?.to_string(), frames, flip, display, holes })
+        Ok(Meta { format: format.to_string(), screen: get("screen")?.to_string(), exe: get("exe")?.to_string(), frames, flip, display, holes })
     }
 }
 
@@ -187,6 +193,15 @@ impl Save {
         let bin = std::fs::File::open(&bin_path).map_err(|e| format!("{}: {e}", bin_path.display()))?;
         let bin_len = bin.metadata().map_err(|e| format!("{}: {e}", bin_path.display()))?.len();
         Ok(Save { dir: dir.to_path_buf(), meta, idx, bin: Mutex::new(bin), bin_len, frames: Mutex::new(HashMap::new()), raw: Mutex::new(HashMap::new()), inflated: AtomicU64::new(0) })
+    }
+
+    /// Each queue's registers at the start of frame `i` (`regs-<i>.bin`): None for an NFSAVE1 save (the replay then
+    /// names `regs_not_saved`); an error when an NFSAVE2 save's file is missing or does not decode.
+    pub fn regs(&self, i: usize) -> Result<Option<Vec<(u32, super::savefmt::RegSeed)>>, String> {
+        if self.meta.format == FORMAT_V1 {
+            return Ok(None);
+        }
+        super::savefmt::read_regs(&self.dir, i).map(Some)
     }
 
     /// The command trace of frame `i` (`cmd-<i>.nftrace`).
@@ -671,12 +686,12 @@ pub(crate) mod testsave {
         d
     }
 
-    /// Writes a save into `dir` as the contract says: identical blocks stored once, blocks in any order.
+    /// Writes an NFSAVE1 save into `dir` as the contract says: identical blocks stored once, blocks in any order.
     pub fn write(dir: &Path, screen: &str, frames: &[TestFrame], how: Deflate) {
         let mut bin: Vec<u8> = Vec::new();
         let mut idx: Vec<u8> = Vec::new();
         let mut stored: HashMap<u64, ()> = HashMap::new();
-        let mut meta = format!("format={FORMAT}\nscreen={screen}\nexe=test.exe\nframes={}\n", frames.len());
+        let mut meta = format!("format={FORMAT_V1}\nscreen={screen}\nexe=test.exe\nframes={}\n", frames.len());
         for (i, f) in frames.iter().enumerate() {
             let mut list = Vec::new();
             for (addr, bytes) in &f.blocks {
@@ -791,7 +806,8 @@ mod tests {
         let m = Meta::parse(ok).unwrap();
         assert_eq!((m.screen.as_str(), m.frames, m.flip[0]), ("4-2v6", 1, 7));
         assert_eq!(m.display[0], Some(Display { width: 3840, height: 2160, format: 2, address: 0x4_0000_0000 }));
-        assert!(Meta::parse(&ok.replace("NFSAVE1", "NFSAVE2")).unwrap_err().contains("NFSAVE1"));
+        assert_eq!(Meta::parse(&ok.replace("NFSAVE1", "NFSAVE2")).unwrap().format, "NFSAVE2");
+        assert!(Meta::parse(&ok.replace("NFSAVE1", "NFSAVE3")).unwrap_err().contains("NFSAVE2"));
         assert!(Meta::parse(&ok.replace("frame.0.flip=7\n", "")).unwrap_err().contains("frame.0.flip"));
     }
 
@@ -820,11 +836,11 @@ mod tests {
 
         let records = trace::parse(&std::fs::read(save.trace_path(0)).unwrap()).unwrap();
         host.reset(0).unwrap();
-        let from_file = trace::replay_on(&records, host.clone(), &|a, w| host.put(a, w));
+        let from_file = trace::replay_on(&records, host.clone(), &|a, w| host.put(a, w), &[]);
         // The same stream on a sparse memory that holds the label.
         let sparse = Arc::new(SparseHost::new());
         sparse.put(label_in, &[0xABCD]);
-        let want = trace::replay_on(&records, sparse.clone(), &|a, w| sparse.put(a, w));
+        let want = trace::replay_on(&records, sparse.clone(), &|a, w| sparse.put(a, w), &[]);
         let (a, b) = (trace::counts_of(&from_file, "gfx"), trace::counts_of(&want, "gfx"));
         assert_eq!((a.packets, a.waits, a.labels, a.flips, a.submits), (b.packets, b.waits, b.labels, b.flips, b.submits));
         assert_eq!((a.waits, a.labels, a.flips), (1, 1, 1));
@@ -985,14 +1001,14 @@ mod tests {
         let save = open(&dir);
         let host = Arc::new(FileHost::new(save.clone(), 0).unwrap());
         let records = trace::parse(&std::fs::read(save.trace_path(0)).unwrap()).unwrap();
-        let report = trace::replay_on(&records, host.clone(), &|a, w| host.put(a, w));
+        let report = trace::replay_on(&records, host.clone(), &|a, w| host.put(a, w), &[]);
         let holes = host.holes();
         assert_eq!(holes.len(), 1, "{holes:?}");
         assert_eq!((holes[0].kind, holes[0].first), (HOLE_UNSAVED_READ, label));
         assert!(report.stops.is_empty());
         // The overlay is dropped by the reset: the same run again gives the same hole list.
         host.reset(0).unwrap();
-        let _ = trace::replay_on(&records, host.clone(), &|a, w| host.put(a, w));
+        let _ = trace::replay_on(&records, host.clone(), &|a, w| host.put(a, w), &[]);
         assert_eq!(host.holes(), holes);
         let _ = std::fs::remove_dir_all(&dir);
     }

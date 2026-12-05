@@ -86,7 +86,7 @@ impl CopySite {
         let mut result = match &second {
             Err(CaptureReadError::Refused { diagnostic, .. }) if diagnostic.is_generation() => {
                 diagnostic.report(self);
-                self.attempt(read)
+                self.final_attempt(read)
             }
             _ => second,
         };
@@ -102,6 +102,23 @@ impl CopySite {
             record_shadow(shadow_ok);
         }
         self.record_retry(result.is_ok());
+        result
+    }
+
+    /// The last attempt holds MEM, which every mapping change takes before it bumps MAP_GEN
+    /// (mem.rs), so no mapping change can land between this attempt's generation sample and its
+    /// checks. Mapping changes come in bursts, and two fresh attempts can both go stale inside
+    /// one (C2S.p3a.24). MEM is not reentrant: no capture site runs with MEM held (every site
+    /// starts in the game's sceAgcCreateShader, hle/libs/agc.rs), and the read takes no other
+    /// lock. The guard drops before the result is reported.
+    #[cold]
+    fn final_attempt<T, E>(self, read: impl FnOnce(&mut CaptureReader) -> Result<T, E>) -> Result<T, CaptureReadError<E>> {
+        let held = crate::mem::MEM.lock();
+        let start = std::time::Instant::now();
+        let result = self.attempt(read);
+        let hold = start.elapsed();
+        drop(held);
+        with_diagnostics(|d| d.record_final_hold(hold));
         result
     }
 
@@ -198,6 +215,10 @@ struct Diagnostics {
     stamp_registration: AtomicU64,
     stamp_snapshot: AtomicU64,
     unreadable: [AtomicU64; 5],
+    /// Final attempts that held MEM, and how long they held it (information for C2S.p3a.24).
+    final_locked: AtomicU64,
+    final_hold_total_ns: AtomicU64,
+    final_hold_max_ns: AtomicU64,
 }
 
 impl Diagnostics {
@@ -212,6 +233,9 @@ impl Diagnostics {
             stamp_registration: AtomicU64::new(0),
             stamp_snapshot: AtomicU64::new(0),
             unreadable: [const { AtomicU64::new(0) }; 5],
+            final_locked: AtomicU64::new(0),
+            final_hold_total_ns: AtomicU64::new(0),
+            final_hold_max_ns: AtomicU64::new(0),
         }
     }
 
@@ -242,6 +266,20 @@ impl Diagnostics {
         let total = not_accepted + retain + reuse_none + drain_code + drain_base;
         let draws = format!("A7 UNREADABLE_DRAWS not_accepted={not_accepted} retain={retain} reuse_none={reuse_none} drain_code={drain_code} drain_base={drain_base} total={total}");
         [native, registration, fallback, snapshot, stamps, draws]
+    }
+
+    fn record_final_hold(&self, held: std::time::Duration) {
+        let ns = u64::try_from(held.as_nanos()).unwrap_or(u64::MAX);
+        self.final_locked.fetch_add(1, Relaxed);
+        self.final_hold_total_ns.fetch_add(ns, Relaxed);
+        self.final_hold_max_ns.fetch_max(ns, Relaxed);
+    }
+
+    /// Information: how often a mapping change could have waited on a capture read, and for how
+    /// long at most.
+    fn final_lock_row(&self) -> String {
+        format!("A7 FINAL_LOCK count={} hold_total_us={} hold_max_us={}", self.final_locked.load(Relaxed),
+            self.final_hold_total_ns.load(Relaxed) / 1000, self.final_hold_max_ns.load(Relaxed) / 1000)
     }
 }
 
@@ -1542,6 +1580,7 @@ fn drain(state: &Capture) -> Result<(), String> {
         for row in d.rows() {
             crate::info!("{row}");
         }
+        crate::info!("{}", d.final_lock_row());
     });
     result
 }
@@ -2239,6 +2278,45 @@ mod tests {
             assert_eq!(d.refusal_lines[site].load(Relaxed), 3);
             assert_eq!(d.retry_fail[site].load(Relaxed), 1);
             assert_eq!(d.shadow_fail.load(Relaxed), 1);
+        });
+    }
+
+    #[test]
+    fn only_the_final_attempt_holds_mem_and_releases_it() {
+        use super::super::store_id::{HeaderInputs, VertexInputs};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let memory = GuestShaders::new();
+        let addr = memory.code(0, &[0xbf810000]);
+        let arena = CodeArena::new(4);
+        let witness = Arc::new(NativeWitness::new(Unformed::RegisteredLayout));
+        let source = NativeSource {
+            stage: RegisteredStage {
+                content: std::num::NonZeroU64::new(1).unwrap(),
+                inputs: HeaderInputs::Vertex(VertexInputs { wave64: false, instance_location: None }),
+                ps_shader_control: None,
+            },
+            len: 4,
+            code_hash: 0,
+        };
+        // Every attempt is refused at entry, so the read runs three attempts; record whether MEM is
+        // held at each read. Only the third may hold it (other tests may hold MEM briefly, so the
+        // first two are not asserted unlocked).
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let log = seen.clone();
+        with_read_hook(move |_, at, map| {
+            log.borrow_mut().push(crate::mem::MEM.is_locked());
+            (at, stale(map))
+        }, || witness.offer(&arena, addr, source));
+        let seen = seen.borrow();
+        assert_eq!(seen.len(), 3, "{seen:?}");
+        assert!(seen[2], "the final attempt must hold MEM");
+        // Released afterwards: a mapper can take it.
+        drop(crate::mem::MEM.lock());
+        with_diagnostics(|d| {
+            assert_eq!(d.final_locked.load(Relaxed), 1);
+            assert!(d.final_lock_row().starts_with("A7 FINAL_LOCK count=1 hold_total_us="));
         });
     }
 

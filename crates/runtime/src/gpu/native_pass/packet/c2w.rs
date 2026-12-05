@@ -19,6 +19,7 @@ use crate::gpu::vk::defer;
 use std::ops::Range;
 
 mod area;
+mod loadop;
 mod prepare;
 pub(crate) mod targets;
 

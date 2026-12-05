@@ -17321,6 +17321,8 @@ pub struct Exec {
     open_gen: std::sync::Arc<AtomicU64>,
     /// C2W pass buffer: the open pass (`open_pass`), None until a bind opens one.
     pass: open_pass::PassSlot,
+    /// A backing pass's pin (`rres::BackingPin`): set by `claim_backing`; the submit keep/release sites were dropped.
+    backing_pin: rres::BackingPinSlot,
     /// The graphics queue's family (command processor and parallel
     /// workers): batch-start copies are shared (`gpu::precache`).
     shares_pre: bool,
@@ -19626,6 +19628,7 @@ impl Exec {
                     g
                 },
                 pass: Default::default(),
+                backing_pin: rres::BackingPinSlot::none(),
                 shares_pre: true,
                 shared_pending: Vec::new(),
                 shared_kept: Vec::new(),

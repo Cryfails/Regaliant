@@ -743,9 +743,9 @@ impl BindTargetSlot {
         }
     }
 
-    fn invalidate(&self, epoch: u64, producer: u64) {
+    fn invalidate(&self, epoch: u64, matches: impl FnOnce(BindKey) -> bool) {
         let mut entry = self.0.lock();
-        if entry.as_ref().is_some_and(|(key, _)| (key.0, key.1) == (epoch, producer)) { *entry = None; }
+        if entry.as_ref().is_some_and(|(key, _)| key.0 == epoch && matches(*key)) { *entry = None; }
     }
 
     fn get(&self, epoch: u64, producer: u64, pass: PassSlot) -> Option<Arc<BindTargets>> {
@@ -765,7 +765,17 @@ pub(super) fn capture_setup(
     let _counts = (!timed).then(|| reader::PacketReadScope::count(Phase::PacketSetup, tag)).flatten();
     let Some(pool) = POOL.get() else { return; };
     let Some(producer) = super::span::producer() else {
-        if site == BIND { pool.totals.setup_dropped.fetch_add(1, Relaxed); }
+        if site == BIND {
+            // With no producer key, any capture for this encoder might be stale.
+            if ACTIVE.load(Relaxed) & C2W_SEALS != 0 && let Some(score) = c2w::capture_score(tag)
+                && let Some(seals) = score.seals.get()
+            {
+                for index in 0..PRODUCERS {
+                    seals.bind_slot(index).invalidate(tag, |key| key.2 == encoder);
+                }
+            }
+            pool.totals.setup_dropped.fetch_add(1, Relaxed);
+        }
         return;
     };
     let settings = ACTIVE.load(Relaxed);
@@ -815,7 +825,7 @@ pub(super) fn capture_setup(
         if settings & C2W_SEALS != 0 && let Some(score) = c2w::capture_score(tag)
             && let Some(seals) = score.seals.get() && let Some(index) = pool.producer_index(producer, false)
         {
-            seals.bind_slot(index).invalidate(tag, producer);
+            seals.bind_slot(index).invalidate(tag, |key| key.1 == producer);
         }
         pool.totals.setup_dropped.fetch_add(1, Relaxed);
     }
@@ -10398,7 +10408,12 @@ mod tests {
         assert!(slot.get(2, 3, pass).is_none());
 
         slot.bind(2, 3, &mut pass, &Memory::fixture(&fixture), 4, SPOT, SET);
-        slot.invalidate(2, 3);
+        slot.invalidate(2, |key| key.1 == 3);
+        assert!(slot.get(2, 3, pass).is_none());
+        slot.bind(2, 3, &mut pass, &Memory::fixture(&fixture), 4, SPOT, SET);
+        slot.invalidate(2, |key| key.2 == 5);
+        assert!(slot.get(2, 3, pass).is_some());
+        slot.invalidate(2, |key| key.2 == 4);
         assert!(slot.get(2, 3, pass).is_none());
     }
 

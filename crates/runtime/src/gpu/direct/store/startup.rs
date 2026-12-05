@@ -277,6 +277,7 @@ impl NativeStore {
         let lowered = store.lowered.iter().filter(|result| result.is_ok()).count();
         crate::info!("A7 STORE_LOWERED ok={lowered} refused={}", store.lowered.len() - lowered);
         crate::info!("{}", super::super::plan::PAIR_WRITES_COST.row());
+        crate::info!("{}", super::super::plan::DESCRIPTOR_CHECK_COST.row());
         Some(store)
     }
 

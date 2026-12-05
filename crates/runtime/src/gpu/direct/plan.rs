@@ -462,8 +462,8 @@ pub(in crate::gpu::native_pass) fn lower(
 /// definition that is not proven (C2S.p3a.25, the 7B contract): a written resource with a word of
 /// unknown provenance in rdna's own analysis, or a word that an SMEM instruction other than a sized
 /// load can overwrite (s_memtime, s_memrealtime, an atomic that returns, a name the decoder does
-/// not know). The analysis keeps a register's old provenance across those (analysis.rs, the SMEM
-/// arm returns before it sets the destination), so they are checked here, flow-insensitively:
+/// not know) anywhere in the stage. The analysis keeps a register's old provenance across those
+/// (analysis.rs, the SMEM arm returns before it sets the destination), so they are checked here, flow-insensitively:
 /// the check can only answer "untracked" more often than the truth, never less. A program that
 /// does not decode answers yes. Runs once per stage at store load, and only for a stage whose
 /// saved kinds have a bound store; never per draw.
@@ -475,21 +475,18 @@ pub(in crate::gpu::native_pass) fn untracked_descriptor_words(code: &[u32], spec
     if plan.resources.iter().any(|res| res.written && res.dwords.iter().any(|word| *word == Prov::Unknown)) {
         return true;
     }
-    let mut ranges = Vec::new();
-    for inst in &insts {
-        let span = match (inst.enc, inst.name()) {
-            (Enc::Mubuf | Enc::Mtbuf, Some(name)) if name.contains("_store") || name.contains("_atomic") => 4,
-            (Enc::Mimg, Some(name)) if name.starts_with("image_store") || name.starts_with("image_atomic") => 8,
-            _ => continue,
-        };
-        let base = inst.mem_srsrc();
-        ranges.push(base..base + span);
-    }
-    insts.iter().filter(|inst| inst.enc == Enc::Smem).any(|inst| {
+    // The stale value can reach a descriptor word through a copy, pointer arithmetic or a load
+    // through it, so any such definition anywhere in a stage that writes through a descriptor
+    // answers yes (review of C2S.p3a.25).
+    let writes_through_descriptor = insts.iter().any(|inst| match (inst.enc, inst.name()) {
+        (Enc::Mubuf | Enc::Mtbuf, Some(name)) => name.contains("_store") || name.contains("_atomic"),
+        (Enc::Mimg, Some(name)) => name.starts_with("image_store") || name.starts_with("image_atomic"),
+        _ => false,
+    });
+    writes_through_descriptor && insts.iter().filter(|inst| inst.enc == Enc::Smem).any(|inst| {
         let sized_load = inst.name().is_some_and(|name| (name.starts_with("s_load_") || name.starts_with("s_buffer_load_"))
             && ["dword", "dwordx2", "dwordx4", "dwordx8", "dwordx16"].iter().any(|size| name.ends_with(size)));
-        let first = inst.sdst();
-        !sized_load && ranges.iter().any(|range| range.contains(&first) || range.contains(&(first + 1)))
+        !sized_load
     })
 }
 
@@ -501,20 +498,30 @@ pub(in crate::gpu::native_pass) fn check_descriptor_words(
 ) {
     let bound = |stage: &LoweredStage| stage.stores.is_some_and(|kinds| kinds.0 & (kinds::BUFFER_STORE | kinds::IMAGE_STORE) != 0);
     let Some(writes) = lowered.writes.as_mut() else { return };
-    if writes.no_address_stores[WRITE_STAGE_VERTEX] && bound(&lowered.vertex) && untracked_descriptor_words(vertex.0, vertex.1) {
+    let untracked = |code: &[u32], spec: &Spec| {
+        let start = std::time::Instant::now();
+        let untracked = untracked_descriptor_words(code, spec);
+        DESCRIPTOR_CHECK_COST.record(start.elapsed());
+        untracked
+    };
+    if writes.no_address_stores[WRITE_STAGE_VERTEX] && bound(&lowered.vertex) && untracked(vertex.0, vertex.1) {
         writes.no_address_stores[WRITE_STAGE_VERTEX] = false;
     }
     if let (Some((stage, _)), Some((code, spec))) = (lowered.pixel.as_ref(), pixel) {
-        if writes.no_address_stores[WRITE_STAGE_PIXEL] && bound(stage) && untracked_descriptor_words(code, spec) {
+        if writes.no_address_stores[WRITE_STAGE_PIXEL] && bound(stage) && untracked(code, spec) {
             writes.no_address_stores[WRITE_STAGE_PIXEL] = false;
         }
     }
 }
 
+/// Information: what the descriptor check costs at store load (once per checked stage).
+pub(in crate::gpu::native_pass) static DESCRIPTOR_CHECK_COST: LoadCost = LoadCost::new_named("A7 DESCRIPTOR_CHECK_COST stages");
+
 /// Information: what building PairWrites costs at store load (once per lowered pair, never per draw).
 pub(in crate::gpu::native_pass) static PAIR_WRITES_COST: LoadCost = LoadCost::new();
 
 pub(in crate::gpu::native_pass) struct LoadCost {
+    label: &'static str,
     count: std::sync::atomic::AtomicU64,
     total_ns: std::sync::atomic::AtomicU64,
     max_ns: std::sync::atomic::AtomicU64,
@@ -522,8 +529,12 @@ pub(in crate::gpu::native_pass) struct LoadCost {
 
 impl LoadCost {
     const fn new() -> Self {
+        Self::new_named("A7 PAIR_WRITES_COST pairs")
+    }
+
+    const fn new_named(label: &'static str) -> Self {
         use std::sync::atomic::AtomicU64;
-        Self { count: AtomicU64::new(0), total_ns: AtomicU64::new(0), max_ns: AtomicU64::new(0) }
+        Self { label, count: AtomicU64::new(0), total_ns: AtomicU64::new(0), max_ns: AtomicU64::new(0) }
     }
 
     fn record(&self, took: std::time::Duration) {
@@ -536,7 +547,7 @@ impl LoadCost {
 
     pub(in crate::gpu::native_pass) fn row(&self) -> String {
         use std::sync::atomic::Ordering::Relaxed;
-        format!("A7 PAIR_WRITES_COST pairs={} total_ns={} max_ns={}",
+        format!("{}={} total_ns={} max_ns={}", self.label,
             self.count.load(Relaxed), self.total_ns.load(Relaxed), self.max_ns.load(Relaxed))
     }
 }
@@ -957,6 +968,11 @@ mod tests {
         // s_cbranch_scc0 over the timer: only one path overwrites the descriptor.
         let branch = [0xbf840002, 0xf4900100, 0, 0xe0701000, 0x80010100, 0xbf810000];
         assert!(untracked_descriptor_words(&branch, &ps));
+        // s_memtime s[0:1]; s_mov_b32 s4, s0; buffer_store through s[4:7]: the copy carries the stale value.
+        let copied = [0xf4900000, 0, 0xbe840300, 0xe0701000, 0x80010100, 0xbf810000];
+        assert!(untracked_descriptor_words(&copied, &ps));
+        // A timer in a stage that writes through no descriptor changes nothing.
+        assert!(!untracked_descriptor_words(&[0xf4900000, 0, 0xbf810000], &ps));
         // A word that does not decode is never proven.
         assert!(untracked_descriptor_words(&[0xffff_ffff], &ps));
     }

@@ -11,6 +11,7 @@ use super::store_id::Fnv;
 use crate::gpu::shaders::hash_words;
 use rdna::translate::{Spec, Stage};
 
+pub(in crate::gpu::native_pass) mod kinds;
 mod native;
 pub(in crate::gpu::native_pass) mod recipe;
 pub(crate) mod startup;
@@ -27,7 +28,10 @@ pub(super) mod tests;
 const PROGRAM_MAGIC: &[u8; 8] = b"DSA7P003";
 const PROGRAM_MAGIC_V2: &[u8; 8] = b"DSA7P002";
 const PROGRAM_MAGIC_V1: &[u8; 8] = b"DSA7P001";
-const BINARY_MAGIC: &[u8; 8] = b"DSA7B003";
+const BINARY_MAGIC: &[u8; 8] = b"DSA7B005";
+const BINARY_MAGIC_V4: &[u8; 8] = b"DSA7B004";
+const BINARY_MAGIC_V3: &[u8; 8] = b"DSA7B003";
+const BINARY_MAGIC_V1: &[u8; 8] = b"DSA7B001";
 const BINARY_MAGIC_V2: &[u8; 8] = b"DSA7B002";
 pub(super) const MAX_CODE_WORDS: usize = 65_536;
 pub(super) const MAX_HEADER_BYTES: usize = 0x1e + 2 * 255 * 8;
@@ -112,13 +116,15 @@ pub(super) fn bindings_hash(flags: u32, bindings: &[Binding]) -> u64 {
     hash.finish()
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct StageRecord {
     pub header: Vec<u8>,
     pub code: Vec<u32>,
     pub code_hash: u64,
     pub spec: String,
     pub spirv_hash: u64,
+    /// Original capture specs and hashes, retained in memory during a B005 build.
+    pub original_modules: Vec<(String, u64)>,
     pub write_bits: Option<Vec<ResourceWriteBits>>,
 }
 
@@ -179,7 +185,7 @@ impl StageRecord {
         let code_hash = input.u64()?;
         let spec = std::str::from_utf8(input.bytes(MAX_SPEC_BYTES)?).map_err(|_| "invalid spec text")?.into();
         let spirv_hash = input.u64()?;
-        Ok(Self { header, code, code_hash, spec, spirv_hash, write_bits: None })
+        Ok(Self { header, code, code_hash, spec, spirv_hash, original_modules: Vec::new(), write_bits: None })
     }
 
     fn encode_write_bits(&self, out: &mut Vec<u8>) {
@@ -222,7 +228,7 @@ impl StageRecord {
     }
 }
 
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct Program {
     pub vs: StageRecord,
     pub ps: Option<StageRecord>,
@@ -258,7 +264,7 @@ impl Program {
             return Err("invalid layout flags or binding count".into());
         }
         if self.store_ids.is_empty() || self.store_ids.len() > native::MAX_NATIVE_TAGS
-            || self.store_ids.iter().any(|tag| matches!(tag, NativeTag::Id(id) if id.ps.is_some() != self.ps.is_some()))
+            || self.store_ids.iter().any(|tag| tag.formed().is_some_and(|id| id.ps.is_some() != self.ps.is_some()))
         {
             return Err("invalid shader store id annotations".into());
         }
@@ -378,6 +384,28 @@ pub(super) struct BinaryHeader {
     pub spirv_hash: u64,
     pub bindings_hash: u64,
     pub subgroup_size: u32,
+    pub ps_facts: PsFacts,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::gpu::native_pass) struct PsFacts {
+    pub writes_memory: bool,
+    pub lod_atomics: bool,
+    pub(super) mrt_mask: u8,
+}
+
+impl PsFacts {
+    fn word(self) -> u32 {
+        u32::from(self.mrt_mask) | (u32::from(self.writes_memory) << 8) | (u32::from(self.lod_atomics) << 9)
+    }
+
+    fn from_word(word: u32) -> Option<Self> {
+        (word < 1 << 10).then_some(Self {
+            mrt_mask: word as u8,
+            writes_memory: word & (1 << 8) != 0,
+            lod_atomics: word & (1 << 9) != 0,
+        })
+    }
 }
 
 pub(super) fn write_binary(
@@ -393,6 +421,7 @@ pub(super) fn write_binary(
     put_u64(&mut out, header.spirv_hash);
     put_u64(&mut out, header.bindings_hash);
     put_u32(&mut out, header.subgroup_size);
+    put_u32(&mut out, header.ps_facts.word());
     put_u64(&mut out, program);
     recipe::write(&mut out, rows)?;
     put_bytes(&mut out, binary);
@@ -416,8 +445,8 @@ impl From<&str> for BinaryReadError {
 pub(super) fn read_binary(
     path: &Path, identity: &str, expected: BinaryHeader, program: u64,
 ) -> Result<(Vec<recipe::RecipeRow>, Vec<u8>), BinaryReadError> {
-    let bytes = read_limited(path, MAX_BINARY_BYTES + 8 * 1024 + 76 + 16 * recipe::MAX_ROWS).map_err(|e| e.to_string())?;
-    if bytes.starts_with(BINARY_MAGIC_V2) {
+    let bytes = read_limited(path, MAX_BINARY_BYTES + 8 * 1024 + 80 + 16 * recipe::MAX_ROWS).map_err(|e| e.to_string())?;
+    if [BINARY_MAGIC_V1, BINARY_MAGIC_V2, BINARY_MAGIC_V3, BINARY_MAGIC_V4].iter().any(|magic| bytes.starts_with(*magic)) {
         return Err(BinaryReadError::Version);
     }
     let mut input = Bytes::checked(&bytes, BINARY_MAGIC)?;
@@ -430,6 +459,7 @@ pub(super) fn read_binary(
         spirv_hash: input.u64()?,
         bindings_hash: input.u64()?,
         subgroup_size: input.u32()?,
+        ps_facts: PsFacts::from_word(input.u32()?).ok_or("invalid pixel shader facts")?,
     };
     if input.u64()? != program {
         return Err("recipe_program_differs".into());
@@ -441,6 +471,25 @@ pub(super) fn read_binary(
         return Err("shader binary header differs or payload is empty".into());
     }
     Ok((rows, binary.into()))
+}
+
+/// The name of the older envelope a file `read_binary` refused as `Version` was written in, from its
+/// first eight bytes. "unknown" for a file that is not one of them (or unreadable).
+pub(super) fn older_magic(path: &Path) -> &'static str {
+    let mut head = [0u8; 8];
+    let read = fs::File::open(path).and_then(|mut file| file.read_exact(&mut head));
+    match read {
+        Ok(()) if &head == BINARY_MAGIC_V1 => "DSA7B001",
+        Ok(()) if &head == BINARY_MAGIC_V4 => "DSA7B004",
+        Ok(()) if &head == BINARY_MAGIC_V2 => "DSA7B002",
+        Ok(()) if &head == BINARY_MAGIC_V3 => "DSA7B003",
+        _ => "unknown",
+    }
+}
+
+/// The envelope this build writes and reads, for the version warnings.
+pub(super) fn binary_magic_name() -> &'static str {
+    std::str::from_utf8(BINARY_MAGIC).unwrap_or("unknown")
 }
 
 /// A manifest keeps counts separate from records so an incomplete capture is

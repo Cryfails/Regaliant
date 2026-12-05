@@ -1,15 +1,20 @@
 //! The no-game native shader object tool.
 
-use super::vulkan::{self, Binaries, Headers, Identity, Sources};
-use super::{BinaryReadError, Family, Manifest, PairRow, Program, atomic_write, child, checksum, independent_path, read_binary, read_limited, reparse, write_binary};
+use super::vulkan::{self, Binaries, Headers, Identity, Modules, Sources};
+use super::{BinaryReadError, Family, Manifest, NativeTag, PairRow, Program, PsFacts, atomic_write, child, checksum, independent_path, read_binary, read_limited, reparse, write_binary};
+use super::kinds::{self, StoreKinds};
 use super::recipe::{self, Recipes};
 use crate::gpu::native_pass::direct::device::Device;
+use crate::gpu::native_pass::direct::store_id::{MrtClass, recorded_pixel_inputs, recorded_ps_input_controls};
+use rdna::translate::MrtSpec;
 use crate::gpu::{exec, trcache, vk as runtime_vk};
 use ash::vk;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, UNIX_EPOCH};
+
+pub(super) const PIXEL_INPUT_CONTROL: &str = "pixel_input_control";
 
 pub(crate) struct Request {
     build: bool,
@@ -38,14 +43,108 @@ pub(super) struct Folder {
     identity: String,
 }
 
+pub(super) struct ModuleIndex {
+    pub modules: Modules,
+    ids: super::NativeTags,
+}
+
+impl ModuleIndex {
+    pub(super) fn accepts(&self, program: &Program) -> bool {
+        program.store_ids.iter().all(|tag| !matches!(tag, NativeTag::Id(_)) || self.ids.contains(tag))
+    }
+}
+
 impl Folder {
     pub fn new(root: &Path, identity: &Identity) -> Result<Self, String> {
         Ok(Self { dir: child(root, identity.folder_name())?, identity: identity.text() })
     }
 
+    /// The envelope a pair's binary was refused in, by version: its vertex file, else its pixel file.
+    pub(super) fn older_version(&self, id: u64, ps: bool) -> &'static str {
+        let stages = if ps { &["vs", "fs"][..] } else { &["vs"][..] };
+        stages.iter()
+            .filter_map(|stage| self.binary_path(id, stage).ok())
+            .map(|path| super::older_magic(&path))
+            .find(|&name| name != "unknown")
+            .unwrap_or("unknown")
+    }
+
+    pub(super) fn read_capture(&self, input: &Path, id: u64, ps: bool) -> Result<Program, ReloadError> {
+        // Old stores used the capture ID. Read their envelope before decoding the capture.
+        let found = self.older_version(id, ps);
+        if found != "unknown" {
+            return Err(ReloadError::Version(found));
+        }
+        Program::read(input, id).map_err(ReloadError::Failed)
+    }
+
     fn binary_path(&self, id: u64, stage: &str) -> Result<PathBuf, String> {
         let driver = checksum(self.identity.as_bytes());
         child(&self.dir, format!("{id:016x}-{stage}-{driver:016x}.bin"))
+    }
+
+    fn module_path(&self, id: u64, stage: &str) -> Result<PathBuf, String> {
+        let driver = checksum(self.identity.as_bytes());
+        child(&self.dir, format!("{id:016x}-{stage}-{driver:016x}.spv"))
+    }
+
+    fn index_path(&self, id: u64) -> Result<PathBuf, String> {
+        let driver = checksum(self.identity.as_bytes());
+        child(&self.dir, format!("{id:016x}-{driver:016x}.index"))
+    }
+
+    fn publish_modules(&self, id: u64, program: &Program, modules: Modules, source: &Sources) -> Result<(), String> {
+        let save = |stage, words: &[u32]| {
+            let bytes: Vec<_> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+            atomic_write(&self.module_path(id, stage)?, &bytes).map_err(|e| e.to_string())
+        };
+        save("vs", &source.vs)?;
+        if let Some(words) = &source.fs {
+            save("fs", words)?;
+        }
+        let ps = modules.fs.map_or_else(|| "-".into(), |(hash, facts)| format!("{hash:016x}:{:03x}", facts.word()));
+        let ids = super::native::encode(&program.store_ids);
+        let index = format!("{} {id:016x} {:016x} {ps} {ids}\n", super::binary_magic_name(), modules.vs_hash);
+        atomic_write(&self.index_path(id)?, index.as_bytes()).map_err(|e| e.to_string())
+    }
+
+    pub(super) fn modules(&self, id: u64, captures: &[u64], has_pixel: bool) -> Result<ModuleIndex, ReloadError> {
+        let invalid = || ReloadError::Failed("invalid shader module index".into());
+        let path = self.index_path(id).map_err(ReloadError::Failed)?;
+        let bytes = match read_limited(&path, super::native::MAX_NATIVE_BYTES + 128) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                for pair in std::iter::once(id).chain(captures.iter().copied()) {
+                    let found = self.older_version(pair, has_pixel);
+                    if found != "unknown" {
+                        return Err(ReloadError::Version(found));
+                    }
+                }
+                return Err(ReloadError::Missing);
+            }
+            Err(err) => return Err(ReloadError::Failed(err.to_string())),
+        };
+        let text = std::str::from_utf8(&bytes).map_err(|_| invalid())?;
+        let mut fields = text.split_whitespace();
+        if fields.next() != Some(super::binary_magic_name()) || fields.next().and_then(hex_id) != Some(id) {
+            return Err(invalid());
+        }
+        let vs_hash = fields.next().and_then(hex_id).ok_or_else(invalid)?;
+        let fs = match (has_pixel, fields.next()) {
+            (false, Some("-")) => None,
+            (true, Some(field)) => {
+                let (hash, facts) = field.split_once(':').ok_or_else(invalid)?;
+                let hash = hex_id(hash).ok_or_else(invalid)?;
+                let facts = u32::from_str_radix(facts, 16).ok().and_then(PsFacts::from_word).ok_or_else(invalid)?;
+                Some((hash, facts))
+            }
+            _ => return Err(invalid()),
+        };
+        let ids = super::native::decode(fields.next().ok_or_else(invalid)?).map_err(ReloadError::Failed)?;
+        if fields.next().is_some() || ids.iter().any(|tag| matches!(tag, NativeTag::LegacyId(..))) {
+            return Err(invalid());
+        }
+        Ok(ModuleIndex { modules: Modules { vs_hash, fs }, ids })
     }
 
     fn read(&self, id: u64, headers: Headers) -> Result<Binaries, ReloadError> {
@@ -55,13 +154,22 @@ impl Folder {
                 Err(err) if err.kind() == io::ErrorKind::NotFound => Err(ReloadError::Missing),
                 Err(err) => Err(ReloadError::Failed(err.to_string())),
                 Ok(_) => read_binary(&path, &self.identity, header, id).map_err(|error| match error {
-                    BinaryReadError::Version => ReloadError::Version,
+                    BinaryReadError::Version => ReloadError::Version(super::older_magic(&path)),
                     BinaryReadError::Record(reason) => ReloadError::Failed(reason),
                 }),
             }
         };
-        let (vs_rows, vs) = read("vs", headers.vs)?;
-        let (fs_rows, fs) = headers.fs.map(|header| read("fs", header)).transpose()?.unzip();
+        let vs = read("vs", headers.vs);
+        if let Err(ReloadError::Version(found)) = &vs {
+            return Err(ReloadError::Version(found));
+        }
+        let fs = headers.fs.map(|header| read("fs", header)).transpose();
+        // Either stage's older envelope vetoes the pair, even if its partner is missing.
+        if let Err(ReloadError::Version(found)) = &fs {
+            return Err(ReloadError::Version(found));
+        }
+        let (vs_rows, vs) = vs?;
+        let (fs_rows, fs) = fs?.unzip();
         Ok(Binaries { vs, fs, recipes: Recipes { vs: vs_rows, fs: fs_rows } })
     }
 
@@ -104,14 +212,14 @@ impl Folder {
     fn repair_marker(&self, pair: u64) -> Result<PathBuf, String> {
         let driver = checksum(self.identity.as_bytes());
         // A repair marker from the previous binary envelope cannot satisfy this load.
-        child(&self.dir, format!("repair-b003-{driver:016x}-{pair:016x}.txt"))
+        child(&self.dir, format!("repair-b005-{driver:016x}-{pair:016x}.txt"))
     }
 }
 
 #[derive(Debug)]
 pub(super) enum ReloadError {
     Missing,
-    Version,
+    Version(&'static str),
     Incompatible,
     Vulkan(vk::Result),
     Failed(String),
@@ -121,7 +229,7 @@ impl ReloadError {
     fn result(&self) -> String {
         match self {
             Self::Missing => "failed:missing".into(),
-            Self::Version => "failed:binary_version".into(),
+            Self::Version(_) => "failed:binary_version".into(),
             Self::Incompatible => "incompatible".into(),
             Self::Vulkan(rc) => format!("failed:{}", rc.as_raw()),
             Self::Failed(_) => "failed:record".into(),
@@ -174,23 +282,133 @@ pub(super) fn attempt<T>(
     Attempt { result, read_us, create_us }
 }
 
+fn hex_id(text: &str) -> Option<u64> {
+    (text.len() == 16).then(|| u64::from_str_radix(text, 16).ok()).flatten()
+}
+
 type Programs = Vec<(PairRow, Program)>;
 
 pub(super) fn read_program(input: &Path, row: &PairRow) -> Result<Program, String> {
-    let program = Program::read(input, row.id)?;
+    canonical_row(Program::read(input, row.id)?, row)
+}
+
+fn canonical_row(program: Program, row: &PairRow) -> Result<Program, String> {
+    validate_row(&program, row)?;
+    canonical_program(program)
+}
+
+pub(super) fn validate_row(program: &Program, row: &PairRow) -> Result<(), String> {
     if program.vs.id() != row.vs || program.ps.as_ref().map(super::StageRecord::id) != row.ps {
         return Err("program stages differ from the manifest".into());
     }
+    // Compare the original k1 annotations first. Projection would hide disagreements.
     if !row.store_ids.is_subset(&program.store_ids) {
         return Err("program shader store ids differ from the manifest".into());
+    }
+    Ok(())
+}
+
+pub(super) fn canonical_program(mut program: Program) -> Result<Program, String> {
+    program.vs.original_modules.push((program.vs.spec.clone(), program.vs.spirv_hash));
+    if let Some(ps) = &mut program.ps {
+        ps.original_modules.push((ps.spec.clone(), ps.spirv_hash));
+    }
+    let pixel = program.ps.as_ref().map(|ps| {
+        recorded_pixel_inputs(&ps.header).ok_or("pixel_header")
+    }).transpose()?;
+    let mut vertex = None;
+    for id in program.store_ids.iter().filter_map(|tag| tag.formed()) {
+        if id.spec.pixel != pixel || vertex.is_some_and(|vs| vs != id.spec.vertex) {
+            return Err("shader store id disagrees with recorded stage inputs".into());
+        }
+        vertex = Some(id.spec.vertex);
+    }
+    program.store_ids = program.store_ids.into_iter().map(NativeTag::projected).collect();
+    if let Some(inputs) = vertex {
+        let mut spec = program.vs.key_spec()?;
+        spec.wave64 = inputs.wave64;
+        spec.base_instance_sgpr = inputs.instance_location.map(|slot| 8 + u16::from(slot));
+        program.vs.spec = spec.to_words();
+    }
+    if let Some((stage, inputs)) = program.ps.as_mut().zip(pixel) {
+        let mut spec = stage.key_spec()?;
+        spec.wave64 = inputs.wave64;
+        spec.ps_input_addr = inputs.input_addr;
+        spec.ps_inputs = recorded_ps_input_controls(&stage.header).ok_or(PIXEL_INPUT_CONTROL)?;
+        let code = rdna::decode_program(&stage.code).map_err(|error| format!("decode stored code: {}", error.0))?;
+        if code.iter().any(|inst| inst.enc == rdna::Enc::Vintrp && inst.intrp_attr() as usize >= spec.ps_inputs.len()) {
+            return Err(PIXEL_INPUT_CONTROL.into());
+        }
+        spec.early_tests = inputs.early_tests;
+        spec.early_ok = false;
+        // Native recipes do not admit the LOD-statistics binding.
+        (spec.lod_stats, spec.lod_lean) = (false, false);
+        spec.mrt = std::array::from_fn(|slot| {
+            let export_format = ((inputs.export_formats >> (4 * slot)) & 0xf) as u8;
+            let class = MrtClass::from_export(export_format).map_or(0, MrtClass::spec_value);
+            MrtSpec { export_format, class }
+        });
+        stage.spec = spec.to_words();
     }
     Ok(program)
 }
 
-fn load_programs(input: &Path, family: Family) -> Result<Programs, String> {
+fn coalesce(programs: Programs) -> Result<Programs, String> {
+    use std::collections::{BTreeMap, btree_map::Entry};
+
+    let mut by_pair = BTreeMap::<u64, (PairRow, Program)>::new();
+    let mut by_store_id = BTreeMap::new();
+    for (row, mut program) in programs {
+        let id = program.id();
+        for store_id in program.store_ids.iter().filter_map(|tag| tag.formed()) {
+            if by_store_id.insert(store_id, id).is_some_and(|other| other != id) {
+                return Err(format!("conflicting program records for {}", NativeTag::Id(store_id)));
+            }
+        }
+        match by_pair.entry(id) {
+            Entry::Vacant(entry) => { entry.insert((row, program)); }
+            Entry::Occupied(mut entry) => {
+                let (saved_row, saved) = entry.get_mut();
+                let same_stage = |a: &super::StageRecord, b: &super::StageRecord| {
+                    a.header == b.header && a.code == b.code && a.code_hash == b.code_hash
+                        && a.spec == b.spec && a.write_bits == b.write_bits
+                };
+                let same_ps = match (&program.ps, &saved.ps) {
+                    (Some(a), Some(b)) => same_stage(a, b),
+                    (None, None) => true,
+                    _ => false,
+                };
+                if saved.flags != program.flags || saved.push != program.push || saved.sgpr_pc != program.sgpr_pc
+                    || saved.bindings != program.bindings || !same_stage(&saved.vs, &program.vs) || !same_ps
+                {
+                    return Err(format!("conflicting canonical program records for {id:016x}"));
+                }
+                let merge = |saved: &mut super::StageRecord, other: &mut super::StageRecord| {
+                    for original in other.original_modules.drain(..) {
+                        if !saved.original_modules.contains(&original) {
+                            saved.original_modules.push(original);
+                        }
+                    }
+                };
+                merge(&mut saved.vs, &mut program.vs);
+                if let Some((a, b)) = saved.ps.as_mut().zip(program.ps.as_mut()) { merge(a, b); }
+                saved_row.store_ids.extend(row.store_ids);
+                saved.store_ids.extend(program.store_ids);
+                if saved.store_ids.len() > super::native::MAX_NATIVE_TAGS {
+                    return Err("coalesced shader store id limit reached".into());
+                }
+            }
+        }
+    }
+    Ok(by_pair.into_values().collect())
+}
+
+type CaptureIds = std::collections::BTreeMap<u64, Vec<u64>>;
+
+fn load_programs(input: &Path, family: Family, reload: Option<&Folder>) -> Result<(Programs, CaptureIds), String> {
     let manifest = Manifest::read(input)?;
     let extra = Manifest::read_misses(input)?;
-    let original = manifest.pairs.get(&family).map_or(&[][..], Vec::as_slice);
+    let original = manifest.complete(family)?;
     let mut selected = std::collections::BTreeMap::new();
     for row in extra.pairs.get(&family).into_iter().flatten().chain(original) {
         let joined = selected.entry(row.id).or_insert_with(|| row.clone());
@@ -202,10 +420,22 @@ fn load_programs(input: &Path, family: Family) -> Result<Programs, String> {
     let rows: Vec<_> = selected.into_values().collect();
     let mut good = Vec::with_capacity(rows.len());
     let mut missing = Vec::new();
+    let mut stopped = false;
     for row in &rows {
-        match read_program(input, row) {
+        let result = match reload {
+            Some(folder) => folder.read_capture(input, row.id, row.ps.is_some())
+                .and_then(|program| canonical_row(program, row).map_err(ReloadError::Failed)),
+            None => read_program(input, row).map_err(ReloadError::Failed),
+        };
+        match result {
             Ok(program) => good.push((row.clone(), program)),
-            Err(_) => missing.push(format!("{:016x}", row.id)),
+            Err(ReloadError::Version(found)) => return Err(super::startup::version_warning(row.id, found)),
+            Err(ReloadError::Failed(reason)) => {
+                eprintln!("A7 PROGRAM_REFUSED prog={:016x} reason={reason}", row.id);
+                missing.push(format!("{:016x}", row.id));
+                stopped |= refusal_stops_build(&reason);
+            }
+            Err(error) => return Err(error.result()),
         }
     }
     let missing_ids = if missing.is_empty() { "-".into() } else { missing.join(",") };
@@ -214,7 +444,7 @@ fn load_programs(input: &Path, family: Family) -> Result<Programs, String> {
     for (row, _) in &good {
         let mut formed = false;
         for &tag in &row.store_ids {
-            if let super::NativeTag::Id(id) = tag {
+            if let Some(id) = tag.formed() {
                 ids.insert(id);
                 formed = true;
             }
@@ -224,11 +454,21 @@ fn load_programs(input: &Path, family: Family) -> Result<Programs, String> {
     let line = format!("A7 PROGRAMS expected={} found={} missing={missing_ids} store_ids={} unformed={unformed}",
         rows.len(), good.len(), ids.len());
     println!("{line}");
-    if !missing.is_empty() || good.is_empty() {
+    if stopped || good.is_empty() {
         return Err(line);
     }
-    manifest.complete(family)?;
-    Ok(good)
+    let mut captures = CaptureIds::new();
+    for (row, program) in &good {
+        captures.entry(program.id()).or_default().push(row.id);
+    }
+    Ok((coalesce(good)?, captures))
+}
+
+/// Whether a pair the offline build refuses stops the whole build. A pair without its pixel
+/// input controls is a named refusal: its PROGRAM_REFUSED row and the PROGRAMS missing= field
+/// record it, and the other pairs still build, as the runtime loader does. Any other reason stops.
+fn refusal_stops_build(reason: &str) -> bool {
+    reason != PIXEL_INPUT_CONTROL
 }
 
 fn translator_gate(switch: Option<&str>) -> Result<(), String> {
@@ -245,6 +485,7 @@ fn check_sources(
     let mut differ = 0;
     let mut recipe_refused = 0;
     let mut translation_error = None;
+    let mut bad_input = 0;
     let mut sources = Vec::with_capacity(programs.len());
     let mut max_rows = 0;
     for (row, program) in programs {
@@ -257,6 +498,10 @@ fn check_sources(
             }
         };
         if checked.hashes_match { same += 1; } else { differ += 1; }
+        if !checked.input_hashes_match {
+            bad_input += 1;
+            refuse(&format!("A7 SOURCE_REFUSED prog={:016x} reason=captured_spirv_hash_differs", row.id));
+        }
         match checked.sources {
             Ok(source) => {
                 let size = |rows: &[recipe::RecipeRow]| 12 + 16 * rows.len();
@@ -264,6 +509,7 @@ fn check_sources(
                 let fs_bytes = source.recipes.fs.as_deref().map_or(0, size);
                 max_rows = max_rows.max(source.recipes.vs.len()).max(source.recipes.fs.as_ref().map_or(0, Vec::len));
                 report(&format!("A7 STORE_RECIPE prog={:016x} vs_bytes={vs_bytes} fs_bytes={fs_bytes}", row.id));
+                report(&kinds_line(row.id, &source.recipes));
                 sources.push(source);
             }
             Err(reason) => {
@@ -280,13 +526,54 @@ fn check_sources(
         report(&line);
         return Err(line);
     }
-    if differ != 0 {
-        return Err(line);
-    }
     if let Some(reason) = translation_error {
         return Err(reason);
     }
+    if bad_input != 0 {
+        return Err(format!("A7 CAPTURE_SPIRV differ={bad_input}"));
+    }
     Ok(sources)
+}
+
+/// The record row of a pair: each stage's mask and instruction count, and whether every stage proves
+/// it makes no address store. A stage with no row of this classifier version reads as "no".
+fn kinds_line(id: u64, recipes: &Recipes) -> String {
+    let show = |stage: Option<Option<(StoreKinds, u32)>>| match stage {
+        Some(Some((kinds, count))) => (format!("{:x}", kinds.0), count.to_string()),
+        Some(None) => ("?".to_owned(), "?".to_owned()),
+        None => ("-".to_owned(), "-".to_owned()),
+    };
+    let vs = recipe::stores(&recipes.vs);
+    let fs = recipes.fs.as_deref().map(recipe::stores);
+    let safe = vs.is_some_and(|(kinds, _)| kinds.no_address_stores())
+        && fs.is_none_or(|stage| stage.is_some_and(|(kinds, _)| kinds.no_address_stores()));
+    let ((vs_kinds, vs_count), (fs_kinds, fs_count)) = (show(Some(vs)), show(fs));
+    format!("A7 STORE_KINDS prog={id:016x} vs={vs_kinds} vs_insts={vs_count} fs={fs_kinds} fs_insts={fs_count} no_address_stores={}",
+        if safe { "yes" } else { "no" })
+}
+
+/// The reload's rescan: a stage's saved Stores row must equal what its program scans to now.
+fn rescan_same(stage: &super::StageRecord, rows: &[recipe::RecipeRow]) -> bool {
+    kinds::scan(&stage.code).is_ok_and(|(found, count)| recipe::stores(rows) == Some((found, count)))
+}
+
+/// The reload's validation of a read pair: the recipe checks, then the rescan of each stage. `tally`
+/// counts pairs that match and pairs that differ. A pair that differs fails, and is not repaired.
+fn reload_check(program: &Program, binaries: &Binaries, tally: &std::cell::Cell<(u32, u32)>) -> Result<(), String> {
+    binaries.validate(program)?;
+    let same = rescan_same(&program.vs, &binaries.recipes.vs)
+        && match (&program.ps, &binaries.recipes.fs) {
+            (Some(ps), Some(rows)) => rescan_same(ps, rows),
+            (None, None) => true,
+            _ => false,
+        };
+    let (ok, differ) = tally.get();
+    tally.set(if same { (ok + 1, differ) } else { (ok, differ + 1) });
+    same.then_some(()).ok_or_else(|| "recipe_store_kinds_differ".into())
+}
+
+fn kinds_check_line(tally: (u32, u32)) -> String {
+    format!("A7 STORE_KINDS_CHECK same={} differ={}", tally.0, tally.1)
 }
 
 fn compile(
@@ -300,8 +587,10 @@ fn compile(
     let mut nonce_total = 0;
     let mut sizes = Vec::with_capacity(programs.len());
     for ((row, program), source) in programs.iter().zip(&sources) {
-        let id = row.id;
-        let headers = Headers::new(c, program);
+        let id = program.id();
+        let modules = source.modules();
+        let headers = Headers::new(c, program, modules);
+        println!("A7 STORE_INDEX capture={:016x} prog={id:016x} store_ids={}", row.id, super::native::encode(&program.store_ids));
         let (objects, create_us) = source.create(c, d, program, headers).map_err(|e| format!("shader create {id:016x}: {e}"))?;
         let binaries = objects.binaries(&source.recipes).map_err(|e| format!("shader binary {id:016x}: {e}"))?;
         translate_total += source.translate_us;
@@ -312,12 +601,13 @@ fn compile(
         }
         sizes.push((id, binaries.vs.len(), binaries.fs.as_ref().map_or(0, Vec::len)));
         folder.write_pair(id, headers, binaries)?;
+        folder.publish_modules(id, program, modules, source)?;
     }
     folder.publish_identity()?;
     if let Some(nonce) = nonce {
         for ((row, program), mut source) in programs.iter().zip(sources) {
             source.nonce(nonce);
-            let (_, create_us) = source.create(c, d, program, Headers::new(c, program))
+            let (_, create_us) = source.create(c, d, program, Headers::new(c, program, source.modules()))
                 .map_err(|e| format!("nonce shader create {:016x}: {e}", row.id))?;
             nonce_total += create_us;
         }
@@ -362,15 +652,23 @@ fn repair<T>(
     Ok(true)
 }
 
-fn reload(c: &runtime_vk::Ctx, d: &Device, folder: &Folder, programs: Programs) -> Result<(), String> {
+fn reload(c: &runtime_vk::Ctx, d: &Device, folder: &Folder, programs: Programs, captures: &CaptureIds) -> Result<(), String> {
     let (mut ok, mut incompatible, mut failed, mut read_total, mut create_total) = (0, 0, 0, 0, 0);
     let mut first_failure = None;
     let mut repair_programs = Vec::new();
+    let tally = std::cell::Cell::new((0, 0));
     for (row, program) in programs {
-        let headers = Headers::new(c, &program);
-        let Attempt { result, read_us, create_us } = attempt(folder, row.id, headers, |b| b.validate(&program), |binaries| {
-            vulkan::load(c, d, &program, headers, &binaries.vs, binaries.fs.as_deref())
-        });
+        let id = program.id();
+        let Attempt { result, read_us, create_us } = match folder.modules(id, &captures[&id], program.ps.is_some()) {
+            Ok(index) if index.accepts(&program) => {
+                let headers = Headers::new(c, &program, index.modules);
+                attempt(folder, id, headers, |b| reload_check(&program, b, &tally), |binaries| {
+                    vulkan::load(c, d, &program, headers, &binaries.vs, binaries.fs.as_deref())
+                })
+            }
+            Ok(_) => Attempt { result: Err(ReloadError::Failed("shader module index annotations differ".into())), read_us: 0, create_us: 0 },
+            Err(error) => Attempt { result: Err(error), read_us: 0, create_us: 0 },
+        };
         read_total += read_us;
         create_total += create_us;
         let label = match &result {
@@ -384,8 +682,10 @@ fn reload(c: &runtime_vk::Ctx, d: &Device, folder: &Folder, programs: Programs) 
             }
             Err(error) => {
                 failed += 1;
-                if let ReloadError::Failed(reason) = error {
-                    eprintln!("{reason}");
+                match error {
+                    ReloadError::Failed(reason) => eprintln!("{reason}"),
+                    ReloadError::Version(found) => eprintln!("{}", super::startup::version_warning(row.id, found)),
+                    _ => {}
                 }
                 error.result()
             }
@@ -400,7 +700,8 @@ fn reload(c: &runtime_vk::Ctx, d: &Device, folder: &Folder, programs: Programs) 
         }
     }
     println!("A7 RELOAD total ok={ok} incompatible={incompatible} failed={failed} read_us={read_total} create_us={create_total}");
-    if let Err(error) = repair(folder, repair_programs, |(row, _)| row.id, |work| compile(c, d, folder, work, false)) {
+    println!("{}", kinds_check_line(tally.get()));
+    if let Err(error) = repair(folder, repair_programs, |(_, program)| program.id(), |work| compile(c, d, folder, work, false)) {
         eprintln!("{error}");
     }
     first_failure.map_or(Ok(()), Err)
@@ -493,13 +794,13 @@ fn run(request: Request, protected: &Path, default_store: &Path) -> Result<(), S
         let id = Identity::query(c);
         println!("A7 DRIVER uuid={} version={} vendor={:x} device={:x} driver_version={:x} driver_id={}",
             id.uuid_hex(), id.binary_version, id.vendor, id.device, id.driver_version, id.driver_id);
-        let programs = load_programs(&input, request.family)?;
         let folder = Folder::new(&store, &id)?;
+        let (programs, captures) = load_programs(&input, request.family, (!request.build).then_some(&folder))?;
         if request.build {
             let _lock = folder.lock_writer()?;
             compile(c, d, &folder, &programs, true)
         } else {
-            reload(c, d, &folder, programs)
+            reload(c, d, &folder, programs, &captures)
         }
     })();
     let (line, unchanged) = existing_line(&before, &existing(protected));
@@ -555,11 +856,11 @@ mod tests {
     }
 
     #[test]
-    fn spirv_difference_does_not_refuse_a_valid_recipe() {
+    fn an_unexplained_spirv_difference_refuses_a_valid_recipe() {
         let (ok, reports, refusals) = source_report(false, true);
         assert!(!ok);
         assert!(reports.iter().any(|line| line == "A7 SPIRV same=0 differ=1"), "{reports:?}");
-        assert!(refusals.is_empty(), "{refusals:?}");
+        assert_eq!(refusals, ["A7 SOURCE_REFUSED prog=0000000000000007 reason=captured_spirv_hash_differs"]);
         assert!(!reports.iter().any(|line| line.starts_with("A7 RECIPE_REFUSALS ")), "{reports:?}");
     }
 
@@ -569,7 +870,10 @@ mod tests {
         assert!(!ok);
         assert!(reports.iter().any(|line| line == "A7 SPIRV same=0 differ=1"), "{reports:?}");
         assert!(reports.iter().any(|line| line == "A7 RECIPE_REFUSALS total=1"), "{reports:?}");
-        assert_eq!(refusals, ["A7 STORE_RECIPE_REFUSED prog=0000000000000007 reason=recipe_write_bits_absent"]);
+        assert_eq!(refusals, [
+            "A7 SOURCE_REFUSED prog=0000000000000007 reason=captured_spirv_hash_differs",
+            "A7 STORE_RECIPE_REFUSED prog=0000000000000007 reason=recipe_write_bits_absent",
+        ]);
     }
 
     #[test]
@@ -578,9 +882,10 @@ mod tests {
         assert!(ok);
         assert!(refusals.is_empty());
         assert_eq!(reports, [
-            "A7 STORE_RECIPE prog=0000000000000007 vs_bytes=44 fs_bytes=0".to_owned(),
+            "A7 STORE_RECIPE prog=0000000000000007 vs_bytes=60 fs_bytes=0".to_owned(),
+            "A7 STORE_KINDS prog=0000000000000007 vs=0 vs_insts=1 fs=- fs_insts=- no_address_stores=yes".to_owned(),
             "A7 SPIRV same=1 differ=0".to_owned(),
-            format!("A7 STORE_RECIPE_CAP rows=2/{}", recipe::MAX_ROWS),
+            format!("A7 STORE_RECIPE_CAP rows=3/{}", recipe::MAX_ROWS),
         ]);
     }
 
@@ -592,6 +897,7 @@ mod tests {
                 vs: vec![
                     RecipeRow { op: RecipeOp::Stage, flags: 1, a: 0, b: 0, c: 38 },
                     RecipeRow { op: RecipeOp::Sgpr, flags: 0, a: 0, b: u32::MAX, c: 32 },
+                    RecipeRow { op: RecipeOp::Stores, flags: 0, a: 0, b: 1, c: kinds::VERSION },
                 ],
                 fs: None,
             },
@@ -604,7 +910,7 @@ mod tests {
         let root = Temp::new();
         let folder = Folder::new(&root.0, &identity()).unwrap();
         let id = 7;
-        let head = BinaryHeader { stage: 1, next_stage: 0, spirv_hash: 8, bindings_hash: 9, subgroup_size: 32 };
+        let head = BinaryHeader { stage: 1, next_stage: 0, spirv_hash: 8, bindings_hash: 9, subgroup_size: 32, ps_facts: PsFacts::default() };
         let headers = Headers { vs: head, fs: None };
         let path = folder.binary_path(id, "vs").unwrap();
         fs::create_dir_all(&folder.dir).unwrap();
@@ -622,7 +928,7 @@ mod tests {
         let result: Attempt<()> = attempt(&folder, id, headers,
             |_| panic!("B002 reached recipe validation"), |_| panic!("B002 reached the Vulkan callback"));
         let error = result.result.err().unwrap();
-        assert!(matches!(error, ReloadError::Version));
+        assert!(matches!(error, ReloadError::Version("DSA7B002")));
         assert!(!error.needs_repair());
         assert_eq!(result.create_us, 0);
         assert_eq!(fs::read(&path).unwrap(), old);
@@ -631,6 +937,239 @@ mod tests {
             assert_eq!(b.vs, [42]);
             Ok(((), 1))
         }).result.is_ok());
+    }
+
+    fn pixel_header(ps: &mut super::super::StageRecord, control: u32, exports: u32) {
+        let pairs = [(0x203u32, control), (0x1b6, 1 << 15), (0x1b4, 0), (0x1c5, exports), (0x1c4, 0)];
+        ps.header.truncate(0x1e);
+        ps.header[0x1b] = pairs.len() as u8;
+        for (reg, value) in pairs {
+            ps.header.extend_from_slice(&reg.to_le_bytes());
+            ps.header.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+
+    fn captured_ps(code: Vec<u32>, control: u32, exports: u32, early_ok: bool, class: u8) -> Program {
+        let mut program = super::super::tests::sample();
+        let mut ps = super::super::tests::sample().vs;
+        ps.code_hash = crate::gpu::shaders::hash_words(&code);
+        ps.code = code;
+        pixel_header(&mut ps, control, exports);
+        ps.spec = ps.spec.replacen("s1 v ", "s1 f ", 1);
+        let mut spec = ps.key_spec().unwrap();
+        spec.wave64 = false;
+        spec.early_tests = control & (1 << 12) != 0;
+        spec.early_ok = early_ok;
+        spec.mrt[0] = MrtSpec { export_format: exports as u8 & 0xf, class };
+        ps.spec = spec.to_words();
+        let translate = |p: &super::super::StageRecord| {
+            crate::gpu::shaders::translate_code_unkept(&p.code, p.code_hash, p.key_spec().unwrap()).unwrap()
+        };
+        let vs = translate(&program.vs);
+        let fs = translate(&ps);
+        (program.flags, program.sgpr_pc, program.bindings) = exec::draw::a7_layout(&vs, Some(&fs), false);
+        for (stage, t) in [(&mut program.vs, vs), (&mut ps, fs)] {
+            stage.write_bits = Some(Vec::new());
+            stage.spirv_hash = super::super::words_hash(&exec::module_code_for_objects(&t.out.spirv));
+        }
+        program.ps = Some(ps);
+        program
+    }
+
+    fn import_fixture(root: &Path, capture: Program, tags: &str) -> (PairRow, Program) {
+        let mut capture = capture;
+        capture.store_ids = super::super::native::decode(tags).unwrap();
+        let row = PairRow {
+            id: capture.id(), vs: capture.vs.id(), ps: capture.ps.as_ref().map(super::super::StageRecord::id),
+            draws: 1, store_ids: capture.store_ids.clone(),
+        };
+        capture.write(root).unwrap();
+        let program = read_program(root, &row).unwrap();
+        (row, program)
+    }
+
+    fn pixel_words(program: &Program) -> Vec<u32> {
+        let ps = program.ps.as_ref().unwrap();
+        let translated = crate::gpu::shaders::translate_code_unkept(
+            &ps.code, ps.code_hash, ps.key_spec().unwrap(),
+        ).unwrap();
+        exec::module_code_for_objects(&translated.out.spirv).into_owned()
+    }
+
+    #[test]
+    fn native_pixel_lod_policy_ignores_preset_writes_and_early_auto() {
+        use crate::gpu::{shaders, tune};
+        use crate::gpu::native_pass::direct::store_id::PresetWrites;
+        use rdna::translate::{ImageDim, NumClass, ResSpec};
+
+        // Each child gets its own tune settings. The test runner's env and tunes stay intact.
+        const CHILD: &str = "A7_LOD_POLICY_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            for auto in ["0", "1"] {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "gpu::native_pass::direct::store::tool::tests::native_pixel_lod_policy_ignores_preset_writes_and_early_auto"])
+                    .env(CHILD, "1").env("DS_EARLY_AUTO", auto)
+                    .env("DS_LOD_STATS", "4").env("DS_LOD_LATE", "0")
+                    .output().unwrap();
+                assert!(output.status.success(), "DS_EARLY_AUTO={auto}: {}", String::from_utf8_lossy(&output.stdout));
+                assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            }
+            return;
+        }
+
+        let mut capture = captured_ps(vec![0xf8000890, 0, 0xbf810000], 1 << 6, 0, false, 0);
+        let stage = capture.ps.as_mut().unwrap();
+        let sample_lz = rdna::tables::MIMG.iter().find(|(_, name)| *name == "image_sample_lz").unwrap().0 as u32;
+        stage.code.splice(..0, [(0x3c << 26) | (sample_lz << 18) | (0xf << 8) | (1 << 3), 4 << 8 | 2 << 21]);
+        stage.code_hash = shaders::hash_words(&stage.code);
+        let mut base = stage.key_spec().unwrap();
+        base.user_sgprs = 12;
+        base.resources = vec![
+            ResSpec::Image { dim: ImageDim::D2, class: NumClass::Float, depth: false },
+            ResSpec::Sampler,
+        ];
+        stage.spec = base.to_words();
+        let expected = pixel_words(&capture);
+        assert_eq!(tune::early_auto(), std::env::var("DS_EARLY_AUTO").unwrap() == "1");
+        assert_eq!(tune::lod_stats(), 4);
+        for depth_control in [0u32, 6, 1, 7] {
+            let mut preset = [0; 32];
+            preset[4..8].copy_from_slice(&depth_control.to_le_bytes());
+            let writes = PresetWrites::from_preset(&preset).unwrap();
+            let mut live = base.clone();
+            // The play path sees KILL_ENABLE, no depth/coverage exports and lod_late=0.
+            live.early_ok = tune::early_auto() && !(writes.z_write || writes.s_write);
+            live.lod_stats = live.early_ok && matches!(tune::lod_stats(), 3 | 4);
+            live.lod_lean = live.lod_stats && tune::lod_stats() == 4;
+            capture.ps.as_mut().unwrap().spec = live.to_words();
+            if live.lod_stats {
+                assert!(pixel_words(&capture) != expected, "the live LOD probe must change the pixel words");
+            }
+            let program = canonical_program(capture.clone()).unwrap();
+            assert!(pixel_words(&program) == expected, "native pixel words changed for preset {depth_control:#x}");
+        }
+    }
+
+    #[test]
+    fn native_pixel_inputs_use_registered_controls_or_refuse_by_name() {
+        use rdna::translate::PsInput;
+        let root = Temp::new();
+        // v_interp_mov_f32 v5, p0, attr0.w; exp mrt0 v5; s_endpgm
+        let mut capture = captured_ps(vec![0xc8160302, 0xf8001801, 5, 0xbf810000], 0, 4, false, 0);
+        let stage = capture.ps.as_mut().unwrap();
+        stage.header[0x1e + 8 + 4] |= 1; // SPI_PS_IN_CONTROL.NUM_INTERP
+        let missing = capture.clone();
+        let tags = "k2:000000000000000b:0000000000000016:0:-:0.00000000.00000004.0.0.0";
+        let stage = capture.ps.as_mut().unwrap();
+        stage.header[0x1b] += 1;
+        stage.header.extend_from_slice(&0x191u32.to_le_bytes());
+        stage.header.extend_from_slice(&(3u32 | 1 << 10).to_le_bytes());
+        let mut variants = Vec::new();
+        for param in [1, 7] {
+            let mut variant = capture.clone();
+            let stage = variant.ps.as_mut().unwrap();
+            let mut live = stage.key_spec().unwrap();
+            live.ps_inputs = vec![PsInput { param, flat: false, default: None }];
+            stage.spec = live.to_words();
+            variants.push(import_fixture(&root.0, variant, tags));
+        }
+        let [(a, first), (b, second)] = &variants[..] else { unreachable!() };
+        assert_ne!(a.id, b.id);
+        assert_eq!(first.id(), second.id());
+        assert_eq!(first.store_ids, second.store_ids);
+        assert!(pixel_words(first) == pixel_words(second));
+        assert_eq!(first.ps.as_ref().unwrap().key_spec().unwrap().ps_inputs,
+            [PsInput { param: 3, flat: true, default: None }]);
+        assert_eq!(canonical_program(missing).unwrap_err(), "pixel_input_control");
+    }
+
+    #[test]
+    fn only_a_pixel_input_control_refusal_lets_the_offline_build_continue() {
+        assert!(!refusal_stops_build(PIXEL_INPUT_CONTROL));
+        for other in ["pixel_input_control ", "Pixel_input_control", "recipe_missing",
+            "program shader store ids differ from the manifest", ""] {
+            assert!(refusal_stops_build(other), "{other:?} must stop the build");
+        }
+    }
+
+    fn execution_modes(words: &[u32]) -> Vec<rspirv::spirv::ExecutionMode> {
+        let module = rspirv::dr::load_words(words).unwrap();
+        module.execution_modes.iter().filter_map(|ins| match ins.operands.get(1) {
+            Some(rspirv::dr::Operand::ExecutionMode(mode)) => Some(*mode),
+            _ => None,
+        }).collect()
+    }
+
+    #[test]
+    fn canonical_ps_uses_registered_early_and_shader_output_types() {
+        use rspirv::{dr::Operand, spirv::{Decoration, ExecutionMode, Op, StorageClass}};
+        let root = Temp::new();
+        for (nibble, signedness) in [(4, None), (5, None), (6, None), (7, Some(0)), (8, Some(1))] {
+            for game_early in [false, true] {
+                let dsc = u32::from(game_early) << 12;
+                let code = vec![0xf8000c0f, 0, 0xbf810000]; // EXP MRT0, compressed, done; s_endpgm
+                let (_, program) = import_fixture(&root.0, captured_ps(code, dsc, nibble, true, 0), "unformed:registered_bytes");
+                let spec = program.ps.as_ref().unwrap().key_spec().unwrap();
+                assert!(!spec.early_ok);
+                assert_eq!(spec.early_tests, game_early);
+                let source = Sources::check(&program).unwrap().sources.unwrap();
+                let words = source.fs.as_deref().unwrap();
+                assert_eq!(execution_modes(words).contains(&ExecutionMode::EarlyFragmentTests), game_early);
+                assert_eq!(source.ps_facts.unwrap().mrt_mask, 1);
+                let module = rspirv::dr::load_words(words).unwrap();
+                let find = |id| module.types_global_values.iter().find(|ins| ins.result_id == Some(id)).unwrap();
+                let output = module.annotations.iter().find_map(|ins| match ins.operands.as_slice() {
+                    [Operand::IdRef(id), Operand::Decoration(Decoration::Location), Operand::LiteralBit32(0)]
+                        if find(*id).operands.first() == Some(&Operand::StorageClass(StorageClass::Output)) => Some(*id),
+                    _ => None,
+                }).unwrap();
+                let ty = find(find(output).result_type.unwrap());
+                let Operand::IdRef(vector) = ty.operands[1] else { panic!("wanted output pointer") };
+                let Operand::IdRef(scalar) = find(vector).operands[0] else { panic!("wanted output vector") };
+                let component = find(scalar);
+                match signedness {
+                    None => assert_eq!(component.class.opcode, Op::TypeFloat),
+                    Some(signed) => {
+                        assert_eq!(component.class.opcode, Op::TypeInt);
+                        assert_eq!(component.operands[1], Operand::LiteralBit32(signed));
+                    }
+                }
+            }
+        }
+
+        let (_, depth) = import_fixture(&root.0, captured_ps(vec![0xf8000881, 0, 0xbf810000], 0x1001, 0, true, 0), "unformed:registered_bytes");
+        let source = Sources::check(&depth).unwrap().sources.unwrap();
+        let modes = execution_modes(source.fs.as_deref().unwrap());
+        assert!(modes.contains(&ExecutionMode::DepthReplacing));
+        assert!(!modes.contains(&ExecutionMode::EarlyFragmentTests));
+
+        let (_, raw) = import_fixture(&root.0, captured_ps(vec![0xf800080f, 0, 0xbf810000], 0, 9, true, 0), "unformed:registered_bytes");
+        assert!(matches!(Sources::check(&raw), Err(reason) if reason == "mrt_export_class_unknown slot=0 format=9"));
+        let (_, null) = import_fixture(&root.0, captured_ps(vec![0xf8000890, 0, 0xbf810000], 0, 9, true, 0), "unformed:registered_bytes");
+        let source = Sources::check(&null).unwrap().sources.unwrap();
+        assert_eq!(source.ps_facts, Some(PsFacts::default()));
+    }
+
+    #[test]
+    fn legacy_draw_variants_validate_then_coalesce_into_one_program() {
+        let root = Temp::new();
+        let code = vec![0xf8000890, 0, 0xbf810000];
+        let mut variants = Vec::new();
+        for (early, class, suffix) in [(false, 0, "-:0"), (true, 2, "u-------:1"), (true, 1, "i-------:1")] {
+            let capture = captured_ps(code.clone(), 0, 4, early, class);
+            let tags = format!("k1:000000000000000b:0000000000000016:0:-:0.00000000.00000004.0.0.0:{suffix}");
+            variants.push(import_fixture(&root.0, capture, &tags));
+        }
+        let mut mismatched = variants[0].0.clone();
+        mismatched.store_ids = variants[1].0.store_ids.clone();
+        assert!(matches!(read_program(&root.0, &mismatched), Err(reason) if reason == "program shader store ids differ from the manifest"));
+        let mut conflict = variants.clone();
+        conflict[1].1.flags ^= 1;
+        assert!(coalesce(conflict).unwrap_err().contains("conflicting canonical program"));
+        let canonical = coalesce(variants).unwrap();
+        assert_eq!(canonical.len(), 1);
+        assert!(matches!(canonical[0].1.store_ids.first(), Some(NativeTag::Id(_))));
+        assert_eq!(check_sources(&canonical, |_| {}, |_| {}).unwrap().len(), 1);
     }
 
     #[test]
@@ -644,14 +1183,13 @@ mod tests {
         let mut program = super::super::tests::sample();
         let mut ps = super::super::tests::sample().vs;
         ps.spec = ps.spec.replacen("s1 v ", "s1 f ", 1);
-        ps.header[0x1b] = 1;
-        ps.header.extend_from_slice(&0x203u32.to_le_bytes());
-        ps.header.extend_from_slice(&0x10u32.to_le_bytes());
+        pixel_header(&mut ps, 0x10, 0);
         // Resolve a V# and a scalar through the same user pointer.
         program.vs.code = vec![0xf4080100, 0xfa000000, 0xf4000200, 0xfa000010, 0xbf8cc07f,
             0xe0301000, 0x80010100, 0x7e040208, 0xbf810000];
         program.vs.code_hash = shaders::hash_words(&program.vs.code);
         let mut spec = program.vs.key_spec().unwrap();
+        spec.wave64 = false;
         spec.user_sgprs = 2;
         spec.resources = vec![rdna::translate::ResSpec::Buffer { format: 0, dst_sel: 0 }];
         program.vs.spec = spec.to_words();
@@ -672,7 +1210,7 @@ mod tests {
         let pixel = RegisteredStage { content: NonZeroU64::new(2).unwrap(), ps_shader_control: Some(0x10),
             inputs: HeaderInputs::Pixel(PixelInputs { wave64: false, input_addr: 0, export_formats: 0,
                 early_tests: false, depth_export_format: 0, export_control: 0 }) };
-        let id = StoreId::new(vertex, Some(pixel), Some(0), None, Ok(false)).unwrap();
+        let id = StoreId::new(vertex, Some(pixel)).unwrap();
         program.store_ids = super::super::NativeTags::from([super::super::NativeTag::Id(id)]);
         program.ps = Some(ps);
         let pair = program.id();
@@ -682,7 +1220,7 @@ mod tests {
         assert!(checked.hashes_match);
         let source = checked.sources.unwrap();
         let make_header = |stage, next_stage, spirv_hash| BinaryHeader { stage, next_stage, spirv_hash,
-            bindings_hash: super::super::bindings_hash(program.flags, &program.bindings), subgroup_size: 0 };
+            bindings_hash: super::super::bindings_hash(program.flags, &program.bindings), subgroup_size: 0, ps_facts: PsFacts::default() };
         let headers = Headers {
             vs: make_header(1, 16, program.vs.spirv_hash),
             fs: Some(make_header(16, 0, program.ps.as_ref().unwrap().spirv_hash)),
@@ -695,8 +1233,13 @@ mod tests {
         }).result.unwrap().1;
         assert_eq!(loaded.vs, source.recipes.vs);
         assert_eq!(loaded.fs, source.recipes.fs);
-        for (rows, t) in [(&loaded.vs, vs), (&loaded.fs.unwrap(), fs)] {
+        let codes = [program.vs.code.clone(), program.ps.as_ref().unwrap().code.clone()];
+        for ((rows, t), code) in [(&loaded.vs, vs), (&loaded.fs.unwrap(), fs)].into_iter().zip(codes) {
             use recipe::{RecipeOp, RecipeRow};
+            // Every stage closes with its Stores row: what its own code scans to.
+            let (tail, rows) = rows.split_last().unwrap();
+            let (found, count) = kinds::scan(&code).unwrap();
+            assert_eq!(*tail, RecipeRow { op: RecipeOp::Stores, flags: 0, a: found.0, b: count, c: kinds::VERSION });
             use rdna::analysis::{Prov, Ptr};
             let vertex = t.spec.stage == rdna::translate::Stage::Vertex;
             let mut expected = vec![
@@ -734,6 +1277,282 @@ mod tests {
         }
     }
 
+    /// A program of `code` as the sample vertex stage with the saved SPIR-V hash `spirv_hash`.
+    fn program_of(code: Vec<u32>, spirv_hash: Option<u64>) -> Program {
+        let mut program = super::super::tests::sample();
+        let stage = &mut program.vs;
+        stage.code_hash = crate::gpu::shaders::hash_words(&code);
+        stage.code = code;
+        let translation = crate::gpu::shaders::translate_code_unkept(&stage.code, stage.code_hash, stage.key_spec().unwrap()).unwrap();
+        let module = exec::module_code_for_objects(&translation.out.spirv);
+        stage.spirv_hash = spirv_hash.unwrap_or_else(|| super::super::words_hash(&module));
+        stage.write_bits = Some(Vec::new());
+        (program.flags, program.sgpr_pc, program.bindings) = exec::draw::a7_layout(&translation, None, program.push);
+        program
+    }
+
+    /// FLAT `flat_store_dword`, then SMEM `s_store_dword`, then the end: stores the translator drops.
+    fn storing_code() -> Vec<u32> {
+        let op = |table: rdna::tables::Table, name: &str| table.iter().find(|(_, n)| *n == name).unwrap().0 as u32;
+        vec![0x37 << 26 | op(rdna::tables::FLAT, "flat_store_dword") << 18, 1 << 8,
+            0x3d << 26 | op(rdna::tables::SMEM, "s_store_dword") << 18, 0, 0xbf810000]
+    }
+
+    #[test]
+    fn the_stores_record_leaves_the_translators_spirv_byte_equal() {
+        // `GOLDEN` is `words_hash` of the module `exec::module_code_for_objects` makes for these
+        // programs, taken at d3b4c918 (before the store record existed). The sample is a lone
+        // `s_endpgm`; the stores are dropped by the translator, so both modules are the same.
+        const GOLDEN: u64 = 0xdf8844a491b31817;
+        let cases = [
+            (vec![0xbf810000u32], kinds::StoreKinds(0), 1),
+            (storing_code(), kinds::StoreKinds(kinds::FLAT | kinds::SMEM_ADDRESS), 3),
+        ];
+        for (code, expected, count) in cases {
+            let program = program_of(code.clone(), Some(GOLDEN));
+            let direct = crate::gpu::shaders::translate_code_unkept(&code, program.vs.code_hash, program.vs.key_spec().unwrap()).unwrap();
+            let module = exec::module_code_for_objects(&direct.out.spirv).into_owned();
+            assert_eq!(super::super::words_hash(&module), GOLDEN, "the translation changed");
+            let checked = Sources::check(&program).unwrap();
+            assert!(checked.hashes_match, "the saved hash is the one from before the change");
+            let source = checked.sources.unwrap();
+            assert_eq!(source.vs, module, "byte for byte");
+            let bytes = |words: &[u32]| words.iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<u8>>();
+            assert_eq!(bytes(&source.vs), bytes(&module));
+            assert_eq!(recipe::stores(&source.recipes.vs), Some((expected, count)));
+        }
+    }
+
+    #[test]
+    fn the_kinds_row_names_each_stage_and_the_pair_flag() {
+        let program = program_of(storing_code(), None);
+        let source = Sources::check(&program).unwrap().sources.unwrap();
+        assert_eq!(kinds_line(9, &source.recipes),
+            format!("A7 STORE_KINDS prog=0000000000000009 vs={:x} vs_insts=3 fs=- fs_insts=- no_address_stores=no", kinds::FLAT | kinds::SMEM_ADDRESS));
+        // A row of another version reads as unknown.
+        let mut other = source.recipes.clone();
+        other.vs.last_mut().unwrap().c += 1;
+        assert!(kinds_line(9, &other).contains("vs=? vs_insts=? fs=- fs_insts=- no_address_stores=no"));
+        assert_eq!(kinds_check_line((3, 0)), "A7 STORE_KINDS_CHECK same=3 differ=0");
+    }
+
+    #[test]
+    fn a_tampered_mask_differs_on_reload_and_fails_without_repair() {
+        let root = Temp::new();
+        let folder = Folder::new(&root.0, &identity()).unwrap();
+        let program = program_of(storing_code(), None);
+        let source = Sources::check(&program).unwrap().sources.unwrap();
+        let head = BinaryHeader { stage: 1, next_stage: 0, spirv_hash: program.vs.spirv_hash,
+            bindings_hash: super::super::bindings_hash(program.flags, &program.bindings), subgroup_size: 0, ps_facts: PsFacts::default() };
+        let headers = Headers { vs: head, fs: None };
+        let tally = std::cell::Cell::new((0, 0));
+        let reload = |id: u64| attempt::<()>(&folder, id, headers, |b| reload_check(&program, b, &tally),
+            |_| Ok(((), 0)));
+        // The saved row as the build made it: same.
+        folder.write_pair(1, headers, Binaries { vs: vec![1], fs: None, recipes: source.recipes.clone() }).unwrap();
+        assert!(reload(1).result.is_ok());
+        assert_eq!(tally.get(), (1, 0));
+        // The mask changed to a value that still validates (one more LDS bit): differs.
+        let mut tampered = source.recipes.clone();
+        tampered.vs.last_mut().unwrap().a ^= kinds::LDS;
+        folder.write_pair(2, headers, Binaries { vs: vec![1], fs: None, recipes: tampered }).unwrap();
+        let error = reload(2).result.err().unwrap();
+        assert!(matches!(&error, ReloadError::Failed(reason) if reason == "recipe_store_kinds_differ"), "{error:?}");
+        assert!(!error.needs_repair());
+        assert_eq!(error.result(), "failed:record");
+        assert_eq!(tally.get(), (1, 1));
+        assert_eq!(kinds_check_line((0, 1)), "A7 STORE_KINDS_CHECK same=0 differ=1");
+        // A changed instruction count differs too, and a missing row fails validation first.
+        let mut count = source.recipes.clone();
+        count.vs.last_mut().unwrap().b += 1;
+        folder.write_pair(3, headers, Binaries { vs: vec![1], fs: None, recipes: count }).unwrap();
+        assert!(reload(3).result.is_err());
+        assert_eq!(tally.get(), (1, 2));
+    }
+
+    #[test]
+    fn intact_b004_is_refused_by_version_before_validation_and_the_loader() {
+        use super::super::{BINARY_MAGIC, BINARY_MAGIC_V4, Bytes, put_bytes, put_u32, put_u64, seal};
+        let root = Temp::new();
+        let folder = Folder::new(&root.0, &identity()).unwrap();
+        let id = 7;
+        let head = BinaryHeader { stage: 1, next_stage: 0, spirv_hash: 8, bindings_hash: 9, subgroup_size: 32, ps_facts: PsFacts::default() };
+        let headers = Headers { vs: head, fs: None };
+        let path = folder.binary_path(id, "vs").unwrap();
+        fs::create_dir_all(&folder.dir).unwrap();
+        // A B004 file as the previous build wrote it: the same layout, including its Stores row.
+        let mut old = BINARY_MAGIC_V4.to_vec();
+        put_bytes(&mut old, folder.identity.as_bytes());
+        put_u32(&mut old, head.stage);
+        put_u32(&mut old, head.next_stage);
+        put_u64(&mut old, head.spirv_hash);
+        put_u64(&mut old, head.bindings_hash);
+        put_u32(&mut old, head.subgroup_size);
+        put_u64(&mut old, id);
+        let rows = binary(1).recipes.vs;
+        recipe::write(&mut old, &rows).unwrap();
+        put_bytes(&mut old, &[42]);
+        seal(&mut old);
+        assert_eq!(Bytes::checked(&old, BINARY_MAGIC_V4).unwrap().bytes(8192).unwrap(), folder.identity.as_bytes());
+        fs::write(&path, &old).unwrap();
+        let result: Attempt<()> = attempt(&folder, id, headers,
+            |_| panic!("B004 reached recipe validation"), |_| panic!("B004 reached the Vulkan callback"));
+        let error = result.result.err().unwrap();
+        assert!(matches!(error, ReloadError::Version("DSA7B004")));
+        assert_eq!(error.result(), "failed:binary_version");
+        assert!(!error.needs_repair());
+        assert_eq!(result.create_us, 0);
+        assert_eq!(fs::read(&path).unwrap(), old, "the old file is left as it was");
+        assert_eq!(folder.older_version(id, false), "DSA7B004");
+        assert_eq!(folder.older_version(id, true), "DSA7B004");
+
+        // A B004 reader rejects the new envelope.
+        folder.write_pair(id, headers, binary(42)).unwrap();
+        let new = fs::read(&path).unwrap();
+        assert!(new.starts_with(b"DSA7B005") && new.starts_with(BINARY_MAGIC));
+        assert_eq!(Bytes::checked(&new, BINARY_MAGIC_V4).err().as_deref(), Some("wrong file magic"));
+        assert_eq!(folder.older_version(id, false), "unknown");
+    }
+
+    #[test]
+    fn an_old_binary_under_a_later_capture_alias_cannot_be_repaired() {
+        let root = Temp::new();
+        let folder = Folder::new(&root.0, &identity()).unwrap();
+        fs::create_dir_all(&folder.dir).unwrap();
+        let old = folder.binary_path(3, "fs").unwrap();
+        fs::write(&old, super::super::BINARY_MAGIC_V4).unwrap();
+        let result = folder.modules(1, &[2, 3], true);
+        assert!(matches!(result, Err(ReloadError::Version("DSA7B004"))));
+        let Err(error) = result else { unreachable!() };
+        assert!(!error.needs_repair());
+    }
+
+    #[test]
+    fn both_reload_paths_check_b004_before_reading_a_pixel_capture() {
+        use super::super::{BINARY_MAGIC_V4, put_bytes, put_u32, put_u64, seal};
+        let root = Temp::new();
+        let input = root.0.join("capture");
+        let folder = Folder::new(&root.0.join("store"), &identity()).unwrap();
+        let mut capture = captured_ps(vec![0xf8000890, 0, 0xbf810000], 0, 0, false, 0);
+        let sources = Sources::check(&capture).unwrap().sources.unwrap();
+        let stage = capture.ps.as_mut().unwrap();
+        // The older capture is valid but its shader header lacks SPI_SHADER_Z_FORMAT.
+        stage.header.truncate(stage.header.len() - 8);
+        stage.header[0x1b] -= 1;
+        let row = PairRow {
+            id: capture.id(), vs: capture.vs.id(), ps: capture.ps.as_ref().map(super::super::StageRecord::id),
+            draws: 1, store_ids: capture.store_ids.clone(),
+        };
+        capture.write(&input).unwrap();
+        assert_eq!(read_program(&input, &row).unwrap_err(), "pixel_header");
+        let family = Family(1, 2);
+        let mut manifest = Manifest::default();
+        manifest.pairs.insert(family, vec![row.clone()]);
+        manifest.counts.insert(family, super::super::Counts {
+            draws: 1, recorded: 1, dropped: 0, busy: 0, cap: 0, unreadable: 0, missing: 0,
+        });
+        manifest.write(&input, false).unwrap();
+
+        let mut old = BINARY_MAGIC_V4.to_vec();
+        put_bytes(&mut old, folder.identity.as_bytes());
+        put_u32(&mut old, 16); // fragment
+        put_u32(&mut old, 0);
+        put_u64(&mut old, sources.modules().fs.unwrap().0);
+        put_u64(&mut old, 0);
+        put_u32(&mut old, 32);
+        put_u64(&mut old, row.id);
+        recipe::write(&mut old, sources.recipes.fs.as_ref().unwrap()).unwrap();
+        put_bytes(&mut old, &[42]);
+        seal(&mut old);
+        fs::create_dir_all(&folder.dir).unwrap();
+        fs::write(folder.binary_path(row.id, "fs").unwrap(), &old).unwrap();
+
+        // The CLI loader returns this warning. Startup uses the same capture read and logs the found version.
+        let warning = load_programs(&input, family, Some(&folder)).unwrap_err();
+        assert_eq!(warning, format!("A7 STORE_VERSION prog={:016x} found=DSA7B004 expected=DSA7B005", row.id));
+        assert!(matches!(folder.read_capture(&input, row.id, true), Err(ReloadError::Version("DSA7B004"))));
+    }
+
+    #[test]
+    fn the_compiled_index_does_not_grant_unpublished_aliases() {
+        let mut program = super::super::tests::sample();
+        let recorded = "k2:000000000000000b:0000000000000000:0:-:-";
+        let other = "k2:000000000000001b:0000000000000000:0:-:-";
+        let index = ModuleIndex {
+            modules: Modules { vs_hash: 0, fs: None },
+            ids: super::super::native::decode(recorded).unwrap(),
+        };
+        program.store_ids = index.ids.clone();
+        assert!(index.accepts(&program));
+        program.store_ids = super::super::native::decode(other).unwrap();
+        assert!(!index.accepts(&program));
+    }
+
+    #[test]
+    fn rebuild_kept_family_on_vulkan() {
+        // Opt in through lane_test with the capture, B004 reference, fresh output and family.
+        let Some(input) = std::env::var_os("DS_C2S_B005_INPUT").map(PathBuf::from) else { return };
+        let reference = PathBuf::from(std::env::var_os("DS_C2S_B005_REFERENCE").unwrap());
+        let output = PathBuf::from(std::env::var_os("DS_C2S_B005_OUTPUT").unwrap());
+        let family: Family = std::env::var("DS_C2S_B005_FAMILY").unwrap().parse().unwrap();
+        let cache = PathBuf::from(fs::read_to_string(input.join("boot-cache.txt")).unwrap().trim_end());
+        assert!(!output.exists(), "use a fresh B005 store folder");
+        let reference_before = existing(&reference);
+        for build in [true, false] {
+            run(Request { build, input: input.clone(), store: output.clone(), family }, &cache, &cache).unwrap();
+        }
+
+        let identity = Identity::query(runtime_vk::ctx());
+        let old = Folder::new(&reference, &identity).unwrap();
+        let new = Folder::new(&output, &identity).unwrap();
+        let baseline_words = output.join("b004-words");
+        fs::create_dir(&baseline_words).unwrap();
+        let mut ids = std::collections::BTreeSet::new();
+        let manifest = Manifest::read(&input).unwrap();
+        for row in manifest.complete(family).unwrap() {
+            let captured = Program::read(&input, row.id).unwrap();
+            let canonical = read_program(&input, row).unwrap();
+            for tag in &canonical.store_ids {
+                if let NativeTag::Id(id) = tag { ids.insert(*id); }
+            }
+            let id = canonical.id();
+            let rebuilt = new.modules(id, &[row.id], true).unwrap();
+            assert!(rebuilt.accepts(&canonical));
+            assert!(matches!(old.modules(id, &[row.id], true), Err(ReloadError::Version("DSA7B004"))));
+            let modules = rebuilt.modules;
+            let headers = Headers::new(runtime_vk::ctx(), &canonical, modules);
+            let loaded = new.read(id, headers).unwrap();
+            assert_eq!(modules.fs.unwrap().1.mrt_mask, 0);
+            for (name, stage, rows) in [
+                ("vs", &captured.vs, loaded.recipes.vs.as_slice()),
+                ("fs", captured.ps.as_ref().unwrap(), loaded.recipes.fs.as_deref().unwrap()),
+            ] {
+                let translation = crate::gpu::shaders::translate_code_unkept(&stage.code, stage.code_hash, stage.key_spec().unwrap()).unwrap();
+                let words = exec::module_code_for_objects(&translation.out.spirv);
+                let hash = super::super::words_hash(&words);
+                // B004 stores opaque driver binaries. Reproduce its input and bind the
+                // reproduction to the hash in the checksummed B004 envelope.
+                let bytes = fs::read(old.binary_path(row.id, name).unwrap()).unwrap();
+                let mut record = super::super::Bytes::checked(&bytes, super::super::BINARY_MAGIC_V4).unwrap();
+                assert_eq!(record.bytes(8192).unwrap(), old.identity.as_bytes());
+                assert_eq!(record.u32().unwrap(), if name == "vs" { 1 } else { 16 });
+                record.u32().unwrap(); // next stage
+                assert_eq!(record.u64().unwrap(), hash);
+                assert_eq!(stage.spirv_hash, hash);
+                record.u64().unwrap(); // bindings hash
+                record.u32().unwrap(); // subgroup size
+                assert_eq!(record.u64().unwrap(), row.id);
+                let old_rows = recipe::read(&mut record).unwrap();
+                assert_eq!(rows.last(), old_rows.last(), "B004 and B005 Stores rows");
+                fs::write(baseline_words.join(format!("{:016x}-{name}.spv", row.id)),
+                    words.iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<_>>()).unwrap();
+                println!("A7 SPIRV_REFERENCE capture={:016x} prog={id:016x} stage={name} hash={hash:016x}", row.id);
+            }
+        }
+        assert_eq!(ids.len(), manifest.complete(family).unwrap().len());
+        assert!(existing_line(&reference_before, &existing(&reference)).1);
+    }
+
     fn identity() -> Identity {
         Identity {
             uuid: [0x1a; 16], binary_version: 11, vendor: 2, device: 3,
@@ -766,7 +1585,7 @@ mod tests {
         past.binary_version -= 1;
         let folder = Folder::new(&root.0, &current).unwrap();
         let other = Folder::new(&root.0, &past).unwrap();
-        let head = BinaryHeader { stage: 1, next_stage: 0, spirv_hash: 8, bindings_hash: 9, subgroup_size: 32 };
+        let head = BinaryHeader { stage: 1, next_stage: 0, spirv_hash: 8, bindings_hash: 9, subgroup_size: 32, ps_facts: PsFacts::default() };
         let headers = Headers { vs: head, fs: None };
         other.write_pair(7, headers, binary(55)).unwrap();
         other.publish_identity().unwrap();
@@ -805,7 +1624,7 @@ mod tests {
         let old = Folder::new(&root.0, &old_driver).unwrap();
         let new = Folder::new(&root.0, &new_driver).unwrap();
         assert_eq!(old.dir, new.dir);
-        let head = BinaryHeader { stage: 1, next_stage: 0, spirv_hash: 8, bindings_hash: 9, subgroup_size: 32 };
+        let head = BinaryHeader { stage: 1, next_stage: 0, spirv_hash: 8, bindings_hash: 9, subgroup_size: 32, ps_facts: PsFacts::default() };
         let headers = Headers { vs: head, fs: None };
         old.write_pair(1, headers, binary(31)).unwrap();
         old.write_pair(2, headers, binary(32)).unwrap();

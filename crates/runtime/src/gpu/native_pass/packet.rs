@@ -3598,8 +3598,7 @@ fn capture_origin(origin: &Origin, at: u64) -> Option<((u64, i32), Option<u8>, O
         next = sealed.next;
         if sealed.span.accepted_ordinal as usize == origin.ordinal && sealed.span.walk.bytes.contains(&at) {
             let walk = unsafe { (*slot.walk.get()).assume_init_ref() };
-            let colors = c2w::walk_colours(walk);
-            return Some(((walk.section, walk.draw_index), colors, walk.values.preset.ok()));
+            return Some(((walk.section, walk.draw_index), None, walk.values.preset.ok()));
         }
     }
     None
@@ -3831,7 +3830,7 @@ fn try_match(pool: &Pool, id: usize, walk: &Walk, batch: &mut PendingBatch,
     }
     batch.push(pool, id, walk, selected, admission);
     if admission == Some(Ok(())) {
-        c2w::seal_candidate(score.as_deref(), id, |need| c2w::seal_need(need, walk, access.view()));
+        c2w::seal_candidate(score.as_deref(), id, |need| c2w::seal_need(need, access.view()));
         if let Some(words) = packets { c2w::seal_packets(score.as_deref(), id, walk, words); }
     }
     let route = if overlaps { SealRoute::Overlap } else { route };
@@ -5015,7 +5014,7 @@ fn note_member_readability(pool: &Pool, caller_rva: u32, readable: Read<()>) {
     }
 }
 
-// TRACE-PASS-SETUP Ã‚Â§1d: direct rel32 scan to +0x912080 found 116
+// TRACE-PASS-SETUP Â§1d: direct rel32 scan to +0x912080 found 116
 // caller returns. Allow the missing return (117); 512 slots (4.38x).
 const CALLERS: usize = 512;
 
@@ -5548,7 +5547,7 @@ pub(in crate::gpu) fn consume_bindings(
         let stages = [(Some(vs), waited_vs.filter(|_| same_generation)), (ps, waited_ps.filter(|_| same_generation))];
         let memory = Memory::current().with_legacy(walk.legacy_reads).for_site(pool, ReadSite::BindDestination);
         let memory = if pages.is_some() { memory.with_armed(pool, walk.epoch, pages) } else { memory };
-        // TRACE-5A Ã‚Â§2: the proven constants slices and the captured 0x2d0-byte resource table.
+        // TRACE-5A Â§2: the proven constants slices and the captured 0x2d0-byte resource table.
         for (i, (bit, regions)) in [(1, &[(0x2a0, 16), (0x978, 4)][..]), (8, &[(0, 0x2d0)][..])]
             .into_iter().enumerate()
         {
@@ -7132,25 +7131,11 @@ mod tests {
         let pool = Arc::new(Pool::new());
         let mut pending = PendingBatch::default();
         let id = add_worker_walk(&pool, &mut pending, 1, 0x1000, 1);
-        let mut pass = PassSlot::default();
-        pass.colours[0] = 0x2000;
-        pass.colours[3] = 0x3000;
-        pass.colours[6] = 0x4000;
-        pass.owners[0].usage = 1;
-        pass.owners[6].usage = 3;
         // The pending batch has not published the claimed slot yet.
         let walk = unsafe { (*pool.slots[id].walk.get()).assume_init_mut() };
         walk.section = 0x122f28abf0;
         walk.draw_index = 2;
-        walk.values.pass = Ok(pass);
         fixture_origin(&pending.publish(&pool))
-    }
-
-    #[test]
-    fn packet_only_capture_origin_returns_the_sealed_family_and_colour_count() {
-        let origin = capture_origin_fixture();
-        assert_eq!(capture_origin(&origin, 0x1000), Some(((0x122f28abf0, 2), Some(2), None)));
-        assert_eq!(capture_origin(&origin, 0x2000), None);
     }
 
     #[test]
@@ -8614,7 +8599,7 @@ mod tests {
             let score = c3::WINDOW.read().as_ref().unwrap().clone();
             assert!(score.seals.get().is_none());
             assert_eq!(ACTIVE.load(Relaxed) & C2W_SEALS, 0);
-            c2w::seal_candidate(Some(&score), id, |need| c2w::seal_need(need, walk, pool.view(walk)));
+            c2w::seal_candidate(Some(&score), id, |need| c2w::seal_need(need, pool.view(walk)));
             assert_eq!(c2w::sealed_need(Some(&score), id, sealed.acceptance).need, c2w::SealNeed::NONE);
             drop(pending.publish(&pool));
 

@@ -21,8 +21,7 @@ use std::time::Instant;
 
 static STAMP_ENABLED: AtomicBool = AtomicBool::new(false);
 static PATHS: OnceLock<Paths> = OnceLock::new();
-// C2W.B5 changes this requirement when the B005 loader lands.
-pub(in crate::gpu::native_pass) const P7_STORE_MAGIC: &[u8; 8] = b"DSA7B004";
+pub(in crate::gpu::native_pass) const P7_STORE_MAGIC: &[u8; 8] = b"DSA7B005";
 
 const MAX_PROGRAMS: usize = 512; // Existing startup admission bound.
 const MAX_ARENA_ROWS: usize = 2 * MAX_PROGRAMS * recipe::MAX_ROWS;
@@ -196,6 +195,7 @@ enum Poison {
     Annotation,
     BinaryVersion,
     PixelInputControl,
+    MrtExportClassUnknown,
     MissingRecipe,
     Unavailable,
     ObjectsDiffer,
@@ -209,6 +209,7 @@ impl Poison {
             Self::Annotation => "annotation_differs",
             Self::BinaryVersion => "binary_version",
             Self::PixelInputControl => tool::PIXEL_INPUT_CONTROL,
+            Self::MrtExportClassUnknown => Refusal::MrtExportClassUnknown.name(),
             Self::MissingRecipe => "recipe_unavailable",
             Self::Unavailable => "candidate_unavailable",
             Self::ObjectsDiffer => "objects_differ",
@@ -256,7 +257,7 @@ impl P7StoreLoad {
         if magic != P7_STORE_MAGIC || lowered.is_empty() {
             return Self::Incompatible;
         }
-        // B004 uses a versioned Stores row. The .19 lowering treats unbound
+        // B005 carries the versioned Stores row. The .19 lowering treats unbound
         // stores as writes. Older recipes and unknown classifier versions give no proof.
         if lowered.iter().flatten().any(p7_store_facts) {
             Self::Ready(P7StoreReady(()))
@@ -402,7 +403,14 @@ impl NativeStore {
             let id = program.id();
             let index = indexes.entry(id).or_insert_with(|| {
                 folder.modules(id, &[captured], program.ps.is_some())
-                    .map_err(|error| load_refusal(error, captured, incompatible, missing))
+                    .map_err(|error| {
+                        if matches!(error, ReloadError::Missing) && p7_unbuilt_export_refused(&program) {
+                            *missing += 1;
+                            Poison::MrtExportClassUnknown
+                        } else {
+                            load_refusal(error, captured, incompatible, missing)
+                        }
+                    })
             });
             let candidate = match index {
                 Ok(index) if index.accepts(&program) => match attempted.entry(id) {
@@ -463,7 +471,7 @@ impl NativeStore {
                 if facts.mrt_mask & (1 << slot) == 0 { continue; }
                 let Some(emitted) = MrtClass::from_export(spec.mrt[slot].export_format) else {
                     *missing += 1;
-                    return Ok(Err(Poison::ObjectsDiffer));
+                    return Ok(Err(Poison::MrtExportClassUnknown));
                 };
                 *class = Some(emitted);
             }
@@ -504,6 +512,14 @@ impl NativeStore {
             index_store_id(&mut self.by_store_id, id, candidate, |a, b| {
                 equivalent(&self.programs[&a], &self.programs[&b], &self.recipes)
             });
+        }
+    }
+
+    pub(in crate::gpu::native_pass) fn p7_pair_refusal(&self, id: &StoreId) -> Refusal {
+        match self.by_store_id.get(id) {
+            Some(Err(Poison::PixelInputControl)) => Refusal::PixelInputControl,
+            Some(Err(Poison::MrtExportClassUnknown)) => Refusal::MrtExportClassUnknown,
+            _ => Refusal::StoreMiss,
         }
     }
 
@@ -587,6 +603,19 @@ impl NativeStore {
             Err(vk::Result::ERROR_INITIALIZATION_FAILED)
         })
     }
+}
+
+// An offline export refusal leaves no module index. Only candidates with a
+// potentially unclassified export need P3a's emitted-location check on that miss.
+fn p7_unbuilt_export_refused(program: &super::Program) -> bool {
+    let possible = program.store_ids.iter().filter_map(|tag| tag.formed())
+        .filter_map(|id| id.spec.pixel)
+        .any(|pixel| (0..8).any(|slot| {
+            let format = (pixel.export_formats >> (slot * 4) & 0xf) as u8;
+            format != 0 && MrtClass::from_export(format).is_none()
+        }));
+    possible && matches!(vulkan::Sources::check(program), Err(reason)
+        if reason.starts_with(Refusal::MrtExportClassUnknown.name()))
 }
 
 fn load_refusal(error: ReloadError, captured: u64, incompatible: &mut u64, missing: &mut u64) -> Poison {
@@ -810,6 +839,75 @@ mod tests {
                 }
                 assert_eq!(store.by_store_id[&store_id], Err(poisoned));
                 assert!(store.lookup_store_id(&store_id).is_none());
+            }
+        }
+    }
+
+    fn p7_capture(export: u8, instructions: &[u32]) -> super::super::Program {
+        let mut capture = super::super::tests::sample();
+        let mut pixel = capture.vs.clone();
+        pixel.code = instructions.to_vec();
+        pixel.code_hash = crate::gpu::shaders::hash_words(instructions);
+        pixel.spec = pixel.spec.replacen("s1 v ", "s1 f ", 1);
+        pixel.header.truncate(0x1e);
+        pixel.header[0x1b] = 5;
+        for (reg, value) in [(0x203u32, 0), (0x1b6, 1 << 15), (0x1b4, 0), (0x1c5, u32::from(export)), (0x1c4, 0)] {
+            pixel.header.extend_from_slice(&reg.to_le_bytes());
+            pixel.header.extend_from_slice(&value.to_le_bytes());
+        }
+        capture.ps = Some(pixel);
+        capture
+    }
+
+    #[test]
+    fn p7_legacy_draw_variations_project_to_one_k2_id() {
+        use crate::gpu::native_pass::direct::store_id::PresetWrites;
+        let capture = p7_capture(4, &[0xf8000890, 0, 0xbf810000]);
+        let mut ids = std::collections::BTreeSet::new();
+        let mut legacy_ids = std::collections::BTreeSet::new();
+        for tune in [false, true] {
+            for depth_control in [0u32, 6] {
+                let mut preset = [0; 32];
+                preset[4..8].copy_from_slice(&depth_control.to_le_bytes());
+                let writes = PresetWrites::from_preset(&preset).unwrap();
+                for (class, attachment) in [(0, "-"), (1, "i-------"), (2, "u-------")] {
+                    let mut draw = capture.clone();
+                    let pixel = draw.ps.as_mut().unwrap();
+                    let mut spec = pixel.key_spec().unwrap();
+                    spec.early_ok = tune && !(writes.z_write || writes.s_write);
+                    spec.mrt[0] = rdna::translate::MrtSpec { export_format: 4, class };
+                    pixel.spec = spec.to_words();
+                    let tags = format!("k1:000000000000000b:0000000000000016:0:-:0.00000000.00000004.0.0.0:{attachment}:{}",
+                        u8::from(spec.early_ok));
+                    draw.store_ids = super::super::native::decode(&tags).unwrap();
+                    legacy_ids.insert(draw.id());
+                    let canonical = tool::canonical_program(draw).unwrap();
+                    let key = super::super::native::encode(&canonical.store_ids);
+                    assert_eq!(key, "k2:000000000000000b:0000000000000016:0:-:0.00000000.00000004.0.0.0");
+                    ids.insert(canonical.id());
+                }
+            }
+        }
+        assert!(legacy_ids.len() > 1);
+        assert_eq!(ids.len(), 1);
+    }
+
+    #[test]
+    fn p7_unbuilt_export_requires_a_class_only_at_emitted_locations() {
+        for (first, refused) in [(0xf800080f, true), (0xf8000890, false)] {
+            let mut capture = p7_capture(9, &[first, 0, 0xbf810000]);
+            capture.store_ids = super::super::native::decode(
+                "k2:000000000000000b:0000000000000016:0:-:0.00000000.00000009.0.0.0").unwrap();
+            let program = tool::canonical_program(capture).unwrap();
+            assert_eq!(p7_unbuilt_export_refused(&program), refused);
+            let id = program.store_ids.iter().find_map(|tag| tag.formed()).unwrap();
+            let mut store = NativeStore::default();
+            for (poison, reason) in [(Poison::PixelInputControl, Refusal::PixelInputControl),
+                (Poison::MrtExportClassUnknown, Refusal::MrtExportClassUnknown),
+                (Poison::BinaryVersion, Refusal::StoreMiss)]
+            {
+                store.by_store_id.insert(id, Err(poison));
+                assert_eq!(store.p7_pair_refusal(&id), reason);
             }
         }
     }

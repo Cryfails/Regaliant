@@ -70,6 +70,8 @@ refusals! {
     NumInstancesZero => "num_instances_zero", InstanceSlotReadDiffers => "instance_slot_read_differs",
     DrawInitiatorUnsupported => "draw_initiator_unsupported",
     DrawLocationUnread => "draw_location_unread", DrawLocationDiffers => "draw_location_differs",
+    MrtClassMismatch => "mrt_class_mismatch", MrtTargetClassUnknown => "mrt_target_class_unknown",
+    MrtExportClassUnknown => "mrt_export_class_unknown", PixelInputControl => "pixel_input_control",
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -302,7 +302,7 @@ pub(in crate::gpu::native_pass) fn mrt_check(
     check_mrt_classes(classes, bound)
 }
 
-fn check_mrt_classes(classes: &MrtClasses, bound: &[Option<ash::vk::Format>; 8]) -> Result<(), mrt::Refusal> {
+pub(in crate::gpu::native_pass) fn check_mrt_classes(classes: &MrtClasses, bound: &[Option<ash::vk::Format>; 8]) -> Result<(), mrt::Refusal> {
     for (slot, (&expected, &format)) in classes.iter().zip(bound).enumerate() {
         let (Some(expected), Some(format)) = (expected, format) else { continue };
         let slot = slot as u8;
@@ -449,8 +449,10 @@ pub(in crate::gpu::native_pass) fn resolve_at_seal(
     let device = crate::gpu::vk::try_ctx().and_then(|ctx| ctx.direct.as_ref());
     let lookup = |id: &StoreId| device.and_then(|device| device.prepared_objects_by_store_id(id).ok()).map(|(handle, _)| handle);
     let saved_word = |handle| plan::resource_facts(handle).map(|saved| saved.pixel.map(|(_, word)| word));
+    let refused = |id: &StoreId| device.and_then(|device| device.store.as_ref())
+        .map_or(Refusal::StoreMiss, |store| store.p7_pair_refusal(id));
     seal(registrations, pairs, vs, ps,
-        device.map(|_| &lookup as &dyn Fn(&StoreId) -> Option<u16>), &saved_word)
+        device.map(|_| &lookup as &dyn Fn(&StoreId) -> Option<u16>), &saved_word, refused)
 }
 
 /// `resolve_at_seal` over explicit tables. `lookup` is None without a device;
@@ -459,6 +461,7 @@ pub(in crate::gpu::native_pass) fn resolve_at_seal(
 fn seal(
     registrations: &Registrations, pairs: &Pairs, vs: PacketHeader, ps: Option<PacketHeader>,
     lookup: Option<&dyn Fn(&StoreId) -> Option<u16>>, saved_word: &dyn Fn(u16) -> Option<Option<u32>>,
+    refused: impl FnOnce(&StoreId) -> Refusal,
 ) -> Result<SealedPair, Refusal> {
     let (vs_receipt, vs_generation, vs_stamp) = registrations.receipt_stamp(vs)?;
     let pixel = match ps {
@@ -479,7 +482,7 @@ fn seal(
         lookup(&id).map_or(Resolved::Miss, Resolved::Handle)
     }) {
         Resolved::Handle(handle) => handle,
-        Resolved::Miss => return Err(Refusal::StoreMiss),
+        Resolved::Miss => return Err(refused(&id)),
         Resolved::WaysFull => return Err(Refusal::PairWaysFull),
         Resolved::HeaderChanged => return Err(Refusal::HeaderChanged),
         Resolved::Unformed(_) => return Err(Refusal::StoreUnformed),
@@ -1047,7 +1050,7 @@ mod tests {
             saved: Option<Option<u32>>, seen: &RefCell<Vec<StoreId>>,
         ) -> Result<SealedPair, Refusal> {
             let lookup = |id: &StoreId| { seen.borrow_mut().push(*id); Some(5) };
-            seal(rows, pairs, header(), ps.then(ps_header), Some(&lookup), &|_| saved)
+            seal(rows, pairs, header(), ps.then(ps_header), Some(&lookup), &|_| saved, |_| Refusal::StoreMiss)
         }
 
         #[test]
@@ -1060,6 +1063,22 @@ mod tests {
                 assert!(sealed.ps.is_some());
             }
             assert_eq!(*seen.borrow(), [StoreId::new(vertex(), Some(pixel(Some(PS_WORD)))).unwrap()]);
+        }
+
+        #[test]
+        fn a_cached_pair_miss_retains_its_named_draw_refusal() {
+            for reason in [Refusal::MrtExportClassUnknown, Refusal::PixelInputControl] {
+                let (rows, pairs) = tables(Some(PS_WORD));
+                let lookups = std::cell::Cell::new(0);
+                let lookup = |_: &StoreId| { lookups.set(lookups.get() + 1); None };
+                let id = StoreId::new(vertex(), Some(pixel(Some(PS_WORD)))).unwrap();
+                for _ in 0..2 {
+                    let named = |seen: &StoreId| { assert_eq!(*seen, id); reason };
+                    assert_eq!(seal(&rows, &pairs, header(), Some(ps_header()), Some(&lookup),
+                        &|_| panic!("saved word read on miss"), named), Err(reason));
+                }
+                assert_eq!(lookups.get(), 1);
+            }
         }
 
         #[test]
@@ -1085,18 +1104,18 @@ mod tests {
         fn misses_and_a_moved_header_refuse_by_name() {
             let (rows, pairs) = tables(Some(PS_WORD));
             let seen: RefCell<Vec<StoreId>> = RefCell::new(Vec::new());
-            let ps = |header| seal(&rows, &pairs, header, None, Some(&|_| Some(1)), &|_| Some(None));
+            let ps = |header| seal(&rows, &pairs, header, None, Some(&|_| Some(1)), &|_| Some(None), |_| Refusal::StoreMiss);
             assert_eq!(ps(PacketHeader { entry: 0x300, ..header() }), Err(Refusal::StoreMiss));
             assert_eq!(ps(PacketHeader { hash: 1, ..header() }), Err(Refusal::HeaderChanged));
             assert_eq!(ps(header()).map(|sealed| sealed.handle), Ok(1));
-            let no_device = seal(&rows, &pairs, header(), None, None, &|_| Some(None));
+            let no_device = seal(&rows, &pairs, header(), None, None, &|_| Some(None), |_| Refusal::StoreMiss);
             assert_eq!(no_device.err(), Some(Refusal::StoreMiss));
             assert!(seen.borrow().is_empty());
             let full = Pairs::new(1);
             let other = StageStamp { header_hash: 9, registered: vertex(), program: None };
             rows.publish(0x400, 3, Some(other));
             let seal_at = |entry| seal(&rows, &full, PacketHeader { entry, hash: if entry == 0x400 { 9 } else { header().hash }, ..header() },
-                None, Some(&|_| Some(1)), &|_| Some(None));
+                None, Some(&|_| Some(1)), &|_| Some(None), |_| Refusal::StoreMiss);
             assert!(seal_at(0x100).is_ok());
             assert_eq!(seal_at(0x400).err(), Some(Refusal::PairWaysFull));
         }
@@ -1117,7 +1136,7 @@ mod tests {
                 rows.publish(0x200, 3, Some(StageStamp { header_hash: ps_header().hash, registered: pixel(Some(PS_WORD)), program: None }));
                 Some(5)
             };
-            let sealed = seal(&rows, &pairs, header(), Some(ps_header()), Some(&replace), &|_| Some(Some(PS_WORD)));
+            let sealed = seal(&rows, &pairs, header(), Some(ps_header()), Some(&replace), &|_| Some(Some(PS_WORD)), |_| Refusal::StoreMiss);
             assert_eq!(sealed, Err(Refusal::HeaderChanged));
         }
 

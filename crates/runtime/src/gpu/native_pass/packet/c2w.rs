@@ -52,12 +52,53 @@ impl<'a> Part<'a> {
         });
     }
 
+    fn run_range(&self) -> Option<Range<u32>> {
+        let run = |ordinal| self.view.member(ordinal).map(|member| self.view.run_ordinal(member) as u32);
+        Some(run(self.ordinals.start)?..run(self.ordinals.end.checked_sub(1)?)? + 1)
+    }
+
+    fn mrt_preflight(&self, seal: &SealNeed) -> Result<(), Refusal> {
+        self.mrt_preflight_with(seal, pass_colours)
+    }
+
+    fn mrt_preflight_with(&self, seal: &SealNeed,
+        mut check: impl FnMut(u16, &[Option<ash::vk::Format>; 8]) -> Result<(), store_client::mrt::Refusal>,
+    ) -> Result<(), Refusal> {
+        let runs = self.run_range().ok_or(Refusal::MemberUnsettled)?;
+        let colours = walk_colours(self.walk.values.pass);
+        let segments = seal.segments[..usize::from(seal.count)].iter().flatten();
+        let end = segments.clone().skip(1).map(|segment| segment.first_run).chain([seal.runs]);
+        for (segment, end) in segments.zip(end) {
+            if segment.first_run < runs.end && runs.start < end {
+                check(segment.pair.handle, &colours).map_err(mrt_refusal)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn named_seal_refusal(&self, seal: &SealNeed) -> Option<Refusal> {
+        // A refused seal stops at the first unresolved run. Count only the part
+        // that contains that run, even if other parts of the walk are also old.
+        let reason = seal.status.err()?;
+        (matches!(reason, Refusal::MrtExportClassUnknown | Refusal::PixelInputControl)
+            && self.run_range()?.contains(&seal.runs)).then_some(reason)
+    }
+
     pub(super) fn member(&self, index: usize) -> Option<(&Member, &Run, DrawWords)> {
         if !self.ordinals.contains(&index) { return None; }
         let member = self.view.member(index)?;
         let words = member.settled.and(member.record).ok()?;
         let run = self.view.run_of(member)?;
         Some((member, run, DrawWords(words)))
+    }
+}
+
+fn mrt_refusal(reason: store_client::mrt::Refusal) -> Refusal {
+    use store_client::mrt::Refusal as Mrt;
+    match reason {
+        Mrt::StoreMiss => Refusal::StoreMiss,
+        Mrt::ClassMismatch { .. } => Refusal::MrtClassMismatch,
+        Mrt::TargetClassUnknown { .. } => Refusal::MrtTargetClassUnknown,
     }
 }
 
@@ -357,23 +398,12 @@ static SEAL_WALKS: AtomicU64 = AtomicU64::new(0);
 static SEAL_OK: AtomicU64 = AtomicU64::new(0);
 static SEAL_TICKS: AtomicU64 = AtomicU64::new(0);
 
-/// The walk's colour count shared by capture and the seal.
-pub(super) fn walk_colours(walk: &Walk) -> Option<u8> {
-    match walk.values.pass.and_then(pass_colours) {
-        Ok(Value::Formats(slots)) => Some(slots.iter().flatten().count() as u8),
-        _ => None,
-    }
-}
-
 /// Called once for each candidate walk at seal. With the store off, `out` stays NONE.
-pub(super) fn seal_need(out: &mut SealNeed, walk: &Walk, view: MemberView<'_>) {
+pub(super) fn seal_need(out: &mut SealNeed, view: MemberView<'_>) {
     if !crate::gpu::native_pass::direct::store::startup::enabled() { return; }
     let t0 = crate::gpu::flightrec::now();
-    let colours = walk_colours(walk);
-    // The writes capture forms its id from (the one shared rule); the claim alone sees mode F. No MRT classes, as capture.
-    let writes = walk.values.preset.ok().and_then(|preset| PresetWrites::from_preset(&preset));
     seal_need_with(out, view.runs(), &mut |vs, ps| {
-        let pair = store_client::resolve_at_seal(vs, ps, colours, None, writes)?;
+        let pair = store_client::resolve_at_seal(vs, ps)?;
         let lowered = store_client::plan::lowered(pair.handle).ok_or(Refusal::StoreMiss)??;
         Ok((pair, lowered))
     });
@@ -424,8 +454,7 @@ fn seal_need_with<'r, 'l>(out: &mut SealNeed, runs: impl Iterator<Item = &'r Run
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Need { pub(super) words: usize, pub(super) sgpr_dwords: u32 }
 
-/// P3's sizing of a part, on the recorder, before the first claim: Acquire loads of the receipt heads and one Relaxed tune load for
-/// each segment. No lookup, no probe.
+/// P3's sizing before the first claim. Each receipt head is an Acquire load.
 fn need_for(seal: &SealNeed) -> Result<Need, Refusal> {
     need_with(seal, &store_client::receipt_head)
 }
@@ -440,12 +469,11 @@ fn need_words(runs: usize, descriptors: u32) -> usize {
 }
 
 /// `need_for` over an explicit head loader. In this order: the seal's own status, the SGPR dwords against the walk cap (the ring,
-/// `walk.rs`'s cap: refused, never print-only), then for each segment the host tune that formed its id and each receipt's head.
+/// `walk.rs`'s cap: refused, never print-only), then each receipt's head.
 fn need_with(seal: &SealNeed, head: &dyn Fn(StageReceipt) -> Option<u16>) -> Result<Need, Refusal> {
     seal.status?;
     if seal.sgpr_dwords as usize > ring::RING_BYTES / 4 { return Err(Refusal::SgprRoomShort); }
     for segment in seal.segments.iter().flatten() {
-        segment.pair.tune_holds()?;
         for receipt in [Some(segment.pair.vs), segment.pair.ps].into_iter().flatten() {
             if head(receipt) != Some(receipt.version_index.get()) { return Err(Refusal::HeaderChanged); }
         }
@@ -467,6 +495,7 @@ pub(super) fn sealed_need(score: Option<&c3::Score>, id: usize, acceptance: c3::
 struct SealView<'a> {
     need: Result<Need, Refusal>,
     facts: &'a dyn Fn(usize) -> Result<ProgramFacts, Refusal>,
+    colours: &'a dyn Fn() -> Result<(), Refusal>,
 }
 
 /// P3's store accessors and live witness: the production accessors (`LIVE`), or a test's.
@@ -684,6 +713,10 @@ fn witness_fault(phase: u64, key: part::StateWord, reason: Refusal) -> u64 {
 }
 
 const C2W_38_REFUSALS: &[Refusal] = &[Refusal::DrawLocationUnread, Refusal::DrawLocationDiffers];
+const C2W_B5_REFUSALS: &[Refusal] = &[
+    Refusal::MrtClassMismatch, Refusal::MrtTargetClassUnknown,
+    Refusal::MrtExportClassUnknown, Refusal::PixelInputControl,
+];
 
 const C2W_35_REFUSALS: &[Refusal] = &[
     Refusal::WitnessAbsent, Refusal::PacketConsumedUnchecked, Refusal::NumInstancesZero,
@@ -1210,7 +1243,7 @@ impl Local {
         self.note_need(p3.need);
         self.price.note(C2Phase::Preflight, crate::gpu::flightrec::now().saturating_sub(t0));
         let opened = match writes() {
-            Ok(writes) => self.claim_part(port, tag, family, ordinals, plan, globals, writes, at_start),
+            Ok(writes) => self.claim_part(port, tag, family, ordinals, plan, globals, writes, at_start, p3.colours),
             Err(reason) => {
                 self.open_counts.refuse(RefusalPhase::PreOpen, reason);
                 Open::Refused(reason)
@@ -1224,6 +1257,7 @@ impl Local {
         &mut self, part: &Part<'_>, port: &mut dyn C3Port, record: &SealRecord,
         need: Need, fetch: Option<span::Fetch<'_>>, mode: c3::Mode,
     ) -> Refusal {
+        if let Err(reason) = self.check_draw_preflight(|| part.mrt_preflight(&record.need)) { return reason; }
         let mut scratch = self.proof.take().unwrap_or_default();
         let result = self.prepare_candidate(&mut scratch, part, port, record, need, fetch, mode);
         scratch.clear();
@@ -1312,11 +1346,17 @@ impl Local {
         room
     }
 
+    fn check_draw_preflight(&mut self, check: impl FnOnce() -> Result<(), Refusal>) -> Result<(), Refusal> {
+        check().inspect_err(|&reason| self.open_counts.refuse(RefusalPhase::PreOpen, reason))
+    }
+
     /// The steps that need P3's plan, in order: no written resource, the rendering claim, then the
     /// room reservation after the last step that can stop.
     fn claim_part(&mut self, port: &mut dyn C3Port, tag: Tag, family: Family, ordinals: Range<usize>,
         mut plan: Box<dyn Plan>, globals: ShGlobals, writes: [bool; 2], at_start: bool,
+        colours: impl FnOnce() -> Result<(), Refusal>,
     ) -> Open {
+        if let Err(reason) = self.check_draw_preflight(colours) { return Open::Refused(reason); }
         if plan.writes_resource() {
             self.open_counts.refuse(RefusalPhase::PreOpen, Refusal::StageWrites);
             return Open::Refused(Refusal::StageWrites);
@@ -1880,7 +1920,7 @@ impl Totals {
             total += parts;
             // Without the witness, keep the existing C3 rows for the off path.
             if parts == 0 && (reason == Refusal::CpuArgsUnproven || state_refusal_field(reason).is_some()
-                || C2W_35_REFUSALS.contains(&reason) || (C2W_38_REFUSALS.contains(&reason)
+                || C2W_35_REFUSALS.contains(&reason) || C2W_B5_REFUSALS.contains(&reason) || (C2W_38_REFUSALS.contains(&reason)
                     && self.closing[reason as usize].iter().all(|cell| cell.load(Relaxed) == 0))) { continue; }
             let name = reason.name();
             let [closed_parts, closed_old, closed_start_parts, closed_start_old] =
@@ -2268,6 +2308,13 @@ fn decide_native<'a>(at: u64, to: u64, worker: bool, command: impl Recorder<'a>)
                 // plan reads no run record: nothing is copied before there is a plan to open.
                 let record = record.unwrap_or_else(|| sealed_need(score, hit.hint.slot, hit.sealed.acceptance));
                 let need = need_for(&record.need);
+                if request == Some(Ok(())) && let Some(reason) = part.named_seal_refusal(&record.need) {
+                    local.open_counts.refuse(RefusalPhase::PreOpen, reason);
+                    local.refuse(&part, reason, worker && first_command);
+                    local.c3.old_entries += 1;
+                    local.price.note(C2Phase::Preflight, local.c3.time(1, start));
+                    return RuntimeRoute::Old;
+                }
                 if let (PartGate::Allowed(..), Ok(need)) = (&gate, need) {
                     let reason = local.prove_candidate(&part, port, &record, need, fetch, mode);
                     local.refuse(&part, reason, worker && first_command);
@@ -2288,7 +2335,7 @@ fn decide_native<'a>(at: u64, to: u64, worker: bool, command: impl Recorder<'a>)
                     span_stage(&part, port, span, sh, proof, tally, fault)
                 };
                 match local.open_native(port, part.tag, family, part.ordinals.clone(), member, Some(&mut stage), plan,
-                    SealView { need, facts: &facts }, || part_writes(hit.walk, mode), worker && first_command)
+                    SealView { need, facts: &facts, colours: &|| part.mrt_preflight(&record.need) }, || part_writes(hit.walk, mode), worker && first_command)
                 {
                     Open::Opened => {
                         local.decision = None;
@@ -2729,7 +2776,7 @@ mod tests {
         assert_eq!(row(&out, "NPASS C2W_ROOM "), format!("NPASS C2W_ROOM label=N view=6 parts=4 members=19 unheld=2 room_short=1 room_unknown_p3=1 ops_need_max=121 ops_need_sum={} words_known_max={words} words_need=unavailable:p3_plan gap_allowance=0 reserved_parts=1 held_claims=1 closed_early=1 words_reserved=0 words_emitted=0 words_over=0 witness_reads=0 witness_differs=0",
             part::ops_need(3) + part::ops_need(5) + part::ops_need(7) + part::ops_need(4)));
         // Seven room reasons and three P7 reasons joined the 81 rows, then three depth decision reasons, six span reasons four state reasons (C2W.27) and two need reasons (C2W.29: `emit_missing`, `sgpr_room_short`): one row for each reason, and the resolver names.
-        assert_eq!(out.lines().filter(|line| line.starts_with("NPASS C2_REFUSE ")).count(), 107 + c2w_34_refusals().len() + C2W_35_REFUSALS.len() + C2W_38_REFUSALS.len());
+        assert_eq!(out.lines().filter(|line| line.starts_with("NPASS C2_REFUSE ")).count(), 107 + c2w_34_refusals().len() + C2W_35_REFUSALS.len() + C2W_38_REFUSALS.len() + C2W_B5_REFUSALS.len());
         for name in ["defer_room_short", "room_unknown_p3", "room_batch_changed", "room_cb_changed",
             "room_rendering_changed", "room_handles_changed", "room_grew", "sh_action_unknown", "sh_action_differs", "part_extended",
             "no_ds_effect", "ds_writes_differ", "stencil_export_words", "span_unwatched", "span_state_unread",
@@ -2930,7 +2977,7 @@ mod tests {
         local.runs = [0, members.saturating_sub(1)].into_iter().take(members.min(2)).map(sealed).collect();
         let plan = Box::new(Fake::new(writes, emitted.clone()));
         let globals = port.globals;
-        let opened = local.claim_part(port, TAG, FAMILY, 0..members, plan, globals, [true, false], true);
+        let opened = local.claim_part(port, TAG, FAMILY, 0..members, plan, globals, [true, false], true, || Ok(()));
         if writes { assert!(matches!(opened, Open::Refused(Refusal::StageWrites))); } else { assert!(matches!(opened, Open::Opened)); }
         (local, emitted)
     }
@@ -3005,7 +3052,7 @@ mod tests {
             let mut local = Local::new();
             let globals = port.globals;
             let opened = local.claim_part(&mut port, TAG, FAMILY, 0..1, Box::new(Fake::new(false, Default::default())),
-                globals, [true, false], false);
+                globals, [true, false], false, || Ok(()));
             assert_eq!(matches!(opened, Open::Refused(Refusal::TargetSampled)), refused);
             score.fold(&local);
         }
@@ -3062,7 +3109,7 @@ mod tests {
         let plan = Fake::new(false, Default::default());
         let built = plan.built.clone();
         let globals = port.globals;
-        let opened = local.claim_part(&mut port, TAG, FAMILY, 0..2, Box::new(plan), globals, [true, false], true);
+        let opened = local.claim_part(&mut port, TAG, FAMILY, 0..2, Box::new(plan), globals, [true, false], true, || Ok(()));
         let _ = defer::release();
         (opened, port, local, built)
     }
@@ -3132,7 +3179,7 @@ mod tests {
         (plan.pushes, plan.words) = (W, 2 * W);
         let (pushed, closes) = (plan.pushed.clone(), plan.closes.clone());
         let globals = port.globals;
-        assert!(matches!(local.claim_part(&mut port, TAG, FAMILY, 0..3, Box::new(plan), globals, [true, false], true), Open::Opened));
+        assert!(matches!(local.claim_part(&mut port, TAG, FAMILY, 0..3, Box::new(plan), globals, [true, false], true, || Ok(())), Open::Opened));
         let reserved = defer::native_snapshot().unwrap();
         let bytes = new(3);
         for member in 0..3 {
@@ -3162,7 +3209,7 @@ mod tests {
         let mut plan = Fake::new(false, Default::default());
         plan.words = 5;
         let globals = port.globals;
-        assert!(matches!(local.claim_part(&mut port, TAG, FAMILY, 0..3, Box::new(plan), globals, [true, false], true), Open::Opened));
+        assert!(matches!(local.claim_part(&mut port, TAG, FAMILY, 0..3, Box::new(plan), globals, [true, false], true, || Ok(())), Open::Opened));
         let mut active = local.active.take().unwrap();
         for (words, over) in [(2, 0), (3, 0), (1, 1), (4, 4)] {
             let before = local.room[ROOM_WORDS_OVER];
@@ -3216,7 +3263,7 @@ mod tests {
         assert_eq!(row(&out, "NPASS C2W_ROOM "), format!("NPASS C2W_ROOM label=N view=6 parts=1 members=3 unheld=1 room_short=0 room_unknown_p3=0 ops_need_max={} ops_need_sum={} words_known_max={words} words_need=unavailable:p3_plan gap_allowance=0 reserved_parts=0 held_claims=0 closed_early=0 words_reserved=0 words_emitted=0 words_over=0 witness_reads=0 witness_differs=0",
             part::ops_need(3), part::ops_need(3)));
         // One C2_REFUSE row for each refusal and the resolver names, as before: the cb check reuses `room_cb_changed`.
-        assert_eq!(out.lines().filter(|line| line.starts_with("NPASS C2_REFUSE ")).count(), 107 + c2w_34_refusals().len() + C2W_35_REFUSALS.len() + C2W_38_REFUSALS.len());
+        assert_eq!(out.lines().filter(|line| line.starts_with("NPASS C2_REFUSE ")).count(), 107 + c2w_34_refusals().len() + C2W_35_REFUSALS.len() + C2W_38_REFUSALS.len() + C2W_B5_REFUSALS.len());
         let (_, port, local, _) = try_open(vec![sealed(0), sealed(1)], ROOT_WORDS);
         assert_eq!(port.count("claim_rendering"), 1);
         assert_eq!(local.room[ROOM_WITNESS_DIFFERS], 0);
@@ -3234,7 +3281,7 @@ mod tests {
         local.runs = vec![sealed(0)];
         let emitted: Shared<Vec<Draw>> = Default::default();
         let globals = port.globals;
-        let opened = local.claim_part(&mut port, TAG, FAMILY, 0..2, Box::new(Fake::new(false, emitted.clone())), globals, [true, false], true);
+        let opened = local.claim_part(&mut port, TAG, FAMILY, 0..2, Box::new(Fake::new(false, emitted.clone())), globals, [true, false], true, || Ok(()));
         assert!(matches!(opened, Open::Refused(Refusal::RoomCbChanged)));
         assert!(local.active.is_none() && emitted.borrow().is_empty());
         assert_eq!(local.room[ROOM_RESERVED], 0);
@@ -3326,7 +3373,7 @@ mod tests {
         let mut local = Local::new();
         let plan = Box::new(Fake::new(false, Default::default()));
         let globals = port.globals;
-        assert!(matches!(local.claim_part(&mut port, TAG, FAMILY, 0..2, plan, globals, [true, false], false), Open::GiveBack));
+        assert!(matches!(local.claim_part(&mut port, TAG, FAMILY, 0..2, plan, globals, [true, false], false, || Ok(())), Open::GiveBack));
         local.retire(&mut port, Refusal::PartMoved);
         assert_eq!(port.count("close"), 0);
         let _ = defer::release();
@@ -3947,7 +3994,7 @@ mod tests {
         local.runs = vec![sealed(0)];
         local.states = vec![Ok(PendingState::Sources(state_input()))];
         let globals = port.globals;
-        let opened = local.claim_part(&mut port, TAG, FAMILY, 0..2, Box::new(Fake::new(false, Default::default())), globals, [true, false], true);
+        let opened = local.claim_part(&mut port, TAG, FAMILY, 0..2, Box::new(Fake::new(false, Default::default())), globals, [true, false], true, || Ok(()));
         assert!(matches!(opened, Open::Refused(Refusal::WitnessAbsent)));
         assert_eq!(port.count("claim_rendering"), 0);
         assert_eq!(local.room[ROOM_WITNESS_READS], 3);
@@ -4036,7 +4083,6 @@ mod tests {
     fn pair(vs: u64, ps: Option<u64>) -> store_client::SealedPair {
         store_client::SealedPair {
             handle: vs as u16, vs: receipt(vs as u16, 1), ps: ps.map(|ps| receipt(ps as u16, 2)), ps_word: 0x40,
-            early_auto: crate::gpu::tune::early_auto(),
         }
     }
 
@@ -4121,10 +4167,6 @@ mod tests {
         // Only the pixel head moved: still refused.
         assert_eq!(need_with(&good, &|receipt| Some(receipt.version_index.get() - u16::from(receipt.version_index.get() == 2))),
             Err(Refusal::HeaderChanged));
-        // A tune that flipped since the id was formed: `store_unformed`, before the heads.
-        let mut flipped = good;
-        if let Some(segment) = flipped.segments[0].as_mut() { segment.pair.early_auto = !segment.pair.early_auto; }
-        assert_eq!(need_with(&flipped, &|_| panic!("head read")), Err(Refusal::StoreUnformed));
         // A count too large for the word arithmetic must keep the need out of the arena.
         assert_eq!(need_words(usize::MAX, u32::MAX), usize::MAX);
     }
@@ -4229,8 +4271,8 @@ mod tests {
         let clean = NativeStore::p7_fixture_lowering(0, VERSION);
         let accepted = NativeStore::p7_fixture(true, P7_STORE_MAGIC, vec![Ok(clean.clone())]);
         let broken = NativeStore::p7_fixture(false, P7_STORE_MAGIC, vec![Ok(clean.clone())]);
-        let outdated_magic = if P7_STORE_MAGIC == b"DSA7B004" { b"DSA7B003" } else { b"DSA7B004" };
-        let outdated = NativeStore::p7_fixture(true, outdated_magic, vec![Ok(clean)]);
+        let outdated = [b"DSA7B001", b"DSA7B002", b"DSA7B003", b"DSA7B004"]
+            .map(|magic| NativeStore::p7_fixture(true, magic, vec![Ok(clean.clone())]));
         let old_facts = NativeStore::p7_fixture_lowering(0, VERSION + 1);
         let unfounded = NativeStore::p7_fixture(true, P7_STORE_MAGIC, vec![Ok(old_facts.clone())]);
         let mut slots_only = NativeStore::p7_fixture_lowering(GLOBAL_VADDR, VERSION);
@@ -4257,7 +4299,6 @@ mod tests {
         let cases = [
             (gate(None, &record), GateRefusal::StoreAbsent),
             (gate(Some(&broken), &record), GateRefusal::StoreIncompatible),
-            (gate(Some(&outdated), &record), GateRefusal::StoreIncompatible),
             (gate(Some(&unfounded), &record), GateRefusal::P3a19Missing),
             (gate(Some(&slots_only), &record), GateRefusal::P3a19Missing),
             (gate(Some(&mixed), &record), GateRefusal::P3a19Missing),
@@ -4269,6 +4310,9 @@ mod tests {
             assert!(matches!(gate, PartGate::Refused(found) if found == reason));
             assert!(plan_for(&gate, &seal, need, Some(emit)).is_none());
             assert!(with_emit(&gate, Some(emit), |_| panic!("refused gate built P3")).is_none());
+        }
+        for store in &outdated {
+            assert!(matches!(gate(Some(store), &record), PartGate::Refused(GateRefusal::StoreIncompatible)));
         }
         let off = part_gate(&part, None, || panic!("off gate read store"));
         assert!(plan_for(&off, &seal, need, Some(emit)).is_none());
@@ -4305,7 +4349,7 @@ mod tests {
             assert_eq!(plan.writes_resource(), writes);
             if writes {
                 let mut local = Local::new();
-                let result = local.claim_part(&mut Never, TAG, FAMILY, 0..1, plan, ShGlobals::default(), [true, false], true);
+                let result = local.claim_part(&mut Never, TAG, FAMILY, 0..1, plan, ShGlobals::default(), [true, false], true, || Ok(()));
                 assert!(matches!(result, Open::Refused(Refusal::StageWrites)));
                 assert_counted_open_refusal(&mut local, Refusal::StageWrites);
             }
@@ -4372,7 +4416,7 @@ mod tests {
                 packet_rows += 1;
                 continue;
             }
-            if line.starts_with("NPASS C2_REFUSE ") && C2W_35_REFUSALS.iter().chain(C2W_38_REFUSALS).any(|reason| line.contains(&format!(" reason={} ", reason.name()))) {
+            if line.starts_with("NPASS C2_REFUSE ") && C2W_35_REFUSALS.iter().chain(C2W_38_REFUSALS).chain(C2W_B5_REFUSALS).any(|reason| line.contains(&format!(" reason={} ", reason.name()))) {
                 assert!(line.ends_with(" parts=0 members=0 start_parts=0 start_members=0 first_rva=0x0"));
                 new_rows += 1;
                 continue;
@@ -4395,7 +4439,7 @@ mod tests {
             (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
         });
         assert_eq!(hash, 0x3db27b9b661dc0cd);
-        assert_eq!(new_rows, 2 * (c2w_34_refusals().len() + C2W_35_REFUSALS.len() + C2W_38_REFUSALS.len()));
+        assert_eq!(new_rows, 2 * (c2w_34_refusals().len() + C2W_35_REFUSALS.len() + C2W_38_REFUSALS.len() + C2W_B5_REFUSALS.len()));
         assert_eq!(packet_rows, 4);
         assert_eq!(gate_rows, 2 * (GateRefusal::NAMES.len() + 1));
     }
@@ -4452,7 +4496,7 @@ mod tests {
 
     fn no_facts(_: usize) -> Result<ProgramFacts, Refusal> { Ok(ProgramFacts::UNKNOWN) }
     /// P3 gives the open step nothing: the need is unknown and so are the programs' facts (every part in game until the seal saves a record).
-    const NO_P3: SealView<'static> = SealView { need: NO_NEED, facts: &no_facts };
+    const NO_P3: SealView<'static> = SealView { need: NO_NEED, facts: &no_facts, colours: &|| Ok(()) };
 
     /// Lowerings by handle: 0 a vertex stage whose only user word is the instance word, 1 one that also needs the root pair, 2 the first
     /// with a pixel stage, 3 and 4 with write slots. User masks 0b011, 0b111, 0b011.
@@ -4509,7 +4553,6 @@ mod tests {
         for (slot, &(first_run, handle, ps_word)) in seal.segments.iter_mut().zip(segments) {
             let pair = store_client::SealedPair {
                 handle, vs: receipt(1, 1), ps: ps_word.map(|_| receipt(2, 2)), ps_word: ps_word.unwrap_or(0),
-                early_auto: crate::gpu::tune::early_auto(),
             };
             *slot = Some(Segment { first_run, pair });
         }
@@ -4565,7 +4608,7 @@ mod tests {
             let mut port = Rec::new();
             port.globals = globals;
             let route = local.open_native(&mut port, TAG, FAMILY, 0..1, |_| Ok(member), None, None,
-                SealView { need: NO_NEED, facts: &from_seal }, || panic!("preset read"), true);
+                SealView { need: NO_NEED, facts: &from_seal, colours: &|| Ok(()) }, || panic!("preset read"), true);
             assert!(matches!(route, Open::Refused(reason) if reason == expected));
             assert_eq!(port.log, ["sh_globals"]);
             assert_eq!(local.room[ROOM_PARTS], 0);
@@ -4733,8 +4776,71 @@ mod tests {
         let mut plan = P3Fake::new(p3_plan(0, 3, &seal, words, OK));
         plan.fake.pushes = pushes;
         let globals = port.globals;
-        let opened = local.claim_part(&mut port, TAG, FAMILY, 0..3, Box::new(plan), globals, [true, false], true);
+        let opened = local.claim_part(&mut port, TAG, FAMILY, 0..3, Box::new(plan), globals, [true, false], true, || Ok(()));
         (local, port, opened)
+    }
+
+    #[test]
+    fn b005_draw_preflight_refuses_before_open_and_accepts_null_export() {
+        use crate::gpu::native_pass::direct::store_id::MrtClass;
+        let pool = Pool::new();
+        let mut pending = PendingBatch::default();
+        let slot = super::super::tests::add_worker_walk_with_admission(&pool, &mut pending, 1, 0x1000, 1, Some(Ok(())));
+        let walk = unsafe { (*pool.slots[slot].walk.get()).assume_init_ref() };
+        let mut walk = *walk;
+        let mut pass = PassSlot::default();
+        pass.colours[0] = 0x2000;
+        pass.owners[0].usage = 1;
+        let clean = SealNeed { runs: 1, ..p3_seal(&[(0, 0, Some(0x40))]) };
+        let score = c3::Score::new(1, c3::Mode::Native);
+        for (index, reason) in C2W_B5_REFUSALS.iter().copied().enumerate() {
+            // Owner 0 is float. An unrecognized owner produces UNDEFINED.
+            pass.owners[0].format = if index == 1 { u8::MAX } else { 0 };
+            walk.values.pass = Ok(pass);
+            let part = Part { tag: TAG, walk: &walk, view: pool.view(&walk), ordinals: 0..1 };
+            let mut seal = clean;
+            if index >= 2 {
+                seal.status = Err(reason);
+                seal.runs = 0;
+            }
+            let check = || {
+                if let Some(reason) = part.named_seal_refusal(&seal) { return Err(reason); }
+                part.mrt_preflight_with(&seal, |_, colours| {
+                    let mut classes = [None; 8];
+                    classes[0] = Some(MrtClass::Uint);
+                    store_client::check_mrt_classes(&classes, colours)
+                })
+            };
+            let mut local = Local::new();
+            let opened = local.claim_part(&mut Never, TAG, FAMILY, 0..1, Box::new(Fake::new(false, Default::default())),
+                ShGlobals::default(), [true, false], true, check);
+            assert!(matches!(opened, Open::Refused(found) if found == reason));
+            score.fold(&local);
+            assert_eq!(local.open_counts.work[OpenWork::Attempts as usize], 0);
+            assert!(local.active.is_none());
+        }
+        let mut out = String::new();
+        render_open(&mut out, "N", Some(6), Some(&score.opening));
+        let rows: Vec<_> = out.lines().filter(|line| line.contains("phase=pre_open")
+            && C2W_B5_REFUSALS.iter().any(|reason| line.contains(reason.name()))).collect();
+        let expected: Vec<_> = C2W_B5_REFUSALS.iter().map(|reason|
+            format!("NPASS C2W_OPEN_REFUSE label=N view=6 phase=pre_open reason={} parts=1", reason.name())).collect();
+        assert_eq!(rows, expected);
+
+        pass.owners[0].format = u8::MAX;
+        walk.values.pass = Ok(pass);
+        let part = Part { tag: TAG, walk: &walk, view: pool.view(&walk), ordinals: 0..1 };
+        let mut local = Local::new();
+        let mut port = Rec::new();
+        defer::claim(CBS.map(ash::vk::CommandBuffer::from_raw));
+        let opened = local.claim_part(&mut port, TAG, FAMILY, 0..1, Box::new(Fake::new(false, Default::default())),
+            ShGlobals::default(), [true, false], true, || {
+                part.mrt_preflight_with(&clean, |_, colours| store_client::check_mrt_classes(&[None; 8], colours))
+            });
+        let _ = defer::release();
+        assert!(matches!(opened, Open::Opened));
+        assert_eq!(local.open_counts.work[OpenWork::Attempts as usize], 1);
+        assert_eq!(port.count("claim_rendering"), 1);
     }
 
     #[test]
@@ -4831,9 +4937,11 @@ mod tests {
 fn c2w_33c_unarmed_reserve_matches_trunk() {
     let pool = Pool::new();
     let reserved = super::super::readers::allocate_reservation(|| pool.bytes());
-    // d3b4c918: the reader state and projection reservations plus the fresh
-    // packet Pool, Producers and 16,384 Slots, using trunk's Walk and SealedLink.
-    assert_eq!(reserved, 1_398_261_400);
+    // d3b4c918 pinned the reader and fresh packet reservations. P3a's B005
+    // removed two 24-byte StoredFields per slot from the 131,072-slot
+    // projection pool: spec.pixel.mrt_number_class and spec.pixel.early_ok.
+    let b005_removed_projection_bytes = 2 * 24 * 131_072;
+    assert_eq!(reserved + b005_removed_projection_bytes, 1_398_261_400);
 }
 
 #[test]

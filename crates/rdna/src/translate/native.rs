@@ -135,6 +135,52 @@ pub const HEAP_SAMPLERS: u32 = 2;
 /// `DS_NATIVE_TABLE_LONG=1`.
 pub const NATIVE_TABLE_LEN: u32 = 256;
 
+/// The heaps' parts by class (NATIVE-DESIGN.md 9): float views below `SAMPLED_FLOAT` and
+/// `STORAGE_FLOAT`, then signed and then unsigned integer views, `SAMPLED_INT` and `STORAGE_INT`
+/// indices each. The runtime gives every view an index in its class's part, so a program's
+/// dynamic form (`Spec::dyn_classes`) tells an image's class from its view's index.
+pub const SAMPLED_FLOAT: u32 = 1 << 16;
+pub const SAMPLED_INT: u32 = 4096;
+pub const STORAGE_FLOAT: u32 = 1 << 14;
+pub const STORAGE_INT: u32 = 2048;
+
+/// The first index and the length of a heap's (`storage`) part for views of `class`.
+pub fn class_part(storage: bool, class: NumClass) -> (u32, u32) {
+    let (fl, int) = if storage { (STORAGE_FLOAT, STORAGE_INT) } else { (SAMPLED_FLOAT, SAMPLED_INT) };
+    match class {
+        NumClass::Float => (0, fl),
+        NumClass::Sint => (fl, int),
+        NumClass::Uint => (fl + int, int),
+    }
+}
+
+/// The images a program's dynamic form types by their views' indices (`Spec::dyn_classes`), as a
+/// mask of resources below 64: images of one view (sampled without depth comparison, storage,
+/// storage per level) that no instruction samples (image_sample, image_gather4, image_get_lod),
+/// where a view's class is all the module's type depends on. In the library 191 of 8,921 compute
+/// and 562 of 7,074 pixel programs have one, no vertex program (native-survey --unsampled,
+/// 2026-12-06).
+pub fn dynamic_images(code: &[Inst], plan: &Plan, layout: &Layout) -> u64 {
+    let mut sampled = 0u64;
+    for i in code {
+        let n = i.name().unwrap_or("");
+        if n.starts_with("image_sample") || n.starts_with("image_gather") || n == "image_get_lod" {
+            if let Some(&(ri, _)) = plan.inst_res.get(&i.pc) {
+                if ri < 64 {
+                    sampled |= 1 << ri;
+                }
+            }
+        }
+    }
+    layout
+        .handles
+        .iter()
+        .filter(|h| h.resource < 64 && sampled >> h.resource & 1 == 0)
+        .filter(|h| plan.resources.get(h.resource).is_some_and(|r| r.kind == ResKind::Image))
+        .filter(|h| matches!(h.kind, HandleKind::Sampled { depth: false, .. } | HandleKind::Storage { .. } | HandleKind::StorageMips { .. }))
+        .fold(0, |m, h| m | 1 << h.resource)
+}
+
 /// What a handle names (the view or sampler its index must be).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HandleKind {
@@ -240,7 +286,8 @@ pub fn translate_native(code: &[Inst], plan: &Plan, spec: &Spec) -> R<(Output, L
         return Err("the native binding model reads buffers through device addresses (`Spec::addresses`)".into());
     }
     let lay = layout(code, plan, spec)?;
-    let out = super::translate_mode(code, plan, spec, Some(Heap::new(lay.clone())))?;
+    let dyn_mask = if spec.dyn_classes { dynamic_images(code, plan, &lay) } else { 0 };
+    let out = super::translate_mode(code, plan, spec, Some(Heap::new(lay.clone(), dyn_mask)))?;
     Ok((out, lay))
 }
 
@@ -255,11 +302,13 @@ pub(crate) struct Heap {
     images: crate::HashMap<Word, (Word, u32)>,
     /// A sampler's placeholder -> its handle's dword (plain or compare).
     sampler_handles: crate::HashMap<Word, u32>,
+    /// `Spec::dyn_classes`: the images typed by their views' indices (`dynamic_images`).
+    dyn_mask: u64,
 }
 
 impl Heap {
-    pub(crate) fn new(layout: Layout) -> Heap {
-        Heap { layout, arrays: Default::default(), samplers: None, images: Default::default(), sampler_handles: Default::default() }
+    pub(crate) fn new(layout: Layout, dyn_mask: u64) -> Heap {
+        Heap { layout, arrays: Default::default(), samplers: None, images: Default::default(), sampler_handles: Default::default(), dyn_mask }
     }
     fn handle(&self, r: usize) -> R<Handle> {
         self.layout.handles.iter().find(|h| h.resource == r).copied().ok_or_else(|| format!("resource {r} has no handle"))
@@ -335,6 +384,7 @@ pub(crate) fn declare_resource(tr: &mut T, i: usize, kind: ResKind) -> R<bool> {
                 }
             }
         }
+        HandleKind::Sampled { dim, depth: false, .. } if dynamic(tr, i)? => declare_dynamic(tr, i, h.at, dim, false, false)?,
         HandleKind::Sampled { dim, class, depth } => {
             let img_ty = image_type(tr, dim, class, false);
             let ph = placeholder(tr, img_ty, false, h.at)?;
@@ -347,9 +397,13 @@ pub(crate) fn declare_resource(tr: &mut T, i: usize, kind: ResKind) -> R<bool> {
                 tr.b.capability(Capability::ShaderNonUniform);
                 tr.b.capability(Capability::StorageImageArrayNonUniformIndexing);
             }
-            let img_ty = image_type(tr, dim, class, true);
-            let ph = placeholder(tr, img_ty, true, h.at)?;
-            tr.images.insert(i, ImageRes { var: ph, img_ty, dim, class, storage: true, depth: false, mips });
+            if dynamic(tr, i)? {
+                declare_dynamic(tr, i, h.at, dim, true, mips)?;
+            } else {
+                let img_ty = image_type(tr, dim, class, true);
+                let ph = placeholder(tr, img_ty, true, h.at)?;
+                tr.images.insert(i, ImageRes { var: ph, img_ty, dim, class, storage: true, depth: false, mips });
+            }
         }
         HandleKind::Table { dim, class } => {
             tr.b.extension("SPV_EXT_descriptor_indexing");
@@ -371,6 +425,36 @@ pub(crate) fn declare_resource(tr: &mut T, i: usize, kind: ResKind) -> R<bool> {
         }
     }
     Ok(true)
+}
+
+/// Whether resource `i` is typed by its view's index (`Spec::dyn_classes`, `dynamic_images`).
+fn dynamic(tr: &mut T, i: usize) -> R<bool> {
+    Ok(i < 64 && heap(tr)?.dyn_mask >> i & 1 != 0)
+}
+
+/// An image of `Spec::dyn_classes`: its float, signed and unsigned variables on one handle
+/// (`T::image_dyn`; `images` holds the float one).
+fn declare_dynamic(tr: &mut T, i: usize, at: u32, dim: ImageDim, storage: bool, mips: bool) -> R<()> {
+    let mut v = Vec::with_capacity(3);
+    for class in [NumClass::Float, NumClass::Sint, NumClass::Uint] {
+        let img_ty = image_type(tr, dim, class, storage);
+        let ph = placeholder(tr, img_ty, storage, at)?;
+        v.push(ImageRes { var: ph, img_ty, dim, class, storage, depth: false, mips });
+    }
+    tr.images.insert(i, v[0]);
+    tr.image_dyn.insert(i, [v[0], v[1], v[2]]);
+    Ok(())
+}
+
+/// `Spec::dyn_classes`: the class the view of a placeholder's handle has, from its index's part
+/// of the heap (`class_part`): whether it is an integer view, and whether an unsigned one.
+pub(crate) fn dyn_class(tr: &mut T, ph: Word, storage: bool) -> R<(Word, Word)> {
+    let at = heap(tr)?.images.get(&ph).ok_or("image without its heap placeholder")?.1;
+    let idx = tr.sgpr_data(at)?;
+    let (bt, ks, ku) = (tr.t.bool_, tr.u(class_part(storage, NumClass::Sint).0), tr.u(class_part(storage, NumClass::Uint).0));
+    let int = e(tr.b.u_greater_than_equal(bt, None, idx, ks))?;
+    let uns = e(tr.b.u_greater_than_equal(bt, None, idx, ku))?;
+    Ok((int, uns))
 }
 
 /// The image a resource's handle names: `entry` selects a table's entry

@@ -200,7 +200,7 @@ fn prepare_compute(f: &::native::exec::PipeFactory, store: &::native::store::Sto
     // (The longest first: the workers end together.)
     progs.sort_by_key(|p| std::cmp::Reverse(p.words.len()));
     crate::info!("native prepare: {} compute programs distinct by code and object", progs.len());
-    let (skipped, built, failed) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
+    let (skipped, built, failed, dynamic) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
     let forms: Mutex<Vec<Form>> = Mutex::new(Vec::with_capacity(progs.len()));
     let fails: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let slowest: Mutex<Vec<(Duration, u64)>> = Mutex::new(Vec::new());
@@ -230,6 +230,13 @@ fn prepare_compute(f: &::native::exec::PipeFactory, store: &::native::store::Sto
             let spec = super::exec::cs_spec(&prog, p.wave64, p.local, p.rsrc2, &[], false, part);
             let b = ::native::exec::build_compute(f, prog.hash, &prog.insts, &prog.plan, &spec)?;
             b.destroy(f.device());
+            // (And its dynamic form where it has images it never samples, `exec::general_of`.)
+            if prog.dyn_images != 0 {
+                let spec = super::exec::cs_spec(&prog, p.wave64, p.local, p.rsrc2, &DYN, false, part);
+                let b = ::native::exec::build_compute(f, prog.hash, &prog.insts, &prog.plan, &spec)?;
+                b.destroy(f.device());
+                dynamic.fetch_add(1, Ordering::Relaxed);
+            }
             Ok(prog)
         });
         match made {
@@ -255,7 +262,7 @@ fn prepare_compute(f: &::native::exec::PipeFactory, store: &::native::store::Sto
     });
     store.flush();
     let (st, co, re, _) = store.counts();
-    crate::info!("native prepare: {} compute programs done in {:.1} s on {threads} workers: {} noted done before, {} built ({st} pipelines from the store, {co} compiled, {re} refused by the driver and compiled, all kinds so far), {} failed", progs.len(), t1.elapsed().as_secs_f64(), skipped.load(Ordering::Relaxed), built.load(Ordering::Relaxed), failed.load(Ordering::Relaxed));
+    crate::info!("native prepare: {} compute programs done in {:.1} s on {threads} workers: {} noted done before, {} built ({} with their dynamic forms; {st} pipelines from the store, {co} compiled, {re} refused by the driver and compiled, all kinds so far), {} failed", progs.len(), t1.elapsed().as_secs_f64(), skipped.load(Ordering::Relaxed), built.load(Ordering::Relaxed), dynamic.load(Ordering::Relaxed), failed.load(Ordering::Relaxed));
     for e in fails.lock().unwrap_or_else(|e| e.into_inner()).iter() {
         crate::warn!("native prepare: failed: {e}");
     }
@@ -424,7 +431,7 @@ fn prepare_gfx(f: &::native::exec::PipeFactory, store: &::native::store::Store, 
     jobs.sort_by_key(|&(i, _)| std::cmp::Reverse(stages[i].words.len()));
     let nv = stages.iter().filter(|s| s.kind == 2).count();
     crate::info!("native prepare: graphics: {nv} vertex and {} pixel stages distinct by code, object and state, {} libraries to make; {} semantics at their parameters ({mixed} at more than one)", stages.len() - nv, jobs.len(), params.len());
-    let (skipped, built, failed) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
+    let (skipped, built, failed, dynamic) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
     let made_ns = [AtomicU64::new(0), AtomicU64::new(0)];
     let fails: Mutex<Vec<String>> = Mutex::new(Vec::new());
     // (kind, program identity) -> the pixel states prepared for it (none for a vertex stage)
@@ -461,17 +468,25 @@ fn prepare_gfx(f: &::native::exec::PipeFactory, store: &::native::store::Store, 
         }
         let t = Instant::now();
         let made = make_prog(s.kind, s.user_sgprs, &s.words).and_then(|(prog, _)| {
-            let spec = if s.kind == 2 { super::exec::vs_spec_of(&prog, &[], true, VS_FORMS[k].0, part) } else { super::exec::ps_spec_of(&prog, &[], &s.forms[k], part) };
-            let mut o = ::native::exec::trcache::translate(prog.hash, &prog.insts, &prog.plan, &spec)?;
-            // (A stage whose marked module is past the limit made unmarked, as `build_gfx` makes
-            // a pair's.)
-            if o.bindings.iter().any(|b| matches!(b.kind, rdna::translate::BindingKind::Marks)) && ::native::exec::spv_blocks(&o.spirv) > ::native::exec::MARKED_BLOCKS_MAX {
-                o = ::native::exec::trcache::translate(prog.hash, &prog.insts, &prog.plan, &::native::exec::unmarked(&spec))?;
+            // (The general form's, and the dynamic form's where it has images it never samples,
+            // `exec::general_of`.)
+            let forms: &[&[(usize, rdna::translate::NumClass)]] = if prog.dyn_images != 0 { &[&[], &DYN] } else { &[&[]] };
+            for &classes in forms {
+                let spec = if s.kind == 2 { super::exec::vs_spec_of(&prog, classes, true, VS_FORMS[k].0, part) } else { super::exec::ps_spec_of(&prog, classes, &s.forms[k], part) };
+                let mut o = ::native::exec::trcache::translate(prog.hash, &prog.insts, &prog.plan, &spec)?;
+                // (A stage whose marked module is past the limit made unmarked, as `build_gfx`
+                // makes a pair's.)
+                if o.bindings.iter().any(|b| matches!(b.kind, rdna::translate::BindingKind::Marks)) && ::native::exec::spv_blocks(&o.spirv) > ::native::exec::MARKED_BLOCKS_MAX {
+                    o = ::native::exec::trcache::translate(prog.hash, &prog.insts, &prog.plan, &::native::exec::unmarked(&spec))?;
+                }
+                if s.kind == 2 {
+                    libs.prepare_vertex(f, &o, VS_FORMS[k].1, true)?;
+                } else {
+                    libs.prepare_pixel(f, &o)?;
+                }
             }
-            if s.kind == 2 {
-                libs.prepare_vertex(f, &o, VS_FORMS[k].1, true)?;
-            } else {
-                libs.prepare_pixel(f, &o)?;
+            if forms.len() > 1 {
+                dynamic.fetch_add(1, Ordering::Relaxed);
             }
             Ok(prog.id)
         });
@@ -493,11 +508,12 @@ fn prepare_gfx(f: &::native::exec::PipeFactory, store: &::native::store::Store, 
     });
     store.flush();
     crate::info!(
-        "native prepare: graphics: {} libraries done in {:.1} s on {threads} workers: {} noted done before, {} built (vertex stages {:.0} ms, pixel stages {:.0} ms summed), {} failed",
+        "native prepare: graphics: {} libraries done in {:.1} s on {threads} workers: {} noted done before, {} built ({} with their dynamic forms; vertex stages {:.0} ms, pixel stages {:.0} ms summed), {} failed",
         jobs.len(),
         t1.elapsed().as_secs_f64(),
         skipped.load(Ordering::Relaxed),
         built.load(Ordering::Relaxed),
+        dynamic.load(Ordering::Relaxed),
         made_ns[0].load(Ordering::Relaxed) as f64 / 1e6,
         made_ns[1].load(Ordering::Relaxed) as f64 / 1e6,
         failed.load(Ordering::Relaxed)
@@ -515,6 +531,16 @@ fn ints_unsampled(prog: u64, classes: &[(usize, rdna::translate::NumClass)]) -> 
     let p = super::prep::program(prog)?;
     let sampled = |r: usize| p.insts.iter().any(|i| p.plan.inst_res.get(&i.pc).is_some_and(|&(ri, _)| ri == r) && i.name().is_some_and(|n| n.starts_with("image_sample") || n.starts_with("image_gather")));
     Some(super::exec::general_classes(classes).iter().filter(|&&(_, c)| c != rdna::translate::NumClass::Float).all(|&(r, _)| !sampled(r)))
+}
+
+/// A dynamic form's classes (`exec::general_of`): what the preparation makes it with.
+const DYN: [(usize, rdna::translate::NumClass); 1] = [(super::exec::DYN_FORM, rdna::translate::NumClass::Uint)];
+
+/// Whether a kept program's dynamic form, made for every program with images it never samples,
+/// serves its integer classes in `classes` (`exec::general_of`); None when it does not read back.
+fn dyn_serves(prog: u64, classes: &[(usize, rdna::translate::NumClass)]) -> Option<bool> {
+    let p = super::prep::program(prog)?;
+    Some(super::exec::general_of(p, classes).iter().any(|&(r, _)| r == super::exec::DYN_FORM))
 }
 
 /// The check against the graphics variants earlier runs kept (`prep`): how many of their stages'
@@ -543,7 +569,7 @@ fn check_gfx(ids: &HashMap<(u8, u64), HashSet<super::draws::PsState>>, sems: &Ha
         vn += 1;
         let vwhy = if !ids.contains_key(&(2, vs)) {
             Some("vertex: its program not in the library")
-        } else if ints(&vclasses) {
+        } else if ints(&vclasses) && dyn_serves(vs, &vclasses) != Some(true) {
             int_un[0].0 += 1;
             match ints_unsampled(vs, &vclasses) {
                 Some(true) => int_un[0].1 += 1,
@@ -568,7 +594,7 @@ fn check_gfx(ids: &HashMap<(u8, u64), HashSet<super::draws::PsState>>, sems: &Ha
         pn += 1;
         let pwhy = match ids.get(&(1, ps)) {
             None => Some("pixel: its program not in the library"),
-            Some(_) if ints(&pclasses) => {
+            Some(_) if ints(&pclasses) && dyn_serves(ps, &pclasses) != Some(true) => {
                 int_un[1].0 += 1;
                 match ints_unsampled(ps, &pclasses) {
                     Some(true) => int_un[1].1 += 1,
@@ -832,7 +858,7 @@ fn check(forms: &[Form]) {
             } else {
                 "another RSRC2"
             }
-        } else if general != 0 {
+        } else if general != 0 && dyn_serves(prog, &classes) != Some(true) {
             int_un.0 += 1;
             match ints_unsampled(prog, &classes) {
                 Some(true) => int_un.1 += 1,

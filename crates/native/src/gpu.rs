@@ -12,13 +12,31 @@
 use ash::vk;
 use rdna::translate::{native as nabi, BindingKind};
 
-/// Heap sizes (indices) per binding.
-pub const HEAP_SAMPLED_MAX: u32 = 1 << 16;
-pub const HEAP_STORAGE_MAX: u32 = 1 << 14;
-/// The top of each heap the title's registry leaves free: indices the executor gives T#s the
-/// title wrote after submitting (the runtime's `Reg::local_index`).
+/// Heap sizes (indices) per binding: the float part, then the signed and the unsigned integer
+/// parts (`rdna::translate::native::class_part`, 2026-12-06: before, one part of 1 << 16 and
+/// 1 << 14).
+pub const HEAP_SAMPLED_MAX: u32 = nabi::SAMPLED_FLOAT + 2 * nabi::SAMPLED_INT;
+pub const HEAP_STORAGE_MAX: u32 = nabi::STORAGE_FLOAT + 2 * nabi::STORAGE_INT;
+/// The top of each heap's float part the title's registry leaves free: indices the executor gives
+/// T#s the title wrote after submitting (the runtime's `Reg::local_index`); of each integer part,
+/// its top `HEAP_SAMPLED_INT_LOCAL` and `HEAP_STORAGE_INT_LOCAL`.
 pub const HEAP_SAMPLED_LOCAL: u32 = 8192;
 pub const HEAP_STORAGE_LOCAL: u32 = 2048;
+pub const HEAP_SAMPLED_INT_LOCAL: u32 = 512;
+pub const HEAP_STORAGE_INT_LOCAL: u32 = 512;
+
+/// A heap's (`storage`) indices for views of `class` (`[start, end)`): the title's registry's,
+/// given from the bottom, and the executor's own, given from the top.
+pub fn heap_parts(storage: bool, class: rdna::translate::NumClass) -> ((u32, u32), (u32, u32)) {
+    let (start, len) = nabi::class_part(storage, class);
+    let local = match (storage, class) {
+        (false, rdna::translate::NumClass::Float) => HEAP_SAMPLED_LOCAL,
+        (true, rdna::translate::NumClass::Float) => HEAP_STORAGE_LOCAL,
+        (false, _) => HEAP_SAMPLED_INT_LOCAL,
+        (true, _) => HEAP_STORAGE_INT_LOCAL,
+    };
+    ((start.max(1), start + len - local), (start + len - local, start + len))
+}
 pub const HEAP_SAMPLERS_MAX: u32 = 1 << 11;
 /// Push-constant bytes every pipeline layout declares.
 pub const PUSH_BYTES: u32 = 128;

@@ -2532,6 +2532,33 @@ pub fn image(tr: &mut T, ins: &Inst) -> R<()> {
     // (word 3 bits 28-31) is 3D (10), else its 2D one; `ImageDim::CubeOr2D`: the
     // cube variable when it is a cube (11).
     if let Some(&(ri, _)) = tr.plan.inst_res.get(&ins.pc) {
+        // (`Spec::dyn_classes`: the variable of the class its view's heap index names, the
+        // float one, else the signed or the unsigned one.)
+        if let Some(v) = tr.image_dyn.get(&ri).copied() {
+            let (int, uns) = super::native::dyn_class(tr, v[0].var, v[0].storage)?;
+            let (merge, fb, ib) = (tr.b.id(), tr.b.id(), tr.b.id());
+            ok(tr.b.selection_merge(merge, spirv::SelectionControl::NONE))?;
+            ok(tr.b.branch_conditional(int, ib, fb, []))?;
+            e(tr.b.begin_block(Some(fb)))?;
+            image_with(tr, ins)?;
+            ok(tr.b.branch(merge))?;
+            e(tr.b.begin_block(Some(ib)))?;
+            let (m2, sb, ub) = (tr.b.id(), tr.b.id(), tr.b.id());
+            ok(tr.b.selection_merge(m2, spirv::SelectionControl::NONE))?;
+            ok(tr.b.branch_conditional(uns, ub, sb, []))?;
+            for (blk, res) in [(sb, v[1]), (ub, v[2])] {
+                e(tr.b.begin_block(Some(blk)))?;
+                tr.images.insert(ri, res);
+                let r = image_with(tr, ins);
+                tr.images.insert(ri, v[0]);
+                r?;
+                ok(tr.b.branch(m2))?;
+            }
+            e(tr.b.begin_block(Some(m2)))?;
+            ok(tr.b.branch(merge))?;
+            e(tr.b.begin_block(Some(merge)))?;
+            return Ok(());
+        }
         if let Some(alt) = tr.image_alts.get(&ri).copied() {
             let main = tr.images[&ri];
             let (u, bt) = (tr.t.u32, tr.t.bool_);
@@ -2909,7 +2936,7 @@ fn grad_lod(tr: &mut T, image: Word, rdim: ImageDim, dx: &[Word], dy: &[Word]) -
 /// relative to the texture's mip 0, floored, 0..14) and their number. The
 /// lanes of a subgroup sampling one bank add one atomic pair.
 #[allow(clippy::too_many_arguments)]
-fn record_lod(tr: &mut T, ins: &Inst, image: Word, simg: Word, coord: Word, rdim: ImageDim, how: LodHow) -> R<()> {
+fn record_lod(tr: &mut T, ins: &Inst, image: Word, simg: Word, (si_ty, sampler): (Word, Word), coord: Word, rdim: ImageDim, how: LodHow) -> R<()> {
     let stats = tr.lod_stats_var;
     if stats.is_none() && !tr.lod_stats_native {
         return Ok(());
@@ -2939,7 +2966,12 @@ fn record_lod(tr: &mut T, ins: &Inst, image: Word, simg: Word, coord: Word, rdim
         let mut how = Some(how);
         return tr.guarded(enabled, &mut |tr| {
             let how = how.take().ok_or_else(|| "record_lod: the guarded count made twice".to_string())?;
-            lod_count(tr, image, simg, coord, rdim, how, info, stats)
+            // (Its own sampled image in the guard's block: a sampled image is used only in the
+            // block that makes it. The one made before the guard was invalid SPIR-V in 423 of the
+            // library's programs, the Khronos validator's only fault there (native-compile,
+            // 2026-12-06); the RTX 4090's driver took it.)
+            let own = e(tr.b.sampled_image(si_ty, None, image, sampler))?;
+            lod_count(tr, image, own, coord, rdim, how, info, stats)
         });
     }
     lod_count(tr, image, simg, coord, rdim, how, info, stats)
@@ -3416,7 +3448,7 @@ fn sample(tr: &mut T, ins: &Inst, name: &str, image: Word, img_ty: Word, si: Opt
             _ if explicit => LodHow::Base,
             _ => LodHow::Implicit(bias),
         };
-        record_lod(tr, ins, image, simg, coord, rdim, how)?;
+        record_lod(tr, ins, image, simg, (si_ty, sampler), coord, rdim, how)?;
     }
     write_result(tr, res)
 }

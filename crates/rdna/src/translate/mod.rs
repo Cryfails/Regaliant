@@ -493,6 +493,11 @@ pub struct Spec {
     /// in the debug binding's slot of the hash ([`outlier_slot`], [`OUTLIER_STRIDE`]): the
     /// hash, a count, the largest magnitude and a sample position.
     pub outlier: Option<(u32, u64)>,
+    /// The native binding model: the images no instruction samples (`native::dynamic_images`)
+    /// typed by their views' heap indices (`native::class_part`), so one form serves any of
+    /// their classes (NATIVE-DESIGN.md 9: it serves a program's integer images while their
+    /// variant is made, as the general form serves the variants' other entries).
+    pub dyn_classes: bool,
 }
 
 /// The guest page table of GPU-resolved chains (`Spec::gpu_loads`,
@@ -658,6 +663,9 @@ impl std::hash::Hash for Spec {
             0x4F55_544Cu32.hash(state);
             t.hash(state);
             tag.hash(state);
+        }
+        if self.dyn_classes {
+            0x4459_4E43u32.hash(state);
         }
     }
 }
@@ -990,6 +998,9 @@ pub(crate) struct T<'a> {
     /// `ImageDim::D3OrD2` resources' 2D variables (`images` holds the 3D
     /// one).
     pub image_alts: HashMap<usize, ImageRes>,
+    /// `Spec::dyn_classes`: an image's float, signed and unsigned variables, the one its view's
+    /// heap index names taken at each access (`images` holds the float one).
+    pub image_dyn: HashMap<usize, [ImageRes; 3]>,
     /// Image tables: resource -> pc of the load that reads its T#, and the
     /// byte offset each such load used (Function variables).
     pub image_tables: HashMap<usize, u32>,
@@ -2785,6 +2796,7 @@ pub(crate) fn translate_mode(code: &[Inst], plan: &Plan, spec: &Spec, native: Op
         buffers: HashMap::default(),
         images: HashMap::default(),
         image_alts: HashMap::default(),
+        image_dyn: HashMap::default(),
         sampler_res: BTreeSet::new(),
         samplers: HashMap::default(),
         compare_sampler_vars: HashMap::default(),
@@ -4614,6 +4626,7 @@ impl Spec {
             gpu_res,
             pt_linear,
             outlier,
+            dyn_classes,
         } = self;
         let flags = [
             *wave64,
@@ -4649,6 +4662,7 @@ impl Spec {
             *marks_held,
             *pt_linear,
             *marks_call,
+            *dyn_classes,
         ];
         let mask: u64 = flags.iter().enumerate().fold(0, |m, (i, &f)| m | (f as u64) << i);
         let opt = |o: Option<String>| o.unwrap_or_else(|| "-".into());
@@ -4911,6 +4925,7 @@ impl Spec {
             gpu_res,
             pt_linear: f(31),
             outlier,
+            dyn_classes: f(33),
         })
     }
 }
@@ -4986,6 +5001,7 @@ mod tests {
         s.gpu_res = 0x55;
         s.pt_linear = b();
         s.outlier = Some((11, 0xabc));
+        s.dyn_classes = b();
         let w = s.to_words();
         assert_eq!(Spec::from_words(&w).as_ref(), Some(&s), "{w}");
         // The defaults too, and every flag on in turn (the mask's bits stay apart).
@@ -5076,6 +5092,7 @@ mod tests {
             gpu_res: 0,
             pt_linear: false,
             outlier: None,
+            dyn_classes: false,
         }
     }
 

@@ -2142,6 +2142,31 @@ fn batch_later() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_BATCH_LATER").ok().as_deref() != Some("0"))
 }
 
+/// A command's general form's classes (`general_classes`), and where integer classes remain only
+/// on images its program never samples (`Prog::dyn_images`), those images' entries made float and
+/// `DYN_FORM` added: its dynamic form, prepared beside the general form, serves them while the
+/// variant is made (NATIVE-DESIGN.md 9; the compute variants play met with integer classes were
+/// 267 of 3,321, 263 of them on such images, 2026-12-06).
+pub(super) fn general_of(prog: &Prog, classes: &[(usize, rdna::translate::NumClass)]) -> Vec<(usize, rdna::translate::NumClass)> {
+    use rdna::translate::NumClass::Float;
+    let mut g = general_classes(classes);
+    let dynamic = |r: usize| r < 64 && prog.dyn_images >> r & 1 != 0;
+    if prog.dyn_images == 0 || !g.iter().any(|&(_, c)| c != Float) || !g.iter().all(|&(r, c)| c == Float || dynamic(r)) {
+        return g;
+    }
+    for e in g.iter_mut().filter(|e| dynamic(e.0)) {
+        e.1 = Float;
+    }
+    g.push((DYN_FORM, rdna::translate::NumClass::Uint));
+    g
+}
+
+/// The image classes' entry of a program's dynamic form (`general_of`, `apply_classes`:
+/// `Spec::dyn_classes`). Not a resource, as `LOD_OFF` (`prep`'s lines: `65534.u`).
+pub(super) const DYN_FORM: usize = 0xFFFE;
+/// `class_key`'s part for `DYN_FORM`.
+const DYN_FORM_KEY: u64 = 0xD1B5_4A32_D192_ED03;
+
 /// A command's classes without its variant's entries (`LOD_OFF`, `FMT_TAG`): its general form's.
 pub(super) fn general_classes(classes: &[(usize, rdna::translate::NumClass)]) -> Vec<(usize, rdna::translate::NumClass)> {
     classes.iter().copied().filter(|&(r, _)| r != LOD_OFF && r & FMT_TAG == 0).collect()
@@ -4932,6 +4957,9 @@ pub(super) fn class_key(classes: &[(usize, rdna::translate::NumClass)]) -> u64 {
         if r == LOD_OFF {
             return a ^ LOD_OFF_KEY;
         }
+        if r == DYN_FORM {
+            return a ^ DYN_FORM_KEY;
+        }
         if r & FMT_TAG != 0 {
             return a ^ mix64(r as u64);
         }
@@ -5010,6 +5038,10 @@ fn apply_classes(spec: &mut rdna::translate::Spec, classes: &[(usize, rdna::tran
     for &(r, c) in classes {
         if r == LOD_OFF {
             spec.lod_stats = false;
+            continue;
+        }
+        if r == DYN_FORM {
+            spec.dyn_classes = true;
             continue;
         }
         if r & FMT_TAG != 0 {
@@ -10048,8 +10080,8 @@ impl Run {
                     let spec = self.pipe_spec(d, &classes, batched);
                     // (Step 2: the program's general form started first, its variant after it in the
                     // background, `general_on`.)
-                    let gclasses = general_classes(&classes);
-                    let general = (general_on() && gclasses.len() < classes.len()).then(|| ((pkey.0, pkey.1, pkey.2, pkey.3, class_key(&gclasses), batched), self.pipe_spec(d, &gclasses, batched)));
+                    let gclasses = general_of(d.prog, &classes);
+                    let general = (general_on() && gclasses != classes).then(|| ((pkey.0, pkey.1, pkey.2, pkey.3, class_key(&gclasses), batched), self.pipe_spec(d, &gclasses, batched)));
                     if self.prebuild.is_none() {
                         self.prebuild = Some(Prebuild::start(self.ex.pipe_factory()));
                     }
@@ -14257,8 +14289,8 @@ impl Run {
                             let key = (pkey.0, pkey.1, pkey.2, pkey.3, pkey.4, batched);
                             // (Step 2: the general form at the queued work's pace, its variant in the
                             // background, `general_on`.)
-                            let gclasses = general_classes(&classes);
-                            if general_on() && gclasses.len() < classes.len() {
+                            let gclasses = general_of(d.prog, &classes);
+                            if general_on() && gclasses != classes {
                                 let gkey = (pkey.0, pkey.1, pkey.2, pkey.3, class_key(&gclasses), batched);
                                 let gk = PreKey::Cs(gkey);
                                 if !self.pipes.contains_key(&gkey) && !claimed.contains(&gk) && mine.insert(gk) {
@@ -14377,8 +14409,8 @@ impl Run {
         if !general_on() {
             return None;
         }
-        let (gv, gp) = (general_classes(vclasses), general_classes(pclasses));
-        if gv.len() == vclasses.len() && gp.len() == pclasses.len() {
+        let (gv, gp) = (general_of(d.vs.0, vclasses), d.ps.as_ref().map_or_else(|| general_classes(pclasses), |x| general_of(x.0, pclasses)));
+        if gv == vclasses && gp == pclasses {
             return None;
         }
         let p = &d.plan;
@@ -15106,8 +15138,8 @@ impl Run {
         // general form used meanwhile (made here at its miss if new), the variant begun in the
         // background if no one began it, and taken at a later dispatch once done.)
         if general_on() && !self.pipes.contains_key(&key) {
-            let gclasses = general_classes(&classes);
-            if gclasses.len() < classes.len() {
+            let gclasses = general_of(d.prog, &classes);
+            if gclasses != classes {
                 let k = PreKey::Cs(key);
                 let done = self.prebuild.as_ref().is_some_and(|p| p.done.0.lock().contains_key(&k));
                 if !done {

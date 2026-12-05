@@ -58,6 +58,48 @@ fn main() {
         println!("no program {h:016x}");
         return;
     }
+    // `native-survey <game> --unsampled`: by kind, the programs with images no instruction samples
+    // (no image_sample, image_gather4 or image_get_lod), which a view's class could reach at run
+    // time (NATIVE-DESIGN.md 9).
+    if std::env::args().any(|a| a == "--unsampled") {
+        let mut seen = std::collections::HashSet::new();
+        let mut n: std::collections::BTreeMap<String, [u64; 6]> = Default::default();
+        for b in &bundles {
+            for p in &b.programs {
+                let Some(o) = native::shaderlib::Object::parse(&p.object) else { continue };
+                let start = o.program_offset().unwrap_or(0) as usize / 4;
+                let code = p.code.get(start..).unwrap_or(&[]);
+                let Ok(insts) = rdna::decode_program(code) else { continue };
+                let end = insts.last().map(|l| (l.pc / 4 + l.len as u32) as usize).unwrap_or(0).min(code.len());
+                if !seen.insert((native::shaderlib::hash_words(&code[..end]), o.kind().name())) {
+                    continue;
+                }
+                let plan = rdna::analysis::analyze(&insts, o.user_sgprs(), o.kind().user_base());
+                let mut sampled = std::collections::HashSet::new();
+                for i in &insts {
+                    let nm = i.name().unwrap_or("");
+                    if nm.starts_with("image_sample") || nm.starts_with("image_gather") || nm == "image_get_lod" {
+                        if let Some(&(ri, _)) = plan.inst_res.get(&i.pc) {
+                            sampled.insert(ri);
+                        }
+                    }
+                }
+                let imgs: Vec<usize> = plan.resources.iter().enumerate().filter(|(_, r)| r.kind == rdna::analysis::ResKind::Image).map(|(i, _)| i).collect();
+                let un: Vec<usize> = imgs.iter().copied().filter(|i| !sampled.contains(i)).collect();
+                let e = n.entry(o.kind().name()).or_default();
+                e[0] += 1;
+                e[1] += !imgs.is_empty() as u64;
+                e[2] += !un.is_empty() as u64;
+                e[3] += un.len() as u64;
+                e[4] += un.iter().filter(|&&i| plan.resources[i].written).count() as u64;
+                e[5] += (imgs.len() - un.len()) as u64;
+            }
+        }
+        for (k, v) in n {
+            println!("{k}: {} programs, {} with images, {} with unsampled images ({} such images, {} of them written; {} sampled images)", v[0], v[1], v[2], v[3], v[4], v[5]);
+        }
+        return;
+    }
     let read_s = t0.elapsed().as_secs_f64();
     let s = native::survey::survey_library(&bundles, bad);
     let text = native::survey::report(&s);

@@ -209,6 +209,7 @@ pub fn native_spec_plain(stage: Stage) -> Spec {
         gpu_res: 0,
         pt_linear: false,
         outlier: None,
+        dyn_classes: false,
     }
 }
 

@@ -3,7 +3,8 @@
 //! native binding model (N3 v0) and validates each module with the Khronos
 //! validator (Vulkan 1.2). The summary is printed and written with the
 //! failures to local-data/native/ (the game's facts stay in local-data);
-//! `--write` also keeps the modules there.
+//! `--write` also keeps the modules there. `--dyn`: the dynamic forms (`Spec::dyn_classes`) of
+//! the programs with images they never sample, the others counted as not compiled.
 
 use native::shaderlib;
 use std::collections::{BTreeMap, HashSet};
@@ -36,11 +37,13 @@ fn main() {
     let cwd = std::env::current_dir().expect("current directory");
     let mut args = std::env::args().skip(1);
     let (mut threads, mut write, mut only, mut root) = (6usize, None::<std::path::PathBuf>, None::<String>, None::<std::path::PathBuf>);
+    let mut dynamic = false;
     while let Some(a) = args.next() {
         match a.as_str() {
             "--threads" => threads = args.next().and_then(|v| v.parse().ok()).unwrap_or(6).max(1),
             "--write" => write = args.next().map(std::path::PathBuf::from),
             "--only" => only = args.next(),
+            "--dyn" => dynamic = true,
             // (Read below, with its hash.)
             "--inspect" | "--probe" => {
                 args.next();
@@ -141,7 +144,16 @@ fn main() {
                     let h = program_hash(&o, p);
                     let kind = o.kind().name();
                     let key = (origin.to_string(), kind.clone());
-                    let res = native::compile::prepare(p).and_then(|pp| native::compile::compile(&pp));
+                    let res = native::compile::prepare(p).and_then(|mut pp| {
+                        if dynamic {
+                            let lay = rdna::translate::native::layout(&pp.insts, &pp.plan, &pp.spec)?;
+                            if rdna::translate::native::dynamic_images(&pp.insts, &pp.plan, &lay) == 0 {
+                                return Err("not part of the native dynamic forms (no image it never samples)".into());
+                            }
+                            pp.spec.dyn_classes = true;
+                        }
+                        native::compile::compile(&pp)
+                    });
                     match res {
                         Err(e) => {
                             let short: String = e.chars().take(70).collect();

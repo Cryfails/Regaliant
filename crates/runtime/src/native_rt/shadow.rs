@@ -254,10 +254,11 @@ struct IdRegistry {
     /// The walk's flips so far, for the views' ages.
     flip: u64,
     /// Heap indices given back by views not named for `view_age` flips: sampled, storage, and
-    /// storage mips views' runs of `MIP_VIEWS`.
-    free_sampled: Vec<u32>,
-    free_storage: Vec<u32>,
-    free_storage_mips: Vec<u32>,
+    /// storage mips views' runs of `MIP_VIEWS`, by class (`class_slot`: each class has its part of
+    /// the heap, `gpu::heap_parts`).
+    free_sampled: [Vec<u32>; 3],
+    free_storage: [Vec<u32>; 3],
+    free_storage_mips: [Vec<u32>; 3],
     /// No other scan for old views before this flip (the last gave too few back), the views given
     /// back so far and the scans.
     scan_after: u64,
@@ -278,8 +279,8 @@ struct IdRegistry {
     /// Heap indices: the next free one of the sampled and storage views and
     /// of the samplers (0 is no image), and the assignments not yet handed
     /// to the verify executor (index, T#, view; index, S#, compare).
-    next_sampled: u32,
-    next_storage: u32,
+    /// (The views' next by heap, storage second, and class.)
+    next_view: [[u32; 3]; 2],
     next_sampler: u32,
     new_views: Vec<(u32, [u32; 8], View)>,
     new_samplers: Vec<(u32, [u32; 4], bool)>,
@@ -288,28 +289,26 @@ impl IdRegistry {
     /// A heap index for a new view: one given back first, else the next never given (storage mips
     /// views take `MIP_VIEWS` in a row). None when the heap's part is full.
     fn take_index(&mut self, view: View) -> Option<u32> {
-        if view.storage {
-            let n = if view.mips { rdna::translate::MIP_VIEWS } else { 1 };
-            if let Some(i) = if view.mips { self.free_storage_mips.pop() } else { self.free_storage.pop() } {
-                return Some(i);
-            }
-            let i = self.next_storage.max(1);
-            if i + n > ::native::gpu::HEAP_STORAGE_MAX - ::native::gpu::HEAP_STORAGE_LOCAL {
-                return None;
-            }
-            self.next_storage = i + n;
-            Some(i)
+        let c = class_slot(view.class);
+        let n = if view.storage && view.mips { rdna::translate::MIP_VIEWS } else { 1 };
+        let free = if !view.storage {
+            &mut self.free_sampled[c]
+        } else if view.mips {
+            &mut self.free_storage_mips[c]
         } else {
-            if let Some(i) = self.free_sampled.pop() {
-                return Some(i);
-            }
-            let i = self.next_sampled.max(1);
-            if i >= ::native::gpu::HEAP_SAMPLED_MAX - ::native::gpu::HEAP_SAMPLED_LOCAL {
-                return None;
-            }
-            self.next_sampled = i + 1;
-            Some(i)
+            &mut self.free_storage[c]
+        };
+        if let Some(i) = free.pop() {
+            return Some(i);
         }
+        let ((start, end), _) = ::native::gpu::heap_parts(view.storage, view.class);
+        let next = &mut self.next_view[view.storage as usize][c];
+        let i = (*next).max(start);
+        if i + n > end {
+            return None;
+        }
+        *next = i + n;
+        Some(i)
     }
 
     /// The heap full: the views no record has named for `view_age` flips give their indices back,
@@ -331,12 +330,13 @@ impl IdRegistry {
             if last.saturating_add(age) > flip {
                 return true;
             }
+            let c = class_slot(v.class);
             if !v.storage {
-                fs.push(i);
+                fs[c].push(i);
             } else if v.mips {
-                fsm.push(i);
+                fsm[c].push(i);
             } else {
-                fst.push(i);
+                fst[c].push(i);
             }
             n += 1;
             false
@@ -351,6 +351,15 @@ impl IdRegistry {
             crate::info!("native shadow: the view heap full at walk flip {flip}: {n} views not named for {age} flips gave their indices back ({} in all over {} scans; {} views kept)", self.recycled, self.scans, self.images.len());
         }
         n > 0
+    }
+}
+
+/// A class's slot in the registry's arrays by class (float, signed, unsigned).
+pub(super) fn class_slot(c: rdna::translate::NumClass) -> usize {
+    match c {
+        rdna::translate::NumClass::Float => 0,
+        rdna::translate::NumClass::Sint => 1,
+        rdna::translate::NumClass::Uint => 2,
     }
 }
 
@@ -480,6 +489,9 @@ pub(super) struct Prog {
     /// once: `exec::variant_entries` asked the spec's resources for every draw's typed buffers
     /// (~0.9% of the executor's thread at the level load, run -221505).
     pub(super) fmt_rt: u64,
+    /// Its images its dynamic form types by their views' indices (resources below 64,
+    /// `rdna::translate::native::dynamic_images`), found once (`exec::general_of`).
+    pub(super) dyn_images: u64,
 }
 
 #[derive(Default)]
@@ -1256,7 +1268,8 @@ pub(super) fn make_prog(kind: u8, user_sgprs: u16, words: &[u32]) -> Result<(Pro
     let (mrt, writes) = (super::draws::mrt_mask(&insts), plan.resources.iter().any(|r| r.written));
     let id = prog_id(hash, kind, user_sgprs);
     let fmt_rt = spec.resources.iter().take(64).enumerate().fold(0u64, |m, (i, r)| if matches!(r, rdna::translate::ResSpec::Buffer { format, .. } if *format == rdna::translate::FORMAT_RT) { m | 1 << i } else { m });
-    Ok((Prog { hash, id, insts, plan, spec, layout, mrt, writes, fmt_rt }, end))
+    let dyn_images = rdna::translate::native::dynamic_images(&insts, &plan, &layout);
+    Ok((Prog { hash, id, insts, plan, spec, layout, mrt, writes, fmt_rt, dyn_images }, end))
 }
 
 /// The program at `addr` for this stage, decoded and laid out once.

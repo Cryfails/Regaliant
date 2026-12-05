@@ -7,7 +7,7 @@ use ash::vk;
 
 use super::derive::{DerivedRun, Index, ProgramShape, card};
 use super::part::Refusal;
-use super::plan::{LoweredStage, PtrRef};
+use super::plan::{LoweredStage, PtrRef, SgprIface};
 use super::record::{NotOwned, ROOT_SLOTS, RootSlot, StateRun, View};
 use super::shaders::GraphicsShaders;
 use crate::gpu::forward::PacketWord;
@@ -42,9 +42,10 @@ pub trait ProgramSource {
 pub struct StagePlan<'a> {
     pub code_hash: u64,
     pub dwords: u16,
-    /// Byte offset in the two-dword push constant range, 0 for VS, 4 for FS.
-    pub sgpr_pc: u8,
-    /// Binding for the whole storage ring in the program's push set.
+    /// A push stage: its byte offset in the two-dword push constant range, 0 for VS, 4 for FS. A
+    /// uniform stage: its own range of the ring, no push constant.
+    pub iface: SgprIface,
+    /// Binding of the stage's SGPR block in the program's push set.
     pub sgpr_binding: u32,
     pub words: &'a [SgprWord],
     pub resources: &'a [ResourceRead],
@@ -292,10 +293,11 @@ pub(super) fn lower_stage(
     stage: StagePlan<'_>,
     resolver: &impl ResourceResolver,
     words: &mut [u32],
+    block: SgprBlock,
     descs: &mut Descriptors,
     limit: usize,
 ) -> Result<(), NotOwned> {
-    descs.push(Descriptor::Sgpr(stage.sgpr_binding, SgprBlock::STORAGE), limit)?;
+    descs.push(Descriptor::Sgpr(stage.sgpr_binding, block), limit)?;
     for &SgprWord { src, dst } in stage.words {
         *words
             .get_mut(usize::from(dst))

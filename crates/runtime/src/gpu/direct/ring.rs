@@ -65,6 +65,13 @@ impl Cursor {
     }
 }
 
+/// A walk's SGPR bytes in the ring. A uniform block's descriptor covers whole `uvec4`s: its range is
+/// the block's bytes rounded up to 16, so the reservation covers that range, also at the ring's end
+/// (a block that fits unrounded but not rounded is not owned).
+fn reserve_sgpr(cursor: &mut Cursor, bytes: usize, align: usize) -> Option<usize> {
+    cursor.reserve_aligned(bytes.next_multiple_of(16), align)
+}
+
 /// The offset alignment of a uniform block in the ring, the way the old fill computes it
 /// (`exec.rs` `ubo_align`): the larger of the two minimum offset alignments and 16.
 pub(super) fn ubo_align(min_uniform: u64, min_storage: u64) -> usize {
@@ -205,8 +212,7 @@ impl Upload for RecorderUpload<'_> {
         let mut sgpr_cursor = self.sgpr_cursor;
         let mut indirect_cursor = self.indirect_cursor;
         let sgpr_bytes = std::mem::size_of_val(sgpr);
-        let sgpr_base = sgpr_cursor
-            .reserve_aligned(sgpr_bytes, self.sgpr_align)
+        let sgpr_base = reserve_sgpr(&mut sgpr_cursor, sgpr_bytes, self.sgpr_align)
             .ok_or(NotOwned::reason("sgpr_ring_full"))?;
         let mut uploaded = Uploaded {
             sgpr: self.sgpr.buffer,
@@ -263,6 +269,24 @@ mod tests {
         assert_eq!(cursor.reserve(8), None);
         assert_eq!(cursor.reserve(4), Some(RING_BYTES - 4));
         assert_eq!(cursor.reserve(4), None);
+    }
+
+    #[test]
+    fn the_reservation_covers_the_rounded_range_also_at_the_rings_end() {
+        // 98 dwords are 392 bytes, a 400 byte uniform range.
+        let mut cursor = Cursor { next: RING_BYTES - 396 };
+        assert_eq!(reserve_sgpr(&mut cursor, 392, 4), None, "400 bytes do not fit in 396");
+        assert_eq!(cursor.next, RING_BYTES - 396, "a refusal moves nothing");
+        let mut cursor = Cursor { next: RING_BYTES - 400 };
+        assert_eq!(reserve_sgpr(&mut cursor, 392, 4), Some(RING_BYTES - 400));
+        assert_eq!(cursor.next, RING_BYTES, "the whole range is taken");
+        // The next block starts after the range, not after the 392 bytes.
+        let mut cursor = Cursor::default();
+        assert_eq!(reserve_sgpr(&mut cursor, 392, 64), Some(0));
+        assert_eq!(reserve_sgpr(&mut cursor, 8, 64), Some(448));
+        // Whole uvec4s only: 40 bytes reserve 48.
+        let mut cursor = Cursor::default();
+        assert_eq!((reserve_sgpr(&mut cursor, 40, 16), cursor.next), (Some(0), 48));
     }
 
     #[test]

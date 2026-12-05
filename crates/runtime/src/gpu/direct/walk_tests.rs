@@ -55,19 +55,22 @@ const WINDOW: Window = Window {
     flip: 25,
     priced: false,
     max_push: 32,
+    ubo_align: 64,
 };
 
 #[derive(Clone, Copy)]
 struct Store {
     reads_draw_index: bool,
+    /// The program's blocks are uniform (`SgprIface::Uniform`, 42 dwords: 176 bytes of range).
+    uniform: bool,
 }
 
 impl ProgramSource for Store {
     fn lookup(&self, key: ProgramShape) -> Option<Program<'_>> {
         let vertex = StagePlan {
             code_hash: 0x1000,
-            dwords: 40,
-            sgpr_pc: 0,
+            dwords: if self.uniform { 42 } else { 40 },
+            iface: if self.uniform { super::plan::SgprIface::Uniform } else { super::plan::SgprIface::Push { pc: 0 } },
             sgpr_binding: 0,
             words: &[SgprWord {
                 dst: 0,
@@ -102,6 +105,7 @@ impl ProgramSource for Store {
 
 const STORE: Store = Store {
     reads_draw_index: false,
+    uniform: false,
 };
 struct Resources;
 
@@ -220,6 +224,8 @@ struct VecSink {
     descriptors: usize,
     bias: Option<[u32; 3]>,
     bias_enabled: bool,
+    /// The SGPR block of the last descriptors call.
+    last_block: Option<SgprBlock>,
 }
 
 impl VecSink {
@@ -233,6 +239,7 @@ impl VecSink {
             descriptors: 0,
             bias: None,
             bias_enabled: false,
+            last_block: None,
         }
     }
     fn push(&mut self, op: Op) {
@@ -276,6 +283,7 @@ impl Sink for VecSink {
         assert_eq!(layout.as_raw(), 101);
         assert_eq!(uploaded.sgpr.as_raw(), 3);
         assert!(matches!(descriptors, [Descriptor::Sgpr(0, _), Descriptor::Buffer(1, _)]));
+        if let Descriptor::Sgpr(_, block) = descriptors[0] { self.last_block = Some(block); }
         self.descriptors += descriptors.len();
         if let Some(hold) = &self.hold {
             hold.borrow_mut().issue(OWNER, Capacity([0, 0, descriptors.len(), 0, 0])).unwrap();
@@ -502,6 +510,33 @@ fn t5_same_material_run_bias_matches_fresh_mid_run_binding() {
     emitter.close(&mut continued, &mut price);
     emitter.close(&mut continued, &mut price);
     assert_eq!(continued.ops.iter().filter(|op| **op == Op::Invalidate).count(), 1);
+}
+
+#[test]
+fn a_uniform_program_gets_aligned_padded_blocks_and_no_push_constants() {
+    let mut fixture = Fixture::new(4);
+    next_run(&mut fixture, 2, false);
+    let mut recorder = Recorder::new(200);
+    let store = Store { reads_draw_index: false, uniform: true };
+    let ready = prepare(&fixture.walk(), &resolved_defaults(), WINDOW, Mode::Expanded, CAPS, &store,
+        &Resources, &recorder.sink, &mut recorder.scratch, &mut recorder.upload, &mut Price::new(false), &mut None).unwrap();
+    // 42 dwords take 44 words (a whole uvec4s range), and the second run starts on the 64 byte alignment (16 words).
+    assert_eq!(recorder.scratch.sgpr.len(), 48 + 44);
+    let [first, later] = recorder.scratch.prepared.as_slice() else { panic!() };
+    let draw = Draw::Expanded(6, 2, 0, -5, 0x20011);
+    let mut sink = VecSink::new();
+    let mut emitter = PartEmitter::new(CAPS);
+    let mut price = C2Price::new(false);
+    emitter.issue(&mut sink, 0, &ready.state, first, ready.uploaded, draw, &mut price);
+    assert_eq!(sink.last_block, Some(SgprBlock { uniform: true, offset: 0, range: 176 }));
+    emitter.issue(&mut sink, 1, &ready.state, later, ready.uploaded, draw, &mut price);
+    assert_eq!(sink.last_block, Some(SgprBlock { uniform: true, offset: 48 * 4, range: 176 }));
+    assert!(!sink.ops.iter().any(|op| matches!(op, Op::Push(_))), "no push constants for a uniform pair");
+    // The push program is as before: a block right after the last and the whole ring.
+    let mut push_recorder = Recorder::new(200);
+    prepare(&fixture.walk(), &resolved_defaults(), WINDOW, Mode::Expanded, CAPS, &STORE,
+        &Resources, &push_recorder.sink, &mut push_recorder.scratch, &mut push_recorder.upload, &mut Price::new(false), &mut None).unwrap();
+    assert_eq!(push_recorder.scratch.sgpr.len(), 80);
 }
 
 #[test]

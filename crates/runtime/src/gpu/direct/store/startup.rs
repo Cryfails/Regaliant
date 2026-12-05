@@ -281,6 +281,8 @@ impl NativeStore {
             store.programs.len(), elapsed.as_micros(), elapsed.as_secs_f64());
         let stage_rows = store.programs.values().map(|pair| pair.vs_recipe.count.max(pair.ps_recipe.map_or(0, |r| r.count))).max().unwrap_or(0);
         crate::info!("A7 STORE_PLAN_CAP rows={}/{MAX_ARENA_ROWS} stage_rows={stage_rows}/{}", store.recipes.len(), recipe::MAX_ROWS);
+        // The SGPR witness's switch is read here once, at store load (it is off unless asked).
+        let _ = super::super::sgpr_witness::enabled();
         let lowered = store.lowered.iter().filter(|result| result.is_ok()).count();
         crate::info!("A7 STORE_LOWERED ok={lowered} refused={}", store.lowered.len() - lowered);
         for row in lower_refused_rows(store.handles.iter().zip(&store.lowered).zip(&store.lower_stages)
@@ -490,6 +492,15 @@ impl NativeStore {
     /// The lowered recipes of a loaded handle: its refusal by name, or None for no such handle.
     pub(in crate::gpu::native_pass) fn lowered(&self, handle: u16) -> Option<Result<&Lowered, Refusal>> {
         self.lowered.get(usize::from(handle)).map(|result| result.as_ref().map_err(|refusal| *refusal))
+    }
+
+    /// Every lowered stage of the loaded handles with its program id and "vs" or "fs", for the SGPR
+    /// witness (`sgpr_witness`), a measuring tool. A refused handle has none.
+    pub(in crate::gpu) fn lowered_stages(&self) -> impl Iterator<Item = (u64, &'static str, &plan::LoweredStage)> + '_ {
+        self.handles.iter().zip(&self.lowered).filter_map(|(&id, result)| result.as_ref().ok().map(|lowered| (id, lowered)))
+            .flat_map(|(id, lowered)| {
+                std::iter::once((id, "vs", &lowered.vertex)).chain(lowered.pixel.as_ref().map(|(stage, _)| (id, "fs", stage)))
+            })
     }
 
     pub(in crate::gpu::native_pass) fn resource_plan(&self, handle: u16) -> Option<SavedPlan<'_>> {

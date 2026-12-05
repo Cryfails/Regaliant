@@ -3,6 +3,8 @@
 use ash::vk;
 
 use super::bindings::*;
+#[cfg(test)]
+use super::plan::SgprIface;
 use super::counts::{C2Phase, C2Price};
 #[cfg(test)]
 use super::counts::*;
@@ -418,7 +420,7 @@ pub struct Scratch {
     runs: Box<[DerivedRun]>,
     members: Box<[DerivedMember]>,
     pub(super) prepared: Vec<PreparedRun>,
-    sgpr: Vec<u32>,
+    pub(super) sgpr: Vec<u32>,
 }
 
 #[cfg(test)]
@@ -439,6 +441,8 @@ pub struct Window {
     pub flip: u64,
     pub priced: bool,
     pub max_push: usize,
+    /// The ring's alignment of a uniform block, in bytes (`ring::ubo_align`).
+    pub ubo_align: u32,
 }
 
 #[cfg(test)]
@@ -551,7 +555,7 @@ pub(super) fn prepare(
             program
         };
         let prepared = price.phase(BINDINGS, || {
-            prepare_run(input, run, program, resolver, &mut scratch.sgpr, window.max_push)
+            prepare_run(input, run, program, resolver, &mut scratch.sgpr, window.max_push, window.ubo_align)
         })?;
         scratch.prepared.push(prepared);
     }
@@ -603,6 +607,7 @@ fn prepare_run(
     resolver: &impl ResourceResolver,
     sgpr: &mut Vec<u32>,
     max_push: usize,
+    ubo_align: u32,
 ) -> Result<PreparedRun, NotOwned> {
     let info = resolver
         .index(run.index)
@@ -623,13 +628,29 @@ fn prepare_run(
     };
     let mut descriptors = Descriptors::new();
     let mut relative_bases = [0; 2];
+    // The pair has one pipeline layout: its stages share an interface.
+    let uniform = program.plan.vertex.iface.is_uniform();
+    if program.plan.pixel.is_some_and(|pixel| pixel.iface.is_uniform() != uniform) {
+        return Err(NotOwned::reason("program_sgpr_layout"));
+    }
     for (i, stage) in [Some(program.plan.vertex), program.plan.pixel].into_iter().enumerate() {
         let Some(stage) = stage else { continue };
-        if usize::from(stage.sgpr_pc) != i * 4 || u32::from(stage.dwords) < rdna::translate::SGPR_DATA_USER {
+        if u32::from(stage.dwords) < rdna::translate::SGPR_DATA_USER
+            || matches!(stage.iface, SgprIface::Push { pc } if usize::from(pc) != i * 4)
+        {
             return Err(NotOwned::reason("program_sgpr_layout"));
         }
-        let start = sgpr.len();
-        let end = start + usize::from(stage.dwords);
+        // A uniform block starts on the ubo alignment and takes whole uvec4s, so its range ends
+        // inside the words the walk reserves; a push block follows the last.
+        let dwords = usize::from(stage.dwords);
+        let (start, end, block) = match stage.iface {
+            SgprIface::Push { .. } => (sgpr.len(), sgpr.len() + dwords, SgprBlock::STORAGE),
+            SgprIface::Uniform => {
+                let start = sgpr.len().next_multiple_of((ubo_align as usize / 4).max(4));
+                let block = SgprBlock { uniform: true, offset: start as u32 * 4, range: (stage.dwords as u32 * 4).next_multiple_of(16) };
+                (start, start + dwords.next_multiple_of(4), block)
+            }
+        };
         if end > RING_BYTES / 4 {
             return Err(NotOwned::reason("sgpr_walk_capacity"));
         }
@@ -639,13 +660,14 @@ fn prepare_run(
             run,
             stage,
             resolver,
-            &mut sgpr[start..end],
+            &mut sgpr[start..start + dwords],
+            block,
             &mut descriptors,
             max_push,
         )?;
         relative_bases[i] = start as u32;
     }
-    Ok(PreparedRun::new(program.shaders, program.pipeline_layout, descriptors, relative_bases, true, index))
+    Ok(PreparedRun::new(program.shaders, program.pipeline_layout, descriptors, relative_bases, !uniform, index))
 }
 
 #[cfg(test)]
@@ -697,7 +719,7 @@ impl<'a, S: Sink> WalkEmitter<'a, S> {
                 push[1] = 0;
             }
             self.sink.descriptors(run.layout, run.descriptors.items(), uploaded);
-            self.sink.push_bases(run.layout, push);
+            if run.push { self.sink.push_bases(run.layout, push); }
             counts.push_desc += 1;
             self.binding_key = Some(key);
         }
@@ -787,7 +809,7 @@ mod part_tests {
         fill_mode_non_solid: true,
         wide_lines: true,
     };
-    const WINDOW: Window = Window { flip: 25, priced: false, max_push: 32 };
+    const WINDOW: Window = Window { flip: 25, priced: false, max_push: 32, ubo_align: 64 };
     const CBS: [u64; 2] = [0x71, 0x72];
     const ID: Identity = Identity { batch: 1, command_buffer: 0x71, rendering: 3, target: 4 };
     const TAG: Tag = Tag { slot: 2, serial: 9, recording: 12 };
@@ -804,7 +826,7 @@ mod part_tests {
             let vertex = StagePlan {
                 code_hash: 0x1000,
                 dwords: 40,
-                sgpr_pc: 0,
+                iface: SgprIface::Push { pc: 0 },
                 sgpr_binding: 0,
                 words: &[SgprWord { dst: 0, src: Word::Slot { bit: 1, byte: 0 } }],
                 resources: &[ResourceRead {

@@ -19,6 +19,7 @@ use ash::vk;
 use parking_lot::Mutex;
 
 use super::super::{DEVICE_LOST, Exec, PENDING, wait_released};
+use crate::gpu::native_pass::rres_slot::{PassBytes, SlotRefusal};
 use crate::gpu::vk::ctx;
 
 /// Bytes of one pool's arena (about 35 draws x (index + 3 VS buffers) at about 230 KB).
@@ -368,18 +369,15 @@ impl Drop for ArenaPass {
     }
 }
 
-// The 12-line `PassBytes` impl lands after M1 merges (the trait is M1's, in native_pass/rres_slot.rs):
-//
-// impl crate::gpu::native_pass::rres_slot::PassBytes for ArenaPass {
-//     fn reserve(&mut self, len: u64, align: u64) -> Result<(u64, &mut [u8]), SlotRefusal> {
-//         ArenaPass::reserve(self, len, align).map_err(SlotRefusal)
-//     }
-//     fn bytes(&self, offset: u64, len: u64) -> Option<&[u8]> { ArenaPass::bytes(self, offset, len) }
-//     fn buffer(&self) -> vk::Buffer { ArenaPass::buffer(self) }
-//     fn storage_align(&self) -> u64 { ArenaPass::storage_align(self) }
-//     fn max_storage_range(&self) -> u64 { ArenaPass::max_storage_range(self) }
-// }
-// (with `use crate::gpu::native_pass::rres_slot::SlotRefusal;`)
+impl PassBytes for ArenaPass {
+    fn reserve(&mut self, len: u64, align: u64) -> Result<(u64, &mut [u8]), SlotRefusal> {
+        ArenaPass::reserve(self, len, align).map_err(SlotRefusal)
+    }
+    fn bytes(&self, offset: u64, len: u64) -> Option<&[u8]> { ArenaPass::bytes(self, offset, len) }
+    fn buffer(&self) -> vk::Buffer { ArenaPass::buffer(self) }
+    fn storage_align(&self) -> u64 { ArenaPass::storage_align(self) }
+    fn max_storage_range(&self) -> u64 { ArenaPass::max_storage_range(self) }
+}
 
 #[cfg(test)]
 mod tests {

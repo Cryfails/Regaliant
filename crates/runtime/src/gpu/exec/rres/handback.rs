@@ -235,7 +235,11 @@ impl std::fmt::Display for HandbackRefusal {
 
 impl From<BackingRefusal> for HandbackRefusal {
     fn from(why: BackingRefusal) -> Self {
-        Self::Backing(why)
+        match why {
+            // (The mid-pass submit's refusal is this module's own name, not a second one.)
+            BackingRefusal::CommitUnproved => Self::HandbackCommitUnproved,
+            why => Self::Backing(why),
+        }
     }
 }
 
@@ -527,7 +531,7 @@ pub(in crate::gpu) mod fixture {
     pub const LAST: DrawPos = DrawPos { batch: BATCH, uses: 40 };
 
     pub fn hold(stamp: BackingStamp) -> BackingHold {
-        let now = super::super::Recording { executor: 1, batch: BATCH, open: true, open_gen: 3, map_gen: stamp.mapping_epoch };
+        let now = super::super::Recording { executor: 1, batch: BATCH, open: true, open_gen: 3, map_gen: stamp.mapping_epoch, pin_token: 1 };
         BackingHold::new(stamp, now)
     }
 
@@ -655,6 +659,7 @@ mod tests {
         let all = [
             R::Backing(B::Unarmed), R::Backing(B::ViewUnknown), R::Backing(B::PlanesUnchecked), R::Backing(B::Replaced),
             R::Backing(B::IdExhausted), R::Backing(B::Remapped), R::Backing(B::Busy), R::Backing(B::PassSpansBatches),
+            R::Backing(B::PassBatchDropped), R::Backing(B::PassBatchesOverCap),
             R::Reader(ReaderRefusal::EffectiveAttachmentsUnread), R::Reader(ReaderRefusal::ReachingOrderedClearEvents),
             R::Reader(ReaderRefusal::RenderingBoundaryAndLoadStoreOrder),
             R::DepthContentsUnproved, R::DepthLayoutUnknown, R::ConsumerQueueUnordered, R::DepthOwnerUnproved,
@@ -662,9 +667,13 @@ mod tests {
             R::HandbackCommitUnproved, R::SetupClearPartial,
         ];
         let names: Vec<&str> = all.iter().map(|r| r.name()).collect();
+        // (The mid-pass submit's refusal reaches a hand-back under the existing name.)
+        assert_eq!(HandbackRefusal::from(B::CommitUnproved), R::HandbackCommitUnproved);
+        assert_eq!(B::CommitUnproved.name(), R::HandbackCommitUnproved.name());
         assert_eq!(names, [
             "backing_unarmed", "backing_view_unknown", "backing_planes_unchecked", "backing_replaced", "backing_id_exhausted",
             "backing_remapped", "backing_busy", "backing_pass_spans_batches",
+            "backing_pass_batch_dropped", "backing_pass_batches_over_cap",
             "effective_attachments_unread", "reaching_ordered_clear_events", "rendering_boundary_and_load_store_order",
             "depth_contents_unproved", "depth_layout_unknown", "consumer_queue_unordered", "depth_owner_unproved",
             "htile_state_unproved", "depth_overwrite_order_unproved", "depth_feed_order_unproved", "guest_writeback_unproved",

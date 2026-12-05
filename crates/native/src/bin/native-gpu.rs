@@ -705,6 +705,9 @@ fn compile_time(args: Vec<String>, cwd: &std::path::Path) {
                     p.spec.marks_held = true;
                     p.spec.marks_part = gpu.partitioned;
                 }
+                if marks && has("marks") && has("lean") {
+                    p.spec.marks_lean = true;
+                }
                 if has("noguards") {
                     p.spec.lane_guards = false;
                 }

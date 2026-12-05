@@ -2018,7 +2018,7 @@ fn miss_ahead_on() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_MISS_AHEAD").ok().as_deref() != Some("0"))
 }
 
-/// General first (compute; `DS_NATIVE_GENERAL_FIRST=0` off): a dispatch whose specialized
+/// General first (compute; `DS_NATIVE_GENERAL_FIRST=1`, off by default): a dispatch whose specialized
 /// pipeline is not ready (its key's `LOD_OFF` and `FMT_TAG` entries: no LOD statistics, its typed
 /// buffers' formats baked in) runs with its program's general pipeline, the key without those
 /// entries (the statistics kept, the formats decoded from the V#s, `FORMAT_RT`: the same results,
@@ -2029,7 +2029,7 @@ fn miss_ahead_on() -> bool {
 /// (NATIVE-FINDINGS.md 2026-12-05).
 fn general_first_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_NATIVE_GENERAL_FIRST").ok().as_deref() != Some("0"))
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_GENERAL_FIRST").ok().as_deref() == Some("1"))
 }
 
 /// A variant's classes without its specializations' entries (`LOD_OFF`, `FMT_TAG`), when it has
@@ -3271,6 +3271,15 @@ fn exact_marks(s: &mut rdna::translate::Spec, partitioned: bool) {
     s.touch_test = exact_wb();
     s.marks_part = exact_wb() && partitioned;
     s.mark_twice = exact_wb() && mark_twice();
+    s.marks_lean = exact_wb() && partitioned && marks_lean_on();
+}
+
+/// `DS_NATIVE_MARKS_LEAN=1`: the store marks' partitioned form with its branches folded into its
+/// data (`Spec::marks_lean`: three a store instead of six), for the driver's time to make the
+/// marked modules (the marks more than doubled it, NATIVE-FINDINGS.md 2026-12-05).
+fn marks_lean_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_MARKS_LEAN").ok().as_deref() == Some("1"))
 }
 
 /// GPU-private memory (core system 2's GPU side, NATIVE-DESIGN.md 7l; on by default in alone mode

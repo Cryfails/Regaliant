@@ -203,6 +203,7 @@ pub fn native_spec_plain(stage: Stage) -> Spec {
         dep_loads: false,
         marks_part: false,
         marks_held: false,
+        marks_lean: false,
         sgpr_ubo: 0,
         gpu_loads: 0,
         gpu_res: 0,

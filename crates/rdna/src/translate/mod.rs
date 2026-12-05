@@ -447,6 +447,15 @@ pub struct Spec {
     /// no marks and touch no page (C5: a held page's release copies it
     /// whole from the mirror, so its words need no marks).
     pub marks_held: bool,
+    /// With `write_marks`, `marks_part` and `touch_test`, the partitioned
+    /// marks with their branches folded into their data (`mem::mark_lean`):
+    /// a lane whose store is not marked takes part with no bits, the lead
+    /// stores when the bits are not all clear, the page's touch test, and
+    /// the list's append when the touch set the page's bit first with room:
+    /// three branches a store instead of six. The marks more than doubled a
+    /// module's blocks and the driver's time to make it (native-gpu
+    /// compile-time --marked: 213% over 179 programs that store).
+    pub marks_lean: bool,
     /// How the SGPR data binding is declared: 0 a storage buffer (u32
     /// array), 1 a uniform buffer (`BindingKind::SgprUniform`: a std140
     /// array of uvec4 sized to the plan's SGPR data) where the binding is the
@@ -621,6 +630,9 @@ impl std::hash::Hash for Spec {
         }
         if self.marks_held {
             0x4D48_4C44u32.hash(state);
+        }
+        if self.marks_lean {
+            0x4D4C_4541u32.hash(state);
         }
         if self.touch_test {
             0x5454_5354u32.hash(state);
@@ -4591,6 +4603,7 @@ impl Spec {
             dep_loads,
             marks_part,
             marks_held,
+            marks_lean,
             sgpr_ubo,
             gpu_loads,
             gpu_res,
@@ -4630,6 +4643,7 @@ impl Spec {
             *marks_part,
             *marks_held,
             *pt_linear,
+            *marks_lean,
         ];
         let mask: u64 = flags.iter().enumerate().fold(0, |m, (i, &f)| m | (f as u64) << i);
         let opt = |o: Option<String>| o.unwrap_or_else(|| "-".into());
@@ -4886,6 +4900,7 @@ impl Spec {
             dep_loads: f(28),
             marks_part: f(29),
             marks_held: f(30),
+            marks_lean: f(32),
             sgpr_ubo,
             gpu_loads,
             gpu_res,
@@ -4960,6 +4975,7 @@ mod tests {
         s.dep_loads = b();
         s.marks_part = b();
         s.marks_held = b();
+        s.marks_lean = b();
         s.sgpr_ubo = 7;
         s.gpu_loads = 0xdead_beef_0000_1234;
         s.gpu_res = 0x55;
@@ -5049,6 +5065,7 @@ mod tests {
             dep_loads: false,
             marks_part: false,
             marks_held: false,
+            marks_lean: false,
             sgpr_ubo: 0,
             gpu_loads: 0,
             gpu_res: 0,

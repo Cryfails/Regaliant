@@ -959,6 +959,12 @@ impl super::native_pass::packet::whole::Port for Cp {
     fn restore(&mut self, state: &ChunkState) { self.set_chunk_state(state) }
 
     fn backend(&mut self) -> Option<&mut super::exec::Exec> { self.exec.as_deref_mut() }
+
+    /// The accepted entry this CP is in: the identity the bind's inputs are built for (F1).
+    fn accepted(&self, epoch: u64) -> Option<super::native_pass::packet::depth_pass::Accepted> {
+        Some(super::native_pass::packet::depth_pass::Accepted { epoch, queue: super::GFX, submission: current_submission(),
+            entry: self.cur_buf as u32 })
+    }
 }
 
 /// The command-processor state a chunk of a parallel run starts from and

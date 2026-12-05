@@ -2,6 +2,7 @@
 //! the SGPR ring's room and the close-time reads of the image cache. Kept out of `open_pass.rs`, whose `OpenPass` holds
 //! no Vulkan type (F1). Called by `native_pass::packet::c2w::whole`.
 //! native: not yet checked.
+use super::super::super::desc::Tsharp;
 use super::super::super::images::{self, BackingStamp, ImageKey, ProvenTarget};
 use super::super::rres::{BackingHold, PlaceConfig, Refusal as PlaceRefusal};
 use super::super::Exec;
@@ -12,6 +13,39 @@ use ash::vk;
 pub(in crate::gpu) fn key_of(key: &ReadKey) -> ImageKey {
     ImageKey { base: key.base, format: vk::Format::from_raw(key.format), width: key.width, height: key.height,
         layers: key.layers, levels: key.levels, ty3d: key.flags & 1 != 0, cube: key.flags & 2 != 0 }
+}
+
+/// The read key of a T# as the image cache resolves it for a sampled read, from this thread's memo or the cache
+/// (the lock waited for: a cold close-time read). None: no cached image answers for the T#.
+pub(in crate::gpu) fn read_key_of_tsharp(t: &Tsharp) -> Option<ReadKey> {
+    let key = match images::key_hit(t, false) {
+        Some(k) => k,
+        None => images::with(|im| im.resolved_key(t, false)),
+    };
+    key.as_ref().map(ReadKey::from_image_key)
+}
+
+/// `image_hazards` for T# words: the keys of the sampled textures `ts` (the u64 is the T#'s guest address, a label
+/// only; a sampled read is never a storage binding) are added to `v` (the attachments' keys on entry, kept), and
+/// whether one of `v` may have a fast clear, reload or block copy pending. The checks are `image_hazards`' cache
+/// path, under one cache lock; a T# no cached image answers for adds nothing. Close time only (cold).
+pub(in crate::gpu) fn image_hazards_keys(ts: &[(Tsharp, u64)], v: &mut Vec<ImageKey>) -> bool {
+    use super::super::super::tune;
+    images::with(|im| {
+        sampled_hazards(ts, v, |t| im.resolved_key(t, false), |_| false)
+            || im.clears_pending(v) || im.overwrites_pending(v) || im.block_copies_possible(v) || (tune::depth_views() && im.depth_feed_possible(v))
+    })
+}
+
+/// The pure part of `image_hazards_keys`: adds the key `resolve` gives each T# to `v`, then asks `pending` about the
+/// whole of `v` (attachments first).
+pub(in crate::gpu) fn sampled_hazards(ts: &[(Tsharp, u64)], v: &mut Vec<ImageKey>, mut resolve: impl FnMut(&Tsharp) -> Option<ImageKey>, pending: impl FnOnce(&[ImageKey]) -> bool) -> bool {
+    for (t, _) in ts {
+        if let Some(k) = resolve(t) {
+            v.push(k);
+        }
+    }
+    pending(v)
 }
 
 /// The generations a read has now (the witness compare's other side): the lookup generation and the image's write
@@ -77,5 +111,47 @@ impl Exec {
     pub(in crate::gpu) fn pass_after_publish(&mut self) {
         self.invalidate_c3_graphics();
         self.rendering = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tsharp(addr: u64) -> Tsharp {
+        Tsharp::decode(&[(addr >> 8) as u32, 0, 0, 0, 0, 0, 0, 0])
+    }
+
+    fn key(base: u64) -> ImageKey {
+        ImageKey { base, format: vk::Format::R8G8B8A8_UNORM, width: 4, height: 4, layers: 1, levels: 1, ty3d: false, cube: false }
+    }
+
+    /// (e): the sampled keys are added after the attachments' (kept), a T# no image answers for adds nothing, and the
+    /// pending question sees every key: a pending fast clear on a sampled key is a hit.
+    #[test]
+    fn sampled_keys_follow_the_attachments_and_a_pending_sampled_key_hits() {
+        let ts = [(tsharp(0x1000), 0), (tsharp(0x2000), 0), (tsharp(0x3000), 0)];
+        let resolve = |t: &Tsharp| (t.base != 0x2000).then(|| key(t.base));
+        let mut v = vec![key(0x9000)];
+        let seen = std::cell::RefCell::new(Vec::new());
+        let hit = sampled_hazards(&ts, &mut v, resolve, |keys| {
+            seen.borrow_mut().extend(keys.iter().map(|k| k.base));
+            keys.iter().any(|k| k.base == 0x3000)
+        });
+        assert!(hit);
+        assert_eq!(v.iter().map(|k| k.base).collect::<Vec<_>>(), vec![0x9000, 0x1000, 0x3000]);
+        assert_eq!(*seen.borrow(), vec![0x9000, 0x1000, 0x3000]);
+        // Nothing pending on any of them: no hit.
+        let mut v = vec![key(0x9000)];
+        assert!(!sampled_hazards(&ts, &mut v, resolve, |_| false));
+        // No sampled textures: only the attachments are asked about (the same answer as before).
+        let mut v = vec![key(0x9000)];
+        assert!(sampled_hazards(&[], &mut v, resolve, |keys| keys.len() == 1));
+    }
+
+    #[test]
+    fn key_of_inverts_the_read_key() {
+        let k = ImageKey { base: 0x40_0000, format: vk::Format::D32_SFLOAT, width: 64, height: 32, layers: 2, levels: 3, ty3d: true, cube: false };
+        assert_eq!(key_of(&ReadKey::from_image_key(&k)), k);
     }
 }

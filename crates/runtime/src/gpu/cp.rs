@@ -13774,7 +13774,7 @@ impl Cp {
         };
         let (index_base, index_count, base_inst) = (self.index_base, self.index_count, (indexed && inst_loc != 0).then(|| (inst_loc - 0x8C) as u16));
         let mk = |record: u64, n: u32, count_addr: u64| super::exec::DrawArgs {
-            a7: false,
+            a7,
             count: 1,
             instances: 1,
             index: indexed.then_some((index_base, sz)),

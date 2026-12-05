@@ -1403,25 +1403,32 @@ fn record(shard: &mut Shard, family: Family, pair: DrawPair) -> Result<(), DropR
 
 /// The common receipt for a full indexed draw. Keep its pair even if this
 /// packet has no origin so that an ensuing family repeat can reuse it.
-pub(in crate::gpu) fn accepted_full(vs: &Prepared, ps: Option<&Prepared>, push: bool) -> Option<DrawPair> {
+pub(in crate::gpu) fn accepted_full(
+    vs: &Prepared, ps: Option<&Prepared>, push: bool, batch: impl FnOnce() -> super::super::spotcap::Batch,
+) -> Option<DrawPair> {
     if let Some(packet) = CAPTURE_SCOPE.with(Cell::get) {
         let pair = packet.state.retain(vs, ps, push);
         accepted(pair, RETAIN);
         pair.ok()
     } else {
-        let flight = Capture::enter()?;
-        let pair = flight.0.retain(vs, ps, push).ok();
-        if spot_armed() { super::super::spotcap::accepted(pair); }
+        let flight = Capture::enter();
+        let pair = flight.as_ref().and_then(|flight| flight.0.retain(vs, ps, push).ok());
+        if spot_armed() { super::super::spotcap::recorded(batch, pair); }
         pair
     }
 }
 
 pub(in crate::gpu) fn spot_armed() -> bool { CAPTURE_MODE.load(Relaxed) == SPOT_ARMED }
 
-pub(in crate::gpu) fn accepted_reuse(a7: bool, pair: Option<DrawPair>) {
+pub(in crate::gpu) fn accepted_reuse(
+    a7: bool, pair: Option<DrawPair>, batch: impl FnOnce() -> super::super::spotcap::Batch,
+) {
     if a7 {
-        if spot_armed() { super::super::spotcap::accepted(pair); }
-        else { accepted(pair.ok_or(DropReason::Unreadable), REUSE_NONE); }
+        if spot_armed() {
+            super::super::spotcap::recorded(batch, pair);
+        } else {
+            accepted(pair.ok_or(DropReason::Unreadable), REUSE_NONE);
+        }
     }
 }
 
@@ -1818,7 +1825,7 @@ mod tests {
         let before = with_diagnostics(Diagnostics::rows);
         assert!(matches!(super::super::store_client::read_registered_stage(0, 0),
             Err(Unformed::RegisteredBytes)));
-        accepted_reuse(false, None);
+        accepted_reuse(false, None, || unreachable!());
         assert_eq!(with_diagnostics(Diagnostics::rows), before);
     }
 
@@ -2008,7 +2015,7 @@ mod tests {
             assert_eq!(state.retain(&missing, None, false).err(), Some(DropReason::Missing));
             assert!(state.associations.used() < state.associations.cells.len());
             let _packet = CaptureScope::open(Capture::enter_state(state).unwrap(), 0, FAMILY);
-            assert!(accepted_full(&missing, None, false).is_none());
+            assert!(accepted_full(&missing, None, false, || unreachable!()).is_none());
         });
         drain(state).unwrap();
         let manifest = Manifest::read(&temp.0).unwrap();
@@ -2553,7 +2560,7 @@ mod tests {
 
     fn full_indexed_draw(state: &'static Capture, stage: &Prepared) -> DrawPair {
         let _packet = CaptureScope::open(Capture::enter_state(state).unwrap(), 0, FAMILY);
-        accepted_full(stage, None, false).expect("full indexed draw retained")
+        accepted_full(stage, None, false, || unreachable!()).expect("full indexed draw retained")
     }
 
     fn check_manifest(path: &Path, expected: u64) {
@@ -2573,7 +2580,7 @@ mod tests {
         let repeat = Repeat::new(Selection::UNKNOWN, 0, 2, vk::Buffer::null(), 0, Some(pair));
         {
             let _packet = CaptureScope::open(Capture::enter_state(state).unwrap(), 0, FAMILY);
-            repeat.capture_emitted(true);
+            repeat.capture_emitted(true, || unreachable!());
         }
         drain(state).unwrap();
         check_manifest(&temp.0, 2);
@@ -2589,7 +2596,7 @@ mod tests {
         let args = DrawArgs::card_single(true, card, Some((0x3000, 2)), Some(2));
         {
             let _packet = CaptureScope::open(Capture::enter_state(state).unwrap(), 0, FAMILY);
-            repeat.capture_emitted(args.a7);
+            repeat.capture_emitted(args.a7, || unreachable!());
         }
         drain(state).unwrap();
         check_manifest(&temp.0, 2);
@@ -2730,7 +2737,7 @@ mod tests {
             ps.stage = rdna::translate::Stage::Fragment;
             state.insert_association(((ps_addr, registration), ps.code_hash)).unwrap();
             let _packet = CaptureScope::open(Capture::enter_state(state).unwrap(), 0, FAMILY);
-            assert!(accepted_full(&vs, Some(&ps), false).is_some());
+            assert!(accepted_full(&vs, Some(&ps), false, || unreachable!()).is_some());
         }
         let shard = unsafe { &*state.shards[0].get() };
         let draws = (PROBE + 1) as u64;
@@ -2748,8 +2755,8 @@ mod tests {
         let (state, stage) = fixture(&temp.0);
         // The capture exists but this thread entered none (DS_A7_CAPTURE is unset in a game
         // that does not capture): the draw hooks find no scope and record nothing.
-        assert!(accepted_full(&stage, None, false).is_none());
-        accepted_reuse(true, None);
+        assert!(accepted_full(&stage, None, false, || unreachable!()).is_none());
+        accepted_reuse(true, None, || unreachable!());
         let shard = unsafe { &*state.shards[0].get() };
         assert_eq!((shard.pairs.iter().flatten().count(), shard.counts.iter().flatten().count()), (0, 0));
     }

@@ -14,6 +14,7 @@ const CLOSE: u64 = 0xa130c1;
 const MAX_ROWS: usize = 512;
 const MAX_OPEN: usize = 128;
 const MAX_PENDING: usize = 32_768;
+const MAX_BATCH_SAMPLES: usize = MAX_PENDING;
 const CALLERS: [u32; 6] = [0xa13025, 0xa1303c, 0xa1305e, 0xa1307f, 0xa1309c, 0xa130bc];
 
 static BOOT: OnceLock<bool> = OnceLock::new();
@@ -118,11 +119,53 @@ pub(super) fn stop() {
 type EncoderKey = (u64, u64); // Producer lifetime and encoder.
 type Address = u64;
 type Programs = [Option<(u64, u64)>; 2];
+// The recording executor's race_id and batch_count, read at emission.
+pub(in crate::gpu) type Batch = (u64, u64);
+
+#[derive(Clone, Copy)]
+struct BatchSpan {
+    first: Batch,
+    last: Batch,
+    changes: u64,
+}
+
+impl BatchSpan {
+    fn one(batch: Batch) -> Self {
+        Self { first: batch, last: batch, changes: 0 }
+    }
+
+    fn extend(&mut self, next: Self) {
+        self.changes += u64::from(self.last != next.first) + next.changes;
+        self.last = next.last;
+    }
+}
+
+#[derive(Default)]
+struct PassBatches {
+    closed: bool,
+    issued: usize,
+    samples: Vec<(u64, BatchSpan)>,
+}
+
+impl PassBatches {
+    fn crossings(&mut self) -> Option<u64> {
+        if !self.closed || self.issued != self.samples.len() { return None; }
+        // Parallel recorders can settle the encoder's packets out of issue order.
+        self.samples.sort_unstable_by_key(|(serial, _)| *serial);
+        let mut spans = self.samples.iter().map(|&(_, span)| span);
+        let mut pass = spans.next()?;
+        for span in spans {
+            pass.extend(span);
+        }
+        Some(pass.changes)
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Active {
     key: EncoderKey,
     flip: u32,
+    batch_pass: Option<usize>,
     clear_no_op: bool,
 }
 
@@ -149,6 +192,7 @@ struct Pair {
 #[derive(Clone, Copy)]
 struct Pending {
     serial: u64,
+    batch_pass: Option<usize>,
     draw: Draw,
     programs: Programs,
     claimed: bool,
@@ -164,6 +208,8 @@ struct Window {
     last_pass_flip: u32,
     open: Vec<Active>,
     opened: u64,
+    batch_passes: Vec<PassBatches>,
+    batch_samples: usize,
     closed: u64,
     unclosed: u64,
     orphan_close: u64,
@@ -192,11 +238,17 @@ impl Window {
             self.last_pass_flip = self.flip;
             self.flips_with_pass += 1;
         }
+        let batch_pass = (self.batch_passes.len() < MAX_BATCH_SAMPLES).then(|| {
+            let index = self.batch_passes.len();
+            self.batch_passes.push(PassBatches::default());
+            index
+        });
+        let occurrence = Active { key, flip: self.flip, batch_pass, clear_no_op: false };
         if let Some(active) = self.open.iter_mut().find(|active| active.key == key) {
             self.unclosed += 1;
-            *active = Active { key, flip: self.flip, clear_no_op: false };
+            *active = occurrence;
         } else if self.open.len() < MAX_OPEN {
-            self.open.push(Active { key, flip: self.flip, clear_no_op: false });
+            self.open.push(occurrence);
         } else {
             self.unclosed += 1;
             self.overflow += 1;
@@ -205,15 +257,21 @@ impl Window {
 
     fn close(&mut self, key: EncoderKey) {
         if let Some(index) = self.open.iter().position(|active| active.key == key) {
-            self.open.swap_remove(index);
+            let active = self.open.swap_remove(index);
+            if let Some(index) = active.batch_pass {
+                self.batch_passes[index].closed = true;
+            }
             self.closed += 1;
         } else {
             self.orphan_close += 1;
         }
     }
 
-    fn issue(&mut self, address: u64, draw: Draw, programs: Programs) {
+    fn issue(&mut self, address: u64, draw: Draw, programs: Programs, batch_pass: Option<usize>) {
         self.draws_in_pass += 1;
+        if let Some(index) = batch_pass {
+            self.batch_passes[index].issued += 1;
+        }
         if draw.attributed { self.attributed += 1; } else { self.other += 1; }
         if let Some(old) = self.pending.remove(&address) {
             self.row(old.draw, Pair { reason: "packet_address_reused", ..Pair::default() });
@@ -224,7 +282,16 @@ impl Window {
             return;
         }
         self.serial += 1;
-        self.pending.insert(address, Pending { serial: self.serial, draw, programs, claimed: false });
+        self.pending.insert(address, Pending { serial: self.serial, batch_pass, draw, programs, claimed: false });
+    }
+
+    fn record_batches(&mut self, pending: Pending, span: Option<BatchSpan>) {
+        if let (Some(index), Some(span)) = (pending.batch_pass, span)
+            && self.batch_samples < MAX_BATCH_SAMPLES
+        {
+            self.batch_passes[index].samples.push((pending.serial, span));
+            self.batch_samples += 1;
+        }
     }
 
     fn row(&mut self, draw: Draw, pair: Pair) {
@@ -241,9 +308,13 @@ impl Window {
         let key = pair.spot_key();
         if let Some(existing) = self.pairs.get(&key) { return *existing; }
         let (vs, ps, id, store) = pair.spot_identity();
-        let row = Pair {
-            id, vs: Some(vs), ps, store,
-            reason: if id.is_some() { "-" } else { "p3a_program_refused" },
+        let row = if ps.is_none() {
+            Pair { vs: Some(vs), reason: "no_fragment", ..Pair::default() }
+        } else {
+            Pair {
+                id, vs: Some(vs), ps, store,
+                reason: if id.is_some() { "-" } else { "p3a_program_refused" },
+            }
         };
         if self.pairs.len() < MAX_ROWS { self.pairs.insert(key, row); }
         row
@@ -271,7 +342,15 @@ impl Window {
         let (opened, closed, orphan_close, pass_flips) = (self.opened, self.closed, self.orphan_close, self.flips_with_pass);
         let flips = self.scored_flips();
         let unclosed = self.unclosed + self.open.len() as u64;
-        let _ = writeln!(out, "NPASS SPOT_PASS label={label} view={view} opened={opened} closed={closed} unclosed={unclosed} orphan_close={orphan_close} flips={flips} pass_flips={pass_flips}");
+        let mut batches_crossed_max = 0;
+        let mut batches_crossed = [0; 3];
+        for changes in self.batch_passes.iter_mut().filter_map(PassBatches::crossings) {
+            batches_crossed_max = batches_crossed_max.max(changes);
+            batches_crossed[changes.min(2) as usize] += 1;
+        }
+        let batches_unread = opened - batches_crossed.iter().sum::<u64>();
+        let [zero, one, many] = batches_crossed;
+        let _ = writeln!(out, "NPASS SPOT_PASS label={label} view={view} opened={opened} closed={closed} unclosed={unclosed} orphan_close={orphan_close} flips={flips} pass_flips={pass_flips} batches_crossed_max={batches_crossed_max} batches_crossed=0:{zero},1:{one},2+:{many} batches_unread={batches_unread}");
         for (&(draw, pair), &draws) in &self.rows {
             let Draw { caller, attributed, site, import, kind, masks, records } = draw;
             let form = match site {
@@ -420,6 +499,7 @@ struct Guarded {
     epoch: u64,
     flip: u32,
     cb: u64,
+    batch_pass: Option<usize>,
     draw: Draw,
     programs: Programs,
 }
@@ -434,13 +514,13 @@ pub(super) fn guard(cb: u64, frame: u64, return_pc: u64, import: &'static str, r
     GUARD.set(None);
     let Some(capture) = CAPTURE.get() else { return };
     let Some(&Ok(base)) = TITLE.get() else { return };
-    let (epoch, flip) = {
+    let (epoch, flip, batch_pass) = {
         let window = capture.lock();
         if !window.armed() || window.open.is_empty() { return; }
         let Some(producer) = super::span::producer() else { return };
         let Some(active) = window.open.iter().find(|active| active.key.0 == producer
             && ptr(active.key.1) == Some(cb)) else { return; };
-        (window.epoch, active.flip)
+        (window.epoch, active.flip, active.batch_pass)
     };
     let return_rva = rva(base, return_pc).unwrap_or(0);
     let site = return_rva.saturating_sub(5);
@@ -449,7 +529,7 @@ pub(super) fn guard(cb: u64, frame: u64, return_pc: u64, import: &'static str, r
     let (kind, masks) = walk(site, frame);
     let programs = super::readers::spot_programs(cb, &ptr, |at| read::<1>(at).map(|b| b[0]))
         .map(|address| address.and_then(|addr| crate::hle::libs::agc::shader_registration(addr).map(|reg| (addr, reg))));
-    GUARD.set(Some(Guarded { epoch, flip, cb, draw: Draw { caller, attributed, site, import, kind, masks, records }, programs }));
+    GUARD.set(Some(Guarded { epoch, flip, cb, batch_pass, draw: Draw { caller, attributed, site, import, kind, masks, records }, programs }));
 }
 
 pub(crate) fn take_guard(cb: u64) -> impl FnOnce(u64) {
@@ -459,15 +539,17 @@ pub(crate) fn take_guard(cb: u64) -> impl FnOnce(u64) {
         let mut window = CAPTURE.get().unwrap().lock();
         if window.epoch == guard.epoch && window.armed() {
             debug_assert!(guard.flip <= window.last_cut);
-            window.issue(address, guard.draw, guard.programs);
+            window.issue(address, guard.draw, guard.programs, guard.batch_pass);
         }
     }
 }
 
 #[derive(Clone, Copy)]
 struct Receipt {
+    batches: Option<BatchSpan>,
     pair: Option<DrawPair>,
     mixed: bool,
+    incomplete: bool,
 }
 
 pub(in crate::gpu) struct Scope {
@@ -484,17 +566,27 @@ impl Scope {
         let pending = window.pending.get_mut(&address)?;
         if pending.claimed { return None; }
         pending.claimed = true;
-        let previous = RECEIPT.replace(Some(Receipt { pair: None, mixed: false }));
+        let previous = RECEIPT.replace(Some(Receipt { batches: None, pair: None, mixed: false, incomplete: false }));
         Some(Self { epoch, address, serial: pending.serial, previous })
     }
 }
 
 pub(in crate::gpu) fn scoped() -> bool { RECEIPT.get().is_some() }
 
-pub(super) fn accepted(pair: Option<DrawPair>) {
-    if let Some(pair) = pair && let Some(mut receipt) = RECEIPT.get() {
-        if receipt.pair.is_some_and(|first| first.spot_key() != pair.spot_key()) { receipt.mixed = true; }
-        receipt.pair = Some(pair);
+pub(in crate::gpu) fn recorded(batch: impl FnOnce() -> Batch, pair: Option<DrawPair>) {
+    if let Some(mut receipt) = RECEIPT.get() {
+        let span = BatchSpan::one(batch());
+        if let Some(batches) = &mut receipt.batches {
+            batches.extend(span);
+        } else {
+            receipt.batches = Some(span);
+        }
+        if let Some(pair) = pair {
+            if receipt.pair.is_some_and(|first| first.spot_key() != pair.spot_key()) { receipt.mixed = true; }
+            receipt.pair = Some(pair);
+        } else {
+            receipt.incomplete = true;
+        }
         RECEIPT.set(Some(receipt));
     }
 }
@@ -505,9 +597,10 @@ impl Drop for Scope {
         let mut window = CAPTURE.get().unwrap().lock();
         if window.epoch != self.epoch || window.pending.get(&self.address).is_none_or(|p| p.serial != self.serial) { return; }
         let pending = window.pending.remove(&self.address).unwrap();
+        window.record_batches(pending, receipt.batches);
         let pair = match receipt {
             Receipt { mixed: true, .. } => window.pairless(pending.programs, "multiple_record_pairs"),
-            Receipt { pair: Some(pair), .. } => window.identify(pair),
+            Receipt { pair: Some(pair), incomplete: false, .. } => window.identify(pair),
             _ => window.pairless(pending.programs, "no_p3a_receipt"),
         };
         window.row(pending.draw, pair);
@@ -542,12 +635,12 @@ mod tests {
             assert_eq!(caller(base, sites[i], frame, sites[i] + 5, load), (call, true));
             let mut issued = draw(call, true, sites[i]);
             if sites[i] == 0xa2a20a { issued.records = 3; }
-            window.issue(i as u64, issued, [None; 2]);
+            window.issue(i as u64, issued, [None; 2], Some(0));
         }
         let unrelated = caller(base, 0x91440c, frame, 0x914411, |at|
             (at == frame + 8).then_some(base + 0xa25e9d));
         assert_eq!(unrelated, (0xa25e9d, false));
-        window.issue(10, draw(unrelated.0, false, 0x91440c), [None; 2]);
+        window.issue(10, draw(unrelated.0, false, 0x91440c), [None; 2], Some(0));
         // A CP cut during the same producer's pass keeps the opening flip.
         window.flip = 2;
         window.last_cut = 2;
@@ -568,7 +661,7 @@ mod tests {
         window.open((2, 3));
         window.close((2, 4));
         for i in 0..=MAX_ROWS {
-            window.issue(i as u64, draw(i as u32, false, 0), [None; 2]);
+            window.issue(i as u64, draw(i as u32, false, 0), [None; 2], Some(0));
         }
         let mut out = String::new();
         window.render("A", 1, &mut out);
@@ -580,11 +673,44 @@ mod tests {
     }
 
     #[test]
+    fn spot_counts_ordered_batch_changes_and_leaves_unread_passes_out_of_the_histogram() {
+        let mut window = Window { flip: 1, ..Default::default() };
+        let key = (2, 3);
+        let draws = [
+            vec![Some(BatchSpan::one((1, 1)))],
+            vec![Some(BatchSpan::one((1, 1))), Some(BatchSpan::one((1, 2))), Some(BatchSpan::one((1, 2)))],
+            vec![Some(BatchSpan { first: (1, 1), last: (2, 1), changes: 1 }), Some(BatchSpan::one((1, 1)))],
+            vec![Some(BatchSpan::one((1, 1))), None],
+            vec![],
+        ];
+        for (index, draws) in draws.into_iter().enumerate() {
+            window.open(key);
+            let draw = draw(0, false, 0);
+            for i in 0..draws.len() {
+                window.issue(i as u64, draw, [None; 2], Some(index));
+            }
+            window.close(key);
+            let mut completion: Vec<_> = draws.into_iter().enumerate().collect();
+            if completion.len() > 1 {
+                completion.swap(0, 1);
+            }
+            for (i, span) in completion {
+                let pending = window.pending.remove(&(i as u64)).unwrap();
+                window.record_batches(pending, span);
+            }
+        }
+        let mut out = String::new();
+        window.render("A", 1, &mut out);
+        assert!(out.contains("batches_crossed_max=2 batches_crossed=0:1,1:1,2+:1 batches_unread=2"), "{out}");
+    }
+
+    #[test]
     fn spot_off_has_no_window_allocation_or_log_rows() {
         assert!(!requested());
         arm(1);
         assert!(CAPTURE.get().is_none());
         assert!(Scope::begin(42).is_none());
+        recorded(|| panic!("no recording batch read without a Spot scope"), None);
         let mut rows = String::from("NPASS fixture bytes\n");
         render(1, "A", 1, &mut rows);
         assert_eq!(rows.as_bytes(), b"NPASS fixture bytes\n");

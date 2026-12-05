@@ -319,6 +319,8 @@ impl NativeStore {
         crate::info!("A7 STORE_PLAN_CAP rows={}/{MAX_ARENA_ROWS} stage_rows={stage_rows}/{}", store.recipes.len(), recipe::MAX_ROWS);
         let lowered = store.lowered.iter().filter(|result| result.is_ok()).count();
         crate::info!("A7 STORE_LOWERED ok={lowered} refused={}", store.lowered.len() - lowered);
+        crate::info!("{}", super::super::plan::PAIR_WRITES_COST.row());
+        crate::info!("{}", super::super::plan::DESCRIPTOR_CHECK_COST.row());
         Some(store)
     }
 
@@ -493,7 +495,11 @@ impl NativeStore {
             range: Some(vs_recipe), spec: &vs_spec, write_bits: program.vs.write_bits.as_deref(), code_hash: vs_key.code_hash,
         }, program.ps.as_ref().zip(ps_spec.as_ref()).zip(ps_key).zip(ps_shader_control).map(|(((record, spec), key), word)| {
             (StageSource { range: ps_recipe, spec, write_bits: record.write_bits.as_deref(), code_hash: key.code_hash }, word)
-        }), program.ps.is_some());
+        }), program.ps.is_some()).map(|mut lowered| {
+            let pixel = program.ps.as_ref().zip(ps_spec.as_ref()).map(|(stage, spec)| (&stage.code[..], spec));
+            plan::check_descriptor_words(&mut lowered, (&program.vs.code, &vs_spec), pixel);
+            lowered
+        });
         self.by_layout.insert(prepared.set_layout, id);
         self.handles.push(id);
         self.lowered.push(lowered);

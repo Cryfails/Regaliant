@@ -23,7 +23,6 @@ pub(crate) mod targets;
 mod writes;
 
 /// The provider for a KM window owned by the caller. 7B pins it at ordered apply.
-#[allow(dead_code)] // KM must hand over the active map when it arms the provider.
 pub(super) fn write_facts(
     epoch: u64, map: &Arc<keymap::KeyMap<KeyMapRecord>>,
 ) -> Option<Arc<dyn clip::stamp::reach::WriteFacts>> {

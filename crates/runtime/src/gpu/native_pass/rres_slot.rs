@@ -981,6 +981,8 @@ mod tests {
         assert_eq!(run([0, 0, 0, 3 << 30]), super::super::rres_sampler::BORDER_TABLE);
         assert_eq!(run([1 << 15, 0, 0, 0]), super::super::rres_sampler::BITS_UNMAPPED);
         assert_eq!(run([1, 0, 0, 0]), super::super::rres_sampler::UNLISTED);
+        // An anisotropy above 1:1 keeps its own name through the slot arm.
+        assert_eq!(run([2 << 9, 0, 0, 0]), super::super::rres_sampler::ANISO_RATIO_UNPROVEN);
         assert!(slots.finish(&[]).unwrap().commit(|_| Ok(()), |_| Ok(()), || Ok(())).unwrap().answers.is_empty());
     }
 
@@ -990,6 +992,8 @@ mod tests {
     fn rres_slot_sampler_without_a_store_and_other_kinds_are_unchanged() {
         assert!(super::super::rres_sampler::installed().is_none());
         assert_eq!(buffer_name(&plain_words(), Some(&ResSpec::Sampler), &sampler(), false), NATIVE_SOURCE_MISSING);
+        // Without a store an aniso word is still the same missing source: the refusal needs the native store (off: no change).
+        assert_eq!(buffer_name(&[2 << 9, 0, 0, 0], Some(&ResSpec::Sampler), &sampler(), false), NATIVE_SOURCE_MISSING);
         let store = store_of(&[(plain_words(), false)]);
         let mut rig = Rig::new();
         let mut slots = rig.slots().with_samplers(&store);

@@ -39,6 +39,10 @@ pub(in crate::gpu::native_pass) const BORDER_TABLE: &str = "rres_sampler_border_
 pub(in crate::gpu::native_pass) const BITS_UNMAPPED: &str = "rres_sampler_bits_unmapped";
 /// The words are valid, and the frozen map holds no sampler for them.
 pub(in crate::gpu::native_pass) const UNLISTED: &str = "rres_sampler_unlisted";
+/// An anisotropy ratio above 1:1 (S# max_aniso_ratio nonzero). The ratio does not map exactly: the game's sampler
+/// carries its own aniso threshold, bias and perf-mip fields, and Vulkan leaves the aniso footprint to the device, so
+/// no `maxAnisotropy` value is proven to give the game's texels. Only the exact 1:1 case maps.
+pub(in crate::gpu::native_pass) const ANISO_RATIO_UNPROVEN: &str = "aniso_ratio_unproven";
 /// The startup list holds more distinct samplers than the cap.
 pub(in crate::gpu::native_pass) const CAP: &str = "rres_sampler_cap";
 
@@ -60,7 +64,7 @@ pub(in crate::gpu::native_pass) struct SamplerCaps {
     pub mirror_once: bool,
     /// `maxSamplerLodBias`.
     pub max_lod_bias: f32,
-    /// `maxSamplerAnisotropy`.
+    /// `maxSamplerAnisotropy`. The decode does not read it now: no ratio above 1:1 maps (`ANISO_RATIO_UNPROVEN`).
     pub max_anisotropy: f32,
 }
 
@@ -98,7 +102,7 @@ pub(in crate::gpu::native_pass) struct SamplerSpec {
     pub mag_linear: bool,
     pub min_linear: bool,
     pub mip: Mip,
-    /// log2 of the anisotropy ratio from the words (0: off). Set only when the min filter is an aniso filter.
+    /// log2 of the anisotropy ratio. `decode` only ever gives 0 (1:1): a ratio above 1:1 refuses `ANISO_RATIO_UNPROVEN`.
     pub aniso_log2: u8,
     pub lod_bias: i32,
     pub min_lod: u32,
@@ -136,6 +140,27 @@ const UNMAPPED: [&[(u32, &str)]; 4] = [
     &[(0xfff, "border_color_ptr"), (0x3_ffff << 12, "s3_reserved")],
 ];
 
+/// Whether a nonzero value of an `UNMAPPED` field maps exactly, so the decode may take it. Only two do, each under
+/// the condition that makes it a no-op or a one-to-one in Vulkan (draft DRAFT-SAMPLER-THREE-FIELDS, native: not yet
+/// checked):
+/// - `z_filter` 2 (linear) with both xy filters linear-class (bit 0 set), or 1 (point) with both point-class. Vulkan
+///   `LINEAR`/`NEAREST` min and mag filters already filter the z axis of a 3D image the same way. Value 3 never maps.
+/// - `aniso_threshold` only when anisotropy is off: ratio 0 and neither xy filter aniso-class (2 or 3). The field
+///   acts only inside anisotropic filtering.
+/// Every other field in the table has no proven mapping and refuses by name when nonzero.
+fn proven_unmapped(s: [u32; 4], name: &str) -> bool {
+    let (mag, min) = (field(s[2], 20, 2), field(s[2], 22, 2));
+    match name {
+        "z_filter" => match field(s[2], 24, 2) {
+            2 => mag & 1 == 1 && min & 1 == 1,
+            1 => mag & 1 == 0 && min & 1 == 0,
+            _ => false,
+        },
+        "aniso_threshold" => field(s[0], 9, 3) == 0 && mag < 2 && min < 2,
+        _ => false,
+    }
+}
+
 /// One nonzero field the decode does not read: the word it is in, the register field name, and the field's own bits
 /// (the word masked to the field, not shifted).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,19 +170,24 @@ pub(in crate::gpu::native_pass) struct UnreadField {
     pub bits: u32,
 }
 
-/// Names every nonzero field of a 4-word S# that the decode does not read, in word order then field order. Pure: it
-/// reads only the game's words. `decode` refuses on the first of these; this lists all of them, so a capture of real
-/// S# words says which fields to decode next.
+/// Names every nonzero field of a 4-word S# that the decode refuses, in the order `decode` checks them: the unread
+/// fields in word order then field order (`z_filter` and `aniso_threshold` only where `proven_unmapped` says no),
+/// then `aniso_ratio_unproven` (word 0, the ratio bits) when the ratio is above 1:1. Pure: it reads only the game's
+/// words. `decode` refuses on the first of these; this lists all of them, so a capture of real S# words says which
+/// fields to decode next.
 ///
 /// native: not yet checked.
 pub(in crate::gpu::native_pass) fn unread_fields(s: [u32; 4]) -> Vec<UnreadField> {
     let mut out = Vec::new();
     for (word, (value, table)) in s.iter().zip(UNMAPPED.iter()).enumerate() {
         for &(mask, name) in *table {
-            if value & mask != 0 {
+            if value & mask != 0 && !proven_unmapped(s, name) {
                 out.push(UnreadField { word, name, bits: value & mask });
             }
         }
+    }
+    if s[0] & (0x7 << 9) != 0 {
+        out.push(UnreadField { word: 0, name: ANISO_RATIO_UNPROVEN, bits: s[0] & (0x7 << 9) });
     }
     out
 }
@@ -168,13 +198,13 @@ fn field(v: u32, lo: u32, n: u32) -> u32 {
 
 /// The pure S# decode: the 4 words, the recipe's compare flag and the device's three limits in; a spec or a named
 /// refusal out. Checks run in this order: unmapped bits (word order), address modes (u, v, w), border type, mip filter,
-/// anisotropy, lod bias, lod range.
+/// anisotropy (reserved ratio, then ratio above 1:1), lod bias, lod range.
 ///
 /// native: not yet checked.
 pub(in crate::gpu::native_pass) fn decode(s: [u32; 4], compare: bool, caps: SamplerCaps) -> Result<SamplerSpec, SamplerRefusal> {
     for (word, table) in s.iter().zip(UNMAPPED.iter()) {
         for &(mask, name) in *table {
-            if word & mask != 0 {
+            if word & mask != 0 && !proven_unmapped(s, name) {
                 return refuse(BITS_UNMAPPED, name);
             }
         }
@@ -207,11 +237,11 @@ pub(in crate::gpu::native_pass) fn decode(s: [u32; 4], compare: bool, caps: Samp
     if ratio > 4 {
         return refuse(BITS_UNMAPPED, "max_aniso_ratio");
     }
-    // The ratio applies only with an aniso min filter (2 aniso point, 3 aniso bilinear), as the hardware field says.
-    let aniso_log2 = if ratio > 0 && min >= 2 { ratio as u8 } else { 0 };
-    if aniso_log2 > 0 && (1u32 << aniso_log2) as f32 > caps.max_anisotropy {
-        return refuse(BITS_UNMAPPED, "max_aniso_ratio");
+    // STRICT: only the exact 1:1 case maps. Any ratio above 1:1 refuses by name, whatever the filters say.
+    if ratio > 0 {
+        return refuse(ANISO_RATIO_UNPROVEN, "max_aniso_ratio");
     }
+    let aniso_log2 = 0;
     let lod_bias = ((field(s[2], 0, 14) << 18) as i32) >> 18;
     if (lod_bias as f32 / 256.0).abs() > caps.max_lod_bias {
         return refuse(BITS_UNMAPPED, "lod_bias");
@@ -321,7 +351,7 @@ pub(in crate::gpu::native_pass) struct SamplerStore {
     map: HashMap<SamplerKey, vk::Sampler>,
     caps: SamplerCaps,
     /// Refusals counted by `get`: addr mode, border table, bits unmapped, unlisted.
-    counts: [AtomicU64; 4],
+    counts: [AtomicU64; 5],
 }
 
 impl SamplerStore {
@@ -373,13 +403,14 @@ impl SamplerStore {
             ADDR_MODE => 0,
             BORDER_TABLE => 1,
             BITS_UNMAPPED => 2,
+            ANISO_RATIO_UNPROVEN => 4,
             _ => 3,
         }
     }
 
     /// The count of refusals `get` gave, by name.
-    pub(in crate::gpu::native_pass) fn refused(&self) -> [(&'static str, u64); 4] {
-        [ADDR_MODE, BORDER_TABLE, BITS_UNMAPPED, UNLISTED].map(|name| (name, self.counts[Self::slot(name)].load(Relaxed)))
+    pub(in crate::gpu::native_pass) fn refused(&self) -> [(&'static str, u64); 5] {
+        [ADDR_MODE, BORDER_TABLE, BITS_UNMAPPED, UNLISTED, ANISO_RATIO_UNPROVEN].map(|name| (name, self.counts[Self::slot(name)].load(Relaxed)))
     }
 
     pub(in crate::gpu::native_pass) fn len(&self) -> usize { self.map.len() }
@@ -447,15 +478,15 @@ mod tests {
 
     #[test]
     fn rres_sampler_decode_reads_the_games_words_only() {
-        // Clamp u, mirror v, wrap w; aniso 8 (3), compare func 3; max lod 5.0, min lod 0.5; bias -1.5; border opaque white.
-        let s0 = 2 | (1 << 3) | (3 << 9) | (3 << 12);
+        // Clamp u, mirror v, wrap w; aniso 1:1, compare func 3; max lod 5.0, min lod 0.5; bias -1.5; border opaque white.
+        let s0 = 2 | (1 << 3) | (3 << 12);
         let s1 = 128 | ((5 * 256) << 12);
         let s2 = ((-384i32 as u32) & 0x3fff) | (3 << 20) | (3 << 22) | (2 << 26);
         let s3 = 2 << 30;
         let spec = decode([s0, s1, s2, s3], true, CAPS).unwrap();
         assert_eq!(spec.addr, [Addr::ClampEdge, Addr::Mirror, Addr::Repeat]);
         assert_eq!((spec.mag_linear, spec.min_linear, spec.mip), (true, true, Mip::Linear));
-        assert_eq!((spec.aniso_log2, spec.lod_bias, spec.min_lod, spec.max_lod), (3, -384, 128, 1280));
+        assert_eq!((spec.aniso_log2, spec.lod_bias, spec.min_lod, spec.max_lod), (0, -384, 128, 1280));
         assert_eq!((spec.border, spec.compare, spec.compare_func), (Border::OpaqueWhite, true, 3));
         let ci = create_info(&spec);
         assert_eq!(ci.address_mode_u, vk::SamplerAddressMode::CLAMP_TO_EDGE);
@@ -464,7 +495,7 @@ mod tests {
         assert_eq!((ci.min_lod, ci.max_lod), (0.5, 5.0));
         assert_eq!(ci.border_color, vk::BorderColor::FLOAT_OPAQUE_WHITE);
         assert_eq!((ci.compare_enable, ci.compare_op), (vk::TRUE, vk::CompareOp::LESS_OR_EQUAL));
-        assert_eq!((ci.anisotropy_enable, ci.max_anisotropy), (vk::TRUE, 8.0));
+        assert_eq!((ci.anisotropy_enable, ci.max_anisotropy), (vk::FALSE, 1.0));
     }
 
     /// The old core adds PC anisotropy, an upscale bias and a compare override. The native sampler never does: a
@@ -486,10 +517,22 @@ mod tests {
     }
 
     #[test]
-    fn rres_sampler_aniso_ratio_applies_only_with_an_aniso_min_filter() {
-        let words = [3 << 9, 0, (1 << 22) | (1 << 20), 0];
-        assert_eq!(decode(words, false, CAPS).unwrap().aniso_log2, 0);
-        assert_eq!(decode(with(words, 2, (3 << 22) | (1 << 20)), false, CAPS).unwrap().aniso_log2, 3);
+    fn rres_sampler_aniso_ratio_above_one_to_one_refuses_by_name() {
+        // Every ratio 1..=4 (2:1 .. 16:1), with a plain filter and with an aniso filter, on any device limit: refused.
+        for ratio in 1..=4u32 {
+            for s2 in [(1 << 22) | (1 << 20), (3 << 22) | (3 << 20), (2 << 22) | (1 << 20)] {
+                let words = [ratio << 9, 0, s2, 0];
+                assert_eq!(refusal(decode(words, false, CAPS)), (ANISO_RATIO_UNPROVEN, "max_aniso_ratio"), "ratio {ratio} s2 {s2:#x}");
+            }
+        }
+        // The reserved ratios keep their own name; the exact 1:1 case still maps, with the filters aniso-class or not.
+        assert_eq!(refusal(decode([5 << 9, 0, 0, 0], false, CAPS)), (BITS_UNMAPPED, "max_aniso_ratio"));
+        for s2 in [0, (1 << 22) | (1 << 20), (3 << 22) | (3 << 20)] {
+            let spec = decode([0, 0, s2, 0], false, CAPS).unwrap();
+            assert_eq!(spec.aniso_log2, 0);
+            let ci = create_info(&spec);
+            assert_eq!((ci.anisotropy_enable, ci.max_anisotropy), (vk::FALSE, 1.0));
+        }
     }
 
     #[test]
@@ -524,8 +567,8 @@ mod tests {
 
     #[test]
     fn rres_sampler_bits_unmapped_names_every_unread_field() {
-        let cases: [(usize, u32, &str); 20] = [
-            (0, 1 << 15, "force_unnormalized"), (0, 1 << 16, "aniso_threshold"), (0, 1 << 19, "mc_coord_trunc"),
+        let cases: [(usize, u32, &str); 19] = [
+            (0, 1 << 15, "force_unnormalized"), (0, 1 << 19, "mc_coord_trunc"),
             (0, 1 << 20, "force_degamma"), (0, 1 << 21, "aniso_bias"), (0, 1 << 27, "trunc_coord"),
             (0, 1 << 28, "disable_cube_wrap"), (0, 1 << 29, "filter_mode"), (0, 1 << 31, "s0_bit31"),
             (1, 1 << 24, "perf_mip_z"), (1, 1 << 31, "perf_mip_z"), (2, 1 << 14, "lod_bias_sec"), (2, 1 << 24, "z_filter"),
@@ -536,6 +579,33 @@ mod tests {
             let words = with(plain(), word, plain()[word] | bit);
             assert_eq!(refusal(decode(words, false, CAPS)), (BITS_UNMAPPED, name), "word {word} bit {bit:#x}");
         }
+        // z_filter and aniso_threshold are read only under their conditions (see `proven_unmapped`).
+        let aniso_class = with(plain(), 2, (2 << 22) | (1 << 20));
+        assert_eq!(refusal(decode(with(aniso_class, 0, 1 << 16), false, CAPS)), (BITS_UNMAPPED, "aniso_threshold"));
+    }
+
+    #[test]
+    fn rres_sampler_z_filter_and_aniso_threshold_map_only_one_to_one() {
+        let point = (0 << 22) | (0 << 20);
+        let linear = (1 << 22) | (1 << 20);
+        let z = |v: u32| v << 24;
+        // z_filter 2 (linear) with linear-class xy filters, 1 (point) with point-class: the Vulkan filters already do it.
+        assert!(decode(with(plain(), 2, linear | z(2)), false, CAPS).is_ok());
+        assert!(decode(with(plain(), 2, point | z(1)), false, CAPS).is_ok());
+        assert!(decode(with(plain(), 2, (3 << 22) | (3 << 20) | z(2)), false, CAPS).is_ok());
+        // Any other pairing, and value 3, refuses by name.
+        for s2 in [point | z(2), linear | z(1), (1 << 22) | z(2), (1 << 20) | z(2), point | z(3), linear | z(3)] {
+            assert_eq!(refusal(decode(with(plain(), 2, s2), false, CAPS)), (BITS_UNMAPPED, "z_filter"), "s2 {s2:#x}");
+        }
+        // aniso_threshold maps with anisotropy off (ratio 0, no aniso-class xy filter) and refuses otherwise.
+        for threshold in 1..8u32 {
+            assert!(decode(with(plain(), 0, threshold << 16), false, CAPS).is_ok(), "threshold {threshold}");
+            for s2 in [(2 << 22) | (1 << 20), (1 << 22) | (3 << 20)] {
+                assert_eq!(refusal(decode([threshold << 16, 0, s2, 0], false, CAPS)), (BITS_UNMAPPED, "aniso_threshold"));
+            }
+            // With a ratio above 1:1 the threshold is unread, so it is named before the ratio refusal.
+            assert_eq!(refusal(decode([(threshold << 16) | (2 << 9), 0, linear, 0], false, CAPS)), (BITS_UNMAPPED, "aniso_threshold"));
+        }
     }
 
     #[test]
@@ -544,7 +614,8 @@ mod tests {
         assert!(unread_fields(plain()).is_empty());
         assert!(unread_fields([0, 0, 0, 0]).is_empty());
         // Several unread fields at once, across words: all named, in word then field order, with their own bits.
-        let words = [(1 << 15) | (5 << 16) | (1 << 31), 0xab << 24, (1 << 14) | (3 << 24) | (1 << 31), 0x123 | (1 << 20)];
+        // The aniso-class xy filter keeps aniso_threshold unread; the 3 in z_filter never maps.
+        let words = [(1 << 15) | (5 << 16) | (1 << 31), 0xab << 24, (1 << 14) | (3 << 24) | (1 << 31) | (2 << 22), 0x123 | (1 << 20)];
         let got = unread_fields(words);
         let want = [
             (0, "force_unnormalized", 1 << 15), (0, "aniso_threshold", 5 << 16), (0, "s0_bit31", 1 << 31),
@@ -555,16 +626,24 @@ mod tests {
         // `decode` refuses with the first name of the list.
         assert_eq!(refusal(decode(words, false, CAPS)), (BITS_UNMAPPED, got[0].name));
         // Fields the decode reads are never named, whatever their value.
-        let read = [0x7fff, 0x00ff_ffff, 0x3fff | 0xf << 20 | 0x3 << 26, 0xc000_0000];
+        let read = [0x7fff & !(0x7 << 9), 0x00ff_ffff, 0x3fff | 0xf << 20 | 0x3 << 26, 0xc000_0000];
         assert!(unread_fields(read).is_empty());
-        // Every mask in the table is named by itself, so no unread bit is missed.
+        // Every mask in the table is named by itself, so no unread bit is missed. The bilinear-point-aniso-class filter
+        // in word 2 makes the two conditional fields unread; it is itself read, so it names nothing.
         for (word, table) in UNMAPPED.iter().enumerate() {
             for &(mask, name) in *table {
                 let mut s = [0; 4];
-                s[word] = mask;
-                assert_eq!(unread_fields(s), vec![UnreadField { word, name, bits: mask }]);
+                s[2] = 2 << 22;
+                s[word] |= mask;
+                assert_eq!(unread_fields(s), vec![UnreadField { word, name, bits: mask }], "{name}");
             }
         }
+        // The ratio above 1:1 is listed last, after the unread fields, as `decode` checks it.
+        let words = [(2 << 9) | (1 << 27), 0, 0, 0];
+        assert_eq!(unread_fields(words).iter().map(|f| (f.word, f.name, f.bits)).collect::<Vec<_>>(),
+            [(0, "trunc_coord", 1 << 27), (0, ANISO_RATIO_UNPROVEN, 2 << 9)]);
+        assert_eq!(refusal(decode(words, false, CAPS)), (BITS_UNMAPPED, "trunc_coord"));
+        assert_eq!(refusal(decode(with(words, 0, 2 << 9), false, CAPS)), (ANISO_RATIO_UNPROVEN, "max_aniso_ratio"));
     }
 
     /// The real S# words of the Spot passes (SPOT_SMPWORDS, c2wsc spotcap build 193ffaa2, views 4-2/6 and 1-1/1): the
@@ -576,12 +655,14 @@ mod tests {
     ];
 
     #[test]
-    fn rres_sampler_real_spot_words_report_their_unread_fields() {
-        // Report only: no mapping is added and `decode` keeps refusing by the first field's name.
+    fn rres_sampler_real_spot_words_still_refuse_naming_each_refusal() {
+        // z_filter 2 (linear, with linear-class xy filters) and aniso_threshold 6 (with anisotropy off) map one to one.
+        // trunc_coord cannot be expressed in Vulkan, so all three still refuse. B and C also name the 4:1 anisotropy
+        // (B's threshold is unread too, as its anisotropy is on). Nothing here is mapped by guess.
         let want: [&[(usize, &str, u32)]; 3] = [
-            &[(0, "aniso_threshold", 3 << 17), (0, "trunc_coord", 1 << 27), (2, "z_filter", 1 << 25)],
-            &[(0, "aniso_threshold", 3 << 17), (0, "trunc_coord", 1 << 27), (2, "z_filter", 1 << 25)],
-            &[(0, "trunc_coord", 1 << 27), (2, "z_filter", 1 << 25)],
+            &[(0, "trunc_coord", 1 << 27)],
+            &[(0, "aniso_threshold", 3 << 17), (0, "trunc_coord", 1 << 27), (0, ANISO_RATIO_UNPROVEN, 2 << 9)],
+            &[(0, "trunc_coord", 1 << 27), (0, ANISO_RATIO_UNPROVEN, 2 << 9)],
         ];
         for (i, (words, binds, views)) in REAL_SPOT_WORDS.iter().enumerate() {
             let got = unread_fields(*words);
@@ -590,18 +671,53 @@ mod tests {
                 println!("    unread word {} field {} bits {:#010x} (value {})", f.word, f.name, f.bits, f.bits >> f.bits.trailing_zeros());
             }
             assert_eq!(got.iter().map(|f| (f.word, f.name, f.bits)).collect::<Vec<_>>(), want[i], "{words:08x?}");
-            // Strict stays: the sampler still refuses by the first unread field's name.
+            // Strict stays: the sampler still refuses by the first listed name.
             assert_eq!(refusal(decode(*words, false, CAPS)), (BITS_UNMAPPED, got[0].name));
+            // Only trunc_coord left: with it cleared, A maps and B, C refuse the anisotropy by its own name.
+            let no_trunc = with(*words, 0, words[0] & !(1 << 27));
+            match i {
+                0 => assert!(decode(no_trunc, false, CAPS).is_ok()),
+                1 => assert_eq!(refusal(decode(no_trunc, false, CAPS)), (BITS_UNMAPPED, "aniso_threshold")),
+                _ => assert_eq!(refusal(decode(no_trunc, false, CAPS)), (ANISO_RATIO_UNPROVEN, "max_aniso_ratio")),
+            }
         }
+    }
+
+    /// A 1:1 word whose every field is read or proven (A with trunc_coord cleared) maps; its create info has no
+    /// anisotropy and the game's filters.
+    #[test]
+    fn rres_sampler_a_one_to_one_word_with_only_proven_fields_maps() {
+        let words = [0x0006_0000, 0x00ff_f000, 0x0650_0000, 0x4000_0000];
+        assert!(unread_fields(words).is_empty());
+        let spec = decode(words, false, CAPS).unwrap();
+        assert_eq!((spec.mag_linear, spec.min_linear, spec.mip, spec.aniso_log2), (true, true, Mip::Point, 0));
+        assert_eq!(spec.border, Border::OpaqueBlack);
+        let ci = create_info(&spec);
+        assert_eq!((ci.anisotropy_enable, ci.max_anisotropy), (vk::FALSE, 1.0));
+        assert_eq!(ci.mipmap_mode, vk::SamplerMipmapMode::NEAREST);
+        // The frozen store builds it and hands it back for the same words.
+        let (store, _) = SamplerStore::build([(words, false)], CAPS, 4, &mut |_| Ok(vk::Sampler::from_raw(7))).unwrap();
+        assert_eq!(store.get(words, false).unwrap(), vk::Sampler::from_raw(7));
+        // The same word with its trunc_coord bit set, as the game sent it, still refuses.
+        assert_eq!(refusal(store.get(with(words, 0, words[0] | (1 << 27)), false)), (BITS_UNMAPPED, "trunc_coord"));
+    }
+
+    #[test]
+    fn rres_sampler_aniso_refusal_is_counted_under_its_own_name() {
+        let (store, _) = SamplerStore::build([(plain(), false)], CAPS, 4, &mut |_| Ok(vk::Sampler::from_raw(9))).unwrap();
+        assert_eq!(refusal(store.get(with(plain(), 0, 2 << 9), false)), (ANISO_RATIO_UNPROVEN, "max_aniso_ratio"));
+        assert_eq!(refusal(store.get(with(plain(), 0, 4 << 9), true)), (ANISO_RATIO_UNPROVEN, "max_aniso_ratio"));
+        assert_eq!(store.refused().map(|(_, n)| n), [0, 0, 0, 0, 2]);
+        assert_eq!(store.refused()[4].0, ANISO_RATIO_UNPROVEN);
     }
 
     #[test]
     fn rres_sampler_values_it_cannot_map_refuse_as_bits_unmapped() {
         assert_eq!(refusal(decode(with(plain(), 2, (3 << 26) | (1 << 22)), false, CAPS)), (BITS_UNMAPPED, "mip_filter"));
         assert_eq!(refusal(decode(with(plain(), 0, 5 << 9), false, CAPS)), (BITS_UNMAPPED, "max_aniso_ratio"));
-        // Ratio 16 over a device that takes 8.
+        // Ratio 16 over a device that takes 8 refuses too (here as an unproven ratio, like every ratio above 1:1).
         let small = SamplerCaps { max_anisotropy: 8.0, ..CAPS };
-        assert_eq!(refusal(decode([4 << 9, 0, 3 << 22, 0], false, small)), (BITS_UNMAPPED, "max_aniso_ratio"));
+        assert_eq!(refusal(decode([4 << 9, 0, 3 << 22, 0], false, small)), (ANISO_RATIO_UNPROVEN, "max_aniso_ratio"));
         // A bias of -20 (the old core clamped it to -15).
         let words = with(plain(), 2, plain()[2] | ((-20i32 * 256) as u32 & 0x3fff));
         assert_eq!(refusal(decode(words, false, CAPS)), (BITS_UNMAPPED, "lod_bias"));
@@ -637,7 +753,7 @@ mod tests {
         assert_eq!(refusal(store.get(with(plain(), 0, 1 << 15), false)).0, BITS_UNMAPPED);
         assert_eq!(refusal(store.get(with(plain(), 1, 1024 << 12), false)).0, UNLISTED);
         let counts = store.refused();
-        assert_eq!(counts.map(|(_, n)| n), [1, 1, 1, 1]);
+        assert_eq!(counts.map(|(_, n)| n), [1, 1, 1, 1, 0]);
     }
 
     #[test]

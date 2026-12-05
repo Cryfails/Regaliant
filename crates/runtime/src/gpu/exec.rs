@@ -33496,6 +33496,7 @@ impl Drop for Exec {
         let c = ctx();
         // (Lane PUSH: the side ring's slots are freed the same way.)
         self.slots.append(&mut self.side_slots);
+        rres::upload::release(self);
         if !self.c2w_sgpr.get_mut().is_empty() && !super::shutting_down() {
             self.apply_parked();
             let rings = self.c2w_sgpr.get_mut();

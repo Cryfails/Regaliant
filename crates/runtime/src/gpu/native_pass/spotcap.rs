@@ -267,6 +267,8 @@ struct Window {
     lead_open: u64,
     lead_close: u64,
     lead_overflow: u64,
+    // Lead closes that arrive after the first cut (a subset of lead_close).
+    lead_close_after_cut: u64,
     opened: u64,
     batch_passes: Vec<PassBatches>,
     batch_samples: usize,
@@ -315,6 +317,7 @@ impl Window {
         let Some(index) = self.lead.iter().position(|entry| *entry == key) else { return false };
         self.lead.swap_remove(index);
         self.lead_close += 1;
+        if !self.leading() { self.lead_close_after_cut += 1; }
         true
     }
 
@@ -451,6 +454,7 @@ impl Window {
         }
         let (opened, closed, orphan_close, pass_flips) = (self.opened, self.closed, self.orphan_close, self.flips_with_pass);
         let (lead_open, lead_close, lead_overflow) = (self.lead_open, self.lead_close, self.lead_overflow);
+        let lead_close_after_cut = self.lead_close_after_cut;
         let flips = self.scored_flips();
         let unclosed = self.unclosed + self.open.len() as u64;
         let mut batches_crossed_max = 0;
@@ -461,7 +465,7 @@ impl Window {
         }
         let batches_unread = opened - batches_crossed.iter().sum::<u64>();
         let [zero, one, many] = batches_crossed;
-        let _ = writeln!(out, "NPASS SPOT_PASS label={label} view={view} opened={opened} closed={closed} unclosed={unclosed} orphan_close={orphan_close} flips={flips} pass_flips={pass_flips} batches_crossed_max={batches_crossed_max} batches_crossed=0:{zero},1:{one},2+:{many} batches_unread={batches_unread} lead_open={lead_open} lead_close={lead_close} lead_overflow={lead_overflow}");
+        let _ = writeln!(out, "NPASS SPOT_PASS label={label} view={view} opened={opened} closed={closed} unclosed={unclosed} orphan_close={orphan_close} flips={flips} pass_flips={pass_flips} batches_crossed_max={batches_crossed_max} batches_crossed=0:{zero},1:{one},2+:{many} batches_unread={batches_unread} lead_open={lead_open} lead_close={lead_close} lead_overflow={lead_overflow} lead_close_after_cut={lead_close_after_cut}");
         for (&(draw, pair), &draws) in &self.rows {
             let Draw { caller, attributed, site, import, kind, masks, records } = draw;
             let form = match site {
@@ -914,7 +918,32 @@ A7 SPOTCAP_CALLER_READS view=6 reads="));
         let mut out = String::new();
         window.render("A", 6, &mut out);
         assert!(out.contains("opened=0 closed=0 unclosed=0 orphan_close=1 "), "{out}");
-        assert!(out.contains("lead_open=3 lead_close=1 lead_overflow=0"), "{out}");
+        assert!(out.contains("lead_open=3 lead_close=1 lead_overflow=0 lead_close_after_cut=1
+"), "{out}");
+    }
+
+    #[test]
+    fn spot_lead_close_after_cut_counts_only_lead_closes_that_arrive_after_the_first_cut() {
+        let mut window = Window { epoch: 1, ..Default::default() };
+        window.note_lead(1, Some((3, 7)));
+        window.note_lead(1, Some((3, 8)));
+        window.note_lead(1, Some((3, 9)));
+        // Before the cut: a lead close counts as a lead close only.
+        assert!(window.closing(Some((3, 7))));
+        assert_eq!((window.lead_close, window.lead_close_after_cut), (1, 0));
+        first_cut(&mut window);
+        // After the cut: counted in both. A repeat close is an orphan and counts in neither.
+        assert!(window.closing(Some((3, 8))));
+        assert!(window.closing(Some((3, 8))));
+        assert_eq!((window.lead_close, window.lead_close_after_cut, window.orphan_close), (2, 1, 1));
+        // A close matching an open entry first is not a lead close at all.
+        window.open((3, 9));
+        assert!(window.closing(Some((3, 9))));
+        assert_eq!((window.lead_close, window.lead_close_after_cut, window.closed), (2, 1, 1));
+        let mut out = String::new();
+        window.render("A", 6, &mut out);
+        assert!(out.contains("lead_open=3 lead_close=2 lead_overflow=0 lead_close_after_cut=1
+"), "{out}");
     }
 
     #[test]

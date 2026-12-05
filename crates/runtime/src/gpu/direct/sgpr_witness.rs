@@ -2,7 +2,7 @@
 //! old core's `bind_sgpr` hands each stage block it binds to `observe`. For a stage whose code hash is
 //! one of the loaded native store's lowered stages, `observe` values the native block with
 //! `evaluate_stage` from the same draw's inputs (the user words the old block holds, the program
-//! address, checked reads of guest memory) and compares every non-Info word with the old block.
+//! address, checked reads of guest memory) and compares the words it derives itself (loads, pointers, code base) with the old block. The user words are fed from the old block, so they are only counted (`copied`), never compared.
 //!
 //! It feeds nothing back. It takes the old block by shared reference and returns nothing; it gives
 //! the old path no value, refusal or state, and the native path none either (no tally is flushed, no
@@ -34,10 +34,16 @@ const MAX_DIFFS: usize = 8;
 struct Window {
     /// Lowered stages observed, evaluated or not.
     stages: u64,
-    /// Non-Info words compared, over the evaluated stages.
+    /// Words the native evaluation derives on its own (loads, pointers, the code base) and compares,
+    /// over the evaluated stages. The user words are not among them: see `copied`.
     words: u64,
     equal: u64,
     differ: u64,
+    /// Words the witness takes from the old block (the user words: the root pair and the instance
+    /// word). They equal the old block by construction, so they prove nothing and are not compared.
+    copied: u64,
+    /// Evaluated stages with at least one derived word. The rest only copy.
+    derived_stages: u64,
     /// Stages that could not be evaluated, and why (a refusal's name or a local reason).
     unevaluated: u64,
     reasons: Vec<(&'static str, u64)>,
@@ -46,7 +52,7 @@ struct Window {
 
 impl Window {
     const fn new() -> Self {
-        Self { stages: 0, words: 0, equal: 0, differ: 0, unevaluated: 0, reasons: Vec::new(), diffs: Vec::new() }
+        Self { stages: 0, words: 0, equal: 0, differ: 0, copied: 0, derived_stages: 0, unevaluated: 0, reasons: Vec::new(), diffs: Vec::new() }
     }
 
     fn unevaluated(&mut self, reason: &'static str) {
@@ -58,13 +64,19 @@ impl Window {
         }
     }
 
-    /// Compare the native block with the old one, word by word, over the words the recipe sets that
-    /// are not the resolver's `Info` words.
+    /// Compare the native block with the old one over the words the native evaluation derives
+    /// itself. The resolver's `Info` words are not the evaluator's, and the user words are fed from
+    /// the old block: they count as `copied`, never as equal.
     fn compare(&mut self, program: u64, name: &str, stage: &LoweredStage, old: &[u32], new: &[u32]) {
         self.stages += 1;
+        let before = self.words;
         for word in stage.words.iter().filter(|word| !matches!(word.src, Src::Info { .. })) {
             let at = usize::from(word.dst);
             let (Some(&old), Some(&new)) = (old.get(at), new.get(at)) else { continue };
+            if matches!(word.src, Src::User(_)) {
+                self.copied += 1;
+                continue;
+            }
             self.words += 1;
             if old == new {
                 self.equal += 1;
@@ -75,12 +87,13 @@ impl Window {
                 }
             }
         }
+        self.derived_stages += u64::from(self.words > before);
     }
 
     fn rows(&self) -> String {
         let mut out = String::new();
-        let _ = writeln!(out, "A7 SGPR_WITNESS stages={} words={} equal={} differ={} unevaluated={}",
-            self.stages, self.words, self.equal, self.differ, self.unevaluated);
+        let _ = writeln!(out, "A7 SGPR_WITNESS stages={} words={} equal={} differ={} unevaluated={} copied={} derived_stages={}",
+            self.stages, self.words, self.equal, self.differ, self.unevaluated, self.copied, self.derived_stages);
         for (reason, count) in &self.reasons {
             let _ = writeln!(out, "A7 SGPR_WITNESS_UNEVALUATED reason={reason} count={count}");
         }
@@ -209,12 +222,15 @@ mod tests {
         let old = old_block(&mut memory);
         assert_eq!(&old[..3], [0x10_0000, 0, START]);
         let before = old.clone();
-        let non_info = stage.words.iter().filter(|word| !matches!(word.src, Src::Info { .. })).count() as u64;
+        // The three user words are copied from the old block; every other non-Info word is derived.
+        let copied = stage.words.iter().filter(|word| matches!(word.src, Src::User(_))).count() as u64;
+        assert_eq!(copied, 3);
+        let non_info = stage.words.iter().filter(|word| !matches!(word.src, Src::Info { .. })).count() as u64 - copied;
 
         let mut window = Window::new();
         witness_stage(&mut window, 0xab, "vs", &stage, ENTRY, false, &old, &mut memory);
         assert_eq!((window.stages, window.words, window.equal, window.differ, window.unevaluated), (1, non_info, non_info, 0, 0));
-        assert_eq!(window.rows(), format!("A7 SGPR_WITNESS stages=1 words={non_info} equal={non_info} differ=0 unevaluated=0\n"));
+        assert_eq!(window.rows(), format!("A7 SGPR_WITNESS stages=1 words={non_info} equal={non_info} differ=0 unevaluated=0 copied=3 derived_stages=1\n"));
 
         // A word the old fill read at another time: a load that differs, and the code base.
         let mut changed = old.clone();
@@ -224,7 +240,7 @@ mod tests {
         witness_stage(&mut window, 0xab, "vs", &stage, ENTRY, false, &changed, &mut memory);
         assert_eq!((window.words, window.equal, window.differ), (non_info, non_info - 2, 2));
         let rows = window.rows();
-        assert!(rows.contains(&format!("A7 SGPR_WITNESS stages=1 words={non_info} equal={} differ=2 unevaluated=0\n", non_info - 2)), "{rows}");
+        assert!(rows.contains(&format!("A7 SGPR_WITNESS stages=1 words={non_info} equal={} differ=2 unevaluated=0 copied=3 derived_stages=1\n", non_info - 2)), "{rows}");
         assert!(rows.contains(&format!("A7 SGPR_WITNESS_DIFF prog=00000000000000ab stage=vs word=3 old={:#010x} new={:#010x}\n", old[3] ^ 0x10, old[3])), "{rows}");
         assert!(rows.contains(&format!("word=29 old=0x00000000 new={:#010x}", ENTRY as u32)), "{rows}");
         // The old block is the caller's: the witness only reads it.
@@ -235,7 +251,25 @@ mod tests {
         let mut window = Window::new();
         let all_wrong: Vec<u32> = old.iter().enumerate().map(|(at, word)| if at < 3 { *word } else { !word }).collect();
         witness_stage(&mut window, 0xab, "vs", &stage, ENTRY, false, &all_wrong, &mut memory);
-        assert_eq!((window.differ, window.diffs.len()), (non_info - 3, MAX_DIFFS));
+        assert_eq!((window.differ, window.diffs.len()), (non_info, MAX_DIFFS));
+    }
+
+    #[test]
+    fn a_stage_with_only_copied_words_counts_as_a_stage_but_proves_nothing() {
+        use super::super::plan::SrcWord;
+        // A stage that sets only its three user words: they are copied, nothing is derived.
+        let mut stage = family::stage();
+        stage.words = stage.words.iter().copied().filter(|word| matches!(word.src, Src::User(_))).collect::<Vec<SrcWord>>().into();
+        let old = vec![7u32; usize::from(stage.dwords)];
+        let mut window = Window::new();
+        window.compare(1, "fs", &stage, &old, &old);
+        assert_eq!((window.stages, window.words, window.equal, window.differ, window.copied, window.derived_stages), (1, 0, 0, 0, 3, 0));
+        assert_eq!(window.rows(), "A7 SGPR_WITNESS stages=1 words=0 equal=0 differ=0 unevaluated=0 copied=3 derived_stages=0\n");
+        // Even a copied word that differs is not a difference: it is not compared.
+        let mut other = old.clone();
+        other[0] = 9;
+        window.compare(1, "fs", &stage, &old, &other);
+        assert_eq!((window.differ, window.copied), (0, 6));
     }
 
     #[test]
@@ -253,7 +287,7 @@ mod tests {
         odd.user_count = 5;
         witness_stage(&mut window, 1, "vs", &odd, ENTRY, false, &old, &mut family_memory());
         assert_eq!((window.stages, window.words, window.equal, window.differ, window.unevaluated), (4, 0, 0, 0, 4));
-        assert_eq!(window.rows(), "A7 SGPR_WITNESS stages=4 words=0 equal=0 differ=0 unevaluated=4\n\
+        assert_eq!(window.rows(), "A7 SGPR_WITNESS stages=4 words=0 equal=0 differ=0 unevaluated=4 copied=0 derived_stages=0\n\
             A7 SGPR_WITNESS_UNEVALUATED reason=layout count=1\n\
             A7 SGPR_WITNESS_UNEVALUATED reason=bind_read count=2\n\
             A7 SGPR_WITNESS_UNEVALUATED reason=user_words count=1\n");

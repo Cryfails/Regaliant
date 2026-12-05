@@ -2120,6 +2120,166 @@ fn stamp_7b33_lookup_and_credit_use_pinned_facts() {
     });
 }
 
+/// A stand-in for C2-W's provider in the key-map window slot (the real one is tested over a real key map in
+/// `c2w::writes`): it answers every key with `answer` and counts every call into it.
+struct Ba {
+    epoch: AtomicU64,
+    answer: Mutex<Result<DrawWrites, reach::FillRefusal>>,
+    calls: AtomicU64,
+}
+
+impl Ba {
+    fn new(epoch: u64, answer: Result<DrawWrites, reach::FillRefusal>) -> Arc<Self> {
+        Arc::new(Self { epoch: AtomicU64::new(epoch), answer: Mutex::new(answer), calls: AtomicU64::new(0) })
+    }
+}
+
+impl reach::WriteFacts for Ba {
+    fn epoch(&self) -> u64 {
+        self.calls.fetch_add(1, Relaxed);
+        self.epoch.load(Acquire)
+    }
+
+    fn fill(&self, key: &DrawKey, epoch: u64, out: &mut DrawWrites) -> bool {
+        self.fill_checked(key, epoch, out).is_ok()
+    }
+
+    fn fill_checked(&self, _key: &DrawKey, epoch: u64, out: &mut DrawWrites) -> Result<(), reach::FillRefusal> {
+        self.calls.fetch_add(1, Relaxed);
+        if epoch != self.epoch.load(Acquire) { return Err(reach::FillRefusal::Unknown); }
+        let answer = self.answer.lock().clone()?;
+        *out = answer;
+        Ok(())
+    }
+
+    fn complete_through(&self, _queue: u32) -> u64 { 0 }
+}
+
+/// Arms the key-map window with `facts` and clears it again when dropped.
+struct BaWindow;
+
+impl BaWindow {
+    fn arm(epoch: u64, facts: Option<Arc<Ba>>) -> Self {
+        crate::gpu::native_pass::packet::keymap::arm_window_fixture(epoch, facts.map(|facts| facts as Arc<dyn reach::WriteFacts>));
+        Self
+    }
+}
+
+impl Drop for BaWindow {
+    fn drop(&mut self) { crate::gpu::native_pass::packet::keymap::clear_window_fixture(); }
+}
+
+/// Two draws in a closed-clip buffer and the walk pinned now: the second has the first ordered before it.
+fn ba_walk(rig: &Rig) -> (Cb<'_>, u64, u64, Vec<Resolved>) {
+    let cb = rig.cb(0);
+    cb.clear();
+    cb.set(0x204, CLOSED);
+    let first = cb.draw();
+    let second = cb.draw();
+    let resolved = fold(1, &[cb.entry()]);
+    (cb, first, second, resolved)
+}
+
+#[test]
+fn stamp_7b36_a_draw_the_provider_confirms_and_that_overlaps_nothing_passes() {
+    rig(|rig| {
+        // The facts slot holds all-zero (the rig's default); only the window's provider is told the binding.
+        let (cb, _first, second, resolved) = ba_walk(rig);
+        let elsewhere = rig.base + 0xe000..rig.base + 0xe100;
+        let ba = Ba::new(E, Ok(writes_through(2, elsewhere)));
+        let _window = BaWindow::arm(E, Some(Arc::clone(&ba)));
+        let cell = whole(&cb, &resolved);
+        assert_eq!(named(cell.at_counted(second, false, false)), Ok(1));
+        assert_eq!(cell.credit_at(second), Ok(1));
+        assert!(ba.calls.load(Relaxed) != 0, "the pinned source is the window's provider");
+    });
+}
+
+#[test]
+fn stamp_7b36_a_confirmed_write_over_what_is_reread_refuses_with_the_overlap_refusal() {
+    rig(|rig| {
+        let (cb, _first, second, resolved) = ba_walk(rig);
+        // All-zero would accept; the window's provider says the draw writes the command buffer's own words.
+        let ba = Ba::new(E, Ok(writes_through(0, cb.begin + 8..cb.begin + 12)));
+        let _window = BaWindow::arm(E, Some(ba));
+        let cell = whole(&cb, &resolved);
+        assert_eq!(named(cell.at_counted(second, false, false)), Err("shader_write_unknown"));
+        assert_eq!(named(whole(&cb, &resolved).credit_at(second)), Err("shader_write_unknown"));
+        assert_eq!(row("unstamped_shader_write_unknown"), Some(1));
+    });
+}
+
+#[test]
+fn stamp_7b36_an_absent_or_unarmed_provider_refuses_shader_write_unknown() {
+    rig(|rig| {
+        let (cb, first, second, resolved) = ba_walk(rig);
+        // No window and no facts: today's answer.
+        reach::install(None);
+        let cell = whole(&cb, &resolved);
+        assert_eq!(named(cell.at_counted(first, false, false)), Ok(1));
+        assert_eq!(named(cell.at_counted(second, false, false)), Err("shader_write_unknown"));
+        // A window with no provider (C2-W off at boot): refuses even though an all-zero source is installed.
+        reach::install_all_zero();
+        let _window = BaWindow::arm(E, None);
+        let cell = whole(&cb, &resolved);
+        assert_eq!(named(cell.at(second)), Err("shader_write_unknown"));
+        assert_eq!(named(cell.credit_at(second)), Err("shader_write_unknown"));
+    });
+}
+
+#[test]
+fn stamp_7b36_a_provider_of_another_epoch_refuses_shader_write_unknown() {
+    rig(|rig| {
+        let (cb, _first, second, resolved) = ba_walk(rig);
+        let ba = Ba::new(E + 1, Ok(quiet()));
+        let _window = BaWindow::arm(E + 1, Some(Arc::clone(&ba)));
+        assert_eq!(named(whole(&cb, &resolved).at(second)), Err("shader_write_unknown"));
+        assert_eq!(ba.calls.load(Relaxed), 0, "a provider of another epoch is not asked");
+        // Pinned in the right epoch, then replaced by a newer generation: refused at lookup and at credit.
+        let ba = Ba::new(E, Ok(quiet()));
+        let _window = BaWindow::arm(E, Some(Arc::clone(&ba)));
+        let pinned = whole(&cb, &resolved);
+        assert_eq!(pinned.at(second), Ok(1));
+        ba.epoch.store(E + 1, Release);
+        assert_eq!(named(pinned.at(second)), Err("shader_write_unknown"));
+        assert_eq!(named(pinned.credit_at(second)), Err("shader_write_unknown"));
+    });
+}
+
+#[test]
+fn stamp_7b36_an_unproven_binding_range_refuses_by_its_own_name() {
+    rig(|rig| {
+        let (cb, _first, second, resolved) = ba_walk(rig);
+        let ba = Ba::new(E, Err(reach::FillRefusal::BindingRange));
+        let _window = BaWindow::arm(E, Some(ba));
+        let cell = whole(&cb, &resolved);
+        assert_eq!(named(cell.at_counted(second, false, false)), Err("binding_range_unproven"));
+        assert_eq!(named(whole(&cb, &resolved).credit_at(second)), Err("binding_range_unproven"));
+        assert_eq!(row("unstamped_binding_range_unproven"), Some(1));
+        assert_eq!(row("unstamped_shader_write_unknown"), Some(0));
+        assert_eq!(StampRefusal::BindingRangeUnproven.name(), "binding_range_unproven");
+    });
+}
+
+#[test]
+fn stamp_7b36_stamp_off_makes_no_call_into_the_provider() {
+    rig(|rig| {
+        let (cb, _first, _second, _resolved) = ba_walk(rig);
+        let ba = Ba::new(E, Ok(quiet()));
+        let _window = BaWindow::arm(E, Some(Arc::clone(&ba)));
+        let prepared = prepare(GFX, &[cb.entry()]);
+        // Positive control: with the stamp on, the apply pins the window's provider.
+        apply(1, &prepared, &Default::default());
+        let on = ba.calls.load(Relaxed);
+        assert!(on != 0, "the counter sees the provider");
+        stop();
+        let (reads, calls) = (reach::PIN_READS.with(Cell::get), ba.calls.load(Relaxed));
+        let off = prepare(GFX, &[cb.entry()]);
+        apply(2, &off, &Default::default());
+        assert_eq!((reach::PIN_READS.with(Cell::get), ba.calls.load(Relaxed)), (reads, calls));
+    });
+}
+
 #[test]
 fn stamp_an_earlier_draw_with_a_shader_is_shader_write_unknown_until_facts_exist() {
     rig(|rig| {

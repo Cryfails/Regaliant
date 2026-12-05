@@ -160,6 +160,7 @@ refusals! {
     BlockOffset = "clip_stamp_block_offset",
     HeldRun = "clip_stamp_held_run",
     Shadowing = "clip_stamp_shadowing",
+    BindingRangeUnproven = "binding_range_unproven",
 }
 
 impl StampRefusal {
@@ -2645,6 +2646,7 @@ impl WalkStamp {
         bump(REACH_TICKS, flightrec::now().saturating_sub(start));
         match verdict {
             reach::Reach::ProvenNone if current() => Ok(()),
+            reach::Reach::BindingRangeUnproven if current() => Err(StampRefusal::BindingRangeUnproven),
             _ => Err(StampRefusal::ShaderWriteUnknown),
         }
     }

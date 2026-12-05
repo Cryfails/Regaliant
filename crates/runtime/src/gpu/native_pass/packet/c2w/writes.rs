@@ -236,4 +236,55 @@ mod tests {
         map.invalidate();
         assert_eq!(fill_of(&facts, key()), None);
     }
+
+    use crate::gpu::native_pass::clip::stamp::reach::{Reach, reach_of};
+
+    fn reach_for(facts: Arc<dyn WriteFacts>, key: DrawKey, reread: std::ops::Range<u64>) -> Reach {
+        reach_of(facts, &|visit| { visit(Some(key)); }, &|| vec![reread.clone()])
+    }
+
+    #[test]
+    fn ba_7b36_a_confirmed_draw_that_overlaps_nothing_is_proven_none() {
+        let (_map, facts) = confirmed(NativeStore::p7_fixture_lowering(0, VERSION), &[(TargetKind::Color, 0x1000..0x2000)]);
+        assert_eq!(reach_for(facts, key(), 0x8000..0x8100), Reach::ProvenNone);
+    }
+
+    #[test]
+    fn ba_7b36_a_confirmed_target_over_what_is_reread_is_unknown() {
+        let (_map, facts) = confirmed(NativeStore::p7_fixture_lowering(0, VERSION), &[(TargetKind::Color, 0x1000..0x2000)]);
+        assert_eq!(reach_for(facts, key(), 0x1800..0x1900), Reach::Unknown);
+    }
+
+    #[test]
+    fn ba_7b36_an_unproven_binding_range_is_its_own_refusal() {
+        let mut lowered = NativeStore::p7_fixture_lowering(0, VERSION);
+        lowered.vertex.bound_slots = Some(1 << 63);
+        let (_map, facts) = confirmed(lowered, &[(TargetKind::Color, 0x1000..0x2000)]);
+        assert_eq!(reach_for(facts, key(), 0x8000..0x8100), Reach::BindingRangeUnproven);
+    }
+
+    #[test]
+    fn ba_7b36_the_whole_key_must_match_a_confirmed_record() {
+        let (_map, facts) = confirmed(NativeStore::p7_fixture_lowering(0, VERSION), &[(TargetKind::Color, 0x1000..0x2000)]);
+        let mut caller = key();
+        caller.depth = 1;
+        caller.callers[0] = 0x500;
+        for other in [DrawKey { ordinal: 3, ..key() }, DrawKey { sequence: 4, ..key() }, DrawKey { entry: 2, ..key() },
+            DrawKey { packet: 0x1004, ..key() }, caller]
+        {
+            assert_eq!(reach_for(Arc::clone(&facts), other, 0x8000..0x8100), Reach::Unknown, "{other:?}");
+        }
+    }
+
+    #[test]
+    fn ba_7b36_a_pending_or_stale_record_is_unknown() {
+        TEST_LOWERED.with(|slot| slot.set(Some(Box::leak(Box::new(NativeStore::p7_fixture_lowering(0, VERSION))))));
+        let map = KeyMap::arm(EPOCH).unwrap();
+        let _reservation = map.reserve(EPOCH, Some(key())).unwrap();
+        let facts = provider(true, EPOCH, &map).unwrap();
+        assert_eq!(reach_for(Arc::clone(&facts), key(), 0x8000..0x8100), Reach::Unknown, "reserved, not published");
+        let (map, facts) = confirmed(NativeStore::p7_fixture_lowering(0, VERSION), &[]);
+        map.invalidate();
+        assert_eq!(reach_for(facts, key(), 0x8000..0x8100), Reach::Unknown);
+    }
 }

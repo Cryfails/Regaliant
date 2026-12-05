@@ -9,7 +9,9 @@
 //! metadata, streamout), and whether its shaders store only through bindings (`no_address_stores`). The answer is
 //! `ProvenNone` only when every earlier draw has that flag set and every writable binding and target it has is
 //! disjoint from the ranges the lookup rereads. Anything else is `Unknown`, and the
-//! stamp refuses by the name `shader_write_unknown`. With no source installed (until P3a fills one in), every
+//! stamp refuses by the name `shader_write_unknown` (`binding_range_unproven` where the source says a shader writes
+//! through a binding whose range it cannot prove). In a run the source is C2-W's provider of the armed key-map window
+//! (`keymap::pin_facts`); a window without one refuses. With no source installed (until P3a fills one in), every
 //! lookup that has an earlier draw is `Unknown`: no clip credit flows, as with every other gate shut until P3.
 //!
 //! Cost: one `fill` per earlier draw per lookup, at most `REACH_CAP`; the first earlier draw ends the lookup
@@ -18,10 +20,12 @@
 
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::Ordering::Acquire;
 
 use parking_lot::RwLock;
 
 use super::{bump, merge, REACH_LOOKUPS};
+use crate::gpu::native_pass::packet::keymap;
 
 /// Shader stages a draw's facts cover, in the order P3a names them (graphics stages and compute).
 pub(in crate::gpu) const STAGES: usize = 6;
@@ -32,6 +36,8 @@ pub(in crate::gpu) const REACH_CAP: u64 = 4096;
 pub(in crate::gpu) enum Reach {
     ProvenNone,
     Unknown,
+    /// The source proved the draw's shader writes through a binding, and no range for it (`binding_range_unproven`).
+    BindingRangeUnproven,
 }
 
 /// A binding a shader writes through: its stage, binding slot, and the guest byte range it covers (known at
@@ -94,7 +100,6 @@ impl DrawKey {
 
 
 /// Why a source has no facts for a key.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::gpu) enum FillRefusal {
     /// No confirmed record for the key and epoch (`shader_write_unknown`).
@@ -111,7 +116,6 @@ pub(in crate::gpu) trait WriteFacts: Send + Sync {
     /// sealed and bound in its submission in `epoch`. False: no facts for that key and epoch.
     fn fill(&self, key: &DrawKey, epoch: u64, out: &mut DrawWrites) -> bool;
     /// `fill`, naming the refusal. A source that cannot tell a binding range from an unknown key keeps this default.
-    #[allow(dead_code)]
     fn fill_checked(&self, key: &DrawKey, epoch: u64, out: &mut DrawWrites) -> Result<(), FillRefusal> {
         if self.fill(key, epoch, out) { Ok(()) } else { Err(FillRefusal::Unknown) }
     }
@@ -138,13 +142,24 @@ impl Pinned {
     pub(super) fn complete_through(&self, queue: u32) -> u64 { self.source.complete_through(queue) }
 }
 
+/// The source ordered apply pins: C2-W's confirmed draw-writes provider while its key-map window is armed (and only
+/// for the stamp's own epoch; a window whose provider is missing or of another epoch pins nothing, so every earlier
+/// draw is `shader_write_unknown`, never the installed source below). With no window, the installed source (none in
+/// a run: every lookup with an earlier draw is `Unknown`, as before).
 pub(super) fn pin() -> Option<Pinned> {
     #[cfg(test)]
     PIN_READS.with(|reads| reads.set(reads.get() + 1));
-    // Drop the registry guard before calling into the provider.
-    let source = FACTS.read().clone()?;
+    match keymap::pin_facts(super::EPOCH.load(Acquire), true) {
+        keymap::PinFacts::Source(source) => Some(pin_source(source)),
+        keymap::PinFacts::Refused | keymap::PinFacts::Busy => None,
+        // Drop the registry guard before calling into the provider.
+        keymap::PinFacts::NoWindow => FACTS.read().clone().map(pin_source),
+    }
+}
+
+fn pin_source(source: Arc<dyn WriteFacts>) -> Pinned {
     let epoch = source.epoch();
-    Some(Pinned { source, epoch })
+    Pinned { source, epoch }
 }
 
 #[cfg(test)]
@@ -170,6 +185,16 @@ impl WriteFacts for AllZero {
 #[cfg(test)]
 pub(in crate::gpu) fn install_all_zero() {
     install(Some(Arc::new(AllZero)));
+}
+
+/// `shader_writes_reach` over a source pinned now (tests of a real source).
+#[cfg(test)]
+pub(in crate::gpu) fn reach_of(
+    source: Arc<dyn WriteFacts>,
+    earlier: &dyn Fn(&mut dyn FnMut(Option<DrawKey>) -> bool),
+    ranges: &dyn Fn() -> Vec<Range<u64>>,
+) -> Reach {
+    shader_writes_reach(Some(&pin_source(source)), earlier, ranges)
 }
 
 /// Whether everything `writes` can write (the bindings its set bits name and its fixed-function targets) is
@@ -221,7 +246,11 @@ pub(super) fn shader_writes_reach(
         writes.bindings.clear();
         writes.targets.clear();
         writes.no_address_stores = false;
-        if !facts.source.fill(&key, facts.epoch, &mut writes) { verdict = Reach::Unknown; return false; }
+        match facts.source.fill_checked(&key, facts.epoch, &mut writes) {
+            Ok(()) => {}
+            Err(FillRefusal::Unknown) => { verdict = Reach::Unknown; return false; }
+            Err(FillRefusal::BindingRange) => { verdict = Reach::BindingRangeUnproven; return false; }
+        }
         // A shader that may store through a raw address can write anywhere, whatever bindings and targets are listed.
         if !writes.no_address_stores { verdict = Reach::Unknown; return false; }
         if writes.write_bits.iter().all(|&bits| bits == 0) && writes.targets.is_empty() { return true; }

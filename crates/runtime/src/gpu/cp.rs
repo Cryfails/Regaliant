@@ -9999,6 +9999,9 @@ impl Cp {
         }
         self.depth += 1;
         if self.depth == 1 { self.whole.enter(addr, size); }
+        // (The whole Spot pass's one per-buffer flag: false off and in a buffer with no pass, so the loop pays one local
+        // test, and neither the loop top nor `packet` reads the pass state. A child buffer of an open pass starts true.)
+        let mut whole_live = !self.whole.idle();
         let mut cur = addr;
         let mut end = addr + 4 * size as u64;
         let w_chunk = super::native_pass::rres_w::chunk(super::native_pass::packet::w_epoch(), end);
@@ -10070,12 +10073,15 @@ impl Cp {
                     f.fence_epoch = None;
                 }
             }
-            if self.depth == 1 && !self.whole.idle() {
+            if whole_live {
                 // (The whole Spot pass: its bind opens it, its close records it, a refusal replays from the bind.)
-                if let super::native_pass::packet::whole::Step::Replay { at } = self.whole_step(cur, end) {
-                    cur = at;
-                    continue;
+                if self.depth == 1 {
+                    if let super::native_pass::packet::whole::Step::Replay { at } = self.whole_step(cur, end) {
+                        cur = at;
+                        continue;
+                    }
                 }
+                whole_live = !self.whole.idle();
             }
             if cur >= end {
                 // Past a run, the buffer's end is a stop (what was recorded
@@ -10546,7 +10552,10 @@ impl Cp {
                 super::core2::rcsc::pkt_pre_serial();
                 super::native_pass::price::packet_begin(cur, n + 1, opcode, h);
             }
-            let flow = if STREAMOUT {
+            // (An open whole Spot pass runs no draw or dispatch: the close records them, a refusal replays them.)
+            let flow = if whole_live && self.whole.open() && self.whole_suppress(opcode, cur) {
+                Flow::Next
+            } else if STREAMOUT {
                 self.packet_with_streamout::<A7>(opcode, h, cur, n, &p, limit)
             } else {
                 self.packet::<A7, false>(opcode, h, cur, n, &p, limit)
@@ -10741,8 +10750,6 @@ impl Cp {
     }
 
     fn packet<const A7: bool, const STREAMOUT: bool>(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32, to: u64) -> Flow {
-        // (An open whole Spot pass runs no draw or dispatch: the close records them, a refusal replays them.)
-        if self.whole.open() && self.whole_suppress(opcode, at) { return Flow::Next; }
         let gate = super::native_pass::GATE.load(Ordering::Relaxed);
         let _native = super::native_pass::witness::begin_packet(gate, opcode, at, n + 1);
         use super::native_pass::packet::{BeginRoute, StopBefore};

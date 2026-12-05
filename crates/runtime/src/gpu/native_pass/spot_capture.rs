@@ -633,18 +633,46 @@ pub(in crate::gpu::native_pass) fn spot_pass(
 
 /// The closed Spot passes of `epoch` whose bind cursor lies in `[lo, hi)`, sorted by bind cursor. A pass whose seal
 /// carries any refusal has no window (the CP never tries it), so this lists only passes the capture itself found whole.
+/// Each window is returned once: it leaves the shard's list as it is returned, so a later lookup over the same range (the
+/// next frame's, the cb ring reused) never finds an old frame's window again, and the shard's room is freed for new ones.
+/// A window returned and not consumed is named by the whole-pass accounting (`whole::spot_found`, `spot_state`).
 /// Takes each shard's lock without waiting (a busy shard contributes none: the pass runs old). Armed boots only.
 pub(in crate::gpu::native_pass) fn windows_in(epoch: u64, lo: u64, hi: u64) -> Vec<SealWindow> {
     let Some(store) = STORE.get() else { return Vec::new() };
     if !enabled(epoch) { return Vec::new(); }
+    windows_in_store(store, epoch, lo, hi)
+}
+
+fn windows_in_store(store: &Store, epoch: u64, lo: u64, hi: u64) -> Vec<SealWindow> {
     let mut found = Vec::new();
     for shard in &store.shards {
-        let Some(shard) = shard.try_lock() else { super::whole::spot_event(epoch, super::whole::name::SHARD_BUSY); continue };
+        let Some(mut shard) = shard.try_lock() else { super::whole::spot_event(epoch, super::whole::name::SHARD_BUSY); continue };
         if shard.epoch != epoch { continue; }
-        found.extend(shard.windows.iter().filter(|w| w.epoch == epoch && lo <= w.bind && w.bind < hi).copied());
+        shard.windows.retain(|w| {
+            let hit = w.epoch == epoch && lo <= w.bind && w.bind < hi;
+            if hit { found.push(*w); }
+            !hit
+        });
     }
     found.sort_by_key(|w| w.bind);
     found
+}
+
+/// A store of its own holding `windows` (all in one shard of `epoch`), for the tests of the lookup.
+#[cfg(test)]
+pub(in crate::gpu::native_pass) struct TestWindows(Store);
+
+#[cfg(test)]
+impl TestWindows {
+    pub(in crate::gpu::native_pass) fn new(epoch: u64) -> Self {
+        let store = Store::new();
+        store.shards[0].lock().epoch = epoch;
+        Self(store)
+    }
+    /// A closed pass's window, as the close queues it (the shard's list, newest last).
+    pub(in crate::gpu::native_pass) fn close(&self, window: SealWindow) { self.0.shards[0].lock().windows.push_back(window); }
+    pub(in crate::gpu::native_pass) fn find(&self, epoch: u64, lo: u64, hi: u64) -> Vec<SealWindow> { windows_in_store(&self.0, epoch, lo, hi) }
+    pub(in crate::gpu::native_pass) fn queued(&self) -> usize { self.0.shards[0].lock().windows.len() }
 }
 
 /// A guest submit of command buffers `buffers` (address, dwords): every pass of `epoch` still open whose bind lies in
@@ -2568,6 +2596,26 @@ mod tests {
         super::super::whole::spot_found_for_test(&[oldest]);
         run_to_close(&mut f, RETAINED as u64 + 2, Some(0x1000), Some(Generation::Ordered(23)));
         assert_eq!(whole_tokens(), [("spot_window_evicted", 1)]);
+    }
+
+    #[test]
+    fn a_window_is_returned_once_and_a_window_outside_the_range_or_the_epoch_stays() {
+        let _g = super::super::whole::quiet();
+        let store = TestWindows::new(7);
+        let w = |bind_serial: u64, bind: u64, epoch: u64| SealWindow { epoch, producer: 1, bind_serial, cb: 0x100, bind, close: bind + 0x40 };
+        for window in [w(1, 0x1000, 7), w(2, 0x1100, 7), w(3, 0x3000, 7), w(4, 0x1200, 8)] { store.close(window); }
+        let first = store.find(7, 0x1000, 0x2000);
+        assert_eq!(first.iter().map(|x| x.bind_serial).collect::<Vec<_>>(), [1, 2]);
+        // Looked up again over the same range: nothing (a reused cb ring never finds the old frame's windows).
+        assert!(store.find(7, 0x1000, 0x2000).is_empty());
+        // What was outside the range or of another epoch is still queued, and found by its own lookup, once.
+        assert_eq!(store.queued(), 2);
+        assert_eq!(store.find(7, 0x3000, 0x4000).len(), 1);
+        assert!(store.find(7, 0x3000, 0x4000).is_empty());
+        assert_eq!(store.queued(), 1);
+        // The next frame's window at the same bind is the only one the next lookup returns.
+        store.close(w(5, 0x1000, 7));
+        assert_eq!(store.find(7, 0x1000, 0x2000).iter().map(|x| x.bind_serial).collect::<Vec<_>>(), [5]);
     }
 
     #[test]

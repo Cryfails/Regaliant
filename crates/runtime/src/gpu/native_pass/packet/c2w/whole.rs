@@ -282,16 +282,48 @@ type PassAt = (u64, u64);
 /// The accounting. `opened` counts the passes the capture opened (every Spot open it was asked for, lost ones included).
 /// `fates` holds each pass's one outcome by (producer, bind serial): published, replayed, or a refusal's name. A pass named
 /// twice keeps its first outcome and counts in `refated`, which the report prints. `found` holds the windows some root
-/// buffer's lookup returned.
+/// buffer's lookup returned (a lookup removes what it returns, so each window is found once). `pairs` holds the shader
+/// pair class of each pass whose draws' pairs were read (`spot_pair`); a pass with none is `Unresolved`.
 #[derive(Default)]
 struct Ledger {
     opened: u64,
     fates: BTreeMap<PassAt, &'static str>,
     found: BTreeSet<PassAt>,
     refated: u64,
+    pairs: BTreeMap<PassAt, PairKind>,
 }
 
-static LEDGER: Mutex<Ledger> = Mutex::new(Ledger { opened: 0, fates: BTreeMap::new(), found: BTreeSet::new(), refated: 0 });
+static LEDGER: Mutex<Ledger> = Mutex::new(Ledger { opened: 0, fates: BTreeMap::new(), found: BTreeSet::new(), refated: 0, pairs: BTreeMap::new() });
+
+/// The one Spot shader pair that binds no image or sampler (`vs`, `ps` code hashes; KB rperf-r365).
+const PAIR_22D: (u64, u64) = (0x22d2_5010_1b38_605c, 0x4529_5a6a_c80f_2c33);
+
+/// The shader pair class of a pass, for `NPASS SPOT_FATE_PAIR`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum PairKind {
+    /// Every draw's pair is proven and is `PAIR_22D`.
+    Pair22d,
+    /// Every draw's pair is proven and none is `PAIR_22D`.
+    Other,
+    /// Any draw's pair unproven, no draw, or `PAIR_22D` mixed with another pair.
+    Unresolved,
+}
+
+/// The shader pair of each draw of the pass `(producer, serial)` as its draw receipts proved it (`None`: not proven; `ps`
+/// `None`: no pixel stage), classified once per pass (the first call stays). Count only. No hook in this tree calls it
+/// outside the tests: the capture here carries no code hash per draw (the executor's `DrawPair` is read by the Spot capture
+/// tool's own branch), so every pass reports as unresolved until that read is merged.
+#[allow(dead_code)]
+pub(in crate::gpu) fn spot_pair(epoch: u64, producer: u64, serial: u64, draws: &[Option<(u64, Option<u64>)>]) {
+    if !spot_counting(epoch) { return; }
+    let kind = if draws.is_empty() || draws.iter().any(Option::is_none) {
+        PairKind::Unresolved
+    } else {
+        let hits = draws.iter().flatten().filter(|&&(vs, ps)| (vs, ps) == (PAIR_22D.0, Some(PAIR_22D.1))).count();
+        match hits { 0 => PairKind::Other, n if n == draws.len() => PairKind::Pair22d, _ => PairKind::Unresolved }
+    };
+    LEDGER.lock().pairs.entry((producer, serial)).or_insert(kind);
+}
 
 /// Whether `epoch` is the window being accounted.
 #[inline]
@@ -370,6 +402,10 @@ struct SpotState {
     /// Outcomes by name, from the passes' own fates.
     fates: BTreeMap<&'static str, u64>,
     refated: u64,
+    /// The same buckets as `fates` and the three below, split by shader pair class (`PairKind` order), and how many passes
+    /// had their pairs read at all.
+    by_pair: [BTreeMap<&'static str, u64>; 3],
+    pairs_read: usize,
     /// Passes still open with no outcome, queued windows no lookup found, queued windows found but with no outcome yet.
     open_unnamed: u64,
     outside_root: u64,
@@ -393,13 +429,27 @@ fn spot_state(epoch: u64) -> SpotState {
     let ledger = LEDGER.lock();
     let mut fates = BTreeMap::new();
     for name in ledger.fates.values() { *fates.entry(*name).or_insert(0u64) += 1; }
-    let open_unnamed = open.iter().filter(|k| !ledger.fates.contains_key(k)).count() as u64;
-    let (mut outside_root, mut unresolved) = (0, 0);
+    let kind_of = |key: &PassAt| ledger.pairs.get(key).copied().unwrap_or(PairKind::Unresolved) as usize;
+    let mut by_pair: [BTreeMap<&'static str, u64>; 3] = Default::default();
+    for (key, name) in &ledger.fates { *by_pair[kind_of(key)].entry(*name).or_insert(0) += 1; }
+    let open_unnamed_keys: Vec<&(u64, u64)> = open.iter().filter(|k| !ledger.fates.contains_key(k)).collect();
+    let open_unnamed = open_unnamed_keys.len() as u64;
+    for key in open_unnamed_keys { *by_pair[kind_of(key)].entry(name::OPEN_AT_DISARM).or_insert(0) += 1; }
+    // (A window a lookup returned left the shard's list: found, with no outcome, it is still unresolved. A queued window
+    // some lookup found is the same pass, counted once.)
+    let mut outside_root = 0;
+    let mut stranded: BTreeSet<PassAt> = ledger.found.iter().filter(|k| !ledger.fates.contains_key(k)).copied().collect();
     for key in queued.iter().filter(|k| !ledger.fates.contains_key(k)) {
-        if ledger.found.contains(key) { unresolved += 1 } else { outside_root += 1 }
+        if ledger.found.contains(key) { stranded.insert(*key); } else {
+            outside_root += 1;
+            *by_pair[kind_of(key)].entry(name::OUTSIDE_ROOT).or_insert(0) += 1;
+        }
     }
+    let unresolved = stranded.len() as u64;
+    for key in &stranded { *by_pair[kind_of(key)].entry(name::UNRESOLVED).or_insert(0) += 1; }
     let counts = COUNTS.lock();
-    SpotState { counters, open_at_disarm, opened: ledger.opened, fates, refated: ledger.refated, open_unnamed, outside_root, unresolved,
+    SpotState { counters, open_at_disarm, opened: ledger.opened, fates, refated: ledger.refated, by_pair, pairs_read: ledger.pairs.len(),
+        open_unnamed, outside_root, unresolved,
         layer_passes: counts.layer_passes, layers: counts.layers.iter().map(|(n, c)| (*n, *c)).collect(),
         layers_only: counts.layers_only.iter().map(|(n, c)| (*n, *c)).collect(), cbinit: crate::gpu::native_pass::order::cbinit_cost() }
 }
@@ -426,6 +476,17 @@ fn render_spot(out: &mut String, label: &str, view: &str, state: &SpotState) {
     }
     for (name, count) in &buckets { let _ = write!(out, " {name}={count}"); }
     let _ = writeln!(out);
+    // The same accounting by shader pair: one row for the buffer-only pair, one for every other proven pair, one for the
+    // passes with an unproven or mixed pair (all of them while no draw's pair is read).
+    for (kind, pair) in [(PairKind::Pair22d, format!("{:#x}:{:#x}", PAIR_22D.0, PAIR_22D.1)),
+        (PairKind::Other, "other".to_owned()), (PairKind::Unresolved, "unresolved".to_owned())]
+    {
+        let fates = &state.by_pair[kind as usize];
+        let _ = write!(out, "NPASS SPOT_FATE_PAIR label={label} view={view} pair={pair} passes={}", fates.values().sum::<u64>());
+        for (name, count) in fates { let _ = write!(out, " {name}={count}"); }
+        if kind == PairKind::Unresolved && state.pairs_read == 0 { let _ = write!(out, " why=no_proven_pair_read"); }
+        let _ = writeln!(out);
+    }
     // The seal's layers: every condition a closed pass fails, not only its first (a pass can add to several).
     let _ = write!(out, "NPASS SPOT_LAYERS label={label} view={view} passes={}", state.layer_passes);
     for (name, count) in &state.layers { let _ = write!(out, " {name}={count}"); }
@@ -972,11 +1033,16 @@ impl<S> WholeCp<S> {
             if !self.idle() { self.clear(); }
             return;
         }
+        let epoch = super::super::epoch();
+        self.take_windows(|| seal::windows_in(epoch, addr, addr + 4 * u64::from(size)));
+    }
+
+    /// `enter`'s body over a lookup: the root buffer's windows, each returned once (the lookup removes what it returns).
+    fn take_windows(&mut self, lookup: impl FnOnce() -> Vec<SealWindow>) {
         self.occurrence = 0;
         // (A window the last buffer's walk never reached is named, not forgotten.)
         for win in self.pending.drain(..) { spot_drop(win.epoch, win.producer, win.bind_serial, name::BIND_UNREACHED); }
-        let epoch = super::super::epoch();
-        self.pending = seal::windows_in(epoch, addr, addr + 4 * u64::from(size));
+        self.pending = lookup();
         spot_found(&self.pending);
         // (The windows are sorted by bind cursor; the CP meets them in order.)
         self.pending.reverse();
@@ -2427,6 +2493,7 @@ mod tests {
         spot_event(1, name::SHARD_BUSY);
         spot_evicted(1, &window(&[0]));
         spot_found(&[window(&[0])]);
+        spot_pair(1, 2, 3, &[Some((PAIR_22D.0, Some(PAIR_22D.1)))]);
         // The CP's own paths: a bind passed, a window met no bind.
         let mem = standard();
         let mut wcp = pending(&mem);
@@ -2436,7 +2503,114 @@ mod tests {
         render_rows(&mut rows, "A", Some(1));
         assert_eq!(rows, "");
         let ledger = LEDGER.lock();
-        assert_eq!((ledger.opened, ledger.fates.len(), ledger.found.len(), ledger.refated), (0, 0, 0, 0));
+        assert_eq!((ledger.opened, ledger.fates.len(), ledger.found.len(), ledger.refated, ledger.pairs.len()), (0, 0, 0, 0, 0));
+    }
+
+    /// A pass of `serial` (producer 2): the capture opened it and `fate` ended it.
+    fn fated(serial: u64, fate: &'static str) {
+        spot_opened(1);
+        spot_fate(1, 2, serial, fate);
+    }
+
+    fn pair_rows(rows: &str) -> Vec<&str> { rows.lines().filter(|l| l.starts_with("NPASS SPOT_FATE_PAIR ")).collect() }
+
+    #[test]
+    fn fates_by_shader_pair_bucket_a_proven_22d_pass_an_other_pass_and_every_unproven_or_mixed_pass() {
+        let _g = gate();
+        spot_arm_for_test(1);
+        let ps = Some(PAIR_22D.1);
+        fated(1, name::PUBLISHED);
+        let mut rows = String::new();
+        render_rows(&mut rows, "M", Some(1));
+        // No draw's pair was read: every pass is unresolved, and the row says why.
+        assert_eq!(pair_rows(&rows), [
+            "NPASS SPOT_FATE_PAIR label=M view=1 pair=0x22d250101b38605c:0x45295a6ac80f2c33 passes=0",
+            "NPASS SPOT_FATE_PAIR label=M view=1 pair=other passes=0",
+            "NPASS SPOT_FATE_PAIR label=M view=1 pair=unresolved passes=1 published=1 why=no_proven_pair_read"], "{rows}");
+        spot_pair(1, 2, 1, &[Some((PAIR_22D.0, ps)), Some((PAIR_22D.0, ps))]);
+        fated(2, "depth_target_unproved");
+        spot_pair(1, 2, 2, &[Some((1, Some(2))), Some((3, None))]);
+        // An unproven draw, a mixed pass, a pass with no draw, and a pass whose pairs were never read.
+        fated(3, name::PUBLISHED);
+        spot_pair(1, 2, 3, &[Some((PAIR_22D.0, ps)), None]);
+        fated(4, "depth_target_unproved");
+        spot_pair(1, 2, 4, &[Some((PAIR_22D.0, ps)), Some((1, Some(2)))]);
+        fated(5, name::OPEN_BUSY);
+        spot_pair(1, 2, 5, &[]);
+        fated(6, name::PUBLISHED);
+        // The first read of a pass stays.
+        spot_pair(1, 2, 6, &[Some((9, ps))]);
+        spot_pair(1, 2, 6, &[Some((PAIR_22D.0, ps))]);
+        let mut rows = String::new();
+        render_rows(&mut rows, "M", Some(1));
+        assert_eq!(pair_rows(&rows), [
+            "NPASS SPOT_FATE_PAIR label=M view=1 pair=0x22d250101b38605c:0x45295a6ac80f2c33 passes=1 published=1",
+            "NPASS SPOT_FATE_PAIR label=M view=1 pair=other passes=2 depth_target_unproved=1 published=1",
+            "NPASS SPOT_FATE_PAIR label=M view=1 pair=unresolved passes=3 depth_target_unproved=1 published=1 spot_open_busy=1"], "{rows}");
+        // The pair rows split the SPOT_ACCOUNT buckets: nothing counted twice or dropped.
+        assert!(rows.contains("opened_by_capture=6 accounted=6 refated=0 depth_target_unproved=2 published=3 spot_open_busy=1"), "{rows}");
+    }
+
+    #[test]
+    fn a_window_a_lookup_returned_is_not_found_again_and_its_pass_is_named_once() {
+        let _g = gate();
+        spot_arm_for_test(1);
+        claimed();
+        let _device = defer::test_device();
+        let mem = standard();
+        let end = BASE + 4 * mem.len() as u64;
+        let store = seal::TestWindows::new(1);
+        let mut wcp: WholeCp<Vec<u32>> = WholeCp::default();
+        // Frame one: window 10 closes at the bind, the buffer is entered, the CP walks it and it publishes.
+        spot_opened(1);
+        store.close(SealWindow { bind_serial: 10, ..window(&mem) });
+        wcp.take_windows(|| store.find(1, BASE, end));
+        assert_eq!(wcp.pending.len(), 1);
+        assert_eq!(walk(&mut wcp, &mut FakePort::new(), &FakeSource::new(), &mem).steps, [Step::Published]);
+        // Frame two reuses the ring: window 11 closes at the same bind. Only 11 is found, tried, and published.
+        spot_opened(1);
+        store.close(SealWindow { bind_serial: 11, ..window(&mem) });
+        wcp.take_windows(|| store.find(1, BASE, end));
+        assert_eq!(wcp.pending.iter().map(|w| w.bind_serial).collect::<Vec<_>>(), [11]);
+        assert_eq!(walk(&mut wcp, &mut FakePort::new(), &FakeSource::new(), &mem).steps, [Step::Published]);
+        assert_eq!(store.queued(), 0);
+        let _ = defer::release();
+        assert_eq!(totals().3, []);
+        let mut rows = String::new();
+        render_rows(&mut rows, "M", Some(1));
+        assert!(rows.contains("opened_by_capture=2 accounted=2 refated=0 published=2"), "{rows}");
+        assert!(!rows.contains("pass_bind_passed") && !rows.contains("unaccounted="), "{rows}");
+    }
+
+    #[test]
+    fn a_window_removed_by_its_lookup_and_never_consumed_stays_accounted_exactly_once() {
+        let _g = gate();
+        spot_arm_for_test(1);
+        let mem = standard();
+        let end = BASE + 4 * mem.len() as u64;
+        let store = seal::TestWindows::new(1);
+        let mut wcp: WholeCp<Vec<u32>> = WholeCp::default();
+        spot_opened(1);
+        store.close(SealWindow { bind_serial: 20, ..window(&mem) });
+        wcp.take_windows(|| store.find(1, BASE, end));
+        assert_eq!(store.queued(), 0);
+        // The CP stopped before its walk (`clear`): the window left the shard's list, and the report still names it.
+        wcp.clear();
+        let mut rows = String::new();
+        render_rows(&mut rows, "M", Some(1));
+        assert!(rows.contains("opened_by_capture=1 accounted=1 refated=0 spot_window_unresolved=1"), "{rows}");
+        assert!(!rows.contains("unaccounted="), "{rows}");
+        // Held by the CP and not reached by the walk of the next buffer: the pass is named by its own fate, once, and the
+        // unresolved count gives it up.
+        wcp.take_windows(|| store.find(1, BASE, end));
+        wcp.pending.push(SealWindow { bind_serial: 21, ..window(&mem) });
+        spot_opened(1);
+        spot_found(&wcp.pending);
+        wcp.take_windows(Vec::new);
+        let mut rows = String::new();
+        render_rows(&mut rows, "M", Some(1));
+        assert!(rows.contains("opened_by_capture=2 accounted=2 refated=0 pass_bind_unreached=1 spot_window_unresolved=1"), "{rows}");
+        assert!(!rows.contains("unaccounted="), "{rows}");
     }
 
     // ----- the settle span, the write set and streamout (items 1-3) -----

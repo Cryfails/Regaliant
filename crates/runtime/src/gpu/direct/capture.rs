@@ -1602,7 +1602,7 @@ fn program(
             code,
             code_hash: p.hash,
             spec: spec.to_words(),
-            spirv_hash: words_hash(&crate::gpu::exec::module_code_for_objects(&p.tr.out.spirv)),
+            spirv_hash: words_hash(&crate::gpu::spirv_code::module_code_for_objects(&p.tr.out.spirv)),
             original_modules: Vec::new(),
             write_bits: Some(p.tr.plan.resources.iter().map(|resource| ResourceWriteBits {
                 written: resource.written,

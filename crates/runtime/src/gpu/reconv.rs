@@ -1,6 +1,6 @@
 //! The subgroup reconvergence check (`check`, once at start): whether a subgroup's invocations
 //! are back together at a structured merge on this device, without maximal reconvergence declared
-//! and (where the device offers it) with it (`exec::declare_max_reconvergence`,
+//! and (where the device offers it) with it (`spirv_code::declare_max_reconvergence`,
 //! `vk::max_reconvergence`). The translation's cross-lane reads assume they are (RENDERER.md "Wave
 //! semantics"); NVIDIA's RTX 40 series brings them together without the declaration. The log line
 //! says how many invocations of 32 each subgroup held after a loop that only odd invocations run
@@ -273,7 +273,7 @@ pub fn check() {
     };
     let plain = run(&code).map(|r| summary(&r)).unwrap_or_else(|e| format!("failed ({e})"));
     let declared = if super::vk::max_reconvergence() {
-        match super::exec::declare_max_reconvergence(&code) {
+        match super::spirv_code::declare_max_reconvergence(&code) {
             Some(d) => run(&d).map(|r| summary(&r)).unwrap_or_else(|e| format!("failed ({e})")),
             None => "not made".into(),
         }
@@ -437,7 +437,7 @@ pub fn nan_check() {
     let plain = summary(dispatch(&code, &init));
     let offered = super::vk::nan_preserve_offered();
     let declared = if offered & 2 != 0 {
-        match super::exec::declare_float_modes(&code, super::exec::NAN_PRESERVE_MODES, offered) {
+        match super::spirv_code::declare_float_modes(&code, super::spirv_code::NAN_PRESERVE_MODES, offered) {
             Some(d) => summary(dispatch(&d, &init)),
             None => "not made".into(),
         }
@@ -454,7 +454,7 @@ mod tests {
     #[test]
     fn kernel_assembles() {
         let code = super::kernel().expect("kernel");
-        let declared = crate::gpu::exec::declare_max_reconvergence(&code).expect("declared form");
+        let declared = crate::gpu::spirv_code::declare_max_reconvergence(&code).expect("declared form");
         assert_eq!(declared.len(), code.len() + 1 + 8 + 3);
         if let Some(dir) = std::env::var_os("RECONV_SPV_DUMP") {
             let dir = std::path::PathBuf::from(dir);
@@ -470,7 +470,7 @@ mod tests {
     fn nan_kernel_assembles() {
         let code = super::nan_kernel().expect("kernel");
         assert_eq!(code[0], 0x0723_0203);
-        let declared = crate::gpu::exec::declare_float_modes(&code, crate::gpu::exec::NAN_PRESERVE_MODES, 2).expect("declared form");
+        let declared = crate::gpu::spirv_code::declare_float_modes(&code, crate::gpu::spirv_code::NAN_PRESERVE_MODES, 2).expect("declared form");
         assert!(declared.len() > code.len());
         if let Some(dir) = std::env::var_os("RECONV_SPV_DUMP") {
             let dir = std::path::PathBuf::from(dir);

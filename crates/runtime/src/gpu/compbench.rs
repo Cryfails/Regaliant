@@ -1351,7 +1351,7 @@ pub fn run(args: &[String], src: &dsconfig::zar::Source) -> i32 {
     }
     // (DS_CB_NONCE=0: modules as translated, which the driver's shader
     // cache may serve.)
-    super::exec::FORCE_NONCE.store(std::env::var("DS_CB_NONCE").ok().as_deref() != Some("0"), std::sync::atomic::Ordering::Relaxed);
+    super::spirv_code::FORCE_NONCE.store(std::env::var("DS_CB_NONCE").ok().as_deref() != Some("0"), std::sync::atomic::Ordering::Relaxed);
     if let Err(e) = super::vk::init() {
         crate::error!("compile bench: Vulkan: {e}");
         return 2;

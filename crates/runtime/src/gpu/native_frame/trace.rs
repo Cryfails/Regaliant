@@ -13,7 +13,7 @@
 //! start (no words; `base` is the reader's submission count). The indirect buffers a buffer reaches
 //! come before it in the file, so a replay in file order finds them in memory.
 
-use super::effects::{LabelBook, SparseHost};
+use super::effects::{Host, LabelBook, SparseHost};
 use super::reader::Reader;
 use super::{Counts, QueueWindow, Skips, WindowEnd, render_rows};
 use parking_lot::Mutex;
@@ -165,6 +165,12 @@ fn queue_name(id: u32) -> String {
 /// waits that the stream itself does not satisfy are refused by name at once (no waiting).
 pub fn replay(records: &[Record]) -> ReplayReport {
     let host = Arc::new(SparseHost::new());
+    replay_on(records, host.clone(), &|a, w| host.put(a, w))
+}
+
+/// `replay` on any memory: `put` places a record's dwords there (the saved command buffers), the readers read
+/// and write it through `host`.
+pub fn replay_on(records: &[Record], host: Arc<dyn Host>, put: &dyn Fn(u64, &[u32])) -> ReplayReport {
     let book = Arc::new(LabelBook::default());
     let mut readers: Vec<Reader> = Vec::new();
     for r in records {
@@ -178,7 +184,7 @@ pub fn replay(records: &[Record]) -> ReplayReport {
         match r.kind {
             KIND_SUBMISSION_START => readers[i].counts.submits += 1,
             KIND_INDIRECT_BUFFER | KIND_SUBMISSION_BUFFER => {
-                host.put(r.base, &r.words);
+                put(r.base, &r.words);
                 if r.kind == KIND_SUBMISSION_BUFFER {
                     readers[i].run(r.base, r.words.len() as u32);
                 }

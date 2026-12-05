@@ -7,6 +7,7 @@
 //! All images stay in VK_IMAGE_LAYOUT_GENERAL; work is ordered by the
 //! executor's global memory barriers.
 
+use crate::gpu::native_pass::direct::work::{DeviceWork, Site};
 use super::desc::Tsharp;
 use super::tiling;
 use super::vk::ctx;
@@ -3474,10 +3475,10 @@ fn detile_pipe() -> Result<&'static DetilePipe, String> {
         let ranges = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 4 * rdna::kernels::DETILE_PC_WORDS as u32 }];
         let layout = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&[set_layout]).push_constant_ranges(&ranges), None).map_err(|e| format!("detile layout: {e}"))?;
         let code = rdna::kernels::detile();
-        let module = d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).map_err(|e| format!("detile module: {e}"))?;
+        let module = d.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None, Site::Images).map_err(|e| format!("detile module: {e}"))?;
         let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
         let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
-        let pipeline = d.create_compute_pipelines(vk::PipelineCache::null(), &[ci], None).map_err(|(_, e)| format!("detile pipeline: {e}"));
+        let pipeline = d.work_compute_pipelines(vk::PipelineCache::null(), &[ci], None, Site::Images).map_err(|(_, e)| format!("detile pipeline: {e}"));
         d.destroy_shader_module(module, None);
         Ok(DetilePipe { pipeline: pipeline?[0], layout })
     })

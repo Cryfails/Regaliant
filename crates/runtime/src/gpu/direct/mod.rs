@@ -17,6 +17,7 @@ pub(in crate::gpu) mod walk;
 pub(in crate::gpu::native_pass) mod bindings;
 pub(in crate::gpu) mod ring;
 pub(in crate::gpu) mod counts;
+pub(in crate::gpu) mod work;
 mod draw;
 mod emit;
 #[cfg(test)]

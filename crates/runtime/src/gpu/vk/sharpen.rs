@@ -3,6 +3,7 @@
 //! compute kernel (`rdna::kernels::sharpen`: each pixel moved away from its neighbours' mean,
 //! within its 3x3 neighbourhood's range) into a second one, and that is blitted to the window.
 
+use crate::gpu::native_pass::direct::work::{DeviceWork, Site};
 use super::ctx;
 use ash::vk;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -45,9 +46,9 @@ impl Sharpen {
             let dsls = [dsl];
             let layout = d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&dsls).push_constant_ranges(&pcr), None).map_err(|e| format!("sharpen layout: {e}"))?;
             let code = rdna::kernels::sharpen();
-            let module = d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).map_err(|e| format!("sharpen module: {e}"))?;
+            let module = d.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None, Site::Sharpen).map_err(|e| format!("sharpen module: {e}"))?;
             let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
-            let pipeline = d.create_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)], None).map_err(|(_, e)| format!("sharpen pipeline: {e}"))?[0];
+            let pipeline = d.work_compute_pipelines(vk::PipelineCache::null(), &[vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)], None, Site::Sharpen).map_err(|(_, e)| format!("sharpen pipeline: {e}"))?[0];
             d.destroy_shader_module(module, None);
             let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_IMAGE, descriptor_count: 2 }];
             let pool = d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None).map_err(|e| format!("sharpen pool: {e}"))?;

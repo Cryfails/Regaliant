@@ -170,6 +170,7 @@ refusals! {
     PassUncommitted = "clip_stamp_pass_uncommitted",
     // The pass was still open when its command buffer was submitted.
     SpotPassUnclosed = "spot_pass_unclosed",
+    BindingRangeUnproven = "binding_range_unproven",
 }
 
 impl StampRefusal {
@@ -2796,6 +2797,7 @@ impl WalkStamp {
         bump(REACH_TICKS, flightrec::now().saturating_sub(start));
         match verdict {
             reach::Reach::ProvenNone if current() => Ok(()),
+            reach::Reach::BindingRangeUnproven if current() => Err(StampRefusal::BindingRangeUnproven),
             _ => Err(StampRefusal::ShaderWriteUnknown),
         }
     }

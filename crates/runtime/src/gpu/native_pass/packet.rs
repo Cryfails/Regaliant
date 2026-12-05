@@ -4988,7 +4988,7 @@ fn note_member_readability(pool: &Pool, caller_rva: u32, readable: Read<()>) {
     }
 }
 
-// TRACE-PASS-SETUP Ã‚Â§1d: direct rel32 scan to +0x912080 found 116
+// TRACE-PASS-SETUP Â§1d: direct rel32 scan to +0x912080 found 116
 // caller returns. Allow the missing return (117); 512 slots (4.38x).
 const CALLERS: usize = 512;
 
@@ -5521,7 +5521,7 @@ pub(in crate::gpu) fn consume_bindings(
         let stages = [(Some(vs), waited_vs.filter(|_| same_generation)), (ps, waited_ps.filter(|_| same_generation))];
         let memory = Memory::current().with_legacy(walk.legacy_reads).for_site(pool, ReadSite::BindDestination);
         let memory = if pages.is_some() { memory.with_armed(pool, walk.epoch, pages) } else { memory };
-        // TRACE-5A Ã‚Â§2: the proven constants slices and the captured 0x2d0-byte resource table.
+        // TRACE-5A Â§2: the proven constants slices and the captured 0x2d0-byte resource table.
         for (i, (bit, regions)) in [(1, &[(0x2a0, 16), (0x978, 4)][..]), (8, &[(0, 0x2d0)][..])]
             .into_iter().enumerate()
         {

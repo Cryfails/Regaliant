@@ -57,6 +57,8 @@ pub(in crate::gpu) mod keyseam;
 mod keyseam;
 pub(in crate::gpu) mod reach;
 pub(in crate::gpu) mod sw;
+/// agc_cmd.rs names it from outside `crate::gpu` for its header patch writers (one re-export, no new logic).
+pub(crate) use sw::PatchField;
 #[allow(dead_code)] // The submit, producer and use owners wire the proof adapters.
 pub(in crate::gpu) mod ue;
 #[allow(dead_code)] // Packet, lifecycle and native receipt hooks are wired at lane integration.
@@ -530,6 +532,7 @@ impl Table {
     }
 
     fn clear(&self) {
+        sw::clear_index();
         for slot in self.slots.iter() {
             if let Some(old) = slot.sw.lock().take() { old.retire(); }
             slot.generation.store(0, Relaxed);
@@ -904,6 +907,7 @@ pub(crate) fn construct(epoch: u64, cb: u64, begin: u64, end: u64) {
     if table.index_base(begin, index).is_err() { slot.fail(StampRefusal::TableFull); }
     let id = GENERATION.fetch_add(1, Relaxed) + 1;
     *current = Some(Arc::new(sw::Generation::new(sw::Construction { epoch, cb, id, begin, end })));
+    if let Some(held) = current.as_ref() { sw::index_generation(index, held); }
     sw::publish_lifecycle(epoch, cb, id, begin..end);
     slot.generation.store(id, Release);
 }

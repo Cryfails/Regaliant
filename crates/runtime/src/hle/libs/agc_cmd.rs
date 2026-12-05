@@ -605,6 +605,20 @@ fn packet_edit(cmd: u64, offset: u64, op: u64, before: &[u64], after: &[u64]) {
         if before == 0 { U } else { before }, if after == 0 { U } else { after }]);
 }
 
+fn stamp_field(address: bool) -> crate::gpu::native_pass::clip::stamp::PatchField {
+    use crate::gpu::native_pass::clip::stamp::PatchField;
+    if address { PatchField::Address } else { PatchField::Count }
+}
+
+/// The clip stamp journals the title's in-place patch of a 0x9F header with the words it left (never the amount
+/// added), in game order. Stamp off: one relaxed epoch load, the same check `emit` makes.
+#[inline(always)]
+fn stamp_patch(cmd: u64, field: crate::gpu::native_pass::clip::stamp::PatchField, words: [u32; 2]) {
+    use crate::gpu::native_pass::clip::stamp;
+    let epoch = stamp::epoch();
+    if epoch != 0 { stamp::patch_header(epoch, cmd, field, words); }
+}
+
 #[inline(always)]
 unsafe fn patch_reg_addr(cmd: u64, regs: u64) -> i32 {
     if cmd == 0 {
@@ -625,6 +639,7 @@ unsafe fn patch_reg_addr(cmd: u64, regs: u64) -> i32 {
         *dw(cmd, 2) = high;
     }
     if let Some(write) = write { write.complete(); }
+    stamp_patch(cmd, stamp_field(true), [low, high]);
     if observe {
         packet_edit(cmd, 4, code::patch::REG_ADDRESS, &[before.0, before.1], &[u64::from(low), u64::from(high)]);
     }
@@ -651,6 +666,7 @@ unsafe fn patch_reg_count(cmd: u64, n: u32, add: bool) -> i32 {
         let after = before + n;
         unsafe { *p = after };
         if let Some(write) = write { write.complete(); }
+        stamp_patch(cmd, stamp_field(false), [after, 0]);
         if observe {
             packet_edit(cmd, 12, code::patch::REG_ADD, &[u64::from(before)], &[u64::from(after)]);
         }
@@ -658,6 +674,7 @@ unsafe fn patch_reg_count(cmd: u64, n: u32, add: bool) -> i32 {
         let before = if observe { upper::read32(cmd, 12) } else { U };
         unsafe { *dw(cmd, 3) = n };
         if let Some(write) = write { write.complete(); }
+        stamp_patch(cmd, stamp_field(false), [n, 0]);
         if observe {
             packet_edit(cmd, 12, code::patch::REG_COUNT, &[before], &[u64::from(n)]);
         }

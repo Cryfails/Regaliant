@@ -946,6 +946,7 @@ impl Generation {
 
     pub(super) fn retire(&self) {
         if self.phase.fetch_or(RETIRED, AcqRel) & RETIRED == 0 {
+            unindex(&self.key);
             count(self.key.epoch, Counter::Replaced);
         }
     }
@@ -1181,25 +1182,29 @@ pub(in crate::gpu) fn emit_receipt(
     let (packet, offset) = split_at(&journal, address, fetched.len())?;
     let store = packet.store.ok_or(StampRefusal::SharedWriter)?;
     let written = &journal.words[offset..offset + fetched.len()];
-    let indexed = fetched.len() == 4 && (written[0] >> 8) & 0xff == op::LOAD_CONTEXT_REG_INDEX && written[0] >> 30 == 3;
+    // Every indexed-header form (0x9F context, 0x63 SH, UC) shares the title's patch writers and this path.
+    let indexed = fetched.len() == 4 && written[0] >> 30 == 3
+        && matches!((written[0] >> 8) & 0xff, op::LOAD_CONTEXT_REG_INDEX | op::LOAD_SH_REG_INDEX | op::LOAD_UCONFIG_REG);
     let mut expected = [0u32; 4];
-    if indexed {
-        expected.copy_from_slice(written);
-        for patch in journal.patches.iter().filter(|patch| patch.cmd == address) {
-            // A patch by another producer is never filtered out.
-            match patch.store {
-                Some(author) if author.producer == store.producer => {}
-                Some(_) => {
-                    count(epoch, Counter::Secondary);
-                    return Err(StampRefusal::SwSecondaryClipWrite);
-                }
-                None => return Err(StampRefusal::SharedWriter),
+    if indexed { expected.copy_from_slice(written); }
+    for patch in journal.patches.iter().filter(|patch| patch.cmd == address) {
+        // A patch by another producer at this address is never filtered out, whatever words it left.
+        match patch.store {
+            Some(author) if author.producer == store.producer => {}
+            Some(_) => {
+                count(epoch, Counter::Secondary);
+                return Err(StampRefusal::SwSecondaryClipWrite);
             }
+            None => return Err(StampRefusal::SharedWriter),
+        }
+        if indexed {
             match patch.field {
                 PatchField::Address => expected[1..3].copy_from_slice(&patch.words),
                 PatchField::Count => expected[3] = patch.words[0],
             }
         }
+    }
+    if indexed {
         // The title's patch is the only explanation for a header that no longer matches what it emitted.
         if fetched != expected { return Err(StampRefusal::BlockCount); }
     } else if fetched != written {
@@ -1283,21 +1288,26 @@ pub(in crate::gpu) fn setter_receipt(
 /// added). The patch writers carry no command buffer, so it is journaled only when the header (`cmd..cmd+16`) lies
 /// in exactly one live generation: a retired or replaced one is not taken. Two live generations that both hold it
 /// are ambiguous and both refuse (`clip_stamp_shared_writer`). With none, nothing is journaled, and a header that
-/// then differs from what the title emitted refuses at the header (`clip_stamp_block_count`). Cost, armed only:
-/// one pass over the slot bounds per patch.
-#[allow(dead_code)] // agc_cmd.rs's two patch writers call it through `stamp::patch_header` (the emit owner).
+/// then differs from what the title emitted refuses at the header (`clip_stamp_block_count`). Cost, armed only: one
+/// bucket of the page index (`PAGES`, 8 cells in one cache line) and the candidates it names, where it was one pass
+/// over 1024 slots of about 13 KB each.
+#[allow(dead_code)] // agc_cmd.rs's two patch writers call it through `stamp::patch_header`.
 pub(super) fn patch_header(epoch: u64, cmd: u64, field: PatchField, words: [u32; 2]) {
     if !live(epoch) { return; }
     let Some(table) = TABLE.get() else { return; };
     let Some(end) = cmd.checked_add(16) else { return; };
-    work(Work::Scan, SLOTS);
+    let page = cmd >> PAGE_SHIFT;
     let mut only: Option<(&Slot, Arc<Generation>)> = None;
     let mut ambiguous = false;
-    for slot in table.slots.iter() {
-        if slot.generation.load(Acquire) == 0 { continue; }
-        if !(slot.start.load(Relaxed) <= cmd && end <= slot.end.load(Relaxed)) { continue; }
+    for cell in bucket(page) {
+        work(Work::Scan, 1);
+        let held = cell.load(Acquire);
+        if held == 0 || held >> 12 != page { continue; }
+        let slot = &table.slots[(held & 0xfff) as usize - 1];
         let Ok(held) = record(slot, epoch) else { ambiguous = true; continue; };
-        if held.retired() || slot.generation.load(Acquire) != held.key.id { continue; }
+        // The bounds are the generation's own: a slot reused in between is not this one.
+        if held.retired() || slot.generation.load(Acquire) != held.key.id
+            || !(held.key.begin <= cmd && end <= held.key.end) { continue; }
         if let Some((_, earlier)) = only.take() {
             earlier.fail(StampRefusal::SharedWriter);
             held.fail(StampRefusal::SharedWriter);
@@ -1308,6 +1318,58 @@ pub(super) fn patch_header(epoch: u64, cmd: u64, field: PatchField, words: [u32;
     if ambiguous { return; }
     let Some((slot, held)) = only else { return; };
     if let Some(emit) = Emit::begin(slot, epoch, held.key.cb) { emit.patch(cmd, field, words); }
+}
+
+// The page index of live constructions: which slots hold a command-buffer page (`cmd >> 16`). Filled at construct,
+// cleared at reset, retire and arm. A fixed table of 2048 buckets of 8 cells (one cache line each), lock free: a
+// cell is `page << 12 | slot + 1`, 0 empty. A bucket that is full, or a buffer wider than `MAX_PAGES` pages,
+// fails that construction (`clip_stamp_receipt_overflow`): it is never left unindexed and credited.
+const PAGE_SHIFT: u32 = 16;
+const BUCKETS: usize = 2048;
+const WAYS: usize = 8;
+const MAX_PAGES: u64 = 256;
+static PAGES: [AtomicU64; BUCKETS * WAYS] = [const { AtomicU64::new(0) }; BUCKETS * WAYS];
+
+fn bucket(page: u64) -> &'static [AtomicU64] {
+    let home = (page.wrapping_mul(KEY_STEP) >> 40) as usize & (BUCKETS - 1);
+    &PAGES[home * WAYS..(home + 1) * WAYS]
+}
+
+fn cell_of(page: u64, slot: usize) -> u64 { page << 12 | (slot as u64 + 1) }
+
+fn pages_of(key: &Construction) -> std::ops::RangeInclusive<u64> {
+    key.begin >> PAGE_SHIFT..=key.end.saturating_sub(1).max(key.begin) >> PAGE_SHIFT
+}
+
+/// Index a new construction of slot `slot`. Called by `construct` before the generation is published.
+pub(super) fn index_generation(slot: usize, generation: &Generation) {
+    let pages = pages_of(&generation.key);
+    if pages.end() - pages.start() >= MAX_PAGES {
+        generation.fail(StampRefusal::ReceiptOverflow);
+        return;
+    }
+    for page in pages {
+        let want = cell_of(page, slot);
+        let placed = bucket(page).iter().any(|cell| cell.load(Relaxed) == want
+            || cell.compare_exchange(0, want, AcqRel, Relaxed).is_ok());
+        if !placed { generation.fail(StampRefusal::ReceiptOverflow); }
+    }
+}
+
+fn unindex(key: &Construction) {
+    let Some(table) = TABLE.get() else { return; };
+    let Some(slot) = table.probe(key.cb) else { return; };
+    let pages = pages_of(key);
+    if pages.end() - pages.start() >= MAX_PAGES { return; }
+    for page in pages {
+        let want = cell_of(page, slot);
+        for cell in bucket(page) { let _ = cell.compare_exchange(want, 0, AcqRel, Relaxed); }
+    }
+}
+
+/// Arm: no construction survives, so no cell does.
+pub(super) fn clear_index() {
+    for cell in PAGES.iter() { cell.store(0, Relaxed); }
 }
 
 pub(super) fn append_row(out: &mut String, epoch: u64, hz: u64) {

@@ -1419,3 +1419,145 @@ fn hk_stamp_off_does_no_title_hook_work() {
         assert_eq!(shape(), before);
     });
 }
+
+// ---------------------------------------------------------------------------
+// 7B.44b: the title's own header patch writers (agc_cmd.rs) feed the journal. These go through the real HLE
+// functions, not through `patch_header`.
+
+#[test]
+fn hk_title_patch_writers_explain_the_count_and_address_words() {
+    if !in_hooks_process("hk_title_patch_writers_explain_the_count_and_address_words") { return; }
+    use crate::hle::libs::agc_cmd as cmd;
+    rig(|rig| {
+        let cb = rig.cb(0);
+        let block = cb.block(rig);
+        let patches = || journal_of(&cb).journal.lock().patches.len();
+        // The emit wrote count 0; the title's AddRegisters patch left 2. Before the writers fed the journal the
+        // header refused (`clip_stamp_block_count`); now the patch is the explanation.
+        assert_eq!(unsafe { cmd::sceAgcSetCxRegIndirectPatchAddRegisters(block.packet, 2) }, 0);
+        assert_eq!(patches(), 1);
+        let receipt = emit_receipt(E, cb.cb, cb.id, block.packet, &header_words(&block, 2)).unwrap();
+        assert_eq!((receipt.producer, receipt.words[3]), (PRODUCER, 2));
+        for count in [0, 1, 3] {
+            assert_eq!(emit_receipt(E, cb.cb, cb.id, block.packet, &header_words(&block, count)).err(),
+                Some(StampRefusal::BlockCount), "count {count}");
+        }
+        // SetNumRegisters stores the resulting word, and AddRegisters adds to what the game's header holds.
+        assert_eq!(unsafe { cmd::sceAgcSetCxRegIndirectPatchSetNumRegisters(block.packet, 5) }, 0);
+        assert_eq!(unsafe { cmd::sceAgcSetCxRegIndirectPatchAddRegisters(block.packet, 1) }, 0);
+        assert_eq!(get32(block.packet + 12), 6);
+        assert!(emit_receipt(E, cb.cb, cb.id, block.packet, &header_words(&block, 6)).is_ok());
+        // SetAddress: the table words the title left.
+        let moved = Block { table: block.table + 0x40, ..block };
+        assert_eq!(unsafe { cmd::sceAgcSetCxRegIndirectPatchSetAddress(block.packet, moved.table) }, 0);
+        assert!(emit_receipt(E, cb.cb, cb.id, block.packet, &header_words(&moved, 6)).is_ok());
+        assert_eq!(emit_receipt(E, cb.cb, cb.id, block.packet, &header_words(&block, 6)).err(), Some(StampRefusal::BlockCount));
+    });
+}
+
+#[test]
+fn hk_title_address_patch_by_another_producer_still_refuses() {
+    if !in_hooks_process("hk_title_address_patch_by_another_producer_still_refuses") { return; }
+    use crate::hle::libs::agc_cmd as cmd;
+    rig(|rig| {
+        let cb = rig.cb(0);
+        let block = cb.block(rig);
+        assert_eq!(unsafe { cmd::sceAgcSetCxRegIndirectPatchAddRegisters(block.packet, 1) }, 0);
+        // Another job moves the table: the header now holds its words, and it is never filtered out.
+        let moved = Block { table: block.table + 0x40, ..block };
+        title_job(Some(9));
+        assert_eq!(unsafe { cmd::sceAgcSetCxRegIndirectPatchSetAddress(block.packet, moved.table) }, 0);
+        title_job(Some(PRODUCER));
+        assert_eq!(emit_receipt(E, cb.cb, cb.id, block.packet, &header_words(&moved, 1)).err(), Some(StampRefusal::SwSecondaryClipWrite));
+        assert_eq!(title_life(E, cb.cb, cb.id).unwrap().history, Err(StampRefusal::SharedWriter), "a second producer is on the buffer");
+    });
+}
+
+// ---------------------------------------------------------------------------
+// 7B.44b: indexed patch lookup, every indexed-header form, bounds from the generation
+
+fn indexed_slots(cmd: u64) -> Vec<usize> {
+    bucket(cmd >> 16).iter().map(|cell| cell.load(Relaxed))
+        .filter(|held| *held != 0 && held >> 12 == cmd >> 16).map(|held| (held & 0xfff) as usize - 1).collect()
+}
+
+fn slot_index(cb: &Cb) -> usize { TABLE.get().unwrap().probe(cb.cb).unwrap() }
+
+#[test]
+fn hk_patch_lookup_goes_through_the_page_index() {
+    if !in_hooks_process("hk_patch_lookup_goes_through_the_page_index") { return; }
+    rig(|rig| {
+        let a = rig.cb(0);
+        let b = rig.cb(1);
+        let patches = |cb: &Cb| journal_of(cb).journal.lock().patches.len();
+        // The lookup reads one bucket (8 cells), not the 1024 slots.
+        WORK.set([0; 6]);
+        patch_header(E, a.begin + 0x40, PatchField::Count, [1, 0]);
+        let scanned = WORK.get()[Work::Scan as usize];
+        assert!((1..=WAYS).contains(&scanned), "scanned {scanned}");
+        assert_eq!((patches(&a), patches(&b)), (1, 0));
+        // Filled at construct: each live construction is in the bucket of its page, once.
+        assert_eq!(indexed_slots(a.begin + 0x40).iter().filter(|&&slot| slot == slot_index(&a)).count(), 1);
+        // Two live constructions that both hold the header refuse, found through the index.
+        let overlap = rig.base + 0x9000;
+        construct(E, overlap, a.begin + 0x20, a.end + 0x20);
+        assert!(indexed_slots(a.begin + 0x80).len() >= 2);
+        let held = journal_of(&a);
+        patch_header(E, a.begin + 0x80, PatchField::Count, [2, 0]);
+        assert_eq!(held.check(), Err(StampRefusal::SharedWriter));
+        // Retire clears the index: the grown buffer's cells are gone, and a reused slot is indexed once.
+        invalidate(E, b.cb);
+        assert!(!indexed_slots(b.begin + 0x40).contains(&slot_index(&b)));
+        patch_header(E, b.begin + 0x40, PatchField::Count, [1, 0]);
+        assert_eq!(patches(&b), 0);
+        let again = rig.cb(1);
+        assert_eq!(indexed_slots(again.begin + 0x40).iter().filter(|&&slot| slot == slot_index(&again)).count(), 1);
+        patch_header(E, again.begin + 0x40, PatchField::Count, [1, 0]);
+        assert_eq!(patches(&again), 1);
+    });
+}
+
+#[test]
+fn hk_every_indexed_header_form_shares_the_patch_receipt_path() {
+    if !in_hooks_process("hk_every_indexed_header_form_shares_the_patch_receipt_path") { return; }
+    use crate::hle::libs::agc_cmd as cmd;
+    rig(|rig| {
+        let cb = rig.cb(0);
+        for (opcode, sh) in [(op::LOAD_SH_REG_INDEX, true), (op::LOAD_UCONFIG_REG, false)] {
+            let add = |packet: u64, n: u32| unsafe {
+                if sh { cmd::sceAgcSetShRegIndirectPatchAddRegisters(packet, n) } else { cmd::sceAgcSetUcRegIndirectPatchAddRegisters(packet, n) }
+            };
+            let table = rig.base + 0xc800;
+            let header = |count| [pm4_hdr(opcode, 3, false), table as u32, (table >> 32) as u32, count];
+            let packet = cb.hle(&header(0));
+            assert_eq!(add(packet, 3), 0);
+            assert_eq!(emit_receipt(E, cb.cb, cb.id, packet, &header(3)).map(|receipt| receipt.words[3]), Ok(3), "{opcode:#x}");
+            assert_eq!(emit_receipt(E, cb.cb, cb.id, packet, &header(0)).err(), Some(StampRefusal::BlockCount));
+        }
+        // A patch by another producer at the address of any other packet refuses even if it left the same words.
+        let set = cb.set(CLOSED);
+        let words = [pm4_hdr(op::SET_CONTEXT_REG, 2, false), 0x204, CLOSED];
+        assert!(emit_receipt(E, cb.cb, cb.id, set, &words).is_ok());
+        title_job(Some(9));
+        patch_header(E, set, PatchField::Count, [words[2], 0]);
+        title_job(Some(PRODUCER));
+        assert_eq!(emit_receipt(E, cb.cb, cb.id, set, &words).err(), Some(StampRefusal::SwSecondaryClipWrite));
+    });
+}
+
+#[test]
+fn hk_patch_bounds_come_from_the_generation_not_the_slot() {
+    if !in_hooks_process("hk_patch_bounds_come_from_the_generation_not_the_slot") { return; }
+    rig(|rig| {
+        let a = rig.cb(0);
+        // The slot's own bounds are not what decides: the generation's key is.
+        slot(a.cb).start.store(0, Relaxed);
+        slot(a.cb).end.store(1, Relaxed);
+        patch_header(E, a.begin + 0x40, PatchField::Count, [1, 0]);
+        assert_eq!(journal_of(&a).journal.lock().patches.len(), 1);
+        assert_eq!(journal_of(&a).check(), Ok(()));
+        // Outside the generation's key, the header is not inside it.
+        patch_header(E, a.end - 8, PatchField::Count, [1, 0]);
+        assert_eq!(journal_of(&a).journal.lock().patches.len(), 1);
+    });
+}

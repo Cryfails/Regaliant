@@ -9,6 +9,7 @@ use super::{PRODUCERS, Walk};
 pub(super) struct Arms {
     current: AtomicPtr<Stats>,
     hazards: [AtomicPtr<Stats>; PRODUCERS],
+    unindexed_pins: AtomicUsize,
     owners: parking_lot::Mutex<Vec<Arc<Stats>>>,
 }
 
@@ -17,6 +18,7 @@ impl Arms {
         Self {
             current: AtomicPtr::default(),
             hazards: [const { AtomicPtr::new(std::ptr::null_mut()) }; PRODUCERS],
+            unindexed_pins: AtomicUsize::new(0),
             owners: parking_lot::Mutex::new(Vec::new()),
         }
     }
@@ -32,6 +34,7 @@ impl Arms {
         let ptr = Arc::as_ptr(&stats).cast_mut();
         owners.push(stats);
         self.current.store(ptr, SeqCst);
+        if self.unindexed_pins.load(SeqCst) != 0 { return; }
         owners.retain(|owner| {
             let old = Arc::as_ptr(owner).cast_mut();
             old == ptr || self.hazards.iter().any(|hazard| hazard.load(SeqCst) == old)
@@ -57,6 +60,19 @@ impl Arms {
         std::ptr::eq(self.current.load(Acquire), stats)
     }
 
+    // A failed bind may have no producer slot. Protect the pointer until the Arc owns it.
+    pub(super) fn pin_failed_bind(&self, epoch: u64) -> Option<Arc<Stats>> {
+        self.unindexed_pins.fetch_add(1, SeqCst);
+        let ptr = self.current.load(SeqCst);
+        let stats = (!ptr.is_null()).then(|| unsafe {
+            // arm publishes the replacement before checking unindexed_pins for reclamation.
+            Arc::increment_strong_count(ptr);
+            Arc::from_raw(ptr)
+        });
+        self.unindexed_pins.fetch_sub(1, SeqCst);
+        stats.filter(|stats| stats.epoch == epoch)
+    }
+
     pub(super) fn control(&self) -> Option<Arc<Stats>> {
         let owners = self.owners.lock();
         let current = self.current.load(Acquire);
@@ -67,6 +83,7 @@ impl Arms {
 #[derive(Default)]
 pub(super) struct Stats {
     pub(super) epoch: u64,
+    pub(super) bind_failures: super::BindFailures,
     acquired: AtomicUsize,
     returned: AtomicUsize,
     live: AtomicUsize,

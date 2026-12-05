@@ -2887,28 +2887,27 @@ pub(in crate::gpu::native_pass) fn render(out: &mut String, label: &str, view: O
         let _ = write!(out, " {name}_us={micros:.1}");
         if flips != 0 { let _ = write!(out, " {name}_us_per_flip={:.3}", micros / flips as f64); }
     }
-    let _ = writeln!(out, " reach_unlisted_queue={} reach_hop_cap={}",
+    let _ = write!(out, " reach_unlisted_queue={} reach_hop_cap={}",
         count(REACH_UNLISTED_QUEUE), count(REACH_HOP_CAP));
-    render_why(out, label, &view);
+    render_why(out);
     if DIAG.load(Relaxed) {
         let _ = writeln!(out, "NPASS CLIP_STAMP_DIAG label={label} not proven, credits nothing; refused_only_by=shader_write_unknown equal={} differ={}",
             count(DIAG_EQUAL), count(DIAG_DIFFER));
     }
 }
 
-fn render_why(out: &mut String, label: &str, view: &str) {
-    let _ = write!(out, "NPASS CLIP_STAMP_WHY label={label} view={view} walk_reach_lookups={} shader_write_check_lookups={}",
+fn render_why(out: &mut String) {
+    let _ = write!(out, " walk_reach_lookups={} shader_write_check_lookups={}",
         COUNT[WALK_REACH_LOOKUPS].load(Relaxed), COUNT[SHADER_WRITE_CHECK_LOOKUPS].load(Relaxed));
     for (name, count) in UNMAPPED_NAMES.into_iter().zip(&UNMAPPED) {
         let _ = write!(out, " unmapped_{name}={}", count.load(Relaxed));
     }
-    out.push('\n');
     for (producer, roles) in WRITER_PRODUCERS.into_iter().zip(&SHARED_WRITER) {
         for (role, opcodes) in WRITER_ROLES.into_iter().zip(roles) {
             for (opcode, count) in WRITER_OPCODES.into_iter().zip(opcodes) {
                 let count = count.load(Relaxed);
                 if count != 0 {
-                    let _ = writeln!(out, "NPASS CLIP_STAMP_WHY label={label} view={view} reason=clip_stamp_shared_writer producer={producer} role={role} opcode={opcode} count={count}");
+                    let _ = write!(out, " shared_writer_{producer}_{role}_{opcode}={count}");
                 }
             }
         }
@@ -2916,12 +2915,11 @@ fn render_why(out: &mut String, label: &str, view: &str) {
     for (reason, buckets) in StampRefusal::ALL.iter().zip(&LOOKUP_REFUSALS) {
         let counts = buckets.each_ref().map(|count| count.load(Relaxed));
         if counts.iter().all(|&count| count == 0) { continue; }
-        let _ = write!(out, "NPASS CLIP_STAMP_WHY label={label} view={view} reason={}", reason.name());
         for (name, count) in LOOKUP_BUCKETS.into_iter().zip(counts) {
-            let _ = write!(out, " {name}={count}");
+            let _ = write!(out, " lookup_{}_{name}={count}", reason.label());
         }
-        out.push('\n');
     }
+    out.push('\n');
 }
 
 #[cfg(test)]

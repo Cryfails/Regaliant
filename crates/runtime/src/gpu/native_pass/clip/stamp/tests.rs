@@ -160,10 +160,11 @@ fn counter_7b28_shared_writer() {
         assert!(prepared.entries.iter().all(|entry| matches!(entry.outcome, Err(StampRefusal::SharedWriter))));
         let mut out = String::new();
         render(&mut out, "K2", Some(6), E, 1);
-        for bucket in ["producer=emit role=submit opcode=draw_index_indirect count=1",
-            "producer=title_clip_hook role=parallel_worker opcode=none count=1"]
+        let row = out.lines().find(|line| line.starts_with("NPASS CLIP_STAMP ")).unwrap();
+        for bucket in ["shared_writer_emit_submit_draw_index_indirect=1",
+            "shared_writer_title_clip_hook_parallel_worker_none=1"]
         {
-            assert!(out.contains(bucket), "missing {bucket}\n{out}");
+            assert!(row.split_whitespace().any(|field| field == bucket), "missing {bucket}\n{out}");
         }
     });
 }
@@ -1069,8 +1070,8 @@ fn stamp_compute_apply_overlapping_rearm_keeps_new_timer_zero() {
         let mut out = String::new();
         render(&mut out, "K2", Some(6), E + 1, 1);
         let stamp = out.lines().find(|line| line.starts_with("NPASS CLIP_STAMP ")).unwrap();
-        assert!(stamp.ends_with(" compute_apply_us=0.0 compute_apply_us_per_flip=0.000 reach_unlisted_queue=0 reach_hop_cap=0"), "{out}");
-        assert!(!out.contains(" reason=clip_stamp_unapplied "), "{out}");
+        assert!(stamp.contains(" compute_apply_us=0.0 compute_apply_us_per_flip=0.000 reach_unlisted_queue=0 reach_hop_cap=0 "), "{out}");
+        assert!(!stamp.contains(" lookup_unapplied_"), "{out}");
     });
 }
 

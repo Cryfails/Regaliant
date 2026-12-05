@@ -175,8 +175,15 @@ fn counter_7b28_lookup_members() {
         }
         let mut out = String::new();
         stamp::render(&mut out, "K2", Some(6), FIXTURE_EPOCH, 1);
-        assert!(out.contains(" reason=clip_stamp_default family_1_first=1 family_1_later=1 other_proven_first=0 other_proven_later=0 unknown_first=0 unknown_later=0"), "{out}");
-        assert!(out.contains(" reason=clip_stamp_unapplied family_1_first=0 family_1_later=0 other_proven_first=1 other_proven_later=0 unknown_first=0 unknown_later=1"), "{out}");
+        let row = out.lines().find(|line| line.starts_with("NPASS CLIP_STAMP ")).unwrap();
+        for (bucket, default, unapplied) in [("family_1_first", 1, 0), ("family_1_later", 1, 0),
+            ("other_proven_first", 0, 1), ("other_proven_later", 0, 0), ("unknown_first", 0, 0), ("unknown_later", 0, 1)]
+        {
+            for (reason, count) in [("default", default), ("unapplied", unapplied)] {
+                let expected = format!("lookup_{reason}_{bucket}={count}");
+                assert!(row.split_whitespace().any(|field| field == expected), "missing {expected}\n{out}");
+            }
+        }
         stop();
     });
 }
@@ -184,7 +191,6 @@ fn counter_7b28_lookup_members() {
 fn sf_is_stamp_free_row(line: &str) -> bool {
     !line.contains("raster.depth_clip")
         && !line.starts_with("NPASS CLIP_STAMP ")
-        && !line.starts_with("NPASS CLIP_STAMP_WHY ")
 }
 
 #[test]

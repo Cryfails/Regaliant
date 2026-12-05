@@ -574,7 +574,6 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, si
     for check in pool.checks.iter().chain(&pool.header_checks) { check.store(0, Relaxed); }
     for (members, destinations) in &pool.bind_counts { members.store(0, Relaxed); destinations.store(0, Relaxed); }
     for count in &pool.bind_methods { count.store(0, Relaxed); }
-    *pool.bind_failures.lock() = BindFailures { epoch, ..Default::default() };
     for counter in [&totals.e1_fallback_walks, &totals.e1_fallback_members, &totals.e1_empty_captured]
         .into_iter().chain(&totals.e1_probe)
     { counter.store(0, Relaxed); }
@@ -1264,23 +1263,38 @@ impl BindFailure {
 
 const BIND_FAILURE_SAMPLES: usize = 8;
 
-#[derive(Default)]
 struct BindFailures {
-    epoch: u64,
-    counts: [u64; BIND_READ_NAMES.len()],
-    count: usize,
-    samples: [Option<(BindFailure, u64)>; BIND_FAILURE_SAMPLES],
+    counts: [AtomicU64; BIND_READ_NAMES.len()],
+    next_sample: AtomicUsize,
+    samples: [ReportSample<(BindFailure, u64)>; BIND_FAILURE_SAMPLES],
+}
+
+impl Default for BindFailures {
+    fn default() -> Self {
+        Self { counts: Default::default(), next_sample: AtomicUsize::new(0),
+            samples: [const { ReportSample::new() }; BIND_FAILURE_SAMPLES] }
+    }
 }
 
 impl BindFailures {
-    fn render(&self, out: &mut String, label: &str, epoch: u64) {
-        if self.epoch != epoch || self.count == 0 { return; }
-        let _ = write!(out, "NPASS PACKET_BIND_FAIL label={label} count={}", self.count);
-        for (read, count) in BIND_READ_NAMES.into_iter().zip(self.counts) {
+    fn record(&self, failure: BindFailure) {
+        self.counts[failure.read as usize].fetch_add(1, Relaxed);
+        if let Ok(index) = self.next_sample.fetch_update(Relaxed, Relaxed, |n| (n < self.samples.len()).then(|| n + 1)) {
+            self.samples[index].write((failure, crate::gpu::FRAMES.load(Relaxed)));
+        }
+    }
+
+    fn render(&self, out: &mut String, label: &str) {
+        let counts = self.counts.each_ref().map(|count| count.load(Relaxed));
+        let total = counts.iter().map(|&count| u128::from(count)).sum::<u128>();
+        if total == 0 { return; }
+        let _ = write!(out, "NPASS PACKET_BIND_FAIL label={label} count={total}");
+        for (read, count) in BIND_READ_NAMES.into_iter().zip(counts) {
             let _ = write!(out, " {read}={count}");
         }
         // Samples are ordered by capture and contain site, copy outcome, guest address, and display flip.
-        for (index, (failure, flip)) in self.samples.iter().flatten().enumerate() {
+        for (index, sample) in self.samples.iter().enumerate() {
+            let Some((failure, flip)) = sample.get() else { continue; };
             let read = BIND_READ_NAMES[failure.read as usize];
             let kind = failure.kind.name();
             let address = failure.address;
@@ -1814,7 +1828,6 @@ struct Pool {
     header_checks: [AtomicU64; HeaderRead::COUNT],
     bind_counts: [(AtomicU64, AtomicU64); 8],
     bind_methods: [AtomicU64; 2],
-    bind_failures: parking_lot::Mutex<BindFailures>,
     read_failures: [[ReadFailureRow; ReadKind::COUNT]; ReadSite::COUNT],
     read_failure_ordinals: [AtomicUsize; ReadSite::COUNT],
     read_failure_samples: [[ReportSample<ReadFailureExample>; READ_FAILURE_SAMPLES_PER_SITE]; ReadSite::COUNT],
@@ -1864,7 +1877,6 @@ impl Pool {
             header_checks: [const { AtomicU64::new(0) }; HeaderRead::COUNT],
             bind_counts: [const { (AtomicU64::new(0), AtomicU64::new(0)) }; 8],
             bind_methods: [const { AtomicU64::new(0) }; 2],
-            bind_failures: parking_lot::Mutex::new(BindFailures::default()),
             read_failures: [const { [const { ReadFailureRow::new() }; ReadKind::COUNT] }; ReadSite::COUNT],
             read_failure_ordinals: [const { AtomicUsize::new(0) }; ReadSite::COUNT],
             read_failure_samples: [const { [const { ReportSample::new() }; READ_FAILURE_SAMPLES_PER_SITE] }; ReadSite::COUNT],
@@ -1958,14 +1970,8 @@ impl Pool {
     #[cold]
     fn drop_bind(&self, epoch: u64, failure: BindFailure) {
         self.totals.setup_dropped.fetch_add(1, Relaxed);
-        let mut failures = self.bind_failures.lock();
-        if failures.epoch != epoch { return; }
-        let index = failures.count;
-        failures.count += 1;
-        failures.counts[failure.read as usize] += 1;
-        if let Some(sample) = failures.samples.get_mut(index) {
-            let flip = crate::hle::libs::videoout::latest_flip().map_or(0, |(flip, _, _)| flip);
-            *sample = Some((failure, flip));
+        if let Some(stats) = self.arms.pin_failed_bind(epoch) {
+            stats.bind_failures.record(failure);
         }
     }
 
@@ -5751,9 +5757,12 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, compariso
     totals.profile.render(out, label);
     render_bias_examples(pool, label, out);
     render_read_failures(pool, label, out);
-    pool.bind_failures.lock().render(out, label, epoch);
+    let stats = pool.arms.control();
+    if let Some(stats) = stats.as_ref().filter(|stats| stats.epoch == epoch) {
+        stats.bind_failures.render(out, label);
+    }
     pool.caps(out, label);
-    if let (Some(stats), Some(bank)) = (pool.arms.control(), pool.bank.get()) {
+    if let (Some(stats), Some(bank)) = (stats, pool.bank.get()) {
         stats.render(out, label, &view, bank.count(), bank.bytes());
     }
 }
@@ -6454,6 +6463,31 @@ mod tests {
         let mut out = String::new();
         counts.render(&mut out, "K2", "6", Some((0, 0)), counts.event_counts());
         assert!(out.contains("binds=5 emitted=1 skipped=3 unseen=1 spot_emitted=1 spot_skipped=0 cascade_emitted=0 cascade_skipped=1 prologue_emitted=0 prologue_skipped=1 other_emitted=0 other_skipped=1 emit_hits=4 emit_other_caller=1 emit_unmatched=2"), "{out}");
+    }
+
+    #[test]
+    fn counter_7b28_bind_failure_rearm() {
+        let arms = accounting::Arms::new();
+        arms.arm(1, false);
+        let old = arms.pin_failed_bind(1).unwrap();
+        arms.arm(2, false);
+        assert!(arms.pin_failed_bind(1).is_none());
+        let failure = BindFailure::unavailable(BindRead::NoProducer, 1);
+        old.bind_failures.record(failure);
+        let current = arms.control().unwrap();
+        let mut out = String::new();
+        current.bind_failures.render(&mut out, "K2");
+        assert!(out.is_empty());
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..8 { arms.pin_failed_bind(2).unwrap().bind_failures.record(failure); }
+                });
+            }
+        });
+        current.bind_failures.render(&mut out, "K2");
+        assert!(out.contains(" count=32 ") && out.contains(" no_producer=32 "), "{out}");
+        assert_eq!(out.matches(" sample_").count(), BIND_FAILURE_SAMPLES);
     }
 
     #[test]

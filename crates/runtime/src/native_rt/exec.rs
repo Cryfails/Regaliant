@@ -1101,6 +1101,14 @@ fn runs_for(hash: u64) -> bool {
     (only.is_empty() || only.contains(&hash)) && !skip.contains(&hash)
 }
 
+/// `DS_NATIVE_GPROF_FLIPS=<n>` (diagnosis): the GPU profile spans n executor flips from the one
+/// asked for (default 1), each flip's start among its syncs (`flip`): how one flip's work meets
+/// the next's on the GPU.
+fn gprof_flips() -> u64 {
+    static N: OnceLock<u64> = OnceLock::new();
+    *N.get_or_init(|| std::env::var("DS_NATIVE_GPROF_FLIPS").ok().and_then(|v| v.parse().ok()).unwrap_or(1).clamp(1, 8))
+}
+
 fn gpu_profile_flip() -> u64 {
     static N: OnceLock<u64> = OnceLock::new();
     let n = *N.get_or_init(|| std::env::var("DS_NATIVE_EXEC_GPU_PROFILE").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
@@ -13246,7 +13254,9 @@ impl Run {
                     if let Err(e) = self.ex.gprof_begin() {
                         crate::warn!("native exec: the GPU profile not begun: {e}");
                     }
-                } else if gp != 0 && self.flips == gp {
+                } else if gp != 0 && self.flips + 1 > gp && self.flips + 1 < gp + gprof_flips() {
+                    self.ex.gsync(2, self.flips + 1);
+                } else if gp != 0 && self.flips + 1 == gp + gprof_flips() {
                     self.gpu_profile_report();
                 }
                 // (Every frame drawn: at most `FRAMES_IN_FLIGHT` frames of its work queued on its
@@ -15207,7 +15217,7 @@ impl Run {
             // (The title's label releases and waits among them: the marks before each.)
             let mut t = String::from("marks\tkind\tlabel\tqueue\n");
             for &(at, k, a, q) in &syncs {
-                t.push_str(&format!("{at}\t{}\t{a:#x}\t{q:#x}\n", if k == 0 { "release" } else { "wait" }));
+                t.push_str(&format!("{at}\t{}\t{a:#x}\t{q:#x}\n", match k { 0 => "release", 1 => "wait", _ => "flip" }));
             }
             let _ = std::fs::write(dir.join(format!("gpu-syncs-{}.tsv", self.flips)), t);
         }

@@ -755,6 +755,27 @@ fn barrier_sites_on() -> bool {
 
 static BARRIER_SITES: std::sync::Mutex<Vec<(&'static str, u32, u64)>> = std::sync::Mutex::new(Vec::new());
 
+/// A code site as a GPU profile's barrier marks carry it: the line, plus 100,000 times the file's
+/// number (1 exec.rs, 2 gfx.rs, 3 images.rs, 4 share.rs, 5 guard.rs, 9 another), plus 1,000,000
+/// for a light barrier (`need_light`).
+fn site_code(l: &'static std::panic::Location<'static>, light: bool) -> u32 {
+    let f = l.file();
+    let n = if f.ends_with("exec.rs") && !f.contains("native_rt") {
+        1
+    } else if f.ends_with("gfx.rs") {
+        2
+    } else if f.ends_with("images.rs") {
+        3
+    } else if f.ends_with("share.rs") {
+        4
+    } else if f.ends_with("guard.rs") {
+        5
+    } else {
+        9
+    };
+    l.line() + n * 100_000 + if light { 1_000_000 } else { 0 }
+}
+
 fn note_barrier_site(l: &'static std::panic::Location<'static>) {
     let Ok(mut v) = BARRIER_SITES.lock() else { return };
     match v.iter_mut().find(|e| e.1 == l.line() && e.0 == l.file()) {
@@ -1280,6 +1301,9 @@ pub struct Exec {
     /// A command since the last barrier wrote memory, and whether only uploads did (`need_light`).
     dirty: bool,
     dirty_light: bool,
+    /// While a GPU profile is under way: the code site that first asked for the barrier due
+    /// (`site_code`), carried in the barrier's mark (its groups column).
+    dirty_site: u32,
     /// Guest ranges written by buffer markers since the last full barrier (`write_marker`).
     marks_open: Vec<(u64, u64)>,
     /// The barrier after uploads waits for their copies only (`DS_NATIVE_EXEC_LIGHT_UPLOADS=0`:
@@ -1533,7 +1557,7 @@ impl Exec {
         let period = unsafe { gpu.instance.get_physical_device_properties(gpu.pdev) }.limits.timestamp_period as f64;
         let tq = unsafe { gpu.device.create_query_pool(&vk::QueryPoolCreateInfo::default().query_type(vk::QueryType::TIMESTAMP).query_count(2 * TQ_PAIRS), None) }.ok().map(|p| (p, period));
         let rc = defer::Recorder::new(gpu.device.clone(), gpu.cond.clone(), gpu.ckpt.clone(), gpu.marker.clone());
-        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, marks_open: Vec::new(), light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), released_pins: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: RING_BYTES, st_base: 0, st_size: STAGING_BYTES, l1_timeline: vk::Semaphore::null(), l1_value: 0, tl_done: [0; 2], l1_in_flight: VecDeque::new(), waits: [None, None], waited_l1: 0, waited_sub: [0, 0], marked_since: [false, false], mdi_last_sig: 0, ring_vram, ring_dev, ring_copied: 0, ring_pending: Vec::new(), wbc: None, wbc_on: false, wbc_tag: 0, sub: None, join, bind_waited: [0, 0], rc, defer: false, spin: None })
+        Ok(Exec { gpu, mirror, ring, ring_head: 0, staging, st_head: 0, st_marks: RingMarks::default(), ring_marks: RingMarks::default(), zero, zero_ready: false, lod_rb, gds, watch, debug, pool, cb: None, dirty: false, dirty_light: false, dirty_site: 0, marks_open: Vec::new(), light_uploads: true, timeline, value: 0, bind_timeline, bind_value: 0, in_flight: VecDeque::new(), retire_pending: Vec::new(), released_pins: Vec::new(), retire_queue: VecDeque::new(), retire_mem_pending: Vec::new(), retire_mem_queue: VecDeque::new(), free: Vec::new(), stats: Stats::default(), images: ImageArena::default(), serial: false, serial_dispatches: false, when: None, rec_loads: [Vec::new(), Vec::new()], stencil_probe: false, batch: None, draw_writes: false, draw_join: (false, None, None), cb_serial: 0, gfx_state: GfxCache::default(), wb: None, wmarks: None, wbg: None, wb_head: 0, wb_inflight: VecDeque::new(), wb_released: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)), marks: Vec::new(), marked: 0, guard: None, share: None, probes, probe_free: (0..PROBE_SLOTS).rev().collect(), tq, tq_next: 0, cb_slot: None, tq_covered: 0, gprof: None, last_groups: 0, cbind: None, crun: None, disp_writes: Vec::new(), gq: 0, batch_spare: Vec::new(), draw_copies: Vec::new(), istretch: None, rec_ctx: None, rec: None, rec_failed: false, segs: Vec::new(), lane: 0, lane_other: None, ring_base: 0, ring_size: RING_BYTES, st_base: 0, st_size: STAGING_BYTES, l1_timeline: vk::Semaphore::null(), l1_value: 0, tl_done: [0; 2], l1_in_flight: VecDeque::new(), waits: [None, None], waited_l1: 0, waited_sub: [0, 0], marked_since: [false, false], mdi_last_sig: 0, ring_vram, ring_dev, ring_copied: 0, ring_pending: Vec::new(), wbc: None, wbc_on: false, wbc_tag: 0, sub: None, join, bind_waited: [0, 0], rc, defer: false, spin: None })
     }
 
     /// The pipeline of a program for these group size, RSRC2 and wave size
@@ -2016,8 +2040,13 @@ impl Exec {
     /// What is recorded next waits for everything recorded before (a full barrier).
     #[track_caller]
     fn need_full(&mut self) {
-        if (!self.dirty || self.dirty_light) && barrier_sites_on() {
-            note_barrier_site(std::panic::Location::caller());
+        if !self.dirty || self.dirty_light {
+            if barrier_sites_on() {
+                note_barrier_site(std::panic::Location::caller());
+            }
+            if self.gprof.is_some() {
+                self.dirty_site = site_code(std::panic::Location::caller(), false);
+            }
         }
         self.dirty = true;
         self.dirty_light = false;
@@ -2027,9 +2056,13 @@ impl Exec {
     /// transfer stage): the snapshots' uploads at a wait's mark, ~270 a flip at the main menu,
     /// each drained the GPU with a full barrier after it. Their ordering after the work before
     /// the wait is the wait's own (`order`).
+    #[track_caller]
     fn need_light(&mut self) {
         if !self.dirty {
             self.dirty_light = true;
+            if self.gprof.is_some() {
+                self.dirty_site = site_code(std::panic::Location::caller(), true);
+            }
         }
         self.dirty = true;
     }
@@ -3069,7 +3102,11 @@ impl Exec {
         } else {
             g.stamps.push(u32::MAX);
         }
-        let groups = if kind == GK_DISPATCH { std::mem::take(&mut self.last_groups) } else { 0 };
+        let groups = match kind {
+            GK_DISPATCH => std::mem::take(&mut self.last_groups),
+            GK_BARRIER => std::mem::take(&mut self.dirty_site),
+            _ => 0,
+        };
         g.marks.push((kind, hash, groups, self.gq));
     }
 

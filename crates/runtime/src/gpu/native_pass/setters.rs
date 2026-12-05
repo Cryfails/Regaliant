@@ -227,6 +227,80 @@ impl Summary {
     }
 }
 
+
+/// The two gfx10 context registers that enable fixed-function streamout.
+const STREAMOUT_REGISTERS: [u32; 2] = [0x2e5, 0x2e6];
+const STREAMOUT_BUFFER_UPDATE: u32 = 0x34;
+
+/// Only a settled write with a game-proven source carries a value. A register
+/// copy can name the same destination without proving the value it writes.
+#[derive(Clone, Copy)]
+pub(super) struct StreamoutWrite {
+    pub(super) space: Space,
+    pub(super) register: u32,
+    pub(super) game_value: Option<u32>,
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(super) struct StreamoutCounts {
+    pub(super) writes: [u64; 2],
+    pub(super) violating: u64,
+    pub(super) opcode_34: u64,
+}
+
+/// Evidence belongs to one ordered execution stream within one arm epoch.
+/// The observer supplies only accepted packets, in their execution order.
+pub(super) struct StreamoutEvidence {
+    epoch: u64,
+    through: u64,
+    coverage_start: Option<u64>,
+    disabled: [bool; 2],
+    gap: bool,
+    counts: StreamoutCounts,
+}
+
+impl StreamoutEvidence {
+    pub(super) fn new(epoch: u64, before: u64) -> Self {
+        Self { epoch, through: before, coverage_start: None, disabled: [false; 2],
+            gap: false, counts: StreamoutCounts::default() }
+    }
+
+    pub(super) fn settled_packet(&mut self, cut: u64, opcode: u32, writes: impl IntoIterator<Item = StreamoutWrite>) {
+        if self.through.checked_add(1) != Some(cut) { self.coverage_gap(); }
+        self.through = cut;
+        if opcode == STREAMOUT_BUFFER_UPDATE { self.counts.opcode_34 += 1; }
+        for StreamoutWrite { space, register, game_value } in writes {
+            if space != Space::Ctx { continue; }
+            let Some(index) = STREAMOUT_REGISTERS.iter().position(|&reg| reg == register) else { continue; };
+            self.counts.writes[index] += 1;
+            match game_value {
+                Some(0) => self.disabled[index] = true,
+                Some(_) => {
+                    self.disabled[index] = false;
+                    self.counts.violating += 1;
+                }
+                None => self.coverage_gap(),
+            }
+        }
+        if self.disabled == [true; 2] && self.coverage_start.is_none() && !self.gap {
+            self.coverage_start = Some(cut);
+        }
+    }
+
+    /// A restore, skipped writer, or untracked adoption breaks the prefix.
+    pub(super) fn coverage_gap(&mut self) { self.gap = true; }
+
+    pub(super) fn counts(&self) -> StreamoutCounts { self.counts }
+
+    pub(super) fn streamout_none(&self, epoch: u64, issue_prefix: u64) -> Result<(), &'static str> {
+        let counts = self.counts();
+        (epoch != 0 && epoch == self.epoch && issue_prefix == self.through
+            && self.coverage_start.is_some_and(|start| start <= issue_prefix)
+            && !self.gap && counts.violating == 0 && counts.opcode_34 == 0)
+            .then_some(()).ok_or("streamout_unproven")
+    }
+}
+
 static ARMED: AtomicU64 = AtomicU64::new(0);
 static ACTIVE: AtomicU64 = AtomicU64::new(0);
 static FINISHED: AtomicU64 = AtomicU64::new(0);
@@ -357,6 +431,56 @@ mod tests {
             }
             stop();
         });
+    }
+
+    fn streamout_write(register: u32, game_value: Option<u32>) -> StreamoutWrite {
+        StreamoutWrite { space: Space::Ctx, register, game_value }
+    }
+
+    #[test]
+    fn streamout_requires_two_game_disables_and_the_current_ordered_cut() {
+        let mut evidence = StreamoutEvidence::new(7, 100);
+        let refused = Err("streamout_unproven");
+        evidence.settled_packet(101, 0x69, [streamout_write(0x2e5, Some(0))]);
+        assert_eq!(evidence.streamout_none(7, 101), refused);
+        evidence.settled_packet(102, 0x69, [streamout_write(0x2e6, Some(0))]);
+        evidence.settled_packet(103, 0x10, []);
+        assert_eq!(evidence.streamout_none(7, 103), Ok(()));
+        assert_eq!(evidence.streamout_none(7, 102), refused);
+        assert_eq!(evidence.streamout_none(7, 104), refused);
+        assert_eq!(evidence.streamout_none(8, 103), refused);
+        assert_eq!(evidence.counts(), StreamoutCounts { writes: [1, 1], violating: 0, opcode_34: 0 });
+    }
+
+    #[test]
+    fn streamout_refuses_unsettled_sources_and_counts_repeated_updates() {
+        let clean = || {
+            let mut evidence = StreamoutEvidence::new(7, 100);
+            evidence.settled_packet(101, 0x69, STREAMOUT_REGISTERS.map(|reg| streamout_write(reg, Some(0))));
+            evidence
+        };
+        let refused = Err("streamout_unproven");
+        for register in STREAMOUT_REGISTERS {
+            let mut evidence = clean();
+            evidence.settled_packet(102, 0x40, [streamout_write(register, None)]);
+            assert_eq!(evidence.streamout_none(7, 102), refused);
+            let mut evidence = clean();
+            evidence.settled_packet(102, 0x69, [streamout_write(register, Some(1))]);
+            evidence.settled_packet(103, 0x69, [streamout_write(register, Some(0))]);
+            assert_eq!(evidence.counts().violating, 1);
+            assert_eq!(evidence.streamout_none(7, 103), refused);
+        }
+        let mut evidence = clean();
+        evidence.settled_packet(102, 0x34, []);
+        evidence.settled_packet(103, 0x34, []);
+        assert_eq!(evidence.counts().opcode_34, 2);
+        assert_eq!(evidence.streamout_none(7, 103), refused);
+        let mut evidence = clean();
+        evidence.coverage_gap();
+        assert_eq!(evidence.streamout_none(7, 101), refused);
+        let mut evidence = clean();
+        evidence.settled_packet(103, 0x10, []);
+        assert_eq!(evidence.streamout_none(7, 103), refused);
     }
 
     #[test]

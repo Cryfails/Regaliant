@@ -4,6 +4,7 @@
 
 use super::cp::{Cp, Space};
 use super::desc::{Tsharp, Vsharp};
+use super::native_pass::direct::work;
 use parking_lot::Mutex;
 use rdna::analysis::{Plan, Prov, Ptr, ResKind};
 use rdna::translate::{self, ImageDim, MrtSpec, NumClass, Output, PsInput, ResSpec, Spec, Stage};
@@ -4332,6 +4333,7 @@ fn translate_kept(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u
     let out = match super::trcache::load(plan_key, spec_hash) {
         Some(o) => {
             if super::trcache::verify() {
+                work::translate_entry();
                 match translate::translate(insts, plan, spec) {
                     Ok(fresh) => super::trcache::note_verify(&o, &fresh, || format!("{:?} shader {addr:#x} (spec {spec_hash:016x})", spec.stage)),
                     Err(e) => crate::warn!("translation store: {:?} shader {addr:#x} no longer translates ({e})", spec.stage),
@@ -4340,6 +4342,7 @@ fn translate_kept(addr: u64, insts: &[rdna::Inst], plan: &Arc<Plan>, plan_key: u
             o
         }
         None => {
+            work::translate_entry();
             let o = translate::translate(insts, plan, spec).map_err(|e| format!("{:?} shader {addr:#x}: {e}", spec.stage))?;
             super::trcache::store(plan_key, spec_hash, &o);
             o
@@ -4449,6 +4452,7 @@ pub(crate) fn translate_code_unkept(code: &[u32], code_hash: u64, key_spec: Spec
         key_spec.hash(&mut h);
         h.finish()
     };
+    work::translate_entry();
     let out = translate::translate(&insts, &plan, &key_spec).map_err(|e| format!("{:?} shader {code_hash:#x}: {e}", key_spec.stage))?;
     Ok(translated(&insts, out, &plan, plan_key, spec_hash, key_spec))
 }

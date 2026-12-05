@@ -809,7 +809,7 @@ fn run(request: Request, protected: &Path, default_store: &Path) -> Result<(), S
 }
 
 pub(crate) fn entry(request: Result<Request, String>, protected: &Path, default_store: &Path) -> i32 {
-    match request.and_then(|request| run(request, protected, default_store)) {
+    let status = match request.and_then(|request| run(request, protected, default_store)) {
         Ok(()) => {
             println!("A7 RESULT PASS");
             0
@@ -818,7 +818,11 @@ pub(crate) fn entry(request: Result<Request, String>, protected: &Path, default_
             println!("A7 RESULT FAIL {}", line.lines().next().unwrap_or("unknown error"));
             1
         }
-    }
+    };
+    let mut rows = String::new();
+    super::super::work::Snapshot::take().render_totals(&mut rows, "tool");
+    print!("{rows}");
+    status
 }
 
 #[cfg(test)]

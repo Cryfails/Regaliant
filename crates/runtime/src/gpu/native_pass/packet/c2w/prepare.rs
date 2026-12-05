@@ -196,6 +196,7 @@ impl Scratch {
         let plan = self.plan.as_ref().ok_or(Refusal::ProgramInterface)?;
         if runs.len() != states.len() || runs.len() != plan.inputs.len() { return Err(Refusal::ProgramInterface); }
         let walk = exec.begin_place_try(PlaceConfig::read()).map_err(|_| Refusal::BindUnknown)?;
+        let ubo_align = ring::ubo_align(ctx.limits.min_uniform_buffer_offset_alignment, ctx.limits.min_storage_buffer_offset_alignment) as u32;
         self.reads.extend(plan.words.reads.ranges().map(|(at, bytes)| (at, bytes.len() as u64)));
         for (run_id, (run, state)) in runs.iter().zip(states).enumerate() {
             let Ok(PendingState::Checked(state)) = state else { return Err(Refusal::ProgramInterface); };
@@ -203,11 +204,19 @@ impl Scratch {
             let objects = store_client::objects(handle).ok_or(Refusal::StoreMiss)?;
             let input = &plan.inputs[run_id];
             let (spec, pixel_spec, layout) = store.binding_layout(handle).ok_or(Refusal::StoreMiss)?;
-            let [range] = objects.interface().push_ranges else { return Err(Refusal::ProgramInterface); };
-            if range.offset != 0 || range.size != 8 || ctx.limits.max_push_constants_size < 8
+            let range = objects.interface().push_ranges.first().copied().unwrap_or_default();
+            // The pair has one pipeline layout: its stages share an interface. A push pair has the two-word push
+            // constant range; a uniform pair has none (its descriptors carry the block offsets).
+            let uniform = input.lowered.vertex.iface.is_uniform();
+            if input.lowered.pixel.as_ref().is_some_and(|(pixel, _)| pixel.iface.is_uniform() != uniform) {
+                return Err(Refusal::ProgramInterface);
+            }
+            if uniform {
+                if !objects.interface().push_ranges.is_empty() { return Err(Refusal::ProgramInterface); }
+            } else if range.offset != 0 || range.size != 8 || ctx.limits.max_push_constants_size < 8
                 || range.stage_flags != (vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
             { return Err(Refusal::ProgramInterface); }
-            if !objects.push || !objects.sgpr_pc || objects.set_layout == vk::DescriptorSetLayout::null()
+            if !objects.push || objects.sgpr_pc == uniform || objects.set_layout == vk::DescriptorSetLayout::null()
                 || objects.pipeline_layout == vk::PipelineLayout::null() || objects.shaders.geometry != vk::ShaderEXT::null()
                 || (objects.shaders.fragment != vk::ShaderEXT::null()) != input.lowered.pixel.is_some()
             { return Err(Refusal::ProgramInterface); }
@@ -229,13 +238,16 @@ impl Scratch {
             for (i, stage) in [Some(&input.lowered.vertex), input.lowered.pixel.as_ref().map(|(stage, _)| stage)].into_iter().enumerate() {
                 let Some(stage) = stage else { continue; };
                 let spec = if i == 0 { spec } else { pixel_spec.ok_or(Refusal::ProgramInterface)? };
-                if usize::from(stage.sgpr_pc) != i * 4 || usize::from(stage.descriptors) != 1 + stage.resources.len() {
+                if matches!(stage.iface, lowering::SgprIface::Push { pc } if usize::from(pc) != i * 4)
+                    || usize::from(stage.descriptors) != 1 + stage.resources.len()
+                {
                     return Err(Refusal::ProgramInterface);
                 }
                 let stages = if i == 0 { vk::ShaderStageFlags::VERTEX } else { vk::ShaderStageFlags::FRAGMENT };
                 let put = |descriptors: &mut Descriptors, descriptor: Descriptor| {
                     let kind = match descriptor {
-                        Descriptor::Sgpr(_) | Descriptor::Buffer(..) => vk::DescriptorType::STORAGE_BUFFER,
+                        Descriptor::Sgpr(_, block) if block.uniform => vk::DescriptorType::UNIFORM_BUFFER,
+                        Descriptor::Sgpr(..) | Descriptor::Buffer(..) => vk::DescriptorType::STORAGE_BUFFER,
                         Descriptor::Image(..) => vk::DescriptorType::SAMPLED_IMAGE,
                         Descriptor::Sampler(..) => vk::DescriptorType::SAMPLER,
                     };
@@ -244,9 +256,9 @@ impl Scratch {
                     { return Err(Refusal::ProgramInterface); }
                     descriptors.push(descriptor, ctx.max_push as usize).map_err(|_| Refusal::ProgramInterface)
                 };
-                put(&mut descriptors, Descriptor::Sgpr(stage.sgpr_binding))?;
                 let words = plan.words.sgpr(run_id, i == 1).ok_or(Refusal::ProgramInterface)?;
-                let (base, stage_words) = pack_stage(&mut self.sgpr, words)?;
+                let (base, stage_words) = pack_stage(&mut self.sgpr, stage, words, ubo_align)?;
+                put(&mut descriptors, stage.sgpr_descriptor(base))?;
                 bases[i] = base;
                 for (descriptor, resource) in stage.resources.iter().enumerate() {
                     let (id, raw) = plan.words.descriptor(run_id, i == 1, descriptor).ok_or(Refusal::ProgramInterface)?;
@@ -268,7 +280,7 @@ impl Scratch {
             }
             if descriptors.items().len() != layout.len() { return Err(Refusal::ProgramInterface); }
             self.resolved_runs.push((state.state.clone(),
-                PreparedRun::new(objects.shaders, objects.pipeline_layout, descriptors, bases, index)));
+                PreparedRun::new(objects.shaders, objects.pipeline_layout, descriptors, bases, !uniform, index)));
         }
         // One upload after every present stage has its resolved Info words. The slot
         // keeps the occupied range even if the rest of preparation refuses.
@@ -1620,11 +1632,19 @@ pub(in crate::gpu::native_pass) mod spot {
     }
 }
 
-fn pack_stage<'a>(packed: &'a mut Vec<u32>, words: &[u32]) -> Result<(u32, &'a mut [u32]), Refusal> {
-    let first = packed.len();
+/// Append a stage's block to the part's SGPR words. A uniform block starts on the ring's uniform alignment (the upload's
+/// base is one too) and takes whole uvec4s; a push block follows the last. Returns the block's first word and its words.
+fn pack_stage<'a>(packed: &'a mut Vec<u32>, stage: &lowering::LoweredStage, words: &[u32], ubo_align: u32)
+    -> Result<(u32, &'a mut [u32]), Refusal>
+{
+    let first = stage.block_start(packed.len(), ubo_align);
     let end = first.checked_add(words.len()).filter(|&end| end <= ring::RING_BYTES / 4)
         .ok_or(Refusal::SgprRoomShort)?;
+    let padded = first.checked_add(stage.block_words().max(words.len())).filter(|&end| end <= ring::RING_BYTES / 4)
+        .ok_or(Refusal::SgprRoomShort)?;
+    packed.resize(first, 0);
     packed.extend_from_slice(words);
+    packed.resize(padded, 0);
     Ok((first as u32, &mut packed[first..end]))
 }
 
@@ -1810,23 +1830,47 @@ mod tests {
         assert_eq!(room.at(8, None), Err(Refusal::PartMoved));
     }
 
+    fn block_stage(iface: lowering::SgprIface, dwords: u16) -> lowering::LoweredStage {
+        lowering::LoweredStage {
+            code_hash: 1, dwords, iface, sgpr_binding: 0, user_count: 0, user_mask: 0, words: Box::default(), pointers: Box::default(),
+            resources: Box::default(), descriptors: 1, write_slots: Some(0), bound_slots: Some(0), base_instance: None,
+            stores: None, sgpr_words: Box::default(), reads: 0,
+        }
+    }
+
     #[test]
     fn c2w_39_packed_stages_keep_run_order_and_resolved_words() {
+        let push = |dwords| block_stage(lowering::SgprIface::Push { pc: 0 }, dwords);
         let mut packed = Vec::new();
-        let (vs0, words) = pack_stage(&mut packed, &[0, 0, 0, 0, 5]).unwrap();
+        let (vs0, words) = pack_stage(&mut packed, &push(5), &[0, 0, 0, 0, 5], 64).unwrap();
         words[..INFO_DWORDS].copy_from_slice(&[1, 2, 3, 4]);
         // The first run has no PS.
-        let (vs1, _) = pack_stage(&mut packed, &[6, 7]).unwrap();
-        let (ps1, words) = pack_stage(&mut packed, &[0; INFO_DWORDS]).unwrap();
+        let (vs1, _) = pack_stage(&mut packed, &push(2), &[6, 7], 64).unwrap();
+        let (ps1, words) = pack_stage(&mut packed, &push(4), &[0; INFO_DWORDS], 64).unwrap();
         words.copy_from_slice(&[8, 9, 10, 11]);
         assert_eq!((vs0, vs1, ps1), (0, 5, 7));
         assert_eq!(packed, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
 
         let cap = ring::RING_BYTES / 4;
         packed.resize(cap - 1, 0);
-        assert!(matches!(pack_stage(&mut packed, &[12, 13]), Err(Refusal::SgprRoomShort)));
+        assert!(matches!(pack_stage(&mut packed, &push(2), &[12, 13], 64), Err(Refusal::SgprRoomShort)));
         assert_eq!(packed.len(), cap - 1);
-        assert_eq!(pack_stage(&mut packed, &[12]).unwrap().0 as usize, cap - 1);
+        assert_eq!(pack_stage(&mut packed, &push(1), &[12], 64).unwrap().0 as usize, cap - 1);
+    }
+
+    #[test]
+    fn a_uniform_block_starts_on_the_ubo_alignment_and_takes_whole_uvec4s() {
+        let uniform = |dwords| block_stage(lowering::SgprIface::Uniform, dwords);
+        let mut packed = vec![9; 5];
+        // 64 bytes of alignment is 16 words; the block of 6 dwords is padded to 8.
+        let (base, words) = pack_stage(&mut packed, &uniform(6), &[1; 6], 64).unwrap();
+        assert_eq!((base, words.len()), (16, 6));
+        assert_eq!(packed.len(), 16 + 8);
+        assert_eq!(&packed[5..16], &[0; 11]);
+        let cap = ring::RING_BYTES / 4;
+        packed.resize(cap - 4, 0);
+        assert!(matches!(pack_stage(&mut packed, &uniform(6), &[1; 6], 64), Err(Refusal::SgprRoomShort)));
+        assert_eq!(packed.len(), cap - 4);
     }
 
     #[test]

@@ -3,6 +3,8 @@
 use ash::vk;
 
 use super::bindings::*;
+#[cfg(test)]
+use super::plan::SgprIface;
 use super::counts::{C2Phase, C2Price};
 #[cfg(test)]
 use super::counts::*;
@@ -212,13 +214,7 @@ impl<F: FnOnce()> Sink for DeferSink<'_, F> {
         let mut images = [vk::DescriptorImageInfo::default(); MAX_PUSH];
         for ((buf, img), desc) in buffers.iter_mut().zip(&mut images).zip(descriptors) {
             match *desc {
-                Descriptor::Sgpr(_) => {
-                    *buf = vk::DescriptorBufferInfo {
-                        buffer: uploaded.sgpr,
-                        offset: 0,
-                        range: uploaded.sgpr_range,
-                    }
-                }
+                Descriptor::Sgpr(_, block) => *buf = sgpr_buffer(block, uploaded).1,
                 Descriptor::Buffer(_, info) => *buf = info,
                 Descriptor::Image(_, view) => *img = img.image_view(view.handle).image_layout(view.layout),
                 Descriptor::Sampler(_, sampler) => *img = img.sampler(sampler),
@@ -229,7 +225,10 @@ impl<F: FnOnce()> Sink for DeferSink<'_, F> {
             let write = vk::WriteDescriptorSet::default().dst_binding(desc.binding());
             use vk::DescriptorType as Ty;
             writes[i] = match desc {
-                Descriptor::Sgpr(_) | Descriptor::Buffer(..) => write
+                Descriptor::Sgpr(_, block) => write
+                    .descriptor_type(sgpr_buffer(block, uploaded).0)
+                    .buffer_info(&buffers[i..i + 1]),
+                Descriptor::Buffer(..) => write
                     .descriptor_type(Ty::STORAGE_BUFFER)
                     .buffer_info(&buffers[i..i + 1]),
                 Descriptor::Image(..) => write.descriptor_type(Ty::SAMPLED_IMAGE).image_info(&images[i..i + 1]),
@@ -272,21 +271,51 @@ impl<F: FnOnce()> Sink for DeferSink<'_, F> {
     }
 }
 
+/// The descriptor type and buffer range of an SGPR block over the part's upload. A storage block is
+/// the whole ring from 0 (the stage reads from its pushed base). A uniform block is its own range:
+/// `sgpr_base` plus its relative byte offset, and no push constant.
+fn sgpr_buffer(block: SgprBlock, uploaded: Uploaded) -> (vk::DescriptorType, vk::DescriptorBufferInfo) {
+    if block.uniform {
+        (vk::DescriptorType::UNIFORM_BUFFER, vk::DescriptorBufferInfo {
+            buffer: uploaded.sgpr,
+            offset: uploaded.sgpr_base + u64::from(block.offset),
+            range: u64::from(block.range),
+        })
+    } else {
+        (vk::DescriptorType::STORAGE_BUFFER, vk::DescriptorBufferInfo {
+            buffer: uploaded.sgpr,
+            offset: 0,
+            range: uploaded.sgpr_range,
+        })
+    }
+}
+
+#[derive(Clone)]
 pub(in crate::gpu::native_pass) struct PreparedRun {
     shaders: GraphicsShaders,
     layout: vk::PipelineLayout,
     descriptors: Descriptors,
     relative_bases: [u32; 2],
+    /// The pair pushes its blocks' bases. A uniform pair (`SgprIface::Uniform`) has no push constant range.
+    push: bool,
     index: IndexBinding,
 }
 
 impl PreparedRun {
     /// A run's bindings: its shader objects and pipeline layout, its push descriptors, the SGPR block offsets
-    /// (in words, from the part's block base) of its two stages, and its index binding.
+    /// (in words, from the part's block base) of its two stages, whether it pushes them (a push pair; a
+    /// uniform pair's descriptors carry its offsets), and its index binding.
     pub(in crate::gpu::native_pass) fn new(shaders: GraphicsShaders, layout: vk::PipelineLayout, descriptors: Descriptors,
-        relative_bases: [u32; 2], index: IndexBinding,
+        relative_bases: [u32; 2], push: bool, index: IndexBinding,
     ) -> Self {
-        Self { shaders, layout, descriptors, relative_bases, index }
+        Self { shaders, layout, descriptors, relative_bases, push, index }
+    }
+
+    /// The same run as a uniform pair binds it.
+    #[cfg(test)]
+    pub(super) fn without_push(mut self) -> Self {
+        self.push = false;
+        self
     }
 }
 
@@ -312,7 +341,8 @@ impl PartEmitter {
                 let mut push = run.relative_bases.map(|relative| base + relative);
                 if run.shaders.fragment == vk::ShaderEXT::null() { push[1] = 0; }
                 sink.descriptors(run.layout, run.descriptors.items(), sgpr);
-                sink.push_bases(run.layout, push);
+                // A uniform pair's pipeline layout has no push constant range.
+                if run.push { sink.push_bases(run.layout, push); }
                 sink.index(run.index);
             });
             self.state = Some(state.clone());
@@ -395,7 +425,7 @@ impl PartRecorder {
         let slots = 2 + usize::from(caps.geometry_shader);
         let mut previous = None;
         for part in &self.runs {
-            let bindings = super::plan::run_words(slots, part.run.descriptors.items().len());
+            let bindings = super::plan::run_words(slots, part.run.descriptors.items().len(), part.run.push);
             let cold = opener_budget(&part.state, None, caps, bindings);
             let changed = previous.map_or(cold, |previous|
                 opener_budget(&part.state, Some(previous), caps, bindings));
@@ -433,7 +463,7 @@ pub struct Scratch {
     runs: Box<[DerivedRun]>,
     members: Box<[DerivedMember]>,
     pub(super) prepared: Vec<PreparedRun>,
-    sgpr: Vec<u32>,
+    pub(super) sgpr: Vec<u32>,
 }
 
 #[cfg(test)]
@@ -454,6 +484,8 @@ pub struct Window {
     pub flip: u64,
     pub priced: bool,
     pub max_push: usize,
+    /// The ring's alignment of a uniform block, in bytes (`ring::ubo_align`).
+    pub ubo_align: u32,
 }
 
 #[cfg(test)]
@@ -566,7 +598,7 @@ pub(super) fn prepare(
             program
         };
         let prepared = price.phase(BINDINGS, || {
-            prepare_run(input, run, program, resolver, &mut scratch.sgpr, window.max_push)
+            prepare_run(input, run, program, resolver, &mut scratch.sgpr, window.max_push, window.ubo_align)
         })?;
         scratch.prepared.push(prepared);
     }
@@ -618,6 +650,7 @@ fn prepare_run(
     resolver: &impl ResourceResolver,
     sgpr: &mut Vec<u32>,
     max_push: usize,
+    ubo_align: u32,
 ) -> Result<PreparedRun, NotOwned> {
     let info = resolver
         .index(run.index)
@@ -638,13 +671,29 @@ fn prepare_run(
     };
     let mut descriptors = Descriptors::new();
     let mut relative_bases = [0; 2];
+    // The pair has one pipeline layout: its stages share an interface.
+    let uniform = program.plan.vertex.iface.is_uniform();
+    if program.plan.pixel.is_some_and(|pixel| pixel.iface.is_uniform() != uniform) {
+        return Err(NotOwned::reason("program_sgpr_layout"));
+    }
     for (i, stage) in [Some(program.plan.vertex), program.plan.pixel].into_iter().enumerate() {
         let Some(stage) = stage else { continue };
-        if usize::from(stage.sgpr_pc) != i * 4 || u32::from(stage.dwords) < rdna::translate::SGPR_DATA_USER {
+        if u32::from(stage.dwords) < rdna::translate::SGPR_DATA_USER
+            || matches!(stage.iface, SgprIface::Push { pc } if usize::from(pc) != i * 4)
+        {
             return Err(NotOwned::reason("program_sgpr_layout"));
         }
-        let start = sgpr.len();
-        let end = start + usize::from(stage.dwords);
+        // A uniform block starts on the ubo alignment and takes whole uvec4s, so its range ends
+        // inside the words the walk reserves; a push block follows the last.
+        let dwords = usize::from(stage.dwords);
+        let (start, end, block) = match stage.iface {
+            SgprIface::Push { .. } => (sgpr.len(), sgpr.len() + dwords, SgprBlock::STORAGE),
+            SgprIface::Uniform => {
+                let start = sgpr.len().next_multiple_of((ubo_align as usize / 4).max(4));
+                let block = SgprBlock { uniform: true, offset: start as u32 * 4, range: (stage.dwords as u32 * 4).next_multiple_of(16) };
+                (start, start + dwords.next_multiple_of(4), block)
+            }
+        };
         if end > RING_BYTES / 4 {
             return Err(NotOwned::reason("sgpr_walk_capacity"));
         }
@@ -654,13 +703,14 @@ fn prepare_run(
             run,
             stage,
             resolver,
-            &mut sgpr[start..end],
+            &mut sgpr[start..start + dwords],
+            block,
             &mut descriptors,
             max_push,
         )?;
         relative_bases[i] = start as u32;
     }
-    Ok(PreparedRun::new(program.shaders, program.pipeline_layout, descriptors, relative_bases, index))
+    Ok(PreparedRun::new(program.shaders, program.pipeline_layout, descriptors, relative_bases, !uniform, index))
 }
 
 #[cfg(test)]
@@ -712,7 +762,7 @@ impl<'a, S: Sink> WalkEmitter<'a, S> {
                 push[1] = 0;
             }
             self.sink.descriptors(run.layout, run.descriptors.items(), uploaded);
-            self.sink.push_bases(run.layout, push);
+            if run.push { self.sink.push_bases(run.layout, push); }
             counts.push_desc += 1;
             self.binding_key = Some(key);
         }
@@ -802,7 +852,7 @@ mod part_tests {
         fill_mode_non_solid: true,
         wide_lines: true,
     };
-    const WINDOW: Window = Window { flip: 25, priced: false, max_push: 32 };
+    const WINDOW: Window = Window { flip: 25, priced: false, max_push: 32, ubo_align: 64 };
     const CBS: [u64; 2] = [0x71, 0x72];
     const ID: Identity = Identity { batch: 1, command_buffer: 0x71, rendering: 3, target: 4 };
     const TAG: Tag = Tag { slot: 2, serial: 9, recording: 12 };
@@ -819,7 +869,7 @@ mod part_tests {
             let vertex = StagePlan {
                 code_hash: 0x1000,
                 dwords: 40,
-                sgpr_pc: 0,
+                iface: SgprIface::Push { pc: 0 },
                 sgpr_binding: 0,
                 words: &[SgprWord { dst: 0, src: Word::Slot { bit: 1, byte: 0 } }],
                 resources: &[ResourceRead {
@@ -1105,5 +1155,16 @@ mod part_tests {
         assert_eq!(routes[2..], [RuntimeRoute::Old; 2]);
         assert_eq!((held, close), (2, Some(Refusal::RoomGrew)));
         assert_eq!(defer::test_stats(), stats);
+    }
+
+    #[test]
+    fn an_sgpr_descriptor_is_the_whole_ring_or_a_uniform_range_at_its_offset() {
+        let uploaded = Uploaded { sgpr: vk::Buffer::from_raw(3), sgpr_base: 256, sgpr_range: RING_BYTES as u64, ..Uploaded::default() };
+        // The storage path is as it was: type, base 0, the whole ring.
+        let (ty, info) = sgpr_buffer(SgprBlock::STORAGE, uploaded);
+        assert_eq!((ty, info.buffer, info.offset, info.range), (vk::DescriptorType::STORAGE_BUFFER, uploaded.sgpr, 0, 65536));
+        // A uniform block: the walk's base plus the stage's byte offset, and its own range.
+        let (ty, info) = sgpr_buffer(SgprBlock { uniform: true, offset: 4 * 64, range: 288 }, uploaded);
+        assert_eq!((ty, info.buffer, info.offset, info.range), (vk::DescriptorType::UNIFORM_BUFFER, uploaded.sgpr, 256 + 256, 288));
     }
 }

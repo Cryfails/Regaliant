@@ -175,7 +175,7 @@ mod tests {
         }
 
         fn resolve_resource(&mut self, _: &LoweredResource, _: &ResSpec, _: bool, _: &[u32]) -> Result<(Descriptor, [u32; INFO_DWORDS]), &'static str> {
-            self.resource.map(|()| (Descriptor::Sgpr(0), [0; INFO_DWORDS]))
+            self.resource.map(|()| (Descriptor::Sgpr(0, crate::gpu::native_pass::direct::bindings::SgprBlock::STORAGE), [0; INFO_DWORDS]))
         }
 
         fn finish(self, written: &[(u64, u64)]) -> Result<Closing, &'static str> {

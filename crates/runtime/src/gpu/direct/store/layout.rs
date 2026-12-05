@@ -1,0 +1,184 @@
+//! The store's own pipeline layout facts: the push constant range and the descriptor set layout a
+//! program's translations need (`push_ranges`, `layout`). They come from our translator's output
+//! (`Output::bindings`, `Output::sgpr_pc`) and nothing else, so the store neither calls the old
+//! core's exec module nor reads any state of it. `Sources::check` compares `layout`'s result with
+//! the record; the record writer (`capture.rs`) still uses `exec::draw::a7_layout`, and the tests
+//! here hold the two equal.
+
+use super::Binding;
+use crate::gpu::shaders::Translated;
+use ash::vk;
+use rdna::translate::{self as tr, BindingKind};
+
+/// The push constant range of a draw whose stages read their SGPR data offset from it
+/// (`Spec::sgpr_pc`): one dword per stage, the vertex stage's at 0 and the pixel stage's at
+/// `sgpr_pc_offset(Fragment)`, 8 bytes in all.
+const SGPR_PC_BYTES: u32 = 8;
+const SGPR_PC_RANGES: [vk::PushConstantRange; 1] = [vk::PushConstantRange {
+    stage_flags: vk::ShaderStageFlags::from_raw(vk::ShaderStageFlags::VERTEX.as_raw() | vk::ShaderStageFlags::FRAGMENT.as_raw()),
+    offset: 0,
+    size: SGPR_PC_BYTES,
+}];
+
+pub(super) fn push_ranges(sgpr_pc: bool) -> &'static [vk::PushConstantRange] {
+    if sgpr_pc { &SGPR_PC_RANGES } else { &[] }
+}
+
+/// The descriptor type and count of a binding, or None for one that is no descriptor (an
+/// address-mode buffer). No wildcard arm: a new `BindingKind` does not build until it is placed.
+fn descriptor(kind: BindingKind) -> Option<(vk::DescriptorType, u32)> {
+    use vk::DescriptorType as T;
+    match kind {
+        BindingKind::Address(_) => None,
+        BindingKind::SgprData | BindingKind::Buffer(_) | BindingKind::Gds | BindingKind::Debug
+            | BindingKind::Watchdog | BindingKind::LodStats | BindingKind::Marks => Some((T::STORAGE_BUFFER, 1)),
+        BindingKind::SgprUniform => Some((T::UNIFORM_BUFFER, 1)),
+        BindingKind::Image(_) | BindingKind::ImageAlt(_) => Some((T::SAMPLED_IMAGE, 1)),
+        BindingKind::ImageArray(_) => Some((T::SAMPLED_IMAGE, tr::IMAGE_TABLE_LEN)),
+        BindingKind::StorageImage(_) => Some((T::STORAGE_IMAGE, 1)),
+        BindingKind::StorageImageMips(_) => Some((T::STORAGE_IMAGE, tr::MIP_VIEWS)),
+        BindingKind::Sampler(_) | BindingKind::CompareSampler(_) => Some((T::SAMPLER, 1)),
+    }
+}
+
+/// The record's layout fields for a vertex stage and an optional pixel stage: the descriptor set
+/// layout flags (`push`: push descriptors), whether either stage reads its SGPR data offset from
+/// the push constants, and the descriptor bindings (the vertex stage's first, then the pixel
+/// stage's, each in the translation's order, with their stage flags).
+pub(super) fn layout(vs: &Translated, ps: Option<&Translated>, push: bool) -> (u32, bool, Vec<Binding>) {
+    let mut bindings = Vec::new();
+    for (stage, flags) in [(Some(vs), vk::ShaderStageFlags::VERTEX), (ps, vk::ShaderStageFlags::FRAGMENT)] {
+        for b in stage.into_iter().flat_map(|t| &t.out.bindings) {
+            if let Some((kind, count)) = descriptor(b.kind) {
+                bindings.push(Binding { slot: b.binding, kind: kind.as_raw() as u32, count, stages: flags.as_raw() });
+            }
+        }
+    }
+    let flags = if push { vk::DescriptorSetLayoutCreateFlags::PUSH_DESCRIPTOR_KHR.as_raw() } else { 0 };
+    let sgpr_pc = vs.out.sgpr_pc.is_some() || ps.is_some_and(|p| p.out.sgpr_pc.is_some());
+    (flags, sgpr_pc, bindings)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gpu::exec;
+
+    const VARIANTS: usize = 16;
+    const KINDS: [BindingKind; VARIANTS] = [
+        BindingKind::SgprData, BindingKind::SgprUniform, BindingKind::Buffer(1), BindingKind::Image(2),
+        BindingKind::ImageAlt(3), BindingKind::StorageImage(4), BindingKind::StorageImageMips(5),
+        BindingKind::ImageArray(6), BindingKind::Sampler(7), BindingKind::CompareSampler(8), BindingKind::Gds,
+        BindingKind::Debug, BindingKind::Watchdog, BindingKind::LodStats, BindingKind::Address(9), BindingKind::Marks,
+    ];
+
+    /// A distinct number for each variant. No wildcard arm: a new `BindingKind` breaks this build
+    /// until it has a number here and, through `VARIANTS`, a place in `KINDS`.
+    fn number(kind: BindingKind) -> usize {
+        match kind {
+            BindingKind::SgprData => 0,
+            BindingKind::SgprUniform => 1,
+            BindingKind::Buffer(_) => 2,
+            BindingKind::Image(_) => 3,
+            BindingKind::ImageAlt(_) => 4,
+            BindingKind::StorageImage(_) => 5,
+            BindingKind::StorageImageMips(_) => 6,
+            BindingKind::ImageArray(_) => 7,
+            BindingKind::Sampler(_) => 8,
+            BindingKind::CompareSampler(_) => 9,
+            BindingKind::Gds => 10,
+            BindingKind::Debug => 11,
+            BindingKind::Watchdog => 12,
+            BindingKind::LodStats => 13,
+            BindingKind::Address(_) => 14,
+            BindingKind::Marks => 15,
+        }
+    }
+
+    fn stage(fragment: bool, bindings: &[(u32, BindingKind)], sgpr_pc: Option<u32>) -> Translated {
+        let mut record = super::super::tests::sample().vs;
+        if fragment {
+            record.spec = record.spec.replacen("s1 v ", "s1 f ", 1);
+        }
+        let mut t = crate::gpu::shaders::translate_code_unkept(&record.code, record.code_hash, record.key_spec().unwrap()).unwrap();
+        t.out.bindings = bindings.iter().map(|&(binding, kind)| tr::Binding { binding, kind }).collect();
+        t.out.sgpr_pc = sgpr_pc;
+        t
+    }
+
+    fn all_kinds(first: u32) -> Vec<(u32, BindingKind)> {
+        KINDS.iter().enumerate().map(|(i, &k)| (first + i as u32, k)).collect()
+    }
+
+    fn same(vs: &Translated, ps: Option<&Translated>) {
+        for push in [false, true] {
+            assert_eq!(layout(vs, ps, push), exec::draw::a7_layout(vs, ps, push), "push {push} ps {}", ps.is_some());
+        }
+    }
+
+    #[test]
+    fn the_variant_list_names_every_kind_once() {
+        let mut seen: Vec<usize> = KINDS.iter().map(|&k| number(k)).collect();
+        seen.sort();
+        assert_eq!(seen, (0..VARIANTS).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn native_layout_equals_a7_layout_for_every_kind() {
+        for &kind in &KINDS {
+            let (vs, ps) = (stage(false, &[(3, kind)], None), stage(true, &[(5, kind)], None));
+            same(&vs, None);
+            same(&vs, Some(&ps));
+            same(&stage(false, &[], None), Some(&ps));
+        }
+        same(&stage(false, &all_kinds(0), None), None);
+        same(&stage(false, &all_kinds(0), None), Some(&stage(true, &all_kinds(40), None)));
+    }
+
+    #[test]
+    fn sgpr_pc_is_set_by_either_stage() {
+        let cases = [(Some(0), None, true), (None, Some(4), true), (None, None, false), (Some(0), Some(4), true)];
+        for (vs_pc, ps_pc, expected) in cases {
+            let (vs, ps) = (stage(false, &[], vs_pc), stage(true, &[], ps_pc));
+            same(&vs, Some(&ps));
+            assert_eq!(layout(&vs, Some(&ps), false).1, expected);
+        }
+        for (vs_pc, expected) in [(Some(0), true), (None, false)] {
+            let vs = stage(false, &[], vs_pc);
+            same(&vs, None);
+            assert_eq!(layout(&vs, None, true).1, expected);
+        }
+        // A pixel stage's request does not count when the program has no pixel stage.
+        let (vs, ps) = (stage(false, &[], None), stage(true, &[], Some(4)));
+        assert!(!layout(&vs, None, false).1 && layout(&vs, Some(&ps), false).1);
+    }
+
+    #[test]
+    fn bindings_keep_the_order_and_the_stage_flags_with_an_address_between() {
+        let vs = stage(false, &[(7, BindingKind::SgprData), (2, BindingKind::Address(0)), (9, BindingKind::Buffer(1)),
+            (4, BindingKind::Address(2)), (1, BindingKind::Sampler(3))], None);
+        let ps = stage(true, &[(7, BindingKind::SgprUniform), (3, BindingKind::Address(1)), (0, BindingKind::ImageArray(0)),
+            (5, BindingKind::StorageImageMips(1))], None);
+        same(&vs, Some(&ps));
+        let (_, _, bindings) = layout(&vs, Some(&ps), false);
+        let (v, f) = (vk::ShaderStageFlags::VERTEX.as_raw(), vk::ShaderStageFlags::FRAGMENT.as_raw());
+        let storage = vk::DescriptorType::STORAGE_BUFFER.as_raw() as u32;
+        assert_eq!(bindings, vec![
+            Binding { slot: 7, kind: storage, count: 1, stages: v },
+            Binding { slot: 9, kind: storage, count: 1, stages: v },
+            Binding { slot: 1, kind: vk::DescriptorType::SAMPLER.as_raw() as u32, count: 1, stages: v },
+            Binding { slot: 7, kind: vk::DescriptorType::UNIFORM_BUFFER.as_raw() as u32, count: 1, stages: f },
+            Binding { slot: 0, kind: vk::DescriptorType::SAMPLED_IMAGE.as_raw() as u32, count: tr::IMAGE_TABLE_LEN, stages: f },
+            Binding { slot: 5, kind: vk::DescriptorType::STORAGE_IMAGE.as_raw() as u32, count: tr::MIP_VIEWS, stages: f },
+        ]);
+    }
+
+    #[test]
+    fn push_ranges_equal_exec() {
+        for used in [false, true] {
+            let key = |r: &[vk::PushConstantRange]| r.iter().map(|r| (r.stage_flags.as_raw(), r.offset, r.size)).collect::<Vec<_>>();
+            assert_eq!(key(push_ranges(used)), key(exec::sgpr_pc_ranges(vk::ShaderStageFlags::VERTEX, used)), "used {used}");
+        }
+        assert_eq!(SGPR_PC_BYTES, tr::sgpr_pc_offset(tr::Stage::Fragment) + 4);
+    }
+}

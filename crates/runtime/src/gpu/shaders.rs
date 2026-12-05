@@ -5237,6 +5237,8 @@ fn prepare(addr: u64, insts: Instructions, code_hash: u64, user: &[u32], spec: &
         _ => READ_HINTS.with(|h| h.borrow().get(&plan_key).copied().unwrap_or([0; 3])),
     };
     let mut rd = Reader::with_sizes(addr, sizes);
+    // The forward layer's generation the fill starts under, for the witness alone (`DS_A7_SGPR_WITNESS`).
+    let witness_fwd = super::native_pass::direct::sgpr_witness::enabled().then(super::forward::generation);
     if rec.get().is_some() {
         rd.load_spans();
     }
@@ -5594,6 +5596,12 @@ fn prepare(addr: u64, insts: Instructions, code_hash: u64, user: &[u32], spec: &
             }
             _ => {}
         }
+    }
+    // The L3 SGPR witness (`DS_A7_SGPR_WITNESS`, a measuring tool, off by default): it reads the finished
+    // block and gives nothing back.
+    if let Some(fwd_gen) = witness_fwd {
+        let fill = super::native_pass::direct::sgpr_witness::Fill { reads: &rd.reads, words: &rd.words, map_gen, fwd_gen };
+        super::native_pass::direct::sgpr_witness::observe(code_hash, addr, spec.stage == Stage::Fragment, &sgpr_data, fill);
     }
     prep_lap(8);
     prep_lap_volume(rd.words.len(), rd.reads.len(), rd.ptrs.len(), resources.len());

@@ -28,6 +28,8 @@ pub(in crate::gpu::native_pass) fn install() {
 
 pub(in crate::gpu::native_pass) fn arm(epoch: u64) {
     if let Some(book) = BOOK.get() {
+        CBINIT_RECEIPTS.store(0, Relaxed);
+        CBINIT_NS.store(0, Relaxed);
         book.arm(epoch);
         SEAL_DROPS.store(epoch << 32, Relaxed);
         EPOCH.store(epoch, Release);
@@ -119,7 +121,8 @@ pub(crate) fn construct(epoch: u64, object: u64, base: u64, end: u64) {
 }
 
 pub(crate) fn invalidate(object: u64) {
-    let epoch = self::epoch();
+    // (A grow ends the life in a construction-only window too: else the Spot capture would keep a moved cb's identity.)
+    let epoch = match self::epoch() { 0 => construction_epoch(), epoch => epoch };
     if epoch != 0 && let Some(book) = BOOK.get() {
         book.invalidate(epoch, object);
     }

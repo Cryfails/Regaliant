@@ -2511,6 +2511,11 @@ mod tests {
         let first = identity(NEW);
         cb_init(NEW);
         assert!(!first.current() && identity(NEW).current());
+        // A grow ends the life too (the cb's storage moved): the pass's identity is no longer current.
+        let grown = identity(NEW);
+        order::invalidate(NEW);
+        assert!(!grown.current());
+        cb_init(NEW);
         assert_eq!((order::epoch(), span::GATE.load(Acquire) & span::ORDER_WALKS), (0, 0));
         // Stop and end clear it (end only for its own epoch).
         order::end(EPOCH + 1);

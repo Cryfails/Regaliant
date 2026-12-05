@@ -878,6 +878,7 @@ fn capture_setup_inner<const CAPTURE_SPOT: bool>(
     let Some(pool) = POOL.get() else { return; };
     let Some(producer) = super::span::producer() else {
         if site == BIND {
+            if CAPTURE_SPOT && spot::enabled(tag) { spot::lose(tag); }
             // With no producer key, any capture for this encoder might be stale.
             if ACTIVE.load(Relaxed) & C2W_SEALS != 0 && let Some(score) = c2w::capture_score(tag)
                 && let Some(seals) = score.seals.get()

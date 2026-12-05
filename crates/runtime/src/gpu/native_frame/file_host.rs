@@ -34,6 +34,9 @@ const BLOCK_MASK: u64 = !(BLOCK_BYTES - 1);
 const IDX_RECORD: usize = 32;
 const LIST_RECORD: usize = 16;
 
+/// The error a flip returns when the save names no display for its frame.
+pub const ERR_NO_DISPLAY: i32 = i32::MIN;
+
 pub const HOLE_UNSAVED_READ: &str = "unsaved_read";
 pub const HOLE_BLOCK_MISSING: &str = "block_missing";
 pub const HOLE_BLOCK_UNREADABLE: &str = "block_unreadable";
@@ -58,7 +61,11 @@ pub struct Meta {
     pub frames: usize,
     /// Per frame: the flip ordinal.
     pub flip: Vec<u64>,
-    pub display: Vec<Display>,
+    /// Per frame: the display of its last flip; `None` when the save names none (a named hole: the old core's
+    /// video-out port gave no display buffer for that flip, so the size and address are not known).
+    pub display: Vec<Option<Display>>,
+    /// Per frame: the holes the save tool named (`hole.<i>.<k>=<name> <address hex>`), carried to the replay's text.
+    pub holes: Vec<Vec<(String, u64)>>,
 }
 
 fn parse_num(s: &str) -> Option<u64> {
@@ -93,25 +100,37 @@ impl Meta {
         let frames: usize = get("frames")?.parse().map_err(|_| "meta.txt: frames is not a number".to_string())?;
         let mut flip = Vec::new();
         let mut display = Vec::new();
+        let mut holes = Vec::new();
         for i in 0..frames {
             let f = get(&format!("frame.{i}.flip"))?;
             flip.push(parse_num(f).ok_or_else(|| format!("meta.txt: frame.{i}.flip={f:?} is not a number"))?);
-            let d = get(&format!("frame.{i}.display"))?;
-            let bad = || format!("meta.txt: frame.{i}.display={d:?} is not <width>x<height>:<format code>:<address hex>");
-            let mut parts = d.split(':');
-            let (size, code, addr) = (parts.next().ok_or_else(bad)?, parts.next().ok_or_else(bad)?, parts.next().ok_or_else(bad)?);
-            if parts.next().is_some() {
-                return Err(bad());
+            match kv.get(format!("frame.{i}.display").as_str()).copied() {
+                None => display.push(None),
+                Some(d) => {
+                    let bad = || format!("meta.txt: frame.{i}.display={d:?} is not <width>x<height>:<format code>:<address hex>");
+                    let mut parts = d.split(':');
+                    let (size, code, addr) = (parts.next().ok_or_else(bad)?, parts.next().ok_or_else(bad)?, parts.next().ok_or_else(bad)?);
+                    if parts.next().is_some() {
+                        return Err(bad());
+                    }
+                    let (w, h) = size.split_once('x').ok_or_else(bad)?;
+                    display.push(Some(Display {
+                        width: w.trim().parse().map_err(|_| bad())?,
+                        height: h.trim().parse().map_err(|_| bad())?,
+                        format: u32::try_from(parse_num(code).ok_or_else(bad)?).map_err(|_| bad())?,
+                        address: parse_hex(addr).ok_or_else(bad)?,
+                    }));
+                }
             }
-            let (w, h) = size.split_once('x').ok_or_else(bad)?;
-            display.push(Display {
-                width: w.trim().parse().map_err(|_| bad())?,
-                height: h.trim().parse().map_err(|_| bad())?,
-                format: u32::try_from(parse_num(code).ok_or_else(bad)?).map_err(|_| bad())?,
-                address: parse_hex(addr).ok_or_else(bad)?,
-            });
+            let mut hs = Vec::new();
+            for k in 0.. {
+                let Some(v) = kv.get(format!("hole.{i}.{k}").as_str()) else { break };
+                let (name, addr) = v.split_once(' ').ok_or_else(|| format!("meta.txt: hole.{i}.{k}={v:?} is not <name> <address hex>"))?;
+                hs.push((name.trim().to_string(), parse_hex(addr).ok_or_else(|| format!("meta.txt: hole.{i}.{k}={v:?} has a bad address"))?));
+            }
+            holes.push(hs);
         }
-        Ok(Meta { screen: get("screen")?.to_string(), exe: get("exe")?.to_string(), frames, flip, display })
+        Ok(Meta { screen: get("screen")?.to_string(), exe: get("exe")?.to_string(), frames, flip, display, holes })
     }
 }
 
@@ -549,6 +568,8 @@ impl Host for FileHost {
         self.flips.fetch_add(1, Ordering::Relaxed);
         let i = self.st.lock().frame;
         let (flip, d) = (self.save.meta.flip[i], self.save.meta.display[i]);
+        // The save names no display for this frame: the flip fails (counted as flip_failed), no size is guessed.
+        let Some(d) = d else { return Err(ERR_NO_DISPLAY) };
         Ok(FlipInfo { display_ordinal: flip, address: d.address, width: d.width, height: d.height, pitch: 0, pixel_format: d.format as u64 })
     }
 
@@ -769,7 +790,7 @@ mod tests {
         let ok = "format=NFSAVE1\nscreen=4-2v6\nexe=a.exe\nframes=1\nframe.0.flip=7\nframe.0.display=3840x2160:2:400000000\n";
         let m = Meta::parse(ok).unwrap();
         assert_eq!((m.screen.as_str(), m.frames, m.flip[0]), ("4-2v6", 1, 7));
-        assert_eq!(m.display[0], Display { width: 3840, height: 2160, format: 2, address: 0x4_0000_0000 });
+        assert_eq!(m.display[0], Some(Display { width: 3840, height: 2160, format: 2, address: 0x4_0000_0000 }));
         assert!(Meta::parse(&ok.replace("NFSAVE1", "NFSAVE2")).unwrap_err().contains("NFSAVE1"));
         assert!(Meta::parse(&ok.replace("frame.0.flip=7\n", "")).unwrap_err().contains("frame.0.flip"));
     }

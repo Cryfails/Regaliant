@@ -99,19 +99,24 @@ pub fn run_frame(host: &Arc<FileHost>, i: usize, loops: usize) -> Result<FrameRu
     let report = one(host)?;
     let cold_ms = t.elapsed().as_secs_f64() * 1e3;
     let holes = host.holes();
-    let d = save.meta.display[i];
+    let shown = match save.meta.display[i] {
+        Some(d) => format!("{}x{}:{}:{:#x}", d.width, d.height, d.format, d.address),
+        None => "unknown (hole: the save names no display for this frame)".to_string(),
+    };
     let mut text = format!(
-        "# native-replay {} screen={} exe={} frame={} flip={} display={}x{}:{}:{:#x}\n",
+        "# native-replay {} screen={} exe={} frame={} flip={} display={}
+",
         super::file_host::FORMAT,
         save.meta.screen,
         save.meta.exe,
         i,
         save.meta.flip[i],
-        d.width,
-        d.height,
-        d.format,
-        d.address
+        shown
     );
+    for (name, a) in &save.meta.holes[i] {
+        text.push_str(&format!("save_hole {name} {a:#x} (named by the save tool)
+"));
+    }
     for r in report.rows() {
         text.push_str(&r);
         text.push('\n');
@@ -175,7 +180,10 @@ fn replay(a: &ReplayArgs) -> Result<(), String> {
         let run = run_frame(&host, i, a.loops)?;
         let txt = a.out.join(format!("replay-{i}.txt"));
         std::fs::write(&txt, &run.text).map_err(|e| format!("{}: {e}", txt.display()))?;
-        let d = save.meta.display[i];
+        let Some(d) = save.meta.display[i] else {
+            println!("frame {i}: holes {}; no native picture: the save names no display for this frame; wrote {}", run.holes, txt.display());
+            continue;
+        };
         if shot.as_ref().is_none_or(|s| (s.width, s.height) != (d.width, d.height)) {
             shot = None;
             shot = Some(Offscreen::new(d.width, d.height).map_err(|e| format!("frame {i}: offscreen image: {e}"))?);

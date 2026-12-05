@@ -923,6 +923,70 @@ mod tests {
     }
 
     #[test]
+    fn a_save_replays_on_the_file_host_block_for_block() {
+        // The round trip of the contract: this writer saves a frame, the replay side's file host reads it back.
+        use super::super::file_host::{FileHost, Save, HOLE_UNSAVED_READ};
+        let m = mem();
+        let (input, label, index, _args) = frame(&m);
+        let a = analyse(&input, m.clone(), no_gpu_image(), no_display());
+        let dir = scratch("roundtrip");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut store = BlockStore::create(&dir).unwrap();
+        write_frame(&dir, 0, &mut store, &a, &*m).unwrap();
+        // A second frame that names no display (the old core's port gave none): the save omits the display line.
+        let mut b = analyse(&input, m.clone(), no_gpu_image(), no_display());
+        b.display = None;
+        write_frame(&dir, 1, &mut store, &b, &*m).unwrap();
+        savefmt::Meta {
+            screen: "round trip".into(),
+            exe: "x.exe".into(),
+            frames: vec![frame_meta(&a, 11, &[]), frame_meta(&b, 12, &[("target_contents".to_string(), 0x4_1000_0000)])],
+        }
+        .write(&dir)
+        .unwrap();
+
+        let save = Arc::new(Save::open(&dir).unwrap());
+        assert_eq!((save.meta.screen.as_str(), save.meta.frames, save.meta.flip.clone()), ("round trip", 2, vec![11, 12]));
+        let d = save.meta.display[0].unwrap();
+        assert_eq!((d.width, d.height, d.format, d.address), (1920, 1080, 0, 0x4_1000_0000));
+        assert_eq!(save.meta.display[1], None, "no display is a named hole, not a guessed one");
+        assert_eq!(save.meta.holes[1], vec![("target_contents".to_string(), 0x4_1000_0000)]);
+
+        // Block for block: every block the writer listed reads back equal through the host, with no hole.
+        let host = FileHost::new(save.clone(), 0).unwrap();
+        let r = SaveReader::open(&dir).unwrap();
+        let list = r.frame_blocks(0).unwrap();
+        assert!(!list.is_empty());
+        for &(addr, hash) in &list {
+            let want = r.block(addr, hash).unwrap();
+            let mut live = vec![0u8; want.len()];
+            m.read(addr, &mut live);
+            assert_eq!(want, live, "writer's block {addr:x} is the live memory");
+            for off in (0..want.len()).step_by(8) {
+                let got = host.rd64(addr + off as u64);
+                assert_eq!(got.to_le_bytes(), want[off..off + 8], "block {addr:x}+{off:x}");
+            }
+        }
+        assert!(host.holes().is_empty(), "{:?}", host.holes());
+        assert_eq!(host.rd32(index), 0xABCD_EF01);
+
+        // A block the writer did not save (the label block was only written) is a named hole, never silent zero.
+        assert_eq!(host.rd32(label), 0);
+        let h = host.holes();
+        assert_eq!(h.len(), 1);
+        assert_eq!((h[0].kind, h[0].first), (HOLE_UNSAVED_READ, label));
+
+        // The saved commands replay on the host: the same counts the dry run made, and the flip is answered.
+        host.reset(0).unwrap();
+        let records = super::super::trace::parse(&std::fs::read(save.trace_path(0)).unwrap()).unwrap();
+        let host = Arc::new(host);
+        let rep = super::super::trace::replay_on(&records, host.clone(), &|a, w| host.put(a, w));
+        let q = rep.queue("gfx").unwrap().counts;
+        assert_eq!((q.draws, q.dispatches, q.flips), (a.draws, a.dispatches, 1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_missing_extent_is_a_named_hole() {
         let m = mem();
         let touch = Arc::new(Mutex::new(Touch::default()));

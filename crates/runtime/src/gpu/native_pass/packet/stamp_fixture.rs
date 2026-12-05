@@ -88,6 +88,38 @@ fn sf_clip_counts(f: &E1Fixture) -> [u64; 2] {
         .try_into().unwrap()
 }
 
+#[test]
+fn stamp_7b33_apply_reserves_before_publishing_and_only_when_on() {
+    e1_test("stamp_7b33_apply_reserves_before_publishing_and_only_when_on", |f| {
+        for on in [false, true] {
+            sf_arm(f, on);
+            sf_prelude(f, SF_CLOSED);
+            let first = sf_cursor(f);
+            let second = first + 20;
+            sf_walk(f, &[first, second], 0);
+            let entries = [(f.begin, ((sf_cursor(f) - f.begin) / 4) as u32)];
+            let batch = prepare_submission(crate::gpu::GFX, &entries);
+            let prepared = stamp::prepare(crate::gpu::GFX, &entries);
+            let trace = stamp::keyseam::trace(|| stamp::apply(1, &prepared, &batch));
+            assert_eq!(trace.armed_checks, usize::from(on));
+            assert_eq!(trace.cells_set, usize::from(on));
+            let expected = [first, second].into_iter().enumerate().map(|(i, packet)| {
+                let key = stamp::reach::DrawKey { packet, sequence: 1, ordinal: i as u32, ..Default::default() };
+                (0, i as u32, Some(key), 0)
+            });
+            assert!(trace.reservations.into_iter().eq(expected.take(if on { 2 } else { 0 })));
+            stamp::reach::install(None);
+            let mut walks = 0;
+            batch.for_each_walk(|_, _, cell| {
+                walks += 1;
+                assert_eq!(cell.at(second), if on { Ok(1) } else { Err(stamp::StampRefusal::Unapplied) });
+            });
+            assert_eq!(walks, 1);
+            stop();
+        }
+    });
+}
+
 fn sf_direct_write_case(hle: bool) {
     e1_test(if hle { "stamp_direct_write_between_members_restamps_hle" } else { "stamp_direct_write_between_members_restamps" }, |f| {
         sf_arm(f, true);

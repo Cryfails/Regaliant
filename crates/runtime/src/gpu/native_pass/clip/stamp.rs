@@ -51,6 +51,10 @@ use crate::gpu::flightrec;
 use crate::hle::libs::agc_cmd::{DS_MAGIC, op, pop};
 use crate::mem::{GuestCopyError, MAP_GEN, copy_checked_walk};
 
+#[cfg(test)]
+pub(in crate::gpu) mod keyseam;
+#[cfg(not(test))]
+mod keyseam;
 pub(in crate::gpu) mod reach;
 
 const SLOTS: usize = 1024;
@@ -1191,16 +1195,31 @@ impl Region {
         if !self.any_draws { return true; }
         if self.draws_lost.is_some_and(|from| from < before) && !f(None) { return false; }
         for (ordinal, &at) in self.draws.iter().take_while(|&&at| at < before).enumerate() {
-            if !f(Some(reach::DrawKey { packet: at, ordinal: ordinal as u32, ..*site })) { return false; }
+            if !f(Some(site.at(at, ordinal))) { return false; }
         }
         for (anchor, child) in self.children.iter().take_while(|child| child.0 < before) {
             // The call path is as deep as the buffers are followed (`MAX_DEPTH`): one that is not is not named.
-            let depth = usize::from(site.depth);
-            if depth >= reach::PATH { f(None); return false; }
-            let mut inner = *site;
-            inner.callers[depth] = *anchor;
-            inner.depth += 1;
+            let Some(inner) = site.child(*anchor) else { f(None); return false; };
             if !child.visit_draws(u64::MAX, &inner, f) { return false; }
+        }
+        true
+    }
+
+    /// Names the part of this region covered by a walk and the draws of its calls in that span.
+    fn visit_walk_draws(
+        &self, span: &Range<u64>, site: Option<reach::DrawKey>,
+        f: &mut dyn FnMut(Option<reach::DrawKey>) -> bool,
+    ) -> bool {
+        if !self.any_draws { return true; }
+        if self.draws_lost.is_some_and(|from| from < span.end) && !f(None) { return false; }
+        let first = self.draws.partition_point(|&at| at < span.start);
+        for (offset, &at) in self.draws[first..].iter().take_while(|&&at| at < span.end).enumerate() {
+            if !f(site.map(|site| site.at(at, first + offset))) { return false; }
+        }
+        let first = self.children.partition_point(|&(at, _)| at < span.start);
+        for (at, child) in self.children[first..].iter().take_while(|child| child.0 < span.end) {
+            let inner = site.and_then(|site| site.child(*at));
+            if !child.visit_walk_draws(&(child.base..child.end), inner, f) { return false; }
         }
         true
     }
@@ -1343,12 +1362,13 @@ impl Stream {
     /// those of every entry linked before it, down to the first whose submission is proven complete. `None`: one
     /// that cannot be named (a list that was lost, a submission with draws that are not linked, too many entries).
     /// Stops when `f` returns false.
-    fn visit_earlier(&self, draw: u64, f: &mut dyn FnMut(Option<reach::DrawKey>) -> bool) {
+    fn visit_earlier(&self, draw: u64, facts: Option<&reach::Pinned>, f: &mut dyn FnMut(Option<reach::DrawKey>) -> bool) {
+        let complete_through = |queue| facts.map_or(0, |facts| facts.complete_through(queue));
         let before = if (self.region.base..self.region.end).contains(&draw) { draw } else { u64::MAX };
         if !self.region.visit_draws(before, &self.site(), f) { return; }
         if let Some(unlisted) = &self.unlisted {
             for &(queue, sequence) in unlisted.iter() {
-                if sequence > reach::complete_through(queue) {
+                if sequence > complete_through(queue) {
                     if queue != crate::gpu::GFX { bump(REACH_UNLISTED_QUEUE, 1); }
                     f(None);
                     return;
@@ -1359,14 +1379,14 @@ impl Stream {
         // The graphics queue applies in order, so its later entries run after every draw here and add nothing.
         let live = LIVE_UNLISTED.read().clone();
         for &(queue, sequence) in live.iter().flat_map(|live| live.iter()) {
-            if queue != crate::gpu::GFX && sequence > reach::complete_through(queue) {
+            if queue != crate::gpu::GFX && sequence > complete_through(queue) {
                 bump(REACH_UNLISTED_QUEUE, 1);
                 f(None);
                 return;
             }
         }
         let Some(first) = self.prev.as_ref().filter(|prev| prev.draws_any) else { return; };
-        let complete = reach::complete_through(crate::gpu::GFX);
+        let complete = complete_through(crate::gpu::GFX);
         let (mut node, mut hops) = (Some(first), 0u32);
         while let Some(entry) = node {
             // Nothing at or before an entry that holds no draw lists one.
@@ -2485,7 +2505,7 @@ fn governing_words<'a>(values: impl Iterator<Item = &'a Val>) -> Vec<(u64, u32, 
     words
 }
 
-fn walk_stamp(resolved: &Resolved, span: &Range<u64>) -> WalkStamp {
+fn walk_stamp(resolved: &Resolved, span: &Range<u64>, facts: Option<reach::Pinned>) -> WalkStamp {
     let first = resolved.effects.partition_point(|&(at, _)| at < span.start);
     let last = resolved.effects.partition_point(|&(at, _)| at < span.end);
     let start = if first == 0 { resolved.start.clone() } else { resolved.effects[first - 1].1.clone() };
@@ -2502,7 +2522,8 @@ fn walk_stamp(resolved: &Resolved, span: &Range<u64>) -> WalkStamp {
     WalkStamp {
         start, effects: effects.into_boxed_slice(), blocks: blocks.into_boxed_slice(),
         early: early.into_iter().map(|(at, word, _)| (at, word)).collect(), inside: inside.into_iter().map(|(at, word, _)| (at, word)).collect(),
-        stream: resolved.stream.clone(), span: span.clone(), oldest, early_done: AtomicBool::new(false), inside_done: AtomicU32::new(0),
+        stream: resolved.stream.clone(), span: span.clone(), facts, oldest,
+        early_done: AtomicBool::new(false), inside_done: AtomicU32::new(0),
     }
 }
 
@@ -2525,8 +2546,15 @@ pub(in crate::gpu) fn apply(sequence: u64, prepared: &Prepared, batch: &crate::g
     drop(fold);
     bump(APPLY_TICKS, flightrec::now().saturating_sub(fold_start));
     bump(APPLIED, 1);
+    let facts = reach::pin();
     batch.for_each_walk(|ordinal, span, cell| {
-        if let Some(resolved) = resolved.get(ordinal as usize) { cell.set(walk_stamp(resolved, &span)); }
+        if let Some(resolved) = resolved.get(ordinal as usize) {
+            let stamp = walk_stamp(resolved, &span, facts.clone());
+            if keyseam::armed() {
+                stamp.walk_draw_keys(&mut |member, key| keyseam::reserve(ordinal, member, key));
+            }
+            cell.set(stamp);
+        }
     });
     bump(LOCK_TICKS, flightrec::now().saturating_sub(lock_start));
 }
@@ -2551,6 +2579,7 @@ pub(in crate::gpu) struct WalkStamp {
     inside: Box<[(u64, u32)]>,
     stream: Option<Arc<Stream>>,
     span: Range<u64>,
+    facts: Option<reach::Pinned>,
     /// The oldest entry a value of the walk was written by.
     oldest: Option<u64>,
     early_done: AtomicBool,
@@ -2559,6 +2588,19 @@ pub(in crate::gpu) struct WalkStamp {
 }
 
 impl WalkStamp {
+    /// The canonical keys of the draws in this walk's span, in the order used by `visit_draws`.
+    /// The visitor gets a zero-based member index and `None` where the execution cannot be named.
+    /// Returns false if the visitor stopped.
+    pub(in crate::gpu) fn walk_draw_keys(&self, f: &mut dyn FnMut(u32, Option<reach::DrawKey>) -> bool) -> bool {
+        let Some(stream) = &self.stream else { return f(0, None); };
+        let mut member = 0;
+        stream.region.visit_walk_draws(&self.span, Some(stream.site()), &mut |key| {
+            let keep_going = f(member, key);
+            member += 1;
+            keep_going
+        })
+    }
+
     fn value_at(&self, draw: u64) -> &Val {
         let seen = self.effects.partition_point(|&(at, _)| at < draw);
         if seen == 0 { &self.start } else { &self.effects[seen - 1].1 }
@@ -2591,11 +2633,17 @@ impl WalkStamp {
         let Some(stream) = &self.stream else { return Err(StampRefusal::ShaderWriteUnknown); };
         if COUNTED { bump(SHADER_WRITE_CHECK_LOOKUPS, 1); }
         let start = flightrec::now();
-        let reach = reach::shader_writes_reach(&|visit| stream.visit_earlier(draw, visit), &|| self.reach_ranges(stream));
+        let facts = self.facts.as_ref();
+        let current = || facts.is_none_or(reach::Pinned::is_current);
+        let verdict = if current() {
+            reach::shader_writes_reach(facts, &|visit| stream.visit_earlier(draw, facts, visit), &|| self.reach_ranges(stream))
+        } else {
+            reach::Reach::Unknown
+        };
         bump(REACH_TICKS, flightrec::now().saturating_sub(start));
-        match reach {
-            reach::Reach::ProvenNone => Ok(()),
-            reach::Reach::Unknown => Err(StampRefusal::ShaderWriteUnknown),
+        match verdict {
+            reach::Reach::ProvenNone if current() => Ok(()),
+            _ => Err(StampRefusal::ShaderWriteUnknown),
         }
     }
 
@@ -2696,6 +2744,8 @@ pub(in crate::gpu) struct StampCell {
 impl StampCell {
     fn set(&self, stamp: WalkStamp) {
         let _ = self.walk.set(Box::new(stamp));
+        #[cfg(test)]
+        keyseam::note_cell_set();
     }
 
     fn verdict(&self, state: u8) -> Result<(), StampRefusal> {

@@ -17321,6 +17321,8 @@ pub struct Exec {
     open_gen: std::sync::Arc<AtomicU64>,
     /// C2W pass buffer: the open pass (`open_pass`), None until a bind opens one.
     pass: open_pass::PassSlot,
+    /// C2W depth readback ring (`open_pass::pass_readback`): empty, no memory, until a pass is published.
+    readback: open_pass::pass_readback::Ring,
     /// The graphics queue's family (command processor and parallel
     /// workers): batch-start copies are shared (`gpu::precache`).
     shares_pre: bool,
@@ -19626,6 +19628,7 @@ impl Exec {
                     g
                 },
                 pass: Default::default(),
+                readback: Default::default(),
                 shares_pre: true,
                 shared_pending: Vec::new(),
                 shared_kept: Vec::new(),
@@ -20498,6 +20501,14 @@ impl Exec {
         self.label_close();
         if !self.recording {
             return;
+        }
+        // (C2W: the end's reason noted into an open pass, and the readback copies whose batch finished read. Off: an Option
+        // test and a count test.)
+        if self.pass.is_open() {
+            self.pass_note_end(why);
+        }
+        if self.readback.busy() != 0 {
+            self.pass_readback_poll();
         }
         if self.rec2 && super::tune::core2_nbs() >= 1 {
             self.nbs_full = why == "full";

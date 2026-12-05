@@ -5,12 +5,16 @@
 //! (view, placement, sampler, attachment) runs at the close, after the backing check.
 //! native: not yet checked.
 
+use super::super::desc::Tsharp;
 use super::super::images::ImageKey;
 use super::{Exec, Prepared, image_hazards};
 
 // The executor's close-time operations (they name Vulkan types, which this file may not).
 #[path = "pass_ops.rs"]
 pub(in crate::gpu) mod pass_ops;
+// The depth readback of a published pass (a host ring, Vulkan types: kept out of this file too).
+#[path = "pass_readback.rs"]
+pub(in crate::gpu) mod pass_readback;
 
 /// An open pass may span at most this many batches (counting its opening batch and any
 /// "native pass room" batch end).
@@ -79,6 +83,59 @@ pub(in crate::gpu) struct DrawWitness {
     pub reads: Vec<(ReadKey, ReadGen)>,
 }
 
+/// How a batch end (`Exec::submit_for`'s reason) reads for the close's window facts (DRAFT-C2W-ROUND2 (d)).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu) enum EndKind {
+    /// The end is the pass's own boundary: the batch is full, or the pass asked for room.
+    Boundary,
+    /// The end serves a wait or an effect: a wait, a label, a flip or display buffer wait, an effect.
+    ServesWait,
+    /// Any reason not listed here. Never taken as a boundary.
+    Unknown,
+}
+
+/// Classifies a `submit_for` reason by its literal. A new literal is `Unknown` until it is named here.
+pub(in crate::gpu) fn classify_end(why: &'static str) -> EndKind {
+    match why {
+        "full" | "native pass room" => EndKind::Boundary,
+        "sync" | "wait" | "label" | "rc3 label drain" | "flip slot wait" | "display buffer wait" | "effect" | "effect order" | "cmdbuf" => EndKind::ServesWait,
+        _ => EndKind::Unknown,
+    }
+}
+
+/// The batch ends seen while the pass was open, by kind. Only a boundary-only set may give `Absent` for
+/// `batch_end_unproved` and `flush_serves_wait`; a serves-wait end gives `Yes`; an unknown end stays unproved.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::gpu) struct BatchEnds {
+    pub boundary: u32,
+    pub serves_wait: u32,
+    /// The first reason that no list names.
+    pub unknown: Option<&'static str>,
+}
+
+impl BatchEnds {
+    /// Notes one end.
+    pub(in crate::gpu) fn note(&mut self, why: &'static str) {
+        match classify_end(why) {
+            EndKind::Boundary => self.boundary = self.boundary.saturating_add(1),
+            EndKind::ServesWait => self.serves_wait = self.serves_wait.saturating_add(1),
+            EndKind::Unknown => {
+                self.unknown.get_or_insert(why);
+            }
+        }
+    }
+
+    /// Whether every end was a boundary one (no ends at all counts).
+    pub(in crate::gpu) fn boundary_only(&self) -> bool {
+        self.serves_wait == 0 && self.unknown.is_none()
+    }
+
+    /// Whether any end was seen.
+    pub(in crate::gpu) fn any(&self) -> bool {
+        self.boundary != 0 || self.serves_wait != 0 || self.unknown.is_some()
+    }
+}
+
 /// What the executor knows of the pass between its bind and its close.
 #[derive(Debug)]
 pub(in crate::gpu) struct OpenPass {
@@ -90,11 +147,17 @@ pub(in crate::gpu) struct OpenPass {
     batches: u32,
     draws: Vec<DrawWitness>,
     veto: Option<PassRefusal>,
+    ends: BatchEnds,
 }
 
 impl OpenPass {
     pub(in crate::gpu) fn batches(&self) -> u32 {
         self.batches
+    }
+
+    /// The batch ends seen since the bind, by kind.
+    pub(in crate::gpu) fn ends(&self) -> BatchEnds {
+        self.ends
     }
 
     pub(in crate::gpu) fn draws(&self) -> &[DrawWitness] {
@@ -157,6 +220,14 @@ impl PassSlot {
         self.gone.map(|(_, why)| why)
     }
 
+    /// A batch ended (`Exec::submit_for`'s reason): noted into the open pass; a no-op when none is open.
+    #[inline]
+    pub(in crate::gpu) fn note_end(&mut self, why: &'static str) {
+        if let Some(p) = self.open.as_mut() {
+            p.ends.note(why);
+        }
+    }
+
     /// Opens a pass. `batch_recording`: the executor records a batch now (it counts as the first).
     /// A pass already open: both refuse (F5), the open one is dropped and its id returned in the
     /// refusal so the caller sends its interval to the old core.
@@ -167,7 +238,7 @@ impl PassSlot {
             return Err(why);
         }
         self.gone = None;
-        self.open = Some(OpenPass { pass_id, open_ordinal, close_ordinal, regs, batches: batch_recording as u32, draws: Vec::new(), veto: None });
+        self.open = Some(OpenPass { pass_id, open_ordinal, close_ordinal, regs, batches: batch_recording as u32, draws: Vec::new(), veto: None, ends: BatchEnds::default() });
         Ok(())
     }
 
@@ -212,6 +283,15 @@ impl PassSlot {
             },
         }
     }
+}
+
+/// The close's hazard verdict: a pending clear, reload or block copy, or one the held work noted, refuses
+/// `depth_overwrite_order_unproved`.
+fn hazard_verdict(pending: bool, held: bool) -> Result<(), PassRefusal> {
+    if pending || held {
+        return Err(PassRefusal::DepthOverwriteOrderUnproved);
+    }
+    Ok(())
 }
 
 impl Exec {
@@ -285,6 +365,20 @@ impl Exec {
             return Err(PassRefusal::DepthOverwriteOrderUnproved);
         }
         Ok(())
+    }
+
+    /// `pass_close_hazards` for the draws' sampled textures given as T# words (the whole-pass producer's, no
+    /// `Prepared`): `keys` holds the attachments' keys on entry, the sampled ones are added. The same pure check.
+    /// `depth_overwrite_order_unproved` on a hit.
+    pub(in crate::gpu) fn pass_close_hazards_sampled(&self, sampled: &[(Tsharp, u64)], keys: &mut Vec<ImageKey>) -> Result<(), PassRefusal> {
+        let pending = pass_ops::image_hazards_keys(sampled, keys);
+        hazard_verdict(pending, self.held_hit_pure(keys))
+    }
+
+    /// A batch ended: noted into the open pass (`submit_for`; the caller checked `is_open`).
+    #[cold]
+    pub(super) fn pass_note_end(&mut self, why: &'static str) {
+        self.pass.note_end(why);
     }
 
     /// `held_hit` without its notes or stops.
@@ -460,6 +554,63 @@ mod tests {
         assert_eq!(p.check_read_set(|k| Some(if k.base == 2 { ReadGen { write_gen: 10, ..g } } else { g })), Err(PassRefusal::ReadSetChanged));
         assert_eq!(p.check_read_set(|k| Some(if k.base == 1 { ReadGen { lookup_gen: 5, ..g } } else { g })), Err(PassRefusal::ReadSetChanged));
         assert_eq!(p.check_read_set(|k| (k.base != 2).then_some(g)), Err(PassRefusal::ReadSetChanged));
+    }
+
+    /// (d): a boundary end is the only one that may later give Absent; a serves-wait end is Yes; a new literal is unproved.
+    #[test]
+    fn batch_end_classification() {
+        for why in ["full", "native pass room"] {
+            assert_eq!(classify_end(why), EndKind::Boundary, "{why}");
+        }
+        for why in ["sync", "wait", "label", "rc3 label drain", "flip slot wait", "display buffer wait", "effect", "effect order", "cmdbuf"] {
+            assert_eq!(classify_end(why), EndKind::ServesWait, "{why}");
+        }
+        for why in ["held run", "core2 piece", "a new reason", ""] {
+            assert_eq!(classify_end(why), EndKind::Unknown, "{why}");
+        }
+    }
+
+    #[test]
+    fn open_pass_notes_ends_and_only_boundary_ends_are_boundary_only() {
+        let mut s = PassSlot::default();
+        // Nothing open: a no-op.
+        s.note_end("sync");
+        open(&mut s, 1, true).unwrap();
+        let e = s.open().unwrap().ends();
+        assert_eq!(e, BatchEnds::default());
+        assert!(e.boundary_only() && !e.any());
+        s.note_end("full");
+        s.note_end("native pass room");
+        let e = s.open().unwrap().ends();
+        assert_eq!((e.boundary, e.serves_wait, e.unknown), (2, 0, None));
+        assert!(e.boundary_only() && e.any());
+        // A serves-wait end: Yes, not boundary only.
+        s.note_end("sync");
+        let e = s.open().unwrap().ends();
+        assert_eq!((e.boundary, e.serves_wait), (2, 1));
+        assert!(!e.boundary_only());
+        // An unknown end stays unproved, and the first one is kept.
+        open(&mut s, 2, true).unwrap_err();
+        open(&mut s, 3, true).unwrap();
+        s.note_end("full");
+        s.note_end("brand new");
+        s.note_end("another new");
+        let e = s.open().unwrap().ends();
+        assert_eq!((e.boundary, e.serves_wait, e.unknown), (1, 0, Some("brand new")));
+        assert!(!e.boundary_only());
+        // The ends are per pass: a fresh open starts clean.
+        s.take(3).unwrap();
+        open(&mut s, 4, true).unwrap();
+        assert_eq!(s.open().unwrap().ends(), BatchEnds::default());
+    }
+
+    /// (e): the close's verdict is a refusal on a pending hit or a held one, and clear otherwise.
+    #[test]
+    fn sampled_hazard_verdict() {
+        assert_eq!(hazard_verdict(false, false), Ok(()));
+        assert_eq!(hazard_verdict(true, false), Err(PassRefusal::DepthOverwriteOrderUnproved));
+        assert_eq!(hazard_verdict(false, true), Err(PassRefusal::DepthOverwriteOrderUnproved));
+        assert_eq!(PassRefusal::DepthOverwriteOrderUnproved.name(), "depth_overwrite_order_unproved");
     }
 
     #[test]

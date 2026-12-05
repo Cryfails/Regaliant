@@ -2391,6 +2391,11 @@ impl C3Port for Cp {
 
     fn live_reg(&mut self, space: Space, index: u32) -> u32 { Cp::reg(self, space, index) }
 
+    fn checked_state_word(&mut self, _: u64, word: super::native_pass::direct::part::StateWord) -> Option<u32> {
+        use super::native_pass::direct::part::StateWord;
+        match word { StateWord::Register(space, index) => self.checked_reg(space, index), StateWord::Wireframe => None }
+    }
+
     fn span_broken(&mut self) -> bool { self.native_span.broken }
 
     fn bound_span(&mut self, hi: u64) { self.native_span.shrink(hi); }

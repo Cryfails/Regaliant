@@ -18,6 +18,7 @@ use crate::gpu::native_pass::witness::Batch as WitnessBatch;
 use crate::gpu::vk::defer;
 use std::ops::Range;
 
+mod area;
 mod prepare;
 mod targets;
 

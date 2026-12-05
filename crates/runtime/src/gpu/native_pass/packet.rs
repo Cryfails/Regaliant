@@ -943,6 +943,7 @@ fn capture_setup_inner<const CAPTURE_SPOT: bool>(
         }
     });
     if site == BIND && result.is_none() {
+        if spot && caller == SPOT { spot::lose(tag); }
         if settings & C2W_SEALS != 0 && let Some(score) = c2w::capture_score(tag)
             && let Some(seals) = score.seals.get() && let Some(index) = pool.producer_index(producer, false)
         {

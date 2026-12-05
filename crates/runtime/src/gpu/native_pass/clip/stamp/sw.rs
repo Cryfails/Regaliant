@@ -4,7 +4,7 @@ use super::*;
 use super::reach::{DrawKey, PATH};
 use crate::gpu::native_pass::packet::depth_pass as dp;
 use std::fmt::Write as _;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicPtr, AtomicUsize};
 
 #[cfg(test)]
 mod rec_tests;
@@ -33,32 +33,52 @@ static COUNTS: [AtomicU64; NAMES.len()] = [const { AtomicU64::new(0) }; NAMES.le
 static NEXT_WALL: [AtomicU64; StampRefusal::ALL.len()] =
     [const { AtomicU64::new(0) }; StampRefusal::ALL.len()];
 
-/// Names a pass owner gave a withdrawal (`StampRefusal::named`). Written once, read with an atomic load.
+/// Names a pass owner gave a withdrawal (`StampRefusal::named`). A slot goes from null to its name in one
+/// compare-exchange (a leaked box, never freed or changed), so a name is never in two slots and a reader never
+/// sees a slot without its name.
 pub(super) const NAMED: usize = 16;
-static GIVEN: [OnceLock<&'static str>; NAMED] = [const { OnceLock::new() }; NAMED];
-static GIVEN_USED: AtomicUsize = AtomicUsize::new(0);
+static GIVEN: [AtomicPtr<&'static str>; NAMED] = [const { AtomicPtr::new(std::ptr::null_mut()) }; NAMED];
 // The gate holds a withdrawal as one byte: the state plus the refusal's index.
 const _: () = assert!(StampRefusal::ALL.len() + (GATE_WITHDRAWN as usize) < 256);
 
-pub(super) fn named_name(index: usize) -> Option<&'static str> {
-    GIVEN.get(index)?.get().copied()
+/// Tests: how many slots hold `name`.
+#[cfg(test)]
+pub(super) fn named_slots(name: &str) -> usize {
+    (0..NAMED).filter(|&index| named_name(index) == Some(name)).count()
 }
 
-/// The refusal for `name`: an existing one of that name, or a free named one. None when all are taken.
+pub(super) fn named_name(index: usize) -> Option<&'static str> {
+    let ptr = GIVEN.get(index)?.load(Acquire);
+    // SAFETY: a slot holds null or a box that is leaked on purpose and never freed or changed.
+    unsafe { ptr.as_ref() }.copied()
+}
+
+/// The refusal for `name`: an existing one of that name, or a free named one. None when all are taken
+/// (`StampRefusal::NamedOverflow`). A new name costs one small allocation, at most `NAMED` times in a process, and
+/// only where an owner creates the refusal, never on a use path.
 pub(super) fn intern(name: &'static str) -> Option<StampRefusal> {
     let first = StampRefusal::Named0 as usize;
     if let Some(known) = StampRefusal::ALL[..first].iter().find(|reason| reason.name() == name) { return Some(*known); }
+    let mut mine: *mut &'static str = std::ptr::null_mut();
+    let mut found = None;
     for (index, slot) in GIVEN.iter().enumerate() {
-        match slot.get() {
-            Some(held) if *held == name => return StampRefusal::ALL.get(first + index).copied(),
-            Some(_) => {}
-            None => break,
+        let mut held = slot.load(Acquire);
+        if held.is_null() {
+            if mine.is_null() { mine = Box::into_raw(Box::new(name)); }
+            match slot.compare_exchange(std::ptr::null_mut(), mine, AcqRel, Acquire) {
+                Ok(_) => return StampRefusal::ALL.get(first + index).copied(),
+                Err(other) => held = other,
+            }
+        }
+        // SAFETY: as in `named_name`.
+        if unsafe { *held } == name {
+            found = StampRefusal::ALL.get(first + index).copied();
+            break;
         }
     }
-    let index = GIVEN_USED.fetch_add(1, Relaxed);
-    if index >= NAMED { return None; }
-    let _ = GIVEN[index].set(name);
-    StampRefusal::ALL.get(first + index).copied()
+    // SAFETY: `mine` was made here and never reached a slot (a slot it reached returned above).
+    if !mine.is_null() { drop(unsafe { Box::from_raw(mine) }); }
+    found
 }
 
 pub(super) fn live(epoch: u64) -> bool { epoch != 0 && epoch == EPOCH.load(Acquire) }
@@ -697,7 +717,7 @@ pub(super) fn apply_bounded(
     // UE's record checks decide before SW folds: an entry UE refuses is refused in the fold by UE's name.
     let sw_ok = prepared.entries.iter().take(u32::BITS as usize).enumerate()
         .fold(0u32, |mask, (index, entry)| mask | u32::from(entry.outcome.is_ok()) << index);
-    ue::submit::apply(&prepared.ue, epoch, sequence, sw_ok, &mut fold.ue_previous, walks);
+    ue::submit::apply(&prepared.ue, epoch, sequence, sw_ok, walks);
     let resolved = fold_entries(&mut fold, sequence, prepared);
     drop(fold);
     if !live(epoch) { return; }
@@ -1285,8 +1305,9 @@ fn accepted_occurrence(_input: AcceptedInput, _key: Construction, _span: &Range<
     #[cfg(test)]
     if fixture::OCCURRENCE.get() {
         let entry = _input.ordinal as u32;
-        return Some(Occurrence { id: OccurrenceId { submission: 1, entry },
-            predecessor: entry.checked_sub(1).map(|entry| OccurrenceId { submission: 1, entry }) });
+        let submission = fixture::SUBMISSION.get();
+        return Some(Occurrence { id: OccurrenceId { submission, entry },
+            predecessor: entry.checked_sub(1).map(|entry| OccurrenceId { submission, entry }) });
     }
     None
 }
@@ -1999,6 +2020,8 @@ pub(in crate::gpu::native_pass) mod fixture {
         pub(in crate::gpu::native_pass::clip::stamp) static PRODUCER: Cell<u64> = const { Cell::new(1) };
         pub(in crate::gpu::native_pass::clip::stamp) static CONSUME: Cell<bool> = const { Cell::new(true) };
         pub(super) static OCCURRENCE: Cell<bool> = const { Cell::new(false) };
+        /// The submission the record tests' occurrence seam names (the sequence the record was accepted under).
+        pub(in crate::gpu::native_pass::clip::stamp) static SUBMISSION: Cell<u64> = const { Cell::new(1) };
         static PENDING: RefCell<Option<PendingHook>> = const { RefCell::new(None) };
     }
 

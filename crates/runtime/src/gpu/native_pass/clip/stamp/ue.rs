@@ -15,6 +15,11 @@ const WORDS_MAX: usize = 4096;
 const TARGETS_MAX: usize = 32;
 const VISITS_MAX: usize = 4096;
 const LIFETIMES_MAX: usize = 256;
+
+thread_local! {
+    /// The words one entry's walk reads (`Submission::prepare_from`), reused by the next submit of the thread.
+    static WORDS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+}
 // The high bit belongs to the base key, including while its index changes.
 pub(super) const COLLISION: u64 = 1 << 63;
 
@@ -964,7 +969,12 @@ impl Submission {
             submission.pairs.reserve_exact(WORDS_MAX / 2);
             submission.values.reserve_exact(VISITS_MAX);
         }
-        let mut words = Vec::with_capacity(if len == 0 { 0 } else { WORDS_MAX });
+        // The snapshot buffer is the thread's own, kept between submits: no allocation after the first.
+        let mut words = WORDS.take();
+        words.clear();
+        if len != 0 {
+            words.reserve(WORDS_MAX);
+        }
         for index in 0..len {
             if !active(armed.epoch) {
                 return None;
@@ -987,6 +997,7 @@ impl Submission {
         }
         armed.count(9, submission.snapshot_words);
         armed.count(10, flightrec::now().saturating_sub(started));
+        WORDS.set(words);
         Some(submission)
     }
 

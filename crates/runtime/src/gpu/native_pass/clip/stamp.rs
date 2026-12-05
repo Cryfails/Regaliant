@@ -171,6 +171,8 @@ refusals! {
     PassUncommitted = "clip_stamp_pass_uncommitted",
     // The pass was still open when its command buffer was submitted.
     SpotPassUnclosed = "spot_pass_unclosed",
+    // A withdrawal by a name the pass owner gives, when all `NAMED` places for such names are taken.
+    NamedOverflow = "clip_stamp_named_overflow",
     // A withdrawal by a name the pass owner gives (`StampRefusal::named`): the name is kept in `sw::GIVEN`.
     Named0 = "clip_stamp_named_withdrawal",
     Named1 = "clip_stamp_named_withdrawal",
@@ -192,9 +194,9 @@ refusals! {
 
 impl StampRefusal {
     /// The refusal that carries `name` through every use of a withdrawn pass: the fixed variant of that name, or one of
-    /// `NAMED` variants whose name is kept once, lock free. A full table refuses as `PassUncommitted` (still a refusal).
+    /// `NAMED` variants whose name is kept once, lock free. A full table refuses as `NamedOverflow` (still a refusal, by its own name).
     pub(in crate::gpu) fn named(name: &'static str) -> Self {
-        sw::intern(name).unwrap_or(Self::PassUncommitted)
+        sw::intern(name).unwrap_or(Self::NamedOverflow)
     }
 
     fn named_name(self) -> Option<&'static str> {
@@ -1576,15 +1578,13 @@ struct Fold {
     tail: Option<Arc<Stream>>,
     /// Per queue, the newest submission with a draw or dispatch that no later stream lists.
     unlisted: Option<Arc<[(u32, u64)]>>,
-    /// The last entry UE's seal gave a position (`ue::submit`): the next one follows it in game order.
-    ue_previous: Option<ue::Position>,
 }
 
 impl Fold {
     const fn new() -> Self {
         Self {
             val: Val::Unknown(StampRefusal::Unseeded), stack: Vec::new(), below: None, last: None, writes: Writes::new(),
-            unknown: false, ordinal: 0, tail: None, unlisted: None, ue_previous: None,
+            unknown: false, ordinal: 0, tail: None, unlisted: None,
         }
     }
 

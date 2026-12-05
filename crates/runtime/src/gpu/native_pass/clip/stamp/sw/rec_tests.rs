@@ -17,7 +17,9 @@ const STREAM: Storage = Storage { allocation: 1, generation: 9, mapping: 4, vers
 const DATA: Storage = Storage { allocation: 2, ..STREAM };
 const DRAW: [u32; 3] = [pm4_hdr(op::DRAW_INDEX_AUTO, 2, false), 3, 2];
 
-thread_local! { static VETO_FIRST: Cell<bool> = const { Cell::new(false) }; }
+thread_local! {
+    static VETO_FIRST: Cell<bool> = const { Cell::new(false) };
+}
 
 fn put32(at: u64, value: u32) { unsafe { (at as *mut u32).write_unaligned(value) } }
 fn put64(at: u64, value: u64) { unsafe { (at as *mut u64).write_unaligned(value) } }
@@ -50,11 +52,14 @@ fn rig(test: impl FnOnce(&Rig)) {
                 set_test_seeds(&[]);
                 legacy_fixture(false);
                 fixture::occurrence(false);
+                ue::submit::edge_seam(false);
+                fixture::SUBMISSION.set(1);
             }
         }
         let _reset = Reset;
         legacy_fixture(false);
         fixture::occurrence(true);
+        ue::submit::edge_seam(true);
         set_test_seeds(&[]);
         let data = base + 0xc000;
         put64(data, base + 0xc100);
@@ -166,7 +171,7 @@ fn construction(cb: &Cb) -> dp::Construction {
     dp::Construction { object: cb.cb, id: cb.id, stamp_generation: cb.id, route_generation: 3, producer: PRODUCER }
 }
 
-fn accepted(entry: u32) -> dp::Accepted { dp::Accepted { epoch: E, queue: GFX, submission: 1, entry } }
+fn accepted(entry: u32) -> dp::Accepted { dp::Accepted { epoch: E, queue: GFX, submission: fixture::SUBMISSION.get(), entry } }
 
 fn slot(cb: u64) -> &'static Slot {
     let table = TABLE.get().unwrap();
@@ -237,7 +242,7 @@ impl Exec<'_> {
                     if std::mem::take(&mut self.first_block) { self.b.bind_viewport().unwrap(); }
                 }
                 op::DRAW_INDEX_AUTO => {
-                    let key = DrawKey { packet: at.packet, sequence: 1, entry: self.entry, ordinal: draws, depth: at.depth,
+                    let key = DrawKey { packet: at.packet, sequence: fixture::SUBMISSION.get(), entry: self.entry, ordinal: draws, depth: at.depth,
                         callers: at.callers };
                     // A test can have the first draw's own writes refused: every later draw then carries that veto.
                     let writes = if draws == 0 && VETO_FIRST.get() { Err(dp::Refusal::ShaderWrites) } else { Ok(Vec::new()) };
@@ -934,6 +939,113 @@ fn ue_fold_contended_state_refuses_by_name_without_waiting() {
         assert!(commit_pass(accepted(0)));
         assert!(credit(&cells[0], draw).is_err());
     });
+}
+
+#[test]
+fn ue_fold_host_apply_order_alone_is_no_game_edge() {
+    if !in_hooks_process("ue_fold_host_apply_order_alone_is_no_game_edge") { return; }
+    rig(|rig| {
+        // The submit owner has fed no sealed game receipt and no sync edge: only the host's own apply order exists.
+        ue::submit::edge_seam(false);
+        let (first, _) = paired(rig, 0);
+        let (cb, draw) = paired(rig, 1);
+        publish_pass(build_with(rig, &[&first], 0, false, |_| {})).unwrap();
+        publish_pass(build_with(rig, &[&cb], 1, false, |_| {})).unwrap();
+        assert_eq!(row("ue_identity_ambiguous"), Some(0));
+        let (prepared, cells) = submit(1, &[first.entry(), cb.entry()], &[first.span(), cb.span()]);
+        // Neither entry is proven by an order UE only got from the host: both are refused by UE's identity cause.
+        assert_eq!(prepared.ue.borrow().refusal(0), Some(StampRefusal::UnmappedEntry));
+        assert_eq!(prepared.ue.borrow().refusal(1), Some(StampRefusal::UnmappedEntry));
+        assert!(row("ue_identity_ambiguous").unwrap() >= 1);
+        assert!(!ue_bound(&cells[0]) && !ue_bound(&cells[1]));
+        assert!(cells[1].at(draw).is_err());
+        assert!(!cells[1].admits(Some(Ok(1))));
+        assert!(commit_pass(accepted(1)));
+        assert!(credit(&cells[1], draw).is_err());
+    });
+}
+
+#[test]
+fn ue_fold_ignores_an_older_unretired_record_of_the_same_entry_index() {
+    if !in_hooks_process("ue_fold_ignores_an_older_unretired_record_of_the_same_entry_index") { return; }
+    rig(|rig| {
+        // An older submission's pass (submission 1, entry 0) that its owner has not retired, over another buffer.
+        let (old, _) = paired(rig, 0);
+        let (cb, draw) = paired(rig, 1);
+        fixture::SUBMISSION.set(1);
+        publish_pass(build_with(rig, &[&old], 0, false, |_| {})).unwrap();
+        // This submission (2) has its own pass at the same entry index.
+        fixture::SUBMISSION.set(2);
+        publish_pass(build_with(rig, &[&cb], 0, false, |_| {})).unwrap();
+        let unknown = row("ue_shadow_unknown");
+        let (prepared, cells) = submit(2, &[cb.entry()], &[cb.span()]);
+        // Two records for entry 0 are live, but only one is this submission's: it is bound, not ambiguous.
+        assert_eq!(prepared.ue.borrow().refusal(0), None, "{}", prepared.ue.borrow().why(0));
+        assert!(ue_bound(&cells[0]));
+        assert_eq!(row("ue_shadow_unknown"), unknown);
+        assert_eq!(cells[0].at(draw), Ok(1));
+    });
+}
+
+#[test]
+fn ue_fold_picks_its_own_submissions_record_when_the_title_reuses_the_buffer() {
+    if !in_hooks_process("ue_fold_picks_its_own_submissions_record_when_the_title_reuses_the_buffer") { return; }
+    rig(|rig| {
+        // The same command buffer, recorded for submission 1 and again for submission 2; the owner of the first has
+        // not retired it (SW's own registry still calls two passes of one buffer ambiguous, so this asks UE's pick).
+        let (cb, _) = paired(rig, 0);
+        fixture::SUBMISSION.set(1);
+        let first = build_with(rig, &[&cb], 0, false, |_| {});
+        fixture::SUBMISSION.set(2);
+        let second = build_with(rig, &[&cb], 0, false, |_| {});
+        let records = [Arc::clone(&first), Arc::clone(&second)];
+        let entries = [cb.entry()];
+        // The last submission UE applied was 1: the records shown to UE's prepare are the next submission's.
+        ue::submit::applied_seam(1);
+        let shown = ue::submit::candidates(&records, E, &entries, 1);
+        assert!(shown.len() == 1 && shown[0].accepted().submission == 2);
+        // At apply the sequence is known: one record, the one of that sequence.
+        assert!(ue::submit::passes_of(&records, E, 2)[0].as_ref().is_some_and(|record| record.accepted().submission == 2));
+        assert!(ue::submit::passes_of(&records, E, 1)[0].as_ref().is_some_and(|record| record.accepted().submission == 1));
+        assert!(ue::submit::passes_of(&records, E, 3)[0].is_none());
+        // The slot a record fills is its own: of several records of one entry in a submission, none is taken.
+        let three = [Arc::clone(&second), Arc::clone(&second), Arc::clone(&second)];
+        assert!(ue::submit::passes_of(&three, E, 2)[0].is_none());
+        // A record of another buffer at that entry index is not shown at all.
+        let (other, _) = paired(rig, 1);
+        assert!(ue::submit::candidates(&records, E, &[other.entry()], 1).is_empty());
+    });
+}
+
+#[test]
+fn rec_named_table_is_race_free_and_a_full_table_has_its_own_name() {
+    if !in_hooks_process("rec_named_table_is_race_free_and_a_full_table_has_its_own_name") { return; }
+    // One name asked by many threads at once takes one slot, and they all get the same refusal.
+    let start = std::sync::Barrier::new(8);
+    let got: Vec<Vec<StampRefusal>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..8).map(|_| scope.spawn(|| {
+            start.wait();
+            (0..200).map(|_| StampRefusal::named("racer")).collect::<Vec<_>>()
+        })).collect();
+        handles.into_iter().map(|handle| handle.join().unwrap()).collect()
+    });
+    let racer = got[0][0];
+    assert!(got.iter().flatten().all(|reason| *reason == racer));
+    assert_eq!(racer.name(), "racer");
+    assert_eq!(sw::named_slots("racer"), 1);
+    // The table holds `NAMED` names; each is its own refusal under its own name.
+    const OTHERS: [&str; 15] = ["n01", "n02", "n03", "n04", "n05", "n06", "n07", "n08", "n09", "n10", "n11", "n12", "n13", "n14", "n15"];
+    let reasons: Vec<StampRefusal> = OTHERS.iter().map(|name| StampRefusal::named(name)).collect();
+    for (name, reason) in OTHERS.iter().zip(&reasons) { assert_eq!(reason.name(), *name); }
+    // Full: a new name is refused as its own fixed refusal, not as an uncommitted pass.
+    let over = StampRefusal::named("one_too_many");
+    assert_eq!(over.name(), "clip_stamp_named_overflow");
+    assert_ne!(over.name(), StampRefusal::PassUncommitted.name());
+    // A name the table already holds still resolves to its own slot.
+    assert_eq!(StampRefusal::named("racer"), racer);
+    assert_eq!(StampRefusal::named("n07"), reasons[6]);
+    // The overflow is a withdrawal like any other: it reaches the registry's uses by that name.
+    assert_eq!(StampRefusal::named("another_new_name"), over);
 }
 
 #[test]

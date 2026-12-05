@@ -419,7 +419,7 @@ unsafe fn copy_reg(dst: u64, src: u64) {
 /// Register fields: OFFSET[5:0] (bit 5 = use DEFAULT_VAL), DEFAULT_VAL[9:8],
 /// FLAT_SHADE[10], FP16_INTERP_MODE[19], USE_DEFAULT_ATTR1[20],
 /// DEFAULT_VAL_ATTR1[22:21], ATTR0_VALID[24], ATTR1_VALID[25].
-fn ps_input_cntl(ps: u32, gs: Option<u32>) -> u32 {
+pub(crate) fn ps_input_cntl(ps: u32, gs: Option<u32>) -> u32 {
     let flat = (ps >> 22) & 1 != 0 || (ps >> 24) & 1 != 0;
     let f16 = (ps >> 20) & 3;
     let mut v = ((ps >> 28) & 3) << 8; // DEFAULT_VAL
@@ -444,6 +444,13 @@ fn ps_input_cntl(ps: u32, gs: Option<u32>) -> u32 {
     v
 }
 
+/// The game's interpolant-mapping rule for one PS input semantic word: the first
+/// GS/VS output word with the same semantic (low byte) feeds it. Shared by the
+/// AGC call below and the native store build (store_id::semantic_ps_input_controls).
+pub(crate) fn input_control(ps: u32, mut outputs: impl Iterator<Item = u32>) -> u32 {
+    ps_input_cntl(ps, outputs.find(|&g| g & 0xFF == ps & 0xFF))
+}
+
 /// Writes SPI_PS_INPUT_CNTL_0..31 for a GS/VS -> PS pair (identity for unused slots).
 unsafe fn interpolant_mapping(regs: u64, gs: u64, ps: u64) -> i32 {
     use shader::*;
@@ -454,9 +461,7 @@ unsafe fn interpolant_mapping(regs: u64, gs: u64, ps: u64) -> i32 {
         let outs = if gs != 0 { rd64(gs + OUTPUT_SEMANTICS) } else { 0 };
         for i in 0..32u32 {
             let value = if i < n_in && ins != 0 {
-                let p = rd32(ins + 4 * i as u64);
-                let g = (0..n_out).map(|j| rd32(outs + 4 * j)).find(|&g| g & 0xFF == p & 0xFF);
-                ps_input_cntl(p, g)
+                input_control(rd32(ins + 4 * i as u64), (0..n_out).map(|j| rd32(outs + 4 * j)))
             } else {
                 i
             };

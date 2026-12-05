@@ -8,6 +8,7 @@
 //! back together. A report from a design that draws wrongly, beside one from a design that draws
 //! right, says whether the declaration's guarantee is what differs (issue #4, 2026-11-24).
 
+use crate::gpu::native_pass::direct::work::{DeviceWork, Site};
 use super::vk::ctx;
 use ash::vk;
 use rspirv::binary::Assemble;
@@ -211,7 +212,7 @@ fn dispatch(code: &[u32], init: &[u32]) -> Result<Vec<u32>, String> {
         let (buf, mem, ptr) = c.host_buffer(bytes, vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST)?;
         (o.buf, o.mem) = (buf, mem);
         std::ptr::copy_nonoverlapping(init.as_ptr(), ptr as *mut u32, init.len());
-        o.module = d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(code), None).map_err(|e| format!("module: {e}"))?;
+        o.module = d.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(code), None, Site::Reconv).map_err(|e| format!("module: {e}"))?;
         let binding = [vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::STORAGE_BUFFER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::COMPUTE)];
         o.set_layout = d.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&binding), None).map_err(|e| format!("set layout: {e}"))?;
         let layouts = [o.set_layout];
@@ -223,7 +224,7 @@ fn dispatch(code: &[u32], init: &[u32]) -> Result<Vec<u32>, String> {
             stage = stage.push_next(&mut req32);
         }
         let ci = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(o.layout)];
-        o.pipeline = d.create_compute_pipelines(vk::PipelineCache::null(), &ci, None).map_err(|(_, e)| format!("pipeline: {e}"))?[0];
+        o.pipeline = d.work_compute_pipelines(vk::PipelineCache::null(), &ci, None, Site::Reconv).map_err(|(_, e)| format!("pipeline: {e}"))?[0];
         let sizes = [vk::DescriptorPoolSize { ty: vk::DescriptorType::STORAGE_BUFFER, descriptor_count: 1 }];
         o.pool = d.create_descriptor_pool(&vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&sizes), None).map_err(|e| format!("descriptor pool: {e}"))?;
         let set = d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(o.pool).set_layouts(&layouts)).map_err(|e| format!("descriptor set: {e}"))?[0];

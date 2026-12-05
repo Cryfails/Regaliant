@@ -23,6 +23,7 @@
 //! (diagnosis): pages left out are read and their non-zero dwords counted (status line): a
 //! writer that left a bit set.
 
+use crate::gpu::native_pass::direct::work::{DeviceWork, Site};
 use super::resident::{MIRROR_BASE, MIRROR_END};
 use super::vk::ctx;
 use ash::vk;
@@ -106,10 +107,10 @@ fn make() -> Result<Zk, String> {
         let ranges = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 40 }];
         let layout = c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&ranges), None).map_err(|e| format!("zero store layout: {e}"))?;
         let code = rdna::kernels::zero_store();
-        let module = c.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None).map_err(|e| format!("zero store module: {e}"))?;
+        let module = c.device.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None, Site::Zk).map_err(|e| format!("zero store module: {e}"))?;
         let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
         let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
-        let pipeline = super::pcache::with_cache('i', 47, |cache| c.device.create_compute_pipelines(cache, &[ci], None)).map_err(|(_, e)| format!("zero store pipeline: {e}"));
+        let pipeline = super::pcache::with_cache('i', 47, |cache| c.device.work_compute_pipelines(cache, &[ci], None, Site::Zk)).map_err(|(_, e)| format!("zero store pipeline: {e}"));
         c.device.destroy_shader_module(module, None);
         Ok(Zk { bits, bits_addr, counters, counters_addr, readback, readback_ptr: rptr as usize, pipeline: pipeline?[0], layout })
     }

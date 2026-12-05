@@ -36,6 +36,7 @@
 //! `DS_UPSCALE_MV=<x>,<y>` multiplies the motion vectors' scale, `DS_UPSCALE_JITTER=<x>,<y>`
 //! the jitter passed to the upscaler, `DS_UP_JITTER=<0-3>` flips its signs.
 
+use super::native_pass::direct::work::upscaler_unobserved;
 use ash::vk;
 use parking_lot::Mutex;
 use std::ffi::{CStr, CString, c_char, c_void};
@@ -162,12 +163,14 @@ fn destroy_context(k: Kind, ctx: usize, why: &str) {
             if let Some(f) = ffx() {
                 let mut c = ctx as FfxContext;
                 let r = unsafe { (f.destroy)(&mut c, std::ptr::null()) };
+                if r == FFX_OK { upscaler_unobserved(false); }
                 crate::info!("upscaler: FSR's context {why} freed ({r})");
             }
         }
         Kind::Xess => {
             if let Some(x) = xess() {
                 let r = unsafe { (x.destroy)(ctx as Handle) };
+                if r == 0 { upscaler_unobserved(false); }
                 crate::info!("upscaler: XeSS's context {why} freed ({r})");
             }
         }
@@ -1059,8 +1062,10 @@ fn xess_record(cmd: vk::CommandBuffer, inp: &Inputs, reset: bool) -> bool {
     if st.is_none() {
         let c = super::vk::ctx();
         let mut h: Handle = std::ptr::null_mut();
+        upscaler_unobserved(true);
         let r = unsafe { (x.create)(c.instance.handle(), c.pdev, c.device.handle(), &mut h) };
         if r != 0 || h.is_null() {
+            if h.is_null() { upscaler_unobserved(false); }
             fail(Kind::Xess, format!("xessVKCreateContext failed ({r})"));
             return false;
         }
@@ -1982,6 +1987,8 @@ fn dlss_device_created(instance: &ash::Instance, pdev: vk::PhysicalDevice, devic
     };
     let spawned = std::thread::Builder::new().name("dlss-init".into()).spawn(move || {
         let t0 = std::time::Instant::now();
+        // The game keeps Streamline and its Vulkan hooks until process exit.
+        upscaler_unobserved(true);
         let r = unsafe { (s.set_vulkan_info)(&info) };
         if r != SL_OK {
             fail(Kind::Dlss, format!("slSetVulkanInfo failed ({r})"));
@@ -2521,8 +2528,10 @@ fn fsr_record(cmd: vk::CommandBuffer, inp: &Inputs, reset: bool) -> bool {
             message: Some(ffx_log),
         };
         let mut ctx: FfxContext = std::ptr::null_mut();
+        upscaler_unobserved(true);
         let r = unsafe { (f.create)(&mut ctx, &mut desc.header, std::ptr::null()) };
         if r != FFX_OK || ctx.is_null() {
+            if ctx.is_null() { upscaler_unobserved(false); }
             fail(Kind::Fsr, format!("ffxCreateContext failed ({r})"));
             return false;
         }

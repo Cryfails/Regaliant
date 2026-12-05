@@ -29,6 +29,7 @@
 //! alone did not spare a compile once the driver's cache was reset
 //! (FINDINGS.md 2026-11-08 evening).
 
+use crate::gpu::native_pass::direct::work::{DeviceWork, Site};
 use super::vk::ctx;
 use ash::vk;
 use std::path::{Path, PathBuf};
@@ -1603,7 +1604,7 @@ pub fn pb_check(phase: &str) -> i32 {
     let read = phase == "read" || phase == "probe";
     let binaries = c.pbin.is_some();
     let code = rdna::kernels::timestamp_store_many();
-    let Ok(module) = (unsafe { c.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None) }) else { return 1 };
+    let Ok(module) = (unsafe { c.device.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None, Site::Pcache) }) else { return 1 };
     let (mut served, mut compiled, mut missing) = (0u32, 0u32, 0u32);
     let (mut errors, mut lost) = (0u32, false);
     for k in 0..4u32 {
@@ -1637,7 +1638,7 @@ pub fn pb_check(phase: &str) -> i32 {
                 bi = super::vk::pbin::BinaryInfo { s_type: super::vk::pbin::ST_BINARY_INFO, p_next: ci.p_next, binary_count: b.len() as u32, p_binaries: b.as_ptr() };
                 ci.p_next = &bi as *const super::vk::pbin::BinaryInfo as *const std::ffi::c_void;
             }
-            unsafe { c.device.create_compute_pipelines(via.cache, &[ci], None) }.map(|v| v[0]).map_err(|(_, e)| format!("{e}"))
+            unsafe { c.device.work_compute_pipelines(via.cache, &[ci], None, Site::Pcache) }.map(|v| v[0]).map_err(|(_, e)| format!("{e}"))
         };
         let r = create_with('q', key, fp, make);
         let from_bins = PB[0].load(Ordering::Relaxed) > pb[0];
@@ -1744,11 +1745,11 @@ pub fn pb_test() -> i32 {
         let ranges = [vk::PushConstantRange { stage_flags: vk::ShaderStageFlags::COMPUTE, offset: 0, size: 4 * (4 + 2 * rdna::kernels::TS_MANY) }];
         let Ok(layout) = c.device.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts).push_constant_ranges(&ranges), None) else { return 1 };
         let code = rdna::kernels::timestamp_store_many();
-        let Ok(module) = c.device.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None) else { return 1 };
+        let Ok(module) = c.device.work_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None, Site::Pcache) else { return 1 };
         let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
         let ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
         crate::info!("pb-test: making the pipeline");
-        let p1 = c.device.create_compute_pipelines(vk::PipelineCache::null(), &[ci], None);
+        let p1 = c.device.work_compute_pipelines(vk::PipelineCache::null(), &[ci], None, Site::Pcache);
         crate::info!("pb-test: made: {:?}", p1.as_ref().map(|v| v[0]).map_err(|e| e.1));
         if std::env::var("DS_PB_TEST").ok().as_deref() != Some("capture") {
             crate::info!("pb-test: probing its binaries by its create info");
@@ -1758,7 +1759,7 @@ pub fn pb_test() -> i32 {
         let mut f2 = vk::PipelineCreateFlags2CreateInfoKHR::default().flags(vk::PipelineCreateFlags2KHR::from_raw(super::vk::pbin::CAPTURE_DATA));
         let ci2 = ci.push_next(&mut f2);
         crate::info!("pb-test: making it with CAPTURE_DATA");
-        let p2 = c.device.create_compute_pipelines(vk::PipelineCache::null(), &[ci2], None);
+        let p2 = c.device.work_compute_pipelines(vk::PipelineCache::null(), &[ci2], None, Site::Pcache);
         crate::info!("pb-test: made: {:?}", p2.as_ref().map(|v| v[0]).map_err(|e| e.1));
         if let Ok(v) = &p2 {
             crate::info!("pb-test: capturing its binaries");

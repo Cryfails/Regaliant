@@ -87,7 +87,12 @@ fn store_ids_round_trip_in_records_and_both_manifest_spellings() {
     let current = text.replace("native=", "store_ids=");
     assert_eq!(fs::read_to_string(dir.0.join("manifest.txt")).unwrap(), current);
     assert_eq!(Manifest::parse(&current).unwrap().complete(family).unwrap()[0].store_ids, row.store_ids);
-    assert!(encoded.starts_with(b"DSA7P003"));
+    assert!(encoded.starts_with(b"DSA7P004"));
+    // A P003 record (the same layout) stays readable.
+    let mut p003 = encoded[..encoded.len() - 8].to_vec();
+    p003[..8].copy_from_slice(PROGRAM_MAGIC_V3);
+    seal(&mut p003);
+    assert_eq!(Program::decode(&p003).unwrap(), Program::decode(&encoded).unwrap());
 
     if let Some(path) = std::env::var_os("DS_C2S_BOOT4_CAPTURE") {
         let path = PathBuf::from(path);

@@ -1,6 +1,7 @@
 //! Preparation of unlinked stage objects from final SPIR-V.
 
 use super::device::Device;
+use super::work::{self, Site};
 use ash::vk;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -111,7 +112,7 @@ impl Device {
             subgroup.required_subgroup_size = size;
             info = info.push_next(&mut subgroup);
         }
-        match unsafe { self.shaders.create_shaders(&[info], None) } {
+        match unsafe { work::shader_objects(&self.shaders, &[info], None, Site::Direct) } {
             Ok(shaders) => Ok(shaders[0]),
             Err((shaders, reason)) => {
                 for shader in shaders.into_iter().filter(|&h| h != vk::ShaderEXT::null()) {

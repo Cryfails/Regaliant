@@ -250,6 +250,77 @@ pub(super) fn recorded_ps_input_controls(header: &[u8]) -> Option<Vec<PsInput>> 
     }).collect()
 }
 
+/// The stage's semantic words saved after its register pairs (record P004, Header::read
+/// in capture.rs): PS input words for a pixel header, VS output words for a vertex header.
+/// `None` when the header does not carry them (a P003 header with a nonempty array).
+pub(super) fn recorded_semantics(header: &[u8]) -> Option<Vec<u32>> {
+    let half = |at: usize| Some(u16::from_le_bytes(header.get(at..at + 2)?.try_into().ok()?));
+    let count = match *header.get(0x1a)? {
+        1 => u32::from_le_bytes(header.get(0x10..0x14)?.try_into().ok()?) as usize,
+        2 => usize::from(half(0x16)?),
+        _ => return None,
+    };
+    let pairs = usize::from(*header.get(0x1b)?) + usize::from(*header.get(0x1c)?);
+    let words = header.get(0x1e + 8 * pairs..)?;
+    (words.len() == 4 * count).then(|| words.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect())
+}
+
+/// The registered SPI_PS_INPUT_CNTL_<i> values as raw words, one slot per declared interpolator
+/// (`None`: that pair is absent, which is allowed). The outer `Ok(None)`: the header has no
+/// SPI_PS_IN_CONTROL pair at all. `Err`: that pair is duplicated, declares more than 32
+/// interpolators, a SPI_PS_INPUT_CNTL_<i> pair is duplicated, or one is present with i at or
+/// above the declared count.
+pub(super) fn recorded_ps_input_raw_controls(header: &[u8]) -> Result<Option<Vec<Option<u32>>>, ()> {
+    let pairs = recorded_pairs(header).ok_or(())?;
+    let find = |id: u32| {
+        let mut values = pairs.chunks_exact(8).filter(|p| word(p, 0) == id).map(|p| word(p, 4));
+        (values.next(), values.next())
+    };
+    let count = match find(SPI_PS_IN_CONTROL_PAIR) {
+        (None, _) => return Ok(None),
+        (Some(_), Some(_)) => return Err(()),
+        (Some(control), None) => control & 0x3f,
+    };
+    if count > 32 {
+        return Err(());
+    }
+    let mut controls = Vec::with_capacity(count as usize);
+    for index in 0..32 {
+        match find(SPI_PS_INPUT_CNTL_0_PAIR + index) {
+            (_, Some(_)) => return Err(()),
+            (Some(control), None) if index < count => controls.push(Some(control)),
+            (Some(_), None) => return Err(()),
+            (None, None) if index < count => controls.push(None),
+            (None, None) => {}
+        }
+    }
+    Ok(Some(controls))
+}
+
+/// PS input controls by the game's own interpolant-mapping rule (agc::input_control)
+/// over both saved arrays, with the raw 32-bit controls the rule gives. `None`: an array
+/// was not saved. `Some(None)`: the arrays were saved but the count disagrees with
+/// SPI_PS_IN_CONTROL or a control uses a field the translator's PsInput cannot carry
+/// (FP16 halves).
+pub(super) fn semantic_ps_input_controls(vs: &[u8], ps: &[u8]) -> Option<Option<(Vec<PsInput>, Vec<u32>)>> {
+    let outputs = recorded_semantics(vs)?;
+    let inputs = recorded_semantics(ps)?;
+    Some((|| {
+        let declared = unique_register(recorded_pairs(ps)?, SPI_PS_IN_CONTROL_PAIR)? & 0x3f;
+        if declared as usize != inputs.len() || inputs.len() > 32 {
+            return None;
+        }
+        inputs.iter().map(|&input| {
+            let control = crate::hle::libs::agc::input_control(input, outputs.iter().copied());
+            (control & !0x73f == 0).then_some((PsInput {
+                param: (control & 0x1f) as u8,
+                flat: control & (1 << 10) != 0,
+                default: (control & 0x20 != 0).then_some(((control >> 8) & 3) as u8),
+            }, control))
+        }).collect::<Option<Vec<_>>>().map(|both| both.into_iter().unzip())
+    })())
+}
+
 /// Decoded effective write flags for the selected +911ab0 preset.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(in crate::gpu::native_pass) struct PresetWrites {
@@ -323,6 +394,35 @@ impl StoreId {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registered_raw_input_controls_are_strict() {
+        let header = |pairs: &[(u32, u32)]| {
+            let mut bytes = vec![0; 0x1e];
+            bytes[0x1b] = pairs.len() as u8;
+            for (reg, value) in pairs {
+                bytes.extend(reg.to_le_bytes());
+                bytes.extend(value.to_le_bytes());
+            }
+            bytes
+        };
+        // No SPI_PS_IN_CONTROL pair at all: absent.
+        assert_eq!(recorded_ps_input_raw_controls(&header(&[(0x203, 0)])), Ok(None));
+        assert_eq!(recorded_ps_input_raw_controls(&header(&[])), Ok(None));
+        // Zero interpolators: an empty set. Raw words come back whole, FP16 bits included.
+        assert_eq!(recorded_ps_input_raw_controls(&header(&[(0x1b6, 1 << 15)])), Ok(Some(vec![])));
+        assert_eq!(recorded_ps_input_raw_controls(&header(&[(0x1b6, 2), (0x192, 0x1800_0400), (0x191, 7)])),
+            Ok(Some(vec![Some(7), Some(0x1800_0400)])));
+        // A control that is absent is simply absent.
+        assert_eq!(recorded_ps_input_raw_controls(&header(&[(0x1b6, 1)])), Ok(Some(vec![None])));
+        assert_eq!(recorded_ps_input_raw_controls(&header(&[(0x1b6, 2), (0x191, 1)])), Ok(Some(vec![Some(1), None])));
+        // Duplicated declaration, duplicated control, a control at or above the count, more than 32: refused.
+        assert_eq!(recorded_ps_input_raw_controls(&header(&[(0x1b6, 0), (0x1b6, 0)])), Err(()));
+        assert_eq!(recorded_ps_input_raw_controls(&header(&[(0x1b6, 1), (0x191, 1), (0x191, 1)])), Err(()));
+        assert_eq!(recorded_ps_input_raw_controls(&header(&[(0x1b6, 2), (0x193, 1)])), Err(()));
+        assert_eq!(recorded_ps_input_raw_controls(&header(&[(0x1b6, 1), (0x192, 1)])), Err(()));
+        assert_eq!(recorded_ps_input_raw_controls(&header(&[(0x1b6, 33)])), Err(()));
+    }
 
     #[test]
     fn registered_content_hash_test_vector() {

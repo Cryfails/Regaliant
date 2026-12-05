@@ -670,9 +670,102 @@ impl Header {
             }
         }
         normalize_header(&mut data.bytes[..data.len], cx, program_lo).ok_or(())?;
+        data.len = read_semantics(h, &mut data.bytes, data.len, reader)?;
         data.hash = checksum(&data.bytes[..data.len]);
         Ok(data)
     }
+}
+
+/// Record P004: append the stage's semantic words after its register pairs, the PS
+/// input array (count u32 at H+0x50, pointer H+0x30) or the VS output array (count
+/// u16 at H+0x56, pointer H+0x38), as the game's interpolant-mapping call reads them.
+/// The array must lie inside the header's declared extent (u32 at H+0x40). Runs after
+/// relocation, so the pointer is absolute. Other stages and empty arrays add nothing.
+fn read_semantics(h: u64, bytes: &mut [u8], len: usize, reader: &mut CaptureReader) -> Result<usize, ()> {
+    use crate::hle::libs::agc::shader::{INPUT_SEMANTICS, OUTPUT_SEMANTICS, TYPE};
+    let at = |offset: u64| (offset - 0x40) as usize;
+    let (count, field) = match bytes[at(TYPE)] {
+        1 => (u32::from_le_bytes(bytes[at(0x50)..at(0x54)].try_into().unwrap()) as usize, INPUT_SEMANTICS),
+        2 => (usize::from(u16::from_le_bytes(bytes[at(0x56)..at(0x58)].try_into().unwrap())), OUTPUT_SEMANTICS),
+        _ => return Ok(len),
+    };
+    if count == 0 {
+        return Ok(len);
+    }
+    if count > super::store::MAX_SEMANTICS {
+        return Err(());
+    }
+    let mut ptr = [0; 8];
+    reader.read(h + field, &mut ptr).ok_or(())?;
+    let ptr = u64::from_le_bytes(ptr);
+    let extent = u64::from(u32::from_le_bytes(bytes[..4].try_into().unwrap()));
+    let end = ptr.checked_add(4 * count as u64).ok_or(())?;
+    if ptr < h || end > h.checked_add(extent).ok_or(())? {
+        return Err(());
+    }
+    let out = len + 4 * count;
+    reader.read(ptr, bytes.get_mut(len..out).ok_or(())?).ok_or(())?;
+    Ok(out)
+}
+
+/// The stage (1 pixel, 2 vertex) of a saved header whose record carries semantic
+/// words after its register pairs, else None. Gates the A7 SEMANTICS row.
+fn semantic_stage(bytes: &[u8]) -> Option<u8> {
+    let stage = *bytes.get(0x1a)?;
+    if stage != 1 && stage != 2 {
+        return None;
+    }
+    let pairs = usize::from(*bytes.get(0x1b)?) + usize::from(*bytes.get(0x1c)?);
+    (bytes.len() > 0x1e + 8 * pairs).then_some(stage)
+}
+
+/// A second, independent checked read of the stage's semantic array straight from
+/// game memory (count, array pointer, then the words), not from the saved record.
+/// Returns the count if it could be read, and the words if the whole read succeeded.
+fn reread_semantics(h: u64, stage: u8) -> (Option<usize>, Option<Vec<u32>>) {
+    use crate::hle::libs::agc::shader::{INPUT_SEMANTICS, OUTPUT_SEMANTICS};
+    let mut count = None;
+    let words = CopySite::HeaderSnapshot.read_with_retry(|reader| -> Result<Vec<u32>, ()> {
+        count = None;
+        let (n, field) = if stage == 1 {
+            let mut raw = [0; 4];
+            reader.read(h + 0x50, &mut raw).ok_or(())?;
+            (u32::from_le_bytes(raw) as usize, INPUT_SEMANTICS)
+        } else {
+            let mut raw = [0; 2];
+            reader.read(h + 0x56, &mut raw).ok_or(())?;
+            (usize::from(u16::from_le_bytes(raw)), OUTPUT_SEMANTICS)
+        };
+        count = Some(n);
+        if n > super::store::MAX_SEMANTICS {
+            return Err(());
+        }
+        let mut ptr = [0; 8];
+        reader.read(h + field, &mut ptr).ok_or(())?;
+        let ptr = u64::from_le_bytes(ptr);
+        // The same bound read_semantics applies: the array lies inside the extent (u32 at H+0x40).
+        let mut extent = [0; 4];
+        reader.read(h + 0x40, &mut extent).ok_or(())?;
+        let end = ptr.checked_add(4 * n as u64).ok_or(())?;
+        if ptr < h || end > h.checked_add(u64::from(u32::from_le_bytes(extent))).ok_or(())? {
+            return Err(());
+        }
+        let mut raw = vec![0; 4 * n];
+        reader.read(ptr, &mut raw).ok_or(())?;
+        Ok(raw.chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect())
+    });
+    (count, words.ok())
+}
+
+/// Row A7 SEMANTICS (one per newly inserted header with a nonempty array). `count`
+/// and `words` come from the second read; `None` prints `unreadable`.
+fn semantics_row(addr: u64, h: u64, stage: u8, count: Option<usize>, hash: u64, words: Option<&[u32]>) -> String {
+    let count = count.map_or_else(|| "unreadable".to_string(), |n| n.to_string());
+    let words = words.map_or_else(
+        || "unreadable".to_string(),
+        |words| words.iter().map(|w| format!("{w:08x}")).collect::<Vec<_>>().join(","),
+    );
+    format!("A7 SEMANTICS addr={addr:#x} header={h:#x} stage={stage} count={count} header_hash={hash:016x} words={words}")
 }
 
 /// A writer either publishes an immutable cell or releases it unused.
@@ -1270,6 +1363,7 @@ pub(crate) fn shader_created(addr: u64, header: u64, program_lo: u32, source: Re
                 with_diagnostics(|d| d.stamp_registration.fetch_add(1, Relaxed));
             }
         })?;
+        let h = header;
         let mut header = Header::snapshot(header, program_lo).ok_or_else(|| {
             with_diagnostics(|d| d.stamp_snapshot.fetch_add(1, Relaxed));
             DropReason::Unreadable
@@ -1278,10 +1372,22 @@ pub(crate) fn shader_created(addr: u64, header: u64, program_lo: u32, source: Re
         let key = (addr, content);
         let native = if source.code == addr { source.native } else { Err(Unformed::RegisteredLayout) };
         header.native = NativeWitness::new(native.err().unwrap_or(Unformed::RegisteredBytes));
-        let refused = match state.insert_header(key, || header) {
+        let mut inserted = false;
+        let refused = match state.insert_header(key, || {
+            inserted = true;
+            header
+        }) {
             Ok(saved) => {
                 if let Ok(native) = native {
                     saved.native.offer(&state.native_code, addr, native);
+                }
+                // Only a new insert prints, after publication: the cell is busy to other
+                // probes while the insert closure runs, so the guest re-read stays outside it.
+                if inserted {
+                    if let Some(stage) = semantic_stage(&saved.bytes[..saved.len]) {
+                        let (count, words) = reread_semantics(h, stage);
+                        crate::info!("{}", semantics_row(addr, h, stage, count, saved.hash, words.as_deref()));
+                    }
                 }
                 None
             }
@@ -1731,6 +1837,42 @@ mod tests {
     use ash::vk;
 
     const FAMILY: Family = Family(0xad8bc0, 0);
+
+    fn semantics_header(stage: u8, words: &[u32]) -> Vec<u8> {
+        let mut bytes = vec![0; 0x1e + 16];
+        bytes[0x1a] = stage;
+        bytes[0x1b] = 1;
+        bytes[0x1c] = 1;
+        for w in words {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn semantics_row_text_and_gate() {
+        let hash = 0x0123_4567_89ab_cdef;
+        assert_eq!(
+            semantics_row(0x8_0000, 0x9_0000, 1, Some(1), hash, Some(&[0x0102_0304])),
+            "A7 SEMANTICS addr=0x80000 header=0x90000 stage=1 count=1 header_hash=0123456789abcdef words=01020304",
+        );
+        assert_eq!(
+            semantics_row(0x10, 0x20, 2, Some(2), hash, Some(&[0xa, 0xb0])),
+            "A7 SEMANTICS addr=0x10 header=0x20 stage=2 count=2 header_hash=0123456789abcdef words=0000000a,000000b0",
+        );
+        assert_eq!(
+            semantics_row(0x10, 0x20, 1, Some(3), hash, None),
+            "A7 SEMANTICS addr=0x10 header=0x20 stage=1 count=3 header_hash=0123456789abcdef words=unreadable",
+        );
+        assert_eq!(
+            semantics_row(0x10, 0x20, 2, None, hash, None),
+            "A7 SEMANTICS addr=0x10 header=0x20 stage=2 count=unreadable header_hash=0123456789abcdef words=unreadable",
+        );
+        assert_eq!(semantic_stage(&semantics_header(1, &[1])), Some(1));
+        assert_eq!(semantic_stage(&semantics_header(2, &[1, 2])), Some(2));
+        assert_eq!(semantic_stage(&semantics_header(1, &[])), None);
+        assert_eq!(semantic_stage(&semantics_header(0, &[7])), None);
+    }
 
     #[test]
     fn copy_refusal_causes_use_their_own_slots_and_site_limits() {

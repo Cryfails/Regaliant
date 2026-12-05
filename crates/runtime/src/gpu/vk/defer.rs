@@ -320,6 +320,7 @@ pub(in crate::gpu) fn native_reserve(ops: usize, words: usize) -> Result<RoomSna
 }
 
 static INSTALLED: AtomicBool = AtomicBool::new(false);
+static CLAIMED_ONCE: AtomicBool = AtomicBool::new(false);
 /// `DS_RECORD_CHECK=1`: claims of every thread (`ANY`) checked against
 /// the commands sent to the driver.
 static CHECK: AtomicBool = AtomicBool::new(false);
@@ -476,6 +477,11 @@ pub fn wanted(bit: u64) -> bool {
     INSTALLED.load(Ordering::Relaxed) && crate::gpu::tune::record_defer() & bit != 0
 }
 
+// A live tune change can leave earlier lists in the submission path.
+pub(in crate::gpu) fn prefix_blocked() -> bool {
+    wanted(15) || CLAIMED_ONCE.load(Ordering::Acquire)
+}
+
 static FREE: Mutex<Vec<Box<List>>> = Mutex::new(Vec::new());
 
 /// Provision recorder tapes at startup for C2. No caller in the legacy path.
@@ -512,6 +518,9 @@ fn recycle(mut l: Box<List>) {
 /// prologue) into lists from here (`Exec::begin`), until `release`,
 /// `abandon` or `flush`.
 pub fn claim(cbs: [vk::CommandBuffer; CLAIMS]) {
+    if !CLAIMED_ONCE.load(Ordering::Relaxed) {
+        CLAIMED_ONCE.store(true, Ordering::Release);
+    }
     let raw = cbs.map(|c| c.as_raw());
     CLAIM_GEN.with(|g| g.set(g.get().wrapping_add(1)));
     let old = CLAIMED.with(|c| c.replace(raw));

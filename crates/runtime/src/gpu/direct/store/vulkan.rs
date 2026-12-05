@@ -150,7 +150,7 @@ impl Drop for Objects<'_> {
 type StageFlags = vk::ShaderStageFlags;
 
 fn ranges(sgpr_pc: bool) -> &'static [vk::PushConstantRange] {
-    exec::sgpr_pc_ranges(StageFlags::VERTEX, sgpr_pc)
+    super::layout::push_ranges(sgpr_pc)
 }
 
 fn create_layout(c: &runtime_vk::Ctx, program: &Program) -> Result<PreparedObjects, vk::Result> {
@@ -319,7 +319,7 @@ impl Sources {
         let translate = |p: &super::StageRecord| shaders::translate_code_unkept(&p.code, p.code_hash, p.key_spec()?);
         let vs = translate(&program.vs)?;
         let fs = program.ps.as_ref().map(translate).transpose()?;
-        let (flags, sgpr_pc, bindings) = exec::draw::a7_layout(&vs, fs.as_ref(), program.push);
+        let (flags, sgpr_pc, bindings) = super::layout::layout(&vs, fs.as_ref(), program.push);
         let module = |t: &shaders::Translated| exec::module_code_for_objects(&t.out.spirv).into_owned();
         let vs_words = module(&vs);
         let fs_words = fs.as_ref().map(module);

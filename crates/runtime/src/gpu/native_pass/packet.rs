@@ -22,6 +22,8 @@ pub(super) mod c3;
 pub(in crate::gpu) mod keymap;
 pub(in crate::gpu) use c2w::depth_pass;
 pub(in crate::gpu) use c2w::{given_up as c2_given_up, issue_native, old_attempt_stopped, skipped as c3_skipped, span_fault, words_cmp_on, words_cmp_record};
+// 7B UE reads the shared depth-pass record through this path (clip/stamp/ue.rs).
+pub(in crate::gpu) use c2w::depth_pass;
 
 mod accounting;
 mod settle;

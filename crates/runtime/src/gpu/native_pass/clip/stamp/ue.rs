@@ -5,6 +5,9 @@
 
 use super::*;
 
+mod record;
+pub(in crate::gpu) use record::Shared;
+
 const ENTRIES_MAX: usize = 32;
 const WORDS_MAX: usize = 4096;
 const TARGETS_MAX: usize = 32;
@@ -360,6 +363,11 @@ pub(in crate::gpu) trait Proofs {
     /// PW / capture owner. Preserve the existing wait, shader, sequence and draw checks.
     fn use_veto(&self, _: Occurrence, _: u64, _: Use) -> Verdict<()> {
         Err(StampRefusal::ShaderWriteUnknown.into())
+    }
+    /// The same veto for the draw's full execution site (address, depth and call path),
+    /// which is what names one execution when a buffer runs from two call sites.
+    fn use_veto_at(&self, occurrence: Occurrence, site: Site, stage: Use) -> Verdict<()> {
+        self.use_veto(occurrence, site.address, stage)
     }
     /// Covers intervening work and the inherited governing source through this use.
     fn inherited(&self, _: Occurrence, _: Content) -> Verdict<()> {
@@ -725,6 +733,7 @@ impl SubmissionRecord {
     }
 
     /// PW, admission and final credit call this before using any cached success.
+    /// The address alone names a draw only in the entry's own words (depth zero).
     pub(in crate::gpu) fn check_use(
         &self,
         ordinal: u32,
@@ -732,13 +741,29 @@ impl SubmissionRecord {
         stage: Use,
         proofs: &impl Proofs,
     ) -> Verdict<()> {
-        self.check(ordinal, draw, stage, proofs).map(|_| ())
+        let site = Site {
+            address: draw,
+            depth: 0,
+            path: [0; MAX_DEPTH as usize],
+        };
+        self.check_use_at(ordinal, site, stage, proofs)
+    }
+
+    /// The same check keyed on the draw's full execution site.
+    pub(in crate::gpu) fn check_use_at(
+        &self,
+        ordinal: u32,
+        site: Site,
+        stage: Use,
+        proofs: &impl Proofs,
+    ) -> Verdict<()> {
+        self.check(ordinal, site, stage, proofs).map(|_| ())
     }
 
     fn check(
         &self,
         ordinal: u32,
-        draw: u64,
+        site: Site,
         stage: Use,
         proofs: &impl Proofs,
     ) -> Verdict<(Occurrence, Content)> {
@@ -757,7 +782,7 @@ impl SubmissionRecord {
         }
         let occurrence = *entry.occurrence.get().ok_or(Cause::Identity)?;
         let content = *entry.content.get().ok_or(Cause::Snapshot)?;
-        proofs.use_veto(occurrence, draw, stage)?;
+        proofs.use_veto_at(occurrence, site, stage)?;
         check_content(proofs, content)?;
         if !active(self.armed.epoch) {
             return Err(StampRefusal::Unapplied.into());
@@ -1610,7 +1635,7 @@ impl Submission {
         stage: Use,
         proofs: &impl Proofs,
     ) -> Verdict<u32> {
-        let (occurrence, content) = self.record.check(ordinal, site.address, stage, proofs)?;
+        let (occurrence, content) = self.record.check(ordinal, site, stage, proofs)?;
         let Some((_, value)) = self.values[self.bound_values[ordinal as usize].clone()]
             .iter()
             .find(|(known, _)| *known == site)
@@ -1624,8 +1649,7 @@ impl Submission {
                     proofs.inherited(occurrence, origin)?;
                     check_content(proofs, origin)?;
                 }
-                self.record
-                    .check_use(ordinal, site.address, stage, proofs)?;
+                self.record.check_use_at(ordinal, site, stage, proofs)?;
                 Ok(word)
             }
             Value::Default => Err(StampRefusal::Default.into()),
@@ -1650,5 +1674,7 @@ fn overlaps(a: &Range<u64>, b: &Range<u64>) -> bool {
     a.start < a.end && b.start < b.end && a.start < b.end && b.start < a.end
 }
 
+#[cfg(test)]
+mod record_tests;
 #[cfg(test)]
 mod tests;

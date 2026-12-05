@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use parking_lot::RwLock;
 
-use super::{bump, merge, REACH_LOOKUPS};
+use super::{bump, merge, StampRefusal, REACH_LOOKUPS};
 
 /// Shader stages a draw's facts cover, in the order P3a names them (graphics stages and compute).
 pub(in crate::gpu) const STAGES: usize = 6;
@@ -142,9 +142,20 @@ pub(super) fn pin() -> Option<Pinned> {
     #[cfg(test)]
     PIN_READS.with(|reads| reads.set(reads.get() + 1));
     // Drop the registry guard before calling into the provider.
-    let source = FACTS.read().clone()?;
+    let source = FACTS.read().clone();
+    source.map(pin_source)
+}
+
+pub(super) fn try_pin() -> Result<Option<Pinned>, StampRefusal> {
+    #[cfg(test)]
+    PIN_READS.with(|reads| reads.set(reads.get() + 1));
+    let source = FACTS.try_read().ok_or(StampRefusal::ShaderWriteUnknown)?.clone();
+    Ok(source.map(pin_source))
+}
+
+fn pin_source(source: Arc<dyn WriteFacts>) -> Pinned {
     let epoch = source.epoch();
-    Some(Pinned { source, epoch })
+    Pinned { source, epoch }
 }
 
 #[cfg(test)]

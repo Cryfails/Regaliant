@@ -1439,8 +1439,8 @@ fn thread_shard(state: &Capture) -> Option<usize> {
 }
 
 impl CaptureScope {
-    pub(in crate::gpu) fn for_draw(at: u64) -> Option<Self> {
-        let ((section, draw_index), _, _) = crate::gpu::native_pass::packet::current_capture_origin(at)?;
+    pub(in crate::gpu) fn for_draw(at: u64, draw: &crate::gpu::native_pass::packet::DrawScope) -> Option<Self> {
+        let ((section, draw_index), _, _) = crate::gpu::native_pass::packet::current_capture_origin(at, Some(draw))?;
         let flight = Capture::enter()?;
         if flight.0.misses_only { return None; }
         let shard = thread_shard(flight.0)?;

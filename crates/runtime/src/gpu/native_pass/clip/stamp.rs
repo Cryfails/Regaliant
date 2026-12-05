@@ -33,8 +33,7 @@
 //! worker command processor records a chunk of a held or gated run (`clip_stamp_held_run`). A gap in the graphics
 //! sequence lists the missing submissions as unlisted (replay enqueues without applying, and starting a replay
 //! stops the stamp). A CONTEXT_CONTROL that enables shadowing refuses (`clip_stamp_shadowing`).
-//! `clip_stamp_diag` (off) counts the stamp's value against the old core's for the draws `shader_write_unknown`
-//! alone refused: not proven, it credits nothing and feeds no row but its own line.
+//! `clip_stamp_diag` (off) keeps the legacy diagnostic row with zero comparisons.
 //!
 //! No lock is taken on the emit or hook paths, and none from a mapping change.
 //! The fold state is only touched from `apply`, under the graphics queue lock.
@@ -57,6 +56,11 @@ pub(in crate::gpu) mod keyseam;
 #[cfg(not(test))]
 mod keyseam;
 pub(in crate::gpu) mod reach;
+pub(in crate::gpu) mod sw;
+#[allow(dead_code)] // The submit, producer and use owners wire the proof adapters.
+pub(in crate::gpu) mod ue;
+#[allow(dead_code)] // Packet, lifecycle and native receipt hooks are wired at lane integration.
+pub(in crate::gpu) mod pw;
 
 const SLOTS: usize = 1024;
 const BY_BASE: usize = 2048;
@@ -160,6 +164,12 @@ refusals! {
     BlockOffset = "clip_stamp_block_offset",
     HeldRun = "clip_stamp_held_run",
     Shadowing = "clip_stamp_shadowing",
+    SwSecondaryClipWrite = "sw_secondary_clip_write",
+    SwSubmitBudget = "sw_submit_budget",
+    // The pass owner has not committed the pass: a provisional verdict only, no final credit.
+    PassUncommitted = "clip_stamp_pass_uncommitted",
+    // The pass was still open when its command buffer was submitted.
+    SpotPassUnclosed = "spot_pass_unclosed",
 }
 
 impl StampRefusal {
@@ -173,8 +183,7 @@ impl StampRefusal {
     }
 }
 
-/// Why a lookup is made from a command processor that is not in order. Not sticky: the same draw looked up in
-/// order stamps.
+/// CP recording flags and the unresolved portion of the queue's native wait prefix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::gpu) enum Past {
     No,
@@ -182,6 +191,8 @@ pub(in crate::gpu) enum Past {
     Wait,
     /// A chunk of a held or gated run, recorded on a worker command processor (`clip_stamp_held_run`).
     HeldRun,
+    /// The in-order execution has an unresolved wait or an unaccounted prefix.
+    Dependency(pw::Dependency),
 }
 
 impl Past {
@@ -189,8 +200,8 @@ impl Past {
     fn refusal(self) -> Option<StampRefusal> {
         match self {
             Self::No => None,
-            Self::Wait => Some(StampRefusal::PastWait),
             Self::HeldRun => Some(StampRefusal::HeldRun),
+            Self::Wait | Self::Dependency(_) => Some(StampRefusal::PastWait),
         }
     }
 }
@@ -424,6 +435,7 @@ struct Slot {
     draw_count: AtomicU32,
     draw_lost: AtomicU64,
     draws: [AtomicU32; DRAWS],
+    sw: Mutex<Option<Arc<sw::Generation>>>,
 }
 
 impl Slot {
@@ -439,6 +451,7 @@ impl Slot {
             hooks: [const { [const { AtomicU64::new(0) }; 6] }; HOOKS],
             draw_count: AtomicU32::new(0), draw_lost: AtomicU64::new(0),
             draws: [const { AtomicU32::new(0) }; DRAWS],
+            sw: Mutex::new(None),
         }
     }
 
@@ -446,7 +459,8 @@ impl Slot {
         let _ = self.failed.compare_exchange(0, reason as u32 + 1, Relaxed, Relaxed);
     }
 
-    fn owned(&self) -> bool {
+    #[cfg(test)]
+    fn legacy_owned(&self) -> bool {
         let me = thread_id();
         match self.owner.load(Relaxed) {
             owner if owner == me => true,
@@ -457,7 +471,8 @@ impl Slot {
 
     /// Clears the slot for a new construction of `cb`. The generation reads 0
     /// while it changes, so a concurrent reader refuses.
-    fn reset(&self, cb: u64, start: u64, end: u64) {
+    fn reset(&self, current: &mut Option<Arc<sw::Generation>>, cb: u64, start: u64, end: u64) {
+        if let Some(old) = current.take() { old.retire(); }
         self.generation.store(0, Release);
         self.cb.store(cb, Relaxed);
         self.owner.store(0, Relaxed);
@@ -488,6 +503,7 @@ impl Table {
 
     fn clear(&self) {
         for slot in self.slots.iter() {
+            if let Some(old) = slot.sw.lock().take() { old.retire(); }
             slot.generation.store(0, Relaxed);
             slot.cb.store(0, Relaxed);
         }
@@ -522,19 +538,31 @@ impl Table {
     }
 
     fn index_base(&self, base: u64, slot: usize) -> Result<(), ()> {
+        let epoch = EPOCH.load(Acquire);
+        if !ue::active(epoch) { return Err(()); }
         let home = Self::home(base >> 2, BY_BASE);
         for step in 0..PROBES {
             let entry = &self.by_base[(home + step) & (BY_BASE - 1)];
             let key = entry[0].load(Acquire);
             if key == base || (key == 0 && entry[0].compare_exchange(0, base, AcqRel, Relaxed).is_ok()) {
-                let previous = entry[1].swap(slot as u64 + 1, Release);
-                if previous != 0 && previous != slot as u64 + 1 {
+                let old = entry[1].load(Acquire);
+                let previous = old & !ue::COLLISION;
+                let next = slot as u64 + 1;
+                let mut collision = old & ue::COLLISION;
+                if previous != 0 && previous != next {
                     let other = &self.slots[previous as usize - 1];
-                    // Two live constructions over one storage: neither can be told apart.
                     if other.start.load(Relaxed) == base && other.cb.load(Relaxed) != 0 {
+                        if !ue::active(epoch) { return Err(()); }
+                        collision = ue::COLLISION;
                         other.fail(StampRefusal::UnmappedEntry);
                         self.slots[slot].fail(StampRefusal::UnmappedEntry);
                     }
+                }
+                if !ue::active(epoch) { return Err(()); }
+                // One publication attempt. A raced replacement leaves the base ambiguous.
+                if entry[1].compare_exchange(old, next | collision, AcqRel, Acquire).is_err() {
+                    if ue::active(epoch) { entry[1].fetch_or(ue::COLLISION, Release); }
+                    return Err(());
                 }
                 return Ok(());
             }
@@ -543,15 +571,22 @@ impl Table {
     }
 
     fn by_base(&self, base: u64) -> Result<&Slot, UnmappedEntry> {
+        if !ue::active(EPOCH.load(Acquire)) { return Err(UnmappedEntry::NoLiveSlot); }
         let home = Self::home(base >> 2, BY_BASE);
         for step in 0..PROBES {
             let entry = &self.by_base[(home + step) & (BY_BASE - 1)];
             match entry[0].load(Acquire) {
                 key if key == base => {
-                    let index = entry[1].load(Acquire);
+                    let indexed = entry[1].load(Acquire);
+                    let index = indexed & !ue::COLLISION;
                     let slot = &self.slots[index.checked_sub(1).ok_or(UnmappedEntry::NoLiveSlot)? as usize];
                     if slot.start.load(Relaxed) != base { return Err(UnmappedEntry::NoLiveSlot); }
                     if slot.generation.load(Acquire) == 0 { return Err(UnmappedEntry::ZeroGeneration); }
+                    if indexed & ue::COLLISION != 0 && matches!(StampRefusal::from_code(slot.failed.load(Relaxed)),
+                        None | Some(StampRefusal::UnmappedEntry))
+                    {
+                        return Err(UnmappedEntry::DuplicateBase);
+                    }
                     return Ok(slot);
                 }
                 0 => return Err(UnmappedEntry::NoLiveSlot),
@@ -566,10 +601,6 @@ static EPOCH: AtomicU64 = AtomicU64::new(0);
 static READY: AtomicBool = AtomicBool::new(false);
 static AUDIT: AtomicBool = AtomicBool::new(false);
 static DIAG: AtomicBool = AtomicBool::new(false);
-thread_local! {
-    /// The stamp's bits of this thread's last lookup, when only `shader_write_unknown` refused it (`diag_note`).
-    static DIAG_STAMP: Cell<Option<u8>> = const { Cell::new(None) };
-}
 static LOST: AtomicBool = AtomicBool::new(false);
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 static THREADS: AtomicU64 = AtomicU64::new(0);
@@ -641,14 +672,12 @@ const DRAW_TICKS: usize = 34;
 const DRAW_LOOKUPS: usize = 35;
 const REACH_LOOKUPS: usize = 36;
 const REACH_TICKS: usize = 37;
-const DIAG_EQUAL: usize = 38;
-const DIAG_DIFFER: usize = 39;
-const COMPUTE_BLIND_TICKS: usize = 40;
-const REACH_UNLISTED_QUEUE: usize = 41;
-const REACH_HOP_CAP: usize = 42;
-const WALK_REACH_LOOKUPS: usize = 43;
-const SHADER_WRITE_CHECK_LOOKUPS: usize = 44;
-const COUNTERS: usize = 45;
+const COMPUTE_BLIND_TICKS: usize = 38;
+const REACH_UNLISTED_QUEUE: usize = 39;
+const REACH_HOP_CAP: usize = 40;
+const WALK_REACH_LOOKUPS: usize = 41;
+const SHADER_WRITE_CHECK_LOOKUPS: usize = 42;
+const COUNTERS: usize = 43;
 
 #[derive(Clone, Copy)]
 enum UnmappedEntry { EmptySpan, SpanOverflow, NoLiveSlot, ZeroGeneration, DuplicateBase }
@@ -681,12 +710,17 @@ fn bump(counter: usize, by: u64) {
     COUNT[counter].fetch_add(by, Relaxed);
 }
 
-fn count_draw(result: Result<u8, StampRefusal>, member: impl FnOnce() -> (bool, Option<u8>)) {
+fn count_draw(epoch: u64, result: Result<u8, StampRefusal>, gates: sw::GatePasses,
+    member: impl FnOnce() -> (bool, Option<u8>), first_wall: impl FnOnce() -> bool,
+) {
+    if !sw::live(epoch) { return; }
+    sw::work(sw::Work::Counter, 1);
     match result {
         Ok(_) => bump(STAMPED, 1),
         Err(reason) => {
             UNSTAMPED[reason as usize].fetch_add(1, Relaxed);
             let (first, proven_family) = member();
+            if proven_family == Some(1) { sw::count_next_wall(epoch, gates, reason, first_wall); }
             let family = match proven_family { Some(1) => 0, Some(_) => 1, None => 2 };
             LOOKUP_REFUSALS[reason as usize][family * 2 + usize::from(!first)].fetch_add(1, Relaxed);
         }
@@ -741,8 +775,11 @@ pub(crate) fn epoch() -> u64 { EPOCH.load(Relaxed) }
 
 pub(in crate::gpu::native_pass) fn arm(epoch: u64, ready: bool) {
     EPOCH.store(0, Release);
+    if epoch == 0 { return; }
     let table = TABLE.get_or_init(Table::new);
     table.clear();
+    sw::reset_counts();
+    pw::reset_before_arm();
     for counter in COUNT.iter().chain(&UNSTAMPED).chain(&UNMAPPED)
         .chain(SHARED_WRITER.iter().flatten().flatten()).chain(LOOKUP_REFUSALS.iter().flatten())
     {
@@ -763,9 +800,12 @@ pub(in crate::gpu::native_pass) fn arm(epoch: u64, ready: bool) {
     // stamp off): each queue's submitted count at this point is a submission that may still be running, so it is
     // unlisted until the source proves it complete. Read after the epoch is stored: a submission numbered later
     // is applied, and listed there (`admit`). Cost: one read of each queue per arm.
-    for (queue, submitted) in queue_counts() {
+    let queues = queue_counts();
+    for &(queue, submitted) in &queues {
         if submitted != 0 { fold.note_unlisted(queue, submitted); }
     }
+    pw::publish_epoch(epoch, || queues);
+    ue::publish_epoch(epoch);
 }
 
 /// Each queue's newest submission sequence at this moment.
@@ -781,19 +821,9 @@ pub(in crate::gpu::native_pass) fn arm_audit(on: bool) {
     AUDIT.store(on, Relaxed);
 }
 
-/// `clip_stamp_diag` (needs `clip_stamp`): counts the stamp's value against the old core's for the draws that
-/// `shader_write_unknown` alone refused. Unscored: it feeds no field, no admission and no other row, and is
-/// counted after the lookup and its timers (`at_counted`, `diag_note`).
+/// `clip_stamp_diag` (needs `clip_stamp`): retain the existing unscored row for report readers.
 pub(in crate::gpu::native_pass) fn arm_diag(on: bool) {
     DIAG.store(on, Relaxed);
-}
-
-/// The diagnostic's comparison for the lookup this thread made last, when `shader_write_unknown` alone refused
-/// it. `old` reads the old core's 0x204 word, and only then.
-pub(in crate::gpu) fn diag_note(old: impl FnOnce() -> u32) {
-    if !DIAG.load(Relaxed) { return; }
-    let Some(stamp) = DIAG_STAMP.take() else { return; };
-    bump(if stamp == ((old() >> 26) & 3) as u8 { DIAG_EQUAL } else { DIAG_DIFFER }, 1);
 }
 
 pub(in crate::gpu) fn stop() {
@@ -823,30 +853,43 @@ fn receipts_in_use() -> u64 {
 // Producer side: construct, grow, emit, hook. No locks.
 
 pub(crate) fn construct(epoch: u64, cb: u64, begin: u64, end: u64) {
-    if epoch != EPOCH.load(Relaxed) { return; }
+    if !sw::live(epoch) { return; }
     let Some(table) = TABLE.get() else { return; };
     bump(CONSTRUCTS, 1);
-    // An earlier use of this address ends here, even if the new one is malformed.
-    if let Some(old) = table.probe(cb) { table.slots[old].fail(StampRefusal::Grown); }
-    if cb == 0 || begin == 0 || begin & 3 != 0 || end <= begin || end - begin > 1 << 30 {
-        if let Some(old) = table.probe(cb) { table.slots[old].reset(0, 0, 0); }
-        return;
-    }
+    let valid = cb != 0 && begin != 0 && begin & 3 == 0 && end > begin && end - begin <= 1 << 30;
+    if cb == 0 || (!valid && table.probe(cb).is_none()) { return; }
     let Ok(index) = table.claim(cb) else {
         bump(TABLE_FULL, 1);
         return;
     };
     let slot = &table.slots[index];
-    slot.reset(cb, begin, end);
+    let Some(mut current) = slot.sw.try_lock() else {
+        sw::unknown_writes(epoch);
+        return;
+    };
+    if !sw::live(epoch) { return; }
+    if !valid {
+        slot.reset(&mut current, 0, 0, 0);
+        return;
+    }
+    slot.reset(&mut current, cb, begin, end);
     if table.index_base(begin, index).is_err() { slot.fail(StampRefusal::TableFull); }
-    slot.generation.store(GENERATION.fetch_add(1, Relaxed) + 1, Release);
+    let id = GENERATION.fetch_add(1, Relaxed) + 1;
+    *current = Some(Arc::new(sw::Generation::new(sw::Construction { epoch, cb, id, begin, end })));
+    sw::publish_lifecycle(epoch, cb, id, begin..end);
+    slot.generation.store(id, Release);
 }
 
 /// The command buffer changed its storage (grow callback): its words moved.
 pub(crate) fn invalidate(epoch: u64, cb: u64) {
-    if epoch != EPOCH.load(Relaxed) { return; }
+    if !sw::live(epoch) { return; }
     let Some(table) = TABLE.get() else { return; };
-    if let Some(index) = table.probe(cb) { table.slots[index].fail(StampRefusal::Grown); }
+    if let Some(index) = table.probe(cb) {
+        let slot = &table.slots[index];
+        if let Ok(record) = sw::record(slot, epoch) { record.retire(); }
+        slot.fail(StampRefusal::Grown);
+        sw::publish_lifecycle(epoch, cb, 0, 0..0);
+    }
 }
 
 fn find(table: &'static Table, cb: u64) -> Option<&'static Slot> {
@@ -895,14 +938,35 @@ fn words_hash(address: u64, words: &[u32]) -> u64 {
     sum
 }
 
-/// One HLE packet written at `p` in `cb`. Extends the buffer's coverage run (and the run's hash)
-/// and keeps a receipt when the packet can touch the clip register.
-pub(crate) fn emit(epoch: u64, cb: u64, p: u64, dw: &[u32]) {
-    if epoch != EPOCH.load(Relaxed) || dw.is_empty() { return; }
+/// Pins the construction before the title can reserve or copy command words.
+pub(crate) fn begin_emit(epoch: u64, cb: u64) -> Option<sw::Emit> {
+    if !sw::live(epoch) { return None; }
+    if sw::legacy() { return None; }
+    let slot = find(TABLE.get()?, cb)?;
+    sw::Emit::begin(slot, epoch, cb)
+}
+
+pub(crate) fn finish_emit(pin: Option<sw::Emit>, epoch: u64, cb: u64, p: u64, dw: &[u32]) {
+    if !sw::live(epoch) || dw.is_empty() { return; }
+    #[cfg(test)]
+    if sw::legacy() { legacy_emit(epoch, cb, p, dw); }
+    #[cfg(not(test))]
+    let _ = cb;
+    if let Some(pin) = pin { pin.publish(p, dw); }
+}
+
+#[cfg(test)]
+fn emit(epoch: u64, cb: u64, p: u64, dw: &[u32]) {
+    finish_emit(begin_emit(epoch, cb), epoch, cb, p, dw);
+}
+
+#[cfg(test)]
+fn legacy_emit(epoch: u64, cb: u64, p: u64, dw: &[u32]) {
+    if !sw::live(epoch) || dw.is_empty() { return; }
     let Some(table) = TABLE.get() else { return; };
     let Some(slot) = find(table, cb) else { return; };
     if slot.failed.load(Relaxed) != 0 { return; }
-    if !slot.owned() {
+    if !slot.legacy_owned() {
         slot.fail(StampRefusal::SharedWriter);
         note_shared_writer(Some(dw[0]));
         return;
@@ -965,9 +1029,10 @@ fn dword(bytes: &[u8], at: usize) -> u32 { u32::from_le_bytes(bytes[at..at + 4].
 /// before it appends that pair to the open block: the receipt names the block,
 /// the pair index and the word.
 pub(in crate::gpu::native_pass) fn hook(epoch: u64, _site: u64, encoder: u64) {
-    if epoch == 0 || epoch != EPOCH.load(Relaxed) { return; }
+    if !sw::live(epoch) { return; }
     let Some(table) = TABLE.get() else { return; };
     bump(HOOKS_SEEN, 1);
+    sw::work(sw::Work::Copy, 8);
     let map_gen = MAP_GEN.load(Acquire);
     let Some(cb) = checked::<8>(encoder, map_gen).map(u64::from_le_bytes) else {
         // Without the command buffer there is no slot to refuse: the window is lost.
@@ -976,12 +1041,22 @@ pub(in crate::gpu::native_pass) fn hook(epoch: u64, _site: u64, encoder: u64) {
     };
     let Some(slot) = find(table, cb) else { return; };
     if slot.failed.load(Relaxed) != 0 { return; }
-    if !slot.owned() {
+    #[cfg(test)]
+    if sw::legacy() && !slot.legacy_owned() {
         slot.fail(StampRefusal::SharedWriter);
         note_shared_writer(None);
         return;
     }
+    let pin = if sw::legacy() { None } else {
+        let Some(pin) = sw::Emit::begin(slot, epoch, cb) else { return; };
+        if checked::<8>(encoder, map_gen).map(u64::from_le_bytes) != Some(cb) {
+            pin.fail(StampRefusal::HookCapture);
+            return;
+        }
+        Some(pin)
+    };
     let capture = (|| {
+        sw::work(sw::Work::Copy, 4 + 8 + 32 + 0x38 + 8);
         let word = checked::<4>(encoder.checked_add(0xfc)?, map_gen).map(u32::from_le_bytes)?;
         let data_cb = checked::<8>(cb.checked_add(0x200)?, map_gen).map(u64::from_le_bytes)?;
         let data = checked::<32>(data_cb, map_gen)?;
@@ -999,9 +1074,14 @@ pub(in crate::gpu::native_pass) fn hook(epoch: u64, _site: u64, encoder: u64) {
         Some([block, pairs, u64::from(pair) | u64::from(word) << 32, data_cb, data_begin, data_end])
     })();
     let Some(receipt) = capture else {
-        slot.fail(StampRefusal::HookCapture);
+        if let Some(pin) = pin { pin.fail(StampRefusal::HookCapture); }
+        else { slot.fail(StampRefusal::HookCapture); }
         return;
     };
+    if let Some(pin) = pin {
+        sw::await_hook_completion(pin, _site, encoder, receipt, map_gen);
+        return;
+    }
     let at = slot.hook_count.load(Relaxed) as usize;
     if at == HOOKS {
         slot.fail(StampRefusal::ReceiptOverflow);
@@ -1189,6 +1269,7 @@ pub(in crate::gpu) struct Region {
     through_done: AtomicU64,
     blocks_done: AtomicU32,
     children_done: AtomicU32,
+    sw: Option<sw::RegionProof>,
 }
 
 impl Region {
@@ -1202,6 +1283,7 @@ impl Region {
             base, end, first: sums.first, sums: sums.sums.into(), blocks: parts.blocks.into(), children: parts.children.into(),
             draws: parts.draws.into(), draws_lost: parts.draws_lost, any_draws,
             chunks_done: AtomicU32::new(0), through_done: AtomicU64::new(0), blocks_done: AtomicU32::new(0), children_done: AtomicU32::new(0),
+            sw: None,
         }
     }
 
@@ -1225,18 +1307,20 @@ impl Region {
     /// Names the part of this region covered by a walk and the draws of its calls in that span.
     fn visit_walk_draws(
         &self, span: &Range<u64>, site: Option<reach::DrawKey>,
+        charge: &mut dyn FnMut() -> bool,
         f: &mut dyn FnMut(Option<reach::DrawKey>) -> bool,
     ) -> bool {
+        if !charge() { return false; }
         if !self.any_draws { return true; }
         if self.draws_lost.is_some_and(|from| from < span.end) && !f(None) { return false; }
         let first = self.draws.partition_point(|&at| at < span.start);
         for (offset, &at) in self.draws[first..].iter().take_while(|&&at| at < span.end).enumerate() {
-            if !f(site.map(|site| site.at(at, first + offset))) { return false; }
+            if !charge() || !f(site.map(|site| site.at(at, first + offset))) { return false; }
         }
         let first = self.children.partition_point(|&(at, _)| at < span.start);
         for (at, child) in self.children[first..].iter().take_while(|child| child.0 < span.end) {
             let inner = site.and_then(|site| site.child(*at));
-            if !child.visit_walk_draws(&(child.base..child.end), inner, f) { return false; }
+            if !child.visit_walk_draws(&(child.base..child.end), inner, charge, f) { return false; }
         }
         true
     }
@@ -1483,7 +1567,12 @@ impl Fold {
             None => list.push((queue, sequence)),
         }
         self.unlisted = Some(list.into());
-        *LIVE_UNLISTED.write() = self.unlisted.clone();
+        if let Some(mut live) = LIVE_UNLISTED.try_write() {
+            *live = self.unlisted.clone();
+        } else {
+            sw::unknown_writes(EPOCH.load(Acquire));
+            self.unknown = true;
+        }
     }
 
     fn lose(&mut self, reason: StampRefusal) {
@@ -1530,6 +1619,7 @@ pub(in crate::gpu) struct Prepared {
     /// A compute queue's submission: its packets are never folded, only their memory writes are kept.
     compute: bool,
     queue: u32,
+    sw: Option<(sw::Budget, Option<StampRefusal>)>,
 }
 
 struct EntryResult {
@@ -1590,10 +1680,23 @@ struct HookReceipt {
 
 pub(in crate::gpu) fn prepare(queue: u32, buffers: &[(u64, u32)]) -> Prepared {
     let epoch = EPOCH.load(Relaxed);
-    let none = Prepared { epoch: 0, entries: Vec::new(), compute: false, queue };
+    let none = Prepared { epoch: 0, entries: Vec::new(), compute: false, queue, sw: None };
     if epoch == 0 { return none; }
     let Some(table) = TABLE.get() else { return none; };
     let start = flightrec::now();
+    if !sw::legacy() {
+        let compute = queue != crate::gpu::GFX;
+        let (entries, budget, suffix) = sw::prepare_bounded(table, queue, buffers, epoch);
+        if sw::live(epoch) {
+            if compute {
+                bump(COMPUTE_ENTRIES, entries.len() as u64);
+                bump(COMPUTE_BLIND_TICKS, flightrec::now().saturating_sub(start));
+            } else {
+                bump(PREPARE_TICKS, flightrec::now().saturating_sub(start));
+            }
+        }
+        return Prepared { epoch, entries, compute, queue, sw: Some((budget, suffix)) };
+    }
     if queue != crate::gpu::GFX {
         // A compute queue's packets are never folded. They still write memory, and a later graphics entry
         // may have read what they write: the headers are walked for the write targets only.
@@ -1605,7 +1708,7 @@ pub(in crate::gpu) fn prepare(queue: u32, buffers: &[(u64, u32)]) -> Prepared {
         });
         bump(COMPUTE_ENTRIES, buffers.len() as u64);
         bump(COMPUTE_BLIND_TICKS, flightrec::now().saturating_sub(start));
-        return Prepared { epoch, entries, compute: true, queue };
+        return Prepared { epoch, entries, compute: true, queue, sw: None };
     }
     let entries = SCRATCH.with(|scratch| {
         let mut scratch = scratch.borrow_mut();
@@ -1625,7 +1728,7 @@ pub(in crate::gpu) fn prepare(queue: u32, buffers: &[(u64, u32)]) -> Prepared {
     bump(ENTRIES, buffers.len() as u64);
     bump(ENTRIES_REFUSED, entries.iter().filter(|entry| entry.outcome.is_err()).count() as u64);
     bump(PREPARE_TICKS, flightrec::now().saturating_sub(start));
-    Prepared { epoch, entries, compute: false, queue }
+    Prepared { epoch, entries, compute: false, queue, sw: None }
 }
 
 fn refuse(map_gen: u64, reason: StampRefusal) -> EntryResult {
@@ -1730,21 +1833,23 @@ fn follow_writes(
 }
 
 fn prepare_entry(table: &'static Table, base: u64, words: u32, scratch: &mut Scratch) -> EntryResult {
+    let epoch = EPOCH.load(Acquire);
+    if !ue::active(epoch) { return refuse(0, StampRefusal::Unapplied); }
     let first_gen = MAP_GEN.load(Acquire);
     if !READY.load(Relaxed) { return refuse(first_gen, StampRefusal::Image); }
     if LOST.load(Relaxed) { return refuse(first_gen, StampRefusal::HookLost); }
     let Some(end) = base.checked_add(u64::from(words) * 4).filter(|&end| words != 0 && end > base) else {
         let cause = if words == 0 { UnmappedEntry::EmptySpan } else { UnmappedEntry::SpanOverflow };
-        return refuse_unmapped(first_gen, cause);
+        return refuse_unmapped(epoch, first_gen, cause);
     };
     let slot = match table.by_base(base) {
         Ok(slot) => slot,
-        Err(cause) => return refuse_unmapped(first_gen, cause),
+        Err(cause) => return refuse_unmapped(epoch, first_gen, cause),
     };
     let generation = slot.generation.load(Acquire);
-    if generation == 0 { return refuse_unmapped(first_gen, UnmappedEntry::ZeroGeneration); }
+    if generation == 0 { return refuse_unmapped(epoch, first_gen, UnmappedEntry::ZeroGeneration); }
     if let Some(reason) = StampRefusal::from_code(slot.failed.load(Relaxed)) {
-        if reason == StampRefusal::UnmappedEntry { return refuse_unmapped(first_gen, UnmappedEntry::DuplicateBase); }
+        if reason == StampRefusal::UnmappedEntry { return refuse_unmapped(epoch, first_gen, UnmappedEntry::DuplicateBase); }
         return refuse(first_gen, reason);
     }
     if slot.submitted.compare_exchange(0, generation, Relaxed, Relaxed).is_err() {
@@ -1763,8 +1868,8 @@ fn prepare_entry(table: &'static Table, base: u64, words: u32, scratch: &mut Scr
     unreachable!("the last attempt returns")
 }
 
-fn refuse_unmapped(map_gen: u64, cause: UnmappedEntry) -> EntryResult {
-    UNMAPPED[cause as usize].fetch_add(1, Relaxed);
+fn refuse_unmapped(epoch: u64, map_gen: u64, cause: UnmappedEntry) -> EntryResult {
+    if ue::active(epoch) { UNMAPPED[cause as usize].fetch_add(1, Relaxed); }
     refuse(map_gen, StampRefusal::UnmappedEntry)
 }
 
@@ -1894,6 +1999,7 @@ fn verify_runs(
 fn fold_entry(
     slot: &Slot, generation: u64, base: u64, end: u64, map_gen: u64, scratch: &mut Scratch, full: bool, count: bool,
 ) -> Folded {
+    if !sw::legacy() { return sw::fold_entry(slot, generation, base, end, map_gen); }
     if end > slot.end.load(Relaxed) { return Err(StampRefusal::Grown); }
     let cb = slot.cb.load(Relaxed);
     let header = checked::<24>(cb, map_gen).ok_or_else(|| {
@@ -2085,7 +2191,7 @@ fn walk_gap(start: u64, words: &[u32], forms: &mut Vec<Form>, packets: &mut u64)
 }
 
 /// The memory a packet writes, as wide as the packet can make it. An empty range: the packet writes none
-/// (a RELEASE_MEM without data). None: the words do not say (the packet is cut short).
+/// (a RELEASE_MEM without data). None: the write range cannot be determined or represented.
 fn memory_target(form: &Form) -> Option<Range<u64>> {
     let word = |index: usize| (index < form.len).then(|| form.head[index]);
     let payload = ((form.head[0] >> 16) & 0x3fff) as u64 + 1;
@@ -2093,17 +2199,30 @@ fn memory_target(form: &Form) -> Option<Range<u64>> {
     let ((low, high), bytes) = match code {
         code if code == op::WRITE_DATA => {
             if payload < 3 { return None; }
-            ((word(2)?, word(3)?), (payload - 3).max(1) * 4)
+            ((word(2)?, word(3)?), (payload - 3) * 4)
         }
         code if code == op::COPY_DATA => ((word(4)?, word(5)?), 8),
-        code if code == op::DMA_DATA => ((word(4)?, word(5)?), u64::from(word(6)? & 0x03ff_ffff)),
+        code if code == op::DMA_DATA => {
+            let control = word(6)?;
+            let mut bytes = u64::from(control & 0x03ff_ffff);
+            if (1..4).contains(&bytes) {
+                // The CP stores a dword for a fixed-destination immediate fill or a register/GDS source.
+                let stores_dword = match (word(1)? >> 29) & 3 {
+                    2 => control & (1 << 29) != 0,
+                    0 | 3 => control & (1 << 26) != 0,
+                    _ => true,
+                };
+                if stores_dword { bytes = 4; }
+            }
+            ((word(4)?, word(5)?), bytes)
+        }
         // data_sel (bits 29..31 of the control word): 0 none, 1..=4 a label, timestamp or counter, 5 GDS
         // data to memory (the data low word's bits 16..31 are the dword count, as `release_mem` in
         // agc_cmd.rs emits it). 6 and 7 are not named: the words do not say.
         code if code == op::RELEASE_MEM => match word(2)? >> 29 {
             0 => return Some(0..0),
-            1..=4 => ((word(3)?, word(4)?), 8),
-            5 => ((word(3)?, word(4)?), u64::from(word(5)? >> 16).max(1) * 4),
+            1..=4 => ((word(3)? & !3, word(4)?), 8),
+            5 => ((word(3)? & !3, word(4)?), u64::from(word(5)? >> 16).max(1) * 4),
             _ => return None,
         },
         // Event words, then the address: the largest dump an event makes is 16 render backends of 16 bytes.
@@ -2118,8 +2237,10 @@ fn memory_target(form: &Form) -> Option<Range<u64>> {
         }
         _ => return None,
     };
-    let start = u64::from(low & !3) | u64::from(high) << 32;
-    Some(start..start.saturating_add(bytes))
+    if bytes == 0 { return Some(0..0); }
+    let destination = u64::from(low) | u64::from(high) << 32;
+    let end = destination.checked_add(bytes)?.checked_next_multiple_of(4)?;
+    Some((destination & !3)..end)
 }
 
 /// What one folded region (an entry's own words, or an indirect buffer's) did.
@@ -2422,6 +2543,7 @@ fn admit(fold: &mut Fold, sequence: u64, prepared: &Prepared) -> Admission {
 }
 
 fn fold_entries(fold: &mut Fold, sequence: u64, prepared: &Prepared) -> Vec<Resolved> {
+    if !ue::active(prepared.epoch) { return Vec::new(); }
     if let Some(last) = fold.last && last.checked_add(1) != Some(sequence) {
         fold.lose(StampRefusal::SequenceGap);
         // The submissions in between were enqueued and never applied (replay's `enqueue` does that): their draws
@@ -2458,7 +2580,14 @@ fn fold_entries(fold: &mut Fold, sequence: u64, prepared: &Prepared) -> Vec<Reso
             }
             Err(reason) => {
                 // The refused entry still runs: its writes count from here, or are unknown.
-                if keep_shadow(fold, entry.shadow.as_ref()) { fold.note_unlisted(crate::gpu::GFX, sequence); }
+                if *reason == StampRefusal::UnmappedEntry && prepared.sw.is_some() {
+                    ue::record_unproved_writes(prepared.epoch);
+                }
+                let shadow = if *reason == StampRefusal::UnmappedEntry && prepared.sw.is_none() {
+                    // The legacy caller has no execution-content lease for this scan.
+                    ue::unmapped_shadow(prepared.epoch)
+                } else { entry.shadow.as_ref() };
+                if keep_shadow(fold, shadow) { fold.note_unlisted(crate::gpu::GFX, sequence); }
                 fold.lose(*reason);
                 None
             }
@@ -2532,7 +2661,20 @@ fn walk_stamp(resolved: &Resolved, span: &Range<u64>, facts: Option<reach::Pinne
 /// Folds one accepted submission and hands each sealed walk its stamp.
 pub(in crate::gpu) fn apply(sequence: u64, prepared: &Prepared, batch: &crate::gpu::native_pass::packet::Batch) {
     // Stamp off: one relaxed load. (A submission prepared with it off but applied with it on is `admit`'s.)
-    if EPOCH.load(Relaxed) == 0 { return; }
+    let epoch = EPOCH.load(Acquire);
+    if epoch == 0 { return; }
+    if !sw::legacy() && prepared.epoch != epoch {
+        sw::unknown_writes(epoch);
+        return;
+    }
+    if let Some((budget, suffix)) = prepared.sw {
+        sw::apply_bounded(sequence, prepared, batch, budget, suffix);
+        return;
+    }
+    if !sw::legacy() {
+        sw::unknown_writes(EPOCH.load(Acquire));
+        return;
+    }
     let lock_start = flightrec::now();
     let mut fold = FOLD.lock();
     match admit(&mut fold, sequence, prepared) {
@@ -2552,10 +2694,7 @@ pub(in crate::gpu) fn apply(sequence: u64, prepared: &Prepared, batch: &crate::g
     batch.for_each_walk(|ordinal, span, cell| {
         if let Some(resolved) = resolved.get(ordinal as usize) {
             let stamp = walk_stamp(resolved, &span, facts.clone());
-            if keyseam::armed() {
-                stamp.walk_draw_keys(&mut |member, key| keyseam::reserve(ordinal, member, key));
-            }
-            cell.set(stamp);
+            let _ = cell.publish(ordinal, stamp, &mut || true);
         }
     });
     bump(LOCK_TICKS, flightrec::now().saturating_sub(lock_start));
@@ -2590,13 +2729,25 @@ pub(in crate::gpu) struct WalkStamp {
 }
 
 impl WalkStamp {
+    /// SW publishes a lease-backed region only after matching UE's ordered predecessor.
+    /// Call after validating the lease and clearing the draw's wait veto.
+    fn passed_gates(&self, draw: u64) -> sw::GatePasses {
+        let bound = self.span.contains(&draw) && self.stream.as_ref()
+            .and_then(|stream| stream.region.sw.as_ref()).is_some_and(sw::RegionProof::has_binding);
+        sw::GatePasses { sw: bound, ue: bound, pw: true }
+    }
+
     /// The canonical keys of the draws in this walk's span, in the order used by `visit_draws`.
     /// The visitor gets a zero-based member index and `None` where the execution cannot be named.
     /// Returns false if the visitor stopped.
     pub(in crate::gpu) fn walk_draw_keys(&self, f: &mut dyn FnMut(u32, Option<reach::DrawKey>) -> bool) -> bool {
+        self.visit_draw_keys(&mut || true, f)
+    }
+
+    fn visit_draw_keys(&self, charge: &mut dyn FnMut() -> bool, f: &mut dyn FnMut(u32, Option<reach::DrawKey>) -> bool) -> bool {
         let Some(stream) = &self.stream else { return f(0, None); };
         let mut member = 0;
-        stream.region.visit_walk_draws(&self.span, Some(stream.site()), &mut |key| {
+        stream.region.visit_walk_draws(&self.span, Some(stream.site()), charge, &mut |key| {
             let keep_going = f(member, key);
             member += 1;
             keep_going
@@ -2750,15 +2901,37 @@ impl StampCell {
         keyseam::note_cell_set();
     }
 
+    fn publish(&self, ordinal: u32, stamp: WalkStamp, charge_visit: &mut dyn FnMut() -> bool) -> bool {
+        let mut exhausted = false;
+        if keyseam::armed() {
+            stamp.visit_draw_keys(&mut || {
+                exhausted = !charge_visit();
+                !exhausted
+            }, &mut |member, key| keyseam::reserve(ordinal, member, key));
+        }
+        if exhausted {
+            self.set(sw::refusal_walk(stamp.span, StampRefusal::SwSubmitBudget));
+        } else {
+            self.set(stamp);
+        }
+        !exhausted
+    }
+
     fn verdict(&self, state: u8) -> Result<(), StampRefusal> {
         match state.checked_sub(FAILED) {
             Some(index) => Err(StampRefusal::from_code(u32::from(index) + 1).unwrap_or(StampRefusal::PairChangedAtUse)),
-            None => Ok(()),
+            None => self.walk.get().map_or(Ok(()), |walk| sw::check_walk(walk)),
         }
     }
 
     fn fail(&self, reason: StampRefusal) {
         self.checked.store(FAILED + reason as u8, Release);
+    }
+
+    fn claim_next_wall(&self, draw: u64) -> bool {
+        let Some(region) = self.walk.get().and_then(|walk| walk.stream.as_ref()).map(|stream| &stream.region) else { return false; };
+        let Some(proof) = region.sw.as_ref() else { return false; };
+        region.draws.binary_search(&draw).is_ok_and(|index| proof.claim_next_wall(index))
     }
 
     /// The whole-walk recheck of every pair block this walk's stamp rests on or read inside the walk
@@ -2768,13 +2941,13 @@ impl StampCell {
     /// first draw and before a later table or word of the same walk is seen at the later draw. Safe to call
     /// often; the answer is cached.
     pub(in crate::gpu) fn recheck(&self) -> bool {
+        if EPOCH.load(Acquire) == 0 { return self.walk.get().is_none(); }
         self.checked_once().is_ok()
     }
 
     fn checked_once(&self) -> Result<(), StampRefusal> {
         match self.checked.load(Acquire) {
-            CHECKED_OK => return Ok(()),
-            state if state >= FAILED => return self.verdict(state),
+            state if state >= CHECKED_OK => return self.verdict(state),
             _ => {}
         }
         let Some(walk) = self.walk.get() else { return Ok(()); };
@@ -2792,6 +2965,7 @@ impl StampCell {
     /// (the native path takes the answer as proof, so a word or table that changed after a draw must show).
     /// A change sticks.
     pub(in crate::gpu) fn recheck_now(&self) -> Result<(), StampRefusal> {
+        if EPOCH.load(Acquire) == 0 { return Err(StampRefusal::Unapplied); }
         let Some(walk) = self.walk.get() else { return Ok(()); };
         let start = flightrec::now();
         let result = walk.verify().and_then(|()| walk.fresh());
@@ -2806,18 +2980,26 @@ impl StampCell {
     }
 
     fn lookup<const COUNTED: bool>(&self, draw: u64, worker: bool, past: Past) -> Result<u8, StampRefusal> {
+        self.lookup_with_gates::<COUNTED>(EPOCH.load(Acquire), draw, worker, past, &mut sw::GatePasses::default())
+    }
+
+    fn lookup_with_gates<const COUNTED: bool>(&self, epoch: u64, draw: u64, worker: bool, past: Past,
+        gates: &mut sw::GatePasses,
+    ) -> Result<u8, StampRefusal> {
+        if !sw::live(epoch) { return Err(StampRefusal::Unapplied); }
         let Some(walk) = self.walk.get() else { return Err(StampRefusal::Unapplied); };
-        // The command processor is past a label wait (or held): the console may not have run, or even been
-        // handed, the compute work its label orders before this draw, so neither the stream nor the lists name
-        // everything that ran before. Not sticky: the same draw looked up in order stamps.
+        // A recording flag or its inherited queue dependency can veto this draw.
+        // The protected pre-issue callback is the only place that can discharge a dependency.
         if let Some(reason) = past.refusal() { return Err(reason); }
         self.verdict(self.checked.load(Acquire))?;
+        if COUNTED { *gates = walk.passed_gates(draw); }
         let value = walk.value_at(draw);
         if let Val::Word(_, _, ordinal) = value { walk.reread(*ordinal, draw, worker)?; }
         match value {
             Val::Word(word, _, _) if word & BIT22 != 0 => Err(StampRefusal::Bit22),
             Val::Word(word, _, _) => {
                 walk.reach::<COUNTED>(draw)?;
+                check_writes_at_use(epoch)?;
                 Ok(((word >> 26) & 3) as u8)
             }
             Val::Default => Err(StampRefusal::Default),
@@ -2828,8 +3010,12 @@ impl StampCell {
     /// `at` for a use that credits, after `recheck_now` read everything fresh: it reads only. The cursors the
     /// draws of the main command processor depend on do not move.
     fn credit_at(&self, draw: u64) -> Result<u8, StampRefusal> {
+        let epoch = EPOCH.load(Acquire);
+        if epoch == 0 { return Err(StampRefusal::Unapplied); }
         let Some(walk) = self.walk.get() else { return Err(StampRefusal::Unapplied); };
         self.verdict(self.checked.load(Acquire))?;
+        // Final credit: every pass the walk rests on must be committed, and none withdrawn, right now.
+        sw::check_credit(walk)?;
         if let Some(stream) = &walk.stream {
             let failed = stream.failed.load(Acquire);
             if failed != u64::MAX && failed >> 8 <= draw {
@@ -2840,6 +3026,7 @@ impl StampCell {
             Val::Word(word, _, _) if word & BIT22 != 0 => Err(StampRefusal::Bit22),
             Val::Word(word, _, _) => {
                 walk.reach::<false>(draw)?;
+                check_writes_at_use(epoch)?;
                 Ok(((word >> 26) & 3) as u8)
             }
             Val::Default => Err(StampRefusal::Default),
@@ -2851,33 +3038,36 @@ impl StampCell {
     pub(in crate::gpu) fn at_member_counted(
         &self, draw: u64, worker: bool, past: Past, member: impl FnOnce() -> (bool, Option<u8>),
     ) -> Result<u8, StampRefusal> {
-        let result = self.lookup::<true>(draw, worker, past);
-        count_draw(result, member);
-        if DIAG.load(Relaxed) {
-            let stamp = match (result, self.walk.get().map(|walk| walk.value_at(draw))) {
-                (Err(StampRefusal::ShaderWriteUnknown), Some(Val::Word(word, _, _))) => Some(((word >> 26) & 3) as u8),
-                _ => None,
-            };
-            DIAG_STAMP.set(stamp);
-        }
+        let epoch = EPOCH.load(Acquire);
+        let mut gates = sw::GatePasses::default();
+        let result = self.lookup_with_gates::<true>(epoch, draw, worker, past, &mut gates);
+        count_draw(epoch, result, gates, member, || self.claim_next_wall(draw));
         result
     }
 
-    /// Whether a stamp, where one was taken, lets the native pass take the walk. A walk
-    /// without a stamp (the stamp is off) is not held back.
-    pub(in crate::gpu) fn admits(&self) -> bool {
-        self.walk.get().is_none() || self.native_ok()
+    /// An absent verdict means this execution began off. Required executions carry a verdict even when unapplied.
+    pub(in crate::gpu) fn admits(&self, verdict: Option<Result<u8, StampRefusal>>) -> bool {
+        (verdict.is_none() && self.walk.get().is_none()) || self.native_ok(verdict)
     }
 
-    /// Whether the native pass could take the walk on this stamp: every draw
-    /// stamps the bits it assumes, and no draw of its entry failed a recheck.
-    pub(in crate::gpu) fn native_ok(&self) -> bool {
+    /// The draw must have stamped the assumed bits if a lookup ran. The whole walk still needs the same
+    /// bits throughout and no failed recheck of its entry.
+    pub(in crate::gpu) fn native_ok(&self, verdict: Option<Result<u8, StampRefusal>>) -> bool {
+        if verdict != Some(Ok(NATIVE_BITS)) { return false; }
+        let epoch = EPOCH.load(Acquire);
+        if check_writes_at_use(epoch).is_err() { return false; }
         let Some(walk) = self.walk.get() else { return false; };
         let failed = walk.stream.as_ref().is_some_and(|stream| stream.failed.load(Acquire) >> 8 < walk.span.end);
         !failed && self.recheck() && std::iter::once(&walk.start).chain(walk.effects.iter().map(|(_, value)| value)).all(|value| {
             matches!(value, Val::Word(word, _, _) if word & BIT22 == 0 && ((word >> 26) & 3) as u8 == NATIVE_BITS)
-        })
+        }) && check_writes_at_use(epoch).is_ok()
     }
+}
+
+fn check_writes_at_use(epoch: u64) -> Result<(), StampRefusal> {
+    if !sw::live(epoch) { return Err(StampRefusal::Unapplied); }
+    if sw::writes_unknown(epoch) || pw::unknown_writes(epoch) { return Err(StampRefusal::WritesUnknown); }
+    Ok(())
 }
 
 /// The bits every draw of a walk shares, or the reason it has none.
@@ -2901,7 +3091,7 @@ pub(in crate::gpu::native_pass) fn render(out: &mut String, label: &str, view: O
     let count = |index: usize| COUNT[index].load(Relaxed);
     let view = view.map_or_else(|| "unavailable".into(), |view| view.to_string());
     let _ = write!(out, "NPASS CLIP_STAMP label={label} view={view} mode=hash stamped={}", count(STAMPED));
-    for &reason in StampRefusal::ALL {
+    for &reason in &StampRefusal::ALL[..StampRefusal::SwSecondaryClipWrite as usize] {
         let draws = UNSTAMPED[reason as usize].load(Relaxed);
         if reason == StampRefusal::Default {
             let _ = write!(out, " default={draws}");
@@ -2916,7 +3106,8 @@ pub(in crate::gpu::native_pass) fn render(out: &mut String, label: &str, view: O
         count(COMPUTE_ENTRIES), count(BLIND_ENTRIES), count(BLIND_UNKNOWN), count(GOVERNING_WORDS),
         count(CHAIN_FOLLOWED), count(CHAIN_WORDS), count(DRAW_LOOKUPS), count(DRAW_CHECKS), count(DRAW_WORDS), count(DRAW_BLOCKS),
         count(REACH_LOOKUPS));
-    let hz = flightrec::frequency_hz().max(1) as f64;
+    let clock_hz = flightrec::frequency_hz().max(1);
+    let hz = clock_hz as f64;
     let prepare = count(PREPARE_TICKS);
     let compute_blind = count(COMPUTE_BLIND_TICKS);
     let gfx_shadow = count(GFX_SHADOW_TICKS);
@@ -2939,14 +3130,13 @@ pub(in crate::gpu::native_pass) fn render(out: &mut String, label: &str, view: O
     }
     let _ = write!(out, " reach_unlisted_queue={} reach_hop_cap={}",
         count(REACH_UNLISTED_QUEUE), count(REACH_HOP_CAP));
-    render_why(out);
+    render_why(out, epoch, clock_hz);
     if DIAG.load(Relaxed) {
-        let _ = writeln!(out, "NPASS CLIP_STAMP_DIAG label={label} not proven, credits nothing; refused_only_by=shader_write_unknown equal={} differ={}",
-            count(DIAG_EQUAL), count(DIAG_DIFFER));
+        let _ = writeln!(out, "NPASS CLIP_STAMP_DIAG label={label} not proven, credits nothing; refused_only_by=shader_write_unknown equal=0 differ=0");
     }
 }
 
-fn render_why(out: &mut String) {
+fn render_why(out: &mut String, epoch: u64, hz: u64) {
     let _ = write!(out, " walk_reach_lookups={} shader_write_check_lookups={}",
         COUNT[WALK_REACH_LOOKUPS].load(Relaxed), COUNT[SHADER_WRITE_CHECK_LOOKUPS].load(Relaxed));
     for (name, count) in UNMAPPED_NAMES.into_iter().zip(&UNMAPPED) {
@@ -2962,13 +3152,14 @@ fn render_why(out: &mut String) {
             }
         }
     }
-    for (reason, buckets) in StampRefusal::ALL.iter().zip(&LOOKUP_REFUSALS) {
+    for (reason, buckets) in StampRefusal::ALL[..StampRefusal::SwSecondaryClipWrite as usize].iter().zip(&LOOKUP_REFUSALS) {
         let counts = buckets.each_ref().map(|count| count.load(Relaxed));
         if counts.iter().all(|&count| count == 0) { continue; }
         for (name, count) in LOOKUP_BUCKETS.into_iter().zip(counts) {
             let _ = write!(out, " lookup_{}_{name}={count}", reason.label());
         }
     }
+    sw::append_row(out, epoch, hz);
     out.push('\n');
 }
 

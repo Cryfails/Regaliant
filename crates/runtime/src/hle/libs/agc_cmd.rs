@@ -605,6 +605,22 @@ fn packet_edit(cmd: u64, offset: u64, op: u64, before: &[u64], after: &[u64]) {
         if before == 0 { U } else { before }, if after == 0 { U } else { after }]);
 }
 
+fn stamp_field(address: bool) -> crate::gpu::native_pass::clip::stamp::PatchField {
+    use crate::gpu::native_pass::clip::stamp::PatchField;
+    if address { PatchField::Address } else { PatchField::Count }
+}
+
+/// The clip stamp journals the title's in-place patch of a 0x9F header with the words it left (never the amount
+/// added), in game order. `armed` is the stamp bit of the gate word `patch_mode_stamp` already loaded: stamp off
+/// means no further load here, and the epoch is read only when the bit is set.
+#[inline(always)]
+fn stamp_patch(armed: bool, cmd: u64, field: crate::gpu::native_pass::clip::stamp::PatchField, words: [u32; 2]) {
+    use crate::gpu::native_pass::clip::stamp;
+    if !armed { return; }
+    let epoch = stamp::epoch();
+    if epoch != 0 { stamp::patch_header(epoch, cmd, field, words); }
+}
+
 #[inline(always)]
 unsafe fn patch_reg_addr(cmd: u64, regs: u64) -> i32 {
     if cmd == 0 {
@@ -613,9 +629,10 @@ unsafe fn patch_reg_addr(cmd: u64, regs: u64) -> i32 {
     let observe = obs::capture(obs::group::PACKETS);
     let before = if observe { upper::pair32(cmd, 4) } else { (U, U) };
     let (low, high) = (lo(regs), hi(regs));
-    use crate::gpu::native_pass::{WriterKind, patch_mode, handover::{WriteOp, prepare_write}};
+    use crate::gpu::native_pass::{WriterKind, patch_mode_stamp, handover::{WriteOp, prepare_write}};
     let address = cmd.saturating_add(4);
-    let write = if patch_mode(address, 8, WriterKind::RegAddr) {
+    let (handover, armed) = patch_mode_stamp(address, 8, WriterKind::RegAddr);
+    let write = if handover {
         prepare_write(None, address, 8, WriteOp::Address)
     } else {
         None
@@ -625,6 +642,7 @@ unsafe fn patch_reg_addr(cmd: u64, regs: u64) -> i32 {
         *dw(cmd, 2) = high;
     }
     if let Some(write) = write { write.complete(); }
+    stamp_patch(armed, cmd, stamp_field(true), [low, high]);
     if observe {
         packet_edit(cmd, 4, code::patch::REG_ADDRESS, &[before.0, before.1], &[u64::from(low), u64::from(high)]);
     }
@@ -637,9 +655,10 @@ unsafe fn patch_reg_count(cmd: u64, n: u32, add: bool) -> i32 {
         return ERR_INVALID;
     }
     let observe = obs::capture(obs::group::PACKETS);
-    use crate::gpu::native_pass::{WriterKind, patch_mode, handover::{WriteOp, prepare_write}};
+    use crate::gpu::native_pass::{WriterKind, patch_mode_stamp, handover::{WriteOp, prepare_write}};
     let address = cmd.saturating_add(12);
-    let write = if patch_mode(address, 4, WriterKind::RegCount) {
+    let (handover, armed) = patch_mode_stamp(address, 4, WriterKind::RegCount);
+    let write = if handover {
         let operation = if add { WriteOp::CountAdd } else { WriteOp::CountSet };
         prepare_write(None, address, 4, operation)
     } else {
@@ -651,6 +670,7 @@ unsafe fn patch_reg_count(cmd: u64, n: u32, add: bool) -> i32 {
         let after = before + n;
         unsafe { *p = after };
         if let Some(write) = write { write.complete(); }
+        stamp_patch(armed, cmd, stamp_field(false), [after, 0]);
         if observe {
             packet_edit(cmd, 12, code::patch::REG_ADD, &[u64::from(before)], &[u64::from(after)]);
         }
@@ -658,6 +678,7 @@ unsafe fn patch_reg_count(cmd: u64, n: u32, add: bool) -> i32 {
         let before = if observe { upper::read32(cmd, 12) } else { U };
         unsafe { *dw(cmd, 3) = n };
         if let Some(write) = write { write.complete(); }
+        stamp_patch(armed, cmd, stamp_field(false), [n, 0]);
         if observe {
             packet_edit(cmd, 12, code::patch::REG_COUNT, &[before], &[u64::from(n)]);
         }

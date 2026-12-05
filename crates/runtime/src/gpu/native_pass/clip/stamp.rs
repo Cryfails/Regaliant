@@ -57,6 +57,8 @@ pub(in crate::gpu) mod keyseam;
 mod keyseam;
 pub(in crate::gpu) mod reach;
 pub(in crate::gpu) mod sw;
+/// agc_cmd.rs names it from outside `crate::gpu` for its header patch writers (one re-export, no new logic).
+pub(crate) use sw::PatchField;
 #[allow(dead_code)] // The submit, producer and use owners wire the proof adapters.
 pub(in crate::gpu) mod ue;
 #[allow(dead_code)] // Packet, lifecycle and native receipt hooks are wired at lane integration.
@@ -532,6 +534,7 @@ impl Table {
     }
 
     fn clear(&self) {
+        sw::clear_index();
         for slot in self.slots.iter() {
             if let Some(old) = slot.sw.lock().take() { old.retire(); }
             slot.generation.store(0, Relaxed);
@@ -801,10 +804,19 @@ pub(in crate::gpu::native_pass) fn image_matches(image: &[u8]) -> bool {
     image.get(0x1d182f0..0x1d18456).map(crate::titlefix::fnv1a) == Some(0xa68698ac58338a27)
 }
 
-pub(crate) fn epoch() -> u64 { EPOCH.load(Relaxed) }
+pub(crate) fn epoch() -> u64 {
+    #[cfg(test)]
+    EPOCH_LOADS.fetch_add(1, Relaxed);
+    EPOCH.load(Relaxed)
+}
+
+/// Tests count the loads `epoch` makes for the title's patch writers (the off path must make none).
+#[cfg(test)]
+pub(crate) static EPOCH_LOADS: AtomicU64 = AtomicU64::new(0);
 
 pub(in crate::gpu::native_pass) fn arm(epoch: u64, ready: bool) {
     EPOCH.store(0, Release);
+    super::super::span::set_stamp_bit(false);
     if epoch == 0 { return; }
     let table = TABLE.get_or_init(Table::new);
     table.clear();
@@ -825,6 +837,7 @@ pub(in crate::gpu::native_pass) fn arm(epoch: u64, ready: bool) {
     DIAG.store(false, Relaxed);
     READY.store(ready, Relaxed);
     REPORT_EPOCH.store(epoch, Relaxed);
+    super::super::span::set_stamp_bit(true);
     EPOCH.store(epoch, Release);
     // Work submitted before this arm was never listed (its submissions were not applied, or were prepared with the
     // stamp off): each queue's submitted count at this point is a submission that may still be running, so it is
@@ -857,6 +870,7 @@ pub(in crate::gpu::native_pass) fn arm_diag(on: bool) {
 }
 
 pub(in crate::gpu) fn stop() {
+    super::super::span::set_stamp_bit(false);
     EPOCH.store(0, Release);
 }
 
@@ -906,6 +920,7 @@ pub(crate) fn construct(epoch: u64, cb: u64, begin: u64, end: u64) {
     if table.index_base(begin, index).is_err() { slot.fail(StampRefusal::TableFull); }
     let id = GENERATION.fetch_add(1, Relaxed) + 1;
     *current = Some(Arc::new(sw::Generation::new(sw::Construction { epoch, cb, id, begin, end })));
+    if let Some(held) = current.as_ref() { sw::index_generation(index, held); }
     sw::publish_lifecycle(epoch, cb, id, begin..end);
     slot.generation.store(id, Release);
 }
@@ -974,6 +989,14 @@ pub(crate) fn begin_emit(epoch: u64, cb: u64) -> Option<sw::Emit> {
     if sw::legacy() { return None; }
     let slot = find(TABLE.get()?, cb)?;
     sw::Emit::begin(slot, epoch, cb)
+}
+
+/// The title patched the 0x9F header at `cmd` in place: `field` and the resulting words (never the amount added).
+/// The patch writers (agc_cmd.rs `patch_reg_addr`, `patch_reg_count`) carry no command buffer, so the header must
+/// lie in exactly one live generation (`sw::patch_header`). Nothing is read or written when the stamp is off.
+#[allow(dead_code)] // agc_cmd.rs calls it from its two patch writers (lane C2-W / the emit owner).
+pub(crate) fn patch_header(epoch: u64, cmd: u64, field: sw::PatchField, words: [u32; 2]) {
+    sw::patch_header(epoch, cmd, field, words);
 }
 
 pub(crate) fn finish_emit(pin: Option<sw::Emit>, epoch: u64, cb: u64, p: u64, dw: &[u32]) {
@@ -1056,8 +1079,10 @@ fn qword(bytes: &[u8], at: usize) -> u64 { u64::from_le_bytes(bytes[at..at + 8].
 fn dword(bytes: &[u8], at: usize) -> u32 { u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) }
 
 /// A title hook after it stored the cached 0x204 word at `[encoder+0xfc]` and
-/// before it appends that pair to the open block: the receipt names the block,
-/// the pair index and the word.
+/// after it appended that pair to the open block: each hook site is the return
+/// address of the pair-append helper call, which has stored the pair, the remaining
+/// count and the packet count by then. The receipt names the block, the pair index
+/// and the word.
 pub(in crate::gpu::native_pass) fn hook(epoch: u64, _site: u64, encoder: u64) {
     if !sw::live(epoch) { return; }
     let Some(table) = TABLE.get() else { return; };

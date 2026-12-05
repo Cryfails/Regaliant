@@ -10,7 +10,7 @@ use crate::gpu::native_pass::direct::store_id::{
     semantic_ps_input_controls,
 };
 use rdna::translate::MrtSpec;
-use crate::gpu::{exec, trcache, vk as runtime_vk};
+use crate::gpu::{spirv_code, trcache, vk as runtime_vk};
 use ash::vk;
 use std::fs;
 use std::io;
@@ -667,7 +667,7 @@ pub(super) fn compile_with(
     let sources = check_sources(programs, |line| out(line), |line| err(line))?;
     // From the first write on, no completion record may claim this folder is whole.
     super::ready::remove_record(&folder.dir)?;
-    let nonce = measure.then(exec::fresh_module_nonce);
+    let nonce = measure.then(spirv_code::fresh_module_nonce);
     let mut translate_total = 0;
     let mut create_total = 0;
     let mut nonce_total = 0;
@@ -961,6 +961,7 @@ pub(crate) fn entry(request: Result<Request, String>, protected: &Path, default_
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gpu::exec;
     use super::super::BinaryHeader;
     use super::super::tests::Temp;
 
@@ -970,7 +971,7 @@ mod tests {
         let translation = crate::gpu::shaders::translate_code_unkept(
             &stage.code, stage.code_hash, stage.key_spec().unwrap(),
         ).unwrap();
-        let module = exec::module_code_for_objects(&translation.out.spirv);
+        let module = spirv_code::module_code_for_objects(&translation.out.spirv);
         stage.spirv_hash = super::super::words_hash(&module) ^ u64::from(different_hash);
         stage.write_bits = (!bad_recipe).then(Vec::new);
         (program.flags, program.sgpr_pc, program.bindings) = exec::draw::a7_layout(&translation, None, program.push);
@@ -1047,7 +1048,7 @@ mod tests {
         let translation = crate::gpu::shaders::translate_code_unkept(
             &stage.code, stage.code_hash, stage.key_spec().unwrap(),
         ).unwrap();
-        stage.spirv_hash = super::super::words_hash(&exec::module_code_for_objects(&translation.out.spirv));
+        stage.spirv_hash = super::super::words_hash(&spirv_code::module_code_for_objects(&translation.out.spirv));
         stage.write_bits = Some(Vec::new());
         (program.flags, program.sgpr_pc, program.bindings) = exec::draw::a7_layout(&translation, None, program.push);
         let row = PairRow { id: program.id(), vs: program.vs.id(), ps: None, draws: 1, store_ids: program.store_ids.clone() };
@@ -1176,7 +1177,7 @@ mod tests {
         (program.flags, program.sgpr_pc, program.bindings) = exec::draw::a7_layout(&vs, Some(&fs), false);
         for (stage, t) in [(&mut program.vs, vs), (&mut ps, fs)] {
             stage.write_bits = Some(Vec::new());
-            stage.spirv_hash = super::super::words_hash(&exec::module_code_for_objects(&t.out.spirv));
+            stage.spirv_hash = super::super::words_hash(&spirv_code::module_code_for_objects(&t.out.spirv));
         }
         program.ps = Some(ps);
         program
@@ -1199,7 +1200,7 @@ mod tests {
         let translated = crate::gpu::shaders::translate_code_unkept(
             &ps.code, ps.code_hash, ps.key_spec().unwrap(),
         ).unwrap();
-        exec::module_code_for_objects(&translated.out.spirv).into_owned()
+        spirv_code::module_code_for_objects(&translated.out.spirv).into_owned()
     }
 
     #[test]
@@ -1543,7 +1544,7 @@ mod tests {
         (program.flags, program.sgpr_pc, program.bindings) = exec::draw::a7_layout(&vs, Some(&fs), true);
         program.push = true;
         for (stage, t) in [(&mut program.vs, &vs), (&mut ps, &fs)] {
-            stage.spirv_hash = super::super::words_hash(&exec::module_code_for_objects(&t.out.spirv));
+            stage.spirv_hash = super::super::words_hash(&spirv_code::module_code_for_objects(&t.out.spirv));
             stage.write_bits = Some(t.plan.resources.iter().map(|r| {
                 assert_eq!(r.kind, rdna::analysis::ResKind::Buffer);
                 super::super::ResourceWriteBits { written: r.written, global: Some(false) }
@@ -1628,7 +1629,7 @@ mod tests {
         stage.code_hash = crate::gpu::shaders::hash_words(&code);
         stage.code = code;
         let translation = crate::gpu::shaders::translate_code_unkept(&stage.code, stage.code_hash, stage.key_spec().unwrap()).unwrap();
-        let module = exec::module_code_for_objects(&translation.out.spirv);
+        let module = spirv_code::module_code_for_objects(&translation.out.spirv);
         stage.spirv_hash = spirv_hash.unwrap_or_else(|| super::super::words_hash(&module));
         stage.write_bits = Some(Vec::new());
         (program.flags, program.sgpr_pc, program.bindings) = exec::draw::a7_layout(&translation, None, program.push);
@@ -1644,7 +1645,7 @@ mod tests {
 
     #[test]
     fn the_stores_record_leaves_the_translators_spirv_byte_equal() {
-        // `GOLDEN` is `words_hash` of the module `exec::module_code_for_objects` makes for these
+        // `GOLDEN` is `words_hash` of the module `spirv_code::module_code_for_objects` makes for these
         // programs, taken at d3b4c918 (before the store record existed). The sample is a lone
         // `s_endpgm`; the stores are dropped by the translator, so both modules are the same.
         const GOLDEN: u64 = 0xdf8844a491b31817;
@@ -1655,7 +1656,7 @@ mod tests {
         for (code, expected, count) in cases {
             let program = program_of(code.clone(), Some(GOLDEN));
             let direct = crate::gpu::shaders::translate_code_unkept(&code, program.vs.code_hash, program.vs.key_spec().unwrap()).unwrap();
-            let module = exec::module_code_for_objects(&direct.out.spirv).into_owned();
+            let module = spirv_code::module_code_for_objects(&direct.out.spirv).into_owned();
             assert_eq!(super::super::words_hash(&module), GOLDEN, "the translation changed");
             let checked = Sources::check(&program).unwrap();
             assert!(checked.hashes_match, "the saved hash is the one from before the change");
@@ -1872,7 +1873,7 @@ mod tests {
                 ("fs", captured.ps.as_ref().unwrap(), loaded.recipes.fs.as_deref().unwrap()),
             ] {
                 let translation = crate::gpu::shaders::translate_code_unkept(&stage.code, stage.code_hash, stage.key_spec().unwrap()).unwrap();
-                let words = exec::module_code_for_objects(&translation.out.spirv);
+                let words = spirv_code::module_code_for_objects(&translation.out.spirv);
                 let hash = super::super::words_hash(&words);
                 // B004 stores opaque driver binaries. Reproduce its input and bind the
                 // reproduction to the hash in the checksummed B004 envelope.

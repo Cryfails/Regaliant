@@ -5,7 +5,7 @@ use super::recipe::{self, Recipes};
 use crate::gpu::native_pass::direct::device::Device;
 use crate::gpu::native_pass::direct::shaders::{GraphicsShaders, Interface};
 use crate::gpu::native_pass::direct::store_id::MrtClass;
-use crate::gpu::{exec, shaders, vk as runtime_vk};
+use crate::gpu::{shaders, spirv_code, vk as runtime_vk};
 use ash::vk;
 use std::time::Instant;
 
@@ -320,7 +320,7 @@ impl Sources {
         let vs = translate(&program.vs)?;
         let fs = program.ps.as_ref().map(translate).transpose()?;
         let (flags, sgpr_pc, bindings) = super::layout::layout(&vs, fs.as_ref(), program.push);
-        let module = |t: &shaders::Translated| exec::module_code_for_objects(&t.out.spirv).into_owned();
+        let module = |t: &shaders::Translated| spirv_code::module_code_for_objects(&t.out.spirv).into_owned();
         let vs_words = module(&vs);
         let fs_words = fs.as_ref().map(module);
         let ps_facts = program.ps.as_ref().zip(fs.as_ref()).map(|(stage, t)| pixel_facts(stage, t)).transpose()?;
@@ -371,7 +371,7 @@ fn verify_original(stage: &super::StageRecord, rebuilt_hash: u64) -> Result<bool
         } else {
             let spec = rdna::translate::Spec::from_words(original).ok_or("invalid original shader spec")?;
             let translated = shaders::translate_code_unkept(&stage.code, stage.code_hash, spec)?;
-            words_hash(&exec::module_code_for_objects(&translated.out.spirv))
+            words_hash(&spirv_code::module_code_for_objects(&translated.out.spirv))
         };
         if hash != *saved { return Ok(false); }
     }

@@ -2,11 +2,16 @@
 //! old core's `bind_sgpr` hands each stage block it binds to `observe`. For a stage whose code hash is
 //! one of the loaded native store's lowered stages, `observe` values the native block with
 //! `evaluate_stage` from the same draw's inputs (the user words the old block holds, the program
-//! address, checked reads of guest memory) and compares the words it derives itself (loads, pointers, code base) with the old block. The user words are fed from the old block, so they are only counted (`copied`), never compared.
+//! address, checked reads of guest memory) and compares the words it derives from guest memory (loads,
+//! pointers read through memory, constants) with the old block. The words that are a function of its
+//! inputs alone (the user words, the code base, pointers made from those) equal the old block by
+//! construction: they are only counted (`copied`), never compared.
 //!
 //! It feeds nothing back. It takes the old block by shared reference and returns nothing; it gives
 //! the old path no value, refusal or state, and the native path none either (no tally is flushed, no
-//! count of the real walk is touched). Its only outputs are its own counters and the rows
+//! count of the real walk is touched). It reads guest memory as the native walk does (`Guest`: the
+//! checked walk copy and the forward layer's read-only `packet_word`), so it never ends a forward
+//! entry or refreshes a thread's view of them. Its only outputs are its own counters and the rows
 //! `render_rows` writes at the end of each play window. Switched off, `enabled` is one cached bool.
 
 use std::collections::HashMap;
@@ -15,10 +20,8 @@ use std::sync::OnceLock;
 
 use parking_lot::Mutex;
 
-use super::bindings::{Cx, GuestWords, PartWords, StageEval, Tally, UserWords, evaluate_stage};
-use super::plan::{LoweredStage, Src};
-use crate::gpu::forward::PacketWord;
-use crate::mem::GuestCopyError;
+use super::bindings::{Cx, Guest, GuestWords, PartWords, StageEval, Tally, UserWords, evaluate_stage};
+use super::plan::{LoweredStage, PtrRef, Src};
 
 static ENABLED: OnceLock<bool> = OnceLock::new();
 
@@ -39,8 +42,9 @@ struct Window {
     words: u64,
     equal: u64,
     differ: u64,
-    /// Words the witness takes from the old block (the user words: the root pair and the instance
-    /// word). They equal the old block by construction, so they prove nothing and are not compared.
+    /// Words that are a function of what the witness feeds the evaluation (`fed`): the user words
+    /// from the old block, the code base from the program address the old fill also wrote, and
+    /// pointers made from those alone. They equal the old block by construction: not compared.
     copied: u64,
     /// Evaluated stages with at least one derived word. The rest only copy.
     derived_stages: u64,
@@ -73,7 +77,7 @@ impl Window {
         for word in stage.words.iter().filter(|word| !matches!(word.src, Src::Info { .. })) {
             let at = usize::from(word.dst);
             let (Some(&old), Some(&new)) = (old.get(at), new.get(at)) else { continue };
-            if matches!(word.src, Src::User(_)) {
+            if fed(word.src) {
                 self.copied += 1;
                 continue;
             }
@@ -104,30 +108,14 @@ impl Window {
     }
 }
 
-/// The guest's memory as the old reader reads it (`shaders::Rd`): a checked mapping, the dword
-/// itself, and the forward layer's overlay. A read the mapping does not allow is an error, never a value.
-struct HostMemory;
-
-impl GuestWords for HostMemory {
-    fn copy(&mut self, address: u64, out: &mut [u8]) -> Result<(), GuestCopyError> {
-        let len = out.len() as u64;
-        let mut words = [0u32; 16];
-        if address % 4 != 0 || len % 4 != 0 || len as usize > 4 * words.len() { return Err(GuestCopyError::Table); }
-        if !crate::gpu::cp::valid(address, len) || !crate::mem::readable(address, len) { return Err(GuestCopyError::Table); }
-        let words = &mut words[..out.len() / 4];
-        for (k, word) in words.iter_mut().enumerate() {
-            *word = unsafe { std::ptr::read_volatile((address + 4 * k as u64) as *const u32) };
-        }
-        crate::gpu::forward::overlay(address, words);
-        for (chunk, word) in out.chunks_exact_mut(4).zip(words.iter()) {
-            chunk.copy_from_slice(&word.to_le_bytes());
-        }
-        Ok(())
-    }
-
-    /// The overlay is already in the words `copy` returns.
-    fn forwarded(&mut self, _: u64, _: u32) -> PacketWord {
-        PacketWord::Uncovered
+/// A word whose native value is a function of the witness's inputs alone: a user word (fed from the
+/// old block), the code base (the program address, which the old fill writes too), or a pointer
+/// made from either without a memory read. Such a word equals the old block by construction.
+fn fed(src: Src) -> bool {
+    match src {
+        Src::User(_) | Src::CodeBase { .. } => true,
+        Src::PtrLo(ptr, _) | Src::PtrHi(ptr, _) => matches!(ptr, PtrRef::UserPtr(_) | PtrRef::Pc(_)),
+        _ => false,
     }
 }
 
@@ -153,7 +141,7 @@ fn table() -> Option<&'static HashMap<u64, Entry>> {
 /// that is not one of the store's lowered stages is not counted.
 pub(in crate::gpu) fn observe(code_hash: u64, entry: u64, pixel: bool, old: &[u32]) {
     let Some(&(program, name, stage)) = table().and_then(|table| table.get(&code_hash)) else { return };
-    witness_stage(&mut WINDOW.lock(), program, name, stage, entry, pixel, old, &mut HostMemory);
+    witness_stage(&mut WINDOW.lock(), program, name, stage, entry, pixel, old, &mut Guest::new());
 }
 
 /// The window's rows, appended to `out`; the window's counts start over.
@@ -222,27 +210,29 @@ mod tests {
         let old = old_block(&mut memory);
         assert_eq!(&old[..3], [0x10_0000, 0, START]);
         let before = old.clone();
-        // The three user words are copied from the old block; every other non-Info word is derived.
-        let copied = stage.words.iter().filter(|word| matches!(word.src, Src::User(_))).count() as u64;
-        assert_eq!(copied, 3);
+        // The three user words and the two code base words are fed; every other non-Info word is derived.
+        let copied = stage.words.iter().filter(|word| fed(word.src)).count() as u64;
+        assert_eq!(copied, 5);
         let non_info = stage.words.iter().filter(|word| !matches!(word.src, Src::Info { .. })).count() as u64 - copied;
 
         let mut window = Window::new();
         witness_stage(&mut window, 0xab, "vs", &stage, ENTRY, false, &old, &mut memory);
         assert_eq!((window.stages, window.words, window.equal, window.differ, window.unevaluated), (1, non_info, non_info, 0, 0));
-        assert_eq!(window.rows(), format!("A7 SGPR_WITNESS stages=1 words={non_info} equal={non_info} differ=0 unevaluated=0 copied=3 derived_stages=1\n"));
+        assert_eq!(window.rows(), format!("A7 SGPR_WITNESS stages=1 words={non_info} equal={non_info} differ=0 unevaluated=0 copied=5 derived_stages=1\n"));
 
-        // A word the old fill read at another time: a load that differs, and the code base.
+        // Words the old fill read at another time: two loads that differ. The code base is fed, not compared.
         let mut changed = old.clone();
         changed[3] ^= 0x10;
+        changed[4] = !old[4];
         changed[29] = 0;
         let mut window = Window::new();
         witness_stage(&mut window, 0xab, "vs", &stage, ENTRY, false, &changed, &mut memory);
         assert_eq!((window.words, window.equal, window.differ), (non_info, non_info - 2, 2));
         let rows = window.rows();
-        assert!(rows.contains(&format!("A7 SGPR_WITNESS stages=1 words={non_info} equal={} differ=2 unevaluated=0 copied=3 derived_stages=1\n", non_info - 2)), "{rows}");
+        assert!(rows.contains(&format!("A7 SGPR_WITNESS stages=1 words={non_info} equal={} differ=2 unevaluated=0 copied=5 derived_stages=1\n", non_info - 2)), "{rows}");
         assert!(rows.contains(&format!("A7 SGPR_WITNESS_DIFF prog=00000000000000ab stage=vs word=3 old={:#010x} new={:#010x}\n", old[3] ^ 0x10, old[3])), "{rows}");
-        assert!(rows.contains(&format!("word=29 old=0x00000000 new={:#010x}", ENTRY as u32)), "{rows}");
+        assert!(rows.contains(&format!("word=4 old={:#010x} new={:#010x}", !old[4], old[4])), "{rows}");
+        assert!(!rows.contains("word=29"), "{rows}");
         // The old block is the caller's: the witness only reads it.
         assert_eq!(old, before);
         assert_eq!(changed[3], before[3] ^ 0x10);

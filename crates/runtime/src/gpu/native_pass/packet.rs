@@ -749,6 +749,7 @@ fn capture_bind_with(
         let [format, kind, usage, aa, flags] = memory.bind_read(address, 0x60, BindRead::Owner)?;
         let stencil_present = if i == 8 {
             let stencil = u64::from_le_bytes(memory.bind_read(address, 0xa0, BindRead::DepthStencil)?);
+            stencil_address = Some(stencil);
             u8::from(stencil != 0)
         } else { 0 };
         pass.owners[i] = Owner { format, kind, usage, aa, flags, stencil_present, pad: [0; 2] };

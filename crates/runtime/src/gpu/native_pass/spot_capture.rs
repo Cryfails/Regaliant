@@ -193,7 +193,7 @@ pub(in crate::gpu::native_pass) enum ClearOutcome {
 }
 
 /// The most draws one Spot pass keeps receipts for. A pass with more refuses `spot_capture_capacity`.
-pub(in crate::gpu::native_pass) const MAX_SPOT_DRAWS: usize = 64;
+pub(in crate::gpu::native_pass) const MAX_SPOT_DRAWS: usize = 1024;
 
 // Returns, as RVAs, the guard hook reads (the Spot function's calls are `CALLS`; each return is the call plus 5).
 /// The consumer's call of the per-row issue function (0xab5879) returns here: the frame under the draw guard.
@@ -385,6 +385,10 @@ pub(in crate::gpu::native_pass) struct Counters {
     /// A Spot open that could not start a pass and was dropped without a close: the shard lock was busy (the
     /// hook was dropped) or the shard already held the most open passes it can.
     pub passes_lost: u64,
+    /// The most draw receipts any one Spot pass held in this window (a pass's receipts stop at `MAX_SPOT_DRAWS`).
+    pub max_draws: u64,
+    /// Passes that met a draw past `MAX_SPOT_DRAWS` and refused `spot_capture_capacity` (once per pass).
+    pub capacity_refused: u64,
 }
 
 impl SpotPassCapture {
@@ -757,6 +761,8 @@ fn counters_in(store: &Store, epoch: u64) -> Counters {
         sum.orphan_closes += c.orphan_closes;
         sum.passes_reopened += c.passes_reopened;
         sum.passes_lost += c.passes_lost;
+        sum.max_draws = sum.max_draws.max(c.max_draws);
+        sum.capacity_refused += c.capacity_refused;
     }
     if store.armed.load(Relaxed) == epoch { sum.passes_lost += store.dropped_opens.load(Relaxed); }
     sum
@@ -1461,10 +1467,12 @@ fn draw_in(shard: &mut Shard, producer: u64, regs: &[u64; 16], memory: &Memory<'
             let log = &mut open.capture.clear.draw_log;
             if receipt.slot == 0 { log.forms.add(Form::Slot0); }
             if log.draws.len() == MAX_SPOT_DRAWS {
+                if !open.capture.refusals.contains(&Refusal::SpotCaptureCapacity) { shard.counters.capacity_refused += 1; }
                 open.capture.refuse(Refusal::SpotCaptureCapacity);
             } else {
                 receipt.serial = RECEIPT_SERIAL.fetch_add(1, Relaxed) + 1;
                 log.draws.push(receipt);
+                shard.counters.max_draws = shard.counters.max_draws.max(log.draws.len() as u64);
             }
         }
     }
@@ -2159,6 +2167,7 @@ mod tests {
         assert_eq!(stream_calls(), []);
         // A draw takes once, also the draw that finds the log full (the record is consumed either way).
         let mut f = drawing(SLOT_1, 1);
+        f.put(CB + 0x18, &0xf000u64.to_le_bytes());
         stream_calls();
         for i in 0..MAX_SPOT_DRAWS as u64 + 1 {
             f.put(CB + 0x10, &(UP + 20 * i).to_le_bytes());
@@ -2371,8 +2380,10 @@ mod tests {
     }
 
     #[test]
-    fn spot_draw_keeps_sixty_four_receipts_and_refuses_the_next() {
+    fn spot_draw_keeps_the_most_receipts_and_refuses_the_next() {
         let mut f = drawing(SLOT_1, 1);
+        // The fixture's command buffer ends at 0x7000: widen it so 1025 packets of 20 bytes fit.
+        f.put(CB + 0x18, &0xf000u64.to_le_bytes());
         for i in 0..MAX_SPOT_DRAWS as u64 {
             f.put(CB + 0x10, &(UP + 20 * i).to_le_bytes());
             f.hit(MODIFIER);
@@ -2387,6 +2398,34 @@ mod tests {
         assert_eq!(f.pass().refusals, [Refusal::SpotCaptureCapacity]);
         assert_eq!(f.pass().receipt_at(UP + 20 * (MAX_SPOT_DRAWS as u64 - 1)).map(|d| d.serial), serials.last().copied());
         assert_eq!(f.pass().receipt_at(UP + 20 * MAX_SPOT_DRAWS as u64), None);
+        // The cap is 1024: the pass met 1025 draws, kept 1024, and counted one capacity refusal and the largest log.
+        assert_eq!((MAX_SPOT_DRAWS, f.shard.counters.max_draws, f.shard.counters.capacity_refused), (1024, 1024, 1));
+        // A second draw past the cap is the same pass's refusal: the count stays one.
+        f.put(CB + 0x10, &(UP + 20 * (MAX_SPOT_DRAWS as u64 + 1)).to_le_bytes());
+        f.hit(MODIFIER);
+        assert_eq!((f.shard.counters.max_draws, f.shard.counters.capacity_refused), (1024, 1));
+    }
+
+    #[test]
+    fn spot_draw_of_sixty_five_keeps_every_receipt_and_prints_the_largest_log() {
+        let mut f = drawing(SLOT_1, 1);
+        for i in 0..65u64 {
+            f.put(CB + 0x10, &(UP + 20 * i).to_le_bytes());
+            f.hit(MODIFIER);
+        }
+        assert_eq!(f.pass().draws().len(), 65);
+        assert_eq!(f.pass().refusals, []);
+        assert!(f.pass().draws().iter().enumerate().all(|(i, d)| f.pass().receipt_at(UP + 20 * i as u64).map(|r| r.serial) == Some(d.serial)));
+        assert_eq!((f.shard.counters.max_draws, f.shard.counters.capacity_refused), (65, 0));
+        // The sum over shards takes the largest log and adds the refusals.
+        let mut other = Shard { epoch: 7, ..Shard::default() };
+        other.counters.max_draws = 70;
+        other.counters.capacity_refused = 2;
+        let store = local_store(Shard { counters: f.shard.counters, ..Shard { epoch: 7, ..Shard::default() } });
+        store.shards[(PRODUCER as usize + 1) % SHARDS].lock().epoch = 7;
+        store.shards[(PRODUCER as usize + 1) % SHARDS].lock().counters = other.counters;
+        let sum = counters_in(&store, 7);
+        assert_eq!((sum.max_draws, sum.capacity_refused), (70, 2));
     }
 
     #[test]

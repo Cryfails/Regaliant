@@ -492,9 +492,9 @@ fn render_spot(out: &mut String, label: &str, view: &str, state: &SpotState) {
     let c = &state.counters;
     // (The CP's stop at a pending bind: not WHOLE_SPOT tokens, whose named counts must add to `refused`.)
     let (bind_clips, bind_settles, bind_settle_us) = bind_totals();
-    let _ = writeln!(out, "NPASS SPOT_CAPTURE label={label} view={view} opens_seen={} closes={} skipped_in_flight={} orphan_closes={} passes_reopened={} passes_lost={} open_at_disarm={} cbinit_receipts={} cbinit_us={} bind_clips={bind_clips} bind_settles={bind_settles} bind_settle_us={bind_settle_us}",
+    let _ = writeln!(out, "NPASS SPOT_CAPTURE label={label} view={view} opens_seen={} closes={} skipped_in_flight={} orphan_closes={} passes_reopened={} passes_lost={} open_at_disarm={} cbinit_receipts={} cbinit_us={} bind_clips={bind_clips} bind_settles={bind_settles} bind_settle_us={bind_settle_us} max_draws={} capacity_refused={}",
         c.opens_seen, c.closes, c.skipped_in_flight, c.orphan_closes, c.passes_reopened, c.passes_lost, state.open_at_disarm,
-        state.cbinit.0, state.cbinit.1);
+        state.cbinit.0, state.cbinit.1, c.max_draws, c.capacity_refused);
     let accounted = state.accounted();
     let _ = write!(out, "NPASS SPOT_ACCOUNT label={label} view={view} opened_by_capture={} accounted={accounted}", state.opened);
     let unaccounted = i128::from(state.opened) - i128::from(accounted);
@@ -2574,6 +2574,9 @@ mod tests {
         }
         // The counters row prints every field, zero or not, beside the whole-pass row.
         assert!(rows.contains("NPASS SPOT_CAPTURE label=M view=1 opens_seen=0 closes=0 skipped_in_flight=0 orphan_closes=0 passes_reopened=0 passes_lost=0 open_at_disarm=0"), "{rows}");
+        // The new tokens end the row (the refusals scorer reads the older fields by name).
+        let capture = rows.lines().find(|l| l.starts_with("NPASS SPOT_CAPTURE label=M")).unwrap();
+        assert!(capture.ends_with(" max_draws=0 capacity_refused=0"), "{rows}");
         // A pass the capture opened that no bucket names is never hidden.
         spot_opened(1);
         let mut rows = String::new();

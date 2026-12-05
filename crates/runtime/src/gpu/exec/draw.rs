@@ -5275,10 +5275,11 @@ impl DrawRun {
     #[inline]
     unsafe fn accept_append(
         n: &mut u32, count: *mut u32, a7: bool, pair: Option<super::super::native_pass::direct::capture::DrawPair>,
+        batch: impl FnOnce() -> super::super::native_pass::spotcap::Batch,
     ) {
         *n += 1;
         unsafe { count.write(*n) };
-        super::super::native_pass::direct::capture::accepted_reuse(a7, pair);
+        super::super::native_pass::direct::capture::accepted_reuse(a7, pair, batch);
     }
 
     #[cfg(test)]

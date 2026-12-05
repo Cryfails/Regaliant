@@ -386,6 +386,15 @@ fn lane(vector: [u8; 16], index: usize) -> u32 {
     dword(&vector, index)
 }
 
+pub(super) fn spot_request(args: &HookArgs<'_>) -> Option<super::super::packet::spot::ClearRequest> {
+    Some(super::super::packet::spot::ClearRequest {
+        encoder: args.gpr(RDI),
+        flags: reg32(args, RSI),
+        depth_bits: lane(args.xmm(2)?, 0),
+        stencil: reg32(args, RDX),
+    })
+}
+
 /// `+9133f0`: up to one 64-byte read (color slots, only with the color bit) and
 /// one 8-byte read (bound depth owner, only with a depth or stencil bit), then
 /// one ordered update that appends the request.

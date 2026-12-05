@@ -20,6 +20,7 @@ use std::ops::Range;
 
 mod area;
 mod loadop;
+#[path = "depth_pass.rs"] pub(in crate::gpu) mod depth_pass;
 mod prepare;
 pub(crate) mod targets;
 

@@ -13,6 +13,9 @@ use super::cost::reader::{self, PacketTimer, Phase};
 use super::viewport::{BIAS_CLAMP_RESET, PASS_VIEWPORT, ViewRows, console_words, extent_in_range, viewport_from_pass};
 
 mod c2w;
+#[path = "spot_capture.rs"]
+#[allow(dead_code)] // The wave-2 record consumes the immutable producer snapshots.
+pub(super) mod spot;
 pub(super) mod c3;
 #[path = "keymap.rs"]
 #[allow(dead_code)] // The 7B ordered apply and the C3 settlement hooks land separately.
@@ -727,8 +730,17 @@ fn title_rva(memory: &Memory, rsp: Option<u64>, image: u64) -> u32 {
 fn capture_bind(
     pass: &mut PassSlot, memory: &Memory, encoder: u64, caller: u32, set: u64,
 ) -> Result<(), BindFailure> {
+    capture_bind_with(pass, memory, encoder, caller, set, |_, _| {})
+}
+
+#[inline]
+fn capture_bind_with(
+    pass: &mut PassSlot, memory: &Memory, encoder: u64, caller: u32, set: u64,
+    witness: impl FnOnce([u8; 80], Option<u64>),
+) -> Result<(), BindFailure> {
     *pass = PassSlot { serial: pass.serial.wrapping_add(1), encoder, bind_rva: caller, ..Default::default() };
     let bytes = memory.bind_read::<80>(set, 0, BindRead::AttachmentSet)?;
+    let mut stencil_address = None;
     for (i, owner) in pass.colours.iter_mut().enumerate() { *owner = qword(&bytes, i * 8); }
     pass.depth = qword(&bytes, 0x40);
     pass.set_flags = dword(&bytes, 0x48);
@@ -737,6 +749,7 @@ fn capture_bind(
         let [format, kind, usage, aa, flags] = memory.bind_read(address, 0x60, BindRead::Owner)?;
         let stencil_present = if i == 8 {
             let stencil = u64::from_le_bytes(memory.bind_read(address, 0xa0, BindRead::DepthStencil)?);
+            stencil_address = Some(stencil);
             u8::from(stencil != 0)
         } else { 0 };
         pass.owners[i] = Owner { format, kind, usage, aa, flags, stencil_present, pad: [0; 2] };
@@ -749,11 +762,12 @@ fn capture_bind(
         pass.extent = [dword(&extent, 0), dword(&extent, 4)];
     }
     pass.valid = 1;
+    witness(bytes, stencil_address);
     Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct BindTargets {
+pub(super) struct BindTargets {
     bases: [u64; 3],
     dims: [u32; 3],
     info: [u32; 4],
@@ -777,6 +791,36 @@ impl BindTargets {
             info, registers,
         })
     }
+}
+
+// Spot and TG1 share one checked target read and one Arc. The depth append
+// reads its own destination, whose bytes can differ from the requested view.
+fn spot_bind(
+    tag: u64, producer: u64, pass: &mut PassSlot, memory: &Memory<'_>,
+    encoder: u64, caller: u32, set: u64, slot: Option<&BindTargetSlot>,
+) -> Result<(), BindFailure> {
+    spot::begin(tag, producer, encoder, pass.serial.wrapping_add(1), memory);
+    let (mut bytes, mut stencil) = (None, None);
+    let result = capture_bind_with(pass, memory, encoder, caller, set, |set, stencil_address| {
+        bytes = Some(set);
+        stencil = stencil_address;
+    });
+    let targets = stencil.and_then(|stencil| {
+        let depth = pass.depth;
+        let bases = [memory.u64(depth, 0x98)?, stencil, memory.u64(depth, 0xa8)?];
+        let dims = memory.read::<12>(depth, 0x26c)?;
+        let registers = memory.read::<0x88>(depth, 0x1dc)?;
+        let info = std::array::from_fn(|i| dword(&registers, i * 4));
+        ([info[0], info[2]] == [0x10, 0x11]).then(|| Arc::new(BindTargets {
+            bases, dims: std::array::from_fn(|i| dword(&dims, i * 4)), info, registers: Some(registers),
+        }))
+    });
+    if let Some(slot) = slot {
+        *slot.0.lock() = targets.as_ref().map(|targets| ((tag, producer, encoder, pass.serial), Arc::clone(targets)));
+        if targets.is_some() { pass.valid |= PassSlot::TARGETS_READ; }
+    }
+    spot::bind(tag, producer, *pass, bytes, stencil, targets);
+    result
 }
 
 // The owning SealTable selects the epoch. The producer slot may be reused.
@@ -815,6 +859,18 @@ impl BindTargetSlot {
 pub(super) fn capture_setup(
     site: u64, encoder: u64, second: u64, third: u64, rsp: Option<u64>, bias: Option<[u32; 2]>, tag: u64,
 ) {
+    capture_setup_inner::<false>(site, encoder, second, third, rsp, bias, tag)
+}
+
+pub(super) fn capture_spot_setup(
+    site: u64, encoder: u64, second: u64, third: u64, rsp: Option<u64>, bias: Option<[u32; 2]>, tag: u64,
+) {
+    capture_setup_inner::<true>(site, encoder, second, third, rsp, bias, tag)
+}
+
+fn capture_setup_inner<const CAPTURE_SPOT: bool>(
+    site: u64, encoder: u64, second: u64, third: u64, rsp: Option<u64>, bias: Option<[u32; 2]>, tag: u64,
+) {
     if !setup_wanted(site, tag) { return; }
     let timed = only() || site_timers(tag);
     let _cost = timed.then(|| PacketTimer::start(Phase::PacketSetup, tag)).flatten();
@@ -822,6 +878,7 @@ pub(super) fn capture_setup(
     let Some(pool) = POOL.get() else { return; };
     let Some(producer) = super::span::producer() else {
         if site == BIND {
+            if CAPTURE_SPOT && spot::enabled(tag) { spot::lose(tag); }
             // With no producer key, any capture for this encoder might be stale.
             if ACTIVE.load(Relaxed) & C2W_SEALS != 0 && let Some(score) = c2w::capture_score(tag)
                 && let Some(seals) = score.seals.get()
@@ -842,6 +899,8 @@ pub(super) fn capture_setup(
     } else { memory };
     let image = crate::jobidle::image_base();
     let caller = title_rva(&memory, rsp, image);
+    let spot = CAPTURE_SPOT && site == BIND && spot::enabled(tag);
+    if spot && caller == 0 { spot::lose(tag); }
     let result = pool.producer(producer, site == BIND, |index, state| {
         if state.pass_epoch != tag {
             state.pass_epoch = tag;
@@ -851,10 +910,12 @@ pub(super) fn capture_setup(
         let pass = &mut state.pass;
         match site {
             BIND => {
-                let result = if settings & C2W_SEALS != 0 && let Some(score) = c2w::capture_score(tag)
-                    && let Some(seals) = score.seals.get()
-                {
-                    seals.bind_slot(index).bind(tag, producer, pass, &memory, encoder, caller, second)
+                let score = if settings & C2W_SEALS != 0 { c2w::capture_score(tag) } else { None };
+                let slot = score.as_ref().and_then(|score| score.seals.get()).map(|seals| seals.bind_slot(index));
+                let result = if spot && caller == SPOT {
+                    spot_bind(tag, producer, pass, &memory, encoder, caller, second, slot)
+                } else if let Some(slot) = slot {
+                    slot.bind(tag, producer, pass, &memory, encoder, caller, second)
                 } else {
                     capture_bind(pass, &memory, encoder, caller, second)
                 };
@@ -882,6 +943,7 @@ pub(super) fn capture_setup(
         }
     });
     if site == BIND && result.is_none() {
+        if spot && caller == SPOT { spot::lose(tag); }
         if settings & C2W_SEALS != 0 && let Some(score) = c2w::capture_score(tag)
             && let Some(seals) = score.seals.get() && let Some(index) = pool.producer_index(producer, false)
         {

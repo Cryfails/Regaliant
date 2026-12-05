@@ -29,6 +29,7 @@ pub(in crate::gpu::native_pass::direct) fn sample() -> Program {
             code,
             spec: spec.into(),
             spirv_hash: 0x1234,
+            original_modules: Vec::new(),
             write_bits: None,
         },
         ps: None,
@@ -82,7 +83,7 @@ fn store_ids_round_trip_in_records_and_both_manifest_spellings() {
     pair.write(&dir.0).unwrap();
     let row = &manifest.complete(family).unwrap()[0];
     let stored = tool::read_program(&dir.0, row).unwrap();
-    assert_eq!(stored.store_ids, row.store_ids);
+    assert_eq!(stored.store_ids, row.store_ids.iter().map(|tag| tag.projected()).collect());
     let current = text.replace("native=", "store_ids=");
     assert_eq!(fs::read_to_string(dir.0.join("manifest.txt")).unwrap(), current);
     assert_eq!(Manifest::parse(&current).unwrap().complete(family).unwrap()[0].store_ids, row.store_ids);
@@ -97,9 +98,7 @@ fn store_ids_round_trip_in_records_and_both_manifest_spellings() {
             let program = tool::read_program(&path, row).unwrap();
             assert_eq!(program.vs.write_bits, None);
             assert_eq!(program.ps.as_ref().unwrap().write_bits, None);
-            assert_eq!(program.store_ids, NativeTags::from([NativeTag::Unformed(
-                crate::gpu::native_pass::direct::store_id::Unformed::EarlyOk,
-            )]));
+            assert_eq!(program.store_ids, NativeTags::from([NativeTag::LegacyUnformed("early_ok")]));
         }
     }
 
@@ -109,7 +108,7 @@ fn store_ids_round_trip_in_records_and_both_manifest_spellings() {
     old[..8].copy_from_slice(PROGRAM_MAGIC_V2);
     seal(&mut old);
     let v2 = Program::decode(&old).unwrap();
-    assert_eq!(v2, stored);
+    assert_eq!(v2.store_ids, row.store_ids);
     assert_eq!(v2.vs.write_bits, None);
     old.truncate(old.len() - tags.len() - 4 - 8);
     old[..8].copy_from_slice(PROGRAM_MAGIC_V1);
@@ -124,58 +123,21 @@ fn store_ids_round_trip_in_records_and_both_manifest_spellings() {
 }
 
 #[test]
-fn boot4_pixel_pairs_obey_the_native_early_ok_rule() {
-    use crate::gpu::native_pass::direct::store_id::{
-        HeaderInputs, PixelInputs, RegisteredStage, StoreId, VertexInputs,
-        alpha_to_mask_reset, native_early_ok, recorded_shader_control,
-    };
-    use std::num::NonZeroU64;
-
-    let fixture_root = std::env::var_os("DS_C2S_BOOT4_CAPTURE").map(PathBuf::from);
-    let a2m = alpha_to_mask_reset().unwrap();
-    assert!(!a2m);
-    for (id, ps_id, dsc) in [
-        (0x202dbe71b44e08c0, 0x8c2b57f106fa2e67, 0x10u32),
-        (0xf222b5de25987fc3, 0x8c2b57f106fa2e67, 0x10u32),
-        (0xccc97f2063cb474c, 0xf09831a0c5199f70, 0x50u32),
-    ] {
-        let header = if let Some(root) = &fixture_root {
-            let ps = Program::read(root, id).unwrap().ps.unwrap();
-            assert_eq!(ps.id(), ps_id, "{id:016x}");
-            ps.header
-        } else {
-            let mut header = vec![0; 0x1e];
-            header[0x1b] = 1;
-            header.extend_from_slice(&0x203u32.to_le_bytes());
-            header.extend_from_slice(&dsc.to_le_bytes());
-            header
-        };
-        assert_eq!(recorded_shader_control(&header), Some(dsc), "{id:016x}");
-        let vs = RegisteredStage {
-            content: NonZeroU64::new(1).unwrap(),
-            ps_shader_control: None,
-            inputs: HeaderInputs::Vertex(VertexInputs { wave64: false, instance_location: None }),
-        };
-        let ps = RegisteredStage {
-            content: NonZeroU64::new(ps_id).unwrap(),
-            ps_shader_control: Some(dsc),
-            inputs: HeaderInputs::Pixel(PixelInputs {
-                wave64: false, input_addr: 0, export_formats: 0, early_tests: false,
-                depth_export_format: 0, export_control: 0,
-            }),
-        };
-        for z_write in [false, true] {
-            for s_write in [false, true] {
-                for early_auto in [false, true] {
-                    let early_ok = native_early_ok(dsc, a2m, z_write, s_write, early_auto);
-                    let expected = early_auto && !(dsc == 0x50 && (z_write || s_write));
-                    assert_eq!(early_ok, Ok(expected));
-                    let result = StoreId::new(vs, Some(ps), Some(0), None, early_ok).unwrap();
-                    assert_eq!(result.spec.early_ok, Some(expected));
-                }
-            }
-        }
+fn k2_round_trips_pixel_and_vertex_only_without_draw_state() {
+    let vs = "k2:000000000000000b:0000000000000000:1:-:-";
+    let ps = "k2:000000000000000b:0000000000000016:1:0:1.00000002.00000003.1.4.180";
+    for id in [vs, ps] {
+        let tags = native::decode(id).unwrap();
+        assert_eq!(native::encode(&tags), id);
+        assert!(matches!(tags.first(), Some(NativeTag::Id(_))));
+        assert!(native::decode(&format!("{id}:")).is_err());
     }
+    for tail in ["-:0", "-:1", "--f-----:0", "--u-----:1"] {
+        let old = ps.replacen("k2:", "k1:", 1);
+        let tags = native::decode(&format!("{old}:{tail}")).unwrap();
+        assert_eq!(native::encode(&tags.into_iter().map(NativeTag::projected).collect()), ps);
+    }
+    assert!(native::decode(&vs.replace("0000000000000000", "0000000000000001")).is_err());
 }
 
 #[test]

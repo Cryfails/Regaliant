@@ -3014,14 +3014,6 @@ fn depth_stencil_writes(ctx: &dyn Fn(u32) -> u32) -> (bool, bool) {
     (z_write, s_write)
 }
 
-pub(in crate::gpu) fn early_ok_witness(regs: &impl RegRead) -> super::native_pass::direct::capture::EarlyOkWitness {
-    let (z_write, s_write) = depth_stencil_writes(&|addr| regs.ctx(addr));
-    super::native_pass::direct::capture::EarlyOkWitness {
-        shader_control: regs.ctx(DB_SHADER_CONTROL), z_write, s_write,
-        early_auto: super::tune::early_auto(),
-    }
-}
-
 /// Translations mark the dwords their stores write for front end 2's
 /// write-back (and the mirror's); `tune write_marks 0` (timing only):
 /// unmarked, so GPU writes never reach guest memory.

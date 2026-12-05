@@ -12,7 +12,7 @@ use super::plan::{Lowered, RootGuard, RootRecord, StageHeader};
 use super::span::ShAction;
 use crate::gpu::cp::Space;
 use super::store::PreparedObjects;
-use super::store_id::{MrtClasses, PresetWrites, RegisteredStage, StoreId, Unformed, alpha_to_mask_reset, native_early_ok, sealed_early_ok};
+use super::store_id::{MrtClass, MrtClasses, RegisteredStage, StoreId, Unformed};
 
 #[derive(Clone, Copy)]
 pub(crate) struct StageStamp {
@@ -212,31 +212,11 @@ pub(in crate::gpu::native_pass) fn render(out: &mut String, label: &str) {
     super::bindings::render(out, label, super::store::startup::enabled());
 }
 
-/// First-member inputs. Depth and stencil writes come from the game preset.
-pub(in crate::gpu::native_pass) struct EarlyOkDraw {
-    pub z_write: bool,
-    pub s_write: bool,
-    /// Old-core context 0x203, used only to refuse a mismatch.
-    pub shader_control_witness: u32,
-}
-
-fn checked_early_ok(ps: RegisteredStage, draw: EarlyOkDraw) -> Result<bool, Unformed> {
-    let dsc = ps.ps_shader_control.ok_or(Unformed::PixelHeader)?;
-    if draw.shader_control_witness != dsc {
-        return Err(Unformed::ShaderControlWitnessDiffers);
-    }
-    native_early_ok(dsc, alpha_to_mask_reset()?, draw.z_write, draw.s_write, crate::gpu::tune::early_auto())
-}
-
 /// Resolve once at first sight after the existing alpha-to-coverage setter gate.
 /// The caller keeps the result in its walk slot.
 pub(in crate::gpu::native_pass) fn resolve(
-    vs: PacketHeader, ps: Option<PacketHeader>, colour_count: Option<u8>, mrt: Option<MrtClasses>,
-    early_ok_draw: Option<EarlyOkDraw>,
+    vs: PacketHeader, ps: Option<PacketHeader>,
 ) -> Resolved {
-    if ps.is_some() && early_ok_draw.is_none() {
-        return Resolved::Unformed(Unformed::EarlyOk);
-    }
     let Some(registrations) = REGISTRATIONS.get() else { return Resolved::Miss; };
     let Some((vertex_gen, vertex)) = registrations.get(vs.entry) else { return Resolved::Miss; };
     let pixel = match ps {
@@ -250,14 +230,7 @@ pub(in crate::gpu::native_pass) fn resolve(
     let Ok(registered_ps) = ps.zip(pixel).map(|(header, (_, stamp))|
         checked_stage(header, Some(stamp), Unformed::PixelHeader)).transpose()
     else { return Resolved::HeaderChanged; };
-    let id = (|| {
-        let early_ok = match registered_ps.zip(early_ok_draw) {
-            Some((ps, draw)) => checked_early_ok(ps, draw),
-            None => Err(Unformed::EarlyOk),
-        };
-        StoreId::new(registered_vs, registered_ps, colour_count, mrt, early_ok)
-    })();
-    let id = match id {
+    let id = match StoreId::new(registered_vs, registered_ps) {
         Ok(id) => id,
         Err(reason) => return Resolved::Unformed(reason),
     };
@@ -285,6 +258,82 @@ pub(in crate::gpu::native_pass) fn objects(handle: u16) -> Option<PreparedObject
     crate::gpu::vk::try_ctx()?.direct.as_ref()?.store.as_ref()?.lookup_handle(handle)
 }
 
+pub(in crate::gpu::native_pass) mod mrt {
+    use super::MrtClass;
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(in crate::gpu::native_pass) enum Refusal {
+        StoreMiss,
+        ClassMismatch { slot: u8, expected: MrtClass, observed: MrtClass },
+        TargetClassUnknown { slot: u8 },
+    }
+
+    impl Refusal {
+        pub(in crate::gpu::native_pass) fn name(self) -> &'static str {
+            match self {
+                Self::StoreMiss => "store_miss",
+                Self::ClassMismatch { .. } => "mrt_class_mismatch",
+                Self::TargetClassUnknown { .. } => "mrt_target_class_unknown",
+            }
+        }
+    }
+
+    impl std::fmt::Display for Refusal {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.name())?;
+            match *self {
+                Self::StoreMiss => Ok(()),
+                Self::ClassMismatch { slot, expected, observed } => {
+                    write!(f, " slot={slot} expected={} observed={}", expected.name(), observed.name())
+                }
+                Self::TargetClassUnknown { slot } => write!(f, " slot={slot}"),
+            }
+        }
+    }
+}
+
+/// Pure preflight against the sealed handle. None is a proved absent view.
+/// A present view without a known format uses `vk::Format::UNDEFINED`.
+pub(in crate::gpu::native_pass) fn mrt_check(
+    handle: u16, bound: &[Option<ash::vk::Format>; 8],
+) -> Result<(), mrt::Refusal> {
+    let classes = crate::gpu::vk::try_ctx().and_then(|ctx| ctx.direct.as_ref())
+        .and_then(|d| d.store.as_ref()).and_then(|s| s.mrt_classes(handle)).ok_or(mrt::Refusal::StoreMiss)?;
+    check_mrt_classes(classes, bound)
+}
+
+fn check_mrt_classes(classes: &MrtClasses, bound: &[Option<ash::vk::Format>; 8]) -> Result<(), mrt::Refusal> {
+    for (slot, (&expected, &format)) in classes.iter().zip(bound).enumerate() {
+        let (Some(expected), Some(format)) = (expected, format) else { continue };
+        let slot = slot as u8;
+        let observed = target_mrt_class(format).ok_or(mrt::Refusal::TargetClassUnknown { slot })?;
+        if expected != observed {
+            return Err(mrt::Refusal::ClassMismatch { slot, expected, observed });
+        }
+    }
+    Ok(())
+}
+
+fn target_mrt_class(format: ash::vk::Format) -> Option<MrtClass> {
+    use ash::vk::Format as F;
+    Some(match format {
+        F::R8_UINT | F::R8G8_UINT | F::R8G8B8_UINT | F::B8G8R8_UINT | F::R8G8B8A8_UINT
+        | F::B8G8R8A8_UINT | F::A8B8G8R8_UINT_PACK32 | F::A2R10G10B10_UINT_PACK32 | F::A2B10G10R10_UINT_PACK32
+        | F::R16_UINT | F::R16G16_UINT | F::R16G16B16_UINT | F::R16G16B16A16_UINT
+        | F::R32_UINT | F::R32G32_UINT | F::R32G32B32_UINT | F::R32G32B32A32_UINT
+        | F::R64_UINT | F::R64G64_UINT | F::R64G64B64_UINT | F::R64G64B64A64_UINT => MrtClass::Uint,
+        F::R8_SINT | F::R8G8_SINT | F::R8G8B8_SINT | F::B8G8R8_SINT | F::R8G8B8A8_SINT
+        | F::B8G8R8A8_SINT | F::A8B8G8R8_SINT_PACK32 | F::A2R10G10B10_SINT_PACK32 | F::A2B10G10R10_SINT_PACK32
+        | F::R16_SINT | F::R16G16_SINT | F::R16G16B16_SINT | F::R16G16B16A16_SINT
+        | F::R32_SINT | F::R32G32_SINT | F::R32G32B32_SINT | F::R32G32B32A32_SINT
+        | F::R64_SINT | F::R64G64_SINT | F::R64G64B64_SINT | F::R64G64B64A64_SINT => MrtClass::Sint,
+        // Core uncompressed color formats are contiguous. The remaining formats here
+        // use floating-point shader outputs (including normalized and sRGB).
+        f if (F::R4G4_UNORM_PACK8.as_raw()..=F::E5B9G9R9_UFLOAT_PACK32.as_raw()).contains(&f.as_raw()) => MrtClass::Float,
+        _ => return None,
+    })
+}
+
 /// Saved resource facts for the stage plan, indexed by the translator's plan order.
 pub(in crate::gpu::native_pass) fn resource_facts(
     handle: u16,
@@ -297,9 +346,15 @@ pub(in crate::gpu::native_pass) mod plan {
     use super::super::part::Refusal;
     use super::super::plan::{Lowered, PairWrites};
     use super::super::store::startup::SavedPlan;
+    use super::super::store::PsFacts;
 
     pub(in crate::gpu::native_pass) fn resource_facts(handle: u16) -> Option<SavedPlan<'static>> {
         crate::gpu::vk::try_ctx()?.direct.as_ref()?.store.as_ref()?.resource_plan(handle)
+    }
+
+    /// Compiled PS side effects for the native E1 cost row.
+    pub(in crate::gpu::native_pass) fn ps_facts(handle: u16) -> Option<PsFacts> {
+        resource_facts(handle)?.ps_facts
     }
 
     /// The pure lowering of a handle's recipes, made once at store load. None without a store
@@ -383,35 +438,18 @@ pub(in crate::gpu::native_pass) struct SealedPair {
     pub ps: Option<StageReceipt>,
     /// The registered 0x203 word, equal to the store's saved word. 0 without a pixel stage.
     pub ps_word: u32,
-    /// `tune::early_auto()` when the id was formed.
-    pub early_auto: bool,
 }
 
-impl SealedPair {
-    /// One Relaxed load: the host tune that formed the id still holds. A flip between seal and
-    /// draw would make the id a different one.
-    pub(in crate::gpu::native_pass) fn tune_holds(&self) -> Result<(), Refusal> {
-        tune_check(self.early_auto, crate::gpu::tune::early_auto())
-    }
-}
-
-fn tune_check(sealed: bool, now: bool) -> Result<(), Refusal> {
-    if sealed == now { Ok(()) } else { Err(Refusal::StoreUnformed) }
-}
-
-/// Resolve a run's pair once, at seal, from the registered 0x203 word of its pixel stage and
-/// the preset's write marks. No live register is read. Every refusal is a named one: the old
-/// path stays in force.
+/// Resolve a run's pair from its registered stages, then check the store's saved PS word.
 pub(in crate::gpu::native_pass) fn resolve_at_seal(
-    vs: PacketHeader, ps: Option<PacketHeader>, colour_count: Option<u8>, mrt: Option<MrtClasses>,
-    writes: Option<PresetWrites>,
+    vs: PacketHeader, ps: Option<PacketHeader>,
 ) -> Result<SealedPair, Refusal> {
     if !super::store::startup::enabled() { return Err(Refusal::StoreMiss); }
     let (Some(registrations), Some(pairs)) = (REGISTRATIONS.get(), PAIRS.get()) else { return Err(Refusal::StoreMiss); };
     let device = crate::gpu::vk::try_ctx().and_then(|ctx| ctx.direct.as_ref());
     let lookup = |id: &StoreId| device.and_then(|device| device.prepared_objects_by_store_id(id).ok()).map(|(handle, _)| handle);
     let saved_word = |handle| plan::resource_facts(handle).map(|saved| saved.pixel.map(|(_, word)| word));
-    seal(registrations, pairs, crate::gpu::tune::early_auto(), vs, ps, colour_count, mrt, writes,
+    seal(registrations, pairs, vs, ps,
         device.map(|_| &lookup as &dyn Fn(&StoreId) -> Option<u16>), &saved_word)
 }
 
@@ -419,9 +457,7 @@ pub(in crate::gpu::native_pass) fn resolve_at_seal(
 /// `saved_word` gives the store's saved PS 0x203 word of a handle (None: no plan, Some(None): no
 /// pixel stage).
 fn seal(
-    registrations: &Registrations, pairs: &Pairs, early_auto: bool,
-    vs: PacketHeader, ps: Option<PacketHeader>, colour_count: Option<u8>, mrt: Option<MrtClasses>,
-    writes: Option<PresetWrites>,
+    registrations: &Registrations, pairs: &Pairs, vs: PacketHeader, ps: Option<PacketHeader>,
     lookup: Option<&dyn Fn(&StoreId) -> Option<u16>>, saved_word: &dyn Fn(u16) -> Option<Option<u32>>,
 ) -> Result<SealedPair, Refusal> {
     let (vs_receipt, vs_generation, vs_stamp) = registrations.receipt_stamp(vs)?;
@@ -433,12 +469,8 @@ fn seal(
         Some((_, _, stamp)) => Some(stamp.registered.ps_shader_control.ok_or(Refusal::StoreUnformed)?),
         None => None,
     };
-    let early_ok = match dsc {
-        Some(dsc) => sealed_early_ok(dsc, writes, early_auto),
-        None => Err(Unformed::EarlyOk),
-    };
     let registered_ps = pixel.as_ref().map(|(_, _, stamp)| stamp.registered);
-    let id = StoreId::new(vs_stamp.registered, registered_ps, colour_count, mrt, early_ok)
+    let id = StoreId::new(vs_stamp.registered, registered_ps)
         .map_err(|_| Refusal::StoreUnformed)?;
     let lookup = lookup.ok_or(Refusal::StoreMiss)?;
     let pair = Pair { id, generations: [vs_generation, pixel.as_ref().map_or(0, |(_, generation, _)| *generation)] };
@@ -460,7 +492,7 @@ fn seal(
     for receipt in [Some(vs_receipt), ps_receipt].into_iter().flatten() {
         if registrations.receipt_head(receipt) != Some(receipt.version_index.get()) { return Err(Refusal::HeaderChanged); }
     }
-    Ok(SealedPair { handle, vs: vs_receipt, ps: ps_receipt, ps_word: dsc.unwrap_or(0), early_auto })
+    Ok(SealedPair { handle, vs: vs_receipt, ps: ps_receipt, ps_word: dsc.unwrap_or(0) })
 }
 
 /// The recorder's check of a sealed pair's pixel stage: one Acquire load of the published head,
@@ -906,31 +938,6 @@ mod tests {
     }
 
     #[test]
-    fn shader_control_witness_can_only_refuse() {
-        use super::super::store_id::{HeaderInputs, PixelInputs};
-        let ps = RegisteredStage {
-            content: std::num::NonZeroU64::new(1).unwrap(),
-            ps_shader_control: Some(0x50),
-            inputs: HeaderInputs::Pixel(PixelInputs {
-                wave64: false, input_addr: 0, export_formats: 0, early_tests: false,
-                depth_export_format: 0, export_control: 0,
-            }),
-        };
-        let mismatch = EarlyOkDraw { z_write: true, s_write: false, shader_control_witness: 0x10 };
-        assert_eq!(checked_early_ok(ps, mismatch), Err(Unformed::ShaderControlWitnessDiffers));
-        let match_with_kill = EarlyOkDraw { z_write: true, s_write: false, shader_control_witness: 0x50 };
-        assert_eq!(checked_early_ok(ps, match_with_kill), Ok(false));
-        let match_no_writes = EarlyOkDraw { z_write: false, s_write: false, shader_control_witness: 0x50 };
-        assert_eq!(checked_early_ok(ps, match_no_writes), Ok(crate::gpu::tune::early_auto()));
-    }
-
-    #[test]
-    fn pixel_header_early_tests_cannot_supply_early_ok() {
-        let ps = PacketHeader { early: Some(true), ..header() };
-        assert_eq!(resolve(header(), Some(ps), Some(0), None, None), Resolved::Unformed(Unformed::EarlyOk));
-    }
-
-    #[test]
     fn t8_first_sight_is_write_once_and_changed_registration_looks_up_again() {
         let rows = Registrations::new(4, 2);
         let header = header();
@@ -939,7 +946,7 @@ mod tests {
             inputs: HeaderInputs::Vertex(VertexInputs { wave64: false, instance_location: None }),
         };
         let stamp = StageStamp { header_hash: header.hash, registered, program: None };
-        let id = StoreId::new(registered, None, Some(0), None, Err(Unformed::EarlyOk)).unwrap();
+        let id = StoreId::new(registered, None).unwrap();
         let pairs = Pairs::new(4);
         rows.publish(header.entry, 1, Some(stamp));
         let (first, _) = rows.get(header.entry).unwrap();
@@ -991,7 +998,7 @@ mod tests {
             content: std::num::NonZeroU64::new(0x42).unwrap(), ps_shader_control: None,
             inputs: HeaderInputs::Vertex(VertexInputs { wave64: false, instance_location: None }),
         };
-        let id = StoreId::new(registered, None, Some(0), None, Err(Unformed::EarlyOk)).unwrap();
+        let id = StoreId::new(registered, None).unwrap();
         let pairs = Pairs::new(1);
         let pair = Pair { id, generations: [1, 0] };
         assert_eq!(pairs.resolve(pair, || Resolved::Handle(0)), Resolved::Handle(0));
@@ -1006,8 +1013,6 @@ mod tests {
         use std::cell::{Cell, RefCell};
 
         const PS_WORD: u32 = 0x50;
-        const KILL: PresetWrites = PresetWrites { z_write: true, s_write: false };
-        const QUIET: PresetWrites = PresetWrites { z_write: false, s_write: false };
 
         fn ps_header() -> PacketHeader {
             PacketHeader { entry: 0x200, hash: 0x77, ..header() }
@@ -1038,45 +1043,32 @@ mod tests {
 
         /// A seal with a store that knows handle 5 and saves `saved` as its PS word.
         fn run(
-            rows: &Registrations, pairs: &Pairs, early_auto: bool, ps: bool, writes: Option<PresetWrites>,
+            rows: &Registrations, pairs: &Pairs, ps: bool,
             saved: Option<Option<u32>>, seen: &RefCell<Vec<StoreId>>,
         ) -> Result<SealedPair, Refusal> {
             let lookup = |id: &StoreId| { seen.borrow_mut().push(*id); Some(5) };
-            seal(rows, pairs, early_auto, header(), ps.then(ps_header), Some(0), None, writes, Some(&lookup), &|_| saved)
+            seal(rows, pairs, header(), ps.then(ps_header), Some(&lookup), &|_| saved)
         }
 
         #[test]
-        fn the_id_formed_from_the_registered_word_equals_the_old_resolves() {
-            for early_auto in [false, true] {
-                for writes in [QUIET, KILL, PresetWrites { z_write: false, s_write: true }] {
-                    let (rows, pairs) = tables(Some(PS_WORD));
-                    let seen = RefCell::new(Vec::new());
-                    let sealed = run(&rows, &pairs, early_auto, true, Some(writes), Some(Some(PS_WORD)), &seen).unwrap();
-                    // The old resolve forms it from the same word as its witness, and the preset's marks.
-                    let old = StoreId::new(vertex(), Some(pixel(Some(PS_WORD))), Some(0), None,
-                        native_early_ok(PS_WORD, alpha_to_mask_reset().unwrap(), writes.z_write, writes.s_write, early_auto)).unwrap();
-                    assert_eq!(*seen.borrow(), [old]);
-                    assert_eq!((sealed.handle, sealed.ps_word, sealed.early_auto), (5, PS_WORD, early_auto));
-                    assert!(sealed.ps.is_some());
-                }
-            }
-            // And with a matching witness, the old checked form gives the same value.
-            let witness = EarlyOkDraw { z_write: true, s_write: false, shader_control_witness: PS_WORD };
-            assert_eq!(checked_early_ok(pixel(Some(PS_WORD)), witness), sealed_early_ok(PS_WORD, Some(KILL), crate::gpu::tune::early_auto()));
-        }
-
-        #[test]
-        fn a_vertex_pair_needs_no_word_and_a_killing_pixel_stage_needs_the_marks() {
+        fn repeated_seals_use_one_id_and_handle() {
             let (rows, pairs) = tables(Some(PS_WORD));
             let seen = RefCell::new(Vec::new());
-            let vertex_only = run(&rows, &pairs, true, false, None, Some(None), &seen).unwrap();
-            assert_eq!((vertex_only.ps, vertex_only.ps_word), (None, 0));
-            // Bit 6 of the registered word is KILL_ENABLE.
-            assert_eq!(run(&rows, &pairs, true, true, None, Some(Some(PS_WORD)), &seen), Err(Refusal::StoreUnformed));
-            let (rows, pairs) = tables(Some(0x10));
-            assert!(run(&rows, &pairs, true, true, None, Some(Some(0x10)), &seen).is_ok(), "no kill: the marks do not matter");
+            for _ in 0..3 {
+                let sealed = run(&rows, &pairs, true, Some(Some(PS_WORD)), &seen).unwrap();
+                assert_eq!((sealed.handle, sealed.ps_word), (5, PS_WORD));
+                assert!(sealed.ps.is_some());
+            }
+            assert_eq!(*seen.borrow(), [StoreId::new(vertex(), Some(pixel(Some(PS_WORD)))).unwrap()]);
+        }
+
+        #[test]
+        fn a_pixel_pair_requires_a_registered_word() {
             let (rows, pairs) = tables(None);
-            assert_eq!(run(&rows, &pairs, true, true, Some(QUIET), Some(None), &seen), Err(Refusal::StoreUnformed));
+            let seen = RefCell::new(Vec::new());
+            let vertex_only = run(&rows, &pairs, false, Some(None), &seen).unwrap();
+            assert_eq!((vertex_only.ps, vertex_only.ps_word), (None, 0));
+            assert_eq!(run(&rows, &pairs, true, Some(None), &seen), Err(Refusal::StoreUnformed));
         }
 
         #[test]
@@ -1084,27 +1076,27 @@ mod tests {
             let (rows, pairs) = tables(Some(PS_WORD));
             let seen = RefCell::new(Vec::new());
             for saved in [Some(Some(0x10)), Some(None)] {
-                assert_eq!(run(&rows, &pairs, true, true, Some(QUIET), saved, &seen), Err(Refusal::ShaderControl));
+                assert_eq!(run(&rows, &pairs, true, saved, &seen), Err(Refusal::ShaderControl));
             }
-            assert_eq!(run(&rows, &pairs, true, true, Some(QUIET), None, &seen), Err(Refusal::StoreMiss));
+            assert_eq!(run(&rows, &pairs, true, None, &seen), Err(Refusal::StoreMiss));
         }
 
         #[test]
         fn misses_and_a_moved_header_refuse_by_name() {
             let (rows, pairs) = tables(Some(PS_WORD));
             let seen: RefCell<Vec<StoreId>> = RefCell::new(Vec::new());
-            let ps = |header| seal(&rows, &pairs, true, header, None, Some(0), None, None, Some(&|_| Some(1)), &|_| Some(None));
+            let ps = |header| seal(&rows, &pairs, header, None, Some(&|_| Some(1)), &|_| Some(None));
             assert_eq!(ps(PacketHeader { entry: 0x300, ..header() }), Err(Refusal::StoreMiss));
             assert_eq!(ps(PacketHeader { hash: 1, ..header() }), Err(Refusal::HeaderChanged));
             assert_eq!(ps(header()).map(|sealed| sealed.handle), Ok(1));
-            let no_device = seal(&rows, &pairs, true, header(), None, Some(0), None, None, None, &|_| Some(None));
+            let no_device = seal(&rows, &pairs, header(), None, None, &|_| Some(None));
             assert_eq!(no_device.err(), Some(Refusal::StoreMiss));
             assert!(seen.borrow().is_empty());
             let full = Pairs::new(1);
             let other = StageStamp { header_hash: 9, registered: vertex(), program: None };
             rows.publish(0x400, 3, Some(other));
-            let seal_at = |entry| seal(&rows, &full, true, PacketHeader { entry, hash: if entry == 0x400 { 9 } else { header().hash }, ..header() },
-                None, Some(0), None, None, Some(&|_| Some(1)), &|_| Some(None));
+            let seal_at = |entry| seal(&rows, &full, PacketHeader { entry, hash: if entry == 0x400 { 9 } else { header().hash }, ..header() },
+                None, Some(&|_| Some(1)), &|_| Some(None));
             assert!(seal_at(0x100).is_ok());
             assert_eq!(seal_at(0x400).err(), Some(Refusal::PairWaysFull));
         }
@@ -1113,7 +1105,7 @@ mod tests {
         fn a_registration_replaced_after_the_seal_is_a_header_change_at_the_recorder() {
             let (rows, pairs) = tables(Some(PS_WORD));
             let seen = RefCell::new(Vec::new());
-            let sealed = run(&rows, &pairs, true, true, Some(QUIET), Some(Some(PS_WORD)), &seen).unwrap();
+            let sealed = run(&rows, &pairs, true, Some(Some(PS_WORD)), &seen).unwrap();
             let ps = sealed.ps.unwrap();
             assert_eq!(recorder_check(Some(&rows), ps, sealed.ps_word, PS_WORD), Ok(()));
             rows.publish(0x200, 3, Some(StageStamp { header_hash: ps_header().hash, registered: pixel(Some(PS_WORD)), program: None }));
@@ -1125,21 +1117,17 @@ mod tests {
                 rows.publish(0x200, 3, Some(StageStamp { header_hash: ps_header().hash, registered: pixel(Some(PS_WORD)), program: None }));
                 Some(5)
             };
-            let sealed = seal(&rows, &pairs, true, header(), Some(ps_header()), Some(0), None, Some(QUIET), Some(&replace), &|_| Some(Some(PS_WORD)));
+            let sealed = seal(&rows, &pairs, header(), Some(ps_header()), Some(&replace), &|_| Some(Some(PS_WORD)));
             assert_eq!(sealed, Err(Refusal::HeaderChanged));
         }
 
         #[test]
-        fn a_live_word_or_a_flipped_tune_refuses_at_the_recorder() {
+        fn a_changed_live_word_refuses_at_the_recorder() {
             let (rows, pairs) = tables(Some(PS_WORD));
             let seen = RefCell::new(Vec::new());
-            let sealed = run(&rows, &pairs, true, true, Some(QUIET), Some(Some(PS_WORD)), &seen).unwrap();
+            let sealed = run(&rows, &pairs, true, Some(Some(PS_WORD)), &seen).unwrap();
             let ps = sealed.ps.unwrap();
             assert_eq!(recorder_check(Some(&rows), ps, sealed.ps_word, 0x10), Err(Refusal::ShaderControl));
-            assert_eq!(tune_check(true, true), Ok(()));
-            assert_eq!(tune_check(true, false), Err(Refusal::StoreUnformed));
-            assert_eq!(tune_check(false, true), Err(Refusal::StoreUnformed));
-            assert_eq!(SealedPair { early_auto: crate::gpu::tune::early_auto(), ..sealed }.tune_holds(), Ok(()));
         }
 
         #[test]
@@ -1147,7 +1135,7 @@ mod tests {
             let (rows, pairs) = tables(Some(PS_WORD));
             let seen = RefCell::new(Vec::new());
             PROBES.with(|probes| probes.set(0));
-            let sealed = run(&rows, &pairs, true, true, Some(QUIET), Some(Some(PS_WORD)), &seen).unwrap();
+            let sealed = run(&rows, &pairs, true, Some(Some(PS_WORD)), &seen).unwrap();
             assert_eq!(PROBES.with(Cell::get), 2, "a seal makes one address probe per stage");
             PROBES.with(|probes| probes.set(0));
             let ps = sealed.ps.unwrap();
@@ -1156,7 +1144,7 @@ mod tests {
             }
             assert_eq!(PROBES.with(Cell::get), 0);
             // A repeat seal of the same pair hits the pair table: the lookup runs once.
-            run(&rows, &pairs, true, true, Some(QUIET), Some(Some(PS_WORD)), &seen).unwrap();
+            run(&rows, &pairs, true, Some(Some(PS_WORD)), &seen).unwrap();
             assert_eq!(seen.borrow().len(), 1);
         }
 
@@ -1165,8 +1153,8 @@ mod tests {
             // This process has no DS_NATIVE_STORE: no store, no device, no registration table walk.
             PROBES.with(|probes| probes.set(0));
             assert!(!super::super::super::store::startup::enabled());
-            assert_eq!(resolve_at_seal(header(), Some(ps_header()), Some(1), None, Some(KILL)), Err(Refusal::StoreMiss));
-            assert_eq!(resolve_at_seal(header(), None, Some(0), None, None), Err(Refusal::StoreMiss));
+            assert_eq!(resolve_at_seal(header(), Some(ps_header())), Err(Refusal::StoreMiss));
+            assert_eq!(resolve_at_seal(header(), None), Err(Refusal::StoreMiss));
             assert_eq!(PROBES.with(Cell::get), 0, "no address probe");
             assert!(plan::lowered(0).is_none());
             assert!(plan::resource_facts(0).is_none());
@@ -1187,9 +1175,35 @@ mod tests {
         fn unarmed_the_seal_returns_before_any_probe() {
             PROBES.with(|probes| probes.set(0));
             assert!(!super::super::super::store::startup::enabled());
-            assert_eq!(resolve_at_seal(header(), None, Some(0), None, None), Err(Refusal::StoreMiss));
+            assert_eq!(resolve_at_seal(header(), None), Err(Refusal::StoreMiss));
             assert_eq!(PROBES.with(Cell::get), 0);
         }
+    }
+}
+
+#[cfg(test)]
+mod mrt_tests {
+    use super::*;
+    use ash::vk::Format as F;
+
+    #[test]
+    fn checks_only_emitted_and_bound_outputs() {
+        use MrtClass::{Float, Sint, Uint};
+        let mut expected = [None; 8];
+        expected[..3].copy_from_slice(&[Some(Float), Some(Uint), Some(Sint)]);
+        let mut views = [None; 8];
+        views[..4].copy_from_slice(&[Some(F::B8G8R8A8_SRGB), Some(F::R16_UINT), Some(F::R32_SINT), Some(F::UNDEFINED)]);
+        assert_eq!(check_mrt_classes(&expected, &views), Ok(()));
+        views[1] = Some(F::R16_SINT);
+        let mismatch = mrt::Refusal::ClassMismatch { slot: 1, expected: Uint, observed: Sint };
+        assert_eq!(check_mrt_classes(&expected, &views), Err(mismatch));
+        assert_eq!(mismatch.to_string(), "mrt_class_mismatch slot=1 expected=uint observed=sint");
+        views[1] = Some(F::UNDEFINED);
+        assert_eq!(check_mrt_classes(&expected, &views), Err(mrt::Refusal::TargetClassUnknown { slot: 1 }));
+        assert_eq!(check_mrt_classes(&[None; 8], &views), Ok(()));
+        views[1] = None;
+        assert_eq!(check_mrt_classes(&expected, &views), Ok(()));
+        assert_eq!(mrt_check(0, &views), Err(mrt::Refusal::StoreMiss));
     }
 }
 

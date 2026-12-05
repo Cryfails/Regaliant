@@ -1069,8 +1069,6 @@ pub(super) const FIELDS: &[Field] = &[
     missing("spec.vertex.user_sgprs", CREATED, "no_vertex_user_range_receipt"),
     missing("spec.pixel.user_sgprs", CREATED, "no_pixel_user_range_receipt"),
     missing("spec.pixel.interpolation", BIND, "no_paired_semantics_receipt"),
-    missing("spec.pixel.mrt_number_class", 0x912080, "no_mrt_number_class_receipt"),
-    missing("spec.pixel.early_ok", 0x911ab0, "no_early_ok_receipt"),
     missing("argument.modifier", ISSUE_SELECTION, "no_argument_modifier_receipt"),
     leaf("argument.instance_location", ISSUE_SELECTION, LowerLeaf::InstanceLocation),
     header_field("spec.vertex.wave_size"),
@@ -1156,8 +1154,6 @@ pub(super) fn project(
                 None => unreadable("shader_semantic_pair_unproved", BIND),
             }
         }
-        "spec.pixel.mrt_number_class" => unreadable("shader_mrt_number_class_unproved", 0x912080),
-        "spec.pixel.early_ok" => unreadable("shader_early_ok_state_unproved", 0x911ab0),
         "argument.modifier" => bound.modifier.map_or(FieldState::Unreadable(SPECIALS_READ), |modifier| {
             FieldState::Read(Value::U64(modifier))
         }),

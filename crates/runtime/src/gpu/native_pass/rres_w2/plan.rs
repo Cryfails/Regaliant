@@ -20,7 +20,7 @@ pub(in crate::gpu::native_pass) fn seal(vs: Option<PacketHeader>, pixel_absent: 
     if !vs.complete || !pixel_absent {
         return Seal::Unsealed;
     }
-    match store_client::resolve(vs, None, None, None, None) {
+    match store_client::resolve(vs, None) {
         store_client::Resolved::Handle(handle) => Seal::Handle(handle),
         store_client::Resolved::Miss => Seal::Missing,
         // A header that no longer matches its registration is an unsealed id,

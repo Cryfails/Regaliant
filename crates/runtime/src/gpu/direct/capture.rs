@@ -1,12 +1,13 @@
 //! Bounded capture of the input to ahead-of-time shader objects.
 
 use super::bindings::ResourceWriteBits;
-use super::store_id::{Fnv, PresetWrites, StoreId, RegisteredStage, Unformed, alpha_to_mask_reset, captured_early_ok, content_hash, native_early_ok, recorded_shader_control};
+use super::store_id::{Fnv, StoreId, RegisteredStage, Unformed, content_hash, recorded_shader_control};
 use super::store::{
     Counts, Family, Manifest, NativeTag, NativeTags, PairRow, Program, StageRecord, MAX_CODE_WORDS, MAX_HEADER_BYTES,
     atomic_write, checksum, child, independent_path, normalize_header, words_hash,
 };
 use crate::gpu::shaders::{Instructions, Prepared, Translated, hash_words};
+use crate::mem::{CopyRefusal, CopyRefusalCause, copy_checked_reason};
 use std::cell::{Cell, UnsafeCell};
 use rdna::analysis::{ResKind, Resource};
 use std::collections::BTreeMap;
@@ -38,6 +39,233 @@ static CAPTURE_MODE: AtomicU8 = AtomicU8::new(NO_REQUEST);
 static STATE: OnceLock<Capture> = OnceLock::new();
 static REQUEST: OnceLock<Request> = OnceLock::new();
 
+#[derive(Clone, Copy)]
+#[repr(usize)]
+enum CopySite {
+    NativeCopy,
+    Registration,
+    RegistrationFallback,
+    HeaderSnapshot,
+}
+
+impl CopySite {
+    const ALL: [Self; 4] = [Self::NativeCopy, Self::Registration, Self::RegistrationFallback, Self::HeaderSnapshot];
+    const NAMES: [&str; 4] = ["native_copy", "registration", "registration_fallback", "header_snapshot"];
+
+    fn read_with_retry<T, E>(self, mut read: impl FnMut(&mut CaptureReader) -> Result<T, E>) -> Result<T, CaptureReadError<E>> {
+        let first = self.attempt(&mut read);
+        if let Err(CaptureReadError::Refused { diagnostic, .. }) = &first {
+            if diagnostic.is_generation() {
+                diagnostic.report(self);
+                return self.retry(read);
+            }
+            if !matches!(self, Self::NativeCopy) {
+                diagnostic.report(self);
+            }
+        }
+        first
+    }
+
+    fn attempt<T, E>(self, read: impl FnOnce(&mut CaptureReader) -> Result<T, E>) -> Result<T, CaptureReadError<E>> {
+        let mut reader = CaptureReader {
+            #[cfg(test)]
+            site: self,
+            map: crate::mem::MAP_GEN.load(Acquire),
+            diagnostic: None,
+        };
+        read(&mut reader).map_err(|error| match reader.diagnostic {
+            Some(diagnostic) => CaptureReadError::Refused { diagnostic, error, retried: false },
+            None => CaptureReadError::Invalid(error),
+        })
+    }
+
+    #[cold]
+    fn retry<T, E>(self, mut read: impl FnMut(&mut CaptureReader) -> Result<T, E>) -> Result<T, CaptureReadError<E>> {
+        let second = self.attempt(&mut read);
+        let shadow_ok = second.is_ok();
+        let mut result = match &second {
+            Err(CaptureReadError::Refused { diagnostic, .. }) if diagnostic.is_generation() => {
+                diagnostic.report(self);
+                self.attempt(read)
+            }
+            _ => second,
+        };
+        if let Err(CaptureReadError::Refused { diagnostic, retried, .. }) = &mut result {
+            *retried = true;
+            if matches!(self, Self::NativeCopy) {
+                return result;
+            }
+            diagnostic.report(self);
+        }
+        // The first retry also supplies the old native shadow digest verdict.
+        if matches!(self, Self::NativeCopy) {
+            record_shadow(shadow_ok);
+        }
+        self.record_retry(result.is_ok());
+        result
+    }
+
+    fn record_retry(self, ok: bool) {
+        with_diagnostics(|d| {
+            let counters = if ok { &d.retry_ok } else { &d.retry_fail };
+            counters[self as usize].fetch_add(1, Relaxed);
+        });
+    }
+
+    #[cold]
+    fn refused(self, addr: u64, len: usize, map: u64, refusal: &CopyRefusal) {
+        #[cfg(test)]
+        BEFORE_COPY_REFUSAL.with(|hook| {
+            if let Some(before_refusal) = hook.borrow_mut().as_mut() {
+                before_refusal();
+            }
+        });
+        if with_diagnostics(|d| d.record_refusal(self, refusal.cause)) {
+            crate::info!("{}", self.refusal_line(addr, len, map, refusal));
+        }
+    }
+
+    fn refusal_line(self, addr: u64, len: usize, gen_expected: u64, refusal: &CopyRefusal) -> String {
+        let site = Self::NAMES[self as usize];
+        let cause = CopyRefusalCause::NAMES[refusal.cause as usize];
+        let (state, protect, armed, held) = refusal.log_details(addr, len);
+        let (armed, held) = (u8::from(armed), u8::from(held));
+        let CopyRefusal { gen_now, err, .. } = *refusal;
+        format!("A7 COPY_REFUSAL site={site} cause={cause} addr={addr:#x} len={len} gen_expected={gen_expected} gen_now={gen_now} state={state:#x} protect={protect:#x} armed={armed} held={held} err={err}")
+    }
+}
+
+struct CaptureRefusal {
+    addr: u64,
+    len: usize,
+    map: u64,
+    refusal: CopyRefusal,
+}
+
+impl CaptureRefusal {
+    fn is_generation(&self) -> bool {
+        matches!(self.refusal.cause, CopyRefusalCause::GenEntry | CopyRefusalCause::GenMid | CopyRefusalCause::GenPost)
+    }
+
+    fn report(&self, site: CopySite) {
+        site.refused(self.addr, self.len, self.map, &self.refusal);
+    }
+}
+
+enum CaptureReadError<E> {
+    Refused { diagnostic: CaptureRefusal, error: E, retried: bool },
+    Invalid(E),
+}
+
+struct CaptureReader {
+    #[cfg(test)]
+    site: CopySite,
+    map: u64,
+    diagnostic: Option<CaptureRefusal>,
+}
+
+impl CaptureReader {
+    fn read(&mut self, addr: u64, bytes: &mut [u8]) -> Option<()> {
+        #[cfg(test)]
+        let (addr, map) = BEFORE_CAPTURE_READ.with(|hook| {
+            hook.borrow_mut().as_mut().map_or((addr, self.map), |read| read(self.site, addr, self.map))
+        });
+        #[cfg(not(test))]
+        let map = self.map;
+        match copy_checked_reason(addr, bytes, map) {
+            Ok(()) => Some(()),
+            Err(refusal) => {
+                self.diagnostic = Some(CaptureRefusal { addr, len: bytes.len(), map, refusal });
+                None
+            }
+        }
+    }
+}
+
+const NOT_ACCEPTED: u8 = 0;
+const RETAIN: u8 = 1;
+const REUSE_NONE: u8 = 2;
+const DRAIN_CODE: u8 = 3;
+const DRAIN_BASE: u8 = 4;
+
+struct Diagnostics {
+    copy_refusals: [[AtomicU64; 11]; 4],
+    refusal_lines: [AtomicU64; 4],
+    retry_ok: [AtomicU64; 4],
+    retry_fail: [AtomicU64; 4],
+    shadow_ok: AtomicU64,
+    shadow_fail: AtomicU64,
+    stamp_registration: AtomicU64,
+    stamp_snapshot: AtomicU64,
+    unreadable: [AtomicU64; 5],
+}
+
+impl Diagnostics {
+    const fn new() -> Self {
+        Self {
+            copy_refusals: [const { [const { AtomicU64::new(0) }; 11] }; 4],
+            refusal_lines: [const { AtomicU64::new(0) }; 4],
+            retry_ok: [const { AtomicU64::new(0) }; 4],
+            retry_fail: [const { AtomicU64::new(0) }; 4],
+            shadow_ok: AtomicU64::new(0),
+            shadow_fail: AtomicU64::new(0),
+            stamp_registration: AtomicU64::new(0),
+            stamp_snapshot: AtomicU64::new(0),
+            unreadable: [const { AtomicU64::new(0) }; 5],
+        }
+    }
+
+    fn record_refusal(&self, site: CopySite, cause: CopyRefusalCause) -> bool {
+        self.copy_refusals[site as usize][cause as usize].fetch_add(1, Relaxed);
+        self.refusal_lines[site as usize].fetch_add(1, Relaxed) < 8
+    }
+
+    fn copy_row(&self, site: CopySite) -> String {
+        use std::fmt::Write as _;
+        let mut row = format!("A7 COPY_REFUSALS site={}", CopySite::NAMES[site as usize]);
+        for (name, count) in CopyRefusalCause::NAMES.iter().zip(&self.copy_refusals[site as usize]) {
+            write!(&mut row, " {name}={}", count.load(Relaxed)).unwrap();
+        }
+        if matches!(site, CopySite::NativeCopy) {
+            write!(&mut row, " shadow_ok={} shadow_fail={}", self.shadow_ok.load(Relaxed), self.shadow_fail.load(Relaxed)).unwrap();
+        }
+        write!(&mut row, " retry_ok={} retry_fail={}",
+            self.retry_ok[site as usize].load(Relaxed), self.retry_fail[site as usize].load(Relaxed)).unwrap();
+        row
+    }
+
+    fn rows(&self) -> [String; 6] {
+        let [native, registration, fallback, snapshot] = CopySite::ALL.map(|site| self.copy_row(site));
+        let stamps = format!("A7 STAMP_UNREADABLE registration={} snapshot={}",
+            self.stamp_registration.load(Relaxed), self.stamp_snapshot.load(Relaxed));
+        let [not_accepted, retain, reuse_none, drain_code, drain_base] = self.unreadable.each_ref().map(|n| n.load(Relaxed));
+        let total = not_accepted + retain + reuse_none + drain_code + drain_base;
+        let draws = format!("A7 UNREADABLE_DRAWS not_accepted={not_accepted} retain={retain} reuse_none={reuse_none} drain_code={drain_code} drain_base={drain_base} total={total}");
+        [native, registration, fallback, snapshot, stamps, draws]
+    }
+}
+
+#[cfg(not(test))]
+static A7_DIAGNOSTICS: Diagnostics = Diagnostics::new();
+
+#[cfg(test)]
+thread_local! {
+    // Keep counter assertions independent of other capture fixtures.
+    static A7_DIAGNOSTICS: Diagnostics = const { Diagnostics::new() };
+}
+
+fn with_diagnostics<T>(f: impl FnOnce(&Diagnostics) -> T) -> T {
+    #[cfg(not(test))]
+    return f(&A7_DIAGNOSTICS);
+    #[cfg(test)]
+    A7_DIAGNOSTICS.with(f)
+}
+
+#[cold]
+fn unreadable(origin: u8, draws: u64) {
+    with_diagnostics(|d| d.unreadable[usize::from(origin)].fetch_add(draws, Relaxed));
+}
+
 struct Request {
     path: PathBuf,
     existing: PathBuf,
@@ -51,6 +279,10 @@ thread_local! {
     static TEST_CAPTURE: Cell<Option<&'static Capture>> = const { Cell::new(None) };
     static TEST_CAPTURE_PAUSED: Cell<bool> = const { Cell::new(false) };
     static BEFORE_NATIVE_COPY: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    static BEFORE_SHADOW_COPY: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+    static BEFORE_COPY_REFUSAL: std::cell::RefCell<Option<Box<dyn FnMut()>>> = const { std::cell::RefCell::new(None) };
+    static BEFORE_CAPTURE_READ: std::cell::RefCell<Option<Box<dyn FnMut(CopySite, u64, u64) -> (u64, u64)>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Select the capture-capable loops even when capture will activate later.
@@ -141,6 +373,12 @@ struct CodeArena {
     used: AtomicUsize,
 }
 
+enum NativeCopyError {
+    Capacity,
+    Changed,
+    Read,
+}
+
 impl CodeArena {
     fn new(size: usize) -> Self {
         Self {
@@ -171,25 +409,27 @@ impl CodeArena {
         Some(())
     }
 
-    fn capture(&self, addr: u64, source: NativeSource, span: CodeSpan) -> Result<NativeRegistration, Unformed> {
+    fn capture(&self, addr: u64, source: NativeSource, span: CodeSpan) -> Result<NativeRegistration, CaptureReadError<NativeCopyError>> {
         #[cfg(test)]
         if let Some(before_copy) = BEFORE_NATIVE_COPY.with(|hook| hook.borrow_mut().take()) {
             before_copy();
         }
-        let map = crate::mem::MAP_GEN.load(Acquire);
+        CopySite::NativeCopy.read_with_retry(|reader| self.copy_source(addr, source, span, reader))
+    }
+
+    fn copy_source(&self, addr: u64, source: NativeSource, span: CodeSpan, reader: &mut CaptureReader) -> Result<NativeRegistration, NativeCopyError> {
         let mut block = [0u8; 4096];
         let mut digest = Fnv::new();
         let mut offset = 0;
         while offset < source.len {
             let bytes = &mut block[..(source.len - offset).min(4096)];
-            crate::mem::copy_checked_diagnostic(addr + offset as u64, bytes, map)
-                .ok_or(Unformed::RegisteredBytes)?;
-            self.copy(span, offset, bytes).ok_or(Unformed::CodeCapacity)?;
+            reader.read(addr + offset as u64, bytes).ok_or(NativeCopyError::Read)?;
+            self.copy(span, offset, bytes).ok_or(NativeCopyError::Capacity)?;
             digest.bytes(bytes);
             offset += bytes.len();
         }
         if digest.finish() != source.code_hash {
-            return Err(Unformed::CodeChanged);
+            return Err(NativeCopyError::Changed);
         }
         // A retry can reuse a larger reservation. Publish only the bytes copied.
         Ok(NativeRegistration { stage: source.stage, code: CodeSpan { len: offset, ..span } })
@@ -204,6 +444,37 @@ impl CodeArena {
         let bytes = unsafe { std::slice::from_raw_parts(self.bytes.as_ptr().cast::<u8>().add(span.offset), len) };
         bytes.chunks_exact(4).zip(words).all(|(bytes, word)| bytes == word.to_le_bytes())
     }
+}
+
+#[cold]
+fn count_shadow_copy(addr: u64, source: NativeSource) {
+    #[cfg(test)]
+    if let Some(before_copy) = BEFORE_SHADOW_COPY.with(|hook| hook.borrow_mut().take()) {
+        before_copy();
+    }
+    // Restart the digest at the beginning of the source using only scratch space.
+    let mut block = [0u8; 4096];
+    let matches = 'shadow: {
+        let map = crate::mem::MAP_GEN.load(Acquire);
+        let mut digest = Fnv::new();
+        let block_len = block.len();
+        for offset in (0..source.len).step_by(block_len) {
+            let bytes = &mut block[..(source.len - offset).min(block_len)];
+            if copy_checked_reason(addr + offset as u64, bytes, map).is_err() {
+                break 'shadow false;
+            }
+            digest.bytes(bytes);
+        }
+        digest.finish() == source.code_hash
+    };
+    record_shadow(matches);
+}
+
+fn record_shadow(matches: bool) {
+    with_diagnostics(|d| {
+        let count = if matches { &d.shadow_ok } else { &d.shadow_fail };
+        count.fetch_add(1, Relaxed);
+    });
 }
 
 #[derive(Clone, Copy)]
@@ -296,17 +567,28 @@ impl NativeWitness {
         if span.is_none() {
             *span = arena.reserve(source.len);
         }
-        let result = span.ok_or(Unformed::CodeCapacity).and_then(|span| arena.capture(addr, source, span));
-        let state = match result {
+        let result = span.ok_or(CaptureReadError::Invalid(NativeCopyError::Capacity))
+            .and_then(|span| arena.capture(addr, source, span));
+        let state = match &result {
             Ok(verified) => {
-                unsafe { (*self.verified.get()).write(verified) };
+                unsafe { (*self.verified.get()).write(*verified) };
                 Self::VERIFIED
             }
-            Err(Unformed::CodeCapacity) => Self::FULL,
-            Err(Unformed::CodeChanged) => Self::CODE_CHANGED,
-            Err(_) => Self::READ_FAILED,
+            Err(CaptureReadError::Invalid(NativeCopyError::Capacity)) => Self::FULL,
+            Err(CaptureReadError::Invalid(NativeCopyError::Changed)) => Self::CODE_CHANGED,
+            Err(CaptureReadError::Invalid(NativeCopyError::Read) | CaptureReadError::Refused { .. }) => Self::READ_FAILED,
         };
         self.state.store(state, Release);
+        // A registration can retry as soon as READ_FAILED is published.
+        if let Err(CaptureReadError::Refused { diagnostic, retried, .. }) = result {
+            diagnostic.report(CopySite::NativeCopy);
+            if retried {
+                record_shadow(false);
+                CopySite::NativeCopy.record_retry(false);
+            } else {
+                count_shadow_copy(addr, source);
+            }
+        }
     }
 
     fn get(&self) -> Result<NativeRegistration, Unformed> {
@@ -329,27 +611,29 @@ struct Header {
 
 impl Header {
     fn snapshot(h: u64, program_lo: u32) -> Option<Self> {
+        CopySite::HeaderSnapshot.read_with_retry(|reader| Self::read(h, program_lo, reader)).ok()
+    }
+
+    fn read(h: u64, program_lo: u32, reader: &mut CaptureReader) -> Result<Self, ()> {
         use crate::hle::libs::agc::shader::{CX_REGS, NUM_CX, NUM_SH, SH_REGS};
-        let map = crate::mem::MAP_GEN.load(Acquire);
-        let copy = |addr, dst: &mut [u8]| crate::mem::copy_checked_diagnostic(addr, dst, map);
         let mut data = Self {
             len: 0x1e, hash: 0, bytes: [0; MAX_HEADER_BYTES], native: NativeWitness::new(Unformed::RegisteredBytes),
         };
-        copy(h + 0x40, &mut data.bytes[..data.len])?;
+        reader.read(h + 0x40, &mut data.bytes[..data.len]).ok_or(())?;
         let cx = usize::from(data.bytes[(NUM_CX - 0x40) as usize]);
         let sh = usize::from(data.bytes[(NUM_SH - 0x40) as usize]);
         for (field, count) in [(CX_REGS, cx), (SH_REGS, sh)] {
             if count != 0 {
                 let mut ptr = [0; 8];
-                copy(h + field, &mut ptr)?;
+                reader.read(h + field, &mut ptr).ok_or(())?;
                 let end = data.len + count * 8;
-                copy(u64::from_le_bytes(ptr), &mut data.bytes[data.len..end])?;
+                reader.read(u64::from_le_bytes(ptr), &mut data.bytes[data.len..end]).ok_or(())?;
                 data.len = end;
             }
         }
-        normalize_header(&mut data.bytes[..data.len], cx, program_lo)?;
+        normalize_header(&mut data.bytes[..data.len], cx, program_lo).ok_or(())?;
         data.hash = checksum(&data.bytes[..data.len]);
-        Some(data)
+        Ok(data)
     }
 }
 
@@ -637,7 +921,7 @@ impl Shard {
         }
     }
 
-    fn record_counts(&mut self, family: Family, outcome: Result<(), DropReason>) -> bool {
+    fn record_counts(&mut self, family: Family, outcome: Result<(), DropReason>, origin: u8) -> bool {
         let Ok(at) = slot(&self.counts, family, family_hash(family), &self.counts_probe) else {
             return false;
         };
@@ -647,7 +931,12 @@ impl Shard {
         counts.draws += 1;
         match outcome {
             Ok(()) => counts.recorded += 1,
-            Err(reason) => reason.count(counts, 1),
+            Err(reason) => {
+                reason.count(counts, 1);
+                if reason == DropReason::Unreadable {
+                    unreadable(origin, 1);
+                }
+            }
         }
         true
     }
@@ -705,19 +994,13 @@ struct PairKey {
     vs: StageKey,
     ps: Option<StageKey>,
     push: bool,
-    color_count: Option<u8>,
-    /// The selected preset's write marks. Two presets for one pair are two keys.
-    writes: Option<PresetWrites>,
 }
 
 impl PairKey {
     fn hash(self) -> usize {
         let vs = combine_hash(family_hash(self.family) as u64, stage_seed(self.vs));
         let stages = combine_hash(vs, self.ps.map_or(0, stage_seed));
-        let color = self.color_count.map_or(0, |n| u64::from(n) + 1);
-        // None adds no bits, so a key without marks hashes as it did before they existed.
-        let writes = self.writes.map_or(0, |w| 1 + u64::from(w.z_write) + 2 * u64::from(w.s_write));
-        mix(combine_hash(stages, u64::from(self.push) | (color << 1) | (writes << 8)))
+        combine_hash(stages, u64::from(self.push)) as usize
     }
 }
 
@@ -749,31 +1032,6 @@ pub(in crate::gpu) struct DrawPair(&'static RetainedPair);
 struct Sample {
     pair: DrawPair,
     draws: u64,
-    early_ok: EarlyOkObservations,
-}
-
-/// Old-core register snapshot, used only to check the native answer.
-#[derive(Clone, Copy)]
-pub(in crate::gpu) struct EarlyOkWitness {
-    pub shader_control: u32,
-    pub z_write: bool,
-    pub s_write: bool,
-    pub early_auto: bool,
-}
-
-#[derive(Default)]
-struct EarlyOkObservations {
-    first_control: Option<u32>,
-    control_changed: bool,
-    states: u8,
-}
-
-impl EarlyOkObservations {
-    fn see(&mut self, witness: EarlyOkWitness) {
-        self.control_changed |= *self.first_control.get_or_insert(witness.shader_control) != witness.shader_control;
-        let state = u8::from(witness.z_write) | (u8::from(witness.s_write) << 1) | (u8::from(witness.early_auto) << 2);
-        self.states |= 1 << state;
-    }
 }
 
 impl Capture {
@@ -862,10 +1120,8 @@ struct CaptureState {
     state: &'static Capture,
     family: Family,
     shard: usize,
-    color_count: Option<u8>,
     outcome: Result<(), DropReason>,
-    early_ok: Option<EarlyOkWitness>,
-    writes: Option<PresetWrites>,
+    origin: u8,
 }
 
 pub(crate) fn configure(existing: impl FnOnce() -> PathBuf, default_store: impl FnOnce() -> PathBuf, miss_input: Option<&Path>) -> Result<(), String> {
@@ -929,31 +1185,38 @@ pub(crate) fn registered_stage(kind: u8, header: u64, code: u64, stamp_store: bo
 
 fn read_registration(header: u64, code: u64, stamp_store: bool) -> Result<RegisteredSource, DropReason> {
     let _flight = Capture::enter().ok_or(DropReason::Busy)?;
-    let map = crate::mem::MAP_GEN.load(Acquire);
-    let read = |addr, dst: &mut [u8]| crate::mem::copy_checked_diagnostic(addr, dst, map);
-    let mut digest = Fnv::new();
-    let mut len = 0;
-    let native = super::store::startup::measure_registration(stamp_store, |hashed| RegisteredStage::read_with_code(header, code, read, hashed, |size, _, bytes| {
-        len = size;
-        digest.bytes(bytes);
-        Some(())
-    })).map(|stage| NativeSource { stage, len, code_hash: digest.finish() });
+    let native = super::store::startup::measure_registration(stamp_store, |mut hashed| {
+        CopySite::Registration.read_with_retry(|reader| {
+            let mut digest = Fnv::new();
+            let mut len = 0;
+            let stage = RegisteredStage::read_with_code(header, code,
+                |addr, dst| reader.read(addr, dst), hashed.as_deref_mut(), |size, _, bytes| {
+                    len = size;
+                    digest.bytes(bytes);
+                    Some(())
+                })?;
+            Ok(NativeSource { stage, len, code_hash: digest.finish() })
+        })
+    });
 
-    let content = match native {
-        Ok(source) => source.stage.content,
-        // A native layout or input rejection still has its own program identity.
-        Err(_) => {
-            let mut sizes = [0; 8];
-            read(header + 0x40, &mut sizes).ok_or(DropReason::Unreadable)?;
-            let header_len = u64::from(u32::from_le_bytes(sizes[..4].try_into().unwrap()));
-            let code_len = u64::from(u32::from_le_bytes(sizes[4..].try_into().unwrap()));
-            let header_len = if (0x60..=0x10000).contains(&header_len) { header_len } else { 0x60 };
-            if !(4..=0x100000).contains(&code_len) {
-                return Err(DropReason::Unreadable);
-            }
-            let h_end = header.checked_add(header_len).ok_or(DropReason::Unreadable)?;
-            let c_end = code.checked_add(code_len).ok_or(DropReason::Unreadable)?;
-            content_hash(header..h_end, code..c_end, read).ok_or(DropReason::Unreadable)?
+    let (native, content) = match native {
+        Ok(source) => (Ok(source), source.stage.content),
+        // A failed native registration can still have its own program identity.
+        Err(CaptureReadError::Invalid(reason) | CaptureReadError::Refused { error: reason, .. }) => {
+            let content = CopySite::RegistrationFallback.read_with_retry(|reader| {
+                let mut sizes = [0; 8];
+                reader.read(header + 0x40, &mut sizes).ok_or(())?;
+                let header_len = u64::from(u32::from_le_bytes(sizes[..4].try_into().unwrap()));
+                let code_len = u64::from(u32::from_le_bytes(sizes[4..].try_into().unwrap()));
+                let header_len = if (0x60..=0x10000).contains(&header_len) { header_len } else { 0x60 };
+                if !(4..=0x100000).contains(&code_len) {
+                    return Err(());
+                }
+                let h_end = header.checked_add(header_len).ok_or(())?;
+                let c_end = code.checked_add(code_len).ok_or(())?;
+                content_hash(header..h_end, code..c_end, |addr, dst| reader.read(addr, dst)).ok_or(())
+            }).map_err(|_| DropReason::Unreadable)?;
+            (Err(reason), content)
         }
     };
     Ok(RegisteredSource { code, content: content.get(), native })
@@ -964,8 +1227,15 @@ pub(crate) fn shader_created(addr: u64, header: u64, program_lo: u32, source: Re
         let flight = Capture::enter().ok_or(DropReason::Busy)?;
         let state = flight.0;
         state.header_events.fetch_add(1, Relaxed);
-        let source = source.0?;
-        let mut header = Header::snapshot(header, program_lo).ok_or(DropReason::Unreadable)?;
+        let source = source.0.inspect_err(|reason| {
+            if *reason == DropReason::Unreadable {
+                with_diagnostics(|d| d.stamp_registration.fetch_add(1, Relaxed));
+            }
+        })?;
+        let mut header = Header::snapshot(header, program_lo).ok_or_else(|| {
+            with_diagnostics(|d| d.stamp_snapshot.fetch_add(1, Relaxed));
+            DropReason::Unreadable
+        })?;
         let content = combine_hash(source.content, header.hash);
         let key = (addr, content);
         let native = if source.code == addr { source.native } else { Err(Unformed::RegisteredLayout) };
@@ -1025,29 +1295,18 @@ fn thread_shard(state: &Capture) -> Option<usize> {
 }
 
 impl CaptureScope {
-    pub(in crate::gpu) fn for_draw(at: u64, regs: &impl crate::gpu::shaders::RegRead) -> Option<Self> {
-        use crate::gpu::native_pass::packet;
-        let ((section, draw_index), color_count, preset) = packet::current_capture_origin(at)?;
+    pub(in crate::gpu) fn for_draw(at: u64) -> Option<Self> {
+        let ((section, draw_index), _, _) = crate::gpu::native_pass::packet::current_capture_origin(at)?;
         let flight = Capture::enter()?;
         if flight.0.misses_only { return None; }
         let shard = thread_shard(flight.0)?;
-        let witness = crate::gpu::shaders::early_ok_witness(regs);
-        // The one place that supplies the preset: the walk's own 32 preset bytes, if it read them.
-        let writes = scope_writes(preset.as_ref());
-        Some(Self::open_with(flight, shard, Family(section, draw_index), color_count, Some(witness), writes))
+        Some(Self::open(flight, shard, Family(section, draw_index)))
     }
 
-    fn open(
-        flight: Flight, shard: usize, family: Family, color_count: Option<u8>, early_ok: Option<EarlyOkWitness>,
-    ) -> Self {
-        Self::open_with(flight, shard, family, color_count, early_ok, None)
-    }
-
-    fn open_with(
-        flight: Flight, shard: usize, family: Family, color_count: Option<u8>, early_ok: Option<EarlyOkWitness>,
-        writes: Option<PresetWrites>,
-    ) -> Self {
-        let packet = CaptureState { state: flight.0, family, shard, color_count, outcome: Err(DropReason::Unreadable), early_ok, writes };
+    fn open(flight: Flight, shard: usize, family: Family) -> Self {
+        let packet = CaptureState {
+            state: flight.0, family, shard, outcome: Err(DropReason::Unreadable), origin: NOT_ACCEPTED,
+        };
         Self { previous: CAPTURE_SCOPE.with(|slot| slot.replace(Some(packet))), flight }
     }
 }
@@ -1058,40 +1317,20 @@ impl Drop for CaptureScope {
             let state = self.flight.0;
             // Only this thread accesses its shard while the flight is live.
             let shard = unsafe { &mut *state.shards[packet.shard].get() };
-            if !shard.record_counts(packet.family, packet.outcome) {
+            if !shard.record_counts(packet.family, packet.outcome, packet.origin) {
                 state.overflow.store(true, Relaxed);
             }
         }
     }
 }
 
-/// The write marks of a walk's preset bytes: None for no preset or an unmapped selector.
-fn scope_writes(preset: Option<&[u8; 32]>) -> Option<PresetWrites> {
-    preset.and_then(PresetWrites::from_preset)
-}
-
-fn record(
-    shard: &mut Shard, family: Family, pair: DrawPair, color_count: Option<u8>, early_ok: Option<EarlyOkWitness>,
-) -> Result<(), DropReason> {
-    record_with(shard, family, pair, color_count, early_ok, None)
-}
-
-fn record_with(
-    shard: &mut Shard, family: Family, pair: DrawPair, color_count: Option<u8>, early_ok: Option<EarlyOkWitness>,
-    writes: Option<PresetWrites>,
-) -> Result<(), DropReason> {
+fn record(shard: &mut Shard, family: Family, pair: DrawPair) -> Result<(), DropReason> {
     let stages = pair.0;
-    let ps = stages.ps.as_ref();
     let key = PairKey {
-        family, vs: stages.vs.key(), ps: ps.map(StageSample::key), push: stages.push, color_count: ps.and(color_count),
-        // Marks matter only to a pixel stage's early_ok.
-        writes: ps.and(writes),
+        family, vs: stages.vs.key(), ps: stages.ps.as_ref().map(StageSample::key), push: stages.push,
     };
     let at = slot(&shard.pairs, key, key.hash(), &shard.pairs_probe)?;
-    let (_, sample) = shard.pairs[at].get_or_insert((key, Sample { pair, draws: 0, early_ok: EarlyOkObservations::default() }));
-    if let Some(witness) = ps.and(early_ok) {
-        sample.early_ok.see(witness);
-    }
+    let (_, sample) = shard.pairs[at].get_or_insert((key, Sample { pair, draws: 0 }));
     sample.draws += 1;
     Ok(())
 }
@@ -1101,7 +1340,7 @@ fn record_with(
 pub(in crate::gpu) fn accepted_full(vs: &Prepared, ps: Option<&Prepared>, push: bool) -> Option<DrawPair> {
     if let Some(packet) = CAPTURE_SCOPE.with(Cell::get) {
         let pair = packet.state.retain(vs, ps, push);
-        accepted(pair);
+        accepted(pair, RETAIN);
         pair.ok()
     } else {
         let flight = Capture::enter()?;
@@ -1111,11 +1350,11 @@ pub(in crate::gpu) fn accepted_full(vs: &Prepared, ps: Option<&Prepared>, push: 
 
 pub(in crate::gpu) fn accepted_reuse(a7: bool, pair: Option<DrawPair>) {
     if a7 {
-        accepted(pair.ok_or(DropReason::Unreadable));
+        accepted(pair.ok_or(DropReason::Unreadable), REUSE_NONE);
     }
 }
 
-fn accepted(pair: Result<DrawPair, DropReason>) {
+fn accepted(pair: Result<DrawPair, DropReason>, origin: u8) {
     CAPTURE_SCOPE.with(|slot| {
         let Some(mut packet) = slot.get() else { return };
         if packet.outcome.is_ok() {
@@ -1123,7 +1362,13 @@ fn accepted(pair: Result<DrawPair, DropReason>) {
         }
         let state = packet.state;
         let shard = unsafe { &mut *state.shards[packet.shard].get() };
-        packet.outcome = pair.and_then(|pair| record_with(shard, packet.family, pair, packet.color_count, packet.early_ok, packet.writes));
+        packet.outcome = match pair {
+            Ok(pair) => record(shard, packet.family, pair),
+            Err(reason) => {
+                packet.origin = origin;
+                Err(reason)
+            }
+        };
         slot.set(Some(packet));
     });
 }
@@ -1145,8 +1390,8 @@ pub(super) fn miss(family: Family, vs: &Prepared, ps: Option<&Prepared>, push: b
     let Some(id) = thread_shard(flight.0) else { return };
     let shard = unsafe { &mut *flight.0.shards[id].get() };
     let outcome = flight.0.retain(vs, ps, push)
-        .and_then(|pair| record(shard, family, pair, None, None));
-    if !shard.record_counts(family, outcome) {
+        .and_then(|pair| record(shard, family, pair));
+    if !shard.record_counts(family, outcome, RETAIN) {
         flight.0.overflow.store(true, Relaxed);
     }
 }
@@ -1191,17 +1436,21 @@ fn code_words(insts: &[rdna::Inst], code_hash: u64) -> Option<Vec<u32>> {
 }
 
 fn program(
-    state: &Capture, key: &PairKey, sample: &Sample, preset_writes: Option<PresetWrites>,
+    state: &Capture, key: &PairKey, sample: &Sample,
 ) -> Result<Program, DropReason> {
     let stage = |p: &StageSample| {
         let h = state.resolve_header(p.header)?;
-        let code = code_words(&p.instructions, p.hash).ok_or(DropReason::Unreadable)?;
+        let code = code_words(&p.instructions, p.hash).ok_or_else(|| {
+            unreadable(DRAIN_CODE, sample.draws);
+            DropReason::Unreadable
+        })?;
         let native = h.native.get().and_then(|registration| {
             state.native_code.matches(registration.code, &code)
                 .then_some(registration.stage).ok_or(Unformed::CodeChanged)
         });
         let spec = &p.tr.spec;
         if spec.code_base != 0 {
+            unreadable(DRAIN_BASE, sample.draws);
             return Err(DropReason::Unreadable);
         }
         Ok((StageRecord {
@@ -1210,6 +1459,7 @@ fn program(
             code_hash: p.hash,
             spec: spec.to_words(),
             spirv_hash: words_hash(&crate::gpu::exec::module_code_for_objects(&p.tr.out.spirv)),
+            original_modules: Vec::new(),
             write_bits: Some(p.tr.plan.resources.iter().map(|resource| ResourceWriteBits {
                 written: resource.written,
                 global: match resource.kind {
@@ -1229,19 +1479,13 @@ fn program(
     let (flags, sgpr_pc, bindings) = crate::gpu::exec::draw::a7_layout(&stages.vs.tr, stages.ps.as_ref().map(|s| s.tr.as_ref()), key.push);
     let store_id = native_vs.and_then(|vs| {
         let pixel = ps.as_ref().map(|(_, native)| *native).transpose()?;
-        let early_ok = match pixel.zip(ps.as_ref()).zip(stages.ps.as_ref()) {
-            Some(((registered, (saved, _)), shader)) => {
-                let dsc = registered.ps_shader_control.ok_or(Unformed::PixelHeader)?;
-                if recorded_shader_control(&saved.header) != Some(dsc) { return Err(Unformed::PixelHeader); }
-                let value = captured_early_ok(&shader.instructions, dsc, preset_writes, crate::gpu::tune::early_auto())?;
-                // The binary was selected by the old core. Its specialization
-                // can only refuse the independently formed shader store id.
-                if value != shader.tr.spec.early_ok { return Err(Unformed::EarlyOkWitnessDiffers); }
-                Ok(value)
+        if let Some((registered, (saved, _))) = pixel.zip(ps.as_ref()) {
+            let dsc = registered.ps_shader_control.ok_or(Unformed::PixelHeader)?;
+            if recorded_shader_control(&saved.header) != Some(dsc) {
+                return Err(Unformed::PixelHeader);
             }
-            None => Err(Unformed::EarlyOk),
-        };
-        StoreId::new(vs, pixel, key.color_count, None, early_ok)
+        }
+        StoreId::new(vs, pixel)
     });
     let store_ids = NativeTags::from([NativeTag::from(store_id)]);
     Ok(Program { vs, ps: ps.map(|(record, _)| record), push: key.push, sgpr_pc, flags, bindings, store_ids })
@@ -1292,61 +1536,17 @@ impl ResourceWriteCheck {
     }
 }
 
-#[derive(Default)]
-struct EarlyOkCheck {
-    programs: usize,
-    formed: usize,
-    failed: usize,
-    equal: usize,
-    different: usize,
-    shader_control_witness_differs: usize,
-}
-
-impl EarlyOkCheck {
-    fn observe(&mut self, program: &Program, sample: &Sample) {
-        let Some((saved, shader)) = program.ps.as_ref().zip(sample.pair.0.ps.as_ref()) else { return };
-        let observations = &sample.early_ok;
-        let Some(old_control) = observations.first_control else { return };
-        let observed = observations.states.count_ones() as usize;
-        self.programs += observed;
-        let (Some(dsc), Ok(a2m)) = (recorded_shader_control(&saved.header), alpha_to_mask_reset()) else {
-            self.failed += observed;
-            return;
-        };
-        if observations.control_changed || old_control != dsc {
-            self.shader_control_witness_differs += 1;
-        }
-
-        // One comparison for each distinct depth/stencil/early_auto state of this pixel program.
-        for bits in 0..8 {
-            if observations.states & (1 << bits) == 0 {
-                continue;
-            }
-            match native_early_ok(dsc, a2m, bits & 1 != 0, bits & 2 != 0, bits & 4 != 0) {
-                Ok(value) => {
-                    self.formed += 1;
-                    let same = value == shader.tr.spec.early_ok;
-                    self.equal += usize::from(same);
-                    self.different += usize::from(!same);
-                }
-                Err(_) => self.failed += 1,
-            }
-        }
-    }
-
-    fn log(&self) {
-        crate::info!(
-            "A7 EARLY_OK label=early_ok,class_a flags=old_core programs={} formed={} equal={} different={} failed={}",
-            self.programs, self.formed, self.equal, self.different, self.failed,
-        );
-        crate::info!(
-            r#"A7 EARLY_OK_CHECK label="header field 7, KILL_ENABLE, approved (RPERF-G220, G223)" shader_control_witness_differs={}"#,
-            self.shader_control_witness_differs,
-        );
-    }
-}
-
 fn drain(state: &Capture) -> Result<(), String> {
+    let result = drain_manifest(state);
+    with_diagnostics(|d| {
+        for row in d.rows() {
+            crate::info!("{row}");
+        }
+    });
+    result
+}
+
+fn drain_manifest(state: &Capture) -> Result<(), String> {
     let mut manifest = if state.misses_only {
         Manifest::read_misses(&state.path)?
     } else {
@@ -1354,7 +1554,6 @@ fn drain(state: &Capture) -> Result<(), String> {
     };
     let mut output: BTreeMap<(Family, u64), (Program, u64, DrawPair)> = BTreeMap::new();
     let mut write_check = ResourceWriteCheck::default();
-    let mut early_ok_check = EarlyOkCheck::default();
     let mut shard_pairs_max = 0;
     let mut shard_full = 0;
     let mut shard_pairs_probe = 0;
@@ -1384,8 +1583,7 @@ fn drain(state: &Capture) -> Result<(), String> {
         shard_pairs_probe = shard_pairs_probe.max(shard.pairs_probe.max.load(Relaxed));
         shard_counts_probe = shard_counts_probe.max(shard.counts_probe.max.load(Relaxed));
         for (key, sample) in shard.pairs.iter().flatten() {
-            // The key carries the selected preset's write marks (None without a preset).
-            let program = match program(state, key, sample, key.writes) {
+            let program = match program(state, key, sample) {
                 Ok(program) => program,
                 Err(reason) => {
                     let counts = manifest.counts.get_mut(&key.family).unwrap();
@@ -1394,7 +1592,6 @@ fn drain(state: &Capture) -> Result<(), String> {
                     continue;
                 }
             };
-            early_ok_check.observe(&program, sample);
             match output.entry((key.family, program.id())) {
                 std::collections::btree_map::Entry::Vacant(entry) => {
                     entry.insert((program, sample.draws, sample.pair));
@@ -1459,7 +1656,6 @@ fn drain(state: &Capture) -> Result<(), String> {
         state.headers.index.finds.full.load(Relaxed),
     ));
     crate::info!("{}", write_check.line());
-    early_ok_check.log();
     manifest.write(&state.path, state.misses_only)
 }
 
@@ -1496,6 +1692,63 @@ mod tests {
     use ash::vk;
 
     const FAMILY: Family = Family(0xad8bc0, 0);
+
+    #[test]
+    fn copy_refusal_causes_use_their_own_slots_and_site_limits() {
+        use CopyRefusalCause::*;
+        let causes = [
+            Bounds, GenEntry, Query, Protect, GenMid, ArmedPlain, ArmedHeld,
+            RpmFail, RpmShort, GenPost, ArmedPost,
+        ];
+        let counts = Diagnostics::new();
+        for (site_slot, site) in CopySite::ALL.into_iter().enumerate() {
+            let mut lines = 0;
+            for (slot, cause) in causes.into_iter().enumerate() {
+                for _ in 0..=slot {
+                    assert_eq!(counts.record_refusal(site, cause), lines < 8);
+                    lines += 1;
+                }
+            }
+            assert_eq!(counts.copy_refusals[site_slot].each_ref().map(|n| n.load(Relaxed)),
+                [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+        }
+    }
+
+    #[test]
+    fn refusal_and_drain_rows_match_the_capture_format() {
+        let counts = Diagnostics::new();
+        for (index, slot) in counts.copy_refusals[0].iter().enumerate() {
+            slot.store(index as u64 + 1, Relaxed);
+        }
+        counts.shadow_ok.store(12, Relaxed);
+        counts.shadow_fail.store(13, Relaxed);
+        counts.stamp_registration.store(14, Relaxed);
+        counts.stamp_snapshot.store(15, Relaxed);
+        for (slot, draws) in counts.unreadable.iter().zip([2, 3, 5, 7, 11]) {
+            slot.store(draws, Relaxed);
+        }
+        assert_eq!(counts.rows(), [
+            "A7 COPY_REFUSALS site=native_copy bounds=1 gen_entry=2 query=3 protect=4 gen_mid=5 armed_plain=6 armed_held=7 rpm_fail=8 rpm_short=9 gen_post=10 armed_post=11 shadow_ok=12 shadow_fail=13 retry_ok=0 retry_fail=0",
+            "A7 COPY_REFUSALS site=registration bounds=0 gen_entry=0 query=0 protect=0 gen_mid=0 armed_plain=0 armed_held=0 rpm_fail=0 rpm_short=0 gen_post=0 armed_post=0 retry_ok=0 retry_fail=0",
+            "A7 COPY_REFUSALS site=registration_fallback bounds=0 gen_entry=0 query=0 protect=0 gen_mid=0 armed_plain=0 armed_held=0 rpm_fail=0 rpm_short=0 gen_post=0 armed_post=0 retry_ok=0 retry_fail=0",
+            "A7 COPY_REFUSALS site=header_snapshot bounds=0 gen_entry=0 query=0 protect=0 gen_mid=0 armed_plain=0 armed_held=0 rpm_fail=0 rpm_short=0 gen_post=0 armed_post=0 retry_ok=0 retry_fail=0",
+            "A7 STAMP_UNREADABLE registration=14 snapshot=15",
+            "A7 UNREADABLE_DRAWS not_accepted=2 retain=3 reuse_none=5 drain_code=7 drain_base=11 total=28",
+        ]);
+        let refusal = copy_checked_reason(1, &mut [0; 8], 32).unwrap_err();
+        assert_eq!(CopySite::RegistrationFallback.refusal_line(1, 8, 32, &refusal),
+            format!("A7 COPY_REFUSAL site=registration_fallback cause=bounds addr=0x1 len=8 gen_expected=32 gen_now={} state=0x0 protect=0x0 armed=0 held=0 err=0", refusal.gen_now));
+    }
+
+    #[test]
+    fn capture_off_store_client_refusal_moves_no_capture_counter() {
+        assert!(!enabled());
+        let before = with_diagnostics(Diagnostics::rows);
+        assert!(matches!(super::super::store_client::read_registered_stage(0, 0),
+            Err(Unformed::RegisteredBytes)));
+        accepted_reuse(false, None);
+        assert_eq!(with_diagnostics(Diagnostics::rows), before);
+    }
 
     fn prepared(addr: u64, code_hash: u64, insts: Instructions, tr: Arc<Local<Translated>>) -> Prepared {
         let found = Arc::new(Found {
@@ -1595,11 +1848,18 @@ mod tests {
         }
 
         fn register(&self, addr: u64, words: usize, header_marker: u32) {
-            use crate::hle::libs::agc::{sceAgcCreateShader, shader::*};
             let h = addr + 0x100;
+            self.write_header(h, words * 4, header_marker);
+            let mut out = 0;
+            assert_eq!(unsafe { crate::hle::libs::agc::sceAgcCreateShader(&mut out, h, addr) }, 0);
+            assert_eq!(out, h);
+        }
+
+        fn write_header(&self, h: u64, code_len: usize, header_marker: u32) {
+            use crate::hle::libs::agc::shader::*;
             let header = unsafe { std::slice::from_raw_parts_mut(h as *mut u8, 0xa0) };
             header.fill(0);
-            for (offset, word) in [(0, MAGIC), (4, VERSION), (0x40, 0xa0), (0x44, (words * 4) as u32),
+            for (offset, word) in [(0, MAGIC), (4, VERSION), (0x40, 0xa0), (0x44, code_len as u32),
                 (0x9c, header_marker), (0x58, 0x00020030), (0x60, 0x0c8), (0x68, 0x0c9), (0x78, 0x2d5)]
             {
                 header[offset..offset + 4].copy_from_slice(&word.to_le_bytes());
@@ -1607,9 +1867,6 @@ mod tests {
             header[NUM_SH as usize] = 2;
             header[SH_REGS as usize] = 0x40;
             header[SPECIALS as usize] = 0x48;
-            let mut out = 0;
-            assert_eq!(unsafe { sceAgcCreateShader(&mut out, h, addr) }, 0);
-            assert_eq!(out, h);
         }
     }
 
@@ -1678,7 +1935,7 @@ mod tests {
             let missing = prepare_registered(unregistered);
             assert_eq!(state.retain(&missing, None, false).err(), Some(DropReason::Missing));
             assert!(state.associations.used() < state.associations.cells.len());
-            let _packet = CaptureScope::open(Capture::enter_state(state).unwrap(), 0, FAMILY, Some(0), None);
+            let _packet = CaptureScope::open(Capture::enter_state(state).unwrap(), 0, FAMILY);
             assert!(accepted_full(&missing, None, false).is_none());
         });
         drain(state).unwrap();
@@ -1902,6 +2159,254 @@ mod tests {
     }
 
     #[test]
+    fn native_read_failure_is_published_before_the_shadow_copy() {
+        use super::super::store_id::{HeaderInputs, VertexInputs};
+
+        let witness = Arc::new(NativeWitness::new(Unformed::RegisteredLayout));
+        let arena = CodeArena::new(4);
+        let source = NativeSource {
+            stage: RegisteredStage {
+                content: std::num::NonZeroU64::new(1).unwrap(),
+                inputs: HeaderInputs::Vertex(VertexInputs { wave64: false, instance_location: None }),
+                ps_shader_control: None,
+            },
+            len: 4,
+            code_hash: 0,
+        };
+        let observed = witness.clone();
+        BEFORE_SHADOW_COPY.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                assert_eq!(observed.state.load(Acquire), NativeWitness::READ_FAILED);
+            }));
+        });
+        witness.offer(&arena, 1, source);
+        assert!(BEFORE_SHADOW_COPY.with(|hook| hook.borrow().is_none()));
+        assert_eq!(witness.get().err(), Some(Unformed::RegisteredBytes));
+    }
+
+    fn with_read_hook<T>(hook: impl FnMut(CopySite, u64, u64) -> (u64, u64) + 'static, body: impl FnOnce() -> T) -> T {
+        BEFORE_CAPTURE_READ.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+        let result = body();
+        BEFORE_CAPTURE_READ.with(|slot| *slot.borrow_mut() = None);
+        result
+    }
+
+    fn retry_counts(site: CopySite) -> (u64, u64) {
+        with_diagnostics(|d| (d.retry_ok[site as usize].load(Relaxed), d.retry_fail[site as usize].load(Relaxed)))
+    }
+
+    // Exercise the real entry check with a stale snapshot without racing other tests.
+    fn stale(map: u64) -> u64 { map ^ (1 << 63) }
+
+    #[test]
+    fn final_native_refusal_is_reported_after_read_failed() {
+        use super::super::store_id::{HeaderInputs, VertexInputs};
+
+        let memory = GuestShaders::new();
+        let addr = memory.code(0, &[0xbf810000]);
+        let arena = CodeArena::new(4);
+        let witness = Arc::new(NativeWitness::new(Unformed::RegisteredLayout));
+        let source = NativeSource {
+            stage: RegisteredStage {
+                content: std::num::NonZeroU64::new(1).unwrap(),
+                inputs: HeaderInputs::Vertex(VertexInputs { wave64: false, instance_location: None }),
+                ps_shader_control: None,
+            },
+            len: 4,
+            code_hash: 0,
+        };
+        let observed = witness.clone();
+        let site = CopySite::NativeCopy as usize;
+        BEFORE_COPY_REFUSAL.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                with_diagnostics(|d| {
+                    let reported = d.copy_refusals[site][CopyRefusalCause::GenEntry as usize].load(Relaxed);
+                    if reported == 2 {
+                        assert_eq!(observed.state.load(Acquire), NativeWitness::READ_FAILED);
+                        assert_eq!(d.refusal_lines[site].load(Relaxed), 2);
+                        assert_eq!(d.retry_fail[site].load(Relaxed), 0);
+                        assert_eq!(d.shadow_fail.load(Relaxed), 0);
+                    } else {
+                        assert_eq!(observed.state.load(Acquire), NativeWitness::COPYING);
+                    }
+                });
+            }));
+        });
+        with_read_hook(|_, at, map| (at, stale(map)), || witness.offer(&arena, addr, source));
+        BEFORE_COPY_REFUSAL.with(|hook| *hook.borrow_mut() = None);
+        with_diagnostics(|d| {
+            assert_eq!(d.copy_refusals[site][CopyRefusalCause::GenEntry as usize].load(Relaxed), 3);
+            assert_eq!(d.refusal_lines[site].load(Relaxed), 3);
+            assert_eq!(d.retry_fail[site].load(Relaxed), 1);
+            assert_eq!(d.shadow_fail.load(Relaxed), 1);
+        });
+    }
+
+    #[test]
+    fn native_generation_retry_restarts_at_zero_and_is_bounded() {
+        use super::super::store_id::{HeaderInputs, VertexInputs};
+        use std::rc::Rc;
+
+        let memory = GuestShaders::new();
+        let addr = memory.code(0, &[0xbf810000]);
+        let len = 4100;
+        let bytes = unsafe { std::slice::from_raw_parts(addr as *const u8, len) };
+        let mut digest = Fnv::new();
+        digest.bytes(bytes);
+        let source = NativeSource {
+            stage: RegisteredStage {
+                content: std::num::NonZeroU64::new(1).unwrap(),
+                inputs: HeaderInputs::Vertex(VertexInputs { wave64: false, instance_location: None }),
+                ps_shader_control: None,
+            },
+            len, code_hash: digest.finish(),
+        };
+        let cases = [
+            (1, false, 2, (1, 0), None),
+            (3, false, 3, (1, 1), Some(Unformed::RegisteredBytes)),
+            (0, true, 1, (1, 1), Some(Unformed::RegisteredBytes)),
+        ];
+        for (generations, bounds, expected, retries, error) in cases {
+            let attempts = Rc::new(Cell::new(0));
+            let count = attempts.clone();
+            let arena = CodeArena::new(len);
+            let witness = NativeWitness::new(Unformed::RegisteredLayout);
+            with_read_hook(move |_, at, map| {
+                if at == addr {
+                    count.set(count.get() + 1);
+                } else if bounds {
+                    return (1, map);
+                } else if count.get() <= generations {
+                    return (at, stale(map));
+                }
+                (at, map)
+            }, || witness.offer(&arena, addr, source));
+            assert_eq!(attempts.get(), expected);
+            assert_eq!(arena.used.load(Relaxed), len);
+            assert_eq!(retry_counts(CopySite::NativeCopy), retries);
+            let result = witness.get();
+            assert_eq!(result.as_ref().err().copied(), error);
+            if let Ok(registered) = result {
+                assert!(arena.matches(registered.code, &[0xbf810000]));
+            }
+        }
+        with_diagnostics(|d| {
+            let row = &d.copy_refusals[CopySite::NativeCopy as usize];
+            assert_eq!(row[CopyRefusalCause::GenEntry as usize].load(Relaxed), 4);
+            assert_eq!(row[CopyRefusalCause::Bounds as usize].load(Relaxed), 1);
+        });
+    }
+
+    #[test]
+    fn changed_bytes_after_generation_refusal_form_no_native_id() {
+        let temp = super::super::store::tests::Temp::new();
+        let memory = GuestShaders::new();
+        let state = test_state(&temp.0, 64, PAIRS);
+        let original = [0xbf810000];
+        let addr = memory.code(0, &original);
+        let mut first = true;
+        with_capture(state, || {
+            with_read_hook(move |site, at, map| {
+                if matches!(site, CopySite::NativeCopy) && std::mem::take(&mut first) {
+                    unsafe { (addr as *mut u32).write(0xbf800000) };
+                    return (at, stale(map));
+                }
+                (at, map)
+            }, || memory.register(addr, original.len(), 0));
+            memory.code(0, &original);
+            let stage = prepare_registered(addr);
+            let header = state.resolve_header(state.find_association(&stage).unwrap()).unwrap();
+            assert_eq!(header.native.get().err(), Some(Unformed::CodeChanged));
+            assert_eq!(retry_counts(CopySite::NativeCopy), (0, 1));
+            full_indexed_draw(state, &stage);
+        });
+        drain(state).unwrap();
+        let manifest = Manifest::read(&temp.0).unwrap();
+        let row = &manifest.complete(FAMILY).unwrap()[0];
+        assert_eq!(row.store_ids, [NativeTag::Unformed(Unformed::CodeChanged)].into());
+    }
+
+    #[test]
+    fn registration_restarts_the_digest_and_fallback_restarts_its_read() {
+        let temp = super::super::store::tests::Temp::new();
+        let memory = GuestShaders::new();
+        let state = test_state(&temp.0, 64, PAIRS);
+        let code = memory.code(0, &[0xbf810000]);
+        let header = code + 0x1100;
+        memory.write_header(header, 4100, 0);
+        with_capture(state, || {
+            for site in [CopySite::Registration, CopySite::RegistrationFallback] {
+                let clean = read_registration(header, code, false).unwrap();
+                let mut first = true;
+                let recovered = with_read_hook(move |current, addr, map| {
+                    if current as usize == site as usize && addr == code + 4096 && std::mem::take(&mut first) {
+                        return (addr, stale(map));
+                    }
+                    (addr, map)
+                }, || read_registration(header, code, false).unwrap());
+                assert_eq!(recovered.content, clean.content);
+                assert_eq!(recovered.native.map(|source| (source.len, source.code_hash)),
+                    clean.native.map(|source| (source.len, source.code_hash)));
+                assert_eq!(retry_counts(site), (1, 0));
+                // Use a non-native header for the fallback iteration.
+                unsafe { (header as *mut u32).write(0) };
+            }
+        });
+    }
+
+    #[test]
+    fn registration_refusal_falls_back_and_preserves_the_native_reason() {
+        let temp = super::super::store::tests::Temp::new();
+        let memory = GuestShaders::new();
+        let state = test_state(&temp.0, 64, PAIRS);
+        let code = memory.code(0, &[0xbf810000]);
+        let header = code + 0x100;
+        memory.write_header(header, 4, 0);
+        with_capture(state, || {
+            let clean = read_registration(header, code, false).unwrap();
+            assert!(clean.native.is_ok());
+            let mut fallback_failures = 0;
+            let recovered = with_read_hook(move |site, addr, map| match site {
+                CopySite::Registration if addr == header + 0x70 => (addr, stale(map)),
+                CopySite::RegistrationFallback if addr == header + 0x40 && fallback_failures < 2 => {
+                    fallback_failures += 1;
+                    (addr, stale(map))
+                }
+                _ => (addr, map),
+            }, || read_registration(header, code, false)).unwrap();
+            assert_eq!(recovered.content, clean.content);
+            assert_eq!(recovered.native.err(), Some(Unformed::VertexHeader));
+            assert_eq!(retry_counts(CopySite::Registration), (0, 1));
+            assert_eq!(retry_counts(CopySite::RegistrationFallback), (1, 0));
+            with_diagnostics(|d| {
+                let cause = CopyRefusalCause::GenEntry as usize;
+                assert_eq!(d.copy_refusals[CopySite::Registration as usize][cause].load(Relaxed), 3);
+                assert_eq!(d.copy_refusals[CopySite::RegistrationFallback as usize][cause].load(Relaxed), 2);
+            });
+        });
+    }
+
+    #[test]
+    fn header_snapshot_restarts_after_a_late_generation_refusal() {
+        const PROGRAM_LO: u32 = 0xc8;
+        let memory = GuestShaders::new();
+        let code = memory.code(0, &[0xbf810000]);
+        memory.register(code, 1, 0);
+        let h = code + 0x100;
+        let clean = Header::snapshot(h, PROGRAM_LO).unwrap();
+        let mut first = true;
+        let recovered = with_read_hook(move |_, addr, map| {
+            if addr != h + 0x40 && std::mem::take(&mut first) {
+                return (addr, stale(map));
+            }
+            (addr, map)
+        }, || Header::snapshot(h, PROGRAM_LO).unwrap());
+        assert_eq!(recovered.hash, clean.hash);
+        assert_eq!(recovered.bytes[..recovered.len], clean.bytes[..clean.len]);
+        assert_eq!(retry_counts(CopySite::HeaderSnapshot), (1, 0));
+    }
+
+    #[test]
     fn identical_registration_repairs_an_unverified_native_copy() {
         let temp = super::super::store::tests::Temp::new();
         let memory = GuestShaders::new();
@@ -1936,7 +2441,7 @@ mod tests {
     }
 
     fn full_indexed_draw(state: &'static Capture, stage: &Prepared) -> DrawPair {
-        let _packet = CaptureScope::open(Capture::enter_state(state).unwrap(), 0, FAMILY, Some(0), None);
+        let _packet = CaptureScope::open(Capture::enter_state(state).unwrap(), 0, FAMILY);
         accepted_full(stage, None, false).expect("full indexed draw retained")
     }
 
@@ -1956,7 +2461,7 @@ mod tests {
         let pair = full_indexed_draw(state, &stage);
         let repeat = Repeat::new(Selection::UNKNOWN, 0, 2, vk::Buffer::null(), 0, Some(pair));
         {
-            let _packet = CaptureScope::open(Capture::enter_state(state).unwrap(), 0, FAMILY, Some(0), None);
+            let _packet = CaptureScope::open(Capture::enter_state(state).unwrap(), 0, FAMILY);
             repeat.capture_emitted(true);
         }
         drain(state).unwrap();
@@ -1972,7 +2477,7 @@ mod tests {
         let card = CardArgs { record: 0x2000, indexed: true, count: 1, stride: 20, count_addr: 0, index_count: 9 };
         let args = DrawArgs::card_single(true, card, Some((0x3000, 2)), Some(2));
         {
-            let _packet = CaptureScope::open(Capture::enter_state(state).unwrap(), 0, FAMILY, Some(0), None);
+            let _packet = CaptureScope::open(Capture::enter_state(state).unwrap(), 0, FAMILY);
             repeat.capture_emitted(args.a7);
         }
         drain(state).unwrap();
@@ -1985,7 +2490,7 @@ mod tests {
         let (state, stage) = fixture(&temp.0);
         let pair = full_indexed_draw(state, &stage);
         {
-            let _packet = CaptureScope::open(Capture::enter_state(state).unwrap(), 0, FAMILY, Some(0), None);
+            let _packet = CaptureScope::open(Capture::enter_state(state).unwrap(), 0, FAMILY);
             DrawRun::append_fixture(pair);
         }
         drain(state).unwrap();
@@ -2040,7 +2545,7 @@ mod tests {
         assert_eq!(state.retain(&stage, None, true).err(), Some(DropReason::Cap));
         {
             let shard = unsafe { &mut *state.shards[0].get() };
-            assert_eq!(record(shard, Family(FAMILY.0, FAMILY.1 + 1), pair, None, None), Err(DropReason::Cap));
+            assert_eq!(record(shard, Family(FAMILY.0, FAMILY.1 + 1), pair), Err(DropReason::Cap));
         }
         let missing = (stage.addr + 0x100, 2);
         let insts = Arc::new(Local(stage.insts.0.clone()));
@@ -2113,7 +2618,7 @@ mod tests {
             let mut ps = prepared(ps_addr, vs.code_hash, insts, vs.tr.clone());
             ps.stage = rdna::translate::Stage::Fragment;
             state.insert_association(((ps_addr, registration), ps.code_hash)).unwrap();
-            let _packet = CaptureScope::open(Capture::enter_state(state).unwrap(), 0, FAMILY, Some(1), None);
+            let _packet = CaptureScope::open(Capture::enter_state(state).unwrap(), 0, FAMILY);
             assert!(accepted_full(&vs, Some(&ps), false).is_some());
         }
         let shard = unsafe { &*state.shards[0].get() };
@@ -2127,51 +2632,6 @@ mod tests {
     }
 
     #[test]
-    fn two_presets_for_one_pixel_pair_are_two_keys_and_none_adds_no_bits() {
-        let temp = super::super::store::tests::Temp::new();
-        let (state, vs) = fixture_with_limits(&temp.0, 16, PAIRS);
-        let ps_addr = vs.addr + 0x100;
-        let insts = Arc::new(Local(vs.insts.0.clone()));
-        let insts = state.bind_decode(ps_addr, vs.code_hash, stamp(2), &insts).unwrap();
-        let mut ps = prepared(ps_addr, vs.code_hash, insts, vs.tr.clone());
-        ps.stage = rdna::translate::Stage::Fragment;
-        state.insert_association(((ps_addr, 2), ps.code_hash)).unwrap();
-        let none = PresetWrites { z_write: false, s_write: false };
-        let depth = PresetWrites { z_write: true, ..none };
-        let draw = |pair: Option<&Prepared>, writes| {
-            let _scope = CaptureScope::open_with(Capture::enter_state(state).unwrap(), 0, FAMILY, Some(0), None, writes);
-            assert!(accepted_full(&vs, pair, false).is_some());
-        };
-        let keys = || {
-            let shard = unsafe { &*state.shards[0].get() };
-            shard.pairs.iter().flatten().map(|(key, sample)| (*key, sample.draws)).collect::<Vec<_>>()
-        };
-        draw(Some(&ps), Some(none));
-        draw(Some(&ps), Some(none));
-        assert_eq!(keys().len(), 1);
-        draw(Some(&ps), Some(depth));
-        draw(Some(&ps), None);
-        let mut pairs = keys();
-        pairs.sort_by_key(|(_, draws)| std::cmp::Reverse(*draws));
-        assert_eq!(pairs.len(), 3, "each preset reading is its own key");
-        assert_eq!(pairs[0].1, 2);
-        let hashes: std::collections::BTreeSet<_> = pairs.iter().map(|(key, _)| key.hash()).collect();
-        assert_eq!(hashes.len(), 3);
-        // A vertex-only pair never carries marks.
-        draw(None, Some(depth));
-        let vertex_only = keys().into_iter().find(|(key, _)| key.ps.is_none()).unwrap().0;
-        assert_eq!(vertex_only.writes, None);
-        // Without marks the key is the one the capture formed before they existed.
-        let mut bare = pairs[0].0;
-        bare.writes = None;
-        let before = mix(combine_hash(
-            combine_hash(combine_hash(family_hash(bare.family) as u64, stage_seed(bare.vs)), bare.ps.map_or(0, stage_seed)),
-            u64::from(bare.push) | (bare.color_count.map_or(0, |n| u64::from(n) + 1) << 1),
-        ));
-        assert_eq!(bare.hash(), before);
-    }
-
-    #[test]
     fn without_a_capture_scope_no_pair_key_is_built() {
         let temp = super::super::store::tests::Temp::new();
         let (state, stage) = fixture(&temp.0);
@@ -2181,57 +2641,6 @@ mod tests {
         accepted_reuse(true, None);
         let shard = unsafe { &*state.shards[0].get() };
         assert_eq!((shard.pairs.iter().flatten().count(), shard.counts.iter().flatten().count()), (0, 0));
-    }
-
-    #[test]
-    fn the_scope_marks_come_from_the_preset_bytes_by_one_rule() {
-        assert_eq!(scope_writes(None), None);
-        let mut bytes = [0u8; 32];
-        bytes[4..8].copy_from_slice(&7u32.to_le_bytes());
-        assert_eq!(scope_writes(Some(&bytes)), Some(PresetWrites { z_write: true, s_write: true }));
-        bytes[0xc] = 2;
-        assert_eq!(scope_writes(Some(&bytes)), None, "an unmapped selector forms no marks");
-    }
-
-    #[test]
-    fn bad_shader_control_observations_keep_the_capture_manifest() {
-        for copies in [0, 2] {
-            let temp = super::super::store::tests::Temp::new();
-            let (state, vs) = fixture(&temp.0);
-            let ps_addr = vs.addr + 0x100;
-            let insts = Arc::new(Local(vs.insts.0.clone()));
-            let insts = state.bind_decode(ps_addr, vs.code_hash, stamp(2), &insts).unwrap();
-            let code = code_words(&insts, vs.code_hash).unwrap();
-            let mut spec = vs.tr.spec.clone();
-            spec.stage = rdna::translate::Stage::Fragment;
-            let tr = crate::gpu::shaders::translate_code_unkept(&code, vs.code_hash, spec).unwrap();
-            let mut ps = prepared(ps_addr, vs.code_hash, insts, Arc::new(Local(Arc::new(tr))));
-            ps.stage = rdna::translate::Stage::Fragment;
-            let mut bytes = [0; MAX_HEADER_BYTES];
-            bytes[0x1b] = copies;
-            for pair in bytes[0x1e..0x1e + usize::from(copies) * 8].chunks_exact_mut(8) {
-                pair[..4].copy_from_slice(&0x203u32.to_le_bytes());
-            }
-            let len = 0x1e + usize::from(copies) * 8;
-            let header = Header { len, hash: checksum(&bytes[..len]), bytes, native: NativeWitness::new(Unformed::RegisteredBytes) };
-            assert!(state.insert_header((ps_addr, 2), || header).is_ok());
-            assert!(state.insert_association(((ps_addr, 2), ps.code_hash)).is_ok());
-            let witness = EarlyOkWitness { shader_control: 0, z_write: false, s_write: false, early_auto: true };
-            {
-                let _scope = CaptureScope::open(Capture::enter_state(state).unwrap(), 0, FAMILY, Some(0), Some(witness));
-                assert!(accepted_full(&vs, Some(&ps), false).is_some());
-            }
-            let shard = unsafe { &*state.shards[0].get() };
-            let (receipt, sample) = shard.pairs.iter().flatten().next().unwrap();
-            let mut check = EarlyOkCheck::default();
-            check.observe(&program(state, receipt, sample, None).unwrap(), sample);
-            assert_eq!((check.programs, check.formed, check.failed), (1, 0, 1));
-            drain(state).unwrap();
-            let manifest = Manifest::read(&temp.0).unwrap();
-            let rows = manifest.complete(FAMILY).unwrap();
-            assert_eq!(rows.len(), 1);
-            assert!(rows[0].ps.is_some());
-        }
     }
 
     #[test]

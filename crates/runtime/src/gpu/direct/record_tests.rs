@@ -91,8 +91,6 @@ impl Fixture {
                 ps_input_address: unreadable("spec.pixel.input_address"),
                 ps_color_exports: unreadable("spec.pixel.color_export_formats"),
                 ps_early_tests: unreadable("spec.pixel.early_tests"),
-                mrt_class: unreadable("spec.pixel.mrt_number_class"),
-                early_ok: unreadable("spec.pixel.early_ok"),
                 cull: title(vk::CullModeFlags::BACK), front: title(vk::FrontFace::CLOCKWISE),
             }],
             state: WalkState {
@@ -212,9 +210,6 @@ fn r5_color_state_and_pixel_key_are_conditional() {
     let mut f = Fixture::new(2);
     let key = f.derive().unwrap().0.key;
     assert_eq!((key.ps_hash, key.spec.ps), (0, None));
-    f.materials[0].mrt_class = title([2; COLOR_SLOTS]);
-    f.materials[0].early_ok = title(true);
-    assert_eq!(f.derive().unwrap().0.key, key);
     f.state.color_count = title(1);
     assert_refused(&f, "blend.color");
     f.state.colors[0] = title(Color { enable: false, control: 0, write_mask: 15 });
@@ -230,11 +225,8 @@ fn r5_color_state_and_pixel_key_are_conditional() {
         enabled: true, depth: true, stencil_test: false, stencil_op: false,
         coverage_to_mask: false, sample_mask: false, z_format: 1,
     });
-    f.materials[0].mrt_class = unreadable("spec.pixel.mrt_number_class");
-    assert_refused(&f, "spec.pixel.mrt_number_class");
-    f.materials[0].mrt_class = title([2; COLOR_SLOTS]);
-    f.materials[0].early_ok = unreadable("spec.pixel.early_ok");
-    assert_refused(&f, "spec.pixel.early_ok");
-    f.materials[0].early_ok = title(true);
-    assert_eq!(f.derive().unwrap().0.key.spec.ps.unwrap().mrt_class, Some([2; COLOR_SLOTS]));
+    let pixel = f.derive().unwrap().0.key;
+    assert!(pixel.spec.ps.unwrap().early_tests.enabled);
+    f.state.color_count = title(0);
+    assert_eq!(f.derive().unwrap().0.key, pixel);
 }

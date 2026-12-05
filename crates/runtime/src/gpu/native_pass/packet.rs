@@ -421,6 +421,7 @@ impl PassSlot {
     // Bits 1 through 3 mark the records. The corresponding high bits mark repeats
     // within this bind, so overwriting a record cannot hide a duplicate call.
     const RASTER_REPEAT_SHIFT: u32 = 24;
+    const TARGETS_READ: u32 = 1 << 5;
 
     fn capture_raster(&mut self, slot: usize, record: Raster, check_order: bool) {
         let valid = 2 << slot;
@@ -744,6 +745,66 @@ fn capture_bind(
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BindTargets {
+    bases: [u64; 3],
+    dims: [u32; 3],
+    info: [u32; 4],
+    // TG4 looks up tagged write-base and other witness words in this image.
+    registers: Option<[u8; 0x88]>,
+}
+
+impl BindTargets {
+    fn read(memory: &Memory<'_>, depth: u64) -> Option<Self> {
+        let bases = memory.read::<24>(depth, 0x98)?;
+        let dims = memory.read::<12>(depth, 0x26c)?;
+        let info = memory.read::<16>(depth, 0x1dc)?;
+        let info = std::array::from_fn(|i| dword(&info, 4 * i));
+        if [info[0], info[2]] != [0x10, 0x11] { return None; }
+        let registers = memory.read::<0x88>(depth, 0x1dc).filter(|words| {
+            info.iter().enumerate().all(|(i, &word)| dword(words, 4 * i) == word)
+        });
+        Some(Self {
+            bases: std::array::from_fn(|i| qword(&bases, 8 * i)),
+            dims: std::array::from_fn(|i| dword(&dims, 4 * i)),
+            info, registers,
+        })
+    }
+}
+
+// The owning SealTable selects the epoch. The producer slot may be reused.
+type BindKey = (u64, u64, u64, u64);
+
+#[derive(Default)]
+struct BindTargetSlot(parking_lot::Mutex<Option<(BindKey, Arc<BindTargets>)>>);
+
+impl BindTargetSlot {
+    fn bind(&self, epoch: u64, producer: u64, pass: &mut PassSlot, memory: &Memory<'_>,
+        encoder: u64, caller: u32, set: u64,
+    ) -> Result<(), BindFailure> {
+        let mut entry = self.0.lock();
+        *entry = None;
+        capture_bind(pass, memory, encoder, caller, set)?;
+        if pass.depth != 0 && let Some(targets) = BindTargets::read(memory, pass.depth) {
+            *entry = Some(((epoch, producer, encoder, pass.serial), Arc::new(targets)));
+            pass.valid |= PassSlot::TARGETS_READ;
+        }
+        Ok(())
+    }
+
+    fn invalidate(&self, epoch: u64, matches: impl FnOnce(BindKey) -> bool) {
+        let mut entry = self.0.lock();
+        if entry.as_ref().is_some_and(|(key, _)| key.0 == epoch && matches(*key)) { *entry = None; }
+    }
+
+    fn get(&self, epoch: u64, producer: u64, pass: PassSlot) -> Option<Arc<BindTargets>> {
+        if pass.valid & PassSlot::TARGETS_READ == 0 { return None; }
+        let entry = self.0.lock();
+        let (key, targets) = entry.as_ref()?;
+        (*key == (epoch, producer, pass.encoder, pass.serial)).then(|| Arc::clone(targets))
+    }
+}
+
 pub(super) fn capture_setup(
     site: u64, encoder: u64, second: u64, third: u64, rsp: Option<u64>, bias: Option<[u32; 2]>, tag: u64,
 ) {
@@ -753,7 +814,17 @@ pub(super) fn capture_setup(
     let _counts = (!timed).then(|| reader::PacketReadScope::count(Phase::PacketSetup, tag)).flatten();
     let Some(pool) = POOL.get() else { return; };
     let Some(producer) = super::span::producer() else {
-        if site == BIND { pool.drop_bind(tag, BindFailure::unavailable(BindRead::NoProducer, second)); }
+        if site == BIND {
+            // With no producer key, any capture for this encoder might be stale.
+            if ACTIVE.load(Relaxed) & C2W_SEALS != 0 && let Some(score) = c2w::capture_score(tag)
+                && let Some(seals) = score.seals.get()
+            {
+                for index in 0..PRODUCERS {
+                    seals.bind_slot(index).invalidate(tag, |key| key.2 == encoder);
+                }
+            }
+            pool.drop_bind(tag, BindFailure::unavailable(BindRead::NoProducer, second));
+        }
         return;
     };
     let settings = ACTIVE.load(Relaxed);
@@ -764,7 +835,7 @@ pub(super) fn capture_setup(
     } else { memory };
     let image = crate::jobidle::image_base();
     let caller = title_rva(&memory, rsp, image);
-    let result = pool.producer(producer, site == BIND, |_, state| {
+    let result = pool.producer(producer, site == BIND, |index, state| {
         if state.pass_epoch != tag {
             state.pass_epoch = tag;
             state.pass.valid = 0;
@@ -773,7 +844,13 @@ pub(super) fn capture_setup(
         let pass = &mut state.pass;
         match site {
             BIND => {
-                let result = capture_bind(pass, &memory, encoder, caller, second);
+                let result = if settings & C2W_SEALS != 0 && let Some(score) = c2w::capture_score(tag)
+                    && let Some(seals) = score.seals.get()
+                {
+                    seals.bind_slot(index).bind(tag, producer, pass, &memory, encoder, caller, second)
+                } else {
+                    capture_bind(pass, &memory, encoder, caller, second)
+                };
                 if settings & (VIEWPORT_BIND | VIEWPORT_BAD_IMAGE) == VIEWPORT_BIND {
                     pool.viewport_binds.binds.fetch_add(1, Relaxed);
                 }
@@ -798,6 +875,11 @@ pub(super) fn capture_setup(
         }
     });
     if site == BIND && result.is_none() {
+        if settings & C2W_SEALS != 0 && let Some(score) = c2w::capture_score(tag)
+            && let Some(seals) = score.seals.get() && let Some(index) = pool.producer_index(producer, false)
+        {
+            seals.bind_slot(index).invalidate(tag, |key| key.1 == producer);
+        }
         pool.drop_bind(tag, BindFailure::unavailable(BindRead::ProducerSlot, second));
     }
 }
@@ -2685,7 +2767,8 @@ fn walk_open_from(
             Some(score)
         } else { None };
         let mut capture = score.as_ref().and_then(|score| score.seals.get())
-            .map(|seals| (seals, c2w::OpenEvidence::default()));
+            .map(|seals| (seals, c2w::OpenEvidence::with_bind(
+                pass.ok().and_then(|pass| seals.bind_slot(index).get(active, producer, pass)))));
         let clip_open = if settings & CLIP_HOOKS != 0 {
             match pool.clip_checks.check_open(&state.clip, encoder, active, settings & CLIP_BAD_IMAGE == 0) {
                 Ok(()) => ClipProof::Closed,
@@ -11405,6 +11488,80 @@ mod tests {
         pool.caps(&mut text, "K");
         assert!(text.contains("table=pending_per_producer size=256 hits=1 high_water=256"));
         assert!(text.contains("table=producers size=64 hits=0 high_water=1"));
+    }
+
+    #[test]
+    fn c2w_targets_bind_captures_and_invalidates_without_changing_legacy_fields() {
+        const SET: u64 = 0x1000;
+        const DEPTH: u64 = 0x2000;
+        let mut bytes = [0; 0x300];
+        let bases = [0x1111_1111_1111_1100u64, 0x2222_2222_2222_2200, 0x3333_3333_3333_3300];
+        let dims = [17u32, 80, 1];
+        let info = [0x10u32, 0xaabb_ccdd, 0x11, 0x1234_5678];
+        for (slot, value) in bytes[0x98..0xb0].chunks_exact_mut(8).zip(bases) {
+            slot.copy_from_slice(&value.to_le_bytes());
+        }
+        for (at, words) in [(0x26c, dims.as_slice()), (0x1dc, info.as_slice())] {
+            for (slot, value) in bytes[at..at + 4 * words.len()].chunks_exact_mut(4).zip(words) {
+                slot.copy_from_slice(&value.to_le_bytes());
+            }
+        }
+        let fixture = |at, out: &mut [u8]| {
+            if at == SET {
+                out.fill(0);
+                out[0x40..0x48].copy_from_slice(&DEPTH.to_le_bytes());
+            } else {
+                let offset = usize::try_from(at - DEPTH).ok()?;
+                out.copy_from_slice(bytes.get(offset..offset + out.len())?);
+            }
+            Some(())
+        };
+        let mut legacy = PassSlot::default();
+        capture_bind(&mut legacy, &Memory::fixture(&fixture), 4, SPOT, SET).unwrap();
+        let slot = BindTargetSlot::default();
+        let mut pass = PassSlot::default();
+        slot.bind(2, 3, &mut pass, &Memory::fixture(&fixture), 4, SPOT, SET).unwrap();
+        assert_eq!(pass.valid, 1 | PassSlot::TARGETS_READ);
+        assert_eq!(PassSlot { valid: 1, ..pass }, legacy);
+        let targets = slot.get(2, 3, pass).unwrap();
+        assert_eq!((targets.bases, targets.dims, targets.info), (bases, dims, info));
+        assert!(slot.get(1, 3, pass).is_none());
+        assert!(slot.get(2, 5, pass).is_none());
+        assert!(slot.get(2, 3, PassSlot { encoder: 5, ..pass }).is_none());
+        assert!(slot.get(2, 3, PassSlot { serial: 0, ..pass }).is_none());
+
+        for (at, size) in [(DEPTH + 0x98, 24), (DEPTH + 0x26c, 12), (DEPTH + 0x1dc, 16), (SET, 80)] {
+            slot.bind(2, 3, &mut pass, &Memory::fixture(&fixture), 4, SPOT, SET).unwrap();
+            let previous = pass;
+            let failed = |addr, out: &mut [u8]| {
+                if (addr, out.len()) == (at, size) { None } else { fixture(addr, out) }
+            };
+            let memory = Memory::fixture(&failed);
+            legacy.serial = pass.serial;
+            let legacy_result = capture_bind(&mut legacy, &memory, 4, SPOT, SET);
+            let result = slot.bind(2, 3, &mut pass, &memory, 4, SPOT, SET);
+            assert_eq!(result.is_ok(), legacy_result.is_ok());
+            assert_eq!(pass, legacy);
+            assert!(slot.get(2, 3, pass).is_none());
+            assert!(slot.get(2, 3, previous).is_none());
+        }
+        let bad_tag = |addr, out: &mut [u8]| {
+            fixture(addr, out)?;
+            if addr == DEPTH + 0x1dc { out[8] = 0x12; }
+            Some(())
+        };
+        slot.bind(2, 3, &mut pass, &Memory::fixture(&bad_tag), 4, SPOT, SET).unwrap();
+        assert_eq!(pass.valid, 1);
+        assert!(slot.get(2, 3, pass).is_none());
+
+        slot.bind(2, 3, &mut pass, &Memory::fixture(&fixture), 4, SPOT, SET).unwrap();
+        slot.invalidate(2, |key| key.1 == 3);
+        assert!(slot.get(2, 3, pass).is_none());
+        slot.bind(2, 3, &mut pass, &Memory::fixture(&fixture), 4, SPOT, SET).unwrap();
+        slot.invalidate(2, |key| key.2 == 5);
+        assert!(slot.get(2, 3, pass).is_some());
+        slot.invalidate(2, |key| key.2 == 4);
+        assert!(slot.get(2, 3, pass).is_none());
     }
 
     #[test]

@@ -19,7 +19,7 @@ use crate::gpu::vk::defer;
 use std::ops::Range;
 
 mod prepare;
-mod targets;
+pub(crate) mod targets;
 
 pub(super) struct Part<'a> {
     pub(super) tag: Tag,
@@ -103,10 +103,10 @@ fn mrt_refusal(reason: store_client::mrt::Refusal) -> Refusal {
     }
 }
 
-// The TG lane owns the sealed target data. Keep the seam call here so the merge
-// can wire its bind capture without adding a second target source.
 fn rendering_targets(part: &Part<'_>, record: &SealRecord) -> Result<targets::Targets, &'static str> {
-    targets::draw_targets(part.walk, record.packets.as_deref()).map_err(|reason| reason.name())
+    let at = part.view.member(part.ordinals.start).map_or(0, |member| member.draw);
+    targets::draw_targets(part.walk, record.open.bind.as_deref(), record.packets.as_deref(), at)
+        .map_err(|reason| reason.name())
 }
 
 const RENDERING_REFUSALS: &[&str] = &[
@@ -302,13 +302,16 @@ impl SealNeed {
 }
 
 /// Full words captured at walk open from the same raster and depth owner reads.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub(super) struct OpenEvidence {
     raster_words: [Option<u32>; 3],
     depth_words: Option<[u32; 2]>,
+    bind: Option<Arc<BindTargets>>,
 }
 
 impl OpenEvidence {
+    pub(super) fn with_bind(bind: Option<Arc<BindTargets>>) -> Self { Self { bind, ..Self::default() } }
+
     pub(super) fn capture_raster(&mut self, matched: &[Read<RasterValue>; 3], slots: &[u8; 48]) {
         self.raster_words = std::array::from_fn(|i| matched[i].ok().map(|_| dword(slots, i * 16 + 4)));
     }
@@ -341,19 +344,37 @@ pub(super) struct SealRecord {
     open: OpenEvidence,
     pub(super) need: SealNeed,
     packets: Option<Arc<span::PacketSeal>>,
+    target_candidate: Result<Arc<targets::Targets>, targets::TargetRefusal>,
 }
 
 impl Default for SealRecord {
-    fn default() -> Self { Self { open: OpenEvidence::default(), need: SealNeed::NONE, packets: None } }
+    fn default() -> Self { Self { open: OpenEvidence::default(), need: SealNeed::NONE, packets: None,
+        target_candidate: Err(targets::TargetRefusal::TargetRecordUnread) } }
 }
 
 // The armed score owns one row per packet slot. A batch already retains its
 // score, so replay keeps the original rows alive even after a new arm.
-pub(super) struct SealTable(Box<[parking_lot::RwLock<SealRecord>]>);
+pub(super) struct SealTable(
+    Box<[parking_lot::RwLock<SealRecord>]>,
+    // Allocated only with the armed seals.
+    Box<[BindTargetSlot]>,
+    targets::WitnessCounts,
+);
 
 impl SealTable {
     fn new() -> Self {
-        Self((0..SLOT_COUNT).map(|_| parking_lot::RwLock::new(SealRecord::default())).collect())
+        Self(
+            (0..SLOT_COUNT).map(|_| parking_lot::RwLock::new(SealRecord::default())).collect(),
+            (0..PRODUCERS).map(|_| BindTargetSlot::default()).collect(),
+            targets::WitnessCounts::default(),
+        )
+    }
+
+    pub(super) fn bind_slot(&self, index: usize) -> &BindTargetSlot { &self.1[index] }
+
+    fn target_hold(&self, id: usize, at: u64, port: &dyn C3Port, site: targets::WitnessSite) {
+        let bind = self.0[id].read().open.bind.clone();
+        let _ = targets::check_targets(bind.as_deref(), &mut |key| port.checked_state_word(at, key), &self.2, site);
     }
 
     pub(super) fn capture_open(&self, id: usize, open: OpenEvidence) {
@@ -401,8 +422,15 @@ fn generation(walk: &Walk) -> (u64, u64, u64) { (walk.epoch, walk.producer, walk
 
 pub(super) fn seal_packets(score: Option<&c3::Score>, id: usize, walk: &Walk, words: Vec<u32>) {
     if let Some(table) = score.and_then(|score| score.seals.get()) {
-        table.0[id].write().packets =
-            span::PacketSeal::new(generation(walk), walk.bounds.cursor, walk.span_end, words).map(Arc::new);
+        let mut seal = table.0[id].write();
+        seal.packets = span::PacketSeal::new(generation(walk), walk.bounds.cursor, walk.span_end, words).map(Arc::new);
+        // Keep the sealed ranges while streamout awaits the issue-time proof.
+        seal.target_candidate = targets::seal_targets(walk, seal.open.bind.as_deref(), seal.packets.as_deref()).map(Arc::new);
+        let status = match &seal.target_candidate {
+            Ok(candidate) => candidate.require_complete(),
+            Err(reason) => Err(*reason),
+        };
+        if let Err(reason) = status { table.2.note_seal_refusal(reason); }
     }
 }
 
@@ -836,7 +864,7 @@ impl StateInput {
             alpha_to_coverage_reset: allow(Field::AlphaToCoverage),
             line_word: None,
             line_reset: census.map_or(traced_family, |census| census.raw_reset(0x282) == Some(LINE_WIDTH_RESET)),
-            streamout_inactive: false, // T2 must account for opcode 0x34 and shader writes.
+            streamout_inactive: false, // Filled only by the issue-time target proof.
             clear_free: false, // Ordered clears require a native rendering proof.
         })
     }
@@ -1002,6 +1030,8 @@ impl<'a> Part<'a> {
     fn build_states(&self, out: &mut Vec<Result<PendingState, Refusal>>, record: &SealRecord, census: Option<Summary>) {
         out.clear();
         let seal = &record.need;
+        let streamout_inactive = self.view.member(self.ordinals.start).is_some_and(|first|
+            record.target_candidate.as_ref().is_ok_and(|targets| targets.complete_at(self.walk.epoch, first.draw).is_ok()));
         let mut last = None;
         let tunes_active = crate::gpu::exec::draw::state_tunes_active() || crate::gpu::tune::stencil_export() == 1;
         for ordinal in self.ordinals.clone() {
@@ -1010,6 +1040,7 @@ impl<'a> Part<'a> {
             let Some(run) = self.view.run_of(member) else { out.push(Err(Refusal::MemberUnsettled)); last = None; continue; };
             if last != Some(at) {
                 let state = StateInput::from_run(self.walk, run, member.draw, &record.open, tunes_active, census).map(|mut input| {
+                    input.streamout_inactive = streamout_inactive;
                     if let Some(segment) = u32::try_from(at).ok().filter(|&at| seal.status.is_ok() && at < seal.runs)
                         .and_then(|at| segment_of(&seal.segments, at))
                     {
@@ -1615,7 +1646,8 @@ impl Local {
     /// live location word), the claim, the SH writes, the issue; then a close when the part is done
     /// or this member ended it. `receipt` makes the member's settlement receipt after the claim.
     fn issue_member(&mut self, port: &mut dyn C3Port, ordinal: usize, at: u64, words: Option<DrawWords>, fetch: Option<span::Fetch<'_>>,
-        consumed: &AtomicU8, receipt: &mut dyn FnMut(&Arc<c3::NativePartReceipt>) -> Option<c3::Receipt>,
+        consumed: &AtomicU8, target_hold: Option<(&SealTable, usize)>,
+        receipt: &mut dyn FnMut(&Arc<c3::NativePartReceipt>) -> Option<c3::Receipt>,
     ) -> RuntimeRoute {
         let Some(mut active) = self.active.take() else { return RuntimeRoute::Old };
         let (tag, end) = (active.tag, active.end);
@@ -1657,6 +1689,9 @@ impl Local {
                 if sh.is_none() { return Err(Refusal::ShActionUnknown); }
                 // A state packet the span did not expect ran old: the part ends here, by name.
                 if port.span_broken() { return Err(Refusal::SpanStateDiffers); }
+                if let Some((seals, id)) = target_hold {
+                    seals.target_hold(id, at, &**port, targets::WitnessSite::MemberHold);
+                }
                 self.room[ROOM_HELD] += 1;
                 Ok(())
             },
@@ -2126,6 +2161,7 @@ pub(super) fn render(out: &mut String, label: &str, view: Option<u32>, flips: u6
             let _ = writeln!(out, "NPASS C2W_RENDER_REFUSE label={label} view={view} reason=rendering_claim_unavailable detail={detail} parts={parts}");
         }
     }
+    if let Some(seals) = score.seals.get() { seals.2.render(out, label, view); }
 }
 
 fn render_open(out: &mut String, label: &str, view: Option<u32>, totals: Option<&Totals>) {
@@ -2360,6 +2396,9 @@ fn decide_native<'a>(at: u64, to: u64, worker: bool, command: impl Recorder<'a>)
                     return RuntimeRoute::Old;
                 }
                 if let (PartGate::Allowed(..), Ok(need)) = (&gate, need) {
+                    if let Some(seals) = score.and_then(|score| score.seals.get()) {
+                        seals.target_hold(hit.hint.slot, at, &*port, targets::WitnessSite::PartHold);
+                    }
                     let reason = local.prove_candidate(&part, port, &record, need, fetch, mode);
                     local.refuse(&part, reason, worker && first_command);
                     local.c3.old_entries += 1;
@@ -2528,7 +2567,8 @@ impl Local {
         });
         #[cfg(test)]
         let words = words.or_else(|| self.proof.is_none().then(|| hit.member.settled.and(hit.member.record).ok().map(DrawWords)).flatten());
-        let route = self.issue_member(port, hint.member, at, words, fetch, &hit.member.consumed, &mut |part| {
+        let target_hold = owner.c3.as_deref().and_then(|score| score.seals.get()).map(|seals| (seals, hint.slot));
+        let route = self.issue_member(port, hint.member, at, words, fetch, &hit.member.consumed, target_hold, &mut |part| {
             let made = c3::Receipt::new(owner, hint, c3::Execution::Native(Arc::clone(part)));
             recorded.set(made.is_some());
             made
@@ -3027,7 +3067,7 @@ mod tests {
     }
 
     fn step(local: &mut Local, port: &mut Rec, ordinal: usize, consumed: &AtomicU8) -> RuntimeRoute {
-        local.issue_member(port, ordinal, 0x1000, Some(DRAW), None, consumed, &mut |_| None)
+        local.issue_member(port, ordinal, 0x1000, Some(DRAW), None, consumed, None, &mut |_| None)
     }
 
     #[test]
@@ -4016,7 +4056,7 @@ mod tests {
     fn c2w_34_only_uses_the_raw_word_with_the_same_sealed_constructor() {
         let raster = RasterValue { mode: 0x40, cull: 1, bias: [0; 2] };
         let part = PassSlot { bind_rva: SPOT, valid: 1, depth: 1, extent: [1024, 768], ..Default::default() };
-        let mut evidence = OpenEvidence { raster_words: [Some(0x0100_0249); 3], depth_words: None };
+        let mut evidence = OpenEvidence { bind: None, raster_words: [Some(0x0100_0249); 3], depth_words: None };
         let walk = Walk { caller_rva: SPOT, values: OpenValues {
             pass: Ok(part), raster: [Ok(raster); 3],
             polygon: Ok(0), preset: Ok([0; 32]), ..Default::default()
@@ -5029,9 +5069,9 @@ fn c2w_33c_armed_slots_keep_the_candidate_record_until_reused() {
     let score = Arc::new(c3::Score::new(walk.epoch, c3::Mode::Native));
     let table = score.seals.get_or_init(SealTable::new);
     pending.c3 = Some(Arc::clone(&score));
-    let open = OpenEvidence { raster_words: [Some(0x0100_0249); 3], depth_words: Some([7, 11]) };
+    let open = OpenEvidence { bind: None, raster_words: [Some(0x0100_0249); 3], depth_words: Some([7, 11]) };
     let need = SealNeed { status: Ok(()), runs: 1, descriptors: 3, sgpr_dwords: 8, ..SealNeed::NONE };
-    table.capture_open(id, open);
+    table.capture_open(id, open.clone());
     seal_candidate(pending.c3.as_deref(), id, |out| *out = need);
     println!("C2W seal table bytes={}", size_of_val(&*table.0));
     let batch = pending.publish(&pool);

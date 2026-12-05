@@ -412,12 +412,12 @@ struct PacketLoops {
 }
 
 impl PacketLoops {
-    const fn new<const A7: bool>() -> Self {
+    const fn new<const A7: bool, const STREAMOUT: bool>() -> Self {
         Self {
-            serial: Cp::run_body::<false, A7>,
-            serial_marked: Cp::run_body::<true, A7>,
-            chunk: Cp::run_chunk_in::<false, A7>,
-            chunk_bounded: Cp::run_chunk_in::<true, A7>,
+            serial: if STREAMOUT { Cp::run_body_with_streamout::<false, A7> } else { Cp::run_body::<false, A7, false> },
+            serial_marked: if STREAMOUT { Cp::run_body_with_streamout::<true, A7> } else { Cp::run_body::<true, A7, false> },
+            chunk: if STREAMOUT { Cp::run_chunk_in_with_streamout::<false, A7> } else { Cp::run_chunk_in::<false, A7, false> },
+            chunk_bounded: if STREAMOUT { Cp::run_chunk_in_with_streamout::<true, A7> } else { Cp::run_chunk_in::<true, A7, false> },
         }
     }
 }
@@ -3967,10 +3967,12 @@ impl Cp {
     }
 
     fn build(name: &str, compute: bool, scout: bool) -> Cp {
-        let packet_loops = if super::native_pass::direct::capture::requested_at_startup() {
-            PacketLoops::new::<true>()
-        } else {
-            PacketLoops::new::<false>()
+        use super::native_pass;
+        let packet_loops = match (native_pass::direct::capture::requested_at_startup(), native_pass::requested_at_boot()) {
+            (false, false) => PacketLoops::new::<false, false>(),
+            (true, false) => PacketLoops::new::<true, false>(),
+            (false, true) => PacketLoops::new::<false, true>(),
+            (true, true) => PacketLoops::new::<true, true>(),
         };
         Cp {
             name: name.to_string(),
@@ -4146,7 +4148,9 @@ impl Cp {
         copy_prefix(&mut self.regs.ctx, &s.regs.ctx, high(Space::Ctx, CTX_DWORDS));
         copy_prefix(&mut self.regs.sh, &s.regs.sh, high(Space::Sh, SH_DWORDS));
         copy_prefix(&mut self.regs.uc, &s.regs.uc, high(Space::Uc, UC_DWORDS));
+        // Regs::new fixes this guard from the native-hook startup request.
         if self.regs.track_validity {
+            super::native_pass::setters::streamout_gap();
             self.regs.valid.clone_from(&s.regs.valid);
         }
         self.index_base = s.index_base;
@@ -4401,7 +4405,12 @@ impl Cp {
         stopped
     }
 
-    fn run_chunk_in<const BOUNDED: bool, const A7: bool>(&mut self, from: u64, to: u64, split: &mut Option<Box<super::par::Splitter>>) -> Option<u64> {
+    fn run_chunk_in_with_streamout<const BOUNDED: bool, const A7: bool>(&mut self, from: u64, to: u64, split: &mut Option<Box<super::par::Splitter>>) -> Option<u64> {
+        let _streamout = super::native_pass::setters::streamout_scope();
+        self.run_chunk_in::<BOUNDED, A7, true>(from, to, split)
+    }
+
+    fn run_chunk_in<const BOUNDED: bool, const A7: bool, const STREAMOUT: bool>(&mut self, from: u64, to: u64, split: &mut Option<Box<super::par::Splitter>>) -> Option<u64> {
         use super::native_pass::{packet, rres_w};
         let w_chunk = rres_w::chunk(packet::w_epoch(), to);
         let mut f = Fetched::new(from, 0);
@@ -4590,7 +4599,11 @@ impl Cp {
             if command && ((matches!(opcode, op::DISPATCH_DIRECT | op::DISPATCH_INDIRECT) && super::compile::at_first_uses()) || (matches!(opcode, op::DRAW_INDEX_2 | op::DRAW_INDEX_AUTO | op::DRAW_INDEX_OFFSET_2 | op::DRAW_INDIRECT | op::DRAW_INDEX_INDIRECT | op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI) && super::compile::gfx_ahead())) {
                 self.compile_ctx.set(Some((f.base, next, to, f.checked, None)));
             }
-            let flow = self.packet::<A7>(opcode, h, cur, n, &p, to);
+            let flow = if STREAMOUT {
+                self.packet_with_streamout::<A7>(opcode, h, cur, n, &p, to)
+            } else {
+                self.packet::<A7, false>(opcode, h, cur, n, &p, to)
+            };
             if self.rcs_cls {
                 super::native_pass::price::packet_end(opcode, command);
                 super::core2::rcsc::pkt_post(opcode, command, super::core2::rcsc::is_draw(opcode));
@@ -9225,11 +9238,18 @@ impl Cp {
     /// C2-W: a state packet the open native span owns is skipped here and held in the span's record.
     /// One it does not expect hands back what the span holds, in order, and runs old with the rest.
     /// What the old core then runs inside the range is D1's (`native_span_old`): a skipped packet never gets there.
-    fn native_span_skip(&mut self, at: u64, h: u32, n: u64, p: &dyn Fn(u64) -> u32) -> bool {
+    fn native_span_skip<const STREAMOUT: bool>(&mut self, at: u64, h: u32, n: u64, p: &dyn Fn(u64) -> u32) -> bool {
         use super::native_pass::direct::span::{Fetch, Op, Own, census_space};
         match self.native_span.own_fetch(at, Fetch { header: h, len: n, payload: p }) {
             Own::No => {}
             Own::Yes(index) => {
+                if STREAMOUT {
+                    for write in self.native_span.writes_of(index) {
+                        if let Op::Reg { space, index, value } = *write {
+                            super::native_pass::setters::streamout_write(space, index, Some(value));
+                        }
+                    }
+                }
                 if let Some(census) = census_space(h).and_then(|space| self.setter_packet(space)) {
                     for write in self.native_span.writes_of(index) {
                         if let Op::Reg { space, index, value } = *write { census.write(space, index, value); }
@@ -9835,10 +9855,17 @@ impl Cp {
             || self.past.as_ref().is_some_and(|past| overlaps(&past.pr))
     }
 
-    fn run_body<const MARKED: bool, const A7: bool>(&mut self, addr: u64, size: u32,
+    fn run_body_with_streamout<const MARKED: bool, const A7: bool>(&mut self, addr: u64, size: u32,
+        handover: Option<&mut super::native_pass::handover::Occurrence>,
+    ) {
+        let _streamout = super::native_pass::setters::streamout_scope();
+        self.run_body::<MARKED, A7, true>(addr, size, handover);
+    }
+
+    fn run_body<const MARKED: bool, const A7: bool, const STREAMOUT: bool>(&mut self, addr: u64, size: u32,
         mut handover: Option<&mut super::native_pass::handover::Occurrence>,
     ) {
-        use super::native_pass::handover::{HashError, Refusal};
+        use super::native_pass::{handover::{HashError, Refusal}, setters};
         if self.depth > 8 {
             crate::error!("gpu[{}]: indirect buffer nesting too deep at {addr:#x}", self.name);
             return;
@@ -10030,6 +10057,7 @@ impl Cp {
                     continue;
                 }
                 0 => {
+                    if STREAMOUT { setters::streamout_gap(); }
                     // Type-0: base register + (count + 1) values.
                     let n = ((h >> 16) & 0x3FFF) as u64 + 1;
                     if obs::history(obs::group::LOWER) {
@@ -10383,7 +10411,11 @@ impl Cp {
                 super::core2::rcsc::pkt_pre_serial();
                 super::native_pass::price::packet_begin(cur, n + 1, opcode, h);
             }
-            let flow = self.packet::<A7>(opcode, h, cur, n, &p, limit);
+            let flow = if STREAMOUT {
+                self.packet_with_streamout::<A7>(opcode, h, cur, n, &p, limit)
+            } else {
+                self.packet::<A7, false>(opcode, h, cur, n, &p, limit)
+            };
             if rcs_pkt {
                 let command = command || matches!(opcode, op::DRAW_INDEX_INDIRECT_MULTI | op::DRAW_INDIRECT_MULTI);
                 super::native_pass::price::packet_end(opcode, command);
@@ -10566,7 +10598,13 @@ impl Cp {
     }
 
     #[inline]
-    fn packet<const A7: bool>(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32, to: u64) -> Flow {
+    fn packet_with_streamout<const A7: bool>(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32, to: u64) -> Flow {
+        use super::native_pass::setters;
+        let _streamout = setters::streamout_packet(opcode, h, at);
+        self.packet::<A7, true>(opcode, h, at, n, p, to)
+    }
+
+    fn packet<const A7: bool, const STREAMOUT: bool>(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32, to: u64) -> Flow {
         let gate = super::native_pass::GATE.load(Ordering::Relaxed);
         let _native = super::native_pass::witness::begin_packet(gate, opcode, at, n + 1);
         use super::native_pass::packet::{BeginRoute, StopBefore};
@@ -10590,18 +10628,18 @@ impl Cp {
             BeginRoute::Replay => (u64::MAX, None),
         };
         if !obs::history(obs::group::LOWER) {
-            return self.oldcore_packet_body(gate, opcode, h, at, n, p, a7, c2_end, stop_before);
+            return self.oldcore_packet_body::<STREAMOUT>(gate, opcode, h, at, n, p, a7, c2_end, stop_before);
         }
         let kind = Self::observe_kind(opcode);
         let packet = obs::lower::packet(at, n + 1, h.into(), kind);
         if packet == 0 {
-            return self.oldcore_packet_body(gate, opcode, h, at, n, p, a7, c2_end, stop_before);
+            return self.oldcore_packet_body::<STREAMOUT>(gate, opcode, h, at, n, p, a7, c2_end, stop_before);
         }
         let _scope = obs::scope(packet);
         let shared = matches!(opcode, op::DRAW_INDIRECT_MULTI | op::DRAW_INDEX_INDIRECT_MULTI);
         let _timing = obs::timing::Timer::begin(packet, kind, if shared { obs::U } else { 0 }, shared);
         let operands = obs::lower::Operands::new(packet);
-        let flow = self.oldcore_packet_body(gate, opcode, h, at, n, &|i| operands.read(i, p(i)), a7, c2_end, stop_before);
+        let flow = self.oldcore_packet_body::<STREAMOUT>(gate, opcode, h, at, n, &|i| operands.read(i, p(i)), a7, c2_end, stop_before);
         match flow {
             Flow::Skip(_) => obs::lower::packet_disposition(packet, kind, obs::code::disposition::CONDITIONAL),
             Flow::Chain(base, size, _) => return Flow::Chain(base, size, packet),
@@ -10612,16 +10650,16 @@ impl Cp {
     }
 
     #[inline]
-    fn oldcore_packet_body(&mut self, gate: u32, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32,
+    fn oldcore_packet_body<const STREAMOUT: bool>(&mut self, gate: u32, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32,
         a7: bool, c2_end: u64, stop_before: Option<super::native_pass::packet::StopBefore>) -> Flow
     {
         let _w2_packet = if gate & super::native_pass::PACKET_WALKS != 0 {
             super::native_pass::rres_w2::packet(at, opcode)
         } else { None };
-        if gate & super::native_pass::PACKET_WALKS != 0 && at <= self.native_span.hi && self.native_span_skip(at, h, n, p) { return Flow::Next; }
+        if gate & super::native_pass::PACKET_WALKS != 0 && at <= self.native_span.hi && self.native_span_skip::<STREAMOUT>(at, h, n, p) { return Flow::Next; }
         let flow = if gate & super::native_pass::OLDCORE_WALKS != 0 {
-            super::native_pass::oldcore::packet(opcode, n, at, self.main_gfx, || { let flow = self.packet_body(gate, opcode, h, at, n, p, a7, c2_end); super::native_pass::oldcore::note_stop(|| (self.exec.as_ref().filter(|e| e.stopped).map(|e| e.stop_why), self.stretch_open())); flow })
-        } else { self.packet_body(gate, opcode, h, at, n, p, a7, c2_end) };
+            super::native_pass::oldcore::packet(opcode, n, at, self.main_gfx, || { let flow = self.packet_body::<STREAMOUT>(gate, opcode, h, at, n, p, a7, c2_end); super::native_pass::oldcore::note_stop(|| (self.exec.as_ref().filter(|e| e.stopped).map(|e| e.stop_why), self.stretch_open())); flow })
+        } else { self.packet_body::<STREAMOUT>(gate, opcode, h, at, n, p, a7, c2_end) };
         if c2_end != 0 && c2_end != u64::MAX && let Some(exec) = &self.exec && exec.stopped {
             super::native_pass::packet::old_attempt_stopped();
             if let Some(before) = stop_before {
@@ -10631,7 +10669,7 @@ impl Cp {
         flow
     }
 
-    fn packet_body(&mut self, gate: u32, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32, a7: bool, c2_end: u64) -> Flow {
+    fn packet_body<const STREAMOUT: bool>(&mut self, gate: u32, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32, a7: bool, c2_end: u64) -> Flow {
         if super::flipw::on() {
             super::flipw::set_packet(at);
         }
@@ -10671,17 +10709,20 @@ impl Cp {
                             obs::words(parent, obs::code::words::PRIVATE_OP, &[operation.into()]);
                         }
                     }
+                    if STREAMOUT && operation == pop::CONTEXT_STATE {
+                        super::native_pass::setters::streamout_gap();
+                    }
                     return self.private(operation, at, n - 2, &|i| p(2 + i));
                 }
             }
-            op::SET_CONTEXT_REG | op::SET_CONTEXT_REG_INDEX => self.set_range(Space::Ctx, p(0) & 0xFFFF, n, p),
-            op::SET_SH_REG | op::SET_SH_REG_INDEX => self.set_range(Space::Sh, p(0) & 0xFFFF, n, p),
-            op::SET_UCONFIG_REG | op::SET_UCONFIG_REG_INDEX => self.set_range(Space::Uc, p(0) & 0xFFFF, n, p),
+            op::SET_CONTEXT_REG | op::SET_CONTEXT_REG_INDEX => self.set_range::<STREAMOUT>(Space::Ctx, p(0) & 0xFFFF, n, p),
+            op::SET_SH_REG | op::SET_SH_REG_INDEX => self.set_range::<false>(Space::Sh, p(0) & 0xFFFF, n, p),
+            op::SET_UCONFIG_REG | op::SET_UCONFIG_REG_INDEX => self.set_range::<false>(Space::Uc, p(0) & 0xFFFF, n, p),
             op::SET_CONFIG_REG => self.note("SET_CONFIG_REG ignored"),
             op::SET_SH_REG_OFFSET => self.note("SET_SH_REG_OFFSET ignored"),
-            op::LOAD_CONTEXT_REG_INDEX => self.load_pairs(Space::Ctx, addr64(p(0), p(1)), p(2)),
-            op::LOAD_SH_REG_INDEX => self.load_pairs(Space::Sh, addr64(p(0), p(1)), p(2)),
-            op::LOAD_UCONFIG_REG => self.load_pairs(Space::Uc, addr64(p(0), p(1)), p(2)),
+            op::LOAD_CONTEXT_REG_INDEX => self.load_pairs::<STREAMOUT>(Space::Ctx, addr64(p(0), p(1)), p(2)),
+            op::LOAD_SH_REG_INDEX => self.load_pairs::<false>(Space::Sh, addr64(p(0), p(1)), p(2)),
+            op::LOAD_UCONFIG_REG => self.load_pairs::<false>(Space::Uc, addr64(p(0), p(1)), p(2)),
             op::CLEAR_STATE => self.clear_context(),
             op::CONTEXT_CONTROL => {}
             op::PFP_SYNC_ME => obs::execution::note_disposition(obs::code::kind::SIDE_EFFECT, obs::code::disposition::NO_OP),
@@ -11161,9 +11202,9 @@ impl Cp {
             }
             // CP memory writes wait for shaders only after a partial flush or
             // acquire (titles synchronize with those or RELEASE_MEM first).
-            op::WRITE_DATA => self.write_data(n, p),
-            op::COPY_DATA => self.copy_data(p),
-            op::DMA_DATA => self.dma_data(p),
+            op::WRITE_DATA => self.write_data::<STREAMOUT>(n, p),
+            op::COPY_DATA => self.copy_data::<STREAMOUT>(p),
+            op::DMA_DATA => self.dma_data::<STREAMOUT>(p),
             op::RELEASE_MEM => self.release_mem(p),
             op::WAIT_REG_MEM => {
                 if !super::tune::lazy_wait_submit() && self.held.is_none() {
@@ -11240,10 +11281,13 @@ impl Cp {
         Flow::Next
     }
 
-    fn set_range(&mut self, space: Space, first: u32, n: u64, p: &dyn Fn(u64) -> u32) {
+    fn set_range<const STREAMOUT: bool>(&mut self, space: Space, first: u32, n: u64, p: &dyn Fn(u64) -> u32) {
         let Some(census) = self.setter_packet(space) else {
             for i in 1..n {
-                self.set_reg(space, first + (i - 1) as u32, p(i));
+                let register = first + (i - 1) as u32;
+                let value = p(i);
+                self.set_reg(space, register, value);
+                if STREAMOUT { super::native_pass::setters::streamout_write(space, register, Some(value)); }
             }
             return;
         };
@@ -11252,6 +11296,7 @@ impl Cp {
             let value = p(i);
             census.write(space, register, value);
             self.set_reg(space, register, value);
+            if STREAMOUT { super::native_pass::setters::streamout_write(space, register, Some(value)); }
         }
     }
 
@@ -11262,11 +11307,12 @@ impl Cp {
     }
 
     /// Our indirect register packets: memory holds `n` {offset, value} pairs.
-    fn load_pairs(&mut self, space: Space, a: u64, n: u32) {
+    fn load_pairs<const STREAMOUT: bool>(&mut self, space: Space, a: u64, n: u32) {
         if n == 0 {
             return;
         }
         if !valid(a, 8 * n as u64) {
+            if STREAMOUT { super::native_pass::setters::streamout_gap(); }
             crate::error!("gpu[{}]: register pairs at {a:#x} ({n}) outside guest memory", self.name);
             return;
         }
@@ -11279,7 +11325,9 @@ impl Cp {
         let Some(census) = self.setter_packet(space) else {
             for i in 0..n as u64 {
                 let (o, v) = unsafe { (rd32(a + 8 * i), rd32(a + 8 * i + 4)) };
-                self.set_reg(space, o & 0xFFFF, v);
+                let register = o & 0xFFFF;
+                self.set_reg(space, register, v);
+                if STREAMOUT { super::native_pass::setters::streamout_write(space, register, None); }
             }
             return;
         };
@@ -11288,15 +11336,16 @@ impl Cp {
             let register = o & 0xFFFF;
             census.write(space, register, v);
             self.set_reg(space, register, v);
+            if STREAMOUT { super::native_pass::setters::streamout_write(space, register, None); }
         }
     }
 
     #[cfg(test)]
     pub(in crate::gpu) fn load_context_pairs_fixture(&mut self, address: u64) {
-        self.load_pairs(Space::Ctx, address, 1);
+        self.load_pairs::<false>(Space::Ctx, address, 1);
     }
 
-    fn write_data(&mut self, n: u64, p: &dyn Fn(u64) -> u32) {
+    fn write_data<const STREAMOUT: bool>(&mut self, n: u64, p: &dyn Fn(u64) -> u32) {
         let c = p(0);
         let dst = (c >> 8) & 0xF;
         let no_incr = (c >> 16) & 1 != 0;
@@ -11399,7 +11448,9 @@ impl Cp {
                 let census = self.setter_packet(Space::Ctx);
                 for i in 0..count {
                     let r = (a as u32).wrapping_add(if no_incr { 0 } else { 4 * i as u32 });
-                    self.write_reg_addr(r, p(3 + i), census.as_ref());
+                    let value = p(3 + i);
+                    self.write_reg_addr(r, value, census.as_ref());
+                    if STREAMOUT { super::native_pass::setters::streamout_address(r, Some(value)); }
                 }
             }
             _ => {
@@ -11424,14 +11475,16 @@ impl Cp {
         self.set_reg(space, index, v);
     }
 
-    fn copy_data(&mut self, p: &dyn Fn(u64) -> u32) {
+    fn copy_data<const STREAMOUT: bool>(&mut self, p: &dyn Fn(u64) -> u32) {
         let c = p(0);
         let src = c & 0xF;
         let dst = (c >> 8) & 0xF;
         let wide = (c >> 16) & 1 != 0;
         let src_v = addr64(p(1), p(2));
         let dst_a = addr64(p(3), p(4));
+        if STREAMOUT && dst == 0 && wide { super::native_pass::setters::streamout_gap(); }
         if matches!(src, 1 | 2) && !valid(src_v, 8) {
+            if STREAMOUT && dst == 0 { super::native_pass::setters::streamout_address(dst_a as u32, None); }
             crate::error!("gpu[{}]: COPY_DATA from {src_v:#x} outside guest memory", self.name);
             return;
         }
@@ -11484,6 +11537,9 @@ impl Cp {
                 }
                 let census = self.setter_packet(Space::Ctx);
                 self.write_reg_addr(dst_a as u32, v as u32, census.as_ref());
+                if STREAMOUT {
+                    super::native_pass::setters::streamout_address(dst_a as u32, (src == 5).then_some(v as u32));
+                }
             }
             _ => {
                 obs::execution::note_disposition(obs::code::kind::SIDE_EFFECT, obs::code::disposition::UNSUPPORTED);
@@ -11492,7 +11548,7 @@ impl Cp {
         }
     }
 
-    fn dma_data(&mut self, p: &dyn Fn(u64) -> u32) {
+    fn dma_data<const STREAMOUT: bool>(&mut self, p: &dyn Fn(u64) -> u32) {
         let c1 = p(0);
         let c6 = p(5);
         let src_sel = (c1 >> 29) & 3;
@@ -11508,6 +11564,7 @@ impl Cp {
             return;
         }
         if dst_sel == 1 || das {
+            if STREAMOUT && das { super::native_pass::setters::streamout_gap(); }
             self.note("DMA_DATA to GDS/registers ignored");
             return;
         }
@@ -14089,7 +14146,7 @@ mod tests {
 
     fn t8_feed(cp: &mut Cp, gate: u32, at: u64, header: u32, payload: &[u32]) {
         let p = |i: u64| payload[i as usize];
-        let flow = cp.oldcore_packet_body(gate, (header >> 8) & 0xff, header, at, payload.len() as u64, &p, false, 0, None);
+        let flow = cp.oldcore_packet_body::<false>(gate, (header >> 8) & 0xff, header, at, payload.len() as u64, &p, false, 0, None);
         assert!(matches!(flow, Flow::Next));
     }
 
@@ -14293,7 +14350,7 @@ mod tests {
     /// A packet through the old core's body, as the packet loop hands it over.
     fn feed(cp: &mut Cp, gate: u32, at: u64, code: u32, payload: &[u32]) -> Flow {
         let h = 3 << 30 | (payload.len() as u32 - 1) << 16 | code << 8;
-        cp.oldcore_packet_body(gate, code, h, at, payload.len() as u64, &|i| payload[i as usize], false, 0, None)
+        cp.oldcore_packet_body::<false>(gate, code, h, at, payload.len() as u64, &|i| payload[i as usize], false, 0, None)
     }
 
     /// The state packets of a part's span, one after another from 0x1014: SH 0x90, INDEX_BASE, context 0x205.

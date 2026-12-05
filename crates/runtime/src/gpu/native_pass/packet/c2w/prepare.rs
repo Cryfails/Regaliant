@@ -170,8 +170,8 @@ impl Scratch {
     pub(super) fn rendering_inputs(&self, targets: &targets::Targets) -> Result<(), &'static str> {
         use targets::{TargetFact, TargetKind};
         if !targets.complete() { return Err("streamout_unproven"); }
-        if !matches!(targets.fact(TargetKind::Color), TargetFact::None) { return Err("colour_target_unread"); }
-        if !matches!(targets.fact(TargetKind::Depth), TargetFact::Ranges(_)) { return Err("target_record_unread"); }
+        if !matches!(targets.fact(TargetKind::Color), Some(TargetFact::None)) { return Err("colour_target_unread"); }
+        if !matches!(targets.fact(TargetKind::Depth), Some(TargetFact::Ranges(_))) { return Err("target_record_unread"); }
         for (_, written) in targets.intervals() {
             for &(start, bytes) in &self.reads {
                 let end = start.checked_add(bytes).ok_or("hazard_order_unproven")?;

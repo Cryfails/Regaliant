@@ -9595,9 +9595,9 @@ impl Cp {
                 ia_index(w[0], self.index_count, sz);
             }
             let (args, bv, si) = if indexed {
-                (super::exec::DrawArgs { a7: false, count: w[0], instances: w[1], index: Some((self.index_base + w[2] as u64 * sz as u64, sz)), base_vertex: Some(w[3] as i32), first_instance: w[4], base_inst: None, card: None }, w[3], w[4])
+                (super::exec::DrawArgs { a7, count: w[0], instances: w[1], index: Some((self.index_base + w[2] as u64 * sz as u64, sz)), base_vertex: Some(w[3] as i32), first_instance: w[4], base_inst: None, card: None }, w[3], w[4])
             } else {
-                (super::exec::DrawArgs { a7: false, count: w[0], instances: w[1], index: None, base_vertex: Some(w[2] as i32), first_instance: w[3], base_inst: None, card: None }, w[2], w[3])
+                (super::exec::DrawArgs { a7, count: w[0], instances: w[1], index: None, base_vertex: Some(w[2] as i32), first_instance: w[3], base_inst: None, card: None }, w[2], w[3])
             };
             if vtx_loc != 0 {
                 self.set_reg(Space::Sh, vtx_loc, bv);

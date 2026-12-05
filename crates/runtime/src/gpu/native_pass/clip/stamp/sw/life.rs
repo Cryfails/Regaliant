@@ -538,9 +538,15 @@ fn bound(epoch: u64, record: &Arc<dp::Record>, root: &TitleConstruction) -> Resu
 #[must_use = "a precheck is never credit"]
 pub(in crate::gpu) struct Provisional {
     bits: u8,
+    deferred: bool,
 }
 
 impl Provisional {
+    /// A key's write facts were still pending at the precheck: the draw's shader-write reach is not proven, and only
+    /// `at` (which asks `fill`) can settle it. A deferred precheck is no weaker a refusal of credit than any other.
+    #[allow(dead_code)] // The feed lands with lane C2-W's bind.
+    pub(in crate::gpu) fn deferred(&self) -> bool { self.deferred }
+
     /// Whether the final credit (`BindCredit::at`) at the same draw gave these bits.
     #[allow(dead_code)] // The feed lands with lane C2-W's bind.
     pub(in crate::gpu) fn agrees(&self, credited: u8) -> bool { self.bits == credited }
@@ -562,20 +568,22 @@ impl BindCredit {
     /// and the epoch's writes. Nothing is written: a refusal is returned, never published.
     #[allow(dead_code)] // The feed lands with lane C2-W's bind.
     pub(in crate::gpu) fn at(&self, draw: u64, map_gen: u64) -> Result<u8, StampRefusal> {
-        self.verdict(draw, map_gen, true)
+        self.verdict(draw, map_gen, true).map(|(bits, _)| bits)
     }
 
     /// The same rules as `at`, before the owner's `commit_pass`: the registry's entry must exist (this record, not
     /// replaced, not refused), but an open gate passes, and UE's check and the walk's check are the non-final ones.
     /// A refusal is the name `at` would give for the same break; an Ok is never credit (`Provisional`). Nothing is
-    /// written, and the cost is `at`'s.
+    /// written, and the cost is `at`'s. The shader-write reach only peeks at the facts (`WriteFacts::peek`), so the
+    /// source changes nothing: a key whose facts are pending defers (`Provisional::deferred`), and only `at`, which
+    /// asks `fill`, can settle it.
     #[allow(dead_code)] // The feed lands with lane C2-W's bind.
     pub(in crate::gpu) fn precheck(&self, draw: u64, map_gen: u64) -> Result<Provisional, StampRefusal> {
-        self.verdict(draw, map_gen, false).map(|bits| Provisional { bits })
+        self.verdict(draw, map_gen, false).map(|(bits, deferred)| Provisional { bits, deferred })
     }
 
     /// The one body of `at` (`last`) and `precheck`. `last` makes the gates final: committed pass, committed gate.
-    fn verdict(&self, draw: u64, map_gen: u64, last: bool) -> Result<u8, StampRefusal> {
+    fn verdict(&self, draw: u64, map_gen: u64, last: bool) -> Result<(u8, bool), StampRefusal> {
         let epoch = self.epoch;
         if !live(epoch) { return Err(StampRefusal::Unapplied); }
         // G1: the registry's entry is mandatory (this record, committed when `last`, not replaced), and this credit's
@@ -599,9 +607,9 @@ impl BindCredit {
         match value {
             Val::Word(word, _, _) if word & BIT22 != 0 => Err(StampRefusal::Bit22),
             Val::Word(word, _, _) => {
-                reach_over(stream, self.walk.facts.as_ref(), draw, &|| self.walk.reach_ranges(stream))?;
+                let deferred = reach_over(stream, self.walk.facts.as_ref(), draw, &|| self.walk.reach_ranges(stream), last)?;
                 check_writes_at_use(epoch)?;
-                Ok(((word >> 26) & 3) as u8)
+                Ok((((word >> 26) & 3) as u8, deferred))
             }
             Val::Default => Err(StampRefusal::Default),
             Val::Unknown(reason) => Err(*reason),

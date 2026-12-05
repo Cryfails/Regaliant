@@ -1554,7 +1554,11 @@ impl Stream {
         }
         // Submissions applied since this stream was made: the lookup, not the stream, decides what is proven complete.
         // The graphics queue applies in order, so its later entries run after every draw here and add nothing.
-        let live = LIVE_UNLISTED.read().clone();
+        // A busy list (a writer on another thread) is unknown, never a wait.
+        let Some(live) = LIVE_UNLISTED.try_read().map(|live| live.clone()) else {
+            f(None);
+            return;
+        };
         for &(queue, sequence) in live.iter().flat_map(|live| live.iter()) {
             if queue != crate::gpu::GFX && sequence > complete_through(queue) {
                 bump(REACH_UNLISTED_QUEUE, 1);
@@ -2919,20 +2923,23 @@ fn read_now(at: u64) -> Option<u32> {
 }
 
 /// Whether the draws and dispatches ordered before `draw` in `stream` are proven not to write anything `ranges` names,
-/// over the pinned facts (`WalkStamp::reach`, and the bind-time credit, which has no walk of the fold's).
+/// over the pinned facts (`WalkStamp::reach`, and the bind-time credit, which has no walk of the fold's). Ok(true) is a
+/// deferral (`last` false only, the owner's precheck: a key's facts are pending): never proven, only the final
+/// lookup (`last`, which asks `fill`) gives Ok(false).
 fn reach_over(
-    stream: &Stream, facts: Option<&reach::Pinned>, draw: u64, ranges: &dyn Fn() -> Vec<Range<u64>>,
-) -> Result<(), StampRefusal> {
+    stream: &Stream, facts: Option<&reach::Pinned>, draw: u64, ranges: &dyn Fn() -> Vec<Range<u64>>, last: bool,
+) -> Result<bool, StampRefusal> {
     let start = flightrec::now();
     let current = || facts.is_none_or(reach::Pinned::is_current);
     let verdict = if current() {
-        reach::shader_writes_reach(facts, &|visit| stream.visit_earlier(draw, facts, visit), ranges)
+        reach::shader_writes_reach(facts, &|visit| stream.visit_earlier(draw, facts, visit), ranges, last)
     } else {
         reach::Reach::Unknown
     };
     bump(REACH_TICKS, flightrec::now().saturating_sub(start));
     match verdict {
-        reach::Reach::ProvenNone if current() => Ok(()),
+        reach::Reach::ProvenNone if current() => Ok(false),
+        reach::Reach::Deferred if !last && current() => Ok(true),
         _ => Err(StampRefusal::ShaderWriteUnknown),
     }
 }
@@ -2944,7 +2951,7 @@ impl WalkStamp {
         if COUNTED { bump(WALK_REACH_LOOKUPS, 1); }
         let Some(stream) = &self.stream else { return Err(StampRefusal::ShaderWriteUnknown); };
         if COUNTED { bump(SHADER_WRITE_CHECK_LOOKUPS, 1); }
-        reach_over(stream, self.facts.as_ref(), draw, &|| self.reach_ranges(stream))
+        reach_over(stream, self.facts.as_ref(), draw, &|| self.reach_ranges(stream), true).map(|_| ())
     }
 
     /// Every range of guest memory the recheck of a lookup reads: the SET words the values rest on, the 0x9F

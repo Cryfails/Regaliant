@@ -2323,3 +2323,127 @@ fn rec_a_sealed_child_is_used_by_the_roots_apply_and_a_direct_submit_is_resubmit
         ue::serial::seam_producer(None);
     });
 }
+
+// ---------------------------------------------------------------------------
+// The precheck peeks (7B.55b): the non-final reach asks `WriteFacts::peek`, never `fill`, so the facts source changes
+// nothing. A pending key defers (never proven), an unknown one refuses, and only `at` (which asks `fill`) settles it.
+
+/// A facts source that records how it is asked. Unconfirmed: `peek` says Pending and `fill` has no facts yet.
+struct Recording {
+    confirmed: AtomicBool,
+    fills: AtomicU32,
+    peeks: AtomicU32,
+}
+
+impl Recording {
+    fn install(confirmed: bool) -> Arc<Recording> {
+        let source = Arc::new(Recording { confirmed: AtomicBool::new(confirmed), fills: AtomicU32::new(0), peeks: AtomicU32::new(0) });
+        reach::install(Some(Arc::clone(&source) as Arc<dyn reach::WriteFacts>));
+        source
+    }
+    fn counts(&self) -> (u32, u32) { (self.fills.load(Relaxed), self.peeks.load(Relaxed)) }
+}
+
+impl reach::WriteFacts for Recording {
+    fn epoch(&self) -> u64 { 0 }
+    fn fill(&self, _: &reach::DrawKey, _: u64, out: &mut reach::DrawWrites) -> bool {
+        self.fills.fetch_add(1, Relaxed);
+        let known = self.confirmed.load(Relaxed);
+        if known { *out = reach::DrawWrites { no_address_stores: true, ..Default::default() }; }
+        known
+    }
+    fn peek(&self, _: &reach::DrawKey, _: u64, out: &mut reach::DrawWrites) -> reach::Peek {
+        self.peeks.fetch_add(1, Relaxed);
+        if !self.confirmed.load(Relaxed) { return reach::Peek::Pending; }
+        *out = reach::DrawWrites { no_address_stores: true, ..Default::default() };
+        reach::Peek::Facts
+    }
+    fn complete_through(&self, _: u32) -> u64 { 1 }
+}
+
+/// A source with no `peek` of its own (the trait's default): every key is unknown to a precheck.
+struct NoPeek;
+
+impl reach::WriteFacts for NoPeek {
+    fn epoch(&self) -> u64 { 0 }
+    fn fill(&self, _: &reach::DrawKey, _: u64, out: &mut reach::DrawWrites) -> bool {
+        *out = reach::DrawWrites { no_address_stores: true, ..Default::default() };
+        true
+    }
+    fn complete_through(&self, _: u32) -> u64 { 1 }
+}
+
+/// A pass of two draws (the second has the first before it), published and bound, its own gate committed.
+fn two_draws(rig: &Rig) -> (life::BindCredit, u64, u64) {
+    let cb = rig.cb(0);
+    cb.open(rig);
+    cb.set(CLOSED);
+    let first = cb.draw();
+    let second = cb.draw();
+    let (record, root) = submitted(rig, &[&cb]);
+    publish_pass(Arc::clone(&record)).unwrap();
+    let credit = life::bind_credit(E, &record, &root).expect("the bind");
+    assert!(credit.commit());
+    (credit, first, second)
+}
+
+#[test]
+fn rec_precheck_peeks_never_fills_and_a_pending_key_defers_but_is_never_credit() {
+    if !in_hooks_process("rec_precheck_peeks_never_fills_and_a_pending_key_defers_but_is_never_credit") { return; }
+    rig(|rig| {
+        let source = Recording::install(false);
+        let (credit, first, second) = two_draws(rig);
+        // No earlier draw, no key: nothing to defer. The second draw has the first before it, whose facts are pending.
+        assert_eq!(credit.precheck(first, map_now()).map(|p| p.deferred()), Ok(false));
+        assert_eq!(source.counts(), (0, 0));
+        assert_eq!(credit.precheck(second, map_now()).map(|p| p.deferred()), Ok(true), "Q2-1: a deferral, not a refusal");
+        let (fills, peeks) = source.counts();
+        assert_eq!(fills, 0, "Q3: the precheck never calls fill");
+        assert!(peeks > 0, "Q3: it peeks");
+        // `at` before the facts are confirmed: the final lookup asks `fill`, which has none yet.
+        assert!(commit_pass(accepted(0)));
+        assert_eq!(credit.at(second, map_now()), Err(StampRefusal::ShaderWriteUnknown), "Q2-1: a deferral is never credit");
+        assert_eq!(source.fills.load(Relaxed), 1, "`at` is the one that asks fill");
+        // Confirmed: the precheck no longer defers, and `at` gives the bits; a precheck still never fills.
+        source.confirmed.store(true, Relaxed);
+        let fills = source.fills.load(Relaxed);
+        assert_eq!(credit.precheck(second, map_now()).map(|p| (p.deferred(), p.agrees(1))), Ok((false, true)));
+        assert_eq!(source.fills.load(Relaxed), fills);
+        assert_eq!(credit.at(second, map_now()), Ok(1));
+        assert_eq!(source.fills.load(Relaxed), fills + 1);
+        ue::serial::seam_producer(None);
+    });
+}
+
+#[test]
+fn rec_precheck_with_the_default_peek_refuses_and_at_is_unchanged() {
+    if !in_hooks_process("rec_precheck_with_the_default_peek_refuses_and_at_is_unchanged") { return; }
+    rig(|rig| {
+        reach::install(Some(Arc::new(NoPeek)));
+        let (credit, first, second) = two_draws(rig);
+        assert_eq!(credit.precheck(first, map_now()).map(|p| p.deferred()), Ok(false));
+        assert_eq!(credit.precheck(second, map_now()).err(), Some(StampRefusal::ShaderWriteUnknown), "Q2-2");
+        assert!(commit_pass(accepted(0)));
+        assert_eq!(credit.at(second, map_now()), Ok(1), "`at` asks fill, as before");
+        ue::serial::seam_producer(None);
+    });
+}
+
+#[test]
+fn rec_a_busy_live_unlisted_list_is_unknown_never_a_wait() {
+    if !in_hooks_process("rec_a_busy_live_unlisted_list_is_unknown_never_a_wait") { return; }
+    rig(|rig| {
+        reach::install_all_zero_done(1);
+        let (credit, first, second) = two_draws(rig);
+        assert!(commit_pass(accepted(0)));
+        assert_eq!(credit.at(second, map_now()), Ok(1));
+        {
+            let _writer = LIVE_UNLISTED.write();
+            assert_eq!(credit.at(first, map_now()), Err(StampRefusal::ShaderWriteUnknown));
+            assert_eq!(credit.at(second, map_now()), Err(StampRefusal::ShaderWriteUnknown));
+            assert_eq!(credit.precheck(second, map_now()).err(), Some(StampRefusal::ShaderWriteUnknown));
+        }
+        assert_eq!(credit.at(second, map_now()), Ok(1));
+        ue::serial::seam_producer(None);
+    });
+}

@@ -31,6 +31,20 @@ pub(in crate::gpu) const REACH_CAP: u64 = 4096;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::gpu) enum Reach {
     ProvenNone,
+    /// Only a non-final lookup (`WriteFacts::peek`): at least one key's facts are still pending, and nothing else
+    /// refused. It is never credit: only the final lookup (`fill`) clears it.
+    Deferred,
+    Unknown,
+}
+
+/// What `WriteFacts::peek` answers for a key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu) enum Peek {
+    /// `out` holds the writes of the key's execution, as `fill` would give them.
+    Facts,
+    /// The key's facts exist but are not confirmed yet: only the final lookup (`fill`) settles them.
+    Pending,
+    /// No facts for that key and epoch.
     Unknown,
 }
 
@@ -100,6 +114,11 @@ pub(in crate::gpu) trait WriteFacts: Send + Sync {
     /// Fills `out` (already cleared) with the writes of the execution of a draw or dispatch that `key` names, as
     /// sealed and bound in its submission in `epoch`. False: no facts for that key and epoch.
     fn fill(&self, key: &DrawKey, epoch: u64, out: &mut DrawWrites) -> bool;
+    /// The non-final form of `fill`, for the pre-commit check (`BindCredit::precheck`): the same facts, with `out`
+    /// already cleared, but it MUST mutate nothing: a pure load, no compare-and-swap, no state change and no counter
+    /// that a later `fill` reads (7B cannot enforce this). `Pending` is a key whose facts `fill` would still have to
+    /// confirm. The default knows nothing, so a source without a peek refuses every pre-commit lookup.
+    fn peek(&self, _key: &DrawKey, _epoch: u64, _out: &mut DrawWrites) -> Peek { Peek::Unknown }
     /// The newest submission sequence of `queue` whose GPU work is proven complete (0: none is).
     fn complete_through(&self, queue: u32) -> u64;
 }
@@ -159,6 +178,11 @@ impl WriteFacts for AllZero {
         *out = DrawWrites { no_address_stores: true, ..DrawWrites::default() };
         true
     }
+
+    fn peek(&self, key: &DrawKey, epoch: u64, out: &mut DrawWrites) -> Peek {
+        if self.fill(key, epoch, out) { Peek::Facts } else { Peek::Unknown }
+    }
+
     fn complete_through(&self, _queue: u32) -> u64 { 0 }
 }
 
@@ -177,6 +201,8 @@ impl WriteFacts for AllZeroDone {
     fn epoch(&self) -> u64 { 0 }
 
     fn fill(&self, key: &DrawKey, epoch: u64, out: &mut DrawWrites) -> bool { AllZero.fill(key, epoch, out) }
+
+    fn peek(&self, key: &DrawKey, epoch: u64, out: &mut DrawWrites) -> Peek { AllZero.peek(key, epoch, out) }
 
     fn complete_through(&self, _queue: u32) -> u64 { self.0 }
 }
@@ -216,13 +242,17 @@ fn disjoint(writes: &DrawWrites, ranges: &[(u64, u64)]) -> bool {
 /// Whether the draws and dispatches `earlier` names can write into `ranges`. `earlier` calls its visitor with
 /// the packet address of each draw ordered before the lookup, or `None` for one it cannot name; the visitor
 /// returns false to stop. `ranges` gives the guest ranges the lookup rereads, built only when a draw has a
-/// writable binding to test.
+/// writable binding to test. `last` is the final lookup: it asks `fill` of each key. Otherwise (the owner's precheck)
+/// it only peeks: it changes nothing in the source, a pending key defers (`Reach::Deferred`, never proven), and an
+/// unknown one refuses, with the same checks on the peeked writes.
 pub(super) fn shader_writes_reach(
     facts: Option<&Pinned>,
     earlier: &dyn Fn(&mut dyn FnMut(Option<DrawKey>) -> bool),
     ranges: &dyn Fn() -> Vec<Range<u64>>,
+    last: bool,
 ) -> Reach {
     let mut verdict = Reach::ProvenNone;
+    let mut deferred = false;
     let mut lookups = 0u64;
     let mut writes = DrawWrites::default();
     let mut merged: Option<Vec<(u64, u64)>> = None;
@@ -235,7 +265,15 @@ pub(super) fn shader_writes_reach(
         writes.bindings.clear();
         writes.targets.clear();
         writes.no_address_stores = false;
-        if !facts.source.fill(&key, facts.epoch, &mut writes) { verdict = Reach::Unknown; return false; }
+        if last {
+            if !facts.source.fill(&key, facts.epoch, &mut writes) { verdict = Reach::Unknown; return false; }
+        } else {
+            match facts.source.peek(&key, facts.epoch, &mut writes) {
+                Peek::Facts => {}
+                Peek::Pending => { deferred = true; return true; }
+                Peek::Unknown => { verdict = Reach::Unknown; return false; }
+            }
+        }
         // A shader that may store through a raw address can write anywhere, whatever bindings and targets are listed.
         if !writes.no_address_stores { verdict = Reach::Unknown; return false; }
         if writes.write_bits.iter().all(|&bits| bits == 0) && writes.targets.is_empty() { return true; }
@@ -249,5 +287,5 @@ pub(super) fn shader_writes_reach(
         false
     });
     if lookups != 0 { bump(REACH_LOOKUPS, lookups.min(REACH_CAP)); }
-    verdict
+    if deferred && verdict == Reach::ProvenNone { Reach::Deferred } else { verdict }
 }

@@ -10607,13 +10607,13 @@ impl Cp {
     }
 
     #[inline]
-    fn packet_with_streamout<const A7: bool>(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32, to: u64) -> Flow {
+    fn packet_with_streamout<const CAPTURE: u8>(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32, to: u64) -> Flow {
         use super::native_pass::setters;
         let _streamout = setters::streamout_packet(opcode, h, at);
-        self.packet::<A7, true>(opcode, h, at, n, p, to)
+        self.packet::<CAPTURE, true>(opcode, h, at, n, p, to)
     }
 
-    fn packet<const A7: bool, const STREAMOUT: bool>(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32, to: u64) -> Flow {
+    fn packet<const CAPTURE: u8, const STREAMOUT: bool>(&mut self, opcode: u32, h: u32, at: u64, n: u64, p: &dyn Fn(u64) -> u32, to: u64) -> Flow {
         let gate = super::native_pass::GATE.load(Ordering::Relaxed);
         let _native = super::native_pass::witness::begin_packet(gate, opcode, at, n + 1);
         use super::native_pass::packet::{BeginRoute, StopBefore};

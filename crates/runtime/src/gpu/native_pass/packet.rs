@@ -3134,6 +3134,7 @@ struct SealedLink {
     span: super::span::Sealed,
     overlap: bool,
     acceptance: c3::Acceptance,
+    old_gate: Option<c2w::GateRefusal>,
     refusal: Option<c3::WalkRefusal>,
     execution_hash: AtomicU8,
     start_seen: AtomicBool,
@@ -3189,7 +3190,7 @@ impl PendingBatch {
         unsafe { (*pool.slots[id].sealed.get()).write(SealedLink {
             span, overlap: false, execution_hash: AtomicU8::new(0), start_seen: AtomicBool::new(false),
             acceptance: if admission == Some(Ok(())) { c3::Acceptance::Candidate } else { c3::Acceptance::Legacy },
-            refusal: admission.and_then(Result::err).map(c3::WalkRefusal::from),
+            old_gate: None, refusal: admission.and_then(Result::err).map(c3::WalkRefusal::from),
             rres_first: self.w_parts.as_ref().map(|_| AtomicU8::new(0)), next: self.first,
         }); }
         self.first = Some(link(id));
@@ -3806,8 +3807,9 @@ fn try_match(pool: &Pool, id: usize, walk: &Walk, batch: &mut PendingBatch,
     // Acceptance exclusively owns the initialized chain until publication.
     let mut access = unsafe { pool.bank().accept(walk.chain, walk.count, walk.run_count) };
     settle_members_profiled(pool, &mut access, memory, !walk.legacy_reads, k2t_observes(walk.epoch));
-    let admission = score.as_ref().map(|score| {
-        if score.mode == c3::Mode::ForcedOld || walk.legacy_reads { return Err(c3::Reason::Arm); }
+    let old_gate = score.as_ref().and_then(|score| c2w::old_gate(score.mode, walk.legacy_reads));
+    let admission = score.as_ref().map(|_| {
+        if old_gate.is_some() { return Err(c3::Reason::Arm); }
         span.and_then(|()| c3::check_walk(walk, access.view()))
     });
     // Only a verified span can make another verified span ambiguous.
@@ -3825,6 +3827,9 @@ fn try_match(pool: &Pool, id: usize, walk: &Walk, batch: &mut PendingBatch,
         next = other.next;
     }
     batch.push(pool, id, walk, selected, admission);
+    if old_gate.is_some() {
+        unsafe { (*pool.slots[id].sealed.get()).assume_init_mut().old_gate = old_gate; }
+    }
     if admission == Some(Ok(())) {
         c2w::seal_candidate(score.as_deref(), id, |need| c2w::seal_need(need, walk, access.view()));
         if let Some(words) = packets { c2w::seal_packets(score.as_deref(), id, walk, words); }
@@ -4259,7 +4264,10 @@ pub(in crate::gpu) fn begin_draw(at: u64, worker: bool, command: impl FnOnce() -
     let Some((hint, legacy, consumed)) = with_draw(at, DrawLookup::Begin { worker }, None,
         |hit| (hit.hint, hit.walk.legacy_reads, hit.member.consumed.load(Acquire))) else { return (None, BeginRoute::Old); };
     let unconsumed = consumed == 0;
-    let c3_old = settings & C2W != 0 && !legacy && consumed & MEMBER_NATIVE == 0;
+    let c3_old = if settings & C2W != 0 {
+        if legacy { c2w::note_legacy_gate(at, hint); }
+        !legacy && consumed & MEMBER_NATIVE == 0
+    } else { false };
     let scope = (unconsumed || c3_old).then(|| {
         let attempt = if c3_old {
             CURRENT.with_borrow(|current| Some(current.origin.as_ref()?.batch.c3.as_ref()?.begin_attempt()))

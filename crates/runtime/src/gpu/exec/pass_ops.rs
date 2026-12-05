@@ -4,7 +4,7 @@
 //! native: not yet checked.
 use super::super::super::desc::Tsharp;
 use super::super::super::images::{self, BackingStamp, ImageKey, ProvenTarget};
-use super::super::rres::{BackingHold, PlaceConfig, Placement, PlacementWalk, Refusal as PlaceRefusal};
+use super::super::rres::{BackingHold, PlaceConfig, Refusal as PlaceRefusal};
 use super::super::Exec;
 use super::{PassRefusal, ReadGen, ReadKey};
 use ash::vk;
@@ -84,16 +84,6 @@ pub(in crate::gpu) fn slot_commit_name(why: PlaceRefusal) -> &'static str {
         PlaceRefusal::IndexCpw => "slot_commit_index_cp_write",
         PlaceRefusal::LateRoom => "slot_commit_resolver_late_room",
         PlaceRefusal::MapMoved => "slot_commit_resolver_map_moved",
-    }
-}
-
-/// The close's one commit of the answers a resolver placed in its walk (none placed: nothing to commit and no call).
-/// There is no claim to take here (the backing claim was the bind's), so the claim step only agrees.
-pub(in crate::gpu) fn commit_slot_answers(exec: &mut Exec, walk: &PlacementWalk, answers: &[Placement]) -> Result<(), &'static str> {
-    match exec.commit(walk, answers, || true) {
-        Ok(true) => Ok(()),
-        Ok(false) => Err("slot_commit_claim_lost"),
-        Err(why) => Err(slot_commit_name(why)),
     }
 }
 

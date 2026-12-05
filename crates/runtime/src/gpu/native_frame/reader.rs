@@ -11,6 +11,7 @@
 
 use super::effects::{Host, LabelBook, addr64, compare};
 use super::regs::{REG_VGT_INDEX_TYPE, Regs, Space};
+use super::savefmt::RegSeed;
 use super::trace::TraceWriter;
 use super::{Counts, FlipSink, Skips, name};
 use crate::hle::libs::agc_cmd::{DS_MAGIC, op, pop};
@@ -170,6 +171,42 @@ impl Reader {
 
     pub fn reg(&self, space: Space, index: u32) -> u32 {
         self.regs.get(space, index)
+    }
+
+    /// Starts this queue from the state the old core had at a frame's start (a saved frame): the register
+    /// arrays, the fields earlier frames set, the context stack and the predicate. Call before the first
+    /// submission. (The predicate is kept but not applied, as everywhere here; the save names it open.)
+    pub fn seed(&mut self, s: &RegSeed) {
+        fn put(dst: &mut [u32], src: &[u32]) {
+            let n = dst.len().min(src.len());
+            dst[..n].copy_from_slice(&src[..n]);
+        }
+        put(&mut self.regs.ctx, &s.ctx);
+        put(&mut self.regs.sh, &s.sh);
+        put(&mut self.regs.uc, &s.uc);
+        self.ctx_stack = s.stack.iter().map(|w| super::regs::ContextState::from_words(w.clone())).collect();
+        self.index_base = s.index_base;
+        self.index_count = s.index_count;
+        self.num_instances = s.num_instances;
+        self.draw_indirect_base = s.draw_indirect_base;
+        self.dispatch_indirect_base = s.dispatch_indirect_base;
+        self.pred = s.pred.map(|p| Pred { op: p.op });
+    }
+
+    /// The queue's state as `seed` takes it (the predicate keeps only its operation here).
+    pub fn state(&self) -> RegSeed {
+        RegSeed {
+            ctx: self.regs.ctx.clone(),
+            sh: self.regs.sh.clone(),
+            uc: self.regs.uc.clone(),
+            stack: self.ctx_stack.iter().map(|c| c.words().to_vec()).collect(),
+            index_base: self.index_base,
+            index_count: self.index_count,
+            num_instances: self.num_instances,
+            draw_indirect_base: self.draw_indirect_base,
+            dispatch_indirect_base: self.dispatch_indirect_base,
+            pred: self.pred.map(|p| super::savefmt::PredSeed { op: p.op, ..Default::default() }),
+        }
     }
 
     /// One title submission: its command buffers, in order.

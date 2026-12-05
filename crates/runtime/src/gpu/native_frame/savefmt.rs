@@ -1,7 +1,8 @@
-//! The saved-frame format NFSAVE1 (the contract between the save tool and the replay): a directory
-//! holding a run of frames from one screen.
+//! The saved-frame format NFSAVE2 (the contract between the save tool and the replay): a directory
+//! holding a run of frames from one screen. NFSAVE1 (the same without `regs-<i>.bin`) is still read: its frames
+//! replay with empty registers and the named hole `regs_not_saved`.
 //!
-//! - `meta.txt`: UTF-8 `key=value` lines: `format=NFSAVE1`, `screen=`, `exe=`, `frames=<count>`, then per
+//! - `meta.txt`: UTF-8 `key=value` lines: `format=NFSAVE2`, `screen=`, `exe=`, `frames=<count>`, then per
 //!   frame i `frame.<i>.flip=<flip ordinal>`, `frame.<i>.display=<width>x<height>:<format code>:<address
 //!   hex>` and the frame's named holes `hole.<i>.<k>=<name> <address hex>`. Numbers are decimal except
 //!   addresses: hex digits with no `0x`.
@@ -13,6 +14,7 @@
 //!   (same hash and length) are stored once: their records share the offset.
 //! - `frame-<i>.blocks`: little-endian records of 16 bytes {addr u64, hash u64}: the guest memory frame i's
 //!   replay needs as it was at the start of that frame. Later frames list only what they touch.
+//! - `regs-<i>.bin` (NFSAVE2): each queue's register state at the frame's start (`RegSeed`, `encode_regs`).
 //! - `picture-<i>.png`: the old core's presented picture of frame i.
 //!
 //! Replay rule: a read of guest memory not covered by `frame-<i>.blocks` is a hole named `unsaved_read`
@@ -23,7 +25,9 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-pub const FORMAT: &str = "NFSAVE1";
+pub const FORMAT: &str = "NFSAVE2";
+/// The earlier format: no `regs-<i>.bin`.
+pub const FORMAT_V1: &str = "NFSAVE1";
 /// Block size and alignment.
 pub const BLOCK: u64 = 65536;
 pub const IDX_BYTES: usize = 32;
@@ -144,6 +148,149 @@ pub fn write_frame_blocks(dir: &Path, i: usize, blocks: &[(u64, u64)]) -> std::i
     std::fs::write(dir.join(format!("frame-{i}.blocks")), out)
 }
 
+// ---------------------------------------------------------------------------------------------
+// Registers at the frame's start (NFSAVE2)
+// ---------------------------------------------------------------------------------------------
+
+/// Start of `regs-<i>.bin`.
+pub const REGS_MAGIC: &[u8; 8] = b"NFREGS1\0";
+/// Decoder limits (a corrupt length must not allocate without bound): dwords per register space, stack depth.
+const MAX_SPACE_DWORDS: usize = 1 << 20;
+const MAX_STACK: usize = 4096;
+
+/// A SET_PREDICATION still in force (as the old core keeps it).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PredSeed {
+    pub op: u32,
+    pub cond: u32,
+    pub addr: u64,
+    pub count: u32,
+}
+
+/// One queue's command-processor state: the full register arrays, the fields a frame's packets read that earlier
+/// frames set, the context stack and the predicate.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RegSeed {
+    pub ctx: Vec<u32>,
+    pub sh: Vec<u32>,
+    pub uc: Vec<u32>,
+    /// Pushed context register files, oldest first.
+    pub stack: Vec<Vec<u32>>,
+    pub index_base: u64,
+    pub index_count: u32,
+    pub num_instances: u32,
+    pub draw_indirect_base: u64,
+    pub dispatch_indirect_base: u64,
+    pub pred: Option<PredSeed>,
+}
+
+/// `regs-<i>.bin`, little endian: `REGS_MAGIC`, queue count u32, then per queue: queue u32, ctx/sh/uc lengths u32 (dwords),
+/// stack depth u32, index_base u64, index_count u32, num_instances u32, draw_indirect_base u64, dispatch_indirect_base
+/// u64, pred present u32 (0 or 1), pred op u32, cond u32, addr u64, count u32; then the ctx, sh and uc words, then each
+/// stack entry as a length u32 and its words.
+pub fn encode_regs(seeds: &[(u32, RegSeed)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(REGS_MAGIC);
+    out.extend_from_slice(&(seeds.len() as u32).to_le_bytes());
+    for (q, s) in seeds {
+        for v in [*q, s.ctx.len() as u32, s.sh.len() as u32, s.uc.len() as u32, s.stack.len() as u32] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(&s.index_base.to_le_bytes());
+        out.extend_from_slice(&s.index_count.to_le_bytes());
+        out.extend_from_slice(&s.num_instances.to_le_bytes());
+        out.extend_from_slice(&s.draw_indirect_base.to_le_bytes());
+        out.extend_from_slice(&s.dispatch_indirect_base.to_le_bytes());
+        let p = s.pred.unwrap_or_default();
+        out.extend_from_slice(&(s.pred.is_some() as u32).to_le_bytes());
+        out.extend_from_slice(&p.op.to_le_bytes());
+        out.extend_from_slice(&p.cond.to_le_bytes());
+        out.extend_from_slice(&p.addr.to_le_bytes());
+        out.extend_from_slice(&p.count.to_le_bytes());
+        for w in s.ctx.iter().chain(&s.sh).chain(&s.uc) {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        for e in &s.stack {
+            out.extend_from_slice(&(e.len() as u32).to_le_bytes());
+            for w in e {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+    }
+    out
+}
+
+struct Cursor<'a>(&'a [u8]);
+
+impl Cursor<'_> {
+    fn take(&mut self, n: usize) -> Result<&[u8], String> {
+        if self.0.len() < n {
+            return Err("regs file is truncated".into());
+        }
+        let (a, b) = self.0.split_at(n);
+        self.0 = b;
+        Ok(a)
+    }
+    fn u32(&mut self) -> Result<u32, String> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn u64(&mut self) -> Result<u64, String> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+    fn words(&mut self, n: usize) -> Result<Vec<u32>, String> {
+        if n > MAX_SPACE_DWORDS {
+            return Err(format!("regs file: {n} dwords in one array is over the limit"));
+        }
+        Ok(self.take(4 * n)?.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect())
+    }
+}
+
+pub fn decode_regs(bytes: &[u8]) -> Result<Vec<(u32, RegSeed)>, String> {
+    let mut c = Cursor(bytes);
+    if c.take(8)? != REGS_MAGIC {
+        return Err("regs file: bad magic".into());
+    }
+    let n = c.u32()? as usize;
+    let mut out = Vec::new();
+    for _ in 0..n {
+        let q = c.u32()?;
+        let (nc, ns, nu, depth) = (c.u32()? as usize, c.u32()? as usize, c.u32()? as usize, c.u32()? as usize);
+        if depth > MAX_STACK {
+            return Err(format!("regs file: context stack depth {depth} is over the limit"));
+        }
+        let mut s = RegSeed { index_base: c.u64()?, index_count: c.u32()?, num_instances: c.u32()?, draw_indirect_base: c.u64()?, dispatch_indirect_base: c.u64()?, ..Default::default() };
+        let (present, op, cond, addr, count) = (c.u32()?, c.u32()?, c.u32()?, c.u64()?, c.u32()?);
+        s.pred = match present {
+            0 => None,
+            1 => Some(PredSeed { op, cond, addr, count }),
+            x => return Err(format!("regs file: predicate flag {x}")),
+        };
+        s.ctx = c.words(nc)?;
+        s.sh = c.words(ns)?;
+        s.uc = c.words(nu)?;
+        for _ in 0..depth {
+            let len = c.u32()? as usize;
+            s.stack.push(c.words(len)?);
+        }
+        out.push((q, s));
+    }
+    if !c.0.is_empty() {
+        return Err("regs file: bytes after the last queue".into());
+    }
+    Ok(out)
+}
+
+/// Writes `regs-<i>.bin`.
+pub fn write_regs(dir: &Path, i: usize, seeds: &[(u32, RegSeed)]) -> std::io::Result<()> {
+    std::fs::write(dir.join(format!("regs-{i}.bin")), encode_regs(seeds))
+}
+
+/// Reads `regs-<i>.bin`.
+pub fn read_regs(dir: &Path, i: usize) -> Result<Vec<(u32, RegSeed)>, String> {
+    let path = dir.join(format!("regs-{i}.bin"));
+    decode_regs(&std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?).map_err(|e| format!("{}: {e}", path.display()))
+}
+
 /// What one frame adds to `meta.txt`.
 #[derive(Clone, Debug, Default)]
 pub struct FrameMeta {
@@ -193,8 +340,8 @@ impl SaveReader {
     pub fn open(dir: &Path) -> Result<SaveReader, String> {
         let text = std::fs::read_to_string(dir.join("meta.txt")).map_err(|e| format!("meta.txt: {e}"))?;
         let meta: HashMap<String, String> = text.lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect();
-        if meta.get("format").map(String::as_str) != Some(FORMAT) {
-            return Err("not an NFSAVE1 save".into());
+        if !matches!(meta.get("format").map(String::as_str), Some(FORMAT | FORMAT_V1)) {
+            return Err("not an NFSAVE1 or NFSAVE2 save".into());
         }
         let raw = std::fs::read(dir.join("blocks.idx")).map_err(|e| format!("blocks.idx: {e}"))?;
         if raw.len() % IDX_BYTES != 0 {
@@ -231,6 +378,14 @@ impl SaveReader {
 
     pub fn records(&self) -> usize {
         self.idx.len()
+    }
+
+    /// Frame i's registers: None for an NFSAVE1 save.
+    pub fn regs(&self, i: usize) -> Result<Option<Vec<(u32, RegSeed)>>, String> {
+        if self.meta.get("format").map(String::as_str) == Some(FORMAT_V1) {
+            return Ok(None);
+        }
+        read_regs(&self.dir, i).map(Some)
     }
 
     /// Distinct stored offsets (blocks stored once however many records share them).
@@ -277,6 +432,45 @@ mod tests {
         // The 32-byte records round trip.
         let rec = IdxRec { addr: 5, len: 6, clen: 7, offset: 8, hash: 9 };
         assert_eq!(IdxRec::decode(&rec.encode()), rec);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn regs_round_trip_and_refusals() {
+        let seed = |k: u32| RegSeed {
+            ctx: (0..0x2000u32).map(|i| i ^ k).collect(),
+            sh: (0..0x400u32).map(|i| i + k).collect(),
+            uc: (0..0x4000u32).map(|i| i.wrapping_mul(3) + k).collect(),
+            stack: vec![vec![k; 0x2000], vec![k + 1; 0x2000]],
+            index_base: 0x4_0030_0000 + k as u64,
+            index_count: 77,
+            num_instances: 3,
+            draw_indirect_base: 0x4_0040_0000,
+            dispatch_indirect_base: 0x4_0050_0000,
+            pred: (k == 1).then_some(PredSeed { op: 2, cond: 1, addr: 0x4_0060_0000, count: 4 }),
+        };
+        let seeds = vec![(crate::gpu::GFX, seed(0)), (0x50, seed(1))];
+        let bytes = encode_regs(&seeds);
+        assert_eq!(&bytes[..8], REGS_MAGIC);
+        assert_eq!(decode_regs(&bytes).unwrap(), seeds);
+        assert_eq!(decode_regs(&encode_regs(&[])).unwrap(), vec![]);
+        // A cut file, a wrong magic, a wild length and trailing bytes are refused, never read as zeros.
+        assert!(decode_regs(&bytes[..bytes.len() - 1]).is_err());
+        let mut bad = bytes.clone();
+        bad[0] = b'X';
+        assert!(decode_regs(&bad).is_err());
+        let mut wild = bytes.clone();
+        wild[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode_regs(&wild).is_err());
+        let mut tail = bytes.clone();
+        tail.push(0);
+        assert!(decode_regs(&tail).is_err());
+        // Through the files: NFSAVE2 reads them back, NFSAVE1 has none.
+        let dir = scratch("regs");
+        std::fs::create_dir_all(&dir).unwrap();
+        write_regs(&dir, 3, &seeds).unwrap();
+        assert_eq!(read_regs(&dir, 3).unwrap(), seeds);
+        assert!(read_regs(&dir, 4).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -14,6 +14,9 @@ use super::viewport::{BIAS_CLAMP_RESET, PASS_VIEWPORT, ViewRows, console_words, 
 
 mod c2w;
 pub(super) mod c3;
+#[path = "keymap.rs"]
+#[allow(dead_code)] // The 7B ordered apply and the C3 settlement hooks land separately.
+pub(in crate::gpu) mod keymap;
 pub(in crate::gpu) use c2w::{given_up as c2_given_up, issue_native, old_attempt_stopped, skipped as c3_skipped, span_fault, words_cmp_on, words_cmp_record};
 
 mod accounting;
@@ -4164,6 +4167,8 @@ fn try_match(pool: &Pool, id: usize, walk: &Walk, batch: &mut PendingBatch,
         c2w::seal_candidate(score.as_deref(), id, |need| c2w::seal_need(need, access.view()));
         if let Some(words) = packets { c2w::seal_packets(score.as_deref(), id, walk, words); }
     }
+    // 7B ordered apply will join this seal via its DrawKeyParts API. Reserve
+    // each execution before exposing its entry to predecessor lookups.
     let route = if overlaps { SealRoute::Overlap } else { route };
     if route != SealRoute::Normal {
         unsafe { (*pool.slots[id].sealed.get()).assume_init_mut().route = route; }
@@ -4791,6 +4796,75 @@ pub(in crate::gpu) fn lower_active() -> bool {
 /// C2_WORDS_CMP: the member in scope as (slot, serial, member, epoch), read only. None outside a draw scope and for a legacy walk.
 fn draw_key() -> Option<(usize, u64, usize, u64)> {
     LOWER.with(|lower| lower.get().and_then(|draw| draw.draw_hint).map(|hint| (hint.slot, hint.serial, hint.member, hint.epoch)))
+}
+
+// TG4 replaces this with its sealed, issue-checked targets at integration.
+type TargetsFact = ();
+type KeyMapRecord = keymap::IssueRecord<TargetsFact>;
+
+struct KeyMapOldRoute {
+    ticket: Option<keymap::IssueTicket<KeyMapRecord>>,
+    ack: Option<keymap::OldAck<TargetsFact>>,
+}
+
+thread_local! {
+    static KEYMAP_OLD: Cell<Option<KeyMapOldRoute>> = const { Cell::new(None) };
+}
+
+pub(in crate::gpu) struct KeyMapOldScope(Option<KeyMapOldRoute>);
+
+impl Drop for KeyMapOldScope {
+    fn drop(&mut self) { KEYMAP_OLD.with(|old| old.set(self.0.take())); }
+}
+
+#[inline]
+pub(in crate::gpu) fn begin_keymap_old(at: u64, indexed_indirect: bool) -> Option<KeyMapOldScope> {
+    let epoch = clip::stamp::epoch();
+    if epoch == 0 { return None; }
+    let route = indexed_indirect.then(|| keymap_old_ticket(at, epoch)).flatten()
+        .map(|ticket| KeyMapOldRoute { ticket: Some(ticket), ack: None });
+    // An untracked nested draw must not acknowledge its caller's ticket.
+    KEYMAP_OLD.with(|old| {
+        let tracking = route.is_some();
+        let previous = old.replace(route);
+        (tracking || previous.is_some()).then(|| KeyMapOldScope(previous))
+    })
+}
+
+fn keymap_old_ticket(_at: u64, _epoch: u64) -> Option<keymap::IssueTicket<KeyMapRecord>> {
+    // 7B's ordered-apply DrawKeyParts API will provide the exact reservation
+    // here. The local draw_key() tuple cannot identify an execution.
+    None
+}
+
+#[inline]
+pub(in crate::gpu) fn acknowledge_keymap_old() {
+    if clip::stamp::epoch() == 0 { return; }
+    KEYMAP_OLD.with(|slot| {
+        if let Some(mut route) = slot.take() {
+            if let Some(ticket) = route.ticket.take() { route.ack = Some(keymap::OldAck(ticket)); }
+            slot.set(Some(route));
+        }
+    });
+}
+
+/// The normal and retry recording receipts take their own acknowledgement.
+/// C3 must carry the resulting IssueAttempt on the same receipt to settlement.
+#[allow(dead_code)] // C3 receipt attachment needs its own clearance.
+fn take_keymap_old_ack() -> Option<keymap::OldAck<TargetsFact>> {
+    if clip::stamp::epoch() == 0 { return None; }
+    KEYMAP_OLD.with(|slot| {
+        let mut route = slot.take()?;
+        let ack = route.ack.take();
+        slot.set(Some(route));
+        ack
+    })
+}
+
+fn publish_keymap_issue<T: Clone + Send + Sync + 'static>(
+    ticket: &keymap::IssueTicket<keymap::IssueRecord<T>>, result: &Result<keymap::IssueRecord<T>, keymap::KmRefusal>,
+) -> Result<(), keymap::KmRefusal> {
+    ticket.finish(result)
 }
 
 pub(super) enum DrawRecord { None, Compare, Retry(c3::Retry) }

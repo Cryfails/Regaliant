@@ -7918,6 +7918,10 @@ fn c4_release_pages(pages: &[u64]) -> Result<(), String> {
     C4X[X_ROUNDS].fetch_add(1, Ordering::Relaxed);
     C4X[X_RELEASED].fetch_add(pages.len() as u64, Ordering::Relaxed);
     C4X[X_NOW].fetch_sub(pages.len() as u64, Ordering::Relaxed);
+    // (The saved-frame tool: the guest pages now hold what the mirror held.)
+    for &(a, n) in &ranges {
+        super::replay::note_gpu_write_range(a, n);
+    }
     Ok(())
 }
 
@@ -8308,6 +8312,7 @@ fn store_pages(f: &Fallback, lock: parking_lot::ReentrantMutexGuard<'static, ()>
             unsafe { VirtualProtect(p as _, PAGE as usize, old, &mut tmp) };
         }
         n_pg += 1;
+        super::replay::note_gpu_write_range(p, PAGE);
     }
     drop(lock);
     UNIMPORTED_WB[1].fetch_add(n_pg, Ordering::Relaxed);

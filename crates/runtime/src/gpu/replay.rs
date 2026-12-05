@@ -44,6 +44,7 @@
 
 use parking_lot::{Condvar, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::{threadcpu, Ctl};
@@ -68,9 +69,14 @@ struct State {
     /// The recorded frame: (queue, command buffers, their contents at
     /// submission).
     frame: Vec<(u32, Vec<(u64, u32)>, Vec<Vec<u8>>)>,
+    /// (Saved-frame tool.) A title submission was noted at a hold when none could be: in `Start`, or in `End` after
+    /// the frame list was taken. Its effects may be inside the register and memory copies of the next frame's start.
+    late: bool,
+    /// (Saved-frame tool.) The frame list of the frame that ended was taken (`drive_save`).
+    taken: bool,
 }
 
-static ST: Mutex<State> = Mutex::new(State { phase: Phase::Off, held: 0, frame: Vec::new() });
+static ST: Mutex<State> = Mutex::new(State { phase: Phase::Off, held: 0, frame: Vec::new(), late: false, taken: false });
 static CV: Condvar = Condvar::new();
 /// A replay is armed or running (checked without the lock per submission).
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -101,11 +107,104 @@ static CPU_N: AtomicU64 = AtomicU64::new(0);
 
 /// Largest CP write restored per iteration.
 const MAX_WRITE: u64 = 256;
+/// Largest CP write whose contents before the frame the saved-frame tool keeps (larger ones are named holes).
+const SAVE_MAX_WRITE: u64 = 64 << 20;
+/// A frame whose touched blocks add up to more raw bytes than this is not written (`save-count` shows the size first).
+const SAVE_MAX_FRAME_BYTES: u64 = 12 << 30;
 /// How long the queues may take to go idle while the title is held.
 const QUIET: Duration = Duration::from_secs(5);
 /// How long a wait on a label the frame writes may block in an iteration
 /// before it passes.
 const WAIT_LIMIT: Duration = Duration::from_secs(2);
+
+/// A saved-frame run records the frame (CP writes with the larger cap, the command words the CP fetched).
+static SAVING: AtomicBool = AtomicBool::new(false);
+/// The CP fetches of the frame are noted (`note_fetch`).
+static FETCHING: AtomicBool = AtomicBool::new(false);
+/// Command buffers the CP copied when it began them, as copied: the first copy of each (address, dwords).
+static FETCHED: Mutex<Vec<(u64, Vec<u32>)>> = Mutex::new(Vec::new());
+/// CP writes of the saved frame too large to keep the contents before: (address, bytes).
+static BIG_WRITES: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+/// Command buffers the CP fetched again in the frame with other words than the kept copy (their bases).
+static REFETCHED_CHANGED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+/// Earlier flips were still queued when the frame's picture was requested: the picture may be an earlier frame's.
+static PICTURE_UNCERTAIN: AtomicBool = AtomicBool::new(false);
+/// The saved-frame tool asked the queues for their register state (`Ctl::Seed`): `note_seed` keeps what they report.
+static SEEDING: AtomicBool = AtomicBool::new(false);
+static SEEDS: Mutex<Vec<(u32, super::native_frame::savefmt::RegSeed)>> = Mutex::new(Vec::new());
+/// The GPU's declared writes into guest memory are noted (`note_gpu_write`): while a saved frame is recorded.
+static GPU_NOTING: AtomicBool = AtomicBool::new(false);
+/// What GPU work declared it wrote into guest memory during the saved frame (the old core's batches, home
+/// write-backs and fe2's stores).
+static GPU_W: Mutex<super::ranges::Ranges> = Mutex::new(super::ranges::Ranges::new());
+/// The most raw bytes of candidate blocks copied at a hold (blocks past it are named `block_not_snapshotted`).
+const SNAPSHOT_MAX_BYTES: u64 = 4 << 30;
+
+/// A queue's register state, reported when it reaches a `Ctl::Seed` entry (one flag test when no save asks).
+pub fn note_seed(queue: u32, state: super::native_frame::savefmt::RegSeed) {
+    if !SEEDING.load(Ordering::Relaxed) {
+        return;
+    }
+    SEEDS.lock().push((queue, state));
+}
+
+/// GPU work wrote `writes` of guest memory (a batch's declared writes): kept while a saved frame is recorded.
+#[inline]
+pub fn note_gpu_write(writes: &super::ranges::Ranges) {
+    if !GPU_NOTING.load(Ordering::Relaxed) {
+        return;
+    }
+    GPU_W.lock().extend(writes);
+}
+
+/// The same for one range (home write-backs, fe2's stores).
+#[inline]
+pub fn note_gpu_write_range(a: u64, n: u64) {
+    if !GPU_NOTING.load(Ordering::Relaxed) {
+        return;
+    }
+    GPU_W.lock().insert(a, n);
+}
+
+#[cfg(test)]
+pub(super) fn tool_state_len() -> (usize, usize) {
+    (SEEDS.lock().len(), GPU_W.lock().len())
+}
+
+/// Whether the CP's command-buffer fetches are being noted (one flag test per buffer).
+#[inline]
+pub fn fetch_recording() -> bool {
+    FETCHING.load(Ordering::Relaxed)
+}
+
+/// A command buffer the CP copied when it began it (`Cp::run_body`): kept as copied, the first copy per buffer.
+pub fn note_fetch(base: u64, words: &[u32]) {
+    if !FETCHING.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut g = FETCHED.lock();
+    let mut same = false;
+    for (_, w) in g.iter().filter(|(b, _)| *b == base) {
+        let n = w.len().min(words.len());
+        if w[..n] != words[..n] {
+            // (Fetched again with other words: the first copy is kept and the replay names the base a hole.)
+            let mut c = REFETCHED_CHANGED.lock();
+            if !c.contains(&base) {
+                c.push(base);
+            }
+            return;
+        }
+        same |= w.len() == words.len();
+    }
+    if !same {
+        g.push((base, words.to_vec()));
+    }
+}
+
+#[cfg(test)]
+pub(super) fn fetched_len() -> usize {
+    FETCHED.lock().len()
+}
 
 /// Covers the whole replay, including recording and restoring the title's state.
 pub(super) fn active() -> bool { ACTIVE.load(Ordering::SeqCst) }
@@ -144,9 +243,14 @@ pub fn note_submitted(queue: u32, bufs: &[(u64, u32)]) {
         Phase::Armed => {
             if super::has_flip(bufs) {
                 g.phase = Phase::Start;
+                g.late = false;
+                g.taken = false;
                 CV.notify_all();
             }
         }
+        // (A submission that passed the hold before it began: the saved-frame tool drops the next attempt.)
+        Phase::Start => g.late = true,
+        Phase::End if g.taken => g.late = true,
         // Submissions that passed the hold before it began belong to the frame.
         Phase::Recording | Phase::End => {
             let copies = bufs.iter().map(|&(a, n)| if super::cp::guest_readable(a, 4 * n as u64) { read(a, 4 * n as usize) } else { Vec::new() }).collect();
@@ -166,8 +270,12 @@ pub fn note_cp_write(a: u64, len: u64) {
     if !RECORDING.load(Ordering::Relaxed) {
         return;
     }
-    if len > MAX_WRITE {
+    let saving = SAVING.load(Ordering::Relaxed);
+    if len > if saving { SAVE_MAX_WRITE } else { MAX_WRITE } {
         UNRESTORED.fetch_add(1, Ordering::Relaxed);
+        if saving {
+            BIG_WRITES.lock().push((a, len));
+        }
         return;
     }
     let mut g = BEFORE.lock();
@@ -591,4 +699,294 @@ fn summary(runs: &[Run], name: Option<&str>) {
             if a.3 > 0.0 { format!(", GPU in batches {:.3}", b.3 / a.3) } else { String::new() }
         );
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The saved-frame tool: `save <dir> <n> [screen]` and `save-count <n>` (`native_frame::save`)
+// ---------------------------------------------------------------------------------------------
+
+/// Arms the tool for `frames` consecutive frames from the next flip boundary. With a directory it writes an
+/// NFSAVE1 save (never over an existing one); with none it only prints, per frame, what a save would hold.
+/// The old core runs every frame as it does without the tool (the title is held at frame boundaries only).
+pub fn start_save(dir: Option<std::path::PathBuf>, frames: u32, screen: String) -> Result<(), String> {
+    use super::native_frame::savefmt::BlockStore;
+    if !super::exec::enabled() {
+        return Err("GPU execution is off".into());
+    }
+    if super::native_frame::selected() {
+        return Err("the save tool runs in an old-core boot (DS_NATIVE_FRAME unset)".into());
+    }
+    // (Checked before the folder is made: a refused start leaves no empty save behind.)
+    if ACTIVE.load(Ordering::SeqCst) {
+        return Err("a replay or save is in progress".into());
+    }
+    let target = match dir {
+        Some(d) => {
+            if d.join("meta.txt").exists() || d.join("blocks.bin").exists() {
+                return Err(format!("{} already holds a save: never overwritten", d.display()));
+            }
+            let store = BlockStore::create(&d).map_err(|e| format!("{}: {e}", d.display()))?;
+            Some((d, store))
+        }
+        None => None,
+    };
+    {
+        let mut g = ST.lock();
+        if g.phase != Phase::Off || ACTIVE.load(Ordering::SeqCst) {
+            return Err("a replay or save is in progress".into());
+        }
+        g.phase = Phase::Armed;
+        g.frame.clear();
+    }
+    ACTIVE.store(true, Ordering::SeqCst);
+    super::native_pass::report::stop_stamp_for_replay();
+    let r = crate::thread::spawn_host(
+        "gpu-save",
+        4 << 20,
+        Box::new(move || {
+            crate::log::set_thread_name("gpu-save");
+            // (A panic must not leave the title held at a frame boundary for good.)
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drive_save(target, frames, screen))).is_err() {
+                crate::error!("save: the save thread panicked: stopped, the title is released");
+            }
+            RECORDING.store(false, Ordering::SeqCst);
+            FETCHING.store(false, Ordering::SeqCst);
+            SAVING.store(false, Ordering::SeqCst);
+            SEEDING.store(false, Ordering::SeqCst);
+            GPU_NOTING.store(false, Ordering::SeqCst);
+            GPU_W.lock().clear();
+            *crate::hle::libs::videoout::SHOT_PATH.lock() = None;
+            set_phase(Phase::Off);
+            ACTIVE.store(false, Ordering::SeqCst);
+        }),
+    );
+    if let Err(e) = r {
+        set_phase(Phase::Off);
+        ACTIVE.store(false, Ordering::SeqCst);
+        return Err(format!("no save thread: {e}"));
+    }
+    Ok(())
+}
+
+/// Every queue's register state, as the old core has it now (the title is held and the queues idle): a `Ctl::Seed`
+/// entry runs after every earlier packet of its queue, so the states are exact for this point. None when a queue
+/// did not report within `QUIET`.
+fn take_seed() -> Option<Vec<(u32, super::native_frame::savefmt::RegSeed)>> {
+    SEEDS.lock().clear();
+    SEEDING.store(true, Ordering::SeqCst);
+    to_queues(Ctl::Seed);
+    let idle = wait_idle(QUIET);
+    SEEDING.store(false, Ordering::SeqCst);
+    let regs = std::mem::take(&mut *SEEDS.lock());
+    (idle && regs.len() >= super::queue_ids().len()).then_some(regs)
+}
+
+/// What a saved frame starts from, taken at the hold just before it: every queue's registers and the candidate
+/// blocks' bytes.
+struct FrameStart {
+    regs: Vec<(u32, super::native_frame::savefmt::RegSeed)>,
+    copy: super::native_frame::save::StartCopy,
+}
+
+/// One frame recorded for the save: from a held submission after a flip (the first frame waits for it; later frames
+/// start at the previous frame's end hold, where the queues are idle) up to the next one, with the queues idle again.
+/// The title runs the frame as usual meanwhile. `shot`: where the old core's picture of the frame goes. `cand`: the
+/// blocks earlier frames touched, copied at the hold with the registers (`FrameStart`), just before the title is
+/// released: a submission noted late at the hold (`State::late`) drops the attempt, as a queue that does not go idle
+/// does.
+fn record_save_frame(first: bool, shot: Option<&std::path::Path>, cand: &std::collections::BTreeMap<u64, u32>) -> Option<FrameStart> {
+    use super::native_frame::save;
+    let mut at_end = !first;
+    for attempt in 1..=3 {
+        if !at_end {
+            if !wait_held(Phase::Start, Duration::from_secs(30)) {
+                crate::warn!("save: no flip followed by a submission within 30 s: stopped");
+                return None;
+            }
+            if !quiesce(QUIET) {
+                crate::warn!("save: attempt {attempt}: the queues did not go idle within {} s while the title was held; trying the next frame", QUIET.as_secs());
+                set_phase(Phase::Armed);
+                continue;
+            }
+        }
+        at_end = false;
+        {
+            let mut g = BEFORE.lock();
+            g.0.clear();
+            g.1 = None;
+        }
+        UNRESTORED.store(0, Ordering::Relaxed);
+        BIG_WRITES.lock().clear();
+        FETCHED.lock().clear();
+        REFETCHED_CHANGED.lock().clear();
+        GPU_W.lock().clear();
+        ST.lock().frame.clear();
+        SAVING.store(true, Ordering::SeqCst);
+        FETCHING.store(true, Ordering::SeqCst);
+        RECORDING.store(true, Ordering::SeqCst);
+        // The flips of earlier frames are shown first: the next one shown is this frame's.
+        let t0 = Instant::now();
+        while crate::hle::libs::videoout::flips_pending() > 0 && t0.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        PICTURE_UNCERTAIN.store(crate::hle::libs::videoout::flips_pending() > 0, Ordering::SeqCst);
+        // The frame's start, exact here: the queues are idle and the title is held.
+        let start = take_seed().map(|regs| {
+            let live = save::LiveMem;
+            let copy = save::copy_blocks(cand, &live, SNAPSHOT_MAX_BYTES, &|a, n| !super::homes::stale_parts(a, n, false).is_empty());
+            FrameStart { regs, copy }
+        });
+        let Some(start) = start else {
+            RECORDING.store(false, Ordering::SeqCst);
+            FETCHING.store(false, Ordering::SeqCst);
+            crate::warn!("save: attempt {attempt}: a queue did not report its registers within {} s while the title was held; trying the next frame", QUIET.as_secs());
+            set_phase(Phase::Armed);
+            continue;
+        };
+        if let Some(p) = shot {
+            *crate::hle::libs::videoout::SHOT_PATH.lock() = Some(p.to_path_buf());
+        }
+        GPU_NOTING.store(true, Ordering::SeqCst);
+        let late = {
+            let mut g = ST.lock();
+            if g.late {
+                true
+            } else {
+                g.taken = false;
+                g.phase = Phase::Recording;
+                CV.notify_all();
+                false
+            }
+        };
+        if late {
+            GPU_NOTING.store(false, Ordering::SeqCst);
+            RECORDING.store(false, Ordering::SeqCst);
+            FETCHING.store(false, Ordering::SeqCst);
+            *crate::hle::libs::videoout::SHOT_PATH.lock() = None;
+            crate::warn!("save: attempt {attempt}: a title submission was noted at the hold, its effects may be in the frame's start; trying the next frame");
+            set_phase(Phase::Armed);
+            continue;
+        }
+        if !wait_held(Phase::End, Duration::from_secs(30)) {
+            GPU_NOTING.store(false, Ordering::SeqCst);
+            RECORDING.store(false, Ordering::SeqCst);
+            FETCHING.store(false, Ordering::SeqCst);
+            crate::warn!("save: the frame did not end with a flip within 30 s: stopped");
+            return None;
+        }
+        let quiet = quiesce(QUIET);
+        GPU_NOTING.store(false, Ordering::SeqCst);
+        RECORDING.store(false, Ordering::SeqCst);
+        FETCHING.store(false, Ordering::SeqCst);
+        if quiet {
+            return Some(start);
+        }
+        crate::warn!("save: attempt {attempt}: the frame did not complete within {} s while the title was held; trying the next frame", QUIET.as_secs());
+        set_phase(Phase::Armed);
+    }
+    crate::warn!("save: no frame recorded in 3 attempts: stopped");
+    None
+}
+
+/// Waits for the picture request to be taken at a flip and the file written.
+fn wait_picture(path: &std::path::Path) -> bool {
+    let t0 = Instant::now();
+    while crate::hle::libs::videoout::SHOT_PATH.lock().is_some() {
+        if t0.elapsed() > Duration::from_secs(5) {
+            *crate::hle::libs::videoout::SHOT_PATH.lock() = None;
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    crate::hle::libs::videoout::wait_shots();
+    path.exists()
+}
+
+fn drive_save(mut target: Option<(std::path::PathBuf, super::native_frame::savefmt::BlockStore)>, frames: u32, screen: String) {
+    use super::native_frame::{save, savefmt};
+    let mut meta = savefmt::Meta { screen, exe: save::exe_name(), frames: Vec::new() };
+    match &target {
+        Some((d, _)) => crate::info!("save: armed for {frames} frame(s) into {} (and one lead frame before them, analysed and not written: its blocks are the first candidates for the exact frame-start copy)", d.display()),
+        None => crate::info!("save-count: armed for {frames} frame(s) (nothing is written; one lead frame first)"),
+    }
+    // The blocks the earlier frames of this run touched (address, length): copied at each hold.
+    let mut cand: std::collections::BTreeMap<u64, u32> = std::collections::BTreeMap::new();
+    let mut done = 0;
+    // Step 0 is the lead frame; step k + 1 is saved frame k.
+    for step in 0..=frames as usize {
+        let lead = step == 0;
+        let i = step.saturating_sub(1);
+        let shot = if lead { None } else { target.as_ref().map(|(d, _)| d.join(format!("picture-{i}.png"))) };
+        let Some(start) = record_save_frame(lead, shot.as_deref(), &cand) else { break };
+        let flip = super::FRAMES.load(Ordering::Relaxed);
+        let subs: Vec<(u32, Vec<(u64, u32)>)> = {
+            let mut g = ST.lock();
+            g.taken = true;
+            g.frame.iter().map(|(q, b, _)| (*q, b.clone())).collect()
+        };
+        let fetched = std::mem::take(&mut *FETCHED.lock());
+        let before = std::mem::take(&mut BEFORE.lock().0);
+        let unrestored = std::mem::take(&mut *BIG_WRITES.lock());
+        let refetched_changed = std::mem::take(&mut *REFETCHED_CHANGED.lock());
+        let gpu_writes: Vec<(u64, u64)> = std::mem::take(&mut *GPU_W.lock()).iter().collect();
+        let input = save::FrameInput { subs, fetched, before, unrestored, refetched_changed, regs: start.regs, start_copy: Some(Arc::new(start.copy)), gpu_writes };
+        let t0 = Instant::now();
+        let mut a = save::analyse(&input, Arc::new(save::LiveMem), save::live_gpu_image(), save::live_display());
+        let took = t0.elapsed();
+        for b in &a.blocks {
+            cand.insert(b.0, b.1);
+        }
+        if lead {
+            crate::info!("save: lead frame (flip {flip}): {} blocks, {:.1} MiB raw; analysed in {:.1} s, not written", a.blocks.len(), a.bytes() as f64 / (1 << 20) as f64, took.as_secs_f64());
+            continue;
+        }
+        // The walk's registers against the old core's now (the next frame's start): the first register of each queue
+        // that differs is a named hole. Skipped when a title submission was noted since the frame ended.
+        let end = take_seed();
+        if !ST.lock().late {
+            if let Some(end) = &end {
+                a.holes.extend(save::walk_differs(&a.end_regs, end));
+            }
+        }
+        done += 1;
+        match &mut target {
+            Some((dir, store)) => {
+                if a.bytes() > SAVE_MAX_FRAME_BYTES {
+                    crate::warn!("save: frame {i} touches {:.1} GiB raw, over the {} GiB limit: not written, stopped (`save-count` shows the size)", a.bytes() as f64 / (1u64 << 30) as f64, SAVE_MAX_FRAME_BYTES >> 30);
+                    break;
+                }
+                let mut extra: Vec<(String, u64)> = Vec::new();
+                if let Some(p) = &shot {
+                    if !wait_picture(p) {
+                        extra.push(("picture_not_taken".to_string(), flip));
+                    } else if PICTURE_UNCERTAIN.load(Ordering::SeqCst) {
+                        extra.push(("picture_flip_uncertain".to_string(), flip));
+                    }
+                }
+                let t1 = Instant::now();
+                if let Err(e) = save::write_frame(dir, i, store, &a, &save::LiveMem) {
+                    crate::warn!("save: frame {i} not written: {e}");
+                    break;
+                }
+                meta.frames.push(save::frame_meta(&a, flip, &extra));
+                if let Err(e) = meta.write(dir) {
+                    crate::warn!("save: meta.txt not written: {e}");
+                    break;
+                }
+                crate::info!(
+                    "save: frame {i} (flip {flip}): {} blocks, {:.1} MiB raw, {:.1} MiB in blocks.bin so far ({} blocks stored once of {} offered); {} named holes; analysed in {:.1} s, written in {:.1} s",
+                    a.blocks.len(),
+                    a.bytes() as f64 / (1 << 20) as f64,
+                    store.bytes() as f64 / (1 << 20) as f64,
+                    store.stored,
+                    store.offered,
+                    a.holes.len() + extra.len(),
+                    took.as_secs_f64(),
+                    t1.elapsed().as_secs_f64()
+                );
+            }
+            None => crate::info!("{} (analysed in {:.1} s)", save::count_line(i, &a, crate::mem::gpu_visible_totals()), took.as_secs_f64()),
+        }
+    }
+    crate::info!("save: done ({done} frame(s) recorded, {} written)", meta.frames.len());
 }

@@ -1016,6 +1016,21 @@ pub fn host_readable(a: u64, len: u64) -> bool {
     true
 }
 
+/// Accessible guest mappings the GPU can see, by kind: (direct bytes, flexible bytes, mappings counted).
+pub fn gpu_visible_totals() -> (u64, u64, u64) {
+    let st = MEM.lock();
+    let (mut direct, mut flexible, mut n) = (0, 0, 0);
+    for v in st.vmas.values().filter(|v| v.prot != 0) {
+        match v.kind {
+            VmaKind::Direct => direct += v.size,
+            VmaKind::Flexible => flexible += v.size,
+            _ => continue,
+        }
+        n += 1;
+    }
+    (direct, flexible, n)
+}
+
 /// The mapped, readable mapping containing `a` as [start, end), if any.
 pub fn mapped_span(a: u64) -> Option<(u64, u64)> {
     let st = MEM.lock();

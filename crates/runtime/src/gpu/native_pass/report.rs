@@ -181,6 +181,16 @@ pub(in crate::gpu) fn stop_stamp_for_replay() {
     super::clip::stamp::stop();
 }
 
+/// The armed window's epoch (0: none), for `gpu::native_frame`, which counts its own flips.
+pub(crate) fn armed_epoch() -> u64 {
+    EPOCH.load(Ordering::Acquire) & EPOCH_NUMBER
+}
+
+/// The armed window: its epoch, label and length in flips (`gpu::native_frame` reports its NFRAME rows for it).
+pub(crate) fn armed_window() -> Option<(u64, &'static str, usize)> {
+    CONTROL.lock().active.as_ref().map(|window| (window.epoch, window.label, window.intervals))
+}
+
 // The runner's control commands run outside the CP and display threads.
 pub(crate) fn reset() -> Result<(), &'static str> {
     require_measurement()?;
@@ -619,6 +629,7 @@ fn arm_window<'a>(
         shader_work.render_totals(&mut rows, "boot");
         crate::info!("{rows}");
     });
+    super::super::native_frame::present::arm_window(epoch);
     control.active = Some(Window {
         shader_work,
         oldcore: counters.clone(),
@@ -1141,6 +1152,7 @@ pub(crate) fn report(explicit: bool) -> Result<(), &'static str> {
             super::spotcap::render(window.epoch, window.label, u64::from(window.options.view.unwrap_or(0)), &mut rows);
             if !rows.is_empty() { crate::info!("{}", rows.trim_end()); }
         }
+        if let Some(row) = super::super::native_frame::present::close_window(window.epoch) { crate::info!("{row}"); }
         if window.draw_sites {
             let mut rows = String::new();
             draw_sites::render(window.label, window.epoch, window.intervals, &mut rows);

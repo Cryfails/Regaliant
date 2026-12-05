@@ -1242,6 +1242,32 @@ fn poll_control(path: &Path, state: &mut ControlPoll) {
                     _ => Err("usage: replay <iterations 1-200> [<switch> <a> <b>] [timeline=<k>]".into()),
                 }
             }
+            "save" | "save-count" => {
+                // `save <dir> <n> [screen]`: the saved-frame tool (`gpu::native_frame::save`): from the next flip
+                // boundary, n frames in a row (commands, the guest memory they touch as at the frame start, the old
+                // core's picture) into <dir> (never over an existing save; a relative path is under the run
+                // directory). `save-count <n>`: only prints, per frame, the touched block count and bytes and the
+                // mapped GPU-visible bytes.
+                let counting = cmd == "save-count";
+                let dir = if counting {
+                    None
+                } else {
+                    let d = parts.next().unwrap_or("");
+                    let p = std::path::PathBuf::from(d);
+                    match (d.is_empty(), p.is_absolute(), run_dir()) {
+                        (true, ..) => None,
+                        (false, true, _) => Some(p),
+                        (false, false, Some(r)) => Some(r.join(p)),
+                        (false, false, None) => None,
+                    }
+                };
+                let n = parts.next().and_then(|v| v.parse::<u32>().ok()).filter(|n| (1..=60).contains(n));
+                let screen: String = parts.next().unwrap_or("unknown").chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')).collect();
+                match (n, counting || dir.is_some()) {
+                    (Some(n), true) => gpu::replay::start_save(dir, n, screen),
+                    _ => Err("usage: save <dir> <frames 1-60> [screen] | save-count <frames 1-60>".into()),
+                }
+            }
             "timeline" => {
                 // `timeline <flips>`: spans of command processing and GPU
                 // batches over the next flips (`gpu::timeline`).
@@ -1272,6 +1298,12 @@ fn poll_control(path: &Path, state: &mut ControlPoll) {
                     save_status(&summary);
                 } else {
                     info!("status at flip {flip}:\n{}{}", thread_summary(), hle::libs::agc_cmd::emit_status());
+                }
+                // Native frame: the cumulative NFRAME rows (whole-boot totals), one log line each.
+                if gpu::native_frame::selected() {
+                    for row in gpu::native_frame::status_rows() {
+                        info!("{row}");
+                    }
                 }
                 Ok(())
             }
@@ -2596,6 +2628,19 @@ fn main() {
                 }
             }
             return;
+        }
+        // The saved-frame tool's no-game entries (`gpu::native_frame::replay_cli`): the first argument, no title
+        // start-up, nothing written outside the folders named.
+        if first.as_deref() == Some(std::ffi::OsStr::new("--native-replay")) {
+            let rest: Vec<String> = args.map(|a| a.to_string_lossy().into_owned()).collect();
+            gpu::native_frame::replay_cli::headless_setup();
+            let code = gpu::native_frame::replay_cli::replay_main(&rest);
+            log::flush();
+            std::process::exit(code);
+        }
+        if first.as_deref() == Some(std::ffi::OsStr::new("--native-compare")) {
+            let rest: Vec<String> = args.map(|a| a.to_string_lossy().into_owned()).collect();
+            std::process::exit(gpu::native_frame::replay_cli::compare_main(&rest));
         }
         // Separate Streamline loader check with no log, window or error popups.
         if first.as_deref() == Some(std::ffi::OsStr::new("--probe-streamline")) {

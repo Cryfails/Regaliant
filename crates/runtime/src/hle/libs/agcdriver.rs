@@ -69,6 +69,11 @@ pub fn resource_at(addr: u64) -> Option<Resource> {
 }
 
 fn submit_one(queue: u32, api: u64, packet: u64, addr: u64, size: u32) {
+    // Native frame (`DS_NATIVE_FRAME=1`): no old-core preparation (observer records, native_pass seals, order attempts).
+    if crate::gpu::native_frame::selected() {
+        crate::gpu::submit(queue, vec![(addr, size)], None, None, None, crate::gpu::native_pass::clip::stamp::GameCall::Packet { packet });
+        return;
+    }
     let entry;
     let observed = if obs::enabled(obs::group::LOWER) {
         entry = [obs::lower::SubmitEntry { base: addr, dw: size, accepted: 0 }];
@@ -85,7 +90,25 @@ fn submit_one(queue: u32, api: u64, packet: u64, addr: u64, size: u32) {
     crate::gpu::submit(queue, vec![(addr, size)], observed, native, order, np::clip::stamp::GameCall::Packet { packet });
 }
 
+/// `submit_many` in a native frame: the entries the title named, nothing prepared for the old core.
+unsafe fn submit_many_native(queue: u32, addrs: *const u64, sizes: *const u32, count: u32) -> i32 {
+    if count == 0 {
+        return 0;
+    }
+    if addrs.is_null() || sizes.is_null() {
+        return ERR_EINVAL;
+    }
+    let accepted: Vec<(u64, u32)> = (0..count as usize).map(|i| unsafe { (*addrs.add(i), *sizes.add(i)) }).filter(|(a, s)| *a != 0 && *s != 0).collect();
+    let call = crate::gpu::native_pass::clip::stamp::GameCall::Array { addrs: addrs as u64, sizes: sizes as u64, count };
+    crate::gpu::submit(queue, accepted, None, None, None, call);
+    0
+}
+
 unsafe fn submit_many(queue: u32, api: u64, addrs: *const u64, sizes: *const u32, count: u32) -> i32 {
+    // Native frame (`DS_NATIVE_FRAME=1`): no old-core preparation (observer records, native_pass seals, stamp failure notes).
+    if crate::gpu::native_frame::selected() {
+        return unsafe { submit_many_native(queue, addrs, sizes, count) };
+    }
     if count == 0 {
         obs::lower::empty_submit(queue, api, obs::code::disposition::NO_OP);
         return 0;

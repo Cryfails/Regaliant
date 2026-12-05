@@ -10,6 +10,7 @@
 pub mod capture;
 pub mod core2;
 pub mod cp;
+pub(crate) mod native_frame;
 pub mod desc;
 pub mod emucheck;
 pub mod drawring;
@@ -3742,6 +3743,8 @@ pub(crate) enum Ctl {
     Finish,
     /// Keeps the command processor's register state in slot 0 or 1.
     Save(usize),
+    /// Reports the command processor's whole register state to the saved-frame tool (`replay::note_seed`).
+    Seed,
     /// Restores the register state kept in that slot.
     Restore(usize),
 }
@@ -3774,6 +3777,7 @@ pub(crate) fn enqueue(queue_id: u32, bufs: Vec<(u64, u32)>, ctl: Option<Ctl>) {
                 Ctl::Finish => (0, obs::U),
                 Ctl::Save(k) => (1, k as u64),
                 Ctl::Restore(k) => (2, k as u64),
+                Ctl::Seed => (3, obs::U),
             };
             let row = stamp.row([q.id.into(), index, obs::U, obs::U, obs::U, obs::U, obs::code::submit::CONTROL, obs::code::disposition::OBSERVED]);
             if row != 0 {
@@ -4287,7 +4291,7 @@ fn queue(id: u32) -> &'static Queue {
     qs.push(q);
     let name = if id == GFX { "gpu-gfx".to_string() } else { format!("gpu-acb{id:#x}") };
     crate::info!("gpu: {name} command processor started");
-    crate::thread::spawn_host(&name.clone(), 8 << 20, Box::new(move || worker(q, &name))).expect("gpu queue thread");
+    crate::thread::spawn_host(&name.clone(), 8 << 20, Box::new(move || if native_frame::selected() { native_frame::worker(q, &name) } else { worker(q, &name) })).expect("gpu queue thread");
     q
 }
 
@@ -4380,6 +4384,7 @@ fn worker(q: &'static Queue, name: &str) {
             match c {
                 Ctl::Finish => cp.finish(),
                 Ctl::Save(k) => saved[k] = Some(cp.chunk_state()),
+                Ctl::Seed => replay::note_seed(q.id, cp.reg_seed()),
                 Ctl::Restore(k) => {
                     if let Some(s) = &saved[k] {
                         cp.set_chunk_state(s);
@@ -4799,6 +4804,12 @@ pub(crate) fn submit(queue_id: u32, buffers: Vec<(u64, u32)>, observed: Option<o
     order_attempt: Option<native_pass::order::Attempt>, call: native_pass::clip::stamp::GameCall,
 ) {
     crate::engine::on_submit();
+    // Native frame (`DS_NATIVE_FRAME=1`): the native reader's own intake. None of the old core's preparation below
+    // (fe3 probe, native_pass packet, span, clip stamp, handover, scout, replay hold) runs in a native boot.
+    if native_frame::selected() {
+        native_frame::intake(queue_id, buffers);
+        return;
+    }
     if buffers.is_empty() {
         if let Some((info, stamp)) = observed.and_then(|info| Some((info, obs::SubmitStamp::capture(obs::U)?))) {
             obs::lower::submit_rows(queue_id, obs::U, info, &stamp);

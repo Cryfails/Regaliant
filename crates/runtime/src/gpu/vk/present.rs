@@ -13,6 +13,21 @@ use parking_lot::Mutex;
 
 const FRAMES: usize = 2;
 
+/// The native frame worker times `present`'s acquire and queue present (off otherwise: no clock reads).
+pub(crate) static TIMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static LAST_US: [std::sync::atomic::AtomicU32; 2] = [std::sync::atomic::AtomicU32::new(0), std::sync::atomic::AtomicU32::new(0)];
+
+/// (acquire, queue present) microseconds of the last `present` while `TIMED`.
+pub(crate) fn last_times() -> (u32, u32) {
+    (LAST_US[0].load(std::sync::atomic::Ordering::Relaxed), LAST_US[1].load(std::sync::atomic::Ordering::Relaxed))
+}
+
+fn note_time(slot: usize, t: Option<std::time::Instant>) {
+    if let Some(t) = t {
+        LAST_US[slot].store(t.elapsed().as_micros().min(u32::MAX as u128) as u32, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// An intermediate image of the halving chain.
 struct Half {
     image: vk::Image,
@@ -1046,7 +1061,10 @@ pub fn present(src: Source) -> bool {
         if let Some(w) = p.watch.as_mut() {
             w.collect(f);
         }
-        let (idx, _) = match c.swapchain_d.acquire_next_image(p.swapchain, u64::MAX, p.acquire[f], vk::Fence::null()) {
+        let timed = TIMED.load(std::sync::atomic::Ordering::Relaxed).then(std::time::Instant::now);
+        let acquired = c.swapchain_d.acquire_next_image(p.swapchain, u64::MAX, p.acquire[f], vk::Fence::null());
+        note_time(0, timed);
+        let (idx, _) = match acquired {
             Ok(r) => r,
             Err(vk::Result::ERROR_OUT_OF_DATE_KHR | vk::Result::ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT) => {
                 window::RESIZED.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1234,6 +1252,7 @@ pub fn present(src: Source) -> bool {
         if pw {
             pi = pi.push_next(&mut pid);
         }
+        let timed = TIMED.load(std::sync::atomic::Ordering::Relaxed).then(std::time::Instant::now);
         let q = c.queue.lock();
         // (Through Streamline's present once DLSS runs: its per-frame bookkeeping.)
         let presented = match crate::gpu::upscale::present_hook() {
@@ -1249,6 +1268,7 @@ pub fn present(src: Source) -> bool {
             None => c.swapchain_d.queue_present(*q, &pi),
         };
         drop(q);
+        note_time(1, timed);
         if pw && presented.is_ok() {
             use ash::vk::Handle;
             let mut tx = PW_TX.lock();
@@ -1426,7 +1446,7 @@ unsafe fn upload_pixels(p: &mut Presenter, cmd: vk::CommandBuffer, data: &[u8], 
 
 #[cfg(test)]
 mod tests {
-    use super::fit;
+    use super::{LAST_US, fit, last_times, note_time};
 
     #[test]
     fn fit_keeps_the_frame_shape() {
@@ -1436,5 +1456,20 @@ mod tests {
         // Under 1% off: the whole window, no 1-pixel bars.
         assert_eq!(fit(3840, 2160, 1366, 768), (0, 0, 1366, 768));
         assert_eq!(fit(0, 0, 800, 600), (0, 0, 800, 600));
+    }
+
+    #[test]
+    fn present_times_are_read_only_while_timed() {
+        // Untimed (the old path's default): no clock was read, the stored values stay.
+        LAST_US[0].store(7, std::sync::atomic::Ordering::Relaxed);
+        LAST_US[1].store(9, std::sync::atomic::Ordering::Relaxed);
+        note_time(0, None);
+        note_time(1, None);
+        assert_eq!(last_times(), (7, 9));
+        // Timed: the elapsed time since the start is stored in its slot only.
+        note_time(1, Some(std::time::Instant::now() - std::time::Duration::from_millis(3)));
+        let (a, p) = last_times();
+        assert_eq!(a, 7);
+        assert!((3000..1_000_000).contains(&p), "{p}");
     }
 }

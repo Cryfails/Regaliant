@@ -43,12 +43,15 @@ pub(in crate::gpu) enum Cause {
     SerialCrossed = 15,
     /// The submit's flags byte is not zero (`ue_serial_flags`).
     SerialFlags = 16,
+    /// The group's first submit has no proven link to the job before it (`ue_serial_handoff`, `serial::Handoff`).
+    SerialHandoff = 17,
 }
 
 impl Cause {
-    const ALL: [Cause; 11] = [
+    const ALL: [Cause; 12] = [
         Cause::Identity, Cause::History, Cause::Origin, Cause::Snapshot, Cause::Budget, Cause::Contended,
         Cause::SerialUnread, Cause::SerialWordsDiffer, Cause::SerialNoEdge, Cause::SerialCrossed, Cause::SerialFlags,
+        Cause::SerialHandoff,
     ];
 }
 
@@ -501,7 +504,7 @@ impl State {
     }
 }
 
-const COUNTER_NAMES: [&str; 17] = [
+const COUNTER_NAMES: [&str; 18] = [
     "ue_identity_ambiguous",
     "ue_history_lost",
     "ue_origin_unknown",
@@ -520,6 +523,7 @@ const COUNTER_NAMES: [&str; 17] = [
     "ue_serial_no_edge",
     "ue_serial_crossed",
     "ue_serial_flags",
+    "ue_serial_handoff",
 ];
 
 /// Epoch-owned. Owners retain this handle, never a mutable global current epoch.
@@ -716,6 +720,7 @@ pub(in crate::gpu) fn append_row(out: &mut String, armed: &Armed, report_epoch: 
             let _ = write!(out, " {name}={count}");
         }
     }
+    serial::append_counters(out);
 }
 
 const PENDING: u32 = 0;

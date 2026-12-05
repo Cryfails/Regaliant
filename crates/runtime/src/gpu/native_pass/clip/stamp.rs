@@ -812,6 +812,18 @@ pub(crate) fn epoch() -> u64 {
     EPOCH.load(Relaxed)
 }
 
+/// The armed epoch for the job-group hooks' gate and handlers (`readers::submit_sites`): the same word, and not one of
+/// the loads the title's patch writers count.
+pub(in crate::gpu::native_pass) fn armed_epoch() -> u64 {
+    EPOCH.load(Relaxed)
+}
+
+/// A graphics submit call returned an error to the title (`agcdriver.rs`, on that error path only): counted when the
+/// call ran inside a job's group.
+pub(crate) fn submit_failed() {
+    if EPOCH.load(Relaxed) != 0 { ue::serial::submit_failed(); }
+}
+
 /// Tests count the loads `epoch` makes for the title's patch writers (the off path must make none).
 #[cfg(test)]
 pub(crate) static EPOCH_LOADS: AtomicU64 = AtomicU64::new(0);

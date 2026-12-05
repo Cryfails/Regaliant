@@ -19,7 +19,8 @@ use crate::mem::{MAP_GEN, copy_checked_walk, copy_checked_walk_measured};
 pub(super) mod fam2;
 
 pub(crate) const ADMISSION: u32 = 1;
-const LIFETIMES: u32 = 2;
+/// The lifetimes bit of `GATE` (tests turn it off for their own run).
+pub(crate) const LIFETIMES: u32 = 2;
 pub(crate) const WITNESSES: u32 = 4;
 const HANDOVER: u32 = 8;
 pub(crate) const ORDER_WALKS: u32 = 16;

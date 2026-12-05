@@ -5,16 +5,16 @@ use super::*;
 use super::super::submit;
 use std::collections::HashSet;
 
-const E: u64 = 7;
-const GFX: u32 = crate::gpu::GFX;
+pub(super) const E: u64 = 7;
+pub(super) const GFX: u32 = crate::gpu::GFX;
 
-fn put64(at: u64, value: u64) { unsafe { (at as *mut u64).write_unaligned(value) } }
-fn put32(at: u64, value: u32) { unsafe { (at as *mut u32).write_unaligned(value) } }
+pub(super) fn put64(at: u64, value: u64) { unsafe { (at as *mut u64).write_unaligned(value) } }
+pub(super) fn put32(at: u64, value: u32) { unsafe { (at as *mut u32).write_unaligned(value) } }
 fn put8(at: u64, value: u8) { unsafe { (at as *mut u8).write(value) } }
 
 /// One guest granule for the words of the calls, with the producer the receipts are keyed by (a seam: the test thread
 /// is no fiber).
-fn guest(test: impl FnOnce(u64)) {
+pub(super) fn guest(test: impl FnOnce(u64)) {
     crate::mem::np12_unarmed_fixture(|base, _| {
         unsafe { std::ptr::write_bytes(base as *mut u8, 0, 0x1000) };
         struct Done;
@@ -33,7 +33,7 @@ fn guest(test: impl FnOnce(u64)) {
 }
 
 /// sceAgcDriverSubmitDcb's packet: {u64 addr, u32 dwords, u8 flags}.
-fn packet(g: u64, addr: u64, dwords: u32, flags: u8) -> GameCall {
+pub(super) fn packet(g: u64, addr: u64, dwords: u32, flags: u8) -> GameCall {
     let at = g + 0x40;
     put64(at, addr);
     put32(at + 8, dwords);
@@ -60,12 +60,12 @@ fn one(g: u64, addr: u64) -> Receipt {
     build(E, packet(g, addr, 4, 0), &[(addr, 4)]).unwrap()
 }
 
-fn tail_after(receipt: &Receipt, sequence: u64) -> Tail {
+pub(super) fn tail_after(receipt: &Receipt, sequence: u64) -> Tail {
     let (ordinal, game) = receipt.last().unwrap();
     Tail { written: true, sequence, ordinal, game: Some(game) }
 }
 
-fn at(submission: u64, ordinal: u32) -> Position {
+pub(super) fn at(submission: u64, ordinal: u32) -> Position {
     Position { queue: GFX, submission, ordinal }
 }
 
@@ -417,22 +417,46 @@ fn off_is_zero_work() {
     });
 }
 
+/// Runs `test` with the native pass lifetimes off, whatever other tests installed (the bit is process-wide and nothing
+/// clears it): under a lock, the bit cleared for the run and put back after it. A test that finds the bit on again
+/// (another test installed the pass meanwhile) runs again; one that never gets a run with it off fails.
+fn with_lifetimes_off(test: impl Fn()) {
+    use crate::gpu::native_pass::span::{GATE, LIFETIMES};
+    static HOLD: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    let _hold = HOLD.lock();
+    let was_on = GATE.load(Relaxed) & LIFETIMES;
+    struct Back(u32);
+    impl Drop for Back {
+        fn drop(&mut self) { GATE.fetch_or(self.0, Release); }
+    }
+    let _back = Back(was_on);
+    for _ in 0..50 {
+        GATE.fetch_and(!LIFETIMES, AcqRel);
+        test();
+        if !crate::gpu::native_pass::lifetimes_active() { return; }
+    }
+    panic!("the lifetimes were turned on during every run: nothing was tested");
+}
+
 #[test]
 fn a_fiber_switch_with_the_lifetimes_inactive_does_no_work() {
     guest(|g| {
         // The title's fiber hooks (`fiber.rs`) reach `switch` only inside their lifetimes-active branches. A fiber
         // leaving its thread with the native pass off runs `clear_np_fiber`; it must not touch the chain.
-        let inactive = !crate::gpu::native_pass::lifetimes_active();
-        let first = one(g, 0x1000);
-        reset_touched();
-        crate::hle::libs::fiber::test_hook_stacks(|nested| {
-            if nested { crate::hle::libs::fiber::leave_fibers(); }
-        });
-        if inactive {
-            assert_eq!(touched(), 0);
+        with_lifetimes_off(|| {
+            reset();
+            seam_producer(Some(Some(100)));
+            let first = one(g, 0x1000);
+            // A real fiber leaving, with the gate off: the assertion is made inside the run, with the gate checked.
+            reset_touched();
+            crate::hle::libs::fiber::test_hook_stacks(|nested| {
+                if nested { crate::hle::libs::fiber::leave_fibers(); }
+            });
+            if crate::gpu::native_pass::lifetimes_active() { return; }
+            assert_eq!(touched(), 0, "a fiber switch with the lifetimes off touched the chain");
             let next = one(g, 0x2000);
             assert_eq!(next.step(0).unwrap().pred, Some(first.step(0).unwrap().id), "the chain was cleared");
-        }
+        });
         // The control: `switch` itself ends the chain.
         switch();
         assert_eq!(one(g, 0x3000).step(0).unwrap().pred, None);

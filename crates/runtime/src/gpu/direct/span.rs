@@ -829,7 +829,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn c2w35_head_reproduces_header_only_skip() {
         let original = instances(2);
         let changed = instances(7);

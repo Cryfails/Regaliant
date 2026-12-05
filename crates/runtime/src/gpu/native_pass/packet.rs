@@ -14,6 +14,9 @@ use super::viewport::{BIAS_CLAMP_RESET, PASS_VIEWPORT, ViewRows, console_words, 
 
 mod c2w;
 pub(super) mod c3;
+#[path = "keymap.rs"]
+#[allow(dead_code)] // The 7B ordered apply and the C3 settlement hooks land separately.
+pub(in crate::gpu) mod keymap;
 pub(in crate::gpu) use c2w::{given_up as c2_given_up, issue_native, old_attempt_stopped, skipped as c3_skipped, span_fault, words_cmp_on, words_cmp_record};
 
 mod accounting;
@@ -611,7 +614,10 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, si
         lane_7b |= CLIP_CHECK;
         if !ok { lane_7b |= CLIP_BAD_IMAGE; }
         if clip_hooks { lane_7b |= CLIP_HOOKS; }
-        if clip_hooks && clip::stamp::epoch() == epoch { lane_7b |= CLIP_STAMP; }
+        if clip_hooks && clip::stamp::epoch() == epoch {
+            if c2w { keymap::arm_window(epoch); }
+            lane_7b |= CLIP_STAMP;
+        }
     }
     if let Some(ok) = viewport_image {
         pool.viewport_binds.reset();
@@ -654,6 +660,7 @@ pub(super) fn stop() {
     super::span::GATE.fetch_and(!super::span::PACKET_WALKS, Release);
     if settings & RRES_W != 0 { pool.stop_w_parts(active); }
     if settings & C2W_SEALS != 0 { c2w::stop_seals(active); }
+    if settings & (CLIP_STAMP | C2W) == CLIP_STAMP | C2W { keymap::stop_window(active); }
     for (index, producer) in pool.producers.iter().enumerate() {
         if let Some(mut guard) = producer.claim() && let Some(id) = guard.state().open.take() {
             pool.release(id);
@@ -4874,6 +4881,43 @@ pub(in crate::gpu) fn lower_active() -> bool {
 /// C2_WORDS_CMP: the member in scope as (slot, serial, member, epoch), read only. None outside a draw scope and for a legacy walk.
 fn draw_key() -> Option<(usize, u64, usize, u64)> {
     LOWER.with(|lower| lower.get().and_then(|draw| draw.draw_hint).map(|hint| (hint.slot, hint.serial, hint.member, hint.epoch)))
+}
+
+type TargetsFact = c2w::targets::Targets;
+type KeyMapRecord = keymap::IssueRecord<TargetsFact>;
+
+#[inline]
+pub(in crate::gpu) fn begin_keymap_old(at: u64, indexed_indirect: bool) -> Option<keymap::OldScope> {
+    let epoch = clip::stamp::epoch();
+    if epoch == 0 { return None; }
+    let ticket = indexed_indirect.then(|| keymap_old_ticket(at, epoch)).flatten();
+    keymap::begin_old_route(ticket)
+}
+
+fn keymap_old_ticket(_at: u64, _epoch: u64) -> Option<keymap::IssueTicket<KeyMapRecord>> {
+    // A recording needs the canonical key from ordered apply. The local
+    // draw_key() tuple cannot prove its submission, entry, or caller path.
+    None
+}
+
+#[inline]
+pub(in crate::gpu) fn acknowledge_keymap_old() {
+    if clip::stamp::epoch() == 0 { return; }
+    keymap::acknowledge_old();
+}
+
+/// The normal and retry recording receipts take their own acknowledgement.
+/// C3 must carry the resulting IssueAttempt on the same receipt to settlement.
+#[allow(dead_code)] // C3 receipt attachment needs its own clearance.
+fn take_keymap_old_ack() -> Option<keymap::OldAck<TargetsFact>> {
+    if clip::stamp::epoch() == 0 { return None; }
+    keymap::take_old_ack()
+}
+
+fn publish_keymap_issue<T: Clone + Send + Sync + 'static>(
+    ticket: &keymap::IssueTicket<keymap::IssueRecord<T>>, result: &Result<keymap::IssueRecord<T>, keymap::KmRefusal>,
+) -> Result<(), keymap::KmRefusal> {
+    ticket.finish(result)
 }
 
 pub(super) enum DrawRecord { None, Compare, Retry(c3::Retry) }
@@ -11517,10 +11561,10 @@ mod tests {
             Some(())
         };
         let mut legacy = PassSlot::default();
-        capture_bind(&mut legacy, &Memory::fixture(&fixture), 4, SPOT, SET).unwrap();
+        assert!(capture_bind(&mut legacy, &Memory::fixture(&fixture), 4, SPOT, SET).is_ok());
         let slot = BindTargetSlot::default();
         let mut pass = PassSlot::default();
-        slot.bind(2, 3, &mut pass, &Memory::fixture(&fixture), 4, SPOT, SET).unwrap();
+        assert!(slot.bind(2, 3, &mut pass, &Memory::fixture(&fixture), 4, SPOT, SET).is_ok());
         assert_eq!(pass.valid, 1 | PassSlot::TARGETS_READ);
         assert_eq!(PassSlot { valid: 1, ..pass }, legacy);
         let targets = slot.get(2, 3, pass).unwrap();
@@ -11531,7 +11575,7 @@ mod tests {
         assert!(slot.get(2, 3, PassSlot { serial: 0, ..pass }).is_none());
 
         for (at, size) in [(DEPTH + 0x98, 24), (DEPTH + 0x26c, 12), (DEPTH + 0x1dc, 16), (SET, 80)] {
-            slot.bind(2, 3, &mut pass, &Memory::fixture(&fixture), 4, SPOT, SET).unwrap();
+            assert!(slot.bind(2, 3, &mut pass, &Memory::fixture(&fixture), 4, SPOT, SET).is_ok());
             let previous = pass;
             let failed = |addr, out: &mut [u8]| {
                 if (addr, out.len()) == (at, size) { None } else { fixture(addr, out) }
@@ -11550,14 +11594,14 @@ mod tests {
             if addr == DEPTH + 0x1dc { out[8] = 0x12; }
             Some(())
         };
-        slot.bind(2, 3, &mut pass, &Memory::fixture(&bad_tag), 4, SPOT, SET).unwrap();
+        assert!(slot.bind(2, 3, &mut pass, &Memory::fixture(&bad_tag), 4, SPOT, SET).is_ok());
         assert_eq!(pass.valid, 1);
         assert!(slot.get(2, 3, pass).is_none());
 
-        slot.bind(2, 3, &mut pass, &Memory::fixture(&fixture), 4, SPOT, SET).unwrap();
+        assert!(slot.bind(2, 3, &mut pass, &Memory::fixture(&fixture), 4, SPOT, SET).is_ok());
         slot.invalidate(2, |key| key.1 == 3);
         assert!(slot.get(2, 3, pass).is_none());
-        slot.bind(2, 3, &mut pass, &Memory::fixture(&fixture), 4, SPOT, SET).unwrap();
+        assert!(slot.bind(2, 3, &mut pass, &Memory::fixture(&fixture), 4, SPOT, SET).is_ok());
         slot.invalidate(2, |key| key.2 == 5);
         assert!(slot.get(2, 3, pass).is_some());
         slot.invalidate(2, |key| key.2 == 4);

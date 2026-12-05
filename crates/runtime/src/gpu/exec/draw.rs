@@ -2537,6 +2537,10 @@ impl Exec {
         };
         np::Batch::record_old(&mut self.native_batch, old_path);
         np::Batch::record(&mut self.native_batch, || {
+            // A buffered append has not established a separately issued draw.
+            if matches!(path, Path::RepeatCpu | Path::RepeatCard) {
+                crate::gpu::native_pass::packet::acknowledge_keymap_old();
+            }
             let epoch = np::lower_draw::epoch();
             let lower_draw = (epoch != 0).then_some(np::lower_draw::Stamp::new(epoch, path));
             let pipeline = if lower_draw.is_some() {
@@ -4993,6 +4997,7 @@ impl Exec {
             np::Batch::record_old(&mut self.native_batch, OldPath::Full);
             np::Batch::record(&mut self.native_batch, || {
                 use np::lower_draw::{Path, Stamp};
+                crate::gpu::native_pass::packet::acknowledge_keymap_old();
                 let path = if was_delta { Path::Delta } else if rebound { Path::FullBind } else { Path::FullUnchanged };
                 let lower_draw = (lower_epoch != 0).then_some(Stamp::new(lower_epoch, path));
                 let pipeline = if lower_draw.is_some() {

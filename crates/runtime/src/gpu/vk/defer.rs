@@ -319,6 +319,149 @@ pub(in crate::gpu) fn native_reserve(ops: usize, words: usize) -> Result<RoomSna
     })
 }
 
+/// Logical op and arena-word costs, independent of allocator slack.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(in crate::gpu) struct NativeBudget {
+    pub ops: usize,
+    pub words: usize,
+}
+
+impl NativeBudget {
+    pub(in crate::gpu) fn add(self, other: Self) -> Option<Self> {
+        Some(Self { ops: self.ops.checked_add(other.ops)?, words: self.words.checked_add(other.words)? })
+    }
+
+    pub(in crate::gpu) fn fits(self, room: Self) -> bool {
+        self.ops <= room.ops && self.words <= room.words
+    }
+}
+
+pub(in crate::gpu::native_pass) struct NativeBegin {
+    pub flags: vk::RenderingFlags,
+    pub area: vk::Rect2D,
+    pub layers: u32,
+    pub view_mask: u32,
+    pub depth: vk::RenderingAttachmentInfo<'static>,
+    pub stencil: Option<vk::RenderingAttachmentInfo<'static>>,
+}
+
+pub(in crate::gpu::native_pass) enum NativeRenderOp {
+    End,
+    Barrier(vk::PipelineStageFlags, vk::PipelineStageFlags, Vec<vk::ImageMemoryBarrier<'static>>),
+    ClearDepth(vk::Image, vk::ImageLayout, vk::ClearDepthStencilValue, Vec<vk::ImageSubresourceRange>),
+    Begin(NativeBegin),
+    ClearAttachments(Vec<vk::ClearAttachment>, Vec<vk::ClearRect>),
+}
+
+fn arena_words<T>(count: usize) -> Option<usize> {
+    u32::try_from(count).ok()?;
+    count.checked_mul(std::mem::size_of::<T>()).map(|bytes| bytes.div_ceil(8))
+}
+
+impl NativeRenderOp {
+    /// Only the depth-family forms encoded below have a native append path.
+    pub(in crate::gpu::native_pass) fn budget(&self) -> Option<NativeBudget> {
+        let words = match self {
+            Self::End => 0,
+            Self::Barrier(src, dst, images) => {
+                if src.is_empty() || dst.is_empty() || images.is_empty()
+                    || images.iter().any(|image| !image.p_next.is_null() || image.image == vk::Image::null())
+                { return None; }
+                arena_words::<vk::ImageMemoryBarrier<'static>>(images.len())?
+            }
+            Self::ClearDepth(image, layout, _, ranges) => {
+                if *image == vk::Image::null() || !matches!(*layout, vk::ImageLayout::TRANSFER_DST_OPTIMAL | vk::ImageLayout::GENERAL)
+                    || ranges.is_empty()
+                { return None; }
+                arena_words::<vk::ImageSubresourceRange>(ranges.len())?
+            }
+            Self::Begin(begin) => {
+                if !begin.flags.is_empty() || begin.view_mask != 0 || begin.layers == 0
+                    || begin.area.offset.x < 0 || begin.area.offset.y < 0
+                    || begin.area.extent.width == 0 || begin.area.extent.height == 0
+                    || std::iter::once(&begin.depth).chain(begin.stencil.as_ref()).any(|attachment|
+                        !attachment.p_next.is_null() || attachment.image_view == vk::ImageView::null()
+                            || attachment.image_layout == vk::ImageLayout::UNDEFINED
+                            || attachment.resolve_mode != vk::ResolveModeFlags::NONE
+                            || attachment.resolve_image_view != vk::ImageView::null())
+                { return None; }
+                arena_words::<vk::RenderingAttachmentInfo<'static>>(1 + usize::from(begin.stencil.is_some()))?
+            }
+            Self::ClearAttachments(attachments, rects) => {
+                if attachments.is_empty() || rects.is_empty() { return None; }
+                arena_words::<vk::ClearAttachment>(attachments.len())?
+                    .checked_add(arena_words::<vk::ClearRect>(rects.len())?)?
+            }
+        };
+        Some(NativeBudget { ops: 1, words })
+    }
+
+    fn append(&self, list: &mut List) {
+        let op = match self {
+            Self::End => Op::EndRendering,
+            Self::Barrier(src, dst, images) => {
+                let empty = list.put::<u8>(null(), 0);
+                let images = list.put(images.as_ptr(), images.len() as u32);
+                Op::Barrier(*src, *dst, vk::DependencyFlags::empty(), empty, empty, images)
+            }
+            Self::ClearDepth(image, layout, value, ranges) => {
+                let ranges = list.put(ranges.as_ptr(), ranges.len() as u32);
+                Op::ClearDepthStencilImage(*image, *layout, *value, ranges)
+            }
+            Self::Begin(begin) => {
+                let colors = list.put::<u8>(null(), 0);
+                let depth = list.put(&begin.depth, 1).at;
+                let stencil = begin.stencil.as_ref().map_or(NONE, |stencil| list.put(stencil, 1).at);
+                Op::BeginRendering(begin.flags, begin.area, begin.layers, begin.view_mask, colors, depth, stencil)
+            }
+            Self::ClearAttachments(attachments, rects) => {
+                let attachments = list.put(attachments.as_ptr(), attachments.len() as u32);
+                let rects = list.put(rects.as_ptr(), rects.len() as u32);
+                Op::ClearAttachments(attachments, rects)
+            }
+        };
+        list.ops.push(op);
+    }
+}
+
+/// A reservation stays with the exact list and never spends capacity beyond its logical budget.
+#[derive(Debug)]
+pub(in crate::gpu::native_pass) struct NativeReservation {
+    snap: RoomSnap,
+    budget: NativeBudget,
+}
+
+impl NativeReservation {
+    pub(in crate::gpu::native_pass) fn reserve(cb: u64, budget: NativeBudget) -> Result<Self, RoomError> {
+        if native_snapshot().is_none_or(|snap| snap.cb != cb) { return Err(RoomError::Unheld); }
+        let snap = native_reserve(budget.ops, budget.words)?;
+        Ok(Self { snap, budget })
+    }
+
+    /// The owner can check again before CAS without changing or extending the reservation.
+    pub(in crate::gpu::native_pass) fn hold(&self, member: NativeBudget, suffix: NativeBudget) -> Result<(), RoomError> {
+        let now = native_snapshot().ok_or(RoomError::Unheld)?;
+        if (now.cb, now.generation) != (self.snap.cb, self.snap.generation) { return Err(RoomError::Unheld); }
+        let limit = NativeBudget {
+            ops: (self.snap.ops_len + self.budget.ops).saturating_sub(now.ops_len),
+            words: (self.snap.words_len + self.budget.words).saturating_sub(now.words_len),
+        };
+        let space = NativeBudget { ops: now.ops_cap - now.ops_len, words: now.words_cap - now.words_len };
+        if !member.fits(suffix) || !suffix.fits(limit) || !suffix.fits(space) { return Err(RoomError::Short); }
+        Ok(())
+    }
+
+    /// Use only after this thread's hold succeeds and with no intervening list changes.
+    /// This appends straight into the held list, preserving barrier order and bypassing shim fallbacks.
+    pub(in crate::gpu::native_pass) fn append_rendering(&self, commands: &[NativeRenderOp]) {
+        LISTS.with_borrow_mut(|lists| {
+            let list = lists[0].as_deref_mut().expect("held native list");
+            debug_assert_eq!(room_snap(list, self.snap.cb).generation, self.snap.generation);
+            for command in commands { command.append(list); }
+        });
+    }
+}
+
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 static CLAIMED_ONCE: AtomicBool = AtomicBool::new(false);
 /// `DS_RECORD_CHECK=1`: claims of every thread (`ANY`) checked against

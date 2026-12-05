@@ -1,0 +1,630 @@
+//! SW reads the shared depth-pass record. Each test builds the record directly through the record's
+//! own builder. That builder is armed only by the startup hook gate, so every test runs itself again
+//! in a child process that starts with the gate on.
+
+use super::*;
+use crate::gpu::native_pass::direct::span::consumed::{Storage, Words};
+use crate::gpu::native_pass::packet::spot::{
+    self, ClearCapture, ClearOutcome, Identity, PairSlice, SpotPassCapture, ViewportBranch, ViewportWrite,
+};
+use crate::hle::libs::agc::pm4_hdr;
+
+const E: u64 = 41;
+const CLOSED: u32 = 0x0400_0000;
+const GFX: u32 = crate::gpu::GFX;
+const PRODUCER: u64 = 7;
+const STREAM: Storage = Storage { allocation: 1, generation: 9, mapping: 4, version: 7 };
+const DATA: Storage = Storage { allocation: 2, ..STREAM };
+const DRAW: [u32; 3] = [pm4_hdr(op::DRAW_INDEX_AUTO, 2, false), 3, 2];
+
+fn put32(at: u64, value: u32) { unsafe { (at as *mut u32).write_unaligned(value) } }
+fn put64(at: u64, value: u64) { unsafe { (at as *mut u64).write_unaligned(value) } }
+fn get32(at: u64) -> u32 { unsafe { (at as *const u32).read_unaligned() } }
+
+fn in_hooks_process(test: &str) -> bool {
+    const CHILD: &str = "NPASS_SW_RECORD_FIXTURE";
+    if std::env::var(CHILD).as_deref() == Ok(test) { return true; }
+    let module = module_path!().split_once("::").unwrap().1;
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &format!("{module}::{test}"), "--nocapture"]).env(CHILD, test)
+        .env("DS_NATIVE_PASS_HOOKS", "1").env("DS_NATIVE_PASS", "0").output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success() && stdout.contains("running 1 test"), "{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr));
+    false
+}
+
+struct Rig {
+    base: u64,
+    tables: Cell<u64>,
+}
+
+fn rig(test: impl FnOnce(&Rig)) {
+    crate::mem::np12_unarmed_fixture(|base, _| {
+        unsafe { std::ptr::write_bytes(base as *mut u8, 0, 0x10000); }
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                set_test_seeds(&[]);
+                legacy_fixture(false);
+                fixture::occurrence(false);
+            }
+        }
+        let _reset = Reset;
+        legacy_fixture(false);
+        fixture::occurrence(true);
+        set_test_seeds(&[]);
+        let data = base + 0xc000;
+        put64(data, base + 0xc100);
+        put64(data + 8, base + 0xcf00);
+        put64(data + 24, base + 0xc100);
+        arm(E, true);
+        reach::install_all_zero();
+        test(&Rig { base, tables: Cell::new(base + 0xc100) });
+        reach::install(None);
+        stop();
+    });
+}
+
+struct Cb {
+    cb: u64,
+    begin: u64,
+    end: u64,
+    encoder: u64,
+    id: u64,
+}
+
+struct Block {
+    packet: u64,
+    table: u64,
+    n: u32,
+}
+
+impl Rig {
+    fn cb(&self, k: u64) -> Cb {
+        let cb = self.base + 0x1000 + k * 0x300;
+        let begin = self.base + 0x4000 + k * 0x400;
+        let end = begin + 0x400;
+        let encoder = self.base + 0x8000 + k * 0x100;
+        for (at, value) in [(cb, begin), (cb + 8, end), (cb + 16, begin), (cb + 24, end), (cb + 0x200, self.base + 0xc000), (encoder, cb)] {
+            put64(at, value);
+        }
+        construct(E, cb, begin, end);
+        let table = TABLE.get().unwrap();
+        let id = table.slots[table.probe(cb).unwrap()].generation.load(Relaxed);
+        Cb { cb, begin, end, encoder, id }
+    }
+}
+
+impl Cb {
+    fn cursor(&self) -> u64 { u64::from(get32(self.cb + 16)) | u64::from(get32(self.cb + 20)) << 32 }
+    fn entry(&self) -> (u64, u32) { (self.begin, ((self.cursor() - self.begin) / 4) as u32) }
+    fn span(&self) -> Range<u64> { self.begin..self.cursor() }
+
+    fn key(&self) -> Construction { Construction { epoch: E, cb: self.cb, id: self.id, begin: self.begin, end: self.end } }
+
+    fn raw(&self, words: &[u32]) -> u64 {
+        let at = self.cursor();
+        for (i, &word) in words.iter().enumerate() { put32(at + i as u64 * 4, word); }
+        put64(self.cb + 16, at + words.len() as u64 * 4);
+        at
+    }
+
+    /// A packet the title wrote through an HLE function: written and emitted.
+    fn hle(&self, words: &[u32]) -> u64 {
+        let pin = begin_emit(E, self.cb);
+        let at = self.raw(words);
+        finish_emit(pin, E, self.cb, at, words);
+        at
+    }
+
+    fn draw(&self) -> u64 { self.raw(&DRAW) }
+    fn set(&self, word: u32) -> u64 { self.hle(&[pm4_hdr(op::SET_CONTEXT_REG, 2, false), 0x204, word]) }
+    fn op(&self, operation: u32) -> u64 { self.hle(&[pm4_hdr(op::NOP, 3, false), DS_MAGIC, pop::CONTEXT_STATE, operation]) }
+    fn clear_state(&self) -> u64 { self.hle(&[pm4_hdr(op::CLEAR_STATE, 1, false), 0]) }
+
+    fn block(&self, rig: &Rig) -> Block {
+        let table = rig.tables.get();
+        rig.tables.set(table + 0x80);
+        let packet = self.hle(&[pm4_hdr(op::LOAD_CONTEXT_REG_INDEX, 3, false), table as u32, (table >> 32) as u32, 0]);
+        put64(self.cb + 0x218, packet);
+        put64(self.cb + 0x220, table);
+        Block { packet, table, n: 0 }
+    }
+
+    /// The title appends a pair. A hooked pair fires the hook with the cached word first.
+    fn pair(&self, block: &mut Block, register: u32, word: u32, hooked: bool) {
+        if hooked {
+            put32(self.encoder + 0xfc, word);
+            put32(self.cb + 0x218 + 0x24, 16 - (block.n + 1));
+            put32(self.cb + 0x218 + 0x34, 16);
+            hook(E, crate::gpu::native_pass::clip::RESET, self.encoder);
+        }
+        put32(block.table + u64::from(block.n) * 8, register);
+        put32(block.table + u64::from(block.n) * 8 + 4, word);
+        put32(block.packet + 12, block.n + 1);
+        block.n += 1;
+    }
+
+    /// The setup block every recorded pass opens with: the six viewport pairs.
+    fn open(&self, rig: &Rig) -> Block {
+        let mut block = self.block(rig);
+        for i in 0..6 { self.pair(&mut block, 0x10f + i, 20 + i, false); }
+        block
+    }
+
+    fn jump(&self, child: &Cb, chain: bool) -> u64 {
+        let words = ((child.cursor() - child.begin) / 4) as u32;
+        self.hle(&[pm4_hdr(op::INDIRECT_BUFFER, 3, false), child.begin as u32, (child.begin >> 32) as u32,
+            words | u32::from(chain) << 20 | 1 << 23])
+    }
+}
+
+fn construction(cb: &Cb) -> dp::Construction {
+    dp::Construction { object: cb.cb, id: cb.id, stamp_generation: cb.id, route_generation: 3, producer: PRODUCER }
+}
+
+fn accepted(entry: u32) -> dp::Accepted { dp::Accepted { epoch: E, queue: GFX, submission: 1, entry } }
+
+fn slot(cb: u64) -> &'static Slot {
+    let table = TABLE.get().unwrap();
+    &table.slots[table.probe(cb).unwrap()]
+}
+
+fn words_at(from: u64, to: u64) -> Vec<u32> { (from..to).step_by(4).map(get32).collect() }
+
+fn lifetime_of(cb: &Cb, accepted: dp::Accepted, storage: usize) -> dp::Lifetime {
+    dp::Lifetime { construction: construction(cb), bounds: cb.begin..cb.end, cursor: cb.cursor(), accepted: cb.begin..cb.cursor(),
+        first_use: accepted, lifecycle: Box::new([dp::Lifecycle::Construct]), producer_history: Ok(()), storage }
+}
+
+fn capture(root: &Cb, table: u64) -> Arc<SpotPassCapture> {
+    let id = Identity { epoch: E, producer: PRODUCER, encoder: root.encoder, cb: root.cb, mapping: STREAM.mapping,
+        generation: Some(spot::Generation::Ordered(3)), bind_serial: 10 };
+    let pairs: [[u32; 2]; 6] = std::array::from_fn(|i| [0x10f + i as u32, 20 + i as u32]);
+    let slice = Arc::new(PairSlice { caller: 0x911f3c, source: 0x7000, block: root.begin, data_cb: 0x6000,
+        data_bounds: [table, table + 48, table], arena: table, table_at_append: table,
+        header_at_append: [pm4_hdr(op::LOAD_CONTEXT_REG_INDEX, 3, false), table as u32, (table >> 32) as u32, 6],
+        capacity: 6, remaining: 0, front_cursor: root.begin + 16, first_pair: 0, position: table, pairs: Box::new(pairs) });
+    let viewport = Arc::new(ViewportWrite { identity: id, words: pairs.map(|pair| pair[1]), slice });
+    Arc::new(SpotPassCapture {
+        identity: id, set: Some([0; 80]), bind: Default::default(), stencil_address: None, targets: None, depth: None,
+        colours: Default::default(), viewport: Some(ViewportBranch::Emitted(Some(viewport))),
+        clear: ClearCapture { fills: Vec::new(), outcome: Some(ClearOutcome::NoOp), ..Default::default() },
+        calls: Vec::new(), optional_drawer_taken: Some(false), raster: None, fade_return: Some(0xa130c1), refusals: Vec::new(),
+    })
+}
+
+struct Exec<'a> {
+    b: dp::Builder,
+    cbs: &'a [&'a Cb],
+    entry: u32,
+    chain: bool,
+    first_block: bool,
+}
+
+impl Exec<'_> {
+    fn run(&mut self, index: usize) {
+        let cb = self.cbs[index];
+        let construction = construction(cb);
+        let words = words_at(cb.begin, cb.cursor());
+        let mut draws = 0u32;
+        let mut i = 0;
+        while i < words.len() {
+            let header = words[i];
+            let len = if header == 0x8000_0000 { 1 } else { ((header >> 16) & 0x3fff) as usize + 2 };
+            let packet = &words[i..i + len];
+            let address = cb.begin + 4 * i as u64;
+            let at = self.b.fetch(address, packet, Some(dp::Emit { producer: PRODUCER, invocation: address, site: 0x100,
+                construction, destination: address, words: packet })).unwrap();
+            match (header >> 8) & 0xff {
+                op::LOAD_CONTEXT_REG_INDEX => {
+                    let table = u64::from(packet[1]) | u64::from(packet[2]) << 32;
+                    let count = packet[3];
+                    self.b.pair_window(at, dp::PairWindow { data_bounds: table..table + 8 * u64::from(count),
+                        opened_before_setup: false, scope: dp::PairScope::Pass, storage: 1, committed_count: count }).unwrap();
+                    for k in 0..count {
+                        let pair = [get32(table + 8 * u64::from(k)), get32(table + 8 * u64::from(k) + 4)];
+                        let receipt = (pair[0] == 0x204).then(|| dp::SetterReceipt { at, producer: PRODUCER, construction,
+                            encoder: cb.encoder, encoder_cb: cb.cb, invocation: 0x10_0000 + address + u64::from(k), site: 19,
+                            table: DATA, index: k, pair_address: table + 8 * u64::from(k), committed_pair: pair,
+                            count_address: address + 12, committed_count: k + 1, cached_address: cb.encoder + 0xfc,
+                            cached_word: pair[1] });
+                        self.b.pair(at, k, pair, receipt).unwrap();
+                    }
+                    if std::mem::take(&mut self.first_block) { self.b.bind_viewport().unwrap(); }
+                }
+                op::DRAW_INDEX_AUTO => {
+                    let key = DrawKey { packet: at.packet, sequence: 1, entry: self.entry, ordinal: draws, depth: at.depth,
+                        callers: at.callers };
+                    self.b.use_draw(at, key, 1, Ok(Vec::new())).unwrap();
+                    draws += 1;
+                }
+                op::INDIRECT_BUFFER => {
+                    let target = u64::from(packet[1]) | u64::from(packet[2]) << 32;
+                    let child = self.cbs.iter().position(|c| c.begin == target).unwrap();
+                    self.b.child(at, child).unwrap();
+                    self.run(child);
+                    self.b.child_end().unwrap();
+                    if self.chain { break; }
+                }
+                _ => {}
+            }
+            i += len;
+        }
+    }
+}
+
+/// The record of the pass over `cbs[0]`, its indirect buffers after it, executed as the title wrote them.
+fn build_with(rig: &Rig, cbs: &[&Cb], entry: u32, chain: bool, edit: impl FnOnce(&mut dp::Input)) -> Arc<dp::Record> {
+    let root = cbs[0];
+    let accepted = accepted(entry);
+    let first_table = rig.base + 0xc100;
+    let tables = words_at(first_table, rig.tables.get());
+    let mut protected = vec![Words::immutable(STREAM, root.begin, words_at(root.begin, root.cursor()).into()).unwrap(),
+        Words::immutable(DATA, first_table, tables.into()).unwrap()];
+    let mut lifetimes = vec![lifetime_of(root, accepted, 0)];
+    for (k, cb) in cbs.iter().enumerate().skip(1) {
+        let backing = Storage { allocation: 3 + k as u64, ..STREAM };
+        protected.push(Words::immutable(backing, cb.begin, words_at(cb.begin, cb.cursor()).into()).unwrap());
+        lifetimes.push(lifetime_of(cb, accepted, protected.len() - 1));
+    }
+    let mut input = dp::Input { accepted, lifetimes, protected, prior_writes: Ok(Vec::new()), handover: None,
+        root_window: root.begin..root.cursor(), root_draw_ordinal: 0, setup_cursor: root.begin };
+    edit(&mut input);
+    let capture = capture(root, u64::from(get32(root.begin + 4)) | u64::from(get32(root.begin + 8)) << 32);
+    let builder = dp::arm(true, || Ok(capture), || Ok(input)).unwrap().expect("hook gate on");
+    let mut exec = Exec { b: builder, cbs, entry, chain, first_block: true };
+    exec.run(0);
+    Arc::new(exec.b.finish().unwrap_or_else(|suffix| panic!("record refused: {suffix:?}")))
+}
+
+fn build(rig: &Rig, cbs: &[&Cb]) -> Arc<dp::Record> { build_with(rig, cbs, 0, false, |_| {}) }
+
+fn budgeted<T>(call: impl FnOnce() -> T) -> T {
+    let mut budget = Budget::new(E);
+    with_budget(&mut budget, call)
+}
+
+fn fold(entries: &[(u64, u32)]) -> Vec<Resolved> { apply_entries(1, &prepare(GFX, entries)) }
+
+fn cell(resolved: &[Resolved], ordinal: usize, span: Range<u64>) -> StampCell {
+    let cell = StampCell::default();
+    cell.set(walk_stamp(&resolved[ordinal], &span, reach::pin()));
+    cell
+}
+
+fn row(name: &str) -> Option<u64> {
+    let mut out = String::new();
+    render(&mut out, "K2", Some(6), E, 1);
+    out.split_whitespace().find_map(|word| word.strip_prefix(name)?.strip_prefix('=')?.parse().ok())
+}
+
+/// The title's pass: setup block, one clip word, one draw.
+fn simple(rig: &Rig, k: u64, word: u32) -> (Cb, u64) {
+    let cb = rig.cb(k);
+    cb.open(rig);
+    cb.set(word);
+    let draw = cb.draw();
+    (cb, draw)
+}
+
+fn at(cb: &Cb, draw: u64) -> Result<u8, StampRefusal> {
+    cell(&fold(&[cb.entry()]), 0, cb.span()).at(draw)
+}
+
+#[test]
+fn rec_end_to_end_credits_the_recorded_clip() {
+    if !in_hooks_process("rec_end_to_end_credits_the_recorded_clip") { return; }
+    rig(|rig| {
+        let (cb, draw) = simple(rig, 0, CLOSED);
+        publish_pass(build(rig, &[&cb])).unwrap();
+        assert_eq!(at(&cb, draw), Ok(1));
+    });
+}
+
+#[test]
+fn rec_lifetime_binds_the_recorded_construction() {
+    if !in_hooks_process("rec_lifetime_binds_the_recorded_construction") { return; }
+    rig(|rig| {
+        let (cb, _) = simple(rig, 0, CLOSED);
+        let record = build(rig, &[&cb]);
+        let span = cb.span();
+        assert_eq!(budgeted(|| lifetime(Some(&record), cb.key(), &span, None)), Ok(0));
+        // A repeat names another acceptance than the first use.
+        let repeat = Occurrence { id: OccurrenceId { submission: 2, entry: 0 }, predecessor: None };
+        assert_eq!(budgeted(|| lifetime(Some(&record), cb.key(), &span, Some(repeat))), Err(StampRefusal::Resubmitted));
+        // A replaced backing or another generation is not this lifetime.
+        let moved = Construction { end: cb.end + 4, ..cb.key() };
+        assert_eq!(budgeted(|| lifetime(Some(&record), moved, &span, None)), Err(StampRefusal::Grown));
+        let other = Construction { id: cb.id + 1000, ..cb.key() };
+        assert_eq!(budgeted(|| lifetime(Some(&record), other, &span, None)), Err(StampRefusal::UnmappedEntry));
+        // Grow, reset and retire events in the recorded history replace the generation.
+        let grown = build_with(rig, &[&cb], 0, false, |input| {
+            input.lifetimes[0].lifecycle = Box::new([dp::Lifecycle::Construct, dp::Lifecycle::Grow]);
+        });
+        assert_eq!(budgeted(|| lifetime(Some(&grown), cb.key(), &span, None)), Err(StampRefusal::Grown));
+        // A later construction of the same buffer replaces the generation after the record was published.
+        publish_pass(record).unwrap();
+        publish_lifecycle(E, cb.cb, cb.id + 1, cb.begin..cb.end);
+        assert!(matches!(budgeted(|| find_pass(cb.key())), Found::Refused(StampRefusal::Grown)));
+    });
+}
+
+#[test]
+fn rec_title_primary_is_the_recorded_producer() {
+    if !in_hooks_process("rec_title_primary_is_the_recorded_producer") { return; }
+    rig(|rig| {
+        let (cb, _) = simple(rig, 0, CLOSED);
+        let record = build(rig, &[&cb]);
+        assert_eq!(title_primary(Some(&record), cb.key()), Some(Producer(PRODUCER)));
+        let other = Construction { id: cb.id + 1000, ..cb.key() };
+        assert_eq!(title_primary(Some(&record), other), None);
+    });
+}
+
+#[test]
+fn rec_title_emit_matches_the_executed_packet_once() {
+    if !in_hooks_process("rec_title_emit_matches_the_executed_packet_once") { return; }
+    rig(|rig| {
+        let (cb, _) = simple(rig, 0, CLOSED);
+        let record = build(rig, &[&cb]);
+        let set = cb.begin + 16;
+        let words = [pm4_hdr(op::SET_CONTEXT_REG, 2, false), 0x204, CLOSED];
+        let region = budgeted(|| RegionIndex::new(&record, 0, Site::root(None, cb.id))).unwrap();
+        let store = Store { producer: Producer(PRODUCER), invocation: set };
+        assert_eq!(title_emit(Some(&region), set, &words), Some(store));
+        // Other words at the same position, or a position the pass never executed, have no author.
+        assert_eq!(title_emit(Some(&region), set, &[words[0], 0x204, 0]), None);
+        assert_eq!(title_emit(Some(&region), set + 4, &words), None);
+        assert_eq!(title_emit(None, set, &words), None);
+    });
+}
+
+#[test]
+fn rec_hooks_settle_against_the_setter_receipts() {
+    if !in_hooks_process("rec_hooks_settle_against_the_setter_receipts") { return; }
+    rig(|rig| {
+        let cb = rig.cb(0);
+        let mut block = cb.open(rig);
+        cb.pair(&mut block, 0x204, CLOSED, true);
+        let draw = cb.draw();
+        let record = build(rig, &[&cb]);
+        let generation = super::record(slot(cb.cb), E).unwrap();
+        // The hook only captures. The completion is proven from the record at the fold.
+        assert_eq!(generation.journal.lock().captures.len(), 1);
+        assert!(generation.journal.lock().pairs.is_empty());
+        let capture = generation.journal.lock().captures[0];
+        let store = Store { producer: Producer(PRODUCER), invocation: 0x10_0000 + cb.begin + 6 };
+        assert_eq!(title_hook(Some(&record), cb.key(), &capture), Ok(store));
+        assert_eq!(title_hook(None, cb.key(), &capture), Err(StampRefusal::SharedWriter));
+        let elsewhere = Capture { hook: HookReceipt { pair: 3, ..capture.hook }, ..capture };
+        assert_eq!(title_hook(Some(&record), cb.key(), &elsewhere), Err(StampRefusal::SharedWriter));
+        let cached = Capture { hook: HookReceipt { word: 0, ..capture.hook }, ..capture };
+        assert_eq!(title_hook(Some(&record), cb.key(), &cached), Err(StampRefusal::CachedWordDiffers));
+        publish_pass(record).unwrap();
+        assert_eq!(at(&cb, draw), Ok(1));
+    });
+}
+
+#[test]
+fn rec_lease_covers_the_executed_storage() {
+    if !in_hooks_process("rec_lease_covers_the_executed_storage") { return; }
+    rig(|rig| {
+        let cb = rig.cb(0);
+        let mut block = cb.open(rig);
+        cb.pair(&mut block, 0x204, CLOSED, true);
+        let set = cb.set(CLOSED);
+        cb.draw();
+        let record = build(rig, &[&cb]);
+        let site = Site::root(None, cb.id);
+        let region = budgeted(|| RegionIndex::new(&record, 0, site)).unwrap();
+        let lease = construction_lease(cb.key(), Some(&region), &cb.span()).expect("a lease from the record");
+        assert!(consumption_ready(site, &*lease));
+        assert!(lease.validate().is_ok());
+        let store = Store { producer: Producer(PRODUCER), invocation: set };
+        assert!(lease.attributed(store, set, 3));
+        assert!(!lease.attributed(Store { invocation: 1, ..store }, set, 3));
+        assert!(!lease.attributed(Store { producer: Producer(PRODUCER + 1), ..store }, set, 3));
+        assert_eq!(lease.pair_window(block.packet, block.table, 7), Some(block.table..block.table + 56));
+        assert_eq!(lease.pair_window(block.packet, block.table + 8, 7), None);
+        let setter = Store { producer: Producer(PRODUCER), invocation: 0x10_0000 + cb.begin + 6 };
+        assert!(lease.count_commit(block.packet + 12, 7, Some(setter)));
+        assert!(!lease.count_commit(block.packet + 12, 6, Some(setter)));
+        assert!(construction_lease(cb.key(), None, &cb.span()).is_none());
+        // Words before the executed window are not covered.
+        let wide = cb.begin - 4..cb.cursor();
+        assert!(construction_lease(cb.key(), Some(&region), &wide).is_none());
+    });
+}
+
+#[test]
+fn rec_sealed_child_binds_the_executed_edge() {
+    if !in_hooks_process("rec_sealed_child_binds_the_executed_edge") { return; }
+    rig(|rig| {
+        let child = rig.cb(1);
+        child.set(CLOSED);
+        child.draw();
+        let (parent, _) = simple(rig, 0, 0);
+        let call = parent.jump(&child, false);
+        let record = build(rig, &[&parent, &child]);
+        let site = Site::root(None, parent.id).child(call).unwrap();
+        let found = budgeted(|| sealed_child(Some(&record), site, &child.span())).expect("the executed call's sealed child");
+        assert_eq!((found.key.cb, found.key.id), (child.cb, child.id));
+        // Another call site, another extent or no record binds nothing.
+        let elsewhere = Site::root(None, parent.id).child(call + 4).unwrap();
+        assert!(budgeted(|| sealed_child(Some(&record), elsewhere, &child.span())).is_none());
+        assert!(budgeted(|| sealed_child(Some(&record), site, &(child.begin..child.cursor() - 4))).is_none());
+        assert!(budgeted(|| sealed_child(None, site, &child.span())).is_none());
+    });
+}
+
+#[test]
+fn rec_child_credit_comes_from_the_recorded_edge() {
+    if !in_hooks_process("rec_child_credit_comes_from_the_recorded_edge") { return; }
+    rig(|rig| {
+        let child = rig.cb(1);
+        child.set(CLOSED);
+        let (parent, _) = simple(rig, 0, 0);
+        parent.jump(&child, false);
+        let draw = parent.draw();
+        publish_pass(build(rig, &[&parent, &child])).unwrap();
+        assert_eq!(at(&parent, draw), Ok(1));
+        assert_eq!(row("sw_child_sealed"), Some(1));
+    });
+}
+
+#[test]
+fn rec_fold_latches_the_governing_word_at_each_draw() {
+    if !in_hooks_process("rec_fold_latches_the_governing_word_at_each_draw") { return; }
+    rig(|rig| {
+        // One pass: set, push, clear, restore. Each draw takes the last governing game value.
+        let cb = rig.cb(0);
+        cb.open(rig);
+        cb.set(CLOSED);
+        let first = cb.draw();
+        cb.op(1);
+        cb.clear_state();
+        let cleared = cb.draw();
+        cb.op(2);
+        let restored = cb.draw();
+        let record = build(rig, &[&cb]);
+        let site = Site::root(None, cb.id);
+        let mut local = Latched::new();
+        local.apply(&Effect::Set(CLOSED, Origin::Packet(0))).unwrap();
+        assert_eq!(budgeted(|| latch(&record, 0, site, first, 0, &local)), Ok(None));
+        let mut state = Latched::new();
+        state.apply(&Effect::Clear).unwrap();
+        assert_eq!(budgeted(|| latch(&record, 0, site, cleared, 1, &state)), Ok(None));
+        let mut wrong = Latched::new();
+        wrong.apply(&Effect::Set(0, Origin::Packet(0))).unwrap();
+        assert_eq!(budgeted(|| latch(&record, 0, site, restored, 2, &wrong)), Err(StampRefusal::StreamChanged));
+        publish_pass(record).unwrap();
+        let resolved = fold(&[cb.entry()]);
+        let cell = cell(&resolved, 0, cb.span());
+        assert_eq!(cell.at(first), Ok(1));
+        assert_eq!(cell.at(cleared), Err(StampRefusal::Default));
+        assert_eq!(cell.at(restored), Ok(1));
+    });
+}
+
+#[test]
+fn rec_fold_without_a_governing_word_is_unseeded() {
+    if !in_hooks_process("rec_fold_without_a_governing_word_is_unseeded") { return; }
+    rig(|rig| {
+        let cb = rig.cb(0);
+        cb.open(rig);
+        let draw = cb.draw();
+        let record = build(rig, &[&cb]);
+        let site = Site::root(None, cb.id);
+        assert_eq!(budgeted(|| latch(&record, 0, site, draw, 0, &Latched::new())), Ok(Some(StampRefusal::Unseeded)));
+        publish_pass(record).unwrap();
+        assert_eq!(at(&cb, draw), Err(StampRefusal::Unseeded));
+    });
+}
+
+#[test]
+fn rec_refused_pass_keeps_its_named_refusal() {
+    if !in_hooks_process("rec_refused_pass_keeps_its_named_refusal") { return; }
+    rig(|rig| {
+        assert!(matches!(from_record(dp::Refusal::Budget), StampRefusal::SwSubmitBudget));
+        for (k, (reason, expected)) in [
+            (dp::Refusal::Secondary, StampRefusal::SwSecondaryClipWrite),
+            (dp::Refusal::Grown, StampRefusal::Grown),
+        ].into_iter().enumerate() {
+            // One construction per reason: a second fold of one construction is a resubmission.
+            let (cb, draw) = simple(rig, k as u64, CLOSED);
+            let suffix = dp::RefusedSuffix { from: 0, reason, writes: dp::Refusal::WritesUnknown };
+            retire_pass(accepted(0));
+            publish_refused(construction(&cb), accepted(0), suffix).unwrap();
+            assert_eq!(at(&cb, draw), Err(expected), "{reason:?}");
+        }
+        assert_eq!(row("sw_secondary_clip_write"), Some(1));
+    });
+}
+
+#[test]
+fn rec_passes_are_keyed_by_construction() {
+    if !in_hooks_process("rec_passes_are_keyed_by_construction") { return; }
+    rig(|rig| {
+        let (a, draw_a) = simple(rig, 0, CLOSED);
+        let (b, draw_b) = simple(rig, 1, CLOSED);
+        let (c, draw_c) = simple(rig, 2, CLOSED);
+        publish_pass(build_with(rig, &[&a], 0, false, |_| {})).unwrap();
+        publish_pass(build_with(rig, &[&b], 1, false, |_| {})).unwrap();
+        // Two jobs interleave and each is found by its own construction.
+        assert!(matches!(budgeted(|| find_pass(a.key())), Found::Record(record) if record.accepted() == accepted(0)));
+        assert!(matches!(budgeted(|| find_pass(b.key())), Found::Record(record) if record.accepted() == accepted(1)));
+        // A pass that was already running when the capture armed has no record: it stays old.
+        assert!(matches!(budgeted(|| find_pass(c.key())), Found::Absent));
+        let resolved = fold(&[a.entry(), b.entry(), c.entry()]);
+        assert_eq!(cell(&resolved, 0, a.span()).at(draw_a), Ok(1));
+        assert_eq!(cell(&resolved, 1, b.span()).at(draw_b), Ok(1));
+        assert!(cell(&resolved, 2, c.span()).at(draw_c).is_err());
+        // The same acceptance twice, or two records for one construction, is ambiguous.
+        assert_eq!(publish_pass(build_with(rig, &[&a], 0, false, |_| {})), Err(StampRefusal::UnmappedEntry));
+        publish_pass(build_with(rig, &[&a], 5, false, |_| {})).unwrap();
+        assert!(matches!(budgeted(|| find_pass(a.key())), Found::Ambiguous));
+    });
+}
+
+#[test]
+fn rec_unarmed_record_refuses_every_check() {
+    if !in_hooks_process("rec_unarmed_record_refuses_every_check") { return; }
+    rig(|rig| {
+        let child = rig.cb(1);
+        child.set(CLOSED);
+        let cb = rig.cb(0);
+        let mut block = cb.open(rig);
+        cb.set(CLOSED);
+        cb.pair(&mut block, 0x204, CLOSED, true);
+        let call = cb.jump(&child, false);
+        let draw = cb.draw();
+        let site = Site::root(None, cb.id);
+        let span = cb.span();
+        // Each check, with nothing published for this pass.
+        assert!(matches!(budgeted(|| find_pass(cb.key())), Found::Absent));
+        assert_eq!(budgeted(|| lifetime(None, cb.key(), &span, None)), Err(StampRefusal::UnmappedEntry));
+        assert_eq!(title_primary(None, cb.key()), None);
+        assert_eq!(title_emit(None, cb.begin + 16, &[0]), None);
+        let capture = Capture { encoder: cb.encoder, hook: HookReceipt { block: block.packet, pairs: block.table, pair: 6,
+            word: CLOSED, data_cb: 0, data_begin: 0, data_end: 0, used: false } };
+        assert_eq!(title_hook(None, cb.key(), &capture), Err(StampRefusal::SharedWriter));
+        assert!(construction_lease(cb.key(), None, &span).is_none());
+        assert!(sealed_child(None, site.child(call).unwrap(), &child.span()).is_none());
+        // The fold refuses by the name of the first check it reaches, and never credits a draw it cannot latch.
+        assert_eq!(at(&cb, draw), Err(StampRefusal::SharedWriter));
+        let only_pairs = rig.cb(2);
+        only_pairs.open(rig);
+        let draw = only_pairs.draw();
+        assert_eq!(at(&only_pairs, draw), Err(StampRefusal::SharedWriter));
+        let only_draw = rig.cb(3);
+        let draw = only_draw.draw();
+        assert_eq!(at(&only_draw, draw), Err(StampRefusal::StreamChanged));
+    });
+}
+
+#[test]
+fn rec_stamp_off_does_no_record_work() {
+    if !in_hooks_process("rec_stamp_off_does_no_record_work") { return; }
+    rig(|rig| {
+        let (cb, _) = simple(rig, 0, CLOSED);
+        let record = build(rig, &[&cb]);
+        let capacity = PASS_LIST.lock().capacity();
+        stop();
+        WORK.set([0; 6]);
+        let counts = COUNT.each_ref().map(|count| count.load(Relaxed));
+        assert_eq!(publish_pass(Arc::clone(&record)), Err(StampRefusal::Unapplied));
+        assert_eq!(publish_refused(construction(&cb), accepted(0), dp::RefusedSuffix { from: 0, reason: dp::Refusal::Budget,
+            writes: dp::Refusal::WritesUnknown }), Err(StampRefusal::Unapplied));
+        publish_lifecycle(0, cb.cb, 1, cb.begin..cb.end);
+        retire_pass(accepted(0));
+        assert!(matches!(find_pass(cb.key()), Found::Absent));
+        let prepared = prepare(GFX, &[cb.entry()]);
+        apply(1, &prepared, &Default::default());
+        assert_eq!(WORK.get(), [0; 6]);
+        assert_eq!(PASS_LIST.lock().capacity(), capacity);
+        assert_eq!(PASS_COUNT.load(Relaxed), 0);
+        assert_eq!(COUNT.each_ref().map(|count| count.load(Relaxed)), counts);
+    });
+}

@@ -613,7 +613,10 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, si
         lane_7b |= CLIP_CHECK;
         if !ok { lane_7b |= CLIP_BAD_IMAGE; }
         if clip_hooks { lane_7b |= CLIP_HOOKS; }
-        if clip_hooks && clip::stamp::epoch() == epoch { lane_7b |= CLIP_STAMP; }
+        if clip_hooks && clip::stamp::epoch() == epoch {
+            if c2w { keymap::arm_window(epoch); }
+            lane_7b |= CLIP_STAMP;
+        }
     }
     if let Some(ok) = viewport_image {
         pool.viewport_binds.reset();
@@ -656,6 +659,7 @@ pub(super) fn stop() {
     super::span::GATE.fetch_and(!super::span::PACKET_WALKS, Release);
     if settings & RRES_W != 0 { pool.stop_w_parts(active); }
     if settings & C2W_SEALS != 0 { c2w::stop_seals(active); }
+    if settings & (CLIP_STAMP | C2W) == CLIP_STAMP | C2W { keymap::stop_window(active); }
     for (index, producer) in pool.producers.iter().enumerate() {
         if let Some(mut guard) = producer.claim() && let Some(id) = guard.state().open.take() {
             pool.release(id);
@@ -4167,8 +4171,6 @@ fn try_match(pool: &Pool, id: usize, walk: &Walk, batch: &mut PendingBatch,
         c2w::seal_candidate(score.as_deref(), id, |need| c2w::seal_need(need, access.view()));
         if let Some(words) = packets { c2w::seal_packets(score.as_deref(), id, walk, words); }
     }
-    // 7B ordered apply will join this seal via its DrawKeyParts API. Reserve
-    // each execution before exposing its entry to predecessor lookups.
     let route = if overlaps { SealRoute::Overlap } else { route };
     if route != SealRoute::Normal {
         unsafe { (*pool.slots[id].sealed.get()).assume_init_mut().route = route; }
@@ -4811,8 +4813,8 @@ pub(in crate::gpu) fn begin_keymap_old(at: u64, indexed_indirect: bool) -> Optio
 }
 
 fn keymap_old_ticket(_at: u64, _epoch: u64) -> Option<keymap::IssueTicket<KeyMapRecord>> {
-    // 7B's ordered-apply DrawKeyParts API will provide the exact reservation
-    // here. The local draw_key() tuple cannot identify an execution.
+    // A recording needs the canonical key from ordered apply. The local
+    // draw_key() tuple cannot prove its submission, entry, or caller path.
     None
 }
 

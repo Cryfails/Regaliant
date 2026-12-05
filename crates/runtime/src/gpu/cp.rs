@@ -10858,9 +10858,9 @@ impl Cp {
             op::SET_UCONFIG_REG | op::SET_UCONFIG_REG_INDEX => self.set_range::<false>(Space::Uc, p(0) & 0xFFFF, n, p),
             op::SET_CONFIG_REG => self.note("SET_CONFIG_REG ignored"),
             op::SET_SH_REG_OFFSET => self.note("SET_SH_REG_OFFSET ignored"),
-            op::LOAD_CONTEXT_REG_INDEX => self.load_pairs::<STREAMOUT>(Space::Ctx, addr64(p(0), p(1)), p(2)),
-            op::LOAD_SH_REG_INDEX => self.load_pairs::<false>(Space::Sh, addr64(p(0), p(1)), p(2)),
-            op::LOAD_UCONFIG_REG => self.load_pairs::<false>(Space::Uc, addr64(p(0), p(1)), p(2)),
+            op::LOAD_CONTEXT_REG_INDEX => { let copy = self.whole_pairs(at, addr64(p(0), p(1)), p(2)); self.load_pairs::<STREAMOUT>(Space::Ctx, addr64(p(0), p(1)), p(2), copy.as_deref()) }
+            op::LOAD_SH_REG_INDEX => { let copy = self.whole_pairs(at, addr64(p(0), p(1)), p(2)); self.load_pairs::<false>(Space::Sh, addr64(p(0), p(1)), p(2), copy.as_deref()) }
+            op::LOAD_UCONFIG_REG => { let copy = self.whole_pairs(at, addr64(p(0), p(1)), p(2)); self.load_pairs::<false>(Space::Uc, addr64(p(0), p(1)), p(2), copy.as_deref()) }
             op::CLEAR_STATE => self.clear_context(),
             op::CONTEXT_CONTROL => {}
             op::PFP_SYNC_ME => obs::execution::note_disposition(obs::code::kind::SIDE_EFFECT, obs::code::disposition::NO_OP),
@@ -11461,7 +11461,17 @@ impl Cp {
     }
 
     /// Our indirect register packets: memory holds `n` {offset, value} pairs.
-    fn load_pairs<const STREAMOUT: bool>(&mut self, space: Space, a: u64, n: u32) {
+    /// A register-pair load inside an open whole pass (F1): the pass's copy of the table, after one live re-read equal to
+    /// it. None (no pass open, no copy for this packet, or the table changed: the pass is vetoed): load from memory.
+    #[inline]
+    fn whole_pairs(&mut self, at: u64, a: u64, n: u32) -> Option<Vec<u32>> {
+        if !self.whole.open() { return None; }
+        let read = |a: u64| valid(a, 4).then(|| unsafe { rd32(a) });
+        self.whole.pair_load(at, a, n, &read)
+    }
+
+    /// `copy`: the register words (offset, value per pair) a whole pass copied at its bind, in place of the live table.
+    fn load_pairs<const STREAMOUT: bool>(&mut self, space: Space, a: u64, n: u32, copy: Option<&[u32]>) {
         if n == 0 {
             return;
         }
@@ -11476,9 +11486,13 @@ impl Cp {
         if super::flipw::on() {
             super::flipw::read(super::flipw::K_REGS, a, 8 * n as u64, false, None);
         }
+        let pair = |i: u64| match copy {
+            Some(words) => (words[2 * i as usize], words[2 * i as usize + 1]),
+            None => unsafe { (rd32(a + 8 * i), rd32(a + 8 * i + 4)) },
+        };
         let Some(census) = self.setter_packet(space) else {
             for i in 0..n as u64 {
-                let (o, v) = unsafe { (rd32(a + 8 * i), rd32(a + 8 * i + 4)) };
+                let (o, v) = pair(i);
                 let register = o & 0xFFFF;
                 self.set_reg(space, register, v);
                 if STREAMOUT { super::native_pass::setters::streamout_write(space, register, None); }
@@ -11486,7 +11500,7 @@ impl Cp {
             return;
         };
         for i in 0..n as u64 {
-            let (o, v) = unsafe { (rd32(a + 8 * i), rd32(a + 8 * i + 4)) };
+            let (o, v) = pair(i);
             let register = o & 0xFFFF;
             census.write(space, register, v);
             self.set_reg(space, register, v);
@@ -11496,7 +11510,7 @@ impl Cp {
 
     #[cfg(test)]
     pub(in crate::gpu) fn load_context_pairs_fixture(&mut self, address: u64) {
-        self.load_pairs::<false>(Space::Ctx, address, 1);
+        self.load_pairs::<false>(Space::Ctx, address, 1, None);
     }
 
     fn stamp_writer(at: u64, opcode: u32) {

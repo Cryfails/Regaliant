@@ -1280,6 +1280,7 @@ mod tests {
             oldest: None,
             early_done: AtomicBool::new(false),
             inside_done: Default::default(),
+            ue: None,
         });
         (cell, Draw { at, end, ..draw() })
     }

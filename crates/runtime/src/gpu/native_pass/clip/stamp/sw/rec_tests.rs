@@ -17,6 +17,12 @@ const STREAM: Storage = Storage { allocation: 1, generation: 9, mapping: 4, vers
 const DATA: Storage = Storage { allocation: 2, ..STREAM };
 const DRAW: [u32; 3] = [pm4_hdr(op::DRAW_INDEX_AUTO, 2, false), 3, 2];
 
+thread_local! {
+    static VETO_FIRST: Cell<bool> = const { Cell::new(false) };
+    /// Added to the invocation the record's emits carry, so the record disagrees with the title's journal.
+    static SKEW: Cell<u64> = const { Cell::new(0) };
+}
+
 fn put32(at: u64, value: u32) { unsafe { (at as *mut u32).write_unaligned(value) } }
 fn put64(at: u64, value: u64) { unsafe { (at as *mut u64).write_unaligned(value) } }
 fn get32(at: u64) -> u32 { unsafe { (at as *const u32).read_unaligned() } }
@@ -48,11 +54,18 @@ fn rig(test: impl FnOnce(&Rig)) {
                 set_test_seeds(&[]);
                 legacy_fixture(false);
                 fixture::occurrence(false);
+                ue::submit::edge_seam(false);
+                fixture::SUBMISSION.set(1);
+                title_job(None);
+                SKEW.set(0);
             }
         }
         let _reset = Reset;
         legacy_fixture(false);
         fixture::occurrence(true);
+        ue::submit::edge_seam(true);
+        // The title's job: the game fiber generation every command buffer of this rig is built by.
+        title_job(Some(PRODUCER));
         set_test_seeds(&[]);
         let data = base + 0xc000;
         put64(data, base + 0xc100);
@@ -72,6 +85,8 @@ struct Cb {
     end: u64,
     encoder: u64,
     id: u64,
+    /// The fiber generation of the job that built this command buffer (0: none).
+    job: u64,
 }
 
 struct Block {
@@ -92,7 +107,7 @@ impl Rig {
         construct(E, cb, begin, end);
         let table = TABLE.get().unwrap();
         let id = table.slots[table.probe(cb).unwrap()].generation.load(Relaxed);
-        Cb { cb, begin, end, encoder, id }
+        Cb { cb, begin, end, encoder, id, job: TITLE_JOB.get().unwrap_or(0) }
     }
 }
 
@@ -118,7 +133,7 @@ impl Cb {
         at
     }
 
-    fn draw(&self) -> u64 { self.raw(&DRAW) }
+    fn draw(&self) -> u64 { self.hle(&DRAW) }
     fn set(&self, word: u32) -> u64 { self.hle(&[pm4_hdr(op::SET_CONTEXT_REG, 2, false), 0x204, word]) }
     fn op(&self, operation: u32) -> u64 { self.hle(&[pm4_hdr(op::NOP, 3, false), DS_MAGIC, pop::CONTEXT_STATE, operation]) }
     fn clear_state(&self) -> u64 { self.hle(&[pm4_hdr(op::CLEAR_STATE, 1, false), 0]) }
@@ -132,17 +147,19 @@ impl Cb {
         Block { packet, table, n: 0 }
     }
 
-    /// The title appends a pair. A hooked pair fires the hook with the cached word first.
+    /// The title appends a pair: the helper stores the pair and the count (the title's patch writer journals it),
+    /// and the hook site is its return address, so a hooked pair fires the hook after both stores.
     fn pair(&self, block: &mut Block, register: u32, word: u32, hooked: bool) {
+        put32(block.table + u64::from(block.n) * 8, register);
+        put32(block.table + u64::from(block.n) * 8 + 4, word);
+        put32(block.packet + 12, block.n + 1);
+        patch_header(E, block.packet, PatchField::Count, [block.n + 1, 0]);
         if hooked {
             put32(self.encoder + 0xfc, word);
             put32(self.cb + 0x218 + 0x24, 16 - (block.n + 1));
             put32(self.cb + 0x218 + 0x34, 16);
             hook(E, crate::gpu::native_pass::clip::RESET, self.encoder);
         }
-        put32(block.table + u64::from(block.n) * 8, register);
-        put32(block.table + u64::from(block.n) * 8 + 4, word);
-        put32(block.packet + 12, block.n + 1);
         block.n += 1;
     }
 
@@ -161,10 +178,10 @@ impl Cb {
 }
 
 fn construction(cb: &Cb) -> dp::Construction {
-    dp::Construction { object: cb.cb, id: cb.id, stamp_generation: cb.id, route_generation: 3, producer: PRODUCER }
+    dp::Construction { object: cb.cb, id: cb.id, stamp_generation: cb.id, route_generation: 3, producer: cb.job }
 }
 
-fn accepted(entry: u32) -> dp::Accepted { dp::Accepted { epoch: E, queue: GFX, submission: 1, entry } }
+fn accepted(entry: u32) -> dp::Accepted { dp::Accepted { epoch: E, queue: GFX, submission: fixture::SUBMISSION.get(), entry } }
 
 fn slot(cb: u64) -> &'static Slot {
     let table = TABLE.get().unwrap();
@@ -173,13 +190,27 @@ fn slot(cb: u64) -> &'static Slot {
 
 fn words_at(from: u64, to: u64) -> Vec<u32> { (from..to).step_by(4).map(get32).collect() }
 
+/// The author the title's own journal gives the packet of `len` words at `address`.
+fn store_at(cb: &Cb, address: u64, len: usize) -> Store {
+    let receipt = emit_receipt(E, cb.cb, cb.id, address, &words_at(address, address + 4 * len as u64)).unwrap();
+    Store { producer: Producer(receipt.producer), invocation: receipt.invocation }
+}
+
+/// The author the title's journal gives the completed hook of pair `index` of `block`.
+fn hook_store(cb: &Cb, block: &Block, index: u32) -> Store {
+    let facts = setter_receipt(E, cb.cb, cb.id, block.packet, index).unwrap();
+    Store { producer: Producer(facts.producer), invocation: facts.invocation }
+}
+
+fn pair_of(cb: &Cb, index: usize) -> Pair { super::record(slot(cb.cb), E).unwrap().journal.lock().pairs[index] }
+
 fn lifetime_of(cb: &Cb, accepted: dp::Accepted, storage: usize) -> dp::Lifetime {
     dp::Lifetime { construction: construction(cb), bounds: cb.begin..cb.end, cursor: cb.cursor(), accepted: cb.begin..cb.cursor(),
         first_use: accepted, lifecycle: Box::new([dp::Lifecycle::Construct]), producer_history: Ok(()), storage }
 }
 
 fn capture(root: &Cb, table: u64) -> Arc<SpotPassCapture> {
-    let id = Identity { epoch: E, producer: PRODUCER, encoder: root.encoder, cb: root.cb, mapping: STREAM.mapping,
+    let id = Identity { epoch: E, producer: root.job, encoder: root.encoder, cb: root.cb, mapping: STREAM.mapping,
         generation: Some(spot::Generation::Ordered(3)), bind_serial: 10 };
     let pairs: [[u32; 2]; 6] = std::array::from_fn(|i| [0x10f + i as u32, 20 + i as u32]);
     let slice = Arc::new(PairSlice { caller: 0x911f3c, source: 0x7000, block: root.begin, data_cb: 0x6000,
@@ -215,8 +246,12 @@ impl Exec<'_> {
             let len = if header == 0x8000_0000 { 1 } else { ((header >> 16) & 0x3fff) as usize + 2 };
             let packet = &words[i..i + len];
             let address = cb.begin + 4 * i as u64;
-            let at = self.b.fetch(address, packet, Some(dp::Emit { producer: PRODUCER, invocation: address, site: 0x100,
-                construction, destination: address, words: packet })).unwrap();
+            // The record's author facts are the title's own journal, through the feed's two receipts.
+            let owned = emit_receipt(E, cb.cb, cb.id, address, packet)
+                .unwrap_or_else(|reason| panic!("emit receipt at {address:#x}: {reason:?}"));
+            let mut emit = owned.emit(construction);
+            emit.invocation += SKEW.get();
+            let at = self.b.fetch(address, packet, Some(emit)).unwrap();
             match (header >> 8) & 0xff {
                 op::LOAD_CONTEXT_REG_INDEX => {
                     let table = u64::from(packet[1]) | u64::from(packet[2]) << 32;
@@ -225,19 +260,24 @@ impl Exec<'_> {
                         opened_before_setup: false, scope: dp::PairScope::Pass, storage: 1, committed_count: count }).unwrap();
                     for k in 0..count {
                         let pair = [get32(table + 8 * u64::from(k)), get32(table + 8 * u64::from(k) + 4)];
-                        let receipt = (pair[0] == 0x204).then(|| dp::SetterReceipt { at, producer: PRODUCER, construction,
-                            encoder: cb.encoder, encoder_cb: cb.cb, invocation: 0x10_0000 + address + u64::from(k), site: 19,
-                            table: DATA, index: k, pair_address: table + 8 * u64::from(k), committed_pair: pair,
-                            count_address: address + 12, committed_count: k + 1, cached_address: cb.encoder + 0xfc,
-                            cached_word: pair[1] });
+                        let receipt = (pair[0] == 0x204).then(|| {
+                            let facts = setter_receipt(E, cb.cb, cb.id, address, k).expect("a completed hook");
+                            dp::SetterReceipt { at, producer: facts.producer, construction, encoder: facts.encoder,
+                                encoder_cb: facts.encoder_cb, invocation: facts.invocation, site: facts.site, table: DATA,
+                                index: k, pair_address: facts.pair_address, committed_pair: facts.committed_pair,
+                                count_address: facts.count_address, committed_count: facts.committed_count,
+                                cached_address: facts.cached_address, cached_word: facts.cached_word }
+                        });
                         self.b.pair(at, k, pair, receipt).unwrap();
                     }
                     if std::mem::take(&mut self.first_block) { self.b.bind_viewport().unwrap(); }
                 }
                 op::DRAW_INDEX_AUTO => {
-                    let key = DrawKey { packet: at.packet, sequence: 1, entry: self.entry, ordinal: draws, depth: at.depth,
+                    let key = DrawKey { packet: at.packet, sequence: fixture::SUBMISSION.get(), entry: self.entry, ordinal: draws, depth: at.depth,
                         callers: at.callers };
-                    self.b.use_draw(at, key, 1, Ok(Vec::new())).unwrap();
+                    // A test can have the first draw's own writes refused: every later draw then carries that veto.
+                    let writes = if draws == 0 && VETO_FIRST.get() { Err(dp::Refusal::ShaderWrites) } else { Ok(Vec::new()) };
+                    self.b.use_draw(at, key, 1, writes).unwrap();
                     draws += 1;
                 }
                 op::INDIRECT_BUFFER => {
@@ -357,9 +397,13 @@ fn rec_title_primary_is_the_recorded_producer() {
     rig(|rig| {
         let (cb, _) = simple(rig, 0, CLOSED);
         let record = build(rig, &[&cb]);
-        assert_eq!(title_primary(Some(&record), cb.key()), Some(Producer(PRODUCER)));
-        let other = Construction { id: cb.id + 1000, ..cb.key() };
-        assert_eq!(title_primary(Some(&record), other), None);
+        let generation = super::record(slot(cb.cb), E).unwrap();
+        assert_eq!(generation.primary, Some(Producer(PRODUCER)));
+        // The record's producer and the title's own capture of the construction name the same producer.
+        assert_eq!(title_primary(Some(&record), &generation), Some(Producer(PRODUCER)));
+        // Another generation of the record is not this construction.
+        let other = Generation::new(Construction { id: cb.id + 1000, ..cb.key() });
+        assert_eq!(title_primary(Some(&record), &other), None);
     });
 }
 
@@ -372,7 +416,8 @@ fn rec_title_emit_matches_the_executed_packet_once() {
         let set = cb.begin + 16;
         let words = [pm4_hdr(op::SET_CONTEXT_REG, 2, false), 0x204, CLOSED];
         let region = budgeted(|| RegionIndex::new(&record, 0, Site::root(None, cb.id))).unwrap();
-        let store = Store { producer: Producer(PRODUCER), invocation: set };
+        let store = store_at(&cb, set, 3);
+        assert_eq!(store.producer, Producer(PRODUCER));
         assert_eq!(title_emit(Some(&region), set, &words), Some(store));
         // Other words at the same position, or a position the pass never executed, have no author.
         assert_eq!(title_emit(Some(&region), set, &[words[0], 0x204, 0]), None);
@@ -391,17 +436,25 @@ fn rec_hooks_settle_against_the_setter_receipts() {
         let draw = cb.draw();
         let record = build(rig, &[&cb]);
         let generation = super::record(slot(cb.cb), E).unwrap();
-        // The hook only captures. The completion is proven from the record at the fold.
-        assert_eq!(generation.journal.lock().captures.len(), 1);
-        assert!(generation.journal.lock().pairs.is_empty());
-        let capture = generation.journal.lock().captures[0];
-        let store = Store { producer: Producer(PRODUCER), invocation: 0x10_0000 + cb.begin + 6 };
-        assert_eq!(title_hook(Some(&record), cb.key(), &capture), Ok(store));
-        assert_eq!(title_hook(None, cb.key(), &capture), Err(StampRefusal::SharedWriter));
-        let elsewhere = Capture { hook: HookReceipt { pair: 3, ..capture.hook }, ..capture };
+        // The hook completed at the hook: the pair is journaled with its author before any record exists.
+        assert_eq!(generation.journal.lock().pairs.len(), 1);
+        let pair = pair_of(&cb, 0);
+        let store = hook_store(&cb, &block, 6);
+        assert_eq!(pair.store, store);
+        // The fold compares the record's setter receipt with the title's own completed hook.
+        assert_eq!(title_hook(Some(&record), cb.key(), &pair), Ok(store));
+        assert_eq!(title_hook(None, cb.key(), &pair), Err(StampRefusal::SharedWriter));
+        let elsewhere = Pair { hook: HookReceipt { pair: 3, ..pair.hook }, ..pair };
         assert_eq!(title_hook(Some(&record), cb.key(), &elsewhere), Err(StampRefusal::SharedWriter));
-        let cached = Capture { hook: HookReceipt { word: 0, ..capture.hook }, ..capture };
+        let cached = Pair { hook: HookReceipt { word: 0, ..pair.hook }, ..pair };
         assert_eq!(title_hook(Some(&record), cb.key(), &cached), Err(StampRefusal::CachedWordDiffers));
+        // Another job, encoder, site or invocation than the record's setter names is another hook.
+        let job = Store { producer: Producer(PRODUCER + 1), ..pair.store };
+        assert_eq!(title_hook(Some(&record), cb.key(), &Pair { store: job, ..pair }), Err(StampRefusal::SharedWriter));
+        let invocation = Store { invocation: pair.store.invocation + 1, ..pair.store };
+        assert_eq!(title_hook(Some(&record), cb.key(), &Pair { store: invocation, ..pair }), Err(StampRefusal::SharedWriter));
+        assert_eq!(title_hook(Some(&record), cb.key(), &Pair { encoder: pair.encoder + 8, ..pair }), Err(StampRefusal::SharedWriter));
+        assert_eq!(title_hook(Some(&record), cb.key(), &Pair { site: pair.site + 1, ..pair }), Err(StampRefusal::SharedWriter));
         publish_pass(record).unwrap();
         assert_eq!(at(&cb, draw), Ok(1));
     });
@@ -422,13 +475,13 @@ fn rec_lease_covers_the_executed_storage() {
         let lease = construction_lease(cb.key(), Some(&region), &cb.span()).expect("a lease from the record");
         assert!(consumption_ready(site, &*lease));
         assert!(lease.validate().is_ok());
-        let store = Store { producer: Producer(PRODUCER), invocation: set };
+        let store = store_at(&cb, set, 3);
         assert!(lease.attributed(store, set, 3));
         assert!(!lease.attributed(Store { invocation: 1, ..store }, set, 3));
         assert!(!lease.attributed(Store { producer: Producer(PRODUCER + 1), ..store }, set, 3));
         assert_eq!(lease.pair_window(block.packet, block.table, 7), Some(block.table..block.table + 56));
         assert_eq!(lease.pair_window(block.packet, block.table + 8, 7), None);
-        let setter = Store { producer: Producer(PRODUCER), invocation: 0x10_0000 + cb.begin + 6 };
+        let setter = hook_store(&cb, &block, 6);
         assert!(lease.count_commit(block.packet + 12, 7, Some(setter)));
         assert!(!lease.count_commit(block.packet + 12, 6, Some(setter)));
         assert!(construction_lease(cb.key(), None, &cb.span()).is_none());
@@ -585,11 +638,11 @@ fn rec_unarmed_record_refuses_every_check() {
         // Each check, with nothing published for this pass.
         assert!(matches!(budgeted(|| find_pass(cb.key())), Found::Absent));
         assert_eq!(budgeted(|| lifetime(None, cb.key(), &span, None)), Err(StampRefusal::UnmappedEntry));
-        assert_eq!(title_primary(None, cb.key()), None);
+        let generation = super::record(slot(cb.cb), E).unwrap();
+        assert_eq!(title_primary(None, &generation), None);
         assert_eq!(title_emit(None, cb.begin + 16, &[0]), None);
-        let capture = Capture { encoder: cb.encoder, hook: HookReceipt { block: block.packet, pairs: block.table, pair: 6,
-            word: CLOSED, data_cb: 0, data_begin: 0, data_end: 0, used: false } };
-        assert_eq!(title_hook(None, cb.key(), &capture), Err(StampRefusal::SharedWriter));
+        assert_eq!(title_hook(None, cb.key(), &pair_of(&cb, 0)), Err(StampRefusal::SharedWriter));
+        assert_eq!(author(Some(store_at(&cb, cb.begin + 16, 3)), None), None);
         assert!(construction_lease(cb.key(), None, &span).is_none());
         assert!(sealed_child(None, site.child(call).unwrap(), &child.span()).is_none());
         // The fold refuses by the name of the first check it reaches, and never credits a draw it cannot latch.
@@ -785,5 +838,875 @@ fn rec_missing_history_is_counted_by_ues_detail() {
         publish_refused(construction(&other), accepted(1), refused(dp::Refusal::Budget)).unwrap();
         assert_eq!(row("ue_budget_exhausted"), Some(1));
         assert_eq!(row("sw_submit_budget"), Some(0));
+    });
+}
+
+// ---------------------------------------------------------------------------
+// UE's record checks at the guest-submit fold (7B.42). Every test goes through `prepare` and `apply_walks`, the
+// production path that `submit()` takes; none calls UE directly.
+
+/// One submission through the production path: the prepare, then the ordered apply over `spans` (one walk per
+/// entry, in order). The cells are the sealed walks' stamp cells.
+fn submit(sequence: u64, entries: &[(u64, u32)], spans: &[Range<u64>]) -> (Prepared, Vec<StampCell>) {
+    // The records were built over storage of the rig's mapping generation: the title's mapping is that one.
+    crate::mem::MAP_GEN.store(STREAM.mapping, Release);
+    let prepared = prepare(GFX, entries);
+    let cells: Vec<StampCell> = spans.iter().map(|_| StampCell::default()).collect();
+    apply_walks(sequence, &prepared, &|each| {
+        for (ordinal, span) in spans.iter().enumerate() { each(ordinal as u32, span.clone(), &cells[ordinal]); }
+    });
+    (prepared, cells)
+}
+
+/// The pass whose clip word comes from a hooked pair of the setup block, so UE proves it from the setter receipt.
+fn paired(rig: &Rig, k: u64) -> (Cb, u64) {
+    let cb = rig.cb(k);
+    let mut block = cb.open(rig);
+    cb.pair(&mut block, 0x204, CLOSED, true);
+    let draw = cb.draw();
+    (cb, draw)
+}
+
+fn ue_bound(cell: &StampCell) -> bool { cell.walk.get().is_some_and(|walk| walk.ue.is_some()) }
+
+#[test]
+fn ue_fold_passes_a_proven_entry_and_credit_waits_for_the_commit() {
+    if !in_hooks_process("ue_fold_passes_a_proven_entry_and_credit_waits_for_the_commit") { return; }
+    rig(|rig| {
+        let (first, _) = paired(rig, 0);
+        let (cb, draw) = paired(rig, 1);
+        publish_pass(build_with(rig, &[&first], 0, false, |_| {})).unwrap();
+        publish_pass(build_with(rig, &[&cb], 1, false, |_| {})).unwrap();
+        let (prepared, cells) = submit(1, &[first.entry(), cb.entry()], &[first.span(), cb.span()]);
+        // UE decided on both entries in the same fold, and bound them.
+        assert_eq!((prepared.ue.borrow().refusal(0), prepared.ue.borrow().refusal(1)), (None, None));
+        assert!(ue_bound(&cells[0]) && ue_bound(&cells[1]));
+        assert_eq!(cells[1].at(draw), Ok(1));
+        assert!(cells[1].recheck());
+        assert!(cells[1].admits(Some(Ok(1))));
+        // Lookup and admission are provisional; final credit needs the owner's commit.
+        assert_eq!(credit(&cells[1], draw), Err(StampRefusal::PassUncommitted));
+        assert!(commit_pass(accepted(0)) && commit_pass(accepted(1)));
+        assert_eq!(credit(&cells[1], draw), Ok(1));
+        assert_eq!(cells[1].at(draw), Ok(1));
+        // UE's check is asked at each use: a draw the record never issued is not this entry's.
+        assert_eq!(cells[1].at(draw + 4), Err(StampRefusal::UnmappedEntry));
+        // UE learns of a write it cannot name: every use of what it bound refuses, by its name for it.
+        ue::mark_unknown(E);
+        assert_eq!(cells[1].at(draw), Err(StampRefusal::WritesUnknown));
+        assert!(!cells[1].admits(Some(Ok(1))));
+        assert_eq!(credit(&cells[1], draw), Err(StampRefusal::WritesUnknown));
+    });
+}
+
+#[test]
+fn ue_fold_refuses_a_vetoed_draw_at_lookup_and_credit_and_only_that_draw() {
+    if !in_hooks_process("ue_fold_refuses_a_vetoed_draw_at_lookup_and_credit_and_only_that_draw") { return; }
+    rig(|rig| {
+        // The record's first draw had its own writes refused (shader writes): the draw after it carries the veto.
+        // SW's fold does not read that veto, so only UE's check of the record can refuse it.
+        let cb = rig.cb(0);
+        let mut block = cb.open(rig);
+        cb.pair(&mut block, 0x204, CLOSED, true);
+        let first = cb.draw();
+        let second = cb.draw();
+        VETO_FIRST.set(true);
+        publish_pass(build(rig, &[&cb])).unwrap();
+        VETO_FIRST.set(false);
+        let (prepared, cells) = submit(1, &[cb.entry()], &[cb.span()]);
+        assert_eq!(prepared.ue.borrow().refusal(0), None);
+        assert_eq!(cells[0].at(first), Ok(1));
+        assert_eq!(cells[0].at(second), Err(StampRefusal::ShaderWriteUnknown));
+        assert!(commit_pass(accepted(0)));
+        assert_eq!(credit(&cells[0], first), Ok(1));
+        assert_eq!(credit(&cells[0], second), Err(StampRefusal::ShaderWriteUnknown));
+    });
+}
+
+#[test]
+fn ue_fold_without_a_record_refuses_by_ues_name() {
+    if !in_hooks_process("ue_fold_without_a_record_refuses_by_ues_name") { return; }
+    rig(|rig| {
+        let (cb, draw) = simple(rig, 0, CLOSED);
+        assert_eq!(row("ue_snapshot_unproven"), Some(0));
+        let (prepared, cells) = submit(1, &[cb.entry()], &[cb.span()]);
+        // No record was published for the entry: UE has nothing to lease and refuses it, by name.
+        assert_eq!(prepared.ue.borrow().refusal(0), Some(StampRefusal::UnmappedEntry));
+        assert_eq!(row("ue_snapshot_unproven"), Some(1));
+        assert!(cells[0].at(draw).is_err());
+        assert!(!cells[0].admits(Some(Ok(1))));
+        assert!(credit(&cells[0], draw).is_err());
+        assert!(!ue_bound(&cells[0]));
+    });
+}
+
+#[test]
+fn ue_fold_stamp_off_makes_no_ue_call() {
+    if !in_hooks_process("ue_fold_stamp_off_makes_no_ue_call") { return; }
+    rig(|rig| {
+        let (cb, _) = paired(rig, 0);
+        publish_pass(build(rig, &[&cb])).unwrap();
+        // The armed control: the same submission does UE work.
+        ue::reset_work();
+        let _ = submit(1, &[cb.entry()], &[cb.span()]);
+        assert!(ue::work_counts().iter().sum::<usize>() > 0);
+        let before = ["ue_snapshot_unproven", "ue_identity_ambiguous", "ue_contended"].map(row);
+        stop();
+        ue::reset_work();
+        let capacity = PASS_LIST.lock().capacity();
+        let (prepared, cells) = submit(2, &[cb.entry()], &[cb.span()]);
+        assert_eq!(ue::work_counts(), [0; 8]);
+        assert!(matches!(*prepared.ue.borrow(), ue::submit::Ue::Off));
+        assert!(cells[0].walk.get().is_none());
+        assert_eq!(PASS_LIST.lock().capacity(), capacity);
+        arm(E, true);
+        assert_eq!(["ue_snapshot_unproven", "ue_identity_ambiguous", "ue_contended"].map(row), before.map(|_| Some(0)));
+    });
+}
+
+#[test]
+fn ue_fold_contended_state_refuses_by_name_without_waiting() {
+    if !in_hooks_process("ue_fold_contended_state_refuses_by_name_without_waiting") { return; }
+    rig(|rig| {
+        let (cb, draw) = paired(rig, 0);
+        publish_pass(build(rig, &[&cb])).unwrap();
+        assert_eq!(row("ue_contended"), Some(0));
+        assert_eq!(row("ue_shadow_unknown"), Some(0));
+        // The ordered state is held: the apply must not wait for it (a wait here never returns).
+        let (prepared, cells) = ue::with_state_held(E, || submit(1, &[cb.entry()], &[cb.span()]));
+        assert_eq!(prepared.ue.borrow().refusal(0), Some(StampRefusal::UnmappedEntry));
+        assert_eq!(row("ue_contended"), Some(1));
+        // The writes of what ran are unknown from here on.
+        assert!(row("ue_shadow_unknown").unwrap() >= 1);
+        assert!(cells[0].at(draw).is_err());
+        assert!(!cells[0].admits(Some(Ok(1))));
+        assert!(commit_pass(accepted(0)));
+        assert!(credit(&cells[0], draw).is_err());
+    });
+}
+
+#[test]
+fn ue_fold_host_apply_order_alone_is_no_game_edge() {
+    if !in_hooks_process("ue_fold_host_apply_order_alone_is_no_game_edge") { return; }
+    rig(|rig| {
+        // The submit owner has fed no sealed game receipt and no sync edge: only the host's own apply order exists.
+        ue::submit::edge_seam(false);
+        let (first, _) = paired(rig, 0);
+        let (cb, draw) = paired(rig, 1);
+        publish_pass(build_with(rig, &[&first], 0, false, |_| {})).unwrap();
+        publish_pass(build_with(rig, &[&cb], 1, false, |_| {})).unwrap();
+        assert_eq!(row("ue_identity_ambiguous"), Some(0));
+        let (prepared, cells) = submit(1, &[first.entry(), cb.entry()], &[first.span(), cb.span()]);
+        // Neither entry is proven by an order UE only got from the host: both are refused by UE's identity cause.
+        assert_eq!(prepared.ue.borrow().refusal(0), Some(StampRefusal::UnmappedEntry));
+        assert_eq!(prepared.ue.borrow().refusal(1), Some(StampRefusal::UnmappedEntry));
+        assert!(row("ue_identity_ambiguous").unwrap() >= 1);
+        assert!(!ue_bound(&cells[0]) && !ue_bound(&cells[1]));
+        assert!(cells[1].at(draw).is_err());
+        assert!(!cells[1].admits(Some(Ok(1))));
+        assert!(commit_pass(accepted(1)));
+        assert!(credit(&cells[1], draw).is_err());
+    });
+}
+
+#[test]
+fn ue_fold_ignores_an_older_unretired_record_of_the_same_entry_index() {
+    if !in_hooks_process("ue_fold_ignores_an_older_unretired_record_of_the_same_entry_index") { return; }
+    rig(|rig| {
+        // An older submission's pass (submission 1, entry 0) that its owner has not retired, over another buffer.
+        let (old, _) = paired(rig, 0);
+        let (cb, draw) = paired(rig, 1);
+        fixture::SUBMISSION.set(1);
+        publish_pass(build_with(rig, &[&old], 0, false, |_| {})).unwrap();
+        // This submission (2) has its own pass at the same entry index.
+        fixture::SUBMISSION.set(2);
+        publish_pass(build_with(rig, &[&cb], 0, false, |_| {})).unwrap();
+        let unknown = row("ue_shadow_unknown");
+        let (prepared, cells) = submit(2, &[cb.entry()], &[cb.span()]);
+        // Two records for entry 0 are live, but only one is this submission's: it is bound, not ambiguous.
+        assert_eq!(prepared.ue.borrow().refusal(0), None, "{}", prepared.ue.borrow().why(0));
+        assert!(ue_bound(&cells[0]));
+        assert_eq!(row("ue_shadow_unknown"), unknown);
+        assert_eq!(cells[0].at(draw), Ok(1));
+    });
+}
+
+#[test]
+fn ue_fold_picks_its_own_submissions_record_when_the_title_reuses_the_buffer() {
+    if !in_hooks_process("ue_fold_picks_its_own_submissions_record_when_the_title_reuses_the_buffer") { return; }
+    rig(|rig| {
+        // The same command buffer, recorded for submission 1 and again for submission 2; the owner of the first has
+        // not retired it (SW's own registry still calls two passes of one buffer ambiguous, so this asks UE's pick).
+        let (cb, _) = paired(rig, 0);
+        fixture::SUBMISSION.set(1);
+        let first = build_with(rig, &[&cb], 0, false, |_| {});
+        fixture::SUBMISSION.set(2);
+        let second = build_with(rig, &[&cb], 0, false, |_| {});
+        let records = [Arc::clone(&first), Arc::clone(&second)];
+        let entries = [cb.entry()];
+        // The last submission UE applied was 1: the records shown to UE's prepare are the next submission's.
+        ue::submit::applied_seam(1);
+        let shown = ue::submit::candidates(&records, E, &entries, 1);
+        assert!(shown.len() == 1 && shown[0].accepted().submission == 2);
+        // At apply the sequence is known: one record, the one of that sequence.
+        assert!(ue::submit::passes_of(&records, E, 2)[0].as_ref().is_some_and(|record| record.accepted().submission == 2));
+        assert!(ue::submit::passes_of(&records, E, 1)[0].as_ref().is_some_and(|record| record.accepted().submission == 1));
+        assert!(ue::submit::passes_of(&records, E, 3)[0].is_none());
+        // The slot a record fills is its own: of several records of one entry in a submission, none is taken.
+        let three = [Arc::clone(&second), Arc::clone(&second), Arc::clone(&second)];
+        assert!(ue::submit::passes_of(&three, E, 2)[0].is_none());
+        // A record of another buffer at that entry index is not shown at all.
+        let (other, _) = paired(rig, 1);
+        assert!(ue::submit::candidates(&records, E, &[other.entry()], 1).is_empty());
+    });
+}
+
+#[test]
+fn rec_named_table_is_race_free_and_a_full_table_has_its_own_name() {
+    if !in_hooks_process("rec_named_table_is_race_free_and_a_full_table_has_its_own_name") { return; }
+    // One name asked by many threads at once takes one slot, and they all get the same refusal.
+    let start = std::sync::Barrier::new(8);
+    let got: Vec<Vec<StampRefusal>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..8).map(|_| scope.spawn(|| {
+            start.wait();
+            (0..200).map(|_| StampRefusal::named("racer")).collect::<Vec<_>>()
+        })).collect();
+        handles.into_iter().map(|handle| handle.join().unwrap()).collect()
+    });
+    let racer = got[0][0];
+    assert!(got.iter().flatten().all(|reason| *reason == racer));
+    assert_eq!(racer.name(), "racer");
+    assert_eq!(sw::named_slots("racer"), 1);
+    // The table holds `NAMED` names; each is its own refusal under its own name.
+    const OTHERS: [&str; 15] = ["n01", "n02", "n03", "n04", "n05", "n06", "n07", "n08", "n09", "n10", "n11", "n12", "n13", "n14", "n15"];
+    let reasons: Vec<StampRefusal> = OTHERS.iter().map(|name| StampRefusal::named(name)).collect();
+    for (name, reason) in OTHERS.iter().zip(&reasons) { assert_eq!(reason.name(), *name); }
+    // Full: a new name is refused as its own fixed refusal, not as an uncommitted pass.
+    let over = StampRefusal::named("one_too_many");
+    assert_eq!(over.name(), "clip_stamp_named_overflow");
+    assert_ne!(over.name(), StampRefusal::PassUncommitted.name());
+    // A name the table already holds still resolves to its own slot.
+    assert_eq!(StampRefusal::named("racer"), racer);
+    assert_eq!(StampRefusal::named("n07"), reasons[6]);
+    // The overflow is a withdrawal like any other: it reaches the registry's uses by that name.
+    assert_eq!(StampRefusal::named("another_new_name"), over);
+}
+
+#[test]
+fn rec_named_withdrawal_reaches_every_use_by_exactly_its_name_and_the_first_stays() {
+    if !in_hooks_process("rec_named_withdrawal_reaches_every_use_by_exactly_its_name_and_the_first_stays") { return; }
+    rig(|rig| {
+        let (cb, draw) = simple(rig, 0, CLOSED);
+        let (other, other_draw) = simple(rig, 1, CLOSED);
+        publish_pass(build(rig, &[&cb])).unwrap();
+        publish_pass(build_with(rig, &[&other], 1, false, |_| {})).unwrap();
+        let resolved = fold(&[cb.entry(), other.entry()]);
+        let cell = cell(&resolved, 0, cb.span());
+        let other_cell = self::cell(&resolved, 1, other.span());
+        assert_eq!(cell.at(draw), Ok(1));
+        assert_eq!(other_cell.at(other_draw), Ok(1));
+        // The registry's own refusal of a pass, by a name, replaces an accepted pass the same way. The earlier
+        // entry does not rest on the later one: it still folds and credits.
+        assert_eq!(publish_refused_named(construction(&other), accepted(1), "frame_state_changed"), Ok(()));
+        assert_eq!(other_cell.at(other_draw).unwrap_err().name(), "frame_state_changed");
+        assert_eq!(credit(&other_cell, other_draw).unwrap_err().name(), "frame_state_changed");
+        assert_eq!(cell.at(draw), Ok(1));
+        assert!(commit_pass(accepted(0)));
+        assert_eq!(credit(&cell, draw), Ok(1));
+        // The owner withdraws the pass by an execution refusal of its own, a name the capture has no variant for.
+        retire_pass(accepted(0), Some(StampRefusal::named("read_set_changed")));
+        let name = |result: Result<u8, StampRefusal>| result.unwrap_err().name();
+        assert_eq!(name(cell.at(draw)), "read_set_changed");
+        assert_eq!(name(credit(&cell, draw)), "read_set_changed");
+        assert!(!cell.recheck());
+        assert!(!cell.admits(Some(Ok(1))));
+        // A second withdrawal by another name keeps the first, and so does the same name asked again.
+        retire_pass(accepted(0), Some(StampRefusal::named("write_set_changed")));
+        assert_eq!(name(cell.at(draw)), "read_set_changed");
+        assert_eq!(name(credit(&cell, draw)), "read_set_changed");
+        assert_eq!(StampRefusal::named("read_set_changed"), StampRefusal::named("read_set_changed"));
+        assert_ne!(StampRefusal::named("read_set_changed"), StampRefusal::named("write_set_changed"));
+        // A name the capture already has is that refusal, not a new one.
+        assert_eq!(StampRefusal::named("clip_stamp_grown"), StampRefusal::Grown);
+        // A later lookup of the same construction refuses by the name too, and a commit revives nothing.
+        assert!(matches!(budgeted(|| find_pass(cb.key())), Found::Refused(reason) if reason.name() == "read_set_changed"));
+        assert!(!commit_pass(accepted(0)));
+        // The later entry was refused by its own name first, and that name stays whatever the earlier one does.
+        assert_eq!(name(other_cell.at(other_draw)), "frame_state_changed");
+    });
+}
+
+// ---------------------------------------------------------------------------
+// 7B.44: the SW title hooks check against the shared record. The title's own capture of each producer, emit,
+// patch and hook is compared with what the record holds; neither stands in for the other.
+
+fn header_words(block: &Block, count: u32) -> [u32; 4] {
+    [pm4_hdr(op::LOAD_CONTEXT_REG_INDEX, 3, false), block.table as u32, (block.table >> 32) as u32, count]
+}
+
+fn journal_of(cb: &Cb) -> Arc<Generation> { super::record(slot(cb.cb), E).unwrap() }
+
+/// A hook as the title's helper makes it: the pair and the count are stored, then the hook fires at `site`.
+fn fire(cb: &Cb, block: &Block, pair_index: u32, site: u64, store_pair: bool) {
+    if store_pair {
+        put32(block.table + u64::from(pair_index) * 8, 0x204);
+        put32(block.table + u64::from(pair_index) * 8 + 4, CLOSED);
+        put32(block.packet + 12, pair_index + 1);
+    }
+    put32(cb.encoder + 0xfc, CLOSED);
+    put32(cb.cb + 0x218 + 0x24, 16 - (pair_index + 1));
+    put32(cb.cb + 0x218 + 0x34, 16);
+    hook(E, site, cb.encoder);
+}
+
+#[test]
+fn hk_h1_a_producer_binds_on_the_fiber_generation_only() {
+    // The fiber generation is the game fiber object's own: it never depends on the host thread.
+    assert_eq!(bound_producer((true, 9)), Some(Producer(9)));
+    // Fiber lifetimes not active (generation 0) and a plain host thread have no producer, whatever their serial.
+    assert_eq!(bound_producer((true, 0)), None);
+    assert_eq!(bound_producer((false, 9)), None);
+    assert_eq!(bound_producer((false, 0)), None);
+    title_job(None);
+    assert_eq!(title_producer(), None, "a test thread runs no fiber");
+}
+
+#[test]
+fn hk_h1_a_job_with_no_fiber_is_refused_by_name_everywhere() {
+    if !in_hooks_process("hk_h1_a_job_with_no_fiber_is_refused_by_name_everywhere") { return; }
+    rig(|rig| {
+        title_job(None);
+        let cb = rig.cb(0);
+        let mut block = cb.open(rig);
+        let set = cb.set(CLOSED);
+        let generation = journal_of(&cb);
+        assert_eq!(generation.primary, None);
+        // No producer: the construction has no primary, the emit has no author, the hook is refused.
+        assert_eq!(title_life(E, cb.cb, cb.id).err(), Some(StampRefusal::SharedWriter));
+        assert_eq!(emit_receipt(E, cb.cb, cb.id, set, &words_at(set, set + 12)).err(), Some(StampRefusal::SharedWriter));
+        cb.pair(&mut block, 0x204, CLOSED, true);
+        assert!(generation.journal.lock().pairs.is_empty());
+        assert_eq!(generation.check(), Err(StampRefusal::SharedWriter));
+        assert_eq!(setter_receipt(E, cb.cb, cb.id, block.packet, 6).err(), Some(StampRefusal::SharedWriter));
+        // A patch by such a job is journaled without an author, and the header refuses.
+        let other = rig.cb(1);
+        let block = other.block(rig);
+        patch_header(E, block.packet, PatchField::Count, [1, 0]);
+        assert_eq!(emit_receipt(E, other.cb, other.id, block.packet, &header_words(&block, 1)).err(), Some(StampRefusal::SharedWriter));
+    });
+}
+
+#[test]
+fn hk_title_primary_checks_the_titles_capture_against_the_record() {
+    if !in_hooks_process("hk_title_primary_checks_the_titles_capture_against_the_record") { return; }
+    rig(|rig| {
+        let (cb, _) = simple(rig, 0, CLOSED);
+        let record = build(rig, &[&cb]);
+        // The title's capture of the construction and the record's lifetime name one producer.
+        let life = title_life(E, cb.cb, cb.id).unwrap();
+        assert_eq!((life.producer, life.history), (PRODUCER, Ok(())));
+        let generation = journal_of(&cb);
+        assert_eq!(title_primary(Some(&record), &generation), Some(Producer(PRODUCER)));
+        // A construction made by another job is another producer: the record names 7, the capture 9.
+        title_job(Some(9));
+        let other = Generation::new(cb.key());
+        title_job(Some(PRODUCER));
+        assert_eq!(other.primary, Some(Producer(9)));
+        assert_eq!(title_primary(Some(&record), &other), None);
+        // Another job writing into the buffer breaks the history of the lifetime, by name.
+        title_job(Some(9));
+        cb.set(CLOSED);
+        title_job(Some(PRODUCER));
+        let life = title_life(E, cb.cb, cb.id).unwrap();
+        assert_eq!((life.producer, life.history), (PRODUCER, Err(StampRefusal::SharedWriter)));
+        // The title's lifetime is keyed on the construction's generation.
+        assert_eq!(title_life(E, cb.cb, cb.id + 1).err(), Some(StampRefusal::Grown));
+    });
+}
+
+#[test]
+fn hk_title_emit_needs_the_journal_and_the_record_to_agree() {
+    if !in_hooks_process("hk_title_emit_needs_the_journal_and_the_record_to_agree") { return; }
+    rig(|rig| {
+        let (cb, _) = simple(rig, 0, CLOSED);
+        let record = build(rig, &[&cb]);
+        let set = cb.begin + 16;
+        let words = [pm4_hdr(op::SET_CONTEXT_REG, 2, false), 0x204, CLOSED];
+        let region = budgeted(|| RegionIndex::new(&record, 0, Site::root(None, cb.id))).unwrap();
+        let recorded = title_emit(Some(&region), set, &words);
+        let journaled = store_at(&cb, set, 3);
+        assert_eq!(recorded, Some(journaled));
+        assert_eq!(author(Some(journaled), recorded), Some(journaled));
+        // A record with another invocation or producer, no record, or no journal entry names no author.
+        let skewed = Store { invocation: journaled.invocation + 1, ..journaled };
+        assert_eq!(author(Some(journaled), Some(skewed)), None);
+        assert_eq!(author(Some(journaled), Some(Store { producer: Producer(PRODUCER + 1), ..journaled })), None);
+        assert_eq!(author(Some(journaled), None), None);
+        assert_eq!(author(None, recorded), None);
+    });
+}
+
+#[test]
+fn hk_a_record_that_disagrees_with_the_journal_refuses_the_fold() {
+    if !in_hooks_process("hk_a_record_that_disagrees_with_the_journal_refuses_the_fold") { return; }
+    rig(|rig| {
+        let (agree, agree_draw) = simple(rig, 0, CLOSED);
+        publish_pass(build_with(rig, &[&agree], 0, false, |_| {})).unwrap();
+        assert_eq!(at(&agree, agree_draw), Ok(1));
+        retire_pass(accepted(0), None);
+        // The record's emits carry other invocations than the title's own journal: no author, by name.
+        SKEW.set(5);
+        let (cb, draw) = simple(rig, 1, CLOSED);
+        publish_pass(build(rig, &[&cb])).unwrap();
+        SKEW.set(0);
+        assert_eq!(at(&cb, draw), Err(StampRefusal::SharedWriter));
+    });
+}
+
+#[test]
+fn hk_emit_receipt_names_the_titles_author_at_a_packet_boundary() {
+    if !in_hooks_process("hk_emit_receipt_names_the_titles_author_at_a_packet_boundary") { return; }
+    rig(|rig| {
+        let cb = rig.cb(0);
+        let first = [pm4_hdr(op::SET_CONTEXT_REG, 2, false), 0x204, CLOSED];
+        let second = [pm4_hdr(op::SET_CONTEXT_REG, 2, false), 0x205, 3];
+        let both: Vec<u32> = first.iter().chain(&second).copied().collect();
+        let at = cb.hle(&both);
+        let receipt = emit_receipt(E, cb.cb, cb.id, at, &first).unwrap();
+        assert_eq!((receipt.producer, receipt.destination, &*receipt.words), (PRODUCER, at, &first[..]));
+        assert!(receipt.invocation != 0 && receipt.site != 0);
+        // Both packets of one emit are one invocation, split at the decoded boundary.
+        let next = emit_receipt(E, cb.cb, cb.id, at + 12, &second).unwrap();
+        assert_eq!(next.invocation, receipt.invocation);
+        // Not a boundary, not the decoded length, other words, nothing emitted there, another generation: no author.
+        assert_eq!(emit_receipt(E, cb.cb, cb.id, at + 4, &first[1..]).err(), Some(StampRefusal::SharedWriter));
+        assert_eq!(emit_receipt(E, cb.cb, cb.id, at, &both).err(), Some(StampRefusal::SharedWriter));
+        assert_eq!(emit_receipt(E, cb.cb, cb.id, at, &[first[0], 0x204, 0]).err(), Some(StampRefusal::SharedWriter));
+        assert_eq!(emit_receipt(E, cb.cb, cb.id, at + 24, &first).err(), Some(StampRefusal::SharedWriter));
+        assert_eq!(emit_receipt(E, cb.cb, cb.id + 1, at, &first).err(), Some(StampRefusal::Grown));
+        // Another job's packet carries its own producer, so the record can refuse a clip write by it.
+        title_job(Some(9));
+        let theirs = cb.set(CLOSED);
+        title_job(Some(PRODUCER));
+        assert_eq!(emit_receipt(E, cb.cb, cb.id, theirs, &first).unwrap().producer, 9);
+    });
+}
+
+#[test]
+fn hk_h2_header_words_come_from_the_titles_patch_receipts() {
+    if !in_hooks_process("hk_h2_header_words_come_from_the_titles_patch_receipts") { return; }
+    rig(|rig| {
+        let cb = rig.cb(0);
+        let mut block = cb.block(rig);
+        cb.pair(&mut block, 0x10f, 20, false);
+        cb.pair(&mut block, 0x110, 21, false);
+        // The emit wrote count 0. The title's AddRegisters patch left the resulting word 2: that is the header.
+        let mut receipt = emit_receipt(E, cb.cb, cb.id, block.packet, &header_words(&block, 2)).unwrap();
+        assert_eq!(receipt.producer, PRODUCER);
+        assert_eq!(&*receipt.words, &header_words(&block, 2)[..]);
+        // A count nothing explains, or the stale emitted one, refuses at the header.
+        for count in [0, 1, 3] {
+            assert_eq!(emit_receipt(E, cb.cb, cb.id, block.packet, &header_words(&block, count)).err(),
+                Some(StampRefusal::BlockCount), "count {count}");
+        }
+        // The patch holds the resulting word: a later patch by the same producer replaces it.
+        patch_header(E, block.packet, PatchField::Count, [5, 0]);
+        receipt = emit_receipt(E, cb.cb, cb.id, block.packet, &header_words(&block, 5)).unwrap();
+        assert_eq!(receipt.words[3], 5);
+        assert_eq!(journal_of(&cb).journal.lock().patches.len(), 1);
+        // The address words (1 and 2) come from the title's SetAddress patch the same way.
+        let moved = Block { table: block.table + 0x40, ..block };
+        patch_header(E, block.packet, PatchField::Address, [moved.table as u32, (moved.table >> 32) as u32]);
+        assert!(emit_receipt(E, cb.cb, cb.id, block.packet, &header_words(&moved, 5)).is_ok());
+        assert_eq!(emit_receipt(E, cb.cb, cb.id, block.packet, &header_words(&block, 5)).err(), Some(StampRefusal::BlockCount));
+        // A patch by another producer on the header is never filtered out, even if it left the same words.
+        assert_eq!(row("sw_secondary_clip_write"), Some(0));
+        title_job(Some(9));
+        patch_header(E, block.packet, PatchField::Count, [5, 0]);
+        title_job(Some(PRODUCER));
+        assert_eq!(emit_receipt(E, cb.cb, cb.id, block.packet, &header_words(&moved, 5)).err(), Some(StampRefusal::SwSecondaryClipWrite));
+        assert_eq!(row("sw_secondary_clip_write"), Some(1));
+    });
+}
+
+#[test]
+fn hk_h3_a_patch_is_journaled_only_inside_exactly_one_live_generation() {
+    if !in_hooks_process("hk_h3_a_patch_is_journaled_only_inside_exactly_one_live_generation") { return; }
+    rig(|rig| {
+        let a = rig.cb(0);
+        let b = rig.cb(1);
+        let patches = |cb: &Cb| journal_of(cb).journal.lock().patches.len();
+        // In no generation: nothing is journaled. Straddling the end of one: not inside it.
+        patch_header(E, rig.base + 0x9800, PatchField::Count, [1, 0]);
+        patch_header(E, a.end - 8, PatchField::Count, [1, 0]);
+        assert_eq!((patches(&a), patches(&b)), (0, 0));
+        // Inside exactly one: that one holds the patch, and the other does not.
+        patch_header(E, a.begin + 0x40, PatchField::Count, [1, 0]);
+        assert_eq!((patches(&a), patches(&b)), (1, 0));
+        // A retired generation is never taken, and nor is the retired one of a reused slot.
+        let old = journal_of(&b);
+        invalidate(E, b.cb);
+        patch_header(E, b.begin + 0x40, PatchField::Count, [1, 0]);
+        assert_eq!(old.journal.lock().patches.len(), 0);
+        let again = rig.cb(1);
+        assert_ne!(again.id, b.id);
+        patch_header(E, again.begin + 0x40, PatchField::Count, [1, 0]);
+        assert_eq!((old.journal.lock().patches.len(), patches(&again)), (0, 1));
+        // Two live generations that both hold the header are ambiguous: both refuse, and nothing is journaled.
+        let overlap = rig.base + 0x9000;
+        construct(E, overlap, a.begin + 0x20, a.end + 0x20);
+        let held = journal_of(&a);
+        assert_eq!(held.check(), Ok(()));
+        patch_header(E, a.begin + 0x80, PatchField::Count, [2, 0]);
+        assert_eq!(held.check(), Err(StampRefusal::SharedWriter));
+        let table = TABLE.get().unwrap();
+        let second = super::record(&table.slots[table.probe(overlap).unwrap()], E).unwrap();
+        assert_eq!(second.check(), Err(StampRefusal::SharedWriter));
+        assert_eq!(held.journal.lock().patches.len(), 1);
+    });
+}
+
+#[test]
+fn hk_install_completion_completes_at_the_hook() {
+    if !in_hooks_process("hk_install_completion_completes_at_the_hook") { return; }
+    rig(|rig| {
+        let cb = rig.cb(0);
+        let mut block = cb.open(rig);
+        cb.pair(&mut block, 0x204, CLOSED, true);
+        // The hook site is the return of the append helper: the pair and the count are stored, so the receipt is
+        // complete as soon as the hook returns. Nothing is left open.
+        let generation = journal_of(&cb);
+        assert_eq!(generation.journal.lock().pairs.len(), 1);
+        let facts = setter_receipt(E, cb.cb, cb.id, block.packet, 6).unwrap();
+        assert_eq!(facts, SetterFacts {
+            producer: PRODUCER, encoder: cb.encoder, encoder_cb: cb.cb, invocation: facts.invocation,
+            site: crate::gpu::native_pass::clip::RESET, index: 6, table: block.table, map_gen: facts.map_gen,
+            pair_address: block.table + 48, committed_pair: [0x204, CLOSED], count_address: block.packet + 12,
+            committed_count: 7, cached_address: cb.encoder + 0xfc, cached_word: CLOSED,
+        });
+        assert!(facts.invocation != 0);
+        // One hook per block and index; any other has no receipt.
+        assert_eq!(setter_receipt(E, cb.cb, cb.id, block.packet, 5).err(), Some(StampRefusal::PairUnreceipted));
+        assert_eq!(setter_receipt(E, cb.cb, cb.id, block.packet + 4, 6).err(), Some(StampRefusal::PairUnreceipted));
+        assert_eq!(generation.check(), Ok(()));
+        // The same pair completed twice is a duplicate receipt.
+        fire(&cb, &block, 6, crate::gpu::native_pass::clip::RESET, false);
+        assert_eq!(generation.check(), Err(StampRefusal::PairUnreceipted));
+    });
+}
+
+#[test]
+fn hk_install_completion_refuses_what_the_hook_cannot_prove() {
+    if !in_hooks_process("hk_install_completion_refuses_what_the_hook_cannot_prove") { return; }
+    rig(|rig| {
+        // A hook anywhere but the three sites is no hook of the title.
+        let a = rig.cb(0);
+        let block = a.block(rig);
+        fire(&a, &block, 0, 0x1234, true);
+        assert_eq!(journal_of(&a).check(), Err(StampRefusal::HookCapture));
+        // The old reading ("before the append"): the pair is not stored yet, so the hook proves nothing.
+        let b = rig.cb(1);
+        let block = b.block(rig);
+        fire(&b, &block, 0, crate::gpu::native_pass::clip::OPEN, false);
+        assert_eq!(journal_of(&b).check(), Err(StampRefusal::HookCapture));
+        assert!(journal_of(&b).journal.lock().pairs.is_empty());
+        // At each of the three sites a stored pair completes.
+        for (k, site) in [crate::gpu::native_pass::clip::RESET, crate::gpu::native_pass::clip::OPEN,
+            crate::gpu::native_pass::clip::CLOSE].into_iter().enumerate() {
+            let cb = rig.cb(2 + k as u64);
+            let block = cb.block(rig);
+            fire(&cb, &block, 0, site, true);
+            assert_eq!(setter_receipt(E, cb.cb, cb.id, block.packet, 0).map(|facts| facts.site), Ok(site));
+        }
+    });
+}
+
+#[test]
+fn hk_interleaved_jobs_are_keyed_by_producer_and_encoder() {
+    if !in_hooks_process("hk_interleaved_jobs_are_keyed_by_producer_and_encoder") { return; }
+    rig(|rig| {
+        // Two lights' passes run as separate jobs that interleave and park mid-pass: one buffer and one encoder each.
+        title_job(Some(7));
+        let a = rig.cb(0);
+        title_job(Some(9));
+        let b = rig.cb(1);
+        title_job(Some(7));
+        let mut block_a = a.open(rig);
+        title_job(Some(9));
+        let mut block_b = b.open(rig);
+        title_job(Some(7));
+        a.pair(&mut block_a, 0x204, CLOSED, true);
+        title_job(Some(9));
+        b.pair(&mut block_b, 0x204, CLOSED, true);
+        title_job(Some(7));
+        let draw_a = a.draw();
+        title_job(Some(9));
+        let draw_b = b.draw();
+        let (pair_a, pair_b) = (pair_of(&a, 0), pair_of(&b, 0));
+        assert_eq!((pair_a.store.producer, pair_a.encoder), (Producer(7), a.encoder));
+        assert_eq!((pair_b.store.producer, pair_b.encoder), (Producer(9), b.encoder));
+        publish_pass(build_with(rig, &[&a], 0, false, |_| {})).unwrap();
+        publish_pass(build_with(rig, &[&b], 1, false, |_| {})).unwrap();
+        let resolved = fold(&[a.entry(), b.entry()]);
+        assert_eq!(cell(&resolved, 0, a.span()).at(draw_a), Ok(1));
+        assert_eq!(cell(&resolved, 1, b.span()).at(draw_b), Ok(1));
+        // A second producer on one buffer is not credited: its writes carry its own producer.
+        title_job(Some(7));
+        let c = rig.cb(2);
+        c.set(CLOSED);
+        title_job(Some(9));
+        let theirs = c.set(CLOSED);
+        title_job(Some(PRODUCER));
+        assert_eq!(store_at(&c, theirs, 3).producer, Producer(9));
+        assert_eq!(title_life(E, c.cb, c.id).unwrap().history, Err(StampRefusal::SharedWriter));
+        assert_eq!(title_life(E, a.cb, a.id).map(|life| (life.producer, life.history)), Ok((7, Ok(()))));
+        assert_eq!(title_life(E, b.cb, b.id).map(|life| (life.producer, life.history)), Ok((9, Ok(()))));
+    });
+}
+
+#[test]
+fn hk_a_pass_in_flight_when_the_capture_armed_stays_old() {
+    if !in_hooks_process("hk_a_pass_in_flight_when_the_capture_armed_stays_old") { return; }
+    rig(|rig| {
+        // The buffer was built before the capture armed: it has no generation, whoever writes it later.
+        stop();
+        let (cb, begin) = (rig.base + 0x1000 + 5 * 0x300, rig.base + 0x4000 + 5 * 0x400);
+        let encoder = rig.base + 0x8000 + 5 * 0x100;
+        for (at, value) in [(cb, begin), (cb + 8, begin + 0x400), (cb + 16, begin), (cb + 24, begin + 0x400), (cb + 0x200, rig.base + 0xc000), (encoder, cb)] {
+            put64(at, value);
+        }
+        construct(E, cb, begin, begin + 0x400);
+        arm(E, true);
+        assert_eq!(row("ue_history_lost"), Some(0));
+        assert!(begin_emit(E, cb).is_none());
+        assert_eq!(title_life(E, cb, 1).err(), Some(StampRefusal::UnmappedEntry));
+        assert_eq!(row("ue_history_lost"), Some(1));
+        assert_eq!(emit_receipt(E, cb, 1, begin, &[0x8000_0000]).err(), Some(StampRefusal::UnmappedEntry));
+        assert_eq!(setter_receipt(E, cb, 1, begin, 0).err(), Some(StampRefusal::UnmappedEntry));
+        // Its hooks and patches have nobody to credit.
+        put32(encoder + 0xfc, CLOSED);
+        hook(E, crate::gpu::native_pass::clip::RESET, encoder);
+        patch_header(E, begin + 0x40, PatchField::Count, [1, 0]);
+        assert!(TABLE.get().unwrap().probe(cb).is_none());
+    });
+}
+
+#[test]
+fn hk_stamp_off_does_no_title_hook_work() {
+    if !in_hooks_process("hk_stamp_off_does_no_title_hook_work") { return; }
+    rig(|rig| {
+        let cb = rig.cb(0);
+        let mut block = cb.open(rig);
+        cb.pair(&mut block, 0x204, CLOSED, true);
+        let set = cb.set(CLOSED);
+        let generation = journal_of(&cb);
+        // The armed control: the same calls do work.
+        WORK.set([0; 6]);
+        JOB_READS.set(0);
+        let _ = cb.set(CLOSED);
+        assert!(JOB_READS.get() > 0 && WORK.get().iter().sum::<usize>() > 0);
+        let shape = || {
+            let journal = generation.journal.lock();
+            (journal.pairs.len(), journal.patches.len(), journal.packets.len(), generation.invocations.load(Relaxed))
+        };
+        let before = shape();
+        let counts = COUNT.each_ref().map(|count| count.load(Relaxed));
+        stop();
+        WORK.set([0; 6]);
+        JOB_READS.set(0);
+        assert!(begin_emit(E, cb.cb).is_none());
+        finish_emit(None, E, cb.cb, set, &[0x8000_0000]);
+        fire(&cb, &block, 7, crate::gpu::native_pass::clip::RESET, true);
+        patch_header(E, block.packet, PatchField::Count, [9, 0]);
+        construct(E, cb.cb, cb.begin, cb.end);
+        assert_eq!(title_life(E, cb.cb, cb.id).err(), Some(StampRefusal::Unapplied));
+        assert_eq!(emit_receipt(E, cb.cb, cb.id, set, &[0x8000_0000]).err(), Some(StampRefusal::Unapplied));
+        assert_eq!(setter_receipt(E, cb.cb, cb.id, block.packet, 6).err(), Some(StampRefusal::Unapplied));
+        // No allocation or copy, no counter, no read of the job's producer, and the journal is untouched.
+        assert_eq!(WORK.get(), [0; 6]);
+        assert_eq!(JOB_READS.get(), 0);
+        assert_eq!(COUNT.each_ref().map(|count| count.load(Relaxed)), counts);
+        assert_eq!(shape(), before);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// 7B.44b: the title's own header patch writers (agc_cmd.rs) feed the journal. These go through the real HLE
+// functions, not through `patch_header`.
+
+#[test]
+fn hk_title_patch_writers_explain_the_count_and_address_words() {
+    if !in_hooks_process("hk_title_patch_writers_explain_the_count_and_address_words") { return; }
+    use crate::hle::libs::agc_cmd as cmd;
+    rig(|rig| {
+        let cb = rig.cb(0);
+        let block = cb.block(rig);
+        let patches = || journal_of(&cb).journal.lock().patches.len();
+        // The emit wrote count 0; the title's AddRegisters patch left 2. Before the writers fed the journal the
+        // header refused (`clip_stamp_block_count`); now the patch is the explanation.
+        assert_eq!(unsafe { cmd::sceAgcSetCxRegIndirectPatchAddRegisters(block.packet, 2) }, 0);
+        assert_eq!(patches(), 1);
+        let receipt = emit_receipt(E, cb.cb, cb.id, block.packet, &header_words(&block, 2)).unwrap();
+        assert_eq!((receipt.producer, receipt.words[3]), (PRODUCER, 2));
+        for count in [0, 1, 3] {
+            assert_eq!(emit_receipt(E, cb.cb, cb.id, block.packet, &header_words(&block, count)).err(),
+                Some(StampRefusal::BlockCount), "count {count}");
+        }
+        // SetNumRegisters stores the resulting word, and AddRegisters adds to what the game's header holds.
+        assert_eq!(unsafe { cmd::sceAgcSetCxRegIndirectPatchSetNumRegisters(block.packet, 5) }, 0);
+        assert_eq!(unsafe { cmd::sceAgcSetCxRegIndirectPatchAddRegisters(block.packet, 1) }, 0);
+        assert_eq!(get32(block.packet + 12), 6);
+        assert!(emit_receipt(E, cb.cb, cb.id, block.packet, &header_words(&block, 6)).is_ok());
+        // SetAddress: the table words the title left.
+        let moved = Block { table: block.table + 0x40, ..block };
+        assert_eq!(unsafe { cmd::sceAgcSetCxRegIndirectPatchSetAddress(block.packet, moved.table) }, 0);
+        assert!(emit_receipt(E, cb.cb, cb.id, block.packet, &header_words(&moved, 6)).is_ok());
+        assert_eq!(emit_receipt(E, cb.cb, cb.id, block.packet, &header_words(&block, 6)).err(), Some(StampRefusal::BlockCount));
+    });
+}
+
+#[test]
+fn hk_title_address_patch_by_another_producer_still_refuses() {
+    if !in_hooks_process("hk_title_address_patch_by_another_producer_still_refuses") { return; }
+    use crate::hle::libs::agc_cmd as cmd;
+    rig(|rig| {
+        let cb = rig.cb(0);
+        let block = cb.block(rig);
+        assert_eq!(unsafe { cmd::sceAgcSetCxRegIndirectPatchAddRegisters(block.packet, 1) }, 0);
+        // Another job moves the table: the header now holds its words, and it is never filtered out.
+        let moved = Block { table: block.table + 0x40, ..block };
+        title_job(Some(9));
+        assert_eq!(unsafe { cmd::sceAgcSetCxRegIndirectPatchSetAddress(block.packet, moved.table) }, 0);
+        title_job(Some(PRODUCER));
+        assert_eq!(emit_receipt(E, cb.cb, cb.id, block.packet, &header_words(&moved, 1)).err(), Some(StampRefusal::SwSecondaryClipWrite));
+        assert_eq!(title_life(E, cb.cb, cb.id).unwrap().history, Err(StampRefusal::SharedWriter), "a second producer is on the buffer");
+    });
+}
+
+// ---------------------------------------------------------------------------
+// 7B.44b: indexed patch lookup, every indexed-header form, bounds from the generation
+
+fn indexed_slots(cmd: u64) -> Vec<usize> {
+    bucket(cmd >> 16).iter().map(|cell| cell.load(Relaxed))
+        .filter(|held| *held != 0 && held >> 12 == cmd >> 16).map(|held| (held & 0xfff) as usize - 1).collect()
+}
+
+fn slot_index(cb: &Cb) -> usize { TABLE.get().unwrap().probe(cb.cb).unwrap() }
+
+#[test]
+fn hk_patch_lookup_goes_through_the_page_index() {
+    if !in_hooks_process("hk_patch_lookup_goes_through_the_page_index") { return; }
+    rig(|rig| {
+        let a = rig.cb(0);
+        let b = rig.cb(1);
+        let patches = |cb: &Cb| journal_of(cb).journal.lock().patches.len();
+        // The lookup reads one bucket (8 cells), not the 1024 slots.
+        WORK.set([0; 6]);
+        patch_header(E, a.begin + 0x40, PatchField::Count, [1, 0]);
+        let scanned = WORK.get()[Work::Scan as usize];
+        assert!((1..=WAYS).contains(&scanned), "scanned {scanned}");
+        assert_eq!((patches(&a), patches(&b)), (1, 0));
+        // Filled at construct: each live construction is in the bucket of its page, once.
+        assert_eq!(indexed_slots(a.begin + 0x40).iter().filter(|&&slot| slot == slot_index(&a)).count(), 1);
+        // Two live constructions that both hold the header refuse, found through the index.
+        let overlap = rig.base + 0x9000;
+        construct(E, overlap, a.begin + 0x20, a.end + 0x20);
+        assert!(indexed_slots(a.begin + 0x80).len() >= 2);
+        let held = journal_of(&a);
+        patch_header(E, a.begin + 0x80, PatchField::Count, [2, 0]);
+        assert_eq!(held.check(), Err(StampRefusal::SharedWriter));
+        // Retire clears the index: the grown buffer's cells are gone, and a reused slot is indexed once.
+        invalidate(E, b.cb);
+        assert!(!indexed_slots(b.begin + 0x40).contains(&slot_index(&b)));
+        patch_header(E, b.begin + 0x40, PatchField::Count, [1, 0]);
+        assert_eq!(patches(&b), 0);
+        let again = rig.cb(1);
+        assert_eq!(indexed_slots(again.begin + 0x40).iter().filter(|&&slot| slot == slot_index(&again)).count(), 1);
+        patch_header(E, again.begin + 0x40, PatchField::Count, [1, 0]);
+        assert_eq!(patches(&again), 1);
+    });
+}
+
+#[test]
+fn hk_every_indexed_header_form_shares_the_patch_receipt_path() {
+    if !in_hooks_process("hk_every_indexed_header_form_shares_the_patch_receipt_path") { return; }
+    use crate::hle::libs::agc_cmd as cmd;
+    rig(|rig| {
+        let cb = rig.cb(0);
+        for (opcode, sh) in [(op::LOAD_SH_REG_INDEX, true), (op::LOAD_UCONFIG_REG, false)] {
+            let add = |packet: u64, n: u32| unsafe {
+                if sh { cmd::sceAgcSetShRegIndirectPatchAddRegisters(packet, n) } else { cmd::sceAgcSetUcRegIndirectPatchAddRegisters(packet, n) }
+            };
+            let table = rig.base + 0xc800;
+            let header = |count| [pm4_hdr(opcode, 3, false), table as u32, (table >> 32) as u32, count];
+            let packet = cb.hle(&header(0));
+            assert_eq!(add(packet, 3), 0);
+            assert_eq!(emit_receipt(E, cb.cb, cb.id, packet, &header(3)).map(|receipt| receipt.words[3]), Ok(3), "{opcode:#x}");
+            assert_eq!(emit_receipt(E, cb.cb, cb.id, packet, &header(0)).err(), Some(StampRefusal::BlockCount));
+        }
+        // A patch by another producer at the address of any other packet refuses even if it left the same words.
+        let set = cb.set(CLOSED);
+        let words = [pm4_hdr(op::SET_CONTEXT_REG, 2, false), 0x204, CLOSED];
+        assert!(emit_receipt(E, cb.cb, cb.id, set, &words).is_ok());
+        title_job(Some(9));
+        patch_header(E, set, PatchField::Count, [words[2], 0]);
+        title_job(Some(PRODUCER));
+        assert_eq!(emit_receipt(E, cb.cb, cb.id, set, &words).err(), Some(StampRefusal::SwSecondaryClipWrite));
+    });
+}
+
+#[test]
+fn hk_patch_bounds_come_from_the_generation_not_the_slot() {
+    if !in_hooks_process("hk_patch_bounds_come_from_the_generation_not_the_slot") { return; }
+    rig(|rig| {
+        let a = rig.cb(0);
+        // The slot's own bounds are not what decides: the generation's key is.
+        slot(a.cb).start.store(0, Relaxed);
+        slot(a.cb).end.store(1, Relaxed);
+        patch_header(E, a.begin + 0x40, PatchField::Count, [1, 0]);
+        assert_eq!(journal_of(&a).journal.lock().patches.len(), 1);
+        assert_eq!(journal_of(&a).check(), Ok(()));
+        // Outside the generation's key, the header is not inside it.
+        patch_header(E, a.end - 8, PatchField::Count, [1, 0]);
+        assert_eq!(journal_of(&a).journal.lock().patches.len(), 1);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// 7B.44c: the patch writers read the stamp bit in the gate word they already load, never the epoch when off
+
+#[test]
+fn hk_patch_writers_load_no_epoch_while_the_stamp_is_off() {
+    if !in_hooks_process("hk_patch_writers_load_no_epoch_while_the_stamp_is_off") { return; }
+    use crate::hle::libs::agc_cmd as cmd;
+    use crate::gpu::native_pass::{GATE, STAMP_BIT};
+    use std::sync::atomic::Ordering::Relaxed;
+    let loads = || crate::gpu::native_pass::clip::stamp::EPOCH_LOADS.load(Relaxed);
+    rig(|rig| {
+        let cb = rig.cb(0);
+        let block = cb.block(rig);
+        assert_ne!(GATE.load(Relaxed) & STAMP_BIT, 0, "arm sets the bit");
+        // Armed: each patch writer loads the epoch once, after the gate said so.
+        let before = loads();
+        assert_eq!(unsafe { cmd::sceAgcSetCxRegIndirectPatchAddRegisters(block.packet, 1) }, 0);
+        assert_eq!(unsafe { cmd::sceAgcSetCxRegIndirectPatchSetNumRegisters(block.packet, 3) }, 0);
+        assert_eq!(unsafe { cmd::sceAgcSetCxRegIndirectPatchSetAddress(block.packet, block.table + 0x40) }, 0);
+        assert_eq!(loads() - before, 3);
+        // Off: the patches still write their words, and not one epoch load is made.
+        stop();
+        assert_eq!(GATE.load(Relaxed) & STAMP_BIT, 0, "stop clears the bit");
+        let before = loads();
+        assert_eq!(unsafe { cmd::sceAgcSetCxRegIndirectPatchAddRegisters(block.packet, 1) }, 0);
+        assert_eq!(unsafe { cmd::sceAgcSetCxRegIndirectPatchSetNumRegisters(block.packet, 7) }, 0);
+        assert_eq!(unsafe { cmd::sceAgcSetCxRegIndirectPatchSetAddress(block.packet, block.table) }, 0);
+        assert_eq!(loads(), before, "off is zero: no new epoch load");
+        assert_eq!(get32(block.packet + 12), 7);
+        // Re-arming sets the bit again, and a zero epoch (not armed) leaves it clear.
+        arm(0, true);
+        assert_eq!(GATE.load(Relaxed) & STAMP_BIT, 0);
+        arm(E, true);
+        assert_ne!(GATE.load(Relaxed) & STAMP_BIT, 0);
+        // The walk counter does not read the bit.
+        assert_eq!(GATE.load(Relaxed) & crate::gpu::native_pass::ACTIVE_WALKS, 0);
     });
 }

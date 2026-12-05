@@ -39,7 +39,7 @@ pub(crate) mod statefn;
 mod viewport;
 
 pub(crate) use span::{
-    ACTIVE_WALKS, ADMISSION, GATE, OLDCORE_WALKS, ORDER_WALKS, PACKET_WALKS, WITNESSES, indexed_issue, SubmitEntry, WriterKind, cancel_fiber, handover_active, patch_mode, exposed_payload_address, exposed_payload_range, gate_address, reserve_sh_values,
+    ACTIVE_WALKS, ADMISSION, GATE, STAMP_BIT, OLDCORE_WALKS, ORDER_WALKS, PACKET_WALKS, WITNESSES, indexed_issue, SubmitEntry, WriterKind, cancel_fiber, handover_active, patch_mode_stamp, exposed_payload_address, exposed_payload_range, gate_address, reserve_sh_values,
     instance_bind_hook, instance_gate_address, lifetimes_active, mapping_changed, new_fiber_lifetime, sealing_active, witnesses_active,
     walk_entry_hook, walk_exit_hook,
 };

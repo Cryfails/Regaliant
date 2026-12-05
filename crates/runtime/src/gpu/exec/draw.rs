@@ -6356,45 +6356,6 @@ pub(super) fn fwd_order_line() -> String {
     format!("    `fwd_order` (mode {mode}): waited draws {}, generation moved {}, words differing from a fresh read {} (mode 3), stage syncs run again {}, still moving after two {}\n", f[0], f[1], f[2], f[3], f[4])
 }
 
-use super::rres::BackingRefusal;
-use super::rres::handback::{DrawPos, FinishedDepth, HandbackRefusal, PassRecord, Recorder, RenderedDepth, plan_finish, queue_class};
-
-/// The pass-end hand-back of a native depth pass (RRES-HANDBACK-API (b)): native pass completion.
-/// The decision is `handback::plan_finish`; this reads the executor for it and records the end.
-impl Exec {
-    /// Ends the open rendering instance of the claimed depth image and orders its writes, after
-    /// verifying the instance is the record's own: the same image, view (so mip and layer), area
-    /// and last draw, in the claimed batch, on the graphics queue. The recorder binds every depth
-    /// attachment in GENERAL and transitions none, so GENERAL is the layout it leaves; a recorder
-    /// whose layouts are not its own (core2, held, past a run) refuses `depth_layout_unknown`.
-    /// One effective barrier follows (`end_rendering`'s: attachment writes before the next read or
-    /// write on this queue, tracking reset as for any pass end); a consumer on another queue needs
-    /// the record's proved submission dependency, listed in `FinishedDepth::cross_queue` for the
-    /// caller to give that queue. Nothing is recorded before every refusal has passed, and it
-    /// changes no old-core image fact: `publish_native_depth` is the compatibility step, and the
-    /// commands stay discardable until it accepts.
-    #[allow(dead_code)]
-    pub(in crate::gpu) fn finish_native_depth(&mut self, rec: &PassRecord) -> Result<FinishedDepth, HandbackRefusal> {
-        if !images::backing_armed() {
-            return Err(BackingRefusal::Unarmed.into());
-        }
-        rec.hold.recheck(self)?;
-        let rendered = self.rendering.as_ref();
-        let now = Recorder {
-            batch: self.batch_count,
-            queue: queue_class(self.deferred, self.acb50, self.compute_cp),
-            private_recorder: self.rec2 || self.held || self.past,
-            depth: rendered.and_then(|r| r.depth.as_ref()).map(|t| RenderedDepth { key: t.key, image: t.image, view: t.view, width: t.width, height: t.height }),
-            area: rendered.map_or((0, 0), |r| r.area),
-            last_draw: DrawPos { batch: self.last_draw_end.0, uses: self.last_draw_end.1 },
-            drops_barrier: super::super::tune::skip_barriers() & 1 != 0,
-        };
-        let done = plan_finish(rec, &now)?;
-        self.end_rendering();
-        Ok(done)
-    }
-}
-
 #[cfg(test)]
 mod native_pass_lower_draw_tests {
     use super::*;

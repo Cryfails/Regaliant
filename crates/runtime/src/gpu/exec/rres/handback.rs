@@ -9,7 +9,7 @@
 //! native: (b) is native pass completion; (c) is the compatibility boundary. Not yet checked.
 use ash::vk;
 
-use super::{BackingHold, BackingRefusal, Exec};
+use super::{BACKING_PIN_BATCHES, BackingHold, BackingRefusal, Exec, Recording, StampChecked};
 use crate::gpu::images::{self, ImageKey, Plane, ProvenTarget};
 
 /// A fact (a) read from the game's own packets and state, an explicit proved absence, or a fact
@@ -140,8 +140,9 @@ pub(in crate::gpu) struct PassRecord {
     pub guest_writes: Proved<Vec<GuestRange>>,
 }
 
-/// What `finish_native_depth` established, for `publish_native_depth` and the caller: the pass
-/// ended in the claimed batch, the layout it left, the one barrier it recorded.
+/// What `finish_native_depth` established, for `publish_native_depth` and the caller: the batch the
+/// pass's suffix is in (the batch recording at the close, the claim batch or a later one within the
+/// cap), the layout it left, the one barrier it recorded.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::gpu) struct FinishedDepth {
     pub batch: u64,
@@ -381,16 +382,53 @@ pub(in crate::gpu) fn clear_matches(
     meta == htile.base && known == Some(last.word) && kept.is_none() && layers_match
 }
 
-/// The executor's recording, as `finish_native_depth` reads it.
+/// Facts about the window between the bind and the close that only the CP walk and the guest seal
+/// can show (the lead's, from the packets), each a `Proved<()>` of something that must NOT have
+/// happened: `Absent` is the proof it did not, `Yes(())` that it did, `Unproved` that it is not known.
+/// Anything but `Absent` refuses `handback_commit_unproved`: the window's batches hold no native
+/// command of the pass, so only these can make accepting it expose partial work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::gpu) struct Window {
+    /// A batch ended inside the window and is not proved a room or boundary batch end (one that
+    /// recorded nothing of the pass).
+    pub batch_end_unproved: Proved<()>,
+    /// The closing executor is private (core2, held, past a run): its recording is not the CP's own.
+    pub closing_private: Proved<()>,
+    /// The seal shows a wait, signal or submission end inside the interval.
+    pub seal_wait_signal_or_submit: Proved<()>,
+    /// A mid-pass flush served a CPU label wait or a cross-queue wait on the pass.
+    pub flush_serves_wait: Proved<()>,
+}
+
+impl Window {
+    fn check(&self) -> Result<(), R> {
+        for fact in [self.batch_end_unproved, self.closing_private, self.seal_wait_signal_or_submit, self.flush_serves_wait] {
+            if fact != Proved::Absent {
+                return Err(R::HandbackCommitUnproved);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The close, as `finish_native_depth` reads it: the executor's recording state at the close (the
+/// batch recording then, Bk, where the pass's suffix is) and the suffix's own open instance (its
+/// Begin view, area and last draw: tree A's return), never the old core's open rendering.
 pub(in crate::gpu) struct Recorder {
-    pub batch: u64,
+    /// The executor, Bk (`recording.batch`), whether it is open, the live pin's token and the
+    /// "native pass room" batch ends still owed (counted toward the cap).
+    pub recording: Recording,
+    /// F1: the stamp's handles are compared below only with this proof.
+    pub checked: StampChecked,
     pub queue: u32,
     /// A core2 recorder, a held or a past-run executor: its notes and layouts are its own.
     pub private_recorder: bool,
-    /// The open rendering instance's depth attachment (None: no instance is open).
+    /// The suffix's Begin depth attachment, in GENERAL (None: no instance was begun).
     pub depth: Option<RenderedDepth>,
     pub area: (u32, u32),
+    /// The suffix's last draw: (Bk, uses at that draw).
     pub last_draw: DrawPos,
+    pub window: Window,
     /// A diagnosis switch would leave out the pass-end barrier.
     pub drops_barrier: bool,
 }
@@ -429,15 +467,19 @@ pub(in crate::gpu) fn check_consumers(own: u32, last: DrawPos, rec: &PassRecord)
     Ok(cross)
 }
 
-/// `finish_native_depth`'s decision, before it records anything: the open rendering is the
-/// claimed image, view, mip, layer, area and last draw of the record, in its graphics batch, with
-/// the layout this recorder keeps; every consumer is ordered.
+/// `finish_native_depth`'s decision, before it records anything: the suffix's instance is the
+/// claimed image, view, mip, layer, area and last draw of the record, in the batch recording at the
+/// close (the claim batch or a later one: same executor, live claim, within the cap, open, same
+/// mapping, `BackingHold::recheck_with`), with the layout this recorder keeps; the window facts are
+/// proved; every consumer is ordered.
 pub(in crate::gpu) fn plan_finish(rec: &PassRecord, now: &Recorder) -> Result<FinishedDepth, R> {
     let shape = check_record(rec)?;
     let stamp = rec.hold.stamp();
-    if now.batch != rec.hold.batch {
-        return Err(BackingRefusal::PassSpansBatches.into());
-    }
+    // (`now.checked`: the stamp's handles below mean the claimed image only after the close's
+    // `backing_check_try`; the executor's batch is not compared, the claim's rule is.)
+    let StampChecked(()) = now.checked;
+    rec.hold.recheck_with(now.recording)?;
+    now.window.check()?;
     // The layout is known only for the instance this recorder opened (always GENERAL).
     if now.private_recorder || now.queue != QUEUE_GRAPHICS {
         return Err(R::DepthLayoutUnknown);
@@ -456,7 +498,8 @@ pub(in crate::gpu) fn plan_finish(rec: &PassRecord, now: &Recorder) -> Result<Fi
     }
     // (The old core's instance renders the whole area: a smaller proved area is another pass.)
     let Some(last) = rec.last_draw.yes().copied() else { return Err(R::DepthContentsUnproved) };
-    if last != now.last_draw {
+    // (The suffix is recorded in Bk, so its last draw is Bk's.)
+    if last != now.last_draw || last.batch != now.recording.batch {
         return Err(R::DepthContentsUnproved);
     }
     let cross_queue = check_consumers(now.queue, last, rec)?;
@@ -464,7 +507,7 @@ pub(in crate::gpu) fn plan_finish(rec: &PassRecord, now: &Recorder) -> Result<Fi
         return Err(R::HandbackCommitUnproved);
     }
     Ok(FinishedDepth {
-        batch: now.batch,
+        batch: now.recording.batch,
         key: depth.key,
         image: depth.image,
         view: depth.view,
@@ -476,15 +519,22 @@ pub(in crate::gpu) fn plan_finish(rec: &PassRecord, now: &Recorder) -> Result<Fi
     })
 }
 
-/// Whether `done` is the finish of `rec`'s own pass (`publish_native_depth`).
+/// Whether `done` is the finish of `rec`'s own pass (`publish_native_depth`): in the claim batch or a
+/// later one within the cap, its last draw in that batch.
 pub(in crate::gpu) fn check_done(rec: &PassRecord, done: &FinishedDepth) -> Result<(), R> {
     let stamp = rec.hold.stamp();
     let last = rec.last_draw.yes().ok_or(R::DepthContentsUnproved)?;
+    if done.batch < rec.hold.batch {
+        return Err(BackingRefusal::PassSpansBatches.into());
+    }
+    if done.batch - rec.hold.batch >= BACKING_PIN_BATCHES {
+        return Err(BackingRefusal::PassBatchesOverCap.into());
+    }
     let pass_id = match &rec.setup_clear {
         Proved::Yes(c) => Some(c.pass_id),
         _ => None,
     };
-    let same = done.batch == rec.hold.batch
+    let same = done.last_draw.batch == done.batch
         && done.key == rec.target.key && done.key == stamp.key
         && done.image == stamp.image && done.view == stamp.view
         && done.layout == RECORDER_DEPTH_LAYOUT && done.barriers == 1
@@ -530,9 +580,21 @@ pub(in crate::gpu) mod fixture {
     pub const BATCH: u64 = 7;
     pub const LAST: DrawPos = DrawPos { batch: BATCH, uses: 40 };
 
+    /// The executor's recording state when the close is in `batch`: the fixture's executor and pin.
+    pub fn recording(map_gen: u64, batch: u64) -> Recording {
+        Recording { executor: 1, batch, open: true, open_gen: 3, map_gen, pin_token: 1, room_batch_ends: 0 }
+    }
+
+    /// Every window fact proved absent.
+    pub fn clear_window() -> Window {
+        Window {
+            batch_end_unproved: Proved::Absent, closing_private: Proved::Absent,
+            seal_wait_signal_or_submit: Proved::Absent, flush_serves_wait: Proved::Absent,
+        }
+    }
+
     pub fn hold(stamp: BackingStamp) -> BackingHold {
-        let now = super::super::Recording { executor: 1, batch: BATCH, open: true, open_gen: 3, map_gen: stamp.mapping_epoch, pin_token: 1 };
-        BackingHold::new(stamp, now)
+        BackingHold::new(stamp, recording(stamp.mapping_epoch, BATCH))
     }
 
     pub fn ops(load: vk::AttachmentLoadOp) -> AspectOps {
@@ -587,11 +649,22 @@ pub(in crate::gpu) mod fixture {
         }
     }
 
-    /// The executor as `plan_finish` reads it, matching `record`.
+    /// `rec` as a pass claimed in `BATCH` whose suffix closes in `batch`: its last draw and consumers are in that batch.
+    pub fn close_in(rec: &mut PassRecord, batch: u64) {
+        rec.last_draw = Proved::Yes(DrawPos { batch, uses: LAST.uses });
+        rec.consumers = Proved::Yes(vec![Consumer {
+            aspect: vk::ImageAspectFlags::DEPTH, queue: QUEUE_GRAPHICS, pos: DrawPos { batch, uses: 90 },
+            writes: false, submit_after: Proved::Absent,
+        }]);
+    }
+
+    /// The executor as `plan_finish` reads it, matching `record` (a close in the claim batch, `BATCH`).
     pub fn recorder(rec: &PassRecord) -> Recorder {
         let (w, h) = extent_of(&rec.target);
         Recorder {
-            batch: BATCH,
+            recording: recording(rec.hold.map_gen, BATCH),
+            checked: StampChecked(()),
+            window: clear_window(),
             queue: QUEUE_GRAPHICS,
             private_recorder: false,
             depth: Some(RenderedDepth {
@@ -799,7 +872,11 @@ mod tests {
             rcase("another mip's extent", |n| n.depth.as_mut().unwrap().width = 32, "depth_contents_unproved"),
             rcase("another area", |n| n.area = (32, 64), "depth_contents_unproved"),
             rcase("another last draw", |n| n.last_draw = DrawPos { batch: BATCH, uses: 41 }, "depth_contents_unproved"),
-            rcase("another batch", |n| n.batch = BATCH + 1, "backing_pass_spans_batches"),
+            rcase("a close not in its last draw's batch", |n| n.recording.batch = BATCH + 1, "depth_contents_unproved"),
+            rcase("another executor", |n| n.recording.executor = 2, "backing_pass_spans_batches"),
+            rcase("no batch open", |n| n.recording.open = false, "backing_pass_spans_batches"),
+            rcase("the claim's pin is not the executor's", |n| n.recording.pin_token = 2, "backing_pass_batch_dropped"),
+            rcase("the mapping moved", |n| n.recording.map_gen += 1, "backing_remapped"),
             rcase("no barrier would be recorded", |n| n.drops_barrier = true, "handback_commit_unproved"),
         ];
         for (what, change, want) in cases {
@@ -807,6 +884,101 @@ mod tests {
             change(&mut now);
             assert_eq!(name(plan_finish(&rec, &now)), want, "{what}");
         }
+    }
+
+    /// The record claimed in `BATCH` and closing in `batch`, and the recorder of that close.
+    fn closing(batch: u64) -> (PassRecord, Recorder) {
+        let mut rec = proved();
+        close_in(&mut rec, batch);
+        let mut now = recorder(&rec);
+        now.recording.batch = batch;
+        now.last_draw = DrawPos { batch, uses: LAST.uses };
+        (rec, now)
+    }
+
+    #[test]
+    fn rres_handback_a_close_in_a_later_batch_within_the_cap_is_accepted() {
+        // (The claim batch, then up to five crossings: the 6th batch is the last one allowed.)
+        for batch in BATCH..BATCH + BACKING_PIN_BATCHES {
+            let (rec, now) = closing(batch);
+            let done = plan_finish(&rec, &now).unwrap_or_else(|why| panic!("batch {batch}: {why}"));
+            assert_eq!((done.batch, done.last_draw.batch, done.barriers, done.layout), (batch, batch, 1, vk::ImageLayout::GENERAL), "batch {batch}");
+            assert_eq!(check_done(&rec, &done), Ok(()), "batch {batch}");
+        }
+        // (A close that crossed batches in a later generation is not refused for it: open_gen is not compared.)
+        let (rec, mut now) = closing(BATCH + 3);
+        now.recording.open_gen += 5;
+        assert!(plan_finish(&rec, &now).is_ok());
+    }
+
+    #[test]
+    fn rres_handback_over_the_cap_refuses_and_the_room_batch_end_counts_toward_it() {
+        let last = BATCH + BACKING_PIN_BATCHES - 1;
+        // (The 7th batch.)
+        let (rec, now) = closing(last + 1);
+        assert_eq!(name(plan_finish(&rec, &now)), "backing_pass_batches_over_cap");
+        // (The 6th batch is allowed; one "native pass room" batch end the close still owes makes it a 7th.)
+        let (rec, mut now) = closing(last);
+        assert!(plan_finish(&rec, &now).is_ok());
+        now.recording.room_batch_ends = 1;
+        assert_eq!(name(plan_finish(&rec, &now)), "backing_pass_batches_over_cap");
+        // (One batch earlier, the same owed end still fits.)
+        let (rec, mut now) = closing(last - 1);
+        now.recording.room_batch_ends = 1;
+        assert!(plan_finish(&rec, &now).is_ok());
+        now.recording.room_batch_ends = 2;
+        assert_eq!(name(plan_finish(&rec, &now)), "backing_pass_batches_over_cap");
+        // (A done made in the 7th batch, or before the claim, is not this pass's.)
+        let rec = proved();
+        for (batch, want) in [(BATCH + BACKING_PIN_BATCHES, "backing_pass_batches_over_cap"), (BATCH - 1, "backing_pass_spans_batches")] {
+            let mut done = finished(&rec);
+            done.batch = batch;
+            done.last_draw.batch = batch;
+            assert_eq!(check_done(&rec, &done).map_err(|why| why.name()), Err(want));
+        }
+    }
+
+    #[test]
+    fn rres_handback_a_close_on_another_executor_refuses_spans_batches() {
+        for batch in [BATCH, BATCH + 2] {
+            let (rec, mut now) = closing(batch);
+            now.recording.executor = 2;
+            assert_eq!(name(plan_finish(&rec, &now)), "backing_pass_spans_batches", "batch {batch}");
+        }
+        // (A close before the claim batch, or on no open batch.)
+        let (rec, mut now) = closing(BATCH - 1);
+        assert_eq!(name(plan_finish(&rec, &now)), "backing_pass_spans_batches");
+        now.recording.batch = BATCH;
+        now.recording.open = false;
+        assert_eq!(name(plan_finish(&rec, &now)), "backing_pass_spans_batches");
+    }
+
+    #[test]
+    fn rres_handback_each_window_fact_not_proved_absent_refuses_commit_unproved() {
+        fn wcase(what: &'static str, change: fn(&mut Window, Proved<()>)) -> (&'static str, fn(&mut Window, Proved<()>)) {
+            (what, change)
+        }
+        let cases = [
+            wcase("a batch end not proved boundary only", |w, p| w.batch_end_unproved = p),
+            wcase("the closing executor is private", |w, p| w.closing_private = p),
+            wcase("the seal shows a wait, signal or submission end", |w, p| w.seal_wait_signal_or_submit = p),
+            wcase("a mid-pass flush serves a CPU label or cross-queue wait", |w, p| w.flush_serves_wait = p),
+        ];
+        // (The batch changed inside the window: the crossings themselves are fine, the proof is what counts.)
+        for (what, set) in cases {
+            for fact in [Proved::Yes(()), Proved::Unproved("x")] {
+                let (rec, mut now) = closing(BATCH + 2);
+                set(&mut now.window, fact);
+                assert_eq!(name(plan_finish(&rec, &now)), "handback_commit_unproved", "{what}: {fact:?}");
+            }
+            let (rec, mut now) = closing(BATCH + 2);
+            set(&mut now.window, Proved::Absent);
+            assert!(plan_finish(&rec, &now).is_ok(), "{what}");
+        }
+        // (A private recorder that the window did not show still refuses by the layout name.)
+        let (rec, mut now) = closing(BATCH + 2);
+        now.private_recorder = true;
+        assert_eq!(name(plan_finish(&rec, &now)), "depth_layout_unknown");
     }
 
     #[test]

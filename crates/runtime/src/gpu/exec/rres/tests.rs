@@ -165,7 +165,7 @@ fn backing_stamp() -> BackingStamp {
 }
 
 fn recording(batch: u64, open_gen: u64) -> Recording {
-    Recording { executor: 3, batch, open: true, open_gen, map_gen: MAP, pin_token: PIN }
+    Recording { executor: 3, batch, open: true, open_gen, map_gen: MAP, pin_token: PIN, room_batch_ends: 0 }
 }
 
 #[test]
@@ -292,36 +292,48 @@ fn rres_backing_pin_lets_a_pass_span_batches_up_to_the_cap() {
     assert_eq!(hold.recheck_with(Recording { pin_token: PIN + 1, ..recording(6, 40) }), Err(PassBatchDropped));
     assert_eq!(hold.recheck_with(Recording { pin_token: 0, ..recording(6, 40) }), Err(PassBatchDropped));
     assert_eq!(hold.recheck_with(recording(4, 40)), Err(PassSpansBatches));
+    // (The close's own room batch end counts like a batch reached: F6.)
+    let room = |batch, ends| Recording { room_batch_ends: ends, ..recording(batch, 40) };
+    assert_eq!(hold.recheck_with(room(5 + BACKING_PIN_BATCHES - 1, 0)), Ok(()));
+    assert_eq!(hold.recheck_with(room(5 + BACKING_PIN_BATCHES - 1, 1)), Err(PassBatchesOverCap));
+    assert_eq!(hold.recheck_with(room(5 + BACKING_PIN_BATCHES - 2, 1)), Ok(()));
+    assert_eq!(hold.recheck_with(room(5, u64::MAX)), Err(PassBatchesOverCap));
     // (A remap between batches: the end compare names it.)
     assert_eq!(hold.recheck_with(Recording { map_gen: MAP + 1, ..recording(7, 40) }), Err(Remapped));
 }
 
 #[test]
-fn rres_backing_hold_still_refuses_another_executor_a_closed_or_moved_generation() {
+fn rres_backing_hold_refuses_another_executor_or_a_closed_batch_but_not_a_moved_generation() {
     use BackingRefusal::*;
     let hold = BackingHold::new(backing_stamp(), recording(5, 40));
     assert_eq!(hold.stamp().incarnation, 7);
-    assert_eq!(hold.recheck_with(recording(5, 41)), Err(PassSpansBatches));
+    // (The close may be in a later batch of a later generation: open_gen is not compared.)
+    assert_eq!(hold.recheck_with(recording(5, 41)), Ok(()));
+    assert_eq!(hold.recheck_with(recording(8, 99)), Ok(()));
     assert_eq!(hold.recheck_with(Recording { open: false, ..recording(5, 40) }), Err(PassSpansBatches));
     assert_eq!(hold.recheck_with(Recording { executor: 4, ..recording(5, 40) }), Err(PassSpansBatches));
+    // (Another executor refuses whatever batch it is in.)
+    assert_eq!(hold.recheck_with(Recording { executor: 4, ..recording(7, 40) }), Err(PassSpansBatches));
 }
 
 #[test]
-fn rres_backing_a_batch_submitted_or_closed_mid_pass_refuses_commit_unproved() {
+fn rres_backing_a_batch_submitted_or_closed_mid_pass_no_longer_refuses_by_itself() {
     let hold = BackingHold::new(backing_stamp(), recording(5, 40));
     let mut slot = pinned(&hold);
     assert_eq!(slot.token(), PIN);
     // (Asked for, not submitted: nothing is recorded; a pass ending in its claim batch is as before.)
     assert!(slot.keeps(false));
     assert_eq!(hold.recheck_with(recording(5, 40)), Ok(()));
-    // (A submit, or a close, or a closed list's submit: the pin keeps the generation and notes it.)
+    // (A submit, or a close, or a closed list's submit: the pin keeps the generation and notes it. The
+    // batches before the close hold no native command of the pass, so the compare passes; what can
+    // make acceptance expose partial work is the window's proved facts, `handback::Window`.)
     assert!(slot.keeps(true));
     for batch in [5, 6] {
-        assert_eq!(hold.recheck_with(recording(batch, 40)), Err(BackingRefusal::CommitUnproved), "batch {batch}");
+        assert_eq!(hold.recheck_with(recording(batch, 40)), Ok(()), "batch {batch}");
     }
     // (Under the hand-back's existing name.)
     assert_eq!(HandbackRefusal::from(BackingRefusal::CommitUnproved).name(), "handback_commit_unproved");
-    // (Another refusal goes first: a broken pin, the cap.)
+    // (Another refusal still applies: the cap.)
     assert_eq!(hold.recheck_with(recording(5 + BACKING_PIN_BATCHES, 40)), Err(BackingRefusal::PassBatchesOverCap));
 }
 

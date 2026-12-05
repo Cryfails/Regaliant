@@ -1341,7 +1341,7 @@ impl BindFailureKind {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct BindFailure {
     read: BindRead,
     address: u64,

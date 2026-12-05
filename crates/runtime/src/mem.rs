@@ -229,6 +229,72 @@ pub fn prot_at(a: u64) -> Option<u32> {
     MEM.lock().find(a).filter(|v| v.kind != VmaKind::Reserved).map(|v| v.prot)
 }
 
+/// What `gpu_write_class` found for a guest range (a read-only census of the title's own prot bits; count only).
+/// Unreadable* never mean yes. Precedence when several apply: unreadable, unmapped, refused kind, born, gpu write, alias.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GpuWriteClass {
+    /// Empty or overflowing range.
+    UnreadableRange,
+    /// `MEM.try_lock()` failed.
+    UnreadableLock,
+    /// A Flexible piece with more than one alias slot, or a Direct piece whose physical range overflows.
+    UnreadableAlias,
+    /// Some byte is in no mapping or in a Reserved one.
+    Unmapped,
+    /// Some piece is a Module or Internal mapping or a file mmap (their prot is ours, not the title's).
+    RefusedKind,
+    /// Some piece was born after `arm_flip`.
+    Born,
+    /// Some piece has `PROT_GPU_WRITE`.
+    GpuWrite,
+    /// A Direct piece's physical range overlaps another Direct mapping with `PROT_GPU_WRITE`.
+    AliasGpuWrite,
+    NoGpuWrite,
+}
+
+/// `gpu_write_class_in` over the live table, without waiting for the lock.
+pub(crate) fn gpu_write_class(lo: u64, hi: u64, arm_flip: u64) -> GpuWriteClass {
+    match MEM.try_lock() {
+        Some(g) => gpu_write_class_in(&g.vmas, lo, hi, arm_flip),
+        None => GpuWriteClass::UnreadableLock,
+    }
+}
+
+/// Walks every piece of `[lo, hi)` in `vmas` (read only) and classifies the range.
+pub(crate) fn gpu_write_class_in(vmas: &BTreeMap<u64, Vma>, lo: u64, hi: u64, arm_flip: u64) -> GpuWriteClass {
+    use GpuWriteClass as C;
+    if lo >= hi {
+        return C::UnreadableRange;
+    }
+    let (mut unreadable, mut unmapped, mut refused, mut born, mut gpu, mut alias) = (false, false, false, false, false, false);
+    let mut at = lo;
+    while at < hi {
+        let Some(v) = vmas.range(..=at).next_back().map(|(_, v)| v).filter(|v| at < v.end() && v.kind != VmaKind::Reserved) else {
+            unmapped = true;
+            at = vmas.range(at + 1..).next().map_or(hi, |(s, _)| *s).min(hi);
+            continue;
+        };
+        let end = v.end().min(hi);
+        refused |= matches!(v.kind, VmaKind::Module | VmaKind::Internal) || v.name == "mmap-file";
+        born |= v.born > arm_flip;
+        gpu |= v.prot & PROT_GPU_WRITE != 0;
+        match v.kind {
+            VmaKind::Flexible => unreadable |= v.slots.count_ones() > 1,
+            VmaKind::Direct => match v.phys.checked_add(at - v.start).and_then(|p| Some((p, p.checked_add(end - at)?))) {
+                Some((p_lo, p_end)) => {
+                    alias |= vmas.values().any(|o| o.kind == VmaKind::Direct && o.start != v.start && o.prot & PROT_GPU_WRITE != 0
+                        && o.phys < p_end && p_lo < o.phys.saturating_add(o.size));
+                }
+                None => unreadable = true,
+            },
+            _ => {}
+        }
+        at = end;
+    }
+    if unreadable { C::UnreadableAlias } else if unmapped { C::Unmapped } else if refused { C::RefusedKind }
+    else if born { C::Born } else if gpu { C::GpuWrite } else if alias { C::AliasGpuWrite } else { C::NoGpuWrite }
+}
+
 /// The memory type the title allocated the direct memory under `a` with
 /// (None: unmapped or not direct memory).
 pub fn mtype_at(a: u64) -> Option<i32> {

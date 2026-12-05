@@ -2009,12 +2009,6 @@ fn prebuild_on() -> bool {
     *ON.get_or_init(|| std::env::var("DS_NATIVE_PREBUILD").ok().as_deref() != Some("0"))
 }
 
-/// `DS_NATIVE_SLOT_CLASS=0`: an empty image slot (a null T#) left out of a variant's classes, so
-/// typed with the translator's default (float), as before 2026-12-05 (`Run::image_classes`).
-fn slot_class_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("DS_NATIVE_SLOT_CLASS").ok().as_deref() != Some("0"))
-}
 
 /// `DS_NATIVE_MISS_AHEAD=0`: a pipeline missing at its use made alone on the executor's thread,
 /// the queued work's other missing ones each at its own use, as before 2026-12-05
@@ -2022,6 +2016,29 @@ fn slot_class_on() -> bool {
 fn miss_ahead_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("DS_NATIVE_MISS_AHEAD").ok().as_deref() != Some("0"))
+}
+
+/// General first (compute; `DS_NATIVE_GENERAL_FIRST=0` off): a dispatch whose specialized
+/// pipeline is not ready (its key's `LOD_OFF` and `FMT_TAG` entries: no LOD statistics, its typed
+/// buffers' formats baked in) runs with its program's general pipeline, the key without those
+/// entries (the statistics kept, the formats decoded from the V#s, `FORMAT_RT`: the same results,
+/// more GPU time), one for all of its specializations. The specialized one is built behind it on
+/// the preparation's queue (taken when no look-ahead job waits) and used once done. The kept
+/// variants (local-data/native-prep/variants.txt after the survey) are 2,974 compute pipelines,
+/// 1,917 without those entries: a first visit waits for about a third fewer compiles
+/// (NATIVE-FINDINGS.md 2026-12-05).
+fn general_first_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DS_NATIVE_GENERAL_FIRST").ok().as_deref() != Some("0"))
+}
+
+/// A variant's classes without its specializations' entries (`LOD_OFF`, `FMT_TAG`), when it has
+/// any (`general_first_on`).
+fn general_classes(classes: &[(usize, rdna::translate::NumClass)]) -> Option<Vec<(usize, rdna::translate::NumClass)>> {
+    if !classes.iter().any(|&(r, _)| r == LOD_OFF || r & FMT_TAG != 0) {
+        return None;
+    }
+    Some(classes.iter().copied().filter(|&(r, _)| r != LOD_OFF && r & FMT_TAG == 0).collect())
 }
 
 impl Prebuild {
@@ -2078,6 +2095,16 @@ impl Prebuild {
     fn begin(&mut self, key: PreKey) -> bool {
         self.inflight.insert(key);
         self.claimed.lock().insert(key)
+    }
+
+    /// `key` started on the preparation's queue, built when no look-ahead job waits (general
+    /// first's specialized pipelines, `general_first_on`); false when it was begun already.
+    fn begin_low(&mut self, key: PreKey, job: PreJob) -> bool {
+        if !self.begin(key) {
+            return false;
+        }
+        let _ = self.tx_prep.send((key, job));
+        true
     }
 
     /// The pipeline built for `key`, waiting for it while it is being built; None when none was
@@ -9266,6 +9293,10 @@ struct XStats {
     miss_scans: u64,
     miss_started: u64,
     miss_time: Duration,
+    /// General first (`general_first_on`): dispatches run with their program's general pipeline
+    /// while their specialized one was not ready, and the specialized ones started behind.
+    general_used: u64,
+    general_low: u64,
     /// Kept variants started at the executor's start (`Run::start_prep`).
     prep_started: u64,
     /// `DS_NATIVE_ORDER_WATCH=<consumer hash>,<producer hash>` (diagnosis): the producer's runs,
@@ -9655,11 +9686,6 @@ struct Run {
     queues: BTreeMap<u32, VecDeque<Op>>,
     /// `miss_ahead`: per queue, the arrival order (`seqs`) of the last op it scanned.
     miss_scanned: BTreeMap<u32, u64>,
-    /// `image_classes`: each program's image slots' classes in the variants made (`learn_slots`),
-    /// by the program's layout (its address: programs live for the run) and the slot's resource.
-    slot_class: std::cell::RefCell<crate::gpu::fx::Map<(usize, usize), rdna::translate::NumClass>>,
-    /// `image_classes`: the empty image slots typed by their slot's learned class, a count.
-    slot_hits: std::cell::Cell<u64>,
     /// Dword addresses: the values the executor's CP writes gave them.
     labels: crate::gpu::fx::Map<u64, u32>,
     /// Dword addresses: the queues whose CP writes (run or pending) target
@@ -9838,11 +9864,29 @@ impl Run {
                     if self.prebuild.is_none() {
                         self.prebuild = Some(Prebuild::start(self.ex.pipe_factory()));
                     }
+                    // (General first: its general pipeline now, the specialized one behind.)
+                    let general = general_first_on().then(|| general_classes(&classes)).flatten().map(|gc| {
+                        let gkey = (pkey.0, pkey.1, pkey.2, pkey.3, class_key(&gc), batched);
+                        (gkey, self.pipe_spec(d, &gc, batched))
+                    });
                     let pb = self.prebuild.as_mut().unwrap();
                     pb.seen.insert(pid);
-                    if !self.pipes.contains_key(&key) && pb.begin(PreKey::Cs(key)) {
-                        let _ = pb.tx.send((PreKey::Cs(key), PreJob::Cs(d.prog, spec)));
-                        self.stats.prebuilds += 1;
+                    match general {
+                        Some((gkey, gspec)) => {
+                            if !self.pipes.contains_key(&gkey) && pb.begin(PreKey::Cs(gkey)) {
+                                let _ = pb.tx.send((PreKey::Cs(gkey), PreJob::Cs(d.prog, gspec)));
+                                self.stats.prebuilds += 1;
+                            }
+                            if !self.pipes.contains_key(&key) && pb.begin_low(PreKey::Cs(key), PreJob::Cs(d.prog, spec)) {
+                                self.stats.general_low += 1;
+                            }
+                        }
+                        None => {
+                            if !self.pipes.contains_key(&key) && pb.begin(PreKey::Cs(key)) {
+                                let _ = pb.tx.send((PreKey::Cs(key), PreJob::Cs(d.prog, spec)));
+                                self.stats.prebuilds += 1;
+                            }
+                        }
                     }
                 }
             }
@@ -13554,8 +13598,8 @@ impl Run {
                     }
                     crate::info!("native exec: compute pipelines so far: {} made on the executor's thread, {} taken built ahead of {} started (building {:.0} ms in all wherever it ran; the dispatches waiting {:.0} ms for the ones built ahead)", self.stats.pipes.saturating_sub(self.stats.prebuilt), self.stats.prebuilt, self.stats.prebuilds, self.stats.compile.as_secs_f64() * 1e3, self.stats.prebuild_wait.as_secs_f64() * 1e3);
                     crate::info!("native exec: graphics pipelines so far: {} made at their draw on the executor's thread ({:.0} ms), {} taken built ahead of {} started (the draws waiting {:.0} ms for the ones built ahead)", self.stats.gfx_pipes.saturating_sub(self.stats.gfx_prebuilt), self.stats.gfx_inline.as_secs_f64() * 1e3, self.stats.gfx_prebuilt, self.stats.gfx_prebuilds, self.stats.gfx_prebuild_wait.as_secs_f64() * 1e3);
-                    if self.stats.miss_scans > 0 || self.slot_hits.get() > 0 {
-                        crate::info!("native exec: pipelines started on the workers at a miss so far: {} for the work queued then ({} scans, {:.1} ms); empty image slots typed by their slot's class: {}", self.stats.miss_started, self.stats.miss_scans, self.stats.miss_time.as_secs_f64() * 1e3, self.slot_hits.get());
+                    if self.stats.miss_scans > 0 || self.stats.general_used > 0 {
+                        crate::info!("native exec: pipelines started on the workers at a miss so far: {} for the work queued then ({} scans, {:.1} ms); general first: {} dispatches with their general pipeline, {} specialized ones started behind", self.stats.miss_started, self.stats.miss_scans, self.stats.miss_time.as_secs_f64() * 1e3, self.stats.general_used, self.stats.general_low);
                     }
                     if let Some(pb) = self.prebuild.as_ref().filter(|_| self.stats.prep_started > 0) {
                         let ready = pb.done.0.lock().keys().filter(|k| pb.prep_keys.contains(k)).count();
@@ -13918,38 +13962,9 @@ impl Run {
     /// (`miss_scanned`); a key whose op changes before its use (a T# read again) is made there.
     fn miss_ahead(&mut self) {
         let t = Instant::now();
-        // (The queued work's filled image slots learned first, so that a variant with an empty
-        // slot is keyed by the slot's class even when its filled form comes later in the queue:
-        // one pipeline for both, `image_classes`.)
-        if slot_class_on() {
-            for (&q, ops) in &self.queues {
-                let seqs = self.seqs.get(&q);
-                let from = self.miss_scanned.get(&q).copied();
-                for (i, o) in ops.iter().enumerate() {
-                    if let (Some(s), Some(f)) = (seqs.and_then(|s| s.get(i)).copied(), from) {
-                        if s <= f {
-                            continue;
-                        }
-                    }
-                    match o {
-                        Op::Dispatch(d) => {
-                            let c = self.image_classes(&d.prog.layout, d.rec.words());
-                            self.learn_slots(&d.prog.layout, &c);
-                        }
-                        Op::Draw(d) => {
-                            let c = self.image_classes(&d.vs.0.layout, d.vs.2.words());
-                            self.learn_slots(&d.vs.0.layout, &c);
-                            if let Some(x) = d.ps.as_ref() {
-                                let c = self.image_classes(&x.0.layout, x.2.words());
-                                self.learn_slots(&x.0.layout, &c);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
         let mut jobs: Vec<(u64, PreKey, PreJob)> = Vec::new();
+        // (General first's specialized pipelines, for the preparation's queue.)
+        let mut low: Vec<(PreKey, PreJob)> = Vec::new();
         let mut marks: Vec<(u32, u64)> = Vec::new();
         {
             let claimed: HashSet<PreKey> = self.prebuild.as_ref().map(|p| p.claimed.lock().clone()).unwrap_or_default();
@@ -13993,6 +14008,19 @@ impl Run {
                                 continue;
                             }
                             let spec = self.pipe_spec(d, &classes, batched);
+                            // (General first: its general pipeline with the others, the
+                            // specialized one behind.)
+                            if let Some(gc) = general_first_on().then(|| general_classes(&classes)).flatten() {
+                                let gkey = (pkey.0, pkey.1, pkey.2, pkey.3, class_key(&gc), batched);
+                                let g = PreKey::Cs(gkey);
+                                low.push((k, PreJob::Cs(d.prog, spec)));
+                                if self.pipes.contains_key(&gkey) || claimed.contains(&g) || !mine.insert(g) {
+                                    continue;
+                                }
+                                let gspec = self.pipe_spec(d, &gc, batched);
+                                jobs.push((seq.unwrap_or(u64::MAX), g, PreJob::Cs(d.prog, gspec)));
+                                continue;
+                            }
                             jobs.push((seq.unwrap_or(u64::MAX), k, PreJob::Cs(d.prog, spec)));
                         }
                         _ => {}
@@ -14007,7 +14035,7 @@ impl Run {
             self.miss_scanned.insert(q, l);
         }
         self.stats.miss_scans += 1;
-        if !jobs.is_empty() {
+        if !jobs.is_empty() || !low.is_empty() {
             // (The nearest first: the workers take their jobs in the order sent.)
             jobs.sort_by_key(|j| j.0);
             if self.prebuild.is_none() {
@@ -14018,6 +14046,11 @@ impl Run {
                     if pb.begin(k) {
                         let _ = pb.tx.send((k, job));
                         self.stats.miss_started += 1;
+                    }
+                }
+                for (k, job) in low {
+                    if pb.begin_low(k, job) {
+                        self.stats.general_low += 1;
                     }
                 }
             }
@@ -14125,34 +14158,9 @@ impl Run {
         }
     }
 
-    /// A variant's image classes kept for its program's empty slots (`image_classes`): at a
-    /// variant made (`dispatch`, `draw`), so not per command. Its buffers' format entries passed
-    /// over.
-    fn learn_slots(&self, layout: &rdna::translate::native::Layout, classes: &[(usize, rdna::translate::NumClass)]) {
-        if !slot_class_on() {
-            return;
-        }
-        let lp = layout as *const rdna::translate::native::Layout as usize;
-        let mut m = self.slot_class.borrow_mut();
-        for &(r, c) in classes {
-            if r == LOD_OFF || r & FMT_TAG != 0 {
-                continue;
-            }
-            m.insert((lp, r), c);
-        }
-    }
 
-    /// A program's image slots' number classes as its record names them (the module typed by them,
-    /// a pipeline per signature). An empty slot (a null T#, or a table of none) takes the class
-    /// its slot has in the variants made (`slot_class`), so it is the filled variant's module: most
-    /// variants differed only by an empty slot, typed float (the translator's default) where the
-    /// slot holds an integer image when filled, each compiled (NATIVE-FINDINGS.md 2026-12-05,
-    /// the kept variants: 2,926 compute modules -> 1,886, 5,742 graphics -> 2,331). An empty
-    /// slot reads no view either way (its index names none).
     fn image_classes(&self, layout: &rdna::translate::native::Layout, rec: &[u32]) -> Vec<(usize, rdna::translate::NumClass)> {
         use rdna::translate::native::HandleKind as H;
-        let lp = layout as *const rdna::translate::native::Layout as usize;
-        let known = slot_class_on().then(|| self.slot_class.borrow());
         layout
             .handles
             .iter()
@@ -14162,16 +14170,8 @@ impl Run {
                     H::Sampled { .. } | H::Sampled3dOr2d { .. } => self.img.view_class(idx(0), false),
                     H::Storage { .. } | H::StorageMips { .. } => self.img.view_class(idx(0), true),
                     H::Table { .. } => (0..::native::record::TABLE_LEN as usize).find_map(|k| self.img.view_class(idx(k), false)),
-                    H::Sampler => return None,
-                };
-                let c = match c {
-                    Some(c) => c,
-                    None => {
-                        let c = *known.as_ref()?.get(&(lp, h.resource))?;
-                        self.slot_hits.set(self.slot_hits.get() + 1);
-                        c
-                    }
-                };
+                    H::Sampler => None,
+                }?;
                 Some((h.resource, c))
             })
             .collect()
@@ -14807,14 +14807,42 @@ impl Run {
             self.streak.1 = 0;
         }
         let batched = small && runs_on() && alone() && self.batchable.contains(&pkey);
-        let key = (pkey.0, pkey.1, pkey.2, pkey.3, pkey.4, batched);
+        let spec_key = (pkey.0, pkey.1, pkey.2, pkey.3, pkey.4, batched);
+        // (General first, `general_first_on`: the specialized pipeline not done, its general one
+        // made, begun, or neither begun: the general one, the specialized one behind it.)
+        let mut key = spec_key;
+        if !self.pipes.contains_key(&spec_key) && general_first_on() && prebuild_on() && alone() {
+            if let Some(gc) = general_classes(&classes) {
+                let gkey = (pkey.0, pkey.1, pkey.2, pkey.3, class_key(&gc), batched);
+                let (k_done, k_begun, g_begun) = match self.prebuild.as_ref() {
+                    Some(p) => (p.done.0.lock().contains_key(&PreKey::Cs(spec_key)), p.inflight.contains(&PreKey::Cs(spec_key)), p.inflight.contains(&PreKey::Cs(gkey))),
+                    None => (false, false, false),
+                };
+                if !k_done && (self.pipes.contains_key(&gkey) || g_begun || !k_begun) {
+                    // (Kept for the preparation of later runs as the specialized one, `prep`.)
+                    if !k_begun {
+                        super::prep::note(&super::prep::Variant::Cs { prog: d.prog.id, wave64: d.wave64, local: d.local, rsrc2: d.rsrc2, classes: classes.clone(), batched });
+                        let spec = self.pipe_spec(&d, &classes, batched);
+                        if self.prebuild.is_none() {
+                            self.prebuild = Some(Prebuild::start(self.ex.pipe_factory()));
+                        }
+                        if self.prebuild.as_mut().is_some_and(|p| p.begin_low(PreKey::Cs(spec_key), PreJob::Cs(d.prog, spec))) {
+                            self.stats.general_low += 1;
+                        }
+                    }
+                    self.stats.general_used += 1;
+                    key = gkey;
+                    classes = gc;
+                }
+            }
+        }
         if !self.pipes.contains_key(&key) {
-            // (Its image classes kept for the program's empty slots, `image_classes`.)
-            self.learn_slots(&d.prog.layout, &classes);
             // (The queued work's other missing pipelines started on the workers first.)
             self.miss_note(PreKey::Cs(key));
-            // (Kept for the preparation of later runs, `prep`.)
-            super::prep::note(&super::prep::Variant::Cs { prog: d.prog.id, wave64: d.wave64, local: d.local, rsrc2: d.rsrc2, classes: classes.clone(), batched });
+            // (Kept for the preparation of later runs, `prep`; a general one is not.)
+            if key == spec_key {
+                super::prep::note(&super::prep::Variant::Cs { prog: d.prog.id, wave64: d.wave64, local: d.local, rsrc2: d.rsrc2, classes: classes.clone(), batched });
+            }
             let spec = self.pipe_spec(&d, &classes, batched);
             CUR_PIPE_PROG.store(d.prog.hash, Ordering::Relaxed);
             // (Built ahead on a worker, `Prebuild`: taken, or waited for while it is being built.)
@@ -15116,10 +15144,6 @@ impl Run {
         };
         if !self.gfx.contains_key(&key) {
             // (Its image classes kept for the programs' empty slots, `image_classes`.)
-            self.learn_slots(&d.vs.0.layout, &vclasses);
-            if let Some(ps) = d.ps.as_ref() {
-                self.learn_slots(&ps.0.layout, &pclasses);
-            }
             // (The queued work's other missing pipelines started on the workers first.)
             self.miss_note(PreKey::Gfx(key));
             // (Kept for the preparation of later runs, `prep`.)
@@ -16017,8 +16041,13 @@ fn run(rx: Receiver<Msg>) {
             // the level load's memory peak, NATIVE-FINDINGS.md 2026-12-03 evening.)
             let cap = std::env::var("DS_NATIVE_PCACHE_MAX_MIB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(512) << 20;
             // (`DS_NATIVE_COLD=1`, a test: no file, every pipeline compiled, `gpu::cold`.)
+            // (`DS_NATIVE_PCACHE=0`, a test: no file, the modules as usual, so the driver's own
+            // cache alone serves what it holds.)
             let (n, over) = if ::native::gpu::cold().is_some() {
                 crate::info!("native exec: DS_NATIVE_COLD: every module unique to this boot, so every pipeline is compiled; the pipeline cache's file neither read nor written");
+                (0, false)
+            } else if std::env::var("DS_NATIVE_PCACHE").ok().as_deref() == Some("0") {
+                crate::info!("native exec: DS_NATIVE_PCACHE=0: the pipeline cache's file neither read nor written");
                 (0, false)
             } else {
                 g.load_pipeline_cache_capped(crate::paths().cache.join("native-pipelines.bin"), cap)
@@ -16089,7 +16118,7 @@ fn run(rx: Receiver<Msg>) {
             Err(e) => crate::warn!("native exec: alone mode: no written-bit map ({e}): ranges written back as before"),
         }
     }
-    let mut r = Run { miss_scanned: BTreeMap::new(), slot_class: Default::default(), slot_hits: Default::default(), wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), gath_lanes: VecDeque::new(), dma_dirty: Pages::default(), imports: None, known: Vec::new(), look_floor: 0, label_due: Default::default(), pending_labels: BTreeMap::new(), label_rel: Default::default(), win_copy: Default::default(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), landed_pg: Vec::new(), ranges_pending: VecDeque::new(), ab_phase: (0, 0, 0, Duration::ZERO), chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), op_n: 0, member_tpl: None, grave: Vec::new(), grave_tx: None, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), drain_note: None, share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new(), clear_ranges: HashMap::new(), clear_gpu_ids: [false; 256], clear_reads_seen: 0, clear_draws_at: 0, clear_play: 0, clear_light: 0, clear_open: false };
+    let mut r = Run { miss_scanned: BTreeMap::new(), wb_pending: Vec::new(), alone_ends: HashMap::new(), gather_due: false, held: Vec::new(), gpu_dirty: Pages::default(), dirty_gather: Pages::default(), gather_pending: VecDeque::new(), pending_union: Pages::default(), dirty_by_lane: Default::default(), gath_lanes: VecDeque::new(), dma_dirty: Pages::default(), imports: None, known: Vec::new(), look_floor: 0, label_due: Default::default(), pending_labels: BTreeMap::new(), label_rel: Default::default(), win_copy: Default::default(), gath_flip: Pages::default(), copied_at: Vec::new(), landed_at: Vec::new(), landed_pg: Vec::new(), ranges_pending: VecDeque::new(), ab_phase: (0, 0, 0, Duration::ZERO), chunk_t: None, batchable: Default::default(), streak: ((0, false, [0; 3], 0, 0), 0), prebuild: None, cond_seen: HashMap::new(), probed: false, depth_draws: 0, bisect: [0, 0, u64::MAX, 0], seqs: BTreeMap::new(), next_seq: 0, order: Vec::new(), seq: 0, cur_queue: 0, ex, queues: BTreeMap::new(), labels: Default::default(), writers: HashMap::new(), guest_too: HashSet::new(), pipes: Default::default(), img: super::images::Reg::default(), gfx: Default::default(), null_checked: Default::default(), last_gfx_key: None, last_tgt: None, prev_draw: false, rec_bufs: Default::default(), op_n: 0, member_tpl: None, grave: Vec::new(), grave_tx: None, blocked: HashMap::new(), flips: 0, flips_in: 0, cpu_labels: HashSet::new(), lost: None, timed_out: false, watch_last: None, watch_lines: 0, fresh: Default::default(), last_wait: HashMap::new(), pending_writes: Default::default(), stats: XStats::default(), drain_note: None, share_form: 0, share_n: 0, share_slots: [0; ::native::exec::SHARE_SLOTS], share_skipped: 0, sample_after: 0, cur_snap: HashMap::new(), holds: 0, last_rep: None, fill_decisions: HashMap::new(), clear_decisions: HashMap::new(), probe_checks: Vec::new(), frame_values: VecDeque::new(), win_level: Vec::new(), arm_faults_seen: 0, arm_pause_until: 0, arm_targets: [false; 256], arm_rounds: 0, arm_was_on: false, arm_cpu_was: false, private_ids: [false; 256], private_ids_at: 0, private_mibs: Vec::new(), private_armed: Vec::new(), clear_ranges: HashMap::new(), clear_gpu_ids: [false; 256], clear_reads_seen: 0, clear_draws_at: 0, clear_play: 0, clear_light: 0, clear_open: false };
     // (The pipelines kept from earlier runs started on the prebuild workers, NATIVE-DESIGN.md 8.1;
     // not with the translator's probe, whose spec they lack.)
     if alone() && prebuild_on() && super::prep::on() && probe_spec().is_none() {

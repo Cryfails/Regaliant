@@ -630,12 +630,20 @@ fn compile_time(args: Vec<String>, cwd: &std::path::Path) {
     // in the runtime's form (the touch test, held pages, partitioned lanes where the device has
     // them), the order alternated, both timed with their blocks. Run with `DS_NATIVE_COLD=1` so
     // the driver's caches miss.)
+    // (`--pair <a> <b>`: two forms of each such program, each a comma list of `marks` and
+    // `noguards` (no lane-guard branches, `Spec::lane_guards` off: each VALU result selected by
+    // the lane's active bit); `--marked` is `--pair "" marks`.)
     let mut marked = false;
+    let mut forms: [String; 2] = [String::new(), "marks".to_string()];
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--every" => every = it.next().and_then(|v| v.parse().ok()).unwrap_or(150).max(1),
             "--marked" => marked = true,
+            "--pair" => {
+                marked = true;
+                forms = [it.next().unwrap_or_default(), it.next().unwrap_or_default()];
+            }
             _ => root = Some(std::path::PathBuf::from(a)),
         }
     }
@@ -687,26 +695,44 @@ fn compile_time(args: Vec<String>, cwd: &std::path::Path) {
             if !pp.plan.resources.iter().any(|r| r.written) {
                 continue;
             }
-            let mut pm = native::compile::Prepared { kind: pp.kind, insts: pp.insts.clone(), plan: pp.plan.clone(), spec: pp.spec.clone() };
-            pm.spec.write_marks = true;
-            pm.spec.touch_test = true;
-            pm.spec.marks_held = true;
-            pm.spec.marks_part = gpu.partitioned;
-            let (Ok((out0, _)), Ok((out1, _))) = (native::compile::compile(&pp), native::compile::compile(&pm)) else { continue };
-            let blocks = [native::exec::spv_blocks(&out0.spirv), native::exec::spv_blocks(&out1.spirv)];
-            // (The runtime makes a marked module over the limit unmarked: timed as the plain one.)
-            let over = blocks[1] > native::exec::MARKED_BLOCKS_MAX;
+            // (Each side's form; a marked one over the limit made unmarked, as the runtime does.)
+            let form = |f: &str, marks: bool| {
+                let mut p = native::compile::Prepared { kind: pp.kind, insts: pp.insts.clone(), plan: pp.plan.clone(), spec: pp.spec.clone() };
+                let has = |t: &str| f.split(',').any(|x| x.trim() == t);
+                if marks && has("marks") {
+                    p.spec.write_marks = true;
+                    p.spec.touch_test = true;
+                    p.spec.marks_held = true;
+                    p.spec.marks_part = gpu.partitioned;
+                }
+                if has("noguards") {
+                    p.spec.lane_guards = false;
+                }
+                p
+            };
+            let mut outs = Vec::with_capacity(2);
+            let mut blocks = [0usize; 2];
+            let mut over = false;
+            for (k, f) in forms.iter().enumerate() {
+                let Ok((mut out, _)) = native::compile::compile(&form(f, true)) else { break };
+                if native::exec::spv_blocks(&out.spirv) > native::exec::MARKED_BLOCKS_MAX && f.split(',').any(|x| x.trim() == "marks") {
+                    over = true;
+                    let Ok((o, _)) = native::compile::compile(&form(f, false)) else { break };
+                    out = o;
+                }
+                blocks[k] = native::exec::spv_blocks(&out.spirv);
+                outs.push(out);
+            }
+            if outs.len() < 2 {
+                continue;
+            }
             if over {
                 overs += 1;
             }
-            let outs = [&out0, &out1];
             let mut times = [None, None];
             let order: [usize; 2] = if pairs.len() % 2 == 0 { [0, 1] } else { [1, 0] };
             for &which in &order {
-                if which == 1 && over {
-                    continue;
-                }
-                let out = outs[which];
+                let out = &outs[which];
                 let Ok((set0, layout)) = gpu.module_layout(&out.bindings) else { continue };
                 let code = native::gpu::cold_code(&out.spirv);
                 if let Ok((pipe, dt)) = gpu.compute_pipeline(&code, layout) {
@@ -718,11 +744,8 @@ fn compile_time(args: Vec<String>, cwd: &std::path::Path) {
                     gpu.device.destroy_descriptor_set_layout(set0, None);
                 }
             }
-            if over {
-                times[1] = times[0];
-            }
             if let [Some(a), Some(b)] = times {
-                println!("{origin} cs: {} instructions: plain {:.3} s ({} blocks), marked {:.3} s ({} blocks){}", pp.insts.len(), a, blocks[0], b, blocks[1], if over { ", over the limit: made unmarked" } else { "" });
+                println!("{origin} cs: {} instructions: [{}] {:.3} s ({} blocks), [{}] {:.3} s ({} blocks){}", pp.insts.len(), forms[0], a, blocks[0], forms[1], b, blocks[1], if over { ", a marked form over the limit: made unmarked" } else { "" });
                 pairs.push((a, b, blocks[0], blocks[1]));
             }
             continue;
@@ -761,7 +784,9 @@ fn compile_time(args: Vec<String>, cwd: &std::path::Path) {
         r.sort_by(|x, y| x.partial_cmp(y).unwrap());
         let q = |f: f64| r.get(((r.len() as f64 - 1.0) * f).round() as usize).copied().unwrap_or(0.0);
         println!(
-            "marked against plain on {} (cold: {}): {} programs that store ({} over the marked limit, made unmarked), of {} distinct (every {every}th): {:.2} s against {:.2} s ({:.0}%), blocks {} against {} ({:.0}%), the ratio p10 {:.2} p50 {:.2} p90 {:.2} max {:.2}",
+            "[{}] against [{}] on {} (cold: {}): {} programs that store ({} with a marked form over the limit, made unmarked), of {} distinct (every {every}th): {:.2} s against {:.2} s ({:.0}%), blocks {} against {} ({:.0}%), the ratio p10 {:.2} p50 {:.2} p90 {:.2} max {:.2}",
+            forms[1],
+            forms[0],
             gpu.name,
             native::gpu::cold().is_some(),
             pairs.len(),

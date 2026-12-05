@@ -2603,6 +2603,19 @@ fn main() {
             }
             return;
         }
+        // The saved-frame tool's no-game entries (`gpu::native_frame::replay_cli`): the first argument, no title
+        // start-up, nothing written outside the folders named.
+        if first.as_deref() == Some(std::ffi::OsStr::new("--native-replay")) {
+            let rest: Vec<String> = args.map(|a| a.to_string_lossy().into_owned()).collect();
+            gpu::native_frame::replay_cli::headless_setup();
+            let code = gpu::native_frame::replay_cli::replay_main(&rest);
+            log::flush();
+            std::process::exit(code);
+        }
+        if first.as_deref() == Some(std::ffi::OsStr::new("--native-compare")) {
+            let rest: Vec<String> = args.map(|a| a.to_string_lossy().into_owned()).collect();
+            std::process::exit(gpu::native_frame::replay_cli::compare_main(&rest));
+        }
         // Separate Streamline loader check with no log, window or error popups.
         if first.as_deref() == Some(std::ffi::OsStr::new("--probe-streamline")) {
             unsafe {

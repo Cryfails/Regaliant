@@ -21,8 +21,11 @@
 
 pub(crate) mod detile;
 pub mod effects;
+pub mod file_host;
+pub(crate) mod offscreen;
 pub mod reader;
 pub mod regs;
+pub mod replay_cli;
 pub(crate) mod present;
 pub mod trace;
 pub(crate) mod worker;

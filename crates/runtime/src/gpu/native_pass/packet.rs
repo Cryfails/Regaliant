@@ -171,8 +171,6 @@ impl RasterValue {
 struct OpenValues {
     pass: Read<PassSlot>,
     raster: [Read<RasterValue>; 3],
-    raster_words: [Option<u32>; 3],
-    depth_words: Option<[u32; 2]>,
     polygon: Read<u8>,
     preset: Read<[u8; 32]>,
     stencil: Read<Option<[u8; 2]>>,
@@ -181,22 +179,10 @@ struct OpenValues {
     compacted_indices: Option<u64>,
 }
 
-impl OpenValues {
-    // A run already seals the selected constructor. All slots with that
-    // constructor must agree on the full word before it can be used.
-    fn raster_word(&self, raster: RasterValue) -> Option<u32> {
-        let mut words = self.raster.iter().zip(self.raster_words)
-            .filter_map(|(value, word)| (*value == Ok(raster)).then_some(word));
-        let first = words.next()??;
-        words.all(|word| word == Some(first)).then_some(first)
-    }
-}
-
 impl Default for OpenValues {
     fn default() -> Self {
         Self {
             pass: Err(Gap::PassSetup), raster: [Err(Gap::Read); 3], polygon: Err(Gap::Read),
-            raster_words: [None; 3], depth_words: None,
             preset: Err(Gap::Read), stencil: Err(Gap::Read), witness_label: true, raster_check: None,
             compacted_indices: None,
         }
@@ -482,14 +468,15 @@ const RRES_W2: u64 = 1 << 54;
 const K2_PRESET: u64 = 1 << 53;
 const C2W: u64 = 1 << 52;
 const C3_STOP_TRACE: u64 = 1 << 51;
+const C2W_SEALS: u64 = 1 << 50;
 // Report epochs fit in the low 32 bits. Each retained owner pins at least
-// one pool slot until its destructor starts, so the count cannot reach C3_STOP_TRACE.
+// one pool slot until its destructor starts, so the count cannot reach C2W_SEALS.
 const C3_OWNER: u64 = 1 << 32;
-const C3_RETAINED: u64 = C3_STOP_TRACE - C3_OWNER;
-const _: () = assert!((SLOT_COUNT as u64) < C3_STOP_TRACE / C3_OWNER);
+const C3_RETAINED: u64 = C2W_SEALS - C3_OWNER;
+const _: () = assert!((SLOT_COUNT as u64) < C2W_SEALS / C3_OWNER);
 const WINDOW_BITS: u64 = !(K2_PRESET | PRESET_SWITCH | PACKET_ONLY | ARMED_RO_READS | SITE_TIMERS
     | LEGACY_READS | K2T_OBSERVE | WITNESS_B | CAPTURE_FAMILY | RRES_W | RRES_W2 | C2W
-    | C3_STOP_TRACE | C3_RETAINED);
+    | C3_STOP_TRACE | C2W_SEALS | C3_RETAINED);
 
 fn k2t_observes(epoch: u64) -> bool {
     let settings = ACTIVE.load(Relaxed);
@@ -560,9 +547,12 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, si
     }
     if rres_w2 { super::rres_w::reset(epoch); }
     if rres_w || rres_w2 { submissions::RRES.arm(epoch); }
-    if let Some(score) = c3 {
+    let seals = if let Some(score) = c3 {
+        c2w::arm_seals(&score);
+        let seals = score.seals.get().is_some();
         *c3::WINDOW.write() = Some(score);
-    }
+        seals
+    } else { false };
     totals.k2.reset(epoch);
     for (hits, rva) in &pool.loss { hits.store(0, Relaxed); rva.store(0, Relaxed); }
     for check in pool.checks.iter().chain(&pool.header_checks) { check.store(0, Relaxed); }
@@ -607,6 +597,7 @@ pub(super) fn arm(epoch: u64, only: bool, preset: bool, armed_ro_reads: bool, si
         | if rres_w { RRES_W } else { 0 }
         | if rres_w2 { RRES_W2 } else { 0 }
         | if trace_stops { C3_STOP_TRACE } else { 0 }
+        | if seals { C2W_SEALS } else { 0 }
         | if c2w { C2W } else { 0 };
     let _ = ACTIVE.fetch_update(Release, Relaxed, |old| Some(settings | old & C3_RETAINED));
     super::span::GATE.fetch_or(super::span::PACKET_WALKS, Release);
@@ -626,6 +617,7 @@ pub(super) fn stop() {
     if settings & (RRES_W | RRES_W2) != 0 { submissions::RRES.close(active); }
     super::span::GATE.fetch_and(!super::span::PACKET_WALKS, Release);
     if settings & RRES_W != 0 { pool.stop_w_parts(active); }
+    if settings & C2W_SEALS != 0 { c2w::stop_seals(active); }
     for (index, producer) in pool.producers.iter().enumerate() {
         if let Some(mut guard) = producer.claim() && let Some(id) = guard.state().open.take() {
             pool.release(id);
@@ -1981,14 +1973,15 @@ fn preset_content(bytes: &[u8; 32]) -> bool {
         && dword(bytes, 12) & 0x00ff_ffff == 0
 }
 
-fn read_open(pool: &Pool, memory: &Memory, image: u64, c: u64, e: u64, pass: Read<PassSlot>, settings: u64) -> OpenValues {
+fn read_open(pool: &Pool, memory: &Memory, image: u64, c: u64, e: u64, pass: Read<PassSlot>, settings: u64,
+    mut evidence: Option<&mut c2w::OpenEvidence>,
+) -> OpenValues {
     let switch = settings & PRESET_SWITCH != 0;
     let k2_preset = settings & K2_PRESET != 0;
     let raster_memory = memory.for_site(pool, ReadSite::RasterOpen);
     let renderer = raster_memory.word_reason(image, 0x2f0a5f8, Gap::Read);
     let polygon = raster_memory.word_reason(c, 0x68, Gap::Read)
         .and_then(|at| raster_memory.read_reason(at, 0xd86, Gap::Read)).map(|[byte]| byte);
-    let mut raster_words = [None; 3];
     let byte_match = (|| {
         let pass = pass?;
         let polygon = polygon?;
@@ -1997,8 +1990,8 @@ fn read_open(pool: &Pool, memory: &Memory, image: u64, c: u64, e: u64, pass: Rea
         let fallback = if polygon != 0 { Some(raster_memory.read_reason::<16>(renderer?, 0x168, Gap::Read)?) } else { None };
         let matched = match_raster(pass, std::array::from_fn(|i| slots[i * 16..i * 16 + 16].try_into().unwrap()),
             template, polygon, fallback);
-        if settings & C2W != 0 {
-            raster_words = std::array::from_fn(|i| matched[i].ok().map(|_| dword(&slots, i * 16 + 4)));
+        if let Some(evidence) = evidence.as_deref_mut() {
+            evidence.capture_raster(&matched, &slots);
         }
         Ok(matched)
     })().unwrap_or_else(|why| [Err(why); 3]);
@@ -2039,19 +2032,10 @@ fn read_open(pool: &Pool, memory: &Memory, image: u64, c: u64, e: u64, pass: Rea
     let compacted_indices = super::readers::compacted_start(
         &mut |address, bytes| memory.copy(address, bytes).ok(), super::readers::stream_renderer_global(),
     );
-    let depth_words = if settings & C2W != 0 {
-        for i in 0..3 {
-            if raster[i] != byte_match[i] { raster_words[i] = None; }
-        }
-        // TRACE-PASS-SETUP: the depth bind copies the owner's register image.
-        pass.ok().filter(|pass| pass.depth != 0).and_then(|pass| {
-            let pairs = memory.read::<16>(pass.depth, 0x1dc)?;
-            (dword(&pairs, 0) == 0x10 && dword(&pairs, 8) == 0x11)
-                .then(|| [dword(&pairs, 4), dword(&pairs, 12)])
-        })
-    } else { None };
-    OpenValues { pass, raster, raster_words, depth_words, polygon, preset, stencil,
-        witness_label: !switch, raster_check, compacted_indices }
+    if let Some(evidence) = evidence {
+        evidence.finish(memory, pass, &raster, &byte_match);
+    }
+    OpenValues { pass, raster, polygon, preset, stencil, witness_label: !switch, raster_check, compacted_indices }
 }
 
 fn root_guard(mode: u32, mask: u32, length: u16) -> Read<Guard> {
@@ -2466,8 +2450,15 @@ fn walk_open_from(
         let empty_caller = if empty_witness.is_some() { EmptyCaller::Expected } else { EmptyCaller::Ordinary };
         let settings = ACTIVE.load(Relaxed);
         if settings & WINDOW_BITS != active { return; }
-        let read_values = |probe: &Memory| read_open(pool, probe, crate::jobidle::image_base(), context,
-            encoder, pass, settings);
+        let score = if settings & C2W_SEALS != 0 {
+            // The arm may have ended since the settings read.
+            let Some(score) = c2w::capture_score(active) else { return; };
+            Some(score)
+        } else { None };
+        let mut capture = score.as_ref().and_then(|score| score.seals.get())
+            .map(|seals| (seals, c2w::OpenEvidence::default()));
+        let mut read_values = |probe: &Memory| read_open(pool, probe, crate::jobidle::image_base(), context,
+            encoder, pass, settings, capture.as_mut().map(|(_, evidence)| evidence));
         let before_reserve = (memory.legacy && empty_caller == EmptyCaller::Ordinary).then(|| {
             let probe = if armed_ro_reads { memory.with_armed(pool, active, legacy_pages.as_deref()) } else { memory };
             read_values(&probe)
@@ -2496,6 +2487,9 @@ fn walk_open_from(
                     pool.checks[4 + usize::from(!passed)].fetch_add(1, Relaxed);
                 }
                 if pass.is_err() { pool.totals.pass_missing.fetch_add(1, Relaxed); }
+            }
+            if let Some((seals, evidence)) = capture {
+                seals.capture_open(id, evidence);
             }
             pool.totals.opened.fetch_add(1, Relaxed);
             pool.totals.profile.open_admitted.fetch_add(1, Relaxed);
@@ -3144,7 +3138,6 @@ struct SealedLink {
     execution_hash: AtomicU8,
     start_seen: AtomicBool,
     rres_first: Option<AtomicU8>,
-    p3: c2w::SealNeed,
     next: Option<std::num::NonZeroUsize>,
 }
 
@@ -3197,7 +3190,6 @@ impl PendingBatch {
             span, overlap: false, execution_hash: AtomicU8::new(0), start_seen: AtomicBool::new(false),
             acceptance: if admission == Some(Ok(())) { c3::Acceptance::Candidate } else { c3::Acceptance::Legacy },
             refusal: admission.and_then(Result::err).map(c3::WalkRefusal::from),
-            p3: c2w::SealNeed::NONE,
             rres_first: self.w_parts.as_ref().map(|_| AtomicU8::new(0)), next: self.first,
         }); }
         self.first = Some(link(id));
@@ -3720,6 +3712,9 @@ pub(in crate::gpu) fn prepare_submission(queue: u32, buffers: &[(u64, u32)]) -> 
         batch.c3 = c3::WINDOW.try_read().and_then(|window| {
             window.as_ref().filter(|score| score.epoch == active).cloned()
         });
+        if settings & C2W_SEALS != 0 && batch.c3.is_none() {
+            return Batch::default();
+        }
     }
     let _submission = if settings & (RRES_W | RRES_W2) != 0 {
         let Some((submission, (parts, score))) = submissions::RRES.measure(active, || {
@@ -3825,8 +3820,7 @@ fn try_match(pool: &Pool, id: usize, walk: &Walk, batch: &mut PendingBatch,
     }
     batch.push(pool, id, walk, selected, admission);
     if admission == Some(Ok(())) {
-        let sealed = unsafe { (*pool.slots[id].sealed.get()).assume_init_mut() };
-        c2w::seal_need(&mut sealed.p3, walk, access.view());
+        c2w::seal_candidate(score.as_deref(), id, |need| c2w::seal_need(need, walk, access.view()));
     }
     if overlaps {
         unsafe { (*pool.slots[id].sealed.get()).assume_init_mut().overlap = true; }
@@ -5957,7 +5951,7 @@ mod tests {
         add_worker_walk_with_admission(pool, batch, who, start, count, None)
     }
 
-    fn add_worker_walk_with_admission(pool: &Pool, batch: &mut PendingBatch, who: u64, start: u64, count: usize,
+    pub(super) fn add_worker_walk_with_admission(pool: &Pool, batch: &mut PendingBatch, who: u64, start: u64, count: usize,
         admission: Option<Result<(), c3::Reason>>,
     ) -> usize {
         pool.producer(who, true, |index, state| {
@@ -7998,7 +7992,7 @@ mod tests {
         for preset_hook in [false, true] {
             let pool = Pool::new();
             let open = read_open(&pool, &memory, 0, 0, 0, Err(Gap::PassSetup),
-                if preset_hook { PRESET_SWITCH | K2_PRESET } else { 0 });
+                if preset_hook { PRESET_SWITCH | K2_PRESET } else { 0 }, None);
             let fields = [const { FieldCounts::new() }; FIELD_NAMES.len()];
             let value = Ok(Value::u32(0));
             assert_eq!(fields[27].compare(value, value, open.witness_label, false).readable, Ok(()));
@@ -8533,7 +8527,8 @@ mod tests {
                     let slot = &owner.pool.slots[owner.first.get() - 1];
                     let sealed = unsafe { (*slot.sealed.get()).assume_init_ref() };
                     assert_eq!(sealed.acceptance, c3::Acceptance::Legacy);
-                    assert_eq!(sealed.p3, c2w::SealNeed::NONE);
+                    let record = c2w::sealed_need(owner.c3.as_deref(), owner.first.get() - 1, sealed.acceptance);
+                    assert_eq!(record.need, c2w::SealNeed::NONE);
                     let _buffer = batch.buffer(0, false).unwrap();
                     let capture = current_origin().unwrap();
                     let _worker = enter_worker_chunk(Some(&capture), f.draw, f.draw + 20, || 1).unwrap();
@@ -8562,14 +8557,16 @@ mod tests {
             let id = add_worker_walk_with_admission(&pool, &mut pending, 1, 0x1000, 1, Some(Ok(())));
             let slot = &pool.slots[id];
             let walk = unsafe { (*slot.walk.get()).assume_init_ref() };
-            let sealed = unsafe { (*slot.sealed.get()).assume_init_mut() };
+            let sealed = unsafe { (*slot.sealed.get()).assume_init_ref() };
             assert_eq!(sealed.acceptance, c3::Acceptance::Candidate);
-            c2w::seal_need(&mut sealed.p3, walk, pool.view(walk));
-            assert_eq!(sealed.p3, c2w::SealNeed::NONE);
+            let score = c3::WINDOW.read().as_ref().unwrap().clone();
+            assert!(score.seals.get().is_none());
+            assert_eq!(ACTIVE.load(Relaxed) & C2W_SEALS, 0);
+            c2w::seal_candidate(Some(&score), id, |need| c2w::seal_need(need, walk, pool.view(walk)));
+            assert_eq!(c2w::sealed_need(Some(&score), id, sealed.acceptance).need, c2w::SealNeed::NONE);
             drop(pending.publish(&pool));
 
             let mut c2 = String::new();
-            let score = c3::WINDOW.read().as_ref().unwrap().clone();
             render_c2w(&mut c2, "K2", Some(6), 32, 0.0, Some(&score));
             super::super::direct::store_client::render(&mut c2, "K2");
             assert_eq!(e1_counts(&c2, "NPASS C2_STORE label=K2 ", &["store_lookups"]), [0]);
@@ -9058,7 +9055,7 @@ mod tests {
                 f.put(f.encoder + 0xf4, &[5]);
                 let pass = f.bind(caller);
                 let memory = Memory::fixture(&copy).with_legacy(legacy);
-                let expected = read_open(f.pool(), &memory, f.base, f.context, f.encoder, Ok(pass), 0);
+                let expected = read_open(f.pool(), &memory, f.base, f.context, f.encoder, Ok(pass), 0, None);
                 assert!(expected.preset.is_err());
                 assert_eq!(expected.stencil, Ok(Some([3, 5])));
                 f.reads.set(0);
